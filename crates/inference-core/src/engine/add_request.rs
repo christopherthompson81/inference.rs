@@ -1242,6 +1242,14 @@ impl Engine {
         } else {
             return;
         };
+        if let Some(tokenizer) = pipeline.tokenizer() {
+            let (open, close) = ctx.tags();
+            if let (Some(open), Some(close)) =
+                (tokenizer.token_to_id(open), tokenizer.token_to_id(close))
+            {
+                seq.defer_recognizer_through_reasoning(open, close);
+            }
+        }
         if let Some(budget) = thinking_budget
             && let Some(tokenizer) = pipeline.tokenizer()
         {

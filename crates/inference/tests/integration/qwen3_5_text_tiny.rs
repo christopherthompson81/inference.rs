@@ -904,6 +904,55 @@ async fn agent_turn(
     Ok((trace, cached))
 }
 
+// suffixes of unequal length, so two prompts over the shared prefix pack into one prefill step
+const SHARED_SUFFIX_LENS: [usize; 4] = [12, 37, 5, 23];
+const SHARED_REPLY_LEN: usize = 8;
+// BF16 rows batched beside others round otherwise than alone
+const BATCHED_LOGPROB_TOLERANCE: f32 = 0.06;
+
+// Prompts sharing a cached prefix (one system prompt, different messages) prefill together, packed, from the restored
+// recurrent state, and decode as each does alone.
+async fn prompts_sharing_a_cached_prefix_prefill_together() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    let checkpoint = tiny_qwen3_5_text(GRAPH_HEAD_DIM, false)?;
+    let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_dtype(ModelDType::BF16)
+        .with_prefix_cache_n(Some(PREFIX_CACHE_SEQS))
+        .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let shared = agent_tokens(AGENT_PROMPT_LEN, 0);
+    agent_turn(&model, &shared, 1).await?;
+    let prompts = SHARED_SUFFIX_LENS.map(|len| {
+        let mut prompt = shared.clone();
+        prompt.extend(agent_tokens(len, len));
+        prompt
+    });
+    let mut alone = Vec::new();
+    for prompt in &prompts {
+        alone.push(agent_turn(&model, prompt, SHARED_REPLY_LEN).await?.0);
+    }
+    let together = futures::future::join_all(
+        prompts
+            .iter()
+            .map(|prompt| agent_turn(&model, prompt, SHARED_REPLY_LEN)),
+    )
+    .await
+    .into_iter()
+    .collect::<anyhow::Result<Vec<_>>>()?;
+    for (together, alone) in together.into_iter().zip(&alone) {
+        anyhow::ensure!(together.1 > 0, "the shared prefix missed the cache");
+        anyhow::ensure!(
+            traces::close(&together.0, alone, BATCHED_LOGPROB_TOLERANCE),
+            "a prompt packed beside another decoded {:?}, alone {alone:?}",
+            together.0
+        );
+    }
+    Ok(())
+}
+
 // An agent's next turn (prompt, reply, follow-up) caches the reply's blocks past the previous prompt's snapshot; with a
 // DFlash drafter that snapshot still restores, drafter checkpoint included, and decodes as a cold run does.
 async fn a_dflash_agent_turn_resumes_at_the_previous_prompt_snapshot() -> anyhow::Result<()> {
@@ -1573,6 +1622,7 @@ concurrent_cases!(
         hybrid_dspark_with_full_attention_keeps_greedy_output: 486,
         a_full_attention_drafter_runs_beside_a_quantized_cache: 486,
         a_repeated_prompt_restores_the_recurrent_prefix: 354,
+        prompts_sharing_a_cached_prefix_prefill_together: 354,
         a_dflash_agent_turn_resumes_at_the_previous_prompt_snapshot: 454,
         a_dflash_reply_ending_on_a_block_boundary_snapshots_there: 420,
         a_stored_prefix_restores_after_a_restart: 388,

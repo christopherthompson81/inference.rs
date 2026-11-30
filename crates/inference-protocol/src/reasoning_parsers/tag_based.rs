@@ -185,31 +185,31 @@ impl TagReasoningContext {
     /// This method handles bytes that may contain incomplete UTF-8 sequences
     /// (e.g., multi-byte characters like emojis split across token boundaries).
     pub fn process_bytes(&mut self, bytes: &[u8]) {
-        // Combine with any leftover bytes from previous calls
         self.utf8_buffer.extend_from_slice(bytes);
-
-        // Take ownership of buffer to avoid borrow issues
         let buffer = std::mem::take(&mut self.utf8_buffer);
-
-        // Find the longest valid UTF-8 prefix
-        let valid_up_to = match std::str::from_utf8(&buffer) {
-            Ok(s) => {
-                // All bytes are valid UTF-8
-                self.process_text(s);
-                return;
+        let mut rest = buffer.as_slice();
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(text) => {
+                    self.process_text(text);
+                    return;
+                }
+                Err(e) => {
+                    let (valid, tail) = rest.split_at(e.valid_up_to());
+                    if !valid.is_empty() {
+                        // SAFETY: from_utf8 validated this prefix
+                        self.process_text(unsafe { std::str::from_utf8_unchecked(valid) });
+                    }
+                    // an incomplete character waits for its next bytes; an invalid one reads as U+FFFD
+                    let Some(invalid) = e.error_len() else {
+                        self.utf8_buffer = tail.to_vec();
+                        return;
+                    };
+                    self.process_text(char::REPLACEMENT_CHARACTER.encode_utf8(&mut [0; 4]));
+                    rest = &tail[invalid..];
+                }
             }
-            Err(e) => e.valid_up_to(),
-        };
-
-        // Process the valid portion
-        if valid_up_to > 0 {
-            // Safety: we just verified this portion is valid UTF-8
-            let valid_str = unsafe { std::str::from_utf8_unchecked(&buffer[..valid_up_to]) };
-            self.process_text(valid_str);
         }
-
-        // Keep the incomplete bytes for next time
-        self.utf8_buffer = buffer[valid_up_to..].to_vec();
     }
 
     fn drop_headers(&mut self, text: &str) -> String {
@@ -1111,6 +1111,15 @@ mod tests {
             Some("some <xml> tags inside".to_string())
         );
         assert_eq!(ctx.content(), Some("final".to_string()));
+    }
+
+    #[test]
+    fn an_invalid_byte_in_reasoning_does_not_hide_the_close_tag() {
+        let mut ctx = TagReasoningContext::new_in_think_block();
+        ctx.process_bytes(b"a\xffb</think>{}");
+        ctx.finalize();
+        assert_eq!(ctx.reasoning_content().as_deref(), Some("a\u{fffd}b"));
+        assert_eq!(ctx.content().as_deref(), Some("{}"));
     }
 
     #[test]

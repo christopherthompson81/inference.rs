@@ -77,9 +77,6 @@ pub fn packed_gdn_layout(
     if !ctx.flash_params().packed {
         return Ok(None);
     }
-    if !ctx.is_first_prompt_chunk() {
-        inference_tensor::bail!("Qwen3.5 packed GDN requires the first prompt chunk");
-    }
     let query_lens = ctx
         .paged_input_metadata()
         .and_then(|metadata| metadata.query_lens.clone())
