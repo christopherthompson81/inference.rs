@@ -1207,7 +1207,8 @@ impl Engine {
     // `thinking_budget`: reasoning tokens before the template's closing marker is pushed up, when it is one token
     fn enable_template_reasoning(&self, seq: &mut Sequence, thinking_budget: Option<usize>) {
         use crate::reasoning_parsers::{
-            ReasoningMode, TagReasoningContext, tag_based::THINK_OPEN_TAG,
+            ReasoningMode, TagReasoningContext,
+            tag_based::{INKLING_TEXT_TAG, THINK_OPEN_TAG},
         };
 
         let pipeline = get_mut_arcmutex!(self.pipeline);
@@ -1222,6 +1223,13 @@ impl Engine {
                 TagReasoningContext::new_gemma_channel()
             }
         } else if chat_template.uses_inkling_blocks() {
+            // the model opens its own blocks, reasoning first; a response grammar shapes the text block after it
+            if let Some(text) = pipeline
+                .tokenizer()
+                .and_then(|tokenizer| tokenizer.token_to_id(INKLING_TEXT_TAG))
+            {
+                seq.defer_recognizer_until(text);
+            }
             TagReasoningContext::new_inkling()
         } else if chat_template.uses_seed_think_tags() {
             TagReasoningContext::new_seed_think_tags(seq.get_initial_prompt())

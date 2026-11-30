@@ -40,12 +40,14 @@ pub const GEMMA_THOUGHT_CLOSE_TAG: &str = "<unused95>";
 /// Inkling's thinking block: `<|message_model|><|content_thinking|>...<|end_message|>`, then the answer's blocks.
 pub const INKLING_THINKING_TAG: &str = "<|content_thinking|>";
 pub const INKLING_END_TAG: &str = "<|end_message|>";
+/// Where a text block's content begins, the answer's included.
+pub const INKLING_TEXT_TAG: &str = "<|content_text|>";
 // a block's header tokens, which carry no text of the answer
-const INKLING_BLOCK_MARKERS: &[&str] = &["<|message_model|>", "<|content_text|>"];
+const INKLING_BLOCK_MARKERS: &[&str] = &["<|message_model|>", INKLING_TEXT_TAG];
 const INKLING_MESSAGE_MODEL: &str = "<|message_model|>";
 // a block header ends at its content marker; a tool call's header is the tool's name, which its JSON repeats
 const INKLING_HEADER_ENDS: &[&str] = &[
-    "<|content_text|>",
+    INKLING_TEXT_TAG,
     INKLING_THINKING_TAG,
     "<|content_invoke_tool_json|>",
 ];
