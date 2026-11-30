@@ -978,9 +978,6 @@ impl Model {
         }
         if has_linear_attention && let Some(layout) = packed_layout.as_ref() {
             let query_lens = layout.query_lens();
-            if !ctx.is_first_prompt_chunk() {
-                inference_tensor::bail!("Qwen3-Next packed GDN requires the first prompt chunk");
-            }
             let recurrent_metadata = recurrent_metadata
                 .as_ref()
                 .expect("checked above: linear-attention layers require recurrent metadata");

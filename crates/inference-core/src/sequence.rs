@@ -348,6 +348,8 @@ pub struct Sequence {
     reasoning_parser: Option<Box<dyn ReasoningParser>>,
     reasoning_mode: Option<ReasoningMode>,
     reasoning_budget: Option<ReasoningBudgetState>,
+    // a response grammar held back while the prompt's reasoning block runs, and the token that closes it
+    deferred_recognizer: Option<(u32, SequenceRecognizer)>,
 }
 
 // tokens ahead of the budget the processor goes on, so a speculative step's drafted positions are all checked
@@ -495,6 +497,7 @@ impl Sequence {
             reasoning_parser: None,
             reasoning_mode: None,
             reasoning_budget: None,
+            deferred_recognizer: None,
         }
     }
 
@@ -1201,6 +1204,7 @@ impl Sequence {
         self.cumulative_logprob += tok.logprob;
         self.tokens.push(tok.token);
         self.observe_reasoning_budget(tok.token);
+        self.resume_deferred_recognizer(tok.token);
         self.logprobs.push(tok);
         self.reset_prefill_toks();
         is_done
@@ -1929,6 +1933,31 @@ impl Sequence {
         } else if !near && state.armed {
             self.sampler = state.unbudgeted.clone();
             state.armed = false;
+        }
+    }
+
+    /// Holds the response grammar back until `close` ends the reasoning block the prompt leaves open, so the grammar
+    /// shapes the reply rather than the reasoning.
+    pub fn defer_recognizer_through_reasoning(&mut self, open: u32, close: u32) {
+        let in_block = self
+            .tokens
+            .iter()
+            .rposition(|&token| token == open)
+            .is_some_and(|at| !self.tokens[at + 1..].contains(&close));
+        if in_block && !matches!(self.recognizer, SequenceRecognizer::None) {
+            let recognizer = std::mem::replace(&mut self.recognizer, SequenceRecognizer::None);
+            self.deferred_recognizer = Some((close, recognizer));
+        }
+    }
+
+    fn resume_deferred_recognizer(&mut self, token: u32) {
+        if self
+            .deferred_recognizer
+            .as_ref()
+            .is_some_and(|(close, _)| *close == token)
+            && let Some((_, recognizer)) = self.deferred_recognizer.take()
+        {
+            self.recognizer = recognizer;
         }
     }
 

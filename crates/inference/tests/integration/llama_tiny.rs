@@ -480,6 +480,76 @@ async fn paged_gpu_decode_through_the_gather_matches_the_cpu() -> anyhow::Result
     Ok(())
 }
 
+// the tokenizer's last two added tokens, renamed into a think block's markers
+const THINK_TOKEN_IDS: [u64; 2] = [264, 265];
+const THINK_TAGS: [&str; 2] = ["<think>", "</think>"];
+// a generation prompt left inside an open think block, as reasoning templates leave it
+const THINK_TEMPLATE: &str = "{%- for message in messages -%}{{- message['role'] + ': ' + message['content'] + '\\n' \
+    -}}{%- endfor -%}{%- if add_generation_prompt -%}{{- 'assistant: <think>\\n' -}}{%- endif -%}\
+    {#- </think> -#}";
+// tokens of reasoning before the budget closes the block
+const THINK_BUDGET: usize = 4;
+const THINK_MAX_TOKENS: usize = 64;
+
+// A tiny Llama whose template opens a think block, with single-token markers to close it
+fn tiny_thinking_llama() -> anyhow::Result<tempfile::TempDir> {
+    let checkpoint = tiny_llama_checkpoint()?;
+    let path = checkpoint.path().join("tokenizer.json");
+    let mut tokenizer: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    for added in tokenizer["added_tokens"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(at) = THINK_TOKEN_IDS.iter().position(|id| added["id"] == *id) {
+            added["content"] = THINK_TAGS[at].into();
+        }
+    }
+    std::fs::write(&path, tokenizer.to_string())?;
+    std::fs::write(
+        checkpoint.path().join("chat_template.jinja"),
+        THINK_TEMPLATE,
+    )?;
+    Ok(checkpoint)
+}
+
+// A response schema shapes the reply after the reasoning, not the reasoning itself
+async fn a_response_schema_waits_for_the_reasoning_to_close() -> anyhow::Result<()> {
+    let checkpoint = tiny_thinking_llama()?;
+    let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_prefix_cache_n(None)
+        .build()
+        .await?;
+    let request = serde_json::json!({
+        "model": "default",
+        "messages": [{"role": "user", "content": PROMPT}],
+        "max_tokens": THINK_MAX_TOKENS, "temperature": 0.0, "thinking_budget": THINK_BUDGET,
+        "response_format": {"type": "json_schema", "json_schema": {"name": "verdict", "strict": true, "schema": {
+            "type": "object", "properties": {"answer": {"type": "string", "enum": ["yes", "no"]}},
+            "required": ["answer"], "additionalProperties": false,
+        }}},
+    });
+    let response: serde_json::Value = serde_json::from_str(
+        &model
+            .chat_json(request.to_string().as_bytes(), Default::default())
+            .await?,
+    )?;
+    let message = &response["choices"][0]["message"];
+    let reasoning = message["reasoning_content"].as_str().unwrap_or_default();
+    let content = message["content"].as_str().unwrap_or_default();
+    anyhow::ensure!(
+        !reasoning.is_empty(),
+        "no reasoning before the reply: {message}"
+    );
+    let reply: serde_json::Value = serde_json::from_str(content)
+        .map_err(|e| anyhow::anyhow!("the reply is not the schema's JSON ({e}): {message}"))?;
+    anyhow::ensure!(
+        reply["answer"] == "yes" || reply["answer"] == "no",
+        "the reply misses the schema: {message}"
+    );
+    Ok(())
+}
+
 // what turns mixed steps on, and the counter of decode rows they carried
 const MIXED_STEPS_ENV: &str = "INFERENCE_RS_MIXED_PAGED_STEPS";
 const MIXED_DECODE_ROWS: &str = "inference_paged_mixed_decode_rows_total";
@@ -910,6 +980,7 @@ concurrent_cases!(
     concurrent_cases,
     [
         a_text_checkpoint_loads_and_decodes_deterministically: 0,
+        a_response_schema_waits_for_the_reasoning_to_close: 0,
         an_isq_load_and_a_reload_of_its_uqff_decode_alike: 0,
         an_isq_load_requantizes_in_place_as_recorded: 0,
         re_isq_without_an_isq_load_fails: 0,
