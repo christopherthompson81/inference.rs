@@ -540,6 +540,83 @@ async fn a_grammar_forced_reply_lands_every_draft() -> anyhow::Result<()> {
     Ok(())
 }
 
+// the tokenizer's last two added tokens, renamed into a think block's markers
+const THINK_TOKEN_IDS: [u64; 2] = [264, 265];
+const THINK_TAGS: [&str; 2] = ["<think>", "</think>"];
+// a generation prompt left inside an open think block, as Qwen's thinking template leaves it
+const THINK_TEMPLATE: &str = "{%- for message in messages -%}{{- message['role'] + ': ' + message['content'] + '\\n' \
+    -}}{%- endfor -%}{%- if add_generation_prompt -%}{{- 'assistant: <think>\\n' -}}{%- endif -%}\
+    {#- </think> -#}";
+// reasoning tokens before the budget closes the block
+const THINK_BUDGET: usize = 4;
+
+// A reply grammar held back through the reasoning still drafts what it forces once the block closes: the drafter's
+// verify steps run unconstrained through the reasoning and constrained after it
+async fn a_grammar_after_reasoning_lands_its_forced_drafts() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    let drafter = tiny_dflash(DFLASH_WINDOW)?;
+    let checkpoint = tiny_qwen3_5_text(GRAPH_HEAD_DIM, false)?;
+    let path = checkpoint.path().join("tokenizer.json");
+    let mut tokenizer: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    for added in tokenizer["added_tokens"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(at) = THINK_TOKEN_IDS.iter().position(|id| added["id"] == *id) {
+            added["content"] = THINK_TAGS[at].into();
+        }
+    }
+    std::fs::write(&path, tokenizer.to_string())?;
+    std::fs::write(
+        checkpoint.path().join("chat_template.jinja"),
+        THINK_TEMPLATE,
+    )?;
+    let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_dtype(ModelDType::BF16)
+        .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+        .with_mtp_model(drafter.path().to_string_lossy(), Some(DFLASH_N_PREDICT))
+        .build()
+        .await?;
+    let request = serde_json::json!({
+        "model": "default", "max_tokens": FORCED_REPLY_MAX_TOKENS, "temperature": 0.0,
+        "messages": [{"role": "user", "content": "abc"}], "thinking_budget": THINK_BUDGET,
+        // random weights may pick EOS before the budget closes the block
+        "logit_bias": {"2": -100.0},
+        "grammar": {"type": "regex", "value": FORCED_REPLY},
+    });
+    let response: serde_json::Value = serde_json::from_str(
+        &model
+            .chat_json(request.to_string().as_bytes(), Default::default())
+            .await?,
+    )?;
+    let message = &response["choices"][0]["message"];
+    anyhow::ensure!(
+        message["reasoning_content"]
+            .as_str()
+            .is_some_and(|reasoning| !reasoning.is_empty()),
+        "no reasoning before the reply: {message}"
+    );
+    anyhow::ensure!(
+        message["content"] == FORCED_REPLY,
+        "the forced reply after the reasoning came out {message}"
+    );
+    let (proposed, accepted) = model
+        .speculative_stats()?
+        .data
+        .iter()
+        .fold((0, 0), |(p, a), m| {
+            (p + m.draft_tokens_proposed, a + m.draft_tokens_accepted)
+        });
+    anyhow::ensure!(
+        accepted > 0,
+        "none of {proposed} drafts landed, though the grammar forced the reply"
+    );
+    Ok(())
+}
+
 // An EAGLE 3.1 drafter (per-tap norms, normed chain) over three of the tiny target's four layers, in its own vocabulary
 const EAGLE3: tiny_eagle3::Eagle3Shape = tiny_eagle3::Eagle3Shape {
     hidden: HIDDEN,
@@ -1630,6 +1707,7 @@ concurrent_cases!(
         a_stored_prefix_restores_with_a_full_attention_drafter_after_a_restart: 422,
         a_new_final_message_resumes_at_the_previous_one: 354,
         a_grammar_forced_reply_lands_every_draft: 454,
+        a_grammar_after_reasoning_lands_its_forced_drafts: 454,
         a_new_user_message_after_role_tokens_resumes_after_the_system_prompt: 354,
         a_prefix_the_drafter_dropped_restores_from_the_disk_store: 454,
         a_prefix_the_recurrent_pool_reclaimed_restores_from_the_disk_store: 388,
