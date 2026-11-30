@@ -348,7 +348,7 @@ pub struct Sequence {
     reasoning_parser: Option<Box<dyn ReasoningParser>>,
     reasoning_mode: Option<ReasoningMode>,
     reasoning_budget: Option<ReasoningBudgetState>,
-    // a response grammar held back while the prompt's reasoning block runs, and the token that closes it
+    // a response grammar held back until its reply begins, and the token it begins after
     deferred_recognizer: Option<(u32, SequenceRecognizer)>,
 }
 
@@ -1944,9 +1944,19 @@ impl Sequence {
             .iter()
             .rposition(|&token| token == open)
             .is_some_and(|at| !self.tokens[at + 1..].contains(&close));
-        if in_block && !matches!(self.recognizer, SequenceRecognizer::None) {
+        if in_block {
+            self.defer_recognizer_until(close);
+        }
+    }
+
+    /// Holds the response grammar back until the model samples `resume`, the marker its reply starts after, unless the
+    /// prompt already ends with it.
+    pub fn defer_recognizer_until(&mut self, resume: u32) {
+        if self.tokens.last() != Some(&resume)
+            && !matches!(self.recognizer, SequenceRecognizer::None)
+        {
             let recognizer = std::mem::replace(&mut self.recognizer, SequenceRecognizer::None);
-            self.deferred_recognizer = Some((close, recognizer));
+            self.deferred_recognizer = Some((resume, recognizer));
         }
     }
 
@@ -1954,7 +1964,7 @@ impl Sequence {
         if self
             .deferred_recognizer
             .as_ref()
-            .is_some_and(|(close, _)| *close == token)
+            .is_some_and(|(resume, _)| *resume == token)
             && let Some((_, recognizer)) = self.deferred_recognizer.take()
         {
             self.recognizer = recognizer;
@@ -2744,6 +2754,46 @@ mod tests {
         assert!(matches!(reason, Some(StopReason::StopString { .. })));
         assert_eq!(seq.get_response_content().as_deref(), Some("visible "));
         assert_eq!(seq.get_final_delta(), "visible ");
+    }
+
+    // reasoning tokens, then the marker the reply starts after
+    const DEFERRED_REASONING: [u32; 3] = [3, 4, 5];
+    const DEFERRED_RESUME: u32 = 7;
+
+    // a held response grammar stays off through the reasoning and takes over at its marker
+    #[test]
+    fn a_deferred_grammar_resumes_at_its_marker() {
+        let vocab = ahash::AHashMap::from([("a".to_string(), 0u32)]);
+        let bpe = tokenizers::models::bpe::BpeBuilder::new()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .unwrap();
+        let mut tokenizer = tokenizers::Tokenizer::new(bpe);
+        tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::new(
+            true, false, false,
+        )));
+        tokenizer
+            .add_tokens([tokenizers::AddedToken::from("<|stop|>", true)])
+            .unwrap();
+        let stop = tokenizer.token_to_id("<|stop|>").unwrap();
+        let factory = crate::pipeline::llg::build_llg_factory(tokenizer, &[stop]).unwrap();
+        let matcher = crate::pipeline::llg::constraint_from_llg_grammar(
+            &factory,
+            llguidance::api::TopLevelGrammar::from_regex("a"),
+        )
+        .unwrap();
+        let mut seq = make_test_sequence();
+        seq.recognizer = SequenceRecognizer::Llguidance(Box::new(matcher));
+        seq.defer_recognizer_until(DEFERRED_RESUME);
+        for token in DEFERRED_REASONING {
+            seq.add_token(test_logprobs(token), Vec::new(), None);
+            assert!(matches!(seq.recognizer, SequenceRecognizer::None));
+        }
+        seq.add_token(test_logprobs(DEFERRED_RESUME), Vec::new(), None);
+        assert!(matches!(seq.recognizer, SequenceRecognizer::Llguidance(_)));
+        // a prompt already past the marker starts constrained
+        seq.defer_recognizer_until(DEFERRED_RESUME);
+        assert!(matches!(seq.recognizer, SequenceRecognizer::Llguidance(_)));
     }
 
     #[test]
