@@ -1286,6 +1286,68 @@ async fn a_new_user_message_after_role_tokens_resumes_after_the_system_prompt() 
     Ok(())
 }
 
+// sequences served at once: past the recurrent pool's initial 9 slots, where its spare slots run out
+const FULL_POOL_SEQS: usize = 9;
+// a reply long enough that every slot stays taken while the request past them waits
+const FULL_POOL_REPLY_LEN: usize = 48;
+
+// The same with a host prefix store and one request more than the sequence slots, all sent together: while every slot
+// runs a request the pool still has its prefix snapshot slots, so the shared system prompt's state is kept and the
+// request that waited resumes there
+async fn a_full_recurrent_pool_still_keeps_the_system_prompt() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    let checkpoint = tiny_qwen3_5_text(GRAPH_HEAD_DIM, false)?;
+    std::fs::write(
+        checkpoint.path().join("chat_template.jinja"),
+        ROLE_TOKEN_TEMPLATE,
+    )?;
+    let store = tempfile::tempdir()?;
+    let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_dtype(ModelDType::BF16)
+        .with_prefix_cache_n(Some(PREFIX_CACHE_SEQS))
+        .with_prefix_cache_dir(store.path().to_string_lossy(), None)
+        .with_max_num_seqs(FULL_POOL_SEQS)
+        .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let system = "abc ".repeat(SHARED_HISTORY_CHARS / 4);
+    let cached_tokens = |last: String| {
+        let request = serde_json::json!({
+            "model": "default", "max_tokens": FULL_POOL_REPLY_LEN, "temperature": 0.0, "ignore_eos": true,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": last}],
+        });
+        let model = &model;
+        async move {
+            let response: serde_json::Value = serde_json::from_str(
+                &model
+                    .chat_json(request.to_string().as_bytes(), Default::default())
+                    .await?,
+            )?;
+            anyhow::Ok(
+                response["usage"]["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap_or_default() as usize,
+            )
+        }
+    };
+    let cached = futures::future::join_all(
+        (0..=FULL_POOL_SEQS)
+            .map(|i| cached_tokens(format!("user {i} ").repeat(FINAL_MESSAGE_CHARS / 7))),
+    )
+    .await
+    .into_iter()
+    .collect::<anyhow::Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        cached
+            .iter()
+            .any(|&tokens| tokens >= SHARED_HISTORY_CHARS / 2),
+        "with every slot running a request, the one that waited reused only {cached:?} tokens"
+    );
+    Ok(())
+}
+
 // distinct prompts sent before the first is extended: more than a disk-backed drafter keeps on the GPU
 const EVICTING_PROMPTS: usize = 4;
 // prompts past the GPU's prefixes that a model without a configured store must drop
@@ -1709,6 +1771,7 @@ concurrent_cases!(
         a_grammar_forced_reply_lands_every_draft: 454,
         a_grammar_after_reasoning_lands_its_forced_drafts: 454,
         a_new_user_message_after_role_tokens_resumes_after_the_system_prompt: 354,
+        a_full_recurrent_pool_still_keeps_the_system_prompt: 388,
         a_prefix_the_drafter_dropped_restores_from_the_disk_store: 454,
         a_prefix_the_recurrent_pool_reclaimed_restores_from_the_disk_store: 388,
         a_prefix_the_drafter_dropped_restores_from_the_memory_store: 454,

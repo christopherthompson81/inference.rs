@@ -750,8 +750,8 @@ fn reserve_recurrent_serving_capacity(
     } else {
         requested_lanes
     };
-    // prefix snapshots never take a sequence's slot: a set count comes on top of the sequences, never past the initial
-    // pool's size; without one the initial pool's spare slots serve them
+    // prefix snapshots never take a sequence's slot: a set count comes on top of the sequences; without one the initial
+    // pool's spare slots serve them
     let pool_of = |capacity: usize| match paged_attn_config.recurrent_snapshot_slots {
         Some(slots) => crate::kv_cache::recurrent_pool_capacity(
             capacity - RECURRENT_GRAPH_PAD_SLOTS,

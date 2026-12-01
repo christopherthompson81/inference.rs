@@ -503,13 +503,14 @@ pub struct RecurrentSnapshotState {
 /// graph pad slot, so growth (which invalidates captured graphs) only happens past that.
 const INITIAL_POOL_CAPACITY: usize = 9;
 
-/// Recurrent pool slots a serving capacity reserves: the reservation only grows the initial pool.
 /// Slots a recurrent pool reserves for `serving_capacity` sequences: theirs, the graph pad, and the initial capacity's
-/// spare slots for prefix snapshots, or with `snapshot_slots` at most that many.
+/// spare slots for prefix snapshots, or with `snapshot_slots` exactly that many on top of the sequences (so a full pool
+/// of running sequences still keeps a shared prefix's state).
 pub fn recurrent_pool_capacity(serving_capacity: usize, snapshot_slots: Option<usize>) -> usize {
     let serving = serving_capacity.saturating_add(super::RECURRENT_GRAPH_PAD_SLOTS);
-    let initial = INITIAL_POOL_CAPACITY.max(serving);
-    snapshot_slots.map_or(initial, |slots| serving.saturating_add(slots).min(initial))
+    snapshot_slots.map_or(INITIAL_POOL_CAPACITY.max(serving), |slots| {
+        serving.saturating_add(slots)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3627,8 +3628,9 @@ mod tests {
         let capacity = recurrent_pool_capacity(2, Some(SNAPSHOTS));
         assert!(capacity < INITIAL_POOL_CAPACITY);
         assert_eq!(recurrent_pool_capacity(2, None), INITIAL_POOL_CAPACITY);
-        // never past the pool a setup without a set snapshot count gets
-        assert_eq!(recurrent_pool_capacity(16, Some(SNAPSHOTS)), 17);
+        // past the initial pool, the snapshot slots still come on top of every sequence's
+        assert_eq!(recurrent_pool_capacity(16, None), 17);
+        assert_eq!(recurrent_pool_capacity(16, Some(SNAPSHOTS)), 17 + SNAPSHOTS);
         let mut cache = HybridCache::new(
             config(vec![HybridLayerType::Recurrent]),
             DType::F32,
