@@ -239,6 +239,14 @@ struct SeqPlaceholders<'a> {
     scope: &'static str,
 }
 
+// Each sequence's media items this step reads: the first `cached_*` are behind its query, the next `current_*` in it
+struct MediaWindows<'a> {
+    cached_images: &'a [usize],
+    current_images: &'a [usize],
+    cached_videos: &'a [usize],
+    current_videos: &'a [usize],
+}
+
 #[derive(Default)]
 struct PromptMedia {
     input_ids_full: Option<Tensor>,
@@ -569,11 +577,17 @@ impl QwenVlInputs<'_> {
                 .as_ref()
                 .and_then(|metadata| metadata.query_lens.as_deref())
                 .ok_or_else(|| anyhow::Error::msg("packed Qwen prefill requires query lengths"))?;
+            let windows = MediaWindows {
+                cached_images: &cached_images,
+                current_images: &current_images,
+                cached_videos: &cached_videos,
+                current_videos: &current_videos,
+            };
             let layout = self.packed_layout(
                 input_seqs,
                 query_lens,
-                &continuous_img_pad,
-                &continuous_vid_pad,
+                (&continuous_img_pad, &continuous_vid_pad),
+                &windows,
             )?;
             if layout.token_count() != input.dim(1)? {
                 anyhow::bail!(
@@ -988,8 +1002,8 @@ impl QwenVlInputs<'_> {
         &self,
         input_seqs: &[&mut dyn MediaSequence],
         query_lens: &[usize],
-        continuous_img_pad: &[Spans],
-        continuous_vid_pad: &[Spans],
+        (continuous_img_pad, continuous_vid_pad): (&[Spans], &[Spans]),
+        windows: &MediaWindows<'_>,
     ) -> Result<PackedMultimodalLayout> {
         if input_seqs.len() != query_lens.len()
             || input_seqs.len() != continuous_img_pad.len()
@@ -998,16 +1012,22 @@ impl QwenVlInputs<'_> {
             anyhow::bail!("Qwen packed multimodal metadata length mismatch");
         }
         let mut requests = Vec::with_capacity(input_seqs.len());
-        for (((seq, &query_len), image_spans), video_spans) in input_seqs
+        // spans are local to each query (`shift_media_spans`), so a query after a cached prefix or an earlier chunk
+        // reads the media window the step selected
+        for (seq_idx, (((seq, &query_len), image_spans), video_spans)) in input_seqs
             .iter()
             .zip(query_lens)
             .zip(continuous_img_pad)
             .zip(continuous_vid_pad)
+            .enumerate()
         {
-            if query_len != seq.get_toks().len() {
-                anyhow::bail!("Qwen packed multimodal prefill requires the complete prompt");
-            }
-            let image_hashes = seq.image_hashes().unwrap_or_default();
+            let window = |cached: &[usize], current: &[usize]| {
+                cached[seq_idx]..cached[seq_idx] + current[seq_idx]
+            };
+            let all_image_hashes = seq.image_hashes().unwrap_or_default();
+            let image_hashes = all_image_hashes
+                .get(window(windows.cached_images, windows.current_images))
+                .unwrap_or_default();
             if image_hashes.len() != image_spans.len() {
                 anyhow::bail!(
                     "Qwen sequence has {} image hashes but {} image spans",
@@ -1015,10 +1035,18 @@ impl QwenVlInputs<'_> {
                     image_spans.len()
                 );
             }
-            let video_hashes = video_hashes(&**seq);
-            let runs_per_item = self
+            let all_video_hashes = video_hashes(&**seq);
+            let video_hashes = all_video_hashes
+                .get(window(windows.cached_videos, windows.current_videos))
+                .unwrap_or_default();
+            let prompt_runs = self
                 .spec
                 .video_runs_per_item(seq.multimodal().rope_vid_grid_thw.as_ref())?;
+            // the view's items behind the query come first, so the current ones are its last
+            let in_view = video_runs_in_view(&**seq, &prompt_runs);
+            let runs_per_item = &in_view[in_view
+                .len()
+                .saturating_sub(windows.current_videos[seq_idx])..];
             if video_hashes.len() != runs_per_item.len()
                 || video_spans.len() != runs_per_item.iter().sum::<usize>()
             {
@@ -1045,8 +1073,7 @@ impl QwenVlInputs<'_> {
                 )?);
             }
             let mut span_offset = 0usize;
-            for (item_index, (&hash, &runs)) in video_hashes.iter().zip(&runs_per_item).enumerate()
-            {
+            for (item_index, (&hash, &runs)) in video_hashes.iter().zip(runs_per_item).enumerate() {
                 let group = &video_spans[span_offset..span_offset + runs];
                 span_offset += runs;
                 let item_start = group.first().map_or(0, |span| span.0);

@@ -540,6 +540,56 @@ async fn qwen3_5_moe_builtin_mtp_keeps_greedy_output() -> anyhow::Result<()> {
     builtin_mtp_keeps_greedy_output(tiny_qwen3_5_moe_mtp()?).await
 }
 
+// A system prompt long enough that its cached blocks carry recurrent snapshots, and messages after it of several
+// lengths, so each packed query starts past a cached prefix at its own offset
+const SHARED_SYSTEM_REPEATS: usize = 30;
+const SHARED_SUFFIXES: [&str; 3] = ["a", "say what the second part shows", "and the last part"];
+
+fn shared_prefix_request(suffix: &str) -> RequestBuilder {
+    RequestBuilder::new()
+        .add_message(
+            TextMessageRole::System,
+            LONG_PROMPT.repeat(SHARED_SYSTEM_REPEATS),
+        )
+        .add_message(TextMessageRole::User, suffix)
+}
+
+// Text prompts sharing a cached system prompt prefill together through the multimodal input path, packed, each from
+// its cached prefix, and decode as each does alone.
+async fn qwen3_5_prompts_sharing_a_cached_prefix_prefill_together() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    let checkpoint = tiny_qwen3_5_moe()?;
+    let model = builder(checkpoint.path())
+        .with_dtype(ModelDType::BF16)
+        .with_prefix_cache_n(Some(PREFIX_CACHE_SEQS))
+        .build()
+        .await?;
+    let mut alone = Vec::new();
+    for suffix in SHARED_SUFFIXES {
+        alone.push(trace(&model, shared_prefix_request(suffix)).await?.0);
+    }
+    let together = futures::future::join_all(
+        SHARED_SUFFIXES.map(|suffix| trace(&model, shared_prefix_request(suffix))),
+    )
+    .await
+    .into_iter()
+    .collect::<anyhow::Result<Vec<_>>>()?;
+    for ((together, cached), alone) in together.into_iter().zip(&alone) {
+        anyhow::ensure!(cached > 0, "the shared system prompt missed the cache");
+        anyhow::ensure!(
+            together.len() == alone.len()
+                && together
+                    .iter()
+                    .zip(alone)
+                    .all(|(a, b)| { a.0 == b.0 && (a.1 - b.1).abs() < BF16_LOGPROB_TOLERANCE }),
+            "a prompt packed beside others decoded {together:?}, alone {alone:?}"
+        );
+    }
+    Ok(())
+}
+
 // Qwen3-VL's text layers are all full attention, so a window its config names must not reach the mask.
 async fn qwen3_vl_ignores_a_configured_sliding_window() -> anyhow::Result<()> {
     let checkpoint = tiny_qwen3_vl()?;
@@ -645,6 +695,7 @@ concurrent_cases!(
         qwen2_vl_text_in_the_batch_leaves_media_unchanged: 348,
         qwen3_vl_text_in_the_batch_leaves_media_unchanged: 348,
         qwen3_5_moe_text_and_image: 388,
+        qwen3_5_prompts_sharing_a_cached_prefix_prefill_together: 388,
         flash_next_text_and_image: 394,
         qwen3_5_builtin_mtp_keeps_greedy_output: 534,
         exaone4_5_builtin_mtp_keeps_greedy_output: 534,
