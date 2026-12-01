@@ -1468,9 +1468,60 @@ mod tests {
             row_major_tensor_core_matvecs_match_a_dense_matmul,
             tiled_iq4_ks_matches_the_row_major_weight,
             tiled_matvecs_share_one_inputs_quantized_activations,
-            expert_stacks_tile_on_cuda_and_read_back_as_their_blocks
+            expert_stacks_tile_on_cuda_and_read_back_as_their_blocks,
+            a_host_nvfp4_layer_moved_to_the_gpu_runs_as_gguf_blocks
         ]
     );
+
+    // a ModelOpt NVFP4 layer moved from the host onto a GPU without cuTile's NVFP4 (pre-Blackwell) runs as llama.cpp
+    // NVFP4 blocks, matching its own dequantized weight and tensor scale
+    #[cfg(feature = "cuda")]
+    fn a_host_nvfp4_layer_moved_to_the_gpu_runs_as_gguf_blocks() -> Result<()> {
+        use crate::{Nvfp4ActivationMode, Nvfp4Layer, Nvfp4LayerParts, QuantizeOntoGuard};
+        const ROWS: usize = 48;
+        const COLS: usize = 256;
+        const TENSOR_SCALE: f32 = 0.5;
+        let Ok(cuda) = Device::new_cuda(0) else {
+            eprintln!("SKIP: no CUDA device");
+            return Ok(());
+        };
+        if !crate::nvfp4::reads_gguf_blocks(&cuda) {
+            eprintln!("SKIP: cuTile runs NVFP4 on this device");
+            return Ok(());
+        }
+        let codes = (0..ROWS * COLS / 2)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect::<Vec<_>>();
+        let scales = (0..ROWS * COLS / crate::NVFP4_BLOCK_SIZE)
+            .map(|i| float8::F8E4M3::from_f32(0.25 + (i % 7) as f32 * 0.125))
+            .collect::<Vec<_>>();
+        let layer = Arc::new(Nvfp4Layer::from_parts(Nvfp4LayerParts {
+            weight: Tensor::from_vec(codes, (ROWS, COLS / 2), &Device::Cpu)?,
+            scales: Tensor::from_vec(scales, (ROWS, COLS / crate::NVFP4_BLOCK_SIZE), &Device::Cpu)?,
+            global_scales: Tensor::full(TENSOR_SCALE, ROWS, &Device::Cpu)?,
+            input_scale: None,
+            activation: Nvfp4ActivationMode::None,
+            bias: None,
+            dtype: DType::BF16,
+        })?);
+        let weight = layer.dequantize_w()?.to_dtype(DType::F32)?;
+        let moved = layer.apply_isq(
+            None,
+            cuda.clone(),
+            &std::sync::atomic::AtomicUsize::new(0),
+            None,
+            QuantizeOntoGuard::new(),
+        )?;
+        assert_eq!(moved.weight_dims(), Some(vec![ROWS, COLS]));
+        for batch in [1, 5] {
+            let xs = Tensor::randn(0f32, 1f32, (batch, COLS), &Device::Cpu)?;
+            let expected = xs.matmul(&weight.t()?)?;
+            let actual = moved.forward(&xs.to_dtype(DType::BF16)?.to_device(&cuda)?)?;
+            let similarity = cosine(&actual.to_device(&Device::Cpu)?, &expected)?;
+            assert!(similarity > 0.999, "batch {batch}: cosine {similarity}");
+        }
+        Ok(())
+    }
 
     // the tiled form is CUDA's alone: read back and moved off the GPU, a stack is its GGUF blocks again
     #[cfg(feature = "cuda")]
@@ -1619,14 +1670,15 @@ mod tests {
             assert!(diff.to_scalar::<f32>()? < 1e-6);
 
             let gpu = GgufRawMatMul::new(tiled, None);
-            // past 8 rows the matvec takes a second activation half: 9 and 12 leave it partial, 16 fills it
-            for batch in [1, 2, 3, 5, 8, 9, 12, 16, 33] {
+            // each 8 rows past the first take another activation half: 9, 12, 20 and 27 leave the last partial, 16, 24 and
+            // 32 fill it, 33 is past the matvec
+            for batch in [1, 2, 3, 5, 8, 9, 12, 16, 20, 24, 27, 32, 33] {
                 let xs = Tensor::randn(0f32, 1f32, (batch, cols), &Device::Cpu)?;
                 let expected = xs.matmul(&weight.t()?)?;
                 for dtype in [DType::F32, DType::BF16, DType::F16] {
                     let xs = xs.to_dtype(dtype)?.to_device(&cuda)?;
                     let mut outputs = vec![gpu.forward(&xs)?];
-                    if batch <= super::super::fast_mmvq::TENSOR_CORE_MAX_ROWS {
+                    if batch <= super::super::fast_mmvq::TILED_MAX_ROWS {
                         for cfg in 0..super::super::fast_mmvq::TILED_CONFIGS {
                             outputs.push(super::super::fast_mmvq::tiled_plain(&gpu.w, &xs, cfg)?);
                         }

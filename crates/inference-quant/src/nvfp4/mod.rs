@@ -243,9 +243,81 @@ impl Nvfp4Layer {
         if !vb.contains_tensor(spec.scale_names.weight) {
             return crate::make_dummy_or_error("nvfp4_linear", &vb, &[spec.scale_names.weight]);
         }
+        if !bias
+            && crate::shard_range(hints, &[out_dim, in_dim])?.is_none()
+            && in_dim.is_multiple_of(gguf_blocks::GGUF_BLOCK_VALUES)
+            && reads_gguf_blocks(vb.device())
+        {
+            return Self::gguf_block_linear(in_dim, out_dim, spec, vb);
+        }
         Ok(Arc::new(Self::load(
             in_dim, out_dim, spec, bias, hints, vb,
         )?))
+    }
+
+    // a dense layer with one tensor scale as GGUF blocks on `device`; None for stacks, biases and odd widths
+    fn gguf_blocks_onto(&self, device: &Device) -> Result<Option<Arc<dyn QuantMethod>>> {
+        let parts = &self.parts;
+        let Ok((_, half)) = parts.weight.dims2() else {
+            return Ok(None);
+        };
+        if parts.bias.is_some()
+            || !(half * VALUES_PER_BYTE).is_multiple_of(gguf_blocks::GGUF_BLOCK_VALUES)
+        {
+            return Ok(None);
+        }
+        let globals = parts.global_scales.flatten_all()?.to_vec1::<f32>()?;
+        let Some(&global_scale) = globals.first() else {
+            return Ok(None);
+        };
+        if globals.iter().any(|&g| g != global_scale) {
+            return Ok(None);
+        }
+        let weight = gguf_blocks::ModeloptNvfp4Weight {
+            weight: parts.weight.clone(),
+            scales: parts.scales.clone(),
+            global_scale,
+        };
+        Ok(Some(gguf_blocks::gguf_nvfp4_linear(&[weight], device)?.0))
+    }
+
+    // the stored codes and scales as llama.cpp NVFP4 blocks, run by the GGUF kernels on any CUDA arch
+    fn gguf_block_linear(
+        in_dim: usize,
+        out_dim: usize,
+        spec: Nvfp4LinearSpec,
+        vb: ShardedVarBuilder,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        let names = spec.scale_names;
+        let weight = vb.get_with_hints_dtype(
+            (out_dim, in_dim / VALUES_PER_BYTE),
+            names.weight,
+            Shard::default(),
+            DType::U8,
+        )?;
+        let scales = vb.get_with_hints_dtype(
+            (out_dim, in_dim / NVFP4_BLOCK_SIZE),
+            names.block_scale,
+            Shard::default(),
+            DType::F8E4M3,
+        )?;
+        let global = vb
+            .get_unchecked_dtype(names.global_scale, DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let [global] = global[..] else {
+            inference_tensor::bail!(
+                "NVFP4 `{}` has {} global scales, not one",
+                vb.prefix(),
+                global.len()
+            );
+        };
+        let weight = gguf_blocks::ModeloptNvfp4Weight {
+            weight,
+            scales,
+            global_scale: dequant_scale(global, spec.global_scale)?,
+        };
+        Ok(gguf_blocks::gguf_nvfp4_linear(&[weight], vb.device())?.0)
     }
 
     pub fn load_stacked(
@@ -689,6 +761,15 @@ impl Nvfp4Layer {
     }
 }
 
+// the cutile kernels need Blackwell; other CUDA devices read NVFP4 as GGUF blocks
+pub(crate) fn reads_gguf_blocks(device: &Device) -> bool {
+    #[cfg(all(feature = "cuda", feature = "cutile"))]
+    if let Device::Cuda(device) = device {
+        return !crate::cutile::nvfp4_supported(device);
+    }
+    device.is_cuda()
+}
+
 fn dequant_scale(scale: f32, convention: ScaleConvention) -> Result<f32> {
     let scale = match convention {
         ScaleConvention::Dequantize => scale,
@@ -727,6 +808,12 @@ impl QuantMethod for Nvfp4Layer {
         self.dequantize_block_scaled()?
             .broadcast_mul(&self.parts.global_scales.unsqueeze(D::Minus1)?)?
             .to_dtype(self.parts.dtype)
+    }
+
+    fn weight_dims(&self) -> Option<Vec<usize>> {
+        let mut dims = self.parts.weight.dims().to_vec();
+        *dims.last_mut()? *= VALUES_PER_BYTE;
+        Some(dims)
     }
 
     fn forward_raw(&self, x: &Tensor) -> Result<Tensor> {
@@ -1008,6 +1095,12 @@ impl QuantMethod for Nvfp4Layer {
         imatrix: Option<Vec<f32>>,
         guard: QuantizeOntoGuard,
     ) -> Result<Arc<dyn QuantMethod>> {
+        if dtype.is_none()
+            && reads_gguf_blocks(&device)
+            && let Some(linear) = self.gguf_blocks_onto(&device)?
+        {
+            return Ok(linear);
+        }
         if dtype.is_none() {
             return Ok(Arc::new(Self::from_normalized_parts(
                 Nvfp4LayerParts {
