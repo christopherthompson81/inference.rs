@@ -266,7 +266,7 @@ impl ModelLoaderConfig {
                 config.draft_head_isq = self.mtp_config.as_ref().and_then(|mtp| mtp.drafter_isq);
                 config
             }),
-            multi_row_decode: self.mtp_config.is_some(),
+            multi_row_decode: true,
             embeddings_on_host: self.embeddings_on_host,
             moe_expert_cache: self.moe_expert_cache,
         };

@@ -10,7 +10,7 @@ use crate::gguf::raw::{GgufRawMatMul, RawGgufTensor};
 use crate::{NVFP4_BLOCK_SIZE, QuantMethod};
 
 // a llama.cpp NVFP4 block: four 16-value sub-blocks, their scale bytes ahead of their nibbles
-const GGUF_BLOCK_VALUES: usize = 64;
+pub(crate) const GGUF_BLOCK_VALUES: usize = 64;
 const GGUF_SUB_BLOCKS: usize = GGUF_BLOCK_VALUES / NVFP4_BLOCK_SIZE;
 const SUB_BLOCK_BYTES: usize = NVFP4_BLOCK_SIZE / 2;
 

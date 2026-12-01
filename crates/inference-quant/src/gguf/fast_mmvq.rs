@@ -84,8 +84,11 @@ pub fn supports(dtype: impl Into<GgufType>) -> bool {
 
 /// Maximum flattened batch handled by the CUDA launcher table.
 pub const MMVQ_MAX_BATCH: usize = 8;
-/// Input rows the tensor-core matvec takes: two 8-row halves, each weight fragment feeding an mma per half.
+/// Input rows the row-major (Q4_K / Q6_K) tensor-core matvec takes: two 8-row halves, each weight fragment feeding an
+/// mma per half.
 pub const TENSOR_CORE_MAX_ROWS: usize = 16;
+/// Input rows the tile-ordered IQ4_KS matvec takes: up to four halves, a 4-sequence verify of 8 rows each.
+pub const TILED_MAX_ROWS: usize = 32;
 // input rows one half of the tensor-core matvec's activations holds (the mma's B columns)
 const TENSOR_CORE_HALF_ROWS: usize = 8;
 
@@ -121,14 +124,19 @@ pub fn prefers_fused_mmvq(dtype: impl Into<GgufType>, rows: usize) -> bool {
 /// rows of a type with one, the tensor-core matvec, which reads and decodes each weight block once for all rows.
 pub fn prefers_mmvq(dtype: impl Into<GgufType>, rows: usize) -> bool {
     let dtype = dtype.into();
-    prefers_fused_mmvq(dtype, rows) || rows <= TENSOR_CORE_MAX_ROWS && has_tensor_core_rows(dtype)
+    prefers_fused_mmvq(dtype, rows) || rows <= tensor_core_max_rows(dtype)
 }
 
-/// Whether a `dtype` weight has the tensor-core matvec for 1-16 input rows: tile-ordered IQ4_KS, or row-major Q4_K and
-/// Q6_K on a device that runs it (`plain` falls back to MMQ elsewhere).
-pub fn has_tensor_core_rows(dtype: impl Into<GgufType>) -> bool {
+/// The most input rows a `dtype` weight's tensor-core matvec takes; 0 without one.
+pub fn tensor_core_max_rows(dtype: impl Into<GgufType>) -> usize {
     let dtype = dtype.into();
-    dtype == GgufType::Iq4KsTiled || has_row_major_tensor_core_rows(dtype)
+    if dtype == GgufType::Iq4KsTiled {
+        TILED_MAX_ROWS
+    } else if has_row_major_tensor_core_rows(dtype) {
+        TENSOR_CORE_MAX_ROWS
+    } else {
+        0
+    }
 }
 
 fn has_row_major_tensor_core_rows(dtype: GgufType) -> bool {
@@ -504,16 +512,15 @@ pub fn plain<W: KernelWeight + ?Sized>(w: &W, xs: &Tensor) -> Result<Tensor> {
             "fast_mmvq: input dtype must be BF16, F16, or F32, got {input_ty:?}"
         );
     }
-    if (1..=TENSOR_CORE_MAX_ROWS).contains(&b_size) {
-        if dtype == GgufType::Iq4KsTiled {
-            let cfg = tiled_config(dev.cuda_stream().context().ordinal(), nrows, ncols, b_size);
-            return tiled_plain(w, xs, cfg);
-        }
-        if let Some(cfg) = row_major_tc_config(dtype, b_size, nrows, ncols)
-            && tensor_core_capable(&dev)
-        {
-            return tiled_plain(w, xs, cfg);
-        }
+    if dtype == GgufType::Iq4KsTiled && (1..=TILED_MAX_ROWS).contains(&b_size) {
+        let cfg = tiled_config(dev.cuda_stream().context().ordinal(), nrows, ncols, b_size);
+        return tiled_plain(w, xs, cfg);
+    }
+    if (1..=TENSOR_CORE_MAX_ROWS).contains(&b_size)
+        && let Some(cfg) = row_major_tc_config(dtype, b_size, nrows, ncols)
+        && tensor_core_capable(&dev)
+    {
+        return tiled_plain(w, xs, cfg);
     }
     // a shape the tensor-core matvec doesn't cover (Q6_K's head past 8 rows) and rows past dp4a's take MMQ
     if !prefers_fused_mmvq(dtype, b_size) {
@@ -2186,15 +2193,15 @@ fn tiled_config(ordinal: usize, nrows: usize, ncols: usize, rows: usize) -> i32 
         .map_or(0, |(_, cfg)| *cfg)
 }
 
-/// Times the tiled matvec's configs on a tile-ordered IQ4_KS weight at 8 and 16 rows (one and two input halves) and
-/// keeps the fastest of each for its shape.
+/// Times the tiled matvec's configs on a tile-ordered IQ4_KS weight at each input half count (8, 16, 24 and 32 rows)
+/// and keeps the fastest of each for its shape.
 pub(crate) fn tune_tiled<W: KernelWeight + ?Sized>(w: &W) -> Result<()> {
     let Device::Cuda(dev) = w.kernel_device() else {
         inference_tensor::bail!("tune_tiled: weight must live on CUDA");
     };
     let (nrows, ncols) = w.kernel_shape().dims2()?;
     let ordinal = dev.cuda_stream().context().ordinal();
-    for b_size in [TENSOR_CORE_HALF_ROWS, TENSOR_CORE_MAX_ROWS] {
+    for b_size in (TENSOR_CORE_HALF_ROWS..=TILED_MAX_ROWS).step_by(TENSOR_CORE_HALF_ROWS) {
         let key = (
             ordinal,
             nrows,
@@ -2270,7 +2277,7 @@ fn fastest_tiled_config<W: KernelWeight + ?Sized>(
 }
 
 // `plain` for a tile-ordered IQ4_KS or row-major Q4_K / Q6_K weight: the tensor-core matvec reads each weight block
-// once for all 1-8 rows
+// once for all its rows
 pub(crate) fn tiled_plain<W: KernelWeight + ?Sized>(
     w: &W,
     xs: &Tensor,
@@ -2289,9 +2296,10 @@ pub(crate) fn tiled_plain<W: KernelWeight + ?Sized>(
     let Storage::Cuda(xs_cuda) = &*xs_storage else {
         inference_tensor::bail!("fast_mmvq: input must live on CUDA");
     };
-    if b_size > TENSOR_CORE_MAX_ROWS {
+    let max_rows = tensor_core_max_rows(w.gguf_type());
+    if b_size > max_rows {
         inference_tensor::bail!(
-            "fast_mmvq: the tensor-core matvec takes 1..={TENSOR_CORE_MAX_ROWS} rows, got {b_size}"
+            "fast_mmvq: the tensor-core matvec takes 1..={max_rows} rows, got {b_size}"
         );
     }
     let scratch_bytes = tensor_core_scratch_bytes(ncols, b_size);

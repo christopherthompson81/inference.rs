@@ -1,4 +1,4 @@
-// Tensor-core matvec for 1-16 input rows over a tile-ordered weight: a warp multiplies 16 weight rows by every
+// Tensor-core matvec for 1-32 input rows over a tile-ordered weight: a warp multiplies 16 weight rows by every
 // input row's int8 activations (mmvq_tc_quantize) with one mma per 32 values and 8 input rows, so each weight tile
 // is read and decoded once whatever the row count (sm_80+). After ExLlamaV3's exl3_gemv_kernel.
 
@@ -7,8 +7,8 @@
 
 // weight rows one warp's mma covers
 #define MMVQ_TC_ROWS 16
-// input rows one mma covers; 9-16 rows take a second mma per weight fragment, over activations quantized as a second
-// 8-row half right after the first
+// input rows one mma covers; each further 8 rows (up to four halves) take another mma per weight fragment, over
+// activations quantized as the next 8-row half after the one before
 #define MMVQ_TC_HALF_ROWS 8
 
 // Tile-ordered IQ4_KS (`iq4_ks_tiled`), the bytes of 16 rows regrouped so a warp reads the mma's A fragments with
@@ -196,18 +196,26 @@ static __global__ void __launch_bounds__(KSPLIT *WARP_SIZE)
 #endif
 }
 
-template <typename dst_t, int KSPLIT, int GROUPS, int PREFETCH>
+template <typename dst_t, int KSPLIT, int GROUPS, int PREFETCH, int HALVES>
 static void launch_mmvq_tc_cfg(const void *vx, const void *vy, void *dst, int ncols_x, int nrows_x,
                                 int stride_col_dst, int b_size, cudaStream_t stream) {
   const int ngroups = (nrows_x + MMVQ_TC_ROWS - 1) / MMVQ_TC_ROWS;
   const dim3 grid((ngroups + GROUPS - 1) / GROUPS, 1, 1);
   const dim3 block(WARP_SIZE, KSPLIT, 1);
-  if (b_size > MMVQ_TC_HALF_ROWS) {
-    mmvq_tc_iq4_ks_kernel<dst_t, KSPLIT, GROUPS, PREFETCH, 2><<<grid, block, 0, stream>>>(
-        (const char *)vx, vy, (dst_t *)dst, ncols_x, nrows_x, stride_col_dst, b_size);
-  } else {
-    mmvq_tc_iq4_ks_kernel<dst_t, KSPLIT, GROUPS, PREFETCH, 1><<<grid, block, 0, stream>>>(
-        (const char *)vx, vy, (dst_t *)dst, ncols_x, nrows_x, stride_col_dst, b_size);
+  mmvq_tc_iq4_ks_kernel<dst_t, KSPLIT, GROUPS, PREFETCH, HALVES><<<grid, block, 0, stream>>>(
+      (const char *)vx, vy, (dst_t *)dst, ncols_x, nrows_x, stride_col_dst, b_size);
+}
+
+// 17-32 rows (a batched verify): three or four halves' accumulators and activations leave room for one or two row
+// groups and a short prefetch
+template <typename dst_t, int HALVES>
+static void launch_mmvq_tc_wide(const void *vx, const void *vy, void *dst, int ncols_x, int nrows_x,
+                                int stride_col_dst, int b_size, int cfg, cudaStream_t s) {
+  switch (cfg) {
+  case 1: launch_mmvq_tc_cfg<dst_t, 8, 1, 3, HALVES>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); return;
+  case 2: launch_mmvq_tc_cfg<dst_t, 8, 2, 1, HALVES>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); return;
+  case 3: launch_mmvq_tc_cfg<dst_t, 8, 2, 2, HALVES>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); return;
+  default: launch_mmvq_tc_cfg<dst_t, 8, 1, 2, HALVES>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); return;
   }
 }
 
@@ -217,21 +225,29 @@ template <typename dst_t>
 static void launch_mmvq_tc_iq4_ks(const void *vx, const void *vy, void *dst, int ncols_x, int nrows_x,
                                    int stride_col_dst, int b_size, int cfg, void *stream) {
   cudaStream_t s = static_cast<cudaStream_t>(stream);
+  if (b_size > 3 * MMVQ_TC_HALF_ROWS) {
+    launch_mmvq_tc_wide<dst_t, 4>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, cfg, s);
+    return;
+  }
+  if (b_size > 2 * MMVQ_TC_HALF_ROWS) {
+    launch_mmvq_tc_wide<dst_t, 3>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, cfg, s);
+    return;
+  }
   // two input halves double the accumulators and the activations in flight: more row groups per warp, a shallower
   // prefetch (RTX 3090 at 16 rows: FFN and ssm_out 8x2x3, attn_qkv 8x4x1)
   if (b_size > MMVQ_TC_HALF_ROWS) {
     switch (cfg) {
-    case 1: launch_mmvq_tc_cfg<dst_t, 8, 4, 1>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); return;
-    case 2: launch_mmvq_tc_cfg<dst_t, 8, 4, 2>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); return;
-    case 3: launch_mmvq_tc_cfg<dst_t, 8, 2, 2>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); return;
-    default: launch_mmvq_tc_cfg<dst_t, 8, 2, 3>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); return;
+    case 1: launch_mmvq_tc_cfg<dst_t, 8, 4, 1, 2>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); return;
+    case 2: launch_mmvq_tc_cfg<dst_t, 8, 4, 2, 2>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); return;
+    case 3: launch_mmvq_tc_cfg<dst_t, 8, 2, 2, 2>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); return;
+    default: launch_mmvq_tc_cfg<dst_t, 8, 2, 3, 2>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); return;
     }
   }
   switch (cfg) {
-  case 1: launch_mmvq_tc_cfg<dst_t, 8, 1, 6>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); break;
-  case 2: launch_mmvq_tc_cfg<dst_t, 8, 4, 2>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); break;
-  case 3: launch_mmvq_tc_cfg<dst_t, 8, 1, 4>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); break;
-  default: launch_mmvq_tc_cfg<dst_t, 8, 2, 4>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); break;
+  case 1: launch_mmvq_tc_cfg<dst_t, 8, 1, 6, 1>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); break;
+  case 2: launch_mmvq_tc_cfg<dst_t, 8, 4, 2, 1>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); break;
+  case 3: launch_mmvq_tc_cfg<dst_t, 8, 1, 4, 1>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); break;
+  default: launch_mmvq_tc_cfg<dst_t, 8, 2, 4, 1>(vx, vy, dst, ncols_x, nrows_x, stride_col_dst, b_size, s); break;
   }
 }
 

@@ -1024,6 +1024,10 @@ impl RowParallelLayer {
 }
 
 impl QuantMethod for RowParallelLayer {
+    fn weight_dims(&self) -> Option<Vec<usize>> {
+        self.weight.weight_dims()
+    }
+
     fn new(_method: QuantMethodConfig) -> Result<Self>
     where
         Self: Sized,
@@ -1585,6 +1589,10 @@ pub struct PackedLinear {
 pub type PackedColumnParallel = PackedLinear;
 
 impl QuantMethod for ColumnParallelLayer {
+    fn weight_dims(&self) -> Option<Vec<usize>> {
+        self.weight.weight_dims()
+    }
+
     #[cfg(feature = "cuda")]
     fn exl3_layer(&self) -> Option<&crate::exl3::Exl3Layer> {
         self.bias
@@ -2017,6 +2025,10 @@ impl ReplicatedLayer {
 }
 
 impl QuantMethod for ReplicatedLayer {
+    fn weight_dims(&self) -> Option<Vec<usize>> {
+        self.0.weight_dims()
+    }
+
     #[cfg(feature = "cuda")]
     fn exl3_layer(&self) -> Option<&crate::exl3::Exl3Layer> {
         self.0.exl3_layer()

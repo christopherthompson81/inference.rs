@@ -1908,8 +1908,8 @@ mod bench {
         "blk.0.ssm_out.weight",
         "output.weight",
     ];
-    // decode, 1-8 row verifies, and the 9-16 row ones only the tensor-core matvec takes past dp4a's 8
-    const ROWS: [usize; 11] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16];
+    // decode, 1-8 row verifies, and the 9-32 row ones only the tensor-core matvec takes past dp4a's 8
+    const ROWS: [usize; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32];
     // comma-separated row counts in place of ROWS
     const ROWS_ENV: &str = "GGUF_BENCH_ROWS";
     const WARMUP: usize = 5;
@@ -1965,7 +1965,7 @@ mod bench {
                 let xs =
                     Tensor::randn(0f32, 1., (rows, in_features), &dev)?.to_dtype(DType::BF16)?;
                 let mmvq =
-                    if rows <= fast_mmvq::MMVQ_MAX_BATCH || fast_mmvq::has_tensor_core_rows(ty) {
+                    if rows <= fast_mmvq::MMVQ_MAX_BATCH.max(fast_mmvq::tensor_core_max_rows(ty)) {
                         time(&dev, || fast_mmvq::plain(&weight, &xs))?
                     } else {
                         f64::NAN
@@ -1991,7 +1991,7 @@ mod bench {
                             us / one
                         )
                     }
-                    None if fast_mmvq::has_tensor_core_rows(ty) => {
+                    None if rows <= fast_mmvq::tensor_core_max_rows(ty) => {
                         let reference = plain(&weight, &xs)?.to_dtype(DType::F32)?;
                         let out = fast_mmvq::tiled_plain(&weight, &xs, 0)?.to_dtype(DType::F32)?;
                         let err = (&out - &reference)?.abs()?.max_all()?.to_scalar::<f32>()?
