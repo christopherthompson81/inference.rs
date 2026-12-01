@@ -74,3 +74,27 @@ per half), which grows with the half count, not by the weight read. A large furt
 per-mma path (e.g. weights dequantized to f16 once and an f16 mma accumulating across blocks), a kernel rewrite.
 
 Stopped here at the user's request: the runs held most of the card, which also drives the desktop.
+
+## Run 5 - 2026-12-01 16:30
+
+Question: for a classification workload (~1.2K-token prompt, thinking with a 2048-token budget, a json_schema answer;
+~1.5-1.8K completion tokens a request), where does total throughput stop rising with concurrency? `wbench.py URL N`
+sends 2N requests at concurrency N (temperature 0.6); manager loads with `max_seqs: 16`, 64K paged context, q8 KV.
+`gen` = Unsloth's IQ4_XS (row-major, no tiled matvec), A = recipe A (IQ4_KS, tiled); drafter = DFlash 2 q8_0, 7,
+auto depth. Build: master 0e23987bc (#1105) plus the packed multimodal prefix fix.
+
+| total tok/s | N=1 | 2 | 4 | 6 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|---|
+| gen + drafter | 103 | 190 | 159 | 159 | 148 | 154 | 159 |
+| gen, no drafter | 41 | 62 | 88 | 124 | 142 | 188 | 224 |
+| A, no drafter | 42 | 43 | 98 | 148 | 190 | 209 | 287 |
+| A + drafter (48K) | 110 | 108 | 106 | 109 | 105 | - | - |
+
+The drafter peaks at 2 sequences and loses past it (verify rows of IQ4_XS go to MMQ, and acceptance on thinking text
+is lower than on code). Without it throughput still rises at 16 on both quants; A's tiled matvec gives 28% more than
+IQ4_XS there. A + drafter is a memory limit, not batching: with the vision projector loaded beside the desktop's ~0.8 GB
+the recurrent state fit one slot (`fitted_seqs=1` in the log), so it served one request at a time. Peak VRAM ~22.3 GB.
+
+Bug found on the way: recipe A loads as multimodal (its folder holds the projector), and two prompts with a prefix
+hit packed together failed with "Qwen packed multimodal prefill requires the complete prompt" (HTTP 500). Fixed on
+branch fix/qwen-vl-packed-prefix with a tiny-model test that fails without it.
