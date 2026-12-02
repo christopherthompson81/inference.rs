@@ -99,6 +99,7 @@ fn split_paged_config(
     let mut split = PagedAttentionConfig::new(config.block_size, mem_gpu, config.cache_type)?;
     split.serving_capacity = config.serving_capacity;
     split.base_device_memory_reservation_bytes = config.base_device_memory_reservation_bytes;
+    split.drafter_windows = config.drafter_windows;
     split.primary_activation_memory_reservation_bytes =
         config.primary_activation_memory_reservation_bytes;
     split.mapped_activation_memory_reservation_bytes =

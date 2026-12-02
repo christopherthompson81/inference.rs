@@ -224,35 +224,30 @@ pub fn reserve_external_mtp_memory_with_runtime(
         .saturating_sub(drafter_host)
         .checked_add(drafter_runtime)
         .ok_or_else(|| anyhow::anyhow!("external MTP memory reservation overflow"))?;
+    let cache_config = cache_config.with_base_device_memory_reservation(bytes)?;
+    // the windows follow the sequences the recurrent pool fits; one sequence's are reserved with the weights
     #[cfg(all(feature = "cuda", feature = "drafters", target_family = "unix"))]
-    let bytes = if device.is_cuda() {
-        if let Some(serving_capacity) = cache_config.serving_capacity {
-            let (sequence_capacity, retained_prefixes) = super::dflash::windowed_kv_capacities(
-                serving_capacity,
-                crate::kv_cache::recurrent_pool_capacity(
-                    serving_capacity,
-                    cache_config.recurrent_snapshot_slots,
-                ),
-                runtime.prefix_cache_capacity(),
+    if device.is_cuda() && cache_config.serving_capacity.is_some() {
+        let bytes_per_window = super::dflash::windowed_kv_cache_size_in_bytes(
+            &local_mtp,
+            1,
+            0,
+            crate::paged_attention::DEFAULT_PAGED_ATTENTION_BLOCK_SIZE,
+        )?;
+        if bytes_per_window > 0 {
+            let mut windows = inference_nn::paged_attention::DrafterWindows {
+                bytes_per_window,
+                prefix_cache_capacity: runtime.prefix_cache_capacity(),
+                reserved_bytes: 0,
+            };
+            windows.reserved_bytes = windows.bytes(
+                1,
+                crate::kv_cache::recurrent_pool_capacity(1, cache_config.recurrent_snapshot_slots),
             );
-            let cache_bytes = super::dflash::windowed_kv_cache_size_in_bytes(
-                &local_mtp,
-                sequence_capacity,
-                retained_prefixes,
-                crate::paged_attention::DEFAULT_PAGED_ATTENTION_BLOCK_SIZE,
-            )?;
-            bytes
-                .checked_add(cache_bytes)
-                .ok_or_else(|| anyhow::anyhow!("external MTP memory reservation overflow"))?
-        } else {
-            bytes
+            return Ok(Some(cache_config.with_drafter_windows(windows)?));
         }
-    } else {
-        bytes
-    };
-    Ok(Some(
-        cache_config.with_base_device_memory_reservation(bytes)?,
-    ))
+    }
+    Ok(Some(cache_config))
 }
 
 fn build_hf_api(id: &str, revision: &str) -> inference_tensor::Result<ApiRepo> {

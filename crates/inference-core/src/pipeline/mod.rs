@@ -522,11 +522,25 @@ struct RecurrentBudgetContext<'a> {
     deferred_spec: Option<GdnDeferredStateSpec>,
 }
 
-// One device's budget, its deferred bytes per slot, and whether the slot count may be capped there.
+// One device's budget, its deferred bytes per slot, whether the slot count may be capped there, and whether it is the
+// primary device (which holds a drafter's windows).
 struct DeviceRecurrentBudget {
     budget: RecurrentCheckpointBudget,
     deferred_slot_bytes: usize,
     capped: bool,
+    primary: bool,
+}
+
+impl DeviceRecurrentBudget {
+    // The budget with a drafter's windows for the slots being fitted held back on the primary device.
+    fn beside_windows(&self, window_bytes: usize) -> RecurrentCheckpointBudget {
+        let mut budget = self.budget;
+        if self.primary {
+            budget.future_reserved_bytes =
+                budget.future_reserved_bytes.saturating_add(window_bytes);
+        }
+        budget
+    }
 }
 
 // One budget per device that holds recurrent state, for a layout of `capacity` slots.
@@ -570,7 +584,8 @@ fn recurrent_budgets(
                     "recurrent device is missing from the snapshot memory inventory",
                 )
             })?;
-        let reserved_bytes = if device.same_device(primary_device) {
+        let primary = device.same_device(primary_device);
+        let reserved_bytes = if primary {
             reservations.primary_device_bytes
         } else {
             reservations.secondary_device_bytes
@@ -614,6 +629,7 @@ fn recurrent_budgets(
             budget,
             deferred_slot_bytes,
             capped,
+            primary,
         });
     }
     Ok(budgets)
@@ -687,17 +703,16 @@ struct RecurrentReservationInputs {
     model_dtype: DType,
 }
 
-// The most sequence slots (with the graph pad) up to `requested` whose pool, snapshots included, fits `fitted_pool`.
-fn capacity_beside_snapshots(
+// The most sequence slots (with the graph pad) up to `requested` that fit, at least one sequence and the pad.
+fn largest_fitting_capacity(
     requested: usize,
-    fitted_pool: usize,
-    pool_of: impl Fn(usize) -> usize,
-) -> usize {
+    mut fits: impl FnMut(usize) -> Result<bool>,
+) -> Result<usize> {
     let mut capacity = requested;
-    while capacity > RECURRENT_GRAPH_PAD_SLOTS + 1 && pool_of(capacity) > fitted_pool {
+    while capacity > RECURRENT_GRAPH_PAD_SLOTS + 1 && !fits(capacity)? {
         capacity -= 1;
     }
-    capacity
+    Ok(capacity)
 }
 
 fn reserve_recurrent_serving_capacity(
@@ -759,20 +774,30 @@ fn reserve_recurrent_serving_capacity(
         ),
         None => capacity,
     };
-    // the whole pool fits beside the KV floor, so sequences give way before the snapshots overrun the requested context
-    let requested_pool = pool_of(requested_capacity);
-    let mut fitted_pool = requested_pool;
-    for device in budget(requested_pool)? {
-        if device.capped {
+    // the whole pool and the drafter's windows fit beside the KV floor, so sequences give way before the snapshots or
+    // windows overrun the requested context
+    let windows_of = |capacity: usize| {
+        paged_attn_config
+            .drafter_window_extra_bytes(capacity - RECURRENT_GRAPH_PAD_SLOTS, pool_of(capacity))
+    };
+    let devices = budget(pool_of(requested_capacity))?;
+    let fits = |capacity: usize| -> Result<bool> {
+        for device in devices.iter().filter(|device| device.capped) {
             let slot = RecurrentSlotBytes {
                 layout_lanes,
                 deferred: device.deferred_slot_bytes,
             };
-            fitted_pool =
-                fitted_pool.min(automatic_recurrent_capacity_budget(device.budget, slot)?);
+            let fitted_pool = automatic_recurrent_capacity_budget(
+                device.beside_windows(windows_of(capacity)),
+                slot,
+            )?;
+            if pool_of(capacity) > fitted_pool {
+                return Ok(false);
+            }
         }
-    }
-    let capacity = capacity_beside_snapshots(requested_capacity, fitted_pool, pool_of);
+        Ok(true)
+    };
+    let capacity = largest_fitting_capacity(requested_capacity, fits)?;
     if capacity < requested_capacity {
         tracing::warn!(
             max_num_seqs = serving_capacity,
@@ -791,7 +816,9 @@ fn reserve_recurrent_serving_capacity(
     let checkpoint_lanes = if auto_lanes {
         let mut lanes = paged_attn_config.recurrent_checkpoint_lanes;
         for device in budget(pool_capacity)? {
-            lanes = lanes.min(automatic_recurrent_checkpoint_lane_budget(device.budget)?);
+            lanes = lanes.min(automatic_recurrent_checkpoint_lane_budget(
+                device.beside_windows(windows_of(capacity)),
+            )?);
         }
         lanes
     } else {
@@ -814,6 +841,22 @@ fn reserve_recurrent_serving_capacity(
             .hybrid()
             .reserve_recurrent_layout(pool_capacity, checkpoint_lanes)?
     })
+}
+
+/// Drafter window bytes past the base reservation for the sequences and recurrent slots the load fitted.
+pub(crate) fn fitted_drafter_window_extra_bytes(
+    cache: &EitherCache,
+    paged_attn_config: PagedAttentionConfig,
+) -> usize {
+    if !cache.is_hybrid() {
+        return paged_attn_config.requested_drafter_window_extra_bytes();
+    }
+    let hybrid = cache.hybrid();
+    let recurrent = hybrid.recurrent_capacity();
+    let serving = hybrid
+        .fitted_serving_capacity()
+        .unwrap_or_else(|| recurrent.saturating_sub(RECURRENT_GRAPH_PAD_SLOTS));
+    paged_attn_config.drafter_window_extra_bytes(serving, recurrent)
 }
 
 fn uses_recurrent_transition_log(cache: &EitherCache) -> bool {
@@ -1858,13 +1901,13 @@ mod tests {
     use crate::model::decode_positions_tensor;
 
     use super::{
-        ModelForwardContext, RECURRENT_GRAPH_PAD_SLOTS, RecurrentCheckpointBudget,
-        RecurrentReservationInputs, RecurrentSlotBytes, automatic_recurrent_capacity_budget,
-        automatic_recurrent_checkpoint_lane_budget, capacity_beside_snapshots,
-        effective_recurrent_checkpoint_lanes, next_pipeline_prompt_chunk_group,
-        prompt_chunk_is_final, recurrent_batch_kind_for_input, recurrent_kv_floor_bytes,
-        reserve_recurrent_serving_capacity, resolve_lora_execution, should_sample_step,
-        should_try_speculative_sampling,
+        DeviceRecurrentBudget, ModelForwardContext, RECURRENT_GRAPH_PAD_SLOTS,
+        RecurrentCheckpointBudget, RecurrentReservationInputs, RecurrentSlotBytes,
+        automatic_recurrent_capacity_budget, automatic_recurrent_checkpoint_lane_budget,
+        effective_recurrent_checkpoint_lanes, largest_fitting_capacity,
+        next_pipeline_prompt_chunk_group, prompt_chunk_is_final, recurrent_batch_kind_for_input,
+        recurrent_kv_floor_bytes, reserve_recurrent_serving_capacity, resolve_lora_execution,
+        should_sample_step, should_try_speculative_sampling, steady_recurrent_layout_budget,
     };
     use crate::gdn::RecurrentBatchKind;
     use crate::model::{ForwardCache, LogitsSelection};
@@ -2135,22 +2178,63 @@ mod tests {
         let pool_of =
             |capacity: usize| crate::kv_cache::recurrent_pool_capacity(capacity - pad, Some(1));
         let requested = 4 + pad;
+        let beside = |fitted_pool: usize, pool_of: &dyn Fn(usize) -> usize| {
+            largest_fitting_capacity(requested, |capacity| Ok(pool_of(capacity) <= fitted_pool))
+                .unwrap()
+        };
         // the pool holds the sequences, the pad and one snapshot slot; a fit one short of that drops a sequence
-        assert_eq!(
-            capacity_beside_snapshots(requested, pool_of(requested), pool_of),
-            requested
-        );
-        assert_eq!(
-            capacity_beside_snapshots(requested, pool_of(requested) - 1, pool_of),
-            requested - 1
-        );
-        assert!(pool_of(capacity_beside_snapshots(requested, 4, pool_of)) <= 4);
+        assert_eq!(beside(pool_of(requested), &pool_of), requested);
+        assert_eq!(beside(pool_of(requested) - 1, &pool_of), requested - 1);
+        assert!(pool_of(beside(4, &pool_of)) <= 4);
         // a fit below one sequence's pool still serves one sequence
-        assert_eq!(capacity_beside_snapshots(requested, 0, pool_of), pad + 1);
+        assert_eq!(beside(0, &pool_of), pad + 1);
         // without snapshot slots the pool is the sequences
-        assert_eq!(
-            capacity_beside_snapshots(requested, 3 + pad, |capacity| capacity),
-            3 + pad
+        assert_eq!(beside(3 + pad, &|capacity| capacity), 3 + pad);
+    }
+
+    // A drafter's windows were once reserved for every requested sequence before the pool was fitted, so the fit cut
+    // sequences to make room for windows they would never use; each sequence now brings its own.
+    #[test]
+    fn drafter_windows_are_fitted_with_the_sequences_that_use_them() {
+        const MIB: usize = 1024 * 1024;
+        let pad = RECURRENT_GRAPH_PAD_SLOTS;
+        let pool_of =
+            |capacity: usize| crate::kv_cache::recurrent_pool_capacity(capacity - pad, Some(1));
+        let requested = 16 + pad;
+        let mut windows = inference_nn::paged_attention::DrafterWindows {
+            bytes_per_window: 82 * MIB,
+            prefix_cache_capacity: 2,
+            reserved_bytes: 0,
+        };
+        windows.reserved_bytes = windows.bytes(1, pool_of(1 + pad));
+        let device = DeviceRecurrentBudget {
+            budget: RecurrentCheckpointBudget {
+                future_reserved_bytes: 4 * 1024 * MIB,
+                ..measured_27b_budget(pool_of(requested))
+            },
+            deferred_slot_bytes: 6_328_512,
+            capped: true,
+            primary: true,
+        };
+        let slot = RecurrentSlotBytes {
+            layout_lanes: 1,
+            deferred: device.deferred_slot_bytes,
+        };
+        let fit = |windows_of: &dyn Fn(usize) -> usize| {
+            largest_fitting_capacity(requested, |capacity| {
+                let budget = device.beside_windows(windows_of(capacity));
+                Ok(pool_of(capacity) <= automatic_recurrent_capacity_budget(budget, slot)?)
+            })
+            .unwrap()
+        };
+        let upfront = windows.extra_bytes(16, pool_of(requested));
+        let per_sequence = fit(&|capacity| windows.extra_bytes(capacity - pad, pool_of(capacity)));
+        assert!(per_sequence > fit(&|_| upfront));
+        let pool_bytes = pool_of(per_sequence) * (154_927_104 + slot.deferred);
+        let window_bytes = windows.extra_bytes(per_sequence - pad, pool_of(per_sequence));
+        assert!(
+            pool_bytes + window_bytes
+                <= steady_recurrent_layout_budget(&device.budget, 9 * 154_927_104)
         );
     }
 

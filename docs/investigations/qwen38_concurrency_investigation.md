@@ -98,3 +98,57 @@ the recurrent state fit one slot (`fitted_seqs=1` in the log), so it served one 
 Bug found on the way: recipe A loads as multimodal (its folder holds the projector), and two prompts with a prefix
 hit packed together failed with "Qwen packed multimodal prefill requires the complete prompt" (HTTP 500). Fixed on
 branch fix/qwen-vl-packed-prefix with a tiny-model test that fails without it.
+
+## Run 6 - 2026-12-02 (log reading, no run)
+
+Question: why does the drafter stop scaling past 2 sequences in Run 5? Read the Run 5 server logs (`wb_gen_auto.log`,
+`wb_A_auto.log`, `wb_gen_plain.log`).
+
+Correction to Run 5: the drafter loads never batched more than 2. `gen + drafter` logged `fitted_seqs=2` (scheduler
+`max_num_seqs=2`, never more than "2 running"); A + drafter fitted 1. The N=4..16 drafter columns measure 2 (or 1)
+sequences plus queueing, not the drafter at that batch. The MMQ explanation for the drop past 2 is unproven.
+
+Where the memory went (gen + drafter, 64K q8 KV, max_seqs 16):
+
+| item | drafter load | plain load |
+|---|---|---|
+| post-load reservation | 4496 MB | 0 |
+| paged KV | 2176 MB | 2176 MB |
+| recurrent pool | capacity 4, 8 transition lanes | capacity 17 |
+
+The 4496 MB is the drafter (1806 MiB q8_0 UQFF) plus its windowed KV sized in `speculative/config.rs` from the
+requested `serving_capacity` (16 + pad live windows, 16 retained prefixes, 66 pages each). The recurrent fit then runs
+beside that reservation and cuts sequences to 2, and DFlash builds its pool for `live_sequence_capacity=3`,
+`retained_prefixes=2`: roughly 2 GB of the reservation is never used.
+
+Next: size the drafter's window pool together with the recurrent fit (or re-fit it after), then rerun the sweep with
+the drafter at 1-16. The autotuner already times each (batch, depth) and can choose depth 0, so once more sequences fit
+it should fall back toward plain decode where verify rows stop paying.
+
+## Run 7 - 2026-12-02 04:30
+
+Change (branch fix/drafter-window-fit): the drafter's windows are no longer reserved for every requested sequence up
+front. One sequence's windows stay in the base reservation; the recurrent fit holds back the rest per candidate
+capacity (`DrafterWindows` on the paged config), and the KV planner reserves them for the sequences that fit. Recipe A
+text-only + DFlash 2 q8_0 (7, auto), 64K q8, `max_seqs: 16`, `wbench.py` as Run 5. Desktop ~1.2 GB.
+
+Load: post-load reservation 4496 -> 3877 MB, `fitted_seqs` 1 -> 10, DFlash windows for 11 live. VRAM after load 22.8 GB.
+
+| A + drafter, total tok/s | N=1 | 2 | 4 | 6 |
+|---|---|---|---|---|
+| Run 5 (fitted 1) | 110 | 108 | 106 | 109 |
+| max_seqs 16 (fitted 10) | 138 | 210 / OOM | - | - |
+| max_seqs 6 | 133 | 169 | 248 | 239 |
+| A plain (Run 5) | 42 | 43 | 98 | 148 |
+
+With the drafter batching, A + drafter at 4 sequences gives 248 tok/s against 98 plain (and 190 at N=8 plain).
+
+Problem: with the fit binding at 10, the first N=2 run failed a step with CUDA_ERROR_OUT_OF_MEMORY (a rerun at N=2
+passed at 23.56 GB on the card). The old over-reservation (~2 GB of windows never built) had been the headroom for
+what the fit does not count. VRAM over the max_seqs 6 sweep: 21.63 GB after load, 22.37 (N=1), 22.38 (N=2), 22.92
+(N=4), 23.65 (N=6): the runtime grows ~2 GB with the step batch. Qwen3.5's prompt activation estimate is ~398 KB a
+token (66 KiB + 19 x 17408), so a 4096-token batched prompt step is ~1.6 GB, which the recurrent fit never holds back
+(its future reservation carries 48 MB of predicted activations).
+
+Next: hold back a batched prompt step's activations in the recurrent fit (or cap the batched prompt tokens), then
+sweep again.

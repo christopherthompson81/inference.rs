@@ -2620,30 +2620,7 @@ pub fn peek_config(config: &MtpConfig) -> Result<Option<DFlashConfig>> {
         .map_err(inference_tensor::Error::msg)
 }
 
-/// Live slots and retained prefixes of the windowed pool beside a recurrent pool of `recurrent_capacity` slots serving
-/// `serving_capacity` sequences: a prefix restore needs the target's GDN snapshot too, and those share that pool.
-pub fn windowed_kv_capacities(
-    serving_capacity: usize,
-    recurrent_capacity: usize,
-    prefix_cache_capacity: usize,
-) -> (usize, usize) {
-    let pad = inference_nn::kv_cache::RECURRENT_GRAPH_PAD_SLOTS;
-    let snapshots = recurrent_capacity.saturating_sub(pad);
-    (
-        serving_capacity.saturating_add(pad),
-        prefix_cache_capacity.min(snapshots),
-    )
-}
-
-#[cfg(all(feature = "cuda", target_family = "unix"))]
-pub fn windowed_kv_checkpoint_capacity(retained_prefixes: usize) -> Result<usize> {
-    if retained_prefixes == 0 {
-        return Ok(0);
-    }
-    retained_prefixes
-        .checked_add(1)
-        .ok_or_else(|| inference_tensor::Error::msg("DFlash prefix checkpoint capacity overflow"))
-}
+pub use inference_nn::kv_cache::{windowed_kv_capacities, windowed_kv_checkpoint_capacity};
 
 // Whether fattn reads the windowed pool: its head dim on a Turing+ device, and non-causal windows no narrower than a
 // draft block (fattn bounds a non-causal window on the left only; a wider block would see too far right)
@@ -5546,6 +5523,8 @@ mod tests {
     use inference_quant::QuantMethod;
     use inference_tensor::{D, DType, Device, Result, Tensor};
 
+    #[cfg(all(feature = "cuda", target_family = "unix"))]
+    use super::windowed_kv_fits_fattn;
     use super::{
         ADAPT_FULL_DEPTH_MAX_BATCH, CandidateSelector, DEFAULT_BLOCK_SIZE, DFlashConfig,
         DFlashGraphHostInput, DFlashSamplingInputs, DFlashSequenceEviction, MarkovHead,
@@ -5558,8 +5537,6 @@ mod tests {
     };
     #[cfg(feature = "cuda")]
     use super::{CandidateSelectorCudaSpec, validate_candidate_selector_cuda};
-    #[cfg(all(feature = "cuda", target_family = "unix"))]
-    use super::{windowed_kv_checkpoint_capacity, windowed_kv_fits_fattn};
     #[cfg(feature = "cuda")]
     use inference_nn::cuda::graph_capture::{
         CUDA_GRAPH_MAX_BATCH_BUCKET, CudaGraphComponent, cuda_graph_precapture_batches,
@@ -5567,15 +5544,6 @@ mod tests {
     use inference_nn::layers::{YarnRopeConfig, yarn_inv_freq_and_attention_factor};
     use inference_nn::speculative::MtpDraftSamplingMethod;
     use inference_nn::speculative::{SpeculativeGraphPlan, SpeculativePrefixReplay};
-
-    // Live slots follow the served sequences; retained prefixes stop at the GDN snapshots a restore also needs
-    #[test]
-    fn windowed_kv_capacities_follow_the_served_sequences_and_gdn_snapshots() {
-        assert_eq!(super::windowed_kv_capacities(4, 9, 16), (5, 8));
-        assert_eq!(super::windowed_kv_capacities(1, 9, 4), (2, 4));
-        assert_eq!(super::windowed_kv_capacities(16, 17, 16), (17, 16));
-        assert_eq!(super::windowed_kv_capacities(4, 9, 0), (5, 0));
-    }
 
     #[cfg(all(feature = "cuda", target_family = "unix"))]
     #[test]
@@ -5593,15 +5561,6 @@ mod tests {
         ));
         assert!(!windowed_kv_fits_fattn(128, 16, [(true, None)]));
         assert!(!windowed_kv_fits_fattn(40, 16, [(true, Some(8))]));
-    }
-
-    #[cfg(all(feature = "cuda", target_family = "unix"))]
-    #[test]
-    fn prefix_checkpoint_capacity_includes_transactional_staging() -> Result<()> {
-        assert_eq!(windowed_kv_checkpoint_capacity(0)?, 0);
-        assert_eq!(windowed_kv_checkpoint_capacity(16)?, 17);
-        assert!(windowed_kv_checkpoint_capacity(usize::MAX).is_err());
-        Ok(())
     }
 
     #[cfg(feature = "cuda")]

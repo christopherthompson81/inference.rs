@@ -270,6 +270,34 @@ pub struct PagedAttentionConfig {
     pub speculative_query_rows: usize,
     /// The proposer picks its depth per step, so the shallower depths' verify graphs are captured beside the full one's.
     pub speculative_auto_depth: bool,
+    /// A drafter's KV windows, reserved for the sequences the recurrent pool fits rather than the requested ones.
+    pub drafter_windows: Option<DrafterWindows>,
+}
+
+/// A drafter's KV window pool: one window per live sequence and per retained prefix, `reserved_bytes` of it already in
+/// the base reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrafterWindows {
+    pub bytes_per_window: usize,
+    pub prefix_cache_capacity: usize,
+    pub reserved_bytes: usize,
+}
+
+impl DrafterWindows {
+    pub fn bytes(&self, serving_capacity: usize, recurrent_capacity: usize) -> usize {
+        crate::kv_cache::windowed_kv_slots(
+            serving_capacity,
+            recurrent_capacity,
+            self.prefix_cache_capacity,
+        )
+        .saturating_mul(self.bytes_per_window)
+    }
+
+    /// The pool's bytes past what the base reservation already holds.
+    pub fn extra_bytes(&self, serving_capacity: usize, recurrent_capacity: usize) -> usize {
+        self.bytes(serving_capacity, recurrent_capacity)
+            .saturating_sub(self.reserved_bytes)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -306,6 +334,35 @@ impl PagedAttentionConfig {
             prompt_chunk_tokens: None,
             speculative_query_rows: 1,
             speculative_auto_depth: false,
+            drafter_windows: None,
+        })
+    }
+
+    pub fn with_drafter_windows(mut self, windows: DrafterWindows) -> anyhow::Result<Self> {
+        self = self.with_base_device_memory_reservation(windows.reserved_bytes)?;
+        self.drafter_windows = Some(windows);
+        Ok(self)
+    }
+
+    /// Drafter window bytes past the base reservation for `serving_capacity` sequences beside `recurrent_capacity`
+    /// recurrent slots.
+    pub fn drafter_window_extra_bytes(
+        &self,
+        serving_capacity: usize,
+        recurrent_capacity: usize,
+    ) -> usize {
+        self.drafter_windows.map_or(0, |windows| {
+            windows.extra_bytes(serving_capacity, recurrent_capacity)
+        })
+    }
+
+    /// Drafter window bytes past the base reservation at the requested serving capacity.
+    pub fn requested_drafter_window_extra_bytes(&self) -> usize {
+        self.serving_capacity.map_or(0, |serving| {
+            self.drafter_window_extra_bytes(
+                serving,
+                crate::kv_cache::recurrent_pool_capacity(serving, self.recurrent_snapshot_slots),
+            )
         })
     }
 

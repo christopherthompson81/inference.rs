@@ -117,6 +117,9 @@ impl DecoderCore {
             let mut reservations = paged_attn_config
                 .memory_reservations()
                 .map_err(inference_tensor::Error::msg)?;
+            reservations.primary_device_bytes = reservations.primary_device_bytes.saturating_add(
+                super::fitted_drafter_window_extra_bytes(args.model.cache, paged_attn_config),
+            );
             // the draft head speculative decoding makes after the load must still find room on the device
             reservations.late_weight_bytes = paged_attn_config
                 .draft_head_isq
