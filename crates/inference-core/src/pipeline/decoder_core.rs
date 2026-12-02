@@ -105,6 +105,8 @@ impl DecoderCore {
             dtype: args.dtype,
             model_config: args.model.config.as_ref(),
             device: &args.device,
+            prompt_activation_bytes_per_token: args.prompt_activation_bytes_per_token,
+            prompt_chunk_tokens: args.prompt_chunk_tokens,
         }
         .reserve(args.mapper.as_ref())?;
 

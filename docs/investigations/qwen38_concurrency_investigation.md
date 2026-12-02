@@ -152,3 +152,24 @@ token (66 KiB + 19 x 17408), so a 4096-token batched prompt step is ~1.6 GB, whi
 
 Next: hold back a batched prompt step's activations in the recurrent fit (or cap the batched prompt tokens), then
 sweep again.
+
+## Run 8 - 2026-12-02 10:45
+
+Change: the recurrent fit also holds back a batched prompt step's activations on the primary device, the model's
+per-token estimate times each served sequence's prompt chunk (512) up to the scheduler's 4096 batched tokens (~398 KB
+a token on Qwen3.8 27B, so up to ~1.6 GB). Same harness as Run 7, `max_seqs: 16`.
+
+| total tok/s | N=1 | 2 | 4 | 6 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|---|
+| A + drafter (fitted 5) | 147 | 185 | 221 | 215 | 220 | 249 | 248 |
+| A + drafter, Run 5 (fitted 1) | 110 | 108 | 106 | 109 | 105 | - | - |
+| A plain, Run 5 | 42 | 43 | 98 | 148 | 190 | 209 | 287 |
+
+A + drafter: 21.3 GB after load, peak 23.1 GB, no out-of-memory step. IQ4_XS + drafter fits 3 (was 2; 106 tok/s at
+N=1); its sweep was dropped, since `gen` runs recipe A and the fix does not depend on the quant. Plain A keeps all 16
+sequences under the hold-back (pool capacity 18): 308 tok/s at N=16, peak 21.5 GB.
+
+Finding: with the drafter, recipe A beats plain decode up to about 8 concurrent requests (221 vs 98 at 4, 220 vs 190
+at 8); past that the 5 fitted sequences cap it near 250 while plain keeps rising to ~300 at 16. For a workload that
+keeps 16 requests in flight plain decode stays the better load; for interactive use with a few requests the drafter
+now batches.

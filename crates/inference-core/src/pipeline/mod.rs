@@ -522,8 +522,24 @@ struct RecurrentBudgetContext<'a> {
     deferred_spec: Option<GdnDeferredStateSpec>,
 }
 
+// A batched prompt step's activations: each served sequence brings a chunk, up to the scheduler's batched tokens.
+#[derive(Clone, Copy, Default)]
+struct PromptStepBytes {
+    per_token: usize,
+    chunk_tokens: usize,
+}
+
+impl PromptStepBytes {
+    fn bytes(&self, serving_capacity: usize) -> usize {
+        let tokens = serving_capacity
+            .saturating_mul(self.chunk_tokens)
+            .min(crate::scheduler::DEFAULT_MAX_NUM_BATCHED_TOKENS);
+        self.per_token.saturating_mul(tokens)
+    }
+}
+
 // One device's budget, its deferred bytes per slot, whether the slot count may be capped there, and whether it is the
-// primary device (which holds a drafter's windows).
+// primary device (which holds a drafter's windows and the step activations).
 struct DeviceRecurrentBudget {
     budget: RecurrentCheckpointBudget,
     deferred_slot_bytes: usize,
@@ -532,12 +548,11 @@ struct DeviceRecurrentBudget {
 }
 
 impl DeviceRecurrentBudget {
-    // The budget with a drafter's windows for the slots being fitted held back on the primary device.
-    fn beside_windows(&self, window_bytes: usize) -> RecurrentCheckpointBudget {
+    // The budget with what the slots being fitted bring held back on the primary device.
+    fn beside(&self, held_back: usize) -> RecurrentCheckpointBudget {
         let mut budget = self.budget;
         if self.primary {
-            budget.future_reserved_bytes =
-                budget.future_reserved_bytes.saturating_add(window_bytes);
+            budget.future_reserved_bytes = budget.future_reserved_bytes.saturating_add(held_back);
         }
         budget
     }
@@ -643,6 +658,8 @@ pub(crate) struct RecurrentReservation<'a> {
     pub dtype: DType,
     pub model_config: &'a dyn ModelConfigLike,
     pub device: &'a Device,
+    pub prompt_activation_bytes_per_token: Option<usize>,
+    pub prompt_chunk_tokens: Option<usize>,
 }
 
 impl RecurrentReservation<'_> {
@@ -662,6 +679,12 @@ impl RecurrentReservation<'_> {
                         transitions,
                         deferred_spec: self.target.recurrent_decode_deferred_state_spec()?,
                         model_dtype: self.dtype,
+                        prompt_step: PromptStepBytes {
+                            per_token: self.prompt_activation_bytes_per_token.unwrap_or_default(),
+                            chunk_tokens: self
+                                .prompt_chunk_tokens
+                                .unwrap_or(crate::scheduler::DEFAULT_MAX_PREFILL_CHUNK_TOKENS),
+                        },
                     },
                     self.device,
                     kv_bytes_per_token,
@@ -701,6 +724,7 @@ struct RecurrentReservationInputs {
     transitions: bool,
     deferred_spec: Option<GdnDeferredStateSpec>,
     model_dtype: DType,
+    prompt_step: PromptStepBytes,
 }
 
 // The most sequence slots (with the graph pad) up to `requested` that fit, at least one sequence and the pad.
@@ -727,6 +751,7 @@ fn reserve_recurrent_serving_capacity(
         transitions: recurrent_transitions_supported,
         deferred_spec,
         model_dtype,
+        prompt_step,
     } = support;
     if !cache.is_hybrid() {
         return Ok(false);
@@ -774,11 +799,13 @@ fn reserve_recurrent_serving_capacity(
         ),
         None => capacity,
     };
-    // the whole pool and the drafter's windows fit beside the KV floor, so sequences give way before the snapshots or
-    // windows overrun the requested context
-    let windows_of = |capacity: usize| {
+    // the whole pool, the drafter's windows and a batched prompt step fit beside the KV floor, so sequences give way
+    // before any of them overruns the requested context or a step runs out of memory
+    let held_back_of = |capacity: usize| {
+        let serving = capacity - RECURRENT_GRAPH_PAD_SLOTS;
         paged_attn_config
-            .drafter_window_extra_bytes(capacity - RECURRENT_GRAPH_PAD_SLOTS, pool_of(capacity))
+            .drafter_window_extra_bytes(serving, pool_of(capacity))
+            .saturating_add(prompt_step.bytes(serving))
     };
     let devices = budget(pool_of(requested_capacity))?;
     let fits = |capacity: usize| -> Result<bool> {
@@ -787,10 +814,8 @@ fn reserve_recurrent_serving_capacity(
                 layout_lanes,
                 deferred: device.deferred_slot_bytes,
             };
-            let fitted_pool = automatic_recurrent_capacity_budget(
-                device.beside_windows(windows_of(capacity)),
-                slot,
-            )?;
+            let fitted_pool =
+                automatic_recurrent_capacity_budget(device.beside(held_back_of(capacity)), slot)?;
             if pool_of(capacity) > fitted_pool {
                 return Ok(false);
             }
@@ -817,7 +842,7 @@ fn reserve_recurrent_serving_capacity(
         let mut lanes = paged_attn_config.recurrent_checkpoint_lanes;
         for device in budget(pool_capacity)? {
             lanes = lanes.min(automatic_recurrent_checkpoint_lane_budget(
-                device.beside_windows(windows_of(capacity)),
+                device.beside(held_back_of(capacity)),
             )?);
         }
         lanes
@@ -1901,7 +1926,7 @@ mod tests {
     use crate::model::decode_positions_tensor;
 
     use super::{
-        DeviceRecurrentBudget, ModelForwardContext, RECURRENT_GRAPH_PAD_SLOTS,
+        DeviceRecurrentBudget, ModelForwardContext, PromptStepBytes, RECURRENT_GRAPH_PAD_SLOTS,
         RecurrentCheckpointBudget, RecurrentReservationInputs, RecurrentSlotBytes,
         automatic_recurrent_capacity_budget, automatic_recurrent_checkpoint_lane_budget,
         effective_recurrent_checkpoint_lanes, largest_fitting_capacity,
@@ -2220,9 +2245,9 @@ mod tests {
             layout_lanes: 1,
             deferred: device.deferred_slot_bytes,
         };
-        let fit = |windows_of: &dyn Fn(usize) -> usize| {
+        let fit = |held_back_of: &dyn Fn(usize) -> usize| {
             largest_fitting_capacity(requested, |capacity| {
-                let budget = device.beside_windows(windows_of(capacity));
+                let budget = device.beside(held_back_of(capacity));
                 Ok(pool_of(capacity) <= automatic_recurrent_capacity_budget(budget, slot)?)
             })
             .unwrap()
@@ -2236,6 +2261,22 @@ mod tests {
             pool_bytes + window_bytes
                 <= steady_recurrent_layout_budget(&device.budget, 9 * 154_927_104)
         );
+    }
+
+    // Each served sequence can bring a prompt chunk to one step, up to the scheduler's batched tokens
+    #[test]
+    fn a_batched_prompt_step_grows_with_the_sequences_up_to_the_batched_tokens() {
+        let step = PromptStepBytes {
+            per_token: 1000,
+            chunk_tokens: 512,
+        };
+        assert_eq!(step.bytes(1), 512 * 1000);
+        assert_eq!(step.bytes(4), 2048 * 1000);
+        assert_eq!(
+            step.bytes(16),
+            crate::scheduler::DEFAULT_MAX_NUM_BATCHED_TOKENS * 1000
+        );
+        assert_eq!(PromptStepBytes::default().bytes(16), 0);
     }
 
     #[test]
@@ -2277,6 +2318,7 @@ mod tests {
                 checkpoints: false,
                 transitions: false,
                 deferred_spec: None,
+                prompt_step: PromptStepBytes::default(),
                 model_dtype: inference_tensor::DType::F32,
             },
             &Device::Cpu,
@@ -2330,6 +2372,7 @@ mod tests {
                 checkpoints: true,
                 transitions: true,
                 deferred_spec: None,
+                prompt_step: PromptStepBytes::default(),
                 model_dtype: inference_tensor::DType::F32,
             },
             &Device::Cpu,
@@ -2386,6 +2429,7 @@ mod tests {
                 checkpoints: true,
                 transitions: true,
                 deferred_spec: None,
+                prompt_step: PromptStepBytes::default(),
                 model_dtype: inference_tensor::DType::F32,
             },
             &Device::Cpu,
