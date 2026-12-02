@@ -13,6 +13,41 @@ pub const RECURRENT_GRAPH_PAD_SLOTS: usize = 1;
 /// past them restores from the store, and each one held costs a recurrent state slot and a drafter window of VRAM.
 pub const HOST_BACKED_GPU_PREFIXES: usize = 2;
 
+/// Live slots and retained prefixes of a drafter's windowed pool beside a recurrent pool of `recurrent_capacity` slots
+/// serving `serving_capacity` sequences: a prefix restore needs the target's GDN snapshot too, and those share that pool.
+pub fn windowed_kv_capacities(
+    serving_capacity: usize,
+    recurrent_capacity: usize,
+    prefix_cache_capacity: usize,
+) -> (usize, usize) {
+    let snapshots = recurrent_capacity.saturating_sub(RECURRENT_GRAPH_PAD_SLOTS);
+    (
+        serving_capacity.saturating_add(RECURRENT_GRAPH_PAD_SLOTS),
+        prefix_cache_capacity.min(snapshots),
+    )
+}
+
+/// Checkpoint slots for `retained_prefixes`, one past them for the restore staged before it commits.
+pub fn windowed_kv_checkpoint_capacity(retained_prefixes: usize) -> Result<usize> {
+    if retained_prefixes == 0 {
+        return Ok(0);
+    }
+    retained_prefixes
+        .checked_add(1)
+        .ok_or_else(|| inference_tensor::Error::msg("DFlash prefix checkpoint capacity overflow"))
+}
+
+/// Every window a drafter's pool holds for `serving_capacity` sequences beside `recurrent_capacity` recurrent slots.
+pub fn windowed_kv_slots(
+    serving_capacity: usize,
+    recurrent_capacity: usize,
+    prefix_cache_capacity: usize,
+) -> usize {
+    let (live, retained) =
+        windowed_kv_capacities(serving_capacity, recurrent_capacity, prefix_cache_capacity);
+    live.saturating_add(retained.saturating_add(usize::from(retained > 0)))
+}
+
 mod full_cache;
 mod hybrid_cache;
 mod rotating_cache;
@@ -699,5 +734,34 @@ mod metal_tests {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{windowed_kv_capacities, windowed_kv_checkpoint_capacity, windowed_kv_slots};
+
+    // Live slots follow the served sequences; retained prefixes stop at the GDN snapshots a restore also needs
+    #[test]
+    fn windowed_kv_capacities_follow_the_served_sequences_and_gdn_snapshots() {
+        assert_eq!(windowed_kv_capacities(4, 9, 16), (5, 8));
+        assert_eq!(windowed_kv_capacities(1, 9, 4), (2, 4));
+        assert_eq!(windowed_kv_capacities(16, 17, 16), (17, 16));
+        assert_eq!(windowed_kv_capacities(4, 9, 0), (5, 0));
+    }
+
+    #[test]
+    fn prefix_checkpoint_capacity_includes_transactional_staging() -> inference_tensor::Result<()> {
+        assert_eq!(windowed_kv_checkpoint_capacity(0)?, 0);
+        assert_eq!(windowed_kv_checkpoint_capacity(16)?, 17);
+        assert!(windowed_kv_checkpoint_capacity(usize::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn windowed_kv_slots_count_live_retained_and_staging_windows() {
+        assert_eq!(windowed_kv_slots(4, 9, 16), 5 + 8 + 1);
+        assert_eq!(windowed_kv_slots(4, 9, 0), 5);
+        assert_eq!(windowed_kv_slots(2, 4, 2), 3 + 2 + 1);
     }
 }

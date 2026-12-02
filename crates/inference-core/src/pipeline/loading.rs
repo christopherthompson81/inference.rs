@@ -618,6 +618,7 @@ impl ExpertCachePlan<'_> {
                 self.kv_bytes(cfg, tokens)?
                     + held_back
                     + cfg.base_device_memory_reservation_bytes
+                    + cfg.requested_drafter_window_extra_bytes()
                     + recurrent_pool_bytes(&*model, cfg)
                     + cfg.auxiliary_layers.map_or(0, |layers| {
                         tokens * layers.bytes_per_token(self.dtype.size_in_bytes())
