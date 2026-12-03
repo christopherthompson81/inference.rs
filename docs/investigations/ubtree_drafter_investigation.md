@@ -277,3 +277,29 @@ sampling, accepting at a node with the target mass on its children. Greedy is un
 thinking-on tie at +23% acceptance stands). To make trees pay under sampling, the tree would have to be sampled from
 the selector's distribution and verified by multi-candidate rejection sampling (SpecInfer-style: each child accepted
 with min(1, p/q), the target residual renormalized after each rejection).
+
+## Run 10 - 2026-12-03 03:45
+
+Question: does a sampled tree, verified by recursive rejection sampling, lift sampled acceptance above the
+best-first tree's (Run 9: 3.16 against DFlash 2's 3.12)?
+
+Build: each row's children are drawn without replacement (Gumbel top-m) from softmax(edge log-probs / T) under the
+drawn parent; the shape (children per row) is still best-first over the edge lattice, so it never looks at the draws.
+The tree carries each row's draft distribution over its children's candidates, and the verifier walks it by recursive
+rejection sampling without replacement (Jeon et al.): a child is accepted with min(1, p/q), and on a rejection the
+target becomes norm(max(p - q, 0)) and q drops the rejected child. Unit checks: first children follow the edge
+distribution (20k trees), and the walk's output matches the target distribution (200k trials, within 0.005).
+
+`T=0.7 SEEDS="1000 2000 3000 4000 5000 6000" cbseeds.sh s6rrs u15t.json` (36 runs of 400 tokens):
+
+| sampled 0.7, 6 seeds x 6 tasks | tok/s | accepted/step |
+|---|---|---|
+| sampled tree + rejection walk, 15 nodes | 80.4 | 3.14 |
+| best-first tree + target-sampling walk (Run 9) | 124.6 | 3.16 |
+| DFlash 2 at 7 (Run 9) | 137.9 | 3.12 |
+
+No acceptance gain: every scheme lands at ~3.1-3.2 accepted per step at T=0.7, so under sampling the ceiling is the
+drafter's agreement with the target, not how the tree is drawn or verified. The speed loss is the walk building each
+visited row's full-vocabulary target distribution on the host (the target-sampling walk samples on the device), which
+is not worth moving to the device for no acceptance. Kept on the local branch exp/sampled-tree only; the tree stays
+best-first. On this card the tree drafter is a greedy-only option.
