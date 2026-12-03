@@ -303,3 +303,31 @@ drafter's agreement with the target, not how the tree is drawn or verified. The 
 visited row's full-vocabulary target distribution on the host (the target-sampling walk samples on the device), which
 is not worth moving to the device for no acceptance. Kept on the local branch exp/sampled-tree only; the tree stays
 best-first. On this card the tree drafter is a greedy-only option.
+
+## Run 11 - 2026-12-03 04:40
+
+Question: the case for trees was a tree beating a chain from the same drafter, but every bench so far set UBTree's
+tree (a backbone ~30% weaker) against DFlash 2's chain. Does a tree over DFlash 2's own drafts beat its chain? The
+tree path already drafts from any selector: `d2t15.json` is `q27_fixed7.json` with `draft_tree: true`, n_predict 15
+(depth capped by DFlash 2's block of 7). Build: perf/tree-verify-speed (best-first tree, target-sampling walk).
+
+Greedy, `T=0 cbseq.sh` (six tasks, 400 tokens; harmonic mean tok/s):
+
+| greedy | thinking off acc | tok/s | thinking on acc | tok/s |
+|---|---|---|---|---|
+| DFlash 2 chain, 7 | 3.73 | 166.5 | 2.29 | 115.8 |
+| DFlash 2 tree, 15 nodes | 4.07 | 156.9 | 3.46 | 137.4 |
+| DFlash 2 tree, 7 nodes | 3.59 | 157.9 | | |
+
+Sampled 0.7, 6 seeds x 6 tasks (`cbseeds.sh`, sum tokens / sum time; chain thinking off from Run 9):
+
+| sampled | thinking off acc | tok/s | thinking on acc | tok/s |
+|---|---|---|---|---|
+| DFlash 2 chain, 7 | 3.12 | 137.9 | 2.15 | 104.3 |
+| DFlash 2 tree, 15 nodes | 4.07 | 146.8 | 2.64 | 110.4 |
+
+The tree over DFlash 2 wins three of four: +19% greedy thinking on, +6% sampled either way; it loses 6% greedy
+thinking off, where DFlash 2's chain already accepts 3.7 of 7 and siblings cost depth (the 7-node tree accepts less
+than the 7-chain there). Sampled, its acceptance is 30% (off) and 23% (on) above the chain's, so Run 10's reading
+that sampled acceptance is capped by drafter agreement held for UBTree's backbone, not for trees: UBTree's sampled
+trees were the weak part. The tree verifier pays on the 3090 with DFlash 2 as the drafter.
