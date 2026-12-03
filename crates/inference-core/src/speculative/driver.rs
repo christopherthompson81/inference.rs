@@ -164,8 +164,17 @@ pub trait SpeculativePipelineExt: Pipeline {
         self.speculative_target_mut().speculative_commit(rows)
     }
 
-    fn speculative_tree_commit(&mut self, paths: &[(usize, Vec<usize>)]) -> Result<()> {
-        self.speculative_target_mut().speculative_tree_commit(paths)
+    fn speculative_tree_commit(
+        &mut self,
+        paths: &[(usize, Vec<usize>)],
+        defer: bool,
+    ) -> Result<()> {
+        self.speculative_target_mut()
+            .speculative_tree_commit(paths, defer)
+    }
+
+    fn speculative_tree_flush(&mut self) -> Result<()> {
+        self.speculative_target_mut().speculative_tree_flush()
     }
 
     #[cfg(feature = "cuda")]
@@ -719,7 +728,9 @@ where
         target,
         |target| {
             if tree_step {
-                target.speculative_tree_commit(&tree_paths)?;
+                // a sequence that finished applies its state now, so only an all-live step defers
+                let defer = commit_rows.iter().all(|row| !row.terminal);
+                target.speculative_tree_commit(&tree_paths, defer)?;
             }
             target.speculative_commit(&commit_rows)
         },
@@ -817,7 +828,7 @@ where
         hidden_rows.push((idx, outcome.accepted_drafts));
     }
 
-    propose_and_stage_batch(
+    let staged = propose_and_stage_batch(
         target,
         seqs,
         &active_indices,
@@ -828,7 +839,11 @@ where
         cache,
         proposer_preparation.as_deref(),
         None,
-    )
+    );
+    if tree_step {
+        target.speculative_tree_flush()?;
+    }
+    staged
 }
 
 #[allow(clippy::too_many_arguments)]

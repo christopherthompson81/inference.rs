@@ -1054,8 +1054,16 @@ impl SpeculativeTargetMixin for Qwen3_5TextModel {
             && self.supports_recurrent_speculative_transitions_with_cache(&cache)
     }
 
-    fn speculative_tree_commit(&mut self, paths: &[(usize, Vec<usize>)]) -> Result<()> {
-        self.commit_tree_paths(paths)
+    fn speculative_tree_commit(
+        &mut self,
+        paths: &[(usize, Vec<usize>)],
+        defer: bool,
+    ) -> Result<()> {
+        self.commit_tree_paths(paths, defer)
+    }
+
+    fn speculative_tree_flush(&mut self) -> Result<()> {
+        self.flush_tree_moves()
     }
 
     fn take_speculative_graph_state(&self) -> Option<Box<dyn SpeculativeGraphState>> {
@@ -1104,6 +1112,10 @@ impl DrafterTarget for Qwen3_5TextModel {
 
     fn verifies_trees(&self) -> bool {
         SpeculativeTargetMixin::supports_tree_verify(self)
+    }
+
+    fn drafts_launched(&self) -> Result<()> {
+        self.flush_tree_moves()
     }
 }
 

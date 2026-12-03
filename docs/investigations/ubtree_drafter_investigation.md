@@ -246,3 +246,129 @@ matvec 1.37 ms, 16 rows on MMQ 1.55 ms. What a 16-row verify adds over 8 rows, p
 Where it stands (one seed, greedy): thinking on, tree 118.1 tok/s at 2.81 accepted/step against DFlash 2's 117.5 at
 2.29; thinking off, tree 120-165 against 148-196. Sampled across seeds: 135.3 against 136.1. With +23% acceptance on
 thinking text the tree only ties, because its step costs ~32 ms against ~28.
+
+## Run 9 - 2026-12-03 10:00
+
+Branch perf/tree-verify-speed (after #1109).
+
+GDN tree kernel (`tree_verify_timing`, an ignored bench at the 27B's 16/48 heads of 128, one layer): chain 8 rows
+18.5 us, chain 16 29.0, tree 16 44.6 (conv 9.1 of it). The sequential phase looped over every earlier node (skipping
+non-ancestors by a zero weight) and the pair phase dotted all 256 node pairs; with per-node ancestor lists (at most
+the tree's depth) and the conv loading each node's input once per channel: tree 16 36.7 us (~0.4 ms a step over 48
+layers). The kernel case's tree nodes match the chain kernel over their paths to ~1e-9.
+
+Host phases (marks): greedy walks now read every row's argmax in one call (each further row 0.18 -> 0.006 ms); the
+tree commit's cache and transition moves are deferred until the drafter has launched (0.47 -> 0.07 ms before the
+drafter, though the moved work lands ahead of the draft head, so the step gains ~0.15 ms).
+
+Correction to Runs 7-8's sampled numbers. The kernel change alone (verified exact) moved 3-seed sampled acceptance
+3.47 -> 3.18: sampled generations follow rounding, so 18 runs of 400 tokens do not average a build's trajectories
+out, and Run 8's sampled rows differ within that noise. Six seeds (36 runs):
+
+| sampled 0.7, 6 seeds x 6 tasks | tok/s | accepted/step |
+|---|---|---|
+| tree, 15 nodes | 124.6 | 3.16 |
+| DFlash 2 at 7 | 137.9 | 3.12 |
+
+The tree's sampled acceptance edge is ~1%, not the 8-28% one- and three-seed runs showed. Why: DFlash 2 drafts by
+sampling its selector's distribution and verifies by rejection sampling, accepting a draft with min(1, p/q), which
+across a position is sum min(p, q); the tree's nodes are chosen deterministically (best-first) and verified by target
+sampling, accepting at a node with the target mass on its children. Greedy is unaffected (deterministic, Run 8's
+thinking-on tie at +23% acceptance stands). To make trees pay under sampling, the tree would have to be sampled from
+the selector's distribution and verified by multi-candidate rejection sampling (SpecInfer-style: each child accepted
+with min(1, p/q), the target residual renormalized after each rejection).
+
+## Run 10 - 2026-12-03 03:45
+
+Question: does a sampled tree, verified by recursive rejection sampling, lift sampled acceptance above the
+best-first tree's (Run 9: 3.16 against DFlash 2's 3.12)?
+
+Build: each row's children are drawn without replacement (Gumbel top-m) from softmax(edge log-probs / T) under the
+drawn parent; the shape (children per row) is still best-first over the edge lattice, so it never looks at the draws.
+The tree carries each row's draft distribution over its children's candidates, and the verifier walks it by recursive
+rejection sampling without replacement (Jeon et al.): a child is accepted with min(1, p/q), and on a rejection the
+target becomes norm(max(p - q, 0)) and q drops the rejected child. Unit checks: first children follow the edge
+distribution (20k trees), and the walk's output matches the target distribution (200k trials, within 0.005).
+
+`T=0.7 SEEDS="1000 2000 3000 4000 5000 6000" cbseeds.sh s6rrs u15t.json` (36 runs of 400 tokens):
+
+| sampled 0.7, 6 seeds x 6 tasks | tok/s | accepted/step |
+|---|---|---|
+| sampled tree + rejection walk, 15 nodes | 80.4 | 3.14 |
+| best-first tree + target-sampling walk (Run 9) | 124.6 | 3.16 |
+| DFlash 2 at 7 (Run 9) | 137.9 | 3.12 |
+
+No acceptance gain: every scheme lands at ~3.1-3.2 accepted per step at T=0.7, so under sampling the ceiling is the
+drafter's agreement with the target, not how the tree is drawn or verified. The speed loss is the walk building each
+visited row's full-vocabulary target distribution on the host (the target-sampling walk samples on the device), which
+is not worth moving to the device for no acceptance. Kept on the local branch exp/sampled-tree only; the tree stays
+best-first. On this card the tree drafter is a greedy-only option.
+
+## Run 11 - 2026-12-03 04:40
+
+Question: the case for trees was a tree beating a chain from the same drafter, but every bench so far set UBTree's
+tree (a backbone ~30% weaker) against DFlash 2's chain. Does a tree over DFlash 2's own drafts beat its chain? The
+tree path already drafts from any selector: `d2t15.json` is `q27_fixed7.json` with `draft_tree: true`, n_predict 15
+(depth capped by DFlash 2's block of 7). Build: perf/tree-verify-speed (best-first tree, target-sampling walk).
+
+Greedy, `T=0 cbseq.sh` (six tasks, 400 tokens; harmonic mean tok/s):
+
+| greedy | thinking off acc | tok/s | thinking on acc | tok/s |
+|---|---|---|---|---|
+| DFlash 2 chain, 7 | 3.73 | 166.5 | 2.29 | 115.8 |
+| DFlash 2 tree, 15 nodes | 4.07 | 156.9 | 3.46 | 137.4 |
+| DFlash 2 tree, 7 nodes | 3.59 | 157.9 | | |
+
+Sampled 0.7, 6 seeds x 6 tasks (`cbseeds.sh`, sum tokens / sum time; chain thinking off from Run 9):
+
+| sampled | thinking off acc | tok/s | thinking on acc | tok/s |
+|---|---|---|---|---|
+| DFlash 2 chain, 7 | 3.12 | 137.9 | 2.15 | 104.3 |
+| DFlash 2 tree, 15 nodes | 4.07 | 146.8 | 2.64 | 110.4 |
+
+The tree over DFlash 2 wins three of four: +19% greedy thinking on, +6% sampled either way; it loses 6% greedy
+thinking off, where DFlash 2's chain already accepts 3.7 of 7 and siblings cost depth (the 7-node tree accepts less
+than the 7-chain there). Sampled, its acceptance is 30% (off) and 23% (on) above the chain's, so Run 10's reading
+that sampled acceptance is capped by drafter agreement held for UBTree's backbone, not for trees: UBTree's sampled
+trees were the weak part. The tree verifier pays on the 3090 with DFlash 2 as the drafter.
+
+## Run 12 - 2026-12-03 05:30
+
+Size sweep of DFlash 2 trees, greedy (`T=0 cbseq.sh`, six tasks, harmonic mean tok/s; 15 from Run 11):
+
+| nodes | thinking off acc | tok/s | thinking on acc | tok/s |
+|---|---|---|---|---|
+| chain 7 | 3.73 | 166.5 | 2.29 | 115.8 |
+| 9 | 3.67 | 148.1 | 2.75 | 119.2 |
+| 11 | 4.02 | 157.1 | 3.11 | 128.3 |
+| 13 | 3.94 | 151.9 | 3.10 | 126.8 |
+| 15 | 4.07 | 156.9 | 3.46 | 137.4 |
+
+15 nodes (16 rows, the verify cap) is best in both modes; smaller trees lose acceptance faster than they save row
+cost, so none closes the thinking-off gap to the chain.
+
+## Run 13 - 2026-12-03 09:20
+
+Question: what would trees past the 16-row verify cap accept with DFlash 2's drafts (UBTree's README serves 32
+nodes)? Acceptance only: a larger verify step's cost means nothing until it is tuned. Diagnostic (local branch
+diag/d2-tree-log, not for merge): with `DRAFT_TREE_LOG` set the chain drafter runs eager and logs each step's 7-chain
+and best-first tree of 63 nodes (`tree_proposals`, 32 candidates, depth <= 7); `treescore7.py` reconstructs the
+committed greedy text from the chain steps (0 conflicts) and scores each tree prefix. `q27_fixed7.json`, `T=0 cbseq.sh`,
+six tasks, 400 tokens: 505 steps thinking off, 719 on.
+
+| nodes (rows) | thinking off acc | tokens/step | thinking on acc | tokens/step |
+|---|---|---|---|---|
+| chain 7 (8) | 3.75 | 4.75 | 2.34 | 3.34 |
+| 7 (8) | 3.94 | 4.94 | 2.60 | 3.60 |
+| 11 (12) | 4.36 | 5.36 | 2.90 | 3.90 |
+| 15 (16) | 4.59 | 5.59 | 3.11 | 4.11 |
+| 23 (24) | 4.87 | 5.87 | 3.33 | 4.33 |
+| 31 (32) | 5.01 | 6.01 | 3.45 | 4.45 |
+| 47 (48) | 5.16 | 6.16 | 3.61 | 4.61 |
+| 63 (64) | 5.25 | 6.25 | 3.72 | 4.72 |
+
+Offline 15 nodes differs from the live tree runs (Run 11: 4.07 off, 3.46 on) because each live run follows its own
+greedy trajectory; the ratios are the usable part. Doubling 15 -> 31 nodes adds 7.5% (off) and 8.5% (on) tokens per
+step; 63 nodes adds 12% and 15%. DFlash 2's block caps depth at 7, so extra nodes only widen the tree and the curve
+flattens fast. For 31 nodes to pay, rows 17-32 together must add under ~8% to a step; rows 9-16 add ~18% today
+(~0.66 ms a row), so each further row would need to cost under a third of that.

@@ -290,9 +290,19 @@ pub trait SpeculativeTargetMixin {
     }
 
     /// Before [`Self::speculative_commit`] of a tree step: moves each sequence's accepted path, `(batch_idx, rows)`
-    /// from row 0, to the front of its verify rows, so the commit keeps it as a chain's first rows.
-    fn speculative_tree_commit(&mut self, _paths: &[(usize, Vec<usize>)]) -> Result<()> {
+    /// from row 0, to the front of its verify rows, so the commit keeps it as a chain's first rows. With `defer`, what
+    /// the proposer does not read may wait for [`Self::speculative_tree_flush`].
+    fn speculative_tree_commit(
+        &mut self,
+        _paths: &[(usize, Vec<usize>)],
+        _defer: bool,
+    ) -> Result<()> {
         inference_tensor::bail!("this model cannot verify draft trees")
+    }
+
+    /// Finishes a deferred tree commit; the step calls it once its proposals are staged.
+    fn speculative_tree_flush(&mut self) -> Result<()> {
+        Ok(())
     }
 
     /// Detach what the last forward left for the proposer. `None` means the model cannot be replayed
@@ -611,10 +621,18 @@ macro_rules! delegate_speculative_target {
             fn speculative_tree_commit(
                 &mut self,
                 paths: &[(usize, Vec<usize>)],
+                defer: bool,
             ) -> ::inference_tensor::Result<()> {
                 <$inner as $crate::speculative::SpeculativeTargetMixin>::speculative_tree_commit(
                     &mut self.$field,
                     paths,
+                    defer,
+                )
+            }
+
+            fn speculative_tree_flush(&mut self) -> ::inference_tensor::Result<()> {
+                <$inner as $crate::speculative::SpeculativeTargetMixin>::speculative_tree_flush(
+                    &mut self.$field,
                 )
             }
 

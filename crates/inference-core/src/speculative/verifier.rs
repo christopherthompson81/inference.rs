@@ -1202,29 +1202,42 @@ pub(crate) async fn finish_verified_tree_step(
     let general_metadata = pipeline.get_metadata();
     let eos_tok = seq.effective_eos_tokens(&general_metadata.eos_tok, disable_eos_stop);
     let return_logprobs = seq.return_logprobs();
+    // a greedy sequence's rows all take their argmax in one read, where a walk would read one row at a time
+    let greedy = if can_greedy_device_verify(seq) {
+        Some(
+            verify_logits
+                .argmax(inference_tensor::D::Minus1)?
+                .flatten_all()?
+                .to_vec1::<u32>()?,
+        )
+    } else {
+        None
+    };
     let mut path = vec![0usize];
     let mut node = None;
     loop {
-        let row = logit_row(
-            &verify_logits,
-            *path.last().expect("a path starts at row 0"),
-        )?;
-        let sampled = sample_sequence_with_first(
-            row,
-            seq,
-            None,
-            SampleOptions {
-                return_logprobs,
-                eos_tok,
-                llg_factory: general_metadata.llg_factory.clone(),
-                max_model_len: general_metadata.max_seq_len,
-                rng: rng.clone(),
-                use_async_pool: false,
-                sample_speculative: false,
-                multiple_sequences: false,
-            },
-        )
-        .await?;
+        let at = *path.last().expect("a path starts at row 0");
+        let sampled = match &greedy {
+            Some(tokens) => device_token_logprobs(tokens[at]),
+            None => {
+                sample_sequence_with_first(
+                    logit_row(&verify_logits, at)?,
+                    seq,
+                    None,
+                    SampleOptions {
+                        return_logprobs,
+                        eos_tok,
+                        llg_factory: general_metadata.llg_factory.clone(),
+                        max_model_len: general_metadata.max_seq_len,
+                        rng: rng.clone(),
+                        use_async_pool: false,
+                        sample_speculative: false,
+                        multiple_sequences: false,
+                    },
+                )
+                .await?
+            }
+        };
         let token = sampled.token;
         let child = tree.child(node, token);
         let accepted = path.len() - 1;
