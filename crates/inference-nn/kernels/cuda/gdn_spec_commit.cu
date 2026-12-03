@@ -493,9 +493,18 @@ __global__ void gdn_speculative_conv_checkpoints_width4_kernel(
       x + (size_t)batch_idx * x_stride_b + (size_t)channel * x_stride_c;
   const int32_t *node_parents =
       parents == nullptr ? nullptr : parents + (size_t)batch_idx * seq_len;
+  // a tree's windows reread its nodes' inputs, so each is loaded once
+  T inputs[GDN_SPEC_FUSED_MAX_TOKENS];
+  if (node_parents != nullptr) {
+    for (int position = 0; position < seq_len; position++) {
+      inputs[position] = channel_x[(size_t)position * x_stride_s];
+    }
+  }
 
   for (int position = 0; position < seq_len; position++) {
-    const T input = channel_x[(size_t)position * x_stride_s];
+    const T input = node_parents != nullptr
+                        ? inputs[position]
+                        : channel_x[(size_t)position * x_stride_s];
     if (node_parents != nullptr) {
       int current = position;
       int from_start = 0;
@@ -506,7 +515,7 @@ __global__ void gdn_speculative_conv_checkpoints_width4_kernel(
         }
         state.values[GDN_PACKED_CONV_WIDTH - 1 - j] =
             current >= 0
-                ? channel_x[(size_t)current * x_stride_s]
+                ? inputs[current]
                 : start.values[GDN_PACKED_CONV_WIDTH - 1 - from_start++];
       }
     } else {
@@ -548,7 +557,8 @@ void launch_gdn_speculative_conv_checkpoints(
     int64_t x_stride_b, int64_t x_stride_s, int64_t x_stride_c,
     const int32_t *parents, cudaStream_t stream) {
   // a tree's windows reach back past the step, so it cannot write per-row checkpoints
-  if (parents != nullptr && write_checkpoints) {
+  if (parents != nullptr &&
+      (write_checkpoints || seq_len > GDN_SPEC_FUSED_MAX_TOKENS)) {
     return;
   }
   if (pending_conv_input != nullptr &&

@@ -14,8 +14,8 @@ template <int MAX_TOKENS>
 __host__ __device__ constexpr size_t gdn_spec_tree_shared_bytes() {
   constexpr size_t V = GDN_DECODE_VALUE_MAJOR_V;
   return 3 * gdn_align16(sizeof(float) * MAX_TOKENS * V) +
-         3 * gdn_align16(sizeof(float) * MAX_TOKENS * MAX_TOKENS) +
-         gdn_align16(sizeof(float) * MAX_TOKENS);
+         4 * gdn_align16(sizeof(float) * MAX_TOKENS * MAX_TOKENS) +
+         3 * gdn_align16(sizeof(float) * MAX_TOKENS);
 }
 
 template <typename T, typename StateT, bool DIRECT_TRANSITIONS, int MAX_TOKENS,
@@ -203,6 +203,12 @@ __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
   auto tree_weight = reinterpret_cast<float(*)[TREE_ROWS]>(
       carve(TREE ? sizeof(float) * TREE_ROWS * TREE_ROWS : 0));
   auto tree_total =
+      reinterpret_cast<float *>(carve(TREE ? sizeof(float) * TREE_ROWS : 0));
+  auto tree_ancestor = reinterpret_cast<int(*)[TREE_ROWS]>(
+      carve(TREE ? sizeof(int) * TREE_ROWS * TREE_ROWS : 0));
+  auto tree_count =
+      reinterpret_cast<int *>(carve(TREE ? sizeof(int) * TREE_ROWS : 0));
+  auto tree_self_query =
       reinterpret_cast<float *>(carve(TREE ? sizeof(float) * TREE_ROWS : 0));
 
   uint32_t pending_epoch = 0;
@@ -475,10 +481,32 @@ __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
         }
       }
     }
-    for (int pair = warp; pair < seq_len * seq_len;
+    // each node's ancestors (slot j: the j-th nearest) and w_{m,i}, the decays after ancestor m down to and
+    // including i; W_i: every decay on i's path
+    for (int node = tid; node < seq_len; node += GDN_SPEC_FUSED_THREADS) {
+      float product = shared_decay[node];
+      int count = 0;
+      for (int current = node_parents[node]; current >= 0 && count < MAX_TOKENS;
+           current = node_parents[current]) {
+        tree_ancestor[node][count] = current;
+        tree_weight[node][count] = product;
+        product *= shared_decay[current];
+        count++;
+      }
+      tree_count[node] = count;
+      tree_total[node] = product;
+    }
+    __syncthreads();
+    // key-key and key-query dots of each node with its ancestors (slot `count`: its own key-query dot)
+    for (int pair = warp; pair < seq_len * MAX_TOKENS;
          pair += GDN_SPEC_FUSED_WARPS) {
-      const int ancestor = pair / seq_len;
-      const int node = pair - ancestor * seq_len;
+      const int node = pair / MAX_TOKENS;
+      const int slot = pair - node * MAX_TOKENS;
+      const int count = tree_count[node];
+      if (slot > count) {
+        continue;
+      }
+      const int ancestor = slot == count ? node : tree_ancestor[node][slot];
       float key_key = 0.0f;
       float key_query = 0.0f;
 #pragma unroll
@@ -492,46 +520,31 @@ __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
       key_key = gdn_warp_sum<32>(key_key);
       key_query = gdn_warp_sum<32>(key_query);
       if (lane == 0) {
-        tree_key_key[ancestor][node] = key_key;
-        tree_key_query[ancestor][node] = key_query;
-      }
-    }
-    // w_{m,i}: the decays after ancestor m down to and including i; W_i: every decay on i's path
-    for (int node = tid; node < seq_len; node += GDN_SPEC_FUSED_THREADS) {
-      for (int ancestor = 0; ancestor < seq_len; ancestor++) {
-        tree_weight[node][ancestor] = 0.0f;
-      }
-      float product = 1.0f;
-      int current = node;
-      for (int depth = 0; current >= 0 && depth < MAX_TOKENS; depth++) {
-        if (current != node) {
-          tree_weight[node][current] = product;
+        if (slot == count) {
+          tree_self_query[node] = key_query;
+        } else {
+          tree_key_key[node][slot] = key_key;
+          tree_key_query[node][slot] = key_query;
         }
-        product *= shared_decay[current];
-        current = node_parents[current];
       }
-      tree_total[node] = product;
     }
     __syncthreads();
     for (int value = tid; value < V; value += GDN_SPEC_FUSED_THREADS) {
       for (int position = 0; position < seq_len; position++) {
         float before = tree_total[position] * tree_state_key[position][value];
         float after = tree_total[position] * tree_state_query[position][value];
-        for (int ancestor = 0; ancestor < position; ancestor++) {
-          const float weight = tree_weight[position][ancestor];
-          if (weight != 0.0f) {
-            const float weighted = weight * tree_delta[ancestor][value];
-            before = __fmaf_rn(weighted, tree_key_key[ancestor][position],
-                               before);
-            after = __fmaf_rn(weighted, tree_key_query[ancestor][position],
-                              after);
-          }
+        const int count = tree_count[position];
+        for (int slot = 0; slot < count; slot++) {
+          const float weighted = tree_weight[position][slot] *
+                                 tree_delta[tree_ancestor[position][slot]][value];
+          before = __fmaf_rn(weighted, tree_key_key[position][slot], before);
+          after = __fmaf_rn(weighted, tree_key_query[position][slot], after);
         }
         const float delta =
             ((float)shared_value[position][value] - before) *
             shared_beta[position];
         tree_delta[position][value] = delta;
-        after = __fmaf_rn(delta, tree_key_query[position][position], after);
+        after = __fmaf_rn(delta, tree_self_query[position], after);
         shared_output[position][value] = (T)after;
         if constexpr (DIRECT_TRANSITIONS) {
           pending_delta[(((size_t)active_slot * max_pending_rows + position) *

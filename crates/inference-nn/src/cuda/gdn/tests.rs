@@ -4995,3 +4995,122 @@ fn speculative_tree_nodes_match_the_chain_over_their_paths_cuda() -> Result<()> 
     }
     Ok(())
 }
+
+// The fused verify at the 27B's GDN shape: a chain of 8 and 16 rows against a 16-node tree, microseconds a call:
+// `cargo nextest run -p inference-nn --features cuda --run-ignored only -E 'test(/tree_verify_timing/)' --no-capture`
+#[test]
+#[ignore]
+fn tree_verify_timing() -> Result<()> {
+    const ITERS: usize = 200;
+    // a best-first tree of 15 nodes under the anchor, at most 7 deep
+    const TREE: [i32; 16] = [-1, 0, 1, 0, 2, 3, 1, 4, 5, 2, 7, 0, 6, 9, 10, 3];
+    let dev = &Device::new_cuda(0)?;
+    let (num_k_heads, num_v_heads, head_dim, conv_width) = (16, 48, 128, 4);
+    let conv_dim = 2 * num_k_heads * head_dim + num_v_heads * head_dim;
+    let slots = Tensor::from_vec(vec![0u32], (1,), dev)?;
+    let conv_state = Tensor::zeros((1, conv_dim, conv_width), DType::BF16, dev)?;
+    let recurrent_state = Tensor::from_vec(
+        patterned(num_v_heads * head_dim * head_dim, 3, 0.02, 0.0),
+        (1, num_v_heads, head_dim, head_dim),
+        dev,
+    )?;
+    let weight = tensor2(
+        patterned(conv_dim * conv_width, 1, 0.05, 0.0),
+        (conv_dim, conv_width),
+        dev,
+    )?
+    .to_dtype(DType::BF16)?;
+    let a_log = Tensor::from_vec(patterned(num_v_heads, 6, 0.05, -0.2), (num_v_heads,), dev)?;
+    let dt_bias = Tensor::from_vec(patterned(num_v_heads, 7, 0.1, 0.3), (num_v_heads,), dev)?;
+    let norm_weight = Tensor::from_vec(patterned(head_dim, 9, 0.1, 1.0), (head_dim,), dev)?
+        .to_dtype(DType::BF16)?;
+    let run = |rows: usize, parents: Option<&Tensor>, conv_only: bool| -> Result<f64> {
+        let x = tensor3(
+            patterned(rows * conv_dim, 2, 0.08, 0.01),
+            (1, rows, conv_dim),
+            dev,
+        )?
+        .to_dtype(DType::BF16)?;
+        let gates = |salt| -> Result<Tensor> {
+            tensor3(
+                patterned(rows * num_v_heads, salt, 0.2, 0.1),
+                (1, rows, num_v_heads),
+                dev,
+            )?
+            .to_dtype(DType::BF16)
+        };
+        let (b, a) = (gates(4)?, gates(5)?);
+        let gate = Tensor::from_vec(
+            patterned(rows * num_v_heads * head_dim, 8, 0.2, 0.0),
+            (1, rows, num_v_heads, head_dim),
+            dev,
+        )?
+        .to_dtype(DType::BF16)?;
+        let step = || -> Result<()> {
+            let convolved = speculative_conv_checkpoints_cuda(GdnSpeculativeConvCheckpoints {
+                parents,
+                x: &x,
+                weight: &weight,
+                state_pool: &conv_state,
+                active_slots: &slots,
+                checkpoint_lanes: 1,
+                write_checkpoints: false,
+                pending: None,
+            })?;
+            if conv_only {
+                return Ok(());
+            }
+            speculative_recurrence_checkpoints_cuda(GdnSpeculativeRecurrenceCheckpoints {
+                parents,
+                mixed_qkv: &convolved,
+                b: &b,
+                a: &a,
+                a_log: &a_log,
+                dt_bias: &dt_bias,
+                state_pool: &recurrent_state,
+                active_slots: &slots,
+                checkpoint_lanes: 1,
+                num_k_heads,
+                num_v_heads,
+                head_k_dim: head_dim,
+                head_v_dim: head_dim,
+                tiled_v_heads: false,
+                state_layout: RecurrentStateLayout::GdnValueMajor,
+                post_op: Some(GdnSpeculativeRmsNormGate {
+                    gate: &gate,
+                    weight: &norm_weight,
+                    eps: 1.0e-6,
+                    quantization: None,
+                }),
+                record_transitions: true,
+                pending: None,
+            })?;
+            Ok(())
+        };
+        for _ in 0..10 {
+            step()?;
+        }
+        dev.synchronize()?;
+        let start = std::time::Instant::now();
+        for _ in 0..ITERS {
+            step()?;
+        }
+        dev.synchronize()?;
+        Ok(start.elapsed().as_secs_f64() * 1e6 / ITERS as f64)
+    };
+    let parents = Tensor::from_vec(TREE.to_vec(), (1, TREE.len()), dev)?;
+    for conv_only in [true, false] {
+        println!(
+            "{}: chain 8 {:.1} us, chain 16 {:.1} us, tree 16 {:.1} us",
+            if conv_only {
+                "conv"
+            } else {
+                "conv + recurrence"
+            },
+            run(8, None, conv_only)?,
+            run(16, None, conv_only)?,
+            run(16, Some(&parents), conv_only)?
+        );
+    }
+    Ok(())
+}
