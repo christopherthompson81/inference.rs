@@ -246,3 +246,34 @@ matvec 1.37 ms, 16 rows on MMQ 1.55 ms. What a 16-row verify adds over 8 rows, p
 Where it stands (one seed, greedy): thinking on, tree 118.1 tok/s at 2.81 accepted/step against DFlash 2's 117.5 at
 2.29; thinking off, tree 120-165 against 148-196. Sampled across seeds: 135.3 against 136.1. With +23% acceptance on
 thinking text the tree only ties, because its step costs ~32 ms against ~28.
+
+## Run 9 - 2026-12-03 10:00
+
+Branch perf/tree-verify-speed (after #1109).
+
+GDN tree kernel (`tree_verify_timing`, an ignored bench at the 27B's 16/48 heads of 128, one layer): chain 8 rows
+18.5 us, chain 16 29.0, tree 16 44.6 (conv 9.1 of it). The sequential phase looped over every earlier node (skipping
+non-ancestors by a zero weight) and the pair phase dotted all 256 node pairs; with per-node ancestor lists (at most
+the tree's depth) and the conv loading each node's input once per channel: tree 16 36.7 us (~0.4 ms a step over 48
+layers). The kernel case's tree nodes match the chain kernel over their paths to ~1e-9.
+
+Host phases (marks): greedy walks now read every row's argmax in one call (each further row 0.18 -> 0.006 ms); the
+tree commit's cache and transition moves are deferred until the drafter has launched (0.47 -> 0.07 ms before the
+drafter, though the moved work lands ahead of the draft head, so the step gains ~0.15 ms).
+
+Correction to Runs 7-8's sampled numbers. The kernel change alone (verified exact) moved 3-seed sampled acceptance
+3.47 -> 3.18: sampled generations follow rounding, so 18 runs of 400 tokens do not average a build's trajectories
+out, and Run 8's sampled rows differ within that noise. Six seeds (36 runs):
+
+| sampled 0.7, 6 seeds x 6 tasks | tok/s | accepted/step |
+|---|---|---|
+| tree, 15 nodes | 124.6 | 3.16 |
+| DFlash 2 at 7 | 137.9 | 3.12 |
+
+The tree's sampled acceptance edge is ~1%, not the 8-28% one- and three-seed runs showed. Why: DFlash 2 drafts by
+sampling its selector's distribution and verifies by rejection sampling, accepting a draft with min(1, p/q), which
+across a position is sum min(p, q); the tree's nodes are chosen deterministically (best-first) and verified by target
+sampling, accepting at a node with the target mass on its children. Greedy is unaffected (deterministic, Run 8's
+thinking-on tie at +23% acceptance stands). To make trees pay under sampling, the tree would have to be sampled from
+the selector's distribution and verified by multi-candidate rejection sampling (SpecInfer-style: each child accepted
+with min(1, p/q), the target residual renormalized after each rejection).

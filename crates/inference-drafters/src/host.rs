@@ -44,6 +44,10 @@ pub trait DrafterTarget {
     fn verifies_trees(&self) -> bool {
         false
     }
+    /// Called once the drafter's work is launched, so the target can launch what may run behind it.
+    fn drafts_launched(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The target's shape and cache facts an attach sizes the drafter by.
@@ -507,6 +511,7 @@ impl ExternalDrafter {
                 ctx.base_lens,
                 dflash_paged_cache(drafter, &ctx.cache),
             )?;
+            target.drafts_launched()?;
             let trees = drafter.tree_proposals(&hidden, ctx.sampled_tokens, &lm_head, n_predict)?;
             return Ok(Some(SpeculativeProposalBatch::new(
                 trees.into_iter().map(SpeculativeProposal::tree).collect(),

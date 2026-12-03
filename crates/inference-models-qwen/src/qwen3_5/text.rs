@@ -1056,6 +1056,27 @@ pub(super) enum GdnLayerRollback {
     Transition(GdnTransitionStash),
 }
 
+/// A tree commit's cache and transition moves, held until the drafter has launched.
+pub(super) struct TreeMoves {
+    step: Arc<inference_nn::speculative::SpeculativeTreeStep>,
+    // each verify row's source row, flat over the batch, `[batch * rows]` u32
+    flat: Tensor,
+    moved: Vec<(usize, Vec<usize>)>,
+    slots: Vec<u32>,
+}
+
+/// `t` with its `[batch, rows]` dims at `batch_dim` gathered from the rows `flat` names.
+fn gather_tree_rows(t: &Tensor, batch_dim: usize, flat: &Tensor) -> Result<Tensor> {
+    let dims = t.dims().to_vec();
+    let mut merged = dims[..batch_dim].to_vec();
+    merged.push(dims[batch_dim] * dims[batch_dim + 1]);
+    merged.extend_from_slice(&dims[batch_dim + 2..]);
+    t.contiguous()?
+        .reshape(merged)?
+        .index_select(&flat.to_device(t.device())?, batch_dim)?
+        .reshape(dims)
+}
+
 struct GdnPendingApplyGroup {
     device: Device,
     config: GdnTransitionCommitConfig,
@@ -1482,6 +1503,8 @@ pub struct Qwen3_5TextModel {
     // the last tree verify step, whose rows a commit moves onto the accepted path
     pub(super) last_tree_step:
         Mutex<Option<std::sync::Arc<inference_nn::speculative::SpeculativeTreeStep>>>,
+    // a tree commit's moves that wait for the drafter's launch
+    deferred_tree_moves: Mutex<Option<TreeMoves>>,
     // PLE's conv history over the last multi-token decode, which a speculative commit narrows to the kept rows
     ple_stash: Mutex<Option<PleStash>>,
     // Target layers whose outputs a DFlash drafter consumes; empty when none is attached
@@ -2168,6 +2191,7 @@ impl Qwen3_5TextModel {
             last_full_capture: Mutex::new(None),
             gdn_replay_stash: Mutex::new(None),
             last_tree_step: Mutex::new(None),
+            deferred_tree_moves: Mutex::new(None),
             ple_stash: Mutex::new(None),
             dflash_tap_layers: Mutex::new(Vec::new()),
             rebuild,
@@ -2498,7 +2522,14 @@ impl Qwen3_5TextModel {
 
     /// Moves each sequence's accepted tree path to the front of the last step's verify rows: the full-attention
     /// layers' cache rows, the drafter's capture, and the GDN layers' pending transitions.
-    pub(super) fn commit_tree_paths(&self, paths: &[(usize, Vec<usize>)]) -> Result<()> {
+    /// Moves each sequence's accepted tree path to the front of the last step's verify rows: the drafter's capture
+    /// now, the full-attention layers' cache rows and the GDN layers' pending transitions now or, with `defer`, at
+    /// [`Self::flush_tree_moves`] (after the drafter's launch, so their launches overlap its work).
+    pub(super) fn commit_tree_paths(
+        &self,
+        paths: &[(usize, Vec<usize>)],
+        defer: bool,
+    ) -> Result<()> {
         let step = self
             .last_tree_step
             .lock()
@@ -2509,6 +2540,7 @@ impl Qwen3_5TextModel {
         let moved = paths
             .iter()
             .filter(|(_, path)| path.iter().enumerate().any(|(k, &row)| k != row))
+            .cloned()
             .collect::<Vec<_>>();
         if moved.is_empty() {
             return Ok(());
@@ -2522,44 +2554,13 @@ impl Qwen3_5TextModel {
             }
         }
         let flat = Tensor::new(flat.as_slice(), &self.device)?;
-        // `t` with its `[batch, rows]` dims at `batch_dim` gathered from the source rows
-        let gather = |t: &Tensor, batch_dim: usize| -> Result<Tensor> {
-            let dims = t.dims().to_vec();
-            let mut merged = dims[..batch_dim].to_vec();
-            merged.push(batch * rows);
-            merged.extend_from_slice(&dims[batch_dim + 2..]);
-            t.contiguous()?
-                .reshape(merged)?
-                .index_select(&flat.to_device(t.device())?, batch_dim)?
-                .reshape(dims)
-        };
-
-        let attention = self
-            .layers
-            .iter()
-            .filter_map(|layer| match &layer.layer_impl {
-                LayerImpl::FullAttention(attn) => attn.paged_attn.as_ref(),
-                LayerImpl::LinearAttention(_) => None,
-            });
-        for (kv, paged_attn) in step.kv().iter().zip(attention) {
-            // `(b, heads, rows, head_dim)` rows, gathered tokens first
-            let rows_first =
-                |t: &Tensor| -> Result<Tensor> { gather(&t.transpose(1, 2)?, 0)?.transpose(1, 2) };
-            paged_attn.write_rows(
-                &rows_first(&kv.key)?,
-                &rows_first(&kv.value)?,
-                &kv.key_cache,
-                &kv.value_cache,
-                &kv.slots,
-            )?;
-        }
-
         if let Some(capture) = self
             .last_spec_capture
             .lock()
             .expect("spec capture poisoned")
             .as_mut()
         {
+            let gather = |t: &Tensor, batch_dim: usize| gather_tree_rows(t, batch_dim, &flat);
             capture.hidden = gather(&capture.hidden, 0)?;
             capture.positions = match capture.positions.rank() {
                 3 => gather(&capture.positions, 1)?,
@@ -2569,7 +2570,6 @@ impl Qwen3_5TextModel {
                 *tap = gather(tap, 0)?;
             }
         }
-
         let slots = self
             .gdn_replay_stash
             .lock()
@@ -2577,6 +2577,64 @@ impl Qwen3_5TextModel {
             .as_ref()
             .map(|stash| stash.slots.clone())
             .ok_or_else(|| inference_tensor::Error::msg("a tree commit has no GDN slots"))?;
+        let moves = TreeMoves {
+            step,
+            flat,
+            moved,
+            slots,
+        };
+        if defer {
+            *self
+                .deferred_tree_moves
+                .lock()
+                .expect("tree moves poisoned") = Some(moves);
+            Ok(())
+        } else {
+            self.apply_tree_moves(moves)
+        }
+    }
+
+    /// Applies a deferred tree commit's cache and transition moves.
+    pub(super) fn flush_tree_moves(&self) -> Result<()> {
+        let moves = self
+            .deferred_tree_moves
+            .lock()
+            .expect("tree moves poisoned")
+            .take();
+        match moves {
+            Some(moves) => self.apply_tree_moves(moves),
+            None => Ok(()),
+        }
+    }
+
+    fn apply_tree_moves(&self, moves: TreeMoves) -> Result<()> {
+        let TreeMoves {
+            step,
+            flat,
+            moved,
+            slots,
+        } = moves;
+        let attention = self
+            .layers
+            .iter()
+            .filter_map(|layer| match &layer.layer_impl {
+                LayerImpl::FullAttention(attn) => attn.paged_attn.as_ref(),
+                LayerImpl::LinearAttention(_) => None,
+            });
+        for (kv, paged_attn) in step.kv().iter().zip(attention) {
+            // `(b, heads, rows, head_dim)` rows, gathered tokens first
+            let rows_first = |t: &Tensor| -> Result<Tensor> {
+                gather_tree_rows(&t.transpose(1, 2)?, 0, &flat)?.transpose(1, 2)
+            };
+            paged_attn.write_rows(
+                &rows_first(&kv.key)?,
+                &rows_first(&kv.value)?,
+                &kv.key_cache,
+                &kv.value_cache,
+                &kv.slots,
+            )?;
+        }
+
         let cache = self.cache.hybrid();
         let pools = self
             .layer_types
@@ -2598,18 +2656,14 @@ impl Qwen3_5TextModel {
         };
         let max_rows = first.delta.dim(1)?;
         // every sequence's source rows (its path, then its own rows) and path length; one launch for every layer,
-        // which reorders both key banks: the step logged its keys in the bank the next publish exposes, and the
-        // other's rows were applied by this step's forward
+        // which reorders both key banks: the step logged its keys in one, and the other's rows were applied by this
+        // step's forward, so which one the commit published does not matter
         let mut source_rows = Vec::with_capacity(slots.len() * max_rows);
         let mut lengths = vec![1u32; slots.len()];
         for (batch, length) in lengths.iter_mut().enumerate() {
-            let path = moved
-                .iter()
-                .find(|(b, _)| *b == batch)
-                .map(|(_, path)| path);
             let start = source_rows.len();
             source_rows.extend((0..max_rows).map(|row| row as u32));
-            if let Some(path) = path {
+            if let Some((_, path)) = moved.iter().find(|(b, _)| *b == batch) {
                 for (k, &row) in path.iter().enumerate() {
                     source_rows[start + k] = row as u32;
                 }
