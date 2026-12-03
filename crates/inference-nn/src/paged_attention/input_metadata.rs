@@ -150,6 +150,8 @@ pub struct PagedAttentionInputMetadata {
     pub prompt_keep_lens_cpu: Option<Vec<usize>>,
     /// `prompt_keep_lens_cpu` as u32 per device, for decode kernels.
     pub prompt_keep_lens: Option<HashMap<DeviceLocation, Tensor>>,
+    /// A tree verify step's rows; their RoPE positions are in `rope_positions`.
+    pub speculative_tree: Option<Arc<crate::speculative::SpeculativeTreeStep>>,
 }
 
 impl PagedAttentionInputMetadata {
@@ -169,10 +171,17 @@ impl PagedAttentionInputMetadata {
         if !self.has_host_staged_decode_tensors() {
             return Ok(self.clone());
         }
-        self.decode_rows
+        let mut built = self
+            .decode_rows
             .as_ref()
             .expect("host-staged decode metadata requires source rows")
-            .build_materialized()
+            .build_materialized()?;
+        // a tree step's rows and positions are not the rows'
+        if self.speculative_tree.is_some() {
+            built.speculative_tree = self.speculative_tree.clone();
+            built.rope_positions = self.rope_positions.clone();
+        }
+        Ok(built)
     }
 
     /// Create a dummy input metadata, assuming that this will NOT be used for decoding.
@@ -209,6 +218,7 @@ impl PagedAttentionInputMetadata {
             decode_rows: None,
             prompt_keep_lens_cpu: None,
             prompt_keep_lens: None,
+            speculative_tree: None,
         })
     }
 
@@ -462,6 +472,7 @@ impl PagedAttentionInputMetadata {
             decode_rows: None,
             prompt_keep_lens_cpu: self.prompt_keep_lens_cpu.clone(),
             prompt_keep_lens: self.prompt_keep_lens.clone(),
+            speculative_tree: None,
         })
     }
 }
@@ -847,6 +858,7 @@ impl DecodePagedRows {
             decode_rows: Some(self.clone()),
             prompt_keep_lens_cpu: (!self.keep_lens.is_empty()).then(|| self.keep_lens.clone()),
             prompt_keep_lens: None,
+            speculative_tree: None,
         })
     }
 
@@ -1138,6 +1150,7 @@ impl DecodePagedRows {
             decode_rows: Some(self.clone()),
             prompt_keep_lens_cpu: (!self.keep_lens.is_empty()).then(|| self.keep_lens.clone()),
             prompt_keep_lens: keep_lens.is_some().then_some(keep_lens_map),
+            speculative_tree: None,
         })
     }
 }

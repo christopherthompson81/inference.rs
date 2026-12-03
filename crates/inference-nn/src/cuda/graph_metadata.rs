@@ -52,6 +52,8 @@ pub struct CudaDecodeGraphMetadataBuffers {
     full_paged_kv_block_valid_mask: Option<CudaGraphVarMap>,
     fa3_decode: Option<Fa3DecodeState>,
     rope_positions: CudaGraphVarMap,
+    // a tree verify's parents, row 0 cells and sequence cells per device; its RoPE positions are `rope_positions`
+    tree: Option<HashMap<DeviceLocation, [Var; 3]>>,
 }
 
 impl CudaDecodeGraphMetadataBuffers {
@@ -75,8 +77,30 @@ impl CudaDecodeGraphMetadataBuffers {
                 position_ids.len()
             );
         }
-        let rope_positions =
-            rope_positions_var_map(&metadata.slot_mappings, position_ids, seq_len)?;
+        let tree = metadata
+            .speculative_tree
+            .as_ref()
+            .map(|step| {
+                step.device_inputs()
+                    .iter()
+                    .map(|(location, inputs)| {
+                        Ok((
+                            *location,
+                            [
+                                Var::from_tensor(&inputs.parents)?,
+                                Var::from_tensor(&inputs.base)?,
+                                Var::from_tensor(&inputs.seq_lens)?,
+                            ],
+                        ))
+                    })
+                    .collect::<inference_tensor::Result<HashMap<_, _>>>()
+            })
+            .transpose()?;
+        let rope_positions = match (&tree, &metadata.rope_positions) {
+            (Some(_), Some(positions)) => var_map_from_tensor_map(positions)?,
+            (Some(_), None) => inference_tensor::bail!("a tree verify step has no RoPE positions"),
+            (None, _) => rope_positions_var_map(&metadata.slot_mappings, position_ids, seq_len)?,
+        };
         let fa3_decode = metadata
             .flashinfer
             .as_ref()
@@ -172,6 +196,7 @@ impl CudaDecodeGraphMetadataBuffers {
             )?,
             fa3_decode,
             rope_positions,
+            tree,
         };
         if flashinfer_views_alias {
             buffers.full_block_tables = buffers.block_tables.clone();
@@ -209,6 +234,8 @@ impl CudaDecodeGraphMetadataBuffers {
         seq_len: usize,
         host_staging: &mut CudaGraphHostStaging,
     ) -> inference_tensor::Result<()> {
+        // the rows' rebuilt metadata has no tree
+        let tree_step = metadata.speculative_tree.clone();
         let graph_update = if metadata.has_host_staged_decode_tensors() {
             Some(
                 metadata
@@ -335,7 +362,34 @@ impl CudaDecodeGraphMetadataBuffers {
                 )?;
             }
         }
-        copy_rope_positions(&self.rope_positions, position_ids, seq_len, host_staging)?;
+        match &self.tree {
+            Some(tree) => {
+                let host = tree_step
+                    .as_deref()
+                    .and_then(|step| step.host())
+                    .ok_or_else(|| {
+                        inference_tensor::Error::msg("a tree graph replays only a tree step")
+                    })?;
+                let (batch, rows) = (host.parents.len(), host.parents[0].len());
+                let sources = [
+                    Tensor::from_vec(host.flat_parents(), (batch, rows), &Device::Cpu)?,
+                    Tensor::from_vec(host.bases()?, (batch,), &Device::Cpu)?,
+                    Tensor::from_vec(host.seq_lens()?, (batch,), &Device::Cpu)?,
+                ];
+                const NAMES: [&str; 3] = ["tree_parents", "tree_bases", "tree_seq_lens"];
+                for (location, vars) in tree {
+                    for ((name, src), dst) in NAMES.iter().zip(&sources).zip(vars) {
+                        host_staging.copy_from(name, *location, src, dst)?;
+                    }
+                }
+                let positions = host.positions()?;
+                let positions = Tensor::from_vec(positions, (batch * rows,), &Device::Cpu)?;
+                for (location, dst) in &self.rope_positions {
+                    host_staging.copy_from("rope_positions", *location, &positions, dst)?;
+                }
+            }
+            None => copy_rope_positions(&self.rope_positions, position_ids, seq_len, host_staging)?,
+        }
         Ok(())
     }
 
@@ -426,6 +480,24 @@ impl CudaDecodeGraphMetadataBuffers {
             decode_rows: metadata.decode_rows.clone(),
             prompt_keep_lens_cpu: metadata.prompt_keep_lens_cpu.clone(),
             prompt_keep_lens: option_tensor_map_from_var_map(&self.prompt_keep_lens),
+            speculative_tree: self.tree.as_ref().and_then(|tree| {
+                crate::speculative::SpeculativeTreeStep::from_device(
+                    tree.iter()
+                        .map(|(location, [parents, base, seq_lens])| {
+                            (
+                                *location,
+                                crate::speculative::TreeDeviceInputs {
+                                    parents: parents.as_tensor().clone(),
+                                    base: base.as_tensor().clone(),
+                                    seq_lens: seq_lens.as_tensor().clone(),
+                                },
+                            )
+                        })
+                        .collect(),
+                )
+                .ok()
+                .map(std::sync::Arc::new)
+            }),
         }
     }
 }

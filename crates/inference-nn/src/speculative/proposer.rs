@@ -341,6 +341,8 @@ impl SpeculativeTokens {
 pub struct SpeculativeProposal {
     pub tokens: SpeculativeTokens,
     pub distribution: Option<SpeculativeProposalDistribution>,
+    /// The tokens' parents when they form a draft tree ([`crate::speculative::SpeculativeTree`]), not a chain.
+    pub tree_parents: Option<Vec<i32>>,
 }
 
 #[derive(Clone, Debug)]
@@ -395,10 +397,19 @@ impl SparseSpeculativeProbs {
 }
 
 impl SpeculativeProposal {
+    pub fn tree(tree: crate::speculative::SpeculativeTree) -> Self {
+        Self {
+            tokens: tree.tokens.into(),
+            distribution: None,
+            tree_parents: Some(tree.parents),
+        }
+    }
+
     pub fn new(tokens: Vec<u32>) -> Self {
         Self {
             tokens: tokens.into(),
             distribution: None,
+            tree_parents: None,
         }
     }
 
@@ -406,6 +417,7 @@ impl SpeculativeProposal {
         Ok(Self {
             tokens: SpeculativeTokens::from_device(tokens)?,
             distribution: None,
+            tree_parents: None,
         })
     }
 
@@ -413,6 +425,7 @@ impl SpeculativeProposal {
         Self {
             tokens: tokens.into(),
             distribution: Some(SpeculativeProposalDistribution::Logits(logits)),
+            tree_parents: None,
         }
     }
 
@@ -428,6 +441,7 @@ impl SpeculativeProposal {
         Ok(Self {
             tokens: tokens.into(),
             distribution: Some(SpeculativeProposalDistribution::SparseProbs(sparse)),
+            tree_parents: None,
         })
     }
 
@@ -448,6 +462,7 @@ impl SpeculativeProposal {
         Ok(Self {
             tokens,
             distribution: Some(SpeculativeProposalDistribution::SparseProbs(sparse)),
+            tree_parents: None,
         })
     }
 

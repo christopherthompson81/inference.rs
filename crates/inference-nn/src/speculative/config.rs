@@ -10,7 +10,10 @@ pub fn is_drafter_architecture(name: &str) -> bool {
         || name.contains("Dflash")
         || name.contains("DSpark")
         || name.contains(DSPINE_ARCHITECTURE)
+        || name.contains(UBTREE_ARCHITECTURE)
 }
+
+const UBTREE_ARCHITECTURE: &str = "UBTree";
 
 /// The weights file of a drafter a model's own checkpoint carries beside it (Inkling 2's).
 pub const CHECKPOINT_DRAFTER_WEIGHTS: &str = "mtp.safetensors";
@@ -57,6 +60,9 @@ pub struct MtpConfig {
     /// Greedy verification also accepts a draft whose logit is within this many nats of the target's top one (a
     /// near-tie), so it stops being bit-exact argmax; 0 accepts only the argmax.
     pub greedy_tolerance: f32,
+    /// Draft a tree of `n_predict` nodes, verified in one forward, instead of a chain (drafters with a candidate
+    /// selector, on targets that verify trees; others draft the chain).
+    pub draft_tree: bool,
 }
 
 #[doc(hidden)]
@@ -97,6 +103,7 @@ impl MtpConfig {
             drafter_isq: None,
             auto_depth: false,
             greedy_tolerance: 0.0,
+            draft_tree: false,
         }
     }
 
@@ -109,6 +116,7 @@ impl MtpConfig {
             drafter_isq: None,
             auto_depth: false,
             greedy_tolerance: 0.0,
+            draft_tree: false,
         }
     }
 
@@ -129,6 +137,11 @@ impl MtpConfig {
 
     pub fn with_auto_depth(mut self, auto_depth: bool) -> Self {
         self.auto_depth = auto_depth;
+        self
+    }
+
+    pub fn with_draft_tree(mut self, draft_tree: bool) -> Self {
+        self.draft_tree = draft_tree;
         self
     }
 

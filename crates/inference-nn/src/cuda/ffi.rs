@@ -21,6 +21,31 @@ inference_tensor::kernel_library! {
     id = option_env!("INFERENCE_KERNEL_ID_INFERENCENN").unwrap_or("");
     unsafe extern "C" {
         pub fn cuda_graph_copy_bytes(src: *const c_void, dst: *mut c_void, n: i64, stream: i64) -> i32;
+        pub fn gdn_pending_transition_reorder_batched(
+            pointer_table: *const u64,
+            source_rows: *const u32,
+            path_lengths: *const u32,
+            slots: *const u32,
+            layer_count: i32,
+            batch_size: i32,
+            max_rows: i32,
+            capacity: i32,
+            conv_dim: i32,
+            key_row: i32,
+            value_row: i32,
+            decay_row: i32,
+            conv_dtype: i32,
+            stream: i64,
+        );
+        pub fn speculative_tree_mask(
+            parents: *const i32,
+            base: *const u32,
+            mask: *mut c_void,
+            batch: i32,
+            rows: i32,
+            n_kv: i32,
+            stream: i64,
+        );
         pub fn cuda_graph_copy_2d_bytes(
             src: *const c_void,
             dst: *mut c_void,
@@ -1972,6 +1997,7 @@ inference_tensor::kernel_library! {
             x_stride_s: i64,
             x_stride_c: i64,
             dtype: i32,
+            parents: *const i32,
             stream: i64,
         );
         pub fn gdn_speculative_recurrence_checkpoints(
@@ -2024,6 +2050,7 @@ inference_tensor::kernel_library! {
             norm_eps: f32,
             dtype: i32,
             state_dtype: i32,
+            parents: *const i32,
             stream: i64,
         );
         pub fn gdn_deferred_recurrence_rmsnorm_gate_value_major_128(

@@ -83,6 +83,7 @@ inference_tensor::gpu_cases!(
         rmsnorm_gated_strided_nonzero_offset_matches_reference_cuda,
         speculative_checkpoint_kernels_match_serial_cuda,
         speculative_state_commit_matches_prefix_replay_cuda,
+        speculative_tree_nodes_match_the_chain_over_their_paths_cuda,
         speculative_transition_commit_matches_prefix_replay_cuda,
         speculative_transition_stage_is_slot_indexed_cuda,
         value_major_decode_repeats_with_shuffled_slots,
@@ -1854,6 +1855,7 @@ fn run_speculative_checkpoint_case(dev: &Device, seq_len: usize) -> Result<()> {
     }
     let expected_conv_output = Tensor::cat(&expected_conv_outputs, 0)?;
     let actual_conv_output = speculative_conv_checkpoints_cuda(GdnSpeculativeConvCheckpoints {
+        parents: None,
         x: &x,
         weight: &weight,
         state_pool: &conv_pool,
@@ -2031,6 +2033,7 @@ fn run_speculative_checkpoint_case(dev: &Device, seq_len: usize) -> Result<()> {
                 .transpose()?;
             let actual_recurrent_output =
                 speculative_recurrence_checkpoints_cuda(GdnSpeculativeRecurrenceCheckpoints {
+                    parents: None,
                     mixed_qkv: &mixed_qkv,
                     b: &b,
                     a: &a,
@@ -2077,6 +2080,7 @@ fn run_speculative_checkpoint_case(dev: &Device, seq_len: usize) -> Result<()> {
                 )?;
                 let actual_normalized =
                     speculative_recurrence_checkpoints_cuda(GdnSpeculativeRecurrenceCheckpoints {
+                        parents: None,
                         mixed_qkv: &mixed_qkv,
                         b: &b,
                         a: &a,
@@ -2130,6 +2134,7 @@ fn run_speculative_checkpoint_case(dev: &Device, seq_len: usize) -> Result<()> {
                     .unwrap();
                     let actual_quantized = speculative_recurrence_checkpoints_cuda(
                         GdnSpeculativeRecurrenceCheckpoints {
+                            parents: None,
                             mixed_qkv: &mixed_qkv,
                             b: &b,
                             a: &a,
@@ -2272,6 +2277,7 @@ fn run_speculative_transition_commit_case(
         let initial_conv = flat(&conv_state.to_dtype(DType::F32)?)?;
         let initial_recurrent = flat(&recurrent_state.to_dtype(DType::F32)?)?;
         let convolved = speculative_conv_checkpoints_cuda(GdnSpeculativeConvCheckpoints {
+            parents: None,
             x: &conv_input,
             weight: &weight,
             state_pool: &conv_state,
@@ -2328,6 +2334,7 @@ fn run_speculative_transition_commit_case(
         .to_dtype(activation_dtype)?;
         let recurrence =
             speculative_recurrence_checkpoints_cuda(GdnSpeculativeRecurrenceCheckpoints {
+                parents: None,
                 mixed_qkv: &convolved,
                 b: &b,
                 a: &a,
@@ -2567,6 +2574,7 @@ fn run_speculative_transition_commit_case(
 
         let expected_convolved =
             speculative_conv_checkpoints_cuda(GdnSpeculativeConvCheckpoints {
+                parents: None,
                 x: &case.conv_input,
                 weight: &case.weight,
                 state_pool: &case.expected_conv_state,
@@ -2577,6 +2585,7 @@ fn run_speculative_transition_commit_case(
             })?;
         let expected_recurrence =
             speculative_recurrence_checkpoints_cuda(GdnSpeculativeRecurrenceCheckpoints {
+                parents: None,
                 mixed_qkv: &expected_convolved,
                 b: &case.b,
                 a: &case.a,
@@ -2603,6 +2612,7 @@ fn run_speculative_transition_commit_case(
         let expected_output = expected_recurrence.output.as_tensor()?;
         let run_lazy = || {
             let convolved = speculative_conv_checkpoints_cuda(GdnSpeculativeConvCheckpoints {
+                parents: None,
                 x: &case.conv_input,
                 weight: &case.weight,
                 state_pool: &case.lazy_conv_state,
@@ -2618,6 +2628,7 @@ fn run_speculative_transition_commit_case(
             })?;
             let output =
                 speculative_recurrence_checkpoints_cuda(GdnSpeculativeRecurrenceCheckpoints {
+                    parents: None,
                     mixed_qkv: &convolved,
                     b: &case.b,
                     a: &case.a,
@@ -2744,6 +2755,7 @@ fn run_speculative_transition_commit_case(
 
         let expected_second_convolved =
             speculative_conv_checkpoints_cuda(GdnSpeculativeConvCheckpoints {
+                parents: None,
                 x: &case.conv_input,
                 weight: &case.weight,
                 state_pool: &expected_second_conv_state,
@@ -2754,6 +2766,7 @@ fn run_speculative_transition_commit_case(
             })?;
         let expected_second_output =
             speculative_recurrence_checkpoints_cuda(GdnSpeculativeRecurrenceCheckpoints {
+                parents: None,
                 mixed_qkv: &expected_second_convolved,
                 b: &case.b,
                 a: &case.a,
@@ -4783,6 +4796,200 @@ fn chunked_prefill_crossover() -> Result<()> {
             println!(
                 "BH={bh} S={seq_len:5}: token scan {:8.1} us, chunked {:8.1} us",
                 times[0], times[1]
+            );
+        }
+    }
+    Ok(())
+}
+
+// Each batch row's tree, parents before children; trees of different shapes side by side.
+const TREE_PARENTS: [[i32; 12]; 2] = [
+    [-1, 0, 0, 1, 1, 2, 3, 3, 5, 6, 0, 8],
+    [-1, 0, 1, 2, 3, 4, 5, 6, 1, 8, 2, 10],
+];
+
+// A tree verify's every node gives the output and transition the chain verify gives on the last row of its root path.
+fn speculative_tree_nodes_match_the_chain_over_their_paths_cuda() -> Result<()> {
+    skip_without_cuda!();
+    let dev = &Device::new_cuda(0)?;
+    let nodes = TREE_PARENTS[0].len();
+    let batch_size = TREE_PARENTS.len();
+    let capacity = 5;
+    let (num_k_heads, num_v_heads, head_k_dim, head_v_dim, conv_width) = (2, 4, 128, 128, 4);
+    let conv_dim = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim;
+    let dtype = DType::BF16;
+    let slots_host = [3u32, 1];
+    let active_slots = Tensor::from_vec(slots_host.to_vec(), (batch_size,), dev)?;
+    let seed = 900;
+    let conv_input = tensor3(
+        patterned(batch_size * nodes * conv_dim, seed, 0.08, 0.01),
+        (batch_size, nodes, conv_dim),
+        dev,
+    )?
+    .to_dtype(dtype)?;
+    let weight = tensor2(
+        patterned(conv_dim * conv_width, seed + 1, 0.05, -0.01),
+        (conv_dim, conv_width),
+        dev,
+    )?
+    .to_dtype(dtype)?;
+    let conv_state = tensor3(
+        patterned(capacity * conv_dim * conv_width, seed + 2, 0.03, 0.0),
+        (capacity, conv_dim, conv_width),
+        dev,
+    )?
+    .to_dtype(dtype)?;
+    let recurrent_state = Tensor::from_vec(
+        patterned(
+            capacity * num_v_heads * head_v_dim * head_k_dim,
+            seed + 3,
+            0.02,
+            0.0,
+        ),
+        (capacity, num_v_heads, head_v_dim, head_k_dim),
+        dev,
+    )?;
+    let gates = |salt: usize, scale: f32, offset: f32| -> Result<Tensor> {
+        tensor3(
+            patterned(batch_size * nodes * num_v_heads, salt, scale, offset),
+            (batch_size, nodes, num_v_heads),
+            dev,
+        )?
+        .to_dtype(dtype)
+    };
+    let (b, a) = (gates(seed + 4, 0.2, 0.1)?, gates(seed + 5, 0.18, -0.04)?);
+    let a_log = Tensor::from_vec(
+        patterned(num_v_heads, seed + 6, 0.05, -0.2),
+        (num_v_heads,),
+        dev,
+    )?;
+    let dt_bias = Tensor::from_vec(
+        patterned(num_v_heads, seed + 7, 0.1, 0.3),
+        (num_v_heads,),
+        dev,
+    )?;
+    let gate = Tensor::from_vec(
+        patterned(
+            batch_size * nodes * num_v_heads * head_v_dim,
+            seed + 8,
+            0.2,
+            0.0,
+        ),
+        (batch_size, nodes, num_v_heads, head_v_dim),
+        dev,
+    )?
+    .to_dtype(dtype)?;
+    let norm_weight = Tensor::from_vec(
+        patterned(head_v_dim, seed + 9, 0.1, 1.0),
+        (head_v_dim,),
+        dev,
+    )?
+    .to_dtype(dtype)?;
+
+    let run = |x: &Tensor,
+               b: &Tensor,
+               a: &Tensor,
+               gate: &Tensor,
+               slots: &Tensor,
+               parents: Option<&Tensor>|
+     -> Result<(Tensor, Tensor, Tensor)> {
+        let convolved = speculative_conv_checkpoints_cuda(GdnSpeculativeConvCheckpoints {
+            parents,
+            x,
+            weight: &weight,
+            state_pool: &conv_state,
+            active_slots: slots,
+            checkpoint_lanes: 1,
+            write_checkpoints: false,
+            pending: None,
+        })?;
+        let recurrence =
+            speculative_recurrence_checkpoints_cuda(GdnSpeculativeRecurrenceCheckpoints {
+                parents,
+                mixed_qkv: &convolved,
+                b,
+                a,
+                a_log: &a_log,
+                dt_bias: &dt_bias,
+                state_pool: &recurrent_state,
+                active_slots: slots,
+                checkpoint_lanes: 1,
+                num_k_heads,
+                num_v_heads,
+                head_k_dim,
+                head_v_dim,
+                tiled_v_heads: false,
+                state_layout: RecurrentStateLayout::GdnValueMajor,
+                post_op: Some(GdnSpeculativeRmsNormGate {
+                    gate,
+                    weight: &norm_weight,
+                    eps: 1.0e-6,
+                    quantization: None,
+                }),
+                record_transitions: true,
+                pending: None,
+            })?;
+        let GdnPostOpOutput::Tensor(output) = recurrence.output else {
+            inference_tensor::bail!("an unquantized verify returns a tensor");
+        };
+        let delta = recurrence
+            .transitions
+            .expect("transition logging returns the transitions")
+            .delta;
+        Ok((convolved, output, delta))
+    };
+
+    let parents = Tensor::from_vec(
+        TREE_PARENTS.iter().flatten().copied().collect::<Vec<_>>(),
+        (batch_size, nodes),
+        dev,
+    )?;
+    let (tree_conv, tree_output, tree_delta) =
+        run(&conv_input, &b, &a, &gate, &active_slots, Some(&parents))?;
+    for (row, tree) in TREE_PARENTS.iter().enumerate() {
+        let slot = Tensor::from_vec(vec![slots_host[row]], (1,), dev)?;
+        for node in 0..nodes {
+            let mut path = vec![node as u32];
+            while tree[*path.last().unwrap() as usize] >= 0 {
+                path.push(tree[*path.last().unwrap() as usize] as u32);
+            }
+            path.reverse();
+            let index = Tensor::from_vec(path.clone(), (path.len(),), dev)?;
+            let along = |t: &Tensor| t.narrow(0, row, 1)?.index_select(&index, 1);
+            let (conv, output, delta) = run(
+                &along(&conv_input)?,
+                &along(&b)?,
+                &along(&a)?,
+                &along(&gate)?,
+                &slot,
+                None,
+            )?;
+            let last = path.len() - 1;
+            let pick = |t: &Tensor, at: usize, rows: usize| -> Result<Vec<f32>> {
+                flat(
+                    &t.narrow(0, if rows == 1 { 0 } else { row }, 1)?
+                        .narrow(1, at, 1)?
+                        .to_dtype(DType::F32)?,
+                )
+            };
+            let label = format!("tree {row} node {node}");
+            assert_close(
+                &format!("{label} convolution"),
+                &pick(&tree_conv, node, batch_size)?,
+                &pick(&conv, last, 1)?,
+                0.0,
+            );
+            assert_close(
+                &format!("{label} delta"),
+                &pick(&tree_delta, node, batch_size)?,
+                &pick(&delta, last, 1)?,
+                1.0e-4,
+            );
+            assert_close(
+                &format!("{label} output"),
+                &pick(&tree_output, node, batch_size)?,
+                &pick(&output, last, 1)?,
+                2.0e-2,
             );
         }
     }

@@ -427,6 +427,25 @@ impl FullAttention {
                         y
                     }
                 }
+                Some(((key_cache, value_cache), input_metadata))
+                    if input_metadata.speculative_tree.is_some() =>
+                {
+                    let y = paged_attn.attend_tree(crate::paged_attention::TreeAttention {
+                        query: &q,
+                        key: &k,
+                        value: &v,
+                        key_cache: &key_cache,
+                        value_cache: &value_cache,
+                        input_metadata,
+                        sdpa_params: &self.sdpa_params,
+                    })?;
+                    // read tokens first, as paged decode leaves it
+                    if matches!(attention_mask, AttentionMask::None) {
+                        y.transpose(1, 2)?
+                    } else {
+                        y
+                    }
+                }
                 Some(((key_cache, value_cache), input_metadata)) => paged_attn.forward(
                     &q,
                     &k,
@@ -609,6 +628,7 @@ struct LinearForwardContext<'a> {
     transition_checkpoints: bool,
     packed_layout: Option<&'a PackedGdnLayout>,
     stash_out: Option<&'a mut Option<GdnSpeculativeStash>>,
+    tree_parents: Option<&'a Tensor>,
 }
 
 impl DecoderLayerOutput {
@@ -918,6 +938,7 @@ impl DecoderLayer {
             transition_checkpoints,
             packed_layout,
             stash_out,
+            tree_parents,
         } = context;
         let gdn = match &self.layer_impl {
             LayerImpl::LinearAttention(gdn) => gdn,
@@ -963,6 +984,7 @@ impl DecoderLayer {
                     checkpoint_lanes,
                     transition_checkpoints,
                     stash_out,
+                    tree_parents,
                 },
             )?
             .expect("prepared quantized GDN input must match its projection")
@@ -975,6 +997,7 @@ impl DecoderLayer {
                     checkpoint_lanes,
                     transition_checkpoints,
                     stash_out,
+                    tree_parents,
                 },
             )?
         };
@@ -1302,6 +1325,8 @@ pub(super) struct SpecGraphState {
     gdn_stash: Option<GdnReplayStash>,
     // PLE's conv history a verify commits from; its indices are the graph's slot buffer, which a replay refreshes
     ple_stash: Option<PleStash>,
+    // a tree verify's step, whose recorded K/V rows are the graph's own buffers
+    tree_step: Option<Arc<inference_nn::speculative::SpeculativeTreeStep>>,
 }
 
 impl crate::speculative::SpeculativeGraphState for SpecGraphState {
@@ -1454,6 +1479,9 @@ pub struct Qwen3_5TextModel {
     // Every row of the last forward, so a proposer can catch up over a prompt chunk
     last_full_capture: Mutex<Option<SpecCapture>>,
     gdn_replay_stash: Mutex<Option<GdnReplayStash>>,
+    // the last tree verify step, whose rows a commit moves onto the accepted path
+    pub(super) last_tree_step:
+        Mutex<Option<std::sync::Arc<inference_nn::speculative::SpeculativeTreeStep>>>,
     // PLE's conv history over the last multi-token decode, which a speculative commit narrows to the kept rows
     ple_stash: Mutex<Option<PleStash>>,
     // Target layers whose outputs a DFlash drafter consumes; empty when none is attached
@@ -1602,6 +1630,7 @@ impl crate::model::StreamedLayer for StreamedQwenLayer {
                         transition_checkpoints: false,
                         packed_layout: None,
                         stash_out: None,
+                        tree_parents: None,
                     })?
                     .add()
             }
@@ -2138,6 +2167,7 @@ impl Qwen3_5TextModel {
             last_spec_capture: Mutex::new(None),
             last_full_capture: Mutex::new(None),
             gdn_replay_stash: Mutex::new(None),
+            last_tree_step: Mutex::new(None),
             ple_stash: Mutex::new(None),
             dflash_tap_layers: Mutex::new(Vec::new()),
             rebuild,
@@ -2463,6 +2493,150 @@ impl Qwen3_5TextModel {
         {
             inference_tensor::bail!("Qwen3.5 deferred recurrent state cannot be materialized");
         }
+        Ok(())
+    }
+
+    /// Moves each sequence's accepted tree path to the front of the last step's verify rows: the full-attention
+    /// layers' cache rows, the drafter's capture, and the GDN layers' pending transitions.
+    pub(super) fn commit_tree_paths(&self, paths: &[(usize, Vec<usize>)]) -> Result<()> {
+        let step = self
+            .last_tree_step
+            .lock()
+            .expect("tree step poisoned")
+            .take()
+            .ok_or_else(|| inference_tensor::Error::msg("no tree verify step to commit"))?;
+        let rows = step.rows();
+        let moved = paths
+            .iter()
+            .filter(|(_, path)| path.iter().enumerate().any(|(k, &row)| k != row))
+            .collect::<Vec<_>>();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        // every verify row's source row, flat over the batch: a moved sequence's path, then its own rows
+        let batch = step.batch();
+        let mut flat = (0..batch * rows).map(|row| row as u32).collect::<Vec<_>>();
+        for (seq, path) in &moved {
+            for (k, &row) in path.iter().enumerate() {
+                flat[seq * rows + k] = (seq * rows + row) as u32;
+            }
+        }
+        let flat = Tensor::new(flat.as_slice(), &self.device)?;
+        // `t` with its `[batch, rows]` dims at `batch_dim` gathered from the source rows
+        let gather = |t: &Tensor, batch_dim: usize| -> Result<Tensor> {
+            let dims = t.dims().to_vec();
+            let mut merged = dims[..batch_dim].to_vec();
+            merged.push(batch * rows);
+            merged.extend_from_slice(&dims[batch_dim + 2..]);
+            t.contiguous()?
+                .reshape(merged)?
+                .index_select(&flat.to_device(t.device())?, batch_dim)?
+                .reshape(dims)
+        };
+
+        let attention = self
+            .layers
+            .iter()
+            .filter_map(|layer| match &layer.layer_impl {
+                LayerImpl::FullAttention(attn) => attn.paged_attn.as_ref(),
+                LayerImpl::LinearAttention(_) => None,
+            });
+        for (kv, paged_attn) in step.kv().iter().zip(attention) {
+            // `(b, heads, rows, head_dim)` rows, gathered tokens first
+            let rows_first =
+                |t: &Tensor| -> Result<Tensor> { gather(&t.transpose(1, 2)?, 0)?.transpose(1, 2) };
+            paged_attn.write_rows(
+                &rows_first(&kv.key)?,
+                &rows_first(&kv.value)?,
+                &kv.key_cache,
+                &kv.value_cache,
+                &kv.slots,
+            )?;
+        }
+
+        if let Some(capture) = self
+            .last_spec_capture
+            .lock()
+            .expect("spec capture poisoned")
+            .as_mut()
+        {
+            capture.hidden = gather(&capture.hidden, 0)?;
+            capture.positions = match capture.positions.rank() {
+                3 => gather(&capture.positions, 1)?,
+                _ => gather(&capture.positions, 0)?,
+            };
+            for tap in &mut capture.taps {
+                *tap = gather(tap, 0)?;
+            }
+        }
+
+        let slots = self
+            .gdn_replay_stash
+            .lock()
+            .expect("gdn stash poisoned")
+            .as_ref()
+            .map(|stash| stash.slots.clone())
+            .ok_or_else(|| inference_tensor::Error::msg("a tree commit has no GDN slots"))?;
+        let cache = self.cache.hybrid();
+        let pools = self
+            .layer_types
+            .iter()
+            .enumerate()
+            .filter(|(_, layer_type)| **layer_type == LayerType::LinearAttention)
+            .filter_map(|(layer_idx, _)| match cache.get(layer_idx) {
+                Some(HybridLayerCache::Recurrent(pool)) => Some(pool),
+                _ => None,
+            })
+            .map(|pool| {
+                pool.pending_transitions().ok_or_else(|| {
+                    inference_tensor::Error::msg("a tree commit needs the GDN transition log")
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let Some(first) = pools.first() else {
+            return Ok(());
+        };
+        let max_rows = first.delta.dim(1)?;
+        // every sequence's source rows (its path, then its own rows) and path length; one launch for every layer,
+        // which reorders both key banks: the step logged its keys in the bank the next publish exposes, and the
+        // other's rows were applied by this step's forward
+        let mut source_rows = Vec::with_capacity(slots.len() * max_rows);
+        let mut lengths = vec![1u32; slots.len()];
+        for (batch, length) in lengths.iter_mut().enumerate() {
+            let path = moved
+                .iter()
+                .find(|(b, _)| *b == batch)
+                .map(|(_, path)| path);
+            let start = source_rows.len();
+            source_rows.extend((0..max_rows).map(|row| row as u32));
+            if let Some(path) = path {
+                for (k, &row) in path.iter().enumerate() {
+                    source_rows[start + k] = row as u32;
+                }
+                *length = path.len() as u32;
+            }
+        }
+        let device = first.delta.device();
+        let batch = slots.len();
+        let layers = pools
+            .iter()
+            .map(
+                |pending| crate::cuda::gdn::GdnPendingTransitionReorderLayer {
+                    conv_input: &pending.conv_input,
+                    key_banks: &pending.key_banks,
+                    delta: &pending.delta,
+                    decay: &pending.decay,
+                },
+            )
+            .collect::<Vec<_>>();
+        crate::cuda::gdn::pending_transition_reorder_batched_cuda(
+            crate::cuda::gdn::GdnPendingTransitionReorder {
+                layers: &layers,
+                source_rows: &Tensor::from_vec(source_rows, (batch, max_rows), device)?,
+                lengths: &Tensor::from_vec(lengths, (batch,), device)?,
+                slots: &Tensor::from_vec(slots, (batch,), device)?,
+            },
+        )?;
         Ok(())
     }
 
@@ -2943,6 +3117,11 @@ impl Qwen3_5TextModel {
                 .expect("gdn stash poisoned")
                 .take(),
             ple_stash: self.ple_stash.lock().expect("ple stash poisoned").take(),
+            tree_step: self
+                .last_tree_step
+                .lock()
+                .expect("tree step poisoned")
+                .take(),
         })
     }
 
@@ -2968,6 +3147,7 @@ impl Qwen3_5TextModel {
             .expect("spec capture poisoned") = full_capture;
         *self.gdn_replay_stash.lock().expect("gdn stash poisoned") = gdn_stash;
         *self.ple_stash.lock().expect("ple stash poisoned") = state.ple_stash.clone();
+        *self.last_tree_step.lock().expect("tree step poisoned") = state.tree_step.clone();
         Ok(())
     }
 
@@ -2990,7 +3170,7 @@ impl Qwen3_5TextModel {
             .clone()
     }
 
-    fn has_ple(&self) -> bool {
+    pub(super) fn has_ple(&self) -> bool {
         self.layers.iter().any(|layer| layer.ple.is_some())
     }
 
@@ -3212,6 +3392,20 @@ impl Qwen3_5TextModel {
                 inference_tensor::bail!("Qwen3.5 deferred recurrent state cannot be materialized");
             }
         }
+        let tree = ctx
+            .paged_input_metadata()
+            .and_then(|metadata| metadata.speculative_tree.clone());
+        if tree.is_some() && has_linear_attention && !transition_gdn {
+            inference_tensor::bail!("a Qwen3.5 tree verify needs the GDN transition log");
+        }
+        if let Some(tree) = &tree {
+            tree.clear_kv();
+        }
+        let tree_parents_on = |device: &Device| -> Result<Option<Tensor>> {
+            tree.as_ref()
+                .map(|tree| tree.parents_on(device).cloned())
+                .transpose()
+        };
         let checkpoint_gdn = speculative_gdn
             && !transition_gdn
             && self.supports_recurrent_speculative_checkpoints_with_cache(&hybrid_cache);
@@ -3415,6 +3609,7 @@ impl Qwen3_5TextModel {
                             transition_checkpoints: transition_gdn,
                             packed_layout: packed_layout.as_ref(),
                             stash_out: gdn_stash.as_ref().map(|_| &mut projected_stash),
+                            tree_parents: tree_parents_on(xs.device())?.as_ref(),
                         })?;
                         if let Some(stash) = gdn_stash.as_mut() {
                             let captured = projected_stash.ok_or_else(|| {
@@ -3557,6 +3752,7 @@ impl Qwen3_5TextModel {
                     taps,
                 });
             }
+            *self.last_tree_step.lock().expect("tree step poisoned") = tree.clone();
             match self.joint_head {
                 Some(_) => Ok(xs),
                 None => ctx.lm_head(&*self.lm_head, &xs),
@@ -3970,6 +4166,7 @@ mod tests {
             taps: vec![Tensor::zeros((16, 8, 32), DType::F32, &device).unwrap()],
         };
         let state = SpecGraphState {
+            tree_step: None,
             spec_capture: Some(text_capture()),
             full_capture: Some(mrope_capture()),
             gdn_stash: Some(GdnReplayStash {
@@ -4031,6 +4228,7 @@ mod tests {
     #[test]
     fn speculative_graph_state_narrows_direct_transition_slots() {
         let state = SpecGraphState {
+            tree_step: None,
             spec_capture: None,
             full_capture: None,
             gdn_stash: Some(GdnReplayStash {
@@ -4057,6 +4255,7 @@ mod tests {
     #[test]
     fn speculative_graph_state_rejects_a_larger_live_batch() {
         let state = SpecGraphState {
+            tree_step: None,
             spec_capture: None,
             full_capture: None,
             gdn_stash: Some(GdnReplayStash {

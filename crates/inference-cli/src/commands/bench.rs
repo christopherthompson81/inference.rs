@@ -40,6 +40,7 @@ fn bench_spec(
                 model: runtime.mtp_model.clone(),
                 n_predict: runtime.mtp_n_predict,
                 auto_depth: runtime.mtp_auto_depth,
+                draft_tree: runtime.mtp_draft_tree,
                 draft_sampling: runtime.mtp_draft_sampling,
                 draft_isq: runtime.mtp_draft_isq.clone(),
                 greedy_tolerance: runtime.mtp_greedy_tolerance,

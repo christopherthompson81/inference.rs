@@ -544,6 +544,10 @@ pub struct MtpSpec {
     /// no longer bit-exact argmax; unset or 0 accepts only the argmax.
     #[serde(default)]
     pub greedy_tolerance: Option<f32>,
+    /// Draft a tree of `n_predict` nodes, verified in one target forward, instead of a chain: drafters with a
+    /// candidate selector (UBTree, DFlash 2) on targets that verify trees; others draft the chain.
+    #[serde(default)]
+    pub draft_tree: bool,
 }
 
 #[derive(
@@ -598,7 +602,8 @@ impl MtpSpec {
         }
         .with_draft_sampling_method(self.draft_sampling.into())
         .with_drafter_isq(draft_isq)
-        .with_auto_depth(self.auto_depth)
+        .with_auto_depth(self.auto_depth && !self.draft_tree)
+        .with_draft_tree(self.draft_tree)
         .with_greedy_tolerance(greedy_tolerance))
     }
 }

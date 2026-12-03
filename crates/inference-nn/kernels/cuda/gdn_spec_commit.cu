@@ -295,7 +295,7 @@ __global__ void gdn_speculative_conv_checkpoints_kernel(
     const uint32_t *__restrict__ pending_epochs,
     uint32_t *__restrict__ conv_applied_epochs, int max_pending_rows,
     int pending_capacity, int conv_blocks, int64_t x_stride_b,
-    int64_t x_stride_s, int64_t x_stride_c) {
+    int64_t x_stride_s, int64_t x_stride_c, const int32_t *parents) {
   const int channel = blockIdx.x * blockDim.x + threadIdx.x;
   const int batch_idx = blockIdx.y;
   if (batch_idx >= batch_size) {
@@ -313,6 +313,7 @@ __global__ void gdn_speculative_conv_checkpoints_kernel(
   }
 
   T state[GDN_SPEC_CHECKPOINT_MAX_CONV_WIDTH];
+  T start[GDN_SPEC_CHECKPOINT_MAX_CONV_WIDTH];
   T *source = channel_valid
                   ? state_pool +
                         ((size_t)active_slot * conv_dim + channel) * kernel_size
@@ -362,14 +363,33 @@ __global__ void gdn_speculative_conv_checkpoints_kernel(
   const T *channel_weight = weight + (size_t)channel * kernel_size;
   const size_t base_slot =
       gdn_spec_checkpoint_base(active_slot, checkpoint_lanes);
+  for (int i = 0; i < kernel_size; i++) {
+    start[i] = state[i];
+  }
+  const T *channel_x =
+      x + (size_t)batch_idx * x_stride_b + (size_t)channel * x_stride_c;
+  const int32_t *node_parents =
+      parents == nullptr ? nullptr : parents + (size_t)batch_idx * seq_len;
 
   for (int position = 0; position < seq_len; position++) {
-    for (int i = 0; i < kernel_size - 1; i++) {
-      state[i] = state[i + 1];
+    const T input = channel_x[(size_t)position * x_stride_s];
+    if (node_parents != nullptr) {
+      // a tree node's window: its nearest ancestors, then the state before the root
+      int current = position;
+      int from_start = 0;
+      for (int j = 1; j < kernel_size; j++) {
+        if (current >= 0) {
+          current = node_parents[current];
+        }
+        state[kernel_size - 1 - j] =
+            current >= 0 ? channel_x[(size_t)current * x_stride_s]
+                         : start[kernel_size - 1 - from_start++];
+      }
+    } else {
+      for (int i = 0; i < kernel_size - 1; i++) {
+        state[i] = state[i + 1];
+      }
     }
-    const T input =
-        x[(size_t)batch_idx * x_stride_b + (size_t)position * x_stride_s +
-          (size_t)channel * x_stride_c];
     state[kernel_size - 1] = input;
     if (!write_checkpoints && pending_conv_input != nullptr) {
       pending_conv_input[((size_t)active_slot * max_pending_rows + position) *
@@ -406,7 +426,7 @@ __global__ void gdn_speculative_conv_checkpoints_width4_kernel(
     const uint32_t *__restrict__ pending_epochs,
     uint32_t *__restrict__ conv_applied_epochs, int max_pending_rows,
     int pending_capacity, int conv_blocks, int64_t x_stride_b,
-    int64_t x_stride_s, int64_t x_stride_c) {
+    int64_t x_stride_s, int64_t x_stride_c, const int32_t *parents) {
   const int channel = blockIdx.x * blockDim.x + threadIdx.x;
   const int batch_idx = blockIdx.y;
   if (batch_idx >= batch_size) {
@@ -468,15 +488,33 @@ __global__ void gdn_speculative_conv_checkpoints_width4_kernel(
   const GdnConvWidth4<T> channel_weight = weights[channel];
   const size_t base_slot =
       gdn_spec_checkpoint_base(active_slot, checkpoint_lanes);
+  const GdnConvWidth4<T> start = state;
+  const T *channel_x =
+      x + (size_t)batch_idx * x_stride_b + (size_t)channel * x_stride_c;
+  const int32_t *node_parents =
+      parents == nullptr ? nullptr : parents + (size_t)batch_idx * seq_len;
 
   for (int position = 0; position < seq_len; position++) {
+    const T input = channel_x[(size_t)position * x_stride_s];
+    if (node_parents != nullptr) {
+      int current = position;
+      int from_start = 0;
 #pragma unroll
-    for (int i = 0; i < GDN_PACKED_CONV_WIDTH - 1; i++) {
-      state.values[i] = state.values[i + 1];
+      for (int j = 1; j < GDN_PACKED_CONV_WIDTH; j++) {
+        if (current >= 0) {
+          current = node_parents[current];
+        }
+        state.values[GDN_PACKED_CONV_WIDTH - 1 - j] =
+            current >= 0
+                ? channel_x[(size_t)current * x_stride_s]
+                : start.values[GDN_PACKED_CONV_WIDTH - 1 - from_start++];
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < GDN_PACKED_CONV_WIDTH - 1; i++) {
+        state.values[i] = state.values[i + 1];
+      }
     }
-    const T input =
-        x[(size_t)batch_idx * x_stride_b + (size_t)position * x_stride_s +
-          (size_t)channel * x_stride_c];
     state.values[GDN_PACKED_CONV_WIDTH - 1] = input;
     if (!write_checkpoints && pending_conv_input != nullptr) {
       pending_conv_input[((size_t)active_slot * max_pending_rows + position) *
@@ -508,7 +546,11 @@ void launch_gdn_speculative_conv_checkpoints(
     const uint32_t *pending_epochs, uint32_t *conv_applied_epochs,
     int max_pending_rows, int pending_capacity, int conv_blocks,
     int64_t x_stride_b, int64_t x_stride_s, int64_t x_stride_c,
-    cudaStream_t stream) {
+    const int32_t *parents, cudaStream_t stream) {
+  // a tree's windows reach back past the step, so it cannot write per-row checkpoints
+  if (parents != nullptr && write_checkpoints) {
+    return;
+  }
   if (pending_conv_input != nullptr &&
       (write_checkpoints || max_pending_rows < seq_len ||
        max_pending_rows > GDN_SPEC_FUSED_MAX_TOKENS ||
@@ -528,14 +570,14 @@ void launch_gdn_speculative_conv_checkpoints(
             conv_dim, checkpoint_lanes, write_checkpoints, pending_conv_input,
             pending_keep_rows, pending_epochs, conv_applied_epochs,
             max_pending_rows, pending_capacity, conv_blocks, x_stride_b,
-            x_stride_s, x_stride_c);
+            x_stride_s, x_stride_c, parents);
   } else {
     gdn_speculative_conv_checkpoints_kernel<T><<<grid, block, 0, stream>>>(
         x, weight, state_pool, output, active_slots, batch_size, seq_len,
         conv_dim, kernel_size, checkpoint_lanes, write_checkpoints,
         pending_conv_input, pending_keep_rows, pending_epochs,
         conv_applied_epochs, max_pending_rows, pending_capacity, conv_blocks,
-        x_stride_b, x_stride_s, x_stride_c);
+        x_stride_b, x_stride_s, x_stride_c, parents);
   }
 }
 
@@ -547,7 +589,7 @@ extern "C" void gdn_speculative_conv_checkpoints(
     const uint32_t *pending_epochs, uint32_t *conv_applied_epochs,
     int max_pending_rows, int pending_capacity, int conv_blocks,
     int64_t x_stride_b, int64_t x_stride_s, int64_t x_stride_c, int dtype,
-    int64_t stream) {
+    const int32_t *parents, int64_t stream) {
   const cudaStream_t custream = (cudaStream_t)stream;
   if (dtype == 0) {
     launch_gdn_speculative_conv_checkpoints(
@@ -556,7 +598,7 @@ extern "C" void gdn_speculative_conv_checkpoints(
         kernel_size, checkpoint_lanes, write_checkpoints != 0,
         (__half *)pending_conv_input, pending_keep_rows, pending_epochs,
         conv_applied_epochs, max_pending_rows, pending_capacity, conv_blocks,
-        x_stride_b, x_stride_s, x_stride_c, custream);
+        x_stride_b, x_stride_s, x_stride_c, parents, custream);
   } else {
     launch_gdn_speculative_conv_checkpoints(
         (const __nv_bfloat16 *)x, (const __nv_bfloat16 *)weight,
@@ -566,6 +608,6 @@ extern "C" void gdn_speculative_conv_checkpoints(
         (__nv_bfloat16 *)pending_conv_input, pending_keep_rows,
         pending_epochs, conv_applied_epochs, max_pending_rows,
         pending_capacity, conv_blocks, x_stride_b, x_stride_s, x_stride_c,
-        custream);
+        parents, custream);
   }
 }

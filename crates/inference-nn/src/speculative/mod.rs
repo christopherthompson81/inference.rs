@@ -7,6 +7,7 @@ pub mod paged_rows;
 pub mod policy;
 pub mod proposer;
 pub mod target;
+pub mod tree;
 
 pub use config::{
     CHECKPOINT_DRAFTER_WEIGHTS, DSPINE_ARCHITECTURE, MtpConfig, MtpDraftSamplingMethod,
@@ -27,4 +28,8 @@ pub use proposer::{
 pub use target::{
     SpeculativeGraphState, SpeculativePrefixCheckpointPolicy, SpeculativePrefixReplay,
     SpeculativeTargetMixin,
+};
+pub use tree::{
+    MAX_TREE_NODES, SpeculativeTree, SpeculativeTreeStep, TREE_ROOT_PARENT, TreeDeviceInputs,
+    TreeKvRows, chain_parents,
 };

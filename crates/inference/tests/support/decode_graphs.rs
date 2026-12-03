@@ -47,6 +47,16 @@ pub async fn rounds(model: &Model, max_len: usize) -> anyhow::Result<Rounds> {
     Ok(rounds)
 }
 
+/// Each prompt decoded alone, one after another: the scheduling is the same run to run, so kernels whose reductions
+/// follow the batch's shape see the same batches.
+pub async fn solo_traces(model: &Model, max_len: usize) -> anyhow::Result<Vec<Trace>> {
+    let mut traces = Vec::new();
+    for prompt in GRAPH_PROMPTS {
+        traces.push(prompt_trace(model, prompt, max_len).await?);
+    }
+    Ok(traces)
+}
+
 /// Every round decodes each prompt to its `expected` trace: the same ids, each step's logprob within tolerance.
 pub fn assert_traces(rounds: &[Vec<Trace>], expected: &[&[(u32, f32)]]) {
     for (round, batch) in rounds.iter().zip(GRAPH_BATCHES) {
@@ -64,6 +74,17 @@ pub fn assert_traces_up_to_ties(rounds: &[Vec<Trace>], expected: &[&[(u32, f32)]
         assert_eq!(round.len(), batch, "{rounds:?}");
         for (trace, expected) in round.iter().zip(expected) {
             assert_trace_up_to_tie(trace, expected, rounds);
+        }
+    }
+}
+
+/// As [`assert_traces_up_to_ties`], each round against the round of `expected` run at the same batch.
+pub fn assert_rounds_up_to_ties(rounds: &[Vec<Trace>], expected: &[Vec<Trace>]) {
+    assert_eq!(rounds.len(), expected.len(), "{rounds:?}");
+    for (round, want) in rounds.iter().zip(expected) {
+        assert_eq!(round.len(), want.len(), "{rounds:?}");
+        for (trace, want) in round.iter().zip(want) {
+            assert_trace_up_to_tie(trace, want, rounds);
         }
     }
 }

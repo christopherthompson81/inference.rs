@@ -11273,6 +11273,10 @@
           "draft_sampling": {
             "$ref": "#/components/schemas/MtpDraftSampling"
           },
+          "draft_tree": {
+            "type": "boolean",
+            "description": "Draft a tree of `n_predict` nodes, verified in one target forward, instead of a chain: drafters with a\ncandidate selector (UBTree, DFlash 2) on targets that verify trees; others draft the chain."
+          },
           "greedy_tolerance": {
             "type": [
               "number",

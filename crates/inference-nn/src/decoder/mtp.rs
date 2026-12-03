@@ -428,6 +428,7 @@ impl<B: MtpBlock> MtpHead<B> {
         let proposals = (0..batch)
             .map(|row| {
                 Ok(SpeculativeProposal {
+                    tree_parents: None,
                     tokens: crate::speculative::SpeculativeTokens::from_device(tokens.get(row)?)?,
                     distribution: Some(
                         crate::speculative::SpeculativeProposalDistribution::SparseProbs(
@@ -1008,6 +1009,7 @@ impl<B: MtpBlock> MtpHead<B> {
                             }
                         };
                         Ok(SpeculativeProposal {
+                            tree_parents: None,
                             tokens,
                             distribution: Some(distribution),
                         })
@@ -1092,6 +1094,7 @@ impl<B: MtpBlock> MtpHead<B> {
             let proposals = (0..batch)
                 .map(|row| {
                     Ok(SpeculativeProposal {
+                        tree_parents: None,
                         tokens: crate::speculative::SpeculativeTokens::from_device(
                             tokens.get(row)?,
                         )?,
@@ -1168,6 +1171,7 @@ impl<B: MtpBlock> MtpHead<B> {
                 .into_iter()
                 .zip(distributions)
                 .map(|(tokens, distribution)| SpeculativeProposal {
+                    tree_parents: None,
                     tokens: crate::speculative::SpeculativeTokens::Host(tokens),
                     distribution: Some(distribution),
                 })

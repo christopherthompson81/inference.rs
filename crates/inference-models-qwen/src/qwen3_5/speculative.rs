@@ -1046,6 +1046,18 @@ impl SpeculativeTargetMixin for Qwen3_5TextModel {
         }
     }
 
+    fn supports_tree_verify(&self) -> bool {
+        let cache = self.cache.hybrid();
+        cfg!(feature = "cuda")
+            && !self.has_ple()
+            && cache.uses_recurrent_transition_log()
+            && self.supports_recurrent_speculative_transitions_with_cache(&cache)
+    }
+
+    fn speculative_tree_commit(&mut self, paths: &[(usize, Vec<usize>)]) -> Result<()> {
+        self.commit_tree_paths(paths)
+    }
+
     fn take_speculative_graph_state(&self) -> Option<Box<dyn SpeculativeGraphState>> {
         self.take_spec_graph_state()
             .map(|state| Box::new(state) as Box<dyn SpeculativeGraphState>)
@@ -1088,6 +1100,10 @@ impl DrafterTarget for Qwen3_5TextModel {
             .as_ref()
             .unwrap_or_else(|| self.lm_head())
             .clone()
+    }
+
+    fn verifies_trees(&self) -> bool {
+        SpeculativeTargetMixin::supports_tree_verify(self)
     }
 }
 

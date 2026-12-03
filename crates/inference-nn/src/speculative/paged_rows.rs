@@ -192,6 +192,7 @@ pub fn make_paged_rows_metadata(
         decode_rows: None,
         prompt_keep_lens_cpu: None,
         prompt_keep_lens: None,
+        speculative_tree: None,
     })
 }
 

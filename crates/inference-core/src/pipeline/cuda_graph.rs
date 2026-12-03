@@ -174,7 +174,21 @@ impl CudaGraphDecodeStep {
                 rows.query_len
             );
         }
-        let metadata = rows.build().map_err(inference_tensor::Error::msg)?;
+        let tree = metadata
+            .speculative_tree
+            .as_ref()
+            .map(|step| step.padded(batch, &rows.devices))
+            .transpose()?;
+        let mut metadata = rows.build().map_err(inference_tensor::Error::msg)?;
+        if let Some(tree) = tree {
+            metadata.rope_positions = Some(
+                rows.devices
+                    .iter()
+                    .map(|device| Ok((device.location(), tree.positions(device)?)))
+                    .collect::<inference_tensor::Result<_>>()?,
+            );
+            metadata.speculative_tree = Some(Arc::new(tree));
+        }
         let token_window = token_window
             .map(|window| Tensor::cat(&[window, &window.narrow(0, 0, 1)?.repeat((pad, 1))?], 0))
             .transpose()?;
@@ -482,6 +496,8 @@ pub(crate) struct CudaDecodeGraphKey {
     recurrent_batch_kind: RecurrentBatchKind,
     tensors: Vec<CudaGraphTensorKey>,
     decode_rows: Option<DecodePagedRowsGraphKey>,
+    // a tree verify's step attends and runs its GDN layers by its trees
+    tree: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -559,6 +575,7 @@ impl CudaDecodeGraphKey {
             recurrent_batch_kind,
             tensors,
             decode_rows,
+            tree: metadata.speculative_tree.is_some(),
         })
     }
 }

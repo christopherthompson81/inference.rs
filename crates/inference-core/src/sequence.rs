@@ -277,6 +277,8 @@ pub struct Sequence {
     // Speculative
     staged_speculative_tokens: SpeculativeTokens,
     staged_speculative_distribution: Option<SpeculativeProposalDistribution>,
+    // a tree's node parents when the staged drafts form one, beside its tokens
+    staged_speculative_tree: Option<Vec<i32>>,
     // device token counts for the CUDA paths' penalties, kept in step with the tokens
     #[cfg(feature = "cuda")]
     cuda_penalty_counts: std::sync::Mutex<Option<inference_nn::sampler::CudaPenaltyCounts>>,
@@ -472,6 +474,7 @@ impl Sequence {
             last_is_done: None,
             staged_speculative_tokens: SpeculativeTokens::default(),
             staged_speculative_distribution: None,
+            staged_speculative_tree: None,
             #[cfg(feature = "cuda")]
             cuda_penalty_counts: std::sync::Mutex::new(None),
             scheduling_urgency: 0,
@@ -761,6 +764,25 @@ impl Sequence {
     ) {
         self.staged_speculative_tokens = tokens.into();
         self.staged_speculative_distribution = distribution;
+        self.staged_speculative_tree = None;
+    }
+
+    pub(crate) fn set_staged_speculative_tree(
+        &mut self,
+        tree: inference_nn::speculative::SpeculativeTree,
+    ) {
+        self.staged_speculative_tokens = SpeculativeTokens::Host(tree.tokens);
+        self.staged_speculative_distribution = None;
+        self.staged_speculative_tree = Some(tree.parents);
+    }
+
+    /// The staged drafts' tree parents, when they form a tree.
+    pub(crate) fn staged_speculative_tree(&self) -> Option<&[i32]> {
+        self.staged_speculative_tree.as_deref()
+    }
+
+    pub(crate) fn take_staged_speculative_tree(&mut self) -> Option<Vec<i32>> {
+        self.staged_speculative_tree.take()
     }
 
     pub(crate) fn take_staged_speculative_tokens(&mut self) -> SpeculativeTokens {
@@ -783,6 +805,7 @@ impl Sequence {
     pub(crate) fn clear_staged_speculative_tokens(&mut self) {
         self.staged_speculative_tokens = SpeculativeTokens::default();
         self.staged_speculative_distribution = None;
+        self.staged_speculative_tree = None;
     }
 
     pub fn get_initial_prompt(&self) -> &str {
