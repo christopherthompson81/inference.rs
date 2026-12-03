@@ -831,6 +831,7 @@ pub mod text_models_inputs_processor {
                 decode_rows: None,
                 prompt_keep_lens_cpu: None,
                 prompt_keep_lens: None,
+                speculative_tree: None,
             })
         } else {
             None
@@ -1061,7 +1062,49 @@ pub mod text_models_inputs_processor {
                 num_kv_heads: paged_attn_input.prefill_key_value_heads,
                 keep_lens,
             });
-            Some(rows.build()?)
+            let tree = use_staged_speculative
+                && input_seqs
+                    .iter()
+                    .any(|seq| seq.staged_speculative_tree().is_some());
+            if !tree {
+                Some(rows.build()?)
+            } else {
+                if decode_window != 1 {
+                    anyhow::bail!("a tree verify step feeds only the anchor before its drafts");
+                }
+                // a chain beside a tree verifies as a one-branch tree
+                let parents = input_seqs
+                    .iter()
+                    .map(|seq| {
+                        let nodes = seq.staged_speculative_tree().map_or_else(
+                            || {
+                                inference_nn::speculative::chain_parents(
+                                    seq.active_staged_speculative_len(),
+                                )
+                            },
+                            <[i32]>::to_vec,
+                        );
+                        std::iter::once(inference_nn::speculative::TREE_ROOT_PARENT)
+                            .chain(nodes.into_iter().map(|parent| parent + 1))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                let devices = mapper.unwrap().get_unique_devices();
+                let step = Arc::new(inference_nn::speculative::SpeculativeTreeStep::new(
+                    parents,
+                    seqlen_offsets.clone(),
+                    &devices,
+                )?);
+                let mut meta = rows.build()?;
+                meta.rope_positions = Some(
+                    devices
+                        .iter()
+                        .map(|device| Ok((device.location(), step.positions(device)?)))
+                        .collect::<inference_tensor::Result<_>>()?,
+                );
+                meta.speculative_tree = Some(step);
+                Some(meta)
+            }
         } else {
             None
         };

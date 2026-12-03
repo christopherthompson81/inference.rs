@@ -24,8 +24,8 @@ use super::proposer::{
 };
 use super::staging::{StagedBatchState, staged_batch_state};
 use super::verifier::{
-    DeviceVerification, VerificationInput, VerificationOutcome, finish_verified_step,
-    vulkan_greedy_verify_batch,
+    DeviceVerification, TreeVerification, VerificationInput, VerificationOutcome,
+    finish_verified_step, finish_verified_tree_step, vulkan_greedy_verify_batch,
 };
 #[cfg(feature = "cuda")]
 use super::verifier::{
@@ -37,11 +37,14 @@ use super::{SpeculativeBatchObservation, SpeculativeBatchPlan};
 
 // draft tokens a grammar forced, which verification takes whatever the drafter proposed there
 const FORCED_DRAFTS_METRIC: &str = "inference_speculative_grammar_forced_drafts_total";
+// verify steps whose drafts formed trees
+const TREE_STEPS_METRIC: &str = "inference_speculative_tree_steps_total";
 
 struct PreparedVerification {
     base_len: usize,
     proposal: SpeculativeTokens,
     proposal_distribution: Option<SpeculativeProposalDistribution>,
+    tree_parents: Option<Vec<i32>>,
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -159,6 +162,10 @@ pub trait SpeculativePipelineExt: Pipeline {
 
     fn speculative_commit(&mut self, rows: &[SpeculativeCommitRow]) -> Result<()> {
         self.speculative_target_mut().speculative_commit(rows)
+    }
+
+    fn speculative_tree_commit(&mut self, paths: &[(usize, Vec<usize>)]) -> Result<()> {
+        self.speculative_target_mut().speculative_tree_commit(paths)
     }
 
     #[cfg(feature = "cuda")]
@@ -443,6 +450,7 @@ where
             prepared.push(None);
             continue;
         };
+        let tree_parents = seq.take_staged_speculative_tree();
         let proposal = seq.take_staged_speculative_tokens();
         let proposal_distribution = seq.take_staged_speculative_distribution();
         if proposal.len() != staged_len {
@@ -464,11 +472,22 @@ where
             base_len,
             proposal,
             proposal_distribution,
+            tree_parents,
         }));
     }
 
+    // a tree step samples its rows on the host as it walks the tree
+    let tree_step = prepared
+        .iter()
+        .flatten()
+        .any(|prepared| prepared.tree_parents.is_some());
+    if tree_step {
+        metrics::counter!(TREE_STEPS_METRIC).increment(1);
+    }
     #[cfg(feature = "cuda")]
-    let mut device_verifications = {
+    let mut device_verifications = if tree_step {
+        std::iter::repeat_with(|| None).take(seqs.len()).collect()
+    } else {
         let active_indices = prepared
             .iter()
             .enumerate()
@@ -602,7 +621,7 @@ where
         .iter()
         .zip(&prepared)
         .map(|(done, prepared)| match (done, prepared) {
-            (None, Some(prepared)) => Some(prepared.proposal.as_device()),
+            (None, Some(prepared)) if !tree_step => Some(prepared.proposal.as_device()),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -624,12 +643,40 @@ where
 
     let mut outcomes: Vec<Option<VerificationOutcome>> = Vec::with_capacity(seqs.len());
     let mut cache_outcomes: Vec<Option<SpeculativeCacheOutcome>> = Vec::with_capacity(seqs.len());
+    let mut tree_paths = Vec::new();
     for (idx, (seq, logits)) in seqs.iter_mut().zip(logits.iter()).enumerate() {
         let Some(prepared) = prepared[idx].take() else {
             cache_outcomes.push(None);
             outcomes.push(None);
             continue;
         };
+        if tree_step {
+            let tokens = prepared.proposal.into_vec()?;
+            let parents = prepared
+                .tree_parents
+                .unwrap_or_else(|| inference_nn::speculative::chain_parents(tokens.len()));
+            let tree = inference_nn::speculative::SpeculativeTree { tokens, parents };
+            let (outcome, path) = finish_verified_tree_step(
+                target,
+                seq,
+                TreeVerification {
+                    verify_logits: logits.clone(),
+                    tree: &tree,
+                    base_len: prepared.base_len,
+                },
+                prefix_cacher,
+                disable_eos_stop,
+                rng.clone(),
+            )
+            .await?;
+            cache_outcomes.push(Some(SpeculativeCacheOutcome {
+                keep_len: outcome.keep_len,
+                accepted_all: outcome.accepted_drafts == outcome.proposed_drafts,
+            }));
+            tree_paths.push((idx, path));
+            outcomes.push(Some(outcome));
+            continue;
+        }
         let outcome = finish_verified_step(
             target,
             seq,
@@ -670,7 +717,12 @@ where
         .collect::<Vec<_>>();
     commit_then_publish_verified_batch(
         target,
-        |target| target.speculative_commit(&commit_rows),
+        |target| {
+            if tree_step {
+                target.speculative_tree_commit(&tree_paths)?;
+            }
+            target.speculative_commit(&commit_rows)
+        },
         |target| {
             for (seq, outcome) in seqs.iter_mut().zip(outcomes.iter()) {
                 if let Some(outcome) = outcome {
@@ -925,7 +977,14 @@ where
 
     let mut bypassed = Vec::new();
     for (idx, proposal) in active_indices.iter().zip(proposal_batch.proposals) {
-        if proposal.tokens.len() == proposal_len {
+        if let Some(parents) = proposal.tree_parents
+            && proposal.tokens.len() == proposal_len
+        {
+            seqs[*idx].set_staged_speculative_tree(inference_nn::speculative::SpeculativeTree {
+                tokens: proposal.tokens.into_vec()?,
+                parents,
+            });
+        } else if proposal.tokens.len() == proposal_len {
             let tokens = with_forced_tokens(seqs[*idx], proposal.tokens)?;
             seqs[*idx].set_staged_speculative(tokens, proposal.distribution);
         } else {
@@ -1052,16 +1111,19 @@ mod tests {
                 base_len: 0,
                 proposal: SpeculativeTokens::from_device(Tensor::new(&[1u32, 2], &device)?)?,
                 proposal_distribution: None,
+                tree_parents: None,
             }),
             Some(PreparedVerification {
                 base_len: 0,
                 proposal: SpeculativeTokens::Host(vec![3, 4]),
                 proposal_distribution: None,
+                tree_parents: None,
             }),
             Some(PreparedVerification {
                 base_len: 0,
                 proposal: SpeculativeTokens::from_device(Tensor::new(&[5u32, 6], &device)?)?,
                 proposal_distribution: None,
+                tree_parents: None,
             }),
         ];
         materialize_prepared_proposals(&mut prepared)?;

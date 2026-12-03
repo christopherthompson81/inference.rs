@@ -83,6 +83,7 @@ inference run [OPTIONS] [COMMAND]
 | `--mtp-model <MTP_MODEL>` |  | MTP assistant model id or path |
 | `--mtp-n-predict <MTP_N_PREDICT>` |  | Number of MTP draft tokens to propose per target step; with `--mtp-auto-depth`, the most a step drafts |
 | `--mtp-auto-depth` | `false` | Draft the depth that has paid best so far each step, from acceptance and measured step time |
+| `--mtp-draft-tree` | `false` | Draft a tree of --mtp-n-predict nodes, verified in one target forward, instead of a chain (drafters with a candidate selector, such as UBTree, on targets that verify trees) |
 | `--mtp-greedy-tolerance <NATS>` |  | Greedy verification also accepts an MTP draft whose logit is within this many nats of the target's top one (a near-tie), so output is no longer bit-exact greedy; off (0) by default |
 | `--mtp-draft-sampling <MTP_DRAFT_SAMPLING>` | `auto` | MTP draft sampling policy. Auto uses probabilistic DFlash2 drafting when supported. Possible values: `auto`, `greedy`, `probabilistic`. |
 | `--mtp-draft-isq <MTP_DRAFT_ISQ>` |  | Weight type of the MTP assistant model, or of a built-in MTP head's draft-only lm_head copy, e.g. q5_0 or q8_0; unset, the model's ISQ (q8_0 for a GGUF's assistant model) and the built-in head drafts through the target's lm_head |

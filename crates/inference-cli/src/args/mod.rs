@@ -1472,6 +1472,12 @@ pub struct RuntimeOptions {
     #[serde(default)]
     pub mtp_auto_depth: bool,
 
+    /// Draft a tree of --mtp-n-predict nodes, verified in one target forward, instead of a chain (drafters with a
+    /// candidate selector, such as UBTree, on targets that verify trees).
+    #[arg(long)]
+    #[serde(default)]
+    pub mtp_draft_tree: bool,
+
     /// Greedy verification also accepts an MTP draft whose logit is within this many nats of the target's top one
     /// (a near-tie), so output is no longer bit-exact greedy; off (0) by default.
     #[arg(long, value_name = "NATS")]
@@ -1675,6 +1681,11 @@ pub struct BenchRuntimeOptions {
     /// Draft the depth that has paid best so far each step, from acceptance and measured step time.
     #[arg(long)]
     pub mtp_auto_depth: bool,
+
+    /// Draft a tree of --mtp-n-predict nodes, verified in one target forward, instead of a chain (drafters with a
+    /// candidate selector, such as UBTree, on targets that verify trees).
+    #[arg(long)]
+    pub mtp_draft_tree: bool,
 
     /// Greedy verification also accepts an MTP draft whose logit is within this many nats of the target's top one
     /// (a near-tie), so output is no longer bit-exact greedy; off (0) by default.
@@ -1952,6 +1963,7 @@ impl Default for RuntimeOptions {
             mtp_model: None,
             mtp_n_predict: None,
             mtp_auto_depth: false,
+            mtp_draft_tree: false,
             mtp_greedy_tolerance: None,
             mtp_draft_sampling: MtpDraftSamplingArg::default(),
             mtp_draft_isq: None,
@@ -2519,6 +2531,7 @@ mod tests {
                 model: runtime.mtp_model.clone(),
                 n_predict: runtime.mtp_n_predict,
                 auto_depth: runtime.mtp_auto_depth,
+                draft_tree: runtime.mtp_draft_tree,
                 draft_sampling: runtime.mtp_draft_sampling,
                 draft_isq: runtime.mtp_draft_isq.clone(),
                 greedy_tolerance: runtime.mtp_greedy_tolerance,
@@ -2548,6 +2561,7 @@ mod tests {
                 model: runtime.mtp_model.clone(),
                 n_predict: runtime.mtp_n_predict,
                 auto_depth: runtime.mtp_auto_depth,
+                draft_tree: runtime.mtp_draft_tree,
                 draft_sampling: runtime.mtp_draft_sampling,
                 draft_isq: runtime.mtp_draft_isq.clone(),
                 greedy_tolerance: runtime.mtp_greedy_tolerance,
@@ -2577,6 +2591,7 @@ mod tests {
                 model: runtime.mtp_model.clone(),
                 n_predict: runtime.mtp_n_predict,
                 auto_depth: runtime.mtp_auto_depth,
+                draft_tree: runtime.mtp_draft_tree,
                 draft_sampling: runtime.mtp_draft_sampling,
                 draft_isq: runtime.mtp_draft_isq.clone(),
                 greedy_tolerance: runtime.mtp_greedy_tolerance,

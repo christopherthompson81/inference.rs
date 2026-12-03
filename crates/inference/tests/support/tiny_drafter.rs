@@ -113,6 +113,75 @@ pub fn tiny_drafter(
     Ok(dir)
 }
 
+// UBTree's selector: its rank, the factor MLPs' width and the candidates per position
+const UBTREE_RANK: usize = 8;
+const UBTREE_FACTOR_WIDTH: usize = 16;
+
+/// A tiny UBTree drafter: a one-layer DFlash backbone with its selector, which builds its codebooks from the target's
+/// embedding through two factor MLPs and scales its terms per draft position. Its final norm is zero, so every
+/// position's candidates tie and come out as the head's first ids, which the tiny target's greedy replies use.
+pub fn tiny_ubtree(
+    target: &DrafterTarget,
+    block_size: usize,
+    candidate_k: usize,
+) -> anyhow::Result<tempfile::TempDir> {
+    let depths = block_size - 1;
+    let dir = tiny_drafter(
+        target,
+        serde_json::json!({
+            "architectures": ["Qwen3UBTreeModel"],
+            "block_size": block_size,
+            "layer_types": ["full_attention"],
+            "ubtree_config": {
+                "candidate_k": candidate_k,
+                "rank": UBTREE_RANK,
+                "factorizer_hidden_width": UBTREE_FACTOR_WIDTH,
+                "target_embedding_dim": target.hidden,
+                "depth_condition_count": depths,
+                "token_factorizer": "target_embedding_mlp"
+            }
+        }),
+        None,
+    )?;
+    let device = inference_tensor::Device::Cpu;
+    let ramp = |rows: usize, cols: usize, phase: f32| {
+        let data = (0..rows * cols)
+            .map(|i| ((i as f32) * WEIGHT_STEP + phase).sin() * WEIGHT_SCALE * 4.0)
+            .collect::<Vec<_>>();
+        inference_tensor::Tensor::from_vec(data, (rows, cols), &device)
+    };
+    let path = dir.path().join("model.safetensors");
+    let mut tensors = inference_tensor::safetensors::load(&path, &device)?;
+    tensors.insert(
+        "norm.weight".to_string(),
+        inference_tensor::Tensor::zeros(target.hidden, inference_tensor::DType::F32, &device)?,
+    );
+    let selector = "ubtree_selector";
+    tensors.insert(
+        format!("{selector}.hidden_projection.weight"),
+        ramp(UBTREE_RANK, target.hidden, 0.1)?,
+    );
+    for (role, phase) in [("predecessor", 0.2), ("successor", 0.3)] {
+        let mlp = format!("{selector}.tied_token_factorizer.{role}_mlp");
+        tensors.insert(
+            format!("{mlp}.input_projection.weight"),
+            ramp(UBTREE_FACTOR_WIDTH, target.hidden, phase)?,
+        );
+        tensors.insert(
+            format!("{mlp}.output_projection.weight"),
+            ramp(UBTREE_RANK, UBTREE_FACTOR_WIDTH, phase)?,
+        );
+    }
+    for name in ["unary_log_scale", "correction_log_scale"] {
+        tensors.insert(
+            format!("{selector}.depth_conditioner.{name}"),
+            inference_tensor::Tensor::zeros(depths, inference_tensor::DType::F32, &device)?,
+        );
+    }
+    inference_tensor::safetensors::save(&tensors, &path)?;
+    Ok(dir)
+}
+
 /// A tiny DSpine drafter: two layers, each ending in a code write, and the serial refinement over the head's top-k.
 pub fn tiny_dspine(
     target: &DrafterTarget,

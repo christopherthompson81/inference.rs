@@ -345,6 +345,7 @@ impl QsaIndexer {
                 input_metadata,
                 seq_lens: &seq_lens,
                 sdpa_params,
+                block_table: None,
             })?);
         }
         Tensor::cat(&outputs, 2)

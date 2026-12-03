@@ -2306,6 +2306,7 @@ class MtpSpec:
     auto_depth: bool | None = None
     draft_isq: str | None = None
     draft_sampling: MtpDraftSampling | None = None
+    draft_tree: bool | None = None
     greedy_tolerance: float | None = None
     model: str | None = None
     n_predict: int | None = None

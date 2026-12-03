@@ -3052,6 +3052,8 @@ pub struct GdnSpeculativeConvCheckpoints<'a> {
     pub checkpoint_lanes: usize,
     pub write_checkpoints: bool,
     pub pending: Option<GdnPendingSpeculativeConv<'a>>,
+    /// A tree verify's parent rows, as [`GdnSpeculativeRecurrenceCheckpoints::parents`].
+    pub parents: Option<&'a Tensor>,
 }
 
 #[cfg(feature = "cuda")]
@@ -3076,9 +3078,20 @@ pub fn speculative_conv_checkpoints_cuda(
             checkpoint_lanes,
             write_checkpoints,
             pending,
+            parents,
         } = context;
         let (batch_size, seq_len, conv_dim) = x.dims3()?;
         let (weight_conv_dim, kernel_size) = weight.dims2()?;
+        if let Some(parents) = parents
+            && (parents.dims2()? != (batch_size, seq_len)
+                || parents.dtype() != DType::I32
+                || !parents.is_contiguous()
+                || write_checkpoints)
+        {
+            inference_tensor::bail!(
+                "a GDN tree convolution needs contiguous i32 parents [batch, rows] and no per-row checkpoints"
+            );
+        }
         if batch_size == 0 || seq_len == 0 || conv_dim == 0 {
             inference_tensor::bail!("GDN speculative convolution requires non-empty dimensions");
         }
@@ -3274,6 +3287,11 @@ pub fn speculative_conv_checkpoints_cuda(
                 x_strides[1] as i64,
                 x_strides[2] as i64,
                 dtype_code,
+                parents.map_or(Ok(std::ptr::null()), |parents| {
+                    Ok::<_, inference_tensor::Error>(
+                        cuda_ptr!(parents, i32, "parents") as *const i32
+                    )
+                })?,
                 stream,
             );
         }
@@ -3341,6 +3359,8 @@ pub struct GdnSpeculativeRecurrenceCheckpoints<'a> {
     pub post_op: Option<GdnSpeculativeRmsNormGate<'a>>,
     pub record_transitions: bool,
     pub pending: Option<GdnPendingSpeculativeRecurrence<'a>>,
+    /// A tree verify: each row's parent row, `[batch, seq_len]` i32, -1 at the root; rows follow their parents.
+    pub parents: Option<&'a Tensor>,
 }
 
 #[derive(Clone)]
@@ -3391,10 +3411,21 @@ pub fn speculative_recurrence_checkpoints_cuda(
             post_op,
             record_transitions,
             pending,
+            parents,
         } = context;
         let (batch_size, seq_len, conv_dim) = mixed_qkv.dims3()?;
         if batch_size == 0 || seq_len == 0 || num_k_heads == 0 || num_v_heads == 0 {
             inference_tensor::bail!("GDN speculative recurrence requires non-empty dimensions");
+        }
+        if let Some(parents) = parents
+            && (parents.dims2()? != (batch_size, seq_len)
+                || parents.dtype() != DType::I32
+                || !parents.is_contiguous()
+                || !record_transitions)
+        {
+            inference_tensor::bail!(
+                "a GDN tree verify needs contiguous i32 parents [batch, rows] and transition logging"
+            );
         }
         if head_k_dim == 0 || head_k_dim > GDN_SPEC_CHECKPOINT_MAX_K {
             inference_tensor::bail!(
@@ -3736,6 +3767,10 @@ pub fn speculative_recurrence_checkpoints_cuda(
             .map_or(std::ptr::null_mut(), |buffer| {
                 buffer.device_ptr(buffer.stream()).0 as *mut f32
             });
+        let parents_ptr = match parents {
+            Some(parents) => cuda_ptr!(parents, i32, "parents") as *const i32,
+            None => std::ptr::null(),
+        };
         let stream = dev.cuda_stream().cu_stream() as i64;
         let output_ptr = output.as_mut().map_or(std::ptr::null_mut(), |output| {
             output.device_ptr(output.stream()).0 as *mut c_void
@@ -3802,6 +3837,7 @@ pub fn speculative_recurrence_checkpoints_cuda(
                 norm_eps,
                 dtype_code,
                 state_dtype,
+                parents_ptr,
                 stream,
             );
         }
@@ -5178,6 +5214,147 @@ pub fn pending_transition_publish_batched_cuda(
     drop(pointer_table_guard);
     drop(pointer_guards);
     Ok(())
+}
+
+/// One GDN layer's pending transition storage, as a tree commit reorders it.
+pub struct GdnPendingTransitionReorderLayer<'a> {
+    pub conv_input: &'a Tensor,
+    pub key_banks: &'a Tensor,
+    pub delta: &'a Tensor,
+    pub decay: &'a Tensor,
+}
+
+/// A tree commit's reorder: in every layer, each sequence's pending rows `source_rows[seq][..lengths[seq]]` (its
+/// accepted path, from row 0) move to rows `0..lengths[seq]` of its slot. `source_rows` is `[batch, max_rows]` u32,
+/// `lengths` and `slots` `[batch]` u32.
+pub struct GdnPendingTransitionReorder<'a> {
+    pub layers: &'a [GdnPendingTransitionReorderLayer<'a>],
+    pub source_rows: &'a Tensor,
+    pub lengths: &'a Tensor,
+    pub slots: &'a Tensor,
+}
+
+#[cfg(feature = "cuda")]
+pub fn pending_transition_reorder_batched_cuda(
+    reorder: GdnPendingTransitionReorder<'_>,
+) -> Result<()> {
+    let GdnPendingTransitionReorder {
+        layers,
+        source_rows,
+        lengths,
+        slots,
+    } = reorder;
+    let Some(first) = layers.first() else {
+        return Ok(());
+    };
+    let (batch_size, max_rows) = source_rows.dims2()?;
+    let (capacity, pending_rows, conv_dim) = first.conv_input.dims3()?;
+    let (_, _, value_heads, value_dim) = first.delta.dims4()?;
+    let (_, _, _, key_heads, key_dim) = first.key_banks.dims5()?;
+    if pending_rows != max_rows
+        || lengths.dims1()? != batch_size
+        || slots.dims1()? != batch_size
+        || [source_rows, lengths, slots]
+            .iter()
+            .any(|t| t.dtype() != DType::U32 || !t.is_contiguous())
+    {
+        inference_tensor::bail!("GDN transition reorder indices are incompatible with its storage");
+    }
+    let conv_dtype = match first.conv_input.dtype() {
+        DType::F16 => 0,
+        DType::BF16 => 1,
+        other => inference_tensor::bail!("GDN transition reorder has {other:?} convolution inputs"),
+    };
+    let device = first.delta.device();
+    let cuda_stream = device.as_cuda_device()?.cuda_stream();
+    let storages = layers
+        .iter()
+        .map(|layer| {
+            [
+                layer.conv_input.storage_and_layout(),
+                layer.key_banks.storage_and_layout(),
+                layer.delta.storage_and_layout(),
+                layer.decay.storage_and_layout(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let mut segments = (0..4)
+        .map(|_| Vec::with_capacity(layers.len()))
+        .collect::<Vec<_>>();
+    let mut guards = Vec::with_capacity(4 * layers.len());
+    for layer in &storages {
+        for (segment, (storage, layout)) in layer.iter().enumerate() {
+            let (pointer, guard) = if segment == 0 {
+                match first.conv_input.dtype() {
+                    DType::F16 => cuda_inplace_ptr_with_guard::<half::f16>(
+                        storage,
+                        layout,
+                        &cuda_stream,
+                        "pending_conv_input",
+                    )?,
+                    _ => cuda_inplace_ptr_with_guard::<half::bf16>(
+                        storage,
+                        layout,
+                        &cuda_stream,
+                        "pending_conv_input",
+                    )?,
+                }
+            } else {
+                cuda_inplace_ptr_with_guard::<f32>(storage, layout, &cuda_stream, "pending_rows")?
+            };
+            segments[segment].push(pointer as i64);
+            guards.push(guard);
+        }
+    }
+    let pointer_table = Tensor::from_vec(
+        segments.into_iter().flatten().collect::<Vec<_>>(),
+        (4 * layers.len(),),
+        device,
+    )?;
+    let int = |value: usize| i32::try_from(value).map_err(inference_tensor::Error::wrap);
+    let (table_storage, table_layout) = pointer_table.storage_and_layout();
+    let (table_ptr, table_guard) = cuda_read_ptr_with_guard::<i64>(
+        &table_storage,
+        table_layout,
+        &cuda_stream,
+        "pointer_table",
+    )?;
+    let (rows_storage, rows_layout) = source_rows.storage_and_layout();
+    let (rows_ptr, rows_guard) =
+        cuda_read_ptr_with_guard::<u32>(&rows_storage, rows_layout, &cuda_stream, "source_rows")?;
+    let (lengths_storage, lengths_layout) = lengths.storage_and_layout();
+    let (lengths_ptr, lengths_guard) =
+        cuda_read_ptr_with_guard::<u32>(&lengths_storage, lengths_layout, &cuda_stream, "lengths")?;
+    let (slots_storage, slots_layout) = slots.storage_and_layout();
+    let (slots_ptr, slots_guard) =
+        cuda_read_ptr_with_guard::<u32>(&slots_storage, slots_layout, &cuda_stream, "slots")?;
+    unsafe {
+        crate::cuda::ffi::gdn_pending_transition_reorder_batched(
+            table_ptr as *const u64,
+            rows_ptr as *const u32,
+            lengths_ptr as *const u32,
+            slots_ptr as *const u32,
+            int(layers.len())?,
+            int(batch_size)?,
+            int(max_rows)?,
+            int(capacity)?,
+            int(conv_dim)?,
+            int(key_heads * key_dim)?,
+            int(value_heads * value_dim)?,
+            int(value_heads)?,
+            conv_dtype,
+            cuda_stream.cu_stream() as i64,
+        );
+    }
+    drop((slots_guard, lengths_guard, rows_guard, table_guard, guards));
+    Ok(())
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn pending_transition_reorder_batched_cuda(
+    _reorder: GdnPendingTransitionReorder<'_>,
+) -> Result<()> {
+    inference_tensor::bail!("pending_transition_reorder_batched_cuda requires the cuda feature")
 }
 
 #[cfg(not(feature = "cuda"))]

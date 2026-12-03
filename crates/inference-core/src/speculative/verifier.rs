@@ -1176,6 +1176,87 @@ pub(crate) async fn finish_verified_step(
     })
 }
 
+/// A tree step's verification: from the anchor's row, samples the target as plain decode does and follows the child
+/// holding the sampled token; the first token without one is the continuation. Returns the outcome and the verify
+/// rows of the accepted path from row 0.
+pub(crate) struct TreeVerification<'a> {
+    pub(crate) verify_logits: Tensor,
+    pub(crate) tree: &'a inference_nn::speculative::SpeculativeTree,
+    pub(crate) base_len: usize,
+}
+
+pub(crate) async fn finish_verified_tree_step(
+    pipeline: &dyn Pipeline,
+    seq: &mut Sequence,
+    input: TreeVerification<'_>,
+    prefix_cacher: &mut PrefixCacheManagerV2,
+    disable_eos_stop: bool,
+    rng: Arc<std::sync::Mutex<Isaac64Rng>>,
+) -> Result<(VerificationOutcome, Vec<usize>)> {
+    let TreeVerification {
+        verify_logits,
+        tree,
+        base_len,
+    } = input;
+    let rng = seq.sampling_rng(&rng);
+    let general_metadata = pipeline.get_metadata();
+    let eos_tok = seq.effective_eos_tokens(&general_metadata.eos_tok, disable_eos_stop);
+    let return_logprobs = seq.return_logprobs();
+    let mut path = vec![0usize];
+    let mut node = None;
+    loop {
+        let row = logit_row(
+            &verify_logits,
+            *path.last().expect("a path starts at row 0"),
+        )?;
+        let sampled = sample_sequence_with_first(
+            row,
+            seq,
+            None,
+            SampleOptions {
+                return_logprobs,
+                eos_tok,
+                llg_factory: general_metadata.llg_factory.clone(),
+                max_model_len: general_metadata.max_seq_len,
+                rng: rng.clone(),
+                use_async_pool: false,
+                sample_speculative: false,
+                multiple_sequences: false,
+            },
+        )
+        .await?;
+        let token = sampled.token;
+        let child = tree.child(node, token);
+        let accepted = path.len() - 1;
+        finish_or_add_toks_to_seq(pipeline, prefix_cacher, seq, sampled, eos_tok, false).await?;
+        let done = matches!(seq.getstate(), SequenceState::Done(_));
+        match child {
+            Some(child) if !done => {
+                node = Some(child);
+                path.push(child + 1);
+            }
+            _ => {
+                let accepted = accepted + usize::from(child.is_some());
+                if let Some(child) = child {
+                    path.push(child + 1);
+                }
+                if done {
+                    seq.clear_staged_speculative_tokens();
+                }
+                return Ok((
+                    VerificationOutcome {
+                        accepted_drafts: accepted,
+                        proposed_drafts: tree.len(),
+                        keep_len: base_len + 1 + accepted,
+                        continuation_token: (!done).then_some(token),
+                    },
+                    path,
+                ));
+            }
+        }
+    }
+}
+
 fn validate_device_verification(
     verification: Option<&DeviceVerification>,
     proposal_len: usize,

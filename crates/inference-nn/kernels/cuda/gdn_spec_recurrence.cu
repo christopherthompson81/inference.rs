@@ -8,12 +8,24 @@ __host__ __device__ constexpr size_t gdn_align16(size_t bytes) {
   return (bytes + 15) & ~(size_t)15;
 }
 
-template <typename T, typename StateT, bool DIRECT_TRANSITIONS, int MAX_TOKENS>
+// A tree verify also keeps each node's products with the starting state, its delta, every node pair's key-key and
+// key-query dots, and each node's decay weights over its ancestors.
+template <int MAX_TOKENS>
+__host__ __device__ constexpr size_t gdn_spec_tree_shared_bytes() {
+  constexpr size_t V = GDN_DECODE_VALUE_MAJOR_V;
+  return 3 * gdn_align16(sizeof(float) * MAX_TOKENS * V) +
+         3 * gdn_align16(sizeof(float) * MAX_TOKENS * MAX_TOKENS) +
+         gdn_align16(sizeof(float) * MAX_TOKENS);
+}
+
+template <typename T, typename StateT, bool DIRECT_TRANSITIONS, int MAX_TOKENS,
+          bool TREE = false>
 __host__ __device__ constexpr size_t gdn_spec_fused_shared_bytes() {
   constexpr size_t K = GDN_DECODE_VALUE_MAJOR_K;
   constexpr size_t V = GDN_DECODE_VALUE_MAJOR_V;
   constexpr size_t PENDING = DIRECT_TRANSITIONS ? MAX_TOKENS : 1;
-  return 2 * gdn_align16(sizeof(float) * MAX_TOKENS * K) +
+  return (TREE ? gdn_spec_tree_shared_bytes<MAX_TOKENS>() : 0) +
+         2 * gdn_align16(sizeof(float) * MAX_TOKENS * K) +
          2 * gdn_align16(sizeof(T) * MAX_TOKENS * V) +
          2 * gdn_align16(sizeof(float) * MAX_TOKENS) +
          gdn_align16(sizeof(float) * PENDING * (DIRECT_TRANSITIONS ? K : 1)) +
@@ -22,7 +34,7 @@ __host__ __device__ constexpr size_t gdn_spec_fused_shared_bytes() {
 }
 
 template <typename T, typename StateT, bool PAIRED_REDUCTIONS,
-          bool DIRECT_TRANSITIONS, int MAX_TOKENS>
+          bool DIRECT_TRANSITIONS, int MAX_TOKENS, bool TREE>
 __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
     void gdn_speculative_recurrence_rmsnorm_gate_value_major_128_kernel(
         const T *__restrict__ mixed_qkv, const T *__restrict__ b,
@@ -47,7 +59,8 @@ __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
         int64_t gate_stride_b, int64_t gate_stride_s,
         int64_t gate_stride_h, int64_t gate_stride_v, int batch_size,
         int seq_len, int num_k_heads, int num_v_heads,
-        int checkpoint_lanes, int tiled_v_heads, float norm_eps) {
+        int checkpoint_lanes, int tiled_v_heads, float norm_eps,
+        const int32_t *__restrict__ parents) {
   constexpr int K = GDN_DECODE_VALUE_MAJOR_K;
   constexpr int V = GDN_DECODE_VALUE_MAJOR_V;
   const int batch_idx = blockIdx.x;
@@ -176,6 +189,21 @@ __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
       carve(sizeof(float) * PENDING * PENDING_V));
   auto shared_pending_decay =
       reinterpret_cast<float *>(carve(sizeof(float) * PENDING));
+  constexpr int TREE_ROWS = TREE ? MAX_TOKENS : 1;
+  auto tree_state_key = reinterpret_cast<float(*)[V]>(
+      carve(TREE ? sizeof(float) * TREE_ROWS * V : 0));
+  auto tree_state_query = reinterpret_cast<float(*)[V]>(
+      carve(TREE ? sizeof(float) * TREE_ROWS * V : 0));
+  auto tree_delta = reinterpret_cast<float(*)[V]>(
+      carve(TREE ? sizeof(float) * TREE_ROWS * V : 0));
+  auto tree_key_key = reinterpret_cast<float(*)[TREE_ROWS]>(
+      carve(TREE ? sizeof(float) * TREE_ROWS * TREE_ROWS : 0));
+  auto tree_key_query = reinterpret_cast<float(*)[TREE_ROWS]>(
+      carve(TREE ? sizeof(float) * TREE_ROWS * TREE_ROWS : 0));
+  auto tree_weight = reinterpret_cast<float(*)[TREE_ROWS]>(
+      carve(TREE ? sizeof(float) * TREE_ROWS * TREE_ROWS : 0));
+  auto tree_total =
+      reinterpret_cast<float *>(carve(TREE ? sizeof(float) * TREE_ROWS : 0));
 
   uint32_t pending_epoch = 0;
   int pending_rows = 0;
@@ -421,7 +449,106 @@ __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
     }
   }
 
-  for (int position = 0; position < seq_len; position++) {
+  if constexpr (TREE) {
+    // S_i = W_i S0 + sum over i's ancestors m (and i) of w_{m,i} delta_m k_m^T, so every node's products with its
+    // parent's state come from S0's products and the ancestors' deltas; S0 stays in registers, read once per node
+    const int32_t *node_parents = parents + (size_t)batch_idx * seq_len;
+    for (int position = 0; position < seq_len; position++) {
+      float4 key[GDN_SPEC_KEY_VECTORS];
+      float4 query[GDN_SPEC_KEY_VECTORS];
+      load_keys(shared_key[position], key);
+      load_keys(shared_query[position], query);
+      float key_dots[GDN_SPEC_ROWS_PER_GROUP];
+      float query_dots[GDN_SPEC_ROWS_PER_GROUP];
+#pragma unroll
+      for (int row = 0; row < GDN_SPEC_ROWS_PER_GROUP; row++) {
+        key_dots[row] = row_dot(state[row], key);
+        query_dots[row] = row_dot(state[row], query);
+      }
+      row_sums(key_dots);
+      row_sums(query_dots);
+      if (key_slice == 0) {
+#pragma unroll
+        for (int row = 0; row < GDN_SPEC_ROWS_PER_GROUP; row++) {
+          tree_state_key[position][values[row]] = key_dots[row];
+          tree_state_query[position][values[row]] = query_dots[row];
+        }
+      }
+    }
+    for (int pair = warp; pair < seq_len * seq_len;
+         pair += GDN_SPEC_FUSED_WARPS) {
+      const int ancestor = pair / seq_len;
+      const int node = pair - ancestor * seq_len;
+      float key_key = 0.0f;
+      float key_query = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        const float ancestor_key = shared_key[ancestor][lane * 4 + i];
+        key_key = __fmaf_rn(ancestor_key, shared_key[node][lane * 4 + i],
+                            key_key);
+        key_query = __fmaf_rn(ancestor_key,
+                              shared_query[node][lane * 4 + i], key_query);
+      }
+      key_key = gdn_warp_sum<32>(key_key);
+      key_query = gdn_warp_sum<32>(key_query);
+      if (lane == 0) {
+        tree_key_key[ancestor][node] = key_key;
+        tree_key_query[ancestor][node] = key_query;
+      }
+    }
+    // w_{m,i}: the decays after ancestor m down to and including i; W_i: every decay on i's path
+    for (int node = tid; node < seq_len; node += GDN_SPEC_FUSED_THREADS) {
+      for (int ancestor = 0; ancestor < seq_len; ancestor++) {
+        tree_weight[node][ancestor] = 0.0f;
+      }
+      float product = 1.0f;
+      int current = node;
+      for (int depth = 0; current >= 0 && depth < MAX_TOKENS; depth++) {
+        if (current != node) {
+          tree_weight[node][current] = product;
+        }
+        product *= shared_decay[current];
+        current = node_parents[current];
+      }
+      tree_total[node] = product;
+    }
+    __syncthreads();
+    for (int value = tid; value < V; value += GDN_SPEC_FUSED_THREADS) {
+      for (int position = 0; position < seq_len; position++) {
+        float before = tree_total[position] * tree_state_key[position][value];
+        float after = tree_total[position] * tree_state_query[position][value];
+        for (int ancestor = 0; ancestor < position; ancestor++) {
+          const float weight = tree_weight[position][ancestor];
+          if (weight != 0.0f) {
+            const float weighted = weight * tree_delta[ancestor][value];
+            before = __fmaf_rn(weighted, tree_key_key[ancestor][position],
+                               before);
+            after = __fmaf_rn(weighted, tree_key_query[ancestor][position],
+                              after);
+          }
+        }
+        const float delta =
+            ((float)shared_value[position][value] - before) *
+            shared_beta[position];
+        tree_delta[position][value] = delta;
+        after = __fmaf_rn(delta, tree_key_query[position][position], after);
+        shared_output[position][value] = (T)after;
+        if constexpr (DIRECT_TRANSITIONS) {
+          pending_delta[(((size_t)active_slot * max_pending_rows + position) *
+                             num_v_heads +
+                         value_head) *
+                            V +
+                        value] = delta;
+        } else {
+          transition_delta[((transition_row_base + position) * num_v_heads +
+                            value_head) *
+                               V +
+                           value] = delta;
+        }
+      }
+    }
+  }
+  for (int position = 0; !TREE && position < seq_len; position++) {
     const float decay = shared_decay[position];
     const float beta = shared_beta[position];
     float4 key[GDN_SPEC_KEY_VECTORS];
@@ -1370,7 +1497,7 @@ void launch_gdn_speculative_recurrence_checkpoints(
     int64_t gate_stride_b, int64_t gate_stride_s, int64_t gate_stride_h,
     int64_t gate_stride_v, int batch_size, int seq_len, int num_k_heads,
     int num_v_heads, int head_k_dim, int head_v_dim, int checkpoint_lanes,
-    int tiled_v_heads, int value_major, float norm_eps,
+    int tiled_v_heads, int value_major, float norm_eps, const int32_t *parents,
     cudaStream_t stream) {
   const bool batch_transitions = transition_delta != nullptr;
   const bool direct_transitions = slot_indexed_transitions != 0;
@@ -1413,12 +1540,12 @@ void launch_gdn_speculative_recurrence_checkpoints(
     if (fused_rows > GDN_SPEC_FUSED_MAX_TOKENS) {
       return;
     }
-#define GDN_LAUNCH_SPEC_RECURRENCE_ROWS(PAIRED, DIRECT, ROWS)                \
+#define GDN_LAUNCH_SPEC_RECURRENCE_ROWS_TREE(PAIRED, DIRECT, ROWS, TREE)     \
   {                                                                         \
     auto kernel = gdn_speculative_recurrence_rmsnorm_gate_value_major_128_kernel< \
-        T, StateT, PAIRED, DIRECT, ROWS>;                                   \
+        T, StateT, PAIRED, DIRECT, ROWS, TREE>;                             \
     constexpr size_t shared_bytes =                                         \
-        gdn_spec_fused_shared_bytes<T, StateT, DIRECT, ROWS>();             \
+        gdn_spec_fused_shared_bytes<T, StateT, DIRECT, ROWS, TREE>();       \
     if (shared_bytes > GDN_STATIC_SHARED_LIMIT) {                           \
       cudaFuncSetAttribute(kernel,                                          \
                            cudaFuncAttributeMaxDynamicSharedMemorySize,     \
@@ -1434,7 +1561,14 @@ void launch_gdn_speculative_recurrence_checkpoints(
       max_pending_rows, pending_capacity, b_stride_b, b_stride_s,            \
       b_stride_h, a_stride_b, a_stride_s, a_stride_h, gate_stride_b,         \
       gate_stride_s, gate_stride_h, gate_stride_v, batch_size, seq_len,      \
-      num_k_heads, num_v_heads, checkpoint_lanes, tiled_v_heads, norm_eps);  \
+      num_k_heads, num_v_heads, checkpoint_lanes, tiled_v_heads, norm_eps,   \
+      parents);                                                             \
+  }
+#define GDN_LAUNCH_SPEC_RECURRENCE_ROWS(PAIRED, DIRECT, ROWS)                \
+  if (parents != nullptr) {                                                 \
+    GDN_LAUNCH_SPEC_RECURRENCE_ROWS_TREE(PAIRED, DIRECT, ROWS, true)        \
+  } else {                                                                  \
+    GDN_LAUNCH_SPEC_RECURRENCE_ROWS_TREE(PAIRED, DIRECT, ROWS, false)       \
   }
 #define GDN_LAUNCH_SPEC_RECURRENCE(PAIRED, DIRECT)                           \
   if (fused_rows <= GDN_SPEC_FUSED_SHORT_TOKENS) {                          \
@@ -1457,6 +1591,11 @@ void launch_gdn_speculative_recurrence_checkpoints(
     }
 #undef GDN_LAUNCH_SPEC_RECURRENCE
 #undef GDN_LAUNCH_SPEC_RECURRENCE_ROWS
+#undef GDN_LAUNCH_SPEC_RECURRENCE_ROWS_TREE
+    return;
+  }
+  // a tree verify runs only in the fused kernel, which logs each node's transition
+  if (parents != nullptr) {
     return;
   }
 
@@ -1516,6 +1655,7 @@ void dispatch_gdn_speculative_recurrence_checkpoints(
     int64_t gate_stride_v, int batch_size, int seq_len, int num_k_heads,
     int num_v_heads, int head_k_dim, int head_v_dim, int checkpoint_lanes,
     int tiled_v_heads, int value_major, float norm_eps, int state_dtype,
+    const int32_t *parents,
     cudaStream_t stream) {
   if (state_dtype == GDN_STATE_DTYPE_F16) {
     launch_gdn_speculative_recurrence_checkpoints(
@@ -1530,7 +1670,7 @@ void dispatch_gdn_speculative_recurrence_checkpoints(
         a_stride_h, gate_stride_b, gate_stride_s, gate_stride_h,
         gate_stride_v, batch_size, seq_len, num_k_heads, num_v_heads,
         head_k_dim, head_v_dim, checkpoint_lanes, tiled_v_heads, value_major,
-        norm_eps, stream);
+        norm_eps, parents, stream);
   } else if (state_dtype == GDN_STATE_DTYPE_BF16) {
     launch_gdn_speculative_recurrence_checkpoints(
         mixed_qkv, b, a, a_log, dt_bias, (__nv_bfloat16 *)state_pool, output,
@@ -1544,7 +1684,7 @@ void dispatch_gdn_speculative_recurrence_checkpoints(
         a_stride_h, gate_stride_b, gate_stride_s, gate_stride_h,
         gate_stride_v, batch_size, seq_len, num_k_heads, num_v_heads,
         head_k_dim, head_v_dim, checkpoint_lanes, tiled_v_heads, value_major,
-        norm_eps, stream);
+        norm_eps, parents, stream);
   } else {
     launch_gdn_speculative_recurrence_checkpoints(
         mixed_qkv, b, a, a_log, dt_bias, (float *)state_pool, output,
@@ -1558,7 +1698,7 @@ void dispatch_gdn_speculative_recurrence_checkpoints(
         a_stride_h, gate_stride_b, gate_stride_s, gate_stride_h,
         gate_stride_v, batch_size, seq_len, num_k_heads, num_v_heads,
         head_k_dim, head_v_dim, checkpoint_lanes, tiled_v_heads, value_major,
-        norm_eps, stream);
+        norm_eps, parents, stream);
   }
 }
 
@@ -1581,7 +1721,7 @@ extern "C" void gdn_speculative_recurrence_checkpoints(
     int64_t gate_stride_v, int batch_size, int seq_len, int num_k_heads,
     int num_v_heads, int head_k_dim, int head_v_dim, int checkpoint_lanes,
     int tiled_v_heads, int value_major, float norm_eps, int dtype,
-    int state_dtype, int64_t stream) {
+    int state_dtype, const int32_t *parents, int64_t stream) {
   const cudaStream_t custream = (cudaStream_t)stream;
   if (dtype == 0) {
     dispatch_gdn_speculative_recurrence_checkpoints(
@@ -1597,7 +1737,7 @@ extern "C" void gdn_speculative_recurrence_checkpoints(
         b_stride_h, a_stride_b, a_stride_s, a_stride_h, gate_stride_b,
         gate_stride_s, gate_stride_h, gate_stride_v, batch_size, seq_len,
         num_k_heads, num_v_heads, head_k_dim, head_v_dim, checkpoint_lanes,
-        tiled_v_heads, value_major, norm_eps, state_dtype, custream);
+        tiled_v_heads, value_major, norm_eps, state_dtype, parents, custream);
   } else {
     dispatch_gdn_speculative_recurrence_checkpoints(
         (const __nv_bfloat16 *)mixed_qkv, (const __nv_bfloat16 *)b,
@@ -1614,6 +1754,6 @@ extern "C" void gdn_speculative_recurrence_checkpoints(
         a_stride_h, gate_stride_b, gate_stride_s, gate_stride_h,
         gate_stride_v, batch_size, seq_len, num_k_heads, num_v_heads,
         head_k_dim, head_v_dim, checkpoint_lanes, tiled_v_heads, value_major,
-        norm_eps, state_dtype, custream);
+        norm_eps, state_dtype, parents, custream);
   }
 }

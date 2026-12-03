@@ -490,6 +490,74 @@ async fn hybrid_dflash_drafts_and_keeps_greedy_output() -> anyhow::Result<()> {
     Ok(())
 }
 
+// a tree of this many drafts over a 4-position block, from this many candidates per position: the first level takes
+// all but one, the rest go a level deeper
+const TREE_NODES: usize = 15;
+const TREE_BLOCK: usize = 5;
+const TREE_CANDIDATES: usize = 12;
+// GDN heads as wide as the fused verify kernel, whose transition log a tree verify needs
+const TREE_GDN_HEAD_DIM: usize = 128;
+
+// The chain the tree test compares with: as many drafts as the tree's block holds
+const TREE_CHAIN_DRAFTS: usize = TREE_BLOCK - 1;
+// replies long enough for several tree steps to accept
+const TREE_MAX_LEN: usize = 24;
+
+// A UBTree drafter verifying draft trees (rows at their depth's position, attention over ancestors, GDN state along
+// each path, the accepted path moved into place) gives what it gives verifying chains. Each prompt decodes alone:
+// batched, the two accept differently, so they batch different sequences together, and the fused 128-wide GDN
+// verify's reductions follow the batch's shape. That verify drifts from plain decode alike either way.
+#[tokio::test]
+async fn hybrid_ubtree_draft_trees_keep_greedy_output() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    let checkpoint = tiny_qwen3_5_text_with(
+        GRAPH_HEAD_DIM,
+        false,
+        serde_json::json!({
+            "linear_key_head_dim": TREE_GDN_HEAD_DIM,
+            "linear_value_head_dim": TREE_GDN_HEAD_DIM,
+        }),
+    )?;
+    let drafter = tiny_drafter::tiny_ubtree(&DRAFTER_TARGET, TREE_BLOCK, TREE_CANDIDATES)?;
+    let builder = |drafts: usize| {
+        TextModelBuilder::new(checkpoint.path().to_string_lossy())
+            .with_dtype(ModelDType::BF16)
+            .with_paged_attn(
+                inference::PagedAttentionMetaBuilder::default()
+                    .build()
+                    .unwrap(),
+            )
+            .with_mtp_model(drafter.path().to_string_lossy(), Some(drafts))
+    };
+    let chains =
+        decode_graphs::solo_traces(&builder(TREE_CHAIN_DRAFTS).build().await?, TREE_MAX_LEN)
+            .await?;
+    let snapshotter = decode_graphs::recorder();
+    let model = builder(TREE_NODES).with_mtp_draft_tree().build().await?;
+    let traces = decode_graphs::solo_traces(&model, TREE_MAX_LEN).await?;
+    let counters = decode_graphs::Counters::take(&snapshotter);
+    assert!(
+        counters.total("inference_speculative_tree_steps_total", &[]) > 0,
+        "no step verified a tree: {counters:?}"
+    );
+    // tree graphs are captured at their first step rather than at startup, and replayed after
+    let target = ("component", "target");
+    let events = |labels: &[(&str, &str)]| counters.total(decode_graphs::EVENTS, labels);
+    assert!(
+        events(&[target, ("event", "replay"), ("outcome", "success")]) > 0
+            && events(&[target, ("outcome", "failure")]) == 0
+            && events(&[target, ("event", "eager_fallback")]) == 0,
+        "tree steps did not replay graphs: {counters:?}"
+    );
+    let stats = model.speculative_stats()?;
+    let accepted: usize = stats.data.iter().map(|m| m.draft_tokens_accepted).sum();
+    assert!(accepted > 0, "no tree node was accepted");
+    decode_graphs::assert_rounds_up_to_ties(&[traces], &[chains]);
+    Ok(())
+}
+
 // a reply a regex forces from its first token on
 const FORCED_REPLY: &str = "abcabcabcabcabcabcabcabc";
 const FORCED_REPLY_MAX_TOKENS: usize = 48;

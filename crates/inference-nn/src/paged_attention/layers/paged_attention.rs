@@ -2676,8 +2676,12 @@ impl PagedAttention {
                 input_metadata,
                 seq_lens,
                 sdpa_params,
+                block_table,
             } = call;
-            let block_table = selected_block_table(input_metadata, query.device())?;
+            let block_table = match block_table {
+                Some(table) => table.clone(),
+                None => selected_block_table(input_metadata, query.device())?,
+            };
             let kv = PagedKv {
                 k_cache: key_cache,
                 v_cache: value_cache,
@@ -2719,6 +2723,62 @@ impl PagedAttention {
         {
             let _ = call;
             inference_tensor::bail!("selected attention runs on CUDA only")
+        }
+    }
+
+    /// A tree verify step's attention: writes the rows' K/V, keeps them for the commit, then attends each row over the
+    /// prefix and its ancestors.
+    pub fn attend_tree(
+        &self,
+        call: crate::paged_attention::layers::TreeAttention<'_>,
+    ) -> Result<Tensor> {
+        #[cfg(not(all(feature = "cuda", target_family = "unix")))]
+        {
+            let _ = call;
+            inference_tensor::bail!("tree attention runs on CUDA only")
+        }
+        #[cfg(all(feature = "cuda", target_family = "unix"))]
+        {
+            let crate::paged_attention::layers::TreeAttention {
+                query,
+                key,
+                value,
+                key_cache,
+                value_cache,
+                input_metadata,
+                sdpa_params,
+            } = call;
+            let tree = input_metadata
+                .speculative_tree
+                .as_ref()
+                .ok_or_else(|| inference_tensor::Error::msg("a tree attention step has no tree"))?;
+            let device = query.device();
+            let slots =
+                resolve_tensor_for_device(&input_metadata.slot_mappings, device, "slot_mappings")?;
+            self.write_rows(key, value, key_cache, value_cache, &slots)?;
+            tree.record_kv(crate::speculative::TreeKvRows {
+                key: key.clone(),
+                value: value.clone(),
+                key_cache: key_cache.clone(),
+                value_cache: value_cache.clone(),
+                slots: slots.flatten_all()?,
+            });
+            let n_kv = Self::selected_kv_len(input_metadata, device)?;
+            let (table, seq_lens, mask) = tree.attention_inputs(
+                &selected_block_table(input_metadata, device)?,
+                n_kv,
+                device,
+            )?;
+            self.attend_selected(crate::paged_attention::layers::SelectedAttention {
+                query,
+                mask: &mask,
+                key_cache,
+                value_cache,
+                input_metadata,
+                seq_lens: &seq_lens,
+                sdpa_params,
+                block_table: Some(&table),
+            })
         }
     }
 

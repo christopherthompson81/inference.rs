@@ -584,3 +584,90 @@ extern "C" void gdn_pending_transition_apply_batched(
         conv_width, tiled_v_heads, state_dtype, custream);
   }
 }
+
+// A tree verify's commit: moves each sequence's accepted path to the front of its pending transition rows in every
+// layer (conv inputs, both key banks, deltas, decays), so the chain commit's first rows are the path. A thread owns
+// one element column and walks the rows in order: a path's rows only grow, so a row is read before it is written.
+template <typename T>
+__global__ void gdn_pending_transition_reorder_batched_kernel(
+    const uint64_t *__restrict__ pointer_table,
+    const uint32_t *__restrict__ source_rows,
+    const uint32_t *__restrict__ path_lengths,
+    const uint32_t *__restrict__ slots, int layer_count, int max_rows,
+    int capacity, int conv_dim, int key_row, int value_row, int decay_row) {
+  const int batch_idx = blockIdx.y;
+  const int layer = blockIdx.z;
+  const int column = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t slot = slots[batch_idx];
+  const int length = (int)path_lengths[batch_idx];
+  if (slot == GDN_SPEC_CHECKPOINT_PAD_SLOT || slot >= (uint32_t)capacity ||
+      length < 2) {
+    return;
+  }
+  const uint32_t *rows = source_rows + (size_t)batch_idx * max_rows;
+  const size_t slot_row = (size_t)slot * max_rows;
+  int offset = column;
+  if (offset < conv_dim) {
+    T *conv = reinterpret_cast<T *>(pointer_table[layer]);
+    for (int row = 1; row < length; row++) {
+      conv[(slot_row + row) * conv_dim + offset] =
+          conv[(slot_row + rows[row]) * conv_dim + offset];
+    }
+    return;
+  }
+  offset -= conv_dim;
+  if (offset < 2 * key_row) {
+    float *keys = reinterpret_cast<float *>(pointer_table[layer_count + layer]);
+    const int bank = offset / key_row;
+    offset -= bank * key_row;
+    const size_t bank_row = ((size_t)bank * capacity + slot) * max_rows;
+    for (int row = 1; row < length; row++) {
+      keys[(bank_row + row) * key_row + offset] =
+          keys[(bank_row + rows[row]) * key_row + offset];
+    }
+    return;
+  }
+  offset -= 2 * key_row;
+  if (offset < value_row) {
+    float *delta =
+        reinterpret_cast<float *>(pointer_table[2 * layer_count + layer]);
+    for (int row = 1; row < length; row++) {
+      delta[(slot_row + row) * value_row + offset] =
+          delta[(slot_row + rows[row]) * value_row + offset];
+    }
+    return;
+  }
+  offset -= value_row;
+  if (offset < decay_row) {
+    float *decay =
+        reinterpret_cast<float *>(pointer_table[3 * layer_count + layer]);
+    for (int row = 1; row < length; row++) {
+      decay[(slot_row + row) * decay_row + offset] =
+          decay[(slot_row + rows[row]) * decay_row + offset];
+    }
+  }
+}
+
+extern "C" void gdn_pending_transition_reorder_batched(
+    const uint64_t *pointer_table, const uint32_t *source_rows,
+    const uint32_t *path_lengths, const uint32_t *slots, int layer_count,
+    int batch_size, int max_rows, int capacity, int conv_dim, int key_row,
+    int value_row, int decay_row, int conv_dtype, int64_t stream) {
+  if (layer_count <= 0 || batch_size <= 0 || max_rows <= 0) {
+    return;
+  }
+  constexpr int threads = 256;
+  const int columns = conv_dim + 2 * key_row + value_row + decay_row;
+  dim3 grid((columns + threads - 1) / threads, batch_size, layer_count);
+  if (conv_dtype == 0) {
+    gdn_pending_transition_reorder_batched_kernel<__half>
+        <<<grid, threads, 0, (cudaStream_t)stream>>>(
+            pointer_table, source_rows, path_lengths, slots, layer_count,
+            max_rows, capacity, conv_dim, key_row, value_row, decay_row);
+  } else {
+    gdn_pending_transition_reorder_batched_kernel<__nv_bfloat16>
+        <<<grid, threads, 0, (cudaStream_t)stream>>>(
+            pointer_table, source_rows, path_lengths, slots, layer_count,
+            max_rows, capacity, conv_dim, key_row, value_row, decay_row);
+  }
+}

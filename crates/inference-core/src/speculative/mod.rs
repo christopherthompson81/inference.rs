@@ -31,6 +31,7 @@ mod tests {
             drafter_isq: None,
             auto_depth: false,
             greedy_tolerance: 0.0,
+            draft_tree: false,
         };
 
         assert_eq!(config.n_predict, Some(3));

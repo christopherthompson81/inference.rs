@@ -196,7 +196,12 @@ pub fn reserve_external_mtp_memory_with_runtime(
     };
     #[cfg(feature = "drafters")]
     if let Some(dflash_config) = super::dflash::peek_config(&local_mtp)? {
-        let max_drafts = dflash_config.max_drafts();
+        // a tree's nodes spread over the block's positions, so it may hold more than one chain's drafts
+        let max_drafts = if mtp_config.draft_tree {
+            inference_nn::speculative::MAX_TREE_NODES
+        } else {
+            dflash_config.max_drafts()
+        };
         let drafts = mtp_config
             .n_predict
             .unwrap_or(max_drafts.min(super::dflash::DEFAULT_MAX_DRAFTS));

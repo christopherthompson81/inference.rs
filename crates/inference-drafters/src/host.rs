@@ -40,6 +40,10 @@ pub trait DrafterTarget {
     fn token_embedding(&self) -> &Arc<dyn QuantMethod>;
     /// The lm_head drafts are scored with: the target's, or a cheaper copy of it.
     fn draft_lm_head(&self) -> Arc<dyn QuantMethod>;
+    /// Whether its verify step takes a draft tree.
+    fn verifies_trees(&self) -> bool {
+        false
+    }
 }
 
 /// The target's shape and cache facts an attach sizes the drafter by.
@@ -58,6 +62,8 @@ pub struct DrafterAttach<'a> {
 pub struct ExternalDrafter {
     drafter: Arc<DFlashDraftModel>,
     n_predict: usize,
+    // drafts a tree of `n_predict` nodes from its whole block
+    tree: bool,
     // rows of steps that drafted nothing, each tap's `[1, rows, hidden]` copies, appended to the context in one go
     following: Mutex<HashMap<usize, Following>>,
 }
@@ -231,7 +237,11 @@ impl ExternalDrafter {
         let mut drafter = DFlashDraftModel::load(config, target.load, false)?;
         let n_predict = resolve_dflash_n_predict(
             config.n_predict,
-            drafter.max_drafts(),
+            if config.draft_tree {
+                inference_nn::speculative::MAX_TREE_NODES
+            } else {
+                drafter.max_drafts()
+            },
             target.checkpoint_lanes,
         )?;
         let (sequence_capacity, retained_prefixes) = windowed_kv_capacities(
@@ -281,6 +291,7 @@ impl ExternalDrafter {
             Self {
                 drafter: Arc::new(drafter),
                 n_predict,
+                tree: config.draft_tree,
                 following: Mutex::new(HashMap::new()),
             },
             info,
@@ -306,6 +317,7 @@ impl ExternalDrafter {
     #[cfg(all(feature = "cuda", target_family = "unix"))]
     pub fn precapture(&self, target: &dyn DrafterTarget, n: usize) -> Result<()> {
         let embed = |ids: &Tensor| target.embed_tokens(ids);
+        self.drafter.materialize_selector(&embed)?;
         let embedding = TargetEmbedding {
             table: target.token_embedding(),
             embed: &embed,
@@ -484,6 +496,22 @@ impl ExternalDrafter {
         if !drafter.contexts_ready_for_draft(ctx.seq_ids) {
             return Ok(None);
         }
+        if self.tree && drafter.has_selector() && target.verifies_trees() {
+            let lm_head = target.draft_lm_head();
+            let noise =
+                self.noise_embedding(target, ctx.sampled_tokens, drafter.max_drafts(), device)?;
+            let hidden = drafter.draft_hidden_batch(
+                ctx.seq_ids,
+                &noise,
+                ctx.sampled_tokens,
+                ctx.base_lens,
+                dflash_paged_cache(drafter, &ctx.cache),
+            )?;
+            let trees = drafter.tree_proposals(&hidden, ctx.sampled_tokens, &lm_head, n_predict)?;
+            return Ok(Some(SpeculativeProposalBatch::new(
+                trees.into_iter().map(SpeculativeProposal::tree).collect(),
+            )));
+        }
         let sampling_values = if drafter.has_selector()
             && drafter.draft_sampling_method() == MtpDraftSamplingMethod::Probabilistic
         {
@@ -613,6 +641,7 @@ impl ExternalDrafter {
             ctx.batch_indices,
             ctx.chunk_ranges,
         )?;
+        drafter.materialize_selector(&|ids| target.embed_tokens(ids))?;
         drafter.activate_seqs(ctx.seq_ids);
         let mut appends = Vec::with_capacity(ctx.seq_ids.len());
         for ((seq_id, &(start, _)), span) in ctx

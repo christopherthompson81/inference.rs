@@ -284,6 +284,17 @@ pub trait SpeculativeTargetMixin {
         Ok(())
     }
 
+    /// Whether a step's verify rows may form a draft tree ([`crate::speculative::SpeculativeTreeStep`]).
+    fn supports_tree_verify(&self) -> bool {
+        false
+    }
+
+    /// Before [`Self::speculative_commit`] of a tree step: moves each sequence's accepted path, `(batch_idx, rows)`
+    /// from row 0, to the front of its verify rows, so the commit keeps it as a chain's first rows.
+    fn speculative_tree_commit(&mut self, _paths: &[(usize, Vec<usize>)]) -> Result<()> {
+        inference_tensor::bail!("this model cannot verify draft trees")
+    }
+
     /// Detach what the last forward left for the proposer. `None` means the model cannot be replayed
     /// through a CUDA graph while a proposer is attached.
     fn take_speculative_graph_state(&self) -> Option<Box<dyn SpeculativeGraphState>> {
@@ -590,6 +601,20 @@ macro_rules! delegate_speculative_target {
                 <$inner as $crate::speculative::SpeculativeTargetMixin>::speculative_commit(
                     &mut self.$field,
                     rows,
+                )
+            }
+
+            fn supports_tree_verify(&self) -> bool {
+                <$inner as $crate::speculative::SpeculativeTargetMixin>::supports_tree_verify(&self.$field)
+            }
+
+            fn speculative_tree_commit(
+                &mut self,
+                paths: &[(usize, Vec<usize>)],
+            ) -> ::inference_tensor::Result<()> {
+                <$inner as $crate::speculative::SpeculativeTargetMixin>::speculative_tree_commit(
+                    &mut self.$field,
+                    paths,
                 )
             }
 

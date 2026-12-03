@@ -438,6 +438,15 @@ macro_rules! load_options_methods {
             self
         }
 
+        /// Draft a tree of `n_predict` nodes, verified in one forward, instead of a chain; applies to the MTP set
+        /// before it.
+        pub fn with_mtp_draft_tree(mut self) -> Self {
+            if let Some(mtp) = self.options.runtime.mtp.as_mut() {
+                mtp.draft_tree = true;
+            }
+            self
+        }
+
         /// How MTP drafts its tokens; applies to the MTP set by `with_mtp_model` or `with_builtin_mtp` before it.
         pub fn with_mtp_draft_sampling(mut self, sampling: $crate::MtpDraftSampling) -> Self {
             if let Some(mtp) = self.options.runtime.mtp.as_mut() {

@@ -55,4 +55,6 @@ mod rng_tests;
 pub mod rwkv;
 #[cfg(feature = "cuda")]
 pub mod speculative_rejection;
+#[cfg(feature = "cuda")]
+pub mod speculative_tree;
 pub mod ssm;

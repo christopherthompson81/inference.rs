@@ -72,6 +72,11 @@ const MASK_CACHE_CAP: usize = 64;
 const DFLASH_CUDA_GRAPH_DEFAULT_CACHE_CAPACITY: usize = 40;
 const ADAPT_FULL_DEPTH_MAX_BATCH: usize = 8;
 const ADAPT_BATCH_DEPTH: usize = 3;
+// a draft tree's deepest node and candidates per position: a 15-node tree's accepted paths rarely pass 7 (capped
+// there it accepts as much, and the head scores 7 rows), and 32 candidates accept as many as 64 at a cheaper top-k
+// (investigation Run 8)
+const TREE_MAX_DEPTH: usize = 7;
+const TREE_CANDIDATES: usize = 32;
 const DFLASH_ADAPTIVE_ENV: &str = "INFERENCE_RS_DFLASH_ADAPTIVE";
 
 fn select_dflash_depth(adaptive: bool, max_n: usize, batch: usize, live_sequences: usize) -> usize {
@@ -278,6 +283,7 @@ pub struct DFlashConfig {
     pub dflash_config: DFlashSpecificConfig,
     // DSpine: the serial refinement table, beside `dflash_config.selected_prefix_last_write_refine`
     pub code_bridge_second_pass: Option<SecondPass>,
+    pub ubtree_config: Option<crate::ubtree::UBTreeConfig>,
 }
 
 pub struct DFlashLoadTarget<'a> {
@@ -416,6 +422,12 @@ impl DFlashConfig {
 
     fn is_v2(&self) -> bool {
         self.architectures.iter().any(|a| a.contains("DFlash2"))
+    }
+
+    fn is_ubtree(&self) -> bool {
+        self.architectures
+            .iter()
+            .any(|a| a.contains(crate::ubtree::ARCHITECTURE))
     }
 
     fn head_dim(&self) -> usize {
@@ -768,9 +780,11 @@ impl DynamicConv {
 }
 
 struct CandidateSelector {
-    // [vocab, rank] raw parameters (no `.weight` suffix in the checkpoint)
-    predecessor_codebook: Tensor,
-    successor_codebook: Tensor,
+    // [vocab, rank] each: raw parameters (no `.weight` suffix in the checkpoint), or UBTree's, built from the target's
+    // token embedding by `factorizer` once it is reachable
+    codebooks: std::sync::OnceLock<(Tensor, Tensor)>,
+    factorizer: Option<crate::ubtree::TokenFactorizer>,
+    depth_scales: Option<crate::ubtree::DepthScales>,
     hidden_projection: Tensor,
     top_k: usize,
     // the candidates' vocabulary: the codebooks' rows, and the logits' columns it reads
@@ -888,6 +902,10 @@ impl CandidateSelector {
         } else {
             logits.clone()
         };
+        let logits = match &self.depth_scales {
+            Some(scales) => scales.scale_unary(&logits)?,
+            None => logits,
+        };
         match self.softcap {
             Some(SelectorSoftcap::BeforeCorrection(cap)) => (logits / cap)?.tanh()? * cap,
             _ => Ok(logits),
@@ -940,8 +958,12 @@ impl CandidateSelector {
             }
         };
         Ok(Self {
-            predecessor_codebook: codebook("predecessor_codebook")?,
-            successor_codebook: codebook("successor_codebook")?,
+            codebooks: std::sync::OnceLock::from((
+                codebook("predecessor_codebook")?,
+                codebook("successor_codebook")?,
+            )),
+            factorizer: None,
+            depth_scales: None,
             hidden_projection: vb
                 .pp("hidden_projection")
                 .get((rank, cfg.hidden_size), "weight")?,
@@ -949,6 +971,70 @@ impl CandidateSelector {
             vocab_size: vocab,
             softcap,
         })
+    }
+
+    fn load_ubtree(vb: ShardedVarBuilder, cfg: &DFlashConfig, device: &Device) -> Result<Self> {
+        let ubtree = cfg
+            .ubtree_config
+            .as_ref()
+            .ok_or_else(|| inference_tensor::Error::msg("UBTree config has no ubtree_config"))?;
+        Ok(Self {
+            codebooks: std::sync::OnceLock::new(),
+            factorizer: Some(crate::ubtree::TokenFactorizer::load(&vb, ubtree)?),
+            depth_scales: Some(crate::ubtree::DepthScales::load(
+                &vb,
+                ubtree.depth_condition_count,
+                device,
+            )?),
+            hidden_projection: vb
+                .pp("hidden_projection")
+                .get((ubtree.rank, cfg.hidden_size), "weight")?,
+            top_k: ubtree.candidate_k,
+            vocab_size: cfg.logit_vocab_size.unwrap_or(cfg.vocab_size),
+            softcap: None,
+        })
+    }
+
+    /// Builds UBTree's codebooks from the target's token embedding the first time it is reachable.
+    fn materialize(
+        &self,
+        device: &Device,
+        embed: &dyn Fn(&Tensor) -> Result<Tensor>,
+    ) -> Result<()> {
+        let Some(factorizer) = &self.factorizer else {
+            return Ok(());
+        };
+        if self.codebooks.get().is_none() {
+            let built = factorizer.codebooks(self.vocab_size, device, embed)?;
+            let _ = self.codebooks.set(built);
+        }
+        Ok(())
+    }
+
+    fn codebooks(&self) -> Result<(&Tensor, &Tensor)> {
+        let (predecessor, successor) = self.codebooks.get().ok_or_else(|| {
+            inference_tensor::Error::msg(
+                "UBTree selector codebooks drafted before the target embedded a token",
+            )
+        })?;
+        Ok((predecessor, successor))
+    }
+
+    fn project(
+        &self,
+        hidden: &Tensor,
+        rows: usize,
+        positions: usize,
+        dtype: DType,
+    ) -> Result<Tensor> {
+        let projected = hidden
+            .reshape((rows, ()))?
+            .to_dtype(dtype)?
+            .broadcast_matmul(&self.hidden_projection.t()?.to_dtype(dtype)?)?;
+        match &self.depth_scales {
+            Some(scales) => scales.scale_correction(&projected, positions),
+            None => Ok(projected),
+        }
     }
 
     #[cfg(feature = "cuda")]
@@ -968,12 +1054,25 @@ impl CandidateSelector {
             device_is_cuda,
             logits_dtype,
             hidden_projection_dtype: self.hidden_projection.dtype(),
-            predecessor_dtype: self.predecessor_codebook.dtype(),
-            successor_dtype: self.successor_codebook.dtype(),
+            // UBTree's codebooks are built later at the projection's dtype over the logits' vocabulary
+            predecessor_dtype: self
+                .codebooks
+                .get()
+                .map_or(self.hidden_projection.dtype(), |(p, _)| p.dtype()),
+            successor_dtype: self
+                .codebooks
+                .get()
+                .map_or(self.hidden_projection.dtype(), |(_, s)| s.dtype()),
             top_k: self.top_k,
             vocab_size,
-            predecessor_vocab_size: self.predecessor_codebook.dims().first().copied(),
-            successor_vocab_size: self.successor_codebook.dims().first().copied(),
+            predecessor_vocab_size: self
+                .codebooks
+                .get()
+                .map_or(Some(self.vocab_size), |(p, _)| p.dims().first().copied()),
+            successor_vocab_size: self
+                .codebooks
+                .get()
+                .map_or(Some(self.vocab_size), |(_, s)| s.dims().first().copied()),
         })
     }
 
@@ -998,11 +1097,8 @@ impl CandidateSelector {
             .map_err(inference_tensor::Error::msg)?;
         let logits = logits.reshape((rows, vocab))?.contiguous()?;
         let topk = inference_nn::ops::cuda_topk_ranked_packed_batched(&logits, self.top_k)?;
-        let projection_dtype = self.hidden_projection.dtype();
-        let projected = hidden
-            .reshape((rows, ()))?
-            .to_dtype(projection_dtype)?
-            .broadcast_matmul(&self.hidden_projection.t()?)?
+        let projected = self
+            .project(hidden, rows, positions, self.hidden_projection.dtype())?
             .contiguous()?;
         Ok((topk, projected))
     }
@@ -1015,11 +1111,12 @@ impl CandidateSelector {
         anchors: &Tensor,
     ) -> Result<Tensor> {
         let (topk, projected) = self.cuda_candidates(hidden, logits)?;
+        let (predecessor, successor) = self.codebooks()?;
         inference_nn::ops::cuda_dflash_greedy_select(
             &topk,
             &projected,
-            &self.predecessor_codebook.contiguous()?,
-            &self.successor_codebook.contiguous()?,
+            &predecessor.contiguous()?,
+            &successor.contiguous()?,
             anchors,
         )
     }
@@ -1034,16 +1131,89 @@ impl CandidateSelector {
         uniforms: &Tensor,
     ) -> Result<inference_nn::ops::DFlashSelectorSampleOutput> {
         let (topk, projected) = self.cuda_candidates(hidden, logits)?;
+        let (predecessor, successor) = self.codebooks()?;
         inference_nn::ops::cuda_dflash_sample_select(inference_nn::ops::DFlashSelectorSampleInput {
             topk: &topk,
             projected_hidden: &projected,
-            predecessor_codebook: &self.predecessor_codebook.contiguous()?,
-            successor_codebook: &self.successor_codebook.contiguous()?,
+            predecessor_codebook: &predecessor.contiguous()?,
+            successor_codebook: &successor.contiguous()?,
             anchors,
             inverse_temperatures,
             uniforms,
             softcap: self.score_softcap(),
         })
+    }
+
+    /// Each row's top-k logits on the device, `[rows, k]` F32, and their token ids on the host, `[rows * k]`.
+    fn ranked_candidates(
+        &self,
+        logits: &Tensor,
+        rows: usize,
+        vocab: usize,
+        k: usize,
+    ) -> Result<(Tensor, Vec<u32>)> {
+        let flat = logits.reshape((rows, vocab))?.contiguous()?;
+        #[cfg(feature = "cuda")]
+        if self
+            .cuda_capability(logits.device().is_cuda(), logits.dtype(), vocab)
+            .is_ok()
+        {
+            let packed = inference_nn::ops::cuda_topk_ranked_packed_batched(&flat, k)?.packed;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let ids = packed
+                .narrow(1, k, k)?
+                .to_vec2::<f32>()?
+                .concat()
+                .into_iter()
+                .map(|id| id as u32)
+                .collect();
+            return Ok((packed.narrow(1, 0, k)?.contiguous()?, ids));
+        }
+        let (unary, ids) = topk_rows(&flat.to_dtype(DType::F32)?, k)?;
+        let unary = Tensor::from_vec(unary.concat(), (rows, k), logits.device())?;
+        Ok((unary, ids.concat()))
+    }
+
+    /// Each draft position's top-k candidates and the log-probabilities of every (predecessor, candidate) edge:
+    /// `[batch, positions, k, k]` F32 (the anchor is each first position's predecessor) and the candidates,
+    /// `[batch * positions * k]`.
+    fn edge_log_probs(
+        &self,
+        hidden: &Tensor,
+        logits: &Tensor,
+        anchors: &[u32],
+        k: usize,
+    ) -> Result<(Tensor, Vec<u32>)> {
+        let (batch, positions, vocab) = logits.dims3()?;
+        let device = logits.device();
+        let rows = batch * positions;
+        let (unary, candidates) = self.ranked_candidates(logits, rows, vocab, k)?;
+        let unary = unary.reshape((batch, positions, 1, k))?;
+        let (predecessor_book, successor_book) = self.codebooks()?;
+        let rank = self.hidden_projection.dim(0)?;
+        let rows = |book: &Tensor, ids: Vec<u32>| -> Result<Tensor> {
+            let n = ids.len();
+            book.index_select(&Tensor::from_vec(ids, (n,), device)?, 0)?
+                .to_dtype(DType::F32)?
+                .reshape((batch * positions, k, rank))
+        };
+        let mut predecessors = Vec::with_capacity(candidates.len());
+        for (row, &anchor) in anchors.iter().enumerate() {
+            predecessors.extend(std::iter::repeat_n(anchor, k));
+            let start = row * positions * k;
+            predecessors.extend_from_slice(&candidates[start..start + (positions - 1) * k]);
+        }
+        let successors = rows(successor_book, candidates.clone())?;
+        let projected = self
+            .project(hidden, batch * positions, positions, DType::F32)?
+            .reshape((batch * positions, 1, rank))?;
+        let correction = rows(predecessor_book, predecessors)?
+            .broadcast_mul(&projected)?
+            .matmul(&successors.transpose(1, 2)?.contiguous()?)?
+            .reshape((batch, positions, k, k))?;
+        let edges =
+            inference_tensor::nn::ops::log_softmax(&correction.broadcast_add(&unary)?, D::Minus1)?;
+        Ok((edges, candidates))
     }
 
     /// Greedy path walk over the per-position top-k candidates for every sequence at once; scores
@@ -1077,21 +1247,15 @@ impl CandidateSelector {
             .contiguous()?;
 
         let (unary, candidates) = topk_rows(&logits, k)?;
-        let hproj = hidden
-            .reshape((rows, ()))?
-            .to_dtype(DType::F32)?
-            .broadcast_matmul(&self.hidden_projection.t()?.to_dtype(DType::F32)?)?;
+        let hproj = self.project(hidden, rows, positions, DType::F32)?;
+        let (predecessor, successor) = self.codebooks()?;
         let cand_flat = candidates.iter().flatten().copied().collect::<Vec<u32>>();
         let cand_ids = Tensor::from_vec(cand_flat.clone(), (rows * k,), logits.device())?;
-        let succ = self
-            .successor_codebook
-            .to_dtype(DType::F32)?
-            .index_select(&cand_ids, 0)?;
+        let succ = successor.to_dtype(DType::F32)?.index_select(&cand_ids, 0)?;
         let mut pred_ids = anchors.to_vec();
         pred_ids.extend_from_slice(&cand_flat);
         let pred_ids_t = Tensor::from_vec(pred_ids.clone(), (pred_ids.len(),), logits.device())?;
-        let pred = self
-            .predecessor_codebook
+        let pred = predecessor
             .to_dtype(DType::F32)?
             .index_select(&pred_ids_t, 0)?;
         let rank = hproj.dim(1)?;
@@ -3038,10 +3202,17 @@ impl DFlashDraftModel {
             })
             .transpose()?
             .or(inkling_mask);
-        let selector = cfg
-            .is_v2()
-            .then(|| CandidateSelector::load(vb.pp("candidate_selector"), &cfg))
-            .transpose()?;
+        let selector = if cfg.is_ubtree() {
+            Some(CandidateSelector::load_ubtree(
+                vb.pp(crate::ubtree::SELECTOR_PREFIX),
+                &cfg,
+                device,
+            )?)
+        } else {
+            cfg.is_v2()
+                .then(|| CandidateSelector::load(vb.pp("candidate_selector"), &cfg))
+                .transpose()?
+        };
         let markov = markov_rank
             .map(|rank| -> Result<Markov> {
                 if cfg.is_inkling() {
@@ -3788,6 +3959,14 @@ impl DFlashDraftModel {
             (Some(selector), _) => Some(selector.top_k),
             (None, Some(head)) => Some(head.head_topk()),
             (None, None) => None,
+        }
+    }
+
+    /// Builds what the selector derives from the target's token embedding (UBTree's codebooks), once.
+    pub fn materialize_selector(&self, embed: &dyn Fn(&Tensor) -> Result<Tensor>) -> Result<()> {
+        match &self.selector {
+            Some(selector) => selector.materialize(&self.device, embed),
+            None => Ok(()),
         }
     }
 
@@ -5268,6 +5447,50 @@ impl DFlashDraftModel {
         }
     }
 
+    /// Each sequence's best-first draft tree of `budget` nodes over its block's selector edges.
+    pub fn tree_proposals(
+        &self,
+        drafted: &DraftHidden,
+        anchors: &[u32],
+        lm_head: &Arc<dyn QuantMethod>,
+        budget: usize,
+    ) -> Result<Vec<inference_nn::speculative::SpeculativeTree>> {
+        let selector = self.selector.as_ref().ok_or_else(|| {
+            inference_tensor::Error::msg("tree drafting needs a candidate selector")
+        })?;
+        // the whole block drafts, but only the first positions a tree reaches are scored
+        let depth = drafted.rows.dim(1)?.min(TREE_MAX_DEPTH);
+        let hidden = &drafted.rows.narrow(1, 0, depth)?;
+        let (batch, depths, _) = hidden.dims3()?;
+        let mut logits = lm_head.forward(hidden)?;
+        if (self.output_multiplier - 1.0).abs() > f64::EPSILON {
+            logits = (logits * self.output_multiplier)?;
+        }
+        let logits = selector.candidate_logits(&logits)?;
+        let k = selector.top_k.min(TREE_CANDIDATES);
+        let (edges, candidates) = selector.edge_log_probs(hidden, &logits, anchors, k)?;
+        let edges = edges.flatten_all()?.to_vec1::<f32>()?;
+        let lattice = depths * k * k;
+        Ok((0..batch)
+            .map(|row| {
+                let nodes = crate::ubtree::best_first_tree(
+                    &edges[row * lattice..(row + 1) * lattice],
+                    &candidates[row * depths * k..(row + 1) * depths * k],
+                    depths,
+                    k,
+                    budget,
+                );
+                inference_nn::speculative::SpeculativeTree {
+                    tokens: nodes.iter().map(|(token, _)| *token).collect(),
+                    parents: nodes
+                        .iter()
+                        .map(|(_, parent)| i32::try_from(*parent).expect("a tree is short") - 1)
+                        .collect(),
+                }
+            })
+            .collect())
+    }
+
     pub fn finish_proposals(
         &self,
         drafted: &DraftHidden,
@@ -6031,8 +6254,9 @@ mod tests {
     #[test]
     fn a_padded_head_is_cut_to_the_target_vocabulary() -> Result<()> {
         let selector = tiny_selector(&selector_config(""))?;
-        assert_eq!(selector.predecessor_codebook.dims(), [4, 2]);
-        assert_eq!(selector.successor_codebook.dims(), [4, 2]);
+        let (predecessor, successor) = selector.codebooks()?;
+        assert_eq!(predecessor.dims(), [4, 2]);
+        assert_eq!(successor.dims(), [4, 2]);
         // the padding columns hold the largest logits
         let logits = Tensor::new(&[[[0.5f32, 0.1, 0.2, 0.3, 9.0, 9.0]]], &Device::Cpu)?;
         let cut = selector.candidate_logits(&logits)?;

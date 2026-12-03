@@ -53,6 +53,8 @@ pub struct GdnForwardContext<'a> {
     pub checkpoint_lanes: usize,
     pub transition_checkpoints: bool,
     pub stash_out: Option<&'a mut Option<GdnSpeculativeStash>>,
+    /// A tree verify step's parent rows, `[batch, rows]` i32 (transition logging only).
+    pub tree_parents: Option<&'a Tensor>,
 }
 
 enum GdnCoreOutput {
@@ -462,6 +464,7 @@ impl GatedDeltaNet {
                 checkpoint_lanes,
                 transition_checkpoints,
                 stash_out,
+                tree_parents: None,
             },
         )
     }
@@ -521,7 +524,11 @@ impl GatedDeltaNet {
             checkpoint_lanes,
             transition_checkpoints,
             stash_out,
+            tree_parents,
         } = context;
+        if tree_parents.is_some() && !transition_checkpoints {
+            inference_tensor::bail!("a GDN tree verify runs only with transition logging");
+        }
         #[cfg(not(feature = "cuda"))]
         let _ = (checkpoint_lanes, transition_checkpoints);
         let (batch_size, seq_len, _) = x.dims3()?;
@@ -540,6 +547,7 @@ impl GatedDeltaNet {
                 cache,
                 checkpoint_lanes,
                 transition_checkpoints,
+                tree_parents,
             )?)
         } else if crate::cuda::gdn::deferred_decode_batch_supported(batch_size)
             && batch_kind == RecurrentBatchKind::Decode
@@ -789,6 +797,7 @@ impl GatedDeltaNet {
         cache: &GdnLayerCache,
         checkpoint_lanes: usize,
         transition_checkpoints: bool,
+        tree_parents: Option<&Tensor>,
     ) -> Result<(Tensor, GdnCoreOutput, Option<GdnTransitionStash>)> {
         let (batch_size, seq_len, _) = mixed_qkv.dims3()?;
         let active_slots = cache
@@ -811,6 +820,7 @@ impl GatedDeltaNet {
         });
         let convolved_qkv = crate::cuda::gdn::speculative_conv_checkpoints_cuda(
             crate::cuda::gdn::GdnSpeculativeConvCheckpoints {
+                parents: tree_parents,
                 x: &conv_input,
                 weight: &weight,
                 state_pool: &cache.conv_state,
@@ -850,6 +860,7 @@ impl GatedDeltaNet {
         });
         let recurrence = crate::cuda::gdn::speculative_recurrence_checkpoints_cuda(
             crate::cuda::gdn::GdnSpeculativeRecurrenceCheckpoints {
+                parents: tree_parents,
                 mixed_qkv: &convolved_qkv,
                 b: &projected.b,
                 a: &projected.a,
