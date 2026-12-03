@@ -331,3 +331,18 @@ thinking off, where DFlash 2's chain already accepts 3.7 of 7 and siblings cost 
 than the 7-chain there). Sampled, its acceptance is 30% (off) and 23% (on) above the chain's, so Run 10's reading
 that sampled acceptance is capped by drafter agreement held for UBTree's backbone, not for trees: UBTree's sampled
 trees were the weak part. The tree verifier pays on the 3090 with DFlash 2 as the drafter.
+
+## Run 12 - 2026-12-03 05:30
+
+Size sweep of DFlash 2 trees, greedy (`T=0 cbseq.sh`, six tasks, harmonic mean tok/s; 15 from Run 11):
+
+| nodes | thinking off acc | tok/s | thinking on acc | tok/s |
+|---|---|---|---|---|
+| chain 7 | 3.73 | 166.5 | 2.29 | 115.8 |
+| 9 | 3.67 | 148.1 | 2.75 | 119.2 |
+| 11 | 4.02 | 157.1 | 3.11 | 128.3 |
+| 13 | 3.94 | 151.9 | 3.10 | 126.8 |
+| 15 | 4.07 | 156.9 | 3.46 | 137.4 |
+
+15 nodes (16 rows, the verify cap) is best in both modes; smaller trees lose acceptance faster than they save row
+cost, so none closes the thinking-off gap to the chain.
