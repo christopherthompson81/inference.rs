@@ -346,3 +346,29 @@ Size sweep of DFlash 2 trees, greedy (`T=0 cbseq.sh`, six tasks, harmonic mean t
 
 15 nodes (16 rows, the verify cap) is best in both modes; smaller trees lose acceptance faster than they save row
 cost, so none closes the thinking-off gap to the chain.
+
+## Run 13 - 2026-12-03 09:20
+
+Question: what would trees past the 16-row verify cap accept with DFlash 2's drafts (UBTree's README serves 32
+nodes)? Acceptance only: a larger verify step's cost means nothing until it is tuned. Diagnostic (local branch
+diag/d2-tree-log, not for merge): with `DRAFT_TREE_LOG` set the chain drafter runs eager and logs each step's 7-chain
+and best-first tree of 63 nodes (`tree_proposals`, 32 candidates, depth <= 7); `treescore7.py` reconstructs the
+committed greedy text from the chain steps (0 conflicts) and scores each tree prefix. `q27_fixed7.json`, `T=0 cbseq.sh`,
+six tasks, 400 tokens: 505 steps thinking off, 719 on.
+
+| nodes (rows) | thinking off acc | tokens/step | thinking on acc | tokens/step |
+|---|---|---|---|---|
+| chain 7 (8) | 3.75 | 4.75 | 2.34 | 3.34 |
+| 7 (8) | 3.94 | 4.94 | 2.60 | 3.60 |
+| 11 (12) | 4.36 | 5.36 | 2.90 | 3.90 |
+| 15 (16) | 4.59 | 5.59 | 3.11 | 4.11 |
+| 23 (24) | 4.87 | 5.87 | 3.33 | 4.33 |
+| 31 (32) | 5.01 | 6.01 | 3.45 | 4.45 |
+| 47 (48) | 5.16 | 6.16 | 3.61 | 4.61 |
+| 63 (64) | 5.25 | 6.25 | 3.72 | 4.72 |
+
+Offline 15 nodes differs from the live tree runs (Run 11: 4.07 off, 3.46 on) because each live run follows its own
+greedy trajectory; the ratios are the usable part. Doubling 15 -> 31 nodes adds 7.5% (off) and 8.5% (on) tokens per
+step; 63 nodes adds 12% and 15%. DFlash 2's block caps depth at 7, so extra nodes only widen the tree and the curve
+flattens fast. For 31 nodes to pay, rows 17-32 together must add under ~8% to a step; rows 9-16 add ~18% today
+(~0.66 ms a row), so each further row would need to cost under a third of that.
