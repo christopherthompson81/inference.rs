@@ -2677,3 +2677,31 @@ q4          6.1595   0.02795                           0.684
 context for ~0.009 more. So R4's plan (down_exps Q5_K paid for with q8 KV) trades ~0.007 of weight KLD for ~0.019 of
 KV KL: worse. Next: a per-layer KV sweep (kv_layer_sweep.py) for a Qwen4 profile that keeps the sensitive layers at
 BF16; a scoring request that names the first row it needs, so prompt scoring can reuse a quantized prefix.
+
+## Run 85 - 2026-12-05 04:00
+
+Question: is Run 84's KV cost the sparse attention's doing, and is the harness biased? Same teacher-forced decode,
+below QSA's budget (1,536-token prefix: QSA attends everything) and at 8K, with the share of the summed KL that the
+positions over 0.1 carry:
+```
+prefix   KV    approx KL mean   max      positions > 0.1   their share of the sum
+1536     q8    0.00916          0.127    4/288             17%
+1536     q4    0.01360          0.379    4/288             23%
+8192     q8    0.01863          0.823    10/288            46%
+8192     q4    0.02795          0.684    21/288            54%
+```
+At 8K half the cost is a few spiky positions, the shape of top-k selection flips (the indexer's keys are unquantized,
+Run 84, but its queries come from layers the quantized K/V already moved); dense KV error also grows with context, so a
+dense run at 8K (QSA's budget raised past it) is what separates the two.
+
+Harness bias (`kl_bias.py`): two models' full-vocabulary log-probabilities over the same 10,200 positions (R3 and R3 with
+down_exps Q5_K, written by `perplexity --kld-base-out`), the true KL against kv_teacher.py's approximation (each side's
+top 20, keys in both, the reference's weights renormalized):
+```
+true KL        mean 0.04273   median 0.01484   p99 0.4987
+top-20 approx  mean 0.03636   median 0.00976   p99 0.4667    ratio 0.851, correlation 0.960, 6.8% below zero
+```
+The approximation reads ~15% low, not high (the dropped tail and the keys only one side ranks). Corrected, q8 KV costs
+~0.011 at 1.5K and ~0.022 at 8K, q4 ~0.016 and ~0.033. Strata's (int8 0.0070, q4_0 0.0113: 36 probes of unstated
+length, top-256, against the same engine's fp16 KV) sit below the short-context figures; the rest of the gap is context
+length and QSA. (The bias was measured on a weight change, not a KV one.)
