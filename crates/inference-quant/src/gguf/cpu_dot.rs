@@ -76,7 +76,7 @@ pub(crate) fn vec_dot(ty: GgufType, row: &[u8], ys: &[BlockQ8K]) -> f32 {
         GgufType::Iq3S => iq3_s(row, ys),
         GgufType::Iq4Xs => iq4_xs(row, ys),
         GgufType::Iq4Kss => iq4_kss(row, ys),
-        GgufType::Iq4Ks => iq4_ks_generic(row, ys),
+        GgufType::Iq4Ks => iq4_ks(row, ys),
         ty if grid::supports(ty) => grid::vec_dot(ty, row, ys),
         GgufType::Q2K => BlockQ2K::vec_dot(n, blocks(row), ys),
         GgufType::Q3K => BlockQ3K::vec_dot(n, blocks(row), ys),
@@ -319,6 +319,15 @@ fn iq3_s(row: &[u8], ys: &[BlockQ8K]) -> f32 {
     iq3_s_generic(row, ys)
 }
 
+fn iq4_ks(row: &[u8], ys: &[BlockQ8K]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: AVX2 and FMA were detected above
+        return unsafe { avx2::iq4_ks_one(row, ys) };
+    }
+    iq4_ks_generic(row, ys)
+}
+
 fn iq4_kss(row: &[u8], ys: &[BlockQ8K]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() {
@@ -338,6 +347,7 @@ pub(crate) fn vec_dot_x4(ty: GgufType, row: &[u8], ys: [&[BlockQ8K]; 4]) -> [f32
             GgufType::Iq3S => return unsafe { avx2::iq3_s_x4(row, ys) },
             GgufType::Iq4Xs => return unsafe { avx2::iq4_xs_x4(row, ys) },
             GgufType::Iq4Kss => return unsafe { avx2::iq4_kss_x4(row, ys) },
+            GgufType::Iq4Ks => return unsafe { avx2::iq4_ks_x4(row, ys) },
             _ => {}
         }
     }
@@ -353,7 +363,11 @@ pub(crate) fn tile_supports(ty: GgufType) -> bool {
     if has_avx2_fma() {
         return matches!(
             ty,
-            GgufType::Iq2Xxs | GgufType::Iq3S | GgufType::Iq4Xs | GgufType::Iq4Kss
+            GgufType::Iq2Xxs
+                | GgufType::Iq3S
+                | GgufType::Iq4Xs
+                | GgufType::Iq4Kss
+                | GgufType::Iq4Ks
         ) || grid::supports(ty);
     }
     let _ = ty;
@@ -377,6 +391,7 @@ pub(crate) fn decode_tile(ty: GgufType, rows: &[u8], cols: usize, w: &mut [i16],
             GgufType::Iq2Xxs => avx2::decode_iq2_xxs(rows, w, d),
             GgufType::Iq3S => avx2::decode_iq3_s(rows, w, d),
             GgufType::Iq4Kss => avx2::decode_iq4_kss(rows, row_bytes, cols, w, d),
+            GgufType::Iq4Ks => avx2::decode_iq4_ks(rows, row_bytes, cols, w, d),
             ty if grid::supports(ty) => grid::avx2::decode_tile(ty, rows, cols, w, d),
             _ => avx2::decode_iq4_xs(rows, w, d),
         }
@@ -592,10 +607,10 @@ mod avx2 {
 
     use super::{
         BLOCK32_QS, IQ2_XXS_BYTES, IQ2_XXS_SCALE, IQ2_XXS_SIGNS, IQ2XXS_GRID, IQ3_S_BYTES,
-        IQ3_S_QH, IQ3_S_QS, IQ3_S_SCALES, IQ3_S_SIGNS, IQ3S_GRID, IQ4_KSS_BYTES, IQ4_KSS_ROW_SCALE,
-        IQ4_KSS_SHIFT, IQ4_NL_BYTES, IQ4_XS_BYTES, IQ4_XS_QS, KVALUES_IQ4NL, PREFETCH_AHEAD,
-        Q4_0_BYTES, Q4_0_OFFSET, Q5_0_BYTES, Q5_0_OFFSET, Q5_0_QH, Q5_0_QS, Q8_0_BYTES, Q8Block32,
-        TileRow, f16_at, iq2_xxs_words, iq4_xs_sub_scale, row_scale,
+        IQ3_S_QH, IQ3_S_QS, IQ3_S_SCALES, IQ3_S_SIGNS, IQ3S_GRID, IQ4_KS_BYTES, IQ4_KSS_BYTES,
+        IQ4_KSS_ROW_SCALE, IQ4_KSS_SHIFT, IQ4_NL_BYTES, IQ4_XS_BYTES, IQ4_XS_QS, KVALUES_IQ4NL,
+        PREFETCH_AHEAD, Q4_0_BYTES, Q4_0_OFFSET, Q5_0_BYTES, Q5_0_OFFSET, Q5_0_QH, Q5_0_QS,
+        Q8_0_BYTES, Q8Block32, TileRow, f16_at, iq2_xxs_words, iq4_xs_sub_scale, row_scale,
     };
 
     // byte b of each 32-bit sign word spread over lanes 8b..8b+8, then each lane's bit
@@ -1138,6 +1153,123 @@ mod avx2 {
             acc = _mm256_fmadd_ps(_mm256_set1_ps(y.d()), _mm256_cvtepi32_ps(sumi), acc);
         }
         row_scale(row) * hsum(acc)
+    }
+
+    // an IQ4_KS block's eight scale bytes as `iq4_kss_scales` gives a block's: i32 k of a lane is sub-block 2k + lane
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn iq4_ks_scales(block: &[u8; IQ4_KS_BYTES]) -> (__m256i, __m256i) {
+        // SAFETY: the block opens with its eight scale bytes
+        let ls = _mm256_cvtepu8_epi32(unsafe { _mm_loadl_epi64(block.as_ptr().cast()) });
+        let ls = _mm256_permutevar8x32_epi32(ls, _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7));
+        let scale = _mm256_sub_epi32(
+            _mm256_and_si256(ls, _mm256_set1_epi32(254)),
+            _mm256_set1_epi32(127),
+        );
+        let scale = _mm256_or_si256(
+            _mm256_and_si256(scale, _mm256_set1_epi32(0xffff)),
+            _mm256_slli_epi32::<16>(scale),
+        );
+        let one = _mm256_set1_epi32(1);
+        let shifted = _mm256_cmpeq_epi32(_mm256_and_si256(ls, one), one);
+        (
+            scale,
+            _mm256_and_si256(shifted, _mm256_set1_epi8(IQ4_KSS_SHIFT)),
+        )
+    }
+
+    // IQ4_KS pair `p` as `iq4_kss_pair` lays it out: sub-blocks 2p and 2p + 1's nibbles share one load
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn iq4_ks_pair(
+        block: &[u8; IQ4_KS_BYTES],
+        (scales, shifts): (__m256i, __m256i),
+        p: usize,
+        values: __m256i,
+    ) -> [__m256i; 3] {
+        let a = load(&block[QK_K / 32 + 32 * p..]);
+        let m4 = _mm256_set1_epi8(0x0f);
+        let shift = lane_broadcast(shifts, p);
+        let lo = _mm256_add_epi8(_mm256_shuffle_epi8(values, _mm256_and_si256(a, m4)), shift);
+        let hi = _mm256_add_epi8(
+            _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srli_epi16(a, 4), m4)),
+            shift,
+        );
+        [lo, hi, lane_broadcast(scales, p)]
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn iq4_ks_one(row: &[u8], ys: &[BlockQ8K]) -> f32 {
+        let (values, _) = iq4_kss_consts();
+        let mut acc = _mm256_setzero_ps();
+        let blocks = row[IQ4_KSS_ROW_SCALE..].as_chunks::<IQ4_KS_BYTES>().0;
+        for (block, y) in blocks.iter().zip(ys) {
+            prefetch_ahead(block, 2);
+            let scales = iq4_ks_scales(block);
+            let mut sumi = _mm256_setzero_si256();
+            for p in 0..QK_K / 64 {
+                let pair = iq4_ks_pair(block, scales, p, values);
+                sumi = _mm256_add_epi32(sumi, iq4_kss_dot(pair, iq4_kss_q8(y.qs(), p)));
+            }
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(y.d()), _mm256_cvtepi32_ps(sumi), acc);
+        }
+        row_scale(row) * hsum(acc)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn iq4_ks_x4(row: &[u8], ys: [&[BlockQ8K]; 4]) -> [f32; 4] {
+        let (values, _) = iq4_kss_consts();
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let blocks = row[IQ4_KSS_ROW_SCALE..].as_chunks::<IQ4_KS_BYTES>().0;
+        for (i, block) in blocks.iter().enumerate() {
+            let yb = [&ys[0][i], &ys[1][i], &ys[2][i], &ys[3][i]];
+            let scales = iq4_ks_scales(block);
+            let mut sumi = [_mm256_setzero_si256(); 4];
+            for p in 0..QK_K / 64 {
+                let pair = iq4_ks_pair(block, scales, p, values);
+                for (sumi, y) in sumi.iter_mut().zip(yb) {
+                    *sumi = _mm256_add_epi32(*sumi, iq4_kss_dot(pair, iq4_kss_q8(y.qs(), p)));
+                }
+            }
+            for ((acc, sumi), y) in acc.iter_mut().zip(sumi).zip(yb) {
+                *acc = _mm256_fmadd_ps(_mm256_set1_ps(y.d()), _mm256_cvtepi32_ps(sumi), *acc);
+            }
+        }
+        let d = row_scale(row);
+        acc.map(|a| d * hsum(a))
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn decode_iq4_ks(
+        rows: &[u8],
+        row_bytes: usize,
+        cols: usize,
+        w: &mut [i16],
+        d: &mut [f32],
+    ) {
+        let (values, _) = iq4_kss_consts();
+        for ((row, w), d) in rows
+            .chunks_exact(row_bytes)
+            .zip(w.chunks_exact_mut(cols))
+            .zip(d.chunks_exact_mut(cols / QK_K))
+        {
+            let scale = row_scale(row);
+            let blocks = row[IQ4_KSS_ROW_SCALE..].as_chunks::<IQ4_KS_BYTES>().0;
+            for ((block, w), d) in blocks.iter().zip(w.as_chunks_mut::<QK_K>().0).zip(d) {
+                *d = scale;
+                let scales = iq4_ks_scales(block);
+                for p in 0..QK_K / 64 {
+                    let [lo, hi, sub] = iq4_ks_pair(block, scales, p, values);
+                    let s0 = _mm256_permute2x128_si256::<0x00>(sub, sub);
+                    let s1 = _mm256_permute2x128_si256::<0x11>(sub, sub);
+                    let w = &mut w[64 * p..];
+                    store_scaled(w, _mm256_castsi256_si128(lo), s0);
+                    store_scaled(&mut w[16..], _mm256_castsi256_si128(hi), s0);
+                    store_scaled(&mut w[32..], _mm256_extracti128_si256::<1>(lo), s1);
+                    store_scaled(&mut w[48..], _mm256_extracti128_si256::<1>(hi), s1);
+                }
+            }
+        }
     }
 
     // sub-block `ib32` of an IQ2_XXS block: its 32 unsigned grid values, their signs as +1 / -1 bytes, and its scale
@@ -1842,13 +1974,14 @@ mod tests {
             (GgufType::Iq4Xs, IQ4_XS_BYTES),
             (GgufType::Iq3S, IQ3_S_BYTES),
             (GgufType::Iq4Kss, IQ4_KSS_BYTES),
+            (GgufType::Iq4Ks, IQ4_KS_BYTES),
             (GgufType::Iq2Xxs, IQ2_XXS_BYTES),
         ] {
             if !tile_supports(ty) {
                 continue;
             }
             let rows = [0, 1].map(|seed| match ty {
-                GgufType::Iq4Kss => row_scaled(block_bytes, seed),
+                GgufType::Iq4Kss | GgufType::Iq4Ks => row_scaled(block_bytes, seed),
                 _ => row(block_bytes, seed),
             });
             let (mut w, mut d) = (vec![0i16; 2 * BLOCKS * QK_K], vec![0f32; 2 * BLOCKS]);
@@ -1892,6 +2025,7 @@ mod bench {
             (GgufType::Iq3S, IQ3_S_BYTES),
             (GgufType::Iq4Xs, IQ4_XS_BYTES),
             (GgufType::Iq4Kss, IQ4_KSS_BYTES),
+            (GgufType::Iq4Ks, IQ4_KS_BYTES),
             (GgufType::Iq1S, GgufType::Iq1S.type_size()),
             (GgufType::Iq1M, GgufType::Iq1M.type_size()),
             (GgufType::Iq2Xs, GgufType::Iq2Xs.type_size()),

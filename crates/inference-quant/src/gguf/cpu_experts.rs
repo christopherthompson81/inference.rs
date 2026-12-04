@@ -810,7 +810,7 @@ mod tests {
                 .sum::<f32>()
                 .sqrt();
             // both activations are quantized to Q8_K on this path; squaring `up` doubles its share of that error
-            // the untiled path (IQ4_KS's, IQ4_KSS's without AVX2) reaches ~0.022 on these random scale codes
+            // the untiled path (without AVX2) reaches ~0.022 on IQ4_KS's random scale codes
             let tolerance = if gated { 0.025 } else { 0.03 };
             assert!(
                 err < tolerance * norm,
