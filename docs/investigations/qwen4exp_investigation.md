@@ -2760,3 +2760,24 @@ other weights, not a better int8. Implication: no KV format change lowers our KL
 ~0.015 (8K); q8 sits at 1.0x / 1.3x of that floor, q4 (Run 84) at about 1.5x / 1.9x. The floor itself grows with QSA
 selection at 8K, so what remains is the model's sensitivity to bf16-sized noise (selection flips, routing near-ties),
 which the boundary-margin idea targets.
+
+## Run 88 - 2026-12-05 08:30
+
+Question: does Strata's Balanced pack (built for 24 GB cards like R3) diverge from the published BF16 less than R3?
+One reference, one rule: llama.cpp's BF16 base (`llama-bf16-wikib-c512-ch40.kld`, 40 x 512 WikiText chunks, 10,200
+scored rows, the same token ids as our bases). Strata (`strata-q4-lite --jobs`, Balanced.strata + PLE-Q4, fp16 and
+int8 KV) returns its top-256 log-probs for exactly the base's rows (`cont_offset` 256, 255 rows); R3 and unsloth run
+`perplexity --kld-base ... --kld-base-out`, so every engine goes through `strata_vs_bf16.py`'s rule: KL over the BF16
+top-256 tokens, an unlisted token taking the engine's 256th log-prob.
+```
+                       GPU bytes   top-256 KL   median    p99     full-vocab KL   top-1
+Strata Balanced fp16   22.64 GB    0.05228      0.01613   0.619   -               91.16%
+Strata Balanced int8   22.64 GB    0.05253      0.01639   0.616   -               90.99%
+R3                     19.87 GB    0.05383      0.01771   0.623   0.05591         91.04%
+unsloth UD-IQ4_XS                  0.06122      0.02159   0.664   0.06369         90.18%
+```
+(The script's PPL column is not usable: a target outside an engine's top-256 takes the floor. llama.cpp base PPL
+7.5550; ours 7.5862, unsloth 7.5808 from the example.) The top-256 rule reads R3 4% under its full KL, so Balanced is
+about 0.054 full: 3% below R3, for 2.8 GB more GPU memory (and a Q4 PLE table on the host, where R3 keeps Q8_0).
+int8 against fp16 KV costs Strata nothing at 512 tokens. Implication: there is no hidden divergence advantage to
+track down; at equal bytes R3 would lead (Run 82: down_exps Q5_K, +1.5 GB, takes R3 13% lower).
