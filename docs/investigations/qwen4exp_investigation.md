@@ -2724,3 +2724,39 @@ context nor spikes once QSA selects. Not a matched pair (its Balanced weights ag
 decode), but each is one engine's KV against its own unquantized KV. Our q8 path loses more than theirs (int8 with one
 fp16 scale per 64 values), and QSA amplifies the difference. Next: find where our q8 KV loses precision on Qwen4
 (granularity, rotation, the decode attention's dequantization), then re-measure.
+
+## Run 87 - 2026-12-05 06:40
+
+Question: Run 86 has our q8 KV costing 2-4x Strata's int8 on the same passages. Is our quantization or attention
+kernel losing precision, and would a plain int8 do better? Ours is already int8 at q8 (one f16 absmax scale per 32
+values after a 32-wide Hadamard, against Strata's per 64 without), so the format cannot be coarser.
+
+Commands: `kv_teacher.py` (Run 84's harness; type suffixes now `%ctx`, `!ENV+ENV` per server, `EXTRA_ARGS`,
+`SCORED`/`PASSAGES`) with switches on local branch `exp/kv-dequant-attend`: `INFERENCE_KV_DEQUANT_ATTEND` dequantizes
+the q cache whole to bf16 and attends with the regular kernel; `INFERENCE_KV_PERTURB` multiplies a bf16 K cache by
+1 +- 2^-8 alternating along the head dim when attention reads it (about one bf16 ulp, unbiased).
+```
+1.5K, top-20 approx KL                 vs bf16   notes
+q8 (fattn-quant kernel)                0.00916   deterministic, reproduced
+q8 dequantized, regular kernel         0.00701
+  q7 / q6 / q5 the same way            0.00899 / 0.00925 / 0.00942   (flat: 4x error per bit does not show)
+q7 / q6 / q4 / fp8 vs q8 as reference  0.0114 / 0.0118 / 0.0138 / 0.0106
+bf16 vs bf16 at 2048 / 4096 context    0.00000
+q8 without the prefix cache            0.00000   (a one-chunk prefill attends to its fresh K/V, never the cache)
+bf16 K x (1 + 2^-8) (biased, a 0.4% logit temperature)        0.00947
+bf16 K x (1 +- 2^-8) alternating (one ulp, unbiased)          0.00855
+
+8K
+bf16 K one-ulp unbiased                0.01461   6 positions > 0.1 (31%)
+q8                                     0.01863   10 (46%)
+q8 dequantized, regular kernel         0.01969   14 (52%)
+```
+Finding: the harness measures the model's sensitivity floor, not the KV format. Nudging bf16 K by its own rounding
+step costs as much as q8 at 1.5K and 80% of it at 8K; any two cache configurations land about 0.01 apart whatever
+their precision. The quantized kernel's f16 output sums cost something at 1.5K (0.0092 -> 0.0070) and nothing
+measurable at 8K. The trace showed both bf16 and q8 prefill-with-prefix run `FattnPaged`, so the path is shared.
+Strata's 0.0058 at 8K is its engine's floor against an fp16 cache (3 more mantissa bits than our bf16 reference) on
+other weights, not a better int8. Implication: no KV format change lowers our KL vs bf16 much below ~0.009 (1.5K) /
+~0.015 (8K); q8 sits at 1.0x / 1.3x of that floor, q4 (Run 84) at about 1.5x / 1.9x. The floor itself grows with QSA
+selection at 8K, so what remains is the model's sensitivity to bf16-sized noise (selection flips, routing near-ties),
+which the boundary-margin idea targets.
