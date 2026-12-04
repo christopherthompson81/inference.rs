@@ -2262,3 +2262,40 @@ outputs exactly (same hashes at depth 3).
 Memory is the limit: Qwen4 keeps `FullCheckpoints` (64 MiB a lane a slot; 8 lanes at 7 drafts left room for 12K of
 context beside the weights). The transition log the 27B uses is ruled out by `speculative_transitions_supported`: its
 deferred kernel fuses a SiLU output gate, and Qwen4's GDN gate is a sigmoid. Next: a sigmoid gate in that kernel.
+
+## Run 67 - 2026-12-04 01:30
+
+Question: can Qwen4's speculative verify use the transition log (one physical lane) instead of `FullCheckpoints`
+(64 MiB a lane a slot), which held DFlash 2 at 3-7 drafts to ~12K of context?
+
+The transition log and the deferred decode kernel were gated on a SiLU GDN output gate; Qwen4's is a sigmoid. Both
+CUDA kernels (`gdn_speculative_recurrence_rmsnorm_gate_value_major_128_kernel`, the fused verify norm, and
+`gdn_deferred_recurrence_rmsnorm_gate_value_major_128_kernel`) now take a `sigmoid_gate` flag through
+`gdn_output_gate`, carried as `output_gate` on `GdnSpeculativeRmsNormGate` and `GdnDeferredRecurrence`; the three
+SiLU-only checks in `GdnLayer` are gone. The first load then failed `deferred state requires a GDN recurrent state
+layout`: PLE's conv history is an opaque auxiliary recurrent pool, and the transition and deferred reservations
+assumed every pool is GDN. They now take the GDN pools only (`as_gdn_pool`); PLE rolls back from the verify step's
+own stash as before (`transition_storage_skips_an_opaque_auxiliary_pool`).
+
+Kernel tests: the deferred decode test runs both gates; the fused speculative norm runs sigmoid on its BF16 state
+case. Against the serial prefix reference that one failed (max diff 0.087), which a probe traced past the gate:
+```
+                         position 0      position 1      position 2     (state F32, SiLU, max abs diff / max abs)
+fused vs unfused kernel  0.0004          0.0002          0.0002
+unfused vs reference     0               0.0094 / 0.114  0.0041 / 0.094
+```
+The two kernels agree; both sit ~4-8% (relative) off the test's prefix reference past the first row, which the
+existing 3e-3 / 3e-2 absolute tolerances absorb for SiLU's small outputs and sigmoid's ~0.5 gate exposes. The fused
+check now compares against the unfused kernel's rows (what the fusion must reproduce). Open: which side of that
+4-8% is right (the per-position states also compare at an absolute 2e-3); real decoding has diverged from plain
+greedy only at near ties so far.
+
+Qwen4 + DFlash 2, 3 drafts, default sizing: `speculative_storage=TransitionLog`, 88,224 tokens of KV (was ~12K
+before the context had to be capped), 23.7 GB; code 265-266 tok/s, prose 171-174. At `--pa-context-len 12288`, 22.0
+GB against 23.2 GB with full checkpoints. Plain decode now reserves deferred state (20 MB) and its outputs are
+bit-identical to before (same hashes), 138-141 tok/s.
+
+Also found, separate: plain greedy's first token on the code prompt is `#` with the prefix cache on and "```" with
+`--prefix-cache-n 0` (plain decode alone, so not speculation). Prompt tokens are identical to llama.cpp's (40, same
+pieces); llama.cpp gives `#` -0.167 / "```" -1.878, ours (cache on) -0.531 / -0.888 (KLD ~0.16, within Run 62's p99
+0.22). Two prompt paths of ours disagree by 0.36+ nats on the same tokens: open, to take bottom-up.

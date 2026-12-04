@@ -1081,6 +1081,13 @@ impl HybridLayerCache {
             Self::Recurrent(pool) => Some(pool),
         }
     }
+
+    /// A recurrent pool holding GDN state, the only kind transition logging and deferred decode keep storage for
+    /// (PLE's conv history, opaque here, rolls back from the verify step's own stash).
+    pub fn as_gdn_pool(&self) -> Option<&RecurrentStatePool> {
+        self.as_recurrent_pool()
+            .filter(|pool| pool.state_layout != RecurrentStateLayout::Opaque)
+    }
 }
 
 /// Layer type indicator for hybrid models
@@ -1760,10 +1767,10 @@ impl HybridCache {
         let recurrent_pools = self
             .caches
             .iter()
-            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .filter_map(HybridLayerCache::as_gdn_pool)
             .collect::<Vec<_>>();
         if recurrent_pools.is_empty() {
-            inference_tensor::bail!("hybrid cache has no recurrent state pool");
+            inference_tensor::bail!("hybrid cache has no GDN recurrent state pool");
         }
         let existing = recurrent_pools
             .iter()
@@ -1789,7 +1796,9 @@ impl HybridCache {
         })?;
         let mut storage = storage.into_iter();
         for cache in &mut self.caches {
-            if let HybridLayerCache::Recurrent(pool) = cache {
+            if let HybridLayerCache::Recurrent(pool) = cache
+                && pool.state_layout != RecurrentStateLayout::Opaque
+            {
                 pool.install_pending_transition_storage(
                     storage
                         .next()
@@ -1808,11 +1817,7 @@ impl HybridCache {
         spec: GdnDeferredStateSpec,
     ) -> Result<HashMap<DeviceLocation, usize>> {
         let mut bytes_by_device: HashMap<DeviceLocation, usize> = HashMap::new();
-        for pool in self
-            .caches
-            .iter()
-            .filter_map(HybridLayerCache::as_recurrent_pool)
-        {
+        for pool in self.caches.iter().filter_map(HybridLayerCache::as_gdn_pool) {
             let bytes =
                 GdnDeferredStatePool::slot_bytes(&pool.state_dims, pool.state_layout, spec)?;
             let entry = bytes_by_device.entry(pool.device().location()).or_default();
@@ -1839,10 +1844,10 @@ impl HybridCache {
         let recurrent_pools = self
             .caches
             .iter()
-            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .filter_map(HybridLayerCache::as_gdn_pool)
             .collect::<Vec<_>>();
         if recurrent_pools.is_empty() {
-            inference_tensor::bail!("hybrid cache has no recurrent state pool");
+            inference_tensor::bail!("hybrid cache has no GDN recurrent state pool");
         }
         let existing = recurrent_pools
             .iter()
@@ -1865,7 +1870,9 @@ impl HybridCache {
         })?;
         let mut storage = storage.into_iter();
         for cache in &mut self.caches {
-            if let HybridLayerCache::Recurrent(pool) = cache {
+            if let HybridLayerCache::Recurrent(pool) = cache
+                && pool.state_layout != RecurrentStateLayout::Opaque
+            {
                 pool.install_deferred_state_storage(
                     storage
                         .next()
@@ -1879,10 +1886,7 @@ impl HybridCache {
     }
 
     pub fn uses_gdn_deferred_state(&self) -> bool {
-        let mut recurrent_pools = self
-            .caches
-            .iter()
-            .filter_map(HybridLayerCache::as_recurrent_pool);
+        let mut recurrent_pools = self.caches.iter().filter_map(HybridLayerCache::as_gdn_pool);
         recurrent_pools
             .next()
             .is_some_and(|pool| pool.deferred_state().is_some())
@@ -1898,7 +1902,7 @@ impl HybridCache {
         let recurrent_pools = self
             .caches
             .iter()
-            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .filter_map(HybridLayerCache::as_gdn_pool)
             .collect::<Vec<_>>();
         if recurrent_pools.is_empty() {
             return Ok(false);
@@ -3524,6 +3528,42 @@ mod tests {
             let deferred = pool.deferred_state().unwrap();
             assert_eq!(deferred.pending_rows.to_vec1::<u32>()?[0], 0);
         }
+        Ok(())
+    }
+
+    // PLE's conv history beside GDN layers (Qwen4): transition and deferred storage go to the GDN pools only
+    #[test]
+    fn transition_storage_skips_an_opaque_auxiliary_pool() -> Result<()> {
+        let mut config = gdn_config(vec![HybridLayerType::Recurrent, HybridLayerType::Attention]);
+        config.auxiliary = vec![AuxiliaryRecurrent {
+            layer: 0,
+            config: RecurrentLayerConfig {
+                conv_dim: 2,
+                conv_width: 3,
+                state: RecurrentStateSpec::Opaque { dims: vec![2, 2] },
+                recurrent_dtype: None,
+            },
+        }];
+        let mut cache = HybridCache::new(config, DType::BF16, &[Device::Cpu, Device::Cpu])?;
+        let opaque = cache.caches.len() - 1;
+        let spec = GdnDeferredStateSpec {
+            num_k_heads: 1,
+            depth: crate::cuda::gdn::GDN_DEFERRED_STATE_DEPTH,
+        };
+        assert_eq!(
+            cache.gdn_deferred_state_slot_bytes_by_device(spec)?.len(),
+            1
+        );
+        assert!(cache.reserve_gdn_deferred_state(spec)?);
+        assert!(cache.uses_gdn_deferred_state());
+        let pool = |cache: &HybridCache, layer: usize| match &cache.caches[layer] {
+            HybridLayerCache::Recurrent(pool) => pool.deferred_state().is_some(),
+            _ => unreachable!(),
+        };
+        assert!(pool(&cache, 0));
+        assert!(!pool(&cache, opaque));
+        assert!(cache.disable_gdn_deferred_state()?);
+        assert!(!cache.uses_gdn_deferred_state());
         Ok(())
     }
 

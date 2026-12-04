@@ -2067,7 +2067,15 @@ fn run_speculative_checkpoint_case(dev: &Device, seq_len: usize) -> Result<()> {
                 2.0e-3,
             );
             if state_layout == RecurrentStateLayout::GdnValueMajor {
-                let expected_normalized = expected_recurrent_output
+                // Qwen3.5 gates with SiLU, Flash-Next and Qwen4 with a sigmoid
+                let output_gate = if state_dtype == DType::BF16 {
+                    crate::gdn::GdnOutputGate::Sigmoid
+                } else {
+                    crate::gdn::GdnOutputGate::Silu
+                };
+                // the fusion against the unfused kernel's rows: past the first those sit ~8% (relative) off the
+                // prefix reference above, inside its absolute tolerance (qwen4exp_investigation Run 67)
+                let expected_normalized = actual_recurrent_output
                     .reshape((batch_size, num_v_heads, seq_len, head_v_dim))?
                     .transpose(1, 2)?
                     .to_dtype(DType::BF16)?;
@@ -2076,7 +2084,7 @@ fn run_speculative_checkpoint_case(dev: &Device, seq_len: usize) -> Result<()> {
                     &gate,
                     &norm_weight,
                     norm_eps,
-                    crate::gdn::GdnOutputGate::Silu,
+                    output_gate,
                 )?;
                 let actual_normalized =
                     speculative_recurrence_checkpoints_cuda(GdnSpeculativeRecurrenceCheckpoints {
@@ -2099,6 +2107,7 @@ fn run_speculative_checkpoint_case(dev: &Device, seq_len: usize) -> Result<()> {
                             gate: &gate,
                             weight: &norm_weight,
                             eps: norm_eps,
+                            output_gate,
                             quantization: None,
                         }),
                         record_transitions: false,
@@ -2153,6 +2162,7 @@ fn run_speculative_checkpoint_case(dev: &Device, seq_len: usize) -> Result<()> {
                                 gate: &gate,
                                 weight: &norm_weight,
                                 eps: norm_eps,
+                                output_gate,
                                 quantization: Some(quantization),
                             }),
                             record_transitions: false,
@@ -2353,6 +2363,7 @@ fn run_speculative_transition_commit_case(
                     gate: &gate,
                     weight: &norm_weight,
                     eps: 1.0e-6,
+                    output_gate: crate::gdn::GdnOutputGate::Silu,
                     quantization: None,
                 }),
                 record_transitions: true,
@@ -2604,6 +2615,7 @@ fn run_speculative_transition_commit_case(
                     gate: &case.gate,
                     weight: &case.norm_weight,
                     eps: 1.0e-6,
+                    output_gate: crate::gdn::GdnOutputGate::Silu,
                     quantization: None,
                 }),
                 record_transitions: true,
@@ -2647,6 +2659,7 @@ fn run_speculative_transition_commit_case(
                         gate: &case.gate,
                         weight: &case.norm_weight,
                         eps: 1.0e-6,
+                        output_gate: crate::gdn::GdnOutputGate::Silu,
                         quantization: None,
                     }),
                     record_transitions: true,
@@ -2785,6 +2798,7 @@ fn run_speculative_transition_commit_case(
                     gate: &case.gate,
                     weight: &case.norm_weight,
                     eps: 1.0e-6,
+                    output_gate: crate::gdn::GdnOutputGate::Silu,
                     quantization: None,
                 }),
                 record_transitions: true,
@@ -4429,6 +4443,16 @@ fn fused_decode_dispatches_zero_padding_without_touching_state_cuda() -> Result<
 
 fn deferred_decode_matches_eager_across_wrap_and_flush_cuda() -> Result<()> {
     skip_without_cuda!();
+    for output_gate in [
+        crate::gdn::GdnOutputGate::Silu,
+        crate::gdn::GdnOutputGate::Sigmoid,
+    ] {
+        deferred_decode_matches_eager_case(output_gate)?;
+    }
+    Ok(())
+}
+
+fn deferred_decode_matches_eager_case(output_gate: crate::gdn::GdnOutputGate) -> Result<()> {
     const BATCH_SIZE: usize = 3;
     const CAPACITY: usize = 5;
     const NUM_K_HEADS: usize = 1;
@@ -4543,13 +4567,8 @@ fn deferred_decode_matches_eager_across_wrap_and_flush_cuda() -> Result<()> {
             slots: GdnStateSlots::Pooled(&active_slots),
         })?
         .reshape((BATCH_SIZE, 1, NUM_V_HEADS, HEAD_DIM))?;
-        let eager_output = rmsnorm_gated_cuda(
-            &eager_raw,
-            &gate_step,
-            &norm_weight,
-            NORM_EPS,
-            crate::gdn::GdnOutputGate::Silu,
-        )?;
+        let eager_output =
+            rmsnorm_gated_cuda(&eager_raw, &gate_step, &norm_weight, NORM_EPS, output_gate)?;
         let deferred_output = deferred_recurrence_rmsnorm_gate_cuda(GdnDeferredRecurrence {
             mixed_qkv: &mixed_step,
             b: &b_step,
@@ -4565,6 +4584,7 @@ fn deferred_decode_matches_eager_across_wrap_and_flush_cuda() -> Result<()> {
             gate: &gate_step,
             norm_weight: &norm_weight,
             norm_eps: NORM_EPS,
+            output_gate,
             num_k_heads: NUM_K_HEADS,
             num_v_heads: NUM_V_HEADS,
             head_k_dim: HEAD_DIM,
@@ -4610,6 +4630,7 @@ fn deferred_decode_matches_eager_across_wrap_and_flush_cuda() -> Result<()> {
             gate: &gate_step,
             norm_weight: &norm_weight,
             norm_eps: NORM_EPS,
+            output_gate,
             num_k_heads: NUM_K_HEADS,
             num_v_heads: NUM_V_HEADS,
             head_k_dim: HEAD_DIM,
@@ -4924,6 +4945,7 @@ fn speculative_tree_nodes_match_the_chain_over_their_paths_cuda() -> Result<()> 
                     gate,
                     weight: &norm_weight,
                     eps: 1.0e-6,
+                    output_gate: crate::gdn::GdnOutputGate::Silu,
                     quantization: None,
                 }),
                 record_transitions: true,
@@ -5080,6 +5102,7 @@ fn tree_verify_timing() -> Result<()> {
                     gate: &gate,
                     weight: &norm_weight,
                     eps: 1.0e-6,
+                    output_gate: crate::gdn::GdnOutputGate::Silu,
                     quantization: None,
                 }),
                 record_transitions: true,

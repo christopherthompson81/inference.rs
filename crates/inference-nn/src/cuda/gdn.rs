@@ -3337,6 +3337,7 @@ pub struct GdnSpeculativeRmsNormGate<'a> {
     pub gate: &'a Tensor,
     pub weight: &'a Tensor,
     pub eps: f64,
+    pub output_gate: crate::gdn::GdnOutputGate,
     #[cfg(feature = "cuda")]
     pub quantization: Option<GdnFp8OutputSpec>,
 }
@@ -3678,7 +3679,7 @@ pub fn speculative_recurrence_checkpoints_cuda(
         let dt_bias_ptr = cuda_ptr!(dt_bias, f32, "dt_bias") as *const f32;
         let (state_ptr, state_dtype) = cuda_recurrent_state_ptr(state_pool, "state_pool")?;
         let slots_ptr = cuda_ptr!(active_slots, u32, "active_slots") as *const u32;
-        let (gate_ptr, norm_weight, gate_strides, norm_eps) =
+        let (gate_ptr, norm_weight, gate_strides, norm_eps, sigmoid_gate) =
             if let Some((post_op, gate_strides, _)) = post_op {
                 let gate_ptr = cuda_ptr!(post_op.gate, T, "gate") as *const c_void;
                 let norm_weight = post_op.weight.contiguous()?;
@@ -3687,9 +3688,10 @@ pub fn speculative_recurrence_checkpoints_cuda(
                     Some(norm_weight),
                     gate_strides,
                     post_op.eps as f32,
+                    i32::from(post_op.output_gate == crate::gdn::GdnOutputGate::Sigmoid),
                 )
             } else {
-                (std::ptr::null(), None, [0; 4], 0.0)
+                (std::ptr::null(), None, [0; 4], 0.0, 0)
             };
         let norm_weight_ptr = if let Some(norm_weight) = norm_weight.as_ref() {
             cuda_ptr!(norm_weight, T, "norm_weight") as *const c_void
@@ -3835,6 +3837,7 @@ pub fn speculative_recurrence_checkpoints_cuda(
                 i32::from(tiled_v_heads),
                 i32::from(value_major),
                 norm_eps,
+                sigmoid_gate,
                 dtype_code,
                 state_dtype,
                 parents_ptr,
@@ -3952,6 +3955,7 @@ pub struct GdnDeferredRecurrence<'a> {
     pub gate: &'a Tensor,
     pub norm_weight: &'a Tensor,
     pub norm_eps: f64,
+    pub output_gate: crate::gdn::GdnOutputGate,
     pub num_k_heads: usize,
     pub num_v_heads: usize,
     pub head_k_dim: usize,
@@ -3984,6 +3988,7 @@ pub fn deferred_recurrence_rmsnorm_gate_cuda(
         gate,
         norm_weight,
         norm_eps,
+        output_gate,
         num_k_heads,
         num_v_heads,
         head_k_dim,
@@ -4275,6 +4280,7 @@ pub fn deferred_recurrence_rmsnorm_gate_cuda(
                                 num_v_heads as i32,
                                 i32::from(tiled_v_heads),
                                 norm_eps as f32,
+                                i32::from(output_gate == crate::gdn::GdnOutputGate::Sigmoid),
                                 stream.cu_stream() as i64,
                             );
                         }
