@@ -2217,3 +2217,48 @@ upload failures injected       (temporary hack: upload() returned an error witho
 Left as found: at default sizing the server sits at the engine's free floor, so prompts reclaim captured graphs and the
 next decode recaptures bucket 1 (plain: 5 captures of it over 4 requests against 1 capped, ~2% slower; MTP 2 prose
 150 against 159 capped). That is the default cache's fill-to-floor design, not MTP's.
+
+## Run 66 - 2026-12-04 00:40
+
+Question: does RadixArk's `Qwen4-35B-A3B-DFlash2` (5 causal GQA layers, sliding window 2048, block 8, taps
+[19, 23, 27, 31, 35], selector rank 256 / top-k 16, conv kernel 2) draft for Qwen4 on our DFlash 2, and with which
+feature at each tap?
+
+The drafter loads as is (causal sliding layers, conv and selector are all supported). Its `fc` is [2048, 10240]: one
+2048-wide row a tap. With the stream mean (incoai's Flash-Next capture), 7 drafts, `--pa-context-len 12288`:
+acceptance 17.5-23% (length 2.2-2.6), 137/101 tok/s against plain 143. RadixArk's README publishes length 4.9
+(HumanEval, greedy, thinking on) and 3.0 (MT-Bench), and names a private SGLang build that "must capture the Qwen4
+DFlash taps" (`radixark/sglang-day0-qwen4` at `e5465283`). Public SGLang at the converter's commit (c19e9c7d) does not
+capture them: the Qwen4 layers ignore `captured_last_layer_outputs`, and the model hands the drafter the final
+streams. So the feature was measured, a temporary switch per variant, same two prompts, 400 tokens:
+```
+tap at layer L                                    length (cumulative)   code / prose tok/s
+mean of L's streams (incoai)                      2.51                  132 / 102
+sum of L's streams                                2.46                  132 / 102
+stream 0                                          1.76-1.97             107 /  85
+mean, one layer earlier                           2.32                  123 /  95
+final mixer collapse of L's streams               2.75                  140 /  94
+layer L's own attention read of L's input         2.73                  140 / 100
+layer L+1's attention read of L's streams         4.10                  243 / 115
+```
+The next layer's attention read (its `hc_norm` and gated mix: the 2048-wide row that layer's attention consumes) is
+the feature. Kept as `HyperTap::NextLayerRead`, chosen when the drafter config carries SpecForge's
+`specforge_artifact.format: sglang` (incoai's has none and keeps the mean); `dflash_config.target_hidden`
+(`stream_mean` | `next_layer_read`) overrides. After the last layer the final mixer reads.
+
+Depths with the read tap (two prompts x2, 600 tokens, greedy, thinking off, `--pa-context-len 12288`):
+```
+              code (tok/s)    prose
+plain         143.1 / 143.1   143.2 (380 tokens)
+DFlash 2, 3   261.9 / 270.1   184.4 (321)
+DFlash 2, 5   270.9 / 287.6   150.5 (305)
+DFlash 2, 7   250.8 / 259.3   115.0 (294)
+auto depth 7  223.7 / 217.5   185.9 / 167.4
+MTP 2 (Run 65, default sizing)  181-189   149
+```
+DFlash 2 at 3 drafts: 1.86x plain on code, 1.29x on prose, ahead of MTP on both. The real tap reproduces the switch's
+outputs exactly (same hashes at depth 3).
+
+Memory is the limit: Qwen4 keeps `FullCheckpoints` (64 MiB a lane a slot; 8 lanes at 7 drafts left room for 12K of
+context beside the weights). The transition log the 27B uses is ruled out by `speculative_transitions_supported`: its
+deferred kernel fuses a SiLU output gate, and Qwen4's GDN gate is a sigmoid. Next: a sigmoid gate in that kernel.

@@ -2,6 +2,7 @@
 
 use crate::attention::FlashParams;
 use crate::paged_attention::PagedAttentionInputMetadata;
+use inference_drafters::dflash::HyperTap;
 use inference_nn::decision::JointLayout;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -1509,6 +1510,7 @@ pub struct Qwen3_5TextModel {
     ple_stash: Mutex<Option<PleStash>>,
     // Target layers whose outputs a DFlash drafter consumes; empty when none is attached
     dflash_tap_layers: Mutex<Vec<usize>>,
+    dflash_hyper_tap: Mutex<HyperTap>,
     pub(super) yarn_rope_config: Option<YarnRopeConfig>,
     // Draft tokens per speculative step; 0 while no proposer is attached
     pub(super) mtp_n_predict: std::sync::atomic::AtomicUsize,
@@ -2194,6 +2196,7 @@ impl Qwen3_5TextModel {
             deferred_tree_moves: Mutex::new(None),
             ple_stash: Mutex::new(None),
             dflash_tap_layers: Mutex::new(Vec::new()),
+            dflash_hyper_tap: Mutex::new(HyperTap::default()),
             rebuild,
             yarn_rope_config,
         })
@@ -3073,11 +3076,22 @@ impl Qwen3_5TextModel {
         ple.commit_kept_rows(&stash.history, &stash.indices, rows, pool)
     }
 
-    // a drafter's feature from a completed layer: the residual, or with hyper-connections the mean of its streams
-    // (what Flash-Next's DFlash 2 drafter was trained on)
-    fn dflash_tap(&self, xs: &Tensor) -> Result<Tensor> {
+    // a drafter's feature from completed layer `layer`: the residual, or with hyper-connections the mean of its
+    // streams or what the next layer's attention (the final mixer after the last) reads from them
+    fn dflash_tap(&self, layer: usize, xs: &Tensor) -> Result<Tensor> {
         if self.hyper_streams == 1 {
             return Ok(xs.clone());
+        }
+        if *self.dflash_hyper_tap.lock().expect("dflash taps poisoned") == HyperTap::NextLayerRead {
+            return match self.layers.get(layer + 1).map(|next| &next.norms) {
+                Some(LayerNorms::Hyper { attention, .. }) => attention.collapse(xs),
+                Some(LayerNorms::Rms { .. }) => {
+                    inference_tensor::bail!(
+                        "a hyper-connection layer reads its streams without a mixer"
+                    )
+                }
+                None => self.norm.forward(xs),
+            };
         }
         let (b, s, width) = xs.dims3()?;
         xs.to_dtype(DType::F32)?
@@ -3086,8 +3100,9 @@ impl Qwen3_5TextModel {
             .to_dtype(xs.dtype())
     }
 
-    pub(super) fn set_dflash_tap_layers(&self, layers: Vec<usize>) {
+    pub(super) fn set_dflash_tap_layers(&self, layers: Vec<usize>, tap: HyperTap) {
         *self.dflash_tap_layers.lock().expect("dflash taps poisoned") = layers;
+        *self.dflash_hyper_tap.lock().expect("dflash taps poisoned") = tap;
     }
 
     pub(super) fn supports_recurrent_speculative_checkpoints(&self) -> bool {
@@ -3735,7 +3750,10 @@ impl Qwen3_5TextModel {
                     }
                 }
                 if capture_taps && tap_layers.contains(&i) {
-                    taps_all.push(self.mapper.cast_nm_device(&self.dflash_tap(&xs)?, false)?);
+                    taps_all.push(
+                        self.mapper
+                            .cast_nm_device(&self.dflash_tap(i, &xs)?, false)?,
+                    );
                 }
             }
             if self.store_spec_hidden.load(Ordering::Relaxed) {

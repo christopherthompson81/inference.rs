@@ -47,6 +47,8 @@ const SPLIT_ERROR_RATIO: f32 = 1.25;
 const SPECULATIVE_LOGPROB_TOLERANCE: f32 = 0.06;
 const DFLASH_TAPS: [usize; 2] = [1, 3];
 const DFLASH_BLOCK: usize = 4;
+// incoai's Flash-Next capture and SGLang's Qwen4 one
+const DFLASH_HYPER_TAPS: [&str; 2] = ["stream_mean", "next_layer_read"];
 const DFLASH_N_PREDICT: usize = 2;
 const MTP_N_PREDICT: usize = 2;
 // every drafter layer windowed, which its decode graphs need
@@ -569,7 +571,9 @@ async fn flash_next_dflash_drafts_and_keeps_greedy_output() -> anyhow::Result<()
     }
     let snapshotter = decode_graphs::recorder();
     for budget in [DENSE_BUDGET, SPARSE_BUDGET] {
-        dflash_keeps_greedy_output(budget).await?;
+        for tap in DFLASH_HYPER_TAPS {
+            dflash_keeps_greedy_output(budget, tap).await?;
+        }
     }
     let counters = decode_graphs::Counters::take(&snapshotter);
     decode_graphs::assert_replayed(&counters);
@@ -577,7 +581,7 @@ async fn flash_next_dflash_drafts_and_keeps_greedy_output() -> anyhow::Result<()
     Ok(())
 }
 
-async fn dflash_keeps_greedy_output(budget: usize) -> anyhow::Result<()> {
+async fn dflash_keeps_greedy_output(budget: usize, hyper_tap: &str) -> anyhow::Result<()> {
     let checkpoint = tiny_flash_next(budget)?;
     let plain = paged_prefix_model(&checkpoint).await?;
     let (expected, _) = complete(&plain, &PROMPT, GENERATED).await?;
@@ -593,6 +597,7 @@ async fn dflash_keeps_greedy_output(budget: usize) -> anyhow::Result<()> {
             "block_size": DFLASH_BLOCK,
             "layer_types": ["sliding_attention"],
             "sliding_window": DFLASH_WINDOW,
+            "dflash_config": {"target_layer_ids": DFLASH_TAPS, "target_hidden": hyper_tap},
         }),
         None,
     )?;

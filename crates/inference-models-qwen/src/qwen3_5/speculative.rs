@@ -24,7 +24,7 @@ use crate::{
         paged_rows::make_paged_rows_metadata, proposer::sample_draft_rows,
     },
 };
-use inference_drafters::dflash::DFlashLoadTarget;
+use inference_drafters::dflash::{DFlashLoadTarget, HyperTap};
 use inference_drafters::host::{DrafterAttach, DrafterTarget, ExternalDrafter};
 
 use super::{
@@ -355,7 +355,7 @@ impl Qwen3_5TextModel {
             },
         )?;
         let n_predict = drafter.n_predict();
-        self.set_dflash_tap_layers(drafter.target_layer_ids.clone());
+        self.set_dflash_tap_layers(drafter.target_layer_ids.clone(), drafter.hyper_tap);
         self.mtp_n_predict.store(n_predict, Ordering::Relaxed);
         self.mtp_auto_depth
             .store(config.auto_depth, Ordering::Relaxed);
@@ -403,7 +403,7 @@ impl Qwen3_5TextModel {
         let n_predict = drafter.head.n_predict();
         let mut taps = drafter.taps().to_vec();
         taps.sort_unstable();
-        self.set_dflash_tap_layers(taps);
+        self.set_dflash_tap_layers(taps, HyperTap::StreamMean);
         self.mtp_n_predict.store(n_predict, Ordering::Relaxed);
         self.mtp_auto_depth.store(false, Ordering::Relaxed);
         self.mtp_primary_depth.store(n_predict, Ordering::Relaxed);
@@ -780,7 +780,7 @@ impl SpeculativeTargetMixin for Qwen3_5TextModel {
             self.mtp_n_predict.store(0, Ordering::Relaxed);
             self.mtp_auto_depth.store(false, Ordering::Relaxed);
             self.set_store_spec_hidden(false);
-            self.set_dflash_tap_layers(Vec::new());
+            self.set_dflash_tap_layers(Vec::new(), HyperTap::StreamMean);
             *self.dflash.lock().expect("dflash poisoned") = None;
             *self.eagle3.lock().expect("eagle3 poisoned") = None;
             return Ok(None);
