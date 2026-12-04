@@ -2,17 +2,12 @@
 // each 32-value block's search (make_qx_quants, or ik_llama.cpp's make_qkx3_quants for the types with a min) over
 // weights from the row's sigma2; without one, ggml's reference rounding (`from_float`). Kernels: a thread per row
 // (sigma2), a thread per block (search or rounding, then the packing).
-#include "qx_quants.cuh"
+#include "qkx_quants.cuh"
 
 #define Q4_0_BYTES (2 + BLOCK / 2)
 #define Q5_0_BYTES (2 + 4 + BLOCK / 2)
 #define Q4_1_BYTES (2 + 2 + BLOCK / 2)
 #define Q5_1_BYTES (2 + 2 + 4 + BLOCK / 2)
-#define QKX_FLAT_RANGE 1e-10f
-// QKX3_SEARCH: scales from rmin in steps of rdelta past the min-max one, scored by squared error
-#define QKX3_RMIN -0.9f
-#define QKX3_RDELTA 0.05f
-#define QKX3_NSTEP 36
 
 // the row's sum of squares in order, unfused, over its length (`for_each_weighted_block32`)
 static __global__ void row_sigma2(const float* x, int64_t rows, int cols, float* sigma2) {
@@ -87,141 +82,6 @@ static __global__ void legacy_block(const float* x, const float* imatrix, int64_
         for (int k = 0; k < 4; ++k) o[2 + k] = (uint8_t)(qh >> (8 * k));
 }
 
-
-// ik_llama.cpp's f64 `a * b - c * d`, the first product fused
-static __device__ __forceinline__ double msub64(double a, double b, double c, double d) {
-    return __fma_rn(a, b, -__dmul_rn(c, d));
-}
-
-// the weighted fit gain, 2 s sum_xl + 2 m sum_x - 2 s m sum_l - s^2 sum_l2 - m^2 sum_w
-static __device__ __forceinline__ double qkx_gain(double s, double m, double sum_l, double sum_l2, double sum_xl,
-                                                  double sum_x, double sum_w) {
-    double g = __fma_rn(__dmul_rn(2.0, m), sum_x, __dmul_rn(__dmul_rn(2.0, s), sum_xl));
-    g = __fma_rn(__dmul_rn(__dmul_rn(-2.0, s), m), sum_l, g);
-    g = __fma_rn(__dmul_rn(-s, s), sum_l2, g);
-    return __fma_rn(__dmul_rn(-m, m), sum_w, g);
-}
-
-// ik_llama.cpp's make_qkx3_quants(NMAX, x, w): a min and scale over levels 0..NMAX, searched over QKX3's scales, then
-// single levels moved while the fit gains; returns the scale, the min into `min_out` (as the CPU's negated second)
-template <int NMAX>
-static __device__ float qkx3(const float* x, const float* w, uint8_t* l, float* min_out) {
-    uint8_t laux[BLOCK];
-    float min = x[0], max = x[0];
-    double sum_w = (double)w[0];
-    double sum_x = __dmul_rn(sum_w, (double)x[0]);
-    double sum_x2 = __dmul_rn(__dmul_rn(sum_w, (double)x[0]), (double)x[0]);
-    for (int i = 1; i < BLOCK; ++i) {
-        min = fminf(min, x[i]);
-        max = fmaxf(max, x[i]);
-        const double wi = (double)w[i];
-        const double wx = __dmul_rn(wi, (double)x[i]);
-        sum_w = __dadd_rn(sum_w, wi);
-        sum_x = __dadd_rn(sum_x, wx);
-        sum_x2 = __fma_rn(wx, (double)x[i], sum_x2);
-    }
-    if (min > 0.0f) min = 0.0f;
-    if (__fsub_rn(max, min) < QKX_FLAT_RANGE) {
-        for (int i = 0; i < BLOCK; ++i) l[i] = 0;
-        *min_out = min;
-        return 0.0f;
-    }
-    float iscale = __fdiv_rn((float)NMAX, __fsub_rn(max, min));
-    float scale = __fdiv_rn(1.0f, iscale);
-    double best_mad = 0.0;
-    for (int i = 0; i < BLOCK; ++i) {
-        int li = nearest_int_fma(iscale, __fsub_rn(x[i], min));
-        li = li < 0 ? 0 : (li > NMAX ? NMAX : li);
-        l[i] = (uint8_t)li;
-        const double diff = __dsub_rn(__fma_rn((double)scale, (double)li, (double)min), (double)x[i]);
-        best_mad = __fma_rn((double)w[i], __dmul_rn(diff, diff), best_mad);
-    }
-    for (int is = 0; is <= QKX3_NSTEP; ++is) {
-        iscale = __fdiv_rn(__fadd_rn(__fmaf_rn(QKX3_RDELTA, (float)is, QKX3_RMIN), (float)NMAX), __fsub_rn(max, min));
-        double sum_l = 0.0, sum_l2 = 0.0, sum_xl = 0.0;
-        for (int i = 0; i < BLOCK; ++i) {
-            int li = nearest_int_fma(iscale, __fsub_rn(x[i], min));
-            li = li < 0 ? 0 : (li > NMAX ? NMAX : li);
-            laux[i] = (uint8_t)li;
-            const double wl = __dmul_rn((double)w[i], (double)li);
-            sum_l = __dadd_rn(sum_l, wl);
-            sum_l2 = __fma_rn(wl, (double)li, sum_l2);
-            sum_xl = __fma_rn(wl, (double)x[i], sum_xl);
-        }
-        const double d = msub64(sum_w, sum_l2, sum_l, sum_l);
-        if (d > 0.0) {
-            double this_scale = __ddiv_rn(-msub64(sum_x, sum_l, sum_w, sum_xl), d);
-            double this_min = __ddiv_rn(msub64(sum_l2, sum_x, sum_l, sum_xl), d);
-            if (this_min > 0.0) {
-                this_min = 0.0;
-                this_scale = __ddiv_rn(sum_xl, sum_l2);
-            }
-            double m = __fma_rn(__dmul_rn(-2.0, this_scale), sum_xl, sum_x2);
-            m = __fma_rn(__dmul_rn(-2.0, this_min), sum_x, m);
-            m = __fma_rn(__dmul_rn(__dmul_rn(2.0, this_scale), this_min), sum_l, m);
-            m = __fma_rn(__dmul_rn(this_scale, this_scale), sum_l2, m);
-            m = __fma_rn(__dmul_rn(this_min, this_min), sum_w, m);
-            if (m < best_mad) {
-                for (int i = 0; i < BLOCK; ++i) l[i] = laux[i];
-                best_mad = m;
-                scale = (float)this_scale;
-                min = (float)this_min;
-            }
-        }
-    }
-    double sum_l = 0.0, sum_l2 = 0.0, sum_xl = 0.0;
-    for (int i = 0; i < BLOCK; ++i) {
-        const double li = (double)l[i];
-        const double wl = __dmul_rn((double)w[i], li);
-        sum_l = __dadd_rn(sum_l, wl);
-        sum_l2 = __fma_rn(wl, li, sum_l2);
-        sum_xl = __fma_rn(wl, (double)x[i], sum_xl);
-    }
-    double best = qkx_gain((double)scale, (double)min, sum_l, sum_l2, sum_xl, sum_x, sum_w);
-    int last_j = -1, last_dir = 0;
-    for (int step = 0; step < NMAX * BLOCK; ++step) {
-        float gmax = 0.0f;
-        int best_j = -1, dir = 0;
-        for (int j = 0; j < BLOCK; ++j) {
-            const float g = __fsub_rn(__fmaf_rn(-scale, (float)l[j], x[j]), min);
-            if (g > 0.0f && (int)l[j] < NMAX && g > gmax) {
-                gmax = g;
-                best_j = j;
-                dir = 1;
-            } else if (g < 0.0f && l[j] > 0 && -g > gmax) {
-                gmax = -g;
-                best_j = j;
-                dir = -1;
-            }
-        }
-        if (best_j < 0) break;
-        if (last_j == best_j && dir == -last_dir) break;
-        const double wj = (double)w[best_j];
-        const double dirf = (double)dir;
-        sum_l = __fma_rn(wj, dirf, sum_l);
-        sum_l2 = __fma_rn(wj, (double)(2 * (int)l[best_j] * dir + 1), sum_l2);
-        sum_xl = __fma_rn(__dmul_rn(wj, (double)x[best_j]), dirf, sum_xl);
-        const double d = msub64(sum_w, sum_l2, sum_l, sum_l);
-        if (d <= 0.0) break;
-        double this_scale = __ddiv_rn(-msub64(sum_x, sum_l, sum_w, sum_xl), d);
-        double this_min = __ddiv_rn(msub64(sum_l2, sum_x, sum_l, sum_xl), d);
-        if (this_min > 0.0) {
-            this_min = 0.0;
-            this_scale = __ddiv_rn(sum_xl, sum_l2);
-        }
-        if (this_scale < 0.0) break;
-        const double score = qkx_gain(this_scale, this_min, sum_l, sum_l2, sum_xl, sum_x, sum_w);
-        if (score <= best) break;
-        best = score;
-        scale = (float)this_scale;
-        min = (float)this_min;
-        l[best_j] = (uint8_t)((int)l[best_j] + dir);
-        last_j = best_j;
-        last_dir = dir;
-    }
-    *min_out = min;
-    return scale;
-}
 
 // `NMAX` 15 (Q4_1) or 31 (Q5_1): the block's levels, f16 scale and f16 min
 template <int NMAX>
