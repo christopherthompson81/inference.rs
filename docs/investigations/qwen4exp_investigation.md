@@ -2050,3 +2050,81 @@ Both trail the tuned fixed depths (-1% to -5.5%). Its debug log on Flash-Next: d
 (43.1 / 42.5 tok/s per sequence), so the CPU misses' step-time noise flips it between them, and probes of 3 and 4
 (26-33) each cost a slow step. On the 27B it holds near 7 and probes 3 and 5. Where the fixed default is already
 the best depth, adaptation only adds probes; the tuner is for a target or workload whose best depth is not known.
+
+## Run 61 - 2026-12-03 15:00 (Qwen4-35B-A3B: what differs from Flash-Next)
+
+Question: Qwen4-35B-A3B (`Qwen4MoeForConditionalGeneration`, `qwen4_moe`) is out; how much of it is new? Read: its
+config, `model.safetensors.index.json`, transformers main (`models/qwen4_moe`, c7dbc44), llama.cpp 59b716523 (Qwen4
+landed as 74e7f4465).
+
+- Architecture: the config has Flash-Next's keys exactly, at smaller sizes (hidden 2048, 40 layers, 256 experts
+  top-8 of 512 wide, hc_lowrank 256, 32 GDN value heads, 16 attention heads). Tensor names are identical once layer
+  numbers are folded. transformers' `Qwen4Moe*` classes subclass `Qwen4Exp*` with no forward change; its qwen4_exp
+  commits since our 5.19 port are refactors, packed-sequence fixes and an MTP model, none of which change one
+  sequence's forward. llama.cpp converts Qwen4 to the `qwen4exp` arch (only a dense-FFN fallback for expert-less
+  layers was added, for a dense Qwen4 that has no checkpoint).
+- Tokenizer: the same vocabulary, merges and split regex as Qwen3.5, but tiktoken-encoded: `ignore_merges: true` and
+  no NFC normalizer. llama.cpp writes it as pre-type `qwen4`. `<think>`, `</think>`, `<tool_call>` and the tool
+  response tags are now special tokens (our streaming decode keeps special tokens, so the parsers still see them).
+  The HF repo ships its tokenizer.json and Jinja template only under `tokenizer-compat/`, beside a root
+  `tiktoken.model` (the file name our Kimi native-tokenizer path claims).
+- Template: compact `<think>reasoning</think>content`, no separators; thinking off renders `<think></think>`;
+  `reasoning_effort` in xhigh/high/low/off (others raise); a `tool` role; `{% generation %}` blocks (we strip them).
+
+Change (branch feat/qwen4): `Qwen4MoeForCausalLM` / `Qwen4MoeForConditionalGeneration` are aliases of the qwen4exp
+rows (CLI alias `qwen4moe`); GGUF pre-type `qwen4` (Qwen3.5's regex, ignore_merges, no NFC); HF loads take the
+tokenizer, its config and the template from `tokenizer-compat/` when the root has no tokenizer.json. Test:
+`qwen4exp_text_tiny::qwen4_release_layout_scores_as_flash_next` (the same tiny weights in Qwen4's layout, decoy
+root tiktoken.model: identical scores). Next: unsloth UD-IQ4_XS against llama.cpp's perplexity, then MTP, the DFlash 2
+drafter (RadixArk, causal sliding 2048, taps 19-35) and vision.
+
+## Run 62 - 2026-12-03 22:20
+
+Question: does our engine run the released Qwen4-35B-A3B GGUF (unsloth UD-IQ4_XS, 2 shards, 32.0 GB) and agree with
+llama.cpp on it?
+
+First load failed in config synthesis: `Qwen3.5 layer_types must list 40 layers with at least one full_attention
+entry`. Qwen4's converter writes `attention.compress_ratios` with 41 entries (the MTP block's ratio after the 40 main
+layers; Flash-Next's GGUF listed 40), so layer_types came out one long. The synthesis now keeps the first
+`num_hidden_layers` ratios (`qwen4exp_layer_types_skip_the_mtp_blocks_ratio`). The rest of the metadata is Flash-Next's
+keys with new values (ple.layers [1], i.e. layer 2; compress ratio 4 on every 4th layer; indexer 4 heads x 128, top-k
+2048).
+
+KLD against llama.cpp (59b716523) on the same GGUF, 23K words of our docs markdown:
+```
+llama-perplexity -m <shard 1> -f <docs text> -c 512 --chunks 20 -ngl 99 --n-cpu-moe 30 --kl-divergence-base <base>
+  PPL 5.1463 +/- 0.17890
+perplexity --gguf <2 shards> --file <same> --moe-expert-cache 128 --pa-cache-type auto --kld-base <base>  (1.4 s a chunk)
+  5100 positions over 20 chunks of 512
+  PPL            5.1661 (base 5.1450, from the stored log-probs)
+  KLD mean       0.02320
+  KLD median     0.00715
+  KLD p99        0.22035
+  same top-1     93.90%
+```
+Ours is +0.021 PPL (+0.41%) over the base. KLD 0.0232 is below Flash-Next's 0.0347 against the same kind of base
+(Run 25) and inside basalt's two-implementation range; part of it is the hc reads (Run 27: F32 in ours, q8_1 in
+llama.cpp). No sign of a numerics fault. Next: a chat generation check (template, special-token thinking tags), then
+the MTP head (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`), the RadixArk DFlash 2 drafter and vision; our own recipe once the
+BF16 GGUF lands.
+
+## Run 63 - 2026-12-03 22:40
+
+Question: does chat work through Qwen4's template (GGUF-embedded, same as `tokenizer-compat/chat_template.jinja`)?
+
+`inference serve --format gguf` on the UD-IQ4_XS shards, max-seq-len 16384, greedy. `reasoning_effort: low` answered
+(`17*23 = 391.` as reasoning, `391` as content). Any request without an explicit effort failed:
+```
+invalid operation: Unexpected reasoning effort . Supported efforts are xhigh, high, low and off. (in chat_template:100)
+```
+The template opens with `{%- set reasoning_effort = reasoning_effort | default(none) -%}` and then checks `is not
+none`. minijinja 2.14's `default` takes its fallback as `Option<Value>`, so an explicit `none` arrives as `None` and the
+filter returns `""` (Jinja2 returns None). Our environment now registers its own `default`/`d` that keeps any given
+fallback (`default_keeps_an_explicit_none_fallback`). After the fix, same prompt (three primes above 50):
+```
+no control            thinks (effort high), 313 tokens, 137 tok/s, content correct
+enable_thinking=false  no reasoning, 32 tokens, 106 tok/s, content correct
+reasoning_effort=high same as no control
+```
+The thinking tags (now special tokens) split into reasoning_content/content as before. The server held 23.7 GB at
+16K context with all experts resident; the MTP head and DFlash 2 drafter will need the context or the KV type traded.

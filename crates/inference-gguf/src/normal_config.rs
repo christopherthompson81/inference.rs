@@ -3215,7 +3215,12 @@ fn build_qwen4exp(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         );
     }
     if let Some(heads) = metadata.optional_usize("attention.indexer.head_count")? {
-        let ratios = metadata.required_usize_values("attention.compress_ratios")?;
+        let layers = config["num_hidden_layers"]
+            .as_u64()
+            .expect("the Qwen3.5 MoE builder sets num_hidden_layers") as usize;
+        let mut ratios = metadata.required_usize_values("attention.compress_ratios")?;
+        // Qwen4's converter also lists the MTP blocks after the main stack
+        ratios.truncate(layers);
         let ratio = ratios
             .iter()
             .copied()
@@ -4691,6 +4696,45 @@ mod tests {
         insert_u32(&mut metadata, architecture, "ssm.time_step_rank", 8);
         let error = synthesize_normal_config_value(&loader, &metadata, &tensors).unwrap_err();
         assert!(error.to_string().contains("incompatible GDN head counts"));
+    }
+
+    #[test]
+    fn qwen4exp_layer_types_skip_the_mtp_blocks_ratio() {
+        let loader = NormalLoaderType::Qwen4Exp;
+        let architecture = CanonicalGgufArchitecture::Qwen4Exp;
+        let (mut metadata, tensors) = fixture(&loader, architecture);
+        insert_u32(&mut metadata, architecture, "block_count", 5);
+        insert_u32(&mut metadata, architecture, "nextn_predict_layers", 1);
+        insert_u32(
+            &mut metadata,
+            architecture,
+            "attention.indexer.head_count",
+            4,
+        );
+        insert_u32(
+            &mut metadata,
+            architecture,
+            "attention.indexer.key_length",
+            128,
+        );
+        insert_u32(&mut metadata, architecture, "attention.indexer.top_k", 2048);
+        insert_u32_array(
+            &mut metadata,
+            architecture,
+            "attention.compress_ratios",
+            &[0, 0, 0, 4, 4],
+        );
+        let config = synthesize_normal_config_value(&loader, &metadata, &tensors).unwrap();
+        assert_eq!(
+            config["layer_types"],
+            json!([
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention"
+            ])
+        );
+        assert_eq!(config["mtp_num_hidden_layers"], json!(1));
     }
 
     #[test]
