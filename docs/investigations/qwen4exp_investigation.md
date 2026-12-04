@@ -2557,3 +2557,36 @@ DFlash 2, 3 drafts        88K ctx, 265 / 172         66K, 234-249 / 176      95K
 ```
 R3's plain decode ran at 54 C / 1980 MHz after the build; within the bench's drift of unsloth's. DFlash at 95K:
 the planner's floor now matches unsloth's, and the verify rows fit beside it.
+
+## Run 81 - 2026-12-04 18:40
+
+Question: does `refine` (in-context moves, Run 75's streaming) improve R3 at its size? `quant_sweep.py refine` from R3's
+types (the table held at IQ4_NL inside the budget, 31,410,908,896 B), GPTQ from hessians-4x (the fused GDN ones set
+aside, as R3), the imatrix now passed through for the tensors no Hessian covers (`--imatrix`, new), both bases (wiki and
+held-out rust, 80 chunks paired). Two stops on the way: the streamed run's stderr hides failures (a single candidate
+scores; all of them failed on "overlay `hc=q6_k.gguf` replaces `output_hc_down.weight`, which a candidate cannot": a
+candidate replaces layers, the embedding or the head, not the final mixer), so the hc group is the per-layer mixes only.
+```
+round 1: 31,410,908,896 B, KLD 0.04286 (streamed scorer, both bases)
+exps_gate_up=iq4_kss    -671,088,640   +0.00548 +/- 0.00097
+exps_down=iq4_kss       -335,544,320   +0.00191 +/- 0.00088
+shexp=q5_k               -16,711,680   +0.00034 +/- 0.00076
+shexp=q8_0               +30,474,240   -0.00091 +/- 0.00077
+attn_qkv_gate=q5_k      -100,270,080   +0.00056 +/- 0.00084
+attn_qkv_gate=q8_0      +182,845,440   -0.00113 +/- 0.00084
+ssm_out=q6_k             -60,948,480   -0.00094 +/- 0.00094
+attention=q6_k           -66,027,520   -0.00019 +/- 0.00092
+hc=q6_k                  -81,899,520   +0.00087 +/- 0.00085
+token_embd=q5_k          -67,543,040   -0.00031 +/- 0.00086
+token_embd=q8_0         +123,166,720   +0.00034 +/- 0.00076
+output=q5_k              -67,543,040   +0.00015 +/- 0.00046
+output=q8_0             +123,166,720   -0.00067 +/- 0.00045
+shexp=q8_0+ssm_out=q6_k  -30,474,240   -0.00113 +/- 0.00076   (pair)
+```
+Nothing beats twice its noise: R3 is a local optimum at this size to what 80 chunks resolve (~0.0008-0.001 a move,
+route flips as on Qwen3.6). The streamed scorer reads R3 at 0.0602 on wiki against the resident path's 0.0572 (the
+bases were written resident); the paired deltas share that offset. Experts at IQ4_KSS cost clearly (+0.0055 for gate/
+up). R3 rebuilt as the deliverable.
+
+Also on the branch: GPU Q4_0/Q5_0/Q4_1/Q5_1 quantizers (byte-exact; make_qx_quants shared with Q6_K) and AVX2 IQ4_KS
+expert dots and tiles (8.42 GB/s a thread one row, 6.55 four rows; IQ4_KSS 5.87 / 6.63).
