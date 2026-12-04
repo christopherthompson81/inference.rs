@@ -2299,3 +2299,261 @@ Also found, separate: plain greedy's first token on the code prompt is `#` with 
 `--prefix-cache-n 0` (plain decode alone, so not speculation). Prompt tokens are identical to llama.cpp's (40, same
 pieces); llama.cpp gives `#` -0.167 / "```" -1.878, ours (cache on) -0.531 / -0.888 (KLD ~0.16, within Run 62's p99
 0.22). Two prompt paths of ours disagree by 0.36+ nats on the same tokens: open, to take bottom-up.
+
+## Run 68 - 2026-12-04 01:45
+
+Question: does Qwen4 read images from unsloth's `mmproj-BF16.gguf`?
+
+Without `--tok-model-id` the load stops: "multimodal GGUF requires its original `config.json`, but the GGUF files do
+not identify one unambiguous Hugging Face base model". unsloth's model and projector GGUFs carry only `general.name`
+(`Qwen4-35B-A3B`) and `general.repo_url` (`https://huggingface.co/unsloth`), no `general.base_model.*`, so there is
+nothing safe to infer from; as for Flash-Next (Run 16), the config directory is passed:
+```
+serve --format gguf -m <UD-IQ4_XS dir> -f "<shard 1>;<shard 2>" --mmproj mmproj-BF16.gguf
+      --tok-model-id <Qwen4-35B-A3B config dir> --pa-context-len 16384
+```
+A synthetic 640x360 image (two lines of printed text, a red circle, a green triangle, a blue rectangle), "Read all
+text in this image exactly, then list each shape with its colour", greedy, thinking off: `ORDER 7731` / `TOTAL: 42.17`
+and the three shapes with their colours, all correct. 261 prompt tokens, 831 tok/s prefill, 149 tok/s decode. No code
+change.
+
+## Run 69 - 2026-12-04 02:20
+
+Question: a KLD base for our own Qwen4 recipe, from ggml-org's `Qwen4-35B-A3B-BF16.gguf` (111 GB; 40 blocks, no MTP
+block; tensor names as unsloth's: `attn_qkv_gate`, `ssm_beta_alpha`, `per_layer_token_embd`).
+
+The BF16 itself does not fit this machine: `perplexity --kld-base-write` mapped layers 0-11 to the GPU and 12-39 to
+the CPU, whose BF16 copies (and the 38 GiB n-gram table) took 107 GB of anonymous memory before a 104 GB cgroup cap
+killed it (`Memory cgroup out of memory: Killed process ... (perplexity) anon-rss:107370796kB`; nothing else was
+touched). The base is instead BF16 with the experts at Q8_0 (`quantize gguf --tensor-type
+'ffn_(gate|up|down)_exps\.weight=q8_0'`, 75.33 GiB, 120 of 882 tensors quantized): all 40 layers then sit on the GPU
+with the experts pageable in the file mapping. Q8_0 experts sit ~0.001 KLD from BF16 (Qwen3.6 35B), small against
+the 0.01-0.02 the recipes measure.
+```
+perplexity --gguf Qwen4-35B-A3B-base-q8exps.gguf --file wiki_b.raw --kld-base-write q8exps-wikib-c512-ch40.kld
+           --kld-ctx 512 --kld-chunks 40 --moe-expert-cache 64          40 chunks, 5.07 GB, ~2 min
+```
+Sweep groups (`groups.json`, base = unsloth-like: experts IQ4_XS, n-gram table IQ4_NL, PLE/indexer projections BF16,
+rest Q8_0): expert gate/up and down (IQ4_KS, IQ4_KSS, IQ3_KS, Q4_K for down), the n-gram table (Q8_0, Q5_1, Q5_0,
+Q4_0: its 128-wide rows rule out the 256-block K-quants; it stays mapped on the host and gathers through the generic
+row dequantizer), shared experts, `attn_qkv_gate`, `ssm_out`, the QSA attention projections, the hyper-connection
+mixes, token_embd, output. Imatrix: ggml-org's `imatrix-Qwen4-35B-A3B.gguf`.
+
+## Run 70 - 2026-12-04 03:30
+
+Question: what does the sweep (Run 69's groups) say, and is the base sound?
+
+Every point read KLD 0.063-0.11 against the Q8_0-expert base; the base recipe (unsloth-like) 0.06532. unsloth's
+UD-IQ4_XS against the same base: 0.06521 (PPL 7.5948 vs base 7.5428, top-1 90.21%). Against a true BF16 base from
+llama.cpp (59b716523; `llama-perplexity` on the BF16 GGUF, mmap'd, `--n-cpu-moe 40`, same 40 chunks of 512, PPL
+7.5588), llama.cpp scores the same GGUF at KLD 0.05998 (median 0.0213, p99 0.708, top-1 90.78%). So the base is
+sound (ours reads ~0.005 higher: the Q8_0 experts' floor plus the engine offset) and Qwen4 at ~4.5 bpw really sits
+near 0.06, three to four times Qwen3.6 35B's 0.014-0.02.
+```
+point                    bytes (all, incl. host n-gram table)   KLD
+base                     31,744,732,896                          0.06532
+exps_gate_up iq4_ks      31,786,675,936                          0.06459    iq4_kss 0.07297   iq3_ks 0.11104
+exps_down    iq4_ks      31,828,618,976                          0.06303    iq4_kss 0.07011   iq3_ks 0.09664   q4_k 0.06555
+ngram        q8_0        41,984,962,272                          0.06166    q5_1 0.06374      q5_0 0.06319     q4_0 0.06491
+shexp        q6_k        31,714,258,656                          0.06422    q5_k 0.06667      q4_k 0.06910     iq4_xs 0.07046
+attn_qkv_gate q6_k       31,561,887,456                          0.06559    q5_k 0.06672      q4_k 0.07301     iq4_xs 0.07343
+ssm_out      q6_k        31,683,784,416                          0.06600    q5_k 0.06812      q4_k 0.07291     iq4_xs 0.07443
+attention    q6_k        31,678,705,376                          0.06583    q5_k 0.06874      q4_k 0.08261     iq4_xs 0.08321
+hc           q6_k        31,661,817,568                          0.06711    q5_k 0.10545
+token_embd   q6_k        31,621,566,176                          0.06396    q5_k 0.06432      q4_k 0.06475
+output       q6_k        31,621,566,176                          0.06604    q5_k 0.06817      q4_k 0.07602
+```
+The hyper-connection mixes are the most sensitive per byte (Q5_K +0.040); attention and the experts at 3 bits next.
+The n-gram table is host memory, so it is chosen apart: Q8_0 -0.0037 for +10.2 GB of host RAM, Q5_0 -0.0021 for
++2.6 GB. Allocated without it at the base's size (`allocate --max-bytes 31744732896`): experts IQ4_KS (gate/up and
+down), shared experts Q6_K, token_embd Q6_K, predicted 0.05984. A 1 GB smaller allocation predicts 0.0692 (gate/up at
+IQ4_KSS). Measuring R1 and R1 with a Q5_0 table next.
+
+## Run 71 - 2026-12-04 04:20
+
+Question: does the allocated recipe beat unsloth's at the same size, and does a larger n-gram table pay?
+
+`quant_sweep.py measure`, same base (Q8_0-expert, wiki_b 40 x 512), our quantizer with ggml-org's imatrix:
+```
+recipe                         bytes (incl. host table)   KLD      p99      top-1
+unsloth UD-IQ4_XS              (32.04 GB)                 0.06521  0.7188   90.21%
+R1 (table IQ4_NL)              31,716,921,056             0.06103  0.6735   90.39%
+R1, table Q5_0                 34,276,978,400             0.06066  0.6927   90.39%
+```
+R1: experts IQ4_KS (gate/up and down), shared experts Q6_K, token_embd Q6_K, the n-gram table IQ4_NL, PLE and
+indexer projections BF16, router F32, everything else Q8_0. 6.4% lower KLD than unsloth's at 28 MB less; predicted
+0.05984 (the sum of single moves runs ~2% optimistic, as on Qwen3.6). The Q5_0 table buys 0.0004 for 2.6 GB of host
+RAM: not taken. R1 written as `/mnt/data/models/Qwen4-35B-A3B-recipe/Qwen4-35B-A3B-R1.gguf` (no MTP block: the BF16
+source has none).
+
+## Run 72 - 2026-12-04 04:45
+
+Question: what does R1 cost in VRAM and speed against unsloth's UD-IQ4_XS? (same two prompts x2, 600 tokens, greedy,
+thinking off, default sizing; R1's MTP head from unsloth's separate `mtp-Qwen4-35B-A3B-Q8_0.gguf`, listed beside it)
+```
+                       unsloth UD-IQ4_XS                 R1
+KLD (Q8_0-expert base)   0.0652                           0.0610
+plain                    128K ctx, 141 / 141 tok/s        97K ctx, 142 / 143
+MTP 2                    (Run 65) 181-189 / 149           39K ctx, 182-185 / 148
+DFlash 2, 3 drafts       88K ctx, 265 / 172               66K ctx, 234-249 / 176
+```
+R1 keeps ~0.6 GB more on the GPU (31K fewer KV tokens at plain), though its file is 0.3 GB smaller: the sweep's byte
+budget counted the host-mapped n-gram table like GPU bytes, so its savings there (IQ4_NL either way) bought nothing, and
+R1 keeps `attn_qkv_gate` (Q8_0 against unsloth's Q5_K, +0.3 GB) and token_embd/shared experts larger. DFlash on code is
+~7% slower (IQ4_KS experts in the 4-row verify); plain and MTP are level. Next: allocate on GPU bytes alone (the table
+excluded from the budget), to compare at unsloth's VRAM.
+
+## Run 73 - 2026-12-04 08:00
+
+Question: is Run 72's 0.6 GB really R1's weights? By tensor bytes it is not: unsloth's GPU-side weights (all but the
+n-gram table and its MTP block) are 19,911,389,696 B, R1's ~20.19 GB, 0.28 GB more, not 0.6. The load logs differ by
+one line: R1's reserves "512 MB on the primary device for post-load model components" (the default cache's free
+floor), unsloth's does not. `resolve_map_setting` drops the floor where `device_memory_cap`'s reserve already holds it
+back (#857), but only for a model whose experts can offload, and `cpu_experts::supports` has no IQ4_KS kernel, so R1
+counts as not offloadable and kept both. Every non-offloadable model (dense ones too) lost the 512 MB the same way.
+Change: the overlap is dropped for any paged model; an offload plan still adds it back. R1 plain, same bench:
+```
+before   97K ctx (2368 MB KV), 142 / 143 tok/s
+after    121K ctx (2967 MB KV), 141 / 140 tok/s, 23,725 MiB in use; no graph reclaims
+unsloth  124K ctx (3023 MB KV)
+```
+So R1 sits 56 MB of KV behind unsloth, as its 0.28 GB of extra weights predict less the 0.55 GB MTP block unsloth's
+file carries. Not tried yet for R1: a BF16 n-gram table (Q8_0 was the top of the sweep's ladder, -0.0037), GPTQ
+(#1027, 2.7% on Qwen3.6 35B) and `refine`'s in-context moves (Qwen3.6 35B: 0.0160 to 0.0140). Next: Hessians over a
+rebuilt 4x calibration mix (WikiText train + the odd docs files in 4 KB pieces, 1,081,344 chars).
+
+## Run 74 - 2026-12-04 08:40
+
+Question: GPTQ Hessians for Qwen4 (`quantize hessians`, the 4x calibration mix rebuilt).
+
+From the BF16 GGUF: killed at the 100 GB cgroup cap while loading, anonymous memory climbing ~0.45 GB/s past 93 GB
+by 170 s; never reached "Collecting Hessians". A probe showed the n-gram table itself mapped (`mapped_blocks`, [160003584,
+128]), so it is not the table: Qwen3.5's text model hands the converter a `LayerRebuild` only without hyper-connections,
+PLE and QSA, so for Qwen4 `layers_streamed()` builds every layer on the host. From the Q8_0-expert base instead:
+"`model.language_model.layers.0.mlp.experts.gate_proj` holds no full-precision weight to collect a Hessian for". GPTQ
+(and the streamed `quantize kld` that `refine` scores with) for Qwen4 needs layer streaming over the hyper-connection
+streams, PLE's token-id input and QSA: a follow-up, not a run.
+
+Instead, one round of in-context moves by `sweep`: R2 = R1 plus `attn_qkv_gate` and `output` at Q6_K (the allocation at
+unsloth's GPU bytes, `allocate --max-bytes 31441600000`, predicted 0.06083) as the base, each group one step up or down as
+an overlay scored over it, and the n-gram table at Q8_0 and BF16 (`groups_r2.json`). R1's file deleted for the disk.
+
+## Run 75 - 2026-12-04 10:30
+
+Change: Qwen4 (and Flash-Next) stream a layer at a time, so `quantize hessians` and the streamed `quantize kld` /
+base writer run on them. `LayerRebuild` now serves every Qwen3.5 stack: the states are the hyper-connection streams
+(`embed` repeats the embedding across them, the mixer's `final_norm` collapses them), QSA attends densely (one chunk,
+no cache, as on a host load), and the PLE layer reads the chunk's token ids through a new
+`StreamedLayer::forward_tokens` (`forward` for every other layer), running PLE from a zero conv state
+(`PleLayer::forward_alone`; `forward` keeps the pooled state around the same `mix`). The streamed runner passes each
+chunk's ids, batched or not.
+
+Tiny check (`flash_next_streams_its_layers_as_the_resident_model_scores`): a base written streamed in BF16 against the
+F32 model on the CPU, beside the resident BF16 model on the GPU against the same:
+```
+chunk   streamed   resident  (mean KLD from F32)
+1       0.01756    0.01713
+2       0.01299    0.01185
+3       0.09174    0.06817   (BF16 route flips: this random checkpoint amplifies them)
+```
+The test compares medians (1.25x, as the split-device test); with PLE zeroed in the streamed layer it fails at median
+1.98 against 0.014. The first try in F32 stopped at "prepare_recurrence_inputs_cuda only supports f16/bf16": streamed
+runs are BF16, as the CLI loads them.
+
+Sweep around R2 (Run 74), first points: base 0.06299 (predicted 0.0608; R1 0.0610, so attn_qkv_gate and output at
+Q6_K cost ~0.002 together, more than the single moves said), n-gram BF16 0.06071, Q8_0 0.06017: the IQ4_NL table costs
+~0.0025 and Q8_0 recovers all of it for +10.2 GB of host RAM. gate/up IQ4_KSS 0.07430 (+0.011).
+
+## Run 76 - 2026-12-04 15:15
+
+Question: GPTQ on Qwen4 (Run 75's streaming), R2's rules unchanged.
+
+`quantize hessians` from the BF16 GGUF over the 4x mix: 40 layers in ~6 min (~6 s a layer; the PLE layer 82 s, then
+57 s), host memory ~34 GB, 10,812 files / 57 GB. Two fixes on the way: the head's Hessian took its width from the
+states (the 4 streams, 8192) where the mixer's final norm gives 2048 ("cannot reshape tensor with 1224704 elements to
+((), 8192)"); and the final norm now runs on the states' device (a streamed load kept it on the host: the head step
+was 84 s on one core). The PLE layer's stall was its row gather: one thread issuing a `madvise` per row (~4.8M rows)
+and dequantizing them; both now run in rayon tasks of 256 rows. 43 GB of the Hessians are the hyper-connection mixes'
+(8192 wide), deleted: R2 keeps them at Q8_0.
+
+`quantize gguf --imatrix <ggml-org's> --hessians hessians-4x <R2 rules>` (14 min, 10.5 of them the n-gram table on the
+CPU: no GPU IQ4_NL quantizer), scored on the Q8_0-expert base:
+```
+R2                 31,410,908,896 B   KLD 0.06299
+R2 + GPTQ          31,410,908,896 B   KLD 0.05724   median 0.01941  p99 0.6364  top 90.83%  PPL 7.5927 (base 7.5428)
+```
+-9.1%, where Qwen3.6 35B took 2.7%. Not yet in it: the GDN `in_proj_qkv` / `in_proj_z` Hessians (60) bind to no
+tensor, since the GGUF fuses them as `attn_qkv_gate`; both read the layer's normed input, so either serves the fused
+tensor. Next: bind them, the n-gram table at Q8_0 (Run 75: -0.0025), then `refine` (streamed scoring now runs on Qwen4).
+
+## Run 77 - 2026-12-04 15:40
+
+Changes: `gguf_tensor_names` also maps a row slice of a whole tensor (a fused `[qkv | gate]`, `[beta | alpha]`), whose
+input is the tensor's, so imatrix and Hessian files bind to fused GGUF tensors (R3's overlay: 30 of 30
+`attn_qkv_gate` with GPTQ, no unbound Hessians). And a GPU IQ4_NL quantizer (`iq4_nl_quantize_instance_ggufq.cu`,
+the IQ4_XS block search moved to `iq4nl_search.cuh` and shared): byte-exact against the CPU port, rows of 32-value
+blocks (the n-gram table's are 128 wide), the 10.5-minute CPU step of every Qwen4 recipe build.
+
+Overlays over R2 + GPTQ (wiki base):
+```
+R2 + GPTQ                         0.05724
++ attn_qkv_gate with GPTQ         0.05866   (+0.0014: noise-sized, not a gain)
+```
+A pitfall on the way: `quantize gguf` takes the first matching `--tensor-type`, so a rule appended after R2's own
+(`per_layer_token_embd=iq4_nl`) never applies; the first "Q8_0 table" overlay was written IQ4_NL and scored identical.
+
+A reddit note on Qwen4 quants: keep the dense parts at 6 bits (R2 already holds them at Q6_K/Q8_0) and do not calibrate
+for experts, since Qwen4 routes evenly across datasets. Our GPTQ calibration (WikiText train + docs) shares WikiText's
+domain with the scoring base, so its -9% may be partly in-domain. Next: a held-out base (56 Rust sources of this repo,
+401K chars, never calibrated on) and an ablation: no GPTQ, GPTQ on the dense parts only, GPTQ everywhere.
+
+## Run 78 - 2026-12-04 16:20
+
+Question: does GPTQ's gain hold outside the calibration's domain, and does calibrating the experts help (the reddit
+note says not)? A second base over held-out text: 56 Rust sources of this repo (401K chars, `rust_b.raw`; neither
+WikiText nor the docs), written as the wiki one (`perplexity --kld-base-write`, Q8_0-expert base, 40 x 512). The ablation
+as overlays over R2 + GPTQ (`ablate.sh`): the experts and/or the dense parts requantized without Hessians.
+```
+                          wiki       rust (held out)
+no GPTQ (R2)              0.06299    0.02630
+GPTQ on the dense parts   0.06143    0.02565   (-2.5% / -2.5%)
+GPTQ on the experts       0.06021    0.02479   (-4.4% / -5.7%)
+GPTQ on both              0.05724    0.02461   (-9.1% / -6.4%)
+```
+The overlays rebuilt without Hessians reproduce R2's 0.06299 exactly. Calibrating the experts gives most of the
+held-out gain, so the reddit advice does not hold for GPTQ over this mix; WikiText overstates the total (-9.1% against
+-6.4%), the in-domain share, but most of it is real. R2 + GPTQ with the table at Q8_0 (built on the GPU in 51 s, 20.27
+GiB): wiki 0.05519.
+
+## Run 79 - 2026-12-04 16:50
+
+R3 = R2's rules + GPTQ (the 4x Hessians, `attn_qkv_gate` without them, as Run 77 measured) + the n-gram table at
+Q8_0, built from scratch in 2.5 min (R2 + GPTQ took 14: the table now quantizes on the GPU), 38.78 GiB (20.27 of them
+the host-side table): wiki 0.05519 (the overlays' figure exactly), rust 0.02300. unsloth's UD-IQ4_XS on the rust base:
+0.02668. R3 is 15% below unsloth on wiki and 14% on held-out code, at unsloth's GPU bytes.
+
+Correction to Run 73: the 512 MB the planner keeps for R1 is not a double count. The full CUDA suite failed
+`qwen3_5_prompts_sharing_a_cached_prefix_prefill_together` ("the shared system prompt missed the cache"): 6 of 6 runs
+with the change, 2 of 6 without (a flake it worsens). `device_memory_cap`'s reserve is spent at runtime (decode
+graphs, the prefix cache's recurrent snapshots), so the floor keeps room for them; the change is reverted. What
+differs between R1 and unsloth is that #857 drops the floor for a MoE whose experts could offload, and IQ4_KS has no
+CPU expert kernel (`cpu_dot::supports` lists IQ4_KSS, not IQ4_KS). Next: an IQ4_KS CPU dot, which makes R3 offloadable
+as unsloth's is (and so given the same floor), then the VRAM/speed bench.
+
+## Run 80 - 2026-12-04 17:20
+
+Change: an IQ4_KS CPU expert dot (`cpu_dot::iq4_ks_generic`; IQ4_KSS's codebook and scale code, a byte per 32
+values), so IQ4_KS experts offload and the planner treats R3 as it does unsloth's file (Run 79). Its dot matches the
+dequantized rows; in the expert tests IQ4_KS / IQ4_KS runs the untiled path, whose Q8_K activation error on random
+scale codes reaches 0.0217 (IQ4_KSS forced untiled: 0.0195), so the gated tolerance is 0.025. No AVX2 or tile kernel
+yet: an offloaded IQ4_KS layer runs the generic dot.
+
+R3 against unsloth, same bench as Run 72 (default sizing; 2 prompts x 2, 600 tokens, greedy, thinking off):
+```
+                          unsloth UD-IQ4_XS          R1                      R3
+KLD wiki / rust           0.0652 / 0.02668           0.0610 / -              0.0552 / 0.02300
+plain                     124K ctx, 141 / 141        97K, 142 / 143          124K, 134-137 / 128-137
+DFlash 2, 3 drafts        88K ctx, 265 / 172         66K, 234-249 / 176      95K, 268 / 188
+```
+R3's plain decode ran at 54 C / 1980 MHz after the build; within the bench's drift of unsloth's. DFlash at 95K:
+the planner's floor now matches unsloth's, and the verify rows fit beside it.
