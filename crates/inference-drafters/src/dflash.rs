@@ -245,6 +245,28 @@ pub struct DFlashSpecificConfig {
     // default), or on each candidate's corrected score
     pub final_logit_softcapping: Option<f64>,
     pub selector_softcap_mode: Option<String>,
+    // what a hyper-connection target hands the drafter at each tap layer (`HyperTap`'s names)
+    pub target_hidden: Option<String>,
+}
+
+/// Where a converted checkpoint came from; SpecForge writes it for its SGLang drafters.
+#[derive(Debug, Clone, inference_json::FromJson, Default)]
+pub struct SpecforgeArtifact {
+    pub format: Option<String>,
+}
+
+const HYPER_TAP_STREAM_MEAN: &str = "stream_mean";
+const HYPER_TAP_NEXT_LAYER_READ: &str = "next_layer_read";
+const SPECFORGE_SGLANG_FORMAT: &str = "sglang";
+
+/// A hyper-connection target's feature at a tap layer, one hidden-size row a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HyperTap {
+    /// The completed layer's streams averaged (incoai's Flash-Next capture).
+    #[default]
+    StreamMean,
+    /// What the next layer's attention reads from those streams (SGLang's Qwen4 capture, measured: Run 66).
+    NextLayerRead,
 }
 
 #[derive(Debug, Clone, inference_json::FromJson)]
@@ -284,6 +306,7 @@ pub struct DFlashConfig {
     // DSpine: the serial refinement table, beside `dflash_config.selected_prefix_last_write_refine`
     pub code_bridge_second_pass: Option<SecondPass>,
     pub ubtree_config: Option<crate::ubtree::UBTreeConfig>,
+    pub specforge_artifact: Option<SpecforgeArtifact>,
 }
 
 pub struct DFlashLoadTarget<'a> {
@@ -297,6 +320,31 @@ pub struct DFlashLoadTarget<'a> {
 }
 
 impl DFlashConfig {
+    /// The feature a hyper-connection target taps: the config's `target_hidden`, else the next layer's read for
+    /// SpecForge's SGLang drafters and the stream mean otherwise.
+    pub fn hyper_tap(&self) -> Result<HyperTap> {
+        match self.dflash_config.target_hidden.as_deref() {
+            Some(HYPER_TAP_STREAM_MEAN) => Ok(HyperTap::StreamMean),
+            Some(HYPER_TAP_NEXT_LAYER_READ) => Ok(HyperTap::NextLayerRead),
+            Some(other) => inference_tensor::bail!(
+                "unknown dflash_config.target_hidden `{other}` (expected {HYPER_TAP_STREAM_MEAN} or \
+                 {HYPER_TAP_NEXT_LAYER_READ})"
+            ),
+            None => Ok(
+                if self
+                    .specforge_artifact
+                    .as_ref()
+                    .and_then(|artifact| artifact.format.as_deref())
+                    == Some(SPECFORGE_SGLANG_FORMAT)
+                {
+                    HyperTap::NextLayerRead
+                } else {
+                    HyperTap::StreamMean
+                },
+            ),
+        }
+    }
+
     pub fn is_dflash(&self) -> bool {
         self.architectures
             .iter()
@@ -1878,6 +1926,7 @@ pub struct DFlashDraftModel {
     inv_freq: Tensor,
     rope_attention_factor: f32,
     pub target_layer_ids: Vec<usize>,
+    pub hyper_tap: HyperTap,
     mask_token_id: u32,
     // noise rows per block; the first `draft_row_offset` of them only condition, the rest draft
     block_size: usize,
@@ -3289,6 +3338,7 @@ impl DFlashDraftModel {
             inv_freq,
             rope_attention_factor,
             target_layer_ids,
+            hyper_tap: cfg.hyper_tap()?,
             mask_token_id: cfg.mask_token_id()?,
             block_size: cfg.block_size(),
             draft_row_offset: cfg.draft_row_offset(),
@@ -5750,7 +5800,7 @@ mod tests {
     use super::windowed_kv_fits_fattn;
     use super::{
         ADAPT_FULL_DEPTH_MAX_BATCH, CandidateSelector, DEFAULT_BLOCK_SIZE, DFlashConfig,
-        DFlashGraphHostInput, DFlashSamplingInputs, DFlashSequenceEviction, MarkovHead,
+        DFlashGraphHostInput, DFlashSamplingInputs, DFlashSequenceEviction, HyperTap, MarkovHead,
         SelectorSoftcap, contiguous_row_range, copy_dflash_graph_output_rows,
         dflash_adaptive_env_value, dflash_adaptive_supported, dflash_graph_host_rows,
         dflash_graph_plans, dflash_graph_positions_fit, dflash_graph_precapture_shapes,
@@ -6212,6 +6262,49 @@ mod tests {
         assert!(dflash_graph_positions_fit(&[u32::MAX as usize - 7], 8));
         assert!(!dflash_graph_positions_fit(&[u32::MAX as usize - 6], 8));
         assert!(!dflash_graph_positions_fit(&[100_000], 0));
+    }
+
+    #[test]
+    fn hyper_tap_follows_the_converter_unless_the_config_names_one() {
+        let config = |extra: &str, top: &str| -> DFlashConfig {
+            serde_json::from_str(&format!(
+                r#"{{
+                    "architectures": ["DFlash2DraftModel"],
+                    "hidden_size": 2,
+                    "intermediate_size": 4,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 1,
+                    "num_key_value_heads": 1,
+                    "rms_norm_eps": 1e-6,
+                    "vocab_size": 6,
+                    "dflash_config": {{"block_size": 4{extra}}}{top}
+                }}"#
+            ))
+            .unwrap()
+        };
+        let sglang = r#", "specforge_artifact": {"format": "sglang", "version": 1}"#;
+        assert_eq!(config("", "").hyper_tap().unwrap(), HyperTap::StreamMean);
+        assert_eq!(
+            config("", sglang).hyper_tap().unwrap(),
+            HyperTap::NextLayerRead
+        );
+        assert_eq!(
+            config(r#", "target_hidden": "stream_mean""#, sglang)
+                .hyper_tap()
+                .unwrap(),
+            HyperTap::StreamMean
+        );
+        assert_eq!(
+            config(r#", "target_hidden": "next_layer_read""#, "")
+                .hyper_tap()
+                .unwrap(),
+            HyperTap::NextLayerRead
+        );
+        assert!(
+            config(r#", "target_hidden": "streams""#, "")
+                .hyper_tap()
+                .is_err()
+        );
     }
 
     fn selector_config(extra: &str) -> DFlashConfig {

@@ -60,7 +60,7 @@ __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
         int64_t gate_stride_h, int64_t gate_stride_v, int batch_size,
         int seq_len, int num_k_heads, int num_v_heads,
         int checkpoint_lanes, int tiled_v_heads, float norm_eps,
-        const int32_t *__restrict__ parents) {
+        int sigmoid_gate, const int32_t *__restrict__ parents) {
   constexpr int K = GDN_DECODE_VALUE_MAJOR_K;
   constexpr int V = GDN_DECODE_VALUE_MAJOR_V;
   const int batch_idx = blockIdx.x;
@@ -663,15 +663,15 @@ __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
           (size_t)position * gate_stride_s +
           (size_t)value_head * gate_stride_h +
           (size_t)value * gate_stride_v;
-      const float gate_value = (float)gate[gate_offset];
-      const float silu_gate = gdn_silu(gate_value);
+      const float gate_value =
+          gdn_output_gate((float)gate[gate_offset], sigmoid_gate);
       const size_t output_offset =
           (((size_t)batch_idx * seq_len + position) * num_v_heads +
            value_head) *
               V +
           value;
       rounded[i] = (T)(output_values[i] * rstd * (float)norm_weight[value] *
-                       silu_gate);
+                       gate_value);
       maximum = fmaxf(maximum, fabsf((float)rounded[i]));
       if (quantized_output == nullptr) {
         output[output_offset] = rounded[i];
@@ -728,7 +728,7 @@ __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
         int64_t a_stride_h, int64_t gate_stride_b,
         int64_t gate_stride_h, int64_t gate_stride_v, int batch_size,
         int capacity, int num_k_heads, int num_v_heads,
-        int tiled_v_heads, float norm_eps) {
+        int tiled_v_heads, float norm_eps, int sigmoid_gate) {
   constexpr int K = GDN_DECODE_VALUE_MAJOR_K;
   constexpr int V = GDN_DECODE_VALUE_MAJOR_V;
   constexpr int VALUES_PER_WARP = GDN_SPEC_FUSED_VALUES_PER_WARP;
@@ -1000,7 +1000,7 @@ __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
           (size_t)value * gate_stride_v;
       rounded[i] = __float2bfloat16_rn(
           output_values[i] * rstd * (float)norm_weight[value] *
-          gdn_silu((float)gate[gate_offset]));
+          gdn_output_gate((float)gate[gate_offset], sigmoid_gate));
       maximum = fmaxf(maximum, fabsf((float)rounded[i]));
     }
     if (quantized_output != nullptr) {
@@ -1198,7 +1198,7 @@ extern "C" void gdn_deferred_recurrence_rmsnorm_gate_value_major_128(
     int64_t b_stride_h, int64_t a_stride_b, int64_t a_stride_h,
     int64_t gate_stride_b, int64_t gate_stride_h, int64_t gate_stride_v,
     int batch_size, int capacity, int num_k_heads, int num_v_heads,
-    int tiled_v_heads, float norm_eps, int64_t stream) {
+    int tiled_v_heads, float norm_eps, int sigmoid_gate, int64_t stream) {
   const cudaStream_t custream = (cudaStream_t)stream;
   dim3 recurrence_grid(batch_size, num_v_heads);
   gdn_deferred_recurrence_rmsnorm_gate_value_major_128_kernel
@@ -1212,7 +1212,7 @@ extern "C" void gdn_deferred_recurrence_rmsnorm_gate_value_major_128(
           (const __nv_bfloat16 *)norm_weight, b_stride_b, b_stride_h,
           a_stride_b, a_stride_h, gate_stride_b, gate_stride_h,
           gate_stride_v, batch_size, capacity, num_k_heads, num_v_heads,
-          tiled_v_heads, norm_eps);
+          tiled_v_heads, norm_eps, sigmoid_gate);
   constexpr int FINALIZE_THREADS = 256;
   gdn_deferred_cursor_advance_kernel
       <<<(batch_size + FINALIZE_THREADS - 1) / FINALIZE_THREADS,
@@ -1510,7 +1510,8 @@ void launch_gdn_speculative_recurrence_checkpoints(
     int64_t gate_stride_b, int64_t gate_stride_s, int64_t gate_stride_h,
     int64_t gate_stride_v, int batch_size, int seq_len, int num_k_heads,
     int num_v_heads, int head_k_dim, int head_v_dim, int checkpoint_lanes,
-    int tiled_v_heads, int value_major, float norm_eps, const int32_t *parents,
+    int tiled_v_heads, int value_major, float norm_eps, int sigmoid_gate,
+    const int32_t *parents,
     cudaStream_t stream) {
   const bool batch_transitions = transition_delta != nullptr;
   const bool direct_transitions = slot_indexed_transitions != 0;
@@ -1575,7 +1576,7 @@ void launch_gdn_speculative_recurrence_checkpoints(
       b_stride_h, a_stride_b, a_stride_s, a_stride_h, gate_stride_b,         \
       gate_stride_s, gate_stride_h, gate_stride_v, batch_size, seq_len,      \
       num_k_heads, num_v_heads, checkpoint_lanes, tiled_v_heads, norm_eps,   \
-      parents);                                                             \
+      sigmoid_gate, parents);                                                             \
   }
 #define GDN_LAUNCH_SPEC_RECURRENCE_ROWS(PAIRED, DIRECT, ROWS)                \
   if (parents != nullptr) {                                                 \
@@ -1667,7 +1668,8 @@ void dispatch_gdn_speculative_recurrence_checkpoints(
     int64_t gate_stride_b, int64_t gate_stride_s, int64_t gate_stride_h,
     int64_t gate_stride_v, int batch_size, int seq_len, int num_k_heads,
     int num_v_heads, int head_k_dim, int head_v_dim, int checkpoint_lanes,
-    int tiled_v_heads, int value_major, float norm_eps, int state_dtype,
+    int tiled_v_heads, int value_major, float norm_eps, int sigmoid_gate,
+    int state_dtype,
     const int32_t *parents,
     cudaStream_t stream) {
   if (state_dtype == GDN_STATE_DTYPE_F16) {
@@ -1683,7 +1685,7 @@ void dispatch_gdn_speculative_recurrence_checkpoints(
         a_stride_h, gate_stride_b, gate_stride_s, gate_stride_h,
         gate_stride_v, batch_size, seq_len, num_k_heads, num_v_heads,
         head_k_dim, head_v_dim, checkpoint_lanes, tiled_v_heads, value_major,
-        norm_eps, parents, stream);
+        norm_eps, sigmoid_gate, parents, stream);
   } else if (state_dtype == GDN_STATE_DTYPE_BF16) {
     launch_gdn_speculative_recurrence_checkpoints(
         mixed_qkv, b, a, a_log, dt_bias, (__nv_bfloat16 *)state_pool, output,
@@ -1697,7 +1699,7 @@ void dispatch_gdn_speculative_recurrence_checkpoints(
         a_stride_h, gate_stride_b, gate_stride_s, gate_stride_h,
         gate_stride_v, batch_size, seq_len, num_k_heads, num_v_heads,
         head_k_dim, head_v_dim, checkpoint_lanes, tiled_v_heads, value_major,
-        norm_eps, parents, stream);
+        norm_eps, sigmoid_gate, parents, stream);
   } else {
     launch_gdn_speculative_recurrence_checkpoints(
         mixed_qkv, b, a, a_log, dt_bias, (float *)state_pool, output,
@@ -1711,7 +1713,7 @@ void dispatch_gdn_speculative_recurrence_checkpoints(
         a_stride_h, gate_stride_b, gate_stride_s, gate_stride_h,
         gate_stride_v, batch_size, seq_len, num_k_heads, num_v_heads,
         head_k_dim, head_v_dim, checkpoint_lanes, tiled_v_heads, value_major,
-        norm_eps, parents, stream);
+        norm_eps, sigmoid_gate, parents, stream);
   }
 }
 
@@ -1733,7 +1735,8 @@ extern "C" void gdn_speculative_recurrence_checkpoints(
     int64_t gate_stride_b, int64_t gate_stride_s, int64_t gate_stride_h,
     int64_t gate_stride_v, int batch_size, int seq_len, int num_k_heads,
     int num_v_heads, int head_k_dim, int head_v_dim, int checkpoint_lanes,
-    int tiled_v_heads, int value_major, float norm_eps, int dtype,
+    int tiled_v_heads, int value_major, float norm_eps, int sigmoid_gate,
+    int dtype,
     int state_dtype, const int32_t *parents, int64_t stream) {
   const cudaStream_t custream = (cudaStream_t)stream;
   if (dtype == 0) {
@@ -1750,7 +1753,8 @@ extern "C" void gdn_speculative_recurrence_checkpoints(
         b_stride_h, a_stride_b, a_stride_s, a_stride_h, gate_stride_b,
         gate_stride_s, gate_stride_h, gate_stride_v, batch_size, seq_len,
         num_k_heads, num_v_heads, head_k_dim, head_v_dim, checkpoint_lanes,
-        tiled_v_heads, value_major, norm_eps, state_dtype, parents, custream);
+        tiled_v_heads, value_major, norm_eps, sigmoid_gate, state_dtype, parents,
+        custream);
   } else {
     dispatch_gdn_speculative_recurrence_checkpoints(
         (const __nv_bfloat16 *)mixed_qkv, (const __nv_bfloat16 *)b,
@@ -1767,6 +1771,6 @@ extern "C" void gdn_speculative_recurrence_checkpoints(
         a_stride_h, gate_stride_b, gate_stride_s, gate_stride_h,
         gate_stride_v, batch_size, seq_len, num_k_heads, num_v_heads,
         head_k_dim, head_v_dim, checkpoint_lanes, tiled_v_heads, value_major,
-        norm_eps, state_dtype, parents, custream);
+        norm_eps, sigmoid_gate, state_dtype, parents, custream);
   }
 }

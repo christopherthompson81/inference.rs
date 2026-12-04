@@ -4,9 +4,13 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use inference_tensor::Result;
+use rayon::prelude::*;
 
 use super::archive::GgufArchive;
 use super::kernel::GgufType;
+
+// rows a gather task dequantizes: a decode step's few rows stay on one thread
+const GATHER_ROWS_PER_TASK: usize = 256;
 
 /// A weight's GGUF blocks in its archive's mapping, which this keeps alive.
 #[derive(Clone)]
@@ -64,23 +68,28 @@ impl MappedBlocks {
             inference_tensor::Error::msg(format!("{:?} rows cannot hold {cols} values", self.ty))
         })?;
         let bytes = self.bytes();
-        for &id in ids {
-            if (id as usize) < rows {
-                will_need(&bytes[id as usize * row_bytes..][..row_bytes]);
-            }
+        if let Some(&id) = ids.iter().find(|&&id| id as usize >= rows) {
+            inference_tensor::bail!("row {id} is past the weight's {rows} rows");
         }
-        let mut out = Vec::with_capacity(ids.len() * cols);
-        for &id in ids {
-            let id = id as usize;
-            if id >= rows {
-                inference_tensor::bail!("row {id} is past the weight's {rows} rows");
-            }
-            out.extend(super::raw::dequantize_rows(
-                self.ty,
-                cols,
-                &bytes[id * row_bytes..][..row_bytes],
-            )?);
-        }
+        // rows of a cold mapping fault in one at a time per thread: each task hints its rows, then threads keep many
+        // reads in flight (a prompt's gather is millions of rows, whose hints alone held one core)
+        let mut out = vec![0f32; ids.len() * cols];
+        out.par_chunks_mut(cols * GATHER_ROWS_PER_TASK)
+            .zip(ids.par_chunks(GATHER_ROWS_PER_TASK))
+            .try_for_each(|(out, ids)| -> Result<()> {
+                for &id in ids {
+                    will_need(&bytes[id as usize * row_bytes..][..row_bytes]);
+                }
+                for (out, &id) in out.chunks_mut(cols).zip(ids) {
+                    let id = id as usize;
+                    out.copy_from_slice(&super::raw::dequantize_rows(
+                        self.ty,
+                        cols,
+                        &bytes[id * row_bytes..][..row_bytes],
+                    )?);
+                }
+                Ok(())
+            })?;
         Ok(out)
     }
 }

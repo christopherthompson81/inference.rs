@@ -13,6 +13,7 @@ const IQ4_KS_ROW_HEADER: usize = 4;
 const BLOCK_IQ4_KS: usize = QK_K / BLOCK + QK_K / 2;
 const BLOCK_IQ4_KSS: usize = QK_K / 2;
 const BLOCK_IQ4_XS: usize = 2 + 2 + QK_K / 64 + QK_K / 2;
+const BLOCK_IQ4_NL: usize = 2 + BLOCK / 2;
 const F16_ROW_HEADER: usize = 2;
 const BLOCK_IQ3_KS: usize = 102;
 const BLOCK_Q6K: usize = 210;
@@ -51,6 +52,24 @@ inference_tensor::kernel_library! {
 
         /// As `launch_iq4_ks_quantize`, for IQ4_KSS (`terms` its per-value levels; `shifted` unused).
         fn launch_iq4_kss_quantize(
+            source: *const u8,
+            dtype: i32,
+            x: *mut f32,
+            imatrix: *const f32,
+            rows_per_imatrix: i64,
+            rows: i64,
+            cols: i32,
+            weights: *mut f32,
+            terms: *mut f32,
+            scales: *mut f32,
+            shifted: *mut u8,
+            row_d: *mut f32,
+            out: *mut u8,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream,
+        ) -> i32;
+
+        /// As `launch_iq4_ks_quantize`, for IQ4_NL (rows of whole 32-value blocks; only `x` and `out` are used).
+        fn launch_iq4_nl_quantize(
             source: *const u8,
             dtype: i32,
             x: *mut f32,
@@ -156,24 +175,28 @@ type Launch = unsafe extern "C" fn(
     inference_tensor::cuda::cudarc::driver::sys::CUstream,
 ) -> i32;
 
-// a type's launcher and the bytes a row of `cols` takes
-fn kernels(ty: GgufType, cols: usize) -> Option<(Launch, usize)> {
-    match ty {
-        GgufType::Iq4Ks => Some((
-            launch_iq4_ks_quantize,
+// a type's launcher, the bytes a row of `cols` takes and the block its rows are whole ones of
+fn kernels(ty: GgufType, cols: usize) -> Option<(Launch, usize, usize)> {
+    Some(match ty {
+        GgufType::Iq4Ks => (
+            launch_iq4_ks_quantize as Launch,
             IQ4_KS_ROW_HEADER + cols / QK_K * BLOCK_IQ4_KS,
-        )),
-        GgufType::Iq4Kss => Some((
+            QK_K,
+        ),
+        GgufType::Iq4Kss => (
             launch_iq4_kss_quantize,
             IQ4_KS_ROW_HEADER + cols / QK_K * BLOCK_IQ4_KSS,
-        )),
-        GgufType::Iq4Xs => Some((launch_iq4_xs_quantize, cols / QK_K * BLOCK_IQ4_XS)),
-        GgufType::Iq3Ks => Some((
+            QK_K,
+        ),
+        GgufType::Iq4Xs => (launch_iq4_xs_quantize, cols / QK_K * BLOCK_IQ4_XS, QK_K),
+        GgufType::Iq4Nl => (launch_iq4_nl_quantize, cols / BLOCK * BLOCK_IQ4_NL, BLOCK),
+        GgufType::Iq3Ks => (
             launch_iq3_ks_quantize,
             F16_ROW_HEADER + cols / QK_K * BLOCK_IQ3_KS,
-        )),
-        _ => None,
-    }
+            QK_K,
+        ),
+        _ => return None,
+    })
 }
 
 type RowScaleLaunch = unsafe extern "C" fn(
@@ -539,14 +562,14 @@ pub fn quantize_rows(
         let x = Tensor::from_raw_buffer(source, dtype, &shape, &device)?;
         return Ok(encode_blocks(dev, ty, &x, imatrix, rows_per_imatrix)?.0);
     }
-    let Some((launch, row_bytes)) = kernels(ty, cols) else {
+    let Some((launch, row_bytes, block)) = kernels(ty, cols) else {
         inference_tensor::bail!("{ty:?} has no GPU quantizer");
     };
-    if !cols.is_multiple_of(QK_K)
+    if !cols.is_multiple_of(block)
         || !values.is_multiple_of(cols)
         || !source.len().is_multiple_of(width)
     {
-        inference_tensor::bail!("{ty:?} rows of {cols} values are not whole blocks of {QK_K}");
+        inference_tensor::bail!("{ty:?} rows of {cols} values are not whole blocks of {block}");
     }
     ensure_loaded().map_err(inference_tensor::Error::msg)?;
     let rows = values / cols;
@@ -621,12 +644,15 @@ mod tests {
     use super::*;
     use crate::gguf::iq_quantize;
 
-    const GPU_TYPES: [GgufType; 4] = [
+    const GPU_TYPES: [GgufType; 5] = [
         GgufType::Iq4Ks,
         GgufType::Iq4Kss,
         GgufType::Iq4Xs,
         GgufType::Iq3Ks,
+        GgufType::Iq4Nl,
     ];
+    // a row of whole 32-value blocks but not of 256 (Qwen4's n-gram table rows)
+    const NARROW_COLS: usize = 128;
 
     // small values with sparse outliers, a zeroed block and a zeroed row, and a skewed imatrix
     fn layer(rows: usize, cols: usize, seed: u32) -> (Vec<f32>, Vec<f32>) {
@@ -672,6 +698,18 @@ mod tests {
                     );
                 }
             }
+        }
+        // the 32-wide types take rows narrower than a super-block
+        let ty = GgufType::Iq4Nl;
+        let (values, imatrix) = layer(9, NARROW_COLS, 6);
+        for w in [None, Some(imatrix.as_slice())] {
+            let cpu = iq_quantize::quantize_rows(ty, NARROW_COLS, &values, w, Quantizer::IkLlama)?;
+            let gpu = quantize_rows(&dev, ty, NARROW_COLS, GGML_F32, &bytes(&values), w, 9)?;
+            assert!(
+                cpu == gpu,
+                "{ty:?} 9x{NARROW_COLS}, imatrix {}",
+                w.is_some()
+            );
         }
         Ok(())
     }

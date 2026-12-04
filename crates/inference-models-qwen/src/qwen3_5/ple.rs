@@ -457,7 +457,6 @@ impl PleLayer {
 
     /// What PLE adds to the streams `xs` `[b, len, streams * hidden]`, updating each sequence's conv state; with
     /// `keep_history`, also the conv history (`[b, state + len, width]`) a speculative commit narrows to the kept rows.
-    #[allow(clippy::cast_precision_loss)]
     pub(super) fn forward(
         &self,
         xs: &Tensor,
@@ -466,9 +465,58 @@ impl PleLayer {
         indices: &Tensor,
         keep_history: bool,
     ) -> Result<(Tensor, Option<Tensor>)> {
+        let (batch, len, _) = xs.dims3()?;
+        let (embeddings, real_lens) = self.embeddings(tokens, batch, len, xs.device())?;
+        let state = pool
+            .gather_conv_state(indices)?
+            .transpose(1, 2)?
+            .to_dtype(xs.dtype())?;
+        let (out, history) = self.mix(xs, &embeddings, &real_lens, &state)?;
+        let state_len = self.cfg.conv_state_len();
+        let next_state = real_lens
+            .iter()
+            .enumerate()
+            .map(|(row, real)| history.narrow(0, row, 1)?.narrow(1, *real, state_len))
+            .collect::<Result<Vec<_>>>()?;
+        let next_state = Tensor::cat(&next_state, 0)?
+            .transpose(1, 2)?
+            .to_dtype(pool.conv_dtype())?
+            .contiguous()?;
+        pool.scatter_conv_state(indices, &next_state)?;
+        Ok((out, keep_history.then_some(history)))
+    }
+
+    /// What PLE adds to the streams `xs` of sequences that start with these chunks (no conv state before them).
+    pub(super) fn forward_alone(&self, xs: &Tensor, window: &TokenWindow) -> Result<Tensor> {
+        let (batch, len, width) = xs.dims3()?;
+        if window.rows.len() != batch {
+            inference_tensor::bail!(
+                "PLE has {} token rows for a {batch}-row batch",
+                window.rows.len()
+            );
+        }
+        let (rows, real_lens) = self.lookup.rows(window, len)?;
+        let state = Tensor::zeros(
+            (batch, self.cfg.conv_state_len(), width),
+            xs.dtype(),
+            xs.device(),
+        )?;
+        Ok(self
+            .mix(xs, &rows.to_device(xs.device())?, &real_lens, &state)?
+            .0)
+    }
+
+    // the gated n-gram values plus their dilated conv over `state` (`[b, state, width]`) and this chunk, with the history
+    #[allow(clippy::cast_precision_loss)]
+    fn mix(
+        &self,
+        xs: &Tensor,
+        embeddings: &Tensor,
+        real_lens: &[usize],
+        state: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
         let (batch, len, width) = xs.dims3()?;
         let heads = self.cfg.ngram_heads();
-        let (embeddings, real_lens) = self.embeddings(tokens, batch, len, xs.device())?;
         let embeddings = embeddings
             .reshape((batch, len, heads * self.cfg.head_dim()))?
             .to_dtype(xs.dtype())?;
@@ -501,12 +549,7 @@ impl PleLayer {
         let gated = gated.broadcast_mul(&mask)?;
         let normed = self.norm_conv.forward(&gated)?.broadcast_mul(&mask)?;
 
-        let state_len = self.cfg.conv_state_len();
-        let state = pool
-            .gather_conv_state(indices)?
-            .transpose(1, 2)?
-            .to_dtype(xs.dtype())?;
-        let history = Tensor::cat(&[&state, &normed], 1)?;
+        let history = Tensor::cat(&[state, &normed], 1)?;
         let dilation = self.cfg.ngram_size;
         let mut conv = None;
         for tap in 0..self.cfg.conv_kernel {
@@ -523,19 +566,8 @@ impl PleLayer {
             });
         }
         let conv = inference_tensor::nn::ops::silu(&conv.expect("PLE conv has a kernel"))?;
-
-        let next_state = real_lens
-            .iter()
-            .enumerate()
-            .map(|(row, real)| history.narrow(0, row, 1)?.narrow(1, *real, state_len))
-            .collect::<Result<Vec<_>>>()?;
-        let next_state = Tensor::cat(&next_state, 0)?
-            .transpose(1, 2)?
-            .to_dtype(pool.conv_dtype())?
-            .contiguous()?;
-        pool.scatter_conv_state(indices, &next_state)?;
         let out = (gated + conv)?.broadcast_mul(&mask)?;
-        Ok((out, keep_history.then_some(history)))
+        Ok((out, history))
     }
 
     // `[batch * len * heads, head_dim]` f32 on `device`, with each row's real length

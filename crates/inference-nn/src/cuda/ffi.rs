@@ -2048,6 +2048,7 @@ inference_tensor::kernel_library! {
             tiled_v_heads: i32,
             value_major: i32,
             norm_eps: f32,
+            sigmoid_gate: i32,
             dtype: i32,
             state_dtype: i32,
             parents: *const i32,
@@ -2085,6 +2086,7 @@ inference_tensor::kernel_library! {
             num_v_heads: i32,
             tiled_v_heads: i32,
             norm_eps: f32,
+            sigmoid_gate: i32,
             stream: i64,
         );
         pub fn gdn_flush_deferred_state_value_major_128(
