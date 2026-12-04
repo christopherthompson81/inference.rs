@@ -653,7 +653,8 @@ mod tests {
             .collect()
     }
 
-    // random blocks whose leading f16 scale, or the row's f32 one, is small and finite
+    // random blocks whose leading f16 scale (and min, for the types with one), or the row's f32 scale, is small and
+    // finite
     fn projection_bytes(ty: GgufType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
         let size = ty.type_size();
         let meta = ty.row_scale_bytes();
@@ -667,6 +668,9 @@ mod tests {
             }
             for block in row.chunks_exact_mut(size) {
                 block[..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+                if matches!(ty, GgufType::Q4_1 | GgufType::Q5_1) {
+                    block[2..4].copy_from_slice(&half::f16::from_f32(-8.0 * d).to_le_bytes());
+                }
             }
         }
         bytes
@@ -701,7 +705,7 @@ mod tests {
 
     // the expert types each test runs, with the experts' width: Unsloth's 35B-A3B mix, IQ4_KSS and IQ4_KS throughout
     // (their rows carry a scale), and Unsloth's Flash-Next mixes (IQ4_NL or Q8_0 down over 640)
-    const TYPE_SETS: [([GgufType; 2], usize); 6] = [
+    const TYPE_SETS: [([GgufType; 2], usize); 7] = [
         ([GgufType::Iq3S, GgufType::Iq4Xs], INTER),
         ([GgufType::Iq4Kss, GgufType::Iq4Kss], INTER),
         ([GgufType::Iq4Ks, GgufType::Iq4Ks], INTER),
@@ -709,6 +713,8 @@ mod tests {
         ([GgufType::Iq4Xs, GgufType::Q8_0], INTER_32),
         // Nemotron 3.5 Transcribe's: 32-value blocks on both sides
         ([GgufType::Iq4Nl, GgufType::Q5_0], INTER_32),
+        // the 32-value types with a min
+        ([GgufType::Q4_1, GgufType::Q5_1], INTER_32),
     ];
 
     fn check_against_dense(tokens: usize, routes: &[CpuExpertRoute]) -> Result<()> {

@@ -96,6 +96,13 @@ const Q5_0_BYTES: usize = 22;
 const Q5_0_QH: usize = 2;
 const Q5_0_QS: usize = 6;
 const Q8_0_BYTES: usize = 34;
+// Q4_1 and Q5_1: an f16 scale and min, then (Q5_1) the fifth bits, then the nibbles
+const Q4_1_BYTES: usize = 20;
+const Q5_1_BYTES: usize = 24;
+const MIN_AT: usize = 2;
+const Q4_1_QS: usize = 4;
+const Q5_1_QH: usize = 4;
+const Q5_1_QS: usize = 8;
 // Q4_0 and Q5_0 store values offset by these
 const Q4_0_OFFSET: i32 = 8;
 const Q5_0_OFFSET: i32 = 16;
@@ -110,7 +117,12 @@ const PREFETCH_AHEAD: usize = 1024;
 pub(crate) fn supports_32(ty: GgufType) -> bool {
     matches!(
         ty,
-        GgufType::Iq4Nl | GgufType::Q4_0 | GgufType::Q5_0 | GgufType::Q8_0
+        GgufType::Iq4Nl
+            | GgufType::Q4_0
+            | GgufType::Q5_0
+            | GgufType::Q8_0
+            | GgufType::Q4_1
+            | GgufType::Q5_1
     )
 }
 
@@ -250,6 +262,47 @@ fn vec_dot_32_generic(ty: GgufType, row: &[u8], ys: &[Q8Block32]) -> f32 {
                     })
                     .sum::<i32>();
                 f16_at(block, 0) * y.d * sum as f32
+            })
+            .sum(),
+        // `d q + m` a value: the min dots the activations' own sum
+        GgufType::Q4_1 => row
+            .as_chunks::<Q4_1_BYTES>()
+            .0
+            .iter()
+            .zip(ys)
+            .map(|(block, y)| {
+                let qs = &block[Q4_1_QS..];
+                let sum = (0..QK32 / 2)
+                    .map(|j| {
+                        i32::from(qs[j] & 0x0F) * i32::from(y.qs[j])
+                            + i32::from(qs[j] >> 4) * i32::from(y.qs[j + QK32 / 2])
+                    })
+                    .sum::<i32>();
+                y.d * (f16_at(block, 0) * sum as f32 + f16_at(block, MIN_AT) * y.sum as f32)
+            })
+            .sum(),
+        GgufType::Q5_1 => row
+            .as_chunks::<Q5_1_BYTES>()
+            .0
+            .iter()
+            .zip(ys)
+            .map(|(block, y)| {
+                let qh = u32::from_le_bytes([
+                    block[Q5_1_QH],
+                    block[Q5_1_QH + 1],
+                    block[Q5_1_QH + 2],
+                    block[Q5_1_QH + 3],
+                ]);
+                let qs = &block[Q5_1_QS..];
+                let value =
+                    |nibble: u8, bit: usize| i32::from(nibble) | (((qh >> bit) & 1) as i32) << 4;
+                let sum = (0..QK32 / 2)
+                    .map(|j| {
+                        value(qs[j] & 0x0F, j) * i32::from(y.qs[j])
+                            + value(qs[j] >> 4, j + QK32 / 2) * i32::from(y.qs[j + QK32 / 2])
+                    })
+                    .sum::<i32>();
+                y.d * (f16_at(block, 0) * sum as f32 + f16_at(block, MIN_AT) * y.sum as f32)
             })
             .sum(),
         GgufType::Q8_0 => row
@@ -1956,6 +2009,37 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    // Q4_1 and Q5_1 (a scale and a min a block) dot as their dequantized rows do against the activations' values
+    #[test]
+    fn min_block32_dots_match_dequantized_rows() {
+        let xs = (0..BLOCKS * QK32)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 13.0)
+            .collect::<Vec<_>>();
+        let mut ys = vec![Q8Block32::ZERO; BLOCKS];
+        Q8Block32::quantize(&xs, &mut ys);
+        let values = ys
+            .iter()
+            .flat_map(|y| y.qs.iter().map(move |&q| y.d * f32::from(q)))
+            .collect::<Vec<_>>();
+        for (ty, block_bytes) in [(GgufType::Q4_1, Q4_1_BYTES), (GgufType::Q5_1, Q5_1_BYTES)] {
+            assert!(supports_32(ty));
+            for seed in 0..4 {
+                let mut row = row(block_bytes, seed);
+                for (i, block) in row.chunks_exact_mut(block_bytes).enumerate() {
+                    let min = half::f16::from_f32(-0.05 - 0.003 * i as f32).to_le_bytes();
+                    block[MIN_AT..MIN_AT + 2].copy_from_slice(&min);
+                }
+                let weights = super::super::raw::dequantize_rows(ty, BLOCKS * QK32, &row).unwrap();
+                let expected: f32 = weights.iter().zip(&values).map(|(w, x)| w * x).sum();
+                let got = vec_dot_32(ty, &row, &ys);
+                assert!(
+                    (got - expected).abs() < 1e-3 * expected.abs().max(1.0),
+                    "{ty:?}: {got} vs {expected}"
+                );
             }
         }
     }
