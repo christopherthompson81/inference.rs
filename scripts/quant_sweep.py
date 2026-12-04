@@ -14,7 +14,7 @@ Usage:
   scripts/quant_sweep.py measure --source BF16.gguf --kld-base base.kld --recipes recipes.json --out scores.json
       [--reuse earlier.gguf ...]
   scripts/quant_sweep.py refine --source BF16.gguf --kld-base a.kld [--kld-base b.kld ...] --spec refine.json
-      --max-bytes N --out rules.txt [--hessians DIR] [--work DIR] [--rounds N]
+      --max-bytes N --out rules.txt [--hessians DIR] [--imatrix imatrix.dat] [--work DIR] [--rounds N]
 
 `refine` improves a recipe in place, priced in context (allocation investigation Run 29): each round every group one
 step up and down its ladder is quantized as an overlay of the current recipe and all are scored in one streamed pass
@@ -274,7 +274,7 @@ def refine(args):
     for round_ in range(args.rounds):
         built = os.path.join(args.work, "recipe-next.gguf")
         reuse = [base] if os.path.exists(base) else []
-        quantize(args.source, rules(types), built, None, reuse, hessians=args.hessians)
+        quantize(args.source, rules(types), built, args.imatrix, reuse, hessians=args.hessians)
         os.replace(built, base)
         size, held = os.path.getsize(base), tensor_bytes(base)
 
@@ -282,7 +282,7 @@ def refine(args):
             out = os.path.join(args.work, f"{name}.gguf")
             if out not in overlays:
                 only = "|".join(f"({groups[g]['pattern']})" for g in changed)
-                quantize(args.source, rules(assign), out, None, only=only, hessians=args.hessians)
+                quantize(args.source, rules(assign), out, args.imatrix, only=only, hessians=args.hessians)
                 overlays[out] = tensor_bytes(out)
             ov = overlays[out]
             return out, sum(ov.values()) - sum(held[n] for n in ov)
@@ -384,6 +384,7 @@ def main():
     r.add_argument("--max-bytes", required=True, type=int)
     r.add_argument("--out", required=True)
     r.add_argument("--hessians")
+    r.add_argument("--imatrix", help="weighs the tensors no Hessian covers")
     r.add_argument("--work", default=".")
     r.add_argument("--rounds", type=int, default=8)
     r.add_argument("--pairs", type=int, default=3, help="up/down pairs measured jointly when no single move helps")
