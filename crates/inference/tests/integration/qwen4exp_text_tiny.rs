@@ -70,6 +70,12 @@ const QWEN4_TOKENIZER_DIR: &str = "tokenizer-compat";
 const QWEN4_TOKENIZER_FILES: [&str; 2] = ["tokenizer.json", "tokenizer_config.json"];
 // the release's root tiktoken file, which shares Kimi's native tokenizer name
 const QWEN4_TIKTOKEN: &str = "tiktoken.model";
+// a streamed KL-divergence base: chunks of a short text, scored by the resident model
+const STREAM_TEXT: &str =
+    "the quick brown fox jumps over the lazy dog, then naps beside the warm stove. ";
+const STREAM_TEXT_REPEATS: usize = 8;
+const STREAM_CTX: usize = 48;
+const STREAM_CHUNKS: usize = 3;
 
 fn tiny_flash_next(budget: usize) -> anyhow::Result<tempfile::TempDir> {
     tiny_flash_next_with(budget, false)
@@ -789,6 +795,164 @@ async fn flash_next_isq_load_and_a_reload_of_its_uqff_decode_alike() -> anyhow::
     Ok(())
 }
 
+// A model loaded on the host streams through the GPU a layer at a time (the hyper-connection streams, PLE reading the
+// chunk's token ids, QSA attending densely): the base it writes in BF16 sits no further from the F32 model than the
+// resident BF16 model on the GPU does (this random checkpoint amplifies BF16 error).
+async fn flash_next_streams_its_layers_as_the_resident_model_scores() -> anyhow::Result<()> {
+    use inference_nn::logits_reference::{KldBase, KldBaseJob};
+    if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let checkpoint = tiny_flash_next(DENSE_BUDGET)?;
+    let dir = tempfile::tempdir()?;
+    let text = dir.path().join("text.txt");
+    std::fs::write(&text, STREAM_TEXT.repeat(STREAM_TEXT_REPEATS))?;
+    let job = dir.path().join("job");
+    KldBaseJob {
+        text,
+        n_ctx: STREAM_CTX,
+        chunks: STREAM_CHUNKS,
+    }
+    .write(&job)?;
+    let base_path = dir.path().join("base.kld");
+    let path = checkpoint.path().to_string_lossy().to_string();
+    // the streamed GDN kernels run BF16
+    TextModelBuilder::new(&path)
+        .with_dtype(ModelDType::BF16)
+        .with_force_cpu()
+        .with_calibration_file(job)
+        .with_hessians_out(base_path.clone())
+        .build()
+        .await?;
+    let mut base = KldBase::open(&base_path)?;
+    anyhow::ensure!(
+        base.n_chunk == STREAM_CHUNKS,
+        "{} chunks written",
+        base.n_chunk
+    );
+    // a Hessian collection over the same text streams alike, PLE's projections and the head (over the mixer's
+    // collapsed width) among them
+    let hessians = dir.path().join("hessians");
+    TextModelBuilder::new(&path)
+        .with_dtype(ModelDType::BF16)
+        .with_force_cpu()
+        .with_calibration_file(dir.path().join("text.txt"))
+        .with_hessians_out(hessians.clone())
+        .build()
+        .await?;
+    let head = inference_tensor::safetensors::load(
+        hessians.join("lm_head.safetensors"),
+        &inference_tensor::Device::Cpu,
+    )?;
+    let head_dims = head["hin"].dims().to_vec();
+    anyhow::ensure!(
+        head_dims == [HIDDEN, HIDDEN],
+        "the head's Hessian is {head_dims:?}"
+    );
+    anyhow::ensure!(
+        std::fs::read_dir(&hessians)?
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".ple.")),
+        "no PLE Hessian written"
+    );
+    let request =
+        |tokens: &[u32], reference: Option<inference::LogitsReference>| PromptLogitsRequest {
+            output: if reference.is_some() {
+                inference::LogitsOutput::Logprobs
+            } else {
+                inference::LogitsOutput::Logits
+            },
+            reference,
+            model: None,
+            prompt: PromptInput::Tokens(tokens.to_vec()),
+            audio: Vec::new(),
+        };
+    let reference = TextModelBuilder::new(&path)
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .build()
+        .await?;
+    // each chunk ran from the BOS where encoding adds one, as llama-perplexity's do
+    let bos = reference
+        .tokenize(inference_api::operations::TokenizeRequest {
+            model: None,
+            text: String::new(),
+            add_special_tokens: true,
+        })
+        .await?
+        .tokens
+        .first()
+        .copied();
+    let chunks = base
+        .tokens
+        .chunks(base.n_ctx)
+        .map(|chunk| {
+            let mut chunk = chunk.to_vec();
+            if let Some(bos) = bos {
+                chunk[0] = bos;
+            }
+            chunk
+        })
+        .collect::<Vec<_>>();
+    let mut streamed = Vec::new();
+    let mut expected = Vec::new();
+    for chunk in &chunks {
+        let scored = reference
+            .prompt_logits(request(chunk, Some(base.next_chunk()?)))
+            .await?;
+        streamed.extend(
+            scored
+                .divergence
+                .ok_or_else(|| anyhow::anyhow!("no divergence"))?
+                .kld,
+        );
+        let scored = reference.prompt_logits(request(chunk, None)).await?;
+        expected.push((
+            scored.vocab_size,
+            scored.logits.ok_or_else(|| anyhow::anyhow!("no logits"))?,
+        ));
+    }
+    drop(reference);
+    let gpu = TextModelBuilder::new(&path)
+        .with_dtype(ModelDType::BF16)
+        .build()
+        .await?;
+    let mut resident = Vec::new();
+    for (chunk, (vocab, f32_logits)) in chunks.iter().zip(&expected) {
+        let scored = gpu.prompt_logits(request(chunk, None)).await?;
+        let logits = scored.logits.ok_or_else(|| anyhow::anyhow!("no logits"))?;
+        // the rows a base records, the BF16 model's distribution taken as the reference as the streamed base's is
+        for row in STREAM_CTX / 2..STREAM_CTX - 1 {
+            let rows =
+                [&logits, f32_logits].map(|l| log_softmax(&l[row * vocab..(row + 1) * vocab]));
+            resident.push(
+                rows[0]
+                    .iter()
+                    .zip(&rows[1])
+                    .map(|(p, q)| p.exp() * (p - q))
+                    .sum::<f32>(),
+            );
+        }
+    }
+    // the median, since a position whose routes flip in BF16 dominates a mean
+    let median = |mut klds: Vec<f32>| {
+        klds.sort_by(f32::total_cmp);
+        klds[klds.len() / 2]
+    };
+    let (streamed, resident) = (median(streamed), median(resident));
+    anyhow::ensure!(
+        streamed <= resident * SPLIT_ERROR_RATIO,
+        "the streamed layers score worse: median KLD {streamed} from the F32 model against {resident} resident"
+    );
+    Ok(())
+}
+
+fn log_softmax(logits: &[f32]) -> Vec<f32> {
+    let max = logits.iter().copied().fold(f32::MIN, f32::max);
+    let log_sum = logits.iter().map(|l| (l - max).exp()).sum::<f32>().ln();
+    logits.iter().map(|l| l - max - log_sum).collect()
+}
+
 concurrent_cases!(
     concurrent_cases,
     [
@@ -799,5 +963,6 @@ concurrent_cases!(
         flash_next_prefix_hit_restores_the_ple_state: 360,
         flash_next_sparse_prefix_hit_restores_the_indexer_keys: 362,
         flash_next_isq_load_and_a_reload_of_its_uqff_decode_alike: 0,
+        flash_next_streams_its_layers_as_the_resident_model_scores: 100,
     ]
 );

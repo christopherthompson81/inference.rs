@@ -66,6 +66,10 @@ pub trait LayerStream: Sync {
 pub trait StreamedLayer: Send {
     /// The layer over one sequence `(1, tokens, hidden)` on its device, alone (causal, no cache).
     fn forward(&self, xs: &Tensor) -> inference_tensor::Result<Tensor>;
+    /// As [`Self::forward`] for a layer that also reads the token ids, `tokens[i]` those of row `i` of `xs`.
+    fn forward_tokens(&self, xs: &Tensor, _tokens: &[&[u32]]) -> inference_tensor::Result<Tensor> {
+        self.forward(xs)
+    }
     /// Its linears, captured unquantized under their checkpoint keys.
     fn modules(&self) -> &[inference_quant::TrackedModule];
 }

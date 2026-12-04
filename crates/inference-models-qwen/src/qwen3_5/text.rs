@@ -1549,9 +1549,13 @@ fn rotary_on(
     }
 }
 
-// what rebuilds one layer of a plain stack (RMS norms, no PLE, no QSA) on any device, for a converter streaming it
+// what rebuilds one layer of the stack on any device, for a converter streaming it
 pub(super) struct LayerRebuild {
     cfg: TextConfig,
+    ple: Option<(super::config::PleConfig, PleHash)>,
+    // the stack's root, for the final norm rebuilt beside the streamed states (a host load keeps its own on the host)
+    vb_m: ShardedVarBuilder,
+    device_norm: Mutex<Option<(inference_tensor::DeviceLocation, Arc<OutputNorm>)>>,
     vb_l: ShardedVarBuilder,
     // the embedding's path, the head's when untied, and the embedding's dtype, for a converter building them from
     // another checkpoint
@@ -1564,6 +1568,30 @@ pub(super) struct LayerRebuild {
 }
 
 impl LayerRebuild {
+    // the final norm on `device`, built there once
+    fn norm_on(&self, device: &Device) -> Result<Arc<OutputNorm>> {
+        let mut cached = self.device_norm.lock().expect("device norm poisoned");
+        if let Some((location, norm)) = cached.as_ref()
+            && *location == device.location()
+        {
+            return Ok(norm.clone());
+        }
+        let vb = self.vb_m.clone().set_device(device.clone());
+        let norm = Arc::new(match self.cfg.hyper_connections() {
+            Some(hc) => {
+                let vb = vb.pp("hyper_connection_mixer");
+                OutputNorm::Mixer(GatedResidual::load(&self.cfg, hc, vb.clone(), vb, false)?)
+            }
+            None => OutputNorm::Rms(GemmaRmsNorm::new(
+                self.cfg.hidden_size,
+                self.cfg.rms_norm_eps,
+                vb.pp("norm"),
+            )?),
+        });
+        *cached = Some((device.location(), norm.clone()));
+        Ok(norm)
+    }
+
     // layer `layer_idx` on `device` from `vb_l` (the stack's own, or another checkpoint's under the same path), with
     // the modules it added to its tracker taken back out of it
     fn layer(
@@ -1590,7 +1618,7 @@ impl LayerRebuild {
             // paged attention runs a lone prompt from its mask, where the plain path needs a KV cache
             paged: true,
             mtp: self.mtp,
-            ple: None,
+            ple: self.ple.as_ref(),
         }
         .layer(layer_idx)?;
         let modules = vb_l.tracker().get().split_off(before);
@@ -1610,6 +1638,35 @@ struct StreamedQwenLayer {
 
 impl crate::model::StreamedLayer for StreamedQwenLayer {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        if self.layer.ple.is_some() {
+            inference_tensor::bail!("a PLE layer streams with its token ids");
+        }
+        self.forward_body(xs)
+    }
+
+    fn forward_tokens(&self, xs: &Tensor, tokens: &[&[u32]]) -> Result<Tensor> {
+        let Some(ple) = &self.layer.ple else {
+            return self.forward_body(xs);
+        };
+        let window = crate::model::TokenWindow {
+            rows: tokens
+                .iter()
+                .map(|ids| crate::model::TokenWindowRow {
+                    tokens: ids.to_vec(),
+                    preceding: 0,
+                })
+                .collect(),
+        };
+        self.forward_body(&(xs + ple.forward_alone(xs, &window)?)?)
+    }
+
+    fn modules(&self) -> &[inference_quant::TrackedModule] {
+        &self.modules
+    }
+}
+
+impl StreamedQwenLayer {
+    fn forward_body(&self, xs: &Tensor) -> Result<Tensor> {
         let (batch, tokens) = (xs.dim(0)?, xs.dim(1)?);
         let _span = inference_tensor::profile::span(
             match &self.layer.layer_impl {
@@ -1661,10 +1718,6 @@ impl crate::model::StreamedLayer for StreamedQwenLayer {
             }
         }
     }
-
-    fn modules(&self) -> &[inference_quant::TrackedModule] {
-        &self.modules
-    }
 }
 
 impl crate::model::LayerStream for Qwen3_5TextModel {
@@ -1673,7 +1726,7 @@ impl crate::model::LayerStream for Qwen3_5TextModel {
     }
 
     fn embed(&self, ids: &Tensor) -> Result<Tensor> {
-        self.embed_tokens(ids)
+        self.embed_tokens(ids)?.repeat((1, 1, self.hyper_streams))
     }
 
     fn build_layer(
@@ -1715,8 +1768,13 @@ impl crate::model::LayerStream for Qwen3_5TextModel {
             None,
             &cfg.quantization_config,
         )?;
+        let streams = cfg.hyper_connections().map_or(1, |hc| hc.streams);
         ids.iter()
-            .map(|ids| embedding.embedding_forward(ids, rebuild.dtype))
+            .map(|ids| {
+                embedding
+                    .embedding_forward(ids, rebuild.dtype)?
+                    .repeat((1, 1, streams))
+            })
             .collect()
     }
 
@@ -1752,7 +1810,13 @@ impl crate::model::LayerStream for Qwen3_5TextModel {
     }
 
     fn final_norm(&self, xs: &Tensor) -> Result<Tensor> {
-        self.norm.forward(&xs.to_device(&self.device)?)
+        match &self.rebuild {
+            // streamed states stay on their device rather than crossing to a host load's norm
+            Some(rebuild) if xs.device().is_cuda() && !self.device.same_device(xs.device()) => {
+                rebuild.norm_on(xs.device())?.forward(xs)
+            }
+            _ => self.norm.forward(&xs.to_device(&self.device)?),
+        }
     }
 
     fn head(&self) -> Arc<dyn QuantMethod> {
@@ -2018,21 +2082,22 @@ impl Qwen3_5TextModel {
             mtp: mtp.is_some(),
             ple,
         };
-        let rebuild =
-            (cfg.hyper_connections().is_none() && ple.is_none() && qsa.is_none()).then(|| {
-                LayerRebuild {
-                    cfg: cfg.clone(),
-                    vb_l: vb_l.clone(),
-                    embed_prefix: vb_m.pp("embed_tokens").prefix(),
-                    head_prefix: (!tie).then(|| vb.pp("lm_head").prefix()),
-                    dtype: vb.dtype(),
-                    layer_types: layer_types.clone(),
-                    mtp: mtp.is_some(),
-                    yarn: yarn_rope_config.clone(),
-                }
-            });
+        // QSA runs dense in a streamed layer: it attends one chunk with no cache
+        let rebuild = Some(LayerRebuild {
+            cfg: cfg.clone(),
+            ple: ple.cloned(),
+            vb_m: vb_m.clone(),
+            device_norm: Mutex::new(None),
+            vb_l: vb_l.clone(),
+            embed_prefix: vb_m.pp("embed_tokens").prefix(),
+            head_prefix: (!tie).then(|| vb.pp("lm_head").prefix()),
+            dtype: vb.dtype(),
+            layer_types: layer_types.clone(),
+            mtp: mtp.is_some(),
+            yarn: yarn_rope_config.clone(),
+        });
         // a converter streaming the model rebuilds each layer on its device, so the host load builds none
-        let streamed = rebuild.is_some() && inference_nn::decoder::layers_streamed();
+        let streamed = inference_nn::decoder::layers_streamed();
         let layers = if streamed {
             Vec::new()
         } else {

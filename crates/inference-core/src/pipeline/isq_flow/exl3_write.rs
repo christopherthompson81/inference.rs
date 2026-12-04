@@ -550,13 +550,15 @@ fn write_streamed(
     let gpu = Device::new_cuda(0)?;
     let mut ranges = layer_ranges(weights)?;
     let mut states = Vec::new();
+    let mut chunk_ids = Vec::new();
     for chunk in tokens.chunks(CALIBRATION_CHUNK_SIZE) {
         let ids = ctx
             .bos_tok_id
             .into_iter()
             .chain(chunk.iter().copied())
             .collect::<Vec<_>>();
-        states.push(stream.embed(&Tensor::new(ids, &Device::Cpu)?.unsqueeze(0)?)?);
+        states.push(stream.embed(&Tensor::new(ids.as_slice(), &Device::Cpu)?.unsqueeze(0)?)?);
+        chunk_ids.push(ids);
     }
     let layers = stream.num_layers();
     info!(
@@ -595,8 +597,8 @@ fn write_streamed(
                 module.ct.begin_track_hessian()?;
             }
         }
-        for state in &states {
-            layer.forward(&state.to_device(&gpu)?)?;
+        for (state, ids) in states.iter().zip(&chunk_ids) {
+            layer.forward_tokens(&state.to_device(&gpu)?, &[ids])?;
         }
         let mut hessians = vec![None; group.len()];
         for (i, module) in group.iter().enumerate() {
@@ -613,9 +615,9 @@ fn write_streamed(
                 encoder.module(module, hessian, &mut tensors)?;
             }
         }
-        for state in &mut states {
+        for (state, ids) in states.iter_mut().zip(&chunk_ids) {
             *state = layer
-                .forward(&state.to_device(&gpu)?)?
+                .forward_tokens(&state.to_device(&gpu)?, &[ids])?
                 .to_device(&Device::Cpu)?;
         }
         drop(group);
@@ -642,7 +644,7 @@ fn write_streamed(
     let mut rows = 0;
     for state in &states {
         let xs = stream
-            .final_norm(state)?
+            .final_norm(&state.to_device(&gpu)?)?
             .to_device(&gpu)?
             .to_dtype(inference_tensor::DType::F32)?
             .reshape(((), in_dim))?;
@@ -948,6 +950,7 @@ fn join_writer(writer: std::thread::JoinHandle<Result<()>>) -> Result<()> {
 fn forward_batched(
     layer: &dyn inference_nn::model::StreamedLayer,
     states: &[Tensor],
+    chunks: &[Vec<u32>],
     gpu: &Device,
     resident: bool,
 ) -> Result<Vec<Tensor>> {
@@ -966,7 +969,8 @@ fn forward_batched(
                 .collect::<inference_tensor::Result<Vec<_>>>()?,
             0,
         )?;
-        let ys = layer.forward(&xs)?;
+        let tokens = chunks[i..j].iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let ys = layer.forward_tokens(&xs, &tokens)?;
         for k in 0..j - i {
             let y = ys.narrow(0, k, 1)?;
             out.push(if resident {
@@ -1204,13 +1208,13 @@ fn run_streamed(
             // dominate. Batching moves the BF16 sums, so a base is written and scored batched alike
             let batched = twin_layer.is_none() && pairs.is_empty() && router_dump.is_none();
             if batched {
-                states = forward_batched(&*layer, &states, &gpu, resident)?;
+                states = forward_batched(&*layer, &states, &chunks, &gpu, resident)?;
             }
             for (i, state) in states.iter_mut().enumerate().filter(|_| !batched) {
                 if twin_layer.is_some() && !free_routes {
                     inference_nn::ops::record_routes();
                 }
-                let next = layer.forward(&state.to_device(&gpu)?)?;
+                let next = layer.forward_tokens(&state.to_device(&gpu)?, &[&chunks[i]])?;
                 *state = if resident {
                     next
                 } else {
@@ -1221,7 +1225,8 @@ fn run_streamed(
                         inference_nn::ops::replay_routes(inference_nn::ops::take_recorded_routes());
                     }
                     let twin_state = &mut twin_states[i];
-                    let next = twin_layer.forward(&twin_state.to_device(&gpu)?);
+                    let next =
+                        twin_layer.forward_tokens(&twin_state.to_device(&gpu)?, &[&chunks[i]]);
                     inference_nn::ops::stop_replaying_routes();
                     *twin_state = if resident {
                         next?
@@ -1269,7 +1274,7 @@ fn run_streamed(
                     .then(|| stream.build_layer_from(layer_idx, &gpu, &candidate.weights))
                     .transpose()?;
                 let run_layer = own_layer.as_deref().unwrap_or(&*layer);
-                *own_states = Some(forward_batched(run_layer, &input, &gpu, resident)?);
+                *own_states = Some(forward_batched(run_layer, &input, &chunks, &gpu, resident)?);
             }
             drop(forward_span);
             let hessians_span = profile::span("stream.hessians", Some(&gpu));
@@ -1333,19 +1338,24 @@ fn run_streamed(
     }
     match &mut run {
         StreamedRun::Collect(dir) => {
-            let in_dim = states[0].dim(states[0].rank() - 1)?;
-            let mut hessian = Tensor::zeros((in_dim, in_dim), inference_tensor::DType::F32, &gpu)?;
+            // the head reads the final norm's width, which a hyper-connection mixer narrows from the states'
+            let mut hessian: Option<Tensor> = None;
             let mut rows = 0;
             for state in &states {
                 let xs = stream
-                    .final_norm(state)?
+                    .final_norm(&state.to_device(&gpu)?)?
                     .to_device(&gpu)?
-                    .to_dtype(inference_tensor::DType::F32)?
-                    .reshape(((), in_dim))?;
+                    .to_dtype(inference_tensor::DType::F32)?;
+                let xs = xs.reshape(((), xs.dim(xs.rank() - 1)?))?;
                 rows += xs.dim(0)?;
-                hessian = (hessian + xs.t()?.matmul(&xs)?)?;
+                let moment = xs.t()?.matmul(&xs)?;
+                hessian = Some(match hessian {
+                    Some(sum) => (sum + moment)?,
+                    None => moment,
+                });
             }
-            let hessian = (hessian / f64::from(u32::try_from(rows)?))?;
+            let hessian =
+                (hessian.context("no calibration states")? / f64::from(u32::try_from(rows)?))?;
             save_hessian(dir, HEAD, hessian.to_device(&Device::Cpu)?)?;
             info!("Wrote the Hessians to `{}`.", dir.display());
         }
@@ -1412,7 +1422,7 @@ fn write_base_states(
         let first = tokens.len() / 2;
         let rows = tokens.len() - 1 - first;
         let xs = stream
-            .final_norm(state)?
+            .final_norm(&state.to_device(gpu)?)?
             .to_device(gpu)?
             .to_dtype(DType::BF16)?
             .squeeze(0)?
@@ -1471,7 +1481,7 @@ fn score_states(
             for ((run, head), score) in runs.iter().zip(&heads).zip(&mut scores) {
                 let head_span = profile::span("score.head", Some(gpu));
                 let xs = stream
-                    .final_norm(&run.states[c])?
+                    .final_norm(&run.states[c].to_device(gpu)?)?
                     .to_device(gpu)?
                     .to_dtype(DType::BF16)?
                     .squeeze(0)?;
@@ -1590,7 +1600,7 @@ fn stream_logits(
     let mut late = Vec::new();
     for (i, state) in states.iter().enumerate() {
         let xs = stream
-            .final_norm(state)?
+            .final_norm(&state.to_device(gpu)?)?
             .to_device(gpu)?
             .to_dtype(DType::BF16)?
             .squeeze(0)?;
