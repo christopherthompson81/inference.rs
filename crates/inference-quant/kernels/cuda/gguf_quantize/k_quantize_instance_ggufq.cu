@@ -4,128 +4,16 @@
 // `to_float` computes them), which GPTQ's feedback carries on. Kernels: a thread per 16-value Q6_K sub-block (its
 // scale search and level refinement), a thread per 256-value super-block (the f16 and 8-bit scales, the levels
 // against them, the packing); a thread per Q8_0 block.
-#include "iq4k_common.cuh"
+#include "qx_quants.cuh"
 
 #define Q6K_SUB 16
 #define Q6K_NMAX 32
 #define Q6K_BYTES (QK_K / 2 + QK_K / 4 + QK_K / 16 + 2)
 #define Q6K_SCALE_RANGE 128.0f
 #define Q6K_SCALE_MAX 127
-#define QX_TRIES 9
-#define GROUP_MAX_EPS 1e-15f
 #define Q8_0_BLOCK 32
 #define Q8_0_BYTES (2 + Q8_0_BLOCK)
 #define Q8_0_MAX 127.0f
-// the NaN x86's FMA returns for inf * 0 (the "indefinite"), whose bits the scale rounding reads
-#define X86_NAN_BITS 0xffc00000u
-
-// ggml's nearest_int(a * b), the product fused into the rounding add as ik_llama.cpp's build fuses it
-static __device__ __forceinline__ int nearest_int_fma(float a, float b) {
-    const float v = __fmaf_rn(a, b, ROUNDING_MAGIC);
-    const unsigned bits = isnan(v) ? X86_NAN_BITS : __float_as_uint(v);
-    return (int)(bits & 0x007fffffu) - 0x00400000;
-}
-
-static __device__ __forceinline__ int q6k_level(float iscale, float v) {
-    const int l = nearest_int_fma(iscale, v);
-    return l < -Q6K_NMAX ? -Q6K_NMAX : (l > Q6K_NMAX - 1 ? Q6K_NMAX - 1 : l);
-}
-
-// a scale's weighted sums of l * x and l^2: fused as the first pass's are, or each product rounded as the tries' are
-template <bool FUSED>
-static __device__ void q6k_sums(const float* x, const float* w, float iscale, float* sumlx, float* suml2) {
-    float sx = 0.0f, s2 = 0.0f;
-    for (int i = 0; i < Q6K_SUB; ++i) {
-        const float l = (float)q6k_level(iscale, x[i]);
-        if (FUSED) {
-            sx = __fmaf_rn(__fmul_rn(w[i], x[i]), l, sx);
-            s2 = __fmaf_rn(__fmul_rn(w[i], l), l, s2);
-        } else {
-            sx = __fadd_rn(__fmul_rn(__fmul_rn(w[i], x[i]), l), sx);
-            s2 = __fadd_rn(__fmul_rn(__fmul_rn(w[i], l), l), s2);
-        }
-    }
-    *sumlx = sx;
-    *suml2 = s2;
-}
-
-// ik_llama.cpp's make_qx_quants(16, 32, x, L, 1, qw): the max scale and its nudges from both ends, then single levels
-// moved a step along the largest weighted gradient while the fit improves
-static __device__ float q6k_sub_scale(const float* x, const float* w, int8_t* ls) {
-    float max = 0.0f, amax = 0.0f;
-    for (int i = 0; i < Q6K_SUB; ++i) {
-        if (fabsf(x[i]) > amax) {
-            amax = fabsf(x[i]);
-            max = x[i];
-        }
-    }
-    if (amax < GROUP_MAX_EPS) {
-        for (int i = 0; i < Q6K_SUB; ++i) ls[i] = 0;
-        return 0.0f;
-    }
-    float iscale = __fdiv_rn(-(float)Q6K_NMAX, max);
-    float sumlx, suml2;
-    q6k_sums<true>(x, w, iscale, &sumlx, &suml2);
-    for (int i = 0; i < Q6K_SUB; ++i) ls[i] = (int8_t)(Q6K_NMAX + q6k_level(iscale, x[i]));
-    float scale = suml2 != 0.0f ? __fdiv_rn(sumlx, suml2) : 0.0f;
-    float best = __fmul_rn(scale, sumlx);
-    float best_sumlx = sumlx, best_suml2 = suml2;
-    for (int is = -QX_TRIES; is <= QX_TRIES; ++is) {
-        const float tenths = (float)is;
-        const float tries[2] = {__fdiv_rn(-__fmaf_rn(0.1f, tenths, (float)Q6K_NMAX), max),
-                                __fdiv_rn(__fmaf_rn(0.1f, tenths, (float)(Q6K_NMAX - 1)), max)};
-        for (int c = 0; c < 2; ++c) {
-            iscale = tries[c];
-            q6k_sums<false>(x, w, iscale, &sumlx, &suml2);
-            if (suml2 > 0.0f && __fmul_rn(sumlx, sumlx) > __fmul_rn(best, suml2)) {
-                for (int i = 0; i < Q6K_SUB; ++i) ls[i] = (int8_t)(Q6K_NMAX + q6k_level(iscale, x[i]));
-                scale = __fdiv_rn(sumlx, suml2);
-                best = __fmul_rn(scale, sumlx);
-                best_sumlx = sumlx;
-                best_suml2 = suml2;
-            }
-        }
-    }
-    sumlx = best_sumlx;
-    suml2 = best_suml2;
-    for (int step = 0; step < Q6K_SUB * (2 * Q6K_NMAX - 1); ++step) {
-        float abs_gmax = 0.0f, gmax = 0.0f;
-        int best_j = -1;
-        for (int j = 0; j < Q6K_SUB; ++j) {
-            const int l = ls[j] - Q6K_NMAX;
-            const float g = __fmul_rn(__fmul_rn(scale, w[j]), __fmaf_rn(-scale, (float)l, x[j]));
-            const bool movable = (g > 0.0f && l < Q6K_NMAX - 1) || (g < 0.0f && l > -Q6K_NMAX);
-            if (movable && fabsf(g) > abs_gmax) {
-                abs_gmax = fabsf(g);
-                gmax = g;
-                best_j = j;
-            }
-        }
-        if (best_j < 0) break;
-        const float wj = w[best_j];
-        int l = ls[best_j] - Q6K_NMAX;
-        float new_sumlx, new_suml2;
-        if (gmax > 0.0f) {
-            ++l;
-            new_sumlx = __fadd_rn(sumlx, __fmul_rn(wj, x[best_j]));
-            new_suml2 = __fmaf_rn(wj, (float)(2 * l - 1), suml2);
-        } else {
-            --l;
-            new_sumlx = __fsub_rn(sumlx, __fmul_rn(wj, x[best_j]));
-            new_suml2 = __fmaf_rn(-wj, (float)(2 * l + 1), suml2);
-        }
-        if (new_suml2 > 0.0f && __fmul_rn(new_sumlx, new_sumlx) > __fmul_rn(best, new_suml2)) {
-            sumlx = new_sumlx;
-            suml2 = new_suml2;
-            scale = __fdiv_rn(sumlx, suml2);
-            best = __fmul_rn(scale, sumlx);
-            ls[best_j] = (int8_t)(l + Q6K_NMAX);
-        } else {
-            break;
-        }
-    }
-    return scale;
-}
 
 static __global__ void q6k_search(const float* x, const float* importance, int64_t rows_per_importance, int64_t subs,
                                   int cols, int8_t* ls, float* scales) {
@@ -139,7 +27,7 @@ static __global__ void q6k_search(const float* x, const float* importance, int64
     // without an importance, make_qx_quants weighs each value by its square
     const float* qw = importance ? importance + (row / rows_per_importance) * cols + col : nullptr;
     for (int i = 0; i < Q6K_SUB; ++i) w[i] = qw ? qw[i] : __fmul_rn(xs[i], xs[i]);
-    scales[s] = q6k_sub_scale(xs, w, ls + s * Q6K_SUB);
+    scales[s] = qx_scale<Q6K_SUB, Q6K_NMAX>(xs, w, ls + s * Q6K_SUB);
 }
 
 static __device__ __forceinline__ float f16_bits_to_float(uint16_t h) {

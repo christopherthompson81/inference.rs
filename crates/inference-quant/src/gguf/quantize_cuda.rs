@@ -14,6 +14,10 @@ const BLOCK_IQ4_KS: usize = QK_K / BLOCK + QK_K / 2;
 const BLOCK_IQ4_KSS: usize = QK_K / 2;
 const BLOCK_IQ4_XS: usize = 2 + 2 + QK_K / 64 + QK_K / 2;
 const BLOCK_IQ4_NL: usize = 2 + BLOCK / 2;
+const BLOCK_Q4_0: usize = 2 + BLOCK / 2;
+const BLOCK_Q5_0: usize = 2 + 4 + BLOCK / 2;
+const BLOCK_Q4_1: usize = 2 + 2 + BLOCK / 2;
+const BLOCK_Q5_1: usize = 2 + 2 + 4 + BLOCK / 2;
 const F16_ROW_HEADER: usize = 2;
 const BLOCK_IQ3_KS: usize = 102;
 const BLOCK_Q6K: usize = 210;
@@ -67,6 +71,20 @@ inference_tensor::kernel_library! {
             out: *mut u8,
             stream: inference_tensor::cuda::cudarc::driver::sys::CUstream,
         ) -> i32;
+
+        /// As `launch_iq4_nl_quantize`, for Q4_0, Q5_0, Q4_1 and Q5_1 (`row_d` holds each row's sigma2).
+        fn launch_q4_1_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_q5_1_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_q4_0_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_q5_0_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
 
         /// As `launch_iq4_ks_quantize`, for IQ4_NL (rows of whole 32-value blocks; only `x` and `out` are used).
         fn launch_iq4_nl_quantize(
@@ -190,6 +208,10 @@ fn kernels(ty: GgufType, cols: usize) -> Option<(Launch, usize, usize)> {
         ),
         GgufType::Iq4Xs => (launch_iq4_xs_quantize, cols / QK_K * BLOCK_IQ4_XS, QK_K),
         GgufType::Iq4Nl => (launch_iq4_nl_quantize, cols / BLOCK * BLOCK_IQ4_NL, BLOCK),
+        GgufType::Q4_0 => (launch_q4_0_quantize, cols / BLOCK * BLOCK_Q4_0, BLOCK),
+        GgufType::Q5_0 => (launch_q5_0_quantize, cols / BLOCK * BLOCK_Q5_0, BLOCK),
+        GgufType::Q4_1 => (launch_q4_1_quantize, cols / BLOCK * BLOCK_Q4_1, BLOCK),
+        GgufType::Q5_1 => (launch_q5_1_quantize, cols / BLOCK * BLOCK_Q5_1, BLOCK),
         GgufType::Iq3Ks => (
             launch_iq3_ks_quantize,
             F16_ROW_HEADER + cols / QK_K * BLOCK_IQ3_KS,
@@ -816,9 +838,48 @@ mod tests {
         Ok(())
     }
 
+    // the 32-value block types `quantize_blocks` writes on the CPU, with and without an imatrix, from f32 and bf16 rows
+    fn legacy_blocks_match_the_cpu() -> Result<()> {
+        use inference_tensor::quantized::{GgmlDType, quantize_blocks};
+        let Device::Cuda(dev) = Device::new_cuda(0)? else {
+            unreachable!("a CUDA device")
+        };
+        for (ty, dtype) in [
+            (GgufType::Q4_0, GgmlDType::Q4_0),
+            (GgufType::Q5_0, GgmlDType::Q5_0),
+            (GgufType::Q4_1, GgmlDType::Q4_1),
+            (GgufType::Q5_1, GgmlDType::Q5_1),
+        ] {
+            for (rows, cols, seed) in [(64, 4096, 1), (9, NARROW_COLS, 2), (17, 2048, 3)] {
+                let (values, imatrix) = layer(rows, cols, seed);
+                for w in [None, Some(imatrix.as_slice())] {
+                    let cpu = quantize_blocks(dtype, &values, w, cols, Quantizer::IkLlama)?;
+                    let gpu = quantize_rows(&dev, ty, cols, GGML_F32, &bytes(&values), w, rows)?;
+                    let differing = cpu.iter().zip(&gpu).filter(|(a, b)| a != b).count();
+                    assert_eq!(
+                        (gpu.len(), differing),
+                        (cpu.len(), 0),
+                        "{ty:?} {rows}x{cols}, imatrix {}",
+                        w.is_some()
+                    );
+                }
+                let halves: Vec<half::bf16> =
+                    values.iter().map(|&v| half::bf16::from_f32(v)).collect();
+                let widened: Vec<f32> = halves.iter().map(|h| h.to_f32()).collect();
+                let source: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+                let cpu =
+                    quantize_blocks(dtype, &widened, Some(&imatrix), cols, Quantizer::IkLlama)?;
+                let gpu = quantize_rows(&dev, ty, cols, GGML_BF16, &source, Some(&imatrix), rows)?;
+                assert!(cpu == gpu, "{ty:?} {rows}x{cols}: bf16 rows");
+            }
+        }
+        Ok(())
+    }
+
     inference_tensor::gpu_cases!(
         cuda_cases,
         [
+            legacy_blocks_match_the_cpu,
             matches_the_cpu_port,
             weighs_each_expert_by_its_slice,
             reads_bf16_rows,
