@@ -1126,7 +1126,12 @@ pub(crate) fn resolve_map_setting(
         moe_expert_cache: planned_moe_expert_cache.or(sizing.moe_expert_cache),
         ..sizing
     };
-    reserve_speculative_rows(paged_attn_config, sizing.loader, sizing.config)?;
+    reserve_speculative_rows(
+        paged_attn_config,
+        sizing.loader,
+        sizing.config,
+        &available_devices[0],
+    )?;
     let (loader, config) = (sizing.loader, sizing.config);
     let super::isq_flow::AutoDeviceMapSizes {
         layer_sizes_in_bytes,
@@ -1980,11 +1985,13 @@ mod expert_slot_plan_tests {
 }
 
 // a verify step's rows past the first, in every graph the decode step captures (one a batch bucket up to the serving
-// capacity), which hold them after the paged cache is sized
+// capacity), and a recurrent target's per-sequence replay state beside each graph, which hold them after the paged
+// cache is sized
 fn reserve_speculative_rows(
     paged_attn_config: &mut Option<crate::paged_attention::PagedAttentionConfig>,
     loader: &dyn crate::pipeline::loaders::DeviceMappedModelLoader,
     config: &str,
+    device: &Device,
 ) -> anyhow::Result<()> {
     let Some(cfg) = paged_attn_config.as_mut() else {
         return Ok(());
@@ -1993,14 +2000,25 @@ fn reserve_speculative_rows(
     if rows <= 1 {
         return Ok(());
     }
-    let Some(row_bytes) = loader.speculative_row_bytes(config)? else {
+    let row_bytes = loader.speculative_row_bytes(config)?.unwrap_or(0);
+    // a verify graph keeps each sequence's starting recurrent state, which a rejected tail replays from; with
+    // checkpoint lanes it logs transitions instead (about a MiB)
+    let state_bytes =
+        if cfg!(feature = "cuda") && device.is_cuda() && cfg.recurrent_checkpoint_lanes <= 1 {
+            loader
+                .model_config_for(config, device, Some(cfg.kv_layout()))?
+                .recurrent_state_bytes_per_sequence()
+        } else {
+            0
+        };
+    if row_bytes == 0 && state_bytes == 0 {
         return Ok(());
-    };
+    }
     let serving = cfg.serving_capacity.unwrap_or(1);
-    // each batch bucket's graph up to `max_batch` holds `rows - 1` extra rows a sequence
-    let graph_bytes = |rows: usize, max_batch: usize| -> anyhow::Result<usize> {
+    // the sequences summed over each batch bucket's graph up to `max_batch`
+    let graph_sequences = |rows: usize, max_batch: usize| -> usize {
         #[cfg(feature = "cuda")]
-        let graph_rows = (1..=max_batch)
+        let sequences = (1..=max_batch)
             .filter_map(|batch| {
                 inference_nn::cuda::graph_capture::cuda_graph_batch_bucket(
                     inference_nn::cuda::graph_capture::CudaGraphComponent::Target,
@@ -2012,27 +2030,67 @@ fn reserve_speculative_rows(
             .into_iter()
             .sum::<usize>();
         #[cfg(not(feature = "cuda"))]
-        let graph_rows = max_batch;
-        row_bytes
-            .checked_mul(rows - 1)
-            .and_then(|bytes| bytes.checked_mul(graph_rows))
-            .ok_or_else(|| anyhow::anyhow!("speculative row reservation overflow"))
+        let sequences = {
+            let _ = rows;
+            max_batch
+        };
+        sequences
     };
-    let mut bytes = graph_bytes(rows, serving)?;
+    let mut depths = vec![(rows, graph_sequences(rows, serving))];
     // an auto-depth target's shallower graphs too, which otherwise evict each other and the full depth's once the
     // cache has filled the card
     if cfg.speculative_auto_depth {
         let small_batches = serving.min(crate::speculative::AUTO_EXTRA_DEPTH_GRAPH_MAX_BATCH);
         for &depth in loader.speculative_auto_depths() {
             if depth > 0 && depth + 1 < rows {
-                bytes = bytes.saturating_add(graph_bytes(depth + 1, small_batches)?);
+                depths.push((depth + 1, graph_sequences(depth + 1, small_batches)));
             }
         }
     }
+    let row_part = depths
+        .iter()
+        .map(|&(rows, sequences)| row_bytes.saturating_mul(rows - 1).saturating_mul(sequences))
+        .fold(0usize, usize::saturating_add);
+    let state_part = speculative_state_bytes(
+        state_bytes,
+        depths.iter().map(|&(_, sequences)| sequences).sum(),
+        serving,
+        device,
+    )?;
+    let bytes = row_part.saturating_add(state_part);
     info!(
         mb = bytes.div_ceil(1024 * 1024),
+        state_mb = state_part.div_ceil(1024 * 1024),
         "Reserving speculative verify rows in the captured graphs"
     );
     *cfg = cfg.with_base_device_memory_reservation(bytes)?;
     Ok(())
+}
+
+// the replay states of `sequences` graph slots, up to what the graph cache keeps before it evicts (its largest entry
+// a `largest_batch` graph's)
+fn speculative_state_bytes(
+    state_bytes: usize,
+    sequences: usize,
+    largest_batch: usize,
+    device: &Device,
+) -> anyhow::Result<usize> {
+    if state_bytes == 0 {
+        return Ok(0);
+    }
+    let all = state_bytes.saturating_mul(sequences);
+    #[cfg(feature = "cuda")]
+    {
+        let total = crate::MemoryUsage.query(device)?.total();
+        let budget = crate::pipeline::cuda_graph::configured_spec_state_budget(
+            total,
+            state_bytes.saturating_mul(largest_batch),
+        );
+        Ok(all.min(budget))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (largest_batch, device);
+        Ok(all)
+    }
 }

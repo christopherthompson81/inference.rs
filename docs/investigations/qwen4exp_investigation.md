@@ -2128,3 +2128,92 @@ reasoning_effort=high same as no control
 ```
 The thinking tags (now special tokens) split into reasoning_content/content as before. The server held 23.7 GB at
 16K context with all experts resident; the MTP head and DFlash 2 drafter will need the context or the KV type traded.
+
+## Run 64 - 2026-12-03 23:05
+
+Question: does Qwen4's built-in MTP head (blk.40, in the UD-IQ4_XS main shards; the separate `MTP/` Q8_0 file holds
+the same 30 tensors) pay on the 3090?
+
+The head is Flash-Next's shape (QSA block with its own indexer, hc mixer `nextn.hc_head_*`), so `--mtp` loads it with
+no change. Two prompts (code, prose), thinking off, greedy, 600 tokens, each twice; `serve --max-seq-len 16384`.
+
+First pass with the default KV sizing: every MTP server failed its CUDA graph uploads (`CUDA graph upload failed
+CUDA_ERROR_OUT_OF_MEMORY`, then `Failed to bind CUDA context while restoring graph memory pool: INVALID_VALUE`), ran
+its steps eagerly, and at MTP 3 the first request returned 500 with that INVALID_VALUE (a sticky error from the failed
+upload surfacing in the next step). The KV filled the card (23.97 GB): the planner reserved 32 MB for runtime and
+activations, and nothing for verify rows. `reserve_external_mtp_memory_with_runtime` returns early for a built-in head,
+so `speculative_query_rows` stays 1 and `reserve_speculative_rows` skips; besides, only Inkling's loader implements
+`speculative_row_bytes`, so a Qwen3.5-family target reserves nothing for verify rows with any drafter.
+
+With the KV capped (`--pa-context-len 32768`, 21.4 GB plain, 22.8 GB with MTP), no upload failed (tok/s, two reps):
+```
+            code (600 tokens)   prose
+plain       142.9 / 143.1       143.2 / 143.1  (380 tokens)
+MTP 1       178.4 / 186.5       159.0 / 158.5  (308)
+MTP 2       188.7 / 192.4       157.9 / 158.2  (321)
+MTP 3       178.9 / 183.8       142.0 / 141.8  (321)
+```
+MTP 2 is best: +33% on code, +10% on prose. Engine log acceptance at MTP 2: 75-78% (length 2.5) on code, 54% (2.1) on
+prose. MTP outputs differ from plain greedy early (prose at token ~15, code at the `dict[str, dict[str, str]]`
+annotation); plain decode's top-2 margins there are 0.039 nats (" Here" vs " Your") and 0.044 (" str" vs " Any"): near
+ties the batched verify breaks the other way, as Flash-Next's (Run 15).
+
+Next: reserve verify rows for built-in MTP heads and size Qwen3.5 rows, so the default sizing leaves the graphs room;
+and a failed graph upload must not fail a later request.
+
+Where MTP 2's extra memory goes (`--pa-context-len 32768`, nvidia-smi MiB, desktop ~1 GB included):
+```
+         loaded   after a 200-token decode   after a 4K-token prompt
+plain    21364    21398                      22104
+MTP 2    22495    22710                      23414
+```
+At load +1131: the head's weights (blk.40, 566 MiB in this GGUF), its QSA layer's KV (+80 MB) and ~485 MiB of verify
+graphs captured at load; +215 more when the draft graphs capture on the first request. The GDN stash a verify row
+keeps is activations (~0.5 MB a row), not states, so the graph cost is not a per-row term of that kind. With the
+default sizing the planner already leaves the head's weights out of the KV (KV 3119 -> 2605 MB) but none of the ~700
+MiB of graphs, so they fail to upload once the KV fills the card.
+
+## Run 65 - 2026-12-04 00:10
+
+Question: what do MTP's verify graphs hold that the planner leaves out, and why did a failed upload fail a later
+request?
+
+Per-graph probes (free memory around each precapture; byte counts of each graph's speculative state as admitted),
+MTP 2, `--pa-context-len 32768`:
+```
+decode graph (1 token)     16-18 MiB each, batch buckets 1-4
+verify graph (3 tokens)    82 / 114 / 128-160 / 58-122 MiB  (bucket 1/2/3/4; no change at --pa-context-len 8192)
+speculative state          64 / 129 / 194 / 259 MiB in 183 tensors  (64 MiB per sequence)
+```
+64 MiB a sequence is one recurrent state: 30 GDN layers x 32 heads x 128 x 128 f32 (2 MiB a layer) plus conv rows.
+Qwen4's head verifies with one checkpoint lane (`speculative_storage=FullCheckpoints`), so a verify graph keeps each
+sequence's starting state to replay a rejected tail from. The Qwen3.8 27B with DFlash 2 (8 lanes, `TransitionLog`)
+keeps 0-1 MiB per graph instead, measured the same way.
+
+Fix:
+- `reserve_external_mtp_memory_with_runtime` gives a built-in head `speculative_query_rows = n_predict + 1` (it returned
+  early, so the planner never saw a verify step).
+- `reserve_speculative_rows` adds the replay states: `recurrent_state_bytes_per_sequence` x the sequences summed over
+  every verify graph's batch bucket, up to the graph cache's speculative-state budget, when the target has one
+  checkpoint lane. Loaders without `speculative_row_bytes` (Qwen3.5) no longer skip it.
+- A capture whose upload fails drops its outputs with `discard_unlaunched_capture_outputs` (quiet drop, then
+  `check_err`): the graph is destroyed before its outputs, whose frees then fail with INVALID_VALUE, which cudarc keeps
+  for the context's next call. That error is what failed the model step (target graph path) and the graph-pool restore
+  bind (MTP graph path). The decoder discards the captured speculative state of a failed capture the same way.
+
+Checks:
+```
+Qwen4 MTP 2, default sizing    Reserving speculative verify rows mb=621 state_mb=621; KV 67968 tokens (was 96960 with
+                               upload OOMs); no OOM, no 500; code 181-189, prose 149-150 tok/s
+Qwen4 MTP 3, default sizing    same reservation; no OOM, no 500; code 163-180, prose 130
+27B + DFlash 2 at 262K q3      no reservation (TransitionLog), 262112 tokens as before, 21.4 GB loaded
+upload failures injected       (temporary hack: upload() returned an error without uploading, uploads 0-2 or 9-11)
+  without the discard          4/4 requests 500
+  with it                      4/4 200, no kept-error logs
+```
+`unlaunched_capture_outputs_discard_without_a_kept_error` pins the drop-order premise and the discard;
+`builtin_mtp_sizes_its_verify_rows` the built-in rows.
+
+Left as found: at default sizing the server sits at the engine's free floor, so prompts reclaim captured graphs and the
+next decode recaptures bucket 1 (plain: 5 captures of it over 4 requests against 1 capped, ~2% slower; MTP 2 prose
+150 against 159 capped). That is the default cache's fill-to-floor design, not MTP's.

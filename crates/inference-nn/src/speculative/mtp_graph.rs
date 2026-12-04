@@ -9,11 +9,11 @@ use inference_tensor::{Device, Result, Tensor, TensorId, Var};
 use crate::cuda::graph_capture::{
     CudaGraphComponent, CudaGraphDispatchMode, CudaGraphDispatchReason, CudaGraphEvent,
     CudaGraphEventGuard, CudaGraphEvictionReason, CudaGraphHandle, CudaGraphHostStaging,
-    cuda_decode_graphs_enabled, disable_event_tracking_for_capture, end_cuda_capture_discard,
-    prepare_cuda_graph_memory_pool, record_cuda_graph_dispatch, record_cuda_graph_evictions,
-    record_cuda_graph_resident_entries, release_cuda_graph_resources,
-    restore_event_tracking_after_capture, take_cuda_graph_capacity_eviction,
-    trim_cuda_graph_memory,
+    cuda_decode_graphs_enabled, disable_event_tracking_for_capture,
+    discard_unlaunched_capture_outputs, end_cuda_capture_discard, prepare_cuda_graph_memory_pool,
+    record_cuda_graph_dispatch, record_cuda_graph_evictions, record_cuda_graph_resident_entries,
+    release_cuda_graph_resources, restore_event_tracking_after_capture,
+    take_cuda_graph_capacity_eviction, trim_cuda_graph_memory,
 };
 use crate::cuda::graph_metadata::{CudaDecodeGraphMetadataBuffers, CudaDecodeGraphMetadataInput};
 use crate::paged_attention::PagedAttentionInputMetadata;
@@ -205,7 +205,10 @@ impl MtpGraphEntry {
         let Some(graph) = graph? else {
             inference_tensor::bail!("MTP graph capture returned no graph");
         };
-        graph.upload()?;
+        if let Err(err) = graph.upload() {
+            discard_unlaunched_capture_outputs((output, graph), &stream);
+            return Err(err);
+        }
         Ok(Self {
             key,
             staging: CudaGraphHostStaging::new(stream)?,
