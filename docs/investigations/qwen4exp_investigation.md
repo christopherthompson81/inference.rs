@@ -2590,3 +2590,62 @@ up). R3 rebuilt as the deliverable.
 
 Also on the branch: GPU Q4_0/Q5_0/Q4_1/Q5_1 quantizers (byte-exact; make_qx_quants shared with Q6_K) and AVX2 IQ4_KS
 expert dots and tiles (8.42 GB/s a thread one row, 6.55 four rows; IQ4_KSS 5.87 / 6.63).
+
+## Run 82 - 2026-12-04 21:30
+
+Question: where does R3's KLD live, and what does each group above its type buy? One group at a time raised over R3
+(overlays without Hessians: Q8_0 needs none, and GPTQ on Q5_K experts runs out of device memory, below), scored on both
+bases. Resident scorer for the overlays that fit beside R3:
+```
+                                   wiki      rust      bytes
+R3                                 0.05519   0.02300
+down_exps IQ4_KS, no GPTQ          0.05588   0.02221   0       (control)
+down_exps Q5_K                     0.04812   0.01939   +1.5 GB
+shexp Q8_0                         0.05531   0.02256   +0.02 GB
+attn_qkv_gate Q8_0                 0.05456   0.02285   +0.2 GB
+token_embd + output Q8_0           0.05615   0.02294   +0.3 GB
+```
+The larger overlays do not fit beside R3 in 24 GB, and the resident scorer with part of the experts cached
+(`--moe-expert-cache 128`, then 64) failed: out of device memory, then "Internal server error", after running on one
+host thread at 100% with the GPU near idle (a separate bug in offloaded prompt chunks). The streamed scorer (one layer
+on the GPU at a time) scored them instead, paired against R3's own streamed score (which reads ~5% above the resident
+one: 0.0577-0.0579 wiki, 0.0240-0.0241 rust):
+```
+                                   wiki (streamed)        rust (streamed)        bytes     wiki dKLD per GB
+R3                                 0.05774                0.02395
+down_exps Q5_K                     0.04966  (-14%)        0.02084  (-13%)        +1.5 GB   0.0054
+down_exps Q8_0                     0.04624  (-20%)        0.01876  (-22%)        +5.3 GB   0.0022
+dense parts BF16                   0.05268  (-9%)         0.02217  (-7%)         +2.6 GB   0.0020
+gate/up experts Q8_0               0.04406  (-24%)        0.01849  (-23%)        +10.6 GB  0.0013
+```
+(`dense` = attention, GDN out/beta-alpha, the per-layer hyper-connection mixes, shared experts, token_embd, output: the
+final mixer excluded, which a streamed candidate cannot replace.) `down_exps` holds the cheapest KLD: Q5_K takes 13-16%
+off for 1.5 GB (resident and streamed agree), three to four times the gain per byte of any other move. Without GPTQ,
+`down_exps` at IQ4_KS reads slightly better on held-out rust than R3's GPTQ'd one (0.02221 vs 0.02300): its feedback
+may fit the calibration's domain. Next: R4 = R3 with down_exps Q5_K (~21.7 GB on the GPU; q8 KV keeps the context),
+its down with and without GPTQ once the Q5_K GPTQ path is fixed, then refine for where to pay for it.
+
+Bugs logged on the way: GPTQ with per-expert Hessians on a type the batched GPU path does not cover (Q5_K) falls back
+to 256 experts in parallel each on the GPU and runs out of device memory; the offloaded resident scorer fails on
+overlays (above).
+
+## Run 83 - 2026-12-04 22:30
+
+Fixes for Run 82's failures, each reproduced first:
+- GPTQ on Q5_K `down_exps` with per-expert Hessians: device memory jumped 3.5 -> 19 GB at once, then out of memory. The
+  per-expert fallback (types the batched GPU path does not cover) ran ~16 experts in parallel, each holding ~1.7 GB on
+  the GPU (2 rayon threads: 4.8 GB peak). On a GPU it now runs them one after another: blk.0 in 6 s, 3.7 GB peak.
+- The offloaded scorer's failures came from three places. (1) A stale example binary: built before the CPU IQ4_KS dot,
+  it saw R3's experts as not offloadable, sized the overlay model resident (25.5 GB) and mapped layers to the CPU;
+  rebuilt, `down_exps` Q8_0 over R3 at `--moe-expert-cache 64` scores 0.04372 resident, 1.7 s a chunk. (2) Experts with
+  no CPU kernel (Q4_1 / Q5_1 then) kept a requested cache the sizing never counted: the request is now dropped with a
+  warning, and Q4_1 / Q5_1 got CPU dots (`d q + m` through the activations' block sums), so every 32-value type
+  offloads. (3) Whole-prompt scoring on a device the weights or the expert cache fill: the head over 512 rows (0.5 GB of
+  f32 logits) and the API's softmax over them ran out of memory, the second redacted as "Internal server error" and never
+  logged. Both now fall back to the host only on running out of memory (the head in 64-row chunks), and a scoring
+  failure is logged and reported as a model failure.
+Checks: R3 alone 0.05519 at 0.2 s a chunk (unchanged); every expert Q5_1 over R3 (24.2 GB) at
+`--moe-expert-cache 64` 0.03922 (1.8 s a chunk), and with the planner's own cache 0.04005 (5.6 s): the offloaded
+experts' CPU dots quantize their activations to 8 bits, so the share computed on the CPU moves KLD slightly.
+Left as is: a whole MoE layer mapped to the CPU with expert types the CPU expert path cannot run (IQ5_KS and other
+ik types) still takes the generic gather path, which runs on one core.
