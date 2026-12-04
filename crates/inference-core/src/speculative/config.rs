@@ -163,8 +163,16 @@ pub fn reserve_external_mtp_memory_with_runtime(
     let Some(mtp_config) = mtp_config else {
         return Ok(Some(cache_config));
     };
+    // a built-in head's verify graphs hold the target's extra rows as an external drafter's do
     if mtp_config.is_builtin() {
-        return Ok(Some(cache_config));
+        let drafts = mtp_config
+            .n_predict
+            .unwrap_or(inference_nn::decoder::DEFAULT_MTP_N_PREDICT);
+        return Ok(Some(
+            cache_config
+                .with_speculative_query_rows(drafts + 1)
+                .with_speculative_auto_depth(mtp_config.auto_depth),
+        ));
     }
     let dtype = dtype.try_into_dtype(&[device])?;
     #[cfg_attr(
@@ -350,6 +358,29 @@ mod tests {
             error
                 .to_string()
                 .contains("paged attention device memory reservation overflow")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_mtp_sizes_its_verify_rows() -> anyhow::Result<()> {
+        let base = crate::PagedAttentionConfig::new(
+            None,
+            crate::MemoryGpuConfig::Utilization(0.9),
+            crate::PagedCacheType::Auto,
+        )?;
+        let rows = |n_predict| -> anyhow::Result<usize> {
+            let config = MtpConfig::builtin(n_predict);
+            Ok(
+                reserve_external_mtp_memory(Some(base), Some(&config), &DType::F32, &Device::Cpu)?
+                    .expect("cache config missing")
+                    .speculative_query_rows,
+            )
+        };
+        assert_eq!(rows(Some(3))?, 4);
+        assert_eq!(
+            rows(None)?,
+            inference_nn::decoder::DEFAULT_MTP_N_PREDICT + 1
         );
         Ok(())
     }

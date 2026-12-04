@@ -70,7 +70,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Qwen3NextForCausalLM` | Qwen3-Next, Qwen3-Coder-Next | <details><summary><code>Qwen/Qwen3-Next-80B-A3B-Instruct</code></summary><code>inference run -m Qwen/Qwen3-Next-80B-A3B-Instruct</code></details> |
 | `Qwen3_5ForCausalLM` | Qwen3.5 | No published example |
 | `Qwen3_5MoeForCausalLM` | Qwen3.5 MoE | No published example |
-| `Qwen4ExpForCausalLM` | Qwen3.8-Flash-Next | No published example |
+| `Qwen4ExpForCausalLM` | Qwen3.8-Flash-Next, Qwen4 MoE | No published example |
 | `OlmoForCausalLM` | OLMo 1 | <details><summary><code>allenai/OLMo-1B-0724-hf</code></summary><code>inference run -m allenai/OLMo-1B-0724-hf</code></details> |
 | `Olmo2ForCausalLM` | OLMo 2 | <details><summary><code>allenai/OLMo-2-0425-1B-Instruct</code></summary><code>inference run -m allenai/OLMo-2-0425-1B-Instruct</code></details> |
 | `Olmo3ForCausalLM` | Olmo 3 | <details><summary><code>allenai/Olmo-3-7B-Instruct</code></summary><code>inference run -m allenai/Olmo-3-7B-Instruct</code></details> |
@@ -119,7 +119,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `VibeVoiceAsrForConditionalGeneration` | VibeVoice-ASR (speaker-attributed, timed transcripts) | <details><summary><code>microsoft/VibeVoice-ASR-HF</code></summary><code>inference run -m microsoft/VibeVoice-ASR-HF</code></details> |
 | `Qwen3_5ForConditionalGeneration` | Qwen 3.5, Qwen 3.6 | <details><summary><code>Qwen/Qwen3.5-27B</code> (3.5), <code>Qwen/Qwen3.6-27B</code> (3.6)</summary><code>inference run -m Qwen/Qwen3.5-27B</code><br><code>inference run -m Qwen/Qwen3.6-27B</code></details> |
 | `Qwen3_5MoeForConditionalGeneration` | Qwen 3.5 MoE, Qwen 3.6 MoE | <details><summary><code>Qwen/Qwen3.5-35B-A3B</code> (3.5), <code>Qwen/Qwen3.6-35B-A3B</code> (3.6)</summary><code>inference run -m Qwen/Qwen3.5-35B-A3B</code><br><code>inference run -m Qwen/Qwen3.6-35B-A3B</code></details> |
-| `Qwen4ExpForConditionalGeneration` | Qwen3.8-Flash-Next | <details><summary><code>Qwen/Qwen3.8-Flash-Next</code></summary><code>inference run -m Qwen/Qwen3.8-Flash-Next</code></details> |
+| `Qwen4ExpForConditionalGeneration` | Qwen3.8-Flash-Next, Qwen4 MoE | <details><summary><code>Qwen/Qwen4-35B-A3B</code> (Qwen4), <code>Qwen/Qwen3.8-Flash-Next</code></summary><code>inference run -m Qwen/Qwen4-35B-A3B</code><br><code>inference run -m Qwen/Qwen3.8-Flash-Next</code></details> |
 | `VoxtralRealtimeForConditionalGeneration` | Voxtral Realtime | <details><summary><code>mistralai/Voxtral-Mini-4B-Realtime-2602</code></summary><code>inference run -m mistralai/Voxtral-Mini-4B-Realtime-2602</code></details> |
 | `VoxtralForConditionalGeneration` | Voxtral Mini, Voxtral Small | <details><summary><code>mistralai/Voxtral-Mini-3B-2507</code> (Mini 3B), <code>mistralai/Voxtral-Small-24B-2507</code> (Small 24B)</summary><code>inference run -m mistralai/Voxtral-Mini-3B-2507</code><br><code>inference run -m mistralai/Voxtral-Small-24B-2507</code></details> |
 | `MERaLiON2ForConditionalGeneration` | MERaLiON-2 | <details><summary><code>MERaLiON/MERaLiON-2-3B</code>, <code>MERaLiON/MERaLiON-2-3B-GGUF</code> (GGUF)</summary><code>inference run -m MERaLiON/MERaLiON-2-3B</code><br><code>inference run -m MERaLiON/MERaLiON-2-3B-GGUF</code></details> |

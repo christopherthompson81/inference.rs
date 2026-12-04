@@ -5,7 +5,7 @@ use std::{
 };
 
 use inference_tensor::cuda_backend::cudarc::driver::{
-    CudaEvent, CudaStream, DevicePtr, PinnedHostSlice, sys,
+    CudaContext, CudaEvent, CudaStream, DevicePtr, PinnedHostSlice, sys,
 };
 use inference_tensor::{DType, Device, DeviceLocation, Storage, Tensor, Var};
 
@@ -470,6 +470,13 @@ impl Drop for CudaGraphHostStaging {
             }
         }
     }
+}
+
+/// Drops what a capture that never uploaded allocated: those frees fail (nothing backed them), and the error a drop
+/// keeps would otherwise fail the context's next call.
+pub fn discard_unlaunched_capture_outputs<T>(outputs: T, stream: &Arc<CudaStream>) {
+    CudaContext::without_drop_logs(|| drop(outputs));
+    let _ = stream.context().check_err();
 }
 
 pub fn cuda_decode_graphs_enabled() -> bool {
@@ -1726,6 +1733,40 @@ mod tests {
             reserved_before
         );
         drop(retention);
+        assert_eq!(memory_pool_release_threshold(pool)?, original);
+        Ok(())
+    }
+
+    // a graph whose upload failed never backed its captured outputs: dropping them keeps an error that would fail
+    // the next call, unless they are discarded
+    #[test]
+    fn unlaunched_capture_outputs_discard_without_a_kept_error() -> anyhow::Result<()> {
+        skip_without_cuda!();
+        let device = Device::new_cuda(0)?;
+        let stream = device.as_cuda_device()?.cuda_stream();
+        let pool = cuda_memory_pool(&stream)?;
+        let original = memory_pool_release_threshold(pool)?;
+        let input = Var::from_tensor(&Tensor::from_vec(vec![1f32, 2.0], 2, &device)?)?;
+        let capture = || -> anyhow::Result<(Tensor, CudaGraphHandle)> {
+            let restore_event_tracking = disable_event_tracking_for_capture(&stream);
+            stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+            let output = input.as_detached_tensor().affine(2.0, 1.0)?;
+            let graph = CudaGraphHandle::end_capture(&stream)?
+                .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
+            restore_event_tracking_after_capture(&stream, restore_event_tracking);
+            Ok((output, graph))
+        };
+
+        let guard = prepare_cuda_graph_memory_pool(&stream)?;
+        // an early return drops the graph before its outputs, whose frees then fail
+        let (output, graph) = capture()?;
+        CudaContext::without_drop_logs(|| drop((graph, output)));
+        assert!(stream.context().check_err().is_err());
+
+        let (output, graph) = capture()?;
+        discard_unlaunched_capture_outputs((graph, output), &stream);
+        assert!(stream.context().check_err().is_ok());
+        drop(guard);
         assert_eq!(memory_pool_release_threshold(pool)?, original);
         Ok(())
     }

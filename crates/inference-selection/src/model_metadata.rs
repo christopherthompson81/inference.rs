@@ -341,7 +341,7 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[],
             },
             Self::Qwen4Exp => ArchMetadata {
-                families: &["Qwen3.8-Flash-Next"],
+                families: &["Qwen3.8-Flash-Next", "Qwen4 MoE"],
                 modalities: m,
                 examples: &[],
             },
@@ -532,9 +532,12 @@ impl SupportedArch for MultimodalLoaderType {
                 ],
             },
             Self::Qwen4Exp => ArchMetadata {
-                families: &["Qwen3.8-Flash-Next"],
+                families: &["Qwen3.8-Flash-Next", "Qwen4 MoE"],
                 modalities: &[Text, Vision],
-                examples: &[ex!("Qwen/Qwen3.8-Flash-Next")],
+                examples: &[
+                    ex!("Qwen/Qwen4-35B-A3B", "Qwen4"),
+                    ex!("Qwen/Qwen3.8-Flash-Next"),
+                ],
             },
             Self::Voxtral => ArchMetadata {
                 families: &["Voxtral Realtime"],

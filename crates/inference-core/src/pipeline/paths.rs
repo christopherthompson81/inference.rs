@@ -33,6 +33,8 @@ const PICKLE_MATCH: &str = r"pytorch_model(-\d{5}-of-\d{5})?\.((pth)|(pt)|(bin))
 // where a task embedder (Jina v5) ships one PEFT adapter per task
 const BUNDLED_ADAPTERS_DIR: &str = "adapters";
 const ADAPTER_CONFIG: &str = "adapter_config.json";
+// Qwen4 ships its HF tokenizer and Jinja template here, beside a tiktoken.model only its remote code reads
+const TOKENIZER_COMPAT_DIR: &str = "tokenizer-compat";
 const ADAPTER_WEIGHTS: &str = "adapter_model.safetensors";
 
 #[derive(Clone, Debug)]
@@ -506,6 +508,10 @@ fn native_or_hf_tokenizer(repo: &RepoFiles<'_>) -> Result<PathBuf> {
     if repo.has(rwkv) {
         return repo.get(rwkv);
     }
+    if let Some(compat) = compat_file(repo, "tokenizer.json") {
+        repo.get_listed(&format!("{TOKENIZER_COMPAT_DIR}/tokenizer_config.json"))?;
+        return repo.get(&compat);
+    }
     if !repo.has("tokenizer.json")
         && let Some(native) = super::tokenizer::NATIVE_TOKENIZERS
             .into_iter()
@@ -520,6 +526,12 @@ fn native_or_hf_tokenizer(repo: &RepoFiles<'_>) -> Result<PathBuf> {
         return Ok(tokenizer);
     }
     repo.get("tokenizer.json")
+}
+
+// `file` from the tokenizer-compat directory, used only when the repository has no root tokenizer.json
+fn compat_file(repo: &RepoFiles<'_>, file: &str) -> Option<String> {
+    let compat = format!("{TOKENIZER_COMPAT_DIR}/{file}");
+    (!repo.has("tokenizer.json") && repo.has(&compat)).then_some(compat)
 }
 
 /// One repository (a hub repo or a local directory) at one revision: what it lists, and a fetch for any file.
@@ -579,8 +591,10 @@ impl<'a> RepoFiles<'a> {
         }
     }
 
+    // a local directory lists only its top level, so a nested file is looked up on disk
     pub fn has(&self, file: &str) -> bool {
         self.listed.iter().any(|listed| listed == file)
+            || (file.contains('/') && self.model_id.join(file).is_file())
     }
 
     pub fn get(&self, file: &str) -> Result<PathBuf> {
@@ -753,6 +767,10 @@ fn listed_chat_template(repo: &RepoFiles<'_>) -> Result<Option<PathBuf>> {
     if repo.has("chat_template.jinja") {
         repo.get_listed("tokenizer_config.json")?;
         return Ok(Some(repo.get("chat_template.jinja")?));
+    }
+    if let Some(compat) = compat_file(repo, "chat_template.jinja") {
+        repo.get_listed(&format!("{TOKENIZER_COMPAT_DIR}/tokenizer_config.json"))?;
+        return Ok(Some(repo.get(&compat)?));
     }
     let template = repo.get_listed("tokenizer_config.json")?;
     if template.is_none() {

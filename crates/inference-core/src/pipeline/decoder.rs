@@ -1146,6 +1146,16 @@ impl DecoderPipeline {
                 entry.with_spec_state(graph_spec_state.take(), spec_state_usage),
             ))
         })();
+        // the captured forward's speculative state is the failed graph's own, never backed
+        if capture_attempt.is_err()
+            && let Some(captured) = graph_spec_state.take()
+            && let Device::Cuda(cuda) = step.input_ids.device()
+        {
+            inference_nn::cuda::graph_capture::discard_unlaunched_capture_outputs(
+                captured,
+                &cuda.cuda_stream(),
+            );
+        }
         let capture_attempt = if let Some(warm) = warm_live_spec_state.as_deref() {
             restore_hybrid_state_indices(self.model.cache(), live_state_indices.as_ref());
             match self.model.install_speculative_graph_state(warm) {

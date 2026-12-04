@@ -61,6 +61,13 @@ const GRAPH_MAX_LEN: usize = 24;
 const GRAPH_PROMPT_LENS: [usize; 5] = [18, 6, 1, 30, 11];
 // rounds of concurrent requests, so the decode batches fill different graph buckets
 const GRAPH_BATCHES: [usize; 3] = [1, 3, 5];
+// Qwen4's release names and tokenizer layout
+const QWEN4_ARCHITECTURE: &str = "Qwen4MoeForCausalLM";
+const QWEN4_MODEL_TYPE: &str = "qwen4_moe_text";
+const QWEN4_TOKENIZER_DIR: &str = "tokenizer-compat";
+const QWEN4_TOKENIZER_FILES: [&str; 2] = ["tokenizer.json", "tokenizer_config.json"];
+// the release's root tiktoken file, which shares Kimi's native tokenizer name
+const QWEN4_TIKTOKEN: &str = "tiktoken.model";
 
 fn tiny_flash_next(budget: usize) -> anyhow::Result<tempfile::TempDir> {
     tiny_flash_next_with(budget, false)
@@ -467,6 +474,46 @@ async fn score(model: &Model, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         .collect())
 }
 
+// The same weights in Qwen4's release layout (its class names, the tokenizer under tokenizer-compat/ beside a root
+// tiktoken file) load as Qwen3.8-Flash-Next and score alike.
+async fn qwen4_release_layout_scores_as_flash_next() -> anyhow::Result<()> {
+    let checkpoint = tiny_flash_next(DENSE_BUDGET)?;
+    let release = tempfile::tempdir()?;
+    for entry in std::fs::read_dir(checkpoint.path())? {
+        let path = entry?.path();
+        std::fs::copy(
+            &path,
+            release.path().join(path.file_name().expect("a file")),
+        )?;
+    }
+    let config_path = release.path().join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
+    config["architectures"] = serde_json::json!([QWEN4_ARCHITECTURE]);
+    config["model_type"] = QWEN4_MODEL_TYPE.into();
+    std::fs::write(&config_path, config.to_string())?;
+    let compat = release.path().join(QWEN4_TOKENIZER_DIR);
+    std::fs::create_dir(&compat)?;
+    for file in QWEN4_TOKENIZER_FILES {
+        std::fs::rename(release.path().join(file), compat.join(file))?;
+    }
+    std::fs::write(release.path().join(QWEN4_TIKTOKEN), b"not a tokenizer")?;
+    let load = |dir: &std::path::Path| {
+        TextModelBuilder::new(dir.to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+            .build()
+    };
+    let tokens = long_prompt();
+    let flash_next = score(&load(checkpoint.path()).await?, &tokens).await?;
+    let qwen4 = score(&load(release.path()).await?, &tokens).await?;
+    anyhow::ensure!(
+        flash_next == qwen4,
+        "Qwen4's layout scores differently: {flash_next:?} vs {qwen4:?}"
+    );
+    Ok(())
+}
+
 // Layers on the CPU beside the GPU run in F32 and hand BF16 back: a split model scores the F32 reference no worse
 // than the model all on the GPU in BF16 does (this random checkpoint amplifies BF16 error at a few positions, so
 // the comparison is of the mean).
@@ -741,6 +788,7 @@ concurrent_cases!(
     concurrent_cases,
     [
         flash_next_decode_matches_prefill_scoring: 0,
+        qwen4_release_layout_scores_as_flash_next: 0,
         flash_next_split_across_gpu_and_cpu_scores_as_on_the_gpu: 354,
         flash_next_autotuned_mtp_varies_its_depth_and_keeps_greedy_output: 610,
         flash_next_prefix_hit_restores_the_ple_state: 360,

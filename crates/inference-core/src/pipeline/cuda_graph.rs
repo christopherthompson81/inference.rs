@@ -630,7 +630,7 @@ fn default_spec_state_budget(total: usize, largest_entry: usize) -> usize {
     floor.max(working_set.min(ceiling)).max(largest_entry)
 }
 
-fn configured_spec_state_budget(total: usize, largest_entry: usize) -> usize {
+pub(crate) fn configured_spec_state_budget(total: usize, largest_entry: usize) -> usize {
     std::env::var(CUDA_GRAPH_SPEC_STATE_BUDGET_BYTES_ENV)
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -1417,7 +1417,13 @@ where
     };
     restore_event_tracking_after_capture(&stream, restore_event_tracking);
 
-    graph.upload()?;
+    if let Err(err) = graph.upload() {
+        inference_nn::cuda::graph_capture::discard_unlaunched_capture_outputs(
+            (logits, graph),
+            &stream,
+        );
+        return Err(err);
+    }
     metadata_buffers.finish_capture(&metadata);
     let host_staging = CudaGraphHostStaging::new(graph.stream().clone())?;
     tracing::debug!(

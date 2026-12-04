@@ -2050,3 +2050,170 @@ Both trail the tuned fixed depths (-1% to -5.5%). Its debug log on Flash-Next: d
 (43.1 / 42.5 tok/s per sequence), so the CPU misses' step-time noise flips it between them, and probes of 3 and 4
 (26-33) each cost a slow step. On the 27B it holds near 7 and probes 3 and 5. Where the fixed default is already
 the best depth, adaptation only adds probes; the tuner is for a target or workload whose best depth is not known.
+
+## Run 61 - 2026-12-03 15:00 (Qwen4-35B-A3B: what differs from Flash-Next)
+
+Question: Qwen4-35B-A3B (`Qwen4MoeForConditionalGeneration`, `qwen4_moe`) is out; how much of it is new? Read: its
+config, `model.safetensors.index.json`, transformers main (`models/qwen4_moe`, c7dbc44), llama.cpp 59b716523 (Qwen4
+landed as 74e7f4465).
+
+- Architecture: the config has Flash-Next's keys exactly, at smaller sizes (hidden 2048, 40 layers, 256 experts
+  top-8 of 512 wide, hc_lowrank 256, 32 GDN value heads, 16 attention heads). Tensor names are identical once layer
+  numbers are folded. transformers' `Qwen4Moe*` classes subclass `Qwen4Exp*` with no forward change; its qwen4_exp
+  commits since our 5.19 port are refactors, packed-sequence fixes and an MTP model, none of which change one
+  sequence's forward. llama.cpp converts Qwen4 to the `qwen4exp` arch (only a dense-FFN fallback for expert-less
+  layers was added, for a dense Qwen4 that has no checkpoint).
+- Tokenizer: the same vocabulary, merges and split regex as Qwen3.5, but tiktoken-encoded: `ignore_merges: true` and
+  no NFC normalizer. llama.cpp writes it as pre-type `qwen4`. `<think>`, `</think>`, `<tool_call>` and the tool
+  response tags are now special tokens (our streaming decode keeps special tokens, so the parsers still see them).
+  The HF repo ships its tokenizer.json and Jinja template only under `tokenizer-compat/`, beside a root
+  `tiktoken.model` (the file name our Kimi native-tokenizer path claims).
+- Template: compact `<think>reasoning</think>content`, no separators; thinking off renders `<think></think>`;
+  `reasoning_effort` in xhigh/high/low/off (others raise); a `tool` role; `{% generation %}` blocks (we strip them).
+
+Change (branch feat/qwen4): `Qwen4MoeForCausalLM` / `Qwen4MoeForConditionalGeneration` are aliases of the qwen4exp
+rows (CLI alias `qwen4moe`); GGUF pre-type `qwen4` (Qwen3.5's regex, ignore_merges, no NFC); HF loads take the
+tokenizer, its config and the template from `tokenizer-compat/` when the root has no tokenizer.json. Test:
+`qwen4exp_text_tiny::qwen4_release_layout_scores_as_flash_next` (the same tiny weights in Qwen4's layout, decoy
+root tiktoken.model: identical scores). Next: unsloth UD-IQ4_XS against llama.cpp's perplexity, then MTP, the DFlash 2
+drafter (RadixArk, causal sliding 2048, taps 19-35) and vision.
+
+## Run 62 - 2026-12-03 22:20
+
+Question: does our engine run the released Qwen4-35B-A3B GGUF (unsloth UD-IQ4_XS, 2 shards, 32.0 GB) and agree with
+llama.cpp on it?
+
+First load failed in config synthesis: `Qwen3.5 layer_types must list 40 layers with at least one full_attention
+entry`. Qwen4's converter writes `attention.compress_ratios` with 41 entries (the MTP block's ratio after the 40 main
+layers; Flash-Next's GGUF listed 40), so layer_types came out one long. The synthesis now keeps the first
+`num_hidden_layers` ratios (`qwen4exp_layer_types_skip_the_mtp_blocks_ratio`). The rest of the metadata is Flash-Next's
+keys with new values (ple.layers [1], i.e. layer 2; compress ratio 4 on every 4th layer; indexer 4 heads x 128, top-k
+2048).
+
+KLD against llama.cpp (59b716523) on the same GGUF, 23K words of our docs markdown:
+```
+llama-perplexity -m <shard 1> -f <docs text> -c 512 --chunks 20 -ngl 99 --n-cpu-moe 30 --kl-divergence-base <base>
+  PPL 5.1463 +/- 0.17890
+perplexity --gguf <2 shards> --file <same> --moe-expert-cache 128 --pa-cache-type auto --kld-base <base>  (1.4 s a chunk)
+  5100 positions over 20 chunks of 512
+  PPL            5.1661 (base 5.1450, from the stored log-probs)
+  KLD mean       0.02320
+  KLD median     0.00715
+  KLD p99        0.22035
+  same top-1     93.90%
+```
+Ours is +0.021 PPL (+0.41%) over the base. KLD 0.0232 is below Flash-Next's 0.0347 against the same kind of base
+(Run 25) and inside basalt's two-implementation range; part of it is the hc reads (Run 27: F32 in ours, q8_1 in
+llama.cpp). No sign of a numerics fault. Next: a chat generation check (template, special-token thinking tags), then
+the MTP head (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`), the RadixArk DFlash 2 drafter and vision; our own recipe once the
+BF16 GGUF lands.
+
+## Run 63 - 2026-12-03 22:40
+
+Question: does chat work through Qwen4's template (GGUF-embedded, same as `tokenizer-compat/chat_template.jinja`)?
+
+`inference serve --format gguf` on the UD-IQ4_XS shards, max-seq-len 16384, greedy. `reasoning_effort: low` answered
+(`17*23 = 391.` as reasoning, `391` as content). Any request without an explicit effort failed:
+```
+invalid operation: Unexpected reasoning effort . Supported efforts are xhigh, high, low and off. (in chat_template:100)
+```
+The template opens with `{%- set reasoning_effort = reasoning_effort | default(none) -%}` and then checks `is not
+none`. minijinja 2.14's `default` takes its fallback as `Option<Value>`, so an explicit `none` arrives as `None` and the
+filter returns `""` (Jinja2 returns None). Our environment now registers its own `default`/`d` that keeps any given
+fallback (`default_keeps_an_explicit_none_fallback`). After the fix, same prompt (three primes above 50):
+```
+no control            thinks (effort high), 313 tokens, 137 tok/s, content correct
+enable_thinking=false  no reasoning, 32 tokens, 106 tok/s, content correct
+reasoning_effort=high same as no control
+```
+The thinking tags (now special tokens) split into reasoning_content/content as before. The server held 23.7 GB at
+16K context with all experts resident; the MTP head and DFlash 2 drafter will need the context or the KV type traded.
+
+## Run 64 - 2026-12-03 23:05
+
+Question: does Qwen4's built-in MTP head (blk.40, in the UD-IQ4_XS main shards; the separate `MTP/` Q8_0 file holds
+the same 30 tensors) pay on the 3090?
+
+The head is Flash-Next's shape (QSA block with its own indexer, hc mixer `nextn.hc_head_*`), so `--mtp` loads it with
+no change. Two prompts (code, prose), thinking off, greedy, 600 tokens, each twice; `serve --max-seq-len 16384`.
+
+First pass with the default KV sizing: every MTP server failed its CUDA graph uploads (`CUDA graph upload failed
+CUDA_ERROR_OUT_OF_MEMORY`, then `Failed to bind CUDA context while restoring graph memory pool: INVALID_VALUE`), ran
+its steps eagerly, and at MTP 3 the first request returned 500 with that INVALID_VALUE (a sticky error from the failed
+upload surfacing in the next step). The KV filled the card (23.97 GB): the planner reserved 32 MB for runtime and
+activations, and nothing for verify rows. `reserve_external_mtp_memory_with_runtime` returns early for a built-in head,
+so `speculative_query_rows` stays 1 and `reserve_speculative_rows` skips; besides, only Inkling's loader implements
+`speculative_row_bytes`, so a Qwen3.5-family target reserves nothing for verify rows with any drafter.
+
+With the KV capped (`--pa-context-len 32768`, 21.4 GB plain, 22.8 GB with MTP), no upload failed (tok/s, two reps):
+```
+            code (600 tokens)   prose
+plain       142.9 / 143.1       143.2 / 143.1  (380 tokens)
+MTP 1       178.4 / 186.5       159.0 / 158.5  (308)
+MTP 2       188.7 / 192.4       157.9 / 158.2  (321)
+MTP 3       178.9 / 183.8       142.0 / 141.8  (321)
+```
+MTP 2 is best: +33% on code, +10% on prose. Engine log acceptance at MTP 2: 75-78% (length 2.5) on code, 54% (2.1) on
+prose. MTP outputs differ from plain greedy early (prose at token ~15, code at the `dict[str, dict[str, str]]`
+annotation); plain decode's top-2 margins there are 0.039 nats (" Here" vs " Your") and 0.044 (" str" vs " Any"): near
+ties the batched verify breaks the other way, as Flash-Next's (Run 15).
+
+Next: reserve verify rows for built-in MTP heads and size Qwen3.5 rows, so the default sizing leaves the graphs room;
+and a failed graph upload must not fail a later request.
+
+Where MTP 2's extra memory goes (`--pa-context-len 32768`, nvidia-smi MiB, desktop ~1 GB included):
+```
+         loaded   after a 200-token decode   after a 4K-token prompt
+plain    21364    21398                      22104
+MTP 2    22495    22710                      23414
+```
+At load +1131: the head's weights (blk.40, 566 MiB in this GGUF), its QSA layer's KV (+80 MB) and ~485 MiB of verify
+graphs captured at load; +215 more when the draft graphs capture on the first request. The GDN stash a verify row
+keeps is activations (~0.5 MB a row), not states, so the graph cost is not a per-row term of that kind. With the
+default sizing the planner already leaves the head's weights out of the KV (KV 3119 -> 2605 MB) but none of the ~700
+MiB of graphs, so they fail to upload once the KV fills the card.
+
+## Run 65 - 2026-12-04 00:10
+
+Question: what do MTP's verify graphs hold that the planner leaves out, and why did a failed upload fail a later
+request?
+
+Per-graph probes (free memory around each precapture; byte counts of each graph's speculative state as admitted),
+MTP 2, `--pa-context-len 32768`:
+```
+decode graph (1 token)     16-18 MiB each, batch buckets 1-4
+verify graph (3 tokens)    82 / 114 / 128-160 / 58-122 MiB  (bucket 1/2/3/4; no change at --pa-context-len 8192)
+speculative state          64 / 129 / 194 / 259 MiB in 183 tensors  (64 MiB per sequence)
+```
+64 MiB a sequence is one recurrent state: 30 GDN layers x 32 heads x 128 x 128 f32 (2 MiB a layer) plus conv rows.
+Qwen4's head verifies with one checkpoint lane (`speculative_storage=FullCheckpoints`), so a verify graph keeps each
+sequence's starting state to replay a rejected tail from. The Qwen3.8 27B with DFlash 2 (8 lanes, `TransitionLog`)
+keeps 0-1 MiB per graph instead, measured the same way.
+
+Fix:
+- `reserve_external_mtp_memory_with_runtime` gives a built-in head `speculative_query_rows = n_predict + 1` (it returned
+  early, so the planner never saw a verify step).
+- `reserve_speculative_rows` adds the replay states: `recurrent_state_bytes_per_sequence` x the sequences summed over
+  every verify graph's batch bucket, up to the graph cache's speculative-state budget, when the target has one
+  checkpoint lane. Loaders without `speculative_row_bytes` (Qwen3.5) no longer skip it.
+- A capture whose upload fails drops its outputs with `discard_unlaunched_capture_outputs` (quiet drop, then
+  `check_err`): the graph is destroyed before its outputs, whose frees then fail with INVALID_VALUE, which cudarc keeps
+  for the context's next call. That error is what failed the model step (target graph path) and the graph-pool restore
+  bind (MTP graph path). The decoder discards the captured speculative state of a failed capture the same way.
+
+Checks:
+```
+Qwen4 MTP 2, default sizing    Reserving speculative verify rows mb=621 state_mb=621; KV 67968 tokens (was 96960 with
+                               upload OOMs); no OOM, no 500; code 181-189, prose 149-150 tok/s
+Qwen4 MTP 3, default sizing    same reservation; no OOM, no 500; code 163-180, prose 130
+27B + DFlash 2 at 262K q3      no reservation (TransitionLog), 262112 tokens as before, 21.4 GB loaded
+upload failures injected       (temporary hack: upload() returned an error without uploading, uploads 0-2 or 9-11)
+  without the discard          4/4 requests 500
+  with it                      4/4 200, no kept-error logs
+```
+`unlaunched_capture_outputs_discard_without_a_kept_error` pins the drop-order premise and the discard;
+`builtin_mtp_sizes_its_verify_rows` the built-in rows.
+
+Left as found: at default sizing the server sits at the engine's free floor, so prompts reclaim captured graphs and the
+next decode recaptures bucket 1 (plain: 5 captures of it over 4 requests against 1 capped, ~2% slower; MTP 2 prose
+150 against 159 capped). That is the default cache's fill-to-floor design, not MTP's.

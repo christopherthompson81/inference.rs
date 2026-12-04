@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use anyhow::Result;
 use either::Either;
 use indexmap::IndexMap;
-use minijinja::{Environment, Error, ErrorKind, Value, context, value::Kwargs};
+use minijinja::{
+    Environment, Error, ErrorKind, Value, context,
+    value::{Kwargs, Rest},
+};
 use regex::Regex;
 use serde::Serialize;
 
@@ -41,6 +44,16 @@ pub fn is_chat_template_request_error(error: &anyhow::Error) -> bool {
     error
         .chain()
         .any(|source| source.is::<ChatTemplateRequestError>())
+}
+
+// minijinja's `default` turns an explicit `none` fallback into "" (Jinja2 returns None); Qwen4 checks `is not none`
+fn default_filter(value: Value, args: Rest<Value>) -> Value {
+    let lax = args.get(1).is_some_and(Value::is_true);
+    if value.is_undefined() || (lax && !value.is_true()) {
+        args.first().cloned().unwrap_or_else(|| Value::from(""))
+    } else {
+        value
+    }
 }
 
 fn raise_exception(msg: String) -> Result<String, minijinja::Error> {
@@ -658,6 +671,8 @@ pub fn apply_chat_template_to(
     env.add_template("chat_template", &template)?;
     env.add_function("raise_exception", raise_exception);
     env.add_filter("tojson", tojson);
+    env.add_filter("default", default_filter);
+    env.add_filter("d", default_filter);
     env.add_function("strftime_now", strftime_now);
     let tmpl = env.get_template("chat_template")?;
 
@@ -1090,6 +1105,27 @@ mod tests {
         assert_eq!(render(None), "unbounded");
         assert_eq!(render(Some(true)), "unbounded");
         assert_eq!(render(Some(false)), "budget=0");
+    }
+
+    #[test]
+    fn default_keeps_an_explicit_none_fallback() {
+        let template = ChatTemplateValue(Either::Left(
+            "{%- set effort = reasoning_effort | default(none) -%}{{ effort is none }}:{{ missing | default('x') }}:{{ '' | default('y', true) }}:{{ 'z' | d }}"
+                .to_string(),
+        ));
+        let rendered = apply_chat_template_to(
+            vec![user_text_message("hello")],
+            false,
+            None,
+            None,
+            &template,
+            None,
+            None,
+            None,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(rendered, "true:x:y:z");
     }
 
     #[test]

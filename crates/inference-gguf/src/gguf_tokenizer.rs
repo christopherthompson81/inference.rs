@@ -689,6 +689,13 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             ignore_merges: false,
             normalize_nfc: true,
         },
+        // Qwen3.5's vocabulary, tiktoken-encoded: whole-word vocabulary hits skip the merges, no NFC
+        "qwen4" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Qwen2,
+            regexes: &[QWEN35_REGEX],
+            ignore_merges: true,
+            normalize_nfc: false,
+        },
         // the tokenizer.json normalizes NFC; llama.cpp does not
         "exaone-moe" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Qwen2,
@@ -1790,6 +1797,7 @@ mod tests {
             ("dbrx", BpePreTokenizerKind::Dbrx, false, false, 1),
             ("qwen2", BpePreTokenizerKind::Qwen2, false, false, 1),
             ("qwen35", BpePreTokenizerKind::Qwen2, false, true, 1),
+            ("qwen4", BpePreTokenizerKind::Qwen2, true, false, 1),
             ("gpt-2", BpePreTokenizerKind::Gpt2, false, false, 1),
             ("phi-2", BpePreTokenizerKind::Gpt2, false, false, 1),
             (
