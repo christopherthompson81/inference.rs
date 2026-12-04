@@ -2781,3 +2781,22 @@ unsloth UD-IQ4_XS                  0.06122      0.02159   0.664   0.06369       
 about 0.054 full: 3% below R3, for 2.8 GB more GPU memory (and a Q4 PLE table on the host, where R3 keeps Q8_0).
 int8 against fp16 KV costs Strata nothing at 512 tokens. Implication: there is no hidden divergence advantage to
 track down; at equal bytes R3 would lead (Run 82: down_exps Q5_K, +1.5 GB, takes R3 13% lower).
+
+## Run 89 - 2026-12-05 09:30
+
+Question: is Strata's decode ahead of ours on the 3090 (the ~25% lead its fused Q4 decode was credited with)?
+`speed_bench.py`: two WikiText passages as token ids (1536 and 8192 tokens), 256 greedy tokens, raw continuation.
+Strata: `strata-q4-lite --prompts ... --gen 256 --mtp Qwen4-35B-A3B-MTP.strata` (Balanced + PLE-Q4, fp16 KV, spec
+K=2, outputs identical to plain). Ours: R3, `serve --pa-context-len 16384` (bf16 KV), each prompt twice and the second
+timed, dev build; GPU 54-60 C, 1950-1980 MHz.
+```
+decode tok/s              1.5K prompt    8K prompt
+Strata plain              96.5           96.1
+Strata MTP K=2            105.2          134.5     (2.14 / 2.74 tokens a round, verify 20 ms a round)
+R3 plain                  142.6          119.0
+R3 DFlash 2, 3 drafts     191.3          232.7
+```
+No Strata decode lead here: we are 48% / 24% ahead plain and 82% / 73% with each engine's drafter. The lead was
+reported on other hardware. One shape worth noting: our plain decode loses 17% from 1.5K to 8K, Strata's none, so our
+per-token attention cost grows with context where its does not (or is hidden behind a slower floor). Implication:
+nothing to port from Strata's decode; the context slope is ours to look at separately.
