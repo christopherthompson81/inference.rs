@@ -29,6 +29,8 @@ const IQ2_XXS_SCALE: f32 = 0.125;
 // each 7-bit sign code's eight signs as bytes of +1 / -1 (ggml's `keven_signs_q2xs`): the eighth makes the parity even
 const IQ2_XXS_SIGNS: [u64; 128] = iq2_xxs_signs();
 const IQ4_KSS_BYTES: usize = 128;
+// IQ4_KS: a scale byte per 32 values (bit 0 the shifted codebook), then the nibbles as IQ4_NL packs them
+const IQ4_KS_BYTES: usize = QK_K / 32 + QK_K / 2;
 const IQ4_KSS_ROW_SCALE: usize = 4;
 // ik's shifted IQ4_K table is the IQ4_NL one plus this, picked by a sub-block scale code's low bit
 const IQ4_KSS_SHIFT: i8 = 4;
@@ -57,6 +59,7 @@ pub(crate) fn supports(ty: GgufType) -> bool {
             | GgufType::Iq3S
             | GgufType::Iq4Xs
             | GgufType::Iq4Kss
+            | GgufType::Iq4Ks
             | GgufType::Q2K
             | GgufType::Q3K
             | GgufType::Q4K
@@ -73,6 +76,7 @@ pub(crate) fn vec_dot(ty: GgufType, row: &[u8], ys: &[BlockQ8K]) -> f32 {
         GgufType::Iq3S => iq3_s(row, ys),
         GgufType::Iq4Xs => iq4_xs(row, ys),
         GgufType::Iq4Kss => iq4_kss(row, ys),
+        GgufType::Iq4Ks => iq4_ks_generic(row, ys),
         ty if grid::supports(ty) => grid::vec_dot(ty, row, ys),
         GgufType::Q2K => BlockQ2K::vec_dot(n, blocks(row), ys),
         GgufType::Q3K => BlockQ3K::vec_dot(n, blocks(row), ys),
@@ -472,6 +476,30 @@ fn iq4_kss_generic(row: &[u8], ys: &[BlockQ8K]) -> f32 {
         let mut bsum = 0i32;
         for ib in 0..QK_K / 32 {
             let (qs, ls) = iq4_kss_codes(block, ib);
+            let value = |code: u8| i32::from(KVALUES_IQ4NL[usize::from(code)] + iq4_kss_shift(ls));
+            let q8 = &q8[32 * ib..][..32];
+            let sumi = (0..16)
+                .map(|j| {
+                    i32::from(q8[j]) * value(qs[j] & 0xf)
+                        + i32::from(q8[j + 16]) * value(qs[j] >> 4)
+                })
+                .sum::<i32>();
+            bsum += iq4_kss_sub_scale(ls) * sumi;
+        }
+        sumf += y.d() * bsum as f32;
+    }
+    row_scale(row) * sumf
+}
+
+fn iq4_ks_generic(row: &[u8], ys: &[BlockQ8K]) -> f32 {
+    let blocks = row[IQ4_KSS_ROW_SCALE..].as_chunks::<IQ4_KS_BYTES>().0;
+    let mut sumf = 0f32;
+    for (block, y) in blocks.iter().zip(ys) {
+        let q8 = y.qs();
+        let mut bsum = 0i32;
+        for ib in 0..QK_K / 32 {
+            let ls = block[ib];
+            let qs = &block[QK_K / 32 + 16 * ib..][..16];
             let value = |code: u8| i32::from(KVALUES_IQ4NL[usize::from(code)] + iq4_kss_shift(ls));
             let q8 = &q8[32 * ib..][..32];
             let sumi = (0..16)
@@ -1644,17 +1672,19 @@ mod tests {
             (GgufType::Iq4Xs, IQ4_XS_BYTES),
             (GgufType::Iq3S, IQ3_S_BYTES),
             (GgufType::Iq4Kss, IQ4_KSS_BYTES),
+            (GgufType::Iq4Ks, IQ4_KS_BYTES),
             (GgufType::Iq2Xxs, IQ2_XXS_BYTES),
         ] {
             for seed in 0..4 {
                 let row = match ty {
-                    GgufType::Iq4Kss => row_scaled(block_bytes, seed),
+                    GgufType::Iq4Kss | GgufType::Iq4Ks => row_scaled(block_bytes, seed),
                     _ => row(block_bytes, seed),
                 };
                 let expected = dequantized_dot(ty, &row, &ys);
                 let generic = match ty {
                     GgufType::Iq4Xs => iq4_xs_generic(&row, &ys),
                     GgufType::Iq4Kss => iq4_kss_generic(&row, &ys),
+                    GgufType::Iq4Ks => iq4_ks_generic(&row, &ys),
                     GgufType::Iq2Xxs => iq2_xxs_generic(&row, &ys),
                     _ => iq3_s_generic(&row, &ys),
                 };
