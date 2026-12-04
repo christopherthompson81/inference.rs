@@ -2705,3 +2705,22 @@ The approximation reads ~15% low, not high (the dropped tail and the keys only o
 ~0.011 at 1.5K and ~0.022 at 8K, q4 ~0.016 and ~0.033. Strata's (int8 0.0070, q4_0 0.0113: 36 probes of unstated
 length, top-256, against the same engine's fp16 KV) sit below the short-context figures; the rest of the gap is context
 length and QSA. (The bias was measured on a weight change, not a KV one.)
+
+## Run 86 - 2026-12-05 05:10
+
+Question: does Strata's int8 KV really cost less than our q8 on Qwen4, or is its 0.0070 a shorter-probe figure? Strata
+(f73230dbd, MIT) `strata-q4-lite` built for sm_86 (`cmake -S engine/src/q4lite -DQ4LITE_CUDA_ARCH=86`), its
+Qwen4-35B-A3B-Balanced.strata pack and PLE-Q4 table (checksums OK), its teacher-forced jobs mode (`--jobs`, top-256
+ids and logits per row, prompt prefilled in 256-token chunks over the stored K/V) on Run 84's six WikiText passages
+(`cont_offset` prefix - 1, 48 rows: the same predicted tokens), `--kv fp16` against `--kv int8` (`strata_kv.py`):
+```
+                      Strata int8 vs fp16                        ours q8 vs BF16 (Run 85, top-20 approx)
+prefix   top-256 KL mean  max     >0.1   top-20 approx mean
+1536     0.00564          0.075   0      0.00437                 0.00916
+8192     0.00579          0.146   1      0.00489                 0.01863  (10 positions > 0.1, 46% of the sum)
+```
+Strata's 0.0070 holds: its 8-bit KV costs about half ours at 1.5K and a quarter at 8K, and it neither grows with
+context nor spikes once QSA selects. Not a matched pair (its Balanced weights against R3, chunked prefill against our
+decode), but each is one engine's KV against its own unquantized KV. Our q8 path loses more than theirs (int8 with one
+fp16 scale per 64 values), and QSA amplifies the difference. Next: find where our q8 KV loses precision on Qwen4
+(granularity, rotation, the decode attention's dequantization), then re-measure.
