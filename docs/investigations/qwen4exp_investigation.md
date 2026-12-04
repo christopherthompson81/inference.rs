@@ -2649,3 +2649,31 @@ Checks: R3 alone 0.05519 at 0.2 s a chunk (unchanged); every expert Q5_1 over R3
 experts' CPU dots quantize their activations to 8 bits, so the share computed on the CPU moves KLD slightly.
 Left as is: a whole MoE layer mapped to the CPU with expert types the CPU expert path cannot run (IQ5_KS and other
 ik types) still takes the generic gather path, which runs on one core.
+
+## Run 84 - 2026-12-05 03:20
+
+Changes on the way: a generic CPU expert dot for the ik types no kernel serves (IQ4_K, IQ5_K, IQ6_K, IQ5_KS, IQ4_KT),
+through their row dequantizers on the expert pool (0.51-0.57 GB/s a thread against IQ4_KS's 8.97), so a MoE layer on
+the CPU never takes the one-core gather path. The perplexity example's `--cached-prefix` does nothing: the paged
+scheduler matches no prefix for a request that returns raw logits (`prefix_caching_enabled && !return_raw_logits`),
+and prompt scoring always does, so quantized KV never shows in prompt scoring (every KV type read 0.05519 / 0.02300 on
+the 512-token bases). A 16K base also needs paged attention (2051 tokens without, QSA's cap) and `--max-seq-len`.
+
+Question: what does KV quantization cost Qwen4? Measured as `scripts/kv_layer_sweep.py` does, teacher-forced decode
+through `/v1/completions` (each prompt the previous plus a token, the prefix cache serving the rest from the cache
+under test; 97% hits): R3, 6 WikiText passages, 48 tokens each after an 8,192-token prefix, top-20 logprobs, one server
+per type (`kv_teacher.py` beside the recipe). Two BF16 runs are bit-identical (KL 0, PPL 6.2471 twice), and q8 with
+every layer overridden to `none` reproduces BF16 exactly, so the costs are the stored precision, not the kernels;
+leaving the QSA indexer's layers (40-49) unquantized changes nothing (they already are).
+```
+KV type     PPL      approx KL vs BF16 (top-20) mean   max
+BF16        6.2471   -
+fp8 e4m3    6.1582   0.01539                           0.488
+q8          6.1461   0.01863                           0.823
+q8/q4       6.2165   0.02437                           0.653
+q4          6.1595   0.02795                           0.684
+```
+(288 tokens: the PPLs are noise.) KV precision is not free on Qwen4: q8 costs ~0.019 here, q4 ~0.028. q4 doubles q8's
+context for ~0.009 more. So R4's plan (down_exps Q5_K paid for with q8 KV) trades ~0.007 of weight KLD for ~0.019 of
+KV KL: worse. Next: a per-layer KV sweep (kv_layer_sweep.py) for a Qwen4 profile that keeps the sensitive layers at
+BF16; a scoring request that names the first row it needs, so prompt scoring can reuse a quantized prefix.
