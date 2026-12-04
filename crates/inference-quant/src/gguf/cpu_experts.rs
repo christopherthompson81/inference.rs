@@ -705,7 +705,7 @@ mod tests {
 
     // the expert types each test runs, with the experts' width: Unsloth's 35B-A3B mix, IQ4_KSS and IQ4_KS throughout
     // (their rows carry a scale), and Unsloth's Flash-Next mixes (IQ4_NL or Q8_0 down over 640)
-    const TYPE_SETS: [([GgufType; 2], usize); 7] = [
+    const TYPE_SETS: [([GgufType; 2], usize); 8] = [
         ([GgufType::Iq3S, GgufType::Iq4Xs], INTER),
         ([GgufType::Iq4Kss, GgufType::Iq4Kss], INTER),
         ([GgufType::Iq4Ks, GgufType::Iq4Ks], INTER),
@@ -715,6 +715,8 @@ mod tests {
         ([GgufType::Iq4Nl, GgufType::Q5_0], INTER_32),
         // the 32-value types with a min
         ([GgufType::Q4_1, GgufType::Q5_1], INTER_32),
+        // ik types dotted through their dequantized rows
+        ([GgufType::Iq5Ks, GgufType::Iq6K], INTER),
     ];
 
     fn check_against_dense(tokens: usize, routes: &[CpuExpertRoute]) -> Result<()> {

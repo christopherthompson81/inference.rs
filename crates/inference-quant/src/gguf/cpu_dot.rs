@@ -66,6 +66,42 @@ pub(crate) fn supports(ty: GgufType) -> bool {
             | GgufType::Q5K
             | GgufType::Q6K
     ) || grid::supports(ty)
+        || dequantized_supports(ty)
+}
+
+/// ik_llama.cpp's types no hand-written kernel serves (IQ4_K, IQ5_K, IQ6_K, IQ5_KS, IQ4_KT), dotted through their row
+/// dequantizers: slower than a kernel, but on the expert pool's threads rather than the generic one-core path.
+fn dequantized_supports(ty: GgufType) -> bool {
+    (ty.is_iqk() || ty.is_trellis())
+        && !grid::supports(ty)
+        && !matches!(ty, GgufType::Iq4Ks | GgufType::Iq4Kss)
+}
+
+thread_local! {
+    // a dequantized row, reused by each thread's dots
+    static DEQUANTIZED_ROW: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn dot_dequantized_row(ty: GgufType, row: &[u8], ys: &[BlockQ8K]) -> f32 {
+    DEQUANTIZED_ROW.with_borrow_mut(|w| {
+        w.resize(ys.len() * QK_K, 0.0);
+        if ty.is_trellis() {
+            super::kt_dequant::dequantize_row(ty, row, w);
+        } else {
+            super::iqk_dequant::dequantize_row(ty, row, w);
+        }
+        w.chunks_exact(QK_K)
+            .zip(ys)
+            .map(|(w, y)| {
+                let dot = w
+                    .iter()
+                    .zip(y.qs())
+                    .map(|(&w, &q)| w * f32::from(q))
+                    .sum::<f32>();
+                y.d() * dot
+            })
+            .sum()
+    })
 }
 
 /// `row` holds `ys.len()` super-blocks of `ty`, one per Q8_K block, after the row scale of a type that has one.
@@ -83,6 +119,7 @@ pub(crate) fn vec_dot(ty: GgufType, row: &[u8], ys: &[BlockQ8K]) -> f32 {
         GgufType::Q4K => BlockQ4K::vec_dot(n, blocks(row), ys),
         GgufType::Q5K => BlockQ5K::vec_dot(n, blocks(row), ys),
         GgufType::Q6K => BlockQ6K::vec_dot(n, blocks(row), ys),
+        ty if dequantized_supports(ty) => dot_dequantized_row(ty, row, ys),
         _ => unreachable!("cpu_dot::supports({ty:?}) is false"),
     }
 }
@@ -2044,6 +2081,35 @@ mod tests {
         }
     }
 
+    // the ik types no kernel serves dot through their dequantized rows
+    #[test]
+    fn dequantized_dots_match_dequantized_rows() {
+        let ys = activations();
+        for ty in [
+            GgufType::Iq4K,
+            GgufType::Iq5K,
+            GgufType::Iq6K,
+            GgufType::Iq5Ks,
+            GgufType::Iq4Kt,
+        ] {
+            assert!(supports(ty), "{ty:?}");
+            for seed in 0..3 {
+                let row = grid_row(ty, seed);
+                let expected = dequantized_dot(ty, &row, &ys);
+                let got = vec_dot(ty, &row, &ys);
+                assert!(
+                    (got - expected).abs() < 1e-3 * expected.abs().max(1.0),
+                    "{ty:?}: {got} vs {expected}"
+                );
+                let many = vec_dot_x4(ty, &row, [&ys[..]; 4]);
+                assert!(
+                    many.iter().all(|m| m.to_bits() == got.to_bits()),
+                    "{ty:?} {many:?}"
+                );
+            }
+        }
+    }
+
     // a decoded tile dotted against the activations matches the row dot, two rows so the pair kernel runs
     #[test]
     fn tiles_match_row_dots() {
@@ -2123,6 +2189,8 @@ mod bench {
             (GgufType::Iq1Kt, GgufType::Iq1Kt.type_size()),
             (GgufType::Iq2Kt, GgufType::Iq2Kt.type_size()),
             (GgufType::Iq3Kt, GgufType::Iq3Kt.type_size()),
+            (GgufType::Iq5Ks, GgufType::Iq5Ks.type_size()),
+            (GgufType::Iq6K, GgufType::Iq6K.type_size()),
         ] {
             let rows = 512;
             let row_bytes = ty.row_scale_bytes() + 8 * size;
