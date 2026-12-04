@@ -1998,7 +1998,8 @@ fn describes_own_config(
     })
 }
 
-/// A text GGUF's tensors by the native names its layers load them under, for the tensors bound as they are.
+/// A text GGUF's tensors by the native names its layers load them under, for the tensors bound as they are and for
+/// row slices of one (a fused `[qkv | gate]`), whose inputs are the whole tensor's.
 pub fn gguf_tensor_names(
     archive: &inference_quant::GgufArchive,
 ) -> Result<HashMap<String, String>> {
@@ -2027,6 +2028,17 @@ pub fn gguf_tensor_names(
             inference_quant::GgufTensorBinding::Tensor(name) => {
                 Some((native.to_string(), name.clone()))
             }
+            inference_quant::GgufTensorBinding::Slice { input, dim, .. } => match &**input {
+                inference_quant::GgufTensorBinding::Tensor(name)
+                    if archive
+                        .tensors()
+                        .get(name)
+                        .is_some_and(|info| dim + 1 < info.shape().len()) =>
+                {
+                    Some((native.to_string(), name.clone()))
+                }
+                _ => None,
+            },
             _ => None,
         })
         .collect())
