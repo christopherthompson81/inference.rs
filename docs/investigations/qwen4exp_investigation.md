@@ -2965,3 +2965,30 @@ a margin adds the same near-cutoff blocks. The indexer is not quantized (`indexe
 is upstream, every earlier layer's error in the hidden states the indexer scores. Implication: no selection rule
 fixes it; better weights pay more past the budget than at short context (each unit of upstream error counts ~1.4x),
 so recipe experiments should be scored at 8K as well as 512.
+
+## Run 96 - 2026-12-05 23:20
+
+Question: does R3 with `ffn_down_exps` at Q5_K (Run 82's best gain per byte) beat Strata Balanced, and what does it
+cost? R4 = R3's rules with that one change (`R4-args.txt`; GPTQ from hessians-4x with the fused GDN ones aside, n-gram
+table Q8_0, as R3): built in 295 s, 43.24 GB (R3 41.65; +1.59 GB, all on the GPU).
+```
+                                   R3        R4        change
+wiki 512 (Q8_0-expert base)        0.05519   0.04765   -13.7%
+rust 512 (held out)                0.02300   0.01943   -15.5%
+wiki 8K (chunked base)             0.04966   0.04625   -6.9%   (median 0.0199 -> 0.0184)
+vs BF16, top-256 rule (Run 88)     0.05383   0.04543   Strata Balanced 0.05228; full-vocab 0.0559 -> 0.0473
+top-1 vs BF16                      91.04%    91.43%    Strata 91.16%
+GPU bytes                          19.87 GB  21.46 GB  Strata 22.64 GB
+```
+R4 beats Balanced by 13% at 1.2 GB less GPU. Run 95 predicted a larger gain past the budget; it is half the 512 gain
+instead, so the amplification argument does not carry over to a weight change as stated.
+
+Cost (`speed_bench.py`, default sizing, 256 greedy tokens, second of two runs):
+```
+                        R3              R4
+plain   1.5K / 8K       140 / 136       127 / 117 tok/s
+DFlash 2 x3             197 / 247       168 / 194 tok/s
+context plain / DFlash  149K / 114K     87K / 60K tokens
+```
+-9 to -22% decode for +8% weight bytes: the Q5_K expert path decodes slower than IQ4_KS's, beyond its bytes. Next
+candidates: Q5_K on the layers where down_exps matters most only, or a faster 5-bit expert kernel.
