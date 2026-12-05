@@ -104,9 +104,7 @@ struct CacheState {
     slot_of: Vec<Option<usize>>,
     // slot -> expert it holds or is receiving
     expert_in: Vec<Option<usize>>,
-    last_use: Vec<u64>,
     pending: Vec<bool>,
-    clock: u64,
 }
 
 impl CacheState {
@@ -114,17 +112,16 @@ impl CacheState {
         Self {
             slot_of: vec![None; experts],
             expert_in: vec![None; slots],
-            last_use: vec![0; slots],
             pending: vec![false; slots],
-            clock: 0,
         }
     }
 
-    // the least recently used slot no in-flight copy targets and this forward does not read
-    fn victim(&self, in_use: &[bool]) -> Option<usize> {
+    // the least recently used slot (by the steps the GPU stamped) no in-flight copy targets and this forward does not
+    // read
+    fn victim(&self, in_use: &[bool], stamps: &[u32]) -> Option<usize> {
         (0..self.expert_in.len())
             .filter(|&s| s != MISS_SLOT as usize && !in_use[s] && !self.pending[s])
-            .min_by_key(|&s| (self.expert_in[s].is_some(), self.last_use[s]))
+            .min_by_key(|&s| (self.expert_in[s].is_some(), stamps[s]))
     }
 }
 
@@ -154,6 +151,11 @@ struct Shared {
     timed_out: CudaSlice<u32>,
     // on the device: the sequence the next ring takes, which the wait compares the answer with
     counter: CudaSlice<u32>,
+    // on the device: whether this step's picks missed (only then does it ring), and the layer's step count
+    missed: CudaSlice<u32>,
+    step: CudaSlice<u32>,
+    // mapped: the step each slot was last read in, stamped by the GPU since a step without misses never rings
+    stamps: CudaSlice<u32>,
     gate: OffloadGate,
     topk: usize,
 }
@@ -221,9 +223,11 @@ impl Shared {
         );
         let ys = mapped_host(&ex.ys, tokens * hidden);
         let mut state = self.state.lock().expect("expert cache poisoned");
-        state.clock += 1;
-        let clock = state.clock;
-        let mut in_use = vec![false; state.expert_in.len()];
+        let slots_len = state.expert_in.len();
+        let stamps = mapped_host(&self.stamps, slots_len);
+        // a filled slot counts as read now, the latest step any slot was stamped with
+        let clock = stamps.iter().copied().max().unwrap_or(0);
+        let mut in_use = vec![false; slots_len];
         let mut misses = Vec::new();
         for i in 0..picks {
             if slots[i] == MISS_SLOT {
@@ -233,9 +237,7 @@ impl Shared {
                     weight: weights[i],
                 });
             } else {
-                let slot = slots[i] as usize;
-                in_use[slot] = true;
-                state.last_use[slot] = clock;
+                in_use[slots[i] as usize] = true;
             }
         }
         ys.fill(0.0);
@@ -260,7 +262,7 @@ impl Shared {
             if state.expert_in.contains(&Some(expert)) {
                 continue;
             }
-            let Some(slot) = state.victim(&in_use) else {
+            let Some(slot) = state.victim(&in_use, stamps) else {
                 break;
             };
             pending += 1;
@@ -269,7 +271,7 @@ impl Shared {
                 self.table()[old] = MISS_SLOT;
             }
             state.expert_in[slot] = Some(expert);
-            state.last_use[slot] = clock;
+            stamps[slot] = clock;
             state.pending[slot] = true;
             in_use[slot] = true;
             fills()
@@ -599,6 +601,13 @@ impl OffloadedExperts {
             counter: stream
                 .alloc_zeros(1)
                 .map_err(inference_tensor::Error::wrap)?,
+            missed: stream
+                .alloc_zeros(1)
+                .map_err(inference_tensor::Error::wrap)?,
+            step: stream
+                .alloc_zeros(1)
+                .map_err(inference_tensor::Error::wrap)?,
+            stamps: zeroed_mapped(&stream, slots)?,
             gate,
             topk,
         });
@@ -690,7 +699,6 @@ impl OffloadedExperts {
         };
         // SAFETY: the preparation below writes every slot id before the cached experts' kernel reads one
         let slot_ids = unsafe { Tensor::empty((tokens, self.shared.topk), DType::U32, device)? };
-        let ys = Tensor::zeros((tokens, hidden), DType::F32, device)?;
         let int = |n: usize| i32::try_from(n).expect("a split batch fits i32");
         let mapped = |buffer: &CudaSlice<u32>| buffer.device_ptr(&main).0 as *mut std::ffi::c_void;
         let mapped_f32 =
@@ -724,21 +732,18 @@ impl OffloadedExperts {
                 mapped_f32(&ex.xs),
                 int(picks),
                 int(tokens * hidden),
-                main.cu_stream() as i64,
-            );
-            if status != 0 {
-                inference_tensor::bail!(
-                    "preparing the offloaded experts' split failed with CUDA error {status}"
-                );
-            }
-            let status = crate::cuda::ffi::moe_doorbell_ring(
+                mapped(&self.shared.missed),
+                mapped(&self.shared.step) as *const std::ffi::c_void,
+                mapped(&self.shared.stamps),
                 mapped(&self.shared.counter),
                 mapped(&self.shared.bell),
                 int(tokens),
                 main.cu_stream() as i64,
             );
             if status != 0 {
-                inference_tensor::bail!("ringing the MoE doorbell failed with CUDA error {status}");
+                inference_tensor::bail!(
+                    "preparing the offloaded experts' split failed with CUDA error {status}"
+                );
             }
         }
 
@@ -769,24 +774,38 @@ impl OffloadedExperts {
             inference_tensor::Error::msg("cached experts cannot run the indexed matvec")
         })?;
         let side = overlap.map(|f| f()).transpose()?;
-        // SAFETY: the wait reads the answer only once the host thread has written it, and the next ring of this layer
-        // comes after the stream has seen this one answered, so the host thread is done with the buffers by then
+        // the CPU's rows add into the cached experts' output in place, in bf16 or f32
+        let out = match gpu.dtype() {
+            DType::BF16 | DType::F32 => gpu.contiguous()?,
+            _ => gpu.to_dtype(DType::F32)?,
+        };
+        let out_bf16 = out.dtype() == DType::BF16;
+        let out_ptr = if out_bf16 {
+            tensor_ptr::<half::bf16>(&out, &main)?
+        } else {
+            tensor_ptr::<f32>(&out, &main)?
+        };
+        // SAFETY: the add reads the answer only once the host thread has written it, and the next ring of this layer
+        // comes after the stream has seen this one answered, so the host thread is done with the buffers by then; `out`
+        // is this forward's own fresh tensor
         let status = unsafe {
-            crate::cuda::ffi::moe_doorbell_wait(
+            crate::cuda::ffi::moe_doorbell_add(
                 mapped(&self.shared.counter),
                 mapped(&self.shared.done),
                 mapped_f32(&ex.ys),
-                tensor_ptr::<f32>(&ys, &main)? as *mut std::ffi::c_void,
+                out_ptr as *mut std::ffi::c_void,
+                i32::from(out_bf16),
                 int(tokens * hidden),
                 mapped(&self.shared.timed_out),
+                mapped(&self.shared.missed) as *const std::ffi::c_void,
+                mapped(&self.shared.step),
                 main.cu_stream() as i64,
             )
         };
         if status != 0 {
-            inference_tensor::bail!("waiting on the MoE doorbell failed with CUDA error {status}");
+            inference_tensor::bail!("adding the CPU's experts failed with CUDA error {status}");
         }
-        let out = (gpu + ys.to_dtype(forward.original_dtype)?)?;
-        Ok((out, side))
+        Ok((out.to_dtype(forward.original_dtype)?, side))
     }
 
     // the cached experts this batch routes to from their slots, then the rest over the bus a staging group at a time;
