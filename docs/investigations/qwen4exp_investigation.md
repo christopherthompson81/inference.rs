@@ -3095,3 +3095,27 @@ The 64K prefill's remaining gap is the staging copy itself (each chunk restages 
 prompt length) at about 11 GB/s; a write-behind (keep a prompt's own K/V in VRAM while it prefills) would remove it
 where the prompt fits. Drafted decode at 64K is 26% slower over the host (plain +4%): verify rows widen each step's
 kept set past the block cache's hits; not looked into yet.
+
+## Run 101 - 2026-12-06 11:00
+
+Question 1: is drafted decode over a host K/V really ~20-26% slower at 64K (Run 100)?
+- nsys, 64K, DFlash 2, last 2 s of a 600-token decode: 16.9 ms a step on host K/V vs 16.0 in VRAM (+5%); the extra is
+  `qsa_scores` +0.38 ms and the cached gather +0.29 ms; expert and verify kernels identical. (The VRAM side OOMed under
+  nsys at --pa-context-len 70000; ran at 67000 with --max-seqs 1.)
+- Streamed 800 tokens: both runs swing 4.1-9.5 ms/token with the text; host accepted len 2.37 vs 1.71 and came out
+  faster. Non-streamed under nsys: host 134.5 tok/s, VRAM 123.9. The Run 100 gap was acceptance noise on short windows.
+
+Question 2: where does the rest of the 64K prefill gap go?
+- Host prefill chunks were 1024 tokens, VRAM's 2048 (`reshape_and_cache_quant` grid 1024 vs 2048): the CUDA prompt
+  memory preflight halves a chunk to what free VRAM allows, and the VRAM run (fixed 70K context) had more free VRAM
+  than host K/V at default sizing (VRAM full of the indexer cache for 398K). Not a host K/V cost as such.
+- Fair baseline: VRAM K/V at default sizing prefills 64K in 34.4 s; host K/V default 42.4 s (51.5 s in Run 100, noise).
+- Host K/V with --pa-context-len 200000 took 85 s and decoded at 44 tok/s: `moe_doorbell_wait_kernel` in the profile,
+  i.e. MoE experts offloaded. `ExpertCachePlan::kv_bytes` counted the whole 200K K/V as VRAM. Fixed: a host K/V counts
+  only the QSA block cache's tokens. After: 40.0 s first token, 7.7-8.6 ms/token decode, 200K context.
+- No staging fallback (new one-time warning when staging finds no VRAM) in any of these.
+
+Write-behind (keep the prompt's K/V in VRAM through prefill) is not worth building: at the contexts host K/V exists
+for, VRAM is full of the indexer cache, and every layer's prompt K/V (256K x 10 layers x 1,088 B = 2.8 GB) would not
+fit beside it. The remaining ~20% prefill gap (staging copies, smaller chunks) shrinks with the indexer's footprint,
+so indexer compaction is next.
