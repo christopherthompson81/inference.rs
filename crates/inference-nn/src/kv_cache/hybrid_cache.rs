@@ -518,10 +518,12 @@ enum RecurrentSlotOwner {
     Sequence(usize),
     GraphPad,
     // A prefix-cache snapshot of `tokens`: `id` names the handle; the lowest `priority` (the eviction clock plus
-    // `tokens`, renewed on use) is evicted first, then the least recent `last_use`
+    // `tokens` times its `uses`, renewed on use: GreedyDual-Size-Frequency, so a prefix several sequences restore
+    // outlasts longer ones used once) is evicted first, then the least recent `last_use`
     PrefixSnapshot {
         id: u64,
         tokens: u64,
+        uses: u64,
         priority: u64,
         last_use: u64,
     },
@@ -2211,6 +2213,7 @@ impl HybridCache {
         let owner = RecurrentSlotOwner::PrefixSnapshot {
             id,
             tokens,
+            uses: 1,
             priority: self.snapshot_clock.saturating_add(tokens),
             last_use: id,
         };
@@ -2499,16 +2502,23 @@ impl HybridCache {
 
     /// Renews a held snapshot's priority from the current clock and marks it the most recently used.
     pub fn touch_recurrent_snapshot(&mut self, snapshot: RecurrentSnapshotSlot) {
+        self.renew_snapshot(snapshot, false);
+    }
+
+    // `used`: a restore, which counts toward the snapshot's frequency
+    fn renew_snapshot(&mut self, snapshot: RecurrentSnapshotSlot, used: bool) {
         let clock = self.snapshot_clock;
         if let Some(Some(RecurrentSlotOwner::PrefixSnapshot {
             id,
             tokens,
+            uses,
             priority,
             last_use,
         })) = self.slot_owners.get_mut(snapshot.slot)
             && *id == snapshot.id
         {
-            *priority = clock.saturating_add(*tokens);
+            *uses = uses.saturating_add(u64::from(used));
+            *priority = clock.saturating_add(tokens.saturating_mul(*uses));
             *last_use = self.next_snapshot_id;
             self.next_snapshot_id += 1;
         }
@@ -2533,7 +2543,7 @@ impl HybridCache {
         self.copy_recurrent_row(from, to)?;
         self.initialized_slots[slot_idx] = true;
         self.refresh_current_batch_mapping()?;
-        self.touch_recurrent_snapshot(snapshot);
+        self.renew_snapshot(snapshot, true);
         Ok(true)
     }
 
@@ -4144,6 +4154,38 @@ mod tests {
         }
         assert!(cache.recurrent_snapshot_held(older));
         assert!(!cache.recurrent_snapshot_held(newer));
+        Ok(())
+    }
+
+    // a prefix several sequences restore outlasts longer snapshots each used once (the shared system prompt of many
+    // conversations against their own turns)
+    #[test]
+    fn a_shared_prefix_snapshot_outlives_longer_ones_used_once() -> Result<()> {
+        let mut cache = HybridCache::new(
+            config(vec![HybridLayerType::Recurrent]),
+            DType::F32,
+            &[Device::Cpu],
+        )?;
+        let first = cache.allocate_seq(1)?;
+        ones_state(&mut cache, 1, first)?;
+        let shared = cache
+            .store_recurrent_snapshot(1, first, SNAPSHOT_TOKENS)?
+            .expect("an idle slot");
+        for sequence_id in 2..=4 {
+            let slot = cache.allocate_seq(sequence_id)?;
+            assert!(cache.restore_recurrent_snapshot(sequence_id, slot, shared)?);
+            cache.release_seq(sequence_id, slot)?;
+        }
+        let longer = cache
+            .store_recurrent_snapshot(1, first, SNAPSHOT_TOKENS + SNAPSHOT_TOKENS / 8)?
+            .expect("an idle slot");
+
+        let free_slots = cache.recurrent_capacity() - cache.recurrent_slots_used();
+        for sequence_id in 5..=free_slots + 5 {
+            cache.allocate_seq(sequence_id)?;
+        }
+        assert!(cache.recurrent_snapshot_held(shared));
+        assert!(!cache.recurrent_snapshot_held(longer));
         Ok(())
     }
 
