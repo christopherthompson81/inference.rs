@@ -629,8 +629,20 @@ impl ExpertCachePlan<'_> {
         Ok(cap.checked_sub(sizes.total_model_size_in_bytes + activations + cache))
     }
 
-    // The paged cache's bytes for `tokens`
+    // The paged cache's bytes on the GPU for `tokens`: a host K/V keeps there only the blocks a sparse attention gathers
     fn kv_bytes(&self, cfg: &PagedAttentionConfig, tokens: usize) -> Result<usize> {
+        let tokens = if cfg.kv_on_host && self.devices[0].is_cuda() {
+            if cfg
+                .auxiliary_layers
+                .is_some_and(|layers| layers.gathers_kept_cells)
+            {
+                inference_nn::paged_attention::QSA_BLOCK_CACHE_TOKENS
+            } else {
+                0
+            }
+        } else {
+            tokens
+        };
         let model = self.sizing.loader.model_config(self.sizing.config)?;
         let plan = crate::paged_attention::cache_plan(cfg.cache_type, &cfg.cache_layers, &*model);
         let (num, den) = crate::paged_attention::kv_bytes_per_token(

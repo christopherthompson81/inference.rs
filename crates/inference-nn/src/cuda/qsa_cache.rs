@@ -297,7 +297,17 @@ pub fn staged(
             device,
         ) {
             Ok(out) => out,
-            Err(error) if error.to_string().contains("OUT_OF_MEMORY") => return Ok(None),
+            Err(error) if error.to_string().contains("OUT_OF_MEMORY") => {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        rows,
+                        width,
+                        "no VRAM to stage a host K/V for attention, which reads it over the bus (slow prefill)"
+                    );
+                });
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         };
         let page_bytes = heads * block_size * row * cache.dtype().size_in_bytes();
