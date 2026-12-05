@@ -3049,3 +3049,22 @@ misses a step (of 513)   107.7    49.1     11.0     10.8
 (8,242 blocks in that context.) A per-layer device cache of ~4,096 blocks would cut the bus traffic ~50x at 32K; the
 miss rate at 300K+ is still to measure. Next: that cache in `qsa_gather_cells` (hits from the cache, misses from the
 host into it), then the full indexer compaction.
+
+## Run 99 - 2026-12-06 05:00
+
+Change: `cuda::qsa_cache`, a per-layer VRAM cache of QSA's kept blocks for a host K/V: 4,096 slots of 4 cells (16-way
+sets, LRU by a device step clock), planned on the device (`qsa_cache_plan`: advance, look up each group of four
+aligned kept cells, a thread a set assigns misses), gathered through it (`qsa_gather_cells_cached`: hits from VRAM,
+misses from the host into the slot, the tail and padding from the host), invalidated by every K/V write and cleared by a
+prefix import. Registered by the cache engine for host layers of models whose aux layers gather kept cells
+(`gathers_kept_cells`, QSA); the planner takes its VRAM out of a memory-set budget. The tiny host-vs-VRAM test fails
+when hits read the wrong slot, so it covers them.
+```
+R4, q8 KV, streamed decode     VRAM K/V      host K/V      host K/V + block cache
+8K                             8.15 ms       -             8.40 ms  (+3%)
+32K                            8.37 ms       10.35 ms      8.72 ms  (+4%)
+64K                            8.72 ms       -             9.07 ms  (+4%)
+context (default sizing)       138K          433K          398K  (265K beside DFlash 2)
+```
+Prefill is the open cost: with DFlash 2 a 64K prompt prefilled at ~205 tok/s (5+ minutes), chunked prefill reading
+the whole prefix in place over the bus each 512-token chunk, at a fraction of the bus's rate.
