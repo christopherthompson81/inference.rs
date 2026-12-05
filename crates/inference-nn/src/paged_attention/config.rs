@@ -177,6 +177,11 @@ pub trait ModelConfigLike {
     fn layer_is_attended(&self, _layer_idx: usize) -> bool {
         true
     }
+    /// Whether the model's decode attention gathers the cells a sparse selection keeps (QSA's) out of its own layers'
+    /// caches each step, so a cache of recently kept blocks in VRAM saves the reads of a host-memory K/V.
+    fn gathers_kept_cells(&self) -> bool {
+        false
+    }
     /// Bytes of one sequence's recurrent state (a hybrid model's conv and recurrent rows over its linear layers),
     /// which the recurrent pool holds per slot beside the paged cache.
     fn recurrent_state_bytes_per_sequence(&self) -> usize {
@@ -464,6 +469,8 @@ pub struct AuxiliaryPagedLayers {
     pub attended: bool,
     // the drafter writes and reads a q8 cache, so its layers take the model's when that is q8
     pub quantized: bool,
+    // the model's attention gathers the cells these layers select (QSA's), a few a step, rather than reading its cache
+    pub gathers_kept_cells: bool,
 }
 
 impl AuxiliaryPagedLayers {
@@ -571,6 +578,9 @@ impl ModelConfigLike for AuxiliaryPagedKvCacheConfig {
     fn auxiliary_paged_layers(&self) -> usize {
         self.base.auxiliary_paged_layers() + self.auxiliary.count
     }
+    fn gathers_kept_cells(&self) -> bool {
+        self.auxiliary.gathers_kept_cells || self.base.gathers_kept_cells()
+    }
     fn layer_is_attended(&self, layer_idx: usize) -> bool {
         if self.is_auxiliary(layer_idx) {
             self.auxiliary.attended
@@ -672,6 +682,7 @@ mod tests {
                 head_dim: 64,
                 attended: true,
                 quantized: false,
+                gathers_kept_cells: false,
             },
         );
         assert_eq!(config.num_layers(), 6);

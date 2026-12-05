@@ -329,6 +329,7 @@ mod tests {
                 head_dim: 128,
                 attended: true,
                 quantized: false,
+                gathers_kept_cells: false,
             },
         );
         assert_eq!(KvFingerprint::of(&with_drafter), fingerprint);

@@ -497,6 +497,8 @@ pub enum MemoryGpuConfig {
 
 // Metal's paged kernel instantiates these; fattn's paged path needs a power of two
 const SUPPORTED_BLOCK_SIZE: &[usize] = &[8, 16, 32];
+/// Tokens of K/V a host K/V layer keeps in VRAM for its sparse attention's lately kept blocks (`cuda::qsa_cache`).
+pub const QSA_BLOCK_CACHE_TOKENS: usize = 4096 * 4;
 // pinned host K/V takes at most this fraction (1 / n) of the host's free memory: pinned pages leave the page cache, which
 // holds a GGUF's host-side tensors (an n-gram table) the CPU reads every step
 const HOST_KV_SHARE_OF_FREE_MEMORY: usize = 2;
@@ -648,6 +650,7 @@ pub fn calculate_cache_config(
             .map_err(anyhow::Error::msg)?;
     }
     let model_dtype = dtype;
+    let mem_gpu_requested = mem_gpu;
     let kv_on_host = kv_on_host && device.is_cuda();
     let all_layers = 0..config.num_layers();
     // with the model's own K/V on the host, the device holds only the layers after them
@@ -857,6 +860,16 @@ pub fn calculate_cache_config(
         }
     }
 
+    // a host K/V that a sparse attention gathers keeps its lately kept blocks in VRAM, out of a budget the memory set
+    // (a context-sized cache asks for its tokens alone)
+    if let Some(host_token_bytes) = host_token_bytes
+        && config.gathers_kept_cells()
+        && !matches!(mem_gpu_requested, MemoryGpuConfig::ContextSize(_))
+    {
+        mem_gpu = mem_gpu.saturating_sub(
+            ctxt_to_blocks!(QSA_BLOCK_CACHE_TOKENS, host_token_bytes).div_ceil(SIZE_IN_MB),
+        );
+    }
     let num_gpu_blocks = mb_to_blocks!(mem_gpu * SIZE_IN_MB, token_bytes, block_size)
         .min(host_blocks.unwrap_or(usize::MAX));
     if num_gpu_blocks == 0 {

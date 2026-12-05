@@ -320,7 +320,7 @@ fn write_kv_cache(
             .reshape(cache_input_shape(value)?)?;
         &value_packed
     };
-    match AttentionBackendKind::from_cache(key_cache, value_cache) {
+    let written = match AttentionBackendKind::from_cache(key_cache, value_cache) {
         AttentionBackendKind::FlashInfer => {
             #[cfg(all(feature = "cuda", target_family = "unix"))]
             if key_cache.dtype() == DType::U8 {
@@ -355,7 +355,12 @@ fn write_kv_cache(
             value_cache,
             slot_mapping,
         ),
-    }
+    };
+    written?;
+    // a cached block of these cells (a host K/V's) no longer matches them
+    #[cfg(feature = "cuda")]
+    crate::cuda::qsa_cache::invalidate_written(key_cache, slot_mapping)?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2801,7 +2806,19 @@ impl PagedAttention {
             let gather = |cache: &Tensor| {
                 crate::cuda::qsa::qsa_gather_cells(cache, block_table, cells, pages)
             };
-            let (k_cache, v_cache) = (gather(key_cache)?, gather(value_cache)?);
+            // a host K/V reads the blocks its layer kept lately from VRAM
+            let (k_cache, v_cache) = match crate::cuda::qsa_cache::find(key_cache) {
+                Some(cache) => crate::cuda::qsa_cache::gather_cells(
+                    key_cache,
+                    value_cache,
+                    block_table,
+                    cells,
+                    kept,
+                    pages,
+                    &cache,
+                )?,
+                None => (gather(key_cache)?, gather(value_cache)?),
+            };
             let kv = PagedKv {
                 k_cache: &k_cache,
                 v_cache: &v_cache,

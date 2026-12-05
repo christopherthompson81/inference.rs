@@ -562,6 +562,181 @@ int qsa_index_queries_launch(const void *q, int64_t row_stride, const float *wei
   return static_cast<int>(cudaGetLastError());
 }
 
+// A per-layer device cache of kept blocks for a K/V the GPU reads from host memory: `slots` of kQsaCacheCells cells
+// each, set-associative (kQsaCacheWays ways a set), LRU by a step clock. `owner[slot]` is the physical block it holds
+// (a block is kQsaCacheCells consecutive cells of a page), `stamp[slot]` the step it was last kept. A step's plan gives
+// each group of kQsaCacheCells kept cells a state: a slot it reads (>= 0), a slot it fills from the host (<= -2, as
+// -(slot + 2)), or kQsaUncached (read from the host only).
+constexpr int kQsaCacheCells = 4;
+constexpr int kQsaCacheWays = 16;
+constexpr int kQsaUncached = -1;
+constexpr uint32_t kQsaCacheEmpty = UINT32_MAX;
+
+__global__ void qsa_cache_advance_kernel(uint32_t *__restrict__ clock) { clock[0] += 1; }
+
+// One thread a (row, group): a group of four consecutive, block-aligned kept cells is looked up; a hit stamps its
+// slot, a miss joins its set's list (past kQsaCacheWays misses a set, it reads the host uncached).
+__global__ void qsa_cache_lookup_kernel(const uint32_t *__restrict__ table, const uint32_t *__restrict__ cells,
+                                        const uint32_t *__restrict__ kept, const uint32_t *__restrict__ owner,
+                                        uint32_t *__restrict__ stamp, const uint32_t *__restrict__ clock,
+                                        int *__restrict__ slot_of, uint32_t *__restrict__ block_of,
+                                        uint32_t *__restrict__ set_count, uint32_t *__restrict__ set_items, int rows,
+                                        int width, int table_width, int block_size, int sets) {
+  const int groups = (width + kQsaCacheCells - 1) / kQsaCacheCells;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= rows * groups) {
+    return;
+  }
+  const int row = idx / groups, group = idx % groups;
+  const int first = group * kQsaCacheCells;
+  const uint32_t *row_cells = cells + static_cast<int64_t>(row) * width;
+  bool cacheable = first + kQsaCacheCells <= width &&
+                   static_cast<uint32_t>(first + kQsaCacheCells) <= kept[row] &&
+                   row_cells[first] % kQsaCacheCells == 0;
+  for (int m = 1; cacheable && m < kQsaCacheCells; ++m) {
+    cacheable = row_cells[first + m] == row_cells[first] + m;
+  }
+  slot_of[idx] = kQsaUncached;
+  if (!cacheable) {
+    return;
+  }
+  const uint32_t position = row_cells[first];
+  const uint32_t page = table[static_cast<int64_t>(row) * table_width + position / block_size];
+  const uint32_t block = (page * block_size + position % block_size) / kQsaCacheCells;
+  block_of[idx] = block;
+  const int set = static_cast<int>(block & static_cast<uint32_t>(sets - 1));
+  for (int w = 0; w < kQsaCacheWays; ++w) {
+    const int slot = set * kQsaCacheWays + w;
+    if (owner[slot] == block) {
+      stamp[slot] = clock[0];
+      slot_of[idx] = slot;
+      return;
+    }
+  }
+  const uint32_t n = atomicAdd(&set_count[set], 1u);
+  if (n < kQsaCacheWays) {
+    set_items[set * kQsaCacheWays + n] = static_cast<uint32_t>(idx);
+  }
+}
+
+// One thread a set: each listed miss takes the least recently kept way this step has not kept (a block two rows miss
+// together takes one slot), or reads the host uncached when every way is in this step's use.
+__global__ void qsa_cache_assign_kernel(uint32_t *__restrict__ owner, uint32_t *__restrict__ stamp,
+                                        const uint32_t *__restrict__ clock, int *__restrict__ slot_of,
+                                        const uint32_t *__restrict__ block_of, const uint32_t *__restrict__ set_count,
+                                        const uint32_t *__restrict__ set_items, int sets) {
+  const int set = blockIdx.x * blockDim.x + threadIdx.x;
+  if (set >= sets) {
+    return;
+  }
+  const uint32_t now = clock[0];
+  const int n = min(static_cast<int>(set_count[set]), kQsaCacheWays);
+  for (int i = 0; i < n; ++i) {
+    const uint32_t idx = set_items[set * kQsaCacheWays + i];
+    const uint32_t block = block_of[idx];
+    int chosen = -1;
+    for (int w = 0; w < kQsaCacheWays; ++w) {
+      const int slot = set * kQsaCacheWays + w;
+      if (owner[slot] == block && stamp[slot] == now) {
+        chosen = slot;
+      }
+    }
+    if (chosen < 0) {
+      for (int w = 0; w < kQsaCacheWays; ++w) {
+        const int slot = set * kQsaCacheWays + w;
+        if (stamp[slot] != now && (chosen < 0 || stamp[slot] < stamp[chosen])) {
+          chosen = slot;
+        }
+      }
+      if (chosen < 0) {
+        continue;
+      }
+      owner[chosen] = block;
+      stamp[chosen] = now;
+    }
+    slot_of[idx] = -(chosen + 2);
+  }
+}
+
+// As qsa_gather_cells_kernel, through the plan: a kept group's cells come from its slot, or from the host into the
+// compact cache and its slot, or from the host alone.
+template <typename Word>
+__global__ void qsa_gather_cells_cached_kernel(const Word *__restrict__ cache, const uint32_t *__restrict__ table,
+                                               const uint32_t *__restrict__ cells, Word *__restrict__ out,
+                                               const int *__restrict__ slot_of, Word *__restrict__ cached, int width,
+                                               int table_width, int blocks_per_row, int heads, int block_size,
+                                               int row_words) {
+  const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / kQsaWarp;
+  const int lane = threadIdx.x % kQsaWarp;
+  const int slots = blocks_per_row * block_size;
+  const int row = blockIdx.y;
+  const int slot = warp / heads;
+  const int head = warp % heads;
+  if (slot >= slots) {
+    return;
+  }
+  const uint32_t *row_cells = cells + static_cast<int64_t>(row) * width;
+  const int groups = (width + kQsaCacheCells - 1) / kQsaCacheCells;
+  const int state = slot < width ? slot_of[static_cast<int64_t>(row) * groups + slot / kQsaCacheCells] : kQsaUncached;
+  const int64_t out_page = static_cast<int64_t>(row) * blocks_per_row + slot / block_size;
+  const int64_t dst = ((out_page * heads + head) * block_size + slot % block_size) * row_words;
+  const auto cached_at = [&](int s) {
+    return ((static_cast<int64_t>(s) * heads + head) * kQsaCacheCells + slot % kQsaCacheCells) * row_words;
+  };
+  if (state >= 0) {
+    const int64_t src = cached_at(state);
+    for (int w = lane; w < row_words; w += kQsaWarp) {
+      out[dst + w] = cached[src + w];
+    }
+    return;
+  }
+  const uint32_t position = row_cells[slot < width ? slot : 0];
+  const int64_t page = table[static_cast<int64_t>(row) * table_width + position / block_size];
+  const int64_t src = ((page * heads + head) * block_size + position % block_size) * row_words;
+  if (state == kQsaUncached) {
+    for (int w = lane; w < row_words; w += kQsaWarp) {
+      out[dst + w] = cache[src + w];
+    }
+    return;
+  }
+  const int64_t fill = cached_at(-state - 2);
+  for (int w = lane; w < row_words; w += kQsaWarp) {
+    const Word value = cache[src + w];
+    out[dst + w] = value;
+    cached[fill + w] = value;
+  }
+}
+
+// One thread a written cell: a cached block holding it drops out (its contents changed).
+__global__ void qsa_cache_invalidate_kernel(const int64_t *__restrict__ slot_mapping, int n,
+                                            uint32_t *__restrict__ owner, int sets) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n || slot_mapping[i] < 0) {
+    return;
+  }
+  const uint32_t block = static_cast<uint32_t>(slot_mapping[i] / kQsaCacheCells);
+  const int set = static_cast<int>(block & static_cast<uint32_t>(sets - 1));
+  for (int w = 0; w < kQsaCacheWays; ++w) {
+    const int slot = set * kQsaCacheWays + w;
+    if (owner[slot] == block) {
+      owner[slot] = kQsaCacheEmpty;
+    }
+  }
+}
+
+template <typename Word>
+int qsa_gather_cells_cached_launch(const void *cache, const uint32_t *table, const uint32_t *cells, void *out,
+                                   const int *slot_of, void *cached, int rows, int width, int table_width,
+                                   int blocks_per_row, int heads, int block_size, int row_bytes, cudaStream_t stream) {
+  const int warps = blocks_per_row * block_size * heads;
+  const int warps_per_block = kQsaThreads / kQsaWarp;
+  const dim3 grid((warps + warps_per_block - 1) / warps_per_block, rows);
+  qsa_gather_cells_cached_kernel<Word><<<grid, kQsaThreads, 0, stream>>>(
+      static_cast<const Word *>(cache), table, cells, static_cast<Word *>(out), slot_of, static_cast<Word *>(cached),
+      width, table_width, blocks_per_row, heads, block_size, row_bytes / static_cast<int>(sizeof(Word)));
+  return static_cast<int>(cudaGetLastError());
+}
+
 } // namespace
 
 // Dtype codes: 0 f16, 1 bf16, 2 f32. `q` is (rows, heads, d), `keys` (cells, d), `cells` (rows / rows_per_seq, pools).
@@ -645,4 +820,57 @@ extern "C" int qsa_index_queries(const void *q, int dtype, int64_t row_stride, c
   case 2: return qsa_index_queries_launch<float>(q, row_stride, weight, rotation, out, rows, heads, d, half, eps, s);
   default: return static_cast<int>(cudaErrorInvalidValue);
   }
+}
+
+// A step's cache plan for `rows` rows of `width` kept cells (`kept` a row): `slot_of` and `block_of` take one entry a
+// group of kQsaCacheCells cells, `set_count` (zeroed) one a set, `set_items` kQsaCacheWays a set.
+extern "C" int qsa_cache_plan(const uint32_t *table, const uint32_t *cells, const uint32_t *kept, uint32_t *owner,
+                              uint32_t *stamp, uint32_t *clock, int *slot_of, uint32_t *block_of, uint32_t *set_count,
+                              uint32_t *set_items, int rows, int width, int table_width, int block_size, int sets,
+                              int64_t stream) {
+  const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  if (sets <= 0 || (sets & (sets - 1)) != 0 || block_size % kQsaCacheCells != 0) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  qsa_cache_advance_kernel<<<1, 1, 0, s>>>(clock);
+  const int entries = rows * ((width + kQsaCacheCells - 1) / kQsaCacheCells);
+  qsa_cache_lookup_kernel<<<(entries + 255) / 256, 256, 0, s>>>(table, cells, kept, owner, stamp, clock, slot_of,
+                                                               block_of, set_count, set_items, rows, width,
+                                                               table_width, block_size, sets);
+  qsa_cache_assign_kernel<<<(sets + 255) / 256, 256, 0, s>>>(owner, stamp, clock, slot_of, block_of, set_count,
+                                                             set_items, sets);
+  return static_cast<int>(cudaGetLastError());
+}
+
+// As qsa_gather_cells, through a step's plan and the layer's cache of `row_bytes` rows (kQsaCacheCells a slot).
+extern "C" int qsa_gather_cells_cached(const void *cache, const uint32_t *table, const uint32_t *cells, void *out,
+                                       const int *slot_of, void *cached, int rows, int width, int table_width,
+                                       int blocks_per_row, int heads, int block_size, int row_bytes, int64_t stream) {
+  const auto s = reinterpret_cast<cudaStream_t>(stream);
+  if (row_bytes % 16 == 0) {
+    return qsa_gather_cells_cached_launch<uint4>(cache, table, cells, out, slot_of, cached, rows, width, table_width,
+                                                 blocks_per_row, heads, block_size, row_bytes, s);
+  }
+  if (row_bytes % 4 == 0) {
+    return qsa_gather_cells_cached_launch<uint32_t>(cache, table, cells, out, slot_of, cached, rows, width,
+                                                    table_width, blocks_per_row, heads, block_size, row_bytes, s);
+  }
+  return qsa_gather_cells_cached_launch<uint8_t>(cache, table, cells, out, slot_of, cached, rows, width, table_width,
+                                                 blocks_per_row, heads, block_size, row_bytes, s);
+}
+
+// Drops the cached blocks holding any of `n` written cells (`slot_mapping`, -1 for none).
+extern "C" int qsa_cache_invalidate(const int64_t *slot_mapping, int n, uint32_t *owner, int sets, int64_t stream) {
+  if (n == 0) {
+    return 0;
+  }
+  qsa_cache_invalidate_kernel<<<(n + 255) / 256, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      slot_mapping, n, owner, sets);
+  return static_cast<int>(cudaGetLastError());
+}
+
+// Empties every slot of a layer's cache (`slots` owners), after its K/V took whole pages another way (a prefix import).
+extern "C" int qsa_cache_clear(uint32_t *owner, int slots, int64_t stream) {
+  return static_cast<int>(cudaMemsetAsync(owner, 0xff, static_cast<size_t>(slots) * sizeof(uint32_t),
+                                          reinterpret_cast<cudaStream_t>(stream)));
 }

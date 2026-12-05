@@ -22,6 +22,8 @@ pub mod lstm;
 #[cfg(feature = "cuda")]
 pub mod mapped;
 pub mod qsa;
+#[cfg(feature = "cuda")]
+pub mod qsa_cache;
 
 /// Opens every CUDA kernel library a model can launch, so a missing one fails at model load rather than mid-run.
 #[cfg(feature = "cuda")]

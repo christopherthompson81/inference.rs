@@ -307,6 +307,7 @@ impl Eagle3Config {
             head_dim: self.head_dim,
             attended: true,
             quantized: false,
+            gathers_kept_cells: false,
         }
     }
 

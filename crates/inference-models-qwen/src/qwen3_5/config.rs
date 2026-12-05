@@ -759,6 +759,7 @@ impl TextConfig {
             head_dim: qsa.head_dim,
             attended: false,
             quantized: false,
+            gathers_kept_cells: true,
         })
     }
 

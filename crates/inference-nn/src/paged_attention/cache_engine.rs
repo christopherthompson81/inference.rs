@@ -365,6 +365,9 @@ pub type KVCache = (Tensor, Tensor);
 pub struct CacheEngine {
     #[cfg(all(feature = "cuda", target_family = "unix"))]
     _fa3_prefill_workspaces: Fa3PrefillWorkspaceRegistration,
+    // the host K/V layers' caches of QSA's kept blocks, found through their K caches
+    #[cfg(feature = "cuda")]
+    _qsa_block_caches: Option<crate::cuda::qsa_cache::QsaBlockCacheRegistration>,
     fa3_prefill_num_sm_by_layer: Vec<Option<usize>>,
     gpu_cache: Arc<Mutex<Vec<KVCache>>>,
 }
@@ -395,6 +398,22 @@ impl CacheEngine {
         )?;
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         let fa3_prefill_workspaces = register_fa3_prefill_caches(&gpu_cache)?;
+        #[cfg(feature = "cuda")]
+        let qsa_block_caches = (kv_on_host
+            && device.is_cuda()
+            && model_config.gathers_kept_cells())
+        .then(|| {
+            let own_layers = model_config.num_layers() - model_config.auxiliary_paged_layers();
+            let layers = gpu_cache
+                .iter()
+                .take(own_layers)
+                .enumerate()
+                .filter(|(idx, _)| model_config.layer_has_paged_kv_cache(*idx))
+                .map(|(_, cache)| cache)
+                .collect::<Vec<_>>();
+            crate::cuda::qsa_cache::register(&layers)
+        })
+        .transpose()?;
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         let fa3_prefill_num_sm_by_layer =
             Self::fa3_prefill_cache_coverage(model_config, cache_config, &gpu_cache)?;
@@ -403,6 +422,8 @@ impl CacheEngine {
         Ok(Self {
             #[cfg(all(feature = "cuda", target_family = "unix"))]
             _fa3_prefill_workspaces: fa3_prefill_workspaces,
+            #[cfg(feature = "cuda")]
+            _qsa_block_caches: qsa_block_caches,
             fa3_prefill_num_sm_by_layer,
             gpu_cache: Arc::new(Mutex::new(gpu_cache)),
         })
