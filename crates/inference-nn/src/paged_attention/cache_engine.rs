@@ -186,7 +186,13 @@ fn validate_quant(
             "a quantized KV cache requires f16, bf16, or f32 activations, got {act_dtype:?}"
         ));
     }
-    for layer_idx in 0..model_config.num_layers() {
+    // auxiliary layers keep the model dtype unless their owner reads the model's q8
+    let quantized_layers = if model_config.auxiliary_layers_take_q8() {
+        model_config.num_layers()
+    } else {
+        model_config.num_layers() - model_config.auxiliary_paged_layers()
+    };
+    for layer_idx in 0..quantized_layers {
         if !model_config.layer_has_paged_kv_cache(layer_idx) {
             continue;
         }
@@ -466,9 +472,11 @@ impl CacheEngine {
             };
             let requested_kv_cache_layout = model_config.kv_cache_layout_for_layer(layer_idx);
             #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
-            let on_host = kv_on_host
-                && device.is_cuda()
-                && layer_idx < model_config.num_layers() - model_config.auxiliary_paged_layers();
+            let on_host = device.is_cuda()
+                && ((kv_on_host
+                    && layer_idx
+                        < model_config.num_layers() - model_config.auxiliary_paged_layers())
+                    || model_config.layer_kv_on_host(layer_idx));
             let empty = |shape: (usize, usize, usize, usize), dtype: DType| -> Result<Tensor> {
                 #[cfg(feature = "cuda")]
                 if on_host

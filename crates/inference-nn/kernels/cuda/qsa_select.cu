@@ -370,7 +370,7 @@ __global__ void qsa_decode_plan_kernel(const uint32_t *__restrict__ table,
   const int complete = static_cast<int>(seen / ratio);
   for (int j = threadIdx.x; j < pools; j += blockDim.x) {
     out[ratio + 2 + j] =
-        cell(j < complete ? j * ratio + ratio - 1 : ratio - 1);
+        cell(j < complete ? j * ratio + ratio - 1 : ratio - 1) / static_cast<uint32_t>(ratio);
   }
 }
 
@@ -406,10 +406,11 @@ __device__ __forceinline__ void qsa_load4(const __nv_bfloat16 *p, float (&o)[4])
 // Each pool's indexer score for each query row, scale * sum over heads of relu(q_h . key), the key a cache row read
 // through `cells`: a warp scores kQsaScorePools pools, the row's queries staged in shared memory as f32. With a head
 // dim a multiple of 128 each lane reads 4 consecutive values per step.
+// A key's first `split` values are row `cell` of `keys`, the rest the same row of `keys_hi` (a pooled cache's K and V).
 template <typename Q, typename K>
-__global__ void qsa_scores_kernel(const Q *__restrict__ q, const K *__restrict__ keys,
+__global__ void qsa_scores_kernel(const Q *__restrict__ q, const K *__restrict__ keys, const K *__restrict__ keys_hi,
                                   const uint32_t *__restrict__ cells, float *__restrict__ scores,
-                                  int rows_per_seq, int heads, int d, int pools, float scale) {
+                                  int rows_per_seq, int heads, int d, int split, int pools, float scale) {
   extern __shared__ float qs[];
   const int row = blockIdx.y;
   const Q *row_q = q + static_cast<int64_t>(row) * heads * d;
@@ -425,9 +426,12 @@ __global__ void qsa_scores_kernel(const Q *__restrict__ q, const K *__restrict__
   const int seq = row / rows_per_seq;
   const uint32_t *seq_cells = cells + static_cast<int64_t>(seq) * pools;
   const K *key[kQsaScorePools];
+  const K *key_hi[kQsaScorePools];
 #pragma unroll
   for (int p = 0; p < kQsaScorePools; ++p) {
-    key[p] = keys + static_cast<int64_t>(seq_cells[min(first + p, pools - 1)]) * d;
+    const int64_t cell = seq_cells[min(first + p, pools - 1)];
+    key[p] = keys + cell * split;
+    key_hi[p] = keys_hi + cell * (d - split) - split;
   }
   float acc[kQsaScorePools][kQsaMaxHeads];
 #pragma unroll
@@ -443,10 +447,11 @@ __global__ void qsa_scores_kernel(const Q *__restrict__ q, const K *__restrict__
     float k[kQsaScorePools][kQsaScoreVec];
 #pragma unroll
     for (int p = 0; p < kQsaScorePools; ++p) {
+      const K *src = base < split ? key[p] : key_hi[p];
       if (vec) {
-        qsa_load4(key[p] + base, k[p]);
+        qsa_load4(src + base, k[p]);
       } else {
-        k[p][0] = qsa_float(key[p][base]);
+        k[p][0] = qsa_float(src[base]);
       }
     }
     const int n = vec ? kQsaScoreVec : 1;
@@ -484,23 +489,26 @@ __global__ void qsa_scores_kernel(const Q *__restrict__ q, const K *__restrict__
 }
 
 template <typename Q, typename K>
-int qsa_scores_launch(const void *q, const void *keys, const uint32_t *cells, float *scores, int rows,
-                      int rows_per_seq, int heads, int d, int pools, float scale, cudaStream_t stream) {
+int qsa_scores_launch(const void *q, const void *keys, const void *keys_hi, const uint32_t *cells, float *scores,
+                      int rows, int rows_per_seq, int heads, int d, int split, int pools, float scale,
+                      cudaStream_t stream) {
   const int per_block = kQsaScoreWarps * kQsaScorePools;
   const dim3 grid((pools + per_block - 1) / per_block, rows);
   const size_t smem = static_cast<size_t>(heads) * d * sizeof(float);
   qsa_scores_kernel<Q, K><<<grid, kQsaScoreWarps * kQsaWarp, smem, stream>>>(
-      static_cast<const Q *>(q), static_cast<const K *>(keys), cells, scores, rows_per_seq, heads, d, pools, scale);
+      static_cast<const Q *>(q), static_cast<const K *>(keys), static_cast<const K *>(keys_hi), cells, scores,
+      rows_per_seq, heads, d, split, pools, scale);
   return static_cast<int>(cudaGetLastError());
 }
 
 template <typename Q>
-int qsa_scores_keys(int key_dtype, const void *q, const void *keys, const uint32_t *cells, float *scores, int rows,
-                    int rows_per_seq, int heads, int d, int pools, float scale, cudaStream_t stream) {
+int qsa_scores_keys(int key_dtype, const void *q, const void *keys, const void *keys_hi, const uint32_t *cells,
+                    float *scores, int rows, int rows_per_seq, int heads, int d, int split, int pools, float scale,
+                    cudaStream_t stream) {
   switch (key_dtype) {
-  case 0: return qsa_scores_launch<Q, __half>(q, keys, cells, scores, rows, rows_per_seq, heads, d, pools, scale, stream);
-  case 1: return qsa_scores_launch<Q, __nv_bfloat16>(q, keys, cells, scores, rows, rows_per_seq, heads, d, pools, scale, stream);
-  case 2: return qsa_scores_launch<Q, float>(q, keys, cells, scores, rows, rows_per_seq, heads, d, pools, scale, stream);
+  case 0: return qsa_scores_launch<Q, __half>(q, keys, keys_hi, cells, scores, rows, rows_per_seq, heads, d, split, pools, scale, stream);
+  case 1: return qsa_scores_launch<Q, __nv_bfloat16>(q, keys, keys_hi, cells, scores, rows, rows_per_seq, heads, d, split, pools, scale, stream);
+  case 2: return qsa_scores_launch<Q, float>(q, keys, keys_hi, cells, scores, rows, rows_per_seq, heads, d, split, pools, scale, stream);
   default: return static_cast<int>(cudaErrorInvalidValue);
   }
 }
@@ -740,17 +748,18 @@ int qsa_gather_cells_cached_launch(const void *cache, const uint32_t *table, con
 } // namespace
 
 // Dtype codes: 0 f16, 1 bf16, 2 f32. `q` is (rows, heads, d), `keys` (cells, d), `cells` (rows / rows_per_seq, pools).
-extern "C" int qsa_scores(const void *q, int q_dtype, const void *keys, int key_dtype, const uint32_t *cells,
-                          float *scores, int rows, int rows_per_seq, int heads, int d, int pools, float scale,
-                          int64_t stream) {
-  if (heads > kQsaMaxHeads) {
+// `keys_hi` null: whole keys in `keys`, `split` == `d`.
+extern "C" int qsa_scores(const void *q, int q_dtype, const void *keys, const void *keys_hi, int key_dtype,
+                          const uint32_t *cells, float *scores, int rows, int rows_per_seq, int heads, int d, int split,
+                          int pools, float scale, int64_t stream) {
+  if (heads > kQsaMaxHeads || split % 4 != 0 || split > d || (keys_hi == nullptr && split != d)) {
     return static_cast<int>(cudaErrorInvalidValue);
   }
   const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
   switch (q_dtype) {
-  case 0: return qsa_scores_keys<__half>(key_dtype, q, keys, cells, scores, rows, rows_per_seq, heads, d, pools, scale, s);
-  case 1: return qsa_scores_keys<__nv_bfloat16>(key_dtype, q, keys, cells, scores, rows, rows_per_seq, heads, d, pools, scale, s);
-  case 2: return qsa_scores_keys<float>(key_dtype, q, keys, cells, scores, rows, rows_per_seq, heads, d, pools, scale, s);
+  case 0: return qsa_scores_keys<__half>(key_dtype, q, keys, keys_hi, cells, scores, rows, rows_per_seq, heads, d, split, pools, scale, s);
+  case 1: return qsa_scores_keys<__nv_bfloat16>(key_dtype, q, keys, keys_hi, cells, scores, rows, rows_per_seq, heads, d, split, pools, scale, s);
+  case 2: return qsa_scores_keys<float>(key_dtype, q, keys, keys_hi, cells, scores, rows, rows_per_seq, heads, d, split, pools, scale, s);
   default: return static_cast<int>(cudaErrorInvalidValue);
   }
 }

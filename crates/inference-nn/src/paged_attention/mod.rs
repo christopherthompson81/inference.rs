@@ -529,27 +529,30 @@ macro_rules! ctxt_to_blocks {
 // A value's bytes all share this denominator: 32 covers a quantized layer's K-and-V average, (2k + 1 + 2v + 1) / 32.
 const VALUE_BYTES_DENOMINATOR: usize = 32;
 
-/// A token's paged cache bytes over every layer, each at its own type, as (numerator, denominator), for a cache on
-/// `device` under activations of `dtype`.
+/// A token's paged cache bytes in `device`'s memory over every layer, each at its own type, as (numerator,
+/// denominator), for a cache under activations of `dtype`; layers a CUDA device maps from host memory are left out.
 pub fn kv_bytes_per_token(
     plan: &CachePlan,
     dtype: DType,
     device: &Device,
     config: &dyn ModelConfigLike,
 ) -> (usize, usize) {
-    kv_bytes_per_token_in(plan, dtype, device, config, 0..config.num_layers())
+    kv_bytes_per_token_in(plan, dtype, device, config, |idx| {
+        !(device.is_cuda() && config.layer_kv_on_host(idx))
+    })
 }
 
-// As `kv_bytes_per_token`, over `layers` only.
+// As `kv_bytes_per_token`, over the layers `keep` takes.
 fn kv_bytes_per_token_in(
     plan: &CachePlan,
     dtype: DType,
     device: &Device,
     config: &dyn ModelConfigLike,
-    layers: std::ops::Range<usize>,
+    keep: impl Fn(usize) -> bool,
 ) -> (usize, usize) {
     let dtype = cache_engine::cache_activation_dtype(dtype, device);
-    let numerator = layers
+    let numerator = (0..config.num_layers())
+        .filter(|&idx| keep(idx))
         .filter_map(|idx| {
             let elements = config.layer_kv_cache_elements_per_token(idx)?;
             let (num, den) = plan.layers.get(idx)?.bytes_per_value(dtype);
@@ -652,28 +655,26 @@ pub fn calculate_cache_config(
     let model_dtype = dtype;
     let mem_gpu_requested = mem_gpu;
     let kv_on_host = kv_on_host && device.is_cuda();
-    let all_layers = 0..config.num_layers();
-    // with the model's own K/V on the host, the device holds only the layers after them
-    let token_bytes = if kv_on_host {
-        kv_bytes_per_token_in(
-            &plan,
-            dtype,
-            device,
-            config,
-            own_layers..config.num_layers(),
-        )
-    } else {
-        kv_bytes_per_token_in(&plan, dtype, device, config, all_layers)
+    // layers in host memory: the model's own with its K/V there, and any its config keeps there
+    let on_host = |idx: usize| {
+        device.is_cuda() && ((kv_on_host && idx < own_layers) || config.layer_kv_on_host(idx))
     };
-    let host_token_bytes =
-        kv_on_host.then(|| kv_bytes_per_token_in(&plan, dtype, device, config, 0..own_layers));
+    let token_bytes = kv_bytes_per_token_in(&plan, dtype, device, config, |idx| !on_host(idx));
+    let host_token_bytes = Some(kv_bytes_per_token_in(&plan, dtype, device, config, on_host))
+        .filter(|bytes| bytes.0 > 0);
+    // the model's own K/V's share, which the gathered blocks' cache in VRAM holds
+    let own_host_token_bytes = kv_on_host
+        .then(|| kv_bytes_per_token_in(&plan, dtype, device, config, |idx| idx < own_layers));
     let host_blocks = host_token_bytes
         .map(|host_token_bytes| -> anyhow::Result<usize> {
             let budget =
                 MemoryUsage.query(&Device::Cpu)?.available() / HOST_KV_SHARE_OF_FREE_MEMORY;
+            let blocks = mb_to_blocks!(budget, host_token_bytes, block_size);
+            if !kv_on_host {
+                return Ok(blocks);
+            }
             // the model's window: more pinned memory than one sequence could fill only shrinks the page cache
-            let context = config.max_seq_len().div_ceil(block_size) + 1;
-            Ok(mb_to_blocks!(budget, host_token_bytes, block_size).min(context))
+            Ok(blocks.min(config.max_seq_len().div_ceil(block_size) + 1))
         })
         .transpose()?;
     let log_host = |blocks: usize| {
@@ -681,7 +682,7 @@ pub fn calculate_cache_config(
             && !silent
         {
             info!(
-                "Attention K/V in pinned host memory: {} MB for {} tokens",
+                "Paged K/V in pinned host memory: {} MB for {} tokens",
                 ctxt_to_blocks!(blocks * block_size, host_token_bytes) / SIZE_IN_MB,
                 blocks.saturating_sub(1) * block_size
             );
@@ -862,12 +863,12 @@ pub fn calculate_cache_config(
 
     // a host K/V that a sparse attention gathers keeps its lately kept blocks in VRAM, out of a budget the memory set
     // (a context-sized cache asks for its tokens alone)
-    if let Some(host_token_bytes) = host_token_bytes
+    if let Some(own_host_token_bytes) = own_host_token_bytes
         && config.gathers_kept_cells()
         && !matches!(mem_gpu_requested, MemoryGpuConfig::ContextSize(_))
     {
         mem_gpu = mem_gpu.saturating_sub(
-            ctxt_to_blocks!(QSA_BLOCK_CACHE_TOKENS, host_token_bytes).div_ceil(SIZE_IN_MB),
+            ctxt_to_blocks!(QSA_BLOCK_CACHE_TOKENS, own_host_token_bytes).div_ceil(SIZE_IN_MB),
         );
     }
     let num_gpu_blocks = mb_to_blocks!(mem_gpu * SIZE_IN_MB, token_bytes, block_size)

@@ -465,6 +465,7 @@ impl DFlashConfig {
                 attended: true,
                 quantized: true,
                 gathers_kept_cells: false,
+                pooled_ratio: 0,
             }
         })
     }

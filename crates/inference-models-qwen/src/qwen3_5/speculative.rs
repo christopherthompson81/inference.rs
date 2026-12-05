@@ -187,10 +187,13 @@ impl Qwen3_5TextModel {
             })
             .transpose()?;
         let qsa_cache = qsa
-            .map(|(_, layer)| {
-                kv_cache
-                    .get(layer)
-                    .ok_or_else(|| inference_tensor::Error::msg("paged cache has no MTP QSA layer"))
+            .map(|(_, layers)| {
+                let layer = |idx: usize| {
+                    kv_cache.get(idx).ok_or_else(|| {
+                        inference_tensor::Error::msg("paged cache has no MTP QSA layer")
+                    })
+                };
+                Ok::<_, inference_tensor::Error>((layer(layers.raw)?, layer(layers.pooled)?))
             })
             .transpose()?;
         let draft = head.forward(
@@ -205,9 +208,10 @@ impl Qwen3_5TextModel {
             },
             step.as_ref()
                 .zip(qsa_cache)
-                .map(|(step, (k, v))| QsaLayerInput {
+                .map(|(step, ((k, v), (pooled_k, pooled_v)))| QsaLayerInput {
                     step,
                     cache: (k, v),
+                    pooled: (pooled_k, pooled_v),
                 }),
         )?;
         Ok(MtpDraft {
@@ -287,10 +291,13 @@ impl Qwen3_5TextModel {
             })
             .transpose()?;
         let qsa_cache = qsa
-            .map(|(_, layer)| {
-                kv_cache
-                    .get(layer)
-                    .ok_or_else(|| inference_tensor::Error::msg("paged cache has no MTP QSA layer"))
+            .map(|(_, layers)| {
+                let layer = |idx: usize| {
+                    kv_cache.get(idx).ok_or_else(|| {
+                        inference_tensor::Error::msg("paged cache has no MTP QSA layer")
+                    })
+                };
+                Ok::<_, inference_tensor::Error>((layer(layers.raw)?, layer(layers.pooled)?))
             })
             .transpose()?;
         head.forward(
@@ -305,9 +312,10 @@ impl Qwen3_5TextModel {
             },
             step.as_ref()
                 .zip(qsa_cache)
-                .map(|(step, (k, v))| QsaLayerInput {
+                .map(|(step, ((k, v), (pooled_k, pooled_v)))| QsaLayerInput {
                     step,
                     cache: (k, v),
+                    pooled: (pooled_k, pooled_v),
                 }),
         )?;
         Ok(())
@@ -726,7 +734,11 @@ struct CaptureView {
 // The paged layers a drafter forward writes: the head's own, and its QSA indexer's
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 fn mtp_kv_layers(head: &Qwen3_5MtpHead) -> impl Iterator<Item = usize> {
-    std::iter::once(head.kv_layer_idx()).chain(head.qsa().map(|(_, layer)| layer))
+    std::iter::once(head.kv_layer_idx()).chain(
+        head.qsa()
+            .into_iter()
+            .flat_map(|(_, layers)| [layers.raw, layers.pooled]),
+    )
 }
 
 fn capture_view(capture: &SpecCapture) -> Result<CaptureView> {

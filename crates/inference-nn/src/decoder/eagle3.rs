@@ -308,6 +308,7 @@ impl Eagle3Config {
             attended: true,
             quantized: false,
             gathers_kept_cells: false,
+            pooled_ratio: 0,
         }
     }
 

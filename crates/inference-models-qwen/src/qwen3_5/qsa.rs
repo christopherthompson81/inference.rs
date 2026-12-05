@@ -1,6 +1,7 @@
 //! Qwen3.8-Flash-Next's QSA: a small indexer scores each complete block of `compress_ratio` keys by its pooled key,
-//! and a query past the budget attends only to its top blocks plus the incomplete tail. The indexer's per-token keys
-//! live in an auxiliary paged layer: raw keys in K, and in V at a block's last cell the block's pooled key.
+//! and a query past the budget attends only to its top blocks plus the incomplete tail. The indexer's per-token rows
+//! live in an auxiliary paged layer (host memory under CUDA): raw keys in K, each token's cos | sin in V. A second,
+//! pooled layer keeps each block's pooled key across the block's cells, its first half in K and its second in V.
 
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use inference_nn::cuda::qsa::{
 use inference_quant::{QuantMethod, ShardedVarBuilder};
 use inference_tensor::{D, DType, Device, Result, Tensor};
 
-use super::config::{QsaConfig, TextConfig};
+use super::config::{QsaCacheLayers, QsaConfig, TextConfig};
 use crate::{
     attention::SdpaParams,
     layers::GemmaRmsNorm,
@@ -42,14 +43,15 @@ pub(super) struct QsaIndexer {
     q_norm_f32: Tensor,
     k_norm: GemmaRmsNorm,
     cfg: QsaConfig,
-    cache_layer: usize,
+    cache_layers: QsaCacheLayers,
 }
 
-/// What one full-attention layer's QSA needs from the step: the plan and its indexer cache.
+/// What one full-attention layer's QSA needs from the step: the plan and its indexer caches (K and V of each).
 #[derive(Clone, Copy)]
 pub(super) struct QsaLayerInput<'a> {
     pub(super) step: &'a QsaStep,
     pub(super) cache: (&'a Tensor, &'a Tensor),
+    pub(super) pooled: (&'a Tensor, &'a Tensor),
 }
 
 /// One forward's QSA plan, shared by every QSA layer: the blocks this step completes and, past the budget, the
@@ -60,14 +62,12 @@ pub(super) struct QsaStep {
 }
 
 struct Pooling {
-    // the members' cells in block order, then each block's last cell (where its pooled key goes, so the first cell's
-    // V keeps the cos | sin the block rotates with when a rejected draft's pooling is redone)
+    // the members' cells in block order, where the pooled cache keeps the block's key
     members: Tensor,
-    lasts: Tensor,
 }
 
 struct Selection {
-    // (batch, pools) cells of each sequence's block ends, where the pooled keys are
+    // (batch, pools) each sequence's pooled-key rows (a block's cells over the ratio)
     pool_cells: Tensor,
     // (batch, query_len) positions, QSA_PADDED_ROW on padding
     positions: Tensor,
@@ -96,7 +96,7 @@ impl QsaIndexer {
         vb_norms: ShardedVarBuilder,
         cfg: &TextConfig,
         qsa: QsaConfig,
-        cache_layer: usize,
+        cache_layers: QsaCacheLayers,
     ) -> Result<Self> {
         let linear = |name: &str, outputs: usize| {
             inference_quant::ReplicatedLayer::new(
@@ -139,12 +139,12 @@ impl QsaIndexer {
             q_norm,
             k_norm: GemmaRmsNorm::new(qsa.head_dim, cfg.rms_norm_eps, vb_norms.pp("k_layernorm"))?,
             cfg: qsa,
-            cache_layer,
+            cache_layers,
         })
     }
 
-    pub(super) fn cache_layer(&self) -> usize {
-        self.cache_layer
+    pub(super) fn cache_layers(&self) -> QsaCacheLayers {
+        self.cache_layers
     }
 
     // `(b, s, heads, d)` queries and `(b, s, 1, d)` raw keys
@@ -202,7 +202,7 @@ impl QsaIndexer {
         .unsqueeze(1)?;
         paged_attn.write_rows(&raw.transpose(1, 2)?, &rotation, k_cache, v_cache, slots)?;
         if let Some(pooling) = &input.step.pooling {
-            self.pool(pooling, half, paged_attn, k_cache, v_cache)?;
+            self.pool(pooling, half, paged_attn, input)?;
         }
         if input.step.selection.is_none() {
             return Ok(None);
@@ -230,10 +230,11 @@ impl QsaIndexer {
         pooling: &Pooling,
         half: usize,
         paged_attn: &PagedAttention,
-        k_cache: &Tensor,
-        v_cache: &Tensor,
+        input: QsaLayerInput<'_>,
     ) -> Result<()> {
+        let (k_cache, v_cache) = input.cache;
         let d = self.cfg.head_dim;
+        let ratio = self.cfg.compress_ratio;
         let cells = pooling.members.to_device(k_cache.device())?;
         let members = cache_rows(k_cache, d)?.index_select(&cells, 0)?;
         let blocks = members.dim(0)? / self.cfg.compress_ratio;
@@ -242,10 +243,6 @@ impl QsaIndexer {
             .reshape((blocks, self.cfg.compress_ratio, d))?
             .narrow(1, 0, 1)?
             .reshape((1, blocks, d))?;
-        let last = members
-            .reshape((blocks, self.cfg.compress_ratio, d))?
-            .narrow(1, self.cfg.compress_ratio - 1, 1)?
-            .reshape((1, 1, blocks, d))?;
         // the reference means in f32, then norms and rotates to the block's first position
         let pooled = members
             .to_dtype(DType::F32)?
@@ -261,13 +258,20 @@ impl QsaIndexer {
                 rotation.narrow(D::Minus1, half, half)?,
             ),
         )?;
-        // K keeps the last member's raw key; V takes the pooled key
+        // across the block's cells: the first half in K, the second in V
+        let split = |part: usize| -> Result<Tensor> {
+            pooled
+                .narrow(D::Minus1, part * d / 2, d / 2)?
+                .contiguous()?
+                .reshape((1, 1, blocks * ratio, d / (2 * ratio)))
+        };
+        let (pooled_k, pooled_v) = input.pooled;
         paged_attn.write_rows(
-            &last,
-            &pooled.contiguous()?,
-            k_cache,
-            v_cache,
-            &pooling.lasts.to_device(k_cache.device())?,
+            &split(0)?,
+            &split(1)?,
+            pooled_k,
+            pooled_v,
+            &cells.to_dtype(DType::I64)?,
         )
     }
 
@@ -291,7 +295,13 @@ impl QsaIndexer {
         let device = query.device();
         let d = self.cfg.head_dim;
         let (b, s, heads, _) = q_index.dims4()?;
-        let keys = cache_rows(input.cache.1, d)?;
+        let ratio = self.cfg.compress_ratio;
+        // a pooled key's half: `ratio` consecutive cells
+        let pooled_half = |cache: &Tensor| -> Result<Tensor> {
+            let rows = cache_rows(cache, d / (2 * ratio))?;
+            rows.reshape((rows.dim(0)? / ratio, d / 2))
+        };
+        let (keys, keys_hi) = (pooled_half(input.pooled.0)?, pooled_half(input.pooled.1)?);
         let pool_cells = selection.pool_cells.to_device(device)?;
         let positions = selection.positions.to_device(device)?;
         let scale = (1. / (d as f64).sqrt()) as f32;
@@ -300,7 +310,7 @@ impl QsaIndexer {
                 .narrow(1, start, rows)?
                 .contiguous()?
                 .reshape((b * rows, heads, d))?;
-            qsa_scores(&q, &keys, &pool_cells, rows, scale)
+            qsa_scores(&q, &keys, Some(&keys_hi), &pool_cells, rows, scale)
         };
         let k = self.cfg.budget / self.cfg.compress_ratio;
         if let Some(gather) = &selection.gather {
@@ -422,8 +432,8 @@ fn cache_rows(cache: &Tensor, head_dim: usize) -> Result<Tensor> {
     cache.reshape((blocks * block_size, d))
 }
 
-/// Each listed `(row, position)`'s paged cell, through the device block table.
-fn cells(table: &Tensor, block_size: usize, at: &[(usize, usize)]) -> Result<Tensor> {
+/// Each listed `(row, position)`'s paged cell over `per` (1: the cell), through the device block table.
+fn cells(table: &Tensor, block_size: usize, per: usize, at: &[(usize, usize)]) -> Result<Tensor> {
     let width = table.dim(1)?;
     let device = table.device();
     let (entries, offsets): (Vec<u32>, Vec<u32>) = at
@@ -431,14 +441,14 @@ fn cells(table: &Tensor, block_size: usize, at: &[(usize, usize)]) -> Result<Ten
         .map(|&(row, position)| {
             (
                 (row * width + position / block_size) as u32,
-                (position % block_size) as u32,
+                (position % block_size / per) as u32,
             )
         })
         .unzip();
     let blocks = table
         .flatten_all()?
         .index_select(&Tensor::new(entries.as_slice(), device)?, 0)?;
-    blocks.affine(block_size as f64, 0.)? + Tensor::new(offsets.as_slice(), device)?
+    blocks.affine((block_size / per) as f64, 0.)? + Tensor::new(offsets.as_slice(), device)?
 }
 
 /// What [`QsaStep::new`] reads from the forward.
@@ -525,13 +535,9 @@ impl QsaStep {
                 .iter()
                 .flat_map(|&(row, block)| (0..ratio).map(move |m| (row, block * ratio + m)))
                 .collect::<Vec<_>>();
-            let members = cells(&table, block_size, &members)?;
-            let lasts = members
-                .reshape((completed.len(), ratio))?
-                .narrow(1, ratio - 1, 1)?
-                .flatten_all()?
-                .to_dtype(DType::I64)?;
-            Some(Pooling { members, lasts })
+            Some(Pooling {
+                members: cells(&table, block_size, 1, &members)?,
+            })
         };
 
         let longest = rows.iter().map(|r| r.start + r.len).max().unwrap_or(0);
@@ -550,7 +556,7 @@ impl QsaStep {
                 })
                 .collect::<Vec<_>>();
             let pool_cells =
-                cells(&table, block_size, &pool_cells)?.reshape((rows.len(), pools))?;
+                cells(&table, block_size, ratio, &pool_cells)?.reshape((rows.len(), pools))?;
             let positions = rows
                 .iter()
                 .flat_map(|r| {
@@ -606,10 +612,6 @@ impl QsaStep {
         let plan = qsa_decode_plan(table, context_lens, block_size, ratio, k, pools)?;
         let pooling = Pooling {
             members: plan.narrow(1, 0, ratio)?.flatten_all()?,
-            lasts: plan
-                .narrow(1, ratio - 1, 1)?
-                .flatten_all()?
-                .to_dtype(DType::I64)?,
         };
         // a table this short never reaches the budget, so every step of its width attends densely
         let selection = if capacity > cfg.dense_context_len() {

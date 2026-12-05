@@ -176,7 +176,7 @@ impl Qwen3_5MtpHead {
                     cfg,
                     hc,
                     qsa,
-                    cfg.mtp_qsa_cache_layer(),
+                    cfg.mtp_qsa_cache_layers(),
                     rotary_emb,
                     paged_attn,
                     mlp,
@@ -239,9 +239,9 @@ impl Qwen3_5MtpHead {
         self.kv_layer_idx
     }
 
-    /// The head's QSA config and the paged layer of its indexer keys, on a Flash-Next head.
-    pub fn qsa(&self) -> Option<(super::config::QsaConfig, usize)> {
-        self.qsa.zip(self.layer.qsa_cache_layer())
+    /// The head's QSA config and the paged layers of its indexer, on a Flash-Next head.
+    pub fn qsa(&self) -> Option<(super::config::QsaConfig, super::config::QsaCacheLayers)> {
+        self.qsa.zip(self.layer.qsa_cache_layers())
     }
 
     // The block's input: one stream, or every hyper-connection stream side by side
