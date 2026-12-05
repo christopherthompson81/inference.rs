@@ -73,6 +73,8 @@ struct Selection {
     positions: Tensor,
     seq_lens: Tensor,
     n_kv: usize,
+    // the mask path's block table, its pages up to the longest row's tokens
+    table: Option<Tensor>,
     gather: Option<Gather>,
 }
 
@@ -342,12 +344,15 @@ impl QsaIndexer {
                 .transpose(1, 2);
         }
         let seq_lens = selection.seq_lens.to_device(device)?;
+        let table = selection
+            .table
+            .as_ref()
+            .expect("a selection without a gather has its table");
         // a host K/V's pages staged once for every slice
-        let staged =
-            paged_attn.stage_for_selected(key_cache, value_cache, input_metadata, device)?;
+        let staged = paged_attn.stage_for_selected(key_cache, value_cache, table)?;
         let (key_cache, value_cache, block_table) = match &staged {
-            Some((k, v, table)) => (k, v, Some(table)),
-            None => (key_cache, value_cache, None),
+            Some((k, v, table)) => (k, v, table),
+            None => (key_cache, value_cache, table),
         };
         let mut outputs = Vec::with_capacity(s.div_ceil(QSA_QUERY_SLICE));
         for start in (0..s).step_by(QSA_QUERY_SLICE) {
@@ -369,7 +374,7 @@ impl QsaIndexer {
                 input_metadata,
                 seq_lens: &seq_lens,
                 sdpa_params,
-                block_table,
+                block_table: Some(block_table),
             })?);
         }
         Tensor::cat(&outputs, 2)
@@ -573,6 +578,8 @@ impl QsaStep {
                 .iter()
                 .map(|r| (r.start + r.len) as u32)
                 .collect::<Vec<_>>();
+            let (selected_table, n_kv) =
+                PagedAttention::selected_table(input_metadata, longest, device)?;
             // the mask path reads one table row per sequence
             let gather = (per_token || rows.len() * query_len <= QSA_GATHER_ROWS)
                 .then(|| gather_plan(&cfg, &table, block_size, &positions, query_len, per_token))
@@ -582,7 +589,8 @@ impl QsaStep {
                 positions: Tensor::new(positions.as_slice(), device)?
                     .reshape((rows.len(), query_len))?,
                 seq_lens: Tensor::new(seq_lens.as_slice(), device)?,
-                n_kv: PagedAttention::selected_kv_len(input_metadata, device)?,
+                n_kv,
+                table: Some(selected_table),
                 gather,
             })
         } else {
@@ -632,6 +640,7 @@ impl QsaStep {
                 pool_cells: last(&plan.narrow(1, ratio + 2, pools)?.contiguous()?, pools)?,
                 seq_lens: last(context_lens, 1)?.flatten_all()?,
                 n_kv: capacity,
+                table: None,
                 gather: Some(Gather {
                     table: table.clone(),
                     kept: plan.narrow(1, ratio + 1, 1)?.flatten_all()?,

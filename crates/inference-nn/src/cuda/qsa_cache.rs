@@ -15,6 +15,8 @@ const CELLS: usize = 4;
 const SLOTS: usize = crate::paged_attention::QSA_BLOCK_CACHE_TOKENS / CELLS;
 const WAYS: usize = 16;
 const EMPTY: u32 = u32::MAX;
+// a staging buffer outgrown takes this share more than it was asked for (1/4)
+const STAGING_GROWTH: usize = 4;
 
 /// One layer's cache: K and V rows of `SLOTS` blocks, and their owners and last-kept steps.
 pub struct QsaBlockCache {
@@ -288,35 +290,22 @@ pub fn staged(
     };
     let stream = cuda.cuda_stream();
     let (rows, width) = table.dims2()?;
+    let n = rows * width;
     let pages = table.flatten_all()?.to_dtype(DType::U32)?.contiguous()?;
-    let stage = |cache: &Tensor| -> Result<Option<Tensor>> {
-        let (_, heads, block_size, row) = cache.dims4()?;
-        let out = match Tensor::zeros(
-            (rows * width, heads, block_size, row),
-            cache.dtype(),
-            device,
-        ) {
-            Ok(out) => out,
-            Err(error) if error.to_string().contains("OUT_OF_MEMORY") => {
-                static WARNED: std::sync::Once = std::sync::Once::new();
-                WARNED.call_once(|| {
-                    tracing::warn!(
-                        rows,
-                        width,
-                        "no VRAM to stage a host K/V for attention, which reads it over the bus (slow prefill)"
-                    );
-                });
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
+    let mut buffers = staging_buffers().lock().expect("staging buffers poisoned");
+    let key = stream.cu_stream() as usize;
+    let mut stage = |cache: &Tensor, part: usize| -> Result<Option<Tensor>> {
+        let Some(out) = staging_buffer(&mut buffers, (key, part), cache, n)? else {
+            return Ok(None);
         };
+        let (_, heads, block_size, row) = cache.dims4()?;
         let page_bytes = heads * block_size * row * cache.dtype().size_in_bytes();
         let status = unsafe {
             super::ffi::stage_pages(
                 any_ptr(cache, &stream)? as *const core::ffi::c_void,
                 tensor_ptr::<u32>(&pages, &stream)? as *const u32,
                 any_ptr(&out, &stream)? as *mut core::ffi::c_void,
-                int(rows * width)?,
+                int(n)?,
                 int(page_bytes)?,
                 stream.cu_stream() as i64,
             )
@@ -324,15 +313,82 @@ pub fn staged(
         check(status, "stage_pages")?;
         Ok(Some(out))
     };
-    let (Some(k), Some(v)) = (stage(key_cache)?, stage(value_cache)?) else {
+    let (Some(k), Some(v)) = (stage(key_cache, 0)?, stage(value_cache, 1)?) else {
         return Ok(None);
     };
-    let staged_table = Tensor::arange(
-        0u32,
-        u32::try_from(rows * width).map_err(inference_tensor::Error::wrap)?,
-        device,
-    )?
-    .reshape((rows, width))?
-    .to_dtype(table.dtype())?;
+    let Some(order) = staging_order(&mut buffers, (key, 2), n, device)? else {
+        return Ok(None);
+    };
+    let staged_table = order.reshape((rows, width))?.to_dtype(table.dtype())?;
     Ok(Some((k, v, staged_table)))
+}
+
+// Per stream and part (K, V, the page order): one buffer every layer and chunk stages into, grown geometrically. A
+// fresh buffer per layer, larger each chunk, fragments the stream-ordered pool over a long prompt until it fails.
+type StagingBuffers = HashMap<(usize, usize), Tensor>;
+
+fn staging_buffers() -> &'static Mutex<StagingBuffers> {
+    static BUFFERS: OnceLock<Mutex<StagingBuffers>> = OnceLock::new();
+    BUFFERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// `n` pages shaped as `cache`'s, at the front of the buffer; `None` (warned once) when VRAM cannot hold them
+fn staging_buffer(
+    buffers: &mut StagingBuffers,
+    key: (usize, usize),
+    cache: &Tensor,
+    n: usize,
+) -> Result<Option<Tensor>> {
+    let (_, heads, block_size, row) = cache.dims4()?;
+    let fits = buffers.get(&key).is_some_and(|buffer| {
+        buffer.dtype() == cache.dtype()
+            && buffer.dims()[1..] == [heads, block_size, row]
+            && buffer.dim(0).is_ok_and(|capacity| capacity >= n)
+    });
+    if !fits {
+        // the old buffer goes back to the pool before its successor is asked for
+        buffers.remove(&key);
+        let capacity = n + n / STAGING_GROWTH;
+        let buffer = match unsafe {
+            Tensor::empty(
+                (capacity, heads, block_size, row),
+                cache.dtype(),
+                cache.device(),
+            )
+        } {
+            Ok(buffer) => buffer,
+            Err(error) if error.to_string().contains("OUT_OF_MEMORY") => {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                        tracing::warn!(
+                            pages = n,
+                            "no VRAM to stage a host K/V for attention, which reads it over the bus (slow prefill)"
+                        );
+                    });
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        buffers.insert(key, buffer);
+    }
+    Ok(Some(buffers[&key].narrow(0, 0, n)?))
+}
+
+// 0..n as u32 on the device, cut from a kept range: an arange per layer would wait on a host copy each time
+fn staging_order(
+    buffers: &mut StagingBuffers,
+    key: (usize, usize),
+    n: usize,
+    device: &Device,
+) -> Result<Option<Tensor>> {
+    if !buffers
+        .get(&key)
+        .is_some_and(|order| order.dim(0).is_ok_and(|len| len >= n))
+    {
+        buffers.remove(&key);
+        let len = n + n / STAGING_GROWTH;
+        let len_u32 = u32::try_from(len).map_err(inference_tensor::Error::wrap)?;
+        buffers.insert(key, Tensor::arange(0u32, len_u32, device)?);
+    }
+    Ok(Some(buffers[&key].narrow(0, 0, n)?))
 }

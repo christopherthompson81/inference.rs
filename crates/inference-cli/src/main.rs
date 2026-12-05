@@ -41,8 +41,22 @@ fn release_idle_memory() {
     unsafe { libmimalloc_sys::mi_collect(true) };
 }
 
+// Transparent huge pages for this process off, as `MIMALLOC_ALLOW_THP=0` would and unless it says otherwise: mimalloc
+// asks for them on its arenas, and on fragmented host memory (the pinned K/V of a long context) each fault then waits
+// on compaction, stalling the engine thread for seconds at a time.
+#[cfg(target_os = "linux")]
+fn disable_transparent_huge_pages() {
+    if std::env::var_os("MIMALLOC_ALLOW_THP").is_some() {
+        return;
+    }
+    // SAFETY: prctl with integer arguments only
+    unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    disable_transparent_huge_pages();
     inference_tensor::utils::set_idle_release(release_idle_memory);
     inference_tensor::utils::init_global_threadpool();
     let cli = Cli::parse();

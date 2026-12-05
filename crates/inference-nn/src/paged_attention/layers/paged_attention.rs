@@ -2694,26 +2694,50 @@ impl PagedAttention {
 
     /// Attends over the cached cells `call.mask` keeps, through fattn's paged kernels; the step's K/V are already
     /// written ([`Self::write_rows`]).
-    /// For [`Self::attend_selected`] over a host K/V: the pages its block tables name, staged in VRAM once for every
-    /// slice of rows that attends over them, with the table that reads them; `None` for a K/V in VRAM.
+    /// For [`Self::attend_selected`]: one block table row per sequence, its pages up to the first `kv_len` tokens (a
+    /// prompt's table already lists its later chunks' pages), and the key count its masks span.
+    pub fn selected_table(
+        input_metadata: &PagedAttentionInputMetadata,
+        kv_len: usize,
+        device: &Device,
+    ) -> Result<(Tensor, usize)> {
+        #[cfg(all(feature = "cuda", target_family = "unix"))]
+        {
+            let block_size = input_metadata
+                .block_size
+                .ok_or_else(|| inference_tensor::Error::msg("paged metadata has no block size"))?;
+            let table = selected_block_table(input_metadata, device)?;
+            let pages = kv_len.div_ceil(block_size).clamp(1, table.dim(1)?);
+            Ok((
+                table.narrow(1, 0, pages)?.contiguous()?,
+                inference_fattn::varlen_kv_len(pages * block_size),
+            ))
+        }
+        #[cfg(not(all(feature = "cuda", target_family = "unix")))]
+        {
+            let _ = (input_metadata, kv_len, device);
+            inference_tensor::bail!("selected attention runs on CUDA only")
+        }
+    }
+
+    /// For [`Self::attend_selected`] over a host K/V: the pages `table` names, staged in VRAM once for every slice of
+    /// rows that attends over them, with the table that reads them; `None` for a K/V in VRAM.
     pub fn stage_for_selected(
         &self,
         key_cache: &Tensor,
         value_cache: &Tensor,
-        input_metadata: &PagedAttentionInputMetadata,
-        device: &Device,
+        table: &Tensor,
     ) -> Result<Option<(Tensor, Tensor, Tensor)>> {
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         {
             if !crate::cuda::qsa_cache::is_host_mapped(key_cache) {
                 return Ok(None);
             }
-            let table = selected_block_table(input_metadata, device)?;
-            crate::cuda::qsa_cache::staged(key_cache, value_cache, &table)
+            crate::cuda::qsa_cache::staged(key_cache, value_cache, table)
         }
         #[cfg(not(all(feature = "cuda", target_family = "unix")))]
         {
-            let _ = (key_cache, value_cache, input_metadata, device);
+            let _ = (key_cache, value_cache, table);
             Ok(None)
         }
     }
