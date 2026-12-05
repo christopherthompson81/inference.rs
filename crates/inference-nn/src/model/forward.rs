@@ -92,6 +92,13 @@ impl<'a> ForwardCache<'a> {
             Self::Normal(_) | Self::None => true,
         }
     }
+
+    fn row_scorer(&self) -> Option<&crate::logits_reference::RowScorerHandle> {
+        match self {
+            Self::Paged { metadata, .. } => metadata.row_scorer.as_ref(),
+            Self::Normal(_) | Self::None => None,
+        }
+    }
 }
 
 pub enum ForwardPositions<'a> {
@@ -476,6 +483,38 @@ impl<'a> ModelForwardContext<'a> {
 
     pub fn needs_logits(&self) -> bool {
         self.cache.needs_logits()
+    }
+
+    /// As [`Self::lm_head`], for a model whose head output is its final logits (no softcap or scale after it): a
+    /// scoring request's scorer takes them a slice at a time where they are computed, so the whole prompt's need not
+    /// fit or cross to the host, and a one-column placeholder is returned.
+    pub fn lm_head_scoring(
+        &self,
+        head: &dyn QuantMethod,
+        xs: &Tensor,
+    ) -> inference_tensor::Result<Tensor> {
+        let Some(scorer) = self.cache.row_scorer().filter(|_| self.needs_logits()) else {
+            return self.lm_head(head, xs);
+        };
+        if xs.rank() != 3 || xs.dim(0)? != 1 {
+            return self.lm_head(head, xs);
+        }
+        #[cfg(feature = "cuda")]
+        let exl3 = head.exl3_layer().is_some();
+        #[cfg(not(feature = "cuda"))]
+        let exl3 = false;
+        let xs = if (head.get_qtensor().is_some() || exl3) && xs.dtype() != DType::F32 {
+            &xs.to_dtype(DType::F32)?
+        } else {
+            xs
+        };
+        let rows = xs.dim(1)?;
+        for first in (0..rows).step_by(LM_HEAD_DEVICE_ROWS) {
+            let n = LM_HEAD_DEVICE_ROWS.min(rows - first);
+            let logits = head.forward(&xs.narrow(1, first, n)?.contiguous()?)?;
+            scorer.0.score(&logits.squeeze(0)?)?;
+        }
+        Tensor::zeros((1, rows, 1), DType::F32, xs.device())
     }
 
     /// Runs `head` on the selected rows, or returns a rank-preserving placeholder when the pipeline

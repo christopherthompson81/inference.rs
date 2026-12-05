@@ -174,6 +174,7 @@ pub fn make_paged_rows_metadata(
         is_first_prompt_chunk: false,
         is_final_prompt_chunk: true,
         needs_logits: true,
+        row_scorer: None,
         prompt_chunk_attention_policy:
             crate::paged_attention::block_hash::MultimodalAttentionPolicy::Causal,
         has_noncausal_mm_context: false,

@@ -3892,7 +3892,7 @@ impl Qwen3_5TextModel {
             *self.last_tree_step.lock().expect("tree step poisoned") = tree.clone();
             match self.joint_head {
                 Some(_) => Ok(xs),
-                None => ctx.lm_head(&*self.lm_head, &xs),
+                None => ctx.lm_head_scoring(&*self.lm_head, &xs),
             }
         })()
     }

@@ -764,6 +764,7 @@ pub mod text_models_inputs_processor {
                 is_first_prompt_chunk: chunk_offset_toks == 0 && !has_any_cache_hit,
                 is_final_prompt_chunk: paged_attn_metadata.is_final_prompt_chunk,
                 needs_logits: paged_attn_metadata.needs_logits,
+                row_scorer: paged_attn_metadata.row_scorer.clone(),
                 prompt_chunk_attention_policy,
                 // Keep the slow path local to chunks whose query rows overlap a noncausal range.
                 has_noncausal_mm_context: mm_prefix_ranges_tensor.is_some()

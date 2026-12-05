@@ -819,6 +819,7 @@ fn paged_attention_meta(
         enable_packed_prefill: pipeline.supports_packed_prefill(),
         is_final_prompt_chunk,
         needs_logits: any_final_prompt_row || seqs[0].return_raw_logits,
+        row_scorer: seqs[0].row_scorer.clone(),
         final_prompt_rows,
     }
 }

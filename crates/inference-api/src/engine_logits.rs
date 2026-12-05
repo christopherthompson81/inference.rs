@@ -3,12 +3,15 @@
 pub use inference_core::logits_reference::{
     Divergence, KldBase, KldBaseJob, KldBaseWriter, LogitsReference, base_record,
 };
-use inference_core::logits_reference::{divergence_rows, score_rows_host};
+use inference_core::logits_reference::{
+    ReferenceScorer, RowScorer, RowScorerHandle, divergence_rows, score_rows_host,
+};
 use inference_core::{
     InferenceRs, ModelCategory, NormalRequest, Request, RequestMessage, Response, SamplingParams,
 };
 use inference_tensor::{DType, Device, Tensor};
 use serde::Serialize;
+use std::sync::Arc;
 use utoipa::ToSchema;
 
 use crate::{
@@ -80,7 +83,7 @@ pub struct PromptLogits {
 
 pub(crate) async fn prompt_logits(
     state: &SharedInferenceRsState,
-    request: PromptLogitsRequest,
+    mut request: PromptLogitsRequest,
 ) -> Result<PromptLogits, ApiError> {
     let model = request
         .model
@@ -132,6 +135,14 @@ pub(crate) async fn prompt_logits(
                 .map_err(|error| ApiError::invalid_request(format!("audio `{source}`: {error}")))?,
         );
     }
+    // a reference scored where the head computes the logits, unless the caller wants the logits themselves
+    let scorer =
+        (request.reference.is_some() && request.output == LogitsOutput::Logprobs).then(|| {
+            Arc::new(ReferenceScorer::new(
+                tokens.clone(),
+                request.reference.take(),
+            ))
+        });
     let message = if audios.is_empty() {
         RequestMessage::CompletionTokens(tokens)
     } else {
@@ -150,7 +161,10 @@ pub(crate) async fn prompt_logits(
     let mut normal =
         NormalRequest::new_simple(message, sampling, tx, state.next_request_id(), None, None);
     normal.return_raw_logits = true;
-    normal.raw_logits_on_device = request.reference.is_some();
+    normal.raw_logits_on_device = request.reference.is_some() || scorer.is_some();
+    normal.row_scorer = scorer
+        .clone()
+        .map(|scorer| RowScorerHandle(scorer as Arc<dyn RowScorer>));
     send_request_with_model(state, Request::Normal(Box::new(normal)), model)
         .await
         .map_err(|error| ApiError::from_error(&error, ApiErrorKind::Internal))?;
@@ -184,7 +198,25 @@ pub(crate) async fn prompt_logits(
         }
     };
     // a failure here is the model's output (non-finite logits, a row count off), which the client is told
-    scored(chunks, tokens, request.output, request.reference.as_ref()).map_err(|error| {
+    if let Some(rows) = scorer.as_ref().and_then(|scorer| scorer.finish()) {
+        if rows.logprobs.iter().flatten().any(|lp| !lp.is_finite()) {
+            let message = "the model's logits are not finite".to_string();
+            InferenceRs::maybe_log_error(state.clone(), &ModelErrorMessage(message.clone()));
+            return Err(ApiError::model_failure(&message));
+        }
+        return Ok(PromptLogits {
+            tokens,
+            vocab_size: rows.vocab,
+            token_logprobs: std::iter::once(None).chain(rows.logprobs).collect(),
+            logits: None,
+            divergence: rows.divergence,
+        });
+    }
+    let reference = request
+        .reference
+        .as_ref()
+        .or_else(|| scorer.as_ref().and_then(|scorer| scorer.reference()));
+    scored(chunks, tokens, request.output, reference).map_err(|error| {
         let message = error.to_string();
         InferenceRs::maybe_log_error(state.clone(), &ModelErrorMessage(message.clone()));
         ApiError::model_failure(&message)
