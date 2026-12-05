@@ -392,3 +392,99 @@ fn staging_order(
     }
     Ok(Some(buffers[&key].narrow(0, 0, n)?))
 }
+
+/// As [`gather_cells`], for rows that keep mostly the same blocks (a prompt chunk's): each distinct whole block the rows
+/// keep is copied out of the cache once, then every row's copy comes from those, so a host K/V crosses the bus once a
+/// block rather than once a row.
+pub fn gather_cells_shared(
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    table: &Tensor,
+    cells: &Tensor,
+    kept: &Tensor,
+    blocks_per_row: usize,
+) -> Result<(Tensor, Tensor)> {
+    let device = key_cache.device();
+    let Device::Cuda(cuda) = device else {
+        inference_tensor::bail!("shared gathers run on CUDA");
+    };
+    let stream = cuda.cuda_stream();
+    let (table, cells, kept) = (table.contiguous()?, cells.contiguous()?, kept.contiguous()?);
+    let (rows, width) = cells.dims2()?;
+    let table_width = table.dim(1)?;
+    let block_size = key_cache.dim(2)?;
+    let capacity = rows * width.div_ceil(CELLS);
+    let set = (2 * capacity).next_power_of_two();
+    let keys = Tensor::full(u32::MAX, set, device)?;
+    let values = Tensor::zeros(set, DType::I32, device)?;
+    let slot_blocks = Tensor::zeros(capacity, DType::U32, device)?;
+    let count = Tensor::zeros(1, DType::U32, device)?;
+    let slot_of = Tensor::zeros(capacity, DType::I32, device)?;
+    let status = unsafe {
+        super::ffi::qsa_union_plan(
+            tensor_ptr::<u32>(&table, &stream)? as *const u32,
+            tensor_ptr::<u32>(&cells, &stream)? as *const u32,
+            tensor_ptr::<u32>(&kept, &stream)? as *const u32,
+            tensor_ptr::<u32>(&keys, &stream)? as *mut u32,
+            tensor_ptr::<i32>(&values, &stream)? as *mut i32,
+            tensor_ptr::<u32>(&slot_blocks, &stream)? as *mut u32,
+            tensor_ptr::<u32>(&count, &stream)? as *mut u32,
+            tensor_ptr::<i32>(&slot_of, &stream)? as *mut i32,
+            int(rows)?,
+            int(width)?,
+            int(table_width)?,
+            int(block_size)?,
+            u32::try_from(set - 1).map_err(inference_tensor::Error::wrap)?,
+            stream.cu_stream() as i64,
+        )
+    };
+    check(status, "qsa_union_plan")?;
+    let gather = |source: &Tensor| -> Result<Tensor> {
+        let (_, heads, block_size, row) = source.dims4()?;
+        let row_bytes = int(row * source.dtype().size_in_bytes())?;
+        let slots =
+            unsafe { Tensor::empty((capacity, heads, CELLS, row), source.dtype(), device)? };
+        let status = unsafe {
+            super::ffi::qsa_union_fill(
+                any_ptr(source, &stream)? as *const core::ffi::c_void,
+                tensor_ptr::<u32>(&slot_blocks, &stream)? as *const u32,
+                tensor_ptr::<u32>(&count, &stream)? as *const u32,
+                any_ptr(&slots, &stream)? as *mut core::ffi::c_void,
+                int(capacity)?,
+                int(heads)?,
+                int(block_size)?,
+                row_bytes,
+                stream.cu_stream() as i64,
+            )
+        };
+        check(status, "qsa_union_fill")?;
+        let out = unsafe {
+            Tensor::empty(
+                (rows * blocks_per_row, heads, block_size, row),
+                source.dtype(),
+                device,
+            )?
+        };
+        let status = unsafe {
+            super::ffi::qsa_gather_cells_cached(
+                any_ptr(source, &stream)? as *const core::ffi::c_void,
+                tensor_ptr::<u32>(&table, &stream)? as *const u32,
+                tensor_ptr::<u32>(&cells, &stream)? as *const u32,
+                any_ptr(&out, &stream)? as *mut core::ffi::c_void,
+                tensor_ptr::<i32>(&slot_of, &stream)? as *const i32,
+                any_ptr(&slots, &stream)? as *mut core::ffi::c_void,
+                int(rows)?,
+                int(width)?,
+                int(table_width)?,
+                int(blocks_per_row)?,
+                int(heads)?,
+                int(block_size)?,
+                row_bytes,
+                stream.cu_stream() as i64,
+            )
+        };
+        check(status, "qsa_gather_cells_cached")?;
+        Ok(out)
+    };
+    Ok((gather(key_cache)?, gather(value_cache)?))
+}

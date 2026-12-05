@@ -980,3 +980,145 @@ extern "C" int stage_pages(const void *cache, const uint32_t *pages, void *out, 
   }
   return stage_pages_launch<uint8_t>(cache, pages, out, n_pages, page_bytes, s);
 }
+
+namespace {
+constexpr uint32_t kQsaUnionEmpty = 0xffffffffu;
+
+__device__ __forceinline__ uint32_t qsa_union_hash(uint32_t block) { return block * 2654435761u; }
+
+// A (row, group)'s block when its kQsaCacheCells cells are one whole kept block, else kQsaUnionEmpty.
+__device__ __forceinline__ uint32_t qsa_union_block(const uint32_t *table, const uint32_t *cells,
+                                                    const uint32_t *kept, int row, int group, int width,
+                                                    int table_width, int block_size) {
+  const int first = group * kQsaCacheCells;
+  const uint32_t *row_cells = cells + static_cast<int64_t>(row) * width;
+  bool whole = first + kQsaCacheCells <= width &&
+               static_cast<uint32_t>(first + kQsaCacheCells) <= kept[row] &&
+               row_cells[first] % kQsaCacheCells == 0;
+  for (int m = 1; whole && m < kQsaCacheCells; ++m) {
+    whole = row_cells[first + m] == row_cells[first] + m;
+  }
+  if (!whole) {
+    return kQsaUnionEmpty;
+  }
+  const uint32_t position = row_cells[first];
+  const uint32_t page = table[static_cast<int64_t>(row) * table_width + position / block_size];
+  return (page * block_size + position % block_size) / kQsaCacheCells;
+}
+
+// One thread a (row, group): its block into the open-addressed set, the first to claim it giving it the next slot.
+__global__ void qsa_union_insert_kernel(const uint32_t *__restrict__ table, const uint32_t *__restrict__ cells,
+                                        const uint32_t *__restrict__ kept, uint32_t *__restrict__ keys,
+                                        int *__restrict__ values, uint32_t *__restrict__ slot_blocks,
+                                        uint32_t *__restrict__ count, int rows, int width, int table_width,
+                                        int block_size, uint32_t mask) {
+  const int groups = (width + kQsaCacheCells - 1) / kQsaCacheCells;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= rows * groups) {
+    return;
+  }
+  const uint32_t block =
+      qsa_union_block(table, cells, kept, idx / groups, idx % groups, width, table_width, block_size);
+  if (block == kQsaUnionEmpty) {
+    return;
+  }
+  for (uint32_t h = qsa_union_hash(block) & mask;; h = (h + 1) & mask) {
+    const uint32_t prev = atomicCAS(&keys[h], kQsaUnionEmpty, block);
+    if (prev == kQsaUnionEmpty) {
+      const uint32_t slot = atomicAdd(count, 1u);
+      values[h] = static_cast<int>(slot);
+      slot_blocks[slot] = block;
+      return;
+    }
+    if (prev == block) {
+      return;
+    }
+  }
+}
+
+// One thread a (row, group): the slot its block took, or kQsaUncached for a group that is not a whole block.
+__global__ void qsa_union_lookup_kernel(const uint32_t *__restrict__ table, const uint32_t *__restrict__ cells,
+                                        const uint32_t *__restrict__ kept, const uint32_t *__restrict__ keys,
+                                        const int *__restrict__ values, int *__restrict__ slot_of, int rows,
+                                        int width, int table_width, int block_size, uint32_t mask) {
+  const int groups = (width + kQsaCacheCells - 1) / kQsaCacheCells;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= rows * groups) {
+    return;
+  }
+  const uint32_t block =
+      qsa_union_block(table, cells, kept, idx / groups, idx % groups, width, table_width, block_size);
+  slot_of[idx] = kQsaUncached;
+  if (block == kQsaUnionEmpty) {
+    return;
+  }
+  for (uint32_t h = qsa_union_hash(block) & mask;; h = (h + 1) & mask) {
+    if (keys[h] == block) {
+      slot_of[idx] = values[h];
+      return;
+    }
+  }
+}
+
+// One warp a (slot, head): the slot's block copied out of the cache once, kQsaCacheCells rows.
+template <typename Word>
+__global__ void qsa_union_fill_kernel(const Word *__restrict__ cache, const uint32_t *__restrict__ slot_blocks,
+                                      const uint32_t *__restrict__ count, Word *__restrict__ slots, int capacity,
+                                      int heads, int block_size, int row_words) {
+  const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / kQsaWarp;
+  const int lane = threadIdx.x % kQsaWarp;
+  const int slot = warp / heads, head = warp % heads;
+  if (slot >= capacity || static_cast<uint32_t>(slot) >= *count) {
+    return;
+  }
+  const int64_t cell = static_cast<int64_t>(slot_blocks[slot]) * kQsaCacheCells;
+  const int64_t page = cell / block_size, offset = cell % block_size;
+  for (int m = 0; m < kQsaCacheCells; ++m) {
+    const int64_t src = ((page * heads + head) * block_size + offset + m) * row_words;
+    const int64_t dst = ((static_cast<int64_t>(slot) * heads + head) * kQsaCacheCells + m) * row_words;
+    for (int w = lane; w < row_words; w += kQsaWarp) {
+      slots[dst + w] = cache[src + w];
+    }
+  }
+}
+
+template <typename Word>
+int qsa_union_fill_launch(const void *cache, const uint32_t *slot_blocks, const uint32_t *count, void *slots,
+                          int capacity, int heads, int block_size, int row_bytes, cudaStream_t stream) {
+  const int warps = capacity * heads;
+  const int warps_per_block = kQsaThreads / kQsaWarp;
+  qsa_union_fill_kernel<Word><<<(warps + warps_per_block - 1) / warps_per_block, kQsaThreads, 0, stream>>>(
+      static_cast<const Word *>(cache), slot_blocks, count, static_cast<Word *>(slots), capacity, heads, block_size,
+      row_bytes / static_cast<int>(sizeof(Word)));
+  return static_cast<int>(cudaGetLastError());
+}
+} // namespace
+
+// The distinct whole blocks the rows keep, each given a slot (`slot_blocks`, `count` of them) and every (row, group)
+// the slot of its block (`slot_of`, kQsaUncached past them): `keys` (filled with 0xff) and `values` are a set of
+// `mask + 1` entries, at least twice the groups.
+extern "C" int qsa_union_plan(const uint32_t *table, const uint32_t *cells, const uint32_t *kept, uint32_t *keys,
+                              int *values, uint32_t *slot_blocks, uint32_t *count, int *slot_of, int rows, int width,
+                              int table_width, int block_size, uint32_t mask, int64_t stream) {
+  const auto s = reinterpret_cast<cudaStream_t>(stream);
+  const int entries = rows * ((width + kQsaCacheCells - 1) / kQsaCacheCells);
+  qsa_union_insert_kernel<<<(entries + 255) / 256, 256, 0, s>>>(table, cells, kept, keys, values, slot_blocks, count,
+                                                                rows, width, table_width, block_size, mask);
+  qsa_union_lookup_kernel<<<(entries + 255) / 256, 256, 0, s>>>(table, cells, kept, keys, values, slot_of, rows, width,
+                                                                table_width, block_size, mask);
+  return static_cast<int>(cudaGetLastError());
+}
+
+// Copies the plan's `count` slots' blocks out of a paged HND cache into `slots` (`capacity` of them).
+extern "C" int qsa_union_fill(const void *cache, const uint32_t *slot_blocks, const uint32_t *count, void *slots,
+                              int capacity, int heads, int block_size, int row_bytes, int64_t stream) {
+  const auto s = reinterpret_cast<cudaStream_t>(stream);
+  if (row_bytes % 16 == 0) {
+    return qsa_union_fill_launch<uint4>(cache, slot_blocks, count, slots, capacity, heads, block_size, row_bytes, s);
+  }
+  if (row_bytes % 4 == 0) {
+    return qsa_union_fill_launch<uint32_t>(cache, slot_blocks, count, slots, capacity, heads, block_size, row_bytes,
+                                           s);
+  }
+  return qsa_union_fill_launch<uint8_t>(cache, slot_blocks, count, slots, capacity, heads, block_size, row_bytes, s);
+}

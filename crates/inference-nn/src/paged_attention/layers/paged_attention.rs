@@ -2880,13 +2880,23 @@ impl PagedAttention {
                 key_cache,
                 value_cache,
                 sdpa_params,
+                shared_rows,
             } = call;
             let pages = compact_table.dim(1)?;
             let gather = |cache: &Tensor| {
                 crate::cuda::qsa::qsa_gather_cells(cache, block_table, cells, pages)
             };
             // a host K/V reads the blocks its layer kept lately from VRAM
+            let shared = shared_rows && crate::cuda::qsa_cache::is_host_mapped(key_cache);
             let (k_cache, v_cache) = match crate::cuda::qsa_cache::find(key_cache) {
+                _ if shared => crate::cuda::qsa_cache::gather_cells_shared(
+                    key_cache,
+                    value_cache,
+                    block_table,
+                    cells,
+                    kept,
+                    pages,
+                )?,
                 Some(cache) => crate::cuda::qsa_cache::gather_cells(
                     key_cache,
                     value_cache,

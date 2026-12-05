@@ -350,6 +350,7 @@ impl QsaIndexer {
                 key_cache,
                 value_cache,
                 sdpa_params,
+                shared_rows: false,
             })?;
             return out
                 .transpose(1, 2)?
@@ -395,6 +396,7 @@ impl QsaIndexer {
                     key_cache,
                     value_cache,
                     sdpa_params,
+                    shared_rows: true,
                 })?;
                 outputs.push(
                     out.transpose(1, 2)?

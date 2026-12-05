@@ -36,6 +36,8 @@ pub struct GatheredAttention<'a> {
     pub key_cache: &'a inference_tensor::Tensor,
     pub value_cache: &'a inference_tensor::Tensor,
     pub sdpa_params: &'a crate::attention::SdpaParams,
+    /// The rows keep mostly the same blocks (a prompt chunk's): a host K/V copies each block over the bus once.
+    pub shared_rows: bool,
 }
 
 pub mod paged_attention;
