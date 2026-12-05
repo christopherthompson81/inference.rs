@@ -3119,3 +3119,28 @@ Write-behind (keep the prompt's K/V in VRAM through prefill) is not worth buildi
 for, VRAM is full of the indexer cache, and every layer's prompt K/V (256K x 10 layers x 1,088 B = 2.8 GB) would not
 fit beside it. The remaining ~20% prefill gap (staging copies, smaller chunks) shrinks with the indexer's footprint,
 so indexer compaction is next.
+
+## Run 102 - 2026-12-06 14:00
+
+Change: QSA indexer compaction. Scoring reads only one pooled key per 4-token block; the per-token raw keys (K) and
+cos|sin (V) are read only when their block pools. Now:
+- the raw rows stay a per-token auxiliary layer, but in mapped pinned host memory on CUDA
+  (`ModelConfigLike::layer_kv_on_host`); pooling reads them a few rows a step;
+- a second group of auxiliary layers (`AuxiliaryPagedLayers::pooled_ratio`) keeps each pooled key across its block's 4
+  cells, dims 0-63 in K and 64-127 in V (16 wide each): 64 B a token over the 10 layers, was 512 in VRAM;
+- `qsa_scores` takes the key halves from two tensors (`keys_hi`), pool cells became pooled rows (cell / ratio), host
+  plan and device decode plan alike;
+- `kv_bytes_per_token` leaves host layers out, so every planner (expert cache, device map, default sizing) counts VRAM
+  only; the quantized-cache head-dim check skips bf16 auxiliary layers.
+
+```
+R4 q8 KV, default sizing       before            after
+VRAM K/V plain / DFlash 2      138K / 96K        192K / 134K
+host K/V plain / DFlash 2      398K / 265K       1,048,576 / 1,048,576 (window; raw rows 16 GB pinned)
+16K KLD vs q8-experts base     0.04796           0.04796 (every chunk identical, 8.5 s a chunk)
+32K streamed decode, VRAM/host 8.37 / 8.72 ms    8.49 / 8.72 ms
+262K prompt, host + DFlash 2   (did not fit)     440 s first token, 7.81 ms/token, accept len 2.42
+```
+User observation during the 262K run: GPU utilization drops to 0 for stretches between bursts (seen shorter runs too).
+Run 101's 64K profile agrees: host prefill 18.8 s idle of 51 s, VRAM 9.5 s of 37 s. Next run looks at what the host
+does in those gaps.
