@@ -21,40 +21,109 @@ __device__ __forceinline__ uint32_t qsa_ordered(float value) {
   return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
 }
 
+constexpr int kQsaWarps = kQsaThreads / kQsaWarp;
+// consecutive scores a thread takes per round of the walk over the chosen
+constexpr int kQsaItems = 8;
+constexpr int kQsaBinsPerLane = kQsaRadix / kQsaWarp;
+
+// Exclusive prefix of `v` over the block in thread order, and the block total. Every thread calls it.
+__device__ __forceinline__ int qsa_block_scan(int v, int *total) {
+  __shared__ int warp_sums[kQsaWarps];
+  const int lane = threadIdx.x % kQsaWarp, warp = threadIdx.x / kQsaWarp;
+  int inclusive = v;
+#pragma unroll
+  for (int o = 1; o < kQsaWarp; o <<= 1) {
+    const int n = __shfl_up_sync(0xffffffffu, inclusive, o);
+    if (lane >= o) {
+      inclusive += n;
+    }
+  }
+  if (lane == kQsaWarp - 1) {
+    warp_sums[warp] = inclusive;
+  }
+  __syncthreads();
+  int before = 0, sum = 0;
+  for (int w = 0; w < kQsaWarps; ++w) {
+    const int x = warp_sums[w];
+    before += w < warp ? x : 0;
+    sum += x;
+  }
+  __syncthreads();
+  *total = sum;
+  return before + inclusive - v;
+}
+
 // The radix threshold of a row's top `k` visible block scores: blocks keyed
 // above `*prefix` are chosen, and of those keyed equal, the first `*remaining`
 // in block order. Every thread of the block calls it and gets the result.
+// Scores share their top bits, so each warp counts into its own histogram, adding a digit once per warp.
 __device__ void qsa_threshold(const float *__restrict__ row_scores, int visible,
                               int k, uint32_t *prefix_out, int *remaining_out) {
-  __shared__ int histogram[kQsaRadix];
+  __shared__ int histograms[kQsaWarps][kQsaRadix];
   __shared__ uint32_t digit;
   __shared__ int remaining;
   const int tid = threadIdx.x;
+  const int lane = tid % kQsaWarp, warp = tid / kQsaWarp;
   uint32_t prefix = 0, prefix_mask = 0;
   if (tid == 0) {
     remaining = k;
   }
   for (int shift = 32 - kQsaDigitBits; shift >= 0; shift -= kQsaDigitBits) {
-    for (int i = tid; i < kQsaRadix; i += blockDim.x) {
-      histogram[i] = 0;
+    for (int i = tid; i < kQsaWarps * kQsaRadix; i += blockDim.x) {
+      (&histograms[0][0])[i] = 0;
     }
     __syncthreads();
-    for (int i = tid; i < visible; i += blockDim.x) {
-      const uint32_t key = qsa_ordered(row_scores[i]);
-      if ((key & prefix_mask) == prefix) {
-        atomicAdd(&histogram[(key >> shift) & (kQsaRadix - 1)], 1);
+    for (int start = 0; start < visible; start += blockDim.x) {
+      const int i = start + tid;
+      const uint32_t key = i < visible ? qsa_ordered(row_scores[i]) : 0u;
+      const bool counted = i < visible && (key & prefix_mask) == prefix;
+      const uint32_t bin = counted ? (key >> shift) & (kQsaRadix - 1) : kQsaRadix;
+#if __CUDA_ARCH__ >= 700
+      const uint32_t peers = __match_any_sync(0xffffffffu, bin);
+      if (counted && lane == __ffs(peers) - 1) {
+        histograms[warp][bin] += __popc(peers);
       }
+#else
+      if (counted) {
+        atomicAdd(&histograms[warp][bin], 1);
+      }
+#endif
     }
     __syncthreads();
-    if (tid == 0) {
-      int above = 0;
-      for (int d = kQsaRadix - 1; d >= 0; --d) {
-        if (above + histogram[d] >= remaining) {
-          digit = static_cast<uint32_t>(d);
-          remaining -= above;
-          break;
+    // warp 0: lane l owns bins 8l..8l+7; the count above a lane's bins comes from the lanes above it
+    if (warp == 0) {
+      int counts[kQsaBinsPerLane];
+      int own = 0;
+#pragma unroll
+      for (int j = 0; j < kQsaBinsPerLane; ++j) {
+        int c = 0;
+        for (int w = 0; w < kQsaWarps; ++w) {
+          c += histograms[w][lane * kQsaBinsPerLane + j];
         }
-        above += histogram[d];
+        counts[j] = c;
+        own += c;
+      }
+      int above = own;
+#pragma unroll
+      for (int o = 1; o < kQsaWarp; o <<= 1) {
+        const int n = __shfl_down_sync(0xffffffffu, above, o);
+        if (lane + o < kQsaWarp) {
+          above += n;
+        }
+      }
+      above -= own;
+      const int want = remaining;
+      const bool here = above < want && above + own >= want;
+      if (here) {
+        int acc = above;
+        for (int j = kQsaBinsPerLane - 1; j >= 0; --j) {
+          if (acc + counts[j] >= want) {
+            digit = static_cast<uint32_t>(lane * kQsaBinsPerLane + j);
+            remaining = want - acc;
+            break;
+          }
+          acc += counts[j];
+        }
       }
     }
     __syncthreads();
@@ -66,61 +135,49 @@ __device__ void qsa_threshold(const float *__restrict__ row_scores, int visible,
   __syncthreads();
 }
 
-// Walks the visible blocks in order, `blockDim.x` at a time, calling
+// Walks the visible blocks in order, `kQsaItems` consecutive ones a thread a round, calling
 // `pick(block, slot)` for each chosen one with its rank among the chosen. Every
 // thread of the block calls it.
 template <typename Pick>
 __device__ void qsa_for_chosen(const float *__restrict__ row_scores,
                                int visible, uint32_t prefix, int remaining,
                                Pick pick) {
-  __shared__ int warp_equal[kQsaThreads / kQsaWarp];
-  __shared__ int warp_picked[kQsaThreads / kQsaWarp];
-  __shared__ int equal_before;
-  __shared__ int picked_before;
   const int tid = threadIdx.x;
-  const int lane = tid % kQsaWarp, warp = tid / kQsaWarp;
-  const int warps = blockDim.x / kQsaWarp;
-  if (tid == 0) {
-    equal_before = 0;
-    picked_before = 0;
+  int equal_before = 0, picked_before = 0;
+  for (int start = 0; start < visible; start += blockDim.x * kQsaItems) {
+    const int first = start + tid * kQsaItems;
+    uint32_t keys[kQsaItems];
+    int equal = 0;
+#pragma unroll
+    for (int j = 0; j < kQsaItems; ++j) {
+      const int i = first + j;
+      keys[j] = i < visible ? qsa_ordered(row_scores[i]) : 0u;
+      equal += i < visible && keys[j] == prefix;
+    }
+    int equal_total;
+    int before = equal_before + qsa_block_scan(equal, &equal_total);
+    bool picked[kQsaItems];
+    int count = 0;
+#pragma unroll
+    for (int j = 0; j < kQsaItems; ++j) {
+      const int i = first + j;
+      const bool eq = i < visible && keys[j] == prefix;
+      picked[j] = i < visible && (keys[j] > prefix || (eq && before < remaining));
+      before += eq;
+      count += picked[j];
+    }
+    int picked_total;
+    int slot = picked_before + qsa_block_scan(count, &picked_total);
+#pragma unroll
+    for (int j = 0; j < kQsaItems; ++j) {
+      if (picked[j]) {
+        pick(first + j, slot++);
+      }
+    }
+    equal_before += equal_total;
+    picked_before += picked_total;
   }
   __syncthreads();
-  for (int start = 0; start < visible; start += blockDim.x) {
-    const int i = start + tid;
-    const uint32_t key = i < visible ? qsa_ordered(row_scores[i]) : 0u;
-    const bool above = i < visible && key > prefix;
-    const bool equal = i < visible && key == prefix;
-    const uint32_t equal_ballot = __ballot_sync(0xffffffffu, equal);
-    if (lane == 0) {
-      warp_equal[warp] = __popc(equal_ballot);
-    }
-    __syncthreads();
-    int before = equal_before + __popc(equal_ballot & ((1u << lane) - 1u));
-    for (int w = 0; w < warp; ++w) {
-      before += warp_equal[w];
-    }
-    const bool picked = above || (equal && before < remaining);
-    const uint32_t picked_ballot = __ballot_sync(0xffffffffu, picked);
-    if (lane == 0) {
-      warp_picked[warp] = __popc(picked_ballot);
-    }
-    __syncthreads();
-    if (picked) {
-      int slot = picked_before + __popc(picked_ballot & ((1u << lane) - 1u));
-      for (int w = 0; w < warp; ++w) {
-        slot += warp_picked[w];
-      }
-      pick(i, slot);
-    }
-    __syncthreads();
-    if (tid == 0) {
-      for (int w = 0; w < warps; ++w) {
-        equal_before += warp_equal[w];
-        picked_before += warp_picked[w];
-      }
-    }
-    __syncthreads();
-  }
 }
 
 // One CUDA block per query row: radix-select the top `k` of the row's visible
@@ -324,8 +381,31 @@ __device__ __forceinline__ float qsa_float(float v) { return v; }
 __device__ __forceinline__ float qsa_float(__half v) { return __half2float(v); }
 __device__ __forceinline__ float qsa_float(__nv_bfloat16 v) { return __bfloat162float(v); }
 
+// the pools a warp scores together, for loads in flight
+constexpr int kQsaScorePools = 2;
+// key values a lane loads at once where the head dim allows
+constexpr int kQsaScoreVec = 4;
+
+__device__ __forceinline__ void qsa_load4(const float *p, float (&o)[4]) {
+  const float4 v = *reinterpret_cast<const float4 *>(p);
+  o[0] = v.x; o[1] = v.y; o[2] = v.z; o[3] = v.w;
+}
+__device__ __forceinline__ void qsa_load4(const __half *p, float (&o)[4]) {
+  const uint2 u = *reinterpret_cast<const uint2 *>(p);
+  const float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&u.x));
+  const float2 b = __half22float2(*reinterpret_cast<const __half2 *>(&u.y));
+  o[0] = a.x; o[1] = a.y; o[2] = b.x; o[3] = b.y;
+}
+__device__ __forceinline__ void qsa_load4(const __nv_bfloat16 *p, float (&o)[4]) {
+  const uint2 u = *reinterpret_cast<const uint2 *>(p);
+  const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&u.x));
+  const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&u.y));
+  o[0] = a.x; o[1] = a.y; o[2] = b.x; o[3] = b.y;
+}
+
 // Each pool's indexer score for each query row, scale * sum over heads of relu(q_h . key), the key a cache row read
-// through `cells`: one warp per (row, pool), the row's queries staged in shared memory as f32.
+// through `cells`: a warp scores kQsaScorePools pools, the row's queries staged in shared memory as f32. With a head
+// dim a multiple of 128 each lane reads 4 consecutive values per step.
 template <typename Q, typename K>
 __global__ void qsa_scores_kernel(const Q *__restrict__ q, const K *__restrict__ keys,
                                   const uint32_t *__restrict__ cells, float *__restrict__ scores,
@@ -338,47 +418,76 @@ __global__ void qsa_scores_kernel(const Q *__restrict__ q, const K *__restrict__
   }
   __syncthreads();
   const int lane = threadIdx.x % kQsaWarp;
-  const int pool = blockIdx.x * kQsaScoreWarps + threadIdx.x / kQsaWarp;
-  if (pool >= pools) {
+  const int first = (blockIdx.x * kQsaScoreWarps + threadIdx.x / kQsaWarp) * kQsaScorePools;
+  if (first >= pools) {
     return;
   }
   const int seq = row / rows_per_seq;
-  const K *key = keys + static_cast<int64_t>(cells[static_cast<int64_t>(seq) * pools + pool]) * d;
-  float acc[kQsaMaxHeads];
+  const uint32_t *seq_cells = cells + static_cast<int64_t>(seq) * pools;
+  const K *key[kQsaScorePools];
 #pragma unroll
-  for (int h = 0; h < kQsaMaxHeads; ++h) {
-    acc[h] = 0.0f;
+  for (int p = 0; p < kQsaScorePools; ++p) {
+    key[p] = keys + static_cast<int64_t>(seq_cells[min(first + p, pools - 1)]) * d;
   }
-  for (int i = lane; i < d; i += kQsaWarp) {
-    const float k = qsa_float(key[i]);
+  float acc[kQsaScorePools][kQsaMaxHeads];
+#pragma unroll
+  for (int p = 0; p < kQsaScorePools; ++p) {
+#pragma unroll
+    for (int h = 0; h < kQsaMaxHeads; ++h) {
+      acc[p][h] = 0.0f;
+    }
+  }
+  const bool vec = d % (kQsaWarp * kQsaScoreVec) == 0;
+  const int step = vec ? kQsaWarp * kQsaScoreVec : kQsaWarp;
+  for (int base = vec ? lane * kQsaScoreVec : lane; base < d; base += step) {
+    float k[kQsaScorePools][kQsaScoreVec];
+#pragma unroll
+    for (int p = 0; p < kQsaScorePools; ++p) {
+      if (vec) {
+        qsa_load4(key[p] + base, k[p]);
+      } else {
+        k[p][0] = qsa_float(key[p][base]);
+      }
+    }
+    const int n = vec ? kQsaScoreVec : 1;
 #pragma unroll
     for (int h = 0; h < kQsaMaxHeads; ++h) {
       if (h < heads) {
-        acc[h] = fmaf(qs[h * d + i], k, acc[h]);
+        for (int e = 0; e < n; ++e) {
+          const float qv = qs[h * d + base + e];
+#pragma unroll
+          for (int p = 0; p < kQsaScorePools; ++p) {
+            acc[p][h] = fmaf(qv, k[p][e], acc[p][h]);
+          }
+        }
       }
     }
   }
-  float total = 0.0f;
 #pragma unroll
-  for (int h = 0; h < kQsaMaxHeads; ++h) {
-    if (h < heads) {
-      float v = acc[h];
+  for (int p = 0; p < kQsaScorePools; ++p) {
+    float total = 0.0f;
 #pragma unroll
-      for (int o = kQsaWarp / 2; o > 0; o >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int h = 0; h < kQsaMaxHeads; ++h) {
+      if (h < heads) {
+        float v = acc[p][h];
+#pragma unroll
+        for (int o = kQsaWarp / 2; o > 0; o >>= 1) {
+          v += __shfl_xor_sync(0xffffffffu, v, o);
+        }
+        total += fmaxf(v, 0.0f);
       }
-      total += fmaxf(v, 0.0f);
     }
-  }
-  if (lane == 0) {
-    scores[static_cast<int64_t>(row) * pools + pool] = total * scale;
+    if (lane == 0 && first + p < pools) {
+      scores[static_cast<int64_t>(row) * pools + first + p] = total * scale;
+    }
   }
 }
 
 template <typename Q, typename K>
 int qsa_scores_launch(const void *q, const void *keys, const uint32_t *cells, float *scores, int rows,
                       int rows_per_seq, int heads, int d, int pools, float scale, cudaStream_t stream) {
-  const dim3 grid((pools + kQsaScoreWarps - 1) / kQsaScoreWarps, rows);
+  const int per_block = kQsaScoreWarps * kQsaScorePools;
+  const dim3 grid((pools + per_block - 1) / per_block, rows);
   const size_t smem = static_cast<size_t>(heads) * d * sizeof(float);
   qsa_scores_kernel<Q, K><<<grid, kQsaScoreWarps * kQsaWarp, smem, stream>>>(
       static_cast<const Q *>(q), static_cast<const K *>(keys), cells, scores, rows_per_seq, heads, d, pools, scale);
