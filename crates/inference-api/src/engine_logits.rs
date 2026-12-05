@@ -4,7 +4,7 @@ pub use inference_core::logits_reference::{
     Divergence, KldBase, KldBaseJob, KldBaseWriter, LogitsReference, base_record,
 };
 use inference_core::logits_reference::{
-    ReferenceScorer, RowScorer, RowScorerHandle, divergence_rows, score_rows_host,
+    ReferenceScorer, RowScorer, RowScorerHandle, base_records, divergence_rows, score_rows_host,
 };
 use inference_core::{
     InferenceRs, ModelCategory, NormalRequest, Request, RequestMessage, Response, SamplingParams,
@@ -64,6 +64,10 @@ pub struct PromptLogitsRequest {
     /// A reference distribution to score the logits against where they were computed; Rust callers only.
     #[serde(skip)]
     pub reference: Option<LogitsReference>,
+    /// Encodes each predicting row from this one on as a KL-divergence base record (llama-perplexity's), returned in
+    /// `records`, a slice at a time where the logits are computed; Rust callers only.
+    #[serde(skip)]
+    pub record_from: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -79,6 +83,17 @@ pub struct PromptLogits {
     /// Present when the request carried a reference.
     #[serde(skip)]
     pub divergence: Option<Divergence>,
+    /// Present when the request asked for records: each predicting row's from the requested one on, concatenated.
+    #[serde(skip)]
+    pub records: Option<Vec<u8>>,
+}
+
+// What a request asks of its logits besides their log-probabilities.
+#[derive(Clone, Copy)]
+struct Scoring<'a> {
+    output: LogitsOutput,
+    reference: Option<&'a LogitsReference>,
+    record_from: Option<usize>,
 }
 
 pub(crate) async fn prompt_logits(
@@ -136,11 +151,13 @@ pub(crate) async fn prompt_logits(
         );
     }
     // a reference scored where the head computes the logits, unless the caller wants the logits themselves
-    let scorer =
-        (request.reference.is_some() && request.output == LogitsOutput::Logprobs).then(|| {
+    let scorer = ((request.reference.is_some() || request.record_from.is_some())
+        && request.output == LogitsOutput::Logprobs)
+        .then(|| {
             Arc::new(ReferenceScorer::new(
                 tokens.clone(),
                 request.reference.take(),
+                request.record_from,
             ))
         });
     let message = if audios.is_empty() {
@@ -210,13 +227,19 @@ pub(crate) async fn prompt_logits(
             token_logprobs: std::iter::once(None).chain(rows.logprobs).collect(),
             logits: None,
             divergence: rows.divergence,
+            records: rows.records,
         });
     }
     let reference = request
         .reference
         .as_ref()
         .or_else(|| scorer.as_ref().and_then(|scorer| scorer.reference()));
-    scored(chunks, tokens, request.output, reference).map_err(|error| {
+    let scoring = Scoring {
+        output: request.output,
+        reference,
+        record_from: request.record_from,
+    };
+    scored(chunks, tokens, scoring).map_err(|error| {
         let message = error.to_string();
         InferenceRs::maybe_log_error(state.clone(), &ModelErrorMessage(message.clone()));
         ApiError::model_failure(&message)
@@ -228,10 +251,9 @@ pub(crate) async fn prompt_logits(
 fn scored(
     chunks: Vec<Tensor>,
     tokens: Vec<u32>,
-    output: LogitsOutput,
-    reference: Option<&LogitsReference>,
+    scoring: Scoring<'_>,
 ) -> inference_tensor::Result<PromptLogits> {
-    match scored_on(&chunks, tokens.clone(), output, reference) {
+    match scored_on(&chunks, tokens.clone(), scoring) {
         Err(error)
             if chunks.iter().any(|c| c.device().is_cuda())
                 && error.to_string().contains(DEVICE_OUT_OF_MEMORY) =>
@@ -240,7 +262,7 @@ fn scored(
                 .iter()
                 .map(|c| c.to_device(&Device::Cpu))
                 .collect::<inference_tensor::Result<Vec<_>>>()?;
-            scored_on(&host, tokens, output, reference)
+            scored_on(&host, tokens, scoring)
         }
         scored => scored,
     }
@@ -249,9 +271,13 @@ fn scored(
 fn scored_on(
     chunks: &[Tensor],
     tokens: Vec<u32>,
-    output: LogitsOutput,
-    reference: Option<&LogitsReference>,
+    scoring: Scoring<'_>,
 ) -> inference_tensor::Result<PromptLogits> {
+    let Scoring {
+        output,
+        reference,
+        record_from,
+    } = scoring;
     let Some(first) = chunks.first() else {
         inference_tensor::bail!("the model returned no logits");
     };
@@ -278,7 +304,7 @@ fn scored_on(
         Tensor::cat(&pieces, 0)?.to_dtype(DType::F32)
     };
     if device.is_cpu() {
-        return scored_host(&slice, rows, vocab_size, tokens, output, reference);
+        return scored_host(&slice, rows, vocab_size, tokens, scoring);
     }
     // a placeholder past the vocabulary is gathered as token 0, then scored as null
     let in_vocab = |token: u32| (token as usize) < vocab_size;
@@ -328,6 +354,9 @@ fn scored_on(
         token_logprobs: std::iter::once(None).chain(scores).collect(),
         logits,
         divergence,
+        records: record_from
+            .map(|from| records(&slice, rows, vocab_size, from))
+            .transpose()?,
     })
 }
 
@@ -338,9 +367,13 @@ fn scored_host(
     rows: usize,
     vocab_size: usize,
     tokens: Vec<u32>,
-    output: LogitsOutput,
-    reference: Option<&LogitsReference>,
+    scoring: Scoring<'_>,
 ) -> inference_tensor::Result<PromptLogits> {
+    let Scoring {
+        output,
+        reference,
+        record_from,
+    } = scoring;
     if let Some(reference) = reference
         && (reference.first_row + reference.scales.len() >= rows
             || reference.width < vocab_size
@@ -382,12 +415,37 @@ fn scored_host(
         token_logprobs: std::iter::once(None).chain(scores).collect(),
         logits,
         divergence,
+        records: record_from
+            .map(|from| records(&slice, rows, vocab_size, from))
+            .transpose()?,
     })
+}
+
+// Each predicting row's base record from `from` on, a slice of host logits at a time.
+fn records(
+    slice: &dyn Fn(usize, usize) -> inference_tensor::Result<Tensor>,
+    rows: usize,
+    vocab_size: usize,
+    from: usize,
+) -> inference_tensor::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for start in (from..rows - 1).step_by(SCORE_ROWS) {
+        let len = SCORE_ROWS.min(rows - 1 - start);
+        let logits = slice(start, len)?.flatten_all()?.to_vec1::<f32>()?;
+        out.extend(base_records(&logits, vocab_size));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LOGPROBS: Scoring<'static> = Scoring {
+        output: LogitsOutput::Logprobs,
+        reference: None,
+        record_from: None,
+    };
 
     #[test]
     fn a_token_outside_the_vocabulary_scores_null() -> inference_tensor::Result<()> {
@@ -395,7 +453,7 @@ mod tests {
             &[[0.0_f32, 2.0], [5.0, 0.0], [1.0, 0.0]],
             &inference_tensor::Device::Cpu,
         )?;
-        let scored = scored(vec![logits], vec![0, 7, 1], LogitsOutput::Logprobs, None)?;
+        let scored = scored(vec![logits], vec![0, 7, 1], LOGPROBS)?;
         assert_eq!(scored.token_logprobs[1], None);
         let expected = -(1.0_f32 + 5.0_f32.exp()).ln();
         assert!((scored.token_logprobs[2].unwrap() - expected).abs() < 1e-6);
@@ -409,7 +467,14 @@ mod tests {
             &[[0.0_f32, 2.0], [5.0, 0.0]],
             &inference_tensor::Device::Cpu,
         )?;
-        let scored = scored(vec![logits], vec![0, 1], LogitsOutput::Logits, None)?;
+        let scored = scored(
+            vec![logits],
+            vec![0, 1],
+            Scoring {
+                output: LogitsOutput::Logits,
+                ..LOGPROBS
+            },
+        )?;
         assert_eq!(scored.token_logprobs[0], None);
         let expected = 2.0 - (1.0_f32 + 2.0_f32.exp()).ln();
         assert!((scored.token_logprobs[1].unwrap() - expected).abs() < 1e-6);
@@ -435,8 +500,10 @@ mod tests {
         let scored = scored(
             vec![logits],
             vec![0, 1, 0, 1],
-            LogitsOutput::Logprobs,
-            Some(&reference),
+            Scoring {
+                reference: Some(&reference),
+                ..LOGPROBS
+            },
         )?;
         let divergence = scored.divergence.expect("a reference was given");
         let ours = [

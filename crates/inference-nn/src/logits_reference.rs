@@ -257,6 +257,7 @@ struct ScorerState {
     positions: Option<Tensor>,
     logprobs: Vec<Option<f32>>,
     divergence: Divergence,
+    records: Vec<u8>,
 }
 
 /// Scores a prompt's rows where the head computes them: each row's log-probability of the next token and, where
@@ -264,6 +265,7 @@ struct ScorerState {
 pub struct ReferenceScorer {
     tokens: Vec<u32>,
     reference: Option<LogitsReference>,
+    record_from: Option<usize>,
     state: std::sync::Mutex<ScorerState>,
 }
 
@@ -273,13 +275,21 @@ pub struct ScoredRows {
     pub vocab: usize,
     pub logprobs: Vec<Option<f32>>,
     pub divergence: Option<Divergence>,
+    /// Each predicting row's [`base_record`] from the requested row on, concatenated.
+    pub records: Option<Vec<u8>>,
 }
 
 impl ReferenceScorer {
-    pub fn new(tokens: Vec<u32>, reference: Option<LogitsReference>) -> Self {
+    /// With `record_from`, also encodes each predicting row from that one on as a [`base_record`].
+    pub fn new(
+        tokens: Vec<u32>,
+        reference: Option<LogitsReference>,
+        record_from: Option<usize>,
+    ) -> Self {
         Self {
             tokens,
             reference,
+            record_from,
             state: std::sync::Mutex::default(),
         }
     }
@@ -295,6 +305,7 @@ impl ReferenceScorer {
             vocab: state.vocab,
             logprobs: state.logprobs,
             divergence: self.reference.as_ref().map(|_| state.divergence),
+            records: self.record_from.map(|_| state.records),
         })
     }
 }
@@ -330,6 +341,17 @@ impl RowScorer for ReferenceScorer {
                 .zip(targets)
                 .map(|(lp, &t)| (t < vocab_u32).then_some(lp)),
         );
+        if let Some(from) = self.record_from
+            && first + rows > from
+        {
+            let lo = from.max(first);
+            let host = logits
+                .narrow(0, lo - first, first + rows - lo)?
+                .to_dtype(DType::F32)?;
+            state
+                .records
+                .extend(base_records(&host.flatten_all()?.to_vec1::<f32>()?, vocab));
+        }
         let Some(reference) = &self.reference else {
             return Ok(());
         };
@@ -561,6 +583,15 @@ impl KldBase {
     }
 }
 
+/// [`base_record`] of each row of `logits` (row-major, `n_vocab` a row), rows in parallel, concatenated.
+pub fn base_records(logits: &[f32], n_vocab: usize) -> Vec<u8> {
+    logits
+        .par_chunks(n_vocab)
+        .map(|row| base_record(row, n_vocab))
+        .collect::<Vec<_>>()
+        .concat()
+}
+
 /// `logits` (one row) as a base record of `n_vocab` codes, as llama-perplexity writes one: scale and floor as two f32,
 /// then a u16 per token (the ones past the logits and those over the range below the top at 0).
 // a code is at most the step count, and the log-sum-exp narrows to the record's f32
@@ -715,7 +746,7 @@ mod tests {
             codes,
         };
         let expected = divergence(&logits, &tokens, &reference)?;
-        let scorer = ReferenceScorer::new(tokens.clone(), Some(reference));
+        let scorer = ReferenceScorer::new(tokens.clone(), Some(reference), None);
         for (start, len) in [(0, 3), (3, 1), (4, 5), (9, 2)] {
             scorer.score(&logits.narrow(0, start, len)?)?;
         }

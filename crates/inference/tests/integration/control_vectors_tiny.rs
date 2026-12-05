@@ -76,6 +76,7 @@ async fn logprobs(model: &inference::Model) -> anyhow::Result<Vec<u32>> {
     Ok(model
         .prompt_logits(PromptLogitsRequest {
             reference: None,
+            record_from: None,
             model: None,
             prompt: PromptInput::Tokens((0..PROMPT_TOKENS).collect()),
             output: Default::default(),
