@@ -39,6 +39,7 @@ fn per_model(model: ModelSelected, options: LoadOptions) -> ModelSpec {
             .then_some(runtime.paged_cache.cache_type),
         paged_cache_layers: (runtime.paged_cache.cache_layers != PagedCacheLayers::default())
             .then_some(runtime.paged_cache.cache_layers),
+        paged_kv_on_host: runtime.paged_cache.kv_on_host.then_some(true),
         max_seqs: runtime.max_seqs,
         mtp: runtime.mtp,
         lazy: false,

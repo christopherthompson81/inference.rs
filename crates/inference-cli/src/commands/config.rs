@@ -177,6 +177,7 @@ fn build_model_specs(
             paged_context_len: None,
             paged_cache_type: None,
             paged_cache_layers: None,
+            paged_kv_on_host: None,
             max_seqs: entry.max_seqs,
             mtp: None,
             lazy: entry.lazy,
@@ -206,8 +207,16 @@ struct ConfigSpecInputs<'a> {
 /// The engine a TOML config loads: every model it lists, sharing its runtime settings.
 fn config_spec(inputs: ConfigSpecInputs<'_>) -> Result<EngineSpec> {
     let (models, device) = build_model_specs(inputs.models, inputs.runtime)?;
-    let (paged_attn, memory_mb, memory_fraction, context_len, block_size, cache_type, cache_layers) =
-        inputs.paged_attn.into_builder_flags();
+    let (
+        paged_attn,
+        memory_mb,
+        memory_fraction,
+        context_len,
+        block_size,
+        cache_type,
+        cache_layers,
+        kv_on_host,
+    ) = inputs.paged_attn.into_builder_flags();
     let base = RuntimeSpec {
         device: device.map(str::to_string),
         seed: inputs.global.seed,
@@ -221,6 +230,7 @@ fn config_spec(inputs: ConfigSpecInputs<'_>) -> Result<EngineSpec> {
             block_size,
             cache_type,
             cache_layers,
+            kv_on_host,
         },
         ..Default::default()
     };

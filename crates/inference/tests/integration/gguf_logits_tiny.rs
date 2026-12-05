@@ -34,6 +34,7 @@ async fn a_bf16_gguf_model_returns_f32_logits() -> anyhow::Result<()> {
     let scored = model
         .prompt_logits(PromptLogitsRequest {
             reference: None,
+            record_from: None,
             model: None,
             prompt: PromptInput::Tokens(PROMPT.to_vec()),
             output: LogitsOutput::Logits,

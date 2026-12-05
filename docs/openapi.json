@@ -9005,6 +9005,13 @@
             "description": "Tokens of context the model's paged KV cache holds; unset uses the server's setting, and without paged attention\nit is ignored.",
             "minimum": 0
           },
+          "paged_kv_on_host": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The model's attention K/V in pinned host memory the GPU reads over the bus, sizing the context to the host's\nmemory; unset uses the server's `--pa-kv-on-host`."
+          },
           "source": {
             "type": "string",
             "description": "An inventory entry's `path`, or a Hugging Face repository id (`org/name`), downloaded when not cached; a layout\nmodel loads from the inventory."
@@ -11161,6 +11168,13 @@
             ],
             "description": "Tokens of context this model's paged KV cache holds, in place of `runtime.paged_cache`'s size.",
             "minimum": 0
+          },
+          "paged_kv_on_host": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "This model's attention K/V in pinned host memory (or not), in place of `runtime.paged_cache`'s."
           },
           "pinned": {
             "type": "boolean",
@@ -13533,6 +13547,10 @@
             ],
             "description": "Tokens of context to allocate for; without a size the cache takes 90% of free device memory.",
             "minimum": 0
+          },
+          "kv_on_host": {
+            "type": "boolean",
+            "description": "The model's attention K/V in pinned host memory the GPU reads over the bus (CUDA): the context is sized to the\nhost's memory and the model's window, and layers a component keeps beside them (QSA's indexer keys) stay in\nVRAM. Attention reads cost bus bandwidth: QSA models gather their selected cells each step."
           },
           "memory_fraction": {
             "type": [

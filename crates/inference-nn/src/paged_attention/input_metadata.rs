@@ -102,6 +102,8 @@ pub fn decode_metadata_tensor(
 
 #[derive(Clone, Debug)]
 pub struct PagedAttentionInputMetadata {
+    /// Takes the final head's logits a slice at a time on the device (prompt scoring), in place of returning them.
+    pub row_scorer: Option<crate::logits_reference::RowScorerHandle>,
     /// Block tables, windowed when a global sliding_window is set.
     pub block_tables: Option<HashMap<DeviceLocation, Tensor>>,
     /// Context lens, capped by sliding_window when set.
@@ -201,6 +203,7 @@ impl PagedAttentionInputMetadata {
             is_first_prompt_chunk: true,
             is_final_prompt_chunk: true,
             needs_logits: true,
+            row_scorer: None,
             prompt_chunk_attention_policy: MultimodalAttentionPolicy::Causal,
             has_noncausal_mm_context: false,
             prefix_gather_workspace_limit: None,
@@ -455,6 +458,7 @@ impl PagedAttentionInputMetadata {
             is_first_prompt_chunk: false,
             is_final_prompt_chunk: self.is_final_prompt_chunk,
             needs_logits: self.needs_logits,
+            row_scorer: None,
             prompt_chunk_attention_policy: MultimodalAttentionPolicy::Causal,
             has_noncausal_mm_context: self.has_noncausal_mm_context,
             prefix_gather_workspace_limit: self.prefix_gather_workspace_limit,
@@ -841,6 +845,7 @@ impl DecodePagedRows {
             is_first_prompt_chunk: false,
             is_final_prompt_chunk: true,
             needs_logits: true,
+            row_scorer: None,
             prompt_chunk_attention_policy: MultimodalAttentionPolicy::Causal,
             has_noncausal_mm_context: false,
             prefix_gather_workspace_limit: None,
@@ -1133,6 +1138,7 @@ impl DecodePagedRows {
             is_first_prompt_chunk: false,
             is_final_prompt_chunk: true,
             needs_logits: true,
+            row_scorer: None,
             prompt_chunk_attention_policy: MultimodalAttentionPolicy::Causal,
             has_noncausal_mm_context: false,
             prefix_gather_workspace_limit: None,
@@ -1190,4 +1196,6 @@ pub struct PagedAttentionMeta {
     /// Which scheduled rows' chunks end their sequence, in a scheduler-visible prompt step: those sample, a mixed
     /// step's other prompt rows do not. Empty otherwise.
     pub final_prompt_rows: Vec<bool>,
+    /// A scoring request's scorer, which takes the final head's logits in place of the response.
+    pub row_scorer: Option<crate::logits_reference::RowScorerHandle>,
 }

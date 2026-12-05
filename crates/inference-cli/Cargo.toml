@@ -79,3 +79,6 @@ vulkan = ["inference-api/vulkan"]
 mkl = ["inference-api/mkl", "inference-server-core/mkl"]
 ring = ["inference-api/ring", "inference-server-core/ring"]
 code-execution = ["inference-api/code-execution", "inference-server-core/code-execution"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

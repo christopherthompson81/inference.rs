@@ -189,6 +189,7 @@ pub fn get_device_layers(
                 true,
                 Some(total_model_size_in_bytes),
                 Some(max_seq_len * max_batch_size),
+                cfg.kv_on_host,
             )?;
             (Some(cache.num_gpu_blocks * cache.block_size), 0)
         }

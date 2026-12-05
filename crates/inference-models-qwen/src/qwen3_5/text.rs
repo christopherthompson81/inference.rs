@@ -20,7 +20,7 @@ use inference_quant::{
 use inference_tensor::{D, DType, Device, Module, Result, Tensor};
 
 use super::{
-    config::{HyperConnections, LayerType, PleHash, QsaConfig, TextConfig},
+    config::{HyperConnections, LayerType, PleHash, QsaCacheLayers, QsaConfig, TextConfig},
     feed_forward::FeedForward,
     hyper::{GatedResidual, HyperRead},
     mtp::Qwen3_5MtpHead,
@@ -122,7 +122,7 @@ impl FullAttention {
         loading_isq: bool,
         rotary_emb: Arc<Qwen3VLRotaryEmbedding>,
         use_paged_attention: bool,
-        qsa_cache_layer: usize,
+        qsa_cache_layers: QsaCacheLayers,
         comm: &Arc<inference_quant::Comm>,
     ) -> Result<Self> {
         let vb_sa = mapper.set_device(layer_idx, vb.pp("self_attn"), loading_isq);
@@ -145,7 +145,7 @@ impl FullAttention {
                     vb_sa_norms.pp("indexer"),
                     cfg,
                     qsa,
-                    qsa_cache_layer,
+                    qsa_cache_layers,
                 )
             })
             .transpose()?;
@@ -766,7 +766,7 @@ impl DecoderLayer {
         })
     }
 
-    /// A Flash-Next MTP block: QSA attention (its indexer keys in paged layer `qsa_cache_layer`) and the MoE, each
+    /// A Flash-Next MTP block: QSA attention (its indexer keys in paged layers `qsa_cache_layers`) and the MoE, each
     /// read and written through its hyper-connection; the `vb`s are the block's prefix on the head's device.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn load_hyper_qsa(
@@ -775,7 +775,7 @@ impl DecoderLayer {
         cfg: &TextConfig,
         hc: HyperConnections,
         qsa: QsaConfig,
-        qsa_cache_layer: usize,
+        qsa_cache_layers: QsaCacheLayers,
         rotary_emb: Arc<Qwen3VLRotaryEmbedding>,
         paged_attn: Option<PagedAttention>,
         mlp: FeedForward,
@@ -794,7 +794,7 @@ impl DecoderLayer {
             vb_plain.pp("self_attn").pp("indexer"),
             cfg,
             qsa,
-            qsa_cache_layer,
+            qsa_cache_layers,
         )?);
         let load =
             |name: &str| GatedResidual::load(cfg, hc, vb_quant.pp(name), vb_plain.pp(name), true);
@@ -832,10 +832,10 @@ impl DecoderLayer {
         .add()
     }
 
-    /// The QSA indexer's paged layer, on a QSA full-attention layer.
-    pub(super) fn qsa_cache_layer(&self) -> Option<usize> {
+    /// The QSA indexer's paged layers, on a QSA full-attention layer.
+    pub(super) fn qsa_cache_layers(&self) -> Option<QsaCacheLayers> {
         match &self.layer_impl {
-            LayerImpl::FullAttention(attn) => attn.indexer.as_ref().map(QsaIndexer::cache_layer),
+            LayerImpl::FullAttention(attn) => attn.indexer.as_ref().map(QsaIndexer::cache_layers),
             LayerImpl::LinearAttention(_) => None,
         }
     }
@@ -1861,7 +1861,7 @@ impl LayerBuild<'_> {
                     self.loading_isq,
                     rotary_emb,
                     self.paged,
-                    self.cfg.qsa_cache_layer(layer_idx, self.mtp),
+                    self.cfg.qsa_cache_layers(layer_idx, self.mtp),
                     &comm,
                 )?)
             }
@@ -3665,16 +3665,22 @@ impl Qwen3_5TextModel {
                             );
                         };
                         let qsa_cache = match (&qsa_step, &layer.layer_impl) {
-                            (Some(_), LayerImpl::FullAttention(attn)) => attn
-                                .indexer
-                                .as_ref()
-                                .and_then(|indexer| ctx.paged_layer(indexer.cache_layer())),
+                            (Some(_), LayerImpl::FullAttention(attn)) => {
+                                attn.indexer.as_ref().and_then(|indexer| {
+                                    let layers = indexer.cache_layers();
+                                    ctx.paged_layer(layers.raw)
+                                        .zip(ctx.paged_layer(layers.pooled))
+                                })
+                            }
                             _ => None,
                         };
                         let qsa = qsa_step.as_ref().zip(qsa_cache.as_ref()).map(
-                            |(step, ((k_cache, v_cache), _))| QsaLayerInput {
-                                step,
-                                cache: (k_cache, v_cache),
+                            |(step, (((k_cache, v_cache), _), ((pooled_k, pooled_v), _)))| {
+                                QsaLayerInput {
+                                    step,
+                                    cache: (k_cache, v_cache),
+                                    pooled: (pooled_k, pooled_v),
+                                }
                             },
                         );
                         layer.forward_attention_output(
@@ -3892,7 +3898,7 @@ impl Qwen3_5TextModel {
             *self.last_tree_step.lock().expect("tree step poisoned") = tree.clone();
             match self.joint_head {
                 Some(_) => Ok(xs),
-                None => ctx.lm_head(&*self.lm_head, &xs),
+                None => ctx.lm_head_scoring(&*self.lm_head, &xs),
             }
         })()
     }

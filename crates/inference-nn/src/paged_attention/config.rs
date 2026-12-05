@@ -177,6 +177,16 @@ pub trait ModelConfigLike {
     fn layer_is_attended(&self, _layer_idx: usize) -> bool {
         true
     }
+    /// Whether the model's decode attention gathers the cells a sparse selection keeps (QSA's) out of its own layers'
+    /// caches each step, so a cache of recently kept blocks in VRAM saves the reads of a host-memory K/V.
+    fn gathers_kept_cells(&self) -> bool {
+        false
+    }
+    /// Whether `layer_idx`'s cache lives in host memory the device maps (on CUDA): rows read a few at a time, so
+    /// their bytes stay out of the device's budget.
+    fn layer_kv_on_host(&self, _layer_idx: usize) -> bool {
+        false
+    }
     /// Bytes of one sequence's recurrent state (a hybrid model's conv and recurrent rows over its linear layers),
     /// which the recurrent pool holds per slot beside the paged cache.
     fn recurrent_state_bytes_per_sequence(&self) -> usize {
@@ -464,12 +474,50 @@ pub struct AuxiliaryPagedLayers {
     pub attended: bool,
     // the drafter writes and reads a q8 cache, so its layers take the model's when that is q8
     pub quantized: bool,
+    // the model's attention gathers the cells these layers select (QSA's), a few a step, rather than reading its cache
+    pub gathers_kept_cells: bool,
+    // above 1, each layer's rows pool by this many cells (QSA's indexer): the per-token rows move to host memory and a
+    // second group of `count` layers keeps each pool's key across its cells, K the first half and V the second
+    pub pooled_ratio: usize,
 }
 
 impl AuxiliaryPagedLayers {
+    /// The paged layers this geometry adds: `count`, and as many pooled ones.
+    pub fn layers(&self) -> usize {
+        if self.pooled_ratio > 1 {
+            2 * self.count
+        } else {
+            self.count
+        }
+    }
+
+    /// The width of a pooled layer's K and V rows: a pool's key split over its cells and K and V.
+    pub fn pooled_head_dim(&self) -> usize {
+        self.head_dim / (2 * self.pooled_ratio.max(1))
+    }
+
     /// K and V bytes one token takes over every auxiliary layer, at `value_bytes` per element.
     pub fn bytes_per_token(&self, value_bytes: usize) -> usize {
-        self.count * 2 * self.num_kv_heads * self.head_dim * value_bytes
+        self.host_bytes_per_token(value_bytes) + self.device_bytes_per_token(value_bytes)
+    }
+
+    /// Of [`Self::bytes_per_token`], the bytes a CUDA device keeps in its own memory.
+    pub fn device_bytes_per_token(&self, value_bytes: usize) -> usize {
+        let width = if self.pooled_ratio > 1 {
+            self.pooled_head_dim()
+        } else {
+            self.head_dim
+        };
+        self.count * 2 * self.num_kv_heads * width * value_bytes
+    }
+
+    /// Of [`Self::bytes_per_token`], the bytes host memory holds for a CUDA device.
+    pub fn host_bytes_per_token(&self, value_bytes: usize) -> usize {
+        if self.pooled_ratio > 1 {
+            self.count * 2 * self.num_kv_heads * self.head_dim * value_bytes
+        } else {
+            0
+        }
     }
 }
 
@@ -490,6 +538,20 @@ impl AuxiliaryPagedKvCacheConfig {
     fn is_auxiliary(&self, layer_idx: usize) -> bool {
         layer_idx >= self.base.num_layers()
     }
+
+    // an auxiliary layer of the pooled group
+    fn is_pooled(&self, layer_idx: usize) -> bool {
+        self.auxiliary.pooled_ratio > 1
+            && layer_idx >= self.base.num_layers() + self.auxiliary.count
+    }
+
+    fn auxiliary_head_dim(&self, layer_idx: usize) -> usize {
+        if self.is_pooled(layer_idx) {
+            self.auxiliary.pooled_head_dim()
+        } else {
+            self.auxiliary.head_dim
+        }
+    }
 }
 
 impl ModelConfigLike for AuxiliaryPagedKvCacheConfig {
@@ -503,7 +565,7 @@ impl ModelConfigLike for AuxiliaryPagedKvCacheConfig {
         self.auxiliary.quantized
     }
     fn num_layers(&self) -> usize {
-        self.base.num_layers() + self.auxiliary.count
+        self.base.num_layers() + self.auxiliary.layers()
     }
     fn hidden_size(&self) -> usize {
         self.base.hidden_size()
@@ -536,14 +598,14 @@ impl ModelConfigLike for AuxiliaryPagedKvCacheConfig {
     }
     fn k_head_dim_for_layer(&self, layer_idx: usize) -> usize {
         if self.is_auxiliary(layer_idx) {
-            self.auxiliary.head_dim
+            self.auxiliary_head_dim(layer_idx)
         } else {
             self.base.k_head_dim_for_layer(layer_idx)
         }
     }
     fn v_head_dim_for_layer(&self, layer_idx: usize) -> usize {
         if self.is_auxiliary(layer_idx) {
-            self.auxiliary.head_dim
+            self.auxiliary_head_dim(layer_idx)
         } else {
             self.base.v_head_dim_for_layer(layer_idx)
         }
@@ -569,7 +631,17 @@ impl ModelConfigLike for AuxiliaryPagedKvCacheConfig {
         self.is_auxiliary(layer_idx) || self.base.layer_has_paged_kv_cache(layer_idx)
     }
     fn auxiliary_paged_layers(&self) -> usize {
-        self.base.auxiliary_paged_layers() + self.auxiliary.count
+        self.base.auxiliary_paged_layers() + self.auxiliary.layers()
+    }
+    fn gathers_kept_cells(&self) -> bool {
+        self.auxiliary.gathers_kept_cells || self.base.gathers_kept_cells()
+    }
+    fn layer_kv_on_host(&self, layer_idx: usize) -> bool {
+        if self.is_auxiliary(layer_idx) {
+            self.auxiliary.pooled_ratio > 1 && !self.is_pooled(layer_idx)
+        } else {
+            self.base.layer_kv_on_host(layer_idx)
+        }
     }
     fn layer_is_attended(&self, layer_idx: usize) -> bool {
         if self.is_auxiliary(layer_idx) {
@@ -583,7 +655,7 @@ impl ModelConfigLike for AuxiliaryPagedKvCacheConfig {
     }
     fn layer_kv_cache_elements_per_token(&self, layer_idx: usize) -> Option<usize> {
         if self.is_auxiliary(layer_idx) {
-            Some(2 * self.auxiliary.num_kv_heads * self.auxiliary.head_dim)
+            Some(2 * self.auxiliary.num_kv_heads * self.auxiliary_head_dim(layer_idx))
         } else {
             self.base.layer_kv_cache_elements_per_token(layer_idx)
         }
@@ -672,6 +744,8 @@ mod tests {
                 head_dim: 64,
                 attended: true,
                 quantized: false,
+                gathers_kept_cells: false,
+                pooled_ratio: 0,
             },
         );
         assert_eq!(config.num_layers(), 6);

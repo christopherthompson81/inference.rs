@@ -747,7 +747,16 @@ impl TextConfig {
             _ => self.max_position_embeddings,
         }
     }
+}
 
+/// The paged layers of one QSA layer's indexer: its per-token rows and its pooled keys.
+#[derive(Clone, Copy, Debug)]
+pub struct QsaCacheLayers {
+    pub raw: usize,
+    pub pooled: usize,
+}
+
+impl TextConfig {
     /// QSA's indexer keys: one auxiliary paged layer per full-attention layer of the main stack, after the model's own.
     pub fn qsa_auxiliary_layers(&self, mtp: bool) -> Option<AuxiliaryPagedLayers> {
         let qsa = self.qsa()?;
@@ -759,6 +768,8 @@ impl TextConfig {
             head_dim: qsa.head_dim,
             attended: false,
             quantized: false,
+            gathers_kept_cells: true,
+            pooled_ratio: qsa.compress_ratio,
         })
     }
 
@@ -771,16 +782,25 @@ impl TextConfig {
     }
 
     /// The paged layer of the first MTP block's indexer keys, after the main stack's.
-    pub fn mtp_qsa_cache_layer(&self) -> usize {
-        self.num_hidden_layers + self.mtp_num_hidden_layers + self.full_attention_layers()
+    pub fn mtp_qsa_cache_layers(&self) -> QsaCacheLayers {
+        self.qsa_cache_layers_at(self.full_attention_layers(), true)
     }
 
-    pub fn qsa_cache_layer(&self, layer_idx: usize, mtp: bool) -> usize {
+    pub fn qsa_cache_layers(&self, layer_idx: usize, mtp: bool) -> QsaCacheLayers {
         let rank = self.layer_types()[..layer_idx]
             .iter()
             .filter(|ty| **ty == LayerType::FullAttention)
             .count();
-        self.num_hidden_layers + self.mtp_layers(mtp) + rank
+        self.qsa_cache_layers_at(rank, mtp)
+    }
+
+    // the `rank`th QSA layer's: its per-token rows' layer after the model's own, its pooled keys' a group further
+    fn qsa_cache_layers_at(&self, rank: usize, mtp: bool) -> QsaCacheLayers {
+        let raw = self.num_hidden_layers + self.mtp_layers(mtp) + rank;
+        QsaCacheLayers {
+            raw,
+            pooled: raw + self.full_attention_layers() + self.mtp_layers(mtp),
+        }
     }
 
     pub fn rot_dim(&self) -> usize {

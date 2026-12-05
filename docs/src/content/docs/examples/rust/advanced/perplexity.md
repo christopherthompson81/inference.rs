@@ -238,6 +238,7 @@ async fn main() -> Result<()> {
         let start = Instant::now();
         let request = PromptLogitsRequest {
             reference: None,
+            record_from: None,
             model: None,
             prompt: PromptInput::Tokens([vec![bos_token], chunk.to_vec()].concat()),
             output: LogitsOutput::Logprobs,
@@ -248,6 +249,7 @@ async fn main() -> Result<()> {
             Some(prefix) if prefix + 1 < prompt.len() => {
                 let warm = PromptLogitsRequest {
                     reference: None,
+                    record_from: None,
                     model: None,
                     prompt: PromptInput::Tokens(prompt[..=prefix].to_vec()),
                     output: LogitsOutput::Logprobs,
@@ -309,6 +311,7 @@ async fn llama_cpp_window(model: &Model, text: String, ctx: usize) -> Result<f64
     );
     let request = PromptLogitsRequest {
         reference: None,
+        record_from: None,
         model: None,
         prompt: PromptInput::Tokens(tokens[..ctx].to_vec()),
         output: LogitsOutput::Logprobs,
@@ -406,13 +409,14 @@ async fn write_kld_base(
         let scored = model
             .prompt_logits(PromptLogitsRequest {
                 reference: None,
+                record_from: Some(first),
                 model: None,
                 prompt: PromptInput::Tokens(chunk_prompt(chunk, bos)),
-                output: LogitsOutput::Logits,
+                output: LogitsOutput::Logprobs,
                 audio: Vec::new(),
             })
             .await?;
-        let logits = scored.logits.context("the engine returned no logits")?;
+        let records = scored.records.context("the engine returned no records")?;
         let vocab = scored.vocab_size;
         if writer.is_none() {
             let mut w = BufWriter::new(File::create(out)?);
@@ -426,12 +430,7 @@ async fn write_kld_base(
             writer = Some(w);
         }
         let w = writer.as_mut().expect("opened on the first chunk");
-        let records = parallel_rows(first..n_ctx - 1, |row| {
-            inference::base_record(&logits[row * vocab..][..vocab], vocab)
-        });
-        for record in records {
-            w.write_all(&record)?;
-        }
+        w.write_all(&records)?;
         println!("chunk {}/{n_chunk} recorded", c + 1);
     }
     writer.expect("at least one chunk").flush()?;
@@ -533,6 +532,7 @@ async fn kl_divergence(model: &Model, path: &Path, out: Option<&Path>) -> Result
                 },
                 audio: Vec::new(),
                 reference: Some(reference),
+                record_from: None,
             })
             .await?;
         let vocab = scored.vocab_size;

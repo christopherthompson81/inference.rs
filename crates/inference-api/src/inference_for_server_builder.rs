@@ -73,6 +73,9 @@ pub struct ModelConfig {
     /// This model's per-layer cache storage instead of the engine's setting.
     #[serde(skip)]
     pub paged_cache_layers: Option<PagedCacheLayers>,
+    /// This model's attention K/V in pinned host memory (or not) instead of the engine's setting.
+    #[serde(default)]
+    pub paged_kv_on_host: Option<bool>,
     /// Sequences this model serves at once instead of the engine's setting.
     #[serde(default)]
     pub max_seqs: Option<usize>,
@@ -104,6 +107,7 @@ impl ModelConfig {
             paged_context_len: None,
             paged_cache_type: None,
             paged_cache_layers: None,
+            paged_kv_on_host: None,
             max_seqs: None,
             mtp: None,
             lazy: false,
@@ -316,6 +320,7 @@ pub struct InferenceRsForServerBuilder {
     /// PagedAttention KV cache type
     paged_cache_type: PagedCacheType,
     paged_cache_layers: PagedCacheLayers,
+    paged_kv_on_host: bool,
 
     /// Optional MTP assistant configuration.
     mtp_config: Option<MtpConfig>,
@@ -379,6 +384,7 @@ impl Default for InferenceRsForServerBuilder {
             mcp_client_config: None,
             paged_cache_type: defaults::PAGED_CACHE_TYPE,
             paged_cache_layers: PagedCacheLayers::default(),
+            paged_kv_on_host: false,
             mtp_config: defaults::MTP_CONFIG,
             encoder_cache_memory_bytes: None,
             disable_eos_stop: false,
@@ -726,6 +732,13 @@ impl InferenceRsForServerBuilder {
         self
     }
 
+    /// Keeps the model's attention K/V in pinned host memory the GPU reads over the bus, so the context is sized to
+    /// the host's memory; layers a component keeps beside them (QSA's indexer keys) stay in VRAM.
+    pub fn with_paged_kv_on_host(mut self, on: bool) -> Self {
+        self.paged_kv_on_host = on;
+        self
+    }
+
     pub fn with_paged_attn_cache_type(mut self, cache_type: PagedCacheType) -> Self {
         self.paged_cache_type = cache_type;
         self
@@ -858,6 +871,7 @@ impl InferenceRsForServerBuilder {
         .map(|config| {
             config
                 .with_cache_layers(self.paged_cache_layers)
+                .with_kv_on_host(self.paged_kv_on_host)
                 .with_prompt_chunk_tokens(self.max_prefill_chunk_tokens.map(NonZeroUsize::get))
         })
         .map(|config| {
@@ -1001,6 +1015,7 @@ impl InferenceRsForServerBuilder {
             .map(|config| {
                 config
                     .with_cache_layers(self.paged_cache_layers)
+                    .with_kv_on_host(self.paged_kv_on_host)
                     .with_prompt_chunk_tokens(self.max_prefill_chunk_tokens.map(NonZeroUsize::get))
             })
             .map(|config| {
@@ -1630,6 +1645,9 @@ impl ModelLoadSettings {
         }
         if let (Some(cache), Some(layers)) = (cache.as_mut(), model_config.paged_cache_layers) {
             cache.cache_layers = layers;
+        }
+        if let (Some(cache), Some(on)) = (cache.as_mut(), model_config.paged_kv_on_host) {
+            cache.kv_on_host = on;
         }
         match (cache.as_mut(), model_config.paged_cache_type) {
             (Some(cache), Some(cache_type)) => cache.cache_type = cache_type,

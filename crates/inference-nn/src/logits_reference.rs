@@ -85,14 +85,50 @@ pub fn decode_reference(
             "a reference of {n} rows of {width} does not fit a vocab of {vocab}"
         );
     }
-    let vocab_u32 = u32::try_from(vocab).map_err(inference_tensor::Error::wrap)?;
-    let positions = Tensor::arange(0, vocab_u32, device)?
-        .to_dtype(DType::F32)?
-        .unsqueeze(0)?;
+    let positions = vocab_positions(vocab, device)?;
     let mut blocks = Vec::new();
     let mut reference_logprobs = Vec::with_capacity(n);
     for start in (0..n).step_by(DIVERGENCE_ROWS) {
-        let len = DIVERGENCE_ROWS.min(n - start);
+        let (block, logprobs) = decode_block(
+            reference,
+            tokens,
+            vocab,
+            &positions,
+            start,
+            DIVERGENCE_ROWS.min(reference.scales.len() - start),
+        )?;
+        reference_logprobs.extend(logprobs);
+        blocks.push(block);
+    }
+    Ok(DecodedReference {
+        first_row: reference.first_row,
+        blocks,
+        positions,
+        reference_logprobs,
+    })
+}
+
+fn vocab_positions(vocab: usize, device: &Device) -> inference_tensor::Result<Tensor> {
+    let vocab = u32::try_from(vocab).map_err(inference_tensor::Error::wrap)?;
+    Tensor::arange(0, vocab, device)?
+        .to_dtype(DType::F32)?
+        .unsqueeze(0)
+}
+
+// The reference's rows start..start + DIVERGENCE_ROWS decoded on `positions`' device, and their next tokens'
+// log-probabilities.
+fn decode_block(
+    reference: &LogitsReference,
+    tokens: &[u32],
+    vocab: usize,
+    positions: &Tensor,
+    start: usize,
+    len: usize,
+) -> inference_tensor::Result<(DecodedBlock, Vec<f32>)> {
+    let device = positions.device();
+    let width = reference.width;
+    let vocab_u32 = u32::try_from(vocab).map_err(inference_tensor::Error::wrap)?;
+    {
         let bytes = &reference.codes[2 * start * width..][..2 * len * width];
         let pairs = Tensor::from_slice(bytes, (len, width, 2), device)?.narrow(1, 0, vocab)?;
         let codes = pairs
@@ -110,27 +146,243 @@ pub fn decode_reference(
             .broadcast_mul(&column(&reference.scales)?)?
             .broadcast_add(&column(&reference.floors)?)?;
         let counted = base.gt(REFERENCE_LOG_PROB_FLOOR)?.to_dtype(DType::F32)?;
-        let top = first_max(&base, &positions)?;
+        let top = first_max(&base, positions)?;
         let next = tokens[reference.first_row + start + 1..][..len]
             .iter()
             .map(|&token| token.min(vocab_u32 - 1))
             .collect::<Vec<_>>();
         let next = Tensor::from_slice(&next, (len, 1), device)?;
-        reference_logprobs.extend(base.gather(&next, 1)?.flatten_all()?.to_vec1::<f32>()?);
-        blocks.push(DecodedBlock {
-            start,
-            len,
-            base,
-            counted,
-            top,
-        });
+        let logprobs = base.gather(&next, 1)?.flatten_all()?.to_vec1::<f32>()?;
+        Ok((
+            DecodedBlock {
+                start,
+                len,
+                base,
+                counted,
+                top,
+            },
+            logprobs,
+        ))
     }
-    Ok(DecodedReference {
-        first_row: reference.first_row,
-        blocks,
-        positions,
-        reference_logprobs,
-    })
+}
+
+/// One scored row of the host path: the target token's log-probability (`None` past the vocabulary) and, where the
+/// reference covers the row, its divergence, top-token agreement and reference log-probability of the target.
+pub struct HostRow {
+    pub logprob: Option<f32>,
+    pub divergence: Option<(f32, bool, f32)>,
+}
+
+/// Scores `rows` consecutive rows of `vocab` f32 logits (row-major in `logits`) from absolute row `first`, each
+/// predicting `tokens[row + 1]`, against `reference` where it covers them: one pass over a row's logits and one over
+/// its reference codes, rows in parallel, nothing the size of the whole prompt.
+// sums run in f64; a row's results are stored as f32
+#[allow(clippy::cast_possible_truncation)]
+pub fn score_rows_host(
+    logits: &[f32],
+    first: usize,
+    vocab: usize,
+    tokens: &[u32],
+    reference: Option<&LogitsReference>,
+) -> Vec<HostRow> {
+    logits
+        .par_chunks(vocab)
+        .enumerate()
+        .map(|(i, x)| {
+            let row = first + i;
+            let (mut max, mut top) = (f32::NEG_INFINITY, 0);
+            for (j, &v) in x.iter().enumerate() {
+                if v > max {
+                    (max, top) = (v, j);
+                }
+            }
+            let lse = max
+                + x.iter()
+                    .map(|&v| f64::from((v - max).exp()))
+                    .sum::<f64>()
+                    .ln() as f32;
+            let target = tokens[row + 1] as usize;
+            let logprob = (target < vocab).then(|| x[target] - lse);
+            let divergence = reference.and_then(|reference| {
+                let k = row.checked_sub(reference.first_row)?;
+                if k >= reference.scales.len() {
+                    return None;
+                }
+                let (scale, floor) = (reference.scales[k], reference.floors[k]);
+                let codes = &reference.codes[2 * k * reference.width..][..2 * vocab];
+                let (mut kld, mut base_max, mut base_top) = (0.0f64, f32::NEG_INFINITY, 0);
+                for (j, pair) in codes.as_chunks::<2>().0.iter().enumerate() {
+                    let base = f32::from(u16::from_le_bytes(*pair)) * scale + floor;
+                    if base > base_max {
+                        (base_max, base_top) = (base, j);
+                    }
+                    if f64::from(base) > REFERENCE_LOG_PROB_FLOOR {
+                        kld += f64::from(base.exp() * (base - (x[j] - lse)));
+                    }
+                }
+                let next = target.min(vocab - 1);
+                let next_base =
+                    f32::from(u16::from_le_bytes([codes[2 * next], codes[2 * next + 1]])) * scale
+                        + floor;
+                Some((kld as f32, top == base_top, next_base))
+            });
+            HostRow {
+                logprob,
+                divergence,
+            }
+        })
+        .collect()
+}
+
+/// Takes a prompt's logits a slice at a time, `(rows, vocab)` on the device that computed them, in row order: the
+/// final head hands them over as it computes them instead of returning the whole prompt's.
+pub trait RowScorer: Send + Sync {
+    fn score(&self, logits: &Tensor) -> inference_tensor::Result<()>;
+}
+
+/// A [`RowScorer`] the paged metadata can carry.
+#[derive(Clone)]
+pub struct RowScorerHandle(pub std::sync::Arc<dyn RowScorer>);
+
+impl std::fmt::Debug for RowScorerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RowScorerHandle")
+    }
+}
+
+#[derive(Default)]
+struct ScorerState {
+    next_row: usize,
+    vocab: usize,
+    positions: Option<Tensor>,
+    logprobs: Vec<Option<f32>>,
+    divergence: Divergence,
+    records: Vec<u8>,
+}
+
+/// Scores a prompt's rows where the head computes them: each row's log-probability of the next token and, where
+/// `reference` covers it, its divergence, all on the logits' device, keeping only per-row results.
+pub struct ReferenceScorer {
+    tokens: Vec<u32>,
+    reference: Option<LogitsReference>,
+    record_from: Option<usize>,
+    state: std::sync::Mutex<ScorerState>,
+}
+
+/// What a [`ReferenceScorer`] gathered: the vocab, per predicting row the next token's log-probability (`None` past
+/// the vocabulary), and the divergence where a reference covered the rows.
+pub struct ScoredRows {
+    pub vocab: usize,
+    pub logprobs: Vec<Option<f32>>,
+    pub divergence: Option<Divergence>,
+    /// Each predicting row's [`base_record`] from the requested row on, concatenated.
+    pub records: Option<Vec<u8>>,
+}
+
+impl ReferenceScorer {
+    /// With `record_from`, also encodes each predicting row from that one on as a [`base_record`].
+    pub fn new(
+        tokens: Vec<u32>,
+        reference: Option<LogitsReference>,
+        record_from: Option<usize>,
+    ) -> Self {
+        Self {
+            tokens,
+            reference,
+            record_from,
+            state: std::sync::Mutex::default(),
+        }
+    }
+
+    pub fn reference(&self) -> Option<&LogitsReference> {
+        self.reference.as_ref()
+    }
+
+    /// The rows scored, when every predicting row was; `None` when the head never handed them over.
+    pub fn finish(&self) -> Option<ScoredRows> {
+        let state = std::mem::take(&mut *self.state.lock().expect("scorer state poisoned"));
+        (state.logprobs.len() + 1 == self.tokens.len()).then(|| ScoredRows {
+            vocab: state.vocab,
+            logprobs: state.logprobs,
+            divergence: self.reference.as_ref().map(|_| state.divergence),
+            records: self.record_from.map(|_| state.records),
+        })
+    }
+}
+
+impl RowScorer for ReferenceScorer {
+    fn score(&self, logits: &Tensor) -> inference_tensor::Result<()> {
+        let mut state = self.state.lock().expect("scorer state poisoned");
+        let (rows, vocab) = logits.dims2()?;
+        let first = state.next_row;
+        state.next_row += rows;
+        state.vocab = vocab;
+        // the last row predicts nothing in the prompt
+        let rows = rows.min((self.tokens.len() - 1).saturating_sub(first));
+        if rows == 0 {
+            return Ok(());
+        }
+        let device = logits.device();
+        let ours = inference_tensor::nn::ops::log_softmax(
+            &logits.narrow(0, 0, rows)?.to_dtype(DType::F32)?,
+            1,
+        )?;
+        let vocab_u32 = u32::try_from(vocab).map_err(inference_tensor::Error::wrap)?;
+        let targets = &self.tokens[first + 1..][..rows];
+        let gathered = targets
+            .iter()
+            .map(|&t| t.min(vocab_u32 - 1))
+            .collect::<Vec<_>>();
+        let gathered = Tensor::from_slice(&gathered, (rows, 1), device)?;
+        let picked = ours.gather(&gathered, 1)?.flatten_all()?.to_vec1::<f32>()?;
+        state.logprobs.extend(
+            picked
+                .into_iter()
+                .zip(targets)
+                .map(|(lp, &t)| (t < vocab_u32).then_some(lp)),
+        );
+        if let Some(from) = self.record_from
+            && first + rows > from
+        {
+            let lo = from.max(first);
+            let host = logits
+                .narrow(0, lo - first, first + rows - lo)?
+                .to_dtype(DType::F32)?;
+            state
+                .records
+                .extend(base_records(&host.flatten_all()?.to_vec1::<f32>()?, vocab));
+        }
+        let Some(reference) = &self.reference else {
+            return Ok(());
+        };
+        let lo = first.max(reference.first_row);
+        let hi = (first + rows).min(reference.first_row + reference.scales.len());
+        if lo >= hi {
+            return Ok(());
+        }
+        if state.positions.is_none() {
+            state.positions = Some(vocab_positions(vocab, device)?);
+        }
+        let positions = state.positions.clone().expect("positions set above");
+        let (block, reference_logprobs) = decode_block(
+            reference,
+            &self.tokens,
+            vocab,
+            &positions,
+            lo - reference.first_row,
+            hi - lo,
+        )?;
+        state
+            .divergence
+            .reference_logprobs
+            .extend(reference_logprobs);
+        let mut divergence = std::mem::take(&mut state.divergence);
+        let local =
+            |start: usize, len: usize| ours.narrow(0, start + reference.first_row - first, len);
+        block_divergence(&local, 0, &block, &positions, &mut divergence)?;
+        state.divergence = divergence;
+        Ok(())
+    }
 }
 
 /// Per row from the reference's first row, the KL divergence of `logits` `(rows, vocab)` from the reference, our top
@@ -141,6 +393,26 @@ pub fn divergence(
     reference: &LogitsReference,
 ) -> inference_tensor::Result<Divergence> {
     let (rows, vocab) = logits.dims2()?;
+    divergence_rows(
+        rows,
+        vocab,
+        logits.device(),
+        &|start, len| logits.narrow(0, start, len),
+        tokens,
+        reference,
+    )
+}
+
+/// As [`divergence`], over `rows` rows of `vocab` logits that `slice(start, len)` returns a block at a time on `device`,
+/// so the whole `(rows, vocab)` matrix never needs to exist at once.
+pub fn divergence_rows(
+    rows: usize,
+    vocab: usize,
+    device: &Device,
+    slice: &dyn Fn(usize, usize) -> inference_tensor::Result<Tensor>,
+    tokens: &[u32],
+    reference: &LogitsReference,
+) -> inference_tensor::Result<Divergence> {
     if reference.first_row + reference.scales.len() >= rows {
         inference_tensor::bail!(
             "a reference of {} rows from row {} does not fit {rows} rows",
@@ -148,10 +420,32 @@ pub fn divergence(
             reference.first_row
         );
     }
-    divergence_decoded(
-        logits,
-        &decode_reference(reference, tokens, vocab, logits.device())?,
-    )
+    if reference.floors.len() != reference.scales.len()
+        || reference.codes.len() != 2 * reference.scales.len() * reference.width
+        || reference.width < vocab
+    {
+        inference_tensor::bail!(
+            "a reference of {} rows of {} does not fit a vocab of {vocab}",
+            reference.scales.len(),
+            reference.width
+        );
+    }
+    // a block decoded, scored and dropped at a time: a long prompt's decoded reference would not fit beside the model
+    let positions = vocab_positions(vocab, device)?;
+    let mut out = Divergence::default();
+    for start in (0..reference.scales.len()).step_by(DIVERGENCE_ROWS) {
+        let (block, logprobs) = decode_block(
+            reference,
+            tokens,
+            vocab,
+            &positions,
+            start,
+            DIVERGENCE_ROWS.min(reference.scales.len() - start),
+        )?;
+        out.reference_logprobs.extend(logprobs);
+        block_divergence(slice, reference.first_row, &block, &positions, &mut out)?;
+    }
+    Ok(out)
 }
 
 /// As [`divergence`], against a reference decoded once.
@@ -159,29 +453,51 @@ pub fn divergence_decoded(
     logits: &Tensor,
     reference: &DecodedReference,
 ) -> inference_tensor::Result<Divergence> {
+    divergence_sliced(&|start, len| logits.narrow(0, start, len), reference)
+}
+
+fn divergence_sliced(
+    slice: &dyn Fn(usize, usize) -> inference_tensor::Result<Tensor>,
+    reference: &DecodedReference,
+) -> inference_tensor::Result<Divergence> {
     let mut out = Divergence {
         reference_logprobs: reference.reference_logprobs.clone(),
         ..Default::default()
     };
     for block in &reference.blocks {
-        let ours = inference_tensor::nn::ops::log_softmax(
-            &logits.narrow(0, reference.first_row + block.start, block.len)?,
-            1,
+        block_divergence(
+            slice,
+            reference.first_row,
+            block,
+            &reference.positions,
+            &mut out,
         )?;
-        let kld = block
-            .base
-            .exp()?
-            .mul(&block.base.sub(&ours)?)?
-            .mul(&block.counted)?
-            .sum(1)?
-            .to_vec1::<f32>()?;
-        let same = first_max(&ours, &reference.positions)?
-            .eq(&block.top)?
-            .to_vec1::<u8>()?;
-        out.kld.extend(kld);
-        out.same_top.extend(same.into_iter().map(|same| same != 0));
     }
     Ok(out)
+}
+
+fn block_divergence(
+    slice: &dyn Fn(usize, usize) -> inference_tensor::Result<Tensor>,
+    first_row: usize,
+    block: &DecodedBlock,
+    positions: &Tensor,
+    out: &mut Divergence,
+) -> inference_tensor::Result<()> {
+    let ours =
+        inference_tensor::nn::ops::log_softmax(&slice(first_row + block.start, block.len)?, 1)?;
+    let kld = block
+        .base
+        .exp()?
+        .mul(&block.base.sub(&ours)?)?
+        .mul(&block.counted)?
+        .sum(1)?
+        .to_vec1::<f32>()?;
+    let same = first_max(&ours, positions)?
+        .eq(&block.top)?
+        .to_vec1::<u8>()?;
+    out.kld.extend(kld);
+    out.same_top.extend(same.into_iter().map(|same| same != 0));
+    Ok(())
 }
 
 /// A llama-perplexity KL-divergence base: `n_chunk` chunks of `n_ctx` tokens, each chunk's second half recorded as
@@ -265,6 +581,15 @@ impl KldBase {
         }
         Ok(reference)
     }
+}
+
+/// [`base_record`] of each row of `logits` (row-major, `n_vocab` a row), rows in parallel, concatenated.
+pub fn base_records(logits: &[f32], n_vocab: usize) -> Vec<u8> {
+    logits
+        .par_chunks(n_vocab)
+        .map(|row| base_record(row, n_vocab))
+        .collect::<Vec<_>>()
+        .concat()
 }
 
 /// `logits` (one row) as a base record of `n_vocab` codes, as llama-perplexity writes one: scale and floor as two f32,
@@ -400,6 +725,100 @@ impl KldBaseJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // the scorer fed uneven slices, as the head hands them over, against the tensor-op divergence of the whole
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    fn a_scorer_fed_slices_scores_as_the_whole() -> Result<()> {
+        let (rows, vocab, first, n) = (11, 200, 2, 7);
+        let logits = Tensor::randn(0f32, 3., (rows, vocab), &Device::Cpu)?;
+        let tokens = (0..rows)
+            .map(|i| ((i * 53) % vocab) as u32)
+            .collect::<Vec<_>>();
+        let codes = (0..n * vocab)
+            .flat_map(|i| (((i * 104_729) % 65536) as u16).to_le_bytes())
+            .collect::<Vec<_>>();
+        let reference = LogitsReference {
+            first_row: first,
+            width: vocab,
+            scales: vec![16.0 / 65535.0; n],
+            floors: (0..n).map(|i| -18.0 - i as f32).collect(),
+            codes,
+        };
+        let expected = divergence(&logits, &tokens, &reference)?;
+        let scorer = ReferenceScorer::new(tokens.clone(), Some(reference), None);
+        for (start, len) in [(0, 3), (3, 1), (4, 5), (9, 2)] {
+            scorer.score(&logits.narrow(0, start, len)?)?;
+        }
+        let scored = scorer.finish().expect("every predicting row scored");
+        let logprobs = inference_tensor::nn::ops::log_softmax(&logits, 1)?.to_vec2::<f32>()?;
+        for (row, lp) in scored.logprobs.iter().enumerate() {
+            assert!(
+                (lp.unwrap() - logprobs[row][tokens[row + 1] as usize]).abs() < 1e-5,
+                "row {row}"
+            );
+        }
+        let got = scored.divergence.expect("a reference");
+        assert_eq!(got.kld.len(), n);
+        for i in 0..n {
+            assert!(
+                (got.kld[i] - expected.kld[i]).abs() < 1e-5 * (1. + expected.kld[i].abs()),
+                "kld {i}"
+            );
+            assert_eq!(got.same_top[i], expected.same_top[i], "top {i}");
+            assert!((got.reference_logprobs[i] - expected.reference_logprobs[i]).abs() < 1e-6);
+        }
+        Ok(())
+    }
+
+    // the fused host pass against the tensor-op divergence, on random logits and a random coded reference
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    fn host_rows_score_as_the_tensor_ops() -> Result<()> {
+        let (rows, vocab, first, n) = (9, 300, 3, 5);
+        let logits = Tensor::randn(0f32, 3., (rows, vocab), &Device::Cpu)?;
+        let tokens = (0..rows)
+            .map(|i| ((i * 37) % vocab) as u32)
+            .collect::<Vec<_>>();
+        let codes = (0..n * vocab)
+            .flat_map(|i| (((i * 7919) % 65536) as u16).to_le_bytes())
+            .collect::<Vec<_>>();
+        let reference = LogitsReference {
+            first_row: first,
+            width: vocab,
+            scales: vec![16.0 / 65535.0; n],
+            floors: (0..n).map(|i| -20.0 - i as f32).collect(),
+            codes,
+        };
+        let expected = divergence(&logits, &tokens, &reference)?;
+        let flat = logits
+            .narrow(0, 0, rows - 1)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let host = score_rows_host(&flat, 0, vocab, &tokens, Some(&reference));
+        let logprobs = inference_tensor::nn::ops::log_softmax(&logits, 1)?.to_vec2::<f32>()?;
+        for (row, scored) in host.iter().enumerate() {
+            let want = logprobs[row][tokens[row + 1] as usize];
+            assert!((scored.logprob.unwrap() - want).abs() < 1e-4, "row {row}");
+        }
+        let covered = host
+            .iter()
+            .filter_map(|row| row.divergence)
+            .collect::<Vec<_>>();
+        assert_eq!(covered.len(), n);
+        for (i, (kld, same, lp)) in covered.iter().enumerate() {
+            assert!(
+                (kld - expected.kld[i]).abs() < 1e-4 * (1. + expected.kld[i].abs()),
+                "kld {i}"
+            );
+            assert_eq!(*same, expected.same_top[i], "top {i}");
+            assert!(
+                (lp - expected.reference_logprobs[i]).abs() < 1e-5,
+                "reference logprob {i}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn base_job_round_trips() -> Result<()> {

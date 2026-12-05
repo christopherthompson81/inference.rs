@@ -75,6 +75,10 @@ struct Args {
     #[arg(long)]
     pa_cache_type: Option<PagedCacheType>,
 
+    /// With `--pa-cache-type`, the attention K/V in pinned host memory the GPU reads over the bus.
+    #[arg(long)]
+    pa_kv_on_host: bool,
+
     /// Prefill prompts this many tokens a step (a request's own scoring pass still runs in one).
     #[arg(long)]
     prefill_chunk: Option<usize>,
@@ -150,8 +154,9 @@ async fn main() -> Result<()> {
                 builder = builder.with_moe_expert_cache(experts);
             }
             if let Some(cache_type) = args.pa_cache_type {
-                let mut paged =
-                    PagedAttentionMetaBuilder::default().with_paged_cache_type(cache_type);
+                let mut paged = PagedAttentionMetaBuilder::default()
+                    .with_paged_cache_type(cache_type)
+                    .with_kv_on_host(args.pa_kv_on_host);
                 // the cache holds the scored window whole
                 if let Some(ctx) = args.llama_cpp_ctx {
                     paged =
@@ -179,8 +184,9 @@ async fn main() -> Result<()> {
                 model_builder = model_builder.with_calibration_file(calibration_file.clone());
             }
             if let Some(cache_type) = args.pa_cache_type {
-                let mut paged =
-                    PagedAttentionMetaBuilder::default().with_paged_cache_type(cache_type);
+                let mut paged = PagedAttentionMetaBuilder::default()
+                    .with_paged_cache_type(cache_type)
+                    .with_kv_on_host(args.pa_kv_on_host);
                 if let Some(ctx) = args.llama_cpp_ctx {
                     paged =
                         paged.with_gpu_memory(MemoryGpuConfig::ContextSize(ctx + WINDOW_HEADROOM));
@@ -224,6 +230,7 @@ async fn main() -> Result<()> {
         let start = Instant::now();
         let request = PromptLogitsRequest {
             reference: None,
+            record_from: None,
             model: None,
             prompt: PromptInput::Tokens([vec![bos_token], chunk.to_vec()].concat()),
             output: LogitsOutput::Logprobs,
@@ -234,6 +241,7 @@ async fn main() -> Result<()> {
             Some(prefix) if prefix + 1 < prompt.len() => {
                 let warm = PromptLogitsRequest {
                     reference: None,
+                    record_from: None,
                     model: None,
                     prompt: PromptInput::Tokens(prompt[..=prefix].to_vec()),
                     output: LogitsOutput::Logprobs,
@@ -295,6 +303,7 @@ async fn llama_cpp_window(model: &Model, text: String, ctx: usize) -> Result<f64
     );
     let request = PromptLogitsRequest {
         reference: None,
+        record_from: None,
         model: None,
         prompt: PromptInput::Tokens(tokens[..ctx].to_vec()),
         output: LogitsOutput::Logprobs,
@@ -392,13 +401,14 @@ async fn write_kld_base(
         let scored = model
             .prompt_logits(PromptLogitsRequest {
                 reference: None,
+                record_from: Some(first),
                 model: None,
                 prompt: PromptInput::Tokens(chunk_prompt(chunk, bos)),
-                output: LogitsOutput::Logits,
+                output: LogitsOutput::Logprobs,
                 audio: Vec::new(),
             })
             .await?;
-        let logits = scored.logits.context("the engine returned no logits")?;
+        let records = scored.records.context("the engine returned no records")?;
         let vocab = scored.vocab_size;
         if writer.is_none() {
             let mut w = BufWriter::new(File::create(out)?);
@@ -412,12 +422,7 @@ async fn write_kld_base(
             writer = Some(w);
         }
         let w = writer.as_mut().expect("opened on the first chunk");
-        let records = parallel_rows(first..n_ctx - 1, |row| {
-            inference::base_record(&logits[row * vocab..][..vocab], vocab)
-        });
-        for record in records {
-            w.write_all(&record)?;
-        }
+        w.write_all(&records)?;
         println!("chunk {}/{n_chunk} recorded", c + 1);
     }
     writer.expect("at least one chunk").flush()?;
@@ -519,6 +524,7 @@ async fn kl_divergence(model: &Model, path: &Path, out: Option<&Path>) -> Result
                 },
                 audio: Vec::new(),
                 reference: Some(reference),
+                record_from: None,
             })
             .await?;
         let vocab = scored.vocab_size;

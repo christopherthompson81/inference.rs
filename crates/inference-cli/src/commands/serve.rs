@@ -92,8 +92,16 @@ pub(crate) fn model_spec(
 /// The runtime settings that come with a model's options, without the model.
 fn model_runtime_spec(model_type: &ModelType, global: &GlobalOptions) -> Result<RuntimeSpec> {
     let (max_model_len, hf_config_overrides) = extract_hf_config_settings(model_type);
-    let (paged_attn, memory_mb, memory_fraction, context_len, block_size, cache_type, cache_layers) =
-        extract_paged_attn_settings(model_type);
+    let (
+        paged_attn,
+        memory_mb,
+        memory_fraction,
+        context_len,
+        block_size,
+        cache_type,
+        cache_layers,
+        kv_on_host,
+    ) = extract_paged_attn_settings(model_type);
     let (cpu, device_layers) = extract_device_settings(model_type);
     let runtime = RuntimeSpec {
         device: device_spec(model_type, cpu),
@@ -110,6 +118,7 @@ fn model_runtime_spec(model_type: &ModelType, global: &GlobalOptions) -> Result<
             block_size,
             cache_type,
             cache_layers,
+            kv_on_host,
         },
         encoder_cache_memory_bytes: extract_encoder_cache_memory_bytes(model_type)?,
         hf_config_overrides,
@@ -860,6 +869,7 @@ pub(crate) fn extract_paged_attn_settings(
                 None,
                 PagedCacheType::Auto,
                 PagedCacheLayers::default(),
+                false,
             );
         }
     };

@@ -501,6 +501,7 @@ async fn run_kld_resident(options: KldOptions, global: GlobalOptions) -> Result<
             },
             audio: Vec::new(),
             reference,
+            record_from: None,
         }
     };
     let chunk_of = |chunk: &[u32]| {

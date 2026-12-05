@@ -3060,7 +3060,11 @@ fn unsupported_prompt_paths_remain_atomic() {
     raw_scheduler.waiting.push_back(raw);
     let raw_output = raw_scheduler.schedule(&logger, None);
     assert!(raw_output.scheduled_prompt_chunks.is_none());
-    assert!(raw_output.prompt_chunk_size.is_none());
+    // allocated whole, but its forwards run in the prefill chunks the activations were sized for
+    assert_eq!(
+        raw_output.prompt_chunk_size,
+        Some(raw_scheduler.config.max_prefill_chunk_tokens)
+    );
     assert_eq!(
         get_mut_arcmutex!(raw_scheduler.kv_cache_manager).num_blocks_for_request(0),
         2

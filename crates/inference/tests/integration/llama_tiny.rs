@@ -704,6 +704,7 @@ async fn score(model: &Model, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
     let scored = model
         .prompt_logits(PromptLogitsRequest {
             reference: None,
+            record_from: None,
             model: None,
             prompt: PromptInput::Tokens(tokens.to_vec()),
             output: Default::default(),

@@ -210,6 +210,10 @@ pub struct NormalRequest {
     /// the host per forward.
     #[serde(skip)]
     pub raw_logits_on_device: bool,
+    /// With `return_raw_logits`, takes the logits as the final head computes them, a slice at a time on the device,
+    /// in place of returning them.
+    #[serde(skip)]
+    pub row_scorer: Option<inference_nn::logits_reference::RowScorerHandle>,
     /// With `return_raw_logits`, the prompt's layer outputs (unsteered) in place of its logits, a tensor a layer.
     #[serde(skip)]
     pub capture_layer_outputs: bool,
@@ -420,6 +424,7 @@ impl NormalRequest {
             sequential_tool_calls: false,
             return_raw_logits: false,
             raw_logits_on_device: false,
+            row_scorer: None,
             capture_layer_outputs: false,
             web_search_options: None,
             enable_code_execution: false,

@@ -94,6 +94,8 @@ struct FattnPrefillCall<'call, 'ctx> {
     value_cache: &'call Tensor,
     block_tables: &'call Tensor,
     query_lens: &'call [usize],
+    // each sequence's cached tokens with this chunk's, on the host
+    kv_lens: &'call [usize],
     cu_kv: &'call Tensor,
     causal: bool,
 }
@@ -320,7 +322,7 @@ fn write_kv_cache(
             .reshape(cache_input_shape(value)?)?;
         &value_packed
     };
-    match AttentionBackendKind::from_cache(key_cache, value_cache) {
+    let written = match AttentionBackendKind::from_cache(key_cache, value_cache) {
         AttentionBackendKind::FlashInfer => {
             #[cfg(all(feature = "cuda", target_family = "unix"))]
             if key_cache.dtype() == DType::U8 {
@@ -355,7 +357,12 @@ fn write_kv_cache(
             value_cache,
             slot_mapping,
         ),
-    }
+    };
+    written?;
+    // a cached block of these cells (a host K/V's) no longer matches them
+    #[cfg(feature = "cuda")]
+    crate::cuda::qsa_cache::invalidate_written(key_cache, slot_mapping)?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1403,6 +1410,7 @@ impl PagedAttention {
                 value_cache: value_cache.as_ref().unwrap(),
                 block_tables,
                 query_lens: &query_lens,
+                kv_lens: &kv_lens,
                 cu_kv: &cu_kv,
                 causal: prefix_causal || single_queries,
             })?;
@@ -2266,6 +2274,7 @@ impl PagedAttention {
             value_cache,
             block_tables,
             query_lens,
+            kv_lens,
             cu_kv,
             causal,
         } = call;
@@ -2273,6 +2282,26 @@ impl PagedAttention {
         let nseq = query_lens.len();
         // the lengths on the device, from the offsets the gather path would use
         let seq_lens = (cu_kv.narrow(0, 1, nseq)? - cu_kv.narrow(0, 0, nseq)?)?;
+        // a host K/V's pages the chunk reads, staged in VRAM once rather than read tile by tile over the bus
+        let block_size = key_cache.dim(2)?;
+        let used_pages = kv_lens
+            .iter()
+            .max()
+            .map_or(0, |len| len.div_ceil(block_size))
+            .min(block_tables.dim(1)?);
+        let staged = if crate::cuda::qsa_cache::is_host_mapped(key_cache) && used_pages > 0 {
+            crate::cuda::qsa_cache::staged(
+                key_cache,
+                value_cache,
+                &block_tables.narrow(1, 0, used_pages)?,
+            )?
+        } else {
+            None
+        };
+        let (key_cache, value_cache, block_tables) = match &staged {
+            Some((k, v, table)) => (k, v, table),
+            None => (key_cache, value_cache, block_tables),
+        };
         let kv = PagedKv {
             k_cache: key_cache,
             v_cache: value_cache,
@@ -2665,6 +2694,54 @@ impl PagedAttention {
 
     /// Attends over the cached cells `call.mask` keeps, through fattn's paged kernels; the step's K/V are already
     /// written ([`Self::write_rows`]).
+    /// For [`Self::attend_selected`]: one block table row per sequence, its pages up to the first `kv_len` tokens (a
+    /// prompt's table already lists its later chunks' pages), and the key count its masks span.
+    pub fn selected_table(
+        input_metadata: &PagedAttentionInputMetadata,
+        kv_len: usize,
+        device: &Device,
+    ) -> Result<(Tensor, usize)> {
+        #[cfg(all(feature = "cuda", target_family = "unix"))]
+        {
+            let block_size = input_metadata
+                .block_size
+                .ok_or_else(|| inference_tensor::Error::msg("paged metadata has no block size"))?;
+            let table = selected_block_table(input_metadata, device)?;
+            let pages = kv_len.div_ceil(block_size).clamp(1, table.dim(1)?);
+            Ok((
+                table.narrow(1, 0, pages)?.contiguous()?,
+                inference_fattn::varlen_kv_len(pages * block_size),
+            ))
+        }
+        #[cfg(not(all(feature = "cuda", target_family = "unix")))]
+        {
+            let _ = (input_metadata, kv_len, device);
+            inference_tensor::bail!("selected attention runs on CUDA only")
+        }
+    }
+
+    /// For [`Self::attend_selected`] over a host K/V: the pages `table` names, staged in VRAM once for every slice of
+    /// rows that attends over them, with the table that reads them; `None` for a K/V in VRAM.
+    pub fn stage_for_selected(
+        &self,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        table: &Tensor,
+    ) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+        #[cfg(all(feature = "cuda", target_family = "unix"))]
+        {
+            if !crate::cuda::qsa_cache::is_host_mapped(key_cache) {
+                return Ok(None);
+            }
+            crate::cuda::qsa_cache::staged(key_cache, value_cache, table)
+        }
+        #[cfg(not(all(feature = "cuda", target_family = "unix")))]
+        {
+            let _ = (key_cache, value_cache, table);
+            Ok(None)
+        }
+    }
+
     pub fn attend_selected(&self, call: SelectedAttention<'_>) -> Result<Tensor> {
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         {
@@ -2682,6 +2759,13 @@ impl PagedAttention {
                 Some(table) => table.clone(),
                 None => selected_block_table(input_metadata, query.device())?,
             };
+            // a host K/V's pages, staged in VRAM once for the masked attention
+            let staged = crate::cuda::qsa_cache::staged(key_cache, value_cache, &block_table)?;
+            let (key_cache, value_cache, block_table) = match staged {
+                Some((k, v, table)) => (k, v, table),
+                None => (key_cache.clone(), value_cache.clone(), block_table),
+            };
+            let (key_cache, value_cache) = (&key_cache, &value_cache);
             let kv = PagedKv {
                 k_cache: key_cache,
                 v_cache: value_cache,
@@ -2801,7 +2885,19 @@ impl PagedAttention {
             let gather = |cache: &Tensor| {
                 crate::cuda::qsa::qsa_gather_cells(cache, block_table, cells, pages)
             };
-            let (k_cache, v_cache) = (gather(key_cache)?, gather(value_cache)?);
+            // a host K/V reads the blocks its layer kept lately from VRAM
+            let (k_cache, v_cache) = match crate::cuda::qsa_cache::find(key_cache) {
+                Some(cache) => crate::cuda::qsa_cache::gather_cells(
+                    key_cache,
+                    value_cache,
+                    block_table,
+                    cells,
+                    kept,
+                    pages,
+                    &cache,
+                )?,
+                None => (gather(key_cache)?, gather(value_cache)?),
+            };
             let kv = PagedKv {
                 k_cache: &k_cache,
                 v_cache: &v_cache,

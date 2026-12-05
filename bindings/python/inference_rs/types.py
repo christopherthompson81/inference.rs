@@ -1845,6 +1845,7 @@ class ManagedLoadRequest:
     paged_cache_layers: PagedCacheLayers | None = None
     paged_cache_type: PagedCacheType | None = None
     paged_context_len: int | None = None
+    paged_kv_on_host: bool | None = None
     source: str
     tok_model_id: str | None = None
     vad: str | None = None
@@ -2279,6 +2280,7 @@ class ModelSpec:
     paged_cache_layers: PagedCacheLayers | None = None
     paged_cache_type: PagedCacheType | None = None
     paged_context_len: int | None = None
+    paged_kv_on_host: bool | None = None
     pinned: bool | None = None
     recipe_vision: bool | None = None
 
@@ -2854,6 +2856,7 @@ class PagedCacheSpec:
     cache_layers: PagedCacheLayers | None = None
     cache_type: PagedCacheType | None = None
     context_len: int | None = None
+    kv_on_host: bool | None = None
     memory_fraction: float | None = None
     memory_mb: int | None = None
 

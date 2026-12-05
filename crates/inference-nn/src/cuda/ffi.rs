@@ -213,6 +213,56 @@ inference_tensor::kernel_library! {
             hidden: i32,
             stream: i64,
         ) -> i32;
+        pub fn qsa_cache_plan(
+            table: *const u32,
+            cells: *const u32,
+            kept: *const u32,
+            owner: *mut u32,
+            stamp: *mut u32,
+            clock: *mut u32,
+            slot_of: *mut i32,
+            block_of: *mut u32,
+            set_count: *mut u32,
+            set_items: *mut u32,
+            rows: i32,
+            width: i32,
+            table_width: i32,
+            block_size: i32,
+            sets: i32,
+            stream: i64,
+        ) -> i32;
+        pub fn qsa_gather_cells_cached(
+            cache: *const c_void,
+            table: *const u32,
+            cells: *const u32,
+            out: *mut c_void,
+            slot_of: *const i32,
+            cached: *mut c_void,
+            rows: i32,
+            width: i32,
+            table_width: i32,
+            blocks_per_row: i32,
+            heads: i32,
+            block_size: i32,
+            row_bytes: i32,
+            stream: i64,
+        ) -> i32;
+        pub fn qsa_cache_invalidate(
+            slot_mapping: *const i64,
+            n: i32,
+            owner: *mut u32,
+            sets: i32,
+            stream: i64,
+        ) -> i32;
+        pub fn qsa_cache_clear(owner: *mut u32, slots: i32, stream: i64) -> i32;
+        pub fn stage_pages(
+            cache: *const c_void,
+            pages: *const u32,
+            out: *mut c_void,
+            n_pages: i32,
+            page_bytes: i32,
+            stream: i64,
+        ) -> i32;
         pub fn qsa_index_queries(
             q: *const c_void,
             dtype: i32,
@@ -231,6 +281,7 @@ inference_tensor::kernel_library! {
             q: *const c_void,
             q_dtype: i32,
             keys: *const c_void,
+            keys_hi: *const c_void,
             key_dtype: i32,
             cells: *const u32,
             scores: *mut f32,
@@ -238,6 +289,7 @@ inference_tensor::kernel_library! {
             rows_per_seq: i32,
             heads: i32,
             d: i32,
+            split: i32,
             pools: i32,
             scale: f32,
             stream: i64,

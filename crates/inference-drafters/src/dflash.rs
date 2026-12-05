@@ -464,6 +464,8 @@ impl DFlashConfig {
                 head_dim: self.head_dim(),
                 attended: true,
                 quantized: true,
+                gathers_kept_cells: false,
+                pooled_ratio: 0,
             }
         })
     }

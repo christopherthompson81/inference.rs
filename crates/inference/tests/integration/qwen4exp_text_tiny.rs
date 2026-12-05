@@ -1,6 +1,9 @@
 //! A tiny random-weight Qwen3.8-Flash-Next (qwen4exp) checkpoint: hyper-connections, a sigmoid GDN gate and PLE.
 
-use inference::{Model, ModelDType, PromptInput, PromptLogitsRequest, TextModelBuilder};
+use inference::{
+    LogitsOutput, LogitsReference, Model, ModelDType, PromptInput, PromptLogitsRequest,
+    TextModelBuilder,
+};
 use inference_models_qwen::qwen3_5::{Qwen3_5TextModel, TextConfig};
 use inference_nn::paged_attention::AttentionImplementation;
 
@@ -55,6 +58,10 @@ const DFLASH_WINDOW: usize = 32;
 const DENSE_BUDGET: usize = 1024;
 // two blocks of 4: QSA selects from the 12th token on
 const SPARSE_BUDGET: usize = 8;
+// a reference coded from the model's own logits diverges from them by the code's rounding alone
+const REFERENCE_ROUNDING_KLD: f32 = 1e-4;
+// the scorer's log-probabilities against the returned logits' (both f32 from the same head output)
+const SCORER_LOGPROB_TOLERANCE: f32 = 1e-4;
 // past several of QSA's 4-token blocks, so decode pools and selects at the sparse budget
 const GRAPH_MAX_LEN: usize = 24;
 // rows at different positions, one a single token (a one-token prompt is a decode-shaped step that is not one)
@@ -249,6 +256,7 @@ async fn flash_next_decode_matches_prefill_scoring() -> anyhow::Result<()> {
     let scored = model
         .prompt_logits(PromptLogitsRequest {
             reference: None,
+            record_from: None,
             model: None,
             prompt: PromptInput::Tokens(tokens),
             output: Default::default(),
@@ -466,6 +474,7 @@ async fn score(model: &Model, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
     let scored = model
         .prompt_logits(PromptLogitsRequest {
             reference: None,
+            record_from: None,
             model: None,
             prompt: PromptInput::Tokens(tokens.to_vec()),
             output: Default::default(),
@@ -871,6 +880,7 @@ async fn flash_next_streams_its_layers_as_the_resident_model_scores() -> anyhow:
                 inference::LogitsOutput::Logits
             },
             reference,
+            record_from: None,
             model: None,
             prompt: PromptInput::Tokens(tokens.to_vec()),
             audio: Vec::new(),
@@ -955,6 +965,114 @@ async fn flash_next_streams_its_layers_as_the_resident_model_scores() -> anyhow:
     Ok(())
 }
 
+// A prompt scored against a reference on the paged path hands its logits to the scorer a slice at a time where the
+// head computes them; that scores as the logits it would have returned: a reference made from those logits diverges
+// by its encoding's rounding only, with the same top tokens and log-probabilities.
+async fn flash_next_scores_a_reference_where_the_head_computes_it() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let checkpoint = tiny_flash_next(SPARSE_BUDGET)?;
+    let model = paged_prefix_model(&checkpoint).await?;
+    let prompt = long_prompt();
+    let request = |output, reference| PromptLogitsRequest {
+        reference,
+        record_from: None,
+        model: None,
+        prompt: PromptInput::Tokens(prompt.clone()),
+        output,
+        audio: Vec::new(),
+    };
+    let full = model
+        .prompt_logits(request(LogitsOutput::Logits, None))
+        .await?;
+    let (vocab, logits) = (full.vocab_size, full.logits.clone().expect("full logits"));
+    let first = prompt.len() / 2;
+    let mut reference = LogitsReference {
+        first_row: first,
+        width: 0,
+        ..Default::default()
+    };
+    for row in first..prompt.len() - 1 {
+        let record = inference::base_record(&logits[row * vocab..][..vocab], vocab);
+        reference
+            .scales
+            .push(f32::from_le_bytes(record[..4].try_into()?));
+        reference
+            .floors
+            .push(f32::from_le_bytes(record[4..8].try_into()?));
+        reference.width = (record.len() - 8) / 2;
+        reference.codes.extend_from_slice(&record[8..]);
+    }
+    let scored = model
+        .prompt_logits(request(LogitsOutput::Logprobs, Some(reference)))
+        .await?;
+    let divergence = scored
+        .divergence
+        .expect("a divergence against the reference");
+    anyhow::ensure!(
+        divergence.kld.len() == prompt.len() - 1 - first,
+        "rows {}",
+        divergence.kld.len()
+    );
+    anyhow::ensure!(
+        divergence
+            .kld
+            .iter()
+            .all(|kld| kld.abs() < REFERENCE_ROUNDING_KLD),
+        "the reference's own logits diverge: {:?}",
+        divergence.kld
+    );
+    anyhow::ensure!(
+        divergence.same_top.iter().all(|same| *same),
+        "top tokens differ"
+    );
+    for (row, (got, want)) in scored
+        .token_logprobs
+        .iter()
+        .zip(&full.token_logprobs)
+        .enumerate()
+    {
+        anyhow::ensure!(
+            got.zip(*want)
+                .is_none_or(|(g, w)| (g - w).abs() < SCORER_LOGPROB_TOLERANCE),
+            "row {row}: {got:?} vs {want:?}"
+        );
+    }
+    Ok(())
+}
+
+// Attention K/V in pinned host memory decodes exactly as in VRAM: the same kernels, reading over the bus; QSA's
+// sparse budget makes decode gather its kept cells from the host cache.
+async fn flash_next_kv_on_host_decodes_as_in_vram() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let checkpoint = tiny_flash_next(SPARSE_BUDGET)?;
+    let prompt = long_prompt();
+    let load = |on_host: bool| {
+        let path = checkpoint.path().to_string_lossy().to_string();
+        async move {
+            TextModelBuilder::new(path)
+                .with_dtype(ModelDType::BF16)
+                .with_paged_attn(
+                    inference::PagedAttentionMetaBuilder::default()
+                        .with_kv_on_host(on_host)
+                        .build()?,
+                )
+                .build()
+                .await
+        }
+    };
+    let (in_vram, _) = complete(&load(false).await?, &prompt, GENERATED).await?;
+    let (on_host, _) = complete(&load(true).await?, &prompt, GENERATED).await?;
+    anyhow::ensure!(
+        on_host == in_vram,
+        "host K/V decoded {on_host:?}, VRAM K/V {in_vram:?}"
+    );
+    Ok(())
+}
+
 fn log_softmax(logits: &[f32]) -> Vec<f32> {
     let max = logits.iter().copied().fold(f32::MIN, f32::max);
     let log_sum = logits.iter().map(|l| (l - max).exp()).sum::<f32>().ln();
@@ -972,5 +1090,7 @@ concurrent_cases!(
         flash_next_sparse_prefix_hit_restores_the_indexer_keys: 362,
         flash_next_isq_load_and_a_reload_of_its_uqff_decode_alike: 0,
         flash_next_streams_its_layers_as_the_resident_model_scores: 100,
+        flash_next_scores_a_reference_where_the_head_computes_it: 360,
+        flash_next_kv_on_host_decodes_as_in_vram: 360,
     ]
 );

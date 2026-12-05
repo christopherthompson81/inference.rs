@@ -643,10 +643,17 @@ impl PagedAttentionScheduler {
                 BatchKind::Prompt,
                 require_uniform_length,
             );
-            let chunk_size = if self.scheduler_visible_prompt_chunks {
-                None
-            } else {
+            // scheduler-visible chunks leave this path whole, but a scoring prompt never takes them: it runs in the
+            // prefill chunks the activations were sized for, or a long one is one forward that does not fit
+            let scoring = scheduled
+                .iter()
+                .any(|seq| get_mut_arcmutex!(seq).return_raw_logits);
+            let chunk_size = if !self.scheduler_visible_prompt_chunks {
                 self.prompt_chunk_size(scheduled.len(), false)
+            } else if scoring {
+                Some((self.config.max_prefill_chunk_tokens / scheduled.len()).max(1))
+            } else {
+                None
             };
             self.advance_prompt_cursor(&rotation_candidates, &scheduled);
             return PromptBatch {

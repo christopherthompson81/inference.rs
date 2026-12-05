@@ -523,7 +523,7 @@ impl QsaDecodePlan {
                 j * ratio + ratio - 1
             } else {
                 ratio - 1
-            });
+            }) / ratio;
         }
     }
 }
@@ -611,7 +611,7 @@ impl CustomOp2 for QsaDecodePlan {
 /// One decode step's QSA plan from each row's block `table` row and context length (its tokens, this one included),
 /// built on the device so a captured step replays it: per row, `ratio` cells of the block holding its position
 /// (pooled every step; until the block completes the pool lands in its future last cell, which that token's own
-/// write replaces), the position, the kept count of [`qsa_gather_cells`], then `pools` pool cells, past the row's
+/// write replaces), the position, the kept count of [`qsa_gather_cells`], then `pools` pool rows (a pool's last cell over `ratio`), past the row's
 /// complete blocks any valid cell.
 pub fn qsa_decode_plan(
     table: &Tensor,
@@ -639,6 +639,8 @@ pub fn qsa_decode_plan(
 struct QsaScores {
     rows_per_seq: usize,
     scale: f32,
+    // each key's second part, the same rows: a pooled cache keeps a key's halves in its K and V
+    keys_hi: Option<Tensor>,
 }
 
 #[cfg(feature = "cuda")]
@@ -683,10 +685,22 @@ impl CustomOp3 for QsaScores {
         use inference_tensor::cuda_backend::cudarc::driver::{DevicePtr, DevicePtrMut};
 
         let (rows, heads, d) = q_l.shape().dims3()?;
-        let (_, key_d) = keys_l.shape().dims2()?;
+        let (key_rows, split) = keys_l.shape().dims2()?;
         let (_, pools) = cells_l.shape().dims2()?;
-        if key_d != d || !q_l.is_contiguous() || !keys_l.is_contiguous() || !cells_l.is_contiguous()
-        {
+        let hi = self
+            .keys_hi
+            .as_ref()
+            .map(|hi| -> Result<_> {
+                if hi.dims2()? != (key_rows, d - split) || hi.dtype() != keys.dtype() {
+                    inference_tensor::bail!(
+                        "qsa_scores' second key parts must match the first's rows"
+                    );
+                }
+                Ok(hi.storage_and_layout())
+            })
+            .transpose()?;
+        let full = if hi.is_some() { split < d } else { split == d };
+        if !full || !q_l.is_contiguous() || !keys_l.is_contiguous() || !cells_l.is_contiguous() {
             inference_tensor::bail!(
                 "qsa_scores takes contiguous (rows, heads, d) queries, (cells, d) keys and (seqs, pools) cells"
             );
@@ -700,27 +714,40 @@ impl CustomOp3 for QsaScores {
         let mut scores = unsafe { device.alloc::<f32>(rows * pools)? };
         let (scores_ptr, scores_guard) = scores.device_ptr_mut(&stream);
         let int = |value: usize| i32::try_from(value).map_err(inference_tensor::Error::wrap);
-        let status = with_raw_ptr(q, q_l, &stream, |q_ptr| {
-            with_raw_ptr(keys, keys_l, &stream, |keys_ptr| {
-                Ok(unsafe {
-                    super::ffi::qsa_scores(
-                        q_ptr as *const core::ffi::c_void,
-                        qsa_dtype_code(q.dtype())?,
-                        keys_ptr as *const core::ffi::c_void,
-                        qsa_dtype_code(keys.dtype())?,
-                        cells_ptr as *const u32,
-                        scores_ptr as *mut f32,
-                        int(rows)?,
-                        int(self.rows_per_seq)?,
-                        int(heads)?,
-                        int(d)?,
-                        int(pools)?,
-                        self.scale,
-                        stream.cu_stream() as i64,
-                    )
+        let call = |keys_hi: u64| {
+            with_raw_ptr(q, q_l, &stream, |q_ptr| {
+                with_raw_ptr(keys, keys_l, &stream, |keys_ptr| {
+                    Ok(unsafe {
+                        super::ffi::qsa_scores(
+                            q_ptr as *const core::ffi::c_void,
+                            qsa_dtype_code(q.dtype())?,
+                            keys_ptr as *const core::ffi::c_void,
+                            keys_hi as *const core::ffi::c_void,
+                            qsa_dtype_code(keys.dtype())?,
+                            cells_ptr as *const u32,
+                            scores_ptr as *mut f32,
+                            int(rows)?,
+                            int(self.rows_per_seq)?,
+                            int(heads)?,
+                            int(d)?,
+                            int(split)?,
+                            int(pools)?,
+                            self.scale,
+                            stream.cu_stream() as i64,
+                        )
+                    })
                 })
             })
-        })?;
+        };
+        let status = match &hi {
+            Some((storage, layout)) => {
+                let inference_tensor::Storage::Cuda(storage) = &**storage else {
+                    inference_tensor::bail!("qsa_scores' second key parts must be on the device");
+                };
+                with_raw_ptr(storage, layout, &stream, call)?
+            }
+            None => call(0)?,
+        };
         drop(scores_guard);
         drop(cells_guard);
         if status != 0 {
@@ -899,6 +926,7 @@ pub fn qsa_index_queries(
 pub fn qsa_scores(
     q: &Tensor,
     keys: &Tensor,
+    keys_hi: Option<&Tensor>,
     cells: &Tensor,
     rows_per_seq: usize,
     scale: f32,
@@ -914,11 +942,16 @@ pub fn qsa_scores(
             &QsaScores {
                 rows_per_seq,
                 scale,
+                keys_hi: keys_hi.map(Tensor::contiguous).transpose()?,
             },
         );
     }
     let (rows, heads, d) = q.dims3()?;
     let (seqs, pools) = cells.dims2()?;
+    let keys = match keys_hi {
+        Some(hi) => Tensor::cat(&[keys, hi], 1)?,
+        None => keys.clone(),
+    };
     let pooled = keys
         .index_select(&cells.flatten_all()?, 0)?
         .reshape((seqs, pools, d))?
@@ -988,10 +1021,11 @@ mod tests {
         let table = Tensor::new(&[[5u32, 2], [7, 0]], &Device::Cpu)?;
         let lens = Tensor::new(&[14u32, 4], &Device::Cpu)?;
         let plan = qsa_decode_plan(&table, &lens, 8, RATIO, K, 4)?.to_vec2::<u32>()?;
-        // block 3 is cells 12..16 of page 2; three blocks complete, under the budget of 3 so all 14 kept
-        assert_eq!(plan[0], vec![20, 21, 22, 23, 13, 14, 43, 47, 19, 43]);
+        // block 3 is cells 12..16 of page 2; three blocks complete, under the budget of 3 so all 14 kept; pools are
+        // pooled rows, cells over the ratio
+        assert_eq!(plan[0], vec![20, 21, 22, 23, 13, 14, 10, 11, 4, 10]);
         // a full first block: k blocks keep everything
-        assert_eq!(plan[1], vec![56, 57, 58, 59, 3, 4, 59, 59, 59, 59]);
+        assert_eq!(plan[1], vec![56, 57, 58, 59, 3, 4, 14, 14, 14, 14]);
         let lens = Tensor::new(&[16u32, 4], &Device::Cpu)?;
         let plan = qsa_decode_plan(&table, &lens, 8, RATIO, K, 4)?.to_vec2::<u32>()?;
         // four complete blocks are past the budget: k blocks plus an empty tail
@@ -1082,24 +1116,27 @@ mod tests {
             .collect::<Vec<_>>();
         let cells = Tensor::from_vec(cells, (seqs, pools), &Device::Cpu)?;
         let scale = 1. / (d as f32).sqrt();
-        let expected = qsa_scores(&q, &keys, &cells, rows_per_seq, scale)?
+        let expected = qsa_scores(&q, &keys, None, &cells, rows_per_seq, scale)?
             .flatten_all()?
             .to_vec1::<f32>()?;
-        let actual = qsa_scores(
-            &q.to_device(&device)?,
-            &keys.to_device(&device)?,
-            &cells.to_device(&device)?,
-            rows_per_seq,
-            scale,
-        )?
-        .flatten_all()?
-        .to_vec1::<f32>()?;
-        assert_eq!(actual.len(), expected.len());
-        for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
-            assert!(
-                (a - e).abs() <= 1e-4 * (1. + e.abs()),
-                "score {i}: {a} vs {e}"
-            );
+        let (q, keys, cells) = (
+            q.to_device(&device)?,
+            keys.to_device(&device)?,
+            cells.to_device(&device)?,
+        );
+        // whole keys, then each key's halves in two tensors as a pooled cache keeps them
+        let halves = (keys.narrow(1, 0, d / 2)?, keys.narrow(1, d / 2, d / 2)?);
+        for (keys, keys_hi) in [(&keys, None), (&halves.0, Some(&halves.1))] {
+            let actual = qsa_scores(&q, keys, keys_hi, &cells, rows_per_seq, scale)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(actual.len(), expected.len());
+            for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    (a - e).abs() <= 1e-4 * (1. + e.abs()),
+                    "score {i}: {a} vs {e}"
+                );
+            }
         }
         Ok(())
     }

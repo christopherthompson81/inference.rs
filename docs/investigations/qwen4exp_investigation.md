@@ -2903,3 +2903,275 @@ under the old rule. The case: 0 of 8 alone (was 6 of 6), both modules clean 6 of
 one, so around 2 it alternates 1 and 3, which average back to 2. Fix: speculative stats gain `drafts_per_width`
 (verified sequences by draft tokens proposed, index count - 1; a batch's sequences share a width), in core, the API,
 the C ABI's description and the generated docs/types; the test asserts more than one width ran. 8 of 8 clean.
+
+## Run 94 - 2026-12-05 21:50
+
+Question: R3's KL against the Q8_0-expert base fell from 0.0552 at 512 to 0.049 at 8K; where does the fall level off?
+And the scoring had to work at any length first.
+
+Scoring fixes (branch `perf/long-prompt-scoring`), each found by running the job, not guessed:
+- 8K chunk 66 s: phases timed: forward 7.8 s (the whole prompt's lm_head fell back to 64-row pieces copied to the host
+  as f32), scoring 57 s (tensor ops over 8 GB of host logits, mostly one thread). A fused host pass a row (rows in
+  parallel): 57 -> 4 s. Then the reference travels with the request into the engine (`RowScorer` on the paged
+  metadata) and `lm_head_scoring` hands 64-row slices to it on the device: 3 s a chunk. Opt-in per model (Gemma,
+  Falcon-H1 and others softcap or scale after the head); Qwen3.5/Flash-Next/Qwen4 opt in.
+- 16K out of memory in the MoE: scoring prompts ran as one forward (excluded from scheduler-visible chunks, and the
+  engine-level chunk was `None` whenever the scheduler chunks, and `step.rs` refused chunks for raw logits). They now
+  run in the planned prefill chunks (512 here); a layer capture stays whole. 16K: 8 s a chunk.
+- 32K base write reached 116 GB of host memory (full f32 logits plus copies): records are now encoded a slice at a time
+  (`record_from`/`records`, Rust-only fields), 20 s a 32K chunk. Peak RSS 66 GB = a scoring run's (the mapped model).
+
+Chunked against whole prefill (R3 against itself, references written each way): KL 0.032 at 2K (QSA dense there),
+0.019 at 8K; by offset in the 512 chunk over 16 chunks of 2K: offsets 0-7 0.0255, 8-31 0.0205, 32-127 0.0197,
+128-511 0.0193. No boundary bug; the model's sensitivity to a different numeric path (Run 87's floor, now in every
+activation). A candidate and its reference must take the same path: the 1K-16K references were rewritten chunked.
+
+KL of R3 by context (Q8_0-expert base, chunked, same WikiText, each point scores positions ctx/2..ctx):
+```
+ctx      positions       chunks   KL mean   KL median
+512      256-511         40       0.0552    -
+1K       512-1023        40       0.0418    0.0150
+2K       1024-2047       32       0.0410    0.0152
+4K       2048-4095       16       0.0554    0.0196
+8K       4096-8191       8        0.0497    0.0199
+16K      8192-16383      4        0.0505    0.0198
+32K      16384-32767     2        0.0464    0.0196
+```
+The fall does not continue: it is lowest at 1-2K, steps up ~30% (median 0.015 -> 0.020) at the first positions past
+QSA's 2,048 budget, and stays flat from 4K to 32K. The means move with which text each chunk set covers; the medians
+show the step. So selection costs R3 about a quarter of its KL past the budget: the place for the boundary-margin idea.
+
+## Run 95 - 2026-12-05 22:30
+
+Question: Run 94's step (R3's KL median 0.015 -> 0.020 past QSA's budget): would keeping blocks near the cutoff (a
+margin) win back the ones quantization flips? First test, no kernel work: R3 alone keeps more blocks than the
+reference (`INFERENCE_QSA_BUDGET`, local branch `exp/qsa-budget`), 8K, chunked, Q8_0-expert base at the model's 2,048.
+```
+R3 budget         2048     2304     2560     3072     4096
+KL mean           0.0497   0.0499   0.0499   0.0500   0.0508
+KL median         0.0199   0.0198   0.0198   0.0197   0.0199
+```
+Flat. Then dense on each side (budget 8192 at 8K; a dense base written the same way):
+```
+                                            KL mean   KL median
+R3 sparse vs base sparse (as served)        0.0497    0.0199
+R3 dense  vs base dense                     0.0348    0.0134
+R3 dense  vs base sparse                    0.0511    0.0203
+base sparse vs base dense (QSA's own)       0.0353    0.0140
+```
+Selection raises R3's divergence ~43% (0.035 -> 0.050): R3 picks other blocks than the reference. Extra blocks move R3
+toward dense attention, itself 0.035 from the sparse reference, so what a recovered block gains an added one costs;
+a margin adds the same near-cutoff blocks. The indexer is not quantized (`indexer.(q|k)_proj` BF16 in R3): the drift
+is upstream, every earlier layer's error in the hidden states the indexer scores. Implication: no selection rule
+fixes it; better weights pay more past the budget than at short context (each unit of upstream error counts ~1.4x),
+so recipe experiments should be scored at 8K as well as 512.
+
+## Run 96 - 2026-12-05 23:20
+
+Question: does R3 with `ffn_down_exps` at Q5_K (Run 82's best gain per byte) beat Strata Balanced, and what does it
+cost? R4 = R3's rules with that one change (`R4-args.txt`; GPTQ from hessians-4x with the fused GDN ones aside, n-gram
+table Q8_0, as R3): built in 295 s, 43.24 GB (R3 41.65; +1.59 GB, all on the GPU).
+```
+                                   R3        R4        change
+wiki 512 (Q8_0-expert base)        0.05519   0.04765   -13.7%
+rust 512 (held out)                0.02300   0.01943   -15.5%
+wiki 8K (chunked base)             0.04966   0.04625   -6.9%   (median 0.0199 -> 0.0184)
+vs BF16, top-256 rule (Run 88)     0.05383   0.04543   Strata Balanced 0.05228; full-vocab 0.0559 -> 0.0473
+top-1 vs BF16                      91.04%    91.43%    Strata 91.16%
+GPU bytes                          19.87 GB  21.46 GB  Strata 22.64 GB
+```
+R4 beats Balanced by 13% at 1.2 GB less GPU. Run 95 predicted a larger gain past the budget; it is half the 512 gain
+instead, so the amplification argument does not carry over to a weight change as stated.
+
+Cost (`speed_bench.py`, default sizing, 256 greedy tokens, second of two runs):
+```
+                        R3              R4
+plain   1.5K / 8K       140 / 136       127 / 117 tok/s
+DFlash 2 x3             197 / 247       168 / 194 tok/s
+context plain / DFlash  149K / 114K     87K / 60K tokens
+```
+-9 to -22% decode for +8% weight bytes: the Q5_K expert path decodes slower than IQ4_KS's, beyond its bytes. Next
+candidates: Q5_K on the layers where down_exps matters most only, or a faster 5-bit expert kernel.
+
+## Run 97 - 2026-12-05 23:59
+
+Question: why is R4 9-22% slower (Run 96), and what do R3/R4 get with q8 KV?
+
+nsys at a fixed 16K cache, 1.5K prompt: R3 125.7, R4 125.5 tok/s; the Q5_K expert kernel (`mmvq_gguf_q5_k_moe_cuda`)
+717 us a token against IQ4_KS's 696 (+3%, under its byte ratio); nothing else moves. Default-sized runs alternated
+(R4, R3, R4): 113.9 / 117.5, 128.0 / 112.3, 124.7 / 108.4 tok/s at 1.5K / 8K, R3's 8K alone 112-136 across runs.
+Equal cache (`--pa-context-len 61440`), alternated three times each:
+```
+        1.5K                    8K
+R3      143.4  143.4  143.4     128.8  127.1  125.9
+R4      143.4  143.4  143.4     128.2  125.5  125.7
+```
+R4 decodes as fast as R3: Run 96's speed cost was default-sized run noise (~+-10%, unexplained; fixed caches hold
++-1%). R4's only cost is the KV room the 1.6 GB takes. No 5-bit kernel work needed.
+
+q8 KV, default sizing (one run each, the noisy kind):
+```
+                  context plain / DFlash 2 x3     decode plain 1.5K/8K    DFlash 1.5K/8K
+R3                239K / 182K                     126 / 112               188 / 202
+R4                138K / 96K                      120 / 115               168 / 200
+```
+
+## Run 98 - 2026-12-06 02:30
+
+Question: more context for R4. Load accounting (R4, DFlash 2, q8 KV, default sizing): 23,457 MiB after load, 23,909 at
+an 8K prefill's peak, under the 24,064 ceiling: the planner is tight. Per token, q8 attention K/V 10.9 KB (10 layers,
+2 KV heads, 256) plus QSA's indexer cache 5 KB (bf16, a raw key and a cos | sin row a cell, of which selection reads one
+pooled key a 4-cell block). The token embedding already lives on the host (`--no-embeddings-on-host`: 96K -> 73K).
+Dropping the indexer's K rows turned out to need the cos | sin the rows hold (M-RoPE positions, decode's every-step
+pooling, re-pooling after a rejected draft), so the attention K/V went to the host instead.
+
+`--pa-kv-on-host` (branch `feat/kv-on-host`): the model's own layers' K/V in pinned host memory mapped into the GPU
+(`Tensor::empty_mapped_host`), the auxiliary layers (the indexer keys) in VRAM; the planner sizes the device by the
+auxiliary layers' bytes and caps the host at half its free memory and the model's window. Same kernels, reading over the
+bus: R4 scores the 8K base identically (KL 0.04588 either way); a tiny-model test pins greedy decode equal.
+```
+R4, q8 KV, default sizing       VRAM K/V        host K/V
+context plain / DFlash 2        138K / 96K      433K / 301K   (the indexer cache in VRAM now bounds it)
+decode at 32K, streamed         ~8.1 ms         10.35 ms a token
+8K scoring chunk (prefill)      4.1 s           9.2 s
+```
+The cost is `qsa_gather_cells` (70 -> 1,927 us a token): 22 MB a token over the bus at ~11.5 GB/s, GPU-initiated
+reads of pinned memory running at about half the copy engines' rate; the kernel already reads 16-byte words. The
+default-sized bench's 57.7 tok/s at 32K counted a prefix hit's one-off work (0.87 s to the first token).
+
+Selection between consecutive decode steps (32K prompt, 200 tokens, 10 layers, kept blocks dumped): 157-194 of 513
+blocks are new a step, but an LRU of blocks a layer misses little:
+```
+cache blocks a layer     1024     2048     4096     8192
+VRAM in all              42 MB    85 MB    170 MB   340 MB
+misses a step (of 513)   107.7    49.1     11.0     10.8
+```
+(8,242 blocks in that context.) A per-layer device cache of ~4,096 blocks would cut the bus traffic ~50x at 32K; the
+miss rate at 300K+ is still to measure. Next: that cache in `qsa_gather_cells` (hits from the cache, misses from the
+host into it), then the full indexer compaction.
+
+## Run 99 - 2026-12-06 05:00
+
+Change: `cuda::qsa_cache`, a per-layer VRAM cache of QSA's kept blocks for a host K/V: 4,096 slots of 4 cells (16-way
+sets, LRU by a device step clock), planned on the device (`qsa_cache_plan`: advance, look up each group of four
+aligned kept cells, a thread a set assigns misses), gathered through it (`qsa_gather_cells_cached`: hits from VRAM,
+misses from the host into the slot, the tail and padding from the host), invalidated by every K/V write and cleared by a
+prefix import. Registered by the cache engine for host layers of models whose aux layers gather kept cells
+(`gathers_kept_cells`, QSA); the planner takes its VRAM out of a memory-set budget. The tiny host-vs-VRAM test fails
+when hits read the wrong slot, so it covers them.
+```
+R4, q8 KV, streamed decode     VRAM K/V      host K/V      host K/V + block cache
+8K                             8.15 ms       -             8.40 ms  (+3%)
+32K                            8.37 ms       10.35 ms      8.72 ms  (+4%)
+64K                            8.72 ms       -             9.07 ms  (+4%)
+context (default sizing)       138K          433K          398K  (265K beside DFlash 2)
+```
+Prefill is the open cost: with DFlash 2 a 64K prompt prefilled at ~205 tok/s (5+ minutes), chunked prefill reading
+the whole prefix in place over the bus each 512-token chunk, at a fraction of the bus's rate.
+
+## Run 100 - 2026-12-06 08:00
+
+Question: where does prefill time go over a host K/V, and can it come near the VRAM rate?
+
+nsys of a 16K prefill (perplexity example, `--pa-kv-on-host` added to it): VRAM 7.0 s of kernels, host 26.9 s, of which
+`flash_attn_ext_f16` 19.6 s (0.5 s in VRAM) and `reshape_and_cache_quant_kernel` 0.9 s. Attention re-reads every K/V
+tile from the host over the bus, in small scattered reads.
+
+Changes:
+- `qsa_cache::staged` / `stage_pages`: a host layer's pages a prefill attention reads (the block table's used prefix)
+  copied once into VRAM in whole pages, then attention reads the copy. Used by the fattn paged prefill and by QSA's
+  masked attention, staged once per chunk for all its 128-row slices (the first version staged per slice: 3,828
+  stagings, 2.6 s at 32K).
+- `reshape_and_cache_quant_kernel` stores whole words where the address is aligned (a row stride
+  `data_bytes + head_size/16` is not word-aligned for small heads; the first version faulted on the tiny tests).
+```
+R4, q8 KV                         VRAM K/V     host, before    host, staged
+16K chunk (perplexity scoring)    8.4 s        -               10.8 s     (identical KLD 0.04796)
+32K prefill + DFlash 2            3085 tok/s   2223 tok/s      3096 tok/s
+64K first token + DFlash 2        35.2 s       77.9 s          51.5 s
+64K decode + DFlash 2 (streamed)  7.53 ms      9.50 ms         9.48 ms
+```
+The 64K prefill's remaining gap is the staging copy itself (each chunk restages the whole prefix, quadratic in
+prompt length) at about 11 GB/s; a write-behind (keep a prompt's own K/V in VRAM while it prefills) would remove it
+where the prompt fits. Drafted decode at 64K is 26% slower over the host (plain +4%): verify rows widen each step's
+kept set past the block cache's hits; not looked into yet.
+
+## Run 101 - 2026-12-06 11:00
+
+Question 1: is drafted decode over a host K/V really ~20-26% slower at 64K (Run 100)?
+- nsys, 64K, DFlash 2, last 2 s of a 600-token decode: 16.9 ms a step on host K/V vs 16.0 in VRAM (+5%); the extra is
+  `qsa_scores` +0.38 ms and the cached gather +0.29 ms; expert and verify kernels identical. (The VRAM side OOMed under
+  nsys at --pa-context-len 70000; ran at 67000 with --max-seqs 1.)
+- Streamed 800 tokens: both runs swing 4.1-9.5 ms/token with the text; host accepted len 2.37 vs 1.71 and came out
+  faster. Non-streamed under nsys: host 134.5 tok/s, VRAM 123.9. The Run 100 gap was acceptance noise on short windows.
+
+Question 2: where does the rest of the 64K prefill gap go?
+- Host prefill chunks were 1024 tokens, VRAM's 2048 (`reshape_and_cache_quant` grid 1024 vs 2048): the CUDA prompt
+  memory preflight halves a chunk to what free VRAM allows, and the VRAM run (fixed 70K context) had more free VRAM
+  than host K/V at default sizing (VRAM full of the indexer cache for 398K). Not a host K/V cost as such.
+- Fair baseline: VRAM K/V at default sizing prefills 64K in 34.4 s; host K/V default 42.4 s (51.5 s in Run 100, noise).
+- Host K/V with --pa-context-len 200000 took 85 s and decoded at 44 tok/s: `moe_doorbell_wait_kernel` in the profile,
+  i.e. MoE experts offloaded. `ExpertCachePlan::kv_bytes` counted the whole 200K K/V as VRAM. Fixed: a host K/V counts
+  only the QSA block cache's tokens. After: 40.0 s first token, 7.7-8.6 ms/token decode, 200K context.
+- No staging fallback (new one-time warning when staging finds no VRAM) in any of these.
+
+Write-behind (keep the prompt's K/V in VRAM through prefill) is not worth building: at the contexts host K/V exists
+for, VRAM is full of the indexer cache, and every layer's prompt K/V (256K x 10 layers x 1,088 B = 2.8 GB) would not
+fit beside it. The remaining ~20% prefill gap (staging copies, smaller chunks) shrinks with the indexer's footprint,
+so indexer compaction is next.
+
+## Run 102 - 2026-12-06 14:00
+
+Change: QSA indexer compaction. Scoring reads only one pooled key per 4-token block; the per-token raw keys (K) and
+cos|sin (V) are read only when their block pools. Now:
+- the raw rows stay a per-token auxiliary layer, but in mapped pinned host memory on CUDA
+  (`ModelConfigLike::layer_kv_on_host`); pooling reads them a few rows a step;
+- a second group of auxiliary layers (`AuxiliaryPagedLayers::pooled_ratio`) keeps each pooled key across its block's 4
+  cells, dims 0-63 in K and 64-127 in V (16 wide each): 64 B a token over the 10 layers, was 512 in VRAM;
+- `qsa_scores` takes the key halves from two tensors (`keys_hi`), pool cells became pooled rows (cell / ratio), host
+  plan and device decode plan alike;
+- `kv_bytes_per_token` leaves host layers out, so every planner (expert cache, device map, default sizing) counts VRAM
+  only; the quantized-cache head-dim check skips bf16 auxiliary layers.
+
+```
+R4 q8 KV, default sizing       before            after
+VRAM K/V plain / DFlash 2      138K / 96K        192K / 134K
+host K/V plain / DFlash 2      398K / 265K       1,048,576 / 1,048,576 (window; raw rows 16 GB pinned)
+16K KLD vs q8-experts base     0.04796           0.04796 (every chunk identical, 8.5 s a chunk)
+32K streamed decode, VRAM/host 8.37 / 8.72 ms    8.49 / 8.72 ms
+262K prompt, host + DFlash 2   (did not fit)     440 s first token, 7.81 ms/token, accept len 2.42
+```
+User observation during the 262K run: GPU utilization drops to 0 for stretches between bursts (seen shorter runs too).
+Run 101's 64K profile agrees: host prefill 18.8 s idle of 51 s, VRAM 9.5 s of 37 s. Next run looks at what the host
+does in those gaps.
+
+## Run 103 - 2026-12-06 17:00
+
+Question: why does GPU utilization drop to 0 for seconds during long prefills (user, nvtop; worst at 262K)?
+
+64K host prefill under nsys: busy 23.9 of 25.1 s; only a 0.9 s gap before the first chunk. Not visible at 64K.
+262K (4x the 64K prompt), host K/V + DFlash 2, findings in order:
+1. Staging fallback (`no VRAM to stage` warning, rows=1 width=8064): QSA's masked prefill staged and masked over the
+   whole block table, which for a prompt already lists every later chunk's pages; late in the prompt it no longer fit
+   and attention read the host in place (30-40 s no-progress stretches). Fix: `PagedAttention::selected_table` cuts
+   the table to the longest row's tokens and the mask width (`n_kv`) follows it. 16K scores unchanged (0.04796), host
+   16K chunk 10.8 -> 8.7 s (VRAM 8.4). A first version cut only the staging and failed `fattn mask [1,128,4096] does
+   not fit (1,128,3072)`.
+2. Engine thread blocked in `cuMemcpyDtoHAsync` (11.5 s of a 40 s late window): the prefix store's write-through
+   copies new blocks to pageable host memory, 336 MB at 0.04 GB/s (same copy in isolation: 2.4 GB/s). Kernel
+   compaction: 69 stalls / 5 s inside no-progress stretches vs 21 during progress; the only `hg` (MADV_HUGEPAGE)
+   region in the server is mimalloc's 1 GB arena; THP defrag=madvise, so its faults compact. Runs got slower in a row
+   (307, 523, 620 s) as host memory fragmented.
+3. An OOM late in one 262K run: staging allocated fresh K/V buffers per layer per chunk, each chunk's larger; the
+   stream-ordered pool fragmented. Fix: one buffer pair (and the page order range) per stream, grown by 1/4.
+
+```
+262K prompt, host K/V + DFlash 2      first token   no-progress 5 s intervals   compact_stall delta
+before (Run 102)                      440 s         many                        -
+table cut, THP on                     307-620 s     5-15                        +16,236 (one run)
+table cut + staging reuse, THP on     338 s         9 (50 s)                    +16,236
+same, MIMALLOC_ALLOW_THP=0            273 s         0                           0
+same, CLI prctl(PR_SET_THP_DISABLE)   273 s         0                           0
+```
+The CLI now disables THP at start unless MIMALLOC_ALLOW_THP is set (the C ABI library leaves its host process
+alone). Not measured: whether THP off costs a CPU-heavy workload (CPU expert kernels, CPU speech).

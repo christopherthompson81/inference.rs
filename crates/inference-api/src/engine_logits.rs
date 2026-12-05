@@ -1,14 +1,17 @@
 //! Scoring a prompt: the log-probability of each of its tokens, and on request the raw logits behind them.
 
-use inference_core::logits_reference::divergence;
 pub use inference_core::logits_reference::{
     Divergence, KldBase, KldBaseJob, KldBaseWriter, LogitsReference, base_record,
+};
+use inference_core::logits_reference::{
+    ReferenceScorer, RowScorer, RowScorerHandle, base_records, divergence_rows, score_rows_host,
 };
 use inference_core::{
     InferenceRs, ModelCategory, NormalRequest, Request, RequestMessage, Response, SamplingParams,
 };
 use inference_tensor::{DType, Device, Tensor};
 use serde::Serialize;
+use std::sync::Arc;
 use utoipa::ToSchema;
 
 use crate::{
@@ -23,6 +26,8 @@ use crate::{
 const SCORING_FAILED: &str = "prompt scoring did not return logits";
 // the driver's name for a failed device allocation, as an error displays it
 const DEVICE_OUT_OF_MEMORY: &str = "CUDA_ERROR_OUT_OF_MEMORY";
+// prompt rows scored at once: one slice of f32 logits, not the whole prompt's, on the device at a time
+const SCORE_ROWS: usize = 512;
 
 /// The prompt to score, as text (tokenized with the model's special tokens) or as token ids.
 #[derive(Debug, Clone, inference_json::FromJson, Serialize, ToSchema)]
@@ -59,6 +64,10 @@ pub struct PromptLogitsRequest {
     /// A reference distribution to score the logits against where they were computed; Rust callers only.
     #[serde(skip)]
     pub reference: Option<LogitsReference>,
+    /// Encodes each predicting row from this one on as a KL-divergence base record (llama-perplexity's), returned in
+    /// `records`, a slice at a time where the logits are computed; Rust callers only.
+    #[serde(skip)]
+    pub record_from: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -74,11 +83,22 @@ pub struct PromptLogits {
     /// Present when the request carried a reference.
     #[serde(skip)]
     pub divergence: Option<Divergence>,
+    /// Present when the request asked for records: each predicting row's from the requested one on, concatenated.
+    #[serde(skip)]
+    pub records: Option<Vec<u8>>,
+}
+
+// What a request asks of its logits besides their log-probabilities.
+#[derive(Clone, Copy)]
+struct Scoring<'a> {
+    output: LogitsOutput,
+    reference: Option<&'a LogitsReference>,
+    record_from: Option<usize>,
 }
 
 pub(crate) async fn prompt_logits(
     state: &SharedInferenceRsState,
-    request: PromptLogitsRequest,
+    mut request: PromptLogitsRequest,
 ) -> Result<PromptLogits, ApiError> {
     let model = request
         .model
@@ -130,6 +150,16 @@ pub(crate) async fn prompt_logits(
                 .map_err(|error| ApiError::invalid_request(format!("audio `{source}`: {error}")))?,
         );
     }
+    // a reference scored where the head computes the logits, unless the caller wants the logits themselves
+    let scorer = ((request.reference.is_some() || request.record_from.is_some())
+        && request.output == LogitsOutput::Logprobs)
+        .then(|| {
+            Arc::new(ReferenceScorer::new(
+                tokens.clone(),
+                request.reference.take(),
+                request.record_from,
+            ))
+        });
     let message = if audios.is_empty() {
         RequestMessage::CompletionTokens(tokens)
     } else {
@@ -148,7 +178,10 @@ pub(crate) async fn prompt_logits(
     let mut normal =
         NormalRequest::new_simple(message, sampling, tx, state.next_request_id(), None, None);
     normal.return_raw_logits = true;
-    normal.raw_logits_on_device = request.reference.is_some();
+    normal.raw_logits_on_device = request.reference.is_some() || scorer.is_some();
+    normal.row_scorer = scorer
+        .clone()
+        .map(|scorer| RowScorerHandle(scorer as Arc<dyn RowScorer>));
     send_request_with_model(state, Request::Normal(Box::new(normal)), model)
         .await
         .map_err(|error| ApiError::from_error(&error, ApiErrorKind::Internal))?;
@@ -182,7 +215,31 @@ pub(crate) async fn prompt_logits(
         }
     };
     // a failure here is the model's output (non-finite logits, a row count off), which the client is told
-    scored(chunks, tokens, request.output, request.reference.as_ref()).map_err(|error| {
+    if let Some(rows) = scorer.as_ref().and_then(|scorer| scorer.finish()) {
+        if rows.logprobs.iter().flatten().any(|lp| !lp.is_finite()) {
+            let message = "the model's logits are not finite".to_string();
+            InferenceRs::maybe_log_error(state.clone(), &ModelErrorMessage(message.clone()));
+            return Err(ApiError::model_failure(&message));
+        }
+        return Ok(PromptLogits {
+            tokens,
+            vocab_size: rows.vocab,
+            token_logprobs: std::iter::once(None).chain(rows.logprobs).collect(),
+            logits: None,
+            divergence: rows.divergence,
+            records: rows.records,
+        });
+    }
+    let reference = request
+        .reference
+        .as_ref()
+        .or_else(|| scorer.as_ref().and_then(|scorer| scorer.reference()));
+    let scoring = Scoring {
+        output: request.output,
+        reference,
+        record_from: request.record_from,
+    };
+    scored(chunks, tokens, scoring).map_err(|error| {
         let message = error.to_string();
         InferenceRs::maybe_log_error(state.clone(), &ModelErrorMessage(message.clone()));
         ApiError::model_failure(&message)
@@ -194,10 +251,9 @@ pub(crate) async fn prompt_logits(
 fn scored(
     chunks: Vec<Tensor>,
     tokens: Vec<u32>,
-    output: LogitsOutput,
-    reference: Option<&LogitsReference>,
+    scoring: Scoring<'_>,
 ) -> inference_tensor::Result<PromptLogits> {
-    match scored_on(&chunks, tokens.clone(), output, reference) {
+    match scored_on(&chunks, tokens.clone(), scoring) {
         Err(error)
             if chunks.iter().any(|c| c.device().is_cuda())
                 && error.to_string().contains(DEVICE_OUT_OF_MEMORY) =>
@@ -206,7 +262,7 @@ fn scored(
                 .iter()
                 .map(|c| c.to_device(&Device::Cpu))
                 .collect::<inference_tensor::Result<Vec<_>>>()?;
-            scored_on(&host, tokens, output, reference)
+            scored_on(&host, tokens, scoring)
         }
         scored => scored,
     }
@@ -215,47 +271,81 @@ fn scored(
 fn scored_on(
     chunks: &[Tensor],
     tokens: Vec<u32>,
-    output: LogitsOutput,
-    reference: Option<&LogitsReference>,
+    scoring: Scoring<'_>,
 ) -> inference_tensor::Result<PromptLogits> {
-    let logits = Tensor::cat(chunks, 0)?.to_dtype(DType::F32)?;
-    let (rows, vocab_size) = logits.dims2()?;
+    let Scoring {
+        output,
+        reference,
+        record_from,
+    } = scoring;
+    let Some(first) = chunks.first() else {
+        inference_tensor::bail!("the model returned no logits");
+    };
+    let (vocab_size, device) = (first.dim(1)?, first.device().clone());
+    let rows = chunks
+        .iter()
+        .map(|c| c.dim(0))
+        .sum::<inference_tensor::Result<usize>>()?;
     if rows != tokens.len() {
         inference_tensor::bail!("{rows} rows of logits for {} prompt tokens", tokens.len());
     }
-    // Row i - 1 predicts token i, so the last row predicts nothing in the prompt.
-    let predicting = logits.narrow(0, 0, rows - 1)?;
-    let max = predicting.max_keepdim(1)?;
-    let log_sum_exp = predicting
-        .broadcast_sub(&max)?
-        .exp()?
-        .sum_keepdim(1)?
-        .log()?
-        .add(&max)?;
+    // rows start..start + len across the chunks, in f32: a long prompt's whole matrix need not fit at once
+    let slice = |start: usize, len: usize| -> inference_tensor::Result<Tensor> {
+        let mut pieces = Vec::new();
+        let mut offset = 0;
+        for chunk in chunks {
+            let n = chunk.dim(0)?;
+            let (lo, hi) = (start.max(offset), (start + len).min(offset + n));
+            if lo < hi {
+                pieces.push(chunk.narrow(0, lo - offset, hi - lo)?);
+            }
+            offset += n;
+        }
+        Tensor::cat(&pieces, 0)?.to_dtype(DType::F32)
+    };
+    if device.is_cpu() {
+        return scored_host(&slice, rows, vocab_size, tokens, scoring);
+    }
     // a placeholder past the vocabulary is gathered as token 0, then scored as null
     let in_vocab = |token: u32| (token as usize) < vocab_size;
-    let gathered = tokens[1..]
-        .iter()
-        .map(|&token| if in_vocab(token) { token } else { 0 })
-        .collect::<Vec<_>>();
-    let targets = Tensor::new(gathered.as_slice(), predicting.device())?.unsqueeze(1)?;
-    let scores = predicting
-        .gather(&targets, 1)?
-        .sub(&log_sum_exp)?
-        .flatten_all()?
-        .to_vec1::<f32>()?
-        .into_iter()
-        .zip(&tokens[1..])
-        .map(|(score, &token)| in_vocab(token).then_some(score))
-        .collect::<Vec<_>>();
+    let mut scores = Vec::with_capacity(rows - 1);
+    // row i - 1 predicts token i, so the last row predicts nothing in the prompt
+    for start in (0..rows - 1).step_by(SCORE_ROWS) {
+        let len = SCORE_ROWS.min(rows - 1 - start);
+        let predicting = slice(start, len)?;
+        let max = predicting.max_keepdim(1)?;
+        let log_sum_exp = predicting
+            .broadcast_sub(&max)?
+            .exp()?
+            .sum_keepdim(1)?
+            .log()?
+            .add(&max)?;
+        let targets = &tokens[start + 1..start + 1 + len];
+        let gathered = targets
+            .iter()
+            .map(|&token| if in_vocab(token) { token } else { 0 })
+            .collect::<Vec<_>>();
+        let gathered = Tensor::new(gathered.as_slice(), &device)?.unsqueeze(1)?;
+        let block = predicting
+            .gather(&gathered, 1)?
+            .sub(&log_sum_exp)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        scores.extend(
+            block
+                .into_iter()
+                .zip(targets)
+                .map(|(score, &token)| in_vocab(token).then_some(score)),
+        );
+    }
     if scores.iter().flatten().any(|score| !score.is_finite()) {
         inference_tensor::bail!("the model's logits are not finite");
     }
     let divergence = reference
-        .map(|reference| divergence(&logits, &tokens, reference))
+        .map(|reference| divergence_rows(rows, vocab_size, &device, &slice, &tokens, reference))
         .transpose()?;
     let logits = match output {
-        LogitsOutput::Logits => Some(logits.flatten_all()?.to_vec1::<f32>()?),
+        LogitsOutput::Logits => Some(slice(0, rows)?.flatten_all()?.to_vec1::<f32>()?),
         LogitsOutput::Logprobs => None,
     };
     Ok(PromptLogits {
@@ -264,12 +354,98 @@ fn scored_on(
         token_logprobs: std::iter::once(None).chain(scores).collect(),
         logits,
         divergence,
+        records: record_from
+            .map(|from| records(&slice, rows, vocab_size, from))
+            .transpose()?,
     })
+}
+
+// Host logits scored a slice at a time by one fused pass a row, in parallel; tensor ops would make several full passes
+// over the slice and allocate each one's result.
+fn scored_host(
+    slice: &dyn Fn(usize, usize) -> inference_tensor::Result<Tensor>,
+    rows: usize,
+    vocab_size: usize,
+    tokens: Vec<u32>,
+    scoring: Scoring<'_>,
+) -> inference_tensor::Result<PromptLogits> {
+    let Scoring {
+        output,
+        reference,
+        record_from,
+    } = scoring;
+    if let Some(reference) = reference
+        && (reference.first_row + reference.scales.len() >= rows
+            || reference.width < vocab_size
+            || reference.codes.len() != 2 * reference.scales.len() * reference.width)
+    {
+        inference_tensor::bail!(
+            "a reference of {} rows of {} from row {} does not fit {rows} rows of {vocab_size}",
+            reference.scales.len(),
+            reference.width,
+            reference.first_row
+        );
+    }
+    let mut scores = Vec::with_capacity(rows - 1);
+    let mut divergence = reference.map(|_| Divergence::default());
+    for start in (0..rows - 1).step_by(SCORE_ROWS) {
+        let len = SCORE_ROWS.min(rows - 1 - start);
+        let logits = slice(start, len)?.flatten_all()?.to_vec1::<f32>()?;
+        for row in score_rows_host(&logits, start, vocab_size, &tokens, reference) {
+            scores.push(row.logprob);
+            if let (Some(out), Some((kld, same, reference_logprob))) =
+                (divergence.as_mut(), row.divergence)
+            {
+                out.kld.push(kld);
+                out.same_top.push(same);
+                out.reference_logprobs.push(reference_logprob);
+            }
+        }
+    }
+    if scores.iter().flatten().any(|score| !score.is_finite()) {
+        inference_tensor::bail!("the model's logits are not finite");
+    }
+    let logits = match output {
+        LogitsOutput::Logits => Some(slice(0, rows)?.flatten_all()?.to_vec1::<f32>()?),
+        LogitsOutput::Logprobs => None,
+    };
+    Ok(PromptLogits {
+        tokens,
+        vocab_size,
+        token_logprobs: std::iter::once(None).chain(scores).collect(),
+        logits,
+        divergence,
+        records: record_from
+            .map(|from| records(&slice, rows, vocab_size, from))
+            .transpose()?,
+    })
+}
+
+// Each predicting row's base record from `from` on, a slice of host logits at a time.
+fn records(
+    slice: &dyn Fn(usize, usize) -> inference_tensor::Result<Tensor>,
+    rows: usize,
+    vocab_size: usize,
+    from: usize,
+) -> inference_tensor::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for start in (from..rows - 1).step_by(SCORE_ROWS) {
+        let len = SCORE_ROWS.min(rows - 1 - start);
+        let logits = slice(start, len)?.flatten_all()?.to_vec1::<f32>()?;
+        out.extend(base_records(&logits, vocab_size));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LOGPROBS: Scoring<'static> = Scoring {
+        output: LogitsOutput::Logprobs,
+        reference: None,
+        record_from: None,
+    };
 
     #[test]
     fn a_token_outside_the_vocabulary_scores_null() -> inference_tensor::Result<()> {
@@ -277,7 +453,7 @@ mod tests {
             &[[0.0_f32, 2.0], [5.0, 0.0], [1.0, 0.0]],
             &inference_tensor::Device::Cpu,
         )?;
-        let scored = scored(vec![logits], vec![0, 7, 1], LogitsOutput::Logprobs, None)?;
+        let scored = scored(vec![logits], vec![0, 7, 1], LOGPROBS)?;
         assert_eq!(scored.token_logprobs[1], None);
         let expected = -(1.0_f32 + 5.0_f32.exp()).ln();
         assert!((scored.token_logprobs[2].unwrap() - expected).abs() < 1e-6);
@@ -291,7 +467,14 @@ mod tests {
             &[[0.0_f32, 2.0], [5.0, 0.0]],
             &inference_tensor::Device::Cpu,
         )?;
-        let scored = scored(vec![logits], vec![0, 1], LogitsOutput::Logits, None)?;
+        let scored = scored(
+            vec![logits],
+            vec![0, 1],
+            Scoring {
+                output: LogitsOutput::Logits,
+                ..LOGPROBS
+            },
+        )?;
         assert_eq!(scored.token_logprobs[0], None);
         let expected = 2.0 - (1.0_f32 + 2.0_f32.exp()).ln();
         assert!((scored.token_logprobs[1].unwrap() - expected).abs() < 1e-6);
@@ -317,8 +500,10 @@ mod tests {
         let scored = scored(
             vec![logits],
             vec![0, 1, 0, 1],
-            LogitsOutput::Logprobs,
-            Some(&reference),
+            Scoring {
+                reference: Some(&reference),
+                ..LOGPROBS
+            },
         )?;
         let divergence = scored.divergence.expect("a reference was given");
         let ours = [

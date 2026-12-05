@@ -136,6 +136,7 @@ async fn prompt_logits(dir: &tempfile::TempDir) -> anyhow::Result<Vec<f32>> {
         .await?
         .prompt_logits(PromptLogitsRequest {
             reference: None,
+            record_from: None,
             model: None,
             prompt: PromptInput::Tokens(PROMPT.to_vec()),
             output: LogitsOutput::Logits,

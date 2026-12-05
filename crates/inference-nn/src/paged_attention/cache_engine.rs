@@ -186,7 +186,13 @@ fn validate_quant(
             "a quantized KV cache requires f16, bf16, or f32 activations, got {act_dtype:?}"
         ));
     }
-    for layer_idx in 0..model_config.num_layers() {
+    // auxiliary layers keep the model dtype unless their owner reads the model's q8
+    let quantized_layers = if model_config.auxiliary_layers_take_q8() {
+        model_config.num_layers()
+    } else {
+        model_config.num_layers() - model_config.auxiliary_paged_layers()
+    };
+    for layer_idx in 0..quantized_layers {
         if !model_config.layer_has_paged_kv_cache(layer_idx) {
             continue;
         }
@@ -365,27 +371,55 @@ pub type KVCache = (Tensor, Tensor);
 pub struct CacheEngine {
     #[cfg(all(feature = "cuda", target_family = "unix"))]
     _fa3_prefill_workspaces: Fa3PrefillWorkspaceRegistration,
+    // the host K/V layers' caches of QSA's kept blocks, found through their K caches
+    #[cfg(feature = "cuda")]
+    _qsa_block_caches: Option<crate::cuda::qsa_cache::QsaBlockCacheRegistration>,
     fa3_prefill_num_sm_by_layer: Vec<Option<usize>>,
     gpu_cache: Arc<Mutex<Vec<KVCache>>>,
 }
 
 impl CacheEngine {
+    /// `kv_on_host`: the model's own layers' K/V in pinned host memory mapped into a CUDA `device`; the layers after
+    /// them (a component's, such as QSA's indexer keys) stay in device memory.
     pub fn new(
         model_config: &dyn ModelConfigLike,
         cache_config: &CacheConfig,
         dtype: DType,
         device: &Device,
         layer_devices: Vec<Option<Device>>,
+        kv_on_host: bool,
     ) -> Result<Self> {
         let dtype = cache_activation_dtype(dtype, device);
         cache_config
             .cache_type
             .validate(dtype, model_config, device, &layer_devices)
             .map_err(inference_tensor::Error::msg)?;
-        let gpu_cache =
-            Self::allocate_gpu_cache(model_config, cache_config, dtype, device, layer_devices)?;
+        let gpu_cache = Self::allocate_gpu_cache(
+            model_config,
+            cache_config,
+            dtype,
+            device,
+            layer_devices,
+            kv_on_host,
+        )?;
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         let fa3_prefill_workspaces = register_fa3_prefill_caches(&gpu_cache)?;
+        #[cfg(feature = "cuda")]
+        let qsa_block_caches = (kv_on_host
+            && device.is_cuda()
+            && model_config.gathers_kept_cells())
+        .then(|| {
+            let own_layers = model_config.num_layers() - model_config.auxiliary_paged_layers();
+            let layers = gpu_cache
+                .iter()
+                .take(own_layers)
+                .enumerate()
+                .filter(|(idx, _)| model_config.layer_has_paged_kv_cache(*idx))
+                .map(|(_, cache)| cache)
+                .collect::<Vec<_>>();
+            crate::cuda::qsa_cache::register(&layers)
+        })
+        .transpose()?;
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         let fa3_prefill_num_sm_by_layer =
             Self::fa3_prefill_cache_coverage(model_config, cache_config, &gpu_cache)?;
@@ -394,6 +428,8 @@ impl CacheEngine {
         Ok(Self {
             #[cfg(all(feature = "cuda", target_family = "unix"))]
             _fa3_prefill_workspaces: fa3_prefill_workspaces,
+            #[cfg(feature = "cuda")]
+            _qsa_block_caches: qsa_block_caches,
             fa3_prefill_num_sm_by_layer,
             gpu_cache: Arc::new(Mutex::new(gpu_cache)),
         })
@@ -415,6 +451,7 @@ impl CacheEngine {
         model_dtype: DType,
         device: &Device,
         layer_devices: Vec<Option<Device>>,
+        kv_on_host: bool,
     ) -> Result<Vec<KVCache>> {
         let mut gpu_cache = Vec::new();
 
@@ -434,6 +471,22 @@ impl CacheEngine {
                 0
             };
             let requested_kv_cache_layout = model_config.kv_cache_layout_for_layer(layer_idx);
+            #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+            let on_host = device.is_cuda()
+                && ((kv_on_host
+                    && layer_idx
+                        < model_config.num_layers() - model_config.auxiliary_paged_layers())
+                    || model_config.layer_kv_on_host(layer_idx));
+            let empty = |shape: (usize, usize, usize, usize), dtype: DType| -> Result<Tensor> {
+                #[cfg(feature = "cuda")]
+                if on_host
+                    && let Some(tensor) =
+                        unsafe { Tensor::empty_mapped_host(shape, dtype, device)? }
+                {
+                    return Ok(tensor);
+                }
+                unsafe { Tensor::empty(shape, dtype, device) }
+            };
             // Vulkan's kernels read quantized caches as the HND rows CUDA's do, and float ones in vLLM's layout
             let vulkan_quant = device.is_vulkan()
                 && matches!(
@@ -570,14 +623,8 @@ impl CacheEngine {
                     );
                     let rows = |bits| {
                         let row = inference_paged_attn::kv_quant::row_bytes(head_dim, bits);
-                        // SAFETY: a row is read only after the write that fills it, and masked rows read written ones
-                        unsafe {
-                            Tensor::empty(
-                                (num_gpu_blocks, heads, block_size, row),
-                                DType::U8,
-                                device,
-                            )
-                        }
+                        // a row is read only after the write that fills it, and masked rows read written ones
+                        empty((num_gpu_blocks, heads, block_size, row), DType::U8)
                     };
                     (rows(k)?, rows(v)?)
                 }
@@ -620,21 +667,7 @@ impl CacheEngine {
                             unreachable!()
                         }
                     } else {
-                        unsafe {
-                            Tensor::empty(
-                                (
-                                    num_gpu_blocks,
-                                    key_block_shape.0,
-                                    key_block_shape.1,
-                                    key_block_shape.2,
-                                ),
-                                dtype,
-                                device,
-                            )?
-                        }
-                    };
-                    let value_blocks = unsafe {
-                        Tensor::empty(
+                        empty(
                             (
                                 num_gpu_blocks,
                                 key_block_shape.0,
@@ -642,9 +675,17 @@ impl CacheEngine {
                                 key_block_shape.2,
                             ),
                             dtype,
-                            device,
                         )?
                     };
+                    let value_blocks = empty(
+                        (
+                            num_gpu_blocks,
+                            key_block_shape.0,
+                            key_block_shape.1,
+                            key_block_shape.2,
+                        ),
+                        dtype,
+                    )?;
                     (key_blocks, value_blocks)
                 }
                 KvCacheLayout::Mla {
@@ -898,6 +939,7 @@ mod tests {
             DType::BF16,
             &device,
             vec![None; model.num_layers],
+            false,
         )?;
         let expected_num_sm = if inference_paged_attn::USE_FA3_FP8_PAGED {
             crate::flashinfer::fa3_device_num_sm(&device)
@@ -916,6 +958,7 @@ mod tests {
             DType::BF16,
             &device,
             vec![None; model.num_layers],
+            false,
         )?;
         assert_eq!(incompatible.fa3_prefill_num_sm_by_layer(), &[None, None]);
         Ok(())
