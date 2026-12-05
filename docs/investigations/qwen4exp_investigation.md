@@ -2903,3 +2903,40 @@ under the old rule. The case: 0 of 8 alone (was 6 of 6), both modules clean 6 of
 one, so around 2 it alternates 1 and 3, which average back to 2. Fix: speculative stats gain `drafts_per_width`
 (verified sequences by draft tokens proposed, index count - 1; a batch's sequences share a width), in core, the API,
 the C ABI's description and the generated docs/types; the test asserts more than one width ran. 8 of 8 clean.
+
+## Run 94 - 2026-12-05 21:50
+
+Question: R3's KL against the Q8_0-expert base fell from 0.0552 at 512 to 0.049 at 8K; where does the fall level off?
+And the scoring had to work at any length first.
+
+Scoring fixes (branch `perf/long-prompt-scoring`), each found by running the job, not guessed:
+- 8K chunk 66 s: phases timed: forward 7.8 s (the whole prompt's lm_head fell back to 64-row pieces copied to the host
+  as f32), scoring 57 s (tensor ops over 8 GB of host logits, mostly one thread). A fused host pass a row (rows in
+  parallel): 57 -> 4 s. Then the reference travels with the request into the engine (`RowScorer` on the paged
+  metadata) and `lm_head_scoring` hands 64-row slices to it on the device: 3 s a chunk. Opt-in per model (Gemma,
+  Falcon-H1 and others softcap or scale after the head); Qwen3.5/Flash-Next/Qwen4 opt in.
+- 16K out of memory in the MoE: scoring prompts ran as one forward (excluded from scheduler-visible chunks, and the
+  engine-level chunk was `None` whenever the scheduler chunks, and `step.rs` refused chunks for raw logits). They now
+  run in the planned prefill chunks (512 here); a layer capture stays whole. 16K: 8 s a chunk.
+- 32K base write reached 116 GB of host memory (full f32 logits plus copies): records are now encoded a slice at a time
+  (`record_from`/`records`, Rust-only fields), 20 s a 32K chunk. Peak RSS 66 GB = a scoring run's (the mapped model).
+
+Chunked against whole prefill (R3 against itself, references written each way): KL 0.032 at 2K (QSA dense there),
+0.019 at 8K; by offset in the 512 chunk over 16 chunks of 2K: offsets 0-7 0.0255, 8-31 0.0205, 32-127 0.0197,
+128-511 0.0193. No boundary bug; the model's sensitivity to a different numeric path (Run 87's floor, now in every
+activation). A candidate and its reference must take the same path: the 1K-16K references were rewritten chunked.
+
+KL of R3 by context (Q8_0-expert base, chunked, same WikiText, each point scores positions ctx/2..ctx):
+```
+ctx      positions       chunks   KL mean   KL median
+512      256-511         40       0.0552    -
+1K       512-1023        40       0.0418    0.0150
+2K       1024-2047       32       0.0410    0.0152
+4K       2048-4095       16       0.0554    0.0196
+8K       4096-8191       8        0.0497    0.0199
+16K      8192-16383      4        0.0505    0.0198
+32K      16384-32767     2        0.0464    0.0196
+```
+The fall does not continue: it is lowest at 1-2K, steps up ~30% (median 0.015 -> 0.020) at the first positions past
+QSA's 2,048 budget, and stays flat from 4K to 32K. The means move with which text each chunk set covers; the medians
+show the step. So selection costs R3 about a quarter of its KL past the budget: the place for the boundary-margin idea.
