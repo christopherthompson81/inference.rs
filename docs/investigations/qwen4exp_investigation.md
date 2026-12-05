@@ -2877,3 +2877,29 @@ now              143     131     126.0   125.5   125.4   125.3     (1.5K and 4K:
 Nodes a step: 2,159 at 4K, 2,164 at 8K. 4K -> 8K is ~3% evenly over the weight kernels (the power-capped clock with
 more work a token, not a QSA kernel); 8K with a 16K or a 128K cache: 126.4 / 125.4, so the table width does not set
 the cost. Left: 143 -> 131 at the budget, the gathered path (cell gather of K and V, gathered attention's transposes).
+
+## Run 93 - 2026-12-05 16:00
+
+Question: what is left of the decode step at the budget, and what are the two test failures Runs 90-92 met?
+
+Step at the budget. Graphs on, 1.5K against 4K: kernel time +230 us a step (select 106, gather 104, scores 46, query
+prep 32), 53 more nodes; host time between steps 189 / 191 us; but the profiler's in-graph gaps grow uniformly at every
+transition (0.08 -> 0.35 us), not at the QSA nodes. One streamed request from 1.5K crossing 2,048 (`stream_cross.py`):
+7.80 -> 8.06 ms a token, the same 8.06 as a stream started at 4K. So selection costs ~0.26 ms a token (3%), its
+kernels; the non-streamed bench's 143 vs 131 overstates it. Removing the cell gather (fattn reading the kept cells in
+place through 4-cell pages) would save ~0.1 ms; left for later.
+
+`qwen3_5_prompts_sharing_a_cached_prefix_prefill_together`: a better message (`cached tokens alone [0, 2848, 2848],
+together [0, 0, 0]`) and prints at the hybrid validator showed the KV blocks matched but `checkpoint_unavailable`: the
+recurrent snapshot of the shared 2,848 tokens was gone. The pool (9 slots) holds both sequences and snapshots; each of
+the three requests arriving together takes a slot at admission, evicting the cheapest snapshot, and GreedyDual-Size
+priced the shared prefix (fewest tokens) cheapest: evicted for the very sequences that needed it. Whether the reply
+warm-ups ran first decided pass or fail, so any timing change flipped it. Fix: GreedyDual-Size-Frequency (clock +
+tokens x restores); a touch renews without counting. `a_shared_prefix_snapshot_outlives_longer_ones_used_once` fails
+under the old rule. The case: 0 of 8 alone (was 6 of 6), both modules clean 6 of 6.
+
+`flash_next_autotuned_mtp_varies_its_depth_and_keeps_greedy_output` (1 in 10 alone): the test read "one depth" from
+`proposed == drafts x depth`, an integer average. The warm-up probes the least-sampled depth nearest the preferred
+one, so around 2 it alternates 1 and 3, which average back to 2. Fix: speculative stats gain `drafts_per_width`
+(verified sequences by draft tokens proposed, index count - 1; a batch's sequences share a width), in core, the API,
+the C ABI's description and the generated docs/types; the test asserts more than one width ran. 8 of 8 clean.
