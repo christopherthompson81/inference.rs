@@ -149,6 +149,9 @@ inference_tensor::kernel_library! {
             width: i32,
             k: i32,
             ratio: i32,
+            segments: i32,
+            candidates: *mut f32,
+            candidate_blocks: *mut u32,
             stream: i64,
         ) -> i32;
         pub fn hc_group_norm_bf16(

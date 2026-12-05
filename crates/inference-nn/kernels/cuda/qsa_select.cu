@@ -234,18 +234,65 @@ __global__ void qsa_select_mask_kernel(const float *__restrict__ scores,
   }
 }
 
+// One CUDA block per (segment of `segment` pools, query row): the segment's top `k` visible scores (ties to the lower
+// block, as the row's selection breaks them), written in block order as the row's candidates from slot segment * k,
+// with their blocks; slots past a segment's visible pools hold -inf, below any score (a relu sum). Any block of the
+// row's top k is in its segment's, and the candidates keep block order, so selecting over them picks the same blocks.
+__global__ void qsa_select_segments_kernel(const float *__restrict__ scores,
+                                           const uint32_t *__restrict__ positions,
+                                           float *__restrict__ candidates,
+                                           uint32_t *__restrict__ candidate_blocks,
+                                           int n_pool, int segment, int k, int ratio) {
+  const int g = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+  const int n_candidates = gridDim.x * k;
+  float *out = candidates + static_cast<int64_t>(row) * n_candidates + static_cast<int64_t>(g) * k;
+  uint32_t *out_blocks = candidate_blocks + static_cast<int64_t>(row) * n_candidates + static_cast<int64_t>(g) * k;
+  const uint32_t position = positions[row];
+  int visible = 0;
+  if (position != kQsaPaddedRow) {
+    visible = min(static_cast<int>((static_cast<int64_t>(position) + 1) / ratio), n_pool);
+  }
+  const int start = g * segment;
+  const int len = max(0, min(visible - start, segment));
+  const float *seg_scores = scores + static_cast<int64_t>(row) * n_pool + start;
+  if (len <= k) {
+    for (int t = tid; t < k; t += blockDim.x) {
+      out[t] = t < len ? seg_scores[t] : -INFINITY;
+      out_blocks[t] = static_cast<uint32_t>(start + t);
+    }
+    return;
+  }
+  uint32_t prefix;
+  int remaining;
+  qsa_threshold(seg_scores, len, k, &prefix, &remaining);
+  qsa_for_chosen(seg_scores, len, prefix, remaining, [&](int i, int slot) {
+    out[slot] = seg_scores[i];
+    out_blocks[slot] = static_cast<uint32_t>(start + i);
+  });
+}
+
 // One CUDA block per query row: the same selection as the mask, written as the
 // row's kept positions in order into `width` slots (the chosen blocks' cells,
 // then the tail), with every slot past the last kept one repeating the first.
+// With `candidates` (the segment stage's), the selection reads `n_candidates` of them a row, and `candidate_blocks`
+// names each one's block.
 __global__ void qsa_select_cells_kernel(const float *__restrict__ scores,
                                         const uint32_t *__restrict__ positions,
                                         uint32_t *__restrict__ cells,
                                         int n_pool, int width, int k,
-                                        int ratio) {
+                                        int ratio,
+                                        const float *__restrict__ candidates,
+                                        const uint32_t *__restrict__ candidate_blocks,
+                                        int n_candidates) {
   __shared__ int kept;
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
   const float *row_scores = scores + static_cast<int64_t>(row) * n_pool;
+  const uint32_t *row_blocks = nullptr;
+  if (candidates != nullptr) {
+    row_scores = candidates + static_cast<int64_t>(row) * n_candidates;
+    row_blocks = candidate_blocks + static_cast<int64_t>(row) * n_candidates;
+  }
   uint32_t *row_cells = cells + static_cast<int64_t>(row) * width;
   const uint32_t position = positions[row];
 
@@ -267,10 +314,12 @@ __global__ void qsa_select_cells_kernel(const float *__restrict__ scores,
 
   uint32_t prefix;
   int remaining;
-  qsa_threshold(row_scores, visible, k, &prefix, &remaining);
-  qsa_for_chosen(row_scores, visible, prefix, remaining, [&](int i, int slot) {
+  const int scanned = row_blocks != nullptr ? n_candidates : visible;
+  qsa_threshold(row_scores, scanned, k, &prefix, &remaining);
+  qsa_for_chosen(row_scores, scanned, prefix, remaining, [&](int i, int slot) {
+    const uint32_t block = row_blocks != nullptr ? row_blocks[i] : static_cast<uint32_t>(i);
     for (int m = 0; m < ratio; ++m) {
-      row_cells[slot * ratio + m] = static_cast<uint32_t>(i * ratio + m);
+      row_cells[slot * ratio + m] = block * static_cast<uint32_t>(ratio) + static_cast<uint32_t>(m);
     }
   });
   // the selection always keeps exactly k blocks past the budget
@@ -784,12 +833,24 @@ extern "C" int qsa_select_mask(const float *scores, const uint32_t *positions,
   return static_cast<int>(cudaGetLastError());
 }
 
+// `segments` above 1: a first pass narrows each row to its segments' top k (`candidates` and `candidate_blocks`,
+// `rows * segments * k` each), and the row's selection reads those.
 extern "C" int qsa_select_cells(const float *scores, const uint32_t *positions,
                                 uint32_t *cells, int rows, int n_pool,
-                                int width, int k, int ratio, int64_t stream) {
-  qsa_select_cells_kernel<<<rows, kQsaThreads, 0,
-                            reinterpret_cast<cudaStream_t>(stream)>>>(
-      scores, positions, cells, n_pool, width, k, ratio);
+                                int width, int k, int ratio, int segments,
+                                float *candidates, uint32_t *candidate_blocks,
+                                int64_t stream) {
+  const auto s = reinterpret_cast<cudaStream_t>(stream);
+  if (segments > 1) {
+    const int segment = (n_pool + segments - 1) / segments;
+    qsa_select_segments_kernel<<<dim3(segments, rows), kQsaThreads, 0, s>>>(
+        scores, positions, candidates, candidate_blocks, n_pool, segment, k, ratio);
+  } else {
+    candidates = nullptr;
+    candidate_blocks = nullptr;
+  }
+  qsa_select_cells_kernel<<<rows, kQsaThreads, 0, s>>>(
+      scores, positions, cells, n_pool, width, k, ratio, candidates, candidate_blocks, segments * k);
   return static_cast<int>(cudaGetLastError());
 }
 
