@@ -2992,3 +2992,26 @@ context plain / DFlash  149K / 114K     87K / 60K tokens
 ```
 -9 to -22% decode for +8% weight bytes: the Q5_K expert path decodes slower than IQ4_KS's, beyond its bytes. Next
 candidates: Q5_K on the layers where down_exps matters most only, or a faster 5-bit expert kernel.
+
+## Run 97 - 2026-12-05 23:59
+
+Question: why is R4 9-22% slower (Run 96), and what do R3/R4 get with q8 KV?
+
+nsys at a fixed 16K cache, 1.5K prompt: R3 125.7, R4 125.5 tok/s; the Q5_K expert kernel (`mmvq_gguf_q5_k_moe_cuda`)
+717 us a token against IQ4_KS's 696 (+3%, under its byte ratio); nothing else moves. Default-sized runs alternated
+(R4, R3, R4): 113.9 / 117.5, 128.0 / 112.3, 124.7 / 108.4 tok/s at 1.5K / 8K, R3's 8K alone 112-136 across runs.
+Equal cache (`--pa-context-len 61440`), alternated three times each:
+```
+        1.5K                    8K
+R3      143.4  143.4  143.4     128.8  127.1  125.9
+R4      143.4  143.4  143.4     128.2  125.5  125.7
+```
+R4 decodes as fast as R3: Run 96's speed cost was default-sized run noise (~+-10%, unexplained; fixed caches hold
++-1%). R4's only cost is the KV room the 1.6 GB takes. No 5-bit kernel work needed.
+
+q8 KV, default sizing (one run each, the noisy kind):
+```
+                  context plain / DFlash 2 x3     decode plain 1.5K/8K    DFlash 1.5K/8K
+R3                239K / 182K                     126 / 112               188 / 202
+R4                138K / 96K                      120 / 115               168 / 200
+```
