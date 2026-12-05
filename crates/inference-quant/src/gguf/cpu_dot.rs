@@ -90,7 +90,9 @@ fn dot_dequantized_row(ty: GgufType, row: &[u8], ys: &[BlockQ8K]) -> f32 {
         } else {
             super::iqk_dequant::dequantize_row(ty, row, w);
         }
-        w.chunks_exact(QK_K)
+        w.as_chunks::<QK_K>()
+            .0
+            .iter()
             .zip(ys)
             .map(|(w, y)| {
                 let dot = w
