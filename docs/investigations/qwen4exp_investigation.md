@@ -3068,3 +3068,30 @@ context (default sizing)       138K          433K          398K  (265K beside DF
 ```
 Prefill is the open cost: with DFlash 2 a 64K prompt prefilled at ~205 tok/s (5+ minutes), chunked prefill reading
 the whole prefix in place over the bus each 512-token chunk, at a fraction of the bus's rate.
+
+## Run 100 - 2026-12-06 08:00
+
+Question: where does prefill time go over a host K/V, and can it come near the VRAM rate?
+
+nsys of a 16K prefill (perplexity example, `--pa-kv-on-host` added to it): VRAM 7.0 s of kernels, host 26.9 s, of which
+`flash_attn_ext_f16` 19.6 s (0.5 s in VRAM) and `reshape_and_cache_quant_kernel` 0.9 s. Attention re-reads every K/V
+tile from the host over the bus, in small scattered reads.
+
+Changes:
+- `qsa_cache::staged` / `stage_pages`: a host layer's pages a prefill attention reads (the block table's used prefix)
+  copied once into VRAM in whole pages, then attention reads the copy. Used by the fattn paged prefill and by QSA's
+  masked attention, staged once per chunk for all its 128-row slices (the first version staged per slice: 3,828
+  stagings, 2.6 s at 32K).
+- `reshape_and_cache_quant_kernel` stores whole words where the address is aligned (a row stride
+  `data_bytes + head_size/16` is not word-aligned for small heads; the first version faulted on the tiny tests).
+```
+R4, q8 KV                         VRAM K/V     host, before    host, staged
+16K chunk (perplexity scoring)    8.4 s        -               10.8 s     (identical KLD 0.04796)
+32K prefill + DFlash 2            3085 tok/s   2223 tok/s      3096 tok/s
+64K first token + DFlash 2        35.2 s       77.9 s          51.5 s
+64K decode + DFlash 2 (streamed)  7.53 ms      9.50 ms         9.48 ms
+```
+The 64K prefill's remaining gap is the staging copy itself (each chunk restages the whole prefix, quadratic in
+prompt length) at about 11 GB/s; a write-behind (keep a prompt's own K/V in VRAM while it prefills) would remove it
+where the prompt fits. Drafted decode at 64K is 26% slower over the host (plain +4%): verify rows widen each step's
+kept set past the block cache's hits; not looked into yet.
