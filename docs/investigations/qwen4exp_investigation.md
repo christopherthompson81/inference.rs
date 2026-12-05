@@ -3015,3 +3015,37 @@ q8 KV, default sizing (one run each, the noisy kind):
 R3                239K / 182K                     126 / 112               188 / 202
 R4                138K / 96K                      120 / 115               168 / 200
 ```
+
+## Run 98 - 2026-12-06 02:30
+
+Question: more context for R4. Load accounting (R4, DFlash 2, q8 KV, default sizing): 23,457 MiB after load, 23,909 at
+an 8K prefill's peak, under the 24,064 ceiling: the planner is tight. Per token, q8 attention K/V 10.9 KB (10 layers,
+2 KV heads, 256) plus QSA's indexer cache 5 KB (bf16, a raw key and a cos | sin row a cell, of which selection reads one
+pooled key a 4-cell block). The token embedding already lives on the host (`--no-embeddings-on-host`: 96K -> 73K).
+Dropping the indexer's K rows turned out to need the cos | sin the rows hold (M-RoPE positions, decode's every-step
+pooling, re-pooling after a rejected draft), so the attention K/V went to the host instead.
+
+`--pa-kv-on-host` (branch `feat/kv-on-host`): the model's own layers' K/V in pinned host memory mapped into the GPU
+(`Tensor::empty_mapped_host`), the auxiliary layers (the indexer keys) in VRAM; the planner sizes the device by the
+auxiliary layers' bytes and caps the host at half its free memory and the model's window. Same kernels, reading over the
+bus: R4 scores the 8K base identically (KL 0.04588 either way); a tiny-model test pins greedy decode equal.
+```
+R4, q8 KV, default sizing       VRAM K/V        host K/V
+context plain / DFlash 2        138K / 96K      433K / 301K   (the indexer cache in VRAM now bounds it)
+decode at 32K, streamed         ~8.1 ms         10.35 ms a token
+8K scoring chunk (prefill)      4.1 s           9.2 s
+```
+The cost is `qsa_gather_cells` (70 -> 1,927 us a token): 22 MB a token over the bus at ~11.5 GB/s, GPU-initiated
+reads of pinned memory running at about half the copy engines' rate; the kernel already reads 16-byte words. The
+default-sized bench's 57.7 tok/s at 32K counted a prefix hit's one-off work (0.87 s to the first token).
+
+Selection between consecutive decode steps (32K prompt, 200 tokens, 10 layers, kept blocks dumped): 157-194 of 513
+blocks are new a step, but an LRU of blocks a layer misses little:
+```
+cache blocks a layer     1024     2048     4096     8192
+VRAM in all              42 MB    85 MB    170 MB   340 MB
+misses a step (of 513)   107.7    49.1     11.0     10.8
+```
+(8,242 blocks in that context.) A per-layer device cache of ~4,096 blocks would cut the bus traffic ~50x at 32K; the
+miss rate at 300K+ is still to measure. Next: that cache in `qsa_gather_cells` (hits from the cache, misses from the
+host into it), then the full indexer compaction.
