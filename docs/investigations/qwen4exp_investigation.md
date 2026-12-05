@@ -3300,3 +3300,26 @@ the CPU's rows into the cached experts' output in place.
 192                     -      9.36    9.27  (+6%; ~4.4 GiB of experts in host memory)
 32K first token: resident 11.2 s, 224 18.5 s, 192 18.0 s (prefill stages routed experts over the bus, +64%)
 ```
+
+## Run 109 - 2026-12-08 12:00
+
+Question: why does a prompt cost +64% with experts offloaded (Run 108), and can it come near resident?
+
+nsys, 32K prompt, 192 of 256 resident: 60 GB host-to-device in 33,116 copies at 10.5 GB/s (5.7 s), on the compute
+stream. ~375 MB a layer a chunk: ~214 experts staged, not 64, because the VRAM cache started empty (filled only by
+decode misses). The copies bounce through a pinned ring (the 43 GB file mapping cannot be registered: NOT_SUPPORTED).
+
+Changes, one at a time, R4 q8, host K/V, 32K (first token; decode ms/token):
+```
+                                       resident      224 resident     192 resident
+before                                 11.2 / 8.77   18.5             18.0 / 9.27
+cache filled at load (first experts)                 11.88 / ~9.0     12.75 / ~9.1
++ page-locked copy of the host experts               11.66            12.44
++ next layer prefetched on a copy stream 11.10 / 8.77 11.38 / 9.03     11.69 / 9.06
+```
+The page-locked copy only gained ~20%: the copies are ~1 MB each (an expert's projection), so they ran at ~12.5 GB/s,
+and the remaining gap was their serialization on the compute stream, which the prefetch hides (a second staging
+buffer of one layer's host experts; the copy stream waits on the buffer's last reader). New test: two offloaded
+layers, the first's prompt queues the second's experts and the second matches resident, prefetched and copied; it
+fails when the prefetch copies nothing. The page-locked copy takes ~17.5 GB of host memory (every offloaded layer's
+expert stacks), only when 16 GiB stays available after.
