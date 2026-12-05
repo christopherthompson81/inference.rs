@@ -2854,3 +2854,26 @@ now              143.4   125.5   125.5   125.5   125.5   125.4
 Flat from 4K to 64K. `flash_next_autotuned_mtp_varies_its_depth_and_keeps_greedy_output` failed once here and fails
 1 of 4 at the previous commit too (a timing-tuned depth). Left: the 1.5K -> 4K step, ~1.0 ms a token, where
 selection begins.
+
+## Run 92 - 2026-12-05 14:30
+
+Question: the 1.5K -> 4K step (Run 91: 143 -> 125.5, ~1 ms a token). With graphs on (nsys 2026.5,
+`--cuda-graph-trace=node`): GPU kernel time per step does not grow, graph-to-graph time does (8.15 -> 8.90 ms under
+the profiler); the host calls per step are the same. The graph grows instead: 2,105 -> 2,291 nodes a step, +19 a QSA
+layer (`ucopy_bf16` +5, `copy2d_bf16` +4, `bmul_bf16` +2, two cell gathers, `badd`, `rms_norm`, `uneg`, select,
+scores), each small node paying its dependency latency. Most were the indexer queries: RMSNorm, then `rope_prefix`'s
+cats, cast, neg, two muls and an add, then a transpose copy.
+
+Change: `qsa_index_queries`, one kernel a layer: each head RMS-normed in f32 times an f32 copy of the norm weight, its
+first 2 * half dims rotated by the row's cos | sin read from the `rotation` the step builds for the V write, written
+f32 `(b, s, heads, d)` for `qsa_scores` (off CUDA the same tensor ops as before). Matches the tensor-op form
+(`cuda_index_queries_match_the_tensor_ops`). The queries no longer round to bf16 twice on the way to the scores.
+```
+context          1.5K    4K      8K      16K     32K     64K
+Run 89 tok/s     140.9   125.2   120.6   111.5   100.4   99.7
+Run 91           143.4   125.5   125.5   125.5   125.5   125.4
+now              143     131     126.0   125.5   125.4   125.3     (1.5K and 4K: two repeats, 142.6-143.1 / 130.7-131.0)
+```
+Nodes a step: 2,159 at 4K, 2,164 at 8K. 4K -> 8K is ~3% evenly over the weight kernels (the power-capped clock with
+more work a token, not a QSA kernel); 8K with a 16K or a 128K cache: 126.4 / 125.4, so the table width does not set
+the cost. Left: 143 -> 131 at the budget, the gathered path (cell gather of K and V, gathered attention's transposes).
