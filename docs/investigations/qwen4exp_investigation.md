@@ -3175,3 +3175,53 @@ same, CLI prctl(PR_SET_THP_DISABLE)   273 s         0                           
 ```
 The CLI now disables THP at start unless MIMALLOC_ALLOW_THP is set (the C ABI library leaves its host process
 alone). Not measured: whether THP off costs a CPU-heavy workload (CPU expert kernels, CPU speech).
+
+## Run 104 - 2026-12-06 19:00
+
+Question 1: does THP off (Run 103) cost CPU-heavy work? Alternating A/B, same dev binary.
+```
+R4 --moe-expert-cache 64 decode, 1.5K (ms/token)   off 14.85 (cold) / 13.35    on 13.31 / 13.51
+Parakeet TDT 0.6B v3 on CPU, 617 s clip (s)        off 67.5 70.9 73.0 74.4     on 69.9 70.1 70.5 70.2
+```
+Expert offload is level: GGUF experts stay in the file mapping, which THP=madvise never touches. Parakeet means 71.5
+vs 70.2 s, within the rounds' drift (off was faster in round 1, slower in round 2). Kept THP off.
+
+Question 2: does a ~1M-token prompt run? 983,040 tokens (the 64K text 15x), host K/V + DFlash 2:
+```
+0-340 s       0 -> 299K tokens   staged, full speed
+340 s         ~299K              `no VRAM to stage` (pages=9408): attention reads the host in place, ~4x slower
+1048 s        ~474K              CUDA_ERROR_OUT_OF_MEMORY, request fails
+```
+Prefill's VRAM grows with context: one layer's staged K/V (1,088 B a token), the masks (128 rows x n_kv f16) and
+fattn's f16 conversion of a q8 cache (~2 GB at 1M); R4 + DFlash 2 at 1M sizing leaves a few hundred MB.
+
+Option 1 measured (stage only the union of a chunk's selected cells), 262K prompt, union over a 2048-row chunk:
+```
+context   41K   96K   152K   207K   262K
+max union 95%   91%   79%    78%    67%   of the context
+```
+Dead: 2048 rows' selections cover most of the context.
+
+## Run 105 - 2026-12-06 21:00
+
+Change: past `QSA_GATHERED_PREFILL_BUDGETS` (16) budgets of keys, a prompt chunk attends through the gathered path
+decode uses, 64 rows a slice: each row's kept cells (k blocks + tail, ~2K) copied into a compact cache (through the
+block cache over a host K/V), fattn over them. VRAM per slice is constant; no mask, staging or conversion of the
+context. (Context tiles with a softmax-stats merge were the other route; fattn's MMA kernel finishes rows in three
+places, stream-K fixups included, so it was set aside.)
+
+Tiny model (SPARSE_BUDGET 8, 300-token prompt), decode vs prefill scoring, BF16 on CUDA, |logprob gap| per step:
+masked prefill max 0.0874, gathered max 0.0868, the two 0.0006 apart at the worst step: the gap is prefill vs decode
+in BF16, not the path. New case `flash_next_gathered_prefill_scores_as_decode` (tolerance 0.15).
+
+```
+R4 q8, 32K chunks vs q8-experts base     KLD      PPL     chunk 2 time
+masked (threshold off)                    0.04268  6.4616  18.3 s
+gathered from 8K (threshold 4 budgets)    0.04308  6.4829  18.8 s
+host K/V + DFlash 2, 262K prompt          271.7 s first token (staged: 273 s)
+host K/V + DFlash 2, 983K prompt          1894.7 s first token, completes (was OOM at ~474K)
+host K/V plain, 983K prompt               1891.9 s first token; decode 18.3 ms/token (54.6 tok/s)
+```
+Decode at 983K is half the 64K rate (110 tok/s): QSA scores every pooled key each step (~245K a layer here) and
+selects over them, work that grows with the context in VRAM or not. The second 983K request missed the prefix cache
+and prefilled again (1883.7 s); not looked into.
