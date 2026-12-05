@@ -106,6 +106,10 @@ pub struct ManagedLoadRequest {
     /// (no profile or general rule); unset uses the server's `--pa-cache-layers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paged_cache_layers: Option<PagedCacheLayers>,
+    /// The model's attention K/V in pinned host memory the GPU reads over the bus, sizing the context to the host's
+    /// memory; unset uses the server's `--pa-kv-on-host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paged_kv_on_host: Option<bool>,
     /// Sequences the model serves at once; unset uses the server's `--max-seqs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_seqs: Option<usize>,
@@ -576,6 +580,7 @@ impl ModelManager {
             paged_context_len: request.paged_context_len,
             paged_cache_type: request.paged_cache_type,
             paged_cache_layers: request.paged_cache_layers,
+            paged_kv_on_host: request.paged_kv_on_host,
             max_seqs: request.max_seqs,
             mtp: request.mtp,
             lazy: false,

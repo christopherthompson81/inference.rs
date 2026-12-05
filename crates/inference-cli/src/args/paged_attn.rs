@@ -51,6 +51,12 @@ pub struct PagedAttentionOptions {
     #[arg(long = "pa-cache-layers", value_parser = parse_cache_layers)]
     #[serde(default)]
     pub cache_layers: Option<PagedCacheLayers>,
+
+    /// Keep the attention K/V in pinned host memory the GPU reads over the bus (CUDA): the context grows to the host's
+    /// memory and the model's window, at the cost of bus reads each step; QSA's indexer keys stay in VRAM
+    #[arg(long = "pa-kv-on-host")]
+    #[serde(default)]
+    pub kv_on_host: bool,
 }
 
 impl Default for PagedAttentionOptions {
@@ -63,6 +69,7 @@ impl Default for PagedAttentionOptions {
             block_size: None,
             cache_type: PagedCacheType::Auto,
             cache_layers: None,
+            kv_on_host: false,
         }
     }
 }
@@ -97,6 +104,7 @@ impl PagedAttentionOptions {
             self.block_size,
             self.cache_type,
             self.cache_layers.unwrap_or_default(),
+            self.kv_on_host,
         )
     }
 }
@@ -118,4 +126,5 @@ pub type PagedAttnBuilderFlags = (
     Option<usize>,    // block_size
     PagedCacheType,   // cache_type
     PagedCacheLayers, // cache_layers
+    bool,             // kv_on_host
 );

@@ -1042,6 +1042,37 @@ async fn flash_next_scores_a_reference_where_the_head_computes_it() -> anyhow::R
     Ok(())
 }
 
+// Attention K/V in pinned host memory decodes exactly as in VRAM: the same kernels, reading over the bus; QSA's
+// sparse budget makes decode gather its kept cells from the host cache.
+async fn flash_next_kv_on_host_decodes_as_in_vram() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let checkpoint = tiny_flash_next(SPARSE_BUDGET)?;
+    let prompt = long_prompt();
+    let load = |on_host: bool| {
+        let path = checkpoint.path().to_string_lossy().to_string();
+        async move {
+            TextModelBuilder::new(path)
+                .with_dtype(ModelDType::BF16)
+                .with_paged_attn(
+                    inference::PagedAttentionMetaBuilder::default()
+                        .with_kv_on_host(on_host)
+                        .build()?,
+                )
+                .build()
+                .await
+        }
+    };
+    let (in_vram, _) = complete(&load(false).await?, &prompt, GENERATED).await?;
+    let (on_host, _) = complete(&load(true).await?, &prompt, GENERATED).await?;
+    anyhow::ensure!(
+        on_host == in_vram,
+        "host K/V decoded {on_host:?}, VRAM K/V {in_vram:?}"
+    );
+    Ok(())
+}
+
 fn log_softmax(logits: &[f32]) -> Vec<f32> {
     let max = logits.iter().copied().fold(f32::MIN, f32::max);
     let log_sum = logits.iter().map(|l| (l - max).exp()).sum::<f32>().ln();
@@ -1060,5 +1091,6 @@ concurrent_cases!(
         flash_next_isq_load_and_a_reload_of_its_uqff_decode_alike: 0,
         flash_next_streams_its_layers_as_the_resident_model_scores: 100,
         flash_next_scores_a_reference_where_the_head_computes_it: 360,
+        flash_next_kv_on_host_decodes_as_in_vram: 360,
     ]
 );

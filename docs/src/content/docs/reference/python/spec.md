@@ -568,6 +568,7 @@ One of several models an engine serves; unset settings fall back to `runtime`'s.
 | `paged_cache_layers` | `PagedCacheLayers \| None` | optional |
 | `paged_cache_type` | `PagedCacheType \| None` | optional |
 | `paged_context_len` | `int \| None` | optional |
+| `paged_kv_on_host` | `bool \| None` | optional |
 | `pinned` | `bool \| None` | optional |
 | `recipe_vision` | `bool \| None` | optional |
 
@@ -751,6 +752,7 @@ How much the paged-attention KV cache holds; at most one of `context_len`, `memo
 | `cache_layers` | `PagedCacheLayers \| None` | optional |
 | `cache_type` | `PagedCacheType \| None` | optional |
 | `context_len` | `int \| None` | optional |
+| `kv_on_host` | `bool \| None` | optional |
 | `memory_fraction` | `float \| None` | optional |
 | `memory_mb` | `int \| None` | optional |
 

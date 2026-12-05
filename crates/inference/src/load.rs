@@ -55,6 +55,7 @@ pub struct PagedAttentionMetaBuilder {
     block_size: Option<usize>,
     memory: MemoryGpuConfig,
     cache_type: PagedCacheType,
+    kv_on_host: bool,
 }
 
 impl Default for PagedAttentionMetaBuilder {
@@ -63,6 +64,7 @@ impl Default for PagedAttentionMetaBuilder {
             block_size: None,
             memory: MemoryGpuConfig::ContextSize(DEFAULT_PAGED_CONTEXT),
             cache_type: PagedCacheType::Auto,
+            kv_on_host: false,
         }
     }
 }
@@ -83,10 +85,17 @@ impl PagedAttentionMetaBuilder {
         self
     }
 
+    /// The attention K/V in pinned host memory the GPU reads over the bus (CUDA), sizing the context to the host.
+    pub fn with_kv_on_host(mut self, on: bool) -> Self {
+        self.kv_on_host = on;
+        self
+    }
+
     pub fn build(self) -> Result<PagedCacheSpec> {
         let mut spec = PagedCacheSpec {
             block_size: self.block_size,
             cache_type: self.cache_type,
+            kv_on_host: self.kv_on_host,
             ..PagedCacheSpec::default()
         };
         match self.memory {

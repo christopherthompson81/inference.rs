@@ -2141,6 +2141,24 @@ impl Tensor {
         }
     }
 
+    /// An unset tensor in pinned host memory mapped into `device`, which its kernels read and write over the bus;
+    /// `None` off CUDA.
+    /// # Safety
+    /// The memory is unset.
+    #[cfg(feature = "cuda")]
+    pub unsafe fn empty_mapped_host<S: Into<Shape>>(
+        shape: S,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Option<Tensor>> {
+        let Device::Cuda(cuda) = device else {
+            return Ok(None);
+        };
+        let shape = shape.into();
+        let storage = unsafe { cuda.empty_mapped_host(shape.elem_count(), dtype)? };
+        Ok(Some(Tensor::from((Storage::Cuda(storage), shape))))
+    }
+
     /// The tensor in pinned host memory mapped into its CUDA device, read by kernels over the bus; `None` off CUDA.
     #[cfg(feature = "cuda")]
     pub fn to_mapped_host(&self) -> Result<Option<Tensor>> {

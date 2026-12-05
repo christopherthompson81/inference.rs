@@ -194,6 +194,9 @@ pub struct ModelSpec {
     /// This model's per-layer cache storage (`0=q8,20-27=q6` or `uniform`), in place of `runtime.paged_cache`'s.
     #[serde(default)]
     pub paged_cache_layers: Option<PagedCacheLayers>,
+    /// This model's attention K/V in pinned host memory (or not), in place of `runtime.paged_cache`'s.
+    #[serde(default)]
+    pub paged_kv_on_host: Option<bool>,
     /// Speculative decoding for this model; `runtime.mtp` applies to the first model only.
     #[serde(default)]
     pub mtp: Option<MtpSpec>,
@@ -285,6 +288,7 @@ impl ModelSpec {
         config.paged_context_len = self.paged_context_len;
         config.paged_cache_type = self.paged_cache_type;
         config.paged_cache_layers = self.paged_cache_layers;
+        config.paged_kv_on_host = self.paged_kv_on_host;
         config.max_seqs = self.max_seqs;
         config.lazy = self.lazy;
         config.pinned = self.pinned;
@@ -519,6 +523,11 @@ pub struct PagedCacheSpec {
     /// first cached layer) names as sensitive at higher widths.
     #[serde(default)]
     pub cache_layers: PagedCacheLayers,
+    /// The model's attention K/V in pinned host memory the GPU reads over the bus (CUDA): the context is sized to the
+    /// host's memory and the model's window, and layers a component keeps beside them (QSA's indexer keys) stay in
+    /// VRAM. Attention reads cost bus bandwidth: QSA models gather their selected cells each step.
+    #[serde(default)]
+    pub kv_on_host: bool,
 }
 
 /// MTP speculative decoding, drafting with an assistant model or the head built into the checkpoint.
@@ -969,6 +978,7 @@ impl EngineSpec {
             .with_paged_attn_block_size_optional(paged.block_size)
             .with_paged_attn_cache_type(paged.cache_type)
             .with_paged_cache_layers(paged.cache_layers)
+            .with_paged_kv_on_host(paged.kv_on_host)
             .with_mtp_config_optional(runtime.mtp.map(MtpSpec::into_config).transpose()?)
             .with_anymoe_optional(self.anymoe);
         let agentic = self.agentic;

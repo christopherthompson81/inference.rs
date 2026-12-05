@@ -226,6 +226,35 @@ impl CudaDevice {
         })
     }
 
+    /// `len` elements of `dtype` in pinned host memory mapped into this device, unset: kernels read and write it over
+    /// the bus, so a large buffer read a little at a time (a KV cache whose attention gathers a few cells) leaves VRAM.
+    /// # Safety
+    /// The memory is unset.
+    pub unsafe fn empty_mapped_host(&self, len: usize, dtype: crate::DType) -> Result<CudaStorage> {
+        let stream = self.cuda_stream();
+        macro_rules! mapped {
+            ($ty:ty, $variant:ident) => {{ CudaStorageSlice::$variant(unsafe { stream.alloc_mapped_host::<$ty>(len) }.w()?) }};
+        }
+        let slice = match dtype {
+            crate::DType::U8 => mapped!(u8, U8),
+            crate::DType::BF16 => mapped!(half::bf16, BF16),
+            crate::DType::F16 => mapped!(half::f16, F16),
+            crate::DType::F32 => mapped!(f32, F32),
+            crate::DType::F8E4M3 => mapped!(float8::F8E4M3, F8E4M3),
+            dtype => {
+                return Err(CudaError::UnsupportedDtype {
+                    dtype,
+                    op: "empty_mapped_host",
+                }
+                .into());
+            }
+        };
+        Ok(CudaStorage {
+            slice,
+            device: self.clone(),
+        })
+    }
+
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn alloc<T: cudarc::driver::DeviceRepr>(
         &self,

@@ -140,6 +140,7 @@ impl DecoderCore {
                 args.silent,
                 None,
                 args.max_kv_tokens,
+                paged_attn_config.kv_on_host,
             )?;
             let cache_engine = CacheEngine::new(
                 args.model.config.as_ref(),
@@ -147,6 +148,7 @@ impl DecoderCore {
                 args.dtype,
                 &args.device,
                 layer_devices,
+                paged_attn_config.kv_on_host,
             )?;
             (Some(cache_config), Some(cache_engine))
         } else {

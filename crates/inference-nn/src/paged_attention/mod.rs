@@ -272,6 +272,9 @@ pub struct PagedAttentionConfig {
     pub speculative_auto_depth: bool,
     /// A drafter's KV windows, reserved for the sequences the recurrent pool fits rather than the requested ones.
     pub drafter_windows: Option<DrafterWindows>,
+    /// The model's own attention K/V in pinned host memory the GPU reads over the bus (CUDA), sized to the host's
+    /// memory and the model's context; only layers a component keeps beside them (QSA's indexer keys) stay in VRAM.
+    pub kv_on_host: bool,
 }
 
 /// A drafter's KV window pool: one window per live sequence and per retained prefix, `reserved_bytes` of it already in
@@ -335,6 +338,7 @@ impl PagedAttentionConfig {
             speculative_query_rows: 1,
             speculative_auto_depth: false,
             drafter_windows: None,
+            kv_on_host: false,
         })
     }
 
@@ -409,6 +413,11 @@ impl PagedAttentionConfig {
 
     pub fn with_cache_layers(mut self, cache_layers: PagedCacheLayers) -> Self {
         self.cache_layers = cache_layers;
+        self
+    }
+
+    pub fn with_kv_on_host(mut self, kv_on_host: bool) -> Self {
+        self.kv_on_host = kv_on_host;
         self
     }
 
@@ -488,6 +497,9 @@ pub enum MemoryGpuConfig {
 
 // Metal's paged kernel instantiates these; fattn's paged path needs a power of two
 const SUPPORTED_BLOCK_SIZE: &[usize] = &[8, 16, 32];
+// pinned host K/V takes at most this fraction (1 / n) of the host's free memory: pinned pages leave the page cache, which
+// holds a GGUF's host-side tensors (an n-gram table) the CPU reads every step
+const HOST_KV_SHARE_OF_FREE_MEMORY: usize = 2;
 
 // Weight-loading transients freed into the stream-ordered pool are fragmented and cannot back the
 // large contiguous KV tensors; return them to the driver before sizing and allocating the cache.
@@ -523,8 +535,19 @@ pub fn kv_bytes_per_token(
     device: &Device,
     config: &dyn ModelConfigLike,
 ) -> (usize, usize) {
+    kv_bytes_per_token_in(plan, dtype, device, config, 0..config.num_layers())
+}
+
+// As `kv_bytes_per_token`, over `layers` only.
+fn kv_bytes_per_token_in(
+    plan: &CachePlan,
+    dtype: DType,
+    device: &Device,
+    config: &dyn ModelConfigLike,
+    layers: std::ops::Range<usize>,
+) -> (usize, usize) {
     let dtype = cache_engine::cache_activation_dtype(dtype, device);
-    let numerator = (0..config.num_layers())
+    let numerator = layers
         .filter_map(|idx| {
             let elements = config.layer_kv_cache_elements_per_token(idx)?;
             let (num, den) = plan.layers.get(idx)?.bytes_per_value(dtype);
@@ -590,6 +613,7 @@ pub fn calculate_cache_config(
     silent: bool,
     model_weight_size_in_bytes: Option<usize>,
     max_num_tokens: Option<usize>,
+    kv_on_host: bool,
 ) -> anyhow::Result<CacheConfig> {
     let dtype = cache_engine::cache_activation_dtype(dtype, device);
     let block_size = block_size.unwrap_or(DEFAULT_PAGED_ATTENTION_BLOCK_SIZE);
@@ -624,7 +648,55 @@ pub fn calculate_cache_config(
             .map_err(anyhow::Error::msg)?;
     }
     let model_dtype = dtype;
-    let token_bytes = kv_bytes_per_token(&plan, dtype, device, config);
+    let kv_on_host = kv_on_host && device.is_cuda();
+    let all_layers = 0..config.num_layers();
+    // with the model's own K/V on the host, the device holds only the layers after them
+    let token_bytes = if kv_on_host {
+        kv_bytes_per_token_in(
+            &plan,
+            dtype,
+            device,
+            config,
+            own_layers..config.num_layers(),
+        )
+    } else {
+        kv_bytes_per_token_in(&plan, dtype, device, config, all_layers)
+    };
+    let host_token_bytes =
+        kv_on_host.then(|| kv_bytes_per_token_in(&plan, dtype, device, config, 0..own_layers));
+    let host_blocks = host_token_bytes
+        .map(|host_token_bytes| -> anyhow::Result<usize> {
+            let budget =
+                MemoryUsage.query(&Device::Cpu)?.available() / HOST_KV_SHARE_OF_FREE_MEMORY;
+            // the model's window: more pinned memory than one sequence could fill only shrinks the page cache
+            let context = config.max_seq_len().div_ceil(block_size) + 1;
+            Ok(mb_to_blocks!(budget, host_token_bytes, block_size).min(context))
+        })
+        .transpose()?;
+    let log_host = |blocks: usize| {
+        if let Some(host_token_bytes) = host_token_bytes
+            && !silent
+        {
+            info!(
+                "Attention K/V in pinned host memory: {} MB for {} tokens",
+                ctxt_to_blocks!(blocks * block_size, host_token_bytes) / SIZE_IN_MB,
+                blocks.saturating_sub(1) * block_size
+            );
+        }
+    };
+    // no layer in device memory: the host's share bounds the blocks
+    if let Some(host_blocks) = host_blocks
+        && token_bytes.0 == 0
+    {
+        log_host(host_blocks);
+        return Ok(CacheConfig {
+            block_size,
+            num_gpu_blocks: host_blocks,
+            cache_type,
+            layer_types: plan.layers,
+            kv_cache_group_ids: config.kv_cache_group_ids(),
+        });
+    }
     // no attention layer, so the blocks hold no KV: the context bounds them, not memory
     if token_bytes.0 == 0 {
         let num_gpu_blocks = config.max_seq_len().div_ceil(block_size) + 1;
@@ -785,13 +857,15 @@ pub fn calculate_cache_config(
         }
     }
 
-    let num_gpu_blocks = mb_to_blocks!(mem_gpu * SIZE_IN_MB, token_bytes, block_size);
+    let num_gpu_blocks = mb_to_blocks!(mem_gpu * SIZE_IN_MB, token_bytes, block_size)
+        .min(host_blocks.unwrap_or(usize::MAX));
     if num_gpu_blocks == 0 {
         anyhow::bail!(
             "Num GPU blocks is 0. This means there is not enough memory. Either reduce the memory amount/utilization/context size or disable PagedAttention."
         );
     }
 
+    log_host(num_gpu_blocks);
     if !silent {
         let available_context_tokens = num_gpu_blocks.saturating_sub(1) * block_size;
         info!("Allocating {mem_gpu} MB for PagedAttention KV cache per GPU");
