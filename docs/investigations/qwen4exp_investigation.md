@@ -3144,3 +3144,34 @@ host K/V plain / DFlash 2      398K / 265K       1,048,576 / 1,048,576 (window; 
 User observation during the 262K run: GPU utilization drops to 0 for stretches between bursts (seen shorter runs too).
 Run 101's 64K profile agrees: host prefill 18.8 s idle of 51 s, VRAM 9.5 s of 37 s. Next run looks at what the host
 does in those gaps.
+
+## Run 103 - 2026-12-06 17:00
+
+Question: why does GPU utilization drop to 0 for seconds during long prefills (user, nvtop; worst at 262K)?
+
+64K host prefill under nsys: busy 23.9 of 25.1 s; only a 0.9 s gap before the first chunk. Not visible at 64K.
+262K (4x the 64K prompt), host K/V + DFlash 2, findings in order:
+1. Staging fallback (`no VRAM to stage` warning, rows=1 width=8064): QSA's masked prefill staged and masked over the
+   whole block table, which for a prompt already lists every later chunk's pages; late in the prompt it no longer fit
+   and attention read the host in place (30-40 s no-progress stretches). Fix: `PagedAttention::selected_table` cuts
+   the table to the longest row's tokens and the mask width (`n_kv`) follows it. 16K scores unchanged (0.04796), host
+   16K chunk 10.8 -> 8.7 s (VRAM 8.4). A first version cut only the staging and failed `fattn mask [1,128,4096] does
+   not fit (1,128,3072)`.
+2. Engine thread blocked in `cuMemcpyDtoHAsync` (11.5 s of a 40 s late window): the prefix store's write-through
+   copies new blocks to pageable host memory, 336 MB at 0.04 GB/s (same copy in isolation: 2.4 GB/s). Kernel
+   compaction: 69 stalls / 5 s inside no-progress stretches vs 21 during progress; the only `hg` (MADV_HUGEPAGE)
+   region in the server is mimalloc's 1 GB arena; THP defrag=madvise, so its faults compact. Runs got slower in a row
+   (307, 523, 620 s) as host memory fragmented.
+3. An OOM late in one 262K run: staging allocated fresh K/V buffers per layer per chunk, each chunk's larger; the
+   stream-ordered pool fragmented. Fix: one buffer pair (and the page order range) per stream, grown by 1/4.
+
+```
+262K prompt, host K/V + DFlash 2      first token   no-progress 5 s intervals   compact_stall delta
+before (Run 102)                      440 s         many                        -
+table cut, THP on                     307-620 s     5-15                        +16,236 (one run)
+table cut + staging reuse, THP on     338 s         9 (50 s)                    +16,236
+same, MIMALLOC_ALLOW_THP=0            273 s         0                           0
+same, CLI prctl(PR_SET_THP_DISABLE)   273 s         0                           0
+```
+The CLI now disables THP at start unless MIMALLOC_ALLOW_THP is set (the C ABI library leaves its host process
+alone). Not measured: whether THP off costs a CPU-heavy workload (CPU expert kernels, CPU speech).
