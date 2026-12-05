@@ -348,6 +348,35 @@ unsafe extern "C" fn fill_landed(data: *mut std::ffi::c_void) {
 }
 
 impl Shared {
+    // At load, the cache's slots take the layer's first experts: an empty cache would make the first prompt stage
+    // nearly every expert over the bus, and decode's LRU soon trades the cold ones for the hot
+    fn fill_every_slot(&self, stream: &Arc<CudaStream>) -> Result<()> {
+        let slots = self.cache[0].kernel_shape().dims()[0];
+        let experts = self.host[0].dims()[0];
+        let filled = (MISS_SLOT as usize + 1..slots)
+            .zip(0..experts)
+            .collect::<Vec<_>>();
+        for &(slot, expert) in &filled {
+            for (host, cache) in self.host.iter().zip(&self.cache) {
+                let size = host.expert_bytes();
+                // SAFETY: host experts live as long as the layer, and no step reads the cache before the sync below
+                unsafe { cache.fill_async(slot, &host.bytes()[expert * size..][..size], stream) }
+                    .map_err(|err| err.context("expert cache initial fill"))?;
+            }
+        }
+        stream
+            .synchronize()
+            .map_err(inference_tensor::Error::wrap)?;
+        let mut state = self.state.lock().expect("expert cache poisoned");
+        let table = self.table();
+        for (slot, expert) in filled {
+            state.expert_in[slot] = Some(expert);
+            state.slot_of[expert] = Some(slot);
+            table[expert] = u32::try_from(slot).expect("slot ids fit u32");
+        }
+        Ok(())
+    }
+
     // a fill that never queued: its slot goes back to the free pool instead of staying pending
     fn release(&self, slot: usize, expert: usize) {
         let mut state = self.state.lock().expect("expert cache poisoned");
@@ -611,6 +640,7 @@ impl OffloadedExperts {
             gate,
             topk,
         });
+        shared.fill_every_slot(&stream)?;
         doorbell().register(shared.clone());
         Ok(Self {
             shared,
