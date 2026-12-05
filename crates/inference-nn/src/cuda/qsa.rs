@@ -635,6 +635,174 @@ pub fn qsa_decode_plan(
     )
 }
 
+struct QsaScores {
+    rows_per_seq: usize,
+    scale: f32,
+}
+
+#[cfg(feature = "cuda")]
+fn qsa_dtype_code(dtype: DType) -> Result<i32> {
+    Ok(match dtype {
+        DType::F16 => 0,
+        DType::BF16 => 1,
+        DType::F32 => 2,
+        _ => inference_tensor::bail!("QSA scores take f16, bf16 or f32, got {dtype:?}"),
+    })
+}
+
+impl CustomOp3 for QsaScores {
+    fn name(&self) -> &'static str {
+        "qsa-scores"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        inference_tensor::bail!("qsa_scores runs its tensor-op form off CUDA")
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        q: &inference_tensor::CudaStorage,
+        q_l: &Layout,
+        keys: &inference_tensor::CudaStorage,
+        keys_l: &Layout,
+        cells: &inference_tensor::CudaStorage,
+        cells_l: &Layout,
+    ) -> Result<(inference_tensor::CudaStorage, Shape)> {
+        use inference_tensor::backend::BackendStorage;
+        use inference_tensor::cuda_backend::cudarc::driver::{DevicePtr, DevicePtrMut};
+
+        let (rows, heads, d) = q_l.shape().dims3()?;
+        let (_, key_d) = keys_l.shape().dims2()?;
+        let (_, pools) = cells_l.shape().dims2()?;
+        if key_d != d || !q_l.is_contiguous() || !keys_l.is_contiguous() || !cells_l.is_contiguous()
+        {
+            inference_tensor::bail!(
+                "qsa_scores takes contiguous (rows, heads, d) queries, (cells, d) keys and (seqs, pools) cells"
+            );
+        }
+        let device = q.device();
+        let stream = device.cuda_stream();
+        let cells_slice = cells
+            .as_cuda_slice::<u32>()?
+            .slice(cells_l.start_offset()..);
+        let (cells_ptr, cells_guard) = cells_slice.device_ptr(&stream);
+        let mut scores = unsafe { device.alloc::<f32>(rows * pools)? };
+        let (scores_ptr, scores_guard) = scores.device_ptr_mut(&stream);
+        let int = |value: usize| i32::try_from(value).map_err(inference_tensor::Error::wrap);
+        let status = with_raw_ptr(q, q_l, &stream, |q_ptr| {
+            with_raw_ptr(keys, keys_l, &stream, |keys_ptr| {
+                Ok(unsafe {
+                    super::ffi::qsa_scores(
+                        q_ptr as *const core::ffi::c_void,
+                        qsa_dtype_code(q.dtype())?,
+                        keys_ptr as *const core::ffi::c_void,
+                        qsa_dtype_code(keys.dtype())?,
+                        cells_ptr as *const u32,
+                        scores_ptr as *mut f32,
+                        int(rows)?,
+                        int(self.rows_per_seq)?,
+                        int(heads)?,
+                        int(d)?,
+                        int(pools)?,
+                        self.scale,
+                        stream.cu_stream() as i64,
+                    )
+                })
+            })
+        })?;
+        drop(scores_guard);
+        drop(cells_guard);
+        if status != 0 {
+            inference_tensor::bail!("{} failed with status {status}", self.name());
+        }
+        Ok((
+            inference_tensor::CudaStorage::wrap_cuda_slice(scores, device.clone()),
+            Shape::from((rows, pools)),
+        ))
+    }
+}
+
+// Calls `f` with a storage's device pointer at the layout's offset, whatever its float dtype.
+#[cfg(feature = "cuda")]
+fn with_raw_ptr<R>(
+    storage: &inference_tensor::CudaStorage,
+    layout: &Layout,
+    stream: &std::sync::Arc<inference_tensor::cuda_backend::cudarc::driver::CudaStream>,
+    f: impl FnOnce(u64) -> Result<R>,
+) -> Result<R> {
+    use inference_tensor::backend::BackendStorage;
+    use inference_tensor::cuda_backend::cudarc::driver::DevicePtr;
+    macro_rules! call {
+        ($ty:ty) => {{
+            let slice = storage
+                .as_cuda_slice::<$ty>()?
+                .slice(layout.start_offset()..);
+            let (ptr, guard) = slice.device_ptr(stream);
+            let out = f(ptr);
+            drop(guard);
+            out
+        }};
+    }
+    match storage.dtype() {
+        DType::F16 => call!(half::f16),
+        DType::BF16 => call!(half::bf16),
+        DType::F32 => call!(f32),
+        dtype => inference_tensor::bail!("QSA scores take f16, bf16 or f32, got {dtype:?}"),
+    }
+}
+
+/// QSA's indexer scores, `(rows, pools)` f32: for each query row of `q` (`(rows, heads, d)`, `rows_per_seq` rows a
+/// sequence) and each pool cell of its sequence in `cells` (`(seqs, pools)` u32), `scale` times the sum over heads of
+/// relu(q_h . key), each key a row of `keys` (`(cells, d)`, a single-head cache viewed as rows). CUDA reads the keys
+/// in place; other devices gather them and run the same sums as tensor ops.
+pub fn qsa_scores(
+    q: &Tensor,
+    keys: &Tensor,
+    cells: &Tensor,
+    rows_per_seq: usize,
+    scale: f32,
+) -> Result<Tensor> {
+    if cells.dtype() != DType::U32 {
+        inference_tensor::bail!("QSA scores take u32 pool cells");
+    }
+    if q.device().is_cuda() {
+        return q.contiguous()?.apply_op3_no_bwd(
+            &keys.contiguous()?,
+            &cells.contiguous()?,
+            &QsaScores {
+                rows_per_seq,
+                scale,
+            },
+        );
+    }
+    let (rows, heads, d) = q.dims3()?;
+    let (seqs, pools) = cells.dims2()?;
+    let pooled = keys
+        .index_select(&cells.flatten_all()?, 0)?
+        .reshape((seqs, pools, d))?
+        .to_dtype(DType::F32)?
+        .transpose(1, 2)?
+        .contiguous()?;
+    let q = q
+        .reshape((seqs, rows_per_seq * heads, d))?
+        .to_dtype(DType::F32)?;
+    (q.matmul(&pooled)?
+        .relu()?
+        .reshape((seqs, rows_per_seq, heads, pools))?
+        .sum(2)?
+        * f64::from(scale))?
+    .reshape((rows, pools))
+}
+
 #[cfg(test)]
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 mod tests {
@@ -705,9 +873,47 @@ mod tests {
             cuda_cells_match_the_reference,
             cuda_decode_plan_matches_the_reference,
             cuda_gather_matches_the_reference,
+            cuda_scores_match_the_tensor_ops,
             cuda_selection_matches_the_reference
         ]
     );
+
+    // the fused kernel against the CPU tensor-op form, for bf16 queries and keys and two sequences of three rows
+    #[cfg(feature = "cuda")]
+    fn cuda_scores_match_the_tensor_ops() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let (seqs, rows_per_seq, heads, d, n_cells, pools) = (2, 3, 4, 128, 97, 40);
+        let q = Tensor::randn(0f32, 1., (seqs * rows_per_seq, heads, d), &Device::Cpu)?
+            .to_dtype(DType::BF16)?;
+        let keys = Tensor::randn(0f32, 1., (n_cells, d), &Device::Cpu)?.to_dtype(DType::BF16)?;
+        let cells = (0..seqs * pools)
+            .map(|i| ((i * 37) % n_cells) as u32)
+            .collect::<Vec<_>>();
+        let cells = Tensor::from_vec(cells, (seqs, pools), &Device::Cpu)?;
+        let scale = 1. / (d as f32).sqrt();
+        let expected = qsa_scores(&q, &keys, &cells, rows_per_seq, scale)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let actual = qsa_scores(
+            &q.to_device(&device)?,
+            &keys.to_device(&device)?,
+            &cells.to_device(&device)?,
+            rows_per_seq,
+            scale,
+        )?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+        assert_eq!(actual.len(), expected.len());
+        for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+            assert!(
+                (a - e).abs() <= 1e-4 * (1. + e.abs()),
+                "score {i}: {a} vs {e}"
+            );
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "cuda")]
     fn cuda_decode_plan_matches_the_reference() -> Result<()> {

@@ -213,6 +213,21 @@ inference_tensor::kernel_library! {
             hidden: i32,
             stream: i64,
         ) -> i32;
+        pub fn qsa_scores(
+            q: *const c_void,
+            q_dtype: i32,
+            keys: *const c_void,
+            key_dtype: i32,
+            cells: *const u32,
+            scores: *mut f32,
+            rows: i32,
+            rows_per_seq: i32,
+            heads: i32,
+            d: i32,
+            pools: i32,
+            scale: f32,
+            stream: i64,
+        ) -> i32;
         pub fn qsa_decode_plan(
             table: *const u32,
             context_lens: *const u32,

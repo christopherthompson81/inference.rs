@@ -1,3 +1,4 @@
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -316,7 +317,102 @@ __global__ void qsa_decode_plan_kernel(const uint32_t *__restrict__ table,
   }
 }
 
+constexpr int kQsaScoreWarps = 8;
+constexpr int kQsaMaxHeads = 16;
+
+__device__ __forceinline__ float qsa_float(float v) { return v; }
+__device__ __forceinline__ float qsa_float(__half v) { return __half2float(v); }
+__device__ __forceinline__ float qsa_float(__nv_bfloat16 v) { return __bfloat162float(v); }
+
+// Each pool's indexer score for each query row, scale * sum over heads of relu(q_h . key), the key a cache row read
+// through `cells`: one warp per (row, pool), the row's queries staged in shared memory as f32.
+template <typename Q, typename K>
+__global__ void qsa_scores_kernel(const Q *__restrict__ q, const K *__restrict__ keys,
+                                  const uint32_t *__restrict__ cells, float *__restrict__ scores,
+                                  int rows_per_seq, int heads, int d, int pools, float scale) {
+  extern __shared__ float qs[];
+  const int row = blockIdx.y;
+  const Q *row_q = q + static_cast<int64_t>(row) * heads * d;
+  for (int i = threadIdx.x; i < heads * d; i += blockDim.x) {
+    qs[i] = qsa_float(row_q[i]);
+  }
+  __syncthreads();
+  const int lane = threadIdx.x % kQsaWarp;
+  const int pool = blockIdx.x * kQsaScoreWarps + threadIdx.x / kQsaWarp;
+  if (pool >= pools) {
+    return;
+  }
+  const int seq = row / rows_per_seq;
+  const K *key = keys + static_cast<int64_t>(cells[static_cast<int64_t>(seq) * pools + pool]) * d;
+  float acc[kQsaMaxHeads];
+#pragma unroll
+  for (int h = 0; h < kQsaMaxHeads; ++h) {
+    acc[h] = 0.0f;
+  }
+  for (int i = lane; i < d; i += kQsaWarp) {
+    const float k = qsa_float(key[i]);
+#pragma unroll
+    for (int h = 0; h < kQsaMaxHeads; ++h) {
+      if (h < heads) {
+        acc[h] = fmaf(qs[h * d + i], k, acc[h]);
+      }
+    }
+  }
+  float total = 0.0f;
+#pragma unroll
+  for (int h = 0; h < kQsaMaxHeads; ++h) {
+    if (h < heads) {
+      float v = acc[h];
+#pragma unroll
+      for (int o = kQsaWarp / 2; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, o);
+      }
+      total += fmaxf(v, 0.0f);
+    }
+  }
+  if (lane == 0) {
+    scores[static_cast<int64_t>(row) * pools + pool] = total * scale;
+  }
+}
+
+template <typename Q, typename K>
+int qsa_scores_launch(const void *q, const void *keys, const uint32_t *cells, float *scores, int rows,
+                      int rows_per_seq, int heads, int d, int pools, float scale, cudaStream_t stream) {
+  const dim3 grid((pools + kQsaScoreWarps - 1) / kQsaScoreWarps, rows);
+  const size_t smem = static_cast<size_t>(heads) * d * sizeof(float);
+  qsa_scores_kernel<Q, K><<<grid, kQsaScoreWarps * kQsaWarp, smem, stream>>>(
+      static_cast<const Q *>(q), static_cast<const K *>(keys), cells, scores, rows_per_seq, heads, d, pools, scale);
+  return static_cast<int>(cudaGetLastError());
+}
+
+template <typename Q>
+int qsa_scores_keys(int key_dtype, const void *q, const void *keys, const uint32_t *cells, float *scores, int rows,
+                    int rows_per_seq, int heads, int d, int pools, float scale, cudaStream_t stream) {
+  switch (key_dtype) {
+  case 0: return qsa_scores_launch<Q, __half>(q, keys, cells, scores, rows, rows_per_seq, heads, d, pools, scale, stream);
+  case 1: return qsa_scores_launch<Q, __nv_bfloat16>(q, keys, cells, scores, rows, rows_per_seq, heads, d, pools, scale, stream);
+  case 2: return qsa_scores_launch<Q, float>(q, keys, cells, scores, rows, rows_per_seq, heads, d, pools, scale, stream);
+  default: return static_cast<int>(cudaErrorInvalidValue);
+  }
+}
+
 } // namespace
+
+// Dtype codes: 0 f16, 1 bf16, 2 f32. `q` is (rows, heads, d), `keys` (cells, d), `cells` (rows / rows_per_seq, pools).
+extern "C" int qsa_scores(const void *q, int q_dtype, const void *keys, int key_dtype, const uint32_t *cells,
+                          float *scores, int rows, int rows_per_seq, int heads, int d, int pools, float scale,
+                          int64_t stream) {
+  if (heads > kQsaMaxHeads) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  switch (q_dtype) {
+  case 0: return qsa_scores_keys<__half>(key_dtype, q, keys, cells, scores, rows, rows_per_seq, heads, d, pools, scale, s);
+  case 1: return qsa_scores_keys<__nv_bfloat16>(key_dtype, q, keys, cells, scores, rows, rows_per_seq, heads, d, pools, scale, s);
+  case 2: return qsa_scores_keys<float>(key_dtype, q, keys, cells, scores, rows, rows_per_seq, heads, d, pools, scale, s);
+  default: return static_cast<int>(cudaErrorInvalidValue);
+  }
+}
 
 extern "C" int qsa_decode_plan(const uint32_t *table,
                                const uint32_t *context_lens, uint32_t *plan,

@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use inference_nn::cuda::qsa::{
-    QSA_PADDED_ROW, qsa_cells_width, qsa_decode_plan, qsa_select_cells, qsa_select_mask,
+    QSA_PADDED_ROW, qsa_cells_width, qsa_decode_plan, qsa_scores, qsa_select_cells, qsa_select_mask,
 };
 use inference_quant::{QuantMethod, ShardedVarBuilder};
 use inference_tensor::{D, DType, Device, Result, Tensor};
@@ -273,27 +273,17 @@ impl QsaIndexer {
         let device = query.device();
         let d = self.cfg.head_dim;
         let (b, heads, s, _) = q_index.dims4()?;
-        let pools = selection.pool_cells.dim(1)?;
-        let pooled = cache_rows(input.cache.1, d)?
-            .index_select(&selection.pool_cells.to_device(device)?.flatten_all()?, 0)?
-            .reshape((b, pools, d))?
-            .to_dtype(DType::F32)?
-            .transpose(1, 2)?
-            .contiguous()?;
+        let keys = cache_rows(input.cache.1, d)?;
+        let pool_cells = selection.pool_cells.to_device(device)?;
         let positions = selection.positions.to_device(device)?;
-        let scale = 1. / (d as f64).sqrt();
+        let scale = (1. / (d as f64).sqrt()) as f32;
         let scores = |start: usize, rows: usize| -> Result<Tensor> {
             let q = q_index
                 .narrow(2, start, rows)?
                 .transpose(1, 2)?
-                .reshape((b, rows * heads, d))?
-                .to_dtype(DType::F32)?;
-            (q.matmul(&pooled)?
-                .relu()?
-                .reshape((b, rows, heads, pools))?
-                .sum(2)?
-                * scale)?
-                .reshape((b * rows, pools))
+                .contiguous()?
+                .reshape((b * rows, heads, d))?;
+            qsa_scores(&q, &keys, &pool_cells, rows, scale)
         };
         let k = self.cfg.budget / self.cfg.compress_ratio;
         if let Some(gather) = &selection.gather {
