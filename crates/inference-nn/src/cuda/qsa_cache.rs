@@ -248,3 +248,81 @@ pub fn gather_cells(
     };
     Ok((gather(key_cache, &cache.k)?, gather(value_cache, &cache.v)?))
 }
+
+/// Whether `tensor`'s memory is host memory mapped into its CUDA device (a host K/V).
+pub fn is_host_mapped(tensor: &Tensor) -> bool {
+    use inference_tensor::cuda::cudarc::driver::sys;
+    let Device::Cuda(cuda) = tensor.device() else {
+        return false;
+    };
+    let Ok(ptr) = any_ptr(tensor, &cuda.cuda_stream()) else {
+        return false;
+    };
+    let mut memory_type: u32 = 0;
+    // SAFETY: a valid device pointer and an attribute of u32 size
+    let status = unsafe {
+        sys::cuPointerGetAttribute(
+            (&raw mut memory_type).cast(),
+            sys::CUpointer_attribute::CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+            ptr,
+        )
+    };
+    status == sys::CUresult::CUDA_SUCCESS
+        && memory_type == sys::CUmemorytype::CU_MEMORYTYPE_HOST as u32
+}
+
+/// A host K/V layer's pages that `table` (`(rows, width)`) names, copied whole into VRAM for one attention, with the
+/// table that reads the copy; `None` for a cache in VRAM, or when the copy does not fit (attention then reads the host
+/// in place). Attention re-reads K/V rows tile by tile, which costs little in VRAM and a great deal over the bus.
+pub fn staged(
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    table: &Tensor,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    if !is_host_mapped(key_cache) {
+        return Ok(None);
+    }
+    let device = key_cache.device();
+    let Device::Cuda(cuda) = device else {
+        return Ok(None);
+    };
+    let stream = cuda.cuda_stream();
+    let (rows, width) = table.dims2()?;
+    let pages = table.flatten_all()?.to_dtype(DType::U32)?.contiguous()?;
+    let stage = |cache: &Tensor| -> Result<Option<Tensor>> {
+        let (_, heads, block_size, row) = cache.dims4()?;
+        let out = match Tensor::zeros(
+            (rows * width, heads, block_size, row),
+            cache.dtype(),
+            device,
+        ) {
+            Ok(out) => out,
+            Err(error) if error.to_string().contains("OUT_OF_MEMORY") => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let page_bytes = heads * block_size * row * cache.dtype().size_in_bytes();
+        let status = unsafe {
+            super::ffi::stage_pages(
+                any_ptr(cache, &stream)? as *const core::ffi::c_void,
+                tensor_ptr::<u32>(&pages, &stream)? as *const u32,
+                any_ptr(&out, &stream)? as *mut core::ffi::c_void,
+                int(rows * width)?,
+                int(page_bytes)?,
+                stream.cu_stream() as i64,
+            )
+        };
+        check(status, "stage_pages")?;
+        Ok(Some(out))
+    };
+    let (Some(k), Some(v)) = (stage(key_cache)?, stage(value_cache)?) else {
+        return Ok(None);
+    };
+    let staged_table = Tensor::arange(
+        0u32,
+        u32::try_from(rows * width).map_err(inference_tensor::Error::wrap)?,
+        device,
+    )?
+    .reshape((rows, width))?
+    .to_dtype(table.dtype())?;
+    Ok(Some((k, v, staged_table)))
+}

@@ -332,6 +332,13 @@ impl QsaIndexer {
                 .transpose(1, 2);
         }
         let seq_lens = selection.seq_lens.to_device(device)?;
+        // a host K/V's pages staged once for every slice
+        let staged =
+            paged_attn.stage_for_selected(key_cache, value_cache, input_metadata, device)?;
+        let (key_cache, value_cache, block_table) = match &staged {
+            Some((k, v, table)) => (k, v, Some(table)),
+            None => (key_cache, value_cache, None),
+        };
         let mut outputs = Vec::with_capacity(s.div_ceil(QSA_QUERY_SLICE));
         for start in (0..s).step_by(QSA_QUERY_SLICE) {
             let rows = QSA_QUERY_SLICE.min(s - start);
@@ -352,7 +359,7 @@ impl QsaIndexer {
                 input_metadata,
                 seq_lens: &seq_lens,
                 sdpa_params,
-                block_table: None,
+                block_table,
             })?);
         }
         Tensor::cat(&outputs, 2)

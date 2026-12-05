@@ -255,6 +255,14 @@ inference_tensor::kernel_library! {
             stream: i64,
         ) -> i32;
         pub fn qsa_cache_clear(owner: *mut u32, slots: i32, stream: i64) -> i32;
+        pub fn stage_pages(
+            cache: *const c_void,
+            pages: *const u32,
+            out: *mut c_void,
+            n_pages: i32,
+            page_bytes: i32,
+            stream: i64,
+        ) -> i32;
         pub fn qsa_index_queries(
             q: *const c_void,
             dtype: i32,

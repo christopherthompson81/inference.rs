@@ -82,8 +82,18 @@ __device__ __forceinline__ void quantize_group(float x, uint8_t *row, int group,
   }
   if (lane % VALUES_PER_CHUNK == 0) {
     uint8_t *dst = row + (group * (GROUP / VALUES_PER_CHUNK) + lane / VALUES_PER_CHUNK) * bits;
-    for (int b = 0; b < bits; ++b) {
-      dst[b] = uint8_t(packed >> (8 * b));
+    // whole words where aligned (a row's stride need not be): a host cache takes one bus write a word, not one a byte
+    const auto addr = reinterpret_cast<uintptr_t>(dst);
+    if (bits == 8 && addr % 8 == 0) {
+      *reinterpret_cast<uint64_t *>(dst) = packed;
+    } else if (bits % 4 == 0 && addr % 4 == 0) {
+      for (int w = 0; w < bits / 4; ++w) {
+        reinterpret_cast<uint32_t *>(dst)[w] = uint32_t(packed >> (32 * w));
+      }
+    } else {
+      for (int b = 0; b < bits; ++b) {
+        dst[b] = uint8_t(packed >> (8 * b));
+      }
     }
   }
   if (lane == 0) {

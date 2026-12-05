@@ -75,6 +75,10 @@ struct Args {
     #[arg(long)]
     pa_cache_type: Option<PagedCacheType>,
 
+    /// With `--pa-cache-type`, the attention K/V in pinned host memory the GPU reads over the bus.
+    #[arg(long)]
+    pa_kv_on_host: bool,
+
     /// Prefill prompts this many tokens a step (a request's own scoring pass still runs in one).
     #[arg(long)]
     prefill_chunk: Option<usize>,
@@ -150,8 +154,9 @@ async fn main() -> Result<()> {
                 builder = builder.with_moe_expert_cache(experts);
             }
             if let Some(cache_type) = args.pa_cache_type {
-                let mut paged =
-                    PagedAttentionMetaBuilder::default().with_paged_cache_type(cache_type);
+                let mut paged = PagedAttentionMetaBuilder::default()
+                    .with_paged_cache_type(cache_type)
+                    .with_kv_on_host(args.pa_kv_on_host);
                 // the cache holds the scored window whole
                 if let Some(ctx) = args.llama_cpp_ctx {
                     paged =
@@ -179,8 +184,9 @@ async fn main() -> Result<()> {
                 model_builder = model_builder.with_calibration_file(calibration_file.clone());
             }
             if let Some(cache_type) = args.pa_cache_type {
-                let mut paged =
-                    PagedAttentionMetaBuilder::default().with_paged_cache_type(cache_type);
+                let mut paged = PagedAttentionMetaBuilder::default()
+                    .with_paged_cache_type(cache_type)
+                    .with_kv_on_host(args.pa_kv_on_host);
                 if let Some(ctx) = args.llama_cpp_ctx {
                     paged =
                         paged.with_gpu_memory(MemoryGpuConfig::ContextSize(ctx + WINDOW_HEADROOM));

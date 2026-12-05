@@ -742,6 +742,7 @@ fn check_prefill_heads(c: PrefillCase, (n_head, n_head_kv): (usize, usize)) -> R
             value_cache: &v_cache,
             block_tables: &block_tables,
             query_lens: c.query_lens,
+            kv_lens: c.kv_lens,
             cu_kv: &cu_kv,
             causal: c.causal,
         })?

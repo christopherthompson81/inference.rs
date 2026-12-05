@@ -874,3 +874,39 @@ extern "C" int qsa_cache_clear(uint32_t *owner, int slots, int64_t stream) {
   return static_cast<int>(cudaMemsetAsync(owner, 0xff, static_cast<size_t>(slots) * sizeof(uint32_t),
                                           reinterpret_cast<cudaStream_t>(stream)));
 }
+
+namespace {
+// One block a staged page: page `pages[dst]` of the cache copied whole into page `dst` of `out`.
+template <typename Word>
+__global__ void stage_pages_kernel(const Word *__restrict__ cache, const uint32_t *__restrict__ pages,
+                                   Word *__restrict__ out, int page_words) {
+  const int64_t dst = blockIdx.x;
+  const int64_t src = pages[dst];
+  for (int w = threadIdx.x; w < page_words; w += blockDim.x) {
+    out[dst * page_words + w] = cache[src * page_words + w];
+  }
+}
+
+template <typename Word>
+int stage_pages_launch(const void *cache, const uint32_t *pages, void *out, int n_pages, int page_bytes,
+                       cudaStream_t stream) {
+  if (n_pages == 0) {
+    return 0;
+  }
+  stage_pages_kernel<Word><<<n_pages, 256, 0, stream>>>(static_cast<const Word *>(cache), pages,
+                                                         static_cast<Word *>(out),
+                                                         page_bytes / static_cast<int>(sizeof(Word)));
+  return static_cast<int>(cudaGetLastError());
+}
+} // namespace
+
+// Copies `n_pages` whole pages of `page_bytes` (`pages` the sources) into consecutive pages of `out`: a K/V in host
+// memory read once a step in large runs, rather than tile by tile over the bus by attention.
+extern "C" int stage_pages(const void *cache, const uint32_t *pages, void *out, int n_pages, int page_bytes,
+                           int64_t stream) {
+  const auto s = reinterpret_cast<cudaStream_t>(stream);
+  if (page_bytes % 16 == 0) {
+    return stage_pages_launch<uint4>(cache, pages, out, n_pages, page_bytes, s);
+  }
+  return stage_pages_launch<uint8_t>(cache, pages, out, n_pages, page_bytes, s);
+}
