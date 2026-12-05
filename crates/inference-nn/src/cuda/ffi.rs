@@ -55,14 +55,16 @@ inference_tensor::kernel_library! {
             dst_pitch: i64,
             stream: i64,
         ) -> i32;
-        pub fn moe_doorbell_ring(counter: *mut c_void, bell: *mut c_void, tokens: i32, stream: i64) -> i32;
-        pub fn moe_doorbell_wait(
+        pub fn moe_doorbell_add(
             counter: *const c_void,
             done: *const c_void,
             host_ys: *const c_void,
-            ys: *mut c_void,
+            out: *mut c_void,
+            out_bf16: i32,
             values: i32,
             timed_out: *mut c_void,
+            missed: *const c_void,
+            step: *mut c_void,
             stream: i64,
         ) -> i32;
         pub fn moe_split_prepare(
@@ -78,6 +80,12 @@ inference_tensor::kernel_library! {
             host_xs: *mut c_void,
             picks: i32,
             values: i32,
+            missed: *mut c_void,
+            step: *const c_void,
+            stamps: *mut c_void,
+            counter: *mut c_void,
+            bell: *mut c_void,
+            tokens: i32,
             stream: i64,
         ) -> i32;
         pub fn indexed_row_copy_bf16(

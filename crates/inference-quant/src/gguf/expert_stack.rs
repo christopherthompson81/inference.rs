@@ -18,6 +18,16 @@ const BOUNCE_PARTS: usize = 64;
 
 /// One projection's experts as their GGUF blocks in page-locked host memory mapped into the device: the CPU reads
 /// them in place, device copies from them run asynchronously, and the GPU kernels can read them over the bus.
+// Host memory a page-locked copy of experts must leave available: pinned pages are out of the OS's reach
+const PINNED_COPY_RESERVE_BYTES: u64 = 16 << 30;
+
+// Whether `bytes` more of page-locked host memory leaves the reserve available
+fn host_can_pin(bytes: usize) -> bool {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    system.available_memory() >= bytes as u64 + PINNED_COPY_RESERVE_BYTES
+}
+
 pub struct HostExpertStack {
     ty: GgufType,
     shape: Shape,
@@ -188,6 +198,12 @@ impl HostExpertStack {
                     "GGUF experts are read in place from the file mapping, page-locked",
                 );
                 HostBlocks::Mapped { blocks, shard }
+            }
+            None if host_can_pin(len) => {
+                crate::log::once_log_info(
+                    "GGUF experts are copied into page-locked host memory (the file mapping cannot be registered)",
+                );
+                return Self::new(ty, dims, blocks.bytes(), device);
             }
             None => {
                 crate::log::once_log_info(

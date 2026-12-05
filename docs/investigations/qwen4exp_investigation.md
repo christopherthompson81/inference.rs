@@ -3265,3 +3265,61 @@ before               270 s          86 tok/s       1891.9 s         54.6 tok/s
 + segmented top-k    233.5 s        97
 + shared gather      179.1 s        98 tok/s       988.5 s          81.8 tok/s
 ```
+
+## Run 108 - 2026-12-07 18:00
+
+Question: where does VRAM go with a host K/V, and what could move out to make room for higher-BPW experts?
+
+nvidia-smi around loads (R4 q8, host K/V): plain after load +21,799 MiB, peak (1.5K + 64K requests) +22,493; DFlash 2
++22,185 / +23,039 (23,707 with the desktop's 668). nsys `--cuda-memory-usage`, live allocations after a plain load:
+```
+weights ~20,030 MiB (80 x 136.5 gate/up experts, 40 x 176 down, attention/GDN/hc; one 398 MiB tensor: output)
+640 MiB  20 x 32 MiB  QSA pooled-key layers at the 1M sizing (64 B a token a layer, 640 B over the 10: not 64 B in all)
+420 MiB  30 x 14 MiB  GDN recurrent pool: 7 lanes x 2 MiB a layer (4 sequence slots + checkpoint lanes)
+170 MiB  20 x 8.5     QSA block cache
+~480 MiB              CUDA context, kernel code, cuBLAS (not allocations)
+```
+The planner's 806/838 MB reservations are estimates (DFlash adds only 386-546 MiB). The drafter is q8_0 (279 MB).
+Nothing large stays reserved for K/V in VRAM; the levers are the pooled keys (context or bits) and routed experts.
+
+Expert offload on R4 (`--moe-expert-cache N`), decode ms/token at 32K (1.5K similar):
+```
+resident 256: 8.77     240: 9.74   224: 9.73      (flat with N: per-layer overhead, not misses)
+```
+nsys, 224 vs 256: +0.47 ms/step, all in the offload path's 5 kernels per layer (doorbell wait 0.232, prepare 0.079,
+cast + add 0.113, ring 0.050; +200 launches a step).
+
+Changes: no ring when a step's picks all hit (a device miss flag; the GPU stamps hit slots' recency in mapped memory,
+the host's victim choice reads the stamps); the ring moves into prepare; wait + cast + add become one kernel adding
+the CPU's rows into the cached experts' output in place.
+```
+32K decode ms/token   before   skip    + fused
+256 resident           8.77    8.75    8.77
+240                    9.74    9.38    9.21  (+5%)
+224                    9.73    9.37    9.21  (+5%)
+192                     -      9.36    9.27  (+6%; ~4.4 GiB of experts in host memory)
+32K first token: resident 11.2 s, 224 18.5 s, 192 18.0 s (prefill stages routed experts over the bus, +64%)
+```
+
+## Run 109 - 2026-12-08 12:00
+
+Question: why does a prompt cost +64% with experts offloaded (Run 108), and can it come near resident?
+
+nsys, 32K prompt, 192 of 256 resident: 60 GB host-to-device in 33,116 copies at 10.5 GB/s (5.7 s), on the compute
+stream. ~375 MB a layer a chunk: ~214 experts staged, not 64, because the VRAM cache started empty (filled only by
+decode misses). The copies bounce through a pinned ring (the 43 GB file mapping cannot be registered: NOT_SUPPORTED).
+
+Changes, one at a time, R4 q8, host K/V, 32K (first token; decode ms/token):
+```
+                                       resident      224 resident     192 resident
+before                                 11.2 / 8.77   18.5             18.0 / 9.27
+cache filled at load (first experts)                 11.88 / ~9.0     12.75 / ~9.1
++ page-locked copy of the host experts               11.66            12.44
++ next layer prefetched on a copy stream 11.10 / 8.77 11.38 / 9.03     11.69 / 9.06
+```
+The page-locked copy only gained ~20%: the copies are ~1 MB each (an expert's projection), so they ran at ~12.5 GB/s,
+and the remaining gap was their serialization on the compute stream, which the prefetch hides (a second staging
+buffer of one layer's host experts; the copy stream waits on the buffer's last reader). New test: two offloaded
+layers, the first's prompt queues the second's experts and the second matches resident, prefetched and copied; it
+fails when the prefetch copies nothing. The page-locked copy takes ~17.5 GB of host memory (every offloaded layer's
+expert stacks), only when 16 GiB stays available after.

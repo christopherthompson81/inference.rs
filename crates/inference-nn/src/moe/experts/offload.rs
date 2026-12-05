@@ -17,7 +17,7 @@ use inference_quant::cpu_experts::{CpuExpertProjection, CpuExpertRoute, CpuExper
 use inference_quant::{
     BounceRing, DeviceExpertStack, GluActivationType, HostExpertStack, KernelWeight,
 };
-use inference_tensor::cuda::cudarc::driver::{CudaSlice, CudaStream, DevicePtr, result};
+use inference_tensor::cuda::cudarc::driver::{CudaEvent, CudaSlice, CudaStream, DevicePtr, result};
 
 use crate::cuda::mapped::{mapped_buffer, mapped_host, tensor_ptr};
 use inference_tensor::{CudaDevice, DType, Device, Result, Tensor};
@@ -62,12 +62,23 @@ impl OffloadGate {
     }
 }
 
-/// Prefill staging every offloaded layer shares on a device: room for a group of the largest layer's experts, and the
-/// pinned chunks uploads from pageable experts go through.
+/// Prefill staging every offloaded layer shares on a device: two buffers, each room for a group of the largest layer's
+/// experts, and the pinned chunks uploads from pageable experts go through. Layer `id` stages into buffer `id % 2`,
+/// while a copy stream fills the other with the next layer's host experts.
 struct Staging {
-    // a projection no offloaded layer has (the gate, when all are ungated) gets none
-    stacks: [Option<DeviceExpertStack>; PROJECTIONS],
+    // per buffer; a projection no offloaded layer has (the gate, when all are ungated) gets none
+    stacks: [[Option<DeviceExpertStack>; PROJECTIONS]; 2],
     ring: Mutex<BounceRing>,
+    copy_stream: Arc<CudaStream>,
+    buffers: Mutex<[StagingBuffer; 2]>,
+}
+
+#[derive(Default)]
+struct StagingBuffer {
+    // the layer and the experts (ascending, from slot 0) a prefetch copied in, and when the copy lands
+    prefetched: Option<(u64, Vec<usize>, CudaEvent)>,
+    // when the last pass reading the buffer is done, which a prefetch into it waits for
+    released: Option<CudaEvent>,
 }
 
 static STAGING: Mutex<Vec<(usize, Arc<Staging>)>> = Mutex::new(Vec::new());
@@ -89,8 +100,17 @@ fn staging(
             .transpose()
     };
     let staging = Arc::new(Staging {
-        stacks: [stack(0)?, stack(1)?, stack(2)?],
+        stacks: [
+            [stack(0)?, stack(1)?, stack(2)?],
+            [stack(0)?, stack(1)?, stack(2)?],
+        ],
         ring: Mutex::new(BounceRing::new(&device.cuda_stream())?),
+        copy_stream: device
+            .cuda_stream()
+            .context()
+            .new_stream()
+            .map_err(inference_tensor::Error::wrap)?,
+        buffers: Mutex::new(Default::default()),
     });
     all.push((ordinal, staging.clone()));
     Ok(staging)
@@ -104,9 +124,7 @@ struct CacheState {
     slot_of: Vec<Option<usize>>,
     // slot -> expert it holds or is receiving
     expert_in: Vec<Option<usize>>,
-    last_use: Vec<u64>,
     pending: Vec<bool>,
-    clock: u64,
 }
 
 impl CacheState {
@@ -114,17 +132,16 @@ impl CacheState {
         Self {
             slot_of: vec![None; experts],
             expert_in: vec![None; slots],
-            last_use: vec![0; slots],
             pending: vec![false; slots],
-            clock: 0,
         }
     }
 
-    // the least recently used slot no in-flight copy targets and this forward does not read
-    fn victim(&self, in_use: &[bool]) -> Option<usize> {
+    // the least recently used slot (by the steps the GPU stamped) no in-flight copy targets and this forward does not
+    // read
+    fn victim(&self, in_use: &[bool], stamps: &[u32]) -> Option<usize> {
         (0..self.expert_in.len())
             .filter(|&s| s != MISS_SLOT as usize && !in_use[s] && !self.pending[s])
-            .min_by_key(|&s| (self.expert_in[s].is_some(), self.last_use[s]))
+            .min_by_key(|&s| (self.expert_in[s].is_some(), stamps[s]))
     }
 }
 
@@ -154,8 +171,31 @@ struct Shared {
     timed_out: CudaSlice<u32>,
     // on the device: the sequence the next ring takes, which the wait compares the answer with
     counter: CudaSlice<u32>,
+    // on the device: whether this step's picks missed (only then does it ring), and the layer's step count
+    missed: CudaSlice<u32>,
+    step: CudaSlice<u32>,
+    // mapped: the step each slot was last read in, stamped by the GPU since a step without misses never rings
+    stamps: CudaSlice<u32>,
     gate: OffloadGate,
     topk: usize,
+    // creation order on the device: the layer after it is the next id there
+    id: u64,
+    ordinal: usize,
+}
+
+// Every offloaded layer in creation order, which is the model's layer order
+static LAYERS: Mutex<Vec<(u64, usize, std::sync::Weak<Shared>)>> = Mutex::new(Vec::new());
+static NEXT_LAYER_ID: AtomicU64 = AtomicU64::new(0);
+
+// The offloaded layer after `layer` on its device, while it lives
+fn next_layer(layer: &Shared) -> Option<Arc<Shared>> {
+    let mut layers = LAYERS.lock().expect("offloaded layers poisoned");
+    layers.retain(|(_, _, weak)| weak.strong_count() > 0);
+    layers
+        .iter()
+        .filter(|(id, ordinal, _)| *ordinal == layer.ordinal && *id > layer.id)
+        .min_by_key(|(id, ..)| *id)
+        .and_then(|(_, _, weak)| weak.upgrade())
 }
 
 impl Shared {
@@ -221,9 +261,11 @@ impl Shared {
         );
         let ys = mapped_host(&ex.ys, tokens * hidden);
         let mut state = self.state.lock().expect("expert cache poisoned");
-        state.clock += 1;
-        let clock = state.clock;
-        let mut in_use = vec![false; state.expert_in.len()];
+        let slots_len = state.expert_in.len();
+        let stamps = mapped_host(&self.stamps, slots_len);
+        // a filled slot counts as read now, the latest step any slot was stamped with
+        let clock = stamps.iter().copied().max().unwrap_or(0);
+        let mut in_use = vec![false; slots_len];
         let mut misses = Vec::new();
         for i in 0..picks {
             if slots[i] == MISS_SLOT {
@@ -233,9 +275,7 @@ impl Shared {
                     weight: weights[i],
                 });
             } else {
-                let slot = slots[i] as usize;
-                in_use[slot] = true;
-                state.last_use[slot] = clock;
+                in_use[slots[i] as usize] = true;
             }
         }
         ys.fill(0.0);
@@ -260,7 +300,7 @@ impl Shared {
             if state.expert_in.contains(&Some(expert)) {
                 continue;
             }
-            let Some(slot) = state.victim(&in_use) else {
+            let Some(slot) = state.victim(&in_use, stamps) else {
                 break;
             };
             pending += 1;
@@ -269,7 +309,7 @@ impl Shared {
                 self.table()[old] = MISS_SLOT;
             }
             state.expert_in[slot] = Some(expert);
-            state.last_use[slot] = clock;
+            stamps[slot] = clock;
             state.pending[slot] = true;
             in_use[slot] = true;
             fills()
@@ -346,6 +386,35 @@ unsafe extern "C" fn fill_landed(data: *mut std::ffi::c_void) {
 }
 
 impl Shared {
+    // At load, the cache's slots take the layer's first experts: an empty cache would make the first prompt stage
+    // nearly every expert over the bus, and decode's LRU soon trades the cold ones for the hot
+    fn fill_every_slot(&self, stream: &Arc<CudaStream>) -> Result<()> {
+        let slots = self.cache[0].kernel_shape().dims()[0];
+        let experts = self.host[0].dims()[0];
+        let filled = (MISS_SLOT as usize + 1..slots)
+            .zip(0..experts)
+            .collect::<Vec<_>>();
+        for &(slot, expert) in &filled {
+            for (host, cache) in self.host.iter().zip(&self.cache) {
+                let size = host.expert_bytes();
+                // SAFETY: host experts live as long as the layer, and no step reads the cache before the sync below
+                unsafe { cache.fill_async(slot, &host.bytes()[expert * size..][..size], stream) }
+                    .map_err(|err| err.context("expert cache initial fill"))?;
+            }
+        }
+        stream
+            .synchronize()
+            .map_err(inference_tensor::Error::wrap)?;
+        let mut state = self.state.lock().expect("expert cache poisoned");
+        let table = self.table();
+        for (slot, expert) in filled {
+            state.expert_in[slot] = Some(expert);
+            state.slot_of[expert] = Some(slot);
+            table[expert] = u32::try_from(slot).expect("slot ids fit u32");
+        }
+        Ok(())
+    }
+
     // a fill that never queued: its slot goes back to the free pool instead of staying pending
     fn release(&self, slot: usize, expert: usize) {
         let mut state = self.state.lock().expect("expert cache poisoned");
@@ -599,9 +668,24 @@ impl OffloadedExperts {
             counter: stream
                 .alloc_zeros(1)
                 .map_err(inference_tensor::Error::wrap)?,
+            missed: stream
+                .alloc_zeros(1)
+                .map_err(inference_tensor::Error::wrap)?,
+            step: stream
+                .alloc_zeros(1)
+                .map_err(inference_tensor::Error::wrap)?,
+            stamps: zeroed_mapped(&stream, slots)?,
             gate,
             topk,
+            id: NEXT_LAYER_ID.fetch_add(1, Ordering::Relaxed),
+            ordinal: stream.context().ordinal(),
         });
+        shared.fill_every_slot(&stream)?;
+        LAYERS.lock().expect("offloaded layers poisoned").push((
+            shared.id,
+            shared.ordinal,
+            Arc::downgrade(&shared),
+        ));
         doorbell().register(shared.clone());
         Ok(Self {
             shared,
@@ -690,7 +774,6 @@ impl OffloadedExperts {
         };
         // SAFETY: the preparation below writes every slot id before the cached experts' kernel reads one
         let slot_ids = unsafe { Tensor::empty((tokens, self.shared.topk), DType::U32, device)? };
-        let ys = Tensor::zeros((tokens, hidden), DType::F32, device)?;
         let int = |n: usize| i32::try_from(n).expect("a split batch fits i32");
         let mapped = |buffer: &CudaSlice<u32>| buffer.device_ptr(&main).0 as *mut std::ffi::c_void;
         let mapped_f32 =
@@ -724,21 +807,18 @@ impl OffloadedExperts {
                 mapped_f32(&ex.xs),
                 int(picks),
                 int(tokens * hidden),
-                main.cu_stream() as i64,
-            );
-            if status != 0 {
-                inference_tensor::bail!(
-                    "preparing the offloaded experts' split failed with CUDA error {status}"
-                );
-            }
-            let status = crate::cuda::ffi::moe_doorbell_ring(
+                mapped(&self.shared.missed),
+                mapped(&self.shared.step) as *const std::ffi::c_void,
+                mapped(&self.shared.stamps),
                 mapped(&self.shared.counter),
                 mapped(&self.shared.bell),
                 int(tokens),
                 main.cu_stream() as i64,
             );
             if status != 0 {
-                inference_tensor::bail!("ringing the MoE doorbell failed with CUDA error {status}");
+                inference_tensor::bail!(
+                    "preparing the offloaded experts' split failed with CUDA error {status}"
+                );
             }
         }
 
@@ -769,24 +849,38 @@ impl OffloadedExperts {
             inference_tensor::Error::msg("cached experts cannot run the indexed matvec")
         })?;
         let side = overlap.map(|f| f()).transpose()?;
-        // SAFETY: the wait reads the answer only once the host thread has written it, and the next ring of this layer
-        // comes after the stream has seen this one answered, so the host thread is done with the buffers by then
+        // the CPU's rows add into the cached experts' output in place, in bf16 or f32
+        let out = match gpu.dtype() {
+            DType::BF16 | DType::F32 => gpu.contiguous()?,
+            _ => gpu.to_dtype(DType::F32)?,
+        };
+        let out_bf16 = out.dtype() == DType::BF16;
+        let out_ptr = if out_bf16 {
+            tensor_ptr::<half::bf16>(&out, &main)?
+        } else {
+            tensor_ptr::<f32>(&out, &main)?
+        };
+        // SAFETY: the add reads the answer only once the host thread has written it, and the next ring of this layer
+        // comes after the stream has seen this one answered, so the host thread is done with the buffers by then; `out`
+        // is this forward's own fresh tensor
         let status = unsafe {
-            crate::cuda::ffi::moe_doorbell_wait(
+            crate::cuda::ffi::moe_doorbell_add(
                 mapped(&self.shared.counter),
                 mapped(&self.shared.done),
                 mapped_f32(&ex.ys),
-                tensor_ptr::<f32>(&ys, &main)? as *mut std::ffi::c_void,
+                out_ptr as *mut std::ffi::c_void,
+                i32::from(out_bf16),
                 int(tokens * hidden),
                 mapped(&self.shared.timed_out),
+                mapped(&self.shared.missed) as *const std::ffi::c_void,
+                mapped(&self.shared.step),
                 main.cu_stream() as i64,
             )
         };
         if status != 0 {
-            inference_tensor::bail!("waiting on the MoE doorbell failed with CUDA error {status}");
+            inference_tensor::bail!("adding the CPU's experts failed with CUDA error {status}");
         }
-        let out = (gpu + ys.to_dtype(forward.original_dtype)?)?;
-        Ok((out, side))
+        Ok((out.to_dtype(forward.original_dtype)?, side))
     }
 
     // the cached experts this batch routes to from their slots, then the rest over the bus a staging group at a time;
@@ -823,44 +917,54 @@ impl OffloadedExperts {
         let (cached, uncached): (Vec<usize>, Vec<usize>) =
             used.iter().partition(|&&e| slot_of[e].is_some());
 
+        let buffer = (self.shared.id % 2) as usize;
+        let capacity = experts.min(self.staging_experts);
+        // the next layer's host experts copy into the other buffer while this one computes
+        self.prefetch_next(&staging, capacity)?;
+        let prefetched = {
+            let mut buffers = staging.buffers.lock().expect("staging buffers poisoned");
+            match buffers[buffer].prefetched.take() {
+                Some((id, group, ready)) => {
+                    // nothing below may write the buffer before a copy into it lands
+                    main.wait(&ready).map_err(inference_tensor::Error::wrap)?;
+                    (id == self.shared.id
+                        && uncached.iter().all(|e| group.binary_search(e).is_ok()))
+                    .then_some(group)
+                }
+                None => None,
+            }
+        };
+
         let mut out = None;
+        let mut add = |partial: Tensor| -> Result<()> {
+            out = Some(match out.take() {
+                Some(sum) => (sum + partial)?,
+                None => partial,
+            });
+            Ok(())
+        };
         if !cached.is_empty() {
             let slots = self.shared.cache[0].kernel_shape().dims()[0];
             let pass = self.staged_pass(forward, config, &ids, &weights, slots, |e| slot_of[e])?;
             let weights = self.shared.weights(&self.shared.cache);
-            out = Some(self.run_pass(&weights, forward, &pass, config, slots)?);
+            add(self.run_pass(&weights, forward, &pass, config, slots)?)?;
         }
-        for group in uncached.chunks(self.staging_experts) {
-            let mut views = Vec::with_capacity(PROJECTIONS);
-            let stacks = staging.stacks[PROJECTIONS - self.shared.host.len()..]
+        let stacks = || {
+            staging.stacks[buffer][PROJECTIONS - self.shared.host.len()..]
                 .iter()
-                .map(|stack| stack.as_ref().expect("a staging stack per projection"));
-            for (host, stack) in self.shared.host.iter().zip(stacks) {
-                let [_, rows, cols] = host.dims();
-                let view = stack.view(host.ty(), group.len(), rows, cols)?;
-                let size = host.expert_bytes();
-                let mut p = 0;
-                while p < group.len() {
-                    // experts with consecutive ids are one copy
-                    let mut end = p + 1;
-                    while end < group.len() && group[end] == group[end - 1] + 1 {
-                        end += 1;
-                    }
-                    let src = &host.bytes()[group[p] * size..group[end - 1] * size + size];
-                    // SAFETY: host experts live as long as the layer; the stream orders this copy after the previous
-                    // pass's reads of the staging and before this one's
-                    if host.is_pageable() {
-                        let mut ring = staging.ring.lock().expect("bounce ring poisoned");
-                        unsafe { view.fill_bounced_async(p, src, &mut ring, &main)? };
-                    } else {
-                        unsafe { view.fill_async(p, src, &main)? };
-                    }
-                    p = end;
-                }
-                // SAFETY: as the copies above, ordered on `main` before this pass's reads
-                unsafe { view.zero_padding_async(group.len(), &main)? };
-                views.push(view);
-            }
+                .map(|stack| stack.as_ref().expect("a staging stack per projection"))
+        };
+        if let Some(group) = prefetched {
+            let views = self
+                .shared
+                .host
+                .iter()
+                .zip(stacks())
+                .map(|(host, stack)| {
+                    let [_, rows, cols] = host.dims();
+                    stack.view(host.ty(), group.len(), rows, cols)
+                })
+                .collect::<Result<Vec<_>>>()?;
             let pass = self.staged_pass(forward, config, &ids, &weights, group.len(), |e| {
                 group.binary_search(&e).ok()
             })?;
@@ -868,13 +972,92 @@ impl OffloadedExperts {
                 .iter()
                 .map(|v| v as &dyn KernelWeight)
                 .collect::<Vec<_>>();
-            let partial = self.run_pass(&weights, forward, &pass, config, group.len())?;
-            out = Some(match out {
-                Some(sum) => (sum + partial)?,
-                None => partial,
-            });
+            add(self.run_pass(&weights, forward, &pass, config, group.len())?)?;
+        } else {
+            for group in uncached.chunks(self.staging_experts) {
+                let mut views = Vec::with_capacity(PROJECTIONS);
+                for (host, stack) in self.shared.host.iter().zip(stacks()) {
+                    let [_, rows, cols] = host.dims();
+                    let view = stack.view(host.ty(), group.len(), rows, cols)?;
+                    // SAFETY: host experts live as long as the layer; the stream orders these copies after the previous
+                    // pass's reads of the staging and before this one's
+                    unsafe {
+                        fill_experts(
+                            &view,
+                            host,
+                            group,
+                            &main,
+                            (host.is_pageable()).then_some(&staging.ring),
+                        )?
+                    };
+                    views.push(view);
+                }
+                let pass = self.staged_pass(forward, config, &ids, &weights, group.len(), |e| {
+                    group.binary_search(&e).ok()
+                })?;
+                let weights = views
+                    .iter()
+                    .map(|v| v as &dyn KernelWeight)
+                    .collect::<Vec<_>>();
+                add(self.run_pass(&weights, forward, &pass, config, group.len())?)?;
+            }
         }
+        // these passes are the buffer's last readers until a prefetch into it
+        staging.buffers.lock().expect("staging buffers poisoned")[buffer].released = Some(
+            main.record_event(None)
+                .map_err(inference_tensor::Error::wrap)?,
+        );
         out.ok_or_else(|| inference_tensor::Error::msg("a staged batch routes to no expert"))
+    }
+
+    // Queues the next layer's host experts (all it does not hold in VRAM, which a prompt chunk mostly routes to) into its
+    // staging buffer on the copy stream, once the buffer's last pass is done; pinned or registered experts only, whose
+    // copies run without the host
+    fn prefetch_next(&self, staging: &Staging, capacity: usize) -> Result<()> {
+        let Some(next) = next_layer(&self.shared) else {
+            return Ok(());
+        };
+        if next.host.iter().any(HostExpertStack::is_pageable) {
+            return Ok(());
+        }
+        let group = {
+            let state = next.state.lock().expect("expert cache poisoned");
+            (0..state.slot_of.len())
+                .filter(|&e| state.slot_of[e].is_none())
+                .collect::<Vec<_>>()
+        };
+        if group.is_empty() || group.len() > capacity {
+            return Ok(());
+        }
+        let buffer = (next.id % 2) as usize;
+        let mut buffers = staging.buffers.lock().expect("staging buffers poisoned");
+        let slot = &mut buffers[buffer];
+        if slot
+            .prefetched
+            .as_ref()
+            .is_some_and(|(id, ..)| *id == next.id)
+        {
+            return Ok(());
+        }
+        let copy = &staging.copy_stream;
+        if let Some(released) = &slot.released {
+            copy.wait(released).map_err(inference_tensor::Error::wrap)?;
+        }
+        let stacks = staging.stacks[buffer][PROJECTIONS - next.host.len()..]
+            .iter()
+            .map(|stack| stack.as_ref().expect("a staging stack per projection"));
+        for (host, stack) in next.host.iter().zip(stacks) {
+            let [_, rows, cols] = host.dims();
+            let view = stack.view(host.ty(), group.len(), rows, cols)?;
+            // SAFETY: host experts live as long as their layer, which the prefetch's layer keeps alive by being next;
+            // the buffer's readers are done (the wait above) and its next reader waits for `ready`
+            unsafe { fill_experts(&view, host, &group, copy, None)? };
+        }
+        let ready = copy
+            .record_event(None)
+            .map_err(inference_tensor::Error::wrap)?;
+        slot.prefetched = Some((next.id, group, ready));
+        Ok(())
     }
 
     // the routes as one pass sees them: its experts' positions in its stack, the rest parked at `experts` with weight 0
@@ -945,6 +1128,37 @@ impl Drop for OffloadedExperts {
     fn drop(&mut self) {
         doorbell().unregister(&self.shared);
     }
+}
+
+// Copies `group`'s experts (ascending) of `host` into `view`'s first slots on `stream`, consecutive ids as one copy,
+// through `ring` for pageable experts, then zeroes the padding.
+// # Safety
+// `host` must outlive the copies and nothing may read the written slots before they land on `stream`.
+unsafe fn fill_experts(
+    view: &DeviceExpertStack,
+    host: &HostExpertStack,
+    group: &[usize],
+    stream: &Arc<CudaStream>,
+    ring: Option<&Mutex<BounceRing>>,
+) -> Result<()> {
+    let size = host.expert_bytes();
+    let mut p = 0;
+    while p < group.len() {
+        let mut end = p + 1;
+        while end < group.len() && group[end] == group[end - 1] + 1 {
+            end += 1;
+        }
+        let src = &host.bytes()[group[p] * size..group[end - 1] * size + size];
+        match ring {
+            Some(ring) => {
+                let mut ring = ring.lock().expect("bounce ring poisoned");
+                unsafe { view.fill_bounced_async(p, src, &mut ring, stream)? };
+            }
+            None => unsafe { view.fill_async(p, src, stream)? },
+        }
+        p = end;
+    }
+    unsafe { view.zero_padding_async(group.len(), stream) }
 }
 
 fn zeroed_mapped(stream: &Arc<CudaStream>, len: usize) -> Result<CudaSlice<u32>> {
@@ -1150,7 +1364,14 @@ mod tests {
         };
         // what another layer left in the shared staging past the experts a prompt stages: 0xFF reads as NaN scales
         let layouts = LAYOUTS.lock().expect("expert layouts poisoned").clone();
-        for (p, stack) in staging(cuda, &layouts, EXPERTS)?.stacks.iter().enumerate() {
+        // both buffers
+        for (i, stack) in staging(cuda, &layouts, EXPERTS)?
+            .stacks
+            .iter()
+            .flatten()
+            .enumerate()
+        {
+            let p = i % PROJECTIONS;
             let [_, rows, cols] = dims[p];
             let stack = stack
                 .as_ref()
@@ -1302,6 +1523,87 @@ mod tests {
             relative_error(&actual, &expected)? < 1e-5,
             "the staged prompt path runs the same kernels"
         );
+        Ok(())
+    }
+
+    // A prompt through one offloaded layer queues the next layer's host experts on the copy stream; the next layer's
+    // prompt then reads that copy, and a later prompt (nothing prefetched) copies its own: both as if resident
+    #[test]
+    fn a_prefetched_next_layer_stages_as_resident_ones() -> Result<()> {
+        crate::skip_without_cuda!();
+        let device = Device::new_cuda(0)?;
+        let cuda = device.as_cuda_device()?;
+        let dims = [
+            [EXPERTS, INTER, HIDDEN],
+            [EXPERTS, INTER, HIDDEN],
+            [EXPERTS, HIDDEN, INTER],
+        ];
+        let layer =
+            |seed: usize| -> Result<(OffloadedExperts, Vec<DeviceExpertStack>, Vec<Vec<u8>>)> {
+                let bytes = vec![
+                    q4k_bytes(INTER, HIDDEN, seed)?,
+                    q4k_bytes(INTER, HIDDEN, seed + 1)?,
+                    q4k_bytes(HIDDEN, INTER, seed + 2)?,
+                ];
+                let host = |p: usize| {
+                    HostExpertStack::new(inference_quant::GgufType::Q4K, dims[p], &bytes[p], cuda)
+                };
+                let offloaded = OffloadedExperts::new(
+                    vec![host(0)?, host(1)?, host(2)?],
+                    SLOTS,
+                    TOPK,
+                    cuda,
+                    OffloadGate::Glu(GluActivationType::Silu),
+                )?;
+                let resident = (0..PROJECTIONS)
+                    .map(|p| {
+                        let [_, rows, cols] = dims[p];
+                        let stack = DeviceExpertStack::zeros(
+                            &[(inference_quant::GgufType::Q4K, rows, cols)],
+                            EXPERTS,
+                            cuda,
+                        )?;
+                        // SAFETY: `bytes` is returned beside the stack, and the synchronize below lands the copy
+                        unsafe { stack.fill_async(0, &bytes[p], &cuda.cuda_stream())? };
+                        Ok(stack)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((offloaded, resident, bytes))
+            };
+        let (first, _, _first_bytes) = layer(21)?;
+        let (second, resident, _second_bytes) = layer(31)?;
+        cuda.cuda_stream()
+            .synchronize()
+            .map_err(inference_tensor::Error::wrap)?;
+        let resident = [
+            &resident[0] as &dyn KernelWeight,
+            &resident[1],
+            &resident[2],
+        ];
+        let config = MoEForwardConfig {
+            num_experts: EXPERTS,
+            num_experts_per_tok: TOPK,
+            act: Activation::Silu,
+        };
+        let run = run(&device, PROMPT, 0)?;
+        first.forward(&run.forward(), config, None)?;
+        let layouts = LAYOUTS.lock().expect("expert layouts poisoned").clone();
+        let staging = staging(cuda, &layouts, EXPERTS)?;
+        let queued = staging.buffers.lock().expect("staging buffers poisoned")
+            [(second.shared.id % 2) as usize]
+            .prefetched
+            .as_ref()
+            .map(|(id, group, _)| (*id, group.len()));
+        assert_eq!(queued, Some((second.shared.id, EXPERTS - SLOTS)));
+        let expected =
+            grouped_with(resident, &run.forward(), config)?.expect("Q4_K runs the grouped mmq");
+        for pass in ["prefetched", "copied"] {
+            let (actual, _) = second.forward(&run.forward(), config, None)?;
+            assert!(
+                relative_error(&actual, &expected)? < 1e-5,
+                "the {pass} staging runs the same kernels"
+            );
+        }
         Ok(())
     }
 
