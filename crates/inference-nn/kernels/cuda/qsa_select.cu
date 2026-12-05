@@ -505,6 +505,63 @@ int qsa_scores_keys(int key_dtype, const void *q, const void *keys, const uint32
   }
 }
 
+// The indexer's queries as QSA scores them, f32: each head RMS-normed (times the f32 `weight`), then its first
+// 2 * half dims rotated by the row's cos | sin (`rotation`, the row's first 2 * half values). One block a row.
+template <typename T>
+__global__ void qsa_index_queries_kernel(const T *__restrict__ q, int64_t row_stride, const float *__restrict__ weight,
+                                         const T *__restrict__ rotation, float *__restrict__ out, int heads, int d,
+                                         int half, float eps) {
+  extern __shared__ float x[];
+  __shared__ float inv[kQsaMaxHeads];
+  const int row = blockIdx.x;
+  const T *src = q + row * row_stride;
+  for (int i = threadIdx.x; i < heads * d; i += blockDim.x) {
+    x[i] = qsa_float(src[i]);
+  }
+  __syncthreads();
+  const int lane = threadIdx.x % kQsaWarp, warp = threadIdx.x / kQsaWarp;
+  for (int h = warp; h < heads; h += blockDim.x / kQsaWarp) {
+    float ss = 0.0f;
+    for (int i = lane; i < d; i += kQsaWarp) {
+      ss = fmaf(x[h * d + i], x[h * d + i], ss);
+    }
+#pragma unroll
+    for (int o = kQsaWarp / 2; o > 0; o >>= 1) {
+      ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    }
+    if (lane == 0) {
+      inv[h] = rsqrtf(ss / static_cast<float>(d) + eps);
+    }
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < heads * d; i += blockDim.x) {
+    x[i] *= inv[i / d] * weight[i % d];
+  }
+  __syncthreads();
+  const T *rot = rotation + static_cast<int64_t>(row) * d;
+  float *dst = out + static_cast<int64_t>(row) * heads * d;
+  for (int idx = threadIdx.x; idx < heads * d; idx += blockDim.x) {
+    const int h = idx / d, i = idx % d;
+    const float *xh = x + h * d;
+    float v = xh[i];
+    if (i < half) {
+      v = xh[i] * qsa_float(rot[i]) - xh[i + half] * qsa_float(rot[half + i]);
+    } else if (i < 2 * half) {
+      v = xh[i] * qsa_float(rot[i - half]) + xh[i - half] * qsa_float(rot[i]);
+    }
+    dst[idx] = v;
+  }
+}
+
+template <typename T>
+int qsa_index_queries_launch(const void *q, int64_t row_stride, const float *weight, const void *rotation, float *out,
+                             int rows, int heads, int d, int half, float eps, cudaStream_t stream) {
+  const size_t smem = static_cast<size_t>(heads) * d * sizeof(float);
+  qsa_index_queries_kernel<T><<<rows, 128, smem, stream>>>(static_cast<const T *>(q), row_stride, weight,
+                                                          static_cast<const T *>(rotation), out, heads, d, half, eps);
+  return static_cast<int>(cudaGetLastError());
+}
+
 } // namespace
 
 // Dtype codes: 0 f16, 1 bf16, 2 f32. `q` is (rows, heads, d), `keys` (cells, d), `cells` (rows / rows_per_seq, pools).
@@ -571,4 +628,21 @@ extern "C" int qsa_gather_cells(const void *cache, const uint32_t *table,
   return qsa_gather_cells_launch<uint8_t>(cache, table, cells, out, rows, width,
                                           table_width, blocks_per_row, heads,
                                           block_size, row_bytes, s);
+}
+
+// `q` rows `row_stride` elements apart, each `heads * d` contiguous; `rotation` (rows, d) of q's dtype; out f32
+// (rows, heads, d).
+extern "C" int qsa_index_queries(const void *q, int dtype, int64_t row_stride, const float *weight,
+                                 const void *rotation, float *out, int rows, int heads, int d, int half, float eps,
+                                 int64_t stream) {
+  if (heads > kQsaMaxHeads) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  switch (dtype) {
+  case 0: return qsa_index_queries_launch<__half>(q, row_stride, weight, rotation, out, rows, heads, d, half, eps, s);
+  case 1: return qsa_index_queries_launch<__nv_bfloat16>(q, row_stride, weight, rotation, out, rows, heads, d, half, eps, s);
+  case 2: return qsa_index_queries_launch<float>(q, row_stride, weight, rotation, out, rows, heads, d, half, eps, s);
+  default: return static_cast<int>(cudaErrorInvalidValue);
+  }
 }

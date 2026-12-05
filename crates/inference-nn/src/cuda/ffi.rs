@@ -213,6 +213,20 @@ inference_tensor::kernel_library! {
             hidden: i32,
             stream: i64,
         ) -> i32;
+        pub fn qsa_index_queries(
+            q: *const c_void,
+            dtype: i32,
+            row_stride: i64,
+            weight: *const f32,
+            rotation: *const c_void,
+            out: *mut f32,
+            rows: i32,
+            heads: i32,
+            d: i32,
+            half: i32,
+            eps: f32,
+            stream: i64,
+        ) -> i32;
         pub fn qsa_scores(
             q: *const c_void,
             q_dtype: i32,
