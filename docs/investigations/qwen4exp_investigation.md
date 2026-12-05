@@ -2940,3 +2940,28 @@ ctx      positions       chunks   KL mean   KL median
 The fall does not continue: it is lowest at 1-2K, steps up ~30% (median 0.015 -> 0.020) at the first positions past
 QSA's 2,048 budget, and stays flat from 4K to 32K. The means move with which text each chunk set covers; the medians
 show the step. So selection costs R3 about a quarter of its KL past the budget: the place for the boundary-margin idea.
+
+## Run 95 - 2026-12-05 22:30
+
+Question: Run 94's step (R3's KL median 0.015 -> 0.020 past QSA's budget): would keeping blocks near the cutoff (a
+margin) win back the ones quantization flips? First test, no kernel work: R3 alone keeps more blocks than the
+reference (`INFERENCE_QSA_BUDGET`, local branch `exp/qsa-budget`), 8K, chunked, Q8_0-expert base at the model's 2,048.
+```
+R3 budget         2048     2304     2560     3072     4096
+KL mean           0.0497   0.0499   0.0499   0.0500   0.0508
+KL median         0.0199   0.0198   0.0198   0.0197   0.0199
+```
+Flat. Then dense on each side (budget 8192 at 8K; a dense base written the same way):
+```
+                                            KL mean   KL median
+R3 sparse vs base sparse (as served)        0.0497    0.0199
+R3 dense  vs base dense                     0.0348    0.0134
+R3 dense  vs base sparse                    0.0511    0.0203
+base sparse vs base dense (QSA's own)       0.0353    0.0140
+```
+Selection raises R3's divergence ~43% (0.035 -> 0.050): R3 picks other blocks than the reference. Extra blocks move R3
+toward dense attention, itself 0.035 from the sparse reference, so what a recovered block gains an added one costs;
+a margin adds the same near-cutoff blocks. The indexer is not quantized (`indexer.(q|k)_proj` BF16 in R3): the drift
+is upstream, every earlier layer's error in the hidden states the indexer scores. Implication: no selection rule
+fixes it; better weights pay more past the budget than at short context (each unit of upstream error counts ~1.4x),
+so recipe experiments should be scored at 8K as well as 512.
