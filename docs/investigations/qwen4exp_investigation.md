@@ -2800,3 +2800,36 @@ No Strata decode lead here: we are 48% / 24% ahead plain and 82% / 73% with each
 reported on other hardware. One shape worth noting: our plain decode loses 17% from 1.5K to 8K, Strata's none, so our
 per-token attention cost grows with context where its does not (or is hidden behind a slower floor). Implication:
 nothing to port from Strata's decode; the context slope is ours to look at separately.
+
+## Run 90 - 2026-12-05 11:40
+
+Question: where does plain decode lose speed as context grows (Run 89: -17% from 1.5K to 8K, where Strata is flat)?
+
+Curve (`speed_bench.py`, R3, bf16 KV, `--pa-context-len 66560`, 256 greedy tokens, second of two runs):
+```
+context          1.5K    4K      8K      16K     32K     64K
+before   tok/s   140.9   125.2   120.6   111.5   100.4   99.7     (7.10 -> 10.03 ms a token)
+```
+Profile: nsys 2026.5.2 (2024.6 drops the decode's kernel records against the 13.5 driver, "Not all CUDA events might
+have been collected"; 2024.6 also lost them with graphs off and with `--cuda-flush-interval`), graphs off
+(`INFERENCE_RS_CUDA_GRAPHS=0`), one request of 96 tokens. Per decoded token, GPU time 7.7 -> 9.2 ms from 1.5K to 32K;
+attention itself does not grow (QSA keeps it to the selected cells). The growth is the indexer's scoring and selection:
+`qsa_select_cells` 0 -> 342 us, `ucopy_f32` 0 -> 286, `is_u32_bf16` 49 -> 265, `cast_bf16_f32` 16 -> 230,
+`qsa_gather_cells` 0 -> 123, `ucopy_bf16` 38 -> 151, a small gemm 66. `attend` gathered every pooled key of the
+table's capacity (`index_select`), cast it to f32 and copied it transposed, then matmul, relu, head sum, scale, each a
+pass over all pools. At 32K that is 8,192 pools of 128 bf16 a layer, 2 MB, for 10 layers.
+
+Change: `qsa_scores` (inference-nn), one warp per (row, pool) reading the pool's key row in place through its cell,
+the row's queries in shared memory, relu-summed over heads; off CUDA the same tensor ops as before. Matches them
+(`cuda_scores_match_the_tensor_ops`); the qwen4exp tiny tests pass.
+```
+fused    tok/s   141.7   125.2   125.3   125.4   120.4   114.9    (+4% / +12% / +20% / +15% from 8K)
+```
+Flat from 4K to 16K. Left: the step from 1.5K to 4K (~0.9 ms a token: selection begins past the 2,048 budget: plan,
+top-k, cell gather, gathered attention) and the slope past 16K (`qsa_select_cells` runs one block a row, so a
+single-sequence decode does each layer's top-k on one SM).
+
+Side finding: `qwen_vl_tiny::qwen3_5_prompts_sharing_a_cached_prefix_prefill_together` (a plain Qwen3.5 tiny with no
+QSA) fails "the shared system prompt missed the cache" 4 of 8 runs with this change, 6 of 6 run alone, 0 of 12
+without; with only the kernel library changed (model code reverted) 1 of 3. Timing-dependent, as Run 79's planner
+change (6/6) was: a race in the test's alone-then-together sequence or in when the prefix entry becomes visible.
