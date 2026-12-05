@@ -2833,3 +2833,24 @@ Side finding: `qwen_vl_tiny::qwen3_5_prompts_sharing_a_cached_prefix_prefill_tog
 QSA) fails "the shared system prompt missed the cache" 4 of 8 runs with this change, 6 of 6 run alone, 0 of 12
 without; with only the kernel library changed (model code reverted) 1 of 3. Timing-dependent, as Run 79's planner
 change (6/6) was: a race in the test's alone-then-together sequence or in when the prefix entry becomes visible.
+
+## Run 91 - 2026-12-05 12:50
+
+Question: the slope past 16K left by Run 90. Profile 4K -> 64K (same method): `qsa_select_cells` 154 -> 537 us a
+token, `qsa_scores` 42 -> 271 us (40 MB a token at ~150 GB/s); everything else flat. The top-k counted every score
+into one shared histogram (scores share their top bits, so the first passes serialize on a few bins) and walked the
+row 512 entries a round with three barriers and a serial thread-0 loop, 32 rounds at 64K.
+
+Change: per-warp histograms with `__match_any_sync`-aggregated adds (plain atomics below sm_70), the digit found by a
+warp scan over the bins, the chosen walk 8 consecutive entries a thread with block scans (4 rounds at 64K); the same
+ties (lowest block) so the same selection (`cuda_cases` compare against the CPU reference). Scores: 8-byte loads,
+two pools in flight a warp.
+```
+context          1.5K    4K      8K      16K     32K     64K
+Run 89 tok/s     140.9   125.2   120.6   111.5   100.4   99.7
+Run 90           141.7   125.2   125.3   125.4   120.4   114.9
+now              143.4   125.5   125.5   125.5   125.5   125.4
+```
+Flat from 4K to 64K. `flash_next_autotuned_mtp_varies_its_depth_and_keeps_greedy_output` failed once here and fails
+1 of 4 at the previous commit too (a timing-tuned depth). Left: the 1.5K -> 4K step, ~1.0 ms a token, where
+selection begins.
