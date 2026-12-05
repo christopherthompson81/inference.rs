@@ -26,6 +26,9 @@ use crate::{
 const QSA_QUERY_SLICE: usize = 128;
 // steps with at most this many query rows (decode, verification) gather each row's kept cells instead of masking
 const QSA_GATHER_ROWS: usize = 16;
+// from this many rows a sequence, scores run as one GEMM over its gathered pooled keys rather than the fused kernel,
+// which reads them a pool a warp: a prompt chunk scores every pool for every row, decode for one
+const QSA_GEMM_SCORE_ROWS: usize = 16;
 // past this many budgets of keys a prompt chunk gathers its rows' kept cells too, a slice of rows at a time: masking
 // scans the whole context for every row and stages or converts all of it, past the device's memory at long contexts
 const QSA_GATHERED_PREFILL_BUDGETS: usize = 16;
@@ -319,6 +322,9 @@ impl QsaIndexer {
                 .narrow(1, start, rows)?
                 .contiguous()?
                 .reshape((b * rows, heads, d))?;
+            if rows >= QSA_GEMM_SCORE_ROWS {
+                return scores_gemm(&q, (&keys, &keys_hi), &pool_cells, rows, scale);
+            }
             qsa_scores(&q, &keys, Some(&keys_hi), &pool_cells, rows, scale)
         };
         let k = self.cfg.budget / self.cfg.compress_ratio;
@@ -344,6 +350,7 @@ impl QsaIndexer {
                 key_cache,
                 value_cache,
                 sdpa_params,
+                shared_rows: false,
             })?;
             return out
                 .transpose(1, 2)?
@@ -389,6 +396,7 @@ impl QsaIndexer {
                     key_cache,
                     value_cache,
                     sdpa_params,
+                    shared_rows: true,
                 })?;
                 outputs.push(
                     out.transpose(1, 2)?
@@ -486,6 +494,43 @@ fn cache_rows(cache: &Tensor, head_dim: usize) -> Result<Tensor> {
         );
     }
     cache.reshape((blocks * block_size, d))
+}
+
+// [`qsa_scores`] as one f32 GEMM a sequence: its pooled keys gathered from their two halves, every row's heads
+// against them, relu, summed over the heads
+fn scores_gemm(
+    q: &Tensor,
+    (keys, keys_hi): (&Tensor, &Tensor),
+    pool_cells: &Tensor,
+    rows_per_seq: usize,
+    scale: f32,
+) -> Result<Tensor> {
+    let (_, heads, d) = q.dims3()?;
+    let (seqs, pools) = pool_cells.dims2()?;
+    let mut out = Vec::with_capacity(seqs);
+    for seq in 0..seqs {
+        let cells = pool_cells.get(seq)?;
+        let pooled = Tensor::cat(
+            &[
+                keys.index_select(&cells, 0)?,
+                keys_hi.index_select(&cells, 0)?,
+            ],
+            1,
+        )?
+        .to_dtype(DType::F32)?;
+        let rows = q
+            .narrow(0, seq * rows_per_seq, rows_per_seq)?
+            .reshape((rows_per_seq * heads, d))?;
+        out.push(
+            (rows
+                .matmul(&pooled.t()?)?
+                .relu()?
+                .reshape((rows_per_seq, heads, pools))?
+                .sum(1)?
+                * f64::from(scale))?,
+        );
+    }
+    Tensor::cat(&out, 0)
 }
 
 /// Each listed `(row, position)`'s paged cell over `per` (1: the cell), through the device block table.

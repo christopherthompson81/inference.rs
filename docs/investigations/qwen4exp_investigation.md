@@ -3225,3 +3225,43 @@ host K/V plain, 983K prompt               1891.9 s first token; decode 18.3 ms/t
 Decode at 983K is half the 64K rate (110 tok/s): QSA scores every pooled key each step (~245K a layer here) and
 selects over them, work that grows with the context in VRAM or not. The second 983K request missed the prefix cache
 and prefilled again (1883.7 s); not looked into.
+
+## Run 106 - 2026-12-07 10:00
+
+Question: where do long-context prefill and decode go (262K, host K/V, plain)? nsys, a 40 s window from 255 s
+(late prefill, then decode), CUDA graphs per node. (A first try lost its report: the server exited before the
+window closed and the bench's terminate took nsys down; `--kill=none` then left two profiled servers holding 22 GB,
+found when the LAN server would not load.)
+```
+prefill (29.5 s wall, ~690 tok/s)       decode (13.16 ms/step)
+qsa_gather_cells_cached   45.4%         qsa_select_cells     1.91 ms/step
+qsa_scores                30.9%         qsa_scores           1.00
+mul_mat_q                  6.6%         gather (cached)      0.53
+flash_attn_quant_decode    3.4%         MoE/GDN/rest        ~9.7 (flat with context)
+qsa_select_cells           3.0%
+```
+`qsa_scores` reached ~1.5 TFLOPS; selection runs a row on one 512-thread block (decode: one row a layer). Distinct
+blocks a 64-row gathered slice keeps (262K prompt, layer 40): 4,965 at 64K up to 8,037 at 262K, against 32,816 its
+rows copy: 6.6x down to 4.1x duplication.
+
+## Run 107 - 2026-12-07 13:00
+
+Changes, measured one at a time on R4, q8 KV, host K/V, plain, 262K prompt:
+1. Scoring from 16 rows a sequence is one f32 GEMM over the sequence's gathered pooled keys, relu, summed over heads.
+   32K KLD 0.04299 (masked 0.04268, gathered 0.04308: noise).
+2. Selection past 8,192 pools first narrows each segment to its top k on its own block (ties to the lower block,
+   block order kept), then selects over the candidates: the same blocks. New GPU case over 20,000 pools with ties
+   and zeros against the CPU reference; a shifted candidate block fails it.
+3. `gather_cells_shared`: a slice's distinct whole kept blocks go into an open-addressed device set, each copied out
+   of the cache once (`qsa_union_fill`), then the cached gather kernel reads every row's cells from those slots; tails
+   still read the host. The host-vs-VRAM test missed a corrupted fill (zeroed slots passed): the tiny model's QSA layer
+   is its last, so a prompt row's attention only reaches its own logits and generation depends on the last rows,
+   which arrive in a small chunk on the decode gather. The test now compares prompt scoring host vs VRAM exactly; a
+   neighbour-cell read fails it.
+```
+                     prefill 262K   decode 262K    prefill 983K     decode 983K
+before               270 s          86 tok/s       1891.9 s         54.6 tok/s
++ GEMM scoring       235.6 s        86
++ segmented top-k    233.5 s        97
++ shared gather      179.1 s        98 tok/s       988.5 s          81.8 tok/s
+```

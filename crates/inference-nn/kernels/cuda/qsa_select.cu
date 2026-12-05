@@ -234,18 +234,65 @@ __global__ void qsa_select_mask_kernel(const float *__restrict__ scores,
   }
 }
 
+// One CUDA block per (segment of `segment` pools, query row): the segment's top `k` visible scores (ties to the lower
+// block, as the row's selection breaks them), written in block order as the row's candidates from slot segment * k,
+// with their blocks; slots past a segment's visible pools hold -inf, below any score (a relu sum). Any block of the
+// row's top k is in its segment's, and the candidates keep block order, so selecting over them picks the same blocks.
+__global__ void qsa_select_segments_kernel(const float *__restrict__ scores,
+                                           const uint32_t *__restrict__ positions,
+                                           float *__restrict__ candidates,
+                                           uint32_t *__restrict__ candidate_blocks,
+                                           int n_pool, int segment, int k, int ratio) {
+  const int g = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+  const int n_candidates = gridDim.x * k;
+  float *out = candidates + static_cast<int64_t>(row) * n_candidates + static_cast<int64_t>(g) * k;
+  uint32_t *out_blocks = candidate_blocks + static_cast<int64_t>(row) * n_candidates + static_cast<int64_t>(g) * k;
+  const uint32_t position = positions[row];
+  int visible = 0;
+  if (position != kQsaPaddedRow) {
+    visible = min(static_cast<int>((static_cast<int64_t>(position) + 1) / ratio), n_pool);
+  }
+  const int start = g * segment;
+  const int len = max(0, min(visible - start, segment));
+  const float *seg_scores = scores + static_cast<int64_t>(row) * n_pool + start;
+  if (len <= k) {
+    for (int t = tid; t < k; t += blockDim.x) {
+      out[t] = t < len ? seg_scores[t] : -INFINITY;
+      out_blocks[t] = static_cast<uint32_t>(start + t);
+    }
+    return;
+  }
+  uint32_t prefix;
+  int remaining;
+  qsa_threshold(seg_scores, len, k, &prefix, &remaining);
+  qsa_for_chosen(seg_scores, len, prefix, remaining, [&](int i, int slot) {
+    out[slot] = seg_scores[i];
+    out_blocks[slot] = static_cast<uint32_t>(start + i);
+  });
+}
+
 // One CUDA block per query row: the same selection as the mask, written as the
 // row's kept positions in order into `width` slots (the chosen blocks' cells,
 // then the tail), with every slot past the last kept one repeating the first.
+// With `candidates` (the segment stage's), the selection reads `n_candidates` of them a row, and `candidate_blocks`
+// names each one's block.
 __global__ void qsa_select_cells_kernel(const float *__restrict__ scores,
                                         const uint32_t *__restrict__ positions,
                                         uint32_t *__restrict__ cells,
                                         int n_pool, int width, int k,
-                                        int ratio) {
+                                        int ratio,
+                                        const float *__restrict__ candidates,
+                                        const uint32_t *__restrict__ candidate_blocks,
+                                        int n_candidates) {
   __shared__ int kept;
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
   const float *row_scores = scores + static_cast<int64_t>(row) * n_pool;
+  const uint32_t *row_blocks = nullptr;
+  if (candidates != nullptr) {
+    row_scores = candidates + static_cast<int64_t>(row) * n_candidates;
+    row_blocks = candidate_blocks + static_cast<int64_t>(row) * n_candidates;
+  }
   uint32_t *row_cells = cells + static_cast<int64_t>(row) * width;
   const uint32_t position = positions[row];
 
@@ -267,10 +314,12 @@ __global__ void qsa_select_cells_kernel(const float *__restrict__ scores,
 
   uint32_t prefix;
   int remaining;
-  qsa_threshold(row_scores, visible, k, &prefix, &remaining);
-  qsa_for_chosen(row_scores, visible, prefix, remaining, [&](int i, int slot) {
+  const int scanned = row_blocks != nullptr ? n_candidates : visible;
+  qsa_threshold(row_scores, scanned, k, &prefix, &remaining);
+  qsa_for_chosen(row_scores, scanned, prefix, remaining, [&](int i, int slot) {
+    const uint32_t block = row_blocks != nullptr ? row_blocks[i] : static_cast<uint32_t>(i);
     for (int m = 0; m < ratio; ++m) {
-      row_cells[slot * ratio + m] = static_cast<uint32_t>(i * ratio + m);
+      row_cells[slot * ratio + m] = block * static_cast<uint32_t>(ratio) + static_cast<uint32_t>(m);
     }
   });
   // the selection always keeps exactly k blocks past the budget
@@ -784,12 +833,24 @@ extern "C" int qsa_select_mask(const float *scores, const uint32_t *positions,
   return static_cast<int>(cudaGetLastError());
 }
 
+// `segments` above 1: a first pass narrows each row to its segments' top k (`candidates` and `candidate_blocks`,
+// `rows * segments * k` each), and the row's selection reads those.
 extern "C" int qsa_select_cells(const float *scores, const uint32_t *positions,
                                 uint32_t *cells, int rows, int n_pool,
-                                int width, int k, int ratio, int64_t stream) {
-  qsa_select_cells_kernel<<<rows, kQsaThreads, 0,
-                            reinterpret_cast<cudaStream_t>(stream)>>>(
-      scores, positions, cells, n_pool, width, k, ratio);
+                                int width, int k, int ratio, int segments,
+                                float *candidates, uint32_t *candidate_blocks,
+                                int64_t stream) {
+  const auto s = reinterpret_cast<cudaStream_t>(stream);
+  if (segments > 1) {
+    const int segment = (n_pool + segments - 1) / segments;
+    qsa_select_segments_kernel<<<dim3(segments, rows), kQsaThreads, 0, s>>>(
+        scores, positions, candidates, candidate_blocks, n_pool, segment, k, ratio);
+  } else {
+    candidates = nullptr;
+    candidate_blocks = nullptr;
+  }
+  qsa_select_cells_kernel<<<rows, kQsaThreads, 0, s>>>(
+      scores, positions, cells, n_pool, width, k, ratio, candidates, candidate_blocks, segments * k);
   return static_cast<int>(cudaGetLastError());
 }
 
@@ -918,4 +979,146 @@ extern "C" int stage_pages(const void *cache, const uint32_t *pages, void *out, 
     return stage_pages_launch<uint4>(cache, pages, out, n_pages, page_bytes, s);
   }
   return stage_pages_launch<uint8_t>(cache, pages, out, n_pages, page_bytes, s);
+}
+
+namespace {
+constexpr uint32_t kQsaUnionEmpty = 0xffffffffu;
+
+__device__ __forceinline__ uint32_t qsa_union_hash(uint32_t block) { return block * 2654435761u; }
+
+// A (row, group)'s block when its kQsaCacheCells cells are one whole kept block, else kQsaUnionEmpty.
+__device__ __forceinline__ uint32_t qsa_union_block(const uint32_t *table, const uint32_t *cells,
+                                                    const uint32_t *kept, int row, int group, int width,
+                                                    int table_width, int block_size) {
+  const int first = group * kQsaCacheCells;
+  const uint32_t *row_cells = cells + static_cast<int64_t>(row) * width;
+  bool whole = first + kQsaCacheCells <= width &&
+               static_cast<uint32_t>(first + kQsaCacheCells) <= kept[row] &&
+               row_cells[first] % kQsaCacheCells == 0;
+  for (int m = 1; whole && m < kQsaCacheCells; ++m) {
+    whole = row_cells[first + m] == row_cells[first] + m;
+  }
+  if (!whole) {
+    return kQsaUnionEmpty;
+  }
+  const uint32_t position = row_cells[first];
+  const uint32_t page = table[static_cast<int64_t>(row) * table_width + position / block_size];
+  return (page * block_size + position % block_size) / kQsaCacheCells;
+}
+
+// One thread a (row, group): its block into the open-addressed set, the first to claim it giving it the next slot.
+__global__ void qsa_union_insert_kernel(const uint32_t *__restrict__ table, const uint32_t *__restrict__ cells,
+                                        const uint32_t *__restrict__ kept, uint32_t *__restrict__ keys,
+                                        int *__restrict__ values, uint32_t *__restrict__ slot_blocks,
+                                        uint32_t *__restrict__ count, int rows, int width, int table_width,
+                                        int block_size, uint32_t mask) {
+  const int groups = (width + kQsaCacheCells - 1) / kQsaCacheCells;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= rows * groups) {
+    return;
+  }
+  const uint32_t block =
+      qsa_union_block(table, cells, kept, idx / groups, idx % groups, width, table_width, block_size);
+  if (block == kQsaUnionEmpty) {
+    return;
+  }
+  for (uint32_t h = qsa_union_hash(block) & mask;; h = (h + 1) & mask) {
+    const uint32_t prev = atomicCAS(&keys[h], kQsaUnionEmpty, block);
+    if (prev == kQsaUnionEmpty) {
+      const uint32_t slot = atomicAdd(count, 1u);
+      values[h] = static_cast<int>(slot);
+      slot_blocks[slot] = block;
+      return;
+    }
+    if (prev == block) {
+      return;
+    }
+  }
+}
+
+// One thread a (row, group): the slot its block took, or kQsaUncached for a group that is not a whole block.
+__global__ void qsa_union_lookup_kernel(const uint32_t *__restrict__ table, const uint32_t *__restrict__ cells,
+                                        const uint32_t *__restrict__ kept, const uint32_t *__restrict__ keys,
+                                        const int *__restrict__ values, int *__restrict__ slot_of, int rows,
+                                        int width, int table_width, int block_size, uint32_t mask) {
+  const int groups = (width + kQsaCacheCells - 1) / kQsaCacheCells;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= rows * groups) {
+    return;
+  }
+  const uint32_t block =
+      qsa_union_block(table, cells, kept, idx / groups, idx % groups, width, table_width, block_size);
+  slot_of[idx] = kQsaUncached;
+  if (block == kQsaUnionEmpty) {
+    return;
+  }
+  for (uint32_t h = qsa_union_hash(block) & mask;; h = (h + 1) & mask) {
+    if (keys[h] == block) {
+      slot_of[idx] = values[h];
+      return;
+    }
+  }
+}
+
+// One warp a (slot, head): the slot's block copied out of the cache once, kQsaCacheCells rows.
+template <typename Word>
+__global__ void qsa_union_fill_kernel(const Word *__restrict__ cache, const uint32_t *__restrict__ slot_blocks,
+                                      const uint32_t *__restrict__ count, Word *__restrict__ slots, int capacity,
+                                      int heads, int block_size, int row_words) {
+  const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / kQsaWarp;
+  const int lane = threadIdx.x % kQsaWarp;
+  const int slot = warp / heads, head = warp % heads;
+  if (slot >= capacity || static_cast<uint32_t>(slot) >= *count) {
+    return;
+  }
+  const int64_t cell = static_cast<int64_t>(slot_blocks[slot]) * kQsaCacheCells;
+  const int64_t page = cell / block_size, offset = cell % block_size;
+  for (int m = 0; m < kQsaCacheCells; ++m) {
+    const int64_t src = ((page * heads + head) * block_size + offset + m) * row_words;
+    const int64_t dst = ((static_cast<int64_t>(slot) * heads + head) * kQsaCacheCells + m) * row_words;
+    for (int w = lane; w < row_words; w += kQsaWarp) {
+      slots[dst + w] = cache[src + w];
+    }
+  }
+}
+
+template <typename Word>
+int qsa_union_fill_launch(const void *cache, const uint32_t *slot_blocks, const uint32_t *count, void *slots,
+                          int capacity, int heads, int block_size, int row_bytes, cudaStream_t stream) {
+  const int warps = capacity * heads;
+  const int warps_per_block = kQsaThreads / kQsaWarp;
+  qsa_union_fill_kernel<Word><<<(warps + warps_per_block - 1) / warps_per_block, kQsaThreads, 0, stream>>>(
+      static_cast<const Word *>(cache), slot_blocks, count, static_cast<Word *>(slots), capacity, heads, block_size,
+      row_bytes / static_cast<int>(sizeof(Word)));
+  return static_cast<int>(cudaGetLastError());
+}
+} // namespace
+
+// The distinct whole blocks the rows keep, each given a slot (`slot_blocks`, `count` of them) and every (row, group)
+// the slot of its block (`slot_of`, kQsaUncached past them): `keys` (filled with 0xff) and `values` are a set of
+// `mask + 1` entries, at least twice the groups.
+extern "C" int qsa_union_plan(const uint32_t *table, const uint32_t *cells, const uint32_t *kept, uint32_t *keys,
+                              int *values, uint32_t *slot_blocks, uint32_t *count, int *slot_of, int rows, int width,
+                              int table_width, int block_size, uint32_t mask, int64_t stream) {
+  const auto s = reinterpret_cast<cudaStream_t>(stream);
+  const int entries = rows * ((width + kQsaCacheCells - 1) / kQsaCacheCells);
+  qsa_union_insert_kernel<<<(entries + 255) / 256, 256, 0, s>>>(table, cells, kept, keys, values, slot_blocks, count,
+                                                                rows, width, table_width, block_size, mask);
+  qsa_union_lookup_kernel<<<(entries + 255) / 256, 256, 0, s>>>(table, cells, kept, keys, values, slot_of, rows, width,
+                                                                table_width, block_size, mask);
+  return static_cast<int>(cudaGetLastError());
+}
+
+// Copies the plan's `count` slots' blocks out of a paged HND cache into `slots` (`capacity` of them).
+extern "C" int qsa_union_fill(const void *cache, const uint32_t *slot_blocks, const uint32_t *count, void *slots,
+                              int capacity, int heads, int block_size, int row_bytes, int64_t stream) {
+  const auto s = reinterpret_cast<cudaStream_t>(stream);
+  if (row_bytes % 16 == 0) {
+    return qsa_union_fill_launch<uint4>(cache, slot_blocks, count, slots, capacity, heads, block_size, row_bytes, s);
+  }
+  if (row_bytes % 4 == 0) {
+    return qsa_union_fill_launch<uint32_t>(cache, slot_blocks, count, slots, capacity, heads, block_size, row_bytes,
+                                           s);
+  }
+  return qsa_union_fill_launch<uint8_t>(cache, slot_blocks, count, slots, capacity, heads, block_size, row_bytes, s);
 }

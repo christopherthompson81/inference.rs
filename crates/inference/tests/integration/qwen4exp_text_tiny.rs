@@ -207,6 +207,12 @@ async fn paged_prefix_model(checkpoint: &tempfile::TempDir) -> anyhow::Result<Mo
         .await?)
 }
 
+fn gathered_prefill_prompt() -> Vec<u32> {
+    (0..GATHERED_PREFILL_PROMPT_LEN)
+        .map(|i| (3 + i * LONG_PROMPT_STRIDE % (VOCAB - 3)) as u32)
+        .collect()
+}
+
 fn long_prompt() -> Vec<u32> {
     (0..LONG_PROMPT_LEN)
         .map(|i| (3 + i * LONG_PROMPT_STRIDE % (VOCAB - 3)) as u32)
@@ -292,9 +298,7 @@ async fn flash_next_gathered_prefill_scores_as_decode() -> anyhow::Result<()> {
         .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
         .build()
         .await?;
-    let prompt = (0..GATHERED_PREFILL_PROMPT_LEN)
-        .map(|i| (3 + i * LONG_PROMPT_STRIDE % (VOCAB - 3)) as u32)
-        .collect::<Vec<_>>();
+    let prompt = gathered_prefill_prompt();
     let (decoded, _) = complete(&model, &prompt, GENERATED).await?;
     let mut tokens = prompt.clone();
     tokens.extend(decoded.iter().map(|(token, _)| *token));
@@ -1095,7 +1099,8 @@ async fn flash_next_kv_on_host_decodes_as_in_vram() -> anyhow::Result<()> {
         return Ok(());
     }
     let checkpoint = tiny_flash_next(SPARSE_BUDGET)?;
-    let prompt = long_prompt();
+    // long enough that its prompt chunks gather each row's kept cells, over the host one block at a time
+    let prompt = gathered_prefill_prompt();
     let load = |on_host: bool| {
         let path = checkpoint.path().to_string_lossy().to_string();
         async move {
@@ -1110,11 +1115,35 @@ async fn flash_next_kv_on_host_decodes_as_in_vram() -> anyhow::Result<()> {
                 .await
         }
     };
-    let (in_vram, _) = complete(&load(false).await?, &prompt, GENERATED).await?;
-    let (on_host, _) = complete(&load(true).await?, &prompt, GENERATED).await?;
+    // every prompt row's scores too: the QSA layer is the last, so only scoring sees a prompt row's attention
+    let run = |on_host: bool| {
+        let prompt = prompt.clone();
+        let load = &load;
+        async move {
+            let model = load(on_host).await?;
+            let (decoded, _) = complete(&model, &prompt, GENERATED).await?;
+            let scored = model
+                .prompt_logits(PromptLogitsRequest {
+                    reference: None,
+                    record_from: None,
+                    model: None,
+                    prompt: PromptInput::Tokens(prompt),
+                    output: Default::default(),
+                    audio: Vec::new(),
+                })
+                .await?;
+            anyhow::Ok((decoded, scored.token_logprobs))
+        }
+    };
+    let (in_vram, vram_scores) = run(false).await?;
+    let (on_host, host_scores) = run(true).await?;
     anyhow::ensure!(
         on_host == in_vram,
         "host K/V decoded {on_host:?}, VRAM K/V {in_vram:?}"
+    );
+    anyhow::ensure!(
+        host_scores == vram_scores,
+        "host K/V scored the prompt differently from VRAM K/V"
     );
     Ok(())
 }

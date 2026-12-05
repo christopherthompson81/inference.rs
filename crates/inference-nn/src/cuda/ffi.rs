@@ -149,6 +149,9 @@ inference_tensor::kernel_library! {
             width: i32,
             k: i32,
             ratio: i32,
+            segments: i32,
+            candidates: *mut f32,
+            candidate_blocks: *mut u32,
             stream: i64,
         ) -> i32;
         pub fn hc_group_norm_bf16(
@@ -255,6 +258,33 @@ inference_tensor::kernel_library! {
             stream: i64,
         ) -> i32;
         pub fn qsa_cache_clear(owner: *mut u32, slots: i32, stream: i64) -> i32;
+        pub fn qsa_union_plan(
+            table: *const u32,
+            cells: *const u32,
+            kept: *const u32,
+            keys: *mut u32,
+            values: *mut i32,
+            slot_blocks: *mut u32,
+            count: *mut u32,
+            slot_of: *mut i32,
+            rows: i32,
+            width: i32,
+            table_width: i32,
+            block_size: i32,
+            mask: u32,
+            stream: i64,
+        ) -> i32;
+        pub fn qsa_union_fill(
+            cache: *const c_void,
+            slot_blocks: *const u32,
+            count: *const u32,
+            slots: *mut c_void,
+            capacity: i32,
+            heads: i32,
+            block_size: i32,
+            row_bytes: i32,
+            stream: i64,
+        ) -> i32;
         pub fn stage_pages(
             cache: *const c_void,
             pages: *const u32,

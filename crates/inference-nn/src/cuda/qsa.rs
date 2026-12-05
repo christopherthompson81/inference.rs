@@ -6,6 +6,9 @@ use inference_tensor::{CpuStorage, CustomOp2, CustomOp3, DType, Layout, Result, 
 
 /// A query row's position that marks padding: the row keeps cell 0 only, so its output stays finite.
 pub const QSA_PADDED_ROW: u32 = u32::MAX;
+// pools a block of the selection's first pass narrows to its top k: 8 of them at 262K tokens, 30 at 1M
+#[cfg(feature = "cuda")]
+const QSA_SELECT_SEGMENT: usize = 8192;
 
 #[derive(Clone, Copy)]
 enum QsaOutput {
@@ -204,6 +207,13 @@ impl CustomOp2 for QsaSelect {
             QsaOutput::Cells(width) => {
                 let mut cells = unsafe { device.alloc::<u32>(rows * width)? };
                 let (cells_ptr, cells_guard) = cells.device_ptr_mut(&stream);
+                // past one segment, each segment's top k first: a row's selection is one block's work
+                let segments = n_pool.div_ceil(QSA_SELECT_SEGMENT);
+                let n_candidates = rows * segments.max(2) * self.k;
+                let mut candidates = unsafe { device.alloc::<f32>(n_candidates)? };
+                let mut candidate_blocks = unsafe { device.alloc::<u32>(n_candidates)? };
+                let (candidates_ptr, candidates_guard) = candidates.device_ptr_mut(&stream);
+                let (blocks_ptr, blocks_guard) = candidate_blocks.device_ptr_mut(&stream);
                 let status = unsafe {
                     super::ffi::qsa_select_cells(
                         scores_ptr as *const f32,
@@ -214,9 +224,13 @@ impl CustomOp2 for QsaSelect {
                         int(width)?,
                         int(self.k)?,
                         int(self.ratio)?,
+                        int(segments)?,
+                        candidates_ptr as *mut f32,
+                        blocks_ptr as *mut u32,
                         cu_stream,
                     )
                 };
+                drop((candidates_guard, blocks_guard));
                 drop(cells_guard);
                 (
                     status,
@@ -1038,6 +1052,7 @@ mod tests {
         cuda_cases,
         [
             cuda_cells_match_the_reference,
+            cuda_cells_past_a_segment_match_the_reference,
             cuda_decode_plan_matches_the_reference,
             cuda_gather_matches_the_reference,
             cuda_index_queries_match_the_tensor_ops,
@@ -1198,6 +1213,46 @@ mod tests {
         .to_device(&Device::Cpu)?;
         for row in 0..ROWS {
             assert_eq!(kept(&actual, row)?, kept(&expected, row)?, "row {row}");
+        }
+        Ok(())
+    }
+
+    // past several segments of pools: the segments' top k, then the row's, keep the reference's blocks and order
+    #[cfg(feature = "cuda")]
+    fn cuda_cells_past_a_segment_match_the_reference() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        const ROWS: usize = 6;
+        const POOLS: usize = 20_000;
+        const BUDGET: usize = 512;
+        // coarse scores with many ties and zeros, as rectified sums give
+        let scores = (0..ROWS * POOLS)
+            .map(|i| (((i * 7919) % 41) as f32 * 0.5 - 6.).max(0.))
+            .collect::<Vec<_>>();
+        let scores = Tensor::from_vec(scores, (ROWS, POOLS), &Device::Cpu)?;
+        // visible pools ending inside the first, second and last segment, a padding row, one under the budget
+        let positions = Tensor::new(
+            &[
+                (5_000 * RATIO) as u32,
+                (11_111 * RATIO + 2) as u32,
+                (POOLS * RATIO + RATIO - 2) as u32,
+                QSA_PADDED_ROW,
+                (BUDGET * RATIO - 3) as u32,
+                (19_999 * RATIO) as u32,
+            ],
+            &Device::Cpu,
+        )?;
+        let expected = qsa_select_cells(&scores, &positions, BUDGET, RATIO)?.to_vec2::<u32>()?;
+        let actual = qsa_select_cells(
+            &scores.to_device(&device)?,
+            &positions.to_device(&device)?,
+            BUDGET,
+            RATIO,
+        )?
+        .to_vec2::<u32>()?;
+        for row in 0..ROWS {
+            assert_eq!(actual[row], expected[row], "row {row}");
         }
         Ok(())
     }
