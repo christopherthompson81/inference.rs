@@ -2289,6 +2289,7 @@ class ModelSpeculativeStats:
     draft_tokens_accepted: int
     draft_tokens_proposed: int
     drafts: int
+    drafts_per_width: list[int]
     model_id: str
 
 

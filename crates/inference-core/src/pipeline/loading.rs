@@ -1436,8 +1436,16 @@ pub(crate) fn open_load_session(
             .and_then(|(_, experts)| experts.into_iter().max()),
         None => None,
     };
-    let moe_expert_cache = moe_expert_cache
-        .filter(|&slots| largest_layer_experts.is_none_or(|experts| slots < experts));
+    // a weight source whose experts the CPU path cannot run loads them resident, as the sizing counts them
+    let offloadable = weight_source.is_none() || largest_layer_experts.is_some();
+    if moe_expert_cache.is_some() && !offloadable {
+        warn!(
+            "the experts' types have no CPU expert kernel, so they load resident: the expert cache is not used"
+        );
+    }
+    let moe_expert_cache = moe_expert_cache.filter(|&slots| {
+        offloadable && largest_layer_experts.is_none_or(|experts| slots < experts)
+    });
 
     if let (Some(adjust), false, false, DeviceMapSetting::Auto(params)) =
         (auto_device_map_params, write_uqff, distributed, &mapper)

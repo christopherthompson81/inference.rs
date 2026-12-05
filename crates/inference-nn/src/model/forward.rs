@@ -11,6 +11,12 @@ use crate::{
     paged_attention::{PagedAttentionInputMetadata, block_hash::MultimodalAttentionPolicy},
 };
 
+// rows of one sequence the head writes on the device at once when all of them do not fit (a 248K vocabulary: 64 MB of
+// f32 logits)
+const LM_HEAD_DEVICE_ROWS: usize = 64;
+// the driver's name for a failed device allocation, as an error displays it
+const DEVICE_OUT_OF_MEMORY: &str = "CUDA_ERROR_OUT_OF_MEMORY";
+
 pub type DeviceTensorMap = HashMap<DeviceLocation, Tensor>;
 
 pub fn metadata_rope_positions<'a>(
@@ -481,10 +487,33 @@ impl<'a> ModelForwardContext<'a> {
             let exl3 = head.exl3_layer().is_some();
             #[cfg(not(feature = "cuda"))]
             let exl3 = false;
-            if (head.get_qtensor().is_some() || exl3) && xs.dtype() != DType::F32 {
-                return head.forward(&xs.to_dtype(DType::F32)?);
+            let xs = if (head.get_qtensor().is_some() || exl3) && xs.dtype() != DType::F32 {
+                &xs.to_dtype(DType::F32)?
+            } else {
+                xs
+            };
+            let rows = if xs.rank() == 3 { xs.dim(1)? } else { 1 };
+            let whole = head.forward(xs);
+            // every row of a prompt (scoring it) is a whole vocabulary a row, which a device holding the weights
+            // close to its limit may not fit: those logits leave it a chunk at a time
+            let out_of_memory =
+                |err: &inference_tensor::Error| err.to_string().contains(DEVICE_OUT_OF_MEMORY);
+            if let Err(err) = &whole
+                && xs.device().is_cuda()
+                && rows > LM_HEAD_DEVICE_ROWS
+                && out_of_memory(err)
+            {
+                let chunks = (0..rows)
+                    .step_by(LM_HEAD_DEVICE_ROWS)
+                    .map(|first| {
+                        let n = LM_HEAD_DEVICE_ROWS.min(rows - first);
+                        head.forward(&xs.narrow(1, first, n)?.contiguous()?)?
+                            .to_device(&Device::Cpu)
+                    })
+                    .collect::<inference_tensor::Result<Vec<_>>>()?;
+                return Tensor::cat(&chunks, 1);
             }
-            return head.forward(xs);
+            return whole;
         }
         let mut dims = xs.dims().to_vec();
         *dims

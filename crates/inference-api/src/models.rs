@@ -96,6 +96,8 @@ pub struct ModelSpeculativeStats {
     pub draft_tokens_accepted: usize,
     /// Accepted draft tokens at each 0-based proposal position; the drop-off shows where proposals start failing.
     pub accepted_per_position: Vec<usize>,
+    /// Verified sequences by the draft tokens each proposed, at index count - 1: the depths an autotuner chose.
+    pub drafts_per_width: Vec<usize>,
 }
 
 pub(crate) fn speculative_stats(
@@ -119,6 +121,7 @@ pub(crate) fn speculative_stats(
             draft_tokens_proposed: stats.draft_tokens_proposed,
             draft_tokens_accepted: stats.draft_tokens_accepted,
             accepted_per_position: stats.accepted_per_position,
+            drafts_per_width: stats.drafts_per_width,
         });
     }
     Ok(SpeculativeStats {

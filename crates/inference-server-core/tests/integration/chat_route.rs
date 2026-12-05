@@ -237,6 +237,7 @@ async fn speculative_stats_are_zero_without_a_proposer() -> anyhow::Result<()> {
     let model = &body["data"][0];
     assert_eq!(model["drafts"], 0, "{body}");
     assert_eq!(model["accepted_per_position"], json!([]), "{body}");
+    assert_eq!(model["drafts_per_width"], json!([]), "{body}");
     Ok(())
 }
 

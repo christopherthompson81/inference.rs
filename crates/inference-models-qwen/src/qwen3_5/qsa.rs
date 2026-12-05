@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use inference_nn::cuda::qsa::{
-    QSA_PADDED_ROW, qsa_cells_width, qsa_decode_plan, qsa_select_cells, qsa_select_mask,
+    QSA_PADDED_ROW, qsa_cells_width, qsa_decode_plan, qsa_index_queries, qsa_scores,
+    qsa_select_cells, qsa_select_mask,
 };
 use inference_quant::{QuantMethod, ShardedVarBuilder};
 use inference_tensor::{D, DType, Device, Result, Tensor};
@@ -37,6 +38,8 @@ enum IndexerProjection {
 pub(super) struct QsaIndexer {
     projection: IndexerProjection,
     q_norm: GemmaRmsNorm,
+    // q_norm's weight in f32, as the fused query kernel reads it
+    q_norm_f32: Tensor,
     k_norm: GemmaRmsNorm,
     cfg: QsaConfig,
     cache_layer: usize,
@@ -129,9 +132,11 @@ impl QsaIndexer {
                 k: linear("index_k_proj", qsa.kv_heads * qsa.head_dim)?,
             }
         };
+        let q_norm = GemmaRmsNorm::new(qsa.head_dim, cfg.rms_norm_eps, vb_norms.pp("q_layernorm"))?;
         Ok(Self {
             projection,
-            q_norm: GemmaRmsNorm::new(qsa.head_dim, cfg.rms_norm_eps, vb_norms.pp("q_layernorm"))?,
+            q_norm_f32: q_norm.weight().to_dtype(DType::F32)?,
+            q_norm,
             k_norm: GemmaRmsNorm::new(qsa.head_dim, cfg.rms_norm_eps, vb_norms.pp("k_layernorm"))?,
             cfg: qsa,
             cache_layer,
@@ -164,7 +169,7 @@ impl QsaIndexer {
     }
 
     /// Writes this step's raw keys, pools the blocks it completes, and past the budget returns the normed, rotated
-    /// `(b, heads, s, d)` queries that score them.
+    /// `(b, s, heads, d)` queries that score them (f32 on CUDA).
     pub(super) fn prepare(
         &self,
         x: &Tensor,
@@ -202,9 +207,22 @@ impl QsaIndexer {
         if input.step.selection.is_none() {
             return Ok(None);
         }
-        let q = crate::ops::rms_norm(&q, self.q_norm.weight(), self.q_norm.eps() as f32)?;
+        let eps = self.q_norm.eps() as f32;
+        if device.is_cuda() {
+            let rotation = rotation.reshape((b * s, self.cfg.head_dim))?;
+            return Ok(Some(qsa_index_queries(
+                &q,
+                &self.q_norm_f32,
+                &rotation,
+                half,
+                eps,
+            )?));
+        }
+        let q = crate::ops::rms_norm(&q, self.q_norm.weight(), eps)?;
         let cos_sin = (cos_sin.0.to_device(device)?, cos_sin.1.to_device(device)?);
-        Ok(Some(rope_prefix(&q.transpose(1, 2)?, &cos_sin)?))
+        Ok(Some(
+            rope_prefix(&q.transpose(1, 2)?, &cos_sin)?.transpose(1, 2)?,
+        ))
     }
 
     fn pool(
@@ -272,28 +290,17 @@ impl QsaIndexer {
             .expect("prepare returned queries only with a selection");
         let device = query.device();
         let d = self.cfg.head_dim;
-        let (b, heads, s, _) = q_index.dims4()?;
-        let pools = selection.pool_cells.dim(1)?;
-        let pooled = cache_rows(input.cache.1, d)?
-            .index_select(&selection.pool_cells.to_device(device)?.flatten_all()?, 0)?
-            .reshape((b, pools, d))?
-            .to_dtype(DType::F32)?
-            .transpose(1, 2)?
-            .contiguous()?;
+        let (b, s, heads, _) = q_index.dims4()?;
+        let keys = cache_rows(input.cache.1, d)?;
+        let pool_cells = selection.pool_cells.to_device(device)?;
         let positions = selection.positions.to_device(device)?;
-        let scale = 1. / (d as f64).sqrt();
+        let scale = (1. / (d as f64).sqrt()) as f32;
         let scores = |start: usize, rows: usize| -> Result<Tensor> {
             let q = q_index
-                .narrow(2, start, rows)?
-                .transpose(1, 2)?
-                .reshape((b, rows * heads, d))?
-                .to_dtype(DType::F32)?;
-            (q.matmul(&pooled)?
-                .relu()?
-                .reshape((b, rows, heads, pools))?
-                .sum(2)?
-                * scale)?
-                .reshape((b * rows, pools))
+                .narrow(1, start, rows)?
+                .contiguous()?
+                .reshape((b * rows, heads, d))?;
+            qsa_scores(&q, &keys, &pool_cells, rows, scale)
         };
         let k = self.cfg.budget / self.cfg.compress_ratio;
         if let Some(gather) = &selection.gather {

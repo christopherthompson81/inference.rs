@@ -66,6 +66,44 @@ pub(crate) fn supports(ty: GgufType) -> bool {
             | GgufType::Q5K
             | GgufType::Q6K
     ) || grid::supports(ty)
+        || dequantized_supports(ty)
+}
+
+/// ik_llama.cpp's types no hand-written kernel serves (IQ4_K, IQ5_K, IQ6_K, IQ5_KS, IQ4_KT), dotted through their row
+/// dequantizers: slower than a kernel, but on the expert pool's threads rather than the generic one-core path.
+fn dequantized_supports(ty: GgufType) -> bool {
+    (ty.is_iqk() || ty.is_trellis())
+        && !grid::supports(ty)
+        && !matches!(ty, GgufType::Iq4Ks | GgufType::Iq4Kss)
+}
+
+thread_local! {
+    // a dequantized row, reused by each thread's dots
+    static DEQUANTIZED_ROW: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn dot_dequantized_row(ty: GgufType, row: &[u8], ys: &[BlockQ8K]) -> f32 {
+    DEQUANTIZED_ROW.with_borrow_mut(|w| {
+        w.resize(ys.len() * QK_K, 0.0);
+        if ty.is_trellis() {
+            super::kt_dequant::dequantize_row(ty, row, w);
+        } else {
+            super::iqk_dequant::dequantize_row(ty, row, w);
+        }
+        w.as_chunks::<QK_K>()
+            .0
+            .iter()
+            .zip(ys)
+            .map(|(w, y)| {
+                let dot = w
+                    .iter()
+                    .zip(y.qs())
+                    .map(|(&w, &q)| w * f32::from(q))
+                    .sum::<f32>();
+                y.d() * dot
+            })
+            .sum()
+    })
 }
 
 /// `row` holds `ys.len()` super-blocks of `ty`, one per Q8_K block, after the row scale of a type that has one.
@@ -83,6 +121,7 @@ pub(crate) fn vec_dot(ty: GgufType, row: &[u8], ys: &[BlockQ8K]) -> f32 {
         GgufType::Q4K => BlockQ4K::vec_dot(n, blocks(row), ys),
         GgufType::Q5K => BlockQ5K::vec_dot(n, blocks(row), ys),
         GgufType::Q6K => BlockQ6K::vec_dot(n, blocks(row), ys),
+        ty if dequantized_supports(ty) => dot_dequantized_row(ty, row, ys),
         _ => unreachable!("cpu_dot::supports({ty:?}) is false"),
     }
 }
@@ -96,6 +135,13 @@ const Q5_0_BYTES: usize = 22;
 const Q5_0_QH: usize = 2;
 const Q5_0_QS: usize = 6;
 const Q8_0_BYTES: usize = 34;
+// Q4_1 and Q5_1: an f16 scale and min, then (Q5_1) the fifth bits, then the nibbles
+const Q4_1_BYTES: usize = 20;
+const Q5_1_BYTES: usize = 24;
+const MIN_AT: usize = 2;
+const Q4_1_QS: usize = 4;
+const Q5_1_QH: usize = 4;
+const Q5_1_QS: usize = 8;
 // Q4_0 and Q5_0 store values offset by these
 const Q4_0_OFFSET: i32 = 8;
 const Q5_0_OFFSET: i32 = 16;
@@ -110,7 +156,12 @@ const PREFETCH_AHEAD: usize = 1024;
 pub(crate) fn supports_32(ty: GgufType) -> bool {
     matches!(
         ty,
-        GgufType::Iq4Nl | GgufType::Q4_0 | GgufType::Q5_0 | GgufType::Q8_0
+        GgufType::Iq4Nl
+            | GgufType::Q4_0
+            | GgufType::Q5_0
+            | GgufType::Q8_0
+            | GgufType::Q4_1
+            | GgufType::Q5_1
     )
 }
 
@@ -250,6 +301,47 @@ fn vec_dot_32_generic(ty: GgufType, row: &[u8], ys: &[Q8Block32]) -> f32 {
                     })
                     .sum::<i32>();
                 f16_at(block, 0) * y.d * sum as f32
+            })
+            .sum(),
+        // `d q + m` a value: the min dots the activations' own sum
+        GgufType::Q4_1 => row
+            .as_chunks::<Q4_1_BYTES>()
+            .0
+            .iter()
+            .zip(ys)
+            .map(|(block, y)| {
+                let qs = &block[Q4_1_QS..];
+                let sum = (0..QK32 / 2)
+                    .map(|j| {
+                        i32::from(qs[j] & 0x0F) * i32::from(y.qs[j])
+                            + i32::from(qs[j] >> 4) * i32::from(y.qs[j + QK32 / 2])
+                    })
+                    .sum::<i32>();
+                y.d * (f16_at(block, 0) * sum as f32 + f16_at(block, MIN_AT) * y.sum as f32)
+            })
+            .sum(),
+        GgufType::Q5_1 => row
+            .as_chunks::<Q5_1_BYTES>()
+            .0
+            .iter()
+            .zip(ys)
+            .map(|(block, y)| {
+                let qh = u32::from_le_bytes([
+                    block[Q5_1_QH],
+                    block[Q5_1_QH + 1],
+                    block[Q5_1_QH + 2],
+                    block[Q5_1_QH + 3],
+                ]);
+                let qs = &block[Q5_1_QS..];
+                let value =
+                    |nibble: u8, bit: usize| i32::from(nibble) | (((qh >> bit) & 1) as i32) << 4;
+                let sum = (0..QK32 / 2)
+                    .map(|j| {
+                        value(qs[j] & 0x0F, j) * i32::from(y.qs[j])
+                            + value(qs[j] >> 4, j + QK32 / 2) * i32::from(y.qs[j + QK32 / 2])
+                    })
+                    .sum::<i32>();
+                y.d * (f16_at(block, 0) * sum as f32 + f16_at(block, MIN_AT) * y.sum as f32)
             })
             .sum(),
         GgufType::Q8_0 => row
@@ -1960,6 +2052,66 @@ mod tests {
         }
     }
 
+    // Q4_1 and Q5_1 (a scale and a min a block) dot as their dequantized rows do against the activations' values
+    #[test]
+    fn min_block32_dots_match_dequantized_rows() {
+        let xs = (0..BLOCKS * QK32)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 13.0)
+            .collect::<Vec<_>>();
+        let mut ys = vec![Q8Block32::ZERO; BLOCKS];
+        Q8Block32::quantize(&xs, &mut ys);
+        let values = ys
+            .iter()
+            .flat_map(|y| y.qs.iter().map(move |&q| y.d * f32::from(q)))
+            .collect::<Vec<_>>();
+        for (ty, block_bytes) in [(GgufType::Q4_1, Q4_1_BYTES), (GgufType::Q5_1, Q5_1_BYTES)] {
+            assert!(supports_32(ty));
+            for seed in 0..4 {
+                let mut row = row(block_bytes, seed);
+                for (i, block) in row.chunks_exact_mut(block_bytes).enumerate() {
+                    let min = half::f16::from_f32(-0.05 - 0.003 * i as f32).to_le_bytes();
+                    block[MIN_AT..MIN_AT + 2].copy_from_slice(&min);
+                }
+                let weights = super::super::raw::dequantize_rows(ty, BLOCKS * QK32, &row).unwrap();
+                let expected: f32 = weights.iter().zip(&values).map(|(w, x)| w * x).sum();
+                let got = vec_dot_32(ty, &row, &ys);
+                assert!(
+                    (got - expected).abs() < 1e-3 * expected.abs().max(1.0),
+                    "{ty:?}: {got} vs {expected}"
+                );
+            }
+        }
+    }
+
+    // the ik types no kernel serves dot through their dequantized rows
+    #[test]
+    fn dequantized_dots_match_dequantized_rows() {
+        let ys = activations();
+        for ty in [
+            GgufType::Iq4K,
+            GgufType::Iq5K,
+            GgufType::Iq6K,
+            GgufType::Iq5Ks,
+            GgufType::Iq4Kt,
+        ] {
+            assert!(supports(ty), "{ty:?}");
+            for seed in 0..3 {
+                let row = grid_row(ty, seed);
+                let expected = dequantized_dot(ty, &row, &ys);
+                let got = vec_dot(ty, &row, &ys);
+                assert!(
+                    (got - expected).abs() < 1e-3 * expected.abs().max(1.0),
+                    "{ty:?}: {got} vs {expected}"
+                );
+                let many = vec_dot_x4(ty, &row, [&ys[..]; 4]);
+                assert!(
+                    many.iter().all(|m| m.to_bits() == got.to_bits()),
+                    "{ty:?} {many:?}"
+                );
+            }
+        }
+    }
+
     // a decoded tile dotted against the activations matches the row dot, two rows so the pair kernel runs
     #[test]
     fn tiles_match_row_dots() {
@@ -2039,6 +2191,8 @@ mod bench {
             (GgufType::Iq1Kt, GgufType::Iq1Kt.type_size()),
             (GgufType::Iq2Kt, GgufType::Iq2Kt.type_size()),
             (GgufType::Iq3Kt, GgufType::Iq3Kt.type_size()),
+            (GgufType::Iq5Ks, GgufType::Iq5Ks.type_size()),
+            (GgufType::Iq6K, GgufType::Iq6K.type_size()),
         ] {
             let rows = 512;
             let row_bytes = ty.row_scale_bytes() + 8 * size;

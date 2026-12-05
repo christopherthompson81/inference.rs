@@ -580,6 +580,7 @@ One of several models an engine serves; unset settings fall back to `runtime`'s.
 | `draft_tokens_accepted` | `int` |
 | `draft_tokens_proposed` | `int` |
 | `drafts` | `int` |
+| `drafts_per_width` | `list[int]` |
 | `model_id` | `str` |
 
 

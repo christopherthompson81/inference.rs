@@ -567,8 +567,11 @@ async fn qwen3_5_prompts_sharing_a_cached_prefix_prefill_together() -> anyhow::R
         .build()
         .await?;
     let mut alone = Vec::new();
+    let mut alone_cached = Vec::new();
     for suffix in SHARED_SUFFIXES {
-        alone.push(trace(&model, shared_prefix_request(suffix)).await?.0);
+        let (steps, cached) = trace(&model, shared_prefix_request(suffix)).await?;
+        alone.push(steps);
+        alone_cached.push(cached);
     }
     let together = futures::future::join_all(
         SHARED_SUFFIXES.map(|suffix| trace(&model, shared_prefix_request(suffix))),
@@ -576,8 +579,12 @@ async fn qwen3_5_prompts_sharing_a_cached_prefix_prefill_together() -> anyhow::R
     .await
     .into_iter()
     .collect::<anyhow::Result<Vec<_>>>()?;
+    let together_cached = together.iter().map(|t| t.1).collect::<Vec<_>>();
     for ((together, cached), alone) in together.into_iter().zip(&alone) {
-        anyhow::ensure!(cached > 0, "the shared system prompt missed the cache");
+        anyhow::ensure!(
+            cached > 0,
+            "the shared system prompt missed the cache: cached tokens alone {alone_cached:?}, together {together_cached:?}"
+        );
         anyhow::ensure!(
             together.len() == alone.len()
                 && together

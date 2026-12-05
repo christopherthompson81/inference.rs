@@ -2590,3 +2590,316 @@ up). R3 rebuilt as the deliverable.
 
 Also on the branch: GPU Q4_0/Q5_0/Q4_1/Q5_1 quantizers (byte-exact; make_qx_quants shared with Q6_K) and AVX2 IQ4_KS
 expert dots and tiles (8.42 GB/s a thread one row, 6.55 four rows; IQ4_KSS 5.87 / 6.63).
+
+## Run 82 - 2026-12-04 21:30
+
+Question: where does R3's KLD live, and what does each group above its type buy? One group at a time raised over R3
+(overlays without Hessians: Q8_0 needs none, and GPTQ on Q5_K experts runs out of device memory, below), scored on both
+bases. Resident scorer for the overlays that fit beside R3:
+```
+                                   wiki      rust      bytes
+R3                                 0.05519   0.02300
+down_exps IQ4_KS, no GPTQ          0.05588   0.02221   0       (control)
+down_exps Q5_K                     0.04812   0.01939   +1.5 GB
+shexp Q8_0                         0.05531   0.02256   +0.02 GB
+attn_qkv_gate Q8_0                 0.05456   0.02285   +0.2 GB
+token_embd + output Q8_0           0.05615   0.02294   +0.3 GB
+```
+The larger overlays do not fit beside R3 in 24 GB, and the resident scorer with part of the experts cached
+(`--moe-expert-cache 128`, then 64) failed: out of device memory, then "Internal server error", after running on one
+host thread at 100% with the GPU near idle (a separate bug in offloaded prompt chunks). The streamed scorer (one layer
+on the GPU at a time) scored them instead, paired against R3's own streamed score (which reads ~5% above the resident
+one: 0.0577-0.0579 wiki, 0.0240-0.0241 rust):
+```
+                                   wiki (streamed)        rust (streamed)        bytes     wiki dKLD per GB
+R3                                 0.05774                0.02395
+down_exps Q5_K                     0.04966  (-14%)        0.02084  (-13%)        +1.5 GB   0.0054
+down_exps Q8_0                     0.04624  (-20%)        0.01876  (-22%)        +5.3 GB   0.0022
+dense parts BF16                   0.05268  (-9%)         0.02217  (-7%)         +2.6 GB   0.0020
+gate/up experts Q8_0               0.04406  (-24%)        0.01849  (-23%)        +10.6 GB  0.0013
+```
+(`dense` = attention, GDN out/beta-alpha, the per-layer hyper-connection mixes, shared experts, token_embd, output: the
+final mixer excluded, which a streamed candidate cannot replace.) `down_exps` holds the cheapest KLD: Q5_K takes 13-16%
+off for 1.5 GB (resident and streamed agree), three to four times the gain per byte of any other move. Without GPTQ,
+`down_exps` at IQ4_KS reads slightly better on held-out rust than R3's GPTQ'd one (0.02221 vs 0.02300): its feedback
+may fit the calibration's domain. Next: R4 = R3 with down_exps Q5_K (~21.7 GB on the GPU; q8 KV keeps the context),
+its down with and without GPTQ once the Q5_K GPTQ path is fixed, then refine for where to pay for it.
+
+Bugs logged on the way: GPTQ with per-expert Hessians on a type the batched GPU path does not cover (Q5_K) falls back
+to 256 experts in parallel each on the GPU and runs out of device memory; the offloaded resident scorer fails on
+overlays (above).
+
+## Run 83 - 2026-12-04 22:30
+
+Fixes for Run 82's failures, each reproduced first:
+- GPTQ on Q5_K `down_exps` with per-expert Hessians: device memory jumped 3.5 -> 19 GB at once, then out of memory. The
+  per-expert fallback (types the batched GPU path does not cover) ran ~16 experts in parallel, each holding ~1.7 GB on
+  the GPU (2 rayon threads: 4.8 GB peak). On a GPU it now runs them one after another: blk.0 in 6 s, 3.7 GB peak.
+- The offloaded scorer's failures came from three places. (1) A stale example binary: built before the CPU IQ4_KS dot,
+  it saw R3's experts as not offloadable, sized the overlay model resident (25.5 GB) and mapped layers to the CPU;
+  rebuilt, `down_exps` Q8_0 over R3 at `--moe-expert-cache 64` scores 0.04372 resident, 1.7 s a chunk. (2) Experts with
+  no CPU kernel (Q4_1 / Q5_1 then) kept a requested cache the sizing never counted: the request is now dropped with a
+  warning, and Q4_1 / Q5_1 got CPU dots (`d q + m` through the activations' block sums), so every 32-value type
+  offloads. (3) Whole-prompt scoring on a device the weights or the expert cache fill: the head over 512 rows (0.5 GB of
+  f32 logits) and the API's softmax over them ran out of memory, the second redacted as "Internal server error" and never
+  logged. Both now fall back to the host only on running out of memory (the head in 64-row chunks), and a scoring
+  failure is logged and reported as a model failure.
+Checks: R3 alone 0.05519 at 0.2 s a chunk (unchanged); every expert Q5_1 over R3 (24.2 GB) at
+`--moe-expert-cache 64` 0.03922 (1.8 s a chunk), and with the planner's own cache 0.04005 (5.6 s): the offloaded
+experts' CPU dots quantize their activations to 8 bits, so the share computed on the CPU moves KLD slightly.
+Left as is: a whole MoE layer mapped to the CPU with expert types the CPU expert path cannot run (IQ5_KS and other
+ik types) still takes the generic gather path, which runs on one core.
+
+## Run 84 - 2026-12-05 03:20
+
+Changes on the way: a generic CPU expert dot for the ik types no kernel serves (IQ4_K, IQ5_K, IQ6_K, IQ5_KS, IQ4_KT),
+through their row dequantizers on the expert pool (0.51-0.57 GB/s a thread against IQ4_KS's 8.97), so a MoE layer on
+the CPU never takes the one-core gather path. The perplexity example's `--cached-prefix` does nothing: the paged
+scheduler matches no prefix for a request that returns raw logits (`prefix_caching_enabled && !return_raw_logits`),
+and prompt scoring always does, so quantized KV never shows in prompt scoring (every KV type read 0.05519 / 0.02300 on
+the 512-token bases). A 16K base also needs paged attention (2051 tokens without, QSA's cap) and `--max-seq-len`.
+
+Question: what does KV quantization cost Qwen4? Measured as `scripts/kv_layer_sweep.py` does, teacher-forced decode
+through `/v1/completions` (each prompt the previous plus a token, the prefix cache serving the rest from the cache
+under test; 97% hits): R3, 6 WikiText passages, 48 tokens each after an 8,192-token prefix, top-20 logprobs, one server
+per type (`kv_teacher.py` beside the recipe). Two BF16 runs are bit-identical (KL 0, PPL 6.2471 twice), and q8 with
+every layer overridden to `none` reproduces BF16 exactly, so the costs are the stored precision, not the kernels;
+leaving the QSA indexer's layers (40-49) unquantized changes nothing (they already are).
+```
+KV type     PPL      approx KL vs BF16 (top-20) mean   max
+BF16        6.2471   -
+fp8 e4m3    6.1582   0.01539                           0.488
+q8          6.1461   0.01863                           0.823
+q8/q4       6.2165   0.02437                           0.653
+q4          6.1595   0.02795                           0.684
+```
+(288 tokens: the PPLs are noise.) KV precision is not free on Qwen4: q8 costs ~0.019 here, q4 ~0.028. q4 doubles q8's
+context for ~0.009 more. So R4's plan (down_exps Q5_K paid for with q8 KV) trades ~0.007 of weight KLD for ~0.019 of
+KV KL: worse. Next: a per-layer KV sweep (kv_layer_sweep.py) for a Qwen4 profile that keeps the sensitive layers at
+BF16; a scoring request that names the first row it needs, so prompt scoring can reuse a quantized prefix.
+
+## Run 85 - 2026-12-05 04:00
+
+Question: is Run 84's KV cost the sparse attention's doing, and is the harness biased? Same teacher-forced decode,
+below QSA's budget (1,536-token prefix: QSA attends everything) and at 8K, with the share of the summed KL that the
+positions over 0.1 carry:
+```
+prefix   KV    approx KL mean   max      positions > 0.1   their share of the sum
+1536     q8    0.00916          0.127    4/288             17%
+1536     q4    0.01360          0.379    4/288             23%
+8192     q8    0.01863          0.823    10/288            46%
+8192     q4    0.02795          0.684    21/288            54%
+```
+At 8K half the cost is a few spiky positions, the shape of top-k selection flips (the indexer's keys are unquantized,
+Run 84, but its queries come from layers the quantized K/V already moved); dense KV error also grows with context, so a
+dense run at 8K (QSA's budget raised past it) is what separates the two.
+
+Harness bias (`kl_bias.py`): two models' full-vocabulary log-probabilities over the same 10,200 positions (R3 and R3 with
+down_exps Q5_K, written by `perplexity --kld-base-out`), the true KL against kv_teacher.py's approximation (each side's
+top 20, keys in both, the reference's weights renormalized):
+```
+true KL        mean 0.04273   median 0.01484   p99 0.4987
+top-20 approx  mean 0.03636   median 0.00976   p99 0.4667    ratio 0.851, correlation 0.960, 6.8% below zero
+```
+The approximation reads ~15% low, not high (the dropped tail and the keys only one side ranks). Corrected, q8 KV costs
+~0.011 at 1.5K and ~0.022 at 8K, q4 ~0.016 and ~0.033. Strata's (int8 0.0070, q4_0 0.0113: 36 probes of unstated
+length, top-256, against the same engine's fp16 KV) sit below the short-context figures; the rest of the gap is context
+length and QSA. (The bias was measured on a weight change, not a KV one.)
+
+## Run 86 - 2026-12-05 05:10
+
+Question: does Strata's int8 KV really cost less than our q8 on Qwen4, or is its 0.0070 a shorter-probe figure? Strata
+(f73230dbd, MIT) `strata-q4-lite` built for sm_86 (`cmake -S engine/src/q4lite -DQ4LITE_CUDA_ARCH=86`), its
+Qwen4-35B-A3B-Balanced.strata pack and PLE-Q4 table (checksums OK), its teacher-forced jobs mode (`--jobs`, top-256
+ids and logits per row, prompt prefilled in 256-token chunks over the stored K/V) on Run 84's six WikiText passages
+(`cont_offset` prefix - 1, 48 rows: the same predicted tokens), `--kv fp16` against `--kv int8` (`strata_kv.py`):
+```
+                      Strata int8 vs fp16                        ours q8 vs BF16 (Run 85, top-20 approx)
+prefix   top-256 KL mean  max     >0.1   top-20 approx mean
+1536     0.00564          0.075   0      0.00437                 0.00916
+8192     0.00579          0.146   1      0.00489                 0.01863  (10 positions > 0.1, 46% of the sum)
+```
+Strata's 0.0070 holds: its 8-bit KV costs about half ours at 1.5K and a quarter at 8K, and it neither grows with
+context nor spikes once QSA selects. Not a matched pair (its Balanced weights against R3, chunked prefill against our
+decode), but each is one engine's KV against its own unquantized KV. Our q8 path loses more than theirs (int8 with one
+fp16 scale per 64 values), and QSA amplifies the difference. Next: find where our q8 KV loses precision on Qwen4
+(granularity, rotation, the decode attention's dequantization), then re-measure.
+
+## Run 87 - 2026-12-05 06:40
+
+Question: Run 86 has our q8 KV costing 2-4x Strata's int8 on the same passages. Is our quantization or attention
+kernel losing precision, and would a plain int8 do better? Ours is already int8 at q8 (one f16 absmax scale per 32
+values after a 32-wide Hadamard, against Strata's per 64 without), so the format cannot be coarser.
+
+Commands: `kv_teacher.py` (Run 84's harness; type suffixes now `%ctx`, `!ENV+ENV` per server, `EXTRA_ARGS`,
+`SCORED`/`PASSAGES`) with switches on local branch `exp/kv-dequant-attend`: `INFERENCE_KV_DEQUANT_ATTEND` dequantizes
+the q cache whole to bf16 and attends with the regular kernel; `INFERENCE_KV_PERTURB` multiplies a bf16 K cache by
+1 +- 2^-8 alternating along the head dim when attention reads it (about one bf16 ulp, unbiased).
+```
+1.5K, top-20 approx KL                 vs bf16   notes
+q8 (fattn-quant kernel)                0.00916   deterministic, reproduced
+q8 dequantized, regular kernel         0.00701
+  q7 / q6 / q5 the same way            0.00899 / 0.00925 / 0.00942   (flat: 4x error per bit does not show)
+q7 / q6 / q4 / fp8 vs q8 as reference  0.0114 / 0.0118 / 0.0138 / 0.0106
+bf16 vs bf16 at 2048 / 4096 context    0.00000
+q8 without the prefix cache            0.00000   (a one-chunk prefill attends to its fresh K/V, never the cache)
+bf16 K x (1 + 2^-8) (biased, a 0.4% logit temperature)        0.00947
+bf16 K x (1 +- 2^-8) alternating (one ulp, unbiased)          0.00855
+
+8K
+bf16 K one-ulp unbiased                0.01461   6 positions > 0.1 (31%)
+q8                                     0.01863   10 (46%)
+q8 dequantized, regular kernel         0.01969   14 (52%)
+```
+Finding: the harness measures the model's sensitivity floor, not the KV format. Nudging bf16 K by its own rounding
+step costs as much as q8 at 1.5K and 80% of it at 8K; any two cache configurations land about 0.01 apart whatever
+their precision. The quantized kernel's f16 output sums cost something at 1.5K (0.0092 -> 0.0070) and nothing
+measurable at 8K. The trace showed both bf16 and q8 prefill-with-prefix run `FattnPaged`, so the path is shared.
+Strata's 0.0058 at 8K is its engine's floor against an fp16 cache (3 more mantissa bits than our bf16 reference) on
+other weights, not a better int8. Implication: no KV format change lowers our KL vs bf16 much below ~0.009 (1.5K) /
+~0.015 (8K); q8 sits at 1.0x / 1.3x of that floor, q4 (Run 84) at about 1.5x / 1.9x. The floor itself grows with QSA
+selection at 8K, so what remains is the model's sensitivity to bf16-sized noise (selection flips, routing near-ties),
+which the boundary-margin idea targets.
+
+## Run 88 - 2026-12-05 08:30
+
+Question: does Strata's Balanced pack (built for 24 GB cards like R3) diverge from the published BF16 less than R3?
+One reference, one rule: llama.cpp's BF16 base (`llama-bf16-wikib-c512-ch40.kld`, 40 x 512 WikiText chunks, 10,200
+scored rows, the same token ids as our bases). Strata (`strata-q4-lite --jobs`, Balanced.strata + PLE-Q4, fp16 and
+int8 KV) returns its top-256 log-probs for exactly the base's rows (`cont_offset` 256, 255 rows); R3 and unsloth run
+`perplexity --kld-base ... --kld-base-out`, so every engine goes through `strata_vs_bf16.py`'s rule: KL over the BF16
+top-256 tokens, an unlisted token taking the engine's 256th log-prob.
+```
+                       GPU bytes   top-256 KL   median    p99     full-vocab KL   top-1
+Strata Balanced fp16   22.64 GB    0.05228      0.01613   0.619   -               91.16%
+Strata Balanced int8   22.64 GB    0.05253      0.01639   0.616   -               90.99%
+R3                     19.87 GB    0.05383      0.01771   0.623   0.05591         91.04%
+unsloth UD-IQ4_XS                  0.06122      0.02159   0.664   0.06369         90.18%
+```
+(The script's PPL column is not usable: a target outside an engine's top-256 takes the floor. llama.cpp base PPL
+7.5550; ours 7.5862, unsloth 7.5808 from the example.) The top-256 rule reads R3 4% under its full KL, so Balanced is
+about 0.054 full: 3% below R3, for 2.8 GB more GPU memory (and a Q4 PLE table on the host, where R3 keeps Q8_0).
+int8 against fp16 KV costs Strata nothing at 512 tokens. Implication: there is no hidden divergence advantage to
+track down; at equal bytes R3 would lead (Run 82: down_exps Q5_K, +1.5 GB, takes R3 13% lower).
+
+## Run 89 - 2026-12-05 09:30
+
+Question: is Strata's decode ahead of ours on the 3090 (the ~25% lead its fused Q4 decode was credited with)?
+`speed_bench.py`: two WikiText passages as token ids (1536 and 8192 tokens), 256 greedy tokens, raw continuation.
+Strata: `strata-q4-lite --prompts ... --gen 256 --mtp Qwen4-35B-A3B-MTP.strata` (Balanced + PLE-Q4, fp16 KV, spec
+K=2, outputs identical to plain). Ours: R3, `serve --pa-context-len 16384` (bf16 KV), each prompt twice and the second
+timed, dev build; GPU 54-60 C, 1950-1980 MHz.
+```
+decode tok/s              1.5K prompt    8K prompt
+Strata plain              96.5           96.1
+Strata MTP K=2            105.2          134.5     (2.14 / 2.74 tokens a round, verify 20 ms a round)
+R3 plain                  142.6          119.0
+R3 DFlash 2, 3 drafts     191.3          232.7
+```
+No Strata decode lead here: we are 48% / 24% ahead plain and 82% / 73% with each engine's drafter. The lead was
+reported on other hardware. One shape worth noting: our plain decode loses 17% from 1.5K to 8K, Strata's none, so our
+per-token attention cost grows with context where its does not (or is hidden behind a slower floor). Implication:
+nothing to port from Strata's decode; the context slope is ours to look at separately.
+
+## Run 90 - 2026-12-05 11:40
+
+Question: where does plain decode lose speed as context grows (Run 89: -17% from 1.5K to 8K, where Strata is flat)?
+
+Curve (`speed_bench.py`, R3, bf16 KV, `--pa-context-len 66560`, 256 greedy tokens, second of two runs):
+```
+context          1.5K    4K      8K      16K     32K     64K
+before   tok/s   140.9   125.2   120.6   111.5   100.4   99.7     (7.10 -> 10.03 ms a token)
+```
+Profile: nsys 2026.5.2 (2024.6 drops the decode's kernel records against the 13.5 driver, "Not all CUDA events might
+have been collected"; 2024.6 also lost them with graphs off and with `--cuda-flush-interval`), graphs off
+(`INFERENCE_RS_CUDA_GRAPHS=0`), one request of 96 tokens. Per decoded token, GPU time 7.7 -> 9.2 ms from 1.5K to 32K;
+attention itself does not grow (QSA keeps it to the selected cells). The growth is the indexer's scoring and selection:
+`qsa_select_cells` 0 -> 342 us, `ucopy_f32` 0 -> 286, `is_u32_bf16` 49 -> 265, `cast_bf16_f32` 16 -> 230,
+`qsa_gather_cells` 0 -> 123, `ucopy_bf16` 38 -> 151, a small gemm 66. `attend` gathered every pooled key of the
+table's capacity (`index_select`), cast it to f32 and copied it transposed, then matmul, relu, head sum, scale, each a
+pass over all pools. At 32K that is 8,192 pools of 128 bf16 a layer, 2 MB, for 10 layers.
+
+Change: `qsa_scores` (inference-nn), one warp per (row, pool) reading the pool's key row in place through its cell,
+the row's queries in shared memory, relu-summed over heads; off CUDA the same tensor ops as before. Matches them
+(`cuda_scores_match_the_tensor_ops`); the qwen4exp tiny tests pass.
+```
+fused    tok/s   141.7   125.2   125.3   125.4   120.4   114.9    (+4% / +12% / +20% / +15% from 8K)
+```
+Flat from 4K to 16K. Left: the step from 1.5K to 4K (~0.9 ms a token: selection begins past the 2,048 budget: plan,
+top-k, cell gather, gathered attention) and the slope past 16K (`qsa_select_cells` runs one block a row, so a
+single-sequence decode does each layer's top-k on one SM).
+
+Side finding: `qwen_vl_tiny::qwen3_5_prompts_sharing_a_cached_prefix_prefill_together` (a plain Qwen3.5 tiny with no
+QSA) fails "the shared system prompt missed the cache" 4 of 8 runs with this change, 6 of 6 run alone, 0 of 12
+without; with only the kernel library changed (model code reverted) 1 of 3. Timing-dependent, as Run 79's planner
+change (6/6) was: a race in the test's alone-then-together sequence or in when the prefix entry becomes visible.
+
+## Run 91 - 2026-12-05 12:50
+
+Question: the slope past 16K left by Run 90. Profile 4K -> 64K (same method): `qsa_select_cells` 154 -> 537 us a
+token, `qsa_scores` 42 -> 271 us (40 MB a token at ~150 GB/s); everything else flat. The top-k counted every score
+into one shared histogram (scores share their top bits, so the first passes serialize on a few bins) and walked the
+row 512 entries a round with three barriers and a serial thread-0 loop, 32 rounds at 64K.
+
+Change: per-warp histograms with `__match_any_sync`-aggregated adds (plain atomics below sm_70), the digit found by a
+warp scan over the bins, the chosen walk 8 consecutive entries a thread with block scans (4 rounds at 64K); the same
+ties (lowest block) so the same selection (`cuda_cases` compare against the CPU reference). Scores: 8-byte loads,
+two pools in flight a warp.
+```
+context          1.5K    4K      8K      16K     32K     64K
+Run 89 tok/s     140.9   125.2   120.6   111.5   100.4   99.7
+Run 90           141.7   125.2   125.3   125.4   120.4   114.9
+now              143.4   125.5   125.5   125.5   125.5   125.4
+```
+Flat from 4K to 64K. `flash_next_autotuned_mtp_varies_its_depth_and_keeps_greedy_output` failed once here and fails
+1 of 4 at the previous commit too (a timing-tuned depth). Left: the 1.5K -> 4K step, ~1.0 ms a token, where
+selection begins.
+
+## Run 92 - 2026-12-05 14:30
+
+Question: the 1.5K -> 4K step (Run 91: 143 -> 125.5, ~1 ms a token). With graphs on (nsys 2026.5,
+`--cuda-graph-trace=node`): GPU kernel time per step does not grow, graph-to-graph time does (8.15 -> 8.90 ms under
+the profiler); the host calls per step are the same. The graph grows instead: 2,105 -> 2,291 nodes a step, +19 a QSA
+layer (`ucopy_bf16` +5, `copy2d_bf16` +4, `bmul_bf16` +2, two cell gathers, `badd`, `rms_norm`, `uneg`, select,
+scores), each small node paying its dependency latency. Most were the indexer queries: RMSNorm, then `rope_prefix`'s
+cats, cast, neg, two muls and an add, then a transpose copy.
+
+Change: `qsa_index_queries`, one kernel a layer: each head RMS-normed in f32 times an f32 copy of the norm weight, its
+first 2 * half dims rotated by the row's cos | sin read from the `rotation` the step builds for the V write, written
+f32 `(b, s, heads, d)` for `qsa_scores` (off CUDA the same tensor ops as before). Matches the tensor-op form
+(`cuda_index_queries_match_the_tensor_ops`). The queries no longer round to bf16 twice on the way to the scores.
+```
+context          1.5K    4K      8K      16K     32K     64K
+Run 89 tok/s     140.9   125.2   120.6   111.5   100.4   99.7
+Run 91           143.4   125.5   125.5   125.5   125.5   125.4
+now              143     131     126.0   125.5   125.4   125.3     (1.5K and 4K: two repeats, 142.6-143.1 / 130.7-131.0)
+```
+Nodes a step: 2,159 at 4K, 2,164 at 8K. 4K -> 8K is ~3% evenly over the weight kernels (the power-capped clock with
+more work a token, not a QSA kernel); 8K with a 16K or a 128K cache: 126.4 / 125.4, so the table width does not set
+the cost. Left: 143 -> 131 at the budget, the gathered path (cell gather of K and V, gathered attention's transposes).
+
+## Run 93 - 2026-12-05 16:00
+
+Question: what is left of the decode step at the budget, and what are the two test failures Runs 90-92 met?
+
+Step at the budget. Graphs on, 1.5K against 4K: kernel time +230 us a step (select 106, gather 104, scores 46, query
+prep 32), 53 more nodes; host time between steps 189 / 191 us; but the profiler's in-graph gaps grow uniformly at every
+transition (0.08 -> 0.35 us), not at the QSA nodes. One streamed request from 1.5K crossing 2,048 (`stream_cross.py`):
+7.80 -> 8.06 ms a token, the same 8.06 as a stream started at 4K. So selection costs ~0.26 ms a token (3%), its
+kernels; the non-streamed bench's 143 vs 131 overstates it. Removing the cell gather (fattn reading the kept cells in
+place through 4-cell pages) would save ~0.1 ms; left for later.
+
+`qwen3_5_prompts_sharing_a_cached_prefix_prefill_together`: a better message (`cached tokens alone [0, 2848, 2848],
+together [0, 0, 0]`) and prints at the hybrid validator showed the KV blocks matched but `checkpoint_unavailable`: the
+recurrent snapshot of the shared 2,848 tokens was gone. The pool (9 slots) holds both sequences and snapshots; each of
+the three requests arriving together takes a slot at admission, evicting the cheapest snapshot, and GreedyDual-Size
+priced the shared prefix (fewest tokens) cheapest: evicted for the very sequences that needed it. Whether the reply
+warm-ups ran first decided pass or fail, so any timing change flipped it. Fix: GreedyDual-Size-Frequency (clock +
+tokens x restores); a touch renews without counting. `a_shared_prefix_snapshot_outlives_longer_ones_used_once` fails
+under the old rule. The case: 0 of 8 alone (was 6 of 6), both modules clean 6 of 6.
+
+`flash_next_autotuned_mtp_varies_its_depth_and_keeps_greedy_output` (1 in 10 alone): the test read "one depth" from
+`proposed == drafts x depth`, an integer average. The warm-up probes the least-sampled depth nearest the preferred
+one, so around 2 it alternates 1 and 3, which average back to 2. Fix: speculative stats gain `drafts_per_width`
+(verified sequences by draft tokens proposed, index count - 1; a batch's sequences share a width), in core, the API,
+the C ABI's description and the generated docs/types; the test asserts more than one width ran. 8 of 8 clean.

@@ -7,7 +7,7 @@ pub use inference_core::logits_reference::{
 use inference_core::{
     InferenceRs, ModelCategory, NormalRequest, Request, RequestMessage, Response, SamplingParams,
 };
-use inference_tensor::{DType, Tensor};
+use inference_tensor::{DType, Device, Tensor};
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -21,6 +21,8 @@ use crate::{
 };
 
 const SCORING_FAILED: &str = "prompt scoring did not return logits";
+// the driver's name for a failed device allocation, as an error displays it
+const DEVICE_OUT_OF_MEMORY: &str = "CUDA_ERROR_OUT_OF_MEMORY";
 
 /// The prompt to score, as text (tokenized with the model's special tokens) or as token ids.
 #[derive(Debug, Clone, inference_json::FromJson, Serialize, ToSchema)]
@@ -179,17 +181,44 @@ pub(crate) async fn prompt_logits(
             ));
         }
     };
-    scored(chunks, tokens, request.output, request.reference.as_ref())
-        .map_err(|error| ApiError::from_error(&error, ApiErrorKind::Internal))
+    // a failure here is the model's output (non-finite logits, a row count off), which the client is told
+    scored(chunks, tokens, request.output, request.reference.as_ref()).map_err(|error| {
+        let message = error.to_string();
+        InferenceRs::maybe_log_error(state.clone(), &ModelErrorMessage(message.clone()));
+        ApiError::model_failure(&message)
+    })
 }
 
+// Scores on the logits' device; a device that runs out of memory for the whole prompt's softmax (its free memory spent
+// on cached experts) scores them on the host instead.
 fn scored(
     chunks: Vec<Tensor>,
     tokens: Vec<u32>,
     output: LogitsOutput,
     reference: Option<&LogitsReference>,
 ) -> inference_tensor::Result<PromptLogits> {
-    let logits = Tensor::cat(&chunks, 0)?.to_dtype(DType::F32)?;
+    match scored_on(&chunks, tokens.clone(), output, reference) {
+        Err(error)
+            if chunks.iter().any(|c| c.device().is_cuda())
+                && error.to_string().contains(DEVICE_OUT_OF_MEMORY) =>
+        {
+            let host = chunks
+                .iter()
+                .map(|c| c.to_device(&Device::Cpu))
+                .collect::<inference_tensor::Result<Vec<_>>>()?;
+            scored_on(&host, tokens, output, reference)
+        }
+        scored => scored,
+    }
+}
+
+fn scored_on(
+    chunks: &[Tensor],
+    tokens: Vec<u32>,
+    output: LogitsOutput,
+    reference: Option<&LogitsReference>,
+) -> inference_tensor::Result<PromptLogits> {
+    let logits = Tensor::cat(chunks, 0)?.to_dtype(DType::F32)?;
     let (rows, vocab_size) = logits.dims2()?;
     if rows != tokens.len() {
         inference_tensor::bail!("{rows} rows of logits for {} prompt tokens", tokens.len());

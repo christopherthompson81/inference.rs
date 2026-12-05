@@ -536,15 +536,21 @@ fn gptq_tensor(
         )
         .map_err(|err| inference_tensor::Error::Msg(format!("{}: {err}", t.name)))?
         else {
-            parts = (0..experts)
-                .into_par_iter()
-                .map(|e| {
-                    quantize(
-                        &values.narrow(0, e * expert_rows, expert_rows)?,
-                        prepared[e],
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let one = |e: usize| {
+                quantize(
+                    &values.narrow(0, e * expert_rows, expert_rows)?,
+                    prepared[e],
+                )
+            };
+            // on a GPU each expert's pass holds its own working set there, so they run one after another (each
+            // encodes its rows in parallel); on the host side by side
+            parts = match device {
+                Device::Cuda(_) => (0..experts).map(one).collect::<Result<Vec<_>>>()?,
+                _ => (0..experts)
+                    .into_par_iter()
+                    .map(one)
+                    .collect::<Result<Vec<_>>>()?,
+            };
             break;
         };
         parts.push(part);
