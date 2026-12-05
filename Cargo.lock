@@ -2642,6 +2642,7 @@ dependencies = [
  "inference-server-core",
  "inference-tensor",
  "inference-webui",
+ "libc",
  "libmimalloc-sys",
  "mimalloc",
  "rand 0.9.4",
