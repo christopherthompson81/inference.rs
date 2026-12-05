@@ -26,6 +26,11 @@ use crate::{
 const QSA_QUERY_SLICE: usize = 128;
 // steps with at most this many query rows (decode, verification) gather each row's kept cells instead of masking
 const QSA_GATHER_ROWS: usize = 16;
+// past this many budgets of keys a prompt chunk gathers its rows' kept cells too, a slice of rows at a time: masking
+// scans the whole context for every row and stages or converts all of it, past the device's memory at long contexts
+const QSA_GATHERED_PREFILL_BUDGETS: usize = 16;
+// rows a gathered prefill slice attends at once: its compact cache is this many rows of kept cells
+const QSA_GATHERED_PREFILL_SLICE: usize = 64;
 
 enum IndexerProjection {
     // the checkpoint's `index_qk_proj`: the queries' heads, then the key
@@ -75,6 +80,8 @@ struct Selection {
     n_kv: usize,
     // the mask path's block table, its pages up to the longest row's tokens
     table: Option<Tensor>,
+    // (batch, query_len) each row's kept cells, where a long prompt chunk gathers them
+    prefill_kept: Option<Tensor>,
     gather: Option<Gather>,
 }
 
@@ -343,11 +350,55 @@ impl QsaIndexer {
                 .reshape((b, s, q_heads, ()))?
                 .transpose(1, 2);
         }
-        let seq_lens = selection.seq_lens.to_device(device)?;
         let table = selection
             .table
             .as_ref()
             .expect("a selection without a gather has its table");
+        if let Some(prefill_kept) = &selection.prefill_kept {
+            let (_, q_heads, _, q_dim) = query.dims4()?;
+            let pages = qsa_cells_width(k, ratio).div_ceil(key_cache.dim(2)?);
+            let mut outputs = Vec::with_capacity(s.div_ceil(QSA_GATHERED_PREFILL_SLICE));
+            for start in (0..s).step_by(QSA_GATHERED_PREFILL_SLICE) {
+                let rows = QSA_GATHERED_PREFILL_SLICE.min(s - start);
+                let cells = qsa_select_cells(
+                    &scores(start, rows)?,
+                    &positions.narrow(1, start, rows)?.flatten_all()?,
+                    k,
+                    ratio,
+                )?;
+                // each sequence's table row for each of its rows, batch-major as the cells are
+                let sequence_of = (0..b * rows).map(|r| (r / rows) as u32).collect::<Vec<_>>();
+                let row_table = table
+                    .index_select(&Tensor::new(sequence_of.as_slice(), device)?, 0)?
+                    .contiguous()?;
+                let compact = (0..(b * rows * pages) as u32).collect::<Vec<_>>();
+                let rows_query = query
+                    .narrow(2, start, rows)?
+                    .transpose(1, 2)?
+                    .reshape((b * rows, 1, q_heads, q_dim))?
+                    .transpose(1, 2)?;
+                let out = paged_attn.attend_gathered(GatheredAttention {
+                    query: &rows_query,
+                    cells: &cells,
+                    kept: &prefill_kept
+                        .narrow(1, start, rows)?
+                        .flatten_all()?
+                        .contiguous()?,
+                    block_table: &row_table,
+                    compact_table: &Tensor::from_vec(compact, (b * rows, pages), device)?,
+                    key_cache,
+                    value_cache,
+                    sdpa_params,
+                })?;
+                outputs.push(
+                    out.transpose(1, 2)?
+                        .reshape((b, rows, q_heads, ()))?
+                        .transpose(1, 2)?,
+                );
+            }
+            return Tensor::cat(&outputs, 2);
+        }
+        let seq_lens = selection.seq_lens.to_device(device)?;
         // a host K/V's pages staged once for every slice
         let staged = paged_attn.stage_for_selected(key_cache, value_cache, table)?;
         let (key_cache, value_cache, block_table) = match &staged {
@@ -580,6 +631,13 @@ impl QsaStep {
                 .collect::<Vec<_>>();
             let (selected_table, n_kv) =
                 PagedAttention::selected_table(input_metadata, longest, device)?;
+            let prefill_kept = (device.is_cuda()
+                && n_kv > QSA_GATHERED_PREFILL_BUDGETS * cfg.budget)
+                .then(|| {
+                    Tensor::new(kept_cells(&cfg, &positions).as_slice(), device)?
+                        .reshape((rows.len(), query_len))
+                })
+                .transpose()?;
             // the mask path reads one table row per sequence
             let gather = (per_token || rows.len() * query_len <= QSA_GATHER_ROWS)
                 .then(|| gather_plan(&cfg, &table, block_size, &positions, query_len, per_token))
@@ -591,6 +649,7 @@ impl QsaStep {
                 seq_lens: Tensor::new(seq_lens.as_slice(), device)?,
                 n_kv,
                 table: Some(selected_table),
+                prefill_kept,
                 gather,
             })
         } else {
@@ -641,6 +700,7 @@ impl QsaStep {
                 seq_lens: last(context_lens, 1)?.flatten_all()?,
                 n_kv: capacity,
                 table: None,
+                prefill_kept: None,
                 gather: Some(Gather {
                     table: table.clone(),
                     kept: plan.narrow(1, ratio + 1, 1)?.flatten_all()?,
@@ -658,6 +718,26 @@ impl QsaStep {
     }
 }
 
+// The cells a row at each position keeps: past the budget exactly k blocks and its tail, before it everything up to it
+fn kept_cells(cfg: &QsaConfig, positions: &[u32]) -> Vec<u32> {
+    let ratio = cfg.compress_ratio;
+    let k = cfg.budget / ratio;
+    positions
+        .iter()
+        .map(|&p| {
+            if p == QSA_PADDED_ROW {
+                return 1;
+            }
+            let seen = p as usize + 1;
+            (if seen / ratio <= k {
+                seen
+            } else {
+                k * ratio + seen % ratio
+            }) as u32
+        })
+        .collect()
+}
+
 // The gather's per-row inputs for `positions` (batch-major, `query_len` per sequence), whose `table` rows are the
 // sequences' or, `per_token`, the query tokens' own.
 fn gather_plan(
@@ -671,21 +751,7 @@ fn gather_plan(
     let ratio = cfg.compress_ratio;
     let k = cfg.budget / ratio;
     let device = table.device();
-    // past the budget a row keeps exactly k blocks and its tail; before it, everything up to its position
-    let kept = positions
-        .iter()
-        .map(|&p| {
-            if p == QSA_PADDED_ROW {
-                return 1;
-            }
-            let seen = p as usize + 1;
-            (if seen / ratio <= k {
-                seen
-            } else {
-                k * ratio + seen % ratio
-            }) as u32
-        })
-        .collect::<Vec<_>>();
+    let kept = kept_cells(cfg, positions);
     let sequence_of = (0..positions.len())
         .map(|row| (if per_token { row } else { row / query_len }) as u32)
         .collect::<Vec<_>>();

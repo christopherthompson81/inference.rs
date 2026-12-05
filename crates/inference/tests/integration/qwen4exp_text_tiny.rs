@@ -46,6 +46,10 @@ const CACHED_LOGPROB_TOLERANCE: f32 = 1e-3;
 const SPLIT_ERROR_RATIO: f32 = 1.25;
 // speculative verification against plain decode, both BF16
 const SPECULATIVE_LOGPROB_TOLERANCE: f32 = 0.06;
+// prefill scoring against step-by-step decode on the GPU, both BF16: masked and gathered prefill alike reach 0.087
+const GPU_STEP_LOGPROB_TOLERANCE: f32 = 0.15;
+// long enough past SPARSE_BUDGET that a prompt chunk gathers its rows' kept cells rather than masking the context
+const GATHERED_PREFILL_PROMPT_LEN: usize = 300;
 const DFLASH_TAPS: [usize; 2] = [1, 3];
 const DFLASH_BLOCK: usize = 4;
 // incoai's Flash-Next capture and SGLang's Qwen4 one
@@ -271,6 +275,48 @@ async fn flash_next_decode_matches_prefill_scoring() -> anyhow::Result<()> {
         anyhow::ensure!(
             (decode - prefill).abs() < STEP_LOGPROB_TOLERANCE,
             "step {step}: decode logprob {decode}, prefill {prefill}"
+        );
+    }
+    Ok(())
+}
+
+// Past many budgets a prompt chunk gathers each row's kept cells, planned on the host, where decode plans its one row on
+// the device: both score the generated tokens alike.
+async fn flash_next_gathered_prefill_scores_as_decode() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let checkpoint = tiny_flash_next(SPARSE_BUDGET)?;
+    let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_dtype(ModelDType::BF16)
+        .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let prompt = (0..GATHERED_PREFILL_PROMPT_LEN)
+        .map(|i| (3 + i * LONG_PROMPT_STRIDE % (VOCAB - 3)) as u32)
+        .collect::<Vec<_>>();
+    let (decoded, _) = complete(&model, &prompt, GENERATED).await?;
+    let mut tokens = prompt.clone();
+    tokens.extend(decoded.iter().map(|(token, _)| *token));
+    let scored = model
+        .prompt_logits(PromptLogitsRequest {
+            reference: None,
+            record_from: None,
+            model: None,
+            prompt: PromptInput::Tokens(tokens),
+            output: Default::default(),
+            audio: Vec::new(),
+        })
+        .await?;
+    for (step, ((_, decode), prefill)) in decoded
+        .iter()
+        .zip(&scored.token_logprobs[prompt.len()..])
+        .enumerate()
+    {
+        let prefill = prefill.unwrap_or(f32::NAN);
+        anyhow::ensure!(
+            (decode - prefill).abs() < GPU_STEP_LOGPROB_TOLERANCE,
+            "step {step}: decode logprob {decode}, gathered prefill {prefill}"
         );
     }
     Ok(())
@@ -1092,5 +1138,6 @@ concurrent_cases!(
         flash_next_streams_its_layers_as_the_resident_model_scores: 100,
         flash_next_scores_a_reference_where_the_head_computes_it: 360,
         flash_next_kv_on_host_decodes_as_in_vram: 360,
+        flash_next_gathered_prefill_scores_as_decode: 360,
     ]
 );
