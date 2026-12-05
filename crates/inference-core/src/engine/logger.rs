@@ -17,6 +17,8 @@ pub struct SpeculativeStats {
     pub draft_tokens_accepted: usize,
     /// Accepted draft tokens at each 0-based proposal position.
     pub accepted_per_position: Vec<usize>,
+    /// Verified sequences by the draft tokens each proposed, at index count - 1 (the depths an autotuner chose).
+    pub drafts_per_width: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -256,6 +258,14 @@ impl IntervalLogger {
             for (total, count) in stats.accepted_per_position.iter_mut().zip(accepted_per_pos) {
                 *total += count;
             }
+            // a batch's sequences all propose the same number of tokens
+            let width = num_draft_tokens / num_drafts;
+            if width > 0 {
+                if stats.drafts_per_width.len() < width {
+                    stats.drafts_per_width.resize(width, 0);
+                }
+                stats.drafts_per_width[width - 1] += num_drafts;
+            }
         }
         metrics::counter!("inference_speculative_drafts_total").increment(num_drafts as u64);
         metrics::counter!("inference_speculative_draft_tokens_proposed_total")
@@ -365,6 +375,7 @@ mod tests {
                 draft_tokens_proposed: 7,
                 draft_tokens_accepted: 4,
                 accepted_per_position: vec![3, 1, 0],
+                drafts_per_width: vec![0, 2, 1],
             }
         );
         logger.reset();

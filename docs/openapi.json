@@ -11183,7 +11183,8 @@
           "drafts",
           "draft_tokens_proposed",
           "draft_tokens_accepted",
-          "accepted_per_position"
+          "accepted_per_position",
+          "drafts_per_width"
         ],
         "properties": {
           "accepted_per_position": {
@@ -11206,6 +11207,14 @@
             "type": "integer",
             "description": "Sequences verified: one per sequence per step that ran speculative verification.",
             "minimum": 0
+          },
+          "drafts_per_width": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "Verified sequences by the draft tokens each proposed, at index count - 1: the depths an autotuner chose."
           },
           "model_id": {
             "type": "string"

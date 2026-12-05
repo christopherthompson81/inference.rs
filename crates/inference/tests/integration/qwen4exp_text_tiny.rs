@@ -33,8 +33,6 @@ const GENERATED: usize = 12;
 const MTP_COMPONENT: &str = "mtp";
 // enough steps for the depth tuner's warm-up probes, which come every few decisions
 const AUTO_DEPTH_GENERATED: usize = 48;
-// the built-in head's largest automatic depth (`inference_nn::speculative::AUTO_MAX_DEPTH`)
-const AUTO_MAX_DEPTH: usize = 4;
 const STEP_LOGPROB_TOLERANCE: f32 = 1e-3;
 const PREFIX_CACHE_SEQS: usize = 4;
 // a few paged blocks, so the prefix snapshot lands inside the prompt
@@ -703,11 +701,21 @@ async fn flash_next_autotuned_mtp_varies_its_depth_and_keeps_greedy_output() -> 
     let (actual, _) = complete(&model, &PROMPT, AUTO_DEPTH_GENERATED).await?;
     let stats = model.speculative_stats()?;
     let drafts: usize = stats.data.iter().map(|m| m.drafts).sum();
-    let proposed: usize = stats.data.iter().map(|m| m.draft_tokens_proposed).sum();
     anyhow::ensure!(drafts > 0, "MTP never drafted");
+    let widths = stats
+        .data
+        .iter()
+        .map(|m| m.drafts_per_width.clone())
+        .collect::<Vec<_>>();
+    // the total alone cannot tell: probes either side of the preferred depth can average back to it
     anyhow::ensure!(
-        (1..=AUTO_MAX_DEPTH).all(|depth| proposed != drafts * depth),
-        "every step drafted one depth: {proposed} draft tokens over {drafts} verified sequences"
+        widths
+            .iter()
+            .flatten()
+            .filter(|&&verified| verified > 0)
+            .count()
+            > 1,
+        "every step drafted one depth: verified sequences by draft width {widths:?}"
     );
     same_up_to_ties(&actual, &expected, "autotuned MTP")
 }

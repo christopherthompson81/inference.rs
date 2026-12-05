@@ -376,8 +376,9 @@ INFERENCE_API inference_status inference_mcp_tools_list(const inference_engine *
 INFERENCE_API inference_status inference_models_cache_stats(const inference_engine *engine,
                                                           inference_string **out_response);
 /* Each loaded model's speculative decoding counters (the GET /v1/models/speculative_stats body): {"object": "list",
- * "data": [{"model_id", "drafts", "draft_tokens_proposed", "draft_tokens_accepted", "accepted_per_position"}]}, sorted
- * by model_id. They count since the model loaded and stay zero without a speculative proposer. */
+ * "data": [{"model_id", "drafts", "draft_tokens_proposed", "draft_tokens_accepted", "accepted_per_position",
+ * "drafts_per_width"}]}, sorted by model_id. They count since the model loaded and stay zero without a speculative
+ * proposer. */
 INFERENCE_API inference_status inference_models_speculative_stats(const inference_engine *engine,
                                                                 inference_string **out_response);
 /* Unloads, reloads or reports a model; the request is {"model_id"} and out_response receives {"model_id", "status":
