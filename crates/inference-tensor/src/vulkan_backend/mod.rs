@@ -1608,6 +1608,12 @@ pub(crate) fn hyper(
             }
             (a.elem_count(), rows)
         }
+        H::GatedAdd { hidden } => {
+            if last != hidden || c.elem_count() != rows || b.elem_count() != a.elem_count() {
+                crate::bail!("a gated add over rows of {last}, not {hidden}");
+            }
+            (a.elem_count(), rows)
+        }
     };
     let device = a.device().as_vulkan_device()?.clone();
     let out = VulkanStorage {
@@ -1634,6 +1640,7 @@ pub(crate) fn hyper(
                     H::InjectAdd { streams, hidden } => {
                         inference_vulkan::HyperOp::InjectAdd { streams, hidden }
                     }
+                    H::GatedAdd { hidden } => inference_vulkan::HyperOp::GatedAdd { hidden },
                 },
                 rows: rows_arg,
                 a: (&ab.0, ab.1),
@@ -3535,7 +3542,12 @@ mod tests {
             .reshape((rows, streams * hidden))?;
         let want = (&a + injected)?;
         let op = HyperOp::InjectAdd { streams, hidden };
-        check(hyper(op, &on(&a)?, &on(&out)?, &on(&inject)?)?, want)
+        check(hyper(op, &on(&a)?, &on(&out)?, &on(&inject)?)?, want)?;
+
+        let gate = Tensor::randn(0f32, 1., rows, &cpu)?;
+        let want = (&out + out.broadcast_mul(&sigmoid(&gate)?.reshape((rows, 1))?)?)?;
+        let op = HyperOp::GatedAdd { hidden };
+        check(hyper(op, &on(&out)?, &on(&out)?, &on(&gate)?)?, want)
     }
 
     // rows written into a head-major float cache (QSA's indexer layers): each token's heads at its slot's cell, a

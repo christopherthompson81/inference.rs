@@ -257,3 +257,26 @@ a value a thread:                                   67.3 / 68.1 us   (35 tok/s)
 Faster than the 8-bit path, which also quantized the input first. A prompt's many rows go through the dequantized
 weight in f32. The rest of the gap to CUDA (mean 0.03) is not traced yet: attention, GDN and the MoE kernels differ by
 backend; a near-tie or two dominate the mean (max 1.06, median 0.0001).
+
+## Run 11 - 2026-12-07 19:30
+
+Question: is Vulkan's remaining 0.03 gap to CUDA a bug, or backend noise? A floor from two valid CUDA configurations:
+the same UD-IQ4_XS with `--moe-expert-cache 128` (half the experts' misses run on the CPU's kernels), same measure.
+```
+CUDA vs CUDA, half the experts on the CPU:  239 positions  KL mean 0.0181  median 0.0001  p90 0.0490  max 0.8323
+CUDA vs Vulkan (after Run 10):              172 positions  KL mean 0.0315  median 0.0001  p90 0.0648  max 1.0636
+```
+The same order, on 8 prompts: noise between kernels, not a missing exact path. Not chased further.
+
+## Run 12 - 2026-12-07 20:30
+
+Dispatch cuts. The MoE's gated shared expert ran as a one-output matvec, a sigmoid, a multiply and the add into the
+experts' sum, 40 times a token: `hyper.comp` takes a `GATED_ADD` mode (`a + sigmoid(c[row]) * b`), and Qwen3.5's sparse
+block hands its gate logits to it on Vulkan.
+```
+dispatches a token: 2,367 -> 2,206; decode 51.4 / 56.7 tok/s on a hot card (every kernel ~10-60% slower than Run 10's
+run, e.g. mat_vecs_q6_k 16.3 us against 10.1: thermal drift, kernel-ab-timing), so no tok/s claim
+```
+Not done: stacking the hyper-connection reads' mix-down (256 rows) and inject (4 rows) into one exact matvec, since both
+read the same input. A prompt's rows still need the separate weights, so the stack would duplicate ~180 MB of VRAM (two
+cached experts a layer under offload) for ~0.6 ms of GPU a token.

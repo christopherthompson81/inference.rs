@@ -195,6 +195,9 @@ impl SparseMoeBlock {
             None,
         )?;
 
+        // Vulkan sums the experts and the gated shared expert in one op, so the closure leaves the gate to it
+        let fused = xs.device().is_vulkan() && xs.dtype() == inference_tensor::DType::F32;
+        let mut gate_logits = None;
         // the shared expert runs while offloaded experts' misses are on the CPU
         let mut shared = || -> Result<Tensor> {
             let shared_out = self.shared_expert.forward(xs)?;
@@ -205,6 +208,10 @@ impl SparseMoeBlock {
                 }
                 None => shared_gate,
             };
+            if fused {
+                gate_logits = Some(shared_gate);
+                return Ok(shared_out);
+            }
             let shared_gate = inference_tensor::nn::ops::sigmoid(&shared_gate)?;
             let shared_gate = shared_gate.reshape((b_size, seq_len, 1))?;
             shared_out.broadcast_mul(&shared_gate)
@@ -212,7 +219,17 @@ impl SparseMoeBlock {
         let (y, shared_out) =
             self.experts
                 .forward_overlapping(xs, topk.values, &topk.indices, &mut shared)?;
-        y.reshape((b_size, seq_len, hidden_dim))? + shared_out
+        let y = y.reshape((b_size, seq_len, hidden_dim))?;
+        if let Some(gate) = gate_logits {
+            let op = inference_tensor::vulkan::HyperOp::GatedAdd { hidden: hidden_dim };
+            return inference_tensor::vulkan::hyper(
+                op,
+                &y,
+                &shared_out.to_dtype(y.dtype())?,
+                &gate,
+            );
+        }
+        y + shared_out
     }
 }
 

@@ -218,6 +218,8 @@ pub enum HyperOp {
     InjectWeights { scale: f32 },
     /// `a` + `b`[row, h] * `c`[row, s] for `a` `(rows, streams * hidden)`, `b` `(rows, hidden)`, `c` `(rows, streams)`
     InjectAdd { streams: usize, hidden: usize },
+    /// `a` + sigmoid(`c`[row]) * `b` for `a` and `b` `(rows, hidden)`, `c` `(rows)`
+    GatedAdd { hidden: usize },
 }
 
 /// [`HyperOp`] over `rows` rows (elements, for the elementwise ops); inputs it does not read may be any buffer.
@@ -575,6 +577,7 @@ impl Recorder<'_> {
             HyperOp::InjectAdd { streams, hidden } => {
                 (4, op.rows * streams * hidden, streams, hidden, 0, 0, 0.0)
             }
+            HyperOp::GatedAdd { hidden } => (5, op.rows * hidden, 0, hidden, 0, 0, 0.0),
         };
         if op.rows == 0 {
             return Ok(());

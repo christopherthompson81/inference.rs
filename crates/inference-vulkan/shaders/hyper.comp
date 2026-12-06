@@ -3,7 +3,8 @@
 // GROUP_NORM, a workgroup a (group, row): each `group`-wide slice of `width` RMS-normed times `b`, its scale;
 // MIX, a thread an (h, row): the mean over `streams` of sigmoid(a) * b, a and b (rows, streams * hidden);
 // SCALED_SILU: silu(a * scale); INJECT_WEIGHTS: 2 sigmoid(a * scale);
-// INJECT_ADD: a + b[row, h] * c[row, s] for every (row, s, h), a (rows, streams * hidden), b (rows, hidden), c (rows, streams).
+// INJECT_ADD: a + b[row, h] * c[row, s] for every (row, s, h), a (rows, streams * hidden), b (rows, hidden), c (rows, streams);
+// GATED_ADD: a + sigmoid(c[row]) * b for a and b (rows, hidden), c (rows) (a MoE's gated shared expert).
 
 layout(local_size_x = 256) in;
 
@@ -31,6 +32,7 @@ const uint MIX = 1;
 const uint SCALED_SILU = 2;
 const uint INJECT_WEIGHTS = 3;
 const uint INJECT_ADD = 4;
+const uint GATED_ADD = 5;
 const uint THREADS = 256;
 
 shared float partial[THREADS];
@@ -82,6 +84,9 @@ void main() {
         o[i] = v / (1.0 + exp(-v));
     } else if (pc.mode == INJECT_WEIGHTS) {
         o[i] = 2.0 * sigmoid(a[pc.a_off + i] * pc.scale);
+    } else if (pc.mode == GATED_ADD) {
+        uint row = i / pc.hidden;
+        o[i] = a[pc.a_off + i] + sigmoid(c[pc.c_off + row]) * b[pc.b_off + i];
     } else {
         uint width = pc.streams * pc.hidden;
         uint row = i / width;
