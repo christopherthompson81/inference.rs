@@ -115,7 +115,11 @@ fn cuda_version_from_build_system() -> (usize, usize) {
     let (major, minor) = parse_cuda_version_from_nvcc(&stdout).unwrap_or_else(|| {
         panic!("Unsupported cuda toolkit version from `nvcc --version`:\n{stdout}")
     });
-    if SUPPORTED_CUDA_TOOLKIT_VERSIONS.contains(&(major, minor)) {
+    // a newer minor of a supported major: the version only gates features that older minors already have
+    let newer_minor = SUPPORTED_CUDA_TOOLKIT_VERSIONS
+        .iter()
+        .any(|&(m, n)| m == major && minor > n);
+    if SUPPORTED_CUDA_TOOLKIT_VERSIONS.contains(&(major, minor)) || newer_minor {
         (major, minor)
     } else {
         panic!("Unsupported cuda toolkit version: `{major}.{minor}`. Please raise a github issue.")
