@@ -1221,7 +1221,15 @@ fn process_lifetime_pool(stream: &cudarc::driver::CudaStream) -> Result<usize> {
     props.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
     props.handleTypes = sys::CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_NONE;
     props.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
-    props.location.id = ordinal as i32;
+    // `id` follows the 4-byte `type_`; CUDA 13's headers wrap it in an anonymous union (`__bindgen_anon_1.id`), 12's not
+    const _: () = assert!(std::mem::size_of::<sys::CUmemLocation>() == 8);
+    // SAFETY: an i32 at offset 4 of the 8-byte location, in either binding's layout
+    unsafe {
+        std::ptr::addr_of_mut!(props.location)
+            .cast::<i32>()
+            .add(1)
+            .write(ordinal as i32);
+    }
     stream.context().bind_to_thread().w()?;
     let pool = unsafe { cudarc::driver::result::mem_pool::create(&props) }.w()? as usize;
     pools.insert(ordinal, pool);
