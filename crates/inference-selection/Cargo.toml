@@ -1,7 +1,7 @@
 [package]
 name = "inference-selection"
 readme = "../../README.md"
-authors = ["Eric Buehler"]
+authors = ["Chris Thompson", "Eric Buehler"]
 version.workspace = true
 edition.workspace = true
 description = "Model selection for inference.rs: the loader a selection builds, quant discovery, auto-tuning and the doctor"

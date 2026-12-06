@@ -1,7 +1,7 @@
 [package]
 name = "inference-models-phi"
 readme = "README.md"
-authors = ["Eric Buehler"]
+authors = ["Eric Buehler", "Chris Thompson"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

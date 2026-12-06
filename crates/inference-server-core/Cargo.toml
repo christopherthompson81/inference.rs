@@ -1,7 +1,7 @@
 [package]
 name = "inference-server-core"
 readme = "../../README.md"
-authors = ["Eric Buehler"]
+authors = ["Chris Thompson", "Eric Buehler"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

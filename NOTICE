@@ -1,0 +1,17 @@
+inference.rs
+Copyright (c) 2026 Chris Thompson, under the MIT License (LICENSE).
+
+inference.rs began as a fork of mistral.rs (https://github.com/EricLBuehler/mistral.rs),
+Copyright (c) 2024 Eric Buehler, under the MIT License. Code derived from mistral.rs remains
+throughout the engine, the model implementations, quantization, paged attention, the server
+and the agent tools; its license and copyright notice are kept in LICENSES/mistral.rs-MIT.txt
+and apply to those portions. Each crate's `authors` lists who wrote most of it.
+
+Vendored and adapted code carries its upstream license beside it:
+- crates/inference-tensor and crates/inference-tensor-kernels: derived from Hugging Face's
+  Candle, MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE there; the README lists what changed)
+- crates/inference-flash-attn-v3: from candle-flash-attn-v3 and FlashAttention (BSD-3-Clause)
+- crates/inference-kernel-build: derived from cudaforge by Guoqing Bao, MIT OR Apache-2.0
+- third_party/ directories in crates/inference-fattn, inference-nn, inference-quant,
+  inference-paged-attn, inference-core, inference-xatlas and the others: each README.md records
+  the upstream project, revision and license of the code vendored there

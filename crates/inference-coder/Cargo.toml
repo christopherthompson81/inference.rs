@@ -1,7 +1,7 @@
 [package]
 name = "inference-coder"
 readme = "README.md"
-authors = ["Eric Buehler"]
+authors = ["Chris Thompson"]
 version.workspace = true
 edition.workspace = true
 description = "A terminal coding agent for inference.rs: its own tool loop over the in-process engine or an OpenAI-compatible server"

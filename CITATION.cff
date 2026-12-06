@@ -1,16 +1,26 @@
 cff-version: 1.2.0
-message: "If you use mistral.rs in your research, please cite it using the metadata below."
+message: "If you use inference.rs in your research, please cite it using the metadata below."
 type: software
-title: "mistral.rs: Fast, flexible LLM inference"
+title: "inference.rs: Fast, flexible model inference"
 authors:
-  - family-names: Buehler
-    given-names: Eric
-url: "https://github.com/EricLBuehler/mistral.rs"
+  - family-names: Thompson
+    given-names: Chris
+url: "https://github.com/christopherthompson81/inference.rs"
+license: MIT
 preferred-citation:
   type: generic
-  title: "mistral.rs: Fast, flexible LLM inference"
+  title: "inference.rs: Fast, flexible model inference"
   authors:
-    - family-names: Buehler
-      given-names: Eric
-  year: 2024
-  url: "https://github.com/EricLBuehler/mistral.rs"
+    - family-names: Thompson
+      given-names: Chris
+  year: 2026
+  url: "https://github.com/christopherthompson81/inference.rs"
+references:
+  - type: software
+    title: "mistral.rs: Fast, flexible LLM inference"
+    notes: "inference.rs began as a fork of mistral.rs."
+    authors:
+      - family-names: Buehler
+        given-names: Eric
+    year: 2024
+    url: "https://github.com/EricLBuehler/mistral.rs"
