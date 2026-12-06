@@ -3487,3 +3487,22 @@ defaults                   208 slots, 1K chunks, 1M ctx    103.5 tok/s   90.3 to
 --moe-expert-cache 208     1K chunks, 955K ctx             103.3 tok/s   -             +22.2 GiB   (OOM before)
 ```
 Every case fits one sequence at a time (`fitted_seqs=1`: four sequences' recurrent state does not fit beside R5).
+
+## Run 118 - 2026-12-07 03:00
+
+Question (a user report): `serve -f "<unsloth UD-Q5_K_S shard 1>;<shard 2>" --vulkan --pa-kv-on-host --pa-cache-type q8`
+fails with "Num GPU blocks is 0". Unsloth's files, the split, Vulkan, or the planner?
+```
+                                   CUDA build                         --vulkan
+UD-IQ4_XS (2 shards, 32 GiB)       loads, 1M ctx, 109.5 tok/s         loads, 55.7 tok/s, same text; context capped
+                                                                      at 2,051 (QSA needs CUDA); --pa-kv-on-host
+                                                                      silently ignored
+UD-Q5_K_S (2 shards, 38.4 GiB)     208/256 experts cached, 1M ctx,    "Num GPU blocks is 0" (the user's error)
+                                   32K 104.8 tok/s (prefill 13.1 s),
+                                   262K 93.0 (175.8 s), peak 22.2 GiB
+```
+Splits and unsloth's types are fine (the CPU expert path covers Q2_K-Q6_K, IQ4_XS, the ik types). Vulkan has no expert
+offload, no host K/V and no QSA, so the whole file must fit the card and the context stays at QSA's budget. The
+messages now say so (`fix/non-cuda-offload-messages`): the --pa-kv-on-host warning, the zero-room error (device,
+memory, and what helps), the QSA cap warning naming the device, a too-long prompt's error giving its length and the
+loaded cap. Still open: expert offload and QSA on Vulkan.
