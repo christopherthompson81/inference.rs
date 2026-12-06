@@ -7,11 +7,12 @@ use std::io::Write;
 #[cfg(feature = "cuda")]
 use std::path::PathBuf;
 
-// cuobjdump -symbols: an `arch = sm_86` line opens each cubin, and a kernel entry carries this binding
+// cuobjdump -symbols: an `arch = sm_86` line opens each cubin, and a kernel entry carries one of these fields (CUDA
+// 12's `STT_FUNC STB_GLOBAL STO_ENTRY`, CUDA 13's `FUNC GLOBAL DEFAULT ENTRY`)
 #[cfg(feature = "cuda")]
 const CUBIN_ARCH_PREFIX: &str = "arch = sm_";
 #[cfg(feature = "cuda")]
-const ENTRY_SYMBOL: &str = "STO_ENTRY";
+const ENTRY_FIELDS: [&str; 2] = ["STO_ENTRY", "ENTRY"];
 // a PTX section carries its own arch line but no symbols, so only an ELF section opens a cubin
 #[cfg(feature = "cuda")]
 const CUBIN_SECTION: &str = "Fatbin elf code";
@@ -127,7 +128,10 @@ fn entries_by_arch(
             .filter(|_| in_cubin)
         {
             per_arch.push((arch.to_string(), Vec::new()));
-        } else if line.contains(ENTRY_SYMBOL) {
+        } else if line
+            .split_whitespace()
+            .any(|field| ENTRY_FIELDS.contains(&field))
+        {
             let entry = line
                 .split_whitespace()
                 .last()

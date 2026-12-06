@@ -8,6 +8,10 @@
 >   trying them first let a build for one CUDA major load another's libraries. NCCL's `.so.2` was not tried at all,
 >   so `dynamic-loading` could not find NCCL on a runtime-only install.
 >
+> - `build.rs`: a toolkit newer than the newest bindings of its major version (CUDA 13.5 against 13.4's) builds
+>   against those bindings, with a build warning, rather than panicking; within a major the driver API only adds
+>   entry points. Upstream's 13.5 bindings are pending (chelsea0x3b/cudarc#609).
+>
 > - `src/driver/safe/core.rs`: `CudaStream::alloc_mapped_host` returns a `CudaSlice` over pinned host memory mapped
 >   into the device (`cuMemHostAlloc` with `DEVICEMAP`, then `cuMemHostGetDevicePointer`), so kernels read a table
 >   kept in RAM. `CudaSlice` carries the host pointer and its drop frees that with `cuMemFreeHost`; `CudaSlice::mapped_host_ptr`
