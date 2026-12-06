@@ -55,6 +55,16 @@ const CUDA_FREE_FLOOR_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 // temporaries until the step's fence, more than CUDA's stream-ordered frees do
 const VULKAN_ACTIVATION_RESERVE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
+/// The device memory a cache leaves for later use on `device` when `reserved` is asked: at least a discrete Vulkan GPU's
+/// activation reserve there.
+pub fn device_reservation_bytes(device: &Device, reserved: usize) -> usize {
+    if device.is_vulkan() {
+        reserved.max(VULKAN_ACTIVATION_RESERVE_BYTES)
+    } else {
+        reserved
+    }
+}
+
 /// Free memory a CUDA engine keeps on a device of `total_bytes`: below it, prompts reclaim captured decode graphs.
 pub fn cuda_free_floor_bytes(total_bytes: usize) -> usize {
     (total_bytes / CUDA_FREE_FLOOR_DIVISOR)
@@ -757,11 +767,7 @@ pub fn calculate_cache_config(
         } else {
             memory_reservations.secondary_device_bytes
         };
-        let reserved_bytes = if device.is_vulkan() {
-            reserved_bytes.max(VULKAN_ACTIVATION_RESERVE_BYTES)
-        } else {
-            reserved_bytes
-        };
+        let reserved_bytes = device_reservation_bytes(device, reserved_bytes);
         let reserved_bytes = if device.location() == primary_device {
             reserved_bytes.saturating_add(memory_reservations.late_weight_bytes)
         } else {
@@ -885,9 +891,11 @@ pub fn calculate_cache_config(
     if num_gpu_blocks == 0 {
         let offload = if device.is_cuda() {
             "let MoE experts or the attention K/V live in host memory (`--moe-expert-cache`, `--pa-kv-on-host`)"
+        } else if device.is_vulkan() {
+            "let a GGUF's MoE experts live in host memory (`--moe-expert-cache`; the attention K/V stays on this device)"
         } else {
-            "use a CUDA device, where MoE experts and the attention K/V can live in host memory (on this device every \
-             weight and the K/V stay on it)"
+            "use a CUDA or Vulkan device, where MoE experts can live in host memory (on this device every weight and \
+             the K/V stay on it)"
         };
         anyhow::bail!(
             "{KV_CACHE_NOT_ENOUGH_MEMORY} for the KV cache on {:?} after the weights ({mem_gpu} MB available for it). \

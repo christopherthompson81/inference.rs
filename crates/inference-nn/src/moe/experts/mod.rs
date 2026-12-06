@@ -8,10 +8,12 @@ mod backends;
 mod checkpoint;
 pub use checkpoint::{expert_stack_available, rebuild_expert_projection};
 mod config;
+mod expert_cache;
 mod forward;
 #[cfg(feature = "cuda")]
 mod offload;
 mod ungated;
+mod vulkan_offload;
 #[cfg(feature = "cuda")]
 pub use offload::{SPLIT_MAX_TOKENS as OFFLOADED_GRAPH_MAX_TOKENS, offload_activity};
 
@@ -66,6 +68,7 @@ enum MoEExpertsBackendImpl {
     Fast(FastExpertsWeights),
     MappedCpu(Box<MappedCpuExperts>),
     Vulkan(Box<VulkanExperts>),
+    VulkanOffloaded(Box<vulkan_offload::VulkanOffloadedExperts>),
     #[cfg(feature = "cuda")]
     Offloaded(Box<offload::OffloadedExperts>),
     Ungated(ungated::UngatedExpertsWeights),
@@ -108,6 +111,8 @@ struct VulkanExperts {
     // `(experts, rows, cols)`
     down: inference_tensor::vulkan::BlockWeight,
     act: inference_tensor::vulkan::GluAct,
+    // whether routes may be SKIP_ROUTE (an offloaded layer's), zero for this stack
+    skips: bool,
 }
 
 enum VulkanGateUp {
@@ -129,13 +134,17 @@ impl VulkanExperts {
             .to_dtype(inference_tensor::DType::U32)?
             .reshape((tokens, k))?
             .contiguous()?;
+        let mat_vec = |w: &inference_tensor::vulkan::BlockWeight, x: &Tensor, x_div: usize| {
+            if self.skips {
+                w.expert_mat_vec_skipping(x, &ids, x_div)
+            } else {
+                w.expert_mat_vec(x, &ids, x_div)
+            }
+        };
         let (g, u) = match &self.gate_up {
-            VulkanGateUp::Separate([gate, up]) => (
-                gate.expert_mat_vec(&xs, &ids, k)?,
-                up.expert_mat_vec(&xs, &ids, k)?,
-            ),
+            VulkanGateUp::Separate([gate, up]) => (mat_vec(gate, &xs, k)?, mat_vec(up, &xs, k)?),
             VulkanGateUp::Fused(gate_up) => {
-                let both = gate_up.expert_mat_vec(&xs, &ids, k)?;
+                let both = mat_vec(gate_up, &xs, k)?;
                 let rows = both.dim(1)? / 2;
                 (both.narrow(1, 0, rows)?, both.narrow(1, rows, rows)?)
             }
@@ -153,7 +162,7 @@ impl VulkanExperts {
                 }
             }
         };
-        let ys = down.expert_mat_vec(&hidden, &ids, 1)?;
+        let ys = mat_vec(down, &hidden, 1)?;
         let weights = forward
             .topk_weights
             .to_dtype(inference_tensor::DType::F32)?
@@ -188,6 +197,9 @@ impl MoEExpertsBackendImpl {
             Self::Vulkan(w) => w
                 .forward(forward, config)
                 .map_err(|err| err.context("moe experts vulkan")),
+            Self::VulkanOffloaded(w) => w
+                .forward(forward, config)
+                .map_err(|err| err.context("moe experts vulkan offloaded")),
             #[cfg(feature = "cuda")]
             Self::Offloaded(w) => w
                 .forward(forward, config, None)
@@ -252,6 +264,18 @@ impl MoEExperts {
         {
             return Ok(Self::from_backend(
                 MoEExpertsBackendImpl::Offloaded(offloaded),
+                None,
+                cfg,
+                comm,
+                act,
+            ));
+        }
+        if let Some(slots) = vb.moe_expert_cache().filter(|_| layer_device.is_vulkan())
+            && let Some(offloaded) =
+                Self::load_vulkan_offloaded(cfg, &vb, comm, slots, act, &layer_device)?
+        {
+            return Ok(Self::from_backend(
+                MoEExpertsBackendImpl::VulkanOffloaded(Box::new(offloaded)),
                 None,
                 cfg,
                 comm,
@@ -525,7 +549,69 @@ impl MoEExperts {
             gate_up,
             down: upload(down)?,
             act,
+            skips: false,
         }))
+    }
+
+    // gated GGUF experts in host memory the device reads over the bus, with a cache of `slots` each on a Vulkan device
+    fn load_vulkan_offloaded(
+        cfg: &MoEExpertsConfig,
+        vb: &ShardedVarBuilder,
+        comm: &Arc<inference_quant::Comm>,
+        slots: usize,
+        act: Activation,
+        device: &Device,
+    ) -> Result<Option<vulkan_offload::VulkanOffloadedExperts>> {
+        let act = match backends::glu_activation(act) {
+            Some(inference_quant::GluActivationType::Silu) => {
+                inference_tensor::vulkan::GluAct::Silu
+            }
+            Some(inference_quant::GluActivationType::Gelu) => {
+                inference_tensor::vulkan::GluAct::Gelu
+            }
+            _ => return Ok(None),
+        };
+        if comm.world_size() > 1
+            || inference_quant::get_immediate_isq().is_some()
+            || vb.lora_registry().is_some()
+        {
+            return Ok(None);
+        }
+        let host_vb = vb.pp("experts").set_device(Device::Cpu);
+        let Some(source) = host_vb.weight_source() else {
+            return Ok(None);
+        };
+        let keys = inference_quant::QuantizedExpertKeys::new(&host_vb.prefix());
+        let stack = |key: &String| {
+            let blocks = source.mapped_blocks(key)?;
+            let kind = blocks.ty.vulkan_block_kind()?;
+            (blocks.dims.len() == 3 && kind != inference_tensor::vulkan::BlockKind::Mxfp4)
+                .then_some((blocks, kind))
+        };
+        let [Some(gate), Some(up), Some(down)] = [&keys.gate, &keys.up, &keys.down].map(stack)
+        else {
+            return Ok(None);
+        };
+        fn host(
+            (blocks, kind): &(
+                inference_quant::MappedBlocks,
+                inference_tensor::vulkan::BlockKind,
+            ),
+        ) -> vulkan_offload::HostStack<'_> {
+            vulkan_offload::HostStack {
+                kind: *kind,
+                dims: (blocks.dims[0], blocks.dims[1], blocks.dims[2]),
+                bytes: blocks.bytes(),
+            }
+        }
+        vulkan_offload::VulkanOffloadedExperts::new(
+            [host(&gate), host(&up), host(&down)],
+            slots,
+            cfg.num_experts_per_tok,
+            device,
+            act,
+        )
+        .map(Some)
     }
 
     fn load_mapped_cpu(
@@ -827,7 +913,7 @@ impl MoEExperts {
         let offloaded = matches!(self.backend, MoEExpertsBackendImpl::Offloaded(_));
         #[cfg(not(feature = "cuda"))]
         let offloaded = false;
-        offloaded
+        offloaded || matches!(self.backend, MoEExpertsBackendImpl::VulkanOffloaded(_))
     }
 
     fn forward_config(&self) -> MoEForwardConfig {

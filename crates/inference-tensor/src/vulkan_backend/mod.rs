@@ -1323,6 +1323,88 @@ pub(crate) fn block_weight(
     device.weight_copy(&widened)
 }
 
+// one expert's bytes in a stack of `(experts, rows, cols)` blocks a kernel reads as the file stores them
+fn expert_block_bytes(
+    kind: crate::vulkan::BlockKind,
+    (_, rows, cols): (usize, usize, usize),
+) -> Result<usize> {
+    let ty = block_type(kind);
+    if ty == BlockType::MXFP4 || !cols.is_multiple_of(ty.block_values()) {
+        crate::bail!(
+            "an expert stack of {kind:?} rows of {cols} cannot be written an expert at a time"
+        );
+    }
+    Ok(rows * cols / ty.block_values() * ty.block_bytes())
+}
+
+pub(crate) fn host_block_weight(
+    device: &crate::Device,
+    kind: crate::vulkan::BlockKind,
+    dims: (usize, usize, usize),
+    bytes: &[u8],
+) -> Result<Arc<Buffer>> {
+    if bytes.len() != dims.0 * expert_block_bytes(kind, dims)? {
+        crate::bail!("{kind:?} {dims:?} does not take {} bytes", bytes.len());
+    }
+    let device = device.as_vulkan_device()?;
+    let mut buffer = Buffer::exact_host(&device.context, bytes.len()).map_err(vk_err)?;
+    buffer.write(0, bytes).map_err(vk_err)?;
+    Ok(Arc::new(buffer))
+}
+
+pub(crate) fn copy_block_expert(
+    dst: &Buffer,
+    src: &Buffer,
+    kind: crate::vulkan::BlockKind,
+    (dims, slot): ((usize, usize, usize), usize),
+    (src_dims, expert): ((usize, usize, usize), usize),
+) -> Result<()> {
+    let size = expert_block_bytes(kind, dims)?;
+    if (dims.1, dims.2) != (src_dims.1, src_dims.2) || slot >= dims.0 || expert >= src_dims.0 {
+        crate::bail!("expert {expert} of {src_dims:?} does not copy into slot {slot} of {dims:?}");
+    }
+    dst.copy_from(slot * size, src, expert * size, size)
+        .map(|_| ())
+        .map_err(vk_err)
+}
+
+pub(crate) fn write_u32(t: &Tensor, at: usize, values: &[u32]) -> Result<()> {
+    let (buffer, offset) = bound(t, DType::U32)?;
+    if at + values.len() > t.elem_count() {
+        crate::bail!("{} words at {at} of {}", values.len(), t.elem_count());
+    }
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    buffer
+        .write_ordered((offset + at) * 4, &bytes)
+        .map_err(vk_err)
+}
+
+pub(crate) fn copy_to_host(t: &Tensor) -> Result<crate::vulkan::HostCopy> {
+    let (src, offset) = bound(t, DType::U32)?;
+    let len = t.elem_count() * 4;
+    let device = t.device().as_vulkan_device()?;
+    let host = Arc::new(Buffer::host(&device.context, len).map_err(vk_err)?);
+    let batch = host.copy_from(0, &src, offset * 4, len).map_err(vk_err)?;
+    Ok(crate::vulkan::HostCopy {
+        buffer: host,
+        context: device.context.clone(),
+        batch,
+        words: t.elem_count(),
+    })
+}
+
+pub(crate) fn zeroed_block_weight(
+    device: &crate::Device,
+    kind: crate::vulkan::BlockKind,
+    dims: (usize, usize, usize),
+) -> Result<Arc<Buffer>> {
+    let bytes = dims.0 * expert_block_bytes(kind, dims)?;
+    let device = device.as_vulkan_device()?;
+    let mut buffer = Buffer::exact(&device.context, bytes).map_err(vk_err)?;
+    buffer.fill(0).map_err(vk_err)?;
+    Ok(Arc::new(buffer))
+}
+
 // the rows of a `vocab x cols` weight of `ty` blocks at the u32 `ids`
 pub(crate) fn block_embedding(
     weights: &Arc<Buffer>,
@@ -1374,14 +1456,22 @@ pub(crate) fn block_matmul(
 
 /// `y[slot] = W[ids[slot]] x[slot / x_div]` over a Q5_0 expert stack `(experts, rows, cols)` copied to `weights`, `ids`
 /// `(tokens, k)`.
+/// The routes an expert matvec runs: u32 `(tokens, k)` ids, the slots an activation row serves, and whether an id may
+/// be [`crate::vulkan::SKIP_ROUTE`].
+pub(crate) struct ExpertRoutes<'a> {
+    pub ids: &'a Tensor,
+    pub x_div: usize,
+    pub skips: bool,
+}
+
 pub(crate) fn expert_mat_vec(
     weights: &Arc<Buffer>,
     ty: BlockType,
     (experts, rows, cols): (usize, usize, usize),
     x: &Tensor,
-    ids: &Tensor,
-    x_div: usize,
+    routes: ExpertRoutes<'_>,
 ) -> Result<Tensor> {
+    let ExpertRoutes { ids, x_div, skips } = routes;
     let (xb, ib) = (bound(x, DType::F32)?, bound(ids, DType::U32)?);
     let slots = ids.elem_count();
     let device = x.device().as_vulkan_device()?.clone();
@@ -1416,6 +1506,7 @@ pub(crate) fn expert_mat_vec(
                 y: &out.buffer,
                 scratch: &scratch,
                 routing: &routing,
+                skips,
             })
         })
         .map_err(vk_err)?;
@@ -3075,6 +3166,62 @@ mod tests {
                     }
                     assert_int8_close(&got, &Tensor::cat(&want, 0)?)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    // routes of SKIP_ROUTE among an expert stack's, on the matvec (a decode's few) and the tiled kernels (a prompt's,
+    // and past what sends a prompt to the matrix cores): zeros there, the rest as the stack gives them unskipped
+    #[test]
+    fn vulkan_expert_matvecs_skip_routes() -> Result<()> {
+        use crate::quantized::{GgmlDType, QTensor};
+        use crate::vulkan::{BlockKind, BlockWeight, SKIP_ROUTE};
+        let Some(vk) = device() else { return Ok(()) };
+        let (experts, rows, cols, k) = (4usize, 71usize, 256usize, 2usize);
+        let w = Tensor::randn(0f32, 1., (experts, rows, cols), &Device::Cpu)?;
+        let stack = QTensor::quantize(&w, GgmlDType::Q8_0)?;
+        let weight = BlockWeight::new(&vk, BlockKind::Q8_0, (experts, rows, cols), &stack.data()?)?;
+        let skipped = |n: u32, every: u32| -> Vec<u32> {
+            (0..n)
+                .map(|i| {
+                    if i % every == 1 {
+                        SKIP_ROUTE
+                    } else {
+                        (i * 7 + i / 5) % 4
+                    }
+                })
+                .collect()
+        };
+        for ids in [
+            vec![SKIP_ROUTE, 1],
+            skipped(12, 3),
+            skipped(150, 3),
+            skipped(400, 4),
+        ] {
+            let tokens = ids.len() / k;
+            for x_div in [k, 1] {
+                let x = Tensor::randn(0f32, 1., (ids.len() / x_div, cols), &Device::Cpu)?
+                    .to_device(&vk)?;
+                let id_t = Tensor::from_slice(&ids, (tokens, k), &Device::Cpu)?.to_device(&vk)?;
+                let got = weight.expert_mat_vec_skipping(&x, &id_t, x_div)?;
+                // the skipped routes on expert 0, then their rows zeroed
+                let kept: Vec<u32> = ids
+                    .iter()
+                    .map(|&e| if e == SKIP_ROUTE { 0 } else { e })
+                    .collect();
+                let kept_t =
+                    Tensor::from_slice(&kept, (tokens, k), &Device::Cpu)?.to_device(&vk)?;
+                let mask: Vec<f32> = ids
+                    .iter()
+                    .map(|&e| f32::from(u8::from(e != SKIP_ROUTE)))
+                    .collect();
+                let mask = Tensor::from_slice(&mask, (ids.len(), 1), &Device::Cpu)?;
+                let want = weight
+                    .expert_mat_vec(&x, &kept_t, x_div)?
+                    .to_device(&Device::Cpu)?
+                    .broadcast_mul(&mask)?;
+                assert_close(&got, &want, DOT_TOLERANCE)?;
             }
         }
         Ok(())

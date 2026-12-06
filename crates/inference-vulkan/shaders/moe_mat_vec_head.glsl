@@ -40,6 +40,8 @@ const uint QK = 32;
 const uint ROWS = 4;
 const uint MAX_M = 8;
 const uint MAX_SUBGROUPS = THREADS / 8;
+// a route id the matvec gives zero for (MOE_SKIP_ROUTE)
+const uint SKIP_ROUTE = 0xffffffffu;
 shared float partial[ROWS * MAX_M][MAX_SUBGROUPS];
 
 #include "int8_dot.glsl"

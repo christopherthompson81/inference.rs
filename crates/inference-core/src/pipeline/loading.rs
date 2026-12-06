@@ -513,6 +513,9 @@ const PREFIX_SNAPSHOT_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 // activations: the staging's per-projection maxima, a step's transients and allocations outside the pool (about
 // 1.15 GB at a 22K-token prompt on Flash-Next, qwen4exp investigation Run 37)
 const OFFLOAD_RUNTIME_RESERVE_BYTES: usize = 1 << 30;
+// Device memory a Vulkan device's mapping of host memory takes, a GiB of host experts (~0.7 MiB measured on a 3090,
+// vulkan_expert_offload investigation Run 4)
+const VULKAN_HOST_MAPPING_BYTES_PER_GIB: usize = 1 << 20;
 // The paged cache an `auto` cache becomes when MoE experts leave the GPU: its room goes to cached experts, and 3-bit
 // K and V cost nothing measurable on the hybrid models tried (qwen4exp investigation Run 35)
 const OFFLOAD_CACHE_TYPE: crate::PagedCacheType = crate::PagedCacheType::Quant { k: 3, v: 3 };
@@ -607,7 +610,7 @@ impl ExpertCachePlan<'_> {
             primary,
         );
         let tokens = params.max_seq_len() * params.max_batch_size();
-        let cache = match self.paged_attn_config {
+        let (cache, reserved) = match self.paged_attn_config {
             Some(cfg) => {
                 let held_back = match cfg.mem_gpu {
                     crate::MemoryGpuConfig::Utilization(fraction) => {
@@ -615,18 +618,45 @@ impl ExpertCachePlan<'_> {
                     }
                     _ => 0,
                 };
-                self.kv_bytes(cfg, tokens)?
+                let cache = self.kv_bytes(cfg, tokens)?
                     + held_back
-                    + cfg.base_device_memory_reservation_bytes
                     + cfg.requested_drafter_window_extra_bytes()
                     + recurrent_pool_bytes(&*model, cfg)
                     + cfg.auxiliary_layers.map_or(0, |layers| {
                         tokens * layers.device_bytes_per_token(self.dtype.size_in_bytes())
-                    })
+                    });
+                // what the cache leaves for later use, as it reserves it once the weights are in
+                let reserved = crate::paged_attention::device_reservation_bytes(
+                    primary,
+                    cfg.base_device_memory_reservation_bytes + activations,
+                );
+                (cache, reserved)
             }
-            None => tokens * model.total_kv_cache_elements_per_token() * self.dtype.size_in_bytes(),
+            None => (
+                tokens * model.total_kv_cache_elements_per_token() * self.dtype.size_in_bytes(),
+                activations,
+            ),
         };
-        Ok(cap.checked_sub(sizes.total_model_size_in_bytes + activations + cache))
+        let mapping = self.host_mapping_bytes(slots)?;
+        Ok(cap.checked_sub(sizes.total_model_size_in_bytes + reserved + cache + mapping))
+    }
+
+    // What a Vulkan device's page tables for the host experts take of its memory, when they are offloaded
+    fn host_mapping_bytes(&self, slots: Option<usize>) -> Result<usize> {
+        if slots.is_none() || !self.devices[0].is_vulkan() {
+            return Ok(0);
+        }
+        let Some((layers, _)) = self
+            .sizing
+            .weight_source
+            .map(|source| source.layer_expert_bytes())
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(0);
+        };
+        let host: usize = layers.iter().sum();
+        Ok(((host >> 30) + 1) * VULKAN_HOST_MAPPING_BYTES_PER_GIB)
     }
 
     // The paged cache's bytes on the GPU for `tokens`: a host K/V keeps there only the blocks a sparse attention gathers
@@ -694,18 +724,22 @@ impl ExpertCachePlan<'_> {
         )))
     }
 
-    // A layer's expert count when its experts can stay in host memory: one GPU and GGUF experts the CPU runs
+    // A layer's expert count when its experts can stay in host memory: one GPU (CUDA, or Vulkan for GGUF experts) and
+    // experts the CPU runs
     fn offloadable_experts(&self) -> Result<Option<usize>> {
         // one GPU: the fit is the primary device's, as a split across GPUs would map layers instead
-        let gpus = self.devices.iter().filter(|d| d.is_cuda()).count();
-        if gpus != 1 || !self.devices.first().is_some_and(Device::is_cuda) {
+        let gpu = |d: &Device| d.is_cuda() || d.is_vulkan();
+        let gpus = self.devices.iter().filter(|d| gpu(d)).count();
+        let Some(primary) = self.devices.first().filter(|d| gpus == 1 && gpu(d)) else {
             return Ok(None);
-        }
+        };
         // an EXL3 checkpoint's experts, as its inventory counts them
-        if matches!(
-            self.sizing.sizing,
-            super::isq_flow::AutoDeviceMapSizing::Checkpoint
-        ) {
+        if primary.is_cuda()
+            && matches!(
+                self.sizing.sizing,
+                super::isq_flow::AutoDeviceMapSizing::Checkpoint
+            )
+        {
             return Ok(
                 super::isq_flow::checkpoint_inventory(&self.sizing, self.dtype)?
                     .and_then(|inventory| inventory.layer_experts.into_iter().max())
@@ -1434,8 +1468,8 @@ pub(crate) fn open_load_session(
         available_devices,
     } = resolve_load_devices(mapped.model_config(config)?.as_ref(), device, write_uqff)?;
     let distributed = tensor_parallelism.is_enabled();
-    let moe_expert_cache =
-        moe_expert_cache.filter(|_| device.is_cuda() && !write_uqff && !distributed);
+    let moe_expert_cache = moe_expert_cache
+        .filter(|_| (device.is_cuda() || device.is_vulkan()) && !write_uqff && !distributed);
     let WeightSources {
         uqff_reader,
         prepared: prepared_weight_source,

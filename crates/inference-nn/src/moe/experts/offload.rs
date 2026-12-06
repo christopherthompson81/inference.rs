@@ -24,6 +24,7 @@ use inference_tensor::{CudaDevice, DType, Device, Result, Tensor};
 
 use super::OFFLOAD_STAGING_EXPERTS;
 use super::backends::{grouped_parked_with, indexed_mmvq_with};
+use super::expert_cache::{CacheState, MISS_SLOT, admission_order};
 use super::forward::{MoEForward, MoEForwardConfig, MoEForwardShape};
 use super::ungated::{grouped_ungated_with, indexed_mmvq_ungated_with};
 
@@ -34,9 +35,6 @@ pub const SPLIT_MAX_TOKENS: usize = 8;
 // Copies a layer has in flight before its misses stop being admitted: a speculative verify misses far more experts than
 // the copy stream lands before they are evicted again, so a deeper queue only delays every fill
 const MAX_PENDING_FILLS: usize = 4;
-// The slot a miss maps to: left zeroed, so the GPU's share of a CPU-served pick is exactly 0 (a slot mid-copy could
-// hold non-finite scales)
-const MISS_SLOT: u32 = 0;
 // The doorbell thread spins this long after the last ring or step start, then parks, polling this often while parked
 const DOORBELL_IDLE: Duration = Duration::from_millis(50);
 const DOORBELL_PARKED_POLL: Duration = Duration::from_millis(1);
@@ -118,32 +116,6 @@ fn staging(
 
 // Every offloaded layer's projection layouts, so the shared staging fits the largest
 static LAYOUTS: Mutex<Vec<[Option<Layout>; PROJECTIONS]>> = Mutex::new(Vec::new());
-
-struct CacheState {
-    // expert -> slot whose copy has landed
-    slot_of: Vec<Option<usize>>,
-    // slot -> expert it holds or is receiving
-    expert_in: Vec<Option<usize>>,
-    pending: Vec<bool>,
-}
-
-impl CacheState {
-    fn new(experts: usize, slots: usize) -> Self {
-        Self {
-            slot_of: vec![None; experts],
-            expert_in: vec![None; slots],
-            pending: vec![false; slots],
-        }
-    }
-
-    // the least recently used slot (by the steps the GPU stamped) no in-flight copy targets and this forward does not
-    // read
-    fn victim(&self, in_use: &[bool], stamps: &[u32]) -> Option<usize> {
-        (0..self.expert_in.len())
-            .filter(|&s| s != MISS_SLOT as usize && !in_use[s] && !self.pending[s])
-            .min_by_key(|&s| (self.expert_in[s].is_some(), stamps[s]))
-    }
-}
 
 /// Pinned buffers a decode step's routes and results pass through, sized for the largest split batch.
 struct Exchange {
@@ -284,16 +256,8 @@ impl Shared {
                 .forward(mapped_host(&ex.xs, tokens * hidden), &misses, ys)?;
         }
 
-        // the experts most of this step's tokens missed are admitted first
-        let mut experts = misses.iter().map(|m| m.expert).collect::<Vec<_>>();
-        experts.sort_unstable();
-        let mut runs = experts
-            .chunk_by(|a, b| a == b)
-            .map(|run| (run.len(), run[0]))
-            .collect::<Vec<_>>();
-        runs.sort_by_key(|&(n, _)| std::cmp::Reverse(n));
         let mut pending = state.pending.iter().filter(|&&p| p).count();
-        for (_, expert) in runs {
+        for expert in admission_order(misses.iter().map(|m| m.expert).collect()) {
             if pending >= MAX_PENDING_FILLS {
                 break;
             }
@@ -655,7 +619,7 @@ impl OffloadedExperts {
         let shared = Arc::new(Shared {
             cache,
             host,
-            state: Mutex::new(CacheState::new(experts, slots)),
+            state: Mutex::new(CacheState::with_miss_slot(experts, slots)),
             exchange,
             table,
             copy_stream: stream

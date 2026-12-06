@@ -1,7 +1,8 @@
 #version 450
 // Groups a step's routes by expert, for moe_mm, into one u32 buffer: `order` (the slots expert by expert) at 0,
 // then at tiles_off the tile count and the tiles, (expert, first place in `order`, routes) each, an expert's routes
-// cut into tiles of `tile` routes. One workgroup.
+// cut into tiles of `tile` routes. A skipped route (an id past the experts, MOE_SKIP_ROUTE) takes no tile and goes
+// after every expert's in `order`. One workgroup.
 
 layout(local_size_x = 256) in;
 
@@ -21,15 +22,24 @@ const uint MAX_EXPERTS = 1024;
 
 shared uint counts[MAX_EXPERTS];
 shared uint starts[MAX_EXPERTS];
+// the routes that take a tile, where the skipped ones' places start; then the skipped ones' cursor
+shared uint routed;
+shared uint skipped;
 
 void main() {
     uint t = gl_LocalInvocationID.x;
     for (uint e = t; e < pc.experts; e += THREADS) {
         counts[e] = 0;
     }
+    if (t == 0) {
+        skipped = 0;
+    }
     barrier();
     for (uint s = t; s < pc.slots; s += THREADS) {
-        atomicAdd(counts[ids[pc.ids_off + s]], 1u);
+        uint e = ids[pc.ids_off + s];
+        if (e < pc.experts) {
+            atomicAdd(counts[e], 1u);
+        }
     }
     barrier();
     if (t == 0) {
@@ -49,12 +59,17 @@ void main() {
             counts[e] = 0;
         }
         routing[pc.tiles_off] = tiles;
+        routed = sum;
     }
     barrier();
     // each slot to its expert's next place: an expert's routes in no set order, as each route's output is its own and
     // only which tile computes it changes (a thread an expert scanning every slot was most of a prompt step's sort)
     for (uint s = t; s < pc.slots; s += THREADS) {
         uint e = ids[pc.ids_off + s];
-        routing[starts[e] + atomicAdd(counts[e], 1u)] = s;
+        if (e < pc.experts) {
+            routing[starts[e] + atomicAdd(counts[e], 1u)] = s;
+        } else {
+            routing[routed + atomicAdd(skipped, 1u)] = s;
+        }
     }
 }
