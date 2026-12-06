@@ -52,9 +52,13 @@ const WRITE_GATHER_BYTES: usize = 8 << 20;
 const WRITER_THREAD: &str = "gguf-writer";
 // direct reads: the block size O_DIRECT offsets and buffers align to, a reader's piece, the readers side by side, and
 // the smallest read worth it (a smaller one takes the page cache)
+#[cfg(target_os = "linux")]
 const DIRECT_ALIGN: usize = 4096;
+#[cfg(target_os = "linux")]
 const DIRECT_PIECE: usize = 8 << 20;
+#[cfg(target_os = "linux")]
 const DIRECT_READERS: usize = 4;
+#[cfg(target_os = "linux")]
 const DIRECT_MIN_BYTES: usize = 32 << 20;
 const GGUF_ALIGNMENT: u64 = 32;
 const GENERAL_ARCHITECTURE: &str = "general.architecture";
