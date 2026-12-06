@@ -118,17 +118,20 @@ typedef struct inference_image {
     int32_t format;
 } inference_image;
 
-/* Document layout detection (PP-DocLayoutV3, DocLayout-YOLO). */
+/* Owned bytes (audio, a file's content) and their MIME type. */
+typedef struct inference_blob inference_blob;
+
+/* Document layout detection (PP-DocLayoutV3, PP-DocLayoutV4, DocLayout-YOLO). */
 
 typedef struct inference_layout_model inference_layout_model;
 typedef struct inference_layout_result inference_layout_result;
 
-/* Pass as `threshold` to use the model's default score threshold (PP-DocLayoutV3 0.5, DocLayout-YOLO 0.2). */
+/* Pass as `threshold` to use the model's default score threshold (PP-DocLayoutV3 and V4 0.5, DocLayout-YOLO 0.2). */
 #define INFERENCE_LAYOUT_DEFAULT_THRESHOLD (-1.0f)
 
-/* Loads PP-DocLayoutV3 from an HF-format directory (config.json, preprocessor_config.json, model.safetensors) or
- * from a GGUF file of it (`examples/pp_doclayout_v3_gguf.rs` in inference-layout writes one), or DocLayout-YOLO
- * from its `.pt` checkpoint or a directory holding only that one. */
+/* Loads PP-DocLayoutV3 or PP-DocLayoutV4 (by its config's model_type) from an HF-format directory (config.json,
+ * preprocessor_config.json, model.safetensors) or from a GGUF file of it (`examples/pp_doclayout_v3_gguf.rs` in
+ * inference-layout writes either), or DocLayout-YOLO from its `.pt` checkpoint or a directory holding only that one. */
 INFERENCE_API inference_status inference_layout_model_load(const char *path,
                                                           const inference_backend_config *backend,
                                                           inference_layout_model **out_model);
@@ -164,6 +167,17 @@ INFERENCE_API inference_status inference_layout_result_detection(const inference
  * box's corners when the mask gives no polygon (always, for DocLayout-YOLO, which predicts no masks). *out_points is borrowed until inference_layout_result_free(result). */
 INFERENCE_API inference_status inference_layout_result_polygon(const inference_layout_result *result, size_t index,
                                                               const float **out_points, size_t *out_count);
+/* The page's geometry, from a model with a geometry head (PP-DocLayoutV4): *out_has 1 and out_geometry's 5 floats
+ * roll (degrees in [-180, 180) that would turn the page upright), roll confidence, shear (degrees), kx, ky (keystone,
+ * page-relative); *out_has 0 and out_geometry untouched otherwise. */
+INFERENCE_API inference_status inference_layout_result_geometry(const inference_layout_result *result, int32_t *out_has,
+                                                               float *out_geometry);
+/* Detection `index` of `result` cut out of `image` (the page the result came from) as a PNG blob, white outside its
+ * outline. With `straighten` nonzero and a result with geometry, the crop is straightened as PaddleOCR-VL's pipeline does
+ * with use_layout_deform: turned back on a turned page, resampled straight on a tilted or keystoned one, plain on a flat
+ * scan. Free the blob with inference_blob_free. */
+INFERENCE_API inference_status inference_layout_crop(const inference_image *image, const inference_layout_result *result,
+                                                     size_t index, int32_t straighten, inference_blob **out_blob);
 
 /* Engine: a loaded model serving OpenAI-style requests. Requests and responses are the JSON the HTTP server accepts and
  * returns (e.g. POST /v1/chat/completions bodies). Engine calls block; they must not be made from inside a tokio
@@ -178,8 +192,6 @@ typedef struct inference_engine inference_engine;
 typedef struct inference_stream inference_stream;
 /* An owned, NUL-terminated UTF-8 JSON string. */
 typedef struct inference_string inference_string;
-/* Owned bytes (audio, a file's content) and their MIME type. */
-typedef struct inference_blob inference_blob;
 /* A held CUDA device (see inference_device_lease_open); freeing it releases the device. */
 typedef struct inference_device_lease inference_device_lease;
 typedef struct inference_transcription_session inference_transcription_session;

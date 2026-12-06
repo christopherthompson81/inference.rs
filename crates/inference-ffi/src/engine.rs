@@ -227,7 +227,7 @@ unsafe fn arg_media(media: *const inference_media, count: usize) -> FfiResult<Me
     }
 }
 
-fn blob_handle(bytes: Vec<u8>, mime_type: String) -> *mut inference_blob {
+pub(crate) fn blob_handle(bytes: Vec<u8>, mime_type: String) -> *mut inference_blob {
     // MIME types never contain NUL; dropping any keeps the C string intact rather than failing the call
     let mime_type = CString::new(mime_type.replace('\0', "")).unwrap_or_default();
     Box::into_raw(Box::new(inference_blob { bytes, mime_type }))

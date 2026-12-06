@@ -1719,19 +1719,48 @@ class LanguageScore:
 
 
 @dataclass(kw_only=True)
+class LayoutCorrection0:
+    """Turned this many quarter turns counter-clockwise, exactly."""
+
+    quarter_turns: int
+
+
+@dataclass(kw_only=True)
+class LayoutCorrection1:
+    """Resampled through this 3x3 page homography (row-major, page pixels to corrected pixels)."""
+
+    homography: list[list[float]]
+
+
+@dataclass(kw_only=True)
 class LayoutDetectRequest:
     """A page to find the layout regions of."""
 
+    crops: bool | None = None
     image: str
     model: str
+    straighten: bool | None = None
     threshold: float | None = None
 
 
 @dataclass(kw_only=True)
 class LayoutDetectResponse:
+    correction: LayoutCorrection | None = None
+    geometry: LayoutGeometry | None = None
     height: int
     regions: list[LayoutRegion]
     width: int
+
+
+@dataclass(kw_only=True)
+class LayoutGeometry:
+    """A page's geometry as PP-DocLayoutV4's deformation head estimates it."""
+
+    kx: float
+    ky: float
+    roll: float
+    roll_confidence: float
+    shear: float
 
 
 @dataclass(kw_only=True)
@@ -1739,6 +1768,7 @@ class LayoutRegion:
     """One region of a page, in reading order (predicted by PP-DocLayoutV3 or V4, from the boxes' layout for DocLayout-YOLO)."""
 
     bbox: list[float]
+    crop: str | None = None
     label: str
     polygon: list[list[float]]
     score: float
@@ -3800,6 +3830,7 @@ EmbeddingVector = Union[list[float], str]
 Grammar = Union[GrammarRegex, GrammarJsonSchema, GrammarLlguidance, GrammarLark]
 JobEvent = Union[JobEventStatus, JobEventWaiting, JobEventStage, JobEventProgress, Any, JobEventFinished]
 JobRequest = Any
+LayoutCorrection = Union[LayoutCorrection0, LayoutCorrection1]
 McpServerSource = Union[McpServerSourceHttp, McpServerSourceProcess, McpServerSourceWebSocket]
 MessageInnerContent = Union[str, dict[str, str]]
 MessageContent = Union[str, list[dict[str, MessageInnerContent]]]

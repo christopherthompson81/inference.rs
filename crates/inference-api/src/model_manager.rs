@@ -30,6 +30,16 @@ use inference_protocol::openai::{ModelCategory, ModelObject};
 /// Largest image the layout detector takes, in pixels (a 600-dpi A3 page is ~70M); bigger ones are refused.
 pub const MAX_LAYOUT_IMAGE_PIXELS: usize = 1 << 28;
 const DATA_URL_BASE64: &str = ";base64,";
+const PNG_DATA_URL_PREFIX: &str = "data:image/png;base64,";
+
+fn png_data_url(image: image::RgbImage) -> Result<String, ApiError> {
+    let png = inference_protocol::images::encode_png(&image::DynamicImage::ImageRgb8(image))
+        .map_err(|error| ApiError::invalid_request(format!("encoding a crop: {error}")))?;
+    Ok(format!(
+        "{PNG_DATA_URL_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(png)
+    ))
+}
 const SPLIT_FILE_SEPARATOR: &str = ";";
 // the Hugging Face cache's repository dirs: `models--org--name`
 const HF_REPO_DIR_PREFIX: &str = "models--";
@@ -228,6 +238,38 @@ pub struct LayoutDetectRequest {
     /// Lowest score kept, 0 to 1; unset uses the model's own (PP-DocLayoutV3 and V4 0.5, DocLayout-YOLO 0.2).
     #[serde(default)]
     pub threshold: Option<f32>,
+    /// Return each region cut out of the page (white outside its outline) as a PNG `data:` URL, ready for a recognizer.
+    #[serde(default)]
+    pub crops: bool,
+    /// Straighten the crops by the page's geometry (PP-DocLayoutV4), as PaddleOCR-VL's pipeline does with
+    /// `use_layout_deform`: a turned page's crops are turned back, a tilted or keystoned one's resampled straight, a
+    /// flat scan's left alone. Implies `crops`; a model without a geometry head gives plain crops.
+    #[serde(default)]
+    pub straighten: bool,
+}
+
+/// A page's geometry as PP-DocLayoutV4's deformation head estimates it.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct LayoutGeometry {
+    /// Degrees in [-180, 180) that would turn the page upright.
+    pub roll: f32,
+    /// The rotation quadrant's probability.
+    pub roll_confidence: f32,
+    /// Degrees.
+    pub shear: f32,
+    /// Perspective (keystone) parameters, page-relative.
+    pub kx: f32,
+    pub ky: f32,
+}
+
+/// How a straightened page's crops were corrected.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutCorrection {
+    /// Turned this many quarter turns counter-clockwise, exactly.
+    QuarterTurns(u8),
+    /// Resampled through this 3x3 page homography (row-major, page pixels to corrected pixels).
+    Homography([[f64; 3]; 3]),
 }
 
 /// One region of a page, in reading order (predicted by PP-DocLayoutV3 or V4, from the boxes' layout for DocLayout-YOLO).
@@ -240,6 +282,9 @@ pub struct LayoutRegion {
     pub bbox: [f32; 4],
     /// The region's outline in image pixels.
     pub polygon: Vec<[f32; 2]>,
+    /// The region cut out of the page as a PNG `data:` URL, when `crops` or `straighten` asked for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crop: Option<String>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -247,6 +292,12 @@ pub struct LayoutDetectResponse {
     pub width: u32,
     pub height: u32,
     pub regions: Vec<LayoutRegion>,
+    /// The page's geometry, from a model with a geometry head (PP-DocLayoutV4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<LayoutGeometry>,
+    /// The correction `straighten` applied to the crops; absent when it left them plain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correction: Option<LayoutCorrection>,
 }
 
 macro_rules! json_requests {
@@ -761,21 +812,65 @@ impl ModelManager {
                     "image {width}x{height} exceeds {MAX_LAYOUT_IMAGE_PIXELS} pixels"
                 )));
             }
-            let regions = detector
-                .detect(&image.to_rgb8(), threshold)
+            let page = image.to_rgb8();
+            let layout = detector
+                .detect_pages(std::slice::from_ref(&page), threshold)
                 .map_err(|error| ApiError::invalid_request(format!("layout detection: {error}")))?
+                .remove(0);
+            let correction = request
+                .straighten
+                .then_some(layout.geometry.as_ref())
+                .flatten()
+                .and_then(|g| {
+                    inference_layout::rectify::plan_page_correction(
+                        (width, height),
+                        g,
+                        &inference_layout::rectify::CorrectionThresholds::default(),
+                    )
+                });
+            let crops = request.crops || request.straighten;
+            let regions = layout
+                .detections
                 .into_iter()
-                .map(|detection| LayoutRegion {
-                    label: detection.label,
-                    score: detection.score,
-                    bbox: detection.bbox,
-                    polygon: detection.polygon,
+                .map(|detection| {
+                    let crop = crops
+                        .then(|| {
+                            let cut = inference_layout::rectify::crop_region(
+                                &page,
+                                &detection,
+                                correction.as_ref(),
+                            );
+                            png_data_url(cut)
+                        })
+                        .transpose()?;
+                    Ok(LayoutRegion {
+                        label: detection.label,
+                        score: detection.score,
+                        bbox: detection.bbox,
+                        polygon: detection.polygon,
+                        crop,
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<_>, ApiError>>()?;
             Ok(LayoutDetectResponse {
                 width,
                 height,
                 regions,
+                geometry: layout.geometry.map(|g| LayoutGeometry {
+                    roll: g.roll,
+                    roll_confidence: g.roll_confidence,
+                    shear: g.shear,
+                    kx: g.kx,
+                    ky: g.ky,
+                }),
+                correction: correction.map(|c| match c {
+                    inference_layout::rectify::PageCorrection::QuarterTurns(k) => {
+                        LayoutCorrection::QuarterTurns(k)
+                    }
+                    inference_layout::rectify::PageCorrection::Homography(m) => {
+                        LayoutCorrection::Homography(m)
+                    }
+                }),
             })
         })
         .await

@@ -10,10 +10,13 @@ mod im2col;
 mod layers;
 mod mask_box;
 mod msda;
+pub mod page;
 pub mod pp_doclayout_v3;
 pub mod pp_doclayout_v4;
+pub mod rectify;
 
 pub use doclayout_yolo::DocLayoutYoloDetector;
+pub use page::{PageGeometry, PageLayout};
 pub use pp_doclayout_v3::{LayoutDetection, PPDocLayoutV3Detector};
 pub use pp_doclayout_v4::PPDocLayoutV4Detector;
 
@@ -136,6 +139,25 @@ impl LayoutDetector {
             Self::PPDocLayoutV4(d) => d.detect(image, threshold),
             Self::DocLayoutYolo(d) => d.detect(image, threshold),
         }
+    }
+
+    /// Each page's regions in reading order and, from PP-DocLayoutV4, its geometry.
+    pub fn detect_pages(
+        &self,
+        images: &[image::RgbImage],
+        threshold: f32,
+    ) -> inference_tensor::Result<Vec<PageLayout>> {
+        if let Self::PPDocLayoutV4(d) = self {
+            return d.detect_pages(images, threshold);
+        }
+        Ok(self
+            .detect_batch(images, threshold)?
+            .into_iter()
+            .map(|detections| PageLayout {
+                detections,
+                geometry: None,
+            })
+            .collect())
     }
 
     pub fn detect_batch(

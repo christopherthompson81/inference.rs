@@ -101,3 +101,40 @@ Questions: does PaddleOCR-VL-1.8 run unchanged; do GGUFs of V4 keep the detectio
   first run failed on CPU, "input has to be contiguous": the deformation head's attention channel is a narrowed,
   non-contiguous view once the batch has two pages (the one-page parity runs could not show it). Fixed; logits,
   quads, both order matrices and geometry within 1e-4; the relative order antisymmetric, the successor diagonal masked.
+
+## Run 4 - 2026-12-06 22:00
+
+Question: does `inference_layout::rectify` (the page plan and the corrected region crops) match PaddleX's?
+
+Reference: PaddleX 3.8.0's own `page_rectify.py` and `crop_image_regions.py` (`rectify_shape_crop`, `CropByBoxes`),
+read from the downloaded wheel (`rectify_ref.py`, scratchpad), the pipeline's defaults (confidence 0.9, 2 degrees of
+residual roll, shear or keystone; `layout_shape_mode` "auto", so plain crops are whited out past the region's quad).
+Both sides take the same detections and geometry, from the transformers reference on two test pages made from the demo
+page: tilted 8 degrees with a slight keystone on a white sheet (V4: roll -6.27, conf 0.9999, shear 3.39, kx 0.005,
+ky 0.011), and turned a quarter (roll -89.94, conf 0.9994). Ours: the `layout_rectify` example.
+```
+tilted    plan: the homography, equal to PaddleX's to ~1e-12
+          13 crops, the same sizes; mean |diff| 0.001-0.006 levels, max 1 (one pixel 4): bilinear rounding against
+          OpenCV's fixed-point warp
+quarter   plan: a bare quarter turn (rot90 k=1) on both
+          14 crops, bit-identical
+```
+
+## Run 5 - 2026-12-06 23:30
+
+Question: wired through (`/v1/layout/detect` with `crops`/`straighten` and the page `geometry`; the C ABI's
+`inference_layout_result_geometry` and `inference_layout_crop`; Python `detect_page`, C# `DetectPage`; the web UI's
+Documents "Straighten" option), does straightening help the recognizer?
+
+`straighten_e2e.py` (scratchpad): one server with PaddleOCR-VL-1.8 and V4 (loaded through the manager), the flat demo
+page laid out and read with plain crops as the reference, the tilted page (Run 4) laid out and read twice, plain and
+straightened, every region with its task prompt; similarity (difflib ratio) to the flat page's text, region by region
+in reading order (both pages give 13 regions in the same order).
+```
+                         mean similarity   identical regions   worst
+tilted, plain crops      0.985             8 / 13              0.946 (footer), 0.948, 0.957 (text)
+tilted, straightened     0.997             10 / 13             0.977, 0.978 (text)
+```
+The flat page plans no correction (roll -0.05, shear 0.07); the tilted page's homography is the reference's (Run 4).
+The plain crops' worst regions read exactly when straightened; two others move by ~2% (character-level noise either
+way).

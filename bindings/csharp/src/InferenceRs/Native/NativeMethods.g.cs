@@ -61,6 +61,14 @@ internal static unsafe partial class NativeMethods
         IntPtr result, nuint index, out IntPtr outPoints, out nuint outCount);
 
     [LibraryImport(Library)]
+    internal static partial InferenceStatus inference_layout_result_geometry(
+        IntPtr result, out int outHas, float* outGeometry);
+
+    [LibraryImport(Library)]
+    internal static partial InferenceStatus inference_layout_crop(
+        NativeImage* image, IntPtr result, nuint index, int straighten, out IntPtr outBlob);
+
+    [LibraryImport(Library)]
     internal static partial InferenceStatus inference_engine_load(byte* spec, nuint specLen, out IntPtr outEngine);
 
     [LibraryImport(Library)]

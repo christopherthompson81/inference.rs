@@ -228,8 +228,8 @@ GROUPS = [
         "Layout",
         "layout",
         "PP-DocLayoutV3, PP-DocLayoutV4 and DocLayout-YOLO document layout detection, in process and over HTTP.",
-        lambda n: n in {"LayoutModel", "LayoutImage", "LayoutDetection", "PixelFormat"}
-        or n.startswith(("LayoutDetect", "LayoutRegion")),
+        lambda n: n in {"LayoutModel", "LayoutImage", "LayoutDetection", "LayoutPage", "PageGeometry", "PixelFormat"}
+        or n.startswith(("LayoutDetect", "LayoutRegion", "LayoutGeometry", "LayoutCorrection")),
     ),
 ]
 

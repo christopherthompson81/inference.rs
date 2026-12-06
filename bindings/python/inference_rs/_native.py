@@ -103,6 +103,8 @@ SIGNATURES = {
         (c_void_p, c_size_t, POINTER(c_int32), out, POINTER(c_float), POINTER(c_float)),
     ),
     "inference_layout_result_polygon": (status, (c_void_p, c_size_t, out, POINTER(c_size_t))),
+    "inference_layout_result_geometry": (status, (c_void_p, POINTER(c_int32), POINTER(c_float))),
+    "inference_layout_crop": (status, (POINTER(Image), c_void_p, c_size_t, c_int32, out)),
     "inference_engine_load": (status, (*buffer, out)),
     "inference_engine_free": (None, (c_void_p,)),
     "inference_engine_for_owner": (status, (c_void_p, *buffer, out)),
