@@ -44,6 +44,22 @@ const GPTQ_LOADER_THREAD: &str = "gptq-loader";
 pub const DEFAULT_GPTQ_DAMP: f64 = 0.1;
 // f32 bytes of rows the GPU quantizes in one call (its scratch takes about three times this)
 const GPU_CHUNK_BYTES: usize = 1 << 30;
+// source slices a non-GPTQ tensor's reader keeps ready ahead of its quantizing
+const SLICE_READ_AHEAD: usize = 2;
+// the writer thread: chunks queued ahead of it, the size small writes gather to, and its name
+const WRITE_AHEAD: usize = 4;
+const WRITE_GATHER_BYTES: usize = 8 << 20;
+const WRITER_THREAD: &str = "gguf-writer";
+// direct reads: the block size O_DIRECT offsets and buffers align to, a reader's piece, the readers side by side, and
+// the smallest read worth it (a smaller one takes the page cache)
+#[cfg(target_os = "linux")]
+const DIRECT_ALIGN: usize = 4096;
+#[cfg(target_os = "linux")]
+const DIRECT_PIECE: usize = 8 << 20;
+#[cfg(target_os = "linux")]
+const DIRECT_READERS: usize = 4;
+#[cfg(target_os = "linux")]
+const DIRECT_MIN_BYTES: usize = 32 << 20;
 const GGUF_ALIGNMENT: u64 = 32;
 const GENERAL_ARCHITECTURE: &str = "general.architecture";
 const GENERAL_TYPE: &str = "general.type";
@@ -376,6 +392,7 @@ fn load_gptq(
     device: &Device,
 ) -> Result<Option<GptqInput>> {
     let experts = if t.dims.len() == 3 { t.dims[0] } else { 1 };
+    let span = profile::span("gptq.hessians", None);
     let shared = hessians.hessian(t.name, None)?;
     let per_expert = if t.dims.len() == 3 {
         // each expert's file read and unpacked side by side (a stack's are GBs)
@@ -386,6 +403,7 @@ fn load_gptq(
     } else {
         Vec::new()
     };
+    drop(span);
     if shared.is_none() && per_expert.iter().all(Option::is_none) {
         return Ok(None);
     }
@@ -402,8 +420,10 @@ fn load_gptq(
             values,
         }));
     }
+    let span = profile::span("gptq.read", None);
     let mut bytes = vec![0u8; t.source_bytes];
     source.read(t.name, 0, &mut bytes)?;
+    drop(span);
     let dtype = match t.source_type {
         0 => inference_tensor::DType::F32,
         1 => inference_tensor::DType::F16,
@@ -532,6 +552,7 @@ fn gptq_tensor(
             cols,
             &values.narrow(0, e0 * expert_rows, (e1 - e0) * expert_rows)?,
             &prepared[e0..e1],
+            plan.quantizer,
             device,
         )
         .map_err(|err| inference_tensor::Error::Msg(format!("{}: {err}", t.name)))?
@@ -725,6 +746,10 @@ pub trait RequantizeSource: Sync {
 pub struct GgufFileSource {
     header: Header,
     file: std::sync::Mutex<BufReader<File>>,
+    // large tensors read around the page cache, which caps buffered reads of a file larger than memory well below the
+    // drive; None where the filesystem refuses O_DIRECT
+    #[cfg(target_os = "linux")]
+    direct: Option<File>,
 }
 
 impl GgufFileSource {
@@ -744,6 +769,15 @@ impl GgufFileSource {
         Ok(Self {
             header,
             file: std::sync::Mutex::new(file),
+            #[cfg(target_os = "linux")]
+            direct: {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECT)
+                    .open(path)
+                    .ok()
+            },
         })
     }
 }
@@ -766,11 +800,178 @@ impl RequantizeSource for GgufFileSource {
     }
 
     fn read(&self, name: &str, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let mut file = self.file.lock().expect("source file poisoned");
         let start = self.header.tensor_data_offset + self.header.tensor_infos[name].offset;
+        #[cfg(target_os = "linux")]
+        if let Some(direct) = &self.direct
+            && buf.len() >= DIRECT_MIN_BYTES
+        {
+            return read_direct(direct, start + offset, buf);
+        }
+        let mut file = self.file.lock().expect("source file poisoned");
         file.seek(SeekFrom::Start(start + offset))?;
         file.read_exact(buf)?;
         Ok(())
+    }
+}
+
+// a buffer O_DIRECT reads into: `DIRECT_PIECE` bytes at a `DIRECT_ALIGN` boundary
+#[cfg(target_os = "linux")]
+struct AlignedPiece(std::ptr::NonNull<u8>);
+
+#[cfg(target_os = "linux")]
+impl AlignedPiece {
+    fn layout() -> std::alloc::Layout {
+        std::alloc::Layout::from_size_align(DIRECT_PIECE, DIRECT_ALIGN).expect("a valid layout")
+    }
+
+    fn new() -> Self {
+        // SAFETY: the layout has a non-zero size
+        let ptr = unsafe { std::alloc::alloc(Self::layout()) };
+        Self(
+            std::ptr::NonNull::new(ptr)
+                .unwrap_or_else(|| std::alloc::handle_alloc_error(Self::layout())),
+        )
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: the allocation holds DIRECT_PIECE bytes, owned by this value; O_DIRECT reads overwrite what it reads
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_ptr(), DIRECT_PIECE) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AlignedPiece {
+    fn drop(&mut self) {
+        // SAFETY: allocated in `new` with this layout
+        unsafe { std::alloc::dealloc(self.0.as_ptr(), Self::layout()) };
+    }
+}
+
+// `buf.len()` bytes at `at`, read as aligned pieces on readers each taking a run of them
+#[cfg(target_os = "linux")]
+fn read_direct(file: &File, at: u64, buf: &mut [u8]) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let first = at - at % DIRECT_ALIGN as u64;
+    let end = at + buf.len() as u64;
+    // each piece's share of `buf`, in order
+    let mut shares = Vec::new();
+    let mut rest = buf;
+    let mut piece_at = first;
+    while piece_at < end {
+        let from = piece_at.max(at);
+        let to = (piece_at + DIRECT_PIECE as u64).min(end);
+        let (share, tail) = std::mem::take(&mut rest).split_at_mut((to - from) as usize);
+        shares.push((piece_at, from, share));
+        rest = tail;
+        piece_at += DIRECT_PIECE as u64;
+    }
+    let run = shares.len().div_ceil(DIRECT_READERS).max(1);
+    std::thread::scope(|scope| {
+        let readers = shares
+            .chunks_mut(run)
+            .map(|run| {
+                scope.spawn(move || -> Result<()> {
+                    let mut piece = AlignedPiece::new();
+                    for (piece_at, from, share) in run.iter_mut() {
+                        let skip = (*from - *piece_at) as usize;
+                        let need = skip + share.len();
+                        let want = need.next_multiple_of(DIRECT_ALIGN);
+                        let bytes = &mut piece.bytes()[..want];
+                        let mut filled = 0;
+                        while filled < need {
+                            // a read at the file's end returns what is left, at most
+                            let n =
+                                file.read_at(&mut bytes[filled..], *piece_at + filled as u64)?;
+                            if n == 0 {
+                                inference_tensor::bail!("the source ends inside a tensor");
+                            }
+                            filled += n;
+                        }
+                        share.copy_from_slice(&bytes[skip..need]);
+                    }
+                    Ok(())
+                })
+            })
+            .collect::<Vec<_>>();
+        readers
+            .into_iter()
+            .try_for_each(|reader| reader.join().expect("a direct reader panicked"))
+    })
+}
+
+// the output written on a thread of its own, so the quantizing never waits on the file: small writes gathered into
+// chunks, a tensor's bytes handed over whole
+struct WriterThread {
+    chunks: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    pending: Vec<u8>,
+    thread: Option<std::thread::JoinHandle<std::io::Result<File>>>,
+}
+
+impl WriterThread {
+    fn new(mut file: File) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(WRITE_AHEAD);
+        let thread = std::thread::Builder::new()
+            .name(WRITER_THREAD.to_string())
+            .spawn(move || {
+                for chunk in rx {
+                    file.write_all(&chunk)?;
+                }
+                Ok(file)
+            })
+            .expect("spawning the GGUF writer");
+        Self {
+            chunks: Some(tx),
+            pending: Vec::with_capacity(WRITE_GATHER_BYTES),
+            thread: Some(thread),
+        }
+    }
+
+    fn send(&mut self, chunk: Vec<u8>) -> std::io::Result<()> {
+        let sent = self.chunks.as_ref().map(|tx| tx.send(chunk));
+        if matches!(sent, Some(Ok(()))) {
+            return Ok(());
+        }
+        // the thread stopped on an error: report it
+        Err(self
+            .join()
+            .err()
+            .unwrap_or_else(|| std::io::Error::other("the GGUF writer stopped")))
+    }
+
+    fn join(&mut self) -> std::io::Result<File> {
+        self.chunks = None;
+        match self.thread.take() {
+            Some(thread) => thread.join().expect("the GGUF writer panicked"),
+            None => Err(std::io::Error::other("the GGUF writer already stopped")),
+        }
+    }
+
+    fn write_owned(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+        self.flush()?;
+        self.send(bytes)
+    }
+
+    fn finish(mut self) -> std::io::Result<File> {
+        self.flush()?;
+        self.join()
+    }
+}
+
+impl Write for WriterThread {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.pending.extend_from_slice(buf);
+        if self.pending.len() >= WRITE_GATHER_BYTES {
+            self.flush()?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::replace(&mut self.pending, Vec::with_capacity(WRITE_GATHER_BYTES));
+        self.send(chunk)
     }
 }
 
@@ -834,7 +1035,7 @@ pub fn requantize_source(
             Ok((reader, header))
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut writer = BufWriter::new(File::create(dst)?);
+    let mut writer = WriterThread::new(File::create(dst)?);
     // an NVFP4 source's stack is followed by its experts' scales
     let scales = tensors
         .iter()
@@ -860,7 +1061,10 @@ pub fn requantize_source(
             });
         }
     }
-    write_header(&mut writer, kv_count, &kv_bytes, &entries)?;
+    // the header pads itself to its own length, so it is laid out in memory from the file's start
+    let mut header = std::io::Cursor::new(Vec::new());
+    write_header(&mut header, kv_count, &kv_bytes, &entries)?;
+    writer.write_owned(header.into_inner())?;
 
     let mut summary = RequantizeSummary {
         tensors: entries.len(),
@@ -924,7 +1128,6 @@ pub fn requantize_source(
         let prefetched = prefetched.transpose()?;
         for (i, t) in tensors.iter().enumerate() {
             progress(i, tensors.len(), t.name);
-            let mut read_at = 0u64;
             let cols = *t.dims.last().unwrap_or(&1);
             let rows = t.dims.iter().product::<usize>() / cols.max(1);
             let source_row = t.source_bytes / rows.max(1);
@@ -1033,7 +1236,7 @@ pub fn requantize_source(
                     );
                 }
                 let span = profile::span("write", None);
-                writer.write_all(&out)?;
+                writer.write_owned(out)?;
                 write_tensor_padding(&mut writer, t.size)?;
                 drop(span);
                 summary.gptq += 1;
@@ -1076,19 +1279,41 @@ pub fn requantize_source(
                 }
                 false => None,
             };
+            // the source's slices read on a thread, a few ahead of the quantizing and writing
+            let (slice_tx, slices) = std::sync::mpsc::sync_channel(SLICE_READ_AHEAD);
+            if values.is_none() {
+                let name = t.name;
+                scope.spawn(move || {
+                    let mut at = 0u64;
+                    for first in (0..rows).step_by(slice_rows) {
+                        let n = slice_rows.min(rows - first);
+                        let mut bytes = vec![0u8; n * source_row];
+                        let read = source.read(name, at, &mut bytes).map(|()| bytes);
+                        at += (n * source_row) as u64;
+                        let failed = read.is_err();
+                        if slice_tx.send(read).is_err() || failed {
+                            return;
+                        }
+                    }
+                });
+            }
             for first in (0..rows).step_by(slice_rows) {
                 let n = slice_rows.min(rows - first);
-                bytes.resize(n * source_row, 0);
                 match &mut values {
-                    Some(values) => values.read_exact(&mut bytes)?,
+                    Some(values) => {
+                        bytes.resize(n * source_row, 0);
+                        values.read_exact(&mut bytes)?;
+                    }
                     None => {
-                        source.read(t.name, read_at, &mut bytes)?;
-                        read_at += bytes.len() as u64;
+                        let _span = profile::span("read.wait", None);
+                        bytes = slices.recv().map_err(|_| {
+                            inference_tensor::Error::msg("the slice reader stopped")
+                        })??;
                     }
                 }
                 let Some(ty) = t.target else {
-                    writer.write_all(&bytes)?;
                     written += bytes.len();
+                    writer.write_owned(std::mem::take(&mut bytes))?;
                     continue;
                 };
                 let span = profile::span(
@@ -1121,9 +1346,9 @@ pub fn requantize_source(
                 .map_err(|e| inference_tensor::Error::Msg(format!("{}: {e}", t.name)))?;
                 drop(span);
                 let span = profile::span("write", None);
-                writer.write_all(&out)?;
-                drop(span);
                 written += out.len();
+                writer.write_owned(out)?;
+                drop(span);
             }
             if written != t.size {
                 inference_tensor::bail!("{}: wrote {written} bytes, planned {}", t.name, t.size);
@@ -1139,10 +1364,7 @@ pub fn requantize_source(
         }
         Ok(())
     })?;
-    writer
-        .into_inner()
-        .map_err(|e| e.into_error())?
-        .sync_all()?;
+    writer.finish()?.sync_all()?;
     let mut by_type = by_type
         .into_iter()
         .map(|(id, (n, bytes))| (GgufDType::new(id).name().to_string(), n, bytes))
@@ -1293,6 +1515,38 @@ pub fn save_legacy_imatrix(
 mod tests {
     use super::*;
     use inference_tensor::quantized::gguf_file::Value;
+
+    // direct reads at unaligned offsets, across pieces and readers, up to the file's end
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_reads_match_the_file() -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // tmpfs refuses O_DIRECT; the crate's own directory is on a real filesystem
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let path = dir.path().join("source.bin");
+        let len = 3 * DIRECT_PIECE + 12_345;
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+        std::fs::write(&path, &bytes)?;
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+        else {
+            return Ok(());
+        };
+        for (at, n) in [
+            (0, len),
+            (7, DIRECT_PIECE),
+            (DIRECT_ALIGN - 1, 2 * DIRECT_PIECE + 3),
+            (len - 5_000, 5_000),
+            (DIRECT_PIECE + 1, 1),
+        ] {
+            let mut buf = vec![0u8; n];
+            read_direct(&file, at as u64, &mut buf)?;
+            assert!(buf == bytes[at..at + n], "{n} bytes at {at}");
+        }
+        Ok(())
+    }
 
     const PIN_ROWS: usize = 8;
     const PIN_COLS: usize = 512;

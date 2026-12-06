@@ -3385,3 +3385,105 @@ Fix: the job synchronizes its device before returning (`utils/isq.rs`, both subm
 0.049110 bit-identical; the 18-candidate pass gives the model the same chunks; candidates unchanged. Also ruled out on the
 way: the MoE MMQ activation workspace (zeroing it), the head dequantize and reference decode (syncs), the weight upload
 in `norm_on` (context sync right after it), released thread workspaces (sync before free).
+
+## Run 113 - 2026-12-06 08:30
+
+Question: refine round 1 spent ~19 min quantizing; where does `quantize gguf` (R4 from ggml-org's BF16, GPTQ from
+hessians-4x) spend it, and why is the GPU mostly idle?
+- Profile spans: Q5_K expert stacks took the CPU GPTQ path (5.1 s a stack, no GPU encode spans): GPU block encoding
+  covered Q6_K and Q8_0 only. Added Q4_0/Q5_0/Q4_1/Q5_1/Q4_K/Q5_K (the GPU row quantizers on each block, decoded by
+  Candle's dequantizer; bytes match the CPU, decoded values too but Q4_0's signed zero) and block types in the batched
+  per-expert-Hessian pass. Gate/up Q5_K overlay 417 -> 48 s byte-identical; R4 304 -> 127 s; batched R4 vs expert by
+  expert KLD wiki +0.00036 +/- 0.00112, rust +0.00025 +/- 0.00043 (Q6_K rounding ties move 2 of 48 rows in the test).
+- Refine round 1 with it: quantize phase 547 s (was ~1140 s), the round 867 s; round 2's base then ran the data disk
+  out of room (base + next base + 18 cached overlays ~140 GB). Refine now frees overlays off the round's steps first.
+- Loading then dominated the spans (`gptq.read` 49 s). Disk: one reader 1.7 GB/s direct, 4 readers 4.4 GiB/s direct,
+  but buffered 0.97 / 1.65 GiB/s. Parallel buffered reads (rayon, then 4 threads): no change (51 -> 49-50 s). O_DIRECT
+  pieces on 4 readers (fd confirmed O_DIRECT): no change either, so the disk is not the limit.
+- nsys (cuda + osrt + CPU sampling), R4 build, 120 s: kernels busy 40 s (first 40 s ~10%, the non-GPTQ tensors), copies
+  21 s; H2D 128 GB (values ~65, other tensors ~46, Hessians ~17), D2H 43 GB (the output). The GPTQ thread's samples are
+  mostly pageable memcpy in the driver: per-super-block `dtoh` in `super_block_fixed` (IQ4_KS, 17.1k samples), the
+  finished tensor's download in `gpu_blocks` (13.0k), `quantize_rows`' upload/download of non-GPTQ tensors (11.5k),
+  factor copies (5k). The loader's: the values' pageable upload (9.5k), zeroing and allocating read buffers.
+Implication: the waits are pageable host<->device copies done by CPU threads (the driver's staging), serialized with the
+GPU's work on the same thread. Next: pinned buffers and copies off the GPTQ thread (read source into pinned memory and
+upload async; keep per-block bytes on the device and download once, into pinned memory, overlapped with the next tensor).
+
+## Run 114 - 2026-12-06 10:30
+
+Question: with the GPU encoders in, what limits a `quantize gguf` R4 build (110-125 s)?
+- Per-tensor wall times (the progress log): the n-gram table (`per_layer_token_embd`, 41 GB BF16 -> Q8_0, no GPTQ)
+  45 s alone, down experts 40.5 s, gate/up 23 s, the rest ~15 s.
+- IQ4_KS super-blocks kept on the GPU and downloaded once per tensor: byte-identical, 125 s (the GPTQ thread was
+  waiting on the loader anyway). Non-GPTQ slices read on a thread two ahead: n-gram table 45 -> 29 s, build 110 s.
+  The output written on its own thread: `write` 9 -> 0 s on the quantizing thread, build 111 s; the reader waits grew
+  by as much (the writes share the drive). All byte-identical with round 1's R4.
+- nsys OS-runtime trace: ~13,300 direct 8 MiB `pread64`s at 18-19 ms each (~430 MB/s a request, 2-4 in flight).
+- The data drive (Samsung 970 EVO Plus 2 TB, /mnt/data) negotiates PCIe 3.0 x2 (`current_link_width` 2, max 4): 4 or 8
+  direct readers, 8 or 16 MiB requests, at any offset: 1.60-1.64 GiB/s; 1.29 GiB/s while a writer runs. (Run 113's
+  4.4 GiB/s was a measuring error: its offsets ran past the file's end, so the readers moved less than counted.) The
+  root drive (FireCuda 520) runs PCIe 3.0 x4 against its 4.0 x4.
+Implication: the build moves ~128 GB in (source 111, Hessians 17) and 43 GB out on one x2 link, ~100 s at its ceiling:
+the build is now I/O-bound, and GPU-side work will not shorten it. Faster: the drive on four lanes (slot or BIOS lane
+sharing), fewer bytes (a refine round's overlays from one read of each group, Hessians and the previous base left in the
+page cache now that the source reads go around it), or the output on another drive.
+
+## Run 115 - 2026-12-06 13:00
+
+Question: where should R4's freed VRAM go? `quant_sweep.py refine` from R4's types (refine_r4.json: experts' ladders
+IQ4_KSS..Q8_0, dense groups up to BF16), budget R4 + 4.4 GiB (47,969,437,817 B), GPTQ from hessians-4x with ggml-org's
+imatrix, both bases (wiki and held-out rust, 40 chunks each, the pairs' KLD averaged over the 80). Run in two parts:
+round 3's base ran the data disk full (base + next base + the round's overlays ~142 GB of 127); refine now evicts the
+largest cached overlays first, and the rest resumed from round 2's types.
+```
+round  base KLD   size (B)          taken (dKLD over the round's base, paired)
+1      0.03498    43,244,973,792    exps_gate_up IQ4_KS -> Q5_K   -0.00694 +/- 0.00091  +3,313,500,160
+2      0.02804    46,558,473,952    hc Q8_0 -> BF16               -0.00148 +/- 0.00069    +317,030,400
+3      0.02656    46,875,504,352    output Q6_K -> Q8_0           -0.00027 +/- 0.00004    +123,166,720
+4      0.02629    46,998,671,072    nothing beats twice its noise
+```
+R5 = R4 with routed gate/up at Q5_K, the hyper-connection projections at BF16, the head at Q8_0 (rules in
+Qwen4-35B-A3B-recipe/R5-rules.txt): KLD -25% against R4 for +3.75 GB. Left over 0.97 GB: down at Q6_K (-0.0021,
++1.43 GB) and gate/up at Q6_K (-0.0017, +2.85 GB) are next in line beyond the budget. The round-1 overlay table is the
+per-group attribution: the routed experts hold nearly all of it (gate/up Q5_K -0.0069 per 3.3 GB, down Q6_K -0.0021 per
+1.4 GB), then hc BF16 (-0.0016 per 0.3 GB); attention, ssm_out, shared experts and token_embd moves sit inside noise.
+Quantize time per round: round 1's builds 441 s (was ~1140 s), a whole round ~6-13 min.
+Next: R5's own KLD vs BF16 (full vocabulary) and on the 3090 with offload: fit, decode speed at 32K/262K/1M.
+
+## Run 116 - 2026-12-06 14:30
+
+Question: R5 (Run 115) against R4: KLD vs BF16 and speed on the 3090 (q8 KV on the host, plain decode).
+Streamed scorer, same session, paired per chunk:
+```
+base                          R4        R5        change   paired dKLD          top-1 R4 -> R5   PPL R4 -> R5
+llama.cpp BF16 (wiki, full)   0.04753   0.03798   -20.1%   -0.00955 +/- 0.00128  91.35 -> 92.30   7.5803 -> 7.5137 (BF16 7.5428)
+Q8_0 experts, wiki            0.04808   0.03713   -22.8%   -0.01095 +/- 0.00144
+Q8_0 experts, rust (held out) 0.02058   0.01545   -24.9%   -0.00513 +/- 0.00066
+```
+Speed (`ctxbench.py`: prompt twice, the second timing 256 greedy tokens from the prefix cache):
+```
+                                    VRAM load/peak   32K prefill   32K decode      262K prefill   262K decode
+R4 resident (defaults)              +21.8 / 22.5 GiB  11.2 s       114.0 tok/s     168.0 s        96.5 tok/s
+R5 --moe-expert-cache 208,          +21.3 / 22.3 GiB  10.9 s       102.2 tok/s     165.3 s        90.1 tok/s
+   --max-prefill-chunk-tokens 1024
+```
+R5 costs 7-10% decode, no prefill, for -20% KLD vs BF16. Planner bug found on the way: R5 with defaults plans a 32,736
+context (208 slots); with `--pa-context-len 1048576` it plans 224 slots and 2,048-token chunks and the first 32K prompt
+runs out of device memory 110 ms in; pinned at 208 slots it widens the chunks to 7,680 and runs out again. The offload
+chunk sizing underestimates a prompt chunk's working set; next to fix.
+
+## Run 117 - 2026-12-06 16:00
+
+The planner bug from Run 116. Two causes in `loading.rs`: (1) `OFFLOAD_RUNTIME_RESERVE_BYTES` (1 GiB for what prompts
+allocate beyond the counted chunk activations) was added only in the branch where the planner sizes the KV cache to
+its context, so an offload with `--pa-context-len` or `--moe-expert-cache` planned without it: more slots (224) or
+wider chunks (7,680) than fit. Now added whenever experts leave the GPU. (2) With a host K/V the planned context still
+defaulted to 32K and the cache was sized to it, refusing longer prompts; the GPU holds only the block cache however
+long the context, so a host K/V now plans the model's window.
+```
+R5, q8 host K/V            planned                         32K decode    262K decode   peak
+defaults                   208 slots, 1K chunks, 1M ctx    103.5 tok/s   90.3 tok/s    +22.3 GiB
+--pa-context-len 1048576   212 slots, 2K chunks            101.3 tok/s   -             +22.6 GiB   (OOM before)
+--moe-expert-cache 208     1K chunks, 955K ctx             103.3 tok/s   -             +22.2 GiB   (OOM before)
+```
+Every case fits one sequence at a time (`fitted_seqs=1`: four sequences' recurrent state does not fit beside R5).

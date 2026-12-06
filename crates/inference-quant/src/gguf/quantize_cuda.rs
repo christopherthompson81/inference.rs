@@ -362,8 +362,8 @@ pub fn row_scales(
 }
 
 /// One super-block of each row (`x`: rows of 256 f32 on `dev`, each `rows_per_importance` rows weighed by the next 256
-/// of `importance`) as `ty` against the fixed `row_d`: each row's
-/// super-block bytes after a header-wide gap (rows of the type's header plus super-block bytes), and each value's level (the value decodes to `row_d * level`); `sums` (f32, 2 a row) carries
+/// of `importance`) as `ty` against the fixed `row_d`: each row's super-block bytes, left on the device, and each value's
+/// level (the value decodes to `row_d * level`); `sums` (f32, 2 a row) carries
 /// each row's fit on for the refit of its scale.
 pub fn super_block_fixed(
     dev: &CudaDevice,
@@ -373,7 +373,7 @@ pub fn super_block_fixed(
     rows_per_importance: usize,
     row_d: &Tensor,
     sums: &mut CudaSlice<f32>,
-) -> Result<(Vec<u8>, Tensor)> {
+) -> Result<(Tensor, Tensor)> {
     let Some((_, launch, header, super_bytes)) = fixed_kernels(ty) else {
         inference_tensor::bail!("{ty:?} has no GPU super-block encoder");
     };
@@ -432,7 +432,14 @@ pub fn super_block_fixed(
             );
         }
     }
-    let bytes = dev.clone_dtoh(&out)?;
+    let bytes = Tensor::from((
+        inference_tensor::Storage::Cuda(inference_tensor::CudaStorage::wrap_cuda_slice(
+            out,
+            dev.clone(),
+        )),
+        inference_tensor::Shape::from((rows, header + super_bytes)),
+    ))
+    .narrow(1, header, super_bytes)?;
     let levels = Tensor::from((
         inference_tensor::Storage::Cuda(inference_tensor::CudaStorage::wrap_cuda_slice(
             levels,
@@ -445,7 +452,21 @@ pub fn super_block_fixed(
 
 /// Whether [`encode_blocks`] writes `ty` (with an importance where it takes one) on the GPU.
 pub fn blocks_supported(ty: GgufType) -> bool {
-    matches!(ty, GgufType::Q6K | GgufType::Q8_0)
+    matches!(ty, GgufType::Q6K | GgufType::Q8_0) || row_block_type(ty).is_some()
+}
+
+// a type whose row quantizer encodes each block alone (no row header), with the Candle type that decodes it
+fn row_block_type(ty: GgufType) -> Option<inference_tensor::quantized::GgmlDType> {
+    use inference_tensor::quantized::GgmlDType;
+    Some(match ty {
+        GgufType::Q4_0 => GgmlDType::Q4_0,
+        GgufType::Q5_0 => GgmlDType::Q5_0,
+        GgufType::Q4_1 => GgmlDType::Q4_1,
+        GgufType::Q5_1 => GgmlDType::Q5_1,
+        GgufType::Q4K => GgmlDType::Q4K,
+        GgufType::Q5K => GgmlDType::Q5K,
+        _ => return None,
+    })
 }
 
 /// `x` (rows of `cols` f32 on `dev`) as `ty`'s blocks, the bytes the CPU's `quantize_blocks` writes, each
@@ -473,6 +494,9 @@ pub fn encode_blocks_on(
     ensure_loaded().map_err(inference_tensor::Error::msg)?;
     let x = x.to_dtype(DType::F32)?.contiguous()?;
     let (rows, cols) = x.dims2()?;
+    if let Some(ggml) = row_block_type(ty) {
+        return encode_row_blocks(dev, ty, ggml, &x, importance, rows_per_importance);
+    }
     let (block, block_bytes) = match ty {
         GgufType::Q6K => (QK_K, BLOCK_Q6K),
         GgufType::Q8_0 => (Q8_0_BLOCK, BLOCK_Q8_0),
@@ -559,6 +583,70 @@ pub fn encode_blocks_on(
     Ok((bytes, decoded))
 }
 
+// `encode_blocks_on` for a row-quantized type: its row kernels over the rows as they are, the bytes decoded by Candle's
+// dequantizer, which reads the zeroed padding a quantized storage carries past them
+fn encode_row_blocks(
+    dev: &CudaDevice,
+    ty: GgufType,
+    ggml: inference_tensor::quantized::GgmlDType,
+    x: &Tensor,
+    importance: Option<&[f32]>,
+    rows_per_importance: usize,
+) -> Result<(Tensor, Tensor)> {
+    use inference_tensor::quantized::cuda::{MATRIX_ROW_PADDING, QCudaStorage};
+    use inference_tensor::quantized::{QStorage, QTensor};
+    let (rows, cols) = x.dims2()?;
+    let Some((launch, row_bytes, block)) = kernels(ty, cols) else {
+        inference_tensor::bail!("{ty:?} has no GPU quantizer");
+    };
+    if !cols.is_multiple_of(block)
+        || importance.is_some_and(|w| {
+            rows_per_importance == 0 || w.len() != rows.div_ceil(rows_per_importance) * cols
+        })
+    {
+        inference_tensor::bail!(
+            "{ty:?}: rows of {cols} with an importance of {:?}",
+            importance.map(<[f32]>::len)
+        );
+    }
+    let len = rows * row_bytes;
+    let padded = (rows * cols + MATRIX_ROW_PADDING).div_ceil(block) * ggml.type_size();
+    let out = dev.alloc_zeros::<u8>(padded.max(len))?;
+    let source = tensor_ptr(x)?;
+    launch_rows(
+        dev,
+        &RowJob {
+            ty,
+            launch,
+            source,
+            dtype: GGML_F32,
+            rows,
+            cols,
+            imatrix: importance,
+            rows_per_imatrix: rows_per_importance,
+        },
+        &out,
+    )?;
+    let device = inference_tensor::Device::Cuda(dev.clone());
+    let storage = QStorage::Cuda(QCudaStorage::from_device_blocks(
+        dev,
+        &out,
+        rows * cols,
+        ggml,
+    )?);
+    let decoded = QTensor::new(storage, (rows, cols))?.dequantize(&device)?;
+    let bytes = Tensor::from((
+        inference_tensor::Storage::Cuda(inference_tensor::CudaStorage::wrap_cuda_slice(
+            out,
+            dev.clone(),
+        )),
+        inference_tensor::Shape::from(padded.max(len)),
+    ))
+    .narrow(0, 0, len)?
+    .reshape((rows, row_bytes))?;
+    Ok((bytes, decoded))
+}
+
 /// Whether [`quantize_rows`] writes `ty` on the GPU.
 pub fn can_quantize(ty: GgufType) -> bool {
     kernels(ty, QK_K).is_some() || blocks_supported(ty)
@@ -584,7 +672,7 @@ pub fn quantize_rows(
         ),
     };
     let values = source.len() / width;
-    if blocks_supported(ty) {
+    if matches!(ty, GgufType::Q6K | GgufType::Q8_0) {
         let dtype = match dtype {
             GGML_F32 => DType::F32,
             GGML_F16 => DType::F16,
@@ -615,22 +703,53 @@ pub fn quantize_rows(
         );
     }
     let src = dev.clone_htod(source)?;
+    let (srcp, _src) = slice_ptr(&src, 0);
+    // SAFETY: the row kernel writes each row's every byte
+    let out = unsafe { dev.alloc::<u8>(rows * row_bytes)? };
+    launch_rows(
+        dev,
+        &RowJob {
+            ty,
+            launch,
+            source: srcp,
+            dtype,
+            rows,
+            cols,
+            imatrix,
+            rows_per_imatrix,
+        },
+        &out,
+    )?;
+    dev.clone_dtoh(&out)
+}
+
+// one launch of a row quantizer over `rows` of `cols` values already on the device
+struct RowJob<'a> {
+    ty: GgufType,
+    launch: Launch,
+    source: u64,
+    dtype: u32,
+    rows: usize,
+    cols: usize,
+    imatrix: Option<&'a [f32]>,
+    rows_per_imatrix: usize,
+}
+
+fn launch_rows(dev: &CudaDevice, job: &RowJob<'_>, out: &CudaSlice<u8>) -> Result<()> {
+    let values = job.rows * job.cols;
     // SAFETY: the conversion kernel writes every value before the others read them
     let x = unsafe { dev.alloc::<f32>(values)? };
-    let w = imatrix.map(|w| dev.clone_htod(w)).transpose()?;
+    let w = job.imatrix.map(|w| dev.clone_htod(w)).transpose()?;
     // SAFETY: each scratch buffer is written by one kernel before a later one reads it
     let weights = unsafe { dev.alloc::<f32>(values)? };
     // SAFETY: as above
     let terms = unsafe { dev.alloc::<f32>(values)? };
     // SAFETY: as above
-    let row_d = unsafe { dev.alloc::<f32>(rows)? };
+    let row_d = unsafe { dev.alloc::<f32>(job.rows)? };
     // SAFETY: as above
     let scales = unsafe { dev.alloc::<f32>(values / BLOCK)? };
     // SAFETY: as above
     let shifted = unsafe { dev.alloc::<u8>(values / BLOCK)? };
-    // SAFETY: the row kernel writes each row's every byte
-    let out = unsafe { dev.alloc::<u8>(rows * row_bytes)? };
-    let (srcp, _src) = slice_ptr(&src, 0);
     let (xp, _x) = slice_ptr(&x, 0);
     let w_ptr = w.as_ref().map(|w| slice_ptr(w, 0));
     let (wp, _w) = slice_ptr(&weights, 0);
@@ -638,19 +757,19 @@ pub fn quantize_rows(
     let (dp, _d) = slice_ptr(&row_d, 0);
     let (sp, _s) = slice_ptr(&scales, 0);
     let (fp, _f) = slice_ptr(&shifted, 0);
-    let (op, _o) = slice_ptr(&out, 0);
-    // SAFETY: the pointers are the live device buffers above, sized as the kernels index them, on this stream
+    let (op, _o) = slice_ptr(out, 0);
+    // SAFETY: the pointers are live device buffers sized as the kernels index them, on this stream
     let status = unsafe {
-        launch(
-            srcp as *const u8,
-            dtype as i32,
+        (job.launch)(
+            job.source as *const u8,
+            job.dtype as i32,
             xp as *mut f32,
             w_ptr
                 .as_ref()
                 .map_or(std::ptr::null(), |(p, _)| *p as *const f32),
-            rows_per_imatrix as i64,
-            rows as i64,
-            cols as i32,
+            job.rows_per_imatrix as i64,
+            job.rows as i64,
+            job.cols as i32,
             wp as *mut f32,
             tp as *mut f32,
             sp as *mut f32,
@@ -662,11 +781,11 @@ pub fn quantize_rows(
     };
     if status != 0 {
         inference_tensor::bail!(
-            "the {ty:?} quantize kernels failed to launch (CUDA error {status})"
+            "the {:?} quantize kernels failed to launch (CUDA error {status})",
+            job.ty
         );
     }
-    drop((_src, _x, w_ptr, _w, _t, _d, _s, _f, _o));
-    dev.clone_dtoh(&out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -801,7 +920,7 @@ mod tests {
         Ok(())
     }
 
-    // Q6_K and Q8_0 blocks as the CPU's `quantize_blocks` writes them, and the values as its `dequantize` reads them
+    // the block encoders' blocks as the CPU's `quantize_blocks` writes them, and the values as its `dequantize` reads them
     fn blocks_match_the_cpu() -> Result<()> {
         use inference_tensor::quantized::{GgmlDType, QStorage, QTensor, quantize_blocks};
         let device = Device::new_cuda(0)?;
@@ -811,7 +930,14 @@ mod tests {
         for (ty, dtype) in [
             (GgufType::Q6K, GgmlDType::Q6K),
             (GgufType::Q8_0, GgmlDType::Q8_0),
+            (GgufType::Q4_0, GgmlDType::Q4_0),
+            (GgufType::Q5_0, GgmlDType::Q5_0),
+            (GgufType::Q4_1, GgmlDType::Q4_1),
+            (GgufType::Q5_1, GgmlDType::Q5_1),
+            (GgufType::Q4K, GgmlDType::Q4K),
+            (GgufType::Q5K, GgmlDType::Q5K),
         ] {
+            assert!(blocks_supported(ty), "{ty:?}");
             for (rows, cols, seed) in [(64, 4096, 1), (3, 256, 2), (17, 2048, 3)] {
                 let (values, imatrix) = layer(rows, cols, seed);
                 let cpu =
@@ -831,11 +957,8 @@ mod tests {
                     .flatten_all()?
                     .to_vec1::<f32>()?;
                 let got = decoded.flatten_all()?.to_vec1::<f32>()?;
-                let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
-                assert!(
-                    bits(&expected) == bits(&got),
-                    "{ty:?} {rows}x{cols}: decoded values"
-                );
+                // Q4_0's `(q - 8) * d` decodes a zero to -0.0 on one side, which the error carried on does not see
+                assert!(expected == got, "{ty:?} {rows}x{cols}: decoded values");
                 // without an importance, from bf16 rows, as a tensor without a Hessian is written
                 let halves: Vec<half::bf16> =
                     values.iter().map(|&v| half::bf16::from_f32(v)).collect();

@@ -32,6 +32,7 @@ import json
 import os
 import re
 import struct
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +44,8 @@ EXAMPLE = os.path.join(ROOT, "target", "debug", "examples", "perplexity")
 GGUF_FIXED = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 GGUF_STRING, GGUF_ARRAY = 8, 9
 GGUF_ALIGNMENT = 32
+# room refine keeps free beyond the next base's size while it builds (a round's steps change its size a little)
+REFINE_DISK_MARGIN = 8 << 30
 # the example's summary lines
 SCORE = {
     "kld": re.compile(r"^KLD mean\s+(-?[0-9.]+)", re.M),
@@ -272,8 +275,26 @@ def refine(args):
     # a group's overlay depends on its own type alone (each tensor quantizes alone), so it serves every round
     overlays = {}
     for round_ in range(args.rounds):
+        moves = []
+        for g, t in types.items():
+            ladder = groups[g]["ladder"]
+            i = ladder.index(t)
+            for j in (i - 1, i + 1):
+                if 0 <= j < len(ladder):
+                    moves.append({"name": f"{g}={ladder[j]}", "assign": {g: ladder[j]}})
+        # overlays off this round's steps are not read again: freed before the next base takes its room
+        wanted = {os.path.join(args.work, f"{m['name']}.gguf") for m in moves}
+        for out in [out for out in overlays if out not in wanted]:
+            os.remove(out)
+            del overlays[out]
         built = os.path.join(args.work, "recipe-next.gguf")
         reuse = [base] if os.path.exists(base) else []
+        # the next base needs about the current one's room beside it: the largest overlays go (built again if read)
+        need = (os.path.getsize(base) if reuse else 0) + REFINE_DISK_MARGIN
+        while shutil.disk_usage(args.work).free < need and overlays:
+            out = max(overlays, key=os.path.getsize)
+            os.remove(out)
+            del overlays[out]
         quantize(args.source, rules(types), built, args.imatrix, reuse, hessians=args.hessians)
         os.replace(built, base)
         size, held = os.path.getsize(base), tensor_bytes(base)
@@ -287,13 +308,6 @@ def refine(args):
             ov = overlays[out]
             return out, sum(ov.values()) - sum(held[n] for n in ov)
 
-        moves = []
-        for g, t in types.items():
-            ladder = groups[g]["ladder"]
-            i = ladder.index(t)
-            for j in (i - 1, i + 1):
-                if 0 <= j < len(ladder):
-                    moves.append({"name": f"{g}={ladder[j]}", "assign": {g: ladder[j]}})
         for m in moves:
             m["path"], m["delta_bytes"] = overlay(m["name"], {**types, **m["assign"]}, m["assign"])
         runs = score_candidates(base, [m["path"] for m in moves], args.kld_base, args.work)
