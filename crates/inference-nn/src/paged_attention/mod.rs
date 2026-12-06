@@ -591,6 +591,9 @@ fn fit_post_load_cache_budget(
     }
 }
 
+/// How a cache that finds no device memory left begins its error; load-retry logic matches on it.
+pub const KV_CACHE_NOT_ENOUGH_MEMORY: &str = "not enough memory is left";
+
 /// Memory values are in MBs or a percentage in \[0, 1\]. Specify block size or the default is 32.
 ///
 /// `model_weight_size_in_bytes`: total model weight footprint. When provided, the per-device
@@ -654,6 +657,12 @@ pub fn calculate_cache_config(
     }
     let model_dtype = dtype;
     let mem_gpu_requested = mem_gpu;
+    if kv_on_host && !device.is_cuda() && !silent {
+        tracing::warn!(
+            "--pa-kv-on-host keeps the attention K/V in host memory on CUDA only; on {:?} it stays on the device",
+            device.location()
+        );
+    }
     let kv_on_host = kv_on_host && device.is_cuda();
     // layers in host memory: the model's own with its K/V there, and any its config keeps there
     let on_host = |idx: usize| {
@@ -874,8 +883,16 @@ pub fn calculate_cache_config(
     let num_gpu_blocks = mb_to_blocks!(mem_gpu * SIZE_IN_MB, token_bytes, block_size)
         .min(host_blocks.unwrap_or(usize::MAX));
     if num_gpu_blocks == 0 {
+        let offload = if device.is_cuda() {
+            "let MoE experts or the attention K/V live in host memory (`--moe-expert-cache`, `--pa-kv-on-host`)"
+        } else {
+            "use a CUDA device, where MoE experts and the attention K/V can live in host memory (on this device every \
+             weight and the K/V stay on it)"
+        };
         anyhow::bail!(
-            "Num GPU blocks is 0. This means there is not enough memory. Either reduce the memory amount/utilization/context size or disable PagedAttention."
+            "{KV_CACHE_NOT_ENOUGH_MEMORY} for the KV cache on {:?} after the weights ({mem_gpu} MB available for it). \
+             Load a smaller quantization, shorten the context (`--pa-context-len`), or {offload}.",
+            device.location()
         );
     }
 
