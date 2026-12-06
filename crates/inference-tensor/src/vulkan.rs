@@ -307,6 +307,21 @@ impl BlockWeight {
         }
     }
 
+    /// `x W^T` for a dense Q8_0 weight and up to 8 f32 rows of `x`, the activations kept f32 rather than quantized to
+    /// 8 bits; `None` for another type or more rows.
+    pub fn mat_vec_exact(&self, x: &Tensor) -> Result<Option<Tensor>> {
+        if self.kind != BlockKind::Q8_0 || self.dims.0 != 1 {
+            return Ok(None);
+        }
+        #[cfg(feature = "vulkan")]
+        return crate::vulkan_backend::mat_vec_exact(&self.buffer, (self.dims.1, self.dims.2), x);
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = x;
+            Ok(None)
+        }
+    }
+
     /// `y[slot] = W[ids[slot]] x[slot / x_div]`: `x` f32 rows of `cols`, `ids` u32 `(tokens, k)`; `(slots, rows)`.
     pub fn expert_mat_vec(&self, x: &Tensor, ids: &Tensor, x_div: usize) -> Result<Tensor> {
         self.routed_mat_vec(x, ids, x_div, false)

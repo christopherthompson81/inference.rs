@@ -1,0 +1,81 @@
+#version 450
+// y[m] = W x[m] for up to MAX_M f32 activation rows against Q8_0 W (`rows x cols`), the activations unquantized, for a
+// projection whose 8-bit activations cost accuracy (the hyper-connections' reads): a workgroup a weight row, blocks of
+// an f16 d then 32 int8 (17 u16s), each taken by 8 threads 4 values apiece so a subgroup reads whole blocks and the
+// activations contiguously; the sums in f32.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer W { uint16_t w[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint cols;
+    uint x_rows;
+    uint w_off;
+    // in vec4s
+    uint x_off;
+    uint y_off;
+} pc;
+
+const uint THREADS = 256;
+const uint MAX_M = 8;
+const uint QK = 32;
+const uint BLOCK_U16 = 17;
+const uint LANES_PER_BLOCK = 8;
+const uint MAX_SUBGROUPS = THREADS / 8;
+
+shared float partial[MAX_M][MAX_SUBGROUPS];
+
+float lo(uint pair) {
+    return float(int(pair << 24) >> 24);
+}
+
+float hi(uint pair) {
+    return float(int(pair << 16) >> 24);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint t = gl_LocalInvocationID.x;
+    uint blocks = pc.cols / QK;
+    uint sub = t % LANES_PER_BLOCK;
+    float acc[MAX_M];
+    for (uint m = 0; m < MAX_M; m++) {
+        acc[m] = 0.0;
+    }
+    for (uint b = t / LANES_PER_BLOCK; b < blocks; b += THREADS / LANES_PER_BLOCK) {
+        uint at = pc.w_off + (row * blocks + b) * BLOCK_U16;
+        float d = unpackHalf2x16(uint(w[at])).x;
+        uint p0 = uint(w[at + 1 + 2 * sub]);
+        uint p1 = uint(w[at + 2 + 2 * sub]);
+        vec4 q = vec4(lo(p0), hi(p0), lo(p1), hi(p1)) * d;
+        // this lane's 4 values: vec4 index of value b * 32 + sub * 4
+        uint xv = b * (QK / 4) + sub;
+        for (uint m = 0; m < pc.x_rows; m++) {
+            acc[m] += dot(q, x[pc.x_off + m * (pc.cols / 4) + xv]);
+        }
+    }
+    for (uint m = 0; m < pc.x_rows; m++) {
+        float sum = subgroupAdd(acc[m]);
+        if (subgroupElect()) {
+            partial[m][gl_SubgroupID] = sum;
+        }
+    }
+    barrier();
+    if (t < pc.x_rows) {
+        float total = 0.0;
+        for (uint g = 0; g < gl_NumSubgroups; g++) {
+            total += partial[t][g];
+        }
+        y[pc.y_off + t * pc.rows + row] = total;
+    }
+}

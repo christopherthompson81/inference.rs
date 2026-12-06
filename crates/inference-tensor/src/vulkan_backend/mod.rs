@@ -1532,6 +1532,48 @@ fn cache_cells(cache: &Tensor) -> Result<(usize, usize, usize, usize)> {
     }
 }
 
+pub(crate) fn mat_vec_exact(
+    weights: &Arc<Buffer>,
+    (rows, cols): (usize, usize),
+    x: &Tensor,
+) -> Result<Option<Tensor>> {
+    let mut dims = x.dims().to_vec();
+    let Some(last) = dims.last_mut().filter(|c| **c == cols) else {
+        return Ok(None);
+    };
+    *last = rows;
+    let x_rows = x.elem_count() / cols;
+    if x_rows == 0 || x_rows > inference_vulkan::MatVecExact::MAX_ROWS {
+        return Ok(None);
+    }
+    let xb = bound(&x.to_dtype(DType::F32)?.contiguous()?, DType::F32)?;
+    // the kernel reads the activations as vec4s
+    if !xb.1.is_multiple_of(4) {
+        return Ok(None);
+    }
+    let device = x.device().as_vulkan_device()?.clone();
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(x_rows * rows * 4)?),
+        device: device.clone(),
+        count: x_rows * rows,
+        dtype: DType::F32,
+    };
+    device
+        .context
+        .record(|r| {
+            r.mat_vec_exact(&inference_vulkan::MatVecExact {
+                rows,
+                cols,
+                x_rows,
+                weights: (weights, 0),
+                x: (&xb.0, xb.1 / 4),
+                y: &out.buffer,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, dims)))
+}
+
 pub(crate) fn hyper(
     op: crate::vulkan::HyperOp,
     a: &Tensor,
@@ -3394,6 +3436,29 @@ mod tests {
                     }
                     assert_int8_close(&got, &Tensor::cat(&want, 0)?)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    // the exact Q8_0 matvec against the dequantized weight in f32: a few rows and many, one activation row and eight
+    #[test]
+    fn vulkan_exact_q8_0_matvec_keeps_f32_activations() -> Result<()> {
+        use crate::quantized::{GgmlDType, QTensor};
+        use crate::vulkan::{BlockKind, BlockWeight};
+        let Some(vk) = device() else { return Ok(()) };
+        let cols = 8192;
+        for rows in [4usize, 256] {
+            let w = Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?;
+            let q = QTensor::quantize(&w, GgmlDType::Q8_0)?;
+            let weight = BlockWeight::new(&vk, BlockKind::Q8_0, (1, rows, cols), &q.data()?)?;
+            let dense = q.dequantize(&Device::Cpu)?;
+            for x_rows in [1usize, 8] {
+                let x = Tensor::randn(0f32, 1., (x_rows, cols), &Device::Cpu)?;
+                let got = weight
+                    .mat_vec_exact(&x.to_device(&vk)?)?
+                    .expect("Q8_0 takes the exact matvec");
+                assert_close(&got, &x.matmul(&dense.t()?)?, DOT_TOLERANCE)?;
             }
         }
         Ok(())

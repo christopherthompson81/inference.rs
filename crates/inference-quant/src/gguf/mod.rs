@@ -464,6 +464,19 @@ pub fn unquantized_activation_forward(
     w: &dyn crate::QuantMethod,
     a: &Tensor,
 ) -> Result<Option<Tensor>> {
+    // Vulkan: a decode's few rows through the exact Q8_0 matvec, a prompt's through the dequantized weight in f32
+    if a.device().is_vulkan()
+        && let Some(q) = w.get_qtensor()
+        && q.dtype() == inference_tensor::quantized::GgmlDType::Q8_0
+        && let Some(weight) = q.vulkan_block_weight()?
+    {
+        if let Some(out) = weight.mat_vec_exact(a)? {
+            return out.to_dtype(a.dtype()).map(Some);
+        }
+        let dense = q.dequantize(a.device())?;
+        let out = a.to_dtype(DType::F32)?.broadcast_matmul(&dense.t()?)?;
+        return out.to_dtype(a.dtype()).map(Some);
+    }
     #[cfg(feature = "cuda")]
     {
         let Some(weight) = w.kernel_weight() else {
@@ -488,7 +501,6 @@ pub fn unquantized_activation_forward(
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (w, a);
         Ok(None)
     }
 }
