@@ -927,6 +927,8 @@ pub enum HyperOp {
     InjectWeights { scale: f32 },
     /// `a` + `b`[row, h] * `c`[row, s] for `a` `(rows, streams * hidden)`, `b` `(rows, hidden)`, `c` `(rows, streams)`
     InjectAdd { streams: usize, hidden: usize },
+    /// `a` + sigmoid(`c`[row]) * `b` for `a` and `b` `(rows, hidden)`, `c` `(rows)`: a MoE's gated shared expert
+    GatedAdd { hidden: usize },
 }
 
 /// A hyper-connection op over f32 Vulkan tensors (`a`, and `b`, `c` where the op reads them; any tensor otherwise).
