@@ -376,6 +376,7 @@ fn load_gptq(
     device: &Device,
 ) -> Result<Option<GptqInput>> {
     let experts = if t.dims.len() == 3 { t.dims[0] } else { 1 };
+    let span = profile::span("gptq.hessians", None);
     let shared = hessians.hessian(t.name, None)?;
     let per_expert = if t.dims.len() == 3 {
         // each expert's file read and unpacked side by side (a stack's are GBs)
@@ -386,6 +387,7 @@ fn load_gptq(
     } else {
         Vec::new()
     };
+    drop(span);
     if shared.is_none() && per_expert.iter().all(Option::is_none) {
         return Ok(None);
     }
@@ -402,8 +404,10 @@ fn load_gptq(
             values,
         }));
     }
+    let span = profile::span("gptq.read", None);
     let mut bytes = vec![0u8; t.source_bytes];
     source.read(t.name, 0, &mut bytes)?;
+    drop(span);
     let dtype = match t.source_type {
         0 => inference_tensor::DType::F32,
         1 => inference_tensor::DType::F16,
@@ -532,6 +536,7 @@ fn gptq_tensor(
             cols,
             &values.narrow(0, e0 * expert_rows, (e1 - e0) * expert_rows)?,
             &prepared[e0..e1],
+            plan.quantizer,
             device,
         )
         .map_err(|err| inference_tensor::Error::Msg(format!("{}: {err}", t.name)))?

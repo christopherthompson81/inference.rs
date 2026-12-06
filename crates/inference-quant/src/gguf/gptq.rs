@@ -202,19 +202,25 @@ fn carry(
 }
 
 /// A stack's experts (`values`: `prepared.len()` equal runs of rows of `cols`, each with its own prepared Hessian) as
-/// a row-scaled `ty`, all in one pass on the GPU; None where that pass does not cover `ty` or `device`.
+/// `ty`, all in one pass on the GPU; None where that pass does not cover `ty`, `quantizer` or `device`.
 pub fn quantize_experts(
     ty: GgufType,
     cols: usize,
     values: &Tensor,
     prepared: &[&Prepared],
+    quantizer: Quantizer,
     device: &Device,
 ) -> Result<Option<Vec<u8>>> {
     let Device::Cuda(dev) = device else {
         return Ok(None);
     };
     ensure_factored(prepared)?;
-    if super::iq_quantize::row_scaled(ty).is_none() || !super::quantize_cuda::fixed_supported(ty) {
+    let row_scaled =
+        super::iq_quantize::row_scaled(ty).is_some() && super::quantize_cuda::fixed_supported(ty);
+    let blocks = super::quantize_cuda::blocks_supported(ty)
+        && (quantizer == Quantizer::IkLlama || ty == GgufType::Q8_0)
+        && prepared.iter().all(|p| p.p.is_none());
+    if !row_scaled && !blocks {
         return Ok(None);
     }
     if prepared
@@ -232,7 +238,56 @@ pub fn quantize_experts(
         &dead,
         cols,
     )?;
-    gpu_row_scaled(ty, cols, rest, prepared, dev).map(Some)
+    if row_scaled {
+        return gpu_row_scaled(ty, cols, rest, prepared, dev).map(Some);
+    }
+    gpu_blocks(ty, cols, rest, prepared, dev).map(Some)
+}
+
+// the block loop on the GPU over `rest`, `prepared.len()` equal groups of its rows each with its own Hessian: each
+// block encoded for every group at once, its error carried on through each group's `U`
+fn gpu_blocks(
+    ty: GgufType,
+    cols: usize,
+    rest: Tensor,
+    prepared: &[&Prepared],
+    dev: &inference_tensor::CudaDevice,
+) -> Result<Vec<u8>> {
+    let rows = rest.dim(0)?;
+    let per = rows / prepared.len();
+    let block = ty.block_size();
+    let blocks = cols / block;
+    let u = match prepared[0].u.as_ref() {
+        Some(_) => Some(Tensor::stack(
+            &prepared
+                .iter()
+                .filter_map(|p| p.u.as_ref())
+                .collect::<Vec<_>>(),
+            0,
+        )?),
+        None => None,
+    };
+    let mut columns = Columns::new(&rest, u.is_some())?;
+    let mut encoded = Vec::with_capacity(blocks);
+    for b in 0..blocks {
+        let current = columns.block(b, block)?;
+        let importance: Vec<f32> = prepared
+            .iter()
+            .flat_map(|p| p.importance[b * block..(b + 1) * block].iter().copied())
+            .collect();
+        let span = profile::span("gptq.encode", Some(current.device()));
+        let (bytes, decoded) =
+            super::quantize_cuda::encode_blocks_on(dev, ty, &current, Some(&importance), per)?;
+        drop(span);
+        encoded.push(bytes);
+        if b + 1 == blocks {
+            break;
+        }
+        let _span = profile::span("gptq.carry_blocks", Some(current.device()));
+        let error = u.as_ref().map(|_| &current - decoded).transpose()?;
+        columns.advance(b, block, error.as_ref(), u.as_ref(), None)?;
+    }
+    Tensor::cat(&encoded, 1)?.flatten_all()?.to_vec1::<u8>()
 }
 
 // `x` (rows of `cols`, in `dead.len()` equal groups) with each group's dead columns zeroed, on its device: a column
@@ -597,6 +652,7 @@ fn quantize_on(
             if b + 1 == blocks {
                 break;
             }
+            let _span = profile::span("gptq.carry_blocks", Some(current.device()));
             let error = u3.as_ref().map(|_| &current - decoded).transpose()?;
             let asym = prepared.p.as_ref().map(|p| (p, &current));
             columns.advance(b, block, error.as_ref(), u3.as_ref(), asym)?;
@@ -651,7 +707,9 @@ mod tests {
     use super::*;
 
     // at most one byte in this many may differ between a batched pass and the experts run alone
-    const BATCHED_TIE_SHARE: usize = 1000;
+    // rows a rounding tie may move between a batched and a lone pass, at most one in this many
+    const BATCHED_TIE_ROWS: usize = 10;
+    const BATCHED_ERROR_TOLERANCE: f64 = 1e-4;
 
     // the GPU loop writes the CPU loop's bytes for each row-scaled type (random rows with outliers, a dead column,
     // a random positive definite Hessian, two super-blocks so the feedback runs)
@@ -734,8 +792,8 @@ mod tests {
     }
 
     // a stack's experts in one batched pass write what each written alone does (three experts, each its own random
-    // Hessian, one with a dead column, so the batched carry runs), but for the odd value at a rounding tie: cuBLAS
-    // picks its kernels by batch size, while an expert reading another's rows or factor would change most bytes
+    // Hessian, one with a dead column, so the batched carry runs), but for the odd row at a rounding tie: cuBLAS
+    // picks its kernels by batch size, while an expert reading another's rows or factor would change most rows
     fn experts_batched_match_alone() -> Result<()> {
         let device = Device::new_cuda(0)?;
         let (experts, rows, cols, samples) = (3, 16, 512, 96);
@@ -763,8 +821,17 @@ mod tests {
         let unused_encode =
             |_: GgufType, _: usize, _: &[f32], _: Option<&[f32]>, _: Quantizer| Ok(Vec::new());
         let unused_decode = |_: GgufType, _: usize, _: &[u8]| Ok(Vec::new());
-        for ty in [GgufType::Iq4Ks, GgufType::Iq4Kss, GgufType::Iq3Ks] {
-            let batched = quantize_experts(ty, cols, &values, &refs, &device)?.expect("a GPU pass");
+        for ty in [
+            GgufType::Iq4Ks,
+            GgufType::Iq4Kss,
+            GgufType::Iq3Ks,
+            GgufType::Q4K,
+            GgufType::Q5K,
+            GgufType::Q6K,
+            GgufType::Q8_0,
+        ] {
+            let batched = quantize_experts(ty, cols, &values, &refs, Quantizer::IkLlama, &device)?
+                .expect("a GPU pass");
             let mut alone = Vec::new();
             for (e, p) in prepared.iter().enumerate() {
                 alone.extend(quantize(
@@ -778,13 +845,44 @@ mod tests {
                     unused_decode,
                 )?);
             }
-            let differing = batched.iter().zip(&alone).filter(|(a, b)| a != b).count();
             assert_eq!(batched.len(), alone.len(), "{ty:?}");
+            let row_bytes = batched.len() / (experts * rows);
+            let differing = batched
+                .chunks(row_bytes)
+                .zip(alone.chunks(row_bytes))
+                .filter(|(a, b)| a != b)
+                .count();
             assert!(
-                differing * BATCHED_TIE_SHARE <= batched.len(),
-                "{ty:?}: {differing} of {} bytes differ",
-                batched.len()
+                differing * BATCHED_TIE_ROWS <= experts * rows,
+                "{ty:?}: {differing} of {} rows differ",
+                experts * rows
             );
+            // a block type's tie moves bytes, not how well the rows reconstruct
+            if let Some(dtype) = ty.candle() {
+                let original = values.flatten_all()?.to_vec1::<f32>()?;
+                let error = |bytes: &[u8]| -> Result<f64> {
+                    use inference_tensor::quantized::{QStorage, QTensor};
+                    let storage = QStorage::from_data(
+                        std::borrow::Cow::Borrowed(bytes),
+                        &Device::Cpu,
+                        dtype,
+                    )?;
+                    let decoded = QTensor::new(storage, (experts * rows, cols))?
+                        .dequantize(&Device::Cpu)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    Ok(decoded
+                        .iter()
+                        .zip(&original)
+                        .map(|(q, v)| f64::from(q - v).powi(2))
+                        .sum())
+                };
+                let (batched, alone) = (error(&batched)?, error(&alone)?);
+                assert!(
+                    (batched - alone).abs() <= BATCHED_ERROR_TOLERANCE * alone,
+                    "{ty:?}: squared error {batched} batched, {alone} alone"
+                );
+            }
         }
         Ok(())
     }
