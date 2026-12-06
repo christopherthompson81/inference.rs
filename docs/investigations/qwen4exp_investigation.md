@@ -3449,3 +3449,25 @@ per-group attribution: the routed experts hold nearly all of it (gate/up Q5_K -0
 1.4 GB), then hc BF16 (-0.0016 per 0.3 GB); attention, ssm_out, shared experts and token_embd moves sit inside noise.
 Quantize time per round: round 1's builds 441 s (was ~1140 s), a whole round ~6-13 min.
 Next: R5's own KLD vs BF16 (full vocabulary) and on the 3090 with offload: fit, decode speed at 32K/262K/1M.
+
+## Run 116 - 2026-12-06 14:30
+
+Question: R5 (Run 115) against R4: KLD vs BF16 and speed on the 3090 (q8 KV on the host, plain decode).
+Streamed scorer, same session, paired per chunk:
+```
+base                          R4        R5        change   paired dKLD          top-1 R4 -> R5   PPL R4 -> R5
+llama.cpp BF16 (wiki, full)   0.04753   0.03798   -20.1%   -0.00955 +/- 0.00128  91.35 -> 92.30   7.5803 -> 7.5137 (BF16 7.5428)
+Q8_0 experts, wiki            0.04808   0.03713   -22.8%   -0.01095 +/- 0.00144
+Q8_0 experts, rust (held out) 0.02058   0.01545   -24.9%   -0.00513 +/- 0.00066
+```
+Speed (`ctxbench.py`: prompt twice, the second timing 256 greedy tokens from the prefix cache):
+```
+                                    VRAM load/peak   32K prefill   32K decode      262K prefill   262K decode
+R4 resident (defaults)              +21.8 / 22.5 GiB  11.2 s       114.0 tok/s     168.0 s        96.5 tok/s
+R5 --moe-expert-cache 208,          +21.3 / 22.3 GiB  10.9 s       102.2 tok/s     165.3 s        90.1 tok/s
+   --max-prefill-chunk-tokens 1024
+```
+R5 costs 7-10% decode, no prefill, for -20% KLD vs BF16. Planner bug found on the way: R5 with defaults plans a 32,736
+context (208 slots); with `--pa-context-len 1048576` it plans 224 slots and 2,048-token chunks and the first 32K prompt
+runs out of device memory 110 ms in; pinned at 208 slots it widens the chunks to 7,680 and runs out again. The offload
+chunk sizing underestimates a prompt chunk's working set; next to fix.
