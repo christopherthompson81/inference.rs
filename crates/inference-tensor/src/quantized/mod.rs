@@ -1470,8 +1470,12 @@ impl QTensor {
         {
             let dims = self.shape.dims3()?;
             let weights = weight.gpu_copy()?;
-            return crate::vulkan_backend::expert_mat_vec(&weights, ty, dims, x, ids, x_div)
-                .map(Some);
+            let routes = crate::vulkan_backend::ExpertRoutes {
+                ids,
+                x_div,
+                skips: false,
+            };
+            return crate::vulkan_backend::expert_mat_vec(&weights, ty, dims, x, routes).map(Some);
         }
         let _ = (x, ids, x_div);
         Ok(None)

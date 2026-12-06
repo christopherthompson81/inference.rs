@@ -976,6 +976,9 @@ impl ScanStep<'_> {
     }
 }
 
+/// A route id an expert matvec whose [`MoeMatVec::skips`] is set gives zeros for, reading no weights.
+pub const MOE_SKIP_ROUTE: u32 = u32::MAX;
+
 impl MoeMatVec<'_> {
     // the tiles moe_sort cuts `slots` routes over `experts` into, at most
     fn max_tiles(slots: usize, experts: usize) -> usize {
@@ -1426,6 +1429,8 @@ pub struct MoeMatVec<'a> {
     pub scratch: &'a Arc<Buffer>,
     /// past MOE_TILED_MIN_SLOTS routes, the routes grouped by expert: [`MoeMatVec::routing_bytes`]
     pub routing: &'a Arc<Buffer>,
+    /// whether `ids` may hold [`MOE_SKIP_ROUTE`]
+    pub skips: bool,
 }
 
 /// How a router turns logits into scores or weights.
@@ -1471,6 +1476,10 @@ impl Recorder<'_> {
         }
         if op.slots == 0 {
             return Ok(());
+        }
+        if op.skips && op.slots > MOE_TILED_MIN_SLOTS {
+            // the tiles leave a skipped route's rows unwritten
+            self.fill(op.y.buffer, (op.slots * op.rows * 4) as u64, 0);
         }
         if op.slots > MOE_TILED_MIN_SLOTS
             && let Some(coop) = self.context.matmul_coop()

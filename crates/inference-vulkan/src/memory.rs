@@ -368,6 +368,15 @@ impl Buffer {
         Self::allocate(context, len, len as u64, !context.unified && fits, false)
     }
 
+    /// A buffer of `len` bytes in host RAM the CPU maps, allocated to size, which the GPU reads over the bus: for what
+    /// lives as long as the model and is read rarely enough to stay out of device memory (offloaded experts).
+    pub fn exact_host(context: &Arc<Context>, len: usize) -> Result<Self> {
+        if len == 0 || len as u64 > MAX_BINDING_BYTES {
+            return Err(Error::Invalid(format!("a buffer of {len} bytes")));
+        }
+        Self::allocate(context, len, len as u64, false, false)
+    }
+
     // a fresh allocation; device memory a discrete GPU has run out of comes from the buffers finished work held (the
     // CPU records a whole forward ahead of the GPU, its dropped temporaries alive until their batch's fence) and the
     // pool's idle ones, freed, and past them from host RAM, which the GPU reads over the bus
@@ -598,6 +607,20 @@ impl Buffer {
             };
             return Ok(());
         }
+        self.write_ordered(offset, bytes)
+    }
+
+    /// Writes `bytes` at `offset` as a copy recorded on the stream, never in place: ordered after the work recorded before
+    /// it and before the work recorded after, so a buffer in-flight work still reads (an expert cache) can take it.
+    pub fn write_ordered(&self, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.context.forget_quantized(self.buffer);
+        if offset + bytes.len() > self.len {
+            return Err(Error::Invalid(format!(
+                "{} bytes at {offset} of a {}-byte buffer",
+                bytes.len(),
+                self.len
+            )));
+        }
         for (i, chunk) in bytes.chunks(STAGING_BYTES).enumerate() {
             let mut staging = Self::host(&self.context, chunk.len())?;
             staging.write(0, chunk)?;
@@ -609,8 +632,49 @@ impl Buffer {
                 self.retain_in(recorder);
                 Ok(())
             })?;
+            // a large write's staging chunks go to the GPU as they are recorded, rather than all held to the next submit
             self.context.flush()?;
         }
+        Ok(())
+    }
+
+    /// Copies `len` bytes of `src` from `src_at` to `at` here, on the stream and ordered as [`Self::write_ordered`]; the
+    /// batch the copy runs in, which [`Context::finished_batch`] reports on.
+    pub fn copy_from(&self, at: usize, src: &Buffer, src_at: usize, len: usize) -> Result<Batch> {
+        if at + len > self.len || src_at + len > src.len {
+            return Err(Error::Invalid(format!(
+                "{len} bytes from {src_at} of {} to {at} of {}",
+                src.len, self.len
+            )));
+        }
+        self.context.record(|recorder| {
+            recorder.copy(
+                src.buffer,
+                src_at as u64,
+                self.buffer,
+                at as u64,
+                len as u64,
+            );
+            src.retain_in(recorder);
+            self.retain_in(recorder);
+            Ok(Batch {
+                stream: recorder.stream,
+                serial: recorder.serial,
+            })
+        })
+    }
+
+    /// The mapping's bytes, read in place without waiting: for a host buffer the batch that last wrote it has finished.
+    pub fn read_mapped(&self, out: &mut [u8]) -> Result<()> {
+        if self.ptr.is_null() || out.len() > self.len {
+            return Err(Error::Invalid(format!(
+                "{} mapped bytes of a {}-byte buffer",
+                out.len(),
+                self.len
+            )));
+        }
+        // SAFETY: the mapping holds `len` bytes, which the caller knows no unfinished batch writes
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr, out.as_mut_ptr(), out.len()) };
         Ok(())
     }
 
@@ -922,6 +986,20 @@ impl BufferPool {
             .or_default()
             .push((std::time::Instant::now(), held));
         None
+    }
+}
+
+/// A recorded batch: a stream and its number there.
+#[derive(Clone, Copy, Debug)]
+pub struct Batch {
+    stream: usize,
+    serial: u64,
+}
+
+impl Context {
+    /// Whether `batch` has finished, without waiting.
+    pub fn finished_batch(&self, batch: Batch) -> bool {
+        self.finished(batch.stream, batch.serial)
     }
 }
 

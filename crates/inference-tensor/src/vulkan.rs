@@ -84,6 +84,70 @@ pub(crate) fn exact_f32_products_active() -> bool {
     EXACT_F32_PRODUCTS.with(|depth| depth.get() > 0)
 }
 
+/// A route id [`BlockWeight::expert_mat_vec_skipping`] gives zeros for, reading no weights.
+pub const SKIP_ROUTE: u32 = u32::MAX;
+
+#[cfg(feature = "vulkan")]
+const _: () = assert!(SKIP_ROUTE == inference_vulkan::MOE_SKIP_ROUTE);
+
+/// `values` written into a contiguous u32 Vulkan tensor from element `at`, ordered on the stream after the work recorded
+/// before it, in place: a table later work reads.
+pub fn write_u32(t: &Tensor, at: usize, values: &[u32]) -> Result<()> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::write_u32(t, at, values);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (t, at, values);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
+/// A contiguous u32 Vulkan tensor copied to host memory on the stream, read once that copy has run, never waited for.
+pub struct HostCopy {
+    #[cfg(feature = "vulkan")]
+    pub(crate) buffer: std::sync::Arc<inference_vulkan::Buffer>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) context: std::sync::Arc<inference_vulkan::Context>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) batch: inference_vulkan::Batch,
+    #[cfg(feature = "vulkan")]
+    pub(crate) words: usize,
+}
+
+impl HostCopy {
+    pub fn new(t: &Tensor) -> Result<Self> {
+        #[cfg(feature = "vulkan")]
+        return crate::vulkan_backend::copy_to_host(t);
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = t;
+            Err(crate::Error::NotCompiledWithVulkanSupport)
+        }
+    }
+
+    /// The values, once the copy has run; `None` while it has not.
+    pub fn try_read(&self) -> Option<Vec<u32>> {
+        #[cfg(feature = "vulkan")]
+        {
+            if !self.context.finished_batch(self.batch) {
+                return None;
+            }
+            let mut bytes = vec![0u8; self.words * 4];
+            self.buffer.read_mapped(&mut bytes).ok()?;
+            Some(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_le_bytes(*b))
+                    .collect(),
+            )
+        }
+        #[cfg(not(feature = "vulkan"))]
+        None
+    }
+}
+
 /// The block types a [`BlockWeight`] takes, as ggml stores them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockKind {
@@ -141,6 +205,70 @@ impl BlockWeight {
         }
     }
 
+    /// As [`Self::new`], in host memory the device reads over the bus rather than in its own.
+    pub fn new_in_host(
+        device: &crate::Device,
+        kind: BlockKind,
+        dims: (usize, usize, usize),
+        bytes: &[u8],
+    ) -> Result<Self> {
+        #[cfg(feature = "vulkan")]
+        return Ok(Self {
+            buffer: crate::vulkan_backend::host_block_weight(device, kind, dims, bytes)?,
+            kind,
+            dims,
+        });
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = (device, kind, dims, bytes);
+            Err(crate::Error::NotCompiledWithVulkanSupport)
+        }
+    }
+
+    /// `experts` zeroed experts of `(rows, cols)` in `device`'s memory, which [`Self::copy_expert_from`] fills.
+    pub fn zeros(
+        device: &crate::Device,
+        kind: BlockKind,
+        dims: (usize, usize, usize),
+    ) -> Result<Self> {
+        #[cfg(feature = "vulkan")]
+        return Ok(Self {
+            buffer: crate::vulkan_backend::zeroed_block_weight(device, kind, dims)?,
+            kind,
+            dims,
+        });
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = (device, kind, dims);
+            Err(crate::Error::NotCompiledWithVulkanSupport)
+        }
+    }
+
+    /// Expert `expert` of `src` (another stack of this kind and expert shape) copied into this stack's `slot`, on the
+    /// device and ordered on the stream after the work recorded before it.
+    pub fn copy_expert_from(&self, slot: usize, src: &Self, expert: usize) -> Result<()> {
+        if src.kind != self.kind {
+            crate::bail!(
+                "a {:?} expert does not copy into a {:?} stack",
+                src.kind,
+                self.kind
+            );
+        }
+        #[cfg(feature = "vulkan")]
+        return crate::vulkan_backend::copy_block_expert(
+            &self.buffer,
+            &src.buffer,
+            self.kind,
+            (self.dims, slot),
+            (src.dims, expert),
+        );
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = (slot, expert);
+            Err(crate::Error::NotCompiledWithVulkanSupport)
+        }
+    }
+
     #[cfg(feature = "vulkan")]
     pub(crate) fn from_buffer(
         buffer: std::sync::Arc<inference_vulkan::Buffer>,
@@ -181,18 +309,41 @@ impl BlockWeight {
 
     /// `y[slot] = W[ids[slot]] x[slot / x_div]`: `x` f32 rows of `cols`, `ids` u32 `(tokens, k)`; `(slots, rows)`.
     pub fn expert_mat_vec(&self, x: &Tensor, ids: &Tensor, x_div: usize) -> Result<Tensor> {
+        self.routed_mat_vec(x, ids, x_div, false)
+    }
+
+    /// As [`Self::expert_mat_vec`], with `ids` that may be [`SKIP_ROUTE`], whose rows are zeros.
+    pub fn expert_mat_vec_skipping(
+        &self,
+        x: &Tensor,
+        ids: &Tensor,
+        x_div: usize,
+    ) -> Result<Tensor> {
+        self.routed_mat_vec(x, ids, x_div, true)
+    }
+
+    fn routed_mat_vec(
+        &self,
+        x: &Tensor,
+        ids: &Tensor,
+        x_div: usize,
+        skips: bool,
+    ) -> Result<Tensor> {
         #[cfg(feature = "vulkan")]
         return crate::vulkan_backend::expert_mat_vec(
             &self.buffer,
             crate::vulkan_backend::block_type(self.kind),
             self.dims,
             &x.to_dtype(crate::DType::F32)?.contiguous()?,
-            &ids.to_dtype(crate::DType::U32)?.contiguous()?,
-            x_div,
+            crate::vulkan_backend::ExpertRoutes {
+                ids: &ids.to_dtype(crate::DType::U32)?.contiguous()?,
+                x_div,
+                skips,
+            },
         );
         #[cfg(not(feature = "vulkan"))]
         {
-            let _ = (x, ids, x_div);
+            let _ = (x, ids, x_div, skips);
             Err(crate::Error::NotCompiledWithVulkanSupport)
         }
     }

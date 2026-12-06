@@ -7,6 +7,15 @@ void main() {
 #endif
     uint slot = gl_WorkGroupID.z;
     uint expert = ids[pc.ids_off + slot];
+    uint row0 = (gl_WorkGroupID.y * pc.groups_x + gl_WorkGroupID.x) * ROWS;
+    uint tid = gl_LocalInvocationID.x;
+    // a skipped route gives zero, its expert's rows unread
+    if (expert == SKIP_ROUTE) {
+        if (tid < ROWS && row0 + tid < pc.rows) {
+            y[pc.y_base + slot * pc.rows + row0 + tid] = 0.0;
+        }
+        return;
+    }
     uint before = 0;
     for (uint s = 0; s < slot; s++) {
         before += uint(ids[pc.ids_off + s] == expert);
@@ -23,9 +32,7 @@ void main() {
             m++;
         }
     }
-    uint row0 = (gl_WorkGroupID.y * pc.groups_x + gl_WorkGroupID.x) * ROWS;
     uint w_expert = pc.w_base + expert * pc.expert_u16;
-    uint tid = gl_LocalInvocationID.x;
     uint blocks = pc.cols / QK;
     float acc[ROWS * MAX_M];
     [[unroll]] for (uint i = 0; i < ROWS * MAX_M; i++) {
