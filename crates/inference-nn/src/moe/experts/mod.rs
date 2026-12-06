@@ -539,6 +539,26 @@ impl MoEExperts {
             )
         };
         let gate_up = match (mapped(&keys.gate), mapped(&keys.up)) {
+            // one stack of each expert's gate rows then its up rows, as a GGUF's `ffn_gate_up_exps`: one matvec for
+            // both (CUDA launches them as one too)
+            (Some((kind, gate)), Some((up_kind, up)))
+                if kind == up_kind && gate.dims == up.dims =>
+            {
+                let (experts, rows, cols) = (gate.dims[0], gate.dims[1], gate.dims[2]);
+                let expert_bytes = gate.bytes().len() / experts;
+                let mut bytes = Vec::with_capacity(2 * gate.bytes().len());
+                for e in 0..experts {
+                    let at = e * expert_bytes..(e + 1) * expert_bytes;
+                    bytes.extend_from_slice(&gate.bytes()[at.clone()]);
+                    bytes.extend_from_slice(&up.bytes()[at]);
+                }
+                VulkanGateUp::Fused(inference_tensor::vulkan::BlockWeight::new(
+                    device,
+                    kind,
+                    (experts, 2 * rows, cols),
+                    &bytes,
+                )?)
+            }
             (Some(gate), Some(up)) => VulkanGateUp::Separate([upload(gate)?, upload(up)?]),
             _ => match source.mapped_gate_up(&keys.gate, &keys.up).and_then(kinded) {
                 Some(gate_up) => VulkanGateUp::Fused(upload(gate_up)?),

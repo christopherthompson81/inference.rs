@@ -51,7 +51,10 @@ layout(push_constant) uniform PushConstants {
 
 const uint THREADS = MATVEC_THREADS;
 const uint QK = 32;
-const uint ROWS = 4;
+#ifndef MATVEC_ROWS
+#define MATVEC_ROWS 4
+#endif
+const uint ROWS = MATVEC_ROWS;
 const uint MAX_M = 8;
 // a subgroup's sums, combined across the workgroup's subgroups by thread 0
 const uint MAX_SUBGROUPS = THREADS / 8;

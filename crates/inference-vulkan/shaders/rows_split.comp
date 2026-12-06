@@ -1,0 +1,107 @@
+#version 450
+// A reduction (sum, max, min, argmax, argmin) of few long f32 rows in two stages, as rows_main's ops number them:
+// stage 0, a workgroup a (slice, row), writes each `span`-long slice's partial value and index; stage 1, a workgroup a
+// row, reduces a row's `groups` partials into its result (an arg reduction's index as the f32 output's bits). Ties go
+// to the lower index, as the one-workgroup reduction's.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) buffer V { float pv[]; };
+layout(std430, binding = 2) buffer I { uint pi[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint cols;
+    uint op;
+    uint groups;
+    uint span;
+    uint x_off;
+    uint o_off;
+    uint stage;
+} pc;
+
+const uint THREADS = 256;
+const uint SUM = 2;
+const uint MAX = 3;
+const uint ARGMAX = 5;
+const uint ARGMIN = 6;
+const uint NONE = 0xffffffffu;
+
+shared float red[THREADS];
+shared uint arg[THREADS];
+
+// whether (b, ib) beats (a, ia): the op's winner, the lower index among equals; an unset index loses
+bool beats(float a, uint ia, float b, uint ib, bool is_max) {
+    if (ib == NONE) {
+        return false;
+    }
+    if (ia == NONE) {
+        return true;
+    }
+    return is_max ? (b > a || (b == a && ib < ia)) : (b < a || (b == a && ib < ia));
+}
+
+void combine(float v, uint idx) {
+    uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    arg[t] = idx;
+    barrier();
+    bool is_max = pc.op == MAX || pc.op == ARGMAX;
+    for (uint s = THREADS / 2; s > 0; s >>= 1) {
+        if (t < s) {
+            if (pc.op == SUM) {
+                red[t] += red[t + s];
+            } else if (beats(red[t], arg[t], red[t + s], arg[t + s], is_max)) {
+                red[t] = red[t + s];
+                arg[t] = arg[t + s];
+            }
+        }
+        barrier();
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    bool is_max = pc.op == MAX || pc.op == ARGMAX;
+    float v = 0.0;
+    uint best = NONE;
+    if (pc.stage == 0) {
+        uint g = gl_WorkGroupID.x, row = gl_WorkGroupID.y;
+        uint start = g * pc.span, end = min(pc.cols, start + pc.span);
+        uint base = pc.x_off + row * pc.cols;
+        for (uint c = start + t; c < end; c += THREADS) {
+            float e = x[base + c];
+            if (pc.op == SUM) {
+                v += e;
+                best = 0;
+            } else if (beats(v, best, e, c, is_max)) {
+                v = e;
+                best = c;
+            }
+        }
+        combine(v, best);
+        if (t == 0) {
+            pv[row * pc.groups + g] = red[0];
+            pi[row * pc.groups + g] = arg[0];
+        }
+        return;
+    }
+    uint row = gl_WorkGroupID.x;
+    for (uint g = t; g < pc.groups; g += THREADS) {
+        float e = pv[row * pc.groups + g];
+        uint ie = pi[row * pc.groups + g];
+        if (pc.op == SUM) {
+            v += e;
+            best = 0;
+        } else if (beats(v, best, e, ie, is_max)) {
+            v = e;
+            best = ie;
+        }
+    }
+    combine(v, best);
+    if (t == 0) {
+        o[pc.o_off + row] = pc.op == ARGMAX || pc.op == ARGMIN ? uintBitsToFloat(arg[0]) : red[0];
+    }
+}

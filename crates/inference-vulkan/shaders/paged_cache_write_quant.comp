@@ -1,7 +1,7 @@
 #version 450
 // reshape_and_cache into quantized HND caches ([blocks, kv_heads, block_size, row words]): a thread a (token, kv head,
-// K or V) row rotates, scales and quantizes its head's groups (kv_quant.glsl) and writes the row's words; token t
-// goes to slot slot_mapping[t] (i64, a negative slot skipped).
+// K or V, pair of 32-value groups) rotates, scales and quantizes its two groups (kv_quant.glsl) and writes their words
+// and their scales' shared word; token t goes to slot slot_mapping[t] (i64, a negative slot skipped).
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 #include "kv_quant.glsl"
@@ -27,11 +27,11 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 // one row's groups quantized into its words: `src` (a buffer's index) the row's first value
-#define QUANTIZE_ROW(SRC, SRC_OFF, DST, BITS, ROW)                                                                   \
+#define QUANTIZE_ROW(SRC, SRC_OFF, DST, BITS, ROW, PAIR)                                                             \
     {                                                                                                                \
         uint scales_at = (ROW) + pc.head_size * (BITS) / 32;                                                         \
         uint scale_pair = 0;                                                                                         \
-        for (uint g = 0; g < pc.head_size / QGROUP; g++) {                                                           \
+        for (uint g = 2 * (PAIR); g < 2 * (PAIR) + 2; g++) {                                                         \
             float v[32];                                                                                             \
             [[unroll]] for (uint i = 0; i < 32; i++) {                                                               \
                 v[i] = SRC[(SRC_OFF) + g * QGROUP + i];                                                              \
@@ -66,13 +66,16 @@ layout(push_constant) uniform PushConstants {
     }
 
 void main() {
+    uint pairs = pc.head_size / (2 * QGROUP);
     uint e = gl_GlobalInvocationID.x;
-    if (e >= pc.tokens * pc.kv_heads * 2) {
+    if (e >= pc.tokens * pc.kv_heads * 2 * pairs) {
         return;
     }
-    uint is_value = e % 2;
-    uint h = (e / 2) % pc.kv_heads;
-    uint t = e / (2 * pc.kv_heads);
+    uint pair = e % pairs;
+    uint row_e = e / pairs;
+    uint is_value = row_e % 2;
+    uint h = (row_e / 2) % pc.kv_heads;
+    uint t = row_e / (2 * pc.kv_heads);
     // the i64 slot's low and high words
     uint lo = slots[pc.slots_off + 2 * t];
     uint hi = slots[pc.slots_off + 2 * t + 1];
@@ -84,9 +87,10 @@ void main() {
     uint src = (t * pc.kv_heads + h) * pc.head_size;
     uint slot_row = (block * pc.kv_heads + h) * pc.block_size + off;
     if (is_value == 0) {
-        QUANTIZE_ROW(key, pc.key_off + src, key_cache, pc.k_bits, slot_row * quant_row_words(pc.head_size, pc.k_bits))
+        QUANTIZE_ROW(key, pc.key_off + src, key_cache, pc.k_bits, slot_row * quant_row_words(pc.head_size, pc.k_bits),
+                     pair)
     } else {
         QUANTIZE_ROW(value, pc.value_off + src, value_cache, pc.v_bits,
-                     slot_row * quant_row_words(pc.head_size, pc.v_bits))
+                     slot_row * quant_row_words(pc.head_size, pc.v_bits), pair)
     }
 }
