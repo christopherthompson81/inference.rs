@@ -2290,6 +2290,11 @@ constexpr float NUCLEUS_MIN_SCORE = -104.0f;
 
 using NucleusReduce = cub::BlockReduce<float, NUCLEUS_SAMPLE_THREADS>;
 
+// An int max for BlockReduce: CCCL 3 (CUDA 13) removed cub::Max
+struct NucleusIntMax {
+  __host__ __device__ __forceinline__ int operator()(const int &a, const int &b) const { return a > b ? a : b; }
+};
+
 // Sum over the row of exp(logit * inverse_temperature - scaled_max), on every
 // thread of the block.
 template <typename T>
@@ -2517,7 +2522,7 @@ __global__ void __launch_bounds__(NUCLEUS_SAMPLE_THREADS)
   }
   __syncthreads();
   const int row_last_kept =
-      ReduceInt(temp.reduce_int).Reduce(last_kept, cub::Max());
+      ReduceInt(temp.reduce_int).Reduce(last_kept, NucleusIntMax());
   if (tid == 0) {
     if (shared_token == UINT32_MAX && row_last_kept >= 0) {
       shared_token = static_cast<uint32_t>(row_last_kept);
