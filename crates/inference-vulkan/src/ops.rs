@@ -7,7 +7,11 @@ use crate::{Error, Half, Recorder, Result};
 
 pub(crate) const BINDINGS: usize = 3;
 pub(crate) const ROWS_BINDINGS: usize = 4;
-pub(crate) const ROWS_PUSH_BYTES: u32 = 8 * 4;
+pub(crate) const ROWS_PUSH_BYTES: u32 = 9 * 4;
+// a reduction over rows this short runs a thread a row, 256 rows a workgroup, rather than a workgroup a row (the
+// hyper-connections' sum over 4 streams of a 4096-token chunk: 8M rows, 25 ms a workgroup a row)
+const ROWS_PER_THREAD_MAX_COLS: usize = 32;
+const ROWS_THREADS: usize = 256;
 pub(crate) const INDEX_PUSH_BYTES: u32 = 8 * 4;
 pub(crate) const MATMUL_PUSH_BYTES: u32 = 12 * 4;
 pub(crate) const CONV2D_PUSH_BYTES: u32 = 20 * 4;
@@ -146,6 +150,60 @@ struct RmsQ8<'a> {
 }
 
 /// Row selection over 32-bit words of `src`, contiguous as `(left, src_dim, right)`, into a contiguous `out`.
+/// QSA's kept cells copied from a paged cache into a compact one of the same layout (`qsa_gather.comp`): the cache read
+/// as 16-bit units, row-major `(pages, heads, a, block_size, b)`, `rows` rows of `width` cells each through their
+/// `table_width`-page table rows, into `blocks_per_row` compact pages a row. Offsets are in the buffers' own units.
+pub struct QsaGather<'a> {
+    pub heads: usize,
+    pub a: usize,
+    pub block_size: usize,
+    pub b: usize,
+    pub rows: usize,
+    pub blocks_per_row: usize,
+    pub width: usize,
+    pub table_width: usize,
+    pub cache: At<'a>,
+    pub table: At<'a>,
+    pub cells: At<'a>,
+    pub out: &'a Arc<Buffer>,
+}
+
+/// Rows written into a head-major paged cache `(pages, heads, block_size, row)` (`paged_rows_write.comp`), as 16-bit
+/// units: token `t`'s head `h` from `src` `(tokens, heads, row)` to the cell its i64 slot names, a negative one skipped.
+/// `slots` is offset in i64s, `src` in 16-bit units.
+pub struct PagedRowsWrite<'a> {
+    pub tokens: usize,
+    pub heads: usize,
+    pub block_size: usize,
+    pub row: usize,
+    pub src: At<'a>,
+    pub slots: At<'a>,
+    pub cache: &'a Arc<Buffer>,
+}
+
+pub(crate) const ROWS_WRITE_BINDINGS: usize = 3;
+pub(crate) const ROWS_WRITE_PUSH_BYTES: u32 = 6 * 4;
+
+/// QSA's kept cells for each of `rows` query rows (`qsa_select_cells.comp`): the `k` complete blocks of `ratio` cells
+/// with the highest f32 `scores` `(rows, n_pool)` visible at the row's u32 position, then the tail, as u32 positions in
+/// `width` slots a row.
+pub struct QsaSelectCells<'a> {
+    pub rows: usize,
+    pub n_pool: usize,
+    pub width: usize,
+    pub k: usize,
+    pub ratio: usize,
+    pub scores: At<'a>,
+    pub positions: At<'a>,
+    pub cells: &'a Arc<Buffer>,
+}
+
+pub(crate) const QSA_SELECT_BINDINGS: usize = 3;
+pub(crate) const QSA_SELECT_PUSH_BYTES: u32 = 7 * 4;
+
+pub(crate) const QSA_GATHER_BINDINGS: usize = 4;
+pub(crate) const QSA_GATHER_PUSH_BYTES: u32 = 11 * 4;
+
 pub struct Select<'a> {
     pub left: usize,
     pub src_dim: usize,
@@ -260,13 +318,24 @@ impl Recorder<'_> {
         }
         let mut bytes = words(&[op.rows, op.cols, op.op as usize])?;
         bytes.extend_from_slice(&op.eps.to_bits().to_le_bytes());
+        let per_thread = op.op.reduces() && op.cols <= ROWS_PER_THREAD_MAX_COLS;
         bytes.extend(words(&[
             op.x_offset,
             alpha_offset,
             op.out_offset,
             beta_offset,
+            usize::from(per_thread),
         ])?);
-        let groups_x = grid_x(op.rows);
+        let groups = if per_thread {
+            op.rows.div_ceil(ROWS_THREADS)
+        } else {
+            op.rows
+        };
+        let groups_x = grid_x(groups);
+        self.profile_shape(
+            || format!("{:?} rows={} cols={}", op.op, op.rows, op.cols),
+            op.rows * op.cols,
+        );
         let kernels = &self.context.kernels;
         let pipeline = match half {
             None => &kernels.rows_f32,
@@ -277,7 +346,7 @@ impl Recorder<'_> {
             self,
             &[op.x.buffer, alpha.buffer, op.out.buffer, beta.buffer],
             &bytes,
-            [groups_x as u32, op.rows.div_ceil(groups_x) as u32, 1],
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
         );
         for buffer in [op.x, alpha, op.out, beta] {
             self.retain(buffer.clone());
@@ -359,6 +428,99 @@ impl Recorder<'_> {
         self.context
             .remember_quantized(out.0, out.1, rows * cols, &blocks, s_off);
         for buffer in [x.0, alpha.0, out.0, &blocks, r.0, sum.0] {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn paged_rows_write(&self, op: &PagedRowsWrite<'_>) -> Result<()> {
+        let count = op.tokens * op.heads * op.row;
+        if count == 0 {
+            return Ok(());
+        }
+        let bytes = words(&[
+            op.tokens,
+            op.heads,
+            op.block_size,
+            op.row,
+            op.src.1,
+            2 * op.slots.1,
+        ])?;
+        let groups = count.div_ceil(INDEX_THREADS).min(MAX_GROUPS) as u32;
+        self.context.kernels.paged_rows_write.dispatch(
+            self,
+            &[op.src.0.buffer, op.slots.0.buffer, op.cache.buffer],
+            &bytes,
+            [groups, 1, 1],
+        );
+        for buffer in [op.src.0, op.slots.0, op.cache] {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn qsa_select_cells(&self, op: &QsaSelectCells<'_>) -> Result<()> {
+        if op.rows == 0 {
+            return Ok(());
+        }
+        if op.k == 0 || op.ratio == 0 || op.width < op.k * op.ratio + op.ratio - 1 {
+            return Err(Error::Invalid(format!(
+                "a QSA selection of {} blocks of {} into {} slots",
+                op.k, op.ratio, op.width
+            )));
+        }
+        let bytes = words(&[
+            op.n_pool,
+            op.width,
+            op.k,
+            op.ratio,
+            op.scores.1,
+            op.positions.1,
+            0,
+        ])?;
+        self.context.kernels.qsa_select_cells.dispatch(
+            self,
+            &[op.scores.0.buffer, op.positions.0.buffer, op.cells.buffer],
+            &bytes,
+            [op.rows as u32, 1, 1],
+        );
+        for buffer in [op.scores.0, op.positions.0, op.cells] {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn qsa_gather(&self, op: &QsaGather<'_>) -> Result<()> {
+        let count = op.rows * op.blocks_per_row * op.heads * op.a * op.block_size * op.b;
+        if count == 0 {
+            return Ok(());
+        }
+        let bytes = words(&[
+            op.heads,
+            op.a,
+            op.block_size,
+            op.b,
+            op.rows,
+            op.blocks_per_row,
+            op.width,
+            op.table_width,
+            op.cache.1,
+            op.table.1,
+            op.cells.1,
+        ])?;
+        let groups = count.div_ceil(INDEX_THREADS).min(MAX_GROUPS) as u32;
+        self.context.kernels.qsa_gather.dispatch(
+            self,
+            &[
+                op.cache.0.buffer,
+                op.table.0.buffer,
+                op.cells.0.buffer,
+                op.out.buffer,
+            ],
+            &bytes,
+            [groups, 1, 1],
+        );
+        for buffer in [op.cache.0, op.table.0, op.cells.0, op.out] {
             self.retain(buffer.clone());
         }
         Ok(())

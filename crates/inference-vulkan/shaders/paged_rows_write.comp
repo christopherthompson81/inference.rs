@@ -1,0 +1,38 @@
+#version 450
+// Rows written into a head-major paged cache (pages, heads, block_size, row), as 16-bit units: token t's head h goes
+// to the cell its i64 slot names (a negative slot skipped; read as u32 word pairs), its row read from src
+// (tokens, heads, row).
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer S { uint16_t src[]; };
+layout(std430, binding = 1) readonly buffer L { uint slots[]; };
+layout(std430, binding = 2) writeonly buffer C { uint16_t cache[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint tokens;
+    uint heads;
+    uint block_size;
+    uint row;
+    uint src_off;
+    uint slots_off;
+} pc;
+
+void main() {
+    uint total = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uint count = pc.tokens * pc.heads * pc.row;
+    for (uint e = gl_GlobalInvocationID.x; e < count; e += total) {
+        uint x = e % pc.row;
+        uint h = (e / pc.row) % pc.heads;
+        uint t = e / (pc.row * pc.heads);
+        // the i64 slot's low and high words, a negative one skipped
+        uint slot = slots[pc.slots_off + 2 * t];
+        if (int(slots[pc.slots_off + 2 * t + 1]) < 0) {
+            continue;
+        }
+        uint page = slot / pc.block_size;
+        uint cell = slot % pc.block_size;
+        cache[((page * pc.heads + h) * pc.block_size + cell) * pc.row + x] = src[pc.src_off + e];
+    }
+}

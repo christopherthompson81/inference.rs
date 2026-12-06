@@ -283,7 +283,15 @@ pub fn qsa_select_cells(
     k: usize,
     ratio: usize,
 ) -> Result<Tensor> {
-    let output = QsaOutput::Cells(qsa_cells_width(k, ratio));
+    let width = qsa_cells_width(k, ratio);
+    if scores.device().is_vulkan() {
+        return inference_tensor::vulkan::qsa_select_cells(
+            &scores.to_dtype(DType::F32)?,
+            &positions.to_dtype(DType::U32)?,
+            (k, ratio, width),
+        );
+    }
+    let output = QsaOutput::Cells(width);
     select(scores, positions, QsaSelect { output, k, ratio })
 }
 
@@ -473,6 +481,10 @@ pub fn qsa_gather_cells(
 ) -> Result<Tensor> {
     if table.dtype() != DType::U32 || cells.dtype() != DType::U32 {
         inference_tensor::bail!("QSA gather takes u32 block tables and cells");
+    }
+    // Vulkan's caches come in its own layouts, which its kernel reads in place
+    if cache.device().is_vulkan() {
+        return inference_tensor::vulkan::qsa_gather_cells(cache, table, cells, blocks_per_row);
     }
     cache.apply_op3_no_bwd(
         &table.contiguous()?,
@@ -1026,6 +1038,62 @@ mod tests {
         assert_eq!(kept(&mask, 0)?, expected);
         assert_eq!(kept(&mask, 1)?, (0..=9).collect::<Vec<_>>());
         assert_eq!(kept(&mask, 2)?, vec![0]);
+        Ok(())
+    }
+
+    // Vulkan's selection and gather kernels against the CPU's: long rows past the budget with ties and NaNs, short
+    // rows under it, a padding row; then the kept cells gathered from a quantized (HND) cache
+    #[test]
+    fn vulkan_selects_and_gathers_as_the_cpu() -> Result<()> {
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let (k, ratio, n_pool) = (40usize, 4usize, 3000usize);
+        let mut scores = Tensor::randn(0f32, 1., (6, n_pool), &Device::Cpu)?.to_vec2::<f32>()?;
+        // ties across the threshold, and NaNs below every score
+        for row in &mut scores {
+            for b in (0..n_pool).step_by(7) {
+                row[b] = 1.5;
+            }
+            row[11] = f32::NAN;
+        }
+        let scores = Tensor::new(scores, &Device::Cpu)?;
+        let positions = Tensor::new(
+            &[11_999u32, 9_000, 157, 30, QSA_PADDED_ROW, 4_001],
+            &Device::Cpu,
+        )?;
+        let want = qsa_select_cells(&scores, &positions, k, ratio)?;
+        let got = qsa_select_cells(
+            &scores.to_device(&vk)?,
+            &positions.to_device(&vk)?,
+            k,
+            ratio,
+        )?;
+        assert_eq!(got.to_vec2::<u32>()?, want.to_vec2::<u32>()?);
+
+        // 16-cell pages, two heads, 36-byte rows; each row's table a shuffle of the pages
+        let (pages, heads, block_size, row) = (800usize, 2usize, 16usize, 36usize);
+        let bytes = (0..pages * heads * block_size * row)
+            .map(|i| ((i * 2_654_435_761) >> 7) as u8)
+            .collect::<Vec<_>>();
+        let cache = Tensor::from_vec(bytes, (pages, heads, block_size, row), &Device::Cpu)?;
+        let table_width = 750;
+        let table = (0..6 * table_width)
+            .map(|i| ((i * 7 + i / table_width * 13) % pages) as u32)
+            .collect::<Vec<_>>();
+        let table = Tensor::from_vec(table, (6, table_width), &Device::Cpu)?;
+        let per_row = qsa_cells_width(k, ratio).div_ceil(block_size);
+        let want = qsa_gather_cells(&cache, &table, &want, per_row)?;
+        let got = qsa_gather_cells(
+            &cache.to_device(&vk)?,
+            &table.to_device(&vk)?,
+            &got,
+            per_row,
+        )?;
+        assert_eq!(
+            got.flatten_all()?.to_vec1::<u8>()?,
+            want.flatten_all()?.to_vec1::<u8>()?
+        );
         Ok(())
     }
 

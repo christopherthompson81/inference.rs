@@ -128,3 +128,74 @@ Left: the plan sizes KV for 32K although QSA caps Vulkan at 2,051 tokens (~500 M
 
 Tests: `vulkan_expert_matvecs_skip_routes` (matvec, tiled and matrix-core paths), `offloaded_experts_match_resident_ones`
 (decode steps with fills between them, then a prompt; outputs as resident experts give them).
+
+## Run 5 - 2026-12-07 11:00
+
+Question (step 4 of the plan): what does QSA (Qwen4's sparse attention) need on Vulkan, where the context is capped at
+2,051 tokens without it?
+
+Pieces of a QSA layer (`qwen3_5/qsa.rs`) and where they run today:
+```
+indexer projection, write_rows into the auxiliary paged layers    generic
+pooling (index_select, mean, rms_norm, rope)                      generic
+scores: qsa_scores (fused) | scores_gemm (>= QSA_GEMM_SCORE_ROWS)  CUDA kernel + cpu_fwd | generic
+qsa_select_cells / qsa_select_mask, qsa_decode_plan               CUDA kernels + cpu_fwd (a Vulkan input runs cpu_fwd
+                                                                  on a copy: a sync)
+selected_table (a row per sequence, kv length)                    CUDA-gated (fattn's varlen padding)
+attend_gathered (gather kept cells to a compact cache, paged fattn) CUDA only
+attend_selected (masked paged fattn)                              CUDA only
+```
+Vulkan's paged decode kernel takes a block table and a length per sequence, as fattn's paged kernel does in
+`attend_gathered`: gathering each row's kept cells into a compact cache and running each row as its own sequence over
+it serves decode and prompts alike, so Vulkan needs no masked path. The one new kernel is the cell gather, over the
+three cache layouts (float K `[blocks, heads, d/x, bs, x]`, float V `[blocks, heads, d, bs]`, quantized rows
+`[blocks, heads, bs, row]`), all an offset `page, head, a, cell, b` with per-layout strides.
+Plan: gather kernel + `attend_gathered` on Vulkan; scores through `scores_gemm`; selection on the CPU at first (one sync
+a QSA layer), a kernel after; QSA on for Vulkan in the loader. Branch feat/vulkan-qsa.
+
+## Run 6 - 2026-12-07 13:00
+
+Question: does QSA run on Vulkan with the gathered path alone, and match CUDA?
+
+Built: `qsa_gather.comp` (any of Vulkan's three cache layouts read as 16-bit units `(pages, heads, a, block_size, b)`),
+`attend_gathered` on Vulkan (gathered K/V, then the paged decode kernel a row a sequence), `selected_table` off CUDA,
+scores through `scores_gemm` off CUDA, `prefill_kept` always on Vulkan (no masked path), QSA on for Vulkan. The
+indexer's auxiliary layers are float, which Vulkan laid out vLLM's way, while QSA reads them a row a cell: on Vulkan they
+stay head-major, written by a new `paged_rows_write.comp`. Pooling norms in f32 off CUDA (Vulkan's RMS norm takes no f16).
+
+UD-IQ4_XS on the 3090, `--pa-cache-type q8 --pa-context-len 32768`, a 12,857-token prompt (cap was 2,051):
+```
+needle at the start:  Vulkan 'MARIGOLD-7' (36.0 s)   CUDA 'MARIGOLD-7' (3.7 s)
+96-token greedy answer: identical text on both
+selection on the CPU (cpu_fwd on a copy):  prompt 357 tok/s, decode 39.5 tok/s   (CUDA 3,595 / 114.3)
+```
+Profile over the prompt: 456 ms of GPU work in a 5 s window: host-bound, a sync per 64-row slice per QSA layer.
+
+## Run 7 - 2026-12-07 14:00
+
+Selection on the GPU (`qsa_select_cells.comp`: radix select of the row's top k visible blocks, NaN lowest, ties to the
+earlier block, then an in-order walk; CUDA's segment pre-pass left out). Matches the CPU exactly
+(`vulkan_selects_and_gathers_as_the_cpu`, with ties, NaNs, padding and short rows; the gather too).
+```
+prompt 682 tok/s, decode 51.4 tok/s, generation identical to CUDA
+```
+Profile: now GPU-bound (4.7 s of 5 s); `rows_f32` 44% of it. Summing the indexer heads by a ones matvec instead of
+`sum(1)`: 705 tok/s, decode 45.9, text changed: not it, reverted. Labelled the row ops in the profile:
+```
+rows_f32  Sum rows=8388608 cols=4   76 dispatches  1915.2 ms  25200.5 us each
+```
+The hyper-connections' sum over 4 streams at every token x hidden of a 4,096-token chunk, a 256-thread workgroup a
+row. Not QSA's: every Vulkan prompt on this architecture paid it. Reductions of rows up to 32 long now run a thread a
+row (`per_thread`):
+```
+12.8K prompt: 1,085 tok/s (was 682); 1,729-token prompt: 1,523 tok/s (was ~890); decode 51.9 / 52.0
+```
+The greedy text now differs from CUDA's at one formatting choice (a list vs a table, same content): the sequential
+sum rounds differently from the tree. UD-Q5_K_S with expert offload and QSA, default plan (192 slots, 32K):
+```
+29,786-token prompt: 946 tok/s; decode 39.6 tok/s; needle 'MARIGOLD-7'
+```
+Seen once in a Vulkan test batch, not again in two reruns: `a_vulkan_weight_holds_its_blocks_once` failed (a weight
+placed in host memory when the device was near full, so mapped).
+Left: CUDA's segment pre-pass for very long rows (selection reads every pool a row at 1M); a planner that sizes the
+cache for the context the device can use.

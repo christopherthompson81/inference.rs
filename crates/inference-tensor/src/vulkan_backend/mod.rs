@@ -1515,6 +1515,112 @@ pub(crate) fn expert_mat_vec(
 
 // the geometry of vLLM-layout f32 or f16 caches (keys `[blocks, kv_heads, head_size / x, block_size, x]`), or of
 // quantized HND rows `[blocks, kv_heads, block_size, row bytes]` holding `head_size` values each
+// 16-bit units of a paged cache read row-major as (pages, heads, a, block_size, b): `(heads, a, block_size, b)`
+fn cache_cells(cache: &Tensor) -> Result<(usize, usize, usize, usize)> {
+    let units = cache.dtype().size_in_bytes();
+    match (cache.dtype(), cache.dims()) {
+        (DType::U8, &[_, heads, block_size, row]) if row.is_multiple_of(2) => {
+            Ok((heads, 1, block_size, row / 2))
+        }
+        (DType::F16 | DType::F32, &[_, heads, a, block_size, x]) => {
+            Ok((heads, a, block_size, x * units / 2))
+        }
+        (DType::F16 | DType::F32, &[_, heads, head_size, block_size]) => {
+            Ok((heads, head_size, block_size, units / 2))
+        }
+        (dtype, dims) => crate::bail!("a QSA gather does not read a {dtype:?} cache of {dims:?}"),
+    }
+}
+
+pub(crate) fn qsa_select_cells(
+    scores: &Tensor,
+    positions: &Tensor,
+    (k, ratio, width): (usize, usize, usize),
+) -> Result<Tensor> {
+    let (rows, n_pool) = scores.dims2()?;
+    let (sb, pb) = (
+        bound(&scores.contiguous()?, DType::F32)?,
+        bound(&positions.contiguous()?, DType::U32)?,
+    );
+    let device = scores.device().as_vulkan_device()?.clone();
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(rows * width * 4)?),
+        device: device.clone(),
+        count: rows * width,
+        dtype: DType::U32,
+    };
+    device
+        .context
+        .record(|r| {
+            r.qsa_select_cells(&inference_vulkan::QsaSelectCells {
+                rows,
+                n_pool,
+                width,
+                k,
+                ratio,
+                scores: (&sb.0, sb.1),
+                positions: (&pb.0, pb.1),
+                cells: &out.buffer,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(tensor_of(out, (rows, width)))
+}
+
+pub(crate) fn qsa_gather_cells(
+    cache: &Tensor,
+    table: &Tensor,
+    cells: &Tensor,
+    blocks_per_row: usize,
+) -> Result<Tensor> {
+    let (heads, a, block_size, b) = cache_cells(cache)?;
+    let (rows, table_width) = table.dims2()?;
+    let (cell_rows, width) = cells.dims2()?;
+    if cell_rows != rows {
+        crate::bail!("a QSA gather takes a table row a cell row, got {rows} and {cell_rows}");
+    }
+    let (cache_b, cache_at) = bound(cache, cache.dtype())?;
+    let units = cache.dtype().size_in_bytes();
+    if !(cache_at * units).is_multiple_of(2) {
+        crate::bail!("a QSA gather reads its cache from an even byte");
+    }
+    let (tb, cb) = (
+        bound(&table.contiguous()?, DType::U32)?,
+        bound(&cells.contiguous()?, DType::U32)?,
+    );
+    let device = cache.device().as_vulkan_device()?.clone();
+    let halves = rows * blocks_per_row * heads * a * block_size * b;
+    let count = halves * 2 / units;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(halves * 2)?),
+        device: device.clone(),
+        count,
+        dtype: cache.dtype(),
+    };
+    device
+        .context
+        .record(|r| {
+            r.qsa_gather(&inference_vulkan::QsaGather {
+                heads,
+                a,
+                block_size,
+                b,
+                rows,
+                blocks_per_row,
+                width,
+                table_width,
+                cache: (&cache_b, cache_at * units / 2),
+                table: (&tb.0, tb.1),
+                cells: (&cb.0, cb.1),
+                out: &out.buffer,
+            })
+        })
+        .map_err(vk_err)?;
+    let mut dims = cache.dims().to_vec();
+    dims[0] = rows * blocks_per_row;
+    Ok(tensor_of(out, dims))
+}
+
 fn cache_shape(
     key_cache: &Tensor,
     value_cache: &Tensor,
@@ -1585,6 +1691,13 @@ pub(crate) fn paged_cache_write(
     value_cache: &Tensor,
     slot_mapping: &Tensor,
 ) -> Result<()> {
+    // a float cache of head-major rows (QSA's indexer layers) rather than vLLM's layout
+    if key_cache.rank() == 4 && key_cache.dtype() != DType::U8 {
+        for (rows, cache) in [(key, key_cache), (value, value_cache)] {
+            paged_rows_write(rows, cache, slot_mapping)?;
+        }
+        return Ok(());
+    }
     let shape = cache_shape(key_cache, value_cache, key.dim(2)?)?;
     let tokens = key.dim(0)?;
     let f32 = DType::F32;
@@ -1616,6 +1729,49 @@ pub(crate) fn paged_cache_write(
                 key_cache: &kc.0,
                 value_cache: &vc.0,
                 slots: (&sb.0, sb.1),
+            })
+        })
+        .map_err(vk_err)
+}
+
+// `rows` `(tokens, heads, row)` into a head-major float cache `(pages, heads, block_size, row)` at the i64 slots
+fn paged_rows_write(rows: &Tensor, cache: &Tensor, slot_mapping: &Tensor) -> Result<()> {
+    let (_, heads, block_size, row) = cache.dims4()?;
+    let (tokens, row_heads, row_len) = rows.dims3()?;
+    if (row_heads, row_len) != (heads, row) {
+        crate::bail!(
+            "rows {:?} do not fit the cache {:?}",
+            rows.shape(),
+            cache.shape()
+        );
+    }
+    let units = cache.dtype().size_in_bytes() / 2;
+    let src = rows.to_dtype(cache.dtype())?.contiguous()?;
+    let sb = bound(&src, cache.dtype())?;
+    let slots = slot_mapping
+        .to_device(rows.device())?
+        .to_dtype(DType::I64)?
+        .contiguous()?;
+    let lb = match &*slots.storage() {
+        crate::Storage::Vulkan(s) => (s.buffer.clone(), slots.layout().start_offset()),
+        _ => crate::bail!("paged_rows_write: the slots are not on the Vulkan device"),
+    };
+    let (cb, cache_at) = bound(cache, cache.dtype())?;
+    if cache_at != 0 {
+        crate::bail!("paged_rows_write: the cache starts its buffer");
+    }
+    let device = rows.device().as_vulkan_device()?.clone();
+    device
+        .context
+        .record(|r| {
+            r.paged_rows_write(&inference_vulkan::PagedRowsWrite {
+                tokens,
+                heads,
+                block_size,
+                row: row * units,
+                src: (&sb.0, sb.1 * units),
+                slots: (&lb.0, lb.1),
+                cache: &cb,
             })
         })
         .map_err(vk_err)
@@ -3167,6 +3323,48 @@ mod tests {
                     assert_int8_close(&got, &Tensor::cat(&want, 0)?)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    // rows written into a head-major float cache (QSA's indexer layers): each token's heads at its slot's cell, a
+    // negative slot skipped, f16 and f32
+    #[test]
+    fn vulkan_writes_head_major_rows() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        let (pages, heads, block_size, row, tokens) = (5usize, 2usize, 8usize, 12usize, 6usize);
+        let slots = [3i64, 17, -1, 39, 8, 0];
+        let rows = Tensor::randn(0f32, 1., (tokens, heads, row), &Device::Cpu)?;
+        for dtype in [DType::F16, DType::F32] {
+            let cache = Tensor::zeros((pages, heads, block_size, row), dtype, &vk)?;
+            let slot_t = Tensor::new(&slots, &vk)?;
+            crate::vulkan::paged_cache_write(
+                &rows.to_device(&vk)?,
+                &rows.to_device(&vk)?,
+                &cache,
+                &cache,
+                &slot_t,
+            )?;
+            let mut want = vec![0f32; pages * heads * block_size * row];
+            let values = rows
+                .to_dtype(dtype)?
+                .to_dtype(DType::F32)?
+                .to_vec3::<f32>()?;
+            for (t, &slot) in slots.iter().enumerate() {
+                let Ok(slot) = usize::try_from(slot) else {
+                    continue;
+                };
+                for (h, head) in values[t].iter().enumerate() {
+                    let at =
+                        ((slot / block_size * heads + h) * block_size + slot % block_size) * row;
+                    want[at..at + row].copy_from_slice(head);
+                }
+            }
+            let got = cache
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(got, want, "{dtype:?}");
         }
         Ok(())
     }

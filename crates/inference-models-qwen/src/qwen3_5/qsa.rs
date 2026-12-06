@@ -255,13 +255,20 @@ impl QsaIndexer {
             .reshape((blocks, self.cfg.compress_ratio, d))?
             .narrow(1, 0, 1)?
             .reshape((1, blocks, d))?;
-        // the reference means in f32, then norms and rotates to the block's first position
+        // the reference means in f32, then norms and rotates to the block's first position (in f32 off CUDA, whose
+        // norm takes the cache's dtype; the write rounds to it)
+        let dtype = if members.device().is_cuda() {
+            members.dtype()
+        } else {
+            DType::F32
+        };
         let pooled = members
             .to_dtype(DType::F32)?
             .reshape((blocks, self.cfg.compress_ratio, d))?
             .mean(1)?
-            .to_dtype(members.dtype())?
+            .to_dtype(dtype)?
             .reshape((1, 1, blocks, d))?;
+        let rotation = rotation.to_dtype(dtype)?;
         let pooled = crate::ops::rms_norm(&pooled, self.k_norm.weight(), self.k_norm.eps() as f32)?;
         let pooled = rope_prefix(
             &pooled,
@@ -322,7 +329,8 @@ impl QsaIndexer {
                 .narrow(1, start, rows)?
                 .contiguous()?
                 .reshape((b * rows, heads, d))?;
-            if rows >= QSA_GEMM_SCORE_ROWS {
+            // the fused kernel is CUDA's; elsewhere its CPU fallback would copy every pooled key off the device
+            if rows >= QSA_GEMM_SCORE_ROWS || !device.is_cuda() {
                 return scores_gemm(&q, (&keys, &keys_hi), &pool_cells, rows, scale);
             }
             qsa_scores(&q, &keys, Some(&keys_hi), &pool_cells, rows, scale)
@@ -676,8 +684,9 @@ impl QsaStep {
                 .collect::<Vec<_>>();
             let (selected_table, n_kv) =
                 PagedAttention::selected_table(input_metadata, longest, device)?;
-            let prefill_kept = (device.is_cuda()
-                && n_kv > QSA_GATHERED_PREFILL_BUDGETS * cfg.budget)
+            // Vulkan has no masked path: its prompts gather their kept cells too
+            let prefill_kept = (device.is_vulkan()
+                || (device.is_cuda() && n_kv > QSA_GATHERED_PREFILL_BUDGETS * cfg.budget))
                 .then(|| {
                     Tensor::new(kept_cells(&cfg, &positions).as_slice(), device)?
                         .reshape((rows.len(), query_len))

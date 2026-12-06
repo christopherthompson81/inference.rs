@@ -100,7 +100,6 @@ struct FattnPrefillCall<'call, 'ctx> {
     causal: bool,
 }
 
-#[cfg(all(feature = "cuda", target_family = "unix"))]
 fn selected_block_table(
     input_metadata: &PagedAttentionInputMetadata,
     device: &Device,
@@ -2701,23 +2700,20 @@ impl PagedAttention {
         kv_len: usize,
         device: &Device,
     ) -> Result<(Tensor, usize)> {
+        let block_size = input_metadata
+            .block_size
+            .ok_or_else(|| inference_tensor::Error::msg("paged metadata has no block size"))?;
+        let table = selected_block_table(input_metadata, device)?;
+        let pages = kv_len.div_ceil(block_size).clamp(1, table.dim(1)?);
+        let span = pages * block_size;
+        // fattn's varlen kernels read keys in padded tiles
         #[cfg(all(feature = "cuda", target_family = "unix"))]
-        {
-            let block_size = input_metadata
-                .block_size
-                .ok_or_else(|| inference_tensor::Error::msg("paged metadata has no block size"))?;
-            let table = selected_block_table(input_metadata, device)?;
-            let pages = kv_len.div_ceil(block_size).clamp(1, table.dim(1)?);
-            Ok((
-                table.narrow(1, 0, pages)?.contiguous()?,
-                inference_fattn::varlen_kv_len(pages * block_size),
-            ))
-        }
-        #[cfg(not(all(feature = "cuda", target_family = "unix")))]
-        {
-            let _ = (input_metadata, kv_len, device);
-            inference_tensor::bail!("selected attention runs on CUDA only")
-        }
+        let span = if device.is_cuda() {
+            inference_fattn::varlen_kv_len(span)
+        } else {
+            span
+        };
+        Ok((table.narrow(1, 0, pages)?.contiguous()?, span))
     }
 
     /// For [`Self::attend_selected`] over a host K/V: the pages `table` names, staged in VRAM once for every slice of
@@ -2869,6 +2865,9 @@ impl PagedAttention {
     /// Attends each query row over only its kept cells: copies them out of the paged caches into a compact cache and
     /// runs fattn's paged kernel over it unmasked, so the cost follows the cells kept, not the context.
     pub fn attend_gathered(&self, call: GatheredAttention<'_>) -> Result<Tensor> {
+        if call.key_cache.device().is_vulkan() {
+            return Self::attend_gathered_vulkan(&call);
+        }
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         {
             let GatheredAttention {
@@ -2949,6 +2948,38 @@ impl PagedAttention {
             let _ = call;
             inference_tensor::bail!("gathered attention runs on CUDA only")
         }
+    }
+
+    // Vulkan's: the kept cells gathered into a compact cache, then its paged decode kernel a row a sequence over them
+    fn attend_gathered_vulkan(call: &GatheredAttention<'_>) -> Result<Tensor> {
+        let pages = call.compact_table.dim(1)?;
+        let gather = |cache: &Tensor| {
+            crate::cuda::qsa::qsa_gather_cells(cache, call.block_table, call.cells, pages)
+        };
+        let (k_cache, v_cache) = (gather(call.key_cache)?, gather(call.value_cache)?);
+        let params = call.sdpa_params;
+        if params.sinks.is_some() || params.softcap.is_some() {
+            inference_tensor::bail!("Vulkan's gathered attention takes no sinks or softcap");
+        }
+        let (rows, heads, _, d) = call.query.dims4()?;
+        // a quantized cache's rows are `(pages, heads, block_size, row)`, a float K `(pages, heads, d / x, block_size, x)`
+        let block_size = if call.key_cache.dtype() == DType::U8 {
+            call.key_cache.dim(2)?
+        } else {
+            call.key_cache.dim(3)?
+        };
+        let out = inference_tensor::vulkan::paged_decode(&inference_tensor::vulkan::PagedDecode {
+            q: &call.query.reshape((rows, heads, d))?.to_dtype(DType::F32)?,
+            window: None,
+            key_cache: &k_cache,
+            value_cache: &v_cache,
+            block_tables: call.compact_table,
+            context_lens: call.kept,
+            max_context: pages * block_size,
+            scale: params.softmax_scale,
+        })?;
+        out.to_dtype(call.query.dtype())?
+            .reshape((rows, heads, 1, d))
     }
 
     /// The cells a [`Self::attend_selected`] mask spans: the block tables' width, padded as fattn reads it.

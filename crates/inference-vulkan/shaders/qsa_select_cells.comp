@@ -1,0 +1,163 @@
+#version 450
+// QSA's kept cells, a workgroup a query row: the `k` complete blocks of `ratio` cells with the row's highest scores
+// among the blocks visible at its position (NaN lowest, ties to the earlier block), radix-selected, then their cells in
+// block order and the incomplete tail, into `width` slots, the slots past the last kept cell repeating the first. A
+// padding row (position QSA_PADDED_ROW) keeps cell 0; a row whose blocks all fit the budget keeps every cell up to it.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer S { float scores[]; };
+layout(std430, binding = 1) readonly buffer P { uint positions[]; };
+layout(std430, binding = 2) buffer C { uint cells[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_pool;
+    uint width;
+    uint k;
+    uint ratio;
+    uint scores_off;
+    uint positions_off;
+    uint cells_off;
+} pc;
+
+const uint THREADS = 256;
+const uint RADIX = 256;
+const uint DIGIT_BITS = 8;
+// consecutive blocks a thread takes a round of the in-order walk
+const uint ITEMS = 8;
+const uint PADDED_ROW = 0xffffffffu;
+
+shared uint histogram[RADIX];
+shared uint digit;
+shared uint remaining;
+shared uint scan_buf[THREADS];
+
+// monotonic in the float's order; NaN below every number
+uint ordered(float value) {
+    if (isnan(value)) {
+        return 0u;
+    }
+    uint bits = floatBitsToUint(value);
+    return (bits & 0x80000000u) != 0u ? ~bits : (bits ^ 0x80000000u);
+}
+
+// the exclusive prefix of `v` over the workgroup in thread order, and its total; every thread calls it
+uint exclusive_scan(uint v, out uint total) {
+    uint tid = gl_LocalInvocationID.x;
+    scan_buf[tid] = v;
+    barrier();
+    for (uint o = 1; o < THREADS; o <<= 1) {
+        uint add = tid >= o ? scan_buf[tid - o] : 0u;
+        barrier();
+        scan_buf[tid] += add;
+        barrier();
+    }
+    total = scan_buf[THREADS - 1];
+    uint inclusive = scan_buf[tid];
+    barrier();
+    return inclusive - v;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = pc.scores_off + row * pc.n_pool;
+    uint out_base = pc.cells_off + row * pc.width;
+    uint position = positions[pc.positions_off + row];
+    if (position == PADDED_ROW) {
+        for (uint t = tid; t < pc.width; t += THREADS) {
+            cells[out_base + t] = 0u;
+        }
+        return;
+    }
+    uint seen = position + 1;
+    uint complete = seen / pc.ratio;
+    uint visible = min(complete, pc.n_pool);
+    if (visible <= pc.k) {
+        for (uint t = tid; t < pc.width; t += THREADS) {
+            cells[out_base + t] = t < seen ? t : 0u;
+        }
+        return;
+    }
+
+    // the radix threshold: blocks keyed above `prefix` are chosen, and of those keyed equal the first `remaining`
+    uint prefix = 0u, prefix_mask = 0u;
+    if (tid == 0) {
+        remaining = pc.k;
+    }
+    for (int shift = 32 - int(DIGIT_BITS); shift >= 0; shift -= int(DIGIT_BITS)) {
+        histogram[tid] = 0u;
+        barrier();
+        for (uint i = tid; i < visible; i += THREADS) {
+            uint key = ordered(scores[base + i]);
+            if ((key & prefix_mask) == prefix) {
+                atomicAdd(histogram[(key >> shift) & (RADIX - 1)], 1u);
+            }
+        }
+        barrier();
+        if (tid == 0) {
+            uint above = 0u;
+            for (int b = int(RADIX) - 1; b >= 0; b--) {
+                if (above + histogram[b] >= remaining) {
+                    digit = uint(b);
+                    remaining -= above;
+                    break;
+                }
+                above += histogram[b];
+            }
+        }
+        barrier();
+        prefix |= digit << shift;
+        prefix_mask |= (RADIX - 1) << shift;
+    }
+    uint want = remaining;
+
+    // the chosen blocks in order: each one's rank among them is its slot
+    uint equal_before = 0u, picked_before = 0u;
+    for (uint start = 0; start < visible; start += THREADS * ITEMS) {
+        uint first = start + tid * ITEMS;
+        uint keys[ITEMS];
+        uint equal = 0u;
+        for (uint j = 0; j < ITEMS; j++) {
+            uint i = first + j;
+            keys[j] = i < visible ? ordered(scores[base + i]) : 0u;
+            equal += uint(i < visible && keys[j] == prefix);
+        }
+        uint equal_total;
+        uint before = equal_before + exclusive_scan(equal, equal_total);
+        bool picked[ITEMS];
+        uint count = 0u;
+        for (uint j = 0; j < ITEMS; j++) {
+            uint i = first + j;
+            bool eq = i < visible && keys[j] == prefix;
+            picked[j] = i < visible && (keys[j] > prefix || (eq && before < want));
+            before += uint(eq);
+            count += uint(picked[j]);
+        }
+        uint picked_total;
+        uint slot = picked_before + exclusive_scan(count, picked_total);
+        for (uint j = 0; j < ITEMS; j++) {
+            if (picked[j]) {
+                for (uint m = 0; m < pc.ratio; m++) {
+                    cells[out_base + slot * pc.ratio + m] = (first + j) * pc.ratio + m;
+                }
+                slot++;
+            }
+        }
+        equal_before += equal_total;
+        picked_before += picked_total;
+    }
+
+    // the incomplete tail after the k chosen blocks, then the first kept cell repeated
+    uint tail = complete * pc.ratio;
+    uint tail_len = seen - tail;
+    for (uint m = tid; m < tail_len; m += THREADS) {
+        cells[out_base + pc.k * pc.ratio + m] = tail + m;
+    }
+    memoryBarrierBuffer();
+    barrier();
+    uint first_cell = cells[out_base];
+    for (uint t = pc.k * pc.ratio + tail_len + tid; t < pc.width; t += THREADS) {
+        cells[out_base + t] = first_cell;
+    }
+}
