@@ -683,10 +683,14 @@ impl ExpertCachePlan<'_> {
             .loader
             .model_config(self.sizing.config)?
             .max_seq_len();
+        let host_kv = self
+            .paged_attn_config
+            .is_some_and(|cfg| cfg.kv_on_host && self.devices[0].is_cuda());
         Ok(params.with_max_seq_len(planned_offload_context(
             params.max_seq_len(),
             self.requested_context(),
             window,
+            host_kv,
         )))
     }
 
@@ -852,11 +856,17 @@ fn sizes_cache_to_context(
 
 // The context an offload plan keeps room for: a context-sized paged cache's own size (0 when none), else a usable
 // default within the model's window, and never less than the map's `max_seq_len`
-fn planned_offload_context(max_seq_len: usize, requested: usize, window: usize) -> usize {
-    let planned = if requested > 0 {
-        requested
-    } else {
-        PLANNED_OFFLOAD_CONTEXT.min(window)
+fn planned_offload_context(
+    max_seq_len: usize,
+    requested: usize,
+    window: usize,
+    host_kv: bool,
+) -> usize {
+    let planned = match (requested, host_kv) {
+        (0, false) => PLANNED_OFFLOAD_CONTEXT.min(window),
+        // a host K/V keeps a fixed block cache on the GPU however long the context: the whole window costs no more
+        (0, true) => window,
+        _ => requested,
     };
     max_seq_len.max(planned)
 }
@@ -1051,10 +1061,12 @@ pub(crate) fn resolve_map_setting(
             }
             _ => None,
         };
+        // experts leaving the GPU, by the planner or a requested cache: prompts then allocate beyond what is counted
         if (asked || !fits_resident)
             && let Some(cfg) = paged_attn_config.as_mut()
         {
-            cfg.base_device_memory_reservation_bytes += floor_overlap;
+            cfg.base_device_memory_reservation_bytes +=
+                floor_overlap + OFFLOAD_RUNTIME_RESERVE_BYTES;
         }
         if let Some(bytes) = floor_bytes
             && let Some(cfg) = paged_attn_config.as_mut()
@@ -1102,7 +1114,6 @@ pub(crate) fn resolve_map_setting(
                      (`--pa-context-len` or `--pa-memory-fraction` chooses)"
                 );
                 cfg.mem_gpu = crate::MemoryGpuConfig::ContextSize(tokens);
-                *cfg = cfg.with_base_device_memory_reservation(OFFLOAD_RUNTIME_RESERVE_BYTES)?;
                 let snapshots = cfg
                     .recurrent_snapshot_slots
                     .map_or(OFFLOAD_PREFIX_SNAPSHOTS, |slots| {
@@ -1943,12 +1954,15 @@ mod expert_slot_plan_tests {
     fn an_asked_context_replaces_the_planned_default() {
         let window = 256 * 1024;
         assert_eq!(
-            planned_offload_context(4096, 0, window),
+            planned_offload_context(4096, 0, window, false),
             PLANNED_OFFLOAD_CONTEXT
         );
-        assert_eq!(planned_offload_context(4096, 8192, window), 8192);
-        assert_eq!(planned_offload_context(4096, 0, 2048), 4096);
-        assert_eq!(planned_offload_context(65536, 8192, window), 65536);
+        assert_eq!(planned_offload_context(4096, 8192, window, false), 8192);
+        assert_eq!(planned_offload_context(4096, 0, 2048, false), 4096);
+        assert_eq!(planned_offload_context(65536, 8192, window, false), 65536);
+        // a host K/V plans the whole window unless a context was asked for
+        assert_eq!(planned_offload_context(4096, 0, window, true), window);
+        assert_eq!(planned_offload_context(4096, 8192, window, true), 8192);
     }
 
     const EXPERTS: usize = 256;
