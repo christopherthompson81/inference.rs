@@ -895,6 +895,40 @@ pub struct PagedDecode<'a> {
     pub scale: f32,
 }
 
+/// QSA's kept cells for each row of f32 `scores` `(rows, pools)` at its u32 position: the `k` best complete blocks of
+/// `ratio` cells then the tail, as u32 positions into `width` slots a row (as `inference_nn`'s `qsa_select_cells`).
+pub fn qsa_select_cells(
+    scores: &Tensor,
+    positions: &Tensor,
+    (k, ratio, width): (usize, usize, usize),
+) -> Result<Tensor> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::qsa_select_cells(scores, positions, (k, ratio, width));
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (scores, positions, k, ratio, width);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
+/// Each row's `cells` (u32 `(rows, width)`) copied out of a paged Vulkan cache, any of its layouts, through the row's
+/// u32 `table` row, into `blocks_per_row` pages a row of a compact cache of the same layout: row `r`'s cells fill pages
+/// `r * blocks_per_row..`, and the slots past its cells repeat its first one.
+pub fn qsa_gather_cells(
+    cache: &Tensor,
+    table: &Tensor,
+    cells: &Tensor,
+    blocks_per_row: usize,
+) -> Result<Tensor> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::qsa_gather_cells(cache, table, cells, blocks_per_row);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (cache, table, cells, blocks_per_row);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 pub fn paged_decode(op: &PagedDecode<'_>) -> Result<Tensor> {
     #[cfg(feature = "vulkan")]
     return crate::vulkan_backend::paged_decode(op);

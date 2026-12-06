@@ -2057,15 +2057,16 @@ impl Qwen3_5TextModel {
             (ple, hash)
         });
         let ple = ple.as_ref();
+        let device = &normal_loading_metadata.real_device;
         let qsa = cfg.qsa().filter(|_| {
             matches!(attention_mechanism, AttentionImplementation::PagedAttention)
-                && normal_loading_metadata.real_device.is_cuda()
+                && (device.is_cuda() || device.is_vulkan())
         });
         if cfg.supported_context_len(qsa.is_some()) < cfg.max_position_embeddings {
             tracing::warn!(
-                "QSA's sparse attention needs paged attention on a CUDA device; on {:?} the context is capped at {} \
-                 tokens, where it equals dense attention (the model's window is {})",
-                normal_loading_metadata.real_device.location(),
+                "QSA's sparse attention needs paged attention on a CUDA or Vulkan device; on {:?} the context is \
+                 capped at {} tokens, where it equals dense attention (the model's window is {})",
+                device.location(),
                 cfg.supported_context_len(false),
                 cfg.max_position_embeddings
             );

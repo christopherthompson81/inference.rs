@@ -29,6 +29,8 @@ layout(push_constant) uniform PushConstants {
     uint alpha_off;
     uint o_off;
     uint beta_off;
+    // a reduction over short rows: a thread a row, THREADS rows a workgroup
+    uint per_thread;
 } pc;
 
 const uint THREADS = 256;
@@ -75,12 +77,47 @@ float reduce(float v, uint idx, uint kind) {
     return r;
 }
 
+// a reduction of one short row by one thread, ties to the lower index as the workgroup's
+void reduce_alone(uint row) {
+    uint base = pc.x_off + row * pc.cols;
+    bool is_max = pc.op == MAX || pc.op == ARGMAX;
+    float v = LOAD(x[base]);
+    uint best = 0u;
+    for (uint c = 1; c < pc.cols; c++) {
+        float e = LOAD(x[base + c]);
+        if (pc.op == SUM) {
+            v += e;
+        } else if ((is_max && e > v) || (!is_max && e < v)) {
+            v = e;
+            best = c;
+        }
+    }
+#ifdef BF16
+    if (pc.op == ARGMAX || pc.op == ARGMIN) {
+        o[2 * (pc.o_off + row)] = uint16_t(best & 0xffffu);
+        o[2 * (pc.o_off + row) + 1] = uint16_t(best >> 16);
+    } else {
+        o[pc.o_off + row] = STORE(v);
+    }
+#else
+    o[pc.o_off + row] = pc.op == ARGMAX || pc.op == ARGMIN ? uintBitsToFloat(best) : v;
+#endif
+}
+
 void main() {
-    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint t = gl_LocalInvocationID.x;
+    if (pc.per_thread != 0) {
+        uint row = group * THREADS + t;
+        if (row < pc.rows) {
+            reduce_alone(row);
+        }
+        return;
+    }
+    uint row = group;
     if (row >= pc.rows) {
         return;
     }
-    uint t = gl_LocalInvocationID.x;
     uint base = pc.x_off + row * pc.cols;
     if (pc.op == RMS_NORM) {
         float s = 0.0;

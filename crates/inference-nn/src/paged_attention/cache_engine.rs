@@ -487,13 +487,17 @@ impl CacheEngine {
                 }
                 unsafe { Tensor::empty(shape, dtype, device) }
             };
-            // Vulkan's kernels read quantized caches as the HND rows CUDA's do, and float ones in vLLM's layout
-            let vulkan_quant = device.is_vulkan()
-                && matches!(
-                    cache_config.layer_type(layer_idx),
-                    PagedCacheType::Quant { .. }
-                );
-            let kv_cache_layout = if vulkan_quant {
+            // Vulkan's kernels read quantized caches as the HND rows CUDA's do, and float ones in vLLM's layout; the
+            // auxiliary layers (QSA's indexer) a row a cell, as their owner reads them
+            let auxiliary =
+                layer_idx >= model_config.num_layers() - model_config.auxiliary_paged_layers();
+            let vulkan_hnd = device.is_vulkan()
+                && (auxiliary
+                    || matches!(
+                        cache_config.layer_type(layer_idx),
+                        PagedCacheType::Quant { .. }
+                    ));
+            let kv_cache_layout = if vulkan_hnd {
                 KvCacheLayout::FlashInferHnd
             } else if matches!(requested_kv_cache_layout, KvCacheLayout::FlashInferHnd)
                 && !device.is_cuda()
