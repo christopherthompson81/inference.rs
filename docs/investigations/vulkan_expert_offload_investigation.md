@@ -232,3 +232,28 @@ short prompt: 55-58 tok/s   29,786 tokens: 47.4 tok/s   103,547 tokens: 41.7 tok
 ```
 (The 103K prompt reused the 30K one's cached prefix, so its prompt rate, 1,525 tok/s, is not a cold one.) A 30% slide
 over 100K: the segment pre-pass CUDA uses for long rows would recover part of it; not urgent.
+
+## Run 10 - 2026-12-07 18:30
+
+Question: does Vulkan's Qwen4 match CUDA's distributions? `unquantized_activation_forward` (the hyper-connection
+reads' Q8_0 projections, kept at f32 activations on CUDA: 8-bit activations there cost ~0.04 KLD, qwen4exp Run 33)
+returned `None` off CUDA, so Vulkan ran them at 8 bits.
+
+Measure (no KLD scorer on Vulkan): 8 chat prompts, 128 greedy tokens, top-20 logprobs on each backend; KL(CUDA ||
+Vulkan) over CUDA's top 20 at each position before the texts diverge (same context there). UD-IQ4_XS, q8 cache, the
+LAN server stopped (a first try beside it placed Vulkan's layers 1-39 on the CPU: discarded).
+```
+8-bit activations (before):   141 positions  KL mean 0.0457  median 0.0002  p90 0.1597  max 0.9969
+exact Q8_0 matvec on Vulkan:  172 positions  KL mean 0.0315  median 0.0001  p90 0.0648  max 1.0636
+```
+`mat_vec_exact_q8_0.comp`: Q8_0 weight times f32 activations, a workgroup a row. Three layouts timed on decode's two
+shapes (m=256 k=8192 and m=4 k=8192; the 8-bit kernel 9.6 / 9.3 us):
+```
+256 threads, a block each, 8-row shared reduction:  29.2 / 10.0 us   (decode 41 tok/s)
+64 threads, a block each in turn, subgroup sums:    22.2 / 9.9 us
+a value a thread:                                   67.3 / 68.1 us   (35 tok/s)
+8 threads a block, 4 values each (vec4 x):           8.7 / 7.3 us    decode 59.2 / 63.0 tok/s, prompt 1,834 tok/s
+```
+Faster than the 8-bit path, which also quantized the input first. A prompt's many rows go through the dequantized
+weight in f32. The rest of the gap to CUDA (mean 0.03) is not traced yet: attention, GDN and the MoE kernels differ by
+backend; a near-tie or two dominate the mean (max 1.06, median 0.0001).

@@ -230,6 +230,25 @@ pub struct Hyper<'a> {
     pub out: &'a Arc<Buffer>,
 }
 
+/// `y[m] = W x[m]` for up to [`MatVecExact::MAX_ROWS`] f32 activation rows against a Q8_0 `rows x cols` weight, the
+/// activations unquantized (`mat_vec_exact_q8_0.comp`): `y` `(x_rows, rows)` f32. The weight's offset is in u16s, the
+/// activations' in vec4s.
+pub struct MatVecExact<'a> {
+    pub rows: usize,
+    pub cols: usize,
+    pub x_rows: usize,
+    pub weights: At<'a>,
+    pub x: At<'a>,
+    pub y: &'a Arc<Buffer>,
+}
+
+impl MatVecExact<'_> {
+    pub const MAX_ROWS: usize = 8;
+}
+
+pub(crate) const EXACT_BINDINGS: usize = 3;
+pub(crate) const EXACT_PUSH_BYTES: u32 = 6 * 4;
+
 pub(crate) const HYPER_BINDINGS: usize = 4;
 pub(crate) const HYPER_PUSH_BYTES: u32 = 10 * 4;
 
@@ -517,6 +536,31 @@ impl Recorder<'_> {
             [op.rows as u32, 1, 1],
         );
         for buffer in [op.scores.0, op.positions.0, op.cells] {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn mat_vec_exact(&self, op: &MatVecExact<'_>) -> Result<()> {
+        if op.x_rows == 0 || op.x_rows > MatVecExact::MAX_ROWS || !op.cols.is_multiple_of(32) {
+            return Err(Error::Invalid(format!(
+                "an exact Q8_0 matvec of {} rows of {} columns",
+                op.x_rows, op.cols
+            )));
+        }
+        let bytes = words(&[op.rows, op.cols, op.x_rows, op.weights.1, op.x.1, 0])?;
+        let groups_x = grid_x(op.rows);
+        self.profile_shape(
+            || format!("m={} n={} k={}", op.rows, op.x_rows, op.cols),
+            op.rows * op.cols * op.x_rows,
+        );
+        self.context.kernels.mat_vec_exact_q8_0.dispatch(
+            self,
+            &[op.weights.0.buffer, op.x.0.buffer, op.y.buffer],
+            &bytes,
+            [groups_x as u32, op.rows.div_ceil(groups_x) as u32, 1],
+        );
+        for buffer in [op.weights.0, op.x.0, op.y] {
             self.retain(buffer.clone());
         }
         Ok(())
