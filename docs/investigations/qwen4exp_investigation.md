@@ -3427,3 +3427,25 @@ Implication: the build moves ~128 GB in (source 111, Hessians 17) and 43 GB out 
 the build is now I/O-bound, and GPU-side work will not shorten it. Faster: the drive on four lanes (slot or BIOS lane
 sharing), fewer bytes (a refine round's overlays from one read of each group, Hessians and the previous base left in the
 page cache now that the source reads go around it), or the output on another drive.
+
+## Run 115 - 2026-12-06 13:00
+
+Question: where should R4's freed VRAM go? `quant_sweep.py refine` from R4's types (refine_r4.json: experts' ladders
+IQ4_KSS..Q8_0, dense groups up to BF16), budget R4 + 4.4 GiB (47,969,437,817 B), GPTQ from hessians-4x with ggml-org's
+imatrix, both bases (wiki and held-out rust, 40 chunks each, the pairs' KLD averaged over the 80). Run in two parts:
+round 3's base ran the data disk full (base + next base + the round's overlays ~142 GB of 127); refine now evicts the
+largest cached overlays first, and the rest resumed from round 2's types.
+```
+round  base KLD   size (B)          taken (dKLD over the round's base, paired)
+1      0.03498    43,244,973,792    exps_gate_up IQ4_KS -> Q5_K   -0.00694 +/- 0.00091  +3,313,500,160
+2      0.02804    46,558,473,952    hc Q8_0 -> BF16               -0.00148 +/- 0.00069    +317,030,400
+3      0.02656    46,875,504,352    output Q6_K -> Q8_0           -0.00027 +/- 0.00004    +123,166,720
+4      0.02629    46,998,671,072    nothing beats twice its noise
+```
+R5 = R4 with routed gate/up at Q5_K, the hyper-connection projections at BF16, the head at Q8_0 (rules in
+Qwen4-35B-A3B-recipe/R5-rules.txt): KLD -25% against R4 for +3.75 GB. Left over 0.97 GB: down at Q6_K (-0.0021,
++1.43 GB) and gate/up at Q6_K (-0.0017, +2.85 GB) are next in line beyond the budget. The round-1 overlay table is the
+per-group attribution: the routed experts hold nearly all of it (gate/up Q5_K -0.0069 per 3.3 GB, down Q6_K -0.0021 per
+1.4 GB), then hc BF16 (-0.0016 per 0.3 GB); attention, ssm_out, shared experts and token_embd moves sit inside noise.
+Quantize time per round: round 1's builds 441 s (was ~1140 s), a whole round ~6-13 min.
+Next: R5's own KLD vs BF16 (full vocabulary) and on the 3090 with offload: fit, decode speed at 32K/262K/1M.
