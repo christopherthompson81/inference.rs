@@ -1053,7 +1053,13 @@ impl Engine {
         }
         if !truncate_sequence {
             return Err(Box::new(Response::ValidationError(
-                format!("Prompt sequence length is greater than {max_len}, perhaps consider using `truncate_sequence`?").into(),
+                format!(
+                    "the prompt's {} tokens exceed the {max_len}-token context the model was loaded with (a device or \
+                     setting can cap it below the model's window; the load log says which), perhaps consider using \
+                     `truncate_sequence`?",
+                    prompt_tokens.len()
+                )
+                .into(),
             )));
         }
         let prompt_len = prompt_tokens.len();

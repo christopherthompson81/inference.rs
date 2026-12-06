@@ -2063,8 +2063,9 @@ impl Qwen3_5TextModel {
         });
         if cfg.supported_context_len(qsa.is_some()) < cfg.max_position_embeddings {
             tracing::warn!(
-                "QSA's sparse attention runs on paged attention on CUDA: the context is capped at {} tokens, where it \
-                 equals dense attention (the model's window is {})",
+                "QSA's sparse attention needs paged attention on a CUDA device; on {:?} the context is capped at {} \
+                 tokens, where it equals dense attention (the model's window is {})",
+                normal_loading_metadata.real_device.location(),
                 cfg.supported_context_len(false),
                 cfg.max_position_embeddings
             );

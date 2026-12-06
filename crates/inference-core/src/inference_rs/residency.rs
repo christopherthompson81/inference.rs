@@ -47,7 +47,7 @@ pub fn is_memory_error(message: &str) -> bool {
         || m.contains("best-effort minimum")
         || m.contains("safely available")
         || m.contains("of usable capacity")
-        || m.contains("not enough memory")
+        || m.contains(inference_nn::paged_attention::KV_CACHE_NOT_ENOUGH_MEMORY)
 }
 
 fn same_device(a: &Device, b: &Device) -> bool {
