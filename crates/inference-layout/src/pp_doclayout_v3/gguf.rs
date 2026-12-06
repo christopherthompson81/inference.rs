@@ -9,11 +9,17 @@ use inference_tensor::safetensors::MmapedSafetensors;
 use inference_tensor::{DType, Device, Result, Shape, Tensor, bail};
 
 pub const ARCHITECTURE: &str = "pp_doclayout_v3";
+/// The layout models a GGUF here holds, by `general.architecture` (their `config.json` `model_type`) and name.
+pub const MODELS: [(&str, &str); 2] = [
+    (ARCHITECTURE, "PP-DocLayoutV3"),
+    (crate::pp_doclayout_v4::MODEL_TYPE, "PP-DocLayoutV4"),
+];
 const ARCHITECTURE_KEY: &str = "general.architecture";
+// BatchNorm's step counter (scalars in PP-DocLayoutV4's checkpoint), which only training reads
+const TRAINING_ONLY_SUFFIX: &str = "num_batches_tracked";
 const NAME_KEY: &str = "general.name";
-const MODEL_NAME: &str = "PP-DocLayoutV3";
-const CONFIG_KEY: &str = "pp_doclayout_v3.config";
-const PREPROCESSOR_CONFIG_KEY: &str = "pp_doclayout_v3.preprocessor_config";
+const CONFIG_SUFFIX: &str = "config";
+const PREPROCESSOR_CONFIG_SUFFIX: &str = "preprocessor_config";
 // llama.cpp's GGML_MAX_NAME is 64 with the terminating NUL; the HF names reach 88, so segments are shortened.
 const MAX_TENSOR_NAME: usize = 63;
 // whole dotted segments only, and no short form is a segment of the checkpoint, so the mapping inverts exactly
@@ -30,8 +36,9 @@ const SHORT_SEGMENTS: &[(&str, &str)] = &[
     ("bottlenecks", "btl"),
 ];
 
-/// The model's configs as JSON and its F32 weights, read from a GGUF `write_gguf` made.
+/// The model's architecture, its configs as JSON and its F32 weights, read from a GGUF `write_gguf` made.
 pub struct GgufCheckpoint {
+    pub architecture: String,
     pub config: String,
     pub preprocessor_config: String,
     pub weights: VarBuilder<'static>,
@@ -89,28 +96,49 @@ fn storage_dtype(dtype: GgmlDType, dims: &[usize]) -> GgmlDType {
     }
 }
 
-/// Writes the HF `PP-DocLayoutV3_safetensors` directory `dir` as one GGUF, its matrices and kernels in `dtype`.
+/// Writes the HF `PP-DocLayoutV3_safetensors` or `PP-DocLayoutV4_safetensors` directory `dir` as one GGUF, its
+/// matrices and kernels in `dtype`.
 pub fn write_gguf<W: Write + Seek>(dir: &Path, w: &mut W, dtype: GgmlDType) -> Result<()> {
     let read =
         |name: &str| std::fs::read_to_string(dir.join(name)).map_err(inference_tensor::Error::wrap);
+    let config = read("config.json")?;
+    // V3's config before transformers named it carries no model_type
+    let model_type = serde_json::from_str::<serde_json::Value>(&config)
+        .map_err(inference_tensor::Error::wrap)?["model_type"]
+        .as_str()
+        .unwrap_or(ARCHITECTURE)
+        .to_string();
+    let Some(&(architecture, _)) = MODELS.iter().find(|(a, _)| *a == model_type) else {
+        bail!("{model_type} is not a layout model this crate writes")
+    };
     // SAFETY: the weight file is mmapped read-only for the duration of the conversion.
     let st = unsafe { MmapedSafetensors::new(dir.join("model.safetensors"))? };
     let tensors = st
         .tensors()
         .into_iter()
+        .filter(|(name, _)| !name.ends_with(TRAINING_ONLY_SUFFIX))
         .map(|(name, _)| Ok((st.load(&name, &Device::Cpu)?, name)))
         .collect::<Result<Vec<_>>>()?;
     write_checkpoint(
         w,
-        read("config.json")?,
+        architecture,
+        config,
         read("preprocessor_config.json")?,
         tensors,
         dtype,
     )
 }
 
+fn model_name(architecture: &str) -> Option<&'static str> {
+    MODELS
+        .iter()
+        .find(|(a, _)| *a == architecture)
+        .map(|&(_, name)| name)
+}
+
 fn write_checkpoint<W: Write + Seek>(
     w: &mut W,
+    architecture: &str,
     config: String,
     preprocessor_config: String,
     weights: Vec<(Tensor, String)>,
@@ -135,15 +163,22 @@ fn write_checkpoint<W: Write + Seek>(
         ));
     }
     tensors.sort_by(|a, b| a.0.cmp(&b.0));
+    let Some(name) = model_name(architecture) else {
+        bail!("{architecture} is not a layout model this crate writes")
+    };
+    let (config_key, preprocessor_key) = (
+        format!("{architecture}.{CONFIG_SUFFIX}"),
+        format!("{architecture}.{PREPROCESSOR_CONFIG_SUFFIX}"),
+    );
     let values = [
         (
             ARCHITECTURE_KEY,
-            gguf_file::Value::String(ARCHITECTURE.into()),
+            gguf_file::Value::String(architecture.into()),
         ),
-        (NAME_KEY, gguf_file::Value::String(MODEL_NAME.into())),
-        (CONFIG_KEY, gguf_file::Value::String(config)),
+        (NAME_KEY, gguf_file::Value::String(name.into())),
+        (config_key.as_str(), gguf_file::Value::String(config)),
         (
-            PREPROCESSOR_CONFIG_KEY,
+            preprocessor_key.as_str(),
             gguf_file::Value::String(preprocessor_config),
         ),
     ];
@@ -155,16 +190,27 @@ fn write_checkpoint<W: Write + Seek>(
     gguf_file::write(w, &metadata, &tensors)
 }
 
+/// The layout architecture of the GGUF at `path`, from its header alone.
+pub fn gguf_architecture(path: &Path) -> Result<String> {
+    let file = std::fs::File::open(path).map_err(inference_tensor::Error::wrap)?;
+    let content = gguf_file::Content::read(&mut std::io::BufReader::new(file))?;
+    match content.metadata.get(ARCHITECTURE_KEY) {
+        Some(v) => v.to_string().cloned(),
+        None => bail!("not a layout GGUF: no {ARCHITECTURE_KEY}"),
+    }
+}
+
 /// Reads a GGUF `write_gguf` made, dequantizing every weight to F32 on `device`.
 pub fn read_gguf<R: Read + Seek>(r: &mut R, device: &Device) -> Result<GgufCheckpoint> {
     let content = gguf_file::Content::read(r)?;
     let text = |key: &str| match content.metadata.get(key) {
         Some(v) => v.to_string().cloned(),
-        None => bail!("not a {MODEL_NAME} GGUF: no {key}"),
+        None => bail!("not a layout GGUF: no {key}"),
     };
     let arch = text(ARCHITECTURE_KEY)?;
-    if arch != ARCHITECTURE {
-        bail!("GGUF architecture is {arch}, expected {ARCHITECTURE}")
+    if model_name(&arch).is_none() {
+        let known = MODELS.map(|(a, _)| a).join(", ");
+        bail!("GGUF architecture is {arch}, expected one of {known}")
     }
     let mut tensors = HashMap::with_capacity(content.tensor_infos.len());
     for name in content.tensor_infos.keys() {
@@ -172,8 +218,9 @@ pub fn read_gguf<R: Read + Seek>(r: &mut R, device: &Device) -> Result<GgufCheck
         tensors.insert(hf_name(name), t);
     }
     Ok(GgufCheckpoint {
-        config: text(CONFIG_KEY)?,
-        preprocessor_config: text(PREPROCESSOR_CONFIG_KEY)?,
+        config: text(&format!("{arch}.{CONFIG_SUFFIX}"))?,
+        preprocessor_config: text(&format!("{arch}.{PREPROCESSOR_CONFIG_SUFFIX}"))?,
+        architecture: arch,
         weights: VarBuilder::from_backend(
             Box::new(GgufWeights(tensors)),
             DType::F32,
@@ -216,7 +263,14 @@ mod tests {
 
     fn round_trip(weights: Vec<(Tensor, String)>, dtype: GgmlDType) -> Result<GgufCheckpoint> {
         let mut buf = std::io::Cursor::new(Vec::new());
-        write_checkpoint(&mut buf, "{}".into(), "[]".into(), weights, dtype)?;
+        write_checkpoint(
+            &mut buf,
+            ARCHITECTURE,
+            "{}".into(),
+            "[]".into(),
+            weights,
+            dtype,
+        )?;
         buf.set_position(0);
         read_gguf(&mut buf, &Device::Cpu)
     }

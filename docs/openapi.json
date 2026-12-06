@@ -8482,6 +8482,46 @@
           }
         }
       },
+      "LayoutCorrection": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Turned this many quarter turns counter-clockwise, exactly.",
+            "required": [
+              "quarter_turns"
+            ],
+            "properties": {
+              "quarter_turns": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Turned this many quarter turns counter-clockwise, exactly.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Resampled through this 3x3 page homography (row-major, page pixels to corrected pixels).",
+            "required": [
+              "homography"
+            ],
+            "properties": {
+              "homography": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "format": "double"
+                  }
+                },
+                "description": "Resampled through this 3x3 page homography (row-major, page pixels to corrected pixels)."
+              }
+            }
+          }
+        ],
+        "description": "How a straightened page's crops were corrected."
+      },
       "LayoutDetectRequest": {
         "type": "object",
         "description": "A page to find the layout regions of.",
@@ -8490,6 +8530,10 @@
           "image"
         ],
         "properties": {
+          "crops": {
+            "type": "boolean",
+            "description": "Return each region cut out of the page (white outside its outline) as a PNG `data:` URL, ready for a recognizer."
+          },
           "image": {
             "type": "string",
             "description": "The page image (PNG, JPEG, ...) as base64 or a `data:` URL."
@@ -8498,13 +8542,17 @@
             "type": "string",
             "description": "The layout model's id."
           },
+          "straighten": {
+            "type": "boolean",
+            "description": "Straighten the crops by the page's geometry (PP-DocLayoutV4), as PaddleOCR-VL's pipeline does with\n`use_layout_deform`: a turned page's crops are turned back, a tilted or keystoned one's resampled straight, a\nflat scan's left alone. Implies `crops`; a model without a geometry head gives plain crops."
+          },
           "threshold": {
             "type": [
               "number",
               "null"
             ],
             "format": "float",
-            "description": "Lowest score kept, 0 to 1; unset uses the model's own (PP-DocLayoutV3 0.5, DocLayout-YOLO 0.2)."
+            "description": "Lowest score kept, 0 to 1; unset uses the model's own (PP-DocLayoutV3 and V4 0.5, DocLayout-YOLO 0.2)."
           }
         },
         "additionalProperties": false
@@ -8517,6 +8565,28 @@
           "regions"
         ],
         "properties": {
+          "correction": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LayoutCorrection",
+                "description": "The correction `straighten` applied to the crops; absent when it left them plain."
+              }
+            ]
+          },
+          "geometry": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LayoutGeometry",
+                "description": "The page's geometry, from a model with a geometry head (PP-DocLayoutV4)."
+              }
+            ]
+          },
           "height": {
             "type": "integer",
             "format": "int32",
@@ -8535,9 +8605,46 @@
           }
         }
       },
+      "LayoutGeometry": {
+        "type": "object",
+        "description": "A page's geometry as PP-DocLayoutV4's deformation head estimates it.",
+        "required": [
+          "roll",
+          "roll_confidence",
+          "shear",
+          "kx",
+          "ky"
+        ],
+        "properties": {
+          "kx": {
+            "type": "number",
+            "format": "float",
+            "description": "Perspective (keystone) parameters, page-relative."
+          },
+          "ky": {
+            "type": "number",
+            "format": "float"
+          },
+          "roll": {
+            "type": "number",
+            "format": "float",
+            "description": "Degrees in [-180, 180) that would turn the page upright."
+          },
+          "roll_confidence": {
+            "type": "number",
+            "format": "float",
+            "description": "The rotation quadrant's probability."
+          },
+          "shear": {
+            "type": "number",
+            "format": "float",
+            "description": "Degrees."
+          }
+        }
+      },
       "LayoutRegion": {
         "type": "object",
-        "description": "One region of a page, in reading order (predicted by PP-DocLayoutV3, from the boxes' layout for DocLayout-YOLO).",
+        "description": "One region of a page, in reading order (predicted by PP-DocLayoutV3 or V4, from the boxes' layout for DocLayout-YOLO).",
         "required": [
           "label",
           "score",
@@ -8552,6 +8659,13 @@
               "format": "float"
             },
             "description": "`[x1, y1, x2, y2]` in image pixels."
+          },
+          "crop": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The region cut out of the page as a PNG `data:` URL, when `crops` or `straighten` asked for it."
           },
           "label": {
             "type": "string",

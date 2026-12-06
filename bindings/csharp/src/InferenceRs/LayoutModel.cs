@@ -14,15 +14,25 @@ public sealed record LayoutDetection(int ClassId, string Label, float Score, flo
 
 /// <summary>An 8-bit image in caller memory, copied during detection.</summary>
 /// <param name="Stride">Bytes per row; 0 means tightly packed.</param>
+/// <summary>A page's geometry as PP-DocLayoutV4's deformation head estimates it: the degrees in [-180, 180) that would turn
+/// the page upright, that quadrant's probability, shear in degrees, and keystone (kx, ky).</summary>
+public sealed record PageGeometry(float Roll, float RollConfidence, float Shear, float Kx, float Ky);
+
+/// <summary>A page's regions in reading order, its geometry (PP-DocLayoutV4 only), and each region's crop as PNG bytes when
+/// asked for.</summary>
+public sealed record LayoutPage(
+    IReadOnlyList<LayoutDetection> Detections, PageGeometry? Geometry, IReadOnlyList<byte[]>? Crops);
+
 public sealed record LayoutImage(byte[] Pixels, uint Width, uint Height, PixelFormat Format, uint Stride = 0);
 
-/// <summary>A document layout detector: PP-DocLayoutV3 or DocLayout-YOLO.</summary>
+/// <summary>A document layout detector: PP-DocLayoutV3, PP-DocLayoutV4 or DocLayout-YOLO.</summary>
 public sealed unsafe class LayoutModel : IDisposable
 {
-    /// <summary>Pass as a threshold to use the model's default (PP-DocLayoutV3 0.5, DocLayout-YOLO 0.2).</summary>
+    /// <summary>Pass as a threshold to use the model's default (PP-DocLayoutV3 and V4 0.5, DocLayout-YOLO 0.2).</summary>
     public const float DefaultThreshold = -1.0f;
 
     private const int BoxFloats = 4;
+    private const int GeometryFloats = 5;
 
     private readonly LayoutHandle _model;
 
@@ -67,6 +77,56 @@ public sealed unsafe class LayoutModel : IDisposable
 
     public IReadOnlyList<LayoutDetection> Detect(LayoutImage image, float threshold = DefaultThreshold) =>
         DetectBatch([image], threshold)[0];
+
+    /// <summary>One page's regions and geometry; with <paramref name="crops"/>, each region cut out of the page (white
+    /// outside its outline) as PNG bytes, and with <paramref name="straighten"/> those crops straightened by the page's
+    /// geometry as PaddleOCR-VL's pipeline does (turned back, or resampled straight when tilted or keystoned; implies
+    /// crops).</summary>
+    public LayoutPage DetectPage(
+        LayoutImage image, float threshold = DefaultThreshold, bool crops = false, bool straighten = false)
+    {
+        using var model = new Lease(_model);
+        using var native = new NativeArray<NativeImage>(1);
+        native.Pointer[0] = new NativeImage
+        {
+            Pixels = native.Bytes(image.Pixels),
+            Width = image.Width,
+            Height = image.Height,
+            Stride = image.Stride,
+            Format = (int)image.Format,
+        };
+        var status = NativeMethods.inference_layout_detect(model.Handle, native.Pointer, threshold, out var result);
+        InferenceException.ThrowIfFailed(status, nameof(NativeMethods.inference_layout_detect));
+        try
+        {
+            var detections = Read(result);
+            var values = new float[GeometryFloats];
+            int has;
+            fixed (float* outGeometry = values)
+            {
+                status = NativeMethods.inference_layout_result_geometry(result, out has, outGeometry);
+                InferenceException.ThrowIfFailed(status, nameof(NativeMethods.inference_layout_result_geometry));
+            }
+            var geometry = has != 0 ? new PageGeometry(values[0], values[1], values[2], values[3], values[4]) : null;
+            byte[][]? pngs = null;
+            if (crops || straighten)
+            {
+                pngs = new byte[detections.Count][];
+                for (var index = 0; index < pngs.Length; index++)
+                {
+                    status = NativeMethods.inference_layout_crop(
+                        native.Pointer, result, (nuint)index, straighten ? 1 : 0, out var blob);
+                    InferenceException.ThrowIfFailed(status, nameof(NativeMethods.inference_layout_crop));
+                    pngs[index] = Owned.TakeBlob(blob).Data;
+                }
+            }
+            return new LayoutPage(detections, geometry, pngs);
+        }
+        finally
+        {
+            NativeMethods.inference_layout_result_free(result);
+        }
+    }
 
     /// <summary>Detects on every image in one batched forward.</summary>
     public IReadOnlyList<IReadOnlyList<LayoutDetection>> DetectBatch(

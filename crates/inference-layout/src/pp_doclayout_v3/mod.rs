@@ -1,9 +1,9 @@
-mod backbone;
+pub(crate) mod backbone;
 pub mod config;
-mod decoder;
-mod encoder;
+pub(crate) mod decoder;
+pub(crate) mod encoder;
 pub mod gguf;
-mod model;
+pub(crate) mod model;
 pub mod outline;
 pub mod postprocess;
 pub mod preprocess;
@@ -22,11 +22,11 @@ pub use preprocess::Preprocessor;
 
 pub const DEFAULT_THRESHOLD: f32 = 0.5;
 
-fn parse_json<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
     serde_json::from_str(s).map_err(inference_tensor::Error::wrap)
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     parse_json(&std::fs::read_to_string(path).map_err(inference_tensor::Error::wrap)?)
 }
 
@@ -35,15 +35,8 @@ pub struct PPDocLayoutV3Detector {
     model: PPDocLayoutV3,
     preprocessor: Preprocessor,
     device: Device,
-    pool: Option<Pool>,
+    pool: Option<crate::DetectorPool>,
     labels: Vec<String>,
-}
-
-enum Pool {
-    /// The process-wide physical-core pool from `cpu_pool`.
-    Shared(&'static rayon::ThreadPool),
-    /// Set by `with_cpu_threads`.
-    Owned(rayon::ThreadPool),
 }
 
 impl PPDocLayoutV3Detector {
@@ -56,6 +49,13 @@ impl PPDocLayoutV3Detector {
         if path.is_file() {
             let file = std::fs::File::open(path).map_err(inference_tensor::Error::wrap)?;
             let ckpt = gguf::read_gguf(&mut std::io::BufReader::new(file), device)?;
+            if ckpt.architecture != gguf::ARCHITECTURE {
+                inference_tensor::bail!(
+                    "{} holds {}, not PP-DocLayoutV3 (`LayoutDetector::load` takes either)",
+                    path.display(),
+                    ckpt.architecture
+                )
+            }
             return Self::from_parts(
                 parse_json(&ckpt.config)?,
                 &parse_json(&ckpt.preprocessor_config)?,
@@ -85,11 +85,7 @@ impl PPDocLayoutV3Detector {
         let preprocessor = Preprocessor::new(pp_cfg);
         let labels = cfg.labels();
         let model = PPDocLayoutV3::new(cfg, (preprocessor.height, preprocessor.width), vb)?;
-        let pool = if device.is_cpu() {
-            crate::cpu_pool().map(Pool::Shared)
-        } else {
-            None
-        };
+        let pool = crate::DetectorPool::for_device(device);
         Ok(Self {
             model,
             preprocessor,
@@ -107,22 +103,14 @@ impl PPDocLayoutV3Detector {
     /// Gives this detector its own `threads`-thread CPU pool instead of the shared physical-core one; no-op off CPU.
     pub fn with_cpu_threads(mut self, threads: usize) -> Result<Self> {
         if self.device.is_cpu() {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads.max(1))
-                .build()
-                .map_err(inference_tensor::Error::wrap)?;
-            self.pool = Some(Pool::Owned(pool));
+            self.pool = Some(crate::DetectorPool::owned(threads)?);
         }
         Ok(self)
     }
 
     /// Runs `f` on the detector's CPU pool; wrap direct `model()` calls in this to get the same threading as `detect`.
     pub fn install<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
-        match &self.pool {
-            Some(Pool::Shared(pool)) => pool.install(f),
-            Some(Pool::Owned(pool)) => pool.install(f),
-            None => f(),
-        }
+        crate::DetectorPool::install(self.pool.as_ref(), f)
     }
 
     pub fn model(&self) -> &PPDocLayoutV3 {

@@ -1,4 +1,4 @@
-//! Convert a PP-DocLayoutV3 HF directory to GGUF; `PPDocLayoutV3Detector::load` and the C ABI take the result.
+//! Convert a PP-DocLayoutV3 or PP-DocLayoutV4 HF directory to GGUF; `LayoutDetector::load` and the C ABI take the result.
 
 use anyhow::{Result, bail};
 use clap::Parser;
@@ -7,7 +7,7 @@ use inference_tensor::quantized::GgmlDType;
 
 #[derive(Parser)]
 struct Args {
-    /// HF `PP-DocLayoutV3_safetensors` directory.
+    /// HF `PP-DocLayoutV3_safetensors` or `PP-DocLayoutV4_safetensors` directory.
     #[arg(long)]
     model: String,
     /// f32, f16 or q8_0 (bf16 and the 4/5-bit types move detections); vectors stay f32 either way.

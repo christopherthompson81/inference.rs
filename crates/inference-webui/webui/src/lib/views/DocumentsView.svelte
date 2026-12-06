@@ -74,6 +74,10 @@
   let current = $state(0);
   let pdf: PDFDocumentProxy | null = null;
   let textPrompt = $state("OCR:");
+  // read each region from the server's crop, straightened by the page's geometry (PP-DocLayoutV4), not the plain box
+  let straighten = $state(false);
+  // the server's crop of each region, beside the regions so an export never carries them
+  const regionCrops = new WeakMap<object, string>();
   let status = $state("");
   let busy = $state(false);
   let progress = $state<{ label: string; done: number; total: number } | null>(null);
@@ -337,8 +341,9 @@
           try {
             const blob = await ensureImage(index);
             if (layout) {
-              const result = await detectLayout(SLOTS.layout.id, await dataUrl(blob));
-              p.regions = result.regions.map((region) => ({ ...region, text: "" }));
+              const result = await detectLayout(SLOTS.layout.id, await dataUrl(blob), undefined, straighten);
+              p.regions = result.regions.map(({ crop: _, ...region }) => ({ ...region, text: "" }));
+              result.regions.forEach((region, i) => region.crop && regionCrops.set(p.regions[i], region.crop));
               p.text = "";
             }
             laidOut++;
@@ -384,7 +389,8 @@
           continue;
         }
         try {
-          const text = await readImage(SLOTS.ocr.id, crop(job.image, job.box), job.prompt, signal);
+          const cut = (job.region && regionCrops.get(job.region)) || crop(job.image, job.box);
+          const text = await readImage(SLOTS.ocr.id, cut, job.prompt, signal);
           if (!remaining.has(job.index)) continue;
           if (job.region) job.region.text = text;
           else pages[job.index].text = text;
@@ -562,6 +568,10 @@
         {#if busy}
           <button class={plain} onclick={() => controller?.abort()}>Cancel</button>
         {/if}
+        <label class="flex items-center gap-1 text-xs text-gray-500" title="Straighten each region by the page's tilt, keystone and quarter turn before reading it, as PaddleOCR-VL does with PP-DocLayoutV4 (other layout models read the plain box). Applies to pages laid out from now on.">
+          <input type="checkbox" bind:checked={straighten} />
+          Straighten
+        </label>
         <label class="flex items-center gap-1 text-xs text-gray-500" title="The prompt for text regions, and for the whole page when nothing was detected">
           Text prompt
           <input class="w-28 rounded-md border border-gray-300 bg-white px-2 py-1 text-xs dark:border-gray-700 dark:bg-gray-950" bind:value={textPrompt} />

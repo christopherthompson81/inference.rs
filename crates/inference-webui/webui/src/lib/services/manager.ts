@@ -132,12 +132,26 @@ export interface LayoutRegion {
   score: number;
   bbox: [number, number, number, number];
   polygon: [number, number][];
+  /** The region cut out of the page as a PNG data URL, when crops were asked for. */
+  crop?: string;
+}
+
+/** A page's geometry, from PP-DocLayoutV4: the degrees that would turn it upright, shear, and keystone. */
+export interface LayoutGeometry {
+  roll: number;
+  roll_confidence: number;
+  shear: number;
+  kx: number;
+  ky: number;
 }
 
 export interface LayoutResult {
   width: number;
   height: number;
   regions: LayoutRegion[];
+  geometry?: LayoutGeometry;
+  /** How `straighten` corrected the crops: quarter turns, or a page homography. */
+  correction?: { quarter_turns: number } | { homography: number[][] };
 }
 
 /** The OpenAI-style error a route answered with, or the status line when it gave none. */
@@ -316,8 +330,9 @@ export async function downloadModel(
 export const deleteModel = (target: { repo_id?: string; path?: string }) =>
   postJson<{ deleted: string; freed_bytes: number }>("v1/manager/delete", target);
 
-export const detectLayout = (model: string, image: string, threshold?: number) =>
-  postJson<LayoutResult>("v1/layout/detect", { model, image, threshold });
+/** `straighten` returns each region's crop, straightened by the page's geometry when the model estimates one. */
+export const detectLayout = (model: string, image: string, threshold?: number, straighten = false) =>
+  postJson<LayoutResult>("v1/layout/detect", { model, image, threshold, straighten });
 
 export interface TranscriptSegment {
   start: number;

@@ -3,6 +3,7 @@
 use std::ffi::{CStr, CString, c_char};
 use std::ptr::{null, null_mut};
 
+use inference_ffi::engine::{inference_blob_data, inference_blob_free, inference_blob_len};
 use inference_ffi::inference_status::{self, *};
 use inference_ffi::layout::*;
 use inference_ffi::*;
@@ -148,6 +149,16 @@ fn null_handles_are_safe() {
             inference_layout_result_polygon(null(), 0, null_mut(), null_mut()),
             INFERENCE_ERR_INVALID_ARGUMENT
         );
+        assert_eq!(
+            inference_layout_result_geometry(null(), null_mut(), null_mut()),
+            INFERENCE_ERR_INVALID_ARGUMENT
+        );
+        let mut blob = null_mut();
+        assert_eq!(
+            inference_layout_crop(null(), null(), 0, 1, &mut blob),
+            INFERENCE_ERR_INVALID_ARGUMENT
+        );
+        assert!(blob.is_null());
     }
 }
 
@@ -235,6 +246,69 @@ fn same(a: &[Detection], b: &[Detection]) {
         for (p, q) in x.bbox.iter().zip(&y.bbox) {
             assert!((p - q).abs() < 0.05, "{:?} vs {:?}", x.bbox, y.bbox);
         }
+    }
+}
+
+// Each region's crop comes back as a PNG of a sensible size, straightened or not; a V4 model also reports its geometry
+#[test]
+fn crops_through_the_abi() {
+    let Some((dir, rgb, w, h)) = fixture() else {
+        return;
+    };
+    unsafe {
+        let mut model = null_mut();
+        let (_n, cfg) = backend("cpu");
+        assert_eq!(
+            inference_layout_model_load(dir.as_ptr(), &cfg, &mut model),
+            INFERENCE_OK,
+            "{}",
+            last_error()
+        );
+        let img = inference_image {
+            pixels: rgb.as_ptr(),
+            width: w,
+            height: h,
+            stride: 0,
+            format: INFERENCE_PIXEL_RGB8,
+        };
+        let mut result = null_mut();
+        let st =
+            inference_layout_detect(model, &img, INFERENCE_LAYOUT_DEFAULT_THRESHOLD, &mut result);
+        assert_eq!(st, INFERENCE_OK, "{}", last_error());
+        let (mut has, mut geometry) = (-1i32, [f32::NAN; 5]);
+        assert_eq!(
+            inference_layout_result_geometry(result, &mut has, geometry.as_mut_ptr()),
+            INFERENCE_OK
+        );
+        assert!(has == 0 || has == 1);
+        if has == 1 {
+            assert!(geometry.iter().all(|v| v.is_finite()), "{geometry:?}");
+        }
+        let count = inference_layout_result_count(result);
+        assert!(count > 0);
+        for index in 0..count {
+            for straighten in [0, 1] {
+                let mut blob = null_mut();
+                let st = inference_layout_crop(&img, result, index, straighten, &mut blob);
+                assert_eq!(st, INFERENCE_OK, "{}", last_error());
+                let bytes =
+                    std::slice::from_raw_parts(inference_blob_data(blob), inference_blob_len(blob));
+                let crop = image::load_from_memory(bytes).expect("a PNG").to_rgb8();
+                assert!(
+                    crop.width() >= 1 && crop.width() <= w && crop.height() <= h,
+                    "{:?}",
+                    crop.dimensions()
+                );
+                inference_blob_free(blob);
+            }
+        }
+        let mut blob = null_mut();
+        assert_eq!(
+            inference_layout_crop(&img, result, count, 0, &mut blob),
+            INFERENCE_ERR_OUT_OF_RANGE
+        );
+        inference_layout_result_free(result);
+        inference_layout_model_free(model);
     }
 }
 

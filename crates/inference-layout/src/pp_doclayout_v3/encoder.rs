@@ -288,8 +288,57 @@ impl MaskFeatFpn {
 pub struct EncoderOutput {
     /// PAN outputs, finest stride first.
     pub feats: Vec<Tensor>,
-    /// `(b, num_prototypes, H/4, W/4)`
-    pub mask_feat: Tensor,
+    /// `(b, num_prototypes, H/4, W/4)`, when the encoder has a mask branch.
+    pub mask_feat: Option<Tensor>,
+}
+
+/// PP-DocLayoutV3's mask prototypes from the PAN outputs and the stride-4 backbone feature.
+struct MaskBranch {
+    feature_head: MaskFeatFpn,
+    lateral: ConvNorm,
+    out_conv: ConvNorm,
+    out_proj: inference_tensor::nn::Conv2d,
+}
+
+impl MaskBranch {
+    fn new(
+        cfg: &PPDocLayoutV3Config,
+        feat_c: usize,
+        mask_c: usize,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        let vbo = vb.pp("encoder_mask_output");
+        Ok(Self {
+            feature_head: MaskFeatFpn::new(
+                cfg.encoder_hidden_dim,
+                &cfg.feat_strides,
+                feat_c,
+                mask_c,
+                vb.pp("mask_feature_head"),
+            )?,
+            lateral: ConvNormSpec::new(cfg.x4_feat_dim, mask_c, 3)
+                .act(Activation::Silu)
+                .load(vb.pp("encoder_mask_lateral"))?,
+            out_conv: ConvNormSpec::new(mask_c, mask_c, 3)
+                .act(Activation::Silu)
+                .load(vbo.pp("base_conv"))?,
+            out_proj: inference_tensor::nn::conv2d(
+                mask_c,
+                cfg.num_prototypes,
+                1,
+                Default::default(),
+                vbo.pp("conv"),
+            )?,
+        })
+    }
+
+    fn forward(&self, pan: &[Tensor], x4_feat: &Tensor) -> Result<Tensor> {
+        let mask_feat = self.feature_head.forward(pan)?;
+        let (_, _, mh, mw) = mask_feat.dims4()?;
+        let mask_feat = mask_feat.upsample_bilinear2d(mh * 2, mw * 2, false)?;
+        let mask_feat = (mask_feat + self.lateral.forward(x4_feat)?)?;
+        self.out_proj.forward(&self.out_conv.forward(&mask_feat)?)
+    }
 }
 
 pub struct HybridEncoder {
@@ -298,10 +347,7 @@ pub struct HybridEncoder {
     fpn_blocks: Vec<CspRepLayer>,
     downsample_convs: Vec<ConvNorm>,
     pan_blocks: Vec<CspRepLayer>,
-    mask_feature_head: MaskFeatFpn,
-    mask_lateral: ConvNorm,
-    mask_out_conv: ConvNorm,
-    mask_out_proj: inference_tensor::nn::Conv2d,
+    mask: Option<MaskBranch>,
 }
 
 impl HybridEncoder {
@@ -352,40 +398,27 @@ impl HybridEncoder {
             );
             pan_blocks.push(CspRepLayer::new(cfg, vb.pp("pan_blocks").pp(i))?);
         }
-        let [feat_c, mask_c] = cfg.mask_feature_channels[..] else {
-            inference_tensor::bail!("mask_feature_channels must have two entries");
+        let mask = match cfg.mask_feature_channels[..] {
+            [] => None,
+            [feat_c, mask_c] => Some(MaskBranch::new(cfg, feat_c, mask_c, vb)?),
+            _ => inference_tensor::bail!("mask_feature_channels must have two entries or none"),
         };
-        let vbo = vb.pp("encoder_mask_output");
         Ok(Self {
             aifi,
             lateral_convs,
             fpn_blocks,
             downsample_convs,
             pan_blocks,
-            mask_feature_head: MaskFeatFpn::new(
-                h,
-                &cfg.feat_strides,
-                feat_c,
-                mask_c,
-                vb.pp("mask_feature_head"),
-            )?,
-            mask_lateral: ConvNormSpec::new(cfg.x4_feat_dim, mask_c, 3)
-                .act(Activation::Silu)
-                .load(vb.pp("encoder_mask_lateral"))?,
-            mask_out_conv: ConvNormSpec::new(mask_c, mask_c, 3)
-                .act(Activation::Silu)
-                .load(vbo.pp("base_conv"))?,
-            mask_out_proj: inference_tensor::nn::conv2d(
-                mask_c,
-                cfg.num_prototypes,
-                1,
-                Default::default(),
-                vbo.pp("conv"),
-            )?,
+            mask,
         })
     }
 
-    pub fn forward(&self, mut feats: Vec<Tensor>, x4_feat: &Tensor) -> Result<EncoderOutput> {
+    /// `x4_feat` is the stride-4 backbone feature the mask branch reads; `None` without one.
+    pub fn forward(
+        &self,
+        mut feats: Vec<Tensor>,
+        x4_feat: Option<&Tensor>,
+    ) -> Result<EncoderOutput> {
         for (lvl, aifi) in &self.aifi {
             feats[*lvl] = aifi.forward(&feats[*lvl])?;
         }
@@ -410,13 +443,13 @@ impl HybridEncoder {
             pan.push(self.pan_blocks[i].forward(&fused)?);
         }
 
-        let mask_feat = self.mask_feature_head.forward(&pan)?;
-        let (_, _, mh, mw) = mask_feat.dims4()?;
-        let mask_feat = mask_feat.upsample_bilinear2d(mh * 2, mw * 2, false)?;
-        let mask_feat = (mask_feat + self.mask_lateral.forward(x4_feat)?)?;
-        let mask_feat = self
-            .mask_out_proj
-            .forward(&self.mask_out_conv.forward(&mask_feat)?)?;
+        let mask_feat = match (&self.mask, x4_feat) {
+            (Some(mask), Some(x4)) => Some(mask.forward(&pan, x4)?),
+            (Some(_), None) => {
+                inference_tensor::bail!("the mask branch needs the stride-4 feature")
+            }
+            (None, _) => None,
+        };
         Ok(EncoderOutput {
             feats: pan,
             mask_feat,

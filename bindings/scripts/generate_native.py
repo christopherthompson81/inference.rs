@@ -20,7 +20,7 @@ INDENT = "    "
 PYTHON_LINE_LENGTH = 120
 CSHARP_LINE_LENGTH = 120
 # Pointers the header documents as arrays rather than single values; everything else follows the rules below.
-ARRAY_PARAMS = {"out_bbox", "out_results"}
+ARRAY_PARAMS = {"out_bbox", "out_geometry", "out_results"}
 OUT_PREFIX = "out_"
 CSHARP_STRUCT_PREFIX = "Native"
 

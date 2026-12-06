@@ -27,6 +27,8 @@ from ._layout import (
     LayoutDetection,
     LayoutImage,
     LayoutModel,
+    LayoutPage,
+    PageGeometry,
     PixelFormat,
 )
 from ._owned import Blob
@@ -46,8 +48,10 @@ __all__ = [
     "LayoutDetection",
     "LayoutImage",
     "LayoutModel",
+    "LayoutPage",
     "LoadProgress",
     "MediaAttachment",
+    "PageGeometry",
     "PixelFormat",
     "SkillFile",
     "Status",

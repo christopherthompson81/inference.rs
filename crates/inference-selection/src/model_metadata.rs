@@ -638,9 +638,10 @@ impl SupportedArch for MultimodalLoaderType {
                 examples: &[ex!("google/diffusiongemma-26B-A4B-it")],
             },
             Self::PaddleOcrVl => ArchMetadata {
-                families: &["PaddleOCR-VL 1.5", "PaddleOCR-VL 1.6"],
+                families: &["PaddleOCR-VL 1.5", "PaddleOCR-VL 1.6", "PaddleOCR-VL 1.8"],
                 modalities: &[Text, Vision],
                 examples: &[
+                    ex!("PaddlePaddle/PaddleOCR-VL-1.8", "1.8"),
                     ex!("PaddlePaddle/PaddleOCR-VL-1.6", "1.6"),
                     ex!("PaddlePaddle/PaddleOCR-VL-1.5", "1.5"),
                 ],

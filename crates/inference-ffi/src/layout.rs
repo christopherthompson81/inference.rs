@@ -40,6 +40,8 @@ pub struct inference_layout_model {
 pub struct inference_layout_result {
     detections: Vec<LayoutDetection>,
     labels: Arc<[CString]>,
+    /// The page's geometry, from a model with a geometry head.
+    geometry: Option<inference_layout::PageGeometry>,
 }
 
 /// Mirrors `inference_image`.
@@ -232,13 +234,14 @@ unsafe fn detect_into(
             .collect::<FfiResult<Vec<_>>>()?;
         let results = model
             .detector
-            .detect_batch(&rgb, threshold)
+            .detect_pages(&rgb, threshold)
             .map_err(|e| Failure::new(INFERENCE_ERR_RUNTIME, e.to_string()))?;
-        for (i, detections) in results.into_iter().enumerate() {
+        for (i, page) in results.into_iter().enumerate() {
             out.add(i)
                 .write(Box::into_raw(Box::new(inference_layout_result {
-                    detections,
+                    detections: page.detections,
                     labels: model.labels.clone(),
+                    geometry: page.geometry,
                 })));
         }
         Ok(())
@@ -361,6 +364,85 @@ pub unsafe extern "C" fn inference_layout_result_polygon(
             })?;
             write_opt(out_points, d.polygon.as_ptr().cast::<f32>());
             write_opt(out_count, d.polygon.len());
+            Ok(())
+        })
+    }
+}
+
+/// Values `inference_layout_result_geometry` writes.
+const GEOMETRY_VALUES: usize = 5;
+const PNG_MIME: &str = "image/png";
+
+/// Safety: `result` is a live handle; `out_has` is NULL or valid; `out_geometry` is NULL or valid for 5 floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn inference_layout_result_geometry(
+    result: *const inference_layout_result,
+    out_has: *mut i32,
+    out_geometry: *mut f32,
+) -> inference_status {
+    unsafe {
+        guard(|| {
+            let result = result
+                .as_ref()
+                .ok_or_else(|| Failure::invalid("result is NULL"))?;
+            write_opt(out_has, i32::from(result.geometry.is_some()));
+            if let (Some(g), false) = (result.geometry, out_geometry.is_null()) {
+                let values: [f32; GEOMETRY_VALUES] =
+                    [g.roll, g.roll_confidence, g.shear, g.kx, g.ky];
+                std::ptr::copy_nonoverlapping(values.as_ptr(), out_geometry, GEOMETRY_VALUES);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Safety: `image` points to a valid `inference_image` (the page `result` came from); `result` is a live handle;
+/// `out_blob` is valid for a write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn inference_layout_crop(
+    image: *const inference_image,
+    result: *const inference_layout_result,
+    index: usize,
+    straighten: i32,
+    out_blob: *mut *mut crate::engine::inference_blob,
+) -> inference_status {
+    unsafe {
+        guard(|| {
+            if out_blob.is_null() {
+                return Err(Failure::invalid("out_blob is NULL"));
+            }
+            out_blob.write(std::ptr::null_mut());
+            let image = image
+                .as_ref()
+                .ok_or_else(|| Failure::invalid("image is NULL"))?;
+            let result = result
+                .as_ref()
+                .ok_or_else(|| Failure::invalid("result is NULL"))?;
+            let region = result.detections.get(index).ok_or_else(|| {
+                Failure::new(
+                    INFERENCE_ERR_OUT_OF_RANGE,
+                    format!("detection {index} of {}", result.detections.len()),
+                )
+            })?;
+            let page = to_rgb(image)?;
+            let correction = (straighten != 0)
+                .then_some(result.geometry.as_ref())
+                .flatten()
+                .and_then(|g| {
+                    inference_layout::rectify::plan_page_correction(
+                        page.dimensions(),
+                        g,
+                        &inference_layout::rectify::CorrectionThresholds::default(),
+                    )
+                });
+            let crop = inference_layout::rectify::crop_region(&page, region, correction.as_ref());
+            let mut png = Vec::new();
+            image::DynamicImage::ImageRgb8(crop)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .map_err(|e| {
+                    Failure::new(INFERENCE_ERR_RUNTIME, format!("encoding the crop: {e}"))
+                })?;
+            out_blob.write(crate::engine::blob_handle(png, PNG_MIME.to_string()));
             Ok(())
         })
     }

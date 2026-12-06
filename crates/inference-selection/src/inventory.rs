@@ -33,8 +33,9 @@ const HF_DEFAULT_REF: &str = "main";
 const PROJECTOR_GGUF_TYPE: &str = "mmproj";
 const IMATRIX_GGUF_TYPE: &str = "imatrix";
 const PROJECTOR_GGUF_ARCHITECTURE: &str = "clip";
-// inference_layout's `model_type` and GGUF `general.architecture`; that crate's kernels are too heavy to depend on here
+// inference_layout's `model_type`s and GGUF `general.architecture`s; that crate's kernels are too heavy to depend on here
 const LAYOUT_ARCHITECTURE: &str = "pp_doclayout_v3";
+const LAYOUT_ARCHITECTURES: [&str; 2] = [LAYOUT_ARCHITECTURE, "pp_doclayout_v4"];
 // DocLayout-YOLO ships one `torch.save` checkpoint named for the model, with no config beside it
 const DOCLAYOUT_YOLO_ARCHITECTURE: &str = "doclayout_yolo";
 const DOCLAYOUT_YOLO_EXTENSION: &str = "pt";
@@ -653,7 +654,11 @@ fn gguf_models_in(
                 quant_label(stem.trim_end_matches(".gguf")).or(facts.dominant_dtype);
             if facts.projector {
                 model.kind = Some(InventoryKind::Projector);
-            } else if facts.architecture.as_deref() == Some(LAYOUT_ARCHITECTURE) {
+            } else if facts
+                .architecture
+                .as_deref()
+                .is_some_and(|arch| LAYOUT_ARCHITECTURES.contains(&arch))
+            {
                 model.kind = Some(InventoryKind::Layout);
             } else if facts
                 .architecture
@@ -764,7 +769,10 @@ fn dir_model(dir: &Path, origin: Origin<'_>) -> InventoryModel {
         model.kv_profile = config_kv_fingerprint(&config)
             .and_then(|fingerprint| kv_profile_name(&fingerprint))
             .map(str::to_string);
-        if config["model_type"].as_str() == Some(LAYOUT_ARCHITECTURE) {
+        if config["model_type"]
+            .as_str()
+            .is_some_and(|model_type| LAYOUT_ARCHITECTURES.contains(&model_type))
+        {
             model.kind = Some(InventoryKind::Layout);
             return model;
         }
@@ -1109,6 +1117,18 @@ mod tests {
             &dir.path().join("layout-detector.gguf"),
             &[("general.architecture", text(LAYOUT_ARCHITECTURE))],
         );
+        let quads = dir.path().join("quad-layout-detector");
+        fs::create_dir(&quads).unwrap();
+        fs::write(
+            quads.join("config.json"),
+            r#"{"model_type": "pp_doclayout_v4"}"#,
+        )
+        .unwrap();
+        fs::write(quads.join("model.safetensors"), b"").unwrap();
+        write_gguf(
+            &dir.path().join("quad-layout-detector.gguf"),
+            &[("general.architecture", text(LAYOUT_ARCHITECTURES[1]))],
+        );
         let yolo = dir.path().join("DocLayout-YOLO-DocStructBench");
         fs::create_dir(&yolo).unwrap();
         fs::write(yolo.join("doclayout_yolo_docstructbench_imgsz1024.pt"), b"").unwrap();
@@ -1120,6 +1140,8 @@ mod tests {
         for name in [
             "layout-detector",
             "layout-detector.gguf",
+            "quad-layout-detector",
+            "quad-layout-detector.gguf",
             "DocLayout-YOLO-DocStructBench",
         ] {
             let model = by_name(&scan, name);
