@@ -334,3 +334,18 @@ items 1-4:  63.7 68.8 65.9 67.8 64.2 61.2   mean 65.3 tok/s   (+5%; SM 1950-1965
 ~1-1.5 ms of kernel time a token saved, ~0.7 ms of wall: with the GPU near 13 ms a token and the recording thread
 near 10 ms of CPU (Run 13), the two overlap imperfectly and both now bound the token. Beyond kernel work, the
 lever is the host: fewer, cheaper recordings, or recording a decode step once and resubmitting it.
+
+## Run 15 - 2026-12-08 00:00
+
+The router (`moe_router.comp`): 8 picks of 256 experts as 8 workgroup-wide argmaxes over 128 threads, ~24 barriers a
+token a layer. Now 32 threads, each owning the experts `e % 32 == t` (its flags, its scores), so only the reductions
+cross threads: by subgroup ops alone where the workgroup is one subgroup, through shared memory where it spans several
+(subgroups narrower than 32). `the_vulkan_router_routes_as_the_cpu_does` passes. Alternated, three rounds:
+```
+items 1-4:            62.8 64.1 59.3 60.5 61.6 63.2   mean 61.9 tok/s
+items 1-4 + router:   65.7 69.4 63.5 69.2 62.2 64.2   mean 65.7 tok/s   (+6%)
+```
+The same items-1-4 binary read 65.3 in Run 14's session: sessions drift by ~5%, so only alternated runs compare.
+The profiler, run after, still shows the router at 18.2 us and GDN, Q5_K at ~2x Run 13: a dispatch's timestamp
+interval includes the barrier and queue gaps before it, so its per-kernel times overstate small kernels. Use it to
+rank, not to measure a change.

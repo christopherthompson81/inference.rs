@@ -1,11 +1,12 @@
 #version 450
 // Top-k MoE routing a token a workgroup, as inference_nn's CPU router: scores (raw, softmax or sigmoid of the clipped
 // logits), the selection bias added for choosing only, the top k by a stable descending order (ties to the lower
-// expert), their weights (the scores, or a softmax or sigmoid of their logits), renormalized and scaled. The scores
-// and each pick's argmax run over the workgroup.
+// expert), their weights (the scores, or a softmax or sigmoid of their logits), renormalized and scaled. A thread owns
+// the experts e with e % THREADS == it, so only the reductions cross threads: by subgroup ops alone where the
+// workgroup is one subgroup (a decode token's 8 picks once took ~24 barriers), through shared memory otherwise.
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-layout(local_size_x = 128) in;
+layout(local_size_x = 32) in;
 
 layout(std430, binding = 0) readonly buffer L { float logits[]; };
 layout(std430, binding = 1) readonly buffer Bias { float bias[]; };
@@ -28,7 +29,7 @@ layout(push_constant) uniform PushConstants {
     uint logits_off;
 } pc;
 
-const uint THREADS = 128;
+const uint THREADS = 32;
 const uint MAX_EXPERTS = 1024;
 const uint MAX_TOP_K = 32;
 const uint NONE = 0xffffffffu;
@@ -39,19 +40,20 @@ const uint SIGMOID = 2;
 shared float logit[MAX_EXPERTS];
 shared float score[MAX_EXPERTS];
 shared bool taken[MAX_EXPERTS];
-shared float red_v[THREADS];
-shared uint red_i[THREADS];
-// a subgroup's best, at most THREADS subgroups (one-lane subgroups)
+// a subgroup's result where the workgroup spans several (subgroups narrower than THREADS)
 shared float sg_v[THREADS];
 shared uint sg_i[THREADS];
-shared uint chosen[MAX_TOP_K];
 
-// the workgroup's largest `v` and its index, the lower index among equals; NONE indices lose: a subgroup's max and its
-// lowest index at that max, then the subgroups' in shared memory
+// the workgroup's largest `v` and its index, the lower index among equals; NONE indices lose
 void best(float v, uint i, out float bv, out uint bi) {
     bool valid = i != NONE;
     float top = subgroupMax(valid ? v : -1.0 / 0.0);
     uint top_i = subgroupMin(valid && v == top ? i : NONE);
+    if (gl_NumSubgroups == 1) {
+        bv = top;
+        bi = top_i;
+        return;
+    }
     if (subgroupElect()) {
         sg_v[gl_SubgroupID] = top;
         sg_i[gl_SubgroupID] = top_i;
@@ -67,6 +69,23 @@ void best(float v, uint i, out float bv, out uint bi) {
         }
     }
     barrier();
+}
+
+float total_of(float v) {
+    float sum = subgroupAdd(v);
+    if (gl_NumSubgroups == 1) {
+        return sum;
+    }
+    if (subgroupElect()) {
+        sg_v[gl_SubgroupID] = sum;
+    }
+    barrier();
+    float total = 0.0;
+    for (uint g = 0; g < gl_NumSubgroups; g++) {
+        total += sg_v[g];
+    }
+    barrier();
+    return total;
 }
 
 void main() {
@@ -97,21 +116,12 @@ void main() {
         score[e] = s;
     }
     if (pc.score_fn == SOFTMAX) {
-        red_v[t] = total;
-        barrier();
-        for (uint s = THREADS / 2; s > 0; s >>= 1) {
-            if (t < s) {
-                red_v[t] += red_v[t + s];
-            }
-            barrier();
-        }
-        total = red_v[0];
-        barrier();
+        total = total_of(total);
         for (uint e = t; e < pc.experts; e += THREADS) {
             score[e] /= total;
         }
     }
-    barrier();
+    uint chosen[MAX_TOP_K];
     for (uint j = 0; j < pc.top_k; j++) {
         float v = 0.0;
         uint idx = NONE;
@@ -123,12 +133,14 @@ void main() {
             }
         }
         best(v, idx, bv, bi);
-        if (t == 0) {
-            chosen[j] = bi;
+        chosen[j] = bi;
+        // only the owner reads an expert's flag
+        if (bi % THREADS == t) {
             taken[bi] = true;
         }
-        barrier();
     }
+    // thread 0 reads the picks' logits and scores, which other threads wrote
+    barrier();
     if (t != 0) {
         return;
     }
