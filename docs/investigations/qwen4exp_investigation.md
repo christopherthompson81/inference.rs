@@ -3343,3 +3343,25 @@ GPTQ is worth ~10%, as the R3 ablation said (-9.1% wiki). Load-time recipe: `qwe
 swaps it for the cached recipe. First load 165 s (141 s building), second 13 s; the cached file is byte-identical to the
 manual build. A first try checked `GgmlDType as u32` against GGUF file ids (BF16 30): the enum's BF16 is 2, so no file
 qualified; the check matches variants now, with a test that writes small GGUFs.
+
+## Run 111 - 2026-12-06 04:30
+
+Question: refine on R4 (R4 + 4.4 GiB budget) looked like hours; what does its streamed scorer spend time on?
+One round 1 pass (R4 + 18 candidates, wiki 40x512): 309 s, GPU ~11% busy. Layer 2 took 94 s, the rest ~4.7 s each.
+- Layer 2 (index 1) holds the PLE. ggml-org's GGUF pads the n-gram table to 160,003,584 rows; the hash reads
+  160,003,200, and the exact-dims check rejected the mapping, so every build of the layer copied the 20 GB table (5.9 s;
+  13 candidates rebuild it). Every GGUF load did the same: the serve-time "~20 GB of host RAM for the n-gram table" was
+  this copy. Now a table with at least the hash's rows maps in place: 309 -> 228 s, no-candidate pass 19 -> 11 s.
+- States: 19 sets of 40x512x2048x4 exceed the fixed 4 GiB budget, so every layer moved them host <-> GPU per chunk. The
+  budget is now free device memory less 6 GiB: 228 -> 161 s.
+- Candidate layer builds ran serially in the loop (634 at 84 ms = 53 s); now the next one builds on a thread while the
+  current runs: 161 -> 115 s (wait 9 s). Candidate scores identical to the serial run.
+What is left: 115 s = forward ~73 s (GDN 56, attention 13, MoE), scoring 19 s, model layer builds 8 s, startup.
+
+Separate finding, unresolved: the model's own score is not reproducible run to run, and only its chunk 0 moves
+(0.049110 / 0.049208 / 0.049785 over runs; +0.0237 on chunk 0 in the first 18-candidate pass, which moved its mean by
+0.0006, half refine's acceptance threshold, biasing every paired delta alike). Every candidate is bit-identical across
+runs. Ruled out: the layers (per-layer state checksums of chunks 0 and 1 identical across runs), the head's dequantize,
+the reference decode and the final mixer's load (a device sync after each does not help), the MoE MMQ activation
+workspace (zeroing it does not help). compute-sanitizer initcheck reports uninitialized reads in mul_mat_q<IQ4_KS>
+(stopped at the 20-report limit inside layer 1, ~136 s a layer under the tool); not yet tied to the chunk-0 drift.
