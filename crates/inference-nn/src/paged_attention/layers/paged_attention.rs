@@ -1159,11 +1159,12 @@ impl PagedAttention {
     }
 
     fn build_forward_ctx<'a>(&self, setup: PagedForwardSetup<'a>) -> Result<PagedForwardCtx<'a>> {
-        let slot_mapping_full = setup
-            .input_metadata
-            .slot_mappings
-            .get(&setup.tensors.query.device().location())
-            .unwrap();
+        // a windowed layer of a model with a sliding group writes into its own pool's blocks
+        let slots = match &setup.input_metadata.sliding_slot_mappings {
+            Some(sliding) if setup.sdpa_params.sliding_window.is_some() => sliding,
+            _ => &setup.input_metadata.slot_mappings,
+        };
+        let slot_mapping_full = slots.get(&setup.tensors.query.device().location()).unwrap();
         let dims = slot_mapping_full.dims();
         let slot_mapping = if dims.len() > 1 {
             slot_mapping_full.flatten(0, dims.len() - 1)?
@@ -2833,8 +2834,11 @@ impl PagedAttention {
                 .as_ref()
                 .ok_or_else(|| inference_tensor::Error::msg("a tree attention step has no tree"))?;
             let device = query.device();
-            let slots =
-                resolve_tensor_for_device(&input_metadata.slot_mappings, device, "slot_mappings")?;
+            let slots = match &input_metadata.sliding_slot_mappings {
+                Some(sliding) if sdpa_params.sliding_window.is_some() => sliding,
+                _ => &input_metadata.slot_mappings,
+            };
+            let slots = resolve_tensor_for_device(slots, device, "slot_mappings")?;
             self.write_rows(key, value, key_cache, value_cache, &slots)?;
             tree.record_kv(crate::speculative::TreeKvRows {
                 key: key.clone(),

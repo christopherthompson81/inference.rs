@@ -12,6 +12,9 @@
 use std::collections::HashMap;
 
 use super::block_hash::BlockHash;
+
+/// A [`KVCacheManager::sliding_map`] entry for a block outside every window: its layers read nothing there.
+pub const NO_SLIDING_BLOCK: u32 = u32::MAX;
 use super::block_pool::{BlockPool, PrefixBlockRetention};
 
 /// Result of `get_computed_blocks`: cached block IDs and how many tokens they cover.
@@ -24,6 +27,91 @@ pub struct ComputedBlocks {
     /// Number of tokens covered by the cached blocks.
     /// Always a multiple of `block_size`.
     pub num_computed_tokens: usize,
+}
+
+/// A sliding group's side: a pool of its own and each request's blocks there, one a block of the request's sequence
+/// as its whole-context blocks are; the blocks before its last `keep_blocks` go back to the pool, their entries the
+/// pool's null block. The group's layers attend only a window, which those last blocks hold.
+struct SlidingSide {
+    pool: BlockPool,
+    keep_blocks: usize,
+    req_to_blocks: HashMap<usize, Vec<usize>>,
+    // whole-context block id -> the sliding block holding the same positions (`NO_SLIDING_BLOCK` outside a window):
+    // a sequence's blocks are its own while prefix reuse is off, so one map serves every sequence
+    map: Vec<u32>,
+}
+
+impl SlidingSide {
+    // the blocks `request_id` holds that fall before its window once it is `num_blocks` long
+    fn releasable(&self, request_id: usize, num_blocks: usize) -> usize {
+        let null = self.pool.null_block_id();
+        self.req_to_blocks.get(&request_id).map_or(0, |blocks| {
+            let before = num_blocks
+                .saturating_sub(self.keep_blocks)
+                .min(blocks.len());
+            blocks[..before].iter().filter(|&&b| b != null).count()
+        })
+    }
+
+    // the new blocks `request_id` takes to grow to `num_blocks`: those inside its window (the ones before it are null)
+    fn new_blocks(&self, request_id: usize, num_blocks: usize) -> usize {
+        let held = self.req_to_blocks.get(&request_id).map_or(0, Vec::len);
+        num_blocks.saturating_sub(held.max(num_blocks.saturating_sub(self.keep_blocks)))
+    }
+
+    // whether `request_id` can grow to `num_blocks` blocks, its blocks before the window released first
+    fn can_grow(&self, request_id: usize, num_blocks: usize) -> bool {
+        self.new_blocks(request_id, num_blocks)
+            <= self.pool.num_free_blocks() + self.releasable(request_id, num_blocks)
+    }
+
+    // `request_id` grown to `num_blocks` blocks (checked by `can_grow`): its blocks before the window go back to the
+    // pool first, then the window's new ones are taken, so a sequence never holds more than its window's
+    fn grow(&mut self, request_id: usize, num_blocks: usize) {
+        let null = self.pool.null_block_id();
+        let first_kept = num_blocks.saturating_sub(self.keep_blocks);
+        let new = self.new_blocks(request_id, num_blocks);
+        let blocks = self.req_to_blocks.entry(request_id).or_default();
+        let mut released = Vec::new();
+        for block in blocks.iter_mut().take(first_kept) {
+            if *block != null {
+                released.push(std::mem::replace(block, null));
+            }
+        }
+        if !released.is_empty() {
+            self.pool.free_blocks(&released);
+        }
+        while blocks.len() < first_kept {
+            blocks.push(null);
+        }
+        if new > 0 {
+            let fresh = self
+                .pool
+                .get_new_blocks(new)
+                .expect("the sliding pool's capacity was checked");
+            blocks.extend(fresh);
+        }
+    }
+
+    // `request_id`'s blocks past its first `num_blocks` released (a speculative path's lookahead), or all of them
+    fn trim(&mut self, request_id: usize, num_blocks: Option<usize>) {
+        let null = self.pool.null_block_id();
+        let removed = match num_blocks {
+            Some(keep) => match self.req_to_blocks.get_mut(&request_id) {
+                Some(blocks) if keep < blocks.len() => blocks.drain(keep..).collect(),
+                _ => Vec::new(),
+            },
+            None => self.req_to_blocks.remove(&request_id).unwrap_or_default(),
+        };
+        let live = removed
+            .into_iter()
+            .rev()
+            .filter(|&block| block != null)
+            .collect::<Vec<_>>();
+        if !live.is_empty() {
+            self.pool.free_blocks(&live);
+        }
+    }
 }
 
 /// Per-request block allocation state.
@@ -53,6 +141,7 @@ pub struct KVCacheManager {
     /// Per-request block tracking.
     req_to_blocks: HashMap<usize, RequestBlocks>,
     total_reserved_blocks: usize,
+    sliding: Option<SlidingSide>,
 }
 
 impl KVCacheManager {
@@ -77,7 +166,90 @@ impl KVCacheManager {
             kv_cache_group_ids,
             req_to_blocks: HashMap::new(),
             total_reserved_blocks: 0,
+            sliding: None,
         }
+    }
+
+    /// A manager whose sliding group keeps its blocks in a pool of `blocks` of its own, each request keeping its last
+    /// `keep_blocks` there ([`super::sliding_blocks_per_sequence`]). Prefix reuse waits on the group's blocks being
+    /// cached too, so it stays off for now.
+    pub fn with_sliding(mut self, blocks: usize, keep_blocks: usize) -> Self {
+        let full_blocks = self.block_pool.num_gpu_blocks();
+        self.sliding = Some(SlidingSide {
+            pool: BlockPool::new(blocks, false, self.block_size),
+            keep_blocks,
+            req_to_blocks: HashMap::new(),
+            map: vec![NO_SLIDING_BLOCK; full_blocks],
+        });
+        self
+    }
+
+    /// Each whole-context block's sliding block ([`NO_SLIDING_BLOCK`] outside every window), for the metadata to
+    /// translate the windowed layers' tables and slots through; `None` without a sliding group.
+    pub fn sliding_map(&self) -> Option<&[u32]> {
+        self.sliding.as_ref().map(|side| side.map.as_slice())
+    }
+
+    // `request_id`'s sliding blocks from index `from` on, written into the map against its whole-context blocks
+    fn map_sliding(&mut self, request_id: usize, from: usize) {
+        let (Some(side), Some(req)) = (&mut self.sliding, self.req_to_blocks.get(&request_id))
+        else {
+            return;
+        };
+        let null = side.pool.null_block_id();
+        let Some(sliding) = side.req_to_blocks.get(&request_id) else {
+            return;
+        };
+        for (full, slide) in req.block_ids.iter().zip(sliding).skip(from) {
+            side.map[*full] = if *slide == null {
+                NO_SLIDING_BLOCK
+            } else {
+                u32::try_from(*slide).expect("sliding block ids fit u32")
+            };
+        }
+    }
+
+    // the map's entries for `blocks` (whole-context ids leaving a request) cleared
+    fn unmap_sliding(&mut self, blocks: &[usize]) {
+        if let Some(side) = &mut self.sliding {
+            for &full in blocks {
+                side.map[full] = NO_SLIDING_BLOCK;
+            }
+        }
+    }
+
+    // the sliding side grown with the request (its capacity checked), and the changed entries mapped: those from the
+    // window's start before this step on
+    fn grow_sliding(&mut self, request_id: usize, num_blocks: usize) {
+        let Some(side) = &mut self.sliding else {
+            return;
+        };
+        let held = side.req_to_blocks.get(&request_id).map_or(0, Vec::len);
+        let from = held.saturating_sub(side.keep_blocks);
+        side.grow(request_id, num_blocks);
+        self.map_sliding(request_id, from);
+    }
+
+    /// Whether the model's sliding group keeps its blocks in a pool of its own.
+    pub fn has_sliding(&self) -> bool {
+        self.sliding.is_some()
+    }
+
+    /// A request's blocks in the sliding group's pool, one a block of its sequence as [`Self::get_block_ids`], those
+    /// before its window the pool's null block.
+    pub fn get_sliding_block_ids(&self, request_id: usize) -> Option<&[usize]> {
+        self.sliding
+            .as_ref()?
+            .req_to_blocks
+            .get(&request_id)
+            .map(Vec::as_slice)
+    }
+
+    /// The sliding pool's free blocks and its size, for a model with one.
+    pub fn sliding_usage(&self) -> Option<(usize, usize)> {
+        self.sliding
+            .as_ref()
+            .map(|side| (side.pool.num_free_blocks(), side.pool.num_gpu_blocks()))
     }
 
     /// Get a reference to the block pool.
@@ -189,7 +361,8 @@ impl KVCacheManager {
         block_hashes: &[BlockHash],
         num_tokens: usize,
     ) -> ComputedBlocks {
-        if !self.enable_caching || block_hashes.is_empty() {
+        // a sliding group's pool holds no cached prefix blocks yet, so a hit could not restore its windows
+        if !self.enable_caching || block_hashes.is_empty() || self.sliding.is_some() {
             return ComputedBlocks {
                 block_ids: Vec::new(),
                 num_computed_tokens: 0,
@@ -290,11 +463,19 @@ impl KVCacheManager {
     ) -> Option<Vec<usize>> {
         let num_required_blocks = num_tokens.div_ceil(self.block_size);
 
+        if self
+            .sliding
+            .as_ref()
+            .is_some_and(|side| !side.can_grow(request_id, num_required_blocks))
+        {
+            return None;
+        }
         if let Some(req) = self.req_to_blocks.get(&request_id) {
             let num_existing = req.block_ids.len();
             let num_new_blocks = num_required_blocks.saturating_sub(num_existing);
 
             if num_new_blocks == 0 {
+                self.grow_sliding(request_id, num_required_blocks);
                 return Some(Vec::new());
             }
 
@@ -310,6 +491,7 @@ impl KVCacheManager {
             req.reserved_blocks -= num_reserved;
             self.total_reserved_blocks -= num_reserved;
             self.debug_assert_reservation_invariant();
+            self.grow_sliding(request_id, num_required_blocks);
             return Some(new_block_ids);
         }
 
@@ -361,6 +543,7 @@ impl KVCacheManager {
                 reserved_blocks: 0,
             },
         );
+        self.grow_sliding(request_id, num_required_blocks);
 
         self.debug_assert_reservation_invariant();
         Some(new_block_ids)
@@ -371,6 +554,15 @@ impl KVCacheManager {
     /// Blocks are freed in reverse order so that tail blocks (most specific)
     /// are evicted first when the free list is used for LRU eviction.
     pub fn free(&mut self, request_id: usize) {
+        if let Some(side) = &mut self.sliding {
+            side.trim(request_id, None);
+        }
+        if self.sliding.is_some()
+            && let Some(req) = self.req_to_blocks.get(&request_id)
+        {
+            let blocks = req.block_ids.clone();
+            self.unmap_sliding(&blocks);
+        }
         if let Some(req) = self.req_to_blocks.remove(&request_id) {
             self.total_reserved_blocks -= req.reserved_blocks;
             // Free in reverse order for LRU eviction priority
@@ -386,6 +578,19 @@ impl KVCacheManager {
     /// slots and then needs to release unneeded tail blocks.
     pub fn trim_request_to_num_tokens(&mut self, request_id: usize, num_tokens: usize) {
         let num_required_blocks = num_tokens.div_ceil(self.block_size);
+        if let Some(side) = &mut self.sliding {
+            side.trim(request_id, Some(num_required_blocks));
+        }
+        if self.sliding.is_some()
+            && let Some(req) = self.req_to_blocks.get(&request_id)
+        {
+            let trimmed = req
+                .block_ids
+                .get(num_required_blocks..)
+                .unwrap_or(&[])
+                .to_vec();
+            self.unmap_sliding(&trimmed);
+        }
 
         let (mut removed_blocks, restored_reservation) = {
             let Some(req) = self.req_to_blocks.get_mut(&request_id) else {
@@ -476,6 +681,10 @@ impl KVCacheManager {
         &mut self,
         block_hashes: &[BlockHash],
     ) -> Option<Vec<(usize, usize)>> {
+        // a restored prefix holds no sliding group's windows
+        if self.sliding.is_some() {
+            return None;
+        }
         let missing = (0..block_hashes.len())
             .filter(|&i| {
                 self.block_pool
@@ -605,6 +814,53 @@ impl KVCacheManager {
 mod tests {
     use super::*;
     use crate::paged_attention::block_hash::compute_block_hashes;
+
+    // a growing request keeps only its window's sliding blocks, the map pointing its whole-context blocks at them;
+    // an allocation the sliding pool cannot serve changes nothing; free and trim give the blocks back
+    #[test]
+    fn a_sliding_group_keeps_only_each_windows_blocks() {
+        const BLOCK: usize = 16;
+        const KEEP: usize = 4;
+        let mut mgr = KVCacheManager::new(100, BLOCK, false, vec![0]).with_sliding(10, KEEP);
+        let (free_at_start, _) = mgr.sliding_usage().unwrap();
+        for blocks in 1..=12 {
+            mgr.allocate_slots(1, blocks * BLOCK, &[]).unwrap();
+        }
+        let full = mgr.get_block_ids(1).unwrap().to_vec();
+        let map = mgr.sliding_map().unwrap();
+        let mapped = full.iter().map(|&b| map[b]).collect::<Vec<_>>();
+        assert!(
+            mapped[..12 - KEEP].iter().all(|&m| m == NO_SLIDING_BLOCK),
+            "{mapped:?}"
+        );
+        let window = &mapped[12 - KEEP..];
+        assert!(window.iter().all(|&m| m != NO_SLIDING_BLOCK));
+        let mut distinct = window.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), KEEP);
+        assert_eq!(mgr.sliding_usage().unwrap().0, free_at_start - KEEP);
+
+        // a second request of 8 blocks' window wants 4 more blocks than the 5 left plus nothing to release
+        let full_free = mgr.num_free_blocks();
+        assert!(mgr.allocate_slots(2, 2 * KEEP * BLOCK, &[]).is_some());
+        assert!(mgr.allocate_slots(3, 2 * KEEP * BLOCK, &[]).is_none());
+        assert!(!mgr.has_request(3));
+        assert_eq!(mgr.num_free_blocks(), full_free - 2 * KEEP);
+
+        mgr.trim_request_to_num_tokens(1, 10 * BLOCK);
+        let map = mgr.sliding_map().unwrap();
+        assert!(full[10..].iter().all(|&b| map[b] == NO_SLIDING_BLOCK));
+        mgr.free(1);
+        mgr.free(2);
+        assert_eq!(mgr.sliding_usage().unwrap().0, free_at_start);
+        assert!(
+            mgr.sliding_map()
+                .unwrap()
+                .iter()
+                .all(|&m| m == NO_SLIDING_BLOCK)
+        );
+    }
 
     #[test]
     fn test_basic_allocation() {

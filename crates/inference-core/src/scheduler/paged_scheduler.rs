@@ -348,12 +348,21 @@ impl PagedAttentionScheduler {
         Self {
             waiting: VecDeque::new(),
             running: VecDeque::new(),
-            kv_cache_manager: Arc::new(tokio::sync::Mutex::new(KVCacheManager::new(
-                cache_config.num_gpu_blocks,
-                cache_config.block_size,
-                true,
-                cache_config.kv_cache_group_ids.clone(),
-            ))),
+            kv_cache_manager: Arc::new(tokio::sync::Mutex::new({
+                let manager = KVCacheManager::new(
+                    cache_config.num_gpu_blocks,
+                    cache_config.block_size,
+                    true,
+                    cache_config.kv_cache_group_ids.clone(),
+                );
+                match &cache_config.sliding {
+                    Some(pool) => manager.with_sliding(
+                        pool.blocks,
+                        pool.keep_blocks(config.max_prefill_chunk_tokens, cache_config.block_size),
+                    ),
+                    None => manager,
+                }
+            })),
             block_size: cache_config.block_size,
             config,
             prefix_caching_enabled: true,

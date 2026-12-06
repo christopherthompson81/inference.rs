@@ -29,6 +29,7 @@ pub struct CudaDecodeGraphMetadataBuffers {
     requirements: PagedDecodeMetadataRequirements,
     flashinfer_views_alias: bool,
     slot_mappings: CudaGraphVarMap,
+    sliding_slot_mappings: Option<CudaGraphVarMap>,
     block_tables: Option<CudaGraphVarMap>,
     context_lens: Option<CudaGraphVarMap>,
     full_block_tables: Option<CudaGraphVarMap>,
@@ -127,6 +128,9 @@ impl CudaDecodeGraphMetadataBuffers {
             requirements,
             flashinfer_views_alias,
             slot_mappings,
+            sliding_slot_mappings: option_var_map_from_tensor_map(
+                metadata.sliding_slot_mappings.as_ref(),
+            )?,
             block_tables: option_var_map_from_tensor_map(metadata.block_tables.as_ref())?,
             context_lens: option_var_map_from_tensor_map(metadata.context_lens.as_ref())?,
             full_block_tables: option_var_map_from_tensor_map_if_distinct(
@@ -253,6 +257,12 @@ impl CudaDecodeGraphMetadataBuffers {
             &self.slot_mappings,
             &metadata.slot_mappings,
             "slot_mappings",
+            host_staging,
+        )?;
+        copy_option_var_map(
+            &self.sliding_slot_mappings,
+            metadata.sliding_slot_mappings.as_ref(),
+            "sliding_slot_mappings",
             host_staging,
         )?;
         if self.requirements.context_lens {
@@ -456,6 +466,7 @@ impl CudaDecodeGraphMetadataBuffers {
             paged_context_lens_cpu: metadata.paged_context_lens_cpu.clone(),
             full_paged_context_lens_cpu: metadata.full_paged_context_lens_cpu.clone(),
             slot_mappings: tensor_map_from_var_map(&self.slot_mappings),
+            sliding_slot_mappings: option_tensor_map_from_var_map(&self.sliding_slot_mappings),
             max_context_len: metadata.max_context_len,
             full_block_tables: option_tensor_map_from_var_map(&self.full_block_tables),
             full_context_lens: option_tensor_map_from_var_map(&self.full_context_lens),
@@ -753,6 +764,7 @@ mod tests {
             devices: vec![Device::Cpu],
             num_kv_heads: 4,
             keep_lens: Vec::new(),
+            sliding: None,
         })
         .build_materialized()
         .unwrap();
@@ -792,6 +804,7 @@ mod tests {
             devices: vec![Device::Cpu],
             num_kv_heads: 4,
             keep_lens: Vec::new(),
+            sliding: None,
         })
         .build()
         .unwrap();
@@ -836,6 +849,7 @@ mod tests {
                 devices: vec![device.clone()],
                 num_kv_heads: 4,
                 keep_lens: Vec::new(),
+                sliding: None,
             }))
         };
         let initial = rows(vec![1, 2, 3, 4], 128)?.build_materialized()?;

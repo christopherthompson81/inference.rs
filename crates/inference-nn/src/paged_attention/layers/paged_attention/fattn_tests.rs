@@ -142,6 +142,7 @@ fn check_with(c: Case, capture: bool, kv_bits: Option<(u32, u32)>) -> Result<()>
         devices: vec![dev.clone()],
         num_kv_heads: n_head_kv,
         keep_lens: Vec::new(),
+        sliding: None,
     });
     let mut metadata = rows
         .build_materialized()

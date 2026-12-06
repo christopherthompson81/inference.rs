@@ -164,6 +164,12 @@ pub trait ModelConfigLike {
     fn layer_has_paged_kv_cache(&self, _layer_idx: usize) -> bool {
         true
     }
+    /// The window `layer_idx` attends over, for a model whose windowed layers keep only their window's K/V (in the
+    /// sliding group's own blocks, [`sliding_kv_group`]); `None` for a layer attending its whole context, and for every
+    /// layer of a model that has not opted in.
+    fn layer_sliding_window(&self, _layer_idx: usize) -> Option<usize> {
+        None
+    }
     /// Paged layers after the model's own that another component (a drafter) reads and writes; the model's
     /// prefill never touches them and the KV profiles don't describe them.
     fn auxiliary_paged_layers(&self) -> usize {
@@ -246,6 +252,42 @@ pub trait ModelConfigLike {
     ) -> Option<PrefixPrefillAttentionFeatures> {
         None
     }
+}
+
+/// A model's windowed layers whose paged K/V lives in a pool of its own: each sequence keeps only its window's blocks
+/// there (and a prompt chunk's), their ids apart from the whole-context layers'.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlidingKvGroup {
+    pub window: usize,
+    /// per layer (the model's own and auxiliary ones), whether it stores into the group's pool
+    pub layers: Vec<bool>,
+}
+
+/// The sliding group of a model with both windowed and whole-context paged layers, its windows all one size; `None`
+/// where every paged layer attends its whole context, or every one is windowed, or the windows differ. A layer
+/// reading another's cache goes where its owner does; the auxiliary layers (a drafter's) attend whole contexts.
+pub fn sliding_kv_group<C: ModelConfigLike + ?Sized>(config: &C) -> Option<SlidingKvGroup> {
+    let num_layers = config.num_layers();
+    let own_layers = num_layers - config.auxiliary_paged_layers();
+    let topology = config.kv_cache_topology();
+    let window_of = |layer: usize| {
+        let owner = if config.has_kv_cache_sharing() {
+            topology.owner_for_layer(layer)
+        } else {
+            layer
+        };
+        (owner < own_layers && config.layer_has_paged_kv_cache(owner))
+            .then(|| config.layer_sliding_window(owner))
+            .flatten()
+    };
+    let windows = (0..num_layers).map(window_of).collect::<Vec<_>>();
+    let window = windows.iter().flatten().copied().next()?;
+    let whole = (0..num_layers)
+        .any(|layer| windows[layer].is_none() && config.layer_has_paged_kv_cache(layer));
+    (whole && windows.iter().flatten().all(|&w| w == window)).then(|| SlidingKvGroup {
+        window,
+        layers: windows.iter().map(Option::is_some).collect(),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -62,6 +62,28 @@ impl BlockTableSnapshot {
         }
     }
 
+    /// The tables with each block translated through `map` (a sliding group's, [`super::KVCacheManager::sliding_map`]),
+    /// a block outside every window as block 0: the windowed layers read only blocks inside their windows.
+    pub fn translated(&self, map: &[u32]) -> Self {
+        let tables = self
+            .tables
+            .iter()
+            .map(|table| {
+                table
+                    .iter()
+                    .map(|&block| match map.get(block) {
+                        Some(&id) if id != super::kv_cache_manager::NO_SLIDING_BLOCK => id as usize,
+                        _ => 0,
+                    })
+                    .collect::<Arc<[usize]>>()
+            })
+            .collect();
+        Self {
+            tables,
+            row_table_indices: self.row_table_indices.clone(),
+        }
+    }
+
     pub fn row_table_index(&self, row: usize) -> usize {
         self.row_table_indices[row]
     }

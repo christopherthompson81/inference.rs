@@ -344,11 +344,36 @@ impl utoipa::ToSchema for PagedCacheType {}
 #[derive(Clone, Debug)]
 pub struct CacheConfig {
     pub block_size: usize,
+    /// The whole-context layers' blocks (every paged layer's, without a sliding pool).
     pub num_gpu_blocks: usize,
+    /// The windowed layers' own pool, for a model with a sliding group ([`super::sliding_kv_group`]).
+    pub sliding: Option<SlidingPool>,
     pub cache_type: PagedCacheType,
     /// Each layer's own storage (`cache_layers::plan`); a layer past its end stores `cache_type`.
     pub layer_types: Vec<PagedCacheType>,
     pub kv_cache_group_ids: Vec<u32>,
+}
+
+/// A sliding group's pool: its block count, per layer whether the layer stores into it, its layers' window and the
+/// verify rows a sequence keeps past it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlidingPool {
+    pub blocks: usize,
+    pub layers: Vec<bool>,
+    pub window: usize,
+    pub verify_rows: usize,
+}
+
+impl SlidingPool {
+    /// The blocks each sequence keeps in the pool when its prompt chunks hold `prompt_chunk_tokens`.
+    pub fn keep_blocks(&self, prompt_chunk_tokens: usize, block_size: usize) -> usize {
+        super::sliding_blocks_per_sequence(
+            self.window,
+            prompt_chunk_tokens,
+            self.verify_rows,
+            block_size,
+        )
+    }
 }
 
 impl CacheConfig {
@@ -465,10 +490,10 @@ impl CacheEngine {
             let dtype = cache_config.layer_type(layer_idx).to_dtype(model_dtype);
             // Hybrid models keep no paged cache on linear/recurrent layers, but the vec stays indexed
             // by absolute layer index, so those get an empty tensor of the right rank instead.
-            let num_gpu_blocks = if model_config.layer_has_paged_kv_cache(layer_idx) {
-                cache_config.num_gpu_blocks
-            } else {
-                0
+            let num_gpu_blocks = match &cache_config.sliding {
+                _ if !model_config.layer_has_paged_kv_cache(layer_idx) => 0,
+                Some(pool) if pool.layers.get(layer_idx).copied().unwrap_or(false) => pool.blocks,
+                _ => cache_config.num_gpu_blocks,
             };
             let requested_kv_cache_layout = model_config.kv_cache_layout_for_layer(layer_idx);
             #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
@@ -936,6 +961,7 @@ mod tests {
             cache_type: PagedCacheType::F8E4M3,
             layer_types: Vec::new(),
             kv_cache_group_ids: vec![0],
+            sliding: None,
         };
         let engine = CacheEngine::new(
             &model,

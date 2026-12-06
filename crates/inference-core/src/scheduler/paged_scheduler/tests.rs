@@ -26,6 +26,7 @@ fn test_scheduler() -> PagedAttentionScheduler {
             cache_type: PagedCacheType::Auto,
             layer_types: Vec::new(),
             kv_cache_group_ids: vec![0],
+            sliding: None,
         },
     )
 }
@@ -700,6 +701,7 @@ fn cache_pressure_discards_staged_prefix_admission_until_retry_succeeds() {
             cache_type: PagedCacheType::Auto,
             layer_types: Vec::new(),
             kv_cache_group_ids: vec![0],
+            sliding: None,
         },
     );
     assert!(
@@ -749,6 +751,7 @@ fn disabled_waiting_prompt_preemption_preserves_decode_state() {
             cache_type: PagedCacheType::Auto,
             layer_types: Vec::new(),
             kv_cache_group_ids: vec![0],
+            sliding: None,
         },
     );
     scheduler.decode_steps_since_prefill = scheduler.config.max_decode_steps_before_prefill;
@@ -2717,6 +2720,7 @@ fn lazy_prompt_reservation_pressure_preserves_decode_and_staged_validation() {
             cache_type: PagedCacheType::Auto,
             layer_types: Vec::new(),
             kv_cache_group_ids: vec![0],
+            sliding: None,
         },
     );
     scheduler.scheduler_visible_prompt_chunks = true;
@@ -2853,6 +2857,7 @@ fn lazy_prompt_still_rejects_a_full_request_over_capacity() {
             cache_type: PagedCacheType::Auto,
             layer_types: Vec::new(),
             kv_cache_group_ids: vec![0],
+            sliding: None,
         },
     );
     scheduler.scheduler_visible_prompt_chunks = true;

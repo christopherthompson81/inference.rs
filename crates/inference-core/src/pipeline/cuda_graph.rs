@@ -227,7 +227,9 @@ impl CudaGraphDecodeStep {
         let Some(rows) = self.metadata.decode_rows.as_ref() else {
             return Ok(None);
         };
+        // a sliding group's next block comes from its manager, which this host-side advance doesn't see
         if q_len != 1
+            || rows.sliding.is_some()
             || rows.query_len != 1
             || rows.decode_window != 1
             || batch != self.batch()
@@ -317,6 +319,7 @@ impl CudaGraphDecodeStep {
                     .take(self.real_batch)
                     .copied()
                     .collect(),
+                sliding: None,
             }
             .padded(batch),
         );
@@ -393,6 +396,7 @@ impl CudaGraphPrecaptureInputs {
             } else {
                 Vec::new()
             },
+            sliding: None,
         });
         let metadata = rows
             .build_materialized()
@@ -1872,6 +1876,7 @@ mod tests {
             devices: vec![Device::Cpu],
             num_kv_heads: 4,
             keep_lens: Vec::new(),
+            sliding: None,
         });
         let staged = rows.build_graph_staged().unwrap();
         let materialized = rows.build_materialized().unwrap();
@@ -1928,6 +1933,7 @@ mod tests {
             devices: vec![Device::Cpu],
             num_kv_heads: DECODE_CONTEXT_TEST_KV_HEADS,
             keep_lens: Vec::new(),
+            sliding: None,
         }
     }
 
@@ -2100,6 +2106,7 @@ mod tests {
             devices: vec![Device::Cpu],
             num_kv_heads: 4,
             keep_lens: Vec::new(),
+            sliding: None,
         })
         .build()
         .unwrap();
@@ -2432,6 +2439,7 @@ mod tests {
                 devices: vec![Device::Cpu],
                 num_kv_heads: 1,
                 keep_lens: Vec::new(),
+                sliding: None,
             }
             .padded(2),
         );
@@ -2479,6 +2487,7 @@ mod tests {
             devices: vec![Device::Cpu],
             num_kv_heads: 1,
             keep_lens: Vec::new(),
+            sliding: None,
         });
         let step = CudaGraphDecodeStep {
             input_ids: Tensor::zeros((1, 1), DType::U32, &Device::Cpu)?,
@@ -2514,6 +2523,7 @@ mod tests {
             devices: vec![device.clone()],
             num_kv_heads: 1,
             keep_lens: Vec::new(),
+            sliding: None,
         })
         .build_materialized()?;
         let initial_ids = Tensor::from_vec(vec![1u32], (1, 1), &device)?;

@@ -236,6 +236,7 @@ pub mod text_models_inputs_processor {
         let mut context_lens = Vec::new();
         let mut position_ids = Vec::new();
         let mut slot_mappings = Vec::new();
+        let mut sliding_slot_mappings: Option<Vec<Vec<i64>>> = None;
         let mut block_tables = Vec::new();
         let mut full_block_tables = Vec::new();
         let mut paged_attn_context_lens = Vec::new();
@@ -300,6 +301,10 @@ pub mod text_models_inputs_processor {
                     continue;
                 }
                 let table: Vec<usize> = block_ids.unwrap().to_vec();
+                // the windowed layers' blocks, a block outside every window as NO_SLIDING_BLOCK
+                let sliding_table = kv_mgr
+                    .sliding_map()
+                    .map(|map| table.iter().map(|&block| map[block]).collect::<Vec<u32>>());
                 drop(kv_mgr);
 
                 // Slot mappings only for new tokens (cached tokens are already in cache)
@@ -331,6 +336,18 @@ pub mod text_models_inputs_processor {
                             .expect("Slot value too large for target integer type"),
                     );
                 }
+                if let Some(sliding_table) = &sliding_table {
+                    let block_size = paged_attn_metadata.block_size;
+                    let slots = (slot_start..slot_end)
+                        .map(|i| match sliding_table[i / block_size] {
+                            crate::paged_attention::NO_SLIDING_BLOCK => _PAD_SLOT_ID,
+                            block => (block as usize * block_size + i % block_size) as i64,
+                        })
+                        .collect();
+                    sliding_slot_mappings
+                        .get_or_insert_with(Vec::new)
+                        .push(slots);
+                }
                 slot_mappings.push(slot_mapping);
                 let full_context_len = chunk_offset_toks + cached + new_len;
                 full_block_tables.push(table.clone());
@@ -361,7 +378,19 @@ pub mod text_models_inputs_processor {
                     let slide_idx = block_aligned_start / paged_attn_metadata.block_size;
                     let needed_blocks = paged_context_len.div_ceil(paged_attn_metadata.block_size);
                     let slide_end = (slide_idx + needed_blocks).min(table.len());
-                    block_tables.push(table.get(slide_idx..slide_end).unwrap_or(&[]).to_vec());
+                    let windowed = match &sliding_table {
+                        Some(sliding) => sliding
+                            .get(slide_idx..slide_end)
+                            .unwrap_or(&[])
+                            .iter()
+                            .map(|&block| match block {
+                                crate::paged_attention::NO_SLIDING_BLOCK => 0,
+                                block => block as usize,
+                            })
+                            .collect(),
+                        None => table.get(slide_idx..slide_end).unwrap_or(&[]).to_vec(),
+                    };
+                    block_tables.push(windowed);
                     paged_attn_context_lens.push((0..paged_context_len).collect());
                 } else {
                     block_tables.push(table.clone());
@@ -390,6 +419,18 @@ pub mod text_models_inputs_processor {
         let paged_attn_meta = if let Some(paged_attn_metadata) = &paged_attn_metadata {
             // Create paged attention tensors on CPU first (see comment above about CUDA contexts)
             let prefill_query_lens = slot_mappings.iter().map(Vec::len).collect::<Vec<_>>();
+            let sliding_slot_mappings = sliding_slot_mappings
+                .map(|slots| {
+                    if packed_prefill {
+                        let slots = slots.into_iter().flatten().collect::<Vec<_>>();
+                        let count = slots.len();
+                        Ok(Tensor::from_vec(slots, (count,), &Device::Cpu)?)
+                    } else {
+                        let width = slots.iter().map(Vec::len).max().unwrap_or(1);
+                        _make_tensor_with_pad(slots, width, _PAD_SLOT_ID, &Device::Cpu)
+                    }
+                })
+                .transpose()?;
             let slot_mappings = if packed_prefill {
                 let slots = slot_mappings.into_iter().flatten().collect::<Vec<_>>();
                 let slot_count = slots.len();
@@ -489,6 +530,7 @@ pub mod text_models_inputs_processor {
             // For device mapping, make a copy of each tensor for each device
             let devices = mapper.unwrap().get_unique_devices();
             let mut slot_mappings_map = HashMap::new();
+            let mut sliding_slot_mappings_map = HashMap::new();
             let mut rope_positions_map = HashMap::new();
             let mut block_tables_map = HashMap::new();
             let mut context_lens_map = HashMap::new();
@@ -601,6 +643,9 @@ pub mod text_models_inputs_processor {
             for device in devices {
                 slot_mappings_map
                     .insert(device.location(), slot_mappings.clone().to_device(&device)?);
+                if let Some(slots) = &sliding_slot_mappings {
+                    sliding_slot_mappings_map.insert(device.location(), slots.to_device(&device)?);
+                }
                 if let Some(positions) = &packed_rope_positions {
                     rope_positions_map
                         .insert(device.location(), positions.clone().to_device(&device)?);
@@ -833,6 +878,9 @@ pub mod text_models_inputs_processor {
                 prompt_keep_lens_cpu: None,
                 prompt_keep_lens: None,
                 speculative_tree: None,
+                sliding_slot_mappings: sliding_slot_mappings
+                    .is_some()
+                    .then_some(sliding_slot_mappings_map),
             })
         } else {
             None
@@ -1047,22 +1095,28 @@ pub mod text_models_inputs_processor {
                 sequence_block_tables.expect("paged block tables were snapshotted"),
                 query_len,
             );
-            let rows = Arc::new(DecodePagedRows {
-                slot_mappings,
-                block_tables,
-                context_lens: paged_attn_context_lens,
-                full_context_lens: full_paged_attn_context_lens,
-                query_len,
-                block_size: paged_attn_input.block_size,
-                use_standard_metadata: paged_attn_input.attention_backend
-                    == AttentionBackendKind::Standard,
-                max_paged_context_len: paged_attn_input.max_paged_context_len,
-                sliding_window: paged_attn_input.sliding_window,
-                decode_window,
-                devices: mapper.unwrap().get_unique_devices(),
-                num_kv_heads: paged_attn_input.prefill_key_value_heads,
-                keep_lens,
-            });
+            let rows = Arc::new(
+                DecodePagedRows {
+                    slot_mappings,
+                    block_tables,
+                    context_lens: paged_attn_context_lens,
+                    full_context_lens: full_paged_attn_context_lens,
+                    query_len,
+                    block_size: paged_attn_input.block_size,
+                    use_standard_metadata: paged_attn_input.attention_backend
+                        == AttentionBackendKind::Standard,
+                    max_paged_context_len: paged_attn_input.max_paged_context_len,
+                    sliding_window: paged_attn_input.sliding_window,
+                    decode_window,
+                    devices: mapper.unwrap().get_unique_devices(),
+                    num_kv_heads: paged_attn_input.prefill_key_value_heads,
+                    keep_lens,
+                    sliding: None,
+                }
+                .with_sliding_map(
+                    get_mut_arcmutex!(paged_attn_input.kv_cache_manager).sliding_map(),
+                ),
+            );
             let tree = use_staged_speculative
                 && input_seqs
                     .iter()
@@ -1676,6 +1730,7 @@ pub mod text_models_inputs_processor {
                 devices: vec![Device::Cpu],
                 num_kv_heads: 4,
                 keep_lens: Vec::new(),
+                sliding: None,
             })
             .build()
             .unwrap();
@@ -1704,6 +1759,7 @@ pub mod text_models_inputs_processor {
                 devices: vec![Device::Cpu],
                 num_kv_heads: 4,
                 keep_lens: Vec::new(),
+                sliding: None,
             });
             let metadata = rows
                 .build_graph_update(PagedDecodeMetadataRequirements::graph(
@@ -1740,6 +1796,7 @@ pub mod text_models_inputs_processor {
                 devices: vec![Device::Cpu],
                 num_kv_heads: 4,
                 keep_lens: Vec::new(),
+                sliding: None,
             };
             let padded = rows.padded(4);
             assert_eq!(padded.batch_size(), 4);
@@ -1781,6 +1838,7 @@ pub mod text_models_inputs_processor {
                 devices: vec![Device::Cpu],
                 num_kv_heads: 1,
                 keep_lens: Vec::new(),
+                sliding: None,
             });
 
             assert_eq!(rows.block_tables.unique_table_count(), 2);
@@ -1830,6 +1888,7 @@ pub mod text_models_inputs_processor {
                 devices: vec![Device::Cpu],
                 num_kv_heads: 1,
                 keep_lens: Vec::new(),
+                sliding: None,
             });
 
             assert_eq!(
