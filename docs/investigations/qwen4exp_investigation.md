@@ -3365,3 +3365,23 @@ runs. Ruled out: the layers (per-layer state checksums of chunks 0 and 1 identic
 the reference decode and the final mixer's load (a device sync after each does not help), the MoE MMQ activation
 workspace (zeroing it does not help). compute-sanitizer initcheck reports uninitialized reads in mul_mat_q<IQ4_KS>
 (stopped at the 20-report limit inside layer 1, ~136 s a layer under the tool); not yet tied to the chunk-0 drift.
+
+## Run 112 - 2026-12-06 05:30
+
+Question: why does the model's own streamed score drift on chunk 0 alone (Run 111)?
+Bottom up, probes removed after:
+- Per-layer state checksums of chunks 0 and 1: identical across runs. Scoring: the states going into `final_norm` are
+  identical, its output on the first call is not (later calls are).
+- Inside the final mixer (`GatedResidual::collapse`): the norm, the down projection and its activation agree; the up
+  projection's first call differs from an immediate repeat on the same input. Its dequantized weight checksums the same.
+- At the first new MMQ workspace allocation in scoring: syncing this thread's stream does not fix it (3/5 bad); a 50 ms
+  sleep or a context-wide sync does (5/5). Under nsys every run is right (7/7), so the trace cannot show the bad case,
+  but it shows a side stream doing 2,228,224-byte uploads (a Q8_0 8192x256 hyper-connection weight).
+- A backtrace at that allocation: the projection is a `PendingIsqLayer`. Its layer comes from the immediate-ISQ worker
+  pool; the worker's `apply_isq` uploads on its own thread's (per-thread default) stream and the result goes down the
+  channel without waiting on it. The final mixer is built inside scoring (`norm_on`) and used at once, so its first
+  forward read a partly written weight; layers built ahead usually finish before use.
+Fix: the job synchronizes its device before returning (`utils/isq.rs`, both submit sites). Six no-candidate passes:
+0.049110 bit-identical; the 18-candidate pass gives the model the same chunks; candidates unchanged. Also ruled out on the
+way: the MoE MMQ activation workspace (zeroing it), the head dequantize and reference decode (syncs), the weight upload
+in `norm_on` (context sync right after it), released thread workspaces (sync before free).
