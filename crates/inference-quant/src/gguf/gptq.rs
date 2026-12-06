@@ -466,7 +466,6 @@ fn gpu_row_scaled(
         )?),
         None => None,
     };
-    let mut out = vec![0u8; rows * row_bytes];
     let span = profile::span("gptq.row_scales", Some(&rest.device().clone()));
     let row_d = super::quantize_cuda::row_scales(dev, ty, &rest, &importance, per)?;
     drop(span);
@@ -477,6 +476,7 @@ fn gpu_row_scaled(
     };
     let residual = prepared.iter().any(|p| p.p.is_some());
     let mut columns = Columns::new(&rest, u.is_some() && !residual)?;
+    let mut encoded = Vec::with_capacity(blocks);
     for b in 0..blocks {
         let current = columns.block(b, QK_K)?;
         let imp: Vec<f32> = prepared
@@ -488,11 +488,7 @@ fn gpu_row_scaled(
             dev, ty, &current, &imp, per, &row_d, &mut sums,
         )?;
         drop(span);
-        out.par_chunks_exact_mut(row_bytes)
-            .zip(bytes.par_chunks_exact(header + super_bytes))
-            .for_each(|(o, sb)| {
-                o[header + b * super_bytes..][..super_bytes].copy_from_slice(&sb[header..]);
-            });
+        encoded.push(bytes);
         if b + 1 == blocks {
             break;
         }
@@ -504,6 +500,12 @@ fn gpu_row_scaled(
         let asym = prepared[0].p.as_ref().map(|p| (p, &current));
         columns.advance(b, QK_K, error.as_ref(), u.as_ref(), asym)?;
     }
+    // the super-blocks come back once, each row's after a header-wide gap the row's scale fills
+    let body = Tensor::cat(&encoded, 1)?.flatten_all()?.to_vec1::<u8>()?;
+    let mut out = vec![0u8; rows * row_bytes];
+    out.par_chunks_exact_mut(row_bytes)
+        .zip(body.par_chunks_exact(blocks * super_bytes))
+        .for_each(|(o, b)| o[header..].copy_from_slice(b));
     let d = row_d.to_vec1::<f32>()?;
     let s = dev.clone_dtoh(&sums)?;
     out.par_chunks_exact_mut(row_bytes)

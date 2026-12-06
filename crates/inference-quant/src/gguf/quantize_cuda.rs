@@ -362,8 +362,8 @@ pub fn row_scales(
 }
 
 /// One super-block of each row (`x`: rows of 256 f32 on `dev`, each `rows_per_importance` rows weighed by the next 256
-/// of `importance`) as `ty` against the fixed `row_d`: each row's
-/// super-block bytes after a header-wide gap (rows of the type's header plus super-block bytes), and each value's level (the value decodes to `row_d * level`); `sums` (f32, 2 a row) carries
+/// of `importance`) as `ty` against the fixed `row_d`: each row's super-block bytes, left on the device, and each value's
+/// level (the value decodes to `row_d * level`); `sums` (f32, 2 a row) carries
 /// each row's fit on for the refit of its scale.
 pub fn super_block_fixed(
     dev: &CudaDevice,
@@ -373,7 +373,7 @@ pub fn super_block_fixed(
     rows_per_importance: usize,
     row_d: &Tensor,
     sums: &mut CudaSlice<f32>,
-) -> Result<(Vec<u8>, Tensor)> {
+) -> Result<(Tensor, Tensor)> {
     let Some((_, launch, header, super_bytes)) = fixed_kernels(ty) else {
         inference_tensor::bail!("{ty:?} has no GPU super-block encoder");
     };
@@ -432,7 +432,14 @@ pub fn super_block_fixed(
             );
         }
     }
-    let bytes = dev.clone_dtoh(&out)?;
+    let bytes = Tensor::from((
+        inference_tensor::Storage::Cuda(inference_tensor::CudaStorage::wrap_cuda_slice(
+            out,
+            dev.clone(),
+        )),
+        inference_tensor::Shape::from((rows, header + super_bytes)),
+    ))
+    .narrow(1, header, super_bytes)?;
     let levels = Tensor::from((
         inference_tensor::Storage::Cuda(inference_tensor::CudaStorage::wrap_cuda_slice(
             levels,

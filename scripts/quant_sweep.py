@@ -272,6 +272,18 @@ def refine(args):
     # a group's overlay depends on its own type alone (each tensor quantizes alone), so it serves every round
     overlays = {}
     for round_ in range(args.rounds):
+        moves = []
+        for g, t in types.items():
+            ladder = groups[g]["ladder"]
+            i = ladder.index(t)
+            for j in (i - 1, i + 1):
+                if 0 <= j < len(ladder):
+                    moves.append({"name": f"{g}={ladder[j]}", "assign": {g: ladder[j]}})
+        # overlays off this round's steps are not read again: freed before the next base takes its room
+        wanted = {os.path.join(args.work, f"{m['name']}.gguf") for m in moves}
+        for out in [out for out in overlays if out not in wanted]:
+            os.remove(out)
+            del overlays[out]
         built = os.path.join(args.work, "recipe-next.gguf")
         reuse = [base] if os.path.exists(base) else []
         quantize(args.source, rules(types), built, args.imatrix, reuse, hessians=args.hessians)
@@ -287,13 +299,6 @@ def refine(args):
             ov = overlays[out]
             return out, sum(ov.values()) - sum(held[n] for n in ov)
 
-        moves = []
-        for g, t in types.items():
-            ladder = groups[g]["ladder"]
-            i = ladder.index(t)
-            for j in (i - 1, i + 1):
-                if 0 <= j < len(ladder):
-                    moves.append({"name": f"{g}={ladder[j]}", "assign": {g: ladder[j]}})
         for m in moves:
             m["path"], m["delta_bytes"] = overlay(m["name"], {**types, **m["assign"]}, m["assign"])
         runs = score_candidates(base, [m["path"] for m in moves], args.kld_base, args.work)
