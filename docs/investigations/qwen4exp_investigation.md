@@ -3471,3 +3471,19 @@ R5 costs 7-10% decode, no prefill, for -20% KLD vs BF16. Planner bug found on th
 context (208 slots); with `--pa-context-len 1048576` it plans 224 slots and 2,048-token chunks and the first 32K prompt
 runs out of device memory 110 ms in; pinned at 208 slots it widens the chunks to 7,680 and runs out again. The offload
 chunk sizing underestimates a prompt chunk's working set; next to fix.
+
+## Run 117 - 2026-12-06 16:00
+
+The planner bug from Run 116. Two causes in `loading.rs`: (1) `OFFLOAD_RUNTIME_RESERVE_BYTES` (1 GiB for what prompts
+allocate beyond the counted chunk activations) was added only in the branch where the planner sizes the KV cache to
+its context, so an offload with `--pa-context-len` or `--moe-expert-cache` planned without it: more slots (224) or
+wider chunks (7,680) than fit. Now added whenever experts leave the GPU. (2) With a host K/V the planned context still
+defaulted to 32K and the cache was sized to it, refusing longer prompts; the GPU holds only the block cache however
+long the context, so a host K/V now plans the model's window.
+```
+R5, q8 host K/V            planned                         32K decode    262K decode   peak
+defaults                   208 slots, 1K chunks, 1M ctx    103.5 tok/s   90.3 tok/s    +22.3 GiB
+--pa-context-len 1048576   212 slots, 2K chunks            101.3 tok/s   -             +22.6 GiB   (OOM before)
+--moe-expert-cache 208     1K chunks, 955K ctx             103.3 tok/s   -             +22.2 GiB   (OOM before)
+```
+Every case fits one sequence at a time (`fitted_seqs=1`: four sequences' recurrent state does not fit beside R5).
