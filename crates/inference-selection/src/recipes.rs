@@ -116,6 +116,9 @@ pub fn with_load_recipe(
     revision: Option<&str>,
     options: &RecipeOptions,
 ) -> anyhow::Result<ModelSelected> {
+    if may_take_gguf_recipe(&model, isq, options) {
+        return with_gguf_recipe(model, token_source, revision, options);
+    }
     if !may_take_recipe(&model, isq, options) {
         return Ok(model);
     }
@@ -210,6 +213,100 @@ pub fn with_load_recipe(
         },
         other => other,
     })
+}
+
+/// Whether `model` loads a single GGUF as it is stored and asks for nothing a recipe would undo: no in-situ or GGUF
+/// quantization, imatrix, UQFF write, calibration or Hessians.
+pub fn may_take_gguf_recipe(
+    model: &ModelSelected,
+    isq: Option<&str>,
+    options: &RecipeOptions,
+) -> bool {
+    if !options.enabled || isq.is_some() || std::env::var_os(NO_RECIPE_ENV).is_some() {
+        return false;
+    }
+    matches!(
+        model,
+        ModelSelected::GGUF {
+            quant: None,
+            write_uqff: None,
+            imatrix: None,
+            calibration_file: None,
+            hessians_out: None,
+            ..
+        }
+    )
+}
+
+// A float Qwen4 GGUF (ggml-org's BF16) as its light recipe, built into the cache first; anything else as it is
+fn with_gguf_recipe(
+    model: ModelSelected,
+    token_source: &TokenSource,
+    revision: Option<&str>,
+    options: &RecipeOptions,
+) -> anyhow::Result<ModelSelected> {
+    let ModelSelected::GGUF {
+        quantized_model_id,
+        quantized_filename,
+        ..
+    } = &model
+    else {
+        return Ok(model);
+    };
+    // a GGUF the check cannot read (offline, an odd layout) loads as it is: the recipe is an extra, not the load
+    let source = match inference_core::qwen4_float_gguf(
+        quantized_model_id,
+        quantized_filename,
+        token_source,
+        revision,
+    ) {
+        Ok(Some(source)) => source,
+        Ok(None) => return Ok(model),
+        Err(error) => {
+            tracing::debug!("`{quantized_filename}` takes no recipe: {error:#}");
+            return Ok(model);
+        }
+    };
+    let root = recipe_root(options).ok_or_else(|| {
+        anyhow::anyhow!(
+            "no cache directory for the recipe: set `{RECIPE_DIR_ENV}` or `{NO_RECIPE_ENV}`"
+        )
+    })?;
+    let path = inference_core::qwen4_recipe_path(&source, &root)?;
+    if !path.is_file() {
+        std::fs::create_dir_all(&root)?;
+        let needed = inference_core::qwen4_recipe_bytes(&source)?;
+        if let Some(free) = available_bytes(&root)
+            && free < needed
+        {
+            anyhow::bail!(
+                "building `{}`'s recipe needs up to {:.1} GiB in `{}`, which has {:.1} GiB free: set `{RECIPE_DIR_ENV}` \
+                 to a roomier directory, or `{NO_RECIPE_ENV}` to load the GGUF as it is stored",
+                source.gguf.display(),
+                needed as f64 / (1u64 << 30) as f64,
+                root.display(),
+                free as f64 / (1u64 << 30) as f64,
+            );
+        }
+        inference_core::ensure_qwen4_recipe(&source, &path, Device::new_cuda(0).ok())?;
+    }
+    let mut model = model;
+    if let ModelSelected::GGUF {
+        quantized_model_id,
+        quantized_filename,
+        ..
+    } = &mut model
+    {
+        *quantized_model_id = path
+            .parent()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        *quantized_filename = path
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+    }
+    Ok(model)
 }
 
 // the checkpoint's projector beside its recipe, written once; `None` for a checkpoint without a tower

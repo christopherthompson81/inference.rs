@@ -104,6 +104,7 @@ mod engine;
 mod gguf_imatrix;
 mod gguf_write;
 mod inkling2_recipe;
+mod qwen4_recipe;
 pub use gguf_imatrix::{HessianDir, ImatrixMapping, cimatrix_for_gguf, hessians_for_gguf};
 pub use inference_gguf::official_checkpoint_experts;
 pub use inference_nn::control_vectors;
@@ -113,6 +114,10 @@ pub use inkling2_recipe::{
 };
 #[cfg(feature = "models-other")]
 pub use inkling2_recipe::{Inkling2CheckpointSource, write_inkling2_recipe};
+pub use qwen4_recipe::{
+    QWEN4_LIGHT_RECIPE, Qwen4FloatGguf, ensure_qwen4_recipe, is_qwen4_float_gguf, qwen4_float_gguf,
+    qwen4_recipe_bytes, qwen4_recipe_path, qwen4_recipe_plan,
+};
 
 /// While it lives, a CUDA device's memory pool keeps what it frees instead of handing it back to the driver at the
 /// next sync, as a running engine's does: a long tool reallocating large buffers (a GGUF quantize, a streamed
