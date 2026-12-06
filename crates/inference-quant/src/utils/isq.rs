@@ -104,9 +104,12 @@ pub(crate) fn spawn_pending_isq(
     };
     let rx = match layer.plan_isq(&request) {
         Ok(plan) => params.executor.submit(plan, request.consumer, move || {
-            layer
-                .clone()
-                .apply_isq(ty, device, &AtomicUsize::new(0), None, guard)
+            settled(
+                layer
+                    .clone()
+                    .apply_isq(ty, device.clone(), &AtomicUsize::new(0), None, guard),
+                &device,
+            )
         }),
         Err(e) => {
             let (tx, rx) = pending_layer::pending_isq_channel();
@@ -115,6 +118,13 @@ pub(crate) fn spawn_pending_isq(
         }
     };
     Arc::new(PendingIsqLayer::new(rx))
+}
+
+// a worker's copies and kernels run on its own thread's stream, which the thread a layer goes to never waits on
+fn settled(layer: Result<Arc<dyn QuantMethod>>, device: &Device) -> Result<Arc<dyn QuantMethod>> {
+    let layer = layer?;
+    device.synchronize()?;
+    Ok(layer)
 }
 
 /// In-flight parallel requantization; receivers are in the same order as the input modules.
@@ -235,9 +245,16 @@ pub fn requantize_tracked(
         };
         let plan = layer.plan_isq(&request)?;
         let rx = executor.submit(plan, consumer, move || {
-            layer
-                .clone()
-                .apply_isq(Some(ty), device, &AtomicUsize::new(0), imatrix, guard)
+            settled(
+                layer.clone().apply_isq(
+                    Some(ty),
+                    device.clone(),
+                    &AtomicUsize::new(0),
+                    imatrix,
+                    guard,
+                ),
+                &device,
+            )
         });
         receivers.push(rx);
     }

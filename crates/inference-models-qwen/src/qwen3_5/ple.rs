@@ -201,7 +201,10 @@ impl NgramTable {
         if let Some(blocks) = vb
             .weight_source()
             .and_then(|source| source.mapped_blocks(&vb.prefix()))
-            .filter(|blocks| blocks.dims == [rows, head_dim])
+            // a converter may pad the table further than the hash reads (ggml-org's: 160,003,584 rows of 160,003,200)
+            .filter(|blocks| {
+                blocks.dims.len() == 2 && blocks.dims[0] >= rows && blocks.dims[1] == head_dim
+            })
         {
             return Ok(Self {
                 shards: Vec::new(),

@@ -49,8 +49,8 @@ const GGUF_MAGIC: &[u8] = b"GGUF";
 const GGUF_BLOCK: &str = "blk.";
 // set, stacked gate/up experts collect each expert's own routed Hessian (stored bf16) rather than the shared expert's
 const PER_EXPERT_HESSIANS_ENV: &str = "INFERENCE_PER_EXPERT_HESSIANS";
-// the hidden states Hessian collection keeps on the GPU at most (beyond, on the host)
-const RESIDENT_STATE_BYTES: usize = 4 << 30;
+// device memory a streamed run leaves beside its states: a layer and a candidate's, a batch's activations, the head
+const STATE_RESERVE_BYTES: usize = 6 << 30;
 // diagnostics: a streamed run records its final log-probabilities to this file, or compares its own with them
 #[cfg(feature = "cuda")]
 const STREAM_TWIN_FREE_ENV: &str = "INFERENCE_STREAM_TWIN_FREE";
@@ -1029,7 +1029,13 @@ fn run_streamed(
         .iter()
         .map(|s| s.elem_count() * s.dtype().size_in_bytes())
         .sum();
-    let resident = state_bytes * (1 + candidates.len()) <= RESIDENT_STATE_BYTES;
+    let (free, _) = gpu
+        .as_cuda_device()?
+        .cuda_stream()
+        .context()
+        .mem_get_info()
+        .map_err(inference_tensor::Error::wrap)?;
+    let resident = state_bytes * (1 + candidates.len()) <= free.saturating_sub(STATE_RESERVE_BYTES);
     if resident {
         states = states
             .iter()
@@ -1263,6 +1269,22 @@ fn run_streamed(
                     dir.join(format!("layer{layer_idx}.safetensors")),
                 )?;
             }
+            // each candidate replacing this layer builds on a thread while the one before it runs
+            let mut builds = candidates
+                .iter()
+                .filter(|candidate| candidate.layers.contains(&layer_idx))
+                .map(|candidate| {
+                    let gpu = &gpu;
+                    let isq = inference_quant::get_immediate_isq();
+                    move || {
+                        inference_quant::set_immediate_isq_params(isq);
+                        let layer = stream.build_layer_from(layer_idx, gpu, &candidate.weights)?;
+                        gpu.synchronize()?;
+                        Ok(layer)
+                    }
+                })
+                .collect::<std::collections::VecDeque<_>>();
+            let mut building = builds.pop_front().map(|build| scope.spawn(build));
             for (candidate, own_states) in candidates.iter().zip(&mut candidate_states) {
                 let replaced = candidate.layers.contains(&layer_idx);
                 let input = match own_states.take() {
@@ -1270,9 +1292,21 @@ fn run_streamed(
                     None if replaced => before.clone().context("the states before the layer")?,
                     None => continue,
                 };
-                let own_layer = replaced
-                    .then(|| stream.build_layer_from(layer_idx, &gpu, &candidate.weights))
-                    .transpose()?;
+                let own_layer = match replaced {
+                    true => {
+                        let _span = profile::span("stream.candidate_build", None);
+                        let built: inference_tensor::Result<
+                            Box<dyn inference_nn::model::StreamedLayer>,
+                        > = building
+                            .take()
+                            .context("a candidate's layer build")?
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("a candidate's layer builder panicked"))?;
+                        building = builds.pop_front().map(|build| scope.spawn(build));
+                        Some(built?)
+                    }
+                    false => None,
+                };
                 let run_layer = own_layer.as_deref().unwrap_or(&*layer);
                 *own_states = Some(forward_batched(run_layer, &input, &chunks, &gpu, resident)?);
             }
