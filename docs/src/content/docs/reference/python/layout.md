@@ -1,6 +1,6 @@
 ---
 title: Layout
-description: "PP-DocLayoutV3 and DocLayout-YOLO document layout detection, in process and over HTTP."
+description: "PP-DocLayoutV3, PP-DocLayoutV4 and DocLayout-YOLO document layout detection, in process and over HTTP."
 sidebar:
   order: 9
 ---
@@ -59,7 +59,7 @@ __post_init__()
 
 ## `LayoutModel`
 
-A document layout detector: PP-DocLayoutV3 from an HF directory or a GGUF of it, or DocLayout-YOLO from its `.pt`.
+A document layout detector: PP-DocLayoutV3 or V4 from an HF directory or a GGUF of it, or DocLayout-YOLO from its `.pt`.
 
 Close it, or use `with`.
 
@@ -127,7 +127,7 @@ __exit__()
 
 ## `LayoutRegion`
 
-One region of a page, in reading order (predicted by PP-DocLayoutV3, from the boxes' layout for DocLayout-YOLO).
+One region of a page, in reading order (predicted by PP-DocLayoutV3 or V4, from the boxes' layout for DocLayout-YOLO).
 
 | Field | Type |
 | --- | --- |

@@ -234,4 +234,4 @@ Beyond the text and multimodal families above, GGUF also loads:
 - Image generation: FLUX transformers (with a T5 encoder GGUF) and HiDream-O1 in ComfyUI-GGUF's layout; see [image generation](/guides/models/use-image-generation/).
 - World generation: WorldStereo-2 and the umT5 text encoder; see [3D worlds](/guides/models/generate-3d-worlds/).
 - Decision models, from llama.cpp's GGUFs of them; see [decision models](/guides/models/use-decision-models/).
-- PP-DocLayoutV3 layout detection.
+- PP-DocLayoutV3 and PP-DocLayoutV4 layout detection (written by the `pp_doclayout_v3_gguf` example of `inference-layout` from either's HF directory; f16 keeps the detections, q8_0 moves boxes a few pixels).

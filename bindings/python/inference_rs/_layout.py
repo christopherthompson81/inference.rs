@@ -65,7 +65,7 @@ class LayoutDetection:
 
 
 class LayoutModel:
-    """A document layout detector: PP-DocLayoutV3 from an HF directory or a GGUF of it, or DocLayout-YOLO from its `.pt`.
+    """A document layout detector: PP-DocLayoutV3 or V4 from an HF directory or a GGUF of it, or DocLayout-YOLO from its `.pt`.
 
     Close it, or use `with`.
     """

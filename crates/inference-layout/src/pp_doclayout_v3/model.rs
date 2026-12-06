@@ -79,6 +79,22 @@ fn anchor_valid_mask(geom: &LevelGeom, dev: &Device) -> Result<Tensor> {
     Tensor::from_vec(v, (1, geom.total, 1), dev)
 }
 
+/// Each row's `k` highest positions, best first, as flat `(b * S)` indices. On the host: candle's CUDA arg-sort keeps a
+/// whole row in shared memory.
+pub(crate) fn topk_rows(scores: &Tensor, k: usize) -> Result<Tensor> {
+    let (b, s) = scores.dims2()?;
+    let rows = scores.to_vec2::<f32>()?;
+    let mut flat = Vec::with_capacity(b * k);
+    for (bi, row) in rows.iter().enumerate() {
+        let mut order: Vec<u32> = (0..s as u32).collect();
+        order.select_nth_unstable_by(k - 1, |&a, &c| row[c as usize].total_cmp(&row[a as usize]));
+        let top = &mut order[..k];
+        top.sort_unstable_by(|&a, &c| row[c as usize].total_cmp(&row[a as usize]));
+        flat.extend(top.iter().map(|&i| i + (bi * s) as u32));
+    }
+    Tensor::from_vec(flat, b * k, scores.device())
+}
+
 impl PPDocLayoutV3 {
     /// The model is shape-specialized to `input_hw` so all positional/anchor tensors are built once here.
     pub fn new(cfg: PPDocLayoutV3Config, input_hw: (usize, usize), vb: VarBuilder) -> Result<Self> {
@@ -218,23 +234,6 @@ impl PPDocLayoutV3 {
         Ok((out, inter.expect("intermediates recorded")))
     }
 
-    /// Top-k over `S` runs on the host: candle's CUDA arg-sort keeps a whole row in shared memory.
-    fn topk_rows(&self, scores: &Tensor, k: usize) -> Result<Tensor> {
-        let (b, s) = scores.dims2()?;
-        let rows = scores.to_vec2::<f32>()?;
-        let mut flat = Vec::with_capacity(b * k);
-        for (bi, row) in rows.iter().enumerate() {
-            let mut order: Vec<u32> = (0..s as u32).collect();
-            order.select_nth_unstable_by(k - 1, |&a, &c| {
-                row[c as usize].total_cmp(&row[a as usize])
-            });
-            let top = &mut order[..k];
-            top.sort_unstable_by(|&a, &c| row[c as usize].total_cmp(&row[a as usize]));
-            flat.extend(top.iter().map(|&i| i + (bi * s) as u32));
-        }
-        Tensor::from_vec(flat, b * k, scores.device())
-    }
-
     fn global_pointer(&self, xs: &Tensor) -> Result<Tensor> {
         let (b, q, _) = xs.dims3()?;
         let hs = self.cfg.global_pointer_head_size;
@@ -268,7 +267,11 @@ impl PPDocLayoutV3 {
             .zip(&self.encoder_input_proj)
             .map(|(f, p)| p.forward(f))
             .collect::<Result<Vec<_>>>()?;
-        let enc = self.encoder.forward(proj, &x4)?;
+        let enc = self.encoder.forward(proj, Some(&x4))?;
+        let enc_mask_feat = enc
+            .mask_feat
+            .clone()
+            .ok_or_else(|| inference_tensor::Error::msg("PP-DocLayoutV3 needs the mask branch"))?;
 
         let memory = enc
             .feats
@@ -286,14 +289,14 @@ impl PPDocLayoutV3 {
                 .forward(&memory.broadcast_mul(&self.anchor_valid)?)?,
         )?;
         let enc_score = self.enc_score_head.forward(&output_memory)?;
-        let topk = self.topk_rows(&enc_score.max(D::Minus1)?, q)?;
+        let topk = topk_rows(&enc_score.max(D::Minus1)?, q)?;
         let target = output_memory
             .reshape((b * s, d))?
             .index_select(&topk, 0)?
             .reshape((b, q, d))?;
 
-        let (_, np, mh, mw) = enc.mask_feat.dims4()?;
-        let mask_feat = enc.mask_feat.reshape((b, np, mh * mw))?;
+        let (_, np, mh, mw) = enc_mask_feat.dims4()?;
+        let mask_feat = enc_mask_feat.reshape((b, np, mh * mw))?;
         let mask_embed = self
             .mask_query_head
             .forward(&self.decoder_norm.forward(&target)?)?;
@@ -348,7 +351,7 @@ impl PPDocLayoutV3 {
             *slot = Some(Intermediates {
                 backbone: backbone_feats.unwrap_or_default(),
                 pan: enc.feats.clone(),
-                mask_feat: enc.mask_feat.clone(),
+                mask_feat: enc_mask_feat.clone(),
                 enc_score,
                 init_ref: init_ref.clone(),
                 hidden,
@@ -367,48 +370,9 @@ impl PPDocLayoutV3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inference_tensor::Shape;
-    use inference_tensor::nn::var_builder::SimpleBackend;
+    use crate::test_util::RandomWeights;
 
     const TEST_INPUT: usize = 160;
-
-    /// Random weights for every requested tensor; BatchNorm variances kept positive.
-    struct RandomWeights;
-
-    impl SimpleBackend for RandomWeights {
-        fn get(
-            &self,
-            s: Shape,
-            name: &str,
-            _: inference_tensor::nn::Init,
-            dtype: DType,
-            dev: &Device,
-        ) -> Result<Tensor> {
-            // fan-in scaled weights and ~1 BN gammas so the signal survives the depth of the backbone
-            let dims = s.dims().to_vec();
-            let is_bn = [".norm.", ".normalization.", "input_proj."]
-                .iter()
-                .any(|k| name.contains(k))
-                && dims.len() == 1;
-            let t = if name.ends_with("running_var") || (is_bn && name.ends_with(".weight")) {
-                Tensor::rand(0.8f32, 1.2, s, dev)?
-            } else if dims.len() >= 2 {
-                let fan_in: usize = dims[1..].iter().product();
-                (Tensor::randn(0f32, 1., s, dev)? / (fan_in as f64).sqrt())?
-            } else {
-                (Tensor::randn(0f32, 1., s, dev)? * 0.05)?
-            };
-            t.to_dtype(dtype)
-        }
-
-        fn get_unchecked(&self, name: &str, _: DType, _: &Device) -> Result<Tensor> {
-            inference_tensor::bail!("no shape for {name}")
-        }
-
-        fn contains_tensor(&self, _: &str) -> bool {
-            true
-        }
-    }
 
     fn test_config() -> PPDocLayoutV3Config {
         serde_json::from_value(serde_json::json!({

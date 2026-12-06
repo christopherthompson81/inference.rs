@@ -60,7 +60,7 @@ public sealed partial class DocumentViewModel : ObservableObject, IDisposable
     private const int OcrMaxTokens = 2048;
     private static readonly Vector Dpi = new(96, 96);
 
-    // PaddleOCR-VL's task prompts by layout label (PP-DocLayoutV3's and DocLayout-YOLO's); other text takes the text prompt
+    // PaddleOCR-VL's task prompts by layout label (PP-DocLayoutV3's and V4's, and DocLayout-YOLO's); other text takes the text prompt
     private static readonly Dictionary<string, string> TaskPrompts = new()
     {
         ["table"] = "Table Recognition:",
@@ -79,8 +79,8 @@ public sealed partial class DocumentViewModel : ObservableObject, IDisposable
     {
         _files = files;
         LayoutSlot = new ModelSlotViewModel(
-            "Layout model (PP-DocLayoutV3 or DocLayout-YOLO)",
-            "PaddlePaddle/PP-DocLayoutV3_safetensors directory or its .gguf, or a DocLayout-YOLO .pt",
+            "Layout model (PP-DocLayoutV3/V4 or DocLayout-YOLO)",
+            "PaddlePaddle/PP-DocLayoutV4_safetensors (or V3) directory or its .gguf, or a DocLayout-YOLO .pt",
             Specs.Layout,
             files);
         OcrSlot = new ModelSlotViewModel(

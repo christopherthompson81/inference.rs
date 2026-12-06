@@ -29,14 +29,24 @@ pub const LABELS: [&str; 25] = [
     "vision_footnote",
 ];
 
+pub const HGNETV2_L: &str = "L";
+
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct BackboneConfig {
+    #[serde(default = "default_arch")]
     pub arch: String,
+}
+
+fn default_arch() -> String {
+    HGNETV2_L.to_string()
 }
 
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct PPDocLayoutV3Config {
+    #[serde(default = "default_backbone")]
     pub backbone_config: BackboneConfig,
+    // PP-DocLayoutV4 names it `hidden_size`
+    #[serde(alias = "hidden_size")]
     pub d_model: usize,
     pub encoder_hidden_dim: usize,
     pub encoder_in_channels: Vec<usize>,
@@ -62,7 +72,10 @@ pub struct PPDocLayoutV3Config {
     pub batch_norm_eps: f64,
     #[serde(default = "default_num_prototypes")]
     pub num_prototypes: usize,
+    // empty, as in PP-DocLayoutV4's config, when the encoder has no mask branch
+    #[serde(default)]
     pub mask_feature_channels: Vec<usize>,
+    #[serde(default)]
     pub x4_feat_dim: usize,
     pub global_pointer_head_size: usize,
     pub id2label: std::collections::HashMap<String, String>,
@@ -76,6 +89,13 @@ pub struct PPDocLayoutV3Config {
     pub anchor_image_size: Option<Vec<usize>>,
     #[serde(default)]
     pub eval_size: Option<Vec<usize>>,
+}
+
+// HGNetV2-L: PP-DocLayoutV4's config names its stages instead of an arch
+fn default_backbone() -> BackboneConfig {
+    BackboneConfig {
+        arch: HGNETV2_L.to_string(),
+    }
 }
 
 fn default_true() -> bool {

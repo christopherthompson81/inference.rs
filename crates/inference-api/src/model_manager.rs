@@ -225,12 +225,12 @@ pub struct LayoutDetectRequest {
     pub model: String,
     /// The page image (PNG, JPEG, ...) as base64 or a `data:` URL.
     pub image: String,
-    /// Lowest score kept, 0 to 1; unset uses the model's own (PP-DocLayoutV3 0.5, DocLayout-YOLO 0.2).
+    /// Lowest score kept, 0 to 1; unset uses the model's own (PP-DocLayoutV3 and V4 0.5, DocLayout-YOLO 0.2).
     #[serde(default)]
     pub threshold: Option<f32>,
 }
 
-/// One region of a page, in reading order (predicted by PP-DocLayoutV3, from the boxes' layout for DocLayout-YOLO).
+/// One region of a page, in reading order (predicted by PP-DocLayoutV3 or V4, from the boxes' layout for DocLayout-YOLO).
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct LayoutRegion {
     /// The region's class (`text`, `table`, `formula`, `chart`, ...).
