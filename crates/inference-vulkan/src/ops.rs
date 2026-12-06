@@ -201,6 +201,38 @@ pub struct QsaSelectCells<'a> {
 pub(crate) const QSA_SELECT_BINDINGS: usize = 3;
 pub(crate) const QSA_SELECT_PUSH_BYTES: u32 = 7 * 4;
 
+/// A hyper-connection op over f32 (`hyper.comp`), as CUDA's fused ones.
+#[derive(Clone, Copy, Debug)]
+pub enum HyperOp {
+    /// each `group`-wide slice of `width`-wide rows of `a` RMS-normed (`eps`), times `b` (the `width` scales)
+    GroupNorm {
+        group: usize,
+        width: usize,
+        eps: f32,
+    },
+    /// the mean over `streams` of sigmoid(`a`) * `b`, both `(rows, streams * hidden)`, into `(rows, hidden)`
+    Mix { streams: usize, hidden: usize },
+    /// silu(`a` * scale)
+    ScaledSilu { scale: f32 },
+    /// 2 sigmoid(`a` * scale)
+    InjectWeights { scale: f32 },
+    /// `a` + `b`[row, h] * `c`[row, s] for `a` `(rows, streams * hidden)`, `b` `(rows, hidden)`, `c` `(rows, streams)`
+    InjectAdd { streams: usize, hidden: usize },
+}
+
+/// [`HyperOp`] over `rows` rows (elements, for the elementwise ops); inputs it does not read may be any buffer.
+pub struct Hyper<'a> {
+    pub op: HyperOp,
+    pub rows: usize,
+    pub a: At<'a>,
+    pub b: At<'a>,
+    pub c: At<'a>,
+    pub out: &'a Arc<Buffer>,
+}
+
+pub(crate) const HYPER_BINDINGS: usize = 4;
+pub(crate) const HYPER_PUSH_BYTES: u32 = 10 * 4;
+
 pub(crate) const QSA_GATHER_BINDINGS: usize = 4;
 pub(crate) const QSA_GATHER_PUSH_BYTES: u32 = 11 * 4;
 
@@ -485,6 +517,46 @@ impl Recorder<'_> {
             [op.rows as u32, 1, 1],
         );
         for buffer in [op.scores.0, op.positions.0, op.cells] {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn hyper(&self, op: &Hyper<'_>) -> Result<()> {
+        let (mode, n, streams, hidden, group, width, scale) = match op.op {
+            HyperOp::GroupNorm { group, width, eps } => (0, 0, 0, 0, group, width, eps),
+            HyperOp::Mix { streams, hidden } => (1, op.rows * hidden, streams, hidden, 0, 0, 0.0),
+            HyperOp::ScaledSilu { scale } => (2, op.rows, 0, 0, 0, 0, scale),
+            HyperOp::InjectWeights { scale } => (3, op.rows, 0, 0, 0, 0, scale),
+            HyperOp::InjectAdd { streams, hidden } => {
+                (4, op.rows * streams * hidden, streams, hidden, 0, 0, 0.0)
+            }
+        };
+        if op.rows == 0 {
+            return Ok(());
+        }
+        let mut bytes = words(&[mode, n, streams, hidden, group, width])?;
+        bytes.extend_from_slice(&f32::to_bits(scale).to_le_bytes());
+        bytes.extend(words(&[op.a.1, op.b.1, op.c.1])?);
+        let grid = if mode == 0 {
+            if group == 0 || !width.is_multiple_of(group) {
+                return Err(Error::Invalid(format!(
+                    "a group norm of {group} over {width}"
+                )));
+            }
+            [(width / group) as u32, op.rows as u32, 1]
+        } else {
+            let groups = n.div_ceil(INDEX_THREADS);
+            let groups_x = grid_x(groups);
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1]
+        };
+        self.context.kernels.hyper.dispatch(
+            self,
+            &[op.a.0.buffer, op.b.0.buffer, op.c.0.buffer, op.out.buffer],
+            &bytes,
+            grid,
+        );
+        for buffer in [op.a.0, op.b.0, op.c.0, op.out] {
             self.retain(buffer.clone());
         }
         Ok(())

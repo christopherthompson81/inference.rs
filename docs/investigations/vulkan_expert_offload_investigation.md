@@ -199,3 +199,36 @@ Seen once in a Vulkan test batch, not again in two reruns: `a_vulkan_weight_hold
 placed in host memory when the device was near full, so mapped).
 Left: CUDA's segment pre-pass for very long rows (selection reads every pool a row at 1M); a planner that sizes the
 cache for the context the device can use.
+
+## Run 8 - 2026-12-07 15:30
+
+Question (step 5): where does a Vulkan decode token go?
+
+UD-IQ4_XS resident, 256-700-token decodes, `INFERENCE_VULKAN_PROFILE`:
+```
+44.7 tok/s; 3,103 dispatches a token; GPU busy 14.8 ms of ~22 ms a token
+per token: quantize_q8_1 364, map_f32 Mul n=8192 255, Affine n=4 162, Add n=8192 85, Copy n=8192 82, Sigmoid n=8192
+81, Silu n=256 81, Sigmoid n=4 81, Sum cols=4 81, ...
+```
+~80 of each a token: the hyper-connection reads and writes (40 layers, two each), about 15-20 small dispatches each,
+which CUDA fuses into five kernels (hyper.cu). `hyper.comp` ports them (group norm, mix, scaled silu, inject weights,
+inject-add; f32), `vulkan_hyper_ops_match_their_formulas` checks them against the tensor ops they stand for.
+```
+decode 55.2 / 58.4 tok/s (was 44.7); 2,367 dispatches a token; GPU 13.6 ms a token
+prompt 1,729 tokens 1,782 tok/s (was 1,523); 12.8K 1,182 tok/s (was 1,085)
+```
+(A first cold run read 974 tok/s on the short prompt; reruns 1,762-1,820.) Run-to-run decode varies 51-59 tok/s.
+Host profile (perf, no call graphs at paranoid 2, whole process): the NVIDIA driver's `[vkrt] Analysis` thread ~43% of
+samples (libc, vdso clock_gettime), driver rwlocks and memmove in the recording thread: per-dispatch cost is largely
+the driver's, so fewer dispatches is the lever. Left: 363 activation quantizations a token (distinct inputs, cached
+already), the hyper-connection projections (inject m=4 and mix-down m=256 read the same normed input: one matvec).
+
+## Run 9 - 2026-12-07 16:00
+
+Question: how does Vulkan decode hold up with context (QSA's selection reads every pool of the row)?
+UD-IQ4_XS, `--pa-context-len 131072`, q8 cache, after Run 8's kernels:
+```
+short prompt: 55-58 tok/s   29,786 tokens: 47.4 tok/s   103,547 tokens: 41.7 tok/s
+```
+(The 103K prompt reused the 30K one's cached prefix, so its prompt rate, 1,525 tok/s, is not a cold one.) A 30% slide
+over 100K: the segment pre-pass CUDA uses for long rows would recover part of it; not urgent.

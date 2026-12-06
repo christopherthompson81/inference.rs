@@ -895,6 +895,36 @@ pub struct PagedDecode<'a> {
     pub scale: f32,
 }
 
+/// A hyper-connection op, as CUDA's fused ones (Qwen3.8-Flash-Next's reads and writes of its residual streams).
+#[derive(Clone, Copy, Debug)]
+pub enum HyperOp {
+    /// each `group`-wide slice of `a`'s `width`-wide rows RMS-normed (`eps`), times `b` (the `width` scales)
+    GroupNorm {
+        group: usize,
+        width: usize,
+        eps: f32,
+    },
+    /// the mean over `streams` of sigmoid(`a`) * `b`, both `(rows, streams * hidden)`, into `(rows, hidden)`
+    Mix { streams: usize, hidden: usize },
+    /// silu(`a` * scale)
+    ScaledSilu { scale: f32 },
+    /// 2 sigmoid(`a` * scale)
+    InjectWeights { scale: f32 },
+    /// `a` + `b`[row, h] * `c`[row, s] for `a` `(rows, streams * hidden)`, `b` `(rows, hidden)`, `c` `(rows, streams)`
+    InjectAdd { streams: usize, hidden: usize },
+}
+
+/// A hyper-connection op over f32 Vulkan tensors (`a`, and `b`, `c` where the op reads them; any tensor otherwise).
+pub fn hyper(op: HyperOp, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::hyper(op, a, b, c);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (op, a, b, c);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 /// QSA's kept cells for each row of f32 `scores` `(rows, pools)` at its u32 position: the `k` best complete blocks of
 /// `ratio` cells then the tail, as u32 positions into `width` slots a row (as `inference_nn`'s `qsa_select_cells`).
 pub fn qsa_select_cells(

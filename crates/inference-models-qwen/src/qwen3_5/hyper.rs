@@ -8,6 +8,16 @@ use inference_tensor::{D, Result, Tensor};
 
 use super::config::{HyperConnections, TextConfig};
 use crate::utils::unvarbuilder::UnVarBuilder;
+use inference_tensor::vulkan::HyperOp;
+
+// whether Vulkan's fused hyper-connection kernels take `x`
+fn on_vulkan(x: &Tensor) -> bool {
+    x.device().is_vulkan() && x.dtype() == inference_tensor::DType::F32
+}
+
+fn vulkan(op: HyperOp, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<Tensor> {
+    inference_tensor::vulkan::hyper(op, a, b, c)
+}
 
 /// An RMSNorm over each `group`-wide slice of the last dimension, with one zero-centred weight per element.
 pub(super) struct GroupedRmsNorm {
@@ -44,6 +54,15 @@ impl GroupedRmsNorm {
         }
         let dims = x.dims().to_vec();
         let last = *dims.last().expect("a normed tensor has a last dimension");
+        if on_vulkan(x) {
+            #[allow(clippy::cast_possible_truncation)]
+            let op = HyperOp::GroupNorm {
+                group: self.group,
+                width: last,
+                eps: self.eps as f32,
+            };
+            return vulkan(op, x, &self.scale.to_dtype(x.dtype())?, x);
+        }
         let mut grouped = dims.clone();
         *grouped.last_mut().expect("checked above") = last / self.group;
         grouped.push(self.group);
@@ -132,6 +151,20 @@ impl GatedResidual {
             let up = hc_project(&self.mix_up, &down)?.to_dtype(normed.dtype())?;
             return hyper::mix(&up, normed, self.streams, self.hidden);
         }
+        if on_vulkan(normed) {
+            #[allow(clippy::cast_possible_truncation)]
+            let silu = HyperOp::ScaledSilu {
+                scale: (1.0 / streams) as f32,
+            };
+            let down = hc_project(&self.mix_down, normed)?;
+            let down = vulkan(silu, &down, &down, &down)?;
+            let up = hc_project(&self.mix_up, &down)?.to_dtype(normed.dtype())?;
+            let mix = HyperOp::Mix {
+                streams: self.streams,
+                hidden: self.hidden,
+            };
+            return vulkan(mix, &up, normed, normed);
+        }
         let mix = (hc_project(&self.mix_down, normed)? / streams)?;
         let mix = inference_tensor::nn::ops::sigmoid(&hc_project(
             &self.mix_up,
@@ -156,11 +189,25 @@ impl GatedResidual {
         let inject = if inference_nn::cuda::hyper::supports(&inject) {
             #[allow(clippy::cast_possible_truncation)]
             inference_nn::cuda::hyper::inject_weights(&inject, (1.0 / self.streams as f64) as f32)?
+        } else if on_vulkan(&inject) {
+            #[allow(clippy::cast_possible_truncation)]
+            let op = HyperOp::InjectWeights {
+                scale: (1.0 / self.streams as f64) as f32,
+            };
+            vulkan(op, &inject, &inject, &inject)?
         } else {
             (inference_tensor::nn::ops::sigmoid(&(inject / self.streams as f64)?)? * 2.0)?
         };
         #[cfg(not(feature = "cuda"))]
-        let inject = (inference_tensor::nn::ops::sigmoid(&(inject / self.streams as f64)?)? * 2.0)?;
+        let inject = if on_vulkan(&inject) {
+            #[allow(clippy::cast_possible_truncation)]
+            let op = HyperOp::InjectWeights {
+                scale: (1.0 / self.streams as f64) as f32,
+            };
+            vulkan(op, &inject, &inject, &inject)?
+        } else {
+            (inference_tensor::nn::ops::sigmoid(&(inject / self.streams as f64)?)? * 2.0)?
+        };
         Ok(HyperRead {
             input: self.mixed(&normed)?,
             streams_in: streams_in.clone(),
@@ -203,6 +250,13 @@ impl HyperRead {
         #[cfg(feature = "cuda")]
         if inference_nn::cuda::hyper::supports(streams) {
             return inference_nn::cuda::hyper::inject_add(streams, output, &self.inject);
+        }
+        if on_vulkan(streams) && output.dtype() == streams.dtype() {
+            let op = HyperOp::InjectAdd {
+                streams: self.inject.dim(D::Minus1)?,
+                hidden: output.dim(D::Minus1)?,
+            };
+            return vulkan(op, streams, output, &self.inject.to_dtype(streams.dtype())?);
         }
         streams + self.injection(output)?
     }

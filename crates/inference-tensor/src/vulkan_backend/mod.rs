@@ -1532,6 +1532,78 @@ fn cache_cells(cache: &Tensor) -> Result<(usize, usize, usize, usize)> {
     }
 }
 
+pub(crate) fn hyper(
+    op: crate::vulkan::HyperOp,
+    a: &Tensor,
+    b: &Tensor,
+    c: &Tensor,
+) -> Result<Tensor> {
+    use crate::vulkan::HyperOp as H;
+    let f32 = DType::F32;
+    let (ab, bb, cb) = (
+        bound(&a.contiguous()?, f32)?,
+        bound(&b.contiguous()?, f32)?,
+        bound(&c.contiguous()?, f32)?,
+    );
+    let mut dims = a.dims().to_vec();
+    let last = *dims
+        .last()
+        .ok_or_else(|| crate::Error::msg("a hyper op takes rows"))?;
+    let rows = a.elem_count() / last.max(1);
+    let (count, rows_arg) = match op {
+        H::GroupNorm { .. } => (a.elem_count(), rows),
+        H::Mix { streams, hidden } => {
+            *dims.last_mut().expect("checked above") = hidden;
+            if last != streams * hidden {
+                crate::bail!("a hyper mix of {streams} x {hidden} over rows of {last}");
+            }
+            (rows * hidden, rows)
+        }
+        H::ScaledSilu { .. } | H::InjectWeights { .. } => (a.elem_count(), a.elem_count()),
+        H::InjectAdd { streams, hidden } => {
+            if last != streams * hidden {
+                crate::bail!("a hyper write-back of {streams} x {hidden} over rows of {last}");
+            }
+            (a.elem_count(), rows)
+        }
+    };
+    let device = a.device().as_vulkan_device()?.clone();
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(count * 4)?),
+        device: device.clone(),
+        count,
+        dtype: f32,
+    };
+    device
+        .context
+        .record(|r| {
+            r.hyper(&inference_vulkan::Hyper {
+                op: match op {
+                    H::GroupNorm { group, width, eps } => {
+                        inference_vulkan::HyperOp::GroupNorm { group, width, eps }
+                    }
+                    H::Mix { streams, hidden } => {
+                        inference_vulkan::HyperOp::Mix { streams, hidden }
+                    }
+                    H::ScaledSilu { scale } => inference_vulkan::HyperOp::ScaledSilu { scale },
+                    H::InjectWeights { scale } => {
+                        inference_vulkan::HyperOp::InjectWeights { scale }
+                    }
+                    H::InjectAdd { streams, hidden } => {
+                        inference_vulkan::HyperOp::InjectAdd { streams, hidden }
+                    }
+                },
+                rows: rows_arg,
+                a: (&ab.0, ab.1),
+                b: (&bb.0, bb.1),
+                c: (&cb.0, cb.1),
+                out: &out.buffer,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(tensor_of(out, dims))
+}
+
 pub(crate) fn qsa_select_cells(
     scores: &Tensor,
     positions: &Tensor,
@@ -3325,6 +3397,80 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    // the fused hyper-connection ops against the tensor ops they stand for: 4 streams of 96, 3 rows
+    #[test]
+    fn vulkan_hyper_ops_match_their_formulas() -> Result<()> {
+        use crate::vulkan::{HyperOp, hyper};
+        let Some(vk) = device() else { return Ok(()) };
+        let (rows, streams, hidden) = (3usize, 4usize, 96usize);
+        let cpu = Device::Cpu;
+        let a = Tensor::randn(0f32, 1., (rows, streams * hidden), &cpu)?;
+        let b = Tensor::randn(0f32, 1., (rows, streams * hidden), &cpu)?;
+        let out = Tensor::randn(0f32, 1., (rows, hidden), &cpu)?;
+        let inject = Tensor::randn(0f32, 1., (rows, streams), &cpu)?;
+        let scale = Tensor::randn(1f32, 0.1, streams * hidden, &cpu)?;
+        let on = |t: &Tensor| t.to_device(&vk);
+        let check = |got: Tensor, want: Tensor| assert_close(&got, &want, DOT_TOLERANCE);
+        let sigmoid = |t: &Tensor| crate::nn::ops::sigmoid(t);
+
+        let eps = 1e-6f32;
+        let grouped = a.reshape((rows, streams, hidden))?;
+        let rms = (grouped.sqr()?.mean_keepdim(2)? + f64::from(eps))?.sqrt()?;
+        let want = grouped
+            .broadcast_div(&rms)?
+            .reshape((rows, streams * hidden))?
+            .broadcast_mul(&scale)?;
+        let op = HyperOp::GroupNorm {
+            group: hidden,
+            width: streams * hidden,
+            eps,
+        };
+        check(hyper(op, &on(&a)?, &on(&scale)?, &on(&a)?)?, want)?;
+
+        let want = (sigmoid(&a)? * &b)?
+            .reshape((rows, streams, hidden))?
+            .mean(1)?;
+        check(
+            hyper(
+                HyperOp::Mix { streams, hidden },
+                &on(&a)?,
+                &on(&b)?,
+                &on(&a)?,
+            )?,
+            want,
+        )?;
+
+        let want = crate::nn::ops::silu(&(&a * 0.25)?)?;
+        check(
+            hyper(
+                HyperOp::ScaledSilu { scale: 0.25 },
+                &on(&a)?,
+                &on(&a)?,
+                &on(&a)?,
+            )?,
+            want,
+        )?;
+
+        let want = (sigmoid(&(&a * 0.25)?)? * 2.0)?;
+        check(
+            hyper(
+                HyperOp::InjectWeights { scale: 0.25 },
+                &on(&a)?,
+                &on(&a)?,
+                &on(&a)?,
+            )?,
+            want,
+        )?;
+
+        let injected = out
+            .reshape((rows, 1, hidden))?
+            .broadcast_mul(&inject.reshape((rows, streams, 1))?)?
+            .reshape((rows, streams * hidden))?;
+        let want = (&a + injected)?;
+        let op = HyperOp::InjectAdd { streams, hidden };
+        check(hyper(op, &on(&a)?, &on(&out)?, &on(&inject)?)?, want)
     }
 
     // rows written into a head-major float cache (QSA's indexer layers): each token's heads at its slot's cell, a
