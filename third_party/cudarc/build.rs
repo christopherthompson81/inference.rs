@@ -63,6 +63,14 @@ fn detect_version_from_env() -> Option<(usize, usize)> {
                     return Some((major, minor));
                 }
             }
+            let newer = version
+                .strip_suffix('0')
+                .and_then(|v| v.split_once('0'))
+                .and_then(|(major, minor)| Some((major.parse().ok()?, minor.parse().ok()?)))
+                .and_then(|(major, minor)| newest_bindings_for(major, minor));
+            if let Some(bindings) = newer {
+                return Some(bindings);
+            }
             panic!("Unsupported cuda toolkit version: `$CUDARC_CUDA_VERSION={version}`. Please raise a github issue.")
         }
         _ => None,
@@ -180,7 +188,30 @@ fn cuda_version_from_build_system() -> (usize, usize) {
             return (major, minor);
         }
     }
+    let newer = version_number
+        .split_once('.')
+        .and_then(|(major, minor)| Some((major.parse().ok()?, minor.parse().ok()?)))
+        .and_then(|(major, minor)| newest_bindings_for(major, minor));
+    if let Some(bindings) = newer {
+        return bindings;
+    }
     panic!("Unsupported cuda toolkit version: `{version_number}`. Please raise a github issue.")
+}
+
+// A toolkit newer than the newest bindings of its major version builds against those: within a major the driver API
+// only adds entry points, so the older bindings stay correct for every function they declare (inference.rs patch)
+fn newest_bindings_for(major: usize, minor: usize) -> Option<(usize, usize)> {
+    let (newest_major, newest_minor) = SUPPORTED_CUDA_VERSIONS
+        .iter()
+        .map(|&(version, _)| version)
+        .filter(|&(m, _)| m == major)
+        .max()?;
+    (minor > newest_minor).then(|| {
+        println!(
+            "cargo:warning=CUDA {major}.{minor} is newer than cudarc's bindings; using CUDA {newest_major}.{newest_minor}'s"
+        );
+        (newest_major, newest_minor)
+    })
 }
 
 #[allow(unused)]
