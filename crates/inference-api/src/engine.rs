@@ -735,8 +735,15 @@ async fn resolve_model_source(
 ) -> Result<ModelSelected, EngineLoadError> {
     // a checkpoint whose fast paths read another format loads as that format, built once into a cache
     let isq_applied = isq.as_deref().or(inherited_isq);
-    let model = if inference_selection::recipes::may_take_recipe(&model, isq_applied, recipes) {
-        let requested = inference_selection::recipes::checkpoint_id(&model).map(str::to_string);
+    let model = if inference_selection::recipes::may_take_recipe(&model, isq_applied, recipes)
+        || inference_selection::recipes::may_take_gguf_recipe(&model, isq_applied, recipes)
+    {
+        let requested = match &model {
+            ModelSelected::GGUF {
+                quantized_model_id, ..
+            } => Some(quantized_model_id.clone()),
+            other => inference_selection::recipes::checkpoint_id(other).map(str::to_string),
+        };
         let (isq, token_source, recipes) = (
             isq_applied.map(str::to_string),
             token_source.clone(),

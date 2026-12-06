@@ -129,6 +129,24 @@ inference serve -m Qwen/Qwen3.5-27B \
 
 Overrides merge recursively, so the checkpoint's `rope_theta`, `partial_rotary_factor`, and MRoPE sections remain intact. `--max-model-len` only sets the prompt-plus-output limit; it does not enable RoPE scaling and cannot exceed the context length supported by the final config. Static YaRN can reduce quality on shorter inputs, so enable it only when the extended context is needed.
 
+## Qwen4
+
+Qwen4 (`qwen4exp`) loads from llama.cpp GGUFs. ggml-org's BF16 file (`ggml-org/Qwen4-35B-A3B-GGUF`,
+`Qwen4-35B-A3B-BF16.gguf`) loads as a light recipe, a GGUF built from it on its first load and read from a cache after:
+the routed experts' gate and up at IQ4_KS and down at Q5_K, the shared experts, GDN projections, head and embedding at
+Q6_K, and the rest at Q8_0, weighed by the imatrix the repo carries. On wikitext its KL divergence from BF16 is 0.052
+(full vocabulary), with about 20 GB of weights on the GPU. The build takes about two and a half minutes and writes
+40.3 GiB to `~/.cache/inference-rs/recipes` (`INFERENCE_RS_RECIPE_DIR` or `runtime.recipe_dir` keeps it elsewhere):
+
+```bash
+inference serve --format gguf -m ggml-org/Qwen4-35B-A3B-GGUF -f Qwen4-35B-A3B-BF16.gguf --pa-cache-type q8
+```
+
+The same file can be written ahead of time with `inference quantize gguf -m Qwen4-35B-A3B-BF16.gguf --imatrix
+imatrix-Qwen4-35B-A3B.gguf -o <file>` and the recipe's `--tensor-type` rules (`QWEN4_LIGHT_RECIPE`). A load that asks
+for in-situ quantization, an imatrix or UQFF keeps the BF16 file as it is, and so does `INFERENCE_RS_NO_RECIPE=1`.
+With `--pa-kv-on-host` the attention K/V lives in host memory, so the context reaches the model's 1M-token window.
+
 ## Granite
 
 IBM Granite 4.0 checkpoints (e.g. `ibm-granite/granite-4.0-micro`) mix Mamba-2 recurrent layers with attention layers. The dense Granite 3.x and 4.1 models (`GraniteForCausalLM`, e.g. `ibm-granite/granite-4.1-3b`), Granite MoE (`GraniteMoeForCausalLM`, e.g. `ibm-granite/granite-3.1-1b-a400m-instruct`), Granite MoE with a shared expert (`GraniteMoeSharedForCausalLM`) and the interleaved sliding-window Granite SWA models (`GraniteSWAForCausalLM` and `GraniteMoeSWAForCausalLM`, e.g. `ibm-granite/granite-swash-2b`, with per-head attention sinks) run on the same model with every layer attention. All of them load through auto-detection like any other text model, from safetensors or from llama.cpp's GGUFs. llama.cpp tags the swash tokenizer `granite-docling` and splits it as GPT-2 does, unlike the checkpoint's own tokenizer; a swash GGUF tokenizes as it does in llama.cpp.

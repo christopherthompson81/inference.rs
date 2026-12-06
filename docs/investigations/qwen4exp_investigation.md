@@ -3323,3 +3323,23 @@ buffer of one layer's host experts; the copy stream waits on the buffer's last r
 layers, the first's prompt queues the second's experts and the second matches resident, prefetched and copied; it
 fails when the prefetch copies nothing. The page-locked copy takes ~17.5 GB of host memory (every offloaded layer's
 expert stacks), only when 16 GiB stays available after.
+
+## Run 110 - 2026-12-08 18:00
+
+Question: a light recipe anyone can reproduce from a public file: R4's rules without its GPTQ step.
+
+R4 = `quantize gguf` from ggml-org's BF16 GGUF with ggml-org's imatrix, R4's rules (`R4-args.txt`) and our Hessians
+(GPTQ). Our CLI quantizes from a GGUF only (its one checkpoint source is Inkling 2's), so the recipe's source is that
+BF16 GGUF (`ggml-org/Qwen4-35B-A3B-GGUF`, 111 GB, with the imatrix); converting Qwen's safetensors would mean porting
+llama.cpp's converter. Light build (rules + imatrix, no Hessians): 144 s, 40.26 GiB, the size of R4.
+```
+KLD, same session      R4 (GPTQ)   light     change
+wiki 512 (Q8_0 base)    0.04765    0.05231   +9.8%
+rust 512 (held out)     0.01943    0.02186   +12.5%
+wiki 512 vs BF16        0.04726    0.05182   +9.6%   (full vocabulary; top-256 equivalent ~0.050, Strata Balanced 0.0523)
+```
+GPTQ is worth ~10%, as the R3 ablation said (-9.1% wiki). Load-time recipe: `qwen4_recipe.rs` (core) recognizes a
+`qwen4exp` GGUF of float tensors (local or a repo, its `imatrix-*.gguf` fetched beside it); selection's GGUF branch
+swaps it for the cached recipe. First load 165 s (141 s building), second 13 s; the cached file is byte-identical to the
+manual build. A first try checked `GgmlDType as u32` against GGUF file ids (BF16 30): the enum's BF16 is 2, so no file
+qualified; the check matches variants now, with a test that writes small GGUFs.
