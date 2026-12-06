@@ -3385,3 +3385,45 @@ Fix: the job synchronizes its device before returning (`utils/isq.rs`, both subm
 0.049110 bit-identical; the 18-candidate pass gives the model the same chunks; candidates unchanged. Also ruled out on the
 way: the MoE MMQ activation workspace (zeroing it), the head dequantize and reference decode (syncs), the weight upload
 in `norm_on` (context sync right after it), released thread workspaces (sync before free).
+
+## Run 113 - 2026-12-06 08:30
+
+Question: refine round 1 spent ~19 min quantizing; where does `quantize gguf` (R4 from ggml-org's BF16, GPTQ from
+hessians-4x) spend it, and why is the GPU mostly idle?
+- Profile spans: Q5_K expert stacks took the CPU GPTQ path (5.1 s a stack, no GPU encode spans): GPU block encoding
+  covered Q6_K and Q8_0 only. Added Q4_0/Q5_0/Q4_1/Q5_1/Q4_K/Q5_K (the GPU row quantizers on each block, decoded by
+  Candle's dequantizer; bytes match the CPU, decoded values too but Q4_0's signed zero) and block types in the batched
+  per-expert-Hessian pass. Gate/up Q5_K overlay 417 -> 48 s byte-identical; R4 304 -> 127 s; batched R4 vs expert by
+  expert KLD wiki +0.00036 +/- 0.00112, rust +0.00025 +/- 0.00043 (Q6_K rounding ties move 2 of 48 rows in the test).
+- Refine round 1 with it: quantize phase 547 s (was ~1140 s), the round 867 s; round 2's base then ran the data disk
+  out of room (base + next base + 18 cached overlays ~140 GB). Refine now frees overlays off the round's steps first.
+- Loading then dominated the spans (`gptq.read` 49 s). Disk: one reader 1.7 GB/s direct, 4 readers 4.4 GiB/s direct,
+  but buffered 0.97 / 1.65 GiB/s. Parallel buffered reads (rayon, then 4 threads): no change (51 -> 49-50 s). O_DIRECT
+  pieces on 4 readers (fd confirmed O_DIRECT): no change either, so the disk is not the limit.
+- nsys (cuda + osrt + CPU sampling), R4 build, 120 s: kernels busy 40 s (first 40 s ~10%, the non-GPTQ tensors), copies
+  21 s; H2D 128 GB (values ~65, other tensors ~46, Hessians ~17), D2H 43 GB (the output). The GPTQ thread's samples are
+  mostly pageable memcpy in the driver: per-super-block `dtoh` in `super_block_fixed` (IQ4_KS, 17.1k samples), the
+  finished tensor's download in `gpu_blocks` (13.0k), `quantize_rows`' upload/download of non-GPTQ tensors (11.5k),
+  factor copies (5k). The loader's: the values' pageable upload (9.5k), zeroing and allocating read buffers.
+Implication: the waits are pageable host<->device copies done by CPU threads (the driver's staging), serialized with the
+GPU's work on the same thread. Next: pinned buffers and copies off the GPTQ thread (read source into pinned memory and
+upload async; keep per-block bytes on the device and download once, into pinned memory, overlapped with the next tensor).
+
+## Run 114 - 2026-12-06 10:30
+
+Question: with the GPU encoders in, what limits a `quantize gguf` R4 build (110-125 s)?
+- Per-tensor wall times (the progress log): the n-gram table (`per_layer_token_embd`, 41 GB BF16 -> Q8_0, no GPTQ)
+  45 s alone, down experts 40.5 s, gate/up 23 s, the rest ~15 s.
+- IQ4_KS super-blocks kept on the GPU and downloaded once per tensor: byte-identical, 125 s (the GPTQ thread was
+  waiting on the loader anyway). Non-GPTQ slices read on a thread two ahead: n-gram table 45 -> 29 s, build 110 s.
+  The output written on its own thread: `write` 9 -> 0 s on the quantizing thread, build 111 s; the reader waits grew
+  by as much (the writes share the drive). All byte-identical with round 1's R4.
+- nsys OS-runtime trace: ~13,300 direct 8 MiB `pread64`s at 18-19 ms each (~430 MB/s a request, 2-4 in flight).
+- The data drive (Samsung 970 EVO Plus 2 TB, /mnt/data) negotiates PCIe 3.0 x2 (`current_link_width` 2, max 4): 4 or 8
+  direct readers, 8 or 16 MiB requests, at any offset: 1.60-1.64 GiB/s; 1.29 GiB/s while a writer runs. (Run 113's
+  4.4 GiB/s was a measuring error: its offsets ran past the file's end, so the readers moved less than counted.) The
+  root drive (FireCuda 520) runs PCIe 3.0 x4 against its 4.0 x4.
+Implication: the build moves ~128 GB in (source 111, Hessians 17) and 43 GB out on one x2 link, ~100 s at its ceiling:
+the build is now I/O-bound, and GPU-side work will not shorten it. Faster: the drive on four lanes (slot or BIOS lane
+sharing), fewer bytes (a refine round's overlays from one read of each group, Hessians and the previous base left in the
+page cache now that the source reads go around it), or the output on another drive.
