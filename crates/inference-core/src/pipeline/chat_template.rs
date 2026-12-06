@@ -22,11 +22,13 @@ const GGUF_END_TOKENS: &[&str] = &[
 ];
 
 const SUPPORTED_ALTERNATE_EOS: &[&str] = &[
-    "<|im_end|>",      // Handle ChatML case
-    "<end_of_turn>",   // Handle Gemma2 chat case
-    "<|end_of_text|>", // Hermes
-    "<|end|>",         // Phi-3, Phi-3.5
-    "<|eot_id|>",      // Llama 3
+    "<|im_end|>",       // Handle ChatML case
+    "<end_of_turn>",    // Handle Gemma2 chat case
+    "<turn|>",          // Handle Gemma4 turn close
+    "<|tool_response>", // Handle Gemma4 tool response
+    "<|end_of_text|>",  // Hermes
+    "<|end|>",          // Phi-3, Phi-3.5
+    "<|eot_id|>",       // Llama 3
 ];
 
 // a Harmony turn ends on its return or a tool call, as llama.cpp's and the checkpoints' generation configs end it;
@@ -394,6 +396,50 @@ mod tests {
         assert_eq!(
             calculate_eos_tokens(&template, None, &tokenizer).unwrap(),
             vec![1]
+        );
+    }
+
+    // gemma4 closes a turn with `<turn|>` and opens tool responses with `<|tool_response>`; both
+    // end a generation, as llama.cpp's gemma4 end-of-generation set has them, or the model rambles
+    // `<turn|><turn|>...` past its answer
+    #[test]
+    fn a_gemma4_generation_ends_on_turn_or_tool_response() {
+        use ahash::AHashMap;
+        use tokenizers::models::wordlevel::WordLevel;
+
+        let markers = [
+            "<unk>",
+            "<eos>",
+            "<bos>",
+            "<|turn>",
+            "<turn|>",
+            "<|tool_response>",
+            "<tool_response|>",
+            "<|channel>",
+            "<channel|>",
+        ];
+        let vocab = markers
+            .iter()
+            .enumerate()
+            .map(|(id, token)| (token.to_string(), u32::try_from(id).unwrap()))
+            .collect::<AHashMap<_, _>>();
+        let tokenizer = Tokenizer::new(
+            WordLevel::builder()
+                .vocab(vocab)
+                .unk_token("<unk>".to_string())
+                .build()
+                .unwrap(),
+        );
+        let template: ChatTemplate = serde_json::from_value(serde_json::json!({
+            "eos_token": "<eos>",
+            "chat_template": "<|turn>system\n<turn|>\n<|turn>model\n<|tool_response>{{ x }}<tool_response|>"
+        }))
+        .unwrap();
+
+        // `<eos>` 1, the turn-closing `<turn|>` 4, and `<|tool_response>` 5 all end a generation
+        assert_eq!(
+            calculate_eos_tokens(&template, None, &tokenizer).unwrap(),
+            vec![1, 4, 5]
         );
     }
 
