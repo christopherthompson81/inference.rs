@@ -455,6 +455,19 @@ pub(crate) fn rows(
         (rows * cols, storage.dtype, dims.to_vec())
     };
     let out = storage.empty(out_count, out_dtype)?;
+    // few long rows reduce over many workgroups
+    let split = half
+        .is_none()
+        .then(|| inference_vulkan::Rows::split_scratch_words(op, rows, cols))
+        .flatten()
+        .map(|words| -> Result<_> {
+            let device = &storage.device;
+            Ok((
+                Arc::new(device.buffer(words * 4)?),
+                Arc::new(device.buffer(words * 4)?),
+            ))
+        })
+        .transpose()?;
     storage
         .device
         .context
@@ -471,9 +484,10 @@ pub(crate) fn rows(
                 out: &out.buffer,
                 out_offset: 0,
             };
-            match half {
-                Some(half) => r.rows_half(&op, half),
-                None => r.rows_f32(&op),
+            match (half, &split) {
+                (_, Some((values, indices))) => r.rows_split(&op, values, indices),
+                (Some(half), None) => r.rows_half(&op, half),
+                (None, None) => r.rows_f32(&op),
             }
         })
         .map_err(vk_err)?;
@@ -3446,6 +3460,58 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    // a Q6_K weight of one block a row (a hyper-connection's 256-wide mix-up) through the short-row matvec: 1003 rows
+    // (a partial last workgroup of 8), one activation row and five
+    #[test]
+    fn vulkan_short_row_q6_k_matvec_matches_the_dequantized_rows() -> Result<()> {
+        use crate::Module;
+        use crate::quantized::{GgmlDType, QMatMul, QTensor};
+        let Some(vk) = device() else { return Ok(()) };
+        let w = Tensor::randn(0f32, 1., (1003, 256), &Device::Cpu)?;
+        let weight = QTensor::quantize(&w.to_device(&vk)?, GgmlDType::Q6K)?;
+        let dense = weight.dequantize(&Device::Cpu)?;
+        let matmul = QMatMul::from_qtensor(weight)?;
+        for rows in [1usize, 5] {
+            let x = Tensor::randn(0f32, 1., (1, rows, 256), &Device::Cpu)?;
+            let want = x.broadcast_matmul(&dense.t()?)?;
+            assert_int8_close(&matmul.forward(&x.to_device(&vk)?)?, &want)?;
+        }
+        Ok(())
+    }
+
+    // reductions of few long rows, split over workgroups, as the CPU gives them: ties to the lowest index across
+    // slices, a row shorter than a slice's multiple
+    #[test]
+    fn vulkan_long_row_reductions_match_the_cpu() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        let (rows, cols) = (3usize, 248_320usize);
+        let mut values = Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?.to_vec2::<f32>()?;
+        // each row's extremes repeated in a later slice, and twice within one
+        for row in &mut values {
+            for &at in &[70_000usize, 5, 200_001, 70_001] {
+                row[at] = 9.0;
+            }
+            for &at in &[123_456usize, 9_000] {
+                row[at] = -9.0;
+            }
+        }
+        let x = Tensor::new(values, &Device::Cpu)?;
+        let on = x.to_device(&vk)?;
+        assert_eq!(
+            on.argmax_keepdim(1)?.to_vec2::<u32>()?,
+            x.argmax_keepdim(1)?.to_vec2::<u32>()?
+        );
+        assert_eq!(
+            on.max_keepdim(1)?.to_vec2::<f32>()?,
+            x.max_keepdim(1)?.to_vec2::<f32>()?
+        );
+        assert_eq!(
+            on.min_keepdim(1)?.to_vec2::<f32>()?,
+            x.min_keepdim(1)?.to_vec2::<f32>()?
+        );
+        assert_close(&on.sum_keepdim(1)?, &x.sum_keepdim(1)?, 1e-3)
     }
 
     // the exact Q8_0 matvec against the dequantized weight in f32: a few rows and many, one activation row and eight

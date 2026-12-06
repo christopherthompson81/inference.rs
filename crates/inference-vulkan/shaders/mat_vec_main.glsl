@@ -18,6 +18,24 @@ void main() {
         acc2[i] = 0.0;
     }
 #endif
+#ifdef SHORT_ROWS
+    // rows of few blocks: the lanes stride over (row, block) pairs, so every lane has a block to dot
+    for (uint i = tid; i < ROWS * blocks; i += THREADS) {
+        uint r = i / blocks, b = i - r * blocks;
+        uvec4 lo, hi;
+        COEF coef = pack_coef(unpack(pc.w_base, min(row0 + r, pc.rows - 1), b, blocks, lo, hi));
+        [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
+            if (mi >= pc.m) {
+                break;
+            }
+            uint xb = mi * blocks + b;
+            float v = block_dot(lo, hi, coef, xq[2 * xb], xq[2 * xb + 1], pack_xs(xs[pc.s_off + xb]));
+            [[unroll]] for (uint rr = 0; rr < ROWS; rr++) {
+                acc[rr * MAX_M + mi] += rr == r ? v : 0.0;
+            }
+        }
+    }
+#else
     for (uint b = tid; b < blocks; b += THREADS) {
         COEF coef[ROWS];
         uvec4 lo[ROWS];
@@ -52,6 +70,7 @@ void main() {
             }
         }
     }
+#endif
     [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
         if (mi >= pc.m) {
             break;

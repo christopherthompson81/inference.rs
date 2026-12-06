@@ -13,6 +13,10 @@ const MATVEC_ROWS: usize = 4;
 // rows from this long take the 64-thread build where one exists (780M: Q4_0 2816 x 8192 181 -> 169 us, Q8_0 2688 x
 // 4096 161 -> 146; Q6_K's 262144 x 2816 head and the shorter rows run as fast or faster at 32)
 const MATVEC_LONG_COLS: usize = 4096;
+// rows this short (a hyper-connection's 256-wide mix-up) take the build whose lanes stride over (row, block) pairs:
+// 8 rows a workgroup (mul_mat_vecs_short_*'s MATVEC_ROWS)
+const MATVEC_SHORT_COLS: usize = 512;
+const MATVEC_SHORT_ROWS: usize = 8;
 // the matvecs' buffers and push constants, and an int8 block's bytes (8 packed words, then its (d, d * sum q) in the
 // same buffer)
 const MATVECS_BINDINGS: usize = 4;
@@ -103,6 +107,7 @@ kernels! {
     mat_vecs_q4_0: MUL_MAT_VECS_Q4_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_long_q4_0: MUL_MAT_VECS_LONG_Q4_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_long_q8_0: MUL_MAT_VECS_LONG_Q8_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_short_q6_k: MUL_MAT_VECS_SHORT_Q6_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_q4_1: MUL_MAT_VECS_Q4_1, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_q5_1: MUL_MAT_VECS_Q5_1, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_q4_k: MUL_MAT_VECS_Q4_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
@@ -192,6 +197,7 @@ kernels! {
     moe_sort: MOE_SORT, ops::MOE_SORT_BINDINGS, ops::MOE_SORT_PUSH_BYTES;
     qsa_gather: QSA_GATHER, ops::QSA_GATHER_BINDINGS, ops::QSA_GATHER_PUSH_BYTES;
     hyper: HYPER, ops::HYPER_BINDINGS, ops::HYPER_PUSH_BYTES;
+    rows_split: ROWS_SPLIT, ops::ROWS_SPLIT_BINDINGS, ops::ROWS_SPLIT_PUSH_BYTES;
     mat_vec_exact_q8_0: MAT_VEC_EXACT_Q8_0, ops::EXACT_BINDINGS, ops::EXACT_PUSH_BYTES;
     qsa_select_cells: QSA_SELECT_CELLS, ops::QSA_SELECT_BINDINGS, ops::QSA_SELECT_PUSH_BYTES;
     paged_rows_write: PAGED_ROWS_WRITE, ops::ROWS_WRITE_BINDINGS, ops::ROWS_WRITE_PUSH_BYTES;
@@ -1356,7 +1362,13 @@ impl Recorder<'_> {
             self.retain(op.y.clone());
             return Ok(());
         }
-        let groups = op.rows.div_ceil(MATVEC_ROWS);
+        let short = op.ty == BlockType::Q6K && op.cols <= MATVEC_SHORT_COLS;
+        let rows_a_group = if short {
+            MATVEC_SHORT_ROWS
+        } else {
+            MATVEC_ROWS
+        };
+        let groups = op.rows.div_ceil(rows_a_group);
         let groups_x = crate::ops::grid_x(groups);
         let bytes = push_words(&[
             op.rows,
@@ -1369,6 +1381,7 @@ impl Recorder<'_> {
         ])?;
         let long = op.cols >= MATVEC_LONG_COLS;
         let pipeline = match op.ty {
+            BlockType::Q6K if short => &kernels.mat_vecs_short_q6_k,
             BlockType::Q8_0 if long => &kernels.mat_vecs_long_q8_0,
             BlockType::Q4_0 if long => &kernels.mat_vecs_long_q4_0,
             BlockType::Q8_0 => &kernels.mat_vecs_q8_0,

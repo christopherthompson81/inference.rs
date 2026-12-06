@@ -8,6 +8,13 @@ use crate::{Error, Half, Recorder, Result};
 pub(crate) const BINDINGS: usize = 3;
 pub(crate) const ROWS_BINDINGS: usize = 4;
 pub(crate) const ROWS_PUSH_BYTES: u32 = 9 * 4;
+pub(crate) const ROWS_SPLIT_BINDINGS: usize = 4;
+pub(crate) const ROWS_SPLIT_PUSH_BYTES: u32 = 8 * 4;
+// a reduction of at most this many rows, each this long or longer, splits a row over workgroups of this many values (a
+// greedy step's argmax over a 248K vocabulary on one workgroup took ~290 us on a 3090)
+const SPLIT_MAX_ROWS: usize = 8;
+const SPLIT_MIN_COLS: usize = 32 * 1024;
+const SPLIT_SPAN: usize = 4096;
 // a reduction over rows this short runs a thread a row, 256 rows a workgroup, rather than a workgroup a row (the
 // hyper-connections' sum over 4 streams of a 4096-token chunk: 8M rows, 25 ms a workgroup a row)
 const ROWS_PER_THREAD_MAX_COLS: usize = 32;
@@ -113,6 +120,15 @@ pub struct Rows<'a> {
     pub beta: Option<(&'a Arc<Buffer>, usize)>,
     pub out: &'a Arc<Buffer>,
     pub out_offset: usize,
+}
+
+impl Rows<'_> {
+    /// The words of scratch (a partial value, then a partial index, a slice) a reduction of `rows` rows of `cols`
+    /// takes through [`Recorder::rows_split`]; `None` when it runs a row a workgroup.
+    pub fn split_scratch_words(op: RowOp, rows: usize, cols: usize) -> Option<usize> {
+        (op.reduces() && rows <= SPLIT_MAX_ROWS && cols >= SPLIT_MIN_COLS)
+            .then(|| rows * cols.div_ceil(SPLIT_SPAN))
+    }
 }
 
 /// A residual add and the RMS norm of its sum, for a decode's few rows: `sum = x + residual`, `out` its norm times
@@ -329,6 +345,57 @@ fn words(values: &[usize]) -> Result<Vec<u8>> {
 }
 
 impl Recorder<'_> {
+    /// A reduction of few long f32 rows over many workgroups ([`Rows::split_scratch_words`]), partials in `values`
+    /// and `indices`, then a workgroup a row.
+    pub fn rows_split(
+        &self,
+        op: &Rows<'_>,
+        values: &Arc<Buffer>,
+        indices: &Arc<Buffer>,
+    ) -> Result<()> {
+        let Some(words_needed) = Rows::split_scratch_words(op.op, op.rows, op.cols) else {
+            return Err(Error::Invalid(format!(
+                "a split {:?} of {} rows",
+                op.op, op.rows
+            )));
+        };
+        if values.len() < words_needed * 4 || indices.len() < words_needed * 4 {
+            return Err(Error::Invalid(
+                "a split reduction's scratch is short".into(),
+            ));
+        }
+        let groups = op.cols.div_ceil(SPLIT_SPAN);
+        self.profile_shape(
+            || format!("{:?} rows={} cols={} split", op.op, op.rows, op.cols),
+            op.rows * op.cols,
+        );
+        for (stage, grid) in [
+            (0usize, [groups as u32, op.rows as u32, 1]),
+            (1, [op.rows as u32, 1, 1]),
+        ] {
+            let bytes = words(&[
+                op.rows,
+                op.cols,
+                op.op as usize,
+                groups,
+                SPLIT_SPAN,
+                op.x_offset,
+                op.out_offset,
+                stage,
+            ])?;
+            self.context.kernels.rows_split.dispatch(
+                self,
+                &[op.x.buffer, values.buffer, indices.buffer, op.out.buffer],
+                &bytes,
+                grid,
+            );
+        }
+        for buffer in [op.x, values, indices, op.out] {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
     pub fn rows_f32(&self, op: &Rows<'_>) -> Result<()> {
         self.rows(op, None)
     }
@@ -2291,7 +2358,8 @@ impl Recorder<'_> {
 
     fn paged_cache_write_quant(&self, op: &PagedWrite<'_>, k_bits: u32, v_bits: u32) -> Result<()> {
         let s = op.shape;
-        let threads = op.tokens * s.kv_heads * 2;
+        // a thread a pair of 32-value groups of a row: their scales share a word
+        let threads = op.tokens * s.kv_heads * 2 * (s.head_size / 64);
         if !s.readable() || threads.div_ceil(QUANT_THREADS) > MAX_DISPATCH_GROUPS {
             return Err(Error::Invalid(format!(
                 "quantized paged write of {} tokens, {} kv heads, head size {}",

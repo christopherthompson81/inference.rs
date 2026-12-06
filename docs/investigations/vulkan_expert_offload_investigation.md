@@ -280,3 +280,72 @@ run, e.g. mat_vecs_q6_k 16.3 us against 10.1: thermal drift, kernel-ab-timing), 
 Not done: stacking the hyper-connection reads' mix-down (256 rows) and inject (4 rows) into one exact matvec, since both
 read the same input. A prompt's rows still need the separate weights, so the stack would duplicate ~180 MB of VRAM (two
 cached experts a layer under offload) for ~0.6 ms of GPU a token.
+
+## Run 13 - 2026-12-07 21:30
+
+Question: with decode at ~60 tok/s on Vulkan and ~120 on CUDA (UD-IQ4_XS, 3090), where does Vulkan's token go now?
+
+Host: per-thread CPU over a 600-token decode (/proc task stat): the recording thread 9.9 ms a 16.4 ms token (60%),
+blocked the rest; NVIDIA's `[vkrt] Analysis` driver thread another 10.1 ms. Not CPU-bound: the GPU's kernel time sets
+the token, plus the lag while a token's first dispatches are recorded after the previous one's sample.
+
+GPU: Vulkan's profiler (a cool run) against nsys over CUDA decode (`--cuda-graph-trace=node`, 928 steps):
+```
+                      Vulkan                    CUDA
+kernels a token       2,291                     2,234
+GPU a token           14.8 ms                   7.9 ms
+```
+Same kernel count; Vulkan's are slower. Matched by function, us a token (Vulkan vs CUDA):
+```
+hyper-conn mix-up Q6_K 8192x256      1,280 (16.0 x 80)     409 (5.1 x 80, a short-k kernel)
+MoE gate+up (iq4_xs)                 1,130 (14.1 x 80)     525 (13.1 x 40, gate and up in one launch)
+hyper-conn reads' exact Q8_0         1,333 (8.7, 7.9 x 80) 631 (3.9 x 162)
+hyper fused ops                      1,077 (2.6 x 407)     564 (1.0-1.9 x ~400)
+Q5_K 8192/4096 x 2048 (attn, GDN)    1,188                 777
+quantize activations                   716 (2.5 x 281)     454 (1.2 x 370)
+router                                 452 (11.3 x 40)     178 (4.4 x 40)
+KV write (quantized)                   352 (35.1 x 10)     small
+attention decode                       403 (40.3 x 10)     276 (27.6 x 10)
+argmax over the vocabulary             292 (one workgroup) in the sampler, small
+```
+About 4.3 ms of the 6.9 ms gap sits in these rows. In rough order of payoff over effort: the argmax (one workgroup over
+248K logits), the quantized KV write (35 us for one token), gate and up of the experts in one matvec (the GGUF stacks
+can be laid out as `ffn_gate_up_exps` at load), a short-k Q6_K matvec, the exact Q8_0 kernel's latency, the router.
+The small fused ops' floor (2-2.6 us against CUDA's 1-1.2) is per-dispatch cost on the queue, not the ops.
+
+## Run 14 - 2026-12-07 23:00
+
+Run 13's first four items:
+- argmax (and sum, max, min) of few long rows splits a row over workgroups (`rows_split.comp`, two stages); ties to the
+  lowest index across slices (`vulkan_long_row_reductions_match_the_cpu`)
+- the quantized KV write runs a thread a pair of 32-value groups (their scales share a word) instead of a thread a
+  row: 4x the threads at head size 256
+- a MoE layer's separate gate and up stacks are laid out at load as one `ffn_gate_up_exps`-style stack (each expert's
+  gate rows then its up rows), one matvec for both
+- Q6_K rows of at most 512 columns take `mul_mat_vecs_short_q6_k` (8 rows, 64 lanes over (row, block) pairs)
+
+Profiler (one run): mix-up Q6_K 16.0 -> 12.7 us; gate+up 2 x 14.1 -> 25.2 us; argmax and the KV write gone from the top;
+but the router and GDN read 1.6-2x slower than Run 13's run, and GPU busy only half the window: single runs on this
+card mislead. Old and new binaries alternated (fresh load, 64-token warm-up, two 400-token decodes each, three rounds):
+```
+master:     63.0 57.8 63.8 60.8 63.0 65.2   mean 62.3 tok/s
+items 1-4:  63.7 68.8 65.9 67.8 64.2 61.2   mean 65.3 tok/s   (+5%; SM 1950-1965 MHz, 60-63 C throughout)
+```
+~1-1.5 ms of kernel time a token saved, ~0.7 ms of wall: with the GPU near 13 ms a token and the recording thread
+near 10 ms of CPU (Run 13), the two overlap imperfectly and both now bound the token. Beyond kernel work, the
+lever is the host: fewer, cheaper recordings, or recording a decode step once and resubmitting it.
+
+## Run 15 - 2026-12-08 00:00
+
+The router (`moe_router.comp`): 8 picks of 256 experts as 8 workgroup-wide argmaxes over 128 threads, ~24 barriers a
+token a layer. Now 32 threads, each owning the experts `e % 32 == t` (its flags, its scores), so only the reductions
+cross threads: by subgroup ops alone where the workgroup is one subgroup, through shared memory where it spans several
+(subgroups narrower than 32). `the_vulkan_router_routes_as_the_cpu_does` passes. Alternated, three rounds:
+```
+items 1-4:            62.8 64.1 59.3 60.5 61.6 63.2   mean 61.9 tok/s
+items 1-4 + router:   65.7 69.4 63.5 69.2 62.2 64.2   mean 65.7 tok/s   (+6%)
+```
+The same items-1-4 binary read 65.3 in Run 14's session: sessions drift by ~5%, so only alternated runs compare.
+The profiler, run after, still shows the router at 18.2 us and GDN, Q5_K at ~2x Run 13: a dispatch's timestamp
+interval includes the barrier and queue gaps before it, so its per-kernel times overstate small kernels. Use it to
+rank, not to measure a change.
