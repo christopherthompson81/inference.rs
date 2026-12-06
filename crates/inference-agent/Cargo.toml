@@ -1,7 +1,7 @@
 [package]
 name = "inference-agent"
 readme = "../../README.md"
-authors = ["Eric Buehler"]
+authors = ["Eric Buehler", "Chris Thompson"]
 version.workspace = true
 edition.workspace = true
 description = "The agent layer for inference.rs: tool calling, MCP, code execution and web search over the engine"

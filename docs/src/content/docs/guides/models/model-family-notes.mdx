@@ -147,6 +147,11 @@ imatrix-Qwen4-35B-A3B.gguf -o <file>` and the recipe's `--tensor-type` rules (`Q
 for in-situ quantization, an imatrix or UQFF keeps the BF16 file as it is, and so does `INFERENCE_RS_NO_RECIPE=1`.
 With `--pa-kv-on-host` the attention K/V lives in host memory, so the context reaches the model's 1M-token window.
 
+Other llama.cpp GGUFs of it load as they are, a split one by naming its parts: `-f
+"Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf;Qwen4-35B-A3B-UD-Q5_K_S-00002-of-00002.gguf"`. A file larger than the GPU
+keeps its experts in host memory ([MoE expert offload](/guides/perf/moe-expert-offload/)). On Vulkan, QSA's sparse
+attention runs as on CUDA, the K/V on the device; give `--pa-context-len` for more than the planned 32K.
+
 ## Granite
 
 IBM Granite 4.0 checkpoints (e.g. `ibm-granite/granite-4.0-micro`) mix Mamba-2 recurrent layers with attention layers. The dense Granite 3.x and 4.1 models (`GraniteForCausalLM`, e.g. `ibm-granite/granite-4.1-3b`), Granite MoE (`GraniteMoeForCausalLM`, e.g. `ibm-granite/granite-3.1-1b-a400m-instruct`), Granite MoE with a shared expert (`GraniteMoeSharedForCausalLM`) and the interleaved sliding-window Granite SWA models (`GraniteSWAForCausalLM` and `GraniteMoeSWAForCausalLM`, e.g. `ibm-granite/granite-swash-2b`, with per-head attention sinks) run on the same model with every layer attention. All of them load through auto-detection like any other text model, from safetensors or from llama.cpp's GGUFs. llama.cpp tags the swash tokenizer `granite-docling` and splits it as GPT-2 does, unlike the checkpoint's own tokenizer; a swash GGUF tokenizes as it does in llama.cpp.

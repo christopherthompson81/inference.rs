@@ -4,7 +4,7 @@ Build-time CUDA compilation for inference.rs's kernel crates (`build.rs` files):
 incremental parallel compiles under cargo's jobserver, fatbins, static and shared kernel libraries, and fetched
 dependencies such as CUTLASS (cached under `~/.cudaforge`, or `CUDAFORGE_HOME`; `CUDAFORGE_THREADS` caps the pool).
 
-Derived from [cudaforge](https://github.com/guoqingbao/cudaforge) 0.1.6 by Guoqing Bao (MIT OR Apache-2.0), and
+Derived from [cudaforge](https://github.com/guoqingbao/cudaforge) 0.1.6 by Guoqing Bao (MIT OR Apache-2.0: LICENSE-MIT, LICENSE-APACHE here), and
 maintained here; upstream is no longer tracked. The cache directory and environment variables keep cudaforge's names
 so existing caches and settings still apply.
 
