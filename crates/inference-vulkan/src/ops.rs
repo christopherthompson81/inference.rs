@@ -300,6 +300,10 @@ pub(crate) const EXACT_PUSH_BYTES: u32 = 6 * 4;
 
 pub(crate) const HYPER_BINDINGS: usize = 4;
 pub(crate) const HYPER_PUSH_BYTES: u32 = 10 * 4;
+pub(crate) const HYPER_Q8_BINDINGS: usize = 6;
+pub(crate) const HYPER_Q8_PUSH_BYTES: u32 = 11 * 4;
+// hyper_q8's values a thread
+const HYPER_Q8_LANE_VALUES: usize = 4;
 
 pub(crate) const QSA_GATHER_BINDINGS: usize = 4;
 pub(crate) const QSA_GATHER_PUSH_BYTES: u32 = 11 * 4;
@@ -757,6 +761,36 @@ impl Recorder<'_> {
             let groups_x = grid_x(groups);
             [groups_x as u32, groups.div_ceil(groups_x) as u32, 1]
         };
+        // a decode-size mix or its scaled SiLU feeds a matvec, so writes its int8 blocks too, cached for it
+        if matches!(op.op, HyperOp::Mix { .. } | HyperOp::ScaledSilu { .. })
+            && n.is_multiple_of(crate::kernels::BLOCK_VALUES)
+            && n <= crate::kernels::FUSED_Q8_MAX
+            && ![op.a.0, op.b.0, op.c.0]
+                .into_iter()
+                .any(|b| Arc::ptr_eq(b, op.out))
+        {
+            let blocks = Arc::new(Buffer::new(
+                op.out.context(),
+                crate::MatVec::scratch_bytes(1, n),
+            )?);
+            let s_off = n / crate::kernels::BLOCK_VALUES * crate::kernels::Q8_WORD_BYTES
+                / crate::kernels::Q8_SCALE_BYTES;
+            bytes.extend(words(&[s_off])?);
+            let buffers = [op.a.0, op.b.0, op.c.0, op.out, &blocks, &blocks];
+            let threads = n / HYPER_Q8_LANE_VALUES;
+            self.context.kernels.hyper_q8.dispatch(
+                self,
+                &buffers.map(|b| b.buffer),
+                &bytes,
+                [threads.div_ceil(INDEX_THREADS) as u32, 1, 1],
+            );
+            self.context
+                .remember_quantized(op.out, 0, n, &blocks, s_off);
+            for buffer in buffers {
+                self.retain(buffer.clone());
+            }
+            return Ok(());
+        }
         self.context.kernels.hyper.dispatch(
             self,
             &[op.a.0.buffer, op.b.0.buffer, op.c.0.buffer, op.out.buffer],
@@ -1607,7 +1641,7 @@ impl Recorder<'_> {
         let mode = usize::from(op.norm_first) | (usize::from(op.sigmoid) << 1);
         let cols = op.groups * op.group_size;
         // a decode row's norm writes its int8 blocks too, cached for the matvec that reads it
-        if op.rows <= crate::kernels::MATVEC_MAX_ROWS
+        if op.rows * cols <= crate::kernels::FUSED_Q8_MAX
             && op.group_size.is_multiple_of(crate::kernels::BLOCK_VALUES)
             && ![op.x.0, op.gate.0, op.weight.0]
                 .into_iter()

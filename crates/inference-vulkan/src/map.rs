@@ -165,28 +165,13 @@ impl Recorder<'_> {
         if n == 0 {
             return Ok(());
         }
-        if elements == Elements::F32 && map.op == MapOp::Relu2 && self.relu2_q8(map, n)? {
+        if elements == Elements::F32
+            && (map.op == MapOp::Relu2 || map.op.is_glu())
+            && self.map_q8(map, b, n, params)?
+        {
             return Ok(());
         }
-        let small = |v: usize| {
-            u32::try_from(v).map_err(|_| Error::Invalid(format!("map index {v} past u32")))
-        };
-        let mut words = vec![
-            small(n)?,
-            small(rank)?,
-            map.op as u32,
-            params[0],
-            params[1],
-            small(map.a.offset)?,
-            small(b.offset)?,
-            small(map.out.offset)?,
-        ];
-        for list in [map.dims, map.a.strides, b.strides, map.out.strides] {
-            for i in 0..MAX_DIMS {
-                words.push(small(list.get(i).copied().unwrap_or(0))?);
-            }
-        }
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let bytes = push_bytes(map, b, n, params, map.out.strides)?;
         let kernels = &self.context.kernels;
         let pipeline = match elements {
             Elements::F32 => &kernels.map_f32,
@@ -210,30 +195,54 @@ impl Recorder<'_> {
     }
 }
 
-pub(crate) const RELU2_Q8_BINDINGS: usize = 4;
-pub(crate) const RELU2_Q8_PUSH_BYTES: u32 = 4 * 4;
-// the most values a relu^2 quantizes too: a decode step's expert activations (a few rows of a few thousand)
-const RELU2_Q8_MAX: usize = 1 << 16;
-// relu2_q8's values a thread
-const RELU2_LANE_VALUES: usize = 4;
+// map_main.glsl's push constants, `last` the output's strides (or under Q8, where the scales start)
+fn push_bytes(
+    map: &Map<'_>,
+    b: Operand<'_>,
+    n: usize,
+    params: [u32; 2],
+    last: &[usize],
+) -> Result<Vec<u8>> {
+    let small =
+        |v: usize| u32::try_from(v).map_err(|_| Error::Invalid(format!("map index {v} past u32")));
+    let mut words = vec![
+        small(n)?,
+        small(map.dims.len())?,
+        map.op as u32,
+        params[0],
+        params[1],
+        small(map.a.offset)?,
+        small(b.offset)?,
+        small(map.out.offset)?,
+    ];
+    for list in [map.dims, map.a.strides, b.strides, last] {
+        for i in 0..MAX_DIMS {
+            words.push(small(list.get(i).copied().unwrap_or(0))?);
+        }
+    }
+    Ok(words.iter().flat_map(|w| w.to_le_bytes()).collect())
+}
+
+pub(crate) const MAP_Q8_BINDINGS: usize = 5;
+// map_q8's values a thread
+const Q8_LANE_VALUES: usize = 4;
 
 impl Recorder<'_> {
-    // relu(a)^2 over contiguous operands, its int8 blocks written and cached for the matvec that reads it; whether
-    // it ran (a decode-size run of whole blocks, into its own buffer)
-    fn relu2_q8(&self, map: &Map<'_>, n: usize) -> Result<bool> {
-        let contiguous = |o: &Operand<'_>| {
-            let mut stride = 1;
-            map.dims.iter().zip(o.strides).rev().all(|(&d, &s)| {
-                let ok = d == 1 || s == stride;
-                stride *= d;
-                ok
-            })
-        };
+    // the map into a contiguous output, its int8 blocks written and cached for the matvec that reads it; whether it
+    // ran (a decode-size run of whole blocks, into its own buffer)
+    fn map_q8(&self, map: &Map<'_>, b: Operand<'_>, n: usize, params: [u32; 2]) -> Result<bool> {
+        let mut stride = 1;
+        let contiguous = map.dims.iter().zip(map.out.strides).rev().all(|(&d, &s)| {
+            let ok = d == 1 || s == stride;
+            stride *= d;
+            ok
+        });
         if !n.is_multiple_of(crate::kernels::BLOCK_VALUES)
-            || n > RELU2_Q8_MAX
-            || !contiguous(&map.a)
-            || !contiguous(&map.out)
-            || Arc::ptr_eq(map.a.buffer, map.out.buffer)
+            || n > crate::kernels::FUSED_Q8_MAX
+            || !contiguous
+            || [map.a.buffer, b.buffer]
+                .into_iter()
+                .any(|x| Arc::ptr_eq(x, map.out.buffer))
         {
             return Ok(false);
         }
@@ -243,23 +252,14 @@ impl Recorder<'_> {
         )?);
         let s_off = n / crate::kernels::BLOCK_VALUES * crate::kernels::Q8_WORD_BYTES
             / crate::kernels::Q8_SCALE_BYTES;
-        let small = |v: usize| {
-            u32::try_from(v).map_err(|_| Error::Invalid(format!("map index {v} past u32")))
-        };
-        let bytes: Vec<u8> = [
-            small(n)?,
-            small(map.a.offset)?,
-            small(map.out.offset)?,
-            small(s_off)?,
-        ]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-        let threads = n / RELU2_LANE_VALUES;
-        self.context.kernels.relu2_q8.dispatch(
+        let bytes = push_bytes(map, b, n, params, &[s_off])?;
+        let threads = n / Q8_LANE_VALUES;
+        self.profile_shape(|| format!("{:?} n={n} q8", map.op), 0);
+        self.context.kernels.map_q8.dispatch(
             self,
             &[
                 map.a.buffer.buffer,
+                b.buffer.buffer,
                 map.out.buffer.buffer,
                 blocks.buffer,
                 blocks.buffer,
@@ -269,7 +269,7 @@ impl Recorder<'_> {
         );
         self.context
             .remember_quantized(map.out.buffer, map.out.offset, n, &blocks, s_off);
-        for buffer in [map.a.buffer, map.out.buffer, &blocks] {
+        for buffer in [map.a.buffer, b.buffer, map.out.buffer, &blocks] {
             self.retain(buffer.clone());
         }
         Ok(true)

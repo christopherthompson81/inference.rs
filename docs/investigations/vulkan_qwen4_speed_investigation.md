@@ -177,3 +177,28 @@ round 3 master: 73.7 73.8   hazards: 75.5 78.9
 ~+7%. Counted (temporary counters, 5 s of decode): 1,752 barriers a token of 2,198 dispatches, and of those 98% are
 read-after-write (the dispatch reads what the one before wrote), 2% write-after-read. The step is one long chain;
 what removes its barriers is fewer links: fused kernels.
+
+## Run 8 - 2026-12-07 15:10
+
+Question: what do the activation quantizes cost as their own links? One decode step's kernel sequence (labels, one
+token) has 281 `quantize_q8_1` dispatches; what each follows:
+```
+hyper 111 (Mix 80, ScaledSilu 30)   map_f32 50 (MoE SiLU*mul 40, attention sigmoid gate 10)
+moe_router 40   glu_mat_vecs_q8_0 40   gated_rmsnorm 30   paged_rows_write 10
+```
+The quantize after `moe_router` re-quantizes the MoE input, the hyper Mix's output. The fused GDN `gated_rmsnorm_q8`
+existed but was gated on rows <= 8 (a matvec's row limit), and Qwen4's norm counts each of its 32 heads as a row.
+Change: a Q8 build of the map shader (any GLU and relu^2, replacing `relu2_q8`) and of the hyper shader (Mix and
+ScaledSilu) writes the output's int8 blocks beside it and caches them for the matvec; the gated norm takes its fused
+build up to 64K values.
+
+A first check compared against a `cuda,vulkan` build with a `vulkan`-only one: Qwen4's text moved at byte 139, with
+every fusion switched off as well. Building both with `cuda,vulkan` (the earlier runs' features), greedy 600 tokens are
+identical on Gemma 3 4B and Qwen4. Dispatches a captured step: 2,178 -> 1,937. `ab.sh 3`:
+```
+round 1 hazards: 81.2 83.3   fused: 81.4 83.8
+round 2 hazards: 78.5 81.3   fused: 80.9 85.2
+round 3 hazards: 79.2 81.1   fused: 79.4 82.7
+```
+~+1.8% for 241 fewer dispatches, under the ~2.7 us a link Run 7 implied. The fused kernels take 4 values a thread, so a
+2,048-wide Mix runs 2 workgroups where it ran 8.

@@ -29,6 +29,8 @@ const EMBED_PUSH_BYTES: u32 = 5 * 4;
 const EMBED_THREADS: usize = 64;
 pub(crate) const Q8_WORD_BYTES: usize = 32;
 pub(crate) const Q8_SCALE_BYTES: usize = 8;
+// the most values a producer quantizes as it writes them: a decode step's activations (a few rows of a few thousand)
+pub(crate) const FUSED_Q8_MAX: usize = 1 << 16;
 const QUANTIZE_BINDINGS: usize = 3;
 const QUANTIZE_PUSH_BYTES: u32 = 3 * 4;
 const QUANTIZE_THREADS: usize = 64;
@@ -159,7 +161,7 @@ kernels! {
     rows_bf16: ROWS_BF16, ops::ROWS_BINDINGS, ops::ROWS_PUSH_BYTES;
     rows_f16: ROWS_BF16, ops::ROWS_BINDINGS, ops::ROWS_PUSH_BYTES, HALF_F16;
     rms_norm_q8: RMS_NORM_Q8, ops::RMS_Q8_BINDINGS, ops::RMS_Q8_PUSH_BYTES;
-    relu2_q8: RELU2_Q8, crate::map::RELU2_Q8_BINDINGS, crate::map::RELU2_Q8_PUSH_BYTES;
+    map_q8: MAP_Q8, crate::map::MAP_Q8_BINDINGS, MAP_PUSH_BYTES;
     index_b32: INDEX_B32, ops::BINDINGS, ops::INDEX_PUSH_BYTES;
     matmul_f32: MATMUL_F32, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
     conv2d_f32: CONV2D_F32, ops::BINDINGS, ops::CONV2D_PUSH_BYTES;
@@ -199,6 +201,7 @@ kernels! {
     moe_sort: MOE_SORT, ops::MOE_SORT_BINDINGS, ops::MOE_SORT_PUSH_BYTES;
     qsa_gather: QSA_GATHER, ops::QSA_GATHER_BINDINGS, ops::QSA_GATHER_PUSH_BYTES;
     hyper: HYPER, ops::HYPER_BINDINGS, ops::HYPER_PUSH_BYTES;
+    hyper_q8: HYPER_Q8, ops::HYPER_Q8_BINDINGS, ops::HYPER_Q8_PUSH_BYTES;
     rows_split: ROWS_SPLIT, ops::ROWS_SPLIT_BINDINGS, ops::ROWS_SPLIT_PUSH_BYTES;
     mat_vec_exact_q8_0: MAT_VEC_EXACT_Q8_0, ops::EXACT_BINDINGS, ops::EXACT_PUSH_BYTES;
     qsa_select_cells: QSA_SELECT_CELLS, ops::QSA_SELECT_BINDINGS, ops::QSA_SELECT_PUSH_BYTES;
@@ -1810,9 +1813,10 @@ mod tests {
         Ok(())
     }
 
-    // the same for relu^2 into a few rows (a decode step's routed experts' down-projection input)
+    // the same for maps into a few rows (a decode step's routed experts' down-projection input): relu^2, and a GLU
+    // over the strided halves of one buffer, its signed values through the int8 blocks
     #[test]
-    fn a_relu_squares_blocks_match_quantizing_its_output() -> Result<()> {
+    fn a_maps_blocks_match_quantizing_its_output() -> Result<()> {
         let Some(context) = context() else {
             return Ok(());
         };
@@ -1825,54 +1829,116 @@ mod tests {
         weights(ty, pages.bytes(), ROWS, COLS);
         let weights: Arc<dyn Bound> =
             Arc::new(Buffer::with_bytes(&context, &pages.bytes()[..len])?);
-        let a: Vec<f32> = (0..X_ROWS * COLS)
+        let a: Vec<f32> = (0..X_ROWS * 2 * COLS)
             .map(|i| ((i * 37 % 101) as f32 - 50.0) / 17.0)
             .collect();
         let xs = Arc::new(Buffer::with_f32(&context, &a)?);
-        let squared = Arc::new(Buffer::new(&context, X_ROWS * COLS * 4)?);
+        let scratch = Arc::new(Buffer::new(&context, MatVec::scratch_bytes(X_ROWS, COLS))?);
+        fn op<'a>(
+            weights: &'a Arc<dyn Bound>,
+            scratch: &'a Arc<Buffer>,
+            x: &'a Arc<Buffer>,
+            y: &'a Arc<Buffer>,
+        ) -> MatVec<'a> {
+            MatVec {
+                ty: BlockType::Q8_0,
+                weights,
+                rows: ROWS,
+                cols: COLS,
+                x,
+                x_offset: 0,
+                y,
+                y_offset: 0,
+                x_rows: X_ROWS,
+                scratch,
+            }
+        }
+        let silu = |v: f32| v / (1.0 + (-v).exp());
+        let halves = [2 * COLS, 1];
+        let dense = [COLS, 1];
+        let cases: [(crate::map::MapOp, &[usize], Vec<f32>); 2] = [
+            (
+                crate::map::MapOp::Relu2,
+                &dense,
+                a[..X_ROWS * COLS]
+                    .iter()
+                    .map(|v| v.max(0.0) * v.max(0.0))
+                    .collect(),
+            ),
+            (
+                crate::map::MapOp::SiluMul,
+                &halves,
+                (0..X_ROWS * COLS)
+                    .map(|i| {
+                        let (r, c) = (i / COLS, i % COLS);
+                        silu(a[r * 2 * COLS + c]) * a[r * 2 * COLS + COLS + c]
+                    })
+                    .collect(),
+            ),
+        ];
+        for (map_op, strides, want) in cases {
+            let out = Arc::new(Buffer::new(&context, X_ROWS * COLS * 4)?);
+            let (cached_y, apart_y) = (
+                Arc::new(Buffer::new(&context, X_ROWS * ROWS * 4)?),
+                Arc::new(Buffer::new(&context, X_ROWS * ROWS * 4)?),
+            );
+            context.submit(|r| {
+                r.map_f32(&crate::map::Map {
+                    op: map_op,
+                    dims: &[X_ROWS, COLS],
+                    a: crate::map::Operand {
+                        buffer: &xs,
+                        offset: 0,
+                        strides,
+                    },
+                    b: Some(crate::map::Operand {
+                        buffer: &xs,
+                        offset: COLS,
+                        strides,
+                    }),
+                    out: crate::map::Operand {
+                        buffer: &out,
+                        offset: 0,
+                        strides: &dense,
+                    },
+                    params: [0.0; 2],
+                })?;
+                r.mat_vec(&op(&weights, &scratch, &out, &cached_y))
+            })?;
+            let values = out.read_f32()?;
+            for (got, want) in values.iter().zip(&want) {
+                assert!(
+                    (got - want).abs() <= 1e-5 * want.abs().max(1.0),
+                    "{map_op:?}: {got} vs {want}"
+                );
+            }
+            let apart = Arc::new(Buffer::with_f32(&context, &values)?);
+            context.submit(|r| r.mat_vec(&op(&weights, &scratch, &apart, &apart_y)))?;
+            assert_eq!(cached_y.read_f32()?, apart_y.read_f32()?, "{map_op:?}");
+        }
+        // a hyper-connection's mix over two streams, its blocks the same way
+        let out = Arc::new(Buffer::new(&context, X_ROWS * COLS * 4)?);
         let (cached_y, apart_y) = (
             Arc::new(Buffer::new(&context, X_ROWS * ROWS * 4)?),
             Arc::new(Buffer::new(&context, X_ROWS * ROWS * 4)?),
         );
-        let scratch = Arc::new(Buffer::new(&context, MatVec::scratch_bytes(X_ROWS, COLS))?);
-        let op = |x, y| MatVec {
-            ty,
-            weights: &weights,
-            rows: ROWS,
-            cols: COLS,
-            x,
-            x_offset: 0,
-            y,
-            y_offset: 0,
-            x_rows: X_ROWS,
-            scratch: &scratch,
-        };
-        let strides = [COLS, 1];
         context.submit(|r| {
-            r.map_f32(&crate::map::Map {
-                op: crate::map::MapOp::Relu2,
-                dims: &[X_ROWS, COLS],
-                a: crate::map::Operand {
-                    buffer: &xs,
-                    offset: 0,
-                    strides: &strides,
+            r.hyper(&crate::Hyper {
+                op: crate::HyperOp::Mix {
+                    streams: 2,
+                    hidden: COLS,
                 },
-                b: None,
-                out: crate::map::Operand {
-                    buffer: &squared,
-                    offset: 0,
-                    strides: &strides,
-                },
-                params: [0.0; 2],
+                rows: X_ROWS,
+                a: (&xs, 0),
+                b: (&xs, 0),
+                c: (&xs, 0),
+                out: &out,
             })?;
-            r.mat_vec(&op(&squared, &cached_y))
+            r.mat_vec(&op(&weights, &scratch, &out, &cached_y))
         })?;
-        let values = squared.read_f32()?;
-        let want: Vec<f32> = a.iter().map(|v| v.max(0.0) * v.max(0.0)).collect();
-        assert_eq!(values, want);
-        let apart = Arc::new(Buffer::with_f32(&context, &values)?);
-        context.submit(|r| r.mat_vec(&op(&apart, &apart_y)))?;
-        assert_eq!(cached_y.read_f32()?, apart_y.read_f32()?);
+        let apart = Arc::new(Buffer::with_f32(&context, &out.read_f32()?)?);
+        context.submit(|r| r.mat_vec(&op(&weights, &scratch, &apart, &apart_y)))?;
+        assert_eq!(cached_y.read_f32()?, apart_y.read_f32()?, "Mix");
         Ok(())
     }
 

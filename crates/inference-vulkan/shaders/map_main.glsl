@@ -1,6 +1,7 @@
 // out = op(a[, b]) elementwise over a shape of up to MAX_DIMS dims, every operand strided (a stride of 0 broadcasts).
 // A grid-stride loop over the output's elements, which are unravelled row-major over `dims`. With BF16 every operand
-// is bf16 (f16 under HALF_F16), computed in f32.
+// is bf16 (f16 under HALF_F16), computed in f32. Under Q8 the output is contiguous, a thread 4 values, and also written
+// as quantize_q8_1's int8 blocks for the matvec that reads it (n a multiple of 32, a block 8 lanes).
 #ifdef BF16
 #extension GL_EXT_shader_16bit_storage : require
 #include "half.glsl"
@@ -18,6 +19,10 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer A { ELEM a[]; };
 layout(std430, binding = 1) readonly buffer B { ELEM b[]; };
 layout(std430, binding = 2) buffer O { ELEM o[]; };
+#ifdef Q8
+layout(std430, binding = 3) writeonly buffer Q { uint q[]; };
+layout(std430, binding = 4) writeonly buffer S { vec2 s[]; };
+#endif
 
 const uint MAX_DIMS = 6;
 
@@ -33,7 +38,12 @@ layout(push_constant) uniform PushConstants {
     uint dims[MAX_DIMS];
     uint a_strides[MAX_DIMS];
     uint b_strides[MAX_DIMS];
+#ifdef Q8
+    // where (d, d * sum q) start in their buffer, in vec2s
+    uint s_off;
+#else
     uint o_strides[MAX_DIMS];
+#endif
 } pc;
 
 // op codes, as `MapOp` numbers them
@@ -135,22 +145,63 @@ float apply(float x, float y) {
     return x;
 }
 
+// element i of the output from its operands
+float value(uint i) {
+    uint rest = i;
+    uint ia = pc.a_off;
+    uint ib = pc.b_off;
+    for (uint d = pc.rank; d > 0; d--) {
+        uint c = rest % pc.dims[d - 1];
+        rest /= pc.dims[d - 1];
+        ia += c * pc.a_strides[d - 1];
+        ib += c * pc.b_strides[d - 1];
+    }
+    float x = pc.op == FILL ? 0.0 : LOAD(a[ia]);
+    float y = (pc.op >= ADD && pc.op <= MINIMUM) || pc.op >= SILU_MUL ? LOAD(b[ib]) : 0.0;
+    return apply(x, y);
+}
+
+#ifdef Q8
+const uint LANE_VALUES = 4;
+const uint BLOCK_LANES = 8;
+
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    uint at = t * LANE_VALUES;
+    // whole blocks of whole clusters, so a cluster is live or not as one
+    bool live = at < pc.n;
+    vec4 v = vec4(0.0);
+    if (live) {
+        for (uint j = 0; j < LANE_VALUES; j++) {
+            v[j] = value(at + j);
+            o[pc.o_off + at + j] = STORE(v[j]);
+        }
+    }
+    vec4 av = abs(v);
+    float amax = subgroupClusteredMax(max(max(av.x, av.y), max(av.z, av.w)), BLOCK_LANES);
+    float d = amax / 127.0;
+    float rcp = d > 0.0 ? 1.0 / d : 0.0;
+    ivec4 qv = ivec4(round(v * rcp));
+    int sum = subgroupClusteredAdd(qv.x + qv.y + qv.z + qv.w, BLOCK_LANES);
+    if (live) {
+        q[t] = (uint(qv.x) & 0xffu) | ((uint(qv.y) & 0xffu) << 8) | ((uint(qv.z) & 0xffu) << 16)
+            | ((uint(qv.w) & 0xffu) << 24);
+        if (t % BLOCK_LANES == 0) {
+            s[pc.s_off + t / BLOCK_LANES] = vec2(d, d * float(sum));
+        }
+    }
+}
+#else
 void main() {
     uint total = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
     for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += total) {
         uint rest = i;
-        uint ia = pc.a_off;
-        uint ib = pc.b_off;
         uint io = pc.o_off;
         for (uint d = pc.rank; d > 0; d--) {
-            uint c = rest % pc.dims[d - 1];
+            io += rest % pc.dims[d - 1] * pc.o_strides[d - 1];
             rest /= pc.dims[d - 1];
-            ia += c * pc.a_strides[d - 1];
-            ib += c * pc.b_strides[d - 1];
-            io += c * pc.o_strides[d - 1];
         }
-        float x = pc.op == FILL ? 0.0 : LOAD(a[ia]);
-        float y = (pc.op >= ADD && pc.op <= MINIMUM) || pc.op >= SILU_MUL ? LOAD(b[ib]) : 0.0;
-        o[io] = STORE(apply(x, y));
+        o[io] = STORE(value(i));
     }
 }
+#endif
