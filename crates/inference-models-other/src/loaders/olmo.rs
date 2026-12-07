@@ -74,10 +74,6 @@ impl Olmo {
         let per_layer = self.shape().elems(weight_pack_factor) + experts;
         vec![per_layer * dtype.size_in_bytes(); c.num_hidden_layers]
     }
-
-    fn sliding_window(&self) -> Option<usize> {
-        self.spec.layer_windows.iter().flatten().max().copied()
-    }
 }
 
 macro_rules! olmo_loader {
@@ -163,10 +159,10 @@ macro_rules! olmo_loader {
             }
             fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
                 let olmo = $read(config)?;
-                Ok(Box::new(olmo.shape().model_config(
+                Ok(Box::new(olmo.shape().windowed_model_config(
                     olmo.common.num_hidden_layers,
                     olmo.common.max_position_embeddings,
-                    olmo.sliding_window(),
+                    olmo.spec.layer_windows.clone(),
                 )))
             }
         }

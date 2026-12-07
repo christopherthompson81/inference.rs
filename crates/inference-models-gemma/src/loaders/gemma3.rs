@@ -265,10 +265,10 @@ impl DeviceMappedModelLoader for Gemma3Loader {
             Gemma3Config::Text(cfg) => cfg,
             Gemma3Config::WithVision { text_config, .. } => text_config,
         };
-        Ok(Box::new(decoder_shape(txt_cfg).model_config(
+        Ok(Box::new(decoder_shape(txt_cfg).windowed_model_config(
             txt_cfg.num_hidden_layers,
             txt_cfg.max_position_embeddings,
-            txt_cfg.decoder_spec().sliding_window(),
+            txt_cfg.decoder_spec().layer_windows,
         )))
     }
 

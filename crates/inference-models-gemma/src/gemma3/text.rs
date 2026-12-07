@@ -372,6 +372,12 @@ impl MultimodalModel for TextModel {
     fn config(&self) -> &ModelConfigMetadata {
         NormalModel::config(&self.lm)
     }
+    // the text model's, with its layers' windows
+    fn model_config(
+        &self,
+    ) -> std::sync::Arc<dyn inference_nn::paged_attention::ModelConfigLike + Send + Sync> {
+        inference_nn::model::NormalModel::model_config(&self.lm)
+    }
 }
 
 impl AnyMoeBaseModelMixin for TextModel {

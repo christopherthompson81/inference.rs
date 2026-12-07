@@ -141,8 +141,8 @@ impl DeviceMappedModelLoader for GptOssLoader {
         ])
     }
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
-        let cfg = crate::gpt_oss::Config::from_json(config)?;
-
+        let parsed = crate::gpt_oss::Config::from_json(config)?;
+        let cfg = &parsed;
         let head_dim = cfg.head_dim();
         let cfg = ModelConfigMetadata {
             max_seq_len: cfg.max_position_embeddings,
@@ -155,7 +155,9 @@ impl DeviceMappedModelLoader for GptOssLoader {
             v_head_dim: head_dim,
             kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
         };
-
-        Ok(Box::new(cfg))
+        Ok(Box::new(crate::paged_attention::WindowedModelConfig {
+            layer_windows: parsed.layer_windows(),
+            base: cfg,
+        }))
     }
 }

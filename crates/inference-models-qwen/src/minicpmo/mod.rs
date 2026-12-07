@@ -294,6 +294,12 @@ impl MultimodalModel for MiniCpmOModel {
     fn config(&self) -> &ModelConfigMetadata {
         self.llm.config()
     }
+    // the text model's, with its layers' windows
+    fn model_config(
+        &self,
+    ) -> std::sync::Arc<dyn inference_nn::paged_attention::ModelConfigLike + Send + Sync> {
+        inference_nn::model::NormalModel::model_config(&self.llm)
+    }
     fn device(&self) -> &Device {
         self.llm.device()
     }

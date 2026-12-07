@@ -153,3 +153,26 @@ Question: does vLLM agree, on the same QAT weights (`google/gemma-4-12B-it-qat-w
   llama.cpp alike), not the model.
 - Prefill: ours 20 / 48 / 82 s, vLLM 26 / 35 / 43 s at 43K / 76K / 106K. Ours is slower past 43K: a lead for the
   head-512 fattn path at long context.
+
+## Run 7 - 2026-12-07 00:30
+
+Question: the rollout beyond Gemma 4. Which models slide, and does the pool keep their output?
+
+Survey: 34 models can slide; only Gemma 4 reported per-layer windows. Most run the shared decoder, whose spec already
+held `layer_windows` but handed the cache a `ModelConfigMetadata` with one window. `WindowedModelConfig` (that
+metadata plus each layer's window) now comes from `CausalLm::model_config` and from the mixed-window loaders
+(`DecoderLayerShape::windowed_model_config`), so the device map, `tune` and the cache see the same windows: Gemma 2/3,
+MERaLiON-2, OLMo 3, EXAONE 4/4.5/MoE, Qwen2/Qwen2-MoE/Qwen2-VL/2.5-VL/MiniCPM-o/Qwen3/Qwen3-MoE (where their configs
+turn sliding on), and gpt-oss (its own config). Multimodal wrappers forward `model_config` to their text model; the
+drafter wrapper (`AuxiliaryPagedKvCacheConfig`) forwards the model's windows, which had dropped Gemma 4's pool when a
+drafter attached. Qwen3-MoE's loader passed a window with `use_sliding_window` off; it follows the spec now.
+`INFERENCE_RS_SLIDING_POOL=0` turns the pool off for comparing (replacing this log's earlier throwaway patch).
+
+Not covered: models where every layer slides (Mistral, Mixtral, Phi-3, StarCoder2, GLM-4, ...): the group needs a
+whole-context layer to keep the block bookkeeping; those need their own change. Gemma 3n, Granite SWA, MUSE Glimmer and
+DeepSeek-OCR (whose window keeps the prompt) are left as they are; Llama 4's chunked attention is not a window.
+
+Greedy, 200 tokens, pool on vs `INFERENCE_RS_SLIDING_POOL=0` at 512-token forwards, prefix cache off (3090):
+- Gemma 3 4B (Q4_K_M GGUF): identical at 8, 1.4K, 7K and 19.6K tokens; KV at 32K 4,352 MB -> 640 MB + 728 MB pool
+- gpt-oss 20B (MXFP4 GGUF): identical at 8, 1.3K, 6.3K and 17.3K tokens; KV at 32K 1,536 MB -> 768 MB + 66 MB pool
+  (128-token windows). Raw text without gpt-oss's chat format reads as junk both ways: an equivalence check only.

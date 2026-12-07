@@ -88,6 +88,16 @@ pub struct Config {
 }
 
 impl Config {
+    /// Each layer's attention window: the sliding layers', none for the full ones.
+    pub fn layer_windows(&self) -> Vec<Option<usize>> {
+        (0..self.num_hidden_layers)
+            .map(|layer_idx| match self.layer_types.get(layer_idx) {
+                Some(LayerType::SlidingAttention) => self.sliding_window,
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn head_dim(&self) -> usize {
         self.head_dim
             .unwrap_or(self.hidden_size / self.num_attention_heads)
@@ -1066,6 +1076,12 @@ impl NormalModel for Model {
 
     fn config(&self) -> &ModelConfigMetadata {
         &self.cfg_metadata
+    }
+    fn model_config(&self) -> Arc<dyn crate::paged_attention::ModelConfigLike + Send + Sync> {
+        Arc::new(crate::paged_attention::WindowedModelConfig {
+            base: self.cfg_metadata.clone(),
+            layer_windows: self.cfg.layer_windows(),
+        })
     }
 
     fn supports_packed_prefill(&self) -> bool {

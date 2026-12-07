@@ -320,6 +320,20 @@ impl DecoderLayerShape {
             kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
         }
     }
+
+    /// [`Self::model_config`] with each layer's attention window, so the sliding ones can keep a window-sized pool.
+    pub fn windowed_model_config(
+        &self,
+        num_layers: usize,
+        max_seq_len: usize,
+        layer_windows: Vec<Option<usize>>,
+    ) -> crate::paged_attention::WindowedModelConfig {
+        let sliding_window = layer_windows.iter().flatten().next().copied();
+        crate::paged_attention::WindowedModelConfig {
+            base: self.model_config(num_layers, max_seq_len, sliding_window),
+            layer_windows,
+        }
+    }
 }
 
 /// Activation bytes a prompt token adds to an MoE prefill chunk, for `top_k` routed experts that take `expert_input`
