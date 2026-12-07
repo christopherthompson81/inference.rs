@@ -1,0 +1,27 @@
+#version 450
+// `rows` rows of `row_words` words from src into dst's rows idx[r], a word a thread (a recurrent cache's state rows
+// written to their sequences' slots).
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer S { uint src[]; };
+layout(std430, binding = 1) buffer D { uint dst[]; };
+layout(std430, binding = 2) readonly buffer I { uint idx[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint row_words;
+    uint src_off;
+    uint dst_off;
+    uint idx_off;
+} pc;
+
+void main() {
+    uint e = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256) + gl_GlobalInvocationID.x;
+    if (e >= pc.rows * pc.row_words) {
+        return;
+    }
+    uint r = e / pc.row_words;
+    uint w = e % pc.row_words;
+    dst[pc.dst_off + idx[pc.idx_off + r] * pc.row_words + w] = src[pc.src_off + r * pc.row_words + w];
+}

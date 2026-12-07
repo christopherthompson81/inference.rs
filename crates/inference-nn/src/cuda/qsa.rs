@@ -650,6 +650,13 @@ pub fn qsa_decode_plan(
     if table.dtype() != DType::U32 || context_lens.dtype() != DType::U32 {
         inference_tensor::bail!("a QSA decode plan takes u32 block tables and context lens");
     }
+    if table.device().is_vulkan() {
+        return inference_tensor::vulkan::qsa_decode_plan(
+            table,
+            context_lens,
+            (block_size, ratio, k, pools),
+        );
+    }
     table.contiguous()?.apply_op2_no_bwd(
         &context_lens.contiguous()?,
         &QsaDecodePlan {
@@ -1038,6 +1045,33 @@ mod tests {
         assert_eq!(kept(&mask, 0)?, expected);
         assert_eq!(kept(&mask, 1)?, (0..=9).collect::<Vec<_>>());
         assert_eq!(kept(&mask, 2)?, vec![0]);
+        Ok(())
+    }
+
+    // Vulkan's decode plan against the CPU's: contexts under and past the selection budget, one ending mid-block, one
+    // a single cell, each row's table a shuffle of the pages
+    #[test]
+    fn vulkan_plans_decode_as_the_cpu() -> Result<()> {
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let (block_size, ratio, k, pools, width) = (32usize, 4usize, 8usize, 64usize, 80usize);
+        let lens = [1u32, 31, 33, 128, 2_000, 2_555];
+        let table: Vec<u32> = (0..lens.len() * width)
+            .map(|i| ((i * 2_654_435_761) % 5_000) as u32)
+            .collect();
+        let table = Tensor::from_vec(table, (lens.len(), width), &Device::Cpu)?;
+        let lens = Tensor::new(&lens, &Device::Cpu)?;
+        let want = qsa_decode_plan(&table, &lens, block_size, ratio, k, pools)?;
+        let got = qsa_decode_plan(
+            &table.to_device(&vk)?,
+            &lens.to_device(&vk)?,
+            block_size,
+            ratio,
+            k,
+            pools,
+        )?;
+        assert_eq!(got.to_vec2::<u32>()?, want.to_vec2::<u32>()?);
         Ok(())
     }
 

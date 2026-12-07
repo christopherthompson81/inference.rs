@@ -289,6 +289,74 @@ mod tests {
         Ok(Arc::new(Buffer::with_f32(context, values)?))
     }
 
+    // a captured chain replays as often as asked with its input rewritten in place before each, matching the formula;
+    // reading back or uploading inside a capture fails rather than reading what never ran or replaying stale data
+    #[test]
+    fn a_captured_chain_replays_with_new_inputs() -> Result<()> {
+        const N: usize = 300;
+        const STEPS: usize = 3;
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        let input = Arc::new(Buffer::new(&context, N * 4)?);
+        let mid = Arc::new(Buffer::new(&context, N * 4)?);
+        let out = Arc::new(Buffer::new(&context, N * 4)?);
+        let operand = |buffer| Operand {
+            buffer,
+            offset: 0,
+            strides: &[1],
+        };
+        let chain = |r: &crate::Recorder<'_>| {
+            r.map_f32(&Map {
+                op: MapOp::Silu,
+                dims: &[N],
+                a: operand(&input),
+                b: None,
+                out: operand(&mid),
+                params: [0.0; 2],
+            })?;
+            r.map_f32(&Map {
+                op: MapOp::Mul,
+                dims: &[N],
+                a: operand(&mid),
+                b: Some(operand(&input)),
+                out: operand(&out),
+                params: [0.0; 2],
+            })
+        };
+
+        context.begin_capture()?;
+        assert!(out.read_f32().is_err());
+        assert!(buffer(&context, &[1.0]).is_err());
+        drop(context.end_capture()?);
+
+        context.begin_capture()?;
+        context.record(chain)?;
+        let capture = context.end_capture()?;
+        assert_eq!(capture.dispatches(), 2);
+        for step in 0..STEPS {
+            let x: Vec<f32> = (0..N)
+                .map(|i| (i as f32 - 150.0) * 0.02 + step as f32)
+                .collect();
+            let staged = buffer(&context, &x)?;
+            context.record(|r| {
+                r.copy(staged.buffer, 0, input.buffer, 0, (N * 4) as u64);
+                r.retain(staged.clone());
+                Ok(())
+            })?;
+            context.replay(&capture)?;
+            let got = out.read_f32()?;
+            for (i, &x) in x.iter().enumerate() {
+                let want = x * x / (1.0 + (-x).exp());
+                assert!(
+                    (got[i] - want).abs() <= TOLERANCE * want.abs().max(1.0),
+                    "step {step}, {i}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     // a [2, 3] lhs times a broadcast row, a transposed read, and a unary op into a strided output
     #[test]
     fn maps_read_and_write_strided_operands() -> Result<()> {

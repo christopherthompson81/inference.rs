@@ -214,6 +214,37 @@ pub struct QsaSelectCells<'a> {
     pub cells: &'a Arc<Buffer>,
 }
 
+/// Rows of `row_words` 32-bit words from `src` into the rows of `dst` that `indices` names, one an index.
+pub struct CopyRows<'a> {
+    pub rows: usize,
+    pub row_words: usize,
+    pub src: At<'a>,
+    pub dst: At<'a>,
+    pub indices: At<'a>,
+}
+
+pub(crate) const COPY_ROWS_BINDINGS: usize = 3;
+pub(crate) const COPY_ROWS_PUSH_BYTES: u32 = 5 * 4;
+const COPY_ROWS_THREADS: usize = 256;
+
+/// A QSA decode step's plan: per row, `ratio + 2 + pools` u32s (see `qsa_decode_plan.comp`) from its block table row
+/// and context length.
+pub struct QsaDecodePlan<'a> {
+    pub rows: usize,
+    pub table_width: usize,
+    pub block_size: usize,
+    pub ratio: usize,
+    pub k: usize,
+    pub pools: usize,
+    pub table: At<'a>,
+    pub context_lens: At<'a>,
+    pub plan: &'a Arc<Buffer>,
+}
+
+pub(crate) const QSA_PLAN_BINDINGS: usize = 3;
+pub(crate) const QSA_PLAN_PUSH_BYTES: u32 = 8 * 4;
+const QSA_PLAN_THREADS: usize = 256;
+
 pub(crate) const QSA_SELECT_BINDINGS: usize = 3;
 pub(crate) const QSA_SELECT_PUSH_BYTES: u32 = 7 * 4;
 
@@ -574,6 +605,68 @@ impl Recorder<'_> {
             [groups, 1, 1],
         );
         for buffer in [op.src.0, op.slots.0, op.cache] {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn copy_rows(&self, op: &CopyRows<'_>) -> Result<()> {
+        let count = op.rows * op.row_words;
+        if count == 0 {
+            return Ok(());
+        }
+        if op.src.0.len() / 4 < op.src.1 + count || op.indices.0.len() / 4 < op.indices.1 + op.rows
+        {
+            return Err(Error::Invalid(format!(
+                "a copy of {} rows of {} words",
+                op.rows, op.row_words
+            )));
+        }
+        let bytes = words(&[op.rows, op.row_words, op.src.1, op.dst.1, op.indices.1])?;
+        let groups = count.div_ceil(COPY_ROWS_THREADS);
+        let groups_x = grid_x(groups);
+        self.context.kernels.copy_rows.dispatch(
+            self,
+            &[op.src.0.buffer, op.dst.0.buffer, op.indices.0.buffer],
+            &bytes,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        for buffer in [op.src.0, op.dst.0, op.indices.0] {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn qsa_decode_plan(&self, op: &QsaDecodePlan<'_>) -> Result<()> {
+        let count = op.rows * (op.ratio + 2 + op.pools);
+        if count == 0 {
+            return Ok(());
+        }
+        if op.ratio == 0 || !op.block_size.is_multiple_of(op.ratio) {
+            return Err(Error::Invalid(format!(
+                "a QSA decode plan of {}-cell blocks over {}-cell pages",
+                op.ratio, op.block_size
+            )));
+        }
+        let bytes = words(&[
+            op.rows,
+            op.table_width,
+            op.block_size,
+            op.ratio,
+            op.k,
+            op.pools,
+            op.table.1,
+            op.context_lens.1,
+        ])?;
+        let groups = count.div_ceil(QSA_PLAN_THREADS);
+        let groups_x = grid_x(groups);
+        self.context.kernels.qsa_decode_plan.dispatch(
+            self,
+            &[op.table.0.buffer, op.context_lens.0.buffer, op.plan.buffer],
+            &bytes,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        for buffer in [op.table.0, op.context_lens.0, op.plan] {
             self.retain(buffer.clone());
         }
         Ok(())

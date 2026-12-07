@@ -1,0 +1,49 @@
+#version 450
+// A QSA decode step's plan, a row's entries a thread each: its block's `ratio` cells, its position, its selection
+// length, and each pool's last cell's block (the CPU's `QsaDecodePlan::row`).
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer T { uint table[]; };
+layout(std430, binding = 1) readonly buffer L { uint context_lens[]; };
+layout(std430, binding = 2) writeonly buffer P { uint plan[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint table_width;
+    uint block_size;
+    uint ratio;
+    uint k;
+    uint pools;
+    uint table_off;
+    uint lens_off;
+} pc;
+
+uint cell(uint row, uint t) {
+    return table[pc.table_off + row * pc.table_width + t / pc.block_size] * pc.block_size + t % pc.block_size;
+}
+
+void main() {
+    uint width = pc.ratio + 2 + pc.pools;
+    uint e = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256) + gl_GlobalInvocationID.x;
+    if (e >= pc.rows * width) {
+        return;
+    }
+    uint row = e / width;
+    uint i = e % width;
+    uint seen = context_lens[pc.lens_off + row];
+    uint position = seen - 1;
+    uint value;
+    if (i < pc.ratio) {
+        value = cell(row, position / pc.ratio * pc.ratio + i);
+    } else if (i == pc.ratio) {
+        value = position;
+    } else if (i == pc.ratio + 1) {
+        value = seen / pc.ratio <= pc.k ? seen : pc.k * pc.ratio + seen % pc.ratio;
+    } else {
+        uint j = i - pc.ratio - 2;
+        uint complete = seen / pc.ratio;
+        value = cell(row, j < complete ? j * pc.ratio + pc.ratio - 1 : pc.ratio - 1) / pc.ratio;
+    }
+    plan[e] = value;
+}

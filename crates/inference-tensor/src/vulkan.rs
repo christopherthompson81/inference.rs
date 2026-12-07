@@ -958,6 +958,38 @@ pub fn qsa_select_cells(
     }
 }
 
+/// Copies `src`'s rows into the rows of `dst` (dim 0, contiguous, written in place) that the u32 `indices` name, on the
+/// device: a recurrent cache's per-sequence state written to its slots without reading the slots back.
+pub fn copy_rows(src: &Tensor, dst: &Tensor, indices: &Tensor) -> Result<()> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::copy_rows(src, dst, indices);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (src, dst, indices);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
+/// A QSA decode step's plan from a u32 `(rows, blocks)` block table and `(rows,)` context lengths, on the device (see
+/// `inference_nn`'s `qsa_decode_plan`): `(rows, ratio + 2 + pools)` u32s.
+pub fn qsa_decode_plan(
+    table: &Tensor,
+    context_lens: &Tensor,
+    (block_size, ratio, k, pools): (usize, usize, usize, usize),
+) -> Result<Tensor> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::qsa_decode_plan(
+        table,
+        context_lens,
+        (block_size, ratio, k, pools),
+    );
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (table, context_lens, block_size, ratio, k, pools);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 /// Each row's `cells` (u32 `(rows, width)`) copied out of a paged Vulkan cache, any of its layouts, through the row's
 /// u32 `table` row, into `blocks_per_row` pages a row of a compact cache of the same layout: row `r`'s cells fill pages
 /// `r * blocks_per_row..`, and the slots past its cells repeat its first one.

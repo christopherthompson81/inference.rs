@@ -15,17 +15,18 @@ mod shaders {
 }
 
 pub use context::{
-    Context, DeviceSummary, MatrixCores, NO_CM2_ENV, Recorder, StreamScope, devices,
+    CAPTURE_TRACE_ENV, Capture, Context, DeviceSummary, MatrixCores, NO_CM2_ENV, Recorder,
+    StreamScope, devices,
 };
 pub use kernels::{BlockType, Embed, GluMatVec, MATVEC_MAX_ROWS, MatVec};
 pub use map::{Half, MAX_DIMS, Map, MapOp, Operand};
 pub use memory::{Batch, Bound, Buffer, ImportedMemory, f32_bytes};
 pub use ops::{
-    AddRmsNorm, At, BiasedDecode, CacheShape, Conv2d, ConvStep, DepthMix, FlashAttn, GatedRmsNorm,
-    GdnRecurrence, Hyper, HyperOp, MOE_SKIP_ROUTE, MatMul, MatOperand, MatVecExact, MoeMatVec,
-    PagedDecode, PagedPrefill, PagedRowsWrite, PagedWrite, Penalize, QsaGather, QsaSelectCells,
-    RankedDraw, RankedTopK, RelPosAttn, Rope, RopeRows, Router, RouterFn, RowNorm, RowNormMode,
-    RowOp, Rows, ScanStep, Select, ShortConvStep,
+    AddRmsNorm, At, BiasedDecode, CacheShape, Conv2d, ConvStep, CopyRows, DepthMix, FlashAttn,
+    GatedRmsNorm, GdnRecurrence, Hyper, HyperOp, MOE_SKIP_ROUTE, MatMul, MatOperand, MatVecExact,
+    MoeMatVec, PagedDecode, PagedPrefill, PagedRowsWrite, PagedWrite, Penalize, QsaDecodePlan,
+    QsaGather, QsaSelectCells, RankedDraw, RankedTopK, RelPosAttn, Rope, RopeRows, Router,
+    RouterFn, RowNorm, RowNormMode, RowOp, Rows, ScanStep, Select, ShortConvStep,
 };
 pub use stream::Retained;
 
@@ -41,6 +42,9 @@ pub enum Error {
     NoMemoryType,
     /// An argument's bounds or alignment the kernels cannot take.
     Invalid(String),
+    /// Work recorded under [`Context::begin_capture`] did what a replay cannot repeat: waited for the GPU, or for
+    /// another stream's unfinished work.
+    Capture(&'static str),
 }
 
 impl std::fmt::Display for Error {
@@ -53,6 +57,7 @@ impl std::fmt::Display for Error {
                 "no Vulkan device with compute, host-memory import and push descriptors"
             ),
             Self::NoMemoryType => write!(f, "no Vulkan memory type fits the allocation"),
+            Self::Capture(why) => write!(f, "a captured step cannot replay: it {why}"),
             Self::Invalid(msg) => f.write_str(msg),
         }
     }

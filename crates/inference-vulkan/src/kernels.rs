@@ -133,6 +133,8 @@ kernels! {
     glu_mat_vecs_mxfp4: MUL_MAT_VECS_GLU_MXFP4, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
     quantize_q8_1: QUANTIZE_Q8_1, QUANTIZE_BINDINGS, QUANTIZE_PUSH_BYTES;
     widen_f16: WIDEN_F16, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
+    widen_u32: WIDEN_U32, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
+    widen_u32_i64: WIDEN_U32_I64, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
     convert_bf16: CONVERT_BF16, CONVERT_BINDINGS, CONVERT_BF16_PUSH_BYTES;
     convert_half_f16: CONVERT_BF16, CONVERT_BINDINGS, CONVERT_BF16_PUSH_BYTES, HALF_F16;
     mul_mm_q8_0: MUL_MM_Q8_0, MATVECS_BINDINGS, MATMUL_Q_PUSH_BYTES;
@@ -200,6 +202,8 @@ kernels! {
     rows_split: ROWS_SPLIT, ops::ROWS_SPLIT_BINDINGS, ops::ROWS_SPLIT_PUSH_BYTES;
     mat_vec_exact_q8_0: MAT_VEC_EXACT_Q8_0, ops::EXACT_BINDINGS, ops::EXACT_PUSH_BYTES;
     qsa_select_cells: QSA_SELECT_CELLS, ops::QSA_SELECT_BINDINGS, ops::QSA_SELECT_PUSH_BYTES;
+    qsa_decode_plan: QSA_DECODE_PLAN, ops::QSA_PLAN_BINDINGS, ops::QSA_PLAN_PUSH_BYTES;
+    copy_rows: COPY_ROWS, ops::COPY_ROWS_BINDINGS, ops::COPY_ROWS_PUSH_BYTES;
     paged_rows_write: PAGED_ROWS_WRITE, ops::ROWS_WRITE_BINDINGS, ops::ROWS_WRITE_PUSH_BYTES;
     moe_mm_q8_0: MOE_MM_Q8_0, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES;
     moe_mm_q5_0: MOE_MM_Q5_0, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES;
@@ -1116,6 +1120,40 @@ impl Recorder<'_> {
         let groups = count.div_ceil(CONVERT_THREADS);
         let groups_x = crate::ops::grid_x(groups);
         self.context.kernels.widen_f16.dispatch(
+            self,
+            &[src.0.buffer, dst.buffer],
+            &push_words(&[count, src.1, 0])?,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(src.0.clone());
+        self.retain(dst.clone());
+        Ok(())
+    }
+
+    /// `count` u32s at `src` as f32s, or with `to_i64` as i64s, into `dst` from its start (positions and cache slots
+    /// converted on the device).
+    pub fn widen_u32(
+        &self,
+        src: crate::At<'_>,
+        count: usize,
+        dst: &Arc<Buffer>,
+        to_i64: bool,
+    ) -> Result<()> {
+        let out_bytes = if to_i64 { 8 } else { 4 };
+        if src.0.len() / 4 < src.1 + count || dst.len() / out_bytes < count {
+            return Err(Error::Invalid(format!("a widening of {count} u32s")));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let groups = count.div_ceil(CONVERT_THREADS);
+        let groups_x = crate::ops::grid_x(groups);
+        let kernel = if to_i64 {
+            &self.context.kernels.widen_u32_i64
+        } else {
+            &self.context.kernels.widen_u32
+        };
+        kernel.dispatch(
             self,
             &[src.0.buffer, dst.buffer],
             &push_words(&[count, src.1, 0])?,

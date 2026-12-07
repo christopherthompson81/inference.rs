@@ -592,6 +592,7 @@ impl Buffer {
     /// Writes `bytes` at `offset`: in place when mapped, which the GPU must not be using, else as a copy recorded on
     /// the stream, ordered after what is recorded before it.
     pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.context.check_upload(bytes.len())?;
         self.context.forget_quantized(self.buffer);
         if offset + bytes.len() > self.len {
             return Err(Error::Invalid(format!(
@@ -681,6 +682,9 @@ impl Buffer {
     /// Fills the buffer with copies of `word`, ordered as [`Self::write`] is.
     pub fn fill(&mut self, word: u32) -> Result<()> {
         self.context.forget_quantized(self.buffer);
+        if self.in_place() {
+            self.context.check_upload(self.len)?;
+        }
         if self.in_place() {
             let words = self.len / 4;
             // SAFETY: the mapping is page aligned and `len` bytes long, unique while `&mut self` is held
