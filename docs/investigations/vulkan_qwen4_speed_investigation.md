@@ -98,3 +98,15 @@ Still uploaded inside a step (capture-blocking, cheap in eager): the RoPE positi
 `metadata.rope_positions` replaces as on CUDA), a 0..batch index tensor built in GDN's `causal_conv1d`, the scalar of a `clamp` in the
 hyper-connection mix (`binary_op_scalar`), and the PLE rows looked up on the host (8 KB a step; CUDA gathers them in a
 host function inside its graph, which Vulkan lacks).
+
+## Run 5 - 2026-12-07 10:30
+
+Question: after the syncs (Run 4), how much does the host still hold the token? Same Nsight trace as Run 1 (4 s of
+decode 40 s in), with the identity slots memoized, scalar clamps as map ops and PLE's all-ones decode mask skipped:
+```
+71.8 tok/s traced (~13.9 ms a token)
+GPU busy 2.621 s of 3.803 s (68.9%): ~9.6 ms a token (Run 1: ~11 ms)
+gaps 27,729 (~100 a token, was ~240), median 35.1 us, p90 63.4 us; vkQueueSubmit 24,022
+```
+The GPU's own work fell with the drains; the host still leaves it idle ~4 ms a token. A replayed step would bring the
+token toward the GPU's ~9.6 ms (~100 tok/s). Replay it is.

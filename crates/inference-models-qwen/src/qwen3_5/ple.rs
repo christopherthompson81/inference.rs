@@ -537,20 +537,30 @@ impl PleLayer {
             .broadcast_mul(&value.unsqueeze(2)?)?
             .reshape((batch, len, width))?;
 
-        // padded positions carry nothing into the streams or the conv
-        let mask = Tensor::from_vec(
-            real_lens
-                .iter()
-                .flat_map(|real| {
-                    (0..len).map(move |position| f32::from(u8::from(position < *real)))
-                })
-                .collect::<Vec<_>>(),
-            (batch, len, 1),
-            xs.device(),
-        )?
-        .to_dtype(xs.dtype())?;
-        let gated = gated.broadcast_mul(&mask)?;
-        let normed = self.norm_conv.forward(&gated)?.broadcast_mul(&mask)?;
+        // padded positions carry nothing into the streams or the conv; with none (a decode step), nothing is masked
+        let mask = if real_lens.iter().all(|&real| real >= len) {
+            None
+        } else {
+            Some(
+                Tensor::from_vec(
+                    real_lens
+                        .iter()
+                        .flat_map(|real| {
+                            (0..len).map(move |position| f32::from(u8::from(position < *real)))
+                        })
+                        .collect::<Vec<_>>(),
+                    (batch, len, 1),
+                    xs.device(),
+                )?
+                .to_dtype(xs.dtype())?,
+            )
+        };
+        let masked = |t: Tensor| match &mask {
+            Some(mask) => t.broadcast_mul(mask),
+            None => Ok(t),
+        };
+        let gated = masked(gated)?;
+        let normed = masked(self.norm_conv.forward(&gated)?)?;
 
         let history = Tensor::cat(&[state, &normed], 1)?;
         let dilation = self.cfg.ngram_size;
@@ -569,7 +579,7 @@ impl PleLayer {
             });
         }
         let conv = inference_tensor::nn::ops::silu(&conv.expect("PLE conv has a kernel"))?;
-        let out = (gated + conv)?.broadcast_mul(&mask)?;
+        let out = masked((gated + conv)?)?;
         Ok((out, history))
     }
 
