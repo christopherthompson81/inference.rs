@@ -1083,8 +1083,7 @@ impl NormalModel for Model {
     fn supports_packed_prefill(&self) -> bool {
         true
     }
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
+    fn supports_decode_graphs(&self) -> bool {
         false
     }
 }

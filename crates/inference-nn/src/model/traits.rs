@@ -143,8 +143,7 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     ) -> inference_tensor::Result<Vec<f32>> {
         inference_tensor::bail!("this model has no joint decision head")
     }
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
+    fn supports_decode_graphs(&self) -> bool {
         false
     }
     /// The most query tokens a captured decode step may hold (its batch bucket times its width); `None` for no limit.
@@ -218,13 +217,11 @@ pub trait MultimodalModel:
     fn take_layer_capture(&self) -> inference_tensor::Result<Option<Vec<Tensor>>> {
         Ok(None)
     }
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
+    fn supports_decode_graphs(&self) -> bool {
         false
     }
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs_for_args(&self, _model_specific_args: &dyn Any) -> bool {
-        self.supports_cuda_decode_graphs()
+    fn supports_decode_graphs_for_args(&self, _model_specific_args: &dyn Any) -> bool {
+        self.supports_decode_graphs()
     }
     /// The most query tokens a captured decode step may hold (its batch bucket times its width); `None` for no limit.
     #[cfg(feature = "cuda")]

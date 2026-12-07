@@ -2052,8 +2052,7 @@ impl<F: LayerFfn> CausalLm<AttentionBlock, F> {
     }
 
     /// Decode graph support for a caller that builds its M-RoPE tables on the device from the step's positions.
-    #[cfg(feature = "cuda")]
-    pub fn supports_cuda_decode_graphs_with_device_mrope(&self) -> bool {
+    pub fn supports_decode_graphs_with_device_mrope(&self) -> bool {
         self.stack.layers.iter().all(|layer| {
             !matches!(
                 layer.self_attn.rotary_emb.as_deref(),
@@ -2456,8 +2455,7 @@ impl<A: LayerAttention, F: LayerFfn> NormalModel for CausalLm<A, F> {
             .iter()
             .all(|layer| layer.self_attn.supports_packed_prefill())
     }
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
+    fn supports_decode_graphs(&self) -> bool {
         self.stack
             .layers
             .iter()

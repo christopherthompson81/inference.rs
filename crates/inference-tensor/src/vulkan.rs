@@ -444,8 +444,48 @@ pub fn gdn_recurrence(op: &GdnRecurrence<'_>) -> Result<Option<(Tensor, Tensor)>
     }
 }
 
-/// `seq` steps of Mamba's causal conv and SiLU: `x` `(batch, seq, channels)`, `weight` `(channels, kernel)`, `bias`
-/// `(channels,)`, f32; the pool `(rows, channels, kernel)` shifts in place at the u32 `slots` rows.
+/// What `device`'s stream (this thread's) recorded between [`begin_capture`] and [`end_capture`], which [`replay`]
+/// submits again: the same buffers read and written, so inputs are rewritten in place before each replay.
+#[cfg(feature = "vulkan")]
+pub struct Capture {
+    capture: inference_vulkan::Capture,
+    context: std::sync::Arc<inference_vulkan::Context>,
+}
+
+#[cfg(feature = "vulkan")]
+impl Capture {
+    pub fn dispatches(&self) -> usize {
+        self.capture.dispatches()
+    }
+}
+
+/// Starts keeping what this thread records on `device` rather than running it; reads back and uploads fail until
+/// [`end_capture`].
+#[cfg(feature = "vulkan")]
+pub fn begin_capture(device: &crate::Device) -> Result<()> {
+    device
+        .as_vulkan_device()?
+        .context()
+        .begin_capture()
+        .map_err(crate::Error::wrap)
+}
+
+#[cfg(feature = "vulkan")]
+pub fn end_capture(device: &crate::Device) -> Result<Capture> {
+    let context = device.as_vulkan_device()?.context().clone();
+    let capture = context.end_capture().map_err(crate::Error::wrap)?;
+    Ok(Capture { capture, context })
+}
+
+/// Runs `capture` again after what this thread recorded before (the inputs it rewrote).
+#[cfg(feature = "vulkan")]
+pub fn replay(capture: &Capture) -> Result<()> {
+    capture
+        .context
+        .replay(&capture.capture)
+        .map_err(crate::Error::wrap)
+}
+
 /// `0..n` as u32 on `device`, made once per device and length: identity slots a kernel indexes by, which a step
 /// would otherwise upload each time (and a captured step replay stale).
 pub fn identity_u32(device: &crate::Device, n: usize) -> Result<Tensor> {
@@ -463,6 +503,8 @@ pub fn identity_u32(device: &crate::Device, n: usize) -> Result<Tensor> {
     Ok(t)
 }
 
+/// `seq` steps of Mamba's causal conv and SiLU: `x` `(batch, seq, channels)`, `weight` `(channels, kernel)`, `bias`
+/// `(channels,)`, f32; the pool `(rows, channels, kernel)` shifts in place at the u32 `slots` rows.
 pub fn ssm_conv_step(
     x: &Tensor,
     weight: &Tensor,

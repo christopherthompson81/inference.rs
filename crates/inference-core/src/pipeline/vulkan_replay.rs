@@ -1,0 +1,190 @@
+//! Vulkan decode steps captured once per input shape and replayed after their inputs are copied into the captured ones.
+
+use crate::paged_attention::PagedAttentionInputMetadata;
+use inference_nn::model::DeviceTensorMap;
+use inference_tensor::vulkan::Capture;
+use inference_tensor::{DType, Result, Tensor};
+
+/// Set to `1` to replay Vulkan decode steps; off by default while models are checked against eager decode.
+pub(crate) const VULKAN_REPLAY_ENV: &str = "INFERENCE_VULKAN_REPLAY";
+// captures kept at once: a sequence's table widths step through a few buckets, batches change the rest
+const MAX_ENTRIES: usize = 16;
+
+pub(crate) fn vulkan_replay_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var(VULKAN_REPLAY_ENV).is_ok_and(|v| v == "1"))
+}
+
+type Key = Vec<(&'static str, Vec<usize>, DType)>;
+
+struct Entry {
+    key: Key,
+    inputs: Vec<Tensor>,
+    logits: Tensor,
+    capture: Capture,
+}
+
+#[derive(Default)]
+pub(crate) struct VulkanDecodeReplay {
+    entries: Vec<Entry>,
+    disabled: bool,
+}
+
+/// A decode step's device inputs: the token ids and every tensor of its attention metadata, in a fixed order.
+pub(crate) struct StepTensors {
+    key: Key,
+    tensors: Vec<Tensor>,
+}
+
+impl StepTensors {
+    /// `None` when the metadata spans more than one device or is a tree verify's.
+    pub(crate) fn of(input_ids: &Tensor, meta: &mut PagedAttentionInputMetadata) -> Option<Self> {
+        if meta.speculative_tree.is_some() {
+            return None;
+        }
+        let mut step = Self {
+            key: vec![("input_ids", input_ids.dims().to_vec(), input_ids.dtype())],
+            tensors: vec![input_ids.clone()],
+        };
+        let mut single = true;
+        visit(
+            meta,
+            &mut |name, t| {
+                step.key.push((name, t.dims().to_vec(), t.dtype()));
+                step.tensors.push(t.clone());
+            },
+            &mut single,
+        );
+        single.then_some(step)
+    }
+}
+
+// each tensor map of `meta` in a fixed order; `single` turns false on a map spanning several devices
+fn visit(
+    meta: &mut PagedAttentionInputMetadata,
+    f: &mut dyn FnMut(&'static str, &mut Tensor),
+    single: &mut bool,
+) {
+    let mut maps: Vec<(&'static str, Option<&mut DeviceTensorMap>)> = vec![
+        ("slot_mappings", Some(&mut meta.slot_mappings)),
+        ("sliding_slot_mappings", meta.sliding_slot_mappings.as_mut()),
+        ("block_tables", meta.block_tables.as_mut()),
+        ("context_lens", meta.context_lens.as_mut()),
+        ("full_block_tables", meta.full_block_tables.as_mut()),
+        ("full_context_lens", meta.full_context_lens.as_mut()),
+        ("rope_positions", meta.rope_positions.as_mut()),
+        ("prompt_keep_lens", meta.prompt_keep_lens.as_mut()),
+        ("cu_seqlens_q", meta.cu_seqlens_q.as_mut()),
+        ("cu_seqlens_kv", meta.cu_seqlens_kv.as_mut()),
+        ("mm_prefix_ranges", meta.mm_prefix_ranges.as_mut()),
+        ("full_mm_prefix_ranges", meta.full_mm_prefix_ranges.as_mut()),
+    ];
+    if let Some(flashinfer) = meta.flashinfer.as_mut() {
+        let views = &mut flashinfer.views;
+        for view in std::iter::once(&mut views.logical).chain(views.sliding.as_mut()) {
+            let (kv, plan) = (&mut view.paged_kv, &mut view.tile_plan);
+            maps.extend([
+                ("view_block_tables", view.block_tables.as_mut()),
+                ("view_context_lens", view.context_lens.as_mut()),
+                ("paged_kv_indptr", Some(&mut kv.indptr)),
+                ("paged_kv_indices", Some(&mut kv.indices)),
+                ("paged_kv_last_page_len", Some(&mut kv.last_page_len)),
+                ("request_indices", Some(&mut plan.request_indices)),
+                ("kv_tile_indices", Some(&mut plan.kv_tile_indices)),
+                ("o_indptr", Some(&mut plan.o_indptr)),
+                ("kv_chunk_size", Some(&mut plan.kv_chunk_size)),
+                ("block_valid_mask", Some(&mut plan.block_valid_mask)),
+            ]);
+        }
+    }
+    for (name, map) in maps.into_iter() {
+        let Some(map) = map else { continue };
+        *single &= map.len() <= 1;
+        for t in map.values_mut() {
+            f(name, t);
+        }
+    }
+}
+
+impl VulkanDecodeReplay {
+    pub(crate) fn disabled(&self) -> bool {
+        self.disabled
+    }
+
+    pub(crate) fn disable(&mut self) {
+        self.disabled = true;
+        self.entries.clear();
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Replays the capture of `step`'s shapes with its inputs copied in, returning a copy of the logits; `None`
+    /// when nothing captured these shapes.
+    pub(crate) fn replay(&mut self, step: &StepTensors) -> Result<Option<Tensor>> {
+        let Some(at) = self.entries.iter().position(|e| e.key == step.key) else {
+            return Ok(None);
+        };
+        // most recent last, so the eviction below drops the least recently replayed
+        let entry = self.entries.remove(at);
+        for (dst, src) in entry.inputs.iter().zip(&step.tensors) {
+            dst.slice_set(&src.contiguous()?, 0, 0)?;
+        }
+        inference_tensor::vulkan::replay(&entry.capture)?;
+        let logits = entry.logits.copy()?;
+        self.entries.push(entry);
+        Ok(Some(logits))
+    }
+
+    /// Runs `forward` on copies of `step`'s inputs under a capture of `device`'s stream, keeps the capture and replays
+    /// it once (the capture itself ran nothing). The metadata `forward` gets holds the copies.
+    pub(crate) fn capture(
+        &mut self,
+        device: &inference_tensor::Device,
+        step: StepTensors,
+        input_ids: &Tensor,
+        meta: &PagedAttentionInputMetadata,
+        forward: impl FnOnce(&Tensor, &PagedAttentionInputMetadata) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let input_ids = input_ids.contiguous()?.copy()?;
+        let mut meta = meta.clone();
+        let mut inputs = vec![input_ids.clone()];
+        let mut failed = None;
+        visit(
+            &mut meta,
+            &mut |_, t| match t.contiguous().and_then(|c| c.copy()) {
+                Ok(copy) => {
+                    *t = copy.clone();
+                    inputs.push(copy);
+                }
+                Err(err) => failed = Some(err),
+            },
+            &mut true,
+        );
+        if let Some(err) = failed {
+            return Err(err);
+        }
+        inference_tensor::vulkan::begin_capture(device)?;
+        let logits = forward(&input_ids, &meta);
+        let capture = inference_tensor::vulkan::end_capture(device);
+        let (logits, capture) = (logits?, capture?);
+        tracing::debug!(
+            "Captured a Vulkan decode step: {} dispatches, inputs {:?}",
+            capture.dispatches(),
+            step.key
+        );
+        if self.entries.len() >= MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        inference_tensor::vulkan::replay(&capture)?;
+        let out = logits.copy()?;
+        self.entries.push(Entry {
+            key: step.key,
+            inputs,
+            logits,
+            capture,
+        });
+        Ok(out)
+    }
+}

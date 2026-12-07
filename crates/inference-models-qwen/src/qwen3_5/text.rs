@@ -3975,8 +3975,7 @@ impl IsqModel for Qwen3_5TextModel {
     }
 }
 
-#[cfg(feature = "cuda")]
-const SUPPORTS_CUDA_DECODE_GRAPHS: bool = true;
+const SUPPORTS_DECODE_GRAPHS: bool = true;
 
 impl Qwen3_5TextModel {
     /// The joint head's option scores over the prompt's normed hidden states, with the output embeddings of the
@@ -4080,9 +4079,8 @@ impl NormalModel for Qwen3_5TextModel {
         self.bidirectional_prompt
     }
 
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
-        SUPPORTS_CUDA_DECODE_GRAPHS
+    fn supports_decode_graphs(&self) -> bool {
+        SUPPORTS_DECODE_GRAPHS
     }
 
     fn token_window(&self) -> Option<usize> {
@@ -4117,8 +4115,7 @@ mod tests {
         speculative::SpeculativeGraphState,
     };
 
-    #[cfg(feature = "cuda")]
-    use super::SUPPORTS_CUDA_DECODE_GRAPHS;
+    use super::SUPPORTS_DECODE_GRAPHS;
 
     #[test]
     fn gdn_replay_batches_group_by_prefix_and_preserve_row_order() {
@@ -4412,9 +4409,8 @@ mod tests {
         assert!(state.for_real_batch(2).is_err());
     }
 
-    #[cfg(feature = "cuda")]
     #[test]
-    fn text_architecture_supports_cuda_decode_graphs() {
-        const _: () = assert!(SUPPORTS_CUDA_DECODE_GRAPHS);
+    fn text_architecture_supports_decode_graphs() {
+        const _: () = assert!(SUPPORTS_DECODE_GRAPHS);
     }
 }

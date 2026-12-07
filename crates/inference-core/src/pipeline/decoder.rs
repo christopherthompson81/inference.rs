@@ -210,13 +210,13 @@ impl DecoderModel {
         }
     }
 
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self, args: Option<&dyn Any>) -> bool {
+    #[cfg(any(feature = "cuda", feature = "vulkan"))]
+    fn supports_decode_graphs(&self, args: Option<&dyn Any>) -> bool {
         match self {
-            Self::Text(model) => model.supports_cuda_decode_graphs(),
+            Self::Text(model) => model.supports_decode_graphs(),
             Self::Multimodal(model) => match args {
-                Some(args) => model.supports_cuda_decode_graphs_for_args(args),
-                None => model.supports_cuda_decode_graphs(),
+                Some(args) => model.supports_decode_graphs_for_args(args),
+                None => model.supports_decode_graphs(),
             },
         }
     }
@@ -316,6 +316,18 @@ fn text_requires_uniform_prompt_batch(
 }
 
 /// One forward step's inputs, from either input processor.
+#[cfg(feature = "vulkan")]
+struct VulkanReplayInput<'a> {
+    input_ids: &'a Tensor,
+    seqlen_offsets: &'a [usize],
+    context_lens: &'a [(usize, usize)],
+    position_ids: &'a [usize],
+    kv_cache: &'a [(Tensor, Tensor)],
+    metadata: &'a PagedAttentionInputMetadata,
+    flash_meta: &'a FlashParams,
+    recurrent_batch_kind: RecurrentBatchKind,
+}
+
 struct StepInputs {
     input_ids: Tensor,
     seqlen_offsets: Vec<usize>,
@@ -504,6 +516,12 @@ impl MetadataMixin for DecoderPipeline {
         }
     }
     fn cleanup_cuda_graphs(&self) {
+        #[cfg(feature = "vulkan")]
+        self.core
+            .vulkan_replay
+            .lock()
+            .expect("Vulkan replay mutex poisoned")
+            .clear();
         #[cfg(feature = "cuda")]
         super::cuda_graph::clear_decode_graphs(&self.core.cuda_decode_graph, self.model.cache());
     }
@@ -609,6 +627,85 @@ impl DecoderPipeline {
     }
 }
 
+#[cfg(feature = "vulkan")]
+impl DecoderPipeline {
+    // a plain one-token decode step replayed from its capture on Vulkan, captured on its shapes' first step
+    fn try_vulkan_decode_replay(
+        &self,
+        input: VulkanReplayInput<'_>,
+    ) -> inference_tensor::Result<Option<Tensor>> {
+        use super::vulkan_replay::{StepTensors, vulkan_replay_enabled};
+        let VulkanReplayInput {
+            input_ids,
+            seqlen_offsets,
+            context_lens,
+            position_ids,
+            kv_cache,
+            metadata,
+            flash_meta,
+            recurrent_batch_kind,
+        } = input;
+        let device = input_ids.device();
+        if !vulkan_replay_enabled()
+            || !device.is_vulkan()
+            || recurrent_batch_kind != RecurrentBatchKind::Decode
+            || self.model.has_speculative_proposer()
+            || self.token_window_preceding().is_some()
+            || self.model.cache().is_hybrid()
+            || metadata.is_first_prompt_chunk
+            || metadata.num_cached_tokens.is_some()
+            || metadata.decode_rows.is_none()
+        {
+            return Ok(None);
+        }
+        let (batch, q_len) = input_ids.dims2()?;
+        if q_len != 1 || position_ids.len() != batch {
+            return Ok(None);
+        }
+        let mut state = self
+            .core
+            .vulkan_replay
+            .lock()
+            .expect("Vulkan replay mutex poisoned");
+        if state.disabled() {
+            return Ok(None);
+        }
+        let mut meta = metadata
+            .materialize_decode_tensors()
+            .map_err(inference_tensor::Error::msg)?;
+        // positions on the device, so a replay reads them from a buffer rather than the capture's upload
+        meta.rope_positions = Some(std::collections::HashMap::from([(
+            device.location(),
+            crate::model::decode_positions_tensor(position_ids, q_len, device)?,
+        )]));
+        let Some(step) = StepTensors::of(input_ids, &mut meta) else {
+            return Ok(None);
+        };
+        if let Some(logits) = state.replay(&step)? {
+            return Ok(Some(logits));
+        }
+        let captured = state.capture(device, step, input_ids, &meta, |ids, meta| {
+            let mut ctx = ModelForwardContext::new(
+                seqlen_offsets,
+                context_lens,
+                position_ids,
+                Some((kv_cache, meta)),
+                flash_meta,
+            )
+            .with_recurrent_cache(self.model.cache(), recurrent_batch_kind);
+            self.model.forward(ids, None, None, &mut ctx)
+        });
+        match captured {
+            Ok(logits) => Ok(Some(logits)),
+            Err(err) => {
+                tracing::warn!("Vulkan decode replay off, decoding eagerly: {err}");
+                state.disable();
+                Ok(None)
+            }
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 impl DecoderPipeline {
     fn try_cuda_decode_graph_forward(
@@ -642,7 +739,7 @@ impl DecoderPipeline {
             );
             return Ok(None);
         }
-        if !self.model.supports_cuda_decode_graphs(model_specific_args)
+        if !self.model.supports_decode_graphs(model_specific_args)
             || !cuda_decode_graph_supported_for_model(self.core.metadata.model_metadata.as_deref())
         {
             record_cuda_graph_dispatch(
@@ -840,7 +937,7 @@ impl DecoderPipeline {
         let device = self.device();
         if !cuda_decode_graphs_enabled()
             || !device.is_cuda()
-            || !self.model.supports_cuda_decode_graphs(None)
+            || !self.model.supports_decode_graphs(None)
             || !cuda_decode_graph_supported_for_model(self.core.metadata.model_metadata.as_deref())
         {
             return Ok(());
@@ -1498,6 +1595,29 @@ impl Pipeline for DecoderPipeline {
                     ));
                 }
             }
+        }
+        #[cfg(feature = "vulkan")]
+        if lora_execution.is_none()
+            && !return_raw_logits
+            && pixel_values.is_none()
+            && self
+                .model
+                .supports_decode_graphs(model_specific_args.as_deref())
+            && let Some((kv_cache, metadata)) = &paged_attn_meta
+            && let Some(logits) = self.try_vulkan_decode_replay(VulkanReplayInput {
+                input_ids: &input_ids,
+                seqlen_offsets: &seqlen_offsets,
+                context_lens: &context_lens,
+                position_ids: &position_ids,
+                kv_cache: kv_cache.as_slice(),
+                metadata,
+                flash_meta: &flash_meta,
+                recurrent_batch_kind,
+            })?
+        {
+            return Ok(ForwardStepResult::eager(
+                ForwardInputsResult::CausalGeneration { logits },
+            ));
         }
         let paged_attn_meta = paged_attn_meta
             .map(|(kv_cache, metadata)| {

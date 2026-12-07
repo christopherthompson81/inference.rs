@@ -176,9 +176,8 @@ impl MultimodalModel for DeepseekOcrModel {
             self.encoder_cache_misses.clone(),
         ))
     }
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
-        NormalModel::supports_cuda_decode_graphs(&self.text)
+    fn supports_decode_graphs(&self) -> bool {
+        NormalModel::supports_decode_graphs(&self.text)
     }
     fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn Any> {
         Box::new(DeepseekOcrSpecificArgs::default())

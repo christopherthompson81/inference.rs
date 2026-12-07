@@ -4895,8 +4895,7 @@ impl NormalModel for GraniteMoeHybrid {
     }
     // a hybrid model's decode reads and writes its recurrent pool through device slot indices, so a step captures
     // unless its experts route on the host (Granite's own, or dense ungated stacks)
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
+    fn supports_decode_graphs(&self) -> bool {
         self.layer_types
             .iter()
             .any(GraniteLayerType::has_recurrent_state)
