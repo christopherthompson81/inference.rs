@@ -122,3 +122,20 @@ formula: about 8K), Q2K 83K.
 
 Left for later: the disk prefix store with a sliding group (import refused, write-through skipped), the long-context
 prefill OOM (pre-existing, Run 3), Inkling 2's own window ring onto this group, other SWA families.
+
+## Run 5 - 2026-12-06 21:30
+
+Question: fix the long-context OOM (Run 3), and is the needle miss past ~43K ours?
+
+- A temporary trace of the prefill plans on a 5K prompt: the sliding layers (head 256) take fattn over the paged cache;
+  the full layers (head 512) took GatherSdpa: the whole context's K/V gathered and the scores materialized. The plan
+  gate checked the dense head-dim list (to 256), while fattn's paged kernels take 512 when query heads share KV heads
+  (Gemma 4's full layers: 16 over 1). The gate now asks fattn's paged shapes.
+- The prompt preflight then refused 106K (9.86 GB of gather workspace): Gemma 4 reported no prefill features, so the
+  preflight priced every layer as a gather. It reports them now.
+- First-token KL over 24 prompts (1.4K-22K): gather vs fattn 0.081 (21/24 top-1); the gather path at 256- vs
+  512-token chunks 0.110 (22/24). This checkpoint swings with rounding; the kernel adds nothing beyond it.
+- 42,830 tokens: 20 s (was 43 s), correct. 106,583 tokens: 82 s at 512-token chunks (was OOM; 560 s at 128).
+- llama.cpp 56354d960, same GGUF: "The three smallest prime numbers are" -> "111..." as ours (the checkpoint's).
+  Needle: 43K and 76K correct, 106K misses with nearly the same text as ours. Ours at 76K with BF16 KV gives
+  llama.cpp's answer word for word; the 76K miss in Run 3 was q4 KV. Past ~100K the checkpoint itself fails.
