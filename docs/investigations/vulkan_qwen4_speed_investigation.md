@@ -326,3 +326,25 @@ round 3 #1153: 82.4 89.8   inject: 93.6 90.5
 ```
 87.2 -> 93.3 tok/s (+7%), ahead in every round: more than 80 dispatches at ~3 us explain, so the link it removes from
 the step's dependency chain cost more than its kernel.
+
+## Run 15 - 2026-12-07 18:30
+
+Change (dropped): the mix-up's scaled SiLU (a `hyper_q8` dispatch before it, 80 a token) folded into the short-row
+Q6_K matvec, each workgroup making silu(x * scale)'s int8 blocks in shared memory (`mul_mat_vecs_short_q6_k_silu`,
+hyper_q8's arithmetic, greedy 600 tokens identical, a step 1,501 -> 1,421 dispatches). With a block a thread (32
+serial `exp`s on 8 of 64 threads): 93.85 vs 93.8 tok/s. With 8 lanes a block (clustered max and sum): 93.7 vs 94.4,
+within the bench's noise. The 1,024 workgroups each redo the SiLU, which lengthens the matvec about as much as the
+removed link saved. Not kept.
+
+## Run 16 - 2026-12-07 18:50
+
+Question: the GPU shows idle headroom during decode; is the host's recording the bound again now that a step's GPU
+time has shrunk? `ab.sh 3` of the same build eager against `INFERENCE_VULKAN_REPLAY=1` (#1142, no recording a step):
+```
+round 1 replay: 89.7 87.6
+round 2 eager:  92.2 92.9   replay: 87.4 88.4
+round 3 eager:  91.7 93.3   replay: 91.7 90.2
+```
+Replay is slower (~89 vs ~92.5), so recording is not the bound. The idle time is the dependency chain: ~1,400
+barrier-separated dispatches, many too small to fill the GPU while they start and drain. What pays is removing links
+without lengthening the kernels left (Run 14's +7% for 80 links whose kernel cost little).
