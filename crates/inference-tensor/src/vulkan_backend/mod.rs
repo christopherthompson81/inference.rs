@@ -2372,6 +2372,8 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
     let (seqs, heads, head_size) = op.q.dims3()?;
     let shape = cache_shape(op.key_cache, op.value_cache, head_size)?;
     let (_, max_blocks) = op.block_tables.dims2()?;
+    // sized by the tables' (bucketed) width, not the live lengths, so a captured step replays across its bucket
+    let max_context = max_blocks * shape.block_size;
     let f32 = DType::F32;
     let device = op.q.device().as_vulkan_device()?.clone();
     let on_device = |t: &Tensor| -> Result<Tensor> {
@@ -2398,7 +2400,7 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
         seqs,
         heads,
         head_size,
-        op.max_context,
+        max_context,
     ))?);
     device
         .context
@@ -2409,7 +2411,7 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
                 seqs,
                 heads,
                 max_blocks,
-                max_context: op.max_context,
+                max_context,
                 scale: op.scale,
                 q: (&q.0, q.1),
                 key_cache: &kc.0,

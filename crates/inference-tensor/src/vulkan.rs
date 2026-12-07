@@ -923,7 +923,6 @@ pub struct PagedDecode<'a> {
     pub value_cache: &'a Tensor,
     pub block_tables: &'a Tensor,
     pub context_lens: &'a Tensor,
-    pub max_context: usize,
     pub scale: f32,
 }
 
