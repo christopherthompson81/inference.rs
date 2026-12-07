@@ -324,7 +324,13 @@ impl BlockWeight {
 
     /// `x W^T` and `x V^T` for two dense Q8_0 weights of the same width in one dispatch (two small projections of one
     /// input, together enough rows to fill the GPU), the activations kept f32; `None` where either has no exact path.
-    pub fn mat_vec_exact_pair(&self, other: &Self, x: &Tensor) -> Result<Option<(Tensor, Tensor)>> {
+    /// With `inject_scale`, the second comes out as `2 sigmoid(scale x V^T)` (a hyper-connection's inject weights).
+    pub fn mat_vec_exact_pair(
+        &self,
+        other: &Self,
+        inject_scale: Option<f32>,
+        x: &Tensor,
+    ) -> Result<Option<(Tensor, Tensor)>> {
         if self.kind != BlockKind::Q8_0
             || other.kind != BlockKind::Q8_0
             || self.dims.0 != 1
@@ -338,11 +344,12 @@ impl BlockWeight {
             (&self.buffer, self.dims.1),
             (&other.buffer, other.dims.1),
             self.dims.2,
+            inject_scale,
             x,
         );
         #[cfg(not(feature = "vulkan"))]
         {
-            let _ = x;
+            let _ = (x, inject_scale);
             Ok(None)
         }
     }

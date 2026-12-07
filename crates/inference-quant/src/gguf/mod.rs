@@ -460,10 +460,12 @@ fn try_fast_forward(w: &QMatMul, a: &Tensor) -> Result<Option<Tensor>> {
 }
 
 /// `(a @ w1^T, a @ w2^T)` with `a` left unquantized, in one Vulkan dispatch, for two Q8_0 GGUF weights on Vulkan over
-/// the same decode rows; `None` otherwise, where each goes through `unquantized_activation_forward`.
+/// the same decode rows (the second as `2 sigmoid(scale a @ w2^T)` with `inject_scale`); `None` otherwise, where each
+/// goes through `unquantized_activation_forward`.
 pub fn unquantized_activation_pair(
     w1: &dyn crate::QuantMethod,
     w2: &dyn crate::QuantMethod,
+    inject_scale: Option<f32>,
     a: &Tensor,
 ) -> Result<Option<(Tensor, Tensor)>> {
     if !a.device().is_vulkan() {
@@ -480,7 +482,7 @@ pub fn unquantized_activation_pair(
     let (Some(first), Some(second)) = (block(w1)?, block(w2)?) else {
         return Ok(None);
     };
-    Ok(match first.mat_vec_exact_pair(&second, a)? {
+    Ok(match first.mat_vec_exact_pair(&second, inject_scale, a)? {
         Some((y1, y2)) => Some((y1.to_dtype(a.dtype())?, y2.to_dtype(a.dtype())?)),
         None => None,
     })

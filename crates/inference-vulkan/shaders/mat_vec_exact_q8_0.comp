@@ -3,7 +3,8 @@
 // projection whose 8-bit activations cost accuracy (the hyper-connections' reads): a workgroup a weight row, blocks of
 // an f16 d then 32 int8 (17 u16s), each taken by 8 threads 4 values apiece so a subgroup reads whole blocks and the
 // activations contiguously; the sums in f32. A second weight of `rows2` rows over the same activations (W2 into Y2)
-// takes the workgroups past `rows`, so two small projections of one input fill the GPU in one dispatch.
+// takes the workgroups past `rows`, so two small projections of one input fill the GPU in one dispatch; with
+// `second_scale` nonzero it writes 2 sigmoid(y * second_scale) (a hyper-connection's inject weights) instead.
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -26,6 +27,7 @@ layout(push_constant) uniform PushConstants {
     uint y_off;
     uint rows2;
     uint w2_off;
+    float second_scale;
 } pc;
 
 const uint THREADS = 256;
@@ -97,6 +99,10 @@ void main() {
             total += partial[t][g];
         }
         if (second) {
+            // hyper_main.glsl's INJECT_WEIGHTS, written alike so the results match it
+            if (pc.second_scale != 0.0) {
+                total = 2.0 * (1.0 / (1.0 + exp(-(total * pc.second_scale))));
+            }
             y2[t * out_rows + row] = total;
         } else {
             y[pc.y_off + t * out_rows + row] = total;

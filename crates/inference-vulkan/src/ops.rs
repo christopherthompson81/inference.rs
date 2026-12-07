@@ -299,6 +299,8 @@ pub struct ExactSecond<'a> {
     pub rows: usize,
     pub weights: At<'a>,
     pub y: &'a Arc<Buffer>,
+    /// Written as `2 sigmoid(y * scale)` (a hyper-connection's inject weights) where given.
+    pub inject_scale: Option<f32>,
 }
 
 impl MatVecExact<'_> {
@@ -306,7 +308,7 @@ impl MatVecExact<'_> {
 }
 
 pub(crate) const EXACT_BINDINGS: usize = 5;
-pub(crate) const EXACT_PUSH_BYTES: u32 = 8 * 4;
+pub(crate) const EXACT_PUSH_BYTES: u32 = 9 * 4;
 
 pub(crate) const HYPER_BINDINGS: usize = 4;
 pub(crate) const HYPER_PUSH_BYTES: u32 = 10 * 4;
@@ -729,11 +731,11 @@ impl Recorder<'_> {
             )));
         }
         // an absent second weight binds the first's buffers and takes no rows
-        let (rows2, w2, y2) = match &op.second {
-            Some(second) => (second.rows, second.weights, second.y),
-            None => (0, op.weights, op.y),
+        let (rows2, w2, y2, scale) = match &op.second {
+            Some(second) => (second.rows, second.weights, second.y, second.inject_scale),
+            None => (0, op.weights, op.y, None),
         };
-        let bytes = words(&[
+        let mut bytes = words(&[
             op.rows,
             op.cols,
             op.x_rows,
@@ -743,6 +745,7 @@ impl Recorder<'_> {
             rows2,
             w2.1,
         ])?;
+        bytes.extend_from_slice(&scale.unwrap_or(0.0).to_bits().to_le_bytes());
         let all = op.rows + rows2;
         let groups_x = grid_x(all);
         self.profile_shape(
