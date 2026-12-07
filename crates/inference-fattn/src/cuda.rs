@@ -119,12 +119,17 @@ trait Held {}
 impl<T> Held for T {}
 type Guards<'a> = Vec<Box<dyn Held + 'a>>;
 
+// a quantized cache's elements: its bytes (u8 rows of a uniform width) or 16-bit units of NVFP4 rows
+fn is_quant(dtype: DType) -> bool {
+    matches!(dtype, DType::U8 | kv_quant::NVFP4_CACHE_DTYPE)
+}
+
 fn ggml_type(dtype: DType) -> Result<i32> {
     Ok(match dtype {
         DType::F32 => GGML_TYPE_F32,
         DType::F16 => GGML_TYPE_F16,
         DType::BF16 => GGML_TYPE_BF16,
-        DType::F8E4M3 | DType::U8 => GGML_TYPE_I8,
+        DType::F8E4M3 | DType::U8 | kv_quant::NVFP4_CACHE_DTYPE => GGML_TYPE_I8,
         dt => inference_tensor::bail!("fattn does not take {dt:?}"),
     })
 }
@@ -207,7 +212,7 @@ fn rows_aligned(t: &Tensor) -> bool {
     let l = t.layout();
     let es = t.dtype().size_in_bytes();
     // quantized rows are read a byte at a time, from row offsets counted in 4s
-    let align = if t.dtype() == DType::U8 {
+    let align = if is_quant(t.dtype()) {
         QUANT_ROW_ALIGN
     } else {
         KV_LOAD_ALIGN
@@ -227,7 +232,7 @@ fn operand_limit(q: &Tensor, k: &Tensor, v: &Tensor) -> Option<String> {
     }
     if !matches!(
         k.dtype(),
-        DType::F16 | DType::BF16 | DType::F8E4M3 | DType::U8
+        DType::F16 | DType::BF16 | DType::F8E4M3 | DType::U8 | kv_quant::NVFP4_CACHE_DTYPE
     ) || k.dtype() != v.dtype()
     {
         return Some(format!(
@@ -264,7 +269,7 @@ fn validate_operands(q: &Tensor, k: &Tensor, v: &Tensor, opts: &FattnOptions) ->
     if fp8 && q.dim(D::Minus1)? == MLA_HEAD_DIM {
         inference_tensor::bail!("fattn does not take fp8 K/V at head dim {MLA_HEAD_DIM}");
     }
-    let quant = k.dtype() == DType::U8;
+    let quant = is_quant(k.dtype());
     if quant != opts.kv_bits.is_some() {
         inference_tensor::bail!(
             "fattn takes kv_bits exactly for quantized (u8) K/V; these are {:?}",
@@ -387,6 +392,10 @@ fn device_ptr<'a>(
             let (p, g) = storage.as_cuda_slice::<u8>()?.device_ptr(stream);
             (p, Box::new(g))
         }
+        kv_quant::NVFP4_CACHE_DTYPE => {
+            let (p, g) = storage.as_cuda_slice::<i16>()?.device_ptr(stream);
+            (p, Box::new(g))
+        }
         dt => inference_tensor::bail!("fattn does not take {dt:?}"),
     };
     guards.push(guard);
@@ -430,14 +439,20 @@ fn cache_descriptor(
 ) -> Result<ffi::Tensor> {
     // a quantized cache's last dim is its row's bytes; ggml's ne0 is the values it holds
     let (_, h_kv, _, row) = layout.shape().dims4()?;
-    let d = if dtype == DType::U8 { head_dim } else { row };
+    let d = if is_quant(dtype) { head_dim } else { row };
     let st = layout.stride();
     let es = dtype.size_in_bytes() as i64;
     Ok(ffi::Tensor {
         data: ptr as *const _,
         ty: ggml_type(dtype)?,
         ne: [d as i64, n_kv as i64, h_kv as i64, b as i64],
-        nb: [es, st[2] as i64 * es, st[1] as i64 * es, 0],
+        // a quantized row is bytes, whatever unit its tensor counts them in
+        nb: [
+            if is_quant(dtype) { 1 } else { es },
+            st[2] as i64 * es,
+            st[1] as i64 * es,
+            0,
+        ],
     })
 }
 
@@ -601,7 +616,7 @@ impl Fattn<'_> {
             (Some(s), Some(ptr)) => sinks_descriptor(ptr, s.layout())?,
             _ => ABSENT,
         };
-        let dv = if v_dt == DType::U8 {
+        let dv = if is_quant(v_dt) {
             head_dim
         } else {
             v_l.shape().dim(D::Minus1)?
@@ -952,7 +967,9 @@ fn validate_paged(
     // a quantized cache's rows are its bytes: d values at the given bits, then one f16 scale per group of 32
     let rows_fit = match opts.kv_bits {
         Some(bits) => {
-            kv_quant::bits_of(kd, d) == Some(bits.k) && kv_quant::bits_of(vd, d) == Some(bits.v)
+            let dtype = kv.k_cache.dtype();
+            kv_quant::cache_bits(dtype, kd, d) == Some(bits.k)
+                && kv_quant::cache_bits(dtype, vd, d) == Some(bits.v)
         }
         None => kd == d,
     };

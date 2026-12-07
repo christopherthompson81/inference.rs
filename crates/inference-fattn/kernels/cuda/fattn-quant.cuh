@@ -29,7 +29,7 @@ static __device__ __forceinline__ int fq_live_splits(const int kv_len, const int
 
 // a staged quantized row in smem: its bytes rounded up to the 16-byte cp.async unit
 static __host__ __device__ __forceinline__ int fq_raw_stride(const int D, const int bits) {
-    return (D*bits/8 + D/16 + 15) & ~15;
+    return (fattn_quant_data_bytes(D, bits) + D/16 + 15) & ~15;
 }
 
 // smem ahead of the raw slots; two raw slots follow, each a tile's K rows then its V rows at their bits
@@ -166,10 +166,39 @@ static __device__ __forceinline__ void fq_unpack_f16(const uint8_t * raw, const 
     }
 }
 
+// K or V NVFP4 rows as f16 rows, zeroed from `valid` on as fq_unpack_f16's
+template<int D>
+static __device__ __forceinline__ void fq_unpack_nvfp4(const uint8_t * raw, const int data_bytes, uint8_t * f16,
+        const int valid) {
+    constexpr int groups = D/FQ_GROUP;
+    const int stride = fq_raw_stride(D, FATTN_KV_NVFP4);
+    const int tid = threadIdx.y*WARP_SIZE + threadIdx.x;
+    for (int item = tid; item < FQ_TILE*groups; item += blockDim.y*WARP_SIZE) {
+        const int i = item / groups;
+        const int g = item - i*groups;
+        const uint8_t * row = raw + i*stride;
+        __align__(16) half2 vals[FQ_GROUP/2];
+        if (i < valid) {
+            fattn_dequant_nvfp4((const uint32_t *) row + g*4, ((const uint16_t *) (row + data_bytes))[g], vals);
+        } else {
+#pragma unroll
+            for (int j = 0; j < FQ_GROUP/2; ++j) {
+                vals[j] = make_half2(0.0f, 0.0f);
+            }
+        }
+        uint8_t * dst = f16 + i*(2*D + 16) + g*2*FQ_GROUP;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            ggml_cuda_memcpy_1<16>(dst + 16*c, vals + 4*c);
+        }
+    }
+}
+
 template<int D>
 static __device__ __forceinline__ void fq_unpack_rows(const int bits, const uint8_t * raw, const int data_bytes,
         uint8_t * f16, const int valid) {
     switch (bits) {
+        case FATTN_KV_NVFP4: fq_unpack_nvfp4<D>(raw, data_bytes, f16, valid); break;
         case 2: fq_unpack_f16<D, 2>(raw, data_bytes, f16, valid); break;
         case 3: fq_unpack_f16<D, 3>(raw, data_bytes, f16, valid); break;
         case 4: fq_unpack_f16<D, 4>(raw, data_bytes, f16, valid); break;

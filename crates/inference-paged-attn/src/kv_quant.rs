@@ -67,6 +67,11 @@ const E2M1_MIDPOINTS: [(f32, bool); 7] = [
     (5.0, false),
 ];
 
+/// Whether `dtype` is a quantized cache's element type: u8 rows of a uniform width, or NVFP4 rows.
+pub fn is_quant_cache(dtype: inference_tensor::DType) -> bool {
+    matches!(dtype, inference_tensor::DType::U8 | NVFP4_CACHE_DTYPE)
+}
+
 /// Bytes one head's NVFP4 row of `head_dim` values takes: the codes, then a scale byte a group.
 pub fn nvfp4_row_bytes(head_dim: usize) -> usize {
     head_dim / 2 + head_dim / NVFP4_GROUP

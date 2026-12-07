@@ -57,7 +57,13 @@ fn check(c: Case) -> Result<()> {
     check_with(c, false, None)
 }
 
-// Caches of random rows quantized at (K, V) bits, and the same caches dequantized: what attention should see.
+// NVFP4 caches' (K, V) bits
+const NVFP4: (u32, u32) = (
+    inference_paged_attn::kv_quant::NVFP4_BITS,
+    inference_paged_attn::kv_quant::NVFP4_BITS,
+);
+
+// Caches of random rows quantized at (K, V) bits (or NVFP4), and the same caches dequantized: what attention should see.
 fn quantized_caches(
     (k_bits, v_bits): (u32, u32),
     (blocks, n_head_kv, bs, d): (usize, usize, usize, usize),
@@ -69,6 +75,13 @@ fn quantized_caches(
     let rows = || Tensor::randn(0f32, 1., (tokens, n_head_kv, d), dev)?.to_dtype(dtype);
     let (k, v) = (rows()?, rows()?);
     let cache = |bits| {
+        if bits == kv_quant::NVFP4_BITS {
+            return Tensor::zeros(
+                (blocks, n_head_kv, bs, kv_quant::nvfp4_row_bytes(d) / 2),
+                kv_quant::NVFP4_CACHE_DTYPE,
+                dev,
+            );
+        }
         Tensor::zeros(
             (blocks, n_head_kv, bs, kv_quant::row_bytes(d, bits)),
             DType::U8,
@@ -411,6 +424,9 @@ fn decode_over_a_quantized_cache_matches_attention_over_its_values() -> Result<(
         (256, (4, 2), DType::BF16, None, None, false),
         (512, (7, 5), DType::F16, None, None, false),
         (64, (8, 4), DType::F16, None, Some(30.), true),
+        (256, NVFP4, DType::BF16, None, None, false),
+        (128, NVFP4, DType::F16, Some(100), None, false),
+        (64, NVFP4, DType::F16, None, Some(30.), true),
     ] {
         check_with(
             Case {
@@ -484,6 +500,8 @@ fn verify_rows_over_a_quantized_cache_match_attention_over_its_values() -> Resul
         (256, (3, 3), None, (12, 2)),
         (256, (4, 2), Some(100), (12, 2)),
         (128, (3, 3), None, (12, 2)),
+        (256, NVFP4, None, (N_HEAD, N_HEAD_KV)),
+        (256, NVFP4, Some(100), (12, 2)),
     ] {
         check_with(
             Case {
@@ -960,6 +978,8 @@ fn prefix_prefill_over_a_quantized_cache_matches_attention_over_its_values() -> 
         // many KV tiles through the wide staged kernels, whose dequantized K and V share a buffer
         (128, (8, 8), DType::BF16, &[700, 500], &[200, 64], None),
         (128, (4, 4), DType::F16, &[700, 500], &[200, 64], None),
+        (256, NVFP4, DType::BF16, &[45, 20, 70], &[5, 17, 1], None),
+        (128, NVFP4, DType::F16, &[700, 500], &[200, 64], None),
     ] {
         check_prefill(PrefillCase {
             head_dim,
@@ -974,7 +994,7 @@ fn prefix_prefill_over_a_quantized_cache_matches_attention_over_its_values() -> 
         })?;
     }
     // a group of 16 query heads a kv head takes fattn's 128-column tiles over a quantized cache
-    for bits in [(8, 8), (4, 4)] {
+    for bits in [(8, 8), (4, 4), NVFP4] {
         check_prefill_heads(
             PrefillCase {
                 head_dim: 128,

@@ -274,7 +274,7 @@ fn with_quant_bits(
     value_cache: &Tensor,
     head_dim: usize,
 ) -> Option<FattnOptions> {
-    if key_cache.dtype() != DType::U8 {
+    if !inference_paged_attn::kv_quant::is_quant_cache(key_cache.dtype()) {
         return Some(opts);
     }
     let (k, v) = inference_paged_attn::quant_cache_bits(key_cache, value_cache, head_dim)?;
@@ -290,7 +290,11 @@ fn rotate_for_quant(
     opts: &FattnOptions,
     rotation: fn(usize) -> usize,
 ) -> Result<Tensor> {
-    if opts.kv_bits.is_some() {
+    // an NVFP4 cache holds K and V as they are, unrotated
+    if opts
+        .kv_bits
+        .is_some_and(|bits| bits.k != inference_paged_attn::kv_quant::NVFP4_BITS)
+    {
         inference_paged_attn::hadamard(x, rotation(x.dim(inference_tensor::D::Minus1)?))
     } else {
         Ok(x.clone())
@@ -322,7 +326,7 @@ fn write_kv_cache(
     let written = match AttentionBackendKind::from_cache(key_cache, value_cache) {
         AttentionBackendKind::FlashInfer => {
             #[cfg(all(feature = "cuda", target_family = "unix"))]
-            if key_cache.dtype() == DType::U8 {
+            if inference_paged_attn::kv_quant::is_quant_cache(key_cache.dtype()) {
                 inference_paged_attn::reshape_and_cache_quant(
                     key,
                     value,
@@ -379,7 +383,7 @@ fn gather_kv_cache_for_layout(
     match AttentionBackendKind::from_cache(key_cache, value_cache) {
         AttentionBackendKind::FlashInfer => {
             #[cfg(all(feature = "cuda", target_family = "unix"))]
-            if key_cache.dtype() == DType::U8 {
+            if inference_paged_attn::kv_quant::is_quant_cache(key_cache.dtype()) {
                 // the gather rotates rows back, so what it returns is plain K/V
                 inference_paged_attn::gather_kv_cache_quant(
                     key_cache,

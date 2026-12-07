@@ -461,6 +461,7 @@ impl CustomOp3 for QsaGather {
             DType::F16 => launch!(half::f16),
             DType::F32 => launch!(f32),
             DType::U8 => launch!(u8),
+            inference_paged_attn::kv_quant::NVFP4_CACHE_DTYPE => launch!(i16),
             DType::F8E4M3 => launch!(float8::F8E4M3),
             dtype => inference_tensor::bail!("QSA gather does not support {dtype:?} caches"),
         };
