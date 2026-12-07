@@ -3590,6 +3590,26 @@ mod tests {
         Ok(())
     }
 
+    // clamps with scalar bounds (an infinite one too) run as map ops on the device, matching the CPU
+    #[test]
+    fn vulkan_clamps_to_scalar_bounds() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        let x = Tensor::randn(0f32, 2., (5, 37), &Device::Cpu)?;
+        let on = x.to_device(&vk)?;
+        for (lo, hi) in [
+            (-0.5, 0.75),
+            (1e-6, f64::INFINITY),
+            (f64::NEG_INFINITY, 0.0),
+        ] {
+            assert_eq!(
+                on.clamp(lo, hi)?.to_vec2::<f32>()?,
+                x.clamp(lo, hi)?.to_vec2::<f32>()?,
+                "{lo} {hi}"
+            );
+        }
+        Ok(())
+    }
+
     // rows copied into the slots u32 indices name on the device, in place, f32 and bf16 alike, as slice_set does
     #[test]
     fn vulkan_copies_rows_to_indexed_slots() -> Result<()> {
