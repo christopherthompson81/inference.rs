@@ -459,6 +459,33 @@ fn try_fast_forward(w: &QMatMul, a: &Tensor) -> Result<Option<Tensor>> {
     Ok(Some(fast_mmq::plain(q.as_ref(), a)?))
 }
 
+/// `(a @ w1^T, a @ w2^T)` with `a` left unquantized, in one Vulkan dispatch, for two Q8_0 GGUF weights on Vulkan over
+/// the same decode rows; `None` otherwise, where each goes through `unquantized_activation_forward`.
+pub fn unquantized_activation_pair(
+    w1: &dyn crate::QuantMethod,
+    w2: &dyn crate::QuantMethod,
+    a: &Tensor,
+) -> Result<Option<(Tensor, Tensor)>> {
+    if !a.device().is_vulkan() {
+        return Ok(None);
+    }
+    let block = |w: &dyn crate::QuantMethod| -> Result<_> {
+        match w.get_qtensor() {
+            Some(q) if q.dtype() == inference_tensor::quantized::GgmlDType::Q8_0 => {
+                q.vulkan_block_weight()
+            }
+            _ => Ok(None),
+        }
+    };
+    let (Some(first), Some(second)) = (block(w1)?, block(w2)?) else {
+        return Ok(None);
+    };
+    Ok(match first.mat_vec_exact_pair(&second, a)? {
+        Some((y1, y2)) => Some((y1.to_dtype(a.dtype())?, y2.to_dtype(a.dtype())?)),
+        None => None,
+    })
+}
+
 /// `a @ w^T` with `a` (BF16 or F32) left unquantized and summed in F32, when `w` is a Q8_0 GGUF weight on CUDA: the
 /// matvec reads the Q8_0 blocks for up to `MMVQ_MAX_BATCH` rows, longer batches multiply its dequantized F32 copy.
 /// `None` for any other weight, which `forward` serves as before.

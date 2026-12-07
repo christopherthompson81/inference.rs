@@ -139,8 +139,9 @@ impl GatedResidual {
         })
     }
 
+    // `down`: the mix-down's projection of `normed` where it was already made
     #[allow(clippy::cast_precision_loss)]
-    fn mixed(&self, normed: &Tensor) -> Result<Tensor> {
+    fn mixed(&self, normed: &Tensor, down: Option<Tensor>) -> Result<Tensor> {
         let streams = self.streams as f64;
         #[cfg(feature = "cuda")]
         if inference_nn::cuda::hyper::supports(normed) {
@@ -156,7 +157,10 @@ impl GatedResidual {
             let silu = HyperOp::ScaledSilu {
                 scale: (1.0 / streams) as f32,
             };
-            let down = hc_project(&self.mix_down, normed)?;
+            let down = match down {
+                Some(down) => down,
+                None => hc_project(&self.mix_down, normed)?,
+            };
             let down = vulkan(silu, &down, &down, &down)?;
             let up = hc_project(&self.mix_up, &down)?.to_dtype(normed.dtype())?;
             let mix = HyperOp::Mix {
@@ -180,11 +184,19 @@ impl GatedResidual {
     #[allow(clippy::cast_precision_loss)]
     pub(super) fn read(&self, streams_in: &Tensor) -> Result<HyperRead> {
         let normed = self.hc_norm.forward(streams_in)?;
-        let inject = self
+        let inject_w = self
             .inject
             .as_ref()
-            .map(|inject| hc_project(inject, &normed))
-            .expect("a block's hyper-connection writes back")?;
+            .expect("a block's hyper-connection writes back");
+        // Vulkan reads the inject (a few rows) and the mix-down from `normed` in one dispatch
+        let (inject, down) = match inference_quant::unquantized_activation_pair(
+            inject_w.as_ref(),
+            self.mix_down.as_ref(),
+            &normed,
+        )? {
+            Some((inject, down)) => (inject, Some(down)),
+            None => (hc_project(inject_w, &normed)?, None),
+        };
         #[cfg(feature = "cuda")]
         let inject = if inference_nn::cuda::hyper::supports(&inject) {
             #[allow(clippy::cast_possible_truncation)]
@@ -209,7 +221,7 @@ impl GatedResidual {
             (inference_tensor::nn::ops::sigmoid(&(inject / self.streams as f64)?)? * 2.0)?
         };
         Ok(HyperRead {
-            input: self.mixed(&normed)?,
+            input: self.mixed(&normed, down)?,
             streams_in: streams_in.clone(),
             inject,
         })
@@ -217,7 +229,7 @@ impl GatedResidual {
 
     /// The final mixer's read: the trunk's output from its streams.
     pub(super) fn collapse(&self, streams_in: &Tensor) -> Result<Tensor> {
-        self.mixed(&self.hc_norm.forward(streams_in)?)
+        self.mixed(&self.hc_norm.forward(streams_in)?, None)
     }
 
     pub(super) fn residual_tensors(&self, uvb: &UnVarBuilder) {

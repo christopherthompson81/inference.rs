@@ -2,7 +2,8 @@
 // y[m] = W x[m] for up to MAX_M f32 activation rows against Q8_0 W (`rows x cols`), the activations unquantized, for a
 // projection whose 8-bit activations cost accuracy (the hyper-connections' reads): a workgroup a weight row, blocks of
 // an f16 d then 32 int8 (17 u16s), each taken by 8 threads 4 values apiece so a subgroup reads whole blocks and the
-// activations contiguously; the sums in f32.
+// activations contiguously; the sums in f32. A second weight of `rows2` rows over the same activations (W2 into Y2)
+// takes the workgroups past `rows`, so two small projections of one input fill the GPU in one dispatch.
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -12,6 +13,8 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer W { uint16_t w[]; };
 layout(std430, binding = 1) readonly buffer X { vec4 x[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer W2 { uint16_t w2[]; };
+layout(std430, binding = 4) writeonly buffer Y2 { float y2[]; };
 
 layout(push_constant) uniform PushConstants {
     uint rows;
@@ -21,6 +24,8 @@ layout(push_constant) uniform PushConstants {
     // in vec4s
     uint x_off;
     uint y_off;
+    uint rows2;
+    uint w2_off;
 } pc;
 
 const uint THREADS = 256;
@@ -42,8 +47,14 @@ float hi(uint pair) {
 
 void main() {
     uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
-    if (row >= pc.rows) {
+    if (row >= pc.rows + pc.rows2) {
         return;
+    }
+    // uniform across the workgroup
+    bool second = row >= pc.rows;
+    uint out_rows = second ? pc.rows2 : pc.rows;
+    if (second) {
+        row -= pc.rows;
     }
     uint t = gl_LocalInvocationID.x;
     uint blocks = pc.cols / QK;
@@ -53,10 +64,19 @@ void main() {
         acc[m] = 0.0;
     }
     for (uint b = t / LANES_PER_BLOCK; b < blocks; b += THREADS / LANES_PER_BLOCK) {
-        uint at = pc.w_off + (row * blocks + b) * BLOCK_U16;
-        float d = unpackHalf2x16(uint(w[at])).x;
-        uint p0 = uint(w[at + 1 + 2 * sub]);
-        uint p1 = uint(w[at + 2 + 2 * sub]);
+        float d;
+        uint p0, p1;
+        if (second) {
+            uint at = pc.w2_off + (row * blocks + b) * BLOCK_U16;
+            d = unpackHalf2x16(uint(w2[at])).x;
+            p0 = uint(w2[at + 1 + 2 * sub]);
+            p1 = uint(w2[at + 2 + 2 * sub]);
+        } else {
+            uint at = pc.w_off + (row * blocks + b) * BLOCK_U16;
+            d = unpackHalf2x16(uint(w[at])).x;
+            p0 = uint(w[at + 1 + 2 * sub]);
+            p1 = uint(w[at + 2 + 2 * sub]);
+        }
         vec4 q = vec4(lo(p0), hi(p0), lo(p1), hi(p1)) * d;
         // this lane's 4 values: vec4 index of value b * 32 + sub * 4
         uint xv = b * (QK / 4) + sub;
@@ -76,6 +96,10 @@ void main() {
         for (uint g = 0; g < gl_NumSubgroups; g++) {
             total += partial[t][g];
         }
-        y[pc.y_off + t * pc.rows + row] = total;
+        if (second) {
+            y2[t * out_rows + row] = total;
+        } else {
+            y[pc.y_off + t * out_rows + row] = total;
+        }
     }
 }
