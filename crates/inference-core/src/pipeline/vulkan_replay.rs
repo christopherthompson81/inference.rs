@@ -34,17 +34,25 @@ pub(crate) struct VulkanDecodeReplay {
 pub(crate) struct StepTensors {
     key: Key,
     tensors: Vec<Tensor>,
+    // how many of `tensors` (the last) are from outside the metadata
+    extra: usize,
 }
 
 impl StepTensors {
-    /// `None` when the metadata spans more than one device or is a tree verify's.
-    pub(crate) fn of(input_ids: &Tensor, meta: &mut PagedAttentionInputMetadata) -> Option<Self> {
+    /// `None` when the metadata spans more than one device or is a tree verify's. `extra` are inputs outside the
+    /// metadata (a recurrent cache's state slots), last.
+    pub(crate) fn of(
+        input_ids: &Tensor,
+        meta: &mut PagedAttentionInputMetadata,
+        extra: &[(&'static str, Tensor)],
+    ) -> Option<Self> {
         if meta.speculative_tree.is_some() {
             return None;
         }
         let mut step = Self {
             key: vec![("input_ids", input_ids.dims().to_vec(), input_ids.dtype())],
             tensors: vec![input_ids.clone()],
+            extra: extra.len(),
         };
         let mut single = true;
         visit(
@@ -55,6 +63,10 @@ impl StepTensors {
             },
             &mut single,
         );
+        for (name, t) in extra {
+            step.key.push((name, t.dims().to_vec(), t.dtype()));
+            step.tensors.push(t.clone());
+        }
         single.then_some(step)
     }
 }
@@ -137,17 +149,19 @@ impl VulkanDecodeReplay {
         Ok(Some(logits))
     }
 
-    /// Runs `forward` on copies of `step`'s inputs under a capture of `device`'s stream, keeps the capture and replays
-    /// it once (the capture itself ran nothing). The metadata `forward` gets holds the copies.
+    /// Runs `forward` on copies of `step`'s inputs (the token ids and `meta`, which `step` was taken from) under a
+    /// capture of `device`'s stream, keeps the capture and replays it once (the capture itself ran nothing). The
+    /// metadata `forward` gets holds the copies; `install` puts the copies of the extra inputs where the model reads
+    /// them, before the capture begins.
     pub(crate) fn capture(
         &mut self,
         device: &inference_tensor::Device,
         step: StepTensors,
-        input_ids: &Tensor,
         meta: &PagedAttentionInputMetadata,
+        install: impl FnOnce(&[Tensor]) -> Result<()>,
         forward: impl FnOnce(&Tensor, &PagedAttentionInputMetadata) -> Result<Tensor>,
     ) -> Result<Tensor> {
-        let input_ids = input_ids.contiguous()?.copy()?;
+        let input_ids = step.tensors[0].contiguous()?.copy()?;
         let mut meta = meta.clone();
         let mut inputs = vec![input_ids.clone()];
         let mut failed = None;
@@ -165,6 +179,12 @@ impl VulkanDecodeReplay {
         if let Some(err) = failed {
             return Err(err);
         }
+        let extra = step.tensors[step.tensors.len() - step.extra..]
+            .iter()
+            .map(|t| t.contiguous()?.copy())
+            .collect::<Result<Vec<_>>>()?;
+        inputs.extend(extra.iter().cloned());
+        install(&extra)?;
         inference_tensor::vulkan::begin_capture(device)?;
         let logits = forward(&input_ids, &meta);
         let capture = inference_tensor::vulkan::end_capture(device);

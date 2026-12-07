@@ -296,6 +296,25 @@ impl DecoderPipeline {
         }
     }
 
+    #[cfg(feature = "vulkan")]
+    fn stage_decode_window(
+        &self,
+        window: &crate::model::TokenWindow,
+    ) -> inference_tensor::Result<bool> {
+        match &self.model {
+            DecoderModel::Text(model) => model.stage_decode_window(window),
+            DecoderModel::Multimodal(model) => model.stage_decode_window(window),
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn unstage_decode_window(&self) {
+        match &self.model {
+            DecoderModel::Text(model) => model.unstage_decode_window(),
+            DecoderModel::Multimodal(model) => model.unstage_decode_window(),
+        }
+    }
+
     pub(crate) fn new(model: DecoderModel, core: DecoderCore, media: Option<MediaState>) -> Self {
         Self {
             model,
@@ -316,6 +335,17 @@ fn text_requires_uniform_prompt_batch(
 }
 
 /// One forward step's inputs, from either input processor.
+// disarms the staged window inputs when a replayed or captured step ends
+#[cfg(feature = "vulkan")]
+struct Unstage<'a>(&'a DecoderPipeline);
+
+#[cfg(feature = "vulkan")]
+impl Drop for Unstage<'_> {
+    fn drop(&mut self) {
+        self.0.unstage_decode_window();
+    }
+}
+
 #[cfg(feature = "vulkan")]
 struct VulkanReplayInput<'a> {
     input_ids: &'a Tensor,
@@ -326,6 +356,7 @@ struct VulkanReplayInput<'a> {
     metadata: &'a PagedAttentionInputMetadata,
     flash_meta: &'a FlashParams,
     recurrent_batch_kind: RecurrentBatchKind,
+    token_window: Option<&'a crate::model::TokenWindow>,
 }
 
 struct StepInputs {
@@ -644,14 +675,14 @@ impl DecoderPipeline {
             metadata,
             flash_meta,
             recurrent_batch_kind,
+            token_window,
         } = input;
         let device = input_ids.device();
         if !vulkan_replay_enabled()
             || !device.is_vulkan()
             || recurrent_batch_kind != RecurrentBatchKind::Decode
             || self.model.has_speculative_proposer()
-            || self.token_window_preceding().is_some()
-            || self.model.cache().is_hybrid()
+            || (self.token_window_preceding().is_some() && token_window.is_none())
             || metadata.is_first_prompt_chunk
             || metadata.num_cached_tokens.is_some()
             || metadata.decode_rows.is_none()
@@ -678,13 +709,48 @@ impl DecoderPipeline {
             device.location(),
             crate::model::decode_positions_tensor(position_ids, q_len, device)?,
         )]));
-        let Some(step) = StepTensors::of(input_ids, &mut meta) else {
+        // a recurrent cache's state slots, which the capture's copy replaces in the cache while it records
+        let hybrid = self.model.cache().is_hybrid();
+        let mut extra = Vec::new();
+        if hybrid {
+            let cache = self.model.cache().hybrid();
+            let ([only], Some(slots)) = (
+                &cache.recurrent_devices()[..],
+                cache.state_indices_for_device(device),
+            ) else {
+                return Ok(None);
+            };
+            if !only.same_device(device) {
+                return Ok(None);
+            }
+            extra.push(("state_indices", slots));
+        }
+        let Some(step) = StepTensors::of(input_ids, &mut meta, &extra) else {
             return Ok(None);
+        };
+        // what the model reads from the token window, written where the capture reads it
+        let _staged = match token_window.filter(|_| self.token_window_preceding().is_some()) {
+            Some(window) if !self.stage_decode_window(window)? => return Ok(None),
+            Some(_) => Some(Unstage(self)),
+            None => None,
         };
         if let Some(logits) = state.replay(&step)? {
             return Ok(Some(logits));
         }
-        let captured = state.capture(device, step, input_ids, &meta, |ids, meta| {
+        // the capture's copy of the state slots goes in the cache, where the recorded forward reads them
+        let install = |slots: &[Tensor]| -> inference_tensor::Result<()> {
+            if let [slots] = slots {
+                let mut cache = self.model.cache().hybrid();
+                match cache.state_indices_host().map(<[u32]>::to_vec) {
+                    Some(host) => {
+                        cache.set_state_indices_tensors(host, vec![(device.clone(), slots.clone())])
+                    }
+                    None => cache.set_state_indices(Some(slots.clone()))?,
+                }
+            }
+            Ok(())
+        };
+        let captured = state.capture(device, step, &meta, install, |ids, meta| {
             let mut ctx = ModelForwardContext::new(
                 seqlen_offsets,
                 context_lens,
@@ -692,7 +758,8 @@ impl DecoderPipeline {
                 Some((kv_cache, meta)),
                 flash_meta,
             )
-            .with_recurrent_cache(self.model.cache(), recurrent_batch_kind);
+            .with_recurrent_cache(self.model.cache(), recurrent_batch_kind)
+            .with_token_window(token_window);
             self.model.forward(ids, None, None, &mut ctx)
         });
         match captured {
@@ -1613,6 +1680,7 @@ impl Pipeline for DecoderPipeline {
                 metadata,
                 flash_meta: &flash_meta,
                 recurrent_batch_kind,
+                token_window: token_window.as_ref(),
             })?
         {
             return Ok(ForwardStepResult::eager(

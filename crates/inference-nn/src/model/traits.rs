@@ -122,6 +122,15 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn token_window(&self) -> Option<usize> {
         None
     }
+    /// Readies what a one-token decode step reads from `window` on the device, so a captured step replays it (until
+    /// [`NormalModel::unstage_decode_window`]); false for a model that cannot.
+    fn stage_decode_window(
+        &self,
+        _window: &crate::model::TokenWindow,
+    ) -> inference_tensor::Result<bool> {
+        Ok(false)
+    }
+    fn unstage_decode_window(&self) {}
     /// True only when the full forward handles packed prompts and never treats physical rows as logical requests.
     fn supports_packed_prefill(&self) -> bool {
         false
@@ -279,6 +288,14 @@ pub trait MultimodalModel:
     fn token_window(&self) -> Option<usize> {
         None
     }
+    /// As `NormalModel::stage_decode_window`.
+    fn stage_decode_window(
+        &self,
+        _window: &crate::model::TokenWindow,
+    ) -> inference_tensor::Result<bool> {
+        Ok(false)
+    }
+    fn unstage_decode_window(&self) {}
     fn device(&self) -> &Device;
     fn cache(&self) -> &EitherCache;
     fn max_seq_len(&self) -> usize;
