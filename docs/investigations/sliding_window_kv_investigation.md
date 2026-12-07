@@ -82,3 +82,18 @@ hold that context at all; the OOM is an activation that grows with the context, 
 
 Next: find the allocation behind the ~110K OOM (chunk-size test running), then phase 3 (prefix caching) and the
 planner's context (phase 4), which should also bound the default fit by what activations allow.
+
+## Run 3 - 2026-12-06 19:10
+
+Question: is the ~110K OOM the pool's, and does the needle miss at 106K come from the pool?
+
+- 106,583 tokens, pool on, `--max-prefill-chunk-tokens 128`, BF16 KV: no OOM, 560 s, needle missed.
+- Same with q4 KV: pool on 576 MB + 439 MB pool, needle missed; pool off (12.3 GB of q4 KV at 131K) OOMs after 96 s
+  even at 128-token forwards, so no reference at that length.
+- 76,499 tokens, q4 KV, 128-token forwards, cache 90K: pool off and pool on give the same text, both missing the
+  needle. The miss is this checkpoint at long context (or q4 KV), not the pool.
+- 76,499 tokens, pool off, 512-token forwards: OOM. The OOM predates the pool: an attention step allocation growing
+  with chunk x context (the full layers are head dim 512; the slow long-context prefill, ~410 tok/s at 512 and ~100
+  at 128, fits a materialized-scores path). The pool only makes those contexts allocatable.
+
+Next: the prefill attention path for head 512 at long context (its own issue), then phases 3 and 4.
