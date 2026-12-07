@@ -24,6 +24,9 @@ const MATVECS_PUSH_BYTES: u32 = 7 * 4;
 // the matvec's, plus the up weight and its offset and the GLU's op
 const GLU_MATVECS_BINDINGS: usize = 5;
 const GLU_MATVECS_PUSH_BYTES: u32 = 9 * 4;
+// with the output's int8 blocks, and the stream's block counters
+const GLU_Q8_BINDINGS: usize = 8;
+const GLU_Q8_PUSH_BYTES: u32 = 10 * 4;
 const EMBED_BINDINGS: usize = 3;
 const EMBED_PUSH_BYTES: u32 = 5 * 4;
 const EMBED_THREADS: usize = 64;
@@ -121,6 +124,7 @@ kernels! {
     mat_vecs_q3_k: MUL_MAT_VECS_Q3_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_mxfp4: MUL_MAT_VECS_MXFP4, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     glu_mat_vecs_q8_0: MUL_MAT_VECS_GLU_Q8_0, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_q8_0_q8: MUL_MAT_VECS_GLU_Q8_0_Q8, GLU_Q8_BINDINGS, GLU_Q8_PUSH_BYTES;
     glu_mat_vecs_q5_0: MUL_MAT_VECS_GLU_Q5_0, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
     glu_mat_vecs_q4_0: MUL_MAT_VECS_GLU_Q4_0, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
     glu_mat_vecs_q4_1: MUL_MAT_VECS_GLU_Q4_1, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
@@ -1483,7 +1487,7 @@ impl Recorder<'_> {
             self.quantized((op.x, op.x_offset), op.x_rows, op.cols, op.scratch)?;
         let groups = op.rows.div_ceil(MATVEC_ROWS);
         let groups_x = crate::ops::grid_x(groups);
-        let bytes = push_words(&[
+        let mut bytes = push_words(&[
             op.rows,
             op.cols,
             op.gate.offset() as usize / 2,
@@ -1498,18 +1502,52 @@ impl Recorder<'_> {
             || format!("glu m={} n={} k={}", op.rows, op.x_rows, op.cols),
             2 * op.rows * op.cols * op.x_rows,
         );
-        self.context.kernels.glu_mat_vecs(op.ty).dispatch(
-            self,
-            &[
-                op.gate.vk_buffer(),
-                blocks.buffer,
-                op.y.buffer,
-                blocks.buffer,
-                op.up.vk_buffer(),
-            ],
-            &bytes,
-            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
-        );
+        // a Q8_0 GLU of whole 32-row blocks writes its output's int8 blocks too, cached for the matvec that reads it
+        let values = op.x_rows * op.rows;
+        if op.ty == BlockType::Q8_0
+            && op.rows.is_multiple_of(BLOCK_VALUES)
+            && values <= FUSED_Q8_MAX
+            && !Arc::ptr_eq(op.x, op.y)
+            && let Ok(counters) = self.block_counters()
+        {
+            let out = Arc::new(Buffer::new(
+                op.y.context(),
+                MatVec::scratch_bytes(op.x_rows, op.rows),
+            )?);
+            let out_s_off = values / BLOCK_VALUES * Q8_WORD_BYTES / Q8_SCALE_BYTES;
+            bytes.extend(push_words(&[out_s_off])?);
+            self.context.kernels.glu_mat_vecs_q8_0_q8.dispatch(
+                self,
+                &[
+                    op.gate.vk_buffer(),
+                    blocks.buffer,
+                    op.y.buffer,
+                    blocks.buffer,
+                    op.up.vk_buffer(),
+                    out.buffer,
+                    out.buffer,
+                    counters,
+                ],
+                &bytes,
+                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+            );
+            self.context
+                .remember_quantized(op.y, 0, values, &out, out_s_off);
+            self.retain(out);
+        } else {
+            self.context.kernels.glu_mat_vecs(op.ty).dispatch(
+                self,
+                &[
+                    op.gate.vk_buffer(),
+                    blocks.buffer,
+                    op.y.buffer,
+                    blocks.buffer,
+                    op.up.vk_buffer(),
+                ],
+                &bytes,
+                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+            );
+        }
         self.retain(blocks);
         self.retain(op.gate.clone() as crate::Retained);
         self.retain(op.up.clone() as crate::Retained);
@@ -1810,6 +1848,96 @@ mod tests {
         let apart = Arc::new(Buffer::with_f32(&context, &normed.read_f32()?)?);
         context.submit(|r| r.mat_vec(&op(&apart, &apart_y)))?;
         assert_eq!(cached_y.read_f32()?, apart_y.read_f32()?);
+        Ok(())
+    }
+
+    // a Q8_0 GLU's int8 blocks, written by the last of each block's workgroups, serve the down projection as quantizing
+    // its output would; over repeated dispatches, so the counters come back to zero each time
+    #[test]
+    fn a_glus_blocks_match_quantizing_its_output() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const ROWS: usize = 96;
+        const COLS: usize = 1856;
+        const DOWN_ROWS: usize = 64;
+        let ty = BlockType::Q8_0;
+        let bound = |rows: usize, cols: usize| -> Result<Arc<dyn Bound>> {
+            let len = len(ty, rows, cols);
+            let mut pages = Pages::new(len);
+            weights(ty, pages.bytes(), rows, cols);
+            Ok(Arc::new(Buffer::with_bytes(
+                &context,
+                &pages.bytes()[..len],
+            )?))
+        };
+        let (gate, up, down) = (
+            bound(ROWS, COLS)?,
+            bound(ROWS, COLS)?,
+            bound(DOWN_ROWS, ROWS)?,
+        );
+        for x_rows in [1, 3, 1] {
+            let x: Vec<f32> = (0..x_rows * COLS)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / (17.0 + x_rows as f32))
+                .collect();
+            let xs = Arc::new(Buffer::with_f32(&context, &x)?);
+            let mid = Arc::new(Buffer::new(&context, x_rows * ROWS * 4)?);
+            let scratch = Arc::new(Buffer::new(&context, MatVec::scratch_bytes(x_rows, COLS))?);
+            let down_scratch =
+                Arc::new(Buffer::new(&context, MatVec::scratch_bytes(x_rows, ROWS))?);
+            let (cached_y, apart_y) = (
+                Arc::new(Buffer::new(&context, x_rows * DOWN_ROWS * 4)?),
+                Arc::new(Buffer::new(&context, x_rows * DOWN_ROWS * 4)?),
+            );
+            context.submit(|r| {
+                r.glu_mat_vec(&GluMatVec {
+                    ty,
+                    gate: &gate,
+                    up: &up,
+                    act: crate::map::MapOp::SiluMul,
+                    rows: ROWS,
+                    cols: COLS,
+                    x: &xs,
+                    x_offset: 0,
+                    y: &mid,
+                    x_rows,
+                    scratch: &scratch,
+                })?;
+                r.mat_vec(&MatVec {
+                    ty,
+                    weights: &down,
+                    rows: DOWN_ROWS,
+                    cols: ROWS,
+                    x: &mid,
+                    x_offset: 0,
+                    y: &cached_y,
+                    y_offset: 0,
+                    x_rows,
+                    scratch: &down_scratch,
+                })
+            })?;
+            // the GLU's own blocks, not ones the down projection quantized into its scratch
+            let (blocks, _) = context
+                .find_quantized(&mid, 0, x_rows * ROWS)
+                .expect("the GLU's blocks are cached");
+            assert!(!Arc::ptr_eq(&blocks, &down_scratch), "{x_rows} rows");
+            let apart = Arc::new(Buffer::with_f32(&context, &mid.read_f32()?)?);
+            context.submit(|r| {
+                r.mat_vec(&MatVec {
+                    ty,
+                    weights: &down,
+                    rows: DOWN_ROWS,
+                    cols: ROWS,
+                    x: &apart,
+                    x_offset: 0,
+                    y: &apart_y,
+                    y_offset: 0,
+                    x_rows,
+                    scratch: &down_scratch,
+                })
+            })?;
+            assert_eq!(cached_y.read_f32()?, apart_y.read_f32()?, "{x_rows} rows");
+        }
         Ok(())
     }
 

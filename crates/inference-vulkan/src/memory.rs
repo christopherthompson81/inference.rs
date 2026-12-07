@@ -204,6 +204,59 @@ impl Allocation {
     }
 }
 
+// a buffer of `capacity` bytes bound to memory of its own, device-local or host-visible, for the caller to free
+pub(crate) fn create_bound(
+    context: &Context,
+    capacity: u64,
+    device_local: bool,
+) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+    let device = &context.device;
+    let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+        | vk::BufferUsageFlags::TRANSFER_SRC
+        | vk::BufferUsageFlags::TRANSFER_DST;
+    let info = vk::BufferCreateInfo::default()
+        .size(capacity)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    // SAFETY: the create info outlives the call
+    let buffer = unsafe { device.create_buffer(&info, None)? };
+    // SAFETY: the buffer was created on this device
+    let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+    let bits = requirements.memory_type_bits;
+    let visible = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let memory_type = if device_local {
+        context.memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+    } else {
+        context
+            .memory_type(bits, visible | vk::MemoryPropertyFlags::HOST_CACHED)
+            .or_else(|| context.memory_type(bits, visible))
+    };
+    let Some(memory_type) = memory_type else {
+        // SAFETY: the buffer is unused
+        unsafe { device.destroy_buffer(buffer, None) };
+        return Err(Error::NoMemoryType);
+    };
+    let alloc = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(memory_type);
+    // SAFETY: the allocation is bound once
+    unsafe {
+        let memory = match device.allocate_memory(&alloc, None) {
+            Ok(memory) => memory,
+            Err(err) => {
+                device.destroy_buffer(buffer, None);
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = device.bind_buffer_memory(buffer, memory, 0) {
+            device.destroy_buffer(buffer, None);
+            device.free_memory(memory, None);
+            return Err(err.into());
+        }
+        Ok((buffer, memory))
+    }
+}
+
 // the capacity a buffer of `len` bytes is allocated with
 fn capacity(len: u64) -> u64 {
     if len > MAX_POOLED_BYTES {
@@ -436,45 +489,9 @@ impl Buffer {
         pooled: bool,
     ) -> Result<Self> {
         let device = &context.device;
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
-            | vk::BufferUsageFlags::TRANSFER_SRC
-            | vk::BufferUsageFlags::TRANSFER_DST;
-        let info = vk::BufferCreateInfo::default()
-            .size(capacity)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        // SAFETY: the create info outlives the call
-        let buffer = unsafe { device.create_buffer(&info, None)? };
-        // SAFETY: the buffer was created on this device
-        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-        let bits = requirements.memory_type_bits;
-        let visible =
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let memory_type = if device_local {
-            context.memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        } else {
-            context
-                .memory_type(bits, visible | vk::MemoryPropertyFlags::HOST_CACHED)
-                .or_else(|| context.memory_type(bits, visible))
-        };
-        let Some(memory_type) = memory_type else {
-            // SAFETY: the buffer is unused
-            unsafe { device.destroy_buffer(buffer, None) };
-            return Err(Error::NoMemoryType);
-        };
-        let alloc = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
-            .memory_type_index(memory_type);
-        // SAFETY: the allocation is bound once, and a host-visible one is mapped whole for the buffer's life
+        let (buffer, memory) = create_bound(context, capacity, device_local)?;
+        // SAFETY: a host-visible allocation is mapped whole for the buffer's life
         unsafe {
-            let memory = match device.allocate_memory(&alloc, None) {
-                Ok(memory) => memory,
-                Err(err) => {
-                    device.destroy_buffer(buffer, None);
-                    return Err(err.into());
-                }
-            };
-            device.bind_buffer_memory(buffer, memory, 0)?;
             let ptr = if device_local {
                 std::ptr::null_mut()
             } else {

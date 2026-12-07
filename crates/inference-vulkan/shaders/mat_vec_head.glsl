@@ -6,7 +6,9 @@
 // SUPER_VALUES (values a stored block holds, 32 or 256) and SUPER_U16 (its size), and `unpack_sub`, which turns 32
 // values of a stored block into int8 halves q (values 0..15 and 16..31) and coefficients (s_lo, s_hi, o_lo, o_hi)
 // with w = s q + o over each half. With GLU defined, a second weight of the same shape and type (`w2`, the GLU's up
-// projection) is read beside `w` (its gate) and y[m] = act(W x[m]) * (W2 x[m]).
+// projection) is read beside `w` (its gate) and y[m] = act(W x[m]) * (W2 x[m]). With Q8_OUT, y is also written as
+// quantize_q8_1's int8 blocks (rows a multiple of 32): the last of a block's workgroups to finish, by a self-resetting
+// counter, quantizes it.
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
@@ -21,13 +23,23 @@ layout(local_size_x = MATVEC_THREADS) in;
 
 layout(std430, binding = 0) readonly buffer W { uint16_t w[]; };
 layout(std430, binding = 1) readonly buffer Q { uvec4 xq[]; };
+#ifdef Q8_OUT
+layout(std430, binding = 2) coherent buffer Y { float y[]; };
+#else
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+#endif
 layout(std430, binding = 3) readonly buffer S { vec2 xs[]; };
 #ifdef GLU
 layout(std430, binding = 4) readonly buffer W2 { uint16_t w2[]; };
 // which weight the type's reads take: set to a constant before each unpack, so it folds once inlined
 uint wsel = 0;
 #define W16(at) (wsel == 0u ? w[at] : w2[at])
+#endif
+#ifdef Q8_OUT
+layout(std430, binding = 5) writeonly buffer OQ { uvec4 oq[]; };
+layout(std430, binding = 6) writeonly buffer OS { vec2 os[]; };
+// a 32-row block's workgroups done so far, back to 0 once all are
+layout(std430, binding = 7) coherent buffer Done { uint done[]; };
 #endif
 
 layout(push_constant) uniform PushConstants {
@@ -46,6 +58,10 @@ layout(push_constant) uniform PushConstants {
     // `w2` as `w_base`, and the GLU's MapOp number
     uint w2_base;
     uint act;
+#endif
+#ifdef Q8_OUT
+    // where y's blocks' (d, d * sum q) start in their buffer, in vec2s
+    uint out_s_off;
 #endif
 } pc;
 

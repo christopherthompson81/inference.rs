@@ -48,6 +48,8 @@ struct Lane {
     flushed_at: AtomicU64,
     // command buffers and fences dropped captures gave back, which the stream takes back while it holds its lock
     released: Mutex<Vec<(vk::CommandBuffer, vk::Fence)>>,
+    // fused matvecs' per-block counters (back to zero after each dispatch), made and zeroed on first use
+    block_counters: Mutex<Option<(vk::Buffer, vk::DeviceMemory)>>,
     // a capture records: host data uploaded now would replay stale
     capturing: AtomicBool,
 }
@@ -110,6 +112,9 @@ pub(crate) struct Quantized {
     pub(crate) s_off: usize,
 }
 
+/// The 32-value blocks a fused matvec's counters cover: a decode activation's at most.
+pub(crate) const BLOCK_COUNTERS: usize =
+    crate::kernels::FUSED_Q8_MAX / crate::kernels::BLOCK_VALUES;
 // decode activations the cache keeps (a layer's input serves at most a few matvecs)
 const QUANTIZED_KEPT: usize = 4;
 
@@ -294,6 +299,7 @@ impl Context {
                 allocated: AtomicU64::new(0),
                 flushed_at: AtomicU64::new(0),
                 released: Mutex::new(Vec::new()),
+                block_counters: Mutex::new(None),
                 capturing: AtomicBool::new(false),
             });
         }
@@ -916,6 +922,24 @@ impl Recorder<'_> {
         });
     }
 
+    /// This stream's per-block counters for fused matvecs ([`BLOCK_COUNTERS`] u32s), zeroed when first made.
+    pub(crate) fn block_counters(&self) -> Result<vk::Buffer> {
+        let lane = &self.context.lanes[self.stream];
+        let mut counters = lane
+            .block_counters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((buffer, _)) = *counters {
+            return Ok(buffer);
+        }
+        let bytes = (BLOCK_COUNTERS * 4) as u64;
+        let made = crate::memory::create_bound(self.context, bytes, true)?;
+        *counters = Some(made);
+        drop(counters);
+        self.fill(made.0, bytes, 0);
+        Ok(made.0)
+    }
+
     // a transfer command ordered with the compute work on either side
     fn transfer(&self, command: impl FnOnce(&ash::Device, vk::CommandBuffer)) {
         // after everything before it, whatever the commands before owe
@@ -1057,6 +1081,14 @@ impl Context {
             }
             for stream in streams.iter_mut() {
                 stream.destroy(&self.device);
+            }
+            for lane in &self.lanes {
+                let counters = lane.block_counters.lock();
+                let counters = counters.unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some((buffer, memory)) = *counters {
+                    self.device.destroy_buffer(buffer, None);
+                    self.device.free_memory(memory, None);
+                }
             }
             pool.destroy(&self.device);
             self.device.destroy_device(None);

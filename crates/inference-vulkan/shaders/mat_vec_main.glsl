@@ -1,5 +1,9 @@
 #include "block_at.glsl"
 
+#ifdef Q8_OUT
+shared bool last_of_block;
+#endif
+
 void main() {
 #ifdef TYPE_SHARED_INIT
     // the block type's lookup tables into shared memory, before any thread can leave
@@ -110,4 +114,43 @@ void main() {
             }
         }
     }
+#ifdef Q8_OUT
+    if (tid == 0) {
+        memoryBarrierBuffer();
+        uint arrived = atomicAdd(done[row0 / QK], 1u);
+        last_of_block = arrived == QK / ROWS - 1u;
+        if (last_of_block) {
+            done[row0 / QK] = 0u;
+        }
+    }
+    barrier();
+    if (last_of_block) {
+        memoryBarrierBuffer();
+        // quantize_q8_1's arithmetic, so the blocks match its
+        for (uint mi = tid; mi < pc.m; mi += THREADS) {
+            uint i = mi * (pc.rows / QK) + row0 / QK;
+            uint xb = pc.y_base + i * QK;
+            float amax = 0.0;
+            for (uint j = 0; j < QK; j++) {
+                amax = max(amax, abs(y[xb + j]));
+            }
+            float d = amax / 127.0;
+            float inv = d > 0.0 ? 1.0 / d : 0.0;
+            int qsum = 0;
+            uint words[QK / 4];
+            for (uint wi = 0; wi < QK / 4; wi++) {
+                uint packed = 0;
+                for (uint k = 0; k < 4; k++) {
+                    int v = int(round(y[xb + 4 * wi + k] * inv));
+                    qsum += v;
+                    packed |= (uint(v) & 0xffu) << (8 * k);
+                }
+                words[wi] = packed;
+            }
+            oq[2 * i] = uvec4(words[0], words[1], words[2], words[3]);
+            oq[2 * i + 1] = uvec4(words[4], words[5], words[6], words[7]);
+            os[pc.out_s_off + i] = vec2(d, d * float(qsum));
+        }
+    }
+#endif
 }
