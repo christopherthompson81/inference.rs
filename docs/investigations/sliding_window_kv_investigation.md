@@ -139,3 +139,17 @@ Question: fix the long-context OOM (Run 3), and is the needle miss past ~43K our
 - llama.cpp 56354d960, same GGUF: "The three smallest prime numbers are" -> "111..." as ours (the checkpoint's).
   Needle: 43K and 76K correct, 106K misses with nearly the same text as ours. Ours at 76K with BF16 KV gives
   llama.cpp's answer word for word; the 76K miss in Run 3 was q4 KV. Past ~100K the checkpoint itself fails.
+
+## Run 6 - 2026-12-06 22:30
+
+Question: does vLLM agree, on the same QAT weights (`google/gemma-4-12B-it-qat-w4a16-ct`, vLLM 0.34.0)?
+
+- The needle prompt of Runs 2-5 used Gemma 3's `<start_of_turn>` markers; Gemma 4's template uses `<|turn>`/`<turn|>`.
+  On that off-template prompt vLLM answers garbage at 43K, 76K and 106K.
+- Through each engine's chat endpoint with the model's template, thinking off: vLLM and ours give the same prompt
+  lengths (42,816 / 76,485 / 106,569 tokens) and both answer "violet harbor 7342" at all three. Ours needs
+  `enable_thinking: false` to match vLLM's default; with thinking on, the 40-token budget goes to the thinking channel.
+- So Run 5's "past ~100K the checkpoint itself fails" is wrong: the off-template prompt fails there (in ours and
+  llama.cpp alike), not the model.
+- Prefill: ours 20 / 48 / 82 s, vLLM 26 / 35 / 43 s at 43K / 76K / 106K. Ours is slower past 43K: a lead for the
+  head-512 fattn path at long context.
