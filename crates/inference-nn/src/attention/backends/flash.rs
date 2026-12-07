@@ -26,6 +26,24 @@ pub fn fattn_supports(head_dim: usize, has_softcap: bool) -> bool {
         && (!has_softcap || FATTN_SOFTCAP_HEAD_DIMS.contains(&head_dim))
 }
 
+/// Whether fattn reads a paged cache at this head dim and GQA shape: the dense dims, and the GQA-only ones (512) when
+/// query heads share KV heads.
+pub fn fattn_paged_supports(
+    head_dim: usize,
+    q_heads: usize,
+    kv_heads: usize,
+    has_softcap: bool,
+) -> bool {
+    #[cfg(feature = "cuda")]
+    let shape = inference_fattn::paged_shape_supported(head_dim, q_heads, kv_heads);
+    #[cfg(not(feature = "cuda"))]
+    let shape = {
+        let _ = (head_dim, q_heads, kv_heads);
+        false
+    };
+    shape && (!has_softcap || FATTN_SOFTCAP_HEAD_DIMS.contains(&head_dim))
+}
+
 /// Sinks as fattn takes them: contiguous f32, one per query head.
 #[cfg(feature = "cuda")]
 pub fn fattn_sinks(sinks: Option<&Tensor>) -> Result<Option<Tensor>> {

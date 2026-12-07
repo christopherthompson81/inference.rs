@@ -33,7 +33,8 @@ pub use cache_layers::{
 };
 pub use config::{
     AuxiliaryPagedKvCacheConfig, AuxiliaryPagedLayers, HybridPagedKvCacheConfig, KvCacheLayout,
-    KvCacheTopology, ModelConfigLike, ModelConfigMetadata, SlidingKvGroup, sliding_kv_group,
+    KvCacheTopology, ModelConfigLike, ModelConfigMetadata, PrefixPrefillAttentionFeatures,
+    SlidingKvGroup, sliding_kv_group,
 };
 use inference_tensor::{DType, Device};
 pub use input_metadata::{PagedAttentionInputMetadata, PagedAttentionMeta};

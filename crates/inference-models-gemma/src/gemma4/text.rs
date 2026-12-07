@@ -1497,6 +1497,23 @@ impl ModelConfigLike for Gemma4ModelConfigLike {
         self.kv_cache_topology.has_shared_layers()
     }
 
+    // what the prompt preflight sizes each layer's prefix attention by (no softcap on attention, only on the logits)
+    fn prefix_prefill_attention_features(
+        &self,
+        layer_idx: usize,
+    ) -> Option<crate::paged_attention::PrefixPrefillAttentionFeatures> {
+        Some(crate::paged_attention::PrefixPrefillAttentionFeatures {
+            has_alibi: false,
+            has_sinks: false,
+            has_softcap: false,
+            has_sliding_window: self
+                .per_layer_sliding
+                .get(layer_idx)
+                .copied()
+                .unwrap_or(false),
+        })
+    }
+
     fn kv_cache_topology(&self) -> KvCacheTopology {
         self.kv_cache_topology.clone()
     }
