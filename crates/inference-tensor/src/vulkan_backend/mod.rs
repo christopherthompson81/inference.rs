@@ -1702,6 +1702,28 @@ pub(crate) fn qsa_select_cells(
     Ok(tensor_of(out, (rows, width)))
 }
 
+/// `max(t, bound)` (or `min` without `max`) elementwise on the device, the bound pushed with the kernel rather than
+/// uploaded as a tensor; `None` where the map kernel does not take `t`.
+pub(crate) fn scalar_bound(t: &Tensor, bound: f64, max: bool) -> Result<Option<Tensor>> {
+    let storage = match &*t.storage() {
+        crate::Storage::Vulkan(s) if s.native(t.layout()) => {
+            let op = if max {
+                MapOp::MaxScalar
+            } else {
+                MapOp::MinScalar
+            };
+            s.map_f32(op, t.layout(), None, [bound as f32, 0.0])?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(crate::tensor::from_storage(
+        crate::Storage::Vulkan(storage),
+        t.shape().clone(),
+        crate::op::BackpropOp::none(),
+        false,
+    )))
+}
+
 pub(crate) fn copy_rows(src: &Tensor, dst: &Tensor, indices: &Tensor) -> Result<()> {
     let rows = indices.dims1()?;
     let row_elems = dst.dims()[1..].iter().product::<usize>();

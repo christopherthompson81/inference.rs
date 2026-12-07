@@ -446,6 +446,23 @@ pub fn gdn_recurrence(op: &GdnRecurrence<'_>) -> Result<Option<(Tensor, Tensor)>
 
 /// `seq` steps of Mamba's causal conv and SiLU: `x` `(batch, seq, channels)`, `weight` `(channels, kernel)`, `bias`
 /// `(channels,)`, f32; the pool `(rows, channels, kernel)` shifts in place at the u32 `slots` rows.
+/// `0..n` as u32 on `device`, made once per device and length: identity slots a kernel indexes by, which a step
+/// would otherwise upload each time (and a captured step replay stale).
+pub fn identity_u32(device: &crate::Device, n: usize) -> Result<Tensor> {
+    type Made = std::collections::HashMap<(crate::DeviceLocation, usize), Tensor>;
+    static MADE: std::sync::OnceLock<std::sync::Mutex<Made>> = std::sync::OnceLock::new();
+    let mut made = MADE
+        .get_or_init(Default::default)
+        .lock()
+        .expect("identity slots poisoned");
+    if let Some(t) = made.get(&(device.location(), n)) {
+        return Ok(t.clone());
+    }
+    let t = Tensor::arange(0u32, n as u32, device)?;
+    made.insert((device.location(), n), t.clone());
+    Ok(t)
+}
+
 pub fn ssm_conv_step(
     x: &Tensor,
     weight: &Tensor,

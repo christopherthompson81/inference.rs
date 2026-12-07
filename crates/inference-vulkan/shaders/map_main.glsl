@@ -70,6 +70,8 @@ const uint RELU2 = 29;
 const uint GELU_ERF = 30;
 // the GLUs (31 to 35) are glu_act.glsl's; this one reads its caps from the push constants
 const uint SOFTCAP_SILU_MUL = 36;
+const uint MAX_SCALAR = 37;
+const uint MIN_SCALAR = 38;
 #include "glu_act.glsl"
 
 // Rust's powf: GLSL's pow leaves a negative base (and 0^0) undefined, where an integer exponent's parity sets the sign
@@ -127,6 +129,8 @@ float apply(float x, float y) {
         case GELU_ERF_MUL:
         case SIGMOID_MUL: return glu(pc.op, x, y);
         case SOFTCAP_SILU_MUL: return pc.p0 * tanh(x / pc.p0) / (1.0 + exp(-x)) * (pc.p1 * tanh(y / pc.p1));
+        case MAX_SCALAR: return max(x, pc.p0);
+        case MIN_SCALAR: return min(x, pc.p0);
     }
     return x;
 }
