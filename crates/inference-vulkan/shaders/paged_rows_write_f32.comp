@@ -1,0 +1,7 @@
+#version 450
+// paged_rows_write_main.glsl from f32 rows, rounded to the cache's 16-bit floats.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "half.glsl"
+#define FROM_F32
+#include "paged_rows_write_main.glsl"

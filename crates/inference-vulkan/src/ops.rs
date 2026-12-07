@@ -186,13 +186,15 @@ pub struct QsaGather<'a> {
 
 /// Rows written into a head-major paged cache `(pages, heads, block_size, row)` (`paged_rows_write.comp`), as 16-bit
 /// units: token `t`'s head `h` from `src` `(tokens, heads, row)` to the cell its i64 slot names, a negative one skipped.
-/// `slots` is offset in i64s, `src` in 16-bit units.
+/// `slots` is offset in i64s, `src` in 16-bit units; or with `from_f32`, `src` is f32 (offset in floats) rounded to
+/// that 16-bit float as it is written.
 pub struct PagedRowsWrite<'a> {
     pub tokens: usize,
     pub heads: usize,
     pub block_size: usize,
     pub row: usize,
     pub src: At<'a>,
+    pub from_f32: Option<crate::Half>,
     pub slots: At<'a>,
     pub cache: &'a Arc<Buffer>,
 }
@@ -600,7 +602,13 @@ impl Recorder<'_> {
             2 * op.slots.1,
         ])?;
         let groups = count.div_ceil(INDEX_THREADS).min(MAX_GROUPS) as u32;
-        self.context.kernels.paged_rows_write.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = match op.from_f32 {
+            None => &kernels.paged_rows_write,
+            Some(crate::Half::Bf16) => &kernels.paged_rows_write_bf16,
+            Some(crate::Half::F16) => &kernels.paged_rows_write_f16,
+        };
+        pipeline.dispatch(
             self,
             &[op.src.0.buffer, op.slots.0.buffer, op.cache.buffer],
             &bytes,

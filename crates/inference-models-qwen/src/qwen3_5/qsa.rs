@@ -67,6 +67,8 @@ pub(super) struct QsaLayerInput<'a> {
 pub(super) struct QsaStep {
     pooling: Option<Pooling>,
     selection: Option<Selection>,
+    // the rows each layer writes to its indexer's V (cos | sin | 0), made by the first layer
+    rotation: std::sync::OnceLock<Tensor>,
 }
 
 struct Pooling {
@@ -203,15 +205,27 @@ impl QsaIndexer {
         // rotates to the block's first position as the step placed it, M-RoPE included
         let half = cos_sin.0.dim(D::Minus1)?;
         let (b, s, _) = x.dims3()?;
-        let rotation = Tensor::cat(
-            &[
-                &cos_sin.0.to_device(device)?.to_dtype(raw.dtype())?,
-                &cos_sin.1.to_device(device)?.to_dtype(raw.dtype())?,
-                &Tensor::zeros((b, s, self.cfg.head_dim - 2 * half), raw.dtype(), device)?,
-            ],
-            D::Minus1,
-        )?
-        .unsqueeze(1)?;
+        let made = input
+            .step
+            .rotation
+            .get()
+            .filter(|r| r.device().same_device(device) && r.dtype() == raw.dtype());
+        let rotation = match made {
+            Some(rotation) => rotation.clone(),
+            None => {
+                let rotation = Tensor::cat(
+                    &[
+                        &cos_sin.0.to_device(device)?.to_dtype(raw.dtype())?,
+                        &cos_sin.1.to_device(device)?.to_dtype(raw.dtype())?,
+                        &Tensor::zeros((b, s, self.cfg.head_dim - 2 * half), raw.dtype(), device)?,
+                    ],
+                    D::Minus1,
+                )?
+                .unsqueeze(1)?;
+                let _ = input.step.rotation.set(rotation.clone());
+                rotation
+            }
+        };
         paged_attn.write_rows(&raw.transpose(1, 2)?, &rotation, k_cache, v_cache, slots)?;
         if let Some(pooling) = &input.step.pooling {
             self.pool(pooling, half, paged_attn, input)?;
@@ -471,6 +485,14 @@ pub(super) struct QsaAttention<'a> {
 fn rope_prefix(x: &Tensor, (cos, sin): &(Tensor, Tensor)) -> Result<Tensor> {
     let half = cos.dim(D::Minus1)?;
     let d = x.dim(D::Minus1)?;
+    // one rope dispatch on Vulkan, its columns past the rotated ones passed through, for the dozen ops below
+    if x.device().is_vulkan() {
+        let rows = |t: &Tensor| t.reshape(((), half));
+        if let Some(out) = inference_tensor::vulkan::rope(x, &rows(cos)?, &rows(sin)?, None, true)?
+        {
+            return Ok(out);
+        }
+    }
     let cos = Tensor::cat(&[cos, cos], D::Minus1)?
         .unsqueeze(1)?
         .to_dtype(x.dtype())?;
@@ -709,7 +731,11 @@ impl QsaStep {
         } else {
             None
         };
-        Ok(Self { pooling, selection })
+        Ok(Self {
+            pooling,
+            selection,
+            rotation: std::sync::OnceLock::new(),
+        })
     }
 }
 
@@ -768,6 +794,7 @@ impl QsaStep {
         Ok(Self {
             pooling: Some(pooling),
             selection,
+            rotation: std::sync::OnceLock::new(),
         })
     }
 }

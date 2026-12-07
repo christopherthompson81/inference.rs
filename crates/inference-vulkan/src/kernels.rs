@@ -212,6 +212,8 @@ kernels! {
     qsa_decode_plan: QSA_DECODE_PLAN, ops::QSA_PLAN_BINDINGS, ops::QSA_PLAN_PUSH_BYTES;
     copy_rows: COPY_ROWS, ops::COPY_ROWS_BINDINGS, ops::COPY_ROWS_PUSH_BYTES;
     paged_rows_write: PAGED_ROWS_WRITE, ops::ROWS_WRITE_BINDINGS, ops::ROWS_WRITE_PUSH_BYTES;
+    paged_rows_write_bf16: PAGED_ROWS_WRITE_F32, ops::ROWS_WRITE_BINDINGS, ops::ROWS_WRITE_PUSH_BYTES;
+    paged_rows_write_f16: PAGED_ROWS_WRITE_F32, ops::ROWS_WRITE_BINDINGS, ops::ROWS_WRITE_PUSH_BYTES, HALF_F16;
     moe_mm_q8_0: MOE_MM_Q8_0, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES;
     moe_mm_q5_0: MOE_MM_Q5_0, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES;
     moe_mm_q4_0: MOE_MM_Q4_0, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES;

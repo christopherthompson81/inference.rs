@@ -2020,8 +2020,17 @@ fn paged_rows_write(rows: &Tensor, cache: &Tensor, slot_mapping: &Tensor) -> Res
         );
     }
     let units = cache.dtype().size_in_bytes() / 2;
-    let src = rows.to_dtype(cache.dtype())?.contiguous()?;
-    let sb = bound(&src, cache.dtype())?;
+    // f32 rows into a 16-bit float cache round as the write reads them
+    let from_f32 = match (rows.dtype(), cache.dtype()) {
+        (DType::F32, DType::F16) => Some(inference_vulkan::Half::F16),
+        (DType::F32, DType::BF16) => Some(inference_vulkan::Half::Bf16),
+        _ => None,
+    };
+    let src = match from_f32 {
+        Some(_) => rows.contiguous()?,
+        None => rows.to_dtype(cache.dtype())?.contiguous()?,
+    };
+    let sb = bound(&src, src.dtype())?;
     let slots = slot_mapping
         .to_device(rows.device())?
         .to_dtype(DType::I64)?
@@ -2043,7 +2052,15 @@ fn paged_rows_write(rows: &Tensor, cache: &Tensor, slot_mapping: &Tensor) -> Res
                 heads,
                 block_size,
                 row: row * units,
-                src: (&sb.0, sb.1 * units),
+                src: (
+                    &sb.0,
+                    if from_f32.is_some() {
+                        sb.1
+                    } else {
+                        sb.1 * units
+                    },
+                ),
+                from_f32,
                 slots: (&lb.0, lb.1),
                 cache: &cb,
             })
@@ -3868,14 +3885,14 @@ mod tests {
     }
 
     // rows written into a head-major float cache (QSA's indexer layers): each token's heads at its slot's cell, a
-    // negative slot skipped, f16 and f32
+    // negative slot skipped; f16 and bf16 (f32 rows rounded as the write reads them) and f32
     #[test]
     fn vulkan_writes_head_major_rows() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let (pages, heads, block_size, row, tokens) = (5usize, 2usize, 8usize, 12usize, 6usize);
         let slots = [3i64, 17, -1, 39, 8, 0];
         let rows = Tensor::randn(0f32, 1., (tokens, heads, row), &Device::Cpu)?;
-        for dtype in [DType::F16, DType::F32] {
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
             let cache = Tensor::zeros((pages, heads, block_size, row), dtype, &vk)?;
             let slot_t = Tensor::new(&slots, &vk)?;
             crate::vulkan::paged_cache_write(

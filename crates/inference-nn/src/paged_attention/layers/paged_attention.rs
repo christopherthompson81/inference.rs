@@ -309,16 +309,14 @@ fn write_kv_cache(
     let key = if cache_input_can_write_directly(key)? {
         key
     } else {
-        key_packed = key.force_contiguous()?.reshape(cache_input_shape(key)?)?;
+        key_packed = key.contiguous()?.reshape(cache_input_shape(key)?)?;
         &key_packed
     };
     let value_packed;
     let value = if cache_input_can_write_directly(value)? {
         value
     } else {
-        value_packed = value
-            .force_contiguous()?
-            .reshape(cache_input_shape(value)?)?;
+        value_packed = value.contiguous()?.reshape(cache_input_shape(value)?)?;
         &value_packed
     };
     let written = match AttentionBackendKind::from_cache(key_cache, value_cache) {
