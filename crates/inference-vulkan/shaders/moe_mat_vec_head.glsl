@@ -8,6 +8,7 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 
 layout(local_size_x = 32) in;
 
@@ -38,10 +39,10 @@ layout(push_constant) uniform PushConstants {
 const uint THREADS = 32;
 const uint QK = 32;
 const uint ROWS = 4;
+// the lanes a row takes: THREADS / ROWS
+const uint ROW_LANES = THREADS / ROWS;
 const uint MAX_M = 8;
-const uint MAX_SUBGROUPS = THREADS / 8;
 // a route id the matvec gives zero for (MOE_SKIP_ROUTE)
 const uint SKIP_ROUTE = 0xffffffffu;
-shared float partial[ROWS * MAX_M][MAX_SUBGROUPS];
 
 #include "int8_dot.glsl"

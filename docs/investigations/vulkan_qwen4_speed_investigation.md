@@ -367,3 +367,21 @@ moe_mat_vecs_q4_k    8 x 2048x512 (down)      40        18.6 us  ~4.7 MB  ~250 G
 mat_vecs_q5_k        8192x2048                30        24.8 us  ~11.5 MB ~465 GB/s
 ```
 (~2.5 ms of a ~10.7 ms token; the 3090 reads ~900 GB/s.)
+
+## Run 18 - 2026-12-07 20:10
+
+Change: the expert matvec (`moe_mat_vec_main.glsl`, every routed type) had the short-row kernel's old shape: a
+32-lane workgroup over 4 rows, lanes striding over (row, block) pairs, so each lane kept all 4 rows x 8 slots of sums
+(32 accumulators, 4 conditional adds a dot) and the workgroup reduced them through shared memory, a barrier and thread
+0. Now 8 lanes a row, each over every 8th block of it, summed by `subgroupClusteredAdd(.., 8)`: 8 accumulators, one
+add a dot, no shared memory or barrier.
+
+The sum order changes, so greedy text differs from #1154's from byte 139 (a near-tie: "As a storm approaches" for "As
+a fierce storm approaches"), coherent throughout; the Vulkan suite (decode against prefill and the CPU on the tiny
+models) passes. `ab.sh 3`:
+```
+round 1 #1154: 82.5 92.7   moe: 96.8 100.2
+round 2 #1154: 85.0 90.7   moe: 90.6  95.6
+round 3 #1154: 87.7 90.4   moe: 88.3  95.6
+```
+88.2 -> 94.5 tok/s (+7%), ahead in every round; first decodes past 95 tok/s.
