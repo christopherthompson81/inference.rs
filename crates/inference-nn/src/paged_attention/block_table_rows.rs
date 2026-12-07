@@ -62,6 +62,15 @@ impl BlockTableSnapshot {
         }
     }
 
+    /// The same rows over other tables, one for each of these (a sliding group's, one a sequence's table).
+    pub fn with_tables(&self, tables: Vec<Arc<[usize]>>) -> Self {
+        debug_assert_eq!(tables.len(), self.tables.len());
+        Self {
+            tables,
+            row_table_indices: self.row_table_indices.clone(),
+        }
+    }
+
     pub fn row_table_index(&self, row: usize) -> usize {
         self.row_table_indices[row]
     }

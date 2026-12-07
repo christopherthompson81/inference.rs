@@ -112,6 +112,9 @@ pub struct PagedAttentionInputMetadata {
     pub paged_context_lens_cpu: Option<Vec<usize>>,
     pub full_paged_context_lens_cpu: Option<Vec<usize>>,
     pub slot_mappings: HashMap<DeviceLocation, Tensor>,
+    /// Where the sliding group's layers write, in their own pool's blocks; `None` without a sliding group, where
+    /// every layer writes through `slot_mappings`. `block_tables` then holds the group's blocks too.
+    pub sliding_slot_mappings: Option<HashMap<DeviceLocation, Tensor>>,
     pub max_context_len: Option<usize>,
     /// Full (unwindowed) block tables, always covering the entire context.
     /// For models with per-layer sliding windows (GPT-OSS, Gemma2), layers
@@ -222,6 +225,7 @@ impl PagedAttentionInputMetadata {
             prompt_keep_lens_cpu: None,
             prompt_keep_lens: None,
             speculative_tree: None,
+            sliding_slot_mappings: None,
         })
     }
 
@@ -477,6 +481,7 @@ impl PagedAttentionInputMetadata {
             prompt_keep_lens_cpu: self.prompt_keep_lens_cpu.clone(),
             prompt_keep_lens: self.prompt_keep_lens.clone(),
             speculative_tree: None,
+            sliding_slot_mappings: None,
         })
     }
 }
@@ -484,8 +489,17 @@ impl PagedAttentionInputMetadata {
 /// Host-side per-row decode inputs plus everything needed to materialize the paged-attention
 /// metadata from them. Kept on the metadata so the CUDA graph layer can rebuild a batch-padded
 /// twin through the same code path.
+/// A decode step's rows in a sliding group's pool: the tables and slots translated through the manager's map.
+#[derive(Clone, Debug)]
+pub struct SlidingRows {
+    pub block_tables: BlockTableSnapshot,
+    pub slot_mappings: Vec<Vec<i64>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct DecodePagedRows {
+    /// The sliding group's view of the rows, for a model with one ([`Self::with_sliding_tables`]).
+    pub sliding: Option<SlidingRows>,
     pub slot_mappings: Vec<Vec<i64>>,
     pub block_tables: BlockTableSnapshot,
     pub context_lens: Vec<usize>,
@@ -633,9 +647,98 @@ impl DecodeViewDeviceMaps {
     }
 }
 
+/// A slot of a sequence's whole-context table `full` in the sliding group's `sliding` table (the same positions), a
+/// padding slot where the position is outside the window (`null`) or the slot is one already.
+pub fn sliding_slot(
+    full: &[usize],
+    sliding: &[usize],
+    null: usize,
+    slot: i64,
+    block_size: usize,
+) -> i64 {
+    let Ok(at) = usize::try_from(slot) else {
+        return slot;
+    };
+    let block = at / block_size;
+    match full
+        .iter()
+        .rposition(|&b| b == block)
+        .and_then(|idx| sliding.get(idx))
+    {
+        Some(&id) if id != null => {
+            i64::try_from(id * block_size + at % block_size).expect("sliding slots fit i64")
+        }
+        _ => _PAD_SLOT_ID,
+    }
+}
+
+/// A step's sliding-group tables, one a sequence's in the order of its whole-context ones, and the pool's null block.
+pub struct SlidingTables {
+    pub tables: Vec<Arc<[usize]>>,
+    pub null: usize,
+}
+
 impl DecodePagedRows {
     pub fn batch_size(&self) -> usize {
         self.slot_mappings.len()
+    }
+
+    /// The rows with their sliding group's view, over each sequence's sliding table, for a model with one.
+    pub fn with_sliding_tables(mut self, sliding: Option<SlidingTables>) -> Self {
+        self.sliding = sliding.map(|SlidingTables { tables, null }| {
+            let slot_mappings = self
+                .slot_mappings
+                .iter()
+                .enumerate()
+                .map(|(row, slots)| {
+                    let table = self.block_tables.row_table_index(row);
+                    let full = self.block_tables.table(table);
+                    slots
+                        .iter()
+                        .map(|&slot| {
+                            sliding_slot(full, &tables[table], null, slot, self.block_size)
+                        })
+                        .collect()
+                })
+                .collect();
+            SlidingRows {
+                block_tables: self.block_tables.with_tables(tables),
+                slot_mappings,
+            }
+        });
+        self
+    }
+
+    // the sliding group's slots, padded as the rows' and one tensor a device; `None` without a sliding group
+    fn sliding_slot_mapping_tensors(
+        &self,
+        stage_on_host: bool,
+    ) -> Result<Option<HashMap<DeviceLocation, Tensor>>> {
+        let Some(sliding) = &self.sliding else {
+            return Ok(None);
+        };
+        let width = sliding
+            .slot_mappings
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(1);
+        let slots = _make_tensor_with_pad(
+            sliding.slot_mappings.clone(),
+            width,
+            _PAD_SLOT_ID,
+            &Device::Cpu,
+        )?;
+        self.devices
+            .iter()
+            .map(|device| {
+                Ok((
+                    device.location(),
+                    decode_metadata_tensor(&slots, device, stage_on_host)?,
+                ))
+            })
+            .collect::<Result<HashMap<_, _>>>()
+            .map(Some)
     }
 
     fn paged_block_tables(&self) -> BlockTableRanges<'_> {
@@ -645,7 +748,7 @@ impl DecodePagedRows {
             .zip(&self.full_context_lens)
             .enumerate()
             .map(|(row, (&context_len, &full_context_len))| {
-                let table = self.block_tables.row(row);
+                let table = self.windowed_tables().row(row);
                 if self.sliding_window.is_none() {
                     return 0..table.len();
                 }
@@ -656,7 +759,14 @@ impl DecodePagedRows {
                 block_start.min(block_end)..block_end
             })
             .collect();
-        BlockTableRanges::new(&self.block_tables, ranges)
+        BlockTableRanges::new(self.windowed_tables(), ranges)
+    }
+
+    // the tables the windowed layers read: their own pool's where they have one
+    fn windowed_tables(&self) -> &BlockTableSnapshot {
+        self.sliding
+            .as_ref()
+            .map_or(&self.block_tables, |sliding| &sliding.block_tables)
     }
 
     #[cfg(feature = "cuda")]
@@ -686,6 +796,14 @@ impl DecodePagedRows {
                 .extend_from_slice(&self.full_context_lens[..q]);
             if !self.keep_lens.is_empty() {
                 rows.keep_lens.extend_from_slice(&self.keep_lens[..q]);
+            }
+            if let (Some(padded), Some(source)) = (&mut rows.sliding, &self.sliding) {
+                padded
+                    .slot_mappings
+                    .push(vec![_PAD_SLOT_ID; source.slot_mappings[0].len()]);
+                padded
+                    .block_tables
+                    .push_rows_for_table(source.block_tables.row_table_index(0), q);
             }
         }
         rows
@@ -838,6 +956,7 @@ impl DecodePagedRows {
             paged_context_lens_cpu: Some(self.context_lens.clone()),
             full_paged_context_lens_cpu: Some(self.full_context_lens.clone()),
             slot_mappings,
+            sliding_slot_mappings: self.sliding_slot_mapping_tensors(true)?,
             max_context_len: self.use_standard_metadata.then_some(max_context_len),
             full_block_tables: None,
             full_context_lens: None,
@@ -1126,6 +1245,7 @@ impl DecodePagedRows {
 
         Ok(PagedAttentionInputMetadata {
             slot_mappings: slot_mappings_map,
+            sliding_slot_mappings: self.sliding_slot_mapping_tensors(stage_on_host)?,
             block_tables: requirements.block_tables.then_some(paged_maps.block_tables),
             context_lens: requirements.context_lens.then_some(paged_maps.context_lens),
             block_size: Some(block_size),

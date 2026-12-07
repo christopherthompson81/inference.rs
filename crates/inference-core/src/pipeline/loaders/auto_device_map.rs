@@ -101,8 +101,8 @@ pub fn get_device_layers(
                 cache.bytes_per_value(cache_dtype)
             })
     };
-    // (tokens a paged cache holds, or None) and the elements a non-paged cache holds per layer
-    let (paged_kv_tokens, kv_cache_elems) = match paged_attn_config {
+    // (tokens a paged cache holds, or None), the elements a non-paged cache holds per layer, and a sliding group's pool
+    let (paged_kv_tokens, kv_cache_elems, sliding_pool) = match paged_attn_config {
         Some(cfg) => {
             // The mapping estimate is bounded independently from the post-load memory mode.
             let requested_mem_gpu = cfg.mem_gpu;
@@ -191,7 +191,10 @@ pub fn get_device_layers(
                 Some(max_seq_len * max_batch_size),
                 cfg.kv_on_host,
             )?;
-            (Some(cache.num_gpu_blocks * cache.block_size), 0)
+            let sliding = cache
+                .sliding
+                .map(|pool| (pool.layers, pool.blocks * cache.block_size));
+            (Some(cache.num_gpu_blocks * cache.block_size), 0, sliding)
         }
         None => {
             let key_shape = [
@@ -209,12 +212,18 @@ pub fn get_device_layers(
             (
                 None,
                 key_shape.iter().product::<usize>() + val_shape.iter().product::<usize>(),
+                None,
             )
         }
     };
     // Per paged layer; hybrid models leave the recurrent/linear layers out of the cache entirely.
     // a paged layer's own elements (an MLA latent is far narrower than per-head K/V)
     let kv_bytes_for_layer = |idx: usize| {
+        // a sliding group's layer holds its pool's blocks, not the whole-context ones
+        let paged_kv_tokens = match &sliding_pool {
+            Some((layers, tokens)) if layers.get(idx).copied().unwrap_or(false) => Some(*tokens),
+            _ => paged_kv_tokens,
+        };
         let elems = match paged_kv_tokens {
             Some(tokens) => model_cfg
                 .layer_kv_cache_elements_per_token(idx)

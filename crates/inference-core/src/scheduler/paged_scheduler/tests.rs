@@ -26,6 +26,7 @@ fn test_scheduler() -> PagedAttentionScheduler {
             cache_type: PagedCacheType::Auto,
             layer_types: Vec::new(),
             kv_cache_group_ids: vec![0],
+            sliding: None,
         },
     )
 }
@@ -700,6 +701,7 @@ fn cache_pressure_discards_staged_prefix_admission_until_retry_succeeds() {
             cache_type: PagedCacheType::Auto,
             layer_types: Vec::new(),
             kv_cache_group_ids: vec![0],
+            sliding: None,
         },
     );
     assert!(
@@ -749,6 +751,7 @@ fn disabled_waiting_prompt_preemption_preserves_decode_state() {
             cache_type: PagedCacheType::Auto,
             layer_types: Vec::new(),
             kv_cache_group_ids: vec![0],
+            sliding: None,
         },
     );
     scheduler.decode_steps_since_prefill = scheduler.config.max_decode_steps_before_prefill;
@@ -1570,6 +1573,40 @@ fn prompt_chunk_size_stays_within_the_batch_token_budget() {
     assert_eq!(scheduler.prompt_chunk_size(16, false), Some(256));
     assert_eq!(scheduler.prompt_chunk_size(7, false), Some(585));
     assert!(scheduler.prompt_chunk_size(7, false).unwrap() * 7 <= 4096);
+}
+
+// a sliding pool keeps window + one chunk a sequence, so no prompt forward may run longer than that chunk, with
+// scheduler-visible chunks or without
+#[test]
+fn a_sliding_pool_caps_prompt_forwards_at_its_chunk() {
+    const CHUNK: usize = 512;
+    let mut scheduler = PagedAttentionScheduler::new(
+        PagedAttentionSchedulerConfig {
+            max_num_seqs: 8,
+            max_num_batched_tokens: 4096,
+            max_prefill_chunk_tokens: CHUNK,
+            max_decode_steps_before_prefill: 8,
+            decode_latency_target: None,
+            prefill_chunk_pinned: false,
+        },
+        CacheConfig {
+            block_size: 8,
+            num_gpu_blocks: 128,
+            cache_type: PagedCacheType::Auto,
+            layer_types: Vec::new(),
+            kv_cache_group_ids: vec![0],
+            sliding: Some(crate::paged_attention::SlidingPool {
+                blocks: 64,
+                layers: vec![true, false],
+                window: 16,
+                verify_rows: 0,
+            }),
+        },
+    );
+    assert_eq!(scheduler.prompt_chunk_size(1, false), Some(CHUNK));
+    assert_eq!(scheduler.prompt_chunk_size(16, false), Some(256));
+    scheduler.scheduler_visible_prompt_chunks = true;
+    assert_eq!(scheduler.prompt_chunk_size(1, false), Some(CHUNK));
 }
 
 #[test]
@@ -2717,6 +2754,7 @@ fn lazy_prompt_reservation_pressure_preserves_decode_and_staged_validation() {
             cache_type: PagedCacheType::Auto,
             layer_types: Vec::new(),
             kv_cache_group_ids: vec![0],
+            sliding: None,
         },
     );
     scheduler.scheduler_visible_prompt_chunks = true;
@@ -2853,6 +2891,7 @@ fn lazy_prompt_still_rejects_a_full_request_over_capacity() {
             cache_type: PagedCacheType::Auto,
             layer_types: Vec::new(),
             kv_cache_group_ids: vec![0],
+            sliding: None,
         },
     );
     scheduler.scheduler_visible_prompt_chunks = true;

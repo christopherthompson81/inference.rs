@@ -17,6 +17,7 @@ use inference_core::{GLOBAL_HF_CACHE, IsqType, Topology, TryIntoDType, paged_att
 use inference_nn::loaders::{
     AutoDeviceMapQuantization, DeviceMappedModelLoader, MultimodalModelLoader, companion_model_id,
 };
+use inference_nn::paged_attention;
 
 const CONFIG_FILE: &str = "config.json";
 const SENTENCE_TRANSFORMERS_CONFIG: &str = "config_sentence_transformers.json";
@@ -420,23 +421,49 @@ fn calculate_max_context(
 
     let remaining_bytes = available_vram_bytes - model_size_bytes;
 
-    // the loader describes the paged cache (an MLA model's compact latent); without paging every head keeps K and V
-    let kv_elems_per_token = if paged_attn {
-        model_cfg.kv_cache_elements_per_token()
-    } else {
-        2 * model_cfg.num_kv_heads() * model_cfg.k_head_dim().max(model_cfg.v_head_dim())
-    };
-    let num_layers = model_cfg.num_layers();
-
-    // Total KV cache bytes per token = elements * dtype_size * num_layers
     let dtype_size = dtype.size_in_bytes();
-    let kv_bytes_per_token = kv_elems_per_token * dtype_size * num_layers;
+    // the loader describes the paged cache per layer (an MLA model's compact latent, a sliding group's windows in a
+    // pool of their own, which costs a fixed amount); without paging every head keeps K and V
+    let (kv_bytes_per_token, fixed_bytes) = if paged_attn {
+        let group = paged_attention::sliding_kv_group(&*model_cfg);
+        let in_group = |idx: usize| {
+            group
+                .as_ref()
+                .is_some_and(|g| g.layers.get(idx).copied().unwrap_or(false))
+        };
+        let elems = |grouped: bool| {
+            (0..model_cfg.num_layers())
+                .filter(|&idx| in_group(idx) == grouped)
+                .filter_map(|idx| model_cfg.layer_kv_cache_elements_per_token(idx))
+                .sum::<usize>()
+        };
+        let pool_tokens = group.as_ref().map_or(0, |group| {
+            let block = paged_attention::DEFAULT_PAGED_ATTENTION_BLOCK_SIZE;
+            paged_attention::DEFAULT_SLIDING_SEQUENCES
+                * paged_attention::sliding_blocks_per_sequence(
+                    group.window,
+                    paged_attention::DEFAULT_PROMPT_CHUNK_TOKENS,
+                    0,
+                    block,
+                )
+                * block
+        });
+        (
+            elems(false) * dtype_size,
+            elems(true) * dtype_size * pool_tokens,
+        )
+    } else {
+        let per_layer =
+            2 * model_cfg.num_kv_heads() * model_cfg.k_head_dim().max(model_cfg.v_head_dim());
+        (per_layer * dtype_size * model_cfg.num_layers(), 0)
+    };
 
     if kv_bytes_per_token == 0 {
         return Ok((native_max_seq_len, true));
     }
 
-    let calculated_max = remaining_bytes as usize / kv_bytes_per_token;
+    let calculated_max =
+        (remaining_bytes as usize).saturating_sub(fixed_bytes) / kv_bytes_per_token;
 
     // Return the minimum of calculated max and model's native max
     let is_at_model_max = calculated_max >= native_max_seq_len;

@@ -114,7 +114,12 @@ pub fn fattn_paged_prefill_supported(input: PrefixPrefillPlanInput) -> bool {
         && !input.has_noncausal_mm_context
         && input.block_size.is_power_of_two()
         && matches!(input.attention_backend, AttentionBackendKind::FlashInfer)
-        && crate::attention::fattn_supports(input.head_size, input.has_softcap)
+        && crate::attention::fattn_paged_supports(
+            input.head_size,
+            input.q_heads,
+            input.kv_heads,
+            input.has_softcap,
+        )
 }
 
 #[cfg(all(feature = "cuda", target_family = "unix"))]
@@ -971,6 +976,18 @@ mod tests {
             attention_backend: AttentionBackendKind::FlashInfer,
         };
         assert_eq!(fattn_paged_prefill_supported(input), fattn_reads_cache(128));
+        // 512 runs only GQA-batched: query heads sharing a KV head (Gemma 4's full layers, 16 over 1), not one each
+        let wide = PrefixPrefillPlanInput {
+            head_size: 512,
+            q_heads: 16,
+            kv_heads: 1,
+            ..input
+        };
+        assert_eq!(fattn_paged_prefill_supported(wide), fattn_reads_cache(128));
+        assert!(!fattn_paged_prefill_supported(PrefixPrefillPlanInput {
+            kv_heads: 16,
+            ..wide
+        }));
         // padded rows put each sequence's queries at the wrong end of its keys
         assert!(!fattn_paged_prefill_supported(PrefixPrefillPlanInput {
             query_layout_is_dense: false,

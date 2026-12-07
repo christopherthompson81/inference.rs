@@ -263,6 +263,9 @@ pub struct PagedAttentionScheduler {
     supports_packed_prefill: bool,
     prefill_has_per_sequence_state: bool,
     scheduler_visible_prompt_chunks: bool,
+    // a sliding group's pool keeps each sequence's window plus one prompt chunk of this many tokens, so no forward may
+    // take more of a sequence's prompt than that
+    sliding_prompt_chunk: Option<usize>,
     prompt_chunks_require_block_alignment: bool,
     prompt_activations_admitted: bool,
     mixed_paged_steps: bool,
@@ -345,15 +348,29 @@ impl PagedAttentionScheduler {
             max_decode_steps_before_prefill = config.max_decode_steps_before_prefill,
             "Configured PagedAttention scheduler"
         );
+        let sliding_prompt_chunk = cache_config
+            .sliding
+            .as_ref()
+            .map(|_| config.max_prefill_chunk_tokens);
         Self {
             waiting: VecDeque::new(),
             running: VecDeque::new(),
-            kv_cache_manager: Arc::new(tokio::sync::Mutex::new(KVCacheManager::new(
-                cache_config.num_gpu_blocks,
-                cache_config.block_size,
-                true,
-                cache_config.kv_cache_group_ids.clone(),
-            ))),
+            kv_cache_manager: Arc::new(tokio::sync::Mutex::new({
+                let manager = KVCacheManager::new(
+                    cache_config.num_gpu_blocks,
+                    cache_config.block_size,
+                    true,
+                    cache_config.kv_cache_group_ids.clone(),
+                );
+                match &cache_config.sliding {
+                    Some(pool) => manager.with_sliding(
+                        pool.blocks,
+                        pool.keep_blocks(config.max_prefill_chunk_tokens, cache_config.block_size),
+                        pool.window,
+                    ),
+                    None => manager,
+                }
+            })),
             block_size: cache_config.block_size,
             config,
             prefix_caching_enabled: true,
@@ -363,6 +380,7 @@ impl PagedAttentionScheduler {
             supports_packed_prefill: false,
             prefill_has_per_sequence_state: false,
             scheduler_visible_prompt_chunks: false,
+            sliding_prompt_chunk,
             prompt_chunks_require_block_alignment: false,
             prompt_activations_admitted: false,
             mixed_paged_steps: false,
@@ -385,11 +403,13 @@ impl PagedAttentionScheduler {
     fn prompt_chunk_size(&self, batch_size: usize, latency_bounded: bool) -> Option<usize> {
         (batch_size > 0).then(|| {
             let chunk_size = (self.prefill_token_budget(latency_bounded) / batch_size).max(1);
-            if self.scheduler_visible_prompt_chunks && latency_bounded {
+            let chunk_size = if self.scheduler_visible_prompt_chunks && latency_bounded {
                 chunk_size.min(self.latency_chunk_tokens())
             } else {
                 chunk_size
-            }
+            };
+            self.sliding_prompt_chunk
+                .map_or(chunk_size, |cap| chunk_size.min(cap))
         })
     }
 
@@ -436,6 +456,9 @@ impl PagedAttentionScheduler {
         } else {
             token_budget.min(LONE_PROMPT_CHUNK_TOKENS.max(self.config.max_prefill_chunk_tokens))
         };
+        let chunk_size = self
+            .sliding_prompt_chunk
+            .map_or(chunk_size, |cap| chunk_size.min(cap));
         let chunk_plans = candidates
             .iter()
             .map(|seq| {
@@ -653,7 +676,7 @@ impl PagedAttentionScheduler {
             } else if scoring {
                 Some((self.config.max_prefill_chunk_tokens / scheduled.len()).max(1))
             } else {
-                None
+                self.sliding_prompt_chunk
             };
             self.advance_prompt_cursor(&rotation_candidates, &scheduled);
             return PromptBatch {
@@ -1260,7 +1283,12 @@ impl PagedAttentionScheduler {
 
             // Look up prefix cache hits
             let kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
-            let mut computed = if self.prefix_caching_enabled && !return_raw_logits {
+            // a recurrent checkpoint could shorten the hit past where the sliding pool holds its window
+            let sliding_blocks_validation = kv_mgr.has_sliding() && prefix_validator.is_some();
+            let mut computed = if self.prefix_caching_enabled
+                && !return_raw_logits
+                && !sliding_blocks_validation
+            {
                 kv_mgr.get_computed_blocks(block_hashes, num_tokens)
             } else {
                 crate::paged_attention::kv_cache_manager::ComputedBlocks {
@@ -1270,16 +1298,24 @@ impl PagedAttentionScheduler {
             };
             drop(kv_mgr);
 
-            let clamped = {
-                let seq_guard = get_mut_arcmutex!(seq);
-                let clamped = clamp_prefix_cache_len_for_mm_features(
-                    computed.num_computed_tokens,
-                    self.block_size,
-                    seq_guard.mm_features(),
-                );
-                clamp_prefix_cache_hit_len(clamped, self.block_size, seq_guard.mm_features())
-            };
-            if clamped < computed.num_computed_tokens {
+            // the media clamps and the sliding window's each only shorten the hit: apply them until neither does
+            loop {
+                let clamped = {
+                    let seq_guard = get_mut_arcmutex!(seq);
+                    let clamped = clamp_prefix_cache_len_for_mm_features(
+                        computed.num_computed_tokens,
+                        self.block_size,
+                        seq_guard.mm_features(),
+                    );
+                    clamp_prefix_cache_hit_len(clamped, self.block_size, seq_guard.mm_features())
+                };
+                let clamped = (clamped / self.block_size).min(
+                    get_mut_arcmutex!(self.kv_cache_manager)
+                        .sliding_prefix_blocks(&computed.block_ids[..clamped / self.block_size]),
+                ) * self.block_size;
+                if clamped >= computed.num_computed_tokens {
+                    break;
+                }
                 computed.block_ids.truncate(clamped / self.block_size);
                 computed.num_computed_tokens = clamped;
             }

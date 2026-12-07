@@ -2,7 +2,7 @@
 //! query with its own context length (one row per sequence for decode-style drafting, or several rows
 //! per sequence when refreshing a drafter over accepted tokens).
 
-use crate::paged_attention::input_metadata::DecodePagedRows;
+use crate::paged_attention::input_metadata::{DecodePagedRows, SlidingRows};
 use crate::paged_attention::{AttentionBackendKind, PagedAttentionInputMetadata};
 use std::{collections::HashMap, sync::Arc};
 
@@ -34,13 +34,25 @@ pub fn make_paged_rows_metadata(
         );
     }
 
-    let full_tables = row_tables(seq_ids, paged_meta)?;
+    let (full_tables, sliding_tables) = row_tables(seq_ids, paged_meta)?;
+    let windowed_source = sliding_tables
+        .as_ref()
+        .map_or(&full_tables, |(tables, _)| tables);
 
     let mut block_table_ranges = Vec::with_capacity(seq_ids.len());
     let mut context_lens_windowed = Vec::with_capacity(seq_ids.len());
     let mut slot_mappings = Vec::with_capacity(seq_ids.len());
+    let mut sliding_slots = Vec::new();
     for (row, context_len) in context_lens.iter().copied().enumerate() {
         let full_table = full_tables.row(row);
+        if let Some((sliding, null)) = &sliding_tables {
+            sliding_slots.push(sliding_row_slot(
+                sliding.row(row),
+                *null,
+                context_len,
+                paged_meta.block_size,
+            )?);
+        }
         let (block_range, context_len_windowed) = paged_row_window(
             full_table.len(),
             context_len,
@@ -52,10 +64,14 @@ pub fn make_paged_rows_metadata(
 
         slot_mappings.push(row_slot(full_table, context_len, paged_meta.block_size)?);
     }
-    let windowed_block_tables = BlockTableRanges::new(&full_tables, block_table_ranges);
+    let windowed_block_tables = BlockTableRanges::new(windowed_source, block_table_ranges);
 
     let batch = seq_ids.len();
     let slot_mappings = Tensor::from_vec(slot_mappings, (batch,), device)?;
+    let sliding_slot_mappings = sliding_tables
+        .is_some()
+        .then(|| Tensor::from_vec(sliding_slots, (batch,), device))
+        .transpose()?;
 
     let block_tables = table_tensor(&windowed_block_tables, device)?;
     let full_block_tables = if paged_meta.sliding_window.is_some() {
@@ -194,19 +210,27 @@ pub fn make_paged_rows_metadata(
         prompt_keep_lens_cpu: None,
         prompt_keep_lens: None,
         speculative_tree: None,
+        sliding_slot_mappings: sliding_slot_mappings
+            .map(|slots| HashMap::from([(location, slots)])),
     })
 }
 
-// Each row's sequence block table, a sequence listed more than once sharing one
-fn row_tables(seq_ids: &[usize], paged_meta: &PagedAttentionMeta) -> Result<BlockTableSnapshot> {
-    let kv_mgr = get_mut_arcmutex!(paged_meta.kv_cache_manager);
+// Each row's sequence block table, a sequence listed more than once sharing one, and the same in the sliding group's
+// blocks for a model with one
+fn row_tables(
+    seq_ids: &[usize],
+    paged_meta: &PagedAttentionMeta,
+) -> Result<(BlockTableSnapshot, Option<(BlockTableSnapshot, usize)>)> {
+    let mut kv_mgr = get_mut_arcmutex!(paged_meta.kv_cache_manager);
     let mut table_indices_by_seq = HashMap::new();
     let mut tables = Vec::new();
+    let mut sliding_tables = Vec::new();
     let mut row_table_indices = Vec::with_capacity(seq_ids.len());
     for seq_id in seq_ids {
         let table_idx = if let Some(&table_idx) = table_indices_by_seq.get(seq_id) {
             table_idx
         } else {
+            kv_mgr.advance_sliding(*seq_id, usize::MAX);
             let table = Arc::<[usize]>::from(kv_mgr.get_block_ids(*seq_id).ok_or_else(|| {
                 inference_tensor::Error::Msg(format!(
                     "sequence {seq_id} has no paged attention blocks"
@@ -214,16 +238,34 @@ fn row_tables(seq_ids: &[usize], paged_meta: &PagedAttentionMeta) -> Result<Bloc
             })?);
             let table_idx = tables.len();
             tables.push(table);
+            if let Some(sliding) = kv_mgr.sliding_table(*seq_id) {
+                sliding_tables.push(Arc::<[usize]>::from(sliding));
+            }
             table_indices_by_seq.insert(*seq_id, table_idx);
             table_idx
         };
         row_table_indices.push(table_idx);
     }
+    let tables = BlockTableSnapshot::from_mapped_tables(tables, row_table_indices);
+    let sliding = kv_mgr
+        .sliding_null_block()
+        .map(|null| (tables.with_tables(sliding_tables), null));
     drop(kv_mgr);
-    Ok(BlockTableSnapshot::from_mapped_tables(
-        tables,
-        row_table_indices,
-    ))
+    Ok((tables, sliding))
+}
+
+// As `row_slot` in a sliding group's table: a padding slot where the position is outside the window (`null`)
+fn sliding_row_slot(
+    table: &[usize],
+    null: usize,
+    context_len: usize,
+    block_size: usize,
+) -> Result<i64> {
+    let block_pos = context_len.saturating_sub(1);
+    match table.get(block_pos / block_size) {
+        Some(&block) if block != null => row_slot(table, context_len, block_size),
+        _ => Ok(crate::paged_attention::_PAD_SLOT_ID),
+    }
 }
 
 // The cache slot a row's K/V go to: its position's cell in its block table
@@ -253,12 +295,21 @@ pub fn make_paged_rows_decode_rows(
             context_lens.len()
         );
     }
-    let block_tables = row_tables(seq_ids, paged_meta)?;
+    let (block_tables, sliding_tables) = row_tables(seq_ids, paged_meta)?;
     let mut slot_mappings = Vec::with_capacity(seq_ids.len());
+    let mut sliding_slots = Vec::new();
     let mut windowed = Vec::with_capacity(seq_ids.len());
     for (row, &context_len) in context_lens.iter().enumerate() {
         let table = block_tables.row(row);
         slot_mappings.push(vec![row_slot(table, context_len, paged_meta.block_size)?]);
+        if let Some((sliding, null)) = &sliding_tables {
+            sliding_slots.push(vec![sliding_row_slot(
+                sliding.row(row),
+                *null,
+                context_len,
+                paged_meta.block_size,
+            )?]);
+        }
         windowed.push(
             paged_row_window(
                 table.len(),
@@ -284,6 +335,10 @@ pub fn make_paged_rows_decode_rows(
         num_kv_heads: paged_meta.prefill_key_value_heads,
         // drafters' rows carry no prompt lengths; a prompt-keeping layer refuses them
         keep_lens: Vec::new(),
+        sliding: sliding_tables.map(|(block_tables, _)| SlidingRows {
+            block_tables,
+            slot_mappings: sliding_slots,
+        }),
     }))
 }
 

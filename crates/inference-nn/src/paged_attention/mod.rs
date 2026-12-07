@@ -26,14 +26,15 @@ pub const _PAD_SLOT_ID: i64 = -1;
 
 pub use attention_backend::AttentionBackendKind;
 pub use cache_engine::{
-    CacheConfig, CacheEngine, PagedCacheType, PagedKvLayout, cache_activation_dtype,
+    CacheConfig, CacheEngine, PagedCacheType, PagedKvLayout, SlidingPool, cache_activation_dtype,
 };
 pub use cache_layers::{
     CachePlan, KvFingerprint, PagedCacheLayers, plan as cache_plan, profile_name as kv_profile_name,
 };
 pub use config::{
     AuxiliaryPagedKvCacheConfig, AuxiliaryPagedLayers, HybridPagedKvCacheConfig, KvCacheLayout,
-    KvCacheTopology, ModelConfigLike, ModelConfigMetadata,
+    KvCacheTopology, ModelConfigLike, ModelConfigMetadata, PrefixPrefillAttentionFeatures,
+    SlidingKvGroup, sliding_kv_group,
 };
 use inference_tensor::{DType, Device};
 pub use input_metadata::{PagedAttentionInputMetadata, PagedAttentionMeta};
@@ -319,6 +320,33 @@ pub struct CacheMemoryReservations {
     pub secondary_device_bytes: usize,
     /// Weights made on the primary device after the cache (an MTP draft head), on top of every other reserve
     pub late_weight_bytes: usize,
+    /// What a sliding group's pool holds, for a model with one
+    pub sliding: SlidingDemand,
+}
+
+/// What a sliding group's pool must hold: the sequences served at once (`DEFAULT_SLIDING_SEQUENCES` unset), each its
+/// window, a prompt chunk and a speculative verify's rows past them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SlidingDemand {
+    pub sequences: Option<usize>,
+    pub prompt_chunk_tokens: Option<usize>,
+    pub verify_rows: usize,
+}
+
+/// The tokens a scheduler's prompt chunk holds unless set otherwise.
+pub const DEFAULT_PROMPT_CHUNK_TOKENS: usize = 512;
+/// The sequences a sliding group's pool serves at once unless the serving capacity says otherwise.
+pub const DEFAULT_SLIDING_SEQUENCES: usize = 4;
+
+/// The blocks a sequence holds in a sliding group's pool: its window, a prompt chunk being written and a verify's rows
+/// past them, and one more where they straddle a block.
+pub fn sliding_blocks_per_sequence(
+    window: usize,
+    prompt_chunk_tokens: usize,
+    verify_rows: usize,
+    block_size: usize,
+) -> usize {
+    (window + prompt_chunk_tokens + verify_rows).div_ceil(block_size) + 1
 }
 
 impl PagedAttentionConfig {
@@ -484,6 +512,11 @@ impl PagedAttentionConfig {
             primary_device_bytes,
             secondary_device_bytes: self.mapped_activation_memory_reservation_bytes,
             late_weight_bytes: 0,
+            sliding: SlidingDemand {
+                sequences: self.serving_capacity,
+                prompt_chunk_tokens: self.prompt_chunk_tokens,
+                verify_rows: self.speculative_query_rows,
+            },
         })
     }
 }
@@ -678,7 +711,57 @@ pub fn calculate_cache_config(
     let on_host = |idx: usize| {
         device.is_cuda() && ((kv_on_host && idx < own_layers) || config.layer_kv_on_host(idx))
     };
-    let token_bytes = kv_bytes_per_token_in(&plan, dtype, device, config, |idx| !on_host(idx));
+    // a sliding group's layers keep their windows in a pool of their own, sized apart (one device, K/V on it)
+    let one_device = layer_devices
+        .iter()
+        .flatten()
+        .all(|d| d.location() == device.location());
+    let sliding_group = sliding_kv_group(config).filter(|_| {
+        one_device
+            && !kv_on_host
+            && (0..config.num_layers()).all(|idx| !config.layer_kv_on_host(idx))
+    });
+    let in_group = |idx: usize| {
+        sliding_group
+            .as_ref()
+            .is_some_and(|group| group.layers.get(idx).copied().unwrap_or(false))
+    };
+    let token_bytes = kv_bytes_per_token_in(&plan, dtype, device, config, |idx| {
+        !on_host(idx) && !in_group(idx)
+    });
+    let sliding_pool = sliding_group.as_ref().map(|group| {
+        let demand = memory_reservations.sliding;
+        let per_sequence = sliding_blocks_per_sequence(
+            group.window,
+            demand.prompt_chunk_tokens.unwrap_or(DEFAULT_PROMPT_CHUNK_TOKENS),
+            demand.verify_rows,
+            block_size,
+        );
+        let sequences = demand.sequences.unwrap_or(DEFAULT_SLIDING_SEQUENCES).max(1);
+        // the pool's null block besides the sequences'
+        let blocks = sequences * per_sequence + 1;
+        let group_token_bytes = kv_bytes_per_token_in(&plan, dtype, device, config, in_group);
+        let bytes = ctxt_to_blocks!(blocks * block_size, group_token_bytes);
+        if !silent {
+            info!(
+                "Sliding-window layers keep their {}-token windows in a pool of their own: {blocks} blocks, {} MB, for \
+                 {sequences} sequences",
+                group.window,
+                bytes / SIZE_IN_MB
+            );
+        }
+        (
+            SlidingPool {
+                blocks,
+                layers: group.layers.clone(),
+                window: group.window,
+                verify_rows: demand.verify_rows,
+            },
+            bytes,
+        )
+    });
+    let sliding_pool_bytes = sliding_pool.as_ref().map_or(0, |(_, bytes)| *bytes);
+    let sliding = sliding_pool.map(|(pool, _)| pool);
     let host_token_bytes = Some(kv_bytes_per_token_in(&plan, dtype, device, config, on_host))
         .filter(|bytes| bytes.0 > 0);
     // the model's own K/V's share, which the gathered blocks' cache in VRAM holds
@@ -718,6 +801,7 @@ pub fn calculate_cache_config(
             cache_type,
             layer_types: plan.layers,
             kv_cache_group_ids: config.kv_cache_group_ids(),
+            sliding: None,
         });
     }
     // no attention layer, so the blocks hold no KV: the context bounds them, not memory
@@ -729,6 +813,7 @@ pub fn calculate_cache_config(
             cache_type,
             layer_types: plan.layers,
             kv_cache_group_ids: config.kv_cache_group_ids(),
+            sliding: None,
         });
     }
     let dtype = cache_type.to_dtype(dtype);
@@ -769,7 +854,9 @@ pub fn calculate_cache_config(
         };
         let reserved_bytes = device_reservation_bytes(device, reserved_bytes);
         let reserved_bytes = if device.location() == primary_device {
-            reserved_bytes.saturating_add(memory_reservations.late_weight_bytes)
+            reserved_bytes
+                .saturating_add(memory_reservations.late_weight_bytes)
+                .saturating_add(sliding_pool_bytes)
         } else {
             reserved_bytes
         };
@@ -922,5 +1009,6 @@ pub fn calculate_cache_config(
         cache_type,
         layer_types: plan.layers,
         kv_cache_group_ids: config.kv_cache_group_ids(),
+        sliding,
     })
 }

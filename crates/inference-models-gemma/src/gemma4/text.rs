@@ -1375,8 +1375,10 @@ pub(crate) fn gemma4_kv_model_config(
     let mut per_layer_num_kv_heads = Vec::with_capacity(cfg.num_hidden_layers);
     let mut per_layer_head_dim = Vec::with_capacity(cfg.num_hidden_layers);
     let mut owners = Vec::with_capacity(cfg.num_hidden_layers);
+    let mut per_layer_sliding = Vec::with_capacity(cfg.num_hidden_layers);
     for layer_idx in 0..cfg.num_hidden_layers {
         let is_sliding = is_sliding!(layer_idx, cfg);
+        per_layer_sliding.push(is_sliding);
         let (head_dim, num_kv_heads) = if is_sliding {
             (cfg.head_dim, cfg.num_key_value_heads)
         } else {
@@ -1407,6 +1409,8 @@ pub(crate) fn gemma4_kv_model_config(
         per_layer_k_head_dim: per_layer_head_dim.clone(),
         per_layer_v_head_dim: per_layer_head_dim,
         kv_cache_topology: KvCacheTopology::from_layer_owners(owners),
+        per_layer_sliding,
+        sliding_window: cfg.effective_sliding_window(),
     })
 }
 
@@ -1417,6 +1421,8 @@ pub(crate) struct Gemma4ModelConfigLike {
     per_layer_k_head_dim: Vec<usize>,
     per_layer_v_head_dim: Vec<usize>,
     kv_cache_topology: KvCacheTopology,
+    per_layer_sliding: Vec<bool>,
+    sliding_window: usize,
 }
 
 fn gemma4_attention_backend_for_layer(
@@ -1491,6 +1497,23 @@ impl ModelConfigLike for Gemma4ModelConfigLike {
         self.kv_cache_topology.has_shared_layers()
     }
 
+    // what the prompt preflight sizes each layer's prefix attention by (no softcap on attention, only on the logits)
+    fn prefix_prefill_attention_features(
+        &self,
+        layer_idx: usize,
+    ) -> Option<crate::paged_attention::PrefixPrefillAttentionFeatures> {
+        Some(crate::paged_attention::PrefixPrefillAttentionFeatures {
+            has_alibi: false,
+            has_sinks: false,
+            has_softcap: false,
+            has_sliding_window: self
+                .per_layer_sliding
+                .get(layer_idx)
+                .copied()
+                .unwrap_or(false),
+        })
+    }
+
     fn kv_cache_topology(&self) -> KvCacheTopology {
         self.kv_cache_topology.clone()
     }
@@ -1514,6 +1537,14 @@ impl ModelConfigLike for Gemma4ModelConfigLike {
             AttentionBackendKind::FlashInfer => KvCacheLayout::FlashInferHnd,
             AttentionBackendKind::Standard => KvCacheLayout::Standard,
         }
+    }
+
+    fn layer_sliding_window(&self, layer_idx: usize) -> Option<usize> {
+        self.per_layer_sliding
+            .get(layer_idx)
+            .copied()
+            .unwrap_or(false)
+            .then_some(self.sliding_window)
     }
 
     fn layer_kv_cache_elements_per_token(&self, layer_idx: usize) -> Option<usize> {

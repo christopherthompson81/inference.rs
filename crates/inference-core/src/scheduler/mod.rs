@@ -23,7 +23,8 @@ pub(crate) const IMAGE_MODALITY: u8 = 1 << 0;
 pub(crate) const AUDIO_MODALITY: u8 = 1 << 1;
 pub(crate) const VIDEO_MODALITY: u8 = 1 << 2;
 pub const DEFAULT_MAX_NUM_BATCHED_TOKENS: usize = 4096;
-pub const DEFAULT_MAX_PREFILL_CHUNK_TOKENS: usize = 512;
+pub const DEFAULT_MAX_PREFILL_CHUNK_TOKENS: usize =
+    crate::paged_attention::DEFAULT_PROMPT_CHUNK_TOKENS;
 pub const DEFAULT_MAX_DECODE_STEPS_BEFORE_PREFILL: usize = 8;
 // an iGPU's prompt chunk: its working set comes out of host RAM, and past 1024 tokens it grows faster than the chunk
 // (Lightning: +4.3 GB at 1024, +21 GB at 4096) for no speed
@@ -369,6 +370,7 @@ mod tests {
             cache_type: PagedCacheType::Auto,
             layer_types: Vec::new(),
             kv_cache_group_ids: vec![0, 1],
+            sliding: None,
         }
     }
 
