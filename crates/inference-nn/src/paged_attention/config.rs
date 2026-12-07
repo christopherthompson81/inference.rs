@@ -368,6 +368,56 @@ impl ModelConfigLike for ModelConfigMetadata {
     }
 }
 
+/// A model's [`ModelConfigMetadata`] with each layer's attention window (`None` attends the whole context), so its
+/// sliding layers can form a group ([`sliding_kv_group`]); layers past `layer_windows` (a draft head's) attend whole.
+#[derive(Clone)]
+pub struct WindowedModelConfig {
+    pub base: ModelConfigMetadata,
+    pub layer_windows: Vec<Option<usize>>,
+}
+
+impl ModelConfigLike for WindowedModelConfig {
+    fn max_seq_len(&self) -> usize {
+        self.base.max_seq_len()
+    }
+    fn hidden_size(&self) -> usize {
+        self.base.hidden_size()
+    }
+    fn num_attn_heads(&self) -> usize {
+        self.base.num_attn_heads()
+    }
+    fn num_kv_heads(&self) -> usize {
+        self.base.num_kv_heads()
+    }
+    fn num_layers(&self) -> usize {
+        self.base.num_layers()
+    }
+    fn k_head_dim(&self) -> usize {
+        self.base.k_head_dim()
+    }
+    fn v_head_dim(&self) -> usize {
+        self.base.v_head_dim()
+    }
+    fn attention_backend_kind(&self) -> AttentionBackendKind {
+        self.base.attention_backend_kind()
+    }
+    fn attention_backend_kind_for_layer(&self, layer_idx: usize) -> AttentionBackendKind {
+        self.base.attention_backend_kind_for_layer(layer_idx)
+    }
+    fn kv_cache_layout(&self) -> KvCacheLayout {
+        self.base.kv_cache_layout()
+    }
+    fn kv_cache_layout_for_layer(&self, layer_idx: usize) -> KvCacheLayout {
+        self.base.kv_cache_layout_for_layer(layer_idx)
+    }
+    fn kv_cache_elements_per_token(&self) -> usize {
+        self.base.kv_cache_elements_per_token()
+    }
+    fn layer_sliding_window(&self, layer_idx: usize) -> Option<usize> {
+        self.layer_windows.get(layer_idx).copied().flatten()
+    }
+}
+
 /// Base config plus a per-layer mask of which layers keep a paged KV cache.
 ///
 /// Hybrid models interleave attention layers with linear/recurrent ones that hold no paged cache.
@@ -600,6 +650,14 @@ impl ModelConfigLike for AuxiliaryPagedKvCacheConfig {
     fn max_seq_len(&self) -> usize {
         self.base.max_seq_len()
     }
+    // a drafter's layers attend the whole context; the model's keep their windows
+    fn layer_sliding_window(&self, layer_idx: usize) -> Option<usize> {
+        if self.is_auxiliary(layer_idx) {
+            None
+        } else {
+            self.base.layer_sliding_window(layer_idx)
+        }
+    }
     fn attends_paged_cache_in_place(&self) -> bool {
         self.base.attends_paged_cache_in_place()
     }
@@ -741,8 +799,35 @@ impl ModelConfigLike for AuxiliaryPagedKvCacheConfig {
 mod tests {
     use super::{
         AttentionBackendKind, AuxiliaryPagedKvCacheConfig, AuxiliaryPagedLayers, KvCacheLayout,
-        KvCacheTopology, ModelConfigLike, ModelConfigMetadata,
+        KvCacheTopology, ModelConfigLike, ModelConfigMetadata, WindowedModelConfig,
+        sliding_kv_group,
     };
+
+    // a stack's mixed windows form a group, a draft head's layer past them attending whole; a stack that never slides,
+    // or slides everywhere (no whole-context layer to keep the rest), forms none
+    #[test]
+    fn windowed_configs_group_their_sliding_layers() {
+        const WINDOW: usize = 4;
+        let windowed = |windows: Vec<Option<usize>>, layers: usize| WindowedModelConfig {
+            base: ModelConfigMetadata {
+                max_seq_len: 64,
+                num_layers: layers,
+                hidden_size: 8,
+                num_kv_heads: 1,
+                num_attn_heads: 1,
+                sliding_window: windows.iter().flatten().next().copied(),
+                k_head_dim: 8,
+                v_head_dim: 8,
+                kv_cache_layout: KvCacheLayout::Standard,
+            },
+            layer_windows: windows,
+        };
+        let group = sliding_kv_group(&windowed(vec![Some(WINDOW), None, Some(WINDOW)], 4)).unwrap();
+        assert_eq!(group.window, WINDOW);
+        assert_eq!(group.layers, vec![true, false, true, false]);
+        assert!(sliding_kv_group(&windowed(vec![None; 3], 3)).is_none());
+        assert!(sliding_kv_group(&windowed(vec![Some(WINDOW); 3], 3)).is_none());
+    }
 
     #[test]
     fn all_own_topology_uses_single_prefix_cache_group() {

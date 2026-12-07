@@ -191,6 +191,12 @@ impl MultimodalModel for MERaLiON2Model {
     fn config(&self) -> &ModelConfigMetadata {
         self.text.config()
     }
+    // the text model's, with its layers' windows
+    fn model_config(
+        &self,
+    ) -> std::sync::Arc<dyn inference_nn::paged_attention::ModelConfigLike + Send + Sync> {
+        inference_nn::model::NormalModel::model_config(&self.text)
+    }
 
     fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn std::any::Any> {
         Box::new(MERaLiON2SpecificArgs { audio: Vec::new() })

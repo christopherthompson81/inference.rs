@@ -157,19 +157,23 @@ impl DeviceMappedModelLoader for Qwen3MoELoader {
     }
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         let cfg = crate::qwen3_moe::Config::from_json(config)?;
-
-        let cfg = ModelConfigMetadata {
+        // the spec's windows honour `use_sliding_window`, as the model does
+        let layer_windows = cfg.decoder_spec().layer_windows;
+        let base = ModelConfigMetadata {
             max_seq_len: cfg.max_position_embeddings,
             num_layers: cfg.num_hidden_layers,
             hidden_size: cfg.hidden_size,
             num_kv_heads: cfg.num_key_value_heads,
             num_attn_heads: cfg.num_attention_heads,
-            sliding_window: cfg.sliding_window,
+            sliding_window: layer_windows.iter().flatten().next().copied(),
             k_head_dim: cfg.hidden_size / cfg.num_attention_heads,
             v_head_dim: cfg.hidden_size / cfg.num_attention_heads,
             kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
         };
 
-        Ok(Box::new(cfg))
+        Ok(Box::new(crate::paged_attention::WindowedModelConfig {
+            base,
+            layer_windows,
+        }))
     }
 }

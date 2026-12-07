@@ -297,6 +297,12 @@ impl MultimodalModel for Gemma3Model {
     fn config(&self) -> &ModelConfigMetadata {
         self.language_model.config()
     }
+    // the text model's, with its layers' windows
+    fn model_config(
+        &self,
+    ) -> std::sync::Arc<dyn inference_nn::paged_attention::ModelConfigLike + Send + Sync> {
+        inference_nn::model::MultimodalModel::model_config(&self.language_model)
+    }
     fn encoder_cache(&self) -> Option<&Mutex<EncoderCacheManager>> {
         if matches!(&self.cfg, Gemma3Config::WithVision { .. }) {
             Some(&self.encoder_cache)

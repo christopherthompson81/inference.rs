@@ -697,6 +697,12 @@ impl<V: QwenVlVision> MultimodalModel for QwenVlModel<V> {
     fn config(&self) -> &ModelConfigMetadata {
         NormalModel::config(&self.text)
     }
+    // the text model's, with its layers' windows
+    fn model_config(
+        &self,
+    ) -> std::sync::Arc<dyn inference_nn::paged_attention::ModelConfigLike + Send + Sync> {
+        inference_nn::model::NormalModel::model_config(&self.text)
+    }
     fn default_model_specific_args(&self, input_ids: &Tensor) -> Box<dyn Any> {
         assert_eq!(input_ids.dims()[0], 1);
         Box::new(Qwen2VLVisionSpecificArgs {

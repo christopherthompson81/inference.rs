@@ -34,7 +34,7 @@ pub use cache_layers::{
 pub use config::{
     AuxiliaryPagedKvCacheConfig, AuxiliaryPagedLayers, HybridPagedKvCacheConfig, KvCacheLayout,
     KvCacheTopology, ModelConfigLike, ModelConfigMetadata, PrefixPrefillAttentionFeatures,
-    SlidingKvGroup, sliding_kv_group,
+    SlidingKvGroup, WindowedModelConfig, sliding_kv_group,
 };
 use inference_tensor::{DType, Device};
 pub use input_metadata::{PagedAttentionInputMetadata, PagedAttentionMeta};
@@ -717,7 +717,8 @@ pub fn calculate_cache_config(
         .flatten()
         .all(|d| d.location() == device.location());
     let sliding_group = sliding_kv_group(config).filter(|_| {
-        one_device
+        crate::perf_flags::sliding_pool_enabled()
+            && one_device
             && !kv_on_host
             && (0..config.num_layers()).all(|idx| !config.layer_kv_on_host(idx))
     });

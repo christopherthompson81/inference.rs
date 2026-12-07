@@ -224,10 +224,10 @@ impl DeviceMappedModelLoader for Exaone4_5Loader {
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         let cfg = Exaone4_5Config::from_json(config)?;
         // the MTP head's attention is the paged layer after the stack's
-        Ok(Box::new(decoder_shape(&cfg).model_config(
+        Ok(Box::new(decoder_shape(&cfg).windowed_model_config(
             cfg.text_config.num_hidden_layers + usize::from(cfg.mtp),
             cfg.text_config.max_position_embeddings,
-            cfg.text_config.sliding_window,
+            cfg.decoder_spec()?.layer_windows,
         )))
     }
 

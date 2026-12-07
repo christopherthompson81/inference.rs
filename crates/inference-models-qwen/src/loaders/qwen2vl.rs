@@ -254,10 +254,10 @@ impl DeviceMappedModelLoader for Qwen2VLLoader {
     }
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         let cfg = Qwen2VLConfig::from_json(config)?;
-        Ok(Box::new(decoder_shape(&cfg).model_config(
+        Ok(Box::new(decoder_shape(&cfg).windowed_model_config(
             cfg.num_hidden_layers,
             cfg.max_position_embeddings,
-            cfg.decoder_spec()?.sliding_window(),
+            cfg.decoder_spec()?.layer_windows,
         )))
     }
 
