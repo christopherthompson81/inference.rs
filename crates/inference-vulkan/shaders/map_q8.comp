@@ -1,0 +1,5 @@
+#version 450
+// The elementwise map over f32 operands into a contiguous output, also written as int8 blocks.
+#extension GL_GOOGLE_include_directive : require
+#define Q8
+#include "map_main.glsl"

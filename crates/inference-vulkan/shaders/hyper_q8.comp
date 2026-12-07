@@ -1,0 +1,5 @@
+#version 450
+// hyper_main.glsl's elementwise modes, their output also written as int8 blocks.
+#extension GL_GOOGLE_include_directive : require
+#define Q8
+#include "hyper_main.glsl"
