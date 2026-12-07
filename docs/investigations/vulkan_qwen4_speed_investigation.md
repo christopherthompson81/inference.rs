@@ -311,3 +311,18 @@ round 2 pair: 82.5 87.4   short: 88.3 90.5
 round 3 pair: 82.6 88.6   short: 84.3 88.3
 ```
 85.7 -> 89.6 tok/s (+4.5%). Together with Run 12: ~81 -> ~90 tok/s on the 3090 (CUDA 114-124).
+
+## Run 14 - 2026-12-07 17:30
+
+Change: the inject weights (`2 sigmoid(inject / streams)`, a `hyper` dispatch over 4 values after each read) fold
+into the paired exact matvec's epilogue for its second weight (`ExactSecond::inject_scale`, written as
+hyper_main.glsl's INJECT_WEIGHTS so the values match it). The pair now puts the mix-down first and the inject second.
+
+Greedy 600 tokens identical to #1153's build; a captured step 1,581 -> 1,501 dispatches. `ab.sh 3`:
+```
+round 1 #1153: 86.4 91.9   inject: 95.0 96.4
+round 2 #1153: 83.6 89.1   inject: 90.9 93.4
+round 3 #1153: 82.4 89.8   inject: 93.6 90.5
+```
+87.2 -> 93.3 tok/s (+7%), ahead in every round: more than 80 dispatches at ~3 us explain, so the link it removes from
+the step's dependency chain cost more than its kernel.

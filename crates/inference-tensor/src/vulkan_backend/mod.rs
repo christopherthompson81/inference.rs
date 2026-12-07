@@ -1589,18 +1589,20 @@ pub(crate) fn mat_vec_exact(
     (rows, cols): (usize, usize),
     x: &Tensor,
 ) -> Result<Option<Tensor>> {
-    Ok(mat_vec_exact_with(weights, (rows, cols), None, x)?.map(|(y, _)| y))
+    Ok(mat_vec_exact_with(weights, (rows, cols), None, None, x)?.map(|(y, _)| y))
 }
 
-/// Two Q8_0 weights of `cols` columns over the same `x`, in one dispatch: `(x W1^T, x W2^T)`.
+/// Two Q8_0 weights of `cols` columns over the same `x`, in one dispatch: `(x W1^T, x W2^T)`, the second as
+/// `2 sigmoid(scale x W2^T)` where `inject_scale` is given.
 pub(crate) fn mat_vec_exact_pair(
     first: (&Arc<Buffer>, usize),
     second: (&Arc<Buffer>, usize),
     cols: usize,
+    inject_scale: Option<f32>,
     x: &Tensor,
 ) -> Result<Option<(Tensor, Tensor)>> {
     Ok(
-        mat_vec_exact_with(first.0, (first.1, cols), Some(second), x)?
+        mat_vec_exact_with(first.0, (first.1, cols), Some(second), inject_scale, x)?
             .and_then(|(y, y2)| y2.map(|y2| (y, y2))),
     )
 }
@@ -1609,6 +1611,7 @@ fn mat_vec_exact_with(
     weights: &Arc<Buffer>,
     (rows, cols): (usize, usize),
     second: Option<(&Arc<Buffer>, usize)>,
+    inject_scale: Option<f32>,
     x: &Tensor,
 ) -> Result<Option<(Tensor, Option<Tensor>)>> {
     let dims = x.dims().to_vec();
@@ -1650,6 +1653,7 @@ fn mat_vec_exact_with(
                         rows: rows2,
                         weights: (w2, 0),
                         y: &out2.buffer,
+                        inject_scale,
                     }
                 }),
             })
@@ -3825,6 +3829,7 @@ mod tests {
     // the exact Q8_0 matvec against the dequantized weight in f32: a few rows and many, one activation row and eight
     #[test]
     fn vulkan_exact_q8_0_matvec_keeps_f32_activations() -> Result<()> {
+        const INJECT_SCALE: f32 = 0.25;
         use crate::quantized::{GgmlDType, QTensor};
         use crate::vulkan::{BlockKind, BlockWeight};
         let Some(vk) = device() else { return Ok(()) };
@@ -3842,7 +3847,8 @@ mod tests {
                 assert_close(&got, &x.matmul(&dense.t()?)?, DOT_TOLERANCE)?;
             }
         }
-        // a hyper-connection read's pair, 256 and 4 rows over one input in one dispatch: each its own product
+        // a hyper-connection read's pair, 256 and 4 rows over one input in one dispatch: each its own product, the
+        // second also as inject weights (2 sigmoid(scale y))
         let weights = [256usize, 4].map(|rows| -> Result<_> {
             let q = QTensor::quantize(
                 &Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?,
@@ -3856,10 +3862,16 @@ mod tests {
         for x_rows in [1usize, 8] {
             let x = Tensor::randn(0f32, 1., (x_rows, cols), &Device::Cpu)?;
             let (y1, y2) = first
-                .mat_vec_exact_pair(&second, &x.to_device(&vk)?)?
+                .mat_vec_exact_pair(&second, None, &x.to_device(&vk)?)?
                 .expect("two Q8_0 weights take the paired matvec");
             assert_close(&y1, &x.matmul(&first_dense.t()?)?, DOT_TOLERANCE)?;
-            assert_close(&y2, &x.matmul(&second_dense.t()?)?, DOT_TOLERANCE)?;
+            let want = x.matmul(&second_dense.t()?)?;
+            assert_close(&y2, &want, DOT_TOLERANCE)?;
+            let (_, weights) = first
+                .mat_vec_exact_pair(&second, Some(INJECT_SCALE), &x.to_device(&vk)?)?
+                .expect("two Q8_0 weights take the paired matvec");
+            let want = (crate::nn::ops::sigmoid(&(want * f64::from(INJECT_SCALE))?)? * 2.0)?;
+            assert_close(&weights, &want, DOT_TOLERANCE)?;
         }
         Ok(())
     }

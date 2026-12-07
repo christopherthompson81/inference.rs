@@ -188,40 +188,38 @@ impl GatedResidual {
             .inject
             .as_ref()
             .expect("a block's hyper-connection writes back");
-        // Vulkan reads the inject (a few rows) and the mix-down from `normed` in one dispatch
-        let (inject, down) = match inference_quant::unquantized_activation_pair(
-            inject_w.as_ref(),
+        #[allow(clippy::cast_possible_truncation)]
+        let scale = (1.0 / self.streams as f64) as f32;
+        // Vulkan reads the mix-down and the inject (a few rows, already as weights) from `normed` in one dispatch
+        if let Some((down, inject)) = inference_quant::unquantized_activation_pair(
             self.mix_down.as_ref(),
+            inject_w.as_ref(),
+            Some(scale),
             &normed,
         )? {
-            Some((inject, down)) => (inject, Some(down)),
-            None => (hc_project(inject_w, &normed)?, None),
-        };
+            return Ok(HyperRead {
+                input: self.mixed(&normed, Some(down))?,
+                streams_in: streams_in.clone(),
+                inject,
+            });
+        }
+        let inject = hc_project(inject_w, &normed)?;
         #[cfg(feature = "cuda")]
         let inject = if inference_nn::cuda::hyper::supports(&inject) {
-            #[allow(clippy::cast_possible_truncation)]
-            inference_nn::cuda::hyper::inject_weights(&inject, (1.0 / self.streams as f64) as f32)?
+            inference_nn::cuda::hyper::inject_weights(&inject, scale)?
         } else if on_vulkan(&inject) {
-            #[allow(clippy::cast_possible_truncation)]
-            let op = HyperOp::InjectWeights {
-                scale: (1.0 / self.streams as f64) as f32,
-            };
-            vulkan(op, &inject, &inject, &inject)?
+            vulkan(HyperOp::InjectWeights { scale }, &inject, &inject, &inject)?
         } else {
             (inference_tensor::nn::ops::sigmoid(&(inject / self.streams as f64)?)? * 2.0)?
         };
         #[cfg(not(feature = "cuda"))]
         let inject = if on_vulkan(&inject) {
-            #[allow(clippy::cast_possible_truncation)]
-            let op = HyperOp::InjectWeights {
-                scale: (1.0 / self.streams as f64) as f32,
-            };
-            vulkan(op, &inject, &inject, &inject)?
+            vulkan(HyperOp::InjectWeights { scale }, &inject, &inject, &inject)?
         } else {
             (inference_tensor::nn::ops::sigmoid(&(inject / self.streams as f64)?)? * 2.0)?
         };
         Ok(HyperRead {
-            input: self.mixed(&normed, down)?,
+            input: self.mixed(&normed, None)?,
             streams_in: streams_in.clone(),
             inject,
         })
