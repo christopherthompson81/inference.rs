@@ -348,3 +348,22 @@ round 3 eager:  91.7 93.3   replay: 91.7 90.2
 Replay is slower (~89 vs ~92.5), so recording is not the bound. The idle time is the dependency chain: ~1,400
 barrier-separated dispatches, many too small to fill the GPU while they start and drain. What pays is removing links
 without lengthening the kernels left (Run 14's +7% for 80 links whose kernel cost little).
+
+## Run 17 - 2026-12-07 19:40
+
+Change (dropped): the attention block's write-back (InjectAdd) and the FFN read's group norm in one dispatch
+(`hyper_add_norm.comp`, a workgroup a (stream, row)): 40 fewer dispatches a token (1,501 -> 1,461).
+- 256 threads, GroupNorm's tree sum: bit-exact with the two dispatches, greedy 600 tokens identical; `ab.sh 3` 92.4
+  (#1154) vs 92.3.
+- 1,024 threads, a subgroup sum first: the text differs from byte 139 (sum order); 90.6 vs 89.1 in a drifting session.
+Not kept. A decode's (stream, row) grid is 4 workgroups, so the fused kernel moves InjectAdd's 32-workgroup work onto
+4 and lengthens the chain's link by what it saved. With Run 15, folding small ops pays only where the fused kernel does
+not get longer (Run 14's epilogue on an already-wide dispatch).
+
+Next: the routed MoE matvecs run far under the bus. Per token from this session's profile:
+```
+moe_mat_vecs_iq4_xs  8 x 1024x2048 (gate+up)  40 calls  24.9 us  ~8.9 MB  ~360 GB/s
+moe_mat_vecs_q4_k    8 x 2048x512 (down)      40        18.6 us  ~4.7 MB  ~250 GB/s
+mat_vecs_q5_k        8192x2048                30        24.8 us  ~11.5 MB ~465 GB/s
+```
+(~2.5 ms of a ~10.7 ms token; the 3090 reads ~900 GB/s.)
