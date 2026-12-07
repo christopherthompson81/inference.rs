@@ -217,3 +217,22 @@ Shared memory is no slower than the subgroup probe. Against the barrier change: 
 Left on the quantize list: the shared expert's GLU matvec output (40 a token, the int8 blocks would need a block of 32
 outputs within one workgroup) and the indexer's row writes (10).
 
+
+## Run 9 - 2026-12-07 17:30
+
+Question: what quantizes are left after Run 8, and does the last one fold? The kernel sequence of a decode step
+(temporary per-dispatch trace) now has 40 `quantize_q8_1`, all after `glu_mat_vecs_q8_0` (the shared expert, read by
+its down projection). The 10 after the full-attention layers' row writes are gone: their matvecs read the hyper Mix's
+output, which Run 8's fusion now caches.
+
+The GLU's outputs come 4 rows a workgroup and a block is 32, so no one workgroup holds a block. In a Q8_0 GLU build
+(`Q8_OUT` in `mat_vec_main.glsl`) each workgroup bumps its block's counter after writing its rows, and the 8th to
+arrive quantizes the block with `quantize_q8_1`'s arithmetic and resets the counter (one counter buffer a stream,
+zeroed when made, so captures replay). Greedy 600 tokens identical on Gemma 3 4B and Qwen4; a captured step 1,937 ->
+1,897 dispatches. `ab.sh 3`:
+```
+round 1 master: 76.0 81.8   fused GLU: 82.5 80.3
+round 2 master: 78.2 81.1   fused GLU: 79.5 80.2
+round 3 master: 80.3 82.3   fused GLU: 79.8 77.1
+```
+79.9 vs 80.0: the expected ~1% (40 links) is under the bench's resolution. No separate quantize is left in the step.

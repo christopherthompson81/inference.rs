@@ -1,0 +1,8 @@
+#version 450
+// mul_mat_vecs_glu_q8_0, its output also written as int8 blocks.
+#extension GL_GOOGLE_include_directive : require
+#define GLU
+#define Q8_OUT
+#include "mat_vec_head.glsl"
+#include "q8_0_int8.glsl"
+#include "mat_vec_main.glsl"
