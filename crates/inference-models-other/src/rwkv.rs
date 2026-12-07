@@ -388,8 +388,7 @@ impl NormalModel for RwkvModel {
     }
 
     // decode reads and writes the recurrent pool through device slot indices
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
+    fn supports_decode_graphs(&self) -> bool {
         true
     }
 }

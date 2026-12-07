@@ -98,3 +98,62 @@ Still uploaded inside a step (capture-blocking, cheap in eager): the RoPE positi
 `metadata.rope_positions` replaces as on CUDA), a 0..batch index tensor built in GDN's `causal_conv1d`, the scalar of a `clamp` in the
 hyper-connection mix (`binary_op_scalar`), and the PLE rows looked up on the host (8 KB a step; CUDA gathers them in a
 host function inside its graph, which Vulkan lacks).
+
+## Run 5 - 2026-12-07 10:30
+
+Question: after the syncs (Run 4), how much does the host still hold the token? Same Nsight trace as Run 1 (4 s of
+decode 40 s in), with the identity slots memoized, scalar clamps as map ops and PLE's all-ones decode mask skipped:
+```
+71.8 tok/s traced (~13.9 ms a token)
+GPU busy 2.621 s of 3.803 s (68.9%): ~9.6 ms a token (Run 1: ~11 ms)
+gaps 27,729 (~100 a token, was ~240), median 35.1 us, p90 63.4 us; vkQueueSubmit 24,022
+```
+The GPU's own work fell with the drains; the host still leaves it idle ~4 ms a token. A replayed step would bring the
+token toward the GPU's ~9.6 ms (~100 tok/s). Replay it is.
+
+## Run 6 - 2026-12-07 12:30
+
+Question: does a replayed decode step reach the GPU's ~9.6 ms (Run 5)? Replay driver on `perf/vulkan-decode-replay`,
+opt-in (`INFERENCE_VULKAN_REPLAY=1`): the step's inputs (token ids, every metadata tensor, RoPE positions, the hybrid
+cache's state slots, PLE's n-gram rows staged on the host) are copied into a capture's buffers, then its command
+buffers are submitted again. Paged decode is sized by the block tables' bucketed width, so one capture serves a bucket.
+
+Correctness, greedy 600 tokens against eager from the same binary:
+```
+Gemma 3 4B Q4_K_M: identical, 1 capture (786 dispatches)
+Qwen4-35B-A3B UD-IQ4_XS: identical, 1 capture (2,178 dispatches), no uploads under INFERENCE_VULKAN_CAPTURE_TRACE
+```
+First Gemma 3 replay degenerated after a few tokens: an i64 `slice_set` (the slot mappings) had no device copy, so it
+went through the host and swapped the tensor's storage instead of writing the captured buffer; every replay wrote K/V
+to the capture's slot. 8-byte copies now run as two words (`vulkan_copies_i64_in_place` replays a capture to check).
+Eager Qwen4 text differs from Run 5's reference from byte 135: the table-width sizing changes paged decode's chunking.
+
+Speed, `ab.sh` (alternated servers, 30 s idle, 400 tokens twice):
+```
+round 1 eager: 77.0 75.9   replay: 72.6 69.9
+round 2 eager: 70.9 71.3   replay: 59.1 64.0
+round 3 eager: 76.1 76.2   replay: 60.7 56.3
+```
+Replay is slower. Gemma 3 too gains nothing (eager 110-120, replay 101-118): a replay costs the host ~0.8 ms of a
+~9.5 ms step there, so the step is the GPU's.
+
+Nsight on the replayed Qwen4 decode (same window as Run 5; replays show as whole command buffers, not dispatches):
+GPU busy 3.377 s of 3.836 s (88.0%), ~12.7 ms of GPU a token at 69.4 tok/s. The eager decode's own count, from the
+Vulkan profiler (`INFERENCE_VULKAN_PROFILE=1`, timestamps around every dispatch), 5 s of decode:
+```
+2,198 dispatches a token (Nsight's individual workloads in Run 5 listed ~1,850), 13.25 ms of GPU a token
+  mat_vec_exact_q8_0      165/tok 1.403 ms    hyper            455/tok 1.146 ms   (2.5 us each)
+  mat_vecs_q5_k            61/tok 1.229 ms    quantize_q8_1    287/tok 0.737 ms   (2.6 us each)
+  moe_mat_vecs_iq4_xs      41/tok 1.016 ms    copy_b32         211/tok 0.374 ms   (1.8 us each)
+  mat_vecs_q8_0           133/tok 0.886 ms    map_f32          126/tok 0.233 ms   (1.9 us each)
+  moe_mat_vecs_q4_k        41/tok 0.866 ms    gdn_recurrence    31/tok 0.609 ms
+  mat_vecs_short_q6_k      82/tok 0.851 ms    paged_decode_stream_f16 10/tok 0.491 ms
+```
+Run 5's 68.9% busy undercounted: its trace missed ~350 dispatches a token and the stalls between dispatches inside a
+command buffer. Eager decode is close to GPU-bound already (~13 ms of GPU in a ~13.3 ms token), so replay has nothing
+to recover on the 3090, and it serializes the host's input copies ahead of the GPU, where eager overlapped recording
+with execution.
+
+Next: the GPU's work. ~1,080 of the 2,198 dispatches are tiny (hyper-connection ops, activation quantizes, copies,
+elementwise maps; ~2.5 ms a token), each paying a barrier; fusing them is the lever. Replay stays opt-in for later
+kernels and hosts where recording is the cost (an iGPU's CPU).

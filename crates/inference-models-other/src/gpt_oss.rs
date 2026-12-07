@@ -1088,8 +1088,7 @@ impl NormalModel for Model {
         sinks_backend_supports(self.dtype, self.device.location(), self.cfg.head_dim())
     }
 
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
+    fn supports_decode_graphs(&self) -> bool {
         true
     }
 }

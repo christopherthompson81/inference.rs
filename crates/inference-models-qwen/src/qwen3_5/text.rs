@@ -1026,6 +1026,14 @@ pub(super) struct SpecCapture {
     pub(super) taps: Vec<Tensor>,
 }
 
+/// Each PLE layer's decode rows `[ple layers, batch * heads, head_dim]` on a Vulkan device, per batch size; `armed`
+/// while a step's forward reads them.
+#[derive(Default)]
+struct StagedPle {
+    buffers: std::collections::HashMap<usize, Tensor>,
+    armed: Option<Tensor>,
+}
+
 /// Per-GDN-layer inputs and pre-forward states of the last multi-token decode, so a rejected tail
 /// can be undone by replaying only the accepted prefix.
 #[derive(Clone)]
@@ -1508,6 +1516,8 @@ pub struct Qwen3_5TextModel {
     deferred_tree_moves: Mutex<Option<TreeMoves>>,
     // PLE's conv history over the last multi-token decode, which a speculative commit narrows to the kept rows
     ple_stash: Mutex<Option<PleStash>>,
+    // a Vulkan decode step's n-gram rows for every PLE layer, gathered before the step into a buffer a batch size
+    ple_staged: Mutex<StagedPle>,
     // Target layers whose outputs a DFlash drafter consumes; empty when none is attached
     dflash_tap_layers: Mutex<Vec<usize>>,
     dflash_hyper_tap: Mutex<HyperTap>,
@@ -2262,6 +2272,7 @@ impl Qwen3_5TextModel {
             last_tree_step: Mutex::new(None),
             deferred_tree_moves: Mutex::new(None),
             ple_stash: Mutex::new(None),
+            ple_staged: Mutex::new(StagedPle::default()),
             dflash_tap_layers: Mutex::new(Vec::new()),
             dflash_hyper_tap: Mutex::new(HyperTap::default()),
             rebuild,
@@ -3414,6 +3425,41 @@ impl Qwen3_5TextModel {
         self.embed_tokens.embedding_forward(input_ids, self.dtype)
     }
 
+    /// Gathers a one-token decode step's n-gram rows for every PLE layer on the host and copies them into a device
+    /// buffer kept per batch size, which the forwards until [`Self::unstage_ple_rows`] read in place of their own
+    /// upload; false when the model has no PLE or the device is not Vulkan.
+    pub fn stage_ple_rows(&self, window: &crate::model::TokenWindow) -> Result<bool> {
+        let ples: Vec<&PleLayer> = self.layers.iter().filter_map(|l| l.ple.as_ref()).collect();
+        if ples.is_empty() || !self.device.is_vulkan() {
+            return Ok(false);
+        }
+        let rows = ples
+            .iter()
+            .map(|ple| ple.decode_rows(window))
+            .collect::<Result<Vec<_>>>()?;
+        let rows = Tensor::stack(&rows, 0)?.to_device(&self.device)?;
+        let mut staged = self.ple_staged.lock().expect("staged PLE rows poisoned");
+        let batch = window.rows.len();
+        let buffer = match staged.buffers.get(&batch) {
+            Some(buffer) => buffer.clone(),
+            None => {
+                let buffer = Tensor::zeros(rows.shape(), rows.dtype(), &self.device)?;
+                staged.buffers.insert(batch, buffer.clone());
+                buffer
+            }
+        };
+        buffer.slice_set(&rows, 0, 0)?;
+        staged.armed = Some(buffer);
+        Ok(true)
+    }
+
+    pub fn unstage_ple_rows(&self) {
+        self.ple_staged
+            .lock()
+            .expect("staged PLE rows poisoned")
+            .armed = None;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward_embeds(
         &self,
@@ -3607,19 +3653,28 @@ impl Qwen3_5TextModel {
             None
         };
 
-        let ple_tokens = || match (ctx.decode_token_window(), ctx.token_window()) {
-            (Some(window), _) => Ok(PleTokens::Device(window)),
-            (None, Some(window)) => Ok(PleTokens::Host(window)),
-            (None, None) => inference_tensor::bail!("PLE needs the batch's token window"),
-        };
+        let staged = self
+            .ple_staged
+            .lock()
+            .expect("staged PLE rows poisoned")
+            .armed
+            .clone();
+        let ple_tokens =
+            |ple_layer: usize| match (&staged, ctx.decode_token_window(), ctx.token_window()) {
+                (Some(rows), _, _) => Ok(PleTokens::Staged(rows.get(ple_layer)?)),
+                (None, Some(window), _) => Ok(PleTokens::Device(window)),
+                (None, None, Some(window)) => Ok(PleTokens::Host(window)),
+                (None, None, None) => inference_tensor::bail!("PLE needs the batch's token window"),
+            };
         #[cfg(feature = "cuda")]
         if let Some(ple) = self.layers.iter().find_map(|layer| layer.ple.as_ref()) {
             let (batch, len, _) = xs.dims3()?;
-            ple.gather_ahead(ple_tokens()?, batch, len)?;
+            ple.gather_ahead(ple_tokens(0)?, batch, len)?;
         }
 
         (|| -> Result<Tensor> {
             let mut normalized_x = None;
+            let mut ple_layer = 0;
             for (i, layer) in self.layers.iter().enumerate() {
                 xs = self.mapper.map(xs, i)?;
                 if normalized_x
@@ -3631,7 +3686,8 @@ impl Qwen3_5TextModel {
                     normalized_x = None;
                 }
                 if let Some(ple) = &layer.ple {
-                    let tokens = ple_tokens()?;
+                    let tokens = ple_tokens(ple_layer)?;
+                    ple_layer += 1;
                     // the one PLE state follows the layers' caches
                     let state = self.layer_types.len();
                     let indices =
@@ -3975,8 +4031,7 @@ impl IsqModel for Qwen3_5TextModel {
     }
 }
 
-#[cfg(feature = "cuda")]
-const SUPPORTS_CUDA_DECODE_GRAPHS: bool = true;
+const SUPPORTS_DECODE_GRAPHS: bool = true;
 
 impl Qwen3_5TextModel {
     /// The joint head's option scores over the prompt's normed hidden states, with the output embeddings of the
@@ -4080,9 +4135,16 @@ impl NormalModel for Qwen3_5TextModel {
         self.bidirectional_prompt
     }
 
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
-        SUPPORTS_CUDA_DECODE_GRAPHS
+    fn supports_decode_graphs(&self) -> bool {
+        SUPPORTS_DECODE_GRAPHS
+    }
+
+    fn stage_decode_window(&self, window: &crate::model::TokenWindow) -> Result<bool> {
+        self.stage_ple_rows(window)
+    }
+
+    fn unstage_decode_window(&self) {
+        self.unstage_ple_rows();
     }
 
     fn token_window(&self) -> Option<usize> {
@@ -4117,8 +4179,7 @@ mod tests {
         speculative::SpeculativeGraphState,
     };
 
-    #[cfg(feature = "cuda")]
-    use super::SUPPORTS_CUDA_DECODE_GRAPHS;
+    use super::SUPPORTS_DECODE_GRAPHS;
 
     #[test]
     fn gdn_replay_batches_group_by_prefix_and_preserve_row_order() {
@@ -4412,9 +4473,8 @@ mod tests {
         assert!(state.for_real_batch(2).is_err());
     }
 
-    #[cfg(feature = "cuda")]
     #[test]
-    fn text_architecture_supports_cuda_decode_graphs() {
-        const _: () = assert!(SUPPORTS_CUDA_DECODE_GRAPHS);
+    fn text_architecture_supports_decode_graphs() {
+        const _: () = assert!(SUPPORTS_DECODE_GRAPHS);
     }
 }

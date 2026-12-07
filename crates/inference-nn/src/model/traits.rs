@@ -122,6 +122,15 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn token_window(&self) -> Option<usize> {
         None
     }
+    /// Readies what a one-token decode step reads from `window` on the device, so a captured step replays it (until
+    /// [`NormalModel::unstage_decode_window`]); false for a model that cannot.
+    fn stage_decode_window(
+        &self,
+        _window: &crate::model::TokenWindow,
+    ) -> inference_tensor::Result<bool> {
+        Ok(false)
+    }
+    fn unstage_decode_window(&self) {}
     /// True only when the full forward handles packed prompts and never treats physical rows as logical requests.
     fn supports_packed_prefill(&self) -> bool {
         false
@@ -143,8 +152,7 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     ) -> inference_tensor::Result<Vec<f32>> {
         inference_tensor::bail!("this model has no joint decision head")
     }
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
+    fn supports_decode_graphs(&self) -> bool {
         false
     }
     /// The most query tokens a captured decode step may hold (its batch bucket times its width); `None` for no limit.
@@ -218,13 +226,11 @@ pub trait MultimodalModel:
     fn take_layer_capture(&self) -> inference_tensor::Result<Option<Vec<Tensor>>> {
         Ok(None)
     }
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
+    fn supports_decode_graphs(&self) -> bool {
         false
     }
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs_for_args(&self, _model_specific_args: &dyn Any) -> bool {
-        self.supports_cuda_decode_graphs()
+    fn supports_decode_graphs_for_args(&self, _model_specific_args: &dyn Any) -> bool {
+        self.supports_decode_graphs()
     }
     /// The most query tokens a captured decode step may hold (its batch bucket times its width); `None` for no limit.
     #[cfg(feature = "cuda")]
@@ -282,6 +288,14 @@ pub trait MultimodalModel:
     fn token_window(&self) -> Option<usize> {
         None
     }
+    /// As `NormalModel::stage_decode_window`.
+    fn stage_decode_window(
+        &self,
+        _window: &crate::model::TokenWindow,
+    ) -> inference_tensor::Result<bool> {
+        Ok(false)
+    }
+    fn unstage_decode_window(&self) {}
     fn device(&self) -> &Device;
     fn cache(&self) -> &EitherCache;
     fn max_seq_len(&self) -> usize;

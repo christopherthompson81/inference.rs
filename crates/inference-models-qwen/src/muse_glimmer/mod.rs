@@ -363,8 +363,7 @@ impl MultimodalModel for MuseGlimmerModel {
         Box::new(MuseGlimmerSpecificArgs::default())
     }
 
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
+    fn supports_decode_graphs(&self) -> bool {
         true
     }
 

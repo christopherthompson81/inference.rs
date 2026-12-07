@@ -856,7 +856,7 @@ pub fn causal_conv1d(
             .squeeze(1)?
             .to_dtype(DType::F32)?
             .contiguous()?;
-        let slots = Tensor::arange(0u32, batch as u32, x.device())?;
+        let slots = inference_tensor::vulkan::identity_u32(x.device(), batch)?;
         return inference_tensor::vulkan::ssm_conv_step(
             &x.to_dtype(DType::F32)?.contiguous()?,
             &weight,

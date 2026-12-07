@@ -281,8 +281,7 @@ impl MultimodalModel for Gemma3Model {
     fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn std::any::Any> {
         Box::new(Gemma3SpecificArgs::default())
     }
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
+    fn supports_decode_graphs(&self) -> bool {
         true
     }
     fn cache(&self) -> &EitherCache {

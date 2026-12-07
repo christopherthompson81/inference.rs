@@ -64,12 +64,16 @@ pub enum MapOp {
     SigmoidMul = 35,
     /// `p0 tanh(a / p0) sigmoid(a) * p1 tanh(b / p1)`
     SoftcapSiluMul = 36,
+    /// `max(x, p0)`: a scalar bound without a tensor for it
+    MaxScalar = 37,
+    /// `min(x, p0)`
+    MinScalar = 38,
 }
 
 impl MapOp {
     /// A GLU's halves, act(a) * b.
     pub fn is_glu(self) -> bool {
-        self as u32 >= MapOp::SiluMul as u32
+        (MapOp::SiluMul as u32..=MapOp::SoftcapSiluMul as u32).contains(&(self as u32))
     }
 
     fn binary(self) -> bool {

@@ -367,7 +367,7 @@ pub fn paged_attention(
     block_tables: &Tensor,
     context_lens: &Tensor,
     alibi_slopes: Option<&Tensor>,
-    max_context_len: usize,
+    _max_context_len: usize,
     softmax_scale: f32,
     softcapping: f32,
     sinks: Option<&Tensor>,
@@ -386,7 +386,6 @@ pub fn paged_attention(
             value_cache,
             block_tables,
             context_lens,
-            max_context: max_context_len,
             scale: softmax_scale,
             window: sliding_window,
         })?

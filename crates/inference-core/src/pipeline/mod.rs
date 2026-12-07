@@ -7,6 +7,8 @@ pub mod chat_template;
 pub(crate) mod cuda_graph;
 mod decoder;
 mod decoder_core;
+#[cfg(feature = "vulkan")]
+mod vulkan_replay;
 #[cfg(feature = "cuda")]
 #[doc(hidden)]
 pub use cuda_graph::CudaDecodeGraphLaunch;

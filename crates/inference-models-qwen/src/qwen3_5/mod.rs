@@ -268,6 +268,14 @@ impl MultimodalModel for Qwen3_5Model {
         NormalModel::token_window(&self.text)
     }
 
+    fn stage_decode_window(&self, window: &crate::model::TokenWindow) -> Result<bool> {
+        NormalModel::stage_decode_window(&self.text, window)
+    }
+
+    fn unstage_decode_window(&self) {
+        NormalModel::unstage_decode_window(&self.text);
+    }
+
     fn supports_mixed_media_batches(&self) -> bool {
         true
     }
@@ -294,13 +302,11 @@ impl MultimodalModel for Qwen3_5Model {
     fn max_seq_len(&self) -> usize {
         self.text.max_seq_len
     }
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
-        NormalModel::supports_cuda_decode_graphs(&self.text)
+    fn supports_decode_graphs(&self) -> bool {
+        NormalModel::supports_decode_graphs(&self.text)
     }
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs_for_args(&self, model_specific_args: &dyn Any) -> bool {
-        self.supports_cuda_decode_graphs()
+    fn supports_decode_graphs_for_args(&self, model_specific_args: &dyn Any) -> bool {
+        self.supports_decode_graphs()
             && model_specific_args
                 .downcast_ref::<Qwen2VLVisionSpecificArgs>()
                 .is_some()

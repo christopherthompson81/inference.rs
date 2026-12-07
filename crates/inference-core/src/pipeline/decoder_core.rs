@@ -27,6 +27,8 @@ pub(crate) struct DecoderCore {
     pub mapper: Box<dyn DeviceMapper + Send + Sync>,
     #[cfg(feature = "cuda")]
     pub cuda_decode_graph: StdMutex<CudaDecodeGraphState>,
+    #[cfg(feature = "vulkan")]
+    pub vulkan_replay: StdMutex<super::vulkan_replay::VulkanDecodeReplay>,
     #[cfg(feature = "cuda")]
     pub cuda_sparse_rejection: StdMutex<Option<crate::speculative::CudaSparseRejectionWorkspace>>,
     pub speculative_autotuner: StdMutex<crate::speculative::autotuner::SpeculativeAutotuner>,
@@ -204,6 +206,8 @@ impl DecoderCore {
             mapper: args.mapper,
             #[cfg(feature = "cuda")]
             cuda_decode_graph: StdMutex::new(CudaDecodeGraphState::default()),
+            #[cfg(feature = "vulkan")]
+            vulkan_replay: StdMutex::default(),
             #[cfg(feature = "cuda")]
             cuda_sparse_rejection: StdMutex::new(None),
             speculative_autotuner: StdMutex::default(),

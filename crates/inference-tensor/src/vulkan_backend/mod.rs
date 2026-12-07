@@ -232,9 +232,18 @@ fn word_sized(dtype: DType) -> bool {
     matches!(dtype, DType::F32 | DType::U32 | DType::I32)
 }
 
-// the dtypes whose elements the GPU copies bit for bit, as 32- or 16-bit words
+// the dtypes whose elements the GPU copies bit for bit, as 32- or 16-bit words (an 8-byte one as two)
 fn copyable(dtype: DType) -> bool {
-    word_sized(dtype) || matches!(dtype, DType::BF16 | DType::F16 | DType::I16)
+    word_sized(dtype)
+        || matches!(
+            dtype,
+            DType::BF16 | DType::F16 | DType::I16 | DType::I64 | DType::F64
+        )
+}
+
+// the most dims a copy of `dtype` takes: an 8-byte element's halves take one
+fn copy_dims(dtype: DType) -> usize {
+    MAX_DIMS - usize::from(dtype.size_in_bytes() == 8)
 }
 
 // the dtypes the elementwise and row kernels compute over (the 16-bit floats in f32)
@@ -311,6 +320,35 @@ impl VulkanStorage {
         dst_offset: usize,
         dst_strides: &[usize],
     ) -> Result<()> {
+        // an 8-byte element copies as its two 32-bit halves, along one more innermost dim
+        if self.dtype.size_in_bytes() == 8 {
+            let dims: Vec<usize> = src_l.dims().iter().copied().chain([2]).collect();
+            let twice = |strides: &[usize]| -> Vec<usize> {
+                strides.iter().map(|s| s * 2).chain([1]).collect()
+            };
+            let (src_strides, dst_strides) = (twice(src_l.stride()), twice(dst_strides));
+            let map = Map {
+                op: MapOp::Copy,
+                dims: &dims,
+                a: Operand {
+                    buffer: &self.buffer,
+                    offset: src_l.start_offset() * 2,
+                    strides: &src_strides,
+                },
+                b: None,
+                out: Operand {
+                    buffer: &dst.buffer,
+                    offset: dst_offset * 2,
+                    strides: &dst_strides,
+                },
+                params: [0.0; 2],
+            };
+            return self
+                .device
+                .context
+                .record(|r| r.copy_b32(&map, 0))
+                .map_err(vk_err);
+        }
         let map = Map {
             op: MapOp::Copy,
             dims: src_l.shape().dims(),
@@ -1702,6 +1740,28 @@ pub(crate) fn qsa_select_cells(
     Ok(tensor_of(out, (rows, width)))
 }
 
+/// `max(t, bound)` (or `min` without `max`) elementwise on the device, the bound pushed with the kernel rather than
+/// uploaded as a tensor; `None` where the map kernel does not take `t`.
+pub(crate) fn scalar_bound(t: &Tensor, bound: f64, max: bool) -> Result<Option<Tensor>> {
+    let storage = match &*t.storage() {
+        crate::Storage::Vulkan(s) if s.native(t.layout()) => {
+            let op = if max {
+                MapOp::MaxScalar
+            } else {
+                MapOp::MinScalar
+            };
+            s.map_f32(op, t.layout(), None, [bound as f32, 0.0])?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(crate::tensor::from_storage(
+        crate::Storage::Vulkan(storage),
+        t.shape().clone(),
+        crate::op::BackpropOp::none(),
+        false,
+    )))
+}
+
 pub(crate) fn copy_rows(src: &Tensor, dst: &Tensor, indices: &Tensor) -> Result<()> {
     let rows = indices.dims1()?;
     let row_elems = dst.dims()[1..].iter().product::<usize>();
@@ -2350,6 +2410,8 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
     let (seqs, heads, head_size) = op.q.dims3()?;
     let shape = cache_shape(op.key_cache, op.value_cache, head_size)?;
     let (_, max_blocks) = op.block_tables.dims2()?;
+    // sized by the tables' (bucketed) width, not the live lengths, so a captured step replays across its bucket
+    let max_context = max_blocks * shape.block_size;
     let f32 = DType::F32;
     let device = op.q.device().as_vulkan_device()?.clone();
     let on_device = |t: &Tensor| -> Result<Tensor> {
@@ -2376,7 +2438,7 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
         seqs,
         heads,
         head_size,
-        op.max_context,
+        max_context,
     ))?);
     device
         .context
@@ -2387,7 +2449,7 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
                 seqs,
                 heads,
                 max_blocks,
-                max_context: op.max_context,
+                max_context,
                 scale: op.scale,
                 q: (&q.0, q.1),
                 key_cache: &kc.0,
@@ -2606,7 +2668,7 @@ impl BackendStorage for VulkanStorage {
         if let [d] = *dims
             && d + 1 < rank
             && copyable(self.dtype)
-            && rank <= MAX_DIMS
+            && rank <= copy_dims(self.dtype)
         {
             let order: Vec<usize> = (0..rank).filter(|&i| i != d).chain([d]).collect();
             let (shape, stride) = (l.shape().dims(), l.stride());
@@ -2643,7 +2705,7 @@ impl BackendStorage for VulkanStorage {
     }
 
     fn to_dtype(&self, l: &Layout, dtype: DType) -> Result<Self> {
-        if dtype == self.dtype && copyable(dtype) && l.shape().rank() <= MAX_DIMS {
+        if dtype == self.dtype && copyable(dtype) && l.shape().rank() <= copy_dims(dtype) {
             return self.contiguous_copy(l);
         }
         let count = l.shape().elem_count();
@@ -3057,7 +3119,10 @@ impl BackendStorage for VulkanStorage {
     }
 
     fn copy_strided_src(&self, dst: &mut Self, dst_offset: usize, src_l: &Layout) -> Result<()> {
-        if copyable(self.dtype) && dst.dtype == self.dtype && src_l.shape().rank() <= MAX_DIMS {
+        if copyable(self.dtype)
+            && dst.dtype == self.dtype
+            && src_l.shape().rank() <= copy_dims(self.dtype)
+        {
             return self.copy_words(
                 src_l,
                 dst,
@@ -3568,6 +3633,26 @@ mod tests {
         Ok(())
     }
 
+    // clamps with scalar bounds (an infinite one too) run as map ops on the device, matching the CPU
+    #[test]
+    fn vulkan_clamps_to_scalar_bounds() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        let x = Tensor::randn(0f32, 2., (5, 37), &Device::Cpu)?;
+        let on = x.to_device(&vk)?;
+        for (lo, hi) in [
+            (-0.5, 0.75),
+            (1e-6, f64::INFINITY),
+            (f64::NEG_INFINITY, 0.0),
+        ] {
+            assert_eq!(
+                on.clamp(lo, hi)?.to_vec2::<f32>()?,
+                x.clamp(lo, hi)?.to_vec2::<f32>()?,
+                "{lo} {hi}"
+            );
+        }
+        Ok(())
+    }
+
     // rows copied into the slots u32 indices name on the device, in place, f32 and bf16 alike, as slice_set does
     #[test]
     fn vulkan_copies_rows_to_indexed_slots() -> Result<()> {
@@ -3590,6 +3675,27 @@ mod tests {
                 "{dtype:?}"
             );
         }
+        Ok(())
+    }
+
+    // i64s (cache slots) copy on the device: a replayed copy of a buffer reads what `slice_set` wrote into it after the
+    // capture, and a transposed view copies out as on the CPU
+    #[test]
+    fn vulkan_copies_i64_in_place() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        let values: Vec<i64> = (0..24i64).map(|i| i * (1 << 40) - 7).collect();
+        let x = Tensor::from_vec(values, (4, 6), &Device::Cpu)?;
+        let dst = Tensor::zeros((4, 6), DType::I64, &vk)?;
+        crate::vulkan::begin_capture(&vk)?;
+        let read = dst.copy();
+        let capture = crate::vulkan::end_capture(&vk)?;
+        dst.slice_set(&x.to_device(&vk)?, 0, 0)?;
+        crate::vulkan::replay(&capture)?;
+        assert_eq!(read?.to_vec2::<i64>()?, x.to_vec2::<i64>()?);
+        assert_eq!(
+            x.to_device(&vk)?.t()?.contiguous()?.to_vec2::<i64>()?,
+            x.t()?.contiguous()?.to_vec2::<i64>()?
+        );
         Ok(())
     }
 

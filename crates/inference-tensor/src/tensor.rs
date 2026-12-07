@@ -610,6 +610,18 @@ impl Tensor {
 
     // the generic entry points above stay thin, so this body compiles once rather than in every calling crate
     fn binary_op_scalar(&self, rhs: crate::scalar::TensorScalar, op: BinaryOp) -> Result<Self> {
+        // on Vulkan the bound goes with the kernel: no tensor of it uploaded per call
+        #[cfg(feature = "vulkan")]
+        if let crate::scalar::TensorScalar::Scalar(bound) = &rhs
+            && self.device().is_vulkan()
+            && let Some(out) = crate::vulkan_backend::scalar_bound(
+                self,
+                bound.to_dtype(DType::F64)?.to_scalar::<f64>()?,
+                matches!(op, BinaryOp::Maximum),
+            )?
+        {
+            return Ok(out);
+        }
         let rhs = match rhs {
             crate::scalar::TensorScalar::Tensor(rhs) => rhs,
             crate::scalar::TensorScalar::Scalar(rhs) => rhs

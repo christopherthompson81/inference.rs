@@ -1926,8 +1926,7 @@ impl TextModel {
         })
     }
 
-    #[cfg(feature = "cuda")]
-    pub fn supports_cuda_decode_graphs(&self) -> bool {
+    pub fn supports_decode_graphs(&self) -> bool {
         true
     }
 

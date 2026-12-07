@@ -341,10 +341,12 @@ impl NgramTable {
 
 /// Where a forward's token window is: the host's, or a decode step's in `TokenWindow::decode_rows`' layout on the
 /// device (a captured step's, refreshed before each replay).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum PleTokens<'a> {
     Host(&'a TokenWindow),
     Device(&'a Tensor),
+    /// A one-token decode step's rows (`PleLayer::decode_rows`), already on the device.
+    Staged(Tensor),
 }
 
 pub(super) struct PleLayer {
@@ -489,6 +491,15 @@ impl PleLayer {
         Ok((out, keep_history.then_some(history)))
     }
 
+    /// A one-token decode step's rows `[batch * heads, head_dim]` f32 on the host, which `PleTokens::Staged` carries.
+    pub(super) fn decode_rows(&self, window: &TokenWindow) -> Result<Tensor> {
+        let (rows, real_lens) = self.lookup.rows(window, 1)?;
+        if real_lens.iter().any(|&real| real != 1) {
+            inference_tensor::bail!("staged PLE rows are a one-token decode step's");
+        }
+        Ok(rows)
+    }
+
     /// What PLE adds to the streams `xs` of sequences that start with these chunks (no conv state before them).
     pub(super) fn forward_alone(&self, xs: &Tensor, window: &TokenWindow) -> Result<Tensor> {
         let (batch, len, width) = xs.dims3()?;
@@ -537,20 +548,30 @@ impl PleLayer {
             .broadcast_mul(&value.unsqueeze(2)?)?
             .reshape((batch, len, width))?;
 
-        // padded positions carry nothing into the streams or the conv
-        let mask = Tensor::from_vec(
-            real_lens
-                .iter()
-                .flat_map(|real| {
-                    (0..len).map(move |position| f32::from(u8::from(position < *real)))
-                })
-                .collect::<Vec<_>>(),
-            (batch, len, 1),
-            xs.device(),
-        )?
-        .to_dtype(xs.dtype())?;
-        let gated = gated.broadcast_mul(&mask)?;
-        let normed = self.norm_conv.forward(&gated)?.broadcast_mul(&mask)?;
+        // padded positions carry nothing into the streams or the conv; with none (a decode step), nothing is masked
+        let mask = if real_lens.iter().all(|&real| real >= len) {
+            None
+        } else {
+            Some(
+                Tensor::from_vec(
+                    real_lens
+                        .iter()
+                        .flat_map(|real| {
+                            (0..len).map(move |position| f32::from(u8::from(position < *real)))
+                        })
+                        .collect::<Vec<_>>(),
+                    (batch, len, 1),
+                    xs.device(),
+                )?
+                .to_dtype(xs.dtype())?,
+            )
+        };
+        let masked = |t: Tensor| match &mask {
+            Some(mask) => t.broadcast_mul(mask),
+            None => Ok(t),
+        };
+        let gated = masked(gated)?;
+        let normed = masked(self.norm_conv.forward(&gated)?)?;
 
         let history = Tensor::cat(&[state, &normed], 1)?;
         let dilation = self.cfg.ngram_size;
@@ -569,7 +590,7 @@ impl PleLayer {
             });
         }
         let conv = inference_tensor::nn::ops::silu(&conv.expect("PLE conv has a kernel"))?;
-        let out = (gated + conv)?.broadcast_mul(&mask)?;
+        let out = masked((gated + conv)?)?;
         Ok((out, history))
     }
 
@@ -584,7 +605,7 @@ impl PleLayer {
         // a CUDA decode step gathers in a host function, so it never waits on the host and a graph can replay it
         #[cfg(feature = "cuda")]
         if let Device::Cuda(cuda) = device
-            && let Some(window) = self.decode_window(tokens, batch, len, device)?
+            && let Some(window) = self.decode_window(tokens.clone(), batch, len, device)?
         {
             return Ok((
                 self.host_gather(cuda)?.gather(&window, len)?,
@@ -593,6 +614,7 @@ impl PleLayer {
         }
         let window = match tokens {
             PleTokens::Host(window) => window,
+            PleTokens::Staged(rows) => return Ok((rows, vec![len; batch])),
             PleTokens::Device(window) => inference_tensor::bail!(
                 "PLE reads a device token window ({:?}) only on a CUDA decode step",
                 window.shape()
@@ -622,6 +644,7 @@ impl PleLayer {
         }
         let preceding = self.preceding_tokens();
         match tokens {
+            PleTokens::Staged(_) => Ok(None),
             PleTokens::Device(window) => Ok(Some(window.clone())),
             PleTokens::Host(window) => window
                 .decode_rows(preceding, len)

@@ -375,7 +375,7 @@ fn vulkan_paged_attention_case(
 }
 
 // Nemotron-H's attention shape (32 heads over 2 kv heads, head 128) over contexts spanning several of the Vulkan
-// kernel's chunks, one ending partway through a block, through a shuffled block table
+// kernel's chunks, one ending partway through a block, through a shuffled block table twice as wide as either needs
 #[test]
 fn vulkan_paged_attention_splits_long_contexts() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
@@ -387,7 +387,7 @@ fn vulkan_paged_attention_splits_long_contexts() -> Result<()> {
     const HEAD: usize = 128;
     const X: usize = 4;
     const LENS: [u32; 2] = [700, 257];
-    const MAX_BLOCKS: usize = 44;
+    const MAX_BLOCKS: usize = 88;
     let blocks = 2 * MAX_BLOCKS;
     let kc = Tensor::randn(
         0f32,

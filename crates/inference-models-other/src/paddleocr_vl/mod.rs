@@ -330,9 +330,8 @@ impl MultimodalModel for PaddleOcrVlModel {
             self.encoder_cache_misses.clone(),
         ))
     }
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
-        self.text.supports_cuda_decode_graphs_with_device_mrope()
+    fn supports_decode_graphs(&self) -> bool {
+        self.text.supports_decode_graphs_with_device_mrope()
     }
     fn default_model_specific_args(&self, input_ids: &Tensor) -> Box<dyn Any> {
         Box::new(PaddleOcrVlVisionSpecificArgs {

@@ -191,17 +191,15 @@ impl MultimodalModel for Inkling2VlModel {
         NormalModel::take_layer_capture(&self.text)
     }
 
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs(&self) -> bool {
-        NormalModel::supports_cuda_decode_graphs(&self.text)
+    fn supports_decode_graphs(&self) -> bool {
+        NormalModel::supports_decode_graphs(&self.text)
     }
 
     // a decode step carries no pictures
-    #[cfg(feature = "cuda")]
-    fn supports_cuda_decode_graphs_for_args(&self, args: &dyn Any) -> bool {
+    fn supports_decode_graphs_for_args(&self, args: &dyn Any) -> bool {
         args.downcast_ref::<Inkling2VlArgs>()
             .is_some_and(|args| args.grids.is_empty())
-            && self.supports_cuda_decode_graphs()
+            && self.supports_decode_graphs()
     }
 
     fn device(&self) -> &Device {

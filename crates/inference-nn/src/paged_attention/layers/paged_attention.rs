@@ -2966,12 +2966,6 @@ impl PagedAttention {
             inference_tensor::bail!("Vulkan's gathered attention takes no sinks or softcap");
         }
         let (rows, heads, _, d) = call.query.dims4()?;
-        // a quantized cache's rows are `(pages, heads, block_size, row)`, a float K `(pages, heads, d / x, block_size, x)`
-        let block_size = if call.key_cache.dtype() == DType::U8 {
-            call.key_cache.dim(2)?
-        } else {
-            call.key_cache.dim(3)?
-        };
         let out = inference_tensor::vulkan::paged_decode(&inference_tensor::vulkan::PagedDecode {
             q: &call.query.reshape((rows, heads, d))?.to_dtype(DType::F32)?,
             window: None,
@@ -2979,7 +2973,6 @@ impl PagedAttention {
             value_cache: &v_cache,
             block_tables: call.compact_table,
             context_lens: call.kept,
-            max_context: pages * block_size,
             scale: params.softmax_scale,
         })?;
         out.to_dtype(call.query.dtype())?
