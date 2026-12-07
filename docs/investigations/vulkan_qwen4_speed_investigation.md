@@ -261,3 +261,53 @@ round 2 master: 79.0 80.4   qsa: 80.6 87.3
 round 3 master: 78.8 82.2   qsa: 81.1 82.4
 ```
 ~+4% (83.5 vs 80.1), ahead in every round.
+
+## Run 11 - 2026-12-07 16:00
+
+Question: where does a decode token's GPU time go after #1147? `INFERENCE_VULKAN_PROFILE` on master (f1bc7a96b),
+~386 tokens in 5 s, 4,291 ms of GPU (11.1 ms a token against an 11.9 ms token: GPU-bound). Per token:
+```
+mat_vecs_short_q6_k 8192x256 (hyper mix-up)        80 calls  1.00 ms  12.6 us each (1.7 MB: ~135 GB/s)
+moe_mat_vecs_iq4_xs gate+up                        40        1.00
+hyper (fused ops)                                 285        0.87     3.0 us each
+mat_vecs_q5_k 8192x2048                            30        0.79
+moe_mat_vecs_q4_k down                             40        0.75
+mat_vecs_long_q8_0 2048x4096                       40        0.64
+mat_vec_exact_q8_0 m=4 k=8192 (hyper inject)       80        0.61     7.6 us each
+mat_vec_exact_q8_0 m=256 k=8192 (hyper mix-down)   81        0.56     7.0 us each
+mat_vecs_q6_k 248320x2048 (lm head)                 1        0.48     880 GB/s
+paged_decode_stream_f16                            10        0.42
+```
+The hyper-connection reads' three matvecs take 2.2 ms a token at 3-6x their bytes; the generic matvecs run at
+800+ GB/s. The exact kernel takes a workgroup a weight row, so the inject's 4 rows are 4 workgroups on 82 SMs.
+
+## Run 12 - 2026-12-07 16:20
+
+Change: the inject (4 rows) and the mix-down (256 rows) read the same normed streams, so they go in one exact Q8_0
+dispatch: workgroups past the first weight's rows read a second weight binding and write a second output
+(`MatVecExact::second`, `BlockWeight::mat_vec_exact_pair`, `inference_quant::unquantized_activation_pair`). No weight
+is copied, so none of the ~180 MB the issue estimated for stacking.
+
+Greedy 600 tokens identical to master; a captured step 1,701 -> 1,581 dispatches. `ab.sh 3`:
+```
+round 1 master: 80.1 83.8   pair: 88.8 90.0
+round 2 master: 80.3 78.4   pair: 83.4 90.0
+round 3 master: 80.0 83.7   pair: 83.8 86.7
+```
+81.1 -> 87.1 tok/s (+7.5%), ahead in every round.
+
+## Run 13 - 2026-12-07 16:40
+
+Change: the short-row Q6_K matvec (the mix-up, 8192 rows of one 256-value block) gave each of 64 lanes a (row,
+sub-block) pair but kept every row's sums in every lane (`ROWS x MAX_M` = 64 accumulators), then reduced 8 x m sums by
+subgroup, through shared memory and a barrier, with thread 0 summing serially. Now 8 lanes a row, each over every 8th
+32-value block of it, summed by `subgroupClusteredAdd(.., 8)` and written by the row's first lane: 8 accumulators a
+lane, no shared memory or barrier.
+
+Greedy 600 tokens identical to the paired build. `ab.sh 3`:
+```
+round 1 pair: 82.1 90.9   short: 92.4 93.5
+round 2 pair: 82.5 87.4   short: 88.3 90.5
+round 3 pair: 82.6 88.6   short: 84.3 88.3
+```
+85.7 -> 89.6 tok/s (+4.5%). Together with Run 12: ~81 -> ~90 tok/s on the 3090 (CUDA 114-124).

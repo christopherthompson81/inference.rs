@@ -3842,6 +3842,25 @@ mod tests {
                 assert_close(&got, &x.matmul(&dense.t()?)?, DOT_TOLERANCE)?;
             }
         }
+        // a hyper-connection read's pair, 256 and 4 rows over one input in one dispatch: each its own product
+        let weights = [256usize, 4].map(|rows| -> Result<_> {
+            let q = QTensor::quantize(
+                &Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?,
+                GgmlDType::Q8_0,
+            )?;
+            let weight = BlockWeight::new(&vk, BlockKind::Q8_0, (1, rows, cols), &q.data()?)?;
+            Ok((weight, q.dequantize(&Device::Cpu)?))
+        });
+        let [first, second] = weights;
+        let ((first, first_dense), (second, second_dense)) = (first?, second?);
+        for x_rows in [1usize, 8] {
+            let x = Tensor::randn(0f32, 1., (x_rows, cols), &Device::Cpu)?;
+            let (y1, y2) = first
+                .mat_vec_exact_pair(&second, &x.to_device(&vk)?)?
+                .expect("two Q8_0 weights take the paired matvec");
+            assert_close(&y1, &x.matmul(&first_dense.t()?)?, DOT_TOLERANCE)?;
+            assert_close(&y2, &x.matmul(&second_dense.t()?)?, DOT_TOLERANCE)?;
+        }
         Ok(())
     }
 

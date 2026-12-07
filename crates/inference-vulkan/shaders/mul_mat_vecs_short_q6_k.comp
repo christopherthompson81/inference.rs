@@ -1,10 +1,12 @@
 #version 450
 // The multi-row matvec over a Q6_K W with few blocks a row (a hyper-connection's 256-wide mix-up): 64 threads over 8
-// rows, a (row, block) pair each.
+// rows, 8 lanes a row.
 #extension GL_GOOGLE_include_directive : require
 #define MATVEC_THREADS 64
 #define MATVEC_ROWS 8
 #define SHORT_ROWS
+#define SHORT_LANES 8
+#extension GL_KHR_shader_subgroup_clustered : require
 #include "mat_vec_head.glsl"
 #include "q6_k_int8.glsl"
 #include "mat_vec_main.glsl"
