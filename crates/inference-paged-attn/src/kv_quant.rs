@@ -1,4 +1,5 @@
-//! The quantized paged KV cache's row format: per 32-value group, `bits` bits a value and one f16 scale.
+//! The quantized paged KV cache's row formats: per 32-value group, `bits` bits a value and one f16 scale; or NVFP4,
+//! per 16 values one E4M3 scale and E2M1 codes (the format Qwen4 is trained for).
 
 /// Values sharing one scale and one Hadamard rotation.
 pub const GROUP: usize = 32;
@@ -43,6 +44,92 @@ pub fn bytes_per_value(bits: u32) -> f64 {
     (2 * bits + 1) as f64 / 16.0
 }
 
+/// The `bits` an NVFP4 cache reports wherever a quantized cache's width is passed (attention's `KvBits`, the kernels'
+/// `k_bits`/`v_bits`): no uniform width has it.
+pub const NVFP4_BITS: u32 = 16;
+/// Values sharing one NVFP4 scale.
+pub const NVFP4_GROUP: usize = 16;
+/// An NVFP4 cache's element type: its bytes as 16-bit units, so a row the length of a q4 row is told apart by type.
+pub const NVFP4_CACHE_DTYPE: inference_tensor::DType = inference_tensor::DType::I16;
+const FP4_MIN_SCALE: f32 = 1.0 / 512.0;
+const FP4_MAX_SCALE: f32 = 448.0;
+// an E4M3 NaN, the scale of a group holding a NaN or an infinity
+const FP4_NAN_SCALE: u8 = 0x7F;
+const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+// |x| against these multiples of the scale, alternately > and >=, gives the code rounded to nearest even
+const E2M1_MIDPOINTS: [(f32, bool); 7] = [
+    (0.25, false),
+    (0.75, true),
+    (1.25, false),
+    (1.75, true),
+    (2.5, false),
+    (3.5, true),
+    (5.0, false),
+];
+
+/// Bytes one head's NVFP4 row of `head_dim` values takes: the codes, then a scale byte a group.
+pub fn nvfp4_row_bytes(head_dim: usize) -> usize {
+    head_dim / 2 + head_dim / NVFP4_GROUP
+}
+
+/// The `bits` of a quantized cache whose rows are `row_len` elements of `dtype` long for `head_dim` values: a uniform
+/// width for u8 rows, [`NVFP4_BITS`] for [`NVFP4_CACHE_DTYPE`] ones.
+pub fn cache_bits(dtype: inference_tensor::DType, row_len: usize, head_dim: usize) -> Option<u32> {
+    match dtype {
+        inference_tensor::DType::U8 => bits_of(row_len, head_dim),
+        NVFP4_CACHE_DTYPE => (head_dim.is_multiple_of(HEAD_DIM_MULTIPLE)
+            && row_len * 2 == nvfp4_row_bytes(head_dim))
+        .then_some(NVFP4_BITS),
+        _ => None,
+    }
+}
+
+/// One NVFP4 row of `values` (a multiple of 16), as the cache stores it; the CPU reference of the write kernel.
+pub fn nvfp4_quantize(values: &[f32]) -> Vec<u8> {
+    let groups = values.len() / NVFP4_GROUP;
+    let mut row = vec![0u8; nvfp4_row_bytes(values.len())];
+    for g in 0..groups {
+        let group: Vec<f32> = values[g * NVFP4_GROUP..(g + 1) * NVFP4_GROUP]
+            .iter()
+            .map(|&v| half::bf16::from_f32(v).to_f32())
+            .collect();
+        let amax = group
+            .iter()
+            .map(|v| if v.is_nan() { f32::INFINITY } else { v.abs() })
+            .fold(0.0f32, f32::max);
+        let clamped = (amax * (1.0 / 6.0)).clamp(FP4_MIN_SCALE, FP4_MAX_SCALE);
+        let rounded = float8::F8E4M3::from_f32(clamped);
+        let s = rounded.to_f32();
+        for (i, &v) in group.iter().enumerate() {
+            let a = v.abs();
+            let code = E2M1_MIDPOINTS
+                .iter()
+                .filter(|&&(m, ge)| if ge { a >= m * s } else { a > m * s })
+                .count() as u8
+                | (u8::from(v.is_sign_negative()) << 3);
+            row[g * NVFP4_GROUP / 2 + i / 2] |= code << (4 * (i % 2));
+        }
+        row[values.len() / 2 + g] = if amax.is_infinite() {
+            FP4_NAN_SCALE
+        } else {
+            rounded.to_bits()
+        };
+    }
+    row
+}
+
+/// The values an NVFP4 row of `head_dim` holds.
+pub fn nvfp4_dequantize(row: &[u8], head_dim: usize) -> Vec<f32> {
+    (0..head_dim)
+        .map(|i| {
+            let code = (row[i / 2] >> (4 * (i % 2))) & 0xF;
+            let value = E2M1[usize::from(code & 7)];
+            let s = float8::F8E4M3::from_bits(row[head_dim / 2 + i / NVFP4_GROUP]).to_f32();
+            if code & 8 != 0 { -value * s } else { value * s }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,5 +146,48 @@ mod tests {
         }
         assert_eq!(bits_of(row_bytes(96, 4), 96), None);
         assert_eq!(bits_of(128 * 2, 128), None);
+    }
+
+    // an NVFP4 row is a q4 row's length; only its element type tells them apart
+    #[test]
+    fn nvfp4_rows_are_told_apart_from_q4_by_type() {
+        for head_dim in [64, 128, 256, 512] {
+            let bytes = nvfp4_row_bytes(head_dim);
+            assert_eq!(bytes, row_bytes(head_dim, 4));
+            assert_eq!(
+                cache_bits(NVFP4_CACHE_DTYPE, bytes / 2, head_dim),
+                Some(NVFP4_BITS)
+            );
+            assert_eq!(
+                cache_bits(inference_tensor::DType::U8, bytes, head_dim),
+                Some(4)
+            );
+        }
+    }
+
+    // the reference's grid: every E2M1 value times a scale comes back exactly, ties go to the even code, and an
+    // all-zero group keeps the smallest scale
+    #[test]
+    fn nvfp4_rounds_to_nearest_even_on_its_grid() {
+        let mut values = vec![0f32; NVFP4_GROUP];
+        for (i, v) in E2M1.iter().enumerate() {
+            values[i] = *v;
+            values[i + 8] = -*v;
+        }
+        let row = nvfp4_quantize(&values);
+        assert_eq!(nvfp4_dequantize(&row, NVFP4_GROUP), values);
+        // scale 1 (amax 6): 0.25 and 0.75 are ties, to codes 0 and 2 (values 0 and 1)
+        let mut ties = vec![0f32; NVFP4_GROUP];
+        ties[0] = 6.0;
+        ties[1] = 0.25;
+        ties[2] = 0.75;
+        ties[3] = 2.5;
+        let back = nvfp4_dequantize(&nvfp4_quantize(&ties), NVFP4_GROUP);
+        assert_eq!(&back[..4], &[6.0, 0.0, 1.0, 2.0]);
+        let zeros = nvfp4_quantize(&[0f32; NVFP4_GROUP]);
+        assert_eq!(
+            zeros[NVFP4_GROUP / 2],
+            float8::F8E4M3::from_f32(FP4_MIN_SCALE).to_bits()
+        );
     }
 }

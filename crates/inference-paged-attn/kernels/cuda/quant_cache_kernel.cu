@@ -4,6 +4,7 @@
 // `bits` bytes, then one f16 scale per group.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -208,6 +209,109 @@ __global__ void hadamard_rows_kernel(const T *__restrict__ src, T *__restrict__ 
   }
 }
 
+// NVFP4 rows (the format Qwen4 is trained for, vLLM's _store_qat_row): every 16 values one E4M3 scale
+// clamp(amax / 6, 2^-9, 448) and E2M1 codes by midpoints of the decoded scale (round to nearest even), two a byte
+// (even value low), no rotation. A row holds head_size / 2 data bytes, then head_size / 16 scale bytes.
+constexpr int FP4_GROUP = 16;
+constexpr float FP4_MIN_SCALE = 1.0f / 512.0f;
+constexpr float FP4_MAX_SCALE = 448.0f;
+// an E4M3 NaN: a group holding a NaN or an infinity
+constexpr uint8_t FP4_NAN_SCALE = 0x7F;
+
+__device__ __forceinline__ int nvfp4_row_bytes(int head_size) { return head_size / 2 + head_size / FP4_GROUP; }
+
+__device__ __forceinline__ float e4m3_to_float(uint8_t b) {
+  const __half_raw h = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b), __NV_E4M3);
+  return __half2float(__half(h));
+}
+
+__device__ __forceinline__ uint32_t e2m1_code(float a, float s) {
+  return uint32_t(a > 0.25f * s) + uint32_t(a >= 0.75f * s) + uint32_t(a > 1.25f * s) + uint32_t(a >= 1.75f * s) +
+         uint32_t(a > 2.5f * s) + uint32_t(a >= 3.5f * s) + uint32_t(a > 5.0f * s);
+}
+
+__device__ __forceinline__ float e2m1_value(uint32_t code) {
+  constexpr float VALUES[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  const float v = VALUES[code & 7];
+  return (code & 8) ? -v : v;
+}
+
+// One thread a group of 16 of one cache's rows.
+template <typename T>
+__global__ void reshape_and_cache_nvfp4_kernel(const T *__restrict__ src, uint8_t *__restrict__ cache,
+                                               const int64_t *__restrict__ slot_mapping, int num_heads, int head_size,
+                                               int block_size, int stride) {
+  const int token = blockIdx.x;
+  const int head = blockIdx.y;
+  const int group = threadIdx.x;
+  const int64_t slot = slot_mapping[token];
+  if (slot < 0 || group >= head_size / FP4_GROUP) {
+    return;
+  }
+  uint8_t *row = cache + row_offset(slot / block_size, head, slot % block_size, num_heads, block_size,
+                                    nvfp4_row_bytes(head_size));
+  const T *values = src + int64_t(token) * stride + head * head_size + group * FP4_GROUP;
+  float v[FP4_GROUP];
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < FP4_GROUP; ++i) {
+    // K reaches the cache rounded to bf16, as the model was trained
+    v[i] = __bfloat162float(__float2bfloat16_rn(to_float(values[i])));
+    const float a = fabsf(v[i]);
+    amax = fmaxf(amax, a == a ? a : INFINITY);
+  }
+  const float clamped = fminf(fmaxf(amax * (1.0f / 6.0f), FP4_MIN_SCALE), FP4_MAX_SCALE);
+  // a NaN or infinite group still codes against the clamped scale, as the reference does, and stores a NaN scale
+  const uint8_t rounded = uint8_t(__nv_cvt_float_to_fp8(clamped, __NV_SATFINITE, __NV_E4M3));
+  const uint8_t scale_byte = isinf(amax) ? FP4_NAN_SCALE : rounded;
+  const float s = e4m3_to_float(rounded);
+  uint8_t *data = row + group * (FP4_GROUP / 2);
+#pragma unroll
+  for (int i = 0; i < FP4_GROUP; i += 2) {
+    const uint32_t lo = e2m1_code(fabsf(v[i]), s) | ((__float_as_uint(v[i]) >> 31) << 3);
+    const uint32_t hi = e2m1_code(fabsf(v[i + 1]), s) | ((__float_as_uint(v[i + 1]) >> 31) << 3);
+    data[i / 2] = uint8_t(lo | (hi << 4));
+  }
+  row[head_size / 2 + group] = scale_byte;
+}
+
+// One cache's NVFP4 rows dequantized into `[tokens, kv_heads, head_size]`, a thread a group of 16.
+template <typename T>
+__global__ void gather_kv_cache_nvfp4_kernel(const uint8_t *__restrict__ cache, T *__restrict__ out,
+                                             const int32_t *__restrict__ block_table,
+                                             const int32_t *__restrict__ cu_seq_lens, int num_seqs, int block_size,
+                                             int block_table_stride, int num_kv_heads, int head_size) {
+  const int token = blockIdx.x;
+  const int head = blockIdx.y;
+  const int group = threadIdx.x;
+  if (group >= head_size / FP4_GROUP) {
+    return;
+  }
+  T *dst = out + (int64_t(token) * num_kv_heads + head) * head_size + group * FP4_GROUP;
+  if (token >= cu_seq_lens[num_seqs]) {
+#pragma unroll
+    for (int i = 0; i < FP4_GROUP; ++i) {
+      dst[i] = from_float<T>(0.0f);
+    }
+    return;
+  }
+  int seq = 0;
+  while (seq + 1 < num_seqs && cu_seq_lens[seq + 1] <= token) {
+    seq++;
+  }
+  const int position = token - cu_seq_lens[seq];
+  const int64_t block = block_table[seq * block_table_stride + position / block_size];
+  const uint8_t *row =
+      cache + row_offset(block, head, position % block_size, num_kv_heads, block_size, nvfp4_row_bytes(head_size));
+  const float s = e4m3_to_float(row[head_size / 2 + group]);
+  const uint8_t *data = row + group * (FP4_GROUP / 2);
+#pragma unroll
+  for (int i = 0; i < FP4_GROUP; i += 2) {
+    dst[i] = from_float<T>(e2m1_value(data[i / 2] & 0xF) * s);
+    dst[i + 1] = from_float<T>(e2m1_value(data[i / 2] >> 4) * s);
+  }
+}
+
 inline dim3 rotation_block(int head_size, int width) { return dim3(GROUP * min(head_size / width, MAX_WARPS)); }
 
 // Calls f with the values per lane of a rotation `width` wide as a compile-time constant.
@@ -292,5 +396,40 @@ extern "C" void hadamard_rows(const void *src, void *dst, int64_t elements, int3
   });
   if (!ok) {
     fprintf(stderr, "hadamard_rows received unsupported dtype %u or width %d\n", dtype, width);
+  }
+}
+
+extern "C" void reshape_and_cache_nvfp4(const void *src, void *cache, const int64_t *slot_mapping, int32_t num_tokens,
+                                        int32_t num_heads, int32_t head_size, int32_t block_size, int32_t stride,
+                                        uint32_t dtype, cudaStream_t stream) {
+  const dim3 grid(num_tokens, num_heads);
+  const dim3 block(head_size / FP4_GROUP);
+  const bool ok = with_dtype(dtype, [&](auto type) {
+    using T = std::remove_pointer_t<decltype(type)>;
+    reshape_and_cache_nvfp4_kernel<T><<<grid, block, 0, stream>>>(static_cast<const T *>(src),
+                                                                  static_cast<uint8_t *>(cache), slot_mapping,
+                                                                  num_heads, head_size, block_size, stride);
+    return true;
+  });
+  if (!ok) {
+    fprintf(stderr, "reshape_and_cache_nvfp4 received unsupported dtype %u\n", dtype);
+  }
+}
+
+extern "C" void gather_kv_cache_nvfp4(const void *cache, void *out, const int32_t *block_table,
+                                      const int32_t *cu_seq_lens, int32_t num_tokens, int32_t num_seqs,
+                                      int32_t block_size, int32_t block_table_stride, int32_t num_kv_heads,
+                                      int32_t head_size, uint32_t out_dtype, cudaStream_t stream) {
+  const dim3 grid(num_tokens, num_kv_heads);
+  const dim3 block(head_size / FP4_GROUP);
+  const bool ok = with_dtype(out_dtype, [&](auto type) {
+    using T = std::remove_pointer_t<decltype(type)>;
+    gather_kv_cache_nvfp4_kernel<T><<<grid, block, 0, stream>>>(
+        static_cast<const uint8_t *>(cache), static_cast<T *>(out), block_table, cu_seq_lens, num_seqs, block_size,
+        block_table_stride, num_kv_heads, head_size);
+    return true;
+  });
+  if (!ok) {
+    fprintf(stderr, "gather_kv_cache_nvfp4 received unsupported dtype %u\n", out_dtype);
   }
 }
