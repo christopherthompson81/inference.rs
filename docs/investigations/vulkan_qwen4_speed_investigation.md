@@ -95,6 +95,6 @@ master:       63.9 57.6 | 66.5 60.4 | 61.4 60.2   mean 61.7 tok/s
 syncs fixed:  76.7 75.5 | 78.6 80.0 | 76.4 79.3   mean 77.8 tok/s   (+26%)
 ```
 Still uploaded inside a step (capture-blocking, cheap in eager): the RoPE positions (`text_positions_tensor`, which
-`metadata.rope_positions` replaces as on CUDA), an `arange` in GDN's `causal_conv1d`, the scalar of a `clamp` in the
+`metadata.rope_positions` replaces as on CUDA), a 0..batch index tensor built in GDN's `causal_conv1d`, the scalar of a `clamp` in the
 hyper-connection mix (`binary_op_scalar`), and the PLE rows looked up on the host (8 KB a step; CUDA gathers them in a
 host function inside its graph, which Vulkan lacks).
