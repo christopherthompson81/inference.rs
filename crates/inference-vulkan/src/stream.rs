@@ -27,6 +27,60 @@ pub(crate) const DISCRETE_MAX_IN_FLIGHT: usize = 3;
 /// at half this, Qwen3.8-27B's batches waited too (prefill 342 tok/s, was ~500).
 pub(crate) const MAX_IN_FLIGHT_BYTES: u64 = 512 << 20;
 
+/// The buffers dispatches read and wrote since the last barrier: a dispatch takes one first only to read or write what
+/// they wrote, or to write what they read, so independent dispatches run side by side.
+#[derive(Default)]
+pub(crate) struct Hazards {
+    read: Vec<vk::Buffer>,
+    written: Vec<vk::Buffer>,
+    // a `dispatch_beside_next`'s accesses, left out of the next dispatch's check
+    beside: Vec<(vk::Buffer, bool)>,
+}
+
+impl Hazards {
+    /// Whether a dispatch binding `buffers` (bit b of `writes`: binding b is written) must wait for the ones before.
+    pub(crate) fn conflicts(&self, buffers: &[vk::Buffer], writes: u64) -> bool {
+        buffers.iter().enumerate().any(|(b, buffer)| {
+            self.written.contains(buffer) || (writes >> b & 1 == 1 && self.read.contains(buffer))
+        })
+    }
+
+    /// Adds a dispatch's accesses; `beside` holds them out of the next dispatch's check.
+    pub(crate) fn note(&mut self, buffers: &[vk::Buffer], writes: u64, beside: bool) {
+        let accesses = buffers
+            .iter()
+            .enumerate()
+            .map(|(b, &buffer)| (buffer, writes >> b & 1 == 1));
+        let held = std::mem::take(&mut self.beside);
+        if beside {
+            self.beside = accesses.collect();
+            self.add(held);
+        } else {
+            self.add(held.into_iter().chain(accesses));
+        }
+    }
+
+    fn add(&mut self, accesses: impl IntoIterator<Item = (vk::Buffer, bool)>) {
+        for (buffer, write) in accesses {
+            let list = if write {
+                &mut self.written
+            } else {
+                &mut self.read
+            };
+            if !list.contains(&buffer) {
+                list.push(buffer);
+            }
+        }
+    }
+
+    /// After a barrier: everything before is ordered.
+    pub(crate) fn clear(&mut self) {
+        self.read.clear();
+        self.written.clear();
+        self.beside.clear();
+    }
+}
+
 /// A barrier's scope on one side, its stages and accesses. Work owes the next command its barrier rather than ending on
 /// one: NVIDIA's driver (615.71) stalls matrix-core kernels ~1 s some seconds into work whose submits end on barriers.
 #[derive(Clone, Copy)]
@@ -36,11 +90,6 @@ pub(crate) struct Owed {
 }
 
 impl Owed {
-    /// A dispatch's writes.
-    pub(crate) const WRITES: Self = Self {
-        stages: vk::PipelineStageFlags::COMPUTE_SHADER,
-        access: vk::AccessFlags::SHADER_WRITE,
-    };
     /// A dispatch's reads and writes.
     pub(crate) const COMPUTE: Self = Self {
         stages: vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -81,6 +130,8 @@ pub(crate) struct Stream {
     open: Option<Batch>,
     // the barrier the last submitted batch owed, recorded at the start of the next
     owed: Option<Owed>,
+    // what the last submitted batch's dispatches touched since its last barrier
+    hazards: Hazards,
     in_flight: VecDeque<Batch>,
     spare: Vec<(vk::CommandBuffer, vk::Fence)>,
     // batches recorded under a capture: ended, never submitted, kept for replays
@@ -103,6 +154,7 @@ pub(crate) struct Batch {
     // the buffer bytes allocated while it recorded, which its retained temporaries hold until it finishes
     pub(crate) bytes: u64,
     pub(crate) owed: Option<Owed>,
+    pub(crate) hazards: Hazards,
     // a replay's submit: its command buffers belong to the capture, which `retained` holds; only the fence is reset
     pub(crate) replay: bool,
 }
@@ -210,6 +262,7 @@ impl Stream {
             max_in_flight: None,
             open: None,
             owed: None,
+            hazards: Hazards::default(),
             in_flight: VecDeque::new(),
             spare: Vec::new(),
             captured: None,
@@ -261,6 +314,7 @@ impl Stream {
                 queries,
                 bytes: 0,
                 owed: self.owed.take(),
+                hazards: std::mem::take(&mut self.hazards),
                 replay: false,
             });
         }
@@ -279,6 +333,7 @@ impl Stream {
     pub(crate) fn end_capture(&mut self, device: &ash::Device) -> Result<Vec<Batch>> {
         if let Some(mut batch) = self.open.take() {
             self.owed = batch.owed.take();
+            self.hazards = std::mem::take(&mut batch.hazards);
             // SAFETY: begun in `open` and ended once here
             unsafe { device.end_command_buffer(batch.buffer)? };
             self.captured.as_mut().expect("capturing").push(batch);
@@ -323,6 +378,7 @@ impl Stream {
             queries: None,
             bytes: 0,
             owed: None,
+            hazards: Hazards::default(),
             replay: true,
         });
         // whatever records next orders after the replay's commands
@@ -371,6 +427,7 @@ impl Stream {
                 ));
             }
             self.owed = batch.owed.take();
+            self.hazards = std::mem::take(&mut batch.hazards);
             // SAFETY: begun in `open` and ended once here; it is submitted only by replays
             unsafe { device.end_command_buffer(batch.buffer)? };
             captured.push(batch);
@@ -378,6 +435,7 @@ impl Stream {
         }
         batch.bytes = bytes;
         self.owed = batch.owed;
+        self.hazards = std::mem::take(&mut batch.hazards);
         let buffers = [batch.buffer];
         let (semaphores, values): (Vec<_>, Vec<_>) = waits.iter().copied().unzip();
         let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
@@ -510,5 +568,36 @@ fn profile_pool(device: &ash::Device, buffer: vk::CommandBuffer) -> Result<Optio
         device.cmd_reset_query_pool(buffer, pool, 0, PROFILE_QUERIES);
         device.cmd_write_timestamp(buffer, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 0);
         Ok(Some(pool))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Hazards;
+    use ash::vk::{self, Handle};
+
+    // reads share, a read or write of what was written waits, a write of what was read waits, and a
+    // `dispatch_beside_next`'s accesses join only after the dispatch that follows it
+    #[test]
+    fn hazards_order_only_dependent_dispatches() {
+        let [a, b, c, d] = [1u64, 2, 3, 4].map(vk::Buffer::from_raw);
+        let mut hazards = Hazards::default();
+        // reads `a`, writes `b`
+        hazards.note(&[a, b], 0b10, false);
+        assert!(
+            !hazards.conflicts(&[a, c], 0b10),
+            "both read `a`, write apart"
+        );
+        assert!(hazards.conflicts(&[b, c], 0b10), "reads what was written");
+        assert!(hazards.conflicts(&[c, a], 0b10), "writes what was read");
+        assert!(hazards.conflicts(&[c, b], 0b10), "writes what was written");
+        hazards.clear();
+        assert!(!hazards.conflicts(&[b, a], 0b11));
+        // beside the next: writes `c`, which the next (writing `d`) may not touch, and the one after waits for
+        hazards.note(&[a, c], 0b10, true);
+        assert!(!hazards.conflicts(&[a, c], 0b10), "the dispatch beside it");
+        hazards.note(&[a, d], 0b10, false);
+        assert!(hazards.conflicts(&[c], 0));
+        assert!(hazards.conflicts(&[d], 0));
     }
 }
