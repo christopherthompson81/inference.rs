@@ -271,6 +271,9 @@ mod tests {
     const LOWRANK: usize = 8;
     const EPS: f32 = 1e-6;
     const TOLERANCE: f32 = 1e-5;
+    // one row past a grid's y limit (65,535): several long prompt chunks streamed through a layer at once
+    const MANY_ROWS: usize = 65_537;
+    const NARROW_HIDDEN: usize = 32;
 
     fn patterned(shape: (usize, usize), salt: usize) -> Result<Tensor> {
         let values = (0..shape.0 * shape.1)
@@ -335,6 +338,33 @@ mod tests {
                 &expected
             )? < TOLERANCE
         );
+        Ok(())
+    }
+
+    // the row ops take more rows than one grid dimension holds along y
+    #[test]
+    fn row_ops_take_more_rows_than_a_grid_dimension() -> Result<()> {
+        let Ok(cuda) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let width = STREAMS * NARROW_HIDDEN;
+        let x = patterned((MANY_ROWS, width), 1)?;
+        let scale = (patterned((1, width), 2)?.squeeze(0)? + 1.0)?;
+        let on = |t: &Tensor| t.to_device(&cuda);
+        let grouped = x.reshape((MANY_ROWS, STREAMS, NARROW_HIDDEN))?;
+        let rms = (grouped.sqr()?.mean_keepdim(D::Minus1)? + f64::from(EPS))?.sqrt()?;
+        let expected = grouped
+            .broadcast_div(&rms)?
+            .reshape((MANY_ROWS, width))?
+            .broadcast_mul(&scale)?;
+        let normed = group_norm(&on(&x)?, &on(&scale)?, NARROW_HIDDEN, EPS)?;
+        assert!(max_diff(&normed, &expected)? < TOLERANCE);
+        let mix_in = patterned((MANY_ROWS, width), 3)?;
+        let expected = (inference_tensor::nn::ops::sigmoid(&mix_in)? * &x)?
+            .reshape((MANY_ROWS, STREAMS, NARROW_HIDDEN))?
+            .mean(1)?;
+        let mixed = mix(&on(&mix_in)?, &on(&x)?, STREAMS, NARROW_HIDDEN)?;
+        assert!(max_diff(&mixed, &expected)? < TOLERANCE);
         Ok(())
     }
 }

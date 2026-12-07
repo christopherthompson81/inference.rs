@@ -49,8 +49,9 @@ __global__ void __launch_bounds__(kNormThreads)
     hc_group_norm_kernel(const T *__restrict__ x, const T *__restrict__ scale,
                          T *__restrict__ out, int width, int group,
                          float eps) {
-  const int64_t base = (int64_t)blockIdx.y * width + (int64_t)blockIdx.x * group;
-  const int scale_base = blockIdx.x * group;
+  // rows run along x, whose grid limit (2^31 - 1) a long prompt's rows cannot reach as y's (65,535) can
+  const int64_t base = (int64_t)blockIdx.x * width + (int64_t)blockIdx.y * group;
+  const int scale_base = blockIdx.y * group;
   float v[kNormPerThread];
   float ss = 0.0f;
 #pragma unroll
@@ -75,17 +76,17 @@ template <typename T>
 __global__ void hc_mix_kernel(const T *__restrict__ mix,
                               const T *__restrict__ normed, T *__restrict__ out,
                               int streams, int hidden) {
-  const int h = blockIdx.x * blockDim.x + threadIdx.x;
+  const int h = blockIdx.y * blockDim.x + threadIdx.x;
   if (h >= hidden) {
     return;
   }
-  const int64_t row = (int64_t)blockIdx.y * streams * hidden;
+  const int64_t row = (int64_t)blockIdx.x * streams * hidden;
   float acc = 0.0f;
   for (int s = 0; s < streams; ++s) {
     const int64_t at = row + (int64_t)s * hidden + h;
     acc += sigmoidf(load_f(mix + at)) * load_f(normed + at);
   }
-  store_f(out + (int64_t)blockIdx.y * hidden + h, acc / streams);
+  store_f(out + (int64_t)blockIdx.x * hidden + h, acc / streams);
 }
 
 // silu(x * scale) elementwise: the low-rank mix's activation, and with scale
@@ -147,7 +148,7 @@ int blocks_for(int64_t n) {
     if (group > kNormThreads * kNormPerThread) {                               \
       return (int)cudaErrorInvalidValue;                                       \
     }                                                                          \
-    hc_group_norm_kernel<T><<<dim3(width / group, rows), kNormThreads, 0,      \
+    hc_group_norm_kernel<T><<<dim3(rows, width / group), kNormThreads, 0,      \
                               reinterpret_cast<cudaStream_t>(stream)>>>(       \
         (const T *)x, (const T *)scale, (T *)out, width, group, eps);          \
     return (int)cudaGetLastError();                                            \
@@ -155,7 +156,7 @@ int blocks_for(int64_t n) {
   extern "C" int hc_mix_##tag(const void *mix, const void *normed, void *out,  \
                               int rows, int streams, int hidden,               \
                               int64_t stream) {                                \
-    hc_mix_kernel<T><<<dim3(blocks_for(hidden), rows), kHyperThreads, 0,       \
+    hc_mix_kernel<T><<<dim3(rows, blocks_for(hidden)), kHyperThreads, 0,       \
                        reinterpret_cast<cudaStream_t>(stream)>>>(              \
         (const T *)mix, (const T *)normed, (T *)out, streams, hidden);         \
     return (int)cudaGetLastError();                                            \
