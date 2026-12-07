@@ -236,3 +236,28 @@ round 2 master: 78.2 81.1   fused GLU: 79.5 80.2
 round 3 master: 80.3 82.3   fused GLU: 79.8 77.1
 ```
 79.9 vs 80.0: the expected ~1% (40 links) is under the bench's resolution. No separate quantize is left in the step.
+
+## Run 10 - 2026-12-07 19:00
+
+Question: what makes a full-attention (QSA) layer ~52 dispatches where a GDN layer runs ~35? A per-dispatch trace with
+each dispatch's calling source line (temporary, a backtrace a dispatch), one decode step, one QSA layer:
+```
+qsa.rs:206  rotation rows (cos | sin | 0), the same for every layer       3 copies
+write_kv_cache: force_contiguous of K and V (already contiguous: 1 token, 1 head) 2 copies a write, 3 writes
+paged_rows_write a cache: f32 -> f16 convert, then the row write            2 a cache, 6 caches
+pool: rope_prefix as tensor ops (cat cos, cat sin, neg, cat, 3 maps, cat)   12
+```
+Pooling runs every decode step (120 rope_prefix dispatches a token, 30 rotation copies). Changes:
+- `rope_prefix` is one `rope` dispatch on Vulkan (the kernel passes the columns past the rotated ones through);
+- the rotation rows are made by the step's first QSA layer and shared (`QsaStep::rotation`, kept per device and dtype);
+- `write_kv_cache` takes `contiguous()` rather than `force_contiguous()`, copying only a strided input;
+- `paged_rows_write` reads f32 rows into a f16/bf16 cache, rounding with `f32_to_half` as `convert_f16` does.
+
+Greedy 600 tokens identical on Gemma 3 4B and Qwen4 (the fused rope too). A captured step 1,937 -> 1,701 dispatches.
+`ab.sh 3` against master (#1144):
+```
+round 1 master: 78.5 81.7   qsa: 84.3 85.5
+round 2 master: 79.0 80.4   qsa: 80.6 87.3
+round 3 master: 78.8 82.2   qsa: 81.1 82.4
+```
+~+4% (83.5 vs 80.1), ahead in every round.
