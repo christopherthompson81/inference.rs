@@ -157,3 +157,23 @@ with execution.
 Next: the GPU's work. ~1,080 of the 2,198 dispatches are tiny (hyper-connection ops, activation quantizes, copies,
 elementwise maps; ~2.5 ms a token), each paying a barrier; fusing them is the lever. Replay stays opt-in for later
 kernels and hosts where recording is the cost (an iGPU's CPU).
+
+## Run 7 - 2026-12-07 14:00
+
+Question: how much of a token do the barriers cost? Every command was followed by a full memory barrier. A throwaway
+build skipping the compute-to-compute ones (output wrong, decode length fixed by `ignore_eos`), `ab.sh 2`:
+```
+round 1 base: 78.5 78.0   no barriers: 101.5 116.6
+round 2 base: 77.2 78.2   no barriers: 126.8 131.3
+```
+The barriers hold ~40% of the token. Dispatches now take one only where they depend on the work since the last
+(`Hazards`: reading or writing a buffer written since, or writing one read since, from each pipeline's SPIR-V
+write mask). Greedy 600 tokens identical on Gemma 3 4B and Qwen4. `ab.sh 3`:
+```
+round 1 master: 74.8 73.4   hazards: 82.8 81.9
+round 2 master: 77.7 74.2   hazards: 79.3 82.8
+round 3 master: 73.7 73.8   hazards: 75.5 78.9
+```
+~+7%. Counted (temporary counters, 5 s of decode): 1,752 barriers a token of 2,198 dispatches, and of those 98% are
+read-after-write (the dispatch reads what the one before wrote), 2% write-after-read. The step is one long chain;
+what removes its barriers is fewer links: fused kernels.

@@ -341,7 +341,7 @@ impl Pipeline {
     }
 
     /// Records one dispatch over `groups` workgroups with `buffers` bound in order and `push` as its constants, ordered
-    /// before whatever is recorded after it.
+    /// before whatever recorded after it reads what it writes or writes what it touches.
     pub(crate) fn dispatch(
         &self,
         recorder: &Recorder<'_>,
@@ -412,7 +412,7 @@ impl Pipeline {
                 std::ffi::CString::new(self.name).unwrap_or_default(),
             )
         });
-        recorder.settle(crate::stream::Owed::COMPUTE);
+        recorder.order_dispatch(buffers, self.writes, !ordered);
         // SAFETY: the command buffer is recording, and the descriptors' buffers outlive the submit (its caller waits)
         unsafe {
             if let Some((labels, name)) = &label {
@@ -446,10 +446,6 @@ impl Pipeline {
             if let Some((labels, _)) = &label {
                 labels.cmd_end_debug_utils_label(recorder.buffer);
             }
-        }
-        if ordered {
-            // the next command reads what this one wrote
-            recorder.owe(crate::stream::Owed::WRITES);
         }
         recorder.dispatches.set(recorder.dispatches.get() + 1);
         recorder.profile(self.name);

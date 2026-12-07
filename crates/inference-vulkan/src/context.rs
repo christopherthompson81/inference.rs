@@ -131,6 +131,7 @@ pub struct Recorder<'a> {
     shape: RefCell<Option<(String, u64)>>,
     // the barrier the commands so far owe the next one
     owed: Cell<Option<crate::stream::Owed>>,
+    hazards: RefCell<crate::stream::Hazards>,
 }
 
 impl Context {
@@ -499,9 +500,11 @@ impl Context {
             profiled: RefCell::new(std::mem::take(&mut batch.profiled)),
             shape: RefCell::new(None),
             owed: Cell::new(batch.owed),
+            hazards: RefCell::new(std::mem::take(&mut batch.hazards)),
         };
         let out = record(&recorder);
         batch.owed = recorder.owed.get();
+        batch.hazards = std::mem::take(&mut *recorder.hazards.borrow_mut());
         batch.profiled = recorder.profiled.into_inner();
         batch.retained.append(&mut recorder.retained.into_inner());
         batch.waits.append(&mut recorder.waits.into_inner());
@@ -928,6 +931,7 @@ impl Recorder<'_> {
         let Some(owed) = self.owed.take() else {
             return;
         };
+        self.hazards.borrow_mut().clear();
         let barrier = vk::MemoryBarrier::default()
             .src_access_mask(owed.access)
             .dst_access_mask(next.access);
@@ -948,6 +952,16 @@ impl Recorder<'_> {
     /// Orders the next command after what was just recorded (the barrier goes in ahead of it, see [`Self::settle`]).
     pub(crate) fn owe(&self, owed: crate::stream::Owed) {
         self.owed.set(Some(owed));
+    }
+
+    /// Settles a barrier ahead of a dispatch binding `buffers` (`writes` as [`crate::stream::Hazards::conflicts`]) only
+    /// where it touches what the dispatches since the last one did, or one is owed already; then notes its accesses.
+    pub(crate) fn order_dispatch(&self, buffers: &[vk::Buffer], writes: u64, beside_next: bool) {
+        if self.owed.get().is_none() && self.hazards.borrow().conflicts(buffers, writes) {
+            self.owe(crate::stream::Owed::COMPUTE);
+        }
+        self.settle(crate::stream::Owed::COMPUTE);
+        self.hazards.borrow_mut().note(buffers, writes, beside_next);
     }
 
     /// Keeps `resource` alive until the commands recorded here have finished: a pooled buffer's allocation rather than
