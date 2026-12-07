@@ -349,6 +349,43 @@ pub fn hadamard(x: &Tensor, width: usize) -> Result<Tensor> {
     Ok(out)
 }
 
+/// `x`'s values as an NVFP4 cache holds them, along its last dim (a multiple of 16): what attention reads back.
+pub fn nvfp4_round_trip(x: &Tensor) -> Result<Tensor> {
+    const OP: &str = "nvfp4_round_trip";
+    let code = dtype_code(x.dtype(), OP)?;
+    if !x
+        .dim(inference_tensor::D::Minus1)?
+        .is_multiple_of(kv_quant::NVFP4_GROUP)
+    {
+        inference_tensor::bail!(
+            "{OP} needs a last dim that is a multiple of {}, got {:?}",
+            kv_quant::NVFP4_GROUP,
+            x.shape()
+        );
+    }
+    let x = x.contiguous()?;
+    // SAFETY: the kernel writes every element
+    let out = unsafe { Tensor::empty(x.shape(), x.dtype(), x.device())? };
+    {
+        let (x_s, x_l) = x.storage_and_layout();
+        let (out_s, _) = out.storage_and_layout();
+        let x_s = cuda(&x_s, "x")?;
+        let (src, _s) = raw(x_s, x.dtype(), x_l.start_offset(), "x")?;
+        let (dst, _d) = raw(cuda(&out_s, "out")?, x.dtype(), 0, "out")?;
+        // SAFETY: both pointers are live contiguous cuda allocations of x's shape, on its stream
+        unsafe {
+            ffi::nvfp4_round_trip(
+                src as *const _,
+                dst as *mut _,
+                x.elem_count() as i64,
+                code,
+                x_s.device().cuda_stream().cu_stream(),
+            );
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,6 +511,50 @@ mod tests {
                 // rows past the sequences come back as zeros
                 assert!(out[rows..].iter().all(|x| *x == 0.0));
             }
+        }
+        Ok(())
+    }
+
+    // Rounding fresh rows to NVFP4 gives what a cache holding them gathers back, and rounding again keeps them
+    #[test]
+    fn nvfp4_round_trip_is_what_the_cache_reads_back() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let tokens = 10;
+        let slots = Tensor::arange(0i64, tokens as i64, &device)?;
+        let block_table = Tensor::new(&[[0i32, 1]], &device)?;
+        let cu_seq_lens = Tensor::new(&[0i32, tokens as i32], &device)?;
+        let units = kv_quant::nvfp4_row_bytes(HEAD_DIM) / 2;
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            let input = Tensor::from_vec(values(tokens), (tokens, HEADS, HEAD_DIM), &device)?
+                .to_dtype(dtype)?;
+            let fresh = || {
+                Tensor::zeros(
+                    (BLOCKS, HEADS, BLOCK_SIZE, units),
+                    kv_quant::NVFP4_CACHE_DTYPE,
+                    &device,
+                )
+            };
+            let (key_cache, value_cache) = (fresh()?, fresh()?);
+            reshape_and_cache_quant(&input, &input, &key_cache, &value_cache, &slots)?;
+            let (read, _) = gather_kv_cache_quant(
+                &key_cache,
+                &value_cache,
+                &block_table,
+                &cu_seq_lens,
+                tokens,
+                HEAD_DIM,
+                dtype,
+            )?;
+            let rounded = nvfp4_round_trip(&input)?;
+            let as_f32 = |t: &Tensor| t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
+            assert_eq!(as_f32(&rounded)?, as_f32(&read)?, "{dtype:?}");
+            assert_eq!(
+                as_f32(&nvfp4_round_trip(&rounded)?)?,
+                as_f32(&rounded)?,
+                "{dtype:?} twice"
+            );
         }
         Ok(())
     }

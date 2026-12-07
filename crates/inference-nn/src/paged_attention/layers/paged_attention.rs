@@ -1874,6 +1874,26 @@ impl PagedAttention {
             return Ok(Some(att));
         }
 
+        let written = tensors;
+        // attention over fresh rows reads them as an NVFP4 cache would hand them back, as the model was trained
+        #[cfg(all(feature = "cuda", target_family = "unix"))]
+        let nvfp4_rows;
+        #[cfg(all(feature = "cuda", target_family = "unix"))]
+        let tensors = if key_cache.as_ref().is_some_and(|c| {
+            c.dtype() == inference_paged_attn::kv_quant::NVFP4_CACHE_DTYPE && c.device().is_cuda()
+        }) {
+            nvfp4_rows = (
+                inference_paged_attn::nvfp4_round_trip(tensors.key)?,
+                inference_paged_attn::nvfp4_round_trip(tensors.value)?,
+            );
+            PagedForwardTensors {
+                key: &nvfp4_rows.0,
+                value: &nvfp4_rows.1,
+                ..tensors
+            }
+        } else {
+            tensors
+        };
         // fattn takes packed sinks as it takes any packed query; Metal's sinks kernel wants it padded per sequence
         let att = if ctx.flash_params.is_some_and(|params| params.packed)
             && ctx.sdpa_params.sinks.is_some()
@@ -1906,8 +1926,8 @@ impl PagedAttention {
         };
 
         if write_cache && key_cache.as_ref().is_some_and(|_| value_cache.is_some()) {
-            let key = tensors.key.transpose(1, 2)?;
-            let value = tensors.value.transpose(1, 2)?;
+            let key = written.key.transpose(1, 2)?;
+            let value = written.value.transpose(1, 2)?;
             let key_cache = key_cache.as_mut().unwrap();
             let value_cache = value_cache.as_mut().unwrap();
             let scales = self.cache_scales(key_cache);

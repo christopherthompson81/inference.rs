@@ -275,6 +275,35 @@ __global__ void reshape_and_cache_nvfp4_kernel(const T *__restrict__ src, uint8_
   row[head_size / 2 + group] = scale_byte;
 }
 
+// Contiguous rows' values as an NVFP4 cache holds them (quantized and dequantized in place of `dst`), a thread a
+// group of 16: what attention over fresh K/V sees when the cache is NVFP4, as reading them back from it would.
+template <typename T>
+__global__ void nvfp4_round_trip_kernel(const T *__restrict__ src, T *__restrict__ dst, int64_t groups) {
+  const int64_t g = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (g >= groups) {
+    return;
+  }
+  const T *in = src + g * FP4_GROUP;
+  float v[FP4_GROUP];
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < FP4_GROUP; ++i) {
+    v[i] = __bfloat162float(__float2bfloat16_rn(to_float(in[i])));
+    const float a = fabsf(v[i]);
+    amax = fmaxf(amax, a == a ? a : INFINITY);
+  }
+  const float clamped = fminf(fmaxf(amax * (1.0f / 6.0f), FP4_MIN_SCALE), FP4_MAX_SCALE);
+  const float s = e4m3_to_float(uint8_t(__nv_cvt_float_to_fp8(clamped, __NV_SATFINITE, __NV_E4M3)));
+  // a cache reads a NaN or infinite group back under its NaN scale
+  const float read_scale = isinf(amax) ? e4m3_to_float(FP4_NAN_SCALE) : s;
+  T *out = dst + g * FP4_GROUP;
+#pragma unroll
+  for (int i = 0; i < FP4_GROUP; ++i) {
+    const uint32_t code = e2m1_code(fabsf(v[i]), s) | ((__float_as_uint(v[i]) >> 31) << 3);
+    out[i] = from_float<T>(e2m1_value(code) * read_scale);
+  }
+}
+
 // One cache's NVFP4 rows dequantized into `[tokens, kv_heads, head_size]`, a thread a group of 16.
 template <typename T>
 __global__ void gather_kv_cache_nvfp4_kernel(const uint8_t *__restrict__ cache, T *__restrict__ out,
@@ -431,5 +460,23 @@ extern "C" void gather_kv_cache_nvfp4(const void *cache, void *out, const int32_
   });
   if (!ok) {
     fprintf(stderr, "gather_kv_cache_nvfp4 received unsupported dtype %u\n", out_dtype);
+  }
+}
+
+extern "C" void nvfp4_round_trip(const void *src, void *dst, int64_t elements, uint32_t dtype, cudaStream_t stream) {
+  const int64_t groups = elements / FP4_GROUP;
+  if (groups == 0) {
+    return;
+  }
+  const int threads = 256;
+  const dim3 grid(unsigned((groups + threads - 1) / threads));
+  const bool ok = with_dtype(dtype, [&](auto type) {
+    using T = std::remove_pointer_t<decltype(type)>;
+    nvfp4_round_trip_kernel<T><<<grid, threads, 0, stream>>>(static_cast<const T *>(src), static_cast<T *>(dst),
+                                                            groups);
+    return true;
+  });
+  if (!ok) {
+    fprintf(stderr, "nvfp4_round_trip received unsupported dtype %u\n", dtype);
   }
 }

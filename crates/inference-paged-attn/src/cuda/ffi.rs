@@ -268,6 +268,14 @@ inference_tensor::kernel_library! {
             stream: CUstream,
         );
 
+        pub fn nvfp4_round_trip(
+            src: *const c_void,
+            dst: *mut c_void,
+            elements: i64,
+            dtype: u32,
+            stream: CUstream,
+        );
+
         pub fn hadamard_rows(
             src: *const c_void,
             dst: *mut c_void,
