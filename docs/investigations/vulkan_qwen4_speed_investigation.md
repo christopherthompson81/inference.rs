@@ -69,3 +69,32 @@ No difference: the checks are not where the host's time goes, and dev-build Vulk
 With submit policy (Run 2) and the checks out, the host's ~10 ms a token is the per-op work itself (our tensor ops
 and recording, ~5 ms; the driver's recording, ~4.5 ms over ~2,300 dispatches), which only replaying a recorded
 decode step removes.
+
+## Run 4 - 2026-12-07 08:00
+
+Question: what does a captured decode step trip over? Capture and replay landed in `inference-vulkan` (a stream keeps
+its batches unsubmitted; a GPU wait, another stream's unfinished work or a host upload fails the capture;
+`INFERENCE_VULKAN_CAPTURE_TRACE` prints each with its backtrace). A temporary probe captured each one-token decode step
+of Qwen4 and replayed it at once.
+
+The capture failed on host round trips that eager decode pays every token too. A temporary count of `synchronize`
+calls over 300 tokens: 3,600, 12 a token, each draining the GPU:
+```
+~10 a token  QSA's pooling: `cells.to_dtype(I64)`, no Vulkan u32 -> i64 cast, so a CPU round trip each QSA layer
+~1           `qsa_decode_plan`: a custom op with no Vulkan kernel, run on the CPU over read-back tables
+1            GDN's `scatter_conv_state`: the slot indices read back (`to_vec1`)
+1            the sampled token (needed)
++ the RoPE positions' u32 -> f32 cast in `compute_text_cos_sin`, on the CPU
+```
+Fixed with kernels: `widen_u32` (u32 to f32 or i64), `qsa_decode_plan.comp` (the CPU's plan exactly), `copy_rows`
+(state rows to device-named slots, which the hybrid cache's scatters now take on Vulkan, host indices or not).
+Syncs: 300 over 300 tokens. Greedy text unchanged. Alternated, fresh server, 30 s idle, 400-token warm-up, three
+rounds:
+```
+master:       63.9 57.6 | 66.5 60.4 | 61.4 60.2   mean 61.7 tok/s
+syncs fixed:  76.7 75.5 | 78.6 80.0 | 76.4 79.3   mean 77.8 tok/s   (+26%)
+```
+Still uploaded inside a step (capture-blocking, cheap in eager): the RoPE positions (`text_positions_tensor`, which
+`metadata.rope_positions` replaces as on CUDA), an `arange` in GDN's `causal_conv1d`, the scalar of a `clamp` in the
+hyper-connection mix (`binary_op_scalar`), and the PLE rows looked up on the host (8 KB a step; CUDA gathers them in a
+host function inside its graph, which Vulkan lacks).

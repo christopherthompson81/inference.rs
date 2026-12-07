@@ -48,6 +48,8 @@ struct Lane {
     flushed_at: AtomicU64,
     // command buffers and fences dropped captures gave back, which the stream takes back while it holds its lock
     released: Mutex<Vec<(vk::CommandBuffer, vk::Fence)>>,
+    // a capture records: host data uploaded now would replay stale
+    capturing: AtomicBool,
 }
 
 const REQUIRED_EXTENSIONS: [&CStr; 3] = [
@@ -291,6 +293,7 @@ impl Context {
                 allocated: AtomicU64::new(0),
                 flushed_at: AtomicU64::new(0),
                 released: Mutex::new(Vec::new()),
+                capturing: AtomicBool::new(false),
             });
         }
         let disk_cache = crate::pipeline::DiskCache::open(&device, &properties)?;
@@ -624,6 +627,12 @@ impl Context {
             .expect("vulkan stream poisoned");
         self.live()?;
         if stream.captured.is_some() {
+            if std::env::var_os(CAPTURE_TRACE_ENV).is_some() {
+                eprintln!(
+                    "vulkan capture: waits for the GPU\n{}",
+                    std::backtrace::Backtrace::force_capture()
+                );
+            }
             return Err(crate::Error::Capture("waits for the GPU"));
         }
         self.flush_lane(index, &mut stream)?;
@@ -662,7 +671,27 @@ impl Context {
             .expect("quantized cache poisoned")
             .clear();
         stream.begin_capture();
+        self.lanes[index].capturing.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Fails an upload of `bytes` from the host while this thread's stream captures: a replay would copy the
+    /// capture's data again. Under [`CAPTURE_TRACE_ENV`] it is printed with where it came from and let through.
+    pub(crate) fn check_upload(&self, bytes: usize) -> Result<()> {
+        if !self.lanes[self.current_stream()]
+            .capturing
+            .load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        if std::env::var_os(CAPTURE_TRACE_ENV).is_some() {
+            eprintln!(
+                "vulkan capture: {bytes} bytes uploaded\n{}",
+                std::backtrace::Backtrace::force_capture()
+            );
+            return Ok(());
+        }
+        Err(crate::Error::Capture("uploads host data"))
     }
 
     /// The commands this thread's stream recorded since [`Self::begin_capture`], with everything they use, and the
@@ -671,6 +700,7 @@ impl Context {
         let index = self.current_stream();
         let lane = &self.lanes[index];
         let mut stream = lane.stream.lock().expect("vulkan stream poisoned");
+        lane.capturing.store(false, Ordering::Release);
         let waits = !stream.open_waits().is_empty();
         let batches = stream.end_capture(&self.device)?;
         drop(stream);
@@ -1417,6 +1447,9 @@ fn eligible(instance: &ash::Instance) -> Result<Vec<Eligible>> {
     });
     Ok(candidates)
 }
+
+/// Set to print each host upload a capture makes, with its backtrace, rather than fail the capture.
+pub const CAPTURE_TRACE_ENV: &str = "INFERENCE_VULKAN_CAPTURE_TRACE";
 
 /// A step's commands as [`Context::end_capture`] kept them, with every buffer they use, for [`Context::replay`].
 pub struct Capture {

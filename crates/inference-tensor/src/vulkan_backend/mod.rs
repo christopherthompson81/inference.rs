@@ -1702,6 +1702,85 @@ pub(crate) fn qsa_select_cells(
     Ok(tensor_of(out, (rows, width)))
 }
 
+pub(crate) fn copy_rows(src: &Tensor, dst: &Tensor, indices: &Tensor) -> Result<()> {
+    let rows = indices.dims1()?;
+    let row_elems = dst.dims()[1..].iter().product::<usize>();
+    let size = dst.dtype().size_in_bytes();
+    if src.dtype() != dst.dtype()
+        || src.elem_count() != rows * row_elems
+        || !(row_elems * size).is_multiple_of(4)
+        || !(dst.layout().start_offset() * size).is_multiple_of(4)
+    {
+        crate::bail!(
+            "copy_rows takes {rows} rows of a {:?} {:?} into {:?} {:?} in whole words",
+            src.dtype(),
+            src.shape(),
+            dst.dtype(),
+            dst.shape()
+        );
+    }
+    let src = src.contiguous()?;
+    if !(src.layout().start_offset() * size).is_multiple_of(4) {
+        crate::bail!("copy_rows' source starts mid-word");
+    }
+    let (sb, db, ib) = (
+        bound(&src, src.dtype())?,
+        bound(dst, dst.dtype())?,
+        bound(&indices.contiguous()?, DType::U32)?,
+    );
+    let words = |at: usize| at * size / 4;
+    let device = dst.device().as_vulkan_device()?.clone();
+    device
+        .context
+        .record(|r| {
+            r.copy_rows(&inference_vulkan::CopyRows {
+                rows,
+                row_words: row_elems * size / 4,
+                src: (&sb.0, words(sb.1)),
+                dst: (&db.0, words(db.1)),
+                indices: (&ib.0, ib.1),
+            })
+        })
+        .map_err(vk_err)
+}
+
+pub(crate) fn qsa_decode_plan(
+    table: &Tensor,
+    context_lens: &Tensor,
+    (block_size, ratio, k, pools): (usize, usize, usize, usize),
+) -> Result<Tensor> {
+    let (rows, table_width) = table.dims2()?;
+    let (tb, lb) = (
+        bound(&table.contiguous()?, DType::U32)?,
+        bound(&context_lens.contiguous()?, DType::U32)?,
+    );
+    let width = ratio + 2 + pools;
+    let device = table.device().as_vulkan_device()?.clone();
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(rows * width * 4)?),
+        device: device.clone(),
+        count: rows * width,
+        dtype: DType::U32,
+    };
+    device
+        .context
+        .record(|r| {
+            r.qsa_decode_plan(&inference_vulkan::QsaDecodePlan {
+                rows,
+                table_width,
+                block_size,
+                ratio,
+                k,
+                pools,
+                table: (&tb.0, tb.1),
+                context_lens: (&lb.0, lb.1),
+                plan: &out.buffer,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(tensor_of(out, (rows, width)))
+}
+
 pub(crate) fn qsa_gather_cells(
     cache: &Tensor,
     table: &Tensor,
@@ -2572,6 +2651,14 @@ impl BackendStorage for VulkanStorage {
         if l.is_contiguous() {
             let at = (&self.buffer, l.start_offset());
             match (self.dtype, dtype) {
+                (DType::U32, DType::F32 | DType::I64) => {
+                    let out = self.empty(count, dtype)?;
+                    self.device
+                        .context
+                        .record(|r| r.widen_u32(at, count, &out.buffer, dtype == DType::I64))
+                        .map_err(vk_err)?;
+                    return Ok(out);
+                }
                 (DType::F16, DType::F32) => {
                     let out = self.empty(count, dtype)?;
                     self.device
@@ -3478,6 +3565,64 @@ mod tests {
             let want = x.broadcast_matmul(&dense.t()?)?;
             assert_int8_close(&matmul.forward(&x.to_device(&vk)?)?, &want)?;
         }
+        Ok(())
+    }
+
+    // rows copied into the slots u32 indices name on the device, in place, f32 and bf16 alike, as slice_set does
+    #[test]
+    fn vulkan_copies_rows_to_indexed_slots() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        for dtype in [DType::F32, DType::BF16] {
+            let dst = Tensor::randn(0f32, 1., (6, 3, 4), &Device::Cpu)?.to_dtype(dtype)?;
+            let src = Tensor::randn(0f32, 1., (2, 3, 4), &Device::Cpu)?.to_dtype(dtype)?;
+            let on = dst.to_device(&vk)?;
+            crate::vulkan::copy_rows(
+                &src.to_device(&vk)?,
+                &on,
+                &Tensor::new(&[4u32, 1], &Device::Cpu)?.to_device(&vk)?,
+            )?;
+            let want = dst.copy()?;
+            want.slice_set(&src.narrow(0, 0, 1)?, 0, 4)?;
+            want.slice_set(&src.narrow(0, 1, 1)?, 0, 1)?;
+            assert_eq!(
+                on.to_dtype(DType::F32)?.to_vec3::<f32>()?,
+                want.to_dtype(DType::F32)?.to_vec3::<f32>()?,
+                "{dtype:?}"
+            );
+        }
+        Ok(())
+    }
+
+    // u32s (RoPE positions, cache slots) widen to f32 and i64 on the device, a view's offset included, as on the CPU
+    #[test]
+    fn vulkan_widens_u32_to_f32() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        let values: Vec<u32> = (0..1000u32)
+            .map(|i| i * 4099)
+            .chain([0, u32::MAX >> 8])
+            .collect();
+        let x = Tensor::new(values.as_slice(), &Device::Cpu)?;
+        let on = x.to_device(&vk)?;
+        assert_eq!(
+            on.to_dtype(DType::F32)?.to_vec1::<f32>()?,
+            x.to_dtype(DType::F32)?.to_vec1::<f32>()?
+        );
+        assert_eq!(
+            on.narrow(0, 7, 500)?
+                .to_dtype(DType::F32)?
+                .to_vec1::<f32>()?,
+            x.narrow(0, 7, 500)?
+                .to_dtype(DType::F32)?
+                .to_vec1::<f32>()?
+        );
+        assert_eq!(
+            on.narrow(0, 7, 500)?
+                .to_dtype(DType::I64)?
+                .to_vec1::<i64>()?,
+            x.narrow(0, 7, 500)?
+                .to_dtype(DType::I64)?
+                .to_vec1::<i64>()?
+        );
         Ok(())
     }
 

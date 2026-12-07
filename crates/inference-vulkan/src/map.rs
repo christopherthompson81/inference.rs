@@ -290,7 +290,7 @@ mod tests {
     }
 
     // a captured chain replays as often as asked with its input rewritten in place before each, matching the formula;
-    // reading back inside a capture fails rather than reading what never ran
+    // reading back or uploading inside a capture fails rather than reading what never ran or replaying stale data
     #[test]
     fn a_captured_chain_replays_with_new_inputs() -> Result<()> {
         const N: usize = 300;
@@ -327,6 +327,7 @@ mod tests {
 
         context.begin_capture()?;
         assert!(out.read_f32().is_err());
+        assert!(buffer(&context, &[1.0]).is_err());
         drop(context.end_capture()?);
 
         context.begin_capture()?;
