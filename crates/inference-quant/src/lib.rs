@@ -272,7 +272,7 @@ pub use gguf::head_clusters::{cluster_head, head_fingerprint};
 pub use gguf::kernel::GgufType;
 pub use gguf::mapped::MappedBlocks;
 pub use gguf::raw::{GgufRawMatMul, RawGgufTensor, dequantize_rows};
-pub use gguf::{GgufMatMul, unquantized_activation_forward};
+pub use gguf::{GgufMatMul, unquantized_activation_forward, unquantized_activation_pair};
 pub use gguf::{iq_quantize, requantize};
 /// Runs `f`; without CUDA there are no tile-ordered matvecs to share an input's quantized activations.
 #[cfg(not(feature = "cuda"))]

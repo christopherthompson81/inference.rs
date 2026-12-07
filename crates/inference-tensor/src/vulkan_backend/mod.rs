@@ -1589,11 +1589,32 @@ pub(crate) fn mat_vec_exact(
     (rows, cols): (usize, usize),
     x: &Tensor,
 ) -> Result<Option<Tensor>> {
-    let mut dims = x.dims().to_vec();
-    let Some(last) = dims.last_mut().filter(|c| **c == cols) else {
+    Ok(mat_vec_exact_with(weights, (rows, cols), None, x)?.map(|(y, _)| y))
+}
+
+/// Two Q8_0 weights of `cols` columns over the same `x`, in one dispatch: `(x W1^T, x W2^T)`.
+pub(crate) fn mat_vec_exact_pair(
+    first: (&Arc<Buffer>, usize),
+    second: (&Arc<Buffer>, usize),
+    cols: usize,
+    x: &Tensor,
+) -> Result<Option<(Tensor, Tensor)>> {
+    Ok(
+        mat_vec_exact_with(first.0, (first.1, cols), Some(second), x)?
+            .and_then(|(y, y2)| y2.map(|y2| (y, y2))),
+    )
+}
+
+fn mat_vec_exact_with(
+    weights: &Arc<Buffer>,
+    (rows, cols): (usize, usize),
+    second: Option<(&Arc<Buffer>, usize)>,
+    x: &Tensor,
+) -> Result<Option<(Tensor, Option<Tensor>)>> {
+    let dims = x.dims().to_vec();
+    if dims.last() != Some(&cols) {
         return Ok(None);
-    };
-    *last = rows;
+    }
     let x_rows = x.elem_count() / cols;
     if x_rows == 0 || x_rows > inference_vulkan::MatVecExact::MAX_ROWS {
         return Ok(None);
@@ -1604,12 +1625,16 @@ pub(crate) fn mat_vec_exact(
         return Ok(None);
     }
     let device = x.device().as_vulkan_device()?.clone();
-    let out = VulkanStorage {
-        buffer: Arc::new(device.buffer(x_rows * rows * 4)?),
-        device: device.clone(),
-        count: x_rows * rows,
-        dtype: DType::F32,
+    let output = |rows: usize| -> Result<VulkanStorage> {
+        Ok(VulkanStorage {
+            buffer: Arc::new(device.buffer(x_rows * rows * 4)?),
+            device: device.clone(),
+            count: x_rows * rows,
+            dtype: DType::F32,
+        })
     };
+    let out = output(rows)?;
+    let out2 = second.map(|(_, rows2)| output(rows2)).transpose()?;
     device
         .context
         .record(|r| {
@@ -1620,10 +1645,25 @@ pub(crate) fn mat_vec_exact(
                 weights: (weights, 0),
                 x: (&xb.0, xb.1 / 4),
                 y: &out.buffer,
+                second: second.zip(out2.as_ref()).map(|((w2, rows2), out2)| {
+                    inference_vulkan::ExactSecond {
+                        rows: rows2,
+                        weights: (w2, 0),
+                        y: &out2.buffer,
+                    }
+                }),
             })
         })
         .map_err(vk_err)?;
-    Ok(Some(tensor_of(out, dims)))
+    let shaped = |storage: VulkanStorage, rows: usize| {
+        let mut dims = dims.clone();
+        *dims.last_mut().expect("checked above") = rows;
+        tensor_of(storage, dims)
+    };
+    let y2 = second
+        .zip(out2)
+        .map(|((_, rows2), out2)| shaped(out2, rows2));
+    Ok(Some((shaped(out, rows), y2)))
 }
 
 pub(crate) fn hyper(
@@ -3801,6 +3841,25 @@ mod tests {
                     .expect("Q8_0 takes the exact matvec");
                 assert_close(&got, &x.matmul(&dense.t()?)?, DOT_TOLERANCE)?;
             }
+        }
+        // a hyper-connection read's pair, 256 and 4 rows over one input in one dispatch: each its own product
+        let weights = [256usize, 4].map(|rows| -> Result<_> {
+            let q = QTensor::quantize(
+                &Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?,
+                GgmlDType::Q8_0,
+            )?;
+            let weight = BlockWeight::new(&vk, BlockKind::Q8_0, (1, rows, cols), &q.data()?)?;
+            Ok((weight, q.dequantize(&Device::Cpu)?))
+        });
+        let [first, second] = weights;
+        let ((first, first_dense), (second, second_dense)) = (first?, second?);
+        for x_rows in [1usize, 8] {
+            let x = Tensor::randn(0f32, 1., (x_rows, cols), &Device::Cpu)?;
+            let (y1, y2) = first
+                .mat_vec_exact_pair(&second, &x.to_device(&vk)?)?
+                .expect("two Q8_0 weights take the paired matvec");
+            assert_close(&y1, &x.matmul(&first_dense.t()?)?, DOT_TOLERANCE)?;
+            assert_close(&y2, &x.matmul(&second_dense.t()?)?, DOT_TOLERANCE)?;
         }
         Ok(())
     }

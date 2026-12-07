@@ -4,6 +4,42 @@
 shared bool last_of_block;
 #endif
 
+#ifdef SHORT_ROWS
+// Rows of few blocks (MATVEC_SHORT_COLS): SHORT_LANES lanes a row, each over every SHORT_LANES-th block of it, summed
+// by a clustered subgroup add, so no lane carries the other rows' sums and no shared memory or barrier is needed.
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = (gl_WorkGroupID.y * pc.groups_x + gl_WorkGroupID.x) * ROWS + tid / SHORT_LANES;
+    uint lane = tid % SHORT_LANES;
+    uint blocks = pc.cols / QK;
+    // a row past the matrix decodes the last one, its sums never written
+    uint w_row = min(row, pc.rows - 1);
+    float acc[MAX_M];
+    [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
+        acc[mi] = 0.0;
+    }
+    for (uint b = lane; b < blocks; b += SHORT_LANES) {
+        uvec4 lo, hi;
+        COEF coef = pack_coef(unpack(pc.w_base, w_row, b, blocks, lo, hi));
+        [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
+            if (mi >= pc.m) {
+                break;
+            }
+            uint xb = mi * blocks + b;
+            acc[mi] += block_dot(lo, hi, coef, xq[2 * xb], xq[2 * xb + 1], pack_xs(xs[pc.s_off + xb]));
+        }
+    }
+    [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
+        if (mi >= pc.m) {
+            break;
+        }
+        float sum = subgroupClusteredAdd(acc[mi], SHORT_LANES);
+        if (lane == 0 && row < pc.rows) {
+            y[pc.y_base + mi * pc.rows + row] = sum;
+        }
+    }
+}
+#else
 void main() {
 #ifdef TYPE_SHARED_INIT
     // the block type's lookup tables into shared memory, before any thread can leave
@@ -22,24 +58,6 @@ void main() {
         acc2[i] = 0.0;
     }
 #endif
-#ifdef SHORT_ROWS
-    // rows of few blocks: the lanes stride over (row, block) pairs, so every lane has a block to dot
-    for (uint i = tid; i < ROWS * blocks; i += THREADS) {
-        uint r = i / blocks, b = i - r * blocks;
-        uvec4 lo, hi;
-        COEF coef = pack_coef(unpack(pc.w_base, min(row0 + r, pc.rows - 1), b, blocks, lo, hi));
-        [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
-            if (mi >= pc.m) {
-                break;
-            }
-            uint xb = mi * blocks + b;
-            float v = block_dot(lo, hi, coef, xq[2 * xb], xq[2 * xb + 1], pack_xs(xs[pc.s_off + xb]));
-            [[unroll]] for (uint rr = 0; rr < ROWS; rr++) {
-                acc[rr * MAX_M + mi] += rr == r ? v : 0.0;
-            }
-        }
-    }
-#else
     for (uint b = tid; b < blocks; b += THREADS) {
         COEF coef[ROWS];
         uvec4 lo[ROWS];
@@ -74,7 +92,6 @@ void main() {
             }
         }
     }
-#endif
     [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
         if (mi >= pc.m) {
             break;
@@ -154,3 +171,4 @@ void main() {
     }
 #endif
 }
+#endif

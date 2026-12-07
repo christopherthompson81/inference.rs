@@ -291,14 +291,22 @@ pub struct MatVecExact<'a> {
     pub weights: At<'a>,
     pub x: At<'a>,
     pub y: &'a Arc<Buffer>,
+    /// A second weight over the same activations, its rows and its own output, in the same dispatch.
+    pub second: Option<ExactSecond<'a>>,
+}
+
+pub struct ExactSecond<'a> {
+    pub rows: usize,
+    pub weights: At<'a>,
+    pub y: &'a Arc<Buffer>,
 }
 
 impl MatVecExact<'_> {
     pub const MAX_ROWS: usize = 8;
 }
 
-pub(crate) const EXACT_BINDINGS: usize = 3;
-pub(crate) const EXACT_PUSH_BYTES: u32 = 6 * 4;
+pub(crate) const EXACT_BINDINGS: usize = 5;
+pub(crate) const EXACT_PUSH_BYTES: u32 = 8 * 4;
 
 pub(crate) const HYPER_BINDINGS: usize = 4;
 pub(crate) const HYPER_PUSH_BYTES: u32 = 10 * 4;
@@ -720,19 +728,40 @@ impl Recorder<'_> {
                 op.x_rows, op.cols
             )));
         }
-        let bytes = words(&[op.rows, op.cols, op.x_rows, op.weights.1, op.x.1, 0])?;
-        let groups_x = grid_x(op.rows);
+        // an absent second weight binds the first's buffers and takes no rows
+        let (rows2, w2, y2) = match &op.second {
+            Some(second) => (second.rows, second.weights, second.y),
+            None => (0, op.weights, op.y),
+        };
+        let bytes = words(&[
+            op.rows,
+            op.cols,
+            op.x_rows,
+            op.weights.1,
+            op.x.1,
+            0,
+            rows2,
+            w2.1,
+        ])?;
+        let all = op.rows + rows2;
+        let groups_x = grid_x(all);
         self.profile_shape(
-            || format!("m={} n={} k={}", op.rows, op.x_rows, op.cols),
-            op.rows * op.cols * op.x_rows,
+            || format!("m={}+{rows2} n={} k={}", op.rows, op.x_rows, op.cols),
+            all * op.cols * op.x_rows,
         );
         self.context.kernels.mat_vec_exact_q8_0.dispatch(
             self,
-            &[op.weights.0.buffer, op.x.0.buffer, op.y.buffer],
+            &[
+                op.weights.0.buffer,
+                op.x.0.buffer,
+                op.y.buffer,
+                w2.0.buffer,
+                y2.buffer,
+            ],
             &bytes,
-            [groups_x as u32, op.rows.div_ceil(groups_x) as u32, 1],
+            [groups_x as u32, all.div_ceil(groups_x) as u32, 1],
         );
-        for buffer in [op.weights.0, op.x.0, op.y] {
+        for buffer in [op.weights.0, op.x.0, op.y, w2.0, y2] {
             self.retain(buffer.clone());
         }
         Ok(())
