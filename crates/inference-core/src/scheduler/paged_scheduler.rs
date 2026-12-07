@@ -366,6 +366,7 @@ impl PagedAttentionScheduler {
                     Some(pool) => manager.with_sliding(
                         pool.blocks,
                         pool.keep_blocks(config.max_prefill_chunk_tokens, cache_config.block_size),
+                        pool.window,
                     ),
                     None => manager,
                 }
@@ -1282,7 +1283,12 @@ impl PagedAttentionScheduler {
 
             // Look up prefix cache hits
             let kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
-            let mut computed = if self.prefix_caching_enabled && !return_raw_logits {
+            // a recurrent checkpoint could shorten the hit past where the sliding pool holds its window
+            let sliding_blocks_validation = kv_mgr.has_sliding() && prefix_validator.is_some();
+            let mut computed = if self.prefix_caching_enabled
+                && !return_raw_logits
+                && !sliding_blocks_validation
+            {
                 kv_mgr.get_computed_blocks(block_hashes, num_tokens)
             } else {
                 crate::paged_attention::kv_cache_manager::ComputedBlocks {
@@ -1292,16 +1298,24 @@ impl PagedAttentionScheduler {
             };
             drop(kv_mgr);
 
-            let clamped = {
-                let seq_guard = get_mut_arcmutex!(seq);
-                let clamped = clamp_prefix_cache_len_for_mm_features(
-                    computed.num_computed_tokens,
-                    self.block_size,
-                    seq_guard.mm_features(),
-                );
-                clamp_prefix_cache_hit_len(clamped, self.block_size, seq_guard.mm_features())
-            };
-            if clamped < computed.num_computed_tokens {
+            // the media clamps and the sliding window's each only shorten the hit: apply them until neither does
+            loop {
+                let clamped = {
+                    let seq_guard = get_mut_arcmutex!(seq);
+                    let clamped = clamp_prefix_cache_len_for_mm_features(
+                        computed.num_computed_tokens,
+                        self.block_size,
+                        seq_guard.mm_features(),
+                    );
+                    clamp_prefix_cache_hit_len(clamped, self.block_size, seq_guard.mm_features())
+                };
+                let clamped = (clamped / self.block_size).min(
+                    get_mut_arcmutex!(self.kv_cache_manager)
+                        .sliding_prefix_blocks(&computed.block_ids[..clamped / self.block_size]),
+                ) * self.block_size;
+                if clamped >= computed.num_computed_tokens {
+                    break;
+                }
                 computed.block_ids.truncate(clamped / self.block_size);
                 computed.num_computed_tokens = clamped;
             }

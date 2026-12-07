@@ -302,10 +302,10 @@ pub mod text_models_inputs_processor {
                 }
                 let table: Vec<usize> = block_ids.unwrap().to_vec();
                 kv_mgr.advance_sliding(*seq_id, full_prompt_len + chunk_offset_toks);
-                // the windowed layers' blocks, a block outside every window as NO_SLIDING_BLOCK
+                // the windowed layers' blocks, a block outside the window the pool's null block
                 let sliding_table = kv_mgr
-                    .sliding_map()
-                    .map(|map| table.iter().map(|&block| map[block]).collect::<Vec<u32>>());
+                    .sliding_table(*seq_id)
+                    .zip(kv_mgr.sliding_null_block());
                 drop(kv_mgr);
 
                 // Slot mappings only for new tokens (cached tokens are already in cache)
@@ -337,12 +337,12 @@ pub mod text_models_inputs_processor {
                             .expect("Slot value too large for target integer type"),
                     );
                 }
-                if let Some(sliding_table) = &sliding_table {
+                if let Some((sliding_table, null)) = &sliding_table {
                     let block_size = paged_attn_metadata.block_size;
                     let slots = (slot_start..slot_end)
                         .map(|i| match sliding_table[i / block_size] {
-                            crate::paged_attention::NO_SLIDING_BLOCK => _PAD_SLOT_ID,
-                            block => (block as usize * block_size + i % block_size) as i64,
+                            block if block == *null => _PAD_SLOT_ID,
+                            block => (block * block_size + i % block_size) as i64,
                         })
                         .collect();
                     sliding_slot_mappings
@@ -379,18 +379,12 @@ pub mod text_models_inputs_processor {
                     let slide_idx = block_aligned_start / paged_attn_metadata.block_size;
                     let needed_blocks = paged_context_len.div_ceil(paged_attn_metadata.block_size);
                     let slide_end = (slide_idx + needed_blocks).min(table.len());
-                    let windowed = match &sliding_table {
-                        Some(sliding) => sliding
-                            .get(slide_idx..slide_end)
-                            .unwrap_or(&[])
-                            .iter()
-                            .map(|&block| match block {
-                                crate::paged_attention::NO_SLIDING_BLOCK => 0,
-                                block => block as usize,
-                            })
-                            .collect(),
-                        None => table.get(slide_idx..slide_end).unwrap_or(&[]).to_vec(),
-                    };
+                    let windowed = sliding_table
+                        .as_ref()
+                        .map_or(&table, |(sliding, _)| sliding)
+                        .get(slide_idx..slide_end)
+                        .unwrap_or(&[])
+                        .to_vec();
                     block_tables.push(windowed);
                     paged_attn_context_lens.push((0..paged_context_len).collect());
                 } else {
@@ -958,9 +952,10 @@ pub mod text_models_inputs_processor {
             && input_seqs
                 .iter()
                 .any(|seq| seq.active_staged_speculative_tokens().as_device().is_some());
+        let mut sliding_tables = None;
         let sequence_block_tables = paged_attn_metadata.as_ref().map(|paged_attn_metadata| {
             let mut kv_mgr = get_mut_arcmutex!(paged_attn_metadata.kv_cache_manager);
-            input_seqs
+            let tables = input_seqs
                 .iter()
                 .map(|seq| {
                     // a decode step's allocation is the step's own rows, so its window ends there
@@ -971,7 +966,21 @@ pub mod text_models_inputs_processor {
                             .expect("Sequence must have allocated blocks for completion"),
                     )
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            sliding_tables = kv_mgr.sliding_null_block().map(|null| {
+                inference_nn::paged_attention::input_metadata::SlidingTables {
+                    tables: input_seqs
+                        .iter()
+                        .map(|seq| {
+                            Arc::<[usize]>::from(
+                                kv_mgr.sliding_table(*seq.id()).unwrap_or_default(),
+                            )
+                        })
+                        .collect(),
+                    null,
+                }
+            });
+            tables
         });
         let mut host_input_width = None;
         for (seq_idx, (seq, ctxt)) in input_seqs.iter().zip(toks).enumerate() {
@@ -1116,9 +1125,7 @@ pub mod text_models_inputs_processor {
                     keep_lens,
                     sliding: None,
                 }
-                .with_sliding_map(
-                    get_mut_arcmutex!(paged_attn_input.kv_cache_manager).sliding_map(),
-                ),
+                .with_sliding_tables(sliding_tables),
             );
             let tree = use_staged_speculative
                 && input_seqs

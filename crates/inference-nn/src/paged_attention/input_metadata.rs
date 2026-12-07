@@ -498,7 +498,7 @@ pub struct SlidingRows {
 
 #[derive(Clone, Debug)]
 pub struct DecodePagedRows {
-    /// The sliding group's view of the rows, for a model with one ([`Self::with_sliding_map`]).
+    /// The sliding group's view of the rows, for a model with one ([`Self::with_sliding_tables`]).
     pub sliding: Option<SlidingRows>,
     pub slot_mappings: Vec<Vec<i64>>,
     pub block_tables: BlockTableSnapshot,
@@ -647,18 +647,35 @@ impl DecodeViewDeviceMaps {
     }
 }
 
-/// A slot translated into a sliding group's pool through `map` (the manager's); a padding slot stays one.
-pub fn sliding_slot(map: &[u32], slot: i64, block_size: usize) -> i64 {
+/// A slot of a sequence's whole-context table `full` in the sliding group's `sliding` table (the same positions), a
+/// padding slot where the position is outside the window (`null`) or the slot is one already.
+pub fn sliding_slot(
+    full: &[usize],
+    sliding: &[usize],
+    null: usize,
+    slot: i64,
+    block_size: usize,
+) -> i64 {
     let Ok(at) = usize::try_from(slot) else {
         return slot;
     };
-    match map.get(at / block_size) {
-        Some(&block) if block != super::NO_SLIDING_BLOCK => {
-            i64::try_from(block as usize * block_size + at % block_size)
-                .expect("sliding slots fit i64")
+    let block = at / block_size;
+    match full
+        .iter()
+        .rposition(|&b| b == block)
+        .and_then(|idx| sliding.get(idx))
+    {
+        Some(&id) if id != null => {
+            i64::try_from(id * block_size + at % block_size).expect("sliding slots fit i64")
         }
         _ => _PAD_SLOT_ID,
     }
+}
+
+/// A step's sliding-group tables, one a sequence's in the order of its whole-context ones, and the pool's null block.
+pub struct SlidingTables {
+    pub tables: Vec<Arc<[usize]>>,
+    pub null: usize,
 }
 
 impl DecodePagedRows {
@@ -666,19 +683,28 @@ impl DecodePagedRows {
         self.slot_mappings.len()
     }
 
-    /// The rows with their sliding group's view, translated through the manager's `map`, for a model with one.
-    pub fn with_sliding_map(mut self, map: Option<&[u32]>) -> Self {
-        self.sliding = map.map(|map| SlidingRows {
-            block_tables: self.block_tables.translated(map),
-            slot_mappings: self
+    /// The rows with their sliding group's view, over each sequence's sliding table, for a model with one.
+    pub fn with_sliding_tables(mut self, sliding: Option<SlidingTables>) -> Self {
+        self.sliding = sliding.map(|SlidingTables { tables, null }| {
+            let slot_mappings = self
                 .slot_mappings
                 .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|&slot| sliding_slot(map, slot, self.block_size))
+                .enumerate()
+                .map(|(row, slots)| {
+                    let table = self.block_tables.row_table_index(row);
+                    let full = self.block_tables.table(table);
+                    slots
+                        .iter()
+                        .map(|&slot| {
+                            sliding_slot(full, &tables[table], null, slot, self.block_size)
+                        })
                         .collect()
                 })
-                .collect(),
+                .collect();
+            SlidingRows {
+                block_tables: self.block_tables.with_tables(tables),
+                slot_mappings,
+            }
         });
         self
     }

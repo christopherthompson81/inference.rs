@@ -97,3 +97,28 @@ Question: is the ~110K OOM the pool's, and does the needle miss at 106K come fro
   at 128, fits a materialized-scores path). The pool only makes those contexts allocatable.
 
 Next: the prefill attention path for head 512 at long context (its own issue), then phases 3 and 4.
+
+## Run 4 - 2026-12-06 20:00
+
+Question: phase 3 (prefix reuse with a sliding group) and phase 4 (the tuner's context for SWA models).
+
+Phase 3 changes the translation: the global whole-context-block -> sliding-block map assumed a block belongs to one
+sequence, which a shared prefix breaks (one sequence releasing its window entry while another still reads it). Each
+request now has its own sliding table, index for index with its whole-context one; the builders translate through it.
+The sliding pool caches its blocks under the same hashes, and a hit holds only as far back as the pool still caches
+the window before its end (vLLM's rule); the scheduler applies that clamp with the media clamps until neither shortens
+the hit, and skips reuse where a recurrent validator could shorten it further.
+
+Gemma-4-12B, prefix cache on, pool on vs off (512-token forwards both):
+- three prompts sharing 8.7K tokens: the second and third resume from 8,768 cached tokens both ways (prompt 3.3 s ->
+  0.05 s), outputs and logprobs identical to pool off
+- a three-turn chain off a shorter prefix of the same text: pool off resumes turn 0 from 3,328 cached tokens, pool on
+  from none: the sliding pool had evicted that window (it holds 201 blocks; the earlier prompts' early windows went
+  first). The different split rounds differently, so turn 0's text differs; turns 1 and 2 hit 3,360 and 3,424 both ways
+
+Phase 4: `tune` priced every layer as the config-level head count x whole context. It now sums each paged layer's own
+cache, and a sliding group costs its pool (four windows) once. Gemma-4-31B on the 3090: Q3K context room 23K (the old
+formula: about 8K), Q2K 83K.
+
+Left for later: the disk prefix store with a sliding group (import refused, write-through skipped), the long-context
+prefill OOM (pre-existing, Run 3), Inkling 2's own window ring onto this group, other SWA families.
