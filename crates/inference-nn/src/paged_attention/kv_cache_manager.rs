@@ -9,7 +9,7 @@
 //! - `free`: Free blocks when a request completes or is preempted.
 //! - `cache_blocks`: Cache newly-full blocks after computation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::block_hash::BlockHash;
 
@@ -36,21 +36,19 @@ struct SlidingSide {
     pool: BlockPool,
     keep_blocks: usize,
     req_to_blocks: HashMap<usize, Vec<usize>>,
+    // requests holding a window's worth of the pool: each holds at most `keep_blocks`, so admitting only as many as
+    // the pool fits keeps a window's growth from failing mid-step
+    admitted: HashSet<usize>,
     // whole-context block id -> the sliding block holding the same positions (`NO_SLIDING_BLOCK` outside a window):
     // a sequence's blocks are its own while prefix reuse is off, so one map serves every sequence
     map: Vec<u32>,
 }
 
 impl SlidingSide {
-    // the blocks `request_id` holds that fall before its window once it is `num_blocks` long
-    fn releasable(&self, request_id: usize, num_blocks: usize) -> usize {
-        let null = self.pool.null_block_id();
-        self.req_to_blocks.get(&request_id).map_or(0, |blocks| {
-            let before = num_blocks
-                .saturating_sub(self.keep_blocks)
-                .min(blocks.len());
-            blocks[..before].iter().filter(|&&b| b != null).count()
-        })
+    // whether `request_id` holds, or can take, a window's worth of the pool (the null block is the pool's too)
+    fn can_admit(&self, request_id: usize) -> bool {
+        self.admitted.contains(&request_id)
+            || (self.admitted.len() + 1) * self.keep_blocks < self.pool.num_gpu_blocks()
     }
 
     // the new blocks `request_id` takes to grow to `num_blocks`: those inside its window (the ones before it are null)
@@ -59,14 +57,8 @@ impl SlidingSide {
         num_blocks.saturating_sub(held.max(num_blocks.saturating_sub(self.keep_blocks)))
     }
 
-    // whether `request_id` can grow to `num_blocks` blocks, its blocks before the window released first
-    fn can_grow(&self, request_id: usize, num_blocks: usize) -> bool {
-        self.new_blocks(request_id, num_blocks)
-            <= self.pool.num_free_blocks() + self.releasable(request_id, num_blocks)
-    }
-
-    // `request_id` grown to `num_blocks` blocks (checked by `can_grow`): its blocks before the window go back to the
-    // pool first, then the window's new ones are taken, so a sequence never holds more than its window's
+    // `request_id` (admitted) grown to `num_blocks` blocks: its blocks before the window go back to the pool first,
+    // then the window's new ones are taken, so a sequence never holds more than its window's
     fn grow(&mut self, request_id: usize, num_blocks: usize) {
         let null = self.pool.null_block_id();
         let first_kept = num_blocks.saturating_sub(self.keep_blocks);
@@ -88,7 +80,7 @@ impl SlidingSide {
             let fresh = self
                 .pool
                 .get_new_blocks(new)
-                .expect("the sliding pool's capacity was checked");
+                .expect("an admitted request's window fits the sliding pool");
             blocks.extend(fresh);
         }
     }
@@ -101,7 +93,10 @@ impl SlidingSide {
                 Some(blocks) if keep < blocks.len() => blocks.drain(keep..).collect(),
                 _ => Vec::new(),
             },
-            None => self.req_to_blocks.remove(&request_id).unwrap_or_default(),
+            None => {
+                self.admitted.remove(&request_id);
+                self.req_to_blocks.remove(&request_id).unwrap_or_default()
+            }
         };
         let live = removed
             .into_iter()
@@ -179,6 +174,7 @@ impl KVCacheManager {
             pool: BlockPool::new(blocks, false, self.block_size),
             keep_blocks,
             req_to_blocks: HashMap::new(),
+            admitted: HashSet::new(),
             map: vec![NO_SLIDING_BLOCK; full_blocks],
         });
         self
@@ -218,13 +214,38 @@ impl KVCacheManager {
         }
     }
 
-    // the sliding side grown with the request (its capacity checked), and the changed entries mapped: those from the
-    // window's start before this step on
-    fn grow_sliding(&mut self, request_id: usize, num_blocks: usize) {
+    // whether `request_id` can take a window in the sliding pool (true without one), and it admitted when so
+    fn admit_sliding(&mut self, request_id: usize) -> bool {
+        match &mut self.sliding {
+            Some(side) if side.can_admit(request_id) => {
+                side.admitted.insert(request_id);
+                true
+            }
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    /// `request_id`'s sliding window moved to end at `num_tokens` (its allocated blocks at most): blocks that fall
+    /// before the window go back to the sliding pool, the window's new ones are taken and mapped. The metadata calls it
+    /// for each step's or prompt chunk's end, so a prompt allocated whole keeps the blocks its later chunks read.
+    pub fn advance_sliding(&mut self, request_id: usize, num_tokens: usize) {
+        let Some(allocated) = self
+            .req_to_blocks
+            .get(&request_id)
+            .map(|req| req.block_ids.len())
+        else {
+            return;
+        };
         let Some(side) = &mut self.sliding else {
             return;
         };
+        let num_blocks = num_tokens.div_ceil(self.block_size).min(allocated);
         let held = side.req_to_blocks.get(&request_id).map_or(0, Vec::len);
+        if num_blocks <= held {
+            return;
+        }
+        debug_assert!(side.admitted.contains(&request_id));
         let from = held.saturating_sub(side.keep_blocks);
         side.grow(request_id, num_blocks);
         self.map_sliding(request_id, from);
@@ -419,7 +440,9 @@ impl KVCacheManager {
         } else {
             0
         };
-        if num_reserved_blocks + num_evictable > self.num_unreserved_blocks() {
+        if num_reserved_blocks + num_evictable > self.num_unreserved_blocks()
+            || !self.admit_sliding(request_id)
+        {
             return None;
         }
 
@@ -466,7 +489,7 @@ impl KVCacheManager {
         if self
             .sliding
             .as_ref()
-            .is_some_and(|side| !side.can_grow(request_id, num_required_blocks))
+            .is_some_and(|side| !side.can_admit(request_id))
         {
             return None;
         }
@@ -475,7 +498,7 @@ impl KVCacheManager {
             let num_new_blocks = num_required_blocks.saturating_sub(num_existing);
 
             if num_new_blocks == 0 {
-                self.grow_sliding(request_id, num_required_blocks);
+                self.admit_sliding(request_id);
                 return Some(Vec::new());
             }
 
@@ -491,7 +514,7 @@ impl KVCacheManager {
             req.reserved_blocks -= num_reserved;
             self.total_reserved_blocks -= num_reserved;
             self.debug_assert_reservation_invariant();
-            self.grow_sliding(request_id, num_required_blocks);
+            self.admit_sliding(request_id);
             return Some(new_block_ids);
         }
 
@@ -543,7 +566,7 @@ impl KVCacheManager {
                 reserved_blocks: 0,
             },
         );
-        self.grow_sliding(request_id, num_required_blocks);
+        self.admit_sliding(request_id);
 
         self.debug_assert_reservation_invariant();
         Some(new_block_ids)
@@ -815,16 +838,26 @@ mod tests {
     use super::*;
     use crate::paged_attention::block_hash::compute_block_hashes;
 
-    // a growing request keeps only its window's sliding blocks, the map pointing its whole-context blocks at them;
-    // an allocation the sliding pool cannot serve changes nothing; free and trim give the blocks back
+    // a request allocated whole keeps only its window's sliding blocks as the window advances, the map pointing its
+    // whole-context blocks at them; the pool admits only the windows it fits; free and trim give the blocks back
     #[test]
     fn a_sliding_group_keeps_only_each_windows_blocks() {
         const BLOCK: usize = 16;
         const KEEP: usize = 4;
         let mut mgr = KVCacheManager::new(100, BLOCK, false, vec![0]).with_sliding(10, KEEP);
         let (free_at_start, _) = mgr.sliding_usage().unwrap();
+        mgr.allocate_slots(1, 12 * BLOCK, &[]).unwrap();
+        assert_eq!(mgr.sliding_usage().unwrap().0, free_at_start);
         for blocks in 1..=12 {
-            mgr.allocate_slots(1, blocks * BLOCK, &[]).unwrap();
+            mgr.advance_sliding(1, blocks * BLOCK);
+            let first_kept = blocks.saturating_sub(KEEP);
+            let map = mgr.sliding_map().unwrap();
+            let full = mgr.get_block_ids(1).unwrap();
+            assert!(
+                full[first_kept..blocks]
+                    .iter()
+                    .all(|&b| map[b] != NO_SLIDING_BLOCK)
+            );
         }
         let full = mgr.get_block_ids(1).unwrap().to_vec();
         let map = mgr.sliding_map().unwrap();
@@ -841,10 +874,12 @@ mod tests {
         assert_eq!(distinct.len(), KEEP);
         assert_eq!(mgr.sliding_usage().unwrap().0, free_at_start - KEEP);
 
-        // a second request of 8 blocks' window wants 4 more blocks than the 5 left plus nothing to release
+        // 9 usable blocks fit two windows of 4: a third request waits
         let full_free = mgr.num_free_blocks();
         assert!(mgr.allocate_slots(2, 2 * KEEP * BLOCK, &[]).is_some());
-        assert!(mgr.allocate_slots(3, 2 * KEEP * BLOCK, &[]).is_none());
+        mgr.advance_sliding(2, 2 * KEEP * BLOCK);
+        assert!(mgr.allocate_slots(3, BLOCK, &[]).is_none());
+        assert!(mgr.reserve_prompt(3, BLOCK, &[]).is_none());
         assert!(!mgr.has_request(3));
         assert_eq!(mgr.num_free_blocks(), full_free - 2 * KEEP);
 

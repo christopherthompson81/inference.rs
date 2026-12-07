@@ -218,7 +218,7 @@ fn row_tables(
     seq_ids: &[usize],
     paged_meta: &PagedAttentionMeta,
 ) -> Result<(BlockTableSnapshot, Option<BlockTableSnapshot>)> {
-    let kv_mgr = get_mut_arcmutex!(paged_meta.kv_cache_manager);
+    let mut kv_mgr = get_mut_arcmutex!(paged_meta.kv_cache_manager);
     let mut table_indices_by_seq = HashMap::new();
     let mut tables = Vec::new();
     let mut row_table_indices = Vec::with_capacity(seq_ids.len());
@@ -226,6 +226,7 @@ fn row_tables(
         let table_idx = if let Some(&table_idx) = table_indices_by_seq.get(seq_id) {
             table_idx
         } else {
+            kv_mgr.advance_sliding(*seq_id, usize::MAX);
             let table = Arc::<[usize]>::from(kv_mgr.get_block_ids(*seq_id).ok_or_else(|| {
                 inference_tensor::Error::Msg(format!(
                     "sequence {seq_id} has no paged attention blocks"

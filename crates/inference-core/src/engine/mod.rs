@@ -785,9 +785,12 @@ impl Engine {
                     .map(|(kv_cache_manager, block_size)| {
                         let pipeline = get_mut_arcmutex!(pipeline);
                         let pipeline_metadata = pipeline.get_metadata();
-                        let max_paged_context_len = {
+                        let (max_paged_context_len, has_sliding_pool) = {
                             let kv_mgr = get_mut_arcmutex!(kv_cache_manager);
-                            kv_mgr.num_gpu_blocks().saturating_sub(1).max(1) * block_size
+                            (
+                                kv_mgr.num_gpu_blocks().saturating_sub(1).max(1) * block_size,
+                                kv_mgr.has_sliding(),
+                            )
                         };
                         DecodeGraphPrecaptureCtx {
                             block_size,
@@ -806,6 +809,7 @@ impl Engine {
                                 .map(|metadata| metadata.num_kv_heads())
                                 .unwrap_or(1)
                                 .max(1),
+                            has_sliding_pool,
                         }
                     })
             };

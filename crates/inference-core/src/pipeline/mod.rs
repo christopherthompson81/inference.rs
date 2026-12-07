@@ -1156,6 +1156,8 @@ pub struct DecodeGraphPrecaptureCtx {
     pub sliding_window: Option<usize>,
     pub window_keeps_prompt: bool,
     pub num_kv_heads: usize,
+    /// The windowed layers keep their blocks in a pool of their own (`KVCacheManager::has_sliding`).
+    pub has_sliding_pool: bool,
 }
 
 #[derive(Clone)]
@@ -1776,10 +1778,16 @@ pub trait Pipeline:
             disk.store.touch(&key_values, seq.prefix_cache_ttl());
             return Ok(());
         }
-        let block_ids = crate::get_mut_arcmutex!(disk.kv_cache_manager)
+        let kv_mgr = crate::get_mut_arcmutex!(disk.kv_cache_manager);
+        // a sliding group's blocks live in its own pool and outside the window are gone: nothing whole to store yet
+        if kv_mgr.has_sliding() {
+            return Ok(());
+        }
+        let block_ids = kv_mgr
             .get_block_ids(*seq.id())
             .map(|ids| ids[..key.len().min(ids.len())].to_vec())
             .unwrap_or_default();
+        drop(kv_mgr);
         if block_ids.len() < key.len() {
             return Ok(());
         }

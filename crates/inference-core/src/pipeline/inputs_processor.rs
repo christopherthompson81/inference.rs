@@ -292,7 +292,7 @@ pub mod text_models_inputs_processor {
             }
 
             if let Some(paged_attn_metadata) = &mut paged_attn_metadata {
-                let kv_mgr = get_mut_arcmutex!(paged_attn_metadata.kv_cache_manager);
+                let mut kv_mgr = get_mut_arcmutex!(paged_attn_metadata.kv_cache_manager);
                 let block_ids = kv_mgr.get_block_ids(*seq_id);
 
                 if block_ids.is_none() {
@@ -301,6 +301,7 @@ pub mod text_models_inputs_processor {
                     continue;
                 }
                 let table: Vec<usize> = block_ids.unwrap().to_vec();
+                kv_mgr.advance_sliding(*seq_id, full_prompt_len + chunk_offset_toks);
                 // the windowed layers' blocks, a block outside every window as NO_SLIDING_BLOCK
                 let sliding_table = kv_mgr
                     .sliding_map()
@@ -958,10 +959,12 @@ pub mod text_models_inputs_processor {
                 .iter()
                 .any(|seq| seq.active_staged_speculative_tokens().as_device().is_some());
         let sequence_block_tables = paged_attn_metadata.as_ref().map(|paged_attn_metadata| {
-            let kv_mgr = get_mut_arcmutex!(paged_attn_metadata.kv_cache_manager);
+            let mut kv_mgr = get_mut_arcmutex!(paged_attn_metadata.kv_cache_manager);
             input_seqs
                 .iter()
                 .map(|seq| {
+                    // a decode step's allocation is the step's own rows, so its window ends there
+                    kv_mgr.advance_sliding(*seq.id(), usize::MAX);
                     Arc::<[usize]>::from(
                         kv_mgr
                             .get_block_ids(*seq.id())

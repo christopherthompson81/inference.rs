@@ -1,7 +1,7 @@
 use crate::attention::FlashParams;
 use crate::attention::flash_params::make_flash_params;
 use crate::paged_attention::PagedAttentionInputMetadata;
-use crate::paged_attention::input_metadata::DecodePagedRows;
+use crate::paged_attention::input_metadata::{DecodePagedRows, SlidingRows};
 use std::{
     collections::HashMap,
     fmt,
@@ -396,7 +396,10 @@ impl CudaGraphPrecaptureInputs {
             } else {
                 Vec::new()
             },
-            sliding: None,
+            sliding: ctx.has_sliding_pool.then(|| SlidingRows {
+                block_tables: BlockTableSnapshot::from_owned_sequence_tables(vec![vec![0]], q_len),
+                slot_mappings: vec![vec![_PAD_SLOT_ID; q_len]],
+            }),
         });
         let metadata = rows
             .build_materialized()

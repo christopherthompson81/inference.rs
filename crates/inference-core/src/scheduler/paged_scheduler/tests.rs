@@ -1575,6 +1575,40 @@ fn prompt_chunk_size_stays_within_the_batch_token_budget() {
     assert!(scheduler.prompt_chunk_size(7, false).unwrap() * 7 <= 4096);
 }
 
+// a sliding pool keeps window + one chunk a sequence, so no prompt forward may run longer than that chunk, with
+// scheduler-visible chunks or without
+#[test]
+fn a_sliding_pool_caps_prompt_forwards_at_its_chunk() {
+    const CHUNK: usize = 512;
+    let mut scheduler = PagedAttentionScheduler::new(
+        PagedAttentionSchedulerConfig {
+            max_num_seqs: 8,
+            max_num_batched_tokens: 4096,
+            max_prefill_chunk_tokens: CHUNK,
+            max_decode_steps_before_prefill: 8,
+            decode_latency_target: None,
+            prefill_chunk_pinned: false,
+        },
+        CacheConfig {
+            block_size: 8,
+            num_gpu_blocks: 128,
+            cache_type: PagedCacheType::Auto,
+            layer_types: Vec::new(),
+            kv_cache_group_ids: vec![0],
+            sliding: Some(crate::paged_attention::SlidingPool {
+                blocks: 64,
+                layers: vec![true, false],
+                window: 16,
+                verify_rows: 0,
+            }),
+        },
+    );
+    assert_eq!(scheduler.prompt_chunk_size(1, false), Some(CHUNK));
+    assert_eq!(scheduler.prompt_chunk_size(16, false), Some(256));
+    scheduler.scheduler_visible_prompt_chunks = true;
+    assert_eq!(scheduler.prompt_chunk_size(1, false), Some(CHUNK));
+}
+
 #[test]
 fn prompt_chunk_size_uses_the_prefill_latency_budget() {
     let mut scheduler = test_scheduler();

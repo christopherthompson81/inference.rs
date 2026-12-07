@@ -37,3 +37,48 @@ Phases (a PR each where they stand alone):
    attention layer reading its group's; freeing out-of-window blocks; the sliding pool sized to the windows
 3. prefix caching and the prefix store across groups
 4. the planner's context for SWA models from the full group's cost (e.g. Gemma-4-12B at 42K on 12 GB)
+
+## Run 2 - 2026-12-06 18:30
+
+Question: with phases 1 and 2 wired for Gemma 4 (the sliding group's own pool, block map, sliding slot mappings and
+tables, the layer writing and reading its group's), does Gemma-4-12B (QAT Q4_0 GGUF, the issue's model) give the same
+output as before, and what does the cache take?
+
+Setup: `scratchpad/swa/run.sh` serves the model and runs a prompt script; A/B is one build with the pool on and off
+(an uncommitted env switch returning no group). Greedy, `--prefix-cache-n 0` both ways (the branch disables prefix
+reuse with a sliding group; a baseline with hits chunks its prompts differently).
+
+Findings, in order:
+- Master's output on this checkpoint is poor either way ("The three smallest prime numbers are" -> "1111..."), the
+  same with q8 KV and without CUDA graphs. Gemma-4-12B is `model_type: gemma4_unified_text` with one global KV head;
+  separate from this issue. llama.cpp (59b716523) segfaults on load here, so no reference yet.
+- First try: CUDA graph replay failed (`sliding_slot_mappings changed optional state`): the precapture fabricates
+  rows without the sliding view. Fixed by passing `has_sliding_pool` in the precapture context.
+- Then prompts of 5,201+ tokens diverged at the first token; to 3,663 bitwise identical. Cause: a plain decoder's
+  prompt step is up to `max_num_batched_tokens` (4096) in one forward, while the pool keeps window + 512 a sequence.
+  The second step reads a window back from its start, which the pool had already released (17 of its windowed
+  blocks were null). A first forward never reads the cache (it attends its fresh K/V), so a whole prompt in one
+  forward was fine. Also moved the window's growth from allocation to the metadata builders (a prompt allocated
+  whole would otherwise release what its later chunks read) and admission: a request takes a window's worth of the
+  pool when it first allocates, so growth never fails mid-step.
+- Fix: the scheduler caps a sequence's prompt forward at the chunk the pool was sized with (512) when there is a
+  sliding pool. Pool on (512 forwards) vs pool off at `--max-num-batched-tokens 512`: first-token logprobs bitwise
+  identical at 511 ... 7,835 tokens; 200-token greedy generations (graphs on) identical at 8, 1.4K, 7K and 19.6K.
+- Six concurrent requests (pool admits four windows): all complete; outputs diverge from serial the same way with
+  the pool off (batched decode rounding).
+- The device map charged every layer the budget's whole-context tokens, so with sliding layers out of the per-token
+  cost it saw 146 GB and refused the default (fit to free memory) load. It now charges a group layer its pool.
+
+Memory (24 GB 3090, BF16 KV):
+
+| | pool off | pool on |
+|---|---|---|
+| `--pa-context-len 42000` | 13,782 MB | 657 MB + 2,010 MB pool |
+| default fit to free memory | 44,512 tokens | 807,008 tokens (12.6 GB + pool) |
+
+Needle (passphrase near the start, asked at the end; only the full layers see it): 42,830 tokens -> correct
+("violet harbor 7342"), 43 s. ~110K tokens: CUDA OOM mid-prefill after 95 s, prefill at ~410 tok/s. Pool off cannot
+hold that context at all; the OOM is an activation that grows with the context, now reachable.
+
+Next: find the allocation behind the ~110K OOM (chunk-size test running), then phase 3 (prefix caching) and the
+planner's context (phase 4), which should also bound the default fit by what activations allow.
