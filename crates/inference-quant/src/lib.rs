@@ -50,6 +50,7 @@ mod fp8_config;
 mod gemv;
 #[cfg(feature = "cuda")]
 pub use gemv::{gemv, should_use_gemv};
+mod clustered_head;
 pub mod exl3;
 mod gguf;
 mod gptq;
@@ -217,6 +218,7 @@ pub use blockwise_fp8::{
     BlockwiseFP8Linear, blockwise_fp8_moe, fp8_blockwise_dequantize, fp8_blockwise_quantize,
     fused_add_rms_norm_quantized, fused_add_rms_norm_quantized_with_normalized,
 };
+pub use clustered_head::{CLUSTER_TOKENS, ClusteredHead, HeadClustering};
 pub use distributed::{
     BarrierLike, Comm, Id, RingConfig, SumAllReduce,
     layers::{
@@ -265,6 +267,8 @@ pub use gguf::fast_mmvq::{
     supports_moe as supports_indexed_moe_mmvq,
     supports_moe_ungated as supports_indexed_moe_mmvq_ungated, with_shared_input,
 };
+#[cfg(feature = "cuda")]
+pub use gguf::head_clusters::{cluster_head, head_fingerprint};
 pub use gguf::kernel::GgufType;
 pub use gguf::mapped::MappedBlocks;
 pub use gguf::raw::{GgufRawMatMul, RawGgufTensor, dequantize_rows};

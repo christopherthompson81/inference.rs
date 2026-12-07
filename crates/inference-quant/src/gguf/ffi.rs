@@ -588,6 +588,16 @@ inference_tensor::kernel_library! {
         );
 
 
+        pub fn launch_cluster_select(
+            scores: *const c_void,
+            dtype: i32,
+            flags: *mut c_void,
+            rows: i32,
+            clusters: i32,
+            probes: i32,
+            stream: *mut c_void,
+        );
+        pub fn launch_fill_neg_inf(dst: *mut c_void, dtype: i32, n: i64, stream: *mut c_void);
         pub fn launch_gather_rows_u8(
             src: *const c_void,
             ids: *const c_void,
@@ -1248,6 +1258,20 @@ macro_rules! gguf_standard_type {
             gguf_mmq_type_library! {
                 $t, $upper;
                 $($extra)*
+                pub fn [<launch_mmvq_gguf_ $t _clusters>](
+                    vx: *const c_void,
+                    vy: *const c_void,
+                    tokens: *const c_void,
+                    flags: *const c_void,
+                    dst: *mut c_void,
+                    dst_type: i32,
+                    ncols_x: i32,
+                    vocab: i32,
+                    stride_col_y: i32,
+                    rows: i32,
+                    clusters: i32,
+                    stream: *mut c_void,
+                );
                 pub fn [<launch_mmvq_gguf_ $t _bf16_fused_glu>](
                     vx_gate: *const c_void,
                     vx_up: *const c_void,

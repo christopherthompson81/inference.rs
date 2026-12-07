@@ -473,6 +473,24 @@ macro_rules! load_options_methods {
             self
         }
 
+        /// A checkpoint directory (safetensors) the built-in MTP head's weights load from in place of the model's
+        /// own; applies to the built-in MTP set before it.
+        pub fn with_mtp_checkpoint(mut self, dir: impl Into<String>) -> Self {
+            if let Some(mtp) = self.options.runtime.mtp.as_mut() {
+                mtp.checkpoint = Some(dir.into());
+            }
+            self
+        }
+
+        /// The draft head reads only this many of the target head's clusters a draft row (FlashHead); applies to the
+        /// MTP set before it.
+        pub fn with_mtp_draft_head_probes(mut self, probes: usize) -> Self {
+            if let Some(mtp) = self.options.runtime.mtp.as_mut() {
+                mtp.draft_head_probes = Some(probes);
+            }
+            self
+        }
+
         pub fn with_max_num_seqs(mut self, max_num_seqs: usize) -> Self {
             self.options.runtime.max_seqs = Some(max_num_seqs);
             self

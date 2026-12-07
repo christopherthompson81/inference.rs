@@ -2357,3 +2357,221 @@ pub(crate) fn tiled_plain<W: KernelWeight + ?Sized>(
         output_shape(&xs, nrows),
     )))
 }
+
+use crate::clustered_head::CLUSTER_TOKENS;
+// mmvq_gguf.cuh's MMVQ_CLUSTER_MAX_ROWS
+pub const CLUSTER_MAX_ROWS: usize = 16;
+
+type ClustersLauncher = unsafe extern "C" fn(
+    vx: *const std::ffi::c_void,
+    vy: *const std::ffi::c_void,
+    tokens: *const std::ffi::c_void,
+    flags: *const std::ffi::c_void,
+    dst: *mut std::ffi::c_void,
+    dst_type: i32,
+    ncols_x: i32,
+    vocab: i32,
+    stride_col_y: i32,
+    rows: i32,
+    clusters: i32,
+    stream: *mut std::ffi::c_void,
+);
+
+type QuantizeLauncher = unsafe extern "C" fn(
+    x: *const std::ffi::c_void,
+    vy: *mut std::ffi::c_void,
+    kx: i32,
+    kx_padded: i32,
+    num_rows: i32,
+    stream: *mut std::ffi::c_void,
+);
+
+fn clusters_launcher(dtype: GgufType) -> Option<ClustersLauncher> {
+    let f: ClustersLauncher = match dtype {
+        GgufType::Q4_0 => ffi::launch_mmvq_gguf_q4_0_clusters,
+        GgufType::Q4_1 => ffi::launch_mmvq_gguf_q4_1_clusters,
+        GgufType::Q5_0 => ffi::launch_mmvq_gguf_q5_0_clusters,
+        GgufType::Q5_1 => ffi::launch_mmvq_gguf_q5_1_clusters,
+        GgufType::Q8_0 => ffi::launch_mmvq_gguf_q8_0_clusters,
+        GgufType::Q2K => ffi::launch_mmvq_gguf_q2_k_clusters,
+        GgufType::Q3K => ffi::launch_mmvq_gguf_q3_k_clusters,
+        GgufType::Q4K => ffi::launch_mmvq_gguf_q4_k_clusters,
+        GgufType::Q5K => ffi::launch_mmvq_gguf_q5_k_clusters,
+        GgufType::Q6K => ffi::launch_mmvq_gguf_q6_k_clusters,
+        _ => return None,
+    };
+    Some(f)
+}
+
+/// A clustered LM head (FlashHead): `tokens` lists every head row by cluster, [`CLUSTER_TOKENS`] a cluster, and
+/// `centroids` (clusters x cols) scores the clusters; each activation row reads only its `probes` best clusters.
+pub struct HeadClusters<'a> {
+    pub centroids: &'a dyn KernelWeight,
+    pub tokens: &'a Tensor,
+    pub probes: usize,
+}
+
+/// Whether [`clustered`] runs `w` over `rows` activation rows.
+pub fn supports_clustered(w: &dyn KernelWeight, rows: usize) -> bool {
+    clusters_launcher(w.gguf_type()).is_some()
+        && matches!(w.kernel_device(), Device::Cuda(_))
+        && (1..=CLUSTER_MAX_ROWS).contains(&rows)
+}
+
+/// `xs @ w^T` over the rows' probed clusters only, -inf at every other token: the logits a draft head takes its picks
+/// and probabilities from.
+pub fn clustered(w: &dyn KernelWeight, clusters: &HeadClusters<'_>, xs: &Tensor) -> Result<Tensor> {
+    let (vocab, ncols) = w.kernel_shape().dims2()?;
+    let Some((&k, batch_dims)) = xs.dims().split_last() else {
+        inference_tensor::bail!("clustered head: input must have at least one dimension");
+    };
+    let rows = batch_dims.iter().product::<usize>();
+    let launcher = clusters_launcher(w.gguf_type());
+    let n_clusters = clusters.tokens.elem_count() / CLUSTER_TOKENS;
+    let Device::Cuda(dev) = w.kernel_device() else {
+        inference_tensor::bail!("clustered head: weight must live on CUDA");
+    };
+    let (Some(launcher), true) = (launcher, supports_clustered(w, rows)) else {
+        inference_tensor::bail!(
+            "clustered head: {:?} over {rows} rows is unsupported",
+            w.gguf_type()
+        );
+    };
+    if k != ncols || n_clusters * CLUSTER_TOKENS != vocab || clusters.tokens.dtype() != DType::U32 {
+        inference_tensor::bail!(
+            "clustered head: {vocab}x{ncols} head, input width {k}, {} clustered tokens",
+            clusters.tokens.elem_count()
+        );
+    }
+    let scores = plain(clusters.centroids, xs)?.contiguous()?;
+    let xs = xs.contiguous()?;
+    let call = ClusteredCall {
+        dev: &dev,
+        launcher,
+        w,
+        tokens: &clusters.tokens.contiguous()?,
+        probes: clusters.probes,
+        vocab,
+        ncols,
+        rows,
+        n_clusters,
+    };
+    let out = match xs.dtype() {
+        DType::BF16 => {
+            call.run::<half::bf16>(&xs, &scores, 1, ffi::launch_mmvq_gguf_quantize_q8_1_bf16)?
+        }
+        DType::F16 => {
+            call.run::<half::f16>(&xs, &scores, 2, ffi::launch_mmvq_gguf_quantize_q8_1_f16)?
+        }
+        DType::F32 => call.run::<f32>(&xs, &scores, 0, ffi::launch_mmvq_gguf_quantize_q8_1_f32)?,
+        dtype => inference_tensor::bail!("clustered head: input dtype {dtype:?}"),
+    };
+    Ok(Tensor::from((Storage::Cuda(out), output_shape(&xs, vocab))))
+}
+
+struct ClusteredCall<'a> {
+    dev: &'a inference_tensor::CudaDevice,
+    launcher: ClustersLauncher,
+    w: &'a dyn KernelWeight,
+    tokens: &'a Tensor,
+    probes: usize,
+    vocab: usize,
+    ncols: usize,
+    rows: usize,
+    n_clusters: usize,
+}
+
+impl ClusteredCall<'_> {
+    fn run<T>(
+        &self,
+        xs: &Tensor,
+        scores: &Tensor,
+        code: i32,
+        quantize: QuantizeLauncher,
+    ) -> Result<CudaStorage>
+    where
+        T: inference_tensor::cuda_backend::CudaDType
+            + inference_tensor::cuda_backend::cudarc::driver::DeviceRepr,
+    {
+        let dev = self.dev;
+        let stream = dev.cuda_stream();
+        let stream_ptr = stream.cu_stream() as *mut std::ffi::c_void;
+        let (xs_storage, xs_layout) = xs.storage_and_layout();
+        let (sc_storage, sc_layout) = scores.storage_and_layout();
+        let (tok_storage, tok_layout) = self.tokens.storage_and_layout();
+        let (Storage::Cuda(xs_cuda), Storage::Cuda(sc_cuda), Storage::Cuda(tok_cuda)) =
+            (&*xs_storage, &*sc_storage, &*tok_storage)
+        else {
+            inference_tensor::bail!("clustered head: inputs must live on CUDA");
+        };
+        let k_padded = pad(self.ncols, MATRIX_ROW_PADDING);
+        let stride_col_y = k_padded / Q8_1_BLOCK_SIZE;
+        let mut workspace =
+            WORKSPACE.ensure(dev, self.rows * stride_col_y * Q8_1_TYPE_SIZE, &stream)?;
+        let (scratch_ptr, _scratch_guard) = workspace.ptr_mut();
+        let scratch_ptr = scratch_ptr as *mut std::ffi::c_void;
+        let mut flags = unsafe { dev.alloc::<u32>(self.n_clusters)? };
+        let mut out = unsafe { dev.alloc::<T>(self.rows * self.vocab)? };
+        {
+            let (x_ptr, _x) = slice_ptr_on_stream(
+                xs_cuda.as_cuda_slice::<T>()?,
+                xs_layout.start_offset(),
+                &stream,
+            );
+            let (sc_ptr, _sc) = slice_ptr_on_stream(
+                sc_cuda.as_cuda_slice::<T>()?,
+                sc_layout.start_offset(),
+                &stream,
+            );
+            let (tok_ptr, _tok) = slice_ptr_on_stream(
+                tok_cuda.as_cuda_slice::<u32>()?,
+                tok_layout.start_offset(),
+                &stream,
+            );
+            let (flags_ptr, _flags) = slice_ptr_mut_on_stream(&mut flags, 0, &stream);
+            let (out_ptr, _out) = slice_ptr_mut_on_stream(&mut out, 0, &stream);
+            let (w_ptr, _w) = self.w.kernel_ptr(&stream)?;
+            // SAFETY: every pointer is a live device buffer on this stream, sized as the kernels index it
+            unsafe {
+                ffi::launch_cluster_select(
+                    sc_ptr as *const std::ffi::c_void,
+                    code,
+                    flags_ptr as *mut std::ffi::c_void,
+                    self.rows as i32,
+                    self.n_clusters as i32,
+                    self.probes as i32,
+                    stream_ptr,
+                );
+                quantize(
+                    x_ptr as *const std::ffi::c_void,
+                    scratch_ptr,
+                    self.ncols as i32,
+                    k_padded as i32,
+                    self.rows as i32,
+                    stream_ptr,
+                );
+                ffi::launch_fill_neg_inf(
+                    out_ptr as *mut std::ffi::c_void,
+                    code,
+                    (self.rows * self.vocab) as i64,
+                    stream_ptr,
+                );
+                (self.launcher)(
+                    w_ptr as *const std::ffi::c_void,
+                    scratch_ptr as *const std::ffi::c_void,
+                    tok_ptr as *const std::ffi::c_void,
+                    flags_ptr as *const std::ffi::c_void,
+                    out_ptr as *mut std::ffi::c_void,
+                    code,
+                    self.ncols as i32,
+                    self.vocab as i32,
+                    stride_col_y as i32,
+                    self.rows as i32,
+                    self.n_clusters as i32,
+                    stream_ptr,
+                );
+            }
+        }
+        Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()))
+    }
+}

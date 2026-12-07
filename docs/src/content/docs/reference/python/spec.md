@@ -603,6 +603,8 @@ MTP speculative decoding, drafting with an assistant model or the head built int
 | Field | Type | Default |
 | --- | --- | --- |
 | `auto_depth` | `bool \| None` | optional |
+| `checkpoint` | `str \| None` | optional |
+| `draft_head_probes` | `int \| None` | optional |
 | `draft_isq` | `str \| None` | optional |
 | `draft_sampling` | `MtpDraftSampling \| None` | optional |
 | `draft_tree` | `bool \| None` | optional |

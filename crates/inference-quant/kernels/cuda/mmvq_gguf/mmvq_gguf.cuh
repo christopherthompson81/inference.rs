@@ -1641,6 +1641,83 @@ static __global__ void dequantize_block_iq1_m(const void *__restrict__ vx, dst_t
     }                                                                                                          \
   }
 
+// A clustered head's logits (FlashHead): a block a cluster of MMVQ_CLUSTER_TOKENS head rows (their token ids in
+// `tokens`), read once for each activation row whose bit `flags` sets for it; rows of clusters no row probed are left
+// to the caller's fill.
+#define MMVQ_CLUSTER_TOKENS 32
+#define MMVQ_CLUSTER_NWARPS 16
+#define MMVQ_CLUSTER_MAX_ROWS 16
+
+template <typename dst_t, int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+static __device__ void mmvq_clusters_impl(const void *__restrict__ vx, const block_q8_1 *__restrict__ y,
+                                          const uint32_t *__restrict__ tokens, const uint32_t *__restrict__ flags,
+                                          dst_t *__restrict__ dst, const int ncols_x, const int vocab,
+                                          const int stride_col_y, const int rows) {
+  const uint32_t probed = flags[blockIdx.x];
+  if (probed == 0) {
+    return;
+  }
+  constexpr int lanes_per_block = qi / vdr;
+  constexpr int blocks_per_iter = WARP_SIZE / lanes_per_block;
+  const int blocks_per_row_x = ncols_x / qk;
+  const int lane = threadIdx.x;
+  const int kqs = vdr * (lane % lanes_per_block);
+  for (int t = threadIdx.y; t < MMVQ_CLUSTER_TOKENS; t += MMVQ_CLUSTER_NWARPS) {
+    const int tok = (int)tokens[blockIdx.x * MMVQ_CLUSTER_TOKENS + t];
+    float tmp[MMVQ_CLUSTER_MAX_ROWS] = {0.0f};
+    for (int kbx = lane / lanes_per_block; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+      const int kby = kbx * (qk / QK8_1);
+      const int weight_kbx = tok * blocks_per_row_x + kbx;
+#pragma unroll
+      for (int j = 0; j < MMVQ_CLUSTER_MAX_ROWS; ++j) {
+        if (j < rows && (probed >> j & 1u)) {
+          tmp[j] += vec_dot_q_cuda(vx, &y[j * stride_col_y + kby], weight_kbx, kqs);
+        }
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < MMVQ_CLUSTER_MAX_ROWS; ++j) {
+      if (j < rows && (probed >> j & 1u)) {
+        const float sum = warp_reduce_sum_f32(tmp[j]);
+        if (lane == 0) {
+          dst[(int64_t)j * vocab + tok] = (dst_t)sum;
+        }
+      }
+    }
+  }
+}
+
+// dst_type: 0 f32, 1 bf16, 2 f16
+#define MMVQ_CLUSTERS_SET(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot)                                       \
+  template <typename dst_t>                                                                                      \
+  static __global__ void __launch_bounds__(MMVQ_CLUSTER_NWARPS *WARP_SIZE, 1) mmvq_gguf_##tag##_clusters_cuda(    \
+      const void *__restrict__ vx, const void *__restrict__ vy, const uint32_t *__restrict__ tokens,              \
+      const uint32_t *__restrict__ flags, dst_t *__restrict__ dst, const int ncols_x, const int vocab,            \
+      const int stride_col_y, const int rows) {                                                                  \
+    mmvq_clusters_impl<dst_t, qk_val, qi_val, block_q_t, vdr_val, vec_dot>(                                       \
+        vx, (const block_q8_1 *)vy, tokens, flags, dst, ncols_x, vocab, stride_col_y, rows);                     \
+  }                                                                                                              \
+  extern "C" void launch_mmvq_gguf_##tag##_clusters(const void *vx, const void *vy, const void *tokens,          \
+                                                    const void *flags, void *dst, int dst_type, int ncols_x,      \
+                                                    int vocab, int stride_col_y, int rows, int clusters,          \
+                                                    void *stream) {                                              \
+    const dim3 grid(clusters, 1, 1);                                                                             \
+    const dim3 block(WARP_SIZE, MMVQ_CLUSTER_NWARPS, 1);                                                         \
+    cudaStream_t s = static_cast<cudaStream_t>(stream);                                                          \
+    const uint32_t *t = (const uint32_t *)tokens;                                                                \
+    const uint32_t *f = (const uint32_t *)flags;                                                                 \
+    if (dst_type == 1) {                                                                                         \
+      mmvq_gguf_##tag##_clusters_cuda<__nv_bfloat16><<<grid, block, 0, s>>>(                                     \
+          vx, vy, t, f, (__nv_bfloat16 *)dst, ncols_x, vocab, stride_col_y, rows);                               \
+    } else if (dst_type == 2) {                                                                                  \
+      mmvq_gguf_##tag##_clusters_cuda<half><<<grid, block, 0, s>>>(vx, vy, t, f, (half *)dst, ncols_x, vocab,     \
+                                                                   stride_col_y, rows);                          \
+    } else {                                                                                                     \
+      mmvq_gguf_##tag##_clusters_cuda<float><<<grid, block, 0, s>>>(vx, vy, t, f, (float *)dst, ncols_x, vocab,   \
+                                                                    stride_col_y, rows);                         \
+    }                                                                                                            \
+  }
+
 // -- plain entries for all 10 supported quant types, batch sizes 1..8, bf16 +
 // f16 + f32 --
 #define MMVQ_PLAIN_BATCH_SET(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot) \

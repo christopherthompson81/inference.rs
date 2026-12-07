@@ -557,6 +557,15 @@ pub struct MtpSpec {
     /// candidate selector (UBTree, DFlash 2) on targets that verify trees; others draft the chain.
     #[serde(default)]
     pub draft_tree: bool,
+    /// A checkpoint directory (safetensors) the built-in head's weights load from in place of the model's own, as an
+    /// updated MTP module published after the model's quantization was made.
+    #[serde(default)]
+    pub checkpoint: Option<String>,
+    /// The draft head reads only this many of the target head's clusters a draft row (FlashHead: the target verifies
+    /// every draft, so this trades acceptance, never output, for a smaller read); unset, the whole head. Clustered
+    /// once per head on CUDA and cached.
+    #[serde(default)]
+    pub draft_head_probes: Option<usize>,
 }
 
 #[derive(
@@ -605,6 +614,11 @@ impl MtpSpec {
                 "mtp.greedy_tolerance must be a non-negative number of nats, got {greedy_tolerance}"
             )));
         }
+        if self.model.is_some() && self.checkpoint.is_some() {
+            return Err(EngineLoadError::InvalidSpec(
+                "mtp.checkpoint replaces the built-in head's weights; it does not apply to an assistant model".into(),
+            ));
+        }
         Ok(match self.model {
             Some(model) => MtpConfig::new(model, self.n_predict),
             None => MtpConfig::builtin(self.n_predict),
@@ -613,7 +627,9 @@ impl MtpSpec {
         .with_drafter_isq(draft_isq)
         .with_auto_depth(self.auto_depth && !self.draft_tree)
         .with_draft_tree(self.draft_tree)
-        .with_greedy_tolerance(greedy_tolerance))
+        .with_greedy_tolerance(greedy_tolerance)
+        .with_checkpoint(self.checkpoint)
+        .with_draft_head_probes(self.draft_head_probes.filter(|&p| p > 0)))
     }
 }
 

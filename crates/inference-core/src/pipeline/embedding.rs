@@ -223,6 +223,7 @@ impl EmbeddingLoader {
             uqff.reads(),
             None,
             false,
+            None,
         )?;
 
         let embedding_tasks = self.inner.embedding_tasks(&config)?.map(Arc::new);

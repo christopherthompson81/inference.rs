@@ -842,6 +842,9 @@ pub struct Config {
     /// Injected by the loader when the built-in MTP head should be loaded (see `MTP_CONFIG_KEY`).
     #[serde(default, rename = "_inference_mtp")]
     pub mtp: bool,
+    /// Injected beside `mtp`: a checkpoint directory the head's weights load from (see `MTP_CHECKPOINT_CONFIG_KEY`).
+    #[serde(default, rename = "_inference_mtp_checkpoint")]
+    pub mtp_checkpoint: Option<String>,
 }
 
 #[cfg(test)]

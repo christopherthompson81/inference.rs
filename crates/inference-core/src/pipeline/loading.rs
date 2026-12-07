@@ -95,6 +95,7 @@ pub(crate) fn prepare_model_config(
     from_uqff: bool,
     overrides: Option<&super::HfConfigOverrides>,
     mtp: bool,
+    mtp_checkpoint: Option<&Path>,
 ) -> Result<String> {
     let config = match prepared.map(|source| source.config.as_str()) {
         Some(config) => config.to_string(),
@@ -111,8 +112,8 @@ pub(crate) fn prepare_model_config(
     };
     // after the overrides, so one of `rope_parameters` is what the older fields take
     let config = super::loaders::lift_rope_parameters(&config)?;
-    if mtp {
-        super::loaders::inject_mtp_config_flag(&config)
+    if mtp || mtp_checkpoint.is_some() {
+        super::loaders::inject_mtp_config_flag(&config, mtp_checkpoint)
     } else {
         Ok(config)
     }

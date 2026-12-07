@@ -189,6 +189,7 @@ fn tiny_flash_next_with(budget: usize, mtp: bool) -> anyhow::Result<tempfile::Te
                 vb,
                 false,
                 mtp,
+                None,
                 metadata,
                 AttentionImplementation::Eager,
             )
@@ -737,6 +738,64 @@ async fn flash_next_builtin_mtp_drafts_and_keeps_greedy_output() -> anyhow::Resu
     decode_graphs::assert_replayed(&counters);
     decode_graphs::assert_only_prompts_skip(&counters);
     decode_graphs::assert_component_replayed(&counters, MTP_COMPONENT);
+    Ok(())
+}
+
+// The built-in head loads from a checkpoint directory of its own (an updated MTP module beside an older model):
+// drafting from a copy of the head drafts and keeps greedy output, and a copy short of one of its tensors fails to
+// load though the model's own checkpoint has it, so the head is the directory's
+#[tokio::test]
+async fn flash_next_mtp_head_loads_from_a_checkpoint_of_its_own() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let checkpoint = tiny_flash_next_with(SPARSE_BUDGET, true)?;
+    let plain = paged_prefix_model(&checkpoint).await?;
+    let (expected, _) = complete(&plain, &PROMPT, GENERATED).await?;
+    drop(plain);
+    let weights = checkpoint.path().join("model.safetensors");
+    let head: std::collections::HashMap<String, inference_tensor::Tensor> =
+        inference_tensor::safetensors::load(&weights, &inference_tensor::Device::Cpu)?
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("mtp."))
+            .collect();
+    anyhow::ensure!(!head.is_empty(), "the tiny checkpoint has no MTP head");
+    let copy = tempfile::tempdir()?;
+    inference_tensor::safetensors::save(&head, copy.path().join("model.safetensors"))?;
+    let mut short = head.clone();
+    anyhow::ensure!(
+        short.remove("mtp.pre_fc_norm_hidden.weight").is_some(),
+        "the tiny head has no pre_fc_norm_hidden"
+    );
+    let partial = tempfile::tempdir()?;
+    inference_tensor::safetensors::save(&short, partial.path().join("model.safetensors"))?;
+    let build = |dir: &std::path::Path| {
+        TextModelBuilder::new(checkpoint.path().to_string_lossy())
+            .with_dtype(ModelDType::BF16)
+            .with_paged_attn(
+                inference::PagedAttentionMetaBuilder::default()
+                    .build()
+                    .expect("default paged attention"),
+            )
+            .with_builtin_mtp(Some(MTP_N_PREDICT))
+            .with_mtp_checkpoint(dir.to_string_lossy())
+            .build()
+    };
+    let model = build(copy.path()).await?;
+    let (actual, _) = complete(&model, &PROMPT, GENERATED).await?;
+    let drafts: usize = model
+        .speculative_stats()?
+        .data
+        .iter()
+        .map(|m| m.drafts)
+        .sum();
+    anyhow::ensure!(drafts > 0, "the head from a checkpoint never drafted");
+    same_up_to_ties(&actual, &expected, "MTP head from a checkpoint")?;
+    drop(model);
+    anyhow::ensure!(
+        build(partial.path()).await.is_err(),
+        "a checkpoint short of the head's tensors loaded"
+    );
     Ok(())
 }
 

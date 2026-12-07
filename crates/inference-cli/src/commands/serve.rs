@@ -198,6 +198,8 @@ pub(crate) fn runtime_options_spec(
             draft_sampling: runtime.mtp_draft_sampling,
             draft_isq: runtime.mtp_draft_isq.clone(),
             greedy_tolerance: runtime.mtp_greedy_tolerance,
+            checkpoint: runtime.mtp_checkpoint.clone(),
+            draft_head_probes: runtime.mtp_draft_head_probes,
         }),
         max_num_batched_tokens: runtime
             .max_num_batched_tokens
@@ -281,17 +283,22 @@ pub(crate) struct MtpFlags {
     pub draft_sampling: crate::args::MtpDraftSamplingArg,
     pub draft_isq: Option<String>,
     pub greedy_tolerance: Option<f32>,
+    pub checkpoint: Option<std::path::PathBuf>,
+    pub draft_head_probes: Option<usize>,
 }
 
 pub(crate) fn mtp_spec(flags: MtpFlags) -> Option<MtpSpec> {
-    (flags.builtin || flags.model.is_some()).then(|| MtpSpec {
-        model: if flags.builtin { None } else { flags.model },
+    let builtin = flags.builtin || flags.checkpoint.is_some();
+    (builtin || flags.model.is_some()).then(|| MtpSpec {
+        model: if builtin { None } else { flags.model },
         n_predict: flags.n_predict,
         auto_depth: flags.auto_depth,
         draft_tree: flags.draft_tree,
         draft_sampling: flags.draft_sampling.into(),
         draft_isq: flags.draft_isq,
         greedy_tolerance: flags.greedy_tolerance,
+        checkpoint: path_string(flags.checkpoint.as_deref()),
+        draft_head_probes: flags.draft_head_probes,
     })
 }
 

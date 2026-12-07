@@ -32,6 +32,8 @@ mod tests {
             auto_depth: false,
             greedy_tolerance: 0.0,
             draft_tree: false,
+            checkpoint: None,
+            draft_head_probes: None,
         };
 
         assert_eq!(config.n_predict, Some(3));

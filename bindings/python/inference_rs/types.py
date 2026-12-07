@@ -2337,6 +2337,8 @@ class MtpSpec:
     """MTP speculative decoding, drafting with an assistant model or the head built into the checkpoint."""
 
     auto_depth: bool | None = None
+    checkpoint: str | None = None
+    draft_head_probes: int | None = None
     draft_isq: str | None = None
     draft_sampling: MtpDraftSampling | None = None
     draft_tree: bool | None = None

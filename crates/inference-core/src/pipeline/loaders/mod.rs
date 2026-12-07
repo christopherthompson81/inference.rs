@@ -80,6 +80,8 @@ const ROPE_THETA: &str = "rope_theta";
 const ROPE_SCALING: &str = "rope_scaling";
 /// Set on the model config JSON when the checkpoint's built-in MTP head should be loaded.
 pub const MTP_CONFIG_KEY: &str = "_inference_mtp";
+/// Set beside [`MTP_CONFIG_KEY`] to a checkpoint directory the built-in head's weights load from.
+pub const MTP_CHECKPOINT_CONFIG_KEY: &str = "_inference_mtp_checkpoint";
 
 pub(crate) fn load_model_config(
     config_path: &std::path::Path,
@@ -298,12 +300,21 @@ fn inject_legacy_model_opt_config(config: &str, model_opt: &str) -> Result<Strin
     Ok(serde_json::to_string(&config_value)?)
 }
 
-pub(crate) fn inject_mtp_config_flag(config: &str) -> anyhow::Result<String> {
+pub(crate) fn inject_mtp_config_flag(
+    config: &str,
+    checkpoint: Option<&std::path::Path>,
+) -> anyhow::Result<String> {
     let mut config: serde_json::Value = serde_json::from_str(config)?;
     let object = config
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("model config must be a JSON object"))?;
     object.insert(MTP_CONFIG_KEY.to_string(), serde_json::Value::Bool(true));
+    if let Some(checkpoint) = checkpoint {
+        object.insert(
+            MTP_CHECKPOINT_CONFIG_KEY.to_string(),
+            serde_json::Value::String(checkpoint.display().to_string()),
+        );
+    }
     Ok(config.to_string())
 }
 

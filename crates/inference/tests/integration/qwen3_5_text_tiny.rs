@@ -102,6 +102,7 @@ fn tiny_qwen3_5_text_with(
                 vb,
                 false,
                 mtp,
+                None,
                 metadata,
                 AttentionImplementation::Eager,
             )
