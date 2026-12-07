@@ -44,6 +44,8 @@ fn bench_spec(
                 draft_sampling: runtime.mtp_draft_sampling,
                 draft_isq: runtime.mtp_draft_isq.clone(),
                 greedy_tolerance: runtime.mtp_greedy_tolerance,
+                checkpoint: runtime.mtp_checkpoint.clone(),
+                draft_head_probes: runtime.mtp_draft_head_probes,
             }),
             moe_expert_cache: runtime.moe_expert_cache,
             control_vectors: crate::args::control_vectors(

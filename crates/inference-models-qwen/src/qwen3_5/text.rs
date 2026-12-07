@@ -1977,6 +1977,7 @@ impl Qwen3_5TextModel {
         vb: ShardedVarBuilder,
         tie: bool,
         mtp: bool,
+        mtp_checkpoint: Option<&std::path::Path>,
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
     ) -> Result<Self> {
@@ -1990,15 +1991,23 @@ impl Qwen3_5TextModel {
                 "Using Qwen3.5 YaRN rotary embeddings"
             );
         }
-        let mtp = mtp
-            .then(|| {
-                Qwen3_5MtpHead::load(
+        let mtp = (mtp || mtp_checkpoint.is_some())
+            .then(|| match mtp_checkpoint {
+                Some(dir) => Qwen3_5MtpHead::load_from_checkpoint(
+                    dir,
+                    vb.dtype(),
+                    cfg,
+                    &*normal_loading_metadata.mapper,
+                    &normal_loading_metadata,
+                    &attention_mechanism,
+                ),
+                None => Qwen3_5MtpHead::load(
                     vb.clone(),
                     cfg,
                     &*normal_loading_metadata.mapper,
                     &normal_loading_metadata,
                     &attention_mechanism,
-                )
+                ),
             })
             .transpose()?;
         let mapper = normal_loading_metadata.mapper;

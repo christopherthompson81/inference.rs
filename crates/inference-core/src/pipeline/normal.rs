@@ -40,6 +40,7 @@ pub struct NormalLoader {
     hf_cache_path: Option<PathBuf>,
     prepared_source: Option<super::loading::PreparedSource>,
     mtp: bool,
+    mtp_checkpoint: Option<PathBuf>,
 }
 
 pub(crate) fn new_dynamic_lora_registry(
@@ -94,6 +95,7 @@ pub struct NormalLoaderBuilder {
     jinja_explicit: Option<String>,
     hf_cache_path: Option<PathBuf>,
     mtp: bool,
+    mtp_checkpoint: Option<PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -146,6 +148,12 @@ impl NormalLoaderBuilder {
         self
     }
 
+    /// A checkpoint directory the built-in MTP head's weights load from in place of the model's own.
+    pub fn with_mtp_checkpoint(mut self, checkpoint: Option<PathBuf>) -> Self {
+        self.mtp_checkpoint = checkpoint;
+        self
+    }
+
     pub fn with_lora(
         mut self,
         adapters: Vec<LoraAdapterSpec>,
@@ -192,6 +200,7 @@ impl NormalLoaderBuilder {
             hf_cache_path: self.hf_cache_path,
             prepared_source,
             mtp: self.mtp,
+            mtp_checkpoint: self.mtp_checkpoint,
         })
     }
 
@@ -244,6 +253,7 @@ impl NormalLoader {
             uqff.reads(),
             self.config.hf_config_overrides.as_ref(),
             self.mtp,
+            self.mtp_checkpoint.as_deref(),
         )?;
         // The UQFF artifact keeps the checkpoint config; max_model_len and the like apply to this load only.
         let source_config = config;

@@ -379,6 +379,12 @@ impl Qwen3_5TextModel {
             )?;
             *self.draft_lm_head.lock().expect("draft lm_head poisoned") = Some(head);
         }
+        if let Some(head) = inference_drafters::draft_head::clustered_draft_head(
+            &self.draft_lm_head(),
+            config.draft_head_probes,
+        )? {
+            *self.draft_lm_head.lock().expect("draft lm_head poisoned") = Some(head);
+        }
         *self.dflash.lock().expect("dflash poisoned") = Some(Arc::new(drafter));
         Ok(Some(info))
     }
@@ -843,6 +849,12 @@ impl SpeculativeTargetMixin for Qwen3_5TextModel {
             *self.draft_lm_head.lock().expect("draft lm_head poisoned") = Some(head);
         } else {
             *self.draft_lm_head.lock().expect("draft lm_head poisoned") = None;
+        }
+        if let Some(head) = inference_drafters::draft_head::clustered_draft_head(
+            &self.draft_lm_head(),
+            config.draft_head_probes,
+        )? {
+            *self.draft_lm_head.lock().expect("draft lm_head poisoned") = Some(head);
         }
         Ok(Some(SpeculativeAttachInfo::mtp(
             "built-in".to_string(),

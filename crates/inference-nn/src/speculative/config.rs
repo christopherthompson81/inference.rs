@@ -63,6 +63,12 @@ pub struct MtpConfig {
     /// Draft a tree of `n_predict` nodes, verified in one forward, instead of a chain (drafters with a candidate
     /// selector, on targets that verify trees; others draft the chain).
     pub draft_tree: bool,
+    /// A checkpoint directory the built-in head's weights load from in place of the model's own (an updated MTP
+    /// module published beside an older quantization of the model).
+    pub checkpoint: Option<String>,
+    /// The draft head reads only these many clusters of the target's head a draft row (FlashHead), the clusters made
+    /// once from the head and cached; unset, the whole head.
+    pub draft_head_probes: Option<usize>,
 }
 
 #[doc(hidden)]
@@ -104,6 +110,8 @@ impl MtpConfig {
             auto_depth: false,
             greedy_tolerance: 0.0,
             draft_tree: false,
+            checkpoint: None,
+            draft_head_probes: None,
         }
     }
 
@@ -117,11 +125,23 @@ impl MtpConfig {
             auto_depth: false,
             greedy_tolerance: 0.0,
             draft_tree: false,
+            checkpoint: None,
+            draft_head_probes: None,
         }
     }
 
     pub fn with_draft_sampling_method(mut self, method: MtpDraftSamplingMethod) -> Self {
         self.draft_sampling_method = method;
+        self
+    }
+
+    pub fn with_draft_head_probes(mut self, probes: Option<usize>) -> Self {
+        self.draft_head_probes = probes;
+        self
+    }
+
+    pub fn with_checkpoint(mut self, checkpoint: Option<String>) -> Self {
+        self.checkpoint = checkpoint;
         self
     }
 

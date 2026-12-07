@@ -37,6 +37,9 @@ use super::{
 pub const MTP_FC_WEIGHT: &str = "mtp.fc.weight";
 // Flash-Next's split input projections, from a Hugging Face checkpoint
 const MTP_FC_EMBEDDING_WEIGHT: &str = "mtp.fc_embedding.weight";
+/// The type a head loaded from a checkpoint is quantized to: a GGUF's own MTP head ships as Q8_0, which the planner
+/// sized it at.
+pub const CHECKPOINT_ISQ: inference_quant::IsqType = inference_quant::IsqType::Q8_0;
 
 pub struct MtpAttentionInputs<'a> {
     pub kv_cache: (Tensor, Tensor),
@@ -84,6 +87,79 @@ impl Qwen3_5MtpHead {
         normal_loading_metadata: &NormalLoadingMetadata,
         attention_mechanism: &AttentionImplementation,
     ) -> Result<Self> {
+        let loading_isq = normal_loading_metadata.loading_isq;
+        Self::load_with(
+            vb,
+            cfg,
+            mapper,
+            normal_loading_metadata,
+            attention_mechanism,
+            loading_isq,
+        )
+    }
+
+    /// The head from a checkpoint directory's safetensors (`mtp.*`, the checkpoint's own names) in place of the
+    /// model's, quantized as it loads to [`CHECKPOINT_ISQ`], the type the model's own head is planned at.
+    pub fn load_from_checkpoint(
+        dir: &std::path::Path,
+        dtype: DType,
+        cfg: &TextConfig,
+        mapper: &dyn DeviceMapper,
+        normal_loading_metadata: &NormalLoadingMetadata,
+        attention_mechanism: &AttentionImplementation,
+    ) -> Result<Self> {
+        let mut paths = std::fs::read_dir(dir)
+            .map_err(|e| {
+                inference_tensor::Error::msg(format!("MTP checkpoint {}: {e}", dir.display()))
+            })?
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "safetensors"))
+            .collect::<Vec<_>>();
+        paths.sort();
+        if paths.is_empty() {
+            inference_tensor::bail!(
+                "MTP checkpoint {} has no safetensors weights",
+                dir.display()
+            );
+        }
+        let vb = inference_nn::utils::varbuilder_utils::from_mmaped_safetensors(
+            paths,
+            Some(dtype),
+            &normal_loading_metadata.real_device,
+            Vec::new(),
+            true,
+            None,
+            |name: String| name.starts_with("mtp."),
+            Arc::new(|_| inference_nn::utils::varbuilder_utils::DeviceForLoadTensor::Base),
+        )?;
+        tracing::info!("Loading the MTP head from {}", dir.display());
+        // the load-time ISQ is this thread's; the head's alone is set for it, the model's restored after
+        let prior = inference_quant::get_immediate_isq();
+        inference_quant::set_immediate_isq(
+            Some(CHECKPOINT_ISQ),
+            vec![regex::Regex::new(".*").expect("valid regex")],
+            inference_quant::IsqCaptureMode::Immediate,
+        );
+        let head = Self::load_with(
+            vb,
+            cfg,
+            mapper,
+            normal_loading_metadata,
+            attention_mechanism,
+            true,
+        );
+        inference_quant::set_immediate_isq_params(prior);
+        head
+    }
+
+    fn load_with(
+        vb: ShardedVarBuilder,
+        cfg: &TextConfig,
+        mapper: &dyn DeviceMapper,
+        normal_loading_metadata: &NormalLoadingMetadata,
+        attention_mechanism: &AttentionImplementation,
+        loading_isq: bool,
+    ) -> Result<Self> {
         let concat = crate::layers::contains_tensor_or_uqff(&vb, MTP_FC_WEIGHT);
         let hc = cfg.hyper_connections();
         if !concat
@@ -103,7 +179,6 @@ impl Qwen3_5MtpHead {
         if cfg.mtp_use_dedicated_embeddings {
             inference_tensor::bail!("Qwen3.5 MTP with dedicated embeddings is not supported");
         }
-        let loading_isq = normal_loading_metadata.loading_isq;
         let device = normal_loading_metadata.real_device.clone();
         let vb_mtp = vb.pp("mtp");
         let vb_quant = mapper.set_nm_device(vb_mtp.clone(), loading_isq);

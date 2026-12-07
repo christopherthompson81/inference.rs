@@ -11400,6 +11400,21 @@
             "type": "boolean",
             "description": "Each step drafts the depth that has paid best so far, from acceptance and measured step time."
           },
+          "checkpoint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A checkpoint directory (safetensors) the built-in head's weights load from in place of the model's own, as an\nupdated MTP module published after the model's quantization was made."
+          },
+          "draft_head_probes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The draft head reads only this many of the target head's clusters a draft row (FlashHead: the target verifies\nevery draft, so this trades acceptance, never output, for a smaller read); unset, the whole head. Clustered\nonce per head on CUDA and cached.",
+            "minimum": 0
+          },
           "draft_isq": {
             "type": [
               "string",

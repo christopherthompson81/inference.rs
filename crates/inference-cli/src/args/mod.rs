@@ -1496,6 +1496,18 @@ pub struct RuntimeOptions {
     #[serde(default)]
     pub mtp_draft_isq: Option<String>,
 
+    /// A checkpoint directory (safetensors) the built-in MTP head's weights load from in place of the model's own,
+    /// e.g. an updated MTP module beside an older GGUF; implies --mtp.
+    #[arg(long, conflicts_with = "mtp_model")]
+    #[serde(default)]
+    pub mtp_checkpoint: Option<PathBuf>,
+
+    /// The draft head reads only this many of the target head's clusters a draft row (FlashHead): a smaller read for
+    /// some acceptance, output unchanged; the clustering is made once per head (CUDA) and cached
+    #[arg(long, value_name = "CLUSTERS")]
+    #[serde(default)]
+    pub mtp_draft_head_probes: Option<usize>,
+
     /// Path to an MCP client configuration JSON. Also reads `MCP_CONFIG_PATH` if unset.
     #[arg(long)]
     #[serde(default)]
@@ -1701,6 +1713,15 @@ pub struct BenchRuntimeOptions {
     /// lm_head.
     #[arg(long)]
     pub mtp_draft_isq: Option<String>,
+
+    /// A checkpoint directory (safetensors) the built-in MTP head's weights load from in place of the model's own;
+    /// implies --mtp.
+    #[arg(long, conflicts_with = "mtp_model")]
+    pub mtp_checkpoint: Option<PathBuf>,
+
+    /// The draft head reads only this many of the target head's clusters a draft row (FlashHead)
+    #[arg(long, value_name = "CLUSTERS")]
+    pub mtp_draft_head_probes: Option<usize>,
 
     /// Keep MoE experts (GGUF or EXL3, on CUDA) in host memory and cache this many per layer on the GPU; the CPU runs
     /// a GGUF layer's other experts, and the GPU reads an EXL3 layer's over the bus
@@ -1960,6 +1981,8 @@ impl Default for RuntimeOptions {
             matformer_config_path: None,
             matformer_slice_name: None,
             mtp: false,
+            mtp_checkpoint: None,
+            mtp_draft_head_probes: None,
             mtp_model: None,
             mtp_n_predict: None,
             mtp_auto_depth: false,
@@ -2535,6 +2558,8 @@ mod tests {
                 draft_sampling: runtime.mtp_draft_sampling,
                 draft_isq: runtime.mtp_draft_isq.clone(),
                 greedy_tolerance: runtime.mtp_greedy_tolerance,
+                checkpoint: runtime.mtp_checkpoint.clone(),
+                draft_head_probes: runtime.mtp_draft_head_probes,
             })
             .expect("missing MTP spec")
             .draft_sampling,
@@ -2565,6 +2590,8 @@ mod tests {
                 draft_sampling: runtime.mtp_draft_sampling,
                 draft_isq: runtime.mtp_draft_isq.clone(),
                 greedy_tolerance: runtime.mtp_greedy_tolerance,
+                checkpoint: runtime.mtp_checkpoint.clone(),
+                draft_head_probes: runtime.mtp_draft_head_probes,
             })
             .expect("missing MTP spec")
             .draft_sampling,
@@ -2595,6 +2622,8 @@ mod tests {
                 draft_sampling: runtime.mtp_draft_sampling,
                 draft_isq: runtime.mtp_draft_isq.clone(),
                 greedy_tolerance: runtime.mtp_greedy_tolerance,
+                checkpoint: runtime.mtp_checkpoint.clone(),
+                draft_head_probes: runtime.mtp_draft_head_probes,
             })
             .expect("missing MTP spec")
             .draft_sampling,

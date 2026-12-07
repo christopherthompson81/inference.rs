@@ -11,6 +11,8 @@ pub struct Qwen3_5MoeTextLoader;
 struct MtpFlag {
     #[serde(default, rename = "_inference_mtp")]
     mtp: bool,
+    #[serde(default, rename = "_inference_mtp_checkpoint")]
+    checkpoint: Option<String>,
 }
 
 const TEXT_EMBEDDING_NAMES: [&str; 3] = [
@@ -21,6 +23,10 @@ const TEXT_EMBEDDING_NAMES: [&str; 3] = [
 
 fn mtp_requested(config: &str) -> Result<bool> {
     Ok(serde_json::from_str::<MtpFlag>(config)?.mtp)
+}
+
+fn mtp_checkpoint(config: &str) -> Result<Option<String>> {
+    Ok(serde_json::from_str::<MtpFlag>(config)?.checkpoint)
 }
 
 fn parse_qwen35_text_config(config: &str, moe: bool) -> Result<crate::qwen3_5::TextConfig> {
@@ -58,11 +64,13 @@ macro_rules! qwen3_5_text_loader {
                 attention_mechanism: AttentionImplementation,
             ) -> Result<Box<dyn NormalModel + Send + Sync>> {
                 let cfg = parse_qwen35_text_config(config, $moe)?;
+                let checkpoint = mtp_checkpoint(config)?;
                 Ok(Box::new(crate::qwen3_5::Qwen3_5TextModel::new(
                     &cfg,
                     vb,
                     cfg.tie_word_embeddings,
                     mtp_requested(config)?,
+                    checkpoint.as_deref().map(std::path::Path::new),
                     normal_loading_metadata,
                     attention_mechanism,
                 )?))

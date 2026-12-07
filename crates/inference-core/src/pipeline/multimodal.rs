@@ -46,6 +46,7 @@ pub struct MultimodalLoader {
     loader_type: Option<MultimodalLoaderType>,
     prepared_source: Option<super::loading::PreparedSource>,
     mtp: bool,
+    mtp_checkpoint: Option<PathBuf>,
     encoder_cache_memory_bytes: Option<usize>,
 }
 
@@ -62,6 +63,7 @@ pub struct MultimodalLoaderBuilder {
     lora_adapters: Option<Vec<LoraAdapterSpec>>,
     lora_runtime_config: Option<LoraRuntimeConfig>,
     mtp: bool,
+    mtp_checkpoint: Option<PathBuf>,
     encoder_cache_memory_bytes: Option<usize>,
 }
 
@@ -102,6 +104,7 @@ impl MultimodalLoaderBuilder {
             lora_adapters: None,
             lora_runtime_config: None,
             mtp: false,
+            mtp_checkpoint: None,
             encoder_cache_memory_bytes: None,
         }
     }
@@ -109,6 +112,12 @@ impl MultimodalLoaderBuilder {
     /// Load the MTP head built into the checkpoint so it can drive speculative decoding.
     pub fn with_mtp(mut self, mtp: bool) -> Self {
         self.mtp = mtp;
+        self
+    }
+
+    /// A checkpoint directory the built-in MTP head's weights load from in place of the model's own.
+    pub fn with_mtp_checkpoint(mut self, checkpoint: Option<PathBuf>) -> Self {
+        self.mtp_checkpoint = checkpoint;
         self
     }
 
@@ -161,6 +170,7 @@ impl MultimodalLoaderBuilder {
             loader_type,
             prepared_source,
             mtp: self.mtp,
+            mtp_checkpoint: self.mtp_checkpoint,
             encoder_cache_memory_bytes: self.encoder_cache_memory_bytes,
         }))
     }
@@ -254,6 +264,7 @@ impl MultimodalLoader {
             uqff.reads(),
             self.config.hf_config_overrides.as_ref(),
             self.mtp,
+            self.mtp_checkpoint.as_deref(),
         )?;
         // as `tokenizer.json` text, whichever file the tokenizer was built from
         let tokenizer_json = |path: &Path| -> Result<String> {

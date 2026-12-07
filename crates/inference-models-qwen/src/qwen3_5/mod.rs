@@ -77,6 +77,7 @@ impl Qwen3_5Model {
             vb.clone(),
             cfg.tie_word_embeddings,
             cfg.mtp,
+            cfg.mtp_checkpoint.as_deref().map(std::path::Path::new),
             normal_loading_metadata,
             attention_mechanism,
         )?;

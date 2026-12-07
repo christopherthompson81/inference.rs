@@ -58,6 +58,7 @@ pub struct AutoLoaderBuilder {
     lora_runtime_config: Option<LoraRuntimeConfig>,
     hf_cache_path: Option<PathBuf>,
     mtp: bool,
+    mtp_checkpoint: Option<PathBuf>,
     encoder_cache_memory_bytes: Option<usize>,
 }
 
@@ -86,6 +87,7 @@ impl AutoLoaderBuilder {
             lora_runtime_config: None,
             hf_cache_path: None,
             mtp: false,
+            mtp_checkpoint: None,
             encoder_cache_memory_bytes: None,
         }
     }
@@ -93,6 +95,12 @@ impl AutoLoaderBuilder {
     /// Load the MTP head built into the checkpoint so it can drive speculative decoding.
     pub fn with_mtp(mut self, mtp: bool) -> Self {
         self.mtp = mtp;
+        self
+    }
+
+    /// A checkpoint directory the built-in MTP head's weights load from in place of the model's own.
+    pub fn with_mtp_checkpoint(mut self, checkpoint: Option<PathBuf>) -> Self {
+        self.mtp_checkpoint = checkpoint;
         self
     }
 
@@ -133,6 +141,7 @@ impl AutoLoaderBuilder {
             lora_runtime_config,
             hf_cache_path,
             mtp,
+            mtp_checkpoint,
             encoder_cache_memory_bytes,
         } = self;
 
@@ -158,7 +167,9 @@ impl AutoLoaderBuilder {
         if let Some(ref path) = hf_cache_path {
             normal_builder = normal_builder.hf_cache_path(path.clone());
         }
-        normal_builder = normal_builder.with_mtp(mtp);
+        normal_builder = normal_builder
+            .with_mtp(mtp)
+            .with_mtp_checkpoint(mtp_checkpoint.clone());
 
         let mut multimodal_builder = MultimodalLoaderBuilder::new(
             multimodal_cfg,
@@ -176,6 +187,7 @@ impl AutoLoaderBuilder {
         }
         multimodal_builder = multimodal_builder
             .with_mtp(mtp)
+            .with_mtp_checkpoint(mtp_checkpoint)
             .with_encoder_cache_memory_bytes(encoder_cache_memory_bytes);
 
         let mut embedding_builder =

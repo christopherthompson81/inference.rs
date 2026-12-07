@@ -212,6 +212,8 @@ pub struct GGUFSpecificConfig {
     pub matformer_slice_name: Option<String>,
     /// Load the checkpoint's built-in MTP head (`nextn` layers) for speculative decoding.
     pub mtp: bool,
+    /// A checkpoint directory the built-in MTP head's weights load from in place of the GGUF's own.
+    pub mtp_checkpoint: Option<PathBuf>,
     /// Recursively merged into the config the GGUF's metadata synthesizes (or the external one), as a checkpoint's
     /// `config.json` takes them.
     pub hf_config_overrides: Option<super::HfConfigOverrides>,
@@ -1305,7 +1307,8 @@ impl GGUFLoader {
             self.no_kv_cache,
             self.jinja_explicit.clone(),
         )
-        .with_mtp(self.config.mtp);
+        .with_mtp(self.config.mtp)
+        .with_mtp_checkpoint(self.config.mtp_checkpoint.clone());
         if let Some(dynamic_lora) = self.dynamic_lora.as_ref() {
             loader = loader.with_lora(dynamic_lora.adapters.clone(), dynamic_lora.runtime);
         }
@@ -1684,7 +1687,8 @@ impl GGUFLoader {
             self.jinja_explicit.clone(),
         )
         .with_encoder_cache_memory_bytes(self.encoder_cache_memory_bytes)
-        .with_mtp(self.config.mtp);
+        .with_mtp(self.config.mtp)
+        .with_mtp_checkpoint(self.config.mtp_checkpoint.clone());
         if let Some(dynamic_lora) = self.dynamic_lora.as_ref() {
             loader = loader.with_lora(dynamic_lora.adapters.clone(), dynamic_lora.runtime);
         }

@@ -109,6 +109,8 @@ inference serve [OPTIONS] [COMMAND]
 | `--mtp-greedy-tolerance <NATS>` |  | Greedy verification also accepts an MTP draft whose logit is within this many nats of the target's top one (a near-tie), so output is no longer bit-exact greedy; off (0) by default |
 | `--mtp-draft-sampling <MTP_DRAFT_SAMPLING>` | `auto` | MTP draft sampling policy. Auto uses probabilistic DFlash2 drafting when supported. Possible values: `auto`, `greedy`, `probabilistic`. |
 | `--mtp-draft-isq <MTP_DRAFT_ISQ>` |  | Weight type of the MTP assistant model, or of a built-in MTP head's draft-only lm_head copy, e.g. q5_0 or q8_0; unset, the model's ISQ (q8_0 for a GGUF's assistant model) and the built-in head drafts through the target's lm_head |
+| `--mtp-checkpoint <MTP_CHECKPOINT>` |  | A checkpoint directory (safetensors) the built-in MTP head's weights load from in place of the model's own, e.g. an updated MTP module beside an older GGUF; implies --mtp |
+| `--mtp-draft-head-probes <CLUSTERS>` |  | The draft head reads only this many of the target head's clusters a draft row (FlashHead): a smaller read for some acceptance, output unchanged; the clustering is made once per head (CUDA) and cached |
 | `--mcp-config <MCP_CONFIG>` |  | Path to an MCP client configuration JSON. Also reads `MCP_CONFIG_PATH` if unset |
 | `--agent` | `false` | Build a local agent: enables web search, Python code execution, and shell execution, runs the agentic tool loop with a per-session temp workdir. Equivalent to passing `--enable-search --enable-code-execution --enable-shell` together |
 | `--enable-search` | `false` | Enable web search (requires embedding model) |

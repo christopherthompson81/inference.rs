@@ -24,6 +24,7 @@ pub struct LoaderBuilder {
     max_model_len: Option<usize>,
     hf_config_overrides: Option<HfConfigOverrides>,
     mtp: bool,
+    mtp_checkpoint: Option<String>,
     encoder_cache_memory_bytes: Option<usize>,
     overrides: LoadOverrides,
 }
@@ -38,6 +39,7 @@ impl LoaderBuilder {
             max_model_len: None,
             hf_config_overrides: None,
             mtp: false,
+            mtp_checkpoint: None,
             encoder_cache_memory_bytes: None,
             overrides: LoadOverrides::default(),
         }
@@ -51,6 +53,12 @@ impl LoaderBuilder {
     /// Load the MTP head built into the checkpoint so it can drive speculative decoding.
     pub fn with_mtp(mut self, mtp: bool) -> Self {
         self.mtp = mtp;
+        self
+    }
+
+    /// A checkpoint directory the built-in MTP head's weights load from in place of the model's own.
+    pub fn with_mtp_checkpoint(mut self, checkpoint: Option<String>) -> Self {
+        self.mtp_checkpoint = checkpoint;
         self
     }
 
@@ -108,6 +116,12 @@ impl LoaderSource for ModelSelected {
                     .mtp_config
                     .as_ref()
                     .is_some_and(MtpConfig::is_builtin),
+            )
+            .with_mtp_checkpoint(
+                config
+                    .mtp_config
+                    .as_ref()
+                    .and_then(|mtp| mtp.checkpoint.clone()),
             )
             .with_encoder_cache_memory_bytes(config.encoder_cache_memory_bytes)
             .with_overrides(config.overrides.clone())
@@ -354,6 +368,7 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
                 args.jinja_explicit,
             )
             .with_mtp(args.mtp)
+            .with_mtp_checkpoint(args.mtp_checkpoint.clone().map(Into::into))
             .build(arch)?
         }
         ModelSelected::Run {
@@ -409,6 +424,7 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
             };
             builder
                 .with_mtp(args.mtp)
+                .with_mtp_checkpoint(args.mtp_checkpoint.clone().map(Into::into))
                 .with_encoder_cache_memory_bytes(args.encoder_cache_memory_bytes)
                 .build()
         }
@@ -453,6 +469,7 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
                 args.jinja_explicit,
             )
             .with_mtp(args.mtp)
+            .with_mtp_checkpoint(args.mtp_checkpoint.clone().map(Into::into))
             .with_encoder_cache_memory_bytes(args.encoder_cache_memory_bytes)
             .build(arch)?
         }
@@ -602,6 +619,7 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
                     matformer_config_path,
                     matformer_slice_name,
                     mtp: args.mtp,
+                    mtp_checkpoint: args.mtp_checkpoint.clone().map(Into::into),
                     hf_config_overrides: args.hf_config_overrides.clone(),
                 },
                 args.no_kv_cache,
