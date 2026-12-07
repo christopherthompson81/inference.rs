@@ -104,6 +104,47 @@ struct fattn_kv_rows {
     int32_t data_bytes; // a quantized row's bytes before its group scales
 };
 
+// the bits an NVFP4 row reports (kv_quant::NVFP4_BITS): per 16 values one E4M3 scale and E2M1 codes, two a byte (even
+// value low), no rotation; like a 4-bit row its 32 values are 16 data bytes and its group's 2 scale bytes are 2 scales
+#define FATTN_KV_NVFP4 16
+
+// a quantized row's bytes before its group scales
+static __host__ __device__ __forceinline__ int fattn_quant_data_bytes(const int head_dim, const int bits) {
+    return bits == FATTN_KV_NVFP4 ? head_dim/2 : head_dim*bits/8;
+}
+
+// the bits a row's data is addressed at: NVFP4 is packed as 4
+static __host__ __device__ __forceinline__ int fattn_quant_packed_bits(const int bits) {
+    return bits == FATTN_KV_NVFP4 ? 4 : bits;
+}
+
+// An E4M3 byte as an f16 of 2^-8 its value (bias 7 against 15), exact for every finite one, subnormals included.
+static __device__ __forceinline__ uint32_t fattn_e4m3_half_bits(const uint32_t b) {
+    return ((b & 0x80u) << 8) | ((b & 0x7Fu) << 7);
+}
+
+// An E2M1 code as an f16 of 2^8 its value: exponents past 0 move by the bias gap (14 + 8), the subnormal 0.5 is 128.
+static __device__ __forceinline__ uint32_t fattn_e2m1_half_bits(const uint32_t code) {
+    const uint32_t x = code & 7u;
+    const uint32_t mag = x >= 2u ? (x << 9) + 0x5800u : x*0x5800u;
+    return mag | ((code & 8u) << 12);
+}
+
+// 32 NVFP4 values from their 4 data words, under the group's two scale bytes (low: the first 16), as 16 half2. Both
+// factors are exact in f16 and so is their product.
+static __device__ __forceinline__ void fattn_dequant_nvfp4(const uint32_t * w, const uint32_t scales, half2 * out) {
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const uint32_t sb = fattn_e4m3_half_bits((scales >> (c < 2 ? 0 : 8)) & 0xFFu);
+        const half2 s2 = __halves2half2(*(const half *) &sb, *(const half *) &sb);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t u = fattn_e2m1_half_bits(w[c] >> (8*l)) | (fattn_e2m1_half_bits(w[c] >> (8*l + 4)) << 16);
+            out[4*c + l] = __hmul2(*(const half2 *) &u, s2);
+        }
+    }
+}
+
 // fp8 and quantized K/V are 1-byte (GGML_TYPE_I8) operands the mma loads dequantize
 static __host__ __device__ __forceinline__ bool fattn_narrow_kv(const fattn_layout & lay) {
     return lay.fp8 || lay.k_bits;

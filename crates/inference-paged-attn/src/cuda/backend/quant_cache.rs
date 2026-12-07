@@ -38,17 +38,19 @@ fn raw<'a>(
         DType::I32 => slice_ptr(s.as_cuda_slice::<i32>()?, offset),
         DType::U32 => slice_ptr(s.as_cuda_slice::<u32>()?, offset),
         DType::U8 => slice_ptr(s.as_cuda_slice::<u8>()?, offset),
+        DType::I16 => slice_ptr(s.as_cuda_slice::<i16>()?, offset),
         other => inference_tensor::bail!("{name} has unsupported dtype {other:?}"),
     })
 }
 
-/// The bit widths of a quantized HND cache pair (`[blocks, kv_heads, block_size, row_bytes]` u8) of `head_dim` values.
+/// The bit widths of a quantized HND cache pair (`[blocks, kv_heads, block_size, row]`: u8 rows of a uniform width, or
+/// [`kv_quant::NVFP4_CACHE_DTYPE`] ones, [`kv_quant::NVFP4_BITS`]) of `head_dim` values.
 pub fn quant_cache_bits(
     key_cache: &Tensor,
     value_cache: &Tensor,
     head_dim: usize,
 ) -> Option<(u32, u32)> {
-    if key_cache.dtype() != DType::U8 || value_cache.dtype() != DType::U8 {
+    if key_cache.dtype() != value_cache.dtype() {
         return None;
     }
     let (k_blocks, k_heads, k_block_size, k_row) = key_cache.dims4().ok()?;
@@ -56,9 +58,10 @@ pub fn quant_cache_bits(
     if (k_blocks, k_heads, k_block_size) != (v_blocks, v_heads, v_block_size) {
         return None;
     }
+    let dtype = key_cache.dtype();
     Some((
-        kv_quant::bits_of(k_row, head_dim)?,
-        kv_quant::bits_of(v_row, head_dim)?,
+        kv_quant::cache_bits(dtype, k_row, head_dim)?,
+        kv_quant::cache_bits(dtype, v_row, head_dim)?,
     ))
 }
 
@@ -134,7 +137,7 @@ fn write_rows(
     let (src_ptr, _src) = raw(src_s, src.dtype(), src_l.start_offset(), "src")?;
     let (cache_ptr, _cache) = raw(
         cuda(&cache_s, "cache")?,
-        DType::U8,
+        cache.dtype(),
         cache_l.start_offset(),
         "cache",
     )?;
@@ -143,6 +146,25 @@ fn write_rows(
         slot_l.start_offset(),
     );
     let int = |v: usize| i32::try_from(v).map_err(inference_tensor::Error::wrap);
+    let stream = src_s.device().cuda_stream().cu_stream();
+    if bits == kv_quant::NVFP4_BITS {
+        // SAFETY: as below
+        unsafe {
+            ffi::reshape_and_cache_nvfp4(
+                src_ptr as *const _,
+                cache_ptr as *mut _,
+                slot_ptr as *const _,
+                int(num_tokens)?,
+                int(num_heads)?,
+                int(head_size)?,
+                int(block_size)?,
+                int(stride)?,
+                dtype_code(src.dtype(), OP)?,
+                stream,
+            );
+        }
+        return Ok(());
+    }
     // SAFETY: every pointer is a live cuda allocation of the shape checked by the caller, on the source's stream
     unsafe {
         ffi::reshape_and_cache_quant(
@@ -157,7 +179,7 @@ fn write_rows(
             bits as i32,
             int(width)?,
             dtype_code(src.dtype(), OP)?,
-            src_s.device().cuda_stream().cu_stream(),
+            stream,
         );
     }
     Ok(())
@@ -230,7 +252,7 @@ impl Gather<'_> {
             let (bt_s, bt_l) = self.block_table.storage_and_layout();
             let (cu_s, cu_l) = self.cu_seq_lens.storage_and_layout();
             let cache_s = cuda(&cache_s, "cache")?;
-            let (cache_ptr, _c) = raw(cache_s, DType::U8, cache_l.start_offset(), "cache")?;
+            let (cache_ptr, _c) = raw(cache_s, cache.dtype(), cache_l.start_offset(), "cache")?;
             let (out_ptr, _o) = raw(cuda(&out_s, "out")?, self.out_dtype, 0, "out")?;
             let (bt_ptr, _bt) = raw(
                 cuda(&bt_s, "block_table")?,
@@ -245,24 +267,46 @@ impl Gather<'_> {
                 "cu_seq_lens",
             )?;
             let int = |v: usize| i32::try_from(v).map_err(inference_tensor::Error::wrap);
-            // SAFETY: every pointer is a live cuda allocation of the shape checked above, on the cache's stream
-            unsafe {
-                ffi::gather_kv_cache_quant(
-                    cache_ptr as *const _,
-                    out_ptr as *mut _,
-                    bt_ptr as *const _,
-                    cu_ptr as *const _,
-                    int(self.num_tokens)?,
-                    int(num_seqs)?,
-                    int(block_size)?,
-                    int(self.block_table.dim(1)?)?,
-                    int(num_kv_heads)?,
-                    int(self.head_dim)?,
-                    bits as i32,
-                    int(width)?,
-                    dtype_code(self.out_dtype, "gather_kv_cache_quant")?,
-                    cache_s.device().cuda_stream().cu_stream(),
-                );
+            let stream = cache_s.device().cuda_stream().cu_stream();
+            let out_code = dtype_code(self.out_dtype, "gather_kv_cache_quant")?;
+            if bits == kv_quant::NVFP4_BITS {
+                // SAFETY: as below
+                unsafe {
+                    ffi::gather_kv_cache_nvfp4(
+                        cache_ptr as *const _,
+                        out_ptr as *mut _,
+                        bt_ptr as *const _,
+                        cu_ptr as *const _,
+                        int(self.num_tokens)?,
+                        int(num_seqs)?,
+                        int(block_size)?,
+                        int(self.block_table.dim(1)?)?,
+                        int(num_kv_heads)?,
+                        int(self.head_dim)?,
+                        out_code,
+                        stream,
+                    );
+                }
+            } else {
+                // SAFETY: every pointer is a live cuda allocation of the shape checked above, on the cache's stream
+                unsafe {
+                    ffi::gather_kv_cache_quant(
+                        cache_ptr as *const _,
+                        out_ptr as *mut _,
+                        bt_ptr as *const _,
+                        cu_ptr as *const _,
+                        int(self.num_tokens)?,
+                        int(num_seqs)?,
+                        int(block_size)?,
+                        int(self.block_table.dim(1)?)?,
+                        int(num_kv_heads)?,
+                        int(self.head_dim)?,
+                        bits as i32,
+                        int(width)?,
+                        out_code,
+                        stream,
+                    );
+                }
             }
         }
         Ok(out)
@@ -297,6 +341,43 @@ pub fn hadamard(x: &Tensor, width: usize) -> Result<Tensor> {
                 dst as *mut _,
                 x.elem_count() as i64,
                 i32::try_from(width).map_err(inference_tensor::Error::wrap)?,
+                code,
+                x_s.device().cuda_stream().cu_stream(),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// `x`'s values as an NVFP4 cache holds them, along its last dim (a multiple of 16): what attention reads back.
+pub fn nvfp4_round_trip(x: &Tensor) -> Result<Tensor> {
+    const OP: &str = "nvfp4_round_trip";
+    let code = dtype_code(x.dtype(), OP)?;
+    if !x
+        .dim(inference_tensor::D::Minus1)?
+        .is_multiple_of(kv_quant::NVFP4_GROUP)
+    {
+        inference_tensor::bail!(
+            "{OP} needs a last dim that is a multiple of {}, got {:?}",
+            kv_quant::NVFP4_GROUP,
+            x.shape()
+        );
+    }
+    let x = x.contiguous()?;
+    // SAFETY: the kernel writes every element
+    let out = unsafe { Tensor::empty(x.shape(), x.dtype(), x.device())? };
+    {
+        let (x_s, x_l) = x.storage_and_layout();
+        let (out_s, _) = out.storage_and_layout();
+        let x_s = cuda(&x_s, "x")?;
+        let (src, _s) = raw(x_s, x.dtype(), x_l.start_offset(), "x")?;
+        let (dst, _d) = raw(cuda(&out_s, "out")?, x.dtype(), 0, "out")?;
+        // SAFETY: both pointers are live contiguous cuda allocations of x's shape, on its stream
+        unsafe {
+            ffi::nvfp4_round_trip(
+                src as *const _,
+                dst as *mut _,
+                x.elem_count() as i64,
                 code,
                 x_s.device().cuda_stream().cu_stream(),
             );
@@ -430,6 +511,133 @@ mod tests {
                 // rows past the sequences come back as zeros
                 assert!(out[rows..].iter().all(|x| *x == 0.0));
             }
+        }
+        Ok(())
+    }
+
+    // Rounding fresh rows to NVFP4 gives what a cache holding them gathers back, and rounding again keeps them
+    #[test]
+    fn nvfp4_round_trip_is_what_the_cache_reads_back() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let tokens = 10;
+        let slots = Tensor::arange(0i64, tokens as i64, &device)?;
+        let block_table = Tensor::new(&[[0i32, 1]], &device)?;
+        let cu_seq_lens = Tensor::new(&[0i32, tokens as i32], &device)?;
+        let units = kv_quant::nvfp4_row_bytes(HEAD_DIM) / 2;
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            let input = Tensor::from_vec(values(tokens), (tokens, HEADS, HEAD_DIM), &device)?
+                .to_dtype(dtype)?;
+            let fresh = || {
+                Tensor::zeros(
+                    (BLOCKS, HEADS, BLOCK_SIZE, units),
+                    kv_quant::NVFP4_CACHE_DTYPE,
+                    &device,
+                )
+            };
+            let (key_cache, value_cache) = (fresh()?, fresh()?);
+            reshape_and_cache_quant(&input, &input, &key_cache, &value_cache, &slots)?;
+            let (read, _) = gather_kv_cache_quant(
+                &key_cache,
+                &value_cache,
+                &block_table,
+                &cu_seq_lens,
+                tokens,
+                HEAD_DIM,
+                dtype,
+            )?;
+            let rounded = nvfp4_round_trip(&input)?;
+            let as_f32 = |t: &Tensor| t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
+            assert_eq!(as_f32(&rounded)?, as_f32(&read)?, "{dtype:?}");
+            assert_eq!(
+                as_f32(&nvfp4_round_trip(&rounded)?)?,
+                as_f32(&rounded)?,
+                "{dtype:?} twice"
+            );
+        }
+        Ok(())
+    }
+
+    // NVFP4 rows written by the kernel are the CPU reference's bytes, and gather back as its values, from f32 and bf16
+    #[test]
+    fn nvfp4_rows_match_the_reference_byte_for_byte() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let tokens = 11;
+        let mut slot_list: Vec<i64> = (16..24).chain(0..2).collect();
+        slot_list.push(-1);
+        let slots = Tensor::new(slot_list.as_slice(), &device)?;
+        let block_table = Tensor::new(&[[2i32, 0]], &device)?;
+        let cu_seq_lens = Tensor::new(&[0i32, 10], &device)?;
+        let data = values(tokens);
+        let units = kv_quant::nvfp4_row_bytes(HEAD_DIM) / 2;
+        for dtype in [DType::F32, DType::BF16] {
+            let input = Tensor::from_vec(data.clone(), (tokens, HEADS, HEAD_DIM), &device)?
+                .to_dtype(dtype)?;
+            let fresh = || {
+                Tensor::zeros(
+                    (BLOCKS, HEADS, BLOCK_SIZE, units),
+                    kv_quant::NVFP4_CACHE_DTYPE,
+                    &device,
+                )
+            };
+            let (key_cache, value_cache) = (fresh()?, fresh()?);
+            assert_eq!(
+                quant_cache_bits(&key_cache, &value_cache, HEAD_DIM),
+                Some((kv_quant::NVFP4_BITS, kv_quant::NVFP4_BITS))
+            );
+            reshape_and_cache_quant(&input, &input, &key_cache, &value_cache, &slots)?;
+            let bytes: Vec<u8> = key_cache
+                .flatten_all()?
+                .to_vec1::<i16>()?
+                .iter()
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
+            let row_bytes = units * 2;
+            for (token, &slot) in slot_list.iter().enumerate() {
+                let Ok(slot) = usize::try_from(slot) else {
+                    continue;
+                };
+                for head in 0..HEADS {
+                    let at = (((slot / BLOCK_SIZE) * HEADS + head) * BLOCK_SIZE
+                        + slot % BLOCK_SIZE)
+                        * row_bytes;
+                    let start = (token * HEADS + head) * HEAD_DIM;
+                    let want = kv_quant::nvfp4_quantize(&data[start..start + HEAD_DIM]);
+                    assert_eq!(
+                        &bytes[at..at + row_bytes],
+                        want.as_slice(),
+                        "{dtype:?} token {token} head {head}"
+                    );
+                }
+            }
+            let (k, _) = gather_kv_cache_quant(
+                &key_cache,
+                &value_cache,
+                &block_table,
+                &cu_seq_lens,
+                12,
+                HEAD_DIM,
+                DType::F32,
+            )?;
+            let k = k.flatten_all()?.to_vec1::<f32>()?;
+            for token in 0..10 {
+                for head in 0..HEADS {
+                    let start = (token * HEADS + head) * HEAD_DIM;
+                    let want = kv_quant::nvfp4_dequantize(
+                        &kv_quant::nvfp4_quantize(&data[start..start + HEAD_DIM]),
+                        HEAD_DIM,
+                    );
+                    assert_eq!(
+                        &k[start..start + HEAD_DIM],
+                        want.as_slice(),
+                        "{dtype:?} token {token} head {head}"
+                    );
+                }
+            }
+            assert!(k[10 * HEADS * HEAD_DIM..].iter().all(|x| *x == 0.0));
         }
         Ok(())
     }

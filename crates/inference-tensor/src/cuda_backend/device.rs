@@ -237,6 +237,7 @@ impl CudaDevice {
         }
         let slice = match dtype {
             crate::DType::U8 => mapped!(u8, U8),
+            crate::DType::I16 => mapped!(i16, I16),
             crate::DType::BF16 => mapped!(half::bf16, BF16),
             crate::DType::F16 => mapped!(half::f16, F16),
             crate::DType::F32 => mapped!(f32, F32),

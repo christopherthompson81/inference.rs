@@ -38,6 +38,8 @@ pub enum PagedCacheType {
         k: u32,
         v: u32,
     },
+    /// NVFP4 K and V (`kv_quant`'s NVFP4 rows): the format Qwen4 is trained for, at a q4 cache's size.
+    Nvfp4,
 }
 
 /// A load's paged cache as a model lays its own state out beside it: the cache type and the tokens a block holds.
@@ -66,6 +68,7 @@ impl PagedCacheType {
         match self {
             PagedCacheType::F8E4M3 => DType::F8E4M3,
             PagedCacheType::Quant { .. } => DType::U8,
+            PagedCacheType::Nvfp4 => inference_paged_attn::kv_quant::NVFP4_CACHE_DTYPE,
             PagedCacheType::Auto | PagedCacheType::Unquantized => act_dtype,
         }
     }
@@ -79,6 +82,10 @@ impl PagedCacheType {
                 inference_paged_attn::kv_quant::row_bytes(head_dim, k),
             )),
             PagedCacheType::Quant { .. } => None,
+            PagedCacheType::Nvfp4 => Some((
+                inference_paged_attn::kv_quant::NVFP4_CACHE_DTYPE,
+                inference_paged_attn::kv_quant::nvfp4_row_bytes(head_dim) / 2,
+            )),
             _ => Some((self.to_dtype(act_dtype), head_dim)),
         }
     }
@@ -91,6 +98,8 @@ impl PagedCacheType {
                 // kv_quant::bytes_per_value(b) is (2b + 1) / 16; averaged over K and V
                 ((2 * *k + 1 + 2 * *v + 1) as usize, 32)
             }
+            // half a byte a value and a scale byte a group of 16, a 4-bit cache's 9/16
+            PagedCacheType::Nvfp4 => (18, 32),
             other => (other.to_dtype(act_dtype).size_in_bytes(), 1),
         }
     }
@@ -107,6 +116,15 @@ impl PagedCacheType {
             Self::F8E4M3 => validate_fp8(act_dtype, model_config, device, layer_devices),
             Self::Quant { k, v } => {
                 validate_quant(*k, *v, act_dtype, model_config, device, layer_devices)
+            }
+            Self::Nvfp4 => {
+                if std::iter::once(device)
+                    .chain(layer_devices.iter().flatten())
+                    .any(Device::is_vulkan)
+                {
+                    return Err("an NVFP4 KV cache is CUDA's for now".to_string());
+                }
+                validate_quant(4, 4, act_dtype, model_config, device, layer_devices)
             }
         }
     }
@@ -276,12 +294,13 @@ impl FromStr for PagedCacheType {
             "auto" => Ok(Self::Auto),
             "none" => Ok(Self::Unquantized),
             "f8e4m3" => Ok(Self::F8E4M3),
+            "nvfp4" => Ok(Self::Nvfp4),
             other => {
                 let (k, v) = other.split_once(KV_SEPARATOR).unwrap_or((other, other));
                 match (quant_bits(k), quant_bits(v)) {
                     (Some(k), Some(v)) => Ok(Self::Quant { k, v }),
                     _ => Err(format!(
-                        "unexpected KV cache type `{other}`: expected `auto`, `none`, `f8e4m3`, `q2`..`q8`, or `qK/qV` (K/V bits)"
+                        "unexpected KV cache type `{other}`: expected `auto`, `none`, `f8e4m3`, `nvfp4`, `q2`..`q8`, or `qK/qV` (K/V bits)"
                     )),
                 }
             }
@@ -295,6 +314,7 @@ impl std::fmt::Display for PagedCacheType {
             Self::Auto => f.write_str("auto"),
             Self::Unquantized => f.write_str("none"),
             Self::F8E4M3 => f.write_str("f8e4m3"),
+            Self::Nvfp4 => f.write_str("nvfp4"),
             Self::Quant { k, v } if k == v => write!(f, "{QUANT_PREFIX}{k}"),
             Self::Quant { k, v } => write!(f, "{QUANT_PREFIX}{k}{KV_SEPARATOR}{QUANT_PREFIX}{v}"),
         }
@@ -331,7 +351,7 @@ impl utoipa::PartialSchema for PagedCacheType {
             ObjectBuilder::new()
                 .schema_type(SchemaType::Type(Type::String))
                 .description(Some(
-                    "KV cache storage: `auto` (the activation dtype, or a quantized cache where that buys GPU room for offloaded MoE experts), `none` (the activation dtype), `f8e4m3`, `q2`..`q8` (K and V bits), or `qK/qV`.",
+                    "KV cache storage: `auto` (the activation dtype, or a quantized cache where that buys GPU room for offloaded MoE experts), `none` (the activation dtype), `f8e4m3`, `nvfp4` (the format Qwen4 is trained for), `q2`..`q8` (K and V bits), or `qK/qV`.",
                 ))
                 .build(),
         ))
@@ -656,6 +676,22 @@ impl CacheEngine {
                         empty((num_gpu_blocks, heads, block_size, row), DType::U8)
                     };
                     (rows(k)?, rows(v)?)
+                }
+                KvCacheLayout::FlashInferHnd
+                    if cache_config.layer_type(layer_idx) == PagedCacheType::Nvfp4 =>
+                {
+                    let (heads, block_size, head_dim) = Self::calculate_flashinfer_block_shape(
+                        model_config,
+                        cache_config.block_size,
+                        layer_idx,
+                    );
+                    let units = inference_paged_attn::kv_quant::nvfp4_row_bytes(head_dim) / 2;
+                    let dtype = inference_paged_attn::kv_quant::NVFP4_CACHE_DTYPE;
+                    // a row is read only after the write that fills it, and masked rows read written ones
+                    (
+                        empty((num_gpu_blocks, heads, block_size, units), dtype)?,
+                        empty((num_gpu_blocks, heads, block_size, units), dtype)?,
+                    )
                 }
                 KvCacheLayout::FlashInferHnd => {
                     let key_block_shape = Self::calculate_flashinfer_block_shape(

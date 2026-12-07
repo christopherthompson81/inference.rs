@@ -168,6 +168,7 @@ fn any_ptr(
     }
     match tensor.dtype() {
         DType::U8 => typed::<u8>(tensor, stream),
+        inference_paged_attn::kv_quant::NVFP4_CACHE_DTYPE => typed::<i16>(tensor, stream),
         DType::BF16 => typed::<half::bf16>(tensor, stream),
         DType::F16 => typed::<half::f16>(tensor, stream),
         DType::F32 => typed::<f32>(tensor, stream),

@@ -65,7 +65,8 @@ fn validate_cache_scales(cache_dtype: DType, scales: KvCacheScales, op: &str) ->
 pub fn is_flashinfer_cache(key_cache: &Tensor, value_cache: &Tensor) -> bool {
     let (k, v) = (key_cache.dims(), value_cache.dims());
     // quantized K and V rows differ in bytes when their bits do
-    let quant = key_cache.dtype() == DType::U8 && value_cache.dtype() == DType::U8;
+    let quant = crate::kv_quant::is_quant_cache(key_cache.dtype())
+        && key_cache.dtype() == value_cache.dtype();
     k.len() == 4 && v.len() == 4 && (k == v || (quant && k[..3] == v[..3]))
 }
 

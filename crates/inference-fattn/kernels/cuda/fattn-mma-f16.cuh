@@ -372,7 +372,7 @@ static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages(
 static __device__ __forceinline__ fattn_kv_rows fattn_sequence_rows(const fattn_layout & lay, const int sequence, const bool V) {
     const float scale = V ? lay.v_scale : lay.k_scale;
     const int bits = V ? lay.v_bits : lay.k_bits;
-    const int data_bytes = lay.quant_head_dim*bits/8;
+    const int data_bytes = fattn_quant_data_bytes(lay.quant_head_dim, bits);
     if (lay.block_table == nullptr) {
         const int base = lay.cu_kv ? lay.cu_kv[sequence] : 0;
         const int len  = lay.cu_kv ? lay.cu_kv[sequence + 1] - base : INT_MAX;
@@ -413,7 +413,8 @@ static __device__ __noinline__ void fattn_load_quant_tile(
     const int groups = D2/FATTN_QUANT_GROUP_H2;
     const int items  = nbatch_fa*groups;
     const int tid    = threadIdx.y*ggml_cuda_get_physical_warp_size() + threadIdx.x;
-    const int bits   = rows.bits;
+    const bool nvfp4 = rows.bits == FATTN_KV_NVFP4;
+    const int bits   = fattn_quant_packed_bits(rows.bits);
     const uint32_t mask = (1u << bits) - 1;
     const float mid = float(1 << (bits - 1));
     for (int item0 = 0; item0 < items; item0 += nthreads*batch) {
@@ -446,6 +447,28 @@ static __device__ __noinline__ void fattn_load_quant_tile(
             const int i     = item / groups;
             const int g     = item - i*groups;
             const float s   = __half2float(scale[b]) / mid;
+            if (nvfp4) {
+                // a 4-bit row's words, 4-byte aligned: a chunk's 8 codes are its first word
+                uint32_t w[4];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    w[c] = words[b][c][0];
+                }
+                __align__(16) half2 vals[FATTN_QUANT_GROUP_H2];
+                fattn_dequant_nvfp4(w, __half_as_ushort(scale[b]), vals);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const int h2 = (4*g + c)*4;
+                    void * dst;
+                    if constexpr (swz) {
+                        dst = (char *) tile_KV + ggml_cuda_fattn_smem_swizzle::bytes_rc<stride_tile>(i, h2);
+                    } else {
+                        dst = tile_KV + i*stride_tile + h2;
+                    }
+                    ggml_cuda_memcpy_1<16>(dst, vals + 4*c);
+                }
+                continue;
+            }
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 const int shift = 8*((((col2/FATTN_QUANT_GROUP_H2 + g)*4 + c)*bits) % 4);
@@ -477,7 +500,7 @@ static __device__ __noinline__ void fattn_load_quant_tile(
 
 // a staged quantized row's smem stride: its bytes rounded up to the 16-byte cp.async unit
 static __host__ __device__ __forceinline__ int fattn_quant_stage_stride(const int head_dim, const int bits) {
-    return (head_dim*bits/8 + head_dim/16 + 15) & ~15;
+    return (fattn_quant_data_bytes(head_dim, bits) + head_dim/16 + 15) & ~15;
 }
 
 static __host__ __device__ __forceinline__ int fattn_quant_stage_bytes(const fattn_layout & lay, const int nbatch_fa) {
@@ -591,9 +614,12 @@ static __device__ __noinline__ void fattn_dequant_stage(
         const int i = item / groups;
         const int g = item - i*groups;
         const uint8_t * row = stage + i*stride;
+        __align__(16) half2 vals[FATTN_QUANT_GROUP_H2];
+        if (bits == FATTN_KV_NVFP4) {
+            fattn_dequant_nvfp4((const uint32_t *) row + g*4, ((const uint16_t *) (row + rows.data_bytes))[g], vals);
+        } else {
         const half2 q2 = __float2half2_rn(__half2float(((const half *) (row + rows.data_bytes))[g]) / float(1 << bits));
         const uint32_t * src = (const uint32_t *) row + g*bits;
-        __align__(16) half2 vals[FATTN_QUANT_GROUP_H2];
         switch (bits) {
             case 2: fattn_dequant_group<2>(src, q2, vals); break;
             case 3: fattn_dequant_group<3>(src, q2, vals); break;
@@ -602,6 +628,7 @@ static __device__ __noinline__ void fattn_dequant_stage(
             case 6: fattn_dequant_group<6>(src, q2, vals); break;
             case 7: fattn_dequant_group<7>(src, q2, vals); break;
             default: fattn_dequant_group<8>(src, q2, vals); break;
+        }
         }
 #pragma unroll
         for (int c = 0; c < 4; ++c) {

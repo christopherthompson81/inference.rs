@@ -106,7 +106,11 @@ pub fn fattn_paged_prefill_supported(input: PrefixPrefillPlanInput) -> bool {
         && matches!(input.dtype, DType::F16 | DType::BF16)
         && matches!(
             input.cache_dtype,
-            DType::F16 | DType::BF16 | DType::F8E4M3 | DType::U8
+            DType::F16
+                | DType::BF16
+                | DType::F8E4M3
+                | DType::U8
+                | inference_paged_attn::kv_quant::NVFP4_CACHE_DTYPE
         )
         && !input.has_alibi
         && !input.has_custom_mask
