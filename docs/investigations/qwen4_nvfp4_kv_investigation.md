@@ -122,3 +122,23 @@ Findings:
 - Limits: 512-token chunks (every QSA layer dense; selection runs from 2,048), wiki text, and KLD/PPL, not task
   accuracy. Rounding fresh K/V in prefill follows the QAT training setting; whether vLLM's prefill reads rounded rows
   is unverified.
+
+## Run 6 - 2026-12-07 15:50
+
+Question: with K/V in pinned host memory (`--pa-kv-on-host`), does a 4.5-bit cache beat q8 by moving fewer bytes over
+the bus?
+
+Command: `serve` R5, default sizing, `--pa-kv-on-host --pa-cache-type q8|nvfp4|q4`; a 56,626-token prompt (wiki_b's
+first 250,000 characters) once with `max_tokens 1` (prefill), then again prefix-cached for 256 streamed greedy tokens.
+The first NVFP4 attempt failed at load: `unsupported dtype I16 for empty_mapped_host`; added the i16 case, and NVFP4
+to the tiny host-vs-VRAM test (`flash_next_kv_on_host_decodes_as_in_vram`), which now runs both.
+
+```
+cache    prefill 56.6K            decode (prefix cached)
+q8       24.7 / 24.6 s (2296)     11.45 / 11.54 ms   (87.3 / 86.7 tok/s)
+nvfp4    22.4 / 22.4 s (2526)     11.41 / 11.60 ms   (87.6 / 86.2 tok/s)
+q4       22.3 s (2541)            11.19 ms           (89.3 tok/s)
+```
+Finding: prefill over the host is ~10% faster at 4.5 bits (staging each chunk's prefix copies half the bytes); decode
+is level, as Run 99 of the Qwen4 doc predicts (the VRAM block cache already hides the bus). NVFP4 and q4 cost the same
+at the same size; the case for NVFP4 is the model's trained format, not speed.

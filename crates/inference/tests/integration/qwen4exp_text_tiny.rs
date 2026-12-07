@@ -1,8 +1,8 @@
 //! A tiny random-weight Qwen3.8-Flash-Next (qwen4exp) checkpoint: hyper-connections, a sigmoid GDN gate and PLE.
 
 use inference::{
-    LogitsOutput, LogitsReference, Model, ModelDType, PromptInput, PromptLogitsRequest,
-    TextModelBuilder,
+    LogitsOutput, LogitsReference, Model, ModelDType, PagedCacheType, PromptInput,
+    PromptLogitsRequest, TextModelBuilder,
 };
 use inference_models_qwen::qwen3_5::{Qwen3_5TextModel, TextConfig};
 use inference_nn::paged_attention::AttentionImplementation;
@@ -1152,7 +1152,7 @@ async fn flash_next_scores_a_reference_where_the_head_computes_it() -> anyhow::R
 }
 
 // Attention K/V in pinned host memory decodes exactly as in VRAM: the same kernels, reading over the bus; QSA's
-// sparse budget makes decode gather its kept cells from the host cache.
+// sparse budget makes decode gather its kept cells from the host cache. Both as the activations and as NVFP4.
 async fn flash_next_kv_on_host_decodes_as_in_vram() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
         return Ok(());
@@ -1160,7 +1160,7 @@ async fn flash_next_kv_on_host_decodes_as_in_vram() -> anyhow::Result<()> {
     let checkpoint = tiny_flash_next(SPARSE_BUDGET)?;
     // long enough that its prompt chunks gather each row's kept cells, over the host one block at a time
     let prompt = gathered_prefill_prompt();
-    let load = |on_host: bool| {
+    let load = |on_host: bool, cache_type: PagedCacheType| {
         let path = checkpoint.path().to_string_lossy().to_string();
         async move {
             TextModelBuilder::new(path)
@@ -1168,6 +1168,7 @@ async fn flash_next_kv_on_host_decodes_as_in_vram() -> anyhow::Result<()> {
                 .with_paged_attn(
                     inference::PagedAttentionMetaBuilder::default()
                         .with_kv_on_host(on_host)
+                        .with_paged_cache_type(cache_type)
                         .build()?,
                 )
                 .build()
@@ -1175,11 +1176,11 @@ async fn flash_next_kv_on_host_decodes_as_in_vram() -> anyhow::Result<()> {
         }
     };
     // every prompt row's scores too: the QSA layer is the last, so only scoring sees a prompt row's attention
-    let run = |on_host: bool| {
+    let run = |on_host: bool, cache_type: PagedCacheType| {
         let prompt = prompt.clone();
         let load = &load;
         async move {
-            let model = load(on_host).await?;
+            let model = load(on_host, cache_type).await?;
             let (decoded, _) = complete(&model, &prompt, GENERATED).await?;
             let scored = model
                 .prompt_logits(PromptLogitsRequest {
@@ -1194,16 +1195,18 @@ async fn flash_next_kv_on_host_decodes_as_in_vram() -> anyhow::Result<()> {
             anyhow::Ok((decoded, scored.token_logprobs))
         }
     };
-    let (in_vram, vram_scores) = run(false).await?;
-    let (on_host, host_scores) = run(true).await?;
-    anyhow::ensure!(
-        on_host == in_vram,
-        "host K/V decoded {on_host:?}, VRAM K/V {in_vram:?}"
-    );
-    anyhow::ensure!(
-        host_scores == vram_scores,
-        "host K/V scored the prompt differently from VRAM K/V"
-    );
+    for cache_type in [PagedCacheType::Auto, PagedCacheType::Nvfp4] {
+        let (in_vram, vram_scores) = run(false, cache_type).await?;
+        let (on_host, host_scores) = run(true, cache_type).await?;
+        anyhow::ensure!(
+            on_host == in_vram,
+            "{cache_type}: host K/V decoded {on_host:?}, VRAM K/V {in_vram:?}"
+        );
+        anyhow::ensure!(
+            host_scores == vram_scores,
+            "{cache_type}: host K/V scored the prompt differently from VRAM K/V"
+        );
+    }
     Ok(())
 }
 
