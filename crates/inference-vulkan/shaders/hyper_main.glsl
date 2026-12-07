@@ -4,8 +4,8 @@
 // SCALED_SILU: silu(a * scale); INJECT_WEIGHTS: 2 sigmoid(a * scale);
 // INJECT_ADD: a + b[row, h] * c[row, s] for every (row, s, h), a (rows, streams * hidden), b (rows, hidden), c (rows, streams);
 // GATED_ADD: a + sigmoid(c[row]) * b for a and b (rows, hidden), c (rows) (a MoE's gated shared expert).
-// Under Q8 (an elementwise mode, n a multiple of 32) a thread takes 4 values, also written as quantize_q8_1's int8
-// blocks for the matvec that reads them, a block 8 lanes.
+// Under Q8 (an elementwise mode, n a multiple of 32) a thread a value, also written as quantize_q8_1's int8 blocks for
+// the matvec that reads them (q8_lanes.glsl).
 
 layout(local_size_x = 256) in;
 
@@ -79,34 +79,16 @@ float elem(uint i) {
 }
 
 #ifdef Q8
-const uint LANE_VALUES = 4;
-const uint BLOCK_LANES = 8;
+#include "q8_lanes.glsl"
 
 void main() {
     uint t = gl_GlobalInvocationID.x;
-    uint at = t * LANE_VALUES;
-    // whole blocks of whole clusters, so a cluster is live or not as one
-    bool live = at < pc.n;
-    vec4 v = vec4(0.0);
+    bool live = t < pc.n;
+    float v = live ? elem(t) : 0.0;
     if (live) {
-        for (uint j = 0; j < LANE_VALUES; j++) {
-            v[j] = elem(at + j);
-            o[at + j] = v[j];
-        }
+        o[t] = v;
     }
-    vec4 av = abs(v);
-    float amax = subgroupClusteredMax(max(max(av.x, av.y), max(av.z, av.w)), BLOCK_LANES);
-    float d = amax / 127.0;
-    float rcp = d > 0.0 ? 1.0 / d : 0.0;
-    ivec4 qv = ivec4(round(v * rcp));
-    int sum = subgroupClusteredAdd(qv.x + qv.y + qv.z + qv.w, BLOCK_LANES);
-    if (live) {
-        q[t] = (uint(qv.x) & 0xffu) | ((uint(qv.y) & 0xffu) << 8) | ((uint(qv.z) & 0xffu) << 16)
-            | ((uint(qv.w) & 0xffu) << 24);
-        if (t % BLOCK_LANES == 0) {
-            s[pc.s_off + t / BLOCK_LANES] = vec2(d, d * float(sum));
-        }
-    }
+    store_q8(t, v, live);
 }
 #else
 void main() {

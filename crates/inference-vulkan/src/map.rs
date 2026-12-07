@@ -224,8 +224,6 @@ fn push_bytes(
 }
 
 pub(crate) const MAP_Q8_BINDINGS: usize = 5;
-// map_q8's values a thread
-const Q8_LANE_VALUES: usize = 4;
 
 impl Recorder<'_> {
     // the map into a contiguous output, its int8 blocks written and cached for the matvec that reads it; whether it
@@ -253,7 +251,7 @@ impl Recorder<'_> {
         let s_off = n / crate::kernels::BLOCK_VALUES * crate::kernels::Q8_WORD_BYTES
             / crate::kernels::Q8_SCALE_BYTES;
         let bytes = push_bytes(map, b, n, params, &[s_off])?;
-        let threads = n / Q8_LANE_VALUES;
+        let threads = n;
         self.profile_shape(|| format!("{:?} n={n} q8", map.op), 0);
         self.context.kernels.map_q8.dispatch(
             self,

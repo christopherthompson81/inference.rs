@@ -302,8 +302,6 @@ pub(crate) const HYPER_BINDINGS: usize = 4;
 pub(crate) const HYPER_PUSH_BYTES: u32 = 10 * 4;
 pub(crate) const HYPER_Q8_BINDINGS: usize = 6;
 pub(crate) const HYPER_Q8_PUSH_BYTES: u32 = 11 * 4;
-// hyper_q8's values a thread
-const HYPER_Q8_LANE_VALUES: usize = 4;
 
 pub(crate) const QSA_GATHER_BINDINGS: usize = 4;
 pub(crate) const QSA_GATHER_PUSH_BYTES: u32 = 11 * 4;
@@ -777,7 +775,7 @@ impl Recorder<'_> {
                 / crate::kernels::Q8_SCALE_BYTES;
             bytes.extend(words(&[s_off])?);
             let buffers = [op.a.0, op.b.0, op.c.0, op.out, &blocks, &blocks];
-            let threads = n / HYPER_Q8_LANE_VALUES;
+            let threads = n;
             self.context.kernels.hyper_q8.dispatch(
                 self,
                 &buffers.map(|b| b.buffer),

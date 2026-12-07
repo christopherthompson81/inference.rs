@@ -202,3 +202,18 @@ round 3 hazards: 79.2 81.1   fused: 79.4 82.7
 ```
 ~+1.8% for 241 fewer dispatches, under the ~2.7 us a link Run 7 implied. The fused kernels take 4 values a thread, so a
 2,048-wide Mix runs 2 workgroups where it ran 8.
+
+Follow-up: a thread a value instead (the block's max and sum over 32 threads). Through 32-lane subgroup clusters (3090
+only, as a probe), text identical, `ab.sh 3` against the 4-value build: 79.3 vs 83.3 average (+5%). The kept version
+reduces through shared memory, so any subgroup width runs it (`q8_lanes.glsl`); identical text on both models,
+`ab.sh 3`:
+```
+round 1 hazards: 67.5 70.0   shared: 79.4 79.5   subgroup: 77.9 75.5
+round 2 hazards: 79.7 82.0   shared: 83.2 84.6   subgroup: 78.6 79.2
+round 3 hazards: 78.3 79.0   shared: 79.5 82.5   subgroup: 79.5 81.4
+```
+Shared memory is no slower than the subgroup probe. Against the barrier change: +2% leaving out the low first round
+(79.8 vs 81.5), +7% with it; the bench drifts several tok/s between runs (the subgroup build's 83.3 above is 78.7 here).
+Left on the quantize list: the shared expert's GLU matvec output (40 a token, the int8 blocks would need a block of 32
+outputs within one workgroup) and the indexer's row writes (10).
+
