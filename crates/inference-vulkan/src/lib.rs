@@ -15,7 +15,7 @@ mod shaders {
 }
 
 pub use context::{
-    Context, DeviceSummary, MatrixCores, NO_CM2_ENV, Recorder, StreamScope, devices,
+    Capture, Context, DeviceSummary, MatrixCores, NO_CM2_ENV, Recorder, StreamScope, devices,
 };
 pub use kernels::{BlockType, Embed, GluMatVec, MATVEC_MAX_ROWS, MatVec};
 pub use map::{Half, MAX_DIMS, Map, MapOp, Operand};
@@ -41,6 +41,9 @@ pub enum Error {
     NoMemoryType,
     /// An argument's bounds or alignment the kernels cannot take.
     Invalid(String),
+    /// Work recorded under [`Context::begin_capture`] did what a replay cannot repeat: waited for the GPU, or for
+    /// another stream's unfinished work.
+    Capture(&'static str),
 }
 
 impl std::fmt::Display for Error {
@@ -53,6 +56,7 @@ impl std::fmt::Display for Error {
                 "no Vulkan device with compute, host-memory import and push descriptors"
             ),
             Self::NoMemoryType => write!(f, "no Vulkan memory type fits the allocation"),
+            Self::Capture(why) => write!(f, "a captured step cannot replay: it {why}"),
             Self::Invalid(msg) => f.write_str(msg),
         }
     }

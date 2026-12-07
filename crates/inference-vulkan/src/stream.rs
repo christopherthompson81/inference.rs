@@ -83,11 +83,13 @@ pub(crate) struct Stream {
     owed: Option<Owed>,
     in_flight: VecDeque<Batch>,
     spare: Vec<(vk::CommandBuffer, vk::Fence)>,
+    // batches recorded under a capture: ended, never submitted, kept for replays
+    pub(crate) captured: Option<Vec<Batch>>,
 }
 
 pub(crate) struct Batch {
     pub(crate) buffer: vk::CommandBuffer,
-    fence: vk::Fence,
+    pub(crate) fence: vk::Fence,
     pub(crate) serial: u64,
     // other streams' batches it waits for, by stream: their numbers, unfinished when its commands were recorded
     pub(crate) waits: Vec<(usize, u64)>,
@@ -101,6 +103,8 @@ pub(crate) struct Batch {
     // the buffer bytes allocated while it recorded, which its retained temporaries hold until it finishes
     pub(crate) bytes: u64,
     pub(crate) owed: Option<Owed>,
+    // a replay's submit: its command buffers belong to the capture, which `retained` holds; only the fence is reset
+    pub(crate) replay: bool,
 }
 
 /// Set to profile the GPU time of each kernel, printed every `PROFILE_PRINT_SECS`.
@@ -208,6 +212,7 @@ impl Stream {
             owed: None,
             in_flight: VecDeque::new(),
             spare: Vec::new(),
+            captured: None,
         })
     }
 
@@ -230,11 +235,20 @@ impl Stream {
                     }
                 }
             };
-            let begin = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            // a captured buffer is submitted again with each replay
+            let flags = if self.captured.is_some() {
+                vk::CommandBufferUsageFlags::empty()
+            } else {
+                vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
+            };
+            let begin = vk::CommandBufferBeginInfo::default().flags(flags);
             // SAFETY: a spare buffer finished (its fence was waited on and reset) and was reset below in `reap`
             unsafe { device.begin_command_buffer(buffer, &begin)? };
-            let queries = profile_pool(device, buffer)?;
+            let queries = if self.captured.is_some() {
+                None
+            } else {
+                profile_pool(device, buffer)?
+            };
             self.open = Some(Batch {
                 buffer,
                 fence,
@@ -247,9 +261,90 @@ impl Stream {
                 queries,
                 bytes: 0,
                 owed: self.owed.take(),
+                replay: false,
             });
         }
         Ok(self.open.as_mut().expect("opened above"))
+    }
+
+    /// Starts keeping what this stream records for replays: nothing may be open or in flight, and the first captured
+    /// command orders after whatever ran before the replay.
+    pub(crate) fn begin_capture(&mut self) {
+        debug_assert!(self.open.is_none() && self.in_flight.is_empty());
+        self.owed = Some(Owed::ALL);
+        self.captured = Some(Vec::new());
+    }
+
+    /// The batches recorded since [`Self::begin_capture`], each ended, and the stream back to submitting.
+    pub(crate) fn end_capture(&mut self, device: &ash::Device) -> Result<Vec<Batch>> {
+        if let Some(mut batch) = self.open.take() {
+            self.owed = batch.owed.take();
+            // SAFETY: begun in `open` and ended once here
+            unsafe { device.end_command_buffer(batch.buffer)? };
+            self.captured.as_mut().expect("capturing").push(batch);
+        }
+        // whatever records next orders after the replays' commands
+        self.owed = Some(Owed::ALL);
+        Ok(self.captured.take().unwrap_or_default())
+    }
+
+    /// Submits a capture's command buffers in order, with `fence` and the stream's next number, holding `retained`
+    /// until they finish; the open batch goes first.
+    pub(crate) fn submit_replay(
+        &mut self,
+        device: &ash::Device,
+        buffers: &[vk::CommandBuffer],
+        fence: vk::Fence,
+        retained: Retained,
+    ) -> Result<u64> {
+        debug_assert!(self.open.is_none());
+        let serial = self.submitted + 1;
+        let signal = [self.timeline];
+        let signal_values = [serial];
+        let mut timeline =
+            vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values);
+        let submit = vk::SubmitInfo::default()
+            .command_buffers(buffers)
+            .signal_semaphores(&signal)
+            .push_next(&mut timeline);
+        // SAFETY: the buffers were ended at capture and no earlier replay of them is unfinished (the caller's
+        // contract); the fence is unsignaled, and the timeline's value rises with each batch
+        unsafe { device.queue_submit(self.queue, &[submit], fence)? };
+        self.submitted = serial;
+        self.in_flight.push_back(Batch {
+            buffer: vk::CommandBuffer::null(),
+            fence,
+            serial,
+            waits: Vec::new(),
+            dispatches: 0,
+            work: 0,
+            retained: vec![retained],
+            profiled: Vec::new(),
+            queries: None,
+            bytes: 0,
+            owed: None,
+            replay: true,
+        });
+        // whatever records next orders after the replay's commands
+        self.owed = Some(Owed::ALL);
+        Ok(serial)
+    }
+
+    /// Takes back command buffers a dropped capture held, reset, as spares.
+    pub(crate) fn reclaim(
+        &mut self,
+        device: &ash::Device,
+        released: Vec<(vk::CommandBuffer, vk::Fence)>,
+    ) -> Result<()> {
+        for (buffer, fence) in released {
+            // SAFETY: a released capture has no replay in flight, so its buffers and fences are idle
+            unsafe {
+                device.reset_fences(&[fence])?;
+                device.reset_command_buffer(buffer, vk::CommandBufferResetFlags::empty())?;
+            }
+            self.spare.push((buffer, fence));
+        }
+        Ok(())
     }
 
     /// The other streams' batches the open batch waits for.
@@ -268,6 +363,19 @@ impl Stream {
         let Some(mut batch) = self.open.take() else {
             return Ok(());
         };
+        if let Some(captured) = self.captured.as_mut() {
+            if !waits.is_empty() {
+                self.open = Some(batch);
+                return Err(crate::Error::Capture(
+                    "waits for another stream's unfinished work",
+                ));
+            }
+            self.owed = batch.owed.take();
+            // SAFETY: begun in `open` and ended once here; it is submitted only by replays
+            unsafe { device.end_command_buffer(batch.buffer)? };
+            captured.push(batch);
+            return Ok(());
+        }
         batch.bytes = bytes;
         self.owed = batch.owed;
         let buffers = [batch.buffer];
@@ -358,6 +466,11 @@ impl Stream {
                     device.destroy_query_pool(pool, None);
                 }
                 profile.add(&batch.profiled, &ticks);
+            }
+            if batch.replay {
+                // SAFETY: the replay finished, so its fence is idle; the capture keeps its buffers
+                unsafe { device.reset_fences(&[batch.fence])? };
+                continue;
             }
             // SAFETY: the batch finished, so its buffer and fence are idle
             unsafe {

@@ -46,6 +46,8 @@ struct Lane {
     // buffer bytes handed out while it recorded, and the count at its last submit
     allocated: AtomicU64,
     flushed_at: AtomicU64,
+    // command buffers and fences dropped captures gave back, which the stream takes back while it holds its lock
+    released: Mutex<Vec<(vk::CommandBuffer, vk::Fence)>>,
 }
 
 const REQUIRED_EXTENSIONS: [&CStr; 3] = [
@@ -288,6 +290,7 @@ impl Context {
                 flush_requested: AtomicBool::new(false),
                 allocated: AtomicU64::new(0),
                 flushed_at: AtomicU64::new(0),
+                released: Mutex::new(Vec::new()),
             });
         }
         let disk_cache = crate::pipeline::DiskCache::open(&device, &properties)?;
@@ -478,6 +481,7 @@ impl Context {
         let lane = &self.lanes[index];
         let mut stream = lane.stream.lock().expect("vulkan stream poisoned");
         self.live()?;
+        self.reclaim(lane, &mut stream)?;
         let batch = stream.open(&self.device)?;
         let recorder = Recorder {
             context: self,
@@ -619,8 +623,121 @@ impl Context {
             .lock()
             .expect("vulkan stream poisoned");
         self.live()?;
+        if stream.captured.is_some() {
+            return Err(crate::Error::Capture("waits for the GPU"));
+        }
         self.flush_lane(index, &mut stream)?;
         stream.reap(&self.device, true)
+    }
+
+    // takes back the command buffers dropped captures released on `lane`, under its stream's lock
+    fn reclaim(&self, lane: &Lane, stream: &mut Stream) -> Result<()> {
+        let released =
+            std::mem::take(&mut *lane.released.lock().expect("released buffers poisoned"));
+        if released.is_empty() {
+            return Ok(());
+        }
+        stream.reclaim(&self.device, released)
+    }
+
+    /// Starts capturing what this thread's stream records, after finishing what it ran before: until
+    /// [`Self::end_capture`], its batches are kept rather than submitted, and waiting for the GPU fails. The commands
+    /// must neither read results back nor depend on host data written per step outside buffers the caller rewrites
+    /// before each [`Self::replay`].
+    pub fn begin_capture(&self) -> Result<()> {
+        let index = self.current_stream();
+        let mut stream = self.lanes[index]
+            .stream
+            .lock()
+            .expect("vulkan stream poisoned");
+        self.live()?;
+        if stream.captured.is_some() {
+            return Err(crate::Error::Capture("began inside another capture"));
+        }
+        self.flush_lane(index, &mut stream)?;
+        stream.reap(&self.device, true)?;
+        // a cached quantization from before would be skipped here and stale in a replay
+        self.quantized
+            .lock()
+            .expect("quantized cache poisoned")
+            .clear();
+        stream.begin_capture();
+        Ok(())
+    }
+
+    /// The commands this thread's stream recorded since [`Self::begin_capture`], with everything they use, and the
+    /// stream submitting again.
+    pub fn end_capture(self: &Arc<Self>) -> Result<Capture> {
+        let index = self.current_stream();
+        let lane = &self.lanes[index];
+        let mut stream = lane.stream.lock().expect("vulkan stream poisoned");
+        let waits = !stream.open_waits().is_empty();
+        let batches = stream.end_capture(&self.device)?;
+        drop(stream);
+        // what the capture computed is not what the cache would describe after a replay
+        self.quantized
+            .lock()
+            .expect("quantized cache poisoned")
+            .clear();
+        let mut inner = CaptureInner {
+            context: Arc::downgrade(self),
+            stream: index,
+            buffers: Vec::with_capacity(batches.len()),
+            fences: Vec::with_capacity(batches.len()),
+            retained: Vec::new(),
+            dispatches: 0,
+            fence: None,
+        };
+        for mut batch in batches {
+            inner.buffers.push(batch.buffer);
+            inner.fences.push(batch.fence);
+            inner.retained.append(&mut batch.retained);
+            inner.dispatches += batch.dispatches;
+        }
+        if waits {
+            return Err(crate::Error::Capture(
+                "waits for another stream's unfinished work",
+            ));
+        }
+        // SAFETY: a fence for the replays' submits, destroyed with the capture
+        inner.fence = Some(unsafe {
+            self.device
+                .create_fence(&vk::FenceCreateInfo::default(), None)?
+        });
+        Ok(Capture {
+            inner: Arc::new(inner),
+            last: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// Submits `capture`'s commands again on the stream that captured it, after what this thread recorded (the step's
+    /// inputs written in place): they read and write the same buffers, so its outputs are where the capture left them
+    /// once the stream next synchronizes. An earlier replay of it is waited for first.
+    pub fn replay(&self, capture: &Capture) -> Result<()> {
+        let index = capture.inner.stream;
+        let lane = &self.lanes[index];
+        let last = capture.last.load(Ordering::Acquire);
+        if last != 0 {
+            self.wait_for(index, last)?;
+        }
+        let mut stream = lane.stream.lock().expect("vulkan stream poisoned");
+        self.live()?;
+        if stream.captured.is_some() {
+            return Err(crate::Error::Capture("replays inside a capture"));
+        }
+        self.flush_lane(index, &mut stream)?;
+        // the earlier replay finished above; reaping it unsignals the fence this one submits with
+        stream.reap(&self.device, false)?;
+        let fence = capture.inner.fence.expect("a capture's replay fence");
+        let serial = stream.submit_replay(
+            &self.device,
+            &capture.inner.buffers,
+            fence,
+            capture.inner.clone(),
+        )?;
+        lane.submitted.store(serial, Ordering::Release);
+        capture.last.store(serial, Ordering::Release);
+        Ok(())
     }
 
     // the profile this thread's stream gathered since the last take, after synchronizing (empty unless profiling)
@@ -1299,4 +1416,50 @@ fn eligible(instance: &ash::Instance) -> Result<Vec<Eligible>> {
         _ => 3,
     });
     Ok(candidates)
+}
+
+/// A step's commands as [`Context::end_capture`] kept them, with every buffer they use, for [`Context::replay`].
+pub struct Capture {
+    inner: Arc<CaptureInner>,
+    // the stream's number of its last replay, 0 before the first
+    last: std::sync::atomic::AtomicU64,
+}
+
+impl Capture {
+    /// The dispatches each replay runs.
+    pub fn dispatches(&self) -> usize {
+        self.inner.dispatches
+    }
+}
+
+struct CaptureInner {
+    context: std::sync::Weak<Context>,
+    stream: usize,
+    buffers: Vec<vk::CommandBuffer>,
+    // the captured batches' own fences, never submitted, given back with their buffers
+    fences: Vec<vk::Fence>,
+    retained: Vec<Retained>,
+    dispatches: usize,
+    fence: Option<vk::Fence>,
+}
+
+impl Drop for CaptureInner {
+    // the last replay holding it has finished (in-flight replays hold it), so its buffers and fence are idle
+    fn drop(&mut self) {
+        let Some(context) = self.context.upgrade() else {
+            return;
+        };
+        if context.is_shut() {
+            return;
+        }
+        if let Some(fence) = self.fence.take() {
+            // SAFETY: no replay of the capture is unfinished, as above
+            unsafe { context.device.destroy_fence(fence, None) };
+        }
+        let lane = &context.lanes[self.stream];
+        lane.released
+            .lock()
+            .expect("released buffers poisoned")
+            .extend(self.buffers.drain(..).zip(self.fences.drain(..)));
+    }
 }
