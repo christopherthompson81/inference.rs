@@ -939,3 +939,33 @@ master: 98.8 95.9 97.8 96.7     joined: 105.6 100.0 101.4 101.6
 ```
 ~97.3 -> ~102.2 (+5%), ahead every round; greedy continuation identical. Next links of the same kind (no work added to
 the kernel left): rope with the cache row writes, the copies.
+
+## Run 39 - 2026-12-08 22:24
+
+Question: which of a decode step's 1,300 dispatches are links of its dependency chain? The hazard tracker
+(`Hazards::conflicts`) puts a barrier in only where a dispatch reads or writes what one since the last barrier wrote, so
+dispatches are not barriers. Change: the profiler marks each dispatch that waited on a barrier (`Profiled::waited`) and
+prints the counts per kernel and per window. Master 77b78b52a, 800-token decode, middle window: 1,313 dispatches and
+1,077 chain steps a token. The QSA indexer's K and V row writes (38 a token) share a step already, so writing them in one
+dispatch (Run 38's next candidate) would remove nothing. The longest per-kernel chains: hyper_q8 156 a token,
+mat_vec_exact_q8_0 79, mat_vecs_short_q6_k 77, hyper_inject_norm 75, matmul_f32_dot 49, map_q8 48, hyper 46.
+
+Tried (dropped): the hyper read's SiLU folded into the exact Q8_0 pair (mix-down, inject) as a first-output epilogue,
+and the 256-wide mix-up through a new exact Q6_K matvec over f32 activations, which removes the SiLU-and-quantize link
+(`hyper_q8`, 77 a token). Chain steps 1,077 -> 998 (-7%). The new kernel, on the decode shape alone (8192 x 256, one
+row) against the int8 one at 3.7 us: lanes over scattered quarters 8.8 us; unrolled n/g/m loops 5.4 us; 16 lanes a row
+in one cluster 4.3 us only because the dispatch covered half the rows (the test caught it; fixed, a 16-lane row is
+undefined on 8-wide subgroups anyway); two 8-lane halves summed through shared memory 8.9 us. With the 5.4 us kernel,
+decode A/B (tok/s):
+```
+master (#1175): -- 98.2 99.9 97.9     exact Q6_K + SiLU fold: 98.1 100.6 97.1 100.2
+```
+Level (first master round lost from the log). Removed 77 x 2.4 us, added 77 x 1.7 us: ~-54 us of ~10 ms, within noise.
+So a barrier costs nothing past the timestamp delta the profiler already charges the dispatch after it: removing links
+pays exactly what their kernels' rows in the profile say, and Run 14's +7% was its kernels' time. Greedy continuation
+differs (the mix-up's activations no longer 8-bit). Patch kept outside the tree. Run 15's SiLU fold, retested here in
+this form once a link went with it, is level too.
+
+What the windows do show: 9.28 ms of GPU a token against 10.96 ms wall at 91.2 tok/s under the profiler, so the GPU idles
+~1.7 ms a token (15%). Next: where that idle sits (recording ahead of the first submit, the logits read and sampling,
+submit boundaries).

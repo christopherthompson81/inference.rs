@@ -134,6 +134,8 @@ pub struct Recorder<'a> {
     profiled: RefCell<Vec<crate::stream::Profiled>>,
     // the shape and multiply-adds the next profiled dispatch reports, set by its op
     shape: RefCell<Option<(String, u64)>>,
+    // whether a barrier went in since the last profiled dispatch: the next one waited on the ones before
+    barriered: Cell<bool>,
     // the barrier the commands so far owe the next one
     owed: Cell<Option<crate::stream::Owed>>,
     hazards: RefCell<crate::stream::Hazards>,
@@ -505,6 +507,7 @@ impl Context {
             queries: batch.queries,
             profiled: RefCell::new(std::mem::take(&mut batch.profiled)),
             shape: RefCell::new(None),
+            barriered: Cell::new(false),
             owed: Cell::new(batch.owed),
             hazards: RefCell::new(std::mem::take(&mut batch.hazards)),
         };
@@ -876,7 +879,12 @@ impl Recorder<'_> {
         if profiled.len() + 1 >= crate::stream::PROFILE_QUERIES as usize {
             return;
         }
-        profiled.push(crate::stream::Profiled { kernel, shape });
+        let waited = self.barriered.replace(false);
+        profiled.push(crate::stream::Profiled {
+            kernel,
+            shape,
+            waited,
+        });
         // SAFETY: the buffer is recording and the query index is in the pool
         unsafe {
             self.context.device.cmd_write_timestamp(
@@ -956,6 +964,7 @@ impl Recorder<'_> {
             return;
         };
         self.hazards.borrow_mut().clear();
+        self.barriered.set(true);
         let barrier = vk::MemoryBarrier::default()
             .src_access_mask(owed.access)
             .dst_access_mask(next.access);

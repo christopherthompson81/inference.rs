@@ -171,12 +171,14 @@ const PROFILE_PRINT_SECS: u64 = 5;
 pub(crate) struct Profiled {
     pub(crate) kernel: &'static str,
     pub(crate) shape: Option<(String, u64)>,
+    // whether it waited on a barrier: a step of the stream's dependency chain
+    pub(crate) waited: bool,
 }
 
 /// Each kernel and shape's dispatch count, GPU time and multiply-adds since the last print.
 #[derive(Default)]
 pub(crate) struct Profile {
-    kernels: std::collections::HashMap<(&'static str, String), (u64, f64, u64)>,
+    kernels: std::collections::HashMap<(&'static str, String), (u64, f64, u64, u64)>,
     since: Option<std::time::Instant>,
     pub(crate) ns_per_tick: f64,
 }
@@ -195,7 +197,7 @@ impl Profile {
         self.since = None;
         self.kernels
             .drain()
-            .map(|((name, _), (count, ns, _))| (name, count, ns))
+            .map(|((name, _), (count, ns, _, _))| (name, count, ns))
             .collect()
     }
 
@@ -206,18 +208,21 @@ impl Profile {
             entry.0 += 1;
             entry.1 += ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
             entry.2 += macs;
+            entry.3 += u64::from(d.waited);
         }
         let since = *self.since.get_or_insert_with(std::time::Instant::now);
         if since.elapsed().as_secs() >= PROFILE_PRINT_SECS {
             let mut rows: Vec<_> = self.kernels.drain().collect();
             rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
             let total: f64 = rows.iter().map(|r| r.1.1).sum();
+            let dispatches: u64 = rows.iter().map(|r| r.1.0).sum();
+            let barriers: u64 = rows.iter().map(|r| r.1.3).sum();
             eprintln!(
-                "vulkan profile over {:.1} s: {:.1} ms on the GPU",
+                "vulkan profile over {:.1} s: {:.1} ms on the GPU, {dispatches} dispatches, {barriers} after a barrier",
                 since.elapsed().as_secs_f64(),
                 total / 1e6
             );
-            for ((name, shape), (count, ns, macs)) in rows {
+            for ((name, shape), (count, ns, macs, waited)) in rows {
                 // two operations a multiply-add
                 let rate = if macs > 0 {
                     format!(" {:>6.1} TFLOPS", 2.0 * macs as f64 / ns / 1e3)
@@ -225,7 +230,7 @@ impl Profile {
                     String::new()
                 };
                 eprintln!(
-                    "  {name:<22} {shape:<36} {count:>8} dispatches {:>9.1} ms {:>8.1} us each{rate}",
+                    "  {name:<22} {shape:<36} {count:>8} dispatches {:>9.1} ms {:>8.1} us each, {waited} waited{rate}",
                     ns / 1e6,
                     ns / 1e3 / count as f64
                 );
