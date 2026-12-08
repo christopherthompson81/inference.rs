@@ -1,13 +1,16 @@
 #version 450
 // Gated DeltaNet's recurrence from the convolved q | k | v rows, gdn/backend.rs's CPU pass in order: a workgroup a
-// (value head, sequence), a thread a value column j holding S[:, j] (state (rows, v_heads, head_k, head_v), key-major).
+// (value head, COLS value columns, sequence), LANES threads a column j, each holding a quarter of S[:, j]'s rows
+// (state (rows, v_heads, head_k, head_v), key-major), so a token's two dot products over the rows are a quarter as
+// long, summed by a clustered add. Each workgroup norms the token's q and k itself.
 // Per token: q and k L2-normed over their key head, q times head_k^-0.5; beta = sigmoid(b);
 // decay = exp(-exp(a_log) softplus(a + dt_bias)); S *= decay; S += k beta (v - k^T S); y = q^T S.
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 
-layout(local_size_x = 128) in;
+layout(local_size_x = 32) in;
 
 layout(std430, binding = 0) readonly buffer Mixed { float mixed[]; };
 layout(std430, binding = 1) readonly buffer B { float b[]; };
@@ -39,22 +42,48 @@ layout(push_constant) uniform PushConstants {
     uint out_off;
 } pc;
 
-const uint THREADS = 128;
+const uint THREADS = 32;
 const uint MAX_K = 128;
+// threads a column, and the columns a workgroup takes
+const uint LANES = 4;
+const uint COLS = THREADS / LANES;
+// a thread's rows of its column
+const uint PART = MAX_K / LANES;
+// the q and k values a thread loads and norms
+const uint PER_THREAD = MAX_K / THREADS;
 // softplus is the identity past this, as the CPU pass takes it
 const float SOFTPLUS_LINEAR = 20.0;
-// enough for the smallest subgroups a 128-thread workgroup splits into
-const uint MAX_SUBGROUPS = 32;
+// enough for the smallest subgroups a 32-thread workgroup splits into
+const uint MAX_SUBGROUPS = 8;
 
-shared float s_q[MAX_K];
-shared float s_k[MAX_K];
-shared float red_q[MAX_SUBGROUPS];
-shared float red_k[MAX_SUBGROUPS];
+// two tokens' normed q and k, alternating, so one barrier a token orders both their writes and reads
+shared float s_q[2][MAX_K];
+shared float s_k[2][MAX_K];
+shared float red_q[2][MAX_SUBGROUPS];
+shared float red_k[2][MAX_SUBGROUPS];
+
+// token `token`'s q and k values this thread norms, its gate inputs and its value of column j
+void load_token(uint token, uint hv, uint hk, uint j, bool column, uint t_id, out float qv[PER_THREAD],
+                out float kv4[PER_THREAD], out float b_raw, out float a_raw, out float vj) {
+    uint row = pc.mixed_off + token * pc.conv_dim;
+    [[unroll]] for (uint e = 0; e < PER_THREAD; e++) {
+        uint i = e * THREADS + t_id;
+        qv[e] = i < pc.head_k ? mixed[row + hk * pc.head_k + i] : 0.0;
+        kv4[e] = i < pc.head_k ? mixed[row + pc.key_dim + hk * pc.head_k + i] : 0.0;
+    }
+    uint gate = token * pc.v_heads + hv;
+    b_raw = b[pc.b_off + gate];
+    a_raw = a[pc.a_off + gate];
+    vj = column ? mixed[row + 2 * pc.key_dim + hv * pc.head_v + j] : 0.0;
+}
 
 void main() {
-    uint hv = gl_WorkGroupID.x;
+    uint col_groups = (pc.head_v + COLS - 1) / COLS;
+    uint hv = gl_WorkGroupID.x / col_groups;
     uint seq_idx = gl_WorkGroupID.y;
-    uint j = gl_LocalInvocationID.x;
+    uint t_id = gl_LocalInvocationID.x;
+    uint lane = t_id % LANES;
+    uint j = (gl_WorkGroupID.x % col_groups) * COLS + t_id / LANES;
     uint hk = pc.tiled != 0 ? hv % pc.k_heads : hv / (pc.v_heads / pc.k_heads);
     uint base = pc.state_off + (seq_idx * pc.v_heads + hv) * pc.head_k * pc.head_v + j;
     bool column = j < pc.head_v;
@@ -62,70 +91,95 @@ void main() {
     float rate = exp(a_log[hv]);
     float bias = dt_bias[hv];
 
-    float s[MAX_K];
-    [[unroll]] for (uint i = 0; i < MAX_K; i++) {
-        s[i] = column && i < pc.head_k ? state_in[base + i * pc.head_v] : 0.0;
+    // rows lane * PART + r of column j
+    float s[PART];
+    [[unroll]] for (uint r = 0; r < PART; r++) {
+        uint i = lane * PART + r;
+        s[r] = column && i < pc.head_k ? state_in[base + i * pc.head_v] : 0.0;
+    }
+
+    // a token's loads, which the state does not depend on: the next token's are issued while this one computes
+    float qv[PER_THREAD];
+    float kv4[PER_THREAD];
+    float b_raw = 0.0, a_raw = 0.0, vj = 0.0;
+    if (pc.seq > 0u) {
+        load_token(seq_idx * pc.seq, hv, hk, j, column, t_id, qv, kv4, b_raw, a_raw, vj);
     }
 
     for (uint t = 0; t < pc.seq; t++) {
+        uint buf = t % 2u;
         uint token = seq_idx * pc.seq + t;
-        uint row = pc.mixed_off + token * pc.conv_dim;
-        float qj = 0.0;
-        float kj = 0.0;
-        if (j < pc.head_k) {
-            qj = mixed[row + hk * pc.head_k + j];
-            kj = mixed[row + pc.key_dim + hk * pc.head_k + j];
+        float q_cur[PER_THREAD];
+        float k_cur[PER_THREAD];
+        float sq = 0.0;
+        float sk = 0.0;
+        [[unroll]] for (uint e = 0; e < PER_THREAD; e++) {
+            q_cur[e] = qv[e];
+            k_cur[e] = kv4[e];
+            sq += qv[e] * qv[e];
+            sk += kv4[e] * kv4[e];
         }
-        float sq = subgroupAdd(qj * qj);
-        float sk = subgroupAdd(kj * kj);
-        if (subgroupElect()) {
-            red_q[gl_SubgroupID] = sq;
-            red_k[gl_SubgroupID] = sk;
+        float b_cur = b_raw, a_cur = a_raw, v_cur = vj;
+        if (t + 1u < pc.seq) {
+            load_token(token + 1u, hv, hk, j, column, t_id, qv, kv4, b_raw, a_raw, vj);
         }
-        barrier();
-        float q_sum = 0.0;
-        float k_sum = 0.0;
-        for (uint w = 0; w < gl_NumSubgroups; w++) {
-            q_sum += red_q[w];
-            k_sum += red_k[w];
+        sq = subgroupAdd(sq);
+        sk = subgroupAdd(sk);
+        if (gl_NumSubgroups > 1u && subgroupElect()) {
+            red_q[buf][gl_SubgroupID] = sq;
+            red_k[buf][gl_SubgroupID] = sk;
         }
-        if (j < pc.head_k) {
-            s_q[j] = qj * scale / sqrt(q_sum + pc.eps);
-            s_k[j] = kj / sqrt(k_sum + pc.eps);
-        }
-        barrier();
-        uint gate = token * pc.v_heads + hv;
-        float beta = 1.0 / (1.0 + exp(-b[pc.b_off + gate]));
-        float x = a[pc.a_off + gate] + bias;
+        float beta = 1.0 / (1.0 + exp(-b_cur));
+        float x = a_cur + bias;
         float softplus = x > SOFTPLUS_LINEAR ? x : (x > 0.0 ? x + log(1.0 + exp(-x)) : log(1.0 + exp(x)));
         float decay = exp(-rate * softplus);
-        if (column) {
-            float kv = 0.0;
-            [[unroll]] for (uint i = 0; i < MAX_K; i++) {
-                if (i < pc.head_k) {
-                    s[i] *= decay;
-                    kv += s_k[i] * s[i];
-                }
+        if (gl_NumSubgroups > 1u) {
+            barrier();
+            sq = 0.0;
+            sk = 0.0;
+            for (uint w = 0; w < gl_NumSubgroups; w++) {
+                sq += red_q[buf][w];
+                sk += red_k[buf][w];
             }
-            float delta = beta * (mixed[row + 2 * pc.key_dim + hv * pc.head_v + j] - kv);
-            float y = 0.0;
-            [[unroll]] for (uint i = 0; i < MAX_K; i++) {
-                if (i < pc.head_k) {
-                    s[i] += s_k[i] * delta;
-                    y += s_q[i] * s[i];
-                }
+        }
+        float q_inv = scale / sqrt(sq + pc.eps);
+        float k_inv = 1.0 / sqrt(sk + pc.eps);
+        [[unroll]] for (uint e = 0; e < PER_THREAD; e++) {
+            uint i = e * THREADS + t_id;
+            s_q[buf][i] = q_cur[e] * q_inv;
+            s_k[buf][i] = k_cur[e] * k_inv;
+        }
+        barrier();
+        float kv = 0.0;
+        [[unroll]] for (uint r = 0; r < PART; r++) {
+            uint i = lane * PART + r;
+            if (i < pc.head_k) {
+                s[r] *= decay;
+                kv += s_k[buf][i] * s[r];
             }
+        }
+        kv = subgroupClusteredAdd(kv, LANES);
+        float delta = beta * (v_cur - kv);
+        float y = 0.0;
+        [[unroll]] for (uint r = 0; r < PART; r++) {
+            uint i = lane * PART + r;
+            if (i < pc.head_k) {
+                s[r] += s_k[buf][i] * delta;
+                y += s_q[buf][i] * s[r];
+            }
+        }
+        y = subgroupClusteredAdd(y, LANES);
+        if (column && lane == 0u) {
             o[(token * pc.v_heads + hv) * pc.head_v + j] = y;
         }
-        // the next token's norms and rows overwrite these
-        barrier();
     }
 
     uint out_base = pc.out_off + (seq_idx * pc.v_heads + hv) * pc.head_k * pc.head_v + j;
     if (column) {
-        [[unroll]] for (uint i = 0; i < MAX_K; i++) {
+        [[unroll]] for (uint r = 0; r < PART; r++) {
+            uint i = lane * PART + r;
             if (i < pc.head_k) {
-                state_out[out_base + i * pc.head_v] = s[i];
+                state_out[out_base + i * pc.head_v] = s[r];
             }
         }
     }
