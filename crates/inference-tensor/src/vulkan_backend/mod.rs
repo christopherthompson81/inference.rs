@@ -4165,6 +4165,37 @@ mod tests {
                     .expect("glu"))
             }),
         )?;
+        // Qwen4's GDN recurrence (16 key heads over 32 value heads, 128 wide): a 4,096-token prompt chunk and a token
+        for seq in [4096usize, 1] {
+            let (k_heads, v_heads, head) = (16usize, 32usize, 128usize);
+            let conv_dim = 2 * k_heads * head + v_heads * head;
+            let mixed =
+                Tensor::randn(0f32, 1., (1, seq, conv_dim), &Device::Cpu)?.to_device(&vk)?;
+            let gate = || -> Result<Tensor> {
+                Tensor::randn(0f32, 1., (1, seq, v_heads), &Device::Cpu)?.to_device(&vk)
+            };
+            let (b, a) = (gate()?, gate()?);
+            let a_log = Tensor::randn(0f32, 0.1, v_heads, &Device::Cpu)?.to_device(&vk)?;
+            let dt_bias = Tensor::randn(0f32, 0.1, v_heads, &Device::Cpu)?.to_device(&vk)?;
+            let state = Tensor::zeros((1, v_heads, head, head), DType::F32, &vk)?;
+            let op = crate::vulkan::GdnRecurrence {
+                mixed: &mixed,
+                b: &b,
+                a: &a,
+                a_log: &a_log,
+                dt_bias: &dt_bias,
+                state: &state,
+                k_heads,
+                tiled: false,
+                eps: 1e-6,
+                in_place: false,
+            };
+            time(
+                &format!("gdn recurrence {seq} tokens"),
+                0,
+                Box::new(|_| Ok(crate::vulkan::gdn_recurrence(&op)?.expect("gdn").0)),
+            )?;
+        }
         // a decode token's routing (Qwen4: softmax over 256, top 8, renormalized), and a 4-value op as the floor
         let logits = x(256, 1)?;
         let route = crate::vulkan::Route {

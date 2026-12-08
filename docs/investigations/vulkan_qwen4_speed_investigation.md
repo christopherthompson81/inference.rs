@@ -552,3 +552,28 @@ gathered decode kernel's f32), both coherent.
 
 Prefill, alternated builds: master 1,362 / 1,368 / 1,376 and 1,414 / 1,408 / 1,400 tok/s; masked 1,760 / 1,791 /
 1,642 and 1,751 / 1,790 / 1,641: ~1,390 -> ~1,730 tok/s (+24%). Next: `gdn_recurrence` (~12 ms a call).
+
+## Run 25 - 2026-12-08 05:00
+
+With the masked prefill (Run 24) the 12K prefill's profile has the masked attention on top
+(`paged_prefill_cm_wide_f16` ~1.5 s of a 5 s window: each row's tiles span the whole context under its mask) and
+`gdn_recurrence` next (~0.5-0.6 s). The recurrence walked a chunk's tokens in one 128-thread workgroup a value head,
+a thread a state column holding all 128 of its rows: each token two 128-term dot products in sequence, three
+workgroup barriers, and its q, k, v and gates loaded from memory only when the token began. 32 workgroups, so most
+SMs idle; the token chain's latency is the cost.
+
+Change: 4 lanes a column, each holding 32 of its rows (the dot products a quarter as long, summed by a 4-lane
+clustered add), 8 columns a 32-thread workgroup (16x the workgroups; each norms the token's q and k itself), the
+normed q and k double-buffered in shared memory (one barrier a token), and the next token's loads issued while this
+one computes. The bench (`vulkan_decode_matvec_bandwidth`, Qwen4's 16 key heads over 32 value heads of 128),
+alternated with the old kernel:
+```
+                    old        lanes + prefetch    8 lanes a column (dropped)
+4,096-token chunk   9.94 ms    6.88 ms (-31%)      7.26-7.30
+1 token (decode)    7.6-7.9    6.1-6.3 (-20%)      7.7
+```
+(4 lanes without the prefetch measured ~16% in the profile, too noisy a window to pin.) The sums take another order,
+so greedy text differs from master; `vulkan_gdn_recurrence_matches_the_cpu` and the pool-row test pass.
+12K prefill, three alternated rounds (each round's first prompt, slower after a load, left out): master ~1,640,
+GDN ~1,820 tok/s (+11%). Decode `ab.sh 2`: 99.9 -> 102.7 tok/s. One master round's prompt returned HTTP 500 and its
+log was overwritten by the next round; three more rounds with a log each showed none.

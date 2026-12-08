@@ -1322,6 +1322,8 @@ pub(crate) const GDN_BINDINGS: usize = 8;
 pub(crate) const GDN_PUSH_BYTES: u32 = 14 * 4;
 // gdn_recurrence.comp's threads, a value column each, and the key rows a thread's registers hold
 const GDN_MAX_HEAD: usize = 128;
+// value columns a GDN recurrence workgroup takes (gdn_recurrence.comp's COLS)
+const GDN_COLS: usize = 8;
 // the scan step's lanes a state row and states a lane, and the rows a 256-thread workgroup takes
 const SCAN_LANES: usize = 32;
 const SCAN_VEC: usize = 4;
@@ -1848,7 +1850,11 @@ impl Recorder<'_> {
             self,
             &buffers.map(|b| b.buffer),
             &bytes,
-            [op.v_heads as u32, op.batch as u32, 1],
+            [
+                (op.v_heads * op.head_v.div_ceil(GDN_COLS)) as u32,
+                op.batch as u32,
+                1,
+            ],
         );
         self.work.set(
             self.work.get().saturating_add(
