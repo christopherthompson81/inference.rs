@@ -416,6 +416,8 @@ pub(crate) struct CoopKernels {
     moe_mm_cm2: Vec<Option<[Pipeline; 4]>>,
     // by BlockType, the same: the prompt matmul on NV_cooperative_matrix2
     mul_mm_cm2: Vec<Option<Pipeline>>,
+    // the f16-cache, 256-wide-head prompt attention on NV_cooperative_matrix2
+    paged_prefill_cm2: Option<Pipeline>,
     // by BlockType, where the device has int8 matrix cores in RDNA3's layout: the prompt matmul on them, and the
     // many-route expert matmul
     mul_mmq_cm: Vec<Option<Pipeline>>,
@@ -761,6 +763,12 @@ impl CoopKernels {
                     .iter()
                     .flat_map(|(_, builds)| builds.map(cm2_spec)),
             );
+            specs.push(PipelineSpec::new(
+                shaders::PAGED_PREFILL_CM2,
+                ops::PAGED_PREFILL_BINDINGS,
+                ops::PAGED_PREFILL_PUSH_BYTES,
+                "paged_prefill_cm2",
+            ));
         }
         let mut built = Pipeline::build_all(device, cache, &specs)?.into_iter();
         let mut take = |n: usize| built.by_ref().take(n).collect::<Vec<_>>();
@@ -812,6 +820,7 @@ impl CoopKernels {
                 moe_mm_cm2[ty as usize] = Some(take(4).try_into().ok().expect("four tile widths"));
             }
         }
+        let paged_prefill_cm2 = if cm2 { take(1).pop() } else { None };
         Ok(Self {
             mul_mmc,
             mul_mmcl,
@@ -828,6 +837,7 @@ impl CoopKernels {
             flash_attn_relpos,
             moe_mm_cm2,
             mul_mm_cm2,
+            paged_prefill_cm2,
             mul_mmq_cm,
             moe_mmq_cm,
         })
@@ -852,6 +862,13 @@ impl CoopKernels {
         } else {
             f32
         }
+    }
+
+    /// The cm2 prompt attention, where the device has it, for an f16 cache of 256-wide heads.
+    pub(crate) fn paged_prefill_cm2(&self, shape: ops::CacheShape) -> Option<&Pipeline> {
+        (shape.f16 && shape.quant.is_none() && shape.head_size == ops::PREFILL_CM2_HEAD)
+            .then_some(self.paged_prefill_cm2.as_ref())
+            .flatten()
     }
 
     fn mul_mmc(&self, ty: BlockType) -> &Pipeline {

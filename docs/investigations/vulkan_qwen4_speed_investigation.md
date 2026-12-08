@@ -577,3 +577,66 @@ so greedy text differs from master; `vulkan_gdn_recurrence_matches_the_cpu` and 
 12K prefill, three alternated rounds (each round's first prompt, slower after a load, left out): master ~1,640,
 GDN ~1,820 tok/s (+11%). Decode `ab.sh 2`: 99.9 -> 102.7 tok/s. One master round's prompt returned HTTP 500 and its
 log was overwritten by the next round; three more rounds with a log each showed none.
+
+## Run 26 - 2026-12-08 06:30
+
+Tile skipping in the masked prefill (dropped before building): a temporary count over a real 12K prefill's
+selections (1,230 slices past 8K keys) found a workgroup's 16 consecutive rows touching a median 93% of 32-position
+tiles (min 70%, max 100%): their selections spread over the whole context, so the masked attention costs what dense
+attention does, as CUDA's does.
+
+Contrast with CUDA, same build (#1162) and model (UD-IQ4_XS), CUDA by nsys (`--cuda-graph-trace=node`), Vulkan by its
+profiler (its per-dispatch times include queue gaps, so small kernels read high). Rates: decode CUDA 130.1-130.4,
+Vulkan ~102 tok/s (78%); 12K prefill CUDA ~3,710, Vulkan ~1,800 tok/s (49%).
+```
+decode, ms a token                         CUDA   Vulkan
+matmul-class (quantize, experts, dense,    5.55   5.44
+  lm head, exact hyper reads)
+attention + QSA + cache writes             0.27   0.79
+hyper-connection ops                       0.56   1.05
+router                                     0.25   0.65
+GDN                                        0.35   0.47
+other                                      0.70   0.48
+total kernel time                          7.67   8.87     (wall: CUDA ~7.7, Vulkan ~9.8)
+
+prefill, ms per 1K tokens                  CUDA   Vulkan
+all matmuls (experts, dense, quantize)    140.6  182.1
+attention (flash_attn_ext / masked         28.3  191.6     (paged_prefill_cm_wide_f16 186.6 vs flash_attn_ext 24.7)
+  paged_prefill_cm_wide_f16)
+GDN                                        28.3   76.0     (CUDA: chunked scan; Vulkan: serial recurrence)
+hyper-connection ops                       17.0   22.0
+router                                      3.7    7.8
+other                                      38.4   11.7
+total kernel time                         256.4  491.3
+```
+Decode's matmuls are at parity; its gap is small kernels (~1.2 ms) and idle GPU time (~0.9 ms; CUDA replays a
+graph). Prefill's gap (235 ms per 1K tokens) is ~70% the attention kernel, 7.6x CUDA's flash attention on the same
+masked dense work, ~20% GDN (no chunked scan), ~18% matmuls. Next: the prefill attention kernel.
+
+## Run 27 - 2026-12-08 08:30
+
+Prompt attention on NV_cooperative_matrix2 (`paged_prefill_cm2.comp`, f16 caches and 256-wide heads; the KHR builds
+stay for the rest and for devices without cm2). The KHR kernel's structure was the cost: 16x16 subgroup tiles, so
+a 256-wide head split across two subgroups summed through shared memory, row max and sum by shuffles, accumulators
+rescaled through shared memory, and 16-position key tiles (shared memory full). Bounding it by removing parts was
+confounded (without the rescale, f16 P overflowed and inf/NaN arithmetic made it 2.5x slower); staging alone was ~8%.
+
+The cm2 kernel: a workgroup's (row, head) pairs of one kv head in workgroup-scope matrices: Q (scaled, f16) loaded
+once, then per 32-position tile S = Q K^T, causal/window/kept-bit masking a per-element op, the row max by
+`coopMatReduceNV`, P = exp(S - M) (masked entries zeroed), the row sum as P times ones, O rescaled by the smeared
+exp(M_old - M) and O += P V, all in registers; K and V stage through shared memory (the paged layout), Q through the
+same memory first. It writes the same partials (max, sum, unnormalized output) as the KHR kernels, so the dispatch,
+splits and `paged_decode_reduce` are shared. Attention bench (256 rows x 12,288 positions, 16 heads over 2):
+```
+KHR wide kernel (master)                         8.27-8.29 ms   6.2 TFLOPS
+cm2, 32 pairs a workgroup, scalar staging        4.52           11.3
+cm2, 64 pairs                                    3.21           15.9
+cm2, 64 pairs, 256 threads (dropped)             3.42           14.9
+cm2, 64 pairs, f16vec4 staging stores            2.95           17.3
+shared-memory padding K+0 (dropped)              3.21           15.9    (+8 for K and V kept; +16 no better)
+```
+12K prefill, two alternated rounds (first prompt of each left out): master ~1,770 -> cm2 ~2,270 tok/s (+28%; CUDA
+~3,710, now 61%). Tests: the prefill suite (matrix-core and masked cases, head 256 f16 included, windows too) and
+the tiny QSA model test pass. Perplexity over a 12,288-token window (`--llama-cpp-ctx 12288`): CUDA 7.2998, Vulkan
+master 7.3410, cm2 7.3537 (+0.17% from master; CUDA's flash attention also takes f16 Q, scaled first, and f16 P).
+The backends' ~0.6% difference before this change is its own question.
