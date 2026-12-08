@@ -2259,7 +2259,8 @@ mod tests {
         const TOLERANCE: f32 = 1e-4;
         for layout in [GdnVHeadLayout::Grouped, GdnVHeadLayout::Tiled] {
             let dims = dims_with_layout(16, 32, 128, 128, layout);
-            for (batch, seq) in [(2usize, 1usize), (2, 37)] {
+            // 150 tokens take Vulkan's chunked recurrence: two whole 64-token chunks and a part
+            for (batch, seq) in [(2usize, 1usize), (2, 37), (2, 150)] {
                 let tokens = batch * seq;
                 let cpu = Device::Cpu;
                 let mixed = Tensor::from_vec(

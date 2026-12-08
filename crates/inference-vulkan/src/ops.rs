@@ -1322,6 +1322,19 @@ pub(crate) const GDN_BINDINGS: usize = 8;
 pub(crate) const GDN_PUSH_BYTES: u32 = 14 * 4;
 // gdn_recurrence.comp's threads, a value column each, and the key rows a thread's registers hold
 const GDN_MAX_HEAD: usize = 128;
+// the chunked recurrence (gdn_chunk_*.comp): its head width, tokens a chunk, a chunk's workspace floats, the value
+// columns a scan workgroup takes, and the shortest prompt it takes (shorter ones step in order)
+const GDN_CHUNKED_HEAD: usize = 128;
+const GDN_CHUNK: usize = 64;
+const GDN_CHUNK_WS: usize = GDN_CHUNK * GDN_CHUNKED_HEAD * 3 + GDN_CHUNK * GDN_CHUNK + GDN_CHUNK;
+const GDN_SCAN_VTILE: usize = 16;
+const GDN_CHUNKED_MIN_SEQ: usize = 64;
+pub(crate) const GDN_INPUTS_BINDINGS: usize = 10;
+pub(crate) const GDN_INPUTS_PUSH_BYTES: u32 = 10 * 4;
+pub(crate) const GDN_PREPARE_BINDINGS: usize = 6;
+pub(crate) const GDN_PREPARE_PUSH_BYTES: u32 = 2 * 4;
+pub(crate) const GDN_SCAN_BINDINGS: usize = 6;
+pub(crate) const GDN_SCAN_PUSH_BYTES: u32 = 5 * 4;
 // value columns a GDN recurrence workgroup takes (gdn_recurrence.comp's COLS)
 const GDN_COLS: usize = 8;
 // the scan step's lanes a state row and states a lane, and the rows a 256-thread workgroup takes
@@ -1820,6 +1833,12 @@ impl Recorder<'_> {
         if op.batch == 0 || op.seq == 0 {
             return Ok(());
         }
+        if op.seq >= GDN_CHUNKED_MIN_SEQ
+            && op.head_k == GDN_CHUNKED_HEAD
+            && op.head_v == GDN_CHUNKED_HEAD
+        {
+            return self.gdn_chunked(op);
+        }
         let mut bytes = words(&[
             op.seq,
             op.k_heads,
@@ -1863,6 +1882,100 @@ impl Recorder<'_> {
         );
         for buffer in buffers {
             self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    // a prompt's recurrence in chunks of GDN_CHUNK tokens: the normed inputs, each chunk's W, Q, U, M and G at once,
+    // then a scan of each row's chunks in order (gdn_chunk_prepare.comp)
+    fn gdn_chunked(&self, op: &GdnRecurrence<'_>) -> Result<()> {
+        const D: usize = GDN_CHUNKED_HEAD;
+        let rows = op.batch * op.v_heads;
+        let chunks = op.seq.div_ceil(GDN_CHUNK);
+        let context = op.out.context();
+        let floats =
+            |n: usize| -> Result<Arc<Buffer>> { Ok(Arc::new(Buffer::new(context, n * 4)?)) };
+        let (qn, kn, vn) = (
+            floats(rows * op.seq * D)?,
+            floats(rows * op.seq * D)?,
+            floats(rows * op.seq * D)?,
+        );
+        let (g, beta) = (floats(rows * op.seq)?, floats(rows * op.seq)?);
+        let ws = floats(rows * chunks * GDN_CHUNK_WS)?;
+        let mut bytes = words(&[
+            op.seq,
+            op.k_heads,
+            op.v_heads,
+            op.conv_dim,
+            op.key_dim,
+            usize::from(op.tiled),
+            op.mixed.1,
+            op.b.1,
+            op.a.1,
+        ])?;
+        bytes.extend_from_slice(&op.eps.to_bits().to_le_bytes());
+        self.context.kernels.gdn_chunk_inputs.dispatch(
+            self,
+            &[
+                op.mixed.0.buffer,
+                op.b.0.buffer,
+                op.a.0.buffer,
+                op.a_log.buffer,
+                op.dt_bias.buffer,
+                qn.buffer,
+                kn.buffer,
+                vn.buffer,
+                g.buffer,
+                beta.buffer,
+            ],
+            &bytes,
+            [op.seq as u32, op.v_heads as u32, op.batch as u32],
+        );
+        self.context.kernels.gdn_chunk_prepare.dispatch(
+            self,
+            &[
+                qn.buffer,
+                kn.buffer,
+                vn.buffer,
+                g.buffer,
+                beta.buffer,
+                ws.buffer,
+            ],
+            &words(&[op.seq, chunks])?,
+            [chunks as u32, rows as u32, 1],
+        );
+        self.context.kernels.gdn_chunk_scan.dispatch(
+            self,
+            &[
+                kn.buffer,
+                ws.buffer,
+                ws.buffer,
+                op.state_in.0.buffer,
+                op.state_out.0.buffer,
+                op.out.buffer,
+            ],
+            &words(&[op.seq, chunks, op.v_heads, op.state_in.1, op.state_out.1])?,
+            [(D / GDN_SCAN_VTILE) as u32, rows as u32, 1],
+        );
+        self.work.set(
+            self.work.get().saturating_add(
+                (4 * op.batch * op.seq * op.v_heads * op.head_k * op.head_v) as u64,
+            ),
+        );
+        for buffer in [
+            op.mixed.0,
+            op.b.0,
+            op.a.0,
+            op.a_log,
+            op.dt_bias,
+            op.state_in.0,
+            op.state_out.0,
+            op.out,
+        ] {
+            self.retain(buffer.clone());
+        }
+        for buffer in [qn, kn, vn, g, beta, ws] {
+            self.retain(buffer);
         }
         Ok(())
     }

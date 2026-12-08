@@ -640,3 +640,23 @@ shared-memory padding K+0 (dropped)              3.21           15.9    (+8 for 
 the tiny QSA model test pass. Perplexity over a 12,288-token window (`--llama-cpp-ctx 12288`): CUDA 7.2998, Vulkan
 master 7.3410, cm2 7.3537 (+0.17% from master; CUDA's flash attention also takes f16 Q, scaled first, and f16 P).
 The backends' ~0.6% difference before this change is its own question.
+
+## Run 28 - 2026-12-08 10:00
+
+GDN prefill in chunks, a port of CUDA's `gdn_chunked.cu` (the WY form: within a 64-token chunk A_tj = beta_t
+exp(G_t - G_j) k_t.k_j, T = (I + A)^-1, W = T (beta exp(G) k), U = T (beta v), Delta = U - W S0, y = exp(G) (q S0) +
+M Delta, S = exp(G_L) S0 + (exp(G_L - G_t) k_t)^T Delta), for calls of 64+ tokens with 128-wide heads
+(`GDN_CHUNKED_MIN_SEQ`; decode and verify keep the token scan):
+- `gdn_chunk_inputs.comp`: gdn_recurrence.comp's prologue for every token at once (L2-normed q, scaled, and k; v; the
+  log decay g and beta), as (row, token, 128);
+- `gdn_chunk_prepare.comp`: each chunk's W^T, Q^T, U, M^T and G, a workgroup a (chunk, row). CUDA's needs 52 KB of
+  shared memory; Vulkan's limit is 48, so K and Q stage a quarter of the head at a time (34 KB);
+- `gdn_chunk_scan.comp`: a (value tile, row) workgroup walks the row's chunks in order, the state tile in shared
+  memory, in gdn_recurrence.comp's key-major state and (sequence, token, v_heads, head_v) output layouts.
+`vulkan_gdn_recurrence_matches_the_cpu` takes 150 tokens too (two chunks and a part, both head layouts): within 1e-4.
+
+Bench (Qwen4's shape, a 4,096-token call): token scan 6.88 ms -> chunked 3.91 -> 3.42 with the scan's state and
+Delta tiles as float arrays (vec4 tiles read a component by index). Profile split of the first version: scan 3.2 ms,
+prepare 1.18, inputs 0.66 a call (CUDA: 0.85, 0.41, 0.31); the scan is still ~3x CUDA's, a later look.
+12K prefill against master (#1163), two alternated rounds: ~2,212 -> ~2,319 tok/s (+5%; one master prompt at 1,918
+left out). (A first round compared against a stale local master without #1163: rebuilt against the merged one.)
