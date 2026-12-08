@@ -654,6 +654,7 @@ fn vulkan_paged_prefill(call: VulkanPrefill<'_>) -> Result<Option<Tensor>> {
                 context: kv_len,
                 scale: call.scale,
                 window: call.window,
+                keep: None,
             })?;
         rows.push(out.transpose(0, 1)?);
     }

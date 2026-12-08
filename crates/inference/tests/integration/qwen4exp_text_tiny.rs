@@ -48,6 +48,8 @@ const SPLIT_ERROR_RATIO: f32 = 1.25;
 const SPECULATIVE_LOGPROB_TOLERANCE: f32 = 0.06;
 // prefill scoring against step-by-step decode on the GPU, both BF16: masked and gathered prefill alike reach 0.087
 const GPU_STEP_LOGPROB_TOLERANCE: f32 = 0.15;
+// the same on Vulkan in f32 (its caches f16)
+const VULKAN_STEP_LOGPROB_TOLERANCE: f32 = 0.02;
 // long enough past SPARSE_BUDGET that a prompt chunk gathers its rows' kept cells rather than masking the context
 const GATHERED_PREFILL_PROMPT_LEN: usize = 300;
 const DFLASH_TAPS: [usize; 2] = [1, 3];
@@ -323,6 +325,53 @@ async fn flash_next_gathered_prefill_scores_as_decode() -> anyhow::Result<()> {
             (decode - prefill).abs() < GPU_STEP_LOGPROB_TOLERANCE,
             "step {step}: decode logprob {decode}, gathered prefill {prefill}"
         );
+    }
+    Ok(())
+}
+
+// On Vulkan a prompt chunk within 16 budgets attends over its cache through each row's kept cells as bits (masked),
+// past them it gathers each row's kept cells; decode gathers its one row: each prompt scores the generated tokens as
+// its decode did.
+#[tokio::test]
+async fn flash_next_vulkan_masked_and_gathered_prefill_score_as_decode() -> anyhow::Result<()> {
+    if !cfg!(feature = "vulkan") || inference_tensor::Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    let checkpoint = tiny_flash_next(SPARSE_BUDGET)?;
+    let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_device("vulkan:0")
+        .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    for (path, prompt) in [
+        ("masked", long_prompt()),
+        ("gathered", gathered_prefill_prompt()),
+    ] {
+        let (decoded, _) = complete(&model, &prompt, GENERATED).await?;
+        let mut tokens = prompt.clone();
+        tokens.extend(decoded.iter().map(|(token, _)| *token));
+        let scored = model
+            .prompt_logits(PromptLogitsRequest {
+                reference: None,
+                record_from: None,
+                model: None,
+                prompt: PromptInput::Tokens(tokens),
+                output: Default::default(),
+                audio: Vec::new(),
+            })
+            .await?;
+        for (step, ((_, decode), prefill)) in decoded
+            .iter()
+            .zip(&scored.token_logprobs[prompt.len()..])
+            .enumerate()
+        {
+            let prefill = prefill.unwrap_or(f32::NAN);
+            anyhow::ensure!(
+                (decode - prefill).abs() < VULKAN_STEP_LOGPROB_TOLERANCE,
+                "{path} step {step}: decode logprob {decode}, prefill {prefill}"
+            );
+        }
     }
     Ok(())
 }

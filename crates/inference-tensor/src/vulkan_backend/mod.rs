@@ -1749,6 +1749,32 @@ pub(crate) fn hyper(
     Ok(tensor_of(out, dims))
 }
 
+pub(crate) fn qsa_keep_bits(cells: &Tensor, n_kv: usize) -> Result<Tensor> {
+    let (rows, width) = cells.dims2()?;
+    let words = n_kv.div_ceil(32);
+    let cb = bound(&cells.contiguous()?, DType::U32)?;
+    let device = cells.device().as_vulkan_device()?.clone();
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer((rows * words).max(1) * 4)?),
+        device: device.clone(),
+        count: rows * words,
+        dtype: DType::U32,
+    };
+    device
+        .context
+        .record(|r| {
+            r.qsa_keep_bits(&inference_vulkan::QsaKeepBits {
+                rows,
+                width,
+                words,
+                cells: (&cb.0, cb.1),
+                bits: &out.buffer,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(tensor_of(out, (rows, words)))
+}
+
 pub(crate) fn qsa_select_cells(
     scores: &Tensor,
     positions: &Tensor,
@@ -2294,6 +2320,16 @@ fn paged_prefill_in_pieces(
         bound(op.value_cache, op.value_cache.dtype())?,
         bound(&table, DType::U32)?,
     );
+    let keep = op
+        .keep
+        .map(|k| -> Result<_> {
+            let (keep_rows, words) = k.dims2()?;
+            if keep_rows != rows {
+                crate::bail!("a prefill of {rows} rows with keep bits of {keep_rows}");
+            }
+            Ok((bound(&k.contiguous()?, DType::U32)?, words))
+        })
+        .transpose()?;
     let count = rows * heads * head_size;
     let q = rotated_query(&device, &shape, q, count)?;
     let out = VulkanStorage {
@@ -2336,6 +2372,9 @@ fn paged_prefill_in_pieces(
                     block_table: (&tb.0, tb.1),
                     partials: &partials,
                     out: (&out.buffer, r0 * row_len),
+                    keep: keep
+                        .as_ref()
+                        .map(|(k, words)| ((&k.0, k.1 + r0 * words), *words)),
                 })
             })
             .map_err(vk_err)?;
@@ -4979,6 +5018,7 @@ mod tests {
             block_table: &Tensor::new(table.as_slice(), &vk)?,
             context: CONTEXT,
             scale: 1.0 / (HEAD as f32).sqrt(),
+            keep: None,
         };
         let whole = super::paged_prefill_in_pieces(&op, usize::MAX)?;
         let pieces = super::paged_prefill_in_pieces(&op, PIECE_WORK)?;

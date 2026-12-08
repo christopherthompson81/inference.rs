@@ -589,6 +589,122 @@ fn vulkan_matrix_core_paged_prefill_matches_each_row_scored_alone() -> Result<()
     )
 }
 
+// a prompt chunk's rows that each keep only some cached positions (QSA's selection, as bits): each row against a CPU
+// softmax over the positions it keeps within its causal length; the f32 kernel, its matrix-core twin next
+#[test]
+fn vulkan_masked_paged_prefill_scores_each_row_over_its_kept_positions() -> Result<()> {
+    // SAFETY: nextest runs each test in its own process, and nothing has read the environment yet
+    unsafe { std::env::set_var(inference_tensor::vulkan::NO_MATRIX_CORES_ENV, "1") };
+    masked_prefill_case(VULKAN_WIDE_PREFILL_TOLERANCE.max(VULKAN_PREFILL_TOLERANCE))
+}
+
+#[test]
+fn vulkan_matrix_core_masked_paged_prefill_scores_each_row_over_its_kept_positions() -> Result<()> {
+    // SAFETY: nextest runs each test in its own process, and nothing has read the environment yet
+    unsafe { std::env::set_var(inference_tensor::vulkan::IGPU_MATRIX_CORES_ENV, "1") };
+    masked_prefill_case(VULKAN_WIDE_PREFILL_TOLERANCE.max(VULKAN_MATRIX_CORE_PREFILL_TOLERANCE))
+}
+
+fn masked_prefill_case(tolerance: f32) -> Result<()> {
+    const BLOCK: usize = 16;
+    const KV_HEADS: usize = 2;
+    const HEADS: usize = 16;
+    const HEAD: usize = 256;
+    const CONTEXT: usize = 700;
+    const ROWS: usize = 37;
+    // f16 caches hold 8 dimensions a key row
+    const X: usize = 8;
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    let blocks = CONTEXT.div_ceil(BLOCK);
+    let table: Vec<u32> = (0..blocks as u32)
+        .map(|b| (b * 5 + 2) % blocks as u32)
+        .collect();
+    let kc = Tensor::randn(
+        0f32,
+        1.,
+        (blocks, KV_HEADS, HEAD / X, BLOCK, X),
+        &Device::Cpu,
+    )?
+    .to_dtype(DType::F16)?;
+    let vc = Tensor::randn(0f32, 1., (blocks, KV_HEADS, HEAD, BLOCK), &Device::Cpu)?
+        .to_dtype(DType::F16)?;
+    let q = Tensor::randn(0f32, 1., (ROWS, HEADS, HEAD), &Device::Cpu)?;
+    let scale = 1.0 / (HEAD as f32).sqrt();
+    // a row keeps about a third of its positions, and always its own
+    let words = CONTEXT.div_ceil(32);
+    let mut bits = vec![0u32; ROWS * words];
+    let mut seed = 0x2545_f491_u32;
+    for r in 0..ROWS {
+        let len = CONTEXT - ROWS + r + 1;
+        for p in 0..CONTEXT {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            if seed.is_multiple_of(3) || p == len - 1 {
+                bits[r * words + p / 32] |= 1 << (p % 32);
+            }
+        }
+    }
+    let got = inference_tensor::vulkan::paged_prefill(&inference_tensor::vulkan::PagedPrefill {
+        window: None,
+        q: &q.to_device(&vk)?,
+        key_cache: &kc.to_device(&vk)?,
+        value_cache: &vc.to_device(&vk)?,
+        block_table: &Tensor::new(table.as_slice(), &vk)?,
+        context: CONTEXT,
+        scale,
+        keep: Some(&Tensor::from_vec(bits.clone(), (ROWS, words), &vk)?),
+    })?
+    .flatten_all()?
+    .to_vec1::<f32>()?;
+    let (kc, vc, q) = (
+        kc.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+        vc.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+        q.flatten_all()?.to_vec1::<f32>()?,
+    );
+    let key = |p: usize, kvh: usize, d: usize| {
+        let b = table[p / BLOCK] as usize;
+        kc[((((b * KV_HEADS + kvh) * (HEAD / X) + d / X) * BLOCK) + p % BLOCK) * X + d % X]
+    };
+    let value = |p: usize, kvh: usize, d: usize| {
+        let b = table[p / BLOCK] as usize;
+        vc[(((b * KV_HEADS + kvh) * HEAD + d) * BLOCK) + p % BLOCK]
+    };
+    for r in 0..ROWS {
+        let len = CONTEXT - ROWS + r + 1;
+        let kept: Vec<usize> = (0..len)
+            .filter(|&p| bits[r * words + p / 32] >> (p % 32) & 1 == 1)
+            .collect();
+        for h in 0..HEADS {
+            let kvh = h / (HEADS / KV_HEADS);
+            let qv = &q[(r * HEADS + h) * HEAD..(r * HEADS + h + 1) * HEAD];
+            let s: Vec<f32> = kept
+                .iter()
+                .map(|&p| (0..HEAD).map(|d| qv[d] * key(p, kvh, d)).sum::<f32>() * scale)
+                .collect();
+            let max = s.iter().copied().fold(f32::MIN, f32::max);
+            let e: Vec<f32> = s.iter().map(|x| (x - max).exp()).collect();
+            let sum: f32 = e.iter().sum();
+            for d in 0..HEAD {
+                let want = kept
+                    .iter()
+                    .zip(&e)
+                    .map(|(&p, w)| w * value(p, kvh, d))
+                    .sum::<f32>()
+                    / sum;
+                let g = got[(r * HEADS + h) * HEAD + d];
+                assert!(
+                    (g - want).abs() <= tolerance * want.abs().max(1.0),
+                    "row {r} head {h} dim {d}: {g} vs {want}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 // the widest heads each prompt build takes: the f32 kernel's, and the matrix cores' 512
 fn paged_prefill_rows_score_alone(tolerance: f32, max_head: usize) -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
@@ -682,6 +798,7 @@ fn paged_prefill_rows_score_alone_case(
                 block_table: &Tensor::new(table.as_slice(), vk)?,
                 context: CONTEXT,
                 scale,
+                keep: None,
             })?;
         for (g, w) in got
             .flatten_all()?
@@ -812,6 +929,7 @@ fn vulkan_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
                 block_table: &Tensor::new(table.as_slice(), &vk)?,
                 context: CONTEXT,
                 scale,
+                keep: None,
             })?;
         let decode = paged_attention(
             &on(&q)?,

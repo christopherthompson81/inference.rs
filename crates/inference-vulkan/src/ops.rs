@@ -216,6 +216,19 @@ pub struct QsaSelectCells<'a> {
     pub cells: &'a Arc<Buffer>,
 }
 
+/// QSA's kept cells (`(rows, width)` u32 positions, [`QsaSelectCells`]) as each row's bits, `words` u32 a row of
+/// `bits` (zeroed first): what a masked prompt attention reads (`PagedPrefill::keep`).
+pub struct QsaKeepBits<'a> {
+    pub rows: usize,
+    pub width: usize,
+    pub words: usize,
+    pub cells: At<'a>,
+    pub bits: &'a Arc<Buffer>,
+}
+
+pub(crate) const QSA_KEEP_BITS_BINDINGS: usize = 2;
+pub(crate) const QSA_KEEP_BITS_PUSH_BYTES: u32 = 4 * 4;
+
 /// Rows of `row_words` 32-bit words from `src` into the rows of `dst` that `indices` names, one an index.
 pub struct CopyRows<'a> {
     pub rows: usize,
@@ -838,6 +851,34 @@ impl Recorder<'_> {
         for buffer in [op.a.0, op.b.0, op.c.0, op.out] {
             self.retain(buffer.clone());
         }
+        Ok(())
+    }
+
+    pub fn qsa_keep_bits(&self, op: &QsaKeepBits<'_>) -> Result<()> {
+        let n = op.rows * op.width;
+        let bytes = (op.rows * op.words * 4) as u64;
+        if op.bits.len() < bytes as usize {
+            return Err(Error::Invalid(format!(
+                "{} rows of {} keep words in {} bytes",
+                op.rows,
+                op.words,
+                op.bits.len()
+            )));
+        }
+        self.fill(op.bits.buffer, bytes, 0);
+        if n == 0 {
+            return Ok(());
+        }
+        let groups = n.div_ceil(INDEX_THREADS);
+        let groups_x = grid_x(groups);
+        self.context.kernels.qsa_keep_bits.dispatch(
+            self,
+            &[op.cells.0.buffer, op.bits.buffer],
+            &words(&[op.rows, op.width, op.words, op.cells.1])?,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(op.cells.0.clone());
+        self.retain(op.bits.clone());
         Ok(())
     }
 
@@ -2285,8 +2326,8 @@ pub(crate) const PAGED_DECODE_BINDINGS: usize = 6;
 pub(crate) const PAGED_DECODE_PUSH_BYTES: u32 = 13 * 4;
 pub(crate) const GATED_RMSNORM_BINDINGS: usize = 4;
 pub(crate) const GATED_RMSNORM_PUSH_BYTES: u32 = 8 * 4;
-pub(crate) const PAGED_PREFILL_BINDINGS: usize = 5;
-pub(crate) const PAGED_PREFILL_PUSH_BYTES: u32 = 14 * 4;
+pub(crate) const PAGED_PREFILL_BINDINGS: usize = 6;
+pub(crate) const PAGED_PREFILL_PUSH_BYTES: u32 = 16 * 4;
 pub(crate) const HADAMARD_BINDINGS: usize = 2;
 pub(crate) const HADAMARD_PUSH_BYTES: u32 = 3 * 4;
 // the quantizing write's and the Hadamard op's threads a workgroup; the values a rotation (and a scale) covers
@@ -2413,6 +2454,9 @@ pub struct PagedPrefill<'a> {
     pub block_table: At<'a>,
     pub partials: &'a Arc<Buffer>,
     pub out: At<'a>,
+    /// Each row's kept positions as bits (QSA's selection), `(rows, words)` u32 from the given element, and the
+    /// words a row: a row attends only to the positions it keeps (within its causal and window bounds).
+    pub keep: Option<(At<'a>, usize)>,
 }
 
 impl PagedPrefill<'_> {
@@ -2631,13 +2675,19 @@ impl Recorder<'_> {
             span,
         ])?);
         bytes.extend(words(&s.bits())?);
-        bytes.extend(words(&[op.window.unwrap_or(0)])?);
+        let (keep, keep_off, keep_words) = match op.keep {
+            Some(((buffer, off), words)) => (buffer, off, words),
+            // unread: the partials stand in for the binding
+            None => (op.partials, 0, 0),
+        };
+        bytes.extend(words(&[op.window.unwrap_or(0), keep_words, keep_off])?);
         let buffers = [
             op.q.0,
             op.key_cache,
             op.value_cache,
             op.block_table.0,
             op.partials,
+            keep,
         ];
         let bound = buffers.map(|b| b.buffer);
         match self.prefill_cm(s, group) {
