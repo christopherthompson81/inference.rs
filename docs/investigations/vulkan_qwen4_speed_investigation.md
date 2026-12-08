@@ -504,3 +504,19 @@ round 3 master: 104.1 103.9   wide: 104.3  99.1
 ```
 100.8 -> 103.7 tok/s (+2.9%), the kernels' own ~0.28 ms a token. Q8_0 (34-byte blocks) and Q6_K (210) are not
 4-byte aligned in their blocks and keep the u16 reads.
+
+## Run 23 - 2026-12-08 01:30
+
+Q8_0 (dropped): its 34-byte blocks put the values at byte 34b + 2, 4-byte aligned only for odd b, so a lane read the
+block's 9 aligned words and shifted an even block's values into place by select (9 loads where it took 33, no
+branch). Bench: long Q8_0 2048x4096 13.2 us against master's 12.4-12.8, 2048x512 3.7 against 3.8-3.9: Q8_0's decode
+is not load-bound (one disturbed run read 22.5 us). Not kept.
+
+The shared expert's GLU (2 x 512x2048 Q8_0, 40 a token) also writes its output's int8 blocks for the down matvec:
+each workgroup bumps its block's counter and the last of a block's 16 quantizes it (Run 9). Without that epilogue the
+GLU takes 5.4 us against 8.4: the epilogue cost more than the quantize dispatch it saves, as the last workgroup's
+thread 0 quantized its block alone, reading the 32 values twice from global memory. Change: where the workgroup is
+one subgroup of a block's width (32 lanes, NVIDIA and AMD), a value a lane: a subgroup max, the rounding, a subgroup
+sum, and a clustered OR packing each word (same arithmetic, max and integer sum order-free; narrower subgroups keep
+the thread-a-block loop). 8.4 -> 7.2 us. Greedy 600 tokens identical; `ab.sh 3` 102.8 vs 102.9 tok/s (~0.05 ms a
+token, under the bench's resolution). The rest of the gap to 5.4 us is the counter's atomic and barriers.

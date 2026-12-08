@@ -37,6 +37,7 @@ uint wsel = 0;
 #define W16_SELECT
 #endif
 #ifdef Q8_OUT
+#extension GL_KHR_shader_subgroup_clustered : require
 layout(std430, binding = 5) writeonly buffer OQ { uvec4 oq[]; };
 layout(std430, binding = 6) writeonly buffer OS { vec2 os[]; };
 // a 32-row block's workgroups done so far, back to 0 once all are

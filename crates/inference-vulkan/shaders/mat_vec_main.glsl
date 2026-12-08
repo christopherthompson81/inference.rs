@@ -143,7 +143,27 @@ void main() {
     barrier();
     if (last_of_block) {
         memoryBarrierBuffer();
-        // quantize_q8_1's arithmetic, so the blocks match its
+        // quantize_q8_1's arithmetic, so the blocks match its: a value a lane where the workgroup is one subgroup of
+        // a block's width (the max and the sum are order-free), else a block a thread
+        if (THREADS == QK && gl_NumSubgroups == 1) {
+            for (uint mi = 0; mi < pc.m; mi++) {
+                uint i = mi * (pc.rows / QK) + row0 / QK;
+                float v = y[pc.y_base + i * QK + tid];
+                float d = subgroupMax(abs(v)) / 127.0;
+                float inv = d > 0.0 ? 1.0 / d : 0.0;
+                int q = int(round(v * inv));
+                int qsum = subgroupAdd(q);
+                uint packed = subgroupClusteredOr((uint(q) & 0xffu) << (8 * (tid % 4)), 4);
+                if (tid % 4 == 0) {
+                    uint word = tid / 4;
+                    oq[2 * i + word / 4][word % 4] = packed;
+                }
+                if (tid == 0) {
+                    os[pc.out_s_off + i] = vec2(d, d * float(qsum));
+                }
+            }
+            return;
+        }
         for (uint mi = tid; mi < pc.m; mi += THREADS) {
             uint i = mi * (pc.rows / QK) + row0 / QK;
             uint xb = pc.y_base + i * QK;
