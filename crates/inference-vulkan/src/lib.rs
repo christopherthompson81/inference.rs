@@ -23,11 +23,11 @@ pub use map::{Half, MAX_DIMS, Map, MapOp, Operand};
 pub use memory::{Batch, Bound, Buffer, ImportedMemory, f32_bytes};
 pub use ops::{
     AddRmsNorm, At, BiasedDecode, CacheShape, Conv2d, ConvStep, CopyRows, DepthMix, ExactSecond,
-    FlashAttn, GatedRmsNorm, GdnRecurrence, Hyper, HyperOp, MOE_SKIP_ROUTE, MatMul, MatOperand,
-    MatVecExact, MoeMatVec, PagedDecode, PagedPrefill, PagedRowsWrite, PagedWrite, Penalize,
-    QsaDecodePlan, QsaGather, QsaKeepBits, QsaSelectCells, RankedDraw, RankedTopK, RelPosAttn,
-    Rope, RopeRows, Router, RouterFn, RowNorm, RowNormMode, RowOp, Rows, ScanStep, Select,
-    ShortConvStep,
+    FlashAttn, GatedRmsNorm, GdnRecurrence, HYPER_INJECT_NORM_MAX_HIDDEN, Hyper, HyperInjectNorm,
+    HyperOp, MOE_SKIP_ROUTE, MatMul, MatOperand, MatVecExact, MoeMatVec, PagedDecode, PagedPrefill,
+    PagedRowsWrite, PagedWrite, Penalize, QsaDecodePlan, QsaGather, QsaKeepBits, QsaSelectCells,
+    RankedDraw, RankedTopK, RelPosAttn, Rope, RopeRows, Router, RouterFn, RowNorm, RowNormMode,
+    RowOp, Rows, ScanStep, Select, ShortConvStep,
 };
 pub use stream::Retained;
 

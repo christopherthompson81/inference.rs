@@ -11,6 +11,11 @@ use crate::utils::unvarbuilder::UnVarBuilder;
 use inference_tensor::vulkan::HyperOp;
 
 // whether Vulkan's fused hyper-connection kernels take `x`
+/// Whether a block's write-back into `streams` is better left to the next block's read (Vulkan fuses the two).
+pub(super) fn defers_write_back(streams: &Tensor) -> bool {
+    on_vulkan(streams)
+}
+
 fn on_vulkan(x: &Tensor) -> bool {
     x.device().is_vulkan() && x.dtype() == inference_tensor::DType::F32
 }
@@ -97,6 +102,7 @@ pub(super) struct GatedResidual {
 }
 
 /// A block's mixed input and what it needs to write its output back.
+#[derive(Clone)]
 pub(super) struct HyperRead {
     pub(super) input: Tensor,
     streams_in: Tensor,
@@ -183,7 +189,41 @@ impl GatedResidual {
     /// The block's input, the streams it read, and their write-back weights.
     #[allow(clippy::cast_precision_loss)]
     pub(super) fn read(&self, streams_in: &Tensor) -> Result<HyperRead> {
-        let normed = self.hc_norm.forward(streams_in)?;
+        self.read_normed(streams_in, self.hc_norm.forward(streams_in)?)
+    }
+
+    /// `prev`'s write-back of `output` into `streams`, then this block's read of the result: on Vulkan one pass that
+    /// also norms what it writes.
+    pub(super) fn read_written(
+        &self,
+        prev: &HyperRead,
+        streams: &Tensor,
+        output: &Tensor,
+    ) -> Result<(Tensor, HyperRead)> {
+        // the fused kernel norms each stream's `hidden` values: the norm's groups must be the streams
+        if on_vulkan(streams)
+            && output.dtype() == streams.dtype()
+            && self.hc_norm.group == self.hidden
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            let fused = inference_tensor::vulkan::hyper_inject_norm(
+                streams,
+                output,
+                &prev.inject.to_dtype(streams.dtype())?,
+                &self.hc_norm.scale.to_dtype(streams.dtype())?,
+                self.hc_norm.eps as f32,
+            )?;
+            if let Some((written, normed)) = fused {
+                let read = self.read_normed(&written, normed)?;
+                return Ok((written, read));
+            }
+        }
+        let written = prev.write_back(streams, output)?;
+        let read = self.read(&written)?;
+        Ok((written, read))
+    }
+
+    fn read_normed(&self, streams_in: &Tensor, normed: Tensor) -> Result<HyperRead> {
         let inject_w = self
             .inject
             .as_ref()

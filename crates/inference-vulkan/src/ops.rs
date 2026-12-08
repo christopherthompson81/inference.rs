@@ -285,6 +285,22 @@ pub enum HyperOp {
 }
 
 /// [`HyperOp`] over `rows` rows (elements, for the elementwise ops); inputs it does not read may be any buffer.
+/// A block's hyper-connection write-back fused with the next block's read norm (`hyper_inject_norm.comp`):
+/// `streams_out = streams + output[row, h] * inject[row, s]`, `(rows, streams * hidden)`, and `normed`, each `hidden`
+/// slice of it RMS-normed times `scale` `(streams * hidden)`. `hidden` at most [`HYPER_INJECT_NORM_MAX_HIDDEN`].
+pub struct HyperInjectNorm<'a> {
+    pub rows: usize,
+    pub streams: usize,
+    pub hidden: usize,
+    pub eps: f32,
+    pub streams_in: At<'a>,
+    pub output: At<'a>,
+    pub inject: At<'a>,
+    pub scale: At<'a>,
+    pub streams_out: &'a Arc<Buffer>,
+    pub normed: &'a Arc<Buffer>,
+}
+
 pub struct Hyper<'a> {
     pub op: HyperOp,
     pub rows: usize,
@@ -325,6 +341,10 @@ pub(crate) const EXACT_PUSH_BYTES: u32 = 9 * 4;
 
 pub(crate) const HYPER_BINDINGS: usize = 4;
 pub(crate) const HYPER_PUSH_BYTES: u32 = 10 * 4;
+pub(crate) const HYPER_INJECT_NORM_BINDINGS: usize = 6;
+pub(crate) const HYPER_INJECT_NORM_PUSH_BYTES: u32 = 7 * 4;
+// hyper_inject_norm.comp's workgroup holds a stream's values in registers: 256 threads of 16
+pub const HYPER_INJECT_NORM_MAX_HIDDEN: usize = 256 * 16;
 pub(crate) const HYPER_Q8_BINDINGS: usize = 6;
 pub(crate) const HYPER_Q8_PUSH_BYTES: u32 = 11 * 4;
 
@@ -783,6 +803,44 @@ impl Recorder<'_> {
         Ok(())
     }
 
+    pub fn hyper_inject_norm(&self, op: &HyperInjectNorm<'_>) -> Result<()> {
+        if op.hidden > HYPER_INJECT_NORM_MAX_HIDDEN {
+            return Err(Error::Invalid(format!(
+                "a fused hyper write-back over {} values a stream",
+                op.hidden
+            )));
+        }
+        if op.rows == 0 {
+            return Ok(());
+        }
+        let mut bytes = words(&[op.streams, op.hidden])?;
+        bytes.extend_from_slice(&op.eps.to_bits().to_le_bytes());
+        bytes.extend(words(&[
+            op.streams_in.1,
+            op.output.1,
+            op.inject.1,
+            op.scale.1,
+        ])?);
+        let buffers = [
+            op.streams_in.0,
+            op.output.0,
+            op.inject.0,
+            op.scale.0,
+            op.streams_out,
+            op.normed,
+        ];
+        self.context.kernels.hyper_inject_norm.dispatch(
+            self,
+            &buffers.map(|b| b.buffer),
+            &bytes,
+            [op.streams as u32, op.rows as u32, 1],
+        );
+        for buffer in buffers {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
     pub fn hyper(&self, op: &Hyper<'_>) -> Result<()> {
         let (mode, n, streams, hidden, group, width, scale) = match op.op {
             HyperOp::GroupNorm { group, width, eps } => (0, 0, 0, 0, group, width, eps),
@@ -797,6 +855,7 @@ impl Recorder<'_> {
         if op.rows == 0 {
             return Ok(());
         }
+        self.profile_shape(|| format!("{:?} rows={}", op.op, op.rows), 0);
         let mut bytes = words(&[mode, n, streams, hidden, group, width])?;
         bytes.extend_from_slice(&f32::to_bits(scale).to_le_bytes());
         bytes.extend(words(&[op.a.1, op.b.1, op.c.1])?);

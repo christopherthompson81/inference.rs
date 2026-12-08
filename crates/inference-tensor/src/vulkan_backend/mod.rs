@@ -1749,6 +1749,67 @@ pub(crate) fn hyper(
     Ok(tensor_of(out, dims))
 }
 
+pub(crate) fn hyper_inject_norm(
+    streams: &Tensor,
+    output: &Tensor,
+    inject: &Tensor,
+    scale: &Tensor,
+    eps: f32,
+) -> Result<Option<(Tensor, Tensor)>> {
+    let f32 = DType::F32;
+    let dims = streams.dims().to_vec();
+    let width = *dims
+        .last()
+        .ok_or_else(|| crate::Error::msg("a hyper write-back takes rows"))?;
+    let hidden = output.dim(crate::D::Minus1)?;
+    let n_streams = inject.dim(crate::D::Minus1)?;
+    if hidden > inference_vulkan::HYPER_INJECT_NORM_MAX_HIDDEN
+        || width != n_streams * hidden
+        || scale.elem_count() != width
+    {
+        return Ok(None);
+    }
+    let rows = streams.elem_count() / width.max(1);
+    let (sb, ob, ib, cb) = (
+        bound(&streams.contiguous()?, f32)?,
+        bound(&output.contiguous()?, f32)?,
+        bound(&inject.contiguous()?, f32)?,
+        bound(&scale.contiguous()?, f32)?,
+    );
+    let device = streams.device().as_vulkan_device()?.clone();
+    let count = streams.elem_count();
+    let storage = || -> Result<VulkanStorage> {
+        Ok(VulkanStorage {
+            buffer: Arc::new(device.buffer(count.max(1) * 4)?),
+            device: device.clone(),
+            count,
+            dtype: f32,
+        })
+    };
+    let (streams_out, normed) = (storage()?, storage()?);
+    device
+        .context
+        .record(|r| {
+            r.hyper_inject_norm(&inference_vulkan::HyperInjectNorm {
+                rows,
+                streams: n_streams,
+                hidden,
+                eps,
+                streams_in: (&sb.0, sb.1),
+                output: (&ob.0, ob.1),
+                inject: (&ib.0, ib.1),
+                scale: (&cb.0, cb.1),
+                streams_out: &streams_out.buffer,
+                normed: &normed.buffer,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some((
+        tensor_of(streams_out, dims.clone()),
+        tensor_of(normed, dims),
+    )))
+}
+
 pub(crate) fn qsa_keep_bits(cells: &Tensor, n_kv: usize) -> Result<Tensor> {
     let (rows, width) = cells.dims2()?;
     let words = n_kv.div_ceil(32);
@@ -3994,6 +4055,41 @@ mod tests {
         let want = (&out + out.broadcast_mul(&sigmoid(&gate)?.reshape((rows, 1))?)?)?;
         let op = HyperOp::GatedAdd { hidden };
         check(hyper(op, &on(&out)?, &on(&out)?, &on(&gate)?)?, want)
+    }
+
+    // the fused write-back and read norm against the two ops it replaces: 96 values a stream (one a thread), and 2,500
+    // (several a thread, the last pass partial)
+    #[test]
+    fn vulkan_hyper_inject_norm_matches_its_ops() -> Result<()> {
+        use crate::vulkan::{HyperOp, hyper, hyper_inject_norm};
+        let Some(vk) = device() else { return Ok(()) };
+        let cpu = Device::Cpu;
+        let eps = 1e-6f32;
+        for (rows, streams, hidden) in [(3usize, 4usize, 96usize), (2, 4, 2500)] {
+            let on = |t: Tensor| t.to_device(&vk);
+            let streams_in = on(Tensor::randn(0f32, 1., (rows, streams * hidden), &cpu)?)?;
+            let out = on(Tensor::randn(0f32, 1., (rows, hidden), &cpu)?)?;
+            let inject = on(Tensor::randn(0f32, 1., (rows, streams), &cpu)?)?;
+            let scale = on(Tensor::randn(1f32, 0.1, streams * hidden, &cpu)?)?;
+            let written = hyper(
+                HyperOp::InjectAdd { streams, hidden },
+                &streams_in,
+                &out,
+                &inject,
+            )?;
+            let op = HyperOp::GroupNorm {
+                group: hidden,
+                width: streams * hidden,
+                eps,
+            };
+            let normed = hyper(op, &written, &scale, &written)?;
+            let (got_written, got_normed) =
+                hyper_inject_norm(&streams_in, &out, &inject, &scale, eps)?
+                    .expect("the shapes fit the fused kernel");
+            assert_close(&got_written, &written, DOT_TOLERANCE)?;
+            assert_close(&got_normed, &normed, DOT_TOLERANCE)?;
+        }
+        Ok(())
     }
 
     // rows written into a head-major float cache (QSA's indexer layers): each token's heads at its slot's cell, a
