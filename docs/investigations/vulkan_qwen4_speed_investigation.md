@@ -802,3 +802,29 @@ Driver stats (Run 29's tool): 255 registers, 48 KB shared (the cm2 matrices take
 whole context's K and V (~12.6 MB at 12K); more reuse needs more rows a workgroup, and the 64 x 256 f32 O accumulator
 already fills the register budget. Next for attention is a different shape (f16 O as llama.cpp's cm2 flash attention
 keeps it, freeing registers for 128 pairs or a prefetch), not more staging tweaks.
+
+## Run 34 - 2026-12-08 12:30
+
+Restructuring `paged_prefill_cm2` after Run 33 (attention bench 256 x 12,288, h256; it drifts +-10% run to run, and an
+idle LAN server sharing the GPU made several first readings 1.5-2x slow: all below were rerun with the GPU free):
+```
+base (64 pairs, 128 threads, K and V staged)          2.73-3.15 ms
+f16 O accumulator (237 registers, 39 KB shared)       2.75
+  + 128 pairs, 256 threads, Q through a decode load   2.86, and the masked test fails (8 subgroups: Run 27's driver
+                                                       trouble with workgroup matrices)
+32 pairs, 128 threads                                 4.53
+32 pairs, 64 threads                                  8.84
+block table read once a tile (bs a multiple of BC)    2.93-3.01 (no change; with unrolled staging loops 4.6, spills)
+V loaded straight from its cache block (coopMatLoad,
+  column-major, the block is the tile)                2.99-3.17 (no change)
+K too, through an 8-dims decode tensor load           6.2-6.3
+```
+12K prefill with the f16 O accumulator, against master's build (#1167), two alternated rounds: 2,836 vs 2,822 tok/s
+(+0.5%, noise); greedy continuation identical. Not worth f16 O's overflow risk. (A first round against an older
+binary of the same code read master at 2,212-2,821 tok/s on two of its prompts, unexplained; the fresh master build
+did not repeat it.)
+
+The kernel sits at a local optimum of this shape: workgroup-scope cm2 matrices at 64 pairs, two workgroups an SM, tile
+loads that cannot overlap compute (no registers or shared memory to stage the next tile). CUDA's fattn gets there with
+warp-level MMA and multi-stage cp.async pipelines; the Vulkan counterpart would be a subgroup-scope (KHR) kernel with
+its own staging pipeline, a rewrite with an uncertain payoff (Run 27's KHR kernel was 6 TFLOPS).
