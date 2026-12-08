@@ -1,0 +1,79 @@
+#version 450
+// The chunked GDN recurrence's inputs from the convolved q | k | v rows, gdn_recurrence.comp's per-token prologue
+// for every token at once: a workgroup a (token, value head, sequence), a thread a dimension. q and k L2-normed over
+// their key head (q times head_k^-0.5), v as it is, each as (sequence * v_heads + head, token, 128) rows; the log
+// decay g = -exp(a_log) softplus(a + dt_bias) and beta = sigmoid(b) a (row, token).
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer Mixed { float mixed[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) readonly buffer A { float a[]; };
+layout(std430, binding = 3) readonly buffer ALog { float a_log[]; };
+layout(std430, binding = 4) readonly buffer DtBias { float dt_bias[]; };
+layout(std430, binding = 5) writeonly buffer QN { float qn[]; };
+layout(std430, binding = 6) writeonly buffer KN { float kn[]; };
+layout(std430, binding = 7) writeonly buffer VN { float vn[]; };
+layout(std430, binding = 8) writeonly buffer G { float g[]; };
+layout(std430, binding = 9) writeonly buffer Beta { float beta[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint seq;
+    uint k_heads;
+    uint v_heads;
+    uint conv_dim;
+    uint key_dim;
+    // 1: value head h reads key head h % k_heads, else h / (v_heads / k_heads)
+    uint tiled;
+    uint mixed_off;
+    uint b_off;
+    uint a_off;
+    float eps;
+} pc;
+
+const uint D = 128;
+// softplus is the identity past this, as the CPU pass takes it
+const float SOFTPLUS_LINEAR = 20.0;
+const uint MAX_SUBGROUPS = 32;
+
+shared float red_q[MAX_SUBGROUPS];
+shared float red_k[MAX_SUBGROUPS];
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint hv = gl_WorkGroupID.y;
+    uint bi = gl_WorkGroupID.z;
+    uint j = gl_LocalInvocationID.x;
+    uint hk = pc.tiled != 0 ? hv % pc.k_heads : hv / (pc.v_heads / pc.k_heads);
+    uint token = bi * pc.seq + t;
+    uint row = pc.mixed_off + token * pc.conv_dim;
+    float qj = mixed[row + hk * D + j];
+    float kj = mixed[row + pc.key_dim + hk * D + j];
+    float vj = mixed[row + 2 * pc.key_dim + hv * D + j];
+    float sq = subgroupAdd(qj * qj);
+    float sk = subgroupAdd(kj * kj);
+    if (subgroupElect()) {
+        red_q[gl_SubgroupID] = sq;
+        red_k[gl_SubgroupID] = sk;
+    }
+    barrier();
+    float q_sum = 0.0;
+    float k_sum = 0.0;
+    for (uint w = 0; w < gl_NumSubgroups; w++) {
+        q_sum += red_q[w];
+        k_sum += red_k[w];
+    }
+    uint out_row = (bi * pc.v_heads + hv) * pc.seq + t;
+    qn[out_row * D + j] = qj * inversesqrt(float(D)) / sqrt(q_sum + pc.eps);
+    kn[out_row * D + j] = kj / sqrt(k_sum + pc.eps);
+    vn[out_row * D + j] = vj;
+    if (j == 0) {
+        uint gate = token * pc.v_heads + hv;
+        float x = a[pc.a_off + gate] + dt_bias[hv];
+        float softplus = x > SOFTPLUS_LINEAR ? x : (x > 0.0 ? x + log(1.0 + exp(-x)) : log(1.0 + exp(x)));
+        g[out_row] = -exp(a_log[hv]) * softplus;
+        beta[out_row] = 1.0 / (1.0 + exp(-b[pc.b_off + gate]));
+    }
+}

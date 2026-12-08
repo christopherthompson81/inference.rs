@@ -1,0 +1,200 @@
+#version 450
+// The chunked gated delta rule's scan (gdn_chunk_prepare.comp has the algebra; CUDA's gdn_chunked.cu): a workgroup a
+// (value tile, row) walks the row's chunks in order, the state tile [key][value] in shared memory: Delta = U - W S0,
+// y = exp(G) (q S0) + M Delta, S = exp(G_L) S0 + (exp(G_L - G_t) k_t)^T Delta. Each chunk's operands pass through
+// shared memory a slice at a time, the next slice loaded into registers while this one is used. The state is
+// gdn_recurrence.comp's (rows, head_k, head_v) key-major f32, read and written in place of the same tile; the output
+// its (sequence, token, v_heads, head_v) rows.
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer KN { vec4 k4[]; };
+layout(std430, binding = 1) readonly buffer WS { float ws[]; };
+layout(std430, binding = 2) readonly buffer WS4 { vec4 ws4[]; };
+layout(std430, binding = 3) readonly buffer StateIn { float state_in[]; };
+// may be StateIn's own buffer: a workgroup reads its tile before the chunks and writes it after
+layout(std430, binding = 4) writeonly buffer StateOut { float state_out[]; };
+layout(std430, binding = 5) writeonly buffer Out { float o[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint seq;
+    uint chunks;
+    uint v_heads;
+    uint state_off;
+    uint out_off;
+} pc;
+
+const uint C = 64;
+const uint D = 128;
+const uint THREADS = 128;
+const uint VT = 16;
+const uint SL = 32;
+const uint WS_FLOATS = C * D * 3 + C * C + C;
+// a chunk's operand slices in order: W^T x4, Q^T x4 ([SL][C]), M^T x2 ([SL][C]), scaled K rows x2 ([SL][D])
+const uint SLICES = 12;
+// vec4s a thread copies of a [SL][C] slice, and of a [SL][D] one
+const uint SMALL = C * SL / 4 / THREADS;
+const uint LARGE = SL * D / 4 / THREADS;
+
+shared float s_s[D * VT];
+shared float d_s[C * VT];
+shared vec4 a_s4[SL * D / 4];
+shared float g_s[C];
+shared float f_s[C];
+
+vec4 a4(uint i) { return a_s4[i / 4]; }
+vec2 s2(uint i) { return vec2(s_s[i], s_s[i + 1]); }
+vec2 d2(uint i) { return vec2(d_s[i], d_s[i + 1]); }
+
+void fma4x2(inout float acc[4][2], vec4 a, vec2 b) {
+    [[unroll]] for (uint r = 0; r < 4; r++) {
+        acc[r][0] = fma(a[r], b.x, acc[r][0]);
+        acc[r][1] = fma(a[r], b.y, acc[r][1]);
+    }
+}
+
+uint v0;
+uint bh;
+uint tid;
+
+// slice `sl` of `chunk` into registers; K rows past the chunk's end read as zero
+void fetch(uint chunk, uint sl, out vec4 r[LARGE]) {
+    uint base = (bh * pc.chunks + chunk) * WS_FLOATS;
+    if (sl < 10) {
+        uint src = sl < 4 ? base + sl * SL * C : sl < 8 ? base + D * C + (sl - 4) * SL * C : base + 3 * D * C + (sl - 8) * SL * C;
+        [[unroll]] for (uint n = 0; n < LARGE; n++) {
+            r[n] = n < SMALL ? ws4[src / 4 + tid + n * THREADS] : vec4(0.0);
+        }
+    } else {
+        uint t0 = chunk * C;
+        uint len = min(C, pc.seq - t0);
+        uint row0 = bh * pc.seq + t0;
+        [[unroll]] for (uint n = 0; n < LARGE; n++) {
+            uint i = (tid + n * THREADS) * 4;
+            uint row = (sl - 10) * SL + i / D;
+            r[n] = row < len ? k4[((row0 + row) * D + i % D) / 4] : vec4(0.0);
+        }
+    }
+}
+
+void main() {
+    v0 = gl_WorkGroupID.x * VT;
+    bh = gl_WorkGroupID.y;
+    tid = gl_LocalInvocationID.x;
+    // [C, VT] products: rows ty*4..+4, values tx*2..+2; the [D, VT] state update takes rows ty*8..+8
+    uint ty = tid / 8, tx = tid % 8;
+    uint state_base = bh * D * D;
+    for (uint i = tid; i < D * VT; i += THREADS) {
+        uint key = i / VT, value = i % VT;
+        s_s[key * VT + value] = state_in[pc.state_off + state_base + key * D + v0 + value];
+    }
+    uint seq_idx = bh / pc.v_heads;
+    uint head = bh % pc.v_heads;
+
+    vec4 pre[LARGE];
+    fetch(0, 0, pre);
+    float acc[4][2], sa[4][2], sb[4][2];
+    [[unroll]] for (uint r = 0; r < 4; r++) {
+        acc[r][0] = 0.0; acc[r][1] = 0.0;
+        sa[r][0] = 0.0; sa[r][1] = 0.0;
+        sb[r][0] = 0.0; sb[r][1] = 0.0;
+    }
+    for (uint chunk = 0; chunk < pc.chunks; chunk++) {
+        uint t0 = chunk * C;
+        uint len = min(C, pc.seq - t0);
+        uint base = (bh * pc.chunks + chunk) * WS_FLOATS;
+        uint u = base + 2 * D * C;
+        uint gc = base + 3 * D * C + C * C;
+        barrier();
+        if (tid < C) {
+            float g_last = ws[gc + len - 1];
+            g_s[tid] = ws[gc + tid];
+            f_s[tid] = tid < len ? exp(g_last - ws[gc + tid]) : 0.0;
+        }
+        for (uint sl = 0; sl < SLICES; sl++) {
+            barrier();
+            if (sl < 10) {
+                [[unroll]] for (uint n = 0; n < SMALL; n++) {
+                    a_s4[tid + n * THREADS] = pre[n];
+                }
+            } else {
+                [[unroll]] for (uint n = 0; n < LARGE; n++) {
+                    uint i = (tid + n * THREADS) * 4;
+                    a_s4[i / 4] = pre[n] * f_s[(sl - 10) * SL + i / D];
+                }
+            }
+            if (sl + 1 < SLICES) {
+                fetch(chunk, sl + 1, pre);
+            } else if (chunk + 1 < pc.chunks) {
+                fetch(chunk + 1, 0, pre);
+            }
+            barrier();
+            if (sl < 8) {
+                // Delta = U - W S0, then exp(G) (q S0)
+                uint s0 = (sl % 4) * SL;
+                for (uint kk = 0; kk < SL; kk++) {
+                    fma4x2(acc, a4(kk * C + ty * 4), s2((s0 + kk) * VT + tx * 2));
+                }
+            } else if (sl < 10) {
+                // + M Delta
+                uint s0 = (sl - 8) * SL;
+                for (uint kk = 0; kk < SL; kk++) {
+                    fma4x2(acc, a4(kk * C + ty * 4), d2((s0 + kk) * VT + tx * 2));
+                }
+            } else {
+                // (exp(G_L - G_t) k_t)^T Delta
+                uint s0 = (sl - 10) * SL;
+                for (uint t = 0; t < SL; t++) {
+                    vec2 dd = d2((s0 + t) * VT + tx * 2);
+                    fma4x2(sa, a4(t * D + ty * 8), dd);
+                    fma4x2(sb, a4(t * D + ty * 8 + 4), dd);
+                }
+            }
+            if (sl == 3) {
+                [[unroll]] for (uint r = 0; r < 4; r++) {
+                    uint row = ty * 4 + r;
+                    uint at = row * VT + tx * 2;
+                    d_s[at] = ws[u + row * D + v0 + tx * 2] - acc[r][0];
+                    d_s[at + 1] = ws[u + row * D + v0 + tx * 2 + 1] - acc[r][1];
+                    acc[r][0] = 0.0;
+                    acc[r][1] = 0.0;
+                }
+            } else if (sl == 7) {
+                [[unroll]] for (uint r = 0; r < 4; r++) {
+                    float decay_row = exp(g_s[ty * 4 + r]);
+                    acc[r][0] *= decay_row;
+                    acc[r][1] *= decay_row;
+                }
+            } else if (sl == 9) {
+                [[unroll]] for (uint r = 0; r < 4; r++) {
+                    uint row = ty * 4 + r;
+                    if (row < len) {
+                        uint at = ((seq_idx * pc.seq + t0 + row) * pc.v_heads + head) * D + v0 + tx * 2;
+                        o[at] = acc[r][0];
+                        o[at + 1] = acc[r][1];
+                    }
+                    acc[r][0] = 0.0;
+                    acc[r][1] = 0.0;
+                }
+            }
+        }
+        // S = exp(G_L) S0 + the update; only this thread reads its own state entries
+        float decay_last = exp(g_s[len - 1]);
+        [[unroll]] for (uint r = 0; r < 4; r++) {
+            [[unroll]] for (uint c = 0; c < 2; c++) {
+                uint lo = (ty * 8 + r) * VT + tx * 2 + c;
+                s_s[lo] = fma(decay_last, s_s[lo], sa[r][c]);
+                uint hi = (ty * 8 + 4 + r) * VT + tx * 2 + c;
+                s_s[hi] = fma(decay_last, s_s[hi], sb[r][c]);
+                sa[r][c] = 0.0;
+                sb[r][c] = 0.0;
+            }
+        }
+    }
+    barrier();
+    for (uint i = tid; i < D * VT; i += THREADS) {
+        uint key = i / VT, value = i % VT;
+        state_out[pc.out_off + state_base + key * D + v0 + value] = s_s[key * VT + value];
+    }
+}

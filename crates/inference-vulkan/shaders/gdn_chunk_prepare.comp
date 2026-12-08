@@ -1,0 +1,148 @@
+#version 450
+// Chunked gated delta rule for prompts, CUDA's gdn_chunked.cu: the same recurrence as gdn_recurrence.comp over
+// 128-wide heads. Within a chunk with start state S0 and cumulative log decay G_t:
+//   A_tj = beta_t exp(G_t - G_j) k_t.k_j (j < t), T = (I + A)^-1
+//   W = T (beta exp(G) k), U = T (beta v), Delta = U - W S0
+//   y = exp(G) (q S0) + M Delta with M_tj = exp(G_t - G_j) q_t.k_j (j <= t)
+//   S = exp(G_L) S0 + (exp(G_L - G_t) k_t)^T Delta
+// Every exponent is a difference that is never positive. This builds W^T, Q^T, U, M^T and G for every chunk at once
+// (a workgroup a (chunk, row)); gdn_chunk_scan.comp walks a row's chunks in order. K and Q pass through shared memory
+// a quarter of the head at a time (CUDA's halves need 52 KB; Vulkan's limit is 48).
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer QN { float q[]; };
+layout(std430, binding = 1) readonly buffer KN { float k[]; };
+layout(std430, binding = 2) readonly buffer VN { float v[]; };
+layout(std430, binding = 3) readonly buffer G { float g[]; };
+layout(std430, binding = 4) readonly buffer Beta { float beta[]; };
+layout(std430, binding = 5) writeonly buffer WS { float ws[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint seq;
+    uint chunks;
+} pc;
+
+const uint C = 64;
+const uint D = 128;
+const uint THREADS = 256;
+const uint H = D / 4;
+// transposed rows padded to spread the transposing stores over the banks
+const uint LD = C + 4;
+// floats a chunk's workspace holds: W^T [D][C], Q^T [D][C], U [C][D], M^T [C][C], G [C]
+const uint WS_FLOATS = C * D * 3 + C * C + C;
+
+// one quarter of K^T and of Q^T, then M^T [C][C + 1] over both once they are done
+shared float kq[2 * H * LD];
+shared float as_[C * C];
+shared float gs[C];
+shared float bs[C];
+
+void main() {
+    uint chunk = gl_WorkGroupID.x;
+    uint bh = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint t0 = chunk * C;
+    uint len = min(C, pc.seq - t0);
+    uint row0 = bh * pc.seq + t0;
+    uint wt_out = (bh * pc.chunks + chunk) * WS_FLOATS;
+    uint qt_out = wt_out + D * C;
+    uint u_out = qt_out + D * C;
+    uint mt_out = u_out + C * D;
+    uint g_out = mt_out + C * C;
+
+    if (tid < C) {
+        gs[tid] = tid < len ? g[row0 + tid] : 0.0;
+        bs[tid] = tid < len ? beta[row0 + tid] : 0.0;
+    }
+    barrier();
+    // the inclusive sum of the chunk's log decays
+    if (tid == 0) {
+        float acc = 0.0;
+        for (uint i = 0; i < C; i++) {
+            acc += gs[i];
+            gs[i] = acc;
+        }
+    }
+    barrier();
+    if (tid < C) {
+        ws[g_out + tid] = gs[tid];
+    }
+
+    // K K^T and Q K^T, rows ty*4..+4 and columns tx*4..+4 of each
+    uint ty = tid / 16, tx = tid % 16;
+    float kk[4][4], qk[4][4];
+    [[unroll]] for (uint r = 0; r < 4; r++) {
+        [[unroll]] for (uint c = 0; c < 4; c++) {
+            kk[r][c] = 0.0;
+            qk[r][c] = 0.0;
+        }
+    }
+    for (uint h0 = 0; h0 < D; h0 += H) {
+        barrier();
+        for (uint i = tid; i < C * H; i += THREADS) {
+            uint t = i / H, d = i % H;
+            bool live = t < len;
+            kq[d * LD + t] = live ? k[(row0 + t) * D + h0 + d] : 0.0;
+            kq[H * LD + d * LD + t] = live ? q[(row0 + t) * D + h0 + d] : 0.0;
+        }
+        barrier();
+        for (uint i = tid; i < H * C; i += THREADS) {
+            ws[qt_out + (h0 + i / C) * C + i % C] = kq[H * LD + (i / C) * LD + i % C];
+        }
+        for (uint d = 0; d < H; d++) {
+            vec4 kj = vec4(kq[d * LD + tx * 4], kq[d * LD + tx * 4 + 1], kq[d * LD + tx * 4 + 2], kq[d * LD + tx * 4 + 3]);
+            vec4 ki = vec4(kq[d * LD + ty * 4], kq[d * LD + ty * 4 + 1], kq[d * LD + ty * 4 + 2], kq[d * LD + ty * 4 + 3]);
+            uint qo = H * LD + d * LD + ty * 4;
+            vec4 qi = vec4(kq[qo], kq[qo + 1], kq[qo + 2], kq[qo + 3]);
+            [[unroll]] for (uint r = 0; r < 4; r++) {
+                [[unroll]] for (uint c = 0; c < 4; c++) {
+                    kk[r][c] = fma(ki[r], kj[c], kk[r][c]);
+                    qk[r][c] = fma(qi[r], kj[c], qk[r][c]);
+                }
+            }
+        }
+    }
+    barrier();
+
+    [[unroll]] for (uint r = 0; r < 4; r++) {
+        uint t = ty * 4 + r;
+        [[unroll]] for (uint c = 0; c < 4; c++) {
+            uint j = tx * 4 + c;
+            float decay = j <= t ? exp(gs[t] - gs[j]) : 0.0;
+            as_[t * C + j] = j < t ? bs[t] * decay * kk[r][c] : 0.0;
+            kq[j * (C + 1) + t] = decay * qk[r][c];
+        }
+    }
+    barrier();
+    for (uint i = tid; i < C * C; i += THREADS) {
+        ws[mt_out + i] = kq[(i / C) * (C + 1) + i % C];
+    }
+
+    // forward substitution, a column a thread: columns [0, D) solve for W, [D, 2D) for U
+    uint col = tid;
+    float x[C];
+    [[unroll]] for (uint t = 0; t < C; t++) {
+        x[t] = 0.0;
+        if (t < len) {
+            x[t] = col < D ? k[(row0 + t) * D + col] : v[(row0 + t) * D + col - D];
+        }
+    }
+    [[unroll]] for (uint t = 0; t < C; t++) {
+        float bv = bs[t] * (col < D ? exp(gs[t]) : 1.0) * x[t];
+        [[unroll]] for (uint j = 0; j < t; j++) {
+            bv = fma(-as_[t * C + j], x[j], bv);
+        }
+        x[t] = bv;
+    }
+    if (col < D) {
+        [[unroll]] for (uint t = 0; t < C; t++) {
+            ws[wt_out + col * C + t] = x[t];
+        }
+    } else {
+        [[unroll]] for (uint t = 0; t < C; t++) {
+            ws[u_out + t * D + col - D] = x[t];
+        }
+    }
+}
