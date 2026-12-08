@@ -114,6 +114,14 @@ uint quant_row(uint block, uint kvh, uint p, uint words) {
             uint pos = p0 + p;                                                                                       \
             uint block = block_tables[pc.table_off + pos / pc.block_size];                                           \
             uint row = quant_row(block, kvh, pos % pc.block_size, words);                                            \
+            if (bits == NVFP4_BITS) {                                                                                \
+                uint scales = BUF[row + pc.head_size / 8 + g / 2];                                                   \
+                [[unroll]] for (uint k = 0; k < QGROUP; k++) {                                                       \
+                    uint d = g * QGROUP + k;                                                                         \
+                    DST[at + k] = float16_t(nvfp4_value(BUF[row + d / 8], scales, d));                               \
+                }                                                                                                    \
+                continue;                                                                                            \
+            }                                                                                                        \
             float s = unpackHalf2x16(BUF[row + pc.head_size * bits / 32 + g / 2])[g % 2] / mid;                      \
             float base = 0.5 - mid;                                                                                  \
             uint w0 = row + g * bits;                                                                                \

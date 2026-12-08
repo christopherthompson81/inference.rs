@@ -117,15 +117,7 @@ impl PagedCacheType {
             Self::Quant { k, v } => {
                 validate_quant(*k, *v, act_dtype, model_config, device, layer_devices)
             }
-            Self::Nvfp4 => {
-                if std::iter::once(device)
-                    .chain(layer_devices.iter().flatten())
-                    .any(Device::is_vulkan)
-                {
-                    return Err("an NVFP4 KV cache is CUDA's for now".to_string());
-                }
-                validate_quant(4, 4, act_dtype, model_config, device, layer_devices)
-            }
+            Self::Nvfp4 => validate_quant(4, 4, act_dtype, model_config, device, layer_devices),
         }
     }
 }
@@ -540,7 +532,7 @@ impl CacheEngine {
                 && (auxiliary
                     || matches!(
                         cache_config.layer_type(layer_idx),
-                        PagedCacheType::Quant { .. }
+                        PagedCacheType::Quant { .. } | PagedCacheType::Nvfp4
                     ));
             let kv_cache_layout = if vulkan_hnd {
                 KvCacheLayout::FlashInferHnd

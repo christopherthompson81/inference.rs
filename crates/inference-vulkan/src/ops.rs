@@ -2531,6 +2531,11 @@ const QUANT_GROUP: usize = 32;
 // a quantized row's head size is a multiple of this, so a row is whole words with whole pairs of f16 scales
 const QUANT_HEAD_MULTIPLE: usize = 64;
 const QUANT_BITS: std::ops::RangeInclusive<u32> = 2..=8;
+/// The `bits` of an NVFP4 cache's rows (inference_paged_attn's `kv_quant::NVFP4_BITS`): every 16 values E2M1 codes and
+/// one E4M3 scale, unrotated.
+pub const NVFP4_BITS: u32 = 16;
+// values an NVFP4 scale covers
+const NVFP4_GROUP: usize = 16;
 const MAX_DISPATCH_GROUPS: usize = 65535;
 // the prefill shader's rows a workgroup and its tile; a split covers at least PREFILL_MIN_SPAN positions, at most
 // MAX_PREFILL_SPLITS of them, their partials within PREFILL_PARTIALS_BYTES (a prompt chunk's rows already fill the GPU,
@@ -2607,13 +2612,24 @@ impl CacheShape {
         (QUANT_BITS.contains(&bits) && data * 8 == head_size * bits as usize).then_some(bits)
     }
 
+    /// Whether an NVFP4 row of `row_bytes` holds `head_size` values.
+    pub fn nvfp4_row(row_bytes: usize, head_size: usize) -> bool {
+        head_size.is_multiple_of(QUANT_HEAD_MULTIPLE)
+            && row_bytes == head_size / 2 + head_size / NVFP4_GROUP
+    }
+
+    /// Whether the cache's rows are rotated (Q goes into their space, the output back out): all but NVFP4's.
+    pub fn rotated(&self) -> bool {
+        self.quant
+            .is_some_and(|(k, v)| k != NVFP4_BITS || v != NVFP4_BITS)
+    }
+
     // the vec4 row layout the float kernels read, or a quantized cache's head size
     fn readable(&self) -> bool {
+        let bits = |b: u32| QUANT_BITS.contains(&b) || b == NVFP4_BITS;
         match self.quant {
             Some((k, v)) => {
-                self.head_size.is_multiple_of(QUANT_HEAD_MULTIPLE)
-                    && QUANT_BITS.contains(&k)
-                    && QUANT_BITS.contains(&v)
+                self.head_size.is_multiple_of(QUANT_HEAD_MULTIPLE) && bits(k) && bits(v)
             }
             None => self.x == if self.f16 { PAGED_X_F16 } else { PAGED_X },
         }

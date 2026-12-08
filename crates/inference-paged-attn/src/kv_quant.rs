@@ -47,6 +47,7 @@ pub fn bytes_per_value(bits: u32) -> f64 {
 /// The `bits` an NVFP4 cache reports wherever a quantized cache's width is passed (attention's `KvBits`, the kernels'
 /// `k_bits`/`v_bits`): no uniform width has it.
 pub const NVFP4_BITS: u32 = 16;
+const _: () = assert!(NVFP4_BITS == inference_tensor::vulkan::NVFP4_KV_BITS);
 /// Values sharing one NVFP4 scale.
 pub const NVFP4_GROUP: usize = 16;
 /// An NVFP4 cache's element type: its bytes as 16-bit units, so a row the length of a q4 row is told apart by type.

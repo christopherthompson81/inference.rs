@@ -848,6 +848,72 @@ fn fake_quantize(rows: &[f32], bits: u32) -> Vec<f32> {
     out
 }
 
+// Vulkan's NVFP4 cache write against kv_quant's CPU reference, byte for byte: scattered slots, a skipped one, K and V,
+// and groups that are zero, tiny (subnormal scales), wide and NaN
+#[test]
+fn vulkan_nvfp4_cache_rows_match_the_reference() -> Result<()> {
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    const BLOCK: usize = 16;
+    const KV_HEADS: usize = 2;
+    const HEAD: usize = 256;
+    const TOKENS: usize = 9;
+    let blocks = 4;
+    let slots: Vec<i64> = vec![5, 17, 33, -1, 0, 63, 40, 18, 2];
+    let mut values: Vec<f32> = Tensor::randn(0f32, 3., (2, TOKENS, KV_HEADS, HEAD), &Device::Cpu)?
+        .flatten_all()?
+        .to_vec1()?;
+    // token 1's first head: a zero group, a tiny one, a wide one, a NaN
+    let at = HEAD * KV_HEADS;
+    values[at..at + 16].fill(0.0);
+    values[at + 16..at + 32].iter_mut().for_each(|v| *v *= 1e-4);
+    values[at + 32..at + 48]
+        .iter_mut()
+        .for_each(|v| *v *= 900.0);
+    values[at + 48] = f32::NAN;
+    let half = TOKENS * KV_HEADS * HEAD;
+    let k = Tensor::from_vec(values[..half].to_vec(), (TOKENS, KV_HEADS, HEAD), &vk)?;
+    let v = Tensor::from_vec(values[half..].to_vec(), (TOKENS, KV_HEADS, HEAD), &vk)?;
+    let units = crate::kv_quant::nvfp4_row_bytes(HEAD) / 2;
+    let cache = || {
+        Tensor::zeros(
+            (blocks, KV_HEADS, BLOCK, units),
+            crate::kv_quant::NVFP4_CACHE_DTYPE,
+            &vk,
+        )
+    };
+    let (kc, vc) = (cache()?, cache()?);
+    let slot_t = Tensor::new(slots.as_slice(), &vk)?;
+    reshape_and_cache(&k, &v, None, None, &kc, &vc, &slot_t)?;
+    for (rows, cache) in [(&values[..half], &kc), (&values[half..], &vc)] {
+        let got: Vec<u8> = cache
+            .flatten_all()?
+            .to_vec1::<i16>()?
+            .iter()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let row_bytes = units * 2;
+        for (t, &slot) in slots.iter().enumerate() {
+            for h in 0..KV_HEADS {
+                let cell = if slot < 0 {
+                    continue;
+                } else {
+                    (slot as usize / BLOCK * KV_HEADS + h) * BLOCK + slot as usize % BLOCK
+                };
+                let want =
+                    crate::kv_quant::nvfp4_quantize(&rows[(t * KV_HEADS + h) * HEAD..][..HEAD]);
+                assert_eq!(
+                    &got[cell * row_bytes..][..row_bytes],
+                    want.as_slice(),
+                    "token {t} head {h}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn vulkan_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
@@ -874,14 +940,25 @@ fn vulkan_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
     let tables = Tensor::from_vec(table.repeat(ROWS), (ROWS, max_blocks), &Device::Cpu)?;
     let lens: Vec<u32> = (0..ROWS).map(|r| (CONTEXT - ROWS + r + 1) as u32).collect();
     let lens = Tensor::new(lens.as_slice(), &Device::Cpu)?;
-    // odd widths cross word boundaries, and K and V may differ
-    for (k_bits, v_bits) in [(8u32, 8u32), (4, 4), (3, 5)] {
+    let nvfp4 = crate::kv_quant::NVFP4_BITS;
+    // odd widths cross word boundaries, and K and V may differ; then NVFP4 rows
+    for (k_bits, v_bits) in [(8u32, 8u32), (4, 4), (3, 5), (nvfp4, nvfp4)] {
         let fake = |t: &Tensor, bits| -> Result<Tensor> {
-            Tensor::from_vec(
-                fake_quantize(&t.flatten_all()?.to_vec1::<f32>()?, bits),
-                t.shape(),
-                &Device::Cpu,
-            )
+            let values = t.flatten_all()?.to_vec1::<f32>()?;
+            let faked = if bits == nvfp4 {
+                values
+                    .chunks(HEAD)
+                    .flat_map(|row| {
+                        crate::kv_quant::nvfp4_dequantize(
+                            &crate::kv_quant::nvfp4_quantize(row),
+                            HEAD,
+                        )
+                    })
+                    .collect()
+            } else {
+                fake_quantize(&values, bits)
+            };
+            Tensor::from_vec(faked, t.shape(), &Device::Cpu)
         };
         let (kc, vc) = (
             Tensor::zeros(
@@ -906,6 +983,11 @@ fn vulkan_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
         )?;
 
         let rows = |bits| {
+            if bits == nvfp4 {
+                let units = crate::kv_quant::nvfp4_row_bytes(HEAD) / 2;
+                let dtype = crate::kv_quant::NVFP4_CACHE_DTYPE;
+                return Tensor::zeros((blocks, KV_HEADS, BLOCK, units), dtype, &vk);
+            }
             Tensor::zeros(
                 (
                     blocks,

@@ -1,7 +1,9 @@
 #version 450
 // reshape_and_cache into quantized HND caches ([blocks, kv_heads, block_size, row words]): a thread a (token, kv head,
 // K or V, pair of 32-value groups) rotates, scales and quantizes its two groups (kv_quant.glsl) and writes their words
-// and their scales' shared word; token t goes to slot slot_mapping[t] (i64, a negative slot skipped).
+// and their scales' shared word; token t goes to slot slot_mapping[t] (i64, a negative slot skipped). At NVFP4_BITS
+// the thread's 64 values are four NVFP4 groups (as inference_paged_attn's nvfp4_quantize): 8 code words and the word
+// of their four scale bytes.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 #include "kv_quant.glsl"
@@ -25,6 +27,71 @@ layout(push_constant) uniform PushConstants {
     uint slots_off;
     uint v_bits;
 } pc;
+
+// nvfp4_quantize's E4M3 scale bounds
+const float FP4_MIN_SCALE = 1.0 / 512.0;
+const float FP4_MAX_SCALE = 448.0;
+// |x| against these multiples of the scale, the odd ones by >= (the ties rounding to the even code)
+const float E2M1_MIDPOINTS[7] = float[7](0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0);
+
+// the value as bf16 (round to nearest even), as the cache's input is
+float bf16_round(float v) {
+    uint u = floatBitsToUint(v);
+    if ((u & 0x7f800000u) == 0x7f800000u) {
+        return v;
+    }
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uintBitsToFloat(u & 0xFFFF0000u);
+}
+
+// a positive value in [FP4_MIN_SCALE, FP4_MAX_SCALE] as an E4M3 byte, rounded to nearest even
+uint e4m3_bits(float f) {
+    int e;
+    float m = frexp(f, e);
+    int exponent = e - 1;
+    if (exponent < -6) {
+        // subnormal, in units of 2^-9 (8 of them carry into the smallest normal)
+        return uint(roundEven(f * 512.0));
+    }
+    uint mant = uint(roundEven((2.0 * m - 1.0) * 8.0));
+    if (mant == 8u) {
+        mant = 0u;
+        exponent += 1;
+    }
+    return (uint(exponent + 7) << 3) | mant;
+}
+
+// the row's four NVFP4 groups from value 64 * PAIR on: 8 code words and their scales' word
+#define NVFP4_ROW(SRC, SRC_OFF, DST, ROW, PAIR)                                                                      \
+    {                                                                                                                \
+        uint scale_word = 0;                                                                                         \
+        for (uint q = 0; q < 4; q++) {                                                                               \
+            uint g = 4 * (PAIR) + q;                                                                                 \
+            float v[NVFP4_GROUP];                                                                                    \
+            float amax = 0.0;                                                                                        \
+            [[unroll]] for (uint i = 0; i < NVFP4_GROUP; i++) {                                                      \
+                v[i] = bf16_round(SRC[(SRC_OFF) + g * NVFP4_GROUP + i]);                                             \
+                amax = max(amax, isnan(v[i]) ? uintBitsToFloat(0x7f800000u) : abs(v[i]));                            \
+            }                                                                                                        \
+            uint byte = e4m3_bits(clamp(amax * (1.0 / 6.0), FP4_MIN_SCALE, FP4_MAX_SCALE));                          \
+            float s = nvfp4_scale(byte);                                                                             \
+            uint codes[2] = uint[2](0, 0);                                                                           \
+            [[unroll]] for (uint i = 0; i < NVFP4_GROUP; i++) {                                                      \
+                float a = abs(v[i]);                                                                                 \
+                uint code = 0;                                                                                       \
+                [[unroll]] for (uint m = 0; m < 7; m++) {                                                            \
+                    float edge = E2M1_MIDPOINTS[m] * s;                                                              \
+                    code += uint(m % 2 == 1 ? a >= edge : a > edge);                                                 \
+                }                                                                                                    \
+                code |= (floatBitsToUint(v[i]) >> 31) << 3;                                                          \
+                codes[i / 8] |= code << (4 * (i % 8));                                                               \
+            }                                                                                                        \
+            DST[(ROW) + 2 * g] = codes[0];                                                                           \
+            DST[(ROW) + 2 * g + 1] = codes[1];                                                                       \
+            scale_word |= (isinf(amax) ? E4M3_NAN : byte) << (8 * q);                                                \
+        }                                                                                                            \
+        DST[(ROW) + pc.head_size / 8 + (PAIR)] = scale_word;                                                         \
+    }
 
 // one row's groups quantized into its words: `src` (a buffer's index) the row's first value
 #define QUANTIZE_ROW(SRC, SRC_OFF, DST, BITS, ROW, PAIR)                                                             \
@@ -86,7 +153,11 @@ void main() {
     uint off = lo % pc.block_size;
     uint src = (t * pc.kv_heads + h) * pc.head_size;
     uint slot_row = (block * pc.kv_heads + h) * pc.block_size + off;
-    if (is_value == 0) {
+    if (is_value == 0 && pc.k_bits == NVFP4_BITS) {
+        NVFP4_ROW(key, pc.key_off + src, key_cache, slot_row * quant_row_words(pc.head_size, NVFP4_BITS), pair)
+    } else if (is_value == 1 && pc.v_bits == NVFP4_BITS) {
+        NVFP4_ROW(value, pc.value_off + src, value_cache, slot_row * quant_row_words(pc.head_size, NVFP4_BITS), pair)
+    } else if (is_value == 0) {
         QUANTIZE_ROW(key, pc.key_off + src, key_cache, pc.k_bits, slot_row * quant_row_words(pc.head_size, pc.k_bits),
                      pair)
     } else {

@@ -55,12 +55,13 @@ fn check_vulkan_cache(
     k_scale: Option<&Tensor>,
     v_scale: Option<&Tensor>,
 ) -> Result<()> {
-    if !matches!(cache.dtype(), DType::F32 | DType::F16 | DType::U8)
+    if !(matches!(cache.dtype(), DType::F32 | DType::F16)
+        || crate::kv_quant::is_quant_cache(cache.dtype()))
         || k_scale.is_some()
         || v_scale.is_some()
     {
         inference_tensor::bail!(
-            "{op}: Vulkan caches are f32, f16 or quantized, without K/V scales, got {:?}",
+            "{op}: Vulkan caches are f32, f16, quantized or NVFP4, without K/V scales, got {:?}",
             cache.dtype()
         );
     }

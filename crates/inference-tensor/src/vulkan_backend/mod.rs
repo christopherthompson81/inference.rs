@@ -1574,6 +1574,8 @@ fn cache_cells(cache: &Tensor) -> Result<(usize, usize, usize, usize)> {
         (DType::U8, &[_, heads, block_size, row]) if row.is_multiple_of(2) => {
             Ok((heads, 1, block_size, row / 2))
         }
+        // NVFP4 rows, already 16-bit units
+        (DType::I16, &[_, heads, block_size, row]) => Ok((heads, 1, block_size, row)),
         (DType::F16 | DType::F32, &[_, heads, a, block_size, x]) => {
             Ok((heads, a, block_size, x * units / 2))
         }
@@ -2031,6 +2033,26 @@ fn cache_shape(
     value_cache: &Tensor,
     head_size: usize,
 ) -> Result<inference_vulkan::CacheShape> {
+    if key_cache.dtype() == DType::I16 && value_cache.dtype() == DType::I16 {
+        // NVFP4 rows (inference_paged_attn's NVFP4_CACHE_DTYPE): their bytes as 16-bit units
+        let (_, kv_heads, block_size, k_row) = key_cache.dims4()?;
+        let (_, _, _, v_row) = value_cache.dims4()?;
+        let nvfp4 = |row: usize| inference_vulkan::CacheShape::nvfp4_row(row * 2, head_size);
+        if !nvfp4(k_row) || !nvfp4(v_row) {
+            crate::bail!(
+                "Vulkan's NVFP4 cache rows of {k_row} / {v_row} 16-bit units do not hold head size {head_size}"
+            );
+        }
+        let bits = inference_vulkan::NVFP4_BITS;
+        return Ok(inference_vulkan::CacheShape {
+            kv_heads,
+            head_size,
+            block_size,
+            x: 0,
+            f16: false,
+            quant: Some((bits, bits)),
+        });
+    }
     if key_cache.dtype() == DType::U8 && value_cache.dtype() == DType::U8 {
         let (_, kv_heads, block_size, k_row) = key_cache.dims4()?;
         let (_, _, _, v_row) = value_cache.dims4()?;
@@ -2078,7 +2100,7 @@ fn rotated_query(
     q: (Arc<inference_vulkan::Buffer>, usize),
     count: usize,
 ) -> Result<(Arc<inference_vulkan::Buffer>, usize)> {
-    if shape.quant.is_none() {
+    if !shape.rotated() {
         return Ok(q);
     }
     let rotated = Arc::new(device.buffer(count * 4)?);
@@ -2097,7 +2119,7 @@ pub(crate) fn paged_cache_write(
     slot_mapping: &Tensor,
 ) -> Result<()> {
     // a float cache of head-major rows (QSA's indexer layers) rather than vLLM's layout
-    if key_cache.rank() == 4 && key_cache.dtype() != DType::U8 {
+    if key_cache.rank() == 4 && !matches!(key_cache.dtype(), DType::U8 | DType::I16) {
         for (rows, cache) in [(key, key_cache), (value, value_cache)] {
             paged_rows_write(rows, cache, slot_mapping)?;
         }
@@ -2352,7 +2374,7 @@ fn unrotate(
     out: &Arc<inference_vulkan::Buffer>,
     count: usize,
 ) -> std::result::Result<(), inference_vulkan::Error> {
-    if shape.quant.is_some() {
+    if shape.rotated() {
         r.hadamard_32((out, 0), (out, 0), count)?;
     }
     Ok(())
