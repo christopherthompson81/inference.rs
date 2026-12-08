@@ -2340,6 +2340,59 @@ mod tests {
         Ok(())
     }
 
+    // a Qwen3.6-shaped 4,096-token prompt through the Vulkan recurrence (INFERENCE_VULKAN_PROFILE splits the kernels)
+    #[test]
+    #[ignore = "benchmark"]
+    fn vulkan_gdn_prompt_speed() -> CandleResult<()> {
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        const SEQ: usize = 4096;
+        // past the profiler's 5 s print interval
+        const BENCH: std::time::Duration = std::time::Duration::from_secs(6);
+        let dims = dims_with_layout(16, 32, 128, 128, GdnVHeadLayout::Tiled);
+        let filled = |n: usize, salt, scale, shape: &[usize]| {
+            Tensor::from_vec(patterned(n, salt, scale, 0.0), shape, &vk)
+        };
+        let n_v = dims.num_v_heads;
+        let mixed = filled(SEQ * dims.conv_dim, 1, 0.5, &[SEQ, dims.conv_dim])?;
+        let b = filled(SEQ * n_v, 2, 2.0, &[1, SEQ, n_v])?;
+        let a = filled(SEQ * n_v, 3, 2.0, &[1, SEQ, n_v])?;
+        let a_log = filled(n_v, 4, 1.0, &[n_v])?;
+        let dt_bias = filled(n_v, 5, 0.5, &[n_v])?;
+        let state_len = n_v * dims.head_k_dim * dims.head_v_dim;
+        let state = filled(
+            state_len,
+            6,
+            0.02,
+            &[1, n_v, dims.head_k_dim, dims.head_v_dim],
+        )?;
+        let conv = Tensor::zeros((1, dims.conv_dim, dims.conv_kernel_size), DType::F32, &vk)?;
+        let mut cache = GdnLayerCache::gathered(conv, state, RecurrentStateLayout::GdnKeyMajor);
+        let mut best = f64::MAX;
+        let bench = std::time::Instant::now();
+        while bench.elapsed() < BENCH {
+            vk.synchronize()?;
+            let start = std::time::Instant::now();
+            apply_recurrence_from_convolved(
+                &mixed,
+                &b,
+                &a,
+                &a_log,
+                &dt_bias,
+                &dims,
+                1,
+                SEQ,
+                &mut cache,
+                DType::F32,
+            )?;
+            vk.synchronize()?;
+            best = best.min(start.elapsed().as_secs_f64());
+        }
+        println!("gdn prompt {SEQ} tokens: best {:.3} ms", best * 1e3);
+        Ok(())
+    }
+
     // the Vulkan conv (Mamba's conv step over the checked-out rows) against the CPU's: a decode step and a prompt over
     // two sequences, output and conv state
     #[test]
@@ -2353,6 +2406,8 @@ mod tests {
         for (batch, seq, kind) in [
             (2usize, 1usize, RecurrentBatchKind::Decode),
             (2, 13, RecurrentBatchKind::Prefill),
+            // shorter than the kernel: the new window keeps old pool entries
+            (2, 2, RecurrentBatchKind::Prefill),
         ] {
             let x = Tensor::from_vec(
                 patterned(batch * seq * dims.conv_dim, 1, 0.5, 0.0),

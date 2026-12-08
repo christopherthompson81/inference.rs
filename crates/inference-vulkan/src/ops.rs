@@ -1303,6 +1303,10 @@ pub type At<'a> = (&'a Arc<Buffer>, usize);
 
 pub(crate) const CONV_STEP_BINDINGS: usize = 6;
 pub(crate) const CONV_STEP_PUSH_BYTES: u32 = 10 * 4;
+// ssm_conv_prompt.comp: prompts of this many tokens or more, kernels this wide or narrower, CH channels a workgroup
+const CONV_PROMPT_MIN_SEQ: usize = 2;
+const CONV_PROMPT_MAX_KERNEL: usize = 8;
+const CONV_PROMPT_CHANNELS: usize = 64;
 pub(crate) const SHORT_CONV_STEP_PUSH_BYTES: u32 = 12 * 4;
 pub(crate) const ROW_NORM_BINDINGS: usize = 3;
 pub(crate) const ROW_NORM_PUSH_BYTES: u32 = 8 * 4;
@@ -1592,15 +1596,27 @@ impl Recorder<'_> {
             op.seq,
         ])?;
         let buffers = [op.x.0, op.weight.0, bias, op.pool.0, op.slots.0, op.out];
-        let groups = (op.batch * op.channels)
-            .div_ceil(INDEX_THREADS)
-            .min(MAX_GROUPS) as u32;
-        self.context.kernels.ssm_conv_step.dispatch(
-            self,
-            &buffers.map(|b| b.buffer),
-            &bytes,
-            [groups.max(1), 1, 1],
-        );
+        if op.seq >= CONV_PROMPT_MIN_SEQ && op.kernel <= CONV_PROMPT_MAX_KERNEL {
+            let groups = [
+                op.channels.div_ceil(CONV_PROMPT_CHANNELS) as u32,
+                op.batch as u32,
+                1,
+            ];
+            let kernels = &self.context.kernels;
+            kernels
+                .ssm_conv_prompt
+                .dispatch(self, &buffers.map(|b| b.buffer), &bytes, groups);
+        } else {
+            let groups = (op.batch * op.channels)
+                .div_ceil(INDEX_THREADS)
+                .min(MAX_GROUPS) as u32;
+            self.context.kernels.ssm_conv_step.dispatch(
+                self,
+                &buffers.map(|b| b.buffer),
+                &bytes,
+                [groups.max(1), 1, 1],
+            );
+        }
         for buffer in buffers {
             self.retain(buffer.clone());
         }
