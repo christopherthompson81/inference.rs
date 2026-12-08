@@ -420,3 +420,29 @@ round 3 #1155: 86.5 94.8   expert 64x8: 95.8 100.3   + dense 64: 101.9  99.9
 ```
 92.6 -> 98.8 tok/s (+6.7%) for the expert change; the dense one adds ~1% (noise) and changes the text, not kept. The
 end-to-end gain is larger than the kernel's own (~0.2 ms a token): more resident warps let it overlap its neighbours.
+
+## Run 20 - 2026-12-07 22:10
+
+The bench (Run 19) with the smaller decode kernels added, on master (#1156), and a 4-value `hyper` op as the floor:
+```
+exact q8_0 256+4 x 8192 (pair)          7.6 us   ~300 GB/s
+glu q8_0 2 x 512x2048 (shared expert)  10.2 us   ~220 GB/s
+router 256 top 8                        9.9 us
+hyper 4 values (floor)                  2.5 us
+```
+Change: the generic matvecs (dense, GLU; not the short-row or expert kernels) take 2 rows a workgroup, not 4: twice the
+workgroups for the small matrices. Alternated in the bench (rows 2 / 4 / 1 / 2 / 4):
+```
+q5_k 8192x2048        21.5 / 23.1 / 23.8 / 22.9 / 22.9 us
+q5_k 4096x2048        10.8 / 12.5 / 12.3 / 11.8 / 12.5
+q8_0 2048x4096 long   12.4 / 13.8 / 14.6 / 12.8 / 13.9
+q8_0 2048x512          3.8 /  4.5 /  4.5 /  3.9 /  4.5
+glu q8_0 2 x 512x2048  8.0 / 10.3 /  7.8 /  8.6 / 10.1
+```
+A row's lanes take its blocks in the same order whatever the rows a workgroup, so greedy 600 tokens are identical.
+`ab.sh 3` against #1156: 99.5 -> 101.3 tok/s (+1.8%; ahead in 5 of 6).
+
+Router (not changed): its experts in registers rather than shared memory measured the same (10.2-10.4 us). With one
+pick instead of 8 it takes 5.2 us, so a pick costs ~0.7 us: the latency of its two dependent subgroup reductions (max,
+then min of the tied indices) behind the last pick. Shortening that needs another selection (one 64-bit (value, index)
+reduction a pick, or a threshold select); at most ~0.2 ms a token.
