@@ -914,15 +914,22 @@ fn vulkan_nvfp4_cache_rows_match_the_reference() -> Result<()> {
     Ok(())
 }
 
+// 128-wide heads take the KHR matrix-core prompt kernel, 256-wide ones the cm2 one where the device has it
 #[test]
 fn vulkan_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
     };
+    for head in [128, 256] {
+        quantized_cache_case(&vk, head)?;
+    }
+    Ok(())
+}
+
+fn quantized_cache_case(vk: &Device, head: usize) -> Result<()> {
     const BLOCK: usize = 16;
     const KV_HEADS: usize = 2;
     const HEADS: usize = 16;
-    const HEAD: usize = 128;
     const CONTEXT: usize = 1500;
     const ROWS: usize = 40;
     let max_blocks = CONTEXT.div_ceil(BLOCK);
@@ -933,10 +940,10 @@ fn vulkan_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
     let slots: Vec<i64> = (0..CONTEXT)
         .map(|t| (table[t / BLOCK] as usize * BLOCK + t % BLOCK) as i64)
         .collect();
-    let k = Tensor::randn(0f32, 1., (CONTEXT, KV_HEADS, HEAD), &Device::Cpu)?;
-    let v = Tensor::randn(0f32, 1., (CONTEXT, KV_HEADS, HEAD), &Device::Cpu)?;
-    let q = Tensor::randn(0f32, 1., (ROWS, HEADS, HEAD), &Device::Cpu)?;
-    let scale = 1.0 / (HEAD as f32).sqrt();
+    let k = Tensor::randn(0f32, 1., (CONTEXT, KV_HEADS, head), &Device::Cpu)?;
+    let v = Tensor::randn(0f32, 1., (CONTEXT, KV_HEADS, head), &Device::Cpu)?;
+    let q = Tensor::randn(0f32, 1., (ROWS, HEADS, head), &Device::Cpu)?;
+    let scale = 1.0 / (head as f32).sqrt();
     let tables = Tensor::from_vec(table.repeat(ROWS), (ROWS, max_blocks), &Device::Cpu)?;
     let lens: Vec<u32> = (0..ROWS).map(|r| (CONTEXT - ROWS + r + 1) as u32).collect();
     let lens = Tensor::new(lens.as_slice(), &Device::Cpu)?;
@@ -947,11 +954,11 @@ fn vulkan_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
             let values = t.flatten_all()?.to_vec1::<f32>()?;
             let faked = if bits == nvfp4 {
                 values
-                    .chunks(HEAD)
+                    .chunks(head)
                     .flat_map(|row| {
                         crate::kv_quant::nvfp4_dequantize(
                             &crate::kv_quant::nvfp4_quantize(row),
-                            HEAD,
+                            head,
                         )
                     })
                     .collect()
@@ -962,11 +969,11 @@ fn vulkan_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
         };
         let (kc, vc) = (
             Tensor::zeros(
-                (blocks, KV_HEADS, HEAD / 4, BLOCK, 4),
+                (blocks, KV_HEADS, head / 4, BLOCK, 4),
                 DType::F32,
                 &Device::Cpu,
             )?,
-            Tensor::zeros((blocks, KV_HEADS, HEAD, BLOCK), DType::F32, &Device::Cpu)?,
+            Tensor::zeros((blocks, KV_HEADS, head, BLOCK), DType::F32, &Device::Cpu)?,
         );
         let cpu_slots = Tensor::new(slots.as_slice(), &Device::Cpu)?;
         reshape_and_cache(
@@ -984,23 +991,23 @@ fn vulkan_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
 
         let rows = |bits| {
             if bits == nvfp4 {
-                let units = crate::kv_quant::nvfp4_row_bytes(HEAD) / 2;
+                let units = crate::kv_quant::nvfp4_row_bytes(head) / 2;
                 let dtype = crate::kv_quant::NVFP4_CACHE_DTYPE;
-                return Tensor::zeros((blocks, KV_HEADS, BLOCK, units), dtype, &vk);
+                return Tensor::zeros((blocks, KV_HEADS, BLOCK, units), dtype, vk);
             }
             Tensor::zeros(
                 (
                     blocks,
                     KV_HEADS,
                     BLOCK,
-                    crate::kv_quant::row_bytes(HEAD, bits),
+                    crate::kv_quant::row_bytes(head, bits),
                 ),
                 DType::U8,
-                &vk,
+                vk,
             )
         };
         let (qk, qv) = (rows(k_bits)?, rows(v_bits)?);
-        let on = |t: &Tensor| t.to_device(&vk);
+        let on = |t: &Tensor| t.to_device(vk);
         reshape_and_cache(&on(&k)?, &on(&v)?, None, None, &qk, &qv, &on(&cpu_slots)?)?;
         let prefill =
             inference_tensor::vulkan::paged_prefill(&inference_tensor::vulkan::PagedPrefill {
@@ -1008,7 +1015,7 @@ fn vulkan_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
                 q: &on(&q)?,
                 key_cache: &qk,
                 value_cache: &qv,
-                block_table: &Tensor::new(table.as_slice(), &vk)?,
+                block_table: &Tensor::new(table.as_slice(), vk)?,
                 context: CONTEXT,
                 scale,
                 keep: None,

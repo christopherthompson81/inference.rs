@@ -893,3 +893,25 @@ master:          2969 2836 (2329, the old conv's slow length)   earlier F16 roun
 fused, both:     3060 2941 2866 | 3098 2994 2925
 ```
 ~+2% (as both halves predicted). In the q3 rounds the fused build was ahead too (2083/2049 vs 1939-1967/1932-2180).
+
+## Run 37 - 2026-12-08 22:00
+
+Prompt attention over quantized caches (q2-q8, NVFP4) took the KHR kernel (`paged_prefill_cm_wide_quant`): ~1.8 s of
+a 12K prefill against cm2's ~0.8 (Run 35's q3 profile), and the loader's `auto` cache picks q3 whenever VRAM is tight.
+`paged_prefill_cm2.comp` is now `paged_prefill_cm2_main.glsl` with an f16 build and a quantized one
+(`paged_prefill_cm2_quant.comp`, CACHE_QUANT): a thread decodes one 32-value group of a cached HND row (`bits` wide
+against its f16 scale, or NVFP4) into the same shared-memory tiles, K as (position, dims), V as (dims, position); the
+query is rotated and the output rotated back by the backend as for the other quantized kernels. `CoopKernels`
+takes it for any quantized cache at head 256, and now destroys both cm2 prefill pipelines (the one before was never
+destroyed). `vulkan_quantized_cache_scores_as_its_dequantized_rows` runs at heads 128 and 256 (zeroing the decoded V
+fails it).
+
+~8K prefill against master, two alternated rounds each (tok/s):
+```
+             master                     cm2 quantized
+NVFP4   2567 2528 2531 | 2597 2499 2501   3325 3172 3129 | 3203 3111 3120   (+25%; F16's 3165-3181)
+q4      2489 2474 2444 | 2521 2462 2478   3204 3058 2981 | 3182 3037 2975   (+24%)
+```
+PPL (12,288 window): NVFP4 7.3515 -> 7.3551, q4 7.3369 -> 7.3789; on the new kernel q8 7.3321, q3 7.3459 (F16 7.3519).
+Not ordered by bits: one window's noise is ~+-0.4% here; correctness rests on the dequantized-reference test above.
+Greedy continuations differ from master's after a few words, both fluent.
