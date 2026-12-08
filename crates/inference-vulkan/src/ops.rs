@@ -1920,7 +1920,7 @@ const MAX_SORT_EXPERTS: usize = 1024;
 pub(crate) const ROUTER_BINDINGS: usize = 4;
 pub(crate) const ROUTER_PUSH_BYTES: u32 = 13 * 4;
 // the expert matvec's rows a workgroup, and the router shader's limits
-const MATVEC_ROWS: usize = 4;
+const MATVEC_ROWS: usize = 8;
 const MAX_ROUTER_EXPERTS: usize = 1024;
 const MAX_ROUTER_TOP_K: usize = 32;
 

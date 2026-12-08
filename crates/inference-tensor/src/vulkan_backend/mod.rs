@@ -3997,6 +3997,109 @@ mod tests {
         Ok(())
     }
 
+    // Decode matvec throughput at Qwen4-35B-A3B's shapes, alone: GB/s of weight bytes a call reads (the expert stacks
+    // random block bytes, 8 distinct experts a call, rotated so L2 does not hold them). Run by hand:
+    // `cargo nextest run -p inference-tensor --features vulkan --run-ignored only vulkan_decode_matvec_bandwidth`
+    #[test]
+    #[ignore]
+    fn vulkan_decode_matvec_bandwidth() -> Result<()> {
+        use crate::Module;
+        use crate::quantized::{GgmlDType, QMatMul, QTensor};
+        use crate::vulkan::{BlockKind, BlockWeight};
+        const CALLS: usize = 400;
+        const TRIALS: usize = 5;
+        const EXPERTS: usize = 128;
+        const ROUTED: usize = 8;
+        let Some(vk) = device() else { return Ok(()) };
+        let time = |label: &str,
+                    bytes: usize,
+                    mut call: Box<dyn FnMut(usize) -> Result<Tensor> + '_>|
+         -> Result<()> {
+            for i in 0..CALLS / 10 {
+                call(i)?;
+            }
+            vk.synchronize()?;
+            // the best of a few trials: the card's clocks drift between them
+            let mut each = f64::MAX;
+            for _ in 0..TRIALS {
+                let start = std::time::Instant::now();
+                for i in 0..CALLS {
+                    call(i)?;
+                }
+                vk.synchronize()?;
+                each = each.min(start.elapsed().as_secs_f64() / CALLS as f64);
+            }
+            println!(
+                "{label:40} {:7.1} us  {:6.0} GB/s",
+                each * 1e6,
+                bytes as f64 / each / 1e9
+            );
+            Ok(())
+        };
+        let x = |cols: usize, rows: usize| {
+            Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?.to_device(&vk)
+        };
+        for (label, kind, block_bytes, rows, cols) in [
+            (
+                "moe iq4_xs 1024x2048 (gate+up)",
+                BlockKind::Iq4Xs,
+                136usize,
+                1024usize,
+                2048usize,
+            ),
+            ("moe q4_k 2048x512 (down)", BlockKind::Q4K, 144, 2048, 512),
+        ] {
+            let per_expert = rows * cols / 256 * block_bytes;
+            let mut seed = 0x9e37_79b9_u32;
+            let bytes: Vec<u8> = (0..EXPERTS * per_expert)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    // keep f16 scales finite: no all-ones exponent
+                    (seed & 0x3f) as u8
+                })
+                .collect();
+            let weight = BlockWeight::new(&vk, kind, (EXPERTS, rows, cols), &bytes)?;
+            let xs = x(cols, 1)?;
+            let ids: Vec<Tensor> = (0..16)
+                .map(|r| {
+                    let ids: Vec<u32> = (0..ROUTED)
+                        .map(|e| ((r * ROUTED + e) * 37 % EXPERTS) as u32)
+                        .collect();
+                    Tensor::new(ids.as_slice(), &vk)?.reshape((1, ROUTED))
+                })
+                .collect::<Result<_>>()?;
+            time(
+                label,
+                ROUTED * per_expert,
+                Box::new(|i| weight.expert_mat_vec(&xs, &ids[i % ids.len()], ROUTED)),
+            )?;
+        }
+        for (label, dtype, block_bytes, rows, cols) in [
+            (
+                "q5_k 8192x2048",
+                GgmlDType::Q5K,
+                176usize,
+                8192usize,
+                2048usize,
+            ),
+            ("q5_k 4096x2048", GgmlDType::Q5K, 176, 4096, 2048),
+            ("q8_0 2048x4096 (long)", GgmlDType::Q8_0, 34 * 8, 2048, 4096),
+            ("q8_0 2048x512", GgmlDType::Q8_0, 34 * 8, 2048, 512),
+        ] {
+            let w = Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?;
+            let matmul = QMatMul::from_qtensor(QTensor::quantize(&w.to_device(&vk)?, dtype)?)?;
+            let xs = x(cols, 1)?;
+            time(
+                label,
+                rows * cols / 256 * block_bytes,
+                Box::new(|_| matmul.forward(&xs)),
+            )?;
+        }
+        Ok(())
+    }
+
     // routes of SKIP_ROUTE among an expert stack's, on the matvec (a decode's few) and the tiled kernels (a prompt's,
     // and past what sends a prompt to the matrix cores): zeros there, the rest as the stack gives them unskipped
     #[test]
