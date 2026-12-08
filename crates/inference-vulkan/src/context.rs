@@ -1548,29 +1548,65 @@ mod pipeline_statistics {
     use super::*;
 
     const SHADER_ENV: &str = "INFERENCE_VULKAN_STATS_SHADER";
+    // every embedded shader at once, reporting those past the device's shared memory or failing to build
+    const ALL_SHADERS: &str = "all";
     // a layout wider than any shader's: unused bindings and push bytes are allowed
     const BINDINGS: u32 = 16;
     const PUSH_BYTES: u32 = 128;
+    const SHARED_STAT: &str = "Shared Memory Size";
+
+    // a statistic's value as text, and as a number where it is one
+    fn stat_value(stat: &vk::PipelineExecutableStatisticKHR<'_>) -> (String, Option<u64>) {
+        // SAFETY: the format names the union's member
+        unsafe {
+            match stat.format {
+                vk::PipelineExecutableStatisticFormatKHR::BOOL32 => {
+                    (stat.value.b32.to_string(), None)
+                }
+                vk::PipelineExecutableStatisticFormatKHR::INT64 => (
+                    stat.value.i64.to_string(),
+                    u64::try_from(stat.value.i64).ok(),
+                ),
+                vk::PipelineExecutableStatisticFormatKHR::UINT64 => {
+                    (stat.value.u64.to_string(), Some(stat.value.u64))
+                }
+                _ => (stat.value.f64.to_string(), None),
+            }
+        }
+    }
 
     // the driver's statistics for one embedded shader (its file stem in INFERENCE_VULKAN_STATS_SHADER): registers,
-    // spills, shared memory and the like, as VK_KHR_pipeline_executable_properties reports them
+    // spills, shared memory and the like, as VK_KHR_pipeline_executable_properties reports them; or, for "all", every
+    // shader whose shared memory passes the device's limit or that fails to build
     #[test]
     #[ignore = "diagnostic"]
     fn print_pipeline_statistics() -> Result<()> {
         let Some(shader) = std::env::var_os(SHADER_ENV) else {
             return Ok(());
         };
-        let path = std::path::Path::new(env!("OUT_DIR"))
-            .join(shader)
-            .with_extension("spv");
-        let spirv =
-            std::fs::read(&path).map_err(|err| Error::Invalid(format!("{path:?}: {err}")))?;
-        let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv))
-            .map_err(|err| Error::Invalid(err.to_string()))?;
+        let out_dir = std::path::Path::new(env!("OUT_DIR"));
+        let all = shader == ALL_SHADERS;
+        let paths: Vec<_> = if all {
+            let mut paths: Vec<_> = std::fs::read_dir(out_dir)
+                .map_err(|err| Error::Invalid(err.to_string()))?
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.extension().is_some_and(|ext| ext == "spv"))
+                .collect();
+            paths.sort();
+            paths
+        } else {
+            vec![out_dir.join(shader).with_extension("spv")]
+        };
         let (_entry, instance) = open_instance(false)?;
         let Some(eligible) = eligible(&instance)?.into_iter().next() else {
             return Ok(());
         };
+        // SAFETY: `physical` came from this instance
+        let limit = u64::from(
+            unsafe { instance.get_physical_device_properties(eligible.physical) }
+                .limits
+                .max_compute_shared_memory_size,
+        );
         let priorities = [1.0];
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(eligible.family)
@@ -1620,16 +1656,22 @@ mod pipeline_statistics {
                     .push_constant_ranges(&push),
                 None,
             )?;
-            let module = device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
-            let pipeline = device
-                .create_compute_pipelines(
+            for path in &paths {
+                let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                let Ok(spirv) = std::fs::read(path) else {
+                    println!("{name}: unreadable");
+                    continue;
+                };
+                let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv))
+                    .map_err(|err| Error::Invalid(err.to_string()))?;
+                let module = device.create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(&code),
+                    None,
+                )?;
+                let created = device.create_compute_pipelines(
                     vk::PipelineCache::null(),
                     &[vk::ComputePipelineCreateInfo::default()
-                        .flags(
-                            vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
-                                | vk::PipelineCreateFlags::CAPTURE_INTERNAL_REPRESENTATIONS_KHR,
-                        )
+                        .flags(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR)
                         .stage(
                             vk::PipelineShaderStageCreateInfo::default()
                                 .stage(vk::ShaderStageFlags::COMPUTE)
@@ -1638,45 +1680,56 @@ mod pipeline_statistics {
                         )
                         .layout(layout)],
                     None,
-                )
-                .map_err(|(_, err)| err)?[0];
-            let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
-            let executables = props.get_pipeline_executable_properties(&info)?;
-            for (index, executable) in executables.iter().enumerate() {
-                println!(
-                    "{:?} (subgroup {})",
-                    executable.name_as_c_str().unwrap_or_default(),
-                    executable.subgroup_size
                 );
-                let which = vk::PipelineExecutableInfoKHR::default()
-                    .pipeline(pipeline)
-                    .executable_index(index as u32);
-                let stats = props.get_pipeline_executable_statistics(&which)?;
-                for repr in props.get_pipeline_executable_internal_representations(&which)? {
+                device.destroy_shader_module(module, None);
+                let pipeline = match created {
+                    Ok(pipelines) => pipelines[0],
+                    Err((_, err)) => {
+                        println!("{name}: not built here ({err:?})");
+                        continue;
+                    }
+                };
+                let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
+                for (index, executable) in props
+                    .get_pipeline_executable_properties(&info)?
+                    .iter()
+                    .enumerate()
+                {
+                    let which = vk::PipelineExecutableInfoKHR::default()
+                        .pipeline(pipeline)
+                        .executable_index(index as u32);
+                    let stats = props.get_pipeline_executable_statistics(&which)?;
+                    if all {
+                        let shared = stats
+                            .iter()
+                            .find(|stat| {
+                                stat.name_as_c_str()
+                                    .is_ok_and(|n| n.to_bytes() == SHARED_STAT.as_bytes())
+                            })
+                            .and_then(|stat| stat_value(stat).1);
+                        if shared.is_some_and(|bytes| bytes > limit) {
+                            println!(
+                                "{name}: {} bytes of shared memory (limit {limit})",
+                                shared.unwrap_or(0)
+                            );
+                        }
+                        continue;
+                    }
                     println!(
-                        "  representation {:?}: {} bytes",
-                        repr.name_as_c_str().unwrap_or_default(),
-                        repr.data_size
+                        "{:?} (subgroup {})",
+                        executable.name_as_c_str().unwrap_or_default(),
+                        executable.subgroup_size
                     );
+                    for stat in &stats {
+                        println!(
+                            "  {:?}: {}",
+                            stat.name_as_c_str().unwrap_or_default(),
+                            stat_value(stat).0
+                        );
+                    }
                 }
-                for stat in &stats {
-                    let value = match stat.format {
-                        vk::PipelineExecutableStatisticFormatKHR::BOOL32 => {
-                            stat.value.b32.to_string()
-                        }
-                        vk::PipelineExecutableStatisticFormatKHR::INT64 => {
-                            stat.value.i64.to_string()
-                        }
-                        vk::PipelineExecutableStatisticFormatKHR::UINT64 => {
-                            stat.value.u64.to_string()
-                        }
-                        _ => stat.value.f64.to_string(),
-                    };
-                    println!("  {:?}: {value}", stat.name_as_c_str().unwrap_or_default());
-                }
+                device.destroy_pipeline(pipeline, None);
             }
-            device.destroy_pipeline(pipeline, None);
-            device.destroy_shader_module(module, None);
             device.destroy_pipeline_layout(layout, None);
             device.destroy_descriptor_set_layout(set_layout, None);
             device.destroy_device(None);

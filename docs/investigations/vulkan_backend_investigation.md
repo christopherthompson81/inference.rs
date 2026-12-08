@@ -1795,3 +1795,35 @@ unified pool (a release that keeps the buffers fails it).
 The transcript and every word's speaker match the CPU's f32 run. Lightning recipe A at 4096 tokens: prefill
 442-455 tok/s and decode 24.7-25.7 with the changes on or off (the spread of one setting across runs), its peak GTT
 31.7 -> 28.6 GB.
+
+### Run 69 - 2026-12-08 (desktop: RTX 3090)
+
+**Question:** what the Khronos validation layer (1.4.313, GPU-assisted validation) finds in a Qwen4-35B-A3B prompt run
+with a q4 cache (chasing #1172's heap corruption at exit).
+
+**Runs:** the perplexity example with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+VK_KHRONOS_VALIDATION_GPUAV_ENABLE=true` (`VALIDATE_CORE=false` for speed), `INFERENCE_VULKAN_LABELS=1` for the
+dispatch's debug region, and shaders built with debug info (`GLSLC` pointed at a `glslc -g` wrapper) for the source
+line.
+
+**Findings:**
+- Three pipelines declared more shared memory than the device allows: `paged_prefill_cm_h512` and its f16 and quantized
+  builds, 57,856 bytes against the 3090's 49,152 (NVIDIA built them anyway). Fixed: the head-512 builds
+  (`WIDE_ALIAS_KV`) stage V into K's memory once the scores are taken (41,216 bytes), one more barrier a tile.
+  `print_pipeline_statistics` with `INFERENCE_VULKAN_STATS_SHADER=all` now lists every shader past the limit (none
+  left) or failing to build.
+- "Out of bounds" write in `hyper` (`hyper_main.glsl:121`, `o[i] = elem(i)`): a false report. Logging every hyper
+  dispatch's output against the flagged VkBuffer: allocations of 32,768 bytes, writes of at most 8,192 floats; the
+  layer's "8,192 bytes bound" is the size in floats (it resolves our `WHOLE_SIZE` push descriptors in elements).
+- "Out of bounds" 2-byte reads by buffer device address in `cm2_q6_k.glsl:20` (`bl.block.d`): also not a real overrun.
+  The Q6_K weights (8,192 rows of one 210-byte block) end exactly at their buffer, every tile's rows inside it, and the
+  flagged thread's tile is mid-matrix; the buffers carry no device-address usage, so the layer cannot place the
+  addresses NVIDIA's cm2 tensor loads compute (the first cm2 dispatch is the one reported, the duplicate limit hiding
+  the rest).
+- `vkDestroyDevice` with buffers alive: by design (`Context::shut_down` at exit, buffers leak when they drop after).
+
+#1172 itself: the heap corruption shows only with a q4 cache (about 1 run in 3; 0 in 11 F16 runs) in the perplexity
+example (glibc's allocator; the CLI uses mimalloc), at exit, in a driver compiler thread's malloc. That thread works
+through every perplexity run (perf: ~16 s of CPU in libnvidia-gpucomp over a 30 s run) though the example creates its
+278 pipelines at startup and none after, and a server never does (idle or serving). Delaying `shut_down` 5 s at exit
+made it crash during the delay (the heap was already corrupt). glibc's debug allocator (MALLOC_CHECK_=3) hid it.

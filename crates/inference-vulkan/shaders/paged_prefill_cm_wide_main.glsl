@@ -87,7 +87,12 @@ bool kept(uint row, uint p) {
 const float RESCALE = 8.0;
 
 shared float16_t keys[BC * KV_STRIDE];
+#ifdef WIDE_ALIAS_KV
+// V stages into K's memory once the scores are taken: a head-512 tile of both passes NVIDIA's 48 KB
+#define vals keys
+#else
 shared float16_t vals[BC * KV_STRIDE];
+#endif
 // each subgroup's half of its rows' 16 x BC scores, then its scratch for rescaling and writing out an accumulator
 shared float scores[SUBGROUPS * M * S_STRIDE];
 shared float16_t probs[BR * P_STRIDE];
@@ -171,6 +176,19 @@ vec4 value4(uint pos, uint kvh, uint d) {
 
 #endif
 
+#ifndef CACHE_QUANT
+// the tile's values as (position, dims) rows into `vals`; past `end` zeros
+#define STAGE_VALUES                                                                                                 \
+    for (uint i = t; i < (BC / 4) * hs; i += THREADS) {                                                              \
+        uint d = i / (BC / 4);                                                                                       \
+        uint p = (i % (BC / 4)) * 4;                                                                                 \
+        vec4 v = p0 + p < end ? value4(p0 + p, kvh, d) : vec4(0.0);                                                  \
+        [[unroll]] for (uint c = 0; c < 4; c++) {                                                                    \
+            vals[(p + c) * KV_STRIDE + d] = float16_t(p0 + p + c < end ? v[c] : 0.0);                                \
+        }                                                                                                            \
+    }
+#endif
+
 void main() {
     uint split = gl_WorkGroupID.x;
     uint kvh = gl_WorkGroupID.y;
@@ -247,7 +265,9 @@ void main() {
         // so a stale NaN there cannot reach P V
 #ifdef CACHE_QUANT
         key_tile(p0, end, kvh, pc.k_bits);
+#ifndef WIDE_ALIAS_KV
         value_tile(p0, end, kvh, pc.v_bits);
+#endif
 #else
         for (uint i = t; i < BC * hs4; i += THREADS) {
             uint p = i / hs4;
@@ -259,14 +279,9 @@ void main() {
             keys[at + 2] = float16_t(v.z);
             keys[at + 3] = float16_t(v.w);
         }
-        for (uint i = t; i < (BC / 4) * hs; i += THREADS) {
-            uint d = i / (BC / 4);
-            uint p = (i % (BC / 4)) * 4;
-            vec4 v = p0 + p < end ? value4(p0 + p, kvh, d) : vec4(0.0);
-            [[unroll]] for (uint c = 0; c < 4; c++) {
-                vals[(p + c) * KV_STRIDE + d] = float16_t(p0 + p + c < end ? v[c] : 0.0);
-            }
-        }
+#ifndef WIDE_ALIAS_KV
+        STAGE_VALUES
+#endif
 #endif
         barrier();
 
@@ -285,6 +300,14 @@ void main() {
             coopMatStore(s, scores, (sg * M) * S_STRIDE + c * M, S_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
         }
         barrier();
+#ifdef WIDE_ALIAS_KV
+        // K is read: V takes its memory, visible to P V after the softmax's barrier
+#ifdef CACHE_QUANT
+        value_tile(p0, end, kvh, pc.v_bits);
+#else
+        STAGE_VALUES
+#endif
+#endif
 
         // the parts' sums: the team's subgroups take the same softmax, the first writing P
         uint limit = min(len, end);
