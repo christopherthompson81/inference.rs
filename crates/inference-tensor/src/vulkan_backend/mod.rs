@@ -3690,6 +3690,8 @@ mod tests {
             GgmlDType::Q4_0,
             GgmlDType::Q4_1,
             GgmlDType::Q5_1,
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
             GgmlDType::Q6K,
         ] {
             let weight = QTensor::quantize(&w.to_device(&vk)?, dtype)?;
