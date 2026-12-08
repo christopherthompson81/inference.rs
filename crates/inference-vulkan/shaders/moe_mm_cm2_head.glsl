@@ -44,3 +44,9 @@ const uint QK = 256;
 #else
 const uint QK = 32;
 #endif
+
+uint first;
+uint tokens;
+// the tile's first row, and where its matrix starts in `w`
+uint n0;
+uint w_at;

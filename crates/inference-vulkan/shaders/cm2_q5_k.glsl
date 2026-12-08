@@ -14,27 +14,12 @@ layout(buffer_reference, std430, buffer_reference_align = 2) buffer DecodeW {
     BlockW block;
 };
 
-uint byte_at(const in DecodeW bl, uint i) {
-    return (uint(bl.block.scales[i >> 1]) >> (8 * (i & 1))) & 0xFF;
-}
-
-vec2 scale_min(const in DecodeW bl, uint is) {
-    uint sc, m;
-    if (is < 4) {
-        sc = byte_at(bl, is) & 63;
-        m = byte_at(bl, is + 4) & 63;
-    } else {
-        uint hi = byte_at(bl, is + 4);
-        sc = (hi & 0xF) | ((byte_at(bl, is - 4) >> 6) << 4);
-        m = (hi >> 4) | ((byte_at(bl, is) >> 6) << 4);
-    }
-    return vec2(float(bl.block.d) * float(sc), float(bl.block.dmin) * float(m));
-}
+#include "cm2_k4_scales.glsl"
 
 float16_t decode_w(const in DecodeW bl, const in uint block_coords[2], const in uint coord_in_block[2]) {
     uint idx = coord_in_block[1];
     uint is = idx >> 5;
-    vec2 sm = scale_min(bl, is);
+    vec2 sm = scale_min_at(block_coords, is);
     uint byte = 32 * (idx >> 6) + (idx & 31);
     uint q = (uint(bl.block.qs[byte >> 1]) >> (8 * (byte & 1) + ((idx & 32) >> 3))) & 0xF;
     uint l = idx & 31;
@@ -46,7 +31,7 @@ float16_t decode_w(const in DecodeW bl, const in uint block_coords[2], const in 
 f16vec4 decode_w_v(const in DecodeW bl, const in uint block_coords[2], const in uint coord_in_block[2]) {
     uint idx = coord_in_block[1];
     uint is = idx >> 5;
-    vec2 sm = scale_min(bl, is);
+    vec2 sm = scale_min_at(block_coords, is);
     uint i = (32 * (idx >> 6) + (idx & 31)) >> 1;
     uint q = ((uint(bl.block.qs[i]) | (uint(bl.block.qs[i + 1]) << 16)) >> ((idx & 32) >> 3)) & 0x0F0F0F0Fu;
     uint h = (idx & 31) >> 1;

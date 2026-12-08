@@ -734,3 +734,25 @@ dense Q4_0 8192x2816     52.8          (the legacy decode, for reference)
 The decode is the limit, not the matrix path. The IQ4_NL table as packed constants picked by compares (an indexed
 const array risks local memory) changed nothing measurable. Next lever: llama.cpp's per-tile scale cache in shared
 memory for Q4_K/Q5_K (and IQ4_XS's scales), est. +5% prefill.
+
+## Run 31 - 2026-12-08 09:05
+
+Per-tile scales for the cm2 superblock decoders (llama.cpp's shAscales): `TILE_SCALES_FN` in moe_mm_cm2_main.glsl runs
+as the K loop enters a superblock, between barriers, each of the 128 threads decoding one tile row's scales into shared
+memory; the decode functions read them by `block_coords[0] % BM`. Q4_K/Q5_K (`cm2_k4_scales.glsl`, eight (d sc, dmin m)
+pairs a row) and IQ4_XS (eight d (ls - 32) a row, plus the IQ4_NL table in shared memory, written with the first
+superblock's scales). Kernel benches against Run 30's decoders (int8 TOPS):
+```
+experts IQ4XS 1024x2048   18.3 -> 20.6 (scales) -> 24.1 (shared IQ4_NL table)
+experts Q4K 2048x512      16.8 -> 24.7-25.3
+dense Q5K 8192x2048       39.2 -> 44.7-48.3
+dense Q6K 8192x256        25.0 -> 23.3 with its 16 scales a row cached (k = 256: one superblock, nothing to reuse;
+                          left per-value)
+```
+12K prefill against Run 30's build, two alternated rounds (tok/s):
+```
+kq: 2486 2466 2511 | 2474 2497 2498
+sc: 2749 2790 2787 | 2745 2776 2776
+```
++11%; greedy continuation identical; PPL 7.3681 (unchanged). Vulkan Qwen4 12K prefill now ~2,770 against CUDA's
+~3,710 (75%).
