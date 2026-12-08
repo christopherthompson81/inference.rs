@@ -5,4 +5,5 @@
 #define WIDE_SPLIT 4
 #define WIDE_BC 16
 #define WIDE_SUBGROUPS 16
+#define WIDE_ALIAS_KV
 #include "paged_prefill_cm_wide_main.glsl"
