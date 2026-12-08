@@ -446,3 +446,61 @@ Router (not changed): its experts in registers rather than shared memory measure
 pick instead of 8 it takes 5.2 us, so a pick costs ~0.7 us: the latency of its two dependent subgroup reductions (max,
 then min of the tied indices) behind the last pick. Shortening that needs another selection (one 64-bit (value, index)
 reduction a pick, or a threshold select); at most ~0.2 ms a token.
+
+## Run 21 - 2026-12-07 23:30
+
+Changes tried and dropped, all measured in the decode bench (Run 19) or end to end against #1157:
+- The exact Q8_0 matvec (the hyper reads' pair, ~7.6 us) at other shapes: 4 rows a workgroup sharing their activation
+  reads 12.6 us, 2 rows 9.7; 1 row at 512 / 1,024 / 128 / 64 threads 9.0 / 11.2 / ~10 / 16.1. The shipped 1 row x
+  256 threads is the fastest; its activation reads were cache hits, and fewer workgroups cost more than they saved.
+- The routed experts' weighted sum folded into the gated shared-expert add (`moe_gated_combine.comp`, one thread a
+  value, `MoEExperts::vulkan_routed_parts`): greedy 600 tokens identical, a step 1,501 -> 1,461 dispatches, `ab.sh 3`
+  100.0 -> 100.6 tok/s (noise).
+
+The inferred "a dependent dispatch costs ~2.5 us of idle GPU" stopped predicting results (Runs 15, 17, this one), so
+measured where the time goes instead:
+```
+nsys --trace=vulkan,osrt, 5 s of decode       GPU busy   submits   gaps (median / p90)   decode under the trace
+eager                                         66.3%      55,533    16.3 / 47.4 us        90.5 tok/s
+INFERENCE_VULKAN_REPLAY=1                     84.9%      12,062     4.9 / 81.7 us        95.5 tok/s
+```
+But untraced the order flips (`ab.sh 3`: eager ~102, replay ~97 tok/s): the trace's API interception slows eager
+recording, so its busy fraction understates eager. `nvidia-smi dmon -s u` during an untraced 1,500-token decode:
+```
+eager   103.4 tok/s   SM 90-95% (~94)   memory controller ~42%
+replay   97.5 tok/s   SM 83-89% (~87)   memory controller ~39%
+```
+Finding: eager decode keeps the GPU busy ~94% of the time; what is left is the kernels' efficiency (the memory
+controller ~42% busy while they run), not host recording or the count of dispatches. Removing dispatches pays only
+where it shortens the GPU's own work. Replay still submits ~25 times a step (not one capture), worth a look only if
+the host becomes the bound again (iGPU).
+
+Also seen: `inference-vulkan memory::tests::two_streams_record_at_once` hung once for 12+ minutes inside a full
+`--vulkan` run (killed); alone it passes in 0.4 s three times out of three. A pre-existing intermittent deadlock.
+
+## Run 22 - 2026-12-08 00:30
+
+Question: why do the matvecs read at ~400-500 GB/s? The block decodes read their weights as 16-bit loads
+(`uint16_t w[]`, a 32-bit word as two of them), so a lane's 32 values of IQ4_XS cost 8 loads for 16 bytes of
+nibbles, Q4_K 16 for 32 bytes, Q5_K 32 for 64 (nibbles and fifth bits): load instructions, not bytes, bound them.
+Those bytes sit aligned in their blocks (136-byte IQ4_XS: 8-byte; 144-byte Q4_K and 176-byte Q5_K: 16-byte).
+
+Change: `wide_words.glsl` aliases the weights' binding as 16- and 8-byte words; `words4(at)` reads four words in one
+16-byte load or two 8-byte ones as `at` allows (u16s otherwise, and in the GLU kernels that pick between two
+weights). IQ4_XS takes `words4_8`, always the two 8-byte loads: its sub-blocks alternate in 16-byte alignment
+between neighbouring lanes, and the branch split the warp (17.9 us with `words4` against 16.6 with `words4_8`).
+The bench, master (#1157) -> wide:
+```
+moe iq4_xs 1024x2048 (gate+up)   18.4 -> 16.6-16.8 us   ~485 -> ~535 GB/s
+moe q4_k 2048x512 (down)         12.1 -> 9.9-10.1        ~390 -> ~470
+q5_k 8192x2048                   23.0 -> 19.7-20.1       ~500 -> ~580
+q5_k 4096x2048                   ~11.3 -> 9.6-10.0       ~470 -> ~590
+```
+The same bytes reach the same arithmetic, so greedy 600 tokens are identical. `ab.sh 3` against #1157:
+```
+round 1 master:  95.8 101.5   wide: 103.7 104.0
+round 2 master:  99.2 100.5   wide: 103.2 107.7
+round 3 master: 104.1 103.9   wide: 104.3  99.1
+```
+100.8 -> 103.7 tok/s (+2.9%), the kernels' own ~0.28 ms a token. Q8_0 (34-byte blocks) and Q6_K (210) are not
+4-byte aligned in their blocks and keep the u16 reads.

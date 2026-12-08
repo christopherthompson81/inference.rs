@@ -9,9 +9,11 @@ const uint SUPER_U16 = 68;
 
 #include "iq4_nl_table.glsl"
 
+#include "wide_words.glsl"
+
 vec4 unpack_sub(uint base, uint sub, out uvec4 lo, out uvec4 hi) {
     uint at = base + 4 + 8 * sub;
-    uvec4 q = uvec4(word(at), word(at + 2), word(at + 4), word(at + 6));
+    uvec4 q = words4_8(at);
     for (uint i = 0; i < 4; i++) {
         uint l, h;
         iq4_nl_words(q[i], l, h);

@@ -34,6 +34,7 @@ layout(std430, binding = 4) readonly buffer W2 { uint16_t w2[]; };
 // which weight the type's reads take: set to a constant before each unpack, so it folds once inlined
 uint wsel = 0;
 #define W16(at) (wsel == 0u ? w[at] : w2[at])
+#define W16_SELECT
 #endif
 #ifdef Q8_OUT
 layout(std430, binding = 5) writeonly buffer OQ { uvec4 oq[]; };
