@@ -756,3 +756,25 @@ sc: 2749 2790 2787 | 2745 2776 2776
 ```
 +11%; greedy continuation identical; PPL 7.3681 (unchanged). Vulkan Qwen4 12K prefill now ~2,770 against CUDA's
 ~3,710 (75%).
+
+## Run 32 - 2026-12-08 10:15
+
+The attention gap, per 12K prefill (Run 31's build): Vulkan `paged_prefill_cm2` 960 dispatches x ~890 us = 855 ms;
+CUDA `flash_attn_ext_f16` 740 x 369 us = 273 ms (~12 TFLOP of masked causal work over 10 layers: ~45 TFLOPS CUDA,
+~14.5 Vulkan). The masked QSA path dispatches 128 query rows at a time (QSA_QUERY_SLICE): 32 slices a 4,096-token
+call, each a dispatch of a few dozen workgroups before splits plus a `paged_decode_reduce`.
+
+Vulkan slice of up to 1,024 rows (`QSA_QUERY_SLICE_VULKAN`), bounded so a slice's indexer scores (per head, then
+summed) and kept bits fit 128 MB (`QSA_SLICE_BYTES`; Qwen4's 4 indexer heads over 12K: ~2,000 rows, so 1,024; long
+contexts fall back to 128). 12K prefill, two alternated rounds (tok/s):
+```
+128 rows:  2765 2785 2753 | 2747 2703 2769
+1024:      2909 2910 2903 | 2897 2913 2911     (+5%, greedy continuation identical)
+4096:      2894 2903 2928 | 2897 2910 2923     (vs 1024 in its own pair: +~1%; not worth the memory)
+```
+PPL (12,288 window): 128 7.3681, 1024 7.3519, 4096 7.3680. Not monotonic in the slice: the splits and their summation
+order move a single window's PPL by ~0.2%, so the Vulkan/CUDA PPL gap (~0.7-0.9%) is within reach of that kind of noise.
+
+Wider key tiles, dropped: BC 64 with K and V staged one after the other in the same shared memory (both at once pass
+48 KB), the tile's end masked (spans are whole 32-position tiles): attention bench (256 x 12,288, h256) 2.96 -> 3.49 ms
+(17.2 -> 14.6 TFLOPS).
