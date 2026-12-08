@@ -385,3 +385,38 @@ round 2 #1154: 85.0 90.7   moe: 90.6  95.6
 round 3 #1154: 87.7 90.4   moe: 88.3  95.6
 ```
 88.2 -> 94.5 tok/s (+7%), ahead in every round; first decodes past 95 tok/s.
+
+## Run 19 - 2026-12-07 21:00
+
+Tooling: `vulkan_decode_matvec_bandwidth` (inference-tensor, ignored; `cargo nextest run -p inference-tensor --features
+vulkan --run-ignored only --no-capture vulkan_decode_matvec_bandwidth`) times each decode matvec alone at Qwen4's
+shapes (expert stacks of random block bytes, 8 experts a call rotated past L2), the best of 5 trials of 400 calls, as GB/s
+of weight bytes. On master (#1155):
+```
+moe iq4_xs 1024x2048 (gate+up)   21.0-23.0 us  ~400 GB/s
+moe q4_k 2048x512 (down)         13.0-15.0 us  ~340 GB/s
+q5_k 8192x2048                   23.0 us       ~500 GB/s
+q5_k 4096x2048                   12.6 us       ~460 GB/s
+q8_0 2048x4096 (long, 64 thr)    14.0 us       ~640 GB/s
+q8_0 2048x512                     4.5 us       ~245 GB/s
+```
+Question: is occupancy the limit? The matvecs take 32-thread workgroups, and Ampere keeps 16 workgroups an SM: 16 of
+48 warps. Expert matvec shapes (threads x rows, 8 lanes a row unless noted), alternated in one session:
+```
+32 x 4 (master)   21.0 / 22.2 us   13.0 / 14.2 us
+64 x 8            18.3 / 18.4      12.2 / 12.0
+128 x 16          18.4 / 18.5      12.0 / 12.0
+256 x 32          20.4             12.5
+64 x 16 (4 lanes) 24.9             12.0
+```
+The dense matvecs at 64 threads: q5_k 8192x2048 24.3 vs 23.0 us, the rest level or worse; they stay at 32.
+
+Change: the expert matvec at 64 x 8. Greedy 600 tokens identical (rows a workgroup do not change a row's sum).
+`ab.sh 3`, with the dense matvecs at 64 threads as a third build:
+```
+round 1 #1155: 91.4 97.7   expert 64x8: 99.6  99.9   + dense 64: 100.7  97.8
+round 2 #1155: 88.2 97.2   expert 64x8: 96.0 101.3   + dense 64:  96.8 101.6
+round 3 #1155: 86.5 94.8   expert 64x8: 95.8 100.3   + dense 64: 101.9  99.9
+```
+92.6 -> 98.8 tok/s (+6.7%) for the expert change; the dense one adds ~1% (noise) and changes the text, not kept. The
+end-to-end gain is larger than the kernel's own (~0.2 ms a token): more resident warps let it overlap its neighbours.

@@ -10,7 +10,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_clustered : require
 
-layout(local_size_x = 32) in;
+layout(local_size_x = 64) in;
 
 layout(std430, binding = 0) readonly buffer W { uint16_t w[]; };
 layout(std430, binding = 1) readonly buffer Q { uvec4 xq[]; };
@@ -36,9 +36,10 @@ layout(push_constant) uniform PushConstants {
     uint s_off;
 } pc;
 
-const uint THREADS = 32;
+// 64 threads, two warps: 32-thread workgroups cap an Ampere SM at a third of its warps (16 workgroups an SM)
+const uint THREADS = 64;
 const uint QK = 32;
-const uint ROWS = 4;
+const uint ROWS = 8;
 // the lanes a row takes: THREADS / ROWS
 const uint ROW_LANES = THREADS / ROWS;
 const uint MAX_M = 8;
