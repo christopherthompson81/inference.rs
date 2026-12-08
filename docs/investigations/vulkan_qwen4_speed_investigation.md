@@ -446,3 +446,34 @@ Router (not changed): its experts in registers rather than shared memory measure
 pick instead of 8 it takes 5.2 us, so a pick costs ~0.7 us: the latency of its two dependent subgroup reductions (max,
 then min of the tied indices) behind the last pick. Shortening that needs another selection (one 64-bit (value, index)
 reduction a pick, or a threshold select); at most ~0.2 ms a token.
+
+## Run 21 - 2026-12-07 23:30
+
+Changes tried and dropped, all measured in the decode bench (Run 19) or end to end against #1157:
+- The exact Q8_0 matvec (the hyper reads' pair, ~7.6 us) at other shapes: 4 rows a workgroup sharing their activation
+  reads 12.6 us, 2 rows 9.7; 1 row at 512 / 1,024 / 128 / 64 threads 9.0 / 11.2 / ~10 / 16.1. The shipped 1 row x
+  256 threads is the fastest; its activation reads were cache hits, and fewer workgroups cost more than they saved.
+- The routed experts' weighted sum folded into the gated shared-expert add (`moe_gated_combine.comp`, one thread a
+  value, `MoEExperts::vulkan_routed_parts`): greedy 600 tokens identical, a step 1,501 -> 1,461 dispatches, `ab.sh 3`
+  100.0 -> 100.6 tok/s (noise).
+
+The inferred "a dependent dispatch costs ~2.5 us of idle GPU" stopped predicting results (Runs 15, 17, this one), so
+measured where the time goes instead:
+```
+nsys --trace=vulkan,osrt, 5 s of decode       GPU busy   submits   gaps (median / p90)   decode under the trace
+eager                                         66.3%      55,533    16.3 / 47.4 us        90.5 tok/s
+INFERENCE_VULKAN_REPLAY=1                     84.9%      12,062     4.9 / 81.7 us        95.5 tok/s
+```
+But untraced the order flips (`ab.sh 3`: eager ~102, replay ~97 tok/s): the trace's API interception slows eager
+recording, so its busy fraction understates eager. `nvidia-smi dmon -s u` during an untraced 1,500-token decode:
+```
+eager   103.4 tok/s   SM 90-95% (~94)   memory controller ~42%
+replay   97.5 tok/s   SM 83-89% (~87)   memory controller ~39%
+```
+Finding: eager decode keeps the GPU busy ~94% of the time; what is left is the kernels' efficiency (the memory
+controller ~42% busy while they run), not host recording or the count of dispatches. Removing dispatches pays only
+where it shortens the GPU's own work. Replay still submits ~25 times a step (not one capture), worth a look only if
+the host becomes the bound again (iGPU).
+
+Also seen: `inference-vulkan memory::tests::two_streams_record_at_once` hung once for 12+ minutes inside a full
+`--vulkan` run (killed); alone it passes in 0.4 s three times out of three. A pre-existing intermittent deadlock.
