@@ -2384,6 +2384,9 @@ const PAGED_HEAD_512_GROUP: usize = 8;
 // the partials one piece of a call holds; many queries (an MTP head reading a whole prompt) run in pieces
 const PAGED_PARTIALS_BYTES: usize = 256 << 20;
 const PAGED_TILE: usize = 32;
+// the cm2 prompt attention's head width, and the (row, head) pairs a workgroup (paged_prefill_cm2.comp's HS and BR)
+pub(crate) const PREFILL_CM2_HEAD: usize = 256;
+const PREFILL_CM2_ROWS: usize = 64;
 const PAGED_THREADS: usize = 256;
 const MAX_PAGED_GROUP: usize = 16;
 const PAGED_VALUE_HEADS: usize = 8;
@@ -2696,27 +2699,45 @@ impl Recorder<'_> {
             keep,
         ];
         let bound = buffers.map(|b| b.buffer);
-        match self.prefill_cm(s, group) {
-            Some((pipeline, rows)) => pipeline.dispatch(
+        let cm2 = self
+            .context
+            .coop
+            .as_ref()
+            .and_then(|coop| coop.paged_prefill_cm2(s));
+        if let Some(pipeline) = cm2 {
+            pipeline.dispatch(
                 self,
                 &bound,
                 &bytes,
                 [
                     splits as u32,
                     s.kv_heads as u32,
-                    op.rows.div_ceil(rows / group) as u32,
+                    (op.rows * group).div_ceil(PREFILL_CM2_ROWS) as u32,
                 ],
-            ),
-            None => self.context.kernels.paged_prefill(s).dispatch(
-                self,
-                &bound,
-                &bytes,
-                [
-                    splits as u32,
-                    s.kv_heads as u32,
-                    op.rows.div_ceil(rows_a_group) as u32,
-                ],
-            ),
+            );
+        } else {
+            match self.prefill_cm(s, group) {
+                Some((pipeline, rows)) => pipeline.dispatch(
+                    self,
+                    &bound,
+                    &bytes,
+                    [
+                        splits as u32,
+                        s.kv_heads as u32,
+                        op.rows.div_ceil(rows / group) as u32,
+                    ],
+                ),
+                None => self.context.kernels.paged_prefill(s).dispatch(
+                    self,
+                    &bound,
+                    &bytes,
+                    [
+                        splits as u32,
+                        s.kv_heads as u32,
+                        op.rows.div_ceil(rows_a_group) as u32,
+                    ],
+                ),
+            }
         }
         self.context.kernels.paged_decode_reduce.dispatch(
             self,

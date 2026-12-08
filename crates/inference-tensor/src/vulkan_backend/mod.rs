@@ -4165,6 +4165,52 @@ mod tests {
                     .expect("glu"))
             }),
         )?;
+        // Qwen4's QSA prompt attention: 256 rows against 12,288 cached positions (16 heads over 2, 256 wide, f16
+        // cache in vLLM's layout), as TFLOPS of the QK and PV products
+        {
+            const BLOCK: usize = 32;
+            let (rows, context, heads, kv_heads, head) =
+                (256usize, 12288usize, 16usize, 2usize, 256usize);
+            let blocks = context / BLOCK;
+            let kc = Tensor::randn(
+                0f32,
+                1.,
+                (blocks, kv_heads, head / 8, BLOCK, 8),
+                &Device::Cpu,
+            )?
+            .to_dtype(DType::F16)?
+            .to_device(&vk)?;
+            let vc = Tensor::randn(0f32, 1., (blocks, kv_heads, head, BLOCK), &Device::Cpu)?
+                .to_dtype(DType::F16)?
+                .to_device(&vk)?;
+            let q = Tensor::randn(0f32, 1., (rows, heads, head), &Device::Cpu)?.to_device(&vk)?;
+            let table: Vec<u32> = (0..blocks as u32).collect();
+            let table = Tensor::new(table.as_slice(), &vk)?;
+            let op = crate::vulkan::PagedPrefill {
+                q: &q,
+                window: None,
+                key_cache: &kc,
+                value_cache: &vc,
+                block_table: &table,
+                context,
+                scale: 1.0 / (head as f32).sqrt(),
+                keep: None,
+            };
+            let flops = 4 * rows * (context - rows / 2) * heads * head;
+            let start = std::time::Instant::now();
+            const PREFILL_CALLS: usize = 20;
+            for _ in 0..PREFILL_CALLS {
+                crate::vulkan::paged_prefill(&op)?;
+            }
+            vk.synchronize()?;
+            let each = start.elapsed().as_secs_f64() / PREFILL_CALLS as f64;
+            println!(
+                "{:40} {:7.1} us  {:6.1} TFLOPS",
+                "prefill attention 256 x 12288 (h256)",
+                each * 1e6,
+                flops as f64 / each / 1e12
+            );
+        }
         // Qwen4's GDN recurrence (16 key heads over 32 value heads, 128 wide): a 4,096-token prompt chunk and a token
         for seq in [4096usize, 1] {
             let (k_heads, v_heads, head) = (16usize, 32usize, 128usize);

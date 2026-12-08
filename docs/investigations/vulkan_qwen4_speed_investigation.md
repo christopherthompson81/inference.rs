@@ -612,3 +612,31 @@ total kernel time                         256.4  491.3
 Decode's matmuls are at parity; its gap is small kernels (~1.2 ms) and idle GPU time (~0.9 ms; CUDA replays a
 graph). Prefill's gap (235 ms per 1K tokens) is ~70% the attention kernel, 7.6x CUDA's flash attention on the same
 masked dense work, ~20% GDN (no chunked scan), ~18% matmuls. Next: the prefill attention kernel.
+
+## Run 27 - 2026-12-08 08:30
+
+Prompt attention on NV_cooperative_matrix2 (`paged_prefill_cm2.comp`, f16 caches and 256-wide heads; the KHR builds
+stay for the rest and for devices without cm2). The KHR kernel's structure was the cost: 16x16 subgroup tiles, so
+a 256-wide head split across two subgroups summed through shared memory, row max and sum by shuffles, accumulators
+rescaled through shared memory, and 16-position key tiles (shared memory full). Bounding it by removing parts was
+confounded (without the rescale, f16 P overflowed and inf/NaN arithmetic made it 2.5x slower); staging alone was ~8%.
+
+The cm2 kernel: a workgroup's (row, head) pairs of one kv head in workgroup-scope matrices: Q (scaled, f16) loaded
+once, then per 32-position tile S = Q K^T, causal/window/kept-bit masking a per-element op, the row max by
+`coopMatReduceNV`, P = exp(S - M) (masked entries zeroed), the row sum as P times ones, O rescaled by the smeared
+exp(M_old - M) and O += P V, all in registers; K and V stage through shared memory (the paged layout), Q through the
+same memory first. It writes the same partials (max, sum, unnormalized output) as the KHR kernels, so the dispatch,
+splits and `paged_decode_reduce` are shared. Attention bench (256 rows x 12,288 positions, 16 heads over 2):
+```
+KHR wide kernel (master)                         8.27-8.29 ms   6.2 TFLOPS
+cm2, 32 pairs a workgroup, scalar staging        4.52           11.3
+cm2, 64 pairs                                    3.21           15.9
+cm2, 64 pairs, 256 threads (dropped)             3.42           14.9
+cm2, 64 pairs, f16vec4 staging stores            2.95           17.3
+shared-memory padding K+0 (dropped)              3.21           15.9    (+8 for K and V kept; +16 no better)
+```
+12K prefill, two alternated rounds (first prompt of each left out): master ~1,770 -> cm2 ~2,270 tok/s (+28%; CUDA
+~3,710, now 61%). Tests: the prefill suite (matrix-core and masked cases, head 256 f16 included, windows too) and
+the tiny QSA model test pass. Perplexity over a 12,288-token window (`--llama-cpp-ctx 12288`): CUDA 7.2998, Vulkan
+master 7.3410, cm2 7.3537 (+0.17% from master; CUDA's flash attention also takes f16 Q, scaled first, and f16 P).
+The backends' ~0.6% difference before this change is its own question.
