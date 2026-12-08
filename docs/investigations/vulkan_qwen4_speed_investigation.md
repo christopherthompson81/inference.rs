@@ -660,3 +660,49 @@ Delta tiles as float arrays (vec4 tiles read a component by index). Profile spli
 prepare 1.18, inputs 0.66 a call (CUDA: 0.85, 0.41, 0.31); the scan is still ~3x CUDA's, a later look.
 12K prefill against master (#1163), two alternated rounds: ~2,212 -> ~2,319 tok/s (+5%; one master prompt at 1,918
 left out). (A first round compared against a stale local master without #1163: rebuilt against the merged one.)
+
+## Run 29 - 2026-12-08 08:20
+
+The "scan ~3x CUDA" of Run 28 was a misread: CUDA's 12K prefill (`cu_pf.sqlite`) calls GDN on 2,048 tokens (prepare's
+grid 32 chunks), the Vulkan bench on 4,096. Per 64-token chunk: scan 26.7 us CUDA vs ~28 Vulkan, prepare 14 vs ~16,
+inputs 191 vs 116 us a 1K tokens. GDN's chunked kernels are at parity; nothing left there.
+
+New bench `vulkan_gdn_prompt_speed` (inference-nn, ignored; 6 s so INFERENCE_VULKAN_PROFILE prints its split): best
+3.41-3.48 ms a 4,096-token call; scan 1.85, prepare 1.02, inputs 0.47 ms. New diagnostic `print_pipeline_statistics`
+(inference-vulkan, ignored; INFERENCE_VULKAN_STATS_SHADER=<shader stem>) prints the driver's
+VK_KHR_pipeline_executable_properties statistics: the scan 119 registers, 29,184 B shared (CUDA's build: 155, 29,184:
+same occupancy). NVIDIA's driver exposes no internal representations (no SASS). Scan probes, all dropped:
+- vec2 state/Delta tiles and accumulators, unrolled K loops: 1.87 ms (no change);
+- shared loads batched 8 ahead of their FMAs: 2.13 (worse);
+- the 12-slice loop unrolled: 1.80 (127 registers, 114 KB binary; not worth it);
+- every chunk reading chunk 0's operands: 1.84 (not bound by memory);
+- no FMA loops: 0.15 (the arithmetic is the time);
+- 256 / 128 / 64 workgroups (32 / 16 / 8 heads): 1.87 / 1.07 / 0.75 ms (one workgroup an SM takes 0.75).
+
+The prefill profile of Run 28's build, normalized by GDN calls (177 scan dispatches = two 12K prefills at 4,096 a call;
+per-dispatch times inflated by overlap, so shares, not totals), against CUDA's per prefill (ms):
+```
+                      Vulkan/prefill   CUDA
+attention (cm2)            783          292  (flash_attn_ext + fixup)
+quant matmuls             1906         1290  (mul_mat_q + quantize + fixup)
+  MoE iq4_xs / q4_k     612 / 303            (moe_mmc: 21-29 TFLOPS)
+  dense q5_k / q6_k     414 / 158            (mul_mmcl: ~43 / ~25 TFLOPS)
+  dense q8_0 (cm2)        334                (60-64 TFLOPS)
+f32 matmuls                411          265  (cm64/cm 24-40 TFLOPS: parity in rate)
+hyper                      292          190  (hc_*)
+ssm_conv_step              204           16  (causal_conv1d)
+GDN chunked                377          294
+```
+`ssm_conv_step` walked each channel's tokens in one thread (8,192 threads, 32 workgroups, the pool in global memory
+every step). New `ssm_conv_prompt.comp` for 2+ tokens: a workgroup 64 channels of a row by 4 token lanes, each output
+from the old window (pool) and x; lane 0 writes the row's last `kernel` entries after a barrier.
+`vulkan_gdn_conv_matches_the_cpu` gains a 2-token prompt (shorter than the kernel: old pool entries carry over).
+
+12K prefill A/B against master (e78f61462), two alternated rounds, three prompts each (tok/s):
+```
+master: 2358 2008 2423 | 2349 1942 2405
+conv:   2461 2472 2452 | 2439 2460 2447
+```
++4% / +25% / +1.5%: the 11,454-token prompt was slow on master every time (the step conv at its chunk lengths);
+greedy continuation identical. Next: cm2 decoders for Q4_K / Q5_K / Q6_K / IQ4_XS (the quant matmuls' ~600 ms gap
+sits in the types cm2 does not take yet).

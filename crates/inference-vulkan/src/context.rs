@@ -1542,3 +1542,146 @@ impl Drop for CaptureInner {
             .extend(self.buffers.drain(..).zip(self.fences.drain(..)));
     }
 }
+
+#[cfg(test)]
+mod pipeline_statistics {
+    use super::*;
+
+    const SHADER_ENV: &str = "INFERENCE_VULKAN_STATS_SHADER";
+    // a layout wider than any shader's: unused bindings and push bytes are allowed
+    const BINDINGS: u32 = 16;
+    const PUSH_BYTES: u32 = 128;
+
+    // the driver's statistics for one embedded shader (its file stem in INFERENCE_VULKAN_STATS_SHADER): registers,
+    // spills, shared memory and the like, as VK_KHR_pipeline_executable_properties reports them
+    #[test]
+    #[ignore = "diagnostic"]
+    fn print_pipeline_statistics() -> Result<()> {
+        let Some(shader) = std::env::var_os(SHADER_ENV) else {
+            return Ok(());
+        };
+        let path = std::path::Path::new(env!("OUT_DIR"))
+            .join(shader)
+            .with_extension("spv");
+        let spirv =
+            std::fs::read(&path).map_err(|err| Error::Invalid(format!("{path:?}: {err}")))?;
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv))
+            .map_err(|err| Error::Invalid(err.to_string()))?;
+        let (_entry, instance) = open_instance(false)?;
+        let Some(eligible) = eligible(&instance)?.into_iter().next() else {
+            return Ok(());
+        };
+        let priorities = [1.0];
+        let queues = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(eligible.family)
+            .queue_priorities(&priorities)];
+        let extensions = [ash::khr::pipeline_executable_properties::NAME.as_ptr()];
+        let mut executable = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
+            .pipeline_executable_info(true);
+        let mut features11 =
+            vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
+        let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
+            .shader_float16(true)
+            .shader_int8(true)
+            .vulkan_memory_model(true);
+        // SAFETY: every create info and what it points to outlives its call; all objects die before the instance
+        unsafe {
+            let device = instance.create_device(
+                eligible.physical,
+                &vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&queues)
+                    .enabled_extension_names(&extensions)
+                    .push_next(&mut executable)
+                    .push_next(&mut features11)
+                    .push_next(&mut features12),
+                None,
+            )?;
+            let props = ash::khr::pipeline_executable_properties::Device::new(&instance, &device);
+            let bindings: Vec<_> = (0..BINDINGS)
+                .map(|binding| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                })
+                .collect();
+            let set_layout = device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            let push = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .size(PUSH_BYTES)];
+            let set_layouts = [set_layout];
+            let layout = device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&set_layouts)
+                    .push_constant_ranges(&push),
+                None,
+            )?;
+            let module = device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
+            let pipeline = device
+                .create_compute_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::ComputePipelineCreateInfo::default()
+                        .flags(
+                            vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
+                                | vk::PipelineCreateFlags::CAPTURE_INTERNAL_REPRESENTATIONS_KHR,
+                        )
+                        .stage(
+                            vk::PipelineShaderStageCreateInfo::default()
+                                .stage(vk::ShaderStageFlags::COMPUTE)
+                                .module(module)
+                                .name(c"main"),
+                        )
+                        .layout(layout)],
+                    None,
+                )
+                .map_err(|(_, err)| err)?[0];
+            let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
+            let executables = props.get_pipeline_executable_properties(&info)?;
+            for (index, executable) in executables.iter().enumerate() {
+                println!(
+                    "{:?} (subgroup {})",
+                    executable.name_as_c_str().unwrap_or_default(),
+                    executable.subgroup_size
+                );
+                let which = vk::PipelineExecutableInfoKHR::default()
+                    .pipeline(pipeline)
+                    .executable_index(index as u32);
+                let stats = props.get_pipeline_executable_statistics(&which)?;
+                for repr in props.get_pipeline_executable_internal_representations(&which)? {
+                    println!(
+                        "  representation {:?}: {} bytes",
+                        repr.name_as_c_str().unwrap_or_default(),
+                        repr.data_size
+                    );
+                }
+                for stat in &stats {
+                    let value = match stat.format {
+                        vk::PipelineExecutableStatisticFormatKHR::BOOL32 => {
+                            stat.value.b32.to_string()
+                        }
+                        vk::PipelineExecutableStatisticFormatKHR::INT64 => {
+                            stat.value.i64.to_string()
+                        }
+                        vk::PipelineExecutableStatisticFormatKHR::UINT64 => {
+                            stat.value.u64.to_string()
+                        }
+                        _ => stat.value.f64.to_string(),
+                    };
+                    println!("  {:?}: {value}", stat.name_as_c_str().unwrap_or_default());
+                }
+            }
+            device.destroy_pipeline(pipeline, None);
+            device.destroy_shader_module(module, None);
+            device.destroy_pipeline_layout(layout, None);
+            device.destroy_descriptor_set_layout(set_layout, None);
+            device.destroy_device(None);
+            instance.destroy_instance(None);
+        }
+        Ok(())
+    }
+}
