@@ -14,9 +14,6 @@ f16vec4 decode_h_v(const in DecodeH bl, const in uint block_coords[2], const in 
     return h4[(pc.h_base + block_coords[0] * pc.cols + block_coords[1] * BK + coord_in_block[1]) / 4];
 }
 
-uint first;
-uint tokens;
-uint n0;
 
 float store_y(const in uint r, const in uint c, const in float v) {
     uint row = n0 + r;
@@ -49,6 +46,7 @@ const float16_t ACC_MAX = float16_t(65504.0);
     coopmat<ACC, gl_ScopeWorkgroup, BM, NC, gl_MatrixUseAccumulator> sum = \
         coopmat<ACC, gl_ScopeWorkgroup, BM, NC, gl_MatrixUseAccumulator>(ACC(0.0)); \
     [[dont_unroll]] for (uint k = 0; k < pc.cols; k += KS) { \
+        TILE_SCALES(k) \
         coopmat<float16_t, gl_ScopeWorkgroup, BM, KS, gl_MatrixUseA> a; \
         coopmat<float16_t, gl_ScopeWorkgroup, KS, NC, gl_MatrixUseB> b; \
         if (inside) { \
@@ -64,6 +62,17 @@ const float16_t ACC_MAX = float16_t(65504.0);
         coopmat<float, gl_ScopeWorkgroup, BM, NC, gl_MatrixUseAccumulator>(sum); \
     STORE(result, NC)
 
+// a type with per-tile scales (TILE_SCALES_FN) decodes a superblock's for the tile's rows as the K loop enters it
+#ifdef TILE_SCALES_FN
+#define TILE_SCALES(K) \
+    if ((K) % QK == 0) { \
+        barrier(); \
+        TILE_SCALES_FN((K) / QK); \
+        barrier(); \
+    }
+#else
+#define TILE_SCALES(K)
+#endif
 #define STORE_EACH(SUM, NC) coopMatPerElementNV(SUM, SUM, store_y);
 void main() {
 #ifdef DENSE
@@ -103,7 +112,7 @@ void main() {
     lb = setTensorLayoutStrideNV(lb, pc.cols / BK, 1);
     tensorViewNV<2, false, 1, 0> transpose = createTensorViewNV(2, false, 1, 0);
 
-    uint w_at = pc.w_base + expert * pc.expert_u16;
+    w_at = pc.w_base + expert * pc.expert_u16;
     tensorLayoutNV<2> lu = createTensorLayoutNV(2);
     lu = setTensorLayoutBlockSizeNV(lu, 1, QK);
     // whole row blocks: a last block past the matrix reads the next expert's rows (its sums never stored)

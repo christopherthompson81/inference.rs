@@ -1,5 +1,5 @@
 // The head of the moe_mm_cm2_* builds (extensions, bindings, push constants), before a cm2_<type>.glsl (the weights'
-// block, BLOCK_U16 u16s of 32 values, and its decode functions `decode_w` and `decode_w_v`) and moe_mm_cm2_main.glsl.
+// block, BLOCK_U16 u16s of QK values, and its decode functions `decode_w` and `decode_w_v`) and moe_mm_cm2_main.glsl.
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -38,4 +38,15 @@ layout(push_constant) uniform PushConstants {
 const uint BM = 128;
 const uint BN_QUARTER = 16;
 const uint BK = 64;
+// values a weight block holds: K-quant and IQ4_XS superblocks (SUPERBLOCK) 256
+#ifdef SUPERBLOCK
+const uint QK = 256;
+#else
 const uint QK = 32;
+#endif
+
+uint first;
+uint tokens;
+// the tile's first row, and where its matrix starts in `w`
+uint n0;
+uint w_at;

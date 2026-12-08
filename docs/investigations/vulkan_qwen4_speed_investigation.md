@@ -706,3 +706,53 @@ conv:   2461 2472 2452 | 2439 2460 2447
 +4% / +25% / +1.5%: the 11,454-token prompt was slow on master every time (the step conv at its chunk lengths);
 greedy continuation identical. Next: cm2 decoders for Q4_K / Q5_K / Q6_K / IQ4_XS (the quant matmuls' ~600 ms gap
 sits in the types cm2 does not take yet).
+
+## Run 30 - 2026-12-08 09:40
+
+cm2 decoders for the superblock types (`cm2_q4_k.glsl`, `cm2_q5_k.glsl`, `cm2_q6_k.glsl`, `cm2_iq4_xs.glsl`; QK 256
+under `SUPERBLOCK` in moe_mm_cm2_head.glsl), dense and expert builds of each. Every value decodes its scale from the
+block (no shared-memory scale cache, which llama.cpp's mul_mm_cm2 keeps for Q4_K/Q5_K). Checks: the dense test's
+200-row case and the expert test (Q4_K, Q5_K added) reach them; zeroing the decoders fails all three tests.
+
+12K prefill against Run 29's conv build, two alternated rounds (tok/s):
+```
+conv: 2456 2479 2477 | 2463 2473 2463
+kq:   2507 2519 2522 | 2497 2515 2515
+```
++2%. Greedy continuation diverges after ~20 words (both fluent). PPL (12,288 window): conv 7.3635, kq 7.3681 (+0.06%).
+(CUDA 7.2998; Run 27's cm2 build was 7.3537, so GDN chunks / the prompt conv moved Vulkan +0.13%: open.)
+Profile per prefill against Run 28's (ms): MoE q4_k 303 -> 206, dense q6_k 158 -> 137, MoE iq4_xs 612 -> 603, dense
+q5_k 414 -> 421. Kernel benches (now with Qwen3.6's shapes; INFERENCE_VULKAN_NO_CM2 for the old path), int8 TOPS:
+```
+                         cm2    old
+experts IQ4XS 1024x2048  18.4   18.2
+experts Q4K 2048x512     16.8   17.1
+dense Q5K 8192x2048      39.2   38.5
+dense Q6K 8192x256       25.0   22.1
+dense Q4_0 8192x2816     52.8          (the legacy decode, for reference)
+```
+The decode is the limit, not the matrix path. The IQ4_NL table as packed constants picked by compares (an indexed
+const array risks local memory) changed nothing measurable. Next lever: llama.cpp's per-tile scale cache in shared
+memory for Q4_K/Q5_K (and IQ4_XS's scales), est. +5% prefill.
+
+## Run 31 - 2026-12-08 09:05
+
+Per-tile scales for the cm2 superblock decoders (llama.cpp's shAscales): `TILE_SCALES_FN` in moe_mm_cm2_main.glsl runs
+as the K loop enters a superblock, between barriers, each of the 128 threads decoding one tile row's scales into shared
+memory; the decode functions read them by `block_coords[0] % BM`. Q4_K/Q5_K (`cm2_k4_scales.glsl`, eight (d sc, dmin m)
+pairs a row) and IQ4_XS (eight d (ls - 32) a row, plus the IQ4_NL table in shared memory, written with the first
+superblock's scales). Kernel benches against Run 30's decoders (int8 TOPS):
+```
+experts IQ4XS 1024x2048   18.3 -> 20.6 (scales) -> 24.1 (shared IQ4_NL table)
+experts Q4K 2048x512      16.8 -> 24.7-25.3
+dense Q5K 8192x2048       39.2 -> 44.7-48.3
+dense Q6K 8192x256        25.0 -> 23.3 with its 16 scales a row cached (k = 256: one superblock, nothing to reuse;
+                          left per-value)
+```
+12K prefill against Run 30's build, two alternated rounds (tok/s):
+```
+kq: 2486 2466 2511 | 2474 2497 2498
+sc: 2749 2790 2787 | 2745 2776 2776
+```
++11%; greedy continuation identical; PPL 7.3681 (unchanged). Vulkan Qwen4 12K prefill now ~2,770 against CUDA's
+~3,710 (75%).

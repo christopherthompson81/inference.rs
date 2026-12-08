@@ -558,6 +558,14 @@ impl CoopKernels {
             (BlockType::Q4_0, shaders::MUL_MM_CM2_Q4_0, "mul_mm_cm2_q4_0"),
             (BlockType::Q4_1, shaders::MUL_MM_CM2_Q4_1, "mul_mm_cm2_q4_1"),
             (BlockType::Q5_1, shaders::MUL_MM_CM2_Q5_1, "mul_mm_cm2_q5_1"),
+            (BlockType::Q4K, shaders::MUL_MM_CM2_Q4_K, "mul_mm_cm2_q4_k"),
+            (BlockType::Q5K, shaders::MUL_MM_CM2_Q5_K, "mul_mm_cm2_q5_k"),
+            (BlockType::Q6K, shaders::MUL_MM_CM2_Q6_K, "mul_mm_cm2_q6_k"),
+            (
+                BlockType::IQ4XS,
+                shaders::MUL_MM_CM2_IQ4_XS,
+                "mul_mm_cm2_iq4_xs",
+            ),
         ];
         let moe_mm_cm2_types = [
             (
@@ -603,6 +611,42 @@ impl CoopKernels {
                     (shaders::MOE_MM_CM2_Q5_1_N32, "moe_mm_cm2_q5_1_n32"),
                     (shaders::MOE_MM_CM2_Q5_1_N64, "moe_mm_cm2_q5_1_n64"),
                     (shaders::MOE_MM_CM2_Q5_1_N128, "moe_mm_cm2_q5_1_n128"),
+                ],
+            ),
+            (
+                BlockType::Q4K,
+                [
+                    (shaders::MOE_MM_CM2_Q4_K_N16, "moe_mm_cm2_q4_k_n16"),
+                    (shaders::MOE_MM_CM2_Q4_K_N32, "moe_mm_cm2_q4_k_n32"),
+                    (shaders::MOE_MM_CM2_Q4_K_N64, "moe_mm_cm2_q4_k_n64"),
+                    (shaders::MOE_MM_CM2_Q4_K_N128, "moe_mm_cm2_q4_k_n128"),
+                ],
+            ),
+            (
+                BlockType::Q5K,
+                [
+                    (shaders::MOE_MM_CM2_Q5_K_N16, "moe_mm_cm2_q5_k_n16"),
+                    (shaders::MOE_MM_CM2_Q5_K_N32, "moe_mm_cm2_q5_k_n32"),
+                    (shaders::MOE_MM_CM2_Q5_K_N64, "moe_mm_cm2_q5_k_n64"),
+                    (shaders::MOE_MM_CM2_Q5_K_N128, "moe_mm_cm2_q5_k_n128"),
+                ],
+            ),
+            (
+                BlockType::Q6K,
+                [
+                    (shaders::MOE_MM_CM2_Q6_K_N16, "moe_mm_cm2_q6_k_n16"),
+                    (shaders::MOE_MM_CM2_Q6_K_N32, "moe_mm_cm2_q6_k_n32"),
+                    (shaders::MOE_MM_CM2_Q6_K_N64, "moe_mm_cm2_q6_k_n64"),
+                    (shaders::MOE_MM_CM2_Q6_K_N128, "moe_mm_cm2_q6_k_n128"),
+                ],
+            ),
+            (
+                BlockType::IQ4XS,
+                [
+                    (shaders::MOE_MM_CM2_IQ4_XS_N16, "moe_mm_cm2_iq4_xs_n16"),
+                    (shaders::MOE_MM_CM2_IQ4_XS_N32, "moe_mm_cm2_iq4_xs_n32"),
+                    (shaders::MOE_MM_CM2_IQ4_XS_N64, "moe_mm_cm2_iq4_xs_n64"),
+                    (shaders::MOE_MM_CM2_IQ4_XS_N128, "moe_mm_cm2_iq4_xs_n128"),
                 ],
             ),
         ];
@@ -2589,7 +2633,8 @@ mod tests {
         Ok(())
     }
 
-    // a 512-token prompt through Gemma 4 26B-A4B's dense Q4_0 projections, a record each as a prompt makes them
+    // a 512-token prompt through Gemma 4 26B-A4B's dense Q4_0 projections, then Qwen3.6 35B-A3B's Q5_K and Q6_K ones, a
+    // record each as a prompt makes them
     #[test]
     #[ignore = "benchmark"]
     fn prompt_matmul_throughput() -> Result<()> {
@@ -2598,13 +2643,14 @@ mod tests {
         };
         const TOKENS: usize = 512;
         const REPEATS: usize = 40;
-        for (rows, cols) in [
-            (2112usize, 2816usize),
-            (4096, 2816),
-            (2816, 4096),
-            (8192, 2816),
+        for (ty, rows, cols) in [
+            (BlockType::Q4_0, 2112usize, 2816usize),
+            (BlockType::Q4_0, 4096, 2816),
+            (BlockType::Q4_0, 2816, 4096),
+            (BlockType::Q4_0, 8192, 2816),
+            (BlockType::Q5K, 8192, 2048),
+            (BlockType::Q6K, 8192, 256),
         ] {
-            let ty = BlockType::Q4_0;
             let len = len(ty, rows, cols);
             let mut pages = Pages::new(len);
             weights(ty, pages.bytes(), rows, cols);
@@ -2746,13 +2792,16 @@ mod tests {
             2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
         ];
         // a hybrid MoE's up (one activation row a token's routes) and down (a row a route) projections, then Gemma 4
-        // 26B-A4B's fused gate/up and down over 8 routes (drawn uniformly: PROMPT_ROUTES is a 6-route layer's)
+        // 26B-A4B's fused gate/up and down over 8 routes (drawn uniformly: PROMPT_ROUTES is a 6-route layer's), then
+        // Qwen3.6 35B-A3B's (IQ4_XS gate/up, Q4_K down)
         for (ty, rows, cols, k, x_div) in [
             (BlockType::Q5_0, 1856usize, 2688usize, PROMPT_K, PROMPT_K),
             (BlockType::Q4_0, 1856, 2688, PROMPT_K, PROMPT_K),
             (BlockType::Q4_0, 2688, 1856, PROMPT_K, 1),
             (BlockType::Q4_0, 1408, 2816, 8, 8),
             (BlockType::Q4_0, 2816, 704, 8, 1),
+            (BlockType::IQ4XS, 1024, 2048, 8, 8),
+            (BlockType::Q4K, 2048, 512, 8, 1),
         ]
         .into_iter()
         .enumerate()
