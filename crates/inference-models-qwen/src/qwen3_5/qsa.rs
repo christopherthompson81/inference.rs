@@ -24,6 +24,11 @@ use crate::{
 
 // query rows scored and attended at once: bounds the score and mask buffers of a long prefill chunk
 const QSA_QUERY_SLICE: usize = 128;
+// Vulkan's masked attention: a slice is a dispatch and its reduce, and 128 rows leave most of the GPU idle; up to this
+// many rows, as long as a slice's scores (per head, then summed) and kept bits fit QSA_SLICE_BYTES (Qwen4's 4 heads
+// over a 12K context: ~2,000 rows; long contexts fall back to 128)
+const QSA_QUERY_SLICE_VULKAN: usize = 1024;
+const QSA_SLICE_BYTES: usize = 128 << 20;
 // steps with at most this many query rows (decode, verification) gather each row's kept cells instead of masking
 const QSA_GATHER_ROWS: usize = 16;
 // from this many rows a sequence, scores run as one GEMM over its gathered pooled keys rather than the fused kernel,
@@ -505,9 +510,14 @@ impl QsaIndexer {
         } = call;
         let (b, q_heads, s, q_dim) = query.dims4()?;
         let ratio = self.cfg.compress_ratio;
-        let mut outputs = Vec::with_capacity(s.div_ceil(QSA_QUERY_SLICE));
-        for start in (0..s).step_by(QSA_QUERY_SLICE) {
-            let rows = QSA_QUERY_SLICE.min(s - start);
+        // a row's f32 pool scores, each head's and their sum, and its kept bits
+        let row_bytes = selection.n_kv.div_ceil(ratio) * 4 * (self.cfg.n_heads + 1)
+            + selection.n_kv.div_ceil(8);
+        let slice =
+            (QSA_SLICE_BYTES / row_bytes.max(1)).clamp(QSA_QUERY_SLICE, QSA_QUERY_SLICE_VULKAN);
+        let mut outputs = Vec::with_capacity(s.div_ceil(slice));
+        for start in (0..s).step_by(slice) {
+            let rows = slice.min(s - start);
             let cells = qsa_select_cells(
                 &scores(start, rows)?,
                 &positions.narrow(1, start, rows)?.flatten_all()?,
