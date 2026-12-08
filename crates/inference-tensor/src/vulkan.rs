@@ -977,6 +977,9 @@ pub struct PagedPrefill<'a> {
     pub block_table: &'a Tensor,
     pub context: usize,
     pub scale: f32,
+    /// Each row's kept positions as bits, u32 `(rows, words)` (QSA's selection, [`qsa_keep_bits`]): a row attends
+    /// only to the positions it keeps.
+    pub keep: Option<&'a Tensor>,
 }
 
 pub fn paged_prefill(op: &PagedPrefill<'_>) -> Result<Tensor> {
@@ -1028,6 +1031,18 @@ pub fn hyper(op: HyperOp, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<Tensor> 
     #[cfg(not(feature = "vulkan"))]
     {
         let _ = (op, a, b, c);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
+/// QSA's kept cells (u32 `(rows, width)` positions, [`qsa_select_cells`]) as each row's bits over `n_kv` positions,
+/// u32 `(rows, ceil(n_kv / 32))`: [`PagedPrefill::keep`]'s mask.
+pub fn qsa_keep_bits(cells: &Tensor, n_kv: usize) -> Result<Tensor> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::qsa_keep_bits(cells, n_kv);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (cells, n_kv);
         Err(crate::Error::NotCompiledWithVulkanSupport)
     }
 }

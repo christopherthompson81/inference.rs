@@ -45,6 +45,8 @@ layout(std430, binding = 2) readonly buffer VC { CACHE_VEC4 value_cache[]; };
 #endif
 layout(std430, binding = 3) readonly buffer BT { uint block_tables[]; };
 layout(std430, binding = 4) writeonly buffer P { float part[]; };
+// a row's kept positions as bits, `keep_words` words a row (QSA's selection); unread where keep_words is 0
+layout(std430, binding = 5) readonly buffer KB { uint keep_bits[]; };
 
 layout(push_constant) uniform PushConstants {
     uint heads;
@@ -67,6 +69,9 @@ layout(push_constant) uniform PushConstants {
     uint v_bits;
     // a sliding window: a row attends to its last `window` positions (0 for all of them)
     uint window;
+    // words a row of `keep_bits` holds, 0 for no selection, and where the first row's start
+    uint keep_words;
+    uint keep_off;
 } pc;
 #ifdef CACHE_QUANT
 // the first word of an HND row: block `block`'s position `p` of kv head `kvh`
@@ -97,6 +102,11 @@ const uint HALF4 = MAX_HEAD4 / LANES;
 // a masked score: finite, as -inf scores came out wrong through exp on NVIDIA's driver (half the masked positions'
 // weight leaked into the sums); a tile of nothing but these leaves the running sums alone
 const float MASKED = -1e30;
+
+// whether row `row` keeps position `p`: every position without a selection
+bool kept(uint row, uint p) {
+    return pc.keep_words == 0u || ((keep_bits[pc.keep_off + row * pc.keep_words + p / 32u] >> (p % 32u)) & 1u) != 0u;
+}
 
 // a tile's keys and values, a position a padded row of vec4s
 const uint ROW4 = MAX_HEAD4 + 1;
@@ -223,6 +233,7 @@ void main() {
             }
             float sc = subgroupClusteredAdd(dot_half, LANES) * pc.scale;
             bool seen = p0 + p < min(len, end) && (pc.window == 0 || p0 + p + pc.window >= len);
+            seen = seen && kept(row, p0 + p);
             s[p] = seen ? sc : MASKED;
             tile_max = max(tile_max, s[p]);
         }

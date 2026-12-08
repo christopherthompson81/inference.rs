@@ -76,12 +76,27 @@ struct Pooling {
     members: Tensor,
 }
 
+// What Vulkan's masked prompt attention reads of an attend call.
+struct KeptAttention<'a> {
+    query: &'a Tensor,
+    key_cache: &'a Tensor,
+    value_cache: &'a Tensor,
+    table: &'a Tensor,
+    selection: &'a Selection,
+    positions: &'a Tensor,
+    scores: &'a dyn Fn(usize, usize) -> Result<Tensor>,
+    scale: f32,
+    k: usize,
+}
+
 struct Selection {
     // (batch, pools) each sequence's pooled-key rows (a block's cells over the ratio)
     pool_cells: Tensor,
     // (batch, query_len) positions, QSA_PADDED_ROW on padding
     positions: Tensor,
     seq_lens: Tensor,
+    // each sequence's real rows this step and its length, on the host (Vulkan's masked prompt attention)
+    row_lens: Vec<(usize, usize)>,
     n_kv: usize,
     // the mask path's block table, its pages up to the longest row's tokens
     table: Option<Tensor>,
@@ -428,6 +443,19 @@ impl QsaIndexer {
             }
             return Tensor::cat(&outputs, 2);
         }
+        if device.is_vulkan() {
+            return self.attend_kept_vulkan(KeptAttention {
+                query,
+                key_cache,
+                value_cache,
+                table,
+                selection,
+                positions: &positions,
+                scores: &scores,
+                scale: sdpa_params.softmax_scale,
+                k,
+            });
+        }
         let seq_lens = selection.seq_lens.to_device(device)?;
         // a host K/V's pages staged once for every slice
         let staged = paged_attn.stage_for_selected(key_cache, value_cache, table)?;
@@ -459,6 +487,69 @@ impl QsaIndexer {
             })?);
         }
         Tensor::cat(&outputs, 2)
+    }
+
+    // Vulkan's masked prompt attention: each slice of rows keeps its selection as bits, and each sequence's rows attend
+    // over its cache in place through them (no per-row gather)
+    fn attend_kept_vulkan(&self, call: KeptAttention<'_>) -> Result<Tensor> {
+        let KeptAttention {
+            query,
+            key_cache,
+            value_cache,
+            table,
+            selection,
+            positions,
+            scores,
+            scale,
+            k,
+        } = call;
+        let (b, q_heads, s, q_dim) = query.dims4()?;
+        let ratio = self.cfg.compress_ratio;
+        let mut outputs = Vec::with_capacity(s.div_ceil(QSA_QUERY_SLICE));
+        for start in (0..s).step_by(QSA_QUERY_SLICE) {
+            let rows = QSA_QUERY_SLICE.min(s - start);
+            let cells = qsa_select_cells(
+                &scores(start, rows)?,
+                &positions.narrow(1, start, rows)?.flatten_all()?,
+                k,
+                ratio,
+            )?;
+            let keep = inference_tensor::vulkan::qsa_keep_bits(&cells, selection.n_kv)?;
+            let mut seqs = Vec::with_capacity(b);
+            for (seq, &(len, context)) in selection.row_lens.iter().enumerate() {
+                // the slice's real rows of this sequence, the last of them at `context - (len - start - real)`
+                let real = len.saturating_sub(start).min(rows);
+                let mut out = Tensor::zeros((q_heads, rows, q_dim), DType::F32, query.device())?;
+                if real > 0 {
+                    let q = query
+                        .get(seq)?
+                        .narrow(1, start, real)?
+                        .transpose(0, 1)?
+                        .to_dtype(DType::F32)?;
+                    let attended = inference_tensor::vulkan::paged_prefill(
+                        &inference_tensor::vulkan::PagedPrefill {
+                            q: &q,
+                            window: None,
+                            key_cache,
+                            value_cache,
+                            block_table: &table.get(seq)?,
+                            context: context - (len - start - real),
+                            scale,
+                            keep: Some(&keep.narrow(0, seq * rows, real)?),
+                        },
+                    )?
+                    .transpose(0, 1)?;
+                    out = if real == rows {
+                        attended
+                    } else {
+                        Tensor::cat(&[&attended, &out.narrow(1, real, rows - real)?], 1)?
+                    };
+                }
+                seqs.push(out);
+            }
+            outputs.push(Tensor::stack(&seqs, 0)?);
+        }
+        Tensor::cat(&outputs, 2)?.to_dtype(query.dtype())
     }
 
     pub(super) fn residual_tensors(&self, uvb: &UnVarBuilder) {
@@ -706,9 +797,8 @@ impl QsaStep {
                 .collect::<Vec<_>>();
             let (selected_table, n_kv) =
                 PagedAttention::selected_table(input_metadata, longest, device)?;
-            // Vulkan has no masked path: its prompts gather their kept cells too
-            let prefill_kept = (device.is_vulkan()
-                || (device.is_cuda() && n_kv > QSA_GATHERED_PREFILL_BUDGETS * cfg.budget))
+            let prefill_kept = ((device.is_cuda() || device.is_vulkan())
+                && n_kv > QSA_GATHERED_PREFILL_BUDGETS * cfg.budget)
                 .then(|| {
                     Tensor::new(kept_cells(&cfg, &positions).as_slice(), device)?
                         .reshape((rows.len(), query_len))
@@ -723,6 +813,7 @@ impl QsaStep {
                 positions: Tensor::new(positions.as_slice(), device)?
                     .reshape((rows.len(), query_len))?,
                 seq_lens: Tensor::new(seq_lens.as_slice(), device)?,
+                row_lens: rows.iter().map(|r| (r.len, r.start + r.len)).collect(),
                 n_kv,
                 table: Some(selected_table),
                 prefill_kept,
@@ -778,6 +869,8 @@ impl QsaStep {
             Some(Selection {
                 pool_cells: last(&plan.narrow(1, ratio + 2, pools)?.contiguous()?, pools)?,
                 seq_lens: last(context_lens, 1)?.flatten_all()?,
+                // decode gathers; only a prompt's masked attention reads these
+                row_lens: Vec::new(),
                 n_kv: capacity,
                 table: None,
                 prefill_kept: None,

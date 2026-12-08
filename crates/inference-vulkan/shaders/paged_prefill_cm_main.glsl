@@ -29,6 +29,8 @@ layout(std430, binding = 2) readonly buffer VC { vec4 value_cache[]; };
 #endif
 layout(std430, binding = 3) readonly buffer BT { uint block_tables[]; };
 layout(std430, binding = 4) writeonly buffer P { float part[]; };
+// a row's kept positions as bits, `keep_words` words a row (QSA's selection); unread where keep_words is 0
+layout(std430, binding = 5) readonly buffer KB { uint keep_bits[]; };
 
 layout(push_constant) uniform PushConstants {
     uint heads;
@@ -51,6 +53,9 @@ layout(push_constant) uniform PushConstants {
     uint v_bits;
     // a sliding window: a row attends to its last `window` positions (0 for all of them)
     uint window;
+    // words a row of `keep_bits` holds, 0 for no selection, and where the first row's start
+    uint keep_words;
+    uint keep_off;
 } pc;
 
 const uint THREADS = 128;
@@ -67,6 +72,11 @@ const uint S_STRIDE = BC + 4;
 const uint P_STRIDE = BC + 8;
 // a masked score: finite, as NVIDIA's exp of -inf came out wrong (see paged_prefill_main.glsl)
 const float MASKED = -1e30;
+
+// whether row `row` keeps position `p`: every position without a selection
+bool kept(uint row, uint p) {
+    return pc.keep_words == 0u || ((keep_bits[pc.keep_off + row * pc.keep_words + p / 32u] >> (p % 32u)) & 1u) != 0u;
+}
 // how far a tile's max may pass a row's reference before the row is rescaled (P stays below e^8 in f16)
 const float RESCALE = 8.0;
 
@@ -265,6 +275,7 @@ void main() {
         [[unroll]] for (uint j = 0; j < BC / 2; j++) {
             uint col = side * (BC / 2) + j;
             bool valid = p0 + col < limit && (pc.window == 0 || p0 + col + pc.window >= len);
+            valid = valid && kept(spos, p0 + col);
             sv[j] = valid ? scores[srow * S_STRIDE + col] * pc.scale : MASKED;
             tile_max = max(tile_max, sv[j]);
         }

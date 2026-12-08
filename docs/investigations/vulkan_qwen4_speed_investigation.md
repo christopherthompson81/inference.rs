@@ -520,3 +520,35 @@ one subgroup of a block's width (32 lanes, NVIDIA and AMD), a value a lane: a su
 sum, and a clustered OR packing each word (same arithmetic, max and integer sum order-free; narrower subgroups keep
 the thread-a-block loop). 8.4 -> 7.2 us. Greedy 600 tokens identical; `ab.sh 3` 102.8 vs 102.9 tok/s (~0.05 ms a
 token, under the bench's resolution). The rest of the gap to 5.4 us is the counter's atomic and barriers.
+
+## Run 24 - 2026-12-08 03:30
+
+Prefill. A 12K-token prompt (`prefill.py`, three distinct ~12K chunks of wiki_b, `max_tokens 1`): #1157 ~1,330 tok/s,
+#1158 (wide loads) ~1,410, against CUDA's ~3,600 (#1139). `INFERENCE_VULKAN_PROFILE` over a 5 s window of it:
+```
+qsa_gather                2,156 dispatches   1,520 ms   ~33%
+gdn_recurrence               51             611 ms   ~13%   (~12 ms a call)
+paged_decode_stream_f16   1,078             440 ms   ~10%   (attention over the gathered cells)
+MoE and dense matmuls                     ~1,000 ms   ~22%
+```
+Vulkan had no masked QSA prompt attention (`qsa.rs`: "Vulkan has no masked path"), so past QSA's dense length (2,051)
+every prompt chunk gathered each row's kept cells into a compact cache, 64 rows a slice. CUDA does that only past 16
+budgets (32K keys); within them it attends over the cache in place through a per-row mask.
+
+Change: the paged prefill kernels (scalar, matrix-core and wide mains, so every build) take each row's kept positions
+as bits (binding 5, `keep_words` and `keep_off`; 0 words for none). `qsa_keep_bits` turns `qsa_select_cells`' cells
+into those bits (a fill, then an `atomicOr` a slot). On Vulkan a prompt chunk within 16 budgets takes them, a slice of
+`QSA_QUERY_SLICE` rows at a time, each sequence's real rows through `paged_prefill` with its context cut at the
+slice's last row; past 16 budgets it still gathers, as on CUDA.
+
+Checks: `vulkan_masked_paged_prefill_scores_each_row_over_its_kept_positions` and its matrix-core twin (head 256, 16
+heads over 2, a third of the positions kept, against a CPU softmax over each row's kept positions);
+`flash_next_vulkan_masked_and_gathered_prefill_score_as_decode` (tiny QSA model on Vulkan: a 100-token prompt takes
+the masked path, a 300-token one the gathered, each scoring its greedy decode's tokens within 0.02; a temporary panic
+confirmed it reaches the masked branch). On Qwen4, the `perplexity` example on Vulkan, `--llama-cpp-ctx 12288` (the
+second 6,144 tokens each given all before): gathered (master) PPL 7.3477, masked 7.3410. A greedy 64-token
+continuation of a 12K prompt parts from master's after a few words (f16 Q, K and P on the matrix cores against the
+gathered decode kernel's f32), both coherent.
+
+Prefill, alternated builds: master 1,362 / 1,368 / 1,376 and 1,414 / 1,408 / 1,400 tok/s; masked 1,760 / 1,791 /
+1,642 and 1,751 / 1,790 / 1,641: ~1,390 -> ~1,730 tok/s (+24%). Next: `gdn_recurrence` (~12 ms a call).
