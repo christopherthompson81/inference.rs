@@ -867,3 +867,29 @@ Run 31). Gather, sort and matmul together: IQ4_XS gate/up 1024 x 2048 2.89 ms a 
 the profile's overlap-inflated ~700 suggested. The rest of the matmul gap is f16 cm2 (~50 TOPS) against CUDA's int8
 mmq; an int8 matrix-core path on NVIDIA (KHR cooperative matrix s8, today enabled only on RDNA3) is the lever there,
 a large one.
+
+## Run 36 - 2026-12-08 18:30
+
+The hyper-connection ops split by op (labels added to `hyper` dispatches in the profiler), ~8K prefill, F16, every
+expert resident: GroupNorm 147 ms (404 calls, 364 us, ~740 GB/s), InjectAdd 122 (319 us, ~940 GB/s), Mix 115
+(~1 TB/s), GatedAdd 17, ScaledSilu 3. Each reads and writes a (4,096, 8,192) f32 stream tensor at about the 3090's
+bandwidth: the only levers are less traffic (fusion) or fewer bytes (16-bit streams; CUDA runs bf16).
+
+`hyper_inject_norm.comp`: a block's write-back (streams + output * inject) and the next block's group norm in one pass,
+a workgroup a (stream, row), the new values kept in registers between the sum of squares and the scaling. ~435 MB a
+block instead of ~568. First within a layer (the attention block's write-back into the MLP block's read): 515 us a
+call against 683 for the two (~845 GB/s: still at bandwidth, no new bottleneck), the hyper ops 404 -> 361 ms, ~+1%.
+Then across layers: on Vulkan a layer leaves its MLP write-back pending (`DecoderLayerOutput::pending`: the streams
+before it, the block's read and output); the loop hands it to the next layer's attention read
+(`GatedResidual::read_written`, `PreparedLayerInput::Hyper`), and `add()` resolves it everywhere else (the final
+mixer, deepstack, a layer with n-gram embeddings, which join its input before the read). CUDA keeps its path.
+`vulkan_hyper_inject_norm_matches_its_ops` checks the fused op against the two (96 and 2,500 values a stream); the tiny
+Qwen4 model test fails when the deferred output is doubled in the fused read (so it reaches the path).
+
+~8K prefill, three alternated rounds; the first three fell into the q3/host-expert load (the desktop's VRAM), so F16
+rounds only (tok/s):
+```
+master:          2969 2836 (2329, the old conv's slow length)   earlier F16 rounds 3025-3049 2917-2927
+fused, both:     3060 2941 2866 | 3098 2994 2925
+```
+~+2% (as both halves predicted). In the q3 rounds the fused build was ahead too (2083/2049 vs 1939-1967/1932-2180).

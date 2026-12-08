@@ -1035,6 +1035,25 @@ pub fn hyper(op: HyperOp, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<Tensor> 
     }
 }
 
+/// A block's hyper-connection write-back fused with the next block's read norm, f32: `streams + output[.., h] *
+/// inject[.., s]` (the new streams, `(.., streams * hidden)`) and its RMS norm over each `hidden` slice times `scale`
+/// (`streams * hidden`). None where the shapes don't fit the fused kernel.
+pub fn hyper_inject_norm(
+    streams: &Tensor,
+    output: &Tensor,
+    inject: &Tensor,
+    scale: &Tensor,
+    eps: f32,
+) -> Result<Option<(Tensor, Tensor)>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::hyper_inject_norm(streams, output, inject, scale, eps);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (streams, output, inject, scale, eps);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 /// QSA's kept cells (u32 `(rows, width)` positions, [`qsa_select_cells`]) as each row's bits over `n_kv` positions,
 /// u32 `(rows, ceil(n_kv / 32))`: [`PagedPrefill::keep`]'s mask.
 pub fn qsa_keep_bits(cells: &Tensor, n_kv: usize) -> Result<Tensor> {

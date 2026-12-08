@@ -588,6 +588,9 @@ struct DecoderLayerOutput {
     // None when the layer already wrote its branch into the residual (a hyper-connection write-back)
     branch: Option<Tensor>,
     residual: Tensor,
+    // a hyper-connection write-back left to the next layer's read (its block's read and output): `residual` is the
+    // streams before it
+    pending: Option<(HyperRead, Tensor)>,
 }
 
 struct LayerInputQuantizationPlan {
@@ -602,12 +605,15 @@ enum PreparedLayerInput {
         normalized: Option<Tensor>,
         activation: QuantizedActivation,
     },
+    // a hyper-connection layer's attention read, made with the previous layer's write-back
+    Hyper(HyperRead),
 }
 
 impl PreparedLayerInput {
     fn device(&self) -> &Device {
         match self {
             Self::Dense(tensor) => tensor.device(),
+            Self::Hyper(read) => read.input.device(),
             Self::Quantized { activation, .. } => activation.quantized().device(),
         }
     }
@@ -615,6 +621,7 @@ impl PreparedLayerInput {
     fn dense(&self) -> Option<&Tensor> {
         match self {
             Self::Dense(tensor) => Some(tensor),
+            Self::Hyper(read) => Some(&read.input),
             Self::Quantized { normalized, .. } => normalized.as_ref(),
         }
     }
@@ -634,6 +641,9 @@ struct LinearForwardContext<'a> {
 
 impl DecoderLayerOutput {
     fn add(self) -> Result<Tensor> {
+        if let Some((read, output)) = &self.pending {
+            return read.write_back(&self.residual, output);
+        }
         match self.branch {
             Some(branch) => branch + self.residual,
             None => Ok(self.residual),
@@ -866,6 +876,13 @@ impl DecoderLayer {
         let residual = x;
         let normalized_storage;
         let (input, hyper) = match (&self.norms, normalized_x) {
+            (_, Some(PreparedLayerInput::Hyper(read))) => {
+                normalized_storage = read.input.clone();
+                (
+                    AttentionInput::Dense(&normalized_storage),
+                    Some(read.clone()),
+                )
+            }
             (_, Some(PreparedLayerInput::Dense(normalized))) => {
                 (AttentionInput::Dense(normalized), None)
             }
@@ -909,15 +926,23 @@ impl DecoderLayer {
                 Ok(DecoderLayerOutput {
                     branch: Some(ffn_out),
                     residual: x,
+                    pending: None,
                 })
             }
             (LayerNorms::Hyper { mlp, .. }, Some(read)) => {
-                let x = read.write_back(read.streams_in(), mixer_out)?;
-                let read = mlp.read(&x)?;
+                let (x, read) = mlp.read_written(&read, read.streams_in(), mixer_out)?;
                 let ffn_out = self.mlp.forward(&read.input)?;
+                if super::hyper::defers_write_back(&x) {
+                    return Ok(DecoderLayerOutput {
+                        branch: None,
+                        residual: x,
+                        pending: Some((read, ffn_out)),
+                    });
+                }
                 Ok(DecoderLayerOutput {
                     branch: None,
                     residual: read.write_back(&x, &ffn_out)?,
+                    pending: None,
                 })
             }
             _ => inference_tensor::bail!(
@@ -949,6 +974,11 @@ impl DecoderLayer {
         let normalized_storage;
         let mut hyper = None;
         let (normalized_x, quantized_x) = match (&self.norms, normalized_x) {
+            (_, Some(PreparedLayerInput::Hyper(read))) => {
+                normalized_storage = read.input.clone();
+                hyper = Some(read.clone());
+                (&normalized_storage, None)
+            }
             (_, Some(PreparedLayerInput::Dense(normalized))) => (normalized, None),
             (
                 _,
@@ -3865,6 +3895,20 @@ impl Qwen3_5TextModel {
                         &embeds[i],
                     )?;
                     normalized_x = None;
+                } else if let Some(((read, output), next)) = layer_output.pending.as_ref().zip(
+                    // a layer's n-gram embeddings join its input before the read, so it reads the written streams
+                    self.layers
+                        .get(i + 1)
+                        .filter(|next| next.ple.is_none())
+                        .and_then(|next| match &next.norms {
+                            LayerNorms::Hyper { attention, .. } => Some(attention),
+                            LayerNorms::Rms { .. } => None,
+                        }),
+                ) {
+                    let (written, read) =
+                        next.read_written(read, &layer_output.residual, output)?;
+                    xs = written;
+                    normalized_x = Some(PreparedLayerInput::Hyper(read));
                 } else {
                     let next_layer = self.layers.get(i + 1);
                     let next_norm = match next_layer {

@@ -1,0 +1,64 @@
+#version 450
+// hyper_main.glsl's INJECT_ADD then GROUP_NORM over its result in one pass, as a block's write-back feeds the next
+// block's read: a workgroup a (stream, row), its group the stream's `hidden` values; new = streams + output[row, h]
+// * inject[row, s] is written, and kept in registers for its RMS and the normed copy times `scale`.
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer A { float streams[]; };
+layout(std430, binding = 1) readonly buffer B { float block_out[]; };
+layout(std430, binding = 2) readonly buffer C { float inject[]; };
+layout(std430, binding = 3) readonly buffer D { float scale[]; };
+layout(std430, binding = 4) writeonly buffer O { float streams_out[]; };
+layout(std430, binding = 5) writeonly buffer N { float normed[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint streams;
+    uint hidden;
+    float eps;
+    uint a_off;
+    uint b_off;
+    uint c_off;
+    uint d_off;
+} pc;
+
+const uint THREADS = 256;
+// values a thread holds: `hidden` up to THREADS * VALS (ops::HYPER_INJECT_NORM_MAX_HIDDEN)
+const uint VALS = 16;
+
+shared float partial[THREADS];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint s = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint base = (row * pc.streams + s) * pc.hidden;
+    float w = inject[pc.c_off + row * pc.streams + s];
+    float v[VALS];
+    float ss = 0.0;
+    [[unroll]] for (uint j = 0; j < VALS; j++) {
+        uint h = t + j * THREADS;
+        v[j] = 0.0;
+        if (h < pc.hidden) {
+            v[j] = streams[pc.a_off + base + h] + block_out[pc.b_off + row * pc.hidden + h] * w;
+            streams_out[base + h] = v[j];
+            ss += v[j] * v[j];
+        }
+    }
+    partial[t] = ss;
+    barrier();
+    [[unroll]] for (uint half_ = THREADS / 2; half_ > 0; half_ >>= 1) {
+        if (t < half_) {
+            partial[t] += partial[t + half_];
+        }
+        barrier();
+    }
+    float inv = inversesqrt(partial[0] / float(pc.hidden) + pc.eps);
+    [[unroll]] for (uint j = 0; j < VALS; j++) {
+        uint h = t + j * THREADS;
+        if (h < pc.hidden) {
+            normed[base + h] = v[j] * inv * scale[pc.d_off + s * pc.hidden + h];
+        }
+    }
+}
