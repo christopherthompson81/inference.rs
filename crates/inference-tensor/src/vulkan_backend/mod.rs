@@ -4097,6 +4097,60 @@ mod tests {
                 Box::new(|_| matmul.forward(&xs)),
             )?;
         }
+        // the hyper-connection read's paired exact Q8_0 matvec (256 + 4 rows of 8192), and the shared expert's GLU
+        let q8 = |rows: usize, cols: usize| -> Result<BlockWeight> {
+            let w = Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?;
+            let q = QTensor::quantize(&w, GgmlDType::Q8_0)?;
+            BlockWeight::new(&vk, BlockKind::Q8_0, (1, rows, cols), &q.data()?)
+        };
+        let (down, inject) = (q8(256, 8192)?, q8(4, 8192)?);
+        let xs = x(8192, 1)?;
+        time(
+            "exact q8_0 256+4 x 8192 (pair)",
+            260 * 8192 / 32 * 34,
+            Box::new(|_| {
+                Ok(down
+                    .mat_vec_exact_pair(&inject, Some(0.25), &xs)?
+                    .expect("paired")
+                    .0)
+            }),
+        )?;
+        let (gate, up) = (q8(512, 2048)?, q8(512, 2048)?);
+        let xs = x(2048, 1)?;
+        time(
+            "glu q8_0 2 x 512x2048 (shared expert)",
+            2 * 512 * 2048 / 32 * 34,
+            Box::new(|_| {
+                Ok(gate
+                    .glu_mat_vec(&up, &xs, crate::vulkan::GluAct::Silu)?
+                    .expect("glu"))
+            }),
+        )?;
+        // a decode token's routing (Qwen4: softmax over 256, top 8, renormalized), and a 4-value op as the floor
+        let logits = x(256, 1)?;
+        let route = crate::vulkan::Route {
+            logits: &logits,
+            selection_bias: None,
+            top_k: 8,
+            score_fn: crate::vulkan::RouterFn::Softmax,
+            weight_fn: crate::vulkan::RouterFn::Raw,
+            renormalize: true,
+            norm_min: 0.0,
+            output_scale: 1.0,
+            clip: None,
+        };
+        time(
+            "router 256 top 8",
+            256 * 4,
+            Box::new(|_| Ok(crate::vulkan::moe_router(&route)?.0)),
+        )?;
+        let tiny = x(4, 1)?;
+        let op = crate::vulkan::HyperOp::InjectWeights { scale: 0.25 };
+        time(
+            "hyper 4 values (floor)",
+            16,
+            Box::new(|_| crate::vulkan::hyper(op, &tiny, &tiny, &tiny)),
+        )?;
         Ok(())
     }
 

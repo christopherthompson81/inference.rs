@@ -68,7 +68,7 @@ layout(push_constant) uniform PushConstants {
 const uint THREADS = MATVEC_THREADS;
 const uint QK = 32;
 #ifndef MATVEC_ROWS
-#define MATVEC_ROWS 4
+#define MATVEC_ROWS 2
 #endif
 const uint ROWS = MATVEC_ROWS;
 const uint MAX_M = 8;

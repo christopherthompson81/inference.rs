@@ -9,7 +9,7 @@ use crate::{Error, Recorder, Result, shaders};
 // values a block of the 32-value types holds
 pub(crate) const BLOCK_VALUES: usize = 32;
 // rows one matvec workgroup takes (the shader's `ROWS`), and the most workgroups one grid dimension holds
-const MATVEC_ROWS: usize = 4;
+const MATVEC_ROWS: usize = 2;
 // rows from this long take the 64-thread build where one exists (780M: Q4_0 2816 x 8192 181 -> 169 us, Q8_0 2688 x
 // 4096 161 -> 146; Q6_K's 262144 x 2816 head and the shorter rows run as fast or faster at 32)
 const MATVEC_LONG_COLS: usize = 4096;
