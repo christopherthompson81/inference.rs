@@ -477,3 +477,30 @@ the host becomes the bound again (iGPU).
 
 Also seen: `inference-vulkan memory::tests::two_streams_record_at_once` hung once for 12+ minutes inside a full
 `--vulkan` run (killed); alone it passes in 0.4 s three times out of three. A pre-existing intermittent deadlock.
+
+## Run 22 - 2026-12-08 00:30
+
+Question: why do the matvecs read at ~400-500 GB/s? The block decodes read their weights as 16-bit loads
+(`uint16_t w[]`, a 32-bit word as two of them), so a lane's 32 values of IQ4_XS cost 8 loads for 16 bytes of
+nibbles, Q4_K 16 for 32 bytes, Q5_K 32 for 64 (nibbles and fifth bits): load instructions, not bytes, bound them.
+Those bytes sit aligned in their blocks (136-byte IQ4_XS: 8-byte; 144-byte Q4_K and 176-byte Q5_K: 16-byte).
+
+Change: `wide_words.glsl` aliases the weights' binding as 16- and 8-byte words; `words4(at)` reads four words in one
+16-byte load or two 8-byte ones as `at` allows (u16s otherwise, and in the GLU kernels that pick between two
+weights). IQ4_XS takes `words4_8`, always the two 8-byte loads: its sub-blocks alternate in 16-byte alignment
+between neighbouring lanes, and the branch split the warp (17.9 us with `words4` against 16.6 with `words4_8`).
+The bench, master (#1157) -> wide:
+```
+moe iq4_xs 1024x2048 (gate+up)   18.4 -> 16.6-16.8 us   ~485 -> ~535 GB/s
+moe q4_k 2048x512 (down)         12.1 -> 9.9-10.1        ~390 -> ~470
+q5_k 8192x2048                   23.0 -> 19.7-20.1       ~500 -> ~580
+q5_k 4096x2048                   ~11.3 -> 9.6-10.0       ~470 -> ~590
+```
+The same bytes reach the same arithmetic, so greedy 600 tokens are identical. `ab.sh 3` against #1157:
+```
+round 1 master:  95.8 101.5   wide: 103.7 104.0
+round 2 master:  99.2 100.5   wide: 103.2 107.7
+round 3 master: 104.1 103.9   wide: 104.3  99.1
+```
+100.8 -> 103.7 tok/s (+2.9%), the kernels' own ~0.28 ms a token. Q8_0 (34-byte blocks) and Q6_K (210) are not
+4-byte aligned in their blocks and keep the u16 reads.
