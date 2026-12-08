@@ -828,3 +828,42 @@ The kernel sits at a local optimum of this shape: workgroup-scope cm2 matrices a
 loads that cannot overlap compute (no registers or shared memory to stage the next tile). CUDA's fattn gets there with
 warp-level MMA and multi-stage cp.async pipelines; the Vulkan counterpart would be a subgroup-scope (KHR) kernel with
 its own staging pipeline, a rewrite with an uncertain payoff (Run 27's KHR kernel was 6 TFLOPS).
+
+## Run 35 - 2026-12-08 14:00
+
+Contrast against CUDA's 12K prefill (`cu_pf.sqlite`), from the cm2 build's clean profile (F16 cache, every expert
+resident; Run 30) adjusted for Runs 31-32 by their own measurements (ms a prefill; per-dispatch times include overlap):
+```
+category                      Vulkan   CUDA   excess
+MoE + dense quant matmuls     ~1,800   1,334   ~+460  (expert IQ4_XS cm2 ~24 TOPS vs dense Q4_0 ~53; moe_gather_f16 71,
+                                                        moe_sort 18: CUDA's mmq reads routes in place)
+attention                       ~700     321   ~+380  (Runs 33-34)
+f32 matmuls + hyper ops          877     520    +357  (the hyper-connection mixes: matmul_f32_cm64 / _dot, `hyper`)
+GDN                              475     320    +155  (ssm_conv_prompt 122 vs causal_conv1d 16)
+norms + router                    66       4     +62
+copies/casts/elementwise         183     376    -193
+```
+A fresh profile of master failed to measure the same thing: the desktop's VRAM (now ~1.65 GB, Chrome's GPU process
+~580 MB) tips the loader into a q3 cache with 252 of 256 experts a layer cached (`MoE experts leave the GPU`), even at
+a 9-13K context some of the time, and that swaps in the quantized attention kernel and the host expert stack. Benches
+must check the log's `KV cache type` (the scripts now wait for the LAN server's memory to free, not a fixed 8 s).
+
+`ssm_conv_prompt.comp` tiled: a workgroup 64 channels x 64 tokens (grid channels x tiles x rows; a 4,096-token call
+8,192 workgroups, was 128), each lane 16 consecutive tokens with the window in registers (weights and window
+right-aligned in 8 registers, all indices constant), so x is read once. Only the first tile reads the pool, so it
+writes the new window after its barrier. `vulkan_gdn_conv_matches_the_cpu` gains 150 tokens (three tiles, the last
+partial). ~8K prefill (`prefill.py 34000`, 9,216 context), F16 rounds only (tok/s):
+```
+master:     3023 2834 2312
+tiled conv: 3079 2972 2846
+```
++2% / +5% / +23%: the third prompt (7,344 tokens) was slow on master again, as 11,454 was at 12K (the old kernel's
+length-dependent slowness; Run 34's unexplained slow master rounds were likely this, not the bench).
+
+Expert matmuls at Qwen's real shape: `expert_matmul_throughput`'s Qwen rows now route a 4,096-token chunk over 256
+experts (~128 routes an expert; the Gemma rows keep 512 tokens over 128, ~32 an expert, which is what read ~24 TOPS in
+Run 31). Gather, sort and matmul together: IQ4_XS gate/up 1024 x 2048 2.89 ms a call, 47.6 int8 TOPS; Q4_K down
+2048 x 512 1.80 ms, 38.3 TOPS (dense Q4_0 on cm2: ~53). ~420 ms a 12K prefill (90 calls each): not the structural gap
+the profile's overlap-inflated ~700 suggested. The rest of the matmul gap is f16 cm2 (~50 TOPS) against CUDA's int8
+mmq; an int8 matrix-core path on NVIDIA (KHR cooperative matrix s8, today enabled only on RDNA3) is the lever there,
+a large one.

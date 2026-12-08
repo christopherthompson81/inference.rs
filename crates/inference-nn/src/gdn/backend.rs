@@ -2408,6 +2408,8 @@ mod tests {
             (2, 13, RecurrentBatchKind::Prefill),
             // shorter than the kernel: the new window keeps old pool entries
             (2, 2, RecurrentBatchKind::Prefill),
+            // past one 64-token tile of the prompt kernel, the last tile partial
+            (2, 150, RecurrentBatchKind::Prefill),
         ] {
             let x = Tensor::from_vec(
                 patterned(batch * seq * dims.conv_dim, 1, 0.5, 0.0),

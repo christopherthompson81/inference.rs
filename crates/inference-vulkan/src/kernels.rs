@@ -2778,8 +2778,11 @@ mod tests {
         let Some(context) = context() else {
             return Ok(());
         };
+        // the Gemma-sized layers' expert count and prompt; Qwen's run its 256 experts over a 4,096-token chunk
         const EXPERTS: usize = 128;
         const TOKENS: usize = 512;
+        const QWEN_EXPERTS: usize = 256;
+        const QWEN_TOKENS: usize = 4096;
         const PROMPT_K: usize = 6;
         const REPEATS: usize = 20;
         const BATCH: usize = 40;
@@ -2794,34 +2797,58 @@ mod tests {
         // a hybrid MoE's up (one activation row a token's routes) and down (a row a route) projections, then Gemma 4
         // 26B-A4B's fused gate/up and down over 8 routes (drawn uniformly: PROMPT_ROUTES is a 6-route layer's), then
         // Qwen3.6 35B-A3B's (IQ4_XS gate/up, Q4_K down)
-        for (ty, rows, cols, k, x_div) in [
-            (BlockType::Q5_0, 1856usize, 2688usize, PROMPT_K, PROMPT_K),
-            (BlockType::Q4_0, 1856, 2688, PROMPT_K, PROMPT_K),
-            (BlockType::Q4_0, 2688, 1856, PROMPT_K, 1),
-            (BlockType::Q4_0, 1408, 2816, 8, 8),
-            (BlockType::Q4_0, 2816, 704, 8, 1),
-            (BlockType::IQ4XS, 1024, 2048, 8, 8),
-            (BlockType::Q4K, 2048, 512, 8, 1),
+        for (ty, rows, cols, k, x_div, experts, tokens) in [
+            (
+                BlockType::Q5_0,
+                1856usize,
+                2688usize,
+                PROMPT_K,
+                PROMPT_K,
+                EXPERTS,
+                TOKENS,
+            ),
+            (
+                BlockType::Q4_0,
+                1856,
+                2688,
+                PROMPT_K,
+                PROMPT_K,
+                EXPERTS,
+                TOKENS,
+            ),
+            (BlockType::Q4_0, 2688, 1856, PROMPT_K, 1, EXPERTS, TOKENS),
+            (BlockType::Q4_0, 1408, 2816, 8, 8, EXPERTS, TOKENS),
+            (BlockType::Q4_0, 2816, 704, 8, 1, EXPERTS, TOKENS),
+            (
+                BlockType::IQ4XS,
+                1024,
+                2048,
+                8,
+                8,
+                QWEN_EXPERTS,
+                QWEN_TOKENS,
+            ),
+            (BlockType::Q4K, 2048, 512, 8, 1, QWEN_EXPERTS, QWEN_TOKENS),
         ]
         .into_iter()
         .enumerate()
         .filter(|(i, _)| std::env::var(BENCH_SHAPE_ENV).map_or(true, |v| v == i.to_string()))
         .map(|(_, shape)| shape)
         {
-            let len = EXPERTS * len(ty, rows, cols);
+            let len = experts * len(ty, rows, cols);
             let mut pages = Pages::new(len);
-            weights(ty, pages.bytes(), EXPERTS * rows, cols);
+            weights(ty, pages.bytes(), experts * rows, cols);
             let weights: Arc<dyn Bound> =
                 Arc::new(Buffer::with_bytes(&context, &pages.bytes()[..len])?);
-            let slots = TOKENS * k;
+            let slots = tokens * k;
             let mut id_bytes = vec![0u8; slots * 4];
             if std::env::var_os(BENCH_EVEN_ENV).is_some() || k != PROMPT_K {
                 let mut state = 0x9e37_79b9u32;
-                for t in 0..TOKENS {
+                for t in 0..tokens {
                     let mut picked = Vec::new();
                     while picked.len() < k {
                         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                        let e = (state >> 8) as usize % EXPERTS;
+                        let e = (state >> 8) as usize % experts;
                         if !picked.contains(&e) {
                             picked.push(e);
                         }
@@ -2832,11 +2859,11 @@ mod tests {
                     }
                 }
             } else {
-                // route i to token i % TOKENS: an expert's (at most TOKENS) routes land on distinct tokens
+                // route i to token i % tokens: an expert's (at most tokens) routes land on distinct tokens
                 let mut i = 0;
                 for (e, &count) in PROMPT_ROUTES.iter().enumerate() {
                     for _ in 0..count {
-                        let slot = (i % TOKENS) * k + i / TOKENS;
+                        let slot = (i % tokens) * k + i / tokens;
                         id_bytes[slot * 4..slot * 4 + 4].copy_from_slice(&(e as u32).to_le_bytes());
                         i += 1;
                     }
@@ -2854,12 +2881,12 @@ mod tests {
             )?);
             let routing = Arc::new(Buffer::new(
                 &context,
-                crate::MoeMatVec::routing_bytes(slots, EXPERTS),
+                crate::MoeMatVec::routing_bytes(slots, experts),
             )?);
             let op = crate::MoeMatVec {
                 ty,
                 weights: &weights,
-                experts: EXPERTS,
+                experts,
                 rows,
                 cols,
                 slots,

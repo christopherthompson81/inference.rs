@@ -1307,6 +1307,7 @@ pub(crate) const CONV_STEP_PUSH_BYTES: u32 = 10 * 4;
 const CONV_PROMPT_MIN_SEQ: usize = 2;
 const CONV_PROMPT_MAX_KERNEL: usize = 8;
 const CONV_PROMPT_CHANNELS: usize = 64;
+const CONV_PROMPT_TOKENS: usize = 64;
 pub(crate) const SHORT_CONV_STEP_PUSH_BYTES: u32 = 12 * 4;
 pub(crate) const ROW_NORM_BINDINGS: usize = 3;
 pub(crate) const ROW_NORM_PUSH_BYTES: u32 = 8 * 4;
@@ -1599,8 +1600,8 @@ impl Recorder<'_> {
         if op.seq >= CONV_PROMPT_MIN_SEQ && op.kernel <= CONV_PROMPT_MAX_KERNEL {
             let groups = [
                 op.channels.div_ceil(CONV_PROMPT_CHANNELS) as u32,
+                op.seq.div_ceil(CONV_PROMPT_TOKENS) as u32,
                 op.batch as u32,
-                1,
             ];
             let kernels = &self.context.kernels;
             kernels

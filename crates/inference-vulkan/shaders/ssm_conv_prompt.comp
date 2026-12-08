@@ -1,7 +1,9 @@
 #version 450
-// ssm_conv_step.comp over a whole prompt at once: a workgroup takes CH channels of one batch row, its token lanes
-// spread over the tokens, each output silu(bias + sum_j w_j e_{t+j}) over the row's window e (the pool's last
-// kernel - 1 inputs, then x). The pool takes the last `kernel` entries of e once every lane has read the old ones.
+// ssm_conv_step.comp over a whole prompt at once: a workgroup takes CH channels of one batch row over a tile of TT
+// tokens, each of its LANES lanes TT / LANES consecutive tokens with the window in registers; an output is
+// silu(bias + sum_j w_j e_{t+j}) over the row's window e (the pool's last kernel - 1 inputs, then x). Only the first
+// tile reads the pool, so it also writes the new one (the last `kernel` entries of e) once its lanes have read it:
+// a prompt longer than a tile takes them from x alone.
 #extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 256) in;
@@ -27,8 +29,11 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 const uint PAD_SLOT = 0x7fffffffu;
+// ops::CONV_PROMPT_CHANNELS and ops::CONV_PROMPT_TOKENS
 const uint CH = 64;
+const uint TT = 64;
 const uint LANES = 256 / CH;
+const uint RUN = TT / LANES;
 // the widest kernel this takes (ops::CONV_PROMPT_MAX_KERNEL)
 const uint MAX_K = 8;
 
@@ -43,29 +48,45 @@ float window(uint i) {
 void main() {
     ch = gl_WorkGroupID.x * CH + gl_LocalInvocationID.x % CH;
     uint lane = gl_LocalInvocationID.x / CH;
-    b = gl_WorkGroupID.y;
+    uint tile = gl_WorkGroupID.y;
+    b = gl_WorkGroupID.z;
     uint slot = slots[pc.slots_off + b];
     bool live = ch < pc.channels;
+    uint t0 = tile * TT + lane * RUN;
+    uint t_end = min(t0 + RUN, pc.seq);
     if (slot > PAD_SLOT) {
-        for (uint t = lane; live && t < pc.seq; t += LANES) {
+        for (uint t = t0; live && t < t_end; t++) {
             o[(b * pc.seq + t) * pc.channels + ch] = 0.0;
         }
         return;
     }
     w0 = pc.pool_off + (slot * pc.channels + ch) * pc.kernel;
+    // weights and window right-aligned in MAX_K registers (the newest entry last), so every index is a constant
     float w[MAX_K];
-    [[unroll]] for (uint j = 0; j < MAX_K; j++) {
-        w[j] = live && j < pc.kernel ? weight[pc.weight_off + ch * pc.kernel + j] : 0.0;
+    [[unroll]] for (uint i = 0; i < MAX_K; i++) {
+        uint j = i + pc.kernel - MAX_K;
+        w[i] = live && i + pc.kernel >= MAX_K ? weight[pc.weight_off + ch * pc.kernel + j] : 0.0;
     }
     float b0 = live && pc.has_bias != 0 ? bias[pc.bias_off + ch] : 0.0;
-    for (uint t = lane; live && t < pc.seq; t += LANES) {
+    // as after the token before t0: entry i is e_{t0 + kernel - 1 - MAX_K + i}
+    float win[MAX_K];
+    [[unroll]] for (uint i = 0; i < MAX_K; i++) {
+        win[i] = live && t0 < t_end && i + pc.kernel > MAX_K
+            ? window(t0 + pc.kernel - 1 + i - MAX_K) : 0.0;
+    }
+    for (uint t = t0; live && t < t_end; t++) {
+        [[unroll]] for (uint i = 0; i + 1 < MAX_K; i++) {
+            win[i] = win[i + 1];
+        }
+        win[MAX_K - 1] = window(t + pc.kernel - 1);
         float sum = b0;
-        [[unroll]] for (uint j = 0; j < MAX_K; j++) {
-            if (j < pc.kernel) {
-                sum = fma(w[j], window(t + j), sum);
-            }
+        [[unroll]] for (uint i = 0; i < MAX_K; i++) {
+            sum = fma(w[i], win[i], sum);
         }
         o[(b * pc.seq + t) * pc.channels + ch] = sum / (1.0 + exp(-sum));
+    }
+    if (tile != 0) {
+        return;
     }
     // the new window reads old pool entries when the prompt is shorter than the kernel
     float last[MAX_K];
