@@ -778,3 +778,27 @@ order move a single window's PPL by ~0.2%, so the Vulkan/CUDA PPL gap (~0.7-0.9%
 Wider key tiles, dropped: BC 64 with K and V staged one after the other in the same shared memory (both at once pass
 48 KB), the tile's end masked (spans are whole 32-position tiles): attention bench (256 x 12,288, h256) 2.96 -> 3.49 ms
 (17.2 -> 14.6 TFLOPS).
+
+## Run 33 - 2026-12-08 10:45
+
+Where `paged_prefill_cm2`'s time goes, by removing one part at a time (attention bench 256 x 12,288, h256, in
+`vulkan_decode_matvec_bandwidth`; results wrong, timing only):
+```
+base                                        3.00 ms  17.0 TFLOPS
+no kept-bit / causal mask callback          2.68     19.0
+no O rescale (o * em_wide)                  2.87     17.8
+no K/V global loads (tiles staged as 0)     1.19     42.9
+no P V product                              3.02     16.9
+no row max / smear reductions               3.40     15.0   (slower: inf/NaN arithmetic, as Run 27 saw)
+no row sum (P x ones)                       3.13     16.3
+```
+The K/V loads are the time. Attempts, all dropped:
+- K lanes over consecutive positions of one 8-dims group (the paged layout's contiguous run) instead of over dims:
+  2.92 ms (~3%, within drift);
+- all of a tile's loads into registers before any store: 3.58 (worse);
+- 16-byte K and V loads (uvec4, half the load instructions): 3.07.
+Driver stats (Run 29's tool): 255 registers, 48 KB shared (the cm2 matrices take shared memory of their own beyond the
+37 KB of staging), so two workgroups an SM and no registers to prefetch the next tile. Each 64-pair workgroup reads the
+whole context's K and V (~12.6 MB at 12K); more reuse needs more rows a workgroup, and the 64 x 256 f32 O accumulator
+already fills the register budget. Next for attention is a different shape (f16 O as llama.cpp's cm2 flash attention
+keeps it, freeing registers for 128 pairs or a prefetch), not more staging tweaks.
