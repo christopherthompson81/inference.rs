@@ -90,6 +90,12 @@ pub const SKIP_ROUTE: u32 = u32::MAX;
 #[cfg(feature = "vulkan")]
 const _: () = assert!(SKIP_ROUTE == inference_vulkan::MOE_SKIP_ROUTE);
 
+/// The `bits` a Vulkan NVFP4 KV cache reports (inference_paged_attn's `kv_quant::NVFP4_BITS`).
+pub const NVFP4_KV_BITS: u32 = 16;
+
+#[cfg(feature = "vulkan")]
+const _: () = assert!(NVFP4_KV_BITS == inference_vulkan::NVFP4_BITS);
+
 /// `values` written into a contiguous u32 Vulkan tensor from element `at`, ordered on the stream after the work recorded
 /// before it, in place: a table later work reads.
 pub fn write_u32(t: &Tensor, at: usize, values: &[u32]) -> Result<()> {

@@ -142,3 +142,34 @@ q4       22.3 s (2541)            11.19 ms           (89.3 tok/s)
 Finding: prefill over the host is ~10% faster at 4.5 bits (staging each chunk's prefix copies half the bytes); decode
 is level, as Run 99 of the Qwen4 doc predicts (the VRAM block cache already hides the bus). NVFP4 and q4 cost the same
 at the same size; the case for NVFP4 is the model's trained format, not speed.
+
+## Run 7 - 2026-12-08 19:30
+
+NVFP4 KV cache on Vulkan: `kv_quant.glsl` takes NVFP4 rows at `bits` NVFP4_BITS (16, as CUDA's cache reports): the
+readers (`QUANT_READER`, the matrix-core prefill builds' `QUANT_TILE`) decode a code and its scale through f16 bit
+placement (an E2M1 code's 3 bits read as 2^-14 of its value, an E4M3 byte's 7 as 2^-8), and the quantizing write
+(`paged_cache_write_quant.comp`) gives each thread four 16-value groups: bf16-rounded inputs, the absmax / 6 scale
+rounded to E4M3 (nearest even, subnormals included), codes by nvfp4_quantize's midpoints, an infinite or NaN group's
+scale the E4M3 NaN. The cache is HND I16 rows as on CUDA (`cache_engine`'s Vulkan HND layouts take NVFP4 layers), no
+rotation (`CacheShape::rotated`), the QSA decode gather copies its 16-bit units; `--pa-cache-type nvfp4` is no longer
+CUDA's alone.
+
+Tests: `vulkan_nvfp4_cache_rows_match_the_reference` (the write against nvfp4_quantize byte for byte: scattered
+slots, a skipped one, zero, tiny (subnormal scale), wide and NaN groups) and `vulkan_quantized_cache_scores_as_its_
+dequantized_rows` with an NVFP4 case (prefill and decode against the dequantized rows).
+
+PPL, Qwen4-35B-A3B UD-IQ4_XS, 12,288-token window (`--llama-cpp-ctx 12288`): F16 7.3519, NVFP4 7.3515, q4 7.3369.
+(The first NVFP4 run failed: the Vulkan HND layout only took `Quant` layers, so NVFP4 ones fell to vLLM's 5-D float
+layout as I16.) ~8K prefill and 400-token decode, alternated (tok/s):
+```
+            prefill 8,168 / 7,756        decode
+F16         3165 3078 | 3181 3026       104.2 | 96.6
+NVFP4       2614 2576 | 2545 2563       100.2 | 97.6
+```
+Decode level; prefill ~18% slower: quantized caches take `paged_prefill_cm_wide_quant` (the KHR kernel), not the
+cm2 one (Run 27 of the Vulkan Qwen4 doc). A cm2 build reading NVFP4 (or any quantized) rows in its staging would
+remove that.
+
+Aside, a separate bug: Vulkan perplexity runs with a q4 cache (and buffers spilled to host memory) end in glibc heap
+corruption ("corrupted double-linked list", "double free or corruption") at exit about one run in three, on builds
+from before today's changes too (#1167's) as well as master; F16 runs did not show it.
