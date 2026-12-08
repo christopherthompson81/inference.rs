@@ -101,6 +101,9 @@ pub(super) struct SparseMoeBlock {
     shared_expert: Mlp,
     shared_expert_gate: Linear,
     shared_expert_gate_lora: Option<Arc<inference_quant::LoraSiteHandle>>,
+    // on Vulkan, the router's rows and the shared-expert gate's as one weight (`gate` and `shared_expert_gate` are
+    // views of it): a decode step takes both from one product, a dispatch and a barrier fewer a layer
+    router_and_gate: Option<Box<Linear>>,
     num_experts_per_tok: usize,
     norm_topk_prob: bool,
 }
@@ -152,11 +155,27 @@ impl SparseMoeBlock {
         if loading_isq {
             seg_w = seg_w.to_device(&layer_device)?;
         }
-        let shared_expert_gate = Linear::new(seg_w, None);
         let shared_expert_gate_lora = inference_quant::register_dynamic_lora_site(
-            &shared_expert_gate_vb.set_device(layer_device),
+            &shared_expert_gate_vb.set_device(layer_device.clone()),
             inference_quant::LoraLinearSpec::replicated(cfg.hidden_size, 1),
         )?;
+        let router_weight = gate.weight();
+        let joinable = layer_device.is_vulkan()
+            && router_weight.device().same_device(seg_w.device())
+            && router_weight.dtype() == seg_w.dtype()
+            && gate.bias().is_none()
+            && gate_lora.is_none()
+            && shared_expert_gate_lora.is_none();
+        let (gate, shared_expert_gate, router_and_gate) = if joinable {
+            let joined = Tensor::cat(&[router_weight, &seg_w], 0)?;
+            (
+                Linear::new(joined.narrow(0, 0, cfg.num_experts)?, None),
+                Linear::new(joined.narrow(0, cfg.num_experts, 1)?, None),
+                Some(Box::new(Linear::new(joined, None))),
+            )
+        } else {
+            (gate, Linear::new(seg_w, None), None)
+        };
 
         Ok(Self {
             gate,
@@ -165,6 +184,7 @@ impl SparseMoeBlock {
             shared_expert,
             shared_expert_gate,
             shared_expert_gate_lora,
+            router_and_gate,
             num_experts_per_tok: cfg.num_experts_per_tok,
             norm_topk_prob: cfg.norm_topk_prob,
         })
@@ -174,8 +194,24 @@ impl SparseMoeBlock {
         let (b_size, seq_len, hidden_dim) = xs.dims3()?;
         let xs_flat = xs.reshape(((), hidden_dim))?;
 
-        let router_logits =
-            inference_tensor::vulkan::exact_f32_products(|| small_rows(&self.gate, &xs_flat))?;
+        // Vulkan sums the experts and the gated shared expert in one op, so the closure leaves the gate to it
+        let fused = xs.device().is_vulkan() && xs.dtype() == inference_tensor::DType::F32;
+        // one token's router logits and shared-expert gate from one product (its row contiguous, so both are views)
+        let joined = match &self.router_and_gate {
+            Some(joined) if fused && xs_flat.dim(0)? == 1 => {
+                Some(inference_tensor::vulkan::exact_f32_products(|| {
+                    small_rows(joined, &xs_flat)
+                })?)
+            }
+            _ => None,
+        };
+        let experts = self.gate.weight().dim(0)?;
+        let router_logits = match &joined {
+            Some(joined) => joined.narrow(1, 0, experts)?,
+            None => {
+                inference_tensor::vulkan::exact_f32_products(|| small_rows(&self.gate, &xs_flat))?
+            }
+        };
         let router_logits = match &self.gate_lora {
             Some(site) => inference_quant::apply_dynamic_lora_delta(site, &xs_flat, router_logits)?,
             None => router_logits,
@@ -195,13 +231,14 @@ impl SparseMoeBlock {
             None,
         )?;
 
-        // Vulkan sums the experts and the gated shared expert in one op, so the closure leaves the gate to it
-        let fused = xs.device().is_vulkan() && xs.dtype() == inference_tensor::DType::F32;
         let mut gate_logits = None;
         // the shared expert runs while offloaded experts' misses are on the CPU
         let mut shared = || -> Result<Tensor> {
             let shared_out = self.shared_expert.forward(xs)?;
-            let shared_gate = small_rows(&self.shared_expert_gate, &xs_flat)?;
+            let shared_gate = match &joined {
+                Some(joined) => joined.narrow(1, experts, 1)?,
+                None => small_rows(&self.shared_expert_gate, &xs_flat)?,
+            };
             let shared_gate = match &self.shared_expert_gate_lora {
                 Some(site) => {
                     inference_quant::apply_dynamic_lora_delta(site, &xs_flat, shared_gate)?

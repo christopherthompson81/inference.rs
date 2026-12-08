@@ -915,3 +915,27 @@ q4      2489 2474 2444 | 2521 2462 2478   3204 3058 2981 | 3182 3037 2975   (+24
 PPL (12,288 window): NVFP4 7.3515 -> 7.3551, q4 7.3369 -> 7.3789; on the new kernel q8 7.3321, q3 7.3459 (F16 7.3519).
 Not ordered by bits: one window's noise is ~+-0.4% here; correctness rests on the dequantized-reference test above.
 Greedy continuations differ from master's after a few words, both fluent.
+
+## Run 38 - 2026-12-08 23:30
+
+Decode again (master c4b799c15, eager: replay stays opt-in, Run 16). Profile of an 800-token decode, its middle 5 s
+window (~453 tokens at 90.6 tok/s under the profiler): ~9.3 ms of GPU a token in 1,339 dispatches, 1,088 of them under
+10 us. Per token: matmuls 6.05 ms (CUDA 5.55 in Run 26), hyper ops 1.12 (0.56), attention/QSA/cache 0.72 (0.27),
+GDN 0.48, router 0.39, norms and the rest 0.56. The many tiny dispatches (hyper_q8 155 a token at 2.4 us, map_q8 48,
+copies 39, cache row writes 38, rope 29) are each a barrier-separated link of the step's chain, which Run 16 found is
+the bound; Run 14 showed a link can cost more than its kernel.
+
+The MoE block's tail a layer: router logits (exact f32 dot, 256 x 2048), the shared-expert gate (another exact dot,
+1 x 2048, over the same input), top-k, the experts, the combine with the gated shared expert (`GatedAdd`). Change: on
+Vulkan the router's and the gate's rows are one weight (`SparseMoeBlock::router_and_gate`; `gate` and
+`shared_expert_gate` are views of it, so nothing is duplicated); a one-token step takes both from one product, the
+router reading the first 256 values in place and `GatedAdd` the 257th (the dot kernel's per-output reduction is the
+same, so the results are too). A dispatch and a barrier fewer a layer; multi-token steps (prompt, verify) keep the
+two products.
+
+Decode A/B against master's build, four alternated rounds of 800 tokens (tok/s):
+```
+master: 98.8 95.9 97.8 96.7     joined: 105.6 100.0 101.4 101.6
+```
+~97.3 -> ~102.2 (+5%), ahead every round; greedy continuation identical. Next links of the same kind (no work added to
+the kernel left): rope with the cache row writes, the copies.
