@@ -422,7 +422,8 @@ pub(crate) struct CoopKernels {
     // by BlockType, the same: the prompt matmul on NV_cooperative_matrix2
     mul_mm_cm2: Vec<Option<Pipeline>>,
     // the f16-cache, 256-wide-head prompt attention on NV_cooperative_matrix2
-    paged_prefill_cm2: Option<Pipeline>,
+    // f16 caches, then quantized ones
+    paged_prefill_cm2: Option<[Pipeline; 2]>,
     // by BlockType, where the device has int8 matrix cores in RDNA3's layout: the prompt matmul on them, and the
     // many-route expert matmul
     mul_mmq_cm: Vec<Option<Pipeline>>,
@@ -812,12 +813,17 @@ impl CoopKernels {
                     .iter()
                     .flat_map(|(_, builds)| builds.map(cm2_spec)),
             );
-            specs.push(PipelineSpec::new(
-                shaders::PAGED_PREFILL_CM2,
-                ops::PAGED_PREFILL_BINDINGS,
-                ops::PAGED_PREFILL_PUSH_BYTES,
-                "paged_prefill_cm2",
-            ));
+            for (spirv, name) in [
+                (shaders::PAGED_PREFILL_CM2, "paged_prefill_cm2"),
+                (shaders::PAGED_PREFILL_CM2_QUANT, "paged_prefill_cm2_quant"),
+            ] {
+                specs.push(PipelineSpec::new(
+                    spirv,
+                    ops::PAGED_PREFILL_BINDINGS,
+                    ops::PAGED_PREFILL_PUSH_BYTES,
+                    name,
+                ));
+            }
         }
         let mut built = Pipeline::build_all(device, cache, &specs)?.into_iter();
         let mut take = |n: usize| built.by_ref().take(n).collect::<Vec<_>>();
@@ -869,7 +875,8 @@ impl CoopKernels {
                 moe_mm_cm2[ty as usize] = Some(take(4).try_into().ok().expect("four tile widths"));
             }
         }
-        let paged_prefill_cm2 = if cm2 { take(1).pop() } else { None };
+        let paged_prefill_cm2: Option<[Pipeline; 2]> =
+            cm2.then(|| take(2).try_into().ok().expect("two cm2 prefill pipelines"));
         Ok(Self {
             mul_mmc,
             mul_mmcl,
@@ -915,9 +922,14 @@ impl CoopKernels {
 
     /// The cm2 prompt attention, where the device has it, for an f16 cache of 256-wide heads.
     pub(crate) fn paged_prefill_cm2(&self, shape: ops::CacheShape) -> Option<&Pipeline> {
-        (shape.f16 && shape.quant.is_none() && shape.head_size == ops::PREFILL_CM2_HEAD)
-            .then_some(self.paged_prefill_cm2.as_ref())
-            .flatten()
+        let [f16, quant] = self.paged_prefill_cm2.as_ref()?;
+        if shape.head_size != ops::PREFILL_CM2_HEAD {
+            return None;
+        }
+        match shape.quant {
+            Some(_) => Some(quant),
+            None => shape.f16.then_some(f16),
+        }
     }
 
     fn mul_mmc(&self, ty: BlockType) -> &Pipeline {
@@ -950,6 +962,7 @@ impl CoopKernels {
             .chain(&self.paged_prefill)
             .chain(self.moe_mm_cm2.iter().flatten().flatten())
             .chain(self.mul_mm_cm2.iter().flatten())
+            .chain(self.paged_prefill_cm2.iter().flatten())
         {
             // SAFETY: the caller's contract
             unsafe { pipeline.destroy(device) };
