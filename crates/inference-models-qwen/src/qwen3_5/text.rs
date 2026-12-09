@@ -3476,7 +3476,7 @@ impl Qwen3_5TextModel {
             .iter()
             .map(|ple| ple.decode_rows(window))
             .collect::<Result<Vec<_>>>()?;
-        let rows = Tensor::stack(&rows, 0)?.to_device(&self.device)?;
+        let rows = Tensor::stack(&rows, 0)?;
         let mut staged = self.ple_staged.lock().expect("staged PLE rows poisoned");
         let batch = window.rows.len();
         let buffer = match staged.buffers.get(&batch) {
@@ -3487,7 +3487,12 @@ impl Qwen3_5TextModel {
                 buffer
             }
         };
-        buffer.slice_set(&rows, 0, 0)?;
+        // rows gathered on the host go in by one staged write, not an upload and a copy
+        if rows.device().is_cpu() {
+            inference_tensor::vulkan::write_from_host(&[(&buffer, &rows)])?;
+        } else {
+            buffer.slice_set(&rows, 0, 0)?;
+        }
         staged.armed = Some(buffer);
         Ok(true)
     }
