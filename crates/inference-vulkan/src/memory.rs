@@ -346,17 +346,16 @@ impl Bound for ImportedMemory {
 pub struct Buffer {
     context: Arc<Context>,
     pub(crate) buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
     // null for device memory
     ptr: *mut u8,
     len: usize,
     capacity: u64,
-    // a pooled buffer's allocation; a buffer without one frees its own when it drops
+    // its allocation, which the batches using it retain: freed (or pooled) once the buffer and they have dropped it
     held: Option<Arc<Held>>,
+    // whether the allocation goes back to the pool when the buffer drops, rather than being freed
+    pooled: bool,
     // mapped and taken from the pool while batches recorded before it still held it: the CPU writes it on the stream
     early: AtomicBool,
-    // an unpooled buffer's last use (a pooled one's is its allocation's)
-    usage: Usage,
 }
 
 // SAFETY: the mapping is plain memory, and the Vulkan handles are only used through the context's synchronized calls
@@ -414,12 +413,7 @@ impl Buffer {
             pooled = take();
         }
         if let Some(held) = pooled {
-            let Allocation {
-                buffer,
-                memory,
-                ptr,
-                ..
-            } = held.allocation;
+            let Allocation { buffer, ptr, .. } = held.allocation;
             let early = !ptr.is_null() && !Held::idle(&held);
             // a larger class's allocation goes back to its own class
             let capacity = held.allocation.size;
@@ -427,13 +421,12 @@ impl Buffer {
             return Ok(Self {
                 context: context.clone(),
                 buffer,
-                memory,
                 ptr,
                 len,
                 capacity,
                 held: Some(held),
+                pooled: true,
                 early: AtomicBool::new(early),
-                usage: Usage::default(),
             });
         }
         Self::allocate(context, len, capacity, device_local, true)
@@ -539,36 +532,40 @@ impl Buffer {
             if device_local {
                 context.device_bytes.fetch_add(capacity, Ordering::Relaxed);
             }
-            let held = pooled.then(|| {
-                Arc::new(Held {
-                    context: Arc::downgrade(context),
-                    allocation: Allocation {
-                        buffer,
-                        memory,
-                        ptr,
-                        size: capacity,
-                    },
-                    usage: Usage::default(),
-                })
+            // unpooled too: a batch still copying into it keeps it from being freed under the copy
+            let held = Arc::new(Held {
+                context: Arc::downgrade(context),
+                allocation: Allocation {
+                    buffer,
+                    memory,
+                    ptr,
+                    size: capacity,
+                },
+                usage: Usage::default(),
             });
             Ok(Self {
                 context: context.clone(),
                 buffer,
-                memory,
                 ptr,
                 len,
                 capacity,
-                held,
+                held: Some(held),
+                pooled,
                 early: AtomicBool::new(false),
-                usage: Usage::default(),
             })
         }
     }
 
-    // what a command using it retains: its allocation where pooled, else the buffer
+    // its allocation, held until the buffer drops
+    fn held(&self) -> &Arc<Held> {
+        self.held
+            .as_ref()
+            .expect("a live buffer holds its allocation")
+    }
+
     /// Its memory's last use.
     pub(crate) fn usage(&self) -> &Usage {
-        self.held.as_ref().map_or(&self.usage, |held| &held.usage)
+        &self.held().usage
     }
 
     // waits for the batch that wrote it, whatever stream it is on
@@ -579,11 +576,9 @@ impl Buffer {
         }
     }
 
+    // what a command using it retains: its allocation, not the buffer
     pub(crate) fn retained(self: Arc<Self>) -> crate::Retained {
-        match &self.held {
-            Some(held) => held.clone(),
-            None => self,
-        }
+        self.held().clone()
     }
 
     /// A buffer holding `bytes`.
@@ -811,13 +806,10 @@ impl Buffer {
         })
     }
 
-    // a pooled buffer's allocation kept by the batch a command writing it is recorded in: dropped before the command
-    // runs, it would otherwise look idle, and a mapped one be written in place under it
+    // its allocation kept by the batch a command using it is recorded in: dropped before the command runs, a pooled one
+    // would otherwise look idle (a mapped one written in place under it), an unpooled one be freed under it
     fn retain_in(&self, recorder: &crate::Recorder<'_>) {
-        match &self.held {
-            Some(held) => recorder.retain(held.clone()),
-            None => recorder.note(&self.usage),
-        }
+        recorder.retain(self.held().clone());
     }
 
     /// Reads the buffer's first `out.len()` bytes once the GPU has finished everything recorded so far.
@@ -908,34 +900,25 @@ pub fn f32_bytes(values: &[f32]) -> &[u8] {
 }
 
 impl Drop for Buffer {
-    // a recorded command retains what it uses (a pooled buffer's allocation, an unpooled buffer itself), so a freed
-    // allocation is one nothing submitted uses
+    // a recorded command retains the allocation it uses, so one freed here (an unpooled buffer's, no batch holding it)
+    // is one nothing submitted uses; otherwise the last batch's release frees it
     fn drop(&mut self) {
         // the device is gone: its memory went with it
         if self.context.is_shut() {
             return;
         }
         let _timer = crate::stream::time(crate::stream::HostPhase::Free);
-        match self.held.take() {
-            Some(held) => {
-                let refused = self
-                    .context
-                    .pool
-                    .lock()
-                    .expect("vulkan pool poisoned")
-                    .give(self.ptr.is_null(), self.capacity, held);
-                drop(refused);
-            }
-            None => {
-                let allocation = Allocation {
-                    buffer: self.buffer,
-                    memory: self.memory,
-                    ptr: self.ptr,
-                    size: self.capacity,
-                };
-                // SAFETY: see above
-                unsafe { allocation.release(&self.context) };
-            }
+        let Some(held) = self.held.take() else {
+            return;
+        };
+        if self.pooled {
+            let refused = self
+                .context
+                .pool
+                .lock()
+                .expect("vulkan pool poisoned")
+                .give(self.ptr.is_null(), self.capacity, held);
+            drop(refused);
         }
     }
 }
@@ -1535,6 +1518,31 @@ mod tests {
             second.join().expect("second stream")
         })?;
         context.synchronize_all()
+    }
+
+    // an unpooled buffer dropped while a recorded write into it has not run keeps its memory until that batch finishes
+    #[test]
+    fn an_unpooled_buffer_outlives_the_write_into_it() -> Result<()> {
+        let context = match Context::new() {
+            Ok(context) => context,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        const BYTES: usize = 256;
+        let buffer = Buffer::exact(&context, BYTES)?;
+        // inline, so recorded in the open batch and not submitted yet
+        buffer.write_ordered(0, &[7u8; BYTES])?;
+        let held = buffer.held().clone();
+        drop(buffer);
+        assert!(
+            Arc::strong_count(&held) > 1,
+            "the batch writing it holds its allocation"
+        );
+        context.synchronize()?;
+        assert_eq!(Arc::strong_count(&held), 1);
+        Ok(())
     }
 
     // a buffer taken in stream order, filled on the stream and dropped before the fill runs, is not an upload's once
