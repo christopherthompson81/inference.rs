@@ -157,34 +157,76 @@ pub(crate) struct Batch {
     pub(crate) hazards: Hazards,
     // a replay's submit: its command buffers belong to the capture, which `retained` holds; only the fence is reset
     pub(crate) replay: bool,
+    // while profiling, a replay's captured batches' query pools (the capture's) and the dispatches each timed
+    pub(crate) replayed: Vec<(vk::QueryPool, Vec<Profiled>)>,
 }
 
 /// Set to profile the GPU time of each kernel, printed every `PROFILE_PRINT_SECS`.
 pub const PROFILE_ENV: &str = "INFERENCE_VULKAN_PROFILE";
+// PROFILE_ENV's value for timing batches alone (a start and an end timestamp each), which barely perturbs the GPU
+const PROFILE_BATCHES: &str = "batches";
+
+/// Whether the profile times whole batches only, not each dispatch.
+pub(crate) fn profile_batches_only() -> bool {
+    static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONLY.get_or_init(|| std::env::var_os(PROFILE_ENV).is_some_and(|v| v == PROFILE_BATCHES))
+}
 /// Set to label every dispatch with its kernel's name (VK_EXT_debug_utils), for an external GPU profiler's ranges.
 pub const LABELS_ENV: &str = "INFERENCE_VULKAN_LABELS";
 // timestamps one batch's query pool holds: its opening one and a dispatch's each
 pub(crate) const PROFILE_QUERIES: u32 = 8192;
 const PROFILE_PRINT_SECS: u64 = 5;
+// upper bounds (us) of the GPU idle gaps' buckets between batches: starved mid-step, then the host's turns between steps
+const IDLE_BUCKETS_US: [f64; 3] = [10.0, 100.0, 1000.0];
 
 /// A profiled dispatch: its kernel, and the shape and multiply-adds its op declared, if it did.
+#[derive(Clone)]
 pub(crate) struct Profiled {
     pub(crate) kernel: &'static str,
     pub(crate) shape: Option<(String, u64)>,
+    // whether it waited on a barrier: a step of the stream's dependency chain
+    pub(crate) waited: bool,
+    // host ns since the recording thread's previous profiled dispatch: what it did to get to this one
+    pub(crate) host: f64,
 }
+
+// host ns spent blocked on the GPU (fence and semaphore waits) since the last profile print
+static BLOCKED_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Runs `wait`, a blocking wait on the GPU, counting its time toward the profile's.
+pub(crate) fn blocked<T>(wait: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let out = wait();
+    BLOCKED_NS.fetch_add(
+        start.elapsed().as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    out
+}
+
+// a kernel and shape's dispatches, GPU ns, multiply-adds, dispatches after a barrier and host ns leading to them
+type KernelStats = (u64, f64, u64, u64, f64);
 
 /// Each kernel and shape's dispatch count, GPU time and multiply-adds since the last print.
 #[derive(Default)]
 pub(crate) struct Profile {
-    kernels: std::collections::HashMap<(&'static str, String), (u64, f64, u64)>,
+    kernels: std::collections::HashMap<(&'static str, String), KernelStats>,
     since: Option<std::time::Instant>,
     pub(crate) ns_per_tick: f64,
+    // whether a batch's query pool resets from the host
+    host_reset: bool,
+    // the batches' GPU time, start to end, and their count
+    busy: (f64, u64),
+    // the last batch's final timestamp, and the gaps from it to the next batch's start: a count and ns per bucket
+    last_end: Option<u64>,
+    idle: [(u64, f64); IDLE_BUCKETS_US.len() + 1],
 }
 
 impl Profile {
-    pub(crate) fn new(ns_per_tick: f64) -> Self {
+    pub(crate) fn new(ns_per_tick: f64, host_reset: bool) -> Self {
         Self {
             ns_per_tick,
+            host_reset,
             ..Default::default()
         }
     }
@@ -195,29 +237,77 @@ impl Profile {
         self.since = None;
         self.kernels
             .drain()
-            .map(|((name, _), (count, ns, _))| (name, count, ns))
+            .map(|((name, _), (count, ns, ..))| (name, count, ns))
             .collect()
     }
 
     fn add(&mut self, dispatches: &[Profiled], ticks: &[u64]) {
+        if let Some(end) = self.last_end {
+            let ns = ticks[0].saturating_sub(end) as f64 * self.ns_per_tick;
+            let bucket = IDLE_BUCKETS_US
+                .iter()
+                .position(|&us| ns < us * 1e3)
+                .unwrap_or(IDLE_BUCKETS_US.len());
+            self.idle[bucket].0 += 1;
+            self.idle[bucket].1 += ns;
+        }
+        self.last_end = ticks.last().copied();
+        let span = ticks
+            .last()
+            .copied()
+            .unwrap_or(ticks[0])
+            .saturating_sub(ticks[0]);
+        self.busy.0 += span as f64 * self.ns_per_tick;
+        self.busy.1 += 1;
         for (i, d) in dispatches.iter().enumerate() {
             let (shape, macs) = d.shape.clone().unwrap_or_default();
             let entry = self.kernels.entry((d.kernel, shape)).or_default();
             entry.0 += 1;
             entry.1 += ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
             entry.2 += macs;
+            entry.3 += u64::from(d.waited);
+            entry.4 += d.host;
         }
         let since = *self.since.get_or_insert_with(std::time::Instant::now);
         if since.elapsed().as_secs() >= PROFILE_PRINT_SECS {
             let mut rows: Vec<_> = self.kernels.drain().collect();
             rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
             let total: f64 = rows.iter().map(|r| r.1.1).sum();
+            let dispatches: u64 = rows.iter().map(|r| r.1.0).sum();
+            let barriers: u64 = rows.iter().map(|r| r.1.3).sum();
+            let host: f64 = rows.iter().map(|r| r.1.4).sum();
+            let waited = BLOCKED_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
+            let (busy, batches) = std::mem::take(&mut self.busy);
             eprintln!(
-                "vulkan profile over {:.1} s: {:.1} ms on the GPU",
+                "vulkan batches over {:.1} s: {batches} batches busy {:.1} ms",
                 since.elapsed().as_secs_f64(),
-                total / 1e6
+                busy / 1e6
             );
-            for ((name, shape), (count, ns, macs)) in rows {
+            eprintln!(
+                "vulkan profile over {:.1} s: {:.1} ms on the GPU, {:.1} ms recording ({:.1} ms of it waiting on the GPU), \
+                 {dispatches} dispatches, {barriers} after a barrier",
+                since.elapsed().as_secs_f64(),
+                total / 1e6,
+                host / 1e6,
+                waited / 1e6
+            );
+            let idle: f64 = self.idle.iter().map(|b| b.1).sum();
+            let buckets: Vec<String> = std::mem::take(&mut self.idle)
+                .iter()
+                .enumerate()
+                .map(|(i, (count, ns))| {
+                    let bound = IDLE_BUCKETS_US
+                        .get(i)
+                        .map_or_else(|| "more".to_string(), |us| format!("<{us} us"));
+                    format!("{bound}: {count} {:.1} ms", ns / 1e6)
+                })
+                .collect();
+            eprintln!(
+                "  idle between batches {:.1} ms ({})",
+                idle / 1e6,
+                buckets.join(", ")
+            );
+            for ((name, shape), (count, ns, macs, waited, host)) in rows {
                 // two operations a multiply-add
                 let rate = if macs > 0 {
                     format!(" {:>6.1} TFLOPS", 2.0 * macs as f64 / ns / 1e3)
@@ -225,9 +315,11 @@ impl Profile {
                     String::new()
                 };
                 eprintln!(
-                    "  {name:<22} {shape:<36} {count:>8} dispatches {:>9.1} ms {:>8.1} us each{rate}",
+                    "  {name:<22} {shape:<36} {count:>8} dispatches {:>9.1} ms {:>8.1} us each, {waited} waited, \
+                     {:.1} us host each{rate}",
                     ns / 1e6,
-                    ns / 1e3 / count as f64
+                    ns / 1e3 / count as f64,
+                    host / 1e3 / count as f64
                 );
             }
             self.since = Some(std::time::Instant::now());
@@ -297,10 +389,12 @@ impl Stream {
             let begin = vk::CommandBufferBeginInfo::default().flags(flags);
             // SAFETY: a spare buffer finished (its fence was waited on and reset) and was reset below in `reap`
             unsafe { device.begin_command_buffer(buffer, &begin)? };
+            // a captured batch resets its pool as it starts, so each replay times its dispatches afresh
             let queries = if self.captured.is_some() {
-                None
+                let timed = self.profile.is_some() && !profile_batches_only();
+                profile_pool(device, buffer, timed.then_some(false))?
             } else {
-                profile_pool(device, buffer)?
+                profile_pool(device, buffer, self.profile.as_ref().map(|p| p.host_reset))?
             };
             self.open = Some(Batch {
                 buffer,
@@ -316,6 +410,7 @@ impl Stream {
                 owed: self.owed.take(),
                 hazards: std::mem::take(&mut self.hazards),
                 replay: false,
+                replayed: Vec::new(),
             });
         }
         Ok(self.open.as_mut().expect("opened above"))
@@ -351,6 +446,7 @@ impl Stream {
         buffers: &[vk::CommandBuffer],
         fence: vk::Fence,
         retained: Retained,
+        replayed: Vec<(vk::QueryPool, Vec<Profiled>)>,
     ) -> Result<u64> {
         debug_assert!(self.open.is_none());
         let serial = self.submitted + 1;
@@ -380,6 +476,7 @@ impl Stream {
             owed: None,
             hazards: Hazards::default(),
             replay: true,
+            replayed,
         });
         // whatever records next orders after the replay's commands
         self.owed = Some(Owed::ALL);
@@ -436,6 +533,17 @@ impl Stream {
         batch.bytes = bytes;
         self.owed = batch.owed;
         self.hazards = std::mem::take(&mut batch.hazards);
+        if let Some(pool) = batch.queries.filter(|_| profile_batches_only()) {
+            // SAFETY: the buffer is recording and query 1 of its pool is reset and unwritten
+            unsafe {
+                device.cmd_write_timestamp(
+                    batch.buffer,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    pool,
+                    1,
+                );
+            }
+        }
         let buffers = [batch.buffer];
         let (semaphores, values): (Vec<_>, Vec<_>) = waits.iter().copied().unzip();
         let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
@@ -489,7 +597,7 @@ impl Stream {
             return Ok(false);
         };
         // SAFETY: the fence belongs to this device and was submitted with its batch
-        unsafe { device.wait_for_fences(&[oldest.fence], true, u64::MAX)? };
+        unsafe { blocked(|| device.wait_for_fences(&[oldest.fence], true, u64::MAX))? };
         self.reap(device, false)?;
         Ok(true)
     }
@@ -501,7 +609,7 @@ impl Stream {
             // SAFETY: the fence belongs to this device and was submitted with its batch
             let done = unsafe {
                 if wait {
-                    device.wait_for_fences(&[batch.fence], true, u64::MAX)?;
+                    blocked(|| device.wait_for_fences(&[batch.fence], true, u64::MAX))?;
                     true
                 } else {
                     device.get_fence_status(batch.fence)?
@@ -512,7 +620,12 @@ impl Stream {
             }
             let batch = self.in_flight.pop_front().expect("checked above");
             if let (Some(pool), Some(profile)) = (batch.queries, profile.as_deref_mut()) {
-                let mut ticks = vec![0u64; batch.profiled.len() + 1];
+                let written = if profile_batches_only() {
+                    2
+                } else {
+                    batch.profiled.len() + 1
+                };
+                let mut ticks = vec![0u64; written];
                 // SAFETY: the batch finished, so every timestamp it wrote is available
                 unsafe {
                     device.get_query_pool_results(
@@ -524,6 +637,21 @@ impl Stream {
                     device.destroy_query_pool(pool, None);
                 }
                 profile.add(&batch.profiled, &ticks);
+            }
+            if let Some(profile) = profile.as_deref_mut() {
+                for (pool, profiled) in &batch.replayed {
+                    let mut ticks = vec![0u64; profiled.len() + 1];
+                    // SAFETY: the replay finished, so every timestamp its batches wrote is available
+                    unsafe {
+                        device.get_query_pool_results(
+                            *pool,
+                            0,
+                            &mut ticks,
+                            vk::QueryResultFlags::TYPE_64,
+                        )?;
+                    }
+                    profile.add(profiled, &ticks);
+                }
             }
             if batch.replay {
                 // SAFETY: the replay finished, so its fence is idle; the capture keeps its buffers
@@ -554,18 +682,27 @@ impl Stream {
     }
 }
 
-// a fresh query pool for a batch, its first timestamp written, while profiling
-fn profile_pool(device: &ash::Device, buffer: vk::CommandBuffer) -> Result<Option<vk::QueryPool>> {
-    if std::env::var_os(PROFILE_ENV).is_none() {
+// a fresh query pool for a batch, its first timestamp written, while profiling (`host_reset`: whether to reset it from
+// the host)
+fn profile_pool(
+    device: &ash::Device,
+    buffer: vk::CommandBuffer,
+    host_reset: Option<bool>,
+) -> Result<Option<vk::QueryPool>> {
+    let Some(host_reset) = host_reset else {
         return Ok(None);
-    }
+    };
     let info = vk::QueryPoolCreateInfo::default()
         .query_type(vk::QueryType::TIMESTAMP)
         .query_count(PROFILE_QUERIES);
     // SAFETY: the buffer is recording, and the pool is reset before its first write
     unsafe {
         let pool = device.create_query_pool(&info, None)?;
-        device.cmd_reset_query_pool(buffer, pool, 0, PROFILE_QUERIES);
+        if host_reset {
+            device.reset_query_pool(pool, 0, PROFILE_QUERIES);
+        } else {
+            device.cmd_reset_query_pool(buffer, pool, 0, PROFILE_QUERIES);
+        }
         device.cmd_write_timestamp(buffer, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 0);
         Ok(Some(pool))
     }
