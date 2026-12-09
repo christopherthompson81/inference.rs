@@ -5,6 +5,7 @@
 // the experts e with e % THREADS == it, so only the reductions cross threads: by subgroup ops alone where the
 // workgroup is one subgroup (a decode token's 8 picks once took ~24 barriers), through shared memory otherwise.
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 32) in;
 
@@ -31,6 +32,8 @@ layout(push_constant) uniform PushConstants {
 
 const uint THREADS = 32;
 const uint MAX_EXPERTS = 1024;
+// the experts a thread owns, at most: their selection values sit in registers through the picks
+const uint PER = MAX_EXPERTS / THREADS;
 const uint MAX_TOP_K = 32;
 const uint NONE = 0xffffffffu;
 // score and weight functions, as `RouterFn` numbers them
@@ -39,7 +42,6 @@ const uint SIGMOID = 2;
 
 shared float logit[MAX_EXPERTS];
 shared float score[MAX_EXPERTS];
-shared bool taken[MAX_EXPERTS];
 // a subgroup's result where the workgroup spans several (subgroups narrower than THREADS)
 shared float sg_v[THREADS];
 shared uint sg_i[THREADS];
@@ -97,7 +99,6 @@ void main() {
         float l = logits[base + e];
         l = pc.has_clip != 0 ? clamp(l, pc.clip_min, pc.clip_max) : l;
         logit[e] = l;
-        taken[e] = false;
         m = max(m, l);
     }
     float bv;
@@ -121,22 +122,28 @@ void main() {
             score[e] /= total;
         }
     }
+    // this thread's experts' selection values, and (bit p) which of them are picked
+    float cand[PER];
+    uint taken = 0;
+    [[unroll]] for (uint p = 0; p < PER; p++) {
+        uint e = t + p * THREADS;
+        cand[p] = e < pc.experts ? score[e] + (pc.has_bias != 0 ? bias[e] : 0.0) : 0.0;
+    }
     uint chosen[MAX_TOP_K];
     for (uint j = 0; j < pc.top_k; j++) {
         float v = 0.0;
         uint idx = NONE;
-        for (uint e = t; e < pc.experts; e += THREADS) {
-            float c = score[e] + (pc.has_bias != 0 ? bias[e] : 0.0);
-            if (!taken[e] && (idx == NONE || c > v)) {
-                v = c;
+        [[unroll]] for (uint p = 0; p < PER; p++) {
+            uint e = t + p * THREADS;
+            if (e < pc.experts && (taken >> p & 1u) == 0 && (idx == NONE || cand[p] > v)) {
+                v = cand[p];
                 idx = e;
             }
         }
         best(v, idx, bv, bi);
         chosen[j] = bi;
-        // only the owner reads an expert's flag
-        if (bi % THREADS == t) {
-            taken[bi] = true;
+        if (bi != NONE && bi % THREADS == t) {
+            taken |= 1u << (bi / THREADS);
         }
     }
     // thread 0 reads the picks' logits and scores, which other threads wrote
