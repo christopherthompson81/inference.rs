@@ -2165,6 +2165,215 @@ pub(crate) fn qsa_gather_cells(
     Ok(tensor_of(out, dims))
 }
 
+// a kept-block cache slot's cells, and the ways of its sets (qsa_cache.comp)
+const QSA_CACHE_CELLS: usize = 4;
+const QSA_CACHE_WAYS: usize = 16;
+
+pub(crate) fn qsa_block_slots(
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    slots: usize,
+) -> Result<crate::vulkan::QsaBlockSlots> {
+    if !slots.is_multiple_of(QSA_CACHE_WAYS) || !(slots / QSA_CACHE_WAYS).is_power_of_two() {
+        crate::bail!(
+            "a kept-block cache takes a power of two sets of {QSA_CACHE_WAYS} slots, not {slots} slots"
+        );
+    }
+    let device = key_cache.device();
+    let slot_rows = |cache: &Tensor| -> Result<Tensor> {
+        let (heads, a, _, b) = cache_cells(cache)?;
+        Tensor::zeros(slots * heads * a * QSA_CACHE_CELLS * b, DType::F16, device)
+    };
+    Ok(crate::vulkan::QsaBlockSlots {
+        k: slot_rows(key_cache)?,
+        v: slot_rows(value_cache)?,
+        owner: Tensor::full(u32::MAX, slots, device)?,
+        stamp: Tensor::zeros(slots, DType::U32, device)?,
+        clock: Tensor::zeros(1, DType::U32, device)?,
+        sets: slots / QSA_CACHE_WAYS,
+    })
+}
+
+// a gather's cache cells `(heads, a, block_size, b)`, cache buffer and offset in 16-bit units, and its compact output
+type GatherParts = (
+    (usize, usize, usize, usize),
+    Arc<Buffer>,
+    usize,
+    VulkanStorage,
+);
+
+fn buffer_of(t: &Tensor) -> Result<Arc<Buffer>> {
+    match &*t.storage() {
+        crate::Storage::Vulkan(s) => Ok(s.buffer.clone()),
+        _ => crate::bail!("a Vulkan kernel's operand is on {:?}", t.device()),
+    }
+}
+
+/// As [`qsa_gather_cells`] for a layer's K and V caches, through its kept-block cache: hits from device memory, misses
+/// from the cache into the slots they take.
+pub(crate) fn qsa_gather_cells_cached(
+    (key_cache, value_cache): (&Tensor, &Tensor),
+    table: &Tensor,
+    cells: &Tensor,
+    kept: &Tensor,
+    blocks_per_row: usize,
+    slots: &crate::vulkan::QsaBlockSlots,
+) -> Result<(Tensor, Tensor)> {
+    let (rows, table_width) = table.dims2()?;
+    let (cell_rows, width) = cells.dims2()?;
+    if cell_rows != rows || kept.elem_count() != rows {
+        crate::bail!("a cached QSA gather takes a table row, a cell row and a kept count a row");
+    }
+    let (tb, cb, kb) = (
+        bound(&table.contiguous()?, DType::U32)?,
+        bound(&cells.contiguous()?, DType::U32)?,
+        bound(&kept.flatten_all()?.contiguous()?, DType::U32)?,
+    );
+    let device = key_cache.device().as_vulkan_device()?.clone();
+    let groups = rows * width.div_ceil(QSA_CACHE_CELLS);
+    let scratch =
+        |words: usize| -> Result<Arc<Buffer>> { Ok(Arc::new(device.buffer(words.max(1) * 4)?)) };
+    let (slot_of, block_of) = (scratch(groups)?, scratch(groups)?);
+    let (set_count, set_items) = (scratch(slots.sets)?, scratch(slots.sets * QSA_CACHE_WAYS)?);
+    let (owner, stamp, clock) = (
+        buffer_of(&slots.owner)?,
+        buffer_of(&slots.stamp)?,
+        buffer_of(&slots.clock)?,
+    );
+    let (_, _, block_size, _) = cache_cells(key_cache)?;
+    let parts = |cache: &Tensor| -> Result<GatherParts> {
+        let dims = cache_cells(cache)?;
+        let (cache_b, cache_at) = bound(cache, cache.dtype())?;
+        let units = cache.dtype().size_in_bytes();
+        if !(cache_at * units).is_multiple_of(2) {
+            crate::bail!("a QSA gather reads its cache from an even byte");
+        }
+        let halves = rows * blocks_per_row * dims.0 * dims.1 * dims.2 * dims.3;
+        let out = VulkanStorage {
+            buffer: Arc::new(device.buffer(halves * 2)?),
+            device: device.clone(),
+            count: halves * 2 / units,
+            dtype: cache.dtype(),
+        };
+        Ok((dims, cache_b, cache_at * units / 2, out))
+    };
+    let (k_parts, v_parts) = (parts(key_cache)?, parts(value_cache)?);
+    let (k_slots, v_slots) = (buffer_of(&slots.k)?, buffer_of(&slots.v)?);
+    device
+        .context
+        .record(|r| {
+            for phase in [
+                inference_vulkan::QsaCachePhase::Advance,
+                inference_vulkan::QsaCachePhase::Lookup,
+                inference_vulkan::QsaCachePhase::Assign,
+            ] {
+                r.qsa_cache_plan(&inference_vulkan::QsaCachePlan {
+                    phase,
+                    rows,
+                    width,
+                    table_width,
+                    block_size,
+                    sets: slots.sets,
+                    table: (&tb.0, tb.1),
+                    cells: (&cb.0, cb.1),
+                    kept: (&kb.0, kb.1),
+                    owner: &owner,
+                    stamp: &stamp,
+                    clock: &clock,
+                    slot_of: &slot_of,
+                    block_of: &block_of,
+                    set_count: &set_count,
+                    set_items: &set_items,
+                })?;
+            }
+            for ((dims, cache_b, cache_at, out), cached) in
+                [(&k_parts, &k_slots), (&v_parts, &v_slots)]
+            {
+                r.qsa_gather_cached(&inference_vulkan::QsaGatherCached {
+                    gather: inference_vulkan::QsaGather {
+                        heads: dims.0,
+                        a: dims.1,
+                        block_size: dims.2,
+                        b: dims.3,
+                        rows,
+                        blocks_per_row,
+                        width,
+                        table_width,
+                        cache: (cache_b, *cache_at),
+                        table: (&tb.0, tb.1),
+                        cells: (&cb.0, cb.1),
+                        out: &out.buffer,
+                    },
+                    slot_of: &slot_of,
+                    cached,
+                })?;
+            }
+            Ok(())
+        })
+        .map_err(vk_err)?;
+    let compact = |cache: &Tensor, out: VulkanStorage| {
+        let mut dims = cache.dims().to_vec();
+        dims[0] = rows * blocks_per_row;
+        tensor_of(out, dims)
+    };
+    Ok((
+        compact(key_cache, k_parts.3),
+        compact(value_cache, v_parts.3),
+    ))
+}
+
+/// The cached blocks holding the cells written at i64 `slot_mapping` dropped from a kept-block cache.
+pub(crate) fn qsa_cache_invalidate(
+    slots: &crate::vulkan::QsaBlockSlots,
+    slot_mapping: &Tensor,
+) -> Result<()> {
+    let mapping = slot_mapping.flatten_all()?.contiguous()?;
+    let (mb, moff) = bound(&mapping, DType::I64)?;
+    let owner = buffer_of(&slots.owner)?;
+    let device = slots.owner.device().as_vulkan_device()?.clone();
+    device
+        .context
+        .record(|r| {
+            r.qsa_cache_invalidate(&inference_vulkan::QsaCacheInvalidate {
+                n: mapping.elem_count(),
+                sets: slots.sets,
+                slots: (&mb, moff * 2),
+                owner: &owner,
+            })
+        })
+        .map_err(vk_err)
+}
+
+/// Every slot of a kept-block cache emptied.
+pub(crate) fn qsa_cache_clear(slots: &crate::vulkan::QsaBlockSlots) -> Result<()> {
+    let owner = buffer_of(&slots.owner)?;
+    let (stamp, clock) = (buffer_of(&slots.stamp)?, buffer_of(&slots.clock)?);
+    let device = slots.owner.device().as_vulkan_device()?.clone();
+    device
+        .context
+        .record(|r| {
+            r.qsa_cache_plan(&inference_vulkan::QsaCachePlan {
+                phase: inference_vulkan::QsaCachePhase::Clear,
+                rows: 0,
+                width: 0,
+                table_width: 0,
+                block_size: 0,
+                sets: slots.sets,
+                table: (&owner, 0),
+                cells: (&owner, 0),
+                kept: (&owner, 0),
+                owner: &owner,
+                stamp: &stamp,
+                clock: &clock,
+                slot_of: &owner,
+                block_of: &owner,
+                set_count: &owner,
+                set_items: &owner,
+            })
+        })
+        .map_err(vk_err)
+}
+
 fn cache_shape(
     key_cache: &Tensor,
     value_cache: &Tensor,

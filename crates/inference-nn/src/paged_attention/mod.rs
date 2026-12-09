@@ -20,6 +20,7 @@ mod layers;
 pub mod mm_prefix;
 pub mod plan;
 mod scales;
+pub mod vulkan_qsa_cache;
 #[cfg(any(test, all(feature = "cuda", target_family = "unix")))]
 pub mod windowed_pool;
 pub const _PAD_SLOT_ID: i64 = -1;

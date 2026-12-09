@@ -404,6 +404,26 @@ impl QsaIndexer {
             .as_ref()
             .expect("a selection without a gather has its table");
         if let Some(prefill_kept) = &selection.prefill_kept {
+            // a Vulkan host K/V's pages, staged once for every slice's gather
+            let contexts = selection
+                .row_lens
+                .iter()
+                .map(|&(_, c)| c)
+                .collect::<Vec<_>>();
+            let staged = if device.is_vulkan() {
+                inference_nn::paged_attention::stage_vulkan_host_pages(
+                    key_cache,
+                    value_cache,
+                    table,
+                    &contexts,
+                )?
+            } else {
+                None
+            };
+            let (key_cache, value_cache, table) = match &staged {
+                Some((k, v, t)) => (k, v, t),
+                None => (key_cache, value_cache, table),
+            };
             let (_, q_heads, _, q_dim) = query.dims4()?;
             let pages = qsa_cells_width(k, ratio).div_ceil(key_cache.dim(2)?);
             let mut outputs = Vec::with_capacity(s.div_ceil(QSA_GATHERED_PREFILL_SLICE));
@@ -515,22 +535,22 @@ impl QsaIndexer {
             + selection.n_kv.div_ceil(8);
         let slice =
             (QSA_SLICE_BYTES / row_bytes.max(1)).clamp(QSA_QUERY_SLICE, QSA_QUERY_SLICE_VULKAN);
-        // a host K/V's pages, staged once a sequence for every slice
-        let staged = selection
+        // a host K/V's pages, staged once for every slice
+        let contexts = selection
             .row_lens
             .iter()
-            .enumerate()
-            .map(|(seq, &(_, context))| {
-                let row = table.get(seq)?;
-                Ok(inference_nn::paged_attention::stage_vulkan_host_pages(
-                    key_cache,
-                    value_cache,
-                    &row,
-                    context,
-                )?
-                .unwrap_or_else(|| (key_cache.clone(), value_cache.clone(), row)))
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .map(|&(_, c)| c)
+            .collect::<Vec<_>>();
+        let staged = inference_nn::paged_attention::stage_vulkan_host_pages(
+            key_cache,
+            value_cache,
+            table,
+            &contexts,
+        )?;
+        let (key_cache, value_cache, table) = match &staged {
+            Some((k, v, t)) => (k, v, t),
+            None => (key_cache, value_cache, table),
+        };
         let mut outputs = Vec::with_capacity(s.div_ceil(slice));
         for start in (0..s).step_by(slice) {
             let rows = slice.min(s - start);
@@ -552,14 +572,13 @@ impl QsaIndexer {
                         .narrow(1, start, real)?
                         .transpose(0, 1)?
                         .to_dtype(DType::F32)?;
-                    let (key_cache, value_cache, block_table) = &staged[seq];
                     let attended = inference_tensor::vulkan::paged_prefill(
                         &inference_tensor::vulkan::PagedPrefill {
                             q: &q,
                             window: None,
                             key_cache,
                             value_cache,
-                            block_table,
+                            block_table: &table.get(seq)?,
                             context: context - (len - start - real),
                             scale,
                             keep: Some(&keep.narrow(0, seq * rows, real)?),

@@ -363,6 +363,7 @@ fn write_kv_cache(
     // a cached block of these cells (a host K/V's) no longer matches them
     #[cfg(feature = "cuda")]
     crate::cuda::qsa_cache::invalidate_written(key_cache, slot_mapping)?;
+    crate::paged_attention::vulkan_qsa_cache::invalidate_written(key_cache, slot_mapping)?;
     Ok(())
 }
 
@@ -616,6 +617,9 @@ fn adjust_kv_mask(mask: &Tensor, kv_seq_len: usize) -> Result<Tensor> {
     }
 }
 
+/// The VRAM a host K/V's pages may take, staged for one attention; past it the attention reads them over the bus.
+pub const MAX_STAGED_HOST_KV_BYTES: usize = 1 << 30;
+
 struct VulkanPrefill<'a> {
     query: &'a Tensor,
     key_cache: &'a Tensor,
@@ -646,7 +650,7 @@ fn vulkan_paged_prefill(call: VulkanPrefill<'_>) -> Result<Option<Tensor>> {
         // (heads, seq, head) -> (seq, heads, head)
         let q = query.get(seq)?.narrow(1, 0, q_len)?.transpose(0, 1)?;
         let table = call.block_tables.get(seq)?;
-        let staged = stage_vulkan_host_pages(call.key_cache, call.value_cache, &table, kv_len)?;
+        let staged = stage_vulkan_host_pages(call.key_cache, call.value_cache, &table, &[kv_len])?;
         let (key_cache, value_cache, block_table) = match &staged {
             Some((k, v, t)) => (k, v, t),
             None => (call.key_cache, call.value_cache, &table),
@@ -667,30 +671,61 @@ fn vulkan_paged_prefill(call: VulkanPrefill<'_>) -> Result<Option<Tensor>> {
     Ok(Some(Tensor::stack(&rows, 0)?.to_dtype(call.query.dtype())?))
 }
 
-/// A Vulkan host K/V's pages holding a sequence's first `context` tokens through its `table` row, staged in device
-/// memory for an attention that re-reads them tile by tile, with the table that reads the copy; `None` for a cache in
-/// device memory.
+/// Each sequence's pages of a Vulkan host K/V holding its first `contexts[i]` tokens through its `table` row (`(rows,
+/// width)`, or one row flat), staged in device memory for an attention that re-reads them, with the table that reads
+/// the copy (shaped as `table`); `None` for a cache in device memory, or pages past [`MAX_STAGED_HOST_KV_BYTES`].
 pub fn stage_vulkan_host_pages(
     key_cache: &Tensor,
     value_cache: &Tensor,
     table: &Tensor,
-    context: usize,
+    contexts: &[usize],
 ) -> Result<Option<(Tensor, Tensor, Tensor)>> {
-    if context == 0 || !inference_tensor::vulkan::in_host_memory(key_cache) {
+    if contexts.iter().all(|&c| c == 0) || !inference_tensor::vulkan::in_host_memory(key_cache) {
         return Ok(None);
     }
-    let pages = context
-        .div_ceil(cache_block_size(key_cache, value_cache)?)
-        .min(table.elem_count());
-    let ids = table
-        .flatten_all()?
-        .narrow(0, 0, pages)?
-        .to_dtype(DType::U32)?;
+    let flat = table.rank() == 1;
+    let rows_table = if flat {
+        table.unsqueeze(0)?
+    } else {
+        table.clone()
+    };
+    let (rows, width) = rows_table.dims2()?;
+    if contexts.len() != rows {
+        inference_tensor::bail!("{} contexts for a table of {rows} rows", contexts.len());
+    }
+    let block_size = cache_block_size(key_cache, value_cache)?;
+    let pages = contexts
+        .iter()
+        .map(|c| c.div_ceil(block_size).min(width))
+        .collect::<Vec<_>>();
+    let total = pages.iter().sum::<usize>();
+    let page_bytes = |cache: &Tensor| {
+        cache.elem_count() / cache.dim(0).unwrap_or(1).max(1) * cache.dtype().size_in_bytes()
+    };
+    if total * (page_bytes(key_cache) + page_bytes(value_cache)) > MAX_STAGED_HOST_KV_BYTES {
+        return Ok(None);
+    }
+    let parts = pages
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| **n > 0)
+        .map(|(row, &n)| rows_table.get(row)?.narrow(0, 0, n))
+        .collect::<Result<Vec<_>>>()?;
+    let ids = Tensor::cat(&parts, 0)?.to_dtype(DType::U32)?;
     let k = inference_tensor::vulkan::gather_pages(key_cache, &ids)?;
     let v = inference_tensor::vulkan::gather_pages(value_cache, &ids)?;
-    let order =
-        inference_tensor::vulkan::identity_u32(table.device(), pages)?.to_dtype(table.dtype())?;
-    Ok(Some((k, v, order)))
+    // row i reads its own pages from its offset on; its tail past them (never read) runs into the next row's
+    let longest = pages.iter().copied().max().unwrap_or(0);
+    let identity = inference_tensor::vulkan::identity_u32(table.device(), total + longest)?;
+    let mut offset = 0;
+    let mut staged_rows = Vec::with_capacity(rows);
+    for &n in &pages {
+        staged_rows.push(identity.narrow(0, offset, longest)?);
+        offset += n;
+    }
+    let staged = Tensor::stack(&staged_rows, 0)?.to_dtype(table.dtype())?;
+    let staged = if flat { staged.squeeze(0)? } else { staged };
+    Ok(Some((k, v, staged)))
 }
 
 fn prefix_attention_output_layout(
@@ -3015,7 +3050,18 @@ impl PagedAttention {
         let gather = |cache: &Tensor| {
             crate::cuda::qsa::qsa_gather_cells(cache, call.block_table, call.cells, pages)
         };
-        let (k_cache, v_cache) = (gather(call.key_cache)?, gather(call.value_cache)?);
+        // a host K/V reads the blocks its layer kept lately from VRAM
+        let (k_cache, v_cache) =
+            match crate::paged_attention::vulkan_qsa_cache::find(call.key_cache) {
+                Some(cache) => cache.gather(
+                    (call.key_cache, call.value_cache),
+                    call.block_table,
+                    call.cells,
+                    call.kept,
+                    pages,
+                )?,
+                None => (gather(call.key_cache)?, gather(call.value_cache)?),
+            };
         let params = call.sdpa_params;
         if params.sinks.is_some() || params.softcap.is_some() {
             inference_tensor::bail!("Vulkan's gathered attention takes no sinks or softcap");

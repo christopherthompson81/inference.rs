@@ -1241,6 +1241,77 @@ pub fn gather_pages(cache: &Tensor, pages: &Tensor) -> Result<Tensor> {
     }
 }
 
+/// A host K/V layer's cache of QSA's kept blocks in device memory (Vulkan): each slot four consecutive cells of K and
+/// of V, in 16-way sets, least recently kept out first, so a decode step's kept cells cross the bus only when an
+/// earlier step did not keep their block.
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub struct QsaBlockSlots {
+    pub(crate) k: Tensor,
+    pub(crate) v: Tensor,
+    pub(crate) owner: Tensor,
+    pub(crate) stamp: Tensor,
+    pub(crate) clock: Tensor,
+    pub(crate) sets: usize,
+}
+
+impl QsaBlockSlots {
+    /// `slots` slots (a power of two sets of 16) for a layer's paged K and V caches.
+    pub fn new(key_cache: &Tensor, value_cache: &Tensor, slots: usize) -> Result<Self> {
+        #[cfg(feature = "vulkan")]
+        return crate::vulkan_backend::qsa_block_slots(key_cache, value_cache, slots);
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = (key_cache, value_cache, slots);
+            Err(crate::Error::NotCompiledWithVulkanSupport)
+        }
+    }
+
+    /// As [`qsa_gather_cells`] for the layer's K and V caches, through this cache; `kept` is each row's real cell
+    /// count, past which a row's cells are padding the cache leaves alone.
+    pub fn gather(
+        &self,
+        caches: (&Tensor, &Tensor),
+        table: &Tensor,
+        cells: &Tensor,
+        kept: &Tensor,
+        blocks_per_row: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        #[cfg(feature = "vulkan")]
+        return crate::vulkan_backend::qsa_gather_cells_cached(
+            caches,
+            table,
+            cells,
+            kept,
+            blocks_per_row,
+            self,
+        );
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = (caches, table, cells, kept, blocks_per_row);
+            Err(crate::Error::NotCompiledWithVulkanSupport)
+        }
+    }
+
+    /// After cells were written at i64 `slot_mapping`: the blocks holding them drop out.
+    pub fn invalidate(&self, slot_mapping: &Tensor) -> Result<()> {
+        #[cfg(feature = "vulkan")]
+        return crate::vulkan_backend::qsa_cache_invalidate(self, slot_mapping);
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = slot_mapping;
+            Err(crate::Error::NotCompiledWithVulkanSupport)
+        }
+    }
+
+    /// Every block dropped, after pages were written whole.
+    pub fn clear(&self) -> Result<()> {
+        #[cfg(feature = "vulkan")]
+        return crate::vulkan_backend::qsa_cache_clear(self);
+        #[cfg(not(feature = "vulkan"))]
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 /// Each row's `cells` (u32 `(rows, width)`) copied out of a paged Vulkan cache, any of its layouts, through the row's
 /// u32 `table` row, into `blocks_per_row` pages a row of a compact cache of the same layout: row `r`'s cells fill pages
 /// `r * blocks_per_row..`, and the slots past its cells repeat its first one.

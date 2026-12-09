@@ -214,5 +214,6 @@ fn write_imported_blocks(
     // whole pages changed under any cached blocks of a host K/V
     #[cfg(feature = "cuda")]
     inference_nn::cuda::qsa_cache::clear_all()?;
+    inference_nn::paged_attention::vulkan_qsa_cache::clear_all()?;
     Ok(())
 }

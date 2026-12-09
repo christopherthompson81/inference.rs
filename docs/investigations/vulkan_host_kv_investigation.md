@@ -33,3 +33,38 @@ Long context, `--pa-context-len 262144 --pa-kv-on-host`, q8: "Paged K/V in host 
 MB of VRAM for the cache (the indexer keys). A 130K-token prompt: 929 tok/s prefill (146 s with a 200-token decode),
 61.3 tok/s decode. Next: the speed of the two gathered paths, CUDA's `qsa_cache` (decode's kept blocks cached in VRAM)
 and shared gather (a prompt chunk's distinct kept blocks copied once).
+
+## Run 2 - 2026-12-09 09:10
+
+Question: can the gathered prefill (past 16 budgets) come near the VRAM rate without CUDA's union-hash shared gather?
+
+Change: the staging of Run 1 generalized to a `(rows, pages)` table (`stage_vulkan_host_pages`, each sequence's used
+pages copied once, an identity table into the copy), and taken by QSA's gathered prefill too, once a prompt chunk for
+all its 64-row slices; past 1 GiB of pages (`MAX_STAGED_HOST_KV_BYTES`) attention reads the host in place. Its cost,
+estimated: a chunk copies the context's K/V of each layer (q8 ~10.5 KB a token over 10 layers, ~21 GB/s), ~8 ms per 1K
+tokens at 64K and ~2% of a 262K prompt's prefill, against ~274 ms per 1K the host reads cost at 64K.
+```
+host K/V, 262K load       before        staged
+64K prompt prefill        1,300 tok/s   1,992 tok/s   (VRAM K/V 2,019)
+130K prompt prefill       929           1,611 (+73%)
+```
+Decode unchanged (76.2 / 61.2 tok/s at 64K / 130K).
+
+## Run 3 - 2026-12-09 09:40
+
+Change: CUDA's kept-block cache ported (`vulkan_qsa_cache`, registered by the cache engine for host layers of models
+whose QSA gathers kept cells): 4,096 slots of 4 cells a layer in 16-way sets, LRU by a device step clock, in the
+16-bit-unit `(slots, heads, a, 4, b)` view of the cache Vulkan's gather reads, so float (vLLM layout) and quantized
+(HND) caches both take it. Shaders: `qsa_cache.comp` (four phases a dispatch each: advance and clear the miss counts,
+look up each aligned group of four kept cells, assign misses to the least recently kept ways, or clear every slot),
+`qsa_gather_cached.comp` (hits from the slots, misses from the host into the compact cache and their slot),
+`qsa_cache_invalidate.comp` (every K/V write drops the blocks holding its cells); a prefix import clears them all.
+The tiny host-vs-VRAM test fails at decode step 3 when hits read zeros (probe, reverted), and passes as is.
+```
+decode, 200 tokens       VRAM K/V      host K/V      host K/V + block cache
+30K                      100.3 tok/s   85.3          98.7 (-2% of VRAM)
+64K                      87.0          76.3          84.0 (-3%)
+130K                     -             61.2          68.0
+```
+Prefill unchanged (2,741 / 1,976 / 1,656 tok/s at 30K / 64K / 130K). Both gathered paths now sit within a few percent
+of VRAM, as CUDA's do (Run 99: +4%).
