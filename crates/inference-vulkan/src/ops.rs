@@ -344,7 +344,7 @@ pub(crate) const HYPER_PUSH_BYTES: u32 = 10 * 4;
 pub(crate) const HYPER_INJECT_NORM_BINDINGS: usize = 6;
 pub(crate) const HYPER_INJECT_NORM_PUSH_BYTES: u32 = 7 * 4;
 // hyper_inject_norm.comp's workgroup holds a stream's values in registers: 256 threads of 16
-pub const HYPER_INJECT_NORM_MAX_HIDDEN: usize = 256 * 16;
+pub const HYPER_INJECT_NORM_MAX_HIDDEN: usize = 1024 * 4;
 pub(crate) const HYPER_Q8_BINDINGS: usize = 6;
 pub(crate) const HYPER_Q8_PUSH_BYTES: u32 = 11 * 4;
 
