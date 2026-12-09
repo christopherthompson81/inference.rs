@@ -1116,3 +1116,35 @@ runs more, smaller kernels (hyper ops unfused, an activation quantize before eac
 by replaying them as a graph: no host cost a kernel, no idle mid-step. On Vulkan the per-dispatch host cost is what
 eager pays; replay removes it but adds ~1 ms of serial host work a step (input copies 0.21, input processing 0.28,
 n-gram staging 0.10, sampling's full-logits readback 0.13) and sizes attention for its capture's bucket. Next: those.
+
+## Run 45 - 2026-12-09 03:32
+
+Replay's serial host work (Run 44's ~1 ms a step), by scratch timers over a steady 1,500-token decode (ms a step):
+input processing 0.44-0.59, of it 0.52 building the decode metadata as device tensors (an upload each); the replay
+call 0.43-0.53, mostly ~20 copies of those tensors into the capture's inputs; n-gram staging 0.15-0.21; sampling
+0.22-0.26 (the full logits read back); outside the step 0.12-0.16; GPU wait 7.8.
+
+Changes:
+- `DecodePagedRows::build` stages on the host under Vulkan replay as under CUDA graphs (the eager fallback already
+  materializes host-staged metadata). A replay builds its step's metadata on the CPU and writes every host input
+  into the capture at once (`vulkan::write_from_host`: one staging buffer, the copies between one barrier pair,
+  `Recorder::copies`); only a capture builds device metadata. Input processing 0.55 -> 0.05-0.09 ms, the replay call
+  0.5 -> 0.11-0.22. Host and device keys match (no recaptures); greedy output identical to eager on the same build.
+- Greedy rows on Vulkan sample by a device argmax (`try_sample_batch_vulkan`), the logits kept on the device for
+  them, a lone sequence's too: 4 bytes back, not the vocabulary's logits. Output identical.
+- Pipelined decode for token-window models: the lease (Run 41) now chains Qwen4. The continuation writes the next
+  step's metadata behind the running step, then waits for the running step's token (the one input the next step needs
+  from the host: its n-gram rows), advances the window by it (`TokenWindow::advanced`), stages the rows and submits;
+  the engine's bookkeeping for the token runs while the GPU works (`ReplayState::replay_after`).
+
+Per-kernel GPU time, steady state, eager vs replay (both profiled): 7.75 vs 7.83 ms a token, no kernel more than ~20
+us apart; attention sized for the capture's bucket costs nothing measurable. Thermals per round (new A/B column):
+58-60 C and 1,908-1,955 MHz in both modes, so the spread is not thermal.
+```
+master eager vs replay (host writes + device argmax, not pipelined):
+  rt 112.6 114.6 113.7 (90-92% busy)    replay 111.5 111.0 111.8 (86% busy)
+master eager vs pipelined replay:
+  rt 115.6 117.4 114.8 (91-92% busy)    pipelined 121.3 120.3 120.5 (91-93% busy)
+```
+~115.9 -> ~120.7 tok/s (+4%) over eager; a single run reached 123.8 at 95% busy. Long-prompt greedy continuation
+identical to eager. Left in the serial path: the token wait, n-gram gather and staging (~0.15 ms), the submit.

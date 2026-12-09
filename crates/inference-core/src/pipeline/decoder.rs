@@ -730,13 +730,13 @@ impl DecoderPipeline {
         let Some(host_step) = StepTensors::of(input_ids, &mut host_meta, &extra) else {
             return Ok(None);
         };
-        // the next token window would need this step's token on the host
         let launch = |resident_input: Tensor| {
-            token_window.is_none().then(|| VulkanDecodeLaunch {
+            Some(VulkanDecodeLaunch {
                 resident_input,
                 rows: rows.clone(),
                 position_ids: position_ids.to_vec(),
                 extra: extra.clone(),
+                window: token_window.cloned(),
             })
         };
         // what the model reads from the token window, written where the capture reads it
@@ -797,7 +797,9 @@ impl DecoderPipeline {
 
 #[cfg(feature = "vulkan")]
 impl DecoderPipeline {
-    // the step one token past `launch`'s, its token ids already in the capture's input (a device sampler wrote them)
+    // the step one token past `launch`'s, its token ids already in the capture's input (a device sampler wrote them).
+    // Its metadata goes in behind the running step; a token-window model then waits for that step's token, the one
+    // thing its next inputs need from the host (the window's n-gram rows), and the replay follows
     fn replay_vulkan_decode_one_token(
         &mut self,
         launch: VulkanDecodeLaunch,
@@ -808,6 +810,7 @@ impl DecoderPipeline {
             rows,
             position_ids,
             extra,
+            window,
         } = launch;
         let Some(rows) = rows.advance_one_token(position_ids.len()) else {
             return Ok(None);
@@ -826,7 +829,24 @@ impl DecoderPipeline {
         if state.disabled() {
             return Ok(None);
         }
-        let Some((logits, resident_input)) = state.replay(&step, true)? else {
+        let preceding = self.token_window_preceding();
+        let mut next_window = None;
+        let mut staged = None;
+        let replayed = state.replay_after(&step, true, || {
+            let (Some(window), Some(preceding)) = (&window, preceding) else {
+                return Ok(true);
+            };
+            let tokens = resident_input.flatten_all()?.to_vec1::<u32>()?;
+            let advanced = window.advanced(&tokens, preceding);
+            if !self.stage_decode_window(&advanced)? {
+                return Ok(false);
+            }
+            staged = Some(Unstage(self));
+            next_window = Some(advanced);
+            Ok(true)
+        })?;
+        drop(staged);
+        let Some((logits, resident_input)) = replayed else {
             return Ok(None);
         };
         Ok(Some(ForwardStepResult::device_decode(
@@ -836,6 +856,7 @@ impl DecoderPipeline {
                 rows,
                 position_ids,
                 extra,
+                window: next_window,
             })),
         )))
     }

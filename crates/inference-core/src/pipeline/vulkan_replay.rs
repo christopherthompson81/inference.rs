@@ -44,6 +44,8 @@ pub struct VulkanDecodeLaunch {
     pub(crate) rows: std::sync::Arc<DecodePagedRows>,
     pub(crate) position_ids: Vec<usize>,
     pub(crate) extra: Vec<(&'static str, Tensor)>,
+    // what a token-window model reads before the step's tokens, its rows' tokens up to the step's input
+    pub(crate) window: Option<crate::model::TokenWindow>,
 }
 
 impl VulkanDecodeLaunch {
@@ -179,6 +181,17 @@ impl VulkanDecodeReplay {
         step: &StepTensors,
         resident: bool,
     ) -> Result<Option<(Tensor, Tensor)>> {
+        self.replay_after(step, resident, || Ok(true))
+    }
+
+    /// As [`Self::replay`], running `before_submit` between writing the inputs and submitting the replay (a step
+    /// waiting on its token for what it stages from it); `false` from it leaves the capture unreplayed.
+    pub(crate) fn replay_after(
+        &mut self,
+        step: &StepTensors,
+        resident: bool,
+        before_submit: impl FnOnce() -> Result<bool>,
+    ) -> Result<Option<(Tensor, Tensor)>> {
         let Some(at) = self.entries.iter().position(|e| e.key == step.key) else {
             return Ok(None);
         };
@@ -195,6 +208,10 @@ impl VulkanDecodeReplay {
             }
         }
         inference_tensor::vulkan::write_from_host(&host)?;
+        if !before_submit()? {
+            self.entries.push(entry);
+            return Ok(None);
+        }
         inference_tensor::vulkan::replay(&entry.capture)?;
         let logits = entry.logits.copy()?;
         let resident_input = entry.inputs[0].clone();
