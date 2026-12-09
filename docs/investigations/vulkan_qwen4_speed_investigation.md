@@ -969,3 +969,47 @@ this form once a link went with it, is level too.
 What the windows do show: 9.28 ms of GPU a token against 10.96 ms wall at 91.2 tok/s under the profiler, so the GPU idles
 ~1.7 ms a token (15%). Next: where that idle sits (recording ahead of the first submit, the logits read and sampling,
 submit boundaries).
+
+## Run 40 - 2026-12-09 00:06
+
+Question: where is decode's GPU idle (Run 39: ~1.7 ms a token), and why is replay slower than eager?
+
+Profiler additions: GPU gaps between batches by size, host time before each dispatch, host time blocked on the GPU,
+query pools reset from the host where the device allows it (the GPU-side reset of 8,192 queries sat inside each gap), a
+batches-only mode (`INFERENCE_VULKAN_PROFILE=batches`: a start and an end timestamp a batch, near-unperturbed), and
+timestamps inside replayed captures.
+
+Eager, batches-only, ~503 tokens: GPU busy 8.9 ms a token, idle ~1.05 ms, of which ~0.75 ms is ~22 us gaps at batch
+boundaries where the GPU finished before the host submitted the next batch. Host sensitivity, a spin of N us added to
+every recorded dispatch (tok/s, two passes):
+```
+base ~102.6   +2 us ~79 (+2.9 ms a token for 2.6 ms added)   +4 us ~66 (+5.4 ms for 5.2 ms)
+```
+Every host us a dispatch costs a full us of decode, so recording paces eager decode (Run 16's "recording is not the
+bound" was wrong: replay lost for the reason below, not because the GPU was the bound). Host cost ~5.5 us a dispatch,
+spread over allocation, the buffer pool, hazard tracking and tensor bookkeeping; no hot spot (DWARF stacks mostly
+unresolved in the dev build). Submit thresholds (8,64 / 8,256 / 64,64 / 32,256): no difference outside the noise.
+
+The driver's `libnvidia-gpucomp` thread compiles for ~22 s after a server's first request (none while idle after
+load), then stops. Decode rounds during it held their rate, but a server's first 800-token request runs ~97-98 tok/s
+against ~106-109 for the next ones, every time; likely the post-load warm-up seen in the web UI. Not pursued here.
+
+Replay: one capture served all 800 tokens, yet its step took 9.8 ms of submit-to-done against eager's 9.75 ms whole
+token. Profiled inside the replay, its kernels summed less than eager's (8.3 vs 9.7 ms a token), but a step ran ~170
+command buffers: during a capture nothing is in flight, so the "submit after 8 dispatches while the GPU idles" rule split
+it every 8 dispatches, and each captured command buffer boundary idles the GPU ~17 us per replay. Fix: a capture records
+into one batch. Replayed step 9.8 -> 8.77 ms; greedy continuation identical to eager. Three alternated passes, three
+800-token requests a server (tok/s):
+```
+replay before: 94.2 92.3 91.9 | 81.7 89.5 86.1 | 83.4 86.2 91.3     (~88.5)
+replay after:  97.7 102.6 99.8 | 98.4 100.2 99.0 | 96.6 100.1 98.5  (~99.2, +12%)
+eager:         97.9 109.0 108.7 | 98.1 108.8 107.9 | 96.9 105.9 106.5
+```
+GPU load sampled every 200 ms over the decode: replay 84% (min 74), eager 93% (min 61), both at 1,943 MHz and ~300 W.
+
+Decode step phases (ms, scratch timers): eager inputs 0.15, forward 7.0 (recording, the GPU running alongside), GPU wait
+1.65, sampling 0.11; replay inputs 0.39, forward 0.73 (input copies, submit), GPU wait 8.4, sampling 0.25, between steps
+0.12-0.18. Replay's GPU step (~8.4 ms) beats eager's (~8.9), but ~1.5 ms of host work a step runs with the GPU idle:
+the next step needs the token this one samples. CUDA breaks that with sampling on the device and one-token lookahead
+(`StepLookahead::OneToken`, the completion worker); Vulkan has neither. With them, replay would run at its GPU time,
+~8.4 ms a step (~119 tok/s steady).

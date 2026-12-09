@@ -231,6 +231,14 @@ impl Context {
             && !crate::shaders::MOE_MM_CM2_Q4_0_N128.is_empty()
             && std::env::var_os(NO_CM2_ENV).is_none()
             && coop_matrix2(&instance, physical);
+        // a profile's query pools reset from the host, so the GPU's reset of each batch's pool stays out of its timings
+        let host_query_reset = std::env::var_os(crate::stream::PROFILE_ENV).is_some() && {
+            let mut supported = vk::PhysicalDeviceVulkan12Features::default();
+            let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported);
+            // SAFETY: `physical` came from this instance, and the chained struct outlives the call
+            unsafe { instance.get_physical_device_features2(physical, &mut features2) };
+            supported.host_query_reset == vk::TRUE
+        };
         let mut extensions = REQUIRED_EXTENSIONS.map(CStr::as_ptr).to_vec();
         if has_coop {
             extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
@@ -248,6 +256,7 @@ impl Context {
             vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(true)
+            .host_query_reset(host_query_reset)
             .shader_float16(has_coop)
             .shader_int8(has_int8_coop)
             .vulkan_memory_model(has_coop)
@@ -288,9 +297,10 @@ impl Context {
             let mut stream = Stream::new(&device, family, queue)?;
             stream.max_in_flight = Some(crate::stream::DISCRETE_MAX_IN_FLIGHT);
             if std::env::var_os(crate::stream::PROFILE_ENV).is_some() {
-                stream.profile = Some(Box::new(crate::stream::Profile::new(f64::from(
-                    properties.limits.timestamp_period,
-                ))));
+                stream.profile = Some(Box::new(crate::stream::Profile::new(
+                    f64::from(properties.limits.timestamp_period),
+                    host_query_reset,
+                )));
             }
             lanes.push(Lane {
                 timeline: stream.timeline,
@@ -494,6 +504,7 @@ impl Context {
         let mut stream = lane.stream.lock().expect("vulkan stream poisoned");
         self.live()?;
         self.reclaim(lane, &mut stream)?;
+        let capturing = stream.captured.is_some();
         let batch = stream.open(&self.device)?;
         let recorder = Recorder {
             context: self,
@@ -522,11 +533,13 @@ impl Context {
         let dispatches = batch.dispatches;
         let since =
             lane.allocated.load(Ordering::Relaxed) - lane.flushed_at.load(Ordering::Relaxed);
-        if dispatches >= DISPATCHES_PER_SUBMIT
-            || batch.work >= WORK_PER_SUBMIT
-            || since >= BYTES_PER_SUBMIT
-            || lane.flush_requested.load(Ordering::Acquire)
-            || (dispatches >= DISPATCHES_WHEN_IDLE && stream.idle(&self.device)?)
+        // a capture runs nothing until replayed, so splitting it would only add command buffer boundaries to each replay
+        if !capturing
+            && (dispatches >= DISPATCHES_PER_SUBMIT
+                || batch.work >= WORK_PER_SUBMIT
+                || since >= BYTES_PER_SUBMIT
+                || lane.flush_requested.load(Ordering::Acquire)
+                || (dispatches >= DISPATCHES_WHEN_IDLE && stream.idle(&self.device)?))
         {
             self.flush_lane(index, &mut stream)?;
         }
@@ -607,7 +620,7 @@ impl Context {
             .semaphores(&semaphores)
             .values(&values);
         // SAFETY: the semaphore belongs to this device and the batch it waits for is submitted
-        unsafe { self.device.wait_semaphores(&wait, u64::MAX)? };
+        unsafe { crate::stream::blocked(|| self.device.wait_semaphores(&wait, u64::MAX))? };
         self.lanes[index]
             .completed
             .fetch_max(serial, Ordering::AcqRel);
@@ -729,12 +742,18 @@ impl Context {
             retained: Vec::new(),
             dispatches: 0,
             fence: None,
+            profiles: Vec::new(),
         };
         for mut batch in batches {
             inner.buffers.push(batch.buffer);
             inner.fences.push(batch.fence);
             inner.retained.append(&mut batch.retained);
             inner.dispatches += batch.dispatches;
+            if let Some(pool) = batch.queries {
+                inner
+                    .profiles
+                    .push((pool, std::mem::take(&mut batch.profiled)));
+            }
         }
         if waits {
             return Err(crate::Error::Capture(
@@ -776,6 +795,7 @@ impl Context {
             &capture.inner.buffers,
             fence,
             capture.inner.clone(),
+            capture.inner.profiles.clone(),
         )?;
         lane.submitted.store(serial, Ordering::Release);
         capture.last.store(serial, Ordering::Release);
@@ -861,6 +881,11 @@ impl Context {
     }
 }
 
+thread_local! {
+    // when this thread recorded its last profiled dispatch
+    static LAST_PROFILED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
 impl Recorder<'_> {
     // a timestamp after `kernel`'s dispatch, while profiling and the batch's pool has room
     /// While profiling, the shape and multiply-adds the next dispatch reports (its op's main one).
@@ -874,6 +899,13 @@ impl Recorder<'_> {
         let Some(pool) = self.queries else {
             return;
         };
+        if crate::stream::profile_batches_only() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let host = LAST_PROFILED
+            .with(|last| last.replace(Some(now)))
+            .map_or(0.0, |last| (now - last).as_nanos() as f64);
         let shape = self.shape.borrow_mut().take();
         let mut profiled = self.profiled.borrow_mut();
         if profiled.len() + 1 >= crate::stream::PROFILE_QUERIES as usize {
@@ -884,6 +916,7 @@ impl Recorder<'_> {
             kernel,
             shape,
             waited,
+            host,
         });
         // SAFETY: the buffer is recording and the query index is in the pool
         unsafe {
@@ -1529,6 +1562,8 @@ struct CaptureInner {
     retained: Vec<Retained>,
     dispatches: usize,
     fence: Option<vk::Fence>,
+    // while profiling, each captured batch's query pool and the dispatches it times
+    profiles: Vec<(vk::QueryPool, Vec<crate::stream::Profiled>)>,
 }
 
 impl Drop for CaptureInner {
@@ -1543,6 +1578,10 @@ impl Drop for CaptureInner {
         if let Some(fence) = self.fence.take() {
             // SAFETY: no replay of the capture is unfinished, as above
             unsafe { context.device.destroy_fence(fence, None) };
+        }
+        for (pool, _) in self.profiles.drain(..) {
+            // SAFETY: as above
+            unsafe { context.device.destroy_query_pool(pool, None) };
         }
         let lane = &context.lanes[self.stream];
         lane.released
