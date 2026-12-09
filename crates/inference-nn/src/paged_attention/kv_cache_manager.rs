@@ -15,6 +15,12 @@ use super::block_hash::BlockHash;
 
 use super::block_pool::{BlockPool, PrefixBlockRetention};
 
+/// An imported prefix's held blocks, in key order; `fill` the fresh ones to write, as `(key index, block id)`.
+pub struct ImportedBlocks {
+    pub fill: Vec<(usize, usize)>,
+    blocks: Vec<usize>,
+}
+
 /// Result of `get_computed_blocks`: cached block IDs and how many tokens they cover.
 #[derive(Debug)]
 pub struct ComputedBlocks {
@@ -751,35 +757,52 @@ impl KVCacheManager {
         req.num_cached_blocks = num_full_blocks;
     }
 
-    /// Get the block IDs allocated for a request.
-    /// Fresh blocks for the hashes of an imported prefix no block caches yet, as `(index, block id)`; `None` when the
-    /// unreserved free blocks cannot hold them. The import holds them until `release_imported_blocks`.
+    /// Holds an imported prefix's blocks: the ones it already caches, and fresh ones for the hashes it lacks; `None`
+    /// when the unreserved free blocks cannot hold those. The import holds them until `release_imported_blocks`.
     pub fn allocate_imported_blocks(
         &mut self,
         block_hashes: &[BlockHash],
-    ) -> Option<Vec<(usize, usize)>> {
+    ) -> Option<ImportedBlocks> {
         // a restored prefix holds no sliding group's windows
         if self.sliding.is_some() {
             return None;
         }
-        let missing = (0..block_hashes.len())
-            .filter(|&i| {
+        let cached = block_hashes
+            .iter()
+            .map(|&hash| {
                 self.block_pool
-                    .get_common_cached_block(block_hashes[i], &self.kv_cache_group_ids)
-                    .is_none()
+                    .get_common_cached_block(hash, &self.kv_cache_group_ids)
             })
             .collect::<Vec<_>>();
-        if missing.len() > self.num_unreserved_blocks() {
+        // held first, so the fresh blocks' evictions cannot take the prefix's own cached blocks
+        let held = cached.iter().flatten().copied().collect::<Vec<_>>();
+        self.block_pool.touch(&held);
+        let missing = (0..block_hashes.len())
+            .filter(|&i| cached[i].is_none())
+            .collect::<Vec<_>>();
+        let ids = (missing.len() <= self.num_unreserved_blocks())
+            .then(|| self.block_pool.get_new_blocks(missing.len()))
+            .flatten();
+        let Some(ids) = ids else {
+            self.block_pool.free_blocks(&held);
             return None;
+        };
+        let fill = missing.into_iter().zip(ids).collect::<Vec<_>>();
+        let mut blocks = cached;
+        for &(i, id) in &fill {
+            blocks[i] = Some(id);
         }
-        let ids = self.block_pool.get_new_blocks(missing.len())?;
-        Some(missing.into_iter().zip(ids).collect())
+        Some(ImportedBlocks {
+            fill,
+            blocks: blocks.into_iter().flatten().collect(),
+        })
     }
 
     /// Registers filled imported blocks under their hashes, so prefix matches find them.
-    pub fn cache_imported_blocks(&mut self, blocks: &[(usize, usize)], block_hashes: &[BlockHash]) {
-        let ids = blocks.iter().map(|&(_, id)| id).collect::<Vec<_>>();
-        let hashes = blocks
+    pub fn cache_imported_blocks(&mut self, imported: &ImportedBlocks, block_hashes: &[BlockHash]) {
+        let ids = imported.fill.iter().map(|&(_, id)| id).collect::<Vec<_>>();
+        let hashes = imported
+            .fill
             .iter()
             .map(|&(i, _)| block_hashes[i])
             .collect::<Vec<_>>();
@@ -790,8 +813,9 @@ impl KVCacheManager {
     }
 
     /// Ends an import's hold on its blocks: a prefix retention lease keeps them, else they are cached free blocks.
-    pub fn release_imported_blocks(&mut self, blocks: &[(usize, usize)]) {
-        let ids = blocks.iter().map(|&(_, id)| id).collect::<Vec<_>>();
+    pub fn release_imported_blocks(&mut self, imported: &ImportedBlocks) {
+        // tail first, as a finished request frees, so the prefix's head outlives it
+        let ids = imported.blocks.iter().rev().copied().collect::<Vec<_>>();
         self.block_pool.free_blocks(&ids);
     }
 
@@ -895,6 +919,38 @@ impl KVCacheManager {
 mod tests {
     use super::*;
     use crate::paged_attention::block_hash::compute_block_hashes;
+
+    // a later request evicts a freed prefix's tail; restoring the tail must not evict the head it still caches
+    #[test]
+    fn an_import_keeps_the_prefix_blocks_still_cached() {
+        const BLOCK: usize = 4;
+        const BLOCKS: usize = 8;
+        const EVICTED: usize = 2;
+        let tokens: Vec<u32> = (1..).take(BLOCKS * BLOCK).collect();
+        let hashes = compute_block_hashes(&tokens, BLOCK, &[], &[]);
+        let mut mgr = KVCacheManager::new(16, BLOCK, true, vec![0]);
+        let free = mgr.num_free_blocks();
+        mgr.allocate_slots(1, BLOCKS * BLOCK, &[]).unwrap();
+        mgr.cache_blocks(1, &hashes, BLOCKS * BLOCK);
+        mgr.free(1);
+        mgr.allocate_slots(2, (free - BLOCKS + EVICTED) * BLOCK, &[])
+            .unwrap();
+        mgr.free(2);
+        let held = mgr.get_computed_blocks(&hashes, BLOCKS * BLOCK + 1);
+        assert_eq!(held.block_ids.len(), BLOCKS - EVICTED);
+
+        let imported = mgr.allocate_imported_blocks(&hashes).unwrap();
+        assert_eq!(
+            imported.fill.iter().map(|&(i, _)| i).collect::<Vec<_>>(),
+            (BLOCKS - EVICTED..BLOCKS).collect::<Vec<_>>()
+        );
+        mgr.cache_imported_blocks(&imported, &hashes);
+        mgr.release_imported_blocks(&imported);
+        let restored = mgr.get_computed_blocks(&hashes, BLOCKS * BLOCK + 1);
+        assert_eq!(restored.block_ids.len(), BLOCKS);
+        assert_eq!(restored.block_ids[..BLOCKS - EVICTED], held.block_ids[..]);
+        assert_eq!(mgr.num_free_blocks(), free);
+    }
 
     // a request allocated whole keeps only its window's sliding blocks as the window advances; the pool admits only
     // the windows it fits; free and trim give the blocks back
