@@ -259,39 +259,47 @@ void main() {
 #ifdef CACHE_QUANT
         stage_quant_tile(end, kvh);
 #else
-        // positions fastest, so a subgroup's loads are one dims group's consecutive positions: contiguous in the cache
-        for (uint i = t; i < BC * (HS / 8); i += THREADS) {
-            uint p = i % BC;
-            uint d8 = i / BC;
+        // positions fastest, so a subgroup's loads are one dims group's consecutive positions: contiguous in the cache;
+        // a thread's position is the same each pass (THREADS a multiple of BC), so its block is looked up once and the
+        // passes' loads unrolled, all in flight together
+        {
+            uint p = t % BC;
             uint pos = p0 + p;
-            f16vec4 a = f16vec4(0.0), b = f16vec4(0.0);
-            if (pos < end) {
-                uint block = block_tables[pc.table_off + pos / bs];
-                // [blocks, kv_heads, head_size / 8, block_size, 8] halves, two f16vec4s a (dims, position)
-                uint at = ((block * pc.kv_heads + kvh) * (HS / 8) + d8) * bs + pos % bs;
-                a = key_cache[at * 2];
-                b = key_cache[at * 2 + 1];
+            bool live = pos < end;
+            // [blocks, kv_heads, head_size / 8, block_size, 8] halves, two f16vec4s a (dims, position)
+            uint row = live ? ((block_tables[pc.table_off + pos / bs] * pc.kv_heads + kvh) * (HS / 8)) * bs + pos % bs : 0;
+            [[unroll]] for (uint j = 0; j < BC * (HS / 8) / THREADS; j++) {
+                uint d8 = t / BC + j * (THREADS / BC);
+                f16vec4 a = f16vec4(0.0), b = f16vec4(0.0);
+                if (live) {
+                    uint at = row + d8 * bs;
+                    a = key_cache[at * 2];
+                    b = key_cache[at * 2 + 1];
+                }
+                uint k = (p * K_STRIDE + d8 * 8) / 4;
+                smem[k] = a;
+                smem[k + 1] = b;
             }
-            uint k = (p * K_STRIDE + d8 * 8) / 4;
-            smem[k] = a;
-            smem[k + 1] = b;
         }
-        for (uint i = t; i < HS * (BC / 4); i += THREADS) {
-            uint d = i / (BC / 4);
-            uint p = (i % (BC / 4)) * 4;
+        {
+            uint p = (t % (BC / 4)) * 4;
             uint pos = p0 + p;
-            f16vec4 v = f16vec4(0.0);
-            if (pos < end) {
-                // [blocks, kv_heads, head_size, block_size]: positions pos..pos+3 of dimension d (one block: bs % 4 == 0)
-                uint block = block_tables[pc.table_off + pos / bs];
-                v = value_cache[(((block * pc.kv_heads + kvh) * HS + d) * bs + pos % bs) / 4];
-                for (uint c = 1; c < 4; c++) {
-                    if (pos + c >= end) {
-                        v[c] = float16_t(0.0);
+            bool live = pos < end;
+            // [blocks, kv_heads, head_size, block_size]: positions pos..pos+3 of a dimension (one block: bs % 4 == 0)
+            uint row = live ? (block_tables[pc.table_off + pos / bs] * pc.kv_heads + kvh) * HS * bs + pos % bs : 0;
+            [[unroll]] for (uint j = 0; j < HS * (BC / 4) / THREADS; j++) {
+                uint d = t / (BC / 4) + j * (THREADS / (BC / 4));
+                f16vec4 v = f16vec4(0.0);
+                if (live) {
+                    v = value_cache[(row + d * bs) / 4];
+                    for (uint c = 1; c < 4; c++) {
+                        if (pos + c >= end) {
+                            v[c] = float16_t(0.0);
+                        }
                     }
                 }
+                smem[(V_OFF + d * V_STRIDE + p) / 4] = v;
             }
-            smem[(V_OFF + d * V_STRIDE + p) / 4] = v;
         }
 #endif
         barrier();

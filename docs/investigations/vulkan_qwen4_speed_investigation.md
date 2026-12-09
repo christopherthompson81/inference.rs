@@ -1209,3 +1209,30 @@ gather ahead (master 11dfc6fa4): 2,804 / 2,828 tok/s (93-95% busy)
 + causal marker:                 3,050 / 3,035 tok/s (94-95% busy)
 ```
 +8%. Vulkan prefill ~3,042 tok/s, ~83% of CUDA's ~3,650.
+
+## Run 49 - 2026-12-09 05:44
+
+What bounds the cm2 prompt attention (`prompt_attention_throughput`, Qwen4's shape, f16 cache; master ~21 / 19 / 19
+TFLOPS at 2K / 6K / 12K positions)? Scratch cuts, not kept:
+```
+no K/V staging at all:                  41.6 / 52.8 / 58.2
+staging's shared stores, no cache reads: 39.9 / 51.9 / 53.4
+```
+So two thirds of the time is the cache reads, the shared stores and barriers cheap.
+
+- Two 64-row blocks a workgroup sharing each staged tile (halving the reads), outputs summed in f16 to make room:
+  9.0 / 10.0 / 10.1, 4x slower. The driver's statistics (`print_pipeline_statistics`): every variant at 255 registers;
+  spills 144 B a thread (master), 1,792 B (two blocks). At 256 threads still 1,040 B: workgroup-scope A operands (Q)
+  replicate across the subgroups, so more rows a workgroup do not fit on this card, f16 outputs or not.
+- Row blocks fastest in the grid (workgroups resident together read the same split's tiles, for L2 reuse): 17.7 / 18.4 /
+  18.5, no gain: the reads already hit L2.
+- Load latency, then: each staging pass looked up its position's block (a dependent load) before the cache load, in a loop
+  the compiler did not unroll. A thread's position is the same every pass (THREADS a multiple of BC), so the block is
+  looked up once and the passes unrolled: **29.5 / 36.4 / 38.8 TFLOPS** (2x at 12K), spills 128 B. Same arithmetic,
+  same order: greedy continuations identical (12K and short prompts); Vulkan suites pass.
+- The bench now also runs 8- and 3-bit caches (`paged_prefill_cm2_quant`): ~21 / 24 / 24.5 TFLOPS. The same hoist and
+  unroll there: no change (20.5 / 24.0 / 24.0 for q8), reverted; its staging is bound by the decoding or the scattered
+  f16 stores into V's tile, not latency.
+
+Prefill A/B (f16 cache, three ~12K prompts a round): master cf5e23b7c 3,012 / 2,918 tok/s, unrolled staging 3,183 /
+3,180 (+7%). Vulkan prefill ~3,180 tok/s, ~87% of CUDA's ~3,650.
