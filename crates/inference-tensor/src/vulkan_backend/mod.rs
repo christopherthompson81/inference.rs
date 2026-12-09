@@ -1905,6 +1905,72 @@ pub(crate) fn qsa_keep_bits(cells: &Tensor, n_kv: usize) -> Result<Tensor> {
     Ok(tensor_of(out, (rows, words)))
 }
 
+pub(crate) fn qsa_scores(
+    q: &Tensor,
+    (keys, keys_hi): (&Tensor, &Tensor),
+    cells: &Tensor,
+    rows_per_seq: usize,
+    scale: f32,
+) -> Result<Option<Tensor>> {
+    let (rows, heads, d) = q.dims3()?;
+    let (_, split) = keys.dims2()?;
+    let (seqs, pools) = cells.dims2()?;
+    let half = keys.dtype();
+    let fits = matches!(half, DType::F16 | DType::BF16)
+        && keys_hi.dtype() == half
+        && keys_hi.dim(1)? == d - split
+        && keys.is_contiguous()
+        && keys_hi.is_contiguous()
+        && heads <= inference_vulkan::QsaScores::MAX_HEADS
+        && d <= inference_vulkan::QsaScores::MAX_D
+        && [
+            d,
+            split,
+            keys.layout().start_offset(),
+            keys_hi.layout().start_offset(),
+        ]
+        .iter()
+        .all(|v| v % 4 == 0)
+        && rows == seqs * rows_per_seq;
+    if !fits {
+        return Ok(None);
+    }
+    let (qb, kb, hb, cb) = (
+        bound(&q.to_dtype(DType::F32)?.contiguous()?, DType::F32)?,
+        bound(keys, half)?,
+        bound(keys_hi, half)?,
+        bound(&cells.contiguous()?, DType::U32)?,
+    );
+    let device = q.device().as_vulkan_device()?.clone();
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(rows * pools * 4)?),
+        device: device.clone(),
+        count: rows * pools,
+        dtype: DType::F32,
+    };
+    device
+        .context
+        .record(|r| {
+            r.qsa_scores(&inference_vulkan::QsaScores {
+                rows,
+                rows_per_seq,
+                heads,
+                d,
+                split,
+                pools,
+                scale,
+                f16: half == DType::F16,
+                q: (&qb.0, qb.1),
+                keys: (&kb.0, kb.1),
+                keys_hi: (&hb.0, hb.1),
+                cells: (&cb.0, cb.1),
+                scores: &out.buffer,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, (rows, pools))))
+}
+
 pub(crate) fn qsa_select_cells(
     scores: &Tensor,
     positions: &Tensor,
@@ -3966,6 +4032,72 @@ mod tests {
             ids.to_device(&vk)?.contiguous()?.to_vec1::<u32>()?,
             ids.to_vec1::<u32>()?
         );
+        Ok(())
+    }
+
+    // QSA's indexer scores read in place against the gathered tensor-op form: both 16-bit key types, a key cache
+    // viewed past its start, two query rows a sequence
+    #[test]
+    fn vulkan_qsa_scores_match_the_gathered_sums() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        let (seqs, rows_per_seq, heads, d, split, cells, pools) = (3, 2, 4, 128, 64, 40, 24);
+        let wave = |n: usize, k: f64| -> Result<Tensor> {
+            Tensor::arange(0u32, n as u32, &Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .affine(k, 0.3)?
+                .sin()
+        };
+        let q = wave(seqs * rows_per_seq * heads * d, 0.37)?.reshape((
+            seqs * rows_per_seq,
+            heads,
+            d,
+        ))?;
+        let picks = (0..seqs * pools)
+            .map(|i| ((i * 7 + 3) % cells) as u32)
+            .collect::<Vec<_>>();
+        let pool_cells = Tensor::from_vec(picks, (seqs, pools), &Device::Cpu)?;
+        let scale = 0.088f32;
+        for dtype in [DType::F16, DType::BF16] {
+            // four rows ahead of the keys, so the views start past the buffers' first element
+            let lo = wave((cells + 4) * split, 0.11)?
+                .to_dtype(dtype)?
+                .reshape((cells + 4, split))?;
+            let hi = wave((cells + 4) * (d - split), 0.23)?
+                .to_dtype(dtype)?
+                .reshape((cells + 4, d - split))?;
+            let (lo, hi) = (lo.narrow(0, 4, cells)?, hi.narrow(0, 4, cells)?);
+            let keys = Tensor::cat(&[&lo, &hi], 1)?
+                .index_select(&pool_cells.flatten_all()?, 0)?
+                .to_dtype(DType::F32)?
+                .reshape((seqs, pools, d))?
+                .transpose(1, 2)?
+                .contiguous()?;
+            let want = (q
+                .reshape((seqs, rows_per_seq * heads, d))?
+                .matmul(&keys)?
+                .relu()?
+                .reshape((seqs, rows_per_seq, heads, pools))?
+                .sum(2)?
+                * f64::from(scale))?
+            .reshape((seqs * rows_per_seq, pools))?;
+            let (vlo, vhi) = (
+                lo.to_device(&vk)?.narrow(0, 0, cells)?,
+                hi.to_device(&vk)?.narrow(0, 0, cells)?,
+            );
+            let vlo = Tensor::cat(&[&Tensor::zeros((4, split), dtype, &vk)?, &vlo], 0)?
+                .narrow(0, 4, cells)?;
+            let vhi = Tensor::cat(&[&Tensor::zeros((4, d - split), dtype, &vk)?, &vhi], 0)?
+                .narrow(0, 4, cells)?;
+            let got = super::qsa_scores(
+                &q.to_device(&vk)?,
+                (&vlo, &vhi),
+                &pool_cells.to_device(&vk)?,
+                rows_per_seq,
+                scale,
+            )?
+            .expect("the kernel takes these operands");
+            assert_close(&got, &want, DOT_TOLERANCE)?;
+        }
         Ok(())
     }
 

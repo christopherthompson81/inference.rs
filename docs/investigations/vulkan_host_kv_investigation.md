@@ -94,3 +94,45 @@ Findings:
 - CUDA's long prefill could take Vulkan's staging: a 64K prompt's host prefill at 2,307 against 3,072 in VRAM.
 
 Next: profile Vulkan decode at 30K vs 130K to confirm where the context-linear time goes (indexer score, top-k).
+
+## Run 5 - 2026-12-09 18:00
+
+Question: where does Vulkan decode's context-linear time (Run 4) go?
+
+Command: `decprof_ctx.sh` (scratch): `INFERENCE_VULKAN_PROFILE=1`, 262K host K/V load, q8, 1,000 tokens greedy after a
+30K and a 130K prompt; `dec_cats.py` sums the profile's pure-decode windows per token.
+```
+GPU per decode token              30K prompt    130K prompt
+total                             10.0 ms       15.0 ms
+matmul_f32_dot (indexer scores)   1.04          3.34
+qsa_select_cells (top-k)          0.32          1.38
+widen_f16 + copy_b16 + index_b32  small         0.93
+```
+A 130K window: 4.64 s of GPU in 5.0 s (idle between batches 0.36 s), so decode is GPU-bound; the wall's larger gap in
+the first parse was the run's trailing idle window. The context-linear ~5 ms is the indexer: off CUDA,
+`scores_gemm` gathers every pooled key (`index_select` of both halves, a `cat`, f16 widened to f32) and runs an f32
+GEMV per layer (`m=4 n=32768 k=128`, 292 us each, ~57 GB/s), then the top-k over 32,768 scores (138 us a layer).
+CUDA's `qsa_scores` reads the f16 keys in place (8 MB a layer at 130K, ~10 us at bandwidth).
+
+Change (branch `perf/vulkan-qsa-scores`): `qsa_scores.comp`, a thread a pool cell, the query rows' heads in shared
+memory, the key's two 16-bit halves (f16 or bf16) read in place; `inference_nn`'s `qsa_scores` takes it on Vulkan, and
+QSA scores under 16 rows through it as on CUDA. Test `vulkan_qsa_scores_match_the_gathered_sums` (both key types, keys
+viewed past their buffer's start, two rows a sequence).
+
+Results, 262K host K/V load, q8 (`qs_ab.sh`, `qs_ab2.sh`; tok/s prefill / decode):
+```
+                                   Run 3 build       fused scores
+30K prompt, 200 tokens             2,770 / 102.6     2,782 / 110.1  (+7% decode)
+64K prompt, 200 tokens             1,971 / 86.6      1,950 / 98.9   (+14%)
+130K prompt, 200 tokens            1,669 / 67.8      1,629 / 62.0   (outlier, below)
+130K alone, 1000 tokens, round 1   1,644 / 69.1      1,539 / 83.1
+130K alone, 1000 tokens, round 2   1,610 / 65.2      1,635 / 93.2   (mean +31%)
+profiled, 1000 tokens              GPU 15.0 ms/tok   11.8 ms/tok
+```
+The 200-token 130K reading was the only one below the old build; the alternated 1000-token pairs and the profile
+agree on +28-31%. `qsa_scores_f16` takes ~20 us a layer at 130K (was 292 us GEMV plus ~95 us of gather, cat and
+widen). Prefill unchanged within noise (its 2048-row chunks keep the GEMM).
+
+What is left context-linear: `qsa_select_cells` at 1.37 ms a token at 130K (138 us a layer over 32,768 scores): one
+workgroup a query row, so a decode step's selection runs on one SM of 82. CUDA at 130K decodes at 111.7 tok/s; Vulkan
+now ~88. Next: split the decode top-k across workgroups.

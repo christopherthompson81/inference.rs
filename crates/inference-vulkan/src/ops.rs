@@ -270,6 +270,29 @@ pub struct QsaSelectCells<'a> {
     pub cells: &'a Arc<Buffer>,
 }
 
+/// QSA's indexer scores (`qsa_scores.comp`): for each of `rows` f32 query rows `(heads, d)` and each of its sequence's
+/// `pools` u32 cells, scale times the sum over heads of relu(q_h . key), the key's 16-bit halves read in place.
+pub struct QsaScores<'a> {
+    pub rows: usize,
+    pub rows_per_seq: usize,
+    pub heads: usize,
+    pub d: usize,
+    pub split: usize,
+    pub pools: usize,
+    pub scale: f32,
+    pub f16: bool,
+    pub q: At<'a>,
+    pub keys: At<'a>,
+    pub keys_hi: At<'a>,
+    pub cells: At<'a>,
+    pub scores: &'a Arc<Buffer>,
+}
+
+impl QsaScores<'_> {
+    pub const MAX_HEADS: usize = 16;
+    pub const MAX_D: usize = 256;
+}
+
 /// QSA's kept cells (`(rows, width)` u32 positions, [`QsaSelectCells`]) as each row's bits, `words` u32 a row of
 /// `bits` (zeroed first): what a masked prompt attention reads (`PagedPrefill::keep`).
 pub struct QsaKeepBits<'a> {
@@ -316,6 +339,8 @@ const QSA_PLAN_THREADS: usize = 256;
 
 pub(crate) const QSA_SELECT_BINDINGS: usize = 3;
 pub(crate) const QSA_SELECT_PUSH_BYTES: u32 = 7 * 4;
+pub(crate) const QSA_SCORES_BINDINGS: usize = 5;
+pub(crate) const QSA_SCORES_PUSH_BYTES: u32 = 11 * 4;
 
 /// A hyper-connection op over f32 (`hyper.comp`), as CUDA's fused ones.
 #[derive(Clone, Copy, Debug)]
@@ -805,6 +830,56 @@ impl Recorder<'_> {
             [op.rows as u32, 1, 1],
         );
         for buffer in [op.scores.0, op.positions.0, op.cells] {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn qsa_scores(&self, op: &QsaScores<'_>) -> Result<()> {
+        if op.rows == 0 || op.pools == 0 {
+            return Ok(());
+        }
+        let aligned = [op.d, op.split, op.keys.1, op.keys_hi.1]
+            .iter()
+            .all(|v| v % 4 == 0);
+        if op.heads > QsaScores::MAX_HEADS || op.d > QsaScores::MAX_D || op.split > op.d || !aligned
+        {
+            return Err(Error::Invalid(format!(
+                "QSA scores over {} heads of {} split at {} (key offsets {}, {})",
+                op.heads, op.d, op.split, op.keys.1, op.keys_hi.1
+            )));
+        }
+        let bytes = words(&[
+            op.rows_per_seq,
+            op.heads,
+            op.d,
+            op.split,
+            op.pools,
+            op.scale.to_bits() as usize,
+            op.q.1,
+            op.keys.1 / 4,
+            op.keys_hi.1 / 4,
+            op.cells.1,
+            0,
+        ])?;
+        let kernel = if op.f16 {
+            &self.context.kernels.qsa_scores_f16
+        } else {
+            &self.context.kernels.qsa_scores_bf16
+        };
+        kernel.dispatch(
+            self,
+            &[
+                op.q.0.buffer,
+                op.keys.0.buffer,
+                op.keys_hi.0.buffer,
+                op.cells.0.buffer,
+                op.scores.buffer,
+            ],
+            &bytes,
+            [op.pools.div_ceil(256) as u32, op.rows as u32, 1],
+        );
+        for buffer in [op.q.0, op.keys.0, op.keys_hi.0, op.cells.0, op.scores] {
             self.retain(buffer.clone());
         }
         Ok(())

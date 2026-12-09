@@ -1,0 +1,77 @@
+#version 450
+// QSA's indexer scores, a thread a pool cell: scale times the sum over heads of relu(q_h . key), f32 q
+// `(rows, heads, d)`, each key's halves read in place from 16-bit `keys` (its first `split` dims) and `keys_hi`, rows
+// of the cell in `cells` (`(seqs, pools)`, `rows_per_seq` query rows a sequence), into f32 `(rows, pools)`.
+#extension GL_GOOGLE_include_directive : require
+#include "half.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { uvec2 keys[]; };
+layout(std430, binding = 2) readonly buffer H { uvec2 keys_hi[]; };
+layout(std430, binding = 3) readonly buffer C { uint cells[]; };
+layout(std430, binding = 4) writeonly buffer S { float scores[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint rows_per_seq;
+    uint heads;
+    uint d;
+    uint split;
+    uint pools;
+    float scale;
+    uint q_off;
+    // in 4-element words, as the key buffers are read
+    uint keys_off;
+    uint hi_off;
+    uint cells_off;
+    uint scores_off;
+} pc;
+
+const uint THREADS = 256;
+const uint MAX_HEADS = 16;
+const uint MAX_D = 256;
+
+shared vec4 qs[MAX_HEADS * MAX_D / 4];
+
+vec4 widen(uvec2 w) {
+    return vec4(half_to_f32(w.x & 0xffffu), half_to_f32(w.x >> 16), half_to_f32(w.y & 0xffffu), half_to_f32(w.y >> 16));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    uint d4 = pc.d / 4;
+    uint q_base = pc.q_off + row * pc.heads * pc.d;
+    for (uint i = tid; i < pc.heads * d4; i += THREADS) {
+        uint at = q_base + i * 4;
+        qs[i] = vec4(q[at], q[at + 1], q[at + 2], q[at + 3]);
+    }
+    barrier();
+    uint pool = gl_WorkGroupID.x * THREADS + tid;
+    if (pool >= pc.pools) {
+        return;
+    }
+    uint cell = cells[pc.cells_off + (row / pc.rows_per_seq) * pc.pools + pool];
+    uint split4 = pc.split / 4;
+    uint hi4 = d4 - split4;
+    float acc[MAX_HEADS];
+    for (uint h = 0; h < MAX_HEADS; ++h) {
+        acc[h] = 0.0;
+    }
+    for (uint c = 0; c < d4; ++c) {
+        vec4 k = widen(c < split4 ? keys[pc.keys_off + cell * split4 + c] : keys_hi[pc.hi_off + cell * hi4 + c - split4]);
+        for (uint h = 0; h < MAX_HEADS; ++h) {
+            if (h < pc.heads) {
+                acc[h] += dot(qs[h * d4 + c], k);
+            }
+        }
+    }
+    float total = 0.0;
+    for (uint h = 0; h < MAX_HEADS; ++h) {
+        if (h < pc.heads) {
+            total += max(acc[h], 0.0);
+        }
+    }
+    scores[pc.scores_off + row * pc.pools + pool] = total * pc.scale;
+}

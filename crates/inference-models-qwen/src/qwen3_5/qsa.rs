@@ -363,8 +363,8 @@ impl QsaIndexer {
                 .narrow(1, start, rows)?
                 .contiguous()?
                 .reshape((b * rows, heads, d))?;
-            // the fused kernel is CUDA's; elsewhere its CPU fallback would copy every pooled key off the device
-            if rows >= QSA_GEMM_SCORE_ROWS || !device.is_cuda() {
+            // fused on CUDA and Vulkan; elsewhere its CPU fallback would copy every pooled key off the device
+            if rows >= QSA_GEMM_SCORE_ROWS || !(device.is_cuda() || device.is_vulkan()) {
                 return scores_gemm(&q, (&keys, &keys_hi), &pool_cells, rows, scale);
             }
             qsa_scores(&q, &keys, Some(&keys_hi), &pool_cells, rows, scale)
