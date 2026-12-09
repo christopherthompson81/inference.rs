@@ -602,6 +602,11 @@ impl Buffer {
         self.len
     }
 
+    /// Whether it lives in host RAM a discrete device reads over the bus.
+    pub fn in_host_memory(&self) -> bool {
+        !self.ptr.is_null() && !self.context.unified
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }

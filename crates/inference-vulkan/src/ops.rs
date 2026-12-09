@@ -184,6 +184,60 @@ pub struct QsaGather<'a> {
     pub out: &'a Arc<Buffer>,
 }
 
+/// One phase of a host K/V layer's kept-block cache plan (`qsa_cache.comp`): the step clock's advance, the lookup of
+/// `rows` rows' groups of four kept cells (`width` a row, `kept` of them real) through their `table_width`-page table
+/// rows, the misses' assignment to ways, or every slot emptied. Only the lookup reads `table`, `cells` and `kept`.
+pub struct QsaCachePlan<'a> {
+    pub phase: QsaCachePhase,
+    pub rows: usize,
+    pub width: usize,
+    pub table_width: usize,
+    pub block_size: usize,
+    pub sets: usize,
+    pub table: At<'a>,
+    pub cells: At<'a>,
+    pub kept: At<'a>,
+    pub owner: &'a Arc<Buffer>,
+    pub stamp: &'a Arc<Buffer>,
+    pub clock: &'a Arc<Buffer>,
+    pub slot_of: &'a Arc<Buffer>,
+    pub block_of: &'a Arc<Buffer>,
+    pub set_count: &'a Arc<Buffer>,
+    pub set_items: &'a Arc<Buffer>,
+}
+
+/// [`QsaCachePlan`]'s phases, in the order a step runs the first three.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QsaCachePhase {
+    Advance = 0,
+    Lookup = 1,
+    Assign = 2,
+    Clear = 3,
+}
+
+/// [`QsaGather`] through a kept-block cache's plan (`qsa_gather_cached.comp`): `slot_of` a group of four cells, and the
+/// slots `(slots, heads, a, 4, b)` that hits read and filling misses write.
+pub struct QsaGatherCached<'a> {
+    pub gather: QsaGather<'a>,
+    pub slot_of: &'a Arc<Buffer>,
+    pub cached: &'a Arc<Buffer>,
+}
+
+/// The cached blocks holding the cells written at `n` i64 `slots` dropped from a kept-block cache's `owner`
+/// (`qsa_cache_invalidate.comp`).
+pub struct QsaCacheInvalidate<'a> {
+    pub n: usize,
+    pub sets: usize,
+    pub slots: At<'a>,
+    pub owner: &'a Arc<Buffer>,
+}
+
+pub(crate) const QSA_CACHE_BINDINGS: usize = 10;
+pub(crate) const QSA_CACHE_PUSH_BYTES: u32 = 9 * 4;
+pub(crate) const QSA_GATHER_CACHED_BINDINGS: usize = 6;
+pub(crate) const QSA_INVALIDATE_BINDINGS: usize = 2;
+pub(crate) const QSA_INVALIDATE_PUSH_BYTES: u32 = 3 * 4;
+
 /// Rows written into a head-major paged cache `(pages, heads, block_size, row)` (`paged_rows_write.comp`), as 16-bit
 /// units: token `t`'s head `h` from `src` `(tokens, heads, row)` to the cell its i64 slot names, a negative one skipped.
 /// `slots` is offset in i64s, `src` in 16-bit units; or with `from_f32`, `src` is f32 (offset in floats) rounded to
@@ -974,6 +1028,105 @@ impl Recorder<'_> {
         for buffer in [op.cache.0, op.table.0, op.cells.0, op.out] {
             self.retain(buffer.clone());
         }
+        Ok(())
+    }
+
+    pub fn qsa_cache_plan(&self, op: &QsaCachePlan<'_>) -> Result<()> {
+        let threads = match op.phase {
+            QsaCachePhase::Advance | QsaCachePhase::Assign => op.sets,
+            QsaCachePhase::Lookup => op.rows * op.width.div_ceil(4),
+            QsaCachePhase::Clear => op.sets * 16,
+        };
+        if threads == 0 {
+            return Ok(());
+        }
+        let bytes = words(&[
+            op.phase as usize,
+            op.rows,
+            op.width,
+            op.table_width,
+            op.block_size,
+            op.sets,
+            op.table.1,
+            op.cells.1,
+            op.kept.1,
+        ])?;
+        let groups = threads.div_ceil(INDEX_THREADS);
+        let groups_x = grid_x(groups);
+        let buffers = [
+            op.table.0,
+            op.cells.0,
+            op.kept.0,
+            op.owner,
+            op.stamp,
+            op.clock,
+            op.slot_of,
+            op.block_of,
+            op.set_count,
+            op.set_items,
+        ];
+        self.context.kernels.qsa_cache.dispatch(
+            self,
+            &buffers.map(|b| b.buffer),
+            &bytes,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        for buffer in buffers {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn qsa_gather_cached(&self, op: &QsaGatherCached<'_>) -> Result<()> {
+        let g = &op.gather;
+        let count = g.rows * g.blocks_per_row * g.heads * g.a * g.block_size * g.b;
+        if count == 0 {
+            return Ok(());
+        }
+        let bytes = words(&[
+            g.heads,
+            g.a,
+            g.block_size,
+            g.b,
+            g.rows,
+            g.blocks_per_row,
+            g.width,
+            g.table_width,
+            g.cache.1,
+            g.table.1,
+            g.cells.1,
+        ])?;
+        let groups = count.div_ceil(INDEX_THREADS).min(MAX_GROUPS) as u32;
+        let buffers = [
+            g.cache.0, g.table.0, g.cells.0, op.slot_of, op.cached, g.out,
+        ];
+        self.context.kernels.qsa_gather_cached.dispatch(
+            self,
+            &buffers.map(|b| b.buffer),
+            &bytes,
+            [groups, 1, 1],
+        );
+        for buffer in buffers {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn qsa_cache_invalidate(&self, op: &QsaCacheInvalidate<'_>) -> Result<()> {
+        if op.n == 0 {
+            return Ok(());
+        }
+        let bytes = words(&[op.n, op.sets, op.slots.1])?;
+        let groups = op.n.div_ceil(INDEX_THREADS);
+        let groups_x = grid_x(groups);
+        self.context.kernels.qsa_cache_invalidate.dispatch(
+            self,
+            &[op.slots.0.buffer, op.owner.buffer],
+            &bytes,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(op.slots.0.clone());
+        self.retain(op.owner.clone());
         Ok(())
     }
 

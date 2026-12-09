@@ -2153,22 +2153,30 @@ impl Tensor {
         }
     }
 
-    /// An unset tensor in pinned host memory mapped into `device`, which its kernels read and write over the bus;
-    /// `None` off CUDA.
+    /// An unset tensor in host memory `device` maps, which its kernels read and write over the bus (pinned on CUDA,
+    /// driver-allocated on a discrete Vulkan GPU); `None` elsewhere.
     /// # Safety
     /// The memory is unset.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "vulkan"))]
     pub unsafe fn empty_mapped_host<S: Into<Shape>>(
         shape: S,
         dtype: DType,
         device: &Device,
     ) -> Result<Option<Tensor>> {
-        let Device::Cuda(cuda) = device else {
-            return Ok(None);
-        };
         let shape = shape.into();
-        let storage = unsafe { cuda.empty_mapped_host(shape.elem_count(), dtype)? };
-        Ok(Some(Tensor::from((Storage::Cuda(storage), shape))))
+        match device {
+            #[cfg(feature = "cuda")]
+            Device::Cuda(cuda) => {
+                let storage = unsafe { cuda.empty_mapped_host(shape.elem_count(), dtype)? };
+                Ok(Some(Tensor::from((Storage::Cuda(storage), shape))))
+            }
+            #[cfg(feature = "vulkan")]
+            Device::Vulkan(vk) if !vk.context().is_unified() && shape.elem_count() > 0 => {
+                let storage = crate::vulkan_backend::empty_host(vk, shape.elem_count(), dtype)?;
+                Ok(Some(Tensor::from((Storage::Vulkan(storage), shape))))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// The tensor in pinned host memory mapped into its CUDA device, read by kernels over the bus; `None` off CUDA.

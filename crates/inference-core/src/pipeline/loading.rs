@@ -662,18 +662,19 @@ impl ExpertCachePlan<'_> {
 
     // The paged cache's bytes on the GPU for `tokens`: a host K/V keeps there only the blocks a sparse attention gathers
     fn kv_bytes(&self, cfg: &PagedAttentionConfig, tokens: usize) -> Result<usize> {
-        let tokens = if cfg.kv_on_host && self.devices[0].is_cuda() {
-            if cfg
-                .auxiliary_layers
-                .is_some_and(|layers| layers.gathers_kept_cells)
-            {
-                inference_nn::paged_attention::QSA_BLOCK_CACHE_TOKENS
+        let tokens =
+            if cfg.kv_on_host && inference_nn::paged_attention::maps_host_kv(&self.devices[0]) {
+                if cfg
+                    .auxiliary_layers
+                    .is_some_and(|layers| layers.gathers_kept_cells)
+                {
+                    inference_nn::paged_attention::QSA_BLOCK_CACHE_TOKENS
+                } else {
+                    0
+                }
             } else {
-                0
-            }
-        } else {
-            tokens
-        };
+                tokens
+            };
         let model = self.sizing.loader.model_config(self.sizing.config)?;
         let plan = crate::paged_attention::cache_plan(cfg.cache_type, &cfg.cache_layers, &*model);
         let (num, den) = crate::paged_attention::kv_bytes_per_token(
@@ -714,9 +715,9 @@ impl ExpertCachePlan<'_> {
             .loader
             .model_config(self.sizing.config)?
             .max_seq_len();
-        let host_kv = self
-            .paged_attn_config
-            .is_some_and(|cfg| cfg.kv_on_host && self.devices[0].is_cuda());
+        let host_kv = self.paged_attn_config.is_some_and(|cfg| {
+            cfg.kv_on_host && inference_nn::paged_attention::maps_host_kv(&self.devices[0])
+        });
         Ok(params.with_max_seq_len(planned_offload_context(
             params.max_seq_len(),
             self.requested_context(),

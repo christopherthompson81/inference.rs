@@ -1259,6 +1259,79 @@ async fn flash_next_kv_on_host_decodes_as_in_vram() -> anyhow::Result<()> {
     Ok(())
 }
 
+// On a discrete Vulkan GPU the attention K/V in host memory decodes and scores exactly as in VRAM: dense and masked
+// prompt chunks attend over its pages staged in VRAM, gathered ones and decode read their kept cells over the bus.
+#[tokio::test]
+async fn flash_next_vulkan_kv_on_host_decodes_as_in_vram() -> anyhow::Result<()> {
+    let discrete = inference_tensor::Device::new_vulkan(0)
+        .is_ok_and(|device| inference_tensor::vulkan::is_discrete(&device));
+    if !cfg!(feature = "vulkan") || !discrete {
+        return Ok(());
+    }
+    let checkpoint = tiny_flash_next(SPARSE_BUDGET)?;
+    let load = |on_host: bool, cache_type: PagedCacheType| {
+        let path = checkpoint.path().to_string_lossy().to_string();
+        async move {
+            TextModelBuilder::new(path)
+                .with_dtype(ModelDType::F32)
+                .with_device("vulkan:0")
+                .with_paged_attn(
+                    inference::PagedAttentionMetaBuilder::default()
+                        .with_kv_on_host(on_host)
+                        .with_paged_cache_type(cache_type)
+                        .build()?,
+                )
+                .build()
+                .await
+        }
+    };
+    let prompts = [
+        ("dense", long_prompt()[..SPARSE_BUDGET].to_vec()),
+        ("masked", long_prompt()),
+        ("gathered", gathered_prefill_prompt()),
+    ];
+    let run = |on_host: bool, cache_type: PagedCacheType| {
+        let prompts = prompts.clone();
+        let load = &load;
+        async move {
+            let model = load(on_host, cache_type).await?;
+            let mut out = Vec::new();
+            for (_, prompt) in prompts {
+                let (decoded, _) = complete(&model, &prompt, GENERATED).await?;
+                let scored = model
+                    .prompt_logits(PromptLogitsRequest {
+                        reference: None,
+                        record_from: None,
+                        model: None,
+                        prompt: PromptInput::Tokens(prompt),
+                        output: Default::default(),
+                        audio: Vec::new(),
+                    })
+                    .await?;
+                out.push((decoded, scored.token_logprobs));
+            }
+            anyhow::Ok(out)
+        }
+    };
+    for cache_type in [PagedCacheType::Auto, PagedCacheType::Quant { k: 8, v: 8 }] {
+        let in_vram = run(false, cache_type).await?;
+        let on_host = run(true, cache_type).await?;
+        for (((path, _), vram), host) in prompts.iter().zip(&in_vram).zip(&on_host) {
+            anyhow::ensure!(
+                host.0 == vram.0,
+                "{cache_type} {path}: host K/V decoded {:?}, VRAM K/V {:?}",
+                host.0,
+                vram.0
+            );
+            anyhow::ensure!(
+                host.1 == vram.1,
+                "{cache_type} {path}: host K/V scored the prompt differently from VRAM K/V"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn log_softmax(logits: &[f32]) -> Vec<f32> {
     let max = logits.iter().copied().fold(f32::MIN, f32::max);
     let log_sum = logits.iter().map(|l| (l - max).exp()).sum::<f32>().ln();

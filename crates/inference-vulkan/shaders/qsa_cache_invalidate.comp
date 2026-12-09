@@ -1,0 +1,32 @@
+#version 450
+// A host K/V layer's kept-block cache after cells were written: a thread a written cell (an i64 slot, read as u32 word
+// pairs, a negative one skipped), the cached block holding it drops out.
+
+layout(local_size_x = 256) in;
+
+const uint CELLS = 4;
+const uint WAYS = 16;
+const uint EMPTY = 0xffffffffu;
+
+layout(std430, binding = 0) readonly buffer L { uint slots[]; };
+layout(std430, binding = 1) buffer O { uint owner[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint sets;
+    uint slots_off;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    if (i >= pc.n || int(slots[pc.slots_off + 2 * i + 1]) < 0) {
+        return;
+    }
+    uint block = slots[pc.slots_off + 2 * i] / CELLS;
+    uint set = block & (pc.sets - 1);
+    for (uint w = 0; w < WAYS; w++) {
+        if (owner[set * WAYS + w] == block) {
+            owner[set * WAYS + w] = EMPTY;
+        }
+    }
+}

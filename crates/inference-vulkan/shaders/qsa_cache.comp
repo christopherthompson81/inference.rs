@@ -1,0 +1,124 @@
+#version 450
+// A host K/V layer's cache of QSA's kept blocks in device memory: `slots` slots of four cells in 16-way sets, LRU by a
+// step clock, planned in phases a dispatch each. 0: the clock advances and each set's miss count clears (a thread a
+// set). 1: a thread a (row, group): four consecutive, block-aligned kept cells are looked up by their block, a hit
+// stamps its slot, a miss joins its set's list (past the ways it reads the host uncached). 2: a thread a set: each
+// listed miss takes the least recently kept way this step has not kept (a block two rows miss together takes one
+// slot), or reads the host when every way is in this step's use. 3: every slot empties (a thread a slot).
+// slot_of: a hit's slot, -(slot + 2) for a miss filling it, -1 for a read from the host alone.
+
+layout(local_size_x = 256) in;
+
+const uint CELLS = 4;
+const uint WAYS = 16;
+const int UNCACHED = -1;
+const uint EMPTY = 0xffffffffu;
+
+layout(std430, binding = 0) readonly buffer T { uint table[]; };
+layout(std430, binding = 1) readonly buffer K { uint cells[]; };
+layout(std430, binding = 2) readonly buffer N { uint kept[]; };
+layout(std430, binding = 3) buffer O { uint owner[]; };
+layout(std430, binding = 4) buffer S { uint stamp[]; };
+layout(std430, binding = 5) buffer C { uint clock[]; };
+layout(std430, binding = 6) buffer P { int slot_of[]; };
+layout(std430, binding = 7) buffer B { uint block_of[]; };
+layout(std430, binding = 8) buffer SC { uint set_count[]; };
+layout(std430, binding = 9) buffer SI { uint set_items[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint phase;
+    uint rows;
+    uint width;
+    uint table_width;
+    uint block_size;
+    uint sets;
+    uint table_off;
+    uint cells_off;
+    uint kept_off;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    if (pc.phase == 0) {
+        if (idx < pc.sets) {
+            set_count[idx] = 0;
+        }
+        if (idx == 0) {
+            clock[0] += 1;
+        }
+        return;
+    }
+    if (pc.phase == 3) {
+        if (idx < pc.sets * WAYS) {
+            owner[idx] = EMPTY;
+        }
+        return;
+    }
+    if (pc.phase == 1) {
+        uint groups = (pc.width + CELLS - 1) / CELLS;
+        if (idx >= pc.rows * groups) {
+            return;
+        }
+        uint row = idx / groups;
+        uint first = (idx % groups) * CELLS;
+        uint at = pc.cells_off + row * pc.width;
+        bool cacheable = first + CELLS <= pc.width && first + CELLS <= kept[pc.kept_off + row]
+            && cells[at + first] % CELLS == 0;
+        for (uint m = 1; cacheable && m < CELLS; m++) {
+            cacheable = cells[at + first + m] == cells[at + first] + m;
+        }
+        slot_of[idx] = UNCACHED;
+        if (!cacheable) {
+            return;
+        }
+        uint position = cells[at + first];
+        uint page = table[pc.table_off + row * pc.table_width + position / pc.block_size];
+        uint block = (page * pc.block_size + position % pc.block_size) / CELLS;
+        block_of[idx] = block;
+        uint set = block & (pc.sets - 1);
+        for (uint w = 0; w < WAYS; w++) {
+            uint slot = set * WAYS + w;
+            if (owner[slot] == block) {
+                stamp[slot] = clock[0];
+                slot_of[idx] = int(slot);
+                return;
+            }
+        }
+        uint n = atomicAdd(set_count[set], 1u);
+        if (n < WAYS) {
+            set_items[set * WAYS + n] = idx;
+        }
+        return;
+    }
+    uint set = idx;
+    if (set >= pc.sets) {
+        return;
+    }
+    uint now = clock[0];
+    uint n = min(set_count[set], WAYS);
+    for (uint i = 0; i < n; i++) {
+        uint item = set_items[set * WAYS + i];
+        uint block = block_of[item];
+        int chosen = -1;
+        for (uint w = 0; w < WAYS; w++) {
+            uint slot = set * WAYS + w;
+            if (owner[slot] == block && stamp[slot] == now) {
+                chosen = int(slot);
+            }
+        }
+        if (chosen < 0) {
+            for (uint w = 0; w < WAYS; w++) {
+                uint slot = set * WAYS + w;
+                if (stamp[slot] != now && (chosen < 0 || stamp[slot] < stamp[chosen])) {
+                    chosen = int(slot);
+                }
+            }
+            if (chosen < 0) {
+                continue;
+            }
+            owner[chosen] = block;
+            stamp[chosen] = now;
+        }
+        slot_of[item] = -(chosen + 2);
+    }
+}

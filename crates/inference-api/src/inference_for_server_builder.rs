@@ -73,7 +73,7 @@ pub struct ModelConfig {
     /// This model's per-layer cache storage instead of the engine's setting.
     #[serde(skip)]
     pub paged_cache_layers: Option<PagedCacheLayers>,
-    /// This model's attention K/V in pinned host memory (or not) instead of the engine's setting.
+    /// This model's attention K/V in host memory (or not) instead of the engine's setting.
     #[serde(default)]
     pub paged_kv_on_host: Option<bool>,
     /// Sequences this model serves at once instead of the engine's setting.
@@ -732,7 +732,7 @@ impl InferenceRsForServerBuilder {
         self
     }
 
-    /// Keeps the model's attention K/V in pinned host memory the GPU reads over the bus, so the context is sized to
+    /// Keeps the model's attention K/V in host memory the GPU reads over the bus, so the context is sized to
     /// the host's memory; layers a component keeps beside them (QSA's indexer keys) stay in VRAM.
     pub fn with_paged_kv_on_host(mut self, on: bool) -> Self {
         self.paged_kv_on_host = on;

@@ -411,13 +411,14 @@ pub struct CacheEngine {
     // the host K/V layers' caches of QSA's kept blocks, found through their K caches
     #[cfg(feature = "cuda")]
     _qsa_block_caches: Option<crate::cuda::qsa_cache::QsaBlockCacheRegistration>,
+    _vulkan_qsa_block_caches: Option<crate::paged_attention::vulkan_qsa_cache::Registration>,
     fa3_prefill_num_sm_by_layer: Vec<Option<usize>>,
     gpu_cache: Arc<Mutex<Vec<KVCache>>>,
 }
 
 impl CacheEngine {
-    /// `kv_on_host`: the model's own layers' K/V in pinned host memory mapped into a CUDA `device`; the layers after
-    /// them (a component's, such as QSA's indexer keys) stay in device memory.
+    /// `kv_on_host`: the model's own layers' K/V in host memory a CUDA or discrete Vulkan `device` maps; the layers
+    /// after them (a component's, such as QSA's indexer keys) stay in device memory.
     pub fn new(
         model_config: &dyn ModelConfigLike,
         cache_config: &CacheConfig,
@@ -457,6 +458,21 @@ impl CacheEngine {
             crate::cuda::qsa_cache::register(&layers)
         })
         .transpose()?;
+        let vulkan_qsa_block_caches = (kv_on_host
+            && inference_tensor::vulkan::is_discrete(device)
+            && model_config.gathers_kept_cells())
+        .then(|| {
+            let own_layers = model_config.num_layers() - model_config.auxiliary_paged_layers();
+            let layers = gpu_cache
+                .iter()
+                .take(own_layers)
+                .enumerate()
+                .filter(|(idx, _)| model_config.layer_has_paged_kv_cache(*idx))
+                .map(|(_, cache)| cache)
+                .collect::<Vec<_>>();
+            crate::paged_attention::vulkan_qsa_cache::register(&layers)
+        })
+        .transpose()?;
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         let fa3_prefill_num_sm_by_layer =
             Self::fa3_prefill_cache_coverage(model_config, cache_config, &gpu_cache)?;
@@ -467,6 +483,7 @@ impl CacheEngine {
             _fa3_prefill_workspaces: fa3_prefill_workspaces,
             #[cfg(feature = "cuda")]
             _qsa_block_caches: qsa_block_caches,
+            _vulkan_qsa_block_caches: vulkan_qsa_block_caches,
             fa3_prefill_num_sm_by_layer,
             gpu_cache: Arc::new(Mutex::new(gpu_cache)),
         })
@@ -508,22 +525,6 @@ impl CacheEngine {
                 _ => cache_config.num_gpu_blocks,
             };
             let requested_kv_cache_layout = model_config.kv_cache_layout_for_layer(layer_idx);
-            #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
-            let on_host = device.is_cuda()
-                && ((kv_on_host
-                    && layer_idx
-                        < model_config.num_layers() - model_config.auxiliary_paged_layers())
-                    || model_config.layer_kv_on_host(layer_idx));
-            let empty = |shape: (usize, usize, usize, usize), dtype: DType| -> Result<Tensor> {
-                #[cfg(feature = "cuda")]
-                if on_host
-                    && let Some(tensor) =
-                        unsafe { Tensor::empty_mapped_host(shape, dtype, device)? }
-                {
-                    return Ok(tensor);
-                }
-                unsafe { Tensor::empty(shape, dtype, device) }
-            };
             // Vulkan's kernels read quantized caches as the HND rows CUDA's do, and float ones in vLLM's layout; the
             // auxiliary layers (QSA's indexer) a row a cell, as their owner reads them
             let auxiliary =
@@ -542,6 +543,27 @@ impl CacheEngine {
                 KvCacheLayout::Standard
             } else {
                 requested_kv_cache_layout
+            };
+            // CUDA's host K/V is fattn's HND layout; Vulkan reads its float caches in vLLM's
+            #[cfg_attr(
+                not(any(feature = "cuda", feature = "vulkan")),
+                allow(unused_variables)
+            )]
+            let on_host = (device.is_vulkan()
+                || (device.is_cuda() && matches!(kv_cache_layout, KvCacheLayout::FlashInferHnd)))
+                && ((kv_on_host
+                    && layer_idx
+                        < model_config.num_layers() - model_config.auxiliary_paged_layers())
+                    || model_config.layer_kv_on_host(layer_idx));
+            let empty = |shape: inference_tensor::Shape, dtype: DType| -> Result<Tensor> {
+                #[cfg(any(feature = "cuda", feature = "vulkan"))]
+                if on_host
+                    && let Some(tensor) =
+                        unsafe { Tensor::empty_mapped_host(shape.clone(), dtype, device)? }
+                {
+                    return Ok(tensor);
+                }
+                unsafe { Tensor::empty(shape, dtype, device) }
             };
             let (key_blocks, value_blocks) = match kv_cache_layout {
                 KvCacheLayout::Standard => {
@@ -591,19 +613,16 @@ impl CacheEngine {
                             unreachable!()
                         }
                     } else {
-                        unsafe {
-                            Tensor::empty(
-                                (
-                                    num_gpu_blocks,
-                                    key_block_shape.0,
-                                    key_block_shape.1,
-                                    key_block_shape.2,
-                                    key_block_shape.3,
-                                ),
-                                dtype,
-                                device,
-                            )?
-                        }
+                        empty(
+                            inference_tensor::Shape::from((
+                                num_gpu_blocks,
+                                key_block_shape.0,
+                                key_block_shape.1,
+                                key_block_shape.2,
+                                key_block_shape.3,
+                            )),
+                            dtype,
+                        )?
                     };
                     #[cfg_attr(not(feature = "metal"), allow(unused_variables))]
                     let value_blocks = if let Device::Metal(dev) = &device {
@@ -638,18 +657,15 @@ impl CacheEngine {
                             unreachable!()
                         }
                     } else {
-                        unsafe {
-                            Tensor::empty(
-                                (
-                                    num_gpu_blocks,
-                                    value_block_shape.0,
-                                    value_block_shape.1,
-                                    value_block_shape.2,
-                                ),
-                                dtype,
-                                device,
-                            )?
-                        }
+                        empty(
+                            inference_tensor::Shape::from((
+                                num_gpu_blocks,
+                                value_block_shape.0,
+                                value_block_shape.1,
+                                value_block_shape.2,
+                            )),
+                            dtype,
+                        )?
                     };
                     (key_blocks, value_blocks)
                 }
@@ -665,7 +681,10 @@ impl CacheEngine {
                     let rows = |bits| {
                         let row = inference_paged_attn::kv_quant::row_bytes(head_dim, bits);
                         // a row is read only after the write that fills it, and masked rows read written ones
-                        empty((num_gpu_blocks, heads, block_size, row), DType::U8)
+                        empty(
+                            inference_tensor::Shape::from((num_gpu_blocks, heads, block_size, row)),
+                            DType::U8,
+                        )
                     };
                     (rows(k)?, rows(v)?)
                 }
@@ -681,8 +700,24 @@ impl CacheEngine {
                     let dtype = inference_paged_attn::kv_quant::NVFP4_CACHE_DTYPE;
                     // a row is read only after the write that fills it, and masked rows read written ones
                     (
-                        empty((num_gpu_blocks, heads, block_size, units), dtype)?,
-                        empty((num_gpu_blocks, heads, block_size, units), dtype)?,
+                        empty(
+                            inference_tensor::Shape::from((
+                                num_gpu_blocks,
+                                heads,
+                                block_size,
+                                units,
+                            )),
+                            dtype,
+                        )?,
+                        empty(
+                            inference_tensor::Shape::from((
+                                num_gpu_blocks,
+                                heads,
+                                block_size,
+                                units,
+                            )),
+                            dtype,
+                        )?,
                     )
                 }
                 KvCacheLayout::FlashInferHnd => {
@@ -725,22 +760,22 @@ impl CacheEngine {
                         }
                     } else {
                         empty(
-                            (
+                            inference_tensor::Shape::from((
                                 num_gpu_blocks,
                                 key_block_shape.0,
                                 key_block_shape.1,
                                 key_block_shape.2,
-                            ),
+                            )),
                             dtype,
                         )?
                     };
                     let value_blocks = empty(
-                        (
+                        inference_tensor::Shape::from((
                             num_gpu_blocks,
                             key_block_shape.0,
                             key_block_shape.1,
                             key_block_shape.2,
-                        ),
+                        )),
                         dtype,
                     )?;
                     (key_blocks, value_blocks)

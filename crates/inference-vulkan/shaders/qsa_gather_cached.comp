@@ -1,0 +1,63 @@
+#version 450
+// qsa_gather.comp through a host K/V layer's kept-block cache (qsa_cache.comp's plan): a kept group's cells come from
+// its slot in device memory, or from the cache into the compact one and the slot, or from the cache alone. Slots are
+// (slots, heads, a, 4, b) 16-bit units, as a page of four cells.
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256) in;
+
+const uint CELLS = 4;
+
+layout(std430, binding = 0) readonly buffer C { uint16_t cache[]; };
+layout(std430, binding = 1) readonly buffer T { uint table[]; };
+layout(std430, binding = 2) readonly buffer K { uint cells[]; };
+layout(std430, binding = 3) readonly buffer P { int slot_of[]; };
+layout(std430, binding = 4) buffer S { uint16_t cached[]; };
+layout(std430, binding = 5) writeonly buffer O { uint16_t o[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint heads;
+    uint a;
+    uint block_size;
+    uint b;
+    uint rows;
+    uint blocks_per_row;
+    uint width;
+    uint table_width;
+    uint cache_off;
+    uint table_off;
+    uint cells_off;
+} pc;
+
+void main() {
+    uint total = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uint count = pc.rows * pc.blocks_per_row * pc.heads * pc.a * pc.block_size * pc.b;
+    uint groups = (pc.width + CELLS - 1) / CELLS;
+    for (uint e = gl_GlobalInvocationID.x; e < count; e += total) {
+        uint x = e % pc.b;
+        uint t = e / pc.b;
+        uint c = t % pc.block_size;
+        t /= pc.block_size;
+        uint ai = t % pc.a;
+        t /= pc.a;
+        uint h = t % pc.heads;
+        uint p = t / pc.heads;
+        uint r = p / pc.blocks_per_row;
+        uint slot = (p % pc.blocks_per_row) * pc.block_size + c;
+        int state = slot < pc.width ? slot_of[r * groups + slot / CELLS] : -1;
+        uint in_slot = ((h * pc.a + ai) * CELLS + slot % CELLS) * pc.b + x;
+        uint per_slot = pc.heads * pc.a * CELLS * pc.b;
+        if (state >= 0) {
+            o[e] = cached[uint(state) * per_slot + in_slot];
+            continue;
+        }
+        uint position = cells[pc.cells_off + r * pc.width + (slot < pc.width ? slot : 0)];
+        uint page = table[pc.table_off + r * pc.table_width + position / pc.block_size];
+        uint cell = position % pc.block_size;
+        uint at = pc.cache_off + (((page * pc.heads + h) * pc.a + ai) * pc.block_size + cell) * pc.b + x;
+        o[e] = cache[at];
+        if (state <= -2) {
+            cached[uint(-state - 2) * per_slot + in_slot] = cache[at];
+        }
+    }
+}
