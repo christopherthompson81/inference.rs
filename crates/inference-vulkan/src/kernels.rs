@@ -2651,6 +2651,86 @@ mod tests {
         Ok(())
     }
 
+    // a prompt chunk's attention over Qwen4 35B-A3B's f16 caches (16 query heads over 2 kv heads of 256), 2,048 rows at
+    // the start, middle and end of a 12K prompt: GPU time from the profiler's timestamps (run with
+    // INFERENCE_VULKAN_PROFILE set) and the causal work's rate (scores and values, 2 flops a multiply-add)
+    #[test]
+    #[ignore = "benchmark"]
+    fn prompt_attention_throughput() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        if std::env::var_os(crate::stream::PROFILE_ENV).is_none() {
+            eprintln!("skipping: {} unset", crate::stream::PROFILE_ENV);
+            return Ok(());
+        }
+        const REPEATS: usize = 20;
+        const BLOCK: usize = 16;
+        const HEADS: usize = 16;
+        const KV_HEADS: usize = 2;
+        const HEAD: usize = 256;
+        const ROWS: usize = 2048;
+        const MAX_CONTEXT: usize = 12288;
+        let blocks = MAX_CONTEXT / BLOCK;
+        let cache_bytes = blocks * KV_HEADS * HEAD * BLOCK * 2;
+        let kc = Arc::new(Buffer::with_bytes(&context, &vec![0x3c; cache_bytes])?);
+        let vc = Arc::new(Buffer::with_bytes(&context, &vec![0x3c; cache_bytes])?);
+        let table: Vec<u8> = (0..blocks as u32).flat_map(u32::to_le_bytes).collect();
+        let tables = Arc::new(Buffer::with_bytes(&context, &table)?);
+        let q = Arc::new(Buffer::with_f32(&context, &vec![0.01; ROWS * HEADS * HEAD])?);
+        let out = Arc::new(Buffer::new(&context, ROWS * HEADS * HEAD * 4)?);
+        for ctx in [ROWS, 3 * ROWS, MAX_CONTEXT] {
+            let partials = Arc::new(Buffer::new(
+                &context,
+                crate::PagedPrefill::partials_bytes(ROWS, HEADS, HEAD, ctx),
+            )?);
+            let op = crate::PagedPrefill {
+                shape: ops::CacheShape {
+                    kv_heads: KV_HEADS,
+                    head_size: HEAD,
+                    block_size: BLOCK,
+                    x: 8,
+                    f16: true,
+                    quant: None,
+                },
+                window: None,
+                rows: ROWS,
+                heads: HEADS,
+                context: ctx,
+                scale: 0.0625,
+                q: (&q, 0),
+                key_cache: &kc,
+                value_cache: &vc,
+                block_table: (&tables, 0),
+                partials: &partials,
+                out: (&out, 0),
+                keep: None,
+            };
+            let run = || -> Result<()> {
+                for _ in 0..REPEATS {
+                    context.record(|r| r.paged_prefill(&op))?;
+                }
+                context.synchronize()
+            };
+            run()?;
+            context.take_profile()?;
+            run()?;
+            let kernels = context.take_profile()?;
+            // row r of the chunk attends to its first ctx - ROWS + r + 1 positions
+            let pairs: f64 = (0..ROWS).map(|r| (ctx - ROWS + r + 1) as f64).sum();
+            let flops = 4.0 * pairs * (HEADS * HEAD) as f64;
+            let each: Vec<String> = kernels
+                .iter()
+                .map(|(name, count, ns)| {
+                    let us = ns / 1e3 / *count as f64;
+                    format!("{name} {us:.0} us ({:.1} TFLOPS)", flops / (us * 1e-6) / 1e12)
+                })
+                .collect();
+            println!("{ROWS} rows over {ctx} positions: {}", each.join(", "));
+        }
+        Ok(())
+    }
+
     // a 512-token prompt through Gemma 4 26B-A4B's dense Q4_0 projections, then Qwen3.6 35B-A3B's Q5_K and Q6_K ones, a
     // record each as a prompt makes them
     #[test]

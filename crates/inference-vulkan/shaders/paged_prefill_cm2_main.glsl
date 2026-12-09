@@ -259,9 +259,10 @@ void main() {
 #ifdef CACHE_QUANT
         stage_quant_tile(end, kvh);
 #else
+        // positions fastest, so a subgroup's loads are one dims group's consecutive positions: contiguous in the cache
         for (uint i = t; i < BC * (HS / 8); i += THREADS) {
-            uint p = i / (HS / 8);
-            uint d8 = i % (HS / 8);
+            uint p = i % BC;
+            uint d8 = i / BC;
             uint pos = p0 + p;
             f16vec4 a = f16vec4(0.0), b = f16vec4(0.0);
             if (pos < end) {
