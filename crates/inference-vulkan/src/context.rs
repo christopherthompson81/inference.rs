@@ -556,20 +556,17 @@ impl Context {
         out
     }
 
-    // submits stream `index`'s open batch after the other streams' batches it waits for, then sees those submitted
+    // submits stream `index`'s open batch once the other streams' batches it waits for are submitted: NVIDIA's driver
+    // now and then never runs, or loses the device over, a batch submitted before the timeline value it waits on
     fn flush_lane(&self, index: usize, stream: &mut Stream) -> Result<()> {
-        for (other, serial) in self.submit_lane(index, stream)? {
+        for (other, serial) in self.lane_needs(stream) {
             self.see_submitted(other, serial)?;
         }
-        Ok(())
+        self.submit_lane(index, stream)
     }
 
-    // submits stream `index`'s open batch after the other streams' batches it waits for; those batches
-    fn submit_lane(&self, index: usize, stream: &mut Stream) -> Result<Vec<(usize, u64)>> {
-        let lane = &self.lanes[index];
-        lane.flush_requested.store(false, Ordering::Release);
-        let allocated = lane.allocated.load(Ordering::Relaxed);
-        let since = allocated - lane.flushed_at.swap(allocated, Ordering::Relaxed);
+    // the other streams' unfinished batches the open batch waits for, the latest of each stream
+    fn lane_needs(&self, stream: &Stream) -> Vec<(usize, u64)> {
         let mut needs: Vec<(usize, u64)> = Vec::new();
         for &(other, serial) in stream.open_waits() {
             match needs.iter_mut().find(|(o, _)| *o == other) {
@@ -578,17 +575,27 @@ impl Context {
             }
         }
         needs.retain(|&(other, serial)| !self.finished(other, serial));
+        needs
+    }
+
+    // submits stream `index`'s open batch after the other streams' batches it waits for
+    fn submit_lane(&self, index: usize, stream: &mut Stream) -> Result<()> {
+        let lane = &self.lanes[index];
+        let needs = self.lane_needs(stream);
+        lane.flush_requested.store(false, Ordering::Release);
+        let allocated = lane.allocated.load(Ordering::Relaxed);
+        let since = allocated - lane.flushed_at.swap(allocated, Ordering::Relaxed);
         let waits: Vec<_> = needs
             .iter()
             .map(|&(other, serial)| (self.lanes[other].timeline, serial))
             .collect();
         stream.flush(&self.device, since, &waits)?;
         lane.submitted.store(stream.submitted, Ordering::Release);
-        Ok(needs)
+        Ok(())
     }
 
-    // waits until stream `index` has submitted batch `serial`: asked of whoever holds the stream, or done here. Its
-    // holder never waits on another stream's lock, so this ends once it lets go.
+    // waits until stream `index` has submitted batch `serial`: asked of whoever holds the stream, or done here. A holder
+    // spins here only on streams its batch reads from, never waiting on it in turn, so this ends once it lets go.
     fn see_submitted(&self, index: usize, serial: u64) -> Result<()> {
         let lane = &self.lanes[index];
         while lane.submitted.load(Ordering::Acquire) < serial {
