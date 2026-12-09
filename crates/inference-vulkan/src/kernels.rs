@@ -2677,7 +2677,10 @@ mod tests {
         let vc = Arc::new(Buffer::with_bytes(&context, &vec![0x3c; cache_bytes])?);
         let table: Vec<u8> = (0..blocks as u32).flat_map(u32::to_le_bytes).collect();
         let tables = Arc::new(Buffer::with_bytes(&context, &table)?);
-        let q = Arc::new(Buffer::with_f32(&context, &vec![0.01; ROWS * HEADS * HEAD])?);
+        let q = Arc::new(Buffer::with_f32(
+            &context,
+            &vec![0.01; ROWS * HEADS * HEAD],
+        )?);
         let out = Arc::new(Buffer::new(&context, ROWS * HEADS * HEAD * 4)?);
         for ctx in [ROWS, 3 * ROWS, MAX_CONTEXT] {
             let partials = Arc::new(Buffer::new(
@@ -2723,7 +2726,10 @@ mod tests {
                 .iter()
                 .map(|(name, count, ns)| {
                     let us = ns / 1e3 / *count as f64;
-                    format!("{name} {us:.0} us ({:.1} TFLOPS)", flops / (us * 1e-6) / 1e12)
+                    format!(
+                        "{name} {us:.0} us ({:.1} TFLOPS)",
+                        flops / (us * 1e-6) / 1e12
+                    )
                 })
                 .collect();
             println!("{ROWS} rows over {ctx} positions: {}", each.join(", "));
