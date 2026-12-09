@@ -1179,3 +1179,20 @@ K staged 2,593 / 2,580   (87-88% busy)
 ```
 K staging is worth ~2% end to end here, not the +11% the earlier A/B (no thermal logging) suggested; inline uploads add
 ~6%. Next: the n-gram gather (parallel or ahead of its layer), the prompt-start causal mask, the prefix snapshots.
+
+## Run 47 - 2026-12-09 04:56
+
+The PLE layer's n-gram gather (Qwen4: one PLE layer, layer 2; its table read from a mapped GGUF, rows faulted in from
+tens of GB) ran in that layer's forward on the host, the GPU idle meanwhile. Now the forward starts a prompt chunk's
+gather on a thread when it begins (`PleLayer::gather_prompt_ahead`, chunks past 64 tokens), and the layer joins it,
+keyed on the chunk's window and length; the reads overlap layers 0-1 on the device. Host-side, so CUDA's prompt chunks
+take it too (CUDA's decode-step gather stays as it was). CPU, CUDA and Vulkan suites pass.
+
+Prefill A/B, three ~12K prompts a round, with GPU stats:
+```
+inline uploads (master fedf5ff58): 2,591 / 2,593 tok/s (88-89% busy)
++ gather ahead:                    2,977 / 2,955 tok/s (94% busy)
+```
++14%, more than the ~25 ms a chunk the scratch timer gave the gather (its timing missed what the main thread lost to it).
+Vulkan prefill ~2,965 tok/s against CUDA's ~3,650 (81%; 75% at Run 46). Left: the causal mask built at each prompt's
+start (~83 ms), the recurrent prefix snapshots' synchronizes (~2.5%), the attention kernel (68 vs 30 ms per 1K tokens).
