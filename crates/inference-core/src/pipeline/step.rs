@@ -9,6 +9,8 @@ use futures::future::BoxFuture;
 use inference_tensor::{DType, Device, IndexOp, Tensor};
 use rand_isaac::Isaac64Rng;
 
+#[cfg(device_decode)]
+use super::execution;
 use super::{
     CacheBackendMetadata, CacheInstruction, ForwardInputsResult, ForwardStepResult,
     InputProcessorOutput, Pipeline, SpeculativePromptChunk, SpeculativePromptRow, StepLookahead,
@@ -16,8 +18,6 @@ use super::{
     prompt_chunks::{PromptChunkPlan, build_prompt_chunk_plan, recurrent_checkpoint_boundaries},
     response, sampling, should_sample_step, should_try_speculative_sampling,
 };
-#[cfg(feature = "cuda")]
-use super::{cuda_graph::CudaDecodeGraphLaunch, execution};
 use crate::{
     IntervalLogger, Response,
     paged_attention::PagedAttentionMeta,
@@ -178,8 +178,8 @@ struct RecurrentCapture {
 struct PagedForwards {
     outputs: RowOutputs,
     batched_causal_logits: Option<Tensor>,
-    #[cfg(feature = "cuda")]
-    batched_cuda_decode: Option<CudaDecodeGraphLaunch>,
+    #[cfg(device_decode)]
+    batched_decode_launch: Option<execution::DecodeLaunch>,
     exec_duration: Duration,
 }
 
@@ -268,9 +268,9 @@ impl dyn Pipeline {
         batched
             && !ctx.return_raw_logits
             && self.device().is_cuda()
-            && ((self.supports_batched_cuda_sampling()
+            && ((self.supports_device_sampling()
                 && (sampling::can_sample_batch_cuda(seqs)
-                    || sampling::can_submit_cuda_token_batch_seqs(seqs)))
+                    || sampling::can_submit_token_batch_seqs(seqs, &self.device())))
                 || crate::speculative::verifier::can_batch_device_verify(seqs))
     }
 
@@ -397,12 +397,12 @@ impl dyn Pipeline {
             || chunk_plans
                 .as_ref()
                 .is_some_and(|plans| plans.iter().any(|plan| plan.len() > 1));
-        let cuda_decode_lookahead = lookahead.is_enabled()
+        let decode_lookahead = lookahead.is_enabled()
             && !is_prompt
             && !ctx.return_raw_logits
-            && self.device().is_cuda()
-            && self.supports_batched_cuda_sampling()
-            && sampling::can_submit_cuda_token_batch_seqs(input_seqs)
+            && super::execution::chains_decode_steps(&self.device())
+            && self.supports_device_sampling()
+            && sampling::can_submit_token_batch_seqs(input_seqs, &self.device())
             && sampling::can_launch_one_token_lookahead(
                 input_seqs,
                 self.get_metadata().max_seq_len,
@@ -446,8 +446,8 @@ impl dyn Pipeline {
         let PagedForwards {
             mut outputs,
             batched_causal_logits,
-            #[cfg(feature = "cuda")]
-            mut batched_cuda_decode,
+            #[cfg(device_decode)]
+            mut batched_decode_launch,
             mut exec_duration,
         } = {
             let capturing = self.begin_capture_for(input_seqs, ctx);
@@ -455,7 +455,7 @@ impl dyn Pipeline {
                 input_seqs,
                 ctx,
                 step_inputs,
-                cuda_decode_lookahead,
+                decode_lookahead,
                 &speculative_metadata,
             )?;
             if capturing {
@@ -491,15 +491,15 @@ impl dyn Pipeline {
         let start = Instant::now();
         let mut speculative_batched_logits = None;
         if let Some(batched_causal_logits) = batched_causal_logits {
-            #[cfg(feature = "cuda")]
+            #[cfg(device_decode)]
             let mut batched_causal_logits = batched_causal_logits;
-            #[cfg(feature = "cuda")]
-            if cuda_decode_lookahead {
-                let forward = ForwardStepResult::cuda_decode(
+            #[cfg(device_decode)]
+            if decode_lookahead {
+                let forward = ForwardStepResult::device_decode(
                     ForwardInputsResult::CausalGeneration {
                         logits: batched_causal_logits,
                     },
-                    batched_cuda_decode.take(),
+                    batched_decode_launch.take(),
                 );
                 match execution::submit_forward_lookahead(
                     self,
@@ -508,11 +508,11 @@ impl dyn Pipeline {
                     exec_duration,
                     &ctx.rng,
                 )? {
-                    Ok(submission) => return Ok(StepSubmission::cuda(submission)),
+                    Ok(submission) => return Ok(StepSubmission::device(submission)),
                     Err(forward) => {
                         let ForwardInputsResult::CausalGeneration { logits } = forward.output
                         else {
-                            unreachable!("CUDA lookahead changed the forward result type")
+                            unreachable!("lookahead changed the forward result type")
                         };
                         batched_causal_logits = logits;
                     }
@@ -819,14 +819,14 @@ impl dyn Pipeline {
         input_seqs: &mut [&mut Sequence],
         ctx: &mut StepCtx<'_>,
         step_inputs: Vec<StepInput>,
-        cuda_decode_lookahead: bool,
+        decode_lookahead: bool,
         speculative_metadata: &PagedAttentionMeta,
     ) -> inference_tensor::Result<PagedForwards> {
         let len_inputs = step_inputs.len();
         let mut outputs = RowOutputs::new(input_seqs.len(), len_inputs);
         let mut batched_causal_logits = None;
-        #[cfg(feature = "cuda")]
-        let mut batched_cuda_decode = None;
+        #[cfg(device_decode)]
+        let mut batched_decode_launch = None;
         let mut exec_duration = Duration::ZERO;
         for (i, step_input) in step_inputs.into_iter().enumerate() {
             let StepInput {
@@ -841,11 +841,8 @@ impl dyn Pipeline {
                 seq_indices,
             } = processed.map_err(inference_tensor::Error::msg)?;
 
-            let preserve_causal_generation = self.preserves_causal_generation(
-                input_seqs,
-                input_seqs.len() > 1 || cuda_decode_lookahead,
-                ctx,
-            );
+            let preserves_batch =
+                self.preserves_causal_generation(input_seqs, input_seqs.len() > 1, ctx);
             if self.cache().is_hybrid() {
                 self.install_recurrent_slots(input_seqs, &seq_indices)?;
             }
@@ -854,15 +851,15 @@ impl dyn Pipeline {
             let bf16 = self.get_metadata().bf16_matmuls;
             let device = self.device();
             let forward_span = inference_tensor::profile::span("step.forward", Some(&device));
-            #[cfg(feature = "cuda")]
-            let forward = if cuda_decode_lookahead {
+            #[cfg(device_decode)]
+            let forward = if decode_lookahead {
                 let _work = inference_tensor::utils::InFlight::enter();
                 self.forward_step(inputs, ctx.return_raw_logits)
             } else {
                 in_precision(bf16, || self.forward_inputs(inputs, ctx.return_raw_logits))
                     .map(ForwardStepResult::eager)
             };
-            #[cfg(not(feature = "cuda"))]
+            #[cfg(not(device_decode))]
             let forward = in_precision(bf16, || self.forward_inputs(inputs, ctx.return_raw_logits))
                 .map(ForwardStepResult::eager);
             if !captured.is_empty() {
@@ -881,8 +878,18 @@ impl dyn Pipeline {
                     return Err(err);
                 }
             };
-            #[cfg(feature = "cuda")]
-            let mut cuda_decode = forward.cuda_decode;
+            #[cfg(device_decode)]
+            let mut decode_launch = forward.device_decode;
+            // a lookahead samples on the device, so its logits stay there: on Vulkan only where the step replayed
+            // (CUDA's batched sampler takes them either way)
+            #[cfg(device_decode)]
+            let preserve_causal_generation = preserves_batch
+                || (decode_lookahead && (device.is_cuda() || decode_launch.is_some()));
+            #[cfg(not(device_decode))]
+            let preserve_causal_generation = {
+                let _ = decode_lookahead;
+                preserves_batch
+            };
             let result = forward
                 .output
                 .into_cpu_for_batch(input_seqs.len(), preserve_causal_generation)?;
@@ -927,9 +934,9 @@ impl dyn Pipeline {
                 && seq_indices.iter().copied().eq(0..input_seqs.len());
             let result = match result {
                 ForwardInputsResult::CausalGeneration { logits } if keep_batched_causal_logits => {
-                    #[cfg(feature = "cuda")]
+                    #[cfg(device_decode)]
                     {
-                        batched_cuda_decode = cuda_decode.take();
+                        batched_decode_launch = decode_launch.take();
                     }
                     batched_causal_logits = Some(logits);
                     continue;
@@ -941,8 +948,8 @@ impl dyn Pipeline {
         Ok(PagedForwards {
             outputs,
             batched_causal_logits,
-            #[cfg(feature = "cuda")]
-            batched_cuda_decode,
+            #[cfg(device_decode)]
+            batched_decode_launch,
             exec_duration,
         })
     }

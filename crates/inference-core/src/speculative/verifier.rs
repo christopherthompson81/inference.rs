@@ -28,7 +28,7 @@ pub(crate) fn can_greedy_device_verify(seq: &Sequence) -> bool {
             && !seq.tool_call_constrains_sampling()
             && seq
                 .sampler()
-                .cuda_batch_sampling_plan(false)
+                .device_sampling_plan(false)
                 .is_some_and(|plan| plan.kind.is_argmax())
     }
     #[cfg(not(feature = "cuda"))]

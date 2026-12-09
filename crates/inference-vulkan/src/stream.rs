@@ -134,6 +134,8 @@ pub(crate) struct Stream {
     hazards: Hazards,
     in_flight: VecDeque<Batch>,
     spare: Vec<(vk::CommandBuffer, vk::Fence)>,
+    // fences for replays' submits, one each, as replays of one capture may be in flight together
+    replay_fences: Vec<vk::Fence>,
     // batches recorded under a capture: ended, never submitted, kept for replays
     pub(crate) captured: Option<Vec<Batch>>,
 }
@@ -357,6 +359,7 @@ impl Stream {
             hazards: Hazards::default(),
             in_flight: VecDeque::new(),
             spare: Vec::new(),
+            replay_fences: Vec::new(),
             captured: None,
         })
     }
@@ -381,8 +384,9 @@ impl Stream {
                 }
             };
             // a captured buffer is submitted again with each replay
+            // a captured buffer may be pending in one replay while the next is submitted
             let flags = if self.captured.is_some() {
-                vk::CommandBufferUsageFlags::empty()
+                vk::CommandBufferUsageFlags::SIMULTANEOUS_USE
             } else {
                 vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
             };
@@ -444,11 +448,15 @@ impl Stream {
         &mut self,
         device: &ash::Device,
         buffers: &[vk::CommandBuffer],
-        fence: vk::Fence,
         retained: Retained,
         replayed: Vec<(vk::QueryPool, Vec<Profiled>)>,
     ) -> Result<u64> {
         debug_assert!(self.open.is_none());
+        let fence = match self.replay_fences.pop() {
+            Some(fence) => fence,
+            // SAFETY: a fence for this stream's replays, destroyed with the stream
+            None => unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None)? },
+        };
         let serial = self.submitted + 1;
         let signal = [self.timeline];
         let signal_values = [serial];
@@ -656,6 +664,7 @@ impl Stream {
             if batch.replay {
                 // SAFETY: the replay finished, so its fence is idle; the capture keeps its buffers
                 unsafe { device.reset_fences(&[batch.fence])? };
+                self.replay_fences.push(batch.fence);
                 continue;
             }
             // SAFETY: the batch finished, so its buffer and fence are idle
@@ -674,6 +683,9 @@ impl Stream {
         // SAFETY: the caller's contract; the pool frees its buffers
         unsafe {
             for (_, fence) in self.spare.drain(..) {
+                device.destroy_fence(fence, None);
+            }
+            for fence in self.replay_fences.drain(..) {
                 device.destroy_fence(fence, None);
             }
             device.destroy_semaphore(self.timeline, None);

@@ -659,12 +659,16 @@ impl DecoderPipeline {
 }
 
 #[cfg(feature = "vulkan")]
+use super::vulkan_replay::VulkanDecodeLaunch;
+
+#[cfg(feature = "vulkan")]
 impl DecoderPipeline {
-    // a plain one-token decode step replayed from its capture on Vulkan, captured on its shapes' first step
+    // a plain one-token decode step replayed from its capture on Vulkan, captured on its shapes' first step; with the
+    // launch a one-token lookahead replays the next step from, where the step allows one
     fn try_vulkan_decode_replay(
         &self,
         input: VulkanReplayInput<'_>,
-    ) -> inference_tensor::Result<Option<Tensor>> {
+    ) -> inference_tensor::Result<Option<(Tensor, Option<VulkanDecodeLaunch>)>> {
         use super::vulkan_replay::{StepTensors, vulkan_replay_enabled};
         let VulkanReplayInput {
             input_ids,
@@ -728,14 +732,26 @@ impl DecoderPipeline {
         let Some(step) = StepTensors::of(input_ids, &mut meta, &extra) else {
             return Ok(None);
         };
+        // the next token window would need this step's token on the host
+        let launch = |resident_input: Tensor| {
+            token_window.is_none().then(|| VulkanDecodeLaunch {
+                resident_input,
+                rows: metadata
+                    .decode_rows
+                    .clone()
+                    .expect("a replayed decode step has decode rows"),
+                position_ids: position_ids.to_vec(),
+                extra: extra.clone(),
+            })
+        };
         // what the model reads from the token window, written where the capture reads it
         let _staged = match token_window.filter(|_| self.token_window_preceding().is_some()) {
             Some(window) if !self.stage_decode_window(window)? => return Ok(None),
             Some(_) => Some(Unstage(self)),
             None => None,
         };
-        if let Some(logits) = state.replay(&step)? {
-            return Ok(Some(logits));
+        if let Some((logits, resident_input)) = state.replay(&step, false)? {
+            return Ok(Some((logits, launch(resident_input))));
         }
         // the capture's copy of the state slots goes in the cache, where the recorded forward reads them
         let install = |slots: &[Tensor]| -> inference_tensor::Result<()> {
@@ -763,7 +779,7 @@ impl DecoderPipeline {
             self.model.forward(ids, None, None, &mut ctx)
         });
         match captured {
-            Ok(logits) => Ok(Some(logits)),
+            Ok((logits, resident_input)) => Ok(Some((logits, launch(resident_input)))),
             Err(err) => {
                 tracing::warn!("Vulkan decode replay off, decoding eagerly: {err}");
                 state.disable();
@@ -773,8 +789,107 @@ impl DecoderPipeline {
     }
 }
 
+#[cfg(feature = "vulkan")]
+impl DecoderPipeline {
+    // the step one token past `launch`'s, its token ids already in the capture's input (a device sampler wrote them)
+    fn replay_vulkan_decode_one_token(
+        &mut self,
+        launch: VulkanDecodeLaunch,
+    ) -> inference_tensor::Result<Option<ForwardStepResult>> {
+        use super::vulkan_replay::StepTensors;
+        let VulkanDecodeLaunch {
+            resident_input,
+            rows,
+            position_ids,
+            extra,
+        } = launch;
+        let Some(rows) = rows.advance_one_token(position_ids.len()) else {
+            return Ok(None);
+        };
+        let rows = std::sync::Arc::new(rows);
+        let mut meta = rows
+            .build_materialized()
+            .map_err(inference_tensor::Error::msg)?;
+        let device = resident_input.device().clone();
+        let position_ids: Vec<usize> = position_ids.iter().map(|position| position + 1).collect();
+        meta.rope_positions = Some(std::collections::HashMap::from([(
+            device.location(),
+            crate::model::decode_positions_tensor(&position_ids, 1, &device)?,
+        )]));
+        let Some(step) = StepTensors::of(&resident_input, &mut meta, &extra) else {
+            return Ok(None);
+        };
+        let mut state = self
+            .core
+            .vulkan_replay
+            .lock()
+            .expect("Vulkan replay mutex poisoned");
+        if state.disabled() {
+            return Ok(None);
+        }
+        let Some((logits, resident_input)) = state.replay(&step, true)? else {
+            return Ok(None);
+        };
+        Ok(Some(ForwardStepResult::device_decode(
+            ForwardInputsResult::CausalGeneration { logits },
+            Some(super::execution::DecodeLaunch::Vulkan(VulkanDecodeLaunch {
+                resident_input,
+                rows,
+                position_ids,
+                extra,
+            })),
+        )))
+    }
+}
+
 #[cfg(feature = "cuda")]
 impl DecoderPipeline {
+    fn replay_cuda_decode_one_token(
+        &mut self,
+        launch: CudaDecodeGraphLaunch,
+    ) -> inference_tensor::Result<Option<ForwardStepResult>> {
+        let replay = {
+            let mut state = self
+                .core
+                .cuda_decode_graph
+                .lock()
+                .expect("CUDA graph mutex poisoned");
+            if state.disabled() {
+                return Ok(None);
+            }
+            state.replay_one_token(launch)
+        };
+        match replay {
+            Ok(Some(replay)) => {
+                if let Some(spec_state) = replay.spec_state.as_deref()
+                    && let Err(err) = self.model.install_speculative_graph_state(spec_state)
+                {
+                    let _ = disable_cuda_decode_graph(
+                        &self.core.cuda_decode_graph,
+                        self.model.cache(),
+                        &err,
+                    );
+                    return Err(err);
+                }
+                Ok(Some(ForwardStepResult::device_decode(
+                    ForwardInputsResult::CausalGeneration {
+                        logits: replay.logits,
+                    },
+                    replay.launch.map(super::execution::DecodeLaunch::Cuda),
+                )))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => {
+                let _ = disable_cuda_decode_graph(
+                    &self.core.cuda_decode_graph,
+                    self.model.cache(),
+                    &err,
+                );
+                Err(err)
+            }
+        }
+    }
+
     fn try_cuda_decode_graph_forward(
         &self,
         input: CudaDecodeGraphForwardInput<'_>,
@@ -1454,7 +1569,7 @@ impl Pipeline for DecoderPipeline {
                 .uses_auxiliary_state()
     }
 
-    fn supports_batched_cuda_sampling(&self) -> bool {
+    fn supports_device_sampling(&self) -> bool {
         !self.model.has_speculative_proposer()
     }
 
@@ -1640,11 +1755,11 @@ impl Pipeline for DecoderPipeline {
                 token_window: token_window.as_ref(),
             }) {
                 Ok(Some(replay)) => {
-                    return Ok(ForwardStepResult::cuda_decode(
+                    return Ok(ForwardStepResult::device_decode(
                         ForwardInputsResult::CausalGeneration {
                             logits: replay.logits,
                         },
-                        replay.launch,
+                        replay.launch.map(super::execution::DecodeLaunch::Cuda),
                     ));
                 }
                 Ok(None) => {}
@@ -1671,7 +1786,7 @@ impl Pipeline for DecoderPipeline {
                 .model
                 .supports_decode_graphs(model_specific_args.as_deref())
             && let Some((kv_cache, metadata)) = &paged_attn_meta
-            && let Some(logits) = self.try_vulkan_decode_replay(VulkanReplayInput {
+            && let Some((logits, launch)) = self.try_vulkan_decode_replay(VulkanReplayInput {
                 input_ids: &input_ids,
                 seqlen_offsets: &seqlen_offsets,
                 context_lens: &context_lens,
@@ -1683,8 +1798,9 @@ impl Pipeline for DecoderPipeline {
                 token_window: token_window.as_ref(),
             })?
         {
-            return Ok(ForwardStepResult::eager(
+            return Ok(ForwardStepResult::device_decode(
                 ForwardInputsResult::CausalGeneration { logits },
+                launch.map(super::execution::DecodeLaunch::Vulkan),
             ));
         }
         let paged_attn_meta = paged_attn_meta
@@ -1738,49 +1854,19 @@ impl Pipeline for DecoderPipeline {
         Ok(ForwardStepResult::eager(output))
     }
 
-    #[cfg(feature = "cuda")]
-    fn replay_cuda_decode_one_token(
+    #[cfg(device_decode)]
+    fn replay_decode_one_token(
         &mut self,
-        launch: CudaDecodeGraphLaunch,
+        launch: super::execution::DecodeLaunch,
     ) -> inference_tensor::Result<Option<ForwardStepResult>> {
-        let replay = {
-            let mut state = self
-                .core
-                .cuda_decode_graph
-                .lock()
-                .expect("CUDA graph mutex poisoned");
-            if state.disabled() {
-                return Ok(None);
+        match launch {
+            #[cfg(feature = "cuda")]
+            super::execution::DecodeLaunch::Cuda(launch) => {
+                self.replay_cuda_decode_one_token(launch)
             }
-            state.replay_one_token(launch)
-        };
-        match replay {
-            Ok(Some(replay)) => {
-                if let Some(spec_state) = replay.spec_state.as_deref()
-                    && let Err(err) = self.model.install_speculative_graph_state(spec_state)
-                {
-                    let _ = disable_cuda_decode_graph(
-                        &self.core.cuda_decode_graph,
-                        self.model.cache(),
-                        &err,
-                    );
-                    return Err(err);
-                }
-                Ok(Some(ForwardStepResult::cuda_decode(
-                    ForwardInputsResult::CausalGeneration {
-                        logits: replay.logits,
-                    },
-                    replay.launch,
-                )))
-            }
-            Ok(None) => Ok(None),
-            Err(err) => {
-                let _ = disable_cuda_decode_graph(
-                    &self.core.cuda_decode_graph,
-                    self.model.cache(),
-                    &err,
-                );
-                Err(err)
+            #[cfg(feature = "vulkan")]
+            super::execution::DecodeLaunch::Vulkan(launch) => {
+                self.replay_vulkan_decode_one_token(launch)
             }
         }
     }

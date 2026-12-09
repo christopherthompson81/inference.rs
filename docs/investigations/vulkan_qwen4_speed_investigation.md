@@ -1013,3 +1013,39 @@ Decode step phases (ms, scratch timers): eager inputs 0.15, forward 7.0 (recordi
 the next step needs the token this one samples. CUDA breaks that with sampling on the device and one-token lookahead
 (`StepLookahead::OneToken`, the completion worker); Vulkan has neither. With them, replay would run at its GPU time,
 ~8.4 ms a step (~119 tok/s steady).
+
+## Run 41 - 2026-12-09 00:43
+
+Question: does one-token decode lookahead (CUDA's `StepLookahead::OneToken`) close replay's serial host turnaround on
+Vulkan? Prototype first: 200 replays chained on the device (argmax into the capture's token input, no host round trip,
+metadata held still): 8.55 ms a step (~117 tok/s), against eager's ~9.0 ms and replay's ~9.9 ms. A ~5% ceiling over
+eager on this CPU.
+
+Port (branch perf/device-decode-lookahead): CUDA's lease, decode tail, completion worker and token submission moved
+behind a `device_decode` cfg (CUDA or Vulkan) over a backend `DecodeLaunch`/`DeviceSync`/`TokenBatchSubmission`;
+the next step's rows from a shared `DecodePagedRows::advance_one_token`; Vulkan's sampler an argmax into the capture's
+token input with an asynchronous token read (`read_u32_later`); replay with the token input left resident.
+
+Found on the way:
+- A capture at long context failed and turned replay off for the server's life: QSA's decode plan uploaded an identity
+  compact table each step ("a captured step cannot replay: it uploads host data"). Every earlier replay measurement
+  was at short context, and Run 40's long-prompt "replay matches eager" compared eager with eager. Fix: Vulkan's QSA
+  takes the cached identity (`identity_u32`), and a capture lets through uploads marked constant
+  (`constant_uploads`), the identity made inside a capture staying the capture's own.
+- `Context::replay` waited for the capture's previous replay to finish (one fence a capture, buffers not
+  simultaneous-use), which serializes any lookahead. Now captured buffers are SIMULTANEOUS_USE and each replay submit
+  takes its own fence.
+- Keeping logits on the device for a lookahead that then had no launch cost ~8% (host sampling from device logits);
+  Vulkan now keeps them there only when the step replayed.
+
+Results (tok/s, 800 tokens unless noted; greedy continuations identical to eager on both models):
+```
+Qwen4-35B-A3B   eager 97.3 / 107.6    replay + lookahead 98.9 / 103.4   GPU busy 84% with lookahead
+Qwen3-8B Q4_K_M eager 97.4 / 102.9    replay + lookahead 96.9 / 101.7   (400 tokens) GPU busy 95% eager, 92% lookahead
+```
+Neither gains. Qwen4 never chains: its per-layer n-gram embeddings read a token window, and the n-gram table (tens of
+GB, mapped from the GGUF) is gathered on the host from the last tokens, so the next step's inputs need this step's
+token on the host. CUDA's continuation refuses token windows for the same reason, so CUDA's 130 tok/s on Qwen4 is not
+lookahead either. Qwen3-8B chains (lease engaged, ~1,000 tail steps), but its eager decode already keeps the GPU 95%
+busy: no host gap to hide on this CPU. Lookahead would pay on a host-bound machine (a slower CPU) with a model without
+a token window; on this one, Qwen4 decode's remaining gap to CUDA is GPU time (Run 38) and its host cost per dispatch.

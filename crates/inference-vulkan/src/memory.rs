@@ -755,6 +755,20 @@ impl Buffer {
         Ok(())
     }
 
+    /// Starts reading `len` bytes at `at` as of the commands recorded so far, without waiting for them: the copy is
+    /// submitted, and [`PendingRead::finish`] waits only for it, not for what is recorded after.
+    pub fn read_later(&self, at: u64, len: usize) -> Result<PendingRead> {
+        let staging = Self::host(&self.context, len)?;
+        self.context.record(|recorder| {
+            recorder.copy(self.buffer, at, staging.buffer, 0, len as u64);
+            self.retain_in(recorder);
+            staging.retain_in(recorder);
+            Ok(())
+        })?;
+        self.context.flush()?;
+        Ok(PendingRead { staging, len })
+    }
+
     /// The buffer's bytes once the GPU has finished everything recorded so far.
     pub fn read(&self) -> Result<Vec<u8>> {
         let mut out = vec![0u8; self.len];
@@ -769,6 +783,23 @@ impl Buffer {
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), out.len() * 4) };
         self.read_into(bytes)?;
+        Ok(out)
+    }
+}
+
+/// Bytes a [`Buffer::read_later`] copies out, readable once its copy has run.
+pub struct PendingRead {
+    staging: Buffer,
+    len: usize,
+}
+
+impl PendingRead {
+    /// Waits for the copy (only it) and returns the bytes.
+    pub fn finish(self) -> Result<Vec<u8>> {
+        self.staging.wait_for_use()?;
+        let mut out = vec![0u8; self.len];
+        // SAFETY: the staging buffer is mapped and at least `len` long, and its one writer, the copy, has finished
+        unsafe { std::ptr::copy_nonoverlapping(self.staging.ptr, out.as_mut_ptr(), self.len) };
         Ok(out)
     }
 }

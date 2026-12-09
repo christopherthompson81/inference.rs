@@ -407,9 +407,8 @@ pub struct Sampler {
     topk_sampling_cache: Arc<Mutex<Option<crate::ops::CudaTopKSamplingWorkspace>>>,
 }
 
-#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, Debug)]
-pub enum CudaBatchSamplingKind {
+pub enum DeviceSamplingKind {
     Greedy,
     TopK {
         k: usize,
@@ -608,15 +607,13 @@ impl Drop for CudaTopKBatchSubmission {
     }
 }
 
-#[cfg(feature = "cuda")]
-impl CudaBatchSamplingKind {
+impl DeviceSamplingKind {
     pub fn is_argmax(self) -> bool {
         matches!(self, Self::Greedy | Self::TopK { k: 1 })
     }
 }
 
 /// Repetition, frequency and presence penalties as the CUDA paths apply them; neutral values are 1, 0 and 0.
-#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CudaPenalties {
     pub repetition: f32,
@@ -706,10 +703,15 @@ impl CudaPenaltyCounts {
     }
 }
 
+/// The largest top-k a device sampler takes: CUDA's kernel bound; none on a build without it.
 #[cfg(feature = "cuda")]
+pub const RESIDENT_TOPK_MAX_K: usize = crate::ops::CUDA_TOPK_MAX_K;
+#[cfg(not(feature = "cuda"))]
+pub const RESIDENT_TOPK_MAX_K: usize = 0;
+
 #[derive(Clone, Copy, Debug)]
-pub struct CudaBatchSamplingPlan {
-    pub kind: CudaBatchSamplingKind,
+pub struct DeviceSamplingPlan {
+    pub kind: DeviceSamplingKind,
     pub inverse_temperature: f32,
     pub top_p: f32,
     pub min_p: f32,
@@ -741,8 +743,7 @@ impl CudaSpeculativeSamplingPlan {
     }
 }
 
-/// Whether a top-p or min-p value filters anything, judged at the f32 precision the CUDA samplers run at.
-#[cfg(feature = "cuda")]
+/// Whether a top-p or min-p value filters anything, judged at the f32 precision the device samplers run at.
 pub fn is_active_filter(value: f32) -> bool {
     value > 0.0 && value < 1.0
 }
@@ -1101,7 +1102,6 @@ impl Sampler {
     }
 
     /// The repetition, frequency and presence penalties this sampler applies, or None when all are neutral.
-    #[cfg(feature = "cuda")]
     pub fn cuda_penalties(&self) -> Option<CudaPenalties> {
         let penalties = CudaPenalties {
             repetition: self.repetition_penalty.unwrap_or(1.0),
@@ -1112,18 +1112,16 @@ impl Sampler {
             .then_some(penalties)
     }
 
-    #[cfg(feature = "cuda")]
-    pub fn cuda_batch_sampling_plan(&self, return_logprobs: bool) -> Option<CudaBatchSamplingPlan> {
-        self.cuda_sampling_plan(return_logprobs, false)
+    pub fn device_sampling_plan(&self, return_logprobs: bool) -> Option<DeviceSamplingPlan> {
+        self.sampling_plan(return_logprobs, false)
     }
 
     // `with_penalties`: the caller applies `cuda_penalties` to the logits itself, so they do not bar a plan
-    #[cfg(feature = "cuda")]
-    fn cuda_sampling_plan(
+    fn sampling_plan(
         &self,
         return_logprobs: bool,
         with_penalties: bool,
-    ) -> Option<CudaBatchSamplingPlan> {
+    ) -> Option<DeviceSamplingPlan> {
         let has_penalties = !with_penalties && self.cuda_penalties().is_some();
         let has_dry_penalty = self
             .dry_params
@@ -1139,8 +1137,8 @@ impl Sampler {
         }
 
         match self.temperature {
-            None => Some(CudaBatchSamplingPlan {
-                kind: CudaBatchSamplingKind::Greedy,
+            None => Some(DeviceSamplingPlan {
+                kind: DeviceSamplingKind::Greedy,
                 inverse_temperature: 1.0,
                 top_p: 1.0,
                 min_p: 0.0,
@@ -1154,16 +1152,16 @@ impl Sampler {
                 let has_min_p_filter = is_active_filter(self.min_p as f32);
                 let kind = if self.top_k > 0 {
                     let k = usize::try_from(self.top_k).ok()?;
-                    if k > crate::ops::CUDA_TOPK_MAX_K {
+                    if k > RESIDENT_TOPK_MAX_K {
                         return None;
                     }
-                    CudaBatchSamplingKind::TopK { k }
+                    DeviceSamplingKind::TopK { k }
                 } else if !(has_top_p_filter || has_min_p_filter) {
-                    CudaBatchSamplingKind::Categorical
+                    DeviceSamplingKind::Categorical
                 } else {
-                    CudaBatchSamplingKind::Nucleus
+                    DeviceSamplingKind::Nucleus
                 };
-                Some(CudaBatchSamplingPlan {
+                Some(DeviceSamplingPlan {
                     kind,
                     inverse_temperature,
                     top_p: self.top_p as f32,
@@ -1179,7 +1177,7 @@ impl Sampler {
         &self,
         return_logprobs: bool,
     ) -> Option<CudaSpeculativeSamplingPlan> {
-        self.speculative_plan(self.cuda_batch_sampling_plan(return_logprobs)?)
+        self.speculative_plan(self.device_sampling_plan(return_logprobs)?)
     }
 
     /// The speculative plan of a sampler whose penalties the caller applies: the verifier penalizes its target
@@ -1189,15 +1187,15 @@ impl Sampler {
         &self,
         return_logprobs: bool,
     ) -> Option<CudaSpeculativeSamplingPlan> {
-        self.speculative_plan(self.cuda_sampling_plan(return_logprobs, true)?)
+        self.speculative_plan(self.sampling_plan(return_logprobs, true)?)
     }
 
     #[cfg(feature = "cuda")]
-    fn speculative_plan(&self, plan: CudaBatchSamplingPlan) -> Option<CudaSpeculativeSamplingPlan> {
+    fn speculative_plan(&self, plan: DeviceSamplingPlan) -> Option<CudaSpeculativeSamplingPlan> {
         let top_k = match plan.kind {
-            CudaBatchSamplingKind::Greedy => return None,
-            CudaBatchSamplingKind::Categorical | CudaBatchSamplingKind::Nucleus => 0,
-            CudaBatchSamplingKind::TopK { k } => k,
+            DeviceSamplingKind::Greedy => return None,
+            DeviceSamplingKind::Categorical | DeviceSamplingKind::Nucleus => 0,
+            DeviceSamplingKind::TopK { k } => k,
         };
         let top_p = plan.top_p;
         let min_p = plan.min_p;
@@ -1212,13 +1210,9 @@ impl Sampler {
         })
     }
 
-    #[cfg(feature = "cuda")]
-    pub fn cuda_resident_sampling_plan(
-        &self,
-        return_logprobs: bool,
-    ) -> Option<CudaBatchSamplingPlan> {
-        let plan = self.cuda_batch_sampling_plan(return_logprobs)?;
-        if matches!(plan.kind, CudaBatchSamplingKind::Categorical)
+    pub fn resident_sampling_plan(&self, return_logprobs: bool) -> Option<DeviceSamplingPlan> {
+        let plan = self.device_sampling_plan(return_logprobs)?;
+        if matches!(plan.kind, DeviceSamplingKind::Categorical)
             || !plan.top_p.is_finite()
             || !plan.min_p.is_finite()
         {
@@ -1227,8 +1221,7 @@ impl Sampler {
         Some(plan)
     }
 
-    #[cfg(feature = "cuda")]
-    pub fn draw_cuda_resident_uniform(rng: &mut Isaac64Rng) -> f32 {
+    pub fn draw_resident_uniform(rng: &mut Isaac64Rng) -> f32 {
         use rand::distr::Uniform;
 
         Uniform::new(0.0f32, 1.0f32)
@@ -1241,7 +1234,7 @@ impl Sampler {
         &self,
         packed: &[f32],
         packed_k: usize,
-        plan: CudaBatchSamplingPlan,
+        plan: DeviceSamplingPlan,
         rng: &mut Isaac64Rng,
     ) -> Result<Logprobs> {
         let expected = 2 * packed_k + 2;
@@ -1252,9 +1245,9 @@ impl Sampler {
             );
         }
         let row_k = match plan.kind {
-            CudaBatchSamplingKind::Greedy => 1,
-            CudaBatchSamplingKind::TopK { k } => k.min(packed_k),
-            CudaBatchSamplingKind::Categorical | CudaBatchSamplingKind::Nucleus => {
+            DeviceSamplingKind::Greedy => 1,
+            DeviceSamplingKind::TopK { k } => k.min(packed_k),
+            DeviceSamplingKind::Categorical | DeviceSamplingKind::Nucleus => {
                 inference_tensor::bail!("{:?} plan cannot parse CUDA top-k output", plan.kind)
             }
         };
@@ -1276,7 +1269,7 @@ impl Sampler {
         self.sample_cuda_topk_probabilities(
             &top_indices,
             reporting_probs,
-            matches!(plan.kind, CudaBatchSamplingKind::Greedy) || row_k == 1,
+            matches!(plan.kind, DeviceSamplingKind::Greedy) || row_k == 1,
             rng,
         )
     }
@@ -1286,7 +1279,7 @@ impl Sampler {
         &self,
         packed: &[f32],
         packed_k: usize,
-        plan: CudaBatchSamplingPlan,
+        plan: DeviceSamplingPlan,
         rng: &mut Isaac64Rng,
     ) -> Result<Logprobs> {
         let expected = 2 * packed_k;
@@ -1297,9 +1290,9 @@ impl Sampler {
             );
         }
         let row_k = match plan.kind {
-            CudaBatchSamplingKind::Greedy => 1,
-            CudaBatchSamplingKind::TopK { k } => k.min(packed_k),
-            CudaBatchSamplingKind::Categorical | CudaBatchSamplingKind::Nucleus => {
+            DeviceSamplingKind::Greedy => 1,
+            DeviceSamplingKind::TopK { k } => k.min(packed_k),
+            DeviceSamplingKind::Categorical | DeviceSamplingKind::Nucleus => {
                 inference_tensor::bail!(
                     "{:?} plan cannot parse CUDA ranked top-k output",
                     plan.kind
@@ -1330,7 +1323,7 @@ impl Sampler {
         self.sample_cuda_topk_probabilities(
             &top_indices,
             reporting_probs,
-            matches!(plan.kind, CudaBatchSamplingKind::Greedy) || row_k == 1,
+            matches!(plan.kind, DeviceSamplingKind::Greedy) || row_k == 1,
             rng,
         )
     }
@@ -3628,7 +3621,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_batch_plan_covers_greedy_top_k_and_categorical() {
-        use super::{CudaBatchSamplingKind, Sampler};
+        use super::{DeviceSamplingKind, Sampler};
 
         let greedy = Sampler::new(
             None,
@@ -3645,23 +3638,23 @@ mod tests {
             vec![],
         )
         .unwrap();
-        let greedy_plan = greedy.cuda_batch_sampling_plan(false).unwrap();
-        assert!(matches!(greedy_plan.kind, CudaBatchSamplingKind::Greedy));
+        let greedy_plan = greedy.device_sampling_plan(false).unwrap();
+        assert!(matches!(greedy_plan.kind, DeviceSamplingKind::Greedy));
         assert_eq!(greedy_plan.inverse_temperature, 1.0);
-        assert!(greedy.cuda_resident_sampling_plan(false).is_some());
+        assert!(greedy.resident_sampling_plan(false).is_some());
         assert!(greedy.cuda_speculative_sampling_plan(false).is_none());
 
         let mut penalized = greedy.clone();
         penalized.repetition_penalty = Some(1.1);
-        assert!(penalized.cuda_batch_sampling_plan(false).is_none());
+        assert!(penalized.device_sampling_plan(false).is_none());
         let mut biased = greedy.clone();
         biased.logits_bias.insert(1, 1.0);
-        assert!(biased.cuda_batch_sampling_plan(false).is_none());
+        assert!(biased.device_sampling_plan(false).is_none());
         let mut processed = greedy.clone();
         processed.logits_processors.push(std::sync::Arc::new(
             |logits: &inference_tensor::Tensor, _context: &[u32]| Ok(logits.clone()),
         ));
-        assert!(processed.cuda_batch_sampling_plan(false).is_none());
+        assert!(processed.device_sampling_plan(false).is_none());
 
         let top_k = Sampler::new(
             Some(0.5),
@@ -3678,14 +3671,14 @@ mod tests {
             vec![],
         )
         .unwrap();
-        let top_k_plan = top_k.cuda_batch_sampling_plan(false).unwrap();
+        let top_k_plan = top_k.device_sampling_plan(false).unwrap();
         assert!(matches!(
             top_k_plan.kind,
-            CudaBatchSamplingKind::TopK { k: 64 }
+            DeviceSamplingKind::TopK { k: 64 }
         ));
         assert_eq!(top_k_plan.inverse_temperature, 2.0);
-        assert!(top_k.cuda_resident_sampling_plan(false).is_some());
-        assert!(top_k.cuda_batch_sampling_plan(true).is_none());
+        assert!(top_k.resident_sampling_plan(false).is_some());
+        assert!(top_k.device_sampling_plan(true).is_none());
         let speculative_top_k = top_k.cuda_speculative_sampling_plan(false).unwrap();
         assert_eq!(speculative_top_k.inverse_temperature, 2.0);
         assert_eq!(speculative_top_k.top_k, 64);
@@ -3707,7 +3700,7 @@ mod tests {
             vec![],
         )
         .unwrap();
-        let top_one_plan = top_one.cuda_batch_sampling_plan(false).unwrap();
+        let top_one_plan = top_one.device_sampling_plan(false).unwrap();
         assert!(top_one_plan.kind.is_argmax());
 
         let unbounded = Sampler::new(
@@ -3725,12 +3718,12 @@ mod tests {
             vec![],
         )
         .unwrap();
-        let unbounded_plan = unbounded.cuda_batch_sampling_plan(false).unwrap();
+        let unbounded_plan = unbounded.device_sampling_plan(false).unwrap();
         assert!(matches!(
             unbounded_plan.kind,
-            CudaBatchSamplingKind::Categorical
+            DeviceSamplingKind::Categorical
         ));
-        assert!(unbounded.cuda_resident_sampling_plan(false).is_none());
+        assert!(unbounded.resident_sampling_plan(false).is_none());
         let speculative_unbounded = unbounded.cuda_speculative_sampling_plan(false).unwrap();
         assert_eq!(speculative_unbounded.top_k, 0);
         assert_eq!(speculative_unbounded.top_p, 1.0);
@@ -3739,10 +3732,10 @@ mod tests {
         let mut filtered = unbounded;
         filtered.top_p = 0.9;
         assert!(matches!(
-            filtered.cuda_batch_sampling_plan(false).unwrap().kind,
-            CudaBatchSamplingKind::Nucleus
+            filtered.device_sampling_plan(false).unwrap().kind,
+            DeviceSamplingKind::Nucleus
         ));
-        assert!(filtered.cuda_resident_sampling_plan(false).is_some());
+        assert!(filtered.resident_sampling_plan(false).is_some());
         let speculative_filtered = filtered.cuda_speculative_sampling_plan(false).unwrap();
         assert_eq!(speculative_filtered.top_k, 0);
         assert_eq!(speculative_filtered.top_p, 0.9);
@@ -3770,7 +3763,7 @@ mod tests {
             vec![],
         )
         .unwrap();
-        let plan = sampler.cuda_batch_sampling_plan(false).unwrap();
+        let plan = sampler.device_sampling_plan(false).unwrap();
         let packed = [4.0, 2.0, 1.0, 7.0, 8.0, 9.0, 2.0, 2.0];
         let mut rng = Isaac64Rng::seed_from_u64(42);
 
@@ -3805,7 +3798,7 @@ mod tests {
                 vec![],
             )
             .unwrap();
-            let plan = sampler.cuda_batch_sampling_plan(false).unwrap();
+            let plan = sampler.device_sampling_plan(false).unwrap();
             let values = (0..k)
                 .map(|slot| 5.0 - (slot / 4) as f32 * 0.25)
                 .collect::<Vec<_>>();

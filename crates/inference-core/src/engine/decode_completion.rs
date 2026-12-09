@@ -8,22 +8,22 @@ use std::{
 use inference_tensor::{Error, Result};
 use tokio::sync::{mpsc, oneshot};
 
-#[cfg(feature = "cuda")]
-use crate::pipeline::sampling::CudaTokenBatchSubmission;
+#[cfg(device_decode)]
+use crate::pipeline::sampling::TokenBatchSubmission;
 
 const COMPLETION_QUEUE_CAPACITY: usize = 2;
-const COMPLETION_CHANNEL_CLOSED: &str = "CUDA decode completion worker stopped";
-#[cfg(feature = "cuda")]
-const COMPLETION_THREAD_NAME: &str = "inference-cuda-decode-completion";
+const COMPLETION_CHANNEL_CLOSED: &str = "decode completion worker stopped";
+#[cfg(device_decode)]
+const COMPLETION_THREAD_NAME: &str = "inference-decode-completion";
 
 trait CompletionSubmission: Send + 'static {
     fn complete(self) -> Result<Vec<u32>>;
 }
 
-#[cfg(feature = "cuda")]
-impl CompletionSubmission for CudaTokenBatchSubmission {
+#[cfg(device_decode)]
+impl CompletionSubmission for TokenBatchSubmission {
     fn complete(self) -> Result<Vec<u32>> {
-        CudaTokenBatchSubmission::complete(self)
+        TokenBatchSubmission::complete(self)
     }
 }
 
@@ -32,11 +32,11 @@ struct CompletionJob<S> {
     result_tx: oneshot::Sender<Result<Vec<u32>>>,
 }
 
-pub(crate) struct CudaDecodeCompletion {
+pub(crate) struct DecodeCompletion {
     result_rx: oneshot::Receiver<Result<Vec<u32>>>,
 }
 
-impl Future for CudaDecodeCompletion {
+impl Future for DecodeCompletion {
     type Output = Result<Vec<u32>>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -68,7 +68,7 @@ impl<S: CompletionSubmission> CompletionWorker<S> {
             })
             .map_err(|err| {
                 Error::Msg(format!(
-                    "failed to start CUDA decode completion worker: {err}"
+                    "failed to start the decode completion worker: {err}"
                 ))
             })?;
         Ok(Self {
@@ -77,7 +77,7 @@ impl<S: CompletionSubmission> CompletionWorker<S> {
         })
     }
 
-    async fn submit(&self, submission: S) -> Result<CudaDecodeCompletion> {
+    async fn submit(&self, submission: S) -> Result<DecodeCompletion> {
         let (result_tx, result_rx) = oneshot::channel();
         let job = CompletionJob {
             submission,
@@ -89,7 +89,7 @@ impl<S: CompletionSubmission> CompletionWorker<S> {
             .send(job)
             .await
             .map_err(|_| Error::Msg(COMPLETION_CHANNEL_CLOSED.to_string()))?;
-        Ok(CudaDecodeCompletion { result_rx })
+        Ok(DecodeCompletion { result_rx })
     }
 }
 
@@ -102,13 +102,13 @@ impl<S: CompletionSubmission> Drop for CompletionWorker<S> {
     }
 }
 
-#[cfg(feature = "cuda")]
-pub(crate) struct CudaDecodeCompletionWorker {
-    worker: CompletionWorker<CudaTokenBatchSubmission>,
+#[cfg(device_decode)]
+pub(crate) struct DecodeCompletionWorker {
+    worker: CompletionWorker<TokenBatchSubmission>,
 }
 
-#[cfg(feature = "cuda")]
-impl CudaDecodeCompletionWorker {
+#[cfg(device_decode)]
+impl DecodeCompletionWorker {
     pub(crate) fn new() -> Result<Self> {
         Ok(Self {
             worker: CompletionWorker::new(COMPLETION_THREAD_NAME)?,
@@ -117,8 +117,8 @@ impl CudaDecodeCompletionWorker {
 
     pub(crate) async fn submit(
         &self,
-        submission: CudaTokenBatchSubmission,
-    ) -> Result<CudaDecodeCompletion> {
+        submission: TokenBatchSubmission,
+    ) -> Result<DecodeCompletion> {
         self.worker.submit(submission).await
     }
 }

@@ -515,6 +515,31 @@ pub fn end_capture(device: &crate::Device) -> Result<Capture> {
     Ok(Capture { capture, context })
 }
 
+/// A read of a u32 tensor's values started without waiting, see [`read_u32_later`].
+#[cfg(feature = "vulkan")]
+pub struct PendingU32s(inference_vulkan::PendingRead);
+
+#[cfg(feature = "vulkan")]
+impl PendingU32s {
+    /// Waits for the read's copy (not for later work) and returns the values.
+    pub fn finish(self) -> Result<Vec<u32>> {
+        let bytes = self.0.finish().map_err(crate::Error::wrap)?;
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect())
+    }
+}
+
+/// Starts reading `t`'s values (u32) as of what this thread recorded so far: the copy is submitted now, and
+/// [`PendingU32s::finish`] waits for it alone, so work recorded after (a next decode step) keeps running.
+#[cfg(feature = "vulkan")]
+pub fn read_u32_later(t: &Tensor) -> Result<PendingU32s> {
+    crate::vulkan_backend::read_u32_later(t).map(PendingU32s)
+}
+
 /// Runs `capture` again after what this thread recorded before (the inputs it rewrote).
 #[cfg(feature = "vulkan")]
 pub fn replay(capture: &Capture) -> Result<()> {
@@ -527,6 +552,13 @@ pub fn replay(capture: &Capture) -> Result<()> {
 /// `0..n` as u32 on `device`, made once per device and length: identity slots a kernel indexes by, which a step
 /// would otherwise upload each time (and a captured step replay stale).
 pub fn identity_u32(device: &crate::Device, n: usize) -> Result<Tensor> {
+    // made inside a capture, it is the capture's own: written only when it replays, so not kept for other steps
+    #[cfg(feature = "vulkan")]
+    if let crate::Device::Vulkan(vk) = device
+        && vk.context().capturing()
+    {
+        return inference_vulkan::constant_uploads(|| Tensor::arange(0u32, n as u32, device));
+    }
     type Made = std::collections::HashMap<(crate::DeviceLocation, usize), Tensor>;
     static MADE: std::sync::OnceLock<std::sync::Mutex<Made>> = std::sync::OnceLock::new();
     let mut made = MADE

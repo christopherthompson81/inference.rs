@@ -260,8 +260,8 @@ impl Pipeline for AnyMoePipeline {
         get_mut_arcmutex!(self.target).requires_uniform_media_batch()
     }
 
-    fn supports_batched_cuda_sampling(&self) -> bool {
-        get_mut_arcmutex!(self.target).supports_batched_cuda_sampling()
+    fn supports_device_sampling(&self) -> bool {
+        get_mut_arcmutex!(self.target).supports_device_sampling()
     }
 
     fn supports_packed_prefill(&self) -> bool {

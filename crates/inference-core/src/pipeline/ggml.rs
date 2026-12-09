@@ -363,7 +363,7 @@ impl Pipeline for GGMLPipeline {
         false
     }
 
-    fn supports_batched_cuda_sampling(&self) -> bool {
+    fn supports_device_sampling(&self) -> bool {
         true
     }
 

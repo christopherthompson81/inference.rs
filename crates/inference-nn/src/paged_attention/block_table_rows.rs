@@ -79,7 +79,6 @@ impl BlockTableSnapshot {
         &self.tables[table_idx]
     }
 
-    #[cfg(any(feature = "cuda", test))]
     pub fn table_arc(&self, table_idx: usize) -> Arc<[usize]> {
         self.tables[table_idx].clone()
     }

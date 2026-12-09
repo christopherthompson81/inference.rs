@@ -700,13 +700,17 @@ impl Context {
         Ok(())
     }
 
+    /// Whether this thread's stream is capturing.
+    pub fn capturing(&self) -> bool {
+        self.lanes[self.current_stream()]
+            .capturing
+            .load(Ordering::Acquire)
+    }
+
     /// Fails an upload of `bytes` from the host while this thread's stream captures: a replay would copy the
     /// capture's data again. Under [`CAPTURE_TRACE_ENV`] it is printed with where it came from and let through.
     pub(crate) fn check_upload(&self, bytes: usize) -> Result<()> {
-        if !self.lanes[self.current_stream()]
-            .capturing
-            .load(Ordering::Acquire)
-        {
+        if !self.capturing() || CONSTANT_UPLOADS.with(Cell::get) {
             return Ok(());
         }
         if std::env::var_os(CAPTURE_TRACE_ENV).is_some() {
@@ -741,7 +745,6 @@ impl Context {
             fences: Vec::with_capacity(batches.len()),
             retained: Vec::new(),
             dispatches: 0,
-            fence: None,
             profiles: Vec::new(),
         };
         for mut batch in batches {
@@ -760,45 +763,32 @@ impl Context {
                 "waits for another stream's unfinished work",
             ));
         }
-        // SAFETY: a fence for the replays' submits, destroyed with the capture
-        inner.fence = Some(unsafe {
-            self.device
-                .create_fence(&vk::FenceCreateInfo::default(), None)?
-        });
         Ok(Capture {
             inner: Arc::new(inner),
-            last: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
     /// Submits `capture`'s commands again on the stream that captured it, after what this thread recorded (the step's
     /// inputs written in place): they read and write the same buffers, so its outputs are where the capture left them
-    /// once the stream next synchronizes. An earlier replay of it is waited for first.
+    /// once the stream next synchronizes. It queues behind an earlier replay of it still running rather than waiting
+    /// for it: the captured buffers allow simultaneous use, and each opens on a barrier after all before it.
     pub fn replay(&self, capture: &Capture) -> Result<()> {
         let index = capture.inner.stream;
         let lane = &self.lanes[index];
-        let last = capture.last.load(Ordering::Acquire);
-        if last != 0 {
-            self.wait_for(index, last)?;
-        }
         let mut stream = lane.stream.lock().expect("vulkan stream poisoned");
         self.live()?;
         if stream.captured.is_some() {
             return Err(crate::Error::Capture("replays inside a capture"));
         }
         self.flush_lane(index, &mut stream)?;
-        // the earlier replay finished above; reaping it unsignals the fence this one submits with
         stream.reap(&self.device, false)?;
-        let fence = capture.inner.fence.expect("a capture's replay fence");
         let serial = stream.submit_replay(
             &self.device,
             &capture.inner.buffers,
-            fence,
             capture.inner.clone(),
             capture.inner.profiles.clone(),
         )?;
         lane.submitted.store(serial, Ordering::Release);
-        capture.last.store(serial, Ordering::Release);
         Ok(())
     }
 
@@ -879,6 +869,20 @@ impl Context {
         (0..types.len() as u32)
             .find(|&i| bits & (1 << i) != 0 && types[i as usize].property_flags.contains(want))
     }
+}
+
+thread_local! {
+    // whether this thread's uploads are constants a capture may take (see `constant_uploads`)
+    static CONSTANT_UPLOADS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `upload` with its host uploads let through a capture: data the same on every replay (an identity table), which a
+/// replay copying the capture's bytes again leaves right.
+pub fn constant_uploads<T>(upload: impl FnOnce() -> T) -> T {
+    let previous = CONSTANT_UPLOADS.with(|c| c.replace(true));
+    let out = upload();
+    CONSTANT_UPLOADS.with(|c| c.set(previous));
+    out
 }
 
 thread_local! {
@@ -1542,8 +1546,6 @@ pub const CAPTURE_TRACE_ENV: &str = "INFERENCE_VULKAN_CAPTURE_TRACE";
 /// A step's commands as [`Context::end_capture`] kept them, with every buffer they use, for [`Context::replay`].
 pub struct Capture {
     inner: Arc<CaptureInner>,
-    // the stream's number of its last replay, 0 before the first
-    last: std::sync::atomic::AtomicU64,
 }
 
 impl Capture {
@@ -1561,7 +1563,6 @@ struct CaptureInner {
     fences: Vec<vk::Fence>,
     retained: Vec<Retained>,
     dispatches: usize,
-    fence: Option<vk::Fence>,
     // while profiling, each captured batch's query pool and the dispatches it times
     profiles: Vec<(vk::QueryPool, Vec<crate::stream::Profiled>)>,
 }
@@ -1574,10 +1575,6 @@ impl Drop for CaptureInner {
         };
         if context.is_shut() {
             return;
-        }
-        if let Some(fence) = self.fence.take() {
-            // SAFETY: no replay of the capture is unfinished, as above
-            unsafe { context.device.destroy_fence(fence, None) };
         }
         for (pool, _) in self.profiles.drain(..) {
             // SAFETY: as above

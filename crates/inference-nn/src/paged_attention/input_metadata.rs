@@ -769,9 +769,74 @@ impl DecodePagedRows {
             .map_or(&self.block_tables, |sliding| &sliding.block_tables)
     }
 
-    #[cfg(feature = "cuda")]
     pub fn full_block_table(&self, row: usize) -> &[usize] {
         self.block_tables.row(row)
+    }
+
+    /// The first `real_batch` rows one decoded token on, unpadded: each row's next slot (within its blocks already
+    /// allocated) and its lengths one longer. `None` where a row's next slot needs a block it does not hold yet, or
+    /// for a sliding group's rows, whose next block comes from their manager.
+    pub fn advance_one_token(&self, real_batch: usize) -> Option<Self> {
+        if self.sliding.is_some()
+            || self.query_len != 1
+            || self.decode_window != 1
+            || real_batch == 0
+            || real_batch > self.batch_size()
+        {
+            return None;
+        }
+        let mut slot_mappings = Vec::with_capacity(real_batch);
+        let mut block_tables = Vec::with_capacity(real_batch);
+        let mut context_lens = Vec::with_capacity(real_batch);
+        let mut full_context_lens = Vec::with_capacity(real_batch);
+        for row in 0..real_batch {
+            let current_slot = usize::try_from(*self.slot_mappings[row].first()?).ok()?;
+            let full_table = self.full_block_table(row);
+            let current_block = current_slot / self.block_size;
+            let current_block_idx = full_table
+                .iter()
+                .position(|&block| block == current_block)?;
+            let next_slot = if current_slot % self.block_size + 1 < self.block_size {
+                current_slot + 1
+            } else {
+                full_table
+                    .get(current_block_idx + 1)?
+                    .checked_mul(self.block_size)?
+            };
+            let next_full_context_len = self.full_context_lens[row].checked_add(1)?;
+            let paged_context_len = match self.sliding_window {
+                Some(window) => {
+                    let window_start = next_full_context_len.saturating_sub(window);
+                    let block_aligned_start = window_start / self.block_size * self.block_size;
+                    next_full_context_len - block_aligned_start
+                }
+                None => next_full_context_len,
+            };
+            slot_mappings.push(vec![i64::try_from(next_slot).ok()?]);
+            block_tables.push(
+                self.block_tables
+                    .table_arc(self.block_tables.row_table_index(row)),
+            );
+            context_lens.push(paged_context_len);
+            full_context_lens.push(next_full_context_len);
+        }
+        Some(Self {
+            slot_mappings,
+            block_tables: BlockTableSnapshot::from_sequence_tables(block_tables, 1),
+            context_lens,
+            full_context_lens,
+            query_len: 1,
+            block_size: self.block_size,
+            use_standard_metadata: self.use_standard_metadata,
+            max_paged_context_len: self.max_paged_context_len,
+            sliding_window: self.sliding_window,
+            decode_window: self.decode_window,
+            devices: self.devices.clone(),
+            num_kv_heads: self.num_kv_heads,
+            // a row's prompt does not move as it decodes
+            keep_lens: self.keep_lens.iter().take(real_batch).copied().collect(),
+            sliding: None,
+        })
     }
 
     pub fn materialized_block_tables(&self) -> Vec<Vec<usize>> {
