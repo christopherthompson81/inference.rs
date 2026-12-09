@@ -6,14 +6,33 @@ use inference_nn::model::DeviceTensorMap;
 use inference_tensor::vulkan::Capture;
 use inference_tensor::{DType, Result, Tensor};
 
-/// Set to `1` to replay Vulkan decode steps; off by default while models are checked against eager decode.
-pub(crate) const VULKAN_REPLAY_ENV: &str = "INFERENCE_VULKAN_REPLAY";
 // captures kept at once: a sequence's table widths step through a few buckets, batches change the rest
 const MAX_ENTRIES: usize = 16;
 
 pub(crate) fn vulkan_replay_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var(VULKAN_REPLAY_ENV).is_ok_and(|v| v == "1"))
+    inference_nn::perf_flags::vulkan_replay_enabled()
+}
+
+/// A decode step's attention metadata built on the host from its rows, with its positions: what a replay writes into its
+/// capture's inputs, without device tensors made and copied for each.
+pub(crate) fn host_metadata(
+    rows: &std::sync::Arc<DecodePagedRows>,
+    position_ids: &[usize],
+    query_len: usize,
+) -> Result<PagedAttentionInputMetadata> {
+    let cpu = inference_tensor::Device::Cpu;
+    let host_rows = std::sync::Arc::new(DecodePagedRows {
+        devices: vec![cpu.clone()],
+        ..(**rows).clone()
+    });
+    let mut meta = host_rows
+        .build_materialized()
+        .map_err(inference_tensor::Error::msg)?;
+    meta.rope_positions = Some(std::collections::HashMap::from([(
+        cpu.location(),
+        crate::model::decode_positions_tensor(position_ids, query_len, &cpu)?,
+    )]));
+    Ok(meta)
 }
 
 type Key = Vec<(&'static str, Vec<usize>, DType)>;
@@ -25,6 +44,8 @@ pub struct VulkanDecodeLaunch {
     pub(crate) rows: std::sync::Arc<DecodePagedRows>,
     pub(crate) position_ids: Vec<usize>,
     pub(crate) extra: Vec<(&'static str, Tensor)>,
+    // what a token-window model reads before the step's tokens, its rows' tokens up to the step's input
+    pub(crate) window: Option<crate::model::TokenWindow>,
 }
 
 impl VulkanDecodeLaunch {
@@ -160,14 +181,36 @@ impl VulkanDecodeReplay {
         step: &StepTensors,
         resident: bool,
     ) -> Result<Option<(Tensor, Tensor)>> {
+        self.replay_after(step, resident, || Ok(true))
+    }
+
+    /// As [`Self::replay`], running `before_submit` between writing the inputs and submitting the replay (a step
+    /// waiting on its token for what it stages from it); `false` from it leaves the capture unreplayed.
+    pub(crate) fn replay_after(
+        &mut self,
+        step: &StepTensors,
+        resident: bool,
+        before_submit: impl FnOnce() -> Result<bool>,
+    ) -> Result<Option<(Tensor, Tensor)>> {
         let Some(at) = self.entries.iter().position(|e| e.key == step.key) else {
             return Ok(None);
         };
         // most recent last, so the eviction below drops the least recently replayed
         let entry = self.entries.remove(at);
         let skip = usize::from(resident);
+        // host inputs (the metadata) go in together from one staging buffer; device ones (token ids, slots) by a copy
+        let mut host = Vec::new();
         for (dst, src) in entry.inputs.iter().zip(&step.tensors).skip(skip) {
-            dst.slice_set(&src.contiguous()?, 0, 0)?;
+            if src.device().is_cpu() {
+                host.push((dst, src));
+            } else {
+                dst.slice_set(&src.contiguous()?, 0, 0)?;
+            }
+        }
+        inference_tensor::vulkan::write_from_host(&host)?;
+        if !before_submit()? {
+            self.entries.push(entry);
+            return Ok(None);
         }
         inference_tensor::vulkan::replay(&entry.capture)?;
         let logits = entry.logits.copy()?;

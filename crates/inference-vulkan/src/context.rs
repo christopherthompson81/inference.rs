@@ -9,8 +9,7 @@ use ash::vk;
 use crate::kernels::Kernels;
 use crate::memory::BufferPool;
 use crate::stream::{
-    BYTES_PER_SUBMIT, DISPATCHES_PER_SUBMIT, DISPATCHES_WHEN_IDLE, Retained, Stream,
-    WORK_PER_SUBMIT,
+    BYTES_PER_SUBMIT, DISPATCHES_PER_SUBMIT, IDLE_CHECK_STRIDE, Retained, Stream, WORK_PER_SUBMIT,
 };
 use crate::{Error, Result};
 
@@ -48,6 +47,8 @@ struct Lane {
     flushed_at: AtomicU64,
     // command buffers and fences dropped captures gave back, which the stream takes back while it holds its lock
     released: Mutex<Vec<(vk::CommandBuffer, vk::Fence)>>,
+    // whether `released` may hold any, so a record skips its lock while it is empty (nearly always)
+    has_released: AtomicBool,
     // fused matvecs' per-block counters (back to zero after each dispatch), made and zeroed on first use
     block_counters: Mutex<Option<(vk::Buffer, vk::DeviceMemory)>>,
     // a capture records: host data uploaded now would replay stale
@@ -311,6 +312,7 @@ impl Context {
                 allocated: AtomicU64::new(0),
                 flushed_at: AtomicU64::new(0),
                 released: Mutex::new(Vec::new()),
+                has_released: AtomicBool::new(false),
                 block_counters: Mutex::new(None),
                 capturing: AtomicBool::new(false),
             });
@@ -499,6 +501,7 @@ impl Context {
     /// submitted. What the commands read or write must be [`Recorder::retain`]ed, or outlive the next
     /// [`Self::synchronize`].
     pub fn record<T>(&self, record: impl FnOnce(&Recorder<'_>) -> Result<T>) -> Result<T> {
+        let open = crate::stream::time(crate::stream::HostPhase::Open);
         let index = self.current_stream();
         let lane = &self.lanes[index];
         let mut stream = lane.stream.lock().expect("vulkan stream poisoned");
@@ -522,7 +525,9 @@ impl Context {
             owed: Cell::new(batch.owed),
             hazards: RefCell::new(std::mem::take(&mut batch.hazards)),
         };
+        drop(open);
         let out = record(&recorder);
+        let close = crate::stream::time(crate::stream::HostPhase::Close);
         batch.owed = recorder.owed.get();
         batch.hazards = std::mem::take(&mut *recorder.hazards.borrow_mut());
         batch.profiled = recorder.profiled.into_inner();
@@ -539,8 +544,13 @@ impl Context {
                 || batch.work >= WORK_PER_SUBMIT
                 || since >= BYTES_PER_SUBMIT
                 || lane.flush_requested.load(Ordering::Acquire)
-                || (dispatches >= DISPATCHES_WHEN_IDLE && stream.idle(&self.device)?))
+                || (dispatches >= batch.idle_check_at && {
+                    batch.idle_check_at = dispatches + IDLE_CHECK_STRIDE;
+                    stream.idle(&self.device)?
+                }))
         {
+            drop(close);
+            let _submit = crate::stream::time(crate::stream::HostPhase::Submit);
             self.flush_lane(index, &mut stream)?;
         }
         out
@@ -666,6 +676,9 @@ impl Context {
 
     // takes back the command buffers dropped captures released on `lane`, under its stream's lock
     fn reclaim(&self, lane: &Lane, stream: &mut Stream) -> Result<()> {
+        if !lane.has_released.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
         let released =
             std::mem::take(&mut *lane.released.lock().expect("released buffers poisoned"));
         if released.is_empty() {
@@ -953,6 +966,24 @@ impl Recorder<'_> {
         });
     }
 
+    /// Copies ranges of `src` into several buffers (each region: destination, its byte offset, the offset in `src`, the
+    /// length) between one pair of barriers, ordered as [`Self::copy`].
+    pub(crate) fn copies(&self, src: vk::Buffer, regions: &[(vk::Buffer, u64, u64, u64)]) {
+        for &(dst, ..) in regions {
+            self.context.forget_quantized(dst);
+        }
+        self.transfer(|device, buffer| {
+            for &(dst, at, from, size) in regions {
+                let region = vk::BufferCopy::default()
+                    .src_offset(from)
+                    .dst_offset(at)
+                    .size(size);
+                // SAFETY: the command buffer is recording, and the caller retains both buffers
+                unsafe { device.cmd_copy_buffer(buffer, src, dst, &[region]) }
+            }
+        });
+    }
+
     /// Fills a buffer's first `size` bytes (a multiple of 4) with `word`, ordered as [`Self::copy`].
     pub(crate) fn fill(&self, dst: vk::Buffer, size: u64, word: u32) {
         self.fill_range(dst, 0, size, word);
@@ -1037,6 +1068,7 @@ impl Recorder<'_> {
     /// Keeps `resource` alive until the commands recorded here have finished: a pooled buffer's allocation rather than
     /// the buffer, which goes back to the pool for later-recorded work when its last user drops it.
     pub fn retain(&self, resource: Retained) {
+        let _timer = crate::stream::time(crate::stream::HostPhase::Retain);
         let resource = match resource.downcast::<crate::Buffer>() {
             Ok(buffer) => {
                 self.note(buffer.usage());
@@ -1585,6 +1617,7 @@ impl Drop for CaptureInner {
             .lock()
             .expect("released buffers poisoned")
             .extend(self.buffers.drain(..).zip(self.fences.drain(..)));
+        lane.has_released.store(true, Ordering::Release);
     }
 }
 

@@ -705,14 +705,12 @@ impl DecoderPipeline {
         if state.disabled() {
             return Ok(None);
         }
-        let mut meta = metadata
-            .materialize_decode_tensors()
-            .map_err(inference_tensor::Error::msg)?;
-        // positions on the device, so a replay reads them from a buffer rather than the capture's upload
-        meta.rope_positions = Some(std::collections::HashMap::from([(
-            device.location(),
-            crate::model::decode_positions_tensor(position_ids, q_len, device)?,
-        )]));
+        let rows = metadata
+            .decode_rows
+            .clone()
+            .expect("a replayed decode step has decode rows");
+        // a replay writes the step's metadata from the host; only a capture makes it on the device
+        let mut host_meta = super::vulkan_replay::host_metadata(&rows, position_ids, q_len)?;
         // a recurrent cache's state slots, which the capture's copy replaces in the cache while it records
         let hybrid = self.model.cache().is_hybrid();
         let mut extra = Vec::new();
@@ -729,19 +727,16 @@ impl DecoderPipeline {
             }
             extra.push(("state_indices", slots));
         }
-        let Some(step) = StepTensors::of(input_ids, &mut meta, &extra) else {
+        let Some(host_step) = StepTensors::of(input_ids, &mut host_meta, &extra) else {
             return Ok(None);
         };
-        // the next token window would need this step's token on the host
         let launch = |resident_input: Tensor| {
-            token_window.is_none().then(|| VulkanDecodeLaunch {
+            Some(VulkanDecodeLaunch {
                 resident_input,
-                rows: metadata
-                    .decode_rows
-                    .clone()
-                    .expect("a replayed decode step has decode rows"),
+                rows: rows.clone(),
                 position_ids: position_ids.to_vec(),
                 extra: extra.clone(),
+                window: token_window.cloned(),
             })
         };
         // what the model reads from the token window, written where the capture reads it
@@ -750,9 +745,20 @@ impl DecoderPipeline {
             Some(_) => Some(Unstage(self)),
             None => None,
         };
-        if let Some((logits, resident_input)) = state.replay(&step, false)? {
+        if let Some((logits, resident_input)) = state.replay(&host_step, false)? {
             return Ok(Some((logits, launch(resident_input))));
         }
+        let mut meta = metadata
+            .materialize_decode_tensors()
+            .map_err(inference_tensor::Error::msg)?;
+        // positions on the device, so a replay reads them from a buffer rather than the capture's upload
+        meta.rope_positions = Some(std::collections::HashMap::from([(
+            device.location(),
+            crate::model::decode_positions_tensor(position_ids, q_len, device)?,
+        )]));
+        let Some(step) = StepTensors::of(input_ids, &mut meta, &extra) else {
+            return Ok(None);
+        };
         // the capture's copy of the state slots goes in the cache, where the recorded forward reads them
         let install = |slots: &[Tensor]| -> inference_tensor::Result<()> {
             if let [slots] = slots {
@@ -791,7 +797,9 @@ impl DecoderPipeline {
 
 #[cfg(feature = "vulkan")]
 impl DecoderPipeline {
-    // the step one token past `launch`'s, its token ids already in the capture's input (a device sampler wrote them)
+    // the step one token past `launch`'s, its token ids already in the capture's input (a device sampler wrote them).
+    // Its metadata goes in behind the running step; a token-window model then waits for that step's token, the one
+    // thing its next inputs need from the host (the window's n-gram rows), and the replay follows
     fn replay_vulkan_decode_one_token(
         &mut self,
         launch: VulkanDecodeLaunch,
@@ -802,20 +810,14 @@ impl DecoderPipeline {
             rows,
             position_ids,
             extra,
+            window,
         } = launch;
         let Some(rows) = rows.advance_one_token(position_ids.len()) else {
             return Ok(None);
         };
         let rows = std::sync::Arc::new(rows);
-        let mut meta = rows
-            .build_materialized()
-            .map_err(inference_tensor::Error::msg)?;
-        let device = resident_input.device().clone();
         let position_ids: Vec<usize> = position_ids.iter().map(|position| position + 1).collect();
-        meta.rope_positions = Some(std::collections::HashMap::from([(
-            device.location(),
-            crate::model::decode_positions_tensor(&position_ids, 1, &device)?,
-        )]));
+        let mut meta = super::vulkan_replay::host_metadata(&rows, &position_ids, 1)?;
         let Some(step) = StepTensors::of(&resident_input, &mut meta, &extra) else {
             return Ok(None);
         };
@@ -827,7 +829,24 @@ impl DecoderPipeline {
         if state.disabled() {
             return Ok(None);
         }
-        let Some((logits, resident_input)) = state.replay(&step, true)? else {
+        let preceding = self.token_window_preceding();
+        let mut next_window = None;
+        let mut staged = None;
+        let replayed = state.replay_after(&step, true, || {
+            let (Some(window), Some(preceding)) = (&window, preceding) else {
+                return Ok(true);
+            };
+            let tokens = resident_input.flatten_all()?.to_vec1::<u32>()?;
+            let advanced = window.advanced(&tokens, preceding);
+            if !self.stage_decode_window(&advanced)? {
+                return Ok(false);
+            }
+            staged = Some(Unstage(self));
+            next_window = Some(advanced);
+            Ok(true)
+        })?;
+        drop(staged);
+        let Some((logits, resident_input)) = replayed else {
             return Ok(None);
         };
         Ok(Some(ForwardStepResult::device_decode(
@@ -837,6 +856,7 @@ impl DecoderPipeline {
                 rows,
                 position_ids,
                 extra,
+                window: next_window,
             })),
         )))
     }

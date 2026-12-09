@@ -265,13 +265,19 @@ impl dyn Pipeline {
         batched: bool,
         ctx: &StepCtx<'_>,
     ) -> bool {
-        batched
-            && !ctx.return_raw_logits
-            && self.device().is_cuda()
-            && ((self.supports_device_sampling()
-                && (sampling::can_sample_batch_cuda(seqs)
-                    || sampling::can_submit_token_batch_seqs(seqs, &self.device())))
-                || crate::speculative::verifier::can_batch_device_verify(seqs))
+        let device = self.device();
+        // Vulkan's greedy rows take their argmax on the device, a lone sequence's too
+        let vulkan_greedy = device.is_vulkan()
+            && self.supports_device_sampling()
+            && sampling::can_submit_token_batch_seqs(seqs, &device);
+        !ctx.return_raw_logits
+            && (vulkan_greedy
+                || (batched
+                    && device.is_cuda()
+                    && ((self.supports_device_sampling()
+                        && (sampling::can_sample_batch_cuda(seqs)
+                            || sampling::can_submit_token_batch_seqs(seqs, &device)))
+                        || crate::speculative::verifier::can_batch_device_verify(seqs))))
     }
 
     async fn default_step(

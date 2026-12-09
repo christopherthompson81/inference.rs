@@ -11,6 +11,8 @@ use crate::Result;
 pub(crate) const DISPATCHES_PER_SUBMIT: usize = 64;
 /// Dispatches a batch submits after while the GPU has nothing else to run, so it starts soon after a synchronize.
 pub(crate) const DISPATCHES_WHEN_IDLE: usize = 8;
+/// Dispatches between a batch's checks whether the GPU went idle: each asks the driver for a fence's status.
+pub(crate) const IDLE_CHECK_STRIDE: usize = 4;
 /// The multiply-adds a batch submits after, well inside the driver's job timeout (~2 s on amdgpu) at the slowest
 /// kernels' rate.
 pub(crate) const WORK_PER_SUBMIT: u64 = 4_000_000_000;
@@ -161,6 +163,8 @@ pub(crate) struct Batch {
     pub(crate) replay: bool,
     // while profiling, a replay's captured batches' query pools (the capture's) and the dispatches each timed
     pub(crate) replayed: Vec<(vk::QueryPool, Vec<Profiled>)>,
+    // the dispatch count at which the batch next asks whether the GPU is idle
+    pub(crate) idle_check_at: usize,
 }
 
 /// Set to profile the GPU time of each kernel, printed every `PROFILE_PRINT_SECS`.
@@ -204,6 +208,98 @@ pub(crate) fn blocked<T>(wait: impl FnOnce() -> T) -> T {
         std::sync::atomic::Ordering::Relaxed,
     );
     out
+}
+
+/// The host work a profile splits recording into, each summed while profiling.
+#[derive(Clone, Copy)]
+pub(crate) enum HostPhase {
+    Alloc,
+    Open,
+    Hazards,
+    Prepare,
+    Commands,
+    Bind,
+    Descriptors,
+    Constants,
+    Dispatch,
+    Retain,
+    Close,
+    Submit,
+    Free,
+}
+
+const HOST_PHASE_NAMES: [&str; 13] = [
+    "alloc",
+    "open",
+    "hazards",
+    "prepare",
+    "commands",
+    "bind",
+    "descriptors",
+    "constants",
+    "dispatch",
+    "retain",
+    "close",
+    "submit",
+    "free",
+];
+static HOST_PHASE_NS: [std::sync::atomic::AtomicU64; 13] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+
+/// Set to time the host's recording by phase (alone: the GPU profile's query pools would weigh on what it times),
+/// printed as microseconds a dispatch every `PROFILE_PRINT_SECS`.
+pub const HOST_PHASES_ENV: &str = "INFERENCE_VULKAN_HOST_PHASES";
+static HOST_PHASE_DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOST_PHASE_SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn host_phases_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(HOST_PHASES_ENV).is_some())
+}
+
+/// Counts a recorded dispatch toward the phases' average, printing them every `PROFILE_PRINT_SECS`.
+pub(crate) fn count_phase_dispatch() {
+    if !host_phases_on() {
+        return;
+    }
+    let dispatches = HOST_PHASE_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let mut since = HOST_PHASE_SINCE.lock().expect("host phase clock poisoned");
+    let start = *since.get_or_insert_with(std::time::Instant::now);
+    if start.elapsed().as_secs() < PROFILE_PRINT_SECS {
+        return;
+    }
+    *since = Some(std::time::Instant::now());
+    HOST_PHASE_DISPATCHES.store(0, std::sync::atomic::Ordering::Relaxed);
+    let phases: Vec<String> = HOST_PHASE_NAMES
+        .iter()
+        .zip(&HOST_PHASE_NS)
+        .map(|(name, ns)| {
+            let ns = ns.swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
+            format!("{name} {:.2}", ns / 1e3 / dispatches as f64)
+        })
+        .collect();
+    eprintln!(
+        "vulkan host us a dispatch over {dispatches} dispatches: {}",
+        phases.join(", ")
+    );
+}
+
+/// Adds the time until it drops to `phase`'s, while profiling.
+pub(crate) struct PhaseTimer(Option<(HostPhase, std::time::Instant)>);
+
+pub(crate) fn time(phase: HostPhase) -> PhaseTimer {
+    PhaseTimer(host_phases_on().then(|| (phase, std::time::Instant::now())))
+}
+
+impl Drop for PhaseTimer {
+    fn drop(&mut self) {
+        if let Some((phase, start)) = self.0 {
+            HOST_PHASE_NS[phase as usize].fetch_add(
+                start.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
 }
 
 // a kernel and shape's dispatches, GPU ns, multiply-adds, dispatches after a barrier and host ns leading to them
@@ -415,6 +511,7 @@ impl Stream {
                 hazards: std::mem::take(&mut self.hazards),
                 replay: false,
                 replayed: Vec::new(),
+                idle_check_at: DISPATCHES_WHEN_IDLE,
             });
         }
         Ok(self.open.as_mut().expect("opened above"))
@@ -485,6 +582,7 @@ impl Stream {
             hazards: Hazards::default(),
             replay: true,
             replayed,
+            idle_check_at: DISPATCHES_WHEN_IDLE,
         });
         // whatever records next orders after the replay's commands
         self.owed = Some(Owed::ALL);

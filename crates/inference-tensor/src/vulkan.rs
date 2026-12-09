@@ -515,6 +515,19 @@ pub fn end_capture(device: &crate::Device) -> Result<Capture> {
     Ok(Capture { capture, context })
 }
 
+/// Writes each host (CPU) tensor's values into its Vulkan tensor (contiguous, same type and count), all from one staging
+/// buffer and recorded together on this thread's stream, ordered after the work recorded before and before the work
+/// after: a step's small inputs written into a capture's without an upload and a copy each.
+pub fn write_from_host(writes: &[(&Tensor, &Tensor)]) -> Result<()> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::write_from_host(writes);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = writes;
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 /// A read of a u32 tensor's values started without waiting, see [`read_u32_later`].
 #[cfg(feature = "vulkan")]
 pub struct PendingU32s(inference_vulkan::PendingRead);

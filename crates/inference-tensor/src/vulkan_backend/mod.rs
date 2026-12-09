@@ -635,6 +635,50 @@ fn bound(t: &Tensor, dtype: DType) -> Result<(Arc<Buffer>, usize)> {
     }
 }
 
+pub(crate) fn write_from_host(writes: &[(&Tensor, &Tensor)]) -> Result<()> {
+    let Some((first, _)) = writes.first() else {
+        return Ok(());
+    };
+    let mut bytes = Vec::new();
+    let mut targets = Vec::with_capacity(writes.len());
+    for (dst, src) in writes {
+        if dst.dtype() != src.dtype() || dst.elem_count() != src.elem_count() {
+            crate::bail!(
+                "a host write of {:?} {:?} into {:?} {:?}",
+                src.dtype(),
+                src.dims(),
+                dst.dtype(),
+                dst.dims()
+            );
+        }
+        let (buffer, at) = bound(dst, dst.dtype())?;
+        let src = src.contiguous()?;
+        let from = bytes.len();
+        match &*src.storage() {
+            crate::Storage::Cpu(cpu) => {
+                let start = src.layout().start_offset();
+                let count = src.elem_count();
+                cpu_bytes!(cpu, |values| bytes
+                    .extend_from_slice(bytes_of(&values[start..start + count])))
+            }
+            _ => crate::bail!("a host write's source is on {:?}", src.device()),
+        }
+        let size = dst.dtype().size_in_bytes() as u64;
+        targets.push((
+            buffer,
+            at as u64 * size,
+            from as u64,
+            (bytes.len() - from) as u64,
+        ));
+    }
+    let context = first.device().as_vulkan_device()?.context.clone();
+    let regions: Vec<_> = targets
+        .iter()
+        .map(|(buffer, at, from, len)| (&**buffer, *at, *from, *len))
+        .collect();
+    Buffer::write_many(&context, &bytes, &regions).map_err(vk_err)
+}
+
 pub(crate) fn read_u32_later(t: &Tensor) -> Result<inference_vulkan::PendingRead> {
     let (buffer, at) = bound(&t.contiguous()?, DType::U32)?;
     buffer
@@ -3955,6 +3999,27 @@ mod tests {
             x.min_keepdim(1)?.to_vec2::<f32>()?
         );
         assert_close(&on.sum_keepdim(1)?, &x.sum_keepdim(1)?, 1e-3)
+    }
+
+    // several host tensors of mixed types written into Vulkan ones (one a view at an offset) in one batch
+    #[test]
+    fn vulkan_write_from_host_lands_each_tensor() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        let a = Tensor::zeros(5, DType::U32, &vk)?;
+        let b = Tensor::zeros(3, DType::I64, &vk)?;
+        let whole = Tensor::zeros(8, DType::F32, &vk)?;
+        let c = whole.narrow(0, 2, 4)?;
+        let ha = Tensor::new(&[7u32, 1, 2, 9, 4], &Device::Cpu)?;
+        let hb = Tensor::new(&[-3i64, 1 << 40, 5], &Device::Cpu)?;
+        let hc = Tensor::new(&[0.5f32, 1.5, 2.5, 3.5, 9.0, 9.0], &Device::Cpu)?.narrow(0, 0, 4)?;
+        crate::vulkan::write_from_host(&[(&a, &ha), (&b, &hb), (&c, &hc)])?;
+        assert_eq!(a.to_vec1::<u32>()?, [7, 1, 2, 9, 4]);
+        assert_eq!(b.to_vec1::<i64>()?, [-3, 1 << 40, 5]);
+        assert_eq!(
+            whole.to_vec1::<f32>()?,
+            [0., 0., 0.5, 1.5, 2.5, 3.5, 0., 0.]
+        );
+        Ok(())
     }
 
     // a read started before more work returns the values as recorded, from a view's offset too

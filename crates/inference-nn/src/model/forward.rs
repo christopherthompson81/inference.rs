@@ -191,6 +191,27 @@ pub struct TokenWindowRow {
 }
 
 impl TokenWindow {
+    /// The window of the one-token decode step after this one's, whose rows decoded `tokens`: each row's tokens move up
+    /// by its new token, keeping at most `preceding` before it.
+    pub fn advanced(&self, tokens: &[u32], preceding: usize) -> Self {
+        let rows = self
+            .rows
+            .iter()
+            .zip(tokens)
+            .map(|(row, &token)| {
+                let mut tokens = row.tokens.clone();
+                tokens.push(token);
+                let drop = tokens.len().saturating_sub(preceding + 1);
+                tokens.drain(..drop);
+                TokenWindowRow {
+                    preceding: tokens.len() - 1,
+                    tokens,
+                }
+            })
+            .collect();
+        Self { rows }
+    }
+
     /// The u32s of a row in [`Self::decode_rows`] for a step of `query_len` tokens: its count of real preceding
     /// tokens, then `preceding` slots holding them right-aligned, then the step's tokens.
     pub fn decode_width(preceding: usize, query_len: usize) -> usize {
