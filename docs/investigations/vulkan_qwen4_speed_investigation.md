@@ -1091,3 +1091,28 @@ fill (Run 42) vs + inject-norm:   fill -- 101.0 98.7 101.3     inject-norm 114.3
 master 44ab8a8fa vs all three:    master -- 98.2 103.2 98.0    all three 111.3 103.5 103.2 105.8
 ```
 ~99.8 -> ~106.0 for the three (+6%), ahead in every pair; this machine's spread is a few percent run to run.
+
+## Run 44 - 2026-12-09 02:43
+
+Where decode's remaining gap to CUDA sits (master c9a57b0bb). Steady rates (streamed 1,500-token decode, tokens 100 on,
+alternated, a server a round): eager 113.9 / 114.4 / 115.7 tok/s, replay 104.8-106.9 (GPU ~84% busy under replay).
+The whole-request rates used before (~105 each) understate eager: prefill and the first token weigh on them.
+
+GPU time: the replayed step's kernels sum to 7.23 ms a token (prompt shapes left out), CUDA's 7.67 ms (Run 26), by
+category Vulkan / CUDA: matmuls 4.75 / 5.55, attention + QSA + cache 0.63 / 0.27, hyper 0.80 / 0.56, router 0.36 /
+0.25, GDN 0.42 / 0.35, other 0.26 / 0.70. Eager under the batches-only profile: 8.1 ms busy and ~1.5 ms idle a token
+(~70 batches a token, most gaps ~22 us, the GPU outrunning the host). The gap is host time.
+
+Host phases (`INFERENCE_VULKAN_HOST_PHASES`, us a dispatch, its own switch since the GPU profile's per-batch query
+pools slow recording): vkCmdDispatch ~1.0, bind 0.14, push descriptors 0.13, push constants 0.03, hazards (most of it
+the barrier command) ~0.4, submit 0.3-0.5, open ~0.3, retain ~0.27, alloc ~0.22, close ~0.2, prepare 0.14, free 0.14;
+~4 us in the Vulkan layer, ~1.2 above it. Trimmed: the pool's classes hashed by a multiply (not SipHash), the idle
+check every 4 dispatches (a fence status call), the released-buffer lock skipped while empty: ~0.1 us a dispatch, within
+the bench's noise. About 1.7 us a dispatch is the driver's own calls.
+
+CUDA's count, nsys over a 1,200-token decode (`--cuda-graph-trace=node`), 436 tokens in the window: 947,525
+kernels, ~2,170 a token (Vulkan records ~1,300-1,380), 7.66 ms of kernels a token, 119 tok/s under the tracer. CUDA
+runs more, smaller kernels (hyper ops unfused, an activation quantize before each matvec, GDN state flushes) and wins
+by replaying them as a graph: no host cost a kernel, no idle mid-step. On Vulkan the per-dispatch host cost is what
+eager pays; replay removes it but adds ~1 ms of serial host work a step (input copies 0.21, input processing 0.28,
+n-gram staging 0.10, sampling's full-logits readback 0.13) and sizes attention for its capture's bucket. Next: those.
