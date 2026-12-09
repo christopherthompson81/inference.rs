@@ -1148,3 +1148,34 @@ master eager vs pipelined replay:
 ```
 ~115.9 -> ~120.7 tok/s (+4%) over eager; a single run reached 123.8 at 95% busy. Long-prompt greedy continuation
 identical to eager. Left in the serial path: the token wait, n-gram gather and staging (~0.15 ms), the submit.
+
+## Run 46 - 2026-12-09 04:37
+
+Prefill, three distinct ~12K-token prompts (35,779 tokens), both backends on master adb21cf12. Vulkan ~2,740 tok/s,
+CUDA ~3,650 (75%). GPU time per 1K tokens (Vulkan profiler; CUDA nsys): Vulkan 305 ms, CUDA 254. Attention 68.1 vs
+29.6 (`paged_prefill_cm2` 65 vs `flash_attn_ext` 25.9), matmuls 138 vs 116, f32 matmuls 38 vs 29, hyper 20 vs 17, GDN
+26 vs 28, other 11 vs 35. Wall minus GPU time: Vulkan ~61 ms per 1K tokens (17% idle), CUDA ~20 (8%).
+
+`prompt_attention_throughput` (new bench: 2,048 rows over 2K/6K/12K positions, Qwen4's 16 heads over 2 kv heads of
+256): the cm2 kernel ran 16.0 / 17.8 / 18.2 TFLOPS. Scores summed in f16: +4%; output in f16 too: +9% in all (not kept,
+numerics). K staged positions-first (a subgroup's loads contiguous in the cache; they were 256 bytes apart): 21.2 /
+18.8 / 19.1 TFLOPS. Left: ~2 workgroups an SM by registers (the 64 x 256 f32 output) and shared memory, no prefetch, 8
+query positions a K/V tile.
+
+Prefill idle, traced (scratch, not kept): the host is mostly ahead (blocked on the GPU 3.9 s of 5), so recording is not
+the bound; the GPU waits in long gaps. Full synchronizes: `write_prefix_through` (recurrent prefix snapshots), ~2.5% of
+the time. Gaps by the kernel that ended them and host time between records: the n-gram rows of the one PLE layer (a
+chunk's 4,096 tokens: gather 18-26 ms on the host, upload 2.3-5.5 ms, ~2% of prefill), the causal mask (~83 ms at each
+prompt's start), and ~1,000 16-byte uploads a 5 s window. On a discrete GPU each upload allocated a staging buffer (none
+idle while batches are in flight, so a fresh host allocation) and flushed the stream after its copy. Now a write of up
+to 1 KB goes into the command buffer (`vkCmdUpdateBuffer`): no staging, no submit of its own. Up to 4-6.5 KB (quantized
+weights' blocks) lost the device on this driver (620.70), hence the 1 KB bound. Vulkan suites pass.
+
+Three-way prefill A/B with GPU stats per round (prefill heats the card: 62-63 C, ~1.81-1.85 GHz, power cap active):
+```
+master   -- / 2,536 tok/s (89% busy)
+K staged 2,593 / 2,580   (87-88% busy)
++ inline uploads 2,793 / 2,676 (92-93% busy)
+```
+K staging is worth ~2% end to end here, not the +11% the earlier A/B (no thermal logging) suggested; inline uploads add
+~6%. Next: the n-gram gather (parallel or ahead of its layer), the prompt-start causal mask, the prefix snapshots.

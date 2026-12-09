@@ -41,6 +41,10 @@ pub const EXACT_RESERVE_BYTES: u64 = 2 << 30;
 const STAGING_BYTES: usize = 64 << 20;
 
 // an allocation back in the pool, and when it came back
+// the bytes a write records inline (a step's small inputs): vkCmdUpdateBuffer allows 65,536, but on the 3090's driver
+// (620.70) inline writes of a few KB (quantized weights' blocks) lost the device
+const INLINE_WRITE_BYTES: usize = 1 << 10;
+
 type PoolEntry = (std::time::Instant, Arc<Held>);
 
 // the pool's classes hashed by a multiply: a few dozen keys, looked up on every allocation and free
@@ -671,6 +675,17 @@ impl Buffer {
                 bytes.len(),
                 self.len
             )));
+        }
+        // a small write rides in the command buffer itself: no staging buffer, and no submit of its own
+        if bytes.len() <= INLINE_WRITE_BYTES
+            && bytes.len().is_multiple_of(4)
+            && offset.is_multiple_of(4)
+        {
+            return self.context.record(|recorder| {
+                recorder.update(self.buffer, offset as u64, bytes);
+                self.retain_in(recorder);
+                Ok(())
+            });
         }
         for (i, chunk) in bytes.chunks(STAGING_BYTES).enumerate() {
             let mut staging = Self::host(&self.context, chunk.len())?;
