@@ -51,7 +51,7 @@ inference agent [OPTIONS] [COMMAND]
 | `--pa-block-size <BLOCK_SIZE>` |  | Tokens per block (default: 32 on CUDA) |
 | `--pa-cache-type <CACHE_TYPE>` | `auto` | KV cache storage: auto (the model's dtype, or q3 when that buys GPU room for offloaded MoE experts), none (the model's dtype), f8e4m3, nvfp4 (CUDA and Vulkan; the format Qwen4 is trained for, a q4 cache's size), q2..q8 (K and V at those bits), or qK/qV such as q8/q4 |
 | `--pa-cache-layers <CACHE_LAYERS>` |  | Per-layer KV cache storage on top of --pa-cache-type: layers=type items such as 0=q8,20-27=q6, or uniform (the type everywhere, without the model's profile or the general rule) |
-| `--pa-kv-on-host` | `false` | Keep the attention K/V in pinned host memory the GPU reads over the bus (CUDA): the context grows to the host's memory and the model's window, at the cost of bus reads each step; QSA's indexer keys stay in VRAM |
+| `--pa-kv-on-host` | `false` | Keep the attention K/V in host memory the GPU reads over the bus (CUDA, discrete Vulkan GPUs): the context grows to the host's memory and the model's window, at the cost of bus reads each step; QSA's indexer keys stay in VRAM |
 | `--encoder-cache-memory-mb <ENCODER_CACHE_MEMORY_MB>` |  | Maximum logical tensor memory retained by the multimodal encoder cache, in MiB |
 | `--max-edge <MAX_EDGE>` |  | Maximum edge length for image resizing (aspect ratio preserved) |
 | `--max-num-images <MAX_NUM_IMAGES>` |  | Maximum number of images per request |
@@ -157,7 +157,7 @@ inference agent auto [OPTIONS] --model-id <MODEL_ID>
 | `--pa-block-size <BLOCK_SIZE>` |  | Tokens per block (default: 32 on CUDA) |
 | `--pa-cache-type <CACHE_TYPE>` | `auto` | KV cache storage: auto (the model's dtype, or q3 when that buys GPU room for offloaded MoE experts), none (the model's dtype), f8e4m3, nvfp4 (CUDA and Vulkan; the format Qwen4 is trained for, a q4 cache's size), q2..q8 (K and V at those bits), or qK/qV such as q8/q4 |
 | `--pa-cache-layers <CACHE_LAYERS>` |  | Per-layer KV cache storage on top of --pa-cache-type: layers=type items such as 0=q8,20-27=q6, or uniform (the type everywhere, without the model's profile or the general rule) |
-| `--pa-kv-on-host` | `false` | Keep the attention K/V in pinned host memory the GPU reads over the bus (CUDA): the context grows to the host's memory and the model's window, at the cost of bus reads each step; QSA's indexer keys stay in VRAM |
+| `--pa-kv-on-host` | `false` | Keep the attention K/V in host memory the GPU reads over the bus (CUDA, discrete Vulkan GPUs): the context grows to the host's memory and the model's window, at the cost of bus reads each step; QSA's indexer keys stay in VRAM |
 | `--encoder-cache-memory-mb <ENCODER_CACHE_MEMORY_MB>` |  | Maximum logical tensor memory retained by the multimodal encoder cache, in MiB |
 | `--max-edge <MAX_EDGE>` |  | Maximum edge length for image resizing (aspect ratio preserved) |
 | `--max-num-images <MAX_NUM_IMAGES>` |  | Maximum number of images per request |
@@ -209,7 +209,7 @@ inference agent text [OPTIONS] --model-id <MODEL_ID>
 | `--pa-block-size <BLOCK_SIZE>` |  | Tokens per block (default: 32 on CUDA) |
 | `--pa-cache-type <CACHE_TYPE>` | `auto` | KV cache storage: auto (the model's dtype, or q3 when that buys GPU room for offloaded MoE experts), none (the model's dtype), f8e4m3, nvfp4 (CUDA and Vulkan; the format Qwen4 is trained for, a q4 cache's size), q2..q8 (K and V at those bits), or qK/qV such as q8/q4 |
 | `--pa-cache-layers <CACHE_LAYERS>` |  | Per-layer KV cache storage on top of --pa-cache-type: layers=type items such as 0=q8,20-27=q6, or uniform (the type everywhere, without the model's profile or the general rule) |
-| `--pa-kv-on-host` | `false` | Keep the attention K/V in pinned host memory the GPU reads over the bus (CUDA): the context grows to the host's memory and the model's window, at the cost of bus reads each step; QSA's indexer keys stay in VRAM |
+| `--pa-kv-on-host` | `false` | Keep the attention K/V in host memory the GPU reads over the bus (CUDA, discrete Vulkan GPUs): the context grows to the host's memory and the model's window, at the cost of bus reads each step; QSA's indexer keys stay in VRAM |
 
 ## inference agent multimodal
 
@@ -257,7 +257,7 @@ inference agent multimodal [OPTIONS] --model-id <MODEL_ID>
 | `--pa-block-size <BLOCK_SIZE>` |  | Tokens per block (default: 32 on CUDA) |
 | `--pa-cache-type <CACHE_TYPE>` | `auto` | KV cache storage: auto (the model's dtype, or q3 when that buys GPU room for offloaded MoE experts), none (the model's dtype), f8e4m3, nvfp4 (CUDA and Vulkan; the format Qwen4 is trained for, a q4 cache's size), q2..q8 (K and V at those bits), or qK/qV such as q8/q4 |
 | `--pa-cache-layers <CACHE_LAYERS>` |  | Per-layer KV cache storage on top of --pa-cache-type: layers=type items such as 0=q8,20-27=q6, or uniform (the type everywhere, without the model's profile or the general rule) |
-| `--pa-kv-on-host` | `false` | Keep the attention K/V in pinned host memory the GPU reads over the bus (CUDA): the context grows to the host's memory and the model's window, at the cost of bus reads each step; QSA's indexer keys stay in VRAM |
+| `--pa-kv-on-host` | `false` | Keep the attention K/V in host memory the GPU reads over the bus (CUDA, discrete Vulkan GPUs): the context grows to the host's memory and the model's window, at the cost of bus reads each step; QSA's indexer keys stay in VRAM |
 | `--encoder-cache-memory-mb <ENCODER_CACHE_MEMORY_MB>` |  | Maximum logical tensor memory retained by the multimodal encoder cache, in MiB |
 | `--max-edge <MAX_EDGE>` |  | Maximum edge length for image resizing (aspect ratio preserved) |
 | `--max-num-images <MAX_NUM_IMAGES>` |  | Maximum number of images per request |
@@ -353,5 +353,5 @@ inference agent embedding [OPTIONS] --model-id <MODEL_ID>
 | `--pa-block-size <BLOCK_SIZE>` |  | Tokens per block (default: 32 on CUDA) |
 | `--pa-cache-type <CACHE_TYPE>` | `auto` | KV cache storage: auto (the model's dtype, or q3 when that buys GPU room for offloaded MoE experts), none (the model's dtype), f8e4m3, nvfp4 (CUDA and Vulkan; the format Qwen4 is trained for, a q4 cache's size), q2..q8 (K and V at those bits), or qK/qV such as q8/q4 |
 | `--pa-cache-layers <CACHE_LAYERS>` |  | Per-layer KV cache storage on top of --pa-cache-type: layers=type items such as 0=q8,20-27=q6, or uniform (the type everywhere, without the model's profile or the general rule) |
-| `--pa-kv-on-host` | `false` | Keep the attention K/V in pinned host memory the GPU reads over the bus (CUDA): the context grows to the host's memory and the model's window, at the cost of bus reads each step; QSA's indexer keys stay in VRAM |
+| `--pa-kv-on-host` | `false` | Keep the attention K/V in host memory the GPU reads over the bus (CUDA, discrete Vulkan GPUs): the context grows to the host's memory and the model's window, at the cost of bus reads each step; QSA's indexer keys stay in VRAM |
 

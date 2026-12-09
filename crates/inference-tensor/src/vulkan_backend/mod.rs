@@ -1962,6 +1962,76 @@ pub(crate) fn scalar_bound(t: &Tensor, bound: f64, max: bool) -> Result<Option<T
     )))
 }
 
+/// An unset `count`-element storage in host RAM the device reads and writes over the bus (a host K/V).
+pub(crate) fn empty_host(
+    device: &VulkanDevice,
+    count: usize,
+    dtype: DType,
+) -> Result<VulkanStorage> {
+    let buffer =
+        Buffer::exact_host(&device.context, count * dtype.size_in_bytes()).map_err(vk_err)?;
+    Ok(VulkanStorage {
+        buffer: Arc::new(buffer),
+        device: device.clone(),
+        count,
+        dtype,
+    })
+}
+
+/// Whether `t` lives in host RAM a discrete device reads over the bus.
+pub(crate) fn in_host_memory(t: &Tensor) -> bool {
+    match &*t.storage_and_layout().0 {
+        crate::Storage::Vulkan(storage) => storage.buffer.in_host_memory(),
+        _ => false,
+    }
+}
+
+/// The dim-0 `pages` (u32) of contiguous `cache`, any dtype, copied whole into a fresh device storage in their order.
+pub(crate) fn gather_pages(cache: &Tensor, pages: &Tensor) -> Result<Tensor> {
+    let n = pages.elem_count();
+    let dims = cache.dims();
+    let page_bytes = dims[1..].iter().product::<usize>() * cache.dtype().size_in_bytes();
+    let offset_bytes = cache.layout().start_offset() * cache.dtype().size_in_bytes();
+    if !cache.is_contiguous() || !page_bytes.is_multiple_of(4) || !offset_bytes.is_multiple_of(4) {
+        crate::bail!(
+            "gather_pages takes a contiguous cache of whole-word pages, not {:?} {:?}",
+            cache.dtype(),
+            cache.shape()
+        );
+    }
+    let (cb, _) = bound(cache, cache.dtype())?;
+    let ids = pages.flatten_all()?.contiguous()?;
+    let (ib, ioff) = bound(&ids, DType::U32)?;
+    let device = cache.device().as_vulkan_device()?.clone();
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(n * page_bytes)?),
+        device: device.clone(),
+        count: n * page_bytes / cache.dtype().size_in_bytes(),
+        dtype: cache.dtype(),
+    };
+    device
+        .context
+        .record(|r| {
+            r.select_b32(&Select {
+                left: 1,
+                src_dim: dims[0],
+                right: page_bytes / 4,
+                n,
+                gather: false,
+                src: (&cb, offset_bytes / 4),
+                ids: (&ib, ioff),
+                out: &out.buffer,
+            })
+        })
+        .map_err(vk_err)?;
+    let mut shape = dims.to_vec();
+    shape[0] = n;
+    Ok(Tensor::from((
+        crate::Storage::Vulkan(out),
+        crate::Shape::from(shape),
+    )))
+}
+
 pub(crate) fn copy_rows(src: &Tensor, dst: &Tensor, indices: &Tensor) -> Result<()> {
     let rows = indices.dims1()?;
     let row_elems = dst.dims()[1..].iter().product::<usize>();

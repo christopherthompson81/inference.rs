@@ -85,7 +85,7 @@ impl PagedAttentionMetaBuilder {
         self
     }
 
-    /// The attention K/V in pinned host memory the GPU reads over the bus (CUDA), sizing the context to the host.
+    /// The attention K/V in host memory the GPU reads over the bus (CUDA, discrete Vulkan), the context sized to it.
     pub fn with_kv_on_host(mut self, on: bool) -> Self {
         self.kv_on_host = on;
         self

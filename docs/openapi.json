@@ -9124,7 +9124,7 @@
               "boolean",
               "null"
             ],
-            "description": "The model's attention K/V in pinned host memory the GPU reads over the bus, sizing the context to the host's\nmemory; unset uses the server's `--pa-kv-on-host`."
+            "description": "The model's attention K/V in host memory the GPU reads over the bus, sizing the context to the host's\nmemory; unset uses the server's `--pa-kv-on-host`."
           },
           "source": {
             "type": "string",
@@ -11288,7 +11288,7 @@
               "boolean",
               "null"
             ],
-            "description": "This model's attention K/V in pinned host memory (or not), in place of `runtime.paged_cache`'s."
+            "description": "This model's attention K/V in host memory (or not), in place of `runtime.paged_cache`'s."
           },
           "pinned": {
             "type": "boolean",
@@ -13679,7 +13679,7 @@
           },
           "kv_on_host": {
             "type": "boolean",
-            "description": "The model's attention K/V in pinned host memory the GPU reads over the bus (CUDA): the context is sized to the\nhost's memory and the model's window, and layers a component keeps beside them (QSA's indexer keys) stay in\nVRAM. Attention reads cost bus bandwidth: QSA models gather their selected cells each step."
+            "description": "The model's attention K/V in host memory the GPU reads over the bus (CUDA, discrete Vulkan): the context is sized\nto the host's memory and the model's window, and layers a component keeps beside them (QSA's indexer keys) stay\nin VRAM. Attention reads cost bus bandwidth: QSA models gather their selected cells each step."
           },
           "memory_fraction": {
             "type": [

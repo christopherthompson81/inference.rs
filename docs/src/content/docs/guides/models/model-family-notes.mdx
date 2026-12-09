@@ -150,7 +150,9 @@ With `--pa-kv-on-host` the attention K/V lives in host memory, so the context re
 Other llama.cpp GGUFs of it load as they are, a split one by naming its parts: `-f
 "Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf;Qwen4-35B-A3B-UD-Q5_K_S-00002-of-00002.gguf"`. A file larger than the GPU
 keeps its experts in host memory ([MoE expert offload](/guides/perf/moe-expert-offload/)). On Vulkan, QSA's sparse
-attention runs as on CUDA, the K/V on the device; give `--pa-context-len` for more than the planned 32K.
+attention runs as on CUDA; give `--pa-context-len` for more than the planned 32K. On a discrete Vulkan GPU
+`--pa-kv-on-host` keeps the K/V in host memory too: on an RTX 3090 with UD-IQ4_XS and a q8 cache, 262K tokens take 160
+MB of VRAM, and a 130K-token prompt prefills at about 930 tok/s and decodes at about 61 tok/s.
 
 ## Granite
 

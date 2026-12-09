@@ -645,12 +645,18 @@ fn vulkan_paged_prefill(call: VulkanPrefill<'_>) -> Result<Option<Tensor>> {
     for (seq, (&q_len, &kv_len)) in call.query_lens.iter().zip(call.kv_lens).enumerate() {
         // (heads, seq, head) -> (seq, heads, head)
         let q = query.get(seq)?.narrow(1, 0, q_len)?.transpose(0, 1)?;
+        let table = call.block_tables.get(seq)?;
+        let staged = stage_vulkan_host_pages(call.key_cache, call.value_cache, &table, kv_len)?;
+        let (key_cache, value_cache, block_table) = match &staged {
+            Some((k, v, t)) => (k, v, t),
+            None => (call.key_cache, call.value_cache, &table),
+        };
         let out =
             inference_tensor::vulkan::paged_prefill(&inference_tensor::vulkan::PagedPrefill {
                 q: &q,
-                key_cache: call.key_cache,
-                value_cache: call.value_cache,
-                block_table: &call.block_tables.get(seq)?,
+                key_cache,
+                value_cache,
+                block_table,
                 context: kv_len,
                 scale: call.scale,
                 window: call.window,
@@ -659,6 +665,32 @@ fn vulkan_paged_prefill(call: VulkanPrefill<'_>) -> Result<Option<Tensor>> {
         rows.push(out.transpose(0, 1)?);
     }
     Ok(Some(Tensor::stack(&rows, 0)?.to_dtype(call.query.dtype())?))
+}
+
+/// A Vulkan host K/V's pages holding a sequence's first `context` tokens through its `table` row, staged in device
+/// memory for an attention that re-reads them tile by tile, with the table that reads the copy; `None` for a cache in
+/// device memory.
+pub fn stage_vulkan_host_pages(
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    table: &Tensor,
+    context: usize,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    if context == 0 || !inference_tensor::vulkan::in_host_memory(key_cache) {
+        return Ok(None);
+    }
+    let pages = context
+        .div_ceil(cache_block_size(key_cache, value_cache)?)
+        .min(table.elem_count());
+    let ids = table
+        .flatten_all()?
+        .narrow(0, 0, pages)?
+        .to_dtype(DType::U32)?;
+    let k = inference_tensor::vulkan::gather_pages(key_cache, &ids)?;
+    let v = inference_tensor::vulkan::gather_pages(value_cache, &ids)?;
+    let order =
+        inference_tensor::vulkan::identity_u32(table.device(), pages)?.to_dtype(table.dtype())?;
+    Ok(Some((k, v, order)))
 }
 
 fn prefix_attention_output_layout(

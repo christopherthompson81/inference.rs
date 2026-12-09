@@ -116,7 +116,7 @@ pub struct ManagedLoadRequest {
     /// (no profile or general rule); unset uses the server's `--pa-cache-layers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paged_cache_layers: Option<PagedCacheLayers>,
-    /// The model's attention K/V in pinned host memory the GPU reads over the bus, sizing the context to the host's
+    /// The model's attention K/V in host memory the GPU reads over the bus, sizing the context to the host's
     /// memory; unset uses the server's `--pa-kv-on-host`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paged_kv_on_host: Option<bool>,

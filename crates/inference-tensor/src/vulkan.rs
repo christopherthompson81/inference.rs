@@ -1218,6 +1218,29 @@ pub fn qsa_decode_plan(
     }
 }
 
+/// Whether `t` lives in host RAM a discrete Vulkan device reads over the bus (a host K/V); false off Vulkan.
+pub fn in_host_memory(t: &Tensor) -> bool {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::in_host_memory(t);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = t;
+        false
+    }
+}
+
+/// The dim-0 `pages` (u32) of a contiguous Vulkan `cache`, any dtype, copied whole into device memory in their order:
+/// a host K/V's pages staged for an attention that reads them many times.
+pub fn gather_pages(cache: &Tensor, pages: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::gather_pages(cache, pages);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (cache, pages);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 /// Each row's `cells` (u32 `(rows, width)`) copied out of a paged Vulkan cache, any of its layouts, through the row's
 /// u32 `table` row, into `blocks_per_row` pages a row of a compact cache of the same layout: row `r`'s cells fill pages
 /// `r * blocks_per_row..`, and the slots past its cells repeat its first one.

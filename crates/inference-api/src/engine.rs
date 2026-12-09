@@ -194,7 +194,7 @@ pub struct ModelSpec {
     /// This model's per-layer cache storage (`0=q8,20-27=q6` or `uniform`), in place of `runtime.paged_cache`'s.
     #[serde(default)]
     pub paged_cache_layers: Option<PagedCacheLayers>,
-    /// This model's attention K/V in pinned host memory (or not), in place of `runtime.paged_cache`'s.
+    /// This model's attention K/V in host memory (or not), in place of `runtime.paged_cache`'s.
     #[serde(default)]
     pub paged_kv_on_host: Option<bool>,
     /// Speculative decoding for this model; `runtime.mtp` applies to the first model only.
@@ -523,9 +523,9 @@ pub struct PagedCacheSpec {
     /// first cached layer) names as sensitive at higher widths.
     #[serde(default)]
     pub cache_layers: PagedCacheLayers,
-    /// The model's attention K/V in pinned host memory the GPU reads over the bus (CUDA): the context is sized to the
-    /// host's memory and the model's window, and layers a component keeps beside them (QSA's indexer keys) stay in
-    /// VRAM. Attention reads cost bus bandwidth: QSA models gather their selected cells each step.
+    /// The model's attention K/V in host memory the GPU reads over the bus (CUDA, discrete Vulkan): the context is sized
+    /// to the host's memory and the model's window, and layers a component keeps beside them (QSA's indexer keys) stay
+    /// in VRAM. Attention reads cost bus bandwidth: QSA models gather their selected cells each step.
     #[serde(default)]
     pub kv_on_host: bool,
 }

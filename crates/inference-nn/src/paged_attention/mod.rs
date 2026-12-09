@@ -39,6 +39,7 @@ pub use config::{
 use inference_tensor::{DType, Device};
 pub use input_metadata::{PagedAttentionInputMetadata, PagedAttentionMeta};
 pub use kv_cache_manager::KVCacheManager;
+pub use layers::paged_attention::stage_vulkan_host_pages;
 pub use layers::{GatheredAttention, PagedAttention, SelectedAttention, TreeAttention};
 pub use scales::{Fp8AttentionScales, load_fp8_attention_scales};
 
@@ -283,8 +284,8 @@ pub struct PagedAttentionConfig {
     pub speculative_auto_depth: bool,
     /// A drafter's KV windows, reserved for the sequences the recurrent pool fits rather than the requested ones.
     pub drafter_windows: Option<DrafterWindows>,
-    /// The model's own attention K/V in pinned host memory the GPU reads over the bus (CUDA), sized to the host's
-    /// memory and the model's context; only layers a component keeps beside them (QSA's indexer keys) stay in VRAM.
+    /// The model's own attention K/V in host memory the GPU reads over the bus (CUDA, discrete Vulkan), sized to the
+    /// host's memory and the model's context; only a component's layers beside them (QSA's indexer keys) stay in VRAM.
     pub kv_on_host: bool,
 }
 
@@ -540,7 +541,7 @@ pub enum MemoryGpuConfig {
 
 // Metal's paged kernel instantiates these; fattn's paged path needs a power of two
 const SUPPORTED_BLOCK_SIZE: &[usize] = &[8, 16, 32];
-/// Tokens of K/V a host K/V layer keeps in VRAM for its sparse attention's lately kept blocks (`cuda::qsa_cache`).
+/// Tokens of K/V a host K/V layer keeps in VRAM for its sparse attention's lately kept blocks.
 pub const QSA_BLOCK_CACHE_TOKENS: usize = 4096 * 4;
 // pinned host K/V takes at most this fraction (1 / n) of the host's free memory: pinned pages leave the page cache, which
 // holds a GGUF's host-side tensors (an n-gram table) the CPU reads every step
@@ -572,8 +573,13 @@ macro_rules! ctxt_to_blocks {
 // A value's bytes all share this denominator: 32 covers a quantized layer's K-and-V average, (2k + 1 + 2v + 1) / 32.
 const VALUE_BYTES_DENOMINATOR: usize = 32;
 
+/// Whether `device` reads a K/V kept in host memory over the bus (`--pa-kv-on-host`): CUDA, or a discrete Vulkan GPU.
+pub fn maps_host_kv(device: &Device) -> bool {
+    device.is_cuda() || inference_tensor::vulkan::is_discrete(device)
+}
+
 /// A token's paged cache bytes in `device`'s memory over every layer, each at its own type, as (numerator,
-/// denominator), for a cache under activations of `dtype`; layers a CUDA device maps from host memory are left out.
+/// denominator), for a cache under activations of `dtype`; layers the device maps from host memory are left out.
 pub fn kv_bytes_per_token(
     plan: &CachePlan,
     dtype: DType,
@@ -581,7 +587,7 @@ pub fn kv_bytes_per_token(
     config: &dyn ModelConfigLike,
 ) -> (usize, usize) {
     kv_bytes_per_token_in(plan, dtype, device, config, |idx| {
-        !(device.is_cuda() && config.layer_kv_on_host(idx))
+        !(maps_host_kv(device) && config.layer_kv_on_host(idx))
     })
 }
 
@@ -700,16 +706,17 @@ pub fn calculate_cache_config(
     }
     let model_dtype = dtype;
     let mem_gpu_requested = mem_gpu;
-    if kv_on_host && !device.is_cuda() && !silent {
+    if kv_on_host && !maps_host_kv(device) && !silent {
         tracing::warn!(
-            "--pa-kv-on-host keeps the attention K/V in host memory on CUDA only; on {:?} it stays on the device",
+            "--pa-kv-on-host keeps the attention K/V in host memory on CUDA and discrete Vulkan GPUs only; on {:?} it \
+             stays on the device",
             device.location()
         );
     }
-    let kv_on_host = kv_on_host && device.is_cuda();
+    let kv_on_host = kv_on_host && maps_host_kv(device);
     // layers in host memory: the model's own with its K/V there, and any its config keeps there
     let on_host = |idx: usize| {
-        device.is_cuda() && ((kv_on_host && idx < own_layers) || config.layer_kv_on_host(idx))
+        maps_host_kv(device) && ((kv_on_host && idx < own_layers) || config.layer_kv_on_host(idx))
     };
     // a sliding group's layers keep their windows in a pool of their own, sized apart (one device, K/V on it)
     let one_device = layer_devices
@@ -785,7 +792,7 @@ pub fn calculate_cache_config(
             && !silent
         {
             info!(
-                "Paged K/V in pinned host memory: {} MB for {} tokens",
+                "Paged K/V in host memory: {} MB for {} tokens",
                 ctxt_to_blocks!(blocks * block_size, host_token_bytes) / SIZE_IN_MB,
                 blocks.saturating_sub(1) * block_size
             );
@@ -979,6 +986,8 @@ pub fn calculate_cache_config(
     if num_gpu_blocks == 0 {
         let offload = if device.is_cuda() {
             "let MoE experts or the attention K/V live in host memory (`--moe-expert-cache`, `--pa-kv-on-host`)"
+        } else if inference_tensor::vulkan::is_discrete(device) {
+            "let a GGUF's MoE experts or the attention K/V live in host memory (`--moe-expert-cache`, `--pa-kv-on-host`)"
         } else if device.is_vulkan() {
             "let a GGUF's MoE experts live in host memory (`--moe-expert-cache`; the attention K/V stays on this device)"
         } else {
