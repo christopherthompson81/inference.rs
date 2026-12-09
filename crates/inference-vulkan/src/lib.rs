@@ -27,8 +27,8 @@ pub use ops::{
     HyperOp, MOE_SKIP_ROUTE, MatMul, MatOperand, MatVecExact, MoeMatVec, NVFP4_BITS, PagedDecode,
     PagedPrefill, PagedRowsWrite, PagedWrite, Penalize, QsaCacheInvalidate, QsaCachePhase,
     QsaCachePlan, QsaDecodePlan, QsaGather, QsaGatherCached, QsaKeepBits, QsaScores,
-    QsaSelectCells, RankedDraw, RankedTopK, RelPosAttn, Rope, RopeRows, Router, RouterFn, RowNorm,
-    RowNormMode, RowOp, Rows, ScanStep, Select, ShortConvStep,
+    QsaSelectCells, QsaSelectSegments, RankedDraw, RankedTopK, RelPosAttn, Rope, RopeRows, Router,
+    RouterFn, RowNorm, RowNormMode, RowOp, Rows, ScanStep, Select, ShortConvStep,
 };
 pub use stream::Retained;
 

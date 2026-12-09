@@ -3,12 +3,17 @@
 // among the blocks visible at its position (NaN lowest, ties to the earlier block), radix-selected, then their cells in
 // block order and the incomplete tail, into `width` slots, the slots past the last kept cell repeating the first. A
 // padding row (position QSA_PADDED_ROW) keeps cell 0; a row whose blocks all fit the budget keeps every cell up to it.
+// Long rows go in two passes: SEGMENTS, a workgroup a (segment, row), keeps each segment's top `k` scores in block
+// order with their blocks as candidates (-inf past the visible ones); CANDIDATES selects the row's over those, the same
+// blocks since every block of the row's top k is in its segment's.
 
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer S { float scores[]; };
 layout(std430, binding = 1) readonly buffer P { uint positions[]; };
 layout(std430, binding = 2) buffer C { uint cells[]; };
+layout(std430, binding = 3) buffer V { float candidates[]; };
+layout(std430, binding = 4) buffer B { uint candidate_blocks[]; };
 
 layout(push_constant) uniform PushConstants {
     uint n_pool;
@@ -18,16 +23,25 @@ layout(push_constant) uniform PushConstants {
     uint scores_off;
     uint positions_off;
     uint cells_off;
+    uint mode;
+    uint segment;
+    uint n_candidates;
 } pc;
+
+const uint DIRECT = 0u;
+const uint SEGMENTS = 1u;
+const uint CANDIDATES = 2u;
 
 const uint THREADS = 256;
 const uint RADIX = 256;
 const uint DIGIT_BITS = 8;
+// histogram copies, a thread's by its index: scores share their top bits, so one copy serializes the atomics
+const uint COPIES = 8;
 // consecutive blocks a thread takes a round of the in-order walk
 const uint ITEMS = 8;
 const uint PADDED_ROW = 0xffffffffu;
 
-shared uint histogram[RADIX];
+shared uint histogram[COPIES * RADIX];
 shared uint digit;
 shared uint remaining;
 shared uint scan_buf[THREADS];
@@ -58,42 +72,37 @@ uint exclusive_scan(uint v, out uint total) {
     return inclusive - v;
 }
 
-void main() {
-    uint row = gl_WorkGroupID.x;
-    uint tid = gl_LocalInvocationID.x;
-    uint base = pc.scores_off + row * pc.n_pool;
-    uint out_base = pc.cells_off + row * pc.width;
-    uint position = positions[pc.positions_off + row];
-    if (position == PADDED_ROW) {
-        for (uint t = tid; t < pc.width; t += THREADS) {
-            cells[out_base + t] = 0u;
-        }
-        return;
-    }
-    uint seen = position + 1;
-    uint complete = seen / pc.ratio;
-    uint visible = min(complete, pc.n_pool);
-    if (visible <= pc.k) {
-        for (uint t = tid; t < pc.width; t += THREADS) {
-            cells[out_base + t] = t < seen ? t : 0u;
-        }
-        return;
-    }
+// the scanned list's i-th score: the row's, a segment's (from `base`) or the row's candidates
+float score_at(uint base, uint i) {
+    return pc.mode == CANDIDATES ? candidates[base + i] : scores[base + i];
+}
 
-    // the radix threshold: blocks keyed above `prefix` are chosen, and of those keyed equal the first `remaining`
+// the radix threshold of the top `k` of `len` scores: those keyed above the result are chosen, and of those keyed
+// equal the first `remaining` (shared) in order; every thread calls it
+uint threshold(uint base, uint len) {
+    uint tid = gl_LocalInvocationID.x;
+    uint copy = (tid / 32u) % COPIES;
     uint prefix = 0u, prefix_mask = 0u;
     if (tid == 0) {
         remaining = pc.k;
     }
     for (int shift = 32 - int(DIGIT_BITS); shift >= 0; shift -= int(DIGIT_BITS)) {
-        histogram[tid] = 0u;
+        for (uint i = tid; i < COPIES * RADIX; i += THREADS) {
+            histogram[i] = 0u;
+        }
         barrier();
-        for (uint i = tid; i < visible; i += THREADS) {
-            uint key = ordered(scores[base + i]);
+        for (uint i = tid; i < len; i += THREADS) {
+            uint key = ordered(score_at(base, i));
             if ((key & prefix_mask) == prefix) {
-                atomicAdd(histogram[(key >> shift) & (RADIX - 1)], 1u);
+                atomicAdd(histogram[copy * RADIX + ((key >> shift) & (RADIX - 1))], 1u);
             }
         }
+        barrier();
+        uint sum = 0u;
+        for (uint c = 0; c < COPIES; c++) {
+            sum += histogram[c * RADIX + tid];
+        }
+        histogram[tid] = sum;
         barrier();
         if (tid == 0) {
             uint above = 0u;
@@ -110,18 +119,63 @@ void main() {
         prefix |= digit << shift;
         prefix_mask |= (RADIX - 1) << shift;
     }
+    return prefix;
+}
+
+void main() {
+    uint g = pc.mode == SEGMENTS ? gl_WorkGroupID.x : 0u;
+    uint row = pc.mode == SEGMENTS ? gl_WorkGroupID.y : gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint out_base = pc.cells_off + row * pc.width;
+    uint position = positions[pc.positions_off + row];
+    uint seen = position == PADDED_ROW ? 0u : position + 1;
+    uint complete = seen / pc.ratio;
+    uint visible = min(complete, pc.n_pool);
+
+    uint base;
+    uint len;
+    uint cand_base = row * pc.n_candidates + g * pc.k;
+    if (pc.mode == SEGMENTS) {
+        uint start = g * pc.segment;
+        len = visible > start ? min(visible - start, pc.segment) : 0u;
+        base = pc.scores_off + row * pc.n_pool + start;
+        if (len <= pc.k) {
+            for (uint t = tid; t < pc.k; t += THREADS) {
+                candidates[cand_base + t] = t < len ? scores[base + t] : uintBitsToFloat(0xff800000u);
+                candidate_blocks[cand_base + t] = start + t;
+            }
+            return;
+        }
+    } else {
+        if (position == PADDED_ROW) {
+            for (uint t = tid; t < pc.width; t += THREADS) {
+                cells[out_base + t] = 0u;
+            }
+            return;
+        }
+        if (visible <= pc.k) {
+            for (uint t = tid; t < pc.width; t += THREADS) {
+                cells[out_base + t] = t < seen ? t : 0u;
+            }
+            return;
+        }
+        base = pc.mode == CANDIDATES ? row * pc.n_candidates : pc.scores_off + row * pc.n_pool;
+        len = pc.mode == CANDIDATES ? pc.n_candidates : visible;
+    }
+
+    uint prefix = threshold(base, len);
     uint want = remaining;
 
-    // the chosen blocks in order: each one's rank among them is its slot
+    // the chosen in order: each one's rank among them is its slot
     uint equal_before = 0u, picked_before = 0u;
-    for (uint start = 0; start < visible; start += THREADS * ITEMS) {
+    for (uint start = 0; start < len; start += THREADS * ITEMS) {
         uint first = start + tid * ITEMS;
         uint keys[ITEMS];
         uint equal = 0u;
         for (uint j = 0; j < ITEMS; j++) {
             uint i = first + j;
-            keys[j] = i < visible ? ordered(scores[base + i]) : 0u;
-            equal += uint(i < visible && keys[j] == prefix);
+            keys[j] = i < len ? ordered(score_at(base, i)) : 0u;
+            equal += uint(i < len && keys[j] == prefix);
         }
         uint equal_total;
         uint before = equal_before + exclusive_scan(equal, equal_total);
@@ -129,8 +183,8 @@ void main() {
         uint count = 0u;
         for (uint j = 0; j < ITEMS; j++) {
             uint i = first + j;
-            bool eq = i < visible && keys[j] == prefix;
-            picked[j] = i < visible && (keys[j] > prefix || (eq && before < want));
+            bool eq = i < len && keys[j] == prefix;
+            picked[j] = i < len && (keys[j] > prefix || (eq && before < want));
             before += uint(eq);
             count += uint(picked[j]);
         }
@@ -138,14 +192,24 @@ void main() {
         uint slot = picked_before + exclusive_scan(count, picked_total);
         for (uint j = 0; j < ITEMS; j++) {
             if (picked[j]) {
-                for (uint m = 0; m < pc.ratio; m++) {
-                    cells[out_base + slot * pc.ratio + m] = (first + j) * pc.ratio + m;
+                uint i = first + j;
+                if (pc.mode == SEGMENTS) {
+                    candidates[cand_base + slot] = scores[base + i];
+                    candidate_blocks[cand_base + slot] = g * pc.segment + i;
+                } else {
+                    uint block = pc.mode == CANDIDATES ? candidate_blocks[base + i] : i;
+                    for (uint m = 0; m < pc.ratio; m++) {
+                        cells[out_base + slot * pc.ratio + m] = block * pc.ratio + m;
+                    }
                 }
                 slot++;
             }
         }
         equal_before += equal_total;
         picked_before += picked_total;
+    }
+    if (pc.mode == SEGMENTS) {
+        return;
     }
 
     // the incomplete tail after the k chosen blocks, then the first kept cell repeated

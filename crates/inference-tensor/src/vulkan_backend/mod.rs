@@ -24,6 +24,10 @@ const UNIFIED_CHUNKED_SCAN_MIN_SEQ: usize = 3584;
 const PAGED_PREFILL_WORK_PER_SUBMIT: usize = 16_000_000_000;
 // rows a piece keeps at least, the scalar kernel's workgroup
 const PAGED_PREFILL_MIN_PIECE_ROWS: usize = 8;
+// pools a segment of a QSA selection's first pass (as CUDA's)
+const QSA_SELECT_SEGMENT: usize = 8192;
+// a selection of this many rows fills the GPU a workgroup a row, so a segment pass only adds work (a prompt chunk)
+const QSA_SELECT_SPLIT_ROWS: usize = 64;
 
 static CONTEXT: OnceLock<std::result::Result<Arc<Context>, String>> = OnceLock::new();
 // the `vulkan:N` the process opened: the backend drives one device a process
@@ -1988,10 +1992,29 @@ pub(crate) fn qsa_select_cells(
         count: rows * width,
         dtype: DType::U32,
     };
+    // past one segment, each segment's top k first, so a few rows' selection is not a few workgroups' walk
+    let segments = if rows < QSA_SELECT_SPLIT_ROWS {
+        n_pool.div_ceil(QSA_SELECT_SEGMENT)
+    } else {
+        1
+    };
+    let scratch = if segments > 1 {
+        let n = rows * segments * k * 4;
+        Some((Arc::new(device.buffer(n)?), Arc::new(device.buffer(n)?)))
+    } else {
+        None
+    };
     device
         .context
         .record(|r| {
             r.qsa_select_cells(&inference_vulkan::QsaSelectCells {
+                segments: scratch.as_ref().map(|(candidates, blocks)| {
+                    inference_vulkan::QsaSelectSegments {
+                        count: segments,
+                        candidates,
+                        blocks,
+                    }
+                }),
                 rows,
                 n_pool,
                 width,

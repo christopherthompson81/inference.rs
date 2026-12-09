@@ -258,7 +258,8 @@ pub(crate) const ROWS_WRITE_PUSH_BYTES: u32 = 6 * 4;
 
 /// QSA's kept cells for each of `rows` query rows (`qsa_select_cells.comp`): the `k` complete blocks of `ratio` cells
 /// with the highest f32 `scores` `(rows, n_pool)` visible at the row's u32 position, then the tail, as u32 positions in
-/// `width` slots a row.
+/// `width` slots a row. With `segments` (above 1, its two `rows * segments * k` scratch buffers), a first pass keeps
+/// each segment's top `k` as the row's candidates, so a long row's selection is not one workgroup's work.
 pub struct QsaSelectCells<'a> {
     pub rows: usize,
     pub n_pool: usize,
@@ -268,6 +269,14 @@ pub struct QsaSelectCells<'a> {
     pub scores: At<'a>,
     pub positions: At<'a>,
     pub cells: &'a Arc<Buffer>,
+    pub segments: Option<QsaSelectSegments<'a>>,
+}
+
+/// [`QsaSelectCells`]'s first pass: `count` segments a row, each one's top `k` scores and blocks.
+pub struct QsaSelectSegments<'a> {
+    pub count: usize,
+    pub candidates: &'a Arc<Buffer>,
+    pub blocks: &'a Arc<Buffer>,
 }
 
 /// QSA's indexer scores (`qsa_scores.comp`): for each of `rows` f32 query rows `(heads, d)` and each of its sequence's
@@ -337,8 +346,12 @@ pub(crate) const QSA_PLAN_BINDINGS: usize = 3;
 pub(crate) const QSA_PLAN_PUSH_BYTES: u32 = 8 * 4;
 const QSA_PLAN_THREADS: usize = 256;
 
-pub(crate) const QSA_SELECT_BINDINGS: usize = 3;
-pub(crate) const QSA_SELECT_PUSH_BYTES: u32 = 7 * 4;
+pub(crate) const QSA_SELECT_BINDINGS: usize = 5;
+pub(crate) const QSA_SELECT_PUSH_BYTES: u32 = 10 * 4;
+// qsa_select_cells.comp's passes
+const QSA_SELECT_DIRECT: usize = 0;
+const QSA_SELECT_SEGMENTS: usize = 1;
+const QSA_SELECT_CANDIDATES: usize = 2;
 pub(crate) const QSA_SCORES_BINDINGS: usize = 5;
 pub(crate) const QSA_SCORES_PUSH_BYTES: u32 = 11 * 4;
 
@@ -814,21 +827,62 @@ impl Recorder<'_> {
                 op.k, op.ratio, op.width
             )));
         }
-        let bytes = words(&[
-            op.n_pool,
-            op.width,
-            op.k,
-            op.ratio,
-            op.scores.1,
-            op.positions.1,
-            0,
-        ])?;
-        self.context.kernels.qsa_select_cells.dispatch(
-            self,
-            &[op.scores.0.buffer, op.positions.0.buffer, op.cells.buffer],
-            &bytes,
-            [op.rows as u32, 1, 1],
-        );
+        let push = |mode: usize, segment: usize, n_candidates: usize| {
+            words(&[
+                op.n_pool,
+                op.width,
+                op.k,
+                op.ratio,
+                op.scores.1,
+                op.positions.1,
+                0,
+                mode,
+                segment,
+                n_candidates,
+            ])
+        };
+        let kernel = &self.context.kernels.qsa_select_cells;
+        match &op.segments {
+            Some(seg) if seg.count > 1 => {
+                let buffers = [
+                    op.scores.0.buffer,
+                    op.positions.0.buffer,
+                    op.cells.buffer,
+                    seg.candidates.buffer,
+                    seg.blocks.buffer,
+                ];
+                let n_candidates = seg.count * op.k;
+                let segment = op.n_pool.div_ceil(seg.count);
+                let bytes = push(QSA_SELECT_SEGMENTS, segment, n_candidates)?;
+                kernel.dispatch(
+                    self,
+                    &buffers,
+                    &bytes,
+                    [seg.count as u32, op.rows as u32, 1],
+                );
+                let bytes = push(QSA_SELECT_CANDIDATES, segment, n_candidates)?;
+                kernel.dispatch(self, &buffers, &bytes, [op.rows as u32, 1, 1]);
+                for buffer in [seg.candidates, seg.blocks] {
+                    self.retain(buffer.clone());
+                }
+            }
+            _ => {
+                let bytes = push(QSA_SELECT_DIRECT, 0, 0)?;
+                let cells = op.cells.buffer;
+                kernel.dispatch(
+                    self,
+                    &[
+                        op.scores.0.buffer,
+                        op.positions.0.buffer,
+                        cells,
+                        cells,
+                        cells,
+                    ],
+                    &bytes,
+                    [op.rows as u32, 1, 1],
+                );
+            }
+        }
         for buffer in [op.scores.0, op.positions.0, op.cells] {
             self.retain(buffer.clone());
         }
