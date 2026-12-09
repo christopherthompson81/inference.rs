@@ -68,3 +68,29 @@ decode, 200 tokens       VRAM K/V      host K/V      host K/V + block cache
 ```
 Prefill unchanged (2,741 / 1,976 / 1,656 tok/s at 30K / 64K / 130K). Both gathered paths now sit within a few percent
 of VRAM, as CUDA's do (Run 99: +4%).
+
+## Run 4 - 2026-12-09 17:15
+
+Question: how does Vulkan's host K/V compare with CUDA's on the same model and prompts?
+
+Command: `hkv_cuda.sh` (scratch), the Run 1-3 build (`inference_hkv3`) without `--vulkan`, the same Qwen4-35B-A3B
+UD-IQ4_XS, q8 K/V, wikitext-2 train prompts from the same offsets, 200 tokens greedy. Vulkan columns from Runs 1-3.
+```
+prefill / decode tok/s     CUDA VRAM      CUDA host      Vulkan VRAM    Vulkan host
+70K load, 30K prompt       3,451 / 119.8  3,314 / 118.9  2,811 / 100.3  2,741 / 98.7
+70K load, 64K prompt       3,072 / 119.5  2,307 / 113.6  2,019 / 87.0   1,976 / 84.0
+262K load, 30K prompt      -              3,307 / 115.7  -              -
+262K load, 64K prompt      -              2,307 / 111.5  -              1,976 / -
+262K load, 130K prompt     -              1,870 / 111.7  -              1,656 / 68.0
+```
+Findings:
+- Against its own VRAM cache, Vulkan's host K/V costs less than CUDA's: prefill -2% at 64K (pages staged once a
+  chunk) where CUDA's loses 25% (its gathered prefill reads kept blocks over the bus through the shared gather);
+  decode -3% on both.
+- The gap to CUDA is not the offload: Vulkan with its cache in VRAM is already 35% behind on the 64K prefill and 27%
+  on decode. CUDA's decode stays flat with context (119.8 at 30K, 111.7 at 130K on the host), Vulkan's falls with it
+  (100.3, 87.0, 68.0): a per-step cost linear in context, which QSA's fixed kept-cell budget leaves only in the
+  indexer's scoring of every key (CUDA's #1117 indexer kernels) and the decode's top-k over its scores.
+- CUDA's long prefill could take Vulkan's staging: a 64K prompt's host prefill at 2,307 against 3,072 in VRAM.
+
+Next: profile Vulkan decode at 30K vs 130K to confirm where the context-linear time goes (indexer score, top-k).
