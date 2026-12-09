@@ -528,6 +528,59 @@ pub fn write_from_host(writes: &[(&Tensor, &Tensor)]) -> Result<()> {
     }
 }
 
+/// Tensors' copies to the host, started together by [`read_to_host_later`].
+pub struct HostReads(Vec<HostRead>);
+
+enum HostRead {
+    Ready(Tensor),
+    #[cfg(feature = "vulkan")]
+    Pending(inference_vulkan::PendingRead, crate::Shape, crate::DType),
+}
+
+impl HostReads {
+    /// Waits for the copies (not for later work) and returns the tensors on the CPU, in the order given.
+    pub fn finish(self) -> Result<Vec<Tensor>> {
+        self.0
+            .into_iter()
+            .map(|read| match read {
+                HostRead::Ready(t) => Ok(t),
+                #[cfg(feature = "vulkan")]
+                HostRead::Pending(read, shape, dtype) => {
+                    let bytes = read.finish().map_err(crate::Error::wrap)?;
+                    Tensor::from_raw_buffer(&bytes, dtype, shape.dims(), &crate::Device::Cpu)
+                }
+            })
+            .collect()
+    }
+}
+
+/// Starts copying `tensors` to the host as of what this thread recorded so far. On Vulkan the copies go out in one
+/// submit and [`HostReads::finish`] (any thread) waits for them alone, so the device keeps running what is recorded
+/// after; on other devices they are read now.
+pub fn read_to_host_later(tensors: &[Tensor]) -> Result<HostReads> {
+    #[cfg(feature = "vulkan")]
+    let mut flush: Vec<std::sync::Arc<inference_vulkan::Context>> = Vec::new();
+    let reads = tensors
+        .iter()
+        .map(|t| {
+            #[cfg(feature = "vulkan")]
+            if t.device().is_vulkan() {
+                let (read, context) = crate::vulkan_backend::copy_later(t)?;
+                if !flush.iter().any(|c| std::sync::Arc::ptr_eq(c, &context)) {
+                    flush.push(context);
+                }
+                return Ok(HostRead::Pending(read, t.shape().clone(), t.dtype()));
+            }
+            t.to_device(&crate::Device::Cpu).map(HostRead::Ready)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    #[cfg(feature = "vulkan")]
+    for context in flush {
+        context.flush().map_err(crate::Error::wrap)?;
+    }
+    Ok(HostReads(reads))
+}
+
 /// A read of a u32 tensor's values started without waiting, see [`read_u32_later`].
 #[cfg(feature = "vulkan")]
 pub struct PendingU32s(inference_vulkan::PendingRead);

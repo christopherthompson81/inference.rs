@@ -492,7 +492,8 @@ pub struct RecurrentStatePool {
     deferred_state: Option<GdnDeferredStatePool>,
 }
 
-/// One recurrent layer's share of a prefix snapshot on the host: its conv and recurrent state rows.
+/// One recurrent layer's share of a prefix snapshot: its conv and recurrent state rows (on the host in a store; as
+/// [`HybridCache::export_recurrent_snapshot`] gathers them, on the cache's device).
 #[derive(Clone, Debug)]
 pub struct RecurrentSnapshotState {
     pub conv: Tensor,
@@ -2384,7 +2385,8 @@ impl HybridCache {
             .collect())
     }
 
-    /// A held snapshot's state copied to the host, one entry per recurrent layer; `None` once the pool reclaimed it.
+    /// A held snapshot's state gathered on the cache's device, one entry per recurrent layer; `None` once the pool
+    /// reclaimed it.
     pub fn export_recurrent_snapshot(
         &self,
         snapshot: RecurrentSnapshotSlot,
@@ -2399,8 +2401,8 @@ impl HybridCache {
             if let HybridLayerCache::Recurrent(pool) = cache {
                 let idx = Tensor::new(&[row], pool.device())?;
                 states.push(RecurrentSnapshotState {
-                    conv: pool.gather_conv_state(&idx)?.to_device(&Device::Cpu)?,
-                    recurrent: pool.gather_recurrent_state(&idx)?.to_device(&Device::Cpu)?,
+                    conv: pool.gather_conv_state(&idx)?,
+                    recurrent: pool.gather_recurrent_state(&idx)?,
                 });
             }
         }
