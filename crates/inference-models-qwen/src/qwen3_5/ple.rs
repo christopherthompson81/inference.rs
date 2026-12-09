@@ -162,6 +162,16 @@ fn ngram_rows(
     Ok((ids, real_lens))
 }
 
+// a chunk's tokens past which its gather starts ahead on a thread (a short step's gather is quick inline)
+const PLE_PROMPT_AHEAD_TOKENS: usize = 64;
+
+/// A prompt chunk's table rows gathered on a thread of their own: the window and chunk length they are for.
+struct PromptGather {
+    window: TokenWindow,
+    len: usize,
+    rows: std::thread::JoinHandle<Result<(Tensor, Vec<usize>)>>,
+}
+
 /// What hashing a window into table rows and gathering them needs, shared with the host gather.
 struct NgramLookup {
     cfg: PleConfig,
@@ -355,6 +365,8 @@ pub(super) struct PleLayer {
     lookup: Arc<NgramLookup>,
     #[cfg(feature = "cuda")]
     host_gather: std::sync::OnceLock<host_gather::HostGather>,
+    // a prompt chunk's gather started on a thread when its forward began, for this layer's forward to join
+    prompt_ahead: std::sync::Mutex<Option<PromptGather>>,
     key_proj: Arc<dyn QuantMethod>,
     value_proj: Arc<dyn QuantMethod>,
     norm_key: GroupedRmsNorm,
@@ -418,6 +430,7 @@ impl PleLayer {
             }),
             #[cfg(feature = "cuda")]
             host_gather: std::sync::OnceLock::new(),
+            prompt_ahead: std::sync::Mutex::new(None),
             key_proj: linear(vb_quant.pp("key_proj"), ple.embed_dim, width)?,
             value_proj: linear(vb_quant.pp("value_proj"), ple.embed_dim, cfg.hidden_size)?,
             norm_key: GroupedRmsNorm::new(
@@ -626,8 +639,42 @@ impl PleLayer {
                 window.rows.len()
             );
         }
-        let (rows, real_lens) = self.lookup.rows(window, len)?;
+        let ahead = self
+            .prompt_ahead
+            .lock()
+            .expect("PLE prompt gather poisoned")
+            .take()
+            .filter(|ahead| ahead.len == len && ahead.window == *window);
+        let (rows, real_lens) = match ahead {
+            Some(ahead) => ahead
+                .rows
+                .join()
+                .map_err(|_| inference_tensor::Error::msg("the PLE prompt gather panicked"))??,
+            None => self.lookup.rows(window, len)?,
+        };
         Ok((rows.to_device(device)?, real_lens))
+    }
+
+    /// Starts a prompt chunk's table gather on a thread when the forward begins: the reads (page faults into a
+    /// mapped table of tens of GB, ~20 ms for 4,096 tokens) then overlap the layers before this one on the device.
+    pub(super) fn gather_prompt_ahead(&self, tokens: PleTokens<'_>, len: usize) {
+        let PleTokens::Host(window) = tokens else {
+            return;
+        };
+        if len <= PLE_PROMPT_AHEAD_TOKENS {
+            return;
+        }
+        let lookup = self.lookup.clone();
+        let for_thread = window.clone();
+        let rows = std::thread::spawn(move || lookup.rows(&for_thread, len));
+        *self
+            .prompt_ahead
+            .lock()
+            .expect("PLE prompt gather poisoned") = Some(PromptGather {
+            window: window.clone(),
+            len,
+            rows,
+        });
     }
 
     // A CUDA decode step's token window in `TokenWindow::decode_rows`' layout on `device`, when the host gather serves it

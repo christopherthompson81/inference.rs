@@ -178,12 +178,12 @@ impl PastKvLenCache for ForwardMaskCache<'_> {
 
 /// Each batch row's tokens, led by up to `preceding` tokens from before the chunk, for a model that hashes recent
 /// token history (Qwen3.8-Flash-Next's n-gram embedding).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TokenWindow {
     pub rows: Vec<TokenWindowRow>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenWindowRow {
     pub tokens: Vec<u32>,
     // how many of `tokens` precede the chunk; fewer than requested at the sequence's start

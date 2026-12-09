@@ -3710,10 +3710,13 @@ impl Qwen3_5TextModel {
                 (None, None, Some(window)) => Ok(PleTokens::Host(window)),
                 (None, None, None) => inference_tensor::bail!("PLE needs the batch's token window"),
             };
-        #[cfg(feature = "cuda")]
         if let Some(ple) = self.layers.iter().find_map(|layer| layer.ple.as_ref()) {
             let (batch, len, _) = xs.dims3()?;
+            ple.gather_prompt_ahead(ple_tokens(0)?, len);
+            #[cfg(feature = "cuda")]
             ple.gather_ahead(ple_tokens(0)?, batch, len)?;
+            #[cfg(not(feature = "cuda"))]
+            let _ = batch;
         }
 
         (|| -> Result<Tensor> {
