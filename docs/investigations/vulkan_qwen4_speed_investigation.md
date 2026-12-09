@@ -1274,3 +1274,41 @@ Fix: the import holds the prefix's still-cached blocks (`touch`) before taking f
 tail first. Unit test `an_import_keeps_the_prefix_blocks_still_cached` (8 blocks, tail 2 evicted) matches 4 of 8
 without the hold, 8 with it. Same run on the fix: no "reused less" line, A again 0.81 s (2.52 s before), same
 continuation.
+
+## Run 52 - 2026-12-09 08:30
+
+Question: what is left between Vulkan and CUDA prefill after #1184-#1186. Master 07c45b7a8, three ~12K prompts
+(35,779 tokens), plain rounds alternated: Vulkan 3,347 / 3,301 tok/s, CUDA 3,727 / 3,743 (89%). GPU time per 1K
+tokens (Vulkan profiler, CUDA nsys):
+```
+                          Vulkan   CUDA
+quant matmuls (dense+MoE)  127.1   ~115   (Vulkan incl. convert_f16 6.7, moe_gather 5.8; CUDA mul_mat_q 102)
+attention                   37.0    29.5   (paged_prefill_cm2 33.9 vs flash_attn_ext 25.8)
+f32 matmuls                 38.6    28.6
+hyper-connections           19.7    16.7
+GDN                         24.4    28.0
+other                       11.2    34.9   (CUDA bf16 casts 23.5)
+total                      261.3   253.5
+wall (1e6 / tok/s)          ~301    ~268
+```
+The kernels are within ~8 ms of each other; ~26 of the 33 ms gap is the GPU idle (Vulkan ~13% of wall, CUDA ~5%).
+
+Where the idle is (scratch instrumentation, not kept): full synchronizes 13-38 per 5 s window, 3-8 ms; no allocator
+waits for room; raising the in-flight bounds (1-2 GB, 6 batches) or halving the submit size was slower (2,708-3,139
+against 3,058-3,289). The batches after the gaps start with an f32 matmul over the hyper-connection streams (k 8,192):
+starved (nothing in flight at submit), their recording 1.4-3.9 ms for 3-13 dispatches. The host's own CPU time (blocked
+time taken out) before `matmul_f32_cm64 m=4096 n=256 k=8192` and its kin: 1.6-3.3 ms each, ~2 a layer.
+
+Cause: the hyper-connection reads keep their activations f32 (#620, #1133), so a prompt multiplies a dequantized f32
+copy of the Q8_0 weight, and `QTensor::dequantize` for a Vulkan weight decoded the blocks on the host and uploaded the
+floats (8 MB for the 8,192 x 256 mix-down) every call. CUDA dequantizes on the device (`dequantize_block_q8_0_f32`,
+0.7 ms per 1K tokens). Fix: a Vulkan weight of a type the kernels take dequantizes on the device, every row gathered
+by the embedding kernel from its device copy (the one decode's matvec reads), the row ids made once a weight.
+
+A/B, three alternated passes: master 3,014 / 3,045 / 3,012 tok/s (93-94% busy), device dequantize 3,651 / 3,581 /
+3,618 (97-98% busy), +20%; greedy continuations identical (2K and 12K prompts). Vulkan prefill ~3,620 tok/s, ~97% of
+CUDA's ~3,735.
+
+Next: the hyper-connection reads could skip the f32 copy altogether through `mul_mm_cm2_q8_0`, which decodes Q8_0
+tiles on the fly but takes f16 activations; f16 sits well above #620's q8_1 read, but it needs a KLD check against its
+f32 read (0.0329) before it replaces it.
