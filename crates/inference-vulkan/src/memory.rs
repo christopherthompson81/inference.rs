@@ -689,6 +689,43 @@ impl Buffer {
         Ok(())
     }
 
+    /// Writes host `bytes` into several buffers at once, as [`Self::write_ordered`] orders a write: one staging buffer
+    /// holds them, and each region (destination, its byte offset, the range's offset in `bytes`, its length) lands by a
+    /// copy, all recorded together.
+    pub fn write_many(
+        context: &Arc<Context>,
+        bytes: &[u8],
+        regions: &[(&Buffer, u64, u64, u64)],
+    ) -> Result<()> {
+        if regions.is_empty() {
+            return Ok(());
+        }
+        for &(dst, at, from, len) in regions {
+            if at + len > dst.len as u64 || from + len > bytes.len() as u64 {
+                return Err(Error::Invalid(format!(
+                    "{len} bytes from {from} of {} to {at} of {}",
+                    bytes.len(),
+                    dst.len
+                )));
+            }
+        }
+        let mut staging = Self::host(context, bytes.len())?;
+        staging.write(0, bytes)?;
+        let staging = Arc::new(staging);
+        let copies: Vec<_> = regions
+            .iter()
+            .map(|&(dst, at, from, len)| (dst.buffer, at, from, len))
+            .collect();
+        context.record(|recorder| {
+            recorder.copies(staging.buffer, &copies);
+            recorder.retain(staging.clone());
+            for &(dst, ..) in regions {
+                dst.retain_in(recorder);
+            }
+            Ok(())
+        })
+    }
+
     /// Copies `len` bytes of `src` from `src_at` to `at` here, on the stream and ordered as [`Self::write_ordered`]; the
     /// batch the copy runs in, which [`Context::finished_batch`] reports on.
     pub fn copy_from(&self, at: usize, src: &Buffer, src_at: usize, len: usize) -> Result<Batch> {

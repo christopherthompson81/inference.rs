@@ -868,7 +868,11 @@ async fn sample_and_add_toks_inner(
     let max_model_len = metadata.max_seq_len;
     let eos_toks = metadata.eos_tok.clone();
 
-    let sampled_vec = match try_sample_batch_cuda(&logits, seqs, &rng)? {
+    let device_sampled = match try_sample_batch_vulkan(&logits, seqs)? {
+        Some(sampled) => Some(sampled),
+        None => try_sample_batch_cuda(&logits, seqs, &rng)?,
+    };
+    let sampled_vec = match device_sampled {
         Some(sampled) => sampled,
         None => {
             let logits_seq = logits.into_cpu_rows()?;
@@ -919,6 +923,40 @@ async fn sample_and_add_toks_inner(
     }
 
     Ok(())
+}
+
+// a batch whose rows are all greedy, sampled on Vulkan: the argmax on the device, so only the tokens come back (their
+// logprobs unset, as the device samplers commit them)
+fn try_sample_batch_vulkan(
+    logits: &CausalLogitsBatch,
+    seqs: &[&mut Sequence],
+) -> Result<Option<Vec<Result<Logprobs>>>> {
+    let CausalLogitsBatch::Batched(logits) = logits else {
+        return Ok(None);
+    };
+    if !logits.device().is_vulkan()
+        || logits.dim(0)? != seqs.len()
+        || !can_submit_token_batch_seqs(seqs, logits.device())
+    {
+        return Ok(None);
+    }
+    let tokens = final_batched_logits(logits)?
+        .argmax_keepdim(inference_tensor::D::Minus1)?
+        .flatten_all()?
+        .to_vec1::<u32>()?;
+    Ok(Some(
+        tokens
+            .into_iter()
+            .map(|token| {
+                Ok(Logprobs {
+                    token,
+                    logprob: 0.0,
+                    top_logprobs: None,
+                    bytes: None,
+                })
+            })
+            .collect(),
+    ))
 }
 
 pub(crate) fn can_sample_batch_cuda(seqs: &[&mut Sequence]) -> bool {
@@ -1399,7 +1437,6 @@ fn stack_final_logits(logits: &[Tensor]) -> Result<Tensor> {
         .to_dtype(DType::F32)
 }
 
-#[cfg(any(device_decode, test))]
 fn final_batched_logits(logits: &Tensor) -> Result<Tensor> {
     let dims = logits.dims();
     if dims.len() < 2 || dims[1..dims.len() - 1].iter().any(|&dim| dim != 1) {

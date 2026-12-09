@@ -966,6 +966,24 @@ impl Recorder<'_> {
         });
     }
 
+    /// Copies ranges of `src` into several buffers (each region: destination, its byte offset, the offset in `src`, the
+    /// length) between one pair of barriers, ordered as [`Self::copy`].
+    pub(crate) fn copies(&self, src: vk::Buffer, regions: &[(vk::Buffer, u64, u64, u64)]) {
+        for &(dst, ..) in regions {
+            self.context.forget_quantized(dst);
+        }
+        self.transfer(|device, buffer| {
+            for &(dst, at, from, size) in regions {
+                let region = vk::BufferCopy::default()
+                    .src_offset(from)
+                    .dst_offset(at)
+                    .size(size);
+                // SAFETY: the command buffer is recording, and the caller retains both buffers
+                unsafe { device.cmd_copy_buffer(buffer, src, dst, &[region]) }
+            }
+        });
+    }
+
     /// Fills a buffer's first `size` bytes (a multiple of 4) with `word`, ordered as [`Self::copy`].
     pub(crate) fn fill(&self, dst: vk::Buffer, size: u64, word: u32) {
         self.fill_range(dst, 0, size, word);

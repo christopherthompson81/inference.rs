@@ -979,8 +979,11 @@ impl DecodePagedRows {
     }
 
     pub fn build(self: &Arc<Self>) -> Result<PagedAttentionInputMetadata> {
-        let stage_on_host =
-            crate::perf_flags::cuda_graphs_enabled() && self.devices.iter().all(Device::is_cuda);
+        // a replayed step writes its inputs from the host rows, so the device tensors are made only if it runs eagerly
+        let stage_on_host = (crate::perf_flags::cuda_graphs_enabled()
+            && self.devices.iter().all(Device::is_cuda))
+            || (crate::perf_flags::vulkan_replay_enabled()
+                && self.devices.iter().all(Device::is_vulkan));
         if stage_on_host {
             self.build_graph_staged()
         } else {
