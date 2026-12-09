@@ -227,102 +227,19 @@ impl CudaGraphDecodeStep {
         let Some(rows) = self.metadata.decode_rows.as_ref() else {
             return Ok(None);
         };
-        // a sliding group's next block comes from its manager, which this host-side advance doesn't see
         if q_len != 1
-            || rows.sliding.is_some()
-            || rows.query_len != 1
-            || rows.decode_window != 1
             || batch != self.batch()
             || rows.batch_size() != batch
-            || self.real_batch == 0
-            || self.real_batch > batch
             || self.seqlen_offsets.len() != batch
             || self.context_lens.len() != batch
             || self.position_ids.len() != batch
         {
             return Ok(None);
         }
-
-        let mut slot_mappings = Vec::with_capacity(self.real_batch);
-        let mut block_tables = Vec::with_capacity(self.real_batch);
-        let mut context_lens = Vec::with_capacity(self.real_batch);
-        let mut full_context_lens = Vec::with_capacity(self.real_batch);
-        for row in 0..self.real_batch {
-            let Some(&current_slot) = rows.slot_mappings[row].first() else {
-                return Ok(None);
-            };
-            let Ok(current_slot) = usize::try_from(current_slot) else {
-                return Ok(None);
-            };
-            let full_table = rows.full_block_table(row);
-            let current_block = current_slot / rows.block_size;
-            let Some(current_block_idx) =
-                full_table.iter().position(|&block| block == current_block)
-            else {
-                return Ok(None);
-            };
-            let current_block_offset = current_slot % rows.block_size;
-            let next_slot = if current_block_offset + 1 < rows.block_size {
-                current_slot + 1
-            } else {
-                let next_block_idx = current_block_idx + 1;
-                let Some(&next_block) = full_table.get(next_block_idx) else {
-                    return Ok(None);
-                };
-                let Some(next_slot) = next_block.checked_mul(rows.block_size) else {
-                    return Ok(None);
-                };
-                next_slot
-            };
-            let Ok(next_slot) = i64::try_from(next_slot) else {
-                return Ok(None);
-            };
-            let Some(next_full_context_len) = rows.full_context_lens[row].checked_add(1) else {
-                return Ok(None);
-            };
-
-            let paged_context_len = match rows.sliding_window {
-                Some(window) => {
-                    let window_start = next_full_context_len.saturating_sub(window);
-                    let block_aligned_start = window_start / rows.block_size * rows.block_size;
-                    next_full_context_len - block_aligned_start
-                }
-                None => next_full_context_len,
-            };
-            slot_mappings.push(vec![next_slot]);
-            block_tables.push(
-                rows.block_tables
-                    .table_arc(rows.block_tables.row_table_index(row)),
-            );
-            context_lens.push(paged_context_len);
-            full_context_lens.push(next_full_context_len);
-        }
-
-        let rows = Arc::new(
-            DecodePagedRows {
-                slot_mappings,
-                block_tables: BlockTableSnapshot::from_sequence_tables(block_tables, 1),
-                context_lens,
-                full_context_lens,
-                query_len: 1,
-                block_size: rows.block_size,
-                use_standard_metadata: rows.use_standard_metadata,
-                max_paged_context_len: rows.max_paged_context_len,
-                sliding_window: rows.sliding_window,
-                decode_window: rows.decode_window,
-                devices: rows.devices.clone(),
-                num_kv_heads: rows.num_kv_heads,
-                // a row's prompt does not move as it decodes
-                keep_lens: rows
-                    .keep_lens
-                    .iter()
-                    .take(self.real_batch)
-                    .copied()
-                    .collect(),
-                sliding: None,
-            }
-            .padded(batch),
-        );
+        let Some(rows) = rows.advance_one_token(self.real_batch) else {
+            return Ok(None);
+        };
+        let rows = Arc::new(rows.padded(batch));
         let metadata = rows
             .build_graph_staged()
             .map_err(inference_tensor::Error::msg)?;

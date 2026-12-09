@@ -635,6 +635,13 @@ fn bound(t: &Tensor, dtype: DType) -> Result<(Arc<Buffer>, usize)> {
     }
 }
 
+pub(crate) fn read_u32_later(t: &Tensor) -> Result<inference_vulkan::PendingRead> {
+    let (buffer, at) = bound(&t.contiguous()?, DType::U32)?;
+    buffer
+        .read_later((at * 4) as u64, t.elem_count() * 4)
+        .map_err(vk_err)
+}
+
 fn tensor_of(storage: VulkanStorage, shape: impl Into<Shape>) -> Tensor {
     crate::tensor::from_storage(
         crate::Storage::Vulkan(storage),
@@ -3948,6 +3955,20 @@ mod tests {
             x.min_keepdim(1)?.to_vec2::<f32>()?
         );
         assert_close(&on.sum_keepdim(1)?, &x.sum_keepdim(1)?, 1e-3)
+    }
+
+    // a read started before more work returns the values as recorded, from a view's offset too
+    #[test]
+    fn vulkan_read_u32_later_returns_the_values_as_recorded() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        let t = Tensor::new(&[3u32, 1, 4, 1, 5, 9], &vk)?;
+        let whole = crate::vulkan::read_u32_later(&t)?;
+        let view = crate::vulkan::read_u32_later(&t.narrow(0, 2, 3)?)?;
+        let a = Tensor::randn(0f32, 1., (512, 512), &vk)?;
+        a.matmul(&a)?;
+        assert_eq!(view.finish()?, [4, 1, 5]);
+        assert_eq!(whole.finish()?, [3, 1, 4, 1, 5, 9]);
+        Ok(())
     }
 
     // the exact Q8_0 matvec against the dequantized weight in f32: a few rows and many, one activation row and eight

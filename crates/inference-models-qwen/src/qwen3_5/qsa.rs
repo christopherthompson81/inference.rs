@@ -868,7 +868,6 @@ impl QsaStep {
                 .contiguous()?
                 .reshape((batch, query_len))?;
             let pages = qsa_cells_width(k, ratio).div_ceil(block_size);
-            let compact = (0..(rows * pages) as u32).collect::<Vec<_>>();
             // a sequence's pooled keys and length are its last query token's
             let last = |t: &Tensor, cols: usize| -> Result<Tensor> {
                 t.reshape((batch, query_len, cols))?
@@ -887,7 +886,7 @@ impl QsaStep {
                 gather: Some(Gather {
                     table: table.clone(),
                     kept: plan.narrow(1, ratio + 1, 1)?.flatten_all()?,
-                    compact_table: Tensor::from_vec(compact, (rows, pages), table.device())?,
+                    compact_table: compact_table(rows, pages, table.device())?,
                 }),
                 positions,
             })
@@ -900,6 +899,17 @@ impl QsaStep {
             rotation: std::sync::OnceLock::new(),
         })
     }
+}
+
+// A decode gather's compact table, in order and the same every step: Vulkan's a cached identity, so a captured step
+// takes it without a host upload
+fn compact_table(rows: usize, pages: usize, device: &Device) -> Result<Tensor> {
+    if device.is_vulkan() {
+        return inference_tensor::vulkan::identity_u32(device, rows * pages)?
+            .reshape((rows, pages));
+    }
+    let compact = (0..(rows * pages) as u32).collect::<Vec<_>>();
+    Tensor::from_vec(compact, (rows, pages), device)
 }
 
 // The cells a row at each position keeps: past the budget exactly k blocks and its tail, before it everything up to it

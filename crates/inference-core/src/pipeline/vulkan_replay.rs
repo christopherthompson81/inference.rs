@@ -1,6 +1,7 @@
 //! Vulkan decode steps captured once per input shape and replayed after their inputs are copied into the captured ones.
 
 use crate::paged_attention::PagedAttentionInputMetadata;
+use crate::paged_attention::input_metadata::DecodePagedRows;
 use inference_nn::model::DeviceTensorMap;
 use inference_tensor::vulkan::Capture;
 use inference_tensor::{DType, Result, Tensor};
@@ -16,6 +17,25 @@ pub(crate) fn vulkan_replay_enabled() -> bool {
 }
 
 type Key = Vec<(&'static str, Vec<usize>, DType)>;
+
+/// A replayed decode step, for the step one token on: the capture's token input (where a device sampler writes the
+/// next tokens), the step's rows and positions, and its inputs from outside the metadata.
+pub struct VulkanDecodeLaunch {
+    pub(crate) resident_input: Tensor,
+    pub(crate) rows: std::sync::Arc<DecodePagedRows>,
+    pub(crate) position_ids: Vec<usize>,
+    pub(crate) extra: Vec<(&'static str, Tensor)>,
+}
+
+impl VulkanDecodeLaunch {
+    pub(crate) fn real_batch(&self) -> usize {
+        self.position_ids.len()
+    }
+
+    pub(crate) fn resident_input(&self) -> &Tensor {
+        &self.resident_input
+    }
+}
 
 struct Entry {
     key: Key,
@@ -132,21 +152,28 @@ impl VulkanDecodeReplay {
         self.entries.clear();
     }
 
-    /// Replays the capture of `step`'s shapes with its inputs copied in, returning a copy of the logits; `None`
-    /// when nothing captured these shapes.
-    pub(crate) fn replay(&mut self, step: &StepTensors) -> Result<Option<Tensor>> {
+    /// Replays the capture of `step`'s shapes with its inputs copied in, returning a copy of the logits and the
+    /// capture's token input; `None` when nothing captured these shapes. With `resident`, the token ids are left to
+    /// what a device sampler already wrote into the token input.
+    pub(crate) fn replay(
+        &mut self,
+        step: &StepTensors,
+        resident: bool,
+    ) -> Result<Option<(Tensor, Tensor)>> {
         let Some(at) = self.entries.iter().position(|e| e.key == step.key) else {
             return Ok(None);
         };
         // most recent last, so the eviction below drops the least recently replayed
         let entry = self.entries.remove(at);
-        for (dst, src) in entry.inputs.iter().zip(&step.tensors) {
+        let skip = usize::from(resident);
+        for (dst, src) in entry.inputs.iter().zip(&step.tensors).skip(skip) {
             dst.slice_set(&src.contiguous()?, 0, 0)?;
         }
         inference_tensor::vulkan::replay(&entry.capture)?;
         let logits = entry.logits.copy()?;
+        let resident_input = entry.inputs[0].clone();
         self.entries.push(entry);
-        Ok(Some(logits))
+        Ok(Some((logits, resident_input)))
     }
 
     /// Runs `forward` on copies of `step`'s inputs (the token ids and `meta`, which `step` was taken from) under a
@@ -160,7 +187,7 @@ impl VulkanDecodeReplay {
         meta: &PagedAttentionInputMetadata,
         install: impl FnOnce(&[Tensor]) -> Result<()>,
         forward: impl FnOnce(&Tensor, &PagedAttentionInputMetadata) -> Result<Tensor>,
-    ) -> Result<Tensor> {
+    ) -> Result<(Tensor, Tensor)> {
         let input_ids = step.tensors[0].contiguous()?.copy()?;
         let mut meta = meta.clone();
         let mut inputs = vec![input_ids.clone()];
@@ -199,12 +226,13 @@ impl VulkanDecodeReplay {
         }
         inference_tensor::vulkan::replay(&capture)?;
         let out = logits.copy()?;
+        let resident_input = inputs[0].clone();
         self.entries.push(Entry {
             key: step.key,
             inputs,
             logits,
             capture,
         });
-        Ok(out)
+        Ok((out, resident_input))
     }
 }

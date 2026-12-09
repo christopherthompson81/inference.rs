@@ -620,7 +620,7 @@ impl CudaDraftSampler {
                     top_k: plan.top_k,
                     top_p: plan.top_p,
                     min_p: plan.min_p,
-                    uniform: Sampler::draw_cuda_resident_uniform(&mut sequence_rng),
+                    uniform: Sampler::draw_resident_uniform(&mut sequence_rng),
                 });
             }
         }

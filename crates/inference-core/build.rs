@@ -1,5 +1,16 @@
 fn main() {
     set_git_revision();
+    set_device_decode();
+}
+
+// `device_decode`: a backend that samples on the device and runs one-token decode lookahead (CUDA or Vulkan)
+fn set_device_decode() {
+    println!("cargo::rustc-check-cfg=cfg(device_decode)");
+    if std::env::var_os("CARGO_FEATURE_CUDA").is_some()
+        || std::env::var_os("CARGO_FEATURE_VULKAN").is_some()
+    {
+        println!("cargo:rustc-cfg=device_decode");
+    }
 }
 
 fn git(args: &[&str]) -> Option<String> {

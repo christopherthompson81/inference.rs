@@ -1,16 +1,17 @@
 use futures::future::BoxFuture;
 use std::sync::Arc;
 
-use inference_tensor::{DType, IndexOp, Result, Tensor};
+use inference_tensor::{DType, Device, IndexOp, Result, Tensor};
 #[cfg(feature = "cuda")]
 use rand::distr::{Distribution, Uniform};
 use rand_isaac::Isaac64Rng;
 
+#[cfg(device_decode)]
+use super::execution::DeviceSync;
 #[cfg(feature = "cuda")]
-use crate::sampler::{
-    CudaBatchSamplingKind, CudaBatchSamplingPlan, CudaTop1BatchSubmission, CudaTopKBatchSubmission,
-    Sampler,
-};
+use crate::sampler::{CudaTop1BatchSubmission, CudaTopKBatchSubmission, Sampler};
+#[cfg(device_decode)]
+use crate::sampler::{DeviceSamplingKind, DeviceSamplingPlan};
 use crate::{
     prefix_cacher::PrefixCacheManagerV2,
     sampler::Logprobs,
@@ -930,12 +931,12 @@ pub(crate) fn can_sample_batch_cuda(seqs: &[&mut Sequence]) -> bool {
             }
             let Some(plan) = seq
                 .sampler()
-                .cuda_batch_sampling_plan(seq.return_logprobs())
-                .filter(|plan| !matches!(plan.kind, CudaBatchSamplingKind::Nucleus))
+                .device_sampling_plan(seq.return_logprobs())
+                .filter(|plan| !matches!(plan.kind, DeviceSamplingKind::Nucleus))
             else {
                 return false;
             };
-            let plan_is_categorical = matches!(plan.kind, CudaBatchSamplingKind::Categorical);
+            let plan_is_categorical = matches!(plan.kind, DeviceSamplingKind::Categorical);
             if categorical.is_some_and(|expected| expected != plan_is_categorical) {
                 return false;
             }
@@ -1004,8 +1005,8 @@ struct CudaTokenBatchPlan {
     topk_params: Option<Vec<inference_nn::ops::CudaTopKSamplingParams>>,
 }
 
-#[cfg(feature = "cuda")]
-fn cuda_token_sampling_plan(seq: &Sequence) -> Option<CudaBatchSamplingPlan> {
+#[cfg(device_decode)]
+fn token_sampling_plan(seq: &Sequence) -> Option<DeviceSamplingPlan> {
     if !matches!(&seq.recognizer, SequenceRecognizer::None)
         || seq.tool_call_constrains_sampling()
         || seq.sampling_logprob_required()
@@ -1013,8 +1014,7 @@ fn cuda_token_sampling_plan(seq: &Sequence) -> Option<CudaBatchSamplingPlan> {
     {
         return None;
     }
-    seq.sampler()
-        .cuda_resident_sampling_plan(seq.return_logprobs())
+    seq.sampler().resident_sampling_plan(seq.return_logprobs())
 }
 
 #[cfg(feature = "cuda")]
@@ -1028,7 +1028,7 @@ fn prepare_cuda_token_batch(
         if seq.is_finished_paged_attn() {
             continue;
         }
-        let plan = cuda_token_sampling_plan(seq)?;
+        let plan = token_sampling_plan(seq)?;
         needs_topk |= !plan.kind.is_argmax();
         sampler.get_or_insert_with(|| seq.sampler());
     }
@@ -1054,12 +1054,12 @@ fn prepare_cuda_token_batch(
             continue;
         }
         let plan =
-            cuda_token_sampling_plan(seq).expect("live resident sampling plan was validated above");
+            token_sampling_plan(seq).expect("live resident sampling plan was validated above");
         let top_k = match plan.kind {
-            CudaBatchSamplingKind::Greedy => 1,
-            CudaBatchSamplingKind::TopK { k } => k,
-            CudaBatchSamplingKind::Nucleus => 0,
-            CudaBatchSamplingKind::Categorical => {
+            DeviceSamplingKind::Greedy => 1,
+            DeviceSamplingKind::TopK { k } => k,
+            DeviceSamplingKind::Nucleus => 0,
+            DeviceSamplingKind::Categorical => {
                 unreachable!("resident sampling excludes categorical plans")
             }
         };
@@ -1070,10 +1070,10 @@ fn prepare_cuda_token_batch(
             if Arc::ptr_eq(&sequence_rng, rng) {
                 let rng = fallback_rng
                     .get_or_insert_with(|| rng.lock().expect("could not lock rng mutex"));
-                Sampler::draw_cuda_resident_uniform(rng)
+                Sampler::draw_resident_uniform(rng)
             } else {
                 let mut rng = sequence_rng.lock().expect("could not lock rng mutex");
-                Sampler::draw_cuda_resident_uniform(&mut rng)
+                Sampler::draw_resident_uniform(&mut rng)
             }
         };
         topk_params.push(inference_nn::ops::CudaTopKSamplingParams {
@@ -1097,7 +1097,7 @@ fn try_submit_cuda_token_batch_inner(
     resident_input: Option<&Tensor>,
     rng: &Arc<std::sync::Mutex<Isaac64Rng>>,
 ) -> Result<Option<CudaTokenBatchSubmission>> {
-    if !can_submit_cuda_token_batch_seqs(seqs) || !logits.device().is_cuda() {
+    if !can_submit_token_batch_seqs(seqs, logits.device()) || !logits.device().is_cuda() {
         return Ok(None);
     }
 
@@ -1128,45 +1128,151 @@ fn try_submit_cuda_token_batch_inner(
     Ok(Some(CudaTokenBatchSubmission { inner }))
 }
 
-#[cfg(feature = "cuda")]
-pub(crate) fn try_submit_cuda_token_batch(
-    logits: &Tensor,
-    seqs: &[&mut Sequence],
-    resident_input: &Tensor,
-    rng: &Arc<std::sync::Mutex<Isaac64Rng>>,
-) -> Result<Option<CudaTokenBatchSubmission>> {
-    try_submit_cuda_token_batch_inner(logits, seqs, Some(resident_input), rng)
-}
-
-#[cfg(feature = "cuda")]
-pub(crate) fn try_submit_cuda_token_batch_owned(
-    logits: &Tensor,
-    seqs: &[&mut Sequence],
-    rng: &Arc<std::sync::Mutex<Isaac64Rng>>,
-) -> Result<Option<CudaTokenBatchSubmission>> {
-    try_submit_cuda_token_batch_inner(logits, seqs, None, rng)
-}
-
-pub(crate) fn can_submit_cuda_token_batch_seqs(seqs: &[&mut Sequence]) -> bool {
+/// A batch's next tokens sampled on its device, read back to the host once they are made.
+#[cfg(device_decode)]
+pub(crate) enum TokenBatchSubmission {
     #[cfg(feature = "cuda")]
-    {
-        let mut has_live_sequence = false;
-        for seq in seqs {
-            if seq.is_finished_paged_attn() {
-                continue;
-            }
-            has_live_sequence = true;
-            if cuda_token_sampling_plan(seq).is_none() {
-                return false;
-            }
+    Cuda(CudaTokenBatchSubmission),
+    #[cfg(feature = "vulkan")]
+    Vulkan(VulkanTokenBatchSubmission),
+}
+
+#[cfg(device_decode)]
+impl TokenBatchSubmission {
+    pub(crate) fn batch_size(&self) -> usize {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(submission) => submission.batch_size(),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(submission) => submission.batch_size,
         }
-        has_live_sequence
     }
-    #[cfg(not(feature = "cuda"))]
+
+    /// Orders `sync`'s later work after the tokens are written (Vulkan's one stream orders them already).
+    pub(crate) fn wait_on(&self, sync: &DeviceSync) -> Result<()> {
+        match (self, sync) {
+            #[cfg(feature = "cuda")]
+            (Self::Cuda(submission), DeviceSync::Cuda(stream)) => submission.wait_on(stream),
+            #[cfg(feature = "vulkan")]
+            (Self::Vulkan(_), DeviceSync::Vulkan(_)) => Ok(()),
+            #[allow(unreachable_patterns)]
+            _ => inference_tensor::bail!("a token batch and its decode tail on different backends"),
+        }
+    }
+
+    /// Keeps the token buffer until `sync`'s work so far has read it.
+    pub(crate) fn release_after(&self, sync: &DeviceSync) -> Result<()> {
+        match (self, sync) {
+            #[cfg(feature = "cuda")]
+            (Self::Cuda(submission), DeviceSync::Cuda(stream)) => submission.release_after(stream),
+            #[cfg(feature = "vulkan")]
+            (Self::Vulkan(_), DeviceSync::Vulkan(_)) => Ok(()),
+            #[allow(unreachable_patterns)]
+            _ => inference_tensor::bail!("a token batch and its decode tail on different backends"),
+        }
+    }
+
+    /// Waits for the tokens and returns them, a row each.
+    pub(crate) fn complete(self) -> Result<Vec<u32>> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(submission) => submission.complete(),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(submission) => submission.pending.finish(),
+        }
+    }
+}
+
+/// Greedy tokens a Vulkan argmax made, read back without waiting for later work.
+#[cfg(feature = "vulkan")]
+pub(crate) struct VulkanTokenBatchSubmission {
+    pending: inference_tensor::vulkan::PendingU32s,
+    batch_size: usize,
+}
+
+// the device argmax of `logits`' rows, written into `resident_input` (a capture's token input) where given
+#[cfg(feature = "vulkan")]
+fn try_submit_vulkan_token_batch(
+    logits: &Tensor,
+    seqs: &[&mut Sequence],
+    resident_input: Option<&Tensor>,
+) -> Result<Option<VulkanTokenBatchSubmission>> {
+    let logits = final_batched_logits(logits)?;
+    if logits.dim(0)? != seqs.len() {
+        return Ok(None);
+    }
+    let tokens = logits.argmax_keepdim(inference_tensor::D::Minus1)?;
+    if let Some(resident_input) = resident_input {
+        let written = tokens
+            .reshape(resident_input.shape())?
+            .to_dtype(resident_input.dtype())?;
+        resident_input.slice_set(&written, 0, 0)?;
+    }
+    Ok(Some(VulkanTokenBatchSubmission {
+        pending: inference_tensor::vulkan::read_u32_later(&tokens)?,
+        batch_size: seqs.len(),
+    }))
+}
+
+/// Samples `logits`' rows on their device, writing the tokens into `resident_input` (the next replay's token input)
+/// where given; `None` where a row's sampler or the device has no device path.
+#[cfg(device_decode)]
+pub(crate) fn try_submit_token_batch(
+    logits: &Tensor,
+    seqs: &[&mut Sequence],
+    resident_input: Option<&Tensor>,
+    rng: &Arc<std::sync::Mutex<Isaac64Rng>>,
+) -> Result<Option<TokenBatchSubmission>> {
+    if !can_submit_token_batch_seqs(seqs, logits.device()) {
+        return Ok(None);
+    }
+    #[cfg(feature = "cuda")]
+    if logits.device().is_cuda() {
+        return Ok(
+            try_submit_cuda_token_batch_inner(logits, seqs, resident_input, rng)?
+                .map(TokenBatchSubmission::Cuda),
+        );
+    }
+    #[cfg(feature = "vulkan")]
+    if logits.device().is_vulkan() {
+        let _ = rng;
+        return Ok(try_submit_vulkan_token_batch(logits, seqs, resident_input)?
+            .map(TokenBatchSubmission::Vulkan));
+    }
+    let _ = (resident_input, rng);
+    Ok(None)
+}
+
+/// Whether `seqs`' live rows all sample on `device`: CUDA's samplers take greedy, top-k, top-p and min-p rows; Vulkan's
+/// argmax takes greedy ones.
+pub(crate) fn can_submit_token_batch_seqs(seqs: &[&mut Sequence], device: &Device) -> bool {
+    #[cfg(device_decode)]
     {
-        let _ = seqs;
+        (device.is_cuda() || device.is_vulkan())
+            && live_rows_sample_on_device(seqs, device.is_vulkan())
+    }
+    #[cfg(not(device_decode))]
+    {
+        let _ = (seqs, device);
         false
     }
+}
+
+// whether some row is live and every live row has a device plan (an argmax one where `argmax_only`)
+#[cfg(device_decode)]
+fn live_rows_sample_on_device(seqs: &[&mut Sequence], argmax_only: bool) -> bool {
+    let mut has_live_sequence = false;
+    for seq in seqs {
+        if seq.is_finished_paged_attn() {
+            continue;
+        }
+        has_live_sequence = true;
+        match token_sampling_plan(seq) {
+            Some(plan) if !argmax_only || plan.kind.is_argmax() => {}
+            _ => return false,
+        }
+    }
+    has_live_sequence
 }
 
 pub(crate) fn can_launch_one_token_lookahead(seqs: &[&mut Sequence], max_model_len: usize) -> bool {
@@ -1191,7 +1297,7 @@ fn one_token_stays_within_limits(
     generated_len.saturating_add(1) < max_generation_len && sequence_len < max_model_len
 }
 
-#[cfg(any(feature = "cuda", test))]
+#[cfg(any(device_decode, test))]
 fn validate_token_batch_cardinality(
     sequence_count: usize,
     token_count: usize,
@@ -1199,14 +1305,14 @@ fn validate_token_batch_cardinality(
 ) -> Result<()> {
     if token_count != sequence_count || commit_count != sequence_count {
         inference_tensor::bail!(
-            "CUDA token completion rows do not match the active batch: tokens={token_count}, commits={commit_count}, sequences={sequence_count}"
+            "device token completion rows do not match the active batch: tokens={token_count}, commits={commit_count}, sequences={sequence_count}"
         );
     }
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
-pub(crate) fn cuda_token_batch_will_finish(
+#[cfg(device_decode)]
+pub(crate) fn token_batch_will_finish(
     this: &dyn Pipeline,
     seqs: &[&mut Sequence],
     token_ids: &[u32],
@@ -1214,7 +1320,7 @@ pub(crate) fn cuda_token_batch_will_finish(
     disable_eos_stop: bool,
 ) -> Result<bool> {
     let metadata = this.get_metadata();
-    cuda_token_batch_will_finish_with_metadata(
+    token_batch_will_finish_with_metadata(
         seqs,
         token_ids,
         commit_rows,
@@ -1224,8 +1330,8 @@ pub(crate) fn cuda_token_batch_will_finish(
     )
 }
 
-#[cfg(any(feature = "cuda", test))]
-fn cuda_token_batch_will_finish_with_metadata(
+#[cfg(any(device_decode, test))]
+fn token_batch_will_finish_with_metadata(
     seqs: &[&mut Sequence],
     token_ids: &[u32],
     commit_rows: &[bool],
@@ -1247,8 +1353,8 @@ fn cuda_token_batch_will_finish_with_metadata(
         }))
 }
 
-#[cfg(feature = "cuda")]
-pub(crate) async fn finish_cuda_token_batch(
+#[cfg(device_decode)]
+pub(crate) async fn finish_token_batch(
     this: &dyn Pipeline,
     seqs: &mut [&mut Sequence],
     token_ids: Vec<u32>,
@@ -1291,7 +1397,7 @@ fn stack_final_logits(logits: &[Tensor]) -> Result<Tensor> {
         .to_dtype(DType::F32)
 }
 
-#[cfg(any(feature = "cuda", test))]
+#[cfg(any(device_decode, test))]
 fn final_batched_logits(logits: &Tensor) -> Result<Tensor> {
     let dims = logits.dims();
     if dims.len() < 2 || dims[1..dims.len() - 1].iter().any(|&dim| dim != 1) {
@@ -1340,11 +1446,11 @@ fn try_sample_batch_cuda(
 
     if seqs.iter().any(|seq| {
         seq.sampler()
-            .cuda_batch_sampling_plan(seq.return_logprobs())
-            .is_some_and(|plan| matches!(plan.kind, CudaBatchSamplingKind::Nucleus))
+            .device_sampling_plan(seq.return_logprobs())
+            .is_some_and(|plan| matches!(plan.kind, DeviceSamplingKind::Nucleus))
     }) {
         // Only the resident sampler draws nucleus rows; it commits tokens without logprobs, as its decode path does.
-        let Some(submission) = try_submit_cuda_token_batch_owned(&logits, seqs, rng)? else {
+        let Some(submission) = try_submit_cuda_token_batch_inner(&logits, seqs, None, rng)? else {
             return Ok(None);
         };
         return Ok(Some(
@@ -1373,8 +1479,8 @@ fn try_sample_batch_cuda(
         }
         let sampler = seq.sampler();
         let Some(plan) = sampler
-            .cuda_batch_sampling_plan(seq.return_logprobs())
-            .filter(|plan| !matches!(plan.kind, CudaBatchSamplingKind::Nucleus))
+            .device_sampling_plan(seq.return_logprobs())
+            .filter(|plan| !matches!(plan.kind, DeviceSamplingKind::Nucleus))
         else {
             return Ok(None);
         };
@@ -1384,11 +1490,11 @@ fn try_sample_batch_cuda(
 
     let categorical = matches!(
         samplers_and_plans[0].1.kind,
-        CudaBatchSamplingKind::Categorical
+        DeviceSamplingKind::Categorical
     );
     if samplers_and_plans
         .iter()
-        .any(|(_, plan)| matches!(plan.kind, CudaBatchSamplingKind::Categorical) != categorical)
+        .any(|(_, plan)| matches!(plan.kind, DeviceSamplingKind::Categorical) != categorical)
         || seqs.len() == 1 && !categorical
     {
         return Ok(None);
@@ -1441,9 +1547,9 @@ fn try_sample_batch_cuda(
     let common_k = samplers_and_plans
         .iter()
         .map(|(_, plan)| match plan.kind {
-            CudaBatchSamplingKind::Greedy => 1,
-            CudaBatchSamplingKind::TopK { k } => k,
-            CudaBatchSamplingKind::Categorical | CudaBatchSamplingKind::Nucleus => unreachable!(),
+            DeviceSamplingKind::Greedy => 1,
+            DeviceSamplingKind::TopK { k } => k,
+            DeviceSamplingKind::Categorical | DeviceSamplingKind::Nucleus => unreachable!(),
         })
         .max()
         .expect("batch is non-empty");
@@ -1801,7 +1907,7 @@ mod tests {
         let fallback = Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(999)));
         let mut sampled = sampled_test_sequence(42, 20, 0.95);
         let mut reference = Isaac64Rng::seed_from_u64(42);
-        let expected_uniform = Sampler::draw_cuda_resident_uniform(&mut reference);
+        let expected_uniform = Sampler::draw_resident_uniform(&mut reference);
         let expected_next = reference.next_u64();
 
         let plan = prepare_cuda_token_batch(&[&mut sampled], &fallback).unwrap();
@@ -1827,7 +1933,7 @@ mod tests {
         );
 
         let mut categorical = stochastic_test_sequence(44);
-        assert!(!can_submit_cuda_token_batch_seqs(&[&mut categorical]));
+        assert!(!live_rows_sample_on_device(&[&mut categorical], false));
     }
 
     fn weather_tool() -> Tool {
@@ -1957,30 +2063,28 @@ mod tests {
         let mut seq = terminal_test_sequence(vec![], None, false);
         let seqs = [&mut seq];
         assert!(
-            cuda_token_batch_will_finish_with_metadata(&seqs, &[42], &[true], &[42], 1024, false,)
+            token_batch_will_finish_with_metadata(&seqs, &[42], &[true], &[42], 1024, false,)
                 .unwrap()
         );
         assert!(
-            !cuda_token_batch_will_finish_with_metadata(&seqs, &[42], &[true], &[42], 1024, true,)
+            !token_batch_will_finish_with_metadata(&seqs, &[42], &[true], &[42], 1024, true,)
                 .unwrap()
         );
 
         let mut seq = terminal_test_sequence(vec![9], None, false);
         let seqs = [&mut seq];
         assert!(
-            cuda_token_batch_will_finish_with_metadata(&seqs, &[9], &[true], &[], 1024, false,)
-                .unwrap()
+            token_batch_will_finish_with_metadata(&seqs, &[9], &[true], &[], 1024, false,).unwrap()
         );
         assert!(
-            !cuda_token_batch_will_finish_with_metadata(&seqs, &[9], &[false], &[], 1024, false,)
+            !token_batch_will_finish_with_metadata(&seqs, &[9], &[false], &[], 1024, false,)
                 .unwrap()
         );
 
         let mut seq = terminal_test_sequence(vec![], Some(1), false);
         let seqs = [&mut seq];
         assert!(
-            cuda_token_batch_will_finish_with_metadata(&seqs, &[7], &[true], &[], 1024, false,)
-                .unwrap()
+            token_batch_will_finish_with_metadata(&seqs, &[7], &[true], &[], 1024, false,).unwrap()
         );
     }
 
@@ -1989,12 +2093,10 @@ mod tests {
         let mut seq = terminal_test_sequence(vec![], None, false);
         let seqs = [&mut seq];
         assert!(
-            cuda_token_batch_will_finish_with_metadata(&seqs, &[], &[true], &[], 1024, false,)
-                .is_err()
+            token_batch_will_finish_with_metadata(&seqs, &[], &[true], &[], 1024, false,).is_err()
         );
         assert!(
-            cuda_token_batch_will_finish_with_metadata(&seqs, &[7], &[], &[], 1024, false,)
-                .is_err()
+            token_batch_will_finish_with_metadata(&seqs, &[7], &[], &[], 1024, false,).is_err()
         );
     }
 }

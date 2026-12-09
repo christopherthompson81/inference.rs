@@ -56,10 +56,10 @@ use crate::{
 mod add_request;
 mod admission;
 pub mod agent;
-#[cfg(any(feature = "cuda", test))]
-mod cuda_decode;
 #[cfg(feature = "cuda")]
 mod cuda_memory;
+#[cfg(any(feature = "cuda", test))]
+mod decode_completion;
 pub(crate) use agent::EngineParts;
 pub use agent::{
     AGENTIC_LOOP_REENTRY_SENTINEL, AgentRunner, DEFAULT_MAX_TOOL_ROUNDS,
@@ -83,11 +83,11 @@ fn record_paged_recurrent_prefix_validation(outcome: &'static str, reason: &'sta
     .increment(1);
 }
 
-#[cfg(feature = "cuda")]
-use self::cuda_decode::CudaDecodeCompletionWorker;
-#[cfg(feature = "cuda")]
+#[cfg(device_decode)]
+use self::decode_completion::DecodeCompletionWorker;
+#[cfg(device_decode)]
 use crate::pipeline::execution::{
-    CudaDecodeTail, CudaStepCompletion, CudaStepSubmission, CudaTailSubmission, submit_decode_tail,
+    DecodeTail, DeviceStepCompletion, DeviceStepSubmission, TailSubmission, submit_decode_tail,
 };
 #[cfg(feature = "cuda")]
 use crate::response::Response;
@@ -155,12 +155,12 @@ pub static ENGINE_INSTRUCTIONS: LazyLock<
     std::sync::Mutex<HashMap<usize, Option<EngineInstruction>>>,
 > = LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-#[cfg(feature = "cuda")]
+#[cfg(device_decode)]
 // Moved once per decode step, like the `Option` lease it wraps; boxing would allocate on the hot path.
 #[allow(clippy::large_enum_variant)]
 enum LeaseStep {
     Failed,
-    Next(Option<CudaDecodeBatchLease>),
+    Next(Option<DecodeBatchLease>),
 }
 
 pub struct Engine {
@@ -191,15 +191,15 @@ pub struct Engine {
     pub(crate) graph_precapture_ctx: Option<DecodeGraphPrecaptureCtx>,
     // the chat template's turn markers, learned on the first chat request a hybrid model admits
     turn_markers: std::sync::OnceLock<Option<add_request::TurnMarkers>>,
-    #[cfg(feature = "cuda")]
-    cuda_decode_enabled: bool,
+    #[cfg(device_decode)]
+    device_decode_enabled: bool,
 }
 
-#[cfg(feature = "cuda")]
-struct CudaDecodeBatchLease {
+#[cfg(device_decode)]
+struct DecodeBatchLease {
     rows: Vec<Arc<std::sync::Mutex<Sequence>>>,
     sequence_ids: Box<[usize]>,
-    tail: CudaDecodeTail,
+    tail: DecodeTail,
     started: Instant,
 }
 
@@ -231,15 +231,15 @@ impl CudaPromptRejection {
     }
 }
 
-#[cfg(feature = "cuda")]
-impl CudaDecodeBatchLease {
+#[cfg(device_decode)]
+impl DecodeBatchLease {
     fn new(
         rows: Vec<Arc<std::sync::Mutex<Sequence>>>,
-        tail: CudaDecodeTail,
+        tail: DecodeTail,
     ) -> inference_tensor::Result<Self> {
         if tail.batch_size()? != rows.len() {
             inference_tensor::bail!(
-                "CUDA decode tail has {} rows for a leased batch of {}",
+                "decode tail has {} rows for a leased batch of {}",
                 tail.batch_size()?,
                 rows.len()
             );
@@ -771,9 +771,11 @@ impl Engine {
         let paged_block_retention_monitor = paged_block_retention
             .as_ref()
             .map(|retention| retention.revocation_monitor());
-        #[cfg(feature = "cuda")]
-        let cuda_decode_enabled =
-            has_paged_attention && get_mut_arcmutex!(pipeline).device().is_cuda();
+        #[cfg(device_decode)]
+        let device_decode_enabled = has_paged_attention
+            && crate::pipeline::execution::chains_decode_steps(
+                &get_mut_arcmutex!(pipeline).device(),
+            );
         let graph_precapture_ctx = if no_kv_cache {
             None
         } else {
@@ -856,8 +858,8 @@ impl Engine {
             file_store,
             graph_precapture_ctx,
             turn_markers: std::sync::OnceLock::new(),
-            #[cfg(feature = "cuda")]
-            cuda_decode_enabled,
+            #[cfg(device_decode)]
+            device_decode_enabled,
         })
     }
 
@@ -1047,30 +1049,30 @@ impl Engine {
         true
     }
 
-    #[cfg(feature = "cuda")]
-    async fn complete_cuda_step(
+    #[cfg(device_decode)]
+    async fn complete_device_step(
         &self,
-        worker: &CudaDecodeCompletionWorker,
-        submission: CudaStepSubmission,
-    ) -> inference_tensor::Result<CudaStepCompletion> {
+        worker: &DecodeCompletionWorker,
+        submission: DeviceStepSubmission,
+    ) -> inference_tensor::Result<DeviceStepCompletion> {
         let (current, pending) = submission.into_parts();
         let completion = worker.submit(current).await?;
         pending.finish(completion.await?)
     }
 
-    #[cfg(feature = "cuda")]
-    fn account_cuda_decode_rows(&self, rows: &[Arc<std::sync::Mutex<Sequence>>]) {
+    #[cfg(device_decode)]
+    fn account_decode_rows(&self, rows: &[Arc<std::sync::Mutex<Sequence>>]) {
         for row in rows {
             get_mut_arcmutex!(row).advance_num_computed_tokens(1);
         }
         self.logger.add_decode_tokens_processed(rows.len());
     }
 
-    #[cfg(feature = "cuda")]
-    fn drain_cuda_decode_batch(&self, lease: CudaDecodeBatchLease) -> inference_tensor::Result<()> {
-        let CudaDecodeBatchLease { rows, tail, .. } = lease;
+    #[cfg(device_decode)]
+    fn drain_decode_batch(&self, lease: DecodeBatchLease) -> inference_tensor::Result<()> {
+        let DecodeBatchLease { rows, tail, .. } = lease;
         tail.drain()?;
-        self.account_cuda_decode_rows(&rows);
+        self.account_decode_rows(&rows);
         Ok(())
     }
 
@@ -1116,15 +1118,15 @@ impl Engine {
         memory_status
     }
 
-    #[cfg(feature = "cuda")]
-    async fn continue_cuda_decode_batch(
+    #[cfg(device_decode)]
+    async fn continue_decode_batch(
         &self,
-        lease: CudaDecodeBatchLease,
-        worker: &CudaDecodeCompletionWorker,
+        lease: DecodeBatchLease,
+        worker: &DecodeCompletionWorker,
         allow_lookahead: bool,
         rng: &Arc<std::sync::Mutex<Isaac64Rng>>,
-    ) -> inference_tensor::Result<Option<CudaDecodeBatchLease>> {
-        let CudaDecodeBatchLease {
+    ) -> inference_tensor::Result<Option<DecodeBatchLease>> {
+        let DecodeBatchLease {
             rows,
             sequence_ids,
             tail,
@@ -1136,7 +1138,7 @@ impl Engine {
             .collect::<Vec<_>>();
         if !commit_rows.iter().any(|commit| *commit) {
             tail.drain()?;
-            self.account_cuda_decode_rows(&rows);
+            self.account_decode_rows(&rows);
             return Ok(None);
         }
 
@@ -1166,10 +1168,10 @@ impl Engine {
                 lookahead,
                 rng,
             )? {
-                CudaTailSubmission::Submitted(submission) => submission,
+                TailSubmission::Submitted(submission) => submission,
                 // a row's sampling turned constrained (a tool call began): the host sampler takes this step and the
                 // lease ends, so the next step runs the ordinary path
-                CudaTailSubmission::Unsupported(unsupported) => {
+                TailSubmission::Unsupported(unsupported) => {
                     let logits = unsupported.into_causal_logits()?;
                     for seq in &mut guards_mut {
                         seq.advance_num_computed_tokens(1);
@@ -1207,7 +1209,7 @@ impl Engine {
             let mut scheduler = get_mut_arcmutex!(self.scheduler);
             scheduler.record_decode_continuation();
         }
-        let mut completion = self.complete_cuda_step(worker, submission).await?;
+        let mut completion = self.complete_device_step(worker, submission).await?;
 
         let step_duration = started.elapsed();
         let completion = {
@@ -1222,7 +1224,7 @@ impl Engine {
             self.logger.add_decode_tokens_processed(guards_mut.len());
 
             let pipeline = get_mut_arcmutex!(self.pipeline);
-            if crate::pipeline::sampling::cuda_token_batch_will_finish(
+            if crate::pipeline::sampling::token_batch_will_finish(
                 &*pipeline,
                 &guards_mut,
                 completion.token_ids(),
@@ -1248,7 +1250,7 @@ impl Engine {
             completion
         };
 
-        let Some(mut next_tail) = completion.into_cuda_tail() else {
+        let Some(mut next_tail) = completion.into_decode_tail() else {
             return Ok(None);
         };
         let any_live = rows
@@ -1256,7 +1258,7 @@ impl Engine {
             .any(|seq| !get_mut_arcmutex!(seq).is_finished_paged_attn());
         if !any_live {
             next_tail.synchronize()?;
-            self.account_cuda_decode_rows(&rows);
+            self.account_decode_rows(&rows);
             return Ok(None);
         }
 
@@ -1268,7 +1270,7 @@ impl Engine {
                 .collect::<Vec<_>>()
                 .as_slice()
         );
-        CudaDecodeBatchLease::new(rows, next_tail).map(Some)
+        DecodeBatchLease::new(rows, next_tail).map(Some)
     }
 
     /// One step of the default (non-paged) scheduler; false when a forward failed and was reported.
@@ -1556,15 +1558,15 @@ impl Engine {
         }
     }
 
-    #[cfg(feature = "cuda")]
-    fn start_cuda_completion_worker(&self) -> Option<CudaDecodeCompletionWorker> {
-        if !self.cuda_decode_enabled {
+    #[cfg(device_decode)]
+    fn start_decode_completion_worker(&self) -> Option<DecodeCompletionWorker> {
+        if !self.device_decode_enabled {
             return None;
         }
-        match CudaDecodeCompletionWorker::new() {
+        match DecodeCompletionWorker::new() {
             Ok(worker) => Some(worker),
             Err(err) => {
-                tracing::warn!("Failed to start the CUDA decode completion worker: {err}");
+                tracing::warn!("Failed to start the decode completion worker: {err}");
                 None
             }
         }
@@ -1587,12 +1589,12 @@ impl Engine {
         cuda_memory::CudaMemoryPoolMaintenance::new(unique_devices)
     }
 
-    #[cfg(feature = "cuda")]
-    fn drain_cuda_decode_lease(&self, lease: Option<CudaDecodeBatchLease>) {
+    #[cfg(device_decode)]
+    fn drain_decode_lease(&self, lease: Option<DecodeBatchLease>) {
         if let Some(lease) = lease
-            && let Err(err) = self.drain_cuda_decode_batch(lease)
+            && let Err(err) = self.drain_decode_batch(lease)
         {
-            tracing::warn!("Failed to drain the CUDA decode tail: {err}");
+            tracing::warn!("Failed to drain the decode tail: {err}");
         }
     }
 
@@ -1611,10 +1613,10 @@ impl Engine {
     }
 
     /// Drains a leased decode batch for a terminate-all; false when the drain failed and was reported.
-    #[cfg(feature = "cuda")]
-    async fn cancel_cuda_decode_lease(&self, lease: CudaDecodeBatchLease) -> bool {
+    #[cfg(device_decode)]
+    async fn cancel_decode_lease(&self, lease: DecodeBatchLease) -> bool {
         let leased_rows = lease.rows.clone();
-        let result = self.drain_cuda_decode_batch(lease);
+        let result = self.drain_decode_batch(lease);
         let Err(e) = result else {
             return true;
         };
@@ -1624,7 +1626,7 @@ impl Engine {
             .collect::<Vec<_>>();
         let mut guards_mut = guards.iter_mut().map(|seq| &mut **seq).collect::<Vec<_>>();
         crate::sequence_macros::report_pipeline_forward_error(
-            "CUDA decode cancellation drain",
+            "decode cancellation drain",
             e.to_string(),
             format!("{e:?}"),
             &mut guards_mut,
@@ -1635,17 +1637,17 @@ impl Engine {
         false
     }
 
-    #[cfg(feature = "cuda")]
-    async fn step_cuda_decode_lease(
+    #[cfg(device_decode)]
+    async fn step_decode_lease(
         &self,
-        lease: CudaDecodeBatchLease,
-        worker: &CudaDecodeCompletionWorker,
+        lease: DecodeBatchLease,
+        worker: &DecodeCompletionWorker,
         allow_lookahead: bool,
         rng: &Arc<std::sync::Mutex<Isaac64Rng>>,
     ) -> LeaseStep {
         let leased_rows = lease.rows.clone();
         let result = self
-            .continue_cuda_decode_batch(lease, worker, allow_lookahead, rng)
+            .continue_decode_batch(lease, worker, allow_lookahead, rng)
             .await;
         match result {
             Ok(next) => LeaseStep::Next(next),
@@ -1656,7 +1658,7 @@ impl Engine {
                     .collect::<Vec<_>>();
                 let mut guards_mut = guards.iter_mut().map(|seq| &mut **seq).collect::<Vec<_>>();
                 crate::sequence_macros::report_pipeline_forward_error(
-                    "resident CUDA decode step",
+                    "resident device decode step",
                     e.to_string(),
                     format!("{e:?}"),
                     &mut guards_mut,
@@ -1703,27 +1705,27 @@ impl Engine {
         let policy =
             admission::AdmissionPolicy::new(self.max_active_sequences, max_pending_requests);
         let mut pending = admission::AdmissionQueue::new(policy);
-        #[cfg(feature = "cuda")]
-        let cuda_completion_worker = self.start_cuda_completion_worker();
-        #[cfg(feature = "cuda")]
-        let mut cuda_decode_lease: Option<CudaDecodeBatchLease> = None;
+        #[cfg(device_decode)]
+        let decode_completion_worker = self.start_decode_completion_worker();
+        #[cfg(device_decode)]
+        let mut decode_lease: Option<DecodeBatchLease> = None;
         #[cfg(feature = "cuda")]
         let mut cuda_memory_pool = self.cuda_memory_pool_maintenance();
         #[cfg(feature = "cuda")]
         let mut cuda_prompt_preemption_workspace = None;
         'lp: loop {
             if self.should_terminate() {
-                #[cfg(feature = "cuda")]
-                self.drain_cuda_decode_lease(cuda_decode_lease.take());
+                #[cfg(device_decode)]
+                self.drain_decode_lease(decode_lease.take());
                 self.replicate_request_to_daemons(&Request::Terminate);
                 break 'lp;
             }
 
             let channel_disconnected = self.collect_pending_requests(&mut pending).await;
             pending.retain(|request| !Self::request_is_abandoned(request));
-            #[cfg(feature = "cuda")]
-            let decode_batch_leased = cuda_decode_lease.is_some();
-            #[cfg(not(feature = "cuda"))]
+            #[cfg(device_decode)]
+            let decode_batch_leased = decode_lease.is_some();
+            #[cfg(not(device_decode))]
             let decode_batch_leased = false;
             {
                 let mut scheduler = get_mut_arcmutex!(self.scheduler);
@@ -1734,8 +1736,8 @@ impl Engine {
                 }
             }
             if let Some(request) = pending.take_shutdown() {
-                #[cfg(feature = "cuda")]
-                self.drain_cuda_decode_lease(cuda_decode_lease.take());
+                #[cfg(device_decode)]
+                self.drain_decode_lease(decode_lease.take());
                 self.replicate_request_to_daemons(&request);
                 break 'lp;
             }
@@ -1761,7 +1763,7 @@ impl Engine {
                 }
                 #[cfg(feature = "cuda")]
                 if cuda_memory_pool.when_idle() {
-                    debug_assert!(cuda_decode_lease.is_none());
+                    debug_assert!(decode_lease.is_none());
                     self.reclaim_idle_cuda_graph_memory(&mut cuda_memory_pool);
                 }
                 // an iGPU's pooled buffers are host RAM: an idle server hands them back, as it does the allocator's
@@ -1784,31 +1786,31 @@ impl Engine {
 
             if TERMINATE_ALL_NEXT_STEP.load(Ordering::SeqCst) {
                 self.replicate_request_to_daemons(&Request::TerminateAllSeqsNextStep);
-                #[cfg(feature = "cuda")]
-                if let Some(lease) = cuda_decode_lease.take()
-                    && !self.cancel_cuda_decode_lease(lease).await
+                #[cfg(device_decode)]
+                if let Some(lease) = decode_lease.take()
+                    && !self.cancel_decode_lease(lease).await
                 {
                     continue 'lp;
                 }
             }
 
-            #[cfg(feature = "cuda")]
-            if let Some(lease) = cuda_decode_lease.take() {
+            #[cfg(device_decode)]
+            if let Some(lease) = decode_lease.take() {
                 let allow_lookahead = !pending.blocks_decode_continuation() && {
                     let scheduler = get_mut_arcmutex!(self.scheduler);
                     scheduler.can_continue_decode_batch(&lease.sequence_ids)
                 };
-                let worker = cuda_completion_worker
+                let worker = decode_completion_worker
                     .as_ref()
-                    .expect("CUDA decode lease requires a completion worker");
+                    .expect("a decode lease requires a completion worker");
                 match self
-                    .step_cuda_decode_lease(lease, worker, allow_lookahead, &rng)
+                    .step_decode_lease(lease, worker, allow_lookahead, &rng)
                     .await
                 {
                     LeaseStep::Failed => continue 'lp,
-                    LeaseStep::Next(next) => cuda_decode_lease = next,
+                    LeaseStep::Next(next) => decode_lease = next,
                 }
-                if cuda_decode_lease.is_none() {
+                if decode_lease.is_none() {
                     let mut scheduler = get_mut_arcmutex!(self.scheduler);
                     self.free_finished_scheduler_sequences(&mut *scheduler);
                 }
@@ -1830,9 +1832,7 @@ impl Engine {
                 .map(|v| v as &mut dyn PagedPrefixCacheValidator);
             #[cfg(feature = "cuda")]
             let waiting_prompt_preemption_enabled = {
-                debug_assert!(
-                    cuda_prompt_preemption_workspace.is_none() || cuda_decode_lease.is_none()
-                );
+                debug_assert!(cuda_prompt_preemption_workspace.is_none() || decode_lease.is_none());
                 self.waiting_prompt_preemption_enabled(
                     &mut cuda_prompt_preemption_workspace,
                     &mut cuda_memory_pool,
@@ -1864,9 +1864,9 @@ impl Engine {
                         .scheduled
                         .first()
                         .is_some_and(|seq| get_mut_arcmutex!(seq).is_prompt());
-                    #[cfg(feature = "cuda")]
+                    #[cfg(device_decode)]
                     let step_lookahead = if !is_prompt
-                        && cuda_completion_worker.is_some()
+                        && decode_completion_worker.is_some()
                         && !pending.blocks_decode_continuation()
                         && scheduler.can_continue_decode_batch(
                             &output
@@ -1879,7 +1879,7 @@ impl Engine {
                     } else {
                         StepLookahead::Disabled
                     };
-                    #[cfg(not(feature = "cuda"))]
+                    #[cfg(not(device_decode))]
                     let step_lookahead = StepLookahead::Disabled;
                     drop(scheduler);
                     let ctx = PagedStepCtx {
@@ -1889,10 +1889,10 @@ impl Engine {
                         step_lookahead,
                         rng: &rng,
                         run_start,
-                        #[cfg(feature = "cuda")]
-                        cuda_completion_worker: &cuda_completion_worker,
-                        #[cfg(feature = "cuda")]
-                        cuda_decode_lease: &mut cuda_decode_lease,
+                        #[cfg(device_decode)]
+                        decode_completion_worker: &decode_completion_worker,
+                        #[cfg(device_decode)]
+                        decode_lease: &mut decode_lease,
                         #[cfg(feature = "cuda")]
                         cuda_memory_pool: &mut cuda_memory_pool,
                         #[cfg(feature = "cuda")]
@@ -1905,11 +1905,11 @@ impl Engine {
                 }
             }
 
-            #[cfg(feature = "cuda")]
-            if cuda_decode_lease.is_none() {
+            #[cfg(device_decode)]
+            if decode_lease.is_none() {
                 self.free_finished_scheduler_sequences(&mut *scheduler);
             }
-            #[cfg(not(feature = "cuda"))]
+            #[cfg(not(device_decode))]
             self.free_finished_scheduler_sequences(&mut *scheduler);
         }
         // Free decode graphs on this thread: they capture its cuTile modules, which die with it.

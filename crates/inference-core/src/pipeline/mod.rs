@@ -1298,27 +1298,27 @@ impl ForwardInputsResult {
 #[doc(hidden)]
 pub struct ForwardStepResult {
     pub output: ForwardInputsResult,
-    #[cfg(feature = "cuda")]
-    pub(crate) cuda_decode: Option<cuda_graph::CudaDecodeGraphLaunch>,
+    #[cfg(device_decode)]
+    pub(crate) device_decode: Option<execution::DecodeLaunch>,
 }
 
 impl ForwardStepResult {
     pub fn eager(output: ForwardInputsResult) -> Self {
         Self {
             output,
-            #[cfg(feature = "cuda")]
-            cuda_decode: None,
+            #[cfg(device_decode)]
+            device_decode: None,
         }
     }
 
-    #[cfg(feature = "cuda")]
-    pub(crate) fn cuda_decode(
+    #[cfg(device_decode)]
+    pub(crate) fn device_decode(
         output: ForwardInputsResult,
-        launch: Option<cuda_graph::CudaDecodeGraphLaunch>,
+        launch: Option<execution::DecodeLaunch>,
     ) -> Self {
         Self {
             output,
-            cuda_decode: launch,
+            device_decode: launch,
         }
     }
 }
@@ -1411,7 +1411,7 @@ pub trait Pipeline:
         false
     }
 
-    fn supports_batched_cuda_sampling(&self) -> bool {
+    fn supports_device_sampling(&self) -> bool {
         false
     }
 
@@ -1514,11 +1514,12 @@ pub trait Pipeline:
             .map(ForwardStepResult::eager)
     }
 
-    #[cfg(feature = "cuda")]
+    /// The step one token past `launch`'s, replayed with the token its sampler wrote into the capture's input.
+    #[cfg(device_decode)]
     #[doc(hidden)]
-    fn replay_cuda_decode_one_token(
+    fn replay_decode_one_token(
         &mut self,
-        _launch: CudaDecodeGraphLaunch,
+        _launch: execution::DecodeLaunch,
     ) -> Result<Option<ForwardStepResult>, inference_tensor::Error> {
         Ok(None)
     }

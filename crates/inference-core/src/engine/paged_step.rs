@@ -1,22 +1,25 @@
-//! The paged-attention engine step: CUDA prompt admission, submission, completion and per-step bookkeeping.
+//! The paged-attention engine step: CUDA prompt admission, submission, device decode completion and per-step
+//! bookkeeping.
 
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-#[cfg(feature = "cuda")]
+#[cfg(device_decode)]
 use std::time::Duration;
 
 use rand_isaac::Isaac64Rng;
 use tokio::sync::Mutex;
 
-#[cfg(feature = "cuda")]
-use super::CudaDecodeBatchLease;
+#[cfg(device_decode)]
+use super::DecodeBatchLease;
 use super::Engine;
+#[cfg(device_decode)]
+use super::decode_completion::DecodeCompletionWorker;
 #[cfg(feature = "cuda")]
-use super::{CudaPromptRejection, cuda_decode::CudaDecodeCompletionWorker, cuda_memory};
+use super::{CudaPromptRejection, cuda_memory};
 #[cfg(feature = "cuda")]
 use crate::paged_attention::block_hash::MultimodalAttentionPolicy;
-#[cfg(feature = "cuda")]
-use crate::pipeline::execution::CudaStepSubmission;
+#[cfg(device_decode)]
+use crate::pipeline::execution::DeviceStepSubmission;
 use crate::{
     get_mut_arcmutex,
     paged_attention::{
@@ -30,7 +33,7 @@ use crate::{
     sequence::Sequence,
 };
 
-#[cfg(feature = "cuda")]
+#[cfg(device_decode)]
 type Row = Arc<std::sync::Mutex<Sequence>>;
 
 /// What one paged-attention step takes from the engine loop.
@@ -41,10 +44,10 @@ pub(super) struct PagedStepCtx<'a> {
     pub(super) step_lookahead: StepLookahead,
     pub(super) rng: &'a Arc<std::sync::Mutex<Isaac64Rng>>,
     pub(super) run_start: Instant,
-    #[cfg(feature = "cuda")]
-    pub(super) cuda_completion_worker: &'a Option<CudaDecodeCompletionWorker>,
-    #[cfg(feature = "cuda")]
-    pub(super) cuda_decode_lease: &'a mut Option<CudaDecodeBatchLease>,
+    #[cfg(device_decode)]
+    pub(super) decode_completion_worker: &'a Option<DecodeCompletionWorker>,
+    #[cfg(device_decode)]
+    pub(super) decode_lease: &'a mut Option<DecodeBatchLease>,
     #[cfg(feature = "cuda")]
     pub(super) cuda_memory_pool: &'a mut cuda_memory::CudaMemoryPoolMaintenance,
     #[cfg(feature = "cuda")]
@@ -81,13 +84,13 @@ impl StepProgress {
     }
 }
 
-/// What finishing a CUDA paged step needs besides the submission.
-#[cfg(feature = "cuda")]
-struct CudaPagedFinish<'a> {
-    worker: &'a CudaDecodeCompletionWorker,
+/// What finishing a device-sampled paged step needs besides the submission.
+#[cfg(device_decode)]
+struct DevicePagedFinish<'a> {
+    worker: &'a DecodeCompletionWorker,
     rows: &'a [Row],
     progress: &'a StepProgress,
-    cuda_decode_lease: &'a mut Option<CudaDecodeBatchLease>,
+    decode_lease: &'a mut Option<DecodeBatchLease>,
     run_start: Instant,
 }
 
@@ -106,10 +109,10 @@ impl Engine {
             step_lookahead,
             rng,
             run_start,
-            #[cfg(feature = "cuda")]
-            cuda_completion_worker,
-            #[cfg(feature = "cuda")]
-            cuda_decode_lease,
+            #[cfg(device_decode)]
+            decode_completion_worker,
+            #[cfg(device_decode)]
+            decode_lease,
             #[cfg(feature = "cuda")]
             cuda_memory_pool,
             #[cfg(feature = "cuda")]
@@ -131,7 +134,7 @@ impl Engine {
         let prefix_gather_workspace_limit = None;
         #[cfg(feature = "cuda")]
         if is_prompt && !output.scheduled.is_empty() {
-            debug_assert!(cuda_decode_lease.is_none());
+            debug_assert!(decode_lease.is_none());
             match self
                 .admit_cuda_prompt(
                     &mut output,
@@ -250,9 +253,9 @@ impl Engine {
             drop(guards_mut);
             drop(guards);
 
-            #[cfg(feature = "cuda")]
-            let decode_tail = submission.cuda_has_tail();
-            #[cfg(not(feature = "cuda"))]
+            #[cfg(device_decode)]
+            let decode_tail = submission.has_device_tail();
+            #[cfg(not(device_decode))]
             let decode_tail = false;
             if decode_tail {
                 let mut scheduler = get_mut_arcmutex!(self.scheduler);
@@ -261,19 +264,19 @@ impl Engine {
 
             let step_exec_time = match submission.into_inner() {
                 StepSubmissionKind::Ready(completion) => completion.duration(),
-                #[cfg(feature = "cuda")]
-                StepSubmissionKind::Cuda(submission) => {
-                    let worker = cuda_completion_worker
+                #[cfg(device_decode)]
+                StepSubmissionKind::Device(submission) => {
+                    let worker = decode_completion_worker
                         .as_ref()
-                        .expect("CUDA decode submission requires a completion worker");
-                    let finish = CudaPagedFinish {
+                        .expect("a device decode submission requires a completion worker");
+                    let finish = DevicePagedFinish {
                         worker,
                         rows: &output.scheduled,
                         progress: &progress,
-                        cuda_decode_lease,
+                        decode_lease,
                         run_start,
                     };
-                    let Some(duration) = self.finish_cuda_paged_step(submission, finish).await
+                    let Some(duration) = self.finish_device_paged_step(submission, finish).await
                     else {
                         return false;
                     };
@@ -350,7 +353,7 @@ impl Engine {
         }
         #[cfg(feature = "cuda")]
         if is_prompt && cuda_memory_pool.after_prompt_step() {
-            debug_assert!(cuda_decode_lease.is_none());
+            debug_assert!(decode_lease.is_none());
             loop {
                 let reclaimed = get_mut_arcmutex!(self.pipeline)
                     .reclaim_cuda_graph_memory(cuda_memory::GRAPH_RECLAIM_BATCH_SIZE);
@@ -362,7 +365,7 @@ impl Engine {
         true
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(device_decode)]
     async fn report_rows_error(
         &self,
         stage: &'static str,
@@ -575,21 +578,22 @@ impl Engine {
         None
     }
 
-    /// Completes a CUDA step, commits its tokens and keeps or drains its tail; None once a failure is reported.
-    #[cfg(feature = "cuda")]
-    async fn finish_cuda_paged_step(
+    /// Completes a device-sampled step, commits its tokens and keeps or drains its tail; None once a failure is
+    /// reported.
+    #[cfg(device_decode)]
+    async fn finish_device_paged_step(
         &self,
-        submission: CudaStepSubmission,
-        finish: CudaPagedFinish<'_>,
+        submission: DeviceStepSubmission,
+        finish: DevicePagedFinish<'_>,
     ) -> Option<Duration> {
-        let CudaPagedFinish {
+        let DevicePagedFinish {
             worker,
             rows,
             progress,
-            cuda_decode_lease,
+            decode_lease,
             run_start,
         } = finish;
-        let completion_result = self.complete_cuda_step(worker, submission).await;
+        let completion_result = self.complete_device_step(worker, submission).await;
         let mut completion_guards = rows
             .iter()
             .map(|seq| seq.lock().unwrap())
@@ -601,8 +605,12 @@ impl Engine {
         let mut completion = match completion_result {
             Ok(v) => v,
             Err(e) => {
-                self.report_forward_error("CUDA decode completion", e, &mut completion_guards_mut)
-                    .await;
+                self.report_forward_error(
+                    "device decode completion",
+                    e,
+                    &mut completion_guards_mut,
+                )
+                .await;
                 return None;
             }
         };
@@ -614,7 +622,7 @@ impl Engine {
             .collect::<Vec<_>>();
         let finish_result: inference_tensor::Result<_> = async {
             let pipeline = get_mut_arcmutex!(self.pipeline);
-            if crate::pipeline::sampling::cuda_token_batch_will_finish(
+            if crate::pipeline::sampling::token_batch_will_finish(
                 &*pipeline,
                 &completion_guards_mut,
                 completion.token_ids(),
@@ -637,13 +645,13 @@ impl Engine {
         let completion = match finish_result {
             Ok(v) => v,
             Err(e) => {
-                self.report_forward_error("CUDA decode finalize", e, &mut completion_guards_mut)
+                self.report_forward_error("device decode finalize", e, &mut completion_guards_mut)
                     .await;
                 return None;
             }
         };
         let duration = run_start.elapsed();
-        let tail = completion.into_cuda_tail();
+        let tail = completion.into_decode_tail();
         let any_live = completion_guards_mut
             .iter()
             .any(|seq| !seq.is_finished_paged_attn());
@@ -652,20 +660,20 @@ impl Engine {
 
         if let Some(tail) = tail {
             if any_live {
-                match CudaDecodeBatchLease::new(rows.to_vec(), tail) {
-                    Ok(lease) => *cuda_decode_lease = Some(lease),
+                match DecodeBatchLease::new(rows.to_vec(), tail) {
+                    Ok(lease) => *decode_lease = Some(lease),
                     Err(e) => {
-                        self.report_rows_error("CUDA decode lease", e, rows).await;
+                        self.report_rows_error("device decode lease", e, rows).await;
                         return None;
                     }
                 }
             } else {
                 if let Err(e) = tail.drain() {
-                    self.report_rows_error("CUDA decode tail drain", e, rows)
+                    self.report_rows_error("device decode tail drain", e, rows)
                         .await;
                     return None;
                 }
-                self.account_cuda_decode_rows(rows);
+                self.account_decode_rows(rows);
             }
         }
         Some(duration)

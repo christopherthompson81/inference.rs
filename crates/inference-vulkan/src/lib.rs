@@ -16,11 +16,11 @@ mod shaders {
 
 pub use context::{
     CAPTURE_TRACE_ENV, Capture, Context, DeviceSummary, MatrixCores, NO_CM2_ENV, Recorder,
-    StreamScope, devices,
+    StreamScope, constant_uploads, devices,
 };
 pub use kernels::{BlockType, Embed, GluMatVec, MATVEC_MAX_ROWS, MatVec};
 pub use map::{Half, MAX_DIMS, Map, MapOp, Operand};
-pub use memory::{Batch, Bound, Buffer, ImportedMemory, f32_bytes};
+pub use memory::{Batch, Bound, Buffer, ImportedMemory, PendingRead, f32_bytes};
 pub use ops::{
     AddRmsNorm, At, BiasedDecode, CacheShape, Conv2d, ConvStep, CopyRows, DepthMix, ExactSecond,
     FlashAttn, GatedRmsNorm, GdnRecurrence, HYPER_INJECT_NORM_MAX_HIDDEN, Hyper, HyperInjectNorm,
