@@ -2682,7 +2682,11 @@ mod tests {
             &vec![0.01; ROWS * HEADS * HEAD],
         )?);
         let out = Arc::new(Buffer::new(&context, ROWS * HEADS * HEAD * 4)?);
-        for ctx in [ROWS, 3 * ROWS, MAX_CONTEXT] {
+        // an f16 cache, then 8- and 3-bit ones (their rows fit the f16 cache's bytes, whose 0x3c fill decodes finite)
+        for (quant, ctx) in [None, Some((8, 8)), Some((3, 3))]
+            .into_iter()
+            .flat_map(|quant| [ROWS, 3 * ROWS, MAX_CONTEXT].map(|ctx| (quant, ctx)))
+        {
             let partials = Arc::new(Buffer::new(
                 &context,
                 crate::PagedPrefill::partials_bytes(ROWS, HEADS, HEAD, ctx),
@@ -2693,8 +2697,8 @@ mod tests {
                     head_size: HEAD,
                     block_size: BLOCK,
                     x: 8,
-                    f16: true,
-                    quant: None,
+                    f16: quant.is_none(),
+                    quant,
                 },
                 window: None,
                 rows: ROWS,
@@ -2732,7 +2736,11 @@ mod tests {
                     )
                 })
                 .collect();
-            println!("{ROWS} rows over {ctx} positions: {}", each.join(", "));
+            let cache = quant.map_or("f16".to_string(), |(k, _)| format!("q{k}"));
+            println!(
+                "{cache}: {ROWS} rows over {ctx} positions: {}",
+                each.join(", ")
+            );
         }
         Ok(())
     }
