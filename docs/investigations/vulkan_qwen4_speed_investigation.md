@@ -1049,3 +1049,45 @@ token on the host. CUDA's continuation refuses token windows for the same reason
 lookahead either. Qwen3-8B chains (lease engaged, ~1,000 tail steps), but its eager decode already keeps the GPU 95%
 busy: no host gap to hide on this CPU. Lookahead would pay on a host-bound machine (a slower CPU) with a model without
 a token window; on this one, Qwen4 decode's remaining gap to CUDA is GPU time (Run 38) and its host cost per dispatch.
+
+## Run 42 - 2026-12-09 01:37
+
+Profile inside replayed steps (one command buffer, so no host-driven gaps in the per-dispatch times), Qwen4 decode,
+8.80 ms of GPU a token: attention (`paged_decode_stream_f16`) 41.7 us a layer, 0.42 ms a token, at ~400 positions;
+`hyper_inject_norm` 7.6 us x 78 (0.59 ms); `moe_router` 10.1 us x 40 (0.40 ms); the router-and-gate dot (257 x
+2048 f32) 5.5 us. CUDA's whole attention + QSA + cache is 0.27 ms (Run 26).
+
+`decode_attention_at_each_chunk` with Qwen4's shape (2 kv heads at 256, 16 query heads; stream + reduce, us):
+```
+positions   chunk 128   chunk 64   chunk 32   picked (fill 16)
+128-768       ~37         ~22       ~14-17     32 to 384, then 64
+1024          37.7        23.7       18.8      128
+4096          50.9        40.5       44.6      128
+```
+A chunk's cost is near flat in the context: a workgroup walks its positions serially (~0.27 us each), so narrower
+chunks pay until the GPU fills, and the reduce over many chunks catches up by 4K. The fill (16 workgroups) was set on
+the 780M; a discrete GPU now fills to 128, which picks the best chunk at every measured length for Qwen4 and for Gemma
+4's global layers (2 kv heads at 512), and 64 rather than the best 32 (28.0 vs 24.8 us) for Gemma 4's sliding layers
+past 1K (was 128, ~40 us). Decode A/B against master 44ab8a8fa (tok/s):
+```
+master: -- 102.5 96.6 102.2     fill 128: 108.2 108.3 103.8 101.2
+```
+~100.4 -> ~105.4 (+5%). The greedy continuation differs from byte 237 (attention's partials combine in another order),
+both fluent. Next: hyper_inject_norm, the router.
+
+## Run 43 - 2026-12-09 01:53
+
+Two more of Run 42's slow small kernels, by the replay profile (GPU time a call, Qwen4 decode):
+- `hyper_inject_norm`: a decode step is 4 workgroups (its streams) of 256 threads summing 2,048 values through an
+  8-level shared-memory tree. Now 1,024 threads a workgroup, 4 values a thread, summed by subgroup then across the
+  subgroups in one shared pass: 7.6 -> 3.7 us (78 a token, ~-0.3 ms).
+- `moe_router`: each of the 8 picks rescanned a thread's experts in shared memory. Now a thread's selection values
+  sit in registers and a bitmask marks its picks (selection unchanged: ties to the lower expert): 10.1 -> 8.9 us. The
+  rest is the picks' chain of subgroup reductions and thread 0's tail; left there.
+
+Decode A/Bs (tok/s, four alternated rounds, the first master round lost to the log's tail):
+```
+fill (Run 42) vs + inject-norm:   fill -- 101.0 98.7 101.3     inject-norm 114.3 104.1 104.0 104.4
+master 44ab8a8fa vs all three:    master -- 98.2 103.2 98.0    all three 111.3 103.5 103.2 105.8
+```
+~99.8 -> ~106.0 for the three (+6%), ahead in every pair; this machine's spread is a few percent run to run.

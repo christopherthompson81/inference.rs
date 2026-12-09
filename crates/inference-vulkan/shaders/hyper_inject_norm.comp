@@ -1,10 +1,13 @@
 #version 450
 // hyper_main.glsl's INJECT_ADD then GROUP_NORM over its result in one pass, as a block's write-back feeds the next
 // block's read: a workgroup a (stream, row), its group the stream's `hidden` values; new = streams + output[row, h]
-// * inject[row, s] is written, and kept in registers for its RMS and the normed copy times `scale`.
+// * inject[row, s] is written, and kept in registers for its RMS and the normed copy times `scale`. A decode step is
+// a few workgroups (its streams), so each is wide and sums by subgroup: its latency is the step's.
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
 
-layout(local_size_x = 256) in;
+layout(local_size_x = 1024) in;
 
 layout(std430, binding = 0) readonly buffer A { float streams[]; };
 layout(std430, binding = 1) readonly buffer B { float block_out[]; };
@@ -23,11 +26,13 @@ layout(push_constant) uniform PushConstants {
     uint d_off;
 } pc;
 
-const uint THREADS = 256;
+const uint THREADS = 1024;
 // values a thread holds: `hidden` up to THREADS * VALS (ops::HYPER_INJECT_NORM_MAX_HIDDEN)
-const uint VALS = 16;
+const uint VALS = 4;
+// a subgroup's sum each, subgroups being at least 8 wide
+const uint MAX_SUBGROUPS = THREADS / 8;
 
-shared float partial[THREADS];
+shared float partial[MAX_SUBGROUPS];
 
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -46,15 +51,16 @@ void main() {
             ss += v[j] * v[j];
         }
     }
-    partial[t] = ss;
-    barrier();
-    [[unroll]] for (uint half_ = THREADS / 2; half_ > 0; half_ >>= 1) {
-        if (t < half_) {
-            partial[t] += partial[t + half_];
-        }
-        barrier();
+    float sum = subgroupAdd(ss);
+    if (subgroupElect()) {
+        partial[gl_SubgroupID] = sum;
     }
-    float inv = inversesqrt(partial[0] / float(pc.hidden) + pc.eps);
+    barrier();
+    float total = 0.0;
+    for (uint g = 0; g < gl_NumSubgroups; g++) {
+        total += partial[g];
+    }
+    float inv = inversesqrt(total / float(pc.hidden) + pc.eps);
     [[unroll]] for (uint j = 0; j < VALS; j++) {
         uint h = t + j * THREADS;
         if (h < pc.hidden) {

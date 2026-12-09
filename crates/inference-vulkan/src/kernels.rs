@@ -2563,7 +2563,7 @@ mod tests {
     }
 
     // one decode step's attention over Gemma 4 26B-A4B's f16 caches (sliding: 8 kv heads at 256, a 1024 window;
-    // global: 2 kv heads at 512), 16 query heads, at each of paged_decode_stream's chunk sizes and the one it picks;
+    // global: 2 kv heads at 512) and Qwen4 35B-A3B's (2 kv heads at 256), 16 query heads, at each of paged_decode_stream's chunk sizes and the one it picks;
     // GPU time from the profiler's timestamps (run with INFERENCE_VULKAN_PROFILE set)
     #[test]
     #[ignore = "benchmark"]
@@ -2579,7 +2579,11 @@ mod tests {
         const BLOCK: usize = 16;
         const HEADS: usize = 16;
         const MAX_CONTEXT: usize = 8192;
-        for (kv_heads, head, window) in [(8usize, 256usize, Some(1024usize)), (2, 512, None)] {
+        for (kv_heads, head, window) in [
+            (8usize, 256usize, Some(1024usize)),
+            (2, 512, None),
+            (2, 256, None),
+        ] {
             let blocks = MAX_CONTEXT / BLOCK;
             let cache_bytes = blocks * kv_heads * head * BLOCK * 2;
             let kc = Arc::new(Buffer::with_bytes(&context, &vec![0x3c; cache_bytes])?);
