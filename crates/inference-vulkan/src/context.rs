@@ -966,6 +966,16 @@ impl Recorder<'_> {
         });
     }
 
+    /// Writes `bytes` (a multiple of 4, at most 65,536) at `at` in `dst` from the command buffer itself, ordered as
+    /// [`Self::copy`].
+    pub(crate) fn update(&self, dst: vk::Buffer, at: u64, bytes: &[u8]) {
+        self.context.forget_quantized(dst);
+        self.transfer(|device, buffer| {
+            // SAFETY: the command buffer is recording, and the caller retains `dst`
+            unsafe { device.cmd_update_buffer(buffer, dst, at, bytes) }
+        });
+    }
+
     /// Copies ranges of `src` into several buffers (each region: destination, its byte offset, the offset in `src`, the
     /// length) between one pair of barriers, ordered as [`Self::copy`].
     pub(crate) fn copies(&self, src: vk::Buffer, regions: &[(vk::Buffer, u64, u64, u64)]) {
