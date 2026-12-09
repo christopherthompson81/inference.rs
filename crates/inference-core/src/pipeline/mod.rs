@@ -1806,6 +1806,10 @@ pub trait Pipeline:
                 layers: Vec::new(),
             })
             .collect::<Vec<_>>();
+        // the new blocks' K/V and the recurrent state gathered on the device, then read to the host together; the store
+        // takes them on a thread once the copies land, so the device keeps on with the prompt meanwhile
+        let mut gathered = Vec::new();
+        let mut layers = Vec::new();
         if !missing.is_empty() {
             let metadata = self.get_metadata();
             let cache_engine = metadata.cache_engine.as_ref().ok_or_else(|| {
@@ -1822,15 +1826,9 @@ pub trait Pipeline:
                     continue;
                 }
                 let ids = Tensor::from_vec(ids.clone(), ids.len(), k.device())?;
-                let (k, v) = (
-                    k.index_select(&ids, 0)?.to_device(&Device::Cpu)?,
-                    v.index_select(&ids, 0)?.to_device(&Device::Cpu)?,
-                );
-                for (j, block) in blocks.iter_mut().enumerate() {
-                    block
-                        .layers
-                        .push((layer, k.narrow(0, j, 1)?, v.narrow(0, j, 1)?));
-                }
+                gathered.push(k.index_select(&ids, 0)?);
+                gathered.push(v.index_select(&ids, 0)?);
+                layers.push(layer);
             }
         }
         let Some(recurrent) = self.cache().hybrid().export_recurrent_snapshot(snapshot)? else {
@@ -1843,12 +1841,46 @@ pub trait Pipeline:
             },
             None => None,
         };
-        disk.store.write(crate::prefix_store::PrefixWrite {
-            key: key_values,
-            blocks,
-            recurrent,
-            auxiliary,
-            ttl: seq.prefix_cache_ttl(),
+        gathered.extend(
+            recurrent
+                .into_iter()
+                .flat_map(|state| [state.conv, state.recurrent]),
+        );
+        let reads = inference_tensor::vulkan::read_to_host_later(&gathered)?;
+        let store = disk.store.clone();
+        let ttl = seq.prefix_cache_ttl();
+        std::thread::spawn(move || {
+            let read = || -> Result<(), inference_tensor::Error> {
+                let mut host = reads.finish()?.into_iter();
+                for layer in layers {
+                    let (Some(k), Some(v)) = (host.next(), host.next()) else {
+                        inference_tensor::bail!("a prefix layer's K/V read is missing");
+                    };
+                    for (j, block) in blocks.iter_mut().enumerate() {
+                        block
+                            .layers
+                            .push((layer, k.narrow(0, j, 1)?, v.narrow(0, j, 1)?));
+                    }
+                }
+                let mut recurrent = Vec::new();
+                while let (Some(conv), Some(state)) = (host.next(), host.next()) {
+                    recurrent.push(inference_nn::kv_cache::RecurrentSnapshotState {
+                        conv,
+                        recurrent: state,
+                    });
+                }
+                store.write(crate::prefix_store::PrefixWrite {
+                    key: key_values,
+                    blocks,
+                    recurrent,
+                    auxiliary,
+                    ttl,
+                });
+                Ok(())
+            };
+            if let Err(error) = read() {
+                tracing::warn!("Failed writing a recurrent prefix to the prefix store: {error}");
+            }
         });
         Ok(())
     }

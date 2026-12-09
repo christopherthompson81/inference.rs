@@ -843,6 +843,14 @@ impl Buffer {
     /// Starts reading `len` bytes at `at` as of the commands recorded so far, without waiting for them: the copy is
     /// submitted, and [`PendingRead::finish`] waits only for it, not for what is recorded after.
     pub fn read_later(&self, at: u64, len: usize) -> Result<PendingRead> {
+        let read = self.copy_later(at, len)?;
+        self.context.flush()?;
+        Ok(read)
+    }
+
+    /// As [`Self::read_later`], but the copy is only recorded: several reads then go out in one submit (the caller's
+    /// [`Context::flush`]) before any is finished.
+    pub fn copy_later(&self, at: u64, len: usize) -> Result<PendingRead> {
         let staging = Self::host(&self.context, len)?;
         self.context.record(|recorder| {
             recorder.copy(self.buffer, at, staging.buffer, 0, len as u64);
@@ -850,7 +858,6 @@ impl Buffer {
             staging.retain_in(recorder);
             Ok(())
         })?;
-        self.context.flush()?;
         Ok(PendingRead { staging, len })
     }
 

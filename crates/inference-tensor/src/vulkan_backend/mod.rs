@@ -679,6 +679,22 @@ pub(crate) fn write_from_host(writes: &[(&Tensor, &Tensor)]) -> Result<()> {
     Buffer::write_many(&context, &bytes, &regions).map_err(vk_err)
 }
 
+// a copy of `t`'s bytes recorded but not submitted, and the context to flush
+pub(crate) fn copy_later(
+    t: &Tensor,
+) -> Result<(
+    inference_vulkan::PendingRead,
+    Arc<inference_vulkan::Context>,
+)> {
+    let t = t.contiguous()?;
+    let (buffer, at) = bound(&t, t.dtype())?;
+    let size = t.dtype().size_in_bytes();
+    let read = buffer
+        .copy_later((at * size) as u64, t.elem_count() * size)
+        .map_err(vk_err)?;
+    Ok((read, t.device().as_vulkan_device()?.context.clone()))
+}
+
 pub(crate) fn read_u32_later(t: &Tensor) -> Result<inference_vulkan::PendingRead> {
     let (buffer, at) = bound(&t.contiguous()?, DType::U32)?;
     buffer

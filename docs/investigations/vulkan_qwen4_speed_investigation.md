@@ -1236,3 +1236,25 @@ So two thirds of the time is the cache reads, the shared stores and barriers che
 
 Prefill A/B (f16 cache, three ~12K prompts a round): master cf5e23b7c 3,012 / 2,918 tok/s, unrolled staging 3,183 /
 3,180 (+7%). Vulkan prefill ~3,180 tok/s, ~87% of CUDA's ~3,650.
+
+## Run 50 - 2026-12-09 06:13
+
+The host prefix store (8 GiB in memory, open by default) takes each recurrent prefix snapshot's new K/V blocks and
+recurrent state: `write_prefix_through` read them to the host one tensor at a time, K and V of each of Qwen4's 10
+attention layers and the conv and recurrent state of its 30 GDN layers, ~80 synchronous reads a snapshot, each a full
+drain on Vulkan. Now the gathers run on the device, `inference_tensor::vulkan::read_to_host_later` records every copy and
+submits them once (`Buffer::copy_later`), and a thread waits for them and hands the store its write; the device goes
+on with the prompt. Other devices read at once, as before. CPU and Vulkan suites pass.
+
+Prefill, four alternating passes (three ~12K prompts each; the card warmer than in Runs 46-49, so all lower):
+```
+sync snapshot reads (master + Run 49's kernel): 2,686 / 2,984 / 2,933 / 2,921  mean 2,881
+reads later, store on a thread:                 3,265 / 3,045 / 3,027 / 3,063  mean 3,100
+no host store (--prefix-cache-ram-gib 0):       3,048 / 3,058 / 3,050 / 3,069  mean 3,056
+```
+The store's cost is gone (+5-7%; a two-pass run before this read it at +4.5%, another at nothing: noise at this size).
+
+Side finding, not changed here: a prompt restored from the host store is not reused on Qwen4. Prompt A (~6K tokens), a
+12K prompt B evicting it from a 16K device cache, then A again: "Restored a prefix from the disk store blocks=200
+uploaded=50", then "reused=0 reason=checkpoint_unavailable cause=snapshot_beyond_match" (matched 3,200 tokens); A
+prefilled again in full. Same on the build before this change, same continuations.
