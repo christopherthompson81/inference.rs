@@ -1074,3 +1074,20 @@ master: -- 102.5 96.6 102.2     fill 128: 108.2 108.3 103.8 101.2
 ```
 ~100.4 -> ~105.4 (+5%). The greedy continuation differs from byte 237 (attention's partials combine in another order),
 both fluent. Next: hyper_inject_norm, the router.
+
+## Run 43 - 2026-12-09 01:53
+
+Two more of Run 42's slow small kernels, by the replay profile (GPU time a call, Qwen4 decode):
+- `hyper_inject_norm`: a decode step is 4 workgroups (its streams) of 256 threads summing 2,048 values through an
+  8-level shared-memory tree. Now 1,024 threads a workgroup, 4 values a thread, summed by subgroup then across the
+  subgroups in one shared pass: 7.6 -> 3.7 us (78 a token, ~-0.3 ms).
+- `moe_router`: each of the 8 picks rescanned a thread's experts in shared memory. Now a thread's selection values
+  sit in registers and a bitmask marks its picks (selection unchanged: ties to the lower expert): 10.1 -> 8.9 us. The
+  rest is the picks' chain of subgroup reductions and thread 0's tail; left there.
+
+Decode A/Bs (tok/s, four alternated rounds, the first master round lost to the log's tail):
+```
+fill (Run 42) vs + inject-norm:   fill -- 101.0 98.7 101.3     inject-norm 114.3 104.1 104.0 104.4
+master 44ab8a8fa vs all three:    master -- 98.2 103.2 98.0    all three 111.3 103.5 103.2 105.8
+```
+~99.8 -> ~106.0 for the three (+6%), ahead in every pair; this machine's spread is a few percent run to run.
