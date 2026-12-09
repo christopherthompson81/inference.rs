@@ -140,8 +140,8 @@ impl CausalMasker {
     /// Build a causal attention mask.
     ///
     /// - Returns `AttentionMask::None` for single-token decode.
-    /// - Returns `AttentionMask::CausalFlash` on CUDA+flash when
-    ///   `force_custom` is false (flash handles causality internally).
+    /// - Returns `AttentionMask::CausalFlash` on CUDA+flash and on Vulkan when
+    ///   `force_custom` is false (their kernels handle causality, the eager path builds the mask itself).
     /// - Returns `AttentionMask::Custom` with a real mask tensor otherwise.
     pub fn make_causal_mask(
         &self,
@@ -156,7 +156,12 @@ impl CausalMasker {
             return Ok(crate::attention::AttentionMask::None);
         }
 
-        if !cfg.force_custom && crate::utils::using_flash_attn() && input_ids.device().is_cuda() {
+        // Vulkan's prompt attention is causal in its kernels, and its eager attention builds the mask where it runs: a
+        // first chunk's dense mask (a 4,096-token chunk's 64 MB) need not be made and uploaded here
+        if !cfg.force_custom
+            && ((crate::utils::using_flash_attn() && input_ids.device().is_cuda())
+                || input_ids.device().is_vulkan())
+        {
             return Ok(crate::attention::AttentionMask::CausalFlash);
         }
 

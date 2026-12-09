@@ -1196,3 +1196,16 @@ inline uploads (master fedf5ff58): 2,591 / 2,593 tok/s (88-89% busy)
 +14%, more than the ~25 ms a chunk the scratch timer gave the gather (its timing missed what the main thread lost to it).
 Vulkan prefill ~2,965 tok/s against CUDA's ~3,650 (81%; 75% at Run 46). Left: the causal mask built at each prompt's
 start (~83 ms), the recurrent prefix snapshots' synchronizes (~2.5%), the attention kernel (68 vs 30 ms per 1K tokens).
+
+## Run 48 - 2026-12-09 05:11
+
+A prompt's first chunk built its dense causal mask on the host (`CausalMasker::make_causal_mask`: a 4,096-token chunk's
+64 MB of f32, then uploaded), ~83 ms with the GPU idle. Qwen4's QSA layers read it only as a layout flag, and Vulkan's
+prompt attention is causal in its kernels; `Sdpa::run_attention`'s eager path builds a mask from `CausalFlash` where it
+runs. Vulkan now gets `AttentionMask::CausalFlash` as CUDA under flash does. Greedy continuations identical (12K and
+short prompts); Vulkan suites (823) and the CPU suite pass.
+```
+gather ahead (master 11dfc6fa4): 2,804 / 2,828 tok/s (93-95% busy)
++ causal marker:                 3,050 / 3,035 tok/s (94-95% busy)
+```
++8%. Vulkan prefill ~3,042 tok/s, ~83% of CUDA's ~3,650.
