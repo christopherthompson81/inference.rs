@@ -1049,3 +1049,28 @@ token on the host. CUDA's continuation refuses token windows for the same reason
 lookahead either. Qwen3-8B chains (lease engaged, ~1,000 tail steps), but its eager decode already keeps the GPU 95%
 busy: no host gap to hide on this CPU. Lookahead would pay on a host-bound machine (a slower CPU) with a model without
 a token window; on this one, Qwen4 decode's remaining gap to CUDA is GPU time (Run 38) and its host cost per dispatch.
+
+## Run 42 - 2026-12-09 01:37
+
+Profile inside replayed steps (one command buffer, so no host-driven gaps in the per-dispatch times), Qwen4 decode,
+8.80 ms of GPU a token: attention (`paged_decode_stream_f16`) 41.7 us a layer, 0.42 ms a token, at ~400 positions;
+`hyper_inject_norm` 7.6 us x 78 (0.59 ms); `moe_router` 10.1 us x 40 (0.40 ms); the router-and-gate dot (257 x
+2048 f32) 5.5 us. CUDA's whole attention + QSA + cache is 0.27 ms (Run 26).
+
+`decode_attention_at_each_chunk` with Qwen4's shape (2 kv heads at 256, 16 query heads; stream + reduce, us):
+```
+positions   chunk 128   chunk 64   chunk 32   picked (fill 16)
+128-768       ~37         ~22       ~14-17     32 to 384, then 64
+1024          37.7        23.7       18.8      128
+4096          50.9        40.5       44.6      128
+```
+A chunk's cost is near flat in the context: a workgroup walks its positions serially (~0.27 us each), so narrower
+chunks pay until the GPU fills, and the reduce over many chunks catches up by 4K. The fill (16 workgroups) was set on
+the 780M; a discrete GPU now fills to 128, which picks the best chunk at every measured length for Qwen4 and for Gemma
+4's global layers (2 kv heads at 512), and 64 rather than the best 32 (28.0 vs 24.8 us) for Gemma 4's sliding layers
+past 1K (was 128, ~40 us). Decode A/B against master 44ab8a8fa (tok/s):
+```
+master: -- 102.5 96.6 102.2     fill 128: 108.2 108.3 103.8 101.2
+```
+~100.4 -> ~105.4 (+5%). The greedy continuation differs from byte 237 (attention's partials combine in another order),
+both fluent. Next: hyper_inject_norm, the router.

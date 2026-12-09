@@ -2562,11 +2562,14 @@ pub(crate) const PAGED_REDUCE_PUSH_BYTES: u32 = 3 * 4;
 // a kv head serves and those a value thread sums, and the cache's vec4 rows (x)
 const PAGED_CHUNK: usize = 64;
 // paged_decode_stream's positions a workgroup (its threads, halved down to the narrowest build while fewer workgroups
-// than PAGED_STREAM_FILL would cover the context), and the query heads a kv head and head it takes; on a 780M a
-// workgroup's chain of loads bounds a short context, and narrower chunks cost more past 16 workgroups
+// than the fill would cover the context), and the query heads a kv head and head it takes. A workgroup's chain of loads
+// bounds a call (a chunk's cost is near flat in the context), so narrower chunks pay until the GPU fills: on a 780M past
+// 16 workgroups they cost more; a 3090 at Qwen4's 2 kv heads of 256 runs a chunk of 128 in ~35 us, 64 in ~19, 32 in
+// ~11, best at 32 to 2K positions and at 64 by 4K, where the reduce over many chunks catches up
 const PAGED_STREAM_CHUNK: usize = 128;
 const PAGED_STREAM_MIN_CHUNK: usize = 32;
 const PAGED_STREAM_FILL: usize = 16;
+const PAGED_STREAM_FILL_DISCRETE: usize = 128;
 const PAGED_STREAM_GROUP: usize = 8;
 const PAGED_STREAM_MAX_HEAD: usize = 512;
 // the shared tiles' head size, sized for occupancy; decode and prefill have wide builds to 256 (Qwen3.5's)
@@ -3003,9 +3006,14 @@ impl Recorder<'_> {
         let chunk = if stream {
             stream_chunk.unwrap_or_else(|| {
                 let span = op.window.map_or(op.max_context, |w| w.min(op.max_context));
+                let fill = if self.context.unified {
+                    PAGED_STREAM_FILL
+                } else {
+                    PAGED_STREAM_FILL_DISCRETE
+                };
                 let mut chunk = PAGED_STREAM_CHUNK;
                 while chunk > PAGED_STREAM_MIN_CHUNK
-                    && span.div_ceil(chunk) * s.kv_heads * op.seqs < PAGED_STREAM_FILL
+                    && span.div_ceil(chunk) * s.kv_heads * op.seqs < fill
                 {
                     chunk /= 2;
                 }
