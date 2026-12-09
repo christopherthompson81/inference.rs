@@ -76,7 +76,7 @@ impl Engine {
         else {
             return Ok(());
         };
-        let restored = self.fill_imported_prefix(&imported, loaded, n_blocks * block_size);
+        let restored = self.fill_imported_prefix(&imported.fill, loaded, n_blocks * block_size);
         if let Ok(Some((snapshot, auxiliary))) = &restored {
             get_mut_arcmutex!(disk.kv_cache_manager).cache_imported_blocks(&imported, key);
             // owned by the key's last block, as a captured snapshot is
@@ -91,7 +91,7 @@ impl Engine {
         if restored?.is_some() {
             tracing::info!(
                 blocks = n_blocks,
-                uploaded = imported.len(),
+                uploaded = imported.fill.len(),
                 seconds = started.elapsed().as_secs_f64(),
                 "Restored a prefix from the disk store"
             );

@@ -1258,3 +1258,19 @@ Side finding, not changed here: a prompt restored from the host store is not reu
 12K prompt B evicting it from a 16K device cache, then A again: "Restored a prefix from the disk store blocks=200
 uploaded=50", then "reused=0 reason=checkpoint_unavailable cause=snapshot_beyond_match" (matched 3,200 tokens); A
 prefilled again in full. Same on the build before this change, same continuations.
+
+## Run 51 - 2026-12-09 06:45
+
+Question: why Run 50's restored prompt is not reused. Same A, B, A run (`restore.py`, 16K context, store on), debug
+logging for the scheduler, prefix cacher and store.
+
+The cache's block size is 32, not 16: the restore's 200 blocks are all of A (6,400 tokens), but the scheduler matched
+3,200 (100 blocks), and the snapshot the restore registered sits at 200 blocks, so the validator finds none at or below
+the match (`snapshot_beyond_match`). The hole: a finished request frees its blocks tail first, so B evicted A's last 50
+(`uploaded=50`). `allocate_imported_blocks` then took 50 fresh blocks from the free queue's head, which were A's next
+oldest, blocks 100-149: the restore evicted half of the prefix it was restoring.
+
+Fix: the import holds the prefix's still-cached blocks (`touch`) before taking fresh ones, and releases all of them
+tail first. Unit test `an_import_keeps_the_prefix_blocks_still_cached` (8 blocks, tail 2 evicted) matches 4 of 8
+without the hold, 8 with it. Same run on the fix: no "reused less" line, A again 0.81 s (2.52 s before), same
+continuation.
