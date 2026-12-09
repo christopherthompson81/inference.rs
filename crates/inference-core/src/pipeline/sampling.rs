@@ -8,10 +8,12 @@ use rand_isaac::Isaac64Rng;
 
 #[cfg(device_decode)]
 use super::execution::DeviceSync;
-#[cfg(feature = "cuda")]
-use crate::sampler::{CudaTop1BatchSubmission, CudaTopKBatchSubmission, Sampler};
 #[cfg(device_decode)]
-use crate::sampler::{DeviceSamplingKind, DeviceSamplingPlan};
+use crate::sampler::DeviceSamplingPlan;
+#[cfg(feature = "cuda")]
+use crate::sampler::{
+    CudaTop1BatchSubmission, CudaTopKBatchSubmission, DeviceSamplingKind, Sampler,
+};
 use crate::{
     prefix_cacher::PrefixCacheManagerV2,
     sampler::Logprobs,

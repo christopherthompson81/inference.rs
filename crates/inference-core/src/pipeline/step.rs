@@ -446,7 +446,7 @@ impl dyn Pipeline {
         let PagedForwards {
             mut outputs,
             batched_causal_logits,
-            #[cfg(feature = "cuda")]
+            #[cfg(device_decode)]
             mut batched_decode_launch,
             mut exec_duration,
         } = {
@@ -886,7 +886,10 @@ impl dyn Pipeline {
             let preserve_causal_generation = preserves_batch
                 || (decode_lookahead && (device.is_cuda() || decode_launch.is_some()));
             #[cfg(not(device_decode))]
-            let preserve_causal_generation = preserves_batch;
+            let preserve_causal_generation = {
+                let _ = decode_lookahead;
+                preserves_batch
+            };
             let result = forward
                 .output
                 .into_cpu_for_batch(input_seqs.len(), preserve_causal_generation)?;

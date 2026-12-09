@@ -58,7 +58,7 @@ mod admission;
 pub mod agent;
 #[cfg(feature = "cuda")]
 mod cuda_memory;
-#[cfg(any(feature = "cuda", test))]
+#[cfg(any(device_decode, test))]
 mod decode_completion;
 pub(crate) use agent::EngineParts;
 pub use agent::{

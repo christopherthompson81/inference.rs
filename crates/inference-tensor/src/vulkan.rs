@@ -525,8 +525,10 @@ impl PendingU32s {
     pub fn finish(self) -> Result<Vec<u32>> {
         let bytes = self.0.finish().map_err(crate::Error::wrap)?;
         Ok(bytes
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
             .collect())
     }
 }
