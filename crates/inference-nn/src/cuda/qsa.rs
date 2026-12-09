@@ -955,8 +955,8 @@ pub fn qsa_index_queries(
 
 /// QSA's indexer scores, `(rows, pools)` f32: for each query row of `q` (`(rows, heads, d)`, `rows_per_seq` rows a
 /// sequence) and each pool cell of its sequence in `cells` (`(seqs, pools)` u32), `scale` times the sum over heads of
-/// relu(q_h . key), each key a row of `keys` (`(cells, d)`, a single-head cache viewed as rows). CUDA reads the keys
-/// in place; other devices gather them and run the same sums as tensor ops.
+/// relu(q_h . key), each key a row of `keys` (`(cells, d)`, a single-head cache viewed as rows). CUDA and Vulkan read the
+/// keys in place; other devices gather them and run the same sums as tensor ops.
 pub fn qsa_scores(
     q: &Tensor,
     keys: &Tensor,
@@ -979,6 +979,13 @@ pub fn qsa_scores(
                 keys_hi: keys_hi.map(Tensor::contiguous).transpose()?,
             },
         );
+    }
+    if q.device().is_vulkan()
+        && let Some(hi) = keys_hi
+        && let Some(scores) =
+            inference_tensor::vulkan::qsa_scores(q, (keys, hi), cells, rows_per_seq, scale)?
+    {
+        return Ok(scores);
     }
     let (rows, heads, d) = q.dims3()?;
     let (seqs, pools) = cells.dims2()?;
@@ -1320,12 +1327,24 @@ mod tests {
         Ok(())
     }
 
-    // past several segments of pools: the segments' top k, then the row's, keep the reference's blocks and order
     #[cfg(feature = "cuda")]
     fn cuda_cells_past_a_segment_match_the_reference() -> Result<()> {
         let Ok(device) = Device::new_cuda(0) else {
             return Ok(());
         };
+        cells_past_a_segment_match_the_reference(&device)
+    }
+
+    #[test]
+    fn vulkan_cells_past_a_segment_match_the_reference() -> Result<()> {
+        let Ok(device) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        cells_past_a_segment_match_the_reference(&device)
+    }
+
+    // past several segments of pools: the segments' top k, then the row's, keep the reference's blocks and order
+    fn cells_past_a_segment_match_the_reference(device: &Device) -> Result<()> {
         const ROWS: usize = 6;
         const POOLS: usize = 20_000;
         const BUDGET: usize = 512;
@@ -1348,8 +1367,8 @@ mod tests {
         )?;
         let expected = qsa_select_cells(&scores, &positions, BUDGET, RATIO)?.to_vec2::<u32>()?;
         let actual = qsa_select_cells(
-            &scores.to_device(&device)?,
-            &positions.to_device(&device)?,
+            &scores.to_device(device)?,
+            &positions.to_device(device)?,
             BUDGET,
             RATIO,
         )?

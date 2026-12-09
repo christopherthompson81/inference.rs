@@ -1312,3 +1312,19 @@ CUDA's ~3,735.
 Next: the hyper-connection reads could skip the f32 copy altogether through `mul_mm_cm2_q8_0`, which decodes Q8_0
 tiles on the fly but takes f16 activations; f16 sits well above #620's q8_1 read, but it needs a KLD check against its
 f32 read (0.0329) before it replaces it.
+
+## Run 53 - 2026-12-09 08:10
+
+Question: can the hyper-connection reads' prompt batches skip the f32 copy (Run 52) and read the Q8_0 blocks directly
+through `mul_mm_cm2_q8_0`, which decodes tiles on the fly but takes f16 activations (`convert_f16`), f32 sums?
+
+Scratch switch (not kept): `unquantized_activation_forward` declined prompt batches on Vulkan, so they took the plain
+Q8_0 forward. KLD against a base written by master 4f28c6e3e's f32 read (perplexity example, `--kld-base-write`,
+wikitext-2 test, 40 chunks of 512, Qwen4 UD-IQ4_XS on Vulkan):
+```
+f32 read, rescored     KLD mean 0.00000  median 0.00000  p99 0.00004  same top-1 100.00%
+Q8_0 cm2, f16 acts     KLD mean 0.01354  median 0.00317  p99 0.15218  same top-1 95.61%
+```
+As costly as the 8-bit read #620 measured and rejected (~0.010 over the f32 read). Prefill too, two alternated passes:
+f32 read 3,640 / 3,578 tok/s, f16 read 3,304 / 3,273 (-9%: a convert pass and the cm2 kernel at these shapes, k
+8,192 into 256, against the coopmat f32 matmul). Dropped: the reads keep the device-dequantized f32 copy.

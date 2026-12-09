@@ -1170,6 +1170,26 @@ pub fn qsa_keep_bits(cells: &Tensor, n_kv: usize) -> Result<Tensor> {
     }
 }
 
+/// QSA's indexer scores, f32 `(rows, pools)`: for each f32 query row of `q` `(rows, heads, d)` (`rows_per_seq` a
+/// sequence) and each u32 pool cell of its sequence in `cells` `(seqs, pools)`, `scale` times the sum over heads of
+/// relu(q_h . key), the key's halves read in place from 16-bit `keys` and `keys_hi` rows. `None` where the kernel
+/// does not take the operands (more heads or wider rows than it holds, unaligned halves).
+pub fn qsa_scores(
+    q: &Tensor,
+    (keys, keys_hi): (&Tensor, &Tensor),
+    cells: &Tensor,
+    rows_per_seq: usize,
+    scale: f32,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::qsa_scores(q, (keys, keys_hi), cells, rows_per_seq, scale);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (q, keys, keys_hi, cells, rows_per_seq, scale);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 /// QSA's kept cells for each row of f32 `scores` `(rows, pools)` at its u32 position: the `k` best complete blocks of
 /// `ratio` cells then the tail, as u32 positions into `width` slots a row (as `inference_nn`'s `qsa_select_cells`).
 pub fn qsa_select_cells(

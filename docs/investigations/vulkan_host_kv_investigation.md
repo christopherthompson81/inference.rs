@@ -68,3 +68,101 @@ decode, 200 tokens       VRAM K/V      host K/V      host K/V + block cache
 ```
 Prefill unchanged (2,741 / 1,976 / 1,656 tok/s at 30K / 64K / 130K). Both gathered paths now sit within a few percent
 of VRAM, as CUDA's do (Run 99: +4%).
+
+## Run 4 - 2026-12-09 17:15
+
+Question: how does Vulkan's host K/V compare with CUDA's on the same model and prompts?
+
+Command: `hkv_cuda.sh` (scratch), the Run 1-3 build (`inference_hkv3`) without `--vulkan`, the same Qwen4-35B-A3B
+UD-IQ4_XS, q8 K/V, wikitext-2 train prompts from the same offsets, 200 tokens greedy. Vulkan columns from Runs 1-3.
+```
+prefill / decode tok/s     CUDA VRAM      CUDA host      Vulkan VRAM    Vulkan host
+70K load, 30K prompt       3,451 / 119.8  3,314 / 118.9  2,811 / 100.3  2,741 / 98.7
+70K load, 64K prompt       3,072 / 119.5  2,307 / 113.6  2,019 / 87.0   1,976 / 84.0
+262K load, 30K prompt      -              3,307 / 115.7  -              -
+262K load, 64K prompt      -              2,307 / 111.5  -              1,976 / -
+262K load, 130K prompt     -              1,870 / 111.7  -              1,656 / 68.0
+```
+Findings:
+- Against its own VRAM cache, Vulkan's host K/V costs less than CUDA's: prefill -2% at 64K (pages staged once a
+  chunk) where CUDA's loses 25% (its gathered prefill reads kept blocks over the bus through the shared gather);
+  decode -3% on both.
+- The gap to CUDA is not the offload: Vulkan with its cache in VRAM is already 35% behind on the 64K prefill and 27%
+  on decode. CUDA's decode stays flat with context (119.8 at 30K, 111.7 at 130K on the host), Vulkan's falls with it
+  (100.3, 87.0, 68.0): a per-step cost linear in context, which QSA's fixed kept-cell budget leaves only in the
+  indexer's scoring of every key (CUDA's #1117 indexer kernels) and the decode's top-k over its scores.
+- CUDA's long prefill could take Vulkan's staging: a 64K prompt's host prefill at 2,307 against 3,072 in VRAM.
+
+Next: profile Vulkan decode at 30K vs 130K to confirm where the context-linear time goes (indexer score, top-k).
+
+## Run 5 - 2026-12-09 18:00
+
+Question: where does Vulkan decode's context-linear time (Run 4) go?
+
+Command: `decprof_ctx.sh` (scratch): `INFERENCE_VULKAN_PROFILE=1`, 262K host K/V load, q8, 1,000 tokens greedy after a
+30K and a 130K prompt; `dec_cats.py` sums the profile's pure-decode windows per token.
+```
+GPU per decode token              30K prompt    130K prompt
+total                             10.0 ms       15.0 ms
+matmul_f32_dot (indexer scores)   1.04          3.34
+qsa_select_cells (top-k)          0.32          1.38
+widen_f16 + copy_b16 + index_b32  small         0.93
+```
+A 130K window: 4.64 s of GPU in 5.0 s (idle between batches 0.36 s), so decode is GPU-bound; the wall's larger gap in
+the first parse was the run's trailing idle window. The context-linear ~5 ms is the indexer: off CUDA,
+`scores_gemm` gathers every pooled key (`index_select` of both halves, a `cat`, f16 widened to f32) and runs an f32
+GEMV per layer (`m=4 n=32768 k=128`, 292 us each, ~57 GB/s), then the top-k over 32,768 scores (138 us a layer).
+CUDA's `qsa_scores` reads the f16 keys in place (8 MB a layer at 130K, ~10 us at bandwidth).
+
+Change (branch `perf/vulkan-qsa-scores`): `qsa_scores.comp`, a thread a pool cell, the query rows' heads in shared
+memory, the key's two 16-bit halves (f16 or bf16) read in place; `inference_nn`'s `qsa_scores` takes it on Vulkan, and
+QSA scores under 16 rows through it as on CUDA. Test `vulkan_qsa_scores_match_the_gathered_sums` (both key types, keys
+viewed past their buffer's start, two rows a sequence).
+
+Results, 262K host K/V load, q8 (`qs_ab.sh`, `qs_ab2.sh`; tok/s prefill / decode):
+```
+                                   Run 3 build       fused scores
+30K prompt, 200 tokens             2,770 / 102.6     2,782 / 110.1  (+7% decode)
+64K prompt, 200 tokens             1,971 / 86.6      1,950 / 98.9   (+14%)
+130K prompt, 200 tokens            1,669 / 67.8      1,629 / 62.0   (outlier, below)
+130K alone, 1000 tokens, round 1   1,644 / 69.1      1,539 / 83.1
+130K alone, 1000 tokens, round 2   1,610 / 65.2      1,635 / 93.2   (mean +31%)
+profiled, 1000 tokens              GPU 15.0 ms/tok   11.8 ms/tok
+```
+The 200-token 130K reading was the only one below the old build; the alternated 1000-token pairs and the profile
+agree on +28-31%. `qsa_scores_f16` takes ~20 us a layer at 130K (was 292 us GEMV plus ~95 us of gather, cat and
+widen). Prefill unchanged within noise (its 2048-row chunks keep the GEMM).
+
+What is left context-linear: `qsa_select_cells` at 1.37 ms a token at 130K (138 us a layer over 32,768 scores): one
+workgroup a query row, so a decode step's selection runs on one SM of 82. CUDA at 130K decodes at 111.7 tok/s; Vulkan
+now ~88. Next: split the decode top-k across workgroups.
+
+## Run 6 - 2026-12-09 20:30
+
+Question: can the decode top-k (Run 5's last context-linear cost) leave its one workgroup a row?
+
+Change: `qsa_select_cells.comp` takes CUDA's two passes past 8,192 pools (`QSA_SELECT_SEGMENT`): a workgroup a
+(segment, row) keeps the segment's top `k` scores and blocks in block order (-inf past the visible ones), then a
+workgroup a row selects over the `segments * k` candidates (the same blocks and order, as every block of the row's top
+k is in its segment's). The radix histogram counts into eight copies, a warp's by its index (the scores share their
+top bits, so one copy serialized the atomics). Only under 64 rows (`QSA_SELECT_SPLIT_ROWS`): a prompt chunk's rows
+already fill the GPU, and the extra pass cost its 64K prefill ~4% (below). Test
+`vulkan_cells_past_a_segment_match_the_reference` (CUDA's case, now shared: 20,000 pools, ties, a padding row).
+```
+262K host K/V, q8, 130K prompt alone,      fused scores      + split select
+1000 tokens, alternated (`sel_ab.sh`)      89.2 / 80.5       104.7 / 103.2   (+22%)
+profiled GPU per decode token, 30K / 130K  9.5 / 11.8 ms     9.6 / 10.2 ms
+qsa_select_cells at 130K                   1.37 ms/tok       0.60 ms/tok
+prefill, split ungated vs under 64 rows    64K: 1,900 / 1,880 vs 1,970 / 1,976; 130K: 1,663 / 1,652 vs 1,643 / 1,641
+```
+Series on the split build, one fresh server, 200 tokens (prefill / decode tok/s), against Run 4's CUDA host K/V:
+```
+            Vulkan, Run 3     Vulkan now        CUDA host K/V
+30K         2,741 / 98.7      2,667 / 109.9     3,307 / 115.7
+64K         1,976 / 84.0      1,970 / 99.9      2,307 / 111.5
+130K        1,656 / 68.0      1,643 / 94-104    1,870 / 111.7
+```
+Decode now loses ~6% from 30K to 130K (CUDA ~4%); what is left of the gap to CUDA is the fixed per-token cost
+(9.6 ms of GPU at 30K against CUDA's ~8.6 ms a token), not context. One suite run hung in
+`inference-vulkan`'s `memory::tests::two_streams_record_at_once` (44 min, GPU idle) and failed
+`vulkan_quantized_cache_scores_as_its_dequantized_rows` once; both pass alone and in a rerun of the whole suite.
