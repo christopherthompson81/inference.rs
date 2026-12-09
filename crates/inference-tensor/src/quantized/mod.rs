@@ -128,6 +128,9 @@ pub struct QVulkanStorage {
     device: crate::VulkanDevice,
     #[cfg(feature = "vulkan")]
     gpu: std::sync::OnceLock<std::sync::Arc<inference_vulkan::Buffer>>,
+    // every row's index, which a dequantize on the device gathers
+    #[cfg(feature = "vulkan")]
+    rows: std::sync::OnceLock<Tensor>,
 }
 
 impl QVulkanStorage {
@@ -141,6 +144,8 @@ impl QVulkanStorage {
             device: device.clone(),
             #[cfg(feature = "vulkan")]
             gpu: std::sync::OnceLock::new(),
+            #[cfg(feature = "vulkan")]
+            rows: std::sync::OnceLock::new(),
         }
     }
 
@@ -181,6 +186,7 @@ impl QVulkanStorage {
             blocks,
             device: device.clone(),
             gpu,
+            rows: std::sync::OnceLock::new(),
         })
     }
 
@@ -229,6 +235,27 @@ impl QVulkanStorage {
     #[cfg(not(feature = "vulkan"))]
     fn embedding(&self, _: &Tensor, _: usize, _: usize) -> Result<Option<crate::VulkanStorage>> {
         Ok(None)
+    }
+
+    // the weight's floats, `rows x cols`, dequantized on the device: every row gathered as an embedding
+    #[cfg(feature = "vulkan")]
+    fn dequantize_on_device(
+        &self,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Option<crate::VulkanStorage>> {
+        if vulkan_block_type(self.blocks.dtype()).is_none() {
+            return Ok(None);
+        }
+        let ids = match self.rows.get() {
+            Some(ids) => ids,
+            None => {
+                let device = crate::Device::Vulkan(self.device.clone());
+                let ids = Tensor::arange(0u32, u32::try_from(rows)?, &device)?;
+                self.rows.get_or_init(|| ids)
+            }
+        };
+        self.embedding(ids, rows, cols)
     }
 
     // `xs` times this `shape` weight transposed, where a Vulkan kernel takes the type, dtype and row count
@@ -1001,6 +1028,22 @@ impl QTensor {
                 none,
                 false,
             ));
+        }
+        // on the GPU, not the host's blocks decoded and their floats uploaded each call
+        #[cfg(feature = "vulkan")]
+        if let (QStorage::Vulkan(storage), Device::Vulkan(_)) = (&self.storage, device)
+            && let Some(&cols) = self.shape.dims().last()
+            && cols > 0
+            && let Some(floats) =
+                storage.dequantize_on_device(self.shape.elem_count() / cols, cols)?
+        {
+            return crate::tensor::from_storage(
+                Storage::Vulkan(floats),
+                self.shape.clone(),
+                none,
+                false,
+            )
+            .to_device(device);
         }
         let storage = self.storage.dequantize(self.shape.elem_count())?;
         crate::tensor::from_storage(storage, self.shape.clone(), none, false).to_device(device)
@@ -2052,6 +2095,38 @@ mod vulkan_storage_tests {
                     (g - w).abs() <= 1e-5 * w.abs().max(1.0),
                     "{dtype:?}: {g} vs {w}"
                 );
+            }
+        }
+        Ok(())
+    }
+
+    // a weight dequantized on the device holds the CPU's floats, twice over the cached row ids
+    #[test]
+    fn a_vulkan_dequantize_runs_on_the_device_as_the_cpu_does() -> Result<()> {
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let w = Tensor::randn(0f32, 1., (40, 512), &Device::Cpu)?;
+        for dtype in [GgmlDType::Q8_0, GgmlDType::Q4K, GgmlDType::Q6K] {
+            let on_vulkan = QTensor::quantize(&w.to_device(&vk)?, dtype)?;
+            let want = QTensor::quantize(&w, dtype)?
+                .dequantize(&Device::Cpu)?
+                .to_vec2::<f32>()?;
+            for _ in 0..2 {
+                let got = on_vulkan.dequantize(&vk)?;
+                assert!(got.device().is_vulkan(), "{dtype:?}");
+                assert_eq!(got.dims(), &[40, 512]);
+                for (g, w) in got
+                    .to_vec2::<f32>()?
+                    .iter()
+                    .flatten()
+                    .zip(want.iter().flatten())
+                {
+                    assert!(
+                        (g - w).abs() <= 1e-5 * w.abs().max(1.0),
+                        "{dtype:?}: {g} vs {w}"
+                    );
+                }
             }
         }
         Ok(())
