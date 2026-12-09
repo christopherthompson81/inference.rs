@@ -926,6 +926,154 @@ fn vulkan_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
     Ok(())
 }
 
+// QSA's kept cells on the matrix cores, f16 and q8 caches: each of a prompt chunk's last rows attends to its own kept
+// cells (aligned groups of four positions, then its tail), gathered (read in place through its block-table row) and
+// masked (the cells as each row's kept bits over the whole context)
+#[test]
+fn vulkan_qsa_rows_attend_their_kept_cells() -> Result<()> {
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    const BLOCK: usize = 16;
+    const KV_HEADS: usize = 2;
+    const HEADS: usize = 16;
+    const HEAD: usize = 256;
+    const CONTEXT: usize = 1500;
+    const ROWS: usize = 24;
+    const RATIO: usize = 4;
+    const KEPT_GROUPS: usize = 40;
+    let group = HEADS / KV_HEADS;
+    let width = KEPT_GROUPS * RATIO + RATIO - 1;
+    let max_blocks = CONTEXT.div_ceil(BLOCK);
+    let blocks = max_blocks + 3;
+    let table: Vec<u32> = (0..max_blocks as u32)
+        .map(|b| (b * 7 + 3) % blocks as u32)
+        .collect();
+    let slots: Vec<i64> = (0..CONTEXT)
+        .map(|t| (table[t / BLOCK] as usize * BLOCK + t % BLOCK) as i64)
+        .collect();
+    let k = Tensor::randn(0f32, 1., (CONTEXT, KV_HEADS, HEAD), &Device::Cpu)?;
+    let v = Tensor::randn(0f32, 1., (CONTEXT, KV_HEADS, HEAD), &Device::Cpu)?;
+    let q = Tensor::randn(0f32, 1., (ROWS, HEADS, HEAD), &Device::Cpu)?;
+    let scale = 1.0 / (HEAD as f32).sqrt();
+    // row r at position len - 1: every 5th complete group from an offset, then the tail
+    let mut cells = vec![0u32; ROWS * width];
+    let mut kept = vec![0u32; ROWS];
+    for r in 0..ROWS {
+        let len = CONTEXT - ROWS + r + 1;
+        let complete = len / RATIO;
+        let mut row: Vec<u32> = (0..KEPT_GROUPS)
+            .map(|i| (r + i * 5) % complete)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .flat_map(|g| (0..RATIO).map(move |m| (g * RATIO + m) as u32))
+            .collect();
+        row.extend((complete * RATIO..len).map(|p| p as u32));
+        kept[r] = row.len() as u32;
+        // past the kept cells, the first one again (as QSA's selection pads)
+        row.resize(width, row[0]);
+        cells[r * width..(r + 1) * width].copy_from_slice(&row);
+    }
+    let tables = Tensor::from_vec(table.repeat(ROWS), (ROWS, max_blocks), &Device::Cpu)?;
+    let cells_t = Tensor::from_vec(cells.clone(), (ROWS, width), &Device::Cpu)?;
+    let kept_t = Tensor::new(kept.as_slice(), &Device::Cpu)?;
+    let on = |t: &Tensor| t.to_device(&vk);
+    let cpu_slots = Tensor::new(slots.as_slice(), &Device::Cpu)?;
+    for bits in [None, Some(8u32)] {
+        let (kv, vv) = match bits {
+            Some(b) => {
+                let fake = |t: &Tensor| -> Result<Tensor> {
+                    let values = fake_quantize(&t.flatten_all()?.to_vec1::<f32>()?, b);
+                    Tensor::from_vec(values, t.shape(), &Device::Cpu)
+                };
+                (fake(&k)?, fake(&v)?)
+            }
+            // the cache rounds to f16
+            None => (
+                k.to_dtype(DType::F16)?.to_dtype(DType::F32)?,
+                v.to_dtype(DType::F16)?.to_dtype(DType::F32)?,
+            ),
+        };
+        let (kv, vv) = (kv.to_vec3::<f32>()?, vv.to_vec3::<f32>()?);
+        let qs = q.to_vec3::<f32>()?;
+        let mut want = vec![0f32; ROWS * HEADS * HEAD];
+        for r in 0..ROWS {
+            let row = &cells[r * width..r * width + kept[r] as usize];
+            for h in 0..HEADS {
+                let kvh = h / group;
+                let scores: Vec<f32> = row
+                    .iter()
+                    .map(|&p| {
+                        let key = &kv[p as usize][kvh];
+                        qs[r][h].iter().zip(key).map(|(a, b)| a * b).sum::<f32>() * scale
+                    })
+                    .collect();
+                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+                let sum: f32 = e.iter().sum();
+                for (&p, w) in row.iter().zip(&e) {
+                    let value = &vv[p as usize][kvh];
+                    for d in 0..HEAD {
+                        want[(r * HEADS + h) * HEAD + d] += w / sum * value[d];
+                    }
+                }
+            }
+        }
+        let want = Tensor::from_vec(want, (ROWS, HEADS, HEAD), &Device::Cpu)?;
+        let (kc, vc) = match bits {
+            Some(b) => {
+                let rows = Tensor::zeros(
+                    (blocks, KV_HEADS, BLOCK, crate::kv_quant::row_bytes(HEAD, b)),
+                    DType::U8,
+                    &vk,
+                )?;
+                (rows.clone(), rows.zeros_like()?)
+            }
+            None => (
+                Tensor::zeros((blocks, KV_HEADS, HEAD / 8, BLOCK, 8), DType::F16, &vk)?,
+                Tensor::zeros((blocks, KV_HEADS, HEAD, BLOCK), DType::F16, &vk)?,
+            ),
+        };
+        reshape_and_cache(&on(&k)?, &on(&v)?, None, None, &kc, &vc, &on(&cpu_slots)?)?;
+        let got =
+            inference_tensor::vulkan::qsa_rows_attention(&inference_tensor::vulkan::QsaRows {
+                q: &on(&q)?,
+                key_cache: &kc,
+                value_cache: &vc,
+                block_tables: &on(&tables)?,
+                cells: &on(&cells_t)?,
+                kept: &on(&kept_t)?,
+                scale,
+            })?;
+        let Some(got) = got else {
+            eprintln!("skipping: no cm2 kernels on this device");
+            return Ok(());
+        };
+        let masked =
+            inference_tensor::vulkan::paged_prefill(&inference_tensor::vulkan::PagedPrefill {
+                window: None,
+                q: &on(&q)?,
+                key_cache: &kc,
+                value_cache: &vc,
+                block_table: &Tensor::new(table.as_slice(), &vk)?,
+                context: CONTEXT,
+                scale,
+                keep: Some(&inference_tensor::vulkan::qsa_keep_bits(
+                    &on(&cells_t)?,
+                    CONTEXT,
+                )?),
+            })?;
+        for (name, got) in [("gathered", got), ("masked", masked)] {
+            let diff = max_diff(&got.to_device(&Device::Cpu)?, &want)?;
+            assert!(
+                diff <= QUANT_PREFILL_TOLERANCE,
+                "{bits:?} {name}: max diff {diff}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn quantized_cache_case(vk: &Device, head: usize) -> Result<()> {
     const BLOCK: usize = 16;
     const KV_HEADS: usize = 2;

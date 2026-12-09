@@ -428,7 +428,8 @@ pub(crate) struct CoopKernels {
     mul_mm_cm2: Vec<Option<Pipeline>>,
     // the f16-cache, 256-wide-head prompt attention on NV_cooperative_matrix2
     // f16 caches, then quantized ones
-    paged_prefill_cm2: Option<[Pipeline; 2]>,
+    // the f16 and quantized prompt attentions, then QSA's gathered rows over each
+    paged_prefill_cm2: Option<[Pipeline; 4]>,
     // by BlockType, where the device has int8 matrix cores in RDNA3's layout: the prompt matmul on them, and the
     // many-route expert matmul
     mul_mmq_cm: Vec<Option<Pipeline>>,
@@ -829,6 +830,17 @@ impl CoopKernels {
                     name,
                 ));
             }
+            for (spirv, name) in [
+                (shaders::QSA_ROWS_CM2, "qsa_rows_cm2"),
+                (shaders::QSA_ROWS_CM2_QUANT, "qsa_rows_cm2_quant"),
+            ] {
+                specs.push(PipelineSpec::new(
+                    spirv,
+                    ops::QSA_ROWS_BINDINGS,
+                    ops::QSA_ROWS_PUSH_BYTES,
+                    name,
+                ));
+            }
         }
         let mut built = Pipeline::build_all(device, cache, &specs)?.into_iter();
         let mut take = |n: usize| built.by_ref().take(n).collect::<Vec<_>>();
@@ -880,8 +892,8 @@ impl CoopKernels {
                 moe_mm_cm2[ty as usize] = Some(take(4).try_into().ok().expect("four tile widths"));
             }
         }
-        let paged_prefill_cm2: Option<[Pipeline; 2]> =
-            cm2.then(|| take(2).try_into().ok().expect("two cm2 prefill pipelines"));
+        let paged_prefill_cm2: Option<[Pipeline; 4]> =
+            cm2.then(|| take(4).try_into().ok().expect("four cm2 prefill pipelines"));
         Ok(Self {
             mul_mmc,
             mul_mmcl,
@@ -927,7 +939,18 @@ impl CoopKernels {
 
     /// The cm2 prompt attention, where the device has it, for an f16 cache of 256-wide heads.
     pub(crate) fn paged_prefill_cm2(&self, shape: ops::CacheShape) -> Option<&Pipeline> {
-        let [f16, quant] = self.paged_prefill_cm2.as_ref()?;
+        let [f16, quant, ..] = self.paged_prefill_cm2.as_ref()?;
+        if shape.head_size != ops::PREFILL_CM2_HEAD {
+            return None;
+        }
+        match shape.quant {
+            Some(_) => Some(quant),
+            None => shape.f16.then_some(f16),
+        }
+    }
+
+    pub(crate) fn qsa_rows_cm2(&self, shape: ops::CacheShape) -> Option<&Pipeline> {
+        let [.., f16, quant] = self.paged_prefill_cm2.as_ref()?;
         if shape.head_size != ops::PREFILL_CM2_HEAD {
             return None;
         }

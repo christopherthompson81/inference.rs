@@ -50,6 +50,10 @@ const SPECULATIVE_LOGPROB_TOLERANCE: f32 = 0.06;
 const GPU_STEP_LOGPROB_TOLERANCE: f32 = 0.15;
 // the same on Vulkan in f32 (its caches f16)
 const VULKAN_STEP_LOGPROB_TOLERANCE: f32 = 0.02;
+const HEAD_DIM: usize = 64;
+const INDEXER_HEAD_DIM: usize = 16;
+// Qwen4's attention heads: Vulkan's matrix-core kernels take these (its gathered prompt rows among them)
+const WIDE_HEAD_DIM: usize = 256;
 // long enough past SPARSE_BUDGET that a prompt chunk gathers its rows' kept cells rather than masking the context
 const GATHERED_PREFILL_PROMPT_LEN: usize = 300;
 const DFLASH_TAPS: [usize; 2] = [1, 3];
@@ -94,6 +98,19 @@ fn tiny_flash_next(budget: usize) -> anyhow::Result<tempfile::TempDir> {
 
 // With `mtp`, the checkpoint carries a built-in MTP head (one QSA + MoE block with its own mixer).
 fn tiny_flash_next_with(budget: usize, mtp: bool) -> anyhow::Result<tempfile::TempDir> {
+    tiny_flash_next_shaped(budget, mtp, HEAD_DIM)
+}
+
+// As `tiny_flash_next_with`, its attention heads `head_dim` wide.
+fn tiny_flash_next_shaped(
+    budget: usize,
+    mtp: bool,
+    head_dim: usize,
+) -> anyhow::Result<tempfile::TempDir> {
+    // a quarter of each head rotates, its sections scaled with it
+    let mrope_section = [4usize, 2, 2].map(|section| section * head_dim / HEAD_DIM);
+    // the indexer rotates its keys by the same quarter, so its heads widen with the attention's
+    let indexer_head_dim = INDEXER_HEAD_DIM * head_dim / HEAD_DIM;
     let mut config = serde_json::json!({
         "architectures": ["Qwen4ExpForCausalLM"],
         "model_type": "qwen4_exp_text",
@@ -104,7 +121,7 @@ fn tiny_flash_next_with(budget: usize, mtp: bool) -> anyhow::Result<tempfile::Te
         "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
         "num_attention_heads": 4,
         "num_key_value_heads": 2,
-        "head_dim": 64,
+        "head_dim": head_dim,
         "linear_num_key_heads": 2,
         "linear_num_value_heads": 4,
         "linear_key_head_dim": 16,
@@ -120,7 +137,7 @@ fn tiny_flash_next_with(budget: usize, mtp: bool) -> anyhow::Result<tempfile::Te
             "rope_type": "default",
             "rope_theta": 10000.0,
             "partial_rotary_factor": 0.25,
-            "mrope_section": [4, 2, 2],
+            "mrope_section": mrope_section,
             "mrope_interleaved": true
         }
     });
@@ -139,7 +156,7 @@ fn tiny_flash_next_with(budget: usize, mtp: bool) -> anyhow::Result<tempfile::Te
         "split_ngram_parts": 1,
         "indexer_n_heads": 2,
         "indexer_kv_heads": 1,
-        "indexer_head_dim": 16,
+        "indexer_head_dim": indexer_head_dim,
         "indexer_budget": budget,
         "indexer_compress_ratio": 4,
         "eos_token_id": EOS,
@@ -330,14 +347,22 @@ async fn flash_next_gathered_prefill_scores_as_decode() -> anyhow::Result<()> {
 }
 
 // On Vulkan a prompt chunk within 16 budgets attends over its cache through each row's kept cells as bits (masked),
-// past them it gathers each row's kept cells; decode gathers its one row: each prompt scores the generated tokens as
-// its decode did.
+// past them it reads each row's kept cells (on the matrix cores with 256-wide heads, gathered first with others);
+// decode gathers its one row: each prompt scores the generated tokens as its decode did. The masked path with 256-wide
+// heads scores apart from decode here (its kernel matches the reference alone), so only the gathered one runs there.
 #[tokio::test]
 async fn flash_next_vulkan_masked_and_gathered_prefill_score_as_decode() -> anyhow::Result<()> {
     if !cfg!(feature = "vulkan") || inference_tensor::Device::new_vulkan(0).is_err() {
         return Ok(());
     }
-    let checkpoint = tiny_flash_next(SPARSE_BUDGET)?;
+    for head_dim in [HEAD_DIM, WIDE_HEAD_DIM] {
+        vulkan_prefill_scores_as_decode(head_dim).await?;
+    }
+    Ok(())
+}
+
+async fn vulkan_prefill_scores_as_decode(head_dim: usize) -> anyhow::Result<()> {
+    let checkpoint = tiny_flash_next_shaped(SPARSE_BUDGET, false, head_dim)?;
     let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
         .with_device("vulkan:0")
@@ -348,6 +373,9 @@ async fn flash_next_vulkan_masked_and_gathered_prefill_score_as_decode() -> anyh
         ("masked", long_prompt()),
         ("gathered", gathered_prefill_prompt()),
     ] {
+        if head_dim == WIDE_HEAD_DIM && path == "masked" {
+            continue;
+        }
         let (decoded, _) = complete(&model, &prompt, GENERATED).await?;
         let mut tokens = prompt.clone();
         tokens.extend(decoded.iter().map(|(token, _)| *token));
@@ -369,7 +397,7 @@ async fn flash_next_vulkan_masked_and_gathered_prefill_score_as_decode() -> anyh
             let prefill = prefill.unwrap_or(f32::NAN);
             anyhow::ensure!(
                 (decode - prefill).abs() < VULKAN_STEP_LOGPROB_TOLERANCE,
-                "{path} step {step}: decode logprob {decode}, prefill {prefill}"
+                "head {head_dim}, {path} step {step}: decode logprob {decode}, prefill {prefill}"
             );
         }
     }

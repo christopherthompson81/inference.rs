@@ -26,9 +26,9 @@ pub use ops::{
     FlashAttn, GatedRmsNorm, GdnRecurrence, HYPER_INJECT_NORM_MAX_HIDDEN, Hyper, HyperInjectNorm,
     HyperOp, MOE_SKIP_ROUTE, MatMul, MatOperand, MatVecExact, MoeMatVec, NVFP4_BITS, PagedDecode,
     PagedPrefill, PagedRowsWrite, PagedWrite, Penalize, QsaCacheInvalidate, QsaCachePhase,
-    QsaCachePlan, QsaDecodePlan, QsaGather, QsaGatherCached, QsaKeepBits, QsaScores,
-    QsaSelectCells, QsaSelectSegments, RankedDraw, RankedTopK, RelPosAttn, Rope, RopeRows, Router,
-    RouterFn, RowNorm, RowNormMode, RowOp, Rows, ScanStep, Select, ShortConvStep,
+    QsaCachePlan, QsaDecodePlan, QsaGather, QsaGatherCached, QsaKeepBits, QsaRowsAttention,
+    QsaScores, QsaSelectCells, QsaSelectSegments, RankedDraw, RankedTopK, RelPosAttn, Rope,
+    RopeRows, Router, RouterFn, RowNorm, RowNormMode, RowOp, Rows, ScanStep, Select, ShortConvStep,
 };
 pub use stream::Retained;
 

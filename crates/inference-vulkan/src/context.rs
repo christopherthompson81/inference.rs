@@ -457,6 +457,13 @@ impl Context {
     }
 
     /// Whether f32 matmuls run on the device's matrix cores, multiplying their inputs rounded to f16.
+    /// Whether QSA's gathered rows run on the matrix cores ([`crate::QsaRowsAttention`]) over caches of `shape`.
+    pub fn takes_qsa_rows(&self, shape: crate::CacheShape) -> bool {
+        self.coop
+            .as_ref()
+            .is_some_and(|coop| coop.qsa_rows_cm2(shape).is_some())
+    }
+
     pub fn has_matrix_cores(&self) -> bool {
         self.coop.is_some()
     }
