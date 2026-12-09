@@ -382,6 +382,7 @@ impl Pipeline {
             self.push_bytes as usize,
             "a dispatch pushes its pipeline's constants whole"
         );
+        let prepare = crate::stream::time(crate::stream::HostPhase::Prepare);
         let infos: Vec<_> = buffers
             .iter()
             .map(|&buffer| {
@@ -412,7 +413,11 @@ impl Pipeline {
                 std::ffi::CString::new(self.name).unwrap_or_default(),
             )
         });
+        drop(prepare);
+        let hazards = crate::stream::time(crate::stream::HostPhase::Hazards);
         recorder.order_dispatch(buffers, self.writes, !ordered);
+        drop(hazards);
+        let _commands = crate::stream::time(crate::stream::HostPhase::Commands);
         // SAFETY: the command buffer is recording, and the descriptors' buffers outlive the submit (its caller waits)
         unsafe {
             if let Some((labels, name)) = &label {
@@ -421,11 +426,14 @@ impl Pipeline {
                     &vk::DebugUtilsLabelEXT::default().label_name(name),
                 );
             }
+            let t = crate::stream::time(crate::stream::HostPhase::Bind);
             context.device.cmd_bind_pipeline(
                 recorder.buffer,
                 vk::PipelineBindPoint::COMPUTE,
                 self.pipeline,
             );
+            drop(t);
+            let t = crate::stream::time(crate::stream::HostPhase::Descriptors);
             context.push_descriptor.cmd_push_descriptor_set(
                 recorder.buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -433,6 +441,8 @@ impl Pipeline {
                 0,
                 &writes,
             );
+            drop(t);
+            let t = crate::stream::time(crate::stream::HostPhase::Constants);
             context.device.cmd_push_constants(
                 recorder.buffer,
                 self.layout,
@@ -440,14 +450,18 @@ impl Pipeline {
                 0,
                 push,
             );
+            drop(t);
+            let t = crate::stream::time(crate::stream::HostPhase::Dispatch);
             context
                 .device
                 .cmd_dispatch(recorder.buffer, groups[0], groups[1], groups[2]);
+            drop(t);
             if let Some((labels, _)) = &label {
                 labels.cmd_end_debug_utils_label(recorder.buffer);
             }
         }
         recorder.dispatches.set(recorder.dispatches.get() + 1);
+        crate::stream::count_phase_dispatch();
         recorder.profile(self.name);
     }
 

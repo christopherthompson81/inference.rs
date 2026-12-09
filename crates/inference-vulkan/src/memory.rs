@@ -43,12 +43,44 @@ const STAGING_BYTES: usize = 64 << 20;
 // an allocation back in the pool, and when it came back
 type PoolEntry = (std::time::Instant, Arc<Held>);
 
+// the pool's classes hashed by a multiply: a few dozen keys, looked up on every allocation and free
+#[derive(Default)]
+struct ClassHasher(u64);
+
+impl std::hash::Hasher for ClassHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u8(&mut self, v: u8) {
+        self.write_u64(u64::from(v));
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0 ^ v)
+            .wrapping_mul(CLASS_HASH_MUL)
+            .rotate_left(CLASS_HASH_ROTATE);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+// a 64-bit odd constant (the golden ratio's), and a rotation that brings the multiply's high bits down
+const CLASS_HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
+const CLASS_HASH_ROTATE: u32 = 29;
+
+type ClassMap = HashMap<(bool, u64), Vec<PoolEntry>, std::hash::BuildHasherDefault<ClassHasher>>;
+
 /// Buffers nothing references any longer, by placement and capacity, for new ones to reuse: a Vulkan allocation costs
 /// tens of microseconds, and a model step allocates hundreds of short-lived tensors.
 #[derive(Default)]
 pub(crate) struct BufferPool {
     // oldest first in each class
-    free: HashMap<(bool, u64), Vec<PoolEntry>>,
+    free: ClassMap,
     // idle host bytes (capped), and idle device bytes (counted, not capped)
     bytes: u64,
     device_bytes: u64,
@@ -352,6 +384,7 @@ impl Buffer {
         device_local: bool,
         idle_only: bool,
     ) -> Result<Self> {
+        let _timer = crate::stream::time(crate::stream::HostPhase::Alloc);
         if len == 0 || len as u64 > MAX_BINDING_BYTES {
             return Err(Error::Invalid(format!("a buffer of {len} bytes")));
         }
@@ -818,6 +851,7 @@ impl Drop for Buffer {
         if self.context.is_shut() {
             return;
         }
+        let _timer = crate::stream::time(crate::stream::HostPhase::Free);
         match self.held.take() {
             Some(held) => {
                 let refused = self
