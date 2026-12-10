@@ -1598,3 +1598,50 @@ short prompt, 300 tokens            a6b717913e2f               a6b717913e2f     
 second 30K prompt, same server      85d0b51c3092               85d0b51c3092
 steady decode (1,500 tokens)        111.5 / 106.5 tok/s        121.5 / 117.4     (+9.5%)
 ```
+
+## Run 63 - 2026-12-10 04:15
+
+Question: where does Vulkan stand against CUDA on master 0cb52bc96 (#1197, #1198 in), 0 to 262K and with expert offload?
+
+Command: `final.sh` (scratch), one master binary, Vulkan then CUDA, Qwen4-35B-A3B: (A) UD-IQ4_XS, q8 K/V in VRAM, 70K
+context, prompts from wikitext-2 train, 200 tokens greedy, and a steady 1,500-token decode; (B) the same over a host
+K/V, 262K load; (C) UD-Q5_K_S on the default plan (experts offloaded: 200 / 208 cached a layer, q3 K/V, 32K).
+```
+                                  Vulkan (prefill / decode)   CUDA                 Vulkan / CUDA
+A  2K prompt                      3,413 / 124.3               3,915 / 127.4        87% / 98%
+A  12K                            3,771 / 123.8               3,964 / 120.3        95% / 103%
+A  30K                            3,316 / 122.9               3,401 / 120.2        97% / 102%
+A  64K                            2,885 / 115.3               3,085 / 120.2        94% / 96%
+A  steady decode                  121.4                       127.2                95%
+B  130K, host K/V                 2,404 / 110.6               1,930 / 113.6        125% / 97%
+B  254K, host K/V                 1,532 / 99.5                1,598 / 106.4        96% / 94%
+C  12K, experts offloaded         1,852 / 23.5                2,881 / 103.4        64% / 23%
+C  30K                            2,109 / 73.2                2,861 / 109.2        74% / 67%
+C  steady decode                  23.4                        117.0                20%
+```
+(C) regressed with #1198: Qwen4 now replays, and replayed offload decode ran 19.6 / 20.2 tok/s against 82.7 / 82.3
+with `INFERENCE_VULKAN_REPLAY=0` and 83.7 / 86.8 on the morning's master; its greedy text also differed from eager.
+
+Why: an offloaded layer's forward first admits (on the host) the routes earlier forwards logged, recording copies of
+up to 4 missed experts into the least recently used slots and rewriting its routing tables, then records a copy of
+its own routes to host memory. A capture froze both: every replay repeated the capture-time step's fills
+(`index_b32`, 2.8 s of each 5 s profile window) and table writes, the host never ran admission again nor read the
+routes, so the cache stopped adapting and more routes took the slow host stack (99-120 us a matvec against ~10 from
+the cache). CUDA's offload captures cleanly because a step never waits on nor is written by the host: its routing table
+is in mapped host memory, a doorbell thread runs the misses on the CPU, a fill worker copies on its own stream.
+
+Change (branch `feat/vulkan-replay-offload`): a captured forward of offloaded experts admits nothing and keeps its
+routes tensor, keyed by the capture's serial (`capture_serial`, bumped by `begin_capture`); around each replay the
+pipeline calls the model's hooks (`before_vulkan_replay`: each offloaded layer admits the landed routes, the fills and
+table writes ordered before the replay; `after_vulkan_replay(serial)`: each copies that capture's routes out, ordered
+before the next replay rewrites them). Test `replayed_steps_admit_their_routes` (a captured forward replayed with new
+routes matches the resident experts each step, and an expert every replay routes to, uncached at first, is admitted;
+without the hooks: "never admitted").
+
+UD-Q5_K_S offloaded on Vulkan, greedy text sha1 and steady decode:
+```
+eager (INFERENCE_VULKAN_REPLAY=0)   bafe5bef5b9f / 099a1094b887    86.2 / 86.1 tok/s
+replay with the hooks               bafe5bef5b9f / 099a1094b887    91.8 / 93.0 tok/s   (+7%, master: ~20)
+```
+Left: with experts offloaded Vulkan decodes at ~79% of CUDA's 117 and prefills at 64-74%; with them resident every
+row is within 87-103% (the 2K prefill lowest).

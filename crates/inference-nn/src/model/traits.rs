@@ -127,6 +127,14 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn replays_vulkan_decode(&self) -> bool {
         false
     }
+    /// Host work a captured decode step leaves to its replays, before one is submitted (offloaded experts' admissions).
+    fn before_vulkan_replay(&self) -> inference_tensor::Result<()> {
+        Ok(())
+    }
+    /// Host work after capture `capture` is submitted (offloaded experts copying its routes out).
+    fn after_vulkan_replay(&self, _capture: u64) -> inference_tensor::Result<()> {
+        Ok(())
+    }
     /// Readies what a one-token decode step reads from `window` on the device, so a captured step replays it (until
     /// [`NormalModel::unstage_decode_window`]); false for a model that cannot.
     fn stage_decode_window(
@@ -296,6 +304,14 @@ pub trait MultimodalModel:
     /// As `NormalModel::replays_vulkan_decode`.
     fn replays_vulkan_decode(&self) -> bool {
         false
+    }
+    /// As `NormalModel::before_vulkan_replay`.
+    fn before_vulkan_replay(&self) -> inference_tensor::Result<()> {
+        Ok(())
+    }
+    /// As `NormalModel::after_vulkan_replay`.
+    fn after_vulkan_replay(&self, _capture: u64) -> inference_tensor::Result<()> {
+        Ok(())
     }
     /// As `NormalModel::stage_decode_window`.
     fn stage_decode_window(

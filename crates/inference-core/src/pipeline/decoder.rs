@@ -296,6 +296,23 @@ impl DecoderPipeline {
         }
     }
 
+    // the model's host work around a Vulkan replay (`NormalModel::before_vulkan_replay` and `after_vulkan_replay`)
+    #[cfg(feature = "vulkan")]
+    fn before_vulkan_replay(&self) -> inference_tensor::Result<()> {
+        match &self.model {
+            DecoderModel::Text(model) => model.before_vulkan_replay(),
+            DecoderModel::Multimodal(model) => model.before_vulkan_replay(),
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn after_vulkan_replay(&self, capture: u64) -> inference_tensor::Result<()> {
+        match &self.model {
+            DecoderModel::Text(model) => model.after_vulkan_replay(capture),
+            DecoderModel::Multimodal(model) => model.after_vulkan_replay(capture),
+        }
+    }
+
     #[cfg(feature = "vulkan")]
     fn stage_decode_window(
         &self,
@@ -745,7 +762,15 @@ impl DecoderPipeline {
             Some(_) => Some(Unstage(self)),
             None => None,
         };
-        if let Some((logits, resident_input)) = state.replay(&host_step, false)? {
+        let (before, after) = (
+            || self.before_vulkan_replay(),
+            |capture| self.after_vulkan_replay(capture),
+        );
+        let hooks = super::vulkan_replay::ReplayHooks {
+            before: &before,
+            after: &after,
+        };
+        if let Some((logits, resident_input)) = state.replay(&host_step, false, &hooks)? {
             return Ok(Some((logits, launch(resident_input))));
         }
         let mut meta = metadata
@@ -772,7 +797,7 @@ impl DecoderPipeline {
             }
             Ok(())
         };
-        let captured = state.capture(device, step, &meta, install, |ids, meta| {
+        let captured = state.capture(device, step, &meta, install, &hooks, |ids, meta| {
             let mut ctx = ModelForwardContext::new(
                 seqlen_offsets,
                 context_lens,
@@ -832,7 +857,15 @@ impl DecoderPipeline {
         let preceding = self.token_window_preceding();
         let mut next_window = None;
         let mut staged = None;
-        let replayed = state.replay_after(&step, true, || {
+        let (before, after) = (
+            || self.before_vulkan_replay(),
+            |capture| self.after_vulkan_replay(capture),
+        );
+        let hooks = super::vulkan_replay::ReplayHooks {
+            before: &before,
+            after: &after,
+        };
+        let replayed = state.replay_after(&step, true, &hooks, || {
             let (Some(window), Some(preceding)) = (&window, preceding) else {
                 return Ok(true);
             };
