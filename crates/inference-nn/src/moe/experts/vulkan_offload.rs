@@ -36,9 +36,12 @@ pub(super) struct HostStack<'a> {
 pub(super) struct VulkanOffloadedExperts {
     cache: VulkanExperts,
     host: VulkanExperts,
-    // expert -> cached slot or SKIP_ROUTE, and expert -> itself or SKIP_ROUTE once cached
+    // expert -> cached slot or SKIP_ROUTE, and expert -> itself or SKIP_ROUTE once cached (a prompt's two passes)
     cache_table: Tensor,
     host_table: Tensor,
+    // expert -> cached slot, or `slots + expert` in the host stack (a decode's one pass)
+    table: Tensor,
+    slots: usize,
     topk: usize,
     state: Mutex<Lru>,
 }
@@ -100,6 +103,14 @@ impl VulkanOffloadedExperts {
                 experts,
                 device,
             )?,
+            table: Tensor::from_vec(
+                (0..experts)
+                    .map(|e| expert_id(slots + e))
+                    .collect::<Vec<_>>(),
+                experts,
+                device,
+            )?,
+            slots,
             topk,
             state: Mutex::new(Lru {
                 cache: CacheState::new(experts, slots),
@@ -127,10 +138,12 @@ impl VulkanOffloadedExperts {
             lru.cache.slot_of[old] = None;
             write_u32(&self.cache_table, old, &[SKIP_ROUTE])?;
             write_u32(&self.host_table, old, &[expert_id(old)])?;
+            write_u32(&self.table, old, &[expert_id(self.slots + old)])?;
         }
         lru.cache.slot_of[expert] = Some(slot);
         lru.stamps[slot] = lru.clock;
         write_u32(&self.cache_table, expert, &[expert_id(slot)])?;
+        write_u32(&self.table, expert, &[expert_id(slot)])?;
         write_u32(&self.host_table, expert, &[SKIP_ROUTE])
     }
 
@@ -185,22 +198,30 @@ impl VulkanOffloadedExperts {
             .to_dtype(DType::U32)?
             .flatten_all()?
             .contiguous()?;
-        let pass = |experts: &VulkanExperts, table: &Tensor| {
-            let routed = table.index_select(&ids, 0)?.reshape((tokens, self.topk))?;
-            experts.forward(
-                &MoEForward {
-                    xs: forward.xs,
-                    xs_flat: forward.xs_flat,
-                    topk_weights: forward.topk_weights,
-                    topk_ids: &routed,
-                    original_dtype: forward.original_dtype,
-                    shape: forward.shape,
-                    lora: None,
-                },
-                config,
-            )
+        let pass =
+            |experts: &VulkanExperts, host: Option<(&VulkanExperts, usize)>, table: &Tensor| {
+                let routed = table.index_select(&ids, 0)?.reshape((tokens, self.topk))?;
+                experts.forward_with(
+                    host,
+                    &MoEForward {
+                        xs: forward.xs,
+                        xs_flat: forward.xs_flat,
+                        topk_weights: forward.topk_weights,
+                        topk_ids: &routed,
+                        original_dtype: forward.original_dtype,
+                        shape: forward.shape,
+                        lora: None,
+                    },
+                    config,
+                )
+            };
+        // a decode's few routes read both stacks in one pass; a prompt's tiles take one stack a pass
+        let ys = if tokens * self.topk <= inference_tensor::vulkan::SPLIT_MAX_ROUTES {
+            pass(&self.cache, Some((&self.host, self.slots)), &self.table)?
+        } else {
+            (pass(&self.cache, None, &self.cache_table)?
+                + pass(&self.host, None, &self.host_table)?)?
         };
-        let ys = (pass(&self.cache, &self.cache_table)? + pass(&self.host, &self.host_table)?)?;
         let mut lru = self.state.lock().expect("expert cache poisoned");
         if capturing {
             if lru.captured.len() >= MAX_CAPTURED_ROUTES {

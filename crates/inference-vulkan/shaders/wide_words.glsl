@@ -5,8 +5,25 @@
 layout(std430, binding = 0) readonly buffer W128 { uvec4 w128[]; };
 layout(std430, binding = 0) readonly buffer W64 { uvec2 w64[]; };
 #endif
+// a kernel over two stacks whose pick is uniform across a workgroup (W2_WIDE) reads the second as wide
+#ifdef W2_WIDE
+layout(std430, binding = 5) readonly buffer W2_128 { uvec4 w2_128[]; };
+layout(std430, binding = 5) readonly buffer W2_64 { uvec2 w2_64[]; };
+#endif
 
 uvec4 words4(uint at) {
+#ifdef W2_WIDE
+    if (wsel != 0u) {
+        if ((at & 7u) == 0u) {
+            return w2_128[at / 8];
+        }
+        if ((at & 3u) == 0u) {
+            uvec2 a = w2_64[at / 4], b = w2_64[at / 4 + 1];
+            return uvec4(a.x, a.y, b.x, b.y);
+        }
+        return uvec4(word(at), word(at + 2), word(at + 4), word(at + 6));
+    }
+#endif
 #ifndef W16_SELECT
     if ((at & 7u) == 0u) {
         return w128[at / 8];
@@ -22,6 +39,15 @@ uvec4 words4(uint at) {
 // as words4, for a block type whose words are 8-byte aligned but alternate in 16-byte alignment between neighbouring
 // lanes (IQ4_XS): always the two 8-byte loads, so a warp takes one path
 uvec4 words4_8(uint at) {
+#ifdef W2_WIDE
+    if (wsel != 0u) {
+        if ((at & 3u) == 0u) {
+            uvec2 a = w2_64[at / 4], b = w2_64[at / 4 + 1];
+            return uvec4(a.x, a.y, b.x, b.y);
+        }
+        return uvec4(word(at), word(at + 2), word(at + 4), word(at + 6));
+    }
+#endif
 #ifndef W16_SELECT
     if ((at & 3u) == 0u) {
         uvec2 a = w64[at / 4], b = w64[at / 4 + 1];

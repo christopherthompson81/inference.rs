@@ -1,0 +1,7 @@
+#version 450
+// moe_mat_vecs_iq4_xs over two stacks of the type: routes past `host_base` read the second (SPLIT).
+#extension GL_GOOGLE_include_directive : require
+#define SPLIT
+#include "moe_mat_vec_head.glsl"
+#include "iq4_xs_int8.glsl"
+#include "moe_mat_vec_main.glsl"

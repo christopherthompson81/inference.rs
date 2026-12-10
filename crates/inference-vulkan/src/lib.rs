@@ -24,12 +24,12 @@ pub use memory::{Batch, Bound, Buffer, ImportedMemory, PendingRead, f32_bytes};
 pub use ops::{
     AddRmsNorm, At, BiasedDecode, CacheShape, Conv2d, ConvStep, CopyRows, DepthMix, ExactSecond,
     FlashAttn, GatedRmsNorm, GdnRecurrence, HYPER_INJECT_NORM_MAX_HIDDEN, Hyper, HyperInjectNorm,
-    HyperOp, KvDequantF16, MOE_SKIP_ROUTE, MatMul, MatOperand, MatVecExact, MoeMatVec, NVFP4_BITS,
-    PagedDecode, PagedPrefill, PagedRowsWrite, PagedWrite, Penalize, QsaCacheInvalidate,
-    QsaCachePhase, QsaCachePlan, QsaDecodePlan, QsaGather, QsaGatherCached, QsaKeepBits,
-    QsaRowsAttention, QsaScores, QsaSelectCells, QsaSelectSegments, RankedDraw, RankedTopK,
-    RelPosAttn, Rope, RopeRows, Router, RouterFn, RowNorm, RowNormMode, RowOp, Rows, ScanStep,
-    Select, ShortConvStep,
+    HyperOp, KvDequantF16, MOE_SKIP_ROUTE, MOE_TILED_MIN_SLOTS, MatMul, MatOperand, MatVecExact,
+    MoeHostStack, MoeMatVec, NVFP4_BITS, PagedDecode, PagedPrefill, PagedRowsWrite, PagedWrite,
+    Penalize, QsaCacheInvalidate, QsaCachePhase, QsaCachePlan, QsaDecodePlan, QsaGather,
+    QsaGatherCached, QsaKeepBits, QsaRowsAttention, QsaScores, QsaSelectCells, QsaSelectSegments,
+    RankedDraw, RankedTopK, RelPosAttn, Rope, RopeRows, Router, RouterFn, RowNorm, RowNormMode,
+    RowOp, Rows, ScanStep, Select, ShortConvStep,
 };
 pub use stream::Retained;
 

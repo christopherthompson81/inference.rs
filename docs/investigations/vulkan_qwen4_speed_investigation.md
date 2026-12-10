@@ -1686,3 +1686,113 @@ UD-IQ4_XS resident       117.0 / 120.0             121.5 / 121.1   (+2.4%; CUDA 
 ```
 Next: the offload path itself, against CUDA's: miss rates on the same prompt (admission lag), fills off the decode
 stream.
+
+## Run 65 - 2026-12-10 09:00
+
+Question: after #1200, what is left of offloaded decode's gap (98.5 against CUDA's 117 tok/s), and is it the
+expert cache's hit rate (the user: CUDA swaps hot experts back to the GPU so few miss)?
+
+Miss rates (probe binary, cumulative misses printed each second, the same greedy 1000-token decode, UD-Q5_K_S,
+default plan): Vulkan 1,679 misses (1.7 a token, 0.5% of routes), CUDA 1,457 (1.5, 0.5%). Admission from late route
+logs costs Vulkan almost nothing in hits.
+
+Upper bound on the host-stack pass: a throwaway build dropping it (wrong output) decoded 101.2 / 106.2 against
+98.8 / 98.8 tok/s: +2-7%. The pass runs every layer every token although ~0.04 routes a layer miss.
+
+Resident against offloaded, profiled with replay off (the profiler does not see replayed steps; a replayed
+`INFERENCE_VULKAN_PROFILE` run caught 31 decode tokens in 7.8 s): K/V type does not matter (IQ4_XS resident at q3 115.3,
+q8 114.2 tok/s profiled). UD-IQ4_XS and UD-Q5_K_S differ in their dense types (IQ4_XS has Q5_K/Q6_K dense projections,
+Q5_K_S Q8_0), so the diff splits into offload bookkeeping, ~0.85 ms a token (`index_b32` table lookups +331 us, host
+passes ~280 us, their conversions and sums ~260 us), and dense Q8_0 matvecs, ~4.6 ms a token against CUDA's ~3.5:
+```
+Vulkan, offloaded, replay off       calls   us each   GB/s
+glu_mat_vecs_q8_0_q8 m=512 k=2048   40      12.2      91    (CUDA fused GLU ~3.9 us)
+exact m=8192 k=256                  81      9.9       224
+exact m=256+4 k=8192                80      8.6       262   (CUDA q8_0_exact_rows: 5.6 us a call on average)
+mat_vecs_q8_0 m=2048 k=512          40      4.3       262
+```
+`vulkan_decode_matvec_bandwidth` now rotates 8 copies of the exact and GLU weights (one 2.2 MB weight stayed in L2:
+the GLU took 6.2 us GPU time alone against 12.2 in the model) and times the single 8192 x 256 exact read too. GPU time
+(`INFERENCE_VULKAN_PROFILE` on the bench), from memory:
+```
+                         before   after
+glu q8_0 2 x 512x2048    7.1      6.2    one row a workgroup (512 workgroups, not 256) where the output is quantized
+exact 8192 x 256         10.9     9.6    accumulator loops unrolled to constant bounds (a push-constant bound
+exact 256+4 x 8192       9.1      8.3    indexed the f32 array dynamically)
+```
+Dead end: 32 threads a short row (CUDA's warp a row) instead of 64 changed nothing (9.6 / 8.3).
+
+Steady decode, alternated twice (tok/s): UD-IQ4_XS resident 121.8 / 121.2 -> 123.5 / 123.5 (+1.6%), UD-Q5_K_S
+offloaded 98.4 / 98.6 -> 98.9 / 99.3 (+0.6%).
+
+Side finding: the bench with the extra weights aborts about 3 runs in 4 after it passes ("corrupted double-linked list",
+"double free or corruption"), with or without the profiler. gdb: the abort is in a driver thread (`start_thread` ->
+libnvidia-glcore -> `_nv002nvvm` -> libnvidia-gpucomp -> free) compiling while the process exits; our pipeline builds are
+scoped threads, all joined. The driver recompiling a hot pipeline in the background, racing exit, is the likely cause;
+not chased.
+
+Next: the offload bookkeeping (one pass over cache and host stack, not two), then the exact matvec's remaining 2x.
+
+## Run 66 - 2026-12-10 12:00
+
+Question: does one pass over the cache and the host stack (instead of a pass each, summed) take back the offload
+bookkeeping Run 65 measured (~0.85 ms a token, upper bound +2-7%)?
+
+Change: `moe_mat_vecs_split_*` (the expert matvec with SPLIT): a route id at or past `host_base` reads a second binding
+(the host stack) at that id less `host_base`; the pick is uniform across a workgroup, so the wide loads stay
+(`wide_words.glsl` reads the second binding as wide too). The offloaded layer keeps a third table, expert -> cached slot
+or `slots + expert`, written beside the other two on each fill, and a step of at most `SPLIT_MAX_ROUTES` (64, the
+matvec's reach: decode and verify steps) takes one pass and one lookup; a prompt keeps the two passes. No MXFP4 variant:
+a host stack never holds MXFP4 (its blocks are widened on the copy).
+
+Tests: `vulkan_split_expert_matvecs_read_both_stacks` (every type a host stack holds, random blocks, the host stack in
+host memory, 8 and 64 routes and one expert's 8, both x layouts, against one stack of both); a kernel ignoring
+`host_base` fails it and `offloaded_experts_match_resident_ones`.
+
+Steady decode, alternated twice (tok/s):
+```
+                         before (Run 65)   one pass
+UD-Q5_K_S offloaded      100.7 / 99.4      103.8 / 105.2   (+4.9%; CUDA 117)
+UD-IQ4_XS resident       124.2 / 123.2     124.2 / 123.5   (unchanged, as expected)
+```
+Offloaded decode stands at ~89% of CUDA (79% before #1199's follow-ups began). Left: the dense Q8_0 matvecs (exact
+reads ~2x CUDA's, Run 65), then offloaded prefill (77% of CUDA at 12K).
+
+## Run 67 - 2026-12-10 15:00
+
+Question: why is the exact Q8_0 matvec (the hyper-connection reads) ~2x CUDA's time, and what layout closes it?
+
+Probes on `vulkan_decode_matvec_bandwidth` (`INFERENCE_VULKAN_PROFILE=1`, GPU us a dispatch; a tiny dispatch such as
+`quantize_q8_1` reads 3.8 here, so ~3.5 of each figure is the profiler's per-dispatch floor). Results wrong in the
+probes, timing only:
+```
+                                                         8192 x 256   256+4 x 8192
+8 lanes a block (as merged, #1200)                       9.6          8.3
+  activations not read (a constant)                      8.7          6.4
+1 lane a whole block, rows within a subgroup by shuffles 9.2          9.8
+  int8 -> float conversions dropped                      8.7          8.9
+  activations not read                                   5.4          5.8
+  restrict on W and X                                    9.2          9.4
+  activations staged in shared memory (16 KB)            10.8         20.3   (occupancy: the long rows' 260 groups)
+2 lanes a block                                          6.9          7.3
+4 lanes a block                                          6.6          6.5
+```
+Read: not ALU (dropping the conversions ~0.5) and not `restrict`. A whole block a lane frees the weight side (8.7 ->
+5.4 without activations: more loads in flight a thread, no barrier for short rows) but strides each lane's activation
+reads 128 bytes apart, uncoalesced (+3.8). Four lanes a block, 8 values each, keeps most of both. Shared-memory staging
+costs the long shape its occupancy, which it needs (latency bound: one row a workgroup).
+
+Change: `mat_vec_exact_q8_0.comp` takes a block in 4 lanes of 8 values; a row within one subgroup (short rows: 8 blocks
+-> 32 threads, 8 rows a workgroup) sums by `subgroupShuffleXor`, no shared memory or barrier, lane m writing activation
+row m's sum (so a row takes at least `MAX_ROWS` threads); longer rows keep the shared-memory sum. Test
+`vulkan_exact_q8_0_matvec_keeps_f32_activations` adds a one-block row (32 columns, 8 threads a row, 32 rows a group);
+a shuffle reduction stopping one step short fails it.
+
+Steady decode, alternated twice (tok/s):
+```
+                         one pass (Run 66)   exact 4 lanes a block
+UD-Q5_K_S offloaded      105.1 / 103.2       107.5 / 106.9   (+2.9%; CUDA 117: 92%)
+UD-IQ4_XS resident       123.7 / 119.1       124.6 / 125.4   (+2.6%, the first pair's 119.1 noisy; CUDA 127: 98%)
+```
+Next: the shared expert's Q8_0 GLU (6.2 us against CUDA's ~3.9, the same u16 reads of 34-byte blocks), then offloaded
+prefill (77% of CUDA at 12K).

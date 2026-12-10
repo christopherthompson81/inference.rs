@@ -432,9 +432,9 @@ pub(crate) const EXACT_BINDINGS: usize = 5;
 pub(crate) const EXACT_PUSH_BYTES: u32 = 10 * 4;
 // mat_vec_exact_q8_0.comp's workgroup and the threads a Q8_0 block takes
 const EXACT_THREADS: usize = 256;
-const EXACT_LANES_PER_BLOCK: usize = 8;
-// the fewest threads a row takes when rows share a workgroup: a whole subgroup on any device (AMD's are 64 wide)
-const EXACT_MIN_ROW_THREADS: usize = 64;
+const EXACT_LANES_PER_BLOCK: usize = 4;
+// the fewest threads a row takes: one an activation row, which writes its sum
+const EXACT_MIN_ROW_THREADS: usize = MatVecExact::MAX_ROWS;
 const EXACT_MAX_GROUP_ROWS: usize = EXACT_THREADS / EXACT_MIN_ROW_THREADS;
 
 pub(crate) const HYPER_BINDINGS: usize = 4;
@@ -2421,6 +2421,8 @@ impl Recorder<'_> {
 
 pub(crate) const MOE_MATVEC_BINDINGS: usize = 5;
 pub(crate) const MOE_MATVEC_PUSH_BYTES: u32 = 10 * 4;
+pub(crate) const MOE_SPLIT_BINDINGS: usize = 6;
+pub(crate) const MOE_SPLIT_PUSH_BYTES: u32 = 12 * 4;
 pub(crate) const MOE_SORT_BINDINGS: usize = 2;
 pub(crate) const RMS_Q8_BINDINGS: usize = 7;
 // rms_norm_q8's widest row: its 1024 threads hold 4 values a pass, 4 passes
@@ -2433,7 +2435,7 @@ pub(crate) const MOE_MM_BINDINGS: usize = 5;
 pub(crate) const MOE_MM_PUSH_BYTES: u32 = 8 * 4;
 // past this many routes a step's experts take the tiled matmul over routes grouped by expert (moe_sort's tiles of
 // MOE_TILE), its weight rows a tile, and the sort's expert limit
-const MOE_TILED_MIN_SLOTS: usize = 64;
+pub const MOE_TILED_MIN_SLOTS: usize = 64;
 const MOE_TILE: usize = 64;
 const MOE_TILE_N: usize = 256;
 // moe_mm_cm2's weight rows and routes a tile, and the gathered rows' zero padding past the last route (a tile's
@@ -2474,6 +2476,15 @@ pub struct MoeMatVec<'a> {
     pub routing: &'a Arc<Buffer>,
     /// whether `ids` may hold [`MOE_SKIP_ROUTE`]
     pub skips: bool,
+    /// a second stack routes at or past its `base` read (a decode's few routes only)
+    pub host: Option<MoeHostStack<'a>>,
+}
+
+/// An offloaded layer's host experts beside its cache: route `base + e` reads expert `e` of `weights`.
+pub struct MoeHostStack<'a> {
+    pub weights: &'a Arc<dyn crate::Bound>,
+    pub experts: usize,
+    pub base: usize,
 }
 
 /// How a router turns logits into scores or weights.
@@ -2511,6 +2522,12 @@ impl Recorder<'_> {
             || !op.weights.offset().is_multiple_of(2)
             || op.experts > MAX_SORT_EXPERTS
             || op.routing.len() < MoeMatVec::routing_bytes(op.slots, op.experts)
+            || op.host.as_ref().is_some_and(|host| {
+                op.slots > MOE_TILED_MIN_SLOTS
+                    || host.base < op.experts
+                    || host.weights.bytes() < host.experts * expert_bytes
+                    || !host.weights.offset().is_multiple_of(2)
+            })
         {
             return Err(Error::Invalid(format!(
                 "a {} x {}x{} {:?} expert matvec over {} slots",
@@ -2549,7 +2566,7 @@ impl Recorder<'_> {
         }
         let groups = op.rows.div_ceil(MATVEC_ROWS);
         let groups_x = grid_x(groups);
-        let bytes = words(&[
+        let mut bytes = words(&[
             op.rows,
             op.cols,
             op.weights.offset() as usize / 2,
@@ -2561,13 +2578,28 @@ impl Recorder<'_> {
             op.slots,
             s_off,
         ])?;
-        let buffers = [
+        let mut buffers = vec![
             op.weights.vk_buffer(),
             blocks.buffer,
             op.y.buffer,
             op.ids.0.buffer,
             blocks.buffer,
         ];
+        let pipeline = match &op.host {
+            Some(host) => {
+                let Some(split) = self.context.kernels.moe_mat_vecs_split(op.ty) else {
+                    return Err(Error::Invalid(format!(
+                        "a {:?} expert matvec over a host stack",
+                        op.ty
+                    )));
+                };
+                bytes.extend(words(&[host.base, host.weights.offset() as usize / 2])?);
+                buffers.push(host.weights.vk_buffer());
+                self.retain(host.weights.clone() as crate::Retained);
+                split
+            }
+            None => self.context.kernels.moe_mat_vecs(op.ty),
+        };
         self.profile_shape(
             || {
                 format!(
@@ -2577,7 +2609,7 @@ impl Recorder<'_> {
             },
             op.rows * op.cols * op.slots,
         );
-        self.context.kernels.moe_mat_vecs(op.ty).dispatch(
+        pipeline.dispatch(
             self,
             &buffers,
             &bytes,

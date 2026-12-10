@@ -1517,6 +1517,7 @@ impl QTensor {
                 ids,
                 x_div,
                 skips: false,
+                host: None,
             };
             return crate::vulkan_backend::expert_mat_vec(&weights, ty, dims, x, routes).map(Some);
         }
