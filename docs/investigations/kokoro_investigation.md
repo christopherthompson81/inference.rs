@@ -728,3 +728,9 @@ Implications:
 - Batching paragraphs would now help little. The GPU is 72% busy, and most of its time is in convs whose work grows with the batch.
 - Its exactness problem (Kokoro's instance norms over padded frames) remains.
 - What's left is the conv path: im2col traffic, about 76 ms of a 13 s paragraph, which an implicit GEMM or shifted-GEMM accumulation would avoid. Then the LSTM's single block per direction, which could split across blocks with a grid barrier.
+
+## Note - 2026-12-10
+
+- The rev and `DATA_REVISION` no longer have to match, and the test that read the manifest is gone. A code-only phonemizer bump keeps the last data tag.
+- Phonemizer 5b7122d8 changes only the English normalizer (`+/-` and `+-` read "plus or minus"). It was still tagged on HF, at the same data commit as 2395cd31 (identical trees, 377 files), so both are pinned at 5b7122d8 for now.
+- Before a bump, compare the two phonemizer commits. If anything under the data tree changed, the data must be published and tagged first, and `DATA_REVISION` moved with the rev.

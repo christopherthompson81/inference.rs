@@ -12,7 +12,7 @@ use vernacula_phonemizer::core::trace::Trace;
 const DATA_ENV: &str = "VERNACULA_DATA_DIR";
 /// The Hugging Face repo holding the phonemizer's `data/` tree, laid out so a data key is a repo path.
 pub const DATA_REPO: &str = "christopherthompson81/vernacula-phonemizer-data";
-/// The data's tag, which is the phonemizer commit this crate is pinned to; the two must move together.
+/// The data's tag: the phonemizer commit of the last data change, which may trail the pinned rev on code-only bumps.
 pub const DATA_REVISION: &str = "5b7122d8";
 // Kokoro's voice prefixes (its lang_code) and the phonemizer's codes for the same languages
 const VOICE_LANGUAGES: [(char, &str); 9] = [
@@ -1092,15 +1092,6 @@ mod tests {
         assert!(
             map.windows(2).all(|w| w[0] <= w[1]) && map.last() > Some(&0),
             "{map:?}"
-        );
-    }
-
-    #[test]
-    fn data_revision_is_the_pinned_phonemizer_commit() {
-        let manifest = include_str!("../../Cargo.toml");
-        assert!(
-            manifest.contains(&format!("rev = \"{DATA_REVISION}\"")),
-            "Cargo.toml's vernacula-phonemizer rev and DATA_REVISION differ"
         );
     }
 }
