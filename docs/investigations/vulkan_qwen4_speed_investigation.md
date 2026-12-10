@@ -1472,3 +1472,96 @@ healthy                                    both pass
 
 Also: `inference-vulkan`'s build script compiled its 298 shaders one `glslc` at a time (~2 min a shader edit, one core);
 now a thread a job (`NUM_JOBS`): 7.7 s, 1,252% CPU.
+
+## Run 59 - 2026-12-09 23:15
+
+Question: with gathered rows on the matrix cores (Run 56), should prompts switch from the masked path to the gathered
+one sooner than 16 budgets (32K positions)? The masked kernel scans every position up to the context for each 8-row
+tile; the gathered one reads each row's ~2,051 kept cells whatever the context.
+
+Command: `gt_sweep.sh` (scratch), a temporary `PROBE_GATHER_BUDGETS` override of `QSA_GATHERED_PREFILL_BUDGETS`, q8
+K/V in VRAM (70K context), master 9bd35b3df, one fresh server a threshold:
+```
+budgets   12K prompt     30K prompt     64K prompt     (prefill tok/s)
+16        3,377          2,734          2,700
+8         3,346          2,817          2,676
+4         3,216          2,707          2,708
+2         3,003          2,672          2,662
+1         2,828          2,489          2,574
+```
+No gain: 16 is best or within noise everywhere, lower thresholds cost the shorter prompts most. Kept. Against CUDA
+(q8, Runs 4 and 55): ~92% at 12K, ~83% at 30K, ~88% at 64K. Next: profile both backends at 30K to rank what is left.
+
+## Run 60 - 2026-12-10 00:15
+
+Question: what is left between Vulkan and CUDA in a 30K prefill (the masked range), and does the q8 prompt attention's
+per-workgroup decoding of the cache account for it?
+
+Command: `pf30.sh` (scratch, as Run 55's `pf64.sh`): a 32,177-token prompt, q8 K/V in VRAM, master 9bd35b3df, Vulkan
+profiled then CUDA under nsys (2,740 / 3,367 tok/s while profiled). ms per 1K tokens:
+```
+                          Vulkan                              CUDA
+attention                 126.1 (paged_prefill_cm2_quant 120.8)  69.0 (flash_attn_ext_f16 63.7)
+dense + MoE quant mm      122.0                               114.5
+f32 matmuls                38.4                                29.4
+GDN                        24.5                                28.1
+hyper-connections          19.8                                16.7
+total                     353.6                               297.5
+```
+At 30K the gap is the masked prompt attention. The q8 kernel decodes K and V in each workgroup, which covers 8 rows,
+so a 2,048-row chunk decodes the context ~256 times; CUDA converts the q8 cache to f16 once and runs its f16 kernel.
+
+Changes (branch `perf/vulkan-qsa-gather-threshold`):
+- `kv_dequant_f16.comp`: a quantized cache's first `context` positions as an f16 cache in vLLM's layout, blocks in
+  order, values still rotated as stored (a thread a position, kv head and 8 dimensions). `paged_prefill` takes it from
+  64 rows (`DEQUANT_PREFILL_MIN_ROWS`) while the copy stays under 1 GiB, where the device has the f16 cm2 kernel; the
+  query is still rotated and the output unrotated by the quantized shape. Every model with a quantized cache gains.
+- The cm2 prompt kernel reads a tile's kept bits once (a word a row: a tile is 32 positions from a multiple of 32)
+  into shared memory, not once an element from global memory, and skips a tile none of its rows keeps.
+
+Precision: with the copy off, the tiny Qwen4 test's q8 case gives the same numbers to the last digit, as both kernels
+round each value to f16 before the same matrix arithmetic. (That q8 case fails the tie allowance either way: a near
+tie at one step changes the first QSA layer's output there, so the second QSA layer's K/V for that position differs
+and later rows keeping it differ too, 5 steps in all; it is not added to the test. The kernel test now runs the
+quantized cases at 72 rows, past the copy's threshold.)
+
+Profile with the copy, 30K: attention 106.4 (`paged_prefill_cm2` 100.8, `kv_dequant_f16` ~1), so decoding was a small
+part; the f16 kernel's own rate (Run 49) is what is left. Prefill A/Bs (tok/s, q8 in VRAM, 12K / 30K / 64K):
+```
+master 9bd35b3df    3,367 / 2,728 / 2,699    2,813 / 2,698 / 2,543
+f16 copy            3,463 / 2,837 / 2,751    3,459 / 2,837 / 2,731     (+3-5%)
+f16 copy            3,471 / 2,830 / 2,655    3,360 / 2,579 / 2,654
++ tile skipping     3,395 / 2,870 / 2,758    3,387 / 2,827 / 2,636     (~+1%: a workgroup's 8 rows keep most tiles)
+```
+Next: the decode-side fixes held against the prompt path. Scoring with 16+ rows still gathers every pooled key,
+concatenates the halves, widens f16 to f32 and runs an f32 GEMM (`scores_gemm`): part of the f32 matmuls' 38 vs 29.
+
+## Run 61 - 2026-12-10 01:30
+
+Question: is Run 60's tile skipping right? Its model A/B gained ~1%, too little for what the skipping should save.
+
+Command: `prompt_attention_throughput` (f16 and quantized caches, no kept bits), run against master's shader and the
+skipping one:
+```
+f16 cm2, 2,048 rows over   2K       6K       12K     TFLOPS
+master 9bd35b3df           29.5     36.0     38.9
+Run 60's skip              18.2     19.2     19.3
+kept words staged, no skip 28.7     36.4     37.7
+```
+Run 60's skip (a `continue` at the top of the tile loop) halved the kernel's rate even with no kept bits, so every model's
+prompt attention would have lost half; staging the kept words alone costs nothing. That the masked QSA rows still gained
+~1% at half the rate a tile means they skip about half their tiles.
+
+Change: the tile loop walks a list. A workgroup first flags each tile of a batch of 256 (one kept word a row, OR-ed over
+its rows; every tile without kept bits), one thread compacts the flags in order into a shared list (`list_tiles`), and
+the loop runs over the list: uniform control flow, no skip inside it, the tiles in the same order every run. Bench back
+to 29.0 / 34.9 / 37.6 (f16) and 20.2 / 23.3 / 23.4 (q8, which the f16 copy now bypasses). Tests pass (kernel tests,
+masked and gathered, f16 and quantized; the tiny Qwen4 prefill checks).
+
+Model A/B, alternated twice (tok/s, q8 in VRAM, 12K / 30K / 64K):
+```
+f16 copy (Run 60)   3,395 / 2,665 / 2,606    3,462 / 2,569 / 2,583
++ tile list         3,536 / 3,168 / 2,912    3,505 / 3,144 / 2,914    (+20% at 30K, +12% at 64K)
+CUDA (q8)           ~3,690 / ~3,340 / 3,072
+```
+Vulkan q8 prefill is now ~95% of CUDA's from 12K to 64K.

@@ -24,6 +24,13 @@ const UNIFIED_CHUNKED_SCAN_MIN_SEQ: usize = 3584;
 const PAGED_PREFILL_WORK_PER_SUBMIT: usize = 16_000_000_000;
 // rows a piece keeps at least, the scalar kernel's workgroup
 const PAGED_PREFILL_MIN_PIECE_ROWS: usize = 8;
+// a quantized cache's prompt attention past this many rows reads an f16 copy of its context, made once, through the
+// f16 matrix-core kernel: the quantized one decodes the whole context again for every 8 rows
+const DEQUANT_PREFILL_MIN_ROWS: usize = 64;
+// the most bytes that copy may take (K and V), past which the prompt reads the quantized cache in place
+const DEQUANT_PREFILL_MAX_BYTES: usize = 1 << 30;
+// an f16 cache's dimensions a key row holds (16 bytes, vLLM's layout)
+const PAGED_X_F16: usize = 8;
 // pools a segment of a QSA selection's first pass (as CUDA's)
 const QSA_SELECT_SEGMENT: usize = 8192;
 // a selection of this many rows fills the GPU a workgroup a row, so a segment pass only adds work (a prompt chunk)
@@ -2856,6 +2863,43 @@ fn paged_prefill_in_pieces(
         count,
         dtype: f32,
     };
+    // a long prompt over a quantized cache: its context as f16 once (still rotated, as the query is), then the f16 kernel
+    let f16_shape = inference_vulkan::CacheShape {
+        x: PAGED_X_F16,
+        f16: true,
+        quant: None,
+        ..shape
+    };
+    let copy_bytes = inference_vulkan::KvDequantF16::bytes(&shape, op.context);
+    let (run_shape, kc, vc, tb) = if shape.quant.is_some()
+        && rows >= DEQUANT_PREFILL_MIN_ROWS
+        && 2 * copy_bytes <= DEQUANT_PREFILL_MAX_BYTES
+        && device.context().prompt_attention_cm2(f16_shape)
+    {
+        let (k16, v16) = (
+            Arc::new(device.buffer(copy_bytes)?),
+            Arc::new(device.buffer(copy_bytes)?),
+        );
+        device
+            .context
+            .record(|r| {
+                r.kv_dequant_f16(&inference_vulkan::KvDequantF16 {
+                    shape,
+                    positions: op.context,
+                    key_cache: &kc.0,
+                    value_cache: &vc.0,
+                    block_table: (&tb.0, tb.1),
+                    key_out: &k16,
+                    value_out: &v16,
+                })
+            })
+            .map_err(vk_err)?;
+        let identity =
+            crate::vulkan::identity_u32(op.q.device(), op.context.div_ceil(shape.block_size))?;
+        (f16_shape, (k16, 0), (v16, 0), bound(&identity, DType::U32)?)
+    } else {
+        (shape, kc, vc, tb)
+    };
     // rows [r0, r1) over the first `context - rows + r1` positions see the keys they would in one call
     let row_work = (op.context * heads * head_size).max(1);
     let piece = (work_per_submit / row_work)
@@ -2878,7 +2922,7 @@ fn paged_prefill_in_pieces(
             .context
             .record(|r| {
                 r.paged_prefill(&inference_vulkan::PagedPrefill {
-                    shape,
+                    shape: run_shape,
                     window: op.window,
                     rows: r1 - r0,
                     heads,

@@ -2805,6 +2805,8 @@ pub(crate) const GATED_RMSNORM_BINDINGS: usize = 4;
 pub(crate) const GATED_RMSNORM_PUSH_BYTES: u32 = 8 * 4;
 pub(crate) const PAGED_PREFILL_BINDINGS: usize = 6;
 pub(crate) const PAGED_PREFILL_PUSH_BYTES: u32 = 16 * 4;
+pub(crate) const KV_DEQUANT_BINDINGS: usize = 5;
+pub(crate) const KV_DEQUANT_PUSH_BYTES: u32 = 7 * 4;
 pub(crate) const QSA_ROWS_BINDINGS: usize = 7;
 pub(crate) const QSA_ROWS_PUSH_BYTES: u32 = 16 * 4;
 // a QSA row's query heads a kv head: one matrix's rows (qsa_rows_cm2.comp's BR)
@@ -2926,6 +2928,29 @@ impl CacheShape {
 
     fn bits(&self) -> [usize; 2] {
         self.quant.map_or([0, 0], |(k, v)| [k as usize, v as usize])
+    }
+}
+
+/// A quantized cache's first `positions` positions through `block_table` as an f16 cache in vLLM's layout, its blocks
+/// in order (`key_out` and `value_out`, [`KvDequantF16::bytes`] each), values still rotated as stored.
+pub struct KvDequantF16<'a> {
+    pub shape: CacheShape,
+    pub positions: usize,
+    pub key_cache: &'a Arc<Buffer>,
+    pub value_cache: &'a Arc<Buffer>,
+    pub block_table: At<'a>,
+    pub key_out: &'a Arc<Buffer>,
+    pub value_out: &'a Arc<Buffer>,
+}
+
+impl KvDequantF16<'_> {
+    /// One of the f16 caches' bytes: whole blocks over `positions`.
+    pub fn bytes(shape: &CacheShape, positions: usize) -> usize {
+        positions.div_ceil(shape.block_size)
+            * shape.block_size
+            * shape.kv_heads
+            * shape.head_size
+            * 2
     }
 }
 
@@ -3271,6 +3296,53 @@ impl Recorder<'_> {
                 .saturating_add((op.rows * op.context * op.heads * s.head_size) as u64),
         );
         for buffer in buffers.iter().copied().chain([op.out.0]) {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn kv_dequant_f16(&self, op: &KvDequantF16<'_>) -> Result<()> {
+        let s = op.shape;
+        if s.quant.is_none() || !s.head_size.is_multiple_of(PAGED_X_F16) || !s.readable() {
+            return Err(Error::Invalid(format!("an f16 copy of a {s:?} cache")));
+        }
+        let bytes = KvDequantF16::bytes(&s, op.positions);
+        if op.key_out.len() < bytes || op.value_out.len() < bytes {
+            return Err(Error::Invalid(format!(
+                "{bytes}-byte f16 caches for {} positions",
+                op.positions
+            )));
+        }
+        let threads = op.positions * s.kv_heads * (s.head_size / PAGED_X_F16);
+        if threads == 0 {
+            return Ok(());
+        }
+        let [k_bits, v_bits] = s.bits();
+        let push = words(&[
+            op.positions,
+            s.kv_heads,
+            s.head_size,
+            s.block_size,
+            k_bits,
+            v_bits,
+            op.block_table.1,
+        ])?;
+        let groups = threads.div_ceil(INDEX_THREADS);
+        let groups_x = grid_x(groups);
+        let buffers = [
+            op.key_cache,
+            op.value_cache,
+            op.block_table.0,
+            op.key_out,
+            op.value_out,
+        ];
+        self.context.kernels.kv_dequant_f16.dispatch(
+            self,
+            &buffers.map(|b| b.buffer),
+            &push,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        for buffer in buffers {
             self.retain(buffer.clone());
         }
         Ok(())
