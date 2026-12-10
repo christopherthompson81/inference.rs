@@ -26,16 +26,48 @@ fn main() {
         .collect();
     sources.sort();
     let cm2_glslc = cm2_supported(&glslc, &out);
-    let mut table = String::new();
-    for source in &sources {
-        let name = source
+    let name = |source: &Path| -> String {
+        source
             .file_stem()
             .and_then(|s| s.to_str())
-            .expect("shader names are UTF-8");
+            .expect("shader names are UTF-8")
+            .to_string()
+    };
+    // each shader's glslc in parallel, as many at once as cargo gives the build jobs
+    let jobs = std::env::var("NUM_JOBS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let compiled: Vec<std::sync::OnceLock<bool>> =
+        sources.iter().map(|_| std::sync::OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(sources.len()) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(source) = sources.get(i) else {
+                        break;
+                    };
+                    let name = name(source);
+                    let target = if name.contains(CM2_MARK) {
+                        CM2_TARGET_ENV
+                    } else {
+                        TARGET_ENV
+                    };
+                    let ok = compile(&glslc, target, source, &out.join(format!("{name}.spv")));
+                    compiled[i].set(ok).expect("each shader compiles once");
+                }
+            });
+        }
+    });
+    let mut table = String::new();
+    for (source, ok) in sources.iter().zip(&compiled) {
+        let name = name(source);
         let spv = out.join(format!("{name}.spv"));
         let cm2 = name.contains(CM2_MARK);
-        let target = if cm2 { CM2_TARGET_ENV } else { TARGET_ENV };
-        if compile(&glslc, target, source, &spv) {
+        if *ok.get().expect("every shader compiled") {
             table.push_str(&format!(
                 "pub(crate) const {}: &[u8] = include_bytes!({:?});\n",
                 name.to_uppercase(),
