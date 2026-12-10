@@ -1079,7 +1079,8 @@ fn quantized_cache_case(vk: &Device, head: usize) -> Result<()> {
     const KV_HEADS: usize = 2;
     const HEADS: usize = 16;
     const CONTEXT: usize = 1500;
-    const ROWS: usize = 40;
+    // past the 64 rows from which Vulkan reads a quantized prompt's context through an f16 copy
+    const ROWS: usize = 72;
     let max_blocks = CONTEXT.div_ceil(BLOCK);
     let blocks = max_blocks + 3;
     let table: Vec<u32> = (0..max_blocks as u32)

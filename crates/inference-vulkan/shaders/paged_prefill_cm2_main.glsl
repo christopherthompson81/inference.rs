@@ -156,6 +156,16 @@ uint cell_block(uint cell) {
     return block_tables[pc.table_off + cell / pc.block_size];
 }
 
+// the workgroup's rows' kept bits over the tile (one word a row: a tile is BC = 32 positions from a multiple of 32), and
+// whether any row keeps a position in it; read once a tile, not once an element
+shared uint keep_tile[BR];
+// a batch of the split's tiles some row keeps a position of, in order (all of them without kept bits): the tile loop
+// walks this list, so a tile no row keeps costs nothing (a skip inside the loop halved the kernel's rate)
+const uint TILE_BATCH = 256;
+shared uint tile_flag[TILE_BATCH];
+shared uint tile_list[TILE_BATCH];
+shared uint tile_count;
+
 // whether row r (a pair) sees tile column c: its causal length, its window, and the positions it keeps
 float mask_score(const in uint r, const in uint c, const in float s) {
     uint pos = row_pos(r);
@@ -166,7 +176,7 @@ float mask_score(const in uint r, const in uint c, const in float s) {
     uint p = p0 + c;
     bool seen = p < len && (pc.window == 0 || p + pc.window >= len);
     if (seen && pc.keep_words != 0u) {
-        seen = ((keep_bits[pc.keep_off + pos * pc.keep_words + p / 32u] >> (p % 32u)) & 1u) != 0u;
+        seen = ((keep_tile[pos - pair0 / group] >> c) & 1u) != 0u;
     }
     return seen ? s : MASKED;
 }
@@ -285,6 +295,39 @@ void stage_quant_tile(uint end, uint kvh) {
 }
 #endif
 
+#ifndef QSA_ROWS
+// the batch of tiles from `batch0` some of the workgroup's `rows` rows from `first` keep a position of, into tile_list
+// in order; how many
+uint list_tiles(uint batch0, uint end, uint first, uint rows) {
+    uint t = gl_LocalInvocationID.x;
+    uint tiles = min(TILE_BATCH, (end - batch0 + BC - 1) / BC);
+    for (uint j = t; j < tiles; j += THREADS) {
+        uint kept = 1u;
+        if (pc.keep_words != 0u) {
+            kept = 0u;
+            uint word = (batch0 + j * BC) / 32u;
+            for (uint r = 0; r < rows; r++) {
+                kept |= keep_bits[pc.keep_off + (first + r) * pc.keep_words + word];
+            }
+        }
+        tile_flag[j] = kept;
+    }
+    barrier();
+    if (t == 0) {
+        uint n = 0;
+        for (uint j = 0; j < tiles; j++) {
+            if (tile_flag[j] != 0u) {
+                tile_list[n] = j;
+                n++;
+            }
+        }
+        tile_count = n;
+    }
+    barrier();
+    return tile_count;
+}
+#endif
+
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint split = gl_WorkGroupID.x;
@@ -338,7 +381,22 @@ void main() {
         coopmat<float16_t, gl_ScopeWorkgroup, BC, BC, gl_MatrixUseB>(1.0);
 
     uint bs = pc.block_size;
+#ifdef QSA_ROWS
     for (p0 = start; p0 < end; p0 += BC) {
+#else
+    uint first = pair0 / group;
+    uint wg_rows = min(BR / group, pc.rows - min(first, pc.rows));
+    for (uint batch0 = start; batch0 < end; batch0 += TILE_BATCH * BC) {
+    uint batch_count = list_tiles(batch0, end, first, wg_rows);
+    for (uint ti = 0; ti < batch_count; ti++) {
+        p0 = batch0 + tile_list[ti] * BC;
+        if (pc.keep_words != 0u) {
+            if (t < wg_rows) {
+                keep_tile[t] = keep_bits[pc.keep_off + (first + t) * pc.keep_words + p0 / 32u];
+            }
+            barrier();
+        }
+#endif
         // the tile's keys as (position, dims) and values as (dims, position); past `end` zeros
 #ifdef CACHE_QUANT
         stage_quant_tile(end, kvh);
@@ -430,6 +488,11 @@ void main() {
         o = coopMatMulAdd(pa, vb, o);
         barrier();
     }
+#ifndef QSA_ROWS
+    // every thread read the batch's count before the next batch's list replaces it
+    barrier();
+    }
+#endif
 
     coopMatPerElementNV(m, m, store_m);
     coopMatPerElementNV(l, l, store_l);

@@ -1,0 +1,54 @@
+#version 450
+// A quantized HND cache's first `positions` positions (kv_quant.glsl, still rotated) as an f16 cache in vLLM's layout,
+// blocks in order (an identity table reads it): a thread a (position, kv head, 8 dimensions) of K and of V.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#include "kv_quant.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer KC { uint key_cache[]; };
+layout(std430, binding = 1) readonly buffer VC { uint value_cache[]; };
+layout(std430, binding = 2) readonly buffer BT { uint block_table[]; };
+// [blocks, kv_heads, head_size / 8, block_size, 8] and [blocks, kv_heads, head_size, block_size]
+layout(std430, binding = 3) writeonly buffer KO { float16_t key_out[]; };
+layout(std430, binding = 4) writeonly buffer VO { float16_t value_out[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint positions;
+    uint kv_heads;
+    uint head_size;
+    uint block_size;
+    uint k_bits;
+    uint v_bits;
+    uint table_off;
+} pc;
+
+QUANT_READER(key_at, key_cache)
+QUANT_READER(value_at, value_cache)
+
+void main() {
+    uint d8s = pc.head_size / 8;
+    uint i = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256) + gl_GlobalInvocationID.x;
+    if (i >= pc.positions * pc.kv_heads * d8s) {
+        return;
+    }
+    uint d8 = i % d8s;
+    uint kvh = (i / d8s) % pc.kv_heads;
+    uint pos = i / (d8s * pc.kv_heads);
+    uint bs = pc.block_size;
+    uint block = block_table[pc.table_off + pos / bs];
+    uint slot = (block * pc.kv_heads + kvh) * bs + pos % bs;
+    uint k_row = slot * quant_row_words(pc.head_size, pc.k_bits);
+    uint v_row = slot * quant_row_words(pc.head_size, pc.v_bits);
+    uint out_block = pos / bs;
+    uint k_at = (((out_block * pc.kv_heads + kvh) * d8s + d8) * bs + pos % bs) * 8;
+    uint v_base = (out_block * pc.kv_heads + kvh) * pc.head_size * bs + pos % bs;
+    for (uint e = 0; e < 8; e++) {
+        uint d = d8 * 8 + e;
+        key_out[k_at + e] = float16_t(key_at(k_row, d, pc.k_bits, pc.head_size));
+        value_out[v_base + d * bs] = float16_t(value_at(v_row, d, pc.v_bits, pc.head_size));
+    }
+}
