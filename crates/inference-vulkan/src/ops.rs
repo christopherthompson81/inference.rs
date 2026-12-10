@@ -2805,6 +2805,10 @@ pub(crate) const GATED_RMSNORM_BINDINGS: usize = 4;
 pub(crate) const GATED_RMSNORM_PUSH_BYTES: u32 = 8 * 4;
 pub(crate) const PAGED_PREFILL_BINDINGS: usize = 6;
 pub(crate) const PAGED_PREFILL_PUSH_BYTES: u32 = 16 * 4;
+pub(crate) const QSA_ROWS_BINDINGS: usize = 7;
+pub(crate) const QSA_ROWS_PUSH_BYTES: u32 = 16 * 4;
+// a QSA row's query heads a kv head: one matrix's rows (qsa_rows_cm2.comp's BR)
+const QSA_ROWS_MAX_GROUP: usize = 16;
 pub(crate) const HADAMARD_BINDINGS: usize = 2;
 pub(crate) const HADAMARD_PUSH_BYTES: u32 = 3 * 4;
 // the quantizing write's and the Hadamard op's threads a workgroup; the values a rotation (and a scale) covers
@@ -2973,6 +2977,32 @@ impl PagedPrefill<'_> {
     pub fn partials_bytes(rows: usize, heads: usize, head_size: usize, context: usize) -> usize {
         let (splits, _) = Self::splits(rows, heads, head_size, context);
         rows * heads * splits * (head_size + 2) * 4
+    }
+}
+
+/// QSA's gathered rows on the matrix cores (`qsa_rows_cm2.comp`): each of `rows` queries `(rows, heads, head_size)`
+/// attends to the first `kept[r]` of its `width` cells (cache positions), read in place through its own block-table
+/// row (`block_table`, `table_width` u32 a row). `partials` holds [`QsaRowsAttention::partials_bytes`].
+pub struct QsaRowsAttention<'a> {
+    pub shape: CacheShape,
+    pub rows: usize,
+    pub heads: usize,
+    pub width: usize,
+    pub table_width: usize,
+    pub scale: f32,
+    pub q: At<'a>,
+    pub key_cache: &'a Arc<Buffer>,
+    pub value_cache: &'a Arc<Buffer>,
+    pub block_table: At<'a>,
+    pub cells: At<'a>,
+    pub kept: At<'a>,
+    pub partials: &'a Arc<Buffer>,
+    pub out: At<'a>,
+}
+
+impl QsaRowsAttention<'_> {
+    pub fn partials_bytes(rows: usize, heads: usize, head_size: usize, width: usize) -> usize {
+        PagedPrefill::partials_bytes(rows, heads, head_size, width)
     }
 }
 
@@ -3244,6 +3274,80 @@ impl Recorder<'_> {
             self.retain(buffer.clone());
         }
         Ok(())
+    }
+
+    /// [`QsaRowsAttention`], where the device has the cm2 kernels (`Ok(false)` otherwise, nothing recorded).
+    pub fn qsa_rows_attention(&self, op: &QsaRowsAttention<'_>) -> Result<bool> {
+        let s = op.shape;
+        let Some(pipeline) = self
+            .context
+            .coop
+            .as_ref()
+            .and_then(|coop| coop.qsa_rows_cm2(s))
+        else {
+            return Ok(false);
+        };
+        let group = op.heads / s.kv_heads.max(1);
+        if s.kv_heads == 0
+            || !op.heads.is_multiple_of(s.kv_heads)
+            || group > QSA_ROWS_MAX_GROUP
+            || !s.readable()
+            || !s.block_size.is_multiple_of(PAGED_X)
+            || !op.q.1.is_multiple_of(PAGED_X)
+            || op.partials.len()
+                < QsaRowsAttention::partials_bytes(op.rows, op.heads, s.head_size, op.width)
+        {
+            return Err(Error::Invalid(format!(
+                "QSA rows attention of {} rows, {} heads over {} kv heads, head size {}, {} cells",
+                op.rows, op.heads, s.kv_heads, s.head_size, op.width
+            )));
+        }
+        if op.rows == 0 {
+            return Ok(true);
+        }
+        let (splits, span) = PagedPrefill::splits(op.rows, op.heads, s.head_size, op.width);
+        let mut bytes = words(&[op.heads, s.kv_heads, s.head_size, s.block_size])?;
+        bytes.extend_from_slice(&op.scale.to_bits().to_le_bytes());
+        bytes.extend(words(&[
+            op.q.1 / PAGED_X,
+            op.block_table.1,
+            op.table_width,
+            op.rows,
+            splits,
+            span,
+        ])?);
+        bytes.extend(words(&s.bits())?);
+        bytes.extend(words(&[op.cells.1, op.width, op.kept.1])?);
+        let buffers = [
+            op.q.0,
+            op.key_cache,
+            op.value_cache,
+            op.block_table.0,
+            op.partials,
+            op.cells.0,
+            op.kept.0,
+        ];
+        pipeline.dispatch(
+            self,
+            &buffers.map(|b| b.buffer),
+            &bytes,
+            [splits as u32, s.kv_heads as u32, op.rows as u32],
+        );
+        self.context.kernels.paged_decode_reduce.dispatch(
+            self,
+            &[op.partials.buffer, op.out.0.buffer],
+            &words(&[s.head_size, splits, op.out.1])?,
+            [(op.rows * op.heads) as u32, 1, 1],
+        );
+        self.work.set(
+            self.work
+                .get()
+                .saturating_add((op.rows * op.width * op.heads * s.head_size) as u64),
+        );
+        for buffer in buffers.iter().copied().chain([op.out.0]) {
+            self.retain(buffer.clone());
+        }
+        Ok(true)
     }
 
     // the matrix-core prompt attention and its query rows a workgroup, for heads it tiles (multiples of 16 to 128, to

@@ -1328,3 +1328,85 @@ Q8_0 cm2, f16 acts     KLD mean 0.01354  median 0.00317  p99 0.15218  same top-1
 As costly as the 8-bit read #620 measured and rejected (~0.010 over the f32 read). Prefill too, two alternated passes:
 f32 read 3,640 / 3,578 tok/s, f16 read 3,304 / 3,273 (-9%: a convert pass and the cm2 kernel at these shapes, k
 8,192 into 256, against the coopmat f32 matmul). Dropped: the reads keep the device-dequantized f32 copy.
+
+## Run 54 - 2026-12-09 17:05
+
+Question: where does master (0586899fa, after #1187-#1193) stand against CUDA on the same build and card?
+
+Command: `base3.sh` (scratch): Vulkan eager, Vulkan replay (`INFERENCE_VULKAN_REPLAY=1`) and CUDA alternated twice, a
+fresh server a round (16K context, f16 cache): a streamed 1,500-token decode's steady rate, then three ~12K prompts.
+```
+                 steady decode     prefill          GPU busy (decode)
+Vulkan eager     117.0 / 116.2     3,636 / 3,550    91-92%
+Vulkan replay    126.1 / 125.5     3,599 / 3,560    94-96%
+CUDA             129.8 / 130.8     3,689 / 3,692    97%
+```
+Short-context decode is ~90% of CUDA by default and ~97% under replay (still opt-in); prefill ~97-98%. All rounds at
+62-65 C, ~1.9 GHz. Next: the 1M window over a host K/V (`vulkan_host_kv_investigation.md`), CUDA's reference being
+988.5 s prefill and 81.8 tok/s decode for a 983K prompt (qwen4exp Run 107).
+
+## Run 55 - 2026-12-09 17:30
+
+Question: why does Vulkan prefill fall from 97% of CUDA at 12K (f16 cache) to 80-88% from 30K up (q8 cache, host K/V
+or not)? `vulkan_host_kv_investigation.md` Run 7 has the per-length table.
+
+Command: `pf64.sh` (scratch): one 63,966-token prompt, q8 K/V in VRAM (70K context), master 0586899fa, Vulkan under
+`INFERENCE_VULKAN_PROFILE` then CUDA under nsys; `pf_cats.py` / `cu_cats.py`. Profiled rates 1,788 / 3,024 tok/s.
+```
+ms per 1K tokens                        Vulkan    CUDA
+attention                                246.3    86.7
+  gathered rows' attention               108.7    24.5   (paged_decode_h256_quant / flash_attn_quant_decode)
+  kept-cell gather                        59.5    21.1   (qsa_gather / qsa_gather_cells_kernel, CUDA shared)
+  masked prompt attention                 65.2    33.3   (paged_prefill_cm2_quant / flash_attn_ext_f16)
+  selection                                5.8     4.2
+dense + MoE quant matmuls                161.8   114.7
+f32/bf16 matmuls                          49.7    32.1
+GDN                                       27.1    28.2
+hyper-connections                         20.3    16.7
+other + norms + router                    36.1    50.4
+total                                    541.3   328.9
+```
+Attention is 160 of the 212 ms gap. Past 16 budgets (n_kv > 32,768) QSA's prefill takes the gathered path: each
+64-row slice copies every row's ~2,051 kept cells into a compact cache, then `paged_decode` runs each row as a
+one-token sequence over it. That kernel is scalar (a workgroup a (chunk, kv head, row), the kv head shared by its 8
+query heads): ~34 MFLOP a row a layer (16 heads x 2,051 cells x 256 dims, scores and values), ~3.2 TFLOPS here
+against CUDA's ~14 on the same rows. The gather copies each row's cells separately where CUDA copies a slice's
+distinct kept blocks once (`gather_cells_shared`, qwen4exp Run 107). The masked cm2 kernel applies keep bits per
+element and skips no tile, so taking it past 32K would read every position.
+
+Next: a matrix-core kernel for gathered rows (a row's 8 query heads a kv head against its compact cache, as the cm2
+prefill kernel tiles), measured bottom-up on the gathered shape first; then the shared gather.
+
+## Run 56 - 2026-12-09 19:30
+
+Change (branch `perf/vulkan-qwen4-1m`): QSA's gathered prompt rows on the matrix cores. `paged_prefill_cm2_main.glsl`
+under `QSA_ROWS` (`qsa_rows_cm2.comp`, `qsa_rows_cm2_quant.comp`): a workgroup takes one prompt row's query heads of a
+kv head (16-row matrices, 8 heads and padding) and walks that row's kept cells in 32-position tiles, each cell read in
+place through the row's block-table row (one row shared by a lone sequence's slice, so no upload a slice); masked past
+the row's kept count. No compact cache, so a slice is bounded by its scores (`QSA_SLICE_BYTES`, 64-1,024 rows) rather
+than 64. Qwen's gathered prefill takes it where `takes_qsa_rows` (cm2 kernels, 256-wide heads, no sinks or softcap,
+compress ratio a multiple of 4); elsewhere (no cm2: the iGPU) the gather and `paged_decode` stay.
+
+Found on the way:
+- Workgroup-scope 16-row matrices over 4 subgroups came out wrong on the 3090's driver (max diff ~0.7 against the
+  reference); 32 and 64 rows were right. Two subgroups (64 threads) with 16 rows are right: fewer than 8 rows a
+  subgroup break, as 8 subgroups broke the cm2 matmuls.
+- With 256-wide heads (Qwen4's), the tiny model's masked path (prompts within 16 budgets, the cm2 kernel with kept
+  bits) scores apart from decode, on master too (step 1: decode -1.836, prefill -3.028). The masked kernel alone matches
+  the CPU reference over the same cells (f16 and q8, groups of 8 and 2), so the cause is outside it; a CPU model at
+  that shape loads with an 11-token context, so no model-level reference yet. Open.
+
+Tests: `vulkan_qsa_rows_attend_their_kept_cells` (paged-attn: a prompt chunk's last rows, each its own kept cells,
+gathered and masked against a CPU reference, f16 and q8 caches); `flash_next_vulkan_masked_and_gathered_prefill_
+score_as_decode` now also runs 256-wide heads (gathered only, per the above). Vulkan suites pass.
+
+A/B, alternated twice (`rows_ab.sh`; tok/s prefill / decode, 200 tokens):
+```
+                                   master 0586899fa     matrix-core rows
+64K prompt, q8 K/V in VRAM         1,842 / 96.2         2,444 / 97.0
+                                   1,876 / 92.5         2,446 / 95.9      (+31%; CUDA 3,072)
+130K prompt, host K/V (262K load)  1,631 / 98.3         1,989 / 98.0
+                                   1,646 / 98.3         1,965 / 110.1     (+21%; CUDA host 1,870)
+```
+Next: the 64K prompt's remaining gap to CUDA (~80%): the masked prompt attention (65 vs 33 ms per 1K tokens, Run 55)
+and the quantized matmuls.

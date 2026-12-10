@@ -166,3 +166,25 @@ Decode now loses ~6% from 30K to 130K (CUDA ~4%); what is left of the gap to CUD
 (9.6 ms of GPU at 30K against CUDA's ~8.6 ms a token), not context. One suite run hung in
 `inference-vulkan`'s `memory::tests::two_streams_record_at_once` (44 min, GPU idle) and failed
 `vulkan_quantized_cache_scores_as_its_dequantized_rows` once; both pass alone and in a rerun of the whole suite.
+
+## Run 7 - 2026-12-09 16:45
+
+Question: does the full 1M window over a host K/V load and run on Vulkan, and where does 262K stand against CUDA?
+
+Command: `m1_vk.sh` (scratch), master 0586899fa, q8 K/V on the host, prompts from wikitext-2 train, 200 tokens greedy;
+`m1_status.sh` logged GPU state every 30 s.
+
+- `--pa-context-len 1048576` fails to load: "PagedAttention KV cache requires 640 MB but only 632 MB is safely
+  available after model loading". The 640 MB is the QSA indexer's pooled-key layers (VRAM even with a host K/V); a
+  discrete Vulkan GPU's cache budget leaves at least `VULKAN_ACTIVATION_RESERVE_BYTES` (2 GiB) for activations, on
+  top of the 512 MB margin. CUDA fits the same 640 MB. That reserve may be needed at 1M: a 2,048-row prompt chunk's
+  scores over ~256K pools are ~2 GiB of f32 alone.
+- At 1,032,192 it loads: "32256 GPU blocks: available context length is 1032160 tokens", 22.4 GB used after load,
+  23.6 GB during the prompt (69-72 C).
+- A 263,059-token prompt: 1,177 tok/s prefill (223.5 s), 93.8 tok/s decode. CUDA (qwen4exp Run 107): 179 s
+  (~1,464 tok/s), 98 tok/s. Prefill 80%, decode 96%.
+
+Stopped before the 983K prompt: parity over 0-262K comes first. From Runs 4-6 and this one (host K/V, q8; Vulkan vs
+CUDA): prefill 81% at 30K, 85% at 64K, 88% at 130K, 80% at 262K (97% at 12K with an f16 cache, speed log Run 54);
+decode 95%, 90%, ~89%, 96%. Next: profile the 64K prefill on both backends, the q8 prompt attention first suspect
+(`paged_prefill_cm2_quant` ~21-24 TFLOPS against the f16 kernel's ~29-39, speed log Run 49).

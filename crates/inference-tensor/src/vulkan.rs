@@ -1096,6 +1096,41 @@ pub fn paged_prefill(op: &PagedPrefill<'_>) -> Result<Tensor> {
     }
 }
 
+/// QSA's gathered rows on the matrix cores: each row of `q` `(rows, heads, head_size)` attends to the first `kept[r]`
+/// of its row of `cells` `(rows, width)` (u32 cache positions), read in place through its row of `block_tables`
+/// `(rows, table_width)`. `None` where the device lacks the kernel or the shape is not one it takes.
+pub struct QsaRows<'a> {
+    pub q: &'a Tensor,
+    pub key_cache: &'a Tensor,
+    pub value_cache: &'a Tensor,
+    pub block_tables: &'a Tensor,
+    pub cells: &'a Tensor,
+    pub kept: &'a Tensor,
+    pub scale: f32,
+}
+
+/// Whether [`qsa_rows_attention`] runs over these caches of `head_size`-wide heads on their device.
+pub fn takes_qsa_rows(key_cache: &Tensor, value_cache: &Tensor, head_size: usize) -> bool {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::takes_qsa_rows(key_cache, value_cache, head_size);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (key_cache, value_cache, head_size);
+        false
+    }
+}
+
+/// See [`QsaRows`]. One row of `block_tables` serves every row (a single sequence's slice of rows).
+pub fn qsa_rows_attention(op: &QsaRows<'_>) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::qsa_rows_attention(op);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = op;
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 pub struct PagedDecode<'a> {
     pub q: &'a Tensor,
     /// A sliding window: each sequence attends to its last `window` positions.

@@ -3,7 +3,9 @@
 // context in BC-position tiles as flash attention does in workgroup-scope matrices: S = Q K^T, the row max and sum by
 // coopMatReduceNV, P = exp(S - M), O rescaled and O += P V in registers. K and V stage through shared memory (the
 // cache's paged, eight-dims-interleaved layout, or a quantized cache's HND rows decoded a 32-value group a thread); causal,
-// window and QSA's kept bits mask S per element.
+// window and QSA's kept bits mask S per element. With QSA_ROWS a workgroup takes one query row's heads of a kv head instead
+// (QSA's gathered rows: each row its own kept cells, `cells` positions through its own block-table row), masked past
+// the row's kept count.
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -11,8 +13,13 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_NV_cooperative_matrix2 : require
 
-// 4 subgroups, as the cm2 matmuls (8 got matrices wrong on the 3090's driver)
+// 4 subgroups, as the cm2 matmuls (8 got matrices wrong on the 3090's driver); QSA_ROWS's 16-row matrices 2, as fewer
+// than 8 rows a subgroup got them wrong too
+#ifdef QSA_ROWS
+layout(local_size_x = 64) in;
+#else
 layout(local_size_x = 128) in;
+#endif
 
 layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
 #ifdef CACHE_QUANT
@@ -26,6 +33,34 @@ layout(std430, binding = 2) readonly buffer VC { f16vec4 value_cache[]; };
 #endif
 layout(std430, binding = 3) readonly buffer BT { uint block_tables[]; };
 layout(std430, binding = 4) writeonly buffer P { float part[]; };
+#ifdef QSA_ROWS
+// each row's kept positions, `width` a row, and how many of them it keeps
+layout(std430, binding = 5) readonly buffer CE { uint cells[]; };
+layout(std430, binding = 6) readonly buffer KN { uint kept[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint heads;
+    uint kv_heads;
+    uint head_size;
+    uint block_size;
+    float scale;
+    // in vec4s
+    uint q_off;
+    // row r's block table at table_off + r * table_width
+    uint table_off;
+    uint table_width;
+    uint rows;
+    uint splits;
+    // kept positions a split covers, a multiple of BC
+    uint span;
+    uint k_bits;
+    uint v_bits;
+    uint cells_off;
+    // cells a row
+    uint width;
+    uint kept_off;
+} pc;
+#else
 // a row's kept positions as bits, `keep_words` words a row (QSA's selection); unread where keep_words is 0
 layout(std430, binding = 5) readonly buffer KB { uint keep_bits[]; };
 
@@ -53,11 +88,21 @@ layout(push_constant) uniform PushConstants {
     uint keep_words;
     uint keep_off;
 } pc;
+#endif
 
+#ifdef QSA_ROWS
+const uint THREADS = 64;
+#else
 const uint THREADS = 128;
+#endif
 const uint HS = 256;
 // (row, head) pairs a workgroup, and positions a tile
+#ifdef QSA_ROWS
+// one row's query heads of a kv head (8 at most), padded to a matrix's 16 rows
+const uint BR = 16;
+#else
 const uint BR = 64;
+#endif
 const uint BC = 32;
 // tile row strides in halves, padded against bank conflicts: K as (position, dims), V as (dims, position)
 const uint K_STRIDE = HS + 8;
@@ -77,8 +122,38 @@ uint pair0;
 uint p0;
 uint group;
 
+#ifdef QSA_ROWS
+// the workgroup's row's kept positions
+uint kept_n;
+
+// the workgroup's row for its heads' pairs, past the rows for the padding
+uint row_pos(uint r) {
+    return r < group ? gl_WorkGroupID.z : pc.rows;
+}
+
+// a kept position's place in the cache: its block's row of `kv_heads` blocks and its offset in the block
+uint cell_at(uint i) {
+    return cells[pc.cells_off + gl_WorkGroupID.z * pc.width + i];
+}
+
+uint cell_block(uint cell) {
+    return block_tables[pc.table_off + gl_WorkGroupID.z * pc.table_width + cell / pc.block_size];
+}
+
+float mask_score(const in uint r, const in uint c, const in float s) {
+    return r < group && p0 + c < kept_n ? s : MASKED;
+}
+#else
 uint row_pos(uint r) {
     return (pair0 + r) / group;
+}
+
+uint cell_at(uint i) {
+    return i;
+}
+
+uint cell_block(uint cell) {
+    return block_tables[pc.table_off + cell / pc.block_size];
 }
 
 // whether row r (a pair) sees tile column c: its causal length, its window, and the positions it keeps
@@ -95,6 +170,7 @@ float mask_score(const in uint r, const in uint c, const in float s) {
     }
     return seen ? s : MASKED;
 }
+#endif
 
 float zero_masked(const in uint r, const in uint c, const in float e, const in float s) {
     return s > MASKED_HALF ? e : 0.0;
@@ -182,8 +258,9 @@ void stage_quant_tile(uint end, uint kvh) {
         uint bits = is_value ? pc.v_bits : pc.k_bits;
         float v[QGROUP];
         if (pos < end) {
-            uint block = block_tables[pc.table_off + pos / bs];
-            uint row = ((block * pc.kv_heads + kvh) * bs + pos % bs) * quant_row_words(HS, bits);
+            uint cell = cell_at(pos);
+            uint block = cell_block(cell);
+            uint row = ((block * pc.kv_heads + kvh) * bs + cell % bs) * quant_row_words(HS, bits);
             if (is_value) {
                 decode_value_group(row, g, bits, v);
             } else {
@@ -214,8 +291,14 @@ void main() {
     split_i = split;
     uint kvh = gl_WorkGroupID.y;
     group = pc.heads / pc.kv_heads;
-    pair0 = gl_WorkGroupID.z * BR;
     uint hs4 = HS / 4;
+#ifdef QSA_ROWS
+    pair0 = 0;
+    kept_n = kept[pc.kept_off + gl_WorkGroupID.z];
+    uint start = split * pc.span;
+    uint end = min(start + pc.span, kept_n);
+#else
+    pair0 = gl_WorkGroupID.z * BR;
 
     // the workgroup's last position sees the most
     uint last = min((pair0 + BR - 1) / group + 1, pc.rows);
@@ -226,6 +309,7 @@ void main() {
     if (pc.window != 0 && first_len > pc.window) {
         start = max(start, (first_len - pc.window) / BC * BC);
     }
+#endif
 
     // Q's rows, scaled, as f16 through `keys`
     for (uint i = t; i < BR * hs4; i += THREADS) {
@@ -267,7 +351,8 @@ void main() {
             uint pos = p0 + p;
             bool live = pos < end;
             // [blocks, kv_heads, head_size / 8, block_size, 8] halves, two f16vec4s a (dims, position)
-            uint row = live ? ((block_tables[pc.table_off + pos / bs] * pc.kv_heads + kvh) * (HS / 8)) * bs + pos % bs : 0;
+            uint cell = live ? cell_at(pos) : 0;
+            uint row = live ? ((cell_block(cell) * pc.kv_heads + kvh) * (HS / 8)) * bs + cell % bs : 0;
             [[unroll]] for (uint j = 0; j < BC * (HS / 8) / THREADS; j++) {
                 uint d8 = t / BC + j * (THREADS / BC);
                 f16vec4 a = f16vec4(0.0), b = f16vec4(0.0);
@@ -285,8 +370,10 @@ void main() {
             uint p = (t % (BC / 4)) * 4;
             uint pos = p0 + p;
             bool live = pos < end;
-            // [blocks, kv_heads, head_size, block_size]: positions pos..pos+3 of a dimension (one block: bs % 4 == 0)
-            uint row = live ? (block_tables[pc.table_off + pos / bs] * pc.kv_heads + kvh) * HS * bs + pos % bs : 0;
+            // [blocks, kv_heads, head_size, block_size]: positions pos..pos+3 of a dimension (one block: bs % 4 == 0;
+            // QSA's kept cells run in aligned fours, its blocks and tail a multiple of 4 cells long and aligned)
+            uint cell = live ? cell_at(pos) : 0;
+            uint row = live ? (cell_block(cell) * pc.kv_heads + kvh) * HS * bs + cell % bs : 0;
             [[unroll]] for (uint j = 0; j < HS * (BC / 4) / THREADS; j++) {
                 uint d = t / (BC / 4) + j * (THREADS / (BC / 4));
                 f16vec4 v = f16vec4(0.0);

@@ -1,0 +1,6 @@
+#version 450
+// QSA's gathered rows (paged_prefill_cm2_main.glsl under QSA_ROWS) over quantized HND caches, the query already rotated.
+#extension GL_GOOGLE_include_directive : require
+#define CACHE_QUANT
+#define QSA_ROWS
+#include "paged_prefill_cm2_main.glsl"

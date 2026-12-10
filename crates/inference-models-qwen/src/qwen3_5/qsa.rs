@@ -39,6 +39,9 @@ const QSA_GEMM_SCORE_ROWS: usize = 16;
 const QSA_GATHERED_PREFILL_BUDGETS: usize = 16;
 // rows a gathered prefill slice attends at once: its compact cache is this many rows of kept cells
 const QSA_GATHERED_PREFILL_SLICE: usize = 64;
+// Vulkan's gathered rows read the cache in place, so a slice is bounded by its scores (QSA_SLICE_BYTES) within these
+const QSA_ROWS_SLICE_MIN: usize = 64;
+const QSA_ROWS_SLICE_MAX: usize = 1024;
 
 enum IndexerProjection {
     // the checkpoint's `index_qk_proj`: the queries' heads, then the key
@@ -426,15 +429,66 @@ impl QsaIndexer {
             };
             let (_, q_heads, _, q_dim) = query.dims4()?;
             let pages = qsa_cells_width(k, ratio).div_ceil(key_cache.dim(2)?);
-            let mut outputs = Vec::with_capacity(s.div_ceil(QSA_GATHERED_PREFILL_SLICE));
-            for start in (0..s).step_by(QSA_GATHERED_PREFILL_SLICE) {
-                let rows = QSA_GATHERED_PREFILL_SLICE.min(s - start);
+            // Vulkan's matrix cores read each row's kept cells in place: no compact cache, so larger slices
+            let rows_kernel = device.is_vulkan()
+                && sdpa_params.sinks.is_none()
+                && sdpa_params.softcap.is_none()
+                && ratio.is_multiple_of(4)
+                && inference_tensor::vulkan::takes_qsa_rows(key_cache, value_cache, q_dim);
+            let slice = if rows_kernel {
+                let pools = selection.pool_cells.dim(1)?;
+                (QSA_SLICE_BYTES / (pools * 4).max(1)).clamp(QSA_ROWS_SLICE_MIN, QSA_ROWS_SLICE_MAX)
+            } else {
+                QSA_GATHERED_PREFILL_SLICE
+            };
+            let mut outputs = Vec::with_capacity(s.div_ceil(slice));
+            for start in (0..s).step_by(slice) {
+                let rows = slice.min(s - start);
                 let cells = qsa_select_cells(
                     &scores(start, rows)?,
                     &positions.narrow(1, start, rows)?.flatten_all()?,
                     k,
                     ratio,
                 )?;
+                let kept = prefill_kept
+                    .narrow(1, start, rows)?
+                    .flatten_all()?
+                    .contiguous()?;
+                if rows_kernel {
+                    // a lone sequence's table row serves all its rows; several sequences' rows each take theirs
+                    let row_table = if b == 1 {
+                        table.narrow(0, 0, 1)?
+                    } else {
+                        let sequence_of =
+                            (0..b * rows).map(|r| (r / rows) as u32).collect::<Vec<_>>();
+                        table.index_select(&Tensor::new(sequence_of.as_slice(), device)?, 0)?
+                    };
+                    let q_rows = query
+                        .narrow(2, start, rows)?
+                        .transpose(1, 2)?
+                        .reshape((b * rows, q_heads, q_dim))?
+                        .to_dtype(DType::F32)?;
+                    let out = inference_tensor::vulkan::qsa_rows_attention(
+                        &inference_tensor::vulkan::QsaRows {
+                            q: &q_rows,
+                            key_cache,
+                            value_cache,
+                            block_tables: &row_table,
+                            cells: &cells,
+                            kept: &kept,
+                            scale: sdpa_params.softmax_scale,
+                        },
+                    )?
+                    .ok_or_else(|| {
+                        inference_tensor::Error::msg("QSA rows kernel declined its caches")
+                    })?;
+                    outputs.push(
+                        out.to_dtype(query.dtype())?
+                            .reshape((b, rows, q_heads, q_dim))?
+                            .transpose(1, 2)?,
+                    );
+                    continue;
+                }
                 // each sequence's table row for each of its rows, batch-major as the cells are
                 let sequence_of = (0..b * rows).map(|r| (r / rows) as u32).collect::<Vec<_>>();
                 let row_table = table
@@ -449,10 +503,7 @@ impl QsaIndexer {
                 let out = paged_attn.attend_gathered(GatheredAttention {
                     query: &rows_query,
                     cells: &cells,
-                    kept: &prefill_kept
-                        .narrow(1, start, rows)?
-                        .flatten_all()?
-                        .contiguous()?,
+                    kept: &kept,
                     block_table: &row_table,
                     compact_table: &Tensor::from_vec(compact, (b * rows, pages), device)?,
                     key_cache,

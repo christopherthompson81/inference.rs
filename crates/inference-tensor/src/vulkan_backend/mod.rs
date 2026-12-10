@@ -3024,6 +3024,78 @@ pub(crate) fn ranked_draw(packed: &Tensor, params: &Tensor) -> Result<(Tensor, T
     ))
 }
 
+pub(crate) fn takes_qsa_rows(key_cache: &Tensor, value_cache: &Tensor, head_size: usize) -> bool {
+    let Ok(device) = key_cache.device().as_vulkan_device() else {
+        return false;
+    };
+    cache_shape(key_cache, value_cache, head_size)
+        .is_ok_and(|shape| device.context().takes_qsa_rows(shape))
+}
+
+pub(crate) fn qsa_rows_attention(op: &crate::vulkan::QsaRows<'_>) -> Result<Option<Tensor>> {
+    let (rows, heads, head_size) = op.q.dims3()?;
+    let shape = cache_shape(op.key_cache, op.value_cache, head_size)?;
+    let device = op.q.device().as_vulkan_device()?.clone();
+    if !device.context().takes_qsa_rows(shape) {
+        return Ok(None);
+    }
+    let (table_rows, table_width) = op.block_tables.dims2()?;
+    // one table row read by every row
+    let table_width = if table_rows == 1 { 0 } else { table_width };
+    let (_, width) = op.cells.dims2()?;
+    let u32s = |t: &Tensor| -> Result<Tensor> { t.to_dtype(DType::U32)?.contiguous() };
+    let (tables, cells, kept) = (u32s(op.block_tables)?, u32s(op.cells)?, u32s(op.kept)?);
+    let (q, kc, vc) = (
+        bound(&op.q.contiguous()?, DType::F32)?,
+        bound(op.key_cache, op.key_cache.dtype())?,
+        bound(op.value_cache, op.value_cache.dtype())?,
+    );
+    let (tb, cb, kb) = (
+        bound(&tables, DType::U32)?,
+        bound(&cells, DType::U32)?,
+        bound(&kept, DType::U32)?,
+    );
+    let count = rows * heads * head_size;
+    let q = rotated_query(&device, &shape, q, count)?;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(count * 4)?),
+        device: device.clone(),
+        count,
+        dtype: DType::F32,
+    };
+    let partials = Arc::new(
+        device.buffer(inference_vulkan::QsaRowsAttention::partials_bytes(
+            rows, heads, head_size, width,
+        ))?,
+    );
+    let ran = device
+        .context
+        .record(|r| {
+            let ran = r.qsa_rows_attention(&inference_vulkan::QsaRowsAttention {
+                shape,
+                rows,
+                heads,
+                width,
+                table_width,
+                scale: op.scale,
+                q: (&q.0, q.1),
+                key_cache: &kc.0,
+                value_cache: &vc.0,
+                block_table: (&tb.0, tb.1),
+                cells: (&cb.0, cb.1),
+                kept: (&kb.0, kb.1),
+                partials: &partials,
+                out: (&out.buffer, 0),
+            })?;
+            if ran {
+                unrotate(r, &shape, &out.buffer, count)?;
+            }
+            Ok(ran)
+        })
+        .map_err(vk_err)?;
+    Ok(ran.then(|| tensor_of(out, (rows, heads, head_size))))
+}
+
 pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor> {
     let (seqs, heads, head_size) = op.q.dims3()?;
     let shape = cache_shape(op.key_cache, op.value_cache, head_size)?;
