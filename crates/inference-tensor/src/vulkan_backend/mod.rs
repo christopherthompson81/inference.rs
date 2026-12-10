@@ -4605,12 +4605,20 @@ mod tests {
     // the exact Q8_0 matvec against the dequantized weight in f32: a few rows and many, one activation row and eight
     #[test]
     fn vulkan_exact_q8_0_matvec_keeps_f32_activations() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        // long rows a workgroup each; short ones (8 blocks) four to a workgroup, 7 and 259 leaving the last part empty
+        for (cols, rows_list) in [(8192, [4usize, 256]), (256, [7, 259])] {
+            exact_cases(&vk, cols, &rows_list)?;
+        }
+        Ok(())
+    }
+
+    fn exact_cases(vk: &Device, cols: usize, rows_list: &[usize]) -> Result<()> {
         const INJECT_SCALE: f32 = 0.25;
         use crate::quantized::{GgmlDType, QTensor};
         use crate::vulkan::{BlockKind, BlockWeight};
-        let Some(vk) = device() else { return Ok(()) };
-        let cols = 8192;
-        for rows in [4usize, 256] {
+        let vk = vk.clone();
+        for &rows in rows_list {
             let w = Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?;
             let q = QTensor::quantize(&w, GgmlDType::Q8_0)?;
             let weight = BlockWeight::new(&vk, BlockKind::Q8_0, (1, rows, cols), &q.data()?)?;
@@ -4625,7 +4633,7 @@ mod tests {
         }
         // a hyper-connection read's pair, 256 and 4 rows over one input in one dispatch: each its own product, the
         // second also as inject weights (2 sigmoid(scale y))
-        let weights = [256usize, 4].map(|rows| -> Result<_> {
+        let weights = [rows_list[1], rows_list[0]].map(|rows| -> Result<_> {
             let q = QTensor::quantize(
                 &Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?,
                 GgmlDType::Q8_0,

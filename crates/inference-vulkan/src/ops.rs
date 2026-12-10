@@ -429,7 +429,13 @@ impl MatVecExact<'_> {
 }
 
 pub(crate) const EXACT_BINDINGS: usize = 5;
-pub(crate) const EXACT_PUSH_BYTES: u32 = 9 * 4;
+pub(crate) const EXACT_PUSH_BYTES: u32 = 10 * 4;
+// mat_vec_exact_q8_0.comp's workgroup and the threads a Q8_0 block takes
+const EXACT_THREADS: usize = 256;
+const EXACT_LANES_PER_BLOCK: usize = 8;
+// the fewest threads a row takes when rows share a workgroup: a whole subgroup on any device (AMD's are 64 wide)
+const EXACT_MIN_ROW_THREADS: usize = 64;
+const EXACT_MAX_GROUP_ROWS: usize = EXACT_THREADS / EXACT_MIN_ROW_THREADS;
 
 pub(crate) const HYPER_BINDINGS: usize = 4;
 pub(crate) const HYPER_PUSH_BYTES: u32 = 10 * 4;
@@ -962,8 +968,14 @@ impl Recorder<'_> {
             w2.1,
         ])?;
         bytes.extend_from_slice(&scale.unwrap_or(0.0).to_bits().to_le_bytes());
+        // short rows share a workgroup: as many as leave each the threads its blocks take, whole subgroups of any device
+        let row_threads = (op.cols / 32 * EXACT_LANES_PER_BLOCK).next_power_of_two();
+        let group_rows =
+            (EXACT_THREADS / row_threads.max(EXACT_MIN_ROW_THREADS)).clamp(1, EXACT_MAX_GROUP_ROWS);
+        bytes.extend(words(&[group_rows])?);
         let all = op.rows + rows2;
-        let groups_x = grid_x(all);
+        let groups = all.div_ceil(group_rows);
+        let groups_x = grid_x(groups);
         self.profile_shape(
             || format!("m={}+{rows2} n={} k={}", op.rows, op.x_rows, op.cols),
             all * op.cols * op.x_rows,
@@ -978,7 +990,7 @@ impl Recorder<'_> {
                 y2.buffer,
             ],
             &bytes,
-            [groups_x as u32, all.div_ceil(groups_x) as u32, 1],
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
         );
         for buffer in [op.weights.0, op.x.0, op.y, w2.0, y2] {
             self.retain(buffer.clone());
