@@ -256,6 +256,29 @@ impl BlockWeight {
         }
     }
 
+    /// A stack of `dims` experts in device memory from the pool, unwritten: for [`Self::copy_experts_from`] to fill.
+    pub fn uninit(
+        device: &crate::Device,
+        kind: BlockKind,
+        dims: (usize, usize, usize),
+    ) -> Result<Self> {
+        #[cfg(feature = "vulkan")]
+        return Ok(Self {
+            buffer: crate::vulkan_backend::uninit_block_weight(device, kind, dims)?,
+            kind,
+            dims,
+        });
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = (device, kind, dims);
+            Err(crate::Error::NotCompiledWithVulkanSupport)
+        }
+    }
+
+    pub fn kind(&self) -> BlockKind {
+        self.kind
+    }
+
     /// Expert `expert` of `src` (another stack of this kind and expert shape) copied into this stack's `slot`, on the
     /// device and ordered on the stream after the work recorded before it.
     pub fn copy_expert_from(&self, slot: usize, src: &Self, expert: usize) -> Result<()> {
@@ -277,6 +300,30 @@ impl BlockWeight {
         #[cfg(not(feature = "vulkan"))]
         {
             let _ = (slot, expert);
+            Err(crate::Error::NotCompiledWithVulkanSupport)
+        }
+    }
+
+    /// [`Self::copy_expert_from`] for each `(slot, expert)` of `pairs`, in one transfer.
+    pub fn copy_experts_from(&self, src: &Self, pairs: &[(usize, usize)]) -> Result<()> {
+        if src.kind != self.kind {
+            crate::bail!(
+                "a {:?} expert does not copy into a {:?} stack",
+                src.kind,
+                self.kind
+            );
+        }
+        #[cfg(feature = "vulkan")]
+        return crate::vulkan_backend::copy_block_experts(
+            &self.buffer,
+            &src.buffer,
+            self.kind,
+            (self.dims, src.dims),
+            pairs,
+        );
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = pairs;
             Err(crate::Error::NotCompiledWithVulkanSupport)
         }
     }
@@ -991,6 +1038,38 @@ pub fn biased_decode(op: &BiasedDecode<'_>) -> Result<Option<Tensor>> {
 pub struct StreamScope {
     #[cfg(feature = "vulkan")]
     _scope: Option<inference_vulkan::StreamScope>,
+}
+
+/// Records this thread's copies on `device`'s transfer queue until the scope drops, or on `fallback_key`'s stream
+/// where it has none.
+pub fn transfer_scope(device: &crate::Device, fallback_key: usize) -> StreamScope {
+    #[cfg(feature = "vulkan")]
+    return StreamScope {
+        _scope: device
+            .as_vulkan_device()
+            .ok()
+            .map(|d| d.context().transfer_scope(fallback_key)),
+    };
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (device, fallback_key);
+        StreamScope {}
+    }
+}
+
+/// Submits what this thread's stream recorded on `device` without waiting for it.
+pub fn flush(device: &crate::Device) -> Result<()> {
+    #[cfg(feature = "vulkan")]
+    return device
+        .as_vulkan_device()?
+        .context()
+        .flush()
+        .map_err(crate::vulkan_backend::vk_err);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = device;
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
 }
 
 pub fn stream_scope(device: &crate::Device, key: usize) -> StreamScope {

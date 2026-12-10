@@ -248,6 +248,16 @@ impl Allocation {
 }
 
 // a buffer of `capacity` bytes bound to memory of its own, device-local or host-visible, for the caller to free
+// a buffer the compute queues and the transfer queue (where there is one) both use, with no ownership transfers
+fn sharing<'a>(context: &'a Context, info: vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
+    if context.queue_families.len() > 1 {
+        info.sharing_mode(vk::SharingMode::CONCURRENT)
+            .queue_family_indices(&context.queue_families)
+    } else {
+        info.sharing_mode(vk::SharingMode::EXCLUSIVE)
+    }
+}
+
 pub(crate) fn create_bound(
     context: &Context,
     capacity: u64,
@@ -257,10 +267,10 @@ pub(crate) fn create_bound(
     let usage = vk::BufferUsageFlags::STORAGE_BUFFER
         | vk::BufferUsageFlags::TRANSFER_SRC
         | vk::BufferUsageFlags::TRANSFER_DST;
-    let info = vk::BufferCreateInfo::default()
-        .size(capacity)
-        .usage(usage)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let info = sharing(
+        context,
+        vk::BufferCreateInfo::default().size(capacity).usage(usage),
+    );
     // SAFETY: the create info outlives the call
     let buffer = unsafe { device.create_buffer(&info, None)? };
     // SAFETY: the buffer was created on this device
@@ -776,6 +786,36 @@ impl Buffer {
         })
     }
 
+    /// As [`Self::copy_from`] for several `(at, src_at, len)` ranges of `src`, between one pair of barriers.
+    pub fn copy_ranges_from(
+        &self,
+        src: &Buffer,
+        ranges: &[(usize, usize, usize)],
+    ) -> Result<Batch> {
+        if let Some(&(at, src_at, len)) = ranges
+            .iter()
+            .find(|&&(at, src_at, len)| at + len > self.len || src_at + len > src.len)
+        {
+            return Err(Error::Invalid(format!(
+                "{len} bytes from {src_at} of {} to {at} of {}",
+                src.len, self.len
+            )));
+        }
+        self.context.record(|recorder| {
+            let regions: Vec<_> = ranges
+                .iter()
+                .map(|&(at, src_at, len)| (self.buffer, at as u64, src_at as u64, len as u64))
+                .collect();
+            recorder.copies(src.buffer, &regions);
+            src.retain_in(recorder);
+            self.retain_in(recorder);
+            Ok(Batch {
+                stream: recorder.stream,
+                serial: recorder.serial,
+            })
+        })
+    }
+
     /// The mapping's bytes, read in place without waiting: for a host buffer the batch that last wrote it has finished.
     pub fn read_mapped(&self, out: &mut [u8]) -> Result<()> {
         if self.ptr.is_null() || out.len() > self.len {
@@ -1178,11 +1218,13 @@ impl ImportedMemory {
         let handle = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
         let device = &context.device;
         let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
-        let info = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .push_next(&mut external);
+        let info = sharing(
+            context,
+            vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER),
+        )
+        .push_next(&mut external);
         // SAFETY: the pages are the caller's to keep mapped (this fn's contract); the create infos outlive their calls
         unsafe {
             let buffer = device.create_buffer(&info, None)?;
