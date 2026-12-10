@@ -406,7 +406,7 @@ impl dyn Pipeline {
         let decode_lookahead = lookahead.is_enabled()
             && !is_prompt
             && !ctx.return_raw_logits
-            && super::execution::chains_decode_steps(&self.device())
+            && super::execution::chains_decode_steps(&self.device(), self.replays_vulkan_decode())
             && self.supports_device_sampling()
             && sampling::can_submit_token_batch_seqs(input_seqs, &self.device())
             && sampling::can_launch_one_token_lookahead(

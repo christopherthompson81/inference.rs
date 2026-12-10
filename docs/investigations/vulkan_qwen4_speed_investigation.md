@@ -1565,3 +1565,36 @@ f16 copy (Run 60)   3,395 / 2,665 / 2,606    3,462 / 2,569 / 2,583
 CUDA (q8)           ~3,690 / ~3,340 / 3,072
 ```
 Vulkan q8 prefill is now ~95% of CUDA's from 12K to 64K.
+
+## Run 62 - 2026-12-10 02:45
+
+Question: can Vulkan decode replay (opt-in since #1142, ~+8% on Qwen4 in Runs 45 and 54) be on by default for Qwen4?
+
+The whole Vulkan suite under `INFERENCE_VULKAN_REPLAY=1`: 103 of 104, the failure `flash_next_vulkan_kv_on_host_
+decodes_as_in_vram` (Qwen4's shape, a host K/V): decoding matched, but the host model's next prompt scored wrong from
+row 1 (99 of 100 rows, up to 4 nats), the VRAM model right. Narrowed by probes: not the prefix cache (off: same), not
+the kept-block cache (off: same); a fresh identity table in `stage_vulkan_host_pages` instead of the cached
+`identity_u32` one: passes. The cached identity's memory was being overwritten: a capture's temporaries, dropped by the
+code once recorded, went back to the pool while the capture held them, and the pool hands a buffer used by one stream
+alone back out at once (stream-ordered reuse); a later `identity_u32` took one, and every replay wrote it again.
+
+Changes (branch `perf/vulkan-replay-default`):
+- `Held` gets a `captured` flag, set by `end_capture` on every allocation a capture retains; the pool's early,
+  same-stream reuse skips a captured allocation (idle, once the capture drops it, it is reused as before). Test
+  `a_capture_keeps_its_buffers_from_the_pool` fails with the old rule ("a live capture's buffer was handed out again").
+  The bug could corrupt any buffer reused so, on any model under replay.
+- Replay is chosen per model: `replays_vulkan_decode` (model traits, false by default; Qwen's text model where it has
+  QSA, i.e. Qwen4 and Flash-Next, the models measured under replay), through the pipeline (`chains_decode_steps` and
+  the decoder's replay take it). `INFERENCE_VULKAN_REPLAY=1` / `0` still turns it on / off for every model; decode
+  metadata stages on the host once a replaying model has asked.
+
+Vulkan suite with the default (the tiny Qwen4 models now replay): 105 of 105. Real Qwen4 (UD-IQ4_XS, q8 K/V), one binary,
+`INFERENCE_VULKAN_REPLAY=0` against the default, alternated twice (`rp_check.sh`):
+```
+                                    eager                      replay (default)
+short prompt, 300 tokens            a6b717913e2f               a6b717913e2f      (sha1 of the greedy text, both rounds)
+12K prompt, 200 tokens              17b122d865fe               17b122d865fe
+30K prompt, host K/V                3d3bafe4105a               3d3bafe4105a
+second 30K prompt, same server      85d0b51c3092               85d0b51c3092
+steady decode (1,500 tokens)        111.5 / 106.5 tok/s        121.5 / 117.4     (+9.5%)
+```

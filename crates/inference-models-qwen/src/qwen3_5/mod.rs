@@ -269,6 +269,10 @@ impl MultimodalModel for Qwen3_5Model {
         NormalModel::token_window(&self.text)
     }
 
+    fn replays_vulkan_decode(&self) -> bool {
+        NormalModel::replays_vulkan_decode(&self.text)
+    }
+
     fn stage_decode_window(&self, window: &crate::model::TokenWindow) -> Result<bool> {
         NormalModel::stage_decode_window(&self.text, window)
     }

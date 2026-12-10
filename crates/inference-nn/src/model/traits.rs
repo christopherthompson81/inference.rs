@@ -122,6 +122,11 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn token_window(&self) -> Option<usize> {
         None
     }
+    /// Whether Vulkan replays this model's decode steps from a capture by default (the model was measured and checked
+    /// under replay); `INFERENCE_VULKAN_REPLAY` overrides it either way.
+    fn replays_vulkan_decode(&self) -> bool {
+        false
+    }
     /// Readies what a one-token decode step reads from `window` on the device, so a captured step replays it (until
     /// [`NormalModel::unstage_decode_window`]); false for a model that cannot.
     fn stage_decode_window(
@@ -287,6 +292,10 @@ pub trait MultimodalModel:
     /// As `NormalModel::token_window`.
     fn token_window(&self) -> Option<usize> {
         None
+    }
+    /// As `NormalModel::replays_vulkan_decode`.
+    fn replays_vulkan_decode(&self) -> bool {
+        false
     }
     /// As `NormalModel::stage_decode_window`.
     fn stage_decode_window(

@@ -111,6 +111,8 @@ pub(crate) struct Held {
     context: std::sync::Weak<Context>,
     allocation: Allocation,
     usage: Usage,
+    // a capture holds it: every replay uses it again, out of the stream's order with whatever took it since
+    captured: AtomicBool,
 }
 
 /// Which batch wrote some memory, and which streams have used it since it was handed out: the first command to use a
@@ -178,7 +180,12 @@ impl Held {
     // whether `stream` may take it before the work using it finishes: idle, or used by that stream alone, whose order
     // puts the new work after the old
     fn takeable(held: &Arc<Held>, stream: usize) -> bool {
-        Held::idle(held) || held.usage.only(stream)
+        Held::idle(held) || (held.usage.only(stream) && !held.captured.load(Ordering::Acquire))
+    }
+
+    /// Marks it held by a capture, so the pool hands it out again only once the capture drops it.
+    pub(crate) fn mark_captured(&self) {
+        self.captured.store(true, Ordering::Release);
     }
 }
 
@@ -418,6 +425,7 @@ impl Buffer {
             // a larger class's allocation goes back to its own class
             let capacity = held.allocation.size;
             held.usage.reset();
+            held.captured.store(false, Ordering::Release);
             return Ok(Self {
                 context: context.clone(),
                 buffer,
@@ -542,6 +550,7 @@ impl Buffer {
                     size: capacity,
                 },
                 usage: Usage::default(),
+                captured: AtomicBool::new(false),
             });
             Ok(Self {
                 context: context.clone(),
@@ -1518,6 +1527,37 @@ mod tests {
             second.join().expect("second stream")
         })?;
         context.synchronize_all()
+    }
+
+    // a buffer a capture used and the code then dropped stays out of the pool while the capture lives: each replay writes
+    // it again, so stream-ordered reuse would hand later work memory a replay overwrites
+    #[test]
+    fn a_capture_keeps_its_buffers_from_the_pool() -> Result<()> {
+        let context = match Context::new() {
+            Ok(context) => context,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        const BYTES: usize = 1 << 20;
+        context.begin_capture()?;
+        let temporary = Arc::new(Buffer::new(&context, BYTES)?);
+        context.record(|r| {
+            r.fill(temporary.buffer, BYTES as u64, 7);
+            r.retain(temporary.clone());
+            Ok(())
+        })?;
+        let captured = temporary.buffer;
+        drop(temporary);
+        let capture = context.end_capture()?;
+        let next = Buffer::new(&context, BYTES)?;
+        assert_ne!(
+            next.buffer, captured,
+            "a live capture's buffer was handed out again"
+        );
+        drop(capture);
+        Ok(())
     }
 
     // an unpooled buffer dropped while a recorded write into it has not run keeps its memory until that batch finishes

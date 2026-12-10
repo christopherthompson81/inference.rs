@@ -9,10 +9,6 @@ use inference_tensor::{DType, Result, Tensor};
 // captures kept at once: a sequence's table widths step through a few buckets, batches change the rest
 const MAX_ENTRIES: usize = 16;
 
-pub(crate) fn vulkan_replay_enabled() -> bool {
-    inference_nn::perf_flags::vulkan_replay_enabled()
-}
-
 /// A decode step's attention metadata built on the host from its rows, with its positions: what a replay writes into its
 /// capture's inputs, without device tensors made and copied for each.
 pub(crate) fn host_metadata(

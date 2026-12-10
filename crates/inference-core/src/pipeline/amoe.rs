@@ -264,6 +264,10 @@ impl Pipeline for AnyMoePipeline {
         get_mut_arcmutex!(self.target).supports_device_sampling()
     }
 
+    fn replays_vulkan_decode(&self) -> bool {
+        get_mut_arcmutex!(self.target).replays_vulkan_decode()
+    }
+
     fn supports_packed_prefill(&self) -> bool {
         get_mut_arcmutex!(self.target).supports_packed_prefill()
     }
