@@ -1686,3 +1686,49 @@ UD-IQ4_XS resident       117.0 / 120.0             121.5 / 121.1   (+2.4%; CUDA 
 ```
 Next: the offload path itself, against CUDA's: miss rates on the same prompt (admission lag), fills off the decode
 stream.
+
+## Run 65 - 2026-12-10 09:00
+
+Question: after #1200, what is left of offloaded decode's gap (98.5 against CUDA's 117 tok/s), and is it the
+expert cache's hit rate (the user: CUDA swaps hot experts back to the GPU so few miss)?
+
+Miss rates (probe binary, cumulative misses printed each second, the same greedy 1000-token decode, UD-Q5_K_S,
+default plan): Vulkan 1,679 misses (1.7 a token, 0.5% of routes), CUDA 1,457 (1.5, 0.5%). Admission from late route
+logs costs Vulkan almost nothing in hits.
+
+Upper bound on the host-stack pass: a throwaway build dropping it (wrong output) decoded 101.2 / 106.2 against
+98.8 / 98.8 tok/s: +2-7%. The pass runs every layer every token although ~0.04 routes a layer miss.
+
+Resident against offloaded, profiled with replay off (the profiler does not see replayed steps; a replayed
+`INFERENCE_VULKAN_PROFILE` run caught 31 decode tokens in 7.8 s): K/V type does not matter (IQ4_XS resident at q3 115.3,
+q8 114.2 tok/s profiled). UD-IQ4_XS and UD-Q5_K_S differ in their dense types (IQ4_XS has Q5_K/Q6_K dense projections,
+Q5_K_S Q8_0), so the diff splits into offload bookkeeping, ~0.85 ms a token (`index_b32` table lookups +331 us, host
+passes ~280 us, their conversions and sums ~260 us), and dense Q8_0 matvecs, ~4.6 ms a token against CUDA's ~3.5:
+```
+Vulkan, offloaded, replay off       calls   us each   GB/s
+glu_mat_vecs_q8_0_q8 m=512 k=2048   40      12.2      91    (CUDA fused GLU ~3.9 us)
+exact m=8192 k=256                  81      9.9       224
+exact m=256+4 k=8192                80      8.6       262   (CUDA q8_0_exact_rows: 5.6 us a call on average)
+mat_vecs_q8_0 m=2048 k=512          40      4.3       262
+```
+`vulkan_decode_matvec_bandwidth` now rotates 8 copies of the exact and GLU weights (one 2.2 MB weight stayed in L2:
+the GLU took 6.2 us GPU time alone against 12.2 in the model) and times the single 8192 x 256 exact read too. GPU time
+(`INFERENCE_VULKAN_PROFILE` on the bench), from memory:
+```
+                         before   after
+glu q8_0 2 x 512x2048    7.1      6.2    one row a workgroup (512 workgroups, not 256) where the output is quantized
+exact 8192 x 256         10.9     9.6    accumulator loops unrolled to constant bounds (a push-constant bound
+exact 256+4 x 8192       9.1      8.3    indexed the f32 array dynamically)
+```
+Dead end: 32 threads a short row (CUDA's warp a row) instead of 64 changed nothing (9.6 / 8.3).
+
+Steady decode, alternated twice (tok/s): UD-IQ4_XS resident 121.8 / 121.2 -> 123.5 / 123.5 (+1.6%), UD-Q5_K_S
+offloaded 98.4 / 98.6 -> 98.9 / 99.3 (+0.6%).
+
+Side finding: the bench with the extra weights aborts about 3 runs in 4 after it passes ("corrupted double-linked list",
+"double free or corruption"), with or without the profiler. gdb: the abort is in a driver thread (`start_thread` ->
+libnvidia-glcore -> `_nv002nvvm` -> libnvidia-gpucomp -> free) compiling while the process exits; our pipeline builds are
+scoped threads, all joined. The driver recompiling a hot pipeline in the background, racing exit, is the likely cause;
+not chased.
+
+Next: the offload bookkeeping (one pass over cache and host stack, not two), then the exact matvec's remaining 2x.

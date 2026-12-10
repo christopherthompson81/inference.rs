@@ -7,6 +7,7 @@
 // takes the workgroups past `rows`, so two small projections of one input fill the GPU in one dispatch; with
 // `second_scale` nonzero it writes 2 sigmoid(y * second_scale) (a hyper-connection's inject weights) instead.
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
 
@@ -66,7 +67,7 @@ void main() {
     uint blocks = pc.cols / QK;
     uint sub = lt % LANES_PER_BLOCK;
     float acc[MAX_M];
-    for (uint m = 0; m < MAX_M; m++) {
+    [[unroll]] for (uint m = 0; m < MAX_M; m++) {
         acc[m] = 0.0;
     }
     for (uint b = lt / LANES_PER_BLOCK; live && b < blocks; b += row_threads / LANES_PER_BLOCK) {
@@ -86,11 +87,18 @@ void main() {
         vec4 q = vec4(lo(p0), hi(p0), lo(p1), hi(p1)) * d;
         // this lane's 4 values: vec4 index of value b * 32 + sub * 4
         uint xv = b * (QK / 4) + sub;
-        for (uint m = 0; m < pc.x_rows; m++) {
+        // constant bounds, so the accumulators stay in registers
+        [[unroll]] for (uint m = 0; m < MAX_M; m++) {
+            if (m >= pc.x_rows) {
+                break;
+            }
             acc[m] += dot(q, x[pc.x_off + m * (pc.cols / 4) + xv]);
         }
     }
-    for (uint m = 0; m < pc.x_rows; m++) {
+    [[unroll]] for (uint m = 0; m < MAX_M; m++) {
+        if (m >= pc.x_rows) {
+            break;
+        }
         float sum = subgroupAdd(acc[m]);
         if (subgroupElect()) {
             partial[m][gl_SubgroupID] = sum;

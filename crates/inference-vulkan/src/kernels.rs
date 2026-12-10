@@ -1596,7 +1596,11 @@ impl Recorder<'_> {
         }
         let (blocks, s_off) =
             self.quantized((op.x, op.x_offset), op.x_rows, op.cols, op.scratch)?;
-        let groups = op.rows.div_ceil(MATVEC_ROWS);
+        let q8_out = op.ty == BlockType::Q8_0
+            && op.rows.is_multiple_of(BLOCK_VALUES)
+            && op.x_rows * op.rows <= FUSED_Q8_MAX
+            && !Arc::ptr_eq(op.x, op.y);
+        let groups = op.rows.div_ceil(if q8_out { 1 } else { MATVEC_ROWS });
         let groups_x = crate::ops::grid_x(groups);
         let mut bytes = push_words(&[
             op.rows,

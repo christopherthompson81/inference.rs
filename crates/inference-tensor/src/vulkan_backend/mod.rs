@@ -4922,26 +4922,43 @@ mod tests {
             let q = QTensor::quantize(&w, GgmlDType::Q8_0)?;
             BlockWeight::new(&vk, BlockKind::Q8_0, (1, rows, cols), &q.data()?)
         };
-        let (down, inject) = (q8(256, 8192)?, q8(4, 8192)?);
+        // COPIES of each, rotated so L2 does not hold them: a decode step reads them from memory
+        const COPIES: usize = 8;
+        let pairs = (0..COPIES)
+            .map(|_| Ok((q8(256, 8192)?, q8(4, 8192)?)))
+            .collect::<Result<Vec<_>>>()?;
         let xs = x(8192, 1)?;
         time(
             "exact q8_0 256+4 x 8192 (pair)",
             260 * 8192 / 32 * 34,
-            Box::new(|_| {
+            Box::new(|i| {
+                let (down, inject) = &pairs[i % COPIES];
                 Ok(down
-                    .mat_vec_exact_pair(&inject, Some(0.25), &xs)?
+                    .mat_vec_exact_pair(inject, Some(0.25), &xs)?
                     .expect("paired")
                     .0)
             }),
         )?;
-        let (gate, up) = (q8(512, 2048)?, q8(512, 2048)?);
+        let reads = (0..COPIES)
+            .map(|_| q8(8192, 256))
+            .collect::<Result<Vec<_>>>()?;
+        let xs = x(256, 1)?;
+        time(
+            "exact q8_0 8192 x 256",
+            8192 * 256 / 32 * 34,
+            Box::new(|i| Ok(reads[i % COPIES].mat_vec_exact(&xs)?.expect("exact"))),
+        )?;
+        let glus = (0..COPIES)
+            .map(|_| Ok((q8(512, 2048)?, q8(512, 2048)?)))
+            .collect::<Result<Vec<_>>>()?;
         let xs = x(2048, 1)?;
         time(
             "glu q8_0 2 x 512x2048 (shared expert)",
             2 * 512 * 2048 / 32 * 34,
-            Box::new(|_| {
+            Box::new(|i| {
+                let (gate, up) = &glus[i % COPIES];
                 Ok(gate
-                    .glu_mat_vec(&up, &xs, crate::vulkan::GluAct::Silu)?
+                    .glu_mat_vec(up, &xs, crate::vulkan::GluAct::Silu)?
                     .expect("glu"))
             }),
         )?;
