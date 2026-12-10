@@ -1645,3 +1645,44 @@ replay with the hooks               bafe5bef5b9f / 099a1094b887    91.8 / 93.0 t
 ```
 Left: with experts offloaded Vulkan decodes at ~79% of CUDA's 117 and prefills at 64-74%; with them resident every
 row is within 87-103% (the 2K prefill lowest).
+
+## Run 64 - 2026-12-10 06:00
+
+Question: with experts offloaded (UD-Q5_K_S, default plan), where does Vulkan decode lose to CUDA (~92 against 117
+tok/s after #1199)?
+
+Command: `off_prof.sh` (scratch): Vulkan under `INFERENCE_VULKAN_PROFILE` (replay), CUDA under nsys, steady decode;
+Vulkan's pure-decode windows summed by kernel and shape. GPU per token: Vulkan ~10.8 ms, CUDA 7.8 (both GPU-bound).
+```
+us a token                                   Vulkan                 CUDA
+MoE: misses (Vulkan: GPU over PCIe)          443                    (CPU, beside the GPU)
+MoE: cached experts                          1,227                  ~1,180 (all MoE matvecs)
+MoE: fills                                   254 (decode stream)    (own copy stream)
+doorbell add                                 -                      252
+dense Q8_0 matvecs                           ~5,200                 ~3,500
+  of them the exact (hyper read) matvec      2,354                  903 (q8_0_exact_rows, both shapes)
+     m=8192 k=256, 81 a token                1,690 (20.9 us, ~107 GB/s)
+     m=256+4 k=8192, 80 a token              663 (8.3 us, ~270 GB/s)
+```
+Ruled out first (the user asked how CUDA lays memory out): both plans hold q3 K/V (160 MB of it on the host), 32K,
+200 / 204 cached experts a layer; a probe counting `Buffer::exact` weights placed in host memory found none; fewer
+cache slots made decode slower (200: 89.7, 180: 87.0, 160: 82.6 tok/s), so no weight spills. The architectural
+differences (CUDA runs misses on the CPU, fills on its own stream, admits the current step's misses with GPU-stamped
+recency; Vulkan reads misses over PCIe, fills on the decode stream, admits from route logs a step or more late) cost
+~0.5 ms here; the larger part is the exact Q8_0 matvec, a resident model's kernel too.
+
+`mat_vec_exact_q8_0.comp` gave every weight row a 256-thread workgroup, 8 threads a 32-value block: a 256-column row
+(8 blocks) kept 64 threads busy and paid a whole workgroup's reduction, 8,192 workgroups a call. Change (branch
+`perf/vulkan-exact-q8-rows`): `group_rows` rows a workgroup, each at least 64 threads (a whole subgroup on any device),
+4 for 256 columns, 1 for long rows; each row's subgroups reduce on their own, and threads past the last row only reach
+the barrier. Test `vulkan_exact_q8_0_matvec_keeps_f32_activations` also runs 256 columns at 7 and 259 rows (last
+workgroup part empty) and the paired weights across a workgroup; a reduction ignoring a thread's row fails it.
+
+Steady decode A/B, alternated twice (tok/s):
+```
+                         before (master + #1199)   packed rows
+UD-Q5_K_S offloaded      89.7 / 89.4               98.7 / 98.3     (+10%; CUDA 117)
+UD-IQ4_XS resident       117.0 / 120.0             121.5 / 121.1   (+2.4%; CUDA 127)
+```
+Next: the offload path itself, against CUDA's: miss rates on the same prompt (admission lag), fills off the decode
+stream.

@@ -1,6 +1,7 @@
 #version 450
 // y[m] = W x[m] for up to MAX_M f32 activation rows against Q8_0 W (`rows x cols`), the activations unquantized, for a
-// projection whose 8-bit activations cost accuracy (the hyper-connections' reads): a workgroup a weight row, blocks of
+// projection whose 8-bit activations cost accuracy (the hyper-connections' reads): `group_rows` weight rows a workgroup
+// (short rows share one, whole subgroups each, so a row of few blocks does not leave most of it idle), blocks of
 // an f16 d then 32 int8 (17 u16s), each taken by 8 threads 4 values apiece so a subgroup reads whole blocks and the
 // activations contiguously; the sums in f32. A second weight of `rows2` rows over the same activations (W2 into Y2)
 // takes the workgroups past `rows`, so two small projections of one input fill the GPU in one dispatch; with
@@ -28,6 +29,8 @@ layout(push_constant) uniform PushConstants {
     uint rows2;
     uint w2_off;
     float second_scale;
+    // weight rows a workgroup, each THREADS / group_rows threads (whole subgroups)
+    uint group_rows;
 } pc;
 
 const uint THREADS = 256;
@@ -48,24 +51,25 @@ float hi(uint pair) {
 }
 
 void main() {
-    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
-    if (row >= pc.rows + pc.rows2) {
-        return;
-    }
-    // uniform across the workgroup
+    uint t = gl_LocalInvocationID.x;
+    uint row_threads = THREADS / pc.group_rows;
+    uint local = t / row_threads;
+    uint lt = t % row_threads;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * pc.group_rows + local;
+    // a row past the last does no work, but its threads still reach the barrier
+    bool live = row < pc.rows + pc.rows2;
     bool second = row >= pc.rows;
     uint out_rows = second ? pc.rows2 : pc.rows;
     if (second) {
         row -= pc.rows;
     }
-    uint t = gl_LocalInvocationID.x;
     uint blocks = pc.cols / QK;
-    uint sub = t % LANES_PER_BLOCK;
+    uint sub = lt % LANES_PER_BLOCK;
     float acc[MAX_M];
     for (uint m = 0; m < MAX_M; m++) {
         acc[m] = 0.0;
     }
-    for (uint b = t / LANES_PER_BLOCK; b < blocks; b += THREADS / LANES_PER_BLOCK) {
+    for (uint b = lt / LANES_PER_BLOCK; live && b < blocks; b += row_threads / LANES_PER_BLOCK) {
         float d;
         uint p0, p1;
         if (second) {
@@ -93,19 +97,21 @@ void main() {
         }
     }
     barrier();
-    if (t < pc.x_rows) {
+    // a row's subgroups are consecutive: its threads span whole ones
+    uint row_subgroups = row_threads / gl_SubgroupSize;
+    if (live && lt < pc.x_rows) {
         float total = 0.0;
-        for (uint g = 0; g < gl_NumSubgroups; g++) {
-            total += partial[t][g];
+        for (uint g = 0; g < row_subgroups; g++) {
+            total += partial[lt][local * row_subgroups + g];
         }
         if (second) {
             // hyper_main.glsl's INJECT_WEIGHTS, written alike so the results match it
             if (pc.second_scale != 0.0) {
                 total = 2.0 * (1.0 / (1.0 + exp(-(total * pc.second_scale))));
             }
-            y2[t * out_rows + row] = total;
+            y2[lt * out_rows + row] = total;
         } else {
-            y[pc.y_off + t * out_rows + row] = total;
+            y[pc.y_off + lt * out_rows + row] = total;
         }
     }
 }
