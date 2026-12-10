@@ -2421,7 +2421,12 @@ impl Recorder<'_> {
 
 pub(crate) const MOE_MATVEC_BINDINGS: usize = 5;
 pub(crate) const MOE_MATVEC_PUSH_BYTES: u32 = 10 * 4;
-pub(crate) const MOE_SPLIT_BINDINGS: usize = 6;
+pub(crate) const MOE_SPLIT_BINDINGS: usize = 8;
+pub(crate) const OFFLOAD_ROUTE_BINDINGS: usize = 9;
+pub(crate) const OFFLOAD_ROUTE_PUSH_BYTES: u32 = 4 * 4;
+// moe_offload_route's workgroup (a route a thread), and the most victims its admission record has room for
+const OFFLOAD_ROUTE_MAX_ROUTES: usize = 64;
+pub const OFFLOAD_MAX_VICTIMS: usize = 8;
 pub(crate) const MOE_SPLIT_PUSH_BYTES: u32 = 12 * 4;
 pub(crate) const MOE_SORT_BINDINGS: usize = 2;
 pub(crate) const RMS_Q8_BINDINGS: usize = 7;
@@ -2485,6 +2490,28 @@ pub struct MoeHostStack<'a> {
     pub weights: &'a Arc<dyn crate::Bound>,
     pub experts: usize,
     pub base: usize,
+    /// u32 a route from the buffer's start: the cached slot its host expert is copied into as it is read, or
+    /// [`MOE_SKIP_ROUTE`] ([`OffloadRoute`]'s `dst`)
+    pub dst: &'a Arc<Buffer>,
+}
+
+/// An offloaded layer's decode routes over its tables, `routes` u32 ids from `ids.1`: `routed` (cached slot or
+/// `host_base + expert`) and `dst` for the split matvec, up to `victims`' slots admitting missed experts on the device
+/// (`table`, `cache_table`, `host_table` and the slots' `owners` rewritten, used `victims` cleared, `admitted` written
+/// as (slot, expert) pairs ending at a [`MOE_SKIP_ROUTE`] slot).
+pub struct OffloadRoute<'a> {
+    pub routes: usize,
+    pub ids: (&'a Arc<Buffer>, usize),
+    pub host_base: usize,
+    pub victims: usize,
+    pub table: &'a Arc<Buffer>,
+    pub cache_table: &'a Arc<Buffer>,
+    pub host_table: &'a Arc<Buffer>,
+    pub owners: &'a Arc<Buffer>,
+    pub victim_slots: &'a Arc<Buffer>,
+    pub routed: &'a Arc<Buffer>,
+    pub dst: &'a Arc<Buffer>,
+    pub admitted: &'a Arc<Buffer>,
 }
 
 /// How a router turns logits into scores or weights.
@@ -2596,6 +2623,15 @@ impl Recorder<'_> {
                 bytes.extend(words(&[host.base, host.weights.offset() as usize / 2])?);
                 buffers.push(host.weights.vk_buffer());
                 self.retain(host.weights.clone() as crate::Retained);
+                if host.dst.len() < op.slots * 4 {
+                    return Err(Error::Invalid(format!(
+                        "a split matvec's copy slots for {} routes",
+                        op.slots
+                    )));
+                }
+                buffers.push(host.dst.buffer);
+                buffers.push(op.weights.vk_buffer());
+                self.retain(host.dst.clone());
                 split
             }
             None => self.context.kernels.moe_mat_vecs(op.ty),
@@ -2795,6 +2831,46 @@ impl Recorder<'_> {
         );
         self.retain(op.weights.clone() as crate::Retained);
         for buffer in [op.ids.0, op.y, op.routing, op.scratch] {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn moe_offload_route(&self, op: &OffloadRoute<'_>) -> Result<()> {
+        if op.routes > OFFLOAD_ROUTE_MAX_ROUTES
+            || op.victims > OFFLOAD_MAX_VICTIMS
+            || op.victim_slots.len() < op.victims * 4
+            || op.admitted.len() < op.victims * 8
+            || op.routed.len() < op.routes * 4
+            || op.dst.len() < op.routes * 4
+        {
+            return Err(Error::Invalid(format!(
+                "offloaded routing of {} routes over {} victims",
+                op.routes, op.victims
+            )));
+        }
+        if op.routes == 0 {
+            return Ok(());
+        }
+        let bytes = words(&[op.routes, op.ids.1, op.host_base, op.victims])?;
+        let buffers = [
+            op.ids.0,
+            op.table,
+            op.cache_table,
+            op.host_table,
+            op.owners,
+            op.victim_slots,
+            op.routed,
+            op.dst,
+            op.admitted,
+        ];
+        self.context.kernels.moe_offload_route.dispatch(
+            self,
+            &buffers.map(|b| b.buffer),
+            &bytes,
+            [1, 1, 1],
+        );
+        for buffer in buffers {
             self.retain(buffer.clone());
         }
         Ok(())

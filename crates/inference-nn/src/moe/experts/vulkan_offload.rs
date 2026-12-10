@@ -5,14 +5,18 @@
 //! Two tables on the device route each expert to its cached slot or, where it has none, to itself in the host stack;
 //! every route runs over both stacks, skipped ([`SKIP_ROUTE`], zeros) in the one that does not serve it, and the two
 //! are added. Each forward copies its routes to host memory, which a later forward reads once they have landed: the
-//! experts they missed are copied into the least recently used slots on the device and the tables rewritten after the
-//! copies, both ordered on the stream. A decode step reads both stacks in one pass instead, and a long prompt reads the
-//! uncached experts from a device copy the layer before staged on the transfer queue while it computed.
+//! experts a prompt missed are copied into the least recently used slots on the device and the tables rewritten after
+//! the copies, both ordered on the stream. A decode step reads both stacks in one pass instead and admits its misses on
+//! the device: the matvec reading a missed expert over the bus copies it into a victim slot the host offered, and the
+//! step rewrites the tables (the host learns of it from a copy of the admissions). A long prompt reads the uncached
+//! experts from a device copy the layer before staged on the transfer queue while it computed.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 
-use inference_tensor::vulkan::{BlockKind, BlockWeight, GluAct, HostCopy, SKIP_ROUTE, write_u32};
+use inference_tensor::vulkan::{
+    BlockKind, BlockWeight, GluAct, HostCopy, OffloadTables, SKIP_ROUTE, offload_route, write_u32,
+};
 use inference_tensor::{DType, Device, DeviceLocation, Result, Tensor};
 
 use super::expert_cache::{CacheState, admission_order};
@@ -21,6 +25,8 @@ use super::{VulkanExperts, VulkanGateUp};
 
 // Missed experts a forward copies into the cache: each copy is ~0.1 ms of the bus per expert
 const MAX_FILLS_PER_FORWARD: usize = 4;
+// Slots the host offers a decode step to admit its misses into, refilled as the admissions land
+const DEVICE_VICTIMS: usize = 4;
 // A prompt of at least this many routes reads its uncached experts from a staged device copy, not over the bus: a
 // tiled pass reads an expert once per tile of its routes, a copy once
 const STAGE_MIN_ROUTES: usize = 4096;
@@ -57,6 +63,10 @@ pub(super) struct Layer {
     table: Tensor,
     // expert -> its place among the staged uncached experts, or SKIP_ROUTE (a long prompt's second pass)
     stage_table: Tensor,
+    // slot -> its expert or SKIP_ROUTE, the slots a decode step may admit into, and its admissions (slot, expert)
+    owners: Tensor,
+    victims: Tensor,
+    admitted: Tensor,
     slots: usize,
     topk: usize,
     state: Mutex<Lru>,
@@ -77,10 +87,14 @@ struct Lru {
     // the clock each slot's expert was last routed at
     stamps: Vec<u32>,
     clock: u32,
-    // routes copied to host memory, not yet read
-    logs: VecDeque<HostCopy>,
-    // each captured step's routes (by capture serial), which its replays write and the host then copies out
-    captured: VecDeque<(u64, Tensor)>,
+    // routes copied to host memory, not yet read, and whether the host admits their misses (else the device did)
+    logs: VecDeque<(HostCopy, bool)>,
+    // decode steps' admissions copied to host memory, never dropped: the host's view of the slots follows them
+    admissions: VecDeque<HostCopy>,
+    // the slot each victim entry offers the device, until its admission lands
+    offered: Vec<Option<usize>>,
+    // each captured step's routes (by capture serial) and whether it admitted on the device
+    captured: VecDeque<(u64, Tensor, bool)>,
 }
 
 // Each device's offloaded layers in the order they were built, the last one's next to be linked
@@ -142,6 +156,13 @@ impl VulkanOffloadedExperts {
                 device,
             )?,
             stage_table: Tensor::from_vec(vec![SKIP_ROUTE; experts], experts, device)?,
+            owners: Tensor::from_vec(vec![SKIP_ROUTE; slots], slots, device)?,
+            victims: Tensor::from_vec(vec![SKIP_ROUTE; DEVICE_VICTIMS], DEVICE_VICTIMS, device)?,
+            admitted: Tensor::from_vec(
+                vec![SKIP_ROUTE; 2 * DEVICE_VICTIMS],
+                2 * DEVICE_VICTIMS,
+                device,
+            )?,
             slots,
             topk,
             state: Mutex::new(Lru {
@@ -149,6 +170,8 @@ impl VulkanOffloadedExperts {
                 stamps: vec![0; slots],
                 clock: 0,
                 logs: VecDeque::new(),
+                admissions: VecDeque::new(),
+                offered: vec![None; DEVICE_VICTIMS],
                 captured: VecDeque::new(),
             }),
             next: Mutex::new(Weak::new()),
@@ -159,6 +182,7 @@ impl VulkanOffloadedExperts {
         for slot in 0..slots {
             layer.fill(&mut lru, slot, slot)?;
         }
+        layer.offer_victims(&mut lru)?;
         drop(lru);
         let layer = Arc::new(layer);
         let mut last = LAST_LAYER.lock().expect("offloaded layers poisoned");
@@ -191,6 +215,7 @@ impl Layer {
         }
         lru.cache.slot_of[expert] = Some(slot);
         lru.stamps[slot] = lru.clock;
+        write_u32(&self.owners, slot, &[expert_id(expert)])?;
         write_u32(&self.cache_table, expert, &[expert_id(slot)])?;
         write_u32(&self.table, expert, &[expert_id(slot)])?;
         write_u32(&self.host_table, expert, &[SKIP_ROUTE])
@@ -224,7 +249,7 @@ impl Layer {
     // while the layer before computes: this layer's misses admitted, then its uncached experts staged on the transfer
     // queue, submitted at once so the copies run beside the compute
     fn prefetch(&self, device: &Device) -> Result<()> {
-        self.admit(&mut self.state.lock().expect("expert cache poisoned"))?;
+        self.admit(&mut self.state.lock().expect("expert cache poisoned"), true)?;
         let uncached = self.uncached();
         if uncached.is_empty() {
             return Ok(());
@@ -240,31 +265,85 @@ impl Layer {
         Ok(())
     }
 
-    // the landed route logs: stamps for the cached experts they hit, the missed ones admitted into the cache
-    fn admit(&self, lru: &mut Lru) -> Result<()> {
+    // the landed route logs stamp the experts they hit and a prompt's misses fill slots, after the device's landed
+    // admissions; all of them, waited for, when the host fills slots or `exact` needs its view of the slots whole
+    fn admit(&self, lru: &mut Lru, exact: bool) -> Result<()> {
         let mut missed = Vec::new();
-        while let Some(routes) = lru.logs.front().and_then(HostCopy::try_read) {
-            lru.logs.pop_front();
+        while let Some(routes) = lru.logs.front().and_then(|(log, _)| log.try_read()) {
+            let (_, host_admits) = lru.logs.pop_front().expect("a landed log");
             lru.clock = lru.clock.wrapping_add(1);
             let clock = lru.clock;
             for expert in routes.into_iter().map(|id| id as usize) {
                 match lru.cache.slot_of.get(expert).copied() {
                     Some(Some(slot)) => lru.stamps[slot] = clock,
-                    Some(None) => missed.push(expert),
-                    None => {}
+                    Some(None) if host_admits => missed.push(expert),
+                    _ => {}
                 }
             }
         }
-        // any slot may go: the routes recorded after the copies read the new expert there, those before the old one
-        let in_use = vec![false; lru.cache.expert_in.len()];
+        let wait = exact || !missed.is_empty();
+        while let Some(log) = lru.admissions.front() {
+            let pairs = match log.try_read() {
+                Some(pairs) => pairs,
+                None if wait => log.read()?,
+                None => break,
+            };
+            lru.admissions.pop_front();
+            for &[slot, expert] in pairs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .take_while(|p| p[0] != SKIP_ROUTE)
+            {
+                let (slot, expert) = (slot as usize, expert as usize);
+                if let Some(old) = lru.cache.expert_in[slot].replace(expert)
+                    && lru.cache.slot_of[old] == Some(slot)
+                {
+                    lru.cache.slot_of[old] = None;
+                }
+                lru.cache.slot_of[expert] = Some(slot);
+                lru.stamps[slot] = lru.clock;
+                for offer in lru.offered.iter_mut().filter(|o| **o == Some(slot)) {
+                    *offer = None;
+                }
+            }
+        }
+        // slots on offer to the device stay out: it may have admitted into them already
+        let mut in_use = vec![false; lru.cache.expert_in.len()];
+        for &slot in lru.offered.iter().flatten() {
+            in_use[slot] = true;
+        }
         for expert in admission_order(missed)
             .into_iter()
             .take(MAX_FILLS_PER_FORWARD)
         {
+            if lru.cache.slot_of[expert].is_some() {
+                continue;
+            }
             let Some(slot) = lru.cache.victim(&in_use, &lru.stamps) else {
                 break;
             };
             self.fill(lru, slot, expert)?;
+        }
+        self.offer_victims(lru)
+    }
+
+    // each victim entry the device used, once its admission landed, offered the least recently used slot again
+    fn offer_victims(&self, lru: &mut Lru) -> Result<()> {
+        let mut in_use = vec![false; lru.cache.expert_in.len()];
+        for &slot in lru.offered.iter().flatten() {
+            in_use[slot] = true;
+        }
+        for entry in 0..lru.offered.len() {
+            if lru.offered[entry].is_some() {
+                continue;
+            }
+            let Some(slot) = lru.cache.victim(&in_use, &lru.stamps) else {
+                break;
+            };
+            in_use[slot] = true;
+            lru.offered[entry] = Some(slot);
+            write_u32(&self.victims, entry, &[expert_id(slot)])?;
         }
         Ok(())
     }
@@ -289,8 +368,13 @@ impl Layer {
             .lock()
             .expect("offloaded layers poisoned")
             .take();
+        let routes = forward.shape.num_tokens * self.topk;
         if !capturing && prefetched.is_none() {
-            self.admit(&mut self.state.lock().expect("expert cache poisoned"))?;
+            let exact = routes >= STAGE_MIN_ROUTES;
+            self.admit(
+                &mut self.state.lock().expect("expert cache poisoned"),
+                exact,
+            )?;
         }
         let tokens = forward.shape.num_tokens;
         let ids = forward
@@ -298,29 +382,52 @@ impl Layer {
             .to_dtype(DType::U32)?
             .flatten_all()?
             .contiguous()?;
-        let pass =
-            |experts: &VulkanExperts, host: Option<(&VulkanExperts, usize)>, table: &Tensor| {
-                let routed = table.index_select(&ids, 0)?.reshape((tokens, self.topk))?;
-                experts.forward_with(
-                    host,
-                    &MoEForward {
-                        xs: forward.xs,
-                        xs_flat: forward.xs_flat,
-                        topk_weights: forward.topk_weights,
-                        topk_ids: &routed,
-                        original_dtype: forward.original_dtype,
-                        shape: forward.shape,
-                        lora: None,
-                    },
-                    config,
-                )
-            };
-        // a decode's few routes read both stacks in one pass; a prompt's tiles take one stack a pass
-        let routes = tokens * self.topk;
-        let ys = if routes <= inference_tensor::vulkan::SPLIT_MAX_ROUTES {
-            pass(&self.cache, Some((&self.host, self.slots)), &self.table)?
+        let pass = |experts: &VulkanExperts, table: &Tensor| {
+            let routed = table.index_select(&ids, 0)?.reshape((tokens, self.topk))?;
+            experts.forward_with(
+                None,
+                &MoEForward {
+                    xs: forward.xs,
+                    xs_flat: forward.xs_flat,
+                    topk_weights: forward.topk_weights,
+                    topk_ids: &routed,
+                    original_dtype: forward.original_dtype,
+                    shape: forward.shape,
+                    lora: None,
+                },
+                config,
+            )
+        };
+        // a decode's few routes read both stacks in one pass and admit its misses; a prompt's tiles take a stack a pass
+        let split = routes <= inference_tensor::vulkan::SPLIT_MAX_ROUTES;
+        let ys = if split {
+            let (routed, dst) = offload_route(
+                &ids,
+                &OffloadTables {
+                    table: &self.table,
+                    cache_table: &self.cache_table,
+                    host_table: &self.host_table,
+                    owners: &self.owners,
+                    victims: &self.victims,
+                    admitted: &self.admitted,
+                    host_base: self.slots,
+                },
+            )?;
+            self.cache.forward_with(
+                Some((&self.host, self.slots, Some(&dst))),
+                &MoEForward {
+                    xs: forward.xs,
+                    xs_flat: forward.xs_flat,
+                    topk_weights: forward.topk_weights,
+                    topk_ids: &routed.reshape((tokens, self.topk))?,
+                    original_dtype: forward.original_dtype,
+                    shape: forward.shape,
+                    lora: None,
+                },
+                config,
+            )?
         } else if routes >= STAGE_MIN_ROUTES {
-            let cached = pass(&self.cache, None, &self.cache_table)?;
+            let cached = pass(&self.cache, &self.cache_table)?;
             let uncached = self.uncached();
             let staged = match prefetched {
                 Some(staged) if staged.uncached == uncached => Some(staged.experts),
@@ -334,7 +441,7 @@ impl Layer {
                         table[expert] = expert_id(i);
                     }
                     write_u32(&self.stage_table, 0, &table)?;
-                    (cached + pass(&staged, None, &self.stage_table)?)?
+                    (cached + pass(&staged, &self.stage_table)?)?
                 }
                 None => cached,
             };
@@ -348,8 +455,7 @@ impl Layer {
             }
             ys
         } else {
-            (pass(&self.cache, None, &self.cache_table)?
-                + pass(&self.host, None, &self.host_table)?)?
+            (pass(&self.cache, &self.cache_table)? + pass(&self.host, &self.host_table)?)?
         };
         let mut lru = self.state.lock().expect("expert cache poisoned");
         if capturing {
@@ -357,10 +463,12 @@ impl Layer {
                 lru.captured.pop_front();
             }
             lru.captured
-                .push_back((inference_tensor::vulkan::capture_serial(), ids));
+                .push_back((inference_tensor::vulkan::capture_serial(), ids, split));
         } else {
-            let log = HostCopy::new(&ids)?;
-            lru.push_log(log);
+            lru.push_log(HostCopy::new(&ids)?, !split);
+            if split {
+                lru.admissions.push_back(HostCopy::new(&self.admitted)?);
+            }
         }
         Ok(ys)
     }
@@ -372,33 +480,38 @@ impl Layer {
             .lock()
             .expect("offloaded layers poisoned")
             .take();
-        self.admit(&mut self.state.lock().expect("expert cache poisoned"))
+        self.admit(
+            &mut self.state.lock().expect("expert cache poisoned"),
+            false,
+        )
     }
 
     /// After capture `capture` replays: its routes copied to host memory, ordered before a later replay rewrites them.
     pub(super) fn after_replay(&self, capture: u64) -> Result<()> {
         let mut lru = self.state.lock().expect("expert cache poisoned");
-        let Some(ids) = lru
+        let Some((ids, split)) = lru
             .captured
             .iter()
-            .find(|(serial, _)| *serial == capture)
-            .map(|(_, ids)| ids.clone())
+            .find(|(serial, _, _)| *serial == capture)
+            .map(|(_, ids, split)| (ids.clone(), *split))
         else {
             return Ok(());
         };
-        let log = HostCopy::new(&ids)?;
-        lru.push_log(log);
+        lru.push_log(HostCopy::new(&ids)?, !split);
+        if split {
+            lru.admissions.push_back(HostCopy::new(&self.admitted)?);
+        }
         Ok(())
     }
 }
 
 impl Lru {
     // a route copy waiting to land, the oldest unread dropped past MAX_PENDING_ROUTE_LOGS
-    fn push_log(&mut self, log: HostCopy) {
+    fn push_log(&mut self, log: HostCopy, host_admits: bool) {
         if self.logs.len() >= MAX_PENDING_ROUTE_LOGS {
             self.logs.pop_front();
         }
-        self.logs.push_back(log);
+        self.logs.push_back((log, host_admits));
     }
 }
 
@@ -539,6 +652,54 @@ mod tests {
             &run(&resident, &xs, &ids)?,
             "prompt",
         )
+    }
+
+    // decode steps admit their misses on the device and a staged prompt follows at once, before their admissions are
+    // known to have landed: the prompt's uncached set must count every one (a stale one computes an expert twice or
+    // not at all)
+    #[test]
+    fn staged_prompt_follows_device_admissions() -> Result<()> {
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let (resident, offloaded) = layers(&vk)?;
+        let resident = |f: &MoEForward, c| resident.forward(f, c);
+        let offload = |f: &MoEForward, c| offloaded.forward(f, c);
+        // every input uploaded first and nothing read back until the prompt has run: either would wait for the
+        // admissions' copies too
+        let inputs = (0..6)
+            .map(|step| -> Result<(Tensor, Tensor)> {
+                let ids: Vec<u32> = (0..TOPK)
+                    .map(|k| expert_id(SLOTS + (step + k * 2) % (EXPERTS - SLOTS)))
+                    .collect();
+                Ok((
+                    Tensor::randn(0f32, 1., (1, HIDDEN), &vk)?,
+                    Tensor::from_vec(ids, (1, TOPK), &vk)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ids: Vec<u32> = (0..STAGED_TOKENS * TOPK)
+            .map(|i| expert_id((i * 7 + i / 3) % EXPERTS))
+            .collect();
+        let ids = Tensor::from_vec(ids, (STAGED_TOKENS, TOPK), &vk)?;
+        let xs = Tensor::randn(0f32, 1., (STAGED_TOKENS, HIDDEN), &vk)?;
+        vk.synchronize()?;
+        let steps = inputs
+            .iter()
+            .map(|(xs, ids)| run(&offload, xs, ids))
+            .collect::<Result<Vec<_>>>()?;
+        let prompt = run(&offload, &xs, &ids)?;
+        for (got, (xs, ids)) in steps.iter().zip(&inputs) {
+            assert_close(got, &run(&resident, xs, ids)?, "decode")?;
+        }
+        assert_close(&prompt, &run(&resident, &xs, &ids)?, "staged prompt")?;
+        let lru = offloaded.state.lock().expect("expert cache poisoned");
+        assert!(
+            lru.cache.slot_of[SLOTS..].iter().any(Option::is_some),
+            "no decode miss was admitted on the device: {:?}",
+            lru.cache.slot_of
+        );
+        Ok(())
     }
 
     // a captured decode step replayed with new routes: each replay matches the resident experts, and an expert every

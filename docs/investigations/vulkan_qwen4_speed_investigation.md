@@ -1887,3 +1887,75 @@ UD-Q5_K_S 28K prompt     2,026 / 1,914     2,605 / 2,605     (+33%; CUDA 30K: 2,
 ```
 Offloaded prefill: 12K level with CUDA, 30K at ~91%. The staging buffers live only while a prompt runs (pool memory),
 inside the activation reserve the plan already keeps; the expert cache keeps its slots.
+
+## Run 71 - 2026-12-10 23:30
+
+Question: what is left of offloaded decode's gap to CUDA at the same offload, and how much of it is misses vs fills?
+
+The default plan now caches 184-192 of 256 experts a layer (desktop apps hold ~1.8 GB of the 3090; Runs 64-65 had
+200-204), so CUDA's 117 tok/s was not a like-for-like target. Same binary, same desktop, UD-Q5_K_S, steady 1000-token
+greedy decode (scratch `q5_dec.sh`, `--moe-expert-cache` pinned where given):
+```
+default plan       CUDA 113.7 / 111.1 (192 slots)     Vulkan 105.9 (188 slots)
+176 slots          CUDA 112.7 / 113.3                 Vulkan 102.5 / 103.7      (gap ~9.5%)
+```
+CUDA barely moves from 192 to 176 slots; Vulkan loses ~2.5 tok/s for about one more miss a token.
+
+Counting probe (temporary statics in `admit`), 176 slots, per token over 40 layers: 4.4 misses (1.4% of routes),
+3.6 fills, `admit` 0.15 ms of host time (0.08 ms of it recording fills: ~20 us a fill, serial before each replay).
+At ~2.16 MB a Q5_K expert, misses + fills move ~17 MB a token over the PCIe gen 3 link (~1.4 ms at 12 GB/s).
+
+Bounds at 176 slots, alternated twice (tok/s; wrong output except base):
+```
+base (fills on the decode stream)          104.6 / 103.8
+fills' copies skipped (tables as usual)    107.2 / 109.0     (+3.7%)
+missed routes skipped                      107.7 / 107.4     (+3.2%)
+both                                       110.2 / 110.8     (+6%; CUDA 113: the ~2% resident kernel gap is the rest)
+```
+Fill caps (`MAX_FILLS_PER_FORWARD` 4 -> 2 / 1): 101.9-103.1, no change (fills -15%, misses +15%: bus bytes about
+equal).
+
+Fills on the transfer queue (`fill_async`: the slot evicted at once, its copy on the copy engines after a mark of the
+work recorded so far, opened by a later admit once landed; at most 4 pending), alternated twice:
+```
+master fills, misses skipped           105.9 / 106.2
+transfer fills, misses skipped         107.9 / 110.3     (level with skipping both)
+transfer fills, misses real            103.3 / 103.6     (no gain, as in the first try)
+```
+Off the decode stream the fills are free, but only once the misses stop reading over the bus inside the kernels: the
+two contend for the link. The lever is the misses' bus reads (CUDA runs them on the CPU) or the fills' (a miss already
+reads its expert over the bus; the kernel could write it into a victim slot as it reads, a fill at no bus cost).
+
+## Run 72 - 2026-12-11 02:00
+
+Question: does admitting decode misses on the device (the matvec that reads a missed expert over the bus copies it into
+a slot as it reads, so a fill costs no second bus read and no host recording) take back Run 71's fill cost?
+
+Change (branch `perf/vulkan-offload-decode-misses`): `moe_offload_route` replaces the decode's table gather. One
+workgroup looks each route up in `table`, then gives up to 4 misses a victim slot the host offered (`victims`; a
+victim is skipped while a route of the step reads its slot), rewrites `table`, `cache_table`, `host_table` and the
+slots' `owners` on the device, and writes the admissions (slot, expert) and each route's `dst`. The split matvecs take
+`dst` and a write-only alias of the cache stack: a workgroup of an admitted route copies its rows raw from host memory
+into the slot, then reads them back from there after a barrier. The host follows the admissions through a copy of
+them (never dropped), offers the used victims' entries again once they land, keeps offered slots out of its own
+fills, and waits for every admission before a long prompt's staging reads its view of the slots.
+
+Steps (176 slots, steady 1000-token decode, tok/s):
+```
+first try: copy loop reads host memory, compute reads it again     master 103.1 / 104.1    device 106.1 / 104.7
+  copy writes zeros instead (wrong output, no second read)          dev 104.6 / 106.6       zero-copy 108.5 / 109.7
+  -> host memory is not cached on the GPU: the second read crossed the bus again
+copy, barrier, compute from the slot (3 rounds)                    master 103.8 / 103.9 / 104.0    device 106.8 / 106.0 / 106.0
+copy batched (16 / 4 loads a thread before storing)                 16: 104.8 / 103.9 against 106.8 / 106.5 (registers); 4: level
+copy in u32s                                                        106.1 / 106.9 / 106.7 against 106.9 / 107.5 / 106.6: level
+```
+Kept: the plain u16 copy, barrier, compute from the slot: +2.3-3% at 176 slots (CUDA ~112.5; gap ~9.5% -> ~6%).
+Default plan, alternated twice: decode 105.0 / 106.5 -> 107.9 / 107.3, three ~12K prompts level (2,530-2,920 against
+2,730-2,950), decode after the prompts level (108); greedy text coherent (offloaded runs differ between themselves).
+
+Tests: `staged_prompt_follows_device_admissions` (decode steps admit on the device, a staged prompt follows with
+nothing read back in between) fails with the host's wait for the admissions removed (prompt off by 11,546 of 16,620);
+the decode tests fail with the copy writing zeros.
+
+Left: the misses' own bus reads (Run 71's ~3%; CUDA runs them on the CPU) and the ~2% kernel gap a resident model
+shows.

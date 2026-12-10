@@ -37,6 +37,22 @@ void main() {
     if (expert >= pc.host_base) {
         wsel = 1u;
         w_expert = pc.w2_base + (expert - pc.host_base) * pc.expert_u16;
+        uint into = dst[slot];
+        if (into != SKIP_ROUTE) {
+            // this workgroup's rows copied raw into the slot, then read back from there: the bus crossed once (the GPU
+            // keeps no host memory in its caches); no other route of the step reads the slot, so none of it is cached
+            uint row_u16 = pc.expert_u16 / pc.rows;
+            uint count = (min(row0 + ROWS, pc.rows) - row0) * row_u16;
+            uint from = w_expert + row0 * row_u16;
+            uint to = pc.w_base + into * pc.expert_u16 + row0 * row_u16;
+            for (uint i = tid; i < count; i += THREADS) {
+                wc[to + i] = w2[from + i];
+            }
+            memoryBarrierBuffer();
+            barrier();
+            wsel = 0u;
+            w_expert = pc.w_base + into * pc.expert_u16;
+        }
     }
 #endif
     uint blocks = pc.cols / QK;

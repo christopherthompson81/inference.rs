@@ -114,6 +114,38 @@ pub fn write_u32(t: &Tensor, at: usize, values: &[u32]) -> Result<()> {
     }
 }
 
+/// The most victim slots [`offload_route`] takes a step.
+pub const OFFLOAD_MAX_VICTIMS: usize = 8;
+
+#[cfg(feature = "vulkan")]
+const _: () = assert!(OFFLOAD_MAX_VICTIMS == inference_vulkan::OFFLOAD_MAX_VICTIMS);
+
+/// An offloaded layer's device state, u32 tensors from their buffers' starts: `table` (expert -> cached slot or
+/// `host_base + expert`), `cache_table` and `host_table` (expert -> slot or itself, else [`SKIP_ROUTE`]), `owners`
+/// (slot -> expert or [`SKIP_ROUTE`]), the `victims` slots the host offers and `admitted` (2 a victim).
+pub struct OffloadTables<'a> {
+    pub table: &'a Tensor,
+    pub cache_table: &'a Tensor,
+    pub host_table: &'a Tensor,
+    pub owners: &'a Tensor,
+    pub victims: &'a Tensor,
+    pub admitted: &'a Tensor,
+    pub host_base: usize,
+}
+
+/// An offloaded layer's decode routes for `ids` (u32, at most [`SPLIT_MAX_ROUTES`]): `(routed, dst)`, the ids
+/// [`BlockWeight::expert_mat_vec_split`] reads and each route's slot to copy its missed expert into, the victims'
+/// admissions applied to `tables` on the device.
+pub fn offload_route(ids: &Tensor, tables: &OffloadTables<'_>) -> Result<(Tensor, Tensor)> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::offload_route(ids, tables);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (ids, tables);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 /// A contiguous u32 Vulkan tensor copied to host memory on the stream, read once that copy has run, never waited for.
 pub struct HostCopy {
     #[cfg(feature = "vulkan")]
@@ -135,6 +167,19 @@ impl HostCopy {
             let _ = t;
             Err(crate::Error::NotCompiledWithVulkanSupport)
         }
+    }
+
+    /// The values, waiting for the copy to run.
+    pub fn read(&self) -> Result<Vec<u32>> {
+        #[cfg(feature = "vulkan")]
+        {
+            self.context
+                .wait_batch(self.batch)
+                .map_err(crate::vulkan_backend::vk_err)?;
+            Ok(self.try_read().unwrap_or_default())
+        }
+        #[cfg(not(feature = "vulkan"))]
+        Err(crate::Error::NotCompiledWithVulkanSupport)
     }
 
     /// The values, once the copy has run; `None` while it has not.
@@ -429,7 +474,8 @@ impl BlockWeight {
     }
 
     /// As [`Self::expert_mat_vec`] over this stack and `host` (the same type and shape): an id at or past `base`
-    /// reads `host`'s expert `id - base`. For a decode's few routes.
+    /// reads `host`'s expert `id - base`, copied into the slot of this stack `dst` names for its route (u32 a route,
+    /// [`offload_route`]'s) if any. For a decode's few routes.
     pub fn expert_mat_vec_split(
         &self,
         host: &Self,
@@ -437,11 +483,12 @@ impl BlockWeight {
         x: &Tensor,
         ids: &Tensor,
         x_div: usize,
+        dst: Option<&Tensor>,
     ) -> Result<Tensor> {
         if host.kind != self.kind || host.dims.1 != self.dims.1 || host.dims.2 != self.dims.2 {
             crate::bail!("a split expert matvec over stacks of different shapes");
         }
-        self.routed(x, ids, x_div, false, Some((host, base)))
+        self.routed(x, ids, x_div, false, Some((host, base, dst)))
     }
 
     fn routed_mat_vec(
@@ -460,7 +507,7 @@ impl BlockWeight {
         ids: &Tensor,
         x_div: usize,
         skips: bool,
-        host: Option<(&Self, usize)>,
+        host: Option<(&Self, usize, Option<&Tensor>)>,
     ) -> Result<Tensor> {
         #[cfg(feature = "vulkan")]
         return crate::vulkan_backend::expert_mat_vec(
@@ -472,7 +519,12 @@ impl BlockWeight {
                 ids: &ids.to_dtype(crate::DType::U32)?.contiguous()?,
                 x_div,
                 skips,
-                host: host.map(|(host, base)| (&host.buffer, host.dims.0, base)),
+                host: host.map(|(host, base, dst)| crate::vulkan_backend::SplitHost {
+                    buffer: &host.buffer,
+                    experts: host.dims.0,
+                    base,
+                    dst,
+                }),
             },
         );
         #[cfg(not(feature = "vulkan"))]

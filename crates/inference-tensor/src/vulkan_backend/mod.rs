@@ -1540,6 +1540,61 @@ pub(crate) fn write_u32(t: &Tensor, at: usize, values: &[u32]) -> Result<()> {
         .map_err(vk_err)
 }
 
+pub(crate) fn offload_route(
+    ids: &Tensor,
+    tables: &crate::vulkan::OffloadTables<'_>,
+) -> Result<(Tensor, Tensor)> {
+    let ids_b = bound(ids, DType::U32)?;
+    let at_start = |t: &Tensor| -> Result<Arc<Buffer>> {
+        let (buffer, offset) = bound(t, DType::U32)?;
+        if offset != 0 {
+            crate::bail!("an offloaded layer's tables start their buffers");
+        }
+        Ok(buffer)
+    };
+    let routes = ids.elem_count();
+    let victims = tables.victims.elem_count();
+    if tables.admitted.elem_count() < 2 * victims {
+        crate::bail!("{victims} victims' admissions take {} words", 2 * victims);
+    }
+    let device = ids.device().as_vulkan_device()?.clone();
+    let storage = || -> Result<VulkanStorage> {
+        Ok(VulkanStorage {
+            buffer: Arc::new(device.buffer(routes * 4)?),
+            device: device.clone(),
+            count: routes,
+            dtype: DType::U32,
+        })
+    };
+    let (routed, dst) = (storage()?, storage()?);
+    let table = at_start(tables.table)?;
+    let cache_table = at_start(tables.cache_table)?;
+    let host_table = at_start(tables.host_table)?;
+    let owners = at_start(tables.owners)?;
+    let victim_slots = at_start(tables.victims)?;
+    let admitted = at_start(tables.admitted)?;
+    device
+        .context
+        .record(|r| {
+            r.moe_offload_route(&inference_vulkan::OffloadRoute {
+                routes,
+                ids: (&ids_b.0, ids_b.1),
+                host_base: tables.host_base,
+                victims,
+                table: &table,
+                cache_table: &cache_table,
+                host_table: &host_table,
+                owners: &owners,
+                victim_slots: &victim_slots,
+                routed: &routed.buffer,
+                dst: &dst.buffer,
+                admitted: &admitted,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok((tensor_of(routed, routes), tensor_of(dst, routes)))
+}
+
 pub(crate) fn copy_to_host(t: &Tensor) -> Result<crate::vulkan::HostCopy> {
     let (src, offset) = bound(t, DType::U32)?;
     let len = t.elem_count() * 4;
@@ -1635,8 +1690,15 @@ pub(crate) struct ExpertRoutes<'a> {
     pub ids: &'a Tensor,
     pub x_div: usize,
     pub skips: bool,
-    /// a second stack (its buffer and experts) that ids at or past `base` read: `(buffer, experts, base)`
-    pub host: Option<(&'a Arc<Buffer>, usize, usize)>,
+    /// a second stack that ids at or past `base` read, and each route's cached slot to copy its expert into (or none)
+    pub host: Option<SplitHost<'a>>,
+}
+
+pub(crate) struct SplitHost<'a> {
+    pub buffer: &'a Arc<Buffer>,
+    pub experts: usize,
+    pub base: usize,
+    pub dst: Option<&'a Tensor>,
 }
 
 pub(crate) fn expert_mat_vec(
@@ -1670,19 +1732,40 @@ pub(crate) fn expert_mat_vec(
         dtype: DType::F32,
     };
     let weights: Arc<dyn Bound> = weights.clone();
-    let host =
-        host.map(|(buffer, experts, base)| (buffer.clone() as Arc<dyn Bound>, experts, base));
+    let dst = match host.as_ref().map(|h| h.dst) {
+        Some(Some(dst)) => {
+            let (buffer, offset) = bound(dst, DType::U32)?;
+            if offset != 0 || dst.elem_count() != slots {
+                crate::bail!(
+                    "a split matvec's copy slots are {slots} u32 from their buffer's start"
+                );
+            }
+            Some(buffer)
+        }
+        Some(None) => {
+            let mut none = device.buffer(slots * 4)?;
+            none.fill(inference_vulkan::MOE_SKIP_ROUTE)
+                .map_err(vk_err)?;
+            Some(Arc::new(none))
+        }
+        None => None,
+    };
+    let host = host.map(|h| (h.buffer.clone() as Arc<dyn Bound>, h.experts, h.base));
     device
         .context
         .record(|r| {
             r.moe_mat_vec(&inference_vulkan::MoeMatVec {
-                host: host.as_ref().map(|(weights, experts, base)| {
-                    inference_vulkan::MoeHostStack {
-                        weights,
-                        experts: *experts,
-                        base: *base,
-                    }
-                }),
+                host: host
+                    .as_ref()
+                    .zip(dst.as_ref())
+                    .map(
+                        |((weights, experts, base), dst)| inference_vulkan::MoeHostStack {
+                            weights,
+                            experts: *experts,
+                            base: *base,
+                            dst,
+                        },
+                    ),
                 ty,
                 weights: &weights,
                 experts,
@@ -5232,7 +5315,7 @@ mod tests {
                 for x_div in [k, 1] {
                     let x = Tensor::randn(0f32, 1., (ids.len() / x_div, cols), &Device::Cpu)?
                         .to_device(&vk)?;
-                    let got = cache.expert_mat_vec_split(&host, cached, &x, &id_t, x_div)?;
+                    let got = cache.expert_mat_vec_split(&host, cached, &x, &id_t, x_div, None)?;
                     let want = both.expert_mat_vec(&x, &id_t, x_div)?;
                     assert_close(&got, &want, DOT_TOLERANCE)
                         .map_err(|err| err.context(format!("{kind:?}, {} routes", ids.len())))?;
