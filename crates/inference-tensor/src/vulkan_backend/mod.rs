@@ -48,7 +48,7 @@ extern "C" fn shut_down_at_exit() {
     }
 }
 
-fn vk_err(err: inference_vulkan::Error) -> crate::Error {
+pub(crate) fn vk_err(err: inference_vulkan::Error) -> crate::Error {
     crate::Error::wrap(err)
 }
 
@@ -1498,6 +1498,37 @@ pub(crate) fn copy_block_expert(
         .map_err(vk_err)
 }
 
+// experts `(slot, expert)` of `src` into `dst`, adjacent ones in one range, all between one pair of barriers
+pub(crate) fn copy_block_experts(
+    dst: &Buffer,
+    src: &Buffer,
+    kind: crate::vulkan::BlockKind,
+    dims: ((usize, usize, usize), (usize, usize, usize)),
+    pairs: &[(usize, usize)],
+) -> Result<()> {
+    let (dims, src_dims) = dims;
+    let size = expert_block_bytes(kind, dims)?;
+    if (dims.1, dims.2) != (src_dims.1, src_dims.2)
+        || pairs
+            .iter()
+            .any(|&(slot, expert)| slot >= dims.0 || expert >= src_dims.0)
+    {
+        crate::bail!("experts of {src_dims:?} do not copy into {dims:?}");
+    }
+    let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
+    for &(slot, expert) in pairs {
+        match ranges.last_mut() {
+            Some((at, from, len)) if *at + *len == slot * size && *from + *len == expert * size => {
+                *len += size
+            }
+            _ => ranges.push((slot * size, expert * size, size)),
+        }
+    }
+    dst.copy_ranges_from(src, &ranges)
+        .map(|_| ())
+        .map_err(vk_err)
+}
+
 pub(crate) fn write_u32(t: &Tensor, at: usize, values: &[u32]) -> Result<()> {
     let (buffer, offset) = bound(t, DType::U32)?;
     if at + values.len() > t.elem_count() {
@@ -1533,6 +1564,18 @@ pub(crate) fn zeroed_block_weight(
     let mut buffer = Buffer::exact(&device.context, bytes).map_err(vk_err)?;
     buffer.fill(0).map_err(vk_err)?;
     Ok(Arc::new(buffer))
+}
+
+pub(crate) fn uninit_block_weight(
+    device: &crate::Device,
+    kind: crate::vulkan::BlockKind,
+    dims: (usize, usize, usize),
+) -> Result<Arc<Buffer>> {
+    let bytes = dims.0 * expert_block_bytes(kind, dims)?;
+    let device = device.as_vulkan_device()?;
+    Ok(Arc::new(
+        Buffer::new(&device.context, bytes).map_err(vk_err)?,
+    ))
 }
 
 // the rows of a `vocab x cols` weight of `ty` blocks at the u32 `ids`

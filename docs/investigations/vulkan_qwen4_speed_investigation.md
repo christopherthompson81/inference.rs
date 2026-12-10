@@ -1796,3 +1796,94 @@ UD-IQ4_XS resident       123.7 / 119.1       124.6 / 125.4   (+2.6%, the first p
 ```
 Next: the shared expert's Q8_0 GLU (6.2 us against CUDA's ~3.9, the same u16 reads of 34-byte blocks), then offloaded
 prefill (77% of CUDA at 12K).
+
+## Run 68 - 2026-12-10 17:00
+
+Question: what holds the shared expert's Q8_0 GLU (int8 output, 2 x 512 x 2048) at 6.2 us?
+
+Probes on `vulkan_decode_matvec_bandwidth` (GPU us a dispatch, results wrong in the probes):
+```
+GLU q8_0 int8-out (shared expert, 512x2048 x2), bench GPU us: base 6.2-6.3 (wall 7.6); MATVEC_THREADS 64: 7.6 (slow per-thread
+quantize tail, THREADS != QK); Q8_OUT undefined (probe, no int8 output): 3.1 GPU / 4.5 wall but only 510 of 2040 dispatches
+after a barrier (base 2040): the done counter chains consecutive calls, so the probe's figure is overlapped, not comparable.
+Fair probe (context.rs hazard check forced true: a barrier before every dispatch): base GLU 6.6 GPU / 7.9 wall, no int8 tail 5.5 / 6.7.
+The fused int8 tail costs ~1.1 us, against 3.4 for a separate quantize_q8_1: fused stays. Profiler floor: quantize_q8_1 (tiny)
+reads 3.4 us, mat_vecs_q8_0 2048x512 3.8, so the per-dispatch GPU figures carry ~3 us that nsys kernel durations on CUDA do not;
+"2x CUDA" per kernel overstates; the end-to-end ratio (92% offloaded, 98% resident) is the honest measure.
+```
+Kept as is. The per-kernel GPU figures carry the profiler's ~3 us floor, so the end-to-end ratios are the measure.
+
+## Run 69 - 2026-12-10 18:00
+
+Question: where does offloaded prefill (UD-Q5_K_S, default plan: 200 of 256 experts cached a layer) lose to CUDA?
+
+Profile of three ~12K prompts (`INFERENCE_VULKAN_PROFILE=1`, GPU ~92% busy, 391 ms of GPU work per 1K tokens): MoE
+matmuls 191 ms of it. By pass, the host stack's down projection (`moe_mm_cm2_q6_k_n16 m=2048 n=32768 k=512 e=256`)
+takes 3.7-7.0 ms a dispatch against 0.26 ms for the cache's (`e=200`): a 4,096-token chunk routes each of the ~56
+uncached experts ~128 times, and the tiled kernel reads an expert over the bus once per 16-route tile.
+
+Upper bound, a throwaway build without the prompt's host pass (wrong output), alternated twice (tok/s, 3 prompts):
+```
+master          1,976 / 2,262 / 2,558     1,970 / 2,264 / 2,567   (rises as the cache adapts across prompts)
+no host pass    3,414 / 3,309 / 3,329     3,417 / 3,301 / 3,335   (CUDA 12K: 2,881)
+```
+The host pass is the whole gap.
+
+Try 1, staging (branch `perf/vulkan-offload-prefill`): a prompt of at least 4,096 routes copies the layer's uncached
+experts into device memory shared by all layers (`BlockWeight::uninit`/`view`), a table points their routes there,
+and the second pass reads the copy. Greedy 64-token continuation of a fresh 12K prompt identical to master's.
+```
+staged, a copy an expert          2,364 / 2,307 / 2,370     2,369 / 2,278 / 2,367
+staged, one copy a projection     2,184 / 2,128 / 2,248     2,288 / 2,237 / 2,300   (master that round: 1,818 /
+                                                                                     2,129 / 2,455; a slower round)
+```
+Flat across prompts, behind master by the third. The link is PCIe gen 3 x16 (`nvidia-smi`): ~130 MB of uncached
+experts a layer at ~12 GB/s is ~11 ms, 3 chunks x 40 layers a 12K prompt, ~1.3 s, serial with the compute. Batching
+the copies changed nothing: bandwidth bound. Copying everything uncached costs as much as the tiled re-reads once the
+cache has adapted; it wins only on a cold cache.
+
+Ways on: (a) overlap the copies with compute (the next layer's staged on another stream while this one computes:
+~30 ms of compute a layer-chunk hides ~11 ms of copy; double-buffered, ~260 MB of VRAM), (b) larger prompt chunks for
+offloaded layers (the copy amortized over more tokens), (c) CUDA's route: the misses computed on the CPU.
+
+Larger prompt chunks (`--max-prefill-chunk-tokens`, one round, tok/s): master 8,192 1,893 / 1,945 / 2,261, 12,288
+1,869 / 1,673 / 1,867; staged 8,192 2,191 / 2,081 / 2,142, 12,288 2,127 / 1,804 / 1,833. Both slower than at 4,096:
+(b) is out. Greedy continuations differ between runs of master itself (d290... in one round, 6766... in the next): the
+cache's contents depend on when route logs land, and the two passes' split changes the order routes are summed in, so
+text comparisons between offloaded runs are not exact.
+
+## Run 70 - 2026-12-10 20:30
+
+Question: does staging the next layer's uncached experts while this one computes (the user: the memory comes back once
+decode resumes) take back the prompt's host pass?
+
+Try 2, overlapped: each offloaded layer links the next built on its device (`next`); a long prompt's layer, after its
+passes, admits the next layer's misses and stages its uncached experts into fresh pool buffers on another stream,
+submitted at once; the next layer reads them if its uncached set is unchanged (else stages in place), and a decode step
+or a replay drops them (pool memory again). Layer 0 stages in place each chunk.
+
+On a second compute queue (`stream_scope`): 1,927 / 1,893 / 1,930 and 1,932 / 1,865 / 1,908 tok/s, worse than staging in
+place. Profile: the compute stream's kernels all slowed (`moe_sort` 13.4 -> 38.5 ms per 1K tokens, `mul_mm_cm2_q8_0`
+53.5 -> 69.1, `convert_f16` 6.4 -> 14.5): a copy on a compute queue shares the SMs with the kernels.
+
+On a transfer queue: `Context` now takes a transfer-only family's queue where a discrete device has one (the copy
+engines) as one more lane, which model streams never get (`transfer_scope`; barriers there name transfer stages alone);
+buffers are shared by both families (`VK_SHARING_MODE_CONCURRENT`), so no ownership transfers. 12K prompts, tok/s:
+```
+master                 1,793 / 2,139 / 2,430     1,825 / 2,138 / 2,361
+staged on transfer     2,824 / 2,814 / 2,796     2,904 / 2,851 / 2,900     (CUDA 12K: 2,881)
+```
+Greedy 64-token continuation of a fresh 12K prompt identical to master's. Test `staged_prompts_match_resident_experts`
+(two layers built in turn, a 1,024-token prompt through each: the first stages in place and prefetches the second's,
+which reads the prefetch; a decode step after drops it): a staged table one expert off fails it.
+
+Decode and a ~30K offloaded prompt, alternated twice (tok/s; the card ran slower all evening, master's IQ4_XS decode
+116-117 against 124 this afternoon):
+```
+                         master            staged on transfer
+UD-IQ4_XS resident       116.1 / 116.8     116.6 / 117.1     (unchanged)
+UD-Q5_K_S offloaded      102.1 / 104.2     102.7 / 103.6     (unchanged)
+UD-Q5_K_S 28K prompt     2,026 / 1,914     2,605 / 2,605     (+33%; CUDA 30K: 2,861)
+```
+Offloaded prefill: 12K level with CUDA, 30K at ~91%. The staging buffers live only while a prompt runs (pool memory),
+inside the activation reserve the plan already keeps; the expert cache keeps its slots.

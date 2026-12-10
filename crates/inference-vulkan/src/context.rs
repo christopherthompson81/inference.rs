@@ -33,6 +33,24 @@ impl Drop for StreamScope {
     }
 }
 
+impl Lane {
+    fn new(stream: Stream) -> Self {
+        Self {
+            timeline: stream.timeline,
+            stream: Mutex::new(stream),
+            submitted: AtomicU64::new(0),
+            completed: AtomicU64::new(0),
+            flush_requested: AtomicBool::new(false),
+            allocated: AtomicU64::new(0),
+            flushed_at: AtomicU64::new(0),
+            released: Mutex::new(Vec::new()),
+            has_released: AtomicBool::new(false),
+            block_counters: Mutex::new(None),
+            capturing: AtomicBool::new(false),
+        }
+    }
+}
+
 // a stream, and what other streams read of it without its lock
 struct Lane {
     stream: Mutex<Stream>,
@@ -85,6 +103,10 @@ pub struct Context {
     pub(crate) device_bytes: std::sync::atomic::AtomicU64,
     name: String,
     lanes: Vec<Lane>,
+    // the lane on a transfer-only queue (the copy engines), last of `lanes`, where the device has one
+    transfer_lane: Option<usize>,
+    // the queue families buffers are shared by: the compute family, and the transfer lane's
+    pub(crate) queue_families: Vec<u32>,
     // the stream each scoped key records on, and the next to hand out
     assigned: Mutex<HashMap<usize, usize>>,
     next_stream: AtomicUsize,
@@ -126,6 +148,8 @@ pub struct Recorder<'a> {
     pub(crate) buffer: vk::CommandBuffer,
     // the stream and the number of the batch it records into
     pub(crate) stream: usize,
+    // the stream is the transfer queue's, whose barriers name transfer stages alone
+    transfer_only: bool,
     pub(crate) serial: u64,
     waits: RefCell<Vec<(usize, u64)>>,
     retained: RefCell<Vec<Retained>>,
@@ -213,9 +237,30 @@ impl Context {
             MAX_STREAMS.min(family_props[family as usize].queue_count as usize)
         };
         let priorities = vec![1.0f32; streams];
-        let queues = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(family)
-            .queue_priorities(&priorities)];
+        // a transfer-only family's queue runs copies on the copy engines, beside the compute queues' kernels
+        let transfer_family = (!unified)
+            .then(|| {
+                family_props.iter().position(|f| {
+                    f.queue_flags.contains(vk::QueueFlags::TRANSFER)
+                        && !f
+                            .queue_flags
+                            .intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS)
+                })
+            })
+            .flatten()
+            .map(|f| f as u32);
+        let mut queues = vec![
+            vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(family)
+                .queue_priorities(&priorities),
+        ];
+        if let Some(transfer) = transfer_family {
+            queues.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(transfer)
+                    .queue_priorities(&priorities[..1]),
+            );
+        }
         let pin = coop_subgroup(&instance, physical);
         let has_coop = match matrix_cores {
             MatrixCores::Off => false,
@@ -303,20 +348,18 @@ impl Context {
                     host_query_reset,
                 )));
             }
-            lanes.push(Lane {
-                timeline: stream.timeline,
-                stream: Mutex::new(stream),
-                submitted: AtomicU64::new(0),
-                completed: AtomicU64::new(0),
-                flush_requested: AtomicBool::new(false),
-                allocated: AtomicU64::new(0),
-                flushed_at: AtomicU64::new(0),
-                released: Mutex::new(Vec::new()),
-                has_released: AtomicBool::new(false),
-                block_counters: Mutex::new(None),
-                capturing: AtomicBool::new(false),
-            });
+            lanes.push(Lane::new(stream));
         }
+        let mut queue_families = vec![family];
+        if let Some(transfer) = transfer_family {
+            // SAFETY: the family's first queue was asked for
+            let queue = unsafe { device.get_device_queue(transfer, 0) };
+            let mut stream = Stream::new(&device, transfer, queue)?;
+            stream.max_in_flight = Some(crate::stream::DISCRETE_MAX_IN_FLIGHT);
+            lanes.push(Lane::new(stream));
+            queue_families.push(transfer);
+        }
+        let transfer_lane = transfer_family.map(|_| lanes.len() - 1);
         let disk_cache = crate::pipeline::DiskCache::open(&device, &properties)?;
         let kernels = Kernels::new(&device, disk_cache.cache)?;
         let coop = if has_coop {
@@ -353,6 +396,8 @@ impl Context {
             device_bytes: std::sync::atomic::AtomicU64::new(0),
             name,
             lanes,
+            transfer_lane,
+            queue_families,
             assigned: Mutex::default(),
             next_stream: AtomicUsize::new(0),
             pool: Mutex::new(BufferPool::new(unified)),
@@ -478,14 +523,25 @@ impl Context {
 
     /// The streams work can record on (one on an iGPU).
     pub fn streams(&self) -> usize {
-        self.lanes.len()
+        self.lanes.len() - usize::from(self.transfer_lane.is_some())
+    }
+
+    /// Records this thread's copies on the transfer queue's stream until the scope drops, where the device has one (as
+    /// [`Self::stream_scope`] with `fallback_key` where not): only copies, fills and writes record there.
+    pub fn transfer_scope(&self, fallback_key: usize) -> StreamScope {
+        match self.transfer_lane {
+            Some(lane) => StreamScope {
+                previous: CURRENT_STREAM.with(|current| current.replace(lane)),
+            },
+            None => self.stream_scope(fallback_key),
+        }
     }
 
     /// Records this thread's work on `key`'s own stream (handed out from stream 1 on, in turn, the first time a key
     /// asks) until the scope drops; unscoped work records on stream 0. A key is any number naming one model.
     pub fn stream_scope(&self, key: usize) -> StreamScope {
-        let stream = if self.lanes.len() > 1 {
-            let others = self.lanes.len() - 1;
+        let stream = if self.streams() > 1 {
+            let others = self.streams() - 1;
             *self
                 .assigned
                 .lock()
@@ -528,6 +584,7 @@ impl Context {
             context: self,
             buffer: batch.buffer,
             stream: index,
+            transfer_only: Some(index) == self.transfer_lane,
             serial: batch.serial,
             waits: RefCell::new(Vec::new()),
             retained: RefCell::new(Vec::new()),
@@ -1055,11 +1112,16 @@ impl Recorder<'_> {
 
     // a transfer command ordered with the compute work on either side
     fn transfer(&self, command: impl FnOnce(&ash::Device, vk::CommandBuffer)) {
+        let all = if self.transfer_only {
+            crate::stream::Owed::TRANSFER
+        } else {
+            crate::stream::Owed::ALL
+        };
         // after everything before it, whatever the commands before owe
-        self.owe(crate::stream::Owed::ALL);
-        self.settle(crate::stream::Owed::ALL);
+        self.owe(all);
+        self.settle(all);
         command(&self.context.device, self.buffer);
-        self.owe(crate::stream::Owed::ALL);
+        self.owe(all);
         self.dispatches.set(self.dispatches.get() + 1);
     }
 

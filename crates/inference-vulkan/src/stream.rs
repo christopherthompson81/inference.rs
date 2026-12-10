@@ -99,6 +99,13 @@ impl Owed {
             vk::AccessFlags::SHADER_READ.as_raw() | vk::AccessFlags::SHADER_WRITE.as_raw(),
         ),
     };
+    /// A transfer queue's copies, fills and writes.
+    pub(crate) const TRANSFER: Self = Self {
+        stages: vk::PipelineStageFlags::TRANSFER,
+        access: vk::AccessFlags::from_raw(
+            vk::AccessFlags::TRANSFER_READ.as_raw() | vk::AccessFlags::TRANSFER_WRITE.as_raw(),
+        ),
+    };
     /// Compute and transfer work alike, every access.
     pub(crate) const ALL: Self = Self {
         stages: vk::PipelineStageFlags::from_raw(

@@ -6,13 +6,14 @@
 //! every route runs over both stacks, skipped ([`SKIP_ROUTE`], zeros) in the one that does not serve it, and the two
 //! are added. Each forward copies its routes to host memory, which a later forward reads once they have landed: the
 //! experts they missed are copied into the least recently used slots on the device and the tables rewritten after the
-//! copies, both ordered on the stream.
+//! copies, both ordered on the stream. A decode step reads both stacks in one pass instead, and a long prompt reads the
+//! uncached experts from a device copy the layer before staged on the transfer queue while it computed.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 
 use inference_tensor::vulkan::{BlockKind, BlockWeight, GluAct, HostCopy, SKIP_ROUTE, write_u32};
-use inference_tensor::{DType, Device, Result, Tensor};
+use inference_tensor::{DType, Device, DeviceLocation, Result, Tensor};
 
 use super::expert_cache::{CacheState, admission_order};
 use super::forward::{MoEForward, MoEForwardConfig};
@@ -20,6 +21,9 @@ use super::{VulkanExperts, VulkanGateUp};
 
 // Missed experts a forward copies into the cache: each copy is ~0.1 ms of the bus per expert
 const MAX_FILLS_PER_FORWARD: usize = 4;
+// A prompt of at least this many routes reads its uncached experts from a staged device copy, not over the bus: a
+// tiled pass reads an expert once per tile of its routes, a copy once
+const STAGE_MIN_ROUTES: usize = 4096;
 // Route copies a layer keeps waiting to land before dropping the oldest unread
 const MAX_PENDING_ROUTE_LOGS: usize = 64;
 // Captured steps' route tensors a layer keeps, newest last (a replay state keeps fewer captures)
@@ -33,7 +37,17 @@ pub(super) struct HostStack<'a> {
 }
 
 /// A layer's gated experts: `[gate, up, down]` stacks cached on the device and whole in host memory.
-pub(super) struct VulkanOffloadedExperts {
+pub(super) struct VulkanOffloadedExperts(Arc<Layer>);
+
+impl std::ops::Deref for VulkanOffloadedExperts {
+    type Target = Layer;
+
+    fn deref(&self) -> &Layer {
+        &self.0
+    }
+}
+
+pub(super) struct Layer {
     cache: VulkanExperts,
     host: VulkanExperts,
     // expert -> cached slot or SKIP_ROUTE, and expert -> itself or SKIP_ROUTE once cached (a prompt's two passes)
@@ -41,9 +55,21 @@ pub(super) struct VulkanOffloadedExperts {
     host_table: Tensor,
     // expert -> cached slot, or `slots + expert` in the host stack (a decode's one pass)
     table: Tensor,
+    // expert -> its place among the staged uncached experts, or SKIP_ROUTE (a long prompt's second pass)
+    stage_table: Tensor,
     slots: usize,
     topk: usize,
     state: Mutex<Lru>,
+    // the offloaded layer built after this one on the device, whose experts a prompt stages while this one computes
+    next: Mutex<Weak<Layer>>,
+    // this layer's uncached experts, staged by the layer before it
+    prefetched: Mutex<Option<Staged>>,
+}
+
+// a layer's uncached experts copied to device memory (the stack's experts in `uncached`'s order)
+struct Staged {
+    experts: VulkanExperts,
+    uncached: Vec<usize>,
 }
 
 struct Lru {
@@ -56,6 +82,11 @@ struct Lru {
     // each captured step's routes (by capture serial), which its replays write and the host then copies out
     captured: VecDeque<(u64, Tensor)>,
 }
+
+// Each device's offloaded layers in the order they were built, the last one's next to be linked
+static LAST_LAYER: Mutex<Vec<(DeviceLocation, Weak<Layer>)>> = Mutex::new(Vec::new());
+// The stream a prompt's staging copies record on where the device has no transfer queue: any key no model takes
+const STAGING_STREAM_KEY: usize = usize::MAX - 1;
 
 // an expert or slot index as the u32 ids the kernels take
 fn expert_id(index: usize) -> u32 {
@@ -94,7 +125,7 @@ impl VulkanOffloadedExperts {
             act,
             skips: true,
         };
-        let layer = Self {
+        let layer = Layer {
             host: into_experts(host_stacks),
             cache: into_experts(cache_stacks),
             cache_table: Tensor::from_vec(vec![SKIP_ROUTE; experts], experts, device)?,
@@ -110,6 +141,7 @@ impl VulkanOffloadedExperts {
                 experts,
                 device,
             )?,
+            stage_table: Tensor::from_vec(vec![SKIP_ROUTE; experts], experts, device)?,
             slots,
             topk,
             state: Mutex::new(Lru {
@@ -119,6 +151,8 @@ impl VulkanOffloadedExperts {
                 logs: VecDeque::new(),
                 captured: VecDeque::new(),
             }),
+            next: Mutex::new(Weak::new()),
+            prefetched: Mutex::new(None),
         };
         // the slots start with the layer's first experts, which decode soon trades for the hot ones
         let mut lru = layer.state.lock().expect("expert cache poisoned");
@@ -126,9 +160,24 @@ impl VulkanOffloadedExperts {
             layer.fill(&mut lru, slot, slot)?;
         }
         drop(lru);
-        Ok(layer)
+        let layer = Arc::new(layer);
+        let mut last = LAST_LAYER.lock().expect("offloaded layers poisoned");
+        let location = device.location();
+        match last.iter_mut().find(|(l, _)| *l == location) {
+            Some((_, previous)) => {
+                if let Some(previous) = previous.upgrade() {
+                    *previous.next.lock().expect("offloaded layers poisoned") =
+                        Arc::downgrade(&layer);
+                }
+                *previous = Arc::downgrade(&layer);
+            }
+            None => last.push((location, Arc::downgrade(&layer))),
+        }
+        Ok(Self(layer))
     }
+}
 
+impl Layer {
     // expert `expert` copied into `slot` and the tables pointed at it, all ordered after the work recorded so far
     fn fill(&self, lru: &mut Lru, slot: usize, expert: usize) -> Result<()> {
         for (cache, host) in stacks(&self.cache).into_iter().zip(stacks(&self.host)) {
@@ -145,6 +194,50 @@ impl VulkanOffloadedExperts {
         write_u32(&self.cache_table, expert, &[expert_id(slot)])?;
         write_u32(&self.table, expert, &[expert_id(slot)])?;
         write_u32(&self.host_table, expert, &[SKIP_ROUTE])
+    }
+
+    fn uncached(&self) -> Vec<usize> {
+        let lru = self.state.lock().expect("expert cache poisoned");
+        (0..lru.cache.slot_of.len())
+            .filter(|&e| lru.cache.slot_of[e].is_none())
+            .collect()
+    }
+
+    // the experts `uncached` copied from host memory into fresh device memory, on the stream recording
+    fn stage(&self, device: &Device, uncached: &[usize]) -> Result<VulkanExperts> {
+        let pairs: Vec<(usize, usize)> = uncached.iter().copied().enumerate().collect();
+        let copy = |src: &BlockWeight| -> Result<BlockWeight> {
+            let (_, rows, cols) = src.dims();
+            let dst = BlockWeight::uninit(device, src.kind(), (uncached.len(), rows, cols))?;
+            dst.copy_experts_from(src, &pairs)?;
+            Ok(dst)
+        };
+        let [gate, up, down] = stacks(&self.host);
+        Ok(VulkanExperts {
+            gate_up: VulkanGateUp::Separate([copy(gate)?, copy(up)?]),
+            down: copy(down)?,
+            act: self.host.act,
+            skips: true,
+        })
+    }
+
+    // while the layer before computes: this layer's misses admitted, then its uncached experts staged on the transfer
+    // queue, submitted at once so the copies run beside the compute
+    fn prefetch(&self, device: &Device) -> Result<()> {
+        self.admit(&mut self.state.lock().expect("expert cache poisoned"))?;
+        let uncached = self.uncached();
+        if uncached.is_empty() {
+            return Ok(());
+        }
+        let experts = {
+            let _scope = inference_tensor::vulkan::transfer_scope(device, STAGING_STREAM_KEY);
+            let experts = self.stage(device, &uncached)?;
+            inference_tensor::vulkan::flush(device)?;
+            experts
+        };
+        *self.prefetched.lock().expect("offloaded layers poisoned") =
+            Some(Staged { experts, uncached });
+        Ok(())
     }
 
     // the landed route logs: stamps for the cached experts they hit, the missed ones admitted into the cache
@@ -188,8 +281,15 @@ impl VulkanOffloadedExperts {
         }
         // a captured step admits nothing itself: its replays would copy the same experts again every step, and the host
         // would never see their routes; the pipeline admits before each replay ([`Self::before_replay`]) instead
-        let capturing = inference_tensor::vulkan::is_capturing(forward.xs.device());
-        if !capturing {
+        let device = forward.xs.device();
+        let capturing = inference_tensor::vulkan::is_capturing(device);
+        // what the layer before staged, which admitted this one's misses then; a decode step lets it go
+        let prefetched = self
+            .prefetched
+            .lock()
+            .expect("offloaded layers poisoned")
+            .take();
+        if !capturing && prefetched.is_none() {
             self.admit(&mut self.state.lock().expect("expert cache poisoned"))?;
         }
         let tokens = forward.shape.num_tokens;
@@ -216,8 +316,37 @@ impl VulkanOffloadedExperts {
                 )
             };
         // a decode's few routes read both stacks in one pass; a prompt's tiles take one stack a pass
-        let ys = if tokens * self.topk <= inference_tensor::vulkan::SPLIT_MAX_ROUTES {
+        let routes = tokens * self.topk;
+        let ys = if routes <= inference_tensor::vulkan::SPLIT_MAX_ROUTES {
             pass(&self.cache, Some((&self.host, self.slots)), &self.table)?
+        } else if routes >= STAGE_MIN_ROUTES {
+            let cached = pass(&self.cache, None, &self.cache_table)?;
+            let uncached = self.uncached();
+            let staged = match prefetched {
+                Some(staged) if staged.uncached == uncached => Some(staged.experts),
+                _ if uncached.is_empty() => None,
+                _ => Some(self.stage(device, &uncached)?),
+            };
+            let ys = match staged {
+                Some(staged) => {
+                    let mut table = vec![SKIP_ROUTE; self.table.elem_count()];
+                    for (i, &expert) in uncached.iter().enumerate() {
+                        table[expert] = expert_id(i);
+                    }
+                    write_u32(&self.stage_table, 0, &table)?;
+                    (cached + pass(&staged, None, &self.stage_table)?)?
+                }
+                None => cached,
+            };
+            let next = self
+                .next
+                .lock()
+                .expect("offloaded layers poisoned")
+                .upgrade();
+            if let Some(next) = next {
+                next.prefetch(device)?;
+            }
+            ys
         } else {
             (pass(&self.cache, None, &self.cache_table)?
                 + pass(&self.host, None, &self.host_table)?)?
@@ -239,6 +368,10 @@ impl VulkanOffloadedExperts {
     /// Before a captured decode step replays: the routes landed so far admitted, their misses copied into the cache and
     /// the tables rewritten, ordered before the replay that reads them.
     pub(super) fn before_replay(&self) -> Result<()> {
+        self.prefetched
+            .lock()
+            .expect("offloaded layers poisoned")
+            .take();
         self.admit(&mut self.state.lock().expect("expert cache poisoned"))
     }
 
@@ -285,6 +418,8 @@ mod tests {
     const TOLERANCE: f32 = 1e-5;
     // a prompt's routes, past what the matvec takes (the tiled kernels)
     const PROMPT_TOKENS: usize = 30;
+    // a prompt long enough to stage the uncached experts
+    const STAGED_TOKENS: usize = STAGE_MIN_ROUTES / TOPK;
 
     fn stack(rows: usize, cols: usize) -> Result<Vec<u8>> {
         let w = Tensor::randn(0f32, 1., (EXPERTS, rows, cols), &Device::Cpu)?;
@@ -459,6 +594,68 @@ mod tests {
         assert!(
             cached.is_some(),
             "the expert every replay routed to was never admitted"
+        );
+        Ok(())
+    }
+
+    // two layers built in turn: a long prompt through the first stages its uncached experts and prefetches the
+    // second's, which the second's prompt reads; a decode step after lets the prefetch go
+    #[test]
+    fn staged_prompts_match_resident_experts() -> Result<()> {
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let (resident_a, offloaded_a) = layers(&vk)?;
+        let (resident_b, offloaded_b) = layers(&vk)?;
+        let ids: Vec<u32> = (0..STAGED_TOKENS * TOPK)
+            .map(|i| expert_id((i * 7 + i / 3) % EXPERTS))
+            .collect();
+        let ids = Tensor::from_vec(ids, (STAGED_TOKENS, TOPK), &vk)?;
+        let xs = Tensor::randn(0f32, 1., (STAGED_TOKENS, HIDDEN), &vk)?;
+        for (resident, offloaded, what) in [
+            (&resident_a, &offloaded_a, "staged prompt"),
+            (&resident_b, &offloaded_b, "prefetched prompt"),
+        ] {
+            if what == "prefetched prompt" {
+                let prefetched = offloaded
+                    .prefetched
+                    .lock()
+                    .expect("offloaded layers poisoned");
+                assert!(
+                    prefetched.is_some(),
+                    "the first layer's prompt prefetched nothing"
+                );
+            }
+            assert_close(
+                &run(&|f, c| offloaded.forward(f, c), &xs, &ids)?,
+                &run(&|f, c| resident.forward(f, c), &xs, &ids)?,
+                what,
+            )?;
+        }
+        assert!(
+            offloaded_b
+                .prefetched
+                .lock()
+                .expect("offloaded layers poisoned")
+                .is_none(),
+            "the last layer prefetched its own experts"
+        );
+        // the first layer's prompt prefetched the second's again; a decode step there drops it
+        let step = Tensor::from_vec(vec![0u32, 3, 6, 9], (1, TOPK), &vk)?;
+        let x = Tensor::randn(0f32, 1., (1, HIDDEN), &vk)?;
+        run(&|f, c| offloaded_a.forward(f, c), &xs, &ids)?;
+        assert_close(
+            &run(&|f, c| offloaded_b.forward(f, c), &x, &step)?,
+            &run(&|f, c| resident_b.forward(f, c), &x, &step)?,
+            "decode after a prefetch",
+        )?;
+        assert!(
+            offloaded_b
+                .prefetched
+                .lock()
+                .expect("offloaded layers poisoned")
+                .is_none(),
+            "a decode step kept the prefetch"
         );
         Ok(())
     }
