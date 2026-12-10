@@ -26,7 +26,7 @@ flate2 = { workspace = true, features = ["zlib"] }
 libz-sys = { workspace = true, features = ["static"] }
 rayon.workspace = true
 unicode-normalization.workspace = true
-vernacula-phonemizer = { git = "https://github.com/christopherthompson81/vernacula-phonemizer", rev = "2395cd31", default-features = false, features = ["en-GB", "es", "fr", "hi", "it", "pt-BR", "ja", "cmn"] }
+vernacula-phonemizer = { git = "https://github.com/christopherthompson81/vernacula-phonemizer", rev = "5b7122d8", default-features = false, features = ["en-GB", "es", "fr", "hi", "it", "pt-BR", "ja", "cmn"] }
 rand_distr.workspace = true
 rand_isaac.workspace = true
 serde.workspace = true
