@@ -74,6 +74,22 @@ impl FeedForward {
         matches!(self, Self::Sparse(moe) if moe.experts.is_offloaded())
     }
 
+    /// See `NormalModel::before_vulkan_replay`.
+    pub(super) fn before_vulkan_replay(&self) -> Result<()> {
+        match self {
+            Self::Sparse(moe) => moe.experts.before_vulkan_replay(),
+            _ => Ok(()),
+        }
+    }
+
+    /// See `NormalModel::after_vulkan_replay`.
+    pub(super) fn after_vulkan_replay(&self, capture: u64) -> Result<()> {
+        match self {
+            Self::Sparse(moe) => moe.experts.after_vulkan_replay(capture),
+            _ => Ok(()),
+        }
+    }
+
     /// The feed-forward over an already normalized input.
     pub(super) fn forward(&self, x: &Tensor) -> Result<Tensor> {
         match self {

@@ -497,6 +497,10 @@ impl Capture {
     }
 }
 
+// the captures begun so far: the latest names the one recording now, and what it made for later replays
+#[cfg(feature = "vulkan")]
+static CAPTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Starts keeping what this thread records on `device` rather than running it; reads back and uploads fail until
 /// [`end_capture`].
 #[cfg(feature = "vulkan")]
@@ -505,7 +509,27 @@ pub fn begin_capture(device: &crate::Device) -> Result<()> {
         .as_vulkan_device()?
         .context()
         .begin_capture()
-        .map_err(crate::Error::wrap)
+        .map_err(crate::Error::wrap)?;
+    CAPTURES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    Ok(())
+}
+
+/// The latest capture begun, which names the one `device` records while [`is_capturing`] holds.
+pub fn capture_serial() -> u64 {
+    #[cfg(feature = "vulkan")]
+    return CAPTURES.load(std::sync::atomic::Ordering::Acquire);
+    #[cfg(not(feature = "vulkan"))]
+    0
+}
+
+/// Whether this thread's work on `device` is being captured rather than run.
+pub fn is_capturing(device: &crate::Device) -> bool {
+    #[cfg(feature = "vulkan")]
+    if let crate::Device::Vulkan(vk) = device {
+        return vk.context().capturing();
+    }
+    let _ = device;
+    false
 }
 
 #[cfg(feature = "vulkan")]

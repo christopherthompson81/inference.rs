@@ -22,6 +22,8 @@ use super::{VulkanExperts, VulkanGateUp};
 const MAX_FILLS_PER_FORWARD: usize = 4;
 // Route copies a layer keeps waiting to land before dropping the oldest unread
 const MAX_PENDING_ROUTE_LOGS: usize = 64;
+// Captured steps' route tensors a layer keeps, newest last (a replay state keeps fewer captures)
+const MAX_CAPTURED_ROUTES: usize = 32;
 
 /// One projection's `(experts, rows, cols)` stack of `kind` blocks as the file stores them.
 pub(super) struct HostStack<'a> {
@@ -48,6 +50,8 @@ struct Lru {
     clock: u32,
     // routes copied to host memory, not yet read
     logs: VecDeque<HostCopy>,
+    // each captured step's routes (by capture serial), which its replays write and the host then copies out
+    captured: VecDeque<(u64, Tensor)>,
 }
 
 // an expert or slot index as the u32 ids the kernels take
@@ -102,6 +106,7 @@ impl VulkanOffloadedExperts {
                 stamps: vec![0; slots],
                 clock: 0,
                 logs: VecDeque::new(),
+                captured: VecDeque::new(),
             }),
         };
         // the slots start with the layer's first experts, which decode soon trades for the hot ones
@@ -168,7 +173,12 @@ impl VulkanOffloadedExperts {
                 self.topk
             );
         }
-        self.admit(&mut self.state.lock().expect("expert cache poisoned"))?;
+        // a captured step admits nothing itself: its replays would copy the same experts again every step, and the host
+        // would never see their routes; the pipeline admits before each replay ([`Self::before_replay`]) instead
+        let capturing = inference_tensor::vulkan::is_capturing(forward.xs.device());
+        if !capturing {
+            self.admit(&mut self.state.lock().expect("expert cache poisoned"))?;
+        }
         let tokens = forward.shape.num_tokens;
         let ids = forward
             .topk_ids
@@ -191,13 +201,50 @@ impl VulkanOffloadedExperts {
             )
         };
         let ys = (pass(&self.cache, &self.cache_table)? + pass(&self.host, &self.host_table)?)?;
-        let log = HostCopy::new(&ids)?;
         let mut lru = self.state.lock().expect("expert cache poisoned");
-        if lru.logs.len() >= MAX_PENDING_ROUTE_LOGS {
-            lru.logs.pop_front();
+        if capturing {
+            if lru.captured.len() >= MAX_CAPTURED_ROUTES {
+                lru.captured.pop_front();
+            }
+            lru.captured
+                .push_back((inference_tensor::vulkan::capture_serial(), ids));
+        } else {
+            let log = HostCopy::new(&ids)?;
+            lru.push_log(log);
         }
-        lru.logs.push_back(log);
         Ok(ys)
+    }
+
+    /// Before a captured decode step replays: the routes landed so far admitted, their misses copied into the cache and
+    /// the tables rewritten, ordered before the replay that reads them.
+    pub(super) fn before_replay(&self) -> Result<()> {
+        self.admit(&mut self.state.lock().expect("expert cache poisoned"))
+    }
+
+    /// After capture `capture` replays: its routes copied to host memory, ordered before a later replay rewrites them.
+    pub(super) fn after_replay(&self, capture: u64) -> Result<()> {
+        let mut lru = self.state.lock().expect("expert cache poisoned");
+        let Some(ids) = lru
+            .captured
+            .iter()
+            .find(|(serial, _)| *serial == capture)
+            .map(|(_, ids)| ids.clone())
+        else {
+            return Ok(());
+        };
+        let log = HostCopy::new(&ids)?;
+        lru.push_log(log);
+        Ok(())
+    }
+}
+
+impl Lru {
+    // a route copy waiting to land, the oldest unread dropped past MAX_PENDING_ROUTE_LOGS
+    fn push_log(&mut self, log: HostCopy) {
+        if self.logs.len() >= MAX_PENDING_ROUTE_LOGS {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(log);
     }
 }
 
@@ -255,11 +302,8 @@ mod tests {
     }
 
     // decode steps whose misses fill the cache between them, then a prompt: every output as resident experts give it
-    #[test]
-    fn offloaded_experts_match_resident_ones() -> Result<()> {
-        let Ok(vk) = Device::new_vulkan(0) else {
-            return Ok(());
-        };
+    // the same experts resident on the device and offloaded with SLOTS cached
+    fn layers(vk: &Device) -> Result<(VulkanExperts, VulkanOffloadedExperts)> {
         let shapes = [
             (INTERMEDIATE, HIDDEN),
             (INTERMEDIATE, HIDDEN),
@@ -271,7 +315,7 @@ mod tests {
             .collect::<Result<Vec<_>>>()?;
         let resident_stack = |p: usize| {
             let (rows, cols) = shapes[p];
-            BlockWeight::new(&vk, BlockKind::Q8_0, (EXPERTS, rows, cols), &bytes[p])
+            BlockWeight::new(vk, BlockKind::Q8_0, (EXPERTS, rows, cols), &bytes[p])
         };
         let resident = VulkanExperts {
             gate_up: VulkanGateUp::Separate([resident_stack(0)?, resident_stack(1)?]),
@@ -288,9 +332,18 @@ mod tests {
             [host(0), host(1), host(2)],
             SLOTS,
             TOPK,
-            &vk,
+            vk,
             GluAct::Silu,
         )?;
+        Ok((resident, offloaded))
+    }
+
+    #[test]
+    fn offloaded_experts_match_resident_ones() -> Result<()> {
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let (resident, offloaded) = layers(&vk)?;
         let resident = |f: &MoEForward, c| resident.forward(f, c);
         let offload = |f: &MoEForward, c| offloaded.forward(f, c);
 
@@ -330,5 +383,62 @@ mod tests {
             &run(&resident, &xs, &ids)?,
             "prompt",
         )
+    }
+
+    // a captured decode step replayed with new routes: each replay matches the resident experts, and an expert every
+    // replay routes to, uncached at first, is admitted by the hooks around the replays
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn replayed_steps_admit_their_routes() -> Result<()> {
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        const HOT: usize = EXPERTS - 1;
+        let (resident, offloaded) = layers(&vk)?;
+        let resident = |f: &MoEForward, c| resident.forward(f, c);
+        let offload = |f: &MoEForward, c| offloaded.forward(f, c);
+        let ids_at = |step: usize| -> Vec<u32> {
+            (0..TOPK)
+                .map(|k| {
+                    expert_id(if k == 0 {
+                        HOT
+                    } else {
+                        (step * 3 + k * 5) % HOT
+                    })
+                })
+                .collect()
+        };
+        let ids = Tensor::from_vec(ids_at(0), (1, TOPK), &vk)?;
+        let xs = Tensor::randn(0f32, 1., (1, HIDDEN), &vk)?;
+        inference_tensor::vulkan::begin_capture(&vk)?;
+        let out = run(&offload, &xs, &ids);
+        let capture = inference_tensor::vulkan::end_capture(&vk)?;
+        let out = out?;
+        let serial = inference_tensor::vulkan::capture_serial();
+        for step in 1..8 {
+            let step_ids = Tensor::from_vec(ids_at(step), (1, TOPK), &Device::Cpu)?;
+            let step_xs = Tensor::randn(0f32, 1., (1, HIDDEN), &Device::Cpu)?;
+            inference_tensor::vulkan::write_from_host(&[(&ids, &step_ids), (&xs, &step_xs)])?;
+            offloaded.before_replay()?;
+            inference_tensor::vulkan::replay(&capture)?;
+            offloaded.after_replay(serial)?;
+            let want = run(
+                &resident,
+                &step_xs.to_device(&vk)?,
+                &step_ids.to_device(&vk)?,
+            )?;
+            assert_close(&out, &want, "replayed decode")?;
+        }
+        let cached = offloaded
+            .state
+            .lock()
+            .expect("expert cache poisoned")
+            .cache
+            .slot_of[HOT];
+        assert!(
+            cached.is_some(),
+            "the expert every replay routed to was never admitted"
+        );
+        Ok(())
     }
 }

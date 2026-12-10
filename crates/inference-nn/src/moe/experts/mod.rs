@@ -927,6 +927,22 @@ impl MoEExperts {
         }
     }
 
+    /// Before a captured Vulkan decode step replays: offloaded experts admit the routes landed so far into their cache.
+    pub fn before_vulkan_replay(&self) -> Result<()> {
+        match &self.backend {
+            MoEExpertsBackendImpl::VulkanOffloaded(w) => w.before_replay(),
+            _ => Ok(()),
+        }
+    }
+
+    /// After capture `capture` replays: offloaded experts copy its routes out for a later admission.
+    pub fn after_vulkan_replay(&self, capture: u64) -> Result<()> {
+        match &self.backend {
+            MoEExpertsBackendImpl::VulkanOffloaded(w) => w.after_replay(capture),
+            _ => Ok(()),
+        }
+    }
+
     /// Whether the experts live in host memory, a cache of them on the GPU.
     pub fn is_offloaded(&self) -> bool {
         #[cfg(feature = "cuda")]

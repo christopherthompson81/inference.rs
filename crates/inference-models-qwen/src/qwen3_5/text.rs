@@ -4222,6 +4222,18 @@ impl NormalModel for Qwen3_5TextModel {
     fn replays_vulkan_decode(&self) -> bool {
         self.qsa.is_some()
     }
+
+    fn before_vulkan_replay(&self) -> Result<()> {
+        self.layers
+            .iter()
+            .try_for_each(|layer| layer.mlp.before_vulkan_replay())
+    }
+
+    fn after_vulkan_replay(&self, capture: u64) -> Result<()> {
+        self.layers
+            .iter()
+            .try_for_each(|layer| layer.mlp.after_vulkan_replay(capture))
+    }
 }
 
 impl AnyMoeBaseModelMixin for Qwen3_5TextModel {}

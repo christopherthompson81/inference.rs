@@ -59,6 +59,15 @@ struct Entry {
     inputs: Vec<Tensor>,
     logits: Tensor,
     capture: Capture,
+    // the capture's serial, which names what the model kept from its forward for the replays
+    serial: u64,
+}
+
+/// The model's host work around each replay: what a captured step leaves to its replays (`before`), and what follows
+/// the replay of a capture, by its serial (`after`).
+pub(crate) struct ReplayHooks<'a> {
+    pub before: &'a dyn Fn() -> Result<()>,
+    pub after: &'a dyn Fn(u64) -> Result<()>,
 }
 
 #[derive(Default)]
@@ -176,8 +185,9 @@ impl VulkanDecodeReplay {
         &mut self,
         step: &StepTensors,
         resident: bool,
+        hooks: &ReplayHooks<'_>,
     ) -> Result<Option<(Tensor, Tensor)>> {
-        self.replay_after(step, resident, || Ok(true))
+        self.replay_after(step, resident, hooks, || Ok(true))
     }
 
     /// As [`Self::replay`], running `before_submit` between writing the inputs and submitting the replay (a step
@@ -186,6 +196,7 @@ impl VulkanDecodeReplay {
         &mut self,
         step: &StepTensors,
         resident: bool,
+        hooks: &ReplayHooks<'_>,
         before_submit: impl FnOnce() -> Result<bool>,
     ) -> Result<Option<(Tensor, Tensor)>> {
         let Some(at) = self.entries.iter().position(|e| e.key == step.key) else {
@@ -208,7 +219,9 @@ impl VulkanDecodeReplay {
             self.entries.push(entry);
             return Ok(None);
         }
+        (hooks.before)()?;
         inference_tensor::vulkan::replay(&entry.capture)?;
+        (hooks.after)(entry.serial)?;
         let logits = entry.logits.copy()?;
         let resident_input = entry.inputs[0].clone();
         self.entries.push(entry);
@@ -225,6 +238,7 @@ impl VulkanDecodeReplay {
         step: StepTensors,
         meta: &PagedAttentionInputMetadata,
         install: impl FnOnce(&[Tensor]) -> Result<()>,
+        hooks: &ReplayHooks<'_>,
         forward: impl FnOnce(&Tensor, &PagedAttentionInputMetadata) -> Result<Tensor>,
     ) -> Result<(Tensor, Tensor)> {
         let input_ids = step.tensors[0].contiguous()?.copy()?;
@@ -252,6 +266,7 @@ impl VulkanDecodeReplay {
         inputs.extend(extra.iter().cloned());
         install(&extra)?;
         inference_tensor::vulkan::begin_capture(device)?;
+        let serial = inference_tensor::vulkan::capture_serial();
         let logits = forward(&input_ids, &meta);
         let capture = inference_tensor::vulkan::end_capture(device);
         let (logits, capture) = (logits?, capture?);
@@ -263,7 +278,9 @@ impl VulkanDecodeReplay {
         if self.entries.len() >= MAX_ENTRIES {
             self.entries.remove(0);
         }
+        (hooks.before)()?;
         inference_tensor::vulkan::replay(&capture)?;
+        (hooks.after)(serial)?;
         let out = logits.copy()?;
         let resident_input = inputs[0].clone();
         self.entries.push(Entry {
@@ -271,6 +288,7 @@ impl VulkanDecodeReplay {
             inputs,
             logits,
             capture,
+            serial,
         });
         Ok((out, resident_input))
     }
