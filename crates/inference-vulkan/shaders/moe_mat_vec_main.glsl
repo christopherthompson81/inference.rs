@@ -33,6 +33,12 @@ void main() {
         }
     }
     uint w_expert = pc.w_base + expert * pc.expert_u16;
+#ifdef SPLIT
+    if (expert >= pc.host_base) {
+        wsel = 1u;
+        w_expert = pc.w2_base + (expert - pc.host_base) * pc.expert_u16;
+    }
+#endif
     uint blocks = pc.cols / QK;
     // ROW_LANES lanes a row, each over every ROW_LANES-th block of it, summed by a clustered add: a lane keeps only
     // its row's sums, and no shared memory or barrier is needed

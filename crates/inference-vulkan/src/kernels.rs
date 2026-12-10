@@ -203,6 +203,18 @@ kernels! {
     moe_mat_vecs_iq3_s: MOE_MAT_VECS_IQ3_S, ops::MOE_MATVEC_BINDINGS, ops::MOE_MATVEC_PUSH_BYTES;
     moe_mat_vecs_q3_k: MOE_MAT_VECS_Q3_K, ops::MOE_MATVEC_BINDINGS, ops::MOE_MATVEC_PUSH_BYTES;
     moe_mat_vecs_mxfp4: MOE_MAT_VECS_MXFP4, ops::MOE_MATVEC_BINDINGS, ops::MOE_MATVEC_PUSH_BYTES;
+    moe_mat_vecs_split_q8_0: MOE_MAT_VECS_SPLIT_Q8_0, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
+    moe_mat_vecs_split_q5_0: MOE_MAT_VECS_SPLIT_Q5_0, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
+    moe_mat_vecs_split_q4_0: MOE_MAT_VECS_SPLIT_Q4_0, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
+    moe_mat_vecs_split_q4_1: MOE_MAT_VECS_SPLIT_Q4_1, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
+    moe_mat_vecs_split_q5_1: MOE_MAT_VECS_SPLIT_Q5_1, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
+    moe_mat_vecs_split_q4_k: MOE_MAT_VECS_SPLIT_Q4_K, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
+    moe_mat_vecs_split_q5_k: MOE_MAT_VECS_SPLIT_Q5_K, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
+    moe_mat_vecs_split_q6_k: MOE_MAT_VECS_SPLIT_Q6_K, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
+    moe_mat_vecs_split_iq4_xs: MOE_MAT_VECS_SPLIT_IQ4_XS, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
+    moe_mat_vecs_split_iq4_nl: MOE_MAT_VECS_SPLIT_IQ4_NL, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
+    moe_mat_vecs_split_iq3_s: MOE_MAT_VECS_SPLIT_IQ3_S, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
+    moe_mat_vecs_split_q3_k: MOE_MAT_VECS_SPLIT_Q3_K, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
     moe_sort: MOE_SORT, ops::MOE_SORT_BINDINGS, ops::MOE_SORT_PUSH_BYTES;
     qsa_gather: QSA_GATHER, ops::QSA_GATHER_BINDINGS, ops::QSA_GATHER_PUSH_BYTES;
     qsa_cache: QSA_CACHE, ops::QSA_CACHE_BINDINGS, ops::QSA_CACHE_PUSH_BYTES;
@@ -360,6 +372,26 @@ impl Kernels {
             BlockType::Q3K => &self.moe_mat_vecs_q3_k,
             BlockType::MXFP4 => &self.moe_mat_vecs_mxfp4,
         }
+    }
+
+    /// The expert matvec over a cache and a host stack of `ty`'s blocks; none for MXFP4, which no host stack holds
+    /// (its blocks are widened on the copy).
+    pub(crate) fn moe_mat_vecs_split(&self, ty: BlockType) -> Option<&Pipeline> {
+        Some(match ty {
+            BlockType::Q8_0 => &self.moe_mat_vecs_split_q8_0,
+            BlockType::Q5_0 => &self.moe_mat_vecs_split_q5_0,
+            BlockType::Q4_0 => &self.moe_mat_vecs_split_q4_0,
+            BlockType::Q4_1 => &self.moe_mat_vecs_split_q4_1,
+            BlockType::Q5_1 => &self.moe_mat_vecs_split_q5_1,
+            BlockType::Q4K => &self.moe_mat_vecs_split_q4_k,
+            BlockType::Q5K => &self.moe_mat_vecs_split_q5_k,
+            BlockType::Q6K => &self.moe_mat_vecs_split_q6_k,
+            BlockType::IQ4XS => &self.moe_mat_vecs_split_iq4_xs,
+            BlockType::IQ4NL => &self.moe_mat_vecs_split_iq4_nl,
+            BlockType::IQ3S => &self.moe_mat_vecs_split_iq3_s,
+            BlockType::Q3K => &self.moe_mat_vecs_split_q3_k,
+            BlockType::MXFP4 => return None,
+        })
     }
 
     /// The prompt's expert matmul (routes sorted by expert, rows streamed) over `ty`'s blocks.
@@ -2878,6 +2910,7 @@ mod tests {
                 crate::MoeMatVec::routing_bytes(k, EXPERTS),
             )?);
             let op = crate::MoeMatVec {
+                host: None,
                 ty,
                 weights: &weights,
                 experts: EXPERTS,
@@ -3029,6 +3062,7 @@ mod tests {
                 crate::MoeMatVec::routing_bytes(slots, experts),
             )?);
             let op = crate::MoeMatVec {
+                host: None,
                 ty,
                 weights: &weights,
                 experts,

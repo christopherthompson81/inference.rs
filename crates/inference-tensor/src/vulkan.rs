@@ -90,6 +90,12 @@ pub const SKIP_ROUTE: u32 = u32::MAX;
 #[cfg(feature = "vulkan")]
 const _: () = assert!(SKIP_ROUTE == inference_vulkan::MOE_SKIP_ROUTE);
 
+/// The most routes [`BlockWeight::expert_mat_vec_split`] takes: a decode or verify step's, the matvec's reach.
+pub const SPLIT_MAX_ROUTES: usize = 64;
+
+#[cfg(feature = "vulkan")]
+const _: () = assert!(SPLIT_MAX_ROUTES == inference_vulkan::MOE_TILED_MIN_SLOTS);
+
 /// The `bits` a Vulkan NVFP4 KV cache reports (inference_paged_attn's `kv_quant::NVFP4_BITS`).
 pub const NVFP4_KV_BITS: u32 = 16;
 
@@ -375,12 +381,39 @@ impl BlockWeight {
         self.routed_mat_vec(x, ids, x_div, true)
     }
 
+    /// As [`Self::expert_mat_vec`] over this stack and `host` (the same type and shape): an id at or past `base`
+    /// reads `host`'s expert `id - base`. For a decode's few routes.
+    pub fn expert_mat_vec_split(
+        &self,
+        host: &Self,
+        base: usize,
+        x: &Tensor,
+        ids: &Tensor,
+        x_div: usize,
+    ) -> Result<Tensor> {
+        if host.kind != self.kind || host.dims.1 != self.dims.1 || host.dims.2 != self.dims.2 {
+            crate::bail!("a split expert matvec over stacks of different shapes");
+        }
+        self.routed(x, ids, x_div, false, Some((host, base)))
+    }
+
     fn routed_mat_vec(
         &self,
         x: &Tensor,
         ids: &Tensor,
         x_div: usize,
         skips: bool,
+    ) -> Result<Tensor> {
+        self.routed(x, ids, x_div, skips, None)
+    }
+
+    fn routed(
+        &self,
+        x: &Tensor,
+        ids: &Tensor,
+        x_div: usize,
+        skips: bool,
+        host: Option<(&Self, usize)>,
     ) -> Result<Tensor> {
         #[cfg(feature = "vulkan")]
         return crate::vulkan_backend::expert_mat_vec(
@@ -392,11 +425,12 @@ impl BlockWeight {
                 ids: &ids.to_dtype(crate::DType::U32)?.contiguous()?,
                 x_div,
                 skips,
+                host: host.map(|(host, base)| (&host.buffer, host.dims.0, base)),
             },
         );
         #[cfg(not(feature = "vulkan"))]
         {
-            let _ = (x, ids, x_div, skips);
+            let _ = (x, ids, x_div, skips, host);
             Err(crate::Error::NotCompiledWithVulkanSupport)
         }
     }

@@ -1732,3 +1732,28 @@ scoped threads, all joined. The driver recompiling a hot pipeline in the backgro
 not chased.
 
 Next: the offload bookkeeping (one pass over cache and host stack, not two), then the exact matvec's remaining 2x.
+
+## Run 66 - 2026-12-10 12:00
+
+Question: does one pass over the cache and the host stack (instead of a pass each, summed) take back the offload
+bookkeeping Run 65 measured (~0.85 ms a token, upper bound +2-7%)?
+
+Change: `moe_mat_vecs_split_*` (the expert matvec with SPLIT): a route id at or past `host_base` reads a second binding
+(the host stack) at that id less `host_base`; the pick is uniform across a workgroup, so the wide loads stay
+(`wide_words.glsl` reads the second binding as wide too). The offloaded layer keeps a third table, expert -> cached slot
+or `slots + expert`, written beside the other two on each fill, and a step of at most `SPLIT_MAX_ROUTES` (64, the
+matvec's reach: decode and verify steps) takes one pass and one lookup; a prompt keeps the two passes. No MXFP4 variant:
+a host stack never holds MXFP4 (its blocks are widened on the copy).
+
+Tests: `vulkan_split_expert_matvecs_read_both_stacks` (every type a host stack holds, random blocks, the host stack in
+host memory, 8 and 64 routes and one expert's 8, both x layouts, against one stack of both); a kernel ignoring
+`host_base` fails it and `offloaded_experts_match_resident_ones`.
+
+Steady decode, alternated twice (tok/s):
+```
+                         before (Run 65)   one pass
+UD-Q5_K_S offloaded      100.7 / 99.4      103.8 / 105.2   (+4.9%; CUDA 117)
+UD-IQ4_XS resident       124.2 / 123.2     124.2 / 123.5   (unchanged, as expected)
+```
+Offloaded decode stands at ~89% of CUDA (79% before #1199's follow-ups began). Left: the dense Q8_0 matvecs (exact
+reads ~2x CUDA's, Run 65), then offloaded prefill (77% of CUDA at 12K).

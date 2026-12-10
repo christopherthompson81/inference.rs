@@ -1592,6 +1592,8 @@ pub(crate) struct ExpertRoutes<'a> {
     pub ids: &'a Tensor,
     pub x_div: usize,
     pub skips: bool,
+    /// a second stack (its buffer and experts) that ids at or past `base` read: `(buffer, experts, base)`
+    pub host: Option<(&'a Arc<Buffer>, usize, usize)>,
 }
 
 pub(crate) fn expert_mat_vec(
@@ -1601,7 +1603,12 @@ pub(crate) fn expert_mat_vec(
     x: &Tensor,
     routes: ExpertRoutes<'_>,
 ) -> Result<Tensor> {
-    let ExpertRoutes { ids, x_div, skips } = routes;
+    let ExpertRoutes {
+        ids,
+        x_div,
+        skips,
+        host,
+    } = routes;
     let (xb, ib) = (bound(x, DType::F32)?, bound(ids, DType::U32)?);
     let slots = ids.elem_count();
     let device = x.device().as_vulkan_device()?.clone();
@@ -1620,10 +1627,19 @@ pub(crate) fn expert_mat_vec(
         dtype: DType::F32,
     };
     let weights: Arc<dyn Bound> = weights.clone();
+    let host =
+        host.map(|(buffer, experts, base)| (buffer.clone() as Arc<dyn Bound>, experts, base));
     device
         .context
         .record(|r| {
             r.moe_mat_vec(&inference_vulkan::MoeMatVec {
+                host: host.as_ref().map(|(weights, experts, base)| {
+                    inference_vulkan::MoeHostStack {
+                        weights,
+                        experts: *experts,
+                        base: *base,
+                    }
+                }),
                 ty,
                 weights: &weights,
                 experts,
@@ -5118,6 +5134,65 @@ mod tests {
                     .to_device(&Device::Cpu)?
                     .broadcast_mul(&mask)?;
                 assert_close(&got, &want, DOT_TOLERANCE)?;
+            }
+        }
+        Ok(())
+    }
+
+    // one pass over a cached stack and a host stack (an offloaded layer's decode): route ids at or past the cache's
+    // expert count read the host stack, matching one stack of both, for every block type a host stack holds (all but
+    // MXFP4; random blocks)
+    #[test]
+    fn vulkan_split_expert_matvecs_read_both_stacks() -> Result<()> {
+        use crate::vulkan::{BlockKind, BlockWeight, SPLIT_MAX_ROUTES};
+        let Some(vk) = device() else { return Ok(()) };
+        let (cached, hosted, rows, cols, k) = (3usize, 5usize, 71usize, 512usize, 8usize);
+        let mut seed = 0x2545_f491_u32;
+        for kind in [
+            BlockKind::Q8_0,
+            BlockKind::Q5_0,
+            BlockKind::Q4_0,
+            BlockKind::Q4_1,
+            BlockKind::Q5_1,
+            BlockKind::Q4K,
+            BlockKind::Q5K,
+            BlockKind::Q6K,
+            BlockKind::Iq4Xs,
+            BlockKind::Iq3S,
+            BlockKind::Q3K,
+            BlockKind::Iq4Nl,
+        ] {
+            let ty = super::block_type(kind);
+            let expert_bytes = rows * cols / ty.block_values() * ty.block_bytes();
+            let bytes: Vec<u8> = (0..(cached + hosted) * expert_bytes)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    // keep f16 scales finite: no all-ones exponent
+                    (seed & 0x3f) as u8
+                })
+                .collect();
+            let (cache_bytes, host_bytes) = bytes.split_at(cached * expert_bytes);
+            let cache = BlockWeight::new(&vk, kind, (cached, rows, cols), cache_bytes)?;
+            let host = BlockWeight::new_in_host(&vk, kind, (hosted, rows, cols), host_bytes)?;
+            let both = BlockWeight::new(&vk, kind, (cached + hosted, rows, cols), &bytes)?;
+            // a decode's routes, a verify step's (the most the pass takes), one expert's several times
+            let decode: Vec<u32> = (0..k as u32).map(|i| (i * 3 + 1) % 8).collect();
+            let verify: Vec<u32> = (0..SPLIT_MAX_ROUTES as u32)
+                .map(|i| (i * 5 + i / 9) % 8)
+                .collect();
+            for ids in [decode, verify, vec![6; k]] {
+                let tokens = ids.len() / k;
+                let id_t = Tensor::from_slice(&ids, (tokens, k), &Device::Cpu)?.to_device(&vk)?;
+                for x_div in [k, 1] {
+                    let x = Tensor::randn(0f32, 1., (ids.len() / x_div, cols), &Device::Cpu)?
+                        .to_device(&vk)?;
+                    let got = cache.expert_mat_vec_split(&host, cached, &x, &id_t, x_div)?;
+                    let want = both.expert_mat_vec(&x, &id_t, x_div)?;
+                    assert_close(&got, &want, DOT_TOLERANCE)
+                        .map_err(|err| err.context(format!("{kind:?}, {} routes", ids.len())))?;
+                }
             }
         }
         Ok(())

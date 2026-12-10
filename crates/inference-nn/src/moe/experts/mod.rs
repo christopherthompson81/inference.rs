@@ -123,6 +123,16 @@ enum VulkanGateUp {
 
 impl VulkanExperts {
     fn forward(&self, forward: &MoEForward, config: MoEForwardConfig) -> Result<Tensor> {
+        self.forward_with(None, forward, config)
+    }
+
+    /// As `forward`, routes at or past `base` reading `host`'s experts (an offloaded layer's, the same shapes).
+    fn forward_with(
+        &self,
+        host: Option<(&VulkanExperts, usize)>,
+        forward: &MoEForward,
+        config: MoEForwardConfig,
+    ) -> Result<Tensor> {
         let down = &self.down;
         let (tokens, k) = (forward.shape.num_tokens, config.num_experts_per_tok);
         let xs = forward
@@ -134,17 +144,33 @@ impl VulkanExperts {
             .to_dtype(inference_tensor::DType::U32)?
             .reshape((tokens, k))?
             .contiguous()?;
-        let mat_vec = |w: &inference_tensor::vulkan::BlockWeight, x: &Tensor, x_div: usize| {
-            if self.skips {
-                w.expert_mat_vec_skipping(x, &ids, x_div)
-            } else {
-                w.expert_mat_vec(x, &ids, x_div)
+        let mat_vec = |w: &inference_tensor::vulkan::BlockWeight,
+                       w_host: Option<&inference_tensor::vulkan::BlockWeight>,
+                       x: &Tensor,
+                       x_div: usize| {
+            match (w_host, host) {
+                (Some(w_host), Some((_, base))) => {
+                    w.expert_mat_vec_split(w_host, base, x, &ids, x_div)
+                }
+                _ if self.skips => w.expert_mat_vec_skipping(x, &ids, x_div),
+                _ => w.expert_mat_vec(x, &ids, x_div),
             }
         };
-        let (g, u) = match &self.gate_up {
-            VulkanGateUp::Separate([gate, up]) => (mat_vec(gate, &xs, k)?, mat_vec(up, &xs, k)?),
-            VulkanGateUp::Fused(gate_up) => {
-                let both = mat_vec(gate_up, &xs, k)?;
+        let host_gate_up = host.map(|(host, _)| &host.gate_up);
+        let (g, u) = match (&self.gate_up, host_gate_up) {
+            (VulkanGateUp::Separate([gate, up]), Some(VulkanGateUp::Separate([hg, hu]))) => (
+                mat_vec(gate, Some(hg), &xs, k)?,
+                mat_vec(up, Some(hu), &xs, k)?,
+            ),
+            (VulkanGateUp::Separate([gate, up]), _) => {
+                (mat_vec(gate, None, &xs, k)?, mat_vec(up, None, &xs, k)?)
+            }
+            (VulkanGateUp::Fused(gate_up), host_gate_up) => {
+                let w_host = match host_gate_up {
+                    Some(VulkanGateUp::Fused(h)) => Some(h),
+                    _ => None,
+                };
+                let both = mat_vec(gate_up, w_host, &xs, k)?;
                 let rows = both.dim(1)? / 2;
                 (both.narrow(1, 0, rows)?, both.narrow(1, rows, rows)?)
             }
@@ -162,7 +188,7 @@ impl VulkanExperts {
                 }
             }
         };
-        let ys = mat_vec(down, &hidden, 1)?;
+        let ys = mat_vec(down, host.map(|(host, _)| &host.down), &hidden, 1)?;
         let weights = forward
             .topk_weights
             .to_dtype(inference_tensor::DType::F32)?

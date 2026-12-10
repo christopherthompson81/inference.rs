@@ -2,7 +2,8 @@
 // `rows x cols`), the activation rows as quantize_q8_1's int8 blocks: grid z is a slot, and the slot leading a run of
 // up to MAX_M of its expert's slots computes them all (each weight block packed to int8 once for every member) while
 // the rest leave. A workgroup takes ROWS weight rows. The including shader includes its `*_int8.glsl` between this
-// and moe_mat_vec_main.glsl.
+// and moe_mat_vec_main.glsl. With SPLIT, a route at or past `host_base` reads a second stack (`w2`, an offloaded layer's
+// host experts) at that id less `host_base`, so one pass takes the cached and the host experts both.
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
@@ -17,6 +18,13 @@ layout(std430, binding = 1) readonly buffer Q { uvec4 xq[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 layout(std430, binding = 3) readonly buffer Ids { uint ids[]; };
 layout(std430, binding = 4) readonly buffer S { vec2 xs[]; };
+#ifdef SPLIT
+layout(std430, binding = 5) readonly buffer W2 { uint16_t w2[]; };
+// which stack the type's reads take, uniform across a workgroup (its route's)
+uint wsel = 0;
+#define W16(at) (wsel == 0u ? w[at] : w2[at])
+#define W2_WIDE
+#endif
 
 layout(push_constant) uniform PushConstants {
     uint rows;
@@ -34,6 +42,11 @@ layout(push_constant) uniform PushConstants {
     uint slots;
     // where the blocks' (d, d * sum q) start, in vec2s
     uint s_off;
+#ifdef SPLIT
+    // the first route id of `w2`, and where its stack starts in u16s
+    uint host_base;
+    uint w2_base;
+#endif
 } pc;
 
 // 64 threads, two warps: 32-thread workgroups cap an Ampere SM at a third of its warps (16 workgroups an SM)
