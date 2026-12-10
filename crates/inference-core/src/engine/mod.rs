@@ -772,10 +772,13 @@ impl Engine {
             .as_ref()
             .map(|retention| retention.revocation_monitor());
         #[cfg(device_decode)]
-        let device_decode_enabled = has_paged_attention
-            && crate::pipeline::execution::chains_decode_steps(
-                &get_mut_arcmutex!(pipeline).device(),
-            );
+        let device_decode_enabled = has_paged_attention && {
+            let pipeline = get_mut_arcmutex!(pipeline);
+            crate::pipeline::execution::chains_decode_steps(
+                &pipeline.device(),
+                pipeline.replays_vulkan_decode(),
+            )
+        };
         let graph_precapture_ctx = if no_kv_cache {
             None
         } else {

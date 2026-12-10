@@ -785,6 +785,11 @@ impl Context {
         for mut batch in batches {
             inner.buffers.push(batch.buffer);
             inner.fences.push(batch.fence);
+            for retained in &batch.retained {
+                if let Some(held) = retained.downcast_ref::<crate::memory::Held>() {
+                    held.mark_captured();
+                }
+            }
             inner.retained.append(&mut batch.retained);
             inner.dispatches += batch.dispatches;
             if let Some(pool) = batch.queries {

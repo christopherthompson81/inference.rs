@@ -1415,6 +1415,11 @@ pub trait Pipeline:
         false
     }
 
+    /// Whether Vulkan replays this pipeline's decode steps (its model's default, or `INFERENCE_VULKAN_REPLAY`).
+    fn replays_vulkan_decode(&self) -> bool {
+        false
+    }
+
     fn supports_packed_prefill(&self) -> bool {
         false
     }

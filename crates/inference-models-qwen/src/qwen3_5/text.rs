@@ -4217,6 +4217,11 @@ impl NormalModel for Qwen3_5TextModel {
         // QSA reads each row's start and length from the window too
         ple.or(self.qsa.is_some().then_some(0))
     }
+
+    // Qwen4 and Flash-Next (QSA's models): measured and checked under replay
+    fn replays_vulkan_decode(&self) -> bool {
+        self.qsa.is_some()
+    }
 }
 
 impl AnyMoeBaseModelMixin for Qwen3_5TextModel {}

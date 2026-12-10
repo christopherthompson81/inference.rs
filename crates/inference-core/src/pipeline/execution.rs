@@ -108,18 +108,18 @@ impl StepSubmission {
     }
 }
 
-/// Whether `device` runs decode steps its sampler can chain one token ahead: CUDA's graphs, and Vulkan's replays where
-/// they are on.
-pub(crate) fn chains_decode_steps(device: &inference_tensor::Device) -> bool {
+/// Whether `device` runs decode steps its sampler can chain one token ahead: CUDA's graphs, and Vulkan's replays for a
+/// pipeline that `replays` them.
+pub(crate) fn chains_decode_steps(device: &inference_tensor::Device, replays: bool) -> bool {
     #[cfg(feature = "cuda")]
     if device.is_cuda() {
         return true;
     }
     #[cfg(feature = "vulkan")]
     if device.is_vulkan() {
-        return super::vulkan_replay::vulkan_replay_enabled();
+        return replays;
     }
-    let _ = device;
+    let _ = (device, replays);
     false
 }
 

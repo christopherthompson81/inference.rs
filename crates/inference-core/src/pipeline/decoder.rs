@@ -669,7 +669,7 @@ impl DecoderPipeline {
         &self,
         input: VulkanReplayInput<'_>,
     ) -> inference_tensor::Result<Option<(Tensor, Option<VulkanDecodeLaunch>)>> {
-        use super::vulkan_replay::{StepTensors, vulkan_replay_enabled};
+        use super::vulkan_replay::StepTensors;
         let VulkanReplayInput {
             input_ids,
             seqlen_offsets,
@@ -682,8 +682,8 @@ impl DecoderPipeline {
             token_window,
         } = input;
         let device = input_ids.device();
-        if !vulkan_replay_enabled()
-            || !device.is_vulkan()
+        if !device.is_vulkan()
+            || !self.replays_vulkan_decode()
             || recurrent_batch_kind != RecurrentBatchKind::Decode
             || self.model.has_speculative_proposer()
             || (self.token_window_preceding().is_some() && token_window.is_none())
@@ -1591,6 +1591,13 @@ impl Pipeline for DecoderPipeline {
 
     fn supports_device_sampling(&self) -> bool {
         !self.model.has_speculative_proposer()
+    }
+
+    fn replays_vulkan_decode(&self) -> bool {
+        inference_nn::perf_flags::vulkan_replays_model(match &self.model {
+            DecoderModel::Text(model) => model.replays_vulkan_decode(),
+            DecoderModel::Multimodal(model) => model.replays_vulkan_decode(),
+        })
     }
 
     fn supports_speculative_prompt_bootstrap(&self) -> bool {
