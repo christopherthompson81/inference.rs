@@ -1410,3 +1410,65 @@ A/B, alternated twice (`rows_ab.sh`; tok/s prefill / decode, 200 tokens):
 ```
 Next: the 64K prompt's remaining gap to CUDA (~80%): the masked prompt attention (65 vs 33 ms per 1K tokens, Run 55)
 and the quantized matmuls.
+
+## Run 57 - 2026-12-09 21:00
+
+Question (#1194): with 256-wide heads, which side of the tiny model's masked-prompt mismatch (Run 56) is wrong?
+
+Command: a scratch probe test (not kept) on the same checkpoint (`tiny_flash_next_shaped(SPARSE_BUDGET, false, 256)`,
+`long_prompt()`, 12 greedy tokens), Vulkan in f32 and CUDA in BF16 (CUDA's tiny tests run BF16), each scoring the
+tokens it decoded with one prefill:
+```
+step                     0      1      2      3      4      5      6      7      8      9      10     11
+Vulkan decode          -1.33  -1.84  -2.09  -2.18  -1.47  -1.50  -1.45  -1.95  -2.66  -1.50  -1.70  -0.91
+Vulkan prefill         -1.33  -3.03  -2.09  -2.17  -1.46  -1.50  -1.47  -1.96  -2.65  -1.49  -1.70  -0.91
+CUDA decode            -1.42  -1.90  -1.97  -2.08  -1.59  -1.49  -1.46  -2.14  -2.71  -1.48  -1.69  -0.93
+CUDA prefill           -1.42  -1.95  -2.01  -2.07  -1.58  -1.49  -1.50  -2.14  -2.75  -2.88  -1.61  -0.95
+```
+The same 12 tokens on both backends; Vulkan's prefill and decode each track CUDA's within BF16's noise, but for one
+step each, and each backend's odd step is a different one (Vulkan 1, CUDA 9). Scoring decode by the prompt's GEMM
+instead of the fused kernel on Vulkan left every number as it was, so the score kernel is not what differs.
+
+Not a Vulkan fault: one position a backend jumping by ~1.2 at a step its own arithmetic picks is a near tie in this
+random checkpoint's QSA (which block a row keeps), which a tiny model swings hard on. The 64-wide-head checkpoint
+happens to hit none. Run 58 reworks the tiny test around this.
+
+## Run 58 - 2026-12-09 22:30
+
+Question: can the tiny Qwen4 test still tell a broken kernel from a working one at Qwen4's shape (its purpose), given
+Run 57's ties?
+
+Break probes (scratch shader edits, each reverted) against the test as #1195 left it:
+- The gathered rows' 16-row matrices over 4 subgroups (the driver bug of Run 56): caught, all 12 steps apart.
+- The masked cm2 kernel ignoring kept bits, then masking every score: both passed. A trace of the QSA branches showed
+  why: the masked prompt's scored rows (the generated tokens) land in the prompt's last chunk of 16 or fewer rows, which
+  decode's gather serves, and the tiny model's one QSA layer is its last, so the masked rows' attention reaches only
+  their own (unscored) logits. Decode prefills the same prompt with the same kernel, so a wrong masked kernel is wrong
+  on both sides alike. The masked path was never checked end to end.
+- A second model scoring with `with_max_prefill_chunk_tokens(16)` as a reference: identical to the last bit with
+  the masked kernel broken, so prompt scoring does not take that cap; dropped.
+
+Rework (`qwen4exp_text_tiny.rs`):
+- `TinyShape`: the tiny default (4 heads over 2 of 64, indexer 2 of 16) and `QWEN4_SHAPE` (16 heads over 2 of 256,
+  indexer 4 of 128, M-RoPE [11, 11, 10]: Qwen4 35B-A3B's), the latter with layers linear, linear, full, full, so a QSA
+  layer's prompt rows reach the scored rows through the next. The GPU tests that check attention paths take it:
+  CUDA's gathered prefill and host K/V, Vulkan's host K/V, and Vulkan's masked and gathered prefill (at both shapes).
+- The masked case decodes 100 tokens from a 4-token prompt (within the dense length), so decode never runs the prompt
+  kernels and the one prefill of the whole sequence runs the masked kernel over most rows.
+- `prefill_tracks_decode`: within tolerance but for one isolated step, one more each 50, and the median within it.
+  A healthy 100-step run at 256 puts two steps past 0.1 (0.125, and a 1.43 tie); f16 cache error over the long decode
+  sets 0.1 there (0.02 still for the 12-step gathered case). CUDA's BF16 steps reach 0.185 at Qwen4's heads (a 1.14
+  tie besides; median 0.063), so its tolerance is 0.25.
+- Moved cases' peak VRAM re-measured alone: 430 and 495 MiB.
+
+The same probes against the rework:
+```
+probe                                      case       steps apart    median gap
+gathered rows, 4 subgroups                 gathered   12 of 12       5.04
+masked kernel ignores kept bits            masked     88 of 100      1.86
+masked kernel masks every score            masked     97 of 100      4.30
+healthy                                    both pass
+```
+
+Also: `inference-vulkan`'s build script compiled its 298 shaders one `glslc` at a time (~2 min a shader edit, one core);
+now a thread a job (`NUM_JOBS`): 7.7 s, 1,252% CPU.
