@@ -3,7 +3,8 @@
 // up to MAX_M of its expert's slots computes them all (each weight block packed to int8 once for every member) while
 // the rest leave. A workgroup takes ROWS weight rows. The including shader includes its `*_int8.glsl` between this
 // and moe_mat_vec_main.glsl. With SPLIT, a route at or past `host_base` reads a second stack (`w2`, an offloaded layer's
-// host experts) at that id less `host_base`, so one pass takes the cached and the host experts both.
+// host experts) at that id less `host_base`, so one pass takes the cached and the host experts both, copying a route's
+// expert into the cache's slot `dst` (an admission) as it reads it.
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
@@ -20,6 +21,9 @@ layout(std430, binding = 3) readonly buffer Ids { uint ids[]; };
 layout(std430, binding = 4) readonly buffer S { vec2 xs[]; };
 #ifdef SPLIT
 layout(std430, binding = 5) readonly buffer W2 { uint16_t w2[]; };
+// a route's slot to copy its host expert's rows into as it reads them, or SKIP_ROUTE; `wc` is `w`'s buffer, written
+layout(std430, binding = 6) readonly buffer Dst { uint dst[]; };
+layout(std430, binding = 7) writeonly buffer Wc { uint16_t wc[]; };
 // which stack the type's reads take, uniform across a workgroup (its route's)
 uint wsel = 0;
 #define W16(at) (wsel == 0u ? w[at] : w2[at])

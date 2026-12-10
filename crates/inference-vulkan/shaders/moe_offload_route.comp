@@ -1,0 +1,101 @@
+#version 450
+// An offloaded layer's decode routes: each top-k id looked up in `table` (its cached slot, or `host_base + expert` in
+// the host stack), and up to `victims` missed experts admitted on the device. A missed route keeps its host id and gets
+// a `dst` slot, which the split matvecs copy its expert's rows into as they read them; the tables, the slots' owners,
+// the used victims and an admission record (slot, expert pairs, NONE after the last) are rewritten for the next step.
+// A victim is skipped while a route of this step reads its slot.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Ids { uint ids[]; };
+layout(std430, binding = 1) buffer Table { uint table[]; };
+layout(std430, binding = 2) buffer CacheTable { uint cache_table[]; };
+layout(std430, binding = 3) buffer HostTable { uint host_table[]; };
+layout(std430, binding = 4) buffer Owners { uint owner[]; };
+layout(std430, binding = 5) buffer Victims { uint victims[]; };
+layout(std430, binding = 6) writeonly buffer Routed { uint routed[]; };
+layout(std430, binding = 7) writeonly buffer Dst { uint dst[]; };
+layout(std430, binding = 8) writeonly buffer Admitted { uint admitted[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint routes;
+    uint ids_off;
+    uint host_base;
+    uint victim_count;
+} pc;
+
+const uint MAX_ROUTES = 64;
+const uint NONE = 0xffffffffu;
+
+shared uint route[MAX_ROUTES];
+shared uint into[MAX_ROUTES];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (t < pc.routes) {
+        route[t] = table[ids[pc.ids_off + t]];
+        into[t] = NONE;
+    }
+    barrier();
+    if (t == 0) {
+        uint next = 0;
+        uint n = 0;
+        for (uint r = 0; r < pc.routes; r++) {
+            uint v = route[r];
+            if (v < pc.host_base) {
+                continue;
+            }
+            // a route of an expert an earlier one admitted copies it there too
+            bool done = false;
+            for (uint q = 0; q < r; q++) {
+                if (route[q] == v && into[q] != NONE) {
+                    into[r] = into[q];
+                    done = true;
+                    break;
+                }
+            }
+            if (done) {
+                continue;
+            }
+            while (next < pc.victim_count) {
+                uint slot = victims[next];
+                next++;
+                if (slot == NONE) {
+                    continue;
+                }
+                bool busy = false;
+                for (uint q = 0; q < pc.routes; q++) {
+                    busy = busy || route[q] == slot;
+                }
+                if (busy) {
+                    continue;
+                }
+                uint expert = v - pc.host_base;
+                uint old = owner[slot];
+                if (old != NONE) {
+                    table[old] = pc.host_base + old;
+                    cache_table[old] = NONE;
+                    host_table[old] = old;
+                }
+                table[expert] = slot;
+                cache_table[expert] = slot;
+                host_table[expert] = NONE;
+                owner[slot] = expert;
+                victims[next - 1] = NONE;
+                admitted[2 * n] = slot;
+                admitted[2 * n + 1] = expert;
+                n++;
+                into[r] = slot;
+                break;
+            }
+        }
+        for (uint j = n; j < pc.victim_count; j++) {
+            admitted[2 * j] = NONE;
+        }
+    }
+    barrier();
+    if (t < pc.routes) {
+        routed[t] = route[t];
+        dst[t] = into[t];
+    }
+}

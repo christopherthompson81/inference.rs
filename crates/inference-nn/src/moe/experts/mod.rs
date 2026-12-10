@@ -126,10 +126,11 @@ impl VulkanExperts {
         self.forward_with(None, forward, config)
     }
 
-    /// As `forward`, routes at or past `base` reading `host`'s experts (an offloaded layer's, the same shapes).
+    /// As `forward`, routes at or past `base` reading `host`'s experts (an offloaded layer's, the same shapes), copied
+    /// into this stack's slots a route of `dst` names as they are read.
     fn forward_with(
         &self,
-        host: Option<(&VulkanExperts, usize)>,
+        host: Option<(&VulkanExperts, usize, Option<&Tensor>)>,
         forward: &MoEForward,
         config: MoEForwardConfig,
     ) -> Result<Tensor> {
@@ -149,14 +150,14 @@ impl VulkanExperts {
                        x: &Tensor,
                        x_div: usize| {
             match (w_host, host) {
-                (Some(w_host), Some((_, base))) => {
-                    w.expert_mat_vec_split(w_host, base, x, &ids, x_div)
+                (Some(w_host), Some((_, base, dst))) => {
+                    w.expert_mat_vec_split(w_host, base, x, &ids, x_div, dst)
                 }
                 _ if self.skips => w.expert_mat_vec_skipping(x, &ids, x_div),
                 _ => w.expert_mat_vec(x, &ids, x_div),
             }
         };
-        let host_gate_up = host.map(|(host, _)| &host.gate_up);
+        let host_gate_up = host.map(|(host, _, _)| &host.gate_up);
         let (g, u) = match (&self.gate_up, host_gate_up) {
             (VulkanGateUp::Separate([gate, up]), Some(VulkanGateUp::Separate([hg, hu]))) => (
                 mat_vec(gate, Some(hg), &xs, k)?,
@@ -188,7 +189,7 @@ impl VulkanExperts {
                 }
             }
         };
-        let ys = mat_vec(down, host.map(|(host, _)| &host.down), &hidden, 1)?;
+        let ys = mat_vec(down, host.map(|(host, _, _)| &host.down), &hidden, 1)?;
         let weights = forward
             .topk_weights
             .to_dtype(inference_tensor::DType::F32)?

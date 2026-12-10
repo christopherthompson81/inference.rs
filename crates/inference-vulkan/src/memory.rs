@@ -1183,6 +1183,11 @@ impl Context {
     pub fn finished_batch(&self, batch: Batch) -> bool {
         self.finished(batch.stream, batch.serial)
     }
+
+    /// Waits for `batch`, submitting it first if it still records.
+    pub fn wait_batch(&self, batch: Batch) -> Result<()> {
+        self.wait_for(batch.stream, batch.serial)
+    }
 }
 
 /// A host allocation the device reads in place: its range rounded out to the import alignment, bound as one buffer,
