@@ -1,15 +1,16 @@
 #version 450
 // y[m] = W x[m] for up to MAX_M f32 activation rows against Q8_0 W (`rows x cols`), the activations unquantized, for a
 // projection whose 8-bit activations cost accuracy (the hyper-connections' reads): `group_rows` weight rows a workgroup
-// (short rows share one, whole subgroups each, so a row of few blocks does not leave most of it idle), blocks of
-// an f16 d then 32 int8 (17 u16s), each taken by 8 threads 4 values apiece so a subgroup reads whole blocks and the
-// activations contiguously; the sums in f32. A second weight of `rows2` rows over the same activations (W2 into Y2)
-// takes the workgroups past `rows`, so two small projections of one input fill the GPU in one dispatch; with
-// `second_scale` nonzero it writes 2 sigmoid(y * second_scale) (a hyper-connection's inject weights) instead.
+// (short rows share one, so a row of few blocks does not leave most of it idle), blocks of an f16 d then 32 int8
+// (17 u16s), each taken by 4 threads 8 values apiece; the sums in f32. A row within one subgroup sums by shuffles, a
+// longer one through shared memory. A second weight of `rows2` rows over the same activations (W2 into Y2) takes the
+// workgroups past `rows`, so two small projections of one input fill the GPU in one dispatch; with `second_scale`
+// nonzero it writes 2 sigmoid(y * second_scale) (a hyper-connection's inject weights) instead.
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x = 256) in;
 
@@ -30,7 +31,7 @@ layout(push_constant) uniform PushConstants {
     uint rows2;
     uint w2_off;
     float second_scale;
-    // weight rows a workgroup, each THREADS / group_rows threads (whole subgroups)
+    // weight rows a workgroup, each THREADS / group_rows threads
     uint group_rows;
 } pc;
 
@@ -38,7 +39,8 @@ const uint THREADS = 256;
 const uint MAX_M = 8;
 const uint QK = 32;
 const uint BLOCK_U16 = 17;
-const uint LANES_PER_BLOCK = 8;
+const uint LANES_PER_BLOCK = 4;
+const uint LANE_VEC4S = QK / 4 / LANES_PER_BLOCK;
 const uint MAX_SUBGROUPS = THREADS / 8;
 
 shared float partial[MAX_M][MAX_SUBGROUPS];
@@ -49,6 +51,18 @@ float lo(uint pair) {
 
 float hi(uint pair) {
     return float(int(pair << 16) >> 24);
+}
+
+void store(bool second, uint m, uint out_rows, uint row, float total) {
+    if (second) {
+        // hyper_main.glsl's INJECT_WEIGHTS, written alike so the results match it
+        if (pc.second_scale != 0.0) {
+            total = 2.0 * (1.0 / (1.0 + exp(-(total * pc.second_scale))));
+        }
+        y2[m * out_rows + row] = total;
+    } else {
+        y[pc.y_off + m * out_rows + row] = total;
+    }
 }
 
 void main() {
@@ -71,29 +85,39 @@ void main() {
         acc[m] = 0.0;
     }
     for (uint b = lt / LANES_PER_BLOCK; live && b < blocks; b += row_threads / LANES_PER_BLOCK) {
-        float d;
-        uint p0, p1;
-        if (second) {
-            uint at = pc.w2_off + (row * blocks + b) * BLOCK_U16;
-            d = unpackHalf2x16(uint(w2[at])).x;
-            p0 = uint(w2[at + 1 + 2 * sub]);
-            p1 = uint(w2[at + 2 + 2 * sub]);
-        } else {
-            uint at = pc.w_off + (row * blocks + b) * BLOCK_U16;
-            d = unpackHalf2x16(uint(w[at])).x;
-            p0 = uint(w[at + 1 + 2 * sub]);
-            p1 = uint(w[at + 2 + 2 * sub]);
+        uint at = (second ? pc.w2_off : pc.w_off) + (row * blocks + b) * BLOCK_U16;
+        float d = unpackHalf2x16(uint(second ? w2[at] : w[at])).x;
+        [[unroll]] for (uint j = 0; j < LANE_VEC4S; j++) {
+            uint v = sub * LANE_VEC4S + j;
+            uint p0 = uint(second ? w2[at + 1 + 2 * v] : w[at + 1 + 2 * v]);
+            uint p1 = uint(second ? w2[at + 2 + 2 * v] : w[at + 2 + 2 * v]);
+            vec4 q = vec4(lo(p0), hi(p0), lo(p1), hi(p1)) * d;
+            uint xv = b * (QK / 4) + v;
+            // constant bounds, so the accumulators stay in registers
+            [[unroll]] for (uint m = 0; m < MAX_M; m++) {
+                if (m >= pc.x_rows) {
+                    break;
+                }
+                acc[m] += dot(q, x[pc.x_off + m * (pc.cols / 4) + xv]);
+            }
         }
-        vec4 q = vec4(lo(p0), hi(p0), lo(p1), hi(p1)) * d;
-        // this lane's 4 values: vec4 index of value b * 32 + sub * 4
-        uint xv = b * (QK / 4) + sub;
-        // constant bounds, so the accumulators stay in registers
+    }
+    if (row_threads <= gl_SubgroupSize) {
+        // a row within one subgroup sums by shuffles, no barrier; lane m writes activation row m's sum
+        float total = 0.0;
         [[unroll]] for (uint m = 0; m < MAX_M; m++) {
             if (m >= pc.x_rows) {
                 break;
             }
-            acc[m] += dot(q, x[pc.x_off + m * (pc.cols / 4) + xv]);
+            for (uint off = row_threads / 2; off > 0; off >>= 1) {
+                acc[m] += subgroupShuffleXor(acc[m], off);
+            }
+            total = lt == m ? acc[m] : total;
         }
+        if (live && lt < pc.x_rows) {
+            store(second, lt, out_rows, row, total);
+        }
+        return;
     }
     [[unroll]] for (uint m = 0; m < MAX_M; m++) {
         if (m >= pc.x_rows) {
@@ -112,14 +136,6 @@ void main() {
         for (uint g = 0; g < row_subgroups; g++) {
             total += partial[lt][local * row_subgroups + g];
         }
-        if (second) {
-            // hyper_main.glsl's INJECT_WEIGHTS, written alike so the results match it
-            if (pc.second_scale != 0.0) {
-                total = 2.0 * (1.0 / (1.0 + exp(-(total * pc.second_scale))));
-            }
-            y2[lt * out_rows + row] = total;
-        } else {
-            y[pc.y_off + lt * out_rows + row] = total;
-        }
+        store(second, lt, out_rows, row, total);
     }
 }

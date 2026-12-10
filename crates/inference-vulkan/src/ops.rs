@@ -432,9 +432,9 @@ pub(crate) const EXACT_BINDINGS: usize = 5;
 pub(crate) const EXACT_PUSH_BYTES: u32 = 10 * 4;
 // mat_vec_exact_q8_0.comp's workgroup and the threads a Q8_0 block takes
 const EXACT_THREADS: usize = 256;
-const EXACT_LANES_PER_BLOCK: usize = 8;
-// the fewest threads a row takes when rows share a workgroup: a whole subgroup on any device (AMD's are 64 wide)
-const EXACT_MIN_ROW_THREADS: usize = 64;
+const EXACT_LANES_PER_BLOCK: usize = 4;
+// the fewest threads a row takes: one an activation row, which writes its sum
+const EXACT_MIN_ROW_THREADS: usize = MatVecExact::MAX_ROWS;
 const EXACT_MAX_GROUP_ROWS: usize = EXACT_THREADS / EXACT_MIN_ROW_THREADS;
 
 pub(crate) const HYPER_BINDINGS: usize = 4;

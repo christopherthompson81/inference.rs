@@ -1757,3 +1757,42 @@ UD-IQ4_XS resident       124.2 / 123.2     124.2 / 123.5   (unchanged, as expect
 ```
 Offloaded decode stands at ~89% of CUDA (79% before #1199's follow-ups began). Left: the dense Q8_0 matvecs (exact
 reads ~2x CUDA's, Run 65), then offloaded prefill (77% of CUDA at 12K).
+
+## Run 67 - 2026-12-10 15:00
+
+Question: why is the exact Q8_0 matvec (the hyper-connection reads) ~2x CUDA's time, and what layout closes it?
+
+Probes on `vulkan_decode_matvec_bandwidth` (`INFERENCE_VULKAN_PROFILE=1`, GPU us a dispatch; a tiny dispatch such as
+`quantize_q8_1` reads 3.8 here, so ~3.5 of each figure is the profiler's per-dispatch floor). Results wrong in the
+probes, timing only:
+```
+                                                         8192 x 256   256+4 x 8192
+8 lanes a block (as merged, #1200)                       9.6          8.3
+  activations not read (a constant)                      8.7          6.4
+1 lane a whole block, rows within a subgroup by shuffles 9.2          9.8
+  int8 -> float conversions dropped                      8.7          8.9
+  activations not read                                   5.4          5.8
+  restrict on W and X                                    9.2          9.4
+  activations staged in shared memory (16 KB)            10.8         20.3   (occupancy: the long rows' 260 groups)
+2 lanes a block                                          6.9          7.3
+4 lanes a block                                          6.6          6.5
+```
+Read: not ALU (dropping the conversions ~0.5) and not `restrict`. A whole block a lane frees the weight side (8.7 ->
+5.4 without activations: more loads in flight a thread, no barrier for short rows) but strides each lane's activation
+reads 128 bytes apart, uncoalesced (+3.8). Four lanes a block, 8 values each, keeps most of both. Shared-memory staging
+costs the long shape its occupancy, which it needs (latency bound: one row a workgroup).
+
+Change: `mat_vec_exact_q8_0.comp` takes a block in 4 lanes of 8 values; a row within one subgroup (short rows: 8 blocks
+-> 32 threads, 8 rows a workgroup) sums by `subgroupShuffleXor`, no shared memory or barrier, lane m writing activation
+row m's sum (so a row takes at least `MAX_ROWS` threads); longer rows keep the shared-memory sum. Test
+`vulkan_exact_q8_0_matvec_keeps_f32_activations` adds a one-block row (32 columns, 8 threads a row, 32 rows a group);
+a shuffle reduction stopping one step short fails it.
+
+Steady decode, alternated twice (tok/s):
+```
+                         one pass (Run 66)   exact 4 lanes a block
+UD-Q5_K_S offloaded      105.1 / 103.2       107.5 / 106.9   (+2.9%; CUDA 117: 92%)
+UD-IQ4_XS resident       123.7 / 119.1       124.6 / 125.4   (+2.6%, the first pair's 119.1 noisy; CUDA 127: 98%)
+```
+Next: the shared expert's Q8_0 GLU (6.2 us against CUDA's ~3.9, the same u16 reads of 34-byte blocks), then offloaded
+prefill (77% of CUDA at 12K).

@@ -4622,8 +4622,9 @@ mod tests {
     #[test]
     fn vulkan_exact_q8_0_matvec_keeps_f32_activations() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
-        // long rows a workgroup each; short ones (8 blocks) four to a workgroup, 7 and 259 leaving the last part empty
-        for (cols, rows_list) in [(8192, [4usize, 256]), (256, [7, 259])] {
+        // long rows a workgroup each; short ones (8 blocks, 1 block) 8 and 32 to a workgroup, summed within a subgroup,
+        // 7 and 259 leaving the last part empty
+        for (cols, rows_list) in [(8192, [4usize, 256]), (256, [7, 259]), (32, [7, 259])] {
             exact_cases(&vk, cols, &rows_list)?;
         }
         Ok(())
