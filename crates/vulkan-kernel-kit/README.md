@@ -13,6 +13,9 @@ A Vulkan compute runtime for writing and measuring kernels, with the defaults CU
 - **A profiler**: GPU time per dispatch or per batch, host time per recording phase, and debug labels for an
   external GPU profiler.
 - **Compiler statistics** per pipeline (`VK_KHR_pipeline_executable_properties`).
+- **Measuring** (the `bench` feature, whose built-in kernels need `glslc`): GPU time per repetition of recorded work in
+  one command buffer (`Bench::time`, over a `Timer`), the per-dispatch floor beneath it (`Bench::floor`), and the
+  device's copy and read bandwidth and FMA rate (`Bench::roofline`).
 
 It knows buffers, streams, pipelines and timings. Kernels and their shaders belong to its users.
 
@@ -43,6 +46,19 @@ let out = y.read_f32()?;
 
 Pipelines made this way are the caller's to destroy: register that with `Device::on_teardown`, which runs once the
 device is idle and about to be destroyed.
+
+## Measure
+
+```rust
+let bench = Bench::new(&device)?;
+let peak = bench.roofline()?.read_gbps;
+// weights[i % n]: copies rotated through, so repetitions read past L2
+let ns = bench.time(50, 200, |r, i| {
+    pipeline.dispatch(r, &[weights[i % n].buffer, y.buffer], &push, groups);
+    Ok(())
+})?;
+println!("{:.2} us, {:.0}% of read", ns / 1e3, 100.0 * bytes as f64 / ns / peak);
+```
 
 ## Environment
 

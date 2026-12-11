@@ -1052,11 +1052,7 @@ impl Recorder<'_> {
 
     // a transfer command ordered with the compute work on either side
     fn transfer(&self, command: impl FnOnce(&ash::Device, vk::CommandBuffer)) {
-        let all = if self.transfer_only {
-            crate::stream::Owed::TRANSFER
-        } else {
-            crate::stream::Owed::ALL
-        };
+        let all = self.all_stages();
         // after everything before it, whatever the commands before owe
         self.owe(all);
         self.settle(all);
@@ -1102,6 +1098,32 @@ impl Recorder<'_> {
         }
         self.settle(crate::stream::Owed::COMPUTE);
         self.hazards.borrow_mut().note(buffers, writes, beside_next);
+    }
+
+    /// The command buffer it appends to, for commands the runtime does not wrap; follow each with
+    /// [`Self::full_barrier`] where later work depends on it.
+    pub fn command_buffer(&self) -> vk::CommandBuffer {
+        self.buffer
+    }
+
+    /// Orders everything recorded after after everything recorded before, whatever either touches.
+    pub fn full_barrier(&self) {
+        let all = self.all_stages();
+        self.owe(all);
+        self.settle(all);
+    }
+
+    /// Makes the next command wait for everything recorded before it, with the barrier recorded only once one follows.
+    pub(crate) fn owe_all(&self) {
+        self.owe(self.all_stages());
+    }
+
+    fn all_stages(&self) -> crate::stream::Owed {
+        if self.transfer_only {
+            crate::stream::Owed::TRANSFER
+        } else {
+            crate::stream::Owed::ALL
+        }
     }
 
     /// The stream it records on: below [`Device::streams`], or the transfer queue's ([`Device::streams`] itself).
@@ -1152,7 +1174,8 @@ impl Recorder<'_> {
 }
 
 impl Device {
-    pub(crate) fn is_shut(&self) -> bool {
+    /// Whether [`Self::shut_down`] has run: the device is gone.
+    pub fn is_shut(&self) -> bool {
         self.shut.load(std::sync::atomic::Ordering::Acquire)
     }
 

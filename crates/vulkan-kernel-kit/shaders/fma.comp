@@ -1,0 +1,26 @@
+#version 450
+// `iterations` rounds of independent f32 multiply-adds per thread, in registers: the device's FMA rate
+layout(local_size_x = 256) in;
+layout(binding = 0) writeonly buffer Dst { float dst[]; };
+layout(push_constant) uniform Push { uint iterations; float never; } pc;
+const uint CHAINS = 16;
+void main() {
+    vec4 acc[CHAINS];
+    float seed = float(gl_GlobalInvocationID.x);
+    for (uint c = 0; c < CHAINS; c++) {
+        acc[c] = vec4(seed + float(c));
+    }
+    vec4 m = vec4(0.999), a = vec4(0.001);
+    for (uint i = 0; i < pc.iterations; i++) {
+        for (uint c = 0; c < CHAINS; c++) {
+            acc[c] = fma(acc[c], m, a);
+        }
+    }
+    vec4 sum = vec4(0.0);
+    for (uint c = 0; c < CHAINS; c++) {
+        sum += acc[c];
+    }
+    if (sum.x + sum.y + sum.z + sum.w == pc.never) {
+        dst[gl_GlobalInvocationID.x] = sum.x;
+    }
+}

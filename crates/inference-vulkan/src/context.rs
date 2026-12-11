@@ -158,6 +158,11 @@ impl Context {
             .record(|raw| record(&Recorder { raw, context: self }))
     }
 
+    /// This context's recorder over `raw`, one the runtime handed out (as [`kit::Bench::time`] does).
+    pub fn wrap<'a>(&'a self, raw: &'a kit::Recorder<'a>) -> Recorder<'a> {
+        Recorder { raw, context: self }
+    }
+
     /// [`Self::record`], then [`kit::Device::synchronize`].
     pub fn submit<T>(&self, record: impl FnOnce(&Recorder<'_>) -> Result<T>) -> Result<T> {
         let out = self.record(record)?;
