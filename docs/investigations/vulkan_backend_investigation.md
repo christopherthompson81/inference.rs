@@ -2063,3 +2063,24 @@ near 350-375 GB/s, against CUDA's 650 with int8 mma fed from registers, which KH
 and cm2's decode does not reach.
 
 Lead: the prompt matmul runs this same kernel at a K step of 64, the limiter here. Prefill at K 256 is worth timing.
+
+### Run 79 - 2026-12-11 00:21 (desktop: RTX 3090)
+
+**Question:** Run 78's lead: whether the cm2 prompt matmul gains from a longer K step, as the verify builds did.
+
+**Ran:** `kernels::tests::cm2_prompt_matmul_k_steps` (512 tokens; width 128, 128 rows a tile; K step 64 / 128 / 256).
+The bench is shared with the verify widths as `cm2_builds_at`.
+
+**Found:**
+
+| shape | K 64 | K 128 | K 256 |
+|---|---|---|---|
+| 17408 x 5120 | 1579 us, 57.8 TFLOPS | 1827 us | 6204 us |
+| 5120 x 17408 | 1301 us, 70.1 TFLOPS | 1847 us | 5832 us |
+| 10240 x 5120 | 805 us, 66.7 TFLOPS | 1059 us | 3602 us |
+
+At 128 tokens a tile the K step of 64 already runs near the card's f16 tensor rate with f32 sums (about 71 TFLOPS). A
+longer step only adds register and shared memory pressure: 256 runs at 15 TFLOPS.
+
+**Implies:** a dead end. The scale-load overhead that bound the narrow builds is hidden by a full tile's products.
+Prefill keeps K 64.

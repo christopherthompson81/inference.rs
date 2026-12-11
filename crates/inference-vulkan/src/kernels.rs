@@ -3134,10 +3134,39 @@ mod tests {
     }
 
     // the dense cm2 matmul (weights decoded in the load) as a verify matmul: 8 tokens through narrow builds of
-    // mul_mm_cm2_iq4_xs (WIDTH tokens, TILE_ROWS weight rows a workgroup), weights rotated past L2, alternated rounds
+    // mul_mm_cm2_iq4_xs (WIDTH tokens, TILE_ROWS weight rows a workgroup)
     #[test]
     #[ignore = "benchmark"]
     fn cm2_verify_matmul_widths() -> Result<()> {
+        cm2_builds_at(
+            8,
+            &[
+                (8, 64, 256, true),
+                (8, 32, 256, true),
+                (8, 128, 256, true),
+                (16, 64, 256, true),
+                (16, 32, 256, true),
+            ],
+        )
+    }
+
+    // the prompt matmul's cm2 build (128 tokens, 128 rows a tile) by K step: 64 is what it ships with
+    #[test]
+    #[ignore = "benchmark"]
+    fn cm2_prompt_matmul_k_steps() -> Result<()> {
+        cm2_builds_at(
+            512,
+            &[
+                (128, 128, 64, true),
+                (128, 128, 128, true),
+                (128, 128, 256, true),
+            ],
+        )
+    }
+
+    // `tokens` through builds of mul_mm_cm2_iq4_xs (width, tile rows, K step, f32 sums) at the 27B's projection shapes,
+    // weights rotated past L2, alternated rounds
+    fn cm2_builds_at(tokens: usize, configs: &[(usize, usize, usize, bool)]) -> Result<()> {
         let Some(context) = context() else {
             return Ok(());
         };
@@ -3146,39 +3175,33 @@ mod tests {
             return Ok(());
         }
         const ROTATED_BYTES: usize = 256 << 20;
-        const X_ROWS: usize = 8;
         const ROUNDS: usize = 5;
         let ty = BlockType::IQ4XS;
         let source =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/mul_mm_cm2_iq4_xs.comp");
         let bench = crate::kit::Bench::new(context.device())?;
-        let builds: Vec<(String, Arc<crate::kit::Pipeline>, usize, usize)> = [
-            (8, 64, 256, true),
-            (8, 32, 256, true),
-            (8, 128, 256, true),
-            (16, 64, 256, true),
-            (16, 32, 256, true),
-        ]
-        .iter()
-        .map(|&(width, tile_rows, k_step, f32_acc)| {
-            let (w, t, k) = (width.to_string(), tile_rows.to_string(), k_step.to_string());
-            let spirv = crate::kit::compile_for(
-                &source,
-                &[
-                    ("WIDTH", &w),
-                    ("TILE_ROWS", &t),
-                    ("K_STEP", &k),
-                    (if f32_acc { "F32_ACC" } else { "F16_ACC" }, ""),
-                ],
-                crate::kit::Target::Vulkan13,
-            )?;
-            let name =
-                format!("cm2 width {width}, {tile_rows} rows, K step {k_step}, f32 sums {f32_acc}");
-            let pipeline =
-                bench.pipeline(spirv, MOE_CM2_BINDINGS, MOE_CM2_PUSH_BYTES, name.clone())?;
-            Ok((name, pipeline, width, tile_rows))
-        })
-        .collect::<Result<_>>()?;
+        let builds: Vec<(String, Arc<crate::kit::Pipeline>, usize, usize)> = configs
+            .iter()
+            .map(|&(width, tile_rows, k_step, f32_acc)| {
+                let (w, t, k) = (width.to_string(), tile_rows.to_string(), k_step.to_string());
+                let spirv = crate::kit::compile_for(
+                    &source,
+                    &[
+                        ("WIDTH", &w),
+                        ("TILE_ROWS", &t),
+                        ("K_STEP", &k),
+                        (if f32_acc { "F32_ACC" } else { "F16_ACC" }, ""),
+                    ],
+                    crate::kit::Target::Vulkan13,
+                )?;
+                let name = format!(
+                    "cm2 width {width}, {tile_rows} rows, K step {k_step}, f32 sums {f32_acc}"
+                );
+                let pipeline =
+                    bench.pipeline(spirv, MOE_CM2_BINDINGS, MOE_CM2_PUSH_BYTES, name.clone())?;
+                Ok((name, pipeline, width, tile_rows))
+            })
+            .collect::<Result<_>>()?;
         for (rows, cols) in [(17408, 5120), (5120, 17408), (10240, 5120)] {
             let len = rows * cols / ty.block_values() * ty.block_bytes();
             let copies = ROTATED_BYTES.div_ceil(len).clamp(2, 8);
@@ -3192,12 +3215,12 @@ mod tests {
             let weights: Vec<Arc<Buffer>> = (0..copies)
                 .map(|_| Buffer::with_bytes(context.device(), &bytes).map(Arc::new))
                 .collect::<Result<_>>()?;
-            let h_rows = X_ROWS.next_multiple_of(MMC_PAD_M);
+            let h_rows = tokens.next_multiple_of(MMC_PAD_M);
             let mut h = vec![0u8; 2 * h_rows * cols];
-            h[..2 * X_ROWS * cols].fill(0x3c);
+            h[..2 * tokens * cols].fill(0x3c);
             let h = Arc::new(Buffer::with_bytes(context.device(), &h)?);
-            let y = Arc::new(Buffer::new(context.device(), X_ROWS * rows * 4)?);
-            let push = push_words(&[rows, cols, 0, 0, 0, 0, X_ROWS, h_rows])?;
+            let y = Arc::new(Buffer::new(context.device(), tokens * rows * 4)?);
+            let push = push_words(&[rows, cols, 0, 0, 0, 0, tokens, h_rows])?;
             let mut times = vec![Vec::new(); builds.len()];
             for round in 0..ROUNDS {
                 let mut order: Vec<usize> = (0..builds.len()).collect();
@@ -3205,8 +3228,12 @@ mod tests {
                     order.reverse();
                 }
                 for b in order {
-                    let (_, pipeline, _, tile_rows) = &builds[b];
-                    let grid = [rows.div_ceil(*tile_rows) as u32, 1, 1];
+                    let (_, pipeline, width, tile_rows) = &builds[b];
+                    let grid = [
+                        rows.div_ceil(*tile_rows) as u32,
+                        tokens.div_ceil(*width) as u32,
+                        1,
+                    ];
                     times[b].push(bench.time(20, 100, |raw, i| {
                         let w = &weights[i % copies];
                         pipeline.dispatch(
@@ -3226,9 +3253,10 @@ mod tests {
                 t.sort_by(f64::total_cmp);
                 let ns = t[t.len() / 2];
                 println!(
-                    "{rows} x {cols}, {X_ROWS} tokens, {name}: {:.1} us ({:.0} GB/s), range {:.1}-{:.1}",
+                    "{rows} x {cols}, {tokens} tokens, {name}: {:.1} us ({:.0} GB/s, {:.1} TFLOPS), range {:.1}-{:.1}",
                     ns / 1e3,
                     len as f64 / ns,
+                    2.0 * (rows * cols * tokens) as f64 / ns / 1e3,
                     t[0] / 1e3,
                     t[t.len() - 1] / 1e3
                 );
