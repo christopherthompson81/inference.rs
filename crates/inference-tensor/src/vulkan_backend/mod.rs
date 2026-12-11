@@ -5896,6 +5896,47 @@ mod tests {
         Ok(())
     }
 
+    // the per-output dot products, which take up to 8 of a column's rows a workgroup: rows across a block's edge, a
+    // batch, b transposed, each dtype; every row is bitwise its one-row product (a verify row is a decode row)
+    #[test]
+    fn vulkan_dot_matmul_rows_match_their_one_row_products() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            for (batch, m, n, k) in [
+                (1usize, 1usize, 37usize, 1000usize),
+                (2, 3, 5, 700),
+                (1, 8, 40, 5120),
+                (3, 11, 7, 300),
+            ] {
+                let a = Tensor::randn(0f32, 1.0, (batch, m, k), &Device::Cpu)?.to_dtype(dtype)?;
+                let b = Tensor::randn(0f32, 1.0, (batch, n, k), &Device::Cpu)?
+                    .to_dtype(dtype)?
+                    .t()?;
+                let (va, vb) = (a.to_device(&vk)?, b.to_device(&vk)?);
+                let got = va.matmul(&vb)?;
+                let want = a.to_dtype(DType::F32)?.matmul(&b.to_dtype(DType::F32)?)?;
+                let tolerance = if dtype == DType::F32 {
+                    DOT_TOLERANCE
+                } else {
+                    BF16_TOLERANCE
+                };
+                assert_close(&got.to_dtype(DType::F32)?, &want, tolerance)?;
+                for row in 0..m {
+                    let one = va.narrow(1, row, 1)?.contiguous()?.matmul(&vb)?;
+                    let (one, of_all) = (
+                        one.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+                        got.narrow(1, row, 1)?
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?,
+                    );
+                    assert_eq!(one, of_all, "{dtype:?} {batch}x{m}x{n}x{k} row {row}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     // f32 products against the CPU's over the inputs as the device rounds them: widths that leave c's rows off 16-byte
     // alignment (2T - 1 relative positions), with b along n and transposed, a partial tile and a batch of heads
     #[test]

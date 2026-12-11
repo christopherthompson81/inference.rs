@@ -40,6 +40,8 @@ const MATMUL_THREADS: usize = 64;
 // (a looped model's 64-wide controllers into 2304 outputs: 34 -> 16 us)
 const DOT_MIN_K: usize = 64;
 const DOT_ANY_OUTPUTS_K: usize = 128;
+// matmul_f32_dot_main.glsl's rows a workgroup
+const DOT_ROWS: usize = 8;
 // the tiled kernel's output tile, its smallest worthwhile rows and columns, and the batches its grid's z takes
 const TILE_M: usize = 64;
 const TILE_N: usize = 64;
@@ -1482,12 +1484,13 @@ impl Recorder<'_> {
             Half::F16 => (&kernels.matmul_f16_dot, &kernels.matmul_f16),
         };
         if op.k >= DOT_MIN_K {
-            let groups_x = grid_x(count);
+            let groups = dot_groups(op);
+            let groups_x = grid_x(groups);
             dot.dispatch(
                 self,
                 &buffers,
                 &bytes,
-                [groups_x as u32, count.div_ceil(groups_x) as u32, 1],
+                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
             );
         } else {
             let groups = count.div_ceil(MATMUL_THREADS).min(MAX_GROUPS) as u32;
@@ -1640,12 +1643,13 @@ impl Recorder<'_> {
                 ],
             );
         } else if op.k >= DOT_MIN_K && (op.k >= DOT_ANY_OUTPUTS_K || count <= op.k) {
-            let groups_x = grid_x(count);
+            let groups = dot_groups(op);
+            let groups_x = grid_x(groups);
             self.context.kernels.matmul_f32_dot.dispatch(
                 self,
                 &buffers,
                 &bytes,
-                [groups_x as u32, count.div_ceil(groups_x) as u32, 1],
+                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
             );
         } else {
             let groups = count.div_ceil(MATMUL_THREADS).min(MAX_GROUPS) as u32;
@@ -1659,6 +1663,10 @@ impl Recorder<'_> {
         }
         Ok(())
     }
+}
+
+fn dot_groups(op: &MatMul<'_>) -> usize {
+    op.batch * op.m.div_ceil(DOT_ROWS) * op.n
 }
 
 /// A buffer and the element an operand starts at.
