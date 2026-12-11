@@ -17,6 +17,9 @@ const MATVEC_LONG_COLS: usize = 4096;
 // 8 rows a workgroup (mul_mat_vecs_short_*'s MATVEC_ROWS)
 const MATVEC_SHORT_COLS: usize = 512;
 const MATVEC_SHORT_ROWS: usize = 8;
+// activation rows from which the matvecs take their unrolled builds (vulkan_kernel_kit_investigation.md Runs 12-13)
+const MATVEC_UNROLL_ROWS: usize = 3;
+const GLU_MATVEC_UNROLL_ROWS: usize = 2;
 // the matvecs' buffers and push constants, and an int8 block's bytes (8 packed words, then its (d, d * sum q) in the
 // same buffer)
 const MATVECS_BINDINGS: usize = 4;
@@ -137,6 +140,35 @@ kernels! {
     glu_mat_vecs_iq3_s: MUL_MAT_VECS_GLU_IQ3_S, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
     glu_mat_vecs_q3_k: MUL_MAT_VECS_GLU_Q3_K, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
     glu_mat_vecs_mxfp4: MUL_MAT_VECS_GLU_MXFP4, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    mat_vecs_multi_q8_0: MUL_MAT_VECS_MULTI_Q8_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_multi_q5_0: MUL_MAT_VECS_MULTI_Q5_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_multi_q4_0: MUL_MAT_VECS_MULTI_Q4_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_multi_q4_1: MUL_MAT_VECS_MULTI_Q4_1, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_multi_q5_1: MUL_MAT_VECS_MULTI_Q5_1, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_multi_q4_k: MUL_MAT_VECS_MULTI_Q4_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_multi_q5_k: MUL_MAT_VECS_MULTI_Q5_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_multi_q6_k: MUL_MAT_VECS_MULTI_Q6_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_multi_iq4_xs: MUL_MAT_VECS_MULTI_IQ4_XS, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_multi_iq4_nl: MUL_MAT_VECS_MULTI_IQ4_NL, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_multi_iq3_s: MUL_MAT_VECS_MULTI_IQ3_S, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_multi_q3_k: MUL_MAT_VECS_MULTI_Q3_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_multi_mxfp4: MUL_MAT_VECS_MULTI_MXFP4, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_multi_long_q8_0: MUL_MAT_VECS_MULTI_LONG_Q8_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_multi_long_q4_0: MUL_MAT_VECS_MULTI_LONG_Q4_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    glu_mat_vecs_multi_q8_0: MUL_MAT_VECS_GLU_MULTI_Q8_0, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_multi_q5_0: MUL_MAT_VECS_GLU_MULTI_Q5_0, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_multi_q4_0: MUL_MAT_VECS_GLU_MULTI_Q4_0, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_multi_q4_1: MUL_MAT_VECS_GLU_MULTI_Q4_1, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_multi_q5_1: MUL_MAT_VECS_GLU_MULTI_Q5_1, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_multi_q4_k: MUL_MAT_VECS_GLU_MULTI_Q4_K, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_multi_q5_k: MUL_MAT_VECS_GLU_MULTI_Q5_K, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_multi_q6_k: MUL_MAT_VECS_GLU_MULTI_Q6_K, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_multi_iq4_xs: MUL_MAT_VECS_GLU_MULTI_IQ4_XS, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_multi_iq4_nl: MUL_MAT_VECS_GLU_MULTI_IQ4_NL, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_multi_iq3_s: MUL_MAT_VECS_GLU_MULTI_IQ3_S, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_multi_q3_k: MUL_MAT_VECS_GLU_MULTI_Q3_K, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_multi_mxfp4: MUL_MAT_VECS_GLU_MULTI_MXFP4, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_multi_q8_0_q8: MUL_MAT_VECS_GLU_MULTI_Q8_0_Q8, GLU_Q8_BINDINGS, GLU_Q8_PUSH_BYTES;
     quantize_q8_1: QUANTIZE_Q8_1, QUANTIZE_BINDINGS, QUANTIZE_PUSH_BYTES;
     widen_f16: WIDEN_F16, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
     widen_u32: WIDEN_U32, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
@@ -337,22 +369,36 @@ impl Kernels {
         }
     }
 
-    /// The decode matvec over a gate and an up weight of `ty`'s blocks, ending in their GLU.
-    pub(crate) fn glu_mat_vecs(&self, ty: BlockType) -> &Pipeline {
-        match ty {
-            BlockType::Q8_0 => &self.glu_mat_vecs_q8_0,
-            BlockType::Q5_0 => &self.glu_mat_vecs_q5_0,
-            BlockType::Q4_0 => &self.glu_mat_vecs_q4_0,
-            BlockType::Q4_1 => &self.glu_mat_vecs_q4_1,
-            BlockType::Q5_1 => &self.glu_mat_vecs_q5_1,
-            BlockType::Q4K => &self.glu_mat_vecs_q4_k,
-            BlockType::Q5K => &self.glu_mat_vecs_q5_k,
-            BlockType::Q6K => &self.glu_mat_vecs_q6_k,
-            BlockType::IQ4XS => &self.glu_mat_vecs_iq4_xs,
-            BlockType::IQ4NL => &self.glu_mat_vecs_iq4_nl,
-            BlockType::IQ3S => &self.glu_mat_vecs_iq3_s,
-            BlockType::Q3K => &self.glu_mat_vecs_q3_k,
-            BlockType::MXFP4 => &self.glu_mat_vecs_mxfp4,
+    /// The decode matvec over a gate and an up weight of `ty`'s blocks, ending in their GLU; `multi` for its build
+    /// unrolled over 2-8 activation rows.
+    pub(crate) fn glu_mat_vecs(&self, ty: BlockType, multi: bool) -> &Pipeline {
+        match (ty, multi) {
+            (BlockType::Q8_0, false) => &self.glu_mat_vecs_q8_0,
+            (BlockType::Q8_0, true) => &self.glu_mat_vecs_multi_q8_0,
+            (BlockType::Q5_0, false) => &self.glu_mat_vecs_q5_0,
+            (BlockType::Q5_0, true) => &self.glu_mat_vecs_multi_q5_0,
+            (BlockType::Q4_0, false) => &self.glu_mat_vecs_q4_0,
+            (BlockType::Q4_0, true) => &self.glu_mat_vecs_multi_q4_0,
+            (BlockType::Q4_1, false) => &self.glu_mat_vecs_q4_1,
+            (BlockType::Q4_1, true) => &self.glu_mat_vecs_multi_q4_1,
+            (BlockType::Q5_1, false) => &self.glu_mat_vecs_q5_1,
+            (BlockType::Q5_1, true) => &self.glu_mat_vecs_multi_q5_1,
+            (BlockType::Q4K, false) => &self.glu_mat_vecs_q4_k,
+            (BlockType::Q4K, true) => &self.glu_mat_vecs_multi_q4_k,
+            (BlockType::Q5K, false) => &self.glu_mat_vecs_q5_k,
+            (BlockType::Q5K, true) => &self.glu_mat_vecs_multi_q5_k,
+            (BlockType::Q6K, false) => &self.glu_mat_vecs_q6_k,
+            (BlockType::Q6K, true) => &self.glu_mat_vecs_multi_q6_k,
+            (BlockType::IQ4XS, false) => &self.glu_mat_vecs_iq4_xs,
+            (BlockType::IQ4XS, true) => &self.glu_mat_vecs_multi_iq4_xs,
+            (BlockType::IQ4NL, false) => &self.glu_mat_vecs_iq4_nl,
+            (BlockType::IQ4NL, true) => &self.glu_mat_vecs_multi_iq4_nl,
+            (BlockType::IQ3S, false) => &self.glu_mat_vecs_iq3_s,
+            (BlockType::IQ3S, true) => &self.glu_mat_vecs_multi_iq3_s,
+            (BlockType::Q3K, false) => &self.glu_mat_vecs_q3_k,
+            (BlockType::Q3K, true) => &self.glu_mat_vecs_multi_q3_k,
+            (BlockType::MXFP4, false) => &self.glu_mat_vecs_mxfp4,
+            (BlockType::MXFP4, true) => &self.glu_mat_vecs_multi_mxfp4,
         }
     }
 
@@ -1557,23 +1603,39 @@ impl Recorder<'_> {
             s_off,
         ])?;
         let long = op.cols >= MATVEC_LONG_COLS;
-        let pipeline = match op.ty {
-            BlockType::Q6K if short => &kernels.mat_vecs_short_q6_k,
-            BlockType::Q8_0 if long => &kernels.mat_vecs_long_q8_0,
-            BlockType::Q4_0 if long => &kernels.mat_vecs_long_q4_0,
-            BlockType::Q8_0 => &kernels.mat_vecs_q8_0,
-            BlockType::Q5_0 => &kernels.mat_vecs_q5_0,
-            BlockType::Q4_0 => &kernels.mat_vecs_q4_0,
-            BlockType::Q4_1 => &kernels.mat_vecs_q4_1,
-            BlockType::Q5_1 => &kernels.mat_vecs_q5_1,
-            BlockType::Q4K => &kernels.mat_vecs_q4_k,
-            BlockType::Q5K => &kernels.mat_vecs_q5_k,
-            BlockType::Q6K => &kernels.mat_vecs_q6_k,
-            BlockType::IQ4XS => &kernels.mat_vecs_iq4_xs,
-            BlockType::IQ4NL => &kernels.mat_vecs_iq4_nl,
-            BlockType::IQ3S => &kernels.mat_vecs_iq3_s,
-            BlockType::Q3K => &kernels.mat_vecs_q3_k,
-            BlockType::MXFP4 => &kernels.mat_vecs_mxfp4,
+        let multi = op.x_rows >= MATVEC_UNROLL_ROWS;
+        let pipeline = match (op.ty, multi) {
+            (BlockType::Q6K, _) if short => &kernels.mat_vecs_short_q6_k,
+            (BlockType::Q8_0, false) if long => &kernels.mat_vecs_long_q8_0,
+            (BlockType::Q4_0, false) if long => &kernels.mat_vecs_long_q4_0,
+            (BlockType::Q8_0, true) if long => &kernels.mat_vecs_multi_long_q8_0,
+            (BlockType::Q4_0, true) if long => &kernels.mat_vecs_multi_long_q4_0,
+            (BlockType::Q8_0, false) => &kernels.mat_vecs_q8_0,
+            (BlockType::Q8_0, true) => &kernels.mat_vecs_multi_q8_0,
+            (BlockType::Q5_0, false) => &kernels.mat_vecs_q5_0,
+            (BlockType::Q5_0, true) => &kernels.mat_vecs_multi_q5_0,
+            (BlockType::Q4_0, false) => &kernels.mat_vecs_q4_0,
+            (BlockType::Q4_0, true) => &kernels.mat_vecs_multi_q4_0,
+            (BlockType::Q4_1, false) => &kernels.mat_vecs_q4_1,
+            (BlockType::Q4_1, true) => &kernels.mat_vecs_multi_q4_1,
+            (BlockType::Q5_1, false) => &kernels.mat_vecs_q5_1,
+            (BlockType::Q5_1, true) => &kernels.mat_vecs_multi_q5_1,
+            (BlockType::Q4K, false) => &kernels.mat_vecs_q4_k,
+            (BlockType::Q4K, true) => &kernels.mat_vecs_multi_q4_k,
+            (BlockType::Q5K, false) => &kernels.mat_vecs_q5_k,
+            (BlockType::Q5K, true) => &kernels.mat_vecs_multi_q5_k,
+            (BlockType::Q6K, false) => &kernels.mat_vecs_q6_k,
+            (BlockType::Q6K, true) => &kernels.mat_vecs_multi_q6_k,
+            (BlockType::IQ4XS, false) => &kernels.mat_vecs_iq4_xs,
+            (BlockType::IQ4XS, true) => &kernels.mat_vecs_multi_iq4_xs,
+            (BlockType::IQ4NL, false) => &kernels.mat_vecs_iq4_nl,
+            (BlockType::IQ4NL, true) => &kernels.mat_vecs_multi_iq4_nl,
+            (BlockType::IQ3S, false) => &kernels.mat_vecs_iq3_s,
+            (BlockType::IQ3S, true) => &kernels.mat_vecs_multi_iq3_s,
+            (BlockType::Q3K, false) => &kernels.mat_vecs_q3_k,
+            (BlockType::Q3K, true) => &kernels.mat_vecs_multi_q3_k,
+            (BlockType::MXFP4, false) => &kernels.mat_vecs_mxfp4,
+            (BlockType::MXFP4, true) => &kernels.mat_vecs_multi_mxfp4,
         };
         self.profile_shape(
             || format!("m={} n={} k={}", op.rows, op.x_rows, op.cols),
@@ -1627,6 +1689,7 @@ impl Recorder<'_> {
             && op.rows.is_multiple_of(BLOCK_VALUES)
             && op.x_rows * op.rows <= FUSED_Q8_MAX
             && !Arc::ptr_eq(op.x, op.y);
+        let multi = op.x_rows >= GLU_MATVEC_UNROLL_ROWS;
         let groups = op.rows.div_ceil(if q8_out { 1 } else { MATVEC_ROWS });
         let groups_x = crate::ops::grid_x(groups);
         let mut bytes = push_words(&[
@@ -1653,7 +1716,13 @@ impl Recorder<'_> {
             )?);
             let out_s_off = values / BLOCK_VALUES * Q8_WORD_BYTES / Q8_SCALE_BYTES;
             bytes.extend(push_words(&[out_s_off])?);
-            self.context.kernels.glu_mat_vecs_q8_0_q8.dispatch(
+            let kernels = &self.context.kernels;
+            let pipeline = if multi {
+                &kernels.glu_mat_vecs_multi_q8_0_q8
+            } else {
+                &kernels.glu_mat_vecs_q8_0_q8
+            };
+            pipeline.dispatch(
                 self,
                 &[
                     op.gate.vk_buffer(),
@@ -1672,7 +1741,7 @@ impl Recorder<'_> {
                 .remember_quantized(op.y, 0, values, &out, out_s_off);
             self.retain(out);
         } else {
-            self.context.kernels.glu_mat_vecs(op.ty).dispatch(
+            self.context.kernels.glu_mat_vecs(op.ty, multi).dispatch(
                 self,
                 &[
                     op.gate.vk_buffer(),
@@ -2727,7 +2796,7 @@ mod tests {
                     let unrolled = bench.pipeline(spirv, bindings, push_bytes, "unrolled")?;
                     let kernels = &context.kernels;
                     let glsl = match (ty, glu, long) {
-                        (_, true, _) => kernels.glu_mat_vecs(ty),
+                        (_, true, _) => kernels.glu_mat_vecs(ty, false),
                         (BlockType::Q8_0, false, true) => &kernels.mat_vecs_long_q8_0,
                         (BlockType::Q8_0, false, false) => &kernels.mat_vecs_q8_0,
                         (BlockType::Q4_0, false, true) => &kernels.mat_vecs_long_q4_0,

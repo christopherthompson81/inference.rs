@@ -536,3 +536,20 @@ Q6_K GLU             0.969            -                0.970              0.914
 It grows with rows: 7-10% at 8 (a DFlash verify of 7 drafts and the token), 3-5% at 4, 2-4% on GLU at 2 and level on
 plain at 2. With Run 12's 1-row losses, the rule is the unrolled build from 2 rows (GLU) and 3 (plain) up, the shipped
 one below.
+
+## Run 14 - 2026-12-10 21:30
+
+Shipped: the unrolled builds as their own stubs (`mul_mat_vecs_multi_*`, `mul_mat_vecs_multi_long_*`,
+`mul_mat_vecs_glu_multi_*`, 29 of them, `#define UNROLL_M` over the existing stub), picked from 3 activation rows
+(plain) and 2 (GLU, the fused Q8_0 one included); 1-row decode keeps the shipped builds. `--vulkan`: 113 of 113.
+
+End to end, `scratchpad/vk/dflash_ab.sh kit unroll`: Qwen4-35B-A3B UD-IQ4_XS on Vulkan (default offload plan) with
+its DFlash 2 drafter (q4k, 7 drafts, so 8-row verifies), steady greedy 600-token decode, alternated twice, 18:57's
+binary against this branch's:
+```
+kit 53.9  unroll 53.9  kit 53.7  unroll 53.8 tok/s; greedy 200-token text identical
+```
+Level, as expected for this model: its verify time is the offloaded experts and the MoE matvecs, which take their own
+code path (the `moe_mat_vecs` builds do not reach the unrolled loops), and acceptance here is low (len ~2). No stock
+dense 27B GGUF is on disk (recipe A's IQ4_KS does not run on Vulkan) to show the dense gain end to end. The next
+lever along this line is the same unroll in the MoE matvecs.
