@@ -2094,6 +2094,25 @@ mod tests {
         }
     }
 
+    // `weights`, with the scales the int8 matvecs read finite: Q4_K's dmin, Q6_K's trailing d, IQ4_KS's f32 row scale
+    fn matvec_weights(ty: BlockType, bytes: &mut [u8], rows: usize, cols: usize) {
+        weights(ty, bytes, rows, cols);
+        for block in bytes[..len(ty, rows, cols)].chunks_exact_mut(ty.block_bytes()) {
+            let d = 0.001 + f32::from(block[4] % 100) * 1e-5;
+            match ty {
+                BlockType::Q4K => {
+                    block[2..4].copy_from_slice(&half::f16::from_f32(d).to_le_bytes())
+                }
+                BlockType::Q6K => {
+                    let at = block.len() - 2;
+                    block[at..].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+                }
+                BlockType::IQ4KS => block[..4].copy_from_slice(&d.to_le_bytes()),
+                _ => {}
+            }
+        }
+    }
+
     // value `j` of a block, as ggml's dequantize_row reads it
     fn value(ty: BlockType, block: &[u8], j: usize) -> f64 {
         match ty {
@@ -3593,22 +3612,7 @@ mod tests {
         for (ty, name, rows, cols, x_rows) in cases {
             let len = len(ty, rows, cols);
             let mut pages = Pages::new(len);
-            weights(ty, pages.bytes(), rows, cols);
-            // the K-quants' second scale (Q4_K's dmin), Q6_K's trailing d and IQ4_KS's f32 row scale, finite
-            for block in pages.bytes()[..len].chunks_exact_mut(ty.block_bytes()) {
-                let d = 0.001 + f32::from(block[4] % 100) * 1e-5;
-                match ty {
-                    BlockType::Q4K => {
-                        block[2..4].copy_from_slice(&half::f16::from_f32(d).to_le_bytes())
-                    }
-                    BlockType::Q6K => {
-                        let at = block.len() - 2;
-                        block[at..].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
-                    }
-                    BlockType::IQ4KS => block[..4].copy_from_slice(&d.to_le_bytes()),
-                    _ => {}
-                }
-            }
+            matvec_weights(ty, pages.bytes(), rows, cols);
             let w = Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
             let source = shaders.join(format!("mul_mat_vecs_multi_{name}.comp"));
             let mut builds = vec![];
@@ -3688,6 +3692,72 @@ mod tests {
                 },
             )?;
             println!("{ty:?} {name} {rows} x {cols}, {x_rows} rows:\n{comparison}");
+        }
+        Ok(())
+    }
+
+    // the kit's limiter verdicts on the multi-row int8 matvec at recipe A + DFlash 2's verify shapes (4 weight rows a
+    // workgroup, as shipped from MATVEC_WIDE_MIN_ROWS): what its weights, activations and writes each cost
+    #[test]
+    #[ignore = "benchmark"]
+    fn diagnose_multi_mat_vec() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        let shaders = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
+        let bench = crate::kit::Bench::new(context.device())?;
+        let rows_define = MATVEC_WIDE_ROWS.to_string();
+        for (ty, name, rows, cols, x_rows) in [
+            (BlockType::Q6K, "q6_k", 248_320, 5120, 8),
+            (BlockType::IQ4KS, "iq4_ks", 5120, 6144, 8),
+        ] {
+            let len = len(ty, rows, cols);
+            let mut pages = Pages::new(len);
+            matvec_weights(ty, pages.bytes(), rows, cols);
+            let w = Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
+            let x: Vec<f32> = (0..x_rows * cols)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
+                .collect();
+            let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+            let scratch = Arc::new(Buffer::new(
+                context.device(),
+                MatVec::scratch_bytes(x_rows, cols),
+            )?);
+            let mut s_off = 0;
+            context.submit(|r| {
+                s_off = r.quantize_rows((&xs, 0), x_rows, cols, &scratch)?;
+                Ok(())
+            })?;
+            let y = Arc::new(Buffer::new(context.device(), x_rows * rows * 4)?);
+            let source = shaders.join(format!("mul_mat_vecs_multi_{name}.comp"));
+            let subject = crate::kit::Subject {
+                source: &source,
+                defines: &[("MATVEC_ROWS", &rows_define)],
+                bindings: MATVECS_BINDINGS,
+                push_bytes: MATVECS_PUSH_BYTES,
+                bytes: len + MatVec::scratch_bytes(x_rows, cols) + x_rows * rows * 4,
+                warmup: 5,
+                reps: 20,
+                work_probes: &[],
+            };
+            let groups = rows.div_ceil(MATVEC_WIDE_ROWS);
+            let groups_x = crate::ops::grid_x(groups);
+            let push = push_words(&[rows, cols, 0, 0, groups_x, x_rows, s_off])?;
+            let grid = [groups_x as u32, groups.div_ceil(groups_x) as u32, 1];
+            let diagnosis = bench.diagnose(&subject, |raw, pipeline, _| {
+                let r = context.wrap(raw);
+                pipeline.dispatch(
+                    &r,
+                    &[w.buffer, scratch.buffer, y.buffer, scratch.buffer],
+                    &push,
+                    grid,
+                );
+                r.retain(w.clone());
+                r.retain(y.clone());
+                r.retain(scratch.clone());
+                Ok(())
+            })?;
+            println!("{ty:?} multi {rows} x {cols}, {x_rows} rows:\n{diagnosis}");
         }
         Ok(())
     }

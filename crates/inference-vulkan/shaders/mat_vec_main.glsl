@@ -16,8 +16,8 @@ shared bool last_of_block;
 // activation row mi's share of a block: its int8 words and scales dotted with every weight row's
 #define ACCUM_BODY(mi) { \
         uint xb = (mi) * blocks + b; \
-        uvec4 x_lo = xq[2 * xb], x_hi = xq[2 * xb + 1]; \
-        XSCALE sx = pack_xs(xs[pc.s_off + xb]); \
+        uvec4 x_lo = XQ(2 * xb), x_hi = XQ(2 * xb + 1); \
+        XSCALE sx = pack_xs(XS(pc.s_off + xb)); \
         [[unroll]] for (uint r = 0; r < ROWS; r++) { \
             acc[r * MAX_M + (mi)] += block_dot(lo[r], hi[r], coef[r], x_lo, x_hi, sx); \
             ACCUM2(r, (mi)) \
@@ -57,7 +57,7 @@ void main() {
                 break;
             }
             uint xb = mi * blocks + b;
-            acc[mi] += block_dot(lo, hi, coef, xq[2 * xb], xq[2 * xb + 1], pack_xs(xs[pc.s_off + xb]));
+            acc[mi] += block_dot(lo, hi, coef, XQ(2 * xb), XQ(2 * xb + 1), pack_xs(XS(pc.s_off + xb)));
         }
     }
     [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
@@ -149,6 +149,12 @@ void main() {
                     sum2 += partial2[r * MAX_M + mi][g];
                 }
                 sum = glu(pc.act, sum, sum2);
+#endif
+#ifdef PROBE_NO_Y
+                // a sum no input makes, so the work stays live
+                if (sum != uintBitsToFloat(pc.rows | 0x7f800000u)) {
+                    continue;
+                }
 #endif
                 y[pc.y_base + mi * pc.rows + row0 + r] = sum;
             }
