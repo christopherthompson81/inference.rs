@@ -390,3 +390,77 @@ the next lever for it is more weight loads in flight a thread. The verdicts took
 builds.
 
 `scripts/local_ci.sh --vulkan`: 113 of 113 (the verdict order test added).
+
+## Run 9 - 2026-12-10 20:48
+
+Phase 4, the Slang trial, first kernel. Question: is Slang's SPIR-V as fast as hand-written GLSL on the exact Q8_0
+matvec, and does its Vulkan path work for this code (16-bit storage, subgroup shuffles and sums, push constants,
+shared memory)?
+
+Setup: slangc 2026.23.1 (the GitHub release, unpacked to `~/.local/opt`, `SLANGC` in `~/.cargo/config.toml`);
+`kit::compile` picks `slangc` (`-target spirv -profile spirv_1_5 -O3`) for a `.slang` source.
+`shaders/mat_vec_exact_q8_0.slang` is a line-for-line port of the GLSL (149 lines against 162), the same probes
+included. Translation notes: `StructuredBuffer<uint16_t>` for the u16 reads, `WaveReadLaneAt(v, lane ^ off)` for
+`subgroupShuffleXor`, `WaveActiveSum`/`WaveIsFirstLane`, the subgroup id as `index / WaveGetLaneCount()`, and
+`[ForceUnroll]`. It compiled on the first try with one warning (the profile widened for the subgroup operations).
+
+`slang_trial_exact_matvec` (`VULKAN_KIT_STATISTICS=1`; both built at test time, alternated A/B, both checked against
+the CPU, then each diagnosed):
+```
+SPIR-V: glsl 8,716 bytes, slang 29,596
+registers: glsl 39, slang 35; neither spills; 1024 B shared each
+                     A/B slang/glsl   diagnose glsl / slang          verdict (both)
+8192 x 256           0.960            6.81 / 6.75 us                 latency on weights (23% / 18%)
+260 x 8192           0.951            6.89 / 6.24 us                 latency on weights
+2048 x 2048          0.968            11.05 / 11.84 us               latency on weights
+2048 x 2048, 4 rows  0.994            22.62 / 19.52 us               latency on activations (29% / 26%)
+16384 x 8192         1.028            175.9 / 179.3 us               memory (89% / 87%); A/B spread 9-10%, power cap
+```
+Errors against the CPU are identical (1.1e-7 to 1.5e-7) for both builds at every shape.
+
+Findings:
+- Slang's SPIR-V runs level with GLSL here (within 5% either way in the A/B), with 4 fewer registers. The open question
+  in the proposal ("is Slang's Vulkan output as fast as hand-written GLSL") is answered yes for this kernel on NVIDIA.
+- The harness disagrees with itself by up to ~7% on the same kernel between its alternated A/B and the separate
+  diagnosis (2048 x 2048: A/B slang 3% faster, diagnosis 7% slower; 4 rows: A/B level, diagnosis 14% faster). Differences
+  under ~10% need the A/B, repeated, not a diagnosis.
+- The trial's real question is the generic family: the plain and GLU matvecs are one GLSL body (`mat_vec_head.glsl` +
+  `mat_vec_main.glsl`, 280 lines) specialised by `#ifdef` (GLU, Q8_OUT, SHORT_ROWS) and a per-type include into 30
+  stub shaders. Next: port that body to Slang with an interface for the block type and generic parameters for GLU and
+  the int8 tail, and A/B the Q8_0 plain and GLU builds.
+
+## Run 10 - 2026-12-10 20:52
+
+Phase 4, second kernel: can one generic Slang body replace the `#ifdef`-specialised GLSL matvec family, at no cost?
+
+`shaders/mat_vecs.slang` (208 lines): `mat_vec_head.glsl` + `mat_vec_main.glsl`'s arithmetic as
+`mat_vecs<B : IBlock, let G : bool>`. The block type is an interface (`SUPER_VALUES`, `SUPER_U16`, `unpack_sub`,
+`block_dot`) with `Q8_0` and `Q4_0` implementing it, the GLU a generic bool, THREADS and ROWS defines. Left out: the
+int8 output tail (Q8_OUT), the short-row build, and the other 11 block types. The type picks by `-DBLOCK=Q8_0`, one
+entry point a build. `int8_dot.glsl`'s packed dot is `dot4add_i8packed`. It compiled first try (the same profile
+warning as Run 9).
+
+`slang_trial_mat_vecs` (activations quantized once outside the timing, both builds dispatched with the same buffers,
+both checked against the CPU at 2e-2; `VULKAN_KIT_STATISTICS=1`), slang time / glsl time:
+```
+                         Q8_0 plain   Q8_0 GLU          Q4_0 plain   Q4_0 GLU
+2048 x 2048, 1 row       0.985/0.985  0.965/0.965       0.992/0.991  0.986/0.980
+512 x 2048, 1 row        0.989/0.991  0.948/0.950       1.000/1.000  0.980/0.982
+2048 x 2048, 4 rows      0.985/0.984  (5.658)/0.950     0.992/0.993  0.965/0.966
+2048 x 8192, 1 row       0.996/0.995  0.987/0.986       0.981/0.980  0.995/0.995
+registers glsl/slang     67/64 (long 64/60)  112/116    68/60 (long 59/60)  111/115
+```
+(two runs a cell). Errors identical to the GLSL at every case. The one outlier (5.66x) came with a 757% spread on GLSL
+and 131% on Slang; the rerun read 0.950 at 0.2%. The harness reported no problem for it: a spread that large is not
+yet a flagged problem, and should be.
+
+Findings:
+- Slang matches or beats GLSL on every case (0-5% faster, GLU the most), from one generic body. Slang's case for the
+  family stands: types as an interface instead of an include per type and `#define`s for COEF/XSCALE/W16 selection.
+- The adoption cost is the toolchain: the slangc release unpacks to 255 MB (the compiler library 32 MB; 146 MB is
+  an LLVM library slangc loads only for CPU targets), a build-time dependency beside glslc for anyone building the
+  Vulkan feature. Shipped SPIR-V grows 3-3.5x (28-43 KB a build at -O3 against 8-9 KB from glslc), which counts
+  against the embedded kernels' size.
+- Not tested: the remaining 11 block types (K-quants and i-quants, with shared lookup tables), Q8_OUT's atomics and
+  clustered subgroup ops, the MoE matvecs, the cooperative-matrix prompt matmuls (Slang's `CoopMat` path on NVIDIA's
+  `VK_NV_cooperative_matrix2` is the riskiest piece), and the laptop's RADV.

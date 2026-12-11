@@ -73,12 +73,44 @@ pub struct Bench {
 pub const GLSLC_ENV: &str = "GLSLC";
 const TARGET_ENV: &str = "--target-env=vulkan1.2";
 
-/// `source` compiled to SPIR-V by `glslc` now, with `defines` (`-DNAME=VALUE`, or `-DNAME` where the value is empty)
-/// and the source's directory on the include path: a kernel variant for [`Bench::pipeline`] without rebuilding.
+/// Where [`compile`] finds `slangc` for a `.slang` source: this variable, else `slangc` on the path.
+pub const SLANGC_ENV: &str = "SLANGC";
+// SPIR-V 1.5, as Vulkan 1.2 takes it
+const SLANG_PROFILE: &str = "spirv_1_5";
+
+/// `source` compiled to SPIR-V now, by `slangc` for a `.slang` file and `glslc` otherwise, with `defines`
+/// (`NAME=VALUE`, or `NAME` where the value is empty) and the source's directory on the include path: a kernel variant
+/// for [`Bench::pipeline`] without rebuilding.
 pub fn compile(source: &std::path::Path, defines: &[(&str, &str)]) -> Result<Vec<u8>> {
-    let glslc = std::env::var(GLSLC_ENV).unwrap_or_else(|_| "glslc".into());
-    let mut command = std::process::Command::new(&glslc);
-    command.args([TARGET_ENV, "-O", "-Werror"]);
+    let slang = source.extension().is_some_and(|ext| ext == "slang");
+    let (env, default) = if slang {
+        (SLANGC_ENV, "slangc")
+    } else {
+        (GLSLC_ENV, "glslc")
+    };
+    let compiler = std::env::var(env).unwrap_or_else(|_| default.into());
+    let mut command = std::process::Command::new(&compiler);
+    // slangc writes no SPIR-V to stdout, so a file it is
+    let spv = std::env::temp_dir().join(format!(
+        "vulkan-kit-{}-{}.spv",
+        std::process::id(),
+        NEXT_COMPILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    if slang {
+        command.args([
+            "-target",
+            "spirv",
+            "-profile",
+            SLANG_PROFILE,
+            "-entry",
+            "main",
+            "-stage",
+            "compute",
+            "-O3",
+        ]);
+    } else {
+        command.args([TARGET_ENV, "-O", "-Werror"]);
+    }
     if let Some(dir) = source.parent() {
         command.arg("-I").arg(dir);
     }
@@ -92,18 +124,22 @@ pub fn compile(source: &std::path::Path, defines: &[(&str, &str)]) -> Result<Vec
     let out = command
         .arg(source)
         .arg("-o")
-        .arg("-")
+        .arg(&spv)
         .output()
-        .map_err(|err| Error::Invalid(format!("{glslc}: {err}")))?;
+        .map_err(|err| Error::Invalid(format!("{compiler}: {err}")))?;
+    let read = std::fs::read(&spv);
+    let _ = std::fs::remove_file(&spv);
     if !out.status.success() {
         return Err(Error::Invalid(format!(
-            "{glslc} on {} with {defines:?}: {}",
+            "{compiler} on {} with {defines:?}: {}",
             source.display(),
             String::from_utf8_lossy(&out.stderr)
         )));
     }
-    Ok(out.stdout)
+    read.map_err(|err| Error::Invalid(format!("{compiler} wrote no SPIR-V: {err}")))
 }
+
+static NEXT_COMPILE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl Bench {
     pub fn new(device: &Arc<Device>) -> Result<Self> {
