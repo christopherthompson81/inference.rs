@@ -2028,3 +2028,38 @@ the matrix-core matvec, and its bar did not change.
 - Six more full runs did not reproduce it either.
 
 That is 1 of 12 full runs today. Still unexplained: the host-K/V path has had use-after-frees before (#1190, #1192).
+
+### Run 78 - 2026-12-11 00:04 (desktop: RTX 3090)
+
+**Question:** whether NV_cooperative_matrix2's decode-in-load (the dense prompt matmul `mul_mm_cm2_iq4_xs`, built
+narrow) beats the f16 verify matvec (Run 75) at 8 tokens. IQ4_XS has IQ4_KS's 4.25 bits per weight, so its
+decoder stood in for one that does not exist yet.
+
+**Ran:** `cargo test -p inference-vulkan --features vulkan --lib -- --ignored kernels::tests::cm2_verify_matmul_widths`
+(weights rotated past L2, 5 alternated rounds). New defines `WIDTH`, `TILE_ROWS` and `K_STEP` (default 128/128/64),
+built through the kit's new `compile_for(.., Target::Vulkan13)`; cm2 needs SPIR-V 1.6, and the kit compiled only for
+Vulkan 1.2.
+
+**Found:** as built (K step 64), at width 16 / 8 with 128 rows a group:
+- 17408 x 5120: 203 / 178 us.
+- 5120 x 17408: 521 / 421 us.
+- 10240 x 5120: 165 / 138 us.
+
+Smaller row tiles barely moved it. The K step is the limiter: each superblock's scales cost two barriers, and a 64-value
+step loads one superblock in four.
+
+Width 8, 32-64 rows, K step 256 against the verify matvec (and CUDA):
+
+| shape | cm2 | verify matvec | CUDA |
+|---|---|---|---|
+| 17408 x 5120 | 137 us | 127 us | 73 us |
+| 5120 x 17408 | 160 us | 132 us | 46 us |
+| 10240 x 5120 | 76 us | 87 us | - |
+
+f16 sums change nothing. A K step past 256 would need a superblock's scales per step.
+
+**Implies:** not a verify route. It wins only the third shape (about 0.6% end to end). Both Vulkan routes top out
+near 350-375 GB/s, against CUDA's 650 with int8 mma fed from registers, which KHR coopmat's opaque fragments rule out
+and cm2's decode does not reach.
+
+Lead: the prompt matmul runs this same kernel at a K step of 64, the limiter here. Prefill at K 256 is worth timing.
