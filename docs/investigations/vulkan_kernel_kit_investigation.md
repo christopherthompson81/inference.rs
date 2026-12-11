@@ -627,3 +627,32 @@ not a rate.
 
 **Change:** a row shows a rate only when every one of its dispatches waited; otherwise "(N overlapped: marginal time,
 no rate)". Unit test `a_rate_shows_only_where_every_dispatch_waited`; README says what a dispatch's time is.
+
+## Run 19 - 2026-12-11 07:20
+
+**Question:** NVIDIA's Vulkan driver lists int8 cooperative matrices only at K = 32, while Ampere's int8 MMA also
+takes K = 16 (CUDA's Q6_K verify kernel uses it, one MMA per 16-value sub-block). Does the driver's compiler take the
+unlisted shape anyway, or does cooperative matrix 2 offer it as a flexible size?
+
+**Change:** `Bench::check_matrix_shape(operands, m, n, k)` builds a one-subgroup multiply of the shape
+(`shaders/checks/matrix_shape.comp`, int8 into int32 or f16 into f32), runs it on small integers (exact in either
+type) against the CPU's products, and reports `Listed`, `Unlisted` or `Fails(why)`.
+`Device::cooperative_matrix_flexible_shapes` reads VK_NV_cooperative_matrix2's flexible granularities (a hand-loaded
+entry point; ash 0.38 predates the extension). `Features::shader_int8`: shaderInt8 is enabled wherever the device has
+it with cooperative matrices (it was enabled only for RDNA3's int8 layout). Device test
+`listed_matrix_shapes_check_out_and_unlisted_ones_are_tried`: every listed int8 and f16 subgroup shape must come back
+`Listed`, then the candidates are tried.
+
+**Found (RTX 3090, driver 620.70.10):**
+
+| shape | result |
+|---|---|
+| the 5 listed int8 and f16 subgroup shapes | `Listed` |
+| int8 16x8x16 | `Fails("wrong: 128 of 128 products, first (0, 0): 0 for 34")` |
+| int8 16x16x16 | `Fails("wrong: 254 of 256 products, ...")` |
+| f16 16x8x32 | `Unlisted` (correct) |
+
+Flexible granularities: int8 K = 32 at every scope (subgroup; workgroups of 32 to 256 invocations), f16 K = 16.
+
+**Implies:** the int8 K = 16 shapes build and silently compute zeros: no K = 16 int8 path on this driver, listed or
+not. The check's `Fails` on them is also its negative case (a shape that runs but is wrong is caught).

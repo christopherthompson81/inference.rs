@@ -1,0 +1,33 @@
+#version 450
+// One subgroup multiplies A (M x K) by B (K x N) into C (M x N) on its cooperative matrices, int8 into int32 under
+// INT8, else f16 into f32: Bench::check_matrix_shape's kernel. A and B are row-major in 32-bit words, C row-major.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+layout(local_size_x = SUBGROUP) in;
+
+#ifdef INT8
+#define AB int8_t
+#define ACC int32_t
+const uint PER_WORD = 4;
+#else
+#define AB float16_t
+#define ACC float
+const uint PER_WORD = 2;
+#endif
+
+layout(std430, binding = 0) readonly buffer A { uint a[]; };
+layout(std430, binding = 1) readonly buffer B { uint b[]; };
+layout(std430, binding = 2) writeonly buffer C { ACC c[]; };
+
+void main() {
+    coopmat<AB, gl_ScopeSubgroup, M, K, gl_MatrixUseA> ma;
+    coopmat<AB, gl_ScopeSubgroup, K, N, gl_MatrixUseB> mb;
+    coopmat<ACC, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> mc =
+        coopmat<ACC, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(ACC(0));
+    coopMatLoad(ma, a, 0, K / PER_WORD, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mb, b, 0, N / PER_WORD, gl_CooperativeMatrixLayoutRowMajor);
+    mc = coopMatMulAdd(ma, mb, mc);
+    coopMatStore(mc, c, 0, N, gl_CooperativeMatrixLayoutRowMajor);
+}

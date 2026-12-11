@@ -31,7 +31,12 @@ A Vulkan compute runtime for writing and measuring kernels, with the defaults CU
   when theirs is the largest saving. A kernel that reads past the measured roofline gives the verdict "unknown" and a
   problem: the roofline was measured slow, most often beside another process on the GPU.
 - **Matrix shapes**: `Device::cooperative_matrix_shapes` lists every cooperative-matrix multiply the driver offers
-  (sizes, component types, scope), as kernels are written per shape and the shapes differ by vendor and driver.
+  (sizes, component types, scope), as kernels are written per shape and the shapes differ by vendor and driver;
+  `Device::cooperative_matrix_flexible_shapes` lists NVIDIA's cooperative matrix 2 granularities.
+  `Bench::check_matrix_shape` multiplies int8 or f16 matrices of any shape on one subgroup against a CPU reference and
+  says whether the driver lists it: `Listed`, `Unlisted` (it works anyway, outside the spec) or `Fails` (with why). A
+  driver may build a shape it does not list and compute nothing: RTX 3090, driver 620.70.10, int8 16x8x16 returns
+  zeros.
 - **Warm clocks**: timings start from a warm-up that runs until the memory clock leaves idle (by `nvidia-smi` on NVIDIA,
   half a second elsewhere), and a timing taken at an idle or slowed clock is retaken or reported.
 - **Compiled statistics** beside each timing: with `VULKAN_KIT_STATISTICS` set, pipelines carry the driver's
