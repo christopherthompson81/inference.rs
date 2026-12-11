@@ -1374,6 +1374,18 @@ fn topk_rows(logits: &Tensor, k: usize) -> Result<TopkRows> {
         }
         return Ok((values, indices));
     }
+    // the device's sorted top-K, read back as K-wide rows rather than whole vocabularies
+    if logits.device().is_vulkan() && k <= inference_tensor::vulkan::RANKED_TOP_K {
+        const K: usize = inference_tensor::vulkan::RANKED_TOP_K;
+        let packed = inference_tensor::vulkan::ranked_top_k(logits, 1.0)?.to_vec2::<f32>()?;
+        let values = packed.iter().map(|row| row[..k].to_vec()).collect();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let indices = packed
+            .iter()
+            .map(|row| row[K..K + k].iter().map(|&i| i as u32).collect())
+            .collect();
+        return Ok((values, indices));
+    }
     let rows = logits.to_vec2::<f32>()?;
     let mut values = Vec::with_capacity(rows.len());
     let mut indices = Vec::with_capacity(rows.len());
@@ -5794,6 +5806,35 @@ mod tests {
         collections::{HashMap, HashSet},
         sync::Arc,
     };
+
+    // the drafter's candidates on Vulkan come from the device's sorted top-K: the same values and ids as the CPU's
+    #[test]
+    fn vulkan_topk_rows_match_the_cpu() -> Result<()> {
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        const ROWS: usize = 3;
+        const VOCAB: usize = 50_000;
+        const K: usize = 16;
+        let logits = Tensor::randn(0f32, 4.0, (ROWS, VOCAB), &Device::Cpu)?;
+        let (cpu_values, cpu_ids) = super::topk_rows(&logits, K)?;
+        let (vk_values, vk_ids) = super::topk_rows(&logits.to_device(&vk)?, K)?;
+        for r in 0..ROWS {
+            let mut want: Vec<(u32, f32)> = cpu_ids[r]
+                .iter()
+                .copied()
+                .zip(cpu_values[r].iter().copied())
+                .collect();
+            want.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let got: Vec<(u32, f32)> = vk_ids[r]
+                .iter()
+                .copied()
+                .zip(vk_values[r].iter().copied())
+                .collect();
+            assert_eq!(got, want, "row {r}");
+        }
+        Ok(())
+    }
 
     use inference_quant::QuantMethod;
     use inference_tensor::{D, DType, Device, Result, Tensor};

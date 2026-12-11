@@ -147,6 +147,19 @@ pub struct Options {
     pub pipeline_cache_dir: Option<std::path::PathBuf>,
 }
 
+/// A cooperative-matrix multiply the device offers: A (m x k) times B (k x n) plus C, and the scope sharing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatrixShape {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub a: vk::ComponentTypeKHR,
+    pub b: vk::ComponentTypeKHR,
+    pub c: vk::ComponentTypeKHR,
+    pub result: vk::ComponentTypeKHR,
+    pub scope: vk::ScopeKHR,
+}
+
 /// The optional features a device opened with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Features {
@@ -474,6 +487,26 @@ impl Device {
     /// The physical device behind it.
     pub fn physical(&self) -> vk::PhysicalDevice {
         self.physical
+    }
+
+    /// Every cooperative-matrix shape the device multiplies (VK_KHR_cooperative_matrix), as the driver lists them.
+    pub fn cooperative_matrix_shapes(&self) -> Vec<MatrixShape> {
+        let coop = ash::khr::cooperative_matrix::Instance::new(&self._entry, &self.instance);
+        // SAFETY: `physical` came from this instance
+        unsafe { coop.get_physical_device_cooperative_matrix_properties(self.physical) }
+            .unwrap_or_default()
+            .iter()
+            .map(|p| MatrixShape {
+                m: p.m_size,
+                n: p.n_size,
+                k: p.k_size,
+                a: p.a_type,
+                b: p.b_type,
+                c: p.c_type,
+                result: p.result_type,
+                scope: p.scope,
+            })
+            .collect()
     }
 
     pub fn device_name(&self) -> &str {

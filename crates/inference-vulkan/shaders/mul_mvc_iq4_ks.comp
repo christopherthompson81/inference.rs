@@ -1,0 +1,8 @@
+#version 450
+// The matrix-core verify matvec over an IQ4_KS W: up to 8 activation rows, f16.
+#extension GL_GOOGLE_include_directive : require
+#include "mul_mvc_head.glsl"
+#include "int8_dot.glsl"
+#include "iq4_ks_int8.glsl"
+#include "block_at.glsl"
+#include "mul_mvc_main.glsl"

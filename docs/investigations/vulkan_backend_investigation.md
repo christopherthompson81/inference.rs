@@ -1851,3 +1851,145 @@ characters; Qwen3-8B Q4_K_M, long supported on both, leaves it after 66, so that
 The unrolled multi-row matvecs (#1214) end to end, the same binary built with them off, alternated twice: on
 34.6 / 33.3, off 33.9 / 33.8 tok/s, greedy text identical. Level: the 7-10% they save on 8-row matvecs is not where
 this decode's time goes. The 2.6x gap to CUDA is the next question (a `VULKAN_KIT_PROFILE` run of a verify step).
+
+### Run 71 - 2026-12-10 22:13 (desktop: RTX 3090)
+
+**Question:** where recipe A's Vulkan DFlash decode (33 tok/s; CUDA 87) spends a step. `VULKAN_KIT_PROFILE=batches` and
+`=1`, `scratchpad/vk/recipe_a.sh`, 600-token greedy decode, three 5 s windows each (both modes agree).
+
+**Found:** in 5 s, the GPU is busy 3.7-3.8 s and idle 1.2 s; of the idle, ~1.0 s is ~63 gaps over 1 ms, about one per
+verify step (~53 steps in 5 s at accept len 3.1), so ~17 ms of each ~94 ms step the GPU waits on the host. The busy
+~72 ms a step alone is over twice CUDA's whole step (~32 ms at 87 tok/s, len 2.8). Top kernels (8-row verify):
+```
+glu_mat_vecs_multi_iq4_ks  m=17408 n=8 k=5120   264 us  (97.5 MB of gate+up: 369 GB/s, 40% of the 912 GB/s roofline)
+mat_vecs_multi_iq4_ks      m=5120 n=8 k=17408   171 us  (48.7 MB: 285 GB/s)
+mat_vecs_multi_iq4_ks      m=10240 n=8 k=5120   115 us  (28.7 MB: 249 GB/s)
+mat_vecs_multi_q6_k        m=248320 n=8 k=5120  2.67 ms (lm_head, 1.04 GB: 390 GB/s)
+matmul_f32_dot             b=1 m=8 n=1280 k=5120 234 us (an f32 weight, 26 MB: 112 GB/s)
+```
+The 8-row matvecs run at 30-40% of the read roofline (8-10 int8 TFLOPS): at 8 activation rows they are bound by
+their arithmetic, not by the weights; the matvecs alone are ~2.7 s of the 3.8 busy.
+
+**Next:** whether 8-row verifies go faster on the matrix-core int8 matmul (`mmq_cm`) than the matvec; what the host
+does in the ~17 ms gap a step; the f32 `matmul_f32_dot` (the drafter's?).
+
+### Run 72 - 2026-12-10 22:17 (desktop: RTX 3090)
+
+**Question:** do a verify step's rows go faster through the prompt matmul than the multi-row matvec? Bench
+`verify_rows_matvec_against_matmul` (ignored): the 27B's projection shapes, weights rotated past L2, 1/4/8 rows
+through the matvec and 9 (the first the matmul takes).
+
+**Found:** no. IQ4_KS 17408 x 5120: 1 row 90 us, 4 rows 143, 8 rows 216, 9 rows (`mul_mmc`) 434; 5120 x 17408: 96 /
+176 / 278 / 678; 10240 x 5120: 59 / 94 / 144 / 245. Q8_0 the same way (9 rows on `mul_mm_cm2`: 421, 1283, 381 us
+against 217, 281, 139 at 8). One row reads the weight at 59% of the 912 GB/s roofline (541 GB/s), 8 rows cost 2.4-2.9x
+one. So the matmul is no way out; the question becomes why 8 rows cost 2.4x one row when the weight is read once.
+
+**Next:** CUDA's time for the same verify kernels (nsys on the CUDA serve run) for a per-kernel gap.
+
+### Run 73 - 2026-12-10 22:22 (desktop: RTX 3090)
+
+**Question:** what CUDA's verify step runs for the same projections. `nsys profile -t cuda --cuda-graph-trace=node`,
+20 s of the recipe A + DFlash 2 decode (87-88 tok/s under the trace), kernels grouped by name and grid.
+
+**Found:** 19.4 s of kernels in the 20 s span (the GPU never waits on the host; Vulkan waits ~17 ms a step). The
+verify projections run `mmvq_tc_iq4_ks_kernel`, our tensor-core matvec: weights regrouped at load into the
+`mma.m16n8k32` A fragment's order, 16 weight rows by 8 activation rows a mma, int8. Per projection, 8 rows:
+```
+CUDA  mmvq_tc_iq4_ks grid 1088 (gate or up, 17408 x 5120)   73 us  (48.7 MB: 667 GB/s)
+Vulkan glu_mat_vecs_multi_iq4_ks (gate and up together)     264 us  (97.5 MB: 369 GB/s) -> 1.8x per byte
+CUDA  mmvq_tc_iq4_ks grid 160 (5120-row outputs)             46 us
+Vulkan mat_vecs_multi_iq4_ks m=5120 k=17408                 171 us
+CUDA  mmvq_tc_k (lm_head Q6_K)                             1.37 ms  vs Vulkan 2.67 ms
+```
+The kit's new `Device::cooperative_matrix_shapes` lists what Vulkan offers here: int8 16x8x32 (s8 x s8 + s32) is
+there, the same shape as the CUDA mma, beside 16x16x32 int8 and f16 16x8x16 / 16x16x16.
+
+**Implication:** the verify gap is the matvec's arithmetic, which CUDA moves onto the tensor cores. A Vulkan
+tensor-core matvec is possible with KHR cooperative matrices, but unlike CUDA's mma the KHR fragments have no
+element layout, so the per-row sub-block scales (one per 32 values) cannot be applied in registers after each k=32
+int8 product: either through shared memory every step, or NV coopmat2's per-element functions (NVIDIA only), or f16
+operands with the scales folded into the dequantized weight (16x8x16, f32 accumulate, half rate on GeForce).
+
+### Run 74 - 2026-12-10 22:34 (desktop: RTX 3090)
+
+**Change:** `mul_mvc_iq4_ks` (prototype, not wired): the verify matvec on matrix cores. A workgroup takes 16 weight
+rows (A_TILES 16-row tiles a subgroup); its four subgroups split the row's blocks, each dequantizing BLOCKS blocks a
+step to f16 in its own shared tile (scales folded in), then 16 x 8 x 16 f16 products into f32 against the 8
+activation rows (f16), no workgroup barrier until the four sums are added. PREFETCH unpacks the next step's blocks
+before the current step's products. Benches `matrix_core_verify_matvec` (against the int8 matvec at 8 rows, each
+build checked against its output) and `matrix_core_verify_matvec_limiter` (the kit's diagnose with the kernel's
+own work probes: `PROBE_NO_DEQUANT`, `PROBE_NO_PRODUCTS`).
+
+**Found:** (us, 8 rows; int8 matvec / best mvc build; CUDA's mmvq_tc from Run 73 for the first two)
+```
+17408 x 5120   187 / 135 (2 blocks, 2 tiles)   CUDA 73
+5120 x 17408   170 / 143 (2 blocks, 1 tile)    CUDA 46
+10240 x 5120   109 /  74 (2 blocks, 2 tiles)
+6144 x 5120     75 /  52 (2 blocks, 1 tile)
+```
+Outputs within 4-5e-3 of the int8 matvec's (relative to the largest; f16 activations against int8). Prefetching one
+step ahead: within noise. 4 tiles, or 4 blocks with 2+, slower everywhere. Limiter (2 and 4 blocks, 1 tile): at
+36-37% of the read roofline; no weights -46..-56%, no activations -23..-28%, no decode -5..-12%, no products -15..-30%.
+The activations cost a quarter because every 16-row workgroup reloads all eight activation rows from L2 (1088
+workgroups: as many bytes as the weight); sharing one load over 2 tiles helps the tall shapes and loses on the short
+ones, where fewer and larger workgroups leave the SMs short of warps.
+
+**Implication:** 20-30% off the verify matvecs, still ~1.9x (gate/up) to 3x (down) CUDA's. The KHR path pays for
+staging through shared memory (A from the dequantized tile, B from L2 each step) what CUDA's register fragments
+avoid. Candidates: activations staged once a workgroup in shared memory, the step's weights loaded by the whole
+workgroup with one barrier a step (fewer, wider loads), or NV coopmat2's decode-in-load (NVIDIA only).
+
+### Run 75 - 2026-12-10 22:52 (desktop: RTX 3090)
+
+**Change:** `mul_mvc_*` wired for IQ4_KS: plain and GLU builds (the GLU's two tiles a subgroup are the same 16 output
+rows' gate and up, read through the type's code by `wsel`, so one activation load feeds both), defaults 2 blocks a
+step, 2 tiles, 8 subgroups, the next step's blocks in registers. `mat_vec` and the GLU matvec take it from
+`MVC_MIN_ROWS` (6) to 8 activation rows; the activations go to f16 in the scratch (sized for 8 rows), rows past the
+count read but their outputs dropped. `vulkan_raw_gguf_matmuls_match_the_dequantized_weight` holds each batch to the
+bar of the kernel it takes (int8 1e-5, f16 1e-3). Break probes: one 16-value slice of the products skipped fails the
+raw test (0.60); both GLU tiles read from the gate fails the GLU test (59828 of 31925). The GLU test alone passed
+the first (it compares against projections running the same kernel).
+
+**Measured:** kernels under `VULKAN_KIT_PROFILE`, us, int8 multi-row matvec / mvc:
+```
+rows        5            6            7            8
+17408x5120  148 / 134    156 / 130    166 / 128    179 / 127
+5120x17408  130 / 136    144 / 134    153 / 131    167 / 132
+```
+The mvc's time barely moves with the rows: bound by its weight staging, not its products. Through the whole route
+(upload, conversion or quantize, kernel): GLU 17408 x 5120 at 8 rows 295 -> 278 us (-6%: the int8 GLU already shares
+its activation reads between gate and up); 6144 x 5120 at 8 rows 127 -> 142 (+12%: 192 workgroups of 32 rows).
+End to end, recipe A + DFlash 2, alternated twice: mvc 33.6 / 34.0, before 33.0 / 32.6 tok/s (+3%); mean accept
+len 2.76 / 2.98 over the logger's windows (greedy text now leaves the int8 build's after 80 characters, and opens as
+CUDA's did in Run 70).
+
+**Implication:** the KHR f16 path tops out near 130 us for a 48.7 MB projection (375 GB/s), against CUDA's 73
+(mma fragments from registers, no staging). Worth ~4 ms of a ~94 ms step. The host gap (~17 ms a step, Run 71) is
+larger and vendor-neutral; NV coopmat2 (decode in the load) is the remaining NVIDIA-side route for these kernels.
+
+Shipped gated to the shapes it won: 6-8 rows and weights of at least `MVC_MIN_VALUES` (40 Mi values; 10240 x 5120 won,
+6144 x 5120 lost). The tests' small weights no longer reach it, so the raw test gained an 8193 x 5120 IQ4_KS case
+(5, 6, 8 rows) and `vulkan_matrix_core_glu_matvec_matches_its_projections` covers the GLU build at that size; the two
+break probes above, rerun, fail exactly those tests.
+
+### Run 76 - 2026-12-10 23:07 (desktop: RTX 3090)
+
+**Question:** what the host does in the ~17 ms a step the GPU waits (Run 71). `perf record -F 999 -p <server>` for 15 s
+of the recipe A + DFlash 2 decode on Vulkan, by thread, library and symbol.
+
+**Found:** samples by thread and library: our thread 21.8% in our code, 23.6% in `libnvidia-gpucomp` (the driver's
+shader compiler), 4.5% `libnvidia-glcore`; the driver's `[vkrt] Analysis` thread 46% (libc, vdso, glcore). Our
+code's top symbol, 14.5% of all samples: `select_nth_unstable_by` in `inference_drafters::dflash::topk_rows`.
+On Vulkan it read each draft row's whole vocabulary (248K floats) to the host and partially sorted it (CUDA has a
+device top-k there). The Vulkan backend's `ranked_top_k` (the device's sorted top-128, CUDA's packed layout) now
+serves it: `vulkan_topk_rows_match_the_cpu` (break probe: ids read a slot off fails), `inference-drafters` gains a
+`vulkan` feature and joins `--vulkan`'s packages.
+
+**Measured:** alternated twice: 46.5 / 45.8 against 32.5 / 32.2 tok/s (+42%), mean accept len 3.04 / 2.77.
+
+Greedy text: plain decode is identical across these builds; speculative decode left it after 80 characters before
+the verify matvec (Run 75), matched it for all 893 with it, and leaves it after 348 with the device top-k (its
+sorted candidates draft differently). No Vulkan build keeps speculative greedy equal to plain greedy: which kernels
+a verify's rows take moves with the drafts. Open, separately.
+
+**Next:** profile again; the driver's compiler time on our thread (23.6%) during steady decode is the next lead.

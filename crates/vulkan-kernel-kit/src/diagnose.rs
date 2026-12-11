@@ -4,7 +4,8 @@ use std::sync::Arc;
 use crate::{Bench, GpuState, Pipeline, Recorder, Result, Roofline, Telemetry, compile};
 
 /// The probes a kernel opts into by honouring these defines in its source: each stubs out one kind of access, so the
-/// time it saves is what that access costs. Timing only; a probed kernel's results are wrong.
+/// time it saves is what that access costs. Timing only; a probed kernel's results are wrong. A stub must stay
+/// unknown to the compiler (from an index, not a constant), or the work on it folds away and its saving with it.
 pub const PROBES: [(&str, &str); 3] = [
     ("weights", "PROBE_NO_W"),
     ("activations", "PROBE_NO_X"),
@@ -53,6 +54,15 @@ impl Diagnosis {
             format!("memory: {:.0}% of the read roofline", 100.0 * read_share)
         } else {
             match costliest {
+                Some((name, saving))
+                    if saving >= NOTABLE_SAVING && !PROBES.iter().any(|p| p.0 == name) =>
+                {
+                    format!(
+                        "work on {name}: {:.0}% of the time, at {:.0}% of the read roofline; less of it, or overlapped",
+                        100.0 * saving,
+                        100.0 * read_share
+                    )
+                }
                 Some((name, saving)) if saving >= NOTABLE_SAVING => format!(
                     "latency on {name}: {:.0}% of the time, at {:.0}% of the read roofline; more of them in flight \
                      a thread, or coalesced",
@@ -114,6 +124,9 @@ pub struct Subject<'a> {
     pub bytes: usize,
     pub warmup: usize,
     pub reps: usize,
+    /// The kernel's own probes beside [`PROBES`], `(name, define)`, each stubbing out a kind of work (a decode, the
+    /// products) rather than an access: what each saves is that work's cost.
+    pub work_probes: &'a [(&'static str, &'static str)],
 }
 
 impl Bench {
@@ -133,7 +146,10 @@ impl Bench {
             .file_stem()
             .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
         let mut builds: Vec<(&'static str, Arc<Pipeline>)> = Vec::with_capacity(PROBES.len() + 1);
-        for (probe, define) in std::iter::once(("", "")).chain(PROBES) {
+        for &(probe, define) in std::iter::once(&("", ""))
+            .chain(PROBES.iter())
+            .chain(subject.work_probes)
+        {
             let mut defines = subject.defines.to_vec();
             if !define.is_empty() {
                 defines.push((define, ""));
@@ -194,7 +210,8 @@ impl Bench {
 mod tests {
     use super::*;
 
-    // the verdict's order: the floor, then bandwidth, then the costliest probe, else compute
+    // the verdict's order: the floor, then bandwidth, then the costliest probe (an access's or a kind of work's), else
+    // compute
     #[test]
     fn verdicts_follow_the_floor_the_roofline_and_the_probes() {
         let probes = |w, x, y| vec![("weights", w), ("activations", x), ("writes", y)];
@@ -209,11 +226,67 @@ mod tests {
             "{}",
             activations.verdict
         );
+        let mut with_work = probes(9500.0, 9000.0, 9900.0);
+        with_work.push(("decode", 6000.0));
+        let work = Diagnosis::new(10_000.0, 1000.0, 900.0, 0.4, with_work);
+        assert!(
+            work.verdict.starts_with("work on decode"),
+            "{}",
+            work.verdict
+        );
         let compute = Diagnosis::new(10_000.0, 1000.0, 900.0, 0.2, probes(9500.0, 9600.0, 9900.0));
         assert!(
             compute.verdict.starts_with("compute"),
             "{}",
             compute.verdict
         );
+    }
+
+    // a kernel's own work probe is built, timed and named in the verdict when its work is what the time goes to
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn a_work_probe_names_the_work_that_bounds_a_kernel() -> Result<()> {
+        let device = match crate::Device::new() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        const BYTES: usize = 4 << 20;
+        const GROUPS: u32 = 1024;
+        let bench = Bench::new(&device)?;
+        let src = Arc::new(crate::Buffer::with_bytes(&device, &vec![1u8; BYTES])?);
+        let dst = Arc::new(crate::Buffer::new(&device, 4 * 256 * GROUPS as usize)?);
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/tests/probed.comp");
+        let subject = Subject {
+            source: &source,
+            defines: &[],
+            bindings: 2,
+            push_bytes: 8,
+            bytes: BYTES,
+            warmup: 5,
+            reps: 20,
+            work_probes: &[("fma", "PROBE_NO_FMA")],
+        };
+        let push: Vec<u8> = [(BYTES / 16) as u32, u32::MAX]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let diagnosis = bench.diagnose(&subject, |r, pipeline, _| {
+            pipeline.dispatch(r, &[src.buffer, dst.buffer], &push, [GROUPS, 1, 1]);
+            r.retain(src.clone());
+            r.retain(dst.clone());
+            Ok(())
+        })?;
+        eprintln!("{diagnosis}");
+        let fma = diagnosis
+            .probes
+            .iter()
+            .find(|p| p.0 == "fma")
+            .expect("the work probe was timed");
+        assert!(fma.1 < 0.5 * diagnosis.ns, "{diagnosis}");
+        assert!(diagnosis.verdict.starts_with("work on fma"), "{diagnosis}");
+        Ok(())
     }
 }

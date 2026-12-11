@@ -130,7 +130,7 @@ if [[ $metal -eq 1 ]]; then
     cargo "${CLIPPY[@]}" --features metal -- -D warnings || failed=1
     cargo nextest run --no-fail-fast --profile metal --features metal "${TEST_TARGETS[@]}" || failed=1
 fi
-VULKAN_PACKAGES=(-p vulkan-kernel-kit -p inference-vulkan -p inference-tensor -p inference-paged-attn -p inference-nn -p inference)
+VULKAN_PACKAGES=(-p vulkan-kernel-kit -p inference-vulkan -p inference-tensor -p inference-paged-attn -p inference-nn -p inference-drafters -p inference)
 VULKAN_FEATURES=vulkan,vulkan-kernel-kit/device-tests
 if [[ $vulkan -eq 1 ]]; then
     # the kit is meant to leave the workspace: it may not depend on an inference crate

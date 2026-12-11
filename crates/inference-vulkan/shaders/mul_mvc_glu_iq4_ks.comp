@@ -1,0 +1,10 @@
+#version 450
+// The matrix-core verify GLU matvec over IQ4_KS gate and up weights: up to 8 activation rows, f16.
+#extension GL_GOOGLE_include_directive : require
+#define GLU
+#include "mul_mvc_head.glsl"
+#include "int8_dot.glsl"
+#include "iq4_ks_int8.glsl"
+#include "block_at.glsl"
+#include "glu_act.glsl"
+#include "mul_mvc_main.glsl"

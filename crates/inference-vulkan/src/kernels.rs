@@ -489,6 +489,20 @@ pub(crate) const MMC_TILE_M: usize = 64;
 const MMCL_TILE: usize = 128;
 const MMCL_MIN_ROWS: usize = 4096;
 const MMC_PAD_M: usize = 128;
+// the verify matvec on matrix cores (mul_mvc): its bindings and push constants, plain and GLU; the activation rows it
+// reads (whatever the step's count), its output rows a workgroup, and the values a step, which a row is a multiple of
+const MVC_BINDINGS: usize = 3;
+const MVC_PUSH_BYTES: u32 = 6 * 4;
+const MVC_GLU_BINDINGS: usize = 4;
+const MVC_GLU_PUSH_BYTES: u32 = 8 * 4;
+const MVC_X_ROWS: usize = 8;
+const MVC_ROWS: usize = 32;
+const MVC_GLU_ROWS: usize = 16;
+const MVC_STEP_VALUES: usize = 64;
+// the fewest activation rows the verify matvec takes over the int8 one
+const MVC_MIN_ROWS: usize = 6;
+// the smallest weight (values) it takes: 6144 x 5120 lost at 8 rows (too few workgroups), 10240 x 5120 won
+const MVC_MIN_VALUES: usize = 40 << 20;
 // the halves mul_mmcl loads a token's row by, so a row starts whole
 const MMCL_ALIGN: usize = 8;
 
@@ -498,6 +512,8 @@ pub(crate) struct CoopKernels {
     // by BlockType: 128 x 128 tiles
     mul_mmcl: Vec<Pipeline>,
     pub(crate) convert_f16: Pipeline,
+    // by BlockType, where the type has it: the verify matvec on matrix cores, plain and GLU
+    mul_mvc: Vec<Option<[Pipeline; 2]>>,
     // by BlockType
     moe_mmc: Vec<Pipeline>,
     pub(crate) moe_gather_f16: Pipeline,
@@ -841,6 +857,29 @@ impl CoopKernels {
             MOE_GATHER_PUSH_BYTES,
             "moe_gather_f16",
         ));
+        // the verify matvec on matrix cores, plain and GLU, for the types that have it
+        let mul_mvc_types = [(
+            BlockType::IQ4KS,
+            [
+                (
+                    shaders::MUL_MVC_IQ4_KS,
+                    "mul_mvc_iq4_ks",
+                    MVC_BINDINGS,
+                    MVC_PUSH_BYTES,
+                ),
+                (
+                    shaders::MUL_MVC_GLU_IQ4_KS,
+                    "mul_mvc_glu_iq4_ks",
+                    MVC_GLU_BINDINGS,
+                    MVC_GLU_PUSH_BYTES,
+                ),
+            ],
+        )];
+        for (_, builds) in &mul_mvc_types {
+            for &(spirv, name, bindings, push) in builds {
+                specs.push(PipelineSpec::new(spirv, bindings, push, name).subgroup(subgroup));
+            }
+        }
         // the types whose blocks take one scale and offset (mul_mmq_cm_main.glsl's)
         let mul_mmq_cm_types = [
             (BlockType::Q8_0, shaders::MUL_MMQ_CM_Q8_0, "mul_mmq_cm_q8_0"),
@@ -969,6 +1008,10 @@ impl CoopKernels {
             .expect("one relative-position pipeline");
         let [convert_f16, moe_gather_f16]: [Pipeline; 2] =
             take(2).try_into().ok().expect("two pipelines");
+        let mut mul_mvc: Vec<Option<[Pipeline; 2]>> = (0..BLOCK_TYPES).map(|_| None).collect();
+        for (ty, _) in mul_mvc_types {
+            mul_mvc[ty as usize] = Some(take(2).try_into().ok().expect("a plain and a GLU build"));
+        }
         let mut mul_mmq_cm: Vec<Option<Pipeline>> = (0..BLOCK_TYPES).map(|_| None).collect();
         if int8 {
             for ((ty, _, _), pipeline) in mul_mmq_cm_types
@@ -1006,6 +1049,7 @@ impl CoopKernels {
             mul_mmc,
             mul_mmcl,
             convert_f16,
+            mul_mvc,
             moe_mmc,
             moe_gather_f16,
             paged_prefill,
@@ -1026,6 +1070,13 @@ impl CoopKernels {
 
     pub(crate) fn moe_mmq_cm(&self, ty: BlockType) -> Option<&Pipeline> {
         self.moe_mmq_cm[ty as usize].as_ref()
+    }
+
+    /// The verify matvec on matrix cores over `ty`, plain or GLU, where the type has one.
+    fn mul_mvc(&self, ty: BlockType, glu: bool) -> Option<&Pipeline> {
+        self.mul_mvc[ty as usize]
+            .as_ref()
+            .map(|[plain, fused]| if glu { fused } else { plain })
     }
 
     pub(crate) fn mul_mmq_cm(&self, ty: BlockType) -> Option<&Pipeline> {
@@ -1200,6 +1251,9 @@ impl MatVec<'_> {
         // a prompt on the matrix cores takes its tokens as f16, padded to whole tiles
         let f16 = if x_rows > MATVEC_MAX_ROWS {
             x_rows.next_multiple_of(MMC_PAD_M) * cols * 2
+        } else if x_rows >= MVC_MIN_ROWS {
+            // the verify matvec on matrix cores reads MVC_X_ROWS rows whatever the count
+            MVC_X_ROWS * cols * 2
         } else {
             0
         };
@@ -1459,7 +1513,80 @@ impl Recorder<'_> {
         Ok(true)
     }
 
+    // the verify matvec on matrix cores, where the device and type have it and the step's rows suit it: the activations
+    // as f16 into the scratch, then the plain or GLU (`up` and its MapOp) build; false where it does not apply
+    fn mat_vec_mvc(
+        &self,
+        op: &MatVec<'_>,
+        glu: Option<(&Arc<dyn Bound>, crate::MapOp)>,
+    ) -> Result<bool> {
+        let Some(coop) = self.context.matmul_coop() else {
+            return Ok(false);
+        };
+        let Some(pipeline) = coop.mul_mvc(op.ty, glu.is_some()) else {
+            return Ok(false);
+        };
+        if !(MVC_MIN_ROWS..=MATVEC_MAX_ROWS).contains(&op.x_rows)
+            || op.rows * op.cols < MVC_MIN_VALUES
+            || !op.cols.is_multiple_of(MVC_STEP_VALUES)
+            || op.scratch.len() < MVC_X_ROWS * op.cols * 2
+        {
+            return Ok(false);
+        }
+        let count = op.x_rows * op.cols;
+        let pairs = count.div_ceil(2).div_ceil(CONVERT_THREADS);
+        let pairs_x = crate::ops::grid_x(pairs);
+        coop.convert_f16.dispatch(
+            self,
+            &[op.x.buffer, op.scratch.buffer],
+            &push_words(&[count, op.x_offset, 0])?,
+            [pairs_x as u32, pairs.div_ceil(pairs_x) as u32, 1],
+        );
+        let mut words = vec![
+            op.rows,
+            op.cols,
+            op.weights.offset() as usize / 2,
+            0,
+            op.y_offset,
+            op.x_rows,
+        ];
+        let mut bound = vec![op.weights.vk_buffer(), op.scratch.buffer, op.y.buffer];
+        let rows_a_group = match glu {
+            Some((up, act)) => {
+                words.extend([up.offset() as usize / 2, act as usize]);
+                bound.push(up.vk_buffer());
+                self.retain(up.clone() as crate::Retained);
+                MVC_GLU_ROWS
+            }
+            None => MVC_ROWS,
+        };
+        let groups = op.rows.div_ceil(rows_a_group);
+        let groups_x = crate::ops::grid_x(groups);
+        let projections = if glu.is_some() { 2 } else { 1 };
+        self.profile_shape(
+            || format!("m={} n={} k={}", op.rows, op.x_rows, op.cols),
+            projections * op.rows * op.cols * op.x_rows,
+        );
+        pipeline.dispatch(
+            self,
+            &bound,
+            &push_words(&words)?,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        self.add_work((projections * op.rows * op.cols * op.x_rows) as u64);
+        self.retain(op.weights.clone() as crate::Retained);
+        self.retain(op.x.clone());
+        self.retain(op.y.clone());
+        self.retain(op.scratch.clone());
+        Ok(true)
+    }
+
     pub fn mat_vec(&self, op: &MatVec<'_>) -> Result<()> {
+        self.mat_vec_routed(op, true)
+    }
+
+    // `mat_vec`, the verify matvec on matrix cores left out where `matrix_cores` is false (benches compare on it)
+    pub(crate) fn mat_vec_routed(&self, op: &MatVec<'_>, matrix_cores: bool) -> Result<()> {
         let fits = op.cols.is_multiple_of(op.ty.block_values())
             && op.weights.offset().is_multiple_of(2)
             && op.weights.bytes() >= op.rows * op.cols / op.ty.block_values() * op.ty.block_bytes()
@@ -1483,6 +1610,9 @@ impl Recorder<'_> {
                 op.x_rows,
                 scratch.len()
             )));
+        }
+        if matrix_cores && self.mat_vec_mvc(op, None)? {
+            return Ok(());
         }
         let kernels = &self.context.kernels;
         let int8 = self
@@ -1700,11 +1830,17 @@ impl Recorder<'_> {
         Ok(())
     }
     pub fn glu_mat_vec(&self, op: &GluMatVec<'_>) -> Result<()> {
-        self.glu_mat_vec_fused(op, true)
+        self.glu_mat_vec_fused(op, true, true)
     }
 
-    // `glu_mat_vec`, its int8 output tail left to the reader's quantize where `fuse` is false (variants compare on it)
-    pub(crate) fn glu_mat_vec_fused(&self, op: &GluMatVec<'_>, fuse: bool) -> Result<()> {
+    // `glu_mat_vec`, its int8 output tail left to the reader's quantize where `fuse` is false, and the verify matvec on
+    // matrix cores left out where `matrix_cores` is (variants compare on both)
+    pub(crate) fn glu_mat_vec_fused(
+        &self,
+        op: &GluMatVec<'_>,
+        fuse: bool,
+        matrix_cores: bool,
+    ) -> Result<()> {
         let weight_fits = |w: &Arc<dyn Bound>| {
             w.offset().is_multiple_of(2)
                 && w.bytes() >= op.rows * op.cols / op.ty.block_values() * op.ty.block_bytes()
@@ -1722,6 +1858,21 @@ impl Recorder<'_> {
                 "a {}x{} {:?} GLU matvec over {} rows",
                 op.rows, op.cols, op.ty, op.x_rows
             )));
+        }
+        let plain = MatVec {
+            ty: op.ty,
+            weights: op.gate,
+            rows: op.rows,
+            cols: op.cols,
+            x: op.x,
+            x_offset: op.x_offset,
+            y: op.y,
+            y_offset: 0,
+            x_rows: op.x_rows,
+            scratch: op.scratch,
+        };
+        if matrix_cores && self.mat_vec_mvc(&plain, Some((op.up, op.act)))? {
+            return Ok(());
         }
         let (blocks, s_off) =
             self.quantized((op.x, op.x_offset), op.x_rows, op.cols, op.scratch)?;
@@ -2786,6 +2937,280 @@ mod tests {
         Ok(())
     }
 
+    // the verify matvec on matrix cores (mul_mvc) against the int8 matvec it replaces, by activation rows, at the 27B's
+    // IQ4_KS projection shapes, the weights rotated past L2; each checked against the int8 matvec's output
+    #[test]
+    #[ignore = "benchmark"]
+    fn matrix_core_verify_matvec() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const ROTATED_BYTES: usize = 256 << 20;
+        // f16 activations against int8 ones, over the largest output
+        const TOLERANCE: f64 = 2e-2;
+        let ty = BlockType::IQ4KS;
+        let bench = crate::kit::Bench::new(context.device())?;
+        // the GLU (gate and up each 17408 x 5120), then plain projections
+        for (rows, cols, glu) in [
+            (17408, 5120, true),
+            (17408, 5120, false),
+            (5120, 17408, false),
+            (6144, 5120, false),
+        ] {
+            let len = rows * cols / ty.block_values() * ty.block_bytes();
+            let copies = ROTATED_BYTES.div_ceil(len).clamp(2, 8);
+            let mut bytes = vec![0u8; len];
+            let mut state = 0x2545_f491u32;
+            bytes.iter_mut().for_each(|b| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                *b = (state >> 8) as u8;
+            });
+            for block in bytes.chunks_exact_mut(ty.block_bytes()) {
+                block[..4].copy_from_slice(&0.001f32.to_le_bytes());
+            }
+            let weights: Vec<Arc<dyn Bound>> = (0..copies)
+                .map(|_| {
+                    Buffer::with_bytes(context.device(), &bytes)
+                        .map(|b| Arc::new(b) as Arc<dyn Bound>)
+                })
+                .collect::<Result<_>>()?;
+            for x_rows in [MVC_MIN_ROWS - 1, MVC_MIN_ROWS, MATVEC_MAX_ROWS] {
+                let xf: Vec<f32> = (0..x_rows * cols)
+                    .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
+                    .collect();
+                let x = Arc::new(Buffer::with_f32(context.device(), &xf)?);
+                let x_bytes: Vec<u8> = xf.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let outs = (0..2)
+                    .map(|_| Buffer::new(context.device(), x_rows * rows * 4).map(Arc::new))
+                    .collect::<Result<Vec<_>>>()?;
+                let scratch = Arc::new(Buffer::new(
+                    context.device(),
+                    MatVec::scratch_bytes(x_rows, cols),
+                )?);
+                let run = |r: &Recorder<'_>, i: usize, matrix_cores: bool| {
+                    // a fresh activation each repetition, so neither reuses a cached quantization
+                    r.update(x.buffer, 0, &x_bytes);
+                    r.retain(x.clone());
+                    if glu {
+                        return r.glu_mat_vec_fused(
+                            &GluMatVec {
+                                ty,
+                                gate: &weights[i % copies],
+                                up: &weights[(i + 1) % copies],
+                                act: crate::map::MapOp::SiluMul,
+                                rows,
+                                cols,
+                                x: &x,
+                                x_offset: 0,
+                                y: &outs[usize::from(matrix_cores)],
+                                x_rows,
+                                scratch: &scratch,
+                            },
+                            true,
+                            matrix_cores,
+                        );
+                    }
+                    r.mat_vec_routed(
+                        &MatVec {
+                            ty,
+                            weights: &weights[i % copies],
+                            rows,
+                            cols,
+                            x: &x,
+                            x_offset: 0,
+                            y: &outs[usize::from(matrix_cores)],
+                            y_offset: 0,
+                            x_rows,
+                            scratch: &scratch,
+                        },
+                        matrix_cores,
+                    )
+                };
+                context.submit(|r| run(r, 0, false))?;
+                let expected = outs[0].read_f32()?;
+                let scale = expected.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let error = || -> Result<f64> {
+                    Ok(outs[1]
+                        .read_f32()?
+                        .iter()
+                        .zip(&expected)
+                        .map(|(&g, &e)| f64::from((g - e).abs() / scale))
+                        .fold(0.0, f64::max))
+                };
+                let (run, error, context) = (&run, &error, &context);
+                let mut variants = vec![
+                    crate::kit::Variant::new("int8 matvec", move |raw, i| {
+                        run(&context.wrap(raw), i, false)
+                    }),
+                    crate::kit::Variant::new("matrix cores", move |raw, i| {
+                        run(&context.wrap(raw), i, true)
+                    })
+                    .checked(error),
+                ];
+                let comparison = bench.compare(
+                    &mut variants,
+                    &crate::kit::Compare {
+                        tolerance: TOLERANCE,
+                        ..Default::default()
+                    },
+                )?;
+                let kind = if glu { "GLU" } else { "plain" };
+                println!("IQ4_KS {kind} {rows} x {cols}, {x_rows} rows:\n{comparison}");
+            }
+        }
+        Ok(())
+    }
+
+    // the matrix-core verify matvec's limiter: the kit's access probes and its own (decode to shared, the products)
+    #[test]
+    #[ignore = "benchmark"]
+    fn matrix_core_verify_matvec_limiter() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const ROTATED_BYTES: usize = 256 << 20;
+        const X_ROWS: usize = 8;
+        const MVC_ROWS: usize = 16;
+        const WORK_PROBES: [(&str, &str); 2] = [
+            ("decode", "PROBE_NO_DEQUANT"),
+            ("products", "PROBE_NO_PRODUCTS"),
+        ];
+        let ty = BlockType::IQ4KS;
+        let source =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/mul_mvc_iq4_ks.comp");
+        let bench = crate::kit::Bench::new(context.device())?;
+        for (rows, cols) in [(17408, 5120), (5120, 17408)] {
+            let len = rows * cols / ty.block_values() * ty.block_bytes();
+            let copies = ROTATED_BYTES.div_ceil(len).clamp(2, 8);
+            let mut bytes = vec![0u8; len];
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = (i * 131 % 251) as u8;
+            }
+            for block in bytes.chunks_exact_mut(ty.block_bytes()) {
+                block[..4].copy_from_slice(&0.001f32.to_le_bytes());
+            }
+            let weights: Vec<Arc<Buffer>> = (0..copies)
+                .map(|_| Buffer::with_bytes(context.device(), &bytes).map(Arc::new))
+                .collect::<Result<_>>()?;
+            let x16 = Arc::new(Buffer::with_bytes(
+                context.device(),
+                &vec![0x3cu8; 2 * X_ROWS * cols],
+            )?);
+            let y = Arc::new(Buffer::new(context.device(), X_ROWS * rows * 4)?);
+            let groups = rows.div_ceil(MVC_ROWS);
+            let groups_x = crate::ops::grid_x(groups);
+            let grid = [groups_x as u32, groups.div_ceil(groups_x) as u32, 1];
+            let push = push_words(&[rows, cols, 0, 0, 0, X_ROWS])?;
+            for blocks in [2, 4] {
+                let blocks_define = blocks.to_string();
+                let subject = crate::kit::Subject {
+                    source: &source,
+                    defines: &[
+                        ("BLOCKS", &blocks_define),
+                        ("A_TILES", "1"),
+                        ("SUBGROUPS", "4"),
+                    ],
+                    bindings: MMC_BINDINGS,
+                    push_bytes: MMC_PUSH_BYTES,
+                    bytes: len + 2 * X_ROWS * cols + 4 * X_ROWS * rows,
+                    warmup: 20,
+                    reps: 100,
+                    work_probes: &WORK_PROBES,
+                };
+                let diagnosis = bench.diagnose(&subject, |raw, pipeline, i| {
+                    let w = &weights[i % copies];
+                    pipeline.dispatch(raw, &[w.buffer, x16.buffer, y.buffer], &push, grid);
+                    raw.retain(w.clone());
+                    raw.retain(x16.clone());
+                    raw.retain(y.clone());
+                    Ok(())
+                })?;
+                println!("mvc {rows} x {cols}, {blocks} blocks a step:\n{diagnosis}");
+            }
+        }
+        Ok(())
+    }
+
+    // a verify step's rows through the matvec (up to MATVEC_MAX_ROWS) against the matrix-core matmul a row more takes,
+    // at the 27B's projection shapes, the weights rotated past L2
+    #[test]
+    #[ignore = "benchmark"]
+    fn verify_rows_matvec_against_matmul() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const ROTATED_BYTES: usize = 256 << 20;
+        let bench = crate::kit::Bench::new(context.device())?;
+        for ty in [BlockType::IQ4KS, BlockType::Q8_0] {
+            for (rows, cols) in [(17408, 5120), (5120, 17408), (10240, 5120)] {
+                let len = rows * cols / ty.block_values() * ty.block_bytes();
+                let copies = ROTATED_BYTES.div_ceil(len).clamp(2, 8);
+                let mut bytes = vec![0u8; len];
+                let mut state = 0x2545_f491u32;
+                bytes.iter_mut().for_each(|b| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    *b = (state & 0x3f) as u8;
+                });
+                let weights: Vec<Arc<dyn Bound>> = (0..copies)
+                    .map(|_| {
+                        Buffer::with_bytes(context.device(), &bytes)
+                            .map(|b| Arc::new(b) as Arc<dyn Bound>)
+                    })
+                    .collect::<Result<_>>()?;
+                let max_rows = MATVEC_MAX_ROWS + 1;
+                let x = Arc::new(Buffer::with_f32(
+                    context.device(),
+                    &(0..max_rows * cols)
+                        .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
+                        .collect::<Vec<_>>(),
+                )?);
+                let y = Arc::new(Buffer::new(context.device(), max_rows * rows * 4)?);
+                let scratch = Arc::new(Buffer::new(
+                    context.device(),
+                    2 * MatVec::scratch_bytes(max_rows, cols),
+                )?);
+                let x_bytes: Vec<u8> = x.read_f32()?.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let run = |r: &Recorder<'_>, i: usize, x_rows: usize| {
+                    // a fresh activation each repetition, so no variant reuses a cached quantization
+                    r.update(x.buffer, 0, &x_bytes[..4 * x_rows * cols]);
+                    r.retain(x.clone());
+                    r.mat_vec(&MatVec {
+                        ty,
+                        weights: &weights[i % copies],
+                        rows,
+                        cols,
+                        x: &x,
+                        x_offset: 0,
+                        y: &y,
+                        y_offset: 0,
+                        x_rows,
+                        scratch: &scratch,
+                    })
+                };
+                let run = &run;
+                let context = &context;
+                let mut variants: Vec<crate::kit::Variant<'_>> = [1, 4, MATVEC_MAX_ROWS, max_rows]
+                    .into_iter()
+                    .map(|x_rows| {
+                        crate::kit::Variant::new(format!("{x_rows} rows"), move |raw, i| {
+                            run(&context.wrap(raw), i, x_rows)
+                        })
+                    })
+                    .collect();
+                let comparison = bench.compare(&mut variants, &crate::kit::Compare::default())?;
+                println!(
+                    "{ty:?} {rows} x {cols} ({:.1} MB, {copies} copies):\n{comparison}",
+                    len as f64 / 1e6
+                );
+            }
+        }
+        Ok(())
+    }
+
     // the int8 matvecs as shipped against their UNROLL_M build (the activation-row loops unrolled in the source, which
     // NVIDIA's compiler leaves rolled from a hint), plain and GLU, activations quantized once outside the timing
     #[test]
@@ -3005,6 +3430,7 @@ mod tests {
                 bytes: len + cols * 4 + rows * 4,
                 warmup: 20,
                 reps: 100,
+                work_probes: &[],
             };
             let diagnosis = bench.diagnose(&subject, |raw, pipeline, i| {
                 context.wrap(raw).mat_vec_exact_on(
@@ -3098,6 +3524,7 @@ mod tests {
                         scratch: &scratch,
                     },
                     fuse,
+                    true,
                 )?;
                 r.mat_vec(&MatVec {
                     ty,

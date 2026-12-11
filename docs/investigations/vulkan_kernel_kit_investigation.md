@@ -553,3 +553,17 @@ Level, as expected for this model: its verify time is the offloaded experts and 
 code path (the `moe_mat_vecs` builds do not reach the unrolled loops), and acceptance here is low (len ~2). No stock
 dense 27B GGUF is on disk (recipe A's IQ4_KS does not run on Vulkan) to show the dense gain end to end. The next
 lever along this line is the same unroll in the MoE matvecs.
+
+## Run 15 - 2026-12-10 22:34
+
+**Change:** two kit additions the verify-matvec work needed. `Device::cooperative_matrix_shapes` lists the driver's
+cooperative-matrix multiplies (the 3090: 17, int8 16x8x32 and 16x16x32 among them, f16 16x8x16 / 16x8x8 / 16x16x16).
+`Subject::work_probes`: a kernel's own probes beside the access ones, each a define stubbing out a kind of work; the
+verdict reads "work on <name>" when its saving is the largest. New device test
+`a_work_probe_names_the_work_that_bounds_a_kernel` (subject `shaders/tests/probed.comp`, a read and a dependent FMA
+chain).
+
+**Found:** the test's first subject was memory bound (256 FMAs a 16-byte word: "memory: 82%"); at 4096 its no-weights
+stub, a constant, let the compiler fold the whole chain ("no weights -98%", verdict latency on weights). With the stub
+from the index: no fma -95%, verdict work on fma. The rule (a stub must stay unknown to the compiler) is now in
+`PROBES`' doc. On `mul_mvc_iq4_ks` the work probes put decode at 5-12% and products at 15-30% (backend log Run 74).

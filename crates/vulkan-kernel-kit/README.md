@@ -25,7 +25,11 @@ A Vulkan compute runtime for writing and measuring kernels, with the defaults CU
 - **Limiter verdicts** (also `bench`): `Bench::diagnose` builds a kernel as given and with each of `PROBES` defined
   (`PROBE_NO_W`, `PROBE_NO_X`, `PROBE_NO_Y`: weights, activations or writes stubbed out, which the kernel honours in
   its source), times them against the roofline and the dispatch floor, and names the limiter: dispatch, memory, latency
-  on one access, or compute and occupancy.
+  on one access, or compute and occupancy. A kernel adds probes of its own work through `Subject::work_probes`
+  (`("decode", "PROBE_NO_DEQUANT")`: a define that stubs out that work, leaving the accesses), named in the verdict
+  when theirs is the largest saving.
+- **Matrix shapes**: `Device::cooperative_matrix_shapes` lists every cooperative-matrix multiply the driver offers
+  (sizes, component types, scope), as kernels are written per shape and the shapes differ by vendor and driver.
 - **Warm clocks**: timings start from a warm-up that runs until the memory clock leaves idle (by `nvidia-smi` on NVIDIA,
   half a second elsewhere), and a timing taken at an idle or slowed clock is retaken or reported.
 - **Compiled statistics** beside each timing: with `VULKAN_KIT_STATISTICS` set, pipelines carry the driver's

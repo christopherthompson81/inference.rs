@@ -3063,9 +3063,9 @@ fn vulkan_add_rms_norm_matches_the_cpu() -> inference_tensor::Result<()> {
     Ok(())
 }
 
-// raw GGUF weights on Vulkan (the int8 matvec at 1-2 tokens, its unrolled build at 3-8, the prompt matmul past 8)
-// against the CPU's dequantization, with the activations rounded as the kernels take them (quantize_q8_1's int8
-// blocks, or f16 for a matrix-core prompt matmul); IQ4_KS's row scale is copied into each block at upload, IQ4_XS and
+// raw GGUF weights on Vulkan (the int8 matvec at 1-2 tokens, its unrolled build at 3-8 or the verify matvec on
+// matrix cores, the prompt matmul past 8) against the CPU's dequantization, with the activations rounded as the
+// kernels take them (quantize_q8_1's int8 blocks, or f16 for the matrix-core kernels); IQ4_KS's row scale is copied into each block at upload, IQ4_XS and
 // IQ4_NL share its table
 #[test]
 fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::Result<()> {
@@ -3081,6 +3081,12 @@ fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::R
     const MATVEC_TOLERANCE: f32 = 1e-5;
     const MATMUL_TOLERANCE: f32 = 1e-3;
     const MATVEC_MAX_TOKENS: usize = 8;
+    // the types and fewest tokens the Vulkan verify matvec on matrix cores takes (f16 activations)
+    const MVC_TYPES: [GgufType; 1] = [GgufType::Iq4Ks];
+    const MVC_MIN_TOKENS: usize = 6;
+    const MVC_MIN_VALUES: usize = 40 << 20;
+    const MVC_ROWS: usize = 8193;
+    const MVC_COLS: usize = 5120;
     let cpu = Device::Cpu;
     let mut state = 0x2545_f491_u32;
     let mut next = move || {
@@ -3099,9 +3105,16 @@ fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::R
             })
             .collect()
     };
-    for ty in [GgufType::Iq4Ks, GgufType::Iq4Xs, GgufType::Iq4Nl] {
-        let row_bytes = ty.row_bytes(COLS).expect("whole blocks");
-        let mut bytes: Vec<u8> = (0..ROWS * row_bytes).map(|_| next() as u8).collect();
+    // the small shape through every kernel, then IQ4_KS past the verify matvec's weight size (odd rows: a partial tile)
+    let cases: [(GgufType, usize, usize, &[usize]); 4] = [
+        (GgufType::Iq4Ks, ROWS, COLS, &[1, 2, 3, 5, 8, 33]),
+        (GgufType::Iq4Xs, ROWS, COLS, &[1, 2, 3, 5, 8, 33]),
+        (GgufType::Iq4Nl, ROWS, COLS, &[1, 2, 3, 5, 8, 33]),
+        (GgufType::Iq4Ks, MVC_ROWS, MVC_COLS, &[5, 6, 8]),
+    ];
+    for (ty, rows, cols, batches) in cases {
+        let row_bytes = ty.row_bytes(cols).expect("whole blocks");
+        let mut bytes: Vec<u8> = (0..rows * row_bytes).map(|_| next() as u8).collect();
         for (i, row) in bytes.chunks_exact_mut(row_bytes).enumerate() {
             let scale = 0.0005 + 0.0002 * (i % 5) as f32;
             if ty.has_row_scale() {
@@ -3113,14 +3126,14 @@ fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::R
             }
         }
         let weight =
-            RawGgufTensor::new(ty, &[ROWS, COLS], bytes.clone(), &cpu)?.dequantize(&cpu)?;
-        let gpu = GgufRawMatMul::new(RawGgufTensor::new(ty, &[ROWS, COLS], bytes, &vk)?, None);
-        for batch in [1, 2, 3, 5, 8, 33] {
-            let xs = Tensor::randn(0f32, 1f32, (batch, COLS), &cpu)?;
+            RawGgufTensor::new(ty, &[rows, cols], bytes.clone(), &cpu)?.dequantize(&cpu)?;
+        let gpu = GgufRawMatMul::new(RawGgufTensor::new(ty, &[rows, cols], bytes, &vk)?, None);
+        for &batch in batches {
+            let xs = Tensor::randn(0f32, 1f32, (batch, cols), &cpu)?;
             let got = gpu.forward(&xs.to_device(&vk)?)?.to_device(&cpu)?;
             let x = xs.flatten_all()?.to_vec1::<f32>()?;
             let rounded = [
-                Tensor::from_vec(int8(&x), (batch, COLS), &cpu)?,
+                Tensor::from_vec(int8(&x), (batch, cols), &cpu)?,
                 xs.to_dtype(DType::F16)?.to_dtype(DType::F32)?,
             ];
             let mut errors = Vec::new();
@@ -3130,13 +3143,22 @@ fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::R
                 let err = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
                 errors.push(err / peak);
             }
-            let best = errors.iter().copied().fold(f32::MAX, f32::min);
-            let tolerance = if batch <= MATVEC_MAX_TOKENS {
-                MATVEC_TOLERANCE
+            // the int8 matvecs within MATVEC_TOLERANCE of the int8-rounded product; the f16 kernels (the prompt
+            // matmuls; the verify matvec on matrix cores where the type and device have one) within MATMUL_TOLERANCE
+            // of the f16-rounded one
+            let int8_ok = errors[0] < MATVEC_TOLERANCE;
+            let f16_ok = errors[1] < MATMUL_TOLERANCE;
+            let within = if batch > MATVEC_MAX_TOKENS {
+                f16_ok
+            } else if batch >= MVC_MIN_TOKENS
+                && MVC_TYPES.contains(&ty)
+                && rows * cols >= MVC_MIN_VALUES
+            {
+                int8_ok || f16_ok
             } else {
-                MATMUL_TOLERANCE
+                int8_ok
             };
-            assert!(best < tolerance, "{ty:?} batch {batch}: errors {errors:?}");
+            assert!(within, "{ty:?} batch {batch}: errors {errors:?}");
         }
     }
     Ok(())

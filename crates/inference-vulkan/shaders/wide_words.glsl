@@ -7,8 +7,11 @@ layout(std430, binding = 0) readonly buffer W64 { uvec2 w64[]; };
 #endif
 // a kernel over two stacks whose pick is uniform across a workgroup (W2_WIDE) reads the second as wide
 #ifdef W2_WIDE
-layout(std430, binding = 5) readonly buffer W2_128 { uvec4 w2_128[]; };
-layout(std430, binding = 5) readonly buffer W2_64 { uvec2 w2_64[]; };
+#ifndef W2_BINDING
+#define W2_BINDING 5
+#endif
+layout(std430, binding = W2_BINDING) readonly buffer W2_128 { uvec4 w2_128[]; };
+layout(std430, binding = W2_BINDING) readonly buffer W2_64 { uvec2 w2_64[]; };
 #endif
 
 uvec4 words4(uint at) {
