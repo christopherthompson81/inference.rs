@@ -614,3 +614,16 @@ yet it still won the verdict as "memory".
   itself", with a problem saying the same, instead of "memory".
 - A unit case reuses that failing run's own numbers.
 - `.config/nextest.toml` runs the kit's `diagnose::` tests alone, as it runs the rlimit test.
+
+## Run 18 - 2026-12-11 05:45
+
+**Question:** after the dot matmul change (backend Run 81), the live profile listed `matmul_f32_dot` at
+`m=8 n=96 k=5120` as 0.1-0.2 us a dispatch and 39-77 TFLOPS, past the 3090's peak. Why?
+
+**Found:** a dispatch's time is its end timestamp less the previous dispatch's (BOTTOM_OF_PIPE each), the advance of
+the stream's end. That row never waited on a barrier: it reads the same input as the n=1280 product beside it and
+finishes inside that one's span, so it only adds ~0.1 us. The total is right (the spans add up); the row's rate is
+not a rate.
+
+**Change:** a row shows a rate only when every one of its dispatches waited; otherwise "(N overlapped: marginal time,
+no rate)". Unit test `a_rate_shows_only_where_every_dispatch_waited`; README says what a dispatch's time is.

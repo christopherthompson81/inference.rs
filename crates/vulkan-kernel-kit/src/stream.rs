@@ -490,12 +490,7 @@ impl Profile {
                 UPLOADED.take()
             );
             for ((name, shape), (count, ns, macs, waited, host)) in rows {
-                // two operations a multiply-add
-                let rate = if macs > 0 {
-                    format!(" {:>6.1} TFLOPS", 2.0 * macs as f64 / ns / 1e3)
-                } else {
-                    String::new()
-                };
+                let rate = rate_note(count, waited, ns, macs);
                 eprintln!(
                     "  {name:<22} {shape:<36} {count:>8} dispatches {:>9.1} ms {:>8.1} us each, {waited} waited, \
                      {:.1} us host each{rate}",
@@ -506,6 +501,19 @@ impl Profile {
             }
             self.since = Some(std::time::Instant::now());
         }
+    }
+}
+
+// a row's rate, only where every dispatch waited on a barrier: one that did not may run beside its predecessor, and
+// its time (the advance of the stream's end) is then only what it added, so a rate from it reads past the device's peak
+fn rate_note(count: u64, waited: u64, ns: f64, macs: u64) -> String {
+    if macs == 0 {
+        String::new()
+    } else if waited < count {
+        format!(" ({} overlapped: marginal time, no rate)", count - waited)
+    } else {
+        // two operations a multiply-add
+        format!(" {:>6.1} TFLOPS", 2.0 * macs as f64 / ns / 1e3)
     }
 }
 
@@ -904,8 +912,21 @@ fn profile_pool(
 
 #[cfg(test)]
 mod tests {
-    use super::Hazards;
+    use super::{Hazards, rate_note};
     use ash::vk::{self, Handle};
+
+    // 1e9 multiply-adds in 1 ms: 2 TFLOPS, given only while every dispatch waited
+    #[test]
+    fn a_rate_shows_only_where_every_dispatch_waited() {
+        const MACS: u64 = 1_000_000_000;
+        const NS: f64 = 1e6;
+        assert_eq!(rate_note(4, 4, NS, MACS), "    2.0 TFLOPS");
+        assert_eq!(
+            rate_note(4, 1, NS, MACS),
+            " (3 overlapped: marginal time, no rate)"
+        );
+        assert_eq!(rate_note(4, 0, NS, 0), "");
+    }
 
     // reads share, a read or write of what was written waits, a write of what was read waits, and a
     // `dispatch_beside_next`'s accesses join only after the dispatch that follows it

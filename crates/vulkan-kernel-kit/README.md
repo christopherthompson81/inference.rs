@@ -107,7 +107,7 @@ counters per dispatch.
 
 | Variable | Effect |
 |---|---|
-| `VULKAN_KIT_PROFILE` | GPU time per kernel, printed every 5 s, with copies, updates and fills as rows of their own and the bytes the host read back and uploaded (a count and the largest); `batches` times whole batches only |
+| `VULKAN_KIT_PROFILE` | GPU time per kernel, printed every 5 s, with copies, updates and fills as rows of their own and the bytes the host read back and uploaded (a count and the largest); `batches` times whole batches only. A dispatch's time is how far it moved the stream's end, so one that ran beside its predecessor (no barrier between) shows only what it added, and its row gives no rate |
 | `VULKAN_KIT_HOST_PHASES` | Host recording time per phase, printed every 5 s |
 | `VULKAN_KIT_LABELS` | A debug label per dispatch, named after its pipeline, for an external GPU profiler |
 | `VULKAN_KIT_CAPTURE_TRACE` | Print each host upload or wait inside a capture with its backtrace |
