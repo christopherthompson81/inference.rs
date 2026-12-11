@@ -2084,3 +2084,32 @@ longer step only adds register and shared memory pressure: 256 runs at 15 TFLOPS
 
 **Implies:** a dead end. The scale-load overhead that bound the narrow builds is hidden by a full tile's products.
 Prefill keeps K 64.
+
+### Run 80 - 2026-12-11 05:11 (desktop: RTX 3090)
+
+**Question:** speculative greedy text leaves plain greedy text on Vulkan (Run 76). Is that a Vulkan defect, or does
+CUDA do the same?
+
+**Command:** same binary (#1216's build), recipe A at 8192 context, the lighthouse prompt, 400 greedy tokens; plain
+`serve`, then `--mtp-model` DFlash 2 (q4k, 7 drafts), on each backend. Then plain `serve` with `logprobs: 2` over 120
+tokens, reading the top-2 gap at the first differing character.
+
+**Found:** first differing character of the texts:
+
+| pair | differs at |
+|---|---|
+| CUDA plain / CUDA speculative | 230 |
+| Vulkan plain / Vulkan speculative | 348 |
+| CUDA plain / Vulkan plain | 375 |
+
+Both speculative divergences sit on near-ties of the plain logits:
+- CUDA, token 49: " perhaps" -1.2191 against " the" -1.2296, gap 0.0105 (the second smallest of 120 tokens).
+- Vulkan, token 72: " a" -0.8697 against " protagonist" -0.8707, gap 0.0010 (the smallest of 120).
+
+**Implies:** not a Vulkan defect. Neither backend keeps speculative greedy equal to plain greedy on a real model:
+verify rows run batched kernels (CUDA's batched MMQ, Vulkan's verify matvec) whose sums round differently from the
+one-row decode kernels, and the first near-tie flips. Vulkan's verify rows drift less than CUDA's here: they held
+through a 0.0105 tie and broke on a 0.0010 one. Keeping the two equal means batch-invariant kernels, which gives up the
+batched kernels that speculation is for. The tiny-model tests keep their short-context rows bitwise equal, and that
+stays the contract. No kit batch-consistency check is needed for this: the verify kernels are already tested against
+the CPU, row by row.
