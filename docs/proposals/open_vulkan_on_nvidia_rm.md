@@ -65,9 +65,9 @@ So an open Vulkan driver (or a smaller compute-only one) could run on the stock 
 
 ## Cheaper options to exhaust first
 
-- **Unlisted shapes:** NVIDIA's compiler may accept a cooperative-matrix shape it does not list (int8 16x8x16, which
-  Ampere has natively). A kit check that compiles and verifies candidate shapes would tell us, along with cm2's
-  flexible-dimensions query.
+- **Unlisted shapes:** tried (kit Run 19, `Bench::check_matrix_shape`). On driver 620.70.10 int8 16x8x16 and
+  16x16x16 build but compute zeros, and cooperative matrix 2's flexible sizes keep int8 at K = 32. No K = 16 int8 on
+  the closed driver; an open compiler is the way to it.
 - **`VK_NV_cuda_kernel_launch`:** exposed by this driver (provisional). It launches a PTX kernel inside a Vulkan command
   buffer, so CUDA's own tensor-core kernel could run in the Vulkan backend's streams.
 - **Our loads:** the Q6_K verify kernel spends 46% of its time on weight-read latency (Run 83), from 16-bit loads and
