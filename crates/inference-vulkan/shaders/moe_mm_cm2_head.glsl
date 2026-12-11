@@ -35,9 +35,15 @@ layout(push_constant) uniform PushConstants {
     uint h_rows;
 } pc;
 
-const uint BM = 128;
+#ifndef TILE_ROWS
+#define TILE_ROWS 128
+#endif
+const uint BM = TILE_ROWS;
 const uint BN_QUARTER = 16;
-const uint BK = 64;
+#ifndef K_STEP
+#define K_STEP 64
+#endif
+const uint BK = K_STEP;
 // values a weight block holds: K-quant and IQ4_XS superblocks (SUPERBLOCK) 256
 #ifdef SUPERBLOCK
 const uint QK = 256;

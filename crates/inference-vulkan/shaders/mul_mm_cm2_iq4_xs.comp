@@ -2,7 +2,9 @@
 // The prompt matmul y = W x over IQ4_XS weights on NV_cooperative_matrix2: moe_mm_cm2's tile over one matrix, the tokens'
 // f16 rows (convert_f16's, padded to whole tiles) 128 a tile.
 #extension GL_GOOGLE_include_directive : require
+#ifndef WIDTH
 #define WIDTH 128
+#endif
 #define DENSE
 #define SUPERBLOCK
 #define F32_ACC

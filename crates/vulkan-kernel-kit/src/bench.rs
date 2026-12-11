@@ -71,7 +71,24 @@ pub struct Bench {
 
 /// Where [`compile`] finds `glslc`: this variable, else `glslc` on the path.
 pub const GLSLC_ENV: &str = "GLSLC";
-const TARGET_ENV: &str = "--target-env=vulkan1.2";
+
+/// The Vulkan version a GLSL kernel compiles for: 1.2 (SPIR-V 1.5) by default, 1.3 (SPIR-V 1.6) for the extensions
+/// only it carries (NV_cooperative_matrix2 among them).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Target {
+    #[default]
+    Vulkan12,
+    Vulkan13,
+}
+
+impl Target {
+    fn glslc_arg(self) -> &'static str {
+        match self {
+            Self::Vulkan12 => "--target-env=vulkan1.2",
+            Self::Vulkan13 => "--target-env=vulkan1.3",
+        }
+    }
+}
 
 /// Where [`compile`] finds `slangc` for a `.slang` source: this variable, else `slangc` on the path.
 pub const SLANGC_ENV: &str = "SLANGC";
@@ -82,6 +99,15 @@ const SLANG_PROFILE: &str = "spirv_1_5";
 /// (`NAME=VALUE`, or `NAME` where the value is empty) and the source's directory on the include path: a kernel variant
 /// for [`Bench::pipeline`] without rebuilding.
 pub fn compile(source: &std::path::Path, defines: &[(&str, &str)]) -> Result<Vec<u8>> {
+    compile_for(source, defines, Target::default())
+}
+
+/// [`compile`] for `target` (a `.slang` source keeps its own profile).
+pub fn compile_for(
+    source: &std::path::Path,
+    defines: &[(&str, &str)],
+    target: Target,
+) -> Result<Vec<u8>> {
     let slang = source.extension().is_some_and(|ext| ext == "slang");
     let (env, default) = if slang {
         (SLANGC_ENV, "slangc")
@@ -109,7 +135,7 @@ pub fn compile(source: &std::path::Path, defines: &[(&str, &str)]) -> Result<Vec
             "-O3",
         ]);
     } else {
-        command.args([TARGET_ENV, "-O", "-Werror"]);
+        command.args([target.glslc_arg(), "-O", "-Werror"]);
     }
     if let Some(dir) = source.parent() {
         command.arg("-I").arg(dir);
@@ -372,6 +398,16 @@ impl Drop for Bench {
 mod tests {
     use super::*;
     use crate::{Compare, Executable, Variant};
+
+    // an extension only Vulkan 1.3's SPIR-V carries compiles for that target and fails the default
+    #[test]
+    fn a_kernel_compiles_for_the_target_its_extensions_need() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("shaders/tests/needs_vulkan13.comp");
+        assert!(compile(&source, &[]).is_err());
+        let spirv = compile_for(&source, &[], Target::Vulkan13).expect("compiles for Vulkan 1.3");
+        assert_eq!(spirv[..4], [0x03, 0x02, 0x23, 0x07]);
+    }
 
     // the matrix shapes a kernel may be written for differ by vendor and driver; prints them for the device at hand
     #[test]

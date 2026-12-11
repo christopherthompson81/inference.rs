@@ -1,0 +1,5 @@
+#version 450
+// compiles only for Vulkan 1.3: NV_cooperative_matrix2 needs SPIR-V 1.6
+#extension GL_NV_cooperative_matrix2 : require
+layout(local_size_x = 1) in;
+void main() {}
