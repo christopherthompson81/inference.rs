@@ -2676,6 +2676,294 @@ mod tests {
         Ok(())
     }
 
+    // phase 4's second kernel: the int8 matvec family as one generic Slang body (shaders/mat_vecs.slang, the block
+    // type an interface, the GLU a generic parameter) against the GLSL builds the engine dispatches, Q8_0 and Q4_0,
+    // plain and GLU, activations quantized once outside the timing
+    #[test]
+    #[ignore = "benchmark"]
+    fn slang_trial_mat_vecs() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const ROTATED_BYTES: usize = 64 << 20;
+        // the int8 activations' rounding, relative to the largest output
+        const TOLERANCE: f64 = 2e-2;
+        let source =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/mat_vecs.slang");
+        let bench = crate::kit::Bench::new(context.device())?;
+        let silu = |g: f64| g / (1.0 + (-g).exp());
+        for ty in [BlockType::Q8_0, BlockType::Q4_0] {
+            for glu in [false, true] {
+                for (rows, cols, x_rows) in [
+                    (2048, 2048, 1),
+                    (512, 2048, 1),
+                    (2048, 2048, 4),
+                    (2048, 8192, 1),
+                ] {
+                    let long = !glu && cols >= MATVEC_LONG_COLS;
+                    let threads = if long { "64" } else { "32" };
+                    let block = format!("{ty:?}").to_uppercase();
+                    let spirv = crate::kit::compile(
+                        &source,
+                        &[
+                            ("BLOCK", &block),
+                            ("GLU", if glu { "true" } else { "false" }),
+                            ("THREADS", threads),
+                        ],
+                    )?;
+                    let slang = bench.pipeline(
+                        spirv,
+                        GLU_MATVECS_BINDINGS,
+                        GLU_MATVECS_PUSH_BYTES,
+                        "slang",
+                    )?;
+                    let kernels = &context.kernels;
+                    let glsl = match (ty, glu, long) {
+                        (_, true, _) => kernels.glu_mat_vecs(ty),
+                        (BlockType::Q8_0, false, true) => &kernels.mat_vecs_long_q8_0,
+                        (BlockType::Q8_0, false, false) => &kernels.mat_vecs_q8_0,
+                        (_, false, true) => &kernels.mat_vecs_long_q4_0,
+                        _ => &kernels.mat_vecs_q4_0,
+                    };
+                    let len = len(ty, rows, cols);
+                    let copies = ROTATED_BYTES.div_ceil(2 * len).clamp(1, 16);
+                    let mut gate = Pages::new(len);
+                    weights(ty, gate.bytes(), rows, cols);
+                    // the up weight is the gate's blocks in reverse order, so the two differ
+                    let up_bytes: Vec<u8> = gate.bytes()[..len]
+                        .chunks(ty.block_bytes())
+                        .rev()
+                        .flatten()
+                        .copied()
+                        .collect();
+                    let upload = |bytes: &[u8]| -> Result<Vec<Arc<Buffer>>> {
+                        (0..copies)
+                            .map(|_| Buffer::with_bytes(context.device(), bytes).map(Arc::new))
+                            .collect()
+                    };
+                    let (ws, w2s) = (upload(&gate.bytes()[..len])?, upload(&up_bytes)?);
+                    let x: Vec<f32> = (0..x_rows * cols)
+                        .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
+                        .collect();
+                    let mut expected = Vec::new();
+                    for m in 0..x_rows {
+                        let xm = &x[m * cols..][..cols];
+                        let g = reference(ty, &gate.bytes()[..len], rows, cols, xm);
+                        if glu {
+                            let u = reference(ty, &up_bytes, rows, cols, xm);
+                            expected.extend(g.iter().zip(&u).map(|(&g, &u)| silu(g) * u));
+                        } else {
+                            expected.extend(g);
+                        }
+                    }
+                    let scale = expected.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                    let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+                    let scratch = Arc::new(Buffer::new(
+                        context.device(),
+                        MatVec::scratch_bytes(x_rows, cols),
+                    )?);
+                    let mut s_off = 0;
+                    context.submit(|r| {
+                        s_off = r.quantize_rows((&xs, 0), x_rows, cols, &scratch)?;
+                        Ok(())
+                    })?;
+                    let outs = (0..2)
+                        .map(|_| Buffer::new(context.device(), x_rows * rows * 4).map(Arc::new))
+                        .collect::<Result<Vec<_>>>()?;
+                    let groups = rows.div_ceil(MATVEC_ROWS);
+                    let groups_x = crate::ops::grid_x(groups);
+                    let mut words = vec![rows, cols, 0, 0, groups_x, x_rows, s_off];
+                    if glu {
+                        words.extend([0, crate::MapOp::SiluMul as usize]);
+                    }
+                    let glsl_push = push_words(&words)?;
+                    words.resize(9, 0);
+                    words[8] = crate::MapOp::SiluMul as usize;
+                    let slang_push = push_words(&words)?;
+                    let grid = [groups_x as u32, groups.div_ceil(groups_x) as u32, 1];
+                    let error = |y: &Arc<Buffer>| -> Result<f64> {
+                        Ok(y.read_f32()?
+                            .iter()
+                            .zip(&expected)
+                            .map(|(&g, &e)| (f64::from(g) - e).abs() / scale)
+                            .fold(0.0, f64::max))
+                    };
+                    let run = |r: &Recorder<'_>,
+                               pipeline: &Pipeline,
+                               push: &[u8],
+                               i: usize,
+                               y: &Arc<Buffer>| {
+                        let (w, w2) = (&ws[i % copies], &w2s[i % copies]);
+                        let mut bound = vec![w.buffer, scratch.buffer, y.buffer, scratch.buffer];
+                        if glu || std::ptr::eq(pipeline, &*slang) {
+                            bound.push(w2.buffer);
+                        }
+                        pipeline.dispatch(r, &bound, push, grid);
+                        r.retain(w.clone());
+                        r.retain(w2.clone());
+                        r.retain(y.clone());
+                        r.retain(scratch.clone());
+                        Ok(())
+                    };
+                    let (run, error) = (&run, &error);
+                    let (glsl_push, slang_push, slang, context, outs) =
+                        (&glsl_push, &slang_push, &slang, &context, &outs);
+                    let mut variants = vec![
+                        crate::kit::Variant::new("glsl", move |raw, i| {
+                            run(&context.wrap(raw), glsl, glsl_push, i, &outs[0])
+                        })
+                        .checked(move || error(&outs[0])),
+                        crate::kit::Variant::new("slang", move |raw, i| {
+                            run(&context.wrap(raw), slang, slang_push, i, &outs[1])
+                        })
+                        .checked(move || error(&outs[1])),
+                    ];
+                    let comparison = bench.compare(
+                        &mut variants,
+                        &crate::kit::Compare {
+                            tolerance: TOLERANCE,
+                            ..Default::default()
+                        },
+                    )?;
+                    let kind = if glu { "GLU" } else { "plain" };
+                    println!(
+                        "{ty:?} {kind} {rows} x {cols}, {x_rows} rows ({threads} threads):\n{comparison}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // the proposal's phase 4 trial: the exact Q8_0 matvec in Slang (shaders/mat_vec_exact_q8_0.slang, a line-for-line
+    // port) against its GLSL, both built at test time, compared and diagnosed at Qwen4's shapes and checked against
+    // the CPU
+    #[test]
+    #[ignore = "benchmark"]
+    fn slang_trial_exact_matvec() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const ROTATED_BYTES: usize = 64 << 20;
+        const TOLERANCE: f64 = 1e-5;
+        const LANES: usize = 4;
+        let ty = BlockType::Q8_0;
+        let bench = crate::kit::Bench::new(context.device())?;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
+        let sources = [
+            dir.join("mat_vec_exact_q8_0.comp"),
+            dir.join("mat_vec_exact_q8_0.slang"),
+        ];
+        let mut builds = Vec::new();
+        for (source, name) in sources.iter().zip(["glsl", "slang"]) {
+            let spirv = crate::kit::compile(source, &[])?;
+            println!("{name}: {} bytes of SPIR-V", spirv.len());
+            builds.push(bench.pipeline(
+                spirv,
+                crate::ops::EXACT_BINDINGS,
+                crate::ops::EXACT_PUSH_BYTES,
+                name,
+            )?);
+        }
+        for (rows, cols, x_rows) in [
+            (8192, 256, 1),
+            (260, 8192, 1),
+            (2048, 2048, 1),
+            (2048, 2048, 4),
+            (16384, 8192, 1),
+        ] {
+            let len = len(ty, rows, cols);
+            let copies = ROTATED_BYTES.div_ceil(len).clamp(1, 16);
+            let mut pages = Pages::new(len);
+            weights(ty, pages.bytes(), rows, cols);
+            let weights = (0..copies)
+                .map(|_| Buffer::with_bytes(context.device(), &pages.bytes()[..len]).map(Arc::new))
+                .collect::<Result<Vec<_>>>()?;
+            let x: Vec<f32> = (0..x_rows * cols)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
+                .collect();
+            let expected: Vec<f64> = (0..x_rows)
+                .flat_map(|m| {
+                    reference(
+                        ty,
+                        &pages.bytes()[..len],
+                        rows,
+                        cols,
+                        &x[m * cols..][..cols],
+                    )
+                })
+                .collect();
+            let scale = expected.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+            let outs = (0..builds.len())
+                .map(|_| Buffer::new(context.device(), x_rows * rows * 4).map(Arc::new))
+                .collect::<Result<Vec<_>>>()?;
+            let error = |y: &Arc<Buffer>| -> Result<f64> {
+                Ok(y.read_f32()?
+                    .iter()
+                    .zip(&expected)
+                    .map(|(&g, &e)| (f64::from(g) - e).abs() / scale)
+                    .fold(0.0, f64::max))
+            };
+            let context = &context;
+            let run =
+                |r: &Recorder<'_>, pipeline: &crate::kit::Pipeline, i: usize, y: &Arc<Buffer>| {
+                    r.mat_vec_exact_on(
+                        pipeline,
+                        LANES,
+                        &crate::MatVecExact {
+                            rows,
+                            cols,
+                            x_rows,
+                            weights: (&weights[i % copies], 0),
+                            x: (&xs, 0),
+                            y,
+                            second: None,
+                        },
+                    )
+                };
+            let (run, error) = (&run, &error);
+            let mut variants: Vec<crate::kit::Variant<'_>> = builds
+                .iter()
+                .zip(&outs)
+                .map(|(pipeline, y)| {
+                    crate::kit::Variant::new(pipeline.name(), move |raw, i| {
+                        run(&context.wrap(raw), pipeline, i, y)
+                    })
+                    .checked(move || error(y))
+                })
+                .collect();
+            let comparison = bench.compare(
+                &mut variants,
+                &crate::kit::Compare {
+                    tolerance: TOLERANCE,
+                    ..Default::default()
+                },
+            )?;
+            println!("exact {rows} x {cols}, {x_rows} rows ({copies} copies):\n{comparison}");
+            for source in &sources {
+                let subject = crate::kit::Subject {
+                    source,
+                    defines: &[],
+                    bindings: crate::ops::EXACT_BINDINGS,
+                    push_bytes: crate::ops::EXACT_PUSH_BYTES,
+                    bytes: len + x_rows * (cols + rows) * 4,
+                    warmup: 20,
+                    reps: 100,
+                };
+                let diagnosis = bench.diagnose(&subject, |raw, pipeline, i| {
+                    run(&context.wrap(raw), pipeline, i, &outs[0])
+                })?;
+                let file = source
+                    .file_name()
+                    .map(|f| f.to_string_lossy())
+                    .unwrap_or_default();
+                println!(" {file}:\n{diagnosis}");
+            }
+        }
+        Ok(())
+    }
+
     // the kit's limiter verdicts on the exact matvec, against what Run 67 of the Qwen4 speed log found by hand: a lane a
     // block reads its activations uncoalesced (stubbing them saved ~40%), 4 lanes a block as shipped; and a large shape
     #[test]
