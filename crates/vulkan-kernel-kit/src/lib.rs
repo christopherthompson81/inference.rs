@@ -19,10 +19,13 @@ mod telemetry;
 mod timer;
 
 #[cfg(feature = "bench")]
-pub use bench::{Bench, GLSLC_ENV, Roofline, SLANGC_ENV, Sample, Target, compile, compile_for};
+pub use bench::{
+    Bench, GLSLC_ENV, MatrixOperands, Roofline, SLANGC_ENV, Sample, ShapeCheck, Target, compile,
+    compile_for,
+};
 pub use device::{
-    CAPTURE_TRACE_ENV, Capture, Device, DeviceSummary, Features, MatrixShape, Options,
-    PipelineStatistics, Recorder, STATISTICS_ENV, StreamScope, Teardown, WriteHook,
+    CAPTURE_TRACE_ENV, Capture, Device, DeviceSummary, Features, FlexibleShape, MatrixShape,
+    Options, PipelineStatistics, Recorder, STATISTICS_ENV, StreamScope, Teardown, WriteHook,
     constant_uploads, devices,
 };
 #[cfg(feature = "bench")]

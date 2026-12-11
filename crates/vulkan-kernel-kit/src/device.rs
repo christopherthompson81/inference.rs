@@ -170,7 +170,47 @@ pub struct Features {
     pub cooperative_matrix2: bool,
     /// Pipelines carry the driver's statistics ([`STATISTICS_ENV`]).
     pub statistics: bool,
+    /// int8 arithmetic in shaders (shaderInt8), with `cooperative_matrix` wherever the device has it, so int8 matrix
+    /// shapes can be tried whatever `int8_cooperative_matrix` (one vendor's layout) says.
+    pub shader_int8: bool,
 }
+
+/// NVIDIA's cooperative matrix 2 sizes for one set of operand types (VK_NV_cooperative_matrix2): any multiple of the
+/// granularities, at subgroup scope or across a workgroup of `workgroup_invocations`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlexibleShape {
+    pub m_granularity: u32,
+    pub n_granularity: u32,
+    pub k_granularity: u32,
+    pub a: vk::ComponentTypeKHR,
+    pub b: vk::ComponentTypeKHR,
+    pub c: vk::ComponentTypeKHR,
+    pub result: vk::ComponentTypeKHR,
+    pub saturating: bool,
+    pub scope: vk::ScopeKHR,
+    pub workgroup_invocations: u32,
+}
+
+// VkCooperativeMatrixFlexibleDimensionsPropertiesNV, past ash's headers
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FlexibleDimensions {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    m_granularity: u32,
+    n_granularity: u32,
+    k_granularity: u32,
+    a_type: vk::ComponentTypeKHR,
+    b_type: vk::ComponentTypeKHR,
+    c_type: vk::ComponentTypeKHR,
+    result_type: vk::ComponentTypeKHR,
+    saturating_accumulation: vk::Bool32,
+    scope: vk::ScopeKHR,
+    workgroup_invocations: u32,
+}
+const FLEXIBLE_DIMENSIONS: vk::StructureType = vk::StructureType::from_raw(1_000_593_001);
+type FlexibleDimensionsFn =
+    unsafe extern "system" fn(vk::PhysicalDevice, *mut u32, *mut FlexibleDimensions) -> vk::Result;
 
 /// Appends commands to the stream's open command buffer; see [`Device::record`]. Each dispatch is ordered after the
 /// ones before it.
@@ -300,6 +340,7 @@ impl Device {
             && options.int8_cooperative_matrix
             && properties.vendor_id == AMD_VENDOR_ID
             && coop_matrix_int8_rdna3(&entry, &instance, physical);
+        let shader_int8 = has_coop && supports_shader_int8(&instance, physical);
         let has_cm2 = has_coop
             && options.cooperative_matrix2
             && properties.api_version >= vk::API_VERSION_1_3
@@ -336,7 +377,7 @@ impl Device {
             .timeline_semaphore(true)
             .host_query_reset(host_query_reset)
             .shader_float16(has_coop)
-            .shader_int8(has_int8_coop)
+            .shader_int8(has_int8_coop || shader_int8)
             .vulkan_memory_model(has_coop)
             .buffer_device_address(has_cm2);
         let mut cm2_features = CoopMatrix2Features::all();
@@ -408,6 +449,7 @@ impl Device {
             int8_cooperative_matrix: has_int8_coop,
             cooperative_matrix2: has_cm2,
             statistics,
+            shader_int8: has_int8_coop || shader_int8,
         };
         Ok(Arc::new(Self {
             labels,
@@ -507,6 +549,87 @@ impl Device {
                 scope: p.scope,
             })
             .collect()
+    }
+
+    /// NVIDIA's flexible cooperative-matrix sizes (VK_NV_cooperative_matrix2), as the driver lists them; none without
+    /// the extension.
+    pub fn cooperative_matrix_flexible_shapes(&self) -> Vec<FlexibleShape> {
+        // SAFETY: `physical` came from this instance
+        let extensions = unsafe {
+            self.instance
+                .enumerate_device_extension_properties(self.physical)
+        }
+        .unwrap_or_default();
+        if !extensions
+            .iter()
+            .any(|ext| ext.extension_name_as_c_str() == Ok(COOP_MATRIX2_NAME))
+        {
+            return Vec::new();
+        }
+        // SAFETY: the name is the extension's entry point, whose signature FlexibleDimensionsFn mirrors
+        let Some(query) = (unsafe {
+            self._entry.get_instance_proc_addr(
+                self.instance.handle(),
+                c"vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV".as_ptr(),
+            )
+        }) else {
+            return Vec::new();
+        };
+        // SAFETY: as above
+        let query: FlexibleDimensionsFn = unsafe { std::mem::transmute(query) };
+        let mut count = 0u32;
+        // SAFETY: a count query with no output array
+        if unsafe { query(self.physical, &mut count, std::ptr::null_mut()) } != vk::Result::SUCCESS
+        {
+            return Vec::new();
+        }
+        let empty = FlexibleDimensions {
+            s_type: FLEXIBLE_DIMENSIONS,
+            p_next: std::ptr::null_mut(),
+            m_granularity: 0,
+            n_granularity: 0,
+            k_granularity: 0,
+            a_type: vk::ComponentTypeKHR::default(),
+            b_type: vk::ComponentTypeKHR::default(),
+            c_type: vk::ComponentTypeKHR::default(),
+            result_type: vk::ComponentTypeKHR::default(),
+            saturating_accumulation: vk::FALSE,
+            scope: vk::ScopeKHR::default(),
+            workgroup_invocations: 0,
+        };
+        let mut raw = vec![empty; count as usize];
+        // SAFETY: `raw` holds `count` structs with their sType set
+        let result = unsafe { query(self.physical, &mut count, raw.as_mut_ptr()) };
+        if result != vk::Result::SUCCESS && result != vk::Result::INCOMPLETE {
+            return Vec::new();
+        }
+        raw.truncate(count as usize);
+        raw.iter()
+            .map(|p| FlexibleShape {
+                m_granularity: p.m_granularity,
+                n_granularity: p.n_granularity,
+                k_granularity: p.k_granularity,
+                a: p.a_type,
+                b: p.b_type,
+                c: p.c_type,
+                result: p.result_type,
+                saturating: p.saturating_accumulation == vk::TRUE,
+                scope: p.scope,
+                workgroup_invocations: p.workgroup_invocations,
+            })
+            .collect()
+    }
+
+    /// The width of the device's compute subgroups as dispatched without pinning.
+    pub fn subgroup_size(&self) -> u32 {
+        let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
+        // SAFETY: `physical` came from this instance, and the chained struct outlives the call
+        unsafe {
+            self.instance
+                .get_physical_device_properties2(self.physical, &mut props)
+        };
+        subgroup.subgroup_size
     }
 
     pub fn device_name(&self) -> &str {
@@ -1385,6 +1508,15 @@ fn coop_subgroup(
             .required_subgroup_size_stages
             .contains(vk::ShaderStageFlags::COMPUTE))
     .then_some(SubgroupPin::Required)
+}
+
+// whether shaders may do int8 arithmetic (shaderInt8)
+fn supports_shader_int8(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut features12);
+    // SAFETY: `physical` came from this instance, and the chained struct outlives the call
+    unsafe { instance.get_physical_device_features2(physical, &mut features) };
+    features12.shader_int8 == vk::TRUE
 }
 
 // whether the device multiplies 16 x 16 x 16 f16 matrices into f32 on its matrix cores (VK_KHR_cooperative_matrix),

@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use ash::vk;
+
 use crate::{
     Buffer, Device, Error, Pipeline, PipelineCache, PipelineSpec, Recorder, Result, Timer,
 };
@@ -54,6 +56,53 @@ pub struct Sample {
 
 /// Measuring on one device: GPU time per repetition of recorded work, the per-dispatch floor beneath it, and the
 /// device's roofline, from built-in kernels.
+// Bench::check_matrix_shape's kernel and its buffers (A, B, C)
+const SHAPE_SOURCE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/shaders/checks/matrix_shape.comp"
+);
+const SHAPE_BINDINGS: usize = 3;
+
+/// The operand types [`Bench::check_matrix_shape`] multiplies: int8 into int32, or f16 into f32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatrixOperands {
+    Int8,
+    F16,
+}
+
+impl MatrixOperands {
+    // the operands' and the accumulator's component types
+    fn types(self) -> (vk::ComponentTypeKHR, vk::ComponentTypeKHR) {
+        match self {
+            Self::Int8 => (vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32),
+            Self::F16 => (vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32),
+        }
+    }
+}
+
+/// What [`Bench::check_matrix_shape`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShapeCheck {
+    /// The driver lists the shape, and it multiplies correctly.
+    Listed,
+    /// The driver does not list it, yet it builds and multiplies correctly.
+    Unlisted,
+    /// It does not build or multiplies wrongly: why.
+    Fails(String),
+}
+
+// an integer of magnitude below 2048 as f16 bits (exact)
+fn small_int_f16(v: i32) -> u16 {
+    if v == 0 {
+        return 0;
+    }
+    let sign = if v < 0 { 0x8000 } else { 0 };
+    let a = v.unsigned_abs();
+    let e = 31 - a.leading_zeros();
+    let mantissa = (a - (1 << e)) << (10 - e);
+    (sign | ((e + 15) << 10) | mantissa) as u16
+}
+
 pub struct Bench {
     device: Arc<Device>,
     timer: Timer,
@@ -222,6 +271,113 @@ impl Bench {
             .expect("variant list lock")
             .push(pipeline.clone());
         Ok(pipeline)
+    }
+
+    /// Whether one subgroup multiplies `m x k` by `k x n` matrices of `operands` correctly, and whether the driver lists
+    /// that shape: a driver's compiler may take shapes it does not list (outside the spec, so worth checking again after
+    /// a driver update). A shape the driver cannot build may also crash it; run unlisted shapes in a process of their
+    /// own.
+    pub fn check_matrix_shape(
+        &self,
+        operands: MatrixOperands,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<ShapeCheck> {
+        let features = self.device.features();
+        if !features.cooperative_matrix {
+            return Ok(ShapeCheck::Fails("no cooperative matrices".into()));
+        }
+        if operands == MatrixOperands::Int8 && !features.shader_int8 {
+            return Ok(ShapeCheck::Fails("no int8 shader arithmetic".into()));
+        }
+        let (operand, accumulator) = operands.types();
+        let listed = self.device.cooperative_matrix_shapes().iter().any(|p| {
+            (p.m, p.n, p.k) == (m, n, k)
+                && (p.a, p.b) == (operand, operand)
+                && (p.c, p.result) == (accumulator, accumulator)
+                && p.scope == vk::ScopeKHR::SUBGROUP
+        });
+        let source = std::path::Path::new(SHAPE_SOURCE);
+        let (m_s, n_s, k_s) = (m.to_string(), n.to_string(), k.to_string());
+        let subgroup = self.device.subgroup_size().to_string();
+        let mut defines = vec![
+            ("M", m_s.as_str()),
+            ("N", n_s.as_str()),
+            ("K", k_s.as_str()),
+        ];
+        defines.push(("SUBGROUP", subgroup.as_str()));
+        if operands == MatrixOperands::Int8 {
+            defines.push(("INT8", ""));
+        }
+        let spirv = match compile(source, &defines) {
+            Ok(spirv) => spirv,
+            Err(err) => return Ok(ShapeCheck::Fails(format!("compile: {err}"))),
+        };
+        let name = format!("{operands:?} {m}x{n}x{k}");
+        let pipeline = match self.pipeline(spirv, SHAPE_BINDINGS, 0, name) {
+            Ok(pipeline) => pipeline,
+            Err(err) => return Ok(ShapeCheck::Fails(format!("pipeline: {err}"))),
+        };
+        let (m, n, k) = (m as usize, n as usize, k as usize);
+        // small integers, exact as int8 and f16 and in their sums
+        let a: Vec<i32> = (0..m * k).map(|i| (i * 7 + 3) as i32 % 15 - 7).collect();
+        let b: Vec<i32> = (0..k * n).map(|i| (i * 5 + 1) as i32 % 13 - 6).collect();
+        let pack = |values: &[i32]| -> Vec<u8> {
+            match operands {
+                MatrixOperands::Int8 => values.iter().map(|&v| v as i8 as u8).collect(),
+                MatrixOperands::F16 => values
+                    .iter()
+                    .flat_map(|&v| small_int_f16(v).to_le_bytes())
+                    .collect(),
+            }
+        };
+        let (a_buf, b_buf) = (
+            Buffer::with_bytes(&self.device, &pack(&a))?,
+            Buffer::with_bytes(&self.device, &pack(&b))?,
+        );
+        let c_buf = Buffer::new(&self.device, m * n * 4)?;
+        self.device.submit(|r| {
+            pipeline.dispatch(
+                r,
+                &[a_buf.buffer, b_buf.buffer, c_buf.buffer],
+                &[],
+                [1, 1, 1],
+            );
+            Ok(())
+        })?;
+        let mut out = vec![0u8; m * n * 4];
+        c_buf.read_into(&mut out)?;
+        let got: Vec<i64> = out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&word| match operands {
+                MatrixOperands::Int8 => i64::from(i32::from_le_bytes(word)),
+                MatrixOperands::F16 => f32::from_le_bytes(word) as i64,
+            })
+            .collect();
+        let want = |r: usize, c: usize| -> i64 {
+            (0..k).map(|j| i64::from(a[r * k + j] * b[j * n + c])).sum()
+        };
+        let wrong: Vec<(usize, usize)> = (0..m * n)
+            .map(|i| (i / n, i % n))
+            .filter(|&(r, c)| got[r * n + c] != want(r, c))
+            .collect();
+        if let Some(&(r, c)) = wrong.first() {
+            return Ok(ShapeCheck::Fails(format!(
+                "wrong: {} of {} products, first ({r}, {c}): {} for {}",
+                wrong.len(),
+                m * n,
+                got[r * n + c],
+                want(r, c)
+            )));
+        }
+        Ok(if listed {
+            ShapeCheck::Listed
+        } else {
+            ShapeCheck::Unlisted
+        })
     }
 
     /// Runs work until the GPU's clocks leave their idle state (by `telemetry`, up to a few seconds), or for half a
@@ -433,6 +589,94 @@ mod tests {
         }
         if device.features().cooperative_matrix {
             assert!(!shapes.is_empty());
+        }
+        Ok(())
+    }
+
+    // every shape the driver lists multiplies correctly through the check (its ground truth), then candidates it does
+    // not list are tried: Ampere's int8 MMA takes k = 16, which NVIDIA's Vulkan driver lists only at k = 32
+    #[test]
+    fn listed_matrix_shapes_check_out_and_unlisted_ones_are_tried() -> Result<()> {
+        const UNLISTED: [(MatrixOperands, u32, u32, u32); 3] = [
+            (MatrixOperands::Int8, 16, 8, 16),
+            (MatrixOperands::Int8, 16, 16, 16),
+            (MatrixOperands::F16, 16, 8, 32),
+        ];
+        let options = crate::Options {
+            cooperative_matrix: Some(32),
+            cooperative_matrix2: true,
+            ..Default::default()
+        };
+        let device = match Device::open(0, &options) {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        if !device.features().cooperative_matrix {
+            eprintln!("skipping: no cooperative matrices");
+            return Ok(());
+        }
+        let bench = Bench::new(&device)?;
+        let mut tried = vec![];
+        for p in device.cooperative_matrix_shapes() {
+            let operands = match (p.a, p.b, p.c, p.result, p.scope) {
+                (
+                    vk::ComponentTypeKHR::SINT8,
+                    vk::ComponentTypeKHR::SINT8,
+                    c,
+                    r,
+                    vk::ScopeKHR::SUBGROUP,
+                ) if c == vk::ComponentTypeKHR::SINT32
+                    && r == c
+                    && device.features().shader_int8 =>
+                {
+                    MatrixOperands::Int8
+                }
+                (
+                    vk::ComponentTypeKHR::FLOAT16,
+                    vk::ComponentTypeKHR::FLOAT16,
+                    c,
+                    r,
+                    vk::ScopeKHR::SUBGROUP,
+                ) if c == vk::ComponentTypeKHR::FLOAT32 && r == c => MatrixOperands::F16,
+                _ => continue,
+            };
+            let check = bench.check_matrix_shape(operands, p.m, p.n, p.k)?;
+            assert_eq!(
+                check,
+                ShapeCheck::Listed,
+                "{operands:?} {}x{}x{}",
+                p.m,
+                p.n,
+                p.k
+            );
+            tried.push((operands, p.m, p.n, p.k));
+        }
+        eprintln!(
+            "{}: {} listed shapes check out",
+            device.device_name(),
+            tried.len()
+        );
+        for (operands, m, n, k) in UNLISTED.into_iter().filter(|s| !tried.contains(s)) {
+            let check = bench.check_matrix_shape(operands, m, n, k)?;
+            eprintln!("  {operands:?} {m}x{n}x{k}: {check:?}");
+        }
+        for f in device.cooperative_matrix_flexible_shapes() {
+            eprintln!(
+                "  flexible {}x{}x{} granules {:?} x {:?} + {:?} -> {:?} {:?} ({} invocations{})",
+                f.m_granularity,
+                f.n_granularity,
+                f.k_granularity,
+                f.a,
+                f.b,
+                f.c,
+                f.result,
+                f.scope,
+                f.workgroup_invocations,
+                if f.saturating { ", saturating" } else { "" }
+            );
         }
         Ok(())
     }
