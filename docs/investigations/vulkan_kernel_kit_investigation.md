@@ -314,3 +314,79 @@ Also: the Qwen4 speed log's run headings (61 of 72 dated after the commits that 
 carry their commits' times, with a note under the title.
 
 `scripts/local_ci.sh --vulkan`: 112 of 112.
+
+## Run 7 - 2026-12-10 20:29
+
+Phase 3 (R1.2 counters, R1.4 limiter verdicts), its go/no-go question: does the NVIDIA Linux driver expose hardware
+counters to Vulkan?
+
+`vulkaninfo` on the 3090 (driver 620.70.10): no `VK_KHR_performance_query` among its device extensions. Counters do not
+come through Vulkan here, as the proposal feared.
+
+Second route, Nsight Systems 2024.6 GPU metrics (sampled whatever API runs): `nsys profile --trace=vulkan
+--gpu-metrics-devices=0 --gpu-metrics-set=ga10x --gpu-metrics-frequency=100000` on the kit's roofline test. It works
+for Vulkan: GPC clock, GPU/SM active, SM issue, compute warps in flight (occupancy), unallocated warps, DRAM read and
+write throughput, PCIe RX/TX, copy engines, at 100 kHz. Maxima over the run: DRAM read 99% (the read kernel), SM issue
+99% (the FMA kernel), compute warps 96 a cycle. So the counters a limiter verdict needs exist for Vulkan work.
+
+What it lacks is attribution. A second trace (`--vulkan-gpu-workload=individual`, `VULKAN_KIT_LABELS=1`) recorded only
+API calls (`VULKAN_API`, 91 binds, 12 submits): no GPU workload ranges and no debug labels, so samples cannot be joined
+to a kernel's window. Both traces also slowed the test from ~1 s to ~57 s.
+
+Implications:
+- R1.2 on NVIDIA becomes the documented hand-off the proposal allowed: nsys GPU metrics over a bench run long enough to
+  dominate the samples, or Nsight Graphics GPU Trace (installed under /opt/nvidia) for per-dispatch counters.
+- R1.4's verdicts come from the R1.5 probes, which work on any vendor: the same kernel built with its activation reads,
+  weight reads or writes stubbed out (`kit::compile` defines), timed against the base and the roofline.
+- RADV (where `VK_KHR_performance_query` exists) is the laptop's 780M, which stays untouched; its counter path is left
+  for when that hardware is in scope.
+
+## Run 8 - 2026-12-10 20:39
+
+R1.4 and R1.5: limiter verdicts from automatic probes, checked against Run 67's answers.
+
+Added: `Bench::diagnose` over a `Subject` (a shader source, its defines and layout, the bytes a repetition reads): the
+kernel built as given and with each of `PROBES` (`PROBE_NO_W`, `PROBE_NO_X`, `PROBE_NO_Y`), timed in 3 alternated
+rounds, read against the roofline and the chained-dispatch floor. Verdict order: within 2 floors -> dispatch; at least
+75% of the read roofline -> memory; else the probe saving the most, if 10% or more -> latency on that access; else
+compute or occupancy. `mat_vec_exact_q8_0.comp` honours the three probes (`W16`, `XV` macros and a store guard).
+
+First run (`diagnose_exact_matvec`, roofline measured in each diagnosis) gave two impossible results: 4 lanes at
+8192 x 256 in 40.4 us (6.8 in Run 5) and 260 x 8192 at 557% of a roofline that had read ~64 GB/s. A rerun was clean
+except one case (9.4 against 6.7 us, the roofline 467 GB/s). Repeated rooflines in one process were stable (912 GB/s six
+times) and buffers never landed in host memory (probe: 12 rounds of 256 MB + 16 x 4 MB, none host).
+
+Cause, by probe (a 4 MB read timed after 1.5 s idle, four times, `nvidia-smi` right after):
+```
+spin 0:  3.17 us (SM 1755, mem 9751 MHz)   3.17   9.73 (SM 345, mem 810)   11.42 (SM 210, mem 405)
+spin 4:  2.87 us (SM 1965, mem 9751)       3.12  14.59 (SM 450, mem 810)   18.23 (SM 210, mem 405)
+```
+The 3090 drops to an idle state a few seconds idle (memory 405 MHz against 9751), and a short timing runs 3-6x slow. A
+15 ms spin-up per timing does not lift it: from idle, sustained FMA load took 31, 5 and 37 warm-up steps (2.1 s, 0.5 s,
+2.2 s) before the memory clock reached its maximum. The telemetry did not flag it: an idle clock sets no throttle reason.
+
+Fix: `Bench::warm_up` (FMA batches until `nvidia-smi` shows the memory clock at 90% of `clocks.max.mem` or more, up to
+5 s; 0.5 s without telemetry), run before the roofline, a comparison and a diagnosis; telemetry is now sampled right
+after each timing, and a timing taken at a slowed or idle clock (`GpuState::problem`) is retaken once warm, else
+reported. The roofline is measured once per `Bench`.
+
+Two runs from idle (8 s apart), `diagnose_exact_matvec`:
+```
+exact 8192 x 256, 1 lane a block:   8.02 / 8.06 us, 31% of read; no weights -28%, no activations -38%, no writes -1%
+  verdict: latency on activations (38%)
+exact 8192 x 256, 8 lanes a block:  8.55 / 9.61 us, 29% / 26%; no weights -15% / -14%, no activations -8%
+  verdict: latency on weights
+exact 8192 x 256, 4 lanes (shipped): 6.81 / 7.42 us, 36% / 33%; no weights -23%, no activations -15%
+  verdict: latency on weights (22-23%)
+exact 260 x 8192, 4 lanes:          6.94 / 7.31 us, 36% / 34%; no weights -26%, no activations -19%
+  verdict: latency on weights (25-26%)
+exact 16384 x 8192, 4 lanes:        175.5 / 176.3 us
+  verdict: memory, 89% of the read roofline
+```
+Against Run 67's hand probes: a lane a block's activation stub saved 41% there (9.2 -> 5.4), 38-39% here, verdict
+activations (Run 67: uncoalesced activation reads); 8 lanes: weights (Run 67: a block a lane freed the weight side). The
+shipped 4-lane kernel still waits on its weight reads at decode shapes (a quarter of its time, a third of the roofline):
+the next lever for it is more weight loads in flight a thread. The verdicts took ~10 s a run, against Run 67's probe
+builds.
+
+`scripts/local_ci.sh --vulkan`: 113 of 113 (the verdict order test added).

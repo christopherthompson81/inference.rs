@@ -22,6 +22,12 @@ A Vulkan compute runtime for writing and measuring kernels, with the defaults CU
 - **Variants without a rebuild** (also `bench`): `compile` runs `glslc` on a shader with defines now, and
   `Bench::pipeline` builds the result, so a kernel variant is a define. `Compare::serial` makes each repetition wait for
   the last, as dependent work does, where independent repetitions would overlap.
+- **Limiter verdicts** (also `bench`): `Bench::diagnose` builds a kernel as given and with each of `PROBES` defined
+  (`PROBE_NO_W`, `PROBE_NO_X`, `PROBE_NO_Y`: weights, activations or writes stubbed out, which the kernel honours in
+  its source), times them against the roofline and the dispatch floor, and names the limiter: dispatch, memory, latency
+  on one access, or compute and occupancy.
+- **Warm clocks**: timings start from a warm-up that runs until the memory clock leaves idle (by `nvidia-smi` on NVIDIA,
+  half a second elsewhere), and a timing taken at an idle or slowed clock is retaken or reported.
 - **Compiled statistics** beside each timing: with `VULKAN_KIT_STATISTICS` set, pipelines carry the driver's
   statistics (registers, local and shared memory on NVIDIA), and a comparison lists each variant's pipelines with them.
 
@@ -80,6 +86,16 @@ let comparison = bench.compare(&mut variants, &Compare { tolerance: 1e-5, ..Defa
 print!("{comparison}");
 assert!(comparison.problems.is_empty(), "{:?}", comparison.problems);
 ```
+
+## Hardware counters
+
+NVIDIA's Linux driver exposes no `VK_KHR_performance_query`, so the kit's verdicts come from the probes above. For
+counters, Nsight Systems samples them whatever API runs the work, without attributing them to a dispatch: run a bench
+long enough to fill the window, under
+`nsys profile --gpu-metrics-devices=0 --gpu-metrics-set=ga10x --gpu-metrics-frequency=100000 <test binary> <test>`
+(the set per architecture: `nsys profile --gpu-metrics-set=help`), and read DRAM read and write throughput, SM issue and
+compute warps in flight from its `GPU_METRICS` table (`nsys export --type sqlite`). Nsight Graphics' GPU Trace gives
+counters per dispatch.
 
 ## Environment
 

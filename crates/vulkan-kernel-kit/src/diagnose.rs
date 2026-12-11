@@ -1,0 +1,219 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::{Bench, GpuState, Pipeline, Recorder, Result, Roofline, Telemetry, compile};
+
+/// The probes a kernel opts into by honouring these defines in its source: each stubs out one kind of access, so the
+/// time it saves is what that access costs. Timing only; a probed kernel's results are wrong.
+pub const PROBES: [(&str, &str); 3] = [
+    ("weights", "PROBE_NO_W"),
+    ("activations", "PROBE_NO_X"),
+    ("writes", "PROBE_NO_Y"),
+];
+
+const ROUNDS: usize = 3;
+// achieved share of the read roofline from which a kernel is bandwidth bound
+const MEMORY_BOUND: f64 = 0.75;
+// a kernel within this many chained-dispatch floors of nothing is bound by dispatch and barrier cost
+const FLOOR_BOUND: f64 = 2.0;
+// a probe saving less than this share of the time leaves its access off the verdict
+const NOTABLE_SAVING: f64 = 0.1;
+
+/// A kernel's limiter, from its time against the roofline and the dispatch floor and from what each probe saves.
+#[derive(Clone, Debug)]
+pub struct Diagnosis {
+    pub ns: f64,
+    pub floor_ns: f64,
+    /// The bytes it reads a repetition over its time, against the device's read bandwidth.
+    pub read_share: f64,
+    /// The device's read bandwidth it was read against.
+    pub read_gbps: f64,
+    /// Each probe's name and GPU nanoseconds.
+    pub probes: Vec<(&'static str, f64)>,
+    pub verdict: String,
+    /// What makes its timings untrustworthy (a slowed or idle clock right after one).
+    pub problems: Vec<String>,
+}
+
+impl Diagnosis {
+    fn new(
+        ns: f64,
+        floor_ns: f64,
+        read_gbps: f64,
+        read_share: f64,
+        probes: Vec<(&'static str, f64)>,
+    ) -> Self {
+        let costliest = probes
+            .iter()
+            .map(|&(name, probe_ns)| (name, 1.0 - probe_ns / ns))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let verdict = if ns < FLOOR_BOUND * floor_ns {
+            "dispatch: within two dispatch floors; fuse it into a neighbour".to_owned()
+        } else if read_share >= MEMORY_BOUND {
+            format!("memory: {:.0}% of the read roofline", 100.0 * read_share)
+        } else {
+            match costliest {
+                Some((name, saving)) if saving >= NOTABLE_SAVING => format!(
+                    "latency on {name}: {:.0}% of the time, at {:.0}% of the read roofline; more of them in flight \
+                     a thread, or coalesced",
+                    100.0 * saving,
+                    100.0 * read_share
+                ),
+                _ => format!(
+                    "compute or occupancy: no access costs {:.0}% of the time, at {:.0}% of the read roofline",
+                    100.0 * NOTABLE_SAVING,
+                    100.0 * read_share
+                ),
+            }
+        };
+        Self {
+            ns,
+            floor_ns,
+            read_share,
+            read_gbps,
+            probes,
+            verdict,
+            problems: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for Diagnosis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "  {:.2} us, {:.0}% of read ({:.0} GB/s), floor {:.2} us",
+            self.ns / 1e3,
+            100.0 * self.read_share,
+            self.read_gbps,
+            self.floor_ns / 1e3
+        )?;
+        for (name, ns) in &self.probes {
+            write!(
+                f,
+                "; no {name} {:.2} us ({:+.0}%)",
+                ns / 1e3,
+                100.0 * (ns / self.ns - 1.0)
+            )?;
+        }
+        write!(f, "\n  verdict: {}", self.verdict)?;
+        for problem in &self.problems {
+            write!(f, "\n  PROBLEM: {problem}")?;
+        }
+        Ok(())
+    }
+}
+
+/// How [`Bench::diagnose`] builds and runs a kernel.
+pub struct Subject<'a> {
+    pub source: &'a Path,
+    pub defines: &'a [(&'a str, &'a str)],
+    pub bindings: usize,
+    pub push_bytes: u32,
+    /// The bytes a repetition reads, for its share of the roofline.
+    pub bytes: usize,
+    pub warmup: usize,
+    pub reps: usize,
+}
+
+impl Bench {
+    /// `subject`'s limiter: the kernel built as given and once with each of [`PROBES`] defined, each run by `rep` (with
+    /// the build to dispatch and the repetition's index) in alternated rounds, read against the roofline and floor.
+    pub fn diagnose(
+        &self,
+        subject: &Subject<'_>,
+        mut rep: impl FnMut(&Recorder<'_>, &Pipeline, usize) -> Result<()>,
+    ) -> Result<Diagnosis> {
+        let telemetry = Telemetry::new(self.device());
+        self.warm_up(&telemetry)?;
+        let roofline: Roofline = self.roofline()?;
+        let floor_ns = self.floor(subject.reps)?;
+        let name = subject
+            .source
+            .file_stem()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        let mut builds: Vec<(&'static str, Arc<Pipeline>)> = Vec::with_capacity(PROBES.len() + 1);
+        for (probe, define) in std::iter::once(("", "")).chain(PROBES) {
+            let mut defines = subject.defines.to_vec();
+            if !define.is_empty() {
+                defines.push((define, ""));
+            }
+            let spirv = compile(subject.source, &defines)?;
+            let label = if probe.is_empty() {
+                name.clone()
+            } else {
+                format!("{name}, no {probe}")
+            };
+            builds.push((
+                probe,
+                self.pipeline(spirv, subject.bindings, subject.push_bytes, label)?,
+            ));
+        }
+        let mut problems = Vec::new();
+        let mut times = vec![Vec::with_capacity(ROUNDS); builds.len()];
+        for round in 0..ROUNDS {
+            let mut order: Vec<usize> = (0..builds.len()).collect();
+            if round % 2 == 1 {
+                order.reverse();
+            }
+            for b in order {
+                let pipeline = &builds[b].1;
+                let mut ns = self.time(subject.warmup, subject.reps, |r, i| rep(r, pipeline, i))?;
+                let mut state = telemetry.sample();
+                if state.as_ref().and_then(GpuState::problem).is_some()
+                    && self.warm_up(&telemetry)?
+                {
+                    ns = self.time(subject.warmup, subject.reps, |r, i| rep(r, pipeline, i))?;
+                    state = telemetry.sample();
+                }
+                times[b].push(ns);
+                if let Some(problem) = state.as_ref().and_then(GpuState::problem) {
+                    problems.push(format!("round {round}, {}: {problem}", pipeline.name()));
+                }
+            }
+        }
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let ns = median(&mut times[0]);
+        let probes = builds
+            .iter()
+            .zip(times.iter_mut())
+            .skip(1)
+            .map(|((probe, _), t)| (*probe, median(t)))
+            .collect();
+        let read_share = subject.bytes as f64 / ns / roofline.read_gbps;
+        let mut diagnosis = Diagnosis::new(ns, floor_ns, roofline.read_gbps, read_share, probes);
+        diagnosis.problems = problems;
+        Ok(diagnosis)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // the verdict's order: the floor, then bandwidth, then the costliest probe, else compute
+    #[test]
+    fn verdicts_follow_the_floor_the_roofline_and_the_probes() {
+        let probes = |w, x, y| vec![("weights", w), ("activations", x), ("writes", y)];
+        let floor = Diagnosis::new(1500.0, 1000.0, 900.0, 0.1, probes(1400.0, 1400.0, 1400.0));
+        assert!(floor.verdict.starts_with("dispatch"), "{}", floor.verdict);
+        let memory = Diagnosis::new(10_000.0, 1000.0, 900.0, 0.9, probes(5000.0, 9000.0, 9900.0));
+        assert!(memory.verdict.starts_with("memory"), "{}", memory.verdict);
+        let activations =
+            Diagnosis::new(10_000.0, 1000.0, 900.0, 0.4, probes(9500.0, 6000.0, 9900.0));
+        assert!(
+            activations.verdict.starts_with("latency on activations"),
+            "{}",
+            activations.verdict
+        );
+        let compute = Diagnosis::new(10_000.0, 1000.0, 900.0, 0.2, probes(9500.0, 9600.0, 9900.0));
+        assert!(
+            compute.verdict.starts_with("compute"),
+            "{}",
+            compute.verdict
+        );
+    }
+}

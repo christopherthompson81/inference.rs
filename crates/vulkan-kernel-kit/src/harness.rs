@@ -115,7 +115,7 @@ impl Outcome {
 #[derive(Clone, Debug)]
 pub struct Comparison {
     pub outcomes: Vec<Outcome>,
-    /// The GPU's state before each timed sample, in run order, with the variant's index.
+    /// The GPU's state right after each timed sample, in run order, with the variant's index.
     pub states: Vec<(usize, Option<GpuState>)>,
     /// A failed check, a check a mutant passes, variants ordered by different barriers, a slowed clock.
     pub problems: Vec<String>,
@@ -179,6 +179,7 @@ impl Bench {
     /// GPU slowed by power or heat while sampling.
     pub fn compare(&self, variants: &mut [Variant<'_>], opts: &Compare) -> Result<Comparison> {
         let telemetry = Telemetry::new(self.device());
+        self.warm_up(&telemetry)?;
         let mut outcomes: Vec<Outcome> = variants
             .iter()
             .map(|v| Outcome {
@@ -206,20 +207,27 @@ impl Bench {
                 order.reverse();
             }
             for i in order {
-                let state = telemetry.sample();
-                if let Some(slowed) = state.as_ref().filter(|s| !s.slowed_by.is_empty()) {
-                    problems.push(format!(
-                        "round {round}, {}: clocks held down by {}",
-                        variants[i].name,
-                        slowed.slowed_by.join(", ")
-                    ));
-                }
-                states.push((i, state));
-                let sample = self.sample(
+                let mut sample = self.sample(
                     opts.warmup,
                     opts.reps,
                     &mut serialized(&mut variants[i].rep, opts.serial),
                 )?;
+                // right after the work, while its clocks still hold; a sample taken idle is taken again once warm
+                let mut state = telemetry.sample();
+                if state.as_ref().and_then(GpuState::problem).is_some()
+                    && self.warm_up(&telemetry)?
+                {
+                    sample = self.sample(
+                        opts.warmup,
+                        opts.reps,
+                        &mut serialized(&mut variants[i].rep, opts.serial),
+                    )?;
+                    state = telemetry.sample();
+                }
+                if let Some(problem) = state.as_ref().and_then(GpuState::problem) {
+                    problems.push(format!("round {round}, {}: {problem}", variants[i].name));
+                }
+                states.push((i, state));
                 let outcome = &mut outcomes[i];
                 outcome.samples.push(sample.ns);
                 (outcome.barriers, outcome.barriers_within, outcome.commands) =

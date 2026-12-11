@@ -20,6 +20,11 @@ const FMA_FLOPS_PER_ITERATION: f64 = (16 * 4 * 2) as f64;
 const ROOFLINE_WARMUP: usize = 2;
 const ROOFLINE_REPS: usize = 10;
 const FLOOR_WARMUP: usize = 16;
+// FMA dispatches (~4 ms each on a 3090) a warm-up step submits
+const SPIN_DISPATCHES: usize = 4;
+// the longest a warm-up waits for the clocks (a 3090 out of idle took 0.5-2.2 s), and how long it runs without telemetry
+const WARM_UP_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+const WARM_UP_BLIND: std::time::Duration = std::time::Duration::from_millis(500);
 // a sum the inputs never make, so the read and FMA kernels keep their work without writing
 const NEVER: u32 = 0xdead_beef;
 
@@ -58,6 +63,10 @@ pub struct Bench {
     fma: Pipeline,
     // variants built by `pipeline`, destroyed with the bench
     variants: std::sync::Mutex<Vec<Arc<Pipeline>>>,
+    // measured once, on first use
+    roofline: std::sync::OnceLock<Roofline>,
+    // what the warm-up's FMA kernel binds (written only on a sum it never makes)
+    spin_out: Arc<Buffer>,
 }
 
 /// Where [`compile`] finds `glslc`: this variable, else `glslc` on the path.
@@ -120,6 +129,11 @@ impl Bench {
             read,
             fma,
             variants: std::sync::Mutex::default(),
+            roofline: std::sync::OnceLock::new(),
+            spin_out: Arc::new(Buffer::new(
+                device,
+                FMA_GROUPS as usize * WORKGROUP as usize * 4,
+            )?),
         })
     }
 
@@ -146,6 +160,34 @@ impl Bench {
             .expect("variant list lock")
             .push(pipeline.clone());
         Ok(pipeline)
+    }
+
+    /// Runs work until the GPU's clocks leave their idle state (by `telemetry`, up to a few seconds), or for half a
+    /// second where it cannot tell; true where the clocks were seen to rise.
+    pub fn warm_up(&self, telemetry: &crate::Telemetry) -> Result<bool> {
+        let start = std::time::Instant::now();
+        loop {
+            self.device.submit(|r| {
+                for _ in 0..SPIN_DISPATCHES {
+                    let push = [FMA_ITERATIONS, NEVER];
+                    self.fma.dispatch(
+                        r,
+                        &[self.spin_out.buffer],
+                        &push_bytes(&push),
+                        [FMA_GROUPS, 1, 1],
+                    );
+                }
+                r.retain(self.spin_out.clone());
+                Ok(())
+            })?;
+            match telemetry.sample() {
+                Some(state) if state.problem().is_none() => return Ok(true),
+                Some(_) if start.elapsed() < WARM_UP_LIMIT => {}
+                Some(_) => return Ok(false),
+                None if start.elapsed() < WARM_UP_BLIND => {}
+                None => return Ok(false),
+            }
+        }
     }
 
     /// The device it measures.
@@ -217,6 +259,15 @@ impl Bench {
 
     /// The device's copy and read bandwidth and FMA rate, measured on buffers far past its caches.
     pub fn roofline(&self) -> Result<Roofline> {
+        if let Some(roofline) = self.roofline.get() {
+            return Ok(*roofline);
+        }
+        self.warm_up(&crate::Telemetry::new(&self.device))?;
+        let measured = self.measure_roofline()?;
+        Ok(*self.roofline.get_or_init(|| measured))
+    }
+
+    fn measure_roofline(&self) -> Result<Roofline> {
         let src = Arc::new(Buffer::new(&self.device, READ_BYTES)?);
         let dst = Arc::new(Buffer::new(&self.device, COPY_BYTES)?);
         let words = |bytes: usize| (bytes / 16) as u32;

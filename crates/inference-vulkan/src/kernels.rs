@@ -2676,6 +2676,65 @@ mod tests {
         Ok(())
     }
 
+    // the kit's limiter verdicts on the exact matvec, against what Run 67 of the Qwen4 speed log found by hand: a lane a
+    // block reads its activations uncoalesced (stubbing them saved ~40%), 4 lanes a block as shipped; and a large shape
+    #[test]
+    #[ignore = "benchmark"]
+    fn diagnose_exact_matvec() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const ROTATED_BYTES: usize = 64 << 20;
+        let ty = BlockType::Q8_0;
+        let bench = crate::kit::Bench::new(context.device())?;
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("shaders/mat_vec_exact_q8_0.comp");
+        for (rows, cols, lanes) in [
+            (8192, 256, 1),
+            (8192, 256, 8),
+            (8192, 256, 4),
+            (260, 8192, 4),
+            (16384, 8192, 4),
+        ] {
+            let len = len(ty, rows, cols);
+            let copies = ROTATED_BYTES.div_ceil(len).clamp(1, 16);
+            let mut pages = Pages::new(len);
+            weights(ty, pages.bytes(), rows, cols);
+            let weights = (0..copies)
+                .map(|_| Buffer::with_bytes(context.device(), &pages.bytes()[..len]).map(Arc::new))
+                .collect::<Result<Vec<_>>>()?;
+            let xs = Arc::new(Buffer::with_f32(context.device(), &vec![0.5; cols])?);
+            let y = Arc::new(Buffer::new(context.device(), rows * 4)?);
+            let lanes_define = lanes.to_string();
+            let subject = crate::kit::Subject {
+                source: &source,
+                defines: &[("LANES_PER_BLOCK", &lanes_define)],
+                bindings: crate::ops::EXACT_BINDINGS,
+                push_bytes: crate::ops::EXACT_PUSH_BYTES,
+                bytes: len + cols * 4 + rows * 4,
+                warmup: 20,
+                reps: 100,
+            };
+            let diagnosis = bench.diagnose(&subject, |raw, pipeline, i| {
+                context.wrap(raw).mat_vec_exact_on(
+                    pipeline,
+                    lanes,
+                    &crate::MatVecExact {
+                        rows,
+                        cols,
+                        x_rows: 1,
+                        weights: (&weights[i % copies], 0),
+                        x: (&xs, 0),
+                        y: &y,
+                        second: None,
+                    },
+                )
+            })?;
+            println!("exact {rows} x {cols}, {lanes} lanes a block:\n{diagnosis}");
+        }
+        Ok(())
+    }
+
     // Run 68 of the Qwen4 speed log through the kit: the shared expert's Q8_0 GLU (2 x 512 x 2048) and its down
     // projection (2048 x 512), the GLU writing its output's int8 blocks (fused) against the down projection quantizing
     // it (a dispatch and a barrier more), each repetition waiting for the last, checked against the unfused pair with a

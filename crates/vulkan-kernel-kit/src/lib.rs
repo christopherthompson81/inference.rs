@@ -7,6 +7,8 @@
 mod bench;
 mod device;
 #[cfg(feature = "bench")]
+mod diagnose;
+#[cfg(feature = "bench")]
 mod harness;
 mod memory;
 mod pipeline;
@@ -22,6 +24,8 @@ pub use device::{
     CAPTURE_TRACE_ENV, Capture, Device, DeviceSummary, Features, Options, PipelineStatistics,
     Recorder, STATISTICS_ENV, StreamScope, Teardown, WriteHook, constant_uploads, devices,
 };
+#[cfg(feature = "bench")]
+pub use diagnose::{Diagnosis, PROBES, Subject};
 #[cfg(feature = "bench")]
 pub use harness::{Check, Compare, Comparison, Outcome, Rep, Variant};
 pub use memory::{
