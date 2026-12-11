@@ -227,6 +227,16 @@ pub fn load_synthesized<T>(
     Ok((model, seen))
 }
 
+/// A builder whose every tensor is made up at the shape asked, seeded by name (the same values on any device).
+pub fn synthesized(dtype: DType, device: &Device) -> ShardedVarBuilder {
+    let backend = Synthesizing {
+        absent: Arc::default(),
+        shapes: Arc::default(),
+        seen: Arc::default(),
+    };
+    ShardedSafeTensors::wrap(backend, dtype, device.clone())
+}
+
 /// Order-independent FNV digest of tensor names, to pin which weights a loader reads.
 pub fn names_digest<'a>(names: impl IntoIterator<Item = &'a String>) -> u64 {
     names.into_iter().fold(FNV_OFFSET, |h, name| {

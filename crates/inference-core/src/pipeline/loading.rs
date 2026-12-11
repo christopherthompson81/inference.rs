@@ -690,10 +690,13 @@ impl ExpertCachePlan<'_> {
     // run in chunks)
     fn activations(&self, params: &AutoDeviceMapParams) -> Result<usize> {
         let (loader, config) = (self.sizing.loader, self.sizing.config);
-        Ok(loader
-            .mapped_max_act_size_elems(config, params)?
-            .max(loader.non_mapped_max_act_size_elems(config, params)?)
-            * self.dtype.size_in_bytes())
+        let non_mapped_dtype = loader.non_mapped_act_dtype(self.dtype, &self.devices[0]);
+        Ok(
+            (loader.mapped_max_act_size_elems(config, params)? * self.dtype.size_in_bytes()).max(
+                loader.non_mapped_max_act_size_elems(config, params)?
+                    * non_mapped_dtype.size_in_bytes(),
+            ),
+        )
     }
 
     // The tokens a paged cache sized by its context asks for, else 0

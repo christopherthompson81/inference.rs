@@ -240,6 +240,13 @@ macro_rules! qwen3vl_loader {
                     params,
                 )
             }
+            fn non_mapped_act_dtype(
+                &self,
+                dtype: DType,
+                device: &inference_tensor::Device,
+            ) -> DType {
+                inference_nn::vision::qwen3_vl::compute_dtype(device, dtype)
+            }
             fn non_mapped_max_act_size_elems(
                 &self,
                 config: &str,
