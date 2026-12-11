@@ -19,6 +19,8 @@ A Vulkan compute runtime for writing and measuring kernels, with the defaults CU
 - **Comparing** (also `bench`): `Bench::compare` times variants in alternated rounds, checks each against a reference,
   runs break probes (a mutation its check must catch), logs clocks, temperature and what slowed them (`nvidia-smi` on
   NVIDIA), and flags variants recorded with different barriers, which can look faster for that alone.
+- **Compiled statistics** beside each timing: with `VULKAN_KIT_STATISTICS` set, pipelines carry the driver's
+  statistics (registers, local and shared memory on NVIDIA), and a comparison lists each variant's pipelines with them.
 
 It knows buffers, streams, pipelines and timings. Kernels and their shaders belong to its users.
 
@@ -84,6 +86,7 @@ assert!(comparison.problems.is_empty(), "{:?}", comparison.problems);
 | `VULKAN_KIT_HOST_PHASES` | Host recording time per phase, printed every 5 s |
 | `VULKAN_KIT_LABELS` | A debug label per dispatch, named after its pipeline, for an external GPU profiler |
 | `VULKAN_KIT_CAPTURE_TRACE` | Print each host upload or wait inside a capture with its backtrace |
+| `VULKAN_KIT_STATISTICS` | Pipelines carry the driver's compiled statistics (`Pipeline::statistics`), listed in comparisons |
 
 ## Tests
 

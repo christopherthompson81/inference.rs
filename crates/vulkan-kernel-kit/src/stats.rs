@@ -27,7 +27,34 @@ pub struct Executable {
     pub statistics: Vec<Statistic>,
 }
 
+// NVIDIA's "Local Memory Size" carries this bit above the bytes (seen on the 3090 for every pipeline)
+const NVIDIA_LOCAL_MEMORY_FLAG: u64 = 1 << 36;
+
 impl Executable {
+    /// Its statistics in one line: registers, local (spilled) and shared memory where the driver names them, else every
+    /// numeric statistic.
+    pub fn summary(&self) -> String {
+        let local = self
+            .number("Local Memory Size")
+            .map(|bytes| bytes & !NVIDIA_LOCAL_MEMORY_FLAG);
+        match (
+            self.number("Register Count"),
+            local,
+            self.number("Shared Memory Size"),
+        ) {
+            (Some(registers), Some(local), Some(shared)) => {
+                format!("{registers} registers, {local} B local, {shared} B shared")
+            }
+            _ => self
+                .statistics
+                .iter()
+                .filter(|stat| stat.number.is_some())
+                .map(|stat| format!("{} {}", stat.name, stat.value))
+                .collect::<Vec<_>>()
+                .join(", "),
+        }
+    }
+
     /// The statistic named `name`, as a number.
     pub fn number(&self, name: &str) -> Option<u64> {
         self.statistics
@@ -214,38 +241,48 @@ unsafe fn pipeline(
             Ok(pipelines) => pipelines[0],
             Err((_, err)) => return Ok(Err(err)),
         };
-        let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
-        let read = props
-            .get_pipeline_executable_properties(&info)
-            .and_then(|executables| {
-                executables
-                    .iter()
-                    .enumerate()
-                    .map(|(index, executable)| {
-                        let which = vk::PipelineExecutableInfoKHR::default()
-                            .pipeline(pipeline)
-                            .executable_index(index as u32);
-                        let statistics = props
-                            .get_pipeline_executable_statistics(&which)?
-                            .iter()
-                            .map(|stat| {
-                                let (value, number) = stat_value(stat);
-                                Statistic {
-                                    name: text(stat.name_as_c_str()),
-                                    value,
-                                    number,
-                                }
-                            })
-                            .collect();
-                        Ok(Executable {
-                            name: text(executable.name_as_c_str()),
-                            subgroup_size: executable.subgroup_size,
-                            statistics,
-                        })
-                    })
-                    .collect::<std::result::Result<Vec<_>, vk::Result>>()
-            });
+        let read = executables(props, pipeline);
         device.destroy_pipeline(pipeline, None);
         Ok(Ok(read?))
+    }
+}
+
+/// The executables `pipeline` compiled into, with their statistics.
+/// # Safety
+/// `pipeline` is live, from the device `props` was made for, and was created with statistics capture on.
+pub(crate) unsafe fn executables(
+    props: &ash::khr::pipeline_executable_properties::Device,
+    pipeline: vk::Pipeline,
+) -> std::result::Result<Vec<Executable>, vk::Result> {
+    let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
+    // SAFETY: the caller's contract
+    unsafe {
+        props
+            .get_pipeline_executable_properties(&info)?
+            .iter()
+            .enumerate()
+            .map(|(index, executable)| {
+                let which = vk::PipelineExecutableInfoKHR::default()
+                    .pipeline(pipeline)
+                    .executable_index(index as u32);
+                let statistics = props
+                    .get_pipeline_executable_statistics(&which)?
+                    .iter()
+                    .map(|stat| {
+                        let (value, number) = stat_value(stat);
+                        Statistic {
+                            name: text(stat.name_as_c_str()),
+                            value,
+                            number,
+                        }
+                    })
+                    .collect();
+                Ok(Executable {
+                    name: text(executable.name_as_c_str()),
+                    subgroup_size: executable.subgroup_size,
+                    statistics,
+                })
+            })
+            .collect()
     }
 }

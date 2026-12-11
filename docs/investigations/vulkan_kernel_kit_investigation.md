@@ -165,3 +165,51 @@ Findings:
 
 `scripts/local_ci.sh --vulkan`: 111 of 111. Left in phase 2: R1.6's compiler statistics beside each variant's timing,
 and the success replay of Runs 65, 67 and 68-70.
+
+## Run 4 - 2026-12-10 23:30
+
+Phase 2, R1.6. Question: can each variant's timing carry the compiler's view of its kernels (registers, spills, shared
+memory) without a second device build, and is Run 3's int8 timing fair once its quantize is paid?
+
+What was added: `VULKAN_KIT_STATISTICS` enables VK_KHR_pipeline_executable_properties on the device where it is
+supported (`Features::statistics`); pipelines are then built with statistics capture and keep the driver's executables
+(`Pipeline::statistics`). A recorder notes each pipeline with statistics it dispatches, once (`Recorder::pipelines`;
+nothing is noted, and no lock taken, without the variable), and `Bench::sample` and `compare` carry them, printed under
+each variant by `Executable::summary`. This covers cooperative-matrix and subgroup-pinned pipelines as built, which the
+separate-device `pipeline_statistics` could not.
+
+Finding: NVIDIA's "Local Memory Size" reads 68719476736 (2^36) for every pipeline on the 3090. A probe shader with a
+dynamically indexed 512-float private array read 68719478784, 2^36 + 2048: the low bits are the spilled bytes, and bit 36
+is a flag. `summary` masks it.
+
+Run 3's int8 variant now rewrites the activations each repetition (as do the exact one and the probe), so the
+int8 path pays its quantize as a decode step does. Command: `VULKAN_KIT_STATISTICS=1 cargo nextest run -p
+inference-vulkan --features vulkan,vulkan-kernel-kit/device-tests --no-capture --run-ignored only -E
+'test(exact_and_int8)'`.
+
+```
+Q8_0 2048 x 2048 (4.5 MB, 16 copies):
+  exact (f32 activations)          14.50 us  x1.000  spread  3.4%  2.0 barriers 2.0 commands a rep, error 1.141e-7
+    mat_vec_exact_q8_0: 39 registers, 0 B local, 1024 B shared
+  int8 activations                 13.38 us  x0.923  spread  1.2%  3.0 barriers 3.0 commands a rep, error 4.067e-3
+    quantize_q8_1: 63 registers, 0 B local, 0 B shared
+    mat_vecs_q8_0: 67 registers, 0 B local, 256 B shared
+Q8_0 4096 x 2048:  exact 23.34 us, int8 18.88 us (x0.809)
+Q8_0 2048 x 4096:  exact 21.20 us, int8 20.53 us (x0.969; mat_vecs_long_q8_0, 64 registers, 512 B shared)
+Q8_0 512 x 2048:   exact  8.19 us, int8 10.33 us (x1.261)
+```
+
+(Each also printed the probe caught, clocks 1755 MHz at 44-47 C, and the barrier warning: int8 records 3 barriers a
+repetition to exact's 2. Here the warning names a real dependency, the quantize before the matvec, not a dropped one; the
+harness cannot tell which, so it warns and the reader decides.)
+
+Findings:
+- Run 3's 1.3-1.5x int8 lead was mostly its cached quantize. Paid each time, int8 leads by 3-19% at 2048-4096 rows and
+  loses by 26% at 512 rows: a separate quantize dispatch and its barrier cost ~3 us here, more than a small matvec's
+  bytes save. The exact matvec, which needs no quantize, is the better kernel for the small projections at decode.
+- Neither kernel spills; the int8 matvec holds 67 registers to the exact one's 39.
+- The repetition's update itself adds ~3 us to both (the copy and its barrier): what a decode step pays where the
+  activations come from the step before is a dispatch's barrier, not an update, so absolute times here run high; the
+  ratio is the fair part.
+
+`scripts/local_ci.sh --vulkan`: 112 of 112 (the statistics test added). Left in phase 2: the success replay.

@@ -2567,7 +2567,8 @@ mod tests {
 
     // Qwen4's decode matvecs over its 2048-wide hidden state: the exact Q8_0 matvec (f32 activations) against the
     // int8-activation one, each checked against the CPU, with a break probe (activations one float off) the check
-    // must catch; weights rotated past L2
+    // must catch; weights rotated past L2, activations rewritten each repetition as a decode step does (so the int8
+    // one quantizes them each time)
     #[test]
     #[ignore = "benchmark"]
     fn exact_and_int8_matvecs_compare_at_qwen4_shapes() -> Result<()> {
@@ -2595,6 +2596,11 @@ mod tests {
             let expected = reference(ty, &pages.bytes()[..len], rows, cols, &x[..cols]);
             let scale = expected.iter().fold(0.0f64, |m, v| m.max(v.abs()));
             let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+            let x_bytes: Vec<u8> = x[..cols].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let rewrite = |r: &Recorder<'_>| {
+                r.update(xs.buffer, 0, &x_bytes);
+                r.retain(xs.clone());
+            };
             let outs = (0..3)
                 .map(|_| Buffer::new(context.device(), rows * 4).map(Arc::new))
                 .collect::<Result<Vec<_>>>()?;
@@ -2611,6 +2617,7 @@ mod tests {
                     .fold(0.0, f64::max))
             };
             let exact = |r: &Recorder<'_>, i: usize, x_at: usize, y: &Arc<Buffer>| {
+                rewrite(r);
                 r.mat_vec_exact(&crate::MatVecExact {
                     rows,
                     cols,
@@ -2631,7 +2638,9 @@ mod tests {
                 })
                 .checked(|| error(&outs[0])),
                 crate::kit::Variant::new("int8 activations", |raw, i| {
-                    context.wrap(raw).mat_vec(&MatVec {
+                    let r = context.wrap(raw);
+                    rewrite(&r);
+                    r.mat_vec(&MatVec {
                         ty,
                         weights: &as_bound[i % copies],
                         rows,

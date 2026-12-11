@@ -16,6 +16,8 @@ pub struct Pipeline {
     name: &'static str,
     // bit b: binding b's buffer may be written (its block not decorated NonWritable)
     writes: u64,
+    // the driver's statistics, under STATISTICS_ENV
+    statistics: Option<std::sync::Arc<[crate::Executable]>>,
 }
 
 // VkPipelineCacheHeaderVersionOne: header length, version, vendor, device (u32 each), then the cache UUID
@@ -148,7 +150,12 @@ impl PipelineCache {
     /// Every spec's pipeline, in order, built across the machine's cores: the driver compiles each one on the calling
     /// thread.
     pub fn build_all(&self, device: &Device, specs: &[PipelineSpec]) -> Result<Vec<Pipeline>> {
-        Pipeline::build_all(device.raw(), self.cache, specs)
+        Pipeline::build_all(
+            device.raw(),
+            device.executable_properties.as_ref(),
+            self.cache,
+            specs,
+        )
     }
 
     /// Writes the cache back where it grew (best effort: a read-only cache only costs the next run its compile),
@@ -224,6 +231,7 @@ impl Pipeline {
     // every spec's pipeline, in order, built across the machine's cores through `cache`
     fn build_all(
         device: &ash::Device,
+        props: Option<&ash::khr::pipeline_executable_properties::Device>,
         cache: vk::PipelineCache,
         specs: &[PipelineSpec],
     ) -> Result<Vec<Self>> {
@@ -241,7 +249,7 @@ impl Pipeline {
                             let Some(spec) = specs.get(index) else {
                                 break out;
                             };
-                            out.push((index, Self::build(device, cache, spec)));
+                            out.push((index, Self::build(device, props, cache, spec)));
                         }
                     })
                 })
@@ -261,7 +269,12 @@ impl Pipeline {
 
     // its subgroups `subgroup` invocations wide when given (VK_EXT_subgroup_size_control); vkCreateComputePipelines
     // synchronizes the cache itself
-    fn build(device: &ash::Device, cache: vk::PipelineCache, spec: &PipelineSpec) -> Result<Self> {
+    fn build(
+        device: &ash::Device,
+        props: Option<&ash::khr::pipeline_executable_properties::Device>,
+        cache: vk::PipelineCache,
+        spec: &PipelineSpec,
+    ) -> Result<Self> {
         let PipelineSpec {
             spirv,
             bindings,
@@ -326,12 +339,21 @@ impl Pipeline {
             let created = device.create_compute_pipelines(
                 cache,
                 &[vk::ComputePipelineCreateInfo::default()
+                    .flags(if props.is_some() {
+                        vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
+                    } else {
+                        vk::PipelineCreateFlags::empty()
+                    })
                     .stage(stage)
                     .layout(layout)],
                 None,
             );
             device.destroy_shader_module(module, None);
             let pipeline = created.map_err(|(_, err)| err)?[0];
+            // a driver that will not report them leaves the pipeline without
+            let statistics = props
+                .and_then(|props| crate::stats::executables(props, pipeline).ok())
+                .map(Into::into);
             Ok(Self {
                 set_layout,
                 layout,
@@ -340,6 +362,7 @@ impl Pipeline {
                 push_bytes,
                 name,
                 writes,
+                statistics,
             })
         }
     }
@@ -465,11 +488,25 @@ impl Pipeline {
             }
         }
         recorder.dispatches.set(recorder.dispatches.get() + 1);
+        if let Some(statistics) = &self.statistics {
+            let mut seen = recorder.pipelines.borrow_mut();
+            if !seen
+                .iter()
+                .any(|(_, s)| std::sync::Arc::ptr_eq(s, statistics))
+            {
+                seen.push((self.name, statistics.clone()));
+            }
+        }
         crate::stream::count_phase_dispatch();
         recorder.profile(self.name);
     }
 
     /// The name it was built with.
+    /// The driver's statistics for what it compiled, where [`crate::STATISTICS_ENV`] asked for them.
+    pub fn statistics(&self) -> Option<&[crate::Executable]> {
+        self.statistics.as_deref()
+    }
+
     pub fn name(&self) -> &'static str {
         self.name
     }
