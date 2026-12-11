@@ -48,6 +48,18 @@ const uint MAX_SUBGROUPS = THREADS / 8;
 
 shared float partial[MAX_M][MAX_SUBGROUPS];
 
+// the kit's limiter probes (timing only, results wrong): weights, activations or outputs stubbed out
+#ifdef PROBE_NO_W
+#define W16(second, at) uint((at) * 2654435761u >> 16)
+#else
+#define W16(second, at) uint((second) ? w2[at] : w[at])
+#endif
+#ifdef PROBE_NO_X
+#define XV(at) vec4(float((at) & 7u))
+#else
+#define XV(at) x[at]
+#endif
+
 float lo(uint pair) {
     return float(int(pair << 24) >> 24);
 }
@@ -57,6 +69,12 @@ float hi(uint pair) {
 }
 
 void store(bool second, uint m, uint out_rows, uint row, float total) {
+#ifdef PROBE_NO_Y
+    // a sum no input makes, so the work stays live
+    if (total != uintBitsToFloat(pc.group_rows | 0x7f800000u)) {
+        return;
+    }
+#endif
     if (second) {
         // hyper_main.glsl's INJECT_WEIGHTS, written alike so the results match it
         if (pc.second_scale != 0.0) {
@@ -89,11 +107,11 @@ void main() {
     }
     for (uint b = lt / LANES_PER_BLOCK; live && b < blocks; b += row_threads / LANES_PER_BLOCK) {
         uint at = (second ? pc.w2_off : pc.w_off) + (row * blocks + b) * BLOCK_U16;
-        float d = unpackHalf2x16(uint(second ? w2[at] : w[at])).x;
+        float d = unpackHalf2x16(W16(second, at)).x;
         [[unroll]] for (uint j = 0; j < LANE_VEC4S; j++) {
             uint v = sub * LANE_VEC4S + j;
-            uint p0 = uint(second ? w2[at + 1 + 2 * v] : w[at + 1 + 2 * v]);
-            uint p1 = uint(second ? w2[at + 2 + 2 * v] : w[at + 2 + 2 * v]);
+            uint p0 = W16(second, at + 1 + 2 * v);
+            uint p1 = W16(second, at + 2 + 2 * v);
             vec4 q = vec4(lo(p0), hi(p0), lo(p1), hi(p1)) * d;
             uint xv = b * (QK / 4) + v;
             // constant bounds, so the accumulators stay in registers
@@ -101,7 +119,7 @@ void main() {
                 if (m >= pc.x_rows) {
                     break;
                 }
-                acc[m] += dot(q, x[pc.x_off + m * (pc.cols / 4) + xv]);
+                acc[m] += dot(q, XV(pc.x_off + m * (pc.cols / 4) + xv));
             }
         }
     }

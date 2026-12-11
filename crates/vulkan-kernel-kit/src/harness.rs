@@ -78,6 +78,8 @@ pub struct Outcome {
     pub samples: Vec<f64>,
     /// Barriers and commands a repetition records.
     pub barriers: f64,
+    /// Of `barriers`, those within a repetition; the rest are between repetitions.
+    pub barriers_within: f64,
     pub commands: f64,
     pub error: Option<f64>,
     /// The pipelines it dispatched, with the driver's statistics (under [`crate::STATISTICS_ENV`]).
@@ -89,6 +91,11 @@ impl Outcome {
         let mut sorted = self.samples.clone();
         sorted.sort_by(f64::total_cmp);
         sorted.get(sorted.len() / 2).copied().unwrap_or(f64::NAN)
+    }
+
+    /// Barriers a repetition waits on for the one before.
+    pub fn between(&self) -> f64 {
+        self.barriers - self.barriers_within
     }
 
     /// The samples' range as a fraction of the median.
@@ -108,7 +115,7 @@ impl Outcome {
 #[derive(Clone, Debug)]
 pub struct Comparison {
     pub outcomes: Vec<Outcome>,
-    /// The GPU's state before each timed sample, in run order, with the variant's index.
+    /// The GPU's state right after each timed sample, in run order, with the variant's index.
     pub states: Vec<(usize, Option<GpuState>)>,
     /// A failed check, a check a mutant passes, variants ordered by different barriers, a slowed clock.
     pub problems: Vec<String>,
@@ -132,11 +139,13 @@ impl std::fmt::Display for Comparison {
             let ratio = base.map_or(1.0, |b| o.median() / b);
             writeln!(
                 f,
-                "  {:<28} {:>9.2} us  x{ratio:.3}  spread {:>4.1}%  {:.1} barriers {:.1} commands a rep{error}",
+                "  {:<28} {:>9.2} us  x{ratio:.3}  spread {:>4.1}%  barriers {:.1} within + {:.1} between, {:.1} \
+                 commands a rep{error}",
                 o.name,
                 o.median() / 1e3,
                 100.0 * o.spread(),
-                o.barriers,
+                o.barriers_within,
+                o.between(),
                 o.commands,
             )?;
             for (name, executables) in &o.pipelines {
@@ -170,6 +179,7 @@ impl Bench {
     /// GPU slowed by power or heat while sampling.
     pub fn compare(&self, variants: &mut [Variant<'_>], opts: &Compare) -> Result<Comparison> {
         let telemetry = Telemetry::new(self.device());
+        self.warm_up(&telemetry)?;
         let mut outcomes: Vec<Outcome> = variants
             .iter()
             .map(|v| Outcome {
@@ -177,6 +187,7 @@ impl Bench {
                 mutant: v.mutant,
                 samples: Vec::with_capacity(opts.rounds),
                 barriers: 0.0,
+                barriers_within: 0.0,
                 commands: 0.0,
                 error: None,
                 pipelines: Vec::new(),
@@ -196,23 +207,31 @@ impl Bench {
                 order.reverse();
             }
             for i in order {
-                let state = telemetry.sample();
-                if let Some(slowed) = state.as_ref().filter(|s| !s.slowed_by.is_empty()) {
-                    problems.push(format!(
-                        "round {round}, {}: clocks held down by {}",
-                        variants[i].name,
-                        slowed.slowed_by.join(", ")
-                    ));
-                }
-                states.push((i, state));
-                let sample = self.sample(
+                let mut sample = self.sample(
                     opts.warmup,
                     opts.reps,
                     &mut serialized(&mut variants[i].rep, opts.serial),
                 )?;
+                // right after the work, while its clocks still hold; a sample taken idle is taken again once warm
+                let mut state = telemetry.sample();
+                if state.as_ref().and_then(GpuState::problem).is_some()
+                    && self.warm_up(&telemetry)?
+                {
+                    sample = self.sample(
+                        opts.warmup,
+                        opts.reps,
+                        &mut serialized(&mut variants[i].rep, opts.serial),
+                    )?;
+                    state = telemetry.sample();
+                }
+                if let Some(problem) = state.as_ref().and_then(GpuState::problem) {
+                    problems.push(format!("round {round}, {}: {problem}", variants[i].name));
+                }
+                states.push((i, state));
                 let outcome = &mut outcomes[i];
                 outcome.samples.push(sample.ns);
-                (outcome.barriers, outcome.commands) = (sample.barriers, sample.commands);
+                (outcome.barriers, outcome.barriers_within, outcome.commands) =
+                    (sample.barriers, sample.barriers_within, sample.commands);
                 outcome.pipelines = sample.pipelines;
                 if round == 0 {
                     outcome.error = variants[i]
@@ -240,10 +259,14 @@ impl Bench {
         let timed: Vec<&Outcome> = outcomes.iter().filter(|o| !o.mutant).collect();
         if let Some(first) = timed.first() {
             for o in &timed[1..] {
-                if (o.barriers - first.barriers).abs() > BARRIER_SLACK {
+                // within a repetition, more barriers are more steps (a quantize before a matvec), part of what is
+                // timed; between repetitions, fewer let one overlap the next where the other waits
+                let (between, first_between) = (o.between(), first.between());
+                if (between - first_between).abs() > BARRIER_SLACK {
                     problems.push(format!(
-                        "{} records {:.1} barriers a rep, {} {:.1}: one may be faster for its ordering alone",
-                        o.name, o.barriers, first.name, first.barriers
+                        "{} waits on {between:.1} barriers between repetitions, {} on {first_between:.1}: one may \
+                         overlap its next repetition where the other waits (Compare::serial makes all wait)",
+                        o.name, first.name
                     ));
                 }
             }
