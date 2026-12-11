@@ -1971,3 +1971,25 @@ Shipped gated to the shapes it won: 6-8 rows and weights of at least `MVC_MIN_VA
 6144 x 5120 lost). The tests' small weights no longer reach it, so the raw test gained an 8193 x 5120 IQ4_KS case
 (5, 6, 8 rows) and `vulkan_matrix_core_glu_matvec_matches_its_projections` covers the GLU build at that size; the two
 break probes above, rerun, fail exactly those tests.
+
+### Run 76 - 2026-12-10 23:07 (desktop: RTX 3090)
+
+**Question:** what the host does in the ~17 ms a step the GPU waits (Run 71). `perf record -F 999 -p <server>` for 15 s
+of the recipe A + DFlash 2 decode on Vulkan, by thread, library and symbol.
+
+**Found:** samples by thread and library: our thread 21.8% in our code, 23.6% in `libnvidia-gpucomp` (the driver's
+shader compiler), 4.5% `libnvidia-glcore`; the driver's `[vkrt] Analysis` thread 46% (libc, vdso, glcore). Our
+code's top symbol, 14.5% of all samples: `select_nth_unstable_by` in `inference_drafters::dflash::topk_rows`.
+On Vulkan it read each draft row's whole vocabulary (248K floats) to the host and partially sorted it (CUDA has a
+device top-k there). The Vulkan backend's `ranked_top_k` (the device's sorted top-128, CUDA's packed layout) now
+serves it: `vulkan_topk_rows_match_the_cpu` (break probe: ids read a slot off fails), `inference-drafters` gains a
+`vulkan` feature and joins `--vulkan`'s packages.
+
+**Measured:** alternated twice: 46.5 / 45.8 against 32.5 / 32.2 tok/s (+42%), mean accept len 3.04 / 2.77.
+
+Greedy text: plain decode is identical across these builds; speculative decode left it after 80 characters before
+the verify matvec (Run 75), matched it for all 893 with it, and leaves it after 348 with the device top-k (its
+sorted candidates draft differently). No Vulkan build keeps speculative greedy equal to plain greedy: which kernels
+a verify's rows take moves with the drafts. Open, separately.
+
+**Next:** profile again; the driver's compiler time on our thread (23.6%) during steady decode is the next lead.
