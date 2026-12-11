@@ -1993,3 +1993,38 @@ sorted candidates draft differently). No Vulkan build keeps speculative greedy e
 a verify's rows take moves with the drafts. Open, separately.
 
 **Next:** profile again; the driver's compiler time on our thread (23.6%) during steady decode is the next lead.
+
+### Run 77 - 2026-12-10 23:58 (desktop: RTX 3090)
+
+**Question:** why `vulkan_raw_gguf_matmuls_match_the_dequantized_weight` failed in two of six full `--vulkan` runs
+(IQ4_NL batch 1, then batch 8), passing alone.
+
+**Found:** four copies at a time reproduce it: 1 of 24 on this branch, 5 of 48 at #1215's merge (d885af021). The
+test came in with #1215, so it predates today's kernels. It fails IQ4_NL, IQ4_XS and IQ4_KS alike, at batches 1 to 8,
+always with errors near 5e-4 against the int8-rounded product and 5e-3 against the f16 one.
+
+Printing the bad outputs showed one activation row's outputs, all or most of them, off by about 1e-4 of their value
+(57 of 504 = row 4 of 63; 60 of 315; about 5000 of 8193 on the large shape): one activation value rounding to the
+other int8 neighbour. `quantize_q8_1` rounds `x * (1 / d)`; the test rounded `x / d` from unseeded `randn`.
+
+Dead ends:
+- Sync validation (the system Khronos layer, older than our extensions) reported no hazard on a failing run.
+- Filling the IQ4 table in the short-row matvec (`SHORT_ROWS` skips `type_shared_init`) changed nothing: only
+  Q6_K takes that path.
+- Matching the reference to `x * (1 / d)` still failed 16 of 120: NVIDIA's `1.0 / d` is an approximate
+  reciprocal, so the last bit near a half cannot be mirrored on the host.
+
+**Fix (the test):** activations are whole multiples of a power-of-two block scale with a +-127 in every block, so
+int8 blocks and f16 both hold them exactly and one exact product is the reference. The per-kernel bars stay: int8 1e-5,
+f16 1e-3. Results: 0 failures in 120 four-way runs; a break probe (one IQ4_NL table entry 53 -> 54) fails at once
+(4e-3).
+
+Run 75's "batch 2 at 2.5e-4 after wiring mvc" was most likely this flake, not the kernel route: batch 2 never takes
+the matrix-core matvec, and its bar did not change.
+
+**Open:** one full run aborted with `malloc(): unsorted double linked list corrupted` in
+`qwen4exp_text_tiny::flash_next_vulkan_kv_on_host_decodes_as_in_vram`. Since then:
+- 88 isolated runs did not reproduce it, 64 of them eight at a time with `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`.
+- Six more full runs did not reproduce it either.
+
+That is 1 of 12 full runs today. Still unexplained: the host-K/V path has had use-after-frees before (#1190, #1192).

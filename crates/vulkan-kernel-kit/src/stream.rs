@@ -203,6 +203,79 @@ pub(crate) struct Profiled {
     pub(crate) host: f64,
 }
 
+// bytes the host read back from the device and wrote to it, a count and the largest each, for the profile's report:
+// a step's readback of a whole tensor shows here where the GPU timings cannot
+struct TransferCount {
+    bytes: std::sync::atomic::AtomicU64,
+    count: std::sync::atomic::AtomicU64,
+    largest: std::sync::atomic::AtomicU64,
+}
+
+impl TransferCount {
+    const fn new() -> Self {
+        Self {
+            bytes: std::sync::atomic::AtomicU64::new(0),
+            count: std::sync::atomic::AtomicU64::new(0),
+            largest: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn note(&self, bytes: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !profile_on() {
+            return;
+        }
+        self.bytes.fetch_add(bytes as u64, Relaxed);
+        self.count.fetch_add(1, Relaxed);
+        self.largest.fetch_max(bytes as u64, Relaxed);
+    }
+
+    // bytes, count and largest since the last take
+    fn take_counts(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.bytes.swap(0, Relaxed),
+            self.count.swap(0, Relaxed),
+            self.largest.swap(0, Relaxed),
+        )
+    }
+
+    // "N MB in K (largest L MB)", the window's, reset
+    fn take(&self) -> String {
+        let (bytes, count, largest) = self.take_counts();
+        let mb = |b: u64| b as f64 / 1e6;
+        format!(
+            "{:.1} MB in {count} (largest {:.2} MB)",
+            mb(bytes),
+            mb(largest)
+        )
+    }
+}
+
+static READ_BACK: TransferCount = TransferCount::new();
+static UPLOADED: TransferCount = TransferCount::new();
+
+fn profile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(PROFILE_ENV).is_some())
+}
+
+/// Bytes, count and largest the host read back and uploaded since the profile last reported them, reset.
+#[cfg(all(test, feature = "device-tests"))]
+pub(crate) fn take_transfers() -> [(u64, u64, u64); 2] {
+    [READ_BACK.take_counts(), UPLOADED.take_counts()]
+}
+
+/// Counts bytes the host read from device-visible memory, while profiling.
+pub(crate) fn note_read(bytes: usize) {
+    READ_BACK.note(bytes);
+}
+
+/// Counts bytes the host wrote to device-visible memory (in place, or inline in a command buffer), while profiling.
+pub(crate) fn note_upload(bytes: usize) {
+    UPLOADED.note(bytes);
+}
+
 // host ns spent blocked on the GPU (fence and semaphore waits) since the last profile print
 static BLOCKED_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -410,6 +483,11 @@ impl Profile {
                 "  idle between batches {:.1} ms ({})",
                 idle / 1e6,
                 buckets.join(", ")
+            );
+            eprintln!(
+                "  host transfers: read back {}, uploaded {}",
+                READ_BACK.take(),
+                UPLOADED.take()
             );
             for ((name, shape), (count, ns, macs, waited, host)) in rows {
                 // two operations a multiply-add

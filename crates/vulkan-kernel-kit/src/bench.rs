@@ -401,6 +401,44 @@ mod tests {
         Ok(())
     }
 
+    // under PROFILE_ENV the host's reads and writes of device memory are counted, and a copy is a row of its own rather
+    // than time charged to the next dispatch
+    #[test]
+    fn a_profile_counts_host_transfers_and_times_copies_apart() -> Result<()> {
+        const BYTES: usize = 1 << 20;
+        // SAFETY: nextest runs each test in a process of its own, and nothing else reads the environment here
+        unsafe { std::env::set_var(crate::PROFILE_ENV, "1") };
+        let device = match Device::new() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        let mut buffer = Buffer::new(&device, BYTES)?;
+        buffer.write(0, &vec![7u8; BYTES])?;
+        let back = buffer.read()?;
+        assert!(back.iter().all(|&b| b == 7));
+        let [(read, reads, largest_read), (uploaded, uploads, _)] = crate::stream::take_transfers();
+        assert!(
+            read >= BYTES as u64 && largest_read >= BYTES as u64,
+            "{read} bytes in {reads}"
+        );
+        assert!(
+            uploaded >= BYTES as u64 && uploads >= 1,
+            "{uploaded} bytes in {uploads}"
+        );
+        if !buffer.is_mapped() {
+            let rows = device.take_profile()?;
+            assert!(
+                rows.iter()
+                    .any(|&(name, count, _)| name == "copy" && count >= 2),
+                "{rows:?}"
+            );
+        }
+        Ok(())
+    }
+
     // under STATISTICS_ENV a timing names the pipelines it dispatched, with the driver's statistics where it gives them
     #[test]
     fn statistics_follow_the_pipelines_a_timing_dispatched() -> Result<()> {
