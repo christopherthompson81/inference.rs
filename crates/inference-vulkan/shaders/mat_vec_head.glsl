@@ -69,9 +69,11 @@ layout(push_constant) uniform PushConstants {
     // where the blocks' (d, d * sum q) start, in vec2s (the packed words come first in the same buffer)
     uint s_off;
 #ifdef GLU
-    // `w2` as `w_base`, and the GLU's MapOp number
+    // `w2` as `w_base`, the GLU's MapOp number, and each weight's tensor-wide scale (NVFP4's second level; else 1)
     uint w2_base;
     uint act;
+    float gate_scale;
+    float up_scale;
 #endif
 #ifdef Q8_OUT
     // where y's blocks' (d, d * sum q) start in their buffer, in vec2s

@@ -36,9 +36,11 @@ layout(push_constant) uniform PushConstants {
     // activation rows, at most 8; `x` holds 8 from x_base
     uint m;
 #ifdef GLU
-    // `w2` as `w_base`, and the GLU's MapOp number
+    // `w2` as `w_base`, the GLU's MapOp number, and each weight's tensor-wide scale (NVFP4's second level; else 1)
     uint w2_base;
     uint act;
+    float gate_scale;
+    float up_scale;
 #endif
 } pc;
 

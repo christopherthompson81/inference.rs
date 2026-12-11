@@ -3112,6 +3112,56 @@ fn vulkan_fp8_checkpoint_linears_run_as_q8_0() -> inference_tensor::Result<()> {
     Ok(())
 }
 
+// a gate and up loaded as the models load them (column-parallel FP8, kept as Q8_0) reach the fused GLU matvec
+#[test]
+fn vulkan_column_parallel_checkpoint_linears_fuse_their_glu() -> inference_tensor::Result<()> {
+    use inference_quant::GluActivationType;
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    const ROWS: usize = 64;
+    const COLS: usize = 256;
+    const TOLERANCE: f32 = 1e-4;
+    let cpu = Device::Cpu;
+    let weight = |seed: usize| -> inference_tensor::Result<Tensor> {
+        let values = (0..ROWS * COLS)
+            .map(|i| ((i * 2_654_435_761 + seed) % 33) as f32 / 8.0 - 2.0)
+            .collect();
+        Tensor::from_vec(values, (ROWS, COLS), &cpu)?.to_dtype(DType::F8E4M3)
+    };
+    let mut tensors = HashMap::new();
+    for (name, seed) in [("gate", 3), ("up", 4)] {
+        tensors.insert(format!("{name}.weight"), weight(seed)?);
+        tensors.insert(format!("{name}.weight_scale"), Tensor::new(0.05f32, &cpu)?);
+    }
+    let config = Some(inference_quant::QuantizedConfig::Fp8 {
+        weight_block_size: None,
+        activation_scheme: None,
+        fmt: None,
+        modules_to_not_convert: Vec::new(),
+    });
+    let comm = Arc::new(inference_quant::Comm::from_device(
+        inference_quant::Id::new(),
+        &vk,
+        0,
+        1,
+    )?);
+    let vb = ShardedSafeTensors::wrap(tensors, DType::F32, vk.clone());
+    let layer = |name| {
+        inference_quant::ColumnParallelLayer::new(COLS, ROWS, &config, false, &comm, vb.pp(name))
+    };
+    let (gate, up) = (layer("gate")?, layer("up")?);
+    let x = Tensor::randn(0f32, 1.0, (1, 1, COLS), &vk)?;
+    let act = GluActivationType::Silu;
+    let got = inference_quant::try_fused_gate_up_vulkan(&x, &*gate, &*up, act)?
+        .expect("column-parallel Q8_0 weights fuse their GLU");
+    let want = inference_quant::fused_glu(&gate.forward(&x)?, &up.forward(&x)?, act)?;
+    let peak = want.abs()?.max_all()?.to_scalar::<f32>()?;
+    let error = (got - &want)?.abs()?.max_all()?.to_scalar::<f32>()? / peak;
+    assert!(error < TOLERANCE, "{error}");
+    Ok(())
+}
+
 // raw GGUF weights on Vulkan (the int8 matvec at 1-2 tokens, its unrolled build at 3-8 or the verify matvec on
 // matrix cores, the prompt matmul past 8) against the CPU's dequantization, with the activations rounded as the
 // kernels take them (quantize_q8_1's int8 blocks, or f16 for the matrix-core kernels); IQ4_KS's row scale is copied into each block at upload, IQ4_XS and

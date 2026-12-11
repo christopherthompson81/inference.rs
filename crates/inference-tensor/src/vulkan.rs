@@ -394,7 +394,13 @@ impl BlockWeight {
 
     /// `act(x G^T) * (x U^T)` for this gate and `up`, dense weights of one shape and kind, as one matvec: `None` unless
     /// `x` is a decode's few contiguous f32 rows on Vulkan.
-    pub fn glu_mat_vec(&self, up: &Self, x: &Tensor, act: GluAct) -> Result<Option<Tensor>> {
+    pub fn glu_mat_vec(
+        &self,
+        up: &Self,
+        x: &Tensor,
+        act: GluAct,
+        scales: [f32; 2],
+    ) -> Result<Option<Tensor>> {
         if self.kind != up.kind || self.dims != up.dims || self.dims.0 != 1 {
             return Ok(None);
         }
@@ -405,10 +411,11 @@ impl BlockWeight {
             crate::vulkan_backend::block_type(self.kind),
             (self.dims.1, self.dims.2),
             act,
+            scales,
         );
         #[cfg(not(feature = "vulkan"))]
         {
-            let _ = (x, act);
+            let _ = (x, act, scales);
             Err(crate::Error::NotCompiledWithVulkanSupport)
         }
     }

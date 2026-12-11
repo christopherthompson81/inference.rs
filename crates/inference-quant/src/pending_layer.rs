@@ -158,6 +158,11 @@ impl QuantMethod for PendingIsqLayer {
         self.resolve().ok()?.vulkan_block_weight()
     }
 
+    fn vulkan_output_scale(&self) -> f32 {
+        self.resolve()
+            .map_or(1.0, |layer| layer.vulkan_output_scale())
+    }
+
     #[cfg(all(feature = "cuda", has_marlin_kernels))]
     fn prepare_gguf_affine_raw(
         &self,

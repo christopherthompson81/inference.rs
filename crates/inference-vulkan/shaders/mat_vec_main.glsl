@@ -148,7 +148,7 @@ void main() {
                 for (uint g = 0; g < gl_NumSubgroups; g++) {
                     sum2 += partial2[r * MAX_M + mi][g];
                 }
-                sum = glu(pc.act, sum, sum2);
+                sum = glu(pc.act, sum * pc.gate_scale, sum2 * pc.up_scale);
 #endif
 #ifdef PROBE_NO_Y
                 // a sum no input makes, so the work stays live

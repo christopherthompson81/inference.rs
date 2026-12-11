@@ -2395,3 +2395,31 @@ Vulkan 32.5 tok/s, peak 20.7 GB; CUDA 39.0 tok/s, peak 21.6 GB; both coherent. S
 
 Test: `block_scales_stay_bytes_and_vulkan_keeps_fp8_as_q8_0` (one NVFP4 MLP and one FP8 attention linear, sized for
 CUDA bf16 and Vulkan f32).
+
+## Run 89 - 2026-12-11 13:50
+
+**Question:** does the 27B's MLP get the fused GLU matvec on Vulkan once scaled weights may take it?
+
+The GLU builds (`mat_vec_head.glsl`, `mul_mvc_head.glsl`) gain `gate_scale` and `up_scale` push constants, applied to
+each sum before the activation (`GluMatVec::scales`, 1 for unscaled weights); `GgufRawMatMul::vulkan_block_weight` no
+longer refuses a tensor-wide scale and reports it through a new `QuantMethod::vulkan_output_scale`. Tests: the GLU
+matvec test gains a scaled NVFP4 pair (gate 3, up 0.25) and the matrix-core one a scaled IQ4_KS pair; swapping the
+scales in both shaders fails both (`scaled Nvfp4 Silu, 1 rows: 1.64 of 2.01`, `Silu, 6 rows: 865 of 1.1e6`).
+
+First A/B: no change (32.4 against 32.5 tok/s). The profile (`VULKAN_KIT_PROFILE=1`) showed why: gate/up
+(`mat_vecs_nvfp4 m=17408 k=5120`) ran 19,310 times against down's 9,655, still apart. A trace of the refusal printed the
+gate as `ColumnParallelLayer { weight: GgufRawMatMul { .. } }`: the column-parallel wrapper every safetensors MLP
+loads through forwarded neither Vulkan hook, so no checkpoint model (FP8 as Q8_0, NVFP4, any other raw-block weight)
+has had the fused GLU on Vulkan; only GGUF models, whose layers are not wrapped. `ColumnParallelLayer` now forwards both
+(the block weight only without a bias of its own). Test: `vulkan_column_parallel_checkpoint_linears_fuse_their_glu`
+(FP8 gate and up loaded through `ColumnParallelLayer::new`); with the forwarding removed it fails.
+
+A/B, alternating (`vk/plain_st.sh`, 400 tokens): fused 33.5 tok/s against 32.1 and 32.3, about +4%; greedy text
+identical.
+
+One of the two fused runs segfaulted during load (before the server was up): the core's only frame is
+`hashbrown::RawTable<(String, u32)>::clone` (a string-keyed table copied at load, such as a tokenizer's vocabulary),
+heap corruption rather than a fault in this change's code. A soak of alternating loads, each generating 20 tokens
+(`vk/load_soak.sh`): 12 of 12 clean, 6 per build. One crash in about 14 loads of the fused build so far (counting the
+traced builds' loads), none in the old build's ~10: too rare to call new or to tie to #1218's corruption, which hit a
+decode test, not a load. Core: `coredumpctl info 2346191` (truncated: one frame).

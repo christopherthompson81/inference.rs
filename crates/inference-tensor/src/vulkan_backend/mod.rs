@@ -3419,6 +3419,7 @@ pub(crate) fn glu_mat_vec(
     ty: BlockType,
     (n, k): (usize, usize),
     act: crate::vulkan::GluAct,
+    scales: [f32; 2],
 ) -> Result<Option<Tensor>> {
     let (storage, l) = xs.storage_and_layout();
     let crate::Storage::Vulkan(x) = &*storage else {
@@ -3444,6 +3445,7 @@ pub(crate) fn glu_mat_vec(
                 gate: &gate,
                 up: &up,
                 act: glu_op(act).0,
+                scales,
                 rows: n,
                 cols: k,
                 x: &x.buffer,
@@ -5125,7 +5127,12 @@ mod tests {
             Box::new(|i| {
                 let (gate, up) = &glus[i % COPIES];
                 Ok(gate
-                    .glu_mat_vec(up, &xs, crate::vulkan::GluAct::Silu)?
+                    .glu_mat_vec(
+                        up,
+                        &xs,
+                        crate::vulkan::GluAct::Silu,
+                        inference_vulkan::GLU_UNSCALED,
+                    )?
                     .expect("glu"))
             }),
         )?;

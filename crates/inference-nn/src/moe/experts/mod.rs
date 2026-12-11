@@ -1003,6 +1003,9 @@ mod vulkan_block_tests {
     const RELATIVE_TOLERANCE: f32 = 2e-2;
     // a fused kernel against the separate ones, over the same int8 activations
     const FUSED_TOLERANCE: f32 = 1e-5;
+    // a gate scale that moves SiLU off its linear part and an up scale unlike it, so a swap or a scale after the
+    // activation shows
+    const GLU_TEST_SCALES: [f32; 2] = [3.0, 0.25];
 
     // MXFP4's smallest test exponent: 2^(119 - 128) = 2^-9
     const MXFP4_EXPONENT: u8 = 119;
@@ -1197,6 +1200,24 @@ mod vulkan_block_tests {
             };
             pairs.push((format!("{ty:?}"), [layer(3)?, layer(4)?]));
         }
+        // NVFP4's second level: each weight's own tensor-wide scale, the gate's inside the activation
+        let scaled = |seed: u64, scale: f32| -> Result<Arc<dyn QuantMethod>> {
+            let ty = GgufType::Nvfp4;
+            let raw = inference_quant::RawGgufTensor::new(
+                ty,
+                &[ROWS, COLS],
+                blocks(ty, ROWS, seed),
+                &vk,
+            )?;
+            Ok(Arc::new(
+                inference_quant::GgufRawMatMul::new(raw, None).with_output_scale(Some(scale)),
+            ))
+        };
+        let [gate_scale, up_scale] = GLU_TEST_SCALES;
+        pairs.push((
+            "scaled Nvfp4".into(),
+            [scaled(3, gate_scale)?, scaled(4, up_scale)?],
+        ));
         let cases = [
             (G::Silu, 1usize),
             (G::Silu, 3),
@@ -1250,10 +1271,28 @@ mod vulkan_block_tests {
             )?;
             Ok(Arc::new(inference_quant::GgufRawMatMul::new(raw, None)))
         };
-        let (gate, up) = (layer(3)?, layer(4)?);
-        for (act, rows) in [(G::Silu, 6), (G::Silu, 8), (G::GeluErf, 8)] {
+        let [gate_scale, up_scale] = GLU_TEST_SCALES;
+        let scaled = |seed: u64, scale: f32| -> Result<Arc<dyn QuantMethod>> {
+            let raw = inference_quant::RawGgufTensor::new(
+                ty,
+                &[MVC_ROWS, MVC_COLS],
+                blocks_of(ty, MVC_ROWS, MVC_COLS, seed),
+                &vk,
+            )?;
+            Ok(Arc::new(
+                inference_quant::GgufRawMatMul::new(raw, None).with_output_scale(Some(scale)),
+            ))
+        };
+        let pairs = [
+            (layer(3)?, layer(4)?),
+            (scaled(3, gate_scale)?, scaled(4, up_scale)?),
+        ];
+        for ((gate, up), (act, rows)) in pairs
+            .iter()
+            .flat_map(|pair| [(G::Silu, 6), (G::Silu, 8), (G::GeluErf, 8)].map(|case| (pair, case)))
+        {
             let x = Tensor::randn(0f32, 1.0, (1, rows, MVC_COLS), &vk)?;
-            let got = inference_quant::try_fused_gate_up_vulkan(&x, &*gate, &*up, act)?
+            let got = inference_quant::try_fused_gate_up_vulkan(&x, &**gate, &**up, act)?
                 .unwrap_or_else(|| panic!("no GLU matvec at {rows} rows"));
             let want = inference_quant::fused_glu(&gate.forward(&x)?, &up.forward(&x)?, act)?
                 .to_device(&cpu)?;

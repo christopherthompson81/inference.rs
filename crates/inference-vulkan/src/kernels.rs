@@ -33,10 +33,10 @@ const MATVECS_BINDINGS: usize = 4;
 const MATVECS_PUSH_BYTES: u32 = 7 * 4;
 // the matvec's, plus the up weight and its offset and the GLU's op
 const GLU_MATVECS_BINDINGS: usize = 5;
-const GLU_MATVECS_PUSH_BYTES: u32 = 9 * 4;
+const GLU_MATVECS_PUSH_BYTES: u32 = 11 * 4;
 // with the output's int8 blocks, and the stream's block counters
 const GLU_Q8_BINDINGS: usize = 8;
-const GLU_Q8_PUSH_BYTES: u32 = 10 * 4;
+const GLU_Q8_PUSH_BYTES: u32 = 12 * 4;
 const EMBED_BINDINGS: usize = 3;
 const EMBED_PUSH_BYTES: u32 = 5 * 4;
 const EMBED_THREADS: usize = 64;
@@ -531,7 +531,7 @@ const MMC_PAD_M: usize = 128;
 const MVC_BINDINGS: usize = 3;
 const MVC_PUSH_BYTES: u32 = 6 * 4;
 const MVC_GLU_BINDINGS: usize = 4;
-const MVC_GLU_PUSH_BYTES: u32 = 8 * 4;
+const MVC_GLU_PUSH_BYTES: u32 = 10 * 4;
 const MVC_X_ROWS: usize = 8;
 const MVC_ROWS: usize = 32;
 const MVC_GLU_ROWS: usize = 16;
@@ -1377,6 +1377,8 @@ pub struct GluMatVec<'a> {
     pub gate: &'a Arc<dyn Bound>,
     pub up: &'a Arc<dyn Bound>,
     pub act: crate::MapOp,
+    /// Each weight's tensor-wide scale, applied to its sums before the activation (NVFP4's second level; else 1).
+    pub scales: [f32; 2],
     pub rows: usize,
     pub cols: usize,
     pub x: &'a Arc<Buffer>,
@@ -1384,6 +1386,14 @@ pub struct GluMatVec<'a> {
     pub y: &'a Arc<Buffer>,
     pub x_rows: usize,
     pub scratch: &'a Arc<Buffer>,
+}
+
+/// A GLU's weights unscaled, as their tensor-wide scales.
+pub const GLU_UNSCALED: [f32; 2] = [1.0, 1.0];
+
+// the GLU scales as push-constant words (f32 bits)
+fn scale_words(scales: [f32; 2]) -> [usize; 2] {
+    scales.map(|scale| scale.to_bits() as usize)
 }
 
 /// The rows of a `vocab x cols` matrix of `ty` blocks in `weights` at the u32 `ids` (`count` of them), dequantized to
@@ -1627,7 +1637,7 @@ impl Recorder<'_> {
     fn mat_vec_mvc(
         &self,
         op: &MatVec<'_>,
-        glu: Option<(&Arc<dyn Bound>, crate::MapOp)>,
+        glu: Option<(&Arc<dyn Bound>, crate::MapOp, [f32; 2])>,
     ) -> Result<bool> {
         let Some(coop) = self.context.matmul_coop() else {
             return Ok(false);
@@ -1661,8 +1671,9 @@ impl Recorder<'_> {
         ];
         let mut bound = vec![op.weights.vk_buffer(), op.scratch.buffer, op.y.buffer];
         let rows_a_group = match glu {
-            Some((up, act)) => {
+            Some((up, act, scales)) => {
                 words.extend([up.offset() as usize / 2, act as usize]);
+                words.extend(scale_words(scales));
                 bound.push(up.vk_buffer());
                 self.retain(up.clone() as crate::Retained);
                 MVC_GLU_ROWS
@@ -2000,7 +2011,7 @@ impl Recorder<'_> {
             x_rows: op.x_rows,
             scratch: op.scratch,
         };
-        if matrix_cores && self.mat_vec_mvc(&plain, Some((op.up, op.act)))? {
+        if matrix_cores && self.mat_vec_mvc(&plain, Some((op.up, op.act, op.scales)))? {
             return Ok(());
         }
         let (blocks, s_off) =
@@ -2023,6 +2034,8 @@ impl Recorder<'_> {
             s_off,
             op.up.offset() as usize / 2,
             op.act as usize,
+            scale_words(op.scales)[0],
+            scale_words(op.scales)[1],
         ])?;
         self.profile_shape(
             || format!("glu m={} n={} k={}", op.rows, op.x_rows, op.cols),
@@ -2465,6 +2478,7 @@ mod tests {
                     gate: &gate,
                     up: &up,
                     act: crate::map::MapOp::SiluMul,
+                    scales: GLU_UNSCALED,
                     rows: ROWS,
                     cols: COLS,
                     x: &xs,
@@ -3159,6 +3173,7 @@ mod tests {
                                 gate: &weights[i % copies],
                                 up: &weights[(i + 1) % copies],
                                 act: crate::map::MapOp::SiluMul,
+                                scales: GLU_UNSCALED,
                                 rows,
                                 cols,
                                 x: &x,
@@ -3627,6 +3642,7 @@ mod tests {
                     let mut words = vec![rows, cols, 0, 0, groups_x, x_rows, s_off];
                     if glu {
                         words.extend([0, crate::MapOp::SiluMul as usize]);
+                        words.extend(scale_words(GLU_UNSCALED));
                     }
                     let push = push_words(&words)?;
                     let grid = [groups_x as u32, groups.div_ceil(groups_x) as u32, 1];
@@ -3988,6 +4004,7 @@ mod tests {
                         gate: g,
                         up: u,
                         act: crate::map::MapOp::SiluMul,
+                        scales: GLU_UNSCALED,
                         rows: ROWS,
                         cols: COLS,
                         x: &xs,

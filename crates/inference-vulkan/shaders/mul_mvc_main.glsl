@@ -152,7 +152,7 @@ void main() {
             [[unroll]] for (uint s = 0; s < SUBGROUPS; s++) {
                 sum2 += c_tile[s * ROWS * TOKENS + TILE_M * TOKENS + t];
             }
-            sum = glu(pc.act, sum, sum2);
+            sum = glu(pc.act, sum * pc.gate_scale, sum2 * pc.up_scale);
 #endif
 #ifdef PROBE_NO_Y
             if (sum == 1.2345e-30)
