@@ -1422,9 +1422,8 @@ pub(crate) fn block_kind(ty: BlockType) -> crate::vulkan::BlockKind {
 
 // an MXFP4 block in a GGUF file: its E8M0 scale byte and 16 bytes of nibbles
 const MXFP4_FILE_BLOCK_BYTES: usize = 17;
-// an IQ4_KS row in a GGUF file leads with its f32 scale, then 136-byte blocks; each block takes a copy of it on upload
+// an IQ4_KS row in a GGUF file leads with its f32 scale, then 136-byte blocks
 const IQ4_KS_ROW_SCALE_BYTES: usize = 4;
-const IQ4_KS_FILE_BLOCK_BYTES: usize = 136;
 
 // `bytes` of `kind` blocks, `(experts, rows, cols)`, in `device`'s memory
 pub(crate) fn block_weight(
@@ -1437,7 +1436,7 @@ pub(crate) fn block_weight(
     let blocks = cols / ty.block_values();
     let file_row = match ty {
         BlockType::MXFP4 => blocks * MXFP4_FILE_BLOCK_BYTES,
-        BlockType::IQ4KS => IQ4_KS_ROW_SCALE_BYTES + blocks * IQ4_KS_FILE_BLOCK_BYTES,
+        BlockType::IQ4KS => IQ4_KS_ROW_SCALE_BYTES + blocks * ty.block_bytes(),
         _ => blocks * ty.block_bytes(),
     };
     if !cols.is_multiple_of(ty.block_values()) || bytes.len() != experts * rows * file_row {
@@ -1457,13 +1456,8 @@ pub(crate) fn block_weight(
             }
         }
         BlockType::IQ4KS => {
-            for row in bytes.chunks_exact(file_row) {
-                let (scale, row_blocks) = row.split_at(IQ4_KS_ROW_SCALE_BYTES);
-                for block in row_blocks.as_chunks::<IQ4_KS_FILE_BLOCK_BYTES>().0 {
-                    widened.extend_from_slice(scale);
-                    widened.extend_from_slice(block);
-                }
-            }
+            return device
+                .weight_copy(&inference_vulkan::iq4_ks_groups(bytes, experts, rows, cols));
         }
         _ => return device.weight_copy(bytes),
     }
@@ -1482,7 +1476,7 @@ fn expert_block_bytes(
             "an expert stack of {kind:?} rows of {cols} cannot be written an expert at a time"
         );
     }
-    Ok(rows * cols / ty.block_values() * ty.block_bytes())
+    Ok(ty.matrix_bytes(rows, cols))
 }
 
 pub(crate) fn host_block_weight(
@@ -5308,7 +5302,7 @@ mod tests {
             BlockKind::Iq4Nl,
         ] {
             let ty = super::block_type(kind);
-            let expert_bytes = rows * cols / ty.block_values() * ty.block_bytes();
+            let expert_bytes = ty.matrix_bytes(rows, cols);
             let bytes: Vec<u8> = (0..(cached + hosted) * expert_bytes)
                 .map(|_| {
                     seed ^= seed << 13;

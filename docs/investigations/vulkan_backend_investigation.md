@@ -2239,3 +2239,69 @@ warps per SM did not help either, so the kernel is not starved of warps. What se
 column), and the K = 16 int8 MMA that does it is out of reach on this driver. A K = 32 cooperative-matrix version
 would need two Q6_K sub-blocks (each with its own scale) per MMA, so the scales cannot be applied after the multiply.
 Code reverted (patch kept outside the repo). The Q6_K vocab stays at the shipped 4-row build.
+
+## Run 85 - 2026-12-11 08:41
+
+**Question:** the IQ4_KS verify matvecs (`mul_mvc_*`, 8 rows) are 65% of recipe A's GPU time on Vulkan and run near
+375 GB/s, against CUDA's `mmvq_tc_iq4_ks_kernel` at 73 us per 17408 x 5120 projection (gate and up separately;
+~65 us for the down projection, from the Run 73 nsys trace: grid 1088 is 17408 rows at 1 group a block, grid 160 is
+5120 rows at 2 groups, shared between ffn_down, ssm_out and attn_output). What bounds ours?
+
+**Probes** (`matrix_core_verify_matvec_limiter`, 1 tile, 4 subgroups; us at 2 blocks a step, 17408 x 5120 /
+5120 x 17408). A probe that runs the same code with one change, so each line is that change's effect:
+```
+as shipped                                    146 / 147
+weights from their indices (no loads)          67 /  64   (-55%)
+loads two steps ahead (AHEAD2)                148 / 156   (no change)
+the table lookups skipped (PROBE_NO_TABLE)    129 / 129   (-12%)
+byte -> f16 pair table, K permuted to match   142 / 142   (-3..-6%)
+superblocks in [superblock][row] order        128 / 127   (-13%)
+16-row tiles, a lane's 16 bytes in one load    98 /  98   (-33..-35%)
+```
+Deeper prefetch did nothing and the decode savings were small; the load pattern was the bound. Each lane read its own
+row (2.7 KB apart), a 140-byte uploaded superblock left every other one's nibbles 8-byte aligned (four 4-byte or
+eight 2-byte loads for 16 bytes), so a warp's load touched ~16 cache lines and the L1 handled it a line at a time.
+The probe patches are kept outside the repo (scratchpad `mvc_probes_pairs_ahead.patch`).
+
+**Change:** IQ4_KS uploads in 16-row groups (`iq4_ks_groups`, rows padded to 16): the group's 16 f32 row scales, then
+per 32-value block the 16 rows' scale bytes and their 16 nibble bytes each. Same bytes as the file (the upload no
+longer copies the row scale into every 256-value block: 140 -> 136 bytes per block, -2.9%). Every IQ4_KS kernel reads
+through one `unpack` (TYPE_UNPACK in `block_at.glsl`), now a 16-byte load per block. `BlockType::matrix_bytes`
+replaces `rows * cols / block_values * block_bytes` where weights are sized (MoE expert strides included).
+
+That cost the single-row GLU matvec (gate and up, 2 rows a workgroup) 138 -> 213 us: it read through `W16_SELECT`'s
+2-byte loads, now eight a block on lines 272 bytes apart. The GLU matvec now takes `W2_WIDE` (16-byte reads of either
+weight, as the MoE and verify kernels already did): 148 us, and `W16_SELECT` is gone. Its other types gain the same
+wide reads. Wide reads honour the kit's `PROBE_NO_W`.
+
+**Measured** (RTX 3090; recipe A builds both `cuda,vulkan`, alternated, steady greedy decode):
+
+| | before | after |
+|---|---|---|
+| recipe A + DFlash 2 (7 drafts) | 48.8 / 48.3 tok/s | 59.5 / 59.4 tok/s (+22%) |
+| recipe A plain | 36.4 / 36.1 | 36.1 / 35.9 (level) |
+| Qwen3-8B Q4_K_M plain (GLU wide reads) | 104.9 / 108.5 | 111.5 / 111.7 (+4.6%) |
+| recipe A peak VRAM | 22.14 GB | 21.80 GB |
+
+Greedy text identical in all three; recipe A's 200-token logprobs bitwise identical. Kernels (us each):
+
+| | before | after | CUDA |
+|---|---|---|---|
+| mvc GLU 17408 x 5120, 8 rows | 265 | 198 | 146 (gate + up) |
+| mvc 5120 x 17408, 8 rows | 150 | 100 | ~65 |
+| mvc 10240 x 5120, 8 rows | 90 | 64 | |
+| mvc 12288 x 5120, 8 rows | 125 | 84 | |
+| GLU 17408 x 5120, 1 row | 138 | 148 | |
+| 5120 x 17408, 1 row | 88 | 85 | |
+| 6144 x 5120, 1 row | 34.6 | 28.9 | |
+
+Break probes: each row's scale read from the next row in its group fails the raw GGUF matmul and MoE block tests; the
+GLU's second weight read wide from the first fails the three GLU/split-stack tests.
+
+**Found along the way:** a `vulkan`-only CLI build decodes recipe A differently from a `cuda,vulkan` one (logprobs
+apart from the first decode token, ~0.03): with `cuda` compiled in, `using_flash_attn()` is true and the Vulkan path
+takes a different attention route. Same kernels otherwise; A/B builds must share features.
+
+Qwen4-35B R4 (IQ4_KS gate/up experts) still does not load on Vulkan with experts offloaded ("an expert stack of Iq4Ks
+... cannot be written an expert at a time"), before and after. With the grouped layout an expert is a whole number
+of groups, so writing one at a time is now a copy: next.

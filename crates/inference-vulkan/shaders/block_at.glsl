@@ -1,11 +1,14 @@
 // Block `b` (of a row's `blocks` 32-value blocks) of weight row `row` in the matrix at u16 `matrix`, through the
 // included type's stored blocks of SUPER_VALUES values; see block_dot for the result.
 
+// A type laid out other than as rows of stored blocks (TYPE_UNPACK) brings its own.
+#ifndef TYPE_UNPACK
 vec4 unpack(uint matrix, uint row, uint b, uint blocks, out uvec4 lo, out uvec4 hi) {
     const uint SUBS = SUPER_VALUES / 32;
     uint base = matrix + (row * (blocks / SUBS) + b / SUBS) * SUPER_U16;
     return unpack_sub(base, b % SUBS, lo, hi);
 }
+#endif
 
 // What a block's dot keeps of its coefficients and of its activation block's (d, d * sum q), as little as the type
 // allows (which keeps the prompt matmuls' shared tiles small): s alone where the offset is OFFSET_RATIO * s, and d

@@ -2552,7 +2552,7 @@ pub struct Router<'a> {
 
 impl Recorder<'_> {
     pub fn moe_mat_vec(&self, op: &MoeMatVec<'_>) -> Result<()> {
-        let expert_bytes = op.rows * op.cols / op.ty.block_values() * op.ty.block_bytes();
+        let expert_bytes = op.ty.matrix_bytes(op.rows, op.cols);
         if !op.cols.is_multiple_of(op.ty.block_values())
             || op.x_div == 0
             || op.weights.bytes() < op.experts * expert_bytes
