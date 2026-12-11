@@ -2448,3 +2448,39 @@ Test: `vulkan_tower_runs_bf16_and_answers_in_f32` (a 2-block tower on seeded wei
 the bf16 weights): merged output 0.80% and deepstack 0.85% of peak apart, tolerance 2%.
 
 Left: the inventory still counts the tower at f32 on Vulkan (0.88 GB over), conservative.
+
+## Run 91 - 2026-12-11 15:19
+
+**Question:** do ModelOpt NVFP4 expert stacks run on Vulkan? Checkpoint: Qwen3.6-35B-A3B NVFP4 (ModelOpt
+MIXED_PRECISION: W4A16 NVFP4 experts and shared experts, FP8 attention, BF16 embeddings; 21.8 GiB).
+
+Before: each expert is its own tensors with its own `weight_scale_2`, so the Vulkan expert path (GGUF mapped stacks
+only) never saw them. They loaded through `Nvfp4Layer::stack`, which needs Blackwell's cutile kernels: CUDA on the 3090
+failed with `NVFP4 CUDA inference requires the cuda and cutile features`.
+
+Change: on devices that read NVFP4 as GGUF blocks (Vulkan, CUDA below sm_100) the experts stack as llama.cpp NVFP4
+blocks with each expert's second level as its expert scale (the GGUF `<weight>.scale` form). On Vulkan the stack runs
+on the expert matvecs, the gate and up scales applied per route before the GLU and the down scale folded into the
+routing weights. CUDA takes the GGUF expert kernels it already runs for scaled GGUF stacks.
+
+Test: `checkpoint_nvfp4_experts_case` (4 experts, a different second level per expert and projection, 1/2/40 tokens)
+against the CPU's stack: Vulkan 0.53-0.77 %, CUDA 0.54-1.08 % of peak. Break probes on Vulkan: dropping the down
+scales gives 728 %, the gate scales 1048 %. Unseeded `randn` inputs once put CUDA at 3.05 %, so the inputs are seeded.
+
+**End to end** (greedy, `--pa-context-len 8192`, the lighthouse prompt, all coherent):
+
+| run | placement | decode | peak VRAM |
+|---|---|---|---|
+| Vulkan, multimodal | layers 0-38 GPU, 39 CPU, PA off | 6.1 tok/s | 22.96 GB |
+| Vulkan, text (`-a qwen3_5moe`) | all GPU | fails: KV needs 160 MB, 0 MB safe | 22.5 GB |
+| Vulkan, text, reserve 1 GiB (scratch build) | all GPU | 127.0 tok/s | 23.05 GB |
+| CUDA, text | all GPU | 138.7 tok/s | 22.87 GB |
+
+The text-only Vulkan failure: the weights leave about 2.0 GB, and Vulkan's post-load KV check keeps
+`VULKAN_ACTIVATION_RESERVE_BYTES` (2 GiB, from Run 25's prefill spill) plus the 512 MB floor. The auto map planned
+with the 64 MB predicted activations, so it put every layer on the GPU and then the check failed. The reserve stays (the
+scratch build only measured decode, not a long prefill).
+
+Left: the auto map does not count Vulkan's 2 GiB reserve (it either errors after the load, as here, or would push a
+layer to the CPU and lose PagedAttention); checkpoint NVFP4 stacks have no Vulkan expert offload (host stacks + a
+cache), which would fit this checkpoint at a small cost instead of one layer on the CPU.

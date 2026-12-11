@@ -113,6 +113,8 @@ struct VulkanExperts {
     act: inference_tensor::vulkan::GluAct,
     // whether routes may be SKIP_ROUTE (an offloaded layer's), zero for this stack
     skips: bool,
+    // each expert's output scale (F32 `[experts]`) per projection, gate, up, down: checkpoint NVFP4's second level
+    scales: [Option<Tensor>; 3],
 }
 
 enum VulkanGateUp {
@@ -157,6 +159,12 @@ impl VulkanExperts {
                 _ => w.expert_mat_vec(x, &ids, x_div),
             }
         };
+        let route_scales =
+            |scales: &Tensor| -> Result<Tensor> { scales.index_select(&ids.flatten_all()?, 0) };
+        let scaled = |y: Tensor, scales: &Option<Tensor>| match scales {
+            Some(scales) => y.broadcast_mul(&route_scales(scales)?.unsqueeze(1)?),
+            None => Ok(y),
+        };
         let host_gate_up = host.map(|(host, _, _)| &host.gate_up);
         let (g, u) = match (&self.gate_up, host_gate_up) {
             (VulkanGateUp::Separate([gate, up]), Some(VulkanGateUp::Separate([hg, hu]))) => (
@@ -176,6 +184,8 @@ impl VulkanExperts {
                 (both.narrow(1, 0, rows)?, both.narrow(1, rows, rows)?)
             }
         };
+        let [gate_scales, up_scales, down_scales] = &self.scales;
+        let (g, u) = (scaled(g, gate_scales)?, scaled(u, up_scales)?);
         let hidden = match inference_tensor::vulkan::glu(&g, &u, self.act)? {
             Some(hidden) => hidden,
             None => {
@@ -194,6 +204,10 @@ impl VulkanExperts {
             .topk_weights
             .to_dtype(inference_tensor::DType::F32)?
             .reshape((tokens, 1, k))?;
+        let weights = match down_scales {
+            Some(scales) => (weights * route_scales(scales)?.reshape((tokens, 1, k))?)?,
+            None => weights,
+        };
         weights
             .matmul(&ys.reshape((tokens, k, ys.dim(1)?))?)?
             .reshape(forward.shape.flat())?
@@ -253,6 +267,21 @@ fn check_isq_gather_support() -> Result<()> {
         inference_tensor::bail!("ISQ type {ty} is not supported for MoE experts.");
     }
     Ok(())
+}
+
+fn vulkan_glu_act(act: Activation) -> Option<inference_tensor::vulkan::GluAct> {
+    Some(match (act, backends::glu_activation(act)) {
+        (_, Some(inference_quant::GluActivationType::Silu)) => {
+            inference_tensor::vulkan::GluAct::Silu
+        }
+        (_, Some(inference_quant::GluActivationType::Gelu)) => {
+            inference_tensor::vulkan::GluAct::Gelu
+        }
+        (Activation::SoftcapSilu(gate, up), _) => {
+            inference_tensor::vulkan::GluAct::SoftcapSilu { gate, up }
+        }
+        _ => return None,
+    })
 }
 
 impl MoEExperts {
@@ -391,11 +420,11 @@ impl MoEExperts {
             }
             MoEExpertsBackend::Fast => {
                 if experts_are_prequantized(quantization_config, &experts_vb) {
-                    MoEExpertsBackendImpl::Fast(FastExpertsWeights::load_prequantized(
-                        cfg,
-                        vb,
-                        quantization_config,
-                    )?)
+                    let fast = FastExpertsWeights::load_prequantized(cfg, vb, quantization_config)?;
+                    match Self::vulkan_from_fast(&fast, act, experts_vb.device())? {
+                        Some(vulkan) => MoEExpertsBackendImpl::Vulkan(Box::new(vulkan)),
+                        None => MoEExpertsBackendImpl::Fast(fast),
+                    }
                 } else {
                     MoEExpertsBackendImpl::Fast(FastExpertsWeights::load_unquantized(
                         cfg,
@@ -523,17 +552,8 @@ impl MoEExperts {
         act: Activation,
         device: &Device,
     ) -> Result<Option<VulkanExperts>> {
-        let act = match (act, backends::glu_activation(act)) {
-            (_, Some(inference_quant::GluActivationType::Silu)) => {
-                inference_tensor::vulkan::GluAct::Silu
-            }
-            (_, Some(inference_quant::GluActivationType::Gelu)) => {
-                inference_tensor::vulkan::GluAct::Gelu
-            }
-            (Activation::SoftcapSilu(gate, up), _) => {
-                inference_tensor::vulkan::GluAct::SoftcapSilu { gate, up }
-            }
-            _ => return Ok(None),
+        let Some(act) = vulkan_glu_act(act) else {
+            return Ok(None);
         };
         if comm.world_size() > 1
             || inference_quant::get_immediate_isq().is_some()
@@ -597,6 +617,52 @@ impl MoEExperts {
             down: upload(down)?,
             act,
             skips: false,
+            scales: [None, None, None],
+        }))
+    }
+
+    // stacks already on a Vulkan device (checkpoint NVFP4 experts as GGUF blocks) read by the expert matvecs
+    fn vulkan_from_fast(
+        fast: &FastExpertsWeights,
+        act: Activation,
+        device: &Device,
+    ) -> Result<Option<VulkanExperts>> {
+        let Some(act) = vulkan_glu_act(act) else {
+            return Ok(None);
+        };
+        let projections = [
+            &fast.fused_gate_proj,
+            &fast.fused_up_proj,
+            &fast.fused_down_proj,
+        ];
+        let Some([gate, up, down]) = projections
+            .map(|p| p.vulkan_block_weight().filter(|w| w.dims().0 > 1))
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .and_then(|w| <[_; 3]>::try_from(w).ok())
+        else {
+            return Ok(None);
+        };
+        let mut scales = [None, None, None];
+        for (scale, p) in scales.iter_mut().zip(projections) {
+            let tensor_wide = p.vulkan_output_scale();
+            *scale = match p.expert_scales() {
+                Some(s) => Some(
+                    s.to_dtype(inference_tensor::DType::F32)?
+                        .affine(tensor_wide.into(), 0.)?,
+                ),
+                None if tensor_wide != 1.0 => {
+                    Some(Tensor::full(tensor_wide, gate.dims().0, device)?)
+                }
+                None => None,
+            };
+        }
+        Ok(Some(VulkanExperts {
+            gate_up: VulkanGateUp::Separate([gate, up]),
+            down,
+            act,
+            skips: false,
+            scales,
         }))
     }
 
@@ -968,6 +1034,11 @@ impl MoEExperts {
             MoEExpertsBackendImpl::VulkanOffloaded(w) => w.after_replay(capture),
             _ => Ok(()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_vulkan_stack(&self) -> bool {
+        matches!(self.backend, MoEExpertsBackendImpl::Vulkan(_))
     }
 
     /// Whether the experts live in host memory, a cache of them on the GPU.

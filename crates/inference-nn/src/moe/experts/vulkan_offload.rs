@@ -138,6 +138,7 @@ impl VulkanOffloadedExperts {
             down,
             act,
             skips: true,
+            scales: [None, None, None],
         };
         let layer = Layer {
             host: into_experts(host_stacks),
@@ -243,6 +244,7 @@ impl Layer {
             down: copy(down)?,
             act: self.host.act,
             skips: true,
+            scales: [None, None, None],
         })
     }
 
@@ -591,6 +593,7 @@ mod tests {
             down: resident_stack(2)?,
             act: GluAct::Silu,
             skips: false,
+            scales: [None, None, None],
         };
         let host = |p: usize| HostStack {
             kind: BlockKind::Q8_0,
