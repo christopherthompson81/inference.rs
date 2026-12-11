@@ -39,6 +39,9 @@ pub struct Roofline {
 pub struct Sample {
     pub ns: f64,
     pub barriers: f64,
+    /// Of `barriers`, those within one repetition (its own steps' dependencies); the rest order a repetition after the
+    /// one before.
+    pub barriers_within: f64,
     pub commands: f64,
     /// The pipelines the repetitions dispatched, with their statistics (empty unless [`crate::STATISTICS_ENV`] is set).
     pub pipelines: Vec<crate::PipelineStatistics>,
@@ -174,6 +177,11 @@ impl Bench {
             for i in 0..warmup {
                 rep(r, i)?;
             }
+            // one more, untimed, after everything before it settled: its barriers are the ones within a repetition
+            r.full_barrier();
+            let settled = r.barriers();
+            rep(r, warmup + reps)?;
+            let within = r.barriers() - settled;
             r.mark(&self.timer, 0);
             let start = (r.barriers(), r.commands());
             for i in 0..reps {
@@ -183,13 +191,14 @@ impl Bench {
             r.mark(&self.timer, 1);
             // the warmups dispatch what the reps do, so every pipeline noted is the reps'
             let pipelines = r.pipelines();
-            Ok((end.0 - start.0, end.1 - start.1, pipelines))
+            Ok((end.0 - start.0, end.1 - start.1, pipelines, within))
         })?;
         self.device.synchronize()?;
         let per = reps.max(1) as f64;
         Ok(Sample {
             ns: self.timer.read()?[1] / per,
             barriers: counts.0 as f64 / per,
+            barriers_within: counts.3 as f64,
             commands: counts.1 as f64 / per,
             pipelines: counts.2,
         })
@@ -451,7 +460,8 @@ mod tests {
     }
 
     // a copy compared with itself checks clean; a copy one word short is caught by the check; a copy into rotating
-    // outputs, which needs no barrier between repetitions, is flagged as ordered differently
+    // outputs, which needs no barrier between repetitions, is flagged; two chained copies, a barrier within each
+    // repetition but the same between, are not
     #[test]
     fn a_comparison_checks_probes_and_barriers() -> Result<()> {
         let device = match Device::new() {
@@ -465,20 +475,21 @@ mod tests {
         let bench = Bench::new(&device)?;
         let pattern: Vec<u8> = (0..BYTES).map(|i| (i * 7 % 251) as u8).collect();
         let src = Arc::new(Buffer::with_bytes(&device, &pattern)?);
-        let outs = (0..2)
+        let outs = (0..4)
             .map(|_| Buffer::new(&device, BYTES).map(Arc::new))
             .collect::<Result<Vec<_>>>()?;
         let words = (BYTES / 16) as u32;
-        let copy = |r: &Recorder<'_>, dst: &Arc<Buffer>, count: u32| {
+        let copy_from = |r: &Recorder<'_>, from: &Arc<Buffer>, dst: &Arc<Buffer>, count: u32| {
             bench.copy.dispatch(
                 r,
-                &[src.buffer, dst.buffer],
+                &[from.buffer, dst.buffer],
                 &count.to_ne_bytes(),
                 [STREAM_GROUPS, 1, 1],
             );
-            r.retain(src.clone());
+            r.retain(from.clone());
             r.retain(dst.clone());
         };
+        let copy = |r: &Recorder<'_>, dst: &Arc<Buffer>, count: u32| copy_from(r, &src, dst, count);
         let error = |dst: &Arc<Buffer>| -> Result<f64> {
             let got = dst.read()?;
             Ok(got.iter().zip(&pattern).filter(|(a, b)| a != b).count() as f64)
@@ -505,6 +516,12 @@ mod tests {
                 copy(r, &outs[i % 2], words);
                 Ok(())
             }),
+            Variant::new("copy, then copy that", |r, _| {
+                copy(r, &outs[2], words);
+                copy_from(r, &outs[2], &outs[3], words);
+                Ok(())
+            })
+            .checked(|| error(&outs[3])),
         ];
         clear(&outs[1])?;
         let opts = Compare {
@@ -527,7 +544,22 @@ mod tests {
         assert!(comparison.outcomes[1].error.is_some_and(|e| e > 0.0));
         assert_eq!(probes("misses break probe"), 0, "{:?}", comparison.problems);
         assert_eq!(probes("fails its check"), 0, "{:?}", comparison.problems);
-        assert_eq!(probes("barriers a rep"), 1, "{:?}", comparison.problems);
+        assert_eq!(
+            probes("between repetitions"),
+            1,
+            "{:?}",
+            comparison.problems
+        );
+        assert!(
+            comparison
+                .problems
+                .iter()
+                .all(|p| !(p.contains("then copy") && p.contains("between repetitions"))),
+            "{:?}",
+            comparison.problems
+        );
+        assert_eq!(comparison.outcomes[3].barriers_within, 1.0);
+        assert_eq!(comparison.outcomes[0].barriers_within, 0.0);
         assert_eq!(
             comparison.outcomes[1].samples.len(),
             0,

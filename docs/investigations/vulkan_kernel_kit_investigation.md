@@ -286,3 +286,31 @@ Not replayed: Run 65's bookkeeping and Run 69's host-pass bound. Both are whole-
 dropping a pass, end-to-end tok/s); the kit times kernels, not a model's step.
 
 `scripts/local_ci.sh --vulkan`: 112 of 112.
+
+## Run 6 - 2026-12-10 20:22
+
+Question: can the barrier warning tell a variant's extra steps (int8's quantize before its matvec: more barriers, all
+real) from a variant overlapping its next repetition (Run 68's trap: fewer barriers between repetitions)?
+
+Change: `Bench::sample` records one more repetition, untimed, after a full barrier, and counts its barriers: those are
+the ones within a repetition (`Sample::barriers_within`); the rest of a repetition's barriers order it after the one
+before (`Outcome::between`). `compare` warns only when the between counts differ, and prints both.
+
+Kit self-test, a fourth variant (a copy, then a copy of that: one barrier within):
+```
+  copy                              6.02 us  barriers 0.0 within + 1.0 between, 1.0 commands a rep
+  copy, rotating outputs            5.76 us  barriers 0.0 within + 0.5 between, 1.0 commands a rep
+  copy, then copy that             12.29 us  barriers 1.0 within + 1.0 between, 2.0 commands a rep
+  PROBLEM: copy, rotating outputs waits on 0.5 barriers between repetitions, copy on 1.0: ...
+```
+The exact and int8 matvecs (Run 4) now read 2.0 within + 0.0 between and 3.0 within + 0.0 between: no warning, where
+Run 4's flagged them.
+
+In the full `--vulkan` suite the self-test also logged "clocks held down by power cap" (the suite's other GPU tests ran
+beside it); its first version asserted no problem named the chained variant and failed on that. It now asserts only on
+the barrier warning.
+
+Also: the Qwen4 speed log's run headings (61 of 72 dated after the commits that recorded them, Run 72 a day late) now
+carry their commits' times, with a note under the title.
+
+`scripts/local_ci.sh --vulkan`: 112 of 112.

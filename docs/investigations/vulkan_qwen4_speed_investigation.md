@@ -1,9 +1,12 @@
 # Vulkan Qwen4 decode speed
 
+Each run is dated by the commit that recorded it (the times first written were estimates, many later than the
+commit itself); runs a commit recorded together share its time.
+
 Issue #1139: Qwen4-35B-A3B (unsloth UD-IQ4_XS, resident) on Vulkan decodes at ~65 tok/s on the 3090, CUDA at
 114-124. Earlier work and the per-kernel comparison: `vulkan_expert_offload_investigation.md` Runs 8-15.
 
-## Run 1 - 2026-12-07 04:00
+## Run 1 - 2026-12-06 23:07 (committed)
 
 Question: on today's master, where does a Vulkan decode token go, host or GPU?
 
@@ -42,7 +45,7 @@ Vulkan records every token). A release-profile build would need another target d
 
 Next: the submit policy (fewer, larger batches cost the host less per dispatch), then the host's own cost.
 
-## Run 2 - 2026-12-07 05:00
+## Run 2 - 2026-12-06 23:07 (committed)
 
 Question: does the submit policy move decode? Temporary env overrides of `DISPATCHES_PER_SUBMIT` and
 `DISPATCHES_WHEN_IDLE`, fresh server each, 30 s idle, 64-token warm-up, two 400-token decodes, two rounds alternated:
@@ -56,7 +59,7 @@ per 128 idle 16:         60.7 67.5 | 62.3 67.4
 No setting beats master; the spread is run-to-run noise. Not a lever. Each pair's first decode reads lower than its
 second: warm-up is longer than 30 s + 64 tokens, so later A/Bs warm up longer.
 
-## Run 3 - 2026-12-07 05:40
+## Run 3 - 2026-12-06 23:07 (committed)
 
 Question: how much of the host's time is the dev build's checks? `[profile.dev.package.*]` with `debug-assertions`
 and `overflow-checks` off for `inference-vulkan` and `inference-tensor` (temporary, same target dir), against master;
@@ -70,7 +73,7 @@ With submit policy (Run 2) and the checks out, the host's ~10 ms a token is the 
 and recording, ~5 ms; the driver's recording, ~4.5 ms over ~2,300 dispatches), which only replaying a recorded
 decode step removes.
 
-## Run 4 - 2026-12-07 08:00
+## Run 4 - 2026-12-06 23:07 (committed)
 
 Question: what does a captured decode step trip over? Capture and replay landed in `inference-vulkan` (a stream keeps
 its batches unsubmitted; a GPU wait, another stream's unfinished work or a host upload fails the capture;
@@ -99,7 +102,7 @@ Still uploaded inside a step (capture-blocking, cheap in eager): the RoPE positi
 hyper-connection mix (`binary_op_scalar`), and the PLE rows looked up on the host (8 KB a step; CUDA gathers them in a
 host function inside its graph, which Vulkan lacks).
 
-## Run 5 - 2026-12-07 10:30
+## Run 5 - 2026-12-07 06:23 (committed)
 
 Question: after the syncs (Run 4), how much does the host still hold the token? Same Nsight trace as Run 1 (4 s of
 decode 40 s in), with the identity slots memoized, scalar clamps as map ops and PLE's all-ones decode mask skipped:
@@ -111,7 +114,7 @@ gaps 27,729 (~100 a token, was ~240), median 35.1 us, p90 63.4 us; vkQueueSubmit
 The GPU's own work fell with the drains; the host still leaves it idle ~4 ms a token. A replayed step would bring the
 token toward the GPU's ~9.6 ms (~100 tok/s). Replay it is.
 
-## Run 6 - 2026-12-07 12:30
+## Run 6 - 2026-12-07 06:23 (committed)
 
 Question: does a replayed decode step reach the GPU's ~9.6 ms (Run 5)? Replay driver on `perf/vulkan-decode-replay`,
 opt-in (`INFERENCE_VULKAN_REPLAY=1`): the step's inputs (token ids, every metadata tensor, RoPE positions, the hybrid
@@ -158,7 +161,7 @@ Next: the GPU's work. ~1,080 of the 2,198 dispatches are tiny (hyper-connection 
 elementwise maps; ~2.5 ms a token), each paying a barrier; fusing them is the lever. Replay stays opt-in for later
 kernels and hosts where recording is the cost (an iGPU's CPU).
 
-## Run 7 - 2026-12-07 14:00
+## Run 7 - 2026-12-07 09:29 (committed)
 
 Question: how much of a token do the barriers cost? Every command was followed by a full memory barrier. A throwaway
 build skipping the compute-to-compute ones (output wrong, decode length fixed by `ignore_eos`), `ab.sh 2`:
@@ -178,7 +181,7 @@ round 3 master: 73.7 73.8   hazards: 75.5 78.9
 read-after-write (the dispatch reads what the one before wrote), 2% write-after-read. The step is one long chain;
 what removes its barriers is fewer links: fused kernels.
 
-## Run 8 - 2026-12-07 15:10
+## Run 8 - 2026-12-07 09:40 (committed)
 
 Question: what do the activation quantizes cost as their own links? One decode step's kernel sequence (labels, one
 token) has 281 `quantize_q8_1` dispatches; what each follows:
@@ -218,7 +221,7 @@ Left on the quantize list: the shared expert's GLU matvec output (40 a token, th
 outputs within one workgroup) and the indexer's row writes (10).
 
 
-## Run 9 - 2026-12-07 17:30
+## Run 9 - 2026-12-07 10:54 (committed)
 
 Question: what quantizes are left after Run 8, and does the last one fold? The kernel sequence of a decode step
 (temporary per-dispatch trace) now has 40 `quantize_q8_1`, all after `glu_mat_vecs_q8_0` (the shared expert, read by
@@ -237,7 +240,7 @@ round 3 master: 80.3 82.3   fused GLU: 79.8 77.1
 ```
 79.9 vs 80.0: the expected ~1% (40 links) is under the bench's resolution. No separate quantize is left in the step.
 
-## Run 10 - 2026-12-07 19:00
+## Run 10 - 2026-12-07 11:06 (committed)
 
 Question: what makes a full-attention (QSA) layer ~52 dispatches where a GDN layer runs ~35? A per-dispatch trace with
 each dispatch's calling source line (temporary, a backtrace a dispatch), one decode step, one QSA layer:
@@ -262,7 +265,7 @@ round 3 master: 78.8 82.2   qsa: 81.1 82.4
 ```
 ~+4% (83.5 vs 80.1), ahead in every round.
 
-## Run 11 - 2026-12-07 16:00
+## Run 11 - 2026-12-07 16:31 (committed)
 
 Question: where does a decode token's GPU time go after #1147? `INFERENCE_VULKAN_PROFILE` on master (f1bc7a96b),
 ~386 tokens in 5 s, 4,291 ms of GPU (11.1 ms a token against an 11.9 ms token: GPU-bound). Per token:
@@ -281,7 +284,7 @@ paged_decode_stream_f16                            10        0.42
 The hyper-connection reads' three matvecs take 2.2 ms a token at 3-6x their bytes; the generic matvecs run at
 800+ GB/s. The exact kernel takes a workgroup a weight row, so the inject's 4 rows are 4 workgroups on 82 SMs.
 
-## Run 12 - 2026-12-07 16:20
+## Run 12 - 2026-12-07 16:31 (committed)
 
 Change: the inject (4 rows) and the mix-down (256 rows) read the same normed streams, so they go in one exact Q8_0
 dispatch: workgroups past the first weight's rows read a second weight binding and write a second output
@@ -296,7 +299,7 @@ round 3 master: 80.0 83.7   pair: 83.8 86.7
 ```
 81.1 -> 87.1 tok/s (+7.5%), ahead in every round.
 
-## Run 13 - 2026-12-07 16:40
+## Run 13 - 2026-12-07 16:31 (committed)
 
 Change: the short-row Q6_K matvec (the mix-up, 8192 rows of one 256-value block) gave each of 64 lanes a (row,
 sub-block) pair but kept every row's sums in every lane (`ROWS x MAX_M` = 64 accumulators), then reduced 8 x m sums by
@@ -312,7 +315,7 @@ round 3 pair: 82.6 88.6   short: 84.3 88.3
 ```
 85.7 -> 89.6 tok/s (+4.5%). Together with Run 12: ~81 -> ~90 tok/s on the 3090 (CUDA 114-124).
 
-## Run 14 - 2026-12-07 17:30
+## Run 14 - 2026-12-07 17:20 (committed)
 
 Change: the inject weights (`2 sigmoid(inject / streams)`, a `hyper` dispatch over 4 values after each read) fold
 into the paired exact matvec's epilogue for its second weight (`ExactSecond::inject_scale`, written as
@@ -327,7 +330,7 @@ round 3 #1153: 82.4 89.8   inject: 93.6 90.5
 87.2 -> 93.3 tok/s (+7%), ahead in every round: more than 80 dispatches at ~3 us explain, so the link it removes from
 the step's dependency chain cost more than its kernel.
 
-## Run 15 - 2026-12-07 18:30
+## Run 15 - 2026-12-07 17:20 (committed)
 
 Change (dropped): the mix-up's scaled SiLU (a `hyper_q8` dispatch before it, 80 a token) folded into the short-row
 Q6_K matvec, each workgroup making silu(x * scale)'s int8 blocks in shared memory (`mul_mat_vecs_short_q6_k_silu`,
@@ -336,7 +339,7 @@ serial `exp`s on 8 of 64 threads): 93.85 vs 93.8 tok/s. With 8 lanes a block (cl
 within the bench's noise. The 1,024 workgroups each redo the SiLU, which lengthens the matvec about as much as the
 removed link saved. Not kept.
 
-## Run 16 - 2026-12-07 18:50
+## Run 16 - 2026-12-07 17:20 (committed)
 
 Question: the GPU shows idle headroom during decode; is the host's recording the bound again now that a step's GPU
 time has shrunk? `ab.sh 3` of the same build eager against `INFERENCE_VULKAN_REPLAY=1` (#1142, no recording a step):
@@ -349,7 +352,7 @@ Replay is slower (~89 vs ~92.5), so recording is not the bound. The idle time is
 barrier-separated dispatches, many too small to fill the GPU while they start and drain. What pays is removing links
 without lengthening the kernels left (Run 14's +7% for 80 links whose kernel cost little).
 
-## Run 17 - 2026-12-07 19:40
+## Run 17 - 2026-12-07 18:13 (committed)
 
 Change (dropped): the attention block's write-back (InjectAdd) and the FFN read's group norm in one dispatch
 (`hyper_add_norm.comp`, a workgroup a (stream, row)): 40 fewer dispatches a token (1,501 -> 1,461).
@@ -368,7 +371,7 @@ mat_vecs_q5_k        8192x2048                30        24.8 us  ~11.5 MB ~465 G
 ```
 (~2.5 ms of a ~10.7 ms token; the 3090 reads ~900 GB/s.)
 
-## Run 18 - 2026-12-07 20:10
+## Run 18 - 2026-12-07 18:13 (committed)
 
 Change: the expert matvec (`moe_mat_vec_main.glsl`, every routed type) had the short-row kernel's old shape: a
 32-lane workgroup over 4 rows, lanes striding over (row, block) pairs, so each lane kept all 4 rows x 8 slots of sums
@@ -386,7 +389,7 @@ round 3 #1154: 87.7 90.4   moe: 88.3  95.6
 ```
 88.2 -> 94.5 tok/s (+7%), ahead in every round; first decodes past 95 tok/s.
 
-## Run 19 - 2026-12-07 21:00
+## Run 19 - 2026-12-07 18:51 (committed)
 
 Tooling: `vulkan_decode_matvec_bandwidth` (inference-tensor, ignored; `cargo nextest run -p inference-tensor --features
 vulkan --run-ignored only --no-capture vulkan_decode_matvec_bandwidth`) times each decode matvec alone at Qwen4's
@@ -421,7 +424,7 @@ round 3 #1155: 86.5 94.8   expert 64x8: 95.8 100.3   + dense 64: 101.9  99.9
 92.6 -> 98.8 tok/s (+6.7%) for the expert change; the dense one adds ~1% (noise) and changes the text, not kept. The
 end-to-end gain is larger than the kernel's own (~0.2 ms a token): more resident warps let it overlap its neighbours.
 
-## Run 20 - 2026-12-07 22:10
+## Run 20 - 2026-12-07 19:13 (committed)
 
 The bench (Run 19) with the smaller decode kernels added, on master (#1156), and a 4-value `hyper` op as the floor:
 ```
@@ -447,7 +450,7 @@ pick instead of 8 it takes 5.2 us, so a pick costs ~0.7 us: the latency of its t
 then min of the tied indices) behind the last pick. Shortening that needs another selection (one 64-bit (value, index)
 reduction a pick, or a threshold select); at most ~0.2 ms a token.
 
-## Run 21 - 2026-12-07 23:30
+## Run 21 - 2026-12-07 20:55 (committed)
 
 Changes tried and dropped, all measured in the decode bench (Run 19) or end to end against #1157:
 - The exact Q8_0 matvec (the hyper reads' pair, ~7.6 us) at other shapes: 4 rows a workgroup sharing their activation
@@ -478,7 +481,7 @@ the host becomes the bound again (iGPU).
 Also seen: `inference-vulkan memory::tests::two_streams_record_at_once` hung once for 12+ minutes inside a full
 `--vulkan` run (killed); alone it passes in 0.4 s three times out of three. A pre-existing intermittent deadlock.
 
-## Run 22 - 2026-12-08 00:30
+## Run 22 - 2026-12-07 20:55 (committed)
 
 Question: why do the matvecs read at ~400-500 GB/s? The block decodes read their weights as 16-bit loads
 (`uint16_t w[]`, a 32-bit word as two of them), so a lane's 32 values of IQ4_XS cost 8 loads for 16 bytes of
@@ -505,7 +508,7 @@ round 3 master: 104.1 103.9   wide: 104.3  99.1
 100.8 -> 103.7 tok/s (+2.9%), the kernels' own ~0.28 ms a token. Q8_0 (34-byte blocks) and Q6_K (210) are not
 4-byte aligned in their blocks and keep the u16 reads.
 
-## Run 23 - 2026-12-08 01:30
+## Run 23 - 2026-12-07 21:01 (committed)
 
 Q8_0 (dropped): its 34-byte blocks put the values at byte 34b + 2, 4-byte aligned only for odd b, so a lane read the
 block's 9 aligned words and shifted an even block's values into place by select (9 loads where it took 33, no
@@ -521,7 +524,7 @@ sum, and a clustered OR packing each word (same arithmetic, max and integer sum 
 the thread-a-block loop). 8.4 -> 7.2 us. Greedy 600 tokens identical; `ab.sh 3` 102.8 vs 102.9 tok/s (~0.05 ms a
 token, under the bench's resolution). The rest of the gap to 5.4 us is the counter's atomic and barriers.
 
-## Run 24 - 2026-12-08 03:30
+## Run 24 - 2026-12-07 21:31 (committed)
 
 Prefill. A 12K-token prompt (`prefill.py`, three distinct ~12K chunks of wiki_b, `max_tokens 1`): #1157 ~1,330 tok/s,
 #1158 (wide loads) ~1,410, against CUDA's ~3,600 (#1139). `INFERENCE_VULKAN_PROFILE` over a 5 s window of it:
@@ -553,7 +556,7 @@ gathered decode kernel's f32), both coherent.
 Prefill, alternated builds: master 1,362 / 1,368 / 1,376 and 1,414 / 1,408 / 1,400 tok/s; masked 1,760 / 1,791 /
 1,642 and 1,751 / 1,790 / 1,641: ~1,390 -> ~1,730 tok/s (+24%). Next: `gdn_recurrence` (~12 ms a call).
 
-## Run 25 - 2026-12-08 05:00
+## Run 25 - 2026-12-07 22:11 (committed)
 
 With the masked prefill (Run 24) the 12K prefill's profile has the masked attention on top
 (`paged_prefill_cm_wide_f16` ~1.5 s of a 5 s window: each row's tiles span the whole context under its mask) and
@@ -578,7 +581,7 @@ so greedy text differs from master; `vulkan_gdn_recurrence_matches_the_cpu` and 
 GDN ~1,820 tok/s (+11%). Decode `ab.sh 2`: 99.9 -> 102.7 tok/s. One master round's prompt returned HTTP 500 and its
 log was overwritten by the next round; three more rounds with a log each showed none.
 
-## Run 26 - 2026-12-08 06:30
+## Run 26 - 2026-12-07 23:05 (committed)
 
 Tile skipping in the masked prefill (dropped before building): a temporary count over a real 12K prefill's
 selections (1,230 slices past 8K keys) found a workgroup's 16 consecutive rows touching a median 93% of 32-position
@@ -613,7 +616,7 @@ Decode's matmuls are at parity; its gap is small kernels (~1.2 ms) and idle GPU 
 graph). Prefill's gap (235 ms per 1K tokens) is ~70% the attention kernel, 7.6x CUDA's flash attention on the same
 masked dense work, ~20% GDN (no chunked scan), ~18% matmuls. Next: the prefill attention kernel.
 
-## Run 27 - 2026-12-08 08:30
+## Run 27 - 2026-12-07 23:05 (committed)
 
 Prompt attention on NV_cooperative_matrix2 (`paged_prefill_cm2.comp`, f16 caches and 256-wide heads; the KHR builds
 stay for the rest and for devices without cm2). The KHR kernel's structure was the cost: 16x16 subgroup tiles, so
@@ -641,7 +644,7 @@ the tiny QSA model test pass. Perplexity over a 12,288-token window (`--llama-cp
 master 7.3410, cm2 7.3537 (+0.17% from master; CUDA's flash attention also takes f16 Q, scaled first, and f16 P).
 The backends' ~0.6% difference before this change is its own question.
 
-## Run 28 - 2026-12-08 10:00
+## Run 28 - 2026-12-08 07:36 (committed)
 
 GDN prefill in chunks, a port of CUDA's `gdn_chunked.cu` (the WY form: within a 64-token chunk A_tj = beta_t
 exp(G_t - G_j) k_t.k_j, T = (I + A)^-1, W = T (beta exp(G) k), U = T (beta v), Delta = U - W S0, y = exp(G) (q S0) +
@@ -661,7 +664,7 @@ prepare 1.18, inputs 0.66 a call (CUDA: 0.85, 0.41, 0.31); the scan is still ~3x
 12K prefill against master (#1163), two alternated rounds: ~2,212 -> ~2,319 tok/s (+5%; one master prompt at 1,918
 left out). (A first round compared against a stale local master without #1163: rebuilt against the merged one.)
 
-## Run 29 - 2026-12-08 08:20
+## Run 29 - 2026-12-08 08:34 (committed)
 
 The "scan ~3x CUDA" of Run 28 was a misread: CUDA's 12K prefill (`cu_pf.sqlite`) calls GDN on 2,048 tokens (prepare's
 grid 32 chunks), the Vulkan bench on 4,096. Per 64-token chunk: scan 26.7 us CUDA vs ~28 Vulkan, prepare 14 vs ~16,
@@ -707,7 +710,7 @@ conv:   2461 2472 2452 | 2439 2460 2447
 greedy continuation identical. Next: cm2 decoders for Q4_K / Q5_K / Q6_K / IQ4_XS (the quant matmuls' ~600 ms gap
 sits in the types cm2 does not take yet).
 
-## Run 30 - 2026-12-08 09:40
+## Run 30 - 2026-12-08 09:07 (committed)
 
 cm2 decoders for the superblock types (`cm2_q4_k.glsl`, `cm2_q5_k.glsl`, `cm2_q6_k.glsl`, `cm2_iq4_xs.glsl`; QK 256
 under `SUPERBLOCK` in moe_mm_cm2_head.glsl), dense and expert builds of each. Every value decodes its scale from the
@@ -735,7 +738,7 @@ The decode is the limit, not the matrix path. The IQ4_NL table as packed constan
 const array risks local memory) changed nothing measurable. Next lever: llama.cpp's per-tile scale cache in shared
 memory for Q4_K/Q5_K (and IQ4_XS's scales), est. +5% prefill.
 
-## Run 31 - 2026-12-08 09:05
+## Run 31 - 2026-12-08 09:07 (committed)
 
 Per-tile scales for the cm2 superblock decoders (llama.cpp's shAscales): `TILE_SCALES_FN` in moe_mm_cm2_main.glsl runs
 as the K loop enters a superblock, between barriers, each of the 128 threads decoding one tile row's scales into shared
@@ -757,7 +760,7 @@ sc: 2749 2790 2787 | 2745 2776 2776
 +11%; greedy continuation identical; PPL 7.3681 (unchanged). Vulkan Qwen4 12K prefill now ~2,770 against CUDA's
 ~3,710 (75%).
 
-## Run 32 - 2026-12-08 10:15
+## Run 32 - 2026-12-08 09:40 (committed)
 
 The attention gap, per 12K prefill (Run 31's build): Vulkan `paged_prefill_cm2` 960 dispatches x ~890 us = 855 ms;
 CUDA `flash_attn_ext_f16` 740 x 369 us = 273 ms (~12 TFLOP of masked causal work over 10 layers: ~45 TFLOPS CUDA,
@@ -779,7 +782,7 @@ Wider key tiles, dropped: BC 64 with K and V staged one after the other in the s
 48 KB), the tile's end masked (spans are whole 32-position tiles): attention bench (256 x 12,288, h256) 2.96 -> 3.49 ms
 (17.2 -> 14.6 TFLOPS).
 
-## Run 33 - 2026-12-08 10:45
+## Run 33 - 2026-12-08 11:39 (committed)
 
 Where `paged_prefill_cm2`'s time goes, by removing one part at a time (attention bench 256 x 12,288, h256, in
 `vulkan_decode_matvec_bandwidth`; results wrong, timing only):
@@ -803,7 +806,7 @@ whole context's K and V (~12.6 MB at 12K); more reuse needs more rows a workgrou
 already fills the register budget. Next for attention is a different shape (f16 O as llama.cpp's cm2 flash attention
 keeps it, freeing registers for 128 pairs or a prefetch), not more staging tweaks.
 
-## Run 34 - 2026-12-08 12:30
+## Run 34 - 2026-12-08 11:39 (committed)
 
 Restructuring `paged_prefill_cm2` after Run 33 (attention bench 256 x 12,288, h256; it drifts +-10% run to run, and an
 idle LAN server sharing the GPU made several first readings 1.5-2x slow: all below were rerun with the GPU free):
@@ -829,7 +832,7 @@ loads that cannot overlap compute (no registers or shared memory to stage the ne
 warp-level MMA and multi-stage cp.async pipelines; the Vulkan counterpart would be a subgroup-scope (KHR) kernel with
 its own staging pipeline, a rewrite with an uncertain payoff (Run 27's KHR kernel was 6 TFLOPS).
 
-## Run 35 - 2026-12-08 14:00
+## Run 35 - 2026-12-08 12:25 (committed)
 
 Contrast against CUDA's 12K prefill (`cu_pf.sqlite`), from the cm2 build's clean profile (F16 cache, every expert
 resident; Run 30) adjusted for Runs 31-32 by their own measurements (ms a prefill; per-dispatch times include overlap):
@@ -868,7 +871,7 @@ the profile's overlap-inflated ~700 suggested. The rest of the matmul gap is f16
 mmq; an int8 matrix-core path on NVIDIA (KHR cooperative matrix s8, today enabled only on RDNA3) is the lever there,
 a large one.
 
-## Run 36 - 2026-12-08 18:30
+## Run 36 - 2026-12-08 12:43 (committed)
 
 The hyper-connection ops split by op (labels added to `hyper` dispatches in the profiler), ~8K prefill, F16, every
 expert resident: GroupNorm 147 ms (404 calls, 364 us, ~740 GB/s), InjectAdd 122 (319 us, ~940 GB/s), Mix 115
@@ -894,7 +897,7 @@ fused, both:     3060 2941 2866 | 3098 2994 2925
 ```
 ~+2% (as both halves predicted). In the q3 rounds the fused build was ahead too (2083/2049 vs 1939-1967/1932-2180).
 
-## Run 37 - 2026-12-08 22:00
+## Run 37 - 2026-12-08 15:36 (committed)
 
 Prompt attention over quantized caches (q2-q8, NVFP4) took the KHR kernel (`paged_prefill_cm_wide_quant`): ~1.8 s of
 a 12K prefill against cm2's ~0.8 (Run 35's q3 profile), and the loader's `auto` cache picks q3 whenever VRAM is tight.
@@ -916,7 +919,7 @@ PPL (12,288 window): NVFP4 7.3515 -> 7.3551, q4 7.3369 -> 7.3789; on the new ker
 Not ordered by bits: one window's noise is ~+-0.4% here; correctness rests on the dequantized-reference test above.
 Greedy continuations differ from master's after a few words, both fluent.
 
-## Run 38 - 2026-12-08 23:30
+## Run 38 - 2026-12-08 16:06 (committed)
 
 Decode again (master c4b799c15, eager: replay stays opt-in, Run 16). Profile of an 800-token decode, its middle 5 s
 window (~453 tokens at 90.6 tok/s under the profiler): ~9.3 ms of GPU a token in 1,339 dispatches, 1,088 of them under
@@ -940,7 +943,7 @@ master: 98.8 95.9 97.8 96.7     joined: 105.6 100.0 101.4 101.6
 ~97.3 -> ~102.2 (+5%), ahead every round; greedy continuation identical. Next links of the same kind (no work added to
 the kernel left): rope with the cache row writes, the copies.
 
-## Run 39 - 2026-12-08 22:24
+## Run 39 - 2026-12-08 18:13 (committed)
 
 Question: which of a decode step's 1,300 dispatches are links of its dependency chain? The hazard tracker
 (`Hazards::conflicts`) puts a barrier in only where a dispatch reads or writes what one since the last barrier wrote, so
@@ -970,7 +973,7 @@ What the windows do show: 9.28 ms of GPU a token against 10.96 ms wall at 91.2 t
 ~1.7 ms a token (15%). Next: where that idle sits (recording ahead of the first submit, the logits read and sampling,
 submit boundaries).
 
-## Run 40 - 2026-12-09 00:06
+## Run 40 - 2026-12-08 18:13 (committed)
 
 Question: where is decode's GPU idle (Run 39: ~1.7 ms a token), and why is replay slower than eager?
 
@@ -1014,7 +1017,7 @@ the next step needs the token this one samples. CUDA breaks that with sampling o
 (`StepLookahead::OneToken`, the completion worker); Vulkan has neither. With them, replay would run at its GPU time,
 ~8.4 ms a step (~119 tok/s steady).
 
-## Run 41 - 2026-12-09 00:43
+## Run 41 - 2026-12-08 19:29 (committed)
 
 Question: does one-token decode lookahead (CUDA's `StepLookahead::OneToken`) close replay's serial host turnaround on
 Vulkan? Prototype first: 200 replays chained on the device (argmax into the capture's token input, no host round trip,
@@ -1050,7 +1053,7 @@ lookahead either. Qwen3-8B chains (lease engaged, ~1,000 tail steps), but its ea
 busy: no host gap to hide on this CPU. Lookahead would pay on a host-bound machine (a slower CPU) with a model without
 a token window; on this one, Qwen4 decode's remaining gap to CUDA is GPU time (Run 38) and its host cost per dispatch.
 
-## Run 42 - 2026-12-09 01:37
+## Run 42 - 2026-12-08 20:03 (committed)
 
 Profile inside replayed steps (one command buffer, so no host-driven gaps in the per-dispatch times), Qwen4 decode,
 8.80 ms of GPU a token: attention (`paged_decode_stream_f16`) 41.7 us a layer, 0.42 ms a token, at ~400 positions;
@@ -1075,7 +1078,7 @@ master: -- 102.5 96.6 102.2     fill 128: 108.2 108.3 103.8 101.2
 ~100.4 -> ~105.4 (+5%). The greedy continuation differs from byte 237 (attention's partials combine in another order),
 both fluent. Next: hyper_inject_norm, the router.
 
-## Run 43 - 2026-12-09 01:53
+## Run 43 - 2026-12-08 20:03 (committed)
 
 Two more of Run 42's slow small kernels, by the replay profile (GPU time a call, Qwen4 decode):
 - `hyper_inject_norm`: a decode step is 4 workgroups (its streams) of 256 threads summing 2,048 values through an
@@ -1092,7 +1095,7 @@ master 44ab8a8fa vs all three:    master -- 98.2 103.2 98.0    all three 111.3 1
 ```
 ~99.8 -> ~106.0 for the three (+6%), ahead in every pair; this machine's spread is a few percent run to run.
 
-## Run 44 - 2026-12-09 02:43
+## Run 44 - 2026-12-08 21:48 (committed)
 
 Where decode's remaining gap to CUDA sits (master c9a57b0bb). Steady rates (streamed 1,500-token decode, tokens 100 on,
 alternated, a server a round): eager 113.9 / 114.4 / 115.7 tok/s, replay 104.8-106.9 (GPU ~84% busy under replay).
@@ -1117,7 +1120,7 @@ by replaying them as a graph: no host cost a kernel, no idle mid-step. On Vulkan
 eager pays; replay removes it but adds ~1 ms of serial host work a step (input copies 0.21, input processing 0.28,
 n-gram staging 0.10, sampling's full-logits readback 0.13) and sizes attention for its capture's bucket. Next: those.
 
-## Run 45 - 2026-12-09 03:32
+## Run 45 - 2026-12-08 21:48 (committed)
 
 Replay's serial host work (Run 44's ~1 ms a step), by scratch timers over a steady 1,500-token decode (ms a step):
 input processing 0.44-0.59, of it 0.52 building the decode metadata as device tensors (an upload each); the replay
@@ -1149,7 +1152,7 @@ master eager vs pipelined replay:
 ~115.9 -> ~120.7 tok/s (+4%) over eager; a single run reached 123.8 at 95% busy. Long-prompt greedy continuation
 identical to eager. Left in the serial path: the token wait, n-gram gather and staging (~0.15 ms), the submit.
 
-## Run 46 - 2026-12-09 04:37
+## Run 46 - 2026-12-08 22:49 (committed)
 
 Prefill, three distinct ~12K-token prompts (35,779 tokens), both backends on master adb21cf12. Vulkan ~2,740 tok/s,
 CUDA ~3,650 (75%). GPU time per 1K tokens (Vulkan profiler; CUDA nsys): Vulkan 305 ms, CUDA 254. Attention 68.1 vs
@@ -1180,7 +1183,7 @@ K staged 2,593 / 2,580   (87-88% busy)
 K staging is worth ~2% end to end here, not the +11% the earlier A/B (no thermal logging) suggested; inline uploads add
 ~6%. Next: the n-gram gather (parallel or ahead of its layer), the prompt-start causal mask, the prefix snapshots.
 
-## Run 47 - 2026-12-09 04:56
+## Run 47 - 2026-12-08 23:07 (committed)
 
 The PLE layer's n-gram gather (Qwen4: one PLE layer, layer 2; its table read from a mapped GGUF, rows faulted in from
 tens of GB) ran in that layer's forward on the host, the GPU idle meanwhile. Now the forward starts a prompt chunk's
@@ -1197,7 +1200,7 @@ inline uploads (master fedf5ff58): 2,591 / 2,593 tok/s (88-89% busy)
 Vulkan prefill ~2,965 tok/s against CUDA's ~3,650 (81%; 75% at Run 46). Left: the causal mask built at each prompt's
 start (~83 ms), the recurrent prefix snapshots' synchronizes (~2.5%), the attention kernel (68 vs 30 ms per 1K tokens).
 
-## Run 48 - 2026-12-09 05:11
+## Run 48 - 2026-12-08 23:27 (committed)
 
 A prompt's first chunk built its dense causal mask on the host (`CausalMasker::make_causal_mask`: a 4,096-token chunk's
 64 MB of f32, then uploaded), ~83 ms with the GPU idle. Qwen4's QSA layers read it only as a layout flag, and Vulkan's
@@ -1210,7 +1213,7 @@ gather ahead (master 11dfc6fa4): 2,804 / 2,828 tok/s (93-95% busy)
 ```
 +8%. Vulkan prefill ~3,042 tok/s, ~83% of CUDA's ~3,650.
 
-## Run 49 - 2026-12-09 05:44
+## Run 49 - 2026-12-09 06:40 (committed)
 
 What bounds the cm2 prompt attention (`prompt_attention_throughput`, Qwen4's shape, f16 cache; master ~21 / 19 / 19
 TFLOPS at 2K / 6K / 12K positions)? Scratch cuts, not kept:
@@ -1237,7 +1240,7 @@ So two thirds of the time is the cache reads, the shared stores and barriers che
 Prefill A/B (f16 cache, three ~12K prompts a round): master cf5e23b7c 3,012 / 2,918 tok/s, unrolled staging 3,183 /
 3,180 (+7%). Vulkan prefill ~3,180 tok/s, ~87% of CUDA's ~3,650.
 
-## Run 50 - 2026-12-09 06:13
+## Run 50 - 2026-12-09 06:44 (committed)
 
 The host prefix store (8 GiB in memory, open by default) takes each recurrent prefix snapshot's new K/V blocks and
 recurrent state: `write_prefix_through` read them to the host one tensor at a time, K and V of each of Qwen4's 10
@@ -1259,7 +1262,7 @@ Side finding, not changed here: a prompt restored from the host store is not reu
 uploaded=50", then "reused=0 reason=checkpoint_unavailable cause=snapshot_beyond_match" (matched 3,200 tokens); A
 prefilled again in full. Same on the build before this change, same continuations.
 
-## Run 51 - 2026-12-09 06:45
+## Run 51 - 2026-12-09 06:57 (committed)
 
 Question: why Run 50's restored prompt is not reused. Same A, B, A run (`restore.py`, 16K context, store on), debug
 logging for the scheduler, prefix cacher and store.
@@ -1275,7 +1278,7 @@ tail first. Unit test `an_import_keeps_the_prefix_blocks_still_cached` (8 blocks
 without the hold, 8 with it. Same run on the fix: no "reused less" line, A again 0.81 s (2.52 s before), same
 continuation.
 
-## Run 52 - 2026-12-09 08:30
+## Run 52 - 2026-12-09 07:47 (committed)
 
 Question: what is left between Vulkan and CUDA prefill after #1184-#1186. Master 07c45b7a8, three ~12K prompts
 (35,779 tokens), plain rounds alternated: Vulkan 3,347 / 3,301 tok/s, CUDA 3,727 / 3,743 (89%). GPU time per 1K
@@ -1313,7 +1316,7 @@ Next: the hyper-connection reads could skip the f32 copy altogether through `mul
 tiles on the fly but takes f16 activations; f16 sits well above #620's q8_1 read, but it needs a KLD check against its
 f32 read (0.0329) before it replaces it.
 
-## Run 53 - 2026-12-09 08:10
+## Run 53 - 2026-12-09 14:35 (committed)
 
 Question: can the hyper-connection reads' prompt batches skip the f32 copy (Run 52) and read the Q8_0 blocks directly
 through `mul_mm_cm2_q8_0`, which decodes tiles on the fly but takes f16 activations (`convert_f16`), f32 sums?
@@ -1329,7 +1332,7 @@ As costly as the 8-bit read #620 measured and rejected (~0.010 over the f32 read
 f32 read 3,640 / 3,578 tok/s, f16 read 3,304 / 3,273 (-9%: a convert pass and the cm2 kernel at these shapes, k
 8,192 into 256, against the coopmat f32 matmul). Dropped: the reads keep the device-dequantized f32 copy.
 
-## Run 54 - 2026-12-09 17:05
+## Run 54 - 2026-12-09 18:27 (committed)
 
 Question: where does master (0586899fa, after #1187-#1193) stand against CUDA on the same build and card?
 
@@ -1345,7 +1348,7 @@ Short-context decode is ~90% of CUDA by default and ~97% under replay (still opt
 62-65 C, ~1.9 GHz. Next: the 1M window over a host K/V (`vulkan_host_kv_investigation.md`), CUDA's reference being
 988.5 s prefill and 81.8 tok/s decode for a 983K prompt (qwen4exp Run 107).
 
-## Run 55 - 2026-12-09 17:30
+## Run 55 - 2026-12-09 18:27 (committed)
 
 Question: why does Vulkan prefill fall from 97% of CUDA at 12K (f16 cache) to 80-88% from 30K up (q8 cache, host K/V
 or not)? `vulkan_host_kv_investigation.md` Run 7 has the per-length table.
@@ -1377,7 +1380,7 @@ element and skips no tile, so taking it past 32K would read every position.
 Next: a matrix-core kernel for gathered rows (a row's 8 query heads a kv head against its compact cache, as the cm2
 prefill kernel tiles), measured bottom-up on the gathered shape first; then the shared gather.
 
-## Run 56 - 2026-12-09 19:30
+## Run 56 - 2026-12-09 18:27 (committed)
 
 Change (branch `perf/vulkan-qwen4-1m`): QSA's gathered prompt rows on the matrix cores. `paged_prefill_cm2_main.glsl`
 under `QSA_ROWS` (`qsa_rows_cm2.comp`, `qsa_rows_cm2_quant.comp`): a workgroup takes one prompt row's query heads of a
@@ -1411,7 +1414,7 @@ A/B, alternated twice (`rows_ab.sh`; tok/s prefill / decode, 200 tokens):
 Next: the 64K prompt's remaining gap to CUDA (~80%): the masked prompt attention (65 vs 33 ms per 1K tokens, Run 55)
 and the quantized matmuls.
 
-## Run 57 - 2026-12-09 21:00
+## Run 57 - 2026-12-09 19:37 (committed)
 
 Question (#1194): with 256-wide heads, which side of the tiny model's masked-prompt mismatch (Run 56) is wrong?
 
@@ -1433,7 +1436,7 @@ Not a Vulkan fault: one position a backend jumping by ~1.2 at a step its own ari
 random checkpoint's QSA (which block a row keeps), which a tiny model swings hard on. The 64-wide-head checkpoint
 happens to hit none. Run 58 reworks the tiny test around this.
 
-## Run 58 - 2026-12-09 22:30
+## Run 58 - 2026-12-09 19:37 (committed)
 
 Question: can the tiny Qwen4 test still tell a broken kernel from a working one at Qwen4's shape (its purpose), given
 Run 57's ties?
@@ -1473,7 +1476,7 @@ healthy                                    both pass
 Also: `inference-vulkan`'s build script compiled its 298 shaders one `glslc` at a time (~2 min a shader edit, one core);
 now a thread a job (`NUM_JOBS`): 7.7 s, 1,252% CPU.
 
-## Run 59 - 2026-12-09 23:15
+## Run 59 - 2026-12-09 20:34 (committed)
 
 Question: with gathered rows on the matrix cores (Run 56), should prompts switch from the masked path to the gathered
 one sooner than 16 budgets (32K positions)? The masked kernel scans every position up to the context for each 8-row
@@ -1492,7 +1495,7 @@ budgets   12K prompt     30K prompt     64K prompt     (prefill tok/s)
 No gain: 16 is best or within noise everywhere, lower thresholds cost the shorter prompts most. Kept. Against CUDA
 (q8, Runs 4 and 55): ~92% at 12K, ~83% at 30K, ~88% at 64K. Next: profile both backends at 30K to rank what is left.
 
-## Run 60 - 2026-12-10 00:15
+## Run 60 - 2026-12-09 20:34 (committed)
 
 Question: what is left between Vulkan and CUDA in a 30K prefill (the masked range), and does the q8 prompt attention's
 per-workgroup decoding of the cache account for it?
@@ -1536,7 +1539,7 @@ f16 copy            3,471 / 2,830 / 2,655    3,360 / 2,579 / 2,654
 Next: the decode-side fixes held against the prompt path. Scoring with 16+ rows still gathers every pooled key,
 concatenates the halves, widens f16 to f32 and runs an f32 GEMM (`scores_gemm`): part of the f32 matmuls' 38 vs 29.
 
-## Run 61 - 2026-12-10 01:30
+## Run 61 - 2026-12-09 20:34 (committed)
 
 Question: is Run 60's tile skipping right? Its model A/B gained ~1%, too little for what the skipping should save.
 
@@ -1566,7 +1569,7 @@ CUDA (q8)           ~3,690 / ~3,340 / 3,072
 ```
 Vulkan q8 prefill is now ~95% of CUDA's from 12K to 64K.
 
-## Run 62 - 2026-12-10 02:45
+## Run 62 - 2026-12-09 20:50 (committed)
 
 Question: can Vulkan decode replay (opt-in since #1142, ~+8% on Qwen4 in Runs 45 and 54) be on by default for Qwen4?
 
@@ -1599,7 +1602,7 @@ second 30K prompt, same server      85d0b51c3092               85d0b51c3092
 steady decode (1,500 tokens)        111.5 / 106.5 tok/s        121.5 / 117.4     (+9.5%)
 ```
 
-## Run 63 - 2026-12-10 04:15
+## Run 63 - 2026-12-09 21:39 (committed)
 
 Question: where does Vulkan stand against CUDA on master 0cb52bc96 (#1197, #1198 in), 0 to 262K and with expert offload?
 
@@ -1646,7 +1649,7 @@ replay with the hooks               bafe5bef5b9f / 099a1094b887    91.8 / 93.0 t
 Left: with experts offloaded Vulkan decodes at ~79% of CUDA's 117 and prefills at 64-74%; with them resident every
 row is within 87-103% (the 2K prefill lowest).
 
-## Run 64 - 2026-12-10 06:00
+## Run 64 - 2026-12-09 22:38 (committed)
 
 Question: with experts offloaded (UD-Q5_K_S, default plan), where does Vulkan decode lose to CUDA (~92 against 117
 tok/s after #1199)?
@@ -1687,7 +1690,7 @@ UD-IQ4_XS resident       117.0 / 120.0             121.5 / 121.1   (+2.4%; CUDA 
 Next: the offload path itself, against CUDA's: miss rates on the same prompt (admission lag), fills off the decode
 stream.
 
-## Run 65 - 2026-12-10 09:00
+## Run 65 - 2026-12-10 08:56 (committed)
 
 Question: after #1200, what is left of offloaded decode's gap (98.5 against CUDA's 117 tok/s), and is it the
 expert cache's hit rate (the user: CUDA swaps hot experts back to the GPU so few miss)?
@@ -1733,7 +1736,7 @@ not chased.
 
 Next: the offload bookkeeping (one pass over cache and host stack, not two), then the exact matvec's remaining 2x.
 
-## Run 66 - 2026-12-10 12:00
+## Run 66 - 2026-12-10 08:56 (committed)
 
 Question: does one pass over the cache and the host stack (instead of a pass each, summed) take back the offload
 bookkeeping Run 65 measured (~0.85 ms a token, upper bound +2-7%)?
@@ -1758,7 +1761,7 @@ UD-IQ4_XS resident       124.2 / 123.2     124.2 / 123.5   (unchanged, as expect
 Offloaded decode stands at ~89% of CUDA (79% before #1199's follow-ups began). Left: the dense Q8_0 matvecs (exact
 reads ~2x CUDA's, Run 65), then offloaded prefill (77% of CUDA at 12K).
 
-## Run 67 - 2026-12-10 15:00
+## Run 67 - 2026-12-10 08:56 (committed)
 
 Question: why is the exact Q8_0 matvec (the hyper-connection reads) ~2x CUDA's time, and what layout closes it?
 
@@ -1797,7 +1800,7 @@ UD-IQ4_XS resident       123.7 / 119.1       124.6 / 125.4   (+2.6%, the first p
 Next: the shared expert's Q8_0 GLU (6.2 us against CUDA's ~3.9, the same u16 reads of 34-byte blocks), then offloaded
 prefill (77% of CUDA at 12K).
 
-## Run 68 - 2026-12-10 17:00
+## Run 68 - 2026-12-10 09:59 (committed)
 
 Question: what holds the shared expert's Q8_0 GLU (int8 output, 2 x 512 x 2048) at 6.2 us?
 
@@ -1813,7 +1816,7 @@ reads 3.4 us, mat_vecs_q8_0 2048x512 3.8, so the per-dispatch GPU figures carry 
 ```
 Kept as is. The per-kernel GPU figures carry the profiler's ~3 us floor, so the end-to-end ratios are the measure.
 
-## Run 69 - 2026-12-10 18:00
+## Run 69 - 2026-12-10 09:59 (committed)
 
 Question: where does offloaded prefill (UD-Q5_K_S, default plan: 200 of 256 experts cached a layer) lose to CUDA?
 
@@ -1852,7 +1855,7 @@ Larger prompt chunks (`--max-prefill-chunk-tokens`, one round, tok/s): master 8,
 cache's contents depend on when route logs land, and the two passes' split changes the order routes are summed in, so
 text comparisons between offloaded runs are not exact.
 
-## Run 70 - 2026-12-10 20:30
+## Run 70 - 2026-12-10 09:59 (committed)
 
 Question: does staging the next layer's uncached experts while this one computes (the user: the memory comes back once
 decode resumes) take back the prompt's host pass?
@@ -1888,7 +1891,7 @@ UD-Q5_K_S 28K prompt     2,026 / 1,914     2,605 / 2,605     (+33%; CUDA 30K: 2,
 Offloaded prefill: 12K level with CUDA, 30K at ~91%. The staging buffers live only while a prompt runs (pool memory),
 inside the activation reserve the plan already keeps; the expert cache keeps its slots.
 
-## Run 71 - 2026-12-10 23:30
+## Run 71 - 2026-12-10 12:17 (committed)
 
 Question: what is left of offloaded decode's gap to CUDA at the same offload, and how much of it is misses vs fills?
 
@@ -1926,7 +1929,7 @@ Off the decode stream the fills are free, but only once the misses stop reading 
 two contend for the link. The lever is the misses' bus reads (CUDA runs them on the CPU) or the fills' (a miss already
 reads its expert over the bus; the kernel could write it into a victim slot as it reads, a fill at no bus cost).
 
-## Run 72 - 2026-12-11 02:00
+## Run 72 - 2026-12-10 12:17 (committed)
 
 Question: does admitting decode misses on the device (the matvec that reads a missed expert over the bus copies it into
 a slot as it reads, so a fill costs no second bus read and no host recording) take back Run 71's fill cost?

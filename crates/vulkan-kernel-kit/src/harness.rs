@@ -78,6 +78,8 @@ pub struct Outcome {
     pub samples: Vec<f64>,
     /// Barriers and commands a repetition records.
     pub barriers: f64,
+    /// Of `barriers`, those within a repetition; the rest are between repetitions.
+    pub barriers_within: f64,
     pub commands: f64,
     pub error: Option<f64>,
     /// The pipelines it dispatched, with the driver's statistics (under [`crate::STATISTICS_ENV`]).
@@ -89,6 +91,11 @@ impl Outcome {
         let mut sorted = self.samples.clone();
         sorted.sort_by(f64::total_cmp);
         sorted.get(sorted.len() / 2).copied().unwrap_or(f64::NAN)
+    }
+
+    /// Barriers a repetition waits on for the one before.
+    pub fn between(&self) -> f64 {
+        self.barriers - self.barriers_within
     }
 
     /// The samples' range as a fraction of the median.
@@ -132,11 +139,13 @@ impl std::fmt::Display for Comparison {
             let ratio = base.map_or(1.0, |b| o.median() / b);
             writeln!(
                 f,
-                "  {:<28} {:>9.2} us  x{ratio:.3}  spread {:>4.1}%  {:.1} barriers {:.1} commands a rep{error}",
+                "  {:<28} {:>9.2} us  x{ratio:.3}  spread {:>4.1}%  barriers {:.1} within + {:.1} between, {:.1} \
+                 commands a rep{error}",
                 o.name,
                 o.median() / 1e3,
                 100.0 * o.spread(),
-                o.barriers,
+                o.barriers_within,
+                o.between(),
                 o.commands,
             )?;
             for (name, executables) in &o.pipelines {
@@ -177,6 +186,7 @@ impl Bench {
                 mutant: v.mutant,
                 samples: Vec::with_capacity(opts.rounds),
                 barriers: 0.0,
+                barriers_within: 0.0,
                 commands: 0.0,
                 error: None,
                 pipelines: Vec::new(),
@@ -212,7 +222,8 @@ impl Bench {
                 )?;
                 let outcome = &mut outcomes[i];
                 outcome.samples.push(sample.ns);
-                (outcome.barriers, outcome.commands) = (sample.barriers, sample.commands);
+                (outcome.barriers, outcome.barriers_within, outcome.commands) =
+                    (sample.barriers, sample.barriers_within, sample.commands);
                 outcome.pipelines = sample.pipelines;
                 if round == 0 {
                     outcome.error = variants[i]
@@ -240,10 +251,14 @@ impl Bench {
         let timed: Vec<&Outcome> = outcomes.iter().filter(|o| !o.mutant).collect();
         if let Some(first) = timed.first() {
             for o in &timed[1..] {
-                if (o.barriers - first.barriers).abs() > BARRIER_SLACK {
+                // within a repetition, more barriers are more steps (a quantize before a matvec), part of what is
+                // timed; between repetitions, fewer let one overlap the next where the other waits
+                let (between, first_between) = (o.between(), first.between());
+                if (between - first_between).abs() > BARRIER_SLACK {
                     problems.push(format!(
-                        "{} records {:.1} barriers a rep, {} {:.1}: one may be faster for its ordering alone",
-                        o.name, o.barriers, first.name, first.barriers
+                        "{} waits on {between:.1} barriers between repetitions, {} on {first_between:.1}: one may \
+                         overlap its next repetition where the other waits (Compare::serial makes all wait)",
+                        o.name, first.name
                     ));
                 }
             }
