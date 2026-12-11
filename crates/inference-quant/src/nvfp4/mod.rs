@@ -329,16 +329,15 @@ impl Nvfp4Layer {
         })
     }
 
-    /// Checkpoint experts (one builder each) as one stack of llama.cpp NVFP4 blocks on `device`, each expert's second
-    /// level its expert scale; None where the GGUF kernels can't take them (odd widths, devices with packed kernels).
-    pub fn gguf_block_experts(
+    /// Checkpoint experts (one builder each) as llama.cpp NVFP4 blocks, one expert after another, and each expert's
+    /// second level; None for widths the blocks don't divide.
+    pub fn gguf_block_expert_bytes(
         in_dim: usize,
         out_dim: usize,
         spec: Nvfp4LinearSpec,
         experts: &[ShardedVarBuilder],
-        device: &Device,
-    ) -> Result<Option<Arc<dyn QuantMethod>>> {
-        if !reads_gguf_blocks(device) || !in_dim.is_multiple_of(gguf_blocks::GGUF_BLOCK_VALUES) {
+    ) -> Result<Option<(Vec<u8>, Vec<f32>)>> {
+        if !in_dim.is_multiple_of(gguf_blocks::GGUF_BLOCK_VALUES) {
             return Ok(None);
         }
         let mut bytes = Vec::new();
@@ -349,6 +348,25 @@ impl Nvfp4Layer {
             bytes.extend(weight.block_bytes()?);
             globals.push(weight.global_scale);
         }
+        Ok(Some((bytes, globals)))
+    }
+
+    /// Checkpoint experts (one builder each) as one stack of llama.cpp NVFP4 blocks on `device`, each expert's second
+    /// level its expert scale; None where the GGUF kernels can't take them (odd widths, devices with packed kernels).
+    pub fn gguf_block_experts(
+        in_dim: usize,
+        out_dim: usize,
+        spec: Nvfp4LinearSpec,
+        experts: &[ShardedVarBuilder],
+        device: &Device,
+    ) -> Result<Option<Arc<dyn QuantMethod>>> {
+        if !reads_gguf_blocks(device) {
+            return Ok(None);
+        }
+        let Some((bytes, globals)) = Self::gguf_block_expert_bytes(in_dim, out_dim, spec, experts)?
+        else {
+            return Ok(None);
+        };
         let raw = crate::gguf::raw::RawGgufTensor::from_bytes(
             crate::gguf::kernel::GgufType::Nvfp4,
             &[experts.len(), out_dim, in_dim],

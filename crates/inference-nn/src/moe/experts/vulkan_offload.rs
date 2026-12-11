@@ -122,6 +122,7 @@ impl VulkanOffloadedExperts {
         topk: usize,
         device: &Device,
         act: GluAct,
+        scales: [Option<Tensor>; 3],
     ) -> Result<Self> {
         let experts = host[0].dims.0;
         let slots = slots.min(experts);
@@ -138,7 +139,7 @@ impl VulkanOffloadedExperts {
             down,
             act,
             skips: true,
-            scales: [None, None, None],
+            scales: scales.clone(),
         };
         let layer = Layer {
             host: into_experts(host_stacks),
@@ -244,7 +245,7 @@ impl Layer {
             down: copy(down)?,
             act: self.host.act,
             skips: true,
-            scales: [None, None, None],
+            scales: self.host.scales.clone(),
         })
     }
 
@@ -398,6 +399,7 @@ impl Layer {
                     lora: None,
                 },
                 config,
+                Some(&ids),
             )
         };
         // a decode's few routes read both stacks in one pass and admit its misses; a prompt's tiles take a stack a pass
@@ -427,6 +429,7 @@ impl Layer {
                     lora: None,
                 },
                 config,
+                Some(&ids),
             )?
         } else if routes >= STAGE_MIN_ROUTES {
             let cached = pass(&self.cache, &self.cache_table)?;
@@ -575,6 +578,14 @@ mod tests {
     // decode steps whose misses fill the cache between them, then a prompt: every output as resident experts give it
     // the same experts resident on the device and offloaded with SLOTS cached
     fn layers(vk: &Device) -> Result<(VulkanExperts, VulkanOffloadedExperts)> {
+        // a scale per expert and projection (checkpoint NVFP4's second level), unlike across both, so a route that
+        // takes a slot's or a staged place's scale instead of its expert's shows
+        let scale = |p: usize| -> Result<Option<Tensor>> {
+            let step = |e: usize| f32::from(u8::try_from((e * 3 + p) % 11).expect("under 11"));
+            let values = (0..EXPERTS).map(|e| 0.5 + 0.125 * step(e));
+            Ok(Some(Tensor::from_iter(values, vk)?))
+        };
+        let scales = [scale(0)?, scale(1)?, scale(2)?];
         let shapes = [
             (INTERMEDIATE, HIDDEN),
             (INTERMEDIATE, HIDDEN),
@@ -593,7 +604,7 @@ mod tests {
             down: resident_stack(2)?,
             act: GluAct::Silu,
             skips: false,
-            scales: [None, None, None],
+            scales: scales.clone(),
         };
         let host = |p: usize| HostStack {
             kind: BlockKind::Q8_0,
@@ -606,6 +617,7 @@ mod tests {
             TOPK,
             vk,
             GluAct::Silu,
+            scales,
         )?;
         Ok((resident, offloaded))
     }

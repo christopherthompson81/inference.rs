@@ -222,9 +222,10 @@ pub use clustered_head::{CLUSTER_TOKENS, ClusteredHead, HeadClustering};
 pub use distributed::{
     BarrierLike, Comm, Id, RingConfig, SumAllReduce,
     layers::{
-        ColumnParallelLayer, PackedColumnParallel, PackedLinear, PackedOutputLayout,
-        PreQuantizedExperts, ReplicatedLayer, RowParallelLayer, compute_kv_shard,
-        compute_n_kv_groups, validate_tp_head_layout,
+        CheckpointExpertStack, ColumnParallelLayer, PackedColumnParallel, PackedLinear,
+        PackedOutputLayout, PreQuantizedExperts, ReplicatedLayer, RowParallelLayer,
+        checkpoint_nvfp4_expert_stacks, compute_kv_shard, compute_n_kv_groups,
+        validate_tp_head_layout,
     },
     socket::{Client, Server},
 };
