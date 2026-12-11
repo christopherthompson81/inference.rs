@@ -2703,20 +2703,20 @@ mod tests {
                     let long = !glu && cols >= MATVEC_LONG_COLS;
                     let threads = if long { "64" } else { "32" };
                     let block = format!("{ty:?}").to_uppercase();
-                    let spirv = crate::kit::compile(
-                        &source,
-                        &[
-                            ("BLOCK", &block),
+                    let build = |force: bool, name: &str| -> Result<Arc<Pipeline>> {
+                        let mut defines = vec![
+                            ("BLOCK", block.as_str()),
                             ("GLU", if glu { "true" } else { "false" }),
                             ("THREADS", threads),
-                        ],
-                    )?;
-                    let slang = bench.pipeline(
-                        spirv,
-                        GLU_MATVECS_BINDINGS,
-                        GLU_MATVECS_PUSH_BYTES,
-                        "slang",
-                    )?;
+                        ];
+                        if force {
+                            defines.push(("FORCE_UNROLL", ""));
+                        }
+                        let spirv = crate::kit::compile(&source, &defines)?;
+                        bench.pipeline(spirv, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES, name)
+                    };
+                    let (slang, forced) =
+                        (build(false, "slang")?, build(true, "slang, forced unroll")?);
                     let kernels = &context.kernels;
                     let glsl = match (ty, glu, long) {
                         (_, true, _) => kernels.glu_mat_vecs(ty),
@@ -2767,7 +2767,7 @@ mod tests {
                         s_off = r.quantize_rows((&xs, 0), x_rows, cols, &scratch)?;
                         Ok(())
                     })?;
-                    let outs = (0..2)
+                    let outs = (0..3)
                         .map(|_| Buffer::new(context.device(), x_rows * rows * 4).map(Arc::new))
                         .collect::<Result<Vec<_>>>()?;
                     let groups = rows.div_ceil(MATVEC_ROWS);
@@ -2795,7 +2795,7 @@ mod tests {
                                y: &Arc<Buffer>| {
                         let (w, w2) = (&ws[i % copies], &w2s[i % copies]);
                         let mut bound = vec![w.buffer, scratch.buffer, y.buffer, scratch.buffer];
-                        if glu || std::ptr::eq(pipeline, &*slang) {
+                        if glu || !std::ptr::eq(pipeline, glsl) {
                             bound.push(w2.buffer);
                         }
                         pipeline.dispatch(r, &bound, push, grid);
@@ -2806,8 +2806,8 @@ mod tests {
                         Ok(())
                     };
                     let (run, error) = (&run, &error);
-                    let (glsl_push, slang_push, slang, context, outs) =
-                        (&glsl_push, &slang_push, &slang, &context, &outs);
+                    let (glsl_push, slang_push, slang, forced, context, outs) =
+                        (&glsl_push, &slang_push, &slang, &forced, &context, &outs);
                     let mut variants = vec![
                         crate::kit::Variant::new("glsl", move |raw, i| {
                             run(&context.wrap(raw), glsl, glsl_push, i, &outs[0])
@@ -2817,6 +2817,10 @@ mod tests {
                             run(&context.wrap(raw), slang, slang_push, i, &outs[1])
                         })
                         .checked(move || error(&outs[1])),
+                        crate::kit::Variant::new("slang, forced unroll", move |raw, i| {
+                            run(&context.wrap(raw), forced, slang_push, i, &outs[2])
+                        })
+                        .checked(move || error(&outs[2])),
                     ];
                     let comparison = bench.compare(
                         &mut variants,

@@ -15,6 +15,12 @@
 #ifndef BLOCK
 #define BLOCK Q8_0
 #endif
+// unrolled in the SPIR-V under FORCE_UNROLL, else left to the driver by a hint as glslc does
+#ifdef FORCE_UNROLL
+#define UNROLL [ForceUnroll]
+#else
+#define UNROLL [unroll]
+#endif
 
 struct Push {
     uint rows;
@@ -55,7 +61,7 @@ float half_at(bool second, uint at) {
 
 int dot8(uint4 a, uint4 e, uint4 p, uint4 o) {
     int q = 0;
-    [ForceUnroll]
+    UNROLL
     for (int i = 0; i < 4; i++) {
         q = dot4add_i8packed(a[i], p[i], q);
         q = dot4add_i8packed(e[i], o[i], q);
@@ -140,7 +146,7 @@ void mat_vecs<B : IBlock, let G : bool>(uint3 group, uint tid) {
     uint blocks = pc.cols / QK;
     float acc[ROWS * MAX_M];
     float acc2[ROWS * MAX_M];
-    [ForceUnroll]
+    UNROLL
     for (uint i = 0; i < ROWS * MAX_M; i++) {
         acc[i] = 0.0;
         acc2[i] = 0.0;
@@ -148,7 +154,7 @@ void mat_vecs<B : IBlock, let G : bool>(uint3 group, uint tid) {
     for (uint b = tid; b < blocks; b += THREADS) {
         float4 coef[ROWS], coef2[ROWS];
         uint4 lo[ROWS], hi[ROWS], lo2[ROWS], hi2[ROWS];
-        [ForceUnroll]
+        UNROLL
         for (uint r = 0; r < ROWS; r++) {
             // a row past the matrix decodes the last one, its sums never written
             uint row = min(row0 + r, pc.rows - 1);
@@ -157,7 +163,7 @@ void mat_vecs<B : IBlock, let G : bool>(uint3 group, uint tid) {
                 coef2[r] = unpack<B>(true, pc.w2_base, row, b, blocks, lo2[r], hi2[r]);
             }
         }
-        [ForceUnroll]
+        UNROLL
         for (uint mi = 0; mi < MAX_M; mi++) {
             if (mi >= pc.m) {
                 break;
@@ -165,7 +171,7 @@ void mat_vecs<B : IBlock, let G : bool>(uint3 group, uint tid) {
             uint xb = mi * blocks + b;
             uint4 x_lo = xq[2 * xb], x_hi = xq[2 * xb + 1];
             float2 sx = xs[pc.s_off + xb];
-            [ForceUnroll]
+            UNROLL
             for (uint r = 0; r < ROWS; r++) {
                 acc[r * MAX_M + mi] += B.block_dot(lo[r], hi[r], coef[r], x_lo, x_hi, sx);
                 if (G) {
@@ -176,12 +182,12 @@ void mat_vecs<B : IBlock, let G : bool>(uint3 group, uint tid) {
     }
     uint lanes = WaveGetLaneCount();
     uint subgroup = tid / lanes;
-    [ForceUnroll]
+    UNROLL
     for (uint mi = 0; mi < MAX_M; mi++) {
         if (mi >= pc.m) {
             break;
         }
-        [ForceUnroll]
+        UNROLL
         for (uint r = 0; r < ROWS; r++) {
             float sum = WaveActiveSum(acc[r * MAX_M + mi]);
             float sum2 = G ? WaveActiveSum(acc2[r * MAX_M + mi]) : 0.0;

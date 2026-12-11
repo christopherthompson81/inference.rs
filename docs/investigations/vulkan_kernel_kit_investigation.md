@@ -468,3 +468,25 @@ Findings:
 - Not tested: the remaining 11 block types (K-quants and i-quants, with shared lookup tables), Q8_OUT's atomics and
   clustered subgroup ops, the MoE matvecs, the cooperative-matrix prompt matmuls (Slang's `CoopMat` path on NVIDIA's
   `VK_NV_cooperative_matrix2` is the riskiest piece), and the laptop's RADV.
+
+## Run 11 - 2026-12-10 21:06
+
+Question: is Run 10's 0-5% Slang win from Slang, or from `[ForceUnroll]` unrolling in the SPIR-V? `mat_vecs.slang`
+now uses the `[unroll]` hint unless built with `FORCE_UNROLL`; `slang_trial_mat_vecs` times GLSL, Slang with the hint
+and Slang forced, three ways, two runs.
+
+```
+                       hint/glsl (2 runs)   forced/glsl (2 runs)
+Q8_0 plain, 4 shapes   0.997-1.002          0.987-0.995 (one 1.058)
+Q8_0 GLU,   4 shapes   0.999-1.002          0.947-0.987
+Q4_0 plain, 4 shapes   0.998-1.004          0.985-1.001
+Q4_0 GLU,   4 shapes   0.998-1.009          0.955-0.995
+registers: hint = glsl (67 Q8_0 plain); forced 64 plain, 116 GLU against 112
+```
+With the hint, Slang's build runs exactly as GLSL (same registers, within 0.5%): the Slang compiler adds nothing to
+speed. The win is the unrolling done before NVIDIA's compiler sees the loop, worth 3-5% on the GLU matvecs and ~1% on
+the plain ones. That is available to GLSL without Slang (hand-unrolled loops, or an unroll pass over the SPIR-V at
+build time).
+
+Implication: Slang's case reduces to authoring (generics and interfaces in place of `#ifdef`s and an include a type)
+against a 255 MB build dependency. Harvest the unroll in the GLSL instead.
