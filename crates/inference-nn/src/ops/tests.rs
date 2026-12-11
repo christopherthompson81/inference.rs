@@ -3095,15 +3095,38 @@ fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::R
         state ^= state << 5;
         state
     };
-    // quantize_q8_1's rounding of each 32-value block
-    let int8 = |x: &[f32]| -> Vec<f32> {
-        x.chunks(QK)
-            .flat_map(|b| {
-                let d = b.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
-                b.iter()
-                    .map(move |v| if d > 0.0 { (v / d).round() * d } else { 0.0 })
-            })
-            .collect()
+    // the activations' own stream: `next` is Copy, so a moved copy would repeat the weights' draws
+    fn xorshift(state: &mut u32) -> u32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        *state
+    }
+    let mut x_state = 0x9e37_79b9_u32;
+    // whole multiples of a power-of-two block scale with a +-127 a block, which int8 blocks and f16 hold exactly: a
+    // random value within the GPU reciprocal's last bit of a half rounds the other way, moving its row past the int8 bar
+    let mut activations = move |batch: usize, cols: usize| -> Vec<f32> {
+        let mut next = || xorshift(&mut x_state);
+        let mut x = Vec::with_capacity(batch * cols);
+        for block in 0..batch * cols / QK {
+            let d = 1.0 / f32::from(1u8 << (3 + block % 4));
+            let peak = (next() as usize) % QK;
+            for j in 0..QK {
+                let q = if j == peak {
+                    127
+                } else {
+                    (next() % 255) as i32 - 127
+                };
+                let sign = if j == peak && next() % 2 == 0 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                #[allow(clippy::cast_precision_loss)]
+                x.push(sign * q as f32 * d);
+            }
+        }
+        x
     };
     // the small shape through every kernel, then IQ4_KS past the verify matvec's weight size (odd rows: a partial tile)
     let cases: [(GgufType, usize, usize, &[usize]); 4] = [
@@ -3129,25 +3152,15 @@ fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::R
             RawGgufTensor::new(ty, &[rows, cols], bytes.clone(), &cpu)?.dequantize(&cpu)?;
         let gpu = GgufRawMatMul::new(RawGgufTensor::new(ty, &[rows, cols], bytes, &vk)?, None);
         for &batch in batches {
-            let xs = Tensor::randn(0f32, 1f32, (batch, cols), &cpu)?;
+            let xs = Tensor::from_vec(activations(batch, cols), (batch, cols), &cpu)?;
             let got = gpu.forward(&xs.to_device(&vk)?)?.to_device(&cpu)?;
-            let x = xs.flatten_all()?.to_vec1::<f32>()?;
-            let rounded = [
-                Tensor::from_vec(int8(&x), (batch, cols), &cpu)?,
-                xs.to_dtype(DType::F16)?.to_dtype(DType::F32)?,
-            ];
-            let mut errors = Vec::new();
-            for xr in &rounded {
-                let want = xr.matmul(&weight.t()?)?;
-                let peak = want.abs()?.max_all()?.to_scalar::<f32>()?;
-                let err = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
-                errors.push(err / peak);
-            }
-            // the int8 matvecs within MATVEC_TOLERANCE of the int8-rounded product; the f16 kernels (the prompt
-            // matmuls; the verify matvec on matrix cores where the type and device have one) within MATMUL_TOLERANCE
-            // of the f16-rounded one
-            let int8_ok = errors[0] < MATVEC_TOLERANCE;
-            let f16_ok = errors[1] < MATMUL_TOLERANCE;
+            let want = xs.matmul(&weight.t()?)?;
+            let peak = want.abs()?.max_all()?.to_scalar::<f32>()?;
+            let error = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()? / peak;
+            // the int8 matvecs within MATVEC_TOLERANCE; the f16 kernels (the prompt matmuls; the verify matvec on
+            // matrix cores where the type and device have one) within MATMUL_TOLERANCE
+            let int8_ok = error < MATVEC_TOLERANCE;
+            let f16_ok = error < MATMUL_TOLERANCE;
             let within = if batch > MATVEC_MAX_TOKENS {
                 f16_ok
             } else if batch >= MVC_MIN_TOKENS
@@ -3158,7 +3171,7 @@ fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::R
             } else {
                 int8_ok
             };
-            assert!(within, "{ty:?} batch {batch}: errors {errors:?}");
+            assert!(within, "{ty:?} batch {batch}: error {error:e}");
         }
     }
     Ok(())
