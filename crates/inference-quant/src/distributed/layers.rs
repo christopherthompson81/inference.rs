@@ -518,7 +518,10 @@ fn load_packed_weights(
             else {
                 return Ok(None);
             };
-            if !builder.contains_tensor(spec.scale_names.weight) {
+            // each projection loads apart as GGUF blocks, which a packed ModelOpt layer never becomes
+            if !builder.contains_tensor(spec.scale_names.weight)
+                || crate::nvfp4::reads_gguf_blocks(builder.device())
+            {
                 return Ok(None);
             }
             specs.push(spec);

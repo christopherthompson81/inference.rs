@@ -3063,6 +3063,55 @@ fn vulkan_add_rms_norm_matches_the_cpu() -> inference_tensor::Result<()> {
     Ok(())
 }
 
+// an FP8 checkpoint linear on Vulkan becomes Q8_0 blocks (its int8 kernels read no E4M3), matching the FP8 layer's own
+// output on the CPU within Q8_0's rounding
+#[test]
+fn vulkan_fp8_checkpoint_linears_run_as_q8_0() -> inference_tensor::Result<()> {
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    const ROWS: usize = 63;
+    const COLS: usize = 512;
+    const TOLERANCE: f32 = 1e-2;
+    let cpu = Device::Cpu;
+    // seeded draws: whole multiples of 1/8 within +-16, E4M3's grid
+    let draw = |n: usize, salt: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i * 2_654_435_761 + salt) % 257) as f32 / 8.0 - 16.0)
+            .collect()
+    };
+    let weight =
+        Tensor::from_vec(draw(ROWS * COLS, 7), (ROWS, COLS), &cpu)?.to_dtype(DType::F8E4M3)?;
+    let tensors = HashMap::from([
+        ("layer.weight".to_string(), weight),
+        (
+            "layer.weight_scale".to_string(),
+            Tensor::new(0.01f32, &cpu)?,
+        ),
+    ]);
+    let config = Some(inference_quant::QuantizedConfig::Fp8 {
+        weight_block_size: None,
+        activation_scheme: None,
+        fmt: None,
+        modules_to_not_convert: Vec::new(),
+    });
+    let layer = |device: &Device| {
+        let vb = ShardedSafeTensors::wrap(tensors.clone(), DType::F32, device.clone()).pp("layer");
+        inference_quant::ReplicatedLayer::new(COLS, ROWS, &config, false, vb)
+    };
+    let (on_cpu, on_vk) = (layer(&cpu)?, layer(&vk)?);
+    assert_eq!(on_vk.name(), "gguf-raw");
+    for tokens in [1usize, 5, 33] {
+        let x = Tensor::from_vec(draw(tokens * COLS, tokens), (tokens, COLS), &cpu)?;
+        let want = on_cpu.forward(&x)?;
+        let got = on_vk.forward(&x.to_device(&vk)?)?.to_device(&cpu)?;
+        let peak = want.abs()?.max_all()?.to_scalar::<f32>()?;
+        let error = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()? / peak;
+        assert!(error < TOLERANCE, "{tokens} tokens: {error}");
+    }
+    Ok(())
+}
+
 // raw GGUF weights on Vulkan (the int8 matvec at 1-2 tokens, its unrolled build at 3-8 or the verify matvec on
 // matrix cores, the prompt matmul past 8) against the CPU's dequantization, with the activations rounded as the
 // kernels take them (quantize_q8_1's int8 blocks, or f16 for the matrix-core kernels); IQ4_KS's row scale is copied into each block at upload, IQ4_XS and
@@ -3130,8 +3179,9 @@ fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::R
     };
     // the small shape through every kernel (63 rows: a partial workgroup), then a large shape at verify widths: IQ4_KS
     // past the matrix-core verify matvec's weight size, Q6_K through the int8 multi-row matvec
-    let cases: [(GgufType, usize, usize, &[usize]); 6] = [
+    let cases: [(GgufType, usize, usize, &[usize]); 7] = [
         (GgufType::Iq4Ks, ROWS, COLS, &[1, 2, 3, 5, 8, 33]),
+        (GgufType::Nvfp4, ROWS, COLS, &[1, 2, 3, 5, 8, 33]),
         (GgufType::Iq4Xs, ROWS, COLS, &[1, 2, 3, 5, 8, 33]),
         (GgufType::Iq4Nl, ROWS, COLS, &[1, 2, 3, 5, 8, 33]),
         (GgufType::Q6K, ROWS, COLS, &[1, 2, 3, 5, 8, 33]),
@@ -3145,6 +3195,13 @@ fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::R
             let scale = 0.0005 + 0.0002 * (i % 5) as f32;
             if ty.has_row_scale() {
                 row[..4].copy_from_slice(&scale.to_le_bytes());
+                continue;
+            }
+            // NVFP4's four UE4M3 sub-block scales lead each block: subnormals (2^-9 steps) up to 2^0
+            if ty == GgufType::Nvfp4 {
+                for block in row.chunks_exact_mut(ty.type_size()) {
+                    block[..4].iter_mut().for_each(|s| *s = 1 + *s % 0x38);
+                }
                 continue;
             }
             // Q6_K keeps its d last
