@@ -373,6 +373,34 @@ mod tests {
     use super::*;
     use crate::{Compare, Executable, Variant};
 
+    // the matrix shapes a kernel may be written for differ by vendor and driver; prints them for the device at hand
+    #[test]
+    fn cooperative_matrix_shapes_are_listed() -> Result<()> {
+        let device = match Device::new() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        let shapes = device.cooperative_matrix_shapes();
+        eprintln!(
+            "{}: {} cooperative-matrix shapes",
+            device.device_name(),
+            shapes.len()
+        );
+        for p in &shapes {
+            eprintln!(
+                "  {}x{}x{} {:?} x {:?} + {:?} -> {:?} {:?}",
+                p.m, p.n, p.k, p.a, p.b, p.c, p.result, p.scope
+            );
+        }
+        if device.features().cooperative_matrix {
+            assert!(!shapes.is_empty());
+        }
+        Ok(())
+    }
+
     // under STATISTICS_ENV a timing names the pipelines it dispatched, with the driver's statistics where it gives them
     #[test]
     fn statistics_follow_the_pipelines_a_timing_dispatched() -> Result<()> {

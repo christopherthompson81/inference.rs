@@ -3005,6 +3005,7 @@ mod tests {
                 bytes: len + cols * 4 + rows * 4,
                 warmup: 20,
                 reps: 100,
+                work_probes: &[],
             };
             let diagnosis = bench.diagnose(&subject, |raw, pipeline, i| {
                 context.wrap(raw).mat_vec_exact_on(
