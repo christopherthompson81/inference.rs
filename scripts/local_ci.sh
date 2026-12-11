@@ -4,8 +4,8 @@
 # not run here:
 # scripts/deep_checks.sh runs them on request.
 # --metal is the macOS counterpart of --cuda: the metal-only code paths are invisible to a CPU or CUDA lint.
-# --vulkan lints inference-vulkan, inference-tensor and the SDK with the `vulkan` feature and runs the Vulkan tests (needs
-# glslc; the GPU tests skip without a device).
+# --vulkan lints vulkan-kernel-kit, inference-vulkan, inference-tensor and the SDK with the `vulkan` feature and runs the
+# Vulkan tests (needs glslc; the GPU tests skip without a device).
 # --slim lints inference-core with no model families and with each family alone, so feature gates stay intact; it is
 # skipped when nothing inference-core builds on differs from origin/master.
 # With --cuda, the GPU-bound CUDA suite runs in the background while the CPU lint and tests run; the binding tests run
@@ -130,11 +130,17 @@ if [[ $metal -eq 1 ]]; then
     cargo "${CLIPPY[@]}" --features metal -- -D warnings || failed=1
     cargo nextest run --no-fail-fast --profile metal --features metal "${TEST_TARGETS[@]}" || failed=1
 fi
+VULKAN_PACKAGES=(-p vulkan-kernel-kit -p inference-vulkan -p inference-tensor -p inference-paged-attn -p inference-nn -p inference)
+VULKAN_FEATURES=vulkan,vulkan-kernel-kit/device-tests
 if [[ $vulkan -eq 1 ]]; then
-    VULKAN_PACKAGES=(-p inference-vulkan -p inference-tensor -p inference-paged-attn -p inference-nn -p inference)
-    cargo clippy "${VULKAN_PACKAGES[@]}" --features vulkan --tests -- -D warnings || failed=1
-    cargo nextest run --no-fail-fast "${NO_TESTS[@]}" "${VULKAN_PACKAGES[@]}" --features vulkan \
-        -E "$(narrowed 'package(inference-vulkan) | test(vulkan)')" || failed=1
+    # the kit is meant to leave the workspace: it may not depend on an inference crate
+    if grep -qE '^inference-' crates/vulkan-kernel-kit/Cargo.toml; then
+        echo "crates/vulkan-kernel-kit depends on an inference crate" >&2
+        failed=1
+    fi
+    cargo clippy "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" --tests -- -D warnings || failed=1
+    cargo nextest run --no-fail-fast "${NO_TESTS[@]}" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
+        -E "$(narrowed 'package(inference-vulkan) | package(vulkan-kernel-kit) | test(vulkan)')" || failed=1
 fi
 if [[ $lint -eq 1 ]]; then
     cargo "${CLIPPY[@]}" -- -D warnings || failed=1
@@ -291,8 +297,8 @@ if [[ $builds -gt 0 ]]; then
         record metal-tests replay test --no-run --features metal "${TEST_TARGETS[@]}"
     fi
     if [[ $vulkan -eq 1 ]]; then
-        record vulkan-lint lint_replay clippy "${VULKAN_PACKAGES[@]}" --features vulkan --tests
-        record vulkan-tests replay test --no-run "${VULKAN_PACKAGES[@]}" --features vulkan
+        record vulkan-lint lint_replay clippy "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" --tests
+        record vulkan-tests replay test --no-run "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES"
     fi
     if [[ $slim -eq 1 && $slim_skip -eq 0 ]]; then record slim slim_replay; fi
     if [[ ${#DOC_TARGETS[@]} -gt 0 ]]; then record docs doc_build --message-format=json; fi

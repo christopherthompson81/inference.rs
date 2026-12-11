@@ -2340,7 +2340,7 @@ mod tests {
         Ok(())
     }
 
-    // a Qwen3.6-shaped 4,096-token prompt through the Vulkan recurrence (INFERENCE_VULKAN_PROFILE splits the kernels)
+    // a Qwen3.6-shaped 4,096-token prompt through the Vulkan recurrence (VULKAN_KIT_PROFILE splits the kernels)
     #[test]
     #[ignore = "benchmark"]
     fn vulkan_gdn_prompt_speed() -> CandleResult<()> {

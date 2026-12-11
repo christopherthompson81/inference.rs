@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
+use crate::kit::{Pipeline, PipelineCache, PipelineSpec};
 use crate::map::{MAP_BINDINGS, MAP_PUSH_BYTES};
-use crate::memory::{Bound, Buffer};
 use crate::ops;
-use crate::pipeline::{Pipeline, PipelineSpec};
+use crate::{Bound, Buffer};
 use crate::{Error, Recorder, Result, shaders};
 
 // values a block of the 32-value types holds
@@ -73,9 +73,9 @@ macro_rules! kernels {
         }
     }
 
-            pub(crate) fn new(device: &ash::Device, cache: ash::vk::PipelineCache) -> Result<Self> {
+            pub(crate) fn new(device: &crate::kit::Device, cache: &PipelineCache) -> Result<Self> {
                 let specs = [$(PipelineSpec::new(shaders::$spirv, $bindings, $push, stringify!($name))$(.constant($constant))?,)*];
-                let mut built = Pipeline::build_all(device, cache, &specs)?.into_iter();
+                let mut built = cache.build_all(device, &specs)?.into_iter();
                 Ok(Self {
                     $($name: built.next().expect("a pipeline a spec"),)*
                 })
@@ -83,7 +83,7 @@ macro_rules! kernels {
 
             /// # Safety
             /// No submit may still use the pipelines.
-            pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
+            pub(crate) unsafe fn destroy(&self, device: &crate::kit::ash::Device) {
                 // SAFETY: the caller's contract
                 unsafe {
                     $(self.$name.destroy(device);)*
@@ -500,8 +500,8 @@ pub(crate) const CONVERT_THREADS: usize = 256;
 
 impl CoopKernels {
     pub(crate) fn new(
-        device: &ash::Device,
-        cache: ash::vk::PipelineCache,
+        device: &crate::kit::Device,
+        cache: &PipelineCache,
         subgroup: Option<u32>,
         cm2: bool,
         int8: bool,
@@ -876,7 +876,7 @@ impl CoopKernels {
                 ));
             }
         }
-        let mut built = Pipeline::build_all(device, cache, &specs)?.into_iter();
+        let mut built = cache.build_all(device, &specs)?.into_iter();
         let mut take = |n: usize| built.by_ref().take(n).collect::<Vec<_>>();
         let mul_mmc = take(BLOCK_TYPES);
         let mul_mmcl = take(BLOCK_TYPES);
@@ -1014,7 +1014,7 @@ impl CoopKernels {
 
     /// # Safety
     /// No submit may still use the pipelines.
-    pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
+    pub(crate) unsafe fn destroy(&self, device: &crate::kit::ash::Device) {
         for pipeline in self
             .mul_mmc
             .iter()
@@ -1462,11 +1462,7 @@ impl Recorder<'_> {
                         1,
                     ],
                 );
-                self.work.set(
-                    self.work
-                        .get()
-                        .saturating_add((op.rows * op.cols * op.x_rows) as u64),
-                );
+                self.add_work((op.rows * op.cols * op.x_rows) as u64);
                 self.retain(op.weights.clone() as crate::Retained);
                 self.retain(op.x.clone());
                 self.retain(op.y.clone());
@@ -1491,11 +1487,7 @@ impl Recorder<'_> {
                     1,
                 ],
             );
-            self.work.set(
-                self.work
-                    .get()
-                    .saturating_add((op.rows * op.cols * op.x_rows) as u64),
-            );
+            self.add_work((op.rows * op.cols * op.x_rows) as u64);
             self.retain(op.weights.clone() as crate::Retained);
             self.retain(op.x.clone());
             self.retain(op.y.clone());
@@ -1541,11 +1533,7 @@ impl Recorder<'_> {
                     1,
                 ],
             );
-            self.work.set(
-                self.work
-                    .get()
-                    .saturating_add((op.rows * op.cols * op.x_rows) as u64),
-            );
+            self.add_work((op.rows * op.cols * op.x_rows) as u64);
             self.retain(scratch.clone());
             self.retain(op.weights.clone() as crate::Retained);
             self.retain(op.y.clone());
@@ -1659,7 +1647,7 @@ impl Recorder<'_> {
             && let Ok(counters) = self.block_counters()
         {
             let out = Arc::new(Buffer::new(
-                op.y.context(),
+                op.y.device(),
                 MatVec::scratch_bytes(op.x_rows, op.rows),
             )?);
             let out_s_off = values / BLOCK_VALUES * Q8_WORD_BYTES / Q8_SCALE_BYTES;
@@ -1850,8 +1838,8 @@ mod tests {
         let Some(context) = context() else {
             return;
         };
-        assert_eq!(context.kernels.quantize_q8_1.writes, 0b110);
-        assert_eq!(context.kernels.mat_vecs_q8_0.writes, 0b100);
+        assert_eq!(context.kernels.quantize_q8_1.writes(), 0b110);
+        assert_eq!(context.kernels.mat_vecs_q8_0.writes(), 0b100);
     }
 
     // a decode row's RMS norm writes its int8 blocks for the next matvec: that matvec matches one over the same values
@@ -1869,21 +1857,24 @@ mod tests {
             let mut pages = Pages::new(len);
             weights(ty, pages.bytes(), ROWS, cols);
             let weights: Arc<dyn Bound> =
-                Arc::new(Buffer::with_bytes(&context, &pages.bytes()[..len])?);
+                Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
             let x: Vec<f32> = (0..x_rows * cols)
                 .map(|i| ((i * 37 % 101) as f32 - 50.0) / (9.0 + (i / cols) as f32))
                 .collect();
             let alpha: Vec<f32> = (0..cols).map(|i| 0.5 + (i % 11) as f32 / 10.0).collect();
             let (xs, alphas) = (
-                Arc::new(Buffer::with_f32(&context, &x)?),
-                Arc::new(Buffer::with_f32(&context, &alpha)?),
+                Arc::new(Buffer::with_f32(context.device(), &x)?),
+                Arc::new(Buffer::with_f32(context.device(), &alpha)?),
             );
-            let normed = Arc::new(Buffer::new(&context, x_rows * cols * 4)?);
+            let normed = Arc::new(Buffer::new(context.device(), x_rows * cols * 4)?);
             let (cached_y, apart_y) = (
-                Arc::new(Buffer::new(&context, x_rows * ROWS * 4)?),
-                Arc::new(Buffer::new(&context, x_rows * ROWS * 4)?),
+                Arc::new(Buffer::new(context.device(), x_rows * ROWS * 4)?),
+                Arc::new(Buffer::new(context.device(), x_rows * ROWS * 4)?),
             );
-            let scratch = Arc::new(Buffer::new(&context, MatVec::scratch_bytes(x_rows, cols))?);
+            let scratch = Arc::new(Buffer::new(
+                context.device(),
+                MatVec::scratch_bytes(x_rows, cols),
+            )?);
             let op = |x, y| MatVec {
                 ty,
                 weights: &weights,
@@ -1923,7 +1914,7 @@ mod tests {
                     );
                 }
             }
-            let apart = Arc::new(Buffer::with_f32(&context, &values)?);
+            let apart = Arc::new(Buffer::with_f32(context.device(), &values)?);
             context.submit(|r| r.mat_vec(&op(&apart, &apart_y)))?;
             assert_eq!(
                 cached_y.read_f32()?,
@@ -1949,23 +1940,26 @@ mod tests {
         let mut pages = Pages::new(len);
         weights(ty, pages.bytes(), ROWS, COLS);
         let weights: Arc<dyn Bound> =
-            Arc::new(Buffer::with_bytes(&context, &pages.bytes()[..len])?);
+            Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
         let wave = |k: usize| -> Vec<f32> {
             (0..COLS)
                 .map(|i| ((i * k % 101) as f32 - 50.0) / 13.0)
                 .collect()
         };
         let (xs, gate, scale) = (
-            Arc::new(Buffer::with_f32(&context, &wave(37))?),
-            Arc::new(Buffer::with_f32(&context, &wave(53))?),
-            Arc::new(Buffer::with_f32(&context, &wave(7))?),
+            Arc::new(Buffer::with_f32(context.device(), &wave(37))?),
+            Arc::new(Buffer::with_f32(context.device(), &wave(53))?),
+            Arc::new(Buffer::with_f32(context.device(), &wave(7))?),
         );
-        let normed = Arc::new(Buffer::new(&context, COLS * 4)?);
+        let normed = Arc::new(Buffer::new(context.device(), COLS * 4)?);
         let (cached_y, apart_y) = (
-            Arc::new(Buffer::new(&context, ROWS * 4)?),
-            Arc::new(Buffer::new(&context, ROWS * 4)?),
+            Arc::new(Buffer::new(context.device(), ROWS * 4)?),
+            Arc::new(Buffer::new(context.device(), ROWS * 4)?),
         );
-        let scratch = Arc::new(Buffer::new(&context, MatVec::scratch_bytes(1, COLS))?);
+        let scratch = Arc::new(Buffer::new(
+            context.device(),
+            MatVec::scratch_bytes(1, COLS),
+        )?);
         let op = |x, y| MatVec {
             ty,
             weights: &weights,
@@ -1993,7 +1987,7 @@ mod tests {
             })?;
             r.mat_vec(&op(&normed, &cached_y))
         })?;
-        let apart = Arc::new(Buffer::with_f32(&context, &normed.read_f32()?)?);
+        let apart = Arc::new(Buffer::with_f32(context.device(), &normed.read_f32()?)?);
         context.submit(|r| r.mat_vec(&op(&apart, &apart_y)))?;
         assert_eq!(cached_y.read_f32()?, apart_y.read_f32()?);
         Ok(())
@@ -2015,7 +2009,7 @@ mod tests {
             let mut pages = Pages::new(len);
             weights(ty, pages.bytes(), rows, cols);
             Ok(Arc::new(Buffer::with_bytes(
-                &context,
+                context.device(),
                 &pages.bytes()[..len],
             )?))
         };
@@ -2028,14 +2022,19 @@ mod tests {
             let x: Vec<f32> = (0..x_rows * COLS)
                 .map(|i| ((i * 37 % 101) as f32 - 50.0) / (17.0 + x_rows as f32))
                 .collect();
-            let xs = Arc::new(Buffer::with_f32(&context, &x)?);
-            let mid = Arc::new(Buffer::new(&context, x_rows * ROWS * 4)?);
-            let scratch = Arc::new(Buffer::new(&context, MatVec::scratch_bytes(x_rows, COLS))?);
-            let down_scratch =
-                Arc::new(Buffer::new(&context, MatVec::scratch_bytes(x_rows, ROWS))?);
+            let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+            let mid = Arc::new(Buffer::new(context.device(), x_rows * ROWS * 4)?);
+            let scratch = Arc::new(Buffer::new(
+                context.device(),
+                MatVec::scratch_bytes(x_rows, COLS),
+            )?);
+            let down_scratch = Arc::new(Buffer::new(
+                context.device(),
+                MatVec::scratch_bytes(x_rows, ROWS),
+            )?);
             let (cached_y, apart_y) = (
-                Arc::new(Buffer::new(&context, x_rows * DOWN_ROWS * 4)?),
-                Arc::new(Buffer::new(&context, x_rows * DOWN_ROWS * 4)?),
+                Arc::new(Buffer::new(context.device(), x_rows * DOWN_ROWS * 4)?),
+                Arc::new(Buffer::new(context.device(), x_rows * DOWN_ROWS * 4)?),
             );
             context.submit(|r| {
                 r.glu_mat_vec(&GluMatVec {
@@ -2069,7 +2068,7 @@ mod tests {
                 .find_quantized(&mid, 0, x_rows * ROWS)
                 .expect("the GLU's blocks are cached");
             assert!(!Arc::ptr_eq(&blocks, &down_scratch), "{x_rows} rows");
-            let apart = Arc::new(Buffer::with_f32(&context, &mid.read_f32()?)?);
+            let apart = Arc::new(Buffer::with_f32(context.device(), &mid.read_f32()?)?);
             context.submit(|r| {
                 r.mat_vec(&MatVec {
                     ty,
@@ -2104,12 +2103,15 @@ mod tests {
         let mut pages = Pages::new(len);
         weights(ty, pages.bytes(), ROWS, COLS);
         let weights: Arc<dyn Bound> =
-            Arc::new(Buffer::with_bytes(&context, &pages.bytes()[..len])?);
+            Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
         let a: Vec<f32> = (0..X_ROWS * 2 * COLS)
             .map(|i| ((i * 37 % 101) as f32 - 50.0) / 17.0)
             .collect();
-        let xs = Arc::new(Buffer::with_f32(&context, &a)?);
-        let scratch = Arc::new(Buffer::new(&context, MatVec::scratch_bytes(X_ROWS, COLS))?);
+        let xs = Arc::new(Buffer::with_f32(context.device(), &a)?);
+        let scratch = Arc::new(Buffer::new(
+            context.device(),
+            MatVec::scratch_bytes(X_ROWS, COLS),
+        )?);
         fn op<'a>(
             weights: &'a Arc<dyn Bound>,
             scratch: &'a Arc<Buffer>,
@@ -2153,10 +2155,10 @@ mod tests {
             ),
         ];
         for (map_op, strides, want) in cases {
-            let out = Arc::new(Buffer::new(&context, X_ROWS * COLS * 4)?);
+            let out = Arc::new(Buffer::new(context.device(), X_ROWS * COLS * 4)?);
             let (cached_y, apart_y) = (
-                Arc::new(Buffer::new(&context, X_ROWS * ROWS * 4)?),
-                Arc::new(Buffer::new(&context, X_ROWS * ROWS * 4)?),
+                Arc::new(Buffer::new(context.device(), X_ROWS * ROWS * 4)?),
+                Arc::new(Buffer::new(context.device(), X_ROWS * ROWS * 4)?),
             );
             context.submit(|r| {
                 r.map_f32(&crate::map::Map {
@@ -2188,15 +2190,15 @@ mod tests {
                     "{map_op:?}: {got} vs {want}"
                 );
             }
-            let apart = Arc::new(Buffer::with_f32(&context, &values)?);
+            let apart = Arc::new(Buffer::with_f32(context.device(), &values)?);
             context.submit(|r| r.mat_vec(&op(&weights, &scratch, &apart, &apart_y)))?;
             assert_eq!(cached_y.read_f32()?, apart_y.read_f32()?, "{map_op:?}");
         }
         // a hyper-connection's mix over two streams, its blocks the same way
-        let out = Arc::new(Buffer::new(&context, X_ROWS * COLS * 4)?);
+        let out = Arc::new(Buffer::new(context.device(), X_ROWS * COLS * 4)?);
         let (cached_y, apart_y) = (
-            Arc::new(Buffer::new(&context, X_ROWS * ROWS * 4)?),
-            Arc::new(Buffer::new(&context, X_ROWS * ROWS * 4)?),
+            Arc::new(Buffer::new(context.device(), X_ROWS * ROWS * 4)?),
+            Arc::new(Buffer::new(context.device(), X_ROWS * ROWS * 4)?),
         );
         context.submit(|r| {
             r.hyper(&crate::Hyper {
@@ -2212,7 +2214,7 @@ mod tests {
             })?;
             r.mat_vec(&op(&weights, &scratch, &out, &cached_y))
         })?;
-        let apart = Arc::new(Buffer::with_f32(&context, &out.read_f32()?)?);
+        let apart = Arc::new(Buffer::with_f32(context.device(), &out.read_f32()?)?);
         context.submit(|r| r.mat_vec(&op(&weights, &scratch, &apart, &apart_y)))?;
         assert_eq!(cached_y.read_f32()?, apart_y.read_f32()?, "Mix");
         Ok(())
@@ -2233,14 +2235,14 @@ mod tests {
         let mut pages = Pages::new(len);
         weights(ty, pages.bytes(), ROWS, COLS);
         let weights: Arc<dyn Bound> =
-            Arc::new(Buffer::with_bytes(&context, &pages.bytes()[..len])?);
+            Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
         let x: Vec<f32> = (0..COLS).map(|i| (i % 7) as f32 - 3.0).collect();
-        let xs = Arc::new(Buffer::with_f32(&context, &x)?);
+        let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
         let ys: Vec<_> = (0..3)
-            .map(|_| Buffer::new(&context, ROWS * 4).map(Arc::new))
+            .map(|_| Buffer::new(context.device(), ROWS * 4).map(Arc::new))
             .collect::<Result<_>>()?;
         let scratches: Vec<_> = (0..3)
-            .map(|_| Buffer::new(&context, MatVec::scratch_bytes(1, COLS)).map(Arc::new))
+            .map(|_| Buffer::new(context.device(), MatVec::scratch_bytes(1, COLS)).map(Arc::new))
             .collect::<Result<_>>()?;
         let op = |y, scratch| MatVec {
             ty,
@@ -2263,9 +2265,12 @@ mod tests {
         let (first, again, after) = (ys[0].read_f32()?, ys[1].read_f32()?, ys[2].read_f32()?);
         assert_eq!(first, again);
         // against an all-ones row: each output the row's weight sum
-        let ones = Arc::new(Buffer::with_f32(&context, &vec![1.0; COLS])?);
-        let want = Arc::new(Buffer::new(&context, ROWS * 4)?);
-        let fresh = Arc::new(Buffer::new(&context, MatVec::scratch_bytes(1, COLS))?);
+        let ones = Arc::new(Buffer::with_f32(context.device(), &vec![1.0; COLS])?);
+        let want = Arc::new(Buffer::new(context.device(), ROWS * 4)?);
+        let fresh = Arc::new(Buffer::new(
+            context.device(),
+            MatVec::scratch_bytes(1, COLS),
+        )?);
         context.submit(|r| {
             r.mat_vec(&MatVec {
                 x: &ones,
@@ -2310,14 +2315,17 @@ mod tests {
             let size = ty.block_bytes();
             let blocks = cols / BLOCK_VALUES;
             let weights: Arc<dyn Bound> =
-                Arc::new(Buffer::with_bytes(&context, &pages.bytes()[..len])?);
-            let mut xs = Buffer::new(&context, (X_AT + x_rows * cols) * 4)?;
+                Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
+            let mut xs = Buffer::new(context.device(), (X_AT + x_rows * cols) * 4)?;
             xs.write(X_AT * 4, f32_bytes(&x))?;
             let (xs, ys) = (
                 Arc::new(xs),
-                Arc::new(Buffer::new(&context, x_rows * ROWS * 4)?),
+                Arc::new(Buffer::new(context.device(), x_rows * ROWS * 4)?),
             );
-            let scratch = Arc::new(Buffer::new(&context, MatVec::scratch_bytes(x_rows, cols))?);
+            let scratch = Arc::new(Buffer::new(
+                context.device(),
+                MatVec::scratch_bytes(x_rows, cols),
+            )?);
             context.submit(|r| {
                 r.mat_vec(&MatVec {
                     ty,
@@ -2391,10 +2399,13 @@ mod tests {
             let size = ty.block_bytes();
             let blocks = COLS / BLOCK_VALUES;
             let weights: Arc<dyn Bound> =
-                Arc::new(Buffer::with_bytes(&context, &pages.bytes()[..len])?);
-            let xs = Arc::new(Buffer::with_f32(&context, &x)?);
-            let ys = Arc::new(Buffer::new(&context, x_rows * rows * 4)?);
-            let scratch = Arc::new(Buffer::new(&context, MatVec::scratch_bytes(x_rows, COLS))?);
+                Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
+            let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+            let ys = Arc::new(Buffer::new(context.device(), x_rows * rows * 4)?);
+            let scratch = Arc::new(Buffer::new(
+                context.device(),
+                MatVec::scratch_bytes(x_rows, COLS),
+            )?);
             context.submit(|r| {
                 r.mat_vec(&MatVec {
                     ty,
@@ -2443,7 +2454,7 @@ mod tests {
         };
         const ROWS: usize = 64;
         const COLS: usize = 256;
-        const DISPATCHES: usize = 3 * crate::stream::DISPATCHES_PER_SUBMIT / 2;
+        const DISPATCHES: usize = 3 * crate::kit::DISPATCHES_PER_SUBMIT / 2;
         let ty = BlockType::Q8_0;
         let len = len(ty, ROWS, COLS);
         let mut pages = Pages::new(len);
@@ -2451,13 +2462,16 @@ mod tests {
         // -1, 0 and 1, which the int8 activations hold exactly
         let x: Vec<f32> = (0..COLS).map(|i| (i % 3) as f32 - 1.0).collect();
         let want = reference(ty, pages.bytes(), ROWS, COLS, &x);
-        let ys = Arc::new(Buffer::new(&context, DISPATCHES * ROWS * 4)?);
-        let scratch = Arc::new(Buffer::new(&context, MatVec::scratch_bytes(1, COLS))?);
+        let ys = Arc::new(Buffer::new(context.device(), DISPATCHES * ROWS * 4)?);
+        let scratch = Arc::new(Buffer::new(
+            context.device(),
+            MatVec::scratch_bytes(1, COLS),
+        )?);
         {
             // SAFETY: `pages` outlives every submit, which `synchronize` below waits for
             let weights: Arc<dyn Bound> =
-                Arc::new(unsafe { ImportedMemory::new(&context, &pages.bytes()[..len])? });
-            let xs = Arc::new(Buffer::with_f32(&context, &x)?);
+                Arc::new(unsafe { ImportedMemory::new(context.device(), &pages.bytes()[..len])? });
+            let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
             for d in 0..DISPATCHES {
                 context.record(|r| {
                     r.mat_vec(&MatVec {
@@ -2502,15 +2516,18 @@ mod tests {
             let mut pages = Pages::new(len);
             weights(ty, pages.bytes(), ROWS, COLS);
             let weights: Arc<dyn Bound> =
-                Arc::new(Buffer::with_bytes(&context, &pages.bytes()[..len])?);
+                Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
             for x_rows in [1usize, 2, 3, 4, 8, 64, 512] {
-                let mut xs = Buffer::new(&context, x_rows * COLS * 4)?;
+                let mut xs = Buffer::new(context.device(), x_rows * COLS * 4)?;
                 xs.fill(0.5f32.to_bits())?;
                 let (xs, ys) = (
                     Arc::new(xs),
-                    Arc::new(Buffer::new(&context, x_rows * ROWS * 4)?),
+                    Arc::new(Buffer::new(context.device(), x_rows * ROWS * 4)?),
                 );
-                let scratch = Arc::new(Buffer::new(&context, MatVec::scratch_bytes(x_rows, COLS))?);
+                let scratch = Arc::new(Buffer::new(
+                    context.device(),
+                    MatVec::scratch_bytes(x_rows, COLS),
+                )?);
                 let op = MatVec {
                     ty,
                     weights: &weights,
@@ -2580,11 +2597,17 @@ mod tests {
             let mut pages = Pages::new(len);
             weights(ty, pages.bytes(), rows, cols);
             let weights: Arc<dyn Bound> =
-                Arc::new(Buffer::with_bytes(&context, &pages.bytes()[..len])?);
-            let mut xs = Buffer::new(&context, cols * 4)?;
+                Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
+            let mut xs = Buffer::new(context.device(), cols * 4)?;
             xs.fill(0.5f32.to_bits())?;
-            let (xs, ys) = (Arc::new(xs), Arc::new(Buffer::new(&context, rows * 4)?));
-            let scratch = Arc::new(Buffer::new(&context, MatVec::scratch_bytes(1, cols))?);
+            let (xs, ys) = (
+                Arc::new(xs),
+                Arc::new(Buffer::new(context.device(), rows * 4)?),
+            );
+            let scratch = Arc::new(Buffer::new(
+                context.device(),
+                MatVec::scratch_bytes(1, cols),
+            )?);
             let op = MatVec {
                 ty,
                 weights: &weights,
@@ -2612,7 +2635,7 @@ mod tests {
             let start = std::time::Instant::now();
             run()?;
             let secs = start.elapsed().as_secs_f64() / REPEATS as f64;
-            // each kernel's GPU time, with INFERENCE_VULKAN_PROFILE set
+            // each kernel's GPU time, with VULKAN_KIT_PROFILE set
             let gpu: Vec<String> = context
                 .take_profile()?
                 .iter()
@@ -2630,15 +2653,15 @@ mod tests {
 
     // one decode step's attention over Gemma 4 26B-A4B's f16 caches (sliding: 8 kv heads at 256, a 1024 window;
     // global: 2 kv heads at 512) and Qwen4 35B-A3B's (2 kv heads at 256), 16 query heads, at each of paged_decode_stream's chunk sizes and the one it picks;
-    // GPU time from the profiler's timestamps (run with INFERENCE_VULKAN_PROFILE set)
+    // GPU time from the profiler's timestamps (run with VULKAN_KIT_PROFILE set)
     #[test]
     #[ignore = "benchmark"]
     fn decode_attention_at_each_chunk() -> Result<()> {
         let Some(context) = context() else {
             return Ok(());
         };
-        if std::env::var_os(crate::stream::PROFILE_ENV).is_none() {
-            eprintln!("skipping: {} unset", crate::stream::PROFILE_ENV);
+        if std::env::var_os(crate::kit::PROFILE_ENV).is_none() {
+            eprintln!("skipping: {} unset", crate::kit::PROFILE_ENV);
             return Ok(());
         }
         const REPEATS: usize = 200;
@@ -2652,16 +2675,28 @@ mod tests {
         ] {
             let blocks = MAX_CONTEXT / BLOCK;
             let cache_bytes = blocks * kv_heads * head * BLOCK * 2;
-            let kc = Arc::new(Buffer::with_bytes(&context, &vec![0x3c; cache_bytes])?);
-            let vc = Arc::new(Buffer::with_bytes(&context, &vec![0x3c; cache_bytes])?);
+            let kc = Arc::new(Buffer::with_bytes(
+                context.device(),
+                &vec![0x3c; cache_bytes],
+            )?);
+            let vc = Arc::new(Buffer::with_bytes(
+                context.device(),
+                &vec![0x3c; cache_bytes],
+            )?);
             let table: Vec<u8> = (0..blocks as u32).flat_map(u32::to_le_bytes).collect();
-            let tables = Arc::new(Buffer::with_bytes(&context, &table)?);
-            let q = Arc::new(Buffer::with_f32(&context, &vec![0.01; HEADS * head])?);
-            let out = Arc::new(Buffer::new(&context, HEADS * head * 4)?);
+            let tables = Arc::new(Buffer::with_bytes(context.device(), &table)?);
+            let q = Arc::new(Buffer::with_f32(
+                context.device(),
+                &vec![0.01; HEADS * head],
+            )?);
+            let out = Arc::new(Buffer::new(context.device(), HEADS * head * 4)?);
             for len in [128usize, 260, 384, 512, 768, 1024, 4096] {
-                let lens = Arc::new(Buffer::with_bytes(&context, &(len as u32).to_le_bytes())?);
+                let lens = Arc::new(Buffer::with_bytes(
+                    context.device(),
+                    &(len as u32).to_le_bytes(),
+                )?);
                 let partials = Arc::new(Buffer::new(
-                    &context,
+                    context.device(),
                     crate::PagedDecode::partials_bytes(1, HEADS, head, len),
                 )?);
                 let op = crate::PagedDecode {
@@ -2719,15 +2754,15 @@ mod tests {
 
     // a prompt chunk's attention over Qwen4 35B-A3B's f16 caches (16 query heads over 2 kv heads of 256), 2,048 rows at
     // the start, middle and end of a 12K prompt: GPU time from the profiler's timestamps (run with
-    // INFERENCE_VULKAN_PROFILE set) and the causal work's rate (scores and values, 2 flops a multiply-add)
+    // VULKAN_KIT_PROFILE set) and the causal work's rate (scores and values, 2 flops a multiply-add)
     #[test]
     #[ignore = "benchmark"]
     fn prompt_attention_throughput() -> Result<()> {
         let Some(context) = context() else {
             return Ok(());
         };
-        if std::env::var_os(crate::stream::PROFILE_ENV).is_none() {
-            eprintln!("skipping: {} unset", crate::stream::PROFILE_ENV);
+        if std::env::var_os(crate::kit::PROFILE_ENV).is_none() {
+            eprintln!("skipping: {} unset", crate::kit::PROFILE_ENV);
             return Ok(());
         }
         const REPEATS: usize = 20;
@@ -2739,22 +2774,28 @@ mod tests {
         const MAX_CONTEXT: usize = 12288;
         let blocks = MAX_CONTEXT / BLOCK;
         let cache_bytes = blocks * KV_HEADS * HEAD * BLOCK * 2;
-        let kc = Arc::new(Buffer::with_bytes(&context, &vec![0x3c; cache_bytes])?);
-        let vc = Arc::new(Buffer::with_bytes(&context, &vec![0x3c; cache_bytes])?);
+        let kc = Arc::new(Buffer::with_bytes(
+            context.device(),
+            &vec![0x3c; cache_bytes],
+        )?);
+        let vc = Arc::new(Buffer::with_bytes(
+            context.device(),
+            &vec![0x3c; cache_bytes],
+        )?);
         let table: Vec<u8> = (0..blocks as u32).flat_map(u32::to_le_bytes).collect();
-        let tables = Arc::new(Buffer::with_bytes(&context, &table)?);
+        let tables = Arc::new(Buffer::with_bytes(context.device(), &table)?);
         let q = Arc::new(Buffer::with_f32(
-            &context,
+            context.device(),
             &vec![0.01; ROWS * HEADS * HEAD],
         )?);
-        let out = Arc::new(Buffer::new(&context, ROWS * HEADS * HEAD * 4)?);
+        let out = Arc::new(Buffer::new(context.device(), ROWS * HEADS * HEAD * 4)?);
         // an f16 cache, then 8- and 3-bit ones (their rows fit the f16 cache's bytes, whose 0x3c fill decodes finite)
         for (quant, ctx) in [None, Some((8, 8)), Some((3, 3))]
             .into_iter()
             .flat_map(|quant| [ROWS, 3 * ROWS, MAX_CONTEXT].map(|ctx| (quant, ctx)))
         {
             let partials = Arc::new(Buffer::new(
-                &context,
+                context.device(),
                 crate::PagedPrefill::partials_bytes(ROWS, HEADS, HEAD, ctx),
             )?);
             let op = crate::PagedPrefill {
@@ -2833,11 +2874,14 @@ mod tests {
             let mut pages = Pages::new(len);
             weights(ty, pages.bytes(), rows, cols);
             let weights: Arc<dyn Bound> =
-                Arc::new(Buffer::with_bytes(&context, &pages.bytes()[..len])?);
+                Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
             let x: Vec<f32> = (0..TOKENS * cols).map(|i| (i % 13) as f32 - 6.0).collect();
-            let xs = Arc::new(Buffer::with_f32(&context, &x)?);
-            let ys = Arc::new(Buffer::new(&context, TOKENS * rows * 4)?);
-            let scratch = Arc::new(Buffer::new(&context, MatVec::scratch_bytes(TOKENS, cols))?);
+            let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+            let ys = Arc::new(Buffer::new(context.device(), TOKENS * rows * 4)?);
+            let scratch = Arc::new(Buffer::new(
+                context.device(),
+                MatVec::scratch_bytes(TOKENS, cols),
+            )?);
             let op = MatVec {
                 ty,
                 weights: &weights,
@@ -2892,22 +2936,22 @@ mod tests {
             let mut pages = Pages::new(len);
             weights(ty, pages.bytes(), EXPERTS * rows, cols);
             let weights: Arc<dyn Bound> =
-                Arc::new(Buffer::with_bytes(&context, &pages.bytes()[..len])?);
+                Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
             let id_bytes: Vec<u8> = (0..k as u32)
                 .flat_map(|j| (j * 21 + 5).to_le_bytes())
                 .collect();
-            let ids = Arc::new(Buffer::with_bytes(&context, &id_bytes)?);
+            let ids = Arc::new(Buffer::with_bytes(context.device(), &id_bytes)?);
             let x: Vec<f32> = (0..k.div_ceil(x_div) * cols)
                 .map(|i| (i % 13) as f32 - 6.0)
                 .collect();
-            let xs = Arc::new(Buffer::with_f32(&context, &x)?);
-            let ys = Arc::new(Buffer::new(&context, k * rows * 4)?);
+            let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+            let ys = Arc::new(Buffer::new(context.device(), k * rows * 4)?);
             let scratch = Arc::new(Buffer::new(
-                &context,
+                context.device(),
                 crate::MoeMatVec::scratch_bytes(&context, k, x_div, cols),
             )?);
             let routing = Arc::new(Buffer::new(
-                &context,
+                context.device(),
                 crate::MoeMatVec::routing_bytes(k, EXPERTS),
             )?);
             let op = crate::MoeMatVec {
@@ -3018,7 +3062,7 @@ mod tests {
             let mut pages = Pages::new(len);
             weights(ty, pages.bytes(), experts * rows, cols);
             let weights: Arc<dyn Bound> =
-                Arc::new(Buffer::with_bytes(&context, &pages.bytes()[..len])?);
+                Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
             let slots = tokens * k;
             let mut id_bytes = vec![0u8; slots * 4];
             if std::env::var_os(BENCH_EVEN_ENV).is_some() || k != PROMPT_K {
@@ -3048,18 +3092,18 @@ mod tests {
                     }
                 }
             }
-            let ids = Arc::new(Buffer::with_bytes(&context, &id_bytes)?);
+            let ids = Arc::new(Buffer::with_bytes(context.device(), &id_bytes)?);
             let x: Vec<f32> = (0..slots / x_div * cols)
                 .map(|i| (i % 13) as f32 - 6.0)
                 .collect();
-            let xs = Arc::new(Buffer::with_f32(&context, &x)?);
-            let ys = Arc::new(Buffer::new(&context, slots * rows * 4)?);
+            let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+            let ys = Arc::new(Buffer::new(context.device(), slots * rows * 4)?);
             let scratch = Arc::new(Buffer::new(
-                &context,
+                context.device(),
                 crate::MoeMatVec::scratch_bytes(&context, slots, x_div, cols),
             )?);
             let routing = Arc::new(Buffer::new(
-                &context,
+                context.device(),
                 crate::MoeMatVec::routing_bytes(slots, experts),
             )?);
             let op = crate::MoeMatVec {

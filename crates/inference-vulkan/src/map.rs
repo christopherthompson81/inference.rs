@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::memory::Buffer;
+use crate::Buffer;
 use crate::{Error, Recorder, Result};
 
 /// The most dims a map's shape has (the shaders' `MAX_DIMS`).
@@ -245,7 +245,7 @@ impl Recorder<'_> {
             return Ok(false);
         }
         let blocks = Arc::new(Buffer::new(
-            map.out.buffer.context(),
+            map.out.buffer.device(),
             crate::MatVec::scratch_bytes(1, n),
         )?);
         let s_off = n / crate::kernels::BLOCK_VALUES * crate::kernels::Q8_WORD_BYTES
@@ -288,7 +288,7 @@ mod tests {
     }
 
     fn buffer(context: &Arc<Context>, values: &[f32]) -> Result<Arc<Buffer>> {
-        Ok(Arc::new(Buffer::with_f32(context, values)?))
+        Ok(Arc::new(Buffer::with_f32(context.device(), values)?))
     }
 
     // a captured chain replays as often as asked with its input rewritten in place before each, matching the formula;
@@ -300,9 +300,9 @@ mod tests {
         let Some(context) = context() else {
             return Ok(());
         };
-        let input = Arc::new(Buffer::new(&context, N * 4)?);
-        let mid = Arc::new(Buffer::new(&context, N * 4)?);
-        let out = Arc::new(Buffer::new(&context, N * 4)?);
+        let input = Arc::new(Buffer::new(context.device(), N * 4)?);
+        let mid = Arc::new(Buffer::new(context.device(), N * 4)?);
+        let out = Arc::new(Buffer::new(context.device(), N * 4)?);
         let operand = |buffer| Operand {
             buffer,
             offset: 0,
@@ -368,7 +368,7 @@ mod tests {
         let lhs: Vec<f32> = (0..6).map(|i| i as f32 - 2.5).collect();
         let row = [2.0f32, -1.0, 0.5];
         let (a, b) = (buffer(&context, &lhs)?, buffer(&context, &row)?);
-        let out = Arc::new(Buffer::new(&context, 64 * 4)?);
+        let out = Arc::new(Buffer::new(context.device(), 64 * 4)?);
         let operand = |buffer, offset, strides| Operand {
             buffer,
             offset,
@@ -420,8 +420,8 @@ mod tests {
         };
         let words: Vec<u32> = (0..300).map(|i| i * 7 + 1).collect();
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let src = Arc::new(Buffer::with_bytes(&context, &bytes)?);
-        let out = Arc::new(Buffer::new(&context, (words.len() + 4) * 4)?);
+        let src = Arc::new(Buffer::with_bytes(context.device(), &bytes)?);
+        let out = Arc::new(Buffer::new(context.device(), (words.len() + 4) * 4)?);
         let strides = [1usize];
         context.submit(|r| {
             let operand = |buffer, offset| Operand {
@@ -472,8 +472,8 @@ mod tests {
             return Ok(());
         };
         const WORDS: usize = 64 << 20;
-        let src = Arc::new(Buffer::new(&context, WORDS * 4)?);
-        let out = Arc::new(Buffer::new(&context, WORDS * 4)?);
+        let src = Arc::new(Buffer::new(context.device(), WORDS * 4)?);
+        let out = Arc::new(Buffer::new(context.device(), WORDS * 4)?);
         let strides = [1usize];
         for _ in 0..3 {
             let t0 = std::time::Instant::now();

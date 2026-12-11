@@ -12,11 +12,11 @@ categories.workspace = true
 license.workspace = true
 
 [dependencies]
-ash = { workspace = true, optional = true }
+vulkan-kernel-kit = { workspace = true, optional = true }
 
 [dev-dependencies]
 half.workspace = true
 
 [features]
 default = []
-vulkan = ["dep:ash"]
+vulkan = ["dep:vulkan-kernel-kit"]

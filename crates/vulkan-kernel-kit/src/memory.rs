@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ash::vk;
 
-use crate::{Context, Error, Result};
+use crate::{Device, Error, Result};
 
 /// A storage binding past this reads zeros, so no buffer here is larger.
-pub(crate) const MAX_BINDING_BYTES: u64 = 4 << 30;
+pub const MAX_BINDING_BYTES: u64 = 4 << 30;
 // Buffers up to this size are pooled in classes from the smallest, powers of two up to FINE_CLASS_BYTES and eighths of
 // one past it (a power of two would round a large activation up by almost as much again); larger ones are allocated
 // to size and freed when dropped
@@ -108,7 +108,7 @@ struct Allocation {
 /// stream order. A mapped one taken so (`Buffer::early`) is written on the stream, not in place, while batches hold it.
 pub(crate) struct Held {
     // weak, so the pool's entries do not keep their context alive
-    context: std::sync::Weak<Context>,
+    context: std::sync::Weak<Device>,
     allocation: Allocation,
     usage: Usage,
     // a capture holds it: every replay uses it again, out of the stream's order with whatever took it since
@@ -227,7 +227,7 @@ impl BufferPool {
 
 impl Allocation {
     // frees it, and takes device memory off the context's count
-    unsafe fn release(self, context: &Context) {
+    unsafe fn release(self, context: &Device) {
         if self.ptr.is_null() {
             context.device_bytes.fetch_sub(self.size, Ordering::Relaxed);
         }
@@ -249,7 +249,7 @@ impl Allocation {
 
 // a buffer of `capacity` bytes bound to memory of its own, device-local or host-visible, for the caller to free
 // a buffer the compute queues and the transfer queue (where there is one) both use, with no ownership transfers
-fn sharing<'a>(context: &'a Context, info: vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
+fn sharing<'a>(context: &'a Device, info: vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
     if context.queue_families.len() > 1 {
         info.sharing_mode(vk::SharingMode::CONCURRENT)
             .queue_family_indices(&context.queue_families)
@@ -259,7 +259,7 @@ fn sharing<'a>(context: &'a Context, info: vk::BufferCreateInfo<'a>) -> vk::Buff
 }
 
 pub(crate) fn create_bound(
-    context: &Context,
+    context: &Device,
     capacity: u64,
     device_local: bool,
 ) -> Result<(vk::Buffer, vk::DeviceMemory)> {
@@ -361,8 +361,8 @@ impl Bound for ImportedMemory {
 /// reads cached host pages as fast as uncached ones), on a device that shares the host's memory; in the device's own
 /// memory on a discrete one, which the host reaches through staging copies on the stream.
 pub struct Buffer {
-    context: Arc<Context>,
-    pub(crate) buffer: vk::Buffer,
+    context: Arc<Device>,
+    pub buffer: vk::Buffer,
     // null for device memory
     ptr: *mut u8,
     len: usize,
@@ -381,25 +381,25 @@ unsafe impl Sync for Buffer {}
 
 impl Buffer {
     /// A buffer where the device's kernels read fastest: the device's memory, or mapped host RAM on a unified device.
-    pub fn new(context: &Arc<Context>, len: usize) -> Result<Self> {
+    pub fn new(context: &Arc<Device>, len: usize) -> Result<Self> {
         Self::placed(context, len, !context.unified, false)
     }
 
     /// A buffer as [`Self::new`] places it, for the CPU to write before the GPU uses it: where mapped, one no submitted
     /// work still uses, so the write lands in place.
-    pub fn for_upload(context: &Arc<Context>, len: usize) -> Result<Self> {
+    pub fn for_upload(context: &Arc<Device>, len: usize) -> Result<Self> {
         Self::placed(context, len, !context.unified, true)
     }
 
     /// A buffer in host RAM the CPU maps, wherever the device's own memory is, which no submitted work still uses (the
     /// CPU writes it in place).
-    pub fn host(context: &Arc<Context>, len: usize) -> Result<Self> {
+    pub fn host(context: &Arc<Device>, len: usize) -> Result<Self> {
         Self::placed(context, len, false, true)
     }
 
     // `idle_only` keeps a mapped buffer from being taken in stream order
     fn placed(
-        context: &Arc<Context>,
+        context: &Arc<Device>,
         len: usize,
         device_local: bool,
         idle_only: bool,
@@ -450,11 +450,11 @@ impl Buffer {
         Self::allocate(context, len, capacity, device_local, true)
     }
 
-    /// A buffer of `len` bytes placed as `new` places it, allocated to size and freed when dropped, for what lives as
-    /// long as the model (weights), which a size class would round up by as much again. On a discrete GPU these stay
+    /// A buffer of `len` bytes placed as `new` places it, allocated to size and freed when dropped, for long-lived data
+    /// (a network's weights), which a size class would round up by as much again. On a discrete GPU these stay
     /// in device memory while everything live there leaves [`EXACT_RESERVE_BYTES`] of it for the short-lived buffers,
     /// then go to host memory.
-    pub fn exact(context: &Arc<Context>, len: usize) -> Result<Self> {
+    pub fn exact(context: &Arc<Device>, len: usize) -> Result<Self> {
         if len == 0 || len as u64 > MAX_BINDING_BYTES {
             return Err(Error::Invalid(format!("a buffer of {len} bytes")));
         }
@@ -470,8 +470,8 @@ impl Buffer {
     }
 
     /// A buffer of `len` bytes in host RAM the CPU maps, allocated to size, which the GPU reads over the bus: for what
-    /// lives as long as the model and is read rarely enough to stay out of device memory (offloaded experts).
-    pub fn exact_host(context: &Arc<Context>, len: usize) -> Result<Self> {
+    /// lives long and is read rarely enough to stay out of device memory.
+    pub fn exact_host(context: &Arc<Device>, len: usize) -> Result<Self> {
         if len == 0 || len as u64 > MAX_BINDING_BYTES {
             return Err(Error::Invalid(format!("a buffer of {len} bytes")));
         }
@@ -482,7 +482,7 @@ impl Buffer {
     // CPU records a whole forward ahead of the GPU, its dropped temporaries alive until their batch's fence) and the
     // pool's idle ones, freed, and past them from host RAM, which the GPU reads over the bus
     fn allocate(
-        context: &Arc<Context>,
+        context: &Arc<Device>,
         len: usize,
         capacity: u64,
         device_local: bool,
@@ -530,7 +530,7 @@ impl Buffer {
     }
 
     fn allocate_once(
-        context: &Arc<Context>,
+        context: &Arc<Device>,
         len: usize,
         capacity: u64,
         device_local: bool,
@@ -601,14 +601,14 @@ impl Buffer {
     }
 
     /// A buffer holding `bytes`.
-    pub fn with_bytes(context: &Arc<Context>, bytes: &[u8]) -> Result<Self> {
+    pub fn with_bytes(context: &Arc<Device>, bytes: &[u8]) -> Result<Self> {
         let mut buffer = Self::for_upload(context, bytes.len())?;
         buffer.write(0, bytes)?;
         Ok(buffer)
     }
 
     /// A buffer holding `values`.
-    pub fn with_f32(context: &Arc<Context>, values: &[f32]) -> Result<Self> {
+    pub fn with_f32(context: &Arc<Device>, values: &[f32]) -> Result<Self> {
         Self::with_bytes(context, f32_bytes(values))
     }
 
@@ -626,7 +626,8 @@ impl Buffer {
     }
 
     /// Whether the CPU maps the buffer, so its bytes are written and read in place.
-    pub(crate) fn context(&self) -> &Arc<Context> {
+    /// The device it lives on.
+    pub fn device(&self) -> &Arc<Device> {
         &self.context
     }
 
@@ -666,7 +667,7 @@ impl Buffer {
     /// the stream, ordered after what is recorded before it.
     pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
         self.context.check_upload(bytes.len())?;
-        self.context.forget_quantized(self.buffer);
+        self.context.written(self.buffer);
         if offset + bytes.len() > self.len {
             return Err(Error::Invalid(format!(
                 "{} bytes at {offset} of a {}-byte buffer",
@@ -685,9 +686,9 @@ impl Buffer {
     }
 
     /// Writes `bytes` at `offset` as a copy recorded on the stream, never in place: ordered after the work recorded before
-    /// it and before the work recorded after, so a buffer in-flight work still reads (an expert cache) can take it.
+    /// it and before the work recorded after, so a buffer in-flight work still reads (a cache) can take it.
     pub fn write_ordered(&self, offset: usize, bytes: &[u8]) -> Result<()> {
-        self.context.forget_quantized(self.buffer);
+        self.context.written(self.buffer);
         if offset + bytes.len() > self.len {
             return Err(Error::Invalid(format!(
                 "{} bytes at {offset} of a {}-byte buffer",
@@ -727,7 +728,7 @@ impl Buffer {
     /// holds them, and each region (destination, its byte offset, the range's offset in `bytes`, its length) lands by a
     /// copy, all recorded together.
     pub fn write_many(
-        context: &Arc<Context>,
+        context: &Arc<Device>,
         bytes: &[u8],
         regions: &[(&Buffer, u64, u64, u64)],
     ) -> Result<()> {
@@ -761,7 +762,7 @@ impl Buffer {
     }
 
     /// Copies `len` bytes of `src` from `src_at` to `at` here, on the stream and ordered as [`Self::write_ordered`]; the
-    /// batch the copy runs in, which [`Context::finished_batch`] reports on.
+    /// batch the copy runs in, which [`Device::finished_batch`] reports on.
     pub fn copy_from(&self, at: usize, src: &Buffer, src_at: usize, len: usize) -> Result<Batch> {
         if at + len > self.len || src_at + len > src.len {
             return Err(Error::Invalid(format!(
@@ -832,7 +833,7 @@ impl Buffer {
 
     /// Fills the buffer with copies of `word`, ordered as [`Self::write`] is.
     pub fn fill(&mut self, word: u32) -> Result<()> {
-        self.context.forget_quantized(self.buffer);
+        self.context.written(self.buffer);
         if self.in_place() {
             self.context.check_upload(self.len)?;
         }
@@ -895,7 +896,7 @@ impl Buffer {
     }
 
     /// As [`Self::read_later`], but the copy is only recorded: several reads then go out in one submit (the caller's
-    /// [`Context::flush`]) before any is finished.
+    /// [`Device::flush`]) before any is finished.
     pub fn copy_later(&self, at: u64, len: usize) -> Result<PendingRead> {
         let staging = Self::host(&self.context, len)?;
         self.context.record(|recorder| {
@@ -972,10 +973,10 @@ impl Drop for Buffer {
     }
 }
 
-impl Context {
-    /// Frees the pool's idle buffers, for an idle engine whose next request may be hours off: on a unified-memory device
-    /// all of them (host RAM held for reuse), on a discrete one the device memory past STALE_KEEP_BYTES, largest first
-    /// (a long request's temporaries, GBs; a model's ordinary working set stays for its next request).
+impl Device {
+    /// Frees the pool's idle buffers, for a user going idle for a while: on a unified-memory device all of them (host
+    /// RAM held for reuse), on a discrete one the device memory past STALE_KEEP_BYTES, largest first (a large job's
+    /// temporaries, GBs; an ordinary working set stays for the next job).
     pub fn release_idle(&self) {
         // another model's stream may still run (its engine releases once it is idle too), and waiting on it here would
         // stall its recording
@@ -1001,7 +1002,7 @@ impl Context {
 
 // frees idle device buffers, the largest first, until `capacity` more device memory leaves ROOM_MARGIN_BYTES free;
 // once the pool is empty, the finished work's buffers come back to it first (once)
-fn make_room(context: &Context, capacity: u64) -> Result<()> {
+fn make_room(context: &Device, capacity: u64) -> Result<()> {
     let mut synchronized = false;
     while context.device_free() < capacity + ROOM_MARGIN_BYTES {
         let largest = context
@@ -1178,7 +1179,7 @@ pub struct Batch {
     serial: u64,
 }
 
-impl Context {
+impl Device {
     /// Whether `batch` has finished, without waiting.
     pub fn finished_batch(&self, batch: Batch) -> bool {
         self.finished(batch.stream, batch.serial)
@@ -1192,12 +1193,12 @@ impl Context {
 
 /// A host allocation the device reads in place: its range rounded out to the import alignment, bound as one buffer,
 /// with `offset` the allocation's first byte within it. Every submit while it lives validates its pages (~0.8 us a MB on
-/// RADV), so it suits one large buffer streamed in long submits, not a model's weights.
+/// RADV), so it suits one large buffer streamed in long submits, not many long-lived ones.
 pub struct ImportedMemory {
-    context: Arc<Context>,
-    pub(crate) buffer: vk::Buffer,
+    context: Arc<Device>,
+    pub buffer: vk::Buffer,
     memory: vk::DeviceMemory,
-    pub(crate) offset: u64,
+    pub offset: u64,
     len: usize,
 }
 
@@ -1209,7 +1210,7 @@ impl ImportedMemory {
     /// # Safety
     /// `bytes`, rounded out to whole pages of the import alignment, must stay mapped and unchanged for as long as the
     /// import lives; a page past either end belongs to the import too, so it must be mapped memory as well.
-    pub unsafe fn new(context: &Arc<Context>, bytes: &[u8]) -> Result<Self> {
+    pub unsafe fn new(context: &Arc<Device>, bytes: &[u8]) -> Result<Self> {
         let align = context.import_alignment;
         let start = bytes.as_ptr() as u64;
         let base = start & !(align - 1);
@@ -1292,7 +1293,7 @@ impl Drop for ImportedMemory {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "device-tests"))]
 mod tests {
     use super::*;
 
@@ -1301,7 +1302,7 @@ mod tests {
 
     #[test]
     fn buffers_take_writes_fills_and_reads_wherever_they_live() -> Result<()> {
-        let context = match Context::new() {
+        let context = match Device::new() {
             Ok(context) => context,
             Err(err) => {
                 eprintln!("skipping: {err}");
@@ -1330,14 +1331,14 @@ mod tests {
     // discrete GPU's device memory past STALE_KEEP_BYTES
     #[test]
     fn an_idle_release_empties_the_pool() -> Result<()> {
-        let context = match Context::new() {
+        let context = match Device::new() {
             Ok(context) => context,
             Err(err) => {
                 eprintln!("skipping: {err}");
                 return Ok(());
             }
         };
-        let idle = |context: &Context| {
+        let idle = |context: &Device| {
             let pool = context.pool.lock().expect("vulkan pool poisoned");
             pool.bytes + pool.device_bytes
         };
@@ -1365,7 +1366,7 @@ mod tests {
     // buffers none has reused for STALE_IDLE (an earlier phase's sizes), and keeps those just given back
     #[test]
     fn a_missed_allocation_frees_stale_idle_buffers() -> Result<()> {
-        let context = match Context::new() {
+        let context = match Device::new() {
             Ok(context) => context,
             Err(err) => {
                 eprintln!("skipping: {err}");
@@ -1373,7 +1374,7 @@ mod tests {
             }
         };
         context.release_idle();
-        let idle = |context: &Context| {
+        let idle = |context: &Device| {
             let pool = context.pool.lock().unwrap();
             pool.bytes + pool.device_bytes
         };
@@ -1405,7 +1406,7 @@ mod tests {
     // copy, which still reads the old values
     #[test]
     fn a_dropped_buffer_is_reused_in_stream_order() -> Result<()> {
-        let context = match Context::new() {
+        let context = match Device::new() {
             Ok(context) => context,
             Err(err) => {
                 eprintln!("skipping: {err}");
@@ -1458,7 +1459,7 @@ mod tests {
     // stream still uses is not taken from the pool early
     #[test]
     fn streams_wait_for_each_others_writes_and_reads() -> Result<()> {
-        let context = match Context::new() {
+        let context = match Device::new() {
             Ok(context) => context,
             Err(err) => {
                 eprintln!("skipping: {err}");
@@ -1534,7 +1535,7 @@ mod tests {
     // own results, and neither waits forever on the other
     #[test]
     fn two_streams_record_at_once() -> Result<()> {
-        let context = match Context::new() {
+        let context = match Device::new() {
             Ok(context) => context,
             Err(err) => {
                 eprintln!("skipping: {err}");
@@ -1580,7 +1581,7 @@ mod tests {
     // it again, so stream-ordered reuse would hand later work memory a replay overwrites
     #[test]
     fn a_capture_keeps_its_buffers_from_the_pool() -> Result<()> {
-        let context = match Context::new() {
+        let context = match Device::new() {
             Ok(context) => context,
             Err(err) => {
                 eprintln!("skipping: {err}");
@@ -1610,7 +1611,7 @@ mod tests {
     // an unpooled buffer dropped while a recorded write into it has not run keeps its memory until that batch finishes
     #[test]
     fn an_unpooled_buffer_outlives_the_write_into_it() -> Result<()> {
-        let context = match Context::new() {
+        let context = match Device::new() {
             Ok(context) => context,
             Err(err) => {
                 eprintln!("skipping: {err}");
@@ -1636,7 +1637,7 @@ mod tests {
     // the work before it finishes: the fill's batch holds it, so the upload's bytes are what it reads back
     #[test]
     fn a_pending_fill_keeps_its_buffer_from_an_upload() -> Result<()> {
-        let context = match Context::new() {
+        let context = match Device::new() {
             Ok(context) => context,
             Err(err) => {
                 eprintln!("skipping: {err}");
@@ -1667,7 +1668,7 @@ mod tests {
     // class; past that ratio it allocates
     #[test]
     fn a_miss_takes_an_idle_buffer_a_little_larger() -> Result<()> {
-        let context = match Context::new() {
+        let context = match Device::new() {
             Ok(context) => context,
             Err(err) => {
                 eprintln!("skipping: {err}");
@@ -1699,7 +1700,7 @@ mod tests {
     // device memory is counted while a buffer lives and while the pool holds it, and released largest first
     #[test]
     fn device_bytes_follow_buffers_through_the_pool() -> Result<()> {
-        let context = match Context::new() {
+        let context = match Device::new() {
             Ok(context) => context,
             Err(err) => {
                 eprintln!("skipping: {err}");
@@ -1735,7 +1736,7 @@ mod tests {
     #[test]
     #[ignore = "benchmark"]
     fn copy_bandwidth() -> Result<()> {
-        let context = Context::new()?;
+        let context = Device::new()?;
         const LEN: usize = 256 << 20;
         let (a, b) = (
             Arc::new(Buffer::new(&context, LEN)?),

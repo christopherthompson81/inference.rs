@@ -71,13 +71,13 @@ impl VulkanDevice {
     }
 
     fn buffer(&self, bytes: usize) -> Result<Buffer> {
-        Buffer::new(&self.context, bytes.max(MIN_BUFFER_BYTES)).map_err(vk_err)
+        Buffer::new(self.context.device(), bytes.max(MIN_BUFFER_BYTES)).map_err(vk_err)
     }
 
     /// A buffer of `bytes` the device reads without an import's per-submit cost, allocated to size and never pooled,
     /// for a weight that lives as long as the model.
     pub(crate) fn weight_copy(&self, bytes: &[u8]) -> Result<Arc<Buffer>> {
-        let mut buffer = Buffer::exact(&self.context, bytes.len()).map_err(vk_err)?;
+        let mut buffer = Buffer::exact(self.context.device(), bytes.len()).map_err(vk_err)?;
         buffer.write(0, bytes).map_err(vk_err)?;
         Ok(Arc::new(buffer))
     }
@@ -89,7 +89,8 @@ impl VulkanDevice {
         dtype: DType,
     ) -> Result<VulkanStorage> {
         let mut buffer =
-            Buffer::for_upload(&self.context, bytes.len().max(MIN_BUFFER_BYTES)).map_err(vk_err)?;
+            Buffer::for_upload(self.context.device(), bytes.len().max(MIN_BUFFER_BYTES))
+                .map_err(vk_err)?;
         buffer.write(0, bytes).map_err(vk_err)?;
         Ok(VulkanStorage {
             buffer: Arc::new(buffer),
@@ -687,7 +688,7 @@ pub(crate) fn write_from_host(writes: &[(&Tensor, &Tensor)]) -> Result<()> {
         .iter()
         .map(|(buffer, at, from, len)| (&**buffer, *at, *from, *len))
         .collect();
-    Buffer::write_many(&context, &bytes, &regions).map_err(vk_err)
+    Buffer::write_many(context.device(), &bytes, &regions).map_err(vk_err)
 }
 
 // a copy of `t`'s bytes recorded but not submitted, and the context to flush
@@ -1477,7 +1478,7 @@ pub(crate) fn host_block_weight(
         crate::bail!("{kind:?} {dims:?} does not take {} bytes", bytes.len());
     }
     let device = device.as_vulkan_device()?;
-    let mut buffer = Buffer::exact_host(&device.context, bytes.len()).map_err(vk_err)?;
+    let mut buffer = Buffer::exact_host(device.context.device(), bytes.len()).map_err(vk_err)?;
     buffer.write(0, bytes).map_err(vk_err)?;
     Ok(Arc::new(buffer))
 }
@@ -1599,7 +1600,7 @@ pub(crate) fn copy_to_host(t: &Tensor) -> Result<crate::vulkan::HostCopy> {
     let (src, offset) = bound(t, DType::U32)?;
     let len = t.elem_count() * 4;
     let device = t.device().as_vulkan_device()?;
-    let host = Arc::new(Buffer::host(&device.context, len).map_err(vk_err)?);
+    let host = Arc::new(Buffer::host(device.context.device(), len).map_err(vk_err)?);
     let batch = host.copy_from(0, &src, offset * 4, len).map_err(vk_err)?;
     Ok(crate::vulkan::HostCopy {
         buffer: host,
@@ -1616,7 +1617,7 @@ pub(crate) fn zeroed_block_weight(
 ) -> Result<Arc<Buffer>> {
     let bytes = dims.0 * expert_block_bytes(kind, dims)?;
     let device = device.as_vulkan_device()?;
-    let mut buffer = Buffer::exact(&device.context, bytes).map_err(vk_err)?;
+    let mut buffer = Buffer::exact(device.context.device(), bytes).map_err(vk_err)?;
     buffer.fill(0).map_err(vk_err)?;
     Ok(Arc::new(buffer))
 }
@@ -1629,7 +1630,7 @@ pub(crate) fn uninit_block_weight(
     let bytes = dims.0 * expert_block_bytes(kind, dims)?;
     let device = device.as_vulkan_device()?;
     Ok(Arc::new(
-        Buffer::new(&device.context, bytes).map_err(vk_err)?,
+        Buffer::new(device.context.device(), bytes).map_err(vk_err)?,
     ))
 }
 
@@ -2206,8 +2207,8 @@ pub(crate) fn empty_host(
     count: usize,
     dtype: DType,
 ) -> Result<VulkanStorage> {
-    let buffer =
-        Buffer::exact_host(&device.context, count * dtype.size_in_bytes()).map_err(vk_err)?;
+    let buffer = Buffer::exact_host(device.context.device(), count * dtype.size_in_bytes())
+        .map_err(vk_err)?;
     Ok(VulkanStorage {
         buffer: Arc::new(buffer),
         device: device.clone(),

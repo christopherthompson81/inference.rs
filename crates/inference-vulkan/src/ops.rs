@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::memory::Buffer;
+use crate::Buffer;
 use crate::{Error, Half, Recorder, Result};
 
 pub(crate) const BINDINGS: usize = 3;
@@ -689,7 +689,7 @@ impl Recorder<'_> {
             add,
         } = *op;
         let blocks = Arc::new(Buffer::new(
-            out.0.context(),
+            out.0.device(),
             crate::MatVec::scratch_bytes(rows, cols),
         )?);
         let s_off = rows * cols / crate::kernels::BLOCK_VALUES * crate::kernels::Q8_WORD_BYTES
@@ -1075,7 +1075,7 @@ impl Recorder<'_> {
                 .any(|b| Arc::ptr_eq(b, op.out))
         {
             let blocks = Arc::new(Buffer::new(
-                op.out.context(),
+                op.out.device(),
                 crate::MatVec::scratch_bytes(1, n),
             )?);
             let s_off = n / crate::kernels::BLOCK_VALUES * crate::kernels::Q8_WORD_BYTES
@@ -1352,7 +1352,7 @@ impl Recorder<'_> {
             &bytes,
             [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
         );
-        self.work.set(self.work.get().saturating_add(work as u64));
+        self.add_work(work as u64);
         for buffer in buffers {
             self.retain(buffer.clone());
         }
@@ -1374,7 +1374,7 @@ impl Recorder<'_> {
             return Ok(false);
         }
         let count = op.batch * k * n;
-        let cols = Arc::new(Buffer::new(op.out.context(), count * 2)?);
+        let cols = Arc::new(Buffer::new(op.out.device(), count * 2)?);
         let groups = count.div_ceil(CONV2D_THREADS);
         let groups_x = grid_x(groups);
         self.context.kernels.im2col_bf16.dispatch(
@@ -1461,7 +1461,7 @@ impl Recorder<'_> {
         ])?;
         let buffers = [a.buffer.buffer, b.buffer.buffer, op.out.buffer];
         let work = (count as u64).saturating_mul(op.k as u64);
-        self.work.set(self.work.get().saturating_add(work));
+        self.add_work(work);
         let kernels = &self.context.kernels;
         let (dot, simple) = match half {
             Half::Bf16 => (&kernels.matmul_bf16_dot, &kernels.matmul_bf16),
@@ -1489,7 +1489,7 @@ impl Recorder<'_> {
     fn matmul_cm(
         &self,
         op: &MatMul<'_>,
-        builds: [&crate::pipeline::Pipeline; 2],
+        builds: [&crate::kit::Pipeline; 2],
         kind: &str,
     ) -> Result<bool> {
         if op.m < TILED_MIN || op.n < TILED_MIN || op.batch > MAX_GROUPS_Z {
@@ -1511,11 +1511,7 @@ impl Recorder<'_> {
             b.col_stride,
         ])?;
         let count = op.batch * op.m * op.n;
-        self.work.set(
-            self.work
-                .get()
-                .saturating_add((count as u64).saturating_mul(op.k as u64)),
-        );
+        self.add_work((count as u64).saturating_mul(op.k as u64));
         self.profile_shape(
             || format!("b={} m={} n={} k={} {kind}", op.batch, op.m, op.n, op.k),
             count * op.k,
@@ -1541,8 +1537,8 @@ impl Recorder<'_> {
     fn cm_build<'p>(
         &self,
         op: &MatMul<'_>,
-        [large, small]: [&'p crate::pipeline::Pipeline; 2],
-    ) -> (&'p crate::pipeline::Pipeline, usize) {
+        [large, small]: [&'p crate::kit::Pipeline; 2],
+    ) -> (&'p crate::kit::Pipeline, usize) {
         let tiles = op.n.div_ceil(CM_TILE) * op.m.div_ceil(CM_TILE) * op.batch;
         if !self.context.is_unified() && tiles < CM_SMALL_BELOW {
             (small, CM_SMALL_TILE)
@@ -1583,7 +1579,7 @@ impl Recorder<'_> {
         ])?;
         let buffers = [a.buffer.buffer, b.buffer.buffer, op.out.buffer];
         let work = (count as u64).saturating_mul(op.k as u64);
-        self.work.set(self.work.get().saturating_add(work));
+        self.add_work(work);
         self.profile_shape(
             || format!("b={} m={} n={} k={}", op.batch, op.m, op.n, op.k),
             count * op.k,
@@ -1899,7 +1895,7 @@ impl ScanStep<'_> {
         }
         let chunks = seq.div_ceil(SSD_CHUNK);
         let bytes = batch * chunks * heads * (SSD_CHUNK + head_dim * SCAN_LANES * SCAN_VEC) * 4;
-        (bytes as u64 <= crate::memory::MAX_BINDING_BYTES).then_some(bytes)
+        (bytes as u64 <= crate::kit::MAX_BINDING_BYTES).then_some(bytes)
     }
 }
 
@@ -2112,7 +2108,7 @@ impl Recorder<'_> {
                 .any(|b| Arc::ptr_eq(b, op.out))
         {
             let blocks = Arc::new(Buffer::new(
-                op.out.context(),
+                op.out.device(),
                 crate::MatVec::scratch_bytes(op.rows, cols),
             )?);
             let s_off = op.rows * cols / crate::kernels::BLOCK_VALUES
@@ -2245,11 +2241,7 @@ impl Recorder<'_> {
                 1,
             ],
         );
-        self.work.set(
-            self.work.get().saturating_add(
-                (4 * op.batch * op.seq * op.v_heads * op.head_k * op.head_v) as u64,
-            ),
-        );
+        self.add_work((4 * op.batch * op.seq * op.v_heads * op.head_k * op.head_v) as u64);
         for buffer in buffers {
             self.retain(buffer.clone());
         }
@@ -2262,7 +2254,7 @@ impl Recorder<'_> {
         const D: usize = GDN_CHUNKED_HEAD;
         let rows = op.batch * op.v_heads;
         let chunks = op.seq.div_ceil(GDN_CHUNK);
-        let context = op.out.context();
+        let context = op.out.device();
         let floats =
             |n: usize| -> Result<Arc<Buffer>> { Ok(Arc::new(Buffer::new(context, n * 4)?)) };
         let (qn, kn, vn) = (
@@ -2327,11 +2319,7 @@ impl Recorder<'_> {
             &words(&[op.seq, chunks, op.v_heads, op.state_in.1, op.state_out.1])?,
             [(D / GDN_SCAN_VTILE) as u32, rows as u32, 1],
         );
-        self.work.set(
-            self.work.get().saturating_add(
-                (4 * op.batch * op.seq * op.v_heads * op.head_k * op.head_v) as u64,
-            ),
-        );
+        self.add_work((4 * op.batch * op.seq * op.v_heads * op.head_k * op.head_v) as u64);
         for buffer in [
             op.mixed.0,
             op.b.0,
@@ -2668,7 +2656,7 @@ impl Recorder<'_> {
         &self,
         op: &MoeMatVec<'_>,
         coop: &crate::kernels::CoopKernels,
-        cm2: Option<&[crate::pipeline::Pipeline; 4]>,
+        cm2: Option<&[crate::kit::Pipeline; 4]>,
         expert_bytes: usize,
     ) -> Result<()> {
         if op.scratch.len() < MoeMatVec::scratch_bytes(self.context, op.slots, op.x_div, op.cols) {
@@ -2759,11 +2747,7 @@ impl Recorder<'_> {
                 ],
             );
         }
-        self.work.set(
-            self.work
-                .get()
-                .saturating_add((op.slots * op.rows * op.cols) as u64),
-        );
+        self.add_work((op.slots * op.rows * op.cols) as u64);
         self.retain(op.weights.clone() as crate::Retained);
         for buffer in [op.x.0, op.ids.0, op.y, op.routing, op.scratch] {
             self.retain(buffer.clone());
@@ -2824,11 +2808,7 @@ impl Recorder<'_> {
                 1,
             ],
         );
-        self.work.set(
-            self.work
-                .get()
-                .saturating_add((op.slots * op.rows * op.cols) as u64),
-        );
+        self.add_work((op.slots * op.rows * op.cols) as u64);
         self.retain(op.weights.clone() as crate::Retained);
         for buffer in [op.ids.0, op.y, op.routing, op.scratch] {
             self.retain(buffer.clone());
@@ -3410,11 +3390,7 @@ impl Recorder<'_> {
             &words(&[s.head_size, splits, op.out.1])?,
             [(op.rows * op.heads) as u32, 1, 1],
         );
-        self.work.set(
-            self.work
-                .get()
-                .saturating_add((op.rows * op.context * op.heads * s.head_size) as u64),
-        );
+        self.add_work((op.rows * op.context * op.heads * s.head_size) as u64);
         for buffer in buffers.iter().copied().chain([op.out.0]) {
             self.retain(buffer.clone());
         }
@@ -3531,11 +3507,7 @@ impl Recorder<'_> {
             &words(&[s.head_size, splits, op.out.1])?,
             [(op.rows * op.heads) as u32, 1, 1],
         );
-        self.work.set(
-            self.work
-                .get()
-                .saturating_add((op.rows * op.width * op.heads * s.head_size) as u64),
-        );
+        self.add_work((op.rows * op.width * op.heads * s.head_size) as u64);
         for buffer in buffers.iter().copied().chain([op.out.0]) {
             self.retain(buffer.clone());
         }
@@ -3544,11 +3516,7 @@ impl Recorder<'_> {
 
     // the matrix-core prompt attention and its query rows a workgroup, for heads it tiles (multiples of 16 to 128, to
     // 256 at half the rows, or 512 at a quarter) and groups within those rows
-    fn prefill_cm(
-        &self,
-        s: CacheShape,
-        group: usize,
-    ) -> Option<(&crate::pipeline::Pipeline, usize)> {
+    fn prefill_cm(&self, s: CacheShape, group: usize) -> Option<(&crate::kit::Pipeline, usize)> {
         use crate::kernels::PrefillWidth as W;
         let (width, rows) = match s.head_size {
             h if h <= PREFILL_CM_MAX_HEAD => (W::Narrow, PREFILL_CM_ROWS),
@@ -3584,7 +3552,7 @@ impl Recorder<'_> {
         let chunk = if stream {
             stream_chunk.unwrap_or_else(|| {
                 let span = op.window.map_or(op.max_context, |w| w.min(op.max_context));
-                let fill = if self.context.unified {
+                let fill = if self.context.is_unified() {
                     PAGED_STREAM_FILL
                 } else {
                     PAGED_STREAM_FILL_DISCRETE
@@ -3725,7 +3693,7 @@ impl FlashAttn<'_> {
     /// Positions a piece of a call takes so its multiply-adds stay within one submit's work.
     pub fn piece_positions(heads: usize, keys: usize, head_size: usize) -> usize {
         let per_position = (2 * heads * keys.max(1) * head_size) as u64;
-        let positions = (crate::stream::WORK_PER_SUBMIT / per_position) as usize;
+        let positions = (crate::kit::WORK_PER_SUBMIT / per_position) as usize;
         positions.max(FLASH_ROWS).next_multiple_of(FLASH_ROWS)
     }
 
@@ -3804,11 +3772,7 @@ impl Recorder<'_> {
             &bytes,
             [op.heads as u32, 1, op.batch as u32],
         );
-        self.work.set(
-            self.work
-                .get()
-                .saturating_add((2 * op.batch * op.heads * op.keys * op.head_size) as u64),
-        );
+        self.add_work((2 * op.batch * op.heads * op.keys * op.head_size) as u64);
         for buffer in buffers {
             self.retain(buffer.clone());
         }
@@ -3890,11 +3854,7 @@ impl Recorder<'_> {
             );
         }
         let keys = if op.causal { op.keys / 2 + 1 } else { op.keys };
-        self.work.set(
-            self.work
-                .get()
-                .saturating_add((2 * op.batch * op.heads * op.count * keys * op.head_size) as u64),
-        );
+        self.add_work((2 * op.batch * op.heads * op.count * keys * op.head_size) as u64);
         for buffer in buffers {
             self.retain(buffer.clone());
         }
@@ -3904,7 +3864,7 @@ impl Recorder<'_> {
 
 impl Recorder<'_> {
     // the matrix-core prompt attention, for the heads and groups paged_prefill_cm tiles
-    fn flash_attn_cm(&self, op: &FlashAttn<'_>) -> Option<&crate::pipeline::Pipeline> {
+    fn flash_attn_cm(&self, op: &FlashAttn<'_>) -> Option<&crate::kit::Pipeline> {
         let group = op.heads / op.kv_heads;
         if !op.head_size.is_multiple_of(PREFILL_CM_HEAD_STEP)
             || op.head_size > PREFILL_CM_MAX_HEAD
@@ -4014,7 +3974,7 @@ impl RelPosAttn<'_> {
     /// (a tile's span, ~1.5 its keys) and value products.
     pub fn piece_positions(heads: usize, keys: usize, head_size: usize) -> usize {
         let per_position = (7 * heads * keys.max(1) * head_size) as u64;
-        let positions = (crate::stream::WORK_PER_SUBMIT / per_position) as usize;
+        let positions = (crate::kit::WORK_PER_SUBMIT / per_position) as usize;
         positions.max(RELPOS_ROWS).next_multiple_of(RELPOS_ROWS)
     }
 }
@@ -4089,11 +4049,7 @@ impl Recorder<'_> {
                 op.batch as u32,
             ],
         );
-        self.work.set(
-            self.work.get().saturating_add(
-                (7 * op.batch * op.heads * op.count * op.keys * op.head_size) as u64,
-            ),
-        );
+        self.add_work((7 * op.batch * op.heads * op.count * op.keys * op.head_size) as u64);
         for buffer in buffers {
             self.retain(buffer.clone());
         }
