@@ -1,0 +1,18 @@
+[package]
+name = "vulkan-kernel-kit"
+description = "A Vulkan compute runtime for kernel development: streams with hazard tracking, a stream-ordered buffer pool, capture and replay, transfer queues, and a dispatch profiler"
+readme = "README.md"
+authors = ["Chris Thompson"]
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+ash.workspace = true
+
+[features]
+default = []
+# tests that open a Vulkan device; `scripts/local_ci.sh --vulkan` runs them
+device-tests = []

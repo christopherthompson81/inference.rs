@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Per-kernel hardware counters for the Vulkan backend from Nsight Graphics' GPU Trace.
 
-Runs a binary under `ngfx --activity "GPU Trace Profiler"` with INFERENCE_VULKAN_LABELS set, so each dispatch is a
+Runs a binary under `ngfx --activity "GPU Trace Profiler"` with VULKAN_KIT_LABELS set, so each dispatch is a
 labelled range, then reads the trace's auto-exported tables (one row a range) and prints a table a kernel: dispatches,
 time, and the counters weighted by each dispatch's time. With --export it reads an existing export instead.
 
@@ -20,7 +20,7 @@ import sys
 import tempfile
 
 NGFX_GLOB = "/opt/nvidia/nsight-graphics-for-linux/nsight-graphics-for-linux-*/host/linux-desktop-nomad-x64/ngfx"
-LABELS_ENV = "INFERENCE_VULKAN_LABELS"
+LABELS_ENV = "VULKAN_KIT_LABELS"
 TRACE_TIMEOUT_S = 600
 DEFAULT_DURATION_MS = 200
 # the export's tables, a row a labelled range in the same order

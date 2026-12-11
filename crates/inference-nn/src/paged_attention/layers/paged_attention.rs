@@ -673,7 +673,7 @@ fn vulkan_paged_prefill(call: VulkanPrefill<'_>) -> Result<Option<Tensor>> {
 
 /// Each sequence's pages of a Vulkan host K/V holding its first `contexts[i]` tokens through its `table` row (`(rows,
 /// width)`, or one row flat), staged in device memory for an attention that re-reads them, with the table that reads
-/// the copy (shaped as `table`); `None` for a cache in device memory, or pages past [`MAX_STAGED_HOST_KV_BYTES`].
+/// the copy (shaped as `table`); `None` for a cache in device memory, or pages past `MAX_STAGED_HOST_KV_BYTES`.
 pub fn stage_vulkan_host_pages(
     key_cache: &Tensor,
     value_cache: &Tensor,

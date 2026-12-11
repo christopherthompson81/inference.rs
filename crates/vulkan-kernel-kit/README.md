@@ -1,0 +1,63 @@
+# vulkan-kernel-kit
+
+A Vulkan compute runtime for writing and measuring kernels, with the defaults CUDA gives a kernel author:
+
+- **Streams** on the device's compute queues, a batch of command buffers each, with barriers only where a dispatch
+  touches what an earlier one wrote (hazards read from the SPIR-V's `NonWritable` decorations).
+- **A transfer stream** on a transfer-only queue (the copy engines) where the device has one.
+- **A stream-ordered buffer pool** shared across streams: a buffer dropped while queued work still uses it returns
+  to the pool for later work on the same stream, and another stream waits on its last writer.
+- **Capture and replay**: a step's command buffers kept and resubmitted, failing where a replay cannot repeat
+  the step (a host wait, a host upload).
+- **Pipelines** built from SPIR-V across the machine's cores, with a persistent cache per device and driver.
+- **A profiler**: GPU time per dispatch or per batch, host time per recording phase, and debug labels for an
+  external GPU profiler.
+- **Compiler statistics** per pipeline (`VK_KHR_pipeline_executable_properties`).
+
+It knows buffers, streams, pipelines and timings. Kernels and their shaders belong to its users.
+
+Status: extracted from inference.rs's `inference-vulkan` crate, which is its first user. The plan and requirements are in
+inference.rs's `docs/proposals/vulkan_kernel_framework.md`, and runs are logged in
+`docs/investigations/vulkan_kernel_kit_investigation.md`.
+
+## Use
+
+```rust
+use std::sync::Arc;
+use vulkan_kernel_kit::{Buffer, Device, Options, PipelineCache, PipelineSpec};
+
+let device = Device::open(0, &Options::default())?;
+let cache = PipelineCache::open(&device)?;
+let pipelines = cache.build_all(&device, &[PipelineSpec::new(SPIRV, 2, 8, "scale")])?;
+cache.finish(&device);
+let x = Arc::new(Buffer::with_f32(&device, &[1.0; 1024])?);
+let y = Arc::new(Buffer::new(&device, 4096)?);
+device.record(|r| {
+    pipelines[0].dispatch(r, &[x.buffer, y.buffer], &push, [4, 1, 1]);
+    r.retain(x.clone());
+    r.retain(y.clone());
+    Ok(())
+})?;
+let out = y.read_f32()?;
+```
+
+Pipelines made this way are the caller's to destroy: register that with `Device::on_teardown`, which runs once the
+device is idle and about to be destroyed.
+
+## Environment
+
+| Variable | Effect |
+|---|---|
+| `VULKAN_KIT_PROFILE` | GPU time per kernel, printed every 5 s; `batches` times whole batches only |
+| `VULKAN_KIT_HOST_PHASES` | Host recording time per phase, printed every 5 s |
+| `VULKAN_KIT_LABELS` | A debug label per dispatch, named after its pipeline, for an external GPU profiler |
+| `VULKAN_KIT_CAPTURE_TRACE` | Print each host upload or wait inside a capture with its backtrace |
+
+## Tests
+
+Tests that open a device are behind the `device-tests` feature and skip without one:
+`cargo test -p vulkan-kernel-kit --features device-tests`.
+
+## License
+
+MIT, as `LICENSE`.

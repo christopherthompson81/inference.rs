@@ -8,14 +8,14 @@ use crate::Result;
 
 /// Dispatches one command buffer takes before it is submitted (without waiting) and a new one opens, so the GPU starts
 /// on a long run of work while the CPU still records the rest.
-pub(crate) const DISPATCHES_PER_SUBMIT: usize = 64;
+pub const DISPATCHES_PER_SUBMIT: usize = 64;
 /// Dispatches a batch submits after while the GPU has nothing else to run, so it starts soon after a synchronize.
 pub(crate) const DISPATCHES_WHEN_IDLE: usize = 8;
 /// Dispatches between a batch's checks whether the GPU went idle: each asks the driver for a fence's status.
 pub(crate) const IDLE_CHECK_STRIDE: usize = 4;
 /// The multiply-adds a batch submits after, well inside the driver's job timeout (~2 s on amdgpu) at the slowest
 /// kernels' rate.
-pub(crate) const WORK_PER_SUBMIT: u64 = 4_000_000_000;
+pub const WORK_PER_SUBMIT: u64 = 4_000_000_000;
 /// The buffer bytes allocated since the last submit that submit the batch recording: a batch keeps its temporaries
 /// alive until it finishes, so with [`DISCRETE_MAX_IN_FLIGHT`] in flight this bounds a forward's live temporaries
 /// (on an iGPU, host RAM: Parakeet's subsampling over 10 minutes had held 4 GB, many small kernels a batch).
@@ -175,7 +175,7 @@ pub(crate) struct Batch {
 }
 
 /// Set to profile the GPU time of each kernel, printed every `PROFILE_PRINT_SECS`.
-pub const PROFILE_ENV: &str = "INFERENCE_VULKAN_PROFILE";
+pub const PROFILE_ENV: &str = "VULKAN_KIT_PROFILE";
 // PROFILE_ENV's value for timing batches alone (a start and an end timestamp each), which barely perturbs the GPU
 const PROFILE_BATCHES: &str = "batches";
 
@@ -185,7 +185,7 @@ pub(crate) fn profile_batches_only() -> bool {
     *ONLY.get_or_init(|| std::env::var_os(PROFILE_ENV).is_some_and(|v| v == PROFILE_BATCHES))
 }
 /// Set to label every dispatch with its kernel's name (VK_EXT_debug_utils), for an external GPU profiler's ranges.
-pub const LABELS_ENV: &str = "INFERENCE_VULKAN_LABELS";
+pub const LABELS_ENV: &str = "VULKAN_KIT_LABELS";
 // timestamps one batch's query pool holds: its opening one and a dispatch's each
 pub(crate) const PROFILE_QUERIES: u32 = 8192;
 const PROFILE_PRINT_SECS: u64 = 5;
@@ -255,7 +255,7 @@ static HOST_PHASE_NS: [std::sync::atomic::AtomicU64; 13] =
 
 /// Set to time the host's recording by phase (alone: the GPU profile's query pools would weigh on what it times),
 /// printed as microseconds a dispatch every `PROFILE_PRINT_SECS`.
-pub const HOST_PHASES_ENV: &str = "INFERENCE_VULKAN_HOST_PHASES";
+pub const HOST_PHASES_ENV: &str = "VULKAN_KIT_HOST_PHASES";
 static HOST_PHASE_DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HOST_PHASE_SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
@@ -337,7 +337,6 @@ impl Profile {
     }
 
     // each kernel's dispatches and GPU nanoseconds since the last take or print, for a bench
-    #[cfg(test)]
     pub(crate) fn take(&mut self) -> Vec<(&'static str, u64, f64)> {
         self.since = None;
         self.kernels

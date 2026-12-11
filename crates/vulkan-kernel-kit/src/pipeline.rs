@@ -3,11 +3,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ash::vk;
 
-use crate::{Error, Recorder, Result};
+use crate::{Device, Error, Recorder, Result};
 
 /// A compute pipeline over `bindings` storage buffers (bindings 0..n of set 0, pushed per dispatch) and a block of
 /// push constants.
-pub(crate) struct Pipeline {
+pub struct Pipeline {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
@@ -15,11 +15,9 @@ pub(crate) struct Pipeline {
     push_bytes: u32,
     name: &'static str,
     // bit b: binding b's buffer may be written (its block not decorated NonWritable)
-    pub(crate) writes: u64,
+    writes: u64,
 }
 
-// where compiled pipelines persist, under the user's cache directory, a file per device and driver build
-const DISK_CACHE_SUBDIR: &str = "inference-rs/vulkan";
 // VkPipelineCacheHeaderVersionOne: header length, version, vendor, device (u32 each), then the cache UUID
 const CACHE_HEADER_BYTES: usize = 16 + vk::UUID_SIZE;
 
@@ -88,10 +86,10 @@ fn writable_bindings(code: &[u32]) -> u64 {
     writes
 }
 
-/// A pipeline cache read from and written back to the user's cache directory, so a context whose shaders were
-/// compiled before skips the driver's compile.
-pub(crate) struct DiskCache {
-    pub(crate) cache: vk::PipelineCache,
+/// A pipeline cache read from and written back to the user's cache directory ([`crate::Options::pipeline_cache_dir`],
+/// a file per device and driver build), so pipelines compiled by an earlier run skip the driver's compile.
+pub struct PipelineCache {
+    cache: vk::PipelineCache,
     path: Option<PathBuf>,
     loaded: usize,
 }
@@ -113,22 +111,21 @@ fn header_matches(data: &[u8], properties: &vk::PhysicalDeviceProperties) -> boo
         && data[16..CACHE_HEADER_BYTES] == properties.pipeline_cache_uuid
 }
 
-impl DiskCache {
-    pub(crate) fn open(
-        device: &ash::Device,
-        properties: &vk::PhysicalDeviceProperties,
-    ) -> Result<Self> {
+impl PipelineCache {
+    pub fn open(device: &Device) -> Result<Self> {
+        let properties = device.properties();
         let uuid: String = properties
             .pipeline_cache_uuid
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let path = user_cache().map(|dir| {
-            dir.join(DISK_CACHE_SUBDIR).join(format!(
-                "{:04x}-{:04x}-{uuid}.bin",
-                properties.vendor_id, properties.device_id
-            ))
-        });
+        let path =
+            Option::zip(user_cache(), device.pipeline_cache_dir.as_ref()).map(|(dir, sub)| {
+                dir.join(sub).join(format!(
+                    "{:04x}-{:04x}-{uuid}.bin",
+                    properties.vendor_id, properties.device_id
+                ))
+            });
         let data = path
             .as_ref()
             .and_then(|path| std::fs::read(path).ok())
@@ -136,7 +133,7 @@ impl DiskCache {
             .unwrap_or_default();
         // SAFETY: the create info and its data outlive the call
         let cache = unsafe {
-            device.create_pipeline_cache(
+            device.raw().create_pipeline_cache(
                 &vk::PipelineCacheCreateInfo::default().initial_data(&data),
                 None,
             )?
@@ -148,13 +145,17 @@ impl DiskCache {
         })
     }
 
+    /// Every spec's pipeline, in order, built across the machine's cores: the driver compiles each one on the calling
+    /// thread.
+    pub fn build_all(&self, device: &Device, specs: &[PipelineSpec]) -> Result<Vec<Pipeline>> {
+        Pipeline::build_all(device.raw(), self.cache, specs)
+    }
+
     /// Writes the cache back where it grew (best effort: a read-only cache only costs the next run its compile),
     /// then destroys it.
-    ///
-    /// # Safety
-    /// No pipeline creation may still be using the cache.
-    pub(crate) unsafe fn finish(self, device: &ash::Device) {
-        // SAFETY: the caller's contract
+    pub fn finish(self, device: &Device) {
+        let device = device.raw();
+        // SAFETY: `self` is gone after this, so no pipeline creation still uses the cache
         let data = unsafe { device.get_pipeline_cache_data(self.cache) }.unwrap_or_default();
         if let Some(path) = &self.path
             && data.len() != self.loaded
@@ -169,25 +170,27 @@ impl DiskCache {
                 let _ = std::fs::remove_file(&temporary);
             }
         }
-        // SAFETY: the caller's contract
+        // SAFETY: as above
         unsafe { device.destroy_pipeline_cache(self.cache, None) };
     }
 }
 
-/// What [`Pipeline::build_all`] builds one pipeline from.
+/// What [`PipelineCache::build_all`] builds one pipeline from.
 #[derive(Clone, Copy)]
-pub(crate) struct PipelineSpec {
-    pub(crate) spirv: &'static [u8],
-    pub(crate) bindings: usize,
-    pub(crate) push_bytes: u32,
-    pub(crate) name: &'static str,
-    pub(crate) subgroup: Option<u32>,
-    // the shader's specialization constant 0 (a 16-bit float kernel's `HALF_F16`), where it is given
-    pub(crate) constant: Option<u32>,
+pub struct PipelineSpec {
+    spirv: &'static [u8],
+    bindings: usize,
+    push_bytes: u32,
+    name: &'static str,
+    subgroup: Option<u32>,
+    // the shader's specialization constant 0, where it is given
+    constant: Option<u32>,
 }
 
 impl PipelineSpec {
-    pub(crate) const fn new(
+    /// A compute shader's SPIR-V, the storage buffers it binds, its push constants' size, and the name profiles and
+    /// debug labels give it.
+    pub const fn new(
         spirv: &'static [u8],
         bindings: usize,
         push_bytes: u32,
@@ -203,22 +206,23 @@ impl PipelineSpec {
         }
     }
 
-    pub(crate) const fn constant(self, value: u32) -> Self {
+    /// With its specialization constant 0 set to `value`.
+    pub const fn constant(self, value: u32) -> Self {
         Self {
             constant: Some(value),
             ..self
         }
     }
 
-    pub(crate) const fn subgroup(self, subgroup: Option<u32>) -> Self {
+    /// With its subgroups `subgroup` invocations wide where given (VK_EXT_subgroup_size_control).
+    pub const fn subgroup(self, subgroup: Option<u32>) -> Self {
         Self { subgroup, ..self }
     }
 }
 
 impl Pipeline {
-    /// Every spec's pipeline, in order, built across the machine's cores through `cache`: the driver compiles each
-    /// one on the calling thread.
-    pub(crate) fn build_all(
+    // every spec's pipeline, in order, built across the machine's cores through `cache`
+    fn build_all(
         device: &ash::Device,
         cache: vk::PipelineCache,
         specs: &[PipelineSpec],
@@ -342,7 +346,7 @@ impl Pipeline {
 
     /// Records one dispatch over `groups` workgroups with `buffers` bound in order and `push` as its constants, ordered
     /// before whatever recorded after it reads what it writes or writes what it touches.
-    pub(crate) fn dispatch(
+    pub fn dispatch(
         &self,
         recorder: &Recorder<'_>,
         buffers: &[vk::Buffer],
@@ -354,7 +358,7 @@ impl Pipeline {
 
     /// As [`Self::dispatch`], but free to run alongside the next dispatch, which must neither read what this one
     /// writes nor write what it reads.
-    pub(crate) fn dispatch_beside_next(
+    pub fn dispatch_beside_next(
         &self,
         recorder: &Recorder<'_>,
         buffers: &[vk::Buffer],
@@ -404,7 +408,7 @@ impl Pipeline {
         let context = recorder.context;
         for (b, &buffer) in buffers.iter().enumerate() {
             if self.writes & (1 << b) != 0 {
-                context.forget_quantized(buffer);
+                context.written(buffer);
             }
         }
         let label = context.labels.as_ref().map(|labels| {
@@ -465,9 +469,19 @@ impl Pipeline {
         recorder.profile(self.name);
     }
 
+    /// The name it was built with.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// The bindings its shader may write, bit `b` for binding `b`.
+    pub fn writes(&self) -> u64 {
+        self.writes
+    }
+
     /// # Safety
-    /// No submit may still use the pipeline.
-    pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
+    /// No submit may still use the pipeline, and it must not be dispatched after.
+    pub unsafe fn destroy(&self, device: &ash::Device) {
         // SAFETY: the caller's contract
         unsafe {
             device.destroy_pipeline(self.pipeline, None);

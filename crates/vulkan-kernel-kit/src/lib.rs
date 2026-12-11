@@ -1,0 +1,68 @@
+//! A Vulkan compute runtime for writing and measuring kernels: a device with streams on its compute queues (and its
+//! transfer queue where it has one), barriers only where a dispatch touches what an earlier one wrote, a
+//! stream-ordered buffer pool shared across streams, capture and replay, pipelines built from SPIR-V with a persistent
+//! cache, and a per-dispatch profiler. It knows buffers, streams, pipelines and timings; kernels are its users'.
+
+mod device;
+mod memory;
+mod pipeline;
+mod stats;
+mod stream;
+
+pub use device::{
+    CAPTURE_TRACE_ENV, Capture, Device, DeviceSummary, Features, Options, Recorder, StreamScope,
+    Teardown, WriteHook, constant_uploads, devices,
+};
+pub use memory::{
+    Batch, Bound, Buffer, EXACT_RESERVE_BYTES, ImportedMemory, MAX_BINDING_BYTES, PendingRead,
+    f32_bytes,
+};
+pub use pipeline::{Pipeline, PipelineCache, PipelineSpec};
+pub use stats::{Executable, Statistic, StatisticsReport, pipeline_statistics};
+pub use stream::{
+    DISPATCHES_PER_SUBMIT, HOST_PHASES_ENV, LABELS_ENV, PROFILE_ENV, Retained, WORK_PER_SUBMIT,
+};
+
+pub use ash;
+pub use ash::vk;
+
+#[derive(Debug)]
+pub enum Error {
+    /// The Vulkan loader would not open.
+    Load(String),
+    Vk(vk::Result),
+    /// No device takes compute work with the extensions the runtime needs.
+    NoDevice,
+    NoMemoryType,
+    /// An argument's bounds or alignment a call cannot take.
+    Invalid(String),
+    /// Work recorded under [`Device::begin_capture`] did what a replay cannot repeat: waited for the GPU, or for
+    /// another stream's unfinished work.
+    Capture(&'static str),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Load(err) => write!(f, "the Vulkan loader would not open: {err}"),
+            Self::Vk(err) => write!(f, "Vulkan call failed: {err}"),
+            Self::NoDevice => write!(
+                f,
+                "no Vulkan device with compute, host-memory import and push descriptors"
+            ),
+            Self::NoMemoryType => write!(f, "no Vulkan memory type fits the allocation"),
+            Self::Capture(why) => write!(f, "a captured step cannot replay: it {why}"),
+            Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<vk::Result> for Error {
+    fn from(err: vk::Result) -> Self {
+        Self::Vk(err)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
