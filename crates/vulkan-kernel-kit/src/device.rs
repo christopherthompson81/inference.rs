@@ -113,12 +113,17 @@ pub struct Device {
     // run once the GPU is idle, just before the device is destroyed (see `Device::on_teardown`)
     teardowns: Mutex<Vec<Teardown>>,
     features: Features,
+    // reads compiled pipelines' statistics, under STATISTICS_ENV where the device can
+    pub(crate) executable_properties: Option<ash::khr::pipeline_executable_properties::Device>,
     properties: vk::PhysicalDeviceProperties,
     // where compiled pipelines persist, under the user's cache directory
     pub(crate) pipeline_cache_dir: Option<std::path::PathBuf>,
     // set by `shut_down`: the device is gone, so what drops after leaks and what records fails
     pub(crate) shut: std::sync::atomic::AtomicBool,
 }
+
+/// A pipeline's name and the executables its driver compiled, with their statistics.
+pub type PipelineStatistics = (&'static str, Arc<[crate::Executable]>);
 
 /// What [`Device::on_write`] calls with each buffer about to be written.
 pub type WriteHook = Box<dyn Fn(vk::Buffer) + Send + Sync>;
@@ -150,6 +155,8 @@ pub struct Features {
     pub subgroup_pinned: bool,
     pub int8_cooperative_matrix: bool,
     pub cooperative_matrix2: bool,
+    /// Pipelines carry the driver's statistics ([`STATISTICS_ENV`]).
+    pub statistics: bool,
 }
 
 /// Appends commands to the stream's open command buffer; see [`Device::record`]. Each dispatch is ordered after the
@@ -165,6 +172,8 @@ pub struct Recorder<'a> {
     waits: RefCell<Vec<(usize, u64)>>,
     retained: RefCell<Vec<Retained>>,
     pub(crate) dispatches: Cell<usize>,
+    // pipelines with statistics dispatched so far, each once (only under STATISTICS_ENV)
+    pub(crate) pipelines: RefCell<Vec<PipelineStatistics>>,
     pub(crate) work: Cell<u64>,
     queries: Option<vk::QueryPool>,
     profiled: RefCell<Vec<crate::stream::Profiled>>,
@@ -290,7 +299,12 @@ impl Device {
             unsafe { instance.get_physical_device_features2(physical, &mut features2) };
             supported.host_query_reset == vk::TRUE
         };
+        let statistics =
+            std::env::var_os(STATISTICS_ENV).is_some() && executable_info(&instance, physical);
         let mut extensions = REQUIRED_EXTENSIONS.map(CStr::as_ptr).to_vec();
+        if statistics {
+            extensions.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
+        }
         if has_coop {
             extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
         }
@@ -335,12 +349,19 @@ impl Device {
         if pin_subgroup {
             create = create.push_next(&mut size_control);
         }
+        let mut executable = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
+            .pipeline_executable_info(true);
+        if statistics {
+            create = create.push_next(&mut executable);
+        }
         // SAFETY: the create info and everything it points to outlive the call
         let device = unsafe { instance.create_device(physical, &create, None)? };
         // SAFETY: the device was created from this instance
         let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
         let host_memory = ash::ext::external_memory_host::Device::new(&instance, &device);
         let push_descriptor = ash::khr::push_descriptor::Device::new(&instance, &device);
+        let executable_properties = statistics
+            .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device));
         let mut lanes = Vec::with_capacity(streams);
         for index in 0..streams as u32 {
             // SAFETY: the family's first `streams` queues were asked for
@@ -373,6 +394,7 @@ impl Device {
             subgroup_pinned: pin_subgroup,
             int8_cooperative_matrix: has_int8_coop,
             cooperative_matrix2: has_cm2,
+            statistics,
         };
         Ok(Arc::new(Self {
             labels,
@@ -400,6 +422,7 @@ impl Device {
             write_hook: std::sync::OnceLock::new(),
             teardowns: Mutex::default(),
             features,
+            executable_properties,
             shut: std::sync::atomic::AtomicBool::new(false),
         }))
     }
@@ -571,6 +594,7 @@ impl Device {
             waits: RefCell::new(Vec::new()),
             retained: RefCell::new(Vec::new()),
             dispatches: Cell::new(0),
+            pipelines: RefCell::default(),
             work: Cell::new(0),
             queries: batch.queries,
             profiled: RefCell::new(std::mem::take(&mut batch.profiled)),
@@ -1109,6 +1133,12 @@ impl Recorder<'_> {
         self.barriers.get()
     }
 
+    /// The pipelines dispatched through it so far, each once, with their compiled statistics: empty unless
+    /// [`STATISTICS_ENV`] is set.
+    pub fn pipelines(&self) -> Vec<PipelineStatistics> {
+        self.pipelines.borrow().clone()
+    }
+
     /// Commands (dispatches, copies, fills) recorded through it so far.
     pub fn commands(&self) -> usize {
         self.dispatches.get()
@@ -1482,6 +1512,21 @@ unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for CoopMatrix2Features {}
 // SAFETY: as above
 unsafe impl vk::ExtendsDeviceCreateInfo for CoopMatrix2Features {}
 
+// whether the device reports compiled pipelines' statistics (VK_KHR_pipeline_executable_properties)
+fn executable_info(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    // SAFETY: `physical` came from this instance
+    let extensions =
+        unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+    let named = extensions.iter().any(|ext| {
+        ext.extension_name_as_c_str() == Ok(ash::khr::pipeline_executable_properties::NAME)
+    });
+    let mut supported = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
+    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported);
+    // SAFETY: as above, and the chained struct outlives the call
+    unsafe { instance.get_physical_device_features2(physical, &mut features2) };
+    named && supported.pipeline_executable_info == vk::TRUE
+}
+
 // whether the device has NVIDIA's cooperative matrix 2 with every feature (the decode vector too),
 // and device addresses
 fn coop_matrix2(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
@@ -1647,6 +1692,10 @@ pub(crate) fn eligible(instance: &ash::Instance) -> Result<Vec<Eligible>> {
     });
     Ok(candidates)
 }
+
+/// Set to have the driver report each pipeline's compiled statistics (registers, spills; VK_KHR_pipeline_executable_
+/// properties): [`crate::Pipeline::statistics`], and beside each variant a comparison times (the `bench` feature).
+pub const STATISTICS_ENV: &str = "VULKAN_KIT_STATISTICS";
 
 /// Set to print each host upload a capture makes, with its backtrace, rather than fail the capture.
 pub const CAPTURE_TRACE_ENV: &str = "VULKAN_KIT_CAPTURE_TRACE";

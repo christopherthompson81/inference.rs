@@ -33,11 +33,13 @@ pub struct Roofline {
 }
 
 /// One timing: GPU nanoseconds, barriers and commands a repetition.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Sample {
     pub ns: f64,
     pub barriers: f64,
     pub commands: f64,
+    /// The pipelines the repetitions dispatched, with their statistics (empty unless [`crate::STATISTICS_ENV`] is set).
+    pub pipelines: Vec<crate::PipelineStatistics>,
 }
 
 /// Measuring on one device: GPU time per repetition of recorded work, the per-dispatch floor beneath it, and the
@@ -113,7 +115,9 @@ impl Bench {
             }
             let end = (r.barriers(), r.commands());
             r.mark(&self.timer, 1);
-            Ok((end.0 - start.0, end.1 - start.1))
+            // the warmups dispatch what the reps do, so every pipeline noted is the reps'
+            let pipelines = r.pipelines();
+            Ok((end.0 - start.0, end.1 - start.1, pipelines))
         })?;
         self.device.synchronize()?;
         let per = reps.max(1) as f64;
@@ -121,6 +125,7 @@ impl Bench {
             ns: self.timer.read()?[1] / per,
             barriers: counts.0 as f64 / per,
             commands: counts.1 as f64 / per,
+            pipelines: counts.2,
         })
     }
 
@@ -201,7 +206,38 @@ impl Drop for Bench {
 #[cfg(all(test, feature = "device-tests"))]
 mod tests {
     use super::*;
-    use crate::{Compare, Variant};
+    use crate::{Compare, Executable, Variant};
+
+    // under STATISTICS_ENV a timing names the pipelines it dispatched, with the driver's statistics where it gives them
+    #[test]
+    fn statistics_follow_the_pipelines_a_timing_dispatched() -> Result<()> {
+        // SAFETY: nextest runs each test in a process of its own, and nothing else reads the environment here
+        unsafe { std::env::set_var(crate::STATISTICS_ENV, "1") };
+        let device = match Device::new() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        if !device.features().statistics {
+            eprintln!("skipping: the driver reports no pipeline statistics");
+            return Ok(());
+        }
+        let bench = Bench::new(&device)?;
+        let out = Arc::new(Buffer::new(&device, 4)?);
+        let sample = bench.sample(1, 4, &mut |r, _| {
+            bench.empty.dispatch(r, &[out.buffer], &[], [1, 1, 1]);
+            r.retain(out.clone());
+            Ok(())
+        })?;
+        let names: Vec<&str> = sample.pipelines.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["bench_empty"]);
+        let summary = sample.pipelines[0].1.first().map(Executable::summary);
+        eprintln!("bench_empty: {summary:?}");
+        assert!(summary.is_some_and(|s| !s.is_empty()));
+        Ok(())
+    }
 
     // the device's peaks are positive and in the range of any GPU, and a dispatch's floor is microseconds at most
     #[test]

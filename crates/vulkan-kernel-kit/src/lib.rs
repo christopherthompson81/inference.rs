@@ -19,8 +19,8 @@ mod timer;
 #[cfg(feature = "bench")]
 pub use bench::{Bench, Roofline, Sample};
 pub use device::{
-    CAPTURE_TRACE_ENV, Capture, Device, DeviceSummary, Features, Options, Recorder, StreamScope,
-    Teardown, WriteHook, constant_uploads, devices,
+    CAPTURE_TRACE_ENV, Capture, Device, DeviceSummary, Features, Options, PipelineStatistics,
+    Recorder, STATISTICS_ENV, StreamScope, Teardown, WriteHook, constant_uploads, devices,
 };
 #[cfg(feature = "bench")]
 pub use harness::{Check, Compare, Comparison, Outcome, Rep, Variant};

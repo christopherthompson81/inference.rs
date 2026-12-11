@@ -76,6 +76,8 @@ pub struct Outcome {
     pub barriers: f64,
     pub commands: f64,
     pub error: Option<f64>,
+    /// The pipelines it dispatched, with the driver's statistics (under [`crate::STATISTICS_ENV`]).
+    pub pipelines: Vec<crate::PipelineStatistics>,
 }
 
 impl Outcome {
@@ -133,6 +135,11 @@ impl std::fmt::Display for Comparison {
                 o.barriers,
                 o.commands,
             )?;
+            for (name, executables) in &o.pipelines {
+                for executable in executables.iter() {
+                    writeln!(f, "    {name}: {}", executable.summary())?;
+                }
+            }
         }
         let sampled: Vec<&GpuState> = self.states.iter().filter_map(|(_, s)| s.as_ref()).collect();
         if let (Some(lo), Some(hi)) = (
@@ -168,6 +175,7 @@ impl Bench {
                 barriers: 0.0,
                 commands: 0.0,
                 error: None,
+                pipelines: Vec::new(),
             })
             .collect();
         let mut states = Vec::new();
@@ -197,6 +205,7 @@ impl Bench {
                 let outcome = &mut outcomes[i];
                 outcome.samples.push(sample.ns);
                 (outcome.barriers, outcome.commands) = (sample.barriers, sample.commands);
+                outcome.pipelines = sample.pipelines;
                 if round == 0 {
                     outcome.error = variants[i]
                         .check
