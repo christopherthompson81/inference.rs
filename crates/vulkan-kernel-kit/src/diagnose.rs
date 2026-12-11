@@ -15,6 +15,9 @@ pub const PROBES: [(&str, &str); 3] = [
 const ROUNDS: usize = 3;
 // achieved share of the read roofline from which a kernel is bandwidth bound
 const MEMORY_BOUND: f64 = 0.75;
+// a share past this reads faster than the measured roofline allows: the roofline was measured slow (another process on
+// the GPU, a held-down clock), and every share read against it is wrong
+const PAST_ROOFLINE: f64 = 1.1;
 // a kernel within this many chained-dispatch floors of nothing is bound by dispatch and barrier cost
 const FLOOR_BOUND: f64 = 2.0;
 // a probe saving less than this share of the time leaves its access off the verdict
@@ -50,6 +53,12 @@ impl Diagnosis {
             .max_by(|a, b| a.1.total_cmp(&b.1));
         let verdict = if ns < FLOOR_BOUND * floor_ns {
             "dispatch: within two dispatch floors; fuse it into a neighbour".to_owned()
+        } else if read_share > PAST_ROOFLINE {
+            format!(
+                "unknown: {:.0}% of a read roofline of {read_gbps:.0} GB/s, which was measured slow; rerun with the GPU \
+                 to itself",
+                100.0 * read_share
+            )
         } else if read_share >= MEMORY_BOUND {
             format!("memory: {:.0}% of the read roofline", 100.0 * read_share)
         } else {
@@ -201,6 +210,13 @@ impl Bench {
             .collect();
         let read_share = subject.bytes as f64 / ns / roofline.read_gbps;
         let mut diagnosis = Diagnosis::new(ns, floor_ns, roofline.read_gbps, read_share, probes);
+        if read_share > PAST_ROOFLINE {
+            problems.push(format!(
+                "it reads at {:.0}% of the measured read roofline ({:.0} GB/s): the roofline was measured slow",
+                100.0 * read_share,
+                roofline.read_gbps
+            ));
+        }
         diagnosis.problems = problems;
         Ok(diagnosis)
     }
@@ -219,6 +235,19 @@ mod tests {
         assert!(floor.verdict.starts_with("dispatch"), "{}", floor.verdict);
         let memory = Diagnosis::new(10_000.0, 1000.0, 900.0, 0.9, probes(5000.0, 9000.0, 9900.0));
         assert!(memory.verdict.starts_with("memory"), "{}", memory.verdict);
+        // a roofline measured beside another process: the kernel's share past it says nothing of the kernel
+        let slow_roofline = Diagnosis::new(
+            60_000.0,
+            1000.0,
+            15.0,
+            4.67,
+            probes(60_000.0, 60_000.0, 60_000.0),
+        );
+        assert!(
+            slow_roofline.verdict.starts_with("unknown"),
+            "{}",
+            slow_roofline.verdict
+        );
         let activations =
             Diagnosis::new(10_000.0, 1000.0, 900.0, 0.4, probes(9500.0, 6000.0, 9900.0));
         assert!(

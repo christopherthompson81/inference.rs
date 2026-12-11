@@ -676,6 +676,7 @@ impl Buffer {
             )));
         }
         if self.in_place() {
+            crate::stream::note_upload(bytes.len());
             // SAFETY: the range is in the mapping, which nothing else writes while `&mut self` is held
             unsafe {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), bytes.len())
@@ -826,6 +827,7 @@ impl Buffer {
                 self.len
             )));
         }
+        crate::stream::note_read(out.len());
         // SAFETY: the mapping holds `len` bytes, which the caller knows no unfinished batch writes
         unsafe { std::ptr::copy_nonoverlapping(self.ptr, out.as_mut_ptr(), out.len()) };
         Ok(())
@@ -869,6 +871,7 @@ impl Buffer {
         if self.is_mapped() {
             self.context.synchronize()?;
             self.wait_for_use()?;
+            crate::stream::note_read(len);
             // SAFETY: the range is in the mapping, which the GPU no longer writes
             unsafe { std::ptr::copy_nonoverlapping(self.ptr, out.as_mut_ptr(), len) };
             return Ok(());
@@ -937,6 +940,7 @@ impl PendingRead {
     pub fn finish(self) -> Result<Vec<u8>> {
         self.staging.wait_for_use()?;
         let mut out = vec![0u8; self.len];
+        crate::stream::note_read(self.len);
         // SAFETY: the staging buffer is mapped and at least `len` long, and its one writer, the copy, has finished
         unsafe { std::ptr::copy_nonoverlapping(self.staging.ptr, out.as_mut_ptr(), self.len) };
         Ok(out)

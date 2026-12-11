@@ -98,6 +98,19 @@ impl Outcome {
         self.barriers - self.barriers_within
     }
 
+    /// Whether its samples' range meets `other`'s: their difference is within the rounds' noise.
+    pub fn overlaps(&self, other: &Outcome) -> bool {
+        let range = |o: &Outcome| {
+            o.samples
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &s| {
+                    (lo.min(s), hi.max(s))
+                })
+        };
+        let ((lo, hi), (other_lo, other_hi)) = (range(self), range(other));
+        lo <= other_hi && other_lo <= hi
+    }
+
     /// The samples' range as a fraction of the median.
     pub fn spread(&self) -> f64 {
         let (min, max) = self
@@ -123,11 +136,8 @@ pub struct Comparison {
 
 impl std::fmt::Display for Comparison {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let base = self
-            .outcomes
-            .iter()
-            .find(|o| !o.mutant)
-            .map(Outcome::median);
+        let first = self.outcomes.iter().find(|o| !o.mutant);
+        let base = first.map(Outcome::median);
         for o in &self.outcomes {
             let error = o
                 .error
@@ -137,9 +147,12 @@ impl std::fmt::Display for Comparison {
                 continue;
             }
             let ratio = base.map_or(1.0, |b| o.median() / b);
+            // a ratio whose samples meet the first variant's is noise, not a difference
+            let noise = first.is_some_and(|b| !std::ptr::eq(b, o) && o.overlaps(b));
+            let mark = if noise { "~" } else { " " };
             writeln!(
                 f,
-                "  {:<28} {:>9.2} us  x{ratio:.3}  spread {:>4.1}%  barriers {:.1} within + {:.1} between, {:.1} \
+                "  {:<28} {:>9.2} us {mark}x{ratio:.3}  spread {:>4.1}%  barriers {:.1} within + {:.1} between, {:.1} \
                  commands a rep{error}",
                 o.name,
                 o.median() / 1e3,
@@ -259,6 +272,13 @@ impl Bench {
         let timed: Vec<&Outcome> = outcomes.iter().filter(|o| !o.mutant).collect();
         if let Some(first) = timed.first() {
             for o in &timed[1..] {
+                if o.overlaps(first) {
+                    problems.push(format!(
+                        "{} and {} are within noise: their samples' ranges meet (ratio marked ~); more rounds, or a \
+                         steadier clock",
+                        o.name, first.name
+                    ));
+                }
                 // within a repetition, more barriers are more steps (a quantize before a matvec), part of what is
                 // timed; between repetitions, fewer let one overlap the next where the other waits
                 let (between, first_between) = (o.between(), first.between());
@@ -295,3 +315,45 @@ fn serialized<'r, 'a>(
 
 // barriers a repetition may differ by without a warning: the one after a timer mark spreads over the repetitions
 const BARRIER_SLACK: f64 = 0.05;
+
+#[cfg(test)]
+mod tests {
+    use super::{Comparison, Outcome};
+
+    fn outcome(name: &str, samples: &[f64]) -> Outcome {
+        Outcome {
+            name: name.into(),
+            mutant: false,
+            samples: samples.to_vec(),
+            barriers: 0.0,
+            barriers_within: 0.0,
+            commands: 0.0,
+            error: None,
+            pipelines: Vec::new(),
+        }
+    }
+
+    // a variant whose samples meet the first's is marked as noise; one clear of them keeps a plain ratio
+    #[test]
+    fn a_ratio_within_the_rounds_noise_is_marked() {
+        let base = outcome("base", &[100.0, 110.0, 120.0]);
+        let near = outcome("near", &[115.0, 125.0, 130.0]);
+        let far = outcome("far", &[60.0, 62.0, 64.0]);
+        assert!(near.overlaps(&base) && base.overlaps(&near));
+        assert!(!far.overlaps(&base));
+        let text = Comparison {
+            outcomes: vec![base, near, far],
+            states: Vec::new(),
+            problems: Vec::new(),
+        }
+        .to_string();
+        let line = |name: &str| {
+            text.lines()
+                .find(|l| l.trim_start().starts_with(name))
+                .unwrap_or_default()
+        };
+        assert!(line("near").contains("~x1.136"), "{text}");
+        assert!(line("far").contains(" x0.564"), "{text}");
+        assert!(line("base").contains(" x1.000"), "{text}");
+    }
+}

@@ -27,6 +27,11 @@ not (
 filter = 'package(inference-sandbox) & test(rlimit_nproc_caps_processes)'
 threads-required = 'num-test-threads'
 
+# The kit's diagnosis reads a kernel against a roofline it measures; beside other GPU tests that reads slow.
+[[profile.default.overrides]]
+filter = 'package(vulkan-kernel-kit) & test(/^diagnose::/)'
+threads-required = 'num-test-threads'
+
 # The Vulkan crate's tests finish in seconds; one stuck on a fence that never signals fails the run instead of stalling it.
 [[profile.default.overrides]]
 filter = 'package(inference-vulkan)'

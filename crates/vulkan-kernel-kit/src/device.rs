@@ -1062,7 +1062,7 @@ impl Recorder<'_> {
             .dst_offset(dst_at)
             .size(size);
         self.context.written(dst);
-        self.transfer(|device, buffer| {
+        self.transfer("copy", |device, buffer| {
             // SAFETY: the command buffer is recording, and the caller retains both buffers
             unsafe { device.cmd_copy_buffer(buffer, src, dst, &[region]) }
         });
@@ -1072,7 +1072,8 @@ impl Recorder<'_> {
     /// [`Self::copy`].
     pub fn update(&self, dst: vk::Buffer, at: u64, bytes: &[u8]) {
         self.context.written(dst);
-        self.transfer(|device, buffer| {
+        crate::stream::note_upload(bytes.len());
+        self.transfer("update", |device, buffer| {
             // SAFETY: the command buffer is recording, and the caller retains `dst`
             unsafe { device.cmd_update_buffer(buffer, dst, at, bytes) }
         });
@@ -1084,7 +1085,7 @@ impl Recorder<'_> {
         for &(dst, ..) in regions {
             self.context.written(dst);
         }
-        self.transfer(|device, buffer| {
+        self.transfer("copies", |device, buffer| {
             for &(dst, at, from, size) in regions {
                 let region = vk::BufferCopy::default()
                     .src_offset(from)
@@ -1104,19 +1105,21 @@ impl Recorder<'_> {
     /// [`Self::fill`] from byte `at` (a multiple of 4).
     pub fn fill_range(&self, dst: vk::Buffer, at: u64, size: u64, word: u32) {
         self.context.written(dst);
-        self.transfer(|device, buffer| {
+        self.transfer("fill", |device, buffer| {
             // SAFETY: as above
             unsafe { device.cmd_fill_buffer(buffer, dst, at, size, word) }
         });
     }
 
-    // a transfer command ordered with the compute work on either side
-    fn transfer(&self, command: impl FnOnce(&ash::Device, vk::CommandBuffer)) {
+    // a transfer command ordered with the compute work on either side, profiled as `name` (its own row, so its time is
+    // not charged to the next dispatch)
+    fn transfer(&self, name: &'static str, command: impl FnOnce(&ash::Device, vk::CommandBuffer)) {
         let all = self.all_stages();
         // after everything before it, whatever the commands before owe
         self.owe(all);
         self.settle(all);
         command(&self.context.device, self.buffer);
+        self.profile(name);
         self.owe(all);
         self.dispatches.set(self.dispatches.get() + 1);
     }

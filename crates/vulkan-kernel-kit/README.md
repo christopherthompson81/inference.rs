@@ -18,7 +18,8 @@ A Vulkan compute runtime for writing and measuring kernels, with the defaults CU
   device's copy and read bandwidth and FMA rate (`Bench::roofline`).
 - **Comparing** (also `bench`): `Bench::compare` times variants in alternated rounds, checks each against a reference,
   runs break probes (a mutation its check must catch), logs clocks, temperature and what slowed them (`nvidia-smi` on
-  NVIDIA), and flags variants recorded with different barriers, which can look faster for that alone.
+  NVIDIA), and flags variants recorded with different barriers, which can look faster for that alone, and variants
+  whose samples' range meets the first variant's: their ratio (marked `~`) is within the rounds' noise.
 - **Variants without a rebuild** (also `bench`): `compile` runs `glslc` on a shader with defines now, and
   `Bench::pipeline` builds the result, so a kernel variant is a define. `Compare::serial` makes each repetition wait for
   the last, as dependent work does, where independent repetitions would overlap.
@@ -27,7 +28,8 @@ A Vulkan compute runtime for writing and measuring kernels, with the defaults CU
   its source), times them against the roofline and the dispatch floor, and names the limiter: dispatch, memory, latency
   on one access, or compute and occupancy. A kernel adds probes of its own work through `Subject::work_probes`
   (`("decode", "PROBE_NO_DEQUANT")`: a define that stubs out that work, leaving the accesses), named in the verdict
-  when theirs is the largest saving.
+  when theirs is the largest saving. A kernel that reads past the measured roofline gives the verdict "unknown" and a
+  problem: the roofline was measured slow, most often beside another process on the GPU.
 - **Matrix shapes**: `Device::cooperative_matrix_shapes` lists every cooperative-matrix multiply the driver offers
   (sizes, component types, scope), as kernels are written per shape and the shapes differ by vendor and driver.
 - **Warm clocks**: timings start from a warm-up that runs until the memory clock leaves idle (by `nvidia-smi` on NVIDIA,
@@ -105,7 +107,7 @@ counters per dispatch.
 
 | Variable | Effect |
 |---|---|
-| `VULKAN_KIT_PROFILE` | GPU time per kernel, printed every 5 s; `batches` times whole batches only |
+| `VULKAN_KIT_PROFILE` | GPU time per kernel, printed every 5 s, with copies, updates and fills as rows of their own and the bytes the host read back and uploaded (a count and the largest); `batches` times whole batches only |
 | `VULKAN_KIT_HOST_PHASES` | Host recording time per phase, printed every 5 s |
 | `VULKAN_KIT_LABELS` | A debug label per dispatch, named after its pipeline, for an external GPU profiler |
 | `VULKAN_KIT_CAPTURE_TRACE` | Print each host upload or wait inside a capture with its backtrace |

@@ -567,3 +567,50 @@ chain).
 stub, a constant, let the compiler fold the whole chain ("no weights -98%", verdict latency on weights). With the stub
 from the index: no fma -95%, verdict work on fma. The rule (a stub must stay unknown to the compiler) is now in
 `PROBES`' doc. On `mul_mvc_iq4_ks` the work probes put decode at 5-12% and products at 15-30% (backend log Run 74).
+
+## Run 16 - 2026-12-10 23:28
+
+**Question:** which kit gaps slowed the recipe A work (backend Runs 71-76), and whether the measures that close them
+would have caught what they missed.
+
+Three gaps:
+- The live profile charged a copy, update or fill to the next dispatch's timestamp.
+- It never counted the host's own reads and writes of device memory.
+- A comparison printed a ratio however noisy its rounds were.
+
+The DFlash drafter's full-vocabulary readback (backend Run 76) was found only through `perf`, and `convert_f16` read
+15-85 us in a bench because it carried the activation upload.
+
+**Added:**
+- Recorder transfers (`copy`, `copies`, `update`, `fill`) are profiled as rows of their own.
+- `Buffer` reads (`read_into`, `read_mapped`, `PendingRead::finish`) and in-place or inline writes are counted
+  while profiling, giving a line per window: "host transfers: read back N MB in K (largest L MB), uploaded ...".
+- `Outcome::overlaps`: a comparison marks a ratio `~` and lists a problem when a variant's samples meet the first's.
+- Tests: `a_profile_counts_host_transfers_and_times_copies_apart` (device; break probes: no copy row fails, no byte
+  count fails) and `a_ratio_within_the_rounds_noise_is_marked` (unit).
+
+**Checked on recipe A + DFlash 2 (3090):**
+- With the device top-k: "read back 19.1 MB in 233 (largest 0.24 MB)".
+- A scratch build with the host top-k put back: "read back 438.6 MB in 184 (largest 6.95 MB)", plus a `copy` row of
+  141 us each.
+
+The 6.95 MB is one draft block's logits (7 rows of 248K floats), so the first profile would have named it.
+
+The first cut keyed copy rows by byte count, which split the table into a row per size; they are one row per kind
+now.
+
+## Run 17 - 2026-12-10 23:58
+
+**Question:** why `a_work_probe_names_the_work_that_bounds_a_kernel` failed once in a full `--vulkan` run (passing
+alone, three of three).
+
+**Found:** its diagnosis read "memory: 467% of the read roofline" against a roofline of 15 GB/s (the 3090 reads about
+900), while the FMA probe saved 95%. The read roofline is measured once per bench, with no check on the result; that
+time it was measured beside the suite's other GPU tests. A share past 100% can only mean a roofline measured slow,
+yet it still won the verdict as "memory".
+
+**Changed:**
+- A share past 110% of the measured roofline makes the verdict "unknown: ... measured slow; rerun with the GPU to
+  itself", with a problem saying the same, instead of "memory".
+- A unit case reuses that failing run's own numbers.
+- `.config/nextest.toml` runs the kit's `diagnose::` tests alone, as it runs the rlimit test.
