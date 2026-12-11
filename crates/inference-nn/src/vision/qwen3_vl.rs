@@ -463,10 +463,25 @@ pub struct Qwen3VLVisionModel {
     spatial_merge_size: usize,
     num_grid_per_side: usize,
     hidden_size: usize,
+    // the dtype its outputs leave in, where it computes in another
+    output_dtype: DType,
+}
+
+/// The dtype the tower computes in on `device` when asked for `dtype`: Vulkan's f32 would double its weights beside an
+/// f32 text model, so bf16 there.
+pub fn compute_dtype(device: &Device, dtype: DType) -> DType {
+    if device.is_vulkan() && dtype == DType::F32 {
+        DType::BF16
+    } else {
+        dtype
+    }
 }
 
 impl Qwen3VLVisionModel {
     pub fn new(cfg: &VisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
+        let output_dtype = vb.dtype();
+        let computes = compute_dtype(vb.device(), output_dtype);
+        let vb = vb.set_dtype(computes);
         let patch_embed = PatchEmbed::new(cfg, vb.pp("patch_embed"))?;
         let quant: Option<QuantizedConfig> = None;
         let pos_embed = layers::dense_embedding(
@@ -518,6 +533,7 @@ impl Qwen3VLVisionModel {
             spatial_merge_size: cfg.spatial_merge_size,
             num_grid_per_side,
             hidden_size: cfg.hidden_size,
+            output_dtype,
         })
     }
 
@@ -730,7 +746,14 @@ impl Qwen3VLVisionModel {
             }
         }
 
-        let hidden_states = self.merger.forward(&hidden_states)?;
+        let hidden_states = self
+            .merger
+            .forward(&hidden_states)?
+            .to_dtype(self.output_dtype)?;
+        let deepstack_features = deepstack_features
+            .into_iter()
+            .map(|feature| feature.to_dtype(self.output_dtype))
+            .collect::<Result<Vec<_>>>()?;
         Ok((hidden_states, deepstack_features))
     }
 
@@ -769,5 +792,53 @@ mod tests {
     fn vision_config_accepts_transformers_in_channels() {
         let config: VisionConfig = serde_json::from_str(r#"{"in_channels": 5}"#).unwrap();
         assert_eq!(config.in_chans, 5);
+    }
+
+    // on Vulkan the tower computes in bf16 and hands back the f32 asked for, within bf16's rounding of the CPU's f32
+    #[test]
+    fn vulkan_tower_runs_bf16_and_answers_in_f32() -> Result<()> {
+        const GRID: u32 = 4;
+        const TOLERANCE: f32 = 2e-2;
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let cfg: VisionConfig = serde_json::from_value(serde_json::json!({
+            "depth": 2, "hidden_size": 64, "out_hidden_size": 48, "intermediate_size": 128, "num_heads": 4,
+            "in_channels": 3, "patch_size": 4, "spatial_merge_size": 2, "temporal_patch_size": 2,
+            "num_position_embeddings": 16, "deepstack_visual_indexes": [0]
+        }))
+        .map_err(inference_tensor::Error::msg)?;
+        let patches = (GRID * GRID) as usize;
+        let width = cfg.in_chans * cfg.temporal_patch_size * cfg.patch_size * cfg.patch_size;
+        let pixels = crate::testing::fill("pixels", &[patches, width])
+            .map_err(inference_tensor::Error::msg)?;
+        let run = |device: &Device| -> Result<(Tensor, Vec<Tensor>)> {
+            let tower =
+                Qwen3VLVisionModel::new(&cfg, crate::testing::synthesized(DType::F32, device))?;
+            let computes = if device.is_vulkan() {
+                DType::BF16
+            } else {
+                DType::F32
+            };
+            assert_eq!(tower.pos_embed.embeddings().dtype(), computes);
+            let grid = Tensor::new(&[[1u32, GRID, GRID]], device)?;
+            tower.forward(&pixels.to_device(device)?, &grid)
+        };
+        let (want, want_deep) = run(&Device::Cpu)?;
+        let (got, got_deep) = run(&vk)?;
+        for (name, want, got) in [
+            ("merged", &want, &got),
+            ("deepstack", &want_deep[0], &got_deep[0]),
+        ] {
+            assert_eq!(got.dtype(), DType::F32, "{name}");
+            let peak = want.abs()?.max_all()?.to_scalar::<f32>()?;
+            let error = (got.to_device(&Device::Cpu)? - want)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?
+                / peak;
+            assert!(error < TOLERANCE, "{name}: {error}");
+        }
+        Ok(())
     }
 }

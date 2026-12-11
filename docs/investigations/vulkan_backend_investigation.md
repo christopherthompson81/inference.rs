@@ -2423,3 +2423,28 @@ heap corruption rather than a fault in this change's code. A soak of alternating
 (`vk/load_soak.sh`): 12 of 12 clean, 6 per build. One crash in about 14 loads of the fused build so far (counting the
 traced builds' loads), none in the old build's ~10: too rare to call new or to tie to #1218's corruption, which hit a
 decode test, not a load. Core: `coredumpctl info 2346191` (truncated: one frame).
+
+## Run 90 - 2026-12-11 14:38
+
+**Question:** can the ModelOpt NVFP4 27B load with its vision tower on Vulkan (Run 87 needed `-a qwen3_5`)?
+
+With Run 88's sizing the multimodal load maps every layer to the GPU (19,364 MiB) and then fails: `PagedAttention KV
+cache requires 512 MB but only 0 MB is safely available`. VRAM sampled through each load (`nvidia-smi`, 1 s): text-only
+19.4 GB at the recurrent pool's reservation, multimodal peak 21.9 GB before the failure. The difference is the vision
+tower in f32 (1.76 GB; 0.88 in the checkpoint's bf16) and the image activation reserve (1,024 MB: the encoder's
+attention, 16 heads x 4,096^2 patches, at the f32 model dtype).
+
+The Qwen3-VL tower (Qwen3-VL, Qwen3.5/3.6) now computes in bf16 on Vulkan when asked for f32
+(`qwen3_vl::compute_dtype`) and hands its merged and deepstack outputs back in the dtype asked for. Peak 21.0 GB, but
+`only 493 MB is safely available`: the reserve was still sized at f32. A loader method `non_mapped_act_dtype` (default
+the model's dtype; the Qwen3-VL and Qwen3.5 loaders answer with the tower's rule) sizes the non-mapped activations;
+the reserve becomes 512 MB.
+
+After: the multimodal load comes up on Vulkan, peak 23.0 GB (with the desktop's ~1.2 GB) through an image request.
+`table.png` (a test fixture: a small rendered table), "Transcribe the table in this image as markdown", greedy, thinking
+off: Vulkan's answer is CUDA's word for word (a 3-column, 2-row table).
+
+Test: `vulkan_tower_runs_bf16_and_answers_in_f32` (a 2-block tower on seeded weights, CPU f32 against Vulkan, asserting
+the bf16 weights): merged output 0.80% and deepstack 0.85% of peak apart, tolerance 2%.
+
+Left: the inventory still counts the tower at f32 on Vulkan (0.88 GB over), conservative.
