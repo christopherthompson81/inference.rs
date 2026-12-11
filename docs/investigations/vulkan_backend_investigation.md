@@ -2113,3 +2113,23 @@ through a 0.0105 tie and broke on a 0.0010 one. Keeping the two equal means batc
 batched kernels that speculation is for. The tiny-model tests keep their short-context rows bitwise equal, and that
 stays the contract. No kit batch-consistency check is needed for this: the verify kernels are already tested against
 the CPU, row by row.
+
+### Run 81 - 2026-12-11 05:29 (desktop: RTX 3090)
+
+**Question:** `matmul_f32_dot` at m=8 n=1280 k=5120 (an f32 weight, 26 MB) took 234 us a verify step at 112 GB/s
+(Run 76's profile). Is it the weight read?
+
+**Found in the code:** a workgroup an output element, ordered column first, so each of a column's 8 rows read the
+column's 20 KB again from far-apart workgroups: ~210 MB of reads for 26 MB of weight.
+
+**Change:** a workgroup takes up to 8 rows of one column (`DOT_ROWS`), reading each weight element once; each row
+sums in the order a one-row product does, so results are bitwise unchanged. The same main serves the bf16 and f16
+builds. `vulkan_dot_matmul_rows_match_their_one_row_products` checks every row bitwise against its one-row product
+(and the CPU) across a block's edge, batched, for each dtype; break probe: rows past the first summing their subgroup
+sums in reverse fails it (F32 2x3x5x700 row 1).
+
+**Measured:** `VULKAN_KIT_PROFILE=1`, recipe A + DFlash 2: 234.2 -> 60.5 us each (436 GB/s). Steady 600 tokens,
+alternated: before 45.9 / 45.7, after 49.5 / 48.2 tok/s (+6%). Greedy text identical to the build before.
+
+Profile oddity left for later: `m=8 n=96 k=5120` reads 0.1-0.2 us each (was 4.7), 39-77 "TFLOPS"; it never waits, so
+its time stamps probably overlap its neighbours'.
