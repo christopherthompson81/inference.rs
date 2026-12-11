@@ -52,6 +52,9 @@ pub struct Compare {
     pub reps: usize,
     /// The largest error a variant's check may report.
     pub tolerance: f64,
+    /// Each repetition waits for the one before (a barrier after it), as a decode step's layers do; otherwise
+    /// independent repetitions may overlap, which real dependent work cannot.
+    pub serial: bool,
 }
 
 impl Default for Compare {
@@ -61,6 +64,7 @@ impl Default for Compare {
             warmup: 20,
             reps: 100,
             tolerance: 0.0,
+            serial: false,
         }
     }
 }
@@ -181,7 +185,7 @@ impl Bench {
         let mut states = Vec::new();
         let mut problems = Vec::new();
         for (i, variant) in variants.iter_mut().enumerate().filter(|(_, v)| v.mutant) {
-            self.sample(1, 1, &mut variant.rep)?;
+            self.sample(1, 1, &mut serialized(&mut variant.rep, opts.serial))?;
             outcomes[i].error = variant.check.as_mut().map(|check| check()).transpose()?;
         }
         for round in 0..opts.rounds {
@@ -201,7 +205,11 @@ impl Bench {
                     ));
                 }
                 states.push((i, state));
-                let sample = self.sample(opts.warmup, opts.reps, &mut variants[i].rep)?;
+                let sample = self.sample(
+                    opts.warmup,
+                    opts.reps,
+                    &mut serialized(&mut variants[i].rep, opts.serial),
+                )?;
                 let outcome = &mut outcomes[i];
                 outcome.samples.push(sample.ns);
                 (outcome.barriers, outcome.commands) = (sample.barriers, sample.commands);
@@ -245,6 +253,20 @@ impl Bench {
             states,
             problems,
         })
+    }
+}
+
+// `rep`, with a full barrier after each repetition where `serial`
+fn serialized<'r, 'a>(
+    rep: &'r mut Rep<'a>,
+    serial: bool,
+) -> impl FnMut(&Recorder<'_>, usize) -> Result<()> + 'r {
+    move |r, i| {
+        rep(r, i)?;
+        if serial {
+            r.full_barrier();
+        }
+        Ok(())
     }
 }
 
