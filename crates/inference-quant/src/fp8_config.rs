@@ -725,12 +725,14 @@ pub(crate) fn checkpoint_linear_b(
             _ => DType::BF16,
         });
 
-    match spec.activation {
+    let device = vb.device().clone();
+    let kept_bias = bias.clone();
+    let layer: Arc<dyn crate::QuantMethod> = match spec.activation {
         Fp8ActivationMode::DynamicBlock(_) => {
             let Fp8WeightScaleLayout::Block(block_size) = spec.weight_scale else {
                 inference_tensor::bail!("blockwise FP8 activation requires blockwise weights");
             };
-            Ok(Arc::new(crate::BlockwiseFP8Linear::new(
+            Arc::new(crate::BlockwiseFP8Linear::new(
                 crate::QuantMethodConfig::BlockwiseFP8 {
                     weight,
                     weight_scale_inv: weight_scale,
@@ -739,10 +741,10 @@ pub(crate) fn checkpoint_linear_b(
                     weight_block_size: block_size.to_vec(),
                     activation_scheme: Some(crate::Fp8ActivationScheme::Dynamic),
                 },
-            )?))
+            )?)
         }
         Fp8ActivationMode::None => {
-            crate::fp8_w8a16_linear(weight, weight_scale, spec.weight_scale, bias, dequant_dtype)
+            crate::fp8_w8a16_linear(weight, weight_scale, spec.weight_scale, bias, dequant_dtype)?
         }
         Fp8ActivationMode::StaticTensor | Fp8ActivationMode::DynamicToken => {
             crate::fp8_w8a8_linear(crate::Fp8W8A8LinearArgs {
@@ -753,9 +755,42 @@ pub(crate) fn checkpoint_linear_b(
                 activation_scale,
                 bias,
                 dequant_dtype,
-            })
+            })?
         }
+    };
+    if device.is_vulkan() && in_dim.is_multiple_of(Q8_0_BLOCK_VALUES) {
+        return fp8_as_q8_0(&*layer, (out_dim, in_dim), kept_bias, &device);
     }
+    Ok(layer)
+}
+
+const Q8_0_BLOCK_VALUES: usize = 32;
+
+// Vulkan's kernels read int8 blocks, not E4M3: the FP8 weight once dequantized, as Q8_0 (where it would otherwise stay
+// dequantized to 16 bits)
+fn fp8_as_q8_0(
+    layer: &dyn crate::QuantMethod,
+    (rows, cols): (usize, usize),
+    bias: Option<Tensor>,
+    device: &inference_tensor::Device,
+) -> CandleResult<Arc<dyn crate::QuantMethod>> {
+    use crate::{GgufRawMatMul, GgufType, RawGgufTensor};
+    let values = layer
+        .dequantize_w()?
+        .to_device(&inference_tensor::Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let bytes = crate::gguf::requantize::quantize_matrix(
+        GgufType::Q8_0,
+        cols,
+        &values,
+        None,
+        rows,
+        crate::gguf::requantize::Quantizer::default(),
+    )?;
+    let raw = RawGgufTensor::new(GgufType::Q8_0, &[rows, cols], bytes, device)?;
+    Ok(Arc::new(GgufRawMatMul::new(raw, bias)))
 }
 
 fn unquantized_linear_b(

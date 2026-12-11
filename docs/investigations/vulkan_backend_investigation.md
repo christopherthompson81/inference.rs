@@ -2322,3 +2322,48 @@ MXFP4 and IQ4_KS (their scales set near 1, where random bytes made them vanish).
 KV) loads and decodes plain greedy at 109.0 tok/s, text coherent; before, it failed at load ("an expert stack of Iq4Ks
 rows of 2048 cannot be written an expert at a time"). CUDA fits all its experts resident at the same context (127.2
 tok/s), so the two are not like for like.
+
+## Run 87 - 2026-12-11 10:40
+
+**Question:** can Vulkan run NVFP4 weights, as llama.cpp's 36-byte blocks (four UE4M3 sub-block scales and 32
+nibble bytes per 64 values), the form `nvfp4::gguf_blocks` already converts ModelOpt checkpoints to for sm < 100 CUDA?
+
+**Kernels:** `nvfp4_int8.glsl` reads a 32-value block as two 16-value sub-blocks with their own scales
+(`SPLIT_HALVES`, as Q6_K), values through the FP4 table now shared with MXFP4 (`fp4_table.glsl`). Builds: the
+IQ4_NL set minus the int8 matrix-core prompt matmuls, which take one scale a block. Registering it found
+`BLOCK_TYPES` pinned to IQ4_KS as the last variant: the flat pipeline list shifted by one and a dispatch bound
+`convert_f16`'s two buffers to a three-binding pipeline. It now names NVFP4, and the three per-type arrays it sizes are
+typed by it, so a missing entry fails to compile.
+
+**Tests:** NVFP4 joins `vulkan_raw_gguf_matmuls_match_the_dequantized_weight` (1-8 token matvecs, 33-token matrix-core
+matmul; scales now reach E4M3 subnormals), `vulkan_gguf_block_weights_match_their_dequantized_rows` (expert matvec and
+prompt matmul) and `vulkan_raw_gguf_iq_weights_match_the_cpu` (rows at ids), and the split expert stack test. Break
+probes: swapped sub-block scales fail all three, swapped nibble halves all three, subnormals read as normals only the
+ops test (the expert tests' scales are all normal).
+
+**End to end (Qwen3.8-27B-NVFP4-QAD, ModelOpt MIXED_PRECISION: NVFP4 MLPs and lm_head, FP8 attention):**
+- auto dtype is F32 on Vulkan, so the bf16 embedding loads as f32: 5.09 GB, past the 4 GB buffer limit ("a buffer of
+  5085593600 bytes"). `--dtype bf16` loads it.
+- requests failed with "NVFP4 accelerator inference requires CUDA 13.3 and the cutile feature": gate/up load through
+  `load_packed_weights`, which merges them into a ModelOpt `Nvfp4Layer` that only cutile runs. The same path refuses the
+  checkpoint at load on this 3090's CUDA build ("NVFP4 CUDA inference requires the cuda and cutile features"). Now
+  packing is skipped wherever NVFP4 reads as GGUF blocks, and each projection loads through `linear_b`; Vulkan refuses
+  an unconverted ModelOpt layer at load, as Metal does.
+- the automatic map put 12-13 of 64 layers on the CPU (ModelOpt's pack factor is 1), where NVFP4 takes the reference
+  path: both CUDA and Vulkan runs timed out at 30 minutes. With `-n 0:64` Vulkan held 22.5 GB of a 18.5 GiB checkpoint
+  and had no room for the KV cache: without cutile, a per-tensor FP8 layer keeps only its weight dequantized to bf16,
+  doubling the 2.9 GiB of FP8 attention. On Vulkan an FP8 checkpoint linear is now requantized once to Q8_0 blocks.
+- with Q8_0 attention it loads at `-n 0:64` but leaves no room for a 512 MB KV cache: the vision tower (0.86 GiB bf16)
+  is held as f32, and `--dtype bf16` is no way around it (Vulkan's attention takes f32 activations: "a Vulkan kernel
+  takes contiguous F32, got BF16"; nor does its KV cache take BF16). The embedding now loads as f16 on Vulkan when its
+  f32 table would pass 1 GiB (two tiny-model "scores as on the CPU" tests moved by 2e-3 when every table went f16;
+  no var builder reports a tensor's stored dtype to gate on bf16 storage instead).
+- text-only (`-a qwen3_5`, no vision tower), all 64 layers on the 3090, plain greedy: **Vulkan 32.4 tok/s, CUDA 39.4
+  tok/s** (82%), both coherent; CUDA loads the checkpoint now that packing is skipped (before: refused at load).
+- `vulkan_fp8_checkpoint_linears_run_as_q8_0`: an FP8 checkpoint linear on Vulkan is `gguf-raw` and matches the FP8
+  layer on the CPU within 0.2% of the peak output (tolerance 1%); a 5% scale slip in the requantization fails it.
+- `--vulkan` 125/125, `--lint` clean, `--cuda` filtered to nvfp4/packed/modelopt/fp8 223/223.
+
+Left: the automatic map still sizes ModelOpt checkpoints at a pack factor of 1 (needs `-n`); the multimodal load's
+f32 vision tower; gate/up run as two scaled matvecs (the fused GLU kernels refuse scaled weights); NVFP4 expert
+stacks (ModelOpt `load_stacked`) stay CUDA-only.

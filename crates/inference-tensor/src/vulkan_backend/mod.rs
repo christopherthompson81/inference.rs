@@ -1397,6 +1397,7 @@ pub(crate) fn block_type(kind: crate::vulkan::BlockKind) -> BlockType {
         K::Mxfp4 => BlockType::MXFP4,
         K::Iq4Nl => BlockType::IQ4NL,
         K::Iq4Ks => BlockType::IQ4KS,
+        K::Nvfp4 => BlockType::NVFP4,
     }
 }
 
@@ -1417,6 +1418,7 @@ pub(crate) fn block_kind(ty: BlockType) -> crate::vulkan::BlockKind {
         BlockType::MXFP4 => K::Mxfp4,
         BlockType::IQ4NL => K::Iq4Nl,
         BlockType::IQ4KS => K::Iq4Ks,
+        BlockType::NVFP4 => K::Nvfp4,
     }
 }
 
@@ -5312,6 +5314,7 @@ mod tests {
             BlockKind::Iq4Nl,
             BlockKind::Mxfp4,
             BlockKind::Iq4Ks,
+            BlockKind::Nvfp4,
         ] {
             let ty = super::block_type(kind);
             let file_row = super::file_row_bytes(ty, cols);

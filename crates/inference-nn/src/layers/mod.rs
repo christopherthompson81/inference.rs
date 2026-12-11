@@ -70,6 +70,9 @@ pub fn contains_tensor_or_uqff(vb: &ShardedVarBuilder, name: &str) -> bool {
     contains_tensor_or_weight_source(vb, name)
 }
 
+// an f32 token table past this size stays f16 on Vulkan
+const VULKAN_F16_EMBEDDING_MIN_BYTES: usize = 1 << 30;
+
 pub fn embedding(
     in_size: usize,
     out_size: usize,
@@ -102,7 +105,21 @@ pub fn embedding(
     {
         ReplicatedLayer::new(out_size, in_size, config, false, vb)?
     } else {
-        let weight = vb.get_with_hints((in_size, out_size), "weight", Default::default())?;
+        // Vulkan's f32 activations would double a large vocabulary's table (past its 4 GB buffers at 248K x 5120):
+        // rows are read as f16 and widened
+        let weight = if vb.device().is_vulkan()
+            && vb.dtype() == DType::F32
+            && in_size * out_size * DType::F32.size_in_bytes() > VULKAN_F16_EMBEDDING_MIN_BYTES
+        {
+            vb.get_with_hints_dtype(
+                (in_size, out_size),
+                "weight",
+                Default::default(),
+                DType::F16,
+            )?
+        } else {
+            vb.get_with_hints((in_size, out_size), "weight", Default::default())?
+        };
         Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
             Linear::new(weight, None),
         ))?)

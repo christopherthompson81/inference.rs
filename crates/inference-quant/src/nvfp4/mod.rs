@@ -121,7 +121,7 @@ impl Nvfp4Layer {
         if parts.weight.device().is_cuda() {
             inference_tensor::bail!("NVFP4 CUDA inference requires the cuda and cutile features");
         }
-        if parts.weight.device().is_metal() {
+        if parts.weight.device().is_metal() || parts.weight.device().is_vulkan() {
             inference_tensor::bail!("NVFP4 accelerator inference requires CUDA");
         }
         let k = dims[dims.len() - 1] * VALUES_PER_BYTE;
@@ -767,7 +767,7 @@ pub(crate) fn reads_gguf_blocks(device: &Device) -> bool {
     if let Device::Cuda(device) = device {
         return !crate::cutile::nvfp4_supported(device);
     }
-    device.is_cuda()
+    device.is_cuda() || device.is_vulkan()
 }
 
 fn dequant_scale(scale: f32, convention: ScaleConvention) -> Result<f32> {

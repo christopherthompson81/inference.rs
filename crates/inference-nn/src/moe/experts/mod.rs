@@ -1006,6 +1006,8 @@ mod vulkan_block_tests {
 
     // MXFP4's smallest test exponent: 2^(119 - 128) = 2^-9
     const MXFP4_EXPONENT: u8 = 119;
+    // a UE4M3 sub-block scale with exponent field 1: 2^-6 to 2^-5, halved
+    const NVFP4_SCALE: u8 = 0x08;
 
     // random blocks with each block's leading f16 scale small and finite
     fn blocks(ty: GgufType, rows: usize, seed: u64) -> Vec<u8> {
@@ -1041,6 +1043,12 @@ mod vulkan_block_tests {
             if ty == GgufType::Mxfp4 {
                 // an E8M0 exponent: 2^-9 to 2^-6, halved, the order of the others' d
                 block[0] = MXFP4_EXPONENT + block[3] % 4;
+                continue;
+            }
+            if ty == GgufType::Nvfp4 {
+                block[..4]
+                    .iter_mut()
+                    .for_each(|s| *s = NVFP4_SCALE + *s % 8);
                 continue;
             }
             let d = half::f16::from_f32(0.002 + f32::from(block[3]) * 1e-5);
@@ -1097,6 +1105,7 @@ mod vulkan_block_tests {
             (GgufType::Mxfp4, BlockKind::Mxfp4),
             (GgufType::Iq4Nl, BlockKind::Iq4Nl),
             (GgufType::Iq4Ks, BlockKind::Iq4Ks),
+            (GgufType::Nvfp4, BlockKind::Nvfp4),
         ] {
             let bytes = blocks(ty, EXPERTS * ROWS, 7);
             let w = reference(ty, &bytes, (EXPERTS, ROWS, COLS))?;
@@ -1271,6 +1280,7 @@ mod vulkan_block_tests {
             GgufType::Iq3S,
             GgufType::Mxfp4,
             GgufType::Iq4Nl,
+            GgufType::Nvfp4,
         ] {
             let bytes = blocks(ty, ROWS, 11);
             let w = Tensor::from_vec(
