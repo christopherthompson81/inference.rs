@@ -518,3 +518,21 @@ The harness flagged one sample (memory at 810 MHz, retaken) but none of the 90-1
 
 Implication: unrolling pays for multi-row (verify) dispatches, not single-row decode. Options: a second build of the
 family used for 2-8 rows (doubles those pipelines), or leave as is.
+
+## Run 13 - 2026-12-10 21:16
+
+Does the unroll's gain grow with activation rows? The same bench at 2 and 8 rows (one run; spreads over 20% dropped):
+```
+unrolled / shipped   2048^2, 2 rows   2048^2, 8 rows   512x2048, 2 rows   512x2048, 8 rows
+Q8_0 plain           0.990            0.935            1.000              0.925
+Q8_0 GLU             0.971            0.930            0.955              0.898
+Q4_0 plain           1.006            0.929            1.011              0.925
+Q4_0 GLU             0.969            0.921            0.974              0.905
+Q4_K plain           -                0.928            0.998              -
+Q4_K GLU             0.980            0.919            0.980              0.916
+Q6_K plain           1.005            0.935            -                  0.931
+Q6_K GLU             0.969            -                0.970              0.914
+```
+It grows with rows: 7-10% at 8 (a DFlash verify of 7 drafts and the token), 3-5% at 4, 2-4% on GLU at 2 and level on
+plain at 2. With Run 12's 1-row losses, the rule is the unrolled build from 2 rows (GLU) and 3 (plain) up, the shipped
+one below.
