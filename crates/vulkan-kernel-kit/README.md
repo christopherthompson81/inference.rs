@@ -16,6 +16,9 @@ A Vulkan compute runtime for writing and measuring kernels, with the defaults CU
 - **Measuring** (the `bench` feature, whose built-in kernels need `glslc`): GPU time per repetition of recorded work in
   one command buffer (`Bench::time`, over a `Timer`), the per-dispatch floor beneath it (`Bench::floor`), and the
   device's copy and read bandwidth and FMA rate (`Bench::roofline`).
+- **Comparing** (also `bench`): `Bench::compare` times variants in alternated rounds, checks each against a reference,
+  runs break probes (a mutation its check must catch), logs clocks, temperature and what slowed them (`nvidia-smi` on
+  NVIDIA), and flags variants recorded with different barriers, which can look faster for that alone.
 
 It knows buffers, streams, pipelines and timings. Kernels and their shaders belong to its users.
 
@@ -58,6 +61,19 @@ let ns = bench.time(50, 200, |r, i| {
     Ok(())
 })?;
 println!("{:.2} us, {:.0}% of read", ns / 1e3, 100.0 * bytes as f64 / ns / peak);
+```
+
+Comparing two kernels, each checked, with a probe the check must catch:
+
+```rust
+let mut variants = vec![
+    Variant::new("tiled", |r, i| tiled(r, i)).checked(|| error(&y_tiled)),
+    Variant::new("plain", |r, i| plain(r, i)).checked(|| error(&y_plain)),
+    Variant::new("plain, one row short", |r, i| short(r, i)).checked(|| error(&y_short)).mutant(),
+];
+let comparison = bench.compare(&mut variants, &Compare { tolerance: 1e-5, ..Default::default() })?;
+print!("{comparison}");
+assert!(comparison.problems.is_empty(), "{:?}", comparison.problems);
 ```
 
 ## Environment

@@ -106,3 +106,62 @@ ones sit on the floor (256 rows: 5.2 us, of which ~1 us a dispatch).
 `scripts/local_ci.sh --vulkan`: 110 of 110 (the roofline test added). Next in phase 2: R2's harness (A/B in alternated
 pairs with clock and throttle logging, correctness against a reference, break probes) and R1.6's statistics beside
 each timing.
+
+## Run 3 - 2026-12-10 22:15
+
+Phase 2, R2 (the harness). Question: can one command do what Run 67 of the Qwen4 log took a dozen probe builds for
+(is the exact Q8_0 matvec slow, against what, and is the comparison fair), and does the harness catch the traps those
+runs fell into?
+
+What was added (kit, `bench` feature): `Bench::compare` over `Variant`s (a repetition closure, an optional check
+returning an error, and a `mutant` flag for break probes), `Compare` (rounds, warmup, reps, tolerance), and `Telemetry`
+(`nvidia-smi` by the device's PCI address from VK_EXT_pci_bus_info: SM and memory clocks, temperature, and the
+clock-event reasons that mean power or thermal limits). Rounds alternate the variants' order. Probes are checked, not
+timed. Each sample counts the barriers and commands a repetition records (`Recorder::barriers`, `commands`), and the
+comparison flags variants whose barriers differ.
+
+Kit self-test (`bench::tests::a_comparison_checks_probes_and_barriers`, 3090):
+
+```
+  copy                              6.78 us  x1.000  spread  0.0%  1.0 barriers 1.0 commands a rep, error 0.000e0
+  copy, one word short         (break probe, error 1.600e1)
+  copy, rotating outputs            6.40 us  x0.943  spread  0.0%  0.5 barriers 1.0 commands a rep
+  clocks 1965-1965 MHz, 47-47 C
+  PROBLEM: copy, rotating outputs records 0.5 barriers a rep, copy 1.0: one may be faster for its ordering alone
+```
+
+The same copy into two alternating outputs drops every other barrier and reads 6% faster for that alone: Run 68's trap
+(a probe that dropped a binding dropped its barrier), now flagged.
+
+Then `inference-vulkan`'s `exact_and_int8_matvecs_compare_at_qwen4_shapes` (ignored bench), the exact Q8_0 matvec
+against the int8-activation one at Qwen4's 2048-wide hidden state, both checked against the CPU reference, with a probe
+reading the activations one float off. Command: `cargo nextest run -p inference-vulkan --features
+vulkan,vulkan-kernel-kit/device-tests --no-capture --run-ignored only -E 'test(exact_and_int8)'`.
+
+```
+Q8_0 2048 x 2048 (4.5 MB, 16 copies):
+  exact (f32 activations)          11.37 us  x1.000  spread  0.1%  1.0 barriers 1.0 commands a rep, error 1.141e-7
+  int8 activations                  7.74 us  x0.681  spread  0.3%  1.0 barriers 1.0 commands a rep, error 4.067e-3
+  exact, activations shifted   (break probe, error 1.666e0)
+  clocks 1755-1755 MHz, 45-45 C
+Q8_0 4096 x 2048 (8.9 MB, 8 copies):
+  exact (f32 activations)          20.31 us  x1.000  spread  0.1%  1.0 barriers 1.0 commands a rep, error 1.116e-7
+  int8 activations                 13.53 us  x0.666  spread  0.5%  1.0 barriers 1.0 commands a rep, error 3.978e-3
+Q8_0 2048 x 4096 (8.9 MB, 8 copies):
+  exact (f32 activations)          16.53 us  x1.000  spread  0.1%  1.0 barriers 1.0 commands a rep, error 1.218e-7
+  int8 activations                 12.81 us  x0.775  spread  0.3%  1.0 barriers 1.0 commands a rep, error 4.142e-3
+Q8_0 512 x 2048 (1.1 MB, 16 copies):
+  exact (f32 activations)           5.03 us  x1.000  spread  0.2%  1.0 barriers 1.0 commands a rep, error 7.199e-8
+  int8 activations                  4.74 us  x0.943  spread  0.2%  1.0 barriers 1.0 commands a rep, error 4.331e-3
+```
+
+Findings:
+- The exact matvec takes 1.3-1.5x the int8 one at Qwen4's shapes; 2048 x 2048 runs at 396 GB/s, 43% of the read
+  roofline (Run 2). One command, under a second, with both outputs checked.
+- The command count exposed a trap in the comparison itself: the int8 variant records 1.0 command a repetition, not 2,
+  because the activations never change, so the quantized-activation cache skips the quantize after the first. Its time
+  leaves out work every real decode step pays. A fair version rewrites `x` each repetition; noted for the replay.
+- The checks bite: the probe's error is 1.5-1.7 against a tolerance of 2e-2.
+
+`scripts/local_ci.sh --vulkan`: 111 of 111. Left in phase 2: R1.6's compiler statistics beside each variant's timing,
+and the success replay of Runs 65, 67 and 68-70.

@@ -6,18 +6,24 @@
 #[cfg(feature = "bench")]
 mod bench;
 mod device;
+#[cfg(feature = "bench")]
+mod harness;
 mod memory;
 mod pipeline;
 mod stats;
 mod stream;
+#[cfg(feature = "bench")]
+mod telemetry;
 mod timer;
 
 #[cfg(feature = "bench")]
-pub use bench::{Bench, Roofline};
+pub use bench::{Bench, Roofline, Sample};
 pub use device::{
     CAPTURE_TRACE_ENV, Capture, Device, DeviceSummary, Features, Options, Recorder, StreamScope,
     Teardown, WriteHook, constant_uploads, devices,
 };
+#[cfg(feature = "bench")]
+pub use harness::{Check, Compare, Comparison, Outcome, Rep, Variant};
 pub use memory::{
     Batch, Bound, Buffer, EXACT_RESERVE_BYTES, ImportedMemory, MAX_BINDING_BYTES, PendingRead,
     f32_bytes,
@@ -27,6 +33,8 @@ pub use stats::{Executable, Statistic, StatisticsReport, pipeline_statistics};
 pub use stream::{
     DISPATCHES_PER_SUBMIT, HOST_PHASES_ENV, LABELS_ENV, PROFILE_ENV, Retained, WORK_PER_SUBMIT,
 };
+#[cfg(feature = "bench")]
+pub use telemetry::{GpuState, Telemetry};
 pub use timer::Timer;
 
 pub use ash;
