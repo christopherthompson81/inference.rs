@@ -1144,11 +1144,7 @@ impl QuantMethod for GgufRawMatMul {
 
     fn vulkan_block_weight(&self) -> Option<inference_tensor::vulkan::BlockWeight> {
         match &self.w.storage {
-            RawStorage::Vulkan { weight, .. }
-                if self.b.is_none() && self.expert_scales.is_none() =>
-            {
-                Some(weight.clone())
-            }
+            RawStorage::Vulkan { weight, .. } if self.b.is_none() => Some(weight.clone()),
             _ => None,
         }
     }

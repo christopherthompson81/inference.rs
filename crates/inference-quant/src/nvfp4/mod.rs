@@ -288,6 +288,16 @@ impl Nvfp4Layer {
         spec: Nvfp4LinearSpec,
         vb: ShardedVarBuilder,
     ) -> Result<Arc<dyn QuantMethod>> {
+        let weight = Self::modelopt_weight(in_dim, out_dim, spec, &vb)?;
+        Ok(gguf_blocks::gguf_nvfp4_linear(&[weight], vb.device())?.0)
+    }
+
+    fn modelopt_weight(
+        in_dim: usize,
+        out_dim: usize,
+        spec: Nvfp4LinearSpec,
+        vb: &ShardedVarBuilder,
+    ) -> Result<gguf_blocks::ModeloptNvfp4Weight> {
         let names = spec.scale_names;
         let weight = vb.get_with_hints_dtype(
             (out_dim, in_dim / VALUES_PER_BYTE),
@@ -312,12 +322,43 @@ impl Nvfp4Layer {
                 global.len()
             );
         };
-        let weight = gguf_blocks::ModeloptNvfp4Weight {
+        Ok(gguf_blocks::ModeloptNvfp4Weight {
             weight,
             scales,
             global_scale: dequant_scale(global, spec.global_scale)?,
-        };
-        Ok(gguf_blocks::gguf_nvfp4_linear(&[weight], vb.device())?.0)
+        })
+    }
+
+    /// Checkpoint experts (one builder each) as one stack of llama.cpp NVFP4 blocks on `device`, each expert's second
+    /// level its expert scale; None where the GGUF kernels can't take them (odd widths, devices with packed kernels).
+    pub fn gguf_block_experts(
+        in_dim: usize,
+        out_dim: usize,
+        spec: Nvfp4LinearSpec,
+        experts: &[ShardedVarBuilder],
+        device: &Device,
+    ) -> Result<Option<Arc<dyn QuantMethod>>> {
+        if !reads_gguf_blocks(device) || !in_dim.is_multiple_of(gguf_blocks::GGUF_BLOCK_VALUES) {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        let mut globals = Vec::with_capacity(experts.len());
+        for vb in experts {
+            let weight =
+                Self::modelopt_weight(in_dim, out_dim, spec, &vb.clone().set_device(Device::Cpu))?;
+            bytes.extend(weight.block_bytes()?);
+            globals.push(weight.global_scale);
+        }
+        let raw = crate::gguf::raw::RawGgufTensor::from_bytes(
+            crate::gguf::kernel::GgufType::Nvfp4,
+            &[experts.len(), out_dim, in_dim],
+            bytes.into(),
+            device,
+        )?;
+        let scales = Tensor::new(globals, device)?;
+        Ok(Some(Arc::new(
+            crate::gguf::raw::GgufRawMatMul::new(raw, None).with_expert_scales(Some(scales)),
+        )))
     }
 
     pub fn load_stacked(

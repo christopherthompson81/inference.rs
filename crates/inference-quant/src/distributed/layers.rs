@@ -2105,6 +2105,15 @@ impl CheckpointExpertLoad<'_> {
 
         match first {
             Some(CheckpointLinearSpec::Nvfp4(spec)) => {
+                if let Some(stack) = crate::nvfp4::Nvfp4Layer::gguf_block_experts(
+                    in_dim,
+                    out_dim,
+                    *spec,
+                    &builders,
+                    self.experts_vb.device(),
+                )? {
+                    return Ok(stack);
+                }
                 let layers = builders
                     .into_iter()
                     .map(|vb| {

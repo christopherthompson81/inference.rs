@@ -2114,7 +2114,7 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
     }
 
     /// The bias-free weight as Vulkan's block kernels read it, for the fused decode matvecs; any tensor-wide scale is
-    /// `vulkan_output_scale`'s to apply.
+    /// `vulkan_output_scale`'s to apply, a stack's per-expert ones `expert_scales`'.
     fn vulkan_block_weight(&self) -> Option<inference_tensor::vulkan::BlockWeight> {
         None
     }

@@ -259,6 +259,7 @@ inference_tensor::gpu_cases!(
         cuda_selective_scan_matches_the_cpu_scan_gathered_and_in_a_pool,
         cuda_chunked_ssd_scan_matches_the_cpu_scan,
         cuda_chunked_ssd_scan_holds_a_steep_decay,
+        cuda_checkpoint_nvfp4_experts_keep_each_experts_scale,
         cuda_selective_scan_with_a_per_state_item_matches_the_cpu_scan,
         cuda_rwkv7_wkv_matches_the_cpu_recurrence,
         cuda_rwkv7_fused_time_mix_matches_the_composite,
@@ -3290,5 +3291,133 @@ fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::R
             assert!(within, "{ty:?} batch {batch}: error {error:e}");
         }
     }
+    Ok(())
+}
+
+// ModelOpt NVFP4 experts with a second-level scale apiece run as one Vulkan stack of llama.cpp blocks, each expert's
+// scale on its outputs: decode and prompt routes against the CPU's stack of the same checkpoint
+#[test]
+fn vulkan_checkpoint_nvfp4_experts_keep_each_experts_scale() -> inference_tensor::Result<()> {
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    checkpoint_nvfp4_experts_case(&vk)
+}
+
+// CUDA below Blackwell reads them as the same GGUF stack, its expert scales on the GGUF expert kernels
+#[cfg(feature = "cuda")]
+fn cuda_checkpoint_nvfp4_experts_keep_each_experts_scale() -> inference_tensor::Result<()> {
+    checkpoint_nvfp4_experts_case(&Device::new_cuda(0)?)
+}
+
+#[cfg_attr(not(any(feature = "cuda", feature = "vulkan")), allow(dead_code))]
+fn checkpoint_nvfp4_experts_case(gpu: &Device) -> inference_tensor::Result<()> {
+    use crate::moe::{ExpertProjNames, MoEExperts, MoEExpertsConfig};
+    const EXPERTS: usize = 4;
+    const TOP_K: usize = 2;
+    const HIDDEN: usize = 128;
+    const INTERMEDIATE: usize = 64;
+    const NVFP4_GROUP: usize = 16;
+    // activations go through int8 blocks on the device: 0.5-1.1 % on these inputs
+    const TOLERANCE: f32 = 2e-2;
+    let cpu = Device::Cpu;
+    let mut tensors = HashMap::new();
+    for e in 0..EXPERTS {
+        for (p, (name, rows, cols)) in [
+            ("gate_proj", INTERMEDIATE, HIDDEN),
+            ("up_proj", INTERMEDIATE, HIDDEN),
+            ("down_proj", HIDDEN, INTERMEDIATE),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seed = e * 3 + p;
+            let prefix = format!("experts.{e}.{name}");
+            let codes = (0..rows * cols / 2)
+                .map(|i| ((i * 2_654_435_761 + seed * 97) >> 7) as u8)
+                .collect();
+            tensors.insert(
+                format!("{prefix}.weight"),
+                Tensor::from_vec(codes, (rows, cols / 2), &cpu)?,
+            );
+            let scales = (0..rows * cols / NVFP4_GROUP)
+                .map(|i| 0.25 + ((i + seed) % 7) as f32 / 8.0)
+                .collect();
+            tensors.insert(
+                format!("{prefix}.weight_scale"),
+                Tensor::from_vec(scales, (rows, cols / NVFP4_GROUP), &cpu)?
+                    .to_dtype(DType::F8E4M3)?,
+            );
+            // unlike across experts and projections, so a scale read from the wrong expert shows
+            let global = 0.01 * (1 + seed) as f32;
+            tensors.insert(
+                format!("{prefix}.weight_scale_2"),
+                Tensor::new(&[global], &cpu)?,
+            );
+        }
+    }
+    let config = serde_json::from_value::<inference_quant::QuantizedConfig>(serde_json::json!({
+        "quant_method": "modelopt",
+        "quant_algo": "W4A16_NVFP4",
+        "group_size": NVFP4_GROUP
+    }))
+    .map_err(inference_tensor::Error::msg)?;
+    let cfg = MoEExpertsConfig {
+        num_experts: EXPERTS,
+        num_experts_per_tok: TOP_K,
+        hidden_size: HIDDEN,
+        moe_intermediate_size: INTERMEDIATE,
+        expert_proj_names: ExpertProjNames::DEFAULT,
+        gated: true,
+    };
+    let experts = |device: &Device| {
+        let comm = Arc::new(inference_quant::Comm::from_device(
+            inference_quant::Id::new(),
+            device,
+            0,
+            1,
+        )?);
+        MoEExperts::new(
+            &cfg,
+            ShardedSafeTensors::wrap(tensors.clone(), DType::F32, device.clone()),
+            device.clone(),
+            &comm,
+            false,
+            &Some(config.clone()),
+            crate::layers::Activation::Silu,
+        )
+    };
+    let (on_gpu, on_cpu) = (experts(gpu)?, experts(&cpu)?);
+    assert!(
+        !gpu.is_vulkan() || on_gpu.is_vulkan_stack(),
+        "checkpoint NVFP4 experts take the Vulkan stack"
+    );
+    // seeded inputs: a tolerance near the int8 activations' error needs the same draws every run
+    let wave = |n: usize, phase: f32| (0..n).map(move |i| (i as f32 * 0.7393 + phase).sin());
+    let mut errors = Vec::new();
+    for tokens in [1usize, 2, 40] {
+        let x =
+            Tensor::from_iter(wave(tokens * HIDDEN, 0.3), &cpu)?.reshape((1, tokens, HIDDEN))?;
+        let ids = (0..tokens * TOP_K)
+            .map(|s| ((s * 3 + s / TOP_K) % EXPERTS) as u32)
+            .collect::<Vec<_>>();
+        let ids = Tensor::from_vec(ids, (tokens, TOP_K), &cpu)?;
+        let weights = Tensor::from_iter(wave(tokens * TOP_K, 1.1).map(f32::abs), &cpu)?
+            .reshape((tokens, TOP_K))?;
+        let want = on_cpu.forward(&x, weights.clone(), &ids)?;
+        let got = on_gpu.forward(
+            &x.to_device(gpu)?,
+            weights.to_device(gpu)?,
+            &ids.to_device(gpu)?,
+        )?;
+        let peak = want.abs()?.max_all()?.to_scalar::<f32>()?;
+        let error = (got.to_device(&cpu)? - &want)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?
+            / peak;
+        errors.push((tokens, error));
+    }
+    assert!(errors.iter().all(|&(_, e)| e < TOLERANCE), "{errors:?}");
     Ok(())
 }
