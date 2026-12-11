@@ -490,3 +490,31 @@ build time).
 
 Implication: Slang's case reduces to authoring (generics and interfaces in place of `#ifdef`s and an include a type)
 against a 255 MB build dependency. Harvest the unroll in the GLSL instead.
+
+## Run 12 - 2026-12-10 21:15
+
+Run 11's unroll in GLSL: `mat_vec_main.glsl` gains an `UNROLL_M` path (the activation-row accumulation and reduction
+loops as eight guarded macro expansions, `ACCUM_ROW`/`REDUCE_ROW`); `unrolled_mat_vecs_compare` (the Slang trial
+bench, rewritten; the Slang shaders removed) A/Bs each shipped build against its stub compiled with `UNROLL_M`, two
+runs. Q8_0/Q4_0 check against the CPU, Q4_K/Q6_K against the shipped output (identical: error 0 in every case).
+
+unrolled / shipped, run 1 / run 2 (noisy readings, spread > 20%, dropped):
+```
+                     1 row 2048^2   1 row 512x2048   4 rows 2048^2   1 row 2048x8192
+Q8_0 plain           1.001/1.004    1.022/1.022      0.971/0.969     1.003/1.003
+Q8_0 GLU             0.976/0.976    0.976/0.973      0.949/0.946     0.992/0.992
+Q4_0 plain           1.018/-        1.039/-          0.973/0.974     -/0.989
+Q4_0 GLU             0.998/0.998    1.010/1.008      0.956/0.953     -/1.008
+Q4_K plain           -/-            1.018/1.019      0.968/0.969     1.034/1.033
+Q4_K GLU             1.007/1.007    1.005/1.004      0.953/0.952     1.017/1.016
+Q6_K plain           1.005/1.003    1.015/1.018      -/0.963         1.007/1.006
+Q6_K GLU             1.001/1.000    -/-              0.958/0.958     0.994/0.994
+```
+The hand unroll is not Slang's forced build: it wins 3-5% wherever 4 activation rows run (every type, plain and GLU),
+and 2.5% on the 1-row Q8_0 GLU, but costs 1-4% on most 1-row plain cases. Registers: Q8_0 plain 67 -> 64, Q4_0 68 ->
+60, Q8_0 GLU 112 -> 114, Q4_0 GLU 111 -> 106.
+
+The harness flagged one sample (memory at 810 MHz, retaken) but none of the 90-1118% spreads; their medians held.
+
+Implication: unrolling pays for multi-row (verify) dispatches, not single-row decode. Options: a second build of the
+family used for 2-8 rows (doubles those pipelines), or leave as is.

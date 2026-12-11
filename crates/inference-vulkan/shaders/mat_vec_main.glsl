@@ -4,6 +4,37 @@
 shared bool last_of_block;
 #endif
 
+#ifdef GLU
+#define ACCUM2(r, mi) acc2[r * MAX_M + mi] += block_dot(lo2[r], hi2[r], coef2[r], x_lo, x_hi, sx);
+#define REDUCE2(r, mi) float sum2 = subgroupAdd(acc2[r * MAX_M + mi]);
+#define STORE2(r, mi) partial2[r * MAX_M + mi][gl_SubgroupID] = sum2;
+#else
+#define ACCUM2(r, mi)
+#define REDUCE2(r, mi)
+#define STORE2(r, mi)
+#endif
+// activation row mi's share of a block: its int8 words and scales dotted with every weight row's
+#define ACCUM_BODY(mi) { \
+        uint xb = (mi) * blocks + b; \
+        uvec4 x_lo = xq[2 * xb], x_hi = xq[2 * xb + 1]; \
+        XSCALE sx = pack_xs(xs[pc.s_off + xb]); \
+        [[unroll]] for (uint r = 0; r < ROWS; r++) { \
+            acc[r * MAX_M + (mi)] += block_dot(lo[r], hi[r], coef[r], x_lo, x_hi, sx); \
+            ACCUM2(r, (mi)) \
+        } \
+    }
+#define REDUCE_BODY(mi) \
+    [[unroll]] for (uint r = 0; r < ROWS; r++) { \
+        float sum = subgroupAdd(acc[r * MAX_M + (mi)]); \
+        REDUCE2(r, (mi)) \
+        if (subgroupElect()) { \
+            partial[r * MAX_M + (mi)][gl_SubgroupID] = sum; \
+            STORE2(r, (mi)) \
+        } \
+    }
+#define ACCUM_ROW(mi) if ((mi) < pc.m) ACCUM_BODY(mi)
+#define REDUCE_ROW(mi) if ((mi) < pc.m) { REDUCE_BODY(mi) }
+
 #ifdef SHORT_ROWS
 // Rows of few blocks (MATVEC_SHORT_COLS): SHORT_LANES lanes a row, each over every SHORT_LANES-th block of it, summed
 // by a clustered subgroup add, so no lane carries the other rows' sums and no shared memory or barrier is needed.
@@ -76,39 +107,31 @@ void main() {
         }
         wsel = 0u;
 #endif
+#ifdef UNROLL_M
+        // unrolled here: the driver keeps a hinted loop rolled
+        ACCUM_ROW(0u) ACCUM_ROW(1u) ACCUM_ROW(2u) ACCUM_ROW(3u)
+        ACCUM_ROW(4u) ACCUM_ROW(5u) ACCUM_ROW(6u) ACCUM_ROW(7u)
+#else
         // constant bounds, so the accumulators stay in registers
         [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
             if (mi >= pc.m) {
                 break;
             }
-            uint xb = mi * blocks + b;
-            uvec4 x_lo = xq[2 * xb], x_hi = xq[2 * xb + 1];
-            XSCALE sx = pack_xs(xs[pc.s_off + xb]);
-            [[unroll]] for (uint r = 0; r < ROWS; r++) {
-                acc[r * MAX_M + mi] += block_dot(lo[r], hi[r], coef[r], x_lo, x_hi, sx);
-#ifdef GLU
-                acc2[r * MAX_M + mi] += block_dot(lo2[r], hi2[r], coef2[r], x_lo, x_hi, sx);
-#endif
-            }
+            ACCUM_BODY(mi)
         }
+#endif
     }
+#ifdef UNROLL_M
+    REDUCE_ROW(0u) REDUCE_ROW(1u) REDUCE_ROW(2u) REDUCE_ROW(3u)
+    REDUCE_ROW(4u) REDUCE_ROW(5u) REDUCE_ROW(6u) REDUCE_ROW(7u)
+#else
     [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
         if (mi >= pc.m) {
             break;
         }
-        [[unroll]] for (uint r = 0; r < ROWS; r++) {
-            float sum = subgroupAdd(acc[r * MAX_M + mi]);
-#ifdef GLU
-            float sum2 = subgroupAdd(acc2[r * MAX_M + mi]);
-#endif
-            if (subgroupElect()) {
-                partial[r * MAX_M + mi][gl_SubgroupID] = sum;
-#ifdef GLU
-                partial2[r * MAX_M + mi][gl_SubgroupID] = sum2;
-#endif
-            }
-        }
+        REDUCE_BODY(mi)
     }
+#endif
     barrier();
     if (tid == 0) {
         for (uint r = 0; r < ROWS; r++) {
