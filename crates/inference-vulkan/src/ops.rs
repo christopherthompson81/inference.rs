@@ -1601,6 +1601,17 @@ impl Recorder<'_> {
             || format!("b={} m={} n={} k={}", op.batch, op.m, op.n, op.k),
             count * op.k,
         );
+        // an operand with no batch stride is one matrix the whole batch reads
+        let reads = |stride: usize, values: usize| {
+            if stride == 0 {
+                values
+            } else {
+                op.batch * values
+            }
+        };
+        self.profile_bytes(
+            4 * (reads(a.batch_stride, op.m * op.k) + reads(b.batch_stride, op.n * op.k) + count),
+        );
         let tiled = op.m >= TILED_MIN && op.n >= TILED_MIN && op.batch <= MAX_GROUPS_Z;
         // on an iGPU too, unlike the quantized matmuls: f32 has no int8 dot product to lose to (a 780M's Parakeet
         // encoder products ran ~1 TFLOPS tiled, 1.5-2.4 here)
@@ -2650,6 +2661,14 @@ impl Recorder<'_> {
             },
             op.rows * op.cols * op.slots,
         );
+        // each expert a route names read once: at most the routes', at most the stack's
+        self.profile_bytes(crate::kernels::product_bytes(
+            op.ty,
+            op.slots.min(op.experts),
+            op.rows,
+            op.cols,
+            op.slots,
+        ));
         pipeline.dispatch(
             self,
             &buffers,
@@ -2716,6 +2735,14 @@ impl Recorder<'_> {
             },
             op.rows * op.cols * op.slots,
         );
+        // each expert a route names read once: at most the routes', at most the stack's
+        self.profile_bytes(crate::kernels::product_bytes(
+            op.ty,
+            op.slots.min(op.experts),
+            op.rows,
+            op.cols,
+            op.slots,
+        ));
         let buffers = [
             op.weights.vk_buffer(),
             op.scratch.buffer,
@@ -2799,6 +2826,14 @@ impl Recorder<'_> {
             },
             op.rows * op.cols * op.slots,
         );
+        // each expert a route names read once: at most the routes', at most the stack's
+        self.profile_bytes(crate::kernels::product_bytes(
+            op.ty,
+            op.slots.min(op.experts),
+            op.rows,
+            op.cols,
+            op.slots,
+        ));
         // a tile of weight rows: mul_mmq_cm_main.glsl's BM on the int8 matrix cores, else a row a thread
         let int8 = self
             .context

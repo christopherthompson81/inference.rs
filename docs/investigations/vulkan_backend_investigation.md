@@ -2521,3 +2521,47 @@ The multimodal server transcribes the test table image as CUDA does.
 
 The CUDA offload path still refuses scaled stacks (`cpu_gguf_blocks` is None for them), so on CUDA these experts stay
 resident; this checkpoint fits there without it (Run 91).
+
+## Run 93 - 2026-12-11 16:36
+
+**Question:** can the profile say which kernels are worth work, instead of listing GPU time? A small planner: each
+row against its roofline bound (bytes / read bandwidth, flops / FMA rate, a dispatch floor), ranked by time lost, plus
+runs of short neighbouring dispatches a fusion would merge.
+
+**Change:** `Recorder::profile_bytes` next to `profile_shape` (matvecs, GLU matvecs, expert matvecs and f32 matmuls
+declare the bytes they read and write); with `VULKAN_KIT_PROFILE` set the device measures the bench roofline and the
+dispatch floor as it opens (its own dispatches dropped); each print gains a `planner` block. Labels: `bandwidth` /
+`compute` from the larger bound, `latency: fuse or batch` where the work bound is under 4 floors (too few bytes to
+reach the roofline), `dispatch: fuse` within 2 floors. `fuse` lines: runs of two or more consecutive waited dispatches
+each within 2 floors, the saving being all but the longest member.
+
+**Command:** `INFERENCE_VULKAN_REPLAY=0 VULKAN_KIT_PROFILE=1 inference serve --vulkan -a qwen3_5moe -m
+Qwen3.6-35B-A3B-NVFP4 --pa-context-len 8192`, a 30-token prompt then 1500 tokens of steady decode. Replay has to be off:
+replayed decode steps are not timed per dispatch, and the first try (replay on) showed one decode token in the window.
+
+**Measured** (5 s steady window, ~500 tokens, 100.4 tok/s profiled; 4403 ms GPU, 1080 ms above the bounds, so ~2.1 of
+~8.7 GPU ms a token; roofline read 904 GB/s, 34.1 TFLOPS, floor 1.2 us):
+
+```
+glu_mat_vecs_nvfp4     glu m=512 n=1 k=2048         237.3 ms, 11% of its latency bound, 210.7 ms lost (4.8%)
+moe_mat_vecs_split_nvfp4 m=2048 n=8 k=512 e=248     260.9 ms, 41% of its bandwidth bound, 153.3 ms lost (3.5%)
+matmul_f32_dot         b=1 m=1 n=257 k=2048         192.2 ms, 25% of its latency bound, 144.8 ms lost (3.3%)
+mat_vecs_q8_0          m=8192 n=1 k=2048            542.4 ms, 74% of its bandwidth bound, 141.7 ms lost (3.2%)
+mat_vecs_nvfp4         m=248320 n=1 k=2048          271.3 ms, 59% of its bandwidth bound, 110.3 ms lost (2.5%)
+mat_vecs_long_q8_0     m=2048 n=1 k=4096            309.6 ms, 65% of its bandwidth bound, 109.2 ms lost (2.5%)
+mat_vecs_nvfp4         m=2048 n=1 k=512             109.9 ms, 22% of its latency bound, 85.5 ms lost (1.9%)
+fuse 14079x 101.4 ms, saves ~72.6 ms: map_f32 > index_b32 > map_f32 > map_q8
+fuse 15571x  58.1 ms, saves ~26.3 ms: map_f32 > matmul_f32
+fuse 12883x  50.0 ms, saves ~23.6 ms: map_f32 > hyper
+```
+
+**Reading:** the shared expert (GLU 512x2048, down 2048x512) and the router (257x2048 f32) are latency rows: 1-2 MB
+reads each, 8-12 us a dispatch against 1-2 us of bandwidth. Together ~0.9 ms a token. The fix is structural, not a
+faster kernel: run the shared expert as a ninth route of the expert matvecs (one dispatch reads 9 experts), and the
+router beside them or folded into the preceding norm. The routed down projection (8 experts, 4.7 MB) sits at 41%.
+The `map_f32 > index_b32 > map_f32 > map_q8` run is the NVFP4 expert scales (gather by id, multiply, SiluMul): ~0.15 ms a
+token, foldable into the GLU's own scale words. The first iteration's labels were wrong in two ways, both fixed before
+this run: a declared kernel whose bound fell under the floor read "dispatch: fuse" at 0% (now the floor only caps the
+bound), and the router declared macs without bytes so it read as compute bound (f32 matmuls now declare bytes).
+
+**Next:** shared expert as a route of the expert matvec is the largest single item (~0.6 ms lost of ~10 ms a token).

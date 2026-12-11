@@ -14,6 +14,9 @@ use crate::{Error, Result};
 
 // queues a discrete GPU's streams take: stream 0 for loads and whatever runs unscoped, the rest shared out to the
 // keys that ask for their own (`Device::stream_scope`); an iGPU keeps one
+// dependent empty dispatches the profile's floor is timed over
+#[cfg(feature = "bench")]
+const PEAKS_FLOOR_REPS: usize = 2000;
 const MAX_STREAMS: usize = 4;
 
 thread_local! {
@@ -232,6 +235,8 @@ pub struct Recorder<'a> {
     profiled: RefCell<Vec<crate::stream::Profiled>>,
     // the shape and multiply-adds the next profiled dispatch reports, set by its op
     shape: RefCell<Option<(String, u64)>>,
+    // the bytes the next profiled dispatch reads and writes, set by its op
+    profile_bytes: Cell<u64>,
     // whether a barrier went in since the last profiled dispatch: the next one waited on the ones before
     barriered: Cell<bool>,
     // barriers recorded, for comparing variants' ordering
@@ -254,13 +259,42 @@ impl Device {
         let (entry, instance) = open_instance(labels)?;
         // a clone of the loader kept here: a failed device drops its own, and the instance is destroyed through it
         match Self::with_instance(entry.clone(), instance.clone(), ordinal, options) {
-            Ok(device) => Ok(device),
+            Ok(device) => {
+                #[cfg(feature = "bench")]
+                device.measure_profile_peaks()?;
+                Ok(device)
+            }
             Err(err) => {
                 // SAFETY: nothing was created from the instance that is still alive
                 unsafe { instance.destroy_instance(None) };
                 Err(err)
             }
         }
+    }
+
+    // while profiling each dispatch: the peaks the profile's planner reads kernels against, its own runs dropped
+    #[cfg(feature = "bench")]
+    fn measure_profile_peaks(self: &Arc<Self>) -> Result<()> {
+        if std::env::var_os(crate::stream::PROFILE_ENV).is_none()
+            || crate::stream::profile_batches_only()
+        {
+            return Ok(());
+        }
+        let bench = crate::Bench::new(self)?;
+        let roofline = bench.roofline()?;
+        let peaks = crate::stream::Peaks {
+            read_gbps: roofline.read_gbps,
+            fma_tflops: roofline.fma_tflops,
+            floor_ns: bench.floor(PEAKS_FLOOR_REPS)?,
+        };
+        for lane in &self.lanes {
+            let mut stream = lane.stream.lock().expect("stream poisoned");
+            if let Some(profile) = stream.profile.as_mut() {
+                profile.take();
+                profile.peaks = Some(peaks);
+            }
+        }
+        Ok(())
     }
 
     fn with_instance(
@@ -755,6 +789,7 @@ impl Device {
             queries: batch.queries,
             profiled: RefCell::new(std::mem::take(&mut batch.profiled)),
             shape: RefCell::new(None),
+            profile_bytes: Cell::new(0),
             barriered: Cell::new(false),
             barriers: Cell::new(0),
             owed: Cell::new(batch.owed),
@@ -1144,6 +1179,14 @@ impl Recorder<'_> {
         }
     }
 
+    /// While profiling, the bytes the next dispatch reads and writes (its op's estimate), read against the device's
+    /// bandwidth in the profile's planner.
+    pub fn profile_bytes(&self, bytes: usize) {
+        if self.queries.is_some() {
+            self.profile_bytes.set(bytes as u64);
+        }
+    }
+
     pub(crate) fn profile(&self, kernel: &'static str) {
         let Some(pool) = self.queries else {
             return;
@@ -1156,6 +1199,7 @@ impl Recorder<'_> {
             .with(|last| last.replace(Some(now)))
             .map_or(0.0, |last| (now - last).as_nanos() as f64);
         let shape = self.shape.borrow_mut().take();
+        let bytes = self.profile_bytes.replace(0);
         let mut profiled = self.profiled.borrow_mut();
         if profiled.len() + 1 >= crate::stream::PROFILE_QUERIES as usize {
             return;
@@ -1164,6 +1208,7 @@ impl Recorder<'_> {
         profiled.push(crate::stream::Profiled {
             kernel,
             shape,
+            bytes,
             waited,
             host,
         });

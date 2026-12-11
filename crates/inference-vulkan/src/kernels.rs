@@ -1285,6 +1285,18 @@ pub fn iq4_ks_groups(file: &[u8], experts: usize, rows: usize, cols: usize) -> V
     out
 }
 
+/// The bytes a product reads and writes for the profile's planner: `matrices` weights of the type (each read once) and
+/// `x_rows` f32 rows in and out.
+pub(crate) fn product_bytes(
+    ty: BlockType,
+    matrices: usize,
+    rows: usize,
+    cols: usize,
+    x_rows: usize,
+) -> usize {
+    matrices * ty.matrix_bytes(rows, cols) + x_rows * (cols + rows) * 4
+}
+
 impl BlockType {
     /// The bytes a `rows x cols` matrix of the type takes as uploaded.
     pub fn matrix_bytes(self, rows: usize, cols: usize) -> usize {
@@ -1687,6 +1699,13 @@ impl Recorder<'_> {
             || format!("m={} n={} k={}", op.rows, op.x_rows, op.cols),
             projections * op.rows * op.cols * op.x_rows,
         );
+        self.profile_bytes(product_bytes(
+            op.ty,
+            projections,
+            op.rows,
+            op.cols,
+            op.x_rows,
+        ));
         pipeline.dispatch(
             self,
             &bound,
@@ -1770,6 +1789,7 @@ impl Recorder<'_> {
                 || format!("m={} n={} k={}", op.rows, op.x_rows, op.cols),
                 op.rows * op.cols * op.x_rows,
             );
+            self.profile_bytes(product_bytes(op.ty, 1, op.rows, op.cols, op.x_rows));
             if let Some(cm2) = coop.mul_mm_cm2[op.ty as usize].as_ref()
                 && op.cols.is_multiple_of(CM2_K_STEP)
             {
@@ -1853,6 +1873,7 @@ impl Recorder<'_> {
                 || format!("m={} n={} k={}", op.rows, op.x_rows, op.cols),
                 op.rows * op.cols * op.x_rows,
             );
+            self.profile_bytes(product_bytes(op.ty, 1, op.rows, op.cols, op.x_rows));
             pipeline.dispatch(
                 self,
                 &[
@@ -1953,6 +1974,7 @@ impl Recorder<'_> {
             || format!("m={} n={} k={}", op.rows, op.x_rows, op.cols),
             op.rows * op.cols * op.x_rows,
         );
+        self.profile_bytes(product_bytes(op.ty, 1, op.rows, op.cols, op.x_rows));
         pipeline.dispatch(
             self,
             &[
@@ -2041,6 +2063,7 @@ impl Recorder<'_> {
             || format!("glu m={} n={} k={}", op.rows, op.x_rows, op.cols),
             2 * op.rows * op.cols * op.x_rows,
         );
+        self.profile_bytes(product_bytes(op.ty, 2, op.rows, op.cols, op.x_rows));
         // a Q8_0 GLU of whole 32-row blocks writes its output's int8 blocks too, cached for the matvec that reads it
         let values = op.x_rows * op.rows;
         if q8_out && let Ok(counters) = self.block_counters() {

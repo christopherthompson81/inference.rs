@@ -197,6 +197,8 @@ const IDLE_BUCKETS_US: [f64; 3] = [10.0, 100.0, 1000.0];
 pub(crate) struct Profiled {
     pub(crate) kernel: &'static str,
     pub(crate) shape: Option<(String, u64)>,
+    // the bytes it reads and writes, as its op estimated them (0: undeclared)
+    pub(crate) bytes: u64,
     // whether it waited on a barrier: a step of the stream's dependency chain
     pub(crate) waited: bool,
     // host ns since the recording thread's previous profiled dispatch: what it did to get to this one
@@ -382,14 +384,124 @@ impl Drop for PhaseTimer {
     }
 }
 
-// a kernel and shape's dispatches, GPU ns, multiply-adds, dispatches after a barrier and host ns leading to them
-type KernelStats = (u64, f64, u64, u64, f64);
+// a kernel and shape's dispatches, GPU ns, multiply-adds, declared bytes, dispatches after a barrier and host ns
+// leading to them
+#[derive(Clone, Copy, Default)]
+pub(crate) struct KernelStats {
+    pub(crate) count: u64,
+    pub(crate) ns: f64,
+    pub(crate) macs: u64,
+    pub(crate) bytes: u64,
+    pub(crate) waited: u64,
+    pub(crate) host: f64,
+}
+
+/// The device's peaks the profile's planner reads each kernel against: read bandwidth, FMA rate and the GPU time a
+/// dependent dispatch costs doing nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct Peaks {
+    pub read_gbps: f64,
+    pub fma_tflops: f64,
+    pub floor_ns: f64,
+}
+
+// rows the planner lists, by time lost
+const PLAN_ROWS: usize = 12;
+// a kernel within this many dispatch floors a dispatch is bound by dispatch and barrier cost (diagnose's FLOOR_BOUND)
+const PLAN_FLOOR_BOUND: f64 = 2.0;
+// a dispatch whose work bound is under this many floors reads too little to reach the roofline: fuse or batch it
+const PLAN_LATENCY_FLOORS: f64 = 4.0;
+// fusion runs the planner lists, by time a fused dispatch would save
+const FUSION_ROWS: usize = 8;
+
+/// Runs of two or more consecutive dispatches, each after a barrier and within `PLAN_FLOOR_BOUND` floors, from one
+/// batch's `(kernel, ns, waited)` in recorded order: each run's kernels with its GPU ns and the ns one fused dispatch
+/// would save (all but its longest member).
+pub(crate) fn fusion_runs(
+    dispatches: &[(&'static str, f64, bool)],
+    floor_ns: f64,
+) -> Vec<(Vec<&'static str>, f64, f64)> {
+    let mut runs = Vec::new();
+    let mut run: Vec<(&'static str, f64)> = Vec::new();
+    let mut close = |run: &mut Vec<(&'static str, f64)>| {
+        if run.len() >= 2 {
+            let ns: f64 = run.iter().map(|r| r.1).sum();
+            let longest = run.iter().map(|r| r.1).fold(0.0, f64::max);
+            runs.push((run.iter().map(|r| r.0).collect(), ns, ns - longest));
+        }
+        run.clear();
+    };
+    for &(kernel, ns, waited) in dispatches {
+        if waited && ns < PLAN_FLOOR_BOUND * floor_ns {
+            run.push((kernel, ns));
+        } else {
+            close(&mut run);
+        }
+    }
+    close(&mut run);
+    runs
+}
+
+/// One planner row: a kernel and shape, its GPU time, the time its roofline bound allows, and what bounds it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlanRow {
+    pub(crate) kernel: &'static str,
+    pub(crate) shape: String,
+    pub(crate) ns: f64,
+    pub(crate) bound_ns: f64,
+    pub(crate) limit: &'static str,
+}
+
+/// The rows worth working on, most time lost first: each declared row against max(bytes / read bandwidth, flops / FMA
+/// rate) and a floor a dispatch; an undeclared row only where it sits within `PLAN_FLOOR_BOUND` floors a dispatch, its
+/// bound the floor (fuse it). Rows that did not all wait on a barrier have marginal times and are left out.
+pub(crate) fn plan(rows: &[((&'static str, String), KernelStats)], peaks: Peaks) -> Vec<PlanRow> {
+    let mut plan: Vec<PlanRow> = rows
+        .iter()
+        .filter(|(_, k)| k.count > 0 && k.waited == k.count)
+        .filter_map(|((kernel, shape), k)| {
+            let floor = peaks.floor_ns * k.count as f64;
+            let memory = k.bytes as f64 / peaks.read_gbps;
+            let compute = 2.0 * k.macs as f64 / (peaks.fma_tflops * 1e3);
+            let near_floor = k.ns < PLAN_FLOOR_BOUND * floor;
+            let declared = k.bytes > 0 || k.macs > 0;
+            if !declared && !near_floor {
+                return None;
+            }
+            // a kernel far past its floors is bound by its work however small: the floor only caps the bound
+            let limit = if near_floor {
+                "dispatch: fuse"
+            } else if memory.max(compute) < PLAN_LATENCY_FLOORS * floor {
+                "latency: fuse or batch"
+            } else if memory >= compute {
+                "bandwidth"
+            } else {
+                "compute"
+            };
+            let bound = memory.max(compute).max(floor);
+            Some(PlanRow {
+                kernel,
+                shape: shape.clone(),
+                ns: k.ns,
+                bound_ns: bound.min(k.ns),
+                limit,
+            })
+        })
+        .collect();
+    plan.sort_by(|a, b| (b.ns - b.bound_ns).total_cmp(&(a.ns - a.bound_ns)));
+    plan.truncate(PLAN_ROWS);
+    plan
+}
 
 /// Each kernel and shape's dispatch count, GPU time and multiply-adds since the last print.
 #[derive(Default)]
 pub(crate) struct Profile {
     kernels: std::collections::HashMap<(&'static str, String), KernelStats>,
     since: Option<std::time::Instant>,
+    // the device's peaks, measured as the device opened, for the planner
+    pub(crate) peaks: Option<Peaks>,
+    // each fusion run's occurrences, GPU ns and ns saved fused, since the last print
+    runs: std::collections::HashMap<Vec<&'static str>, (u64, f64, f64)>,
     pub(crate) ns_per_tick: f64,
     // whether a batch's query pool resets from the host
     host_reset: bool,
@@ -414,7 +526,7 @@ impl Profile {
         self.since = None;
         self.kernels
             .drain()
-            .map(|((name, _), (count, ns, ..))| (name, count, ns))
+            .map(|((name, _), k)| (name, k.count, k.ns))
             .collect()
     }
 
@@ -439,20 +551,37 @@ impl Profile {
         for (i, d) in dispatches.iter().enumerate() {
             let (shape, macs) = d.shape.clone().unwrap_or_default();
             let entry = self.kernels.entry((d.kernel, shape)).or_default();
-            entry.0 += 1;
-            entry.1 += ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
-            entry.2 += macs;
-            entry.3 += u64::from(d.waited);
-            entry.4 += d.host;
+            entry.count += 1;
+            entry.ns += ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
+            entry.macs += macs;
+            entry.bytes += d.bytes;
+            entry.waited += u64::from(d.waited);
+            entry.host += d.host;
+        }
+        if let Some(peaks) = self.peaks {
+            let timed: Vec<_> = dispatches
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let ns = ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
+                    (d.kernel, ns, d.waited)
+                })
+                .collect();
+            for (kernels, ns, saved) in fusion_runs(&timed, peaks.floor_ns) {
+                let entry = self.runs.entry(kernels).or_default();
+                entry.0 += 1;
+                entry.1 += ns;
+                entry.2 += saved;
+            }
         }
         let since = *self.since.get_or_insert_with(std::time::Instant::now);
         if since.elapsed().as_secs() >= PROFILE_PRINT_SECS {
             let mut rows: Vec<_> = self.kernels.drain().collect();
-            rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
-            let total: f64 = rows.iter().map(|r| r.1.1).sum();
-            let dispatches: u64 = rows.iter().map(|r| r.1.0).sum();
-            let barriers: u64 = rows.iter().map(|r| r.1.3).sum();
-            let host: f64 = rows.iter().map(|r| r.1.4).sum();
+            rows.sort_by(|a, b| b.1.ns.total_cmp(&a.1.ns));
+            let total: f64 = rows.iter().map(|r| r.1.ns).sum();
+            let dispatches: u64 = rows.iter().map(|r| r.1.count).sum();
+            let barriers: u64 = rows.iter().map(|r| r.1.waited).sum();
+            let host: f64 = rows.iter().map(|r| r.1.host).sum();
             let waited = BLOCKED_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
             let (busy, batches) = std::mem::take(&mut self.busy);
             eprintln!(
@@ -489,7 +618,28 @@ impl Profile {
                 READ_BACK.take(),
                 UPLOADED.take()
             );
-            for ((name, shape), (count, ns, macs, waited, host)) in rows {
+            if let Some(peaks) = self.peaks {
+                print_plan(&plan(&rows, peaks), total, peaks);
+                let mut runs: Vec<_> = self.runs.drain().collect();
+                runs.sort_by(|a, b| b.1.2.total_cmp(&a.1.2));
+                for (kernels, (count, ns, saved)) in runs.into_iter().take(FUSION_ROWS) {
+                    eprintln!(
+                        "    fuse {count:>6}x {:.1} ms, saves ~{:.1} ms: {}",
+                        ns / 1e6,
+                        saved / 1e6,
+                        kernels.join(" > ")
+                    );
+                }
+            }
+            for ((name, shape), k) in rows {
+                let KernelStats {
+                    count,
+                    ns,
+                    macs,
+                    waited,
+                    host,
+                    ..
+                } = k;
                 let rate = rate_note(count, waited, ns, macs);
                 eprintln!(
                     "  {name:<22} {shape:<36} {count:>8} dispatches {:>9.1} ms {:>8.1} us each, {waited} waited, \
@@ -501,6 +651,31 @@ impl Profile {
             }
             self.since = Some(std::time::Instant::now());
         }
+    }
+}
+
+// the planner's rows: what each loses against its bound, and the share of the window's GPU time that is
+fn print_plan(plan: &[PlanRow], total_ns: f64, peaks: Peaks) {
+    let lost: f64 = plan.iter().map(|r| r.ns - r.bound_ns).sum();
+    eprintln!(
+        "  planner (read {:.0} GB/s, {:.1} TFLOPS, floor {:.1} us): {:.1} ms of {:.1} ms above the bounds below",
+        peaks.read_gbps,
+        peaks.fma_tflops,
+        peaks.floor_ns / 1e3,
+        lost / 1e6,
+        total_ns / 1e6
+    );
+    for row in plan {
+        eprintln!(
+            "    {:<22} {:<36} {:>8.1} ms, {:>3.0}% of its {} bound, {:.1} ms lost ({:.1}% of the GPU time)",
+            row.kernel,
+            row.shape,
+            row.ns / 1e6,
+            100.0 * row.bound_ns / row.ns,
+            row.limit,
+            (row.ns - row.bound_ns) / 1e6,
+            100.0 * (row.ns - row.bound_ns) / total_ns
+        );
     }
 }
 
@@ -912,8 +1087,84 @@ fn profile_pool(
 
 #[cfg(test)]
 mod tests {
-    use super::{Hazards, rate_note};
+    use super::{Hazards, KernelStats, Peaks, fusion_runs, plan, rate_note};
+
+    // a 1 us floor: two short waited dispatches run together, a long one or one not after a barrier breaks the run, a
+    // lone short dispatch makes none
+    #[test]
+    fn fusion_runs_are_short_waited_neighbours() {
+        let d = [
+            ("mul", 1500.0, true),
+            ("add", 1000.0, true),
+            ("matvec", 9000.0, true),
+            ("norm", 500.0, true),
+            ("scale", 800.0, false),
+            ("rope", 1200.0, true),
+            ("copy", 900.0, true),
+            ("index", 700.0, true),
+        ];
+        assert_eq!(
+            fusion_runs(&d, 1000.0),
+            [
+                (vec!["mul", "add"], 2500.0, 1000.0),
+                (vec!["rope", "copy", "index"], 2800.0, 1600.0),
+            ]
+        );
+    }
     use ash::vk::{self, Handle};
+
+    // 1000 GB/s, 10 TFLOPS, a 2 us floor: a matvec reading 1 GB in 2 ms is at half its bandwidth bound, a GEMM of 5e9
+    // multiply-adds in 2 ms at its compute bound, a tiny undeclared kernel at its floor; the rest are left out
+    #[test]
+    fn the_planner_ranks_rows_by_time_above_their_bound() {
+        let peaks = Peaks {
+            read_gbps: 1000.0,
+            fma_tflops: 10.0,
+            floor_ns: 2000.0,
+        };
+        let stats = |count: u64, ns: f64, macs: u64, bytes: u64, waited: u64| KernelStats {
+            count,
+            ns,
+            macs,
+            bytes,
+            waited,
+            host: 0.0,
+        };
+        let rows = [
+            (
+                ("matvec", "m=1".to_string()),
+                stats(1, 2e6, 0, 1_000_000_000, 1),
+            ),
+            (
+                ("gemm", "m=64".to_string()),
+                stats(1, 2e6, 10_000_000_000, 0, 1),
+            ),
+            (("tiny", String::new()), stats(100, 300_000.0, 0, 0, 100)),
+            // undeclared and well past its floors: no bound to read it against
+            (("attention", String::new()), stats(10, 5e6, 0, 0, 10)),
+            // overlapped: a marginal time
+            (
+                ("overlapped", String::new()),
+                stats(4, 1e6, 0, 1_000_000, 1),
+            ),
+            // declared work under its floors yet 50 floors long: too little to read at the roofline, not dispatch bound
+            (("slow_small", String::new()), stats(10, 1e6, 0, 1_000, 10)),
+        ];
+        let plan = plan(&rows, peaks);
+        let got: Vec<_> = plan
+            .iter()
+            .map(|r| (r.kernel, r.limit, (r.ns - r.bound_ns).round()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("matvec", "bandwidth", 1e6),
+                ("slow_small", "latency: fuse or batch", 980_000.0),
+                ("tiny", "dispatch: fuse", 100_000.0),
+                ("gemm", "compute", 1e6 - 1e6),
+            ]
+        );
+    }
 
     // 1e9 multiply-adds in 1 ms: 2 TFLOPS, given only while every dispatch waited
     #[test]
