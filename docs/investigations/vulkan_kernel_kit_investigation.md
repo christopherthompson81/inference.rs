@@ -468,3 +468,88 @@ Findings:
 - Not tested: the remaining 11 block types (K-quants and i-quants, with shared lookup tables), Q8_OUT's atomics and
   clustered subgroup ops, the MoE matvecs, the cooperative-matrix prompt matmuls (Slang's `CoopMat` path on NVIDIA's
   `VK_NV_cooperative_matrix2` is the riskiest piece), and the laptop's RADV.
+
+## Run 11 - 2026-12-10 21:06
+
+Question: is Run 10's 0-5% Slang win from Slang, or from `[ForceUnroll]` unrolling in the SPIR-V? `mat_vecs.slang`
+now uses the `[unroll]` hint unless built with `FORCE_UNROLL`; `slang_trial_mat_vecs` times GLSL, Slang with the hint
+and Slang forced, three ways, two runs.
+
+```
+                       hint/glsl (2 runs)   forced/glsl (2 runs)
+Q8_0 plain, 4 shapes   0.997-1.002          0.987-0.995 (one 1.058)
+Q8_0 GLU,   4 shapes   0.999-1.002          0.947-0.987
+Q4_0 plain, 4 shapes   0.998-1.004          0.985-1.001
+Q4_0 GLU,   4 shapes   0.998-1.009          0.955-0.995
+registers: hint = glsl (67 Q8_0 plain); forced 64 plain, 116 GLU against 112
+```
+With the hint, Slang's build runs exactly as GLSL (same registers, within 0.5%): the Slang compiler adds nothing to
+speed. The win is the unrolling done before NVIDIA's compiler sees the loop, worth 3-5% on the GLU matvecs and ~1% on
+the plain ones. That is available to GLSL without Slang (hand-unrolled loops, or an unroll pass over the SPIR-V at
+build time).
+
+Implication: Slang's case reduces to authoring (generics and interfaces in place of `#ifdef`s and an include a type)
+against a 255 MB build dependency. Harvest the unroll in the GLSL instead.
+
+## Run 12 - 2026-12-10 21:15
+
+Run 11's unroll in GLSL: `mat_vec_main.glsl` gains an `UNROLL_M` path (the activation-row accumulation and reduction
+loops as eight guarded macro expansions, `ACCUM_ROW`/`REDUCE_ROW`); `unrolled_mat_vecs_compare` (the Slang trial
+bench, rewritten; the Slang shaders removed) A/Bs each shipped build against its stub compiled with `UNROLL_M`, two
+runs. Q8_0/Q4_0 check against the CPU, Q4_K/Q6_K against the shipped output (identical: error 0 in every case).
+
+unrolled / shipped, run 1 / run 2 (noisy readings, spread > 20%, dropped):
+```
+                     1 row 2048^2   1 row 512x2048   4 rows 2048^2   1 row 2048x8192
+Q8_0 plain           1.001/1.004    1.022/1.022      0.971/0.969     1.003/1.003
+Q8_0 GLU             0.976/0.976    0.976/0.973      0.949/0.946     0.992/0.992
+Q4_0 plain           1.018/-        1.039/-          0.973/0.974     -/0.989
+Q4_0 GLU             0.998/0.998    1.010/1.008      0.956/0.953     -/1.008
+Q4_K plain           -/-            1.018/1.019      0.968/0.969     1.034/1.033
+Q4_K GLU             1.007/1.007    1.005/1.004      0.953/0.952     1.017/1.016
+Q6_K plain           1.005/1.003    1.015/1.018      -/0.963         1.007/1.006
+Q6_K GLU             1.001/1.000    -/-              0.958/0.958     0.994/0.994
+```
+The hand unroll is not Slang's forced build: it wins 3-5% wherever 4 activation rows run (every type, plain and GLU),
+and 2.5% on the 1-row Q8_0 GLU, but costs 1-4% on most 1-row plain cases. Registers: Q8_0 plain 67 -> 64, Q4_0 68 ->
+60, Q8_0 GLU 112 -> 114, Q4_0 GLU 111 -> 106.
+
+The harness flagged one sample (memory at 810 MHz, retaken) but none of the 90-1118% spreads; their medians held.
+
+Implication: unrolling pays for multi-row (verify) dispatches, not single-row decode. Options: a second build of the
+family used for 2-8 rows (doubles those pipelines), or leave as is.
+
+## Run 13 - 2026-12-10 21:16
+
+Does the unroll's gain grow with activation rows? The same bench at 2 and 8 rows (one run; spreads over 20% dropped):
+```
+unrolled / shipped   2048^2, 2 rows   2048^2, 8 rows   512x2048, 2 rows   512x2048, 8 rows
+Q8_0 plain           0.990            0.935            1.000              0.925
+Q8_0 GLU             0.971            0.930            0.955              0.898
+Q4_0 plain           1.006            0.929            1.011              0.925
+Q4_0 GLU             0.969            0.921            0.974              0.905
+Q4_K plain           -                0.928            0.998              -
+Q4_K GLU             0.980            0.919            0.980              0.916
+Q6_K plain           1.005            0.935            -                  0.931
+Q6_K GLU             0.969            -                0.970              0.914
+```
+It grows with rows: 7-10% at 8 (a DFlash verify of 7 drafts and the token), 3-5% at 4, 2-4% on GLU at 2 and level on
+plain at 2. With Run 12's 1-row losses, the rule is the unrolled build from 2 rows (GLU) and 3 (plain) up, the shipped
+one below.
+
+## Run 14 - 2026-12-10 21:30
+
+Shipped: the unrolled builds as their own stubs (`mul_mat_vecs_multi_*`, `mul_mat_vecs_multi_long_*`,
+`mul_mat_vecs_glu_multi_*`, 29 of them, `#define UNROLL_M` over the existing stub), picked from 3 activation rows
+(plain) and 2 (GLU, the fused Q8_0 one included); 1-row decode keeps the shipped builds. `--vulkan`: 113 of 113.
+
+End to end, `scratchpad/vk/dflash_ab.sh kit unroll`: Qwen4-35B-A3B UD-IQ4_XS on Vulkan (default offload plan) with
+its DFlash 2 drafter (q4k, 7 drafts, so 8-row verifies), steady greedy 600-token decode, alternated twice, 18:57's
+binary against this branch's:
+```
+kit 53.9  unroll 53.9  kit 53.7  unroll 53.8 tok/s; greedy 200-token text identical
+```
+Level, as expected for this model: its verify time is the offloaded experts and the MoE matvecs, which take their own
+code path (the `moe_mat_vecs` builds do not reach the unrolled loops), and acceptance here is low (len ~2). No stock
+dense 27B GGUF is on disk (recipe A's IQ4_KS does not run on Vulkan) to show the dense gain end to end. The next
+lever along this line is the same unroll in the MoE matvecs.

@@ -1,0 +1,7 @@
+#version 450
+// The multi-row matvec over an MXFP4 W, its activation-row loops unrolled for 2-8 rows.
+#define UNROLL_M
+#extension GL_GOOGLE_include_directive : require
+#include "mat_vec_head.glsl"
+#include "mxfp4_int8.glsl"
+#include "mat_vec_main.glsl"
