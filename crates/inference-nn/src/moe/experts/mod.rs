@@ -125,7 +125,7 @@ enum VulkanGateUp {
 
 impl VulkanExperts {
     fn forward(&self, forward: &MoEForward, config: MoEForwardConfig) -> Result<Tensor> {
-        self.forward_with(None, forward, config)
+        self.forward_with(None, forward, config, None)
     }
 
     /// As `forward`, routes at or past `base` reading `host`'s experts (an offloaded layer's, the same shapes), copied
@@ -135,6 +135,7 @@ impl VulkanExperts {
         host: Option<(&VulkanExperts, usize, Option<&Tensor>)>,
         forward: &MoEForward,
         config: MoEForwardConfig,
+        scale_ids: Option<&Tensor>,
     ) -> Result<Tensor> {
         let down = &self.down;
         let (tokens, k) = (forward.shape.num_tokens, config.num_experts_per_tok);
@@ -159,8 +160,10 @@ impl VulkanExperts {
                 _ => w.expert_mat_vec(x, &ids, x_div),
             }
         };
-        let route_scales =
-            |scales: &Tensor| -> Result<Tensor> { scales.index_select(&ids.flatten_all()?, 0) };
+        // scales follow each route's expert, not the slot an offloaded layer's tables route it to
+        let route_scales = |scales: &Tensor| -> Result<Tensor> {
+            scales.index_select(&scale_ids.unwrap_or(&ids).flatten_all()?, 0)
+        };
         let scaled = |y: Tensor, scales: &Option<Tensor>| match scales {
             Some(scales) => y.broadcast_mul(&route_scales(scales)?.unsqueeze(1)?),
             None => Ok(y),
@@ -327,8 +330,15 @@ impl MoEExperts {
             ));
         }
         if let Some(slots) = vb.moe_expert_cache().filter(|_| layer_device.is_vulkan())
-            && let Some(offloaded) =
-                Self::load_vulkan_offloaded(cfg, &vb, comm, slots, act, &layer_device)?
+            && let Some(offloaded) = Self::load_vulkan_offloaded(
+                cfg,
+                &vb,
+                comm,
+                slots,
+                act,
+                &layer_device,
+                quantization_config,
+            )?
         {
             return Ok(Self::from_backend(
                 MoEExpertsBackendImpl::VulkanOffloaded(Box::new(offloaded)),
@@ -674,6 +684,7 @@ impl MoEExperts {
         slots: usize,
         act: Activation,
         device: &Device,
+        quantization_config: &Option<QuantizedConfig>,
     ) -> Result<Option<vulkan_offload::VulkanOffloadedExperts>> {
         let act = match backends::glu_activation(act) {
             Some(inference_quant::GluActivationType::Silu) => {
@@ -692,7 +703,14 @@ impl MoEExperts {
         }
         let host_vb = vb.pp("experts").set_device(Device::Cpu);
         let Some(source) = host_vb.weight_source() else {
-            return Ok(None);
+            return Self::load_vulkan_offloaded_checkpoint(
+                cfg,
+                &host_vb,
+                quantization_config,
+                slots,
+                act,
+                device,
+            );
         };
         let keys = inference_quant::QuantizedExpertKeys::new(&host_vb.prefix());
         let stack = |key: &String| {
@@ -723,6 +741,59 @@ impl MoEExperts {
             cfg.num_experts_per_tok,
             device,
             act,
+            [None, None, None],
+        )
+        .map(Some)
+    }
+
+    // a checkpoint's NVFP4 experts as host stacks of GGUF blocks, each expert's second level its scale
+    fn load_vulkan_offloaded_checkpoint(
+        cfg: &MoEExpertsConfig,
+        host_vb: &ShardedVarBuilder,
+        quantization_config: &Option<QuantizedConfig>,
+        slots: usize,
+        act: inference_tensor::vulkan::GluAct,
+        device: &Device,
+    ) -> Result<Option<vulkan_offload::VulkanOffloadedExperts>> {
+        let Some(config) = quantization_config else {
+            return Ok(None);
+        };
+        let names = cfg.expert_proj_names;
+        let Some(stacks) = inference_quant::checkpoint_nvfp4_expert_stacks(
+            config,
+            host_vb,
+            cfg.num_experts,
+            cfg.hidden_size,
+            cfg.moe_intermediate_size,
+            [names.gate, names.up, names.down],
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(kind) = stacks[0].ty.vulkan_block_kind() else {
+            return Ok(None);
+        };
+        fn host(
+            s: &inference_quant::CheckpointExpertStack,
+            kind: inference_tensor::vulkan::BlockKind,
+        ) -> vulkan_offload::HostStack<'_> {
+            vulkan_offload::HostStack {
+                kind,
+                dims: (s.dims[0], s.dims[1], s.dims[2]),
+                bytes: &s.bytes,
+            }
+        }
+        let scale = |s: &inference_quant::CheckpointExpertStack| {
+            Tensor::new(s.scales.as_slice(), device).map(Some)
+        };
+        let [gate, up, down] = &stacks;
+        vulkan_offload::VulkanOffloadedExperts::new(
+            [host(gate, kind), host(up, kind), host(down, kind)],
+            slots,
+            cfg.num_experts_per_tok,
+            device,
+            act,
+            [scale(gate)?, scale(up)?, scale(down)?],
         )
         .map(Some)
     }

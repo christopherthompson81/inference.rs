@@ -1,7 +1,7 @@
 use crate::device_map::AutoDeviceMapParams;
 use crate::paged_attention::{
     CacheMemoryReservations, DEFAULT_PAGED_ATTENTION_BLOCK_SIZE, MemoryGpuConfig,
-    calculate_cache_config, device_memory_cap,
+    calculate_cache_config, device_memory_cap, device_reservation_bytes,
 };
 use crate::utils::debug::DeviceRepr;
 use crate::{DeviceLayerMapMetadata, DeviceMapMetadata, MemoryUsage, PagedAttentionConfig};
@@ -282,13 +282,22 @@ pub fn get_device_layers(
 
         // For GPU/accelerators: keep a small dynamic safety reserve to avoid OOMs
         let cap = device_memory_cap(avail_bytes, &dev);
+        // what the KV cache leaves the device once the weights are in (on Vulkan at least its activation reserve)
+        let held = |activations: usize, base: usize| {
+            let held = activations.saturating_add(base);
+            if has_paged_attn {
+                device_reservation_bytes(&dev, held)
+            } else {
+                held
+            }
+        };
+        let primary_held = held(
+            non_mapped_max.max(mapped_max),
+            base_device_memory_reservation_bytes,
+        );
         if ordinal == 0
-            && checked_memory_sum([
-                non_mapped_max.max(mapped_max),
-                non_mapped_size_in_bytes,
-                base_device_memory_reservation_bytes,
-            ])
-            .is_none_or(|required| required > cap)
+            && checked_memory_sum([primary_held, non_mapped_size_in_bytes])
+                .is_none_or(|required| required > cap)
         {
             anyhow::bail!(
                 "Primary device {} cannot fit its fixed model components, activations, and post-load reservation within {} MB of usable capacity.",
@@ -305,32 +314,21 @@ pub fn get_device_layers(
         //   - otherwise, must hold the mapped act
         let remaining_kv_bytes = (layer..num_layers).map(kv_bytes_for_layer).sum::<usize>();
         let required_whole_capacity = if ordinal == 0 {
-            checked_memory_sum([
-                remaining,
-                non_mapped_max.max(mapped_max),
-                remaining_kv_bytes,
-                extra_kv_bytes,
-                base_device_memory_reservation_bytes,
-            ])
+            checked_memory_sum([remaining, primary_held, remaining_kv_bytes, extra_kv_bytes])
         } else {
-            checked_memory_sum([remaining, mapped_max, remaining_kv_bytes])
+            checked_memory_sum([remaining, held(mapped_max, 0), remaining_kv_bytes])
         };
 
         let layers_on_dev = if required_whole_capacity.is_some_and(|required| cap >= required) {
             remaining = 0;
             num_layers - layer
         } else {
-            let mut used = mapped_max;
+            let mut used = held(mapped_max, 0);
             let mut used_weight_bytes = 0usize;
             let mut count = 0;
             if ordinal == 0 {
-                used = checked_memory_sum([
-                    used.max(non_mapped_max),
-                    non_mapped_size_in_bytes,
-                    extra_kv_bytes,
-                    base_device_memory_reservation_bytes,
-                ])
-                .unwrap_or(usize::MAX);
+                used = checked_memory_sum([primary_held, non_mapped_size_in_bytes, extra_kv_bytes])
+                    .unwrap_or(usize::MAX);
                 used_weight_bytes = used_weight_bytes.saturating_add(non_mapped_size_in_bytes);
             }
             while let Some(&sz) = layer_sizes_in_bytes.last() {

@@ -281,7 +281,21 @@ pub(crate) fn checkpoint_inventory(
         return Ok(None);
     }
     let num_layers = inputs.loader.num_layers(inputs.config)?;
-    crate::pipeline::loaders::checkpoint_device_map_sizes(
+    // an expert cache plan sizes many candidates, each reading every tensor's header: one inventory a checkpoint
+    let key = InventoryKey {
+        files: inputs.weight_filenames.to_vec(),
+        config: inputs.config.to_string(),
+        dtype,
+        vulkan: inputs.vulkan,
+        num_layers,
+    };
+    let mut last = LAST_INVENTORY.lock().expect("inventory memo poisoned");
+    if let Some((cached, sizes)) = last.as_ref()
+        && *cached == key
+    {
+        return Ok(sizes.clone());
+    }
+    let sizes = crate::pipeline::loaders::checkpoint_device_map_sizes(
         inputs.weight_filenames,
         num_layers,
         dtype,
@@ -292,8 +306,25 @@ pub(crate) fn checkpoint_inventory(
                 .loader
                 .checkpoint_tensor_bytes(inputs.config, name, dtype, stored)
         },
-    )
+    )?;
+    *last = Some((key, sizes.clone()));
+    Ok(sizes)
 }
+
+#[derive(PartialEq)]
+struct InventoryKey {
+    files: Vec<PathBuf>,
+    config: String,
+    dtype: DType,
+    vulkan: bool,
+    num_layers: usize,
+}
+
+type InventoryMemo = Option<(
+    InventoryKey,
+    Option<crate::pipeline::loaders::CheckpointDeviceMapSizes>,
+)>;
+static LAST_INVENTORY: std::sync::Mutex<InventoryMemo> = std::sync::Mutex::new(None);
 
 pub(crate) struct AutoDeviceMapSizes {
     pub layer_sizes_in_bytes: Vec<usize>,

@@ -2077,7 +2077,85 @@ struct CheckpointExpertLoad<'a> {
     num_experts: usize,
 }
 
+/// One projection of a checkpoint's experts as a stack of GGUF blocks `[experts, rows, cols]`, one expert after another,
+/// with each expert's output scale.
+pub struct CheckpointExpertStack {
+    pub ty: crate::GgufType,
+    pub dims: [usize; 3],
+    pub bytes: Vec<u8>,
+    pub scales: Vec<f32>,
+}
+
+/// A checkpoint's NVFP4 experts under `experts_vb` (`<expert>.<projection>`) as gate, up and down stacks of llama.cpp
+/// blocks, for a device to hold in host memory; None for other formats.
+pub fn checkpoint_nvfp4_expert_stacks(
+    config: &QuantizedConfig,
+    experts_vb: &ShardedVarBuilder,
+    num_experts: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    names: [&str; 3],
+) -> Result<Option<[CheckpointExpertStack; 3]>> {
+    let loader = CheckpointExpertLoad {
+        config,
+        experts_vb,
+        num_experts,
+    };
+    let [gate, up, down] = names;
+    let shapes = [
+        (hidden_size, intermediate_size, gate),
+        (hidden_size, intermediate_size, up),
+        (intermediate_size, hidden_size, down),
+    ];
+    let mut stacks = Vec::with_capacity(3);
+    for (in_dim, out_dim, name) in shapes {
+        let (builders, spec) = loader.resolve(name)?;
+        let Some(crate::fp8_config::CheckpointLinearSpec::Nvfp4(spec)) = spec else {
+            return Ok(None);
+        };
+        let Some((bytes, scales)) =
+            crate::nvfp4::Nvfp4Layer::gguf_block_expert_bytes(in_dim, out_dim, spec, &builders)?
+        else {
+            return Ok(None);
+        };
+        stacks.push(CheckpointExpertStack {
+            ty: crate::GgufType::Nvfp4,
+            dims: [num_experts, out_dim, in_dim],
+            bytes,
+            scales,
+        });
+    }
+    Ok(stacks.try_into().ok())
+}
+
 impl CheckpointExpertLoad<'_> {
+    // each expert's builder for projection `name`, and the spec they share
+    fn resolve(
+        &self,
+        name: &str,
+    ) -> Result<(
+        Vec<ShardedVarBuilder>,
+        Option<crate::fp8_config::CheckpointLinearSpec>,
+    )> {
+        let builders = (0..self.num_experts)
+            .map(|expert| self.experts_vb.pp(expert).pp(name))
+            .collect::<Vec<_>>();
+        let specs = builders
+            .iter()
+            .map(|vb| self.config.resolve_checkpoint(&vb.prefix()))
+            .collect::<Result<Vec<_>>>()?;
+        let Some(first) = specs.first().cloned() else {
+            inference_tensor::bail!("Checkpoint expert loading requires at least one expert");
+        };
+        if specs.iter().any(|spec| *spec != first) {
+            inference_tensor::bail!(
+                "Checkpoint experts at `{}.*.{name}` require the same quantization format and activation scheme within each projection",
+                self.experts_vb.prefix()
+            );
+        }
+        Ok((builders, first))
+    }
+
     fn projection(
         &self,
         in_dim: usize,
@@ -2086,23 +2164,8 @@ impl CheckpointExpertLoad<'_> {
     ) -> Result<Arc<dyn QuantMethod>> {
         use crate::fp8_config::{CheckpointLinearSpec, Fp8ActivationMode, Fp8WeightScaleLayout};
 
-        let builders = (0..self.num_experts)
-            .map(|expert| self.experts_vb.pp(expert).pp(name))
-            .collect::<Vec<_>>();
-        let specs = builders
-            .iter()
-            .map(|vb| self.config.resolve_checkpoint(&vb.prefix()))
-            .collect::<Result<Vec<_>>>()?;
-        let Some(first) = specs.first() else {
-            inference_tensor::bail!("Checkpoint expert loading requires at least one expert");
-        };
-        if specs.iter().any(|spec| spec != first) {
-            inference_tensor::bail!(
-                "Checkpoint experts at `{}.*.{name}` require the same quantization format and activation scheme within each projection",
-                self.experts_vb.prefix()
-            );
-        }
-
+        let (builders, first) = self.resolve(name)?;
+        let first = &first;
         match first {
             Some(CheckpointLinearSpec::Nvfp4(spec)) => {
                 if let Some(stack) = crate::nvfp4::Nvfp4Layer::gguf_block_experts(

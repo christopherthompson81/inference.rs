@@ -19,6 +19,8 @@ const HOST_TABLE: &str = ".ngram_embedding.";
 const EXPERTS: &str = ".experts.";
 // only EXL3 experts (trellis-coded) have a host-memory path, so only they are reported for an expert cache
 const HOST_EXPERT_TENSOR: &str = ".trellis";
+// an NVFP4 expert's second level (ModelOpt's, compressed-tensors'): the experts Vulkan keeps in host memory
+const NVFP4_EXPERT_GLOBALS: [&str; 2] = [".weight_scale_2", ".weight_global_scale"];
 const BLOCK_SCALE: &str = "weight_scale";
 const TOKEN_TABLE: &str = "embed_tokens";
 
@@ -180,7 +182,11 @@ pub(crate) fn checkpoint_device_map_sizes(
         {
             layer_expert_bytes[layer_idx] += bytes;
             layer_experts[layer_idx] = layer_experts[layer_idx].max(expert + 1);
-            host_experts |= name.ends_with(HOST_EXPERT_TENSOR);
+            host_experts |= if vulkan {
+                NVFP4_EXPERT_GLOBALS.iter().any(|g| name.ends_with(g))
+            } else {
+                name.ends_with(HOST_EXPERT_TENSOR)
+            };
         }
         if let Some(layer_idx) = layer_index(&name) {
             let Some(layer_size) = layer_sizes_in_bytes.get_mut(layer_idx) else {
@@ -243,30 +249,31 @@ mod tests {
     }
 
     #[test]
-    fn only_trellis_coded_experts_count_for_an_expert_cache() -> Result<()> {
+    fn host_cacheable_experts_count_for_an_expert_cache() -> Result<()> {
         let dir = tempdir()?;
         let words = vec![0u8; 8];
         let signs = vec![0u8; 4];
-        let inventory = |names: &[(&str, SafeDtype, Vec<usize>, &[u8])]| -> Result<_> {
-            let path = dir.path().join("weights.safetensors");
-            let tensors = names
-                .iter()
-                .map(|(name, dtype, shape, data)| {
-                    Ok((*name, TensorView::new(*dtype, shape.clone(), data)?))
-                })
-                .collect::<Result<HashMap<_, _>>>()?;
-            serialize_to_file(tensors, None, &path)?;
-            Ok(checkpoint_device_map_sizes(
-                &[path],
-                1,
-                DType::BF16,
-                false,
-                standard_layer_index,
-                |_, _, _| None,
-            )?
-            .unwrap())
-        };
-        let exl3 = inventory(&[
+        let inventory =
+            |vulkan: bool, names: &[(&str, SafeDtype, Vec<usize>, &[u8])]| -> Result<_> {
+                let path = dir.path().join("weights.safetensors");
+                let tensors = names
+                    .iter()
+                    .map(|(name, dtype, shape, data)| {
+                        Ok((*name, TensorView::new(*dtype, shape.clone(), data)?))
+                    })
+                    .collect::<Result<HashMap<_, _>>>()?;
+                serialize_to_file(tensors, None, &path)?;
+                Ok(checkpoint_device_map_sizes(
+                    &[path],
+                    1,
+                    DType::BF16,
+                    vulkan,
+                    standard_layer_index,
+                    |_, _, _| None,
+                )?
+                .unwrap())
+            };
+        let exl3_tensors: [(&str, SafeDtype, Vec<usize>, &[u8]); 5] = [
             (
                 "model.layers.0.mlp.experts.0.up_proj.trellis",
                 SafeDtype::I16,
@@ -297,23 +304,59 @@ mod tests {
                 vec![2],
                 &signs,
             ),
-        ])?;
+        ];
+        let exl3 = inventory(false, &exl3_tensors)?;
         assert_eq!(exl3.layer_experts, [2]);
         assert_eq!(exl3.layer_expert_bytes, [24]);
-        let dense = inventory(&[
+        // trellis experts stay resident on Vulkan, and NVFP4 checkpoint ones (their second level) on CUDA
+        assert_eq!(inventory(true, &exl3_tensors)?.layer_experts, [0]);
+        let nvfp4 = [
             (
                 "model.layers.0.mlp.experts.0.up_proj.weight",
-                SafeDtype::BF16,
-                vec![4],
-                &words,
+                SafeDtype::U8,
+                vec![8],
+                &words[..],
+            ),
+            (
+                "model.layers.0.mlp.experts.0.up_proj.weight_scale_2",
+                SafeDtype::F32,
+                vec![1],
+                &signs[..],
             ),
             (
                 "model.layers.0.mlp.experts.1.up_proj.weight",
-                SafeDtype::BF16,
-                vec![4],
-                &words,
+                SafeDtype::U8,
+                vec![8],
+                &words[..],
             ),
-        ])?;
+            (
+                "model.layers.0.mlp.experts.1.up_proj.weight_scale_2",
+                SafeDtype::F32,
+                vec![1],
+                &signs[..],
+            ),
+        ];
+        let on_vulkan = inventory(true, &nvfp4)?;
+        assert_eq!(on_vulkan.layer_experts, [2]);
+        assert_eq!(on_vulkan.layer_expert_bytes, [24]);
+        assert_eq!(inventory(false, &nvfp4)?.layer_experts, [0]);
+        let dense = inventory(
+            false,
+            &[
+                (
+                    "model.layers.0.mlp.experts.0.up_proj.weight",
+                    SafeDtype::BF16,
+                    vec![4],
+                    &words,
+                ),
+                (
+                    "model.layers.0.mlp.experts.1.up_proj.weight",
+                    SafeDtype::BF16,
+                    vec![4],
+                    &words,
+                ),
+            ],
+        )?;
         assert_eq!(dense.layer_experts, [0]);
         assert_eq!(dense.layer_expert_bytes, [0]);
         Ok(())

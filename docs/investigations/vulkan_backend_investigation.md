@@ -2484,3 +2484,40 @@ scratch build only measured decode, not a long prefill).
 Left: the auto map does not count Vulkan's 2 GiB reserve (it either errors after the load, as here, or would push a
 layer to the CPU and lose PagedAttention); checkpoint NVFP4 stacks have no Vulkan expert offload (host stacks + a
 cache), which would fit this checkpoint at a small cost instead of one layer on the CPU.
+
+## Run 92 - 2026-12-11 16:08
+
+**Question:** can the planner fit Run 91's checkpoint on Vulkan with the stock 2 GiB activation reserve, by offloading
+experts instead of failing after the load or moving a layer to the CPU?
+
+Three gaps:
+- The auto map placed layers against the predicted activations (64 MB) while the post-load KV check keeps
+  `device_reservation_bytes` (at least 2 GiB on Vulkan). It now counts the same reserve whenever PagedAttention is on.
+- The checkpoint inventory only counted EXL3 (trellis) experts as cacheable, and only CUDA planned an offload for a
+  checkpoint. On Vulkan, NVFP4 checkpoint experts (a `weight_scale_2` or `weight_global_scale` apiece) now count; trellis
+  experts stay CUDA's, and the host page tables size from the inventory.
+- Vulkan's expert offload read only GGUF mappings. Checkpoint NVFP4 experts now build host stacks of GGUF NVFP4 blocks
+  (`checkpoint_nvfp4_expert_stacks`), each expert's second level carried as its scale. The offload tables route an
+  expert to a cache slot, a host index or a staged place, so the scales are looked up by the route's original expert.
+
+The offload tests now give every expert and projection its own scale (resident against offloaded, decode, staged
+prompt, replayed steps). Break probes: dropping the original ids from the split decode pass fails all four tests; from
+the per-stack prompt passes, three (the replay test only decodes).
+
+**Planning cost:** the slot search sizes many candidates, each reading the inventory (93k tensor headers): planning took
+7 min 17 s against 1 min 39 s of weight loading. The last inventory is now kept per (files, config, dtype, device kind,
+layers): planning 31 s.
+
+**End to end** (stock reserve, `--pa-context-len 8192`, greedy, all coherent):
+
+| run | plan | decode | peak VRAM |
+|---|---|---|---|
+| Vulkan, text | 248/256 experts cached, q3 KV | 114.6 tok/s | 22.5 GB |
+| Vulkan, multimodal | 220/256 cached, q3 KV | 110.0 tok/s | 21.6 GB |
+| (Run 91) Vulkan, multimodal | layer 39 on CPU, PA off | 6.1 tok/s | 22.96 GB |
+| (Run 91) Vulkan, text, 1 GiB reserve | resident | 127.0 tok/s | 23.05 GB |
+
+The multimodal server transcribes the test table image as CUDA does.
+
+The CUDA offload path still refuses scaled stacks (`cpu_gguf_blocks` is None for them), so on CUDA these experts stay
+resident; this checkpoint fits there without it (Run 91).

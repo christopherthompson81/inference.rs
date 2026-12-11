@@ -647,13 +647,19 @@ impl ExpertCachePlan<'_> {
         if slots.is_none() || !self.devices[0].is_vulkan() {
             return Ok(0);
         }
-        let Some((layers, _)) = self
-            .sizing
-            .weight_source
-            .map(|source| source.layer_expert_bytes())
-            .transpose()?
-            .flatten()
-        else {
+        let layers = match self.sizing.weight_source {
+            Some(source) => source.layer_expert_bytes()?.map(|(layers, _)| layers),
+            None if matches!(
+                self.sizing.sizing,
+                super::isq_flow::AutoDeviceMapSizing::Checkpoint
+            ) =>
+            {
+                super::isq_flow::checkpoint_inventory(&self.sizing, self.dtype)?
+                    .map(|inventory| inventory.layer_expert_bytes)
+            }
+            None => None,
+        };
+        let Some(layers) = layers else {
             return Ok(0);
         };
         let host: usize = layers.iter().sum();
@@ -729,22 +735,20 @@ impl ExpertCachePlan<'_> {
         )))
     }
 
-    // A layer's expert count when its experts can stay in host memory: one GPU (CUDA, or Vulkan for GGUF experts) and
-    // experts the CPU runs
+    // A layer's expert count when its experts can stay in host memory: one GPU (CUDA, or Vulkan for GGUF and NVFP4
+    // checkpoint experts) and experts the CPU runs
     fn offloadable_experts(&self) -> Result<Option<usize>> {
         // one GPU: the fit is the primary device's, as a split across GPUs would map layers instead
         let gpu = |d: &Device| d.is_cuda() || d.is_vulkan();
         let gpus = self.devices.iter().filter(|d| gpu(d)).count();
-        let Some(primary) = self.devices.first().filter(|d| gpus == 1 && gpu(d)) else {
+        if !self.devices.first().is_some_and(|d| gpus == 1 && gpu(d)) {
             return Ok(None);
-        };
-        // an EXL3 checkpoint's experts, as its inventory counts them
-        if primary.is_cuda()
-            && matches!(
-                self.sizing.sizing,
-                super::isq_flow::AutoDeviceMapSizing::Checkpoint
-            )
-        {
+        }
+        // an EXL3 checkpoint's experts (and on Vulkan an NVFP4 one's), as its inventory counts them
+        if matches!(
+            self.sizing.sizing,
+            super::isq_flow::AutoDeviceMapSizing::Checkpoint
+        ) {
             return Ok(
                 super::isq_flow::checkpoint_inventory(&self.sizing, self.dtype)?
                     .and_then(|inventory| inventory.layer_experts.into_iter().max())
