@@ -1018,6 +1018,15 @@ mod vulkan_block_tests {
                 (state >> 56) as u8
             })
             .collect();
+        // ik's row-scaled types: an f32 scale leading each row, any block bytes after it
+        if ty.has_row_scale() {
+            let row_bytes = ty.row_bytes(COLS).expect("whole blocks");
+            for (i, row) in bytes.chunks_exact_mut(row_bytes).enumerate() {
+                row[..4]
+                    .copy_from_slice(&(0.0005 + 0.0002 * f32::from((i % 5) as u8)).to_le_bytes());
+            }
+            return bytes;
+        }
         // where the type keeps its f16 d: first for the i-quants, last for Q3_K
         let d_at = if ty == GgufType::Q3K {
             ty.type_size() - 2
@@ -1083,6 +1092,7 @@ mod vulkan_block_tests {
             (GgufType::Q3K, BlockKind::Q3K),
             (GgufType::Mxfp4, BlockKind::Mxfp4),
             (GgufType::Iq4Nl, BlockKind::Iq4Nl),
+            (GgufType::Iq4Ks, BlockKind::Iq4Ks),
         ] {
             let bytes = blocks(ty, EXPERTS * ROWS, 7);
             let w = reference(ty, &bytes, (EXPERTS, ROWS, COLS))?;
@@ -1161,6 +1171,7 @@ mod vulkan_block_tests {
             GgufType::Iq3S,
             GgufType::Mxfp4,
             GgufType::Iq4Nl,
+            GgufType::Iq4Ks,
         ] {
             let layer = |seed: u64| -> Result<Arc<dyn QuantMethod>> {
                 let raw = inference_quant::RawGgufTensor::new(

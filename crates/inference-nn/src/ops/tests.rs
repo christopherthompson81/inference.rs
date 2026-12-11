@@ -3062,3 +3062,82 @@ fn vulkan_add_rms_norm_matches_the_cpu() -> inference_tensor::Result<()> {
     }
     Ok(())
 }
+
+// raw GGUF weights on Vulkan (the int8 matvec at 1-2 tokens, its unrolled build at 3-8, the prompt matmul past 8)
+// against the CPU's dequantization, with the activations rounded as the kernels take them (quantize_q8_1's int8
+// blocks, or f16 for a matrix-core prompt matmul); IQ4_KS's row scale is copied into each block at upload, IQ4_XS and
+// IQ4_NL share its table
+#[test]
+fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::Result<()> {
+    use inference_quant::{GgufRawMatMul, GgufType, RawGgufTensor};
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    // an odd row count leaves a matvec workgroup's second row past the matrix
+    const ROWS: usize = 63;
+    const COLS: usize = 512;
+    const QK: usize = 32;
+    // the largest error over the largest output: the matvecs' summation order, the prompt matmul's f16 weights too
+    const MATVEC_TOLERANCE: f32 = 1e-5;
+    const MATMUL_TOLERANCE: f32 = 1e-3;
+    const MATVEC_MAX_TOKENS: usize = 8;
+    let cpu = Device::Cpu;
+    let mut state = 0x2545_f491_u32;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    // quantize_q8_1's rounding of each 32-value block
+    let int8 = |x: &[f32]| -> Vec<f32> {
+        x.chunks(QK)
+            .flat_map(|b| {
+                let d = b.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+                b.iter()
+                    .map(move |v| if d > 0.0 { (v / d).round() * d } else { 0.0 })
+            })
+            .collect()
+    };
+    for ty in [GgufType::Iq4Ks, GgufType::Iq4Xs, GgufType::Iq4Nl] {
+        let row_bytes = ty.row_bytes(COLS).expect("whole blocks");
+        let mut bytes: Vec<u8> = (0..ROWS * row_bytes).map(|_| next() as u8).collect();
+        for (i, row) in bytes.chunks_exact_mut(row_bytes).enumerate() {
+            let scale = 0.0005 + 0.0002 * (i % 5) as f32;
+            if ty.has_row_scale() {
+                row[..4].copy_from_slice(&scale.to_le_bytes());
+                continue;
+            }
+            for block in row.chunks_exact_mut(ty.type_size()) {
+                block[..2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+            }
+        }
+        let weight =
+            RawGgufTensor::new(ty, &[ROWS, COLS], bytes.clone(), &cpu)?.dequantize(&cpu)?;
+        let gpu = GgufRawMatMul::new(RawGgufTensor::new(ty, &[ROWS, COLS], bytes, &vk)?, None);
+        for batch in [1, 2, 3, 5, 8, 33] {
+            let xs = Tensor::randn(0f32, 1f32, (batch, COLS), &cpu)?;
+            let got = gpu.forward(&xs.to_device(&vk)?)?.to_device(&cpu)?;
+            let x = xs.flatten_all()?.to_vec1::<f32>()?;
+            let rounded = [
+                Tensor::from_vec(int8(&x), (batch, COLS), &cpu)?,
+                xs.to_dtype(DType::F16)?.to_dtype(DType::F32)?,
+            ];
+            let mut errors = Vec::new();
+            for xr in &rounded {
+                let want = xr.matmul(&weight.t()?)?;
+                let peak = want.abs()?.max_all()?.to_scalar::<f32>()?;
+                let err = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                errors.push(err / peak);
+            }
+            let best = errors.iter().copied().fold(f32::MAX, f32::min);
+            let tolerance = if batch <= MATVEC_MAX_TOKENS {
+                MATVEC_TOLERANCE
+            } else {
+                MATMUL_TOLERANCE
+            };
+            assert!(best < tolerance, "{ty:?} batch {batch}: errors {errors:?}");
+        }
+    }
+    Ok(())
+}

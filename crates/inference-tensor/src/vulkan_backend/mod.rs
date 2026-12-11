@@ -1396,6 +1396,7 @@ pub(crate) fn block_type(kind: crate::vulkan::BlockKind) -> BlockType {
         K::Q3K => BlockType::Q3K,
         K::Mxfp4 => BlockType::MXFP4,
         K::Iq4Nl => BlockType::IQ4NL,
+        K::Iq4Ks => BlockType::IQ4KS,
     }
 }
 
@@ -1415,11 +1416,15 @@ pub(crate) fn block_kind(ty: BlockType) -> crate::vulkan::BlockKind {
         BlockType::Q3K => K::Q3K,
         BlockType::MXFP4 => K::Mxfp4,
         BlockType::IQ4NL => K::Iq4Nl,
+        BlockType::IQ4KS => K::Iq4Ks,
     }
 }
 
 // an MXFP4 block in a GGUF file: its E8M0 scale byte and 16 bytes of nibbles
 const MXFP4_FILE_BLOCK_BYTES: usize = 17;
+// an IQ4_KS row in a GGUF file leads with its f32 scale, then 136-byte blocks; each block takes a copy of it on upload
+const IQ4_KS_ROW_SCALE_BYTES: usize = 4;
+const IQ4_KS_FILE_BLOCK_BYTES: usize = 136;
 
 // `bytes` of `kind` blocks, `(experts, rows, cols)`, in `device`'s memory
 pub(crate) fn block_weight(
@@ -1429,27 +1434,38 @@ pub(crate) fn block_weight(
     bytes: &[u8],
 ) -> Result<Arc<Buffer>> {
     let ty = block_type(kind);
-    let file_block = match ty {
-        BlockType::MXFP4 => MXFP4_FILE_BLOCK_BYTES,
-        _ => ty.block_bytes(),
+    let blocks = cols / ty.block_values();
+    let file_row = match ty {
+        BlockType::MXFP4 => blocks * MXFP4_FILE_BLOCK_BYTES,
+        BlockType::IQ4KS => IQ4_KS_ROW_SCALE_BYTES + blocks * IQ4_KS_FILE_BLOCK_BYTES,
+        _ => blocks * ty.block_bytes(),
     };
-    if !cols.is_multiple_of(ty.block_values())
-        || bytes.len() != experts * rows * cols / ty.block_values() * file_block
-    {
+    if !cols.is_multiple_of(ty.block_values()) || bytes.len() != experts * rows * file_row {
         crate::bail!(
             "{kind:?} ({experts}, {rows}, {cols}) does not take {} bytes",
             bytes.len()
         );
     }
     let device = device.as_vulkan_device()?;
-    if ty != BlockType::MXFP4 {
-        return device.weight_copy(bytes);
-    }
-    // the scale byte padded to two, so every block and its nibble words start on a u16
-    let mut widened = Vec::with_capacity(bytes.len() / file_block * ty.block_bytes());
-    for block in bytes.chunks_exact(file_block) {
-        widened.extend_from_slice(&[block[0], 0]);
-        widened.extend_from_slice(&block[1..]);
+    let mut widened = Vec::with_capacity(experts * rows * blocks * ty.block_bytes());
+    match ty {
+        // the scale byte padded to two, so every block and its nibble words start on a u16
+        BlockType::MXFP4 => {
+            for block in bytes.as_chunks::<MXFP4_FILE_BLOCK_BYTES>().0 {
+                widened.extend_from_slice(&[block[0], 0]);
+                widened.extend_from_slice(&block[1..]);
+            }
+        }
+        BlockType::IQ4KS => {
+            for row in bytes.chunks_exact(file_row) {
+                let (scale, row_blocks) = row.split_at(IQ4_KS_ROW_SCALE_BYTES);
+                for block in row_blocks.as_chunks::<IQ4_KS_FILE_BLOCK_BYTES>().0 {
+                    widened.extend_from_slice(scale);
+                    widened.extend_from_slice(block);
+                }
+            }
+        }
+        _ => return device.weight_copy(bytes),
     }
     device.weight_copy(&widened)
 }
@@ -1460,7 +1476,8 @@ fn expert_block_bytes(
     (_, rows, cols): (usize, usize, usize),
 ) -> Result<usize> {
     let ty = block_type(kind);
-    if ty == BlockType::MXFP4 || !cols.is_multiple_of(ty.block_values()) {
+    if matches!(ty, BlockType::MXFP4 | BlockType::IQ4KS) || !cols.is_multiple_of(ty.block_values())
+    {
         crate::bail!(
             "an expert stack of {kind:?} rows of {cols} cannot be written an expert at a time"
         );
