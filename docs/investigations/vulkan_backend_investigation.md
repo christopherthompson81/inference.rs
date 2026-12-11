@@ -1827,3 +1827,27 @@ example (glibc's allocator; the CLI uses mimalloc), at exit, in a driver compile
 through every perplexity run (perf: ~16 s of CPU in libnvidia-gpucomp over a 30 s run) though the example creates its
 278 pipelines at startup and none after, and a server never does (idle or serving). Delaying `shut_down` 5 s at exit
 made it crash during the delay (the heap was already corrupt). glibc's debug allocator (MALLOC_CHECK_=3) hid it.
+
+### Run 70 - 2026-12-10 22:01 (desktop: RTX 3090)
+
+**Change:** IQ4_KS (ik_llama.cpp's row-scaled 4-bit type, the bulk of the 27B's recipe A) on Vulkan, in every family
+IQ4_NL has (matvecs plain, GLU and their unrolled multi-row builds, the scalar, matrix-core and int8 matrix-core
+prompt matmuls, the expert matvecs and matmuls, embedding). The file's rows lead with an f32 scale; at upload each
+136-byte block takes a copy of it (140 bytes, 3% over the file), so every kernel's block addressing stands. The 32
+table values are kvalues_iq4nl and the same plus 4 (no value carries out of its byte), so the unpack reads IQ4_NL's
+shared pairs and adds 0x04040404 where the sub-block's scale byte has its low bit; its scale is d ((s & 254) - 127).
+Expert stacks on the host (offload) are not taken yet.
+
+**Tests:** `vulkan_raw_gguf_matmuls_match_the_dequantized_weight` (new; IQ4_KS, IQ4_XS, IQ4_NL at 1-33 tokens against
+the CPU's dequantization with the activations rounded as the kernels take them: within 1e-6 of int8-rounded for the
+matvecs, 2.5e-4 of f16-rounded for the prompt matmul); IQ4_KS added to the expert-stack and GLU-matvec tests. Break
+probes: the +4 table half dropped reads 3.5e-2, a scale's low bit kept in it 9.8e-3, both failing (the first draft of
+the test, by cosine, caught the first only at 0.99921 against 0.9995 and passed the second).
+
+**Measured:** recipe A + DFlash 2 (q4k, 7 drafts), steady greedy 600 tokens, 8192 context: Vulkan 33.6 tok/s at a
+22.2 GB peak (accept len ~3.1), CUDA 87.4 at 20.0 GB (len ~2.8), same binary. Greedy text leaves CUDA's after 80
+characters; Qwen3-8B Q4_K_M, long supported on both, leaves it after 66, so that is the backends' rounding.
+
+The unrolled multi-row matvecs (#1214) end to end, the same binary built with them off, alternated twice: on
+34.6 / 33.3, off 33.9 / 33.8 tok/s, greedy text identical. Level: the 7-10% they save on 8-row matvecs is not where
+this decode's time goes. The 2.6x gap to CUDA is the next question (a `VULKAN_KIT_PROFILE` run of a verify step).
