@@ -946,6 +946,20 @@ impl Recorder<'_> {
     }
 
     pub fn mat_vec_exact(&self, op: &MatVecExact<'_>) -> Result<()> {
+        self.mat_vec_exact_on(
+            &self.context.kernels.mat_vec_exact_q8_0,
+            EXACT_LANES_PER_BLOCK,
+            op,
+        )
+    }
+
+    // `mat_vec_exact` on `pipeline`, a build of its shader taking a block in `lanes` threads (variants compare on it)
+    pub(crate) fn mat_vec_exact_on(
+        &self,
+        pipeline: &crate::kit::Pipeline,
+        lanes: usize,
+        op: &MatVecExact<'_>,
+    ) -> Result<()> {
         if op.x_rows == 0 || op.x_rows > MatVecExact::MAX_ROWS || !op.cols.is_multiple_of(32) {
             return Err(Error::Invalid(format!(
                 "an exact Q8_0 matvec of {} rows of {} columns",
@@ -969,7 +983,7 @@ impl Recorder<'_> {
         ])?;
         bytes.extend_from_slice(&scale.unwrap_or(0.0).to_bits().to_le_bytes());
         // short rows share a workgroup: as many as leave each the threads its blocks take, whole subgroups of any device
-        let row_threads = (op.cols / 32 * EXACT_LANES_PER_BLOCK).next_power_of_two();
+        let row_threads = (op.cols / 32 * lanes).next_power_of_two();
         let group_rows =
             (EXACT_THREADS / row_threads.max(EXACT_MIN_ROW_THREADS)).clamp(1, EXACT_MAX_GROUP_ROWS);
         bytes.extend(words(&[group_rows])?);
@@ -980,7 +994,7 @@ impl Recorder<'_> {
             || format!("m={}+{rows2} n={} k={}", op.rows, op.x_rows, op.cols),
             all * op.cols * op.x_rows,
         );
-        self.context.kernels.mat_vec_exact_q8_0.dispatch(
+        pipeline.dispatch(
             self,
             &[
                 op.weights.0.buffer,

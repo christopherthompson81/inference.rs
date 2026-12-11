@@ -19,6 +19,9 @@ A Vulkan compute runtime for writing and measuring kernels, with the defaults CU
 - **Comparing** (also `bench`): `Bench::compare` times variants in alternated rounds, checks each against a reference,
   runs break probes (a mutation its check must catch), logs clocks, temperature and what slowed them (`nvidia-smi` on
   NVIDIA), and flags variants recorded with different barriers, which can look faster for that alone.
+- **Variants without a rebuild** (also `bench`): `compile` runs `glslc` on a shader with defines now, and
+  `Bench::pipeline` builds the result, so a kernel variant is a define. `Compare::serial` makes each repetition wait for
+  the last, as dependent work does, where independent repetitions would overlap.
 - **Compiled statistics** beside each timing: with `VULKAN_KIT_STATISTICS` set, pipelines carry the driver's
   statistics (registers, local and shared memory on NVIDIA), and a comparison lists each variant's pipelines with them.
 

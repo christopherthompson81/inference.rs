@@ -39,7 +39,10 @@ const uint THREADS = 256;
 const uint MAX_M = 8;
 const uint QK = 32;
 const uint BLOCK_U16 = 17;
-const uint LANES_PER_BLOCK = 4;
+// threads a block (1, 2, 4 or 8); the host's EXACT_LANES_PER_BLOCK matches it
+#ifndef LANES_PER_BLOCK
+#define LANES_PER_BLOCK 4
+#endif
 const uint LANE_VEC4S = QK / 4 / LANES_PER_BLOCK;
 const uint MAX_SUBGROUPS = THREADS / 8;
 

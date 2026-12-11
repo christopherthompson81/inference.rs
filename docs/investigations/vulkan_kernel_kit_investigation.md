@@ -3,7 +3,7 @@
 The runs behind `crates/vulkan-kernel-kit`, the Vulkan kernel development framework proposed in
 `docs/proposals/vulkan_kernel_framework.md`. Its phases are that document's; each run says which phase it serves.
 
-## Run 1 - 2026-12-10 19:30
+## Run 1 - 2026-12-10 19:00 (approximate; merged 19:17)
 
 Phase 1 (extract). Question: does `inference-vulkan` run unchanged on a runtime crate that knows nothing about
 inference, and does the extra layer cost anything?
@@ -51,7 +51,7 @@ Greedy text byte-identical. The first decode read 2.3% low on `kit` in both roun
 Level: the first-decode gap was run-to-run spread (decode replays captured steps, so the wrapper's recording costs
 barely enter it). Phase 1 is done by the proposal's measure; next is phase 2 (measurement and harness).
 
-## Run 2 - 2026-12-10 21:00
+## Run 2 - 2026-12-10 19:25
 
 Phase 2, R1.1 and R1.3. Question: can the kit time a kernel without the old profiler's ~3 us per-dispatch floor, and
 measure the device's peaks to read that time against?
@@ -107,7 +107,7 @@ ones sit on the floor (256 rows: 5.2 us, of which ~1 us a dispatch).
 pairs with clock and throttle logging, correctness against a reference, break probes) and R1.6's statistics beside
 each timing.
 
-## Run 3 - 2026-12-10 22:15
+## Run 3 - 2026-12-10 19:41
 
 Phase 2, R2 (the harness). Question: can one command do what Run 67 of the Qwen4 log took a dozen probe builds for
 (is the exact Q8_0 matvec slow, against what, and is the comparison fair), and does the harness catch the traps those
@@ -166,7 +166,7 @@ Findings:
 `scripts/local_ci.sh --vulkan`: 111 of 111. Left in phase 2: R1.6's compiler statistics beside each variant's timing,
 and the success replay of Runs 65, 67 and 68-70.
 
-## Run 4 - 2026-12-10 23:30
+## Run 4 - 2026-12-10 19:54
 
 Phase 2, R1.6. Question: can each variant's timing carry the compiler's view of its kernels (registers, spills, shared
 memory) without a second device build, and is Run 3's int8 timing fair once its quantize is paid?
@@ -213,3 +213,76 @@ Findings:
   ratio is the fair part.
 
 `scripts/local_ci.sh --vulkan`: 112 of 112 (the statistics test added). Left in phase 2: the success replay.
+
+## Run 5 - 2026-12-10 20:03
+
+The proposal's success replay. Question: do Runs 67, 68 and 70 of the Qwen4 speed log (the exact matvec's layout, the
+GLU's fused int8 tail, copies beside kernels) reach the same conclusions through the kit, and how much faster?
+
+Added for it: `kit::compile` (runtime `glslc`, defines and the source's include directory) and `Bench::pipeline` (a
+variant pipeline from that SPIR-V, destroyed with the bench), so a variant is a define, not a probe build;
+`Compare::serial` (a barrier after each repetition, as a decode step's next layer waits); in `inference-vulkan`,
+`LANES_PER_BLOCK` as a define in `mat_vec_exact_q8_0.comp` with `mat_vec_exact_on` dispatching any build of it, and
+`glu_mat_vec_fused(op, false)` for the unfused GLU.
+
+Run 67, `replay_exact_matvec_lanes_a_block` (2.4 s, `VULKAN_KIT_STATISTICS=1`):
+```
+Q8_0 exact 8192 x 256 (16 copies):
+  mat_vec_exact_q8_0, 8 lanes       9.62 us  x1.000   33 registers
+  mat_vec_exact_q8_0, 4 lanes       6.82 us  x0.709   39 registers
+  mat_vec_exact_q8_0, 2 lanes       6.59 us  x0.686   35 registers
+  mat_vec_exact_q8_0, 1 lanes       8.92 us  x0.928   34 registers
+  as shipped                        6.83 us  x0.710
+  as shipped, activations shifted (break probe, error 1.840e0)
+Q8_0 exact 260 x 8192 (16 copies):
+  8 lanes 8.10 us, 4 lanes 6.72 (x0.829), 2 lanes 7.03 (x0.869), 1 lane 9.49 (x1.172), as shipped 6.72
+```
+Same conclusion: 4 lanes a block, the shipped build; 2 is a wash (better on the short rows, worse on the long), 1 lane
+loses on both. All match the CPU within 1.5e-7, none spills. Run 67's figures carried the profiler's ~3.5 us floor (8
+lanes 9.6 / 8.3, 4 lanes 6.6 / 6.5); these do not, so the ratios are sharper (x0.71 / x0.83).
+
+Run 68, `replay_glu_int8_tail` (0.8 s), `serial`:
+```
+shared expert, Q8_0 GLU 2 x 512 x 2048 then down 2048 x 512:
+  GLU, int8 tail fused              9.96 us  x1.000  2.0 barriers 2.0 commands a rep, error 0
+    glu_mat_vecs_q8_0_q8: 63 registers, 272 B shared; mat_vecs_q8_0: 67 registers
+  GLU, then quantize_q8_1          11.80 us  x1.184  3.0 barriers 3.0 commands a rep, error 0
+    glu_mat_vecs_q8_0: 112 registers, 512 B shared; quantize_q8_1: 63; mat_vecs_q8_0: 67
+  fused, gate and up swapped   (break probe, error 8.378e-1)
+```
+Same conclusion: the fused tail stays, 1.8 us a pair cheaper. Two traps the harness caught on the way, each the kind
+Run 68 lost time to:
+- The first version's break probe passed its check (error 0): the test's gate and up weights were byte-identical
+  (`weights` draws the same blocks every call), so swapping them changed nothing. The harness reported it; up's blocks
+  are now reversed.
+- Without `serial`, the fused pair recorded 1 barrier a repetition to the unfused pair's 2 and read 8.5 against 9.8 us:
+  its down projection reads the GLU's int8 blocks, not its float output, so the next repetition's GLU depended on
+  nothing and overlapped it. That is Run 68's "only 510 of 2040 dispatches after a barrier" overlap; the barrier-count
+  warning flagged it. Real decode's next layer waits, so the replay runs serial.
+
+Run 70, `replay_copies_beside_kernels` (kit, ~10 s; 64 MB host-to-device copies looping beside each kernel, 3
+alternated rounds, medians):
+```
+read 256 MB, alone: 294.2 us (x1.00)
+read 256 MB, copies on a compute queue: 4857.2 us (x16.51), copies 11.8 GB/s
+read 256 MB, copies on the transfer queue: 304.8 us (x1.04), copies 11.9 GB/s
+fma, alone: 3833.4 us (x1.00)
+fma, copies on a compute queue: 8821.3 us (x2.30), copies 7.6 GB/s
+fma, copies on the transfer queue: 3849.5 us (x1.00), copies 12.0 GB/s
+```
+Same conclusion, starker: a copy on a compute queue takes the SMs from the kernels beside it (Run 70 saw 1.3-2.9x on
+`moe_sort` and the matmuls, with copies only part of the time); on the transfer queue it costs them 0-4% at the same
+~12 GB/s (PCIe gen 3).
+
+Time to the conclusions, from git (the Qwen4 log's run headings are not wall-clock times: its Runs 65-71 landed in
+commits from 2026-12-09 22:38 to 2026-12-10 12:17):
+- Runs 65-68 (bookkeeping pass, exact matvec, GLU tail): after 66b4e1135 (12-09 22:38) to 103dcecf4 (12-10 08:56),
+  about 10 h of wall clock across a night, the matvec and GLU probes a build each.
+- Runs 69-70 (prefill staging): 103dcecf4 (08:56) to 810c8edb9 (09:59), about 1 h, mostly whole-model runs.
+- The replay: the three tests and the kit's compile/pipeline/serial written in ~20 min (19:54 to 20:06 here, with the
+  kit's phases 1-2 already in place); running all three takes ~13 s, against a rebuild and a model run a probe before.
+
+Not replayed: Run 65's bookkeeping and Run 69's host-pass bound. Both are whole-model questions (a throwaway build
+dropping a pass, end-to-end tok/s); the kit times kernels, not a model's step.
+
+`scripts/local_ci.sh --vulkan`: 112 of 112.

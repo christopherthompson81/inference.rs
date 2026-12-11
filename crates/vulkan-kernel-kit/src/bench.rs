@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use crate::{Buffer, Device, Pipeline, PipelineCache, PipelineSpec, Recorder, Result, Timer};
+use crate::{
+    Buffer, Device, Error, Pipeline, PipelineCache, PipelineSpec, Recorder, Result, Timer,
+};
 
 mod shaders {
     include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
@@ -51,6 +53,44 @@ pub struct Bench {
     copy: Pipeline,
     read: Pipeline,
     fma: Pipeline,
+    // variants built by `pipeline`, destroyed with the bench
+    variants: std::sync::Mutex<Vec<Arc<Pipeline>>>,
+}
+
+/// Where [`compile`] finds `glslc`: this variable, else `glslc` on the path.
+pub const GLSLC_ENV: &str = "GLSLC";
+const TARGET_ENV: &str = "--target-env=vulkan1.2";
+
+/// `source` compiled to SPIR-V by `glslc` now, with `defines` (`-DNAME=VALUE`, or `-DNAME` where the value is empty)
+/// and the source's directory on the include path: a kernel variant for [`Bench::pipeline`] without rebuilding.
+pub fn compile(source: &std::path::Path, defines: &[(&str, &str)]) -> Result<Vec<u8>> {
+    let glslc = std::env::var(GLSLC_ENV).unwrap_or_else(|_| "glslc".into());
+    let mut command = std::process::Command::new(&glslc);
+    command.args([TARGET_ENV, "-O", "-Werror"]);
+    if let Some(dir) = source.parent() {
+        command.arg("-I").arg(dir);
+    }
+    for (name, value) in defines {
+        command.arg(if value.is_empty() {
+            format!("-D{name}")
+        } else {
+            format!("-D{name}={value}")
+        });
+    }
+    let out = command
+        .arg(source)
+        .arg("-o")
+        .arg("-")
+        .output()
+        .map_err(|err| Error::Invalid(format!("{glslc}: {err}")))?;
+    if !out.status.success() {
+        return Err(Error::Invalid(format!(
+            "{glslc} on {} with {defines:?}: {}",
+            source.display(),
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok(out.stdout)
 }
 
 impl Bench {
@@ -76,7 +116,33 @@ impl Bench {
             copy,
             read,
             fma,
+            variants: std::sync::Mutex::default(),
         })
+    }
+
+    /// A pipeline from `spirv` (as [`compile`] gives it) over `bindings` storage buffers and `push_bytes` of push
+    /// constants, destroyed with the bench. Its SPIR-V and name live as long as the process: variants are few.
+    pub fn pipeline(
+        &self,
+        spirv: Vec<u8>,
+        bindings: usize,
+        push_bytes: u32,
+        name: impl Into<String>,
+    ) -> Result<Arc<Pipeline>> {
+        let spirv: &'static [u8] = Box::leak(spirv.into_boxed_slice());
+        let name: &'static str = Box::leak(name.into().into_boxed_str());
+        let cache = PipelineCache::open(&self.device)?;
+        let built = cache.build_all(
+            &self.device,
+            &[PipelineSpec::new(spirv, bindings, push_bytes, name)],
+        );
+        cache.finish(&self.device);
+        let pipeline = Arc::new(built?.pop().expect("a pipeline a spec"));
+        self.variants
+            .lock()
+            .expect("variant list lock")
+            .push(pipeline.clone());
+        Ok(pipeline)
     }
 
     /// The device it measures.
@@ -199,6 +265,9 @@ impl Drop for Bench {
             for pipeline in [&self.empty, &self.copy, &self.read, &self.fma] {
                 pipeline.destroy(self.device.raw());
             }
+            for pipeline in self.variants.get_mut().expect("variant list lock").iter() {
+                pipeline.destroy(self.device.raw());
+            }
         }
     }
 }
@@ -236,6 +305,120 @@ mod tests {
         let summary = sample.pipelines[0].1.first().map(Executable::summary);
         eprintln!("bench_empty: {summary:?}");
         assert!(summary.is_some_and(|s| !s.is_empty()));
+        Ok(())
+    }
+
+    // Run 70 of the Qwen4 speed log through the kit: host-to-device copies (as staging uncached experts does) running
+    // beside a memory-bound and a compute-bound kernel, on another compute queue and on the transfer queue, against
+    // the kernels alone; alternated rounds
+    #[test]
+    #[ignore = "benchmark"]
+    fn replay_copies_beside_kernels() -> Result<()> {
+        let device = match Device::new() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        const STAGED_BYTES: usize = 64 << 20;
+        const ROUNDS: usize = 3;
+        const REPS: usize = 40;
+        if device.streams() < 2 {
+            eprintln!("skipping: one compute queue");
+            return Ok(());
+        }
+        let bench = Bench::new(&device)?;
+        let host = Arc::new(Buffer::host(&device, STAGED_BYTES)?);
+        let staged = Arc::new(Buffer::new(&device, STAGED_BYTES)?);
+        let src = Arc::new(Buffer::new(&device, READ_BYTES)?);
+        let sink = Arc::new(Buffer::new(&device, COPY_BYTES)?);
+        let read = |r: &Recorder<'_>, _| {
+            bench.read.dispatch(
+                r,
+                &[src.buffer, sink.buffer],
+                &push_bytes(&[(READ_BYTES / 16) as u32, NEVER]),
+                [STREAM_GROUPS, 1, 1],
+            );
+            r.retain(src.clone());
+            r.retain(sink.clone());
+            Ok(())
+        };
+        let fma = |r: &Recorder<'_>, _| {
+            bench.fma.dispatch(
+                r,
+                &[sink.buffer],
+                &push_bytes(&[FMA_ITERATIONS, NEVER]),
+                [FMA_GROUPS, 1, 1],
+            );
+            r.retain(sink.clone());
+            Ok(())
+        };
+        // copies on `transfer` (else another compute queue) until `stop`, the copies' GB/s returned
+        let copying = |transfer: bool, stop: &std::sync::atomic::AtomicBool| -> Result<f64> {
+            let _scope = if transfer {
+                device.transfer_scope(1)
+            } else {
+                device.stream_scope(1)
+            };
+            let (start, mut bytes) = (std::time::Instant::now(), 0usize);
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                device.submit(|r| {
+                    r.copy(host.buffer, 0, staged.buffer, 0, STAGED_BYTES as u64);
+                    r.retain(host.clone());
+                    r.retain(staged.clone());
+                    Ok(())
+                })?;
+                bytes += STAGED_BYTES;
+            }
+            Ok(bytes as f64 / start.elapsed().as_secs_f64() / 1e9)
+        };
+        type Kernel<'k> = &'k dyn Fn(&Recorder<'_>, usize) -> Result<()>;
+        let kernels: [(&str, Kernel<'_>); 2] = [("read 256 MB", &read), ("fma", &fma)];
+        for (name, kernel) in kernels {
+            let mut times = [const { Vec::new() }; 3];
+            let mut copy_gbps = [0.0; 3];
+            for round in 0..ROUNDS {
+                for mode in 0..3 {
+                    let mode = if round % 2 == 0 { mode } else { 2 - mode };
+                    let stop = std::sync::atomic::AtomicBool::new(false);
+                    let (ns, gbps) = std::thread::scope(|scope| -> Result<(f64, f64)> {
+                        let background =
+                            (mode > 0).then(|| scope.spawn(|| copying(mode == 2, &stop)));
+                        let ns = bench.time(2, REPS, |r, i| kernel(r, i));
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let gbps = background
+                            .map(|b| b.join().expect("copy thread"))
+                            .transpose()?
+                            .unwrap_or(0.0);
+                        Ok((ns?, gbps))
+                    })?;
+                    times[mode].push(ns);
+                    copy_gbps[mode] = gbps;
+                }
+            }
+            let median = |v: &mut Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            let alone = median(&mut times[0]);
+            for (mode, label) in [
+                "alone",
+                "copies on a compute queue",
+                "copies on the transfer queue",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let ns = median(&mut times[mode]);
+                eprintln!(
+                    "{name}, {label}: {:.1} us (x{:.2}), copies {:.1} GB/s",
+                    ns / 1e3,
+                    ns / alone,
+                    copy_gbps[mode]
+                );
+            }
+        }
         Ok(())
     }
 
@@ -329,6 +512,7 @@ mod tests {
             warmup: 2,
             reps: 8,
             tolerance: 0.0,
+            serial: false,
         };
         let comparison = bench.compare(&mut variants, &opts)?;
         eprint!("{comparison}");
