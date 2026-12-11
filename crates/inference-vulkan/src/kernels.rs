@@ -1208,12 +1208,74 @@ pub enum BlockType {
     /// an f16 scale and 32 nibbles as indices into IQ4XS's 16-entry nonlinear table
     IQ4NL,
     /// 256 values as indices into IQ4NL's table or its +4 shift (a bit a 32), a 7-bit scale per 32 under an f32 row
-    /// scale, the row's scale copied into each block at upload
+    /// scale; uploaded in groups of [`IQ4_KS_GROUP_ROWS`] rows ([`iq4_ks_groups`])
     IQ4KS,
 }
 
+/// The rows of one group of an uploaded IQ4_KS matrix; its row count is padded to a multiple.
+pub const IQ4_KS_GROUP_ROWS: usize = 16;
+// an IQ4_KS file row: its f32 scale, then 136-byte blocks of 8 scale bytes and 128 nibble bytes
+const IQ4_KS_ROW_SCALE_BYTES: usize = 4;
+const IQ4_KS_FILE_BLOCK_BYTES: usize = 136;
+const IQ4_KS_SCALES: usize = 8;
+// a 32-value block's nibble bytes
+const IQ4_KS_SUB_BYTES: usize = 16;
+
+/// `experts` IQ4_KS matrices of `rows x cols` as a GGUF file stores them, in the layout the kernels read: per group of
+/// [`IQ4_KS_GROUP_ROWS`] rows (the last padded with zero rows), the rows' f32 scales, then per 32-value block the rows'
+/// scale bytes and the rows' 16 nibble bytes each.
+pub fn iq4_ks_groups(file: &[u8], experts: usize, rows: usize, cols: usize) -> Vec<u8> {
+    let supers = cols / BlockType::IQ4KS.block_values();
+    let file_row = IQ4_KS_ROW_SCALE_BYTES + supers * IQ4_KS_FILE_BLOCK_BYTES;
+    let mut out = Vec::with_capacity(experts * BlockType::IQ4KS.matrix_bytes(rows, cols));
+    for matrix in file.chunks_exact(rows * file_row).take(experts) {
+        for group in 0..rows.div_ceil(IQ4_KS_GROUP_ROWS) {
+            let row_at = |r: usize| {
+                let row = group * IQ4_KS_GROUP_ROWS + r;
+                (row < rows).then(|| &matrix[row * file_row..][..file_row])
+            };
+            for r in 0..IQ4_KS_GROUP_ROWS {
+                match row_at(r) {
+                    Some(row) => out.extend_from_slice(&row[..IQ4_KS_ROW_SCALE_BYTES]),
+                    None => out.extend_from_slice(&[0; IQ4_KS_ROW_SCALE_BYTES]),
+                }
+            }
+            for b in 0..supers * IQ4_KS_SCALES {
+                let block = |row: &[u8]| -> (u8, [u8; IQ4_KS_SUB_BYTES]) {
+                    let at = IQ4_KS_ROW_SCALE_BYTES + b / IQ4_KS_SCALES * IQ4_KS_FILE_BLOCK_BYTES;
+                    let nibbles = at + IQ4_KS_SCALES + b % IQ4_KS_SCALES * IQ4_KS_SUB_BYTES;
+                    let mut q = [0; IQ4_KS_SUB_BYTES];
+                    q.copy_from_slice(&row[nibbles..][..IQ4_KS_SUB_BYTES]);
+                    (row[at + b % IQ4_KS_SCALES], q)
+                };
+                let blocks: Vec<_> = (0..IQ4_KS_GROUP_ROWS)
+                    .map(|r| row_at(r).map_or((0, [0; IQ4_KS_SUB_BYTES]), block))
+                    .collect();
+                out.extend(blocks.iter().map(|&(scale, _)| scale));
+                for (_, q) in &blocks {
+                    out.extend_from_slice(q);
+                }
+            }
+        }
+    }
+    out
+}
+
 impl BlockType {
-    /// The bytes of one stored block.
+    /// The bytes a `rows x cols` matrix of the type takes as uploaded.
+    pub fn matrix_bytes(self, rows: usize, cols: usize) -> usize {
+        match self {
+            Self::IQ4KS => {
+                let supers = cols / self.block_values();
+                rows.div_ceil(IQ4_KS_GROUP_ROWS)
+                    * IQ4_KS_GROUP_ROWS
+                    * (IQ4_KS_ROW_SCALE_BYTES + supers * IQ4_KS_FILE_BLOCK_BYTES)
+            }
+            _ => rows * cols / self.block_values() * self.block_bytes(),
+        }
+    }
+
+    /// The bytes of one stored block (IQ4_KS's without its row's scale: see [`BlockType::matrix_bytes`]).
     pub fn block_bytes(self) -> usize {
         match self {
             Self::Q8_0 => 34,
@@ -1229,7 +1291,7 @@ impl BlockType {
             Self::Q3K => 110,
             Self::MXFP4 => 18,
             Self::IQ4NL => 18,
-            Self::IQ4KS => 140,
+            Self::IQ4KS => 136,
         }
     }
 
@@ -1372,8 +1434,7 @@ impl Recorder<'_> {
         let fits = op.vocab > 0
             && op.cols.is_multiple_of(op.ty.block_values())
             && op.weights.offset().is_multiple_of(2)
-            && op.weights.bytes()
-                >= op.vocab * op.cols / op.ty.block_values() * op.ty.block_bytes()
+            && op.weights.bytes() >= op.ty.matrix_bytes(op.vocab, op.cols)
             && op.y.len() / 4 >= op.count * op.cols;
         if !fits {
             return Err(Error::Invalid(format!(
@@ -1610,7 +1671,7 @@ impl Recorder<'_> {
     pub(crate) fn mat_vec_routed(&self, op: &MatVec<'_>, matrix_cores: bool) -> Result<()> {
         let fits = op.cols.is_multiple_of(op.ty.block_values())
             && op.weights.offset().is_multiple_of(2)
-            && op.weights.bytes() >= op.rows * op.cols / op.ty.block_values() * op.ty.block_bytes()
+            && op.weights.bytes() >= op.ty.matrix_bytes(op.rows, op.cols)
             && op.x.len() / 4 >= op.x_offset + op.x_rows * op.cols
             && op.y.len() / 4 >= op.y_offset + op.x_rows * op.rows
             && op.x_rows > 0;
@@ -1881,8 +1942,7 @@ impl Recorder<'_> {
         matrix_cores: bool,
     ) -> Result<()> {
         let weight_fits = |w: &Arc<dyn Bound>| {
-            w.offset().is_multiple_of(2)
-                && w.bytes() >= op.rows * op.cols / op.ty.block_values() * op.ty.block_bytes()
+            w.offset().is_multiple_of(2) && w.bytes() >= op.ty.matrix_bytes(op.rows, op.cols)
         };
         let fits = op.cols.is_multiple_of(op.ty.block_values())
             && weight_fits(op.gate)
@@ -2074,7 +2134,17 @@ mod tests {
     }
 
     fn len(ty: BlockType, rows: usize, cols: usize) -> usize {
-        rows * cols / ty.block_values() * ty.block_bytes()
+        ty.matrix_bytes(rows, cols)
+    }
+
+    // every row scale of an uploaded IQ4_KS matrix (its groups' headers) set to `d`
+    fn iq4_ks_row_scales(bytes: &mut [u8], rows: usize, cols: usize, d: f32) {
+        let group = BlockType::IQ4KS.matrix_bytes(IQ4_KS_GROUP_ROWS, cols);
+        for header in bytes[..BlockType::IQ4KS.matrix_bytes(rows, cols)].chunks_exact_mut(group) {
+            for scale in header[..4 * IQ4_KS_GROUP_ROWS].as_chunks_mut::<4>().0 {
+                *scale = d.to_le_bytes();
+            }
+        }
     }
 
     // random blocks of `ty` with small finite scales
@@ -2097,6 +2167,10 @@ mod tests {
     // `weights`, with the scales the int8 matvecs read finite: Q4_K's dmin, Q6_K's trailing d, IQ4_KS's f32 row scale
     fn matvec_weights(ty: BlockType, bytes: &mut [u8], rows: usize, cols: usize) {
         weights(ty, bytes, rows, cols);
+        if ty == BlockType::IQ4KS {
+            iq4_ks_row_scales(bytes, rows, cols, 0.001);
+            return;
+        }
         for block in bytes[..len(ty, rows, cols)].chunks_exact_mut(ty.block_bytes()) {
             let d = 0.001 + f32::from(block[4] % 100) * 1e-5;
             match ty {
@@ -2107,7 +2181,6 @@ mod tests {
                     let at = block.len() - 2;
                     block[at..].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
                 }
-                BlockType::IQ4KS => block[..4].copy_from_slice(&d.to_le_bytes()),
                 _ => {}
             }
         }
@@ -3015,7 +3088,7 @@ mod tests {
             (5120, 17408, false),
             (6144, 5120, false),
         ] {
-            let len = rows * cols / ty.block_values() * ty.block_bytes();
+            let len = ty.matrix_bytes(rows, cols);
             let copies = ROTATED_BYTES.div_ceil(len).clamp(2, 8);
             let mut bytes = vec![0u8; len];
             let mut state = 0x2545_f491u32;
@@ -3025,9 +3098,7 @@ mod tests {
                 state ^= state << 5;
                 *b = (state >> 8) as u8;
             });
-            for block in bytes.chunks_exact_mut(ty.block_bytes()) {
-                block[..4].copy_from_slice(&0.001f32.to_le_bytes());
-            }
+            iq4_ks_row_scales(&mut bytes, rows, cols, 0.001);
             let weights: Vec<Arc<dyn Bound>> = (0..copies)
                 .map(|_| {
                     Buffer::with_bytes(context.device(), &bytes)
@@ -3140,15 +3211,13 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/mul_mvc_iq4_ks.comp");
         let bench = crate::kit::Bench::new(context.device())?;
         for (rows, cols) in [(17408, 5120), (5120, 17408)] {
-            let len = rows * cols / ty.block_values() * ty.block_bytes();
+            let len = ty.matrix_bytes(rows, cols);
             let copies = ROTATED_BYTES.div_ceil(len).clamp(2, 8);
             let mut bytes = vec![0u8; len];
             for (i, b) in bytes.iter_mut().enumerate() {
                 *b = (i * 131 % 251) as u8;
             }
-            for block in bytes.chunks_exact_mut(ty.block_bytes()) {
-                block[..4].copy_from_slice(&0.001f32.to_le_bytes());
-            }
+            iq4_ks_row_scales(&mut bytes, rows, cols, 0.001);
             let weights: Vec<Arc<Buffer>> = (0..copies)
                 .map(|_| Buffer::with_bytes(context.device(), &bytes).map(Arc::new))
                 .collect::<Result<_>>()?;
@@ -3261,14 +3330,18 @@ mod tests {
             })
             .collect::<Result<_>>()?;
         for (rows, cols) in [(17408, 5120), (5120, 17408), (10240, 5120)] {
-            let len = rows * cols / ty.block_values() * ty.block_bytes();
+            let len = ty.matrix_bytes(rows, cols);
             let copies = ROTATED_BYTES.div_ceil(len).clamp(2, 8);
             let mut bytes = vec![0u8; len];
             for (i, b) in bytes.iter_mut().enumerate() {
                 *b = (i * 131 % 251) as u8;
             }
-            for block in bytes.chunks_exact_mut(ty.block_bytes()) {
-                block[..2].copy_from_slice(&half::f16::from_f32(0.001).to_le_bytes());
+            if ty == BlockType::IQ4KS {
+                iq4_ks_row_scales(&mut bytes, rows, cols, 0.001);
+            } else {
+                for block in bytes.chunks_exact_mut(ty.block_bytes()) {
+                    block[..2].copy_from_slice(&half::f16::from_f32(0.001).to_le_bytes());
+                }
             }
             let weights: Vec<Arc<Buffer>> = (0..copies)
                 .map(|_| Buffer::with_bytes(context.device(), &bytes).map(Arc::new))
@@ -3335,7 +3408,7 @@ mod tests {
         let bench = crate::kit::Bench::new(context.device())?;
         for ty in [BlockType::IQ4KS, BlockType::Q8_0] {
             for (rows, cols) in [(17408, 5120), (5120, 17408), (10240, 5120)] {
-                let len = rows * cols / ty.block_values() * ty.block_bytes();
+                let len = ty.matrix_bytes(rows, cols);
                 let copies = ROTATED_BYTES.div_ceil(len).clamp(2, 8);
                 let mut bytes = vec![0u8; len];
                 let mut state = 0x2545_f491u32;

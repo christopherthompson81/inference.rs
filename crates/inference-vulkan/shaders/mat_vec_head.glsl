@@ -34,7 +34,8 @@ layout(std430, binding = 4) readonly buffer W2 { uint16_t w2[]; };
 // which weight the type's reads take: set to a constant before each unpack, so it folds once inlined
 uint wsel = 0;
 #define W16(at) (wsel == 0u ? w[at] : w2[at])
-#define W16_SELECT
+#define W2_WIDE
+#define W2_BINDING 4
 #endif
 // the kit's diagnose probes (timing only): weights and activations from their indices, outputs never written
 #if defined(PROBE_NO_W) && !defined(GLU)

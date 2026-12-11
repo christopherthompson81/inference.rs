@@ -12,7 +12,9 @@ mod shaders {
 }
 
 pub use context::{Context, MatrixCores, NO_CM2_ENV, NO_INT8_CM_ENV, Recorder};
-pub use kernels::{BlockType, Embed, GluMatVec, MATVEC_MAX_ROWS, MatVec};
+pub use kernels::{
+    BlockType, Embed, GluMatVec, IQ4_KS_GROUP_ROWS, MATVEC_MAX_ROWS, MatVec, iq4_ks_groups,
+};
 pub use map::{Half, MAX_DIMS, Map, MapOp, Operand};
 pub use ops::{
     AddRmsNorm, At, BiasedDecode, CacheShape, Conv2d, ConvStep, CopyRows, DepthMix, ExactSecond,
