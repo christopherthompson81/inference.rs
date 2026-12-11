@@ -2176,3 +2176,66 @@ IQ4_KS 1024 rows stays at ~4.5 us. Alternated four pairs: 51.0 / 48.4 / 50.1 / 4
 (from 4) and 6144 x 5120 at 68.5 (from 62): the threshold keeps those at 2.
 
 **Next:** the vocab at 8 rows is still 1.5x CUDA's 1372 us, now about 500 GB/s.
+
+### Run 83 - 2026-12-11 06:41 (desktop: RTX 3090)
+
+**Question:** would an int8 tensor-core kernel close the 8-row Q6_K vocab gap (2040 us against CUDA's 1372)?
+
+**Before building it:** the 3090's int8 cooperative-matrix shapes are 16x8x32 and 16x16x32 only (kit
+`cooperative_matrix_shapes`), while Q6_K's scale changes every 16 values; and each 16-value step's 16 x 8 int32 tile
+needs a per-row, per-token scale, which KHR's opaque fragments only take through shared memory (cm2 through a
+per-element callback). At 8 tokens that scaling is about as much work as the dp4a dots it replaces; CUDA's kernel has
+int8 MMA at k=16 and scales its accumulator registers directly. So first: where does the int8 kernel's time go?
+
+**Change:** the multi-row int8 matvec honours the kit's probes (`PROBE_NO_W` through `W16`, `PROBE_NO_X` through
+`XQ`/`XS`, `PROBE_NO_Y` on the write); new ignored bench `diagnose_multi_mat_vec` at 4 weight rows a workgroup.
+
+**Found (GPU to itself):**
+
+| shape, 8 rows | time | read share | no weights | no activations | no writes |
+|---|---|---|---|---|---|
+| Q6_K 248320 x 5120 | 1992 us | 58% | -46% | -32% | +1% |
+| IQ4_KS 5120 x 6144 | 50.0 us | 38% | -17% | -20% | -1% |
+
+Verdicts: the vocab is latency-bound on weight reads, the IQ4_KS shape on activation reads. Q6_K's unpack reads 32
+values as 35 16-bit loads (its 210-byte blocks are 2-byte aligned), and every block's high-bit bytes are read by 4
+threads and its low nibbles by 2.
+
+**Implies:** a tensor-core kernel attacks only the activation third, and pays its scaling against it: not built.
+The larger lever is the Q6_K weight reads: wider loads need 4-byte-aligned blocks (212 bytes, padded at upload as
+IQ4_KS's are transformed), which every Q6_K kernel's addressing would follow.
+
+## Run 84 - 2026-12-11 07:33
+
+**Question:** Run 83 found the 8-row Q6_K vocab matvec (248320 x 5120, 2040 us against CUDA's 1372) bound on its
+weight reads, 35 16-bit loads per 32 values. Do 32-bit word reads, or more warps resident, close the gap? And does
+an int8 tensor-core path at Ampere's native K = 16 exist on this driver (kit Run 19)?
+
+**Tried** (`multi_mat_vec_rows_compare` with extra builds, RTX 3090, VULKAN_KIT_STATISTICS=1):
+- `WIDE_LOADS`: the Q6_K unpack reads ql and qh as nine aligned 32-bit words, shifted by the block's half-word
+  offset (a select, no divergence), in place of 16 16-bit loads each.
+- `ROW_SUBGROUPS`: 2, 4 or 8 independent subgroups a workgroup, each on 4 rows of its own and writing its sums
+  straight out (no shared reduction), so the SM's workgroup cap stops limiting resident warps.
+
+| build | Q6_K 248320 x 5120, 8 rows | registers |
+|---|---|---|
+| 2 rows | 2765 us | 92 |
+| 4 rows (shipped) | 2078 us | 126 |
+| 4 rows, wide loads | 2135 us | 124 |
+| 4 rows x 2 subgroups | 2463 us | |
+| 4 rows x 4 subgroups | 2467 us | |
+| 4 rows x 8 subgroups | 2517 us | |
+
+Subgroups a workgroup also lost on IQ4_KS (1024 x 5120: 28.6 -> 30.2-32.8 us; 5120 x 6144: 50.5 -> 52.2 us),
+Q4_K and the 64-thread Q8_0 build (which they also break: error 1.5e-7, so they don't fit that build as written).
+
+Kit Run 19: int8 cooperative matrices at K = 16 (16x8x16, 16x16x16) build on driver 620.70.10 but compute zeros;
+cooperative matrix 2's flexible sizes keep int8 at K = 32.
+
+**Implies:** the wide reads cost as much as the 16-bit ones did. The load count was not the bound: the 16-bit loads
+coalesce across lanes into the same transactions, and the extra shift work offsets the fewer instructions. More resident
+warps per SM did not help either, so the kernel is not starved of warps. What separates it from CUDA's
+`mmvq_tc_k_kernel` is the arithmetic per byte (one MMA covers 16 rows x 8 columns, where we do dp4a per row per
+column), and the K = 16 int8 MMA that does it is out of reach on this driver. A K = 32 cooperative-matrix version
+would need two Q6_K sub-blocks (each with its own scale) per MMA, so the scales cannot be applied after the multiply.
+Code reverted (patch kept outside the repo). The Q6_K vocab stays at the shipped 4-row build.

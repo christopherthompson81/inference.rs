@@ -36,6 +36,17 @@ uint wsel = 0;
 #define W16(at) (wsel == 0u ? w[at] : w2[at])
 #define W16_SELECT
 #endif
+// the kit's diagnose probes (timing only): weights and activations from their indices, outputs never written
+#if defined(PROBE_NO_W) && !defined(GLU)
+#define W16(at) uint16_t(uint(at) * 2654435761u >> 16)
+#endif
+#ifdef PROBE_NO_X
+#define XQ(at) uvec4(uint(at) * 2654435761u)
+#define XS(at) vec2(float(uint(at) & 7u))
+#else
+#define XQ(at) xq[at]
+#define XS(at) xs[at]
+#endif
 #ifdef Q8_OUT
 #extension GL_KHR_shader_subgroup_clustered : require
 layout(std430, binding = 5) writeonly buffer OQ { uvec4 oq[]; };
