@@ -1009,8 +1009,12 @@ mod vulkan_block_tests {
 
     // random blocks with each block's leading f16 scale small and finite
     fn blocks(ty: GgufType, rows: usize, seed: u64) -> Vec<u8> {
+        blocks_of(ty, rows, COLS, seed)
+    }
+
+    fn blocks_of(ty: GgufType, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
         let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let mut bytes: Vec<u8> = (0..rows * ty.row_bytes(COLS).expect("whole blocks"))
+        let mut bytes: Vec<u8> = (0..rows * ty.row_bytes(cols).expect("whole blocks"))
             .map(|_| {
                 state = state
                     .wrapping_mul(6364136223846793005)
@@ -1020,7 +1024,7 @@ mod vulkan_block_tests {
             .collect();
         // ik's row-scaled types: an f32 scale leading each row, any block bytes after it
         if ty.has_row_scale() {
-            let row_bytes = ty.row_bytes(COLS).expect("whole blocks");
+            let row_bytes = ty.row_bytes(cols).expect("whole blocks");
             for (i, row) in bytes.chunks_exact_mut(row_bytes).enumerate() {
                 row[..4]
                     .copy_from_slice(&(0.0005 + 0.0002 * f32::from((i % 5) as u8)).to_le_bytes());
@@ -1210,6 +1214,45 @@ mod vulkan_block_tests {
             assert!(
                 inference_quant::try_fused_gate_up_vulkan(&prompt, &**gate, &**up, G::Silu)?
                     .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    // the GLU past the verify matvec on matrix cores' weight size (IQ4_KS, 6 and 8 rows): its gate and up tiles and
+    // its activation against the two projections, each on the same kernel (whose own check is the raw matmul test's)
+    #[test]
+    fn vulkan_matrix_core_glu_matvec_matches_its_projections() -> Result<()> {
+        use inference_quant::{GluActivationType as G, QuantMethod};
+        use std::sync::Arc;
+        const MVC_ROWS: usize = 8193;
+        const MVC_COLS: usize = 5120;
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let ty = GgufType::Iq4Ks;
+        let layer = |seed: u64| -> Result<Arc<dyn QuantMethod>> {
+            let raw = inference_quant::RawGgufTensor::new(
+                ty,
+                &[MVC_ROWS, MVC_COLS],
+                blocks_of(ty, MVC_ROWS, MVC_COLS, seed),
+                &vk,
+            )?;
+            Ok(Arc::new(inference_quant::GgufRawMatMul::new(raw, None)))
+        };
+        let (gate, up) = (layer(3)?, layer(4)?);
+        for (act, rows) in [(G::Silu, 6), (G::Silu, 8), (G::GeluErf, 8)] {
+            let x = Tensor::randn(0f32, 1.0, (1, rows, MVC_COLS), &vk)?;
+            let got = inference_quant::try_fused_gate_up_vulkan(&x, &*gate, &*up, act)?
+                .unwrap_or_else(|| panic!("no GLU matvec at {rows} rows"));
+            let want = inference_quant::fused_glu(&gate.forward(&x)?, &up.forward(&x)?, act)?
+                .to_device(&cpu)?;
+            let max = |t: Tensor| t.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>();
+            let (diff, scale) = (max((got.to_device(&cpu)? - &want)?)?, max(want)?);
+            assert!(
+                diff <= FUSED_TOLERANCE * scale,
+                "{act:?}, {rows} rows: {diff} of {scale}"
             );
         }
         Ok(())
