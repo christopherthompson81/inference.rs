@@ -461,6 +461,10 @@ Findings:
   an LLVM library slangc loads only for CPU targets), a build-time dependency beside glslc for anyone building the
   Vulkan feature. Shipped SPIR-V grows 3-3.5x (28-43 KB a build at -O3 against 8-9 KB from glslc), which counts
   against the embedded kernels' size.
+- Why bigger (opcode count, Q8_0 plain): Slang's 1,616 instructions against glslc's 605, 222 labels against 36 and
+  128 packed dots against 16. Not debug info: `[ForceUnroll]` unrolls in the SPIR-V (8 activation rows x 2 rows x 8
+  dots), where glslc leaves `[[unroll]]` loops rolled with a hint for the driver. With `[unroll]` (the hint) the same
+  Slang source builds to 9,224 bytes, smaller than glslc's 10,504; its speed is not yet measured.
 - Not tested: the remaining 11 block types (K-quants and i-quants, with shared lookup tables), Q8_OUT's atomics and
   clustered subgroup ops, the MoE matvecs, the cooperative-matrix prompt matmuls (Slang's `CoopMat` path on NVIDIA's
   `VK_NV_cooperative_matrix2` is the riskiest piece), and the laptop's RADV.
