@@ -172,6 +172,8 @@ pub struct Recorder<'a> {
     shape: RefCell<Option<(String, u64)>>,
     // whether a barrier went in since the last profiled dispatch: the next one waited on the ones before
     barriered: Cell<bool>,
+    // barriers recorded, for comparing variants' ordering
+    barriers: Cell<usize>,
     // the barrier the commands so far owe the next one
     owed: Cell<Option<crate::stream::Owed>>,
     hazards: RefCell<crate::stream::Hazards>,
@@ -574,6 +576,7 @@ impl Device {
             profiled: RefCell::new(std::mem::take(&mut batch.profiled)),
             shape: RefCell::new(None),
             barriered: Cell::new(false),
+            barriers: Cell::new(0),
             owed: Cell::new(batch.owed),
             hazards: RefCell::new(std::mem::take(&mut batch.hazards)),
         };
@@ -1068,6 +1071,7 @@ impl Recorder<'_> {
         };
         self.hazards.borrow_mut().clear();
         self.barriered.set(true);
+        self.barriers.set(self.barriers.get() + 1);
         let barrier = vk::MemoryBarrier::default()
             .src_access_mask(owed.access)
             .dst_access_mask(next.access);
@@ -1098,6 +1102,16 @@ impl Recorder<'_> {
         }
         self.settle(crate::stream::Owed::COMPUTE);
         self.hazards.borrow_mut().note(buffers, writes, beside_next);
+    }
+
+    /// Barriers recorded through it so far.
+    pub fn barriers(&self) -> usize {
+        self.barriers.get()
+    }
+
+    /// Commands (dispatches, copies, fills) recorded through it so far.
+    pub fn commands(&self) -> usize {
+        self.dispatches.get()
     }
 
     /// The command buffer it appends to, for commands the runtime does not wrap; follow each with

@@ -2565,6 +2565,107 @@ mod tests {
         Ok(())
     }
 
+    // Qwen4's decode matvecs over its 2048-wide hidden state: the exact Q8_0 matvec (f32 activations) against the
+    // int8-activation one, each checked against the CPU, with a break probe (activations one float off) the check
+    // must catch; weights rotated past L2
+    #[test]
+    #[ignore = "benchmark"]
+    fn exact_and_int8_matvecs_compare_at_qwen4_shapes() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        // weight copies rotated through, past any device's L2
+        const ROTATED_BYTES: usize = 64 << 20;
+        // the int8 activations' rounding, relative to the largest output
+        const TOLERANCE: f64 = 2e-2;
+        let ty = BlockType::Q8_0;
+        let bench = crate::kit::Bench::new(context.device())?;
+        for (rows, cols) in [(2048, 2048), (4096, 2048), (2048, 4096), (512, 2048)] {
+            let len = len(ty, rows, cols);
+            let copies = ROTATED_BYTES.div_ceil(len).clamp(1, 16);
+            let mut pages = Pages::new(len);
+            weights(ty, pages.bytes(), rows, cols);
+            let weights = (0..copies)
+                .map(|_| Buffer::with_bytes(context.device(), &pages.bytes()[..len]).map(Arc::new))
+                .collect::<Result<Vec<_>>>()?;
+            // one float past the row, for the probe's shifted read
+            let x: Vec<f32> = (0..=cols)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
+                .collect();
+            let expected = reference(ty, &pages.bytes()[..len], rows, cols, &x[..cols]);
+            let scale = expected.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+            let outs = (0..3)
+                .map(|_| Buffer::new(context.device(), rows * 4).map(Arc::new))
+                .collect::<Result<Vec<_>>>()?;
+            let scratch = Arc::new(Buffer::new(
+                context.device(),
+                MatVec::scratch_bytes(1, cols),
+            )?);
+            let error = |y: &Arc<Buffer>| -> Result<f64> {
+                let got = y.read_f32()?;
+                Ok(got
+                    .iter()
+                    .zip(&expected)
+                    .map(|(&g, &e)| (f64::from(g) - e).abs() / scale)
+                    .fold(0.0, f64::max))
+            };
+            let exact = |r: &Recorder<'_>, i: usize, x_at: usize, y: &Arc<Buffer>| {
+                r.mat_vec_exact(&crate::MatVecExact {
+                    rows,
+                    cols,
+                    x_rows: 1,
+                    weights: (&weights[i % copies], 0),
+                    x: (&xs, x_at),
+                    y,
+                    second: None,
+                })
+            };
+            let as_bound: Vec<Arc<dyn Bound>> = weights
+                .iter()
+                .map(|w| w.clone() as Arc<dyn Bound>)
+                .collect();
+            let mut variants = vec![
+                crate::kit::Variant::new("exact (f32 activations)", |raw, i| {
+                    exact(&context.wrap(raw), i, 0, &outs[0])
+                })
+                .checked(|| error(&outs[0])),
+                crate::kit::Variant::new("int8 activations", |raw, i| {
+                    context.wrap(raw).mat_vec(&MatVec {
+                        ty,
+                        weights: &as_bound[i % copies],
+                        rows,
+                        cols,
+                        x: &xs,
+                        x_offset: 0,
+                        y: &outs[1],
+                        y_offset: 0,
+                        x_rows: 1,
+                        scratch: &scratch,
+                    })
+                })
+                .checked(|| error(&outs[1])),
+                crate::kit::Variant::new("exact, activations shifted", |raw, i| {
+                    exact(&context.wrap(raw), i, 1, &outs[2])
+                })
+                .checked(|| error(&outs[2]))
+                .mutant(),
+            ];
+            let comparison = bench.compare(
+                &mut variants,
+                &crate::kit::Compare {
+                    tolerance: TOLERANCE,
+                    ..Default::default()
+                },
+            )?;
+            println!(
+                "Q8_0 {rows} x {cols} ({:.1} MB, {copies} copies):\n{comparison}",
+                len as f64 / 1e6
+            );
+        }
+        Ok(())
+    }
+
     // one token through a hybrid MoE's dense weights (Nemotron Lightning's: Mamba in and out, attention q and k, the
     // shared expert's up), timed in one command buffer with the weights rotated past L2, against the read roofline
     #[test]

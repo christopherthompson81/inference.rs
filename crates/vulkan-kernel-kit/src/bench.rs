@@ -32,6 +32,14 @@ pub struct Roofline {
     pub fma_tflops: f64,
 }
 
+/// One timing: GPU nanoseconds, barriers and commands a repetition.
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub ns: f64,
+    pub barriers: f64,
+    pub commands: f64,
+}
+
 /// Measuring on one device: GPU time per repetition of recorded work, the per-dispatch floor beneath it, and the
 /// device's roofline, from built-in kernels.
 pub struct Bench {
@@ -69,6 +77,11 @@ impl Bench {
         })
     }
 
+    /// The device it measures.
+    pub fn device(&self) -> &Arc<Device> {
+        &self.device
+    }
+
     /// GPU nanoseconds per repetition of what `rep` records (called with the repetition's index, to rotate inputs
     /// past the caches), over `reps` repetitions after `warmup` more, all in one command buffer on this thread's
     /// stream. The dispatches' own hazards decide the barriers between repetitions, as in real work.
@@ -78,20 +91,37 @@ impl Bench {
         reps: usize,
         mut rep: impl FnMut(&Recorder<'_>, usize) -> Result<()>,
     ) -> Result<f64> {
-        self.device.record(|r| {
+        Ok(self.sample(warmup, reps, &mut rep)?.ns)
+    }
+
+    /// [`Self::time`], with the barriers and commands a repetition records.
+    pub fn sample(
+        &self,
+        warmup: usize,
+        reps: usize,
+        rep: &mut dyn FnMut(&Recorder<'_>, usize) -> Result<()>,
+    ) -> Result<Sample> {
+        let counts = self.device.record(|r| {
             r.reset_timer(&self.timer);
             for i in 0..warmup {
                 rep(r, i)?;
             }
             r.mark(&self.timer, 0);
+            let start = (r.barriers(), r.commands());
             for i in 0..reps {
                 rep(r, warmup + i)?;
             }
+            let end = (r.barriers(), r.commands());
             r.mark(&self.timer, 1);
-            Ok(())
+            Ok((end.0 - start.0, end.1 - start.1))
         })?;
         self.device.synchronize()?;
-        Ok(self.timer.read()?[1] / reps.max(1) as f64)
+        let per = reps.max(1) as f64;
+        Ok(Sample {
+            ns: self.timer.read()?[1] / per,
+            barriers: counts.0 as f64 / per,
+            commands: counts.1 as f64 / per,
+        })
     }
 
     /// GPU nanoseconds a dispatch costs where it does nothing and each waits for the last on a barrier: what a
@@ -171,6 +201,7 @@ impl Drop for Bench {
 #[cfg(all(test, feature = "device-tests"))]
 mod tests {
     use super::*;
+    use crate::{Compare, Variant};
 
     // the device's peaks are positive and in the range of any GPU, and a dispatch's floor is microseconds at most
     #[test]
@@ -197,6 +228,92 @@ mod tests {
         assert!(roofline.read_gbps > 1.0 && roofline.read_gbps < 100_000.0);
         assert!(roofline.fma_tflops > 0.01 && roofline.fma_tflops < 10_000.0);
         assert!(floor > 0.0 && floor < 1e5, "{floor} ns");
+        Ok(())
+    }
+
+    // a copy compared with itself checks clean; a copy one word short is caught by the check; a copy into rotating
+    // outputs, which needs no barrier between repetitions, is flagged as ordered differently
+    #[test]
+    fn a_comparison_checks_probes_and_barriers() -> Result<()> {
+        let device = match Device::new() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        const BYTES: usize = 1 << 20;
+        let bench = Bench::new(&device)?;
+        let pattern: Vec<u8> = (0..BYTES).map(|i| (i * 7 % 251) as u8).collect();
+        let src = Arc::new(Buffer::with_bytes(&device, &pattern)?);
+        let outs = (0..2)
+            .map(|_| Buffer::new(&device, BYTES).map(Arc::new))
+            .collect::<Result<Vec<_>>>()?;
+        let words = (BYTES / 16) as u32;
+        let copy = |r: &Recorder<'_>, dst: &Arc<Buffer>, count: u32| {
+            bench.copy.dispatch(
+                r,
+                &[src.buffer, dst.buffer],
+                &count.to_ne_bytes(),
+                [STREAM_GROUPS, 1, 1],
+            );
+            r.retain(src.clone());
+            r.retain(dst.clone());
+        };
+        let error = |dst: &Arc<Buffer>| -> Result<f64> {
+            let got = dst.read()?;
+            Ok(got.iter().zip(&pattern).filter(|(a, b)| a != b).count() as f64)
+        };
+        let clear = |dst: &Arc<Buffer>| {
+            device.submit(|r| {
+                r.fill(dst.buffer, BYTES as u64, 0);
+                Ok(())
+            })
+        };
+        let mut variants = vec![
+            Variant::new("copy", |r, _| {
+                copy(r, &outs[0], words);
+                Ok(())
+            })
+            .checked(|| error(&outs[0])),
+            Variant::new("copy, one word short", |r, _| {
+                copy(r, &outs[1], words - 1);
+                Ok(())
+            })
+            .checked(|| error(&outs[1]))
+            .mutant(),
+            Variant::new("copy, rotating outputs", |r, i| {
+                copy(r, &outs[i % 2], words);
+                Ok(())
+            }),
+        ];
+        clear(&outs[1])?;
+        let opts = Compare {
+            rounds: 2,
+            warmup: 2,
+            reps: 8,
+            tolerance: 0.0,
+        };
+        let comparison = bench.compare(&mut variants, &opts)?;
+        eprint!("{comparison}");
+        let probes = |text: &str| {
+            comparison
+                .problems
+                .iter()
+                .filter(|p| p.contains(text))
+                .count()
+        };
+        assert_eq!(comparison.outcomes[0].error, Some(0.0));
+        assert!(comparison.outcomes[1].error.is_some_and(|e| e > 0.0));
+        assert_eq!(probes("misses break probe"), 0, "{:?}", comparison.problems);
+        assert_eq!(probes("fails its check"), 0, "{:?}", comparison.problems);
+        assert_eq!(probes("barriers a rep"), 1, "{:?}", comparison.problems);
+        assert_eq!(
+            comparison.outcomes[1].samples.len(),
+            0,
+            "a probe is not timed"
+        );
+        assert_eq!(comparison.outcomes[0].samples.len(), 2);
         Ok(())
     }
 }
