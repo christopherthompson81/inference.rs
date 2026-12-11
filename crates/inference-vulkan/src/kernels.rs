@@ -2566,15 +2566,18 @@ mod tests {
     }
 
     // one token through a hybrid MoE's dense weights (Nemotron Lightning's: Mamba in and out, attention q and k, the
-    // shared expert's up), a record each as decode makes them
+    // shared expert's up), timed in one command buffer with the weights rotated past L2, against the read roofline
     #[test]
     #[ignore = "benchmark"]
     fn matvec_bandwidth_at_decode_shapes() -> Result<()> {
         let Some(context) = context() else {
             return Ok(());
         };
-        const REPEATS: usize = 200;
-        const WARMUP: std::time::Duration = std::time::Duration::from_millis(200);
+        const REPS: usize = 200;
+        const WARMUP: usize = 50;
+        // weight copies rotated through, past any device's L2
+        const ROTATED_BYTES: usize = 64 << 20;
+        const MAX_COPIES: usize = 16;
         let shapes = [
             (BlockType::Q8_0, 10_304, 2688),
             (BlockType::Q8_0, 2688, 4096),
@@ -2592,12 +2595,26 @@ mod tests {
             (BlockType::Q6K, 262_144, 2816),
             (BlockType::Q8_0, 262_144, 2816),
         ];
+        let bench = crate::kit::Bench::new(context.device())?;
+        let roofline = bench.roofline()?;
+        let floor = bench.floor(REPS)?;
+        println!(
+            "{}: read {:.0} GB/s, a chained dispatch's floor {:.2} us",
+            context.device_name(),
+            roofline.read_gbps,
+            floor / 1e3
+        );
         for (ty, rows, cols) in shapes {
             let len = len(ty, rows, cols);
+            let copies = ROTATED_BYTES.div_ceil(len).clamp(1, MAX_COPIES);
             let mut pages = Pages::new(len);
             weights(ty, pages.bytes(), rows, cols);
-            let weights: Arc<dyn Bound> =
-                Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
+            let weights = (0..copies)
+                .map(|_| {
+                    Buffer::with_bytes(context.device(), &pages.bytes()[..len])
+                        .map(|b| Arc::new(b) as Arc<dyn Bound>)
+                })
+                .collect::<Result<Vec<_>>>()?;
             let mut xs = Buffer::new(context.device(), cols * 4)?;
             xs.fill(0.5f32.to_bits())?;
             let (xs, ys) = (
@@ -2608,44 +2625,25 @@ mod tests {
                 context.device(),
                 MatVec::scratch_bytes(1, cols),
             )?);
-            let op = MatVec {
-                ty,
-                weights: &weights,
-                rows,
-                cols,
-                x: &xs,
-                x_offset: 0,
-                y: &ys,
-                y_offset: 0,
-                x_rows: 1,
-                scratch: &scratch,
-            };
-            let run = || -> Result<()> {
-                for _ in 0..REPEATS {
-                    context.record(|r| r.mat_vec(&op))?;
-                }
-                context.synchronize()
-            };
-            // long enough for the clocks to ramp after the host's weight generation
-            let warm = std::time::Instant::now();
-            while warm.elapsed() < WARMUP {
-                run()?;
-            }
-            context.take_profile()?;
-            let start = std::time::Instant::now();
-            run()?;
-            let secs = start.elapsed().as_secs_f64() / REPEATS as f64;
-            // each kernel's GPU time, with VULKAN_KIT_PROFILE set
-            let gpu: Vec<String> = context
-                .take_profile()?
-                .iter()
-                .map(|(name, count, ns)| format!("{name} {:.1} us", ns / 1e3 / *count as f64))
-                .collect();
+            let ns = bench.time(WARMUP, REPS, |raw, i| {
+                context.wrap(raw).mat_vec(&MatVec {
+                    ty,
+                    weights: &weights[i % copies],
+                    rows,
+                    cols,
+                    x: &xs,
+                    x_offset: 0,
+                    y: &ys,
+                    y_offset: 0,
+                    x_rows: 1,
+                    scratch: &scratch,
+                })
+            })?;
+            let gbps = len as f64 / ns;
             println!(
-                "{ty:?} {rows} x {cols}: {:.1} us, {:.0} GB/s {}",
-                secs * 1e6,
-                len as f64 / secs / 1e9,
-                gpu.join(", ")
+                "{ty:?} {rows} x {cols}: {:.2} us, {gbps:.0} GB/s, {:.0}% of read ({copies} copies)",
+                ns / 1e3,
+                100.0 * gbps / roofline.read_gbps
             );
         }
         Ok(())

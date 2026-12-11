@@ -19,4 +19,4 @@ half.workspace = true
 
 [features]
 default = []
-vulkan = ["dep:vulkan-kernel-kit"]
+vulkan = ["dep:vulkan-kernel-kit", "vulkan-kernel-kit/bench"]

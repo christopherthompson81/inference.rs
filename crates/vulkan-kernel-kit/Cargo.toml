@@ -14,5 +14,7 @@ ash.workspace = true
 
 [features]
 default = []
+# the measuring tools (timer, floor, roofline) and their built-in kernels, compiled with glslc
+bench = []
 # tests that open a Vulkan device; `scripts/local_ci.sh --vulkan` runs them
-device-tests = []
+device-tests = ["bench"]

@@ -1,0 +1,202 @@
+use std::sync::Arc;
+
+use crate::{Buffer, Device, Pipeline, PipelineCache, PipelineSpec, Recorder, Result, Timer};
+
+mod shaders {
+    include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
+}
+
+const WORKGROUP: u32 = 256;
+// grid-stride workgroups for the bandwidth kernels: enough to fill any device, few enough to keep loops long
+const STREAM_GROUPS: u32 = 8192;
+const COPY_BYTES: usize = 128 << 20;
+const READ_BYTES: usize = 256 << 20;
+const FMA_GROUPS: u32 = 4096;
+const FMA_ITERATIONS: u32 = 1024;
+// independent vec4 chains per thread in fma.comp, two operations a multiply-add
+const FMA_FLOPS_PER_ITERATION: f64 = (16 * 4 * 2) as f64;
+const ROOFLINE_WARMUP: usize = 2;
+const ROOFLINE_REPS: usize = 10;
+const FLOOR_WARMUP: usize = 16;
+// a sum the inputs never make, so the read and FMA kernels keep their work without writing
+const NEVER: u32 = 0xdead_beef;
+
+/// The device's measured peaks, against which a kernel's achieved rate is read.
+#[derive(Clone, Copy, Debug)]
+pub struct Roofline {
+    /// Bytes read plus written per second by a plain copy, in GB/s.
+    pub copy_gbps: f64,
+    /// Bytes read per second, in GB/s.
+    pub read_gbps: f64,
+    /// f32 multiply-adds, as two operations each, in TFLOP/s.
+    pub fma_tflops: f64,
+}
+
+/// Measuring on one device: GPU time per repetition of recorded work, the per-dispatch floor beneath it, and the
+/// device's roofline, from built-in kernels.
+pub struct Bench {
+    device: Arc<Device>,
+    timer: Timer,
+    empty: Pipeline,
+    copy: Pipeline,
+    read: Pipeline,
+    fma: Pipeline,
+}
+
+impl Bench {
+    pub fn new(device: &Arc<Device>) -> Result<Self> {
+        let cache = PipelineCache::open(device)?;
+        let built = cache.build_all(
+            device,
+            &[
+                PipelineSpec::new(shaders::EMPTY, 1, 0, "bench_empty"),
+                PipelineSpec::new(shaders::COPY, 2, 4, "bench_copy"),
+                PipelineSpec::new(shaders::READ, 2, 8, "bench_read"),
+                PipelineSpec::new(shaders::FMA, 1, 8, "bench_fma"),
+            ],
+        );
+        cache.finish(device);
+        let [empty, copy, read, fma]: [Pipeline; 4] = built?
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("a pipeline a spec"));
+        Ok(Self {
+            device: device.clone(),
+            timer: Timer::new(device, 2)?,
+            empty,
+            copy,
+            read,
+            fma,
+        })
+    }
+
+    /// GPU nanoseconds per repetition of what `rep` records (called with the repetition's index, to rotate inputs
+    /// past the caches), over `reps` repetitions after `warmup` more, all in one command buffer on this thread's
+    /// stream. The dispatches' own hazards decide the barriers between repetitions, as in real work.
+    pub fn time(
+        &self,
+        warmup: usize,
+        reps: usize,
+        mut rep: impl FnMut(&Recorder<'_>, usize) -> Result<()>,
+    ) -> Result<f64> {
+        self.device.record(|r| {
+            r.reset_timer(&self.timer);
+            for i in 0..warmup {
+                rep(r, i)?;
+            }
+            r.mark(&self.timer, 0);
+            for i in 0..reps {
+                rep(r, warmup + i)?;
+            }
+            r.mark(&self.timer, 1);
+            Ok(())
+        })?;
+        self.device.synchronize()?;
+        Ok(self.timer.read()?[1] / reps.max(1) as f64)
+    }
+
+    /// GPU nanoseconds a dispatch costs where it does nothing and each waits for the last on a barrier: what a
+    /// dependent chain of dispatches pays beside its kernels' work.
+    pub fn floor(&self, reps: usize) -> Result<f64> {
+        let out = Arc::new(Buffer::new(&self.device, 4)?);
+        let ns = self.time(FLOOR_WARMUP, reps, |r, _| {
+            self.empty.dispatch(r, &[out.buffer], &[], [1, 1, 1]);
+            Ok(())
+        })?;
+        Ok(ns)
+    }
+
+    /// The device's copy and read bandwidth and FMA rate, measured on buffers far past its caches.
+    pub fn roofline(&self) -> Result<Roofline> {
+        let src = Arc::new(Buffer::new(&self.device, READ_BYTES)?);
+        let dst = Arc::new(Buffer::new(&self.device, COPY_BYTES)?);
+        let words = |bytes: usize| (bytes / 16) as u32;
+        let copy_ns = self.time(ROOFLINE_WARMUP, ROOFLINE_REPS, |r, _| {
+            let count = words(COPY_BYTES);
+            self.copy.dispatch(
+                r,
+                &[src.buffer, dst.buffer],
+                &count.to_ne_bytes(),
+                [STREAM_GROUPS, 1, 1],
+            );
+            Ok(())
+        })?;
+        let read_ns = self.time(ROOFLINE_WARMUP, ROOFLINE_REPS, |r, _| {
+            let push = [words(READ_BYTES), NEVER];
+            self.read.dispatch(
+                r,
+                &[src.buffer, dst.buffer],
+                &push_bytes(&push),
+                [STREAM_GROUPS, 1, 1],
+            );
+            Ok(())
+        })?;
+        let fma_ns = self.time(ROOFLINE_WARMUP, ROOFLINE_REPS, |r, _| {
+            let push = [FMA_ITERATIONS, f32::from_bits(NEVER).to_bits()];
+            self.fma
+                .dispatch(r, &[dst.buffer], &push_bytes(&push), [FMA_GROUPS, 1, 1]);
+            Ok(())
+        })?;
+        drop((src, dst));
+        let threads = f64::from(FMA_GROUPS * WORKGROUP);
+        Ok(Roofline {
+            copy_gbps: 2.0 * COPY_BYTES as f64 / copy_ns,
+            read_gbps: READ_BYTES as f64 / read_ns,
+            fma_tflops: threads * f64::from(FMA_ITERATIONS) * FMA_FLOPS_PER_ITERATION
+                / fma_ns
+                / 1e3,
+        })
+    }
+}
+
+fn push_bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_ne_bytes()).collect()
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        if self.device.is_shut() {
+            return;
+        }
+        // the pipelines' last dispatches finish first
+        let _ = self.device.synchronize_all();
+        // SAFETY: the device is idle, and nothing dispatches these again
+        unsafe {
+            for pipeline in [&self.empty, &self.copy, &self.read, &self.fma] {
+                pipeline.destroy(self.device.raw());
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "device-tests"))]
+mod tests {
+    use super::*;
+
+    // the device's peaks are positive and in the range of any GPU, and a dispatch's floor is microseconds at most
+    #[test]
+    fn roofline_and_floor_measure_the_device() -> Result<()> {
+        let device = match Device::new() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        let bench = Bench::new(&device)?;
+        let roofline = bench.roofline()?;
+        let floor = bench.floor(256)?;
+        eprintln!(
+            "{}: copy {:.0} GB/s, read {:.0} GB/s, fma {:.1} TFLOP/s, floor {:.2} us a dispatch",
+            device.device_name(),
+            roofline.copy_gbps,
+            roofline.read_gbps,
+            roofline.fma_tflops,
+            floor / 1e3
+        );
+        assert!(roofline.copy_gbps > 1.0 && roofline.copy_gbps < 100_000.0);
+        assert!(roofline.read_gbps > 1.0 && roofline.read_gbps < 100_000.0);
+        assert!(roofline.fma_tflops > 0.01 && roofline.fma_tflops < 10_000.0);
+        assert!(floor > 0.0 && floor < 1e5, "{floor} ns");
+        Ok(())
+    }
+}

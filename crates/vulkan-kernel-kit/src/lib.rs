@@ -3,12 +3,17 @@
 //! stream-ordered buffer pool shared across streams, capture and replay, pipelines built from SPIR-V with a persistent
 //! cache, and a per-dispatch profiler. It knows buffers, streams, pipelines and timings; kernels are its users'.
 
+#[cfg(feature = "bench")]
+mod bench;
 mod device;
 mod memory;
 mod pipeline;
 mod stats;
 mod stream;
+mod timer;
 
+#[cfg(feature = "bench")]
+pub use bench::{Bench, Roofline};
 pub use device::{
     CAPTURE_TRACE_ENV, Capture, Device, DeviceSummary, Features, Options, Recorder, StreamScope,
     Teardown, WriteHook, constant_uploads, devices,
@@ -22,6 +27,7 @@ pub use stats::{Executable, Statistic, StatisticsReport, pipeline_statistics};
 pub use stream::{
     DISPATCHES_PER_SUBMIT, HOST_PHASES_ENV, LABELS_ENV, PROFILE_ENV, Retained, WORK_PER_SUBMIT,
 };
+pub use timer::Timer;
 
 pub use ash;
 pub use ash::vk;

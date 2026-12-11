@@ -1,0 +1,9 @@
+#version 450
+// does nothing but write one word, so repeats of it chain on barriers: the per-dispatch floor
+layout(local_size_x = 64) in;
+layout(binding = 0) writeonly buffer Out { uint data[]; };
+void main() {
+    if (gl_GlobalInvocationID.x == 0) {
+        data[0] = 0u;
+    }
+}

@@ -1,0 +1,12 @@
+#version 450
+// copies `count` 16-byte words, grid-stride: the device's read-plus-write bandwidth
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer Src { uvec4 src[]; };
+layout(binding = 1) writeonly buffer Dst { uvec4 dst[]; };
+layout(push_constant) uniform Push { uint count; } pc;
+void main() {
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.count; i += stride) {
+        dst[i] = src[i];
+    }
+}
