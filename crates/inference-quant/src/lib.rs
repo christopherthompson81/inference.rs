@@ -234,7 +234,7 @@ pub use fp8::FP8Linear;
 pub use fp8_config::{
     CheckpointDialect, CheckpointLinearSpec, CheckpointQuantConfig, Fp8ActivationMode,
     Fp8LinearSpec, Fp8ScaleNames, Fp8WeightScaleLayout, NVFP4_BLOCK_SIZE, Nvfp4ActivationMode,
-    Nvfp4LinearSpec, Nvfp4ScaleNames, ScaleConvention,
+    Nvfp4LinearSpec, Nvfp4ScaleNames, ScaleConvention, vulkan_fp8_q8_0_bytes,
 };
 pub use gguf::archive::{
     CHECKPOINT_PROJECTOR, GgufArchive, GgufDType, GgufEndian, GgufShardInfo, GgufTensorData,
@@ -2113,9 +2113,15 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
         None
     }
 
-    /// The bias-free weight as Vulkan's block kernels read it, for the fused decode matvecs.
+    /// The bias-free weight as Vulkan's block kernels read it, for the fused decode matvecs; any tensor-wide scale is
+    /// `vulkan_output_scale`'s to apply.
     fn vulkan_block_weight(&self) -> Option<inference_tensor::vulkan::BlockWeight> {
         None
+    }
+
+    /// The tensor-wide scale on `vulkan_block_weight`'s outputs (NVFP4's second level), 1 for none.
+    fn vulkan_output_scale(&self) -> f32 {
+        1.0
     }
 
     /// The weight's GGUF blocks in host memory, as the CPU kernels read them in place.
@@ -2663,7 +2669,8 @@ pub fn try_fused_gate_up_vulkan(
     let (Some(gate_w), Some(up_w)) = (gate.vulkan_block_weight(), up.vulkan_block_weight()) else {
         return Ok(None);
     };
-    gate_w.glu_mat_vec(&up_w, xs, utils::vulkan_glu_act(activation))
+    let scales = [gate.vulkan_output_scale(), up.vulkan_output_scale()];
+    gate_w.glu_mat_vec(&up_w, xs, utils::vulkan_glu_act(activation), scales)
 }
 
 /// CPU fused m==1 matmuls sharing one lhs: one input quantization + one parallel region

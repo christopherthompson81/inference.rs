@@ -1145,12 +1145,16 @@ impl QuantMethod for GgufRawMatMul {
     fn vulkan_block_weight(&self) -> Option<inference_tensor::vulkan::BlockWeight> {
         match &self.w.storage {
             RawStorage::Vulkan { weight, .. }
-                if self.b.is_none() && self.scale.is_none() && self.expert_scales.is_none() =>
+                if self.b.is_none() && self.expert_scales.is_none() =>
             {
                 Some(weight.clone())
             }
             _ => None,
         }
+    }
+
+    fn vulkan_output_scale(&self) -> f32 {
+        self.scale.unwrap_or(1.0)
     }
 
     fn cpu_gguf_blocks(&self) -> Option<super::cpu_experts::CpuGgufBlocks<'_>> {

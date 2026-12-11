@@ -2367,3 +2367,59 @@ ops test (the expert tests' scales are all normal).
 Left: the automatic map still sizes ModelOpt checkpoints at a pack factor of 1 (needs `-n`); the multimodal load's
 f32 vision tower; gate/up run as two scaled matvecs (the fused GLU kernels refuse scaled weights); NVFP4 expert
 stacks (ModelOpt `load_stacked`) stay CUDA-only.
+
+## Run 88 - 2026-12-11 13:20
+
+**Question:** why does the automatic map put layers of the ModelOpt NVFP4 27B on the CPU (Run 87 needed `-n 0:64`)?
+
+Not the pack factor: the map sizes this checkpoint from its tensor inventory (`checkpoint_device_map_sizes`). Its
+debug line (`RUST_LOG=inference_core=debug`, `-a qwen3_5`, 8192 context) read 25,748 MiB on CUDA (layers 60-63 on the
+CPU) and 35,212 MiB on Vulkan (layers 31-63 on the CPU). A breakdown of the safetensors by tensor kind
+(`vk/st_breakdown.py`) reproduces both totals to the MiB from four miscounts:
+```
+                                stored    counted CUDA/Vulkan    loaded CUDA/Vulkan
+NVFP4 values (U8)               10,862    10,862 / 10,862        10,862 / 10,862
+NVFP4 E4M3 block scales          1,357     5,428 / 5,428          1,357 / 1,357    counted as f32 (`weight_scale`)
+FP8 attention (per tensor)       2,700     5,400 / 10,800         5,400 / 2,869    Vulkan keeps Q8_0
+token table (bf16)               2,425     2,425 / 4,850          2,425 / 2,425    Vulkan reads > 1 GiB tables as f16
+MTP head + vision tower          1,589     1,589 / 3,178              0 / 0        never loaded by the text loader
+```
+(MiB.) Fixes: E4M3 `weight_scale` tensors count as stored; on Vulkan (the primary device's backend, a new
+`vulkan` sizing input) an E4M3 matrix counts as Q8_0 (`vulkan_fp8_q8_0_bytes`, the rule `checkpoint_linear_b` loads
+by) and an `embed_tokens` table as f16 where `vulkan_embedding_reads_f16` (the rule `embedding()` loads by); the
+Qwen3.5 loaders report skipped tensors as 0 bytes (`checkpoint_tensor_bytes`: MTP unless requested from this
+checkpoint, the vision tower for the text loader).
+
+After: 20,088 MiB on CUDA and 17,607 MiB on Vulkan, every layer on the GPU on both. With no `-n` (`vk/plain_st.sh`):
+Vulkan 32.5 tok/s, peak 20.7 GB; CUDA 39.0 tok/s, peak 21.6 GB; both coherent. Same speeds as Run 87's mapped runs.
+
+Test: `block_scales_stay_bytes_and_vulkan_keeps_fp8_as_q8_0` (one NVFP4 MLP and one FP8 attention linear, sized for
+CUDA bf16 and Vulkan f32).
+
+## Run 89 - 2026-12-11 13:50
+
+**Question:** does the 27B's MLP get the fused GLU matvec on Vulkan once scaled weights may take it?
+
+The GLU builds (`mat_vec_head.glsl`, `mul_mvc_head.glsl`) gain `gate_scale` and `up_scale` push constants, applied to
+each sum before the activation (`GluMatVec::scales`, 1 for unscaled weights); `GgufRawMatMul::vulkan_block_weight` no
+longer refuses a tensor-wide scale and reports it through a new `QuantMethod::vulkan_output_scale`. Tests: the GLU
+matvec test gains a scaled NVFP4 pair (gate 3, up 0.25) and the matrix-core one a scaled IQ4_KS pair; swapping the
+scales in both shaders fails both (`scaled Nvfp4 Silu, 1 rows: 1.64 of 2.01`, `Silu, 6 rows: 865 of 1.1e6`).
+
+First A/B: no change (32.4 against 32.5 tok/s). The profile (`VULKAN_KIT_PROFILE=1`) showed why: gate/up
+(`mat_vecs_nvfp4 m=17408 k=5120`) ran 19,310 times against down's 9,655, still apart. A trace of the refusal printed the
+gate as `ColumnParallelLayer { weight: GgufRawMatMul { .. } }`: the column-parallel wrapper every safetensors MLP
+loads through forwarded neither Vulkan hook, so no checkpoint model (FP8 as Q8_0, NVFP4, any other raw-block weight)
+has had the fused GLU on Vulkan; only GGUF models, whose layers are not wrapped. `ColumnParallelLayer` now forwards both
+(the block weight only without a bias of its own). Test: `vulkan_column_parallel_checkpoint_linears_fuse_their_glu`
+(FP8 gate and up loaded through `ColumnParallelLayer::new`); with the forwarding removed it fails.
+
+A/B, alternating (`vk/plain_st.sh`, 400 tokens): fused 33.5 tok/s against 32.1 and 32.3, about +4%; greedy text
+identical.
+
+One of the two fused runs segfaulted during load (before the server was up): the core's only frame is
+`hashbrown::RawTable<(String, u32)>::clone` (a string-keyed table copied at load, such as a tokenizer's vocabulary),
+heap corruption rather than a fault in this change's code. A soak of alternating loads, each generating 20 tokens
+(`vk/load_soak.sh`): 12 of 12 clean, 6 per build. One crash in about 14 loads of the fused build so far (counting the
+traced builds' loads), none in the old build's ~10: too rare to call new or to tie to #1218's corruption, which hit a
+decode test, not a load. Core: `coredumpctl info 2346191` (truncated: one frame).

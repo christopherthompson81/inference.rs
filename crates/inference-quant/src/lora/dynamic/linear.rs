@@ -135,6 +135,10 @@ impl QuantMethod for DynamicLoraLinear {
         }
     }
 
+    fn vulkan_output_scale(&self) -> f32 {
+        self.base.vulkan_output_scale()
+    }
+
     #[cfg(all(feature = "cuda", has_marlin_kernels))]
     fn prepare_gguf_affine_raw(
         &self,

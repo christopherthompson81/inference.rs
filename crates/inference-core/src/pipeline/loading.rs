@@ -1541,6 +1541,7 @@ pub(crate) fn open_load_session(
                 non_mapped_unpacked,
                 embeddings_on_host,
                 moe_expert_cache,
+                vulkan: available_devices.first().is_some_and(Device::is_vulkan),
             },
         },
         paged_attn_config,

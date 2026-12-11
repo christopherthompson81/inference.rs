@@ -1668,6 +1668,17 @@ impl QuantMethod for ColumnParallelLayer {
         self.bias.is_some() || self.weight.has_bias()
     }
 
+    fn vulkan_block_weight(&self) -> Option<inference_tensor::vulkan::BlockWeight> {
+        self.bias
+            .is_none()
+            .then(|| self.weight.vulkan_block_weight())
+            .flatten()
+    }
+
+    fn vulkan_output_scale(&self) -> f32 {
+        self.weight.vulkan_output_scale()
+    }
+
     fn apply_isq(
         self: Arc<Self>,
         dtype: Option<crate::IsqType>,

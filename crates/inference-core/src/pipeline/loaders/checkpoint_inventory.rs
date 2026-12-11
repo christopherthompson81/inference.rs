@@ -19,6 +19,8 @@ const HOST_TABLE: &str = ".ngram_embedding.";
 const EXPERTS: &str = ".experts.";
 // only EXL3 experts (trellis-coded) have a host-memory path, so only they are reported for an expert cache
 const HOST_EXPERT_TENSOR: &str = ".trellis";
+const BLOCK_SCALE: &str = "weight_scale";
+const TOKEN_TABLE: &str = "embed_tokens";
 
 // the expert index of a per-expert tensor name (`...experts.<e>.<proj>...`)
 fn expert_index(name: &str) -> Option<usize> {
@@ -58,9 +60,17 @@ fn is_runtime_f32_scale(name: &str) -> bool {
     )
 }
 
-fn runtime_tensor_bytes(name: &str, view: &TensorView<'_>, target_dtype: DType) -> Result<usize> {
+fn runtime_tensor_bytes(
+    name: &str,
+    view: &TensorView<'_>,
+    target_dtype: DType,
+    vulkan: bool,
+) -> Result<usize> {
     let stored_bytes = view.data().len();
-    if is_sub_byte(view.dtype()) || !is_float(view.dtype()) {
+    let e4m3 = view.dtype() == SafeDtype::F8_E4M3;
+    // NVFP4's E4M3 block scales stay a byte each, inside the blocks the kernels read
+    let block_scale = e4m3 && name.rsplit('.').next() == Some(BLOCK_SCALE);
+    if is_sub_byte(view.dtype()) || !is_float(view.dtype()) || block_scale {
         return Ok(stored_bytes);
     }
     let elements = view
@@ -68,6 +78,20 @@ fn runtime_tensor_bytes(name: &str, view: &TensorView<'_>, target_dtype: DType) 
         .iter()
         .try_fold(1usize, |elements, dim| elements.checked_mul(*dim))
         .context("checkpoint tensor element count overflow")?;
+    if vulkan {
+        if let [rows, cols] = *view.shape()
+            && e4m3
+            && let Some(bytes) = inference_quant::vulkan_fp8_q8_0_bytes(rows, cols)
+        {
+            return Ok(bytes);
+        }
+        if target_dtype == DType::F32
+            && name.contains(TOKEN_TABLE)
+            && inference_nn::layers::vulkan_embedding_reads_f16(elements)
+        {
+            return Ok(elements * DType::F16.size_in_bytes());
+        }
+    }
     let runtime_element_bytes = if is_runtime_f32_scale(name) {
         DType::F32.size_in_bytes()
     } else {
@@ -110,7 +134,7 @@ pub(crate) fn checkpoint_runtime_size_where(
         .filter(|(name, _)| keep(name))
         .try_fold(0usize, |total, (name, view)| {
             total
-                .checked_add(runtime_tensor_bytes(&name, &view, target_dtype)?)
+                .checked_add(runtime_tensor_bytes(&name, &view, target_dtype, false)?)
                 .context("checkpoint runtime size overflow")
         })
         .map(Some)
@@ -120,6 +144,7 @@ pub(crate) fn checkpoint_device_map_sizes(
     paths: &[PathBuf],
     num_layers: usize,
     target_dtype: DType,
+    vulkan: bool,
     layer_index: impl Fn(&str) -> Option<usize>,
     tensor_bytes: impl Fn(&str, &str, usize) -> Option<usize>,
 ) -> Result<Option<CheckpointDeviceMapSizes>> {
@@ -147,7 +172,7 @@ pub(crate) fn checkpoint_device_map_sizes(
         }
         let bytes = match tensor_bytes(&name, &format!("{:?}", view.dtype()), view.data().len()) {
             Some(bytes) => bytes,
-            None => runtime_tensor_bytes(&name, &view, target_dtype)?,
+            None => runtime_tensor_bytes(&name, &view, target_dtype, vulkan)?,
         };
         if let Some(layer_idx) = layer_index(&name)
             && let Some(expert) = expert_index(&name)
@@ -235,6 +260,7 @@ mod tests {
                 &[path],
                 1,
                 DType::BF16,
+                false,
                 standard_layer_index,
                 |_, _, _| None,
             )?
@@ -337,6 +363,7 @@ mod tests {
             std::slice::from_ref(&path),
             2,
             DType::BF16,
+            false,
             standard_layer_index,
             |_, _, _| None,
         )?
@@ -367,11 +394,69 @@ mod tests {
                 &[path],
                 2,
                 DType::BF16,
+                false,
                 standard_layer_index,
                 |_, _, _| None
             )?
             .is_none()
         );
+        Ok(())
+    }
+
+    // ModelOpt's mixed checkpoints: NVFP4 MLP blocks (U8 values, E4M3 block scales) and per-tensor FP8 attention
+    #[test]
+    fn block_scales_stay_bytes_and_vulkan_keeps_fp8_as_q8_0() -> Result<()> {
+        const ROWS: usize = 4;
+        const COLS: usize = 64;
+        const NVFP4_GROUP: usize = 16;
+        let dir = tempdir()?;
+        let path = dir.path().join("weights.safetensors");
+        let (nibbles, scales) = (
+            vec![0u8; ROWS * COLS / 2],
+            vec![0u8; ROWS * COLS / NVFP4_GROUP],
+        );
+        let (fp8, tensor_scale) = (
+            vec![0u8; ROWS * COLS],
+            vec![0u8; DType::F32.size_in_bytes()],
+        );
+        let tensors = HashMap::from([
+            (
+                "model.layers.0.mlp.up_proj.weight",
+                TensorView::new(SafeDtype::U8, vec![ROWS, COLS / 2], &nibbles)?,
+            ),
+            (
+                "model.layers.0.mlp.up_proj.weight_scale",
+                TensorView::new(SafeDtype::F8_E4M3, vec![ROWS, COLS / NVFP4_GROUP], &scales)?,
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.weight",
+                TensorView::new(SafeDtype::F8_E4M3, vec![ROWS, COLS], &fp8)?,
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.weight_scale",
+                TensorView::new(SafeDtype::F32, vec![], &tensor_scale)?,
+            ),
+        ]);
+        serialize_to_file(tensors, None, &path)?;
+        let layer_bytes = |dtype, vulkan| -> Result<usize> {
+            let sizes = checkpoint_device_map_sizes(
+                std::slice::from_ref(&path),
+                1,
+                dtype,
+                vulkan,
+                standard_layer_index,
+                |_, _, _| None,
+            )?;
+            Ok(sizes.unwrap().layer_sizes_in_bytes[0])
+        };
+        let nvfp4 = nibbles.len() + scales.len();
+        let f32_scale = DType::F32.size_in_bytes();
+        assert_eq!(
+            layer_bytes(DType::BF16, false)?,
+            nvfp4 + ROWS * COLS * 2 + f32_scale
+        );
+        let q8_0 = inference_quant::vulkan_fp8_q8_0_bytes(ROWS, COLS).unwrap();
+        assert_eq!(layer_bytes(DType::F32, true)?, nvfp4 + q8_0 + f32_scale);
         Ok(())
     }
 }

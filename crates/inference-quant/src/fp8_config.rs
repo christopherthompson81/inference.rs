@@ -758,13 +758,20 @@ pub(crate) fn checkpoint_linear_b(
             })?
         }
     };
-    if device.is_vulkan() && in_dim.is_multiple_of(Q8_0_BLOCK_VALUES) {
+    if device.is_vulkan() && vulkan_fp8_q8_0_bytes(out_dim, in_dim).is_some() {
         return fp8_as_q8_0(&*layer, (out_dim, in_dim), kept_bias, &device);
     }
     Ok(layer)
 }
 
 const Q8_0_BLOCK_VALUES: usize = 32;
+const Q8_0_BLOCK_BYTES: usize = 34;
+
+/// The bytes a `rows` x `cols` FP8 checkpoint linear takes on Vulkan, which keeps it as Q8_0; `None` where it can't.
+pub fn vulkan_fp8_q8_0_bytes(rows: usize, cols: usize) -> Option<usize> {
+    cols.is_multiple_of(Q8_0_BLOCK_VALUES)
+        .then(|| rows * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES)
+}
 
 // Vulkan's kernels read int8 blocks, not E4M3: the FP8 weight once dequantized, as Q8_0 (where it would otherwise stay
 // dequantized to 16 bits)
