@@ -2133,3 +2133,46 @@ alternated: before 45.9 / 45.7, after 49.5 / 48.2 tok/s (+6%). Greedy text ident
 
 Profile oddity left for later: `m=8 n=96 k=5120` reads 0.1-0.2 us each (was 4.7), 39-77 "TFLOPS"; it never waits, so
 its time stamps probably overlap its neighbours'.
+
+### Run 82 - 2026-12-11 05:52 (desktop: RTX 3090)
+
+**Question:** the Q6_K output layer (248320 x 5120, 1.04 GB) takes 2750 us at the verify's 8 rows and 2520 us at the
+drafter's 7, where one row reads it in 1194 us (872 GB/s). CUDA's tensor-core `mmvq_tc_k_kernel` takes 1372 us at
+8 rows (Run 76's trace). Can Vulkan close it?
+
+**Try 1, the matrix-core verify matvec (`mul_mvc`, Run 75) for Q6_K:** a stub over `q6_k_int8.glsl` (its unpack's
+split halves are mvc's `dequantize` coefficients as they are), checked by Q6_K cases in
+`vulkan_raw_gguf_matmuls_match_the_dequantized_weight` (break probe: `PROBE_NO_W` fails it). Measured: 3040-3060 us
+at 7 and 8 rows, slower than the int8 kernel; e2e 43.0 / 43.5 against 48.9 / 48.4 tok/s. Staging Q6_K's 6-bit values
+as f16 tiles costs more than IQ4_KS's 4-bit ones. Not kept.
+
+**Try 2, more weight rows a workgroup in the int8 multi-row matvec:** it took 2 weight rows a 32-thread workgroup, so
+each workgroup read all 8 activation rows' int8 blocks (~51 KB at k=5120) for 2 weight rows: ~6 GB of cache reads
+for 1 GB of weight at the vocab. New ignored bench `multi_mat_vec_rows_compare`, 2 against 4 rows (outputs bitwise
+equal), at recipe A + DFlash 2's verify shapes:
+
+| shape (type, x rows) | 2 rows | 4 rows |
+|---|---|---|
+| 248320 x 5120 (Q6_K, 8) | 2755 us | 2072 us |
+| 5120 x 6144 (IQ4_KS, 8) | 73.4 | 53.8 |
+| 17408 x 5120 (IQ4_KS, 4) | 137.9 | 123.3 |
+| 6144 x 5120 (IQ4_KS, 8) | 86.0 | 83.2 |
+| 1024 x 5120 (IQ4_KS, 8) | 18.0 | 25.6 |
+| 17408 x 5120 (Q4_K, 5) | 119.8 | 115.3 |
+| 34816 x 5120 (Q8_0 long build, 8) | 359.7 | 374.9 |
+| 5120 x 17408 (Q8_0 long build, 8) | 165.3 | 171.7 |
+
+(Earlier at 17408 x 5120: Q6_K 3/5/8 rows -1/-12/-19%, IQ4_XS -8/-14/-18%; 8 rows a workgroup loses past the
+vocab.) A small matrix's 4-row workgroups leave the device part idle; the 64-thread long builds gain nothing.
+
+**Change:** the plain multi-row builds take their weight rows as a specialization constant (one SPIR-V module, a 2-
+and a 4-row pipeline each); 4 rows from 4096 weight rows (`MATVEC_WIDE_MIN_ROWS`), 2 below and in the GLU and long
+builds. The raw GGUF test's 8193 x 5120 Q6_K at 5-8 rows runs the wide path; break probe: the wide Q6_K pipeline
+built at 2 rows (its grid still for 4) fails it.
+
+**Measured (recipe A + DFlash 2, steady 600 tokens):** profile, vocab 2750 -> 2040 us (8 rows), 2520 -> 1906 (7);
+IQ4_KS 1024 rows stays at ~4.5 us. Alternated four pairs: 51.0 / 48.4 / 50.1 / 48.4 against 48.7 / 48.4 / 48.4 /
+47.7 tok/s (means 49.5 / 48.3, +2.5%); greedy text identical. A first all-4-rows build profiled 1024 x 5120 at 12 us
+(from 4) and 6144 x 5120 at 68.5 (from 62): the threshold keeps those at 2.
+
+**Next:** the vocab at 8 rows is still 1.5x CUDA's 1372 us, now about 500 GB/s.

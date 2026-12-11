@@ -3128,12 +3128,15 @@ fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::R
         }
         x
     };
-    // the small shape through every kernel, then IQ4_KS past the verify matvec's weight size (odd rows: a partial tile)
-    let cases: [(GgufType, usize, usize, &[usize]); 4] = [
+    // the small shape through every kernel (63 rows: a partial workgroup), then a large shape at verify widths: IQ4_KS
+    // past the matrix-core verify matvec's weight size, Q6_K through the int8 multi-row matvec
+    let cases: [(GgufType, usize, usize, &[usize]); 6] = [
         (GgufType::Iq4Ks, ROWS, COLS, &[1, 2, 3, 5, 8, 33]),
         (GgufType::Iq4Xs, ROWS, COLS, &[1, 2, 3, 5, 8, 33]),
         (GgufType::Iq4Nl, ROWS, COLS, &[1, 2, 3, 5, 8, 33]),
+        (GgufType::Q6K, ROWS, COLS, &[1, 2, 3, 5, 8, 33]),
         (GgufType::Iq4Ks, MVC_ROWS, MVC_COLS, &[5, 6, 8]),
+        (GgufType::Q6K, MVC_ROWS, MVC_COLS, &[5, 6, 8]),
     ];
     for (ty, rows, cols, batches) in cases {
         let row_bytes = ty.row_bytes(cols).expect("whole blocks");
@@ -3144,8 +3147,14 @@ fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::R
                 row[..4].copy_from_slice(&scale.to_le_bytes());
                 continue;
             }
+            // Q6_K keeps its d last
+            let d_at = if ty == GgufType::Q6K {
+                ty.type_size() - 2
+            } else {
+                0
+            };
             for block in row.chunks_exact_mut(ty.type_size()) {
-                block[..2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+                block[d_at..d_at + 2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
             }
         }
         let weight =
