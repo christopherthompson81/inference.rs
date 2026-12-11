@@ -2305,3 +2305,20 @@ takes a different attention route. Same kernels otherwise; A/B builds must share
 Qwen4-35B R4 (IQ4_KS gate/up experts) still does not load on Vulkan with experts offloaded ("an expert stack of Iq4Ks
 ... cannot be written an expert at a time"), before and after. With the grouped layout an expert is a whole number
 of groups, so writing one at a time is now a copy: next.
+
+## Run 86 - 2026-12-11 09:04
+
+**Question:** with IQ4_KS in 16-row groups (Run 85), an expert is a whole number of groups. Can IQ4_KS (and MXFP4,
+the other type converted on upload) expert stacks now live in host memory with a VRAM cache, so Qwen4-35B R4
+(IQ4_KS gate/up experts) loads on Vulkan?
+
+**Change:** host stacks take the same conversion as VRAM uploads (`uploaded_blocks`: MXFP4 widened, IQ4_KS grouped),
+and an expert's bytes are `BlockType::matrix_bytes` for every type, so `expert_block_bytes` no longer refuses
+MXFP4 and IQ4_KS. MXFP4 gains its split expert matvec (`moe_mat_vecs_split_mxfp4`), so `moe_mat_vecs_split` covers
+every type. `vulkan_split_expert_matvecs_read_both_stacks` now takes file-layout bytes for every kind and includes
+MXFP4 and IQ4_KS (their scales set near 1, where random bytes made them vanish).
+
+**Measured:** Qwen4-35B R4 on Vulkan (RTX 3090, 8K context, the default plan: 240 of 256 experts a layer cached, q3
+KV) loads and decodes plain greedy at 109.0 tok/s, text coherent; before, it failed at load ("an expert stack of Iq4Ks
+rows of 2048 cannot be written an expert at a time"). CUDA fits all its experts resident at the same context (127.2
+tok/s), so the two are not like for like.

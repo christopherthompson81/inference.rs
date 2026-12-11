@@ -2624,12 +2624,7 @@ impl Recorder<'_> {
         ];
         let pipeline = match &op.host {
             Some(host) => {
-                let Some(split) = self.context.kernels.moe_mat_vecs_split(op.ty) else {
-                    return Err(Error::Invalid(format!(
-                        "a {:?} expert matvec over a host stack",
-                        op.ty
-                    )));
-                };
+                let split = self.context.kernels.moe_mat_vecs_split(op.ty);
                 bytes.extend(words(&[host.base, host.weights.offset() as usize / 2])?);
                 buffers.push(host.weights.vk_buffer());
                 self.retain(host.weights.clone() as crate::Retained);

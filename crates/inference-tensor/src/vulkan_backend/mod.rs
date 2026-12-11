@@ -1425,72 +1425,80 @@ const MXFP4_FILE_BLOCK_BYTES: usize = 17;
 // an IQ4_KS row in a GGUF file leads with its f32 scale, then 136-byte blocks
 const IQ4_KS_ROW_SCALE_BYTES: usize = 4;
 
-// `bytes` of `kind` blocks, `(experts, rows, cols)`, in `device`'s memory
-pub(crate) fn block_weight(
-    device: &crate::Device,
-    kind: crate::vulkan::BlockKind,
-    (experts, rows, cols): (usize, usize, usize),
-    bytes: &[u8],
-) -> Result<Arc<Buffer>> {
-    let ty = block_type(kind);
+// a row of `cols` values of `ty` as a GGUF file stores it
+fn file_row_bytes(ty: BlockType, cols: usize) -> usize {
     let blocks = cols / ty.block_values();
-    let file_row = match ty {
+    match ty {
         BlockType::MXFP4 => blocks * MXFP4_FILE_BLOCK_BYTES,
         BlockType::IQ4KS => IQ4_KS_ROW_SCALE_BYTES + blocks * ty.block_bytes(),
         _ => blocks * ty.block_bytes(),
-    };
-    if !cols.is_multiple_of(ty.block_values()) || bytes.len() != experts * rows * file_row {
+    }
+}
+
+// `bytes` of `kind` blocks, `(experts, rows, cols)`, as the file stores them, in the layout the kernels read
+fn uploaded_blocks(
+    kind: crate::vulkan::BlockKind,
+    (experts, rows, cols): (usize, usize, usize),
+    bytes: &[u8],
+) -> Result<std::borrow::Cow<'_, [u8]>> {
+    let ty = block_type(kind);
+    if !cols.is_multiple_of(ty.block_values())
+        || bytes.len() != experts * rows * file_row_bytes(ty, cols)
+    {
         crate::bail!(
             "{kind:?} ({experts}, {rows}, {cols}) does not take {} bytes",
             bytes.len()
         );
     }
-    let device = device.as_vulkan_device()?;
-    let mut widened = Vec::with_capacity(experts * rows * blocks * ty.block_bytes());
-    match ty {
+    Ok(match ty {
         // the scale byte padded to two, so every block and its nibble words start on a u16
         BlockType::MXFP4 => {
+            let mut widened = Vec::with_capacity(experts * ty.matrix_bytes(rows, cols));
             for block in bytes.as_chunks::<MXFP4_FILE_BLOCK_BYTES>().0 {
                 widened.extend_from_slice(&[block[0], 0]);
                 widened.extend_from_slice(&block[1..]);
             }
+            widened.into()
         }
-        BlockType::IQ4KS => {
-            return device
-                .weight_copy(&inference_vulkan::iq4_ks_groups(bytes, experts, rows, cols));
-        }
-        _ => return device.weight_copy(bytes),
-    }
-    device.weight_copy(&widened)
+        BlockType::IQ4KS => inference_vulkan::iq4_ks_groups(bytes, experts, rows, cols).into(),
+        _ => bytes.into(),
+    })
 }
 
-// one expert's bytes in a stack of `(experts, rows, cols)` blocks a kernel reads as the file stores them
+// `bytes` of `kind` blocks, `(experts, rows, cols)`, in `device`'s memory
+pub(crate) fn block_weight(
+    device: &crate::Device,
+    kind: crate::vulkan::BlockKind,
+    dims: (usize, usize, usize),
+    bytes: &[u8],
+) -> Result<Arc<Buffer>> {
+    let uploaded = uploaded_blocks(kind, dims, bytes)?;
+    device.as_vulkan_device()?.weight_copy(&uploaded)
+}
+
+// one expert's bytes in a stack of `(experts, rows, cols)` blocks as uploaded
 fn expert_block_bytes(
     kind: crate::vulkan::BlockKind,
     (_, rows, cols): (usize, usize, usize),
 ) -> Result<usize> {
     let ty = block_type(kind);
-    if matches!(ty, BlockType::MXFP4 | BlockType::IQ4KS) || !cols.is_multiple_of(ty.block_values())
-    {
-        crate::bail!(
-            "an expert stack of {kind:?} rows of {cols} cannot be written an expert at a time"
-        );
+    if !cols.is_multiple_of(ty.block_values()) {
+        crate::bail!("{kind:?} rows of {cols} are not whole blocks");
     }
     Ok(ty.matrix_bytes(rows, cols))
 }
 
+// as `block_weight`, in host memory the device reads over the bus
 pub(crate) fn host_block_weight(
     device: &crate::Device,
     kind: crate::vulkan::BlockKind,
     dims: (usize, usize, usize),
     bytes: &[u8],
 ) -> Result<Arc<Buffer>> {
-    if bytes.len() != dims.0 * expert_block_bytes(kind, dims)? {
-        crate::bail!("{kind:?} {dims:?} does not take {} bytes", bytes.len());
-    }
+    let uploaded = uploaded_blocks(kind, dims, bytes)?;
     let device = device.as_vulkan_device()?;
-    let mut buffer = Buffer::exact_host(device.context.device(), bytes.len()).map_err(vk_err)?;
-    buffer.write(0, bytes).map_err(vk_err)?;
+    let mut buffer = Buffer::exact_host(device.context.device(), uploaded.len()).map_err(vk_err)?;
+    buffer.write(0, &uploaded).map_err(vk_err)?;
     Ok(Arc::new(buffer))
 }
 
@@ -4222,6 +4230,8 @@ impl BackendDevice for VulkanDevice {
 
 #[cfg(test)]
 mod tests {
+    use inference_vulkan::BlockType;
+
     use crate::{DType, Device, IndexOp, Result, Tensor};
 
     fn device() -> Option<Device> {
@@ -5279,8 +5289,8 @@ mod tests {
     }
 
     // one pass over a cached stack and a host stack (an offloaded layer's decode): route ids at or past the cache's
-    // expert count read the host stack, matching one stack of both, for every block type a host stack holds (all but
-    // MXFP4; random blocks)
+    // expert count read the host stack, matching one stack of both, for every block type (random blocks, as the file
+    // stores them: MXFP4 and IQ4_KS convert on upload)
     #[test]
     fn vulkan_split_expert_matvecs_read_both_stacks() -> Result<()> {
         use crate::vulkan::{BlockKind, BlockWeight, SPLIT_MAX_ROUTES};
@@ -5300,10 +5310,13 @@ mod tests {
             BlockKind::Iq3S,
             BlockKind::Q3K,
             BlockKind::Iq4Nl,
+            BlockKind::Mxfp4,
+            BlockKind::Iq4Ks,
         ] {
             let ty = super::block_type(kind);
-            let expert_bytes = ty.matrix_bytes(rows, cols);
-            let bytes: Vec<u8> = (0..(cached + hosted) * expert_bytes)
+            let file_row = super::file_row_bytes(ty, cols);
+            let expert_bytes = rows * file_row;
+            let mut bytes: Vec<u8> = (0..(cached + hosted) * expert_bytes)
                 .map(|_| {
                     seed ^= seed << 13;
                     seed ^= seed >> 17;
@@ -5312,6 +5325,18 @@ mod tests {
                     (seed & 0x3f) as u8
                 })
                 .collect();
+            // MXFP4's E8M0 scales and IQ4_KS's f32 row scales near 1, where random bytes would make them vanish
+            match ty {
+                BlockType::MXFP4 => bytes
+                    .as_chunks_mut::<{ super::MXFP4_FILE_BLOCK_BYTES }>()
+                    .0
+                    .iter_mut()
+                    .for_each(|b| b[0] = 120 + b[0] % 8),
+                BlockType::IQ4KS => bytes
+                    .chunks_exact_mut(file_row)
+                    .for_each(|row| row[..4].copy_from_slice(&0.01f32.to_le_bytes())),
+                _ => {}
+            }
             let (cache_bytes, host_bytes) = bytes.split_at(cached * expert_bytes);
             let cache = BlockWeight::new(&vk, kind, (cached, rows, cols), cache_bytes)?;
             let host = BlockWeight::new_in_host(&vk, kind, (hosted, rows, cols), host_bytes)?;

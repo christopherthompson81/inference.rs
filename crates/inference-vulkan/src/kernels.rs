@@ -277,6 +277,7 @@ kernels! {
     moe_mat_vecs_split_iq4_ks: MOE_MAT_VECS_SPLIT_IQ4_KS, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
     moe_mat_vecs_split_iq3_s: MOE_MAT_VECS_SPLIT_IQ3_S, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
     moe_mat_vecs_split_q3_k: MOE_MAT_VECS_SPLIT_Q3_K, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
+    moe_mat_vecs_split_mxfp4: MOE_MAT_VECS_SPLIT_MXFP4, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
     moe_sort: MOE_SORT, ops::MOE_SORT_BINDINGS, ops::MOE_SORT_PUSH_BYTES;
     qsa_gather: QSA_GATHER, ops::QSA_GATHER_BINDINGS, ops::QSA_GATHER_PUSH_BYTES;
     qsa_cache: QSA_CACHE, ops::QSA_CACHE_BINDINGS, ops::QSA_CACHE_PUSH_BYTES;
@@ -455,10 +456,9 @@ impl Kernels {
         }
     }
 
-    /// The expert matvec over a cache and a host stack of `ty`'s blocks; none for MXFP4, which no host stack holds
-    /// (its blocks are widened on the copy).
-    pub(crate) fn moe_mat_vecs_split(&self, ty: BlockType) -> Option<&Pipeline> {
-        Some(match ty {
+    /// The expert matvec over a cache and a host stack of `ty`'s blocks.
+    pub(crate) fn moe_mat_vecs_split(&self, ty: BlockType) -> &Pipeline {
+        match ty {
             BlockType::Q8_0 => &self.moe_mat_vecs_split_q8_0,
             BlockType::Q5_0 => &self.moe_mat_vecs_split_q5_0,
             BlockType::Q4_0 => &self.moe_mat_vecs_split_q4_0,
@@ -472,8 +472,8 @@ impl Kernels {
             BlockType::IQ4KS => &self.moe_mat_vecs_split_iq4_ks,
             BlockType::IQ3S => &self.moe_mat_vecs_split_iq3_s,
             BlockType::Q3K => &self.moe_mat_vecs_split_q3_k,
-            BlockType::MXFP4 => return None,
-        })
+            BlockType::MXFP4 => &self.moe_mat_vecs_split_mxfp4,
+        }
     }
 
     /// The prompt's expert matmul (routes sorted by expert, rows streamed) over `ty`'s blocks.
