@@ -234,7 +234,7 @@ pub use fp8::FP8Linear;
 pub use fp8_config::{
     CheckpointDialect, CheckpointLinearSpec, CheckpointQuantConfig, Fp8ActivationMode,
     Fp8LinearSpec, Fp8ScaleNames, Fp8WeightScaleLayout, NVFP4_BLOCK_SIZE, Nvfp4ActivationMode,
-    Nvfp4LinearSpec, Nvfp4ScaleNames, ScaleConvention,
+    Nvfp4LinearSpec, Nvfp4ScaleNames, ScaleConvention, vulkan_fp8_q8_0_bytes,
 };
 pub use gguf::archive::{
     CHECKPOINT_PROJECTOR, GgufArchive, GgufDType, GgufEndian, GgufShardInfo, GgufTensorData,

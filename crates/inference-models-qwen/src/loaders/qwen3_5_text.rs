@@ -109,6 +109,18 @@ macro_rules! qwen3_5_text_loader {
         }
 
         impl DeviceMappedModelLoader for $loader {
+            // an external MTP checkpoint replaces the head this one holds
+            fn checkpoint_tensor_bytes(
+                &self,
+                config: &str,
+                tensor_name: &str,
+                _dtype: &str,
+                _stored_bytes: usize,
+            ) -> Option<usize> {
+                let mtp = mtp_requested(config).unwrap_or(false)
+                    && mtp_checkpoint(config).is_ok_and(|checkpoint| checkpoint.is_none());
+                super::qwen3_5::skipped_tensor_bytes(tensor_name, mtp, false)
+            }
             fn mapped_max_act_size_elems(
                 &self,
                 config: &str,

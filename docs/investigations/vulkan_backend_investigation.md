@@ -2367,3 +2367,31 @@ ops test (the expert tests' scales are all normal).
 Left: the automatic map still sizes ModelOpt checkpoints at a pack factor of 1 (needs `-n`); the multimodal load's
 f32 vision tower; gate/up run as two scaled matvecs (the fused GLU kernels refuse scaled weights); NVFP4 expert
 stacks (ModelOpt `load_stacked`) stay CUDA-only.
+
+## Run 88 - 2026-12-11 13:20
+
+**Question:** why does the automatic map put layers of the ModelOpt NVFP4 27B on the CPU (Run 87 needed `-n 0:64`)?
+
+Not the pack factor: the map sizes this checkpoint from its tensor inventory (`checkpoint_device_map_sizes`). Its
+debug line (`RUST_LOG=inference_core=debug`, `-a qwen3_5`, 8192 context) read 25,748 MiB on CUDA (layers 60-63 on the
+CPU) and 35,212 MiB on Vulkan (layers 31-63 on the CPU). A breakdown of the safetensors by tensor kind
+(`vk/st_breakdown.py`) reproduces both totals to the MiB from four miscounts:
+```
+                                stored    counted CUDA/Vulkan    loaded CUDA/Vulkan
+NVFP4 values (U8)               10,862    10,862 / 10,862        10,862 / 10,862
+NVFP4 E4M3 block scales          1,357     5,428 / 5,428          1,357 / 1,357    counted as f32 (`weight_scale`)
+FP8 attention (per tensor)       2,700     5,400 / 10,800         5,400 / 2,869    Vulkan keeps Q8_0
+token table (bf16)               2,425     2,425 / 4,850          2,425 / 2,425    Vulkan reads > 1 GiB tables as f16
+MTP head + vision tower          1,589     1,589 / 3,178              0 / 0        never loaded by the text loader
+```
+(MiB.) Fixes: E4M3 `weight_scale` tensors count as stored; on Vulkan (the primary device's backend, a new
+`vulkan` sizing input) an E4M3 matrix counts as Q8_0 (`vulkan_fp8_q8_0_bytes`, the rule `checkpoint_linear_b` loads
+by) and an `embed_tokens` table as f16 where `vulkan_embedding_reads_f16` (the rule `embedding()` loads by); the
+Qwen3.5 loaders report skipped tensors as 0 bytes (`checkpoint_tensor_bytes`: MTP unless requested from this
+checkpoint, the vision tower for the text loader).
+
+After: 20,088 MiB on CUDA and 17,607 MiB on Vulkan, every layer on the GPU on both. With no `-n` (`vk/plain_st.sh`):
+Vulkan 32.5 tok/s, peak 20.7 GB; CUDA 39.0 tok/s, peak 21.6 GB; both coherent. Same speeds as Run 87's mapped runs.
+
+Test: `block_scales_stay_bytes_and_vulkan_keeps_fp8_as_q8_0` (one NVFP4 MLP and one FP8 attention linear, sized for
+CUDA bf16 and Vulkan f32).

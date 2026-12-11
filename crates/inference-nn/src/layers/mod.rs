@@ -73,6 +73,11 @@ pub fn contains_tensor_or_uqff(vb: &ShardedVarBuilder, name: &str) -> bool {
 // an f32 token table past this size stays f16 on Vulkan
 const VULKAN_F16_EMBEDDING_MIN_BYTES: usize = 1 << 30;
 
+/// Whether an f32 model's token table of `elements` values loads as f16 on Vulkan.
+pub fn vulkan_embedding_reads_f16(elements: usize) -> bool {
+    elements * DType::F32.size_in_bytes() > VULKAN_F16_EMBEDDING_MIN_BYTES
+}
+
 pub fn embedding(
     in_size: usize,
     out_size: usize,
@@ -109,7 +114,7 @@ pub fn embedding(
         // rows are read as f16 and widened
         let weight = if vb.device().is_vulkan()
             && vb.dtype() == DType::F32
-            && in_size * out_size * DType::F32.size_in_bytes() > VULKAN_F16_EMBEDDING_MIN_BYTES
+            && vulkan_embedding_reads_f16(in_size * out_size)
         {
             vb.get_with_hints_dtype(
                 (in_size, out_size),

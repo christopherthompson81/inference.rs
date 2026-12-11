@@ -119,6 +119,8 @@ pub(crate) struct AutoDeviceMapSizingInputs<'a> {
     pub embeddings_on_host: bool,
     /// Experts per layer kept on the GPU when MoE experts live in host memory.
     pub moe_expert_cache: Option<usize>,
+    // Vulkan keeps some checkpoint tensors in its own layouts (FP8 as Q8_0, a large token table f16)
+    pub vulkan: bool,
 }
 
 impl AutoDeviceMapSizes {
@@ -283,6 +285,7 @@ pub(crate) fn checkpoint_inventory(
         inputs.weight_filenames,
         num_layers,
         dtype,
+        inputs.vulkan,
         |name| inputs.loader.checkpoint_layer_index(inputs.config, name),
         |name, dtype, stored| {
             inputs

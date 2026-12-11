@@ -38,6 +38,15 @@ const FLASH_NEXT_ISQ: &[&str] = &[
 ];
 const FLASH_NEXT_MIXER_ISQ: &str = r"^(language_model\.model|model\.language_model|model)\.hyper_connection_mixer\.(input_mix_weight_down|input_mix_weight_up)\.weight$";
 const MTP_LAYERS: &str = r"^mtp\.layers\.(\d+)";
+const MTP_PREFIX: &str = "mtp.";
+const VISION_COMPONENT: &str = "visual";
+
+// What a loader skips of a checkpoint takes nothing: the MTP head unless asked for, the vision tower when text-only
+pub(super) fn skipped_tensor_bytes(tensor_name: &str, mtp: bool, vision: bool) -> Option<usize> {
+    let skipped = (!mtp && tensor_name.starts_with(MTP_PREFIX))
+        || (!vision && tensor_name.split('.').any(|part| part == VISION_COMPONENT));
+    skipped.then_some(0)
+}
 // A built-in MTP head's routed expert stacks, which stay on the GPU while the model's are offloaded
 const MTP_HEAD_EXPERTS: [&str; 3] = [
     "mtp.layers.0.mlp.experts.gate_proj.weight",
@@ -324,6 +333,16 @@ macro_rules! qwen3_5_loader {
         }
 
         impl DeviceMappedModelLoader for $loader {
+            fn checkpoint_tensor_bytes(
+                &self,
+                config: &str,
+                tensor_name: &str,
+                _dtype: &str,
+                _stored_bytes: usize,
+            ) -> Option<usize> {
+                let mtp = parse_config(config, $moe).is_ok_and(|cfg| cfg.mtp);
+                skipped_tensor_bytes(tensor_name, mtp, true)
+            }
             fn mapped_max_act_size_elems(
                 &self,
                 config: &str,
