@@ -69,10 +69,15 @@ layout(push_constant) uniform PushConstants {
 
 const uint THREADS = MATVEC_THREADS;
 const uint QK = 32;
-#ifndef MATVEC_ROWS
-#define MATVEC_ROWS 2
-#endif
+#ifdef MATVEC_ROWS
 const uint ROWS = MATVEC_ROWS;
+#elif defined(UNROLL_M) && !defined(GLU) && MATVEC_THREADS == 32
+// the plain multi-row builds' weight rows, set where the pipeline is made: 4 for a large matrix, so each activation
+// block read serves more of them (kernels.rs' MATVEC_WIDE_ROWS)
+layout(constant_id = 0) const uint ROWS = 2;
+#else
+const uint ROWS = 2;
+#endif
 const uint MAX_M = 8;
 // a subgroup's sums, combined across the workgroup's subgroups by thread 0
 const uint MAX_SUBGROUPS = THREADS / 8;
