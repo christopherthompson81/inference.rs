@@ -17,6 +17,8 @@ pub struct Pipeline {
     // bit b: binding b's buffer may be written (its block not decorated NonWritable)
     writes: u64,
     unit: crate::Unit,
+    // its invocations a workgroup, where its SPIR-V says
+    threads: Option<u32>,
     // the driver's statistics, under STATISTICS_ENV
     statistics: Option<std::sync::Arc<[crate::Executable]>>,
 }
@@ -300,6 +302,14 @@ impl Pipeline {
             .map_err(|err| Error::Invalid(format!("embedded SPIR-V: {err}")))?;
         let writes = writable_bindings(&code);
         let unit = crate::Unit::of_spirv(&code);
+        let threads = {
+            let values: Vec<u32> = if constants.is_empty() {
+                constant.into_iter().collect()
+            } else {
+                constants.to_vec()
+            };
+            crate::units::workgroup_threads(&code, &values)
+        };
         let layout_bindings: Vec<_> = (0..bindings as u32)
             .map(|binding| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -386,6 +396,7 @@ impl Pipeline {
                 name,
                 writes,
                 unit,
+                threads,
                 statistics,
             })
         }
@@ -533,6 +544,7 @@ impl Pipeline {
             self.name,
             self.unit,
             groups.iter().map(|&g| u64::from(g)).product(),
+            self.footprint(),
         );
     }
 
@@ -549,6 +561,22 @@ impl Pipeline {
     /// What its multiply-adds run on, from its SPIR-V.
     pub fn unit(&self) -> crate::Unit {
         self.unit
+    }
+
+    /// What its workgroup holds on a compute unit: registers and shared memory only where the driver's statistics
+    /// were captured ([`crate::STATISTICS_ENV`], or while profiling).
+    pub fn footprint(&self) -> crate::Footprint {
+        let executable = self.statistics.as_deref().and_then(|e| e.first());
+        let number = |name: &str| {
+            executable
+                .and_then(|e| e.number(name))
+                .and_then(|n| u32::try_from(n).ok())
+        };
+        crate::Footprint {
+            threads: self.threads,
+            registers: number("Register Count"),
+            shared: number("Shared Memory Size"),
+        }
     }
 
     /// The bindings its shader may write, bit `b` for binding `b`.

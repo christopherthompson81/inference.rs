@@ -21,6 +21,15 @@ const FMA_ITERATIONS: u32 = 1024;
 // independent vec4 chains per thread in fma.comp, two operations a multiply-add
 const FMA_FLOPS_PER_ITERATION: f64 = (16 * 4 * 2) as f64;
 // a matrix unit's peak kernel: workgroups, subgroups each, independent accumulators each, rounds
+// the residency probe's shared-memory sizes as divisors of the device's per-workgroup limit, the most workgroups a
+// unit it tries, its chain's rounds, and the time over one a unit's past which a count no longer fits at once
+const RESIDENCY_DIVISORS: [u32; 7] = [1, 2, 3, 4, 6, 8, 16];
+const RESIDENCY_MAX: u32 = 32;
+const RESIDENCY_ITERATIONS: u32 = 4096;
+const RESIDENCY_STEP: f64 = 1.5;
+const NVIDIA_VENDOR_ID: u32 = 0x10de;
+// every NVIDIA SM since Kepler has 64K 32-bit registers
+const NVIDIA_SM_REGISTERS: u32 = 65536;
 const MATRIX_GROUPS: u32 = 1024;
 const MATRIX_SUBGROUPS: u32 = 4;
 const MATRIX_ITERATIONS: u32 = 2048;
@@ -65,6 +74,12 @@ pub struct Roofline {
     pub host: HostPeaks,
     /// The device's compute units, where its driver says ([`crate::Device::compute_units`]).
     pub compute_units: Option<u32>,
+    /// Workgroups of 32 invocations a compute unit holds at once by their shared memory (bytes, workgroups), measured
+    /// where the compute units are known; the smallest size's count is the unit's workgroup limit.
+    pub residency: Vec<(u32, u32)>,
+    /// A compute unit's invocations and 32-bit registers, where the driver says (registers: NVIDIA's 64K an SM).
+    pub unit_threads: Option<u32>,
+    pub unit_registers: Option<u32>,
 }
 
 /// What bounds a piece of work: its multiply-adds' time at its unit's peak and its bytes' at the read bandwidth.
@@ -198,6 +213,9 @@ impl Roofline {
                 .collect(),
             floor_ns,
             compute_units: self.compute_units.unwrap_or_default(),
+            residency: self.residency.clone(),
+            unit_threads: self.unit_threads.unwrap_or_default(),
+            unit_registers: self.unit_registers.unwrap_or_default(),
         }
     }
 
@@ -242,6 +260,21 @@ impl std::fmt::Display for Roofline {
         }
         if let Some(units) = self.compute_units {
             write!(f, ", {units} compute units")?;
+        }
+        if let Some(threads) = self.unit_threads {
+            write!(f, " of {threads} invocations")?;
+        }
+        if !self.residency.is_empty() {
+            let fits: Vec<String> = self
+                .residency
+                .iter()
+                .map(|(bytes, groups)| format!("{groups} at {bytes} B"))
+                .collect();
+            write!(
+                f,
+                "; workgroups a unit by shared memory: {}",
+                fits.join(", ")
+            )?;
         }
         for m in &self.matrix {
             let [mm, n, k] = m.shape;
@@ -851,6 +884,10 @@ impl Bench {
             matrix: self.measure_matrix_units()?,
             host: self.measure_host()?,
             compute_units: self.device.compute_units(),
+            residency: self.measure_residency()?,
+            unit_threads: self.device.unit_threads(),
+            unit_registers: (self.device.properties().vendor_id == NVIDIA_VENDOR_ID)
+                .then_some(NVIDIA_SM_REGISTERS),
         })
     }
 
@@ -939,6 +976,46 @@ impl Bench {
         Ok(Ok(2.0 * macs / ns / 1e3))
     }
 
+    // each probed shared-memory size's workgroups a compute unit holds at once: the most of RESIDENCY_MAX whose
+    // dispatch of that many a unit runs within RESIDENCY_STEP of one a unit's time
+    fn measure_residency(&self) -> Result<Vec<(u32, u32)>> {
+        let Some(units) = self.device.compute_units() else {
+            return Ok(Vec::new());
+        };
+        let max = self
+            .device
+            .properties()
+            .limits
+            .max_compute_shared_memory_size;
+        let out = Buffer::new(&self.device, (units * RESIDENCY_MAX * 32) as usize * 4)?;
+        let push = push_bytes(&[RESIDENCY_ITERATIONS, NEVER]);
+        let mut fits = Vec::new();
+        for divisor in RESIDENCY_DIVISORS {
+            let words = max / 4 / divisor;
+            let name: &'static str =
+                Box::leak(format!("bench_residency {}", words * 4).into_boxed_str());
+            let constants: &'static [u32] = Box::leak(Box::new([words]));
+            let pipeline =
+                self.build(PipelineSpec::new(shaders::RESIDENCY, 1, 8, name).constants(constants))?;
+            let time = |k: u32| {
+                self.fastest(|r, _| {
+                    pipeline.dispatch(r, &[out.buffer], &push, [units * k, 1, 1]);
+                    Ok(())
+                })
+            };
+            let one = time(1)?;
+            let mut resident = RESIDENCY_MAX;
+            for k in 2..=RESIDENCY_MAX {
+                if time(k)? > RESIDENCY_STEP * one {
+                    resident = k - 1;
+                    break;
+                }
+            }
+            fits.push((words * 4, resident));
+        }
+        Ok(fits)
+    }
+
     // the bus both ways, a shader reading host memory, and a host thread's copies
     fn measure_host(&self) -> Result<HostPeaks> {
         let host = Buffer::host(&self.device, TRANSFER_BYTES)?;
@@ -1017,6 +1094,28 @@ impl Drop for Bench {
                 pipeline.destroy(self.device.raw());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod spirv_tests {
+    // a plain local size, and one a specialization constant sets (the matrix kernels' width, constant 3)
+    #[test]
+    fn a_kernel_names_its_workgroup_size() {
+        let words = |spirv: &[u8]| {
+            ash::util::read_spv(&mut std::io::Cursor::new(spirv)).expect("built SPIR-V")
+        };
+        let residency = words(super::shaders::RESIDENCY);
+        assert_eq!(
+            crate::units::workgroup_threads(&residency, &[1024]),
+            Some(32)
+        );
+        let (_, _, _, peak) = super::shaders::MATRIX[0];
+        let peak = words(peak);
+        assert_eq!(
+            crate::units::workgroup_threads(&peak, &[16, 8, 16, 128]),
+            Some(128)
+        );
     }
 }
 
