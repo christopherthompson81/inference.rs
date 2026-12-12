@@ -229,7 +229,8 @@ impl Allocation {
     // frees it, and takes device memory off the context's count
     unsafe fn release(self, context: &Device) {
         if self.ptr.is_null() {
-            context.device_bytes.fetch_sub(self.size, Ordering::Relaxed);
+            let held = context.device_bytes.fetch_sub(self.size, Ordering::Relaxed) - self.size;
+            crate::stream::note_device_free(self.size, held);
         }
         // SAFETY: the caller's contract
         unsafe { self.free(&context.device) };
@@ -422,13 +423,16 @@ impl Buffer {
         let mut pooled = take();
         // short of room, finished work's buffers come back before any idle one is freed: a prompt's temporaries
         // (recorded a forward ahead of the GPU) are the sizes the next ones take
+        let waiting = crate::stream::time(crate::stream::HostPhase::AllocWait);
         while pooled.is_none()
             && device_local
             && context.device_free() < capacity + ROOM_MARGIN_BYTES
             && context.try_wait_oldest()?
         {
+            crate::stream::note_room_wait();
             pooled = take();
         }
+        drop(waiting);
         if let Some(held) = pooled {
             let Allocation { buffer, ptr, .. } = held.allocation;
             let early = !ptr.is_null() && !Held::idle(&held);
@@ -491,6 +495,7 @@ impl Buffer {
         context.live()?;
         let out_of_memory =
             |r: &Result<Self>| matches!(r, Err(Error::Vk(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)));
+        let freeing = crate::stream::time(crate::stream::HostPhase::AllocFreeIdle);
         if device_local || context.unified {
             let stale = context
                 .pool
@@ -502,10 +507,12 @@ impl Buffer {
         if device_local {
             make_room(context, capacity)?;
         }
+        drop(freeing);
         let first = Self::allocate_once(context, len, capacity, device_local, pooled);
         if !device_local || !out_of_memory(&first) {
             return first;
         }
+        let freeing = crate::stream::time(crate::stream::HostPhase::AllocFreeIdle);
         context.try_synchronize()?;
         let idle = context
             .pool
@@ -513,6 +520,7 @@ impl Buffer {
             .expect("vulkan pool poisoned")
             .drain(true);
         drop(idle);
+        drop(freeing);
         let retried = Self::allocate_once(context, len, capacity, true, pooled);
         if !out_of_memory(&retried) {
             return retried;
@@ -536,6 +544,7 @@ impl Buffer {
         device_local: bool,
         pooled: bool,
     ) -> Result<Self> {
+        let _timer = crate::stream::time(crate::stream::HostPhase::AllocNew);
         let device = &context.device;
         let (buffer, memory) = create_bound(context, capacity, device_local)?;
         // SAFETY: a host-visible allocation is mapped whole for the buffer's life
@@ -548,7 +557,8 @@ impl Buffer {
                     .cast()
             };
             if device_local {
-                context.device_bytes.fetch_add(capacity, Ordering::Relaxed);
+                let held = context.device_bytes.fetch_add(capacity, Ordering::Relaxed) + capacity;
+                crate::stream::note_device_allocation(capacity, held);
             }
             // unpooled too: a batch still copying into it keeps it from being freed under the copy
             let held = Arc::new(Held {

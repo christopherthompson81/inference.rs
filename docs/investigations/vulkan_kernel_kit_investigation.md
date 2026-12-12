@@ -656,3 +656,38 @@ Flexible granularities: int8 K = 32 at every scope (subgroup; workgroups of 32 t
 
 **Implies:** the int8 K = 16 shapes build and silently compute zeros: no K = 16 int8 path on this driver, listed or
 not. The check's `Fails` on them is also its negative case (a shape that runs but is wrong is caught).
+
+## Run 20 - 2026-12-12 06:03
+
+Question: the Gemma 4 12B Vulkan work (`sliding_window_kv_investigation.md` Runs 11-13) leaned on the profiler; where
+did it fall short, and do the fixes catch what it missed?
+
+Shortcomings found there:
+- The planner never ranked the attention kernels (the largest prompt cost): `paged_prefill`, `qsa_rows_attention`
+  and `paged_decode` declared no work, so their rows had no bound. Their throughput was worked out by hand.
+- `VULKAN_KIT_HOST_PHASES` put ~520 us a dispatch in `alloc` and stopped there; splitting it took temporary timers.
+- Nothing reported device-memory churn, which was the actual fault (a dead context-sized cache crowding the pool).
+- A memory note said decode profiles need `INFERENCE_VULKAN_REPLAY=0`.
+
+Changes:
+- The three attention ops declare their useful work: (row, key) pairs within causal and window bounds times heads
+  times both head widths as multiply-adds, each kv head's positions read once (`CacheShape::position_bytes`, a
+  quantized row's data and scales) plus f32 query and output rows as bytes. Rows key on heads, kv heads, head size
+  and window, not context, so a prompt's chunks pool into one row. QSA and decode declare their bound (every cell of
+  the width, the longest context), since kept cells and context lengths are on the device.
+- `alloc` prints its parts: waiting on batches for room, freeing idle buffers (stale drain, `make_room`, the
+  out-of-memory retry's drain), new device memory.
+- Each profile window prints device memory allocated and freed (MB, count, largest), waits on a batch for room, and
+  the most device memory held.
+
+Checks (Gemma 4 12B, 3090, `needle.py 170000` = 39,306 tokens):
+- Prefill planner: `paged_prefill_cm2_h512 heads=16/1 head=512` 2,396 ms a window, 47% of its compute bound, 25.6% of
+  GPU time lost, first row; the sliding build 61%.
+- Decode planner: `paged_decode_stream_c64_f16 heads=16/8 head=256 window=1024` first row at 42% of its bandwidth
+  bound (154 ms a window lost), ahead of the q4_0 GLU matvec at 90%.
+- The dead preallocation put back for one build: each window 40-43 GB allocated and freed in ~3,300 allocations,
+  ~1,600 waits for room; `alloc` 514 us = 328 waiting for room + 70 freeing + 115 new memory. Without it: 0 allocated,
+  0 waits, 23.7 GB held.
+- Replay: Gemma 4 does not replay decode by default (`replays_vulkan_decode`), which is why its profile looked like a
+  replay-off one. Forced on (`INFERENCE_VULKAN_REPLAY=1`), the profile times replayed dispatches as usual (340K a
+  window). Replay itself is slower here, 57-59 tok/s against 68: ~3.5 ms a token of idle between batches.

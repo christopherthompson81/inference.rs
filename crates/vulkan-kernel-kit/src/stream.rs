@@ -256,6 +256,36 @@ impl TransferCount {
 
 static READ_BACK: TransferCount = TransferCount::new();
 static UPLOADED: TransferCount = TransferCount::new();
+// device memory allocated and freed, for the profile's report: a working set past the room beside the long-lived
+// buffers churns through both every window (each a driver call on the recording thread) where the kernels' timings
+// look fine
+static NEW_DEVICE: TransferCount = TransferCount::new();
+static FREED_DEVICE: TransferCount = TransferCount::new();
+static ROOM_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HELD_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Notes a device allocation of `bytes`, with the device bytes held after it.
+pub(crate) fn note_device_allocation(bytes: u64, held: u64) {
+    NEW_DEVICE.note(bytes as usize);
+    HELD.store(held, std::sync::atomic::Ordering::Relaxed);
+    if profile_on() {
+        HELD_PEAK.fetch_max(held, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Notes a device allocation of `bytes` freed, with the device bytes held after it.
+pub(crate) fn note_device_free(bytes: u64, held: u64) {
+    FREED_DEVICE.note(bytes as usize);
+    HELD.store(held, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Notes a wait on a batch for room in device memory, while profiling.
+pub(crate) fn note_room_wait() {
+    if profile_on() {
+        ROOM_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 fn profile_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -308,9 +338,15 @@ pub(crate) enum HostPhase {
     Close,
     Submit,
     Free,
+    // parts of Alloc, printed within it
+    AllocWait,
+    AllocFreeIdle,
+    AllocNew,
 }
 
-const HOST_PHASE_NAMES: [&str; 13] = [
+// the phases from AllocWait on are parts of Alloc's time
+const ALLOC_PARTS: usize = HostPhase::AllocWait as usize;
+const HOST_PHASE_NAMES: [&str; 16] = [
     "alloc",
     "open",
     "hazards",
@@ -324,9 +360,12 @@ const HOST_PHASE_NAMES: [&str; 13] = [
     "close",
     "submit",
     "free",
+    "waiting on batches for room",
+    "freeing idle buffers",
+    "new device memory",
 ];
-static HOST_PHASE_NS: [std::sync::atomic::AtomicU64; 13] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+static HOST_PHASE_NS: [std::sync::atomic::AtomicU64; 16] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 /// Set to time the host's recording by phase (alone: the GPU profile's query pools would weigh on what it times),
 /// printed as microseconds a dispatch every `PROFILE_PRINT_SECS`.
@@ -352,7 +391,7 @@ pub(crate) fn count_phase_dispatch() {
     }
     *since = Some(std::time::Instant::now());
     HOST_PHASE_DISPATCHES.store(0, std::sync::atomic::Ordering::Relaxed);
-    let phases: Vec<String> = HOST_PHASE_NAMES
+    let us: Vec<String> = HOST_PHASE_NAMES
         .iter()
         .zip(&HOST_PHASE_NS)
         .map(|(name, ns)| {
@@ -360,6 +399,8 @@ pub(crate) fn count_phase_dispatch() {
             format!("{name} {:.2}", ns / 1e3 / dispatches as f64)
         })
         .collect();
+    let mut phases = us[..ALLOC_PARTS].to_vec();
+    phases[HostPhase::Alloc as usize] += &format!(" ({})", us[ALLOC_PARTS..].join(", "));
     eprintln!(
         "vulkan host us a dispatch over {dispatches} dispatches: {}",
         phases.join(", ")
@@ -617,6 +658,20 @@ impl Profile {
                 "  host transfers: read back {}, uploaded {}",
                 READ_BACK.take(),
                 UPLOADED.take()
+            );
+            eprintln!(
+                "  device memory: allocated {}, freed {}, {} waits on a batch for room, {:.1} MB held at most",
+                NEW_DEVICE.take(),
+                FREED_DEVICE.take(),
+                ROOM_WAITS.swap(0, std::sync::atomic::Ordering::Relaxed),
+                {
+                    // a window with no allocation peaks at what it held throughout
+                    let held = HELD.load(std::sync::atomic::Ordering::Relaxed);
+                    HELD_PEAK
+                        .swap(held, std::sync::atomic::Ordering::Relaxed)
+                        .max(held) as f64
+                        / 1e6
+                }
             );
             if let Some(peaks) = self.peaks {
                 print_plan(&plan(&rows, peaks), total, peaks);
