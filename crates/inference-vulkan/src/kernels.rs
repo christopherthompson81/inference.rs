@@ -3328,6 +3328,7 @@ mod tests {
                     bindings: MMC_BINDINGS,
                     push_bytes: MMC_PUSH_BYTES,
                     bytes: len + 2 * X_ROWS * cols + 4 * X_ROWS * rows,
+                    macs: X_ROWS * rows * cols,
                     warmup: 20,
                     reps: 100,
                     work_probes: &WORK_PROBES,
@@ -3896,6 +3897,7 @@ mod tests {
                 bindings: MATVECS_BINDINGS,
                 push_bytes: MATVECS_PUSH_BYTES,
                 bytes: len + MatVec::scratch_bytes(x_rows, cols) + x_rows * rows * 4,
+                macs: x_rows * rows * cols,
                 warmup: 5,
                 reps: 20,
                 work_probes: &[],
@@ -3958,6 +3960,7 @@ mod tests {
                 bindings: crate::ops::EXACT_BINDINGS,
                 push_bytes: crate::ops::EXACT_PUSH_BYTES,
                 bytes: len + cols * 4 + rows * 4,
+                macs: rows * cols,
                 warmup: 20,
                 reps: 100,
                 work_probes: &[],
@@ -4405,102 +4408,133 @@ mod tests {
         Ok(())
     }
 
-    // a prompt chunk's attention over Qwen4 35B-A3B's f16 caches (16 query heads over 2 kv heads of 256), 2,048 rows at
-    // the start, middle and end of a 12K prompt: GPU time from the profiler's timestamps (run with
-    // VULKAN_KIT_PROFILE set) and the causal work's rate (scores and values, 2 flops a multiply-add)
+    // attention at model shapes, a 512-row prompt chunk and a decode step at short to long contexts over f16 caches,
+    // each timed by the kit and read against its bound at this device's peaks: the useful multiply-adds (scores and
+    // values within each row's causal window) on the fastest unit its pipelines ran on, and the cache bytes it reads
     #[test]
     #[ignore = "benchmark"]
-    fn prompt_attention_throughput() -> Result<()> {
+    fn attention_against_its_bounds() -> Result<()> {
         let Some(context) = context() else {
             return Ok(());
         };
-        if std::env::var_os(crate::kit::PROFILE_ENV).is_none() {
-            eprintln!("skipping: {} unset", crate::kit::PROFILE_ENV);
-            return Ok(());
-        }
-        const REPEATS: usize = 20;
-        const BLOCK: usize = 16;
-        const HEADS: usize = 16;
-        const KV_HEADS: usize = 2;
-        const HEAD: usize = 256;
-        const ROWS: usize = 2048;
-        const MAX_CONTEXT: usize = 12288;
-        let blocks = MAX_CONTEXT / BLOCK;
-        let cache_bytes = blocks * KV_HEADS * HEAD * BLOCK * 2;
-        let kc = Arc::new(Buffer::with_bytes(
-            context.device(),
-            &vec![0x3c; cache_bytes],
-        )?);
-        let vc = Arc::new(Buffer::with_bytes(
-            context.device(),
-            &vec![0x3c; cache_bytes],
-        )?);
-        let table: Vec<u8> = (0..blocks as u32).flat_map(u32::to_le_bytes).collect();
-        let tables = Arc::new(Buffer::with_bytes(context.device(), &table)?);
-        let q = Arc::new(Buffer::with_f32(
-            context.device(),
-            &vec![0.01; ROWS * HEADS * HEAD],
-        )?);
-        let out = Arc::new(Buffer::new(context.device(), ROWS * HEADS * HEAD * 4)?);
-        // an f16 cache, then 8- and 3-bit ones (their rows fit the f16 cache's bytes, whose 0x3c fill decodes finite)
-        for (quant, ctx) in [None, Some((8, 8)), Some((3, 3))]
-            .into_iter()
-            .flat_map(|quant| [ROWS, 3 * ROWS, MAX_CONTEXT].map(|ctx| (quant, ctx)))
-        {
-            let partials = Arc::new(Buffer::new(
-                context.device(),
-                crate::PagedPrefill::partials_bytes(ROWS, HEADS, HEAD, ctx),
-            )?);
-            let op = crate::PagedPrefill {
-                shape: ops::CacheShape {
-                    kv_heads: KV_HEADS,
-                    head_size: HEAD,
-                    block_size: BLOCK,
-                    x: 8,
-                    f16: quant.is_none(),
-                    quant,
-                },
-                window: None,
-                rows: ROWS,
-                heads: HEADS,
-                context: ctx,
-                scale: 0.0625,
-                q: (&q, 0),
-                key_cache: &kc,
-                value_cache: &vc,
-                block_table: (&tables, 0),
-                partials: &partials,
-                out: (&out, 0),
-                keep: None,
+        const ROWS: usize = 512;
+        const CONTEXTS: [usize; 3] = [4096, 16384, 32768];
+        const WARMUP: usize = 3;
+        const REPS: usize = 10;
+        // name, query heads, kv heads, head size, block, sliding window
+        type Shape = (&'static str, usize, usize, usize, usize, Option<usize>);
+        const SHAPES: [Shape; 4] = [
+            ("Gemma 4 full", 16, 1, 512, 32, None),
+            ("Gemma 4 sliding", 16, 8, 256, 32, Some(1024)),
+            ("Qwen4 full", 16, 2, 256, 16, None),
+            ("GQA head 128", 32, 8, 128, 16, None),
+        ];
+        let bench = crate::kit::Bench::new(context.device())?;
+        let roofline = bench.roofline()?;
+        println!("{roofline}");
+        let device = context.device();
+        for (name, heads, kv_heads, head, block, window) in SHAPES {
+            let max_context = CONTEXTS[CONTEXTS.len() - 1];
+            let blocks = max_context / block;
+            let shape = ops::CacheShape {
+                kv_heads,
+                head_size: head,
+                block_size: block,
+                x: 8,
+                f16: true,
+                quant: None,
             };
-            let run = || -> Result<()> {
-                for _ in 0..REPEATS {
-                    context.record(|r| r.paged_prefill(&op))?;
-                }
-                context.synchronize()
-            };
-            run()?;
-            context.take_profile()?;
-            run()?;
-            let kernels = context.take_profile()?;
-            // row r of the chunk attends to its first ctx - ROWS + r + 1 positions
-            let pairs: f64 = (0..ROWS).map(|r| (ctx - ROWS + r + 1) as f64).sum();
-            let flops = 4.0 * pairs * (HEADS * HEAD) as f64;
-            let each: Vec<String> = kernels
-                .iter()
-                .map(|(name, count, ns)| {
-                    let us = ns / 1e3 / *count as f64;
-                    format!(
-                        "{name} {us:.0} us ({:.1} TFLOPS)",
-                        flops / (us * 1e-6) / 1e12
-                    )
-                })
-                .collect();
-            let cache = quant.map_or("f16".to_string(), |(k, _)| format!("q{k}"));
-            println!(
-                "{cache}: {ROWS} rows over {ctx} positions: {}",
-                each.join(", ")
-            );
+            // 0x3c bytes decode to a finite f16
+            let cache_bytes = blocks * kv_heads * head * block * 2;
+            let kc = Arc::new(Buffer::with_bytes(device, &vec![0x3c; cache_bytes])?);
+            let vc = Arc::new(Buffer::with_bytes(device, &vec![0x3c; cache_bytes])?);
+            let table: Vec<u8> = (0..blocks as u32).flat_map(u32::to_le_bytes).collect();
+            let tables = Arc::new(Buffer::with_bytes(device, &table)?);
+            let q = Arc::new(Buffer::with_f32(device, &vec![0.01; ROWS * heads * head])?);
+            let out = Arc::new(Buffer::new(device, ROWS * heads * head * 4)?);
+            let scale = 1.0 / (head as f32).sqrt();
+            for ctx in CONTEXTS {
+                let partials = Arc::new(Buffer::new(
+                    device,
+                    crate::PagedPrefill::partials_bytes(ROWS, heads, head, ctx),
+                )?);
+                let op = crate::PagedPrefill {
+                    shape,
+                    window,
+                    rows: ROWS,
+                    heads,
+                    context: ctx,
+                    scale,
+                    q: (&q, 0),
+                    key_cache: &kc,
+                    value_cache: &vc,
+                    block_table: (&tables, 0),
+                    partials: &partials,
+                    out: (&out, 0),
+                    keep: None,
+                };
+                let sample = bench.sample(WARMUP, REPS, &mut |raw, _| {
+                    context.wrap(raw).paged_prefill(&op)
+                });
+                let sample = match sample {
+                    Ok(sample) => sample,
+                    Err(err) => {
+                        println!("{name}: {ROWS} rows over {ctx}: not run ({err})");
+                        continue;
+                    }
+                };
+                let pairs = ops::causal_pairs(ROWS, ctx, window);
+                let macs = (pairs * heads * head * 2) as f64;
+                let read = window.map_or(ctx, |w| (w + ROWS - 1).min(ctx));
+                let bytes = (read * kv_heads * shape.position_bytes()) as f64;
+                let bound = roofline.bound(&sample.units, macs, bytes);
+                let kernels: Vec<&str> = sample.units.iter().map(|u| u.0).collect();
+                println!(
+                    "{name}: {ROWS} rows over {ctx}: {:.2} ms, {:.1} TFLOPS useful, {} [{}]",
+                    sample.ns / 1e6,
+                    2.0 * macs / sample.ns / 1e3,
+                    bound.share(sample.ns),
+                    kernels.join(", ")
+                );
+            }
+            for ctx in CONTEXTS {
+                let lens = Arc::new(Buffer::with_bytes(device, &(ctx as u32).to_le_bytes())?);
+                let partials = Arc::new(Buffer::new(
+                    device,
+                    crate::PagedDecode::partials_bytes(1, heads, head, ctx),
+                )?);
+                let op = crate::PagedDecode {
+                    shape,
+                    window,
+                    seqs: 1,
+                    heads,
+                    max_blocks: blocks,
+                    max_context: ctx,
+                    scale,
+                    q: (&q, 0),
+                    key_cache: &kc,
+                    value_cache: &vc,
+                    block_tables: (&tables, 0),
+                    context_lens: (&lens, 0),
+                    partials: &partials,
+                    out: &out,
+                };
+                let sample = bench.sample(WARMUP, REPS, &mut |raw, _| {
+                    context.wrap(raw).paged_decode(&op)
+                })?;
+                let span = window.map_or(ctx, |w| w.min(ctx));
+                let macs = (span * heads * head * 2) as f64;
+                let bytes = (span * kv_heads * shape.position_bytes()) as f64;
+                let bound = roofline.bound(&sample.units, macs, bytes);
+                let kernels: Vec<&str> = sample.units.iter().map(|u| u.0).collect();
+                println!(
+                    "{name}: decode over {ctx}: {:.1} us, {:.0} GB/s of cache, {} [{}]",
+                    sample.ns / 1e3,
+                    bytes / sample.ns,
+                    bound.share(sample.ns),
+                    kernels.join(", ")
+                );
+            }
         }
         Ok(())
     }
