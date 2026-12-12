@@ -3320,6 +3320,7 @@ mod tests {
                 let blocks_define = blocks.to_string();
                 let subject = crate::kit::Subject {
                     source: &source,
+                    target: crate::kit::Target::default(),
                     defines: &[
                         ("BLOCKS", &blocks_define),
                         ("A_TILES", "1"),
@@ -3893,6 +3894,7 @@ mod tests {
             let source = shaders.join(format!("mul_mat_vecs_multi_{name}.comp"));
             let subject = crate::kit::Subject {
                 source: &source,
+                target: crate::kit::Target::default(),
                 defines: &[("MATVEC_ROWS", &rows_define)],
                 bindings: MATVECS_BINDINGS,
                 push_bytes: MATVECS_PUSH_BYTES,
@@ -3956,6 +3958,7 @@ mod tests {
             let lanes_define = lanes.to_string();
             let subject = crate::kit::Subject {
                 source: &source,
+                target: crate::kit::Target::default(),
                 defines: &[("LANES_PER_BLOCK", &lanes_define)],
                 bindings: crate::ops::EXACT_BINDINGS,
                 push_bytes: crate::ops::EXACT_PUSH_BYTES,
@@ -4534,6 +4537,194 @@ mod tests {
                     bound.share(sample.ns),
                     kernels.join(", ")
                 );
+            }
+        }
+        Ok(())
+    }
+
+    // the 512-wide cm2 prompt attention against variants of it (`.comp` files, comma-separated, in the env var below),
+    // at Gemma 4's full-attention shape over random f16 caches: a comparison with each variant checked against the
+    // shipped kernel's output, then each variant's limiter by its probes (PROBE_NO_K / PROBE_NO_V, where it has them)
+    #[test]
+    #[ignore = "benchmark"]
+    fn prompt_attention_variants_compare() -> Result<()> {
+        const VARIANTS_ENV: &str = "INFERENCE_VULKAN_PREFILL_VARIANTS";
+        const ROWS: usize = 512;
+        const HEADS: usize = 16;
+        const KV_HEADS: usize = 1;
+        const HEAD: usize = 512;
+        const BLOCK: usize = 32;
+        const CONTEXTS: [usize; 2] = [4096, 16384];
+        // f16 accumulation of scores and values over random inputs, relative to the largest output
+        const TOLERANCE: f64 = 1e-2;
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        let Ok(list) = std::env::var(VARIANTS_ENV) else {
+            eprintln!("skipping: {VARIANTS_ENV} unset");
+            return Ok(());
+        };
+        let device = context.device();
+        let bench = crate::kit::Bench::new(device)?;
+        let roofline = bench.roofline()?;
+        let blocks = CONTEXTS[CONTEXTS.len() - 1] / BLOCK;
+        let shape = ops::CacheShape {
+            kv_heads: KV_HEADS,
+            head_size: HEAD,
+            block_size: BLOCK,
+            x: 8,
+            f16: true,
+            quant: None,
+        };
+        let random_f16 = |n: usize, seed: u64| -> Vec<u8> {
+            let mut state = seed;
+            (0..n)
+                .flat_map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let v = ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+                    half::f16::from_f32(v).to_le_bytes()
+                })
+                .collect()
+        };
+        let cache_values = blocks * KV_HEADS * HEAD * BLOCK;
+        let kc = Arc::new(Buffer::with_bytes(device, &random_f16(cache_values, 1))?);
+        let vc = Arc::new(Buffer::with_bytes(device, &random_f16(cache_values, 2))?);
+        // a shuffled block table, as a real cache's
+        let table: Vec<u8> = (0..blocks as u32)
+            .flat_map(|b| ((b * 7 + 3) % blocks as u32).to_le_bytes())
+            .collect();
+        let tables = Arc::new(Buffer::with_bytes(device, &table)?);
+        let q: Vec<f32> = (0..ROWS * HEADS * HEAD)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        let q = Arc::new(Buffer::with_f32(device, &q)?);
+        let out = Arc::new(Buffer::new(device, ROWS * HEADS * HEAD * 4)?);
+        let mut builds: Vec<(String, std::path::PathBuf, Arc<crate::kit::Pipeline>)> = Vec::new();
+        for path in list.split(',').map(std::path::PathBuf::from) {
+            let spirv = crate::kit::compile_for(&path, &[], crate::kit::Target::Vulkan13)?;
+            let name = path
+                .file_stem()
+                .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+            let pipeline = bench.pipeline(
+                spirv,
+                ops::PAGED_PREFILL_BINDINGS,
+                ops::PAGED_PREFILL_PUSH_BYTES,
+                name.clone(),
+            )?;
+            builds.push((name, path, pipeline));
+        }
+        // the first variant with its K reads stubbed out: a break probe its check must catch
+        let mutant = match builds.first() {
+            Some((name, path, _)) => {
+                let spirv = crate::kit::compile_for(
+                    path,
+                    &[("PROBE_NO_K", "")],
+                    crate::kit::Target::Vulkan13,
+                )?;
+                Some(bench.pipeline(
+                    spirv,
+                    ops::PAGED_PREFILL_BINDINGS,
+                    ops::PAGED_PREFILL_PUSH_BYTES,
+                    format!("{name}, no k loads"),
+                )?)
+            }
+            None => None,
+        };
+        for ctx in CONTEXTS {
+            let partials = Arc::new(Buffer::new(
+                device,
+                crate::PagedPrefill::partials_bytes(ROWS, HEADS, HEAD, ctx),
+            )?);
+            let op = crate::PagedPrefill {
+                shape,
+                window: None,
+                rows: ROWS,
+                heads: HEADS,
+                context: ctx,
+                scale: 1.0 / (HEAD as f32).sqrt(),
+                q: (&q, 0),
+                key_cache: &kc,
+                value_cache: &vc,
+                block_table: (&tables, 0),
+                partials: &partials,
+                out: (&out, 0),
+                keep: None,
+            };
+            context.record(|r| r.paged_prefill(&op))?;
+            context.synchronize()?;
+            let want = out.read_f32()?;
+            let largest = want.iter().fold(0f32, |m, v| m.max(v.abs())) as f64;
+            let check = || -> Result<f64> {
+                let got = out.read_f32()?;
+                Ok(got
+                    .iter()
+                    .zip(&want)
+                    .map(|(g, w)| (g - w).abs() as f64)
+                    .fold(0.0, f64::max)
+                    / largest)
+            };
+            let mut variants = vec![
+                crate::kit::Variant::new("shipped", |raw, _| context.wrap(raw).paged_prefill(&op))
+                    .checked(check),
+            ];
+            for (name, _, pipeline) in &builds {
+                variants.push(
+                    crate::kit::Variant::new(name.clone(), |raw, _| {
+                        context.wrap(raw).paged_prefill_on(&op, Some(pipeline))
+                    })
+                    .checked(check),
+                );
+            }
+            if let Some(pipeline) = &mutant {
+                variants.push(
+                    crate::kit::Variant::new("no k loads (break probe)", |raw, _| {
+                        context.wrap(raw).paged_prefill_on(&op, Some(pipeline))
+                    })
+                    .checked(check)
+                    .mutant(),
+                );
+            }
+            let opts = crate::kit::Compare {
+                rounds: 3,
+                warmup: 2,
+                reps: 5,
+                tolerance: TOLERANCE,
+                serial: true,
+            };
+            let comparison = bench.compare(&mut variants, &opts)?;
+            let pairs = ops::causal_pairs(ROWS, ctx, None);
+            let macs = (pairs * HEADS * HEAD * 2) as f64;
+            let bytes = (ctx * KV_HEADS * shape.position_bytes()) as f64;
+            println!("{ROWS} rows over {ctx}:\n{comparison}");
+            for outcome in comparison.outcomes.iter().filter(|o| !o.mutant) {
+                let bound = roofline.bound(&outcome.units, macs, bytes);
+                println!("  {}: {}", outcome.name, bound.share(outcome.median()));
+            }
+            // a diagnosis at the shortest context: its probes cost a build and rounds each
+            if ctx != CONTEXTS[0] {
+                continue;
+            }
+            for (name, path, _) in &builds {
+                let subject = crate::kit::Subject {
+                    source: path,
+                    defines: &[],
+                    target: crate::kit::Target::Vulkan13,
+                    bindings: ops::PAGED_PREFILL_BINDINGS,
+                    push_bytes: ops::PAGED_PREFILL_PUSH_BYTES,
+                    bytes: bytes as usize,
+                    macs: macs as usize,
+                    warmup: 2,
+                    reps: 5,
+                    work_probes: &[("k loads", "PROBE_NO_K"), ("v loads", "PROBE_NO_V")],
+                };
+                match bench.diagnose(&subject, |raw, pipeline, _| {
+                    context.wrap(raw).paged_prefill_on(&op, Some(pipeline))
+                }) {
+                    Ok(diagnosis) => println!("{name} over {ctx}:\n{diagnosis}"),
+                    Err(err) => println!("{name} over {ctx}: no diagnosis ({err})"),
+                }
             }
         }
         Ok(())

@@ -805,3 +805,48 @@ found; the q4_0 matvecs named int8 dot at 56-90%; host transfers 170 MB read bac
 
 Next (not in this change): the head-512 decode kernel (10-13% of its bound at 16-32K), the prompt attention kernels
 (20-43% of the matrix peak), and f16 accumulation for the q4_0 matmuls (143 against 79; needs a KLD check).
+
+## Run 23 - 2026-12-12 08:12
+
+Question: replay Run 21's four shortcomings with Run 22's kit. Would it now give what llama.cpp and the end-to-end
+runs had to?
+
+1. What the op can reach. The planner on Gemma 4 (Run 22) puts each q4_0 cm2 matmul at 38-84% of the f16-into-f32
+   matrix bound and prints "f16>f16 matrix peaks at 143" beside it: accumulation precision as the lever, which is what
+   llama.cpp's `_f16acc` pipelines (84-92 TFLOPS) showed. The head-512 prompt attention reads 19-20%, not 47%. Answered
+   by the kit alone.
+2. Trying a kernel variant. New `prompt_attention_variants_compare` (`#[ignore]`): `.comp` files from
+   `INFERENCE_VULKAN_PREFILL_VARIANTS`, compiled at run time, dispatched through the new `paged_prefill_on` (the op with
+   a variant cm2 pipeline, as `mat_vec_exact_on` is for the matvec), compared in alternated rounds against the shipped
+   kernel at Gemma 4's full-attention shape (16/1, head 512, block 32, shuffled table, random f16 caches), each checked
+   against the shipped output, with a break probe (the first variant with its K reads stubbed out). Run 14's variants
+   from the scratchpad, in a copy of the shader directory:
+   - 4K: shipped 4.25 ms; staged rebuilt at run time 4.23 (within noise, the control); V direct 10.38 (2.44x); K and V
+     through decode functors 63.4 (14.9x). 16K: 16.9 / 17.3 / 43.0 (2.54x) / 264.6 (15.6x). Every variant error 0
+     (bit-identical), the break probe 0.36-0.40: the check reaches the kernel.
+   - Run 14 got the same ranking from a CLI rebuild a variant and needle runs of minutes (one past 600 s); here 97 s
+     for all of it, mostly the functor variant's own time.
+3. Why a variant is slow. Diagnose with the kernel's own probes (`PROBE_NO_K`, `PROBE_NO_V`: the cache reads stubbed
+   out, added to the scratch copies; the direct variant's V read becomes a shared-memory load), 4K:
+   - V direct: "work on v loads: 78% of the time". The tensor load of V from the paged cache is the whole loss, not the
+     K staging (10%).
+   - Shipped (staged): V staging 33%, K staging 15-16%. The kernel waits on its cache reads about half its time at 20%
+     of the matrix peak: the rewrite's target is overlapping the next tile's reads with this tile's multiplies (double
+     buffering), not the matrix work.
+   - Functor: "occupancy or issue: no access costs 10%": the decode callbacks themselves.
+   Run 14 could not say why the direct loads lost; this does.
+4. A reference time. The kit gives 19-20% of the matrix bound, so 5x headroom, without llama.cpp; llama.cpp's 19-21
+   TFLOPS (24-27% of 78.4) says only that 1.2x of it is reached elsewhere. A cross-check, no longer the way to find
+   the gap.
+
+Kit and harness gaps this replay hit, fixed in it:
+- Diagnose compiled for Vulkan 1.2 only; cm2 kernels need SPIR-V 1.6: `Subject::target`.
+- The op had no way to take a variant pipeline: `paged_prefill_on` (inference-vulkan). Decode and the matmuls'
+  cm2 path have none yet; each op benched with variants needs one.
+
+Still short:
+- Diagnose reads declared useful bytes ("0% of the read roofline" here), but attention reads each K/V tile once per
+  row group, so the traffic it actually moves is many times that; a traffic figure beside the useful one would say
+  whether the probes' 50% is bandwidth or latency.
+- No stall counters (NVIDIA has no performance query); the probes stood in for them here because the kernel's loads
+  could be stubbed one at a time.

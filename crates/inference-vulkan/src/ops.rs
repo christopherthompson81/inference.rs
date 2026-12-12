@@ -3392,6 +3392,16 @@ impl Recorder<'_> {
     }
 
     pub fn paged_prefill(&self, op: &PagedPrefill<'_>) -> Result<()> {
+        self.paged_prefill_on(op, None)
+    }
+
+    /// [`Self::paged_prefill`] with `variant` in place of its matrix-core (cm2) kernel, where it would take one: a
+    /// kernel variant built from the same source with other defines, for a bench.
+    pub fn paged_prefill_on(
+        &self,
+        op: &PagedPrefill<'_>,
+        variant: Option<&crate::kit::Pipeline>,
+    ) -> Result<()> {
         let s = op.shape;
         let group = op.heads / s.kv_heads.max(1);
         // the wide build holds a (row, head) in four threads, half the narrow one's rows a workgroup
@@ -3465,7 +3475,8 @@ impl Recorder<'_> {
             .context
             .coop
             .as_ref()
-            .and_then(|coop| coop.paged_prefill_cm2(s));
+            .and_then(|coop| coop.paged_prefill_cm2(s))
+            .map(|(pipeline, rows)| (variant.unwrap_or(pipeline), rows));
         if let Some((pipeline, cm2_rows)) = cm2 {
             pipeline.dispatch(
                 self,
