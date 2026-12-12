@@ -289,3 +289,26 @@ Question: with the churn gone (Run 12), what holds Vulkan's long prompts at ~2x 
   q4_0 matvecs at 83-90% of their bandwidth bound, the q6_K lm_head at 95%. The rest: 1.05 MB of logits read back a
   token with a ~1.3 ms GPU gap behind it (~9% of the 14.7 ms token), and ~1,130 dispatches a token (290 `rms_norm_q8`
   at 3.4 us, 96 each of quantize, add and rope), ~3 ms that CUDA's graphs and fused norms mostly avoid.
+
+## Run 14 - 2026-12-12 07:22
+
+Question: does loading K and V straight from the paged cache into the matrices (as llama.cpp's cm2 flash attention
+does with `coopMatLoadTensorNV`) close the head-512 prompt kernel's gap? And how big is that gap kernel to kernel?
+
+- Build `paged_prefill_cm2_h512_direct` (32-position blocks only: a tile is one block, so no table lookup a load).
+  K's vLLM layout (`[head/8, block, 8]`) is not affine, so K went through decode callbacks (4-wide,
+  `GL_NV_cooperative_matrix_decode_vector`, on the driver and in the SDK glslc 2026.4); V too. The prefill test
+  passed at 32-position blocks (it ran only 16-position ones before; the case now runs both), and a dropped `d % 8`
+  in the K address failed it. Needle: 18,631 tokens 53.5 s (12.2 staged), 39,306 215.6 s (32.7). Callbacks: ~4x slower.
+- V alone direct (`[head, block]` is affine: a strided tensor load, transposed view, constant clamp past the
+  context), K staged as before: 16.7 s and 51.8 s. Still slower than staging both. Both variants dropped (patches
+  kept in the scratchpad).
+- Kernel to kernel: llama.cpp's `test-backend-ops perf` with a local case at Gemma's shape (head 512, 16 over 1,
+  512 rows, f16 K/V, prec f32): 3.56 ms at 4K keys, 13.3 ms at 16K, 28.7 ms at 32K: 19-21 TFLOPS. Ours from the
+  profile's declared work (Run 13 binary, whole chunks): 15.8-15.9 TFLOPS of useful (causal) work, 28.5 ms a
+  dispatch at ~27K average keys, where llama.cpp's would be ~24 ms. The kernel gap is ~1.2x, not the ~1.6x Run 13
+  read off whole chunks.
+- The rest of Run 13's chunk gap is the matmuls: llama.cpp's q4_0 prompt matmul (m=4096 n=512 k=14336) runs 84-92
+  TFLOPS through `_f16acc` cm2 pipelines, f16 accumulation (the 3090's tensor peak with f16 accumulate is twice f32's,
+  ~142 vs ~71 dense). Ours accumulate in f32 at 53-66 TFLOPS, near that f32 ceiling. Closing it is a precision
+  choice (f16 accumulation over k up to 15,360), to be measured by KLD before taking.

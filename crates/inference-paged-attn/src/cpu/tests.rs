@@ -723,8 +723,12 @@ fn paged_prefill_rows_score_alone(tolerance: f32, max_head: usize) -> Result<()>
         if head > max_head {
             continue;
         }
-        for window in [None, Some(PREFILL_TEST_WINDOW)] {
-            paged_prefill_rows_score_alone_case(&vk, heads, head, window, tolerance)?;
+        // 16-position blocks are two a tile; 32-position ones (Gemma 4's) one
+        for (window, block) in [None, Some(PREFILL_TEST_WINDOW)]
+            .into_iter()
+            .flat_map(|w| [(w, 16), (w, 32)])
+        {
+            paged_prefill_rows_score_alone_case(&vk, heads, head, window, block, tolerance)?;
         }
     }
     Ok(())
@@ -737,24 +741,24 @@ fn paged_prefill_rows_score_alone_case(
     heads: usize,
     head: usize,
     window: Option<usize>,
+    block: usize,
     tolerance: f32,
 ) -> Result<()> {
-    const BLOCK: usize = 16;
     const KV_HEADS: usize = 2;
     const CONTEXT: usize = 2500;
     const ROWS: usize = 70;
-    let max_blocks = CONTEXT.div_ceil(BLOCK);
+    let max_blocks = CONTEXT.div_ceil(block);
     let blocks = max_blocks + 3;
     // f32 caches hold 4 dimensions a key row, f16 ones 8 (16 bytes either way)
     for (dtype, x) in [(DType::F32, 4usize), (DType::F16, 8)] {
         let kc = Tensor::randn(
             0f32,
             1.,
-            (blocks, KV_HEADS, head / x, BLOCK, x),
+            (blocks, KV_HEADS, head / x, block, x),
             &Device::Cpu,
         )?
         .to_dtype(dtype)?;
-        let vc = Tensor::randn(0f32, 1., (blocks, KV_HEADS, head, BLOCK), &Device::Cpu)?
+        let vc = Tensor::randn(0f32, 1., (blocks, KV_HEADS, head, block), &Device::Cpu)?
             .to_dtype(dtype)?;
         let table: Vec<u32> = (0..max_blocks as u32)
             .map(|b| (b * 7 + 3) % blocks as u32)
