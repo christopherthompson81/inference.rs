@@ -1720,9 +1720,51 @@ mod tests {
             dense_q4k_shared_lhs_matches_independent_projections,
             exact_q8_0_matvec_matches_the_dequantized_weight,
             mmvq_q4k_rank4_unequal_qkv_matches_independent,
+            offset_formats_mmvq_match_their_quantized_activations,
             short_row_mmvq_matches_mmq
         ]
     );
+
+    // Block sums in the tens of thousands, where a half steps by 16: offsets and mins must not read the stored sum.
+    fn offset_formats_mmvq_match_their_quantized_activations() -> Result<()> {
+        const LARGE_OFFSET: f64 = 600.0;
+        const LARGE_TOLERANCE: f32 = 1e-4;
+        let cuda = Device::new_cuda(0)?;
+        let xs = (patterned((ROWS, HIDDEN), 3, 200.0)? + LARGE_OFFSET)?;
+        // the q8_1 activations the matvec reads: q = round(x / d), d = max |x| / 127 stored as a half
+        let values = xs.flatten_all()?.to_vec1::<f32>()?;
+        let mut quantized = Vec::with_capacity(values.len());
+        for block in values.chunks(QK8_1) {
+            let d = block.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 127.0;
+            let stored = half::f16::from_f32(d).to_f32();
+            quantized.extend(block.iter().map(|v| (v / d).round() * stored));
+        }
+        let xs_q = Tensor::from_vec(quantized, (ROWS, HIDDEN), &Device::Cpu)?;
+        let mut off = Vec::new();
+        for dtype in [
+            GgmlDType::Q4_0,
+            GgmlDType::Q4_1,
+            GgmlDType::Q5_0,
+            GgmlDType::Q5_1,
+        ] {
+            let w = QTensor::quantize_onto(&patterned((256, HIDDEN), 11, 0.03)?, dtype, &cuda)?;
+            let expected = xs_q.matmul(&w.dequantize(&Device::Cpu)?.t()?)?;
+            let actual = fast_mmvq::plain(&w, &xs.to_device(&cuda)?)?.to_device(&Device::Cpu)?;
+            let error = ((&actual - &expected)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?)
+                / expected.abs()?.max_all()?.to_scalar::<f32>()?;
+            if error > LARGE_TOLERANCE {
+                off.push(format!("{dtype:?} {error}"));
+            }
+        }
+        assert!(
+            off.is_empty(),
+            "MMVQ off its quantized activations: {off:?}"
+        );
+        Ok(())
+    }
 
     fn dense_q4k_shared_lhs_matches_independent_projections() -> Result<()> {
         let cuda = Device::new_cuda(0)?;
