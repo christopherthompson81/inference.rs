@@ -6,9 +6,12 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include "fp8_e4m3.cuh"
+
 constexpr int FP8_ROWWISE_THREADS = 256;
 constexpr float FP8_E4M3_MAX = 448.0f;
 constexpr float FP8_MIN_SCALE = 1e-12f;
+constexpr int DEQUANT_VEC = 8;
 
 #define CUDA_CHECK(call)                                                       \
   do {                                                                         \
@@ -51,6 +54,69 @@ __global__ void dequant_fp8_blockwise_kernel(
     const float w_val =
         __half2float(__nv_cvt_fp8_to_halfraw(weight[pos].__x, __NV_E4M3));
     output[pos] = static_cast<T>(w_val * block_scale);
+  }
+}
+
+// eight values a thread from a contiguous weight (width and scale block width
+// multiples of 8, aligned rows): one 8-byte load, one scale and 16 bytes of
+// bf16/f16 out where the scalar kernel pays a 64-bit divide per value
+template <typename T> struct Store8;
+
+template <> struct Store8<float> {
+  static __device__ __forceinline__ void run(float *out, const float *v) {
+    reinterpret_cast<float4 *>(out)[0] = make_float4(v[0], v[1], v[2], v[3]);
+    reinterpret_cast<float4 *>(out)[1] = make_float4(v[4], v[5], v[6], v[7]);
+  }
+};
+
+template <> struct Store8<__half> {
+  static __device__ __forceinline__ void run(__half *out, const float *v) {
+    uint4 packed;
+    uint32_t *words = reinterpret_cast<uint32_t *>(&packed);
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      __half2 h = __floats2half2_rn(v[2 * i], v[2 * i + 1]);
+      words[i] = *reinterpret_cast<uint32_t *>(&h);
+    }
+    *reinterpret_cast<uint4 *>(out) = packed;
+  }
+};
+
+template <> struct Store8<__nv_bfloat16> {
+  static __device__ __forceinline__ void run(__nv_bfloat16 *out,
+                                             const float *v) {
+    uint4 packed;
+    uint32_t *words = reinterpret_cast<uint32_t *>(&packed);
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      __nv_bfloat162 h = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
+      words[i] = *reinterpret_cast<uint32_t *>(&h);
+    }
+    *reinterpret_cast<uint4 *>(out) = packed;
+  }
+};
+
+template <typename T>
+__global__ void dequant_fp8_vec8_kernel(const uint2 *__restrict__ weight,
+                                        const float *__restrict__ scale,
+                                        T *__restrict__ output, uint32_t chunks,
+                                        uint32_t row_chunks, int scale_stride,
+                                        int block_y, int block_x_chunks) {
+  for (uint32_t c = blockIdx.x * blockDim.x + threadIdx.x; c < chunks;
+       c += gridDim.x * blockDim.x) {
+    const uint32_t y = c / row_chunks;
+    const uint32_t xc = c - y * row_chunks;
+    const float s =
+        __ldg(&scale[(y / block_y) * scale_stride + xc / block_x_chunks]);
+    const uint2 packed = __ldg(weight + c);
+    float v[DEQUANT_VEC];
+    e4m3x4_to_float(packed.x, v);
+    e4m3x4_to_float(packed.y, v + 4);
+#pragma unroll
+    for (int i = 0; i < DEQUANT_VEC; i++) {
+      v[i] *= s;
+    }
+    Store8<T>::run(output + static_cast<size_t>(c) * DEQUANT_VEC, v);
   }
 }
 
@@ -191,19 +257,43 @@ static unsigned int dequant_blocks(int height, int width) {
                                        : DEQUANT_MAX_BLOCKS);
 }
 
+template <typename T>
+static void launch_dequant(const __nv_fp8_e4m3 *weight, const float *scale,
+                           T *output, int height, int width, int row_stride,
+                           int scale_stride, int block_y, int block_x,
+                           cudaStream_t stream) {
+  const size_t chunks = static_cast<size_t>(height) * width / DEQUANT_VEC;
+  const bool aligned =
+      reinterpret_cast<uintptr_t>(weight) % sizeof(uint2) == 0 &&
+      reinterpret_cast<uintptr_t>(output) % (DEQUANT_VEC * sizeof(T)) == 0;
+  if (row_stride == width && width % DEQUANT_VEC == 0 &&
+      block_x % DEQUANT_VEC == 0 && aligned && chunks <= UINT32_MAX) {
+    const size_t blocks = (chunks + DEQUANT_THREADS - 1) / DEQUANT_THREADS;
+    const unsigned int grid = static_cast<unsigned int>(
+        blocks < DEQUANT_MAX_BLOCKS ? (blocks > 0 ? blocks : 1)
+                                    : DEQUANT_MAX_BLOCKS);
+    dequant_fp8_vec8_kernel<T><<<grid, DEQUANT_THREADS, 0, stream>>>(
+        reinterpret_cast<const uint2 *>(weight), scale, output,
+        static_cast<uint32_t>(chunks),
+        static_cast<uint32_t>(width / DEQUANT_VEC), scale_stride, block_y,
+        block_x / DEQUANT_VEC);
+  } else {
+    dequant_fp8_blockwise_kernel<T>
+        <<<dequant_blocks(height, width), DEQUANT_THREADS, 0, stream>>>(
+            weight, scale, output, height, width, row_stride, scale_stride,
+            block_y, block_x);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
 extern "C" void launch_dequant_fp8_blockwise_kernel_f32(
     const __nv_fp8_e4m3 *d_weight, const float *d_scale, float *d_output,
     int weight_height, int weight_width, int weight_row_stride,
     int scale_stride, int weight_block_size_y, int weight_block_size_x,
     cudaStream_t stream) {
-  dim3 blockDim(DEQUANT_THREADS);
-  dim3 gridDim(dequant_blocks(weight_height, weight_width));
-
-  dequant_fp8_blockwise_kernel<float><<<gridDim, blockDim, 0, stream>>>(
-      d_weight, d_scale, d_output, weight_height, weight_width,
-      weight_row_stride, scale_stride, weight_block_size_y,
-      weight_block_size_x);
-  CUDA_CHECK(cudaGetLastError());
+  launch_dequant(d_weight, d_scale, d_output, weight_height, weight_width,
+                 weight_row_stride, scale_stride, weight_block_size_y,
+                 weight_block_size_x, stream);
 }
 
 extern "C" void launch_dequant_fp8_blockwise_kernel_f16(
@@ -211,14 +301,9 @@ extern "C" void launch_dequant_fp8_blockwise_kernel_f16(
     int weight_height, int weight_width, int weight_row_stride,
     int scale_stride, int weight_block_size_y, int weight_block_size_x,
     cudaStream_t stream) {
-  dim3 blockDim(DEQUANT_THREADS);
-  dim3 gridDim(dequant_blocks(weight_height, weight_width));
-
-  dequant_fp8_blockwise_kernel<__half><<<gridDim, blockDim, 0, stream>>>(
-      d_weight, d_scale, d_output, weight_height, weight_width,
-      weight_row_stride, scale_stride, weight_block_size_y,
-      weight_block_size_x);
-  CUDA_CHECK(cudaGetLastError());
+  launch_dequant(d_weight, d_scale, d_output, weight_height, weight_width,
+                 weight_row_stride, scale_stride, weight_block_size_y,
+                 weight_block_size_x, stream);
 }
 
 extern "C" void launch_dequant_fp8_blockwise_kernel_bf16(
@@ -226,14 +311,9 @@ extern "C" void launch_dequant_fp8_blockwise_kernel_bf16(
     __nv_bfloat16 *d_output, int weight_height, int weight_width,
     int weight_row_stride, int scale_stride, int weight_block_size_y,
     int weight_block_size_x, cudaStream_t stream) {
-  dim3 blockDim(DEQUANT_THREADS);
-  dim3 gridDim(dequant_blocks(weight_height, weight_width));
-
-  dequant_fp8_blockwise_kernel<__nv_bfloat16><<<gridDim, blockDim, 0, stream>>>(
-      d_weight, d_scale, d_output, weight_height, weight_width,
-      weight_row_stride, scale_stride, weight_block_size_y,
-      weight_block_size_x);
-  CUDA_CHECK(cudaGetLastError());
+  launch_dequant(d_weight, d_scale, d_output, weight_height, weight_width,
+                 weight_row_stride, scale_stride, weight_block_size_y,
+                 weight_block_size_x, stream);
 }
 
 extern "C" void launch_quant_fp8_blockwise_kernel_f32(

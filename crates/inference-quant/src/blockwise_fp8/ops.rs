@@ -2490,9 +2490,50 @@ mod tests {
         [
             test_fp8_blockwise_dequant_cuda,
             test_fp8_blockwise_dequant_cuda_bf16,
-            test_fp8_blockwise_quant_dequant_roundtrip
+            test_fp8_blockwise_quant_dequant_roundtrip,
+            vectorized_fp8_dequant_matches_the_cpu_bit_for_bit
         ]
     );
+
+    // rows of whole 8-value chunks take the 8-wide kernel: every finite E4M3 byte (subnormals too) against the CPU
+    #[cfg(feature = "cuda")]
+    fn vectorized_fp8_dequant_matches_the_cpu_bit_for_bit() -> Result<()> {
+        const ROWS: usize = 12;
+        const COLS: usize = 272;
+        let gpu = Device::new_cuda(0)?;
+        let bytes = (0..ROWS * COLS)
+            .map(|i| {
+                let b = (i * 37 % 256) as u8;
+                // 0x7F and 0xFF are NaN
+                float8::F8E4M3::from_bits(if b & 0x7F == 0x7F { 0x7E } else { b })
+            })
+            .collect::<Vec<_>>();
+        let weight = Tensor::from_vec(bytes, (ROWS, COLS), &Device::Cpu)?;
+        for block in [[5usize, 16usize], [ROWS, 8]] {
+            let grid = (ROWS.div_ceil(block[0]), COLS.div_ceil(block[1]));
+            let scales = Tensor::arange(1u32, (grid.0 * grid.1) as u32 + 1, &Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .affine(0.37, 0.0)?
+                .reshape(grid)?;
+            for dtype in [DType::F32, DType::F16, DType::BF16] {
+                let cpu = ops::fp8_blockwise_dequantize(&weight, &scales, block.to_vec(), dtype)?;
+                let cuda = ops::fp8_blockwise_dequantize(
+                    &weight.to_device(&gpu)?,
+                    &scales.to_device(&gpu)?,
+                    block.to_vec(),
+                    dtype,
+                )?;
+                let cpu = cpu.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                let cuda = cuda.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                let first_miss = cpu
+                    .iter()
+                    .zip(&cuda)
+                    .position(|(a, b)| a.to_bits() != b.to_bits());
+                assert_eq!(first_miss, None, "{block:?} {dtype:?}");
+            }
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "cuda")]
     fn test_fp8_blockwise_dequant_cuda() -> Result<()> {
