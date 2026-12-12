@@ -3169,8 +3169,31 @@ pub struct PagedPrefill<'a> {
 }
 
 impl PagedPrefill<'_> {
+    // the bytes a dispatch moves with `workgroup_rows` prompt rows a workgroup over `splits` splits: each row group's
+    // visible keys and values for each kv head (a split reads its part of them), each split's queries, its partials
+    pub(crate) fn traffic(&self, workgroup_rows: usize, splits: usize) -> usize {
+        let s = self.shape;
+        let start = self.context - self.rows;
+        let keys: usize = (0..self.rows.div_ceil(workgroup_rows))
+            .map(|g| {
+                let first = start + g * workgroup_rows;
+                let last = start + ((g + 1) * workgroup_rows).min(self.rows) - 1;
+                let low = self.window.map_or(0, |w| (first + 1).saturating_sub(w));
+                last + 1 - low
+            })
+            .sum();
+        let rows = self.rows * self.heads;
+        keys * s.kv_heads * s.position_bytes()
+            + splits * rows * (s.head_size * 4 + (s.head_size + 2) * 4)
+    }
+
     // the context's splits and the positions each covers (whole tiles)
-    fn splits(rows: usize, heads: usize, head_size: usize, context: usize) -> (usize, usize) {
+    pub(crate) fn splits(
+        rows: usize,
+        heads: usize,
+        head_size: usize,
+        context: usize,
+    ) -> (usize, usize) {
         let per_split = (rows * heads * (head_size + 2) * 4).max(1);
         let splits = context
             .div_ceil(PREFILL_MIN_SPAN)
@@ -3372,6 +3395,7 @@ impl Recorder<'_> {
         (heads, window): (usize, Option<usize>),
         (pairs, positions, rows): (usize, usize, usize),
         key_cache: &Buffer,
+        traffic: usize,
     ) {
         self.profile_shape(
             || {
@@ -3388,6 +3412,7 @@ impl Recorder<'_> {
             self.profile_host_bytes(kv);
         } else {
             self.profile_bytes(kv + rows_bytes);
+            self.profile_traffic(traffic);
         }
     }
 
@@ -3465,53 +3490,37 @@ impl Recorder<'_> {
         let read = op
             .window
             .map_or(op.context, |w| (w + op.rows - 1).min(op.context));
-        self.profile_attention(
-            s,
-            (op.heads, op.window),
-            (causal_pairs(op.rows, op.context, op.window), read, op.rows),
-            op.key_cache,
-        );
         let cm2 = self
             .context
             .coop
             .as_ref()
             .and_then(|coop| coop.paged_prefill_cm2(s))
             .map(|(pipeline, rows)| (variant.unwrap_or(pipeline), rows));
-        if let Some((pipeline, cm2_rows)) = cm2 {
-            pipeline.dispatch(
-                self,
-                &bound,
-                &bytes,
-                [
-                    splits as u32,
-                    s.kv_heads as u32,
-                    (op.rows * group).div_ceil(cm2_rows) as u32,
-                ],
-            );
-        } else {
-            match self.prefill_cm(s, group) {
-                Some((pipeline, rows)) => pipeline.dispatch(
-                    self,
-                    &bound,
-                    &bytes,
-                    [
-                        splits as u32,
-                        s.kv_heads as u32,
-                        op.rows.div_ceil(rows / group) as u32,
-                    ],
-                ),
-                None => self.context.kernels.paged_prefill(s).dispatch(
-                    self,
-                    &bound,
-                    &bytes,
-                    [
-                        splits as u32,
-                        s.kv_heads as u32,
-                        op.rows.div_ceil(rows_a_group) as u32,
-                    ],
-                ),
-            }
-        }
+        // the kernel and the prompt rows a workgroup takes
+        let (pipeline, workgroup_rows) = match cm2 {
+            Some((pipeline, cm2_rows)) => (pipeline, (cm2_rows / group).max(1)),
+            None => match self.prefill_cm(s, group) {
+                Some((pipeline, rows)) => (pipeline, (rows / group).max(1)),
+                None => (self.context.kernels.paged_prefill(s), rows_a_group),
+            },
+        };
+        self.profile_attention(
+            s,
+            (op.heads, op.window),
+            (causal_pairs(op.rows, op.context, op.window), read, op.rows),
+            op.key_cache,
+            op.traffic(workgroup_rows, splits),
+        );
+        pipeline.dispatch(
+            self,
+            &bound,
+            &bytes,
+            [
+                splits as u32,
+                s.kv_heads as u32,
+                op.rows.div_ceil(workgroup_rows) as u32,
+            ],
+        );
         self.context.kernels.paged_decode_reduce.dispatch(
             self,
             &[op.partials.buffer, op.out.0.buffer],
@@ -3625,7 +3634,13 @@ impl Recorder<'_> {
         ];
         // each row's kept cells are on the device: the bound is every cell of its width
         let cells = op.rows * op.width;
-        self.profile_attention(s, (op.heads, None), (cells, cells, op.rows), op.key_cache);
+        self.profile_attention(
+            s,
+            (op.heads, None),
+            (cells, cells, op.rows),
+            op.key_cache,
+            0,
+        );
         pipeline.dispatch(
             self,
             &buffers.map(|b| b.buffer),
@@ -3768,11 +3783,18 @@ impl Recorder<'_> {
             };
             // context lengths are on the device: the bound is the longest
             let span = op.window.map_or(op.max_context, |w| w.min(op.max_context));
+            // each head split reads the kv head's keys and values; each chunk its queries, and writes its partials
+            let rows_bytes = op.heads * s.head_size * 4;
+            let partials = op.heads * (s.head_size + 2) * 4;
+            let traffic = seqs
+                * (span * s.kv_heads * s.position_bytes() * head_splits
+                    + chunks * (rows_bytes + partials));
             self.profile_attention(
                 s,
                 (op.heads, op.window),
                 (seqs * span, seqs * span, seqs),
                 op.key_cache,
+                traffic,
             );
             pipeline.dispatch(
                 self,
