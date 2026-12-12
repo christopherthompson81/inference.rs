@@ -225,3 +225,67 @@ Change: fattn's launch takes stream-k on pre-Ada NVIDIA when a tile covers at le
 Reading: ours was already ahead of vLLM (Run 9); this widens it to 26-28%. A wider tile (all 16 heads of the KV head,
 128 columns) would halve the K/V traffic, but at head 512 its Q tile alone (128 KB) overflows Ampere's 99 KB of
 shared memory, so that is not a config change.
+
+## Run 11 - 2026-12-11 22:10
+
+Question: does Gemma-4-12B run on Vulkan, and where does it trail CUDA? Short prompts first, then longer.
+
+- master (7a9dfd5a5) on `serve --vulkan`: every request fails, "paged decode of 16 heads over 1 kv heads, head size
+  512". `paged_decode_h512` (written for Gemma 4 26B-A4B's 8 query heads a kv head) caps the group at 8: its shared
+  memory (f16 query stage, 37 KB key/value tile, scores) stays under 48 KB only to 8 heads. The 12B's full layers
+  have 16 over 1. Now a larger group splits over workgroups (`head_splits` push constant: workgroup row y is kv head
+  y / splits, query heads from (y % splits) x 8; each split reads the kv head's keys and values). Test case (32 heads
+  over 2 at 512) added; dropping the split's head offset fails it ("head 512: 0 vs -0.45").
+- Short prompts (`short.py`, greedy, thinking off): coherent on Vulkan; same as CUDA for the first lines, then small
+  wording drift (f32 activations and f16 staging against CUDA's bf16).
+- `dec.py` (512 tokens): Vulkan 69.1 / 68.8 tok/s, CUDA 97.7 / 97.9.
+- `needle.py`: 978 tokens 0.6 s (CUDA 0.4), 5,212 tokens 3.2 s (1.6), 18,631 tokens 21.7 s (6.6); all correct. Vulkan's
+  prefill grows superlinearly: 0.61 ms a token at 5K, 1.16 at 18.6K.
+
+## Run 12 - 2026-12-11 22:58
+
+Question: why is Vulkan's Gemma 4 prefill superlinear (Run 11), and how much of it is the head-512 attention kernel?
+
+- `VULKAN_KIT_PROFILE=1` at 18.6K: `paged_prefill_cm_h512` (the cm1 wide build) 9.0 ms a dispatch, ~5 TFLOPS.
+  llama.cpp runs cm2 at head 512 with 32x32 tiles. Added `paged_prefill_cm2_h512{,_quant}.comp`: the cm2 kernel
+  parameterized by head size (`CM2_HS`) and rows (`CM2_BR` 32), with K and V staged into one aliased tile
+  (`CM2_ALIAS_KV`: V restaged after the scores) to fit 48 KB of shared memory. 3.67 ms a dispatch. 16-heads-a-kv-head
+  case added to the prefill tests; skipping the V restage fails `..._matches_each_row_scored_alone`.
+- Needle with cm2 h512: 18,631 tokens 16.0 s (21.7), 39,306 81.7 s. The profile at 39K: GPU busy 33.2 s of 81.2 s
+  wall; every 5 s window ~3 s idle in ~4,500 gaps of 0.1-1 ms. `VULKAN_KIT_HOST_PHASES=1`: `alloc` ~520 us a
+  dispatch, everything else ~20 us. Split further (temporary timers in `Buffer::placed`): waiting on the oldest batch
+  for room ~180 us, `make_room` freeing idle buffers ~150 us, fresh `vkAllocateMemory` ~165 us, a dispatch each.
+  `perf`: half the host samples in libnvidia-glcore. So the pool was churning: no room beside the cache.
+- Smaller cache, same binary: `--pa-memory-mb 10188` (1 GB under the default 11,188) or `--pa-context-len 65536`:
+  39,306 tokens 34.1 s. 67,475 77.4 s, 95,840 136.5 s with a just-sufficient 131K cache too, peak 15.4 GB.
+- The working set grew with context. Tracing large `zeros` found it: `preallocated_seq_cache` allocates each request
+  a zeroed `(1, kv heads, context, head)` K and V for every `KvCache::Normal` layer (Gemma 4's 8 full layers: f32,
+  37 MB each at 18.6K, ~1.6 GB at 96K). Only the default scheduler's prompt step loads it; under paged attention
+  nothing reads it. Now skipped when the scheduler is paged (`block_size()` is Some).
+- Default sizing after: 18,631 tokens 12.6 s, 39,306 33.9 s (81.7), 67,475 77.2 s, 95,840 136.4 s; peak 23.6 GB; all
+  correct. CUDA unchanged (17.3 / 37.3 / 63.8 s at 39K / 67K / 96K): its pool absorbed the waste.
+- Tried and dropped: stopping the pool's wait-for-oldest-batch once idle buffers would make room (80.6 -> 78.7 s at
+  39K, the churn was the cause, not the policy).
+
+Reading: Vulkan now trails CUDA ~2x at 39K-96K (33.9 vs 17.3, 136.4 vs 63.8), decode 69 vs 98 tok/s.
+
+## Run 13 - 2026-12-11 23:09
+
+Question: with the churn gone (Run 12), what holds Vulkan's long prompts at ~2x CUDA, and what holds decode?
+
+- `VULKAN_KIT_PROFILE=1` at 67K: GPU busy ~99% now. `paged_prefill_cm2_h512` 3.5 s of every 5 s window; the q4_0
+  matmuls run at 53-66 TFLOPS, so the attention is the gap. 722 head-512 dispatches a window: ~16 a layer a chunk.
+  `paged_prefill_in_pieces` cuts a chunk to keep each submit under `PAGED_PREFILL_WORK_PER_SUBMIT` (sized for the
+  780M's amdgpu job timeout): at 50K context, 40 rows a piece, 20 workgroups on the 3090's 82 SMs. Now only a unified
+  (iGPU) device takes pieces; a discrete one takes the chunk whole.
+- Needle after: 18,631 tokens 12.2 s, 39,306 32.7 s (33.9), 67,475 71.7 s (77.2), 95,840 124.0 s (136.4); all correct.
+  CUDA 17.3 / 37.3 / 63.8 s.
+- llama.cpp Vulkan (56354d960), same GGUF, `-fa 1 -ub 512`: pp512 2,964 t/s, 1,790 @ d16384, 1,207 @ d32768. Fitted
+  ~0.337 ms + 15 ns a token of depth: ~25 s for 39K. At ~50K depth its whole chunk takes ~557 ms, ours ~870 (head-512
+  attention ~600 of it). Same tiles as ours (cm2, Br 32, Bc 32 at 512), but it loads K and V with
+  `coopMatLoadTensorNV` from global memory; ours stages each tile through shared memory, which at head 512 holds one
+  4-subgroup workgroup an SM. Reading the paged cache that way is a kernel rewrite, not a tile change: next.
+- Decode (`dec.py`): 68.0 / 69.6 tok/s (CUDA ~98). Profile (`INFERENCE_VULKAN_REPLAY=0`, 348 tokens a window): the
+  q4_0 matvecs at 83-90% of their bandwidth bound, the q6_K lm_head at 95%. The rest: 1.05 MB of logits read back a
+  token with a ~1.3 ms GPU gap behind it (~9% of the 14.7 ms token), and ~1,130 dispatches a token (290 `rms_norm_q8`
+  at 3.4 us, 96 each of quantize, add and rope), ~3 ms that CUDA's graphs and fused norms mostly avoid.

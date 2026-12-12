@@ -1132,6 +1132,10 @@ impl Engine {
         &self,
         n_tokens: usize,
     ) -> Result<Option<SeqPreallocatedCache>, Box<Response>> {
+        // only the default scheduler's prompt step loads it; under paged attention it would be context-sized dead weight
+        if get_mut_arcmutex!(self.scheduler).block_size().is_some() {
+            return Ok(None);
+        }
         let (metadata, device, needs_preallocated_cache) = {
             let pipeline = get_mut_arcmutex!(self.pipeline);
             if !matches!(

@@ -64,6 +64,8 @@ layout(push_constant) uniform PushConstants {
     uint v_bits;
     // a sliding window's positions (the sequence's last `window`), or 0 for the whole context
     uint window;
+    // workgroups a kv head's query heads split over (each reads the kv head's keys and values), 1 when they fit one
+    uint head_splits;
 } pc;
 #ifdef CACHE_QUANT
 // the first word of an HND row: block `block`'s position `p` of kv head `kvh`
@@ -126,10 +128,12 @@ shared float stat_l[MAX_GROUP];
 
 void main() {
     uint c = gl_WorkGroupID.x;
-    uint kvh = gl_WorkGroupID.y;
+    uint splits = max(pc.head_splits, 1u);
+    uint kvh = gl_WorkGroupID.y / splits;
     uint seq = gl_WorkGroupID.z;
     uint t = gl_LocalInvocationID.x;
-    uint group = pc.heads / pc.kv_heads;
+    uint group = pc.heads / pc.kv_heads / splits;
+    uint head0 = kvh * (pc.heads / pc.kv_heads) + (gl_WorkGroupID.y % splits) * group;
     uint hs4 = pc.head_size / 4;
     uint hp4 = hs4 + 1;
     uint bs = pc.block_size;
@@ -151,9 +155,9 @@ void main() {
 
     for (uint i = t; i < group * hs4; i += THREADS) {
 #ifdef DECODE_HEAD512
-        qs[i] = f16vec4(q[pc.q_off + (seq * pc.heads + kvh * group) * hs4 + i]);
+        qs[i] = f16vec4(q[pc.q_off + (seq * pc.heads + head0) * hs4 + i]);
 #else
-        qs[i] = q[pc.q_off + (seq * pc.heads + kvh * group) * hs4 + i];
+        qs[i] = q[pc.q_off + (seq * pc.heads + head0) * hs4 + i];
 #endif
     }
     for (uint i = t; i < MAX_GROUP * CHUNK / 4; i += THREADS) {
@@ -321,13 +325,13 @@ void main() {
         [[unroll]] for (uint k = 0; k < MAX_OUT; k++) {
             uint g = g0 + k * heads_step;
             if (g < group) {
-                uint row = (seq * pc.heads + kvh * group + g) * pc.chunks + c;
+                uint row = (seq * pc.heads + head0 + g) * pc.chunks + c;
                 part[row * stride + 2 + d + j * span] = acc[j * MAX_OUT + k];
             }
         }
     }
     if (t < group) {
-        uint row = (seq * pc.heads + kvh * group + t) * pc.chunks + c;
+        uint row = (seq * pc.heads + head0 + t) * pc.chunks + c;
         part[row * stride] = stat_m[t];
         part[row * stride + 1] = stat_l[t];
     }

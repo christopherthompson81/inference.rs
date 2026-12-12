@@ -272,7 +272,7 @@ fn copy_blocks_duplicates_the_source_block() -> Result<()> {
 
 // Vulkan's cache writes and decode attention against the CPU's: the same rows written to both caches, then one query
 // a sequence through block tables that skip around the cache, at head 64 and at Qwen3.5's 256 (its wide kernel), 4
-// and 8 query heads a kv head
+// and 8 query heads a kv head, and at head 512 with 8 (Gemma 4 26B-A4B) and 16 (Gemma 4 12B, split over workgroups)
 #[test]
 fn vulkan_paged_attention_matches_the_cpu() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
@@ -284,6 +284,7 @@ fn vulkan_paged_attention_matches_the_cpu() -> Result<()> {
         (8, 256, VULKAN_DECODE_TOLERANCE),
         (16, 256, VULKAN_DECODE_TOLERANCE),
         (16, 512, VULKAN_WIDE_PREFILL_TOLERANCE),
+        (32, 512, VULKAN_WIDE_PREFILL_TOLERANCE),
     ] {
         vulkan_paged_attention_case(&vk, heads, head, tolerance)?;
     }
@@ -716,6 +717,8 @@ fn paged_prefill_rows_score_alone(tolerance: f32, max_head: usize) -> Result<()>
         (12, 256, VULKAN_WIDE_PREFILL_TOLERANCE.max(tolerance)),
         (16, 256, VULKAN_WIDE_PREFILL_TOLERANCE.max(tolerance)),
         (16, 512, VULKAN_WIDE_PREFILL_TOLERANCE.max(tolerance)),
+        // Gemma 4 12B's full layers: 16 query heads a kv head
+        (32, 512, VULKAN_WIDE_PREFILL_TOLERANCE.max(tolerance)),
     ] {
         if head > max_head {
             continue;

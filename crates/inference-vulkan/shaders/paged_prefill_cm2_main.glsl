@@ -95,11 +95,17 @@ const uint THREADS = 64;
 #else
 const uint THREADS = 128;
 #endif
-const uint HS = 256;
+// the head width; a 512-wide build takes half the pairs (its O accumulator doubles) and stages V where K was
+#ifndef CM2_HS
+#define CM2_HS 256
+#endif
+const uint HS = CM2_HS;
 // (row, head) pairs a workgroup, and positions a tile
 #ifdef QSA_ROWS
 // one row's query heads of a kv head (8 at most), padded to a matrix's 16 rows
 const uint BR = 16;
+#elif defined(CM2_BR)
+const uint BR = CM2_BR;
 #else
 const uint BR = 64;
 #endif
@@ -111,9 +117,15 @@ const uint V_STRIDE = BC + 8;
 const float MASKED = -1e30;
 const float MASKED_HALF = -5e29;
 
-// K's tile then V's; Q stages through the same memory before the tiles
+// K's tile then V's (or V over K once the scores are in, CM2_ALIAS_KV: both at 512 wide pass 48 KB); Q stages through
+// the same memory before the tiles
+#ifdef CM2_ALIAS_KV
+const uint V_OFF = 0;
+const uint TILES = BC * K_STRIDE > HS * V_STRIDE ? BC * K_STRIDE : HS * V_STRIDE;
+#else
 const uint V_OFF = BC * K_STRIDE;
 const uint TILES = V_OFF + HS * V_STRIDE;
+#endif
 // as f16vec4s, so a lane's staging stores are whole vectors (the loads' offsets and strides then count vec4s)
 shared f16vec4 smem[(BR * K_STRIDE > TILES ? BR * K_STRIDE : TILES) / 4];
 
@@ -254,12 +266,12 @@ float store_o(const in uint r, const in uint c, const in float v) {
 DECODE_GROUP(decode_key_group, key_cache)
 DECODE_GROUP(decode_value_group, value_cache)
 
-// the tile's K and V rows into shared memory: a thread a (position, 32-value group) of K or V, positions from `end`
-// zeros; K as (position, dims), V as (dims, position)
-void stage_quant_tile(uint end, uint kvh) {
+// the tile's K rows (kind 0) and V rows (kind 1) from kind `lo` to before `hi` into shared memory: a thread a (position,
+// 32-value group) of K or V, positions from `end` zeros; K as (position, dims), V as (dims, position)
+void stage_quant_tile(uint end, uint kvh, uint lo, uint hi) {
     uint groups = HS / QGROUP;
     uint bs = pc.block_size;
-    for (uint i = gl_LocalInvocationID.x; i < 2 * BC * groups; i += THREADS) {
+    for (uint i = gl_LocalInvocationID.x + lo * BC * groups; i < hi * BC * groups; i += THREADS) {
         bool is_value = i >= BC * groups;
         uint e = i % (BC * groups);
         uint p = e / groups;
@@ -291,6 +303,59 @@ void stage_quant_tile(uint end, uint kvh) {
                 smem[(p * K_STRIDE + g * QGROUP + k) / 4] = f16vec4(v[k], v[k + 1], v[k + 2], v[k + 3]);
             }
         }
+    }
+}
+#endif
+
+#ifndef CACHE_QUANT
+// positions fastest, so a subgroup's loads are one dims group's consecutive positions: contiguous in the cache;
+// a thread's position is the same each pass (THREADS a multiple of BC), so its block is looked up once and the
+// passes' loads unrolled, all in flight together
+void stage_key_tile(uint end, uint kvh) {
+    uint t = gl_LocalInvocationID.x;
+    uint bs = pc.block_size;
+    uint p = t % BC;
+    uint pos = p0 + p;
+    bool live = pos < end;
+    // [blocks, kv_heads, head_size / 8, block_size, 8] halves, two f16vec4s a (dims, position)
+    uint cell = live ? cell_at(pos) : 0;
+    uint row = live ? ((cell_block(cell) * pc.kv_heads + kvh) * (HS / 8)) * bs + cell % bs : 0;
+    [[unroll]] for (uint j = 0; j < BC * (HS / 8) / THREADS; j++) {
+        uint d8 = t / BC + j * (THREADS / BC);
+        f16vec4 a = f16vec4(0.0), b = f16vec4(0.0);
+        if (live) {
+            uint at = row + d8 * bs;
+            a = key_cache[at * 2];
+            b = key_cache[at * 2 + 1];
+        }
+        uint k = (p * K_STRIDE + d8 * 8) / 4;
+        smem[k] = a;
+        smem[k + 1] = b;
+    }
+}
+
+void stage_value_tile(uint end, uint kvh) {
+    uint t = gl_LocalInvocationID.x;
+    uint bs = pc.block_size;
+    uint p = (t % (BC / 4)) * 4;
+    uint pos = p0 + p;
+    bool live = pos < end;
+    // [blocks, kv_heads, head_size, block_size]: positions pos..pos+3 of a dimension (one block: bs % 4 == 0;
+    // QSA's kept cells run in aligned fours, its blocks and tail a multiple of 4 cells long and aligned)
+    uint cell = live ? cell_at(pos) : 0;
+    uint row = live ? (cell_block(cell) * pc.kv_heads + kvh) * HS * bs + cell % bs : 0;
+    [[unroll]] for (uint j = 0; j < HS * (BC / 4) / THREADS; j++) {
+        uint d = t / (BC / 4) + j * (THREADS / (BC / 4));
+        f16vec4 v = f16vec4(0.0);
+        if (live) {
+            v = value_cache[(row + d * bs) / 4];
+            for (uint c = 1; c < 4; c++) {
+                if (pos + c >= end) {
+                    v[c] = float16_t(0.0);
+                }
+            }
+        }
+        smem[(V_OFF + d * V_STRIDE + p) / 4] = v;
     }
 }
 #endif
@@ -399,53 +464,16 @@ void main() {
 #endif
         // the tile's keys as (position, dims) and values as (dims, position); past `end` zeros
 #ifdef CACHE_QUANT
-        stage_quant_tile(end, kvh);
+#ifdef CM2_ALIAS_KV
+        stage_quant_tile(end, kvh, 0, 1);
 #else
-        // positions fastest, so a subgroup's loads are one dims group's consecutive positions: contiguous in the cache;
-        // a thread's position is the same each pass (THREADS a multiple of BC), so its block is looked up once and the
-        // passes' loads unrolled, all in flight together
-        {
-            uint p = t % BC;
-            uint pos = p0 + p;
-            bool live = pos < end;
-            // [blocks, kv_heads, head_size / 8, block_size, 8] halves, two f16vec4s a (dims, position)
-            uint cell = live ? cell_at(pos) : 0;
-            uint row = live ? ((cell_block(cell) * pc.kv_heads + kvh) * (HS / 8)) * bs + cell % bs : 0;
-            [[unroll]] for (uint j = 0; j < BC * (HS / 8) / THREADS; j++) {
-                uint d8 = t / BC + j * (THREADS / BC);
-                f16vec4 a = f16vec4(0.0), b = f16vec4(0.0);
-                if (live) {
-                    uint at = row + d8 * bs;
-                    a = key_cache[at * 2];
-                    b = key_cache[at * 2 + 1];
-                }
-                uint k = (p * K_STRIDE + d8 * 8) / 4;
-                smem[k] = a;
-                smem[k + 1] = b;
-            }
-        }
-        {
-            uint p = (t % (BC / 4)) * 4;
-            uint pos = p0 + p;
-            bool live = pos < end;
-            // [blocks, kv_heads, head_size, block_size]: positions pos..pos+3 of a dimension (one block: bs % 4 == 0;
-            // QSA's kept cells run in aligned fours, its blocks and tail a multiple of 4 cells long and aligned)
-            uint cell = live ? cell_at(pos) : 0;
-            uint row = live ? (cell_block(cell) * pc.kv_heads + kvh) * HS * bs + cell % bs : 0;
-            [[unroll]] for (uint j = 0; j < HS * (BC / 4) / THREADS; j++) {
-                uint d = t / (BC / 4) + j * (THREADS / (BC / 4));
-                f16vec4 v = f16vec4(0.0);
-                if (live) {
-                    v = value_cache[(row + d * bs) / 4];
-                    for (uint c = 1; c < 4; c++) {
-                        if (pos + c >= end) {
-                            v[c] = float16_t(0.0);
-                        }
-                    }
-                }
-                smem[(V_OFF + d * V_STRIDE + p) / 4] = v;
-            }
-        }
+        stage_quant_tile(end, kvh, 0, 2);
+#endif
+#else
+        stage_key_tile(end, kvh);
+#ifndef CM2_ALIAS_KV
+        stage_value_tile(end, kvh);
+#endif
 #endif
         barrier();
 
@@ -454,6 +482,16 @@ void main() {
         coopmat<float, gl_ScopeWorkgroup, BR, BC, gl_MatrixUseAccumulator> s =
             coopmat<float, gl_ScopeWorkgroup, BR, BC, gl_MatrixUseAccumulator>(0.0);
         s = coopMatMulAdd(qa, kt, s);
+#ifdef CM2_ALIAS_KV
+        // every subgroup has its keys before the values replace them
+        barrier();
+#ifdef CACHE_QUANT
+        stage_quant_tile(end, kvh, 1, 2);
+#else
+        stage_value_tile(end, kvh);
+#endif
+        barrier();
+#endif
         coopMatPerElementNV(s, s, mask_score);
 
         coopmat<float, gl_ScopeWorkgroup, BR, BC, gl_MatrixUseAccumulator> rowmax, m_new, p, em;

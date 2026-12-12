@@ -1,0 +1,8 @@
+#version 450
+// paged_prefill_cm2_main.glsl at head size 512 over quantized HND caches (kv_quant.glsl), the query already rotated.
+#extension GL_GOOGLE_include_directive : require
+#define CACHE_QUANT
+#define CM2_HS 512
+#define CM2_BR 32
+#define CM2_ALIAS_KV
+#include "paged_prefill_cm2_main.glsl"
