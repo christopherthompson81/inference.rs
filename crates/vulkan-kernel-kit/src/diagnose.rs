@@ -1,7 +1,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::{Bench, GpuState, Pipeline, Recorder, Result, Roofline, Telemetry, Unit, compile};
+use crate::{
+    Bench, GpuState, Pipeline, Recorder, Result, Roofline, Target, Telemetry, Unit, compile_for,
+};
 
 /// The probes a kernel opts into by honouring these defines in its source: each stubs out one kind of access, so the
 /// time it saves is what that access costs. Timing only; a probed kernel's results are wrong. A stub must stay
@@ -174,6 +176,8 @@ impl std::fmt::Display for Diagnosis {
 pub struct Subject<'a> {
     pub source: &'a Path,
     pub defines: &'a [(&'a str, &'a str)],
+    /// The Vulkan version its builds compile for (1.3 for NV_cooperative_matrix2 kernels).
+    pub target: Target,
     pub bindings: usize,
     pub push_bytes: u32,
     /// The bytes a repetition reads, for its share of the roofline.
@@ -213,7 +217,7 @@ impl Bench {
             if !define.is_empty() {
                 defines.push((define, ""));
             }
-            let spirv = compile(subject.source, &defines)?;
+            let spirv = compile_for(subject.source, &defines, subject.target)?;
             let label = if probe.is_empty() {
                 name.clone()
             } else {
@@ -410,6 +414,7 @@ mod tests {
         let subject = Subject {
             source: &source,
             defines: &[],
+            target: Target::default(),
             bindings: 2,
             push_bytes: 8,
             bytes: BYTES,
