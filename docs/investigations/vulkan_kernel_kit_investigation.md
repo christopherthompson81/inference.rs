@@ -907,3 +907,40 @@ Still short:
 - The whole-chunk head-512 kernel runs 256 workgroups on 82 SMs at one workgroup an SM (its shared memory), so 3.1
   waves, the last 12% full: up to ~22% of its time. Workgroups a compute unit (from shared memory and registers) would
   let the planner name wave quantization; a split count giving a multiple of 82 is the experiment.
+
+## Run 25 - 2026-12-12 09:42
+
+Question: two of Run 23-24's open gaps stand between the kit and the next Gemma 4 attention fix: the bytes a kernel
+actually moves (is the head-512 prompt kernel's ~50% waiting bandwidth or latency?) and wave quantization (256
+workgroups on 82 SMs). Close both, then test the wave idea.
+
+Changes:
+- Declared traffic: `Recorder::profile_traffic` beside the useful bytes. Prompt attention declares each row group's
+  visible keys and values (a workgroup re-reads them), each split's queries and its partials (`PagedPrefill::traffic`);
+  decode its head splits' re-reads and partials. The planner gives it as a multiple of the useful bytes and a share
+  of read bandwidth; `Subject::traffic` makes diagnose read it in place of the useful bytes.
+- Residency: the roofline probes how many 32-invocation workgroups of seven shared-memory sizes a compute unit holds at
+  once (`shaders/residency.comp`, its shared array a specialization constant, timed at k workgroups a unit), with
+  NVIDIA's invocations an SM (VK_NV_shader_sm_builtins) and 64K registers. `Pipeline::footprint`: its workgroup size
+  from its SPIR-V (`LocalSize`, `LocalSizeId` or a `WorkgroupSize` built-in of specialization constants), registers and
+  shared memory from the driver's statistics, which profiling now captures. `Peaks::resident` takes the tightest
+  limit; the profile sums each dispatch's part-full last wave's idle share and the planner names it from 5%.
+
+Found:
+- 3090 residency: 2 at 48 KB, 4 at 24 KB, 6 at 16 KB, 8 at 12 KB, 12 at 8 KB, 16 at 6 KB and 3 KB: ~100 KB of shared
+  memory and 16 workgroups an SM, Ampere's published limits. The head-512 prompt kernel (128 invocations, 255
+  registers, 48,784 B) holds 2 an SM, not 1 as Run 24 assumed: 256 workgroups are 1.56 waves of 164, not 3.1 of 82.
+- Variant bench diagnose with traffic, 4K: shipped (staged) "54% of read (moved; its useful bytes 0%)", V direct 23%.
+  The shipped kernel's waiting is largely bandwidth: each 2-row workgroup re-reads its keys and values (~2 GB a call at
+  4K, against a 6 MB L2). The direct load's loss is latency.
+- Gemma 4 profile, 39,306 tokens: `paged_prefill_cm2_h512 ... 20% of its compute bound ...; moves 168.2x its useful
+  bytes, at 54% of read bandwidth; part-full last waves idle 22% of it (2 workgroups a compute unit, by shared
+  memory)`. The q4_0 matmuls show 22-27% wave idle; `m=2048` (64 workgroups) is flagged under one a compute unit.
+- The wave experiment (`attention_against_its_bounds`, splits forced by a scratch override; the partials budget holds
+  Gemma 4's 512-row chunk to one split at any context): splits 1-6 at 4K / 16K / 32K all within +-4% (splits 1: 4.03 /
+  16.49 / 33.16 ms; 3: 3.97 / 16.05 / 32.11; 5: 4.16 / 16.64 / 33.04). Five splits, 7.8 waves near full, gain
+  nothing. A part-full last wave of a kernel at half the bandwidth gets the bandwidth to itself and runs faster, so
+  the idle estimate is only a bound: the note now says "up to". Negative result: the split count is not the lever.
+
+Implies: the head-512 prompt kernel's lever is its re-reads (rows a workgroup: at 2 rows x 16 heads a workgroup each
+key tile serves 32 query rows), then overlapping its loads; not its grid.

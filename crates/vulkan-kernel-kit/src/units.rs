@@ -6,6 +6,16 @@ use ash::vk;
 const OP_TYPE_INT: u32 = 21;
 const OP_TYPE_FLOAT: u32 = 22;
 const OP_CONSTANT: u32 = 43;
+const OP_CONSTANT_COMPOSITE: u32 = 44;
+const OP_SPEC_CONSTANT: u32 = 50;
+const OP_SPEC_CONSTANT_COMPOSITE: u32 = 51;
+const OP_EXECUTION_MODE: u32 = 16;
+const OP_DECORATE: u32 = 71;
+const MODE_LOCAL_SIZE: u32 = 17;
+const MODE_LOCAL_SIZE_ID: u32 = 38;
+const DECORATION_SPEC_ID: u32 = 1;
+const DECORATION_BUILT_IN: u32 = 11;
+const BUILT_IN_WORKGROUP_SIZE: u32 = 25;
 const OP_SDOT: u32 = 4450;
 const OP_SUDOT_ACC_SAT: u32 = 4455;
 const OP_TYPE_COOPERATIVE_MATRIX: u32 = 4456;
@@ -155,6 +165,61 @@ pub enum Unit {
         operand: Element,
         accumulator: Element,
     },
+}
+
+/// A compute shader's invocations a workgroup, from its SPIR-V with `values` for specialization constants 0..: a
+/// `WorkgroupSize` built-in's components where it declares one, else its `LocalSizeId` or `LocalSize` execution mode.
+pub(crate) fn workgroup_threads(code: &[u32], values: &[u32]) -> Option<u32> {
+    use std::collections::HashMap;
+    let mut spec_ids: HashMap<u32, u32> = HashMap::new();
+    let mut scalars: HashMap<u32, u32> = HashMap::new();
+    let mut composites: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut built_in = None;
+    let mut mode: Option<(u32, Vec<u32>)> = None;
+    let mut at = 5;
+    while at < code.len() {
+        let count = ((code[at] >> 16) as usize).max(1);
+        let op = code[at] & 0xffff;
+        let w = &code[at..(at + count).min(code.len())];
+        match op {
+            OP_EXECUTION_MODE
+                if w.len() >= 6 && matches!(w[2], MODE_LOCAL_SIZE | MODE_LOCAL_SIZE_ID) =>
+            {
+                mode = Some((w[2], w[3..6].to_vec()));
+            }
+            OP_DECORATE if w.len() >= 4 && w[2] == DECORATION_SPEC_ID => {
+                spec_ids.insert(w[1], w[3]);
+            }
+            OP_DECORATE
+                if w.len() >= 4
+                    && w[2] == DECORATION_BUILT_IN
+                    && w[3] == BUILT_IN_WORKGROUP_SIZE =>
+            {
+                built_in = Some(w[1]);
+            }
+            OP_CONSTANT | OP_SPEC_CONSTANT if w.len() >= 4 => {
+                scalars.insert(w[2], w[3]);
+            }
+            OP_CONSTANT_COMPOSITE | OP_SPEC_CONSTANT_COMPOSITE if w.len() >= 6 => {
+                composites.insert(w[2], w[3..6].to_vec());
+            }
+            _ => {}
+        }
+        at += count;
+    }
+    let value = |id: u32| {
+        spec_ids
+            .get(&id)
+            .and_then(|&spec| values.get(spec as usize).copied())
+            .or_else(|| scalars.get(&id).copied())
+    };
+    let ids = match (built_in.and_then(|id| composites.get(&id)), &mode) {
+        (Some(ids), _) => ids.clone(),
+        (None, Some((MODE_LOCAL_SIZE_ID, ids))) => ids.clone(),
+        (None, Some((_, sizes))) => return Some(sizes.iter().product()),
+        (None, None) => return None,
+    };
+    ids.into_iter().map(value).product::<Option<u32>>()
 }
 
 impl Unit {

@@ -1,0 +1,22 @@
+#version 450
+// a workgroup holding WORDS u32s of shared memory runs a dependent chain over them for `iterations` rounds: timed at
+// k workgroups a compute unit, the time steps up once k passes the workgroups of this size that fit on one at once
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint WORDS = 1;
+layout(binding = 0) writeonly buffer Dst { uint dst[]; };
+layout(push_constant) uniform Push { uint iterations; uint never; } pc;
+shared uint words[WORDS];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    for (uint i = t; i < WORDS; i += 32) {
+        words[i] = i;
+    }
+    barrier();
+    uint v = t;
+    for (uint i = 0; i < pc.iterations; i++) {
+        v += words[(v * 1664525u + i) % WORDS];
+    }
+    if (v == pc.never) {
+        dst[gl_GlobalInvocationID.x] = v;
+    }
+}

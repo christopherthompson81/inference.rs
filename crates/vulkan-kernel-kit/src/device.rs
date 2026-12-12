@@ -248,6 +248,7 @@ pub struct Recorder<'a> {
     // the bytes the next profiled dispatch reads and writes, set by its op
     profile_bytes: Cell<u64>,
     profile_host_bytes: Cell<u64>,
+    profile_traffic: Cell<u64>,
     // whether a barrier went in since the last profiled dispatch: the next one waited on the ones before
     barriered: Cell<bool>,
     // barriers recorded, for comparing variants' ordering
@@ -401,8 +402,10 @@ impl Device {
             unsafe { instance.get_physical_device_features2(physical, &mut features2) };
             supported.host_query_reset == vk::TRUE
         };
-        let statistics =
-            std::env::var_os(STATISTICS_ENV).is_some() && executable_info(&instance, physical);
+        // the profile reads each pipeline's registers and shared memory for its workgroups a compute unit
+        let statistics = (std::env::var_os(STATISTICS_ENV).is_some()
+            || std::env::var_os(crate::stream::PROFILE_ENV).is_some())
+            && executable_info(&instance, physical);
         let mut extensions = REQUIRED_EXTENSIONS.map(CStr::as_ptr).to_vec();
         if statistics {
             extensions.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
@@ -749,6 +752,30 @@ impl Device {
         [nv.shader_sm_count, amd_units].into_iter().find(|&n| n > 0)
     }
 
+    /// A compute unit's invocations at once (NVIDIA's warps an SM), where its driver says.
+    pub fn unit_threads(&self) -> Option<u32> {
+        // SAFETY: `physical` came from this instance
+        let extensions = unsafe {
+            self.instance
+                .enumerate_device_extension_properties(self.physical)
+        }
+        .unwrap_or_default();
+        if !extensions
+            .iter()
+            .any(|ext| ext.extension_name_as_c_str() == Ok(SM_BUILTINS_NAME))
+        {
+            return None;
+        }
+        let mut nv = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut nv);
+        // SAFETY: as above, and the chained struct outlives the call
+        unsafe {
+            self.instance
+                .get_physical_device_properties2(self.physical, &mut props)
+        };
+        Some(nv.shader_warps_per_sm * 32).filter(|&n| n > 0)
+    }
+
     /// The width of the device's compute subgroups as dispatched without pinning.
     pub fn subgroup_size(&self) -> u32 {
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
@@ -887,6 +914,7 @@ impl Device {
             shape: RefCell::new(None),
             profile_bytes: Cell::new(0),
             profile_host_bytes: Cell::new(0),
+            profile_traffic: Cell::new(0),
             barriered: Cell::new(false),
             barriers: Cell::new(0),
             owed: Cell::new(batch.owed),
@@ -1284,6 +1312,16 @@ impl Recorder<'_> {
         }
     }
 
+    /// While profiling, the bytes the next dispatch actually moves through device memory, where its op knows them and
+    /// they pass its [`Self::profile_bytes`] (tiles re-read per workgroup, partials written and read back): the planner
+    /// gives them as a multiple of the useful bytes and a share of the read bandwidth, which says whether the kernel's
+    /// own traffic is its limit.
+    pub fn profile_traffic(&self, bytes: usize) {
+        if self.queries.is_some() {
+            self.profile_traffic.set(bytes as u64);
+        }
+    }
+
     /// While profiling, the bytes the next dispatch reads from host memory over the bus (beside its
     /// [`Self::profile_bytes`]), read against the bus's measured rate.
     pub fn profile_host_bytes(&self, bytes: usize) {
@@ -1292,7 +1330,13 @@ impl Recorder<'_> {
         }
     }
 
-    pub(crate) fn profile(&self, kernel: &'static str, unit: crate::Unit, groups: u64) {
+    pub(crate) fn profile(
+        &self,
+        kernel: &'static str,
+        unit: crate::Unit,
+        groups: u64,
+        footprint: crate::Footprint,
+    ) {
         let Some(pool) = self.queries else {
             return;
         };
@@ -1306,6 +1350,7 @@ impl Recorder<'_> {
         let shape = self.shape.borrow_mut().take();
         let bytes = self.profile_bytes.replace(0);
         let host_bytes = self.profile_host_bytes.replace(0);
+        let traffic = self.profile_traffic.replace(0);
         let mut profiled = self.profiled.borrow_mut();
         if profiled.len() + 1 >= crate::stream::PROFILE_QUERIES as usize {
             return;
@@ -1320,6 +1365,8 @@ impl Recorder<'_> {
             waited,
             host,
             groups,
+            traffic,
+            footprint,
         });
         // SAFETY: the buffer is recording and the query index is in the pool
         unsafe {
@@ -1400,7 +1447,7 @@ impl Recorder<'_> {
         self.owe(all);
         self.settle(all);
         command(&self.context.device, self.buffer);
-        self.profile(name, crate::Unit::Transfer, 0);
+        self.profile(name, crate::Unit::Transfer, 0, crate::Footprint::default());
         self.owe(all);
         self.dispatches.set(self.dispatches.get() + 1);
     }

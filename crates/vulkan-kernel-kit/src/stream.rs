@@ -210,6 +210,18 @@ pub(crate) struct Profiled {
     pub(crate) host: f64,
     // its workgroups (0: a transfer)
     pub(crate) groups: u64,
+    // the bytes it moves through device memory, as its op estimated them (0: undeclared)
+    pub(crate) traffic: u64,
+    pub(crate) footprint: Footprint,
+}
+
+/// What a pipeline's workgroup holds on a compute unit: its invocations (from its SPIR-V), and the registers an
+/// invocation and shared memory it takes, where the driver's statistics give them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Footprint {
+    pub threads: Option<u32>,
+    pub registers: Option<u32>,
+    pub shared: Option<u32>,
 }
 
 // bytes the host read back from the device and wrote to it, a count and the largest each, for the profile's report:
@@ -540,22 +552,28 @@ pub(crate) struct KernelStats {
     pub(crate) host_bytes: u64,
     pub(crate) waited: u64,
     pub(crate) host: f64,
-    // the ns, multiply-adds, bytes and host bytes of the dispatches that waited: whole times, which rates read from
-    pub(crate) alone: (f64, u64, u64, u64),
+    // the ns, multiply-adds, bytes, host bytes and traffic of the dispatches that waited: whole times, which rates
+    // read from
+    pub(crate) alone: (f64, u64, u64, u64, u64),
     // workgroups over all its dispatches
     pub(crate) groups: u64,
+    pub(crate) traffic: u64,
+    // GPU ns its dispatches' part-full last waves left idle, and its workgroups a compute unit with their limit
+    pub(crate) wave_idle: f64,
+    pub(crate) resident: Option<(u32, &'static str)>,
 }
 
 impl KernelStats {
     // the dispatches that waited on a barrier, alone
     fn waited_part(&self) -> KernelStats {
-        let (ns, macs, bytes, host_bytes) = self.alone;
+        let (ns, macs, bytes, host_bytes, traffic) = self.alone;
         KernelStats {
             count: self.waited,
             ns,
             macs,
             bytes,
             host_bytes,
+            traffic,
             waited: self.waited,
             ..*self
         }
@@ -581,6 +599,45 @@ pub struct Peaks {
     pub floor_ns: f64,
     /// The device's compute units (0: its driver does not say).
     pub compute_units: u32,
+    /// Workgroups of 32 invocations that fit on a compute unit at once, by their shared memory (bytes, workgroups),
+    /// measured; the smallest size's count is the unit's workgroup limit.
+    pub residency: Vec<(u32, u32)>,
+    /// A compute unit's invocations and 32-bit registers at once (0: unknown).
+    pub unit_threads: u32,
+    pub unit_registers: u32,
+}
+
+// NVIDIA allocates a warp's registers in blocks of this many
+const NVIDIA_REGISTER_BLOCK: u32 = 256;
+const WARP: u32 = 32;
+
+impl Peaks {
+    /// The workgroups of `footprint` a compute unit holds at once, and what limits them: its invocations, registers,
+    /// shared memory, or the unit's workgroup limit. None without the driver's statistics or a measured residency.
+    pub fn resident(&self, footprint: &Footprint) -> Option<(u32, &'static str)> {
+        let threads = footprint.threads?;
+        let shared = footprint.shared?;
+        let (smallest, most) = *self.residency.iter().min_by_key(|r| r.0)?;
+        let mut limits = vec![(most, "the unit's workgroup limit")];
+        if shared > smallest {
+            // the probe's next size up: a conservative count
+            let fit = self
+                .residency
+                .iter()
+                .filter(|r| r.0 >= shared)
+                .min_by_key(|r| r.0)?;
+            limits.push((fit.1, "shared memory"));
+        }
+        if self.unit_threads > 0 {
+            limits.push((self.unit_threads / threads, "invocations"));
+        }
+        if let (true, Some(registers)) = (self.unit_registers > 0, footprint.registers) {
+            let warp = (registers * WARP).div_ceil(NVIDIA_REGISTER_BLOCK) * NVIDIA_REGISTER_BLOCK;
+            let warps = threads.div_ceil(WARP);
+            limits.push(((self.unit_registers / warp.max(1)) / warps, "registers"));
+        }
+        limits.into_iter().min_by_key(|l| l.0).filter(|l| l.0 > 0)
+    }
 }
 
 impl Peaks {
@@ -636,6 +693,8 @@ impl std::fmt::Display for Peaks {
 
 // rows the planner lists, by time lost
 const PLAN_ROWS: usize = 12;
+// a row whose part-full last waves leave this share of its time idle says so
+const PLAN_WAVE_IDLE: f64 = 0.05;
 // a kernel within this many dispatch floors a dispatch is bound by dispatch and barrier cost (diagnose's FLOOR_BOUND)
 const PLAN_FLOOR_BOUND: f64 = 2.0;
 // a dispatch whose work bound is under this many floors reads too little to reach the roofline: fuse or batch it
@@ -694,6 +753,11 @@ pub(crate) struct PlanRow {
     pub(crate) overlapped: u64,
     // where its dispatches average fewer workgroups than the device has compute units: that average and the units
     pub(crate) small_grid: Option<(f64, u32)>,
+    // where it declared its traffic: that as a multiple of its useful bytes, and its rate's share of the read bandwidth
+    pub(crate) traffic: Option<(f64, f64)>,
+    // where its last waves run part full: the share of its time they leave idle if a part-full wave runs as long as a
+    // full one (a bound: one sharing bandwidth runs faster alone), its workgroups a compute unit and their limit
+    pub(crate) waves: Option<(f64, u32, &'static str)>,
 }
 
 /// The rows worth working on, most time lost first: each declared row against max(bytes / read bandwidth, host bytes /
@@ -740,6 +804,16 @@ pub(crate) fn plan(rows: &[((&'static str, String), KernelStats)], peaks: &Peaks
                 ns: all.ns,
                 bound_ns: bound.min(k.ns) / k.ns * all.ns,
                 overlapped: all.count - all.waited,
+                traffic: (k.traffic > 0 && k.bytes > 0).then(|| {
+                    (
+                        k.traffic as f64 / k.bytes as f64,
+                        k.traffic as f64 / k.ns / peaks.read_gbps,
+                    )
+                }),
+                waves: all
+                    .resident
+                    .map(|(resident, limit)| (all.wave_idle / all.ns, resident, limit))
+                    .filter(|w| w.0 >= PLAN_WAVE_IDLE),
                 small_grid: {
                     let each = all.groups as f64 / all.count as f64;
                     (each > 0.0 && each < f64::from(peaks.compute_units))
@@ -834,12 +908,25 @@ impl Profile {
             entry.waited += u64::from(d.waited);
             entry.host += d.host;
             entry.groups += d.groups;
+            entry.traffic += d.traffic;
+            if let Some(peaks) = &self.peaks
+                && let Some((resident, limit)) = peaks.resident(&d.footprint)
+                && d.groups > 0
+                && peaks.compute_units > 0
+            {
+                let waves = d.groups as f64 / f64::from(resident * peaks.compute_units);
+                let whole = waves.ceil();
+                let ns = ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
+                entry.wave_idle += ns * (whole - waves) / whole;
+                entry.resident = Some((resident, limit));
+            }
             if d.waited {
                 let alone = &mut entry.alone;
                 alone.0 += ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
                 alone.1 += macs;
                 alone.2 += d.bytes;
                 alone.3 += d.host_bytes;
+                alone.4 += d.traffic;
             }
         }
         if let Some(peaks) = &self.peaks {
@@ -1013,9 +1100,21 @@ fn plan_line(row: &PlanRow, total_ns: f64) -> String {
     if let Some((unit, rate)) = row.faster {
         line.push_str(&format!("; {unit} peaks at {rate:.0}"));
     }
+    if let Some((times, share)) = row.traffic {
+        line.push_str(&format!(
+            "; moves {times:.1}x its useful bytes, at {:.0}% of read bandwidth",
+            100.0 * share
+        ));
+    }
     if let Some((each, units)) = row.small_grid {
         line.push_str(&format!(
             "; {each:.0} workgroups a dispatch, under one a compute unit ({units}): fewer, larger dispatches"
+        ));
+    }
+    if let (Some((idle, resident, limit)), None) = (row.waves, row.small_grid) {
+        line.push_str(&format!(
+            "; part-full last waves idle up to {:.0}% of it ({resident} workgroups a compute unit, by {limit})",
+            100.0 * idle
         ));
     }
     if row.overlapped > 0 {
@@ -1504,6 +1603,7 @@ mod tests {
                 macs * waited / count,
                 bytes * waited / count,
                 0,
+                0,
             ),
             ..Default::default()
         };
@@ -1513,6 +1613,7 @@ mod tests {
                 ("matvec", "m=1".to_string()),
                 KernelStats {
                     groups: 20,
+                    alone: (2e6, 0, 1_000_000_000, 0, 2_000_000_000),
                     ..stats(1, 2e6, 0, 1_000_000_000, 1)
                 },
             ),
@@ -1541,7 +1642,7 @@ mod tests {
                 ("host_kv", String::new()),
                 KernelStats {
                     host_bytes: 20_000_000,
-                    alone: (1.5e6, 0, 0, 20_000_000),
+                    alone: (1.5e6, 0, 0, 20_000_000, 0),
                     ..stats(1, 1.5e6, 0, 0, 1)
                 },
             ),
@@ -1553,6 +1654,9 @@ mod tests {
         let small: Vec<_> = plan.iter().map(|r| r.small_grid).collect();
         assert_eq!(small[0], Some((20.0, 82)));
         assert!(small[1..].iter().all(Option::is_none));
+        // twice its useful bytes in 2 ms: 1000 GB/s, all of the read bandwidth
+        assert_eq!(plan[0].traffic, Some((2.0, 1.0)));
+        assert!(plan[1..].iter().all(|r| r.traffic.is_none()));
         let got: Vec<_> = plan
             .iter()
             .map(|r| {
@@ -1641,6 +1745,63 @@ mod tests {
         dot.extend(words(4450, &[1, 2, 3, 3]));
         assert_eq!(crate::Unit::of_spirv(&dot), crate::Unit::Dot);
         assert_eq!(crate::Unit::of_spirv(&header), crate::Unit::Fma);
+    }
+
+    // the 3090's head-512 prompt attention: 128 invocations at 255 registers and 48,784 B of shared memory hold two a
+    // unit, by shared memory (registers tie); 256 workgroups on 82 units of two are 1.56 waves, the last 56% full
+    #[test]
+    fn workgroups_a_unit_come_from_the_tightest_limit() {
+        let peaks = Peaks {
+            compute_units: 82,
+            residency: vec![(49152, 2), (24576, 4), (12288, 8), (3072, 16)],
+            unit_threads: 1536,
+            unit_registers: 65536,
+            ..Default::default()
+        };
+        let attention = super::Footprint {
+            threads: Some(128),
+            registers: Some(255),
+            shared: Some(48784),
+        };
+        assert_eq!(peaks.resident(&attention), Some((2, "shared memory")));
+        let light = super::Footprint {
+            threads: Some(256),
+            registers: Some(32),
+            shared: Some(0),
+        };
+        assert_eq!(peaks.resident(&light), Some((6, "invocations")));
+        assert_eq!(peaks.resident(&super::Footprint::default()), None);
+    }
+
+    // a row whose last waves left 30% of its time idle says so, with its workgroups a unit; under 5%, not
+    #[test]
+    fn the_planner_names_part_full_waves() {
+        let peaks = Peaks {
+            read_gbps: 1000.0,
+            fma_tflops: 10.0,
+            floor_ns: 2000.0,
+            ..Default::default()
+        };
+        let row = |idle: f64| KernelStats {
+            count: 1,
+            ns: 1e6,
+            bytes: 100_000_000,
+            waited: 1,
+            alone: (1e6, 0, 100_000_000, 0, 0),
+            wave_idle: idle,
+            resident: Some((2, "shared memory")),
+            ..Default::default()
+        };
+        let rows = [
+            (("waves", String::new()), row(300_000.0)),
+            (("whole", String::new()), row(10_000.0)),
+        ];
+        let plan = plan(&rows, &peaks);
+        let waves: Vec<_> = plan.iter().map(|r| (r.kernel, r.waves)).collect();
+        assert_eq!(
+            waves,
+            [("waves", Some((0.3, 2, "shared memory"))), ("whole", None)]
+        );
     }
 
     // written once and never read: unread; read, or written again (state updated in place): read

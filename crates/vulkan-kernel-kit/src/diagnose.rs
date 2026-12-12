@@ -31,8 +31,11 @@ const NOTABLE_SAVING: f64 = 0.1;
 pub struct Diagnosis {
     pub ns: f64,
     pub floor_ns: f64,
-    /// The bytes it reads a repetition over its time, against the device's read bandwidth.
+    /// The bytes it moves a repetition (its traffic where declared, else its useful bytes) over its time, against the
+    /// device's read bandwidth.
     pub read_share: f64,
+    /// Its useful bytes' share, where a declared traffic passes them.
+    pub useful_share: Option<f64>,
     /// The device's read bandwidth it was read against.
     pub read_gbps: f64,
     /// Its multiply-adds' unit, their rate over its time against that unit's peak, and the peak (TFLOPS), where it
@@ -128,6 +131,7 @@ impl Diagnosis {
             ns,
             floor_ns,
             read_share,
+            useful_share: None,
             read_gbps,
             compute,
             probes,
@@ -147,6 +151,9 @@ impl std::fmt::Display for Diagnosis {
             self.read_gbps,
             self.floor_ns / 1e3
         )?;
+        if let Some(useful) = self.useful_share {
+            write!(f, " (moved; its useful bytes {:.0}%)", 100.0 * useful)?;
+        }
         if let Some(c) = self.compute {
             write!(
                 f,
@@ -182,6 +189,9 @@ pub struct Subject<'a> {
     pub push_bytes: u32,
     /// The bytes a repetition reads, for its share of the roofline.
     pub bytes: usize,
+    /// The bytes a repetition actually moves where they pass `bytes` (tiles re-read per workgroup, partials written
+    /// and read back), which the verdict reads instead; 0: `bytes`.
+    pub traffic: usize,
     /// The multiply-adds a repetition does, for its share of its unit's peak (the unit its SPIR-V names); 0 leaves
     /// compute out.
     pub macs: usize,
@@ -262,7 +272,8 @@ impl Bench {
             .skip(1)
             .map(|((probe, _), t)| (*probe, median(t)))
             .collect();
-        let read_share = subject.bytes as f64 / ns / roofline.read_gbps;
+        let useful_share = subject.bytes as f64 / ns / roofline.read_gbps;
+        let read_share = subject.traffic.max(subject.bytes) as f64 / ns / roofline.read_gbps;
         let unit = builds[0].1.unit();
         let compute = roofline
             .peaks(floor_ns)
@@ -288,6 +299,7 @@ impl Bench {
                 roofline.read_gbps
             ));
         }
+        diagnosis.useful_share = (subject.traffic > subject.bytes).then_some(useful_share);
         diagnosis.problems = problems;
         Ok(diagnosis)
     }
@@ -418,6 +430,7 @@ mod tests {
             bindings: 2,
             push_bytes: 8,
             bytes: BYTES,
+            traffic: 0,
             macs: 0,
             warmup: 5,
             reps: 20,

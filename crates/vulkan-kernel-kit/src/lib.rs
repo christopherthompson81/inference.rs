@@ -40,7 +40,7 @@ pub use memory::{
 pub use pipeline::{Pipeline, PipelineCache, PipelineSpec};
 pub use stats::{Executable, Statistic, StatisticsReport, pipeline_statistics};
 pub use stream::{
-    DISPATCHES_PER_SUBMIT, HOST_PHASES_ENV, LABELS_ENV, PROFILE_ENV, Peaks, Retained,
+    DISPATCHES_PER_SUBMIT, Footprint, HOST_PHASES_ENV, LABELS_ENV, PROFILE_ENV, Peaks, Retained,
     WORK_PER_SUBMIT,
 };
 #[cfg(feature = "bench")]
