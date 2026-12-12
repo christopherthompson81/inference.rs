@@ -850,3 +850,60 @@ Still short:
   whether the probes' 50% is bandwidth or latency.
 - No stall counters (NVIDIA has no performance query); the probes stood in for them here because the kernel's loads
   could be stubbed one at a time.
+
+## Run 24 - 2026-12-12 08:30
+
+Question: replay the work behind #1239 (`sliding_window_kv_investigation.md` Runs 12-13) with its faults put back.
+Would the kit now have given what tracing `zeros`, temporary timers in `Buffer::placed`, `perf` and llama.cpp did?
+Run 20 put one fault back but only checked that the new counters lit up.
+
+Method: one CLI build with three temporary toggles (not committed; kept as a scratch patch): the dead per-request
+preallocation (`REPLAY_PREALLOC`), prompt attention in pieces on a discrete GPU (`REPLAY_PIECES`), the cm1 head-512
+kernel in place of cm2 (`REPLAY_CM1`). Gemma 4 12B q4_0 on the 3090, `VULKAN_KIT_PROFILE=1 VULKAN_KIT_HOST_PHASES=1`,
+one 39,306-token needle prompt each, after a warm-up prompt; `dec.py` for decode.
+
+Times: clean 32.7 s, preallocation 62.8, pieces 34.2, cm1 56.4; all correct. Each fault reproduces.
+
+With #1240's kit:
+- cm1 (Run 12's start): planner first row `paged_prefill_cm_h512_f16` at 8% of its f16>f32 matrix bound, 55% of the
+  GPU time lost. Run 12 worked its ~5 TFLOPS out by hand. Answered.
+- Preallocation (Run 12's churn): each window 59 GB allocated and freed in 4,467 allocations (largest 33.55 MB), 1,840
+  waits for room, the GPU idle 2.4 s of 5, `alloc` 446 us = 246 waiting for room + 82 freeing + 118 new memory. The
+  churn and its cost are plain. The cause is not: nothing names what crowds the pool, and "held at most" reads 23.8 GB
+  against the clean run's 23.5 (the pool sits at the device's limit either way). Fill rows' host time (1,172 us each
+  against 290) is a hint at best.
+- Pieces (Run 13): worse than before. Ten of the head-512 kernel's 592 dispatches ran beside their predecessor, so its
+  whole row lost its rate and dropped out of the planner: the top kernel vanished. Nothing gives a dispatch's
+  workgroup count, so Run 13's "20 workgroups on 82 SMs" could be neither checked nor found.
+- Decode (Run 13): the idle line's 346 gaps over 1 ms (435 ms) and the transfer line's 342 read-backs of 1.05 MB carry
+  Run 13's "~1.3 ms gap behind each logits read", but only by matching counts by eye. The planner also has
+  `paged_decode_h512_f16` at 9% of its bandwidth bound, new since Run 13.
+
+Fixed in the kit:
+- A row is read from its dispatches that waited on a barrier, its share of the bound scaled to all its time, and noted
+  "read from the dispatches that waited (N overlapped)"; only a row none of whose dispatches waited is left out.
+- Each profiled dispatch records its workgroups; the dispatch table gives them a dispatch, and a planner row averaging
+  fewer than the device's compute units says so (`Device::compute_units`: VK_NV_shader_sm_builtins, VK_AMD_shader_core_
+  properties; ash 0.38's Arm struct predates its core count). The roofline report gives the count (82 here).
+- The idle line counts the gaps before a batch submitted after a host read-back, with their time and mean.
+- While profiling, each device buffer is tracked from its making to its drop; one read (a read-only binding, a copy's
+  source, or a writable binding of what was already written: state updated in place) counts as used. Buffers of 1 MiB
+  or more held since before the window that nothing read are reported.
+
+Rerun with the fixes (same toggles):
+- Preallocation: "unread device memory: 671.1 MB in 8 buffers older than the window that nothing has read (largest
+  83.89 MB)": the per-layer caches, nothing else. Clean run: no such line (below 1 MiB, the first version counted up to
+  1,653 buffers of at most 20 KB, 2.3 MB in all, while prefill ran: per-chunk state freed at the request's end).
+- Pieces: the head-512 row is back, 20% of its bound, "(20 overlapped)". Its dispatches average 477 workgroups,
+  whole chunks 256 (shorter pieces take more context splits), so Run 13's reading was wrong: no SMs sat idle. The
+  pieces' 4% shows as the kernel at 15.3 TFLOPS against 16.0 and `paged_decode_reduce` 42.8 ms a window against 15.5.
+  Taking whole chunks on a discrete GPU was right; the reason given was not. The small-grid note stays silent, rightly.
+- Decode: "342 after a read-back, 428.6 ms (1253 us each): the host's turn with what it read". Run 13's gap, stated.
+- Times unchanged with the tracking (32.8 / 62.9 / 34.2 s).
+
+Still short:
+- A dead buffer is found, not named: its size class says which op made it (83.89 MB = a context-sized f32 row of one
+  kv head), not which caller. A label at allocation (the op recording) would.
+- The whole-chunk head-512 kernel runs 256 workgroups on 82 SMs at one workgroup an SM (its shared memory), so 3.1
+  waves, the last 12% full: up to ~22% of its time. Workgroups a compute unit (from shared memory and registers) would
+  let the planner name wave quantization; a split count giving a multiple of 82 is the experiment.
