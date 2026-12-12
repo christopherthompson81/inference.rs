@@ -59,3 +59,14 @@ extern "C" void launch_fp8_indexed_moe_gemm_bf16(
   fprintf(stderr, "FP8 indexed MoE GEMM not supported on this GPU (requires "
                   "compute capability >= 8.0)\n");
 }
+
+#define W8A16_STUB(NAME, T)                                                    \
+  extern "C" void NAME(const T *x, const void *weight, const float *scales,    \
+                       T *out, int M, int N, int K, int scale_stride,          \
+                       int block_n, int block_k, cudaStream_t stream) {        \
+    fprintf(stderr, "FP8 GEMV not supported on this GPU\n");                   \
+  }
+W8A16_STUB(launch_fp8_w8a16_gemv_bf16, __nv_bfloat16)
+W8A16_STUB(launch_fp8_w8a16_gemv_f16, __half)
+W8A16_STUB(launch_fp8_w8a16_gemv_f32, float)
+#undef W8A16_STUB

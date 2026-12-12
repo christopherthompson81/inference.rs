@@ -93,6 +93,10 @@ pub trait MultimodalPromptPrefixer: Send + Sync {
     }
 }
 
+/// A loader's checkpoint tensor sizes, by tensor name, safetensors dtype and stored bytes (see
+/// [`DeviceMappedModelLoader::checkpoint_tensor_bytes`]).
+pub type CheckpointTensorBytes = Box<dyn Fn(&str, &str, usize) -> Option<usize>>;
+
 pub trait DeviceMappedModelLoader {
     /// Maximum activation size of non-mapped parts of this model.
     /// Useful for the multimodal models which may prefer to keep the vison components on the GPU.
@@ -203,16 +207,11 @@ pub trait DeviceMappedModelLoader {
     fn speculative_auto_depths(&self) -> &'static [usize] {
         &[]
     }
-    /// A checkpoint tensor's bytes once loaded (`dtype` the safetensors name), where the loader keeps it otherwise
-    /// than the inventory assumes (a float tensor at the model's dtype, any other as stored); `None` for that.
-    fn checkpoint_tensor_bytes(
-        &self,
-        _config: &str,
-        _tensor_name: &str,
-        _dtype: &str,
-        _stored_bytes: usize,
-    ) -> Option<usize> {
-        None
+    /// Read from `config` once a sizing pass: a checkpoint tensor's bytes once loaded, by its name, safetensors dtype
+    /// and stored bytes, where the loader keeps it otherwise than the inventory assumes (a float tensor at the model's
+    /// dtype, any other as stored); `None` for that.
+    fn checkpoint_tensor_bytes(&self, _config: &str) -> CheckpointTensorBytes {
+        Box::new(|_, _, _| None)
     }
     /// The mapped layer each checkpoint layer belongs to, by checkpoint layer, where several make one (Nemotron-H's
     /// mixer and the feed-forward after it); `None` when they map one to one.

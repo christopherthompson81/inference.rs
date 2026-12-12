@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use inference_tensor::{DType, Device, Result, Tensor};
+use rayon::prelude::*;
 
 use crate::gguf::kernel::GgufType;
 use crate::gguf::raw::{GgufRawMatMul, RawGgufTensor};
@@ -13,6 +14,26 @@ use crate::{NVFP4_BLOCK_SIZE, QuantMethod};
 pub(crate) const GGUF_BLOCK_VALUES: usize = 64;
 const GGUF_SUB_BLOCKS: usize = GGUF_BLOCK_VALUES / NVFP4_BLOCK_SIZE;
 const SUB_BLOCK_BYTES: usize = NVFP4_BLOCK_SIZE / 2;
+const GGUF_BLOCK_BYTES: usize = GGUF_SUB_BLOCKS + GGUF_BLOCK_VALUES / 2;
+// blocks a rayon task repacks at least, so a small projection stays on one thread
+const REPACK_MIN_BLOCKS: usize = 4096;
+
+// one block: its four scale bytes, then each sub-block's byte `j` as values `j` (low nibble) and `j + 8`
+fn repack_block(
+    packed: &[u8; GGUF_BLOCK_VALUES / 2],
+    scales: &[u8; GGUF_SUB_BLOCKS],
+    out: &mut [u8; GGUF_BLOCK_BYTES],
+) {
+    out[..GGUF_SUB_BLOCKS].copy_from_slice(scales);
+    let (src, _) = packed.as_chunks::<SUB_BLOCK_BYTES>();
+    let (dst, _) = out[GGUF_SUB_BLOCKS..].as_chunks_mut::<SUB_BLOCK_BYTES>();
+    for (src, dst) in src.iter().zip(dst) {
+        let nibble = |value: usize| (src[value / 2] >> ((value % 2) * 4)) & 0x0F;
+        for (j, byte) in dst.iter_mut().enumerate() {
+            *byte = nibble(j) | (nibble(j + SUB_BLOCK_BYTES) << 4);
+        }
+    }
+}
 
 /// Reorders a `[rows, cols]` ModelOpt NVFP4 weight (`packed` `[rows, cols / 2]`, `scales` `[rows, cols / 16]` E4M3
 /// bytes) into llama.cpp NVFP4 blocks. ModelOpt packs adjacent values; a llama.cpp sub-block's byte `j` holds values
@@ -37,26 +58,17 @@ pub fn modelopt_to_gguf_blocks(
             scales.len()
         );
     }
-    let nibble = |value: usize| {
-        let byte = packed[value / 2];
-        if value.is_multiple_of(2) {
-            byte & 0x0F
-        } else {
-            byte >> 4
-        }
-    };
-    let sub_blocks = rows * cols / NVFP4_BLOCK_SIZE;
-    let mut out = Vec::with_capacity(sub_blocks * (1 + SUB_BLOCK_BYTES));
-    for block in 0..rows * cols / GGUF_BLOCK_VALUES {
-        let first_sub = block * GGUF_SUB_BLOCKS;
-        out.extend_from_slice(&scales[first_sub..first_sub + GGUF_SUB_BLOCKS]);
-        for sub in first_sub..first_sub + GGUF_SUB_BLOCKS {
-            let base = sub * NVFP4_BLOCK_SIZE;
-            for j in 0..SUB_BLOCK_BYTES {
-                out.push(nibble(base + j) | (nibble(base + j + SUB_BLOCK_BYTES) << 4));
-            }
-        }
-    }
+    let blocks = rows * cols / GGUF_BLOCK_VALUES;
+    let mut out = vec![0u8; blocks * GGUF_BLOCK_BYTES];
+    let (packed, _) = packed.as_chunks::<{ GGUF_BLOCK_VALUES / 2 }>();
+    let (scales, _) = scales.as_chunks::<GGUF_SUB_BLOCKS>();
+    let (out_blocks, _) = out.as_chunks_mut::<GGUF_BLOCK_BYTES>();
+    out_blocks
+        .par_iter_mut()
+        .zip(packed)
+        .zip(scales)
+        .with_min_len(REPACK_MIN_BLOCKS)
+        .for_each(|((out, packed), scales)| repack_block(packed, scales, out));
     Ok(out)
 }
 

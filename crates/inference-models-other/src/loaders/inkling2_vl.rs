@@ -135,11 +135,8 @@ impl DeviceMappedModelLoader for Inkling2VlLoader {
     fn checkpoint_tensor_bytes(
         &self,
         config: &str,
-        tensor_name: &str,
-        dtype: &str,
-        stored_bytes: usize,
-    ) -> Option<usize> {
-        Inkling2Loader.checkpoint_tensor_bytes(config, tensor_name, dtype, stored_bytes)
+    ) -> inference_nn::loaders::CheckpointTensorBytes {
+        Inkling2Loader.checkpoint_tensor_bytes(config)
     }
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         Inkling2Loader.model_config(config)

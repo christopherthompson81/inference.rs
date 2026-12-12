@@ -121,9 +121,11 @@ place their configuration in `hf_quant_config.json` are also detected.
 On cuTile builds, W8A16 keeps E4M3 weights resident and converts each weight tile to BF16 or F16
 inside the GEMM. Tensor and channel W8A8 use dedicated CUDA static-tensor or dynamic per-token
 activation quantizers followed by a cuTile FP8 GEMM. The existing 128x128 block W8A8 providers
-remain available, including CUTLASS and cuTile paths. Tensor and channel schemes use a cached
-dequantized-weight A16 matmul when their accelerated CUDA path is unavailable; this fallback does
-not emulate activation quantize/dequantize rounding.
+remain available, including CUTLASS and cuTile paths. Without cuTile, CUDA still keeps W8A16
+weights as their E4M3 bytes (rows of whole 16-value chunks): decode steps of up to eight rows read
+them in a W8A16 matvec, and longer passes dequantize each weight per pass for the matmul. Vulkan
+stores them as Q8_0 and other devices dequantize them at load. The dequantized fallback does not
+emulate activation quantize/dequantize rounding.
 
 The checkpoint adapters currently cover dense projections and recognized `gate_up_proj`/`qkv_proj`
 fusions. Partitioned tensor scales require equal-size fused chunks that the model loader exposes as

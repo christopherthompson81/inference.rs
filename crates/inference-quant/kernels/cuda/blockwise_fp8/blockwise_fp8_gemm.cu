@@ -257,6 +257,168 @@ __global__ void fp8_moe_gemm(const T *__restrict__ input,
   }
 }
 
+// ============================================================================
+// FP8 W8A16 GEMV: a warp per output feature, up to MAX_ROWS activation rows,
+// 16 weight bytes a lane a step. Scales index (n / block_n, k / block_k), which
+// covers per-tensor (block = whole matrix), per-channel and blockwise layouts.
+// ============================================================================
+
+constexpr int W8A16_MAX_ROWS = 8;
+constexpr int W8A16_WARPS = 4;
+constexpr int W8A16_CHUNK = 16;
+
+// four E4M3 bytes to four floats, exact: each byte lands in a half's top byte,
+// its exponent and mantissa shift down one into place, and 2^8 makes up the
+// bias difference (15 - 7)
+__device__ __forceinline__ void e4m3x4_to_float(uint32_t w, float *out) {
+  const __half2 bias = __float2half2_rn(256.0f);
+#pragma unroll
+  for (int pair = 0; pair < 2; pair++) {
+    uint32_t t = __byte_perm(w, 0, pair == 0 ? 0x1404 : 0x3424);
+    uint32_t bits = (t & 0x80008000u) | ((t >> 1) & 0x3F803F80u);
+    __half2 h = __hmul2(*reinterpret_cast<__half2 *>(&bits), bias);
+    float2 f = __half22float2(h);
+    out[pair * 2] = f.x;
+    out[pair * 2 + 1] = f.y;
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ void load_chunk(const T *__restrict__ x, float *out);
+
+template <>
+__device__ __forceinline__ void
+load_chunk<__nv_bfloat16>(const __nv_bfloat16 *__restrict__ x, float *out) {
+  const uint4 *v = reinterpret_cast<const uint4 *>(x);
+#pragma unroll
+  for (int half_chunk = 0; half_chunk < 2; half_chunk++) {
+    uint4 raw = __ldg(v + half_chunk);
+    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      out[half_chunk * 8 + i * 2] = __uint_as_float(words[i] << 16);
+      out[half_chunk * 8 + i * 2 + 1] = __uint_as_float(words[i] & 0xFFFF0000u);
+    }
+  }
+}
+
+template <>
+__device__ __forceinline__ void load_chunk<__half>(const __half *__restrict__ x,
+                                                   float *out) {
+  const uint4 *v = reinterpret_cast<const uint4 *>(x);
+#pragma unroll
+  for (int half_chunk = 0; half_chunk < 2; half_chunk++) {
+    uint4 raw = __ldg(v + half_chunk);
+    const __half2 *h = reinterpret_cast<const __half2 *>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      float2 f = __half22float2(h[i]);
+      out[half_chunk * 8 + i * 2] = f.x;
+      out[half_chunk * 8 + i * 2 + 1] = f.y;
+    }
+  }
+}
+
+template <>
+__device__ __forceinline__ void load_chunk<float>(const float *__restrict__ x,
+                                                  float *out) {
+  const float4 *v = reinterpret_cast<const float4 *>(x);
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    float4 f = __ldg(v + i);
+    out[i * 4] = f.x;
+    out[i * 4 + 1] = f.y;
+    out[i * 4 + 2] = f.z;
+    out[i * 4 + 3] = f.w;
+  }
+}
+
+template <typename T> __device__ __forceinline__ T from_float(float v);
+template <> __device__ __forceinline__ __nv_bfloat16 from_float(float v) {
+  return __float2bfloat16(v);
+}
+template <> __device__ __forceinline__ __half from_float(float v) {
+  return __float2half(v);
+}
+template <> __device__ __forceinline__ float from_float(float v) { return v; }
+
+template <typename T, int ROWS>
+__global__ void
+fp8_w8a16_gemv(const T *__restrict__ x, const uint8_t *__restrict__ weight,
+               const float *__restrict__ scales, T *__restrict__ out, int N,
+               int K, int scale_stride, int block_n, int block_k) {
+  const int lane = threadIdx.x % 32;
+  const int n = blockIdx.x * W8A16_WARPS + threadIdx.x / 32;
+  if (n >= N) {
+    return;
+  }
+  const uint8_t *row = weight + static_cast<size_t>(n) * K;
+  const float *row_scales =
+      scales + static_cast<size_t>(n / block_n) * scale_stride;
+  float acc[ROWS];
+#pragma unroll
+  for (int m = 0; m < ROWS; m++) {
+    acc[m] = 0.0f;
+  }
+  for (int k = lane * W8A16_CHUNK; k < K; k += 32 * W8A16_CHUNK) {
+    uint4 packed = __ldg(reinterpret_cast<const uint4 *>(row + k));
+    float w[W8A16_CHUNK];
+    e4m3x4_to_float(packed.x, w);
+    e4m3x4_to_float(packed.y, w + 4);
+    e4m3x4_to_float(packed.z, w + 8);
+    e4m3x4_to_float(packed.w, w + 12);
+    const float scale = __ldg(row_scales + k / block_k);
+#pragma unroll
+    for (int m = 0; m < ROWS; m++) {
+      float xs[W8A16_CHUNK];
+      load_chunk<T>(x + static_cast<size_t>(m) * K + k, xs);
+      float partial = 0.0f;
+#pragma unroll
+      for (int i = 0; i < W8A16_CHUNK; i++) {
+        partial = fmaf(w[i], xs[i], partial);
+      }
+      acc[m] = fmaf(partial, scale, acc[m]);
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < ROWS; m++) {
+    float v = acc[m];
+#pragma unroll
+    for (int offset = 16; offset > 0; offset /= 2) {
+      v += __shfl_xor_sync(0xffffffffu, v, offset);
+    }
+    if (lane == 0) {
+      out[static_cast<size_t>(m) * N + n] = from_float<T>(v);
+    }
+  }
+}
+
+template <typename T>
+void launch_w8a16_gemv(const T *x, const uint8_t *weight, const float *scales,
+                       T *out, int M, int N, int K, int scale_stride,
+                       int block_n, int block_k, cudaStream_t stream) {
+  dim3 grid(CEILDIV(N, W8A16_WARPS));
+  dim3 block(32 * W8A16_WARPS);
+  switch (M) {
+#define W8A16_CASE(R)                                                          \
+  case R:                                                                      \
+    fp8_w8a16_gemv<T, R><<<grid, block, 0, stream>>>(                          \
+        x, weight, scales, out, N, K, scale_stride, block_n, block_k);         \
+    break;
+    W8A16_CASE(1)
+    W8A16_CASE(2)
+    W8A16_CASE(3)
+    W8A16_CASE(4)
+    W8A16_CASE(5)
+    W8A16_CASE(6)
+    W8A16_CASE(7)
+    W8A16_CASE(8)
+#undef W8A16_CASE
+  default:
+    break;
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
 } // namespace fp8_gemm
 
 // ============================================================================
@@ -349,3 +511,15 @@ extern "C" void launch_fp8_indexed_moe_gemm_bf16(
       input_has_topk_dim);
   CUDA_CHECK(cudaGetLastError());
 }
+
+#define W8A16_ENTRY(NAME, T)                                                   \
+  extern "C" void NAME(const T *x, const uint8_t *weight, const float *scales, \
+                       T *out, int M, int N, int K, int scale_stride,          \
+                       int block_n, int block_k, cudaStream_t stream) {        \
+    fp8_gemm::launch_w8a16_gemv<T>(x, weight, scales, out, M, N, K,            \
+                                   scale_stride, block_n, block_k, stream);    \
+  }
+W8A16_ENTRY(launch_fp8_w8a16_gemv_bf16, __nv_bfloat16)
+W8A16_ENTRY(launch_fp8_w8a16_gemv_f16, __half)
+W8A16_ENTRY(launch_fp8_w8a16_gemv_f32, float)
+#undef W8A16_ENTRY

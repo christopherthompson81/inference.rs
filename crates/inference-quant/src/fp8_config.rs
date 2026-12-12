@@ -240,6 +240,30 @@ pub enum CheckpointLinearSpec {
     Nvfp4(Nvfp4LinearSpec),
 }
 
+// a target's pattern compiled once at parse: matching runs for every tensor prefix of every sizing pass
+#[derive(Clone, Debug)]
+struct TargetPattern(Regex);
+
+impl TargetPattern {
+    fn new(pattern: &str) -> Result<Self, regex::Error> {
+        Regex::new(pattern).map(Self)
+    }
+}
+
+impl PartialEq for TargetPattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
+impl Eq for TargetPattern {}
+
+impl Serialize for TargetPattern {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum CheckpointTarget {
@@ -247,8 +271,8 @@ enum CheckpointTarget {
     Exact(String),
     Module(String),
     Contains(String),
-    Regex(String),
-    Glob(String),
+    Regex(TargetPattern),
+    Glob(TargetPattern),
 }
 
 impl CheckpointTarget {
@@ -257,17 +281,16 @@ impl CheckpointTarget {
             return Ok(Self::Linear);
         }
         if let Some(pattern) = raw.strip_prefix("re:") {
-            Regex::new(pattern)
+            let pattern = TargetPattern::new(pattern)
                 .map_err(|err| format!("invalid compressed-tensors target regex `{raw}`: {err}"))?;
-            return Ok(Self::Regex(pattern.to_string()));
+            return Ok(Self::Regex(pattern));
         }
         Ok(Self::Exact(raw.to_string()))
     }
 
     fn model_opt(raw: &str) -> Result<Self, String> {
         if raw.contains(['*', '?', '[']) {
-            let pattern = glob_regex(raw)?;
-            return Ok(Self::Glob(pattern));
+            return Ok(Self::Glob(glob_regex(raw)?));
         }
         Ok(Self::Contains(raw.to_string()))
     }
@@ -283,9 +306,7 @@ impl CheckpointTarget {
                         .is_some_and(|suffix| suffix.starts_with('.'))
             }
             Self::Contains(target) => prefix.contains(target),
-            Self::Regex(pattern) | Self::Glob(pattern) => Regex::new(pattern)
-                .expect("checkpoint target regex is validated during config parsing")
-                .is_match(prefix),
+            Self::Regex(pattern) | Self::Glob(pattern) => pattern.0.is_match(prefix),
         }
     }
 
@@ -685,6 +706,14 @@ pub(crate) fn checkpoint_linear_b(
         hints,
         fused_partitions,
     )?;
+    let device = vb.device().clone();
+    let q8_0 = Fp8Storage::for_device(&device, in_dim) == Fp8Storage::Q8_0;
+    // the requantization runs on the host, so its transients never sit in the device's pool
+    let vb = if q8_0 {
+        vb.set_device(inference_tensor::Device::Cpu)
+    } else {
+        vb
+    };
     let weight = vb.get_with_hints_dtype((out_dim, in_dim), "weight", hints, DType::F8E4M3)?;
     let weight_scale = vb.get_with_hints_dtype(scale_shape, scale_name, scale_hints, DType::F32)?;
     let weight_shape: [usize; 2] = weight.dims2().map(|(rows, cols)| [rows, cols])?;
@@ -716,16 +745,18 @@ pub(crate) fn checkpoint_linear_b(
     } else {
         None
     };
-    let dequant_dtype = bias
-        .as_ref()
-        .map(Tensor::dtype)
-        .filter(|dtype| matches!(dtype, DType::F16 | DType::BF16 | DType::F32))
-        .unwrap_or_else(|| match vb.dtype() {
-            DType::F16 | DType::BF16 | DType::F32 => vb.dtype(),
-            _ => DType::BF16,
-        });
-
-    let device = vb.device().clone();
+    // Q8_0 blocks quantize from the exact products, not from a 16-bit rounding of them
+    let dequant_dtype = if q8_0 {
+        DType::F32
+    } else {
+        bias.as_ref()
+            .map(Tensor::dtype)
+            .filter(|dtype| matches!(dtype, DType::F16 | DType::BF16 | DType::F32))
+            .unwrap_or_else(|| match vb.dtype() {
+                DType::F16 | DType::BF16 | DType::F32 => vb.dtype(),
+                _ => DType::BF16,
+            })
+    };
     let kept_bias = bias.clone();
     let layer: Arc<dyn crate::QuantMethod> = match spec.activation {
         Fp8ActivationMode::DynamicBlock(_) => {
@@ -758,23 +789,53 @@ pub(crate) fn checkpoint_linear_b(
             })?
         }
     };
-    if device.is_vulkan() && vulkan_fp8_q8_0_bytes(out_dim, in_dim).is_some() {
-        return fp8_as_q8_0(&*layer, (out_dim, in_dim), kept_bias, &device);
+    if q8_0 {
+        let bias = kept_bias.map(|bias| bias.to_device(&device)).transpose()?;
+        return fp8_as_q8_0(&*layer, (out_dim, in_dim), bias, &device);
     }
     Ok(layer)
 }
 
 const Q8_0_BLOCK_VALUES: usize = 32;
+// the W8A16 GEMV reads 16 weight bytes a lane a step
+const FP8_NATIVE_COLS: usize = 16;
 const Q8_0_BLOCK_BYTES: usize = 34;
 
-/// The bytes a `rows` x `cols` FP8 checkpoint linear takes on Vulkan, which keeps it as Q8_0; `None` where it can't.
-pub fn vulkan_fp8_q8_0_bytes(rows: usize, cols: usize) -> Option<usize> {
-    cols.is_multiple_of(Q8_0_BLOCK_VALUES)
-        .then(|| rows * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES)
+/// How a device keeps an FP8 checkpoint linear: CUDA reads the E4M3 bytes (a W8A16 GEMV for decode, dequantizing per
+/// prompt pass), Vulkan Q8_0 blocks, anything else the weight dequantized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Fp8Storage {
+    Native,
+    Q8_0,
+    Dequantized,
 }
 
-// Vulkan's kernels read int8 blocks, not E4M3: the FP8 weight once dequantized, as Q8_0 (where it would otherwise stay
-// dequantized to 16 bits)
+impl Fp8Storage {
+    pub fn on(cuda: bool, vulkan: bool, cols: usize) -> Self {
+        if vulkan && cols.is_multiple_of(Q8_0_BLOCK_VALUES) {
+            Self::Q8_0
+        } else if cuda && cfg!(has_blockwise_fp8_kernels) && cols.is_multiple_of(FP8_NATIVE_COLS) {
+            Self::Native
+        } else {
+            Self::Dequantized
+        }
+    }
+
+    pub fn for_device(device: &inference_tensor::Device, cols: usize) -> Self {
+        Self::on(device.is_cuda(), device.is_vulkan(), cols)
+    }
+
+    /// The bytes of a `rows` x `cols` weight kept this way; `None` where it is dequantized to the model's dtype.
+    pub fn bytes(self, rows: usize, cols: usize) -> Option<usize> {
+        match self {
+            Self::Native => Some(rows * cols),
+            Self::Q8_0 => Some(rows * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES),
+            Self::Dequantized => None,
+        }
+    }
+}
+
+// the FP8 weight once dequantized, as Q8_0: half the bytes of 16-bit weights for kernels every GPU backend has
 fn fp8_as_q8_0(
     layer: &dyn crate::QuantMethod,
     (rows, cols): (usize, usize),
@@ -1413,7 +1474,7 @@ fn optional_string_array(value: Option<&Value>, field: &str) -> Result<Vec<Strin
     }
 }
 
-fn glob_regex(glob: &str) -> Result<String, String> {
+fn glob_regex(glob: &str) -> Result<TargetPattern, String> {
     let mut regex = String::from("^");
     let mut chars = glob.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -1444,8 +1505,7 @@ fn glob_regex(glob: &str) -> Result<String, String> {
         }
     }
     regex.push('$');
-    Regex::new(&regex).map_err(|err| format!("invalid ModelOpt glob `{glob}`: {err}"))?;
-    Ok(regex)
+    TargetPattern::new(&regex).map_err(|err| format!("invalid ModelOpt glob `{glob}`: {err}"))
 }
 
 #[cfg(test)]

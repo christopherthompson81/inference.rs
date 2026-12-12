@@ -23,7 +23,7 @@ use crate::cuda::mapped::{mapped_buffer, mapped_host, tensor_ptr};
 use inference_tensor::{CudaDevice, DType, Device, Result, Tensor};
 
 use super::OFFLOAD_STAGING_EXPERTS;
-use super::backends::{grouped_parked_with, indexed_mmvq_with};
+use super::backends::{grouped_routes_with, indexed_mmvq_scaled};
 use super::expert_cache::{CacheState, MISS_SLOT, admission_order};
 use super::forward::{MoEForward, MoEForwardConfig, MoEForwardShape};
 use super::ungated::{grouped_ungated_with, indexed_mmvq_ungated_with};
@@ -126,6 +126,23 @@ struct Exchange {
     ys: CudaSlice<f32>,
 }
 
+/// Each expert's second-level scales (an NVFP4 checkpoint's stacks): gate and up apply before the activation, down
+/// folds into the routing weights.
+pub(super) struct ExpertScaleSet {
+    pub(super) gate: Vec<f32>,
+    pub(super) up: Vec<f32>,
+    pub(super) down: Vec<f32>,
+}
+
+/// A layer's expert scales where the kernels read them.
+struct OffloadScales {
+    host: ExpertScaleSet,
+    // `down` on the device, gathered by route
+    down: Tensor,
+    // mapped: each cache slot's gate and up scale (0 while empty), which the decode hit kernels read by slot
+    slots: [Tensor; 2],
+}
+
 /// What a layer's host functions and fill worker share.
 struct Shared {
     // the layer's projections, `[gate, up, down]` or `[up, down]`
@@ -148,6 +165,7 @@ struct Shared {
     step: CudaSlice<u32>,
     // mapped: the step each slot was last read in, stamped by the GPU since a step without misses never rings
     stamps: CudaSlice<u32>,
+    scales: Option<OffloadScales>,
     gate: OffloadGate,
     topk: usize,
     // creation order on the device: the layer after it is the next id there
@@ -209,16 +227,21 @@ impl Shared {
 
     #[allow(clippy::mut_from_ref)]
     fn table(&self) -> &mut [u32] {
-        let (storage, _) = self.table.storage_and_layout();
-        let inference_tensor::Storage::Cuda(cuda) = &*storage else {
-            unreachable!("the slot table is built on CUDA")
-        };
-        let slice = cuda.as_cuda_slice::<u32>().expect("a u32 slot table");
-        let ptr = slice
-            .mapped_host_ptr()
-            .expect("the slot table is mapped host memory");
-        // SAFETY: the table outlives the layer, and its writers hold `state`
-        unsafe { std::slice::from_raw_parts_mut(ptr, slice.len()) }
+        mapped_slots::<u32>(&self.table)
+    }
+
+    // A slot's gate and up scales for `expert`, written before the table opens the slot to it (`state`'s holder only)
+    fn set_slot_scales(&self, slot: usize, expert: usize) {
+        if let Some(scales) = &self.scales {
+            for (slots, host) in scales
+                .slots
+                .iter()
+                .zip([&scales.host.gate, &scales.host.up])
+            {
+                mapped_slots::<f32>(slots)[slot] = host[expert];
+            }
+            std::sync::atomic::fence(Ordering::Release);
+        }
     }
 
     // On the side stream's host thread: the picks the GPU found no slot for run on the CPU, and their experts are queued
@@ -252,8 +275,17 @@ impl Shared {
         }
         ys.fill(0.0);
         if !misses.is_empty() {
-            self.cpu_experts()
-                .forward(mapped_host(&ex.xs, tokens * hidden), &misses, ys)?;
+            let xs = mapped_host(&ex.xs, tokens * hidden);
+            // the routes' weights carry the down scales already (`OffloadedExperts::forward`)
+            match &self.scales {
+                Some(s) => self.cpu_experts().forward_scaled(
+                    xs,
+                    &misses,
+                    ys,
+                    [&s.host.gate, &s.host.up],
+                )?,
+                None => self.cpu_experts().forward(xs, &misses, ys)?,
+            }
         }
 
         let mut pending = state.pending.iter().filter(|&&p| p).count();
@@ -338,6 +370,7 @@ unsafe extern "C" fn fill_landed(data: *mut std::ffi::c_void) {
         state.pending[slot] = false;
         if state.expert_in[slot] == Some(expert) {
             state.slot_of[expert] = Some(slot);
+            shared.set_slot_scales(slot, expert);
             shared.table()[expert] = u32::try_from(slot).expect("slot ids fit u32");
         }
     }
@@ -374,6 +407,7 @@ impl Shared {
         for (slot, expert) in filled {
             state.expert_in[slot] = Some(expert);
             state.slot_of[expert] = Some(slot);
+            self.set_slot_scales(slot, expert);
             table[expert] = u32::try_from(slot).expect("slot ids fit u32");
         }
         Ok(())
@@ -578,6 +612,18 @@ impl OffloadedExperts {
         device: &CudaDevice,
         gate: OffloadGate,
     ) -> Result<Self> {
+        Self::new_scaled(host, slots, topk, device, gate, None)
+    }
+
+    /// [`Self::new`] for gated experts with a scale each per projection.
+    pub(super) fn new_scaled(
+        host: Vec<HostExpertStack>,
+        slots: usize,
+        topk: usize,
+        device: &CudaDevice,
+        gate: OffloadGate,
+        scales: Option<ExpertScaleSet>,
+    ) -> Result<Self> {
         if host.len() != gate.projections() {
             inference_tensor::bail!(
                 "an offloaded layer takes {} projections",
@@ -616,6 +662,36 @@ impl OffloadedExperts {
         let table = Tensor::zeros(experts, DType::U32, &Device::Cuda(device.clone()))?
             .to_mapped_host()?
             .ok_or_else(|| inference_tensor::Error::msg("the slot table needs a CUDA device"))?;
+        let experts_on = |values: &[f32]| -> Result<()> {
+            if values.len() != experts {
+                inference_tensor::bail!("{} expert scales for {experts} experts", values.len());
+            }
+            Ok(())
+        };
+        let scales = match scales {
+            Some(_) if !matches!(gate, OffloadGate::Glu(_)) => {
+                inference_tensor::bail!("expert scales take gated experts")
+            }
+            Some(host) => {
+                [&host.gate, &host.up, &host.down]
+                    .into_iter()
+                    .try_for_each(|v| experts_on(v))?;
+                let cuda = Device::Cuda(device.clone());
+                let mapped = || -> Result<Tensor> {
+                    Tensor::zeros(slots, DType::F32, &cuda)?
+                        .to_mapped_host()?
+                        .ok_or_else(|| {
+                            inference_tensor::Error::msg("slot scales need a CUDA device")
+                        })
+                };
+                Some(OffloadScales {
+                    down: Tensor::new(host.down.as_slice(), &cuda)?,
+                    slots: [mapped()?, mapped()?],
+                    host,
+                })
+            }
+            None => None,
+        };
         let shared = Arc::new(Shared {
             cache,
             host,
@@ -639,6 +715,7 @@ impl OffloadedExperts {
                 .alloc_zeros(1)
                 .map_err(inference_tensor::Error::wrap)?,
             stamps: zeroed_mapped(&stream, slots)?,
+            scales,
             gate,
             topk,
             id: NEXT_LAYER_ID.fetch_add(1, Ordering::Relaxed),
@@ -678,6 +755,29 @@ impl OffloadedExperts {
                 self.shared.topk
             );
         }
+        // the down scales fold into the routing weights, which the GPU passes and the CPU's misses both read
+        let down_scaled = self
+            .shared
+            .scales
+            .as_ref()
+            .map(|s| -> Result<Tensor> {
+                let per_route = s.down.index_select(&forward.topk_ids.flatten_all()?, 0)?;
+                forward
+                    .topk_weights
+                    .to_dtype(DType::F32)?
+                    .mul(&per_route.reshape(forward.topk_weights.shape())?)
+            })
+            .transpose()?;
+        let rescaled = down_scaled.as_ref().map(|topk_weights| MoEForward {
+            xs: forward.xs,
+            xs_flat: forward.xs_flat,
+            topk_weights,
+            topk_ids: forward.topk_ids,
+            original_dtype: forward.original_dtype,
+            shape: forward.shape,
+            lora: None,
+        });
+        let forward = rescaled.as_ref().unwrap_or(forward);
         if forward.shape.num_tokens <= SPLIT_MAX_TOKENS {
             return self.forward_split(forward, config, overlap);
         }
@@ -800,9 +900,14 @@ impl OffloadedExperts {
             num_experts: cache[0].kernel_shape().dims()[0],
             ..config
         };
+        let slot_scales = inference_quant::ExpertScales {
+            gate: self.shared.scales.as_ref().map(|s| &s.slots[0]),
+            up: self.shared.scales.as_ref().map(|s| &s.slots[1]),
+            down: None,
+        };
         let gpu = match (self.shared.gate, &cache[..]) {
             (OffloadGate::Glu(_), &[gate, up, down]) => {
-                indexed_mmvq_with([gate, up, down], &hits, hit_config)?
+                indexed_mmvq_scaled([gate, up, down], &hits, hit_config, slot_scales)?
             }
             (OffloadGate::SquaredRelu, &[up, down]) => {
                 indexed_mmvq_ungated_with([up, down], &hits, hit_config)?
@@ -909,9 +1014,20 @@ impl OffloadedExperts {
         };
         if !cached.is_empty() {
             let slots = self.shared.cache[0].kernel_shape().dims()[0];
+            let mut in_slot = vec![None; slots];
+            for (e, slot) in slot_of.iter().enumerate() {
+                if let Some(slot) = slot {
+                    in_slot[*slot] = Some(e);
+                }
+            }
             let pass = self.staged_pass(forward, config, &ids, &weights, slots, |e| slot_of[e])?;
+            let scales = self.pass_scales(
+                slots,
+                |p| in_slot.get(p).copied().flatten(),
+                forward.xs.device(),
+            )?;
             let weights = self.shared.weights(&self.shared.cache);
-            add(self.run_pass(&weights, forward, &pass, config, slots)?)?;
+            add(self.run_pass(&weights, forward, &pass, config, slots, scales.as_ref())?)?;
         }
         let stacks = || {
             staging.stacks[buffer][PROJECTIONS - self.shared.host.len()..]
@@ -932,11 +1048,20 @@ impl OffloadedExperts {
             let pass = self.staged_pass(forward, config, &ids, &weights, group.len(), |e| {
                 group.binary_search(&e).ok()
             })?;
+            let scales =
+                self.pass_scales(group.len(), |p| group.get(p).copied(), forward.xs.device())?;
             let weights = views
                 .iter()
                 .map(|v| v as &dyn KernelWeight)
                 .collect::<Vec<_>>();
-            add(self.run_pass(&weights, forward, &pass, config, group.len())?)?;
+            add(self.run_pass(
+                &weights,
+                forward,
+                &pass,
+                config,
+                group.len(),
+                scales.as_ref(),
+            )?)?;
         } else {
             for group in uncached.chunks(self.staging_experts) {
                 let mut views = Vec::with_capacity(PROJECTIONS);
@@ -959,11 +1084,20 @@ impl OffloadedExperts {
                 let pass = self.staged_pass(forward, config, &ids, &weights, group.len(), |e| {
                     group.binary_search(&e).ok()
                 })?;
+                let scales =
+                    self.pass_scales(group.len(), |p| group.get(p).copied(), forward.xs.device())?;
                 let weights = views
                     .iter()
                     .map(|v| v as &dyn KernelWeight)
                     .collect::<Vec<_>>();
-                add(self.run_pass(&weights, forward, &pass, config, group.len())?)?;
+                add(self.run_pass(
+                    &weights,
+                    forward,
+                    &pass,
+                    config,
+                    group.len(),
+                    scales.as_ref(),
+                )?)?;
             }
         }
         // these passes are the buffer's last readers until a prefetch into it
@@ -1052,6 +1186,25 @@ impl OffloadedExperts {
         ))
     }
 
+    // a pass's gate and up scales by position, a 0 for the parked position past them; `None` for unscaled experts
+    fn pass_scales(
+        &self,
+        positions: usize,
+        expert_at: impl Fn(usize) -> Option<usize>,
+        device: &Device,
+    ) -> Result<Option<[Tensor; 2]>> {
+        let Some(s) = &self.shared.scales else {
+            return Ok(None);
+        };
+        let table = |host: &[f32]| {
+            let values = (0..=positions)
+                .map(|p| expert_at(p).map_or(0.0, |e| host[e]))
+                .collect::<Vec<_>>();
+            Tensor::from_vec(values, positions + 1, device)
+        };
+        Ok(Some([table(&s.host.gate)?, table(&s.host.up)?]))
+    }
+
     fn run_pass(
         &self,
         weights: &[&dyn KernelWeight],
@@ -1059,6 +1212,7 @@ impl OffloadedExperts {
         (ids, routing): &(Tensor, Tensor),
         config: MoEForwardConfig,
         experts: usize,
+        scales: Option<&[Tensor; 2]>,
     ) -> Result<Tensor> {
         let pass = MoEForward {
             xs: forward.xs,
@@ -1074,9 +1228,13 @@ impl OffloadedExperts {
             ..config
         };
         match (self.shared.gate, weights) {
-            (OffloadGate::Glu(_), &[gate, up, down]) => {
-                grouped_parked_with([gate, up, down], &pass, pass_config)?
-            }
+            (OffloadGate::Glu(_), &[gate, up, down]) => grouped_routes_with(
+                [gate, up, down],
+                &pass,
+                pass_config,
+                true,
+                scales.map(|[gate, up]| [gate, up]),
+            )?,
             (OffloadGate::SquaredRelu, &[up, down]) => {
                 grouped_ungated_with([up, down], &pass, pass_config, true)?
             }
@@ -1086,6 +1244,23 @@ impl OffloadedExperts {
             inference_tensor::Error::msg("staged experts cannot run the grouped kernels")
         })
     }
+}
+
+// A mapped host tensor's values, which the GPU reads in place
+#[allow(clippy::mut_from_ref)]
+fn mapped_slots<T: inference_tensor::cuda_backend::CudaDType>(tensor: &Tensor) -> &mut [T] {
+    let (storage, _) = tensor.storage_and_layout();
+    let inference_tensor::Storage::Cuda(cuda) = &*storage else {
+        unreachable!("a mapped table is built on CUDA")
+    };
+    let slice = cuda
+        .as_cuda_slice::<T>()
+        .expect("a mapped table of its type");
+    let ptr = slice
+        .mapped_host_ptr()
+        .expect("a mapped table lives in mapped host memory");
+    // SAFETY: the tensor outlives the layer that owns it, and its writers hold the layer's `state`
+    unsafe { std::slice::from_raw_parts_mut(ptr, slice.len()) }
 }
 
 impl Drop for OffloadedExperts {
@@ -1143,7 +1318,7 @@ pub(super) fn cuda_device(device: &Device) -> Option<&CudaDevice> {
 mod tests {
     use inference_tensor::quantized::{GgmlDType, QTensor};
 
-    use super::super::backends::grouped_with;
+    use super::super::backends::{grouped_with, indexed_mmvq_with};
     use super::*;
     use crate::layers::Activation;
     use crate::moe::experts::forward::MoEForwardShape;
@@ -1154,6 +1329,8 @@ mod tests {
     const TOPK: usize = 2;
     const SLOTS: usize = 3;
     const PROMPT: usize = 40;
+    // a UE4M3 byte of exponent 1, mantissa 0
+    const NVFP4_TEST_SCALE: u8 = 0x08;
 
     fn patterned(dims: &[usize], salt: usize, scale: f32) -> Result<Tensor> {
         let len = dims.iter().product::<usize>();
@@ -1487,6 +1664,110 @@ mod tests {
             relative_error(&actual, &expected)? < 1e-5,
             "the staged prompt path runs the same kernels"
         );
+        Ok(())
+    }
+
+    // NVFP4 checkpoint experts, each with its own second-level scale per projection: decode (hits on the GPU, misses on
+    // the CPU, evictions) and a staged prompt score as resident experts under the same scales do
+    #[test]
+    fn offloaded_nvfp4_experts_keep_each_experts_scale() -> Result<()> {
+        crate::skip_without_cuda!();
+        let device = Device::new_cuda(0)?;
+        let cuda = device.as_cuda_device()?;
+        let ty = inference_quant::GgufType::Nvfp4;
+        let dims = [
+            [EXPERTS, INTER, HIDDEN],
+            [EXPERTS, INTER, HIDDEN],
+            [EXPERTS, HIDDEN, INTER],
+        ];
+        let bytes = dims.map(|[_, rows, cols]| {
+            let mut bytes =
+                random_blocks(ty, rows, cols, u32::try_from(rows + cols).expect("small"));
+            // UE4M3 scales of exponent 1 to 6, so no expert's weights are degenerate
+            for (b, block) in bytes.chunks_exact_mut(ty.type_size()).enumerate() {
+                block[..4].fill(NVFP4_TEST_SCALE + u8::try_from(b % 6).expect("under 6") * 8);
+            }
+            bytes
+        });
+        let step = |e: usize, p: usize| f32::from(u8::try_from((e * 3 + p) % 7).expect("under 7"));
+        let scales: [Vec<f32>; 3] =
+            std::array::from_fn(|p| (0..EXPERTS).map(|e| 0.5 + 0.25 * step(e, p)).collect());
+        let host = |p: usize| HostExpertStack::new(ty, dims[p], &bytes[p], cuda);
+        let mut offloaded = OffloadedExperts::new_scaled(
+            vec![host(0)?, host(1)?, host(2)?],
+            SLOTS,
+            TOPK,
+            cuda,
+            OffloadGate::Glu(GluActivationType::Silu),
+            Some(ExpertScaleSet {
+                gate: scales[0].clone(),
+                up: scales[1].clone(),
+                down: scales[2].clone(),
+            }),
+        )?;
+        offloaded.staging_experts = 3;
+        let resident = (0..PROJECTIONS)
+            .map(|p| {
+                let [_, rows, cols] = dims[p];
+                let stack = DeviceExpertStack::zeros(&[(ty, rows, cols)], EXPERTS, cuda)?;
+                // SAFETY: `bytes` outlives the test, and the synchronize below lands the copy before any read
+                unsafe { stack.fill_async(0, &bytes[p], &cuda.cuda_stream())? };
+                Ok(stack)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        cuda.cuda_stream()
+            .synchronize()
+            .map_err(inference_tensor::Error::wrap)?;
+        let resident = [
+            &resident[0] as &dyn KernelWeight,
+            &resident[1],
+            &resident[2],
+        ];
+        let scale_tensors = scales
+            .iter()
+            .map(|s| Tensor::new(s.as_slice(), &device))
+            .collect::<Result<Vec<_>>>()?;
+        let config = MoEForwardConfig {
+            num_experts: EXPERTS,
+            num_experts_per_tok: TOPK,
+            act: Activation::Silu,
+        };
+        let resident_scales = inference_quant::ExpertScales {
+            gate: Some(&scale_tensors[0]),
+            up: Some(&scale_tensors[1]),
+            down: Some(&scale_tensors[2]),
+        };
+        for step in 0..12 {
+            let run = run(&device, 2, step)?;
+            let (actual, _) = offloaded.forward(&run.forward(), config, None)?;
+            let expected = indexed_mmvq_scaled(resident, &run.forward(), config, resident_scales)?
+                .expect("NVFP4 runs the indexed matvec");
+            let err = relative_error(&actual, &expected)?;
+            // the CPU quantizes activations to Q8_0 blocks, the GPU kernels to Q8_1
+            assert!(err < 0.03, "step {step}: relative error {err}");
+            cuda.cuda_stream()
+                .synchronize()
+                .map_err(inference_tensor::Error::wrap)?;
+        }
+
+        let run = run(&device, PROMPT, 0)?;
+        let (actual, _) = offloaded.forward(&run.forward(), config, None)?;
+        let down = scale_tensors[2].index_select(&run.ids.flatten_all()?, 0)?;
+        let weights = run.weights.mul(&down.reshape(run.weights.shape())?)?;
+        let rescaled = MoEForward {
+            topk_weights: &weights,
+            ..run.forward()
+        };
+        let expected = grouped_routes_with(
+            resident,
+            &rescaled,
+            config,
+            false,
+            Some([&scale_tensors[0], &scale_tensors[1]]),
+        )?
+        .expect("NVFP4 runs the grouped mmq");
+        let err = relative_error(&actual, &expected)?;
+        assert!(err < 1e-5, "the staged prompt: relative error {err}");
         Ok(())
     }
 

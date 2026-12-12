@@ -58,7 +58,7 @@ impl CpuGgufBlocks<'_> {
 /// Whether the CPU expert path runs this type at this width.
 pub fn supports(ty: GgufType, cols: usize) -> bool {
     (cpu_dot::supports(ty) && cols.is_multiple_of(QK_K))
-        || (cpu_dot::supports_32(ty) && cols.is_multiple_of(QK32))
+        || (cpu_dot::supports_32(ty) && cols.is_multiple_of(ty.block_size()))
 }
 
 /// One projection of every expert: `experts` matrices of `rows x cols`, expert-major, as GGUF stores `*_exps`.
@@ -286,7 +286,19 @@ fn rows_per_item(rows: usize, cols: usize) -> usize {
 impl CpuExperts<'_> {
     /// Adds each route's weighted expert output into `out` (`tokens x hidden`, as `xs`).
     pub fn forward(&self, xs: &[f32], routes: &[CpuExpertRoute], out: &mut [f32]) -> Result<()> {
-        self.forward_inner(xs, routes, out, None)
+        self.forward_inner(xs, routes, out, None, None)
+    }
+
+    /// [`Self::forward`] for experts with a scale each on their gate and up rows (`[gate, up]`, an entry per expert),
+    /// applied before the activation; a down scale belongs in the routes' weights.
+    pub fn forward_scaled(
+        &self,
+        xs: &[f32],
+        routes: &[CpuExpertRoute],
+        out: &mut [f32],
+        gate_up: [&[f32]; 2],
+    ) -> Result<()> {
+        self.forward_inner(xs, routes, out, None, Some(gate_up))
     }
 
     /// [`Self::forward`], also copying each route's hidden row (the down projection's input, `routes x inter`) into
@@ -298,7 +310,7 @@ impl CpuExperts<'_> {
         out: &mut [f32],
         hidden_rows: &mut Vec<f32>,
     ) -> Result<()> {
-        self.forward_inner(xs, routes, out, Some(hidden_rows))
+        self.forward_inner(xs, routes, out, Some(hidden_rows), None)
     }
 
     fn glu(&self) -> Option<&CpuExpertProjection<'_>> {
@@ -314,6 +326,7 @@ impl CpuExperts<'_> {
         routes: &[CpuExpertRoute],
         out: &mut [f32],
         hidden_rows: Option<&mut Vec<f32>>,
+        gate_up_scales: Option<[&[f32]; 2]>,
     ) -> Result<()> {
         if let Some(gate) = self.glu() {
             gate.check("gate")?;
@@ -333,6 +346,13 @@ impl CpuExperts<'_> {
         }
         if routes.is_empty() {
             return Ok(());
+        }
+        if let Some(scales) = gate_up_scales
+            && routes
+                .iter()
+                .any(|r| scales.iter().any(|s| r.expert >= s.len()))
+        {
+            bail!("CPU experts: a route past the experts' scales");
         }
         let blocks = hidden / QK_K;
         // routes grouped by expert, so each weight row is read once for every token sent to it
@@ -376,7 +396,9 @@ impl CpuExperts<'_> {
             let (g, row0) = (item / chunks, item % chunks * item_rows);
             let group = groups[g];
             let expert = routes[group[0]].expert;
+            let [gate_scale, up_scale] = gate_up_scales.map_or([1.0; 2], |s| s.map(|s| s[expert]));
             let store = |r: usize, row: usize, gate: f32, up: f32| {
+                let (gate, up) = (gate * gate_scale, up * up_scale);
                 let value = match self.gate {
                     CpuExpertGate::Glu { act, .. } => apply_cpu_activation(gate, act) * up,
                     CpuExpertGate::SquaredRelu => up.max(0.0) * up.max(0.0),
@@ -640,6 +662,8 @@ mod tests {
     const INTER: usize = 256;
     const BENCH_EXPERTS: usize = 256;
     const PICKS: usize = 8;
+    // a UE4M3 byte of exponent 1, mantissa 0
+    const NVFP4_TEST_SCALE: u8 = 0x08;
 
     fn random_bytes(len: usize, seed: u32) -> Vec<u8> {
         let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(7);
@@ -667,6 +691,11 @@ mod tests {
                 continue;
             }
             for block in row.chunks_exact_mut(size) {
+                if ty == GgufType::Nvfp4 {
+                    // UE4M3 bytes of exponent 1: 0.008 to 0.013 against the doubled E2M1 values
+                    block[..4].fill(NVFP4_TEST_SCALE + (r % 7) as u8);
+                    continue;
+                }
                 block[..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
                 if matches!(ty, GgufType::Q4_1 | GgufType::Q5_1) {
                     block[2..4].copy_from_slice(&half::f16::from_f32(-8.0 * d).to_le_bytes());
@@ -705,7 +734,7 @@ mod tests {
 
     // the expert types each test runs, with the experts' width: Unsloth's 35B-A3B mix, IQ4_KSS and IQ4_KS throughout
     // (their rows carry a scale), and Unsloth's Flash-Next mixes (IQ4_NL or Q8_0 down over 640)
-    const TYPE_SETS: [([GgufType; 2], usize); 8] = [
+    const TYPE_SETS: [([GgufType; 2], usize); 9] = [
         ([GgufType::Iq3S, GgufType::Iq4Xs], INTER),
         ([GgufType::Iq4Kss, GgufType::Iq4Kss], INTER),
         ([GgufType::Iq4Ks, GgufType::Iq4Ks], INTER),
@@ -717,6 +746,8 @@ mod tests {
         ([GgufType::Q4_1, GgufType::Q5_1], INTER_32),
         // ik types dotted through their dequantized rows
         ([GgufType::Iq5Ks, GgufType::Iq6K], INTER),
+        // ModelOpt NVFP4 checkpoints' experts, as llama.cpp's blocks
+        ([GgufType::Nvfp4, GgufType::Nvfp4], INTER_32),
     ];
 
     fn check_against_dense(tokens: usize, routes: &[CpuExpertRoute]) -> Result<()> {
@@ -730,12 +761,24 @@ mod tests {
 
     // `gated` false runs squared-ReLU experts, whose recorded hidden rows are checked too
     fn check_types_against_dense_dims(
-        [gate_up_ty, down_ty]: [GgufType; 2],
+        types: [GgufType; 2],
         hidden: usize,
         inter: usize,
         tokens: usize,
         routes: &[CpuExpertRoute],
         gated: bool,
+    ) -> Result<()> {
+        check_scaled_against_dense(types, [hidden, inter], tokens, routes, gated, None)
+    }
+
+    // as above, with each expert's gate and up rows under a scale of its own
+    fn check_scaled_against_dense(
+        [gate_up_ty, down_ty]: [GgufType; 2],
+        [hidden, inter]: [usize; 2],
+        tokens: usize,
+        routes: &[CpuExpertRoute],
+        gated: bool,
+        scales: Option<[&[f32]; 2]>,
     ) -> Result<()> {
         let gate = projection_bytes(gate_up_ty, inter, hidden, 1);
         let up = projection_bytes(gate_up_ty, inter, hidden, 2);
@@ -773,17 +816,22 @@ mod tests {
             .collect::<Vec<_>>();
         let mut out = vec![0f32; xs.len()];
         let mut hidden_rows = Vec::new();
-        experts.forward_recording(&xs, routes, &mut out, &mut hidden_rows)?;
+        experts.forward_inner(&xs, routes, &mut out, Some(&mut hidden_rows), scales)?;
+        let scale = |e: usize| scales.map_or([1.0; 2], |s| s.map(|s| s[e]));
 
         let mut expected = vec![0f32; xs.len()];
         for (r, route) in routes.iter().enumerate() {
             let x = &xs[route.token * hidden..][..hidden];
-            let u = matvec(&dense(&experts.up, route.expert), x);
+            let [gate_scale, up_scale] = scale(route.expert);
+            let u = matvec(&dense(&experts.up, route.expert), x)
+                .iter()
+                .map(|u| u * up_scale)
+                .collect::<Vec<_>>();
             let h = match experts.glu() {
                 Some(gate) => matvec(&dense(gate, route.expert), x)
                     .iter()
                     .zip(&u)
-                    .map(|(g, u)| apply_cpu_activation(*g, GluActivationType::Silu) * u)
+                    .map(|(g, u)| apply_cpu_activation(g * gate_scale, GluActivationType::Silu) * u)
                     .collect::<Vec<_>>(),
                 None => u.iter().map(|u| u.max(0.0) * u.max(0.0)).collect(),
             };
@@ -827,6 +875,27 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    // NVFP4 checkpoint experts' second-level scales on gate and up, an own one per expert
+    #[test]
+    fn scaled_forward_matches_dense_experts() -> Result<()> {
+        let route = |token, expert, weight| CpuExpertRoute {
+            token,
+            expert,
+            weight,
+        };
+        let routes = [route(0, 3, 0.7), route(0, 1, 0.3), route(1, 2, 1.0)];
+        let gate = [0.5, 1.5, 3.0, 0.25];
+        let up = [2.0, 0.75, 1.25, 4.0];
+        check_scaled_against_dense(
+            [GgufType::Nvfp4, GgufType::Nvfp4],
+            [HIDDEN, INTER_32],
+            2,
+            &routes,
+            true,
+            Some([&gate, &up]),
+        )
     }
 
     #[test]

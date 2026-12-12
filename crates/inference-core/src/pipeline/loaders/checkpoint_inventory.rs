@@ -17,9 +17,9 @@ pub(crate) struct CheckpointDeviceMapSizes {
 // a hashed n-gram table (Qwen3.8-Flash-Next's PLE) loads into host memory whatever the checkpoint
 const HOST_TABLE: &str = ".ngram_embedding.";
 const EXPERTS: &str = ".experts.";
-// only EXL3 experts (trellis-coded) have a host-memory path, so only they are reported for an expert cache
+// EXL3 experts (trellis-coded) have a host-memory path on CUDA alone
 const HOST_EXPERT_TENSOR: &str = ".trellis";
-// an NVFP4 expert's second level (ModelOpt's, compressed-tensors'): the experts Vulkan keeps in host memory
+// an NVFP4 expert's second level (ModelOpt's, compressed-tensors'): experts CUDA and Vulkan keep in host memory
 const NVFP4_EXPERT_GLOBALS: [&str; 2] = [".weight_scale_2", ".weight_global_scale"];
 const BLOCK_SCALE: &str = "weight_scale";
 const TOKEN_TABLE: &str = "embed_tokens";
@@ -66,6 +66,7 @@ fn runtime_tensor_bytes(
     name: &str,
     view: &TensorView<'_>,
     target_dtype: DType,
+    cuda: bool,
     vulkan: bool,
 ) -> Result<usize> {
     let stored_bytes = view.data().len();
@@ -80,19 +81,18 @@ fn runtime_tensor_bytes(
         .iter()
         .try_fold(1usize, |elements, dim| elements.checked_mul(*dim))
         .context("checkpoint tensor element count overflow")?;
-    if vulkan {
-        if let [rows, cols] = *view.shape()
-            && e4m3
-            && let Some(bytes) = inference_quant::vulkan_fp8_q8_0_bytes(rows, cols)
-        {
-            return Ok(bytes);
-        }
-        if target_dtype == DType::F32
-            && name.contains(TOKEN_TABLE)
-            && inference_nn::layers::vulkan_embedding_reads_f16(elements)
-        {
-            return Ok(elements * DType::F16.size_in_bytes());
-        }
+    if let [rows, cols] = *view.shape()
+        && e4m3
+        && let Some(bytes) = inference_quant::Fp8Storage::on(cuda, vulkan, cols).bytes(rows, cols)
+    {
+        return Ok(bytes);
+    }
+    if vulkan
+        && target_dtype == DType::F32
+        && name.contains(TOKEN_TABLE)
+        && inference_nn::layers::vulkan_embedding_reads_f16(elements)
+    {
+        return Ok(elements * DType::F16.size_in_bytes());
     }
     let runtime_element_bytes = if is_runtime_f32_scale(name) {
         DType::F32.size_in_bytes()
@@ -136,7 +136,13 @@ pub(crate) fn checkpoint_runtime_size_where(
         .filter(|(name, _)| keep(name))
         .try_fold(0usize, |total, (name, view)| {
             total
-                .checked_add(runtime_tensor_bytes(&name, &view, target_dtype, false)?)
+                .checked_add(runtime_tensor_bytes(
+                    &name,
+                    &view,
+                    target_dtype,
+                    false,
+                    false,
+                )?)
                 .context("checkpoint runtime size overflow")
         })
         .map(Some)
@@ -147,6 +153,7 @@ pub(crate) fn checkpoint_device_map_sizes(
     num_layers: usize,
     target_dtype: DType,
     vulkan: bool,
+    cuda: bool,
     layer_index: impl Fn(&str) -> Option<usize>,
     tensor_bytes: impl Fn(&str, &str, usize) -> Option<usize>,
 ) -> Result<Option<CheckpointDeviceMapSizes>> {
@@ -174,7 +181,7 @@ pub(crate) fn checkpoint_device_map_sizes(
         }
         let bytes = match tensor_bytes(&name, &format!("{:?}", view.dtype()), view.data().len()) {
             Some(bytes) => bytes,
-            None => runtime_tensor_bytes(&name, &view, target_dtype, vulkan)?,
+            None => runtime_tensor_bytes(&name, &view, target_dtype, cuda, vulkan)?,
         };
         if let Some(layer_idx) = layer_index(&name)
             && let Some(expert) = expert_index(&name)
@@ -182,11 +189,8 @@ pub(crate) fn checkpoint_device_map_sizes(
         {
             layer_expert_bytes[layer_idx] += bytes;
             layer_experts[layer_idx] = layer_experts[layer_idx].max(expert + 1);
-            host_experts |= if vulkan {
-                NVFP4_EXPERT_GLOBALS.iter().any(|g| name.ends_with(g))
-            } else {
-                name.ends_with(HOST_EXPERT_TENSOR)
-            };
+            host_experts |= NVFP4_EXPERT_GLOBALS.iter().any(|g| name.ends_with(g))
+                || (cuda && name.ends_with(HOST_EXPERT_TENSOR));
         }
         if let Some(layer_idx) = layer_index(&name) {
             let Some(layer_size) = layer_sizes_in_bytes.get_mut(layer_idx) else {
@@ -268,6 +272,7 @@ mod tests {
                     1,
                     DType::BF16,
                     vulkan,
+                    !vulkan,
                     standard_layer_index,
                     |_, _, _| None,
                 )?
@@ -308,7 +313,7 @@ mod tests {
         let exl3 = inventory(false, &exl3_tensors)?;
         assert_eq!(exl3.layer_experts, [2]);
         assert_eq!(exl3.layer_expert_bytes, [24]);
-        // trellis experts stay resident on Vulkan, and NVFP4 checkpoint ones (their second level) on CUDA
+        // trellis experts stay resident on Vulkan; NVFP4 checkpoint ones (their second level) offload on both
         assert_eq!(inventory(true, &exl3_tensors)?.layer_experts, [0]);
         let nvfp4 = [
             (
@@ -339,7 +344,7 @@ mod tests {
         let on_vulkan = inventory(true, &nvfp4)?;
         assert_eq!(on_vulkan.layer_experts, [2]);
         assert_eq!(on_vulkan.layer_expert_bytes, [24]);
-        assert_eq!(inventory(false, &nvfp4)?.layer_experts, [0]);
+        assert_eq!(inventory(false, &nvfp4)?.layer_experts, [2]);
         let dense = inventory(
             false,
             &[
@@ -407,6 +412,7 @@ mod tests {
             2,
             DType::BF16,
             false,
+            false,
             standard_layer_index,
             |_, _, _| None,
         )?
@@ -438,6 +444,7 @@ mod tests {
                 2,
                 DType::BF16,
                 false,
+                false,
                 standard_layer_index,
                 |_, _, _| None
             )?
@@ -446,9 +453,10 @@ mod tests {
         Ok(())
     }
 
-    // ModelOpt's mixed checkpoints: NVFP4 MLP blocks (U8 values, E4M3 block scales) and per-tensor FP8 attention
+    // ModelOpt's mixed checkpoints (NVFP4 MLP blocks, per-tensor FP8 attention) beside a blockwise FP8 linear
     #[test]
-    fn block_scales_stay_bytes_and_vulkan_keeps_fp8_as_q8_0() -> Result<()> {
+    fn block_scales_stay_bytes_and_fp8_sizes_by_its_storage() -> Result<()> {
+        use inference_quant::Fp8Storage;
         const ROWS: usize = 4;
         const COLS: usize = 64;
         const NVFP4_GROUP: usize = 16;
@@ -458,9 +466,11 @@ mod tests {
             vec![0u8; ROWS * COLS / 2],
             vec![0u8; ROWS * COLS / NVFP4_GROUP],
         );
-        let (fp8, tensor_scale) = (
+        const COL_BLOCKS: usize = 2;
+        let (fp8, tensor_scale, block_scales) = (
             vec![0u8; ROWS * COLS],
             vec![0u8; DType::F32.size_in_bytes()],
+            vec![0u8; COL_BLOCKS * DType::F32.size_in_bytes()],
         );
         let tensors = HashMap::from([
             (
@@ -479,27 +489,48 @@ mod tests {
                 "model.layers.0.self_attn.q_proj.weight_scale",
                 TensorView::new(SafeDtype::F32, vec![], &tensor_scale)?,
             ),
+            (
+                "model.layers.0.self_attn.k_proj.weight",
+                TensorView::new(SafeDtype::F8_E4M3, vec![ROWS, COLS], &fp8)?,
+            ),
+            (
+                "model.layers.0.self_attn.k_proj.weight_scale_inv",
+                TensorView::new(SafeDtype::F32, vec![1, COL_BLOCKS], &block_scales)?,
+            ),
         ]);
         serialize_to_file(tensors, None, &path)?;
-        let layer_bytes = |dtype, vulkan| -> Result<usize> {
+        let layer_bytes = |dtype, cuda, vulkan| -> Result<usize> {
             let sizes = checkpoint_device_map_sizes(
                 std::slice::from_ref(&path),
                 1,
                 dtype,
                 vulkan,
+                cuda,
                 standard_layer_index,
                 |_, _, _| None,
             )?;
             Ok(sizes.unwrap().layer_sizes_in_bytes[0])
         };
         let nvfp4 = nibbles.len() + scales.len();
-        let f32_scale = DType::F32.size_in_bytes();
+        let scales = tensor_scale.len() + block_scales.len();
+        let fp8_bf16 = fp8.len() * DType::BF16.size_in_bytes();
+        let q8_0 = Fp8Storage::Q8_0.bytes(ROWS, COLS).unwrap();
+        // CUDA keeps both layouts' E4M3 bytes where its kernels are built
+        let cuda = Fp8Storage::on(true, false, COLS)
+            .bytes(ROWS, COLS)
+            .unwrap_or(fp8_bf16);
         assert_eq!(
-            layer_bytes(DType::BF16, false)?,
-            nvfp4 + ROWS * COLS * 2 + f32_scale
+            layer_bytes(DType::BF16, true, false)?,
+            nvfp4 + 2 * cuda + scales
         );
-        let q8_0 = inference_quant::vulkan_fp8_q8_0_bytes(ROWS, COLS).unwrap();
-        assert_eq!(layer_bytes(DType::F32, true)?, nvfp4 + q8_0 + f32_scale);
+        assert_eq!(
+            layer_bytes(DType::F32, false, true)?,
+            nvfp4 + 2 * q8_0 + scales
+        );
+        assert_eq!(
+            layer_bytes(DType::BF16, false, false)?,
+            nvfp4 + 2 * fp8_bf16 + scales
+        );
         Ok(())
     }
 }

@@ -260,6 +260,7 @@ inference_tensor::gpu_cases!(
         cuda_chunked_ssd_scan_matches_the_cpu_scan,
         cuda_chunked_ssd_scan_holds_a_steep_decay,
         cuda_checkpoint_nvfp4_experts_keep_each_experts_scale,
+        cuda_fp8_checkpoint_linears_keep_e4m3,
         cuda_selective_scan_with_a_per_state_item_matches_the_cpu_scan,
         cuda_rwkv7_wkv_matches_the_cpu_recurrence,
         cuda_rwkv7_fused_time_mix_matches_the_composite,
@@ -3064,16 +3065,32 @@ fn vulkan_add_rms_norm_matches_the_cpu() -> inference_tensor::Result<()> {
     Ok(())
 }
 
-// an FP8 checkpoint linear on Vulkan becomes Q8_0 blocks (its int8 kernels read no E4M3), matching the FP8 layer's own
-// output on the CPU within Q8_0's rounding
+// a per-tensor FP8 checkpoint linear on Vulkan becomes Q8_0 blocks, on CUDA keeps its E4M3 bytes; each matches the FP8
+// layer's own output on the CPU within its rounding
 #[test]
 fn vulkan_fp8_checkpoint_linears_run_as_q8_0() -> inference_tensor::Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
     };
+    fp8_checkpoint_linears_match_the_cpu(&vk, "gguf-raw", 1e-2)
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_fp8_checkpoint_linears_keep_e4m3() -> inference_tensor::Result<()> {
+    // a cuTile build registers its own FP8 kernels
+    if cfg!(feature = "cutile") {
+        return Ok(());
+    }
+    fp8_checkpoint_linears_match_the_cpu(&Device::new_cuda(0)?, "pertensor-fp8-linear", 1e-5)
+}
+
+fn fp8_checkpoint_linears_match_the_cpu(
+    gpu: &Device,
+    kept_as: &str,
+    tolerance: f32,
+) -> inference_tensor::Result<()> {
     const ROWS: usize = 63;
     const COLS: usize = 512;
-    const TOLERANCE: f32 = 1e-2;
     let cpu = Device::Cpu;
     // seeded draws: whole multiples of 1/8 within +-16, E4M3's grid
     let draw = |n: usize, salt: usize| -> Vec<f32> {
@@ -3100,15 +3117,15 @@ fn vulkan_fp8_checkpoint_linears_run_as_q8_0() -> inference_tensor::Result<()> {
         let vb = ShardedSafeTensors::wrap(tensors.clone(), DType::F32, device.clone()).pp("layer");
         inference_quant::ReplicatedLayer::new(COLS, ROWS, &config, false, vb)
     };
-    let (on_cpu, on_vk) = (layer(&cpu)?, layer(&vk)?);
-    assert_eq!(on_vk.name(), "gguf-raw");
+    let (on_cpu, on_gpu) = (layer(&cpu)?, layer(gpu)?);
+    assert_eq!(on_gpu.name(), kept_as);
     for tokens in [1usize, 5, 33] {
         let x = Tensor::from_vec(draw(tokens * COLS, tokens), (tokens, COLS), &cpu)?;
         let want = on_cpu.forward(&x)?;
-        let got = on_vk.forward(&x.to_device(&vk)?)?.to_device(&cpu)?;
+        let got = on_gpu.forward(&x.to_device(gpu)?)?.to_device(&cpu)?;
         let peak = want.abs()?.max_all()?.to_scalar::<f32>()?;
         let error = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()? / peak;
-        assert!(error < TOLERANCE, "{tokens} tokens: {error}");
+        assert!(error < tolerance, "{tokens} tokens: {error}");
     }
     Ok(())
 }

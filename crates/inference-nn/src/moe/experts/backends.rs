@@ -2096,7 +2096,7 @@ fn fused_gate_up(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
 }
 
 /// The expert-indexed matvec over `[gate, up, down]` kernel weights, for decode-sized batches.
-#[cfg(feature = "cuda")]
+#[cfg(all(feature = "cuda", test))]
 pub(super) fn indexed_mmvq_with(
     weights: [&dyn inference_quant::KernelWeight; 3],
     forward: &MoEForward,
@@ -2111,7 +2111,7 @@ pub(super) fn indexed_mmvq_with(
 }
 
 #[cfg(feature = "cuda")]
-fn indexed_mmvq_scaled(
+pub(super) fn indexed_mmvq_scaled(
     [gate, up, down]: [&dyn inference_quant::KernelWeight; 3],
     forward: &MoEForward,
     config: MoEForwardConfig,
@@ -2163,17 +2163,6 @@ pub(super) fn grouped_with(
     grouped_routes_with(weights, forward, config, false, None)
 }
 
-/// As [`grouped_with`], but a route to expert `config.num_experts` is parked: sorted past the experts the kernels run
-/// and never computed. Its routing weight must be 0, which the weighted reduce skips.
-#[cfg(feature = "cuda")]
-pub(super) fn grouped_parked_with(
-    weights: [&dyn inference_quant::KernelWeight; 3],
-    forward: &MoEForward,
-    config: MoEForwardConfig,
-) -> Result<Option<Tensor>> {
-    grouped_routes_with(weights, forward, config, true, None)
-}
-
 /// The routes sorted by expert for grouped mmq, built on the GPU: each expert's bounds in the sorted order, and each
 /// sorted route's assignment and token ids.
 #[cfg(feature = "cuda")]
@@ -2214,8 +2203,10 @@ pub(super) fn grouped_dispatch<'a>(
     }))
 }
 
+/// The grouped mmq over `[gate, up, down]`; with `parked`, a route to expert `config.num_experts` sorts past the experts
+/// the kernels run and is never computed (its routing weight must be 0, which the weighted reduce skips).
 #[cfg(feature = "cuda")]
-fn grouped_routes_with(
+pub(super) fn grouped_routes_with(
     [gate_qt, up_qt, down_qt]: [&dyn inference_quant::KernelWeight; 3],
     forward: &MoEForward,
     config: MoEForwardConfig,

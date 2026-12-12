@@ -282,6 +282,48 @@ inference_tensor::kernel_library! {
             stream: inference_tensor::cuda::cudarc::driver::sys::CUstream,
         );
 
+        pub(crate) fn launch_fp8_w8a16_gemv_bf16(
+            x: *const bf16,
+            weight: *const F8E4M3,
+            scales: *const f32,
+            out: *mut bf16,
+            m: i32,
+            n: i32,
+            k: i32,
+            scale_stride: i32,
+            block_n: i32,
+            block_k: i32,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream,
+        );
+
+        pub(crate) fn launch_fp8_w8a16_gemv_f16(
+            x: *const f16,
+            weight: *const F8E4M3,
+            scales: *const f32,
+            out: *mut f16,
+            m: i32,
+            n: i32,
+            k: i32,
+            scale_stride: i32,
+            block_n: i32,
+            block_k: i32,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream,
+        );
+
+        pub(crate) fn launch_fp8_w8a16_gemv_f32(
+            x: *const f32,
+            weight: *const F8E4M3,
+            scales: *const f32,
+            out: *mut f32,
+            m: i32,
+            n: i32,
+            k: i32,
+            scale_stride: i32,
+            block_n: i32,
+            block_k: i32,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream,
+        );
+
         // FP8 Indexed MoE GEMM kernels (for gather_forward method)
         pub(crate) fn launch_fp8_indexed_moe_gemm_f16(
             input: *const f16,

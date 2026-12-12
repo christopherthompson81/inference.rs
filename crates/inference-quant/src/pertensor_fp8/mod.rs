@@ -62,7 +62,7 @@ impl PerTensorFP8Linear {
             dequantized_weight: Mutex::new(None),
         };
         layer.validate()?;
-        if !layer.register_cutile() {
+        if !layer.register_cutile() && !layer.reads_native() {
             let weight = layer.dequantize_uncached()?;
             layer.weight = None;
             layer.dequantized_weight = Mutex::new(Some(weight));
@@ -190,6 +190,57 @@ impl PerTensorFP8Linear {
         false
     }
 
+    // CUDA keeps the E4M3 bytes: decode runs the W8A16 GEMV, a prompt pass dequantizes for its matmul
+    fn reads_native(&self) -> bool {
+        let [_, k] = self.weight_shape;
+        let block_k = match self.weight_scale_layout {
+            Fp8WeightScaleLayout::Block([_, block_k]) => block_k,
+            _ => k,
+        };
+        crate::Fp8Storage::for_device(&self.device, k) == crate::Fp8Storage::Native
+            && crate::Fp8Storage::for_device(&self.device, block_k) == crate::Fp8Storage::Native
+    }
+
+    // the scales as a rank-2 grid and the block each entry covers
+    fn scale_grid(&self) -> Result<(Tensor, [usize; 2])> {
+        let [n, k] = self.weight_shape;
+        Ok(match self.weight_scale_layout {
+            Fp8WeightScaleLayout::Tensor => (self.weight_scale_inv.reshape((1, 1))?, [n, k]),
+            Fp8WeightScaleLayout::Channel => (self.weight_scale_inv.reshape((n, 1))?, [1, k]),
+            Fp8WeightScaleLayout::Block(block) => (self.weight_scale_inv.clone(), block),
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn try_gemv(&self, x: &Tensor) -> Result<Option<Tensor>> {
+        let Some(weight) = self.weight.as_ref() else {
+            return Ok(None);
+        };
+        let [n, k] = self.weight_shape;
+        let (batch, _) = x.dims().split_at(x.rank().saturating_sub(1));
+        let rows = batch.iter().product::<usize>();
+        if !x.device().is_cuda() || rows > crate::blockwise_fp8::FP8_W8A16_GEMV_MAX_ROWS {
+            return Ok(None);
+        }
+        let (scales, block) = self.scale_grid()?;
+        let Some(out) = crate::blockwise_fp8::fp8_w8a16_gemv(
+            &x.contiguous()?.reshape((rows, k))?,
+            weight,
+            &scales,
+            block,
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut shape = batch.to_vec();
+        shape.push(n);
+        let out = out.reshape(shape)?;
+        Ok(Some(match &self.bias {
+            Some(bias) => out.broadcast_add(bias)?,
+            None => out,
+        }))
+    }
+
     fn dequantize_uncached(&self) -> Result<Tensor> {
         let quantized = self
             .weight
@@ -200,11 +251,7 @@ impl PerTensorFP8Linear {
         if n == 0 || k == 0 {
             return Tensor::zeros(&self.weight_shape, self.dequant_dtype, &self.device);
         }
-        let (scales, block) = match self.weight_scale_layout {
-            Fp8WeightScaleLayout::Tensor => (self.weight_scale_inv.reshape((1, 1))?, [n, k]),
-            Fp8WeightScaleLayout::Channel => (self.weight_scale_inv.reshape((n, 1))?, [1, k]),
-            Fp8WeightScaleLayout::Block(block) => (self.weight_scale_inv.clone(), block),
-        };
+        let (scales, block) = self.scale_grid()?;
         #[cfg(all(feature = "cuda", not(has_blockwise_fp8_kernels)))]
         if matches!(&self.device, Device::Cuda(_)) {
             let device = Device::Cpu;
@@ -477,6 +524,10 @@ impl QuantMethod for PerTensorFP8Linear {
         if let Some(result) = self.try_cutile_w8a8(x)? {
             return Ok(result);
         }
+        #[cfg(feature = "cuda")]
+        if let Some(result) = self.try_gemv(x)? {
+            return Ok(result);
+        }
         let unquant = UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(
             self.dequantize_w()?,
             self.bias.clone(),
@@ -544,6 +595,86 @@ mod tests {
 
     use super::{Fp8W8A8LinearArgs, PerTensorFP8Linear, fp8_w8a8_linear, fp8_w8a16_linear};
     use crate::{Fp8ActivationMode, Fp8WeightScaleLayout};
+
+    #[cfg(feature = "cuda")]
+    inference_tensor::gpu_cases!(cuda_cases, [cuda_fp8_linears_keep_e4m3_and_match_the_cpu]);
+
+    // CUDA keeps the E4M3 bytes for every scale layout: the GEMV (up to 8 rows) and the prompt pass's dequantized matmul
+    // both match the CPU's dequantized weight
+    #[cfg(feature = "cuda")]
+    fn cuda_fp8_linears_keep_e4m3_and_match_the_cpu() -> Result<()> {
+        use crate::QuantMethod;
+        // rows not a whole number of the GEMV's 4 warps; columns past one 512-wide warp step
+        const N: usize = 70;
+        const K: usize = 640;
+        const BLOCK: [usize; 2] = [32, 128];
+        let (cpu, gpu) = (Device::Cpu, Device::new_cuda(0)?);
+        // magnitudes from E4M3's subnormals to near its max, both signs
+        let values = (0..N * K)
+            .map(|i| {
+                let mantissa = ((i * 2_654_435_761) % 97) as f32 / 96.0 + 0.5;
+                let sign = if (i * 40_503) % 3 == 0 { -1.0 } else { 1.0 };
+                sign * mantissa * 2f32.powi(((i * 7) % 20) as i32 - 10)
+            })
+            .collect::<Vec<_>>();
+        let weight = Tensor::from_vec(values, (N, K), &cpu)?.to_dtype(DType::F8E4M3)?;
+        let scales = [
+            (Fp8WeightScaleLayout::Tensor, Tensor::new(0.0123f32, &cpu)?),
+            (
+                Fp8WeightScaleLayout::Channel,
+                Tensor::from_vec((0..N).map(|i| 0.01 + i as f32 * 1e-3).collect(), N, &cpu)?,
+            ),
+            (
+                Fp8WeightScaleLayout::Block(BLOCK),
+                Tensor::from_vec(
+                    (0..15).map(|i| 0.02 + i as f32 * 3e-3).collect(),
+                    (N.div_ceil(BLOCK[0]), K / BLOCK[1]),
+                    &cpu,
+                )?,
+            ),
+        ];
+        for (layout, scale) in scales {
+            let reference = PerTensorFP8Linear::from_w8a16(
+                weight.clone(),
+                scale.clone(),
+                layout,
+                None,
+                DType::F32,
+            )?;
+            for (dtype, tolerance) in [(DType::F32, 1e-5f32), (DType::BF16, 1e-2)] {
+                let layer = PerTensorFP8Linear::from_w8a16(
+                    weight.to_device(&gpu)?,
+                    scale.to_device(&gpu)?,
+                    layout,
+                    None,
+                    dtype,
+                )?;
+                assert!(layer.weight.is_some(), "{layout:?}: E4M3 weight not kept");
+                assert!(layer.dequantized_weight.lock().unwrap().is_none());
+                for rows in [1usize, 3, 8, 12] {
+                    let x = Tensor::from_vec(
+                        (0..rows * K)
+                            .map(|i| ((i * 31) % 17) as f32 / 8.0 - 1.0)
+                            .collect(),
+                        (rows, K),
+                        &cpu,
+                    )?;
+                    let want = reference.forward(&x)?;
+                    let got = layer
+                        .forward(&x.to_dtype(dtype)?.to_device(&gpu)?)?
+                        .to_dtype(DType::F32)?
+                        .to_device(&cpu)?;
+                    let peak = want.abs()?.max_all()?.to_scalar::<f32>()?;
+                    let error = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()? / peak;
+                    assert!(
+                        error < tolerance,
+                        "{layout:?} {dtype:?} {rows} rows: {error}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn w8a16_constructor_normalizes_checkpoint_scale_ranks() -> Result<()> {

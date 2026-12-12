@@ -2565,3 +2565,95 @@ this run: a declared kernel whose bound fell under the floor read "dispatch: fus
 bound), and the router declared macs without bytes so it read as compute bound (f32 matmuls now declare bytes).
 
 **Next:** shared expert as a route of the expert matvec is the largest single item (~0.6 ms lost of ~10 ms a token).
+
+## Run 94 - 2026-12-11 16:52
+
+**Question:** does CUDA's lack of offload for ModelOpt NVFP4 expert stacks (scaled stacks, all resident) cost the 35B
+checkpoint context on the 3090, or does it reach 262K resident?
+
+**Command:** `inference serve -a qwen3_5moe -m Qwen3.6-35B-A3B-NVFP4 --pa-context-len 262144` (CUDA), then with
+`--pa-cache-type q3`.
+
+**Measured:** `auto` KV: "PagedAttention KV cache requires 5120 MB but only 1149 MB is safely available after model
+loading" (auto picks q3 only where it buys room for offloaded experts, and none can be offloaded). q3: "requires 1280 MB
+but only 1150 MB"; the load also warned the recurrent state for every sequence slot does not fit (4 slots reserved).
+
+**Reading:** resident tops out near 230K at q3 with fewer slots. Offloading a few experts (as Vulkan does since Run 92)
+would buy 262K, so CUDA offload of scaled stacks is worth doing before the shared-expert fusion from Run 93.
+
+## Run 95 — 2026-12-11 17:48
+
+**Question:** CUDA now offloads ModelOpt NVFP4 expert stacks (checkpoint stacks into `OffloadedExperts::new_scaled`, CPU
+NVFP4 miss kernels, per-slot gate/up scales, down scale folded into the routing weights). Why does the 35B still fail
+262K, when the planner leaves 81 MB spare at 244 slots a layer?
+
+**Commands:** `inference serve -a qwen3_5moe -m Qwen3.6-35B-A3B-NVFP4 --pa-context-len 262144` (offload, planner picks q3
+and 236-244 slots), then resident at `--pa-context-len 32768 --pa-cache-type q3`, with temporary prints of the plan, the
+device memory per layer (pool trimmed first), each FP8 linear's load, and the pool's reserved/used after the load.
+
+**Finding:**
+- offload 262K: "requires 1280 MB but only 1109 MB" (1070 on a rerun). Plan: model 19475, cache 1713, reserved 1296,
+  spare 81. The load used ~290 MB more than model plus recurrent pool predicts.
+- resident 32K: plan model 20110 (the 970 MB untied embedding correctly out: it lives in pinned host memory by default).
+  Device use per layer 512 MB vs 499 MB inventory: attention 96 MB vs 64 MB, MLP 416 MB vs 434 MB. ~515 MB over 40 layers.
+- per FP8 linear (layer 0): in_proj_qkv grows device use by 64 MB for a 32 MB bf16 result, in_proj_z by 0, out_proj by
+  32. The FP8 weight is dropped after dequantization (`PerTensorFP8Linear::from_parts`), so the excess is pool slack
+  from the conversion's transients, reused by the next loads.
+- after the load: pool reserved 21344 MB, used 20564 MB. 780 MB sits free inside the pool after `cuMemPoolTrimTo(0)`
+  (fragmented), and the driver's free memory, which the KV fit check reads, does not count it.
+
+**Reading:** two separate gaps. (1) Live tensors exceed the inventory by a few hundred MB. (2) Load-time transients leave
+~780 MB of unreleasable pool slack the checks can't see. No per-tensor rule predicts (2). Options: measure free memory
+after the fixed weights load and size slots and KV from it; count the pool's cached bytes as available for pool
+allocations; keep load transients out of the pool that serves the KV cache; or, longer term, a dry-run load on a
+shape-only device so the planner stops re-deriving the loader's per-format decisions.
+
+## Run 96 — 2026-12-11 18:19
+
+**Question:** with per-tensor FP8 checkpoint linears run as Q8_0 on CUDA too (as Vulkan does), converted on the host so no
+transients land in the device pool, and the inventory sizing FP8 from the same rule (`fp8_q8_0_bytes`), does the 35B load
+262K on CUDA, how fast, and what does Q8_0 cost against the FP8 weights?
+
+**Commands:** `run_fp8q8.sh` (serve `--pa-context-len 262144`, text, `dec_steady.py 600`, `prefill.py 20000`/`130000`,
+peak VRAM); `inference quantize kld -m Qwen3.6-35B-A3B-NVFP4 --resident --text wiki_b.raw --kld-base fp8bf16.kld` with the
+previous build (FP8 dequantized to bf16), then scoring the Q8_0 build and the previous build against that base.
+
+**Finding:**
+- 262K loads: planner picks q3 KV with offload, "available context length is 262112 tokens", peak 22472 MB (ceiling
+  24064). Decode 166.4 tok/s steady; prefill ~5100-5200 tok/s at 5K tokens, 4475-5115 tok/s at 29K.
+- KLD vs the bf16 base: Q8_0 build mean 0.00699, median 0.00319, p99 0.0653, same top 96.60%, PPL 6.8831 (base
+  6.8999). Previous build vs its own base: mean -0.00001, same top 100.00% (scoring is deterministic: floor zero).
+
+**Reading:** Q8_0 is not free here: 0.007 KLD, a large share of what a 4-bit expert quant costs. Vulkan already pays it.
+Q8_0's matvec also quantizes activations to int8 blocks, so part of the cost may be the activations, not the weights.
+An exact CUDA path exists: a per-tensor scale is a blockwise FP8 layer whose blocks share one scale, which CUDA's
+native FP8 kernels run at 1 byte a value with 16-bit activations.
+
+## Run 97 — 2026-12-11 19:27
+
+**Question:** native FP8 on CUDA instead of Q8_0: every FP8 checkpoint linear keeps its E4M3 bytes (`Fp8Storage::Native`),
+a new W8A16 GEMV (`fp8_w8a16_gemv`, up to 8 rows, scales at `(n / block_n, k / block_k)` for tensor, channel and block
+layouts) for decode, a dequantized matmul for prompt passes. Speed and KLD against the bf16 base of Run 96.
+
+**Commands:** `run_fp8q8.sh ../inference_fp8 ...` (as Run 96), `inference quantize kld ... --kld-base fp8bf16.kld` under
+`perf record -e cpu-clock` (flat; call graphs are refused at perf_event_paranoid 2, as is attaching `-p`).
+
+**Finding:**
+- KLD vs the bf16 base: mean -0.00001, same top 100.00%, PPL 6.9014: identical to the bf16 build scoring itself (Q8_0 was
+  0.00699, 96.60%).
+- 262K first run: decode 171.0 tok/s, but prefill 1580-1715 tok/s at 5K, 2022-2347 at 29K (Q8_0 5121-5244, 4475-5115).
+  Cause: `dequant_fp8_blockwise_kernel` launched one CUDA block per scale block, so a per-tensor scale dequantized a
+  whole matrix on one block (a per-channel one left 31 of 32 thread rows idle). Rewritten grid-stride over elements:
+  prefill 4501-4556 tok/s at 5K, 4082-4688 at 29K; decode 161.1 that run (decode untouched by the change: drift).
+  Peak 22438 MB.
+- The KLD command sat ~3.5 min on one thread after "DType selected" (serve: ~30 s). Flat profile: regex determinization
+  and serde_json Value clones. `CheckpointTarget::matches` compiled its regex per call, and Qwen3.5's
+  `checkpoint_tensor_bytes` parsed the whole config (vision tower included) once per tensor (~61K tensors). Patterns now
+  compile at parse; the hook reads the config once a pass and returns a per-tensor closure: 3.5 min -> 0.24 s.
+- Weight load 29 s, mostly the main thread repacking ModelOpt NVFP4 into GGUF blocks one nibble at a time, one expert
+  after another, into a growing Vec. Repack per block in parallel, experts in parallel: 29 s -> 14 s. KLD run end to
+  end ~5 min -> 25 s.
+
+**Reading:** native FP8 is lossless and as fast at decode; prefill sits ~10% under Q8_0 (the dequantized matmul per
+chunk). Vulkan keeps Q8_0 for now: it is behind, not unable (the E4M3 decode is integer ops and a half multiply), so a
+native FP8 GEMV there is a follow-up.

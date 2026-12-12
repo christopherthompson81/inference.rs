@@ -336,12 +336,9 @@ macro_rules! qwen3_5_loader {
             fn checkpoint_tensor_bytes(
                 &self,
                 config: &str,
-                tensor_name: &str,
-                _dtype: &str,
-                _stored_bytes: usize,
-            ) -> Option<usize> {
+            ) -> inference_nn::loaders::CheckpointTensorBytes {
                 let mtp = parse_config(config, $moe).is_ok_and(|cfg| cfg.mtp);
-                skipped_tensor_bytes(tensor_name, mtp, true)
+                Box::new(move |tensor_name, _, _| skipped_tensor_bytes(tensor_name, mtp, true))
             }
             fn mapped_max_act_size_elems(
                 &self,

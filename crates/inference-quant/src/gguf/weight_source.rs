@@ -2233,7 +2233,21 @@ mod tests {
             &Device::Cpu,
         )?;
         let xs = Tensor::randn(0f32, 1f32, (3, IN_DIM), &Device::Cpu)?;
-        let expected = (xs.matmul(&weight.t()?)? * f64::from(SCALE))?;
+        // the CPU dot reads the activations as Q8_0 blocks, as llama.cpp's NVFP4 dot does
+        let q8 = super::super::requantize::quantize_matrix(
+            GgufType::Q8_0,
+            IN_DIM,
+            &xs.flatten_all()?.to_vec1::<f32>()?,
+            None,
+            xs.dim(0)?,
+            super::super::requantize::Quantizer::default(),
+        )?;
+        let xs_q8 = Tensor::from_vec(
+            super::super::raw::dequantize_rows(GgufType::Q8_0, IN_DIM, &q8)?,
+            xs.dims(),
+            &Device::Cpu,
+        )?;
+        let expected = (xs_q8.matmul(&weight.t()?)? * f64::from(SCALE))?;
         assert_close(&linear.forward(&xs)?, &expected)?;
         assert_close(&linear.dequantize_w()?, &(weight * f64::from(SCALE))?)?;
         Ok(())
