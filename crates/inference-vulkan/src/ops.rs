@@ -3085,6 +3085,31 @@ impl CacheShape {
     fn bits(&self) -> [usize; 2] {
         self.quant.map_or([0, 0], |(k, v)| [k as usize, v as usize])
     }
+
+    // the bytes a position's key and value rows take in one kv head (a quantized row's data and scales)
+    fn position_bytes(&self) -> usize {
+        let h = self.head_size;
+        let row = |b: u32| {
+            if b == NVFP4_BITS {
+                h / 2 + h / NVFP4_GROUP
+            } else {
+                h * b as usize / 8 + h / 16
+            }
+        };
+        match self.quant {
+            Some((k, v)) => row(k) + row(v),
+            None => 2 * h * if self.f16 { 2 } else { 4 },
+        }
+    }
+}
+
+// (query row, key position) pairs a causal prompt of `rows` over `context` positions scores a head, each row's keys
+// capped at `window`
+fn causal_pairs(rows: usize, context: usize, window: Option<usize>) -> usize {
+    let base = context - rows;
+    (1..=rows)
+        .map(|i| window.map_or(base + i, |w| (base + i).min(w)))
+        .sum()
 }
 
 /// A quantized cache's first `positions` positions through `block_table` as an f16 cache in vLLM's layout, its blocks
@@ -3339,6 +3364,27 @@ impl Recorder<'_> {
         Ok(())
     }
 
+    // an attention's useful work for the profile's planner: `pairs` (query row, key position) a head, `positions` of each
+    // kv head read once, `rows` f32 query and output rows
+    fn profile_attention(
+        &self,
+        s: CacheShape,
+        heads: usize,
+        window: Option<usize>,
+        (pairs, positions, rows): (usize, usize, usize),
+    ) {
+        self.profile_shape(
+            || {
+                let window = window.map_or(String::new(), |w| format!(" window={w}"));
+                format!("heads={heads}/{} head={}{window}", s.kv_heads, s.head_size)
+            },
+            pairs * heads * 2 * s.head_size,
+        );
+        self.profile_bytes(
+            positions * s.kv_heads * s.position_bytes() + 2 * rows * heads * s.head_size * 4,
+        );
+    }
+
     pub fn paged_prefill(&self, op: &PagedPrefill<'_>) -> Result<()> {
         let s = op.shape;
         let group = op.heads / s.kv_heads.max(1);
@@ -3400,6 +3446,15 @@ impl Recorder<'_> {
             keep,
         ];
         let bound = buffers.map(|b| b.buffer);
+        let read = op
+            .window
+            .map_or(op.context, |w| (w + op.rows - 1).min(op.context));
+        self.profile_attention(
+            s,
+            op.heads,
+            op.window,
+            (causal_pairs(op.rows, op.context, op.window), read, op.rows),
+        );
         let cm2 = self
             .context
             .coop
@@ -3551,6 +3606,9 @@ impl Recorder<'_> {
             op.cells.0,
             op.kept.0,
         ];
+        // each row's kept cells are on the device: the bound is every cell of its width
+        let cells = op.rows * op.width;
+        self.profile_attention(s, op.heads, None, (cells, cells, op.rows));
         pipeline.dispatch(
             self,
             &buffers.map(|b| b.buffer),
@@ -3691,6 +3749,9 @@ impl Recorder<'_> {
             } else {
                 kernels.paged_decode(s)
             };
+            // context lengths are on the device: the bound is the longest
+            let span = op.window.map_or(op.max_context, |w| w.min(op.max_context));
+            self.profile_attention(s, op.heads, op.window, (seqs * span, seqs * span, seqs));
             pipeline.dispatch(
                 self,
                 &buffers.map(|b| b.buffer),
@@ -4244,5 +4305,39 @@ impl Recorder<'_> {
             self.retain(buffer.clone());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn causal_pairs_count_each_rows_keys_within_its_window() {
+        // rows at positions 7..10 of 10: 8 + 9 + 10 keys
+        assert_eq!(causal_pairs(3, 10, None), 27);
+        // the same rows capped at 9 keys
+        assert_eq!(causal_pairs(3, 10, Some(9)), 26);
+        assert_eq!(causal_pairs(4, 4, None), 10);
+    }
+
+    #[test]
+    fn a_positions_bytes_are_its_key_and_value_rows() {
+        let shape = |f16, quant| CacheShape {
+            kv_heads: 1,
+            head_size: 128,
+            block_size: 32,
+            x: if f16 { PAGED_X_F16 } else { PAGED_X },
+            f16,
+            quant,
+        };
+        assert_eq!(shape(true, None).position_bytes(), 2 * 128 * 2);
+        assert_eq!(shape(false, None).position_bytes(), 2 * 128 * 4);
+        // 4-bit keys, 8-bit values, a scale byte each 16 values
+        assert_eq!(shape(true, Some((4, 8))).position_bytes(), 64 + 8 + 128 + 8);
+        assert_eq!(
+            shape(true, Some((NVFP4_BITS, NVFP4_BITS))).position_bytes(),
+            2 * (64 + 128 / NVFP4_GROUP)
+        );
     }
 }

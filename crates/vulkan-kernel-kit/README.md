@@ -112,8 +112,8 @@ counters per dispatch.
 
 | Variable | Effect |
 |---|---|
-| `VULKAN_KIT_PROFILE` | GPU time per kernel, printed every 5 s, with copies, updates and fills as rows of their own and the bytes the host read back and uploaded (a count and the largest); `batches` times whole batches only. A dispatch's time is how far it moved the stream's end, so one that ran beside its predecessor (no barrier between) shows only what it added, and its row gives no rate |
-| `VULKAN_KIT_HOST_PHASES` | Host recording time per phase, printed every 5 s |
+| `VULKAN_KIT_PROFILE` | GPU time per kernel, printed every 5 s, with copies, updates and fills as rows of their own, the bytes the host read back and uploaded (a count and the largest), and device memory allocated and freed, waits on a batch for room and the most held (a working set past the room beside the long-lived buffers churns through these every window while its kernels look fine); `batches` times whole batches only. Its planner reads only rows whose op declared its work (`Recorder::profile_shape`'s multiply-adds, `Recorder::profile_bytes`). A dispatch's time is how far it moved the stream's end, so one that ran beside its predecessor (no barrier between) shows only what it added, and its row gives no rate |
+| `VULKAN_KIT_HOST_PHASES` | Host recording time per phase, printed every 5 s; `alloc` with its parts: waiting on batches for room, freeing idle buffers, new device memory |
 | `VULKAN_KIT_LABELS` | A debug label per dispatch, named after its pipeline, for an external GPU profiler |
 | `VULKAN_KIT_CAPTURE_TRACE` | Print each host upload or wait inside a capture with its backtrace |
 | `VULKAN_KIT_STATISTICS` | Pipelines carry the driver's compiled statistics (`Pipeline::statistics`), listed in comparisons |
