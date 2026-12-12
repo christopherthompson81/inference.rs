@@ -454,9 +454,11 @@ impl Pipeline {
             .collect();
         let context = recorder.context;
         for (b, &buffer) in buffers.iter().enumerate() {
-            if self.writes & (1 << b) != 0 {
+            let write = self.writes & (1 << b) != 0;
+            if write {
                 context.written(buffer);
             }
+            crate::stream::note_access(buffer, write);
         }
         let label = context.labels.as_ref().map(|labels| {
             (
@@ -527,7 +529,11 @@ impl Pipeline {
             units.push((self.name, self.unit));
         }
         crate::stream::count_phase_dispatch();
-        recorder.profile(self.name, self.unit);
+        recorder.profile(
+            self.name,
+            self.unit,
+            groups.iter().map(|&g| u64::from(g)).product(),
+        );
     }
 
     /// The name it was built with.
