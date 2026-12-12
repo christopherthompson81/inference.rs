@@ -715,6 +715,40 @@ impl Device {
         ])
     }
 
+    /// The device's compute units (NVIDIA SMs, AMD CUs), where its driver says: a dispatch of fewer
+    /// workgroups leaves some idle.
+    pub fn compute_units(&self) -> Option<u32> {
+        // SAFETY: `physical` came from this instance
+        let extensions = unsafe {
+            self.instance
+                .enumerate_device_extension_properties(self.physical)
+        }
+        .unwrap_or_default();
+        let has = |name: &CStr| {
+            extensions
+                .iter()
+                .any(|ext| ext.extension_name_as_c_str() == Ok(name))
+        };
+        let mut nv = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
+        let mut amd = vk::PhysicalDeviceShaderCorePropertiesAMD::default();
+        let mut props = vk::PhysicalDeviceProperties2::default();
+        if has(SM_BUILTINS_NAME) {
+            props = props.push_next(&mut nv);
+        }
+        if has(AMD_CORE_NAME) {
+            props = props.push_next(&mut amd);
+        }
+        // SAFETY: as above, each chained struct's extension is supported, and they outlive the call
+        unsafe {
+            self.instance
+                .get_physical_device_properties2(self.physical, &mut props)
+        };
+        let amd_units = amd.shader_engine_count
+            * amd.shader_arrays_per_engine_count
+            * amd.compute_units_per_shader_array;
+        [nv.shader_sm_count, amd_units].into_iter().find(|&n| n > 0)
+    }
+
     /// The width of the device's compute subgroups as dispatched without pinning.
     pub fn subgroup_size(&self) -> u32 {
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
@@ -1258,7 +1292,7 @@ impl Recorder<'_> {
         }
     }
 
-    pub(crate) fn profile(&self, kernel: &'static str, unit: crate::Unit) {
+    pub(crate) fn profile(&self, kernel: &'static str, unit: crate::Unit, groups: u64) {
         let Some(pool) = self.queries else {
             return;
         };
@@ -1285,6 +1319,7 @@ impl Recorder<'_> {
             host_bytes,
             waited,
             host,
+            groups,
         });
         // SAFETY: the buffer is recording and the query index is in the pool
         unsafe {
@@ -1304,6 +1339,8 @@ impl Recorder<'_> {
             .dst_offset(dst_at)
             .size(size);
         self.context.written(dst);
+        crate::stream::note_access(src, false);
+        crate::stream::note_access(dst, true);
         self.transfer("copy", |device, buffer| {
             // SAFETY: the command buffer is recording, and the caller retains both buffers
             unsafe { device.cmd_copy_buffer(buffer, src, dst, &[region]) }
@@ -1314,6 +1351,7 @@ impl Recorder<'_> {
     /// [`Self::copy`].
     pub fn update(&self, dst: vk::Buffer, at: u64, bytes: &[u8]) {
         self.context.written(dst);
+        crate::stream::note_access(dst, true);
         crate::stream::note_upload(bytes.len());
         self.transfer("update", |device, buffer| {
             // SAFETY: the command buffer is recording, and the caller retains `dst`
@@ -1347,6 +1385,7 @@ impl Recorder<'_> {
     /// [`Self::fill`] from byte `at` (a multiple of 4).
     pub fn fill_range(&self, dst: vk::Buffer, at: u64, size: u64, word: u32) {
         self.context.written(dst);
+        crate::stream::note_access(dst, true);
         self.transfer("fill", |device, buffer| {
             // SAFETY: as above
             unsafe { device.cmd_fill_buffer(buffer, dst, at, size, word) }
@@ -1361,7 +1400,7 @@ impl Recorder<'_> {
         self.owe(all);
         self.settle(all);
         command(&self.context.device, self.buffer);
-        self.profile(name, crate::Unit::Transfer);
+        self.profile(name, crate::Unit::Transfer, 0);
         self.owe(all);
         self.dispatches.set(self.dispatches.get() + 1);
     }
@@ -1817,6 +1856,8 @@ fn matrix_types(instance: &ash::Instance, physical: vk::PhysicalDevice) -> (bool
 }
 
 const PCI_BUS_INFO_NAME: &CStr = c"VK_EXT_pci_bus_info";
+const SM_BUILTINS_NAME: &CStr = c"VK_NV_shader_sm_builtins";
+const AMD_CORE_NAME: &CStr = c"VK_AMD_shader_core_properties";
 
 const COOP_MATRIX2_NAME: &CStr = c"VK_NV_cooperative_matrix2";
 // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV, past ash's headers

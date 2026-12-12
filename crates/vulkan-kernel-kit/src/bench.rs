@@ -63,6 +63,8 @@ pub struct Roofline {
     /// Each matrix unit the driver lists (one operand type into one accumulator type).
     pub matrix: Vec<MatrixPeak>,
     pub host: HostPeaks,
+    /// The device's compute units, where its driver says ([`crate::Device::compute_units`]).
+    pub compute_units: Option<u32>,
 }
 
 /// What bounds a piece of work: its multiply-adds' time at its unit's peak and its bytes' at the read bandwidth.
@@ -195,6 +197,7 @@ impl Roofline {
                 .filter_map(|m| m.rate.as_ref().ok().map(|&rate| (m.unit, rate)))
                 .collect(),
             floor_ns,
+            compute_units: self.compute_units.unwrap_or_default(),
         }
     }
 
@@ -236,6 +239,9 @@ impl std::fmt::Display for Roofline {
         }
         if let Some(rate) = self.dot_tops {
             write!(f, ", int8 dot {rate:.1} TOPS")?;
+        }
+        if let Some(units) = self.compute_units {
+            write!(f, ", {units} compute units")?;
         }
         for m in &self.matrix {
             let [mm, n, k] = m.shape;
@@ -844,6 +850,7 @@ impl Bench {
             dot_tops,
             matrix: self.measure_matrix_units()?,
             host: self.measure_host()?,
+            compute_units: self.device.compute_units(),
         })
     }
 

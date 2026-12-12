@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use ash::vk;
@@ -172,6 +172,8 @@ pub(crate) struct Batch {
     pub(crate) replayed: Vec<(vk::QueryPool, Vec<Profiled>)>,
     // the dispatch count at which the batch next asks whether the GPU is idle
     pub(crate) idle_check_at: usize,
+    // the host read back from the device between the previous submit and this one, while profiling
+    pub(crate) after_read_back: bool,
 }
 
 /// Set to profile the GPU time of each kernel, printed every `PROFILE_PRINT_SECS`.
@@ -206,6 +208,8 @@ pub(crate) struct Profiled {
     pub(crate) waited: bool,
     // host ns since the recording thread's previous profiled dispatch: what it did to get to this one
     pub(crate) host: f64,
+    // its workgroups (0: a transfer)
+    pub(crate) groups: u64,
 }
 
 // bytes the host read back from the device and wrote to it, a count and the largest each, for the profile's report:
@@ -304,6 +308,78 @@ pub(crate) fn note_room_wait() {
     }
 }
 
+// while profiling, each live device buffer: its bytes, when it was made, the times it was written and whether anything
+// read it (a read-only binding, a copy's source, or a writable binding of what was written before: state updated in
+// place)
+struct Live {
+    bytes: u64,
+    born: std::time::Instant,
+    writes: u32,
+    read: bool,
+}
+
+impl Live {
+    fn access(&mut self, write: bool) {
+        self.read |= !write || self.writes > 0;
+        self.writes = self.writes.saturating_add(u32::from(write));
+    }
+}
+
+static LIVE: std::sync::Mutex<Option<HashMap<vk::Buffer, Live>>> = std::sync::Mutex::new(None);
+
+fn live() -> std::sync::MutexGuard<'static, Option<HashMap<vk::Buffer, Live>>> {
+    LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Notes a device buffer made, while profiling.
+pub(crate) fn note_live(buffer: vk::Buffer, bytes: u64) {
+    if profile_on() {
+        let entry = Live {
+            bytes,
+            born: std::time::Instant::now(),
+            writes: 0,
+            read: false,
+        };
+        live()
+            .get_or_insert_with(HashMap::new)
+            .insert(buffer, entry);
+    }
+}
+
+/// Notes a buffer dropped, while profiling.
+pub(crate) fn note_dead(buffer: vk::Buffer) {
+    if profile_on()
+        && let Some(map) = live().as_mut()
+    {
+        map.remove(&buffer);
+    }
+}
+
+/// Notes a command's access to `buffer`, while profiling: a write, or a read.
+pub(crate) fn note_access(buffer: vk::Buffer, write: bool) {
+    if !profile_on() {
+        return;
+    }
+    if let Some(entry) = live().as_mut().and_then(|map| map.get_mut(&buffer)) {
+        entry.access(write);
+    }
+}
+
+// an unread buffer under this crowds no pool: the report leaves it out
+const UNREAD_MIN_BYTES: u64 = 1 << 20;
+
+// the device buffers of `UNREAD_MIN_BYTES` or more made before `since` that nothing has read: a count, their bytes and
+// the largest
+fn unread_since(since: std::time::Instant) -> (u64, u64, u64) {
+    live().as_ref().map_or((0, 0, 0), |map| {
+        map.values()
+            .filter(|l| !l.read && l.born < since && l.bytes >= UNREAD_MIN_BYTES)
+            .fold((0, 0, 0), |(n, bytes, largest), l| {
+                (n + 1, bytes + l.bytes, largest.max(l.bytes))
+            })
+    })
+}
+
 fn profile_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os(PROFILE_ENV).is_some())
@@ -318,6 +394,16 @@ pub(crate) fn take_transfers() -> [(u64, u64, u64); 2] {
 /// Counts bytes the host read from device-visible memory, while profiling.
 pub(crate) fn note_read(bytes: usize) {
     READ_BACK.note(bytes);
+    READ_BACK_SINCE_SUBMIT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+// whether the host read back from the device since the last submit: the gap before the next batch is then the host's
+// turn with what it read (sampling a token, a size it needed), not a starved stream
+static READ_BACK_SINCE_SUBMIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn take_read_back_since_submit() -> bool {
+    READ_BACK_SINCE_SUBMIT.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Counts bytes the host wrote to device-visible memory (in place, or inline in a command buffer), while profiling.
@@ -454,6 +540,26 @@ pub(crate) struct KernelStats {
     pub(crate) host_bytes: u64,
     pub(crate) waited: u64,
     pub(crate) host: f64,
+    // the ns, multiply-adds, bytes and host bytes of the dispatches that waited: whole times, which rates read from
+    pub(crate) alone: (f64, u64, u64, u64),
+    // workgroups over all its dispatches
+    pub(crate) groups: u64,
+}
+
+impl KernelStats {
+    // the dispatches that waited on a barrier, alone
+    fn waited_part(&self) -> KernelStats {
+        let (ns, macs, bytes, host_bytes) = self.alone;
+        KernelStats {
+            count: self.waited,
+            ns,
+            macs,
+            bytes,
+            host_bytes,
+            waited: self.waited,
+            ..*self
+        }
+    }
 }
 
 /// The device's peaks the profile's planner reads each kernel against: read bandwidth (of its own memory and of host
@@ -473,6 +579,8 @@ pub struct Peaks {
     /// Each matrix unit that multiplies correctly, with its rate in TFLOPS (TOPS for integers).
     pub matrix: Vec<(crate::Unit, f64)>,
     pub floor_ns: f64,
+    /// The device's compute units (0: its driver does not say).
+    pub compute_units: u32,
 }
 
 impl Peaks {
@@ -582,17 +690,23 @@ pub(crate) struct PlanRow {
     pub(crate) past: bool,
     // where compute bound: a faster unit for its work, and that unit's rate
     pub(crate) faster: Option<(crate::Unit, f64)>,
+    // its dispatches that did not wait on a barrier, whose marginal times the share was not read from
+    pub(crate) overlapped: u64,
+    // where its dispatches average fewer workgroups than the device has compute units: that average and the units
+    pub(crate) small_grid: Option<(f64, u32)>,
 }
 
 /// The rows worth working on, most time lost first: each declared row against max(bytes / read bandwidth, host bytes /
 /// host read bandwidth, flops / its unit's rate) and a floor a dispatch; an undeclared row only where it sits within
-/// `PLAN_FLOOR_BOUND` floors a dispatch, its bound the floor (fuse it). Rows that did not all wait on a barrier have
-/// marginal times and are left out.
+/// `PLAN_FLOOR_BOUND` floors a dispatch, its bound the floor (fuse it). A dispatch that did not wait on a barrier has a
+/// marginal time, so a row is read from the dispatches that waited, its share of the bound scaled to all of its time;
+/// a row none of whose dispatches waited is left out.
 pub(crate) fn plan(rows: &[((&'static str, String), KernelStats)], peaks: &Peaks) -> Vec<PlanRow> {
     let mut plan: Vec<PlanRow> = rows
         .iter()
-        .filter(|(_, k)| k.count > 0 && k.waited == k.count)
-        .filter_map(|((kernel, shape), k)| {
+        .filter(|(_, all)| all.waited > 0)
+        .filter_map(|((kernel, shape), all)| {
+            let k = &all.waited_part();
             let floor = peaks.floor_ns * k.count as f64;
             let host_gbps = if peaks.host_read_gbps > 0.0 {
                 peaks.host_read_gbps
@@ -623,8 +737,14 @@ pub(crate) fn plan(rows: &[((&'static str, String), KernelStats)], peaks: &Peaks
                 kernel,
                 shape: shape.clone(),
                 unit: k.unit,
-                ns: k.ns,
-                bound_ns: bound.min(k.ns),
+                ns: all.ns,
+                bound_ns: bound.min(k.ns) / k.ns * all.ns,
+                overlapped: all.count - all.waited,
+                small_grid: {
+                    let each = all.groups as f64 / all.count as f64;
+                    (each > 0.0 && each < f64::from(peaks.compute_units))
+                        .then_some((each, peaks.compute_units))
+                },
                 limit,
                 unmeasured: k.macs > 0 && measured.is_none(),
                 past: declared && k.ns * PLAN_PAST_BOUND < bound,
@@ -658,6 +778,8 @@ pub(crate) struct Profile {
     // the last batch's final timestamp, and the gaps from it to the next batch's start: a count and ns per bucket
     last_end: Option<u64>,
     idle: [(u64, f64); IDLE_BUCKETS_US.len() + 1],
+    // of those gaps, the ones before a batch submitted after a read-back: a count and ns
+    idle_after_read: (u64, f64),
 }
 
 impl Profile {
@@ -678,9 +800,13 @@ impl Profile {
             .collect()
     }
 
-    fn add(&mut self, dispatches: &[Profiled], ticks: &[u64]) {
+    fn add(&mut self, dispatches: &[Profiled], ticks: &[u64], after_read_back: bool) {
         if let Some(end) = self.last_end {
             let ns = ticks[0].saturating_sub(end) as f64 * self.ns_per_tick;
+            if after_read_back {
+                self.idle_after_read.0 += 1;
+                self.idle_after_read.1 += ns;
+            }
             let bucket = IDLE_BUCKETS_US
                 .iter()
                 .position(|&us| ns < us * 1e3)
@@ -707,6 +833,14 @@ impl Profile {
             entry.host_bytes += d.host_bytes;
             entry.waited += u64::from(d.waited);
             entry.host += d.host;
+            entry.groups += d.groups;
+            if d.waited {
+                let alone = &mut entry.alone;
+                alone.0 += ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
+                alone.1 += macs;
+                alone.2 += d.bytes;
+                alone.3 += d.host_bytes;
+            }
         }
         if let Some(peaks) = &self.peaks {
             let timed: Vec<_> = dispatches
@@ -758,8 +892,18 @@ impl Profile {
                     format!("{bound}: {count} {:.1} ms", ns / 1e6)
                 })
                 .collect();
+            let (after, after_ns) = std::mem::take(&mut self.idle_after_read);
+            let after_read = if after > 0 {
+                format!(
+                    "; {after} after a read-back, {:.1} ms ({:.0} us each): the host's turn with what it read",
+                    after_ns / 1e6,
+                    after_ns / 1e3 / after as f64
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
-                "  idle between batches {:.1} ms ({})",
+                "  idle between batches {:.1} ms ({}){after_read}",
                 idle / 1e6,
                 buckets.join(", ")
             );
@@ -786,6 +930,17 @@ impl Profile {
                         / 1e6
                 }
             );
+            if let Some(since) = self.since {
+                let (count, bytes, largest) = unread_since(since);
+                if count > 0 {
+                    eprintln!(
+                        "  unread device memory: {:.1} MB in {count} buffers older than the window that nothing has \
+                         read (largest {:.2} MB): dead weight, or read only by the host",
+                        bytes as f64 / 1e6,
+                        largest as f64 / 1e6
+                    );
+                }
+            }
             if let Some(peaks) = &self.peaks {
                 print_plan(&plan(&rows, peaks), total, peaks);
                 let mut runs: Vec<_> = self.runs.drain().collect();
@@ -803,18 +958,20 @@ impl Profile {
                 let KernelStats {
                     count,
                     ns,
-                    macs,
                     waited,
                     host,
+                    alone,
+                    groups,
                     ..
                 } = k;
-                let rate = rate_note(count, waited, ns, macs);
+                let rate = rate_note(count, waited, alone.0, alone.1);
                 eprintln!(
                     "  {name:<22} {shape:<36} {count:>8} dispatches {:>9.1} ms {:>8.1} us each, {waited} waited, \
-                     {:.1} us host each{rate}",
+                     {:.1} us host each, {:.0} workgroups each{rate}",
                     ns / 1e6,
                     ns / 1e3 / count as f64,
-                    host / 1e3 / count as f64
+                    host / 1e3 / count as f64,
+                    groups as f64 / count as f64
                 );
             }
             self.since = Some(std::time::Instant::now());
@@ -856,19 +1013,36 @@ fn plan_line(row: &PlanRow, total_ns: f64) -> String {
     if let Some((unit, rate)) = row.faster {
         line.push_str(&format!("; {unit} peaks at {rate:.0}"));
     }
+    if let Some((each, units)) = row.small_grid {
+        line.push_str(&format!(
+            "; {each:.0} workgroups a dispatch, under one a compute unit ({units}): fewer, larger dispatches"
+        ));
+    }
+    if row.overlapped > 0 {
+        line.push_str(&format!(
+            "; read from the dispatches that waited ({} overlapped)",
+            row.overlapped
+        ));
+    }
     line
 }
 
-// a row's rate, only where every dispatch waited on a barrier: one that did not may run beside its predecessor, and
-// its time (the advance of the stream's end) is then only what it added, so a rate from it reads past the device's peak
+// a row's rate from the dispatches that waited on a barrier (`ns` and `macs` theirs): one that did not may run beside
+// its predecessor, and its time (the advance of the stream's end) is then only what it added, so a rate from it reads
+// past the device's peak
 fn rate_note(count: u64, waited: u64, ns: f64, macs: u64) -> String {
     if macs == 0 {
-        String::new()
-    } else if waited < count {
-        format!(" ({} overlapped: marginal time, no rate)", count - waited)
+        return String::new();
+    }
+    if waited == 0 {
+        return format!(" ({count} overlapped: marginal time, no rate)");
+    }
+    // two operations a multiply-add
+    let rate = format!(" {:>6.1} TFLOPS", 2.0 * macs as f64 / ns / 1e3);
+    if waited < count {
+        format!("{rate} (of the {waited} that waited)")
     } else {
-        // two operations a multiply-add
-        format!(" {:>6.1} TFLOPS", 2.0 * macs as f64 / ns / 1e3)
+        rate
     }
 }
 
@@ -959,6 +1133,7 @@ impl Stream {
                 replay: false,
                 replayed: Vec::new(),
                 idle_check_at: DISPATCHES_WHEN_IDLE,
+                after_read_back: false,
             });
         }
         Ok(self.open.as_mut().expect("opened above"))
@@ -1030,6 +1205,7 @@ impl Stream {
             replay: true,
             replayed,
             idle_check_at: DISPATCHES_WHEN_IDLE,
+            after_read_back: take_read_back_since_submit(),
         });
         // whatever records next orders after the replay's commands
         self.owed = Some(Owed::ALL);
@@ -1118,6 +1294,7 @@ impl Stream {
             device.queue_submit(self.queue, &[submit], batch.fence)?;
         }
         self.submitted = batch.serial;
+        batch.after_read_back = take_read_back_since_submit();
         self.in_flight.push_back(batch);
         if let Some(max) = self.max_in_flight {
             let held = |s: &Self| s.in_flight.iter().map(|b| b.bytes).sum::<u64>();
@@ -1189,10 +1366,10 @@ impl Stream {
                     )?;
                     device.destroy_query_pool(pool, None);
                 }
-                profile.add(&batch.profiled, &ticks);
+                profile.add(&batch.profiled, &ticks, batch.after_read_back);
             }
             if let Some(profile) = profile.as_deref_mut() {
-                for (pool, profiled) in &batch.replayed {
+                for (i, (pool, profiled)) in batch.replayed.iter().enumerate() {
                     let mut ticks = vec![0u64; profiled.len() + 1];
                     // SAFETY: the replay finished, so every timestamp its batches wrote is available
                     unsafe {
@@ -1203,7 +1380,7 @@ impl Stream {
                             vk::QueryResultFlags::TYPE_64,
                         )?;
                     }
-                    profile.add(profiled, &ticks);
+                    profile.add(profiled, &ticks, i == 0 && batch.after_read_back);
                 }
             }
             if batch.replay {
@@ -1313,6 +1490,7 @@ mod tests {
                 (f16_into(crate::Element::F16), 80.0),
             ],
             floor_ns: 2000.0,
+            compute_units: 82,
             ..Default::default()
         };
         let stats = |count: u64, ns: f64, macs: u64, bytes: u64, waited: u64| KernelStats {
@@ -1321,12 +1499,22 @@ mod tests {
             macs,
             bytes,
             waited,
+            alone: (
+                ns * waited as f64 / count as f64,
+                macs * waited / count,
+                bytes * waited / count,
+                0,
+            ),
             ..Default::default()
         };
         let rows = [
+            // 20 workgroups on 82 compute units
             (
                 ("matvec", "m=1".to_string()),
-                stats(1, 2e6, 0, 1_000_000_000, 1),
+                KernelStats {
+                    groups: 20,
+                    ..stats(1, 2e6, 0, 1_000_000_000, 1)
+                },
             ),
             (
                 ("gemm", "m=64".to_string()),
@@ -1335,7 +1523,7 @@ mod tests {
             (("tiny", String::new()), stats(100, 300_000.0, 0, 0, 100)),
             // undeclared and well past its floors: no bound to read it against
             (("attention", String::new()), stats(10, 5e6, 0, 0, 10)),
-            // overlapped: a marginal time
+            // three of four overlapped: read from the one that waited, its share scaled to the row's time
             (
                 ("overlapped", String::new()),
                 stats(4, 1e6, 0, 1_000_000, 1),
@@ -1353,12 +1541,18 @@ mod tests {
                 ("host_kv", String::new()),
                 KernelStats {
                     host_bytes: 20_000_000,
+                    alone: (1.5e6, 0, 0, 20_000_000),
                     ..stats(1, 1.5e6, 0, 0, 1)
                 },
             ),
             (("past", String::new()), stats(1, 2e6, 50_000_000_000, 0, 1)),
         ];
         let plan = plan(&rows, &peaks);
+        let overlapped: Vec<_> = plan.iter().map(|r| r.overlapped).collect();
+        assert_eq!(overlapped, [0, 3, 0, 0, 0, 0, 0, 0]);
+        let small: Vec<_> = plan.iter().map(|r| r.small_grid).collect();
+        assert_eq!(small[0], Some((20.0, 82)));
+        assert!(small[1..].iter().all(Option::is_none));
         let got: Vec<_> = plan
             .iter()
             .map(|r| {
@@ -1375,6 +1569,13 @@ mod tests {
             got,
             [
                 ("matvec", "bandwidth", 1e6, false, None),
+                (
+                    "overlapped",
+                    "latency: fuse or batch",
+                    992_000.0,
+                    false,
+                    None
+                ),
                 (
                     "slow_small",
                     "latency: fuse or batch",
@@ -1442,15 +1643,40 @@ mod tests {
         assert_eq!(crate::Unit::of_spirv(&header), crate::Unit::Fma);
     }
 
-    // 1e9 multiply-adds in 1 ms: 2 TFLOPS, given only while every dispatch waited
+    // written once and never read: unread; read, or written again (state updated in place): read
     #[test]
-    fn a_rate_shows_only_where_every_dispatch_waited() {
+    fn a_buffer_written_once_and_never_read_stays_unread() {
+        let fresh = || super::Live {
+            bytes: 1,
+            born: std::time::Instant::now(),
+            writes: 0,
+            read: false,
+        };
+        let mut zeroed = fresh();
+        zeroed.access(true);
+        assert!(!zeroed.read);
+        let mut state = fresh();
+        state.access(true);
+        state.access(true);
+        assert!(state.read);
+        let mut input = fresh();
+        input.access(false);
+        assert!(input.read);
+    }
+
+    // 1e9 multiply-adds in 1 ms: 2 TFLOPS, from the dispatches that waited; none waited, no rate
+    #[test]
+    fn a_rate_reads_from_the_dispatches_that_waited() {
         const MACS: u64 = 1_000_000_000;
         const NS: f64 = 1e6;
         assert_eq!(rate_note(4, 4, NS, MACS), "    2.0 TFLOPS");
         assert_eq!(
             rate_note(4, 1, NS, MACS),
-            " (3 overlapped: marginal time, no rate)"
+            "    2.0 TFLOPS (of the 1 that waited)"
+        );
+        assert_eq!(
+            rate_note(4, 0, 0.0, MACS),
+            " (4 overlapped: marginal time, no rate)"
         );
         assert_eq!(rate_note(4, 0, NS, 0), "");
     }

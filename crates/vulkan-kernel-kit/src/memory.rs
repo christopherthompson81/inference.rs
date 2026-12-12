@@ -440,6 +440,9 @@ impl Buffer {
             let capacity = held.allocation.size;
             held.usage.reset();
             held.captured.store(false, Ordering::Release);
+            if device_local {
+                crate::stream::note_live(buffer, capacity);
+            }
             return Ok(Self {
                 context: context.clone(),
                 buffer,
@@ -451,7 +454,11 @@ impl Buffer {
                 early: AtomicBool::new(early),
             });
         }
-        Self::allocate(context, len, capacity, device_local, true)
+        let made = Self::allocate(context, len, capacity, device_local, true)?;
+        if device_local {
+            crate::stream::note_live(made.buffer, capacity);
+        }
+        Ok(made)
     }
 
     /// A buffer of `len` bytes placed as `new` places it, allocated to size and freed when dropped, for long-lived data
@@ -972,6 +979,7 @@ impl Drop for Buffer {
             return;
         }
         let _timer = crate::stream::time(crate::stream::HostPhase::Free);
+        crate::stream::note_dead(self.buffer);
         let Some(held) = self.held.take() else {
             return;
         };
