@@ -3,7 +3,8 @@ use std::sync::Arc;
 use ash::vk;
 
 use crate::{
-    Buffer, Device, Error, Pipeline, PipelineCache, PipelineSpec, Recorder, Result, Timer,
+    Buffer, Device, Element, Error, Pipeline, PipelineCache, PipelineSpec, Recorder, Result, Timer,
+    Unit,
 };
 
 mod shaders {
@@ -19,7 +20,22 @@ const FMA_GROUPS: u32 = 4096;
 const FMA_ITERATIONS: u32 = 1024;
 // independent vec4 chains per thread in fma.comp, two operations a multiply-add
 const FMA_FLOPS_PER_ITERATION: f64 = (16 * 4 * 2) as f64;
+// a matrix unit's peak kernel: workgroups, subgroups each, independent accumulators each, rounds
+const MATRIX_GROUPS: u32 = 1024;
+const MATRIX_SUBGROUPS: u32 = 4;
+const MATRIX_ITERATIONS: u32 = 2048;
+const MATRIX_CHAINS: u32 = 4;
+// its operands' value: a float's products stay well inside f16 and fp8 sums over every round, an integer's in int32
+const MATRIX_FLOAT_VALUE: f32 = 1.0 / 16.0;
+// the int8 dot probe's dot products per iteration, four multiply-adds each, two operations each
+const DOT_OPS_PER_ITERATION: f64 = (16 * 4 * 2) as f64;
+// bytes each host transfer probe moves, and the host copy that times the host's own memory
+const TRANSFER_BYTES: usize = 64 << 20;
+const HOST_COPY_BYTES: usize = 256 << 20;
+const HOST_COPY_RUNS: usize = 3;
+// the matrix peak kernel's accumulators a subgroup (CHAINS in shaders/matrix/peak.comp)
 const ROOFLINE_WARMUP: usize = 2;
+const PEAK_ROUNDS: usize = 3;
 const ROOFLINE_REPS: usize = 10;
 const FLOOR_WARMUP: usize = 16;
 // FMA dispatches (~4 ms each on a 3090) a warm-up step submits
@@ -30,8 +46,9 @@ const WARM_UP_BLIND: std::time::Duration = std::time::Duration::from_millis(500)
 // a sum the inputs never make, so the read and FMA kernels keep their work without writing
 const NEVER: u32 = 0xdead_beef;
 
-/// The device's measured peaks, against which a kernel's achieved rate is read.
-#[derive(Clone, Copy, Debug)]
+/// The device's measured peaks, against which a kernel's achieved rate is read: its memory, each unit multiply-adds run
+/// on, and the host's side of the bus.
+#[derive(Clone, Debug)]
 pub struct Roofline {
     /// Bytes read plus written per second by a plain copy, in GB/s.
     pub copy_gbps: f64,
@@ -39,6 +56,225 @@ pub struct Roofline {
     pub read_gbps: f64,
     /// f32 multiply-adds, as two operations each, in TFLOP/s.
     pub fma_tflops: f64,
+    /// Packed f16 multiply-adds, where the device computes in f16.
+    pub f16_fma_tflops: Option<f64>,
+    /// int8 dot products, two operations a multiply-add, in TOPS.
+    pub dot_tops: Option<f64>,
+    /// Each matrix unit the driver lists (one operand type into one accumulator type).
+    pub matrix: Vec<MatrixPeak>,
+    pub host: HostPeaks,
+}
+
+/// What bounds a piece of work: its multiply-adds' time at its unit's peak and its bytes' at the read bandwidth.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkBound {
+    pub compute_ns: f64,
+    pub memory_ns: f64,
+    pub unit: Unit,
+    pub tflops: f64,
+}
+
+impl WorkBound {
+    pub fn ns(&self) -> f64 {
+        self.compute_ns.max(self.memory_ns)
+    }
+
+    /// "N% of its compute bound (unit at R TFLOPS)" for work that took `ns`.
+    pub fn share(&self, ns: f64) -> String {
+        let limit = if self.compute_ns >= self.memory_ns {
+            format!("compute bound ({} at {:.1} TFLOPS)", self.unit, self.tflops)
+        } else {
+            "bandwidth bound".to_owned()
+        };
+        format!("{:.0}% of its {limit}", 100.0 * self.ns() / ns)
+    }
+}
+
+/// A matrix unit's peak, measured on the largest shape the driver lists for it once that shape multiplied correctly.
+#[derive(Clone, Debug)]
+pub struct MatrixPeak {
+    pub unit: Unit,
+    /// m, n, k
+    pub shape: [u32; 3],
+    /// TFLOPS (TOPS for integers), two operations a multiply-add; or why there is none: it multiplies wrongly, or
+    /// will not build (a compiler without the type, a driver that lists what it cannot run).
+    pub rate: std::result::Result<f64, String>,
+}
+
+/// The host's side of the device: the bus both ways, a shader reading host memory over it, the host's own memory,
+/// and the bus link.
+#[derive(Clone, Debug, Default)]
+pub struct HostPeaks {
+    /// Copies from host memory to the device's, in GB/s.
+    pub upload_gbps: f64,
+    /// Copies from the device's memory to host memory, in GB/s.
+    pub download_gbps: f64,
+    /// A shader's reads of host memory, in GB/s: what host-resident data (K/V, offloaded weights) is read at.
+    pub shader_read_gbps: f64,
+    /// Bytes one host thread copies a second, in GB/s: what staging data costs the CPU.
+    pub memcpy_gbps: f64,
+    /// The host's hardware threads.
+    pub threads: usize,
+    pub link: Option<Link>,
+}
+
+/// A PCIe link: its current speed (GT/s a lane) and width, the device's top ones, and the top ones of the host port it
+/// sits in (an older CPU or chipset port caps a newer GPU). A GPU idles its link slow, so the current one is read right
+/// after the transfer probes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Link {
+    pub gts: f64,
+    pub lanes: u32,
+    pub max_gts: f64,
+    pub max_lanes: u32,
+    pub port: Option<(f64, u32)>,
+}
+
+impl Link {
+    /// GB/s a direction carries at `gts` a lane over `lanes` lanes, after line encoding.
+    pub fn gbps(gts: f64, lanes: u32) -> f64 {
+        // 8b/10b to PCIe 2, 128b/130b to PCIe 5, FLIT from PCIe 6
+        let efficiency = if gts < 8.0 {
+            0.8
+        } else if gts < 64.0 {
+            128.0 / 130.0
+        } else {
+            242.0 / 256.0
+        };
+        gts * efficiency / 8.0 * f64::from(lanes)
+    }
+
+    // from sysfs (Linux) at the device's PCI address
+    fn read(address: [u32; 4]) -> Option<Self> {
+        let [domain, bus, device, function] = address;
+        let dir = format!("/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{device:02x}.{function:x}");
+        let read = |file: &str| std::fs::read_to_string(format!("{dir}/{file}")).ok();
+        let speed = |file: &str| read(file)?.split_whitespace().next()?.parse::<f64>().ok();
+        let width = |file: &str| read(file)?.trim().parse::<u32>().ok();
+        let port = std::fs::canonicalize(&dir).ok().and_then(|path| {
+            let up = path.parent()?;
+            let read = |file: &str| std::fs::read_to_string(up.join(file)).ok();
+            let gts = read("max_link_speed")?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()?;
+            Some((gts, read("max_link_width")?.trim().parse().ok()?))
+        });
+        Some(Self {
+            gts: speed("current_link_speed")?,
+            lanes: width("current_link_width")?,
+            max_gts: speed("max_link_speed")?,
+            max_lanes: width("max_link_width")?,
+            port,
+        })
+    }
+
+    /// The fastest the link can train to: the slower of the device's and its port's top speeds and widths.
+    pub fn top(&self) -> (f64, u32) {
+        match self.port {
+            Some((gts, lanes)) => (self.max_gts.min(gts), self.max_lanes.min(lanes)),
+            None => (self.max_gts, self.max_lanes),
+        }
+    }
+}
+
+impl Roofline {
+    /// The peaks a profile's planner reads kernels against, with `floor_ns` a dispatch.
+    pub fn peaks(&self, floor_ns: f64) -> crate::Peaks {
+        crate::Peaks {
+            read_gbps: self.read_gbps,
+            host_read_gbps: self.host.shader_read_gbps,
+            upload_gbps: self.host.upload_gbps,
+            download_gbps: self.host.download_gbps,
+            fma_tflops: self.fma_tflops,
+            dot_tops: self.dot_tops.unwrap_or_default(),
+            matrix: self
+                .matrix
+                .iter()
+                .filter_map(|m| m.rate.as_ref().ok().map(|&rate| (m.unit, rate)))
+                .collect(),
+            floor_ns,
+        }
+    }
+
+    /// The least GPU time work of `macs` multiply-adds reading `bytes` can take, on the fastest of `units` (a sample's
+    /// pipelines and their units) at this device's peaks.
+    pub fn bound(&self, units: &[(&'static str, Unit)], macs: f64, bytes: f64) -> WorkBound {
+        let peaks = self.peaks(0.0);
+        let (unit, tflops) = units
+            .iter()
+            .filter_map(|&(_, unit)| peaks.compute(unit).map(|rate| (unit, rate)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((Unit::Fma, self.fma_tflops));
+        WorkBound {
+            compute_ns: 2.0 * macs / (tflops * 1e3),
+            memory_ns: bytes / self.read_gbps,
+            unit,
+            tflops,
+        }
+    }
+
+    /// The fastest correct matrix unit's rate, where any.
+    pub fn matrix_peak(&self, unit: Unit) -> Option<f64> {
+        self.matrix
+            .iter()
+            .find(|m| m.unit == unit)
+            .and_then(|m| m.rate.as_ref().ok().copied())
+    }
+}
+
+impl std::fmt::Display for Roofline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "device: read {:.0} GB/s, copy {:.0} GB/s, f32 FMA {:.1} TFLOPS",
+            self.read_gbps, self.copy_gbps, self.fma_tflops
+        )?;
+        if let Some(rate) = self.f16_fma_tflops {
+            write!(f, ", f16 FMA {rate:.1} TFLOPS")?;
+        }
+        if let Some(rate) = self.dot_tops {
+            write!(f, ", int8 dot {rate:.1} TOPS")?;
+        }
+        for m in &self.matrix {
+            let [mm, n, k] = m.shape;
+            match &m.rate {
+                Ok(rate) => write!(f, "\n  {} {mm}x{n}x{k}: {rate:.1} T(FL)OPS", m.unit)?,
+                Err(why) => write!(f, "\n  {} {mm}x{n}x{k}: none ({why})", m.unit)?,
+            }
+        }
+        let h = &self.host;
+        write!(
+            f,
+            "\nhost: upload {:.1} GB/s, download {:.1} GB/s, shader reads of host memory {:.1} GB/s, one thread copies \
+             {:.1} GB/s, {} threads",
+            h.upload_gbps, h.download_gbps, h.shader_read_gbps, h.memcpy_gbps, h.threads
+        )?;
+        if let Some(l) = h.link {
+            let (gts, lanes) = l.top();
+            write!(
+                f,
+                ", PCIe {} GT/s x{} ({:.1} GB/s a direction); the device takes {} GT/s x{}",
+                l.gts,
+                l.lanes,
+                Link::gbps(l.gts, l.lanes),
+                l.max_gts,
+                l.max_lanes
+            )?;
+            if let Some((port_gts, port_lanes)) = l.port {
+                write!(f, ", its host port {port_gts} GT/s x{port_lanes}")?;
+            }
+            if (gts, lanes) != (l.max_gts, l.max_lanes) {
+                write!(
+                    f,
+                    ": the host caps it at {:.1} GB/s",
+                    Link::gbps(gts, lanes)
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One timing: GPU nanoseconds, barriers and commands a repetition.
@@ -52,15 +288,13 @@ pub struct Sample {
     pub commands: f64,
     /// The pipelines the repetitions dispatched, with their statistics (empty unless [`crate::STATISTICS_ENV`] is set).
     pub pipelines: Vec<crate::PipelineStatistics>,
+    /// The pipelines the repetitions dispatched, with the units their multiply-adds run on.
+    pub units: Vec<(&'static str, Unit)>,
 }
 
 /// Measuring on one device: GPU time per repetition of recorded work, the per-dispatch floor beneath it, and the
 /// device's roofline, from built-in kernels.
-// Bench::check_matrix_shape's kernel and its buffers (A, B, C)
-const SHAPE_SOURCE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/shaders/checks/matrix_shape.comp"
-);
+// Bench::check_matrix's kernel's buffers (A, B, C)
 const SHAPE_BINDINGS: usize = 3;
 
 /// The operand types [`Bench::check_matrix_shape`] multiplies: int8 into int32, or f16 into f32.
@@ -71,11 +305,11 @@ pub enum MatrixOperands {
 }
 
 impl MatrixOperands {
-    // the operands' and the accumulator's component types
-    fn types(self) -> (vk::ComponentTypeKHR, vk::ComponentTypeKHR) {
+    // the operands' and the accumulator's types
+    fn elements(self) -> (Element, Element) {
         match self {
-            Self::Int8 => (vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32),
-            Self::F16 => (vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32),
+            Self::Int8 => (Element::I8, Element::I32),
+            Self::F16 => (Element::F16, Element::F32),
         }
     }
 }
@@ -89,18 +323,6 @@ pub enum ShapeCheck {
     Unlisted,
     /// It does not build or multiplies wrongly: why.
     Fails(String),
-}
-
-// an integer of magnitude below 2048 as f16 bits (exact)
-fn small_int_f16(v: i32) -> u16 {
-    if v == 0 {
-        return 0;
-    }
-    let sign = if v < 0 { 0x8000 } else { 0 };
-    let a = v.unsigned_abs();
-    let e = 31 - a.leading_zeros();
-    let mantissa = (a - (1 << e)) << (10 - e);
-    (sign | ((e + 15) << 10) | mantissa) as u16
 }
 
 pub struct Bench {
@@ -257,13 +479,26 @@ impl Bench {
         push_bytes: u32,
         name: impl Into<String>,
     ) -> Result<Arc<Pipeline>> {
+        self.pipeline_pinned(spirv, bindings, push_bytes, name, None)
+    }
+
+    fn pipeline_pinned(
+        &self,
+        spirv: Vec<u8>,
+        bindings: usize,
+        push_bytes: u32,
+        name: impl Into<String>,
+        subgroup: Option<u32>,
+    ) -> Result<Arc<Pipeline>> {
         let spirv: &'static [u8] = Box::leak(spirv.into_boxed_slice());
         let name: &'static str = Box::leak(name.into().into_boxed_str());
+        self.build(PipelineSpec::new(spirv, bindings, push_bytes, name).subgroup(subgroup))
+    }
+
+    // `spec`'s pipeline, destroyed with the bench
+    fn build(&self, spec: PipelineSpec) -> Result<Arc<Pipeline>> {
         let cache = PipelineCache::open(&self.device)?;
-        let built = cache.build_all(
-            &self.device,
-            &[PipelineSpec::new(spirv, bindings, push_bytes, name)],
-        );
+        let built = cache.build_all(&self.device, &[spec]);
         cache.finish(&self.device);
         let pipeline = Arc::new(built?.pop().expect("a pipeline a spec"));
         self.variants
@@ -284,59 +519,76 @@ impl Bench {
         n: u32,
         k: u32,
     ) -> Result<ShapeCheck> {
+        let (operand, accumulator) = operands.elements();
+        self.check_matrix(operand, accumulator, [m, n, k])
+    }
+
+    /// [`Self::check_matrix_shape`] for any operand and accumulator types, `shape` being m, n, k.
+    pub fn check_matrix(
+        &self,
+        operand: Element,
+        accumulator: Element,
+        shape: [u32; 3],
+    ) -> Result<ShapeCheck> {
         let features = self.device.features();
         if !features.cooperative_matrix {
             return Ok(ShapeCheck::Fails("no cooperative matrices".into()));
         }
-        if operands == MatrixOperands::Int8 && !features.shader_int8 {
-            return Ok(ShapeCheck::Fails("no int8 shader arithmetic".into()));
+        let enabled = match operand {
+            Element::I8 | Element::U8 => features.shader_int8,
+            Element::Bf16 => features.bfloat16_matrix,
+            Element::E4m3 | Element::E5m2 => features.float8_matrix,
+            _ => true,
+        };
+        if !enabled {
+            return Ok(ShapeCheck::Fails(format!("no {operand} shader arithmetic")));
         }
-        let (operand, accumulator) = operands.types();
+        let [m, n, k] = shape;
         let listed = self.device.cooperative_matrix_shapes().iter().any(|p| {
             (p.m, p.n, p.k) == (m, n, k)
-                && (p.a, p.b) == (operand, operand)
-                && (p.c, p.result) == (accumulator, accumulator)
+                && Element::from_component(p.a) == Some(operand)
+                && Element::from_component(p.b) == Some(operand)
+                && Element::from_component(p.c) == Some(accumulator)
+                && Element::from_component(p.result) == Some(accumulator)
                 && p.scope == vk::ScopeKHR::SUBGROUP
         });
-        let source = std::path::Path::new(SHAPE_SOURCE);
-        let (m_s, n_s, k_s) = (m.to_string(), n.to_string(), k.to_string());
-        let subgroup = self.device.subgroup_size().to_string();
-        let mut defines = vec![
-            ("M", m_s.as_str()),
-            ("N", n_s.as_str()),
-            ("K", k_s.as_str()),
-        ];
-        defines.push(("SUBGROUP", subgroup.as_str()));
-        if operands == MatrixOperands::Int8 {
-            defines.push(("INT8", ""));
-        }
-        let spirv = match compile(source, &defines) {
-            Ok(spirv) => spirv,
-            Err(err) => return Ok(ShapeCheck::Fails(format!("compile: {err}"))),
+        let Some((check, _)) = matrix_kernels(operand, accumulator) else {
+            return Ok(ShapeCheck::Fails(format!(
+                "not built: the build's glslc cannot compile {operand} matrices"
+            )));
         };
-        let name = format!("{operands:?} {m}x{n}x{k}");
-        let pipeline = match self.pipeline(spirv, SHAPE_BINDINGS, 0, name) {
+        let name = format!("{operand}>{accumulator} {m}x{n}x{k}");
+        let width = self.matrix_subgroup();
+        let pipeline = match self.matrix_pipeline(check, [m, n, k, width], SHAPE_BINDINGS, 0, name)
+        {
             Ok(pipeline) => pipeline,
             Err(err) => return Ok(ShapeCheck::Fails(format!("pipeline: {err}"))),
         };
         let (m, n, k) = (m as usize, n as usize, k as usize);
-        // small integers, exact as int8 and f16 and in their sums
-        let a: Vec<i32> = (0..m * k).map(|i| (i * 7 + 3) as i32 % 15 - 7).collect();
-        let b: Vec<i32> = (0..k * n).map(|i| (i * 5 + 1) as i32 % 13 - 6).collect();
-        let pack = |values: &[i32]| -> Vec<u8> {
-            match operands {
-                MatrixOperands::Int8 => values.iter().map(|&v| v as i8 as u8).collect(),
-                MatrixOperands::F16 => values
-                    .iter()
-                    .flat_map(|&v| small_int_f16(v).to_le_bytes())
-                    .collect(),
+        // small integers, exact in every operand type and in their sums
+        let signed = !matches!(operand, Element::U8);
+        let value = |i: usize| -> i32 {
+            if signed {
+                (i * 7 + 3) as i32 % 9 - 4
+            } else {
+                (i * 7 + 3) as i32 % 5
             }
         };
+        let a: Vec<i32> = (0..m * k).map(value).collect();
+        let b: Vec<i32> = (0..k * n).map(|i| value(i * 5 + 1)).collect();
+        let pack = |values: &[i32], element: Element| -> Vec<u8> {
+            let width = element.bits() as usize / 8;
+            values
+                .iter()
+                .flat_map(|&v| element.small_int_bits(v).to_le_bytes()[..width].to_vec())
+                .collect()
+        };
         let (a_buf, b_buf) = (
-            Buffer::with_bytes(&self.device, &pack(&a))?,
-            Buffer::with_bytes(&self.device, &pack(&b))?,
+            Buffer::with_bytes(&self.device, &pack(&a, operand))?,
+            Buffer::with_bytes(&self.device, &pack(&b, operand))?,
         );
-        let c_buf = Buffer::new(&self.device, m * n * 4)?;
+        let out_width = accumulator.bits() as usize / 8;
+        let c_buf = Buffer::new(&self.device, m * n * out_width)?;
         self.device.submit(|r| {
             pipeline.dispatch(
                 r,
@@ -346,19 +598,18 @@ impl Bench {
             );
             Ok(())
         })?;
-        let mut out = vec![0u8; m * n * 4];
+        let mut out = vec![0u8; m * n * out_width];
         c_buf.read_into(&mut out)?;
-        let got: Vec<i64> = out
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&word| match operands {
-                MatrixOperands::Int8 => i64::from(i32::from_le_bytes(word)),
-                MatrixOperands::F16 => f32::from_le_bytes(word) as i64,
+        let got: Vec<f64> = out
+            .chunks_exact(out_width)
+            .map(|bytes| {
+                let mut word = [0u8; 4];
+                word[..out_width].copy_from_slice(bytes);
+                accumulator.decode(u32::from_le_bytes(word))
             })
             .collect();
-        let want = |r: usize, c: usize| -> i64 {
-            (0..k).map(|j| i64::from(a[r * k + j] * b[j * n + c])).sum()
+        let want = |r: usize, c: usize| -> f64 {
+            (0..k).map(|j| f64::from(a[r * k + j] * b[j * n + c])).sum()
         };
         let wrong: Vec<(usize, usize)> = (0..m * n)
             .map(|i| (i / n, i % n))
@@ -378,6 +629,37 @@ impl Bench {
         } else {
             ShapeCheck::Unlisted
         })
+    }
+
+    fn matrix_subgroup(&self) -> u32 {
+        self.device
+            .features()
+            .matrix_subgroup
+            .unwrap_or_else(|| self.device.subgroup_size())
+    }
+
+    // a built-in matrix kernel's pipeline with its specialization constants (m, n, k, workgroup width), its subgroups
+    // pinned to the matrix kernels' width where the device needs that
+    fn matrix_pipeline(
+        &self,
+        spirv: &'static [u8],
+        constants: [u32; 4],
+        bindings: usize,
+        push_bytes: u32,
+        name: String,
+    ) -> Result<Arc<Pipeline>> {
+        let pin = self
+            .device
+            .features()
+            .subgroup_pinned
+            .then(|| self.matrix_subgroup());
+        let name: &'static str = Box::leak(name.into_boxed_str());
+        let constants: &'static [u32] = Box::leak(Box::new(constants));
+        self.build(
+            PipelineSpec::new(spirv, bindings, push_bytes, name)
+                .subgroup(pin)
+                .constants(constants),
+        )
     }
 
     /// Runs work until the GPU's clocks leave their idle state (by `telemetry`, up to a few seconds), or for half a
@@ -433,6 +715,7 @@ impl Bench {
         rep: &mut dyn FnMut(&Recorder<'_>, usize) -> Result<()>,
     ) -> Result<Sample> {
         let counts = self.device.record(|r| {
+            r.track_units();
             r.reset_timer(&self.timer);
             for i in 0..warmup {
                 rep(r, i)?;
@@ -451,7 +734,12 @@ impl Bench {
             r.mark(&self.timer, 1);
             // the warmups dispatch what the reps do, so every pipeline noted is the reps'
             let pipelines = r.pipelines();
-            Ok((end.0 - start.0, end.1 - start.1, pipelines, within))
+            Ok((
+                end.0 - start.0,
+                end.1 - start.1,
+                (pipelines, r.units()),
+                within,
+            ))
         })?;
         self.device.synchronize()?;
         let per = reps.max(1) as f64;
@@ -460,7 +748,8 @@ impl Bench {
             barriers: counts.0 as f64 / per,
             barriers_within: counts.3 as f64,
             commands: counts.1 as f64 / per,
-            pipelines: counts.2,
+            pipelines: counts.2.0,
+            units: counts.2.1,
         })
     }
 
@@ -478,18 +767,28 @@ impl Bench {
     /// The device's copy and read bandwidth and FMA rate, measured on buffers far past its caches.
     pub fn roofline(&self) -> Result<Roofline> {
         if let Some(roofline) = self.roofline.get() {
-            return Ok(*roofline);
+            return Ok(roofline.clone());
         }
         self.warm_up(&crate::Telemetry::new(&self.device))?;
         let measured = self.measure_roofline()?;
-        Ok(*self.roofline.get_or_init(|| measured))
+        Ok(self.roofline.get_or_init(|| measured).clone())
+    }
+
+    // a peak's time: the fastest of `PEAK_ROUNDS` timings, so a transient (a clock dip, another process's burst)
+    // lowers no peak
+    fn fastest(&self, mut rep: impl FnMut(&Recorder<'_>, usize) -> Result<()>) -> Result<f64> {
+        let mut best = f64::INFINITY;
+        for _ in 0..PEAK_ROUNDS {
+            best = best.min(self.time(ROOFLINE_WARMUP, ROOFLINE_REPS, &mut rep)?);
+        }
+        Ok(best)
     }
 
     fn measure_roofline(&self) -> Result<Roofline> {
         let src = Arc::new(Buffer::new(&self.device, READ_BYTES)?);
         let dst = Arc::new(Buffer::new(&self.device, COPY_BYTES)?);
         let words = |bytes: usize| (bytes / 16) as u32;
-        let copy_ns = self.time(ROOFLINE_WARMUP, ROOFLINE_REPS, |r, _| {
+        let copy_ns = self.fastest(|r, _| {
             let count = words(COPY_BYTES);
             self.copy.dispatch(
                 r,
@@ -499,7 +798,7 @@ impl Bench {
             );
             Ok(())
         })?;
-        let read_ns = self.time(ROOFLINE_WARMUP, ROOFLINE_REPS, |r, _| {
+        let read_ns = self.fastest(|r, _| {
             let push = [words(READ_BYTES), NEVER];
             self.read.dispatch(
                 r,
@@ -509,22 +808,186 @@ impl Bench {
             );
             Ok(())
         })?;
-        let fma_ns = self.time(ROOFLINE_WARMUP, ROOFLINE_REPS, |r, _| {
+        let fma_ns = self.fastest(|r, _| {
             let push = [FMA_ITERATIONS, f32::from_bits(NEVER).to_bits()];
             self.fma
                 .dispatch(r, &[dst.buffer], &push_bytes(&push), [FMA_GROUPS, 1, 1]);
             Ok(())
         })?;
-        drop((src, dst));
         let threads = f64::from(FMA_GROUPS * WORKGROUP);
+        let per_thread = |ns: f64, ops: f64| threads * f64::from(FMA_ITERATIONS) * ops / ns / 1e3;
+        let scalar = |spirv: &[u8], name: &str| -> Result<Option<f64>> {
+            let Ok(pipeline) = self.pipeline(spirv.to_vec(), 1, 8, name) else {
+                return Ok(None);
+            };
+            let ns = self.fastest(|r, _| {
+                let push = [FMA_ITERATIONS, NEVER];
+                pipeline.dispatch(r, &[dst.buffer], &push_bytes(&push), [FMA_GROUPS, 1, 1]);
+                Ok(())
+            })?;
+            Ok(Some(ns))
+        };
+        let f16_fma_tflops = if self.device.features().shader_float16 {
+            scalar(shaders::FMA_F16, "bench_fma_f16")?
+                .map(|ns| per_thread(ns, FMA_FLOPS_PER_ITERATION))
+        } else {
+            None
+        };
+        let dot_tops =
+            scalar(shaders::DOT, "bench_dot")?.map(|ns| per_thread(ns, DOT_OPS_PER_ITERATION));
+        drop((src, dst));
         Ok(Roofline {
             copy_gbps: 2.0 * COPY_BYTES as f64 / copy_ns,
             read_gbps: READ_BYTES as f64 / read_ns,
-            fma_tflops: threads * f64::from(FMA_ITERATIONS) * FMA_FLOPS_PER_ITERATION
-                / fma_ns
-                / 1e3,
+            fma_tflops: per_thread(fma_ns, FMA_FLOPS_PER_ITERATION),
+            f16_fma_tflops,
+            dot_tops,
+            matrix: self.measure_matrix_units()?,
+            host: self.measure_host()?,
         })
     }
+
+    // each operand and accumulator pair the driver lists at subgroup scope, on its largest shape, checked then timed
+    fn measure_matrix_units(&self) -> Result<Vec<MatrixPeak>> {
+        if !self.device.features().cooperative_matrix {
+            return Ok(Vec::new());
+        }
+        let mut largest: std::collections::BTreeMap<(Element, Element), [u32; 3]> =
+            std::collections::BTreeMap::new();
+        for p in self.device.cooperative_matrix_shapes() {
+            let (Some(a), Some(b), Some(c), Some(result)) = (
+                Element::from_component(p.a),
+                Element::from_component(p.b),
+                Element::from_component(p.c),
+                Element::from_component(p.result),
+            ) else {
+                continue;
+            };
+            if a != b || c != result || p.scope != vk::ScopeKHR::SUBGROUP {
+                continue;
+            }
+            let shape = largest.entry((a, c)).or_insert([p.m, p.n, p.k]);
+            if p.m * p.n * p.k > shape.iter().product() {
+                *shape = [p.m, p.n, p.k];
+            }
+        }
+        let mut peaks = Vec::with_capacity(largest.len());
+        for ((operand, accumulator), shape) in largest {
+            let rate = match self.check_matrix(operand, accumulator, shape)? {
+                ShapeCheck::Fails(why) => Err(why),
+                _ => self.time_matrix_unit(operand, accumulator, shape)?,
+            };
+            peaks.push(MatrixPeak {
+                unit: Unit::Matrix {
+                    operand,
+                    accumulator,
+                },
+                shape,
+                rate,
+            });
+        }
+        Ok(peaks)
+    }
+
+    // a matrix unit's rate, or why its peak kernel did not build
+    fn time_matrix_unit(
+        &self,
+        operand: Element,
+        accumulator: Element,
+        shape: [u32; 3],
+    ) -> Result<std::result::Result<f64, String>> {
+        let Some((_, peak)) = matrix_kernels(operand, accumulator) else {
+            return Ok(Err(format!(
+                "not built: the build's glslc cannot compile {operand} matrices"
+            )));
+        };
+        let [m, n, k] = shape;
+        let width = MATRIX_SUBGROUPS * self.matrix_subgroup();
+        let built = self.matrix_pipeline(
+            peak,
+            [m, n, k, width],
+            1,
+            12,
+            format!("bench_matrix {operand}>{accumulator}"),
+        );
+        let pipeline = match built {
+            Ok(pipeline) => pipeline,
+            Err(err) => return Ok(Err(format!("peak kernel: {err}"))),
+        };
+        let invocations = MATRIX_GROUPS * MATRIX_SUBGROUPS * self.matrix_subgroup();
+        let out = Buffer::new(&self.device, invocations as usize * 4)?;
+        let value = if operand.is_integer() {
+            1.0
+        } else {
+            MATRIX_FLOAT_VALUE
+        };
+        let push = push_bytes(&[MATRIX_ITERATIONS, NEVER, value.to_bits()]);
+        let ns = self.fastest(|r, _| {
+            pipeline.dispatch(r, &[out.buffer], &push, [MATRIX_GROUPS, 1, 1]);
+            Ok(())
+        })?;
+        let macs = f64::from(MATRIX_GROUPS * MATRIX_SUBGROUPS * MATRIX_CHAINS)
+            * f64::from(MATRIX_ITERATIONS)
+            * shape.iter().map(|&v| f64::from(v)).product::<f64>();
+        Ok(Ok(2.0 * macs / ns / 1e3))
+    }
+
+    // the bus both ways, a shader reading host memory, and a host thread's copies
+    fn measure_host(&self) -> Result<HostPeaks> {
+        let host = Buffer::host(&self.device, TRANSFER_BYTES)?;
+        let local = Buffer::new(&self.device, TRANSFER_BYTES)?;
+        let bytes = TRANSFER_BYTES as u64;
+        let upload_ns = self.fastest(|r, _| {
+            r.copy(host.buffer, 0, local.buffer, 0, bytes);
+            Ok(())
+        })?;
+        // read while the transfers keep the link out of its idle speed
+        let link = self.device.pci_address().and_then(Link::read);
+        let download_ns = self.fastest(|r, _| {
+            r.copy(local.buffer, 0, host.buffer, 0, bytes);
+            Ok(())
+        })?;
+        let shader_read_ns = self.fastest(|r, _| {
+            let push = [(TRANSFER_BYTES / 16) as u32, NEVER];
+            self.read.dispatch(
+                r,
+                &[host.buffer, local.buffer],
+                &push_bytes(&push),
+                [STREAM_GROUPS, 1, 1],
+            );
+            Ok(())
+        })?;
+        drop((host, local));
+        let src = vec![1u8; HOST_COPY_BYTES];
+        let mut dst = vec![0u8; HOST_COPY_BYTES];
+        let mut best = f64::INFINITY;
+        for _ in 0..HOST_COPY_RUNS {
+            let start = std::time::Instant::now();
+            dst.copy_from_slice(std::hint::black_box(&src));
+            std::hint::black_box(&dst);
+            best = best.min(start.elapsed().as_nanos() as f64);
+        }
+        Ok(HostPeaks {
+            upload_gbps: TRANSFER_BYTES as f64 / upload_ns,
+            download_gbps: TRANSFER_BYTES as f64 / download_ns,
+            shader_read_gbps: TRANSFER_BYTES as f64 / shader_read_ns,
+            memcpy_gbps: HOST_COPY_BYTES as f64 / best,
+            threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            link,
+        })
+    }
+}
+
+// the built-in check and peak kernels for `operand` into `accumulator`, where the build compiled them
+fn matrix_kernels(
+    operand: Element,
+    accumulator: Element,
+) -> Option<(&'static [u8], &'static [u8])> {
+    let (operand, accumulator) = (operand.to_string(), accumulator.to_string());
+    shaders::MATRIX
+        .iter()
+        .find(|(o, a, ..)| *o == operand && *a == accumulator)
+        .map(|&(_, _, check, peak)| (check, peak))
 }
 
 fn push_bytes(words: &[u32]) -> Vec<u8> {
@@ -864,10 +1327,15 @@ mod tests {
         Ok(())
     }
 
-    // the device's peaks are positive and in the range of any GPU, and a dispatch's floor is microseconds at most
+    // the device's peaks are positive and in the range of any GPU, every matrix unit the driver lists is measured or
+    // says why not, the host's side is measured, and a dispatch's floor is microseconds at most
     #[test]
     fn roofline_and_floor_measure_the_device() -> Result<()> {
-        let device = match Device::new() {
+        let options = crate::Options {
+            cooperative_matrix: Some(32),
+            ..Default::default()
+        };
+        let device = match Device::open(0, &options) {
             Ok(device) => device,
             Err(err) => {
                 eprintln!("skipping: {err}");
@@ -878,16 +1346,36 @@ mod tests {
         let roofline = bench.roofline()?;
         let floor = bench.floor(256)?;
         eprintln!(
-            "{}: copy {:.0} GB/s, read {:.0} GB/s, fma {:.1} TFLOP/s, floor {:.2} us a dispatch",
+            "{}: {roofline}\nfloor {:.2} us a dispatch",
             device.device_name(),
-            roofline.copy_gbps,
-            roofline.read_gbps,
-            roofline.fma_tflops,
             floor / 1e3
         );
         assert!(roofline.copy_gbps > 1.0 && roofline.copy_gbps < 100_000.0);
         assert!(roofline.read_gbps > 1.0 && roofline.read_gbps < 100_000.0);
         assert!(roofline.fma_tflops > 0.01 && roofline.fma_tflops < 10_000.0);
+        assert!(roofline.dot_tops.is_some_and(|t| t > 0.01 && t < 100_000.0));
+        let listed = device
+            .cooperative_matrix_shapes()
+            .iter()
+            .any(|p| p.scope == vk::ScopeKHR::SUBGROUP);
+        assert_eq!(
+            !roofline.matrix.is_empty(),
+            device.features().cooperative_matrix && listed
+        );
+        for m in &roofline.matrix {
+            if let Ok(rate) = m.rate {
+                assert!(rate > 0.01 && rate < 100_000.0, "{}: {rate}", m.unit);
+            }
+        }
+        let host = &roofline.host;
+        for gbps in [
+            host.upload_gbps,
+            host.download_gbps,
+            host.shader_read_gbps,
+            host.memcpy_gbps,
+        ] {
+            assert!(gbps > 0.1 && gbps < 100_000.0, "{host:?}");
+        }
         assert!(floor > 0.0 && floor < 1e5, "{floor} ns");
         Ok(())
     }

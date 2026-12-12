@@ -84,6 +84,8 @@ pub struct Outcome {
     pub error: Option<f64>,
     /// The pipelines it dispatched, with the driver's statistics (under [`crate::STATISTICS_ENV`]).
     pub pipelines: Vec<crate::PipelineStatistics>,
+    /// The pipelines it dispatched, with their units.
+    pub units: Vec<(&'static str, crate::Unit)>,
 }
 
 impl Outcome {
@@ -204,6 +206,7 @@ impl Bench {
                 commands: 0.0,
                 error: None,
                 pipelines: Vec::new(),
+                units: Vec::new(),
             })
             .collect();
         let mut states = Vec::new();
@@ -246,6 +249,7 @@ impl Bench {
                 (outcome.barriers, outcome.barriers_within, outcome.commands) =
                     (sample.barriers, sample.barriers_within, sample.commands);
                 outcome.pipelines = sample.pipelines;
+                outcome.units = sample.units;
                 if round == 0 {
                     outcome.error = variants[i]
                         .check
@@ -330,6 +334,7 @@ mod tests {
             commands: 0.0,
             error: None,
             pipelines: Vec::new(),
+            units: Vec::new(),
         }
     }
 

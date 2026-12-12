@@ -15,7 +15,16 @@ A Vulkan compute runtime for writing and measuring kernels, with the defaults CU
 - **Compiler statistics** per pipeline (`VK_KHR_pipeline_executable_properties`).
 - **Measuring** (the `bench` feature, whose built-in kernels need `glslc`): GPU time per repetition of recorded work in
   one command buffer (`Bench::time`, over a `Timer`), the per-dispatch floor beneath it (`Bench::floor`), and the
-  device's copy and read bandwidth and FMA rate (`Bench::roofline`).
+  hardware (`Bench::roofline`, each peak the fastest of three timings): the device's copy and read bandwidth; the rate
+  of each unit multiply-adds run on (f32 and f16 FMA, int8 dot products, and every operand and accumulator pair of
+  cooperative matrices the driver lists, each checked against a CPU product before it is timed, so a pair the driver
+  lists but computes wrongly shows why instead of a rate); and the host's side: copies over the bus both ways, a
+  shader's reads of host memory, one host thread's copies, and the PCIe link (Linux), with the host port's top speed,
+  which an older CPU's caps below a newer GPU's. `Roofline` prints as a report; `Roofline::bound` gives the least time
+  work of given multiply-adds and bytes can take on the fastest unit a sample's pipelines ran on (`Sample::units`).
+- **Units**: each pipeline names what its multiply-adds run on from its SPIR-V (`Pipeline::unit`): its cooperative
+  matrices' widest operand and accumulator types, else int8 dot products, else f32 FMA. The profile's planner and
+  `Bench::diagnose` read a kernel against that unit's peak.
 - **Comparing** (also `bench`): `Bench::compare` times variants in alternated rounds, checks each against a reference,
   runs break probes (a mutation its check must catch), logs clocks, temperature and what slowed them (`nvidia-smi` on
   NVIDIA), and flags variants recorded with different barriers, which can look faster for that alone, and variants
@@ -28,13 +37,16 @@ A Vulkan compute runtime for writing and measuring kernels, with the defaults CU
   its source), times them against the roofline and the dispatch floor, and names the limiter: dispatch, memory, latency
   on one access, or compute and occupancy. A kernel adds probes of its own work through `Subject::work_probes`
   (`("decode", "PROBE_NO_DEQUANT")`: a define that stubs out that work, leaving the accesses), named in the verdict
-  when theirs is the largest saving. A kernel that reads past the measured roofline gives the verdict "unknown" and a
-  problem: the roofline was measured slow, most often beside another process on the GPU.
+  when theirs is the largest saving. With `Subject::macs` its multiply-adds are read against its unit's peak: compute
+  bound from 75% of it, else "occupancy or issue" where no access costs much. A kernel that reads past the measured
+  roofline, or computes past its unit's peak, gives the verdict "unknown": the roofline was measured slow (most often
+  beside another process on the GPU), or its declared work or unit is wrong.
 - **Matrix shapes**: `Device::cooperative_matrix_shapes` lists every cooperative-matrix multiply the driver offers
   (sizes, component types, scope), as kernels are written per shape and the shapes differ by vendor and driver;
   `Device::cooperative_matrix_flexible_shapes` lists NVIDIA's cooperative matrix 2 granularities.
-  `Bench::check_matrix_shape` multiplies int8 or f16 matrices of any shape on one subgroup against a CPU reference and
-  says whether the driver lists it: `Listed`, `Unlisted` (it works anyway, outside the spec) or `Fails` (with why). A
+  `Bench::check_matrix` (`check_matrix_shape` for int8 and f16) multiplies matrices of any listed operand and
+  accumulator types (f16, bf16, fp8, int8; the newer types need a `glslc` that knows them) and any shape on one subgroup
+  against a CPU reference and says whether the driver lists it: `Listed`, `Unlisted` (it works anyway, outside the spec) or `Fails` (with why). A
   driver may build a shape it does not list and compute nothing: RTX 3090, driver 620.70.10, int8 16x8x16 returns
   zeros.
 - **Warm clocks**: timings start from a warm-up that runs until the memory clock leaves idle (by `nvidia-smi` on NVIDIA,
@@ -112,7 +124,7 @@ counters per dispatch.
 
 | Variable | Effect |
 |---|---|
-| `VULKAN_KIT_PROFILE` | GPU time per kernel, printed every 5 s, with copies, updates and fills as rows of their own, the bytes the host read back and uploaded (a count and the largest), and device memory allocated and freed, waits on a batch for room and the most held (a working set past the room beside the long-lived buffers churns through these every window while its kernels look fine); `batches` times whole batches only. Its planner reads only rows whose op declared its work (`Recorder::profile_shape`'s multiply-adds, `Recorder::profile_bytes`). A dispatch's time is how far it moved the stream's end, so one that ran beside its predecessor (no barrier between) shows only what it added, and its row gives no rate |
+| `VULKAN_KIT_PROFILE` | GPU time per kernel, printed every 5 s, with copies, updates and fills as rows of their own, the bytes the host read back and uploaded (a count and the largest), and device memory allocated and freed, waits on a batch for room and the most held (a working set past the room beside the long-lived buffers churns through these every window while its kernels look fine); `batches` times whole batches only. Opening the device prints the hardware report (`Roofline`). Its planner reads only rows whose op declared its work (`Recorder::profile_shape`'s multiply-adds, `Recorder::profile_bytes`, and `Recorder::profile_host_bytes` for what it reads from host memory over the bus), each against its pipeline's unit: a compute-bound row names a faster unit for its work where one is 1.2x its own (a wider-accumulator matrix kernel the narrower accumulator, an FMA kernel the matrices), a row faster than its bound is flagged (its declared work or unit is wrong), and the host transfers read against the measured bus rates. A dispatch's time is how far it moved the stream's end, so one that ran beside its predecessor (no barrier between) shows only what it added, and its row gives no rate |
 | `VULKAN_KIT_HOST_PHASES` | Host recording time per phase, printed every 5 s; `alloc` with its parts: waiting on batches for room, freeing idle buffers, new device memory |
 | `VULKAN_KIT_LABELS` | A debug label per dispatch, named after its pipeline, for an external GPU profiler |
 | `VULKAN_KIT_CAPTURE_TRACE` | Print each host upload or wait inside a capture with its backtrace |

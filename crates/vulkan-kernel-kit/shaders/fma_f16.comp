@@ -1,0 +1,27 @@
+#version 450
+// `iterations` rounds of independent packed f16 multiply-adds per thread, in registers: the device's f16 FMA rate
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 256) in;
+layout(binding = 0) writeonly buffer Dst { float dst[]; };
+layout(push_constant) uniform Push { uint iterations; float never; } pc;
+const uint CHAINS = 16;
+void main() {
+    f16vec4 acc[CHAINS];
+    float16_t seed = float16_t(gl_GlobalInvocationID.x & 7u);
+    for (uint c = 0; c < CHAINS; c++) {
+        acc[c] = f16vec4(seed + float16_t(c));
+    }
+    f16vec4 m = f16vec4(0.999), a = f16vec4(0.001);
+    for (uint i = 0; i < pc.iterations; i++) {
+        for (uint c = 0; c < CHAINS; c++) {
+            acc[c] = fma(acc[c], m, a);
+        }
+    }
+    f16vec4 sum = f16vec4(0.0);
+    for (uint c = 0; c < CHAINS; c++) {
+        sum += acc[c];
+    }
+    if (float(sum.x + sum.y + sum.z + sum.w) == pc.never) {
+        dst[gl_GlobalInvocationID.x] = float(sum.x);
+    }
+}

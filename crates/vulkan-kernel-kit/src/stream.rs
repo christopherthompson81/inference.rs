@@ -196,9 +196,12 @@ const IDLE_BUCKETS_US: [f64; 3] = [10.0, 100.0, 1000.0];
 #[derive(Clone)]
 pub(crate) struct Profiled {
     pub(crate) kernel: &'static str,
+    pub(crate) unit: crate::Unit,
     pub(crate) shape: Option<(String, u64)>,
     // the bytes it reads and writes, as its op estimated them (0: undeclared)
     pub(crate) bytes: u64,
+    // of what it reads, the bytes in host memory, over the bus
+    pub(crate) host_bytes: u64,
     // whether it waited on a barrier: a step of the stream's dependency chain
     pub(crate) waited: bool,
     // host ns since the recording thread's previous profiled dispatch: what it did to get to this one
@@ -240,6 +243,20 @@ impl TransferCount {
             self.count.swap(0, Relaxed),
             self.largest.swap(0, Relaxed),
         )
+    }
+
+    // `take`'s, with the time its bytes take over a bus at `gbps` (unmeasured: 0)
+    fn take_over(&self, gbps: f64) -> String {
+        let bytes = self.bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let taken = self.take();
+        if gbps > 0.0 && bytes > 0 {
+            format!(
+                "{taken}, {:.1} ms at {gbps:.1} GB/s",
+                bytes as f64 / gbps / 1e6
+            )
+        } else {
+            taken
+        }
     }
 
     // "N MB in K (largest L MB)", the window's, reset
@@ -429,21 +446,84 @@ impl Drop for PhaseTimer {
 // leading to them
 #[derive(Clone, Copy, Default)]
 pub(crate) struct KernelStats {
+    pub(crate) unit: crate::Unit,
     pub(crate) count: u64,
     pub(crate) ns: f64,
     pub(crate) macs: u64,
     pub(crate) bytes: u64,
+    pub(crate) host_bytes: u64,
     pub(crate) waited: u64,
     pub(crate) host: f64,
 }
 
-/// The device's peaks the profile's planner reads each kernel against: read bandwidth, FMA rate and the GPU time a
-/// dependent dispatch costs doing nothing.
-#[derive(Clone, Copy, Debug)]
+/// The device's peaks the profile's planner reads each kernel against: read bandwidth (of its own memory and of host
+/// memory over the bus), the rate of each unit multiply-adds run on, and the GPU time a dependent dispatch costs doing
+/// nothing.
+#[derive(Clone, Debug, Default)]
 pub struct Peaks {
     pub read_gbps: f64,
+    /// A shader's reads of host memory, in GB/s (0: unmeasured).
+    pub host_read_gbps: f64,
+    /// Copies to and from host memory over the bus, in GB/s (0: unmeasured).
+    pub upload_gbps: f64,
+    pub download_gbps: f64,
     pub fma_tflops: f64,
+    /// int8 dot products, two operations a multiply-add, in TOPS (0: unmeasured).
+    pub dot_tops: f64,
+    /// Each matrix unit that multiplies correctly, with its rate in TFLOPS (TOPS for integers).
+    pub matrix: Vec<(crate::Unit, f64)>,
     pub floor_ns: f64,
+}
+
+impl Peaks {
+    /// The rate `unit` multiply-adds at, in TFLOPS, where measured.
+    pub fn compute(&self, unit: crate::Unit) -> Option<f64> {
+        match unit {
+            crate::Unit::Fma => Some(self.fma_tflops),
+            crate::Unit::Dot => (self.dot_tops > 0.0).then_some(self.dot_tops),
+            crate::Unit::Matrix { .. } => self
+                .matrix
+                .iter()
+                .find(|(u, _)| *u == unit)
+                .map(|&(_, rate)| rate),
+            crate::Unit::Transfer => None,
+        }
+    }
+
+    // the fastest matrix unit `unit`'s work could move to (same operands for a matrix kernel, a float one for f32 FMA),
+    // where it is `PLAN_FASTER` times `rate` or more
+    fn faster(&self, unit: crate::Unit, rate: f64) -> Option<(crate::Unit, f64)> {
+        self.matrix
+            .iter()
+            .filter(|(u, _)| match (unit, u) {
+                (
+                    crate::Unit::Matrix { operand, .. },
+                    crate::Unit::Matrix { operand: other, .. },
+                ) => operand == *other,
+                (crate::Unit::Fma, crate::Unit::Matrix { operand, .. }) => !operand.is_integer(),
+                _ => false,
+            })
+            .copied()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|&(_, best)| best >= PLAN_FASTER * rate)
+    }
+}
+
+impl std::fmt::Display for Peaks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "read {:.0} GB/s", self.read_gbps)?;
+        if self.host_read_gbps > 0.0 {
+            write!(f, ", host memory {:.1} GB/s", self.host_read_gbps)?;
+        }
+        write!(f, ", f32 FMA {:.1} TFLOPS", self.fma_tflops)?;
+        if self.dot_tops > 0.0 {
+            write!(f, ", int8 dot {:.0} TOPS", self.dot_tops)?;
+        }
+        for (unit, rate) in &self.matrix {
+            write!(f, ", {unit} {rate:.0}")?;
+        }
+        write!(f, ", floor {:.1} us", self.floor_ns / 1e3)
+    }
 }
 
 // rows the planner lists, by time lost
@@ -452,6 +532,10 @@ const PLAN_ROWS: usize = 12;
 const PLAN_FLOOR_BOUND: f64 = 2.0;
 // a dispatch whose work bound is under this many floors reads too little to reach the roofline: fuse or batch it
 const PLAN_LATENCY_FLOORS: f64 = 4.0;
+// a row this many times faster than its bound beats it: its declared work or unit is wrong, or a peak was measured low
+const PLAN_PAST_BOUND: f64 = 1.1;
+// a unit this many times a compute-bound row's own is worth naming beside it
+const PLAN_FASTER: f64 = 1.2;
 // fusion runs the planner lists, by time a fused dispatch would save
 const FUSION_ROWS: usize = 8;
 
@@ -488,24 +572,39 @@ pub(crate) fn fusion_runs(
 pub(crate) struct PlanRow {
     pub(crate) kernel: &'static str,
     pub(crate) shape: String,
+    pub(crate) unit: crate::Unit,
     pub(crate) ns: f64,
     pub(crate) bound_ns: f64,
     pub(crate) limit: &'static str,
+    // its unit has no measured peak, so its compute was read against f32 FMA
+    pub(crate) unmeasured: bool,
+    // it ran faster than its bound allows (`PLAN_PAST_BOUND`)
+    pub(crate) past: bool,
+    // where compute bound: a faster unit for its work, and that unit's rate
+    pub(crate) faster: Option<(crate::Unit, f64)>,
 }
 
-/// The rows worth working on, most time lost first: each declared row against max(bytes / read bandwidth, flops / FMA
-/// rate) and a floor a dispatch; an undeclared row only where it sits within `PLAN_FLOOR_BOUND` floors a dispatch, its
-/// bound the floor (fuse it). Rows that did not all wait on a barrier have marginal times and are left out.
-pub(crate) fn plan(rows: &[((&'static str, String), KernelStats)], peaks: Peaks) -> Vec<PlanRow> {
+/// The rows worth working on, most time lost first: each declared row against max(bytes / read bandwidth, host bytes /
+/// host read bandwidth, flops / its unit's rate) and a floor a dispatch; an undeclared row only where it sits within
+/// `PLAN_FLOOR_BOUND` floors a dispatch, its bound the floor (fuse it). Rows that did not all wait on a barrier have
+/// marginal times and are left out.
+pub(crate) fn plan(rows: &[((&'static str, String), KernelStats)], peaks: &Peaks) -> Vec<PlanRow> {
     let mut plan: Vec<PlanRow> = rows
         .iter()
         .filter(|(_, k)| k.count > 0 && k.waited == k.count)
         .filter_map(|((kernel, shape), k)| {
             let floor = peaks.floor_ns * k.count as f64;
-            let memory = k.bytes as f64 / peaks.read_gbps;
-            let compute = 2.0 * k.macs as f64 / (peaks.fma_tflops * 1e3);
+            let host_gbps = if peaks.host_read_gbps > 0.0 {
+                peaks.host_read_gbps
+            } else {
+                peaks.read_gbps
+            };
+            let memory = (k.bytes as f64 / peaks.read_gbps).max(k.host_bytes as f64 / host_gbps);
+            let measured = peaks.compute(k.unit);
+            let rate = measured.unwrap_or(peaks.fma_tflops);
+            let compute = 2.0 * k.macs as f64 / (rate * 1e3);
             let near_floor = k.ns < PLAN_FLOOR_BOUND * floor;
-            let declared = k.bytes > 0 || k.macs > 0;
+            let declared = k.bytes > 0 || k.host_bytes > 0 || k.macs > 0;
             if !declared && !near_floor {
                 return None;
             }
@@ -523,9 +622,17 @@ pub(crate) fn plan(rows: &[((&'static str, String), KernelStats)], peaks: Peaks)
             Some(PlanRow {
                 kernel,
                 shape: shape.clone(),
+                unit: k.unit,
                 ns: k.ns,
                 bound_ns: bound.min(k.ns),
                 limit,
+                unmeasured: k.macs > 0 && measured.is_none(),
+                past: declared && k.ns * PLAN_PAST_BOUND < bound,
+                faster: if limit == "compute" {
+                    peaks.faster(k.unit, rate)
+                } else {
+                    None
+                },
             })
         })
         .collect();
@@ -592,14 +699,16 @@ impl Profile {
         for (i, d) in dispatches.iter().enumerate() {
             let (shape, macs) = d.shape.clone().unwrap_or_default();
             let entry = self.kernels.entry((d.kernel, shape)).or_default();
+            entry.unit = d.unit;
             entry.count += 1;
             entry.ns += ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
             entry.macs += macs;
             entry.bytes += d.bytes;
+            entry.host_bytes += d.host_bytes;
             entry.waited += u64::from(d.waited);
             entry.host += d.host;
         }
-        if let Some(peaks) = self.peaks {
+        if let Some(peaks) = &self.peaks {
             let timed: Vec<_> = dispatches
                 .iter()
                 .enumerate()
@@ -654,10 +763,14 @@ impl Profile {
                 idle / 1e6,
                 buckets.join(", ")
             );
+            let (download, upload) = self
+                .peaks
+                .as_ref()
+                .map_or((0.0, 0.0), |p| (p.download_gbps, p.upload_gbps));
             eprintln!(
                 "  host transfers: read back {}, uploaded {}",
-                READ_BACK.take(),
-                UPLOADED.take()
+                READ_BACK.take_over(download),
+                UPLOADED.take_over(upload)
             );
             eprintln!(
                 "  device memory: allocated {}, freed {}, {} waits on a batch for room, {:.1} MB held at most",
@@ -673,7 +786,7 @@ impl Profile {
                         / 1e6
                 }
             );
-            if let Some(peaks) = self.peaks {
+            if let Some(peaks) = &self.peaks {
                 print_plan(&plan(&rows, peaks), total, peaks);
                 let mut runs: Vec<_> = self.runs.drain().collect();
                 runs.sort_by(|a, b| b.1.2.total_cmp(&a.1.2));
@@ -710,28 +823,40 @@ impl Profile {
 }
 
 // the planner's rows: what each loses against its bound, and the share of the window's GPU time that is
-fn print_plan(plan: &[PlanRow], total_ns: f64, peaks: Peaks) {
+fn print_plan(plan: &[PlanRow], total_ns: f64, peaks: &Peaks) {
     let lost: f64 = plan.iter().map(|r| r.ns - r.bound_ns).sum();
     eprintln!(
-        "  planner (read {:.0} GB/s, {:.1} TFLOPS, floor {:.1} us): {:.1} ms of {:.1} ms above the bounds below",
-        peaks.read_gbps,
-        peaks.fma_tflops,
-        peaks.floor_ns / 1e3,
+        "  planner ({peaks}): {:.1} ms of {:.1} ms above the bounds below",
         lost / 1e6,
         total_ns / 1e6
     );
     for row in plan {
-        eprintln!(
-            "    {:<22} {:<36} {:>8.1} ms, {:>3.0}% of its {} bound, {:.1} ms lost ({:.1}% of the GPU time)",
-            row.kernel,
-            row.shape,
-            row.ns / 1e6,
-            100.0 * row.bound_ns / row.ns,
-            row.limit,
-            (row.ns - row.bound_ns) / 1e6,
-            100.0 * (row.ns - row.bound_ns) / total_ns
-        );
+        eprintln!("    {}", plan_line(row, total_ns));
     }
+}
+
+fn plan_line(row: &PlanRow, total_ns: f64) -> String {
+    let mut line = format!(
+        "{:<22} {:<36} {:>8.1} ms, {:>3.0}% of its {} bound ({}), {:.1} ms lost ({:.1}% of the GPU time)",
+        row.kernel,
+        row.shape,
+        row.ns / 1e6,
+        100.0 * row.bound_ns / row.ns,
+        row.limit,
+        row.unit,
+        (row.ns - row.bound_ns) / 1e6,
+        100.0 * (row.ns - row.bound_ns) / total_ns
+    );
+    if row.unmeasured {
+        line.push_str(&format!("; no {} peak, read against f32 FMA", row.unit));
+    }
+    if row.past {
+        line.push_str("; FASTER THAN ITS BOUND: check its declared work and unit");
+    }
+    if let Some((unit, rate)) = row.faster {
+        line.push_str(&format!("; {unit} peaks at {rate:.0}"));
+    }
+    line
 }
 
 // a row's rate, only where every dispatch waited on a barrier: one that did not may run beside its predecessor, and
@@ -1168,14 +1293,27 @@ mod tests {
     }
     use ash::vk::{self, Handle};
 
-    // 1000 GB/s, 10 TFLOPS, a 2 us floor: a matvec reading 1 GB in 2 ms is at half its bandwidth bound, a GEMM of 5e9
-    // multiply-adds in 2 ms at its compute bound, a tiny undeclared kernel at its floor; the rest are left out
+    // 1000 GB/s (20 over the bus), 10 TFLOPS of FMA and 40 / 80 of f16 matrices into f32 / f16, a 2 us floor: a
+    // matvec reading 1 GB in 2 ms is at half its bandwidth bound, a GEMM of 1e10 multiply-adds in 2 ms at its compute
+    // bound, as is a matrix GEMM four times that (with the f16 accumulator named), a read of 20 MB of host memory in
+    // 1.5 ms a third over its bus bound, an FMA kernel faster than its bound is flagged, a tiny undeclared kernel sits
+    // at its floor; the rest are left out
     #[test]
     fn the_planner_ranks_rows_by_time_above_their_bound() {
+        let f16_into = |accumulator| crate::Unit::Matrix {
+            operand: crate::Element::F16,
+            accumulator,
+        };
         let peaks = Peaks {
             read_gbps: 1000.0,
+            host_read_gbps: 20.0,
             fma_tflops: 10.0,
+            matrix: vec![
+                (f16_into(crate::Element::F32), 40.0),
+                (f16_into(crate::Element::F16), 80.0),
+            ],
             floor_ns: 2000.0,
+            ..Default::default()
         };
         let stats = |count: u64, ns: f64, macs: u64, bytes: u64, waited: u64| KernelStats {
             count,
@@ -1183,7 +1321,7 @@ mod tests {
             macs,
             bytes,
             waited,
-            host: 0.0,
+            ..Default::default()
         };
         let rows = [
             (
@@ -1204,21 +1342,104 @@ mod tests {
             ),
             // declared work under its floors yet 50 floors long: too little to read at the roofline, not dispatch bound
             (("slow_small", String::new()), stats(10, 1e6, 0, 1_000, 10)),
+            (
+                ("mma", String::new()),
+                KernelStats {
+                    unit: f16_into(crate::Element::F32),
+                    ..stats(1, 2e6, 40_000_000_000, 0, 1)
+                },
+            ),
+            (
+                ("host_kv", String::new()),
+                KernelStats {
+                    host_bytes: 20_000_000,
+                    ..stats(1, 1.5e6, 0, 0, 1)
+                },
+            ),
+            (("past", String::new()), stats(1, 2e6, 50_000_000_000, 0, 1)),
         ];
-        let plan = plan(&rows, peaks);
+        let plan = plan(&rows, &peaks);
         let got: Vec<_> = plan
             .iter()
-            .map(|r| (r.kernel, r.limit, (r.ns - r.bound_ns).round()))
+            .map(|r| {
+                (
+                    r.kernel,
+                    r.limit,
+                    (r.ns - r.bound_ns).round(),
+                    r.past,
+                    r.faster.map(|f| f.0),
+                )
+            })
             .collect();
         assert_eq!(
             got,
             [
-                ("matvec", "bandwidth", 1e6),
-                ("slow_small", "latency: fuse or batch", 980_000.0),
-                ("tiny", "dispatch: fuse", 100_000.0),
-                ("gemm", "compute", 1e6 - 1e6),
+                ("matvec", "bandwidth", 1e6, false, None),
+                (
+                    "slow_small",
+                    "latency: fuse or batch",
+                    980_000.0,
+                    false,
+                    None
+                ),
+                ("host_kv", "bandwidth", 500_000.0, false, None),
+                ("tiny", "dispatch: fuse", 100_000.0, false, None),
+                (
+                    "gemm",
+                    "compute",
+                    0.0,
+                    false,
+                    Some(f16_into(crate::Element::F16))
+                ),
+                (
+                    "mma",
+                    "compute",
+                    0.0,
+                    false,
+                    Some(f16_into(crate::Element::F16))
+                ),
+                (
+                    "past",
+                    "compute",
+                    0.0,
+                    true,
+                    Some(f16_into(crate::Element::F16))
+                ),
             ]
         );
+    }
+
+    // a SPIR-V scan names the unit: f16 matrices into f32 sums, an int8 dot product, else f32 FMA
+    #[test]
+    fn a_pipeline_names_its_unit_from_its_spirv() {
+        // OpTypeInt 32 1 (%1), OpTypeFloat 16 (%2), OpTypeFloat 32 (%3), OpConstant %1 %4 0 (use A), OpConstant %1 %5
+        // 2 (accumulator), OpTypeCooperativeMatrixKHR %6 %2 .. use %4, OpTypeCooperativeMatrixKHR %7 %3 .. use %5
+        let header = [0x0723_0203, 0x0001_0600, 0, 8, 0];
+        let words = |op: u32, operands: &[u32]| {
+            let mut w = vec![((operands.len() as u32 + 1) << 16) | op];
+            w.extend_from_slice(operands);
+            w
+        };
+        let mut matrix = header.to_vec();
+        matrix.extend(words(21, &[1, 32, 1]));
+        matrix.extend(words(22, &[2, 16]));
+        matrix.extend(words(22, &[3, 32]));
+        matrix.extend(words(43, &[1, 4, 0]));
+        matrix.extend(words(43, &[1, 5, 2]));
+        matrix.extend(words(4456, &[6, 2, 4, 4, 4, 4]));
+        matrix.extend(words(4456, &[7, 3, 4, 4, 4, 5]));
+        assert_eq!(
+            crate::Unit::of_spirv(&matrix),
+            crate::Unit::Matrix {
+                operand: crate::Element::F16,
+                accumulator: crate::Element::F32
+            }
+        );
+        let mut dot = header.to_vec();
+        dot.extend(words(21, &[1, 32, 1]));
+        dot.extend(words(4450, &[1, 2, 3, 3]));
+        assert_eq!(crate::Unit::of_spirv(&dot), crate::Unit::Dot);
+        assert_eq!(crate::Unit::of_spirv(&header), crate::Unit::Fma);
     }
 
     // 1e9 multiply-adds in 1 ms: 2 TFLOPS, given only while every dispatch waited
