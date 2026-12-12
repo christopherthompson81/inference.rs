@@ -2657,3 +2657,28 @@ layouts) for decode, a dequantized matmul for prompt passes. Speed and KLD again
 **Reading:** native FP8 is lossless and as fast at decode; prefill sits ~10% under Q8_0 (the dequantized matmul per
 chunk). Vulkan keeps Q8_0 for now: it is behind, not unable (the E4M3 decode is integer ops and a half multiply), so a
 native FP8 GEMV there is a follow-up.
+
+## Run 98 — 2026-12-11 20:26
+
+**Question:** where native FP8's prefill trails Q8_0 on Qwen3.6-35B-A3B-NVFP4 at 262K (Run 97: ~4,500 vs ~5,100 tok/s).
+
+**Command:** `nsys_pf.sh BIN TAG` (scratchpad): `nsys launch` the server, warm with one prefill of other text, trace
+three 20K-character prefills between `nsys start`/`stop`, export sqlite, sum CUPTI kernel time by name. Dead ends on
+the way: the `/opt` nsys 2024.6 first on PATH records no CUDA activity on this driver, and with the toolkit's 2026.5
+a trace ended by SIGINT to the server came out empty too (the session start/stop form flushes); the warm-up must read
+other text or the measured prompts hit the prefix cache (78K tok/s); the pre-#1234 Q8_0 binary no longer starts
+(its kernel libraries were rebuilt), so the comparison is by attribution, not a second trace.
+
+**Finding:**
+- 2,870 ms of kernels over the three prompts (~14K tokens). The FP8 linears (130 per forward, 1,220 MiB of E4M3) cost
+  ~600 ms of bf16 GEMM (cuBLAS/CUTLASS 16816) plus 135 ms of `dequant_fp8_blockwise_kernel` (1,560 launches, 12
+  forwards): 26% of the total. Q8_0 ran the same linears as int8 MMQ, twice the bf16 tensor rate on GA102.
+- The dequant was issue-bound: a 64-bit divide and modulo, two int divides and a scale load per value, byte loads and
+  2-byte stores. An 8-wide kernel (one 8-byte load, one scale, one 16-byte store, the GEMV's E4M3 decode, 32-bit
+  index math) for contiguous rows whose width and scale-block width are multiples of 8: 135 -> 57 ms, ~770 GB/s for
+  the 3 bytes a value moves (~82% of the 3090's peak). Prefill 4,480-4,507 -> 4,596-4,633 tok/s.
+- GPU idle in the traced window: 263 ms of 3,038, 140 ms of it in gaps over 1 ms (between requests).
+
+**Reading:** the dequant is now near its bandwidth floor; folding it into a W8A16 tensor-core GEMM would save at most
+the remaining ~2%. The rest of the gap to Q8_0 is bf16 against int8 tensor throughput, the price of keeping the
+weights exact (E4M3 has no lossless int8 form).
