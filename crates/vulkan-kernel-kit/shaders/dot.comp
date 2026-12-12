@@ -1,0 +1,27 @@
+#version 450
+// `iterations` rounds of independent packed int8 dot products (4 multiply-adds each) per thread, each feeding the next:
+// the device's int8 dot rate
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 256) in;
+layout(binding = 0) writeonly buffer Dst { int dst[]; };
+layout(push_constant) uniform Push { uint iterations; uint never; } pc;
+const uint CHAINS = 16;
+void main() {
+    int acc[CHAINS];
+    int y = int(gl_GlobalInvocationID.x * 0x01010101u ^ 0x5a5a5a5au);
+    for (uint c = 0; c < CHAINS; c++) {
+        acc[c] = int(gl_GlobalInvocationID.x + c);
+    }
+    for (uint i = 0; i < pc.iterations; i++) {
+        for (uint c = 0; c < CHAINS; c++) {
+            acc[c] += dotPacked4x8EXT(acc[c], y);
+        }
+    }
+    int sum = 0;
+    for (uint c = 0; c < CHAINS; c++) {
+        sum += acc[c];
+    }
+    if (uint(sum) == pc.never) {
+        dst[gl_GlobalInvocationID.x] = sum;
+    }
+}

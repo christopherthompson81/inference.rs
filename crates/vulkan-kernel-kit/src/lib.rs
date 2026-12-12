@@ -17,11 +17,12 @@ mod stream;
 #[cfg(feature = "bench")]
 mod telemetry;
 mod timer;
+mod units;
 
 #[cfg(feature = "bench")]
 pub use bench::{
-    Bench, GLSLC_ENV, MatrixOperands, Roofline, SLANGC_ENV, Sample, ShapeCheck, Target, compile,
-    compile_for,
+    Bench, GLSLC_ENV, HostPeaks, Link, MatrixOperands, MatrixPeak, Roofline, SLANGC_ENV, Sample,
+    ShapeCheck, Target, WorkBound, compile, compile_for,
 };
 pub use device::{
     CAPTURE_TRACE_ENV, Capture, Device, DeviceSummary, Features, FlexibleShape, MatrixShape,
@@ -29,7 +30,7 @@ pub use device::{
     constant_uploads, devices,
 };
 #[cfg(feature = "bench")]
-pub use diagnose::{Diagnosis, PROBES, Subject};
+pub use diagnose::{Compute, Diagnosis, PROBES, Subject};
 #[cfg(feature = "bench")]
 pub use harness::{Check, Compare, Comparison, Outcome, Rep, Variant};
 pub use memory::{
@@ -39,11 +40,13 @@ pub use memory::{
 pub use pipeline::{Pipeline, PipelineCache, PipelineSpec};
 pub use stats::{Executable, Statistic, StatisticsReport, pipeline_statistics};
 pub use stream::{
-    DISPATCHES_PER_SUBMIT, HOST_PHASES_ENV, LABELS_ENV, PROFILE_ENV, Retained, WORK_PER_SUBMIT,
+    DISPATCHES_PER_SUBMIT, HOST_PHASES_ENV, LABELS_ENV, PROFILE_ENV, Peaks, Retained,
+    WORK_PER_SUBMIT,
 };
 #[cfg(feature = "bench")]
 pub use telemetry::{GpuState, Telemetry};
 pub use timer::Timer;
+pub use units::{Element, Unit};
 
 pub use ash;
 pub use ash::vk;

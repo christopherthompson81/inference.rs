@@ -1,0 +1,60 @@
+#version 450
+// CHAINS independent AB into ACC multiply-adds a subgroup on one M x N x K shape, `iterations` rounds, operands and sums
+// in registers: a matrix unit's peak (Bench::roofline), built for each type pair. Writes only on a sum it never makes.
+// The shape and the workgroup's width (its subgroups) are specialization constants.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#ifdef BF16
+#extension GL_EXT_bfloat16 : require
+#endif
+#ifdef E4M3
+#extension GL_EXT_float_e4m3 : require
+#endif
+#ifdef E5M2
+#extension GL_EXT_float_e5m2 : require
+#endif
+
+layout(local_size_x_id = 3) in;
+layout(constant_id = 0) const uint M = 16;
+layout(constant_id = 1) const uint N = 16;
+layout(constant_id = 2) const uint K = 16;
+const uint CHAINS = 4;
+layout(std430, binding = 0) writeonly buffer Dst { uint dst[]; };
+layout(push_constant) uniform Push { uint iterations; uint never; float value; } pc;
+
+#define MAT_A coopmat<AB, gl_ScopeSubgroup, M, K, gl_MatrixUseA>
+#define MAT_B coopmat<AB, gl_ScopeSubgroup, K, N, gl_MatrixUseB>
+#define MAT_C coopmat<ACC, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>
+
+void main() {
+#ifdef INTEGER
+    AB v = AB(int(pc.value));
+#else
+    AB v = AB(pc.value);
+#endif
+    MAT_A a = MAT_A(v);
+    MAT_B b = MAT_B(v);
+    MAT_C acc[CHAINS];
+    // each chain starts apart, or the compiler merges chains that compute the same sums
+    for (uint c = 0; c < CHAINS; c++) {
+        acc[c] = MAT_C(ACC(c));
+    }
+    for (uint i = 0; i < pc.iterations; i++) {
+        for (uint c = 0; c < CHAINS; c++) {
+            acc[c] = coopMatMulAdd(a, b, acc[c]);
+        }
+    }
+    MAT_C sum = acc[0];
+    for (uint c = 1; c < CHAINS; c++) {
+        sum = sum + acc[c];
+    }
+    // every element feeds the test, or the compiler drops the instructions computing the others
+    ACC total = ACC(0);
+    for (int i = 0; i < sum.length(); i++) {
+        total += sum[i];
+    }
+    if (uint(total) == pc.never) {
+        dst[gl_GlobalInvocationID.x] = 1u;
+    }
+}

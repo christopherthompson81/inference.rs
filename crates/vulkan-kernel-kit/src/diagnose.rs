@@ -1,7 +1,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::{Bench, GpuState, Pipeline, Recorder, Result, Roofline, Telemetry, compile};
+use crate::{
+    Bench, GpuState, Pipeline, Recorder, Result, Roofline, Target, Telemetry, Unit, compile_for,
+};
 
 /// The probes a kernel opts into by honouring these defines in its source: each stubs out one kind of access, so the
 /// time it saves is what that access costs. Timing only; a probed kernel's results are wrong. A stub must stay
@@ -13,8 +15,9 @@ pub const PROBES: [(&str, &str); 3] = [
 ];
 
 const ROUNDS: usize = 3;
-// achieved share of the read roofline from which a kernel is bandwidth bound
+// achieved share of the read roofline from which a kernel is bandwidth bound, and of its unit's peak compute bound
 const MEMORY_BOUND: f64 = 0.75;
+const COMPUTE_BOUND: f64 = 0.75;
 // a share past this reads faster than the measured roofline allows: the roofline was measured slow (another process on
 // the GPU, a held-down clock), and every share read against it is wrong
 const PAST_ROOFLINE: f64 = 1.1;
@@ -32,11 +35,22 @@ pub struct Diagnosis {
     pub read_share: f64,
     /// The device's read bandwidth it was read against.
     pub read_gbps: f64,
+    /// Its multiply-adds' unit, their rate over its time against that unit's peak, and the peak (TFLOPS), where it
+    /// declared them and the unit was measured.
+    pub compute: Option<Compute>,
     /// Each probe's name and GPU nanoseconds.
     pub probes: Vec<(&'static str, f64)>,
     pub verdict: String,
     /// What makes its timings untrustworthy (a slowed or idle clock right after one).
     pub problems: Vec<String>,
+}
+
+/// A kernel's compute against its unit's peak.
+#[derive(Clone, Copy, Debug)]
+pub struct Compute {
+    pub unit: Unit,
+    pub share: f64,
+    pub peak_tflops: f64,
 }
 
 impl Diagnosis {
@@ -45,6 +59,7 @@ impl Diagnosis {
         floor_ns: f64,
         read_gbps: f64,
         read_share: f64,
+        compute: Option<Compute>,
         probes: Vec<(&'static str, f64)>,
     ) -> Self {
         let costliest = probes
@@ -61,6 +76,20 @@ impl Diagnosis {
             )
         } else if read_share >= MEMORY_BOUND {
             format!("memory: {:.0}% of the read roofline", 100.0 * read_share)
+        } else if let Some(c) = compute.filter(|c| c.share > PAST_ROOFLINE) {
+            format!(
+                "unknown: {:.0}% of its {} peak ({:.1} TFLOPS); check its declared multiply-adds and unit",
+                100.0 * c.share,
+                c.unit,
+                c.peak_tflops
+            )
+        } else if let Some(c) = compute.filter(|c| c.share >= COMPUTE_BOUND) {
+            format!(
+                "compute: {:.0}% of its {} peak ({:.1} TFLOPS); a faster unit or fewer multiply-adds",
+                100.0 * c.share,
+                c.unit,
+                c.peak_tflops
+            )
         } else {
             match costliest {
                 Some((name, saving))
@@ -78,11 +107,21 @@ impl Diagnosis {
                     100.0 * saving,
                     100.0 * read_share
                 ),
-                _ => format!(
-                    "compute or occupancy: no access costs {:.0}% of the time, at {:.0}% of the read roofline",
-                    100.0 * NOTABLE_SAVING,
-                    100.0 * read_share
-                ),
+                _ => match compute {
+                    Some(c) => format!(
+                        "occupancy or issue: no access costs {:.0}% of the time, at {:.0}% of the read roofline and \
+                         {:.0}% of its {} peak",
+                        100.0 * NOTABLE_SAVING,
+                        100.0 * read_share,
+                        100.0 * c.share,
+                        c.unit
+                    ),
+                    None => format!(
+                        "compute or occupancy: no access costs {:.0}% of the time, at {:.0}% of the read roofline",
+                        100.0 * NOTABLE_SAVING,
+                        100.0 * read_share
+                    ),
+                },
             }
         };
         Self {
@@ -90,6 +129,7 @@ impl Diagnosis {
             floor_ns,
             read_share,
             read_gbps,
+            compute,
             probes,
             verdict,
             problems: Vec::new(),
@@ -107,6 +147,15 @@ impl std::fmt::Display for Diagnosis {
             self.read_gbps,
             self.floor_ns / 1e3
         )?;
+        if let Some(c) = self.compute {
+            write!(
+                f,
+                ", {:.0}% of its {} peak ({:.1} TFLOPS)",
+                100.0 * c.share,
+                c.unit,
+                c.peak_tflops
+            )?;
+        }
         for (name, ns) in &self.probes {
             write!(
                 f,
@@ -127,10 +176,15 @@ impl std::fmt::Display for Diagnosis {
 pub struct Subject<'a> {
     pub source: &'a Path,
     pub defines: &'a [(&'a str, &'a str)],
+    /// The Vulkan version its builds compile for (1.3 for NV_cooperative_matrix2 kernels).
+    pub target: Target,
     pub bindings: usize,
     pub push_bytes: u32,
     /// The bytes a repetition reads, for its share of the roofline.
     pub bytes: usize,
+    /// The multiply-adds a repetition does, for its share of its unit's peak (the unit its SPIR-V names); 0 leaves
+    /// compute out.
+    pub macs: usize,
     pub warmup: usize,
     pub reps: usize,
     /// The kernel's own probes beside [`PROBES`], `(name, define)`, each stubbing out a kind of work (a decode, the
@@ -163,7 +217,7 @@ impl Bench {
             if !define.is_empty() {
                 defines.push((define, ""));
             }
-            let spirv = compile(subject.source, &defines)?;
+            let spirv = compile_for(subject.source, &defines, subject.target)?;
             let label = if probe.is_empty() {
                 name.clone()
             } else {
@@ -209,7 +263,24 @@ impl Bench {
             .map(|((probe, _), t)| (*probe, median(t)))
             .collect();
         let read_share = subject.bytes as f64 / ns / roofline.read_gbps;
-        let mut diagnosis = Diagnosis::new(ns, floor_ns, roofline.read_gbps, read_share, probes);
+        let unit = builds[0].1.unit();
+        let compute = roofline
+            .peaks(floor_ns)
+            .compute(unit)
+            .filter(|_| subject.macs > 0)
+            .map(|peak_tflops| Compute {
+                unit,
+                share: 2.0 * subject.macs as f64 / ns / 1e3 / peak_tflops,
+                peak_tflops,
+            });
+        let mut diagnosis = Diagnosis::new(
+            ns,
+            floor_ns,
+            roofline.read_gbps,
+            read_share,
+            compute,
+            probes,
+        );
         if read_share > PAST_ROOFLINE {
             problems.push(format!(
                 "it reads at {:.0}% of the measured read roofline ({:.0} GB/s): the roofline was measured slow",
@@ -231,9 +302,23 @@ mod tests {
     #[test]
     fn verdicts_follow_the_floor_the_roofline_and_the_probes() {
         let probes = |w, x, y| vec![("weights", w), ("activations", x), ("writes", y)];
-        let floor = Diagnosis::new(1500.0, 1000.0, 900.0, 0.1, probes(1400.0, 1400.0, 1400.0));
+        let floor = Diagnosis::new(
+            1500.0,
+            1000.0,
+            900.0,
+            0.1,
+            None,
+            probes(1400.0, 1400.0, 1400.0),
+        );
         assert!(floor.verdict.starts_with("dispatch"), "{}", floor.verdict);
-        let memory = Diagnosis::new(10_000.0, 1000.0, 900.0, 0.9, probes(5000.0, 9000.0, 9900.0));
+        let memory = Diagnosis::new(
+            10_000.0,
+            1000.0,
+            900.0,
+            0.9,
+            None,
+            probes(5000.0, 9000.0, 9900.0),
+        );
         assert!(memory.verdict.starts_with("memory"), "{}", memory.verdict);
         // a roofline measured beside another process: the kernel's share past it says nothing of the kernel
         let slow_roofline = Diagnosis::new(
@@ -241,6 +326,7 @@ mod tests {
             1000.0,
             15.0,
             4.67,
+            None,
             probes(60_000.0, 60_000.0, 60_000.0),
         );
         assert!(
@@ -248,8 +334,14 @@ mod tests {
             "{}",
             slow_roofline.verdict
         );
-        let activations =
-            Diagnosis::new(10_000.0, 1000.0, 900.0, 0.4, probes(9500.0, 6000.0, 9900.0));
+        let activations = Diagnosis::new(
+            10_000.0,
+            1000.0,
+            900.0,
+            0.4,
+            None,
+            probes(9500.0, 6000.0, 9900.0),
+        );
         assert!(
             activations.verdict.starts_with("latency on activations"),
             "{}",
@@ -257,18 +349,49 @@ mod tests {
         );
         let mut with_work = probes(9500.0, 9000.0, 9900.0);
         with_work.push(("decode", 6000.0));
-        let work = Diagnosis::new(10_000.0, 1000.0, 900.0, 0.4, with_work);
+        let work = Diagnosis::new(10_000.0, 1000.0, 900.0, 0.4, None, with_work);
         assert!(
             work.verdict.starts_with("work on decode"),
             "{}",
             work.verdict
         );
-        let compute = Diagnosis::new(10_000.0, 1000.0, 900.0, 0.2, probes(9500.0, 9600.0, 9900.0));
+        let compute = Diagnosis::new(
+            10_000.0,
+            1000.0,
+            900.0,
+            0.2,
+            None,
+            probes(9500.0, 9600.0, 9900.0),
+        );
         assert!(
             compute.verdict.starts_with("compute"),
             "{}",
             compute.verdict
         );
+        // declared multiply-adds at 80% of their matrix unit's peak are compute bound; at 30% with no costly access,
+        // issue or occupancy; past the peak, the declaration is suspect
+        let unit = Unit::Matrix {
+            operand: crate::Element::F16,
+            accumulator: crate::Element::F32,
+        };
+        let at = |share| {
+            Some(Compute {
+                unit,
+                share,
+                peak_tflops: 70.0,
+            })
+        };
+        let quiet = || probes(9800.0, 9800.0, 9900.0);
+        let bound = Diagnosis::new(10_000.0, 1000.0, 900.0, 0.2, at(0.8), quiet());
+        assert!(
+            bound.verdict.starts_with("compute: 80%"),
+            "{}",
+            bound.verdict
+        );
+        let issue = Diagnosis::new(10_000.0, 1000.0, 900.0, 0.2, at(0.3), quiet());
+        assert!(issue.verdict.starts_with("occupancy"), "{}", issue.verdict);
+        let past = Diagnosis::new(10_000.0, 1000.0, 900.0, 0.2, at(2.0), quiet());
+        assert!(past.verdict.starts_with("unknown"), "{}", past.verdict);
     }
 
     // a kernel's own work probe is built, timed and named in the verdict when its work is what the time goes to
@@ -291,9 +414,11 @@ mod tests {
         let subject = Subject {
             source: &source,
             defines: &[],
+            target: Target::default(),
             bindings: 2,
             push_bytes: 8,
             bytes: BYTES,
+            macs: 0,
             warmup: 5,
             reps: 20,
             work_probes: &[("fma", "PROBE_NO_FMA")],

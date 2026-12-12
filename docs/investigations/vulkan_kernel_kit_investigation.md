@@ -691,3 +691,162 @@ Checks (Gemma 4 12B, 3090, `needle.py 170000` = 39,306 tokens):
 - Replay: Gemma 4 does not replay decode by default (`replays_vulkan_decode`), which is why its profile looked like a
   replay-off one. Forced on (`INFERENCE_VULKAN_REPLAY=1`), the profile times replayed dispatches as usual (340K a
   window). Replay itself is slower here, 57-59 tok/s against 68: ~3.5 ms a token of idle between batches.
+
+## Run 21 - 2026-12-12 07:30
+
+Post-analysis: what the kit gave the Gemma 4 12B prompt work (`sliding_window_kv_investigation.md` Runs 11-14), and
+why it ended with llama.cpp's `test-backend-ops` answering the questions.
+
+Helped:
+- The profile's per-kernel rows named the head-512 prompt kernel, and its dispatch counts (~16 a layer a chunk) led to
+  the piece cap fix. Host phases and (after Run 20) the churn line explain host stalls directly.
+- The planner, once the attention ops declared work, put that kernel first.
+
+Did not help, by what llama.cpp was needed for:
+- What this op can reach on this GPU. `Peaks` holds one compute rate, the scalar f32 FMA probe (34-36 TFLOPS), and
+  `plan` clips each row's bound to its measured time. Matrix-core kernels beat that bound: the q4_0 cm2 matmuls printed
+  53-66 TFLOPS while their planner rows said "100% of its compute bound, 0.0 ms lost". Run 13 read that as "the
+  matmuls are done"; it was the planner's peak that was wrong. Against the 3090's tensor-core ceilings (~71 dense with
+  f32 accumulation, ~142 with f16), those matmuls sit near the f32 one and at under half the f16 one, which is where
+  llama.cpp's 84-92 TFLOPS come from (Run 14). The head-512 attention read "47% of its compute bound" against 34; against
+  71 it is ~22%. With matrix-core peaks the planner would have pointed at accumulation precision without llama.cpp.
+- Trying a kernel variant. The kit's `Bench::compare` (checks, mutant probes, diagnose) exists, but only the matvecs
+  have benches; nothing benches paged prefill or decode. Each direct-load variant cost a CLI rebuild (~5-10 min) and
+  needle runs of minutes, one of them past a 600 s timeout, where a bench would have timed it in seconds against the
+  staged kernel at Gemma's shapes.
+- Why a variant is slow. The direct loads lost 4x and 1.4x and the reason is still unknown: NVIDIA exposes no
+  `VK_KHR_performance_query`, and the kit's diagnose probes only run under a bench.
+- A reference time for the same op. Correct peaks cover most of this; an external number stays useful as a
+  cross-check, not as the way to find the bound.
+
+Next for the kit, by what they would have saved here:
+1. Matrix-core peaks in the roofline (f16 inputs with f32 and with f16 accumulation; int8 where the driver computes
+   it), ops declaring which unit their multiply-adds run on, and the planner flagging a row that beats its bound
+   instead of clipping it to 100%.
+2. Benches for paged prefill and decode at model shapes (Gemma 4 head 512 and its sliding 256, a Qwen head 128 / 256),
+   so `Bench::compare` and `diagnose` take attention variants.
+
+## Run 22 - 2026-12-12 07:55
+
+Question: Run 21's first gap. What does the kit need to know about the hardware (device and host) so a kernel's bound
+comes from the machine it runs on, not from one scalar FMA probe, and does that change what the planner says?
+
+Changes:
+- `Bench::roofline` measures every unit multiply-adds run on: f32 FMA (as before), packed f16 FMA, int8 dot products,
+  and each operand and accumulator pair of cooperative matrices the driver lists at subgroup scope, on its largest
+  listed shape. A pair is multiplied against a CPU product first (`Bench::check_matrix`, any listed type: f16, bf16,
+  fp8, int8); one that computes wrongly or will not build is reported with why, not timed. bf16 and fp8 types and
+  matrices are enabled where the device has them (`VK_KHR_shader_bfloat16`, `VK_EXT_shader_float8`).
+- The host's side: copies over the bus both ways, a shader's reads of host memory (what `--pa-kv-on-host` and offloaded
+  weights read at), one host thread's copies, and the PCIe link from sysfs at the device's PCI address
+  (`VK_EXT_pci_bus_info`) with the host port's top speed.
+- Each pipeline names its unit from its SPIR-V (`OpTypeCooperativeMatrixKHR` component types and uses; `OpSDot` and
+  kin; else f32 FMA). The planner reads each row against its unit, names a faster unit for a compute-bound row (1.2x
+  or more), flags a row faster than its bound, reads `profile_host_bytes` against the bus, and the host transfer line
+  against the measured bus rates. Attention ops declare a host-memory cache's reads as host bytes.
+- `Bench::diagnose` reads `Subject::macs` against the pipeline's unit; `Sample::units` lists a timing's pipelines and
+  units, and `Roofline::bound` gives the least time some work can take on the fastest of them.
+
+Probe pitfalls hit on the way (each a factor in the reported peak, so worth keeping):
+- The matrix probe first read 155 TFLOPS f16 into f32 (spec ~71): it tested only `sum[0]`, and Ampere runs a
+  16x16x16 multiply as two 16x8 instructions, element 0 in the first; the compiler dropped the second. Folding every
+  element into the test gave 78.4 (the spec at the 3090's ~1.86 GHz boost rather than 1.695).
+- Identical accumulator chains can merge; each now starts from a different value (no change measured here, kept as a
+  guard for other compilers).
+- One process read every peak ~10% low (f32 FMA 34.0 against 37.5) with bf16 matrices at half and uploads at 7.6 GB/s:
+  a clock dip during single timings. Each peak is now the fastest of three.
+
+Command: `cargo nextest run -p vulkan-kernel-kit ... --features vulkan,vulkan-kernel-kit/device-tests -E
+'test(roofline_and_floor)' --no-capture` (3090, LAN server idle beside it), three runs within 1%:
+- device: read 889 GB/s, copy 840, f32 FMA 37.1-37.8 TFLOPS, f16 FMA 38.3-39.4, int8 dot 48 TOPS.
+- matrices: i8/u8 into i32/u32 16x16x32 304-306 TOPS; f16 into f16 152-153; f16 into f32 79.0-79.6; bf16 into f32
+  79.0-79.6. Every listed pair multiplies correctly, int8 included.
+- host: upload 12.4 GB/s, download 13.0, shader reads of host memory 12.2-12.5, one thread copies 15.9 GB/s, 16
+  threads; PCIe 8 GT/s x16 while transferring. The 3090 takes 16 GT/s x16 but its port (the i7-10700K's x16
+  controller) tops out at 8 GT/s: the host caps every transfer at PCIe 3 (15.8 GB/s, ~13 measured). Expert offload and
+  host K/V on this box run at half what the GPU could take.
+
+So against Run 21: the q4_0 cm2 matmuls (53-66 TFLOPS, f16 into f32) are 67-83% of their unit's 79, not 100% of 34,
+and f16 into f16 peaks at 152 beside them, which the planner now names. The head-512 prompt attention's "47% of its
+compute bound" becomes ~20%.
+
+Command: `attention_against_its_bounds` (new, `#[ignore]` benchmark, replaces `prompt_attention_throughput`): a
+512-row prompt chunk and a decode step at 4K / 16K / 32K over f16 caches at four model shapes, timed by the kit, each
+against its bound on the fastest unit its pipelines ran on (useful multiply-adds within causal and window bounds; each
+kv head's cache read once). 6.7 s for all of it; this run's process sat ~10% under the peaks above, so shares read
+~10% high:
+- Gemma 4 full (16/1, head 512, block 32): prompt 4.17 / 17.06 / 34.24 ms, 15.5-15.9 TFLOPS, 22-23% of its compute
+  bound (f16 into f32). Decode 77 / 376 / 743 us: 90-109 GB/s of cache, 10-12% of its bandwidth bound.
+- Gemma 4 sliding (16/8, head 256, window 1024): prompt 0.50-0.54 ms, 23-25%. Decode 29 us, 33%.
+- Qwen4 full (16/2, head 256, block 16): prompt 1.25 / 4.55 / 9.00 ms, 37-43%. Decode 40 / 85 / 206 us, 23-45%.
+- GQA head 128 (32/8, block 16, the cm1 prompt kernel): prompt 19-21%. Decode 51-57%.
+
+Findings the bench gives that nothing showed before:
+- Gemma 4's head-512 decode is the worst kernel by its bound, at 10%: 743 us at 32K for 67 MB of cache. Sixteen
+  query heads share one kv head; the kernel likely reads the cache once per head group slice rather than once.
+- Every prompt kernel sits at 20-43% of the f16-into-f32 matrix peak; the head-128 cm1 build is as far off as Gemma's
+  head 512, so the 1.2x llama.cpp lead (Run 21) is not specific to head 512.
+
+The first CLI run printed no matrix peaks: the probe kernels compiled at runtime with whatever `glslc` the process
+found, and outside cargo that was the system's 2023 one (no `GL_EXT_bfloat16`, and it failed the f16 peak kernel too).
+A runtime that needs a shader compiler to know its own hardware is wrong, so the check and peak kernels are now built
+in: one SPIR-V per operand and accumulator pair from `build.rs` (a pair the build's glslc cannot compile is left out
+with a warning and reported "not built"), with m, n, k and the workgroup width as specialization constants
+(`PipelineSpec::constants`, ids 0..n). The kit's 27 device tests pass with them, peaks unchanged.
+
+Command: `serve.sh .../inference peaks --vulkan` with `VULKAN_KIT_PROFILE=1`, `needle.py 80000` (18,631 tokens, 12.7 s,
+correct) then `dec.py` (512 tokens, 67.2 tok/s). The profile opens with the hardware report (matrices 79 / 143 /
+291-303 as above, host 12.5 / 13.1 GB/s, the PCIe 3 cap). Planner, prompt window:
+- `paged_prefill_cm2_h512` 20% of its compute bound (f16>f32 matrix), first row; `paged_prefill_cm2` (sliding) 25%.
+- `mul_mm_cm2_q4_0` rows at 38-84% of the f16>f32 matrix bound, each with "f16>f16 matrix peaks at 143"; before this
+  run they read 100% of a 34 TFLOPS FMA bound with 0 ms lost.
+Decode window (prompt tail and decode): `paged_decode_h512_f16` 13% of its bandwidth bound (f32 FMA), as the bench
+found; the q4_0 matvecs named int8 dot at 56-90%; host transfers 170 MB read back, 13 ms at the bus's 13.1 GB/s.
+
+Next (not in this change): the head-512 decode kernel (10-13% of its bound at 16-32K), the prompt attention kernels
+(20-43% of the matrix peak), and f16 accumulation for the q4_0 matmuls (143 against 79; needs a KLD check).
+
+## Run 23 - 2026-12-12 08:12
+
+Question: replay Run 21's four shortcomings with Run 22's kit. Would it now give what llama.cpp and the end-to-end
+runs had to?
+
+1. What the op can reach. The planner on Gemma 4 (Run 22) puts each q4_0 cm2 matmul at 38-84% of the f16-into-f32
+   matrix bound and prints "f16>f16 matrix peaks at 143" beside it: accumulation precision as the lever, which is what
+   llama.cpp's `_f16acc` pipelines (84-92 TFLOPS) showed. The head-512 prompt attention reads 19-20%, not 47%. Answered
+   by the kit alone.
+2. Trying a kernel variant. New `prompt_attention_variants_compare` (`#[ignore]`): `.comp` files from
+   `INFERENCE_VULKAN_PREFILL_VARIANTS`, compiled at run time, dispatched through the new `paged_prefill_on` (the op with
+   a variant cm2 pipeline, as `mat_vec_exact_on` is for the matvec), compared in alternated rounds against the shipped
+   kernel at Gemma 4's full-attention shape (16/1, head 512, block 32, shuffled table, random f16 caches), each checked
+   against the shipped output, with a break probe (the first variant with its K reads stubbed out). Run 14's variants
+   from the scratchpad, in a copy of the shader directory:
+   - 4K: shipped 4.25 ms; staged rebuilt at run time 4.23 (within noise, the control); V direct 10.38 (2.44x); K and V
+     through decode functors 63.4 (14.9x). 16K: 16.9 / 17.3 / 43.0 (2.54x) / 264.6 (15.6x). Every variant error 0
+     (bit-identical), the break probe 0.36-0.40: the check reaches the kernel.
+   - Run 14 got the same ranking from a CLI rebuild a variant and needle runs of minutes (one past 600 s); here 97 s
+     for all of it, mostly the functor variant's own time.
+3. Why a variant is slow. Diagnose with the kernel's own probes (`PROBE_NO_K`, `PROBE_NO_V`: the cache reads stubbed
+   out, added to the scratch copies; the direct variant's V read becomes a shared-memory load), 4K:
+   - V direct: "work on v loads: 78% of the time". The tensor load of V from the paged cache is the whole loss, not the
+     K staging (10%).
+   - Shipped (staged): V staging 33%, K staging 15-16%. The kernel waits on its cache reads about half its time at 20%
+     of the matrix peak: the rewrite's target is overlapping the next tile's reads with this tile's multiplies (double
+     buffering), not the matrix work.
+   - Functor: "occupancy or issue: no access costs 10%": the decode callbacks themselves.
+   Run 14 could not say why the direct loads lost; this does.
+4. A reference time. The kit gives 19-20% of the matrix bound, so 5x headroom, without llama.cpp; llama.cpp's 19-21
+   TFLOPS (24-27% of 78.4) says only that 1.2x of it is reached elsewhere. A cross-check, no longer the way to find
+   the gap.
+
+Kit and harness gaps this replay hit, fixed in it:
+- Diagnose compiled for Vulkan 1.2 only; cm2 kernels need SPIR-V 1.6: `Subject::target`.
+- The op had no way to take a variant pipeline: `paged_prefill_on` (inference-vulkan). Decode and the matmuls'
+  cm2 path have none yet; each op benched with variants needs one.
+
+Still short:
+- Diagnose reads declared useful bytes ("0% of the read roofline" here), but attention reads each K/V tile once per
+  row group, so the traffic it actually moves is many times that; a traffic figure beside the useful one would say
+  whether the probes' 50% is bandwidth or latency.
+- No stall counters (NVIDIA has no performance query); the probes stood in for them here because the kernel's loads
+  could be stubbed one at a time.

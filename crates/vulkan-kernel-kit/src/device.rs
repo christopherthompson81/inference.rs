@@ -176,6 +176,14 @@ pub struct Features {
     /// int8 arithmetic in shaders (shaderInt8), with `cooperative_matrix` wherever the device has it, so int8 matrix
     /// shapes can be tried whatever `int8_cooperative_matrix` (one vendor's layout) says.
     pub shader_int8: bool,
+    /// f16 arithmetic in shaders (shaderFloat16), wherever the device has it.
+    pub shader_float16: bool,
+    /// With `cooperative_matrix`, wherever the device has them: bf16 (VK_KHR_shader_bfloat16) and fp8
+    /// (VK_EXT_shader_float8) types and matrices.
+    pub bfloat16_matrix: bool,
+    pub float8_matrix: bool,
+    /// The subgroup width cooperative-matrix kernels are written for (pinned where `subgroup_pinned`).
+    pub matrix_subgroup: Option<u32>,
 }
 
 /// NVIDIA's cooperative matrix 2 sizes for one set of operand types (VK_NV_cooperative_matrix2): any multiple of the
@@ -230,6 +238,8 @@ pub struct Recorder<'a> {
     pub(crate) dispatches: Cell<usize>,
     // pipelines with statistics dispatched so far, each once (only under STATISTICS_ENV)
     pub(crate) pipelines: RefCell<Vec<PipelineStatistics>>,
+    // the pipelines dispatched and their units, while a bench records (`track_units`)
+    pub(crate) units: RefCell<Option<Vec<(&'static str, crate::Unit)>>>,
     pub(crate) work: Cell<u64>,
     queries: Option<vk::QueryPool>,
     profiled: RefCell<Vec<crate::stream::Profiled>>,
@@ -237,6 +247,7 @@ pub struct Recorder<'a> {
     shape: RefCell<Option<(String, u64)>>,
     // the bytes the next profiled dispatch reads and writes, set by its op
     profile_bytes: Cell<u64>,
+    profile_host_bytes: Cell<u64>,
     // whether a barrier went in since the last profiled dispatch: the next one waited on the ones before
     barriered: Cell<bool>,
     // barriers recorded, for comparing variants' ordering
@@ -282,16 +293,13 @@ impl Device {
         }
         let bench = crate::Bench::new(self)?;
         let roofline = bench.roofline()?;
-        let peaks = crate::stream::Peaks {
-            read_gbps: roofline.read_gbps,
-            fma_tflops: roofline.fma_tflops,
-            floor_ns: bench.floor(PEAKS_FLOOR_REPS)?,
-        };
+        eprintln!("vulkan hardware, {}:\n{roofline}", self.device_name());
+        let peaks = roofline.peaks(bench.floor(PEAKS_FLOOR_REPS)?);
         for lane in &self.lanes {
             let mut stream = lane.stream.lock().expect("stream poisoned");
             if let Some(profile) = stream.profile.as_mut() {
                 profile.take();
-                profile.peaks = Some(peaks);
+                profile.peaks = Some(peaks.clone());
             }
         }
         Ok(())
@@ -375,6 +383,12 @@ impl Device {
             && properties.vendor_id == AMD_VENDOR_ID
             && coop_matrix_int8_rdna3(&entry, &instance, physical);
         let shader_int8 = has_coop && supports_shader_int8(&instance, physical);
+        let shader_float16 = has_coop || supports_shader_float16(&instance, physical);
+        let (has_bf16, has_fp8) = if has_coop {
+            matrix_types(&instance, physical)
+        } else {
+            (false, false)
+        };
         let has_cm2 = has_coop
             && options.cooperative_matrix2
             && properties.api_version >= vk::API_VERSION_1_3
@@ -403,6 +417,14 @@ impl Device {
         if pin_subgroup {
             extensions.push(ash::ext::subgroup_size_control::NAME.as_ptr());
         }
+        if has_bf16 {
+            extensions.push(BFLOAT16_NAME.as_ptr());
+        }
+        if has_fp8 {
+            extensions.push(SHADER_FLOAT8_NAME.as_ptr());
+        }
+        let mut bf16_features = Bfloat16Features::with(vk::TRUE);
+        let mut fp8_features = Float8Features::with(vk::TRUE);
         let mut size_control =
             vk::PhysicalDeviceSubgroupSizeControlFeatures::default().subgroup_size_control(true);
         let mut features11 =
@@ -410,7 +432,7 @@ impl Device {
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(true)
             .host_query_reset(host_query_reset)
-            .shader_float16(has_coop)
+            .shader_float16(shader_float16)
             .shader_int8(has_int8_coop || shader_int8)
             .vulkan_memory_model(has_coop)
             .buffer_device_address(has_cm2);
@@ -436,6 +458,12 @@ impl Device {
         }
         if pin_subgroup {
             create = create.push_next(&mut size_control);
+        }
+        if has_bf16 {
+            create = create.push_next(&mut bf16_features);
+        }
+        if has_fp8 {
+            create = create.push_next(&mut fp8_features);
         }
         let mut executable = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
             .pipeline_executable_info(true);
@@ -484,6 +512,10 @@ impl Device {
             cooperative_matrix2: has_cm2,
             statistics,
             shader_int8: has_int8_coop || shader_int8,
+            shader_float16,
+            bfloat16_matrix: has_bf16,
+            float8_matrix: has_fp8,
+            matrix_subgroup: options.cooperative_matrix.filter(|_| has_coop),
         };
         Ok(Arc::new(Self {
             labels,
@@ -654,6 +686,35 @@ impl Device {
             .collect()
     }
 
+    /// The device's PCI address (domain, bus, device, function), where the driver gives it (VK_EXT_pci_bus_info).
+    pub fn pci_address(&self) -> Option<[u32; 4]> {
+        // SAFETY: `physical` came from this instance
+        let extensions = unsafe {
+            self.instance
+                .enumerate_device_extension_properties(self.physical)
+        }
+        .unwrap_or_default();
+        if !extensions
+            .iter()
+            .any(|ext| ext.extension_name_as_c_str() == Ok(PCI_BUS_INFO_NAME))
+        {
+            return None;
+        }
+        let mut bus = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut bus);
+        // SAFETY: as above, and the chained struct outlives the call
+        unsafe {
+            self.instance
+                .get_physical_device_properties2(self.physical, &mut props)
+        };
+        Some([
+            bus.pci_domain,
+            bus.pci_bus,
+            bus.pci_device,
+            bus.pci_function,
+        ])
+    }
+
     /// The width of the device's compute subgroups as dispatched without pinning.
     pub fn subgroup_size(&self) -> u32 {
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
@@ -785,11 +846,13 @@ impl Device {
             retained: RefCell::new(Vec::new()),
             dispatches: Cell::new(0),
             pipelines: RefCell::default(),
+            units: RefCell::new(None),
             work: Cell::new(0),
             queries: batch.queries,
             profiled: RefCell::new(std::mem::take(&mut batch.profiled)),
             shape: RefCell::new(None),
             profile_bytes: Cell::new(0),
+            profile_host_bytes: Cell::new(0),
             barriered: Cell::new(false),
             barriers: Cell::new(0),
             owed: Cell::new(batch.owed),
@@ -1187,7 +1250,15 @@ impl Recorder<'_> {
         }
     }
 
-    pub(crate) fn profile(&self, kernel: &'static str) {
+    /// While profiling, the bytes the next dispatch reads from host memory over the bus (beside its
+    /// [`Self::profile_bytes`]), read against the bus's measured rate.
+    pub fn profile_host_bytes(&self, bytes: usize) {
+        if self.queries.is_some() {
+            self.profile_host_bytes.set(bytes as u64);
+        }
+    }
+
+    pub(crate) fn profile(&self, kernel: &'static str, unit: crate::Unit) {
         let Some(pool) = self.queries else {
             return;
         };
@@ -1200,6 +1271,7 @@ impl Recorder<'_> {
             .map_or(0.0, |last| (now - last).as_nanos() as f64);
         let shape = self.shape.borrow_mut().take();
         let bytes = self.profile_bytes.replace(0);
+        let host_bytes = self.profile_host_bytes.replace(0);
         let mut profiled = self.profiled.borrow_mut();
         if profiled.len() + 1 >= crate::stream::PROFILE_QUERIES as usize {
             return;
@@ -1207,8 +1279,10 @@ impl Recorder<'_> {
         let waited = self.barriered.replace(false);
         profiled.push(crate::stream::Profiled {
             kernel,
+            unit,
             shape,
             bytes,
+            host_bytes,
             waited,
             host,
         });
@@ -1287,7 +1361,7 @@ impl Recorder<'_> {
         self.owe(all);
         self.settle(all);
         command(&self.context.device, self.buffer);
-        self.profile(name);
+        self.profile(name, crate::Unit::Transfer);
         self.owe(all);
         self.dispatches.set(self.dispatches.get() + 1);
     }
@@ -1341,6 +1415,17 @@ impl Recorder<'_> {
     /// [`STATISTICS_ENV`] is set.
     pub fn pipelines(&self) -> Vec<PipelineStatistics> {
         self.pipelines.borrow().clone()
+    }
+
+    /// The pipelines dispatched through it so far, each once, with their units: empty outside a bench's recording.
+    pub fn units(&self) -> Vec<(&'static str, crate::Unit)> {
+        self.units.borrow().clone().unwrap_or_default()
+    }
+
+    // from here on, notes each pipeline dispatched and its unit
+    #[cfg(feature = "bench")]
+    pub(crate) fn track_units(&self) {
+        self.units.borrow_mut().get_or_insert_with(Vec::new);
     }
 
     /// Commands (dispatches, copies, fills) recorded through it so far.
@@ -1556,6 +1641,14 @@ fn coop_subgroup(
 }
 
 // whether shaders may do int8 arithmetic (shaderInt8)
+fn supports_shader_float16(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut features12);
+    // SAFETY: `physical` came from this instance, and the chained struct outlives the call
+    unsafe { instance.get_physical_device_features2(physical, &mut features) };
+    features12.shader_float16 == vk::TRUE
+}
+
 fn supports_shader_int8(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
     let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
     let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut features12);
@@ -1641,6 +1734,89 @@ fn coop_matrix_int8_rdna3(
             && p.scope == vk::ScopeKHR::SUBGROUP
     })
 }
+
+const BFLOAT16_NAME: &CStr = c"VK_KHR_shader_bfloat16";
+// VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR and ..._SHADER_FLOAT8_FEATURES_EXT, past ash's headers
+const BFLOAT16_FEATURES: vk::StructureType = vk::StructureType::from_raw(1_000_141_000);
+const FLOAT8_FEATURES: vk::StructureType = vk::StructureType::from_raw(1_000_567_000);
+
+// VkPhysicalDeviceShaderBfloat16FeaturesKHR
+#[repr(C)]
+struct Bfloat16Features {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    types: vk::Bool32,
+    dot_product: vk::Bool32,
+    matrix: vk::Bool32,
+}
+
+impl Bfloat16Features {
+    fn with(value: vk::Bool32) -> Self {
+        Self {
+            s_type: BFLOAT16_FEATURES,
+            p_next: std::ptr::null_mut(),
+            types: value,
+            // bf16 dot products are not asked for (no kernel takes them, and devices with bf16 matrices may lack them)
+            dot_product: vk::FALSE,
+            matrix: value,
+        }
+    }
+}
+
+// VkPhysicalDeviceShaderFloat8FeaturesEXT
+#[repr(C)]
+struct Float8Features {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    types: vk::Bool32,
+    matrix: vk::Bool32,
+}
+
+impl Float8Features {
+    fn with(value: vk::Bool32) -> Self {
+        Self {
+            s_type: FLOAT8_FEATURES,
+            p_next: std::ptr::null_mut(),
+            types: value,
+            matrix: value,
+        }
+    }
+}
+
+// SAFETY: repr(C) Vulkan structures led by their sType and pNext
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for Bfloat16Features {}
+unsafe impl vk::ExtendsDeviceCreateInfo for Bfloat16Features {}
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for Float8Features {}
+unsafe impl vk::ExtendsDeviceCreateInfo for Float8Features {}
+
+// whether the device has bf16 and fp8 types with cooperative matrices of them
+fn matrix_types(instance: &ash::Instance, physical: vk::PhysicalDevice) -> (bool, bool) {
+    // SAFETY: `physical` came from this instance
+    let extensions =
+        unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+    let has = |name| {
+        extensions
+            .iter()
+            .any(|ext| ext.extension_name_as_c_str() == Ok(name))
+    };
+    let mut bf16 = Bfloat16Features::with(vk::FALSE);
+    let mut fp8 = Float8Features::with(vk::FALSE);
+    let mut features = vk::PhysicalDeviceFeatures2::default();
+    if has(BFLOAT16_NAME) {
+        features = features.push_next(&mut bf16);
+    }
+    if has(SHADER_FLOAT8_NAME) {
+        features = features.push_next(&mut fp8);
+    }
+    // SAFETY: as above, and the chained structs outlive the call
+    unsafe { instance.get_physical_device_features2(physical, &mut features) };
+    (
+        bf16.types == vk::TRUE && bf16.matrix == vk::TRUE,
+        fp8.types == vk::TRUE && fp8.matrix == vk::TRUE,
+    )
+}
+
+const PCI_BUS_INFO_NAME: &CStr = c"VK_EXT_pci_bus_info";
 
 const COOP_MATRIX2_NAME: &CStr = c"VK_NV_cooperative_matrix2";
 // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV, past ash's headers

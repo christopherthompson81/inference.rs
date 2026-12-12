@@ -7,6 +7,25 @@ use std::process::Command;
 const SHADER_DIR: &str = "shaders";
 const GLSLC_ENV: &str = "GLSLC";
 const TARGET_ENV: &str = "--target-env=vulkan1.2";
+// the newer element types' extensions come with SPIR-V 1.6
+const TARGET_ENV_13: &str = "--target-env=vulkan1.3";
+const MATRIX_DIR: &str = "shaders/matrix";
+// operand, accumulator, GLSL types, the operand's values a 32-bit word, and its defines: each pair's check and peak
+// kernels (its shape and widths are specialization constants)
+const MATRIX_PAIRS: [(&str, &str, &str, &str, u32, &str); 12] = [
+    ("f16", "f16", "float16_t", "float16_t", 2, ""),
+    ("f16", "f32", "float16_t", "float", 2, ""),
+    ("bf16", "f16", "bfloat16_t", "float16_t", 2, "BF16"),
+    ("bf16", "f32", "bfloat16_t", "float", 2, "BF16"),
+    ("e4m3", "f16", "floate4m3_t", "float16_t", 4, "E4M3"),
+    ("e4m3", "f32", "floate4m3_t", "float", 4, "E4M3"),
+    ("e5m2", "f16", "floate5m2_t", "float16_t", 4, "E5M2"),
+    ("e5m2", "f32", "floate5m2_t", "float", 4, "E5M2"),
+    ("i8", "i32", "int8_t", "int32_t", 4, "INTEGER"),
+    ("i8", "u32", "int8_t", "uint32_t", 4, "INTEGER"),
+    ("u8", "i32", "uint8_t", "int32_t", 4, "INTEGER"),
+    ("u8", "u32", "uint8_t", "uint32_t", 4, "INTEGER"),
+];
 
 fn main() {
     println!("cargo:rerun-if-changed={SHADER_DIR}");
@@ -44,5 +63,54 @@ fn main() {
             name.to_uppercase()
         ));
     }
+    table.push_str(&matrix_kernels(&glslc, &out));
     std::fs::write(out.join("shaders.rs"), table).expect("OUT_DIR is writable");
+}
+
+// `MATRIX`: (operand, accumulator, check SPIR-V, peak SPIR-V) for each pair this glslc compiles; one it cannot (a
+// glslc without bf16 or fp8) is left out with a warning, and the roofline reports it unbuilt
+fn matrix_kernels(glslc: &str, out: &std::path::Path) -> String {
+    let mut table = String::from("pub(crate) const MATRIX: &[(&str, &str, &[u8], &[u8])] = &[\n");
+    for (operand, accumulator, ab, acc, per_word, flag) in MATRIX_PAIRS {
+        let target = if matches!(flag, "BF16" | "E4M3" | "E5M2") {
+            TARGET_ENV_13
+        } else {
+            TARGET_ENV
+        };
+        let mut built = Vec::new();
+        for kernel in ["check", "peak"] {
+            let spv = out.join(format!("matrix_{kernel}_{operand}_{accumulator}.spv"));
+            let mut command = Command::new(glslc);
+            command
+                .args([target, "-O", "-Werror"])
+                .arg(format!("-DAB={ab}"))
+                .arg(format!("-DACC={acc}"))
+                .arg(format!("-DPER_WORD={per_word}"));
+            if !flag.is_empty() {
+                command.arg(format!("-D{flag}"));
+            }
+            let output = command
+                .arg(format!("{MATRIX_DIR}/{kernel}.comp"))
+                .arg("-o")
+                .arg(&spv)
+                .output()
+                .expect("glslc ran for the shaders above");
+            if output.status.success() {
+                built.push(spv);
+            } else {
+                println!(
+                    "cargo:warning={glslc} cannot build the {operand} into {accumulator} matrix kernels; the roofline \
+                     leaves them out"
+                );
+                break;
+            }
+        }
+        if let [check, peak] = built.as_slice() {
+            table.push_str(&format!(
+                "    ({operand:?}, {accumulator:?}, include_bytes!({check:?}), include_bytes!({peak:?})),\n"
+            ));
+        }
+    }
+    table.push_str("];\n");
+    table
 }

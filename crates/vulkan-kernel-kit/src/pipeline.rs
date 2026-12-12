@@ -16,6 +16,7 @@ pub struct Pipeline {
     name: &'static str,
     // bit b: binding b's buffer may be written (its block not decorated NonWritable)
     writes: u64,
+    unit: crate::Unit,
     // the driver's statistics, under STATISTICS_ENV
     statistics: Option<std::sync::Arc<[crate::Executable]>>,
 }
@@ -192,6 +193,8 @@ pub struct PipelineSpec {
     subgroup: Option<u32>,
     // the shader's specialization constant 0, where it is given
     constant: Option<u32>,
+    // its specialization constants 0, 1, ... in order, where given (over `constant`)
+    constants: &'static [u32],
 }
 
 impl PipelineSpec {
@@ -210,6 +213,15 @@ impl PipelineSpec {
             name,
             subgroup: None,
             constant: None,
+            constants: &[],
+        }
+    }
+
+    /// With its specialization constants 0, 1, ... set to `values` in order.
+    pub const fn constants(self, values: &'static [u32]) -> Self {
+        Self {
+            constants: values,
+            ..self
         }
     }
 
@@ -282,10 +294,12 @@ impl Pipeline {
             name,
             subgroup,
             constant,
+            constants,
         } = *spec;
         let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv))
             .map_err(|err| Error::Invalid(format!("embedded SPIR-V: {err}")))?;
         let writes = writable_bindings(&code);
+        let unit = crate::Unit::of_spirv(&code);
         let layout_bindings: Vec<_> = (0..bindings as u32)
             .map(|binding| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -325,15 +339,24 @@ impl Pipeline {
             if subgroup.is_some() {
                 stage = stage.push_next(&mut required);
             }
-            let entries = [vk::SpecializationMapEntry::default()
-                .constant_id(0)
-                .offset(0)
-                .size(4)];
-            let data = constant.unwrap_or_default().to_ne_bytes();
+            let values: Vec<u32> = if constants.is_empty() {
+                constant.into_iter().collect()
+            } else {
+                constants.to_vec()
+            };
+            let entries: Vec<_> = (0..values.len() as u32)
+                .map(|id| {
+                    vk::SpecializationMapEntry::default()
+                        .constant_id(id)
+                        .offset(4 * id)
+                        .size(4)
+                })
+                .collect();
+            let data: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
             let specialization = vk::SpecializationInfo::default()
                 .map_entries(&entries)
                 .data(&data);
-            if constant.is_some() {
+            if !values.is_empty() {
                 stage = stage.specialization_info(&specialization);
             }
             let created = device.create_compute_pipelines(
@@ -362,6 +385,7 @@ impl Pipeline {
                 push_bytes,
                 name,
                 writes,
+                unit,
                 statistics,
             })
         }
@@ -497,8 +521,13 @@ impl Pipeline {
                 seen.push((self.name, statistics.clone()));
             }
         }
+        if let Some(units) = recorder.units.borrow_mut().as_mut()
+            && !units.iter().any(|&(name, _)| name == self.name)
+        {
+            units.push((self.name, self.unit));
+        }
         crate::stream::count_phase_dispatch();
-        recorder.profile(self.name);
+        recorder.profile(self.name, self.unit);
     }
 
     /// The name it was built with.
@@ -509,6 +538,11 @@ impl Pipeline {
 
     pub fn name(&self) -> &'static str {
         self.name
+    }
+
+    /// What its multiply-adds run on, from its SPIR-V.
+    pub fn unit(&self) -> crate::Unit {
+        self.unit
     }
 
     /// The bindings its shader may write, bit `b` for binding `b`.

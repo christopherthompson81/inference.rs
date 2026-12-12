@@ -1,21 +1,24 @@
 #version 450
-// One subgroup multiplies A (M x K) by B (K x N) into C (M x N) on its cooperative matrices, int8 into int32 under
-// INT8, else f16 into f32: Bench::check_matrix_shape's kernel. A and B are row-major in 32-bit words, C row-major.
+// One subgroup multiplies A (M x K) by B (K x N) of AB into C (M x N) of ACC on its cooperative matrices:
+// Bench::check_matrix's kernel, built for each type pair. A and B are row-major in 32-bit words (PER_WORD values each),
+// C row-major. The shape and the subgroup's width are specialization constants.
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
-
-layout(local_size_x = SUBGROUP) in;
-
-#ifdef INT8
-#define AB int8_t
-#define ACC int32_t
-const uint PER_WORD = 4;
-#else
-#define AB float16_t
-#define ACC float
-const uint PER_WORD = 2;
+#ifdef BF16
+#extension GL_EXT_bfloat16 : require
 #endif
+#ifdef E4M3
+#extension GL_EXT_float_e4m3 : require
+#endif
+#ifdef E5M2
+#extension GL_EXT_float_e5m2 : require
+#endif
+
+layout(local_size_x_id = 3) in;
+layout(constant_id = 0) const uint M = 16;
+layout(constant_id = 1) const uint N = 16;
+layout(constant_id = 2) const uint K = 16;
 
 layout(std430, binding = 0) readonly buffer A { uint a[]; };
 layout(std430, binding = 1) readonly buffer B { uint b[]; };
