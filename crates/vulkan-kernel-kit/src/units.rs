@@ -74,6 +74,7 @@ impl Element {
     }
 
     // `v` (a small integer: |v| <= 4) in this type's bits, exact in every type
+    #[cfg(feature = "bench")]
     pub(crate) fn small_int_bits(self, v: i32) -> u32 {
         // exponent and mantissa widths of each float type
         let float = |exponent: u32, mantissa: u32| -> u32 {
@@ -98,6 +99,7 @@ impl Element {
     }
 
     // a value of this type, `bits` wide, as f64
+    #[cfg(feature = "bench")]
     pub(crate) fn decode(self, bits: u32) -> f64 {
         match self {
             Self::F32 => f64::from(f32::from_bits(bits)),
@@ -236,7 +238,7 @@ impl fmt::Display for Unit {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "bench"))]
 mod tests {
     use super::*;
 
