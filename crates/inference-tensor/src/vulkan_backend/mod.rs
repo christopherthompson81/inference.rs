@@ -19,8 +19,9 @@ const MIN_BUFFER_BYTES: usize = 16;
 // below this an iGPU's serial scan beats chunked SSD (Radeon 780M, a Lightning layer: 38 against 43 ms at 3072, 61
 // against 57 at 4096; `prompt_scan_time`)
 const UNIFIED_CHUNKED_SCAN_MIN_SEQ: usize = 3584;
-// paged prefill work (rows x context x heads x head size) a submit takes, ~100 ms on a Radeon 780M; whole 4096-row
-// chunks there passed amdgpu's job timeout by a 16K-token prompt
+// paged prefill work (rows x context x heads x head size) an iGPU's submit takes, ~100 ms on a Radeon 780M; whole
+// 4096-row chunks there passed amdgpu's job timeout by a 16K-token prompt. A discrete GPU takes the chunk whole: pieces
+// of it leave most SMs idle (Gemma 4 12B's head-512 layers at 50K context: 40 rows, 20 workgroups on a 3090's 82)
 const PAGED_PREFILL_WORK_PER_SUBMIT: usize = 16_000_000_000;
 // rows a piece keeps at least, the scalar kernel's workgroup
 const PAGED_PREFILL_MIN_PIECE_ROWS: usize = 8;
@@ -2987,7 +2988,13 @@ fn unrotate(
 }
 
 pub(crate) fn paged_prefill(op: &crate::vulkan::PagedPrefill<'_>) -> Result<Tensor> {
-    paged_prefill_in_pieces(op, PAGED_PREFILL_WORK_PER_SUBMIT)
+    let unified = op.q.device().as_vulkan_device()?.context.is_unified();
+    let work = if unified {
+        PAGED_PREFILL_WORK_PER_SUBMIT
+    } else {
+        usize::MAX
+    };
+    paged_prefill_in_pieces(op, work)
 }
 
 fn paged_prefill_in_pieces(

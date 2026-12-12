@@ -1,0 +1,7 @@
+#version 450
+// paged_prefill_cm2_main.glsl at head size 512 over f16 caches: 32 (row, head) pairs a workgroup, V staged over K.
+#extension GL_GOOGLE_include_directive : require
+#define CM2_HS 512
+#define CM2_BR 32
+#define CM2_ALIAS_KV
+#include "paged_prefill_cm2_main.glsl"

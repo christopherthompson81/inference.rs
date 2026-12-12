@@ -2952,7 +2952,7 @@ pub(crate) const PAGED_WRITE_BINDINGS: usize = 5;
 pub(crate) const PAGED_WRITE_PUSH_BYTES: u32 = 8 * 4;
 pub(crate) const PAGED_WRITE_QUANT_PUSH_BYTES: u32 = 9 * 4;
 pub(crate) const PAGED_DECODE_BINDINGS: usize = 6;
-pub(crate) const PAGED_DECODE_PUSH_BYTES: u32 = 13 * 4;
+pub(crate) const PAGED_DECODE_PUSH_BYTES: u32 = 14 * 4;
 pub(crate) const GATED_RMSNORM_BINDINGS: usize = 4;
 pub(crate) const GATED_RMSNORM_PUSH_BYTES: u32 = 8 * 4;
 pub(crate) const PAGED_PREFILL_BINDINGS: usize = 6;
@@ -3017,13 +3017,17 @@ pub(crate) const MAX_PAGED_NARROW_HEAD: usize = 128;
 pub(crate) const MAX_PAGED_WIDE_HEAD: usize = 256;
 // paged_decode_h512's head (two dimensions a value thread) and its query heads a kv head
 const PAGED_HEAD_512: usize = 512;
+// query heads a kv head a head-512 workgroup takes (its shared memory's bound); a larger group splits over several
 const PAGED_HEAD_512_GROUP: usize = 8;
 // the partials one piece of a call holds; many queries (an MTP head reading a whole prompt) run in pieces
 const PAGED_PARTIALS_BYTES: usize = 256 << 20;
 const PAGED_TILE: usize = 32;
 // the cm2 prompt attention's head width, and the (row, head) pairs a workgroup (paged_prefill_cm2.comp's HS and BR)
 pub(crate) const PREFILL_CM2_HEAD: usize = 256;
-const PREFILL_CM2_ROWS: usize = 64;
+pub(crate) const PREFILL_CM2_ROWS: usize = 64;
+// its 512-wide build's (paged_prefill_cm2_h512.comp)
+pub(crate) const PREFILL_CM2_WIDE_HEAD: usize = 512;
+pub(crate) const PREFILL_CM2_WIDE_ROWS: usize = 32;
 const PAGED_THREADS: usize = 256;
 const MAX_PAGED_GROUP: usize = 16;
 const PAGED_VALUE_HEADS: usize = 8;
@@ -3401,7 +3405,7 @@ impl Recorder<'_> {
             .coop
             .as_ref()
             .and_then(|coop| coop.paged_prefill_cm2(s));
-        if let Some(pipeline) = cm2 {
+        if let Some((pipeline, cm2_rows)) = cm2 {
             pipeline.dispatch(
                 self,
                 &bound,
@@ -3409,7 +3413,7 @@ impl Recorder<'_> {
                 [
                     splits as u32,
                     s.kv_heads as u32,
-                    (op.rows * group).div_ceil(PREFILL_CM2_ROWS) as u32,
+                    (op.rows * group).div_ceil(cm2_rows) as u32,
                 ],
             );
         } else {
@@ -3626,6 +3630,11 @@ impl Recorder<'_> {
             chunks = chunks.min(window.div_ceil(chunk) + 1);
         }
         let head_512 = s.head_size == PAGED_HEAD_512;
+        let head_splits = if head_512 {
+            group.div_ceil(PAGED_HEAD_512_GROUP).max(1)
+        } else {
+            1
+        };
         if s.head_size == 0
             || (s.head_size > MAX_PAGED_WIDE_HEAD && !head_512)
             || !(PAGED_THREADS.is_multiple_of(s.head_size) || head_512)
@@ -3633,7 +3642,7 @@ impl Recorder<'_> {
             || s.kv_heads == 0
             || !op.heads.is_multiple_of(s.kv_heads)
             || group > MAX_PAGED_GROUP
-            || (head_512 && group > PAGED_HEAD_512_GROUP)
+            || !group.is_multiple_of(head_splits)
             || (!head_512 && group > PAGED_VALUE_HEADS * (PAGED_THREADS / s.head_size))
             || !PAGED_TILE.is_multiple_of(s.block_size)
             || !s.block_size.is_multiple_of(PAGED_X)
@@ -3675,7 +3684,7 @@ impl Recorder<'_> {
                 chunks,
             ])?);
             bytes.extend(words(&s.bits())?);
-            bytes.extend(words(&[op.window.unwrap_or(0)])?);
+            bytes.extend(words(&[op.window.unwrap_or(0), head_splits])?);
             let kernels = &self.context.kernels;
             let pipeline = if stream {
                 kernels.paged_decode_stream(chunk)
@@ -3686,7 +3695,11 @@ impl Recorder<'_> {
                 self,
                 &buffers.map(|b| b.buffer),
                 &bytes,
-                [chunks as u32, s.kv_heads as u32, seqs as u32],
+                [
+                    chunks as u32,
+                    (s.kv_heads * head_splits) as u32,
+                    seqs as u32,
+                ],
             );
             self.context.kernels.paged_decode_reduce.dispatch(
                 self,
