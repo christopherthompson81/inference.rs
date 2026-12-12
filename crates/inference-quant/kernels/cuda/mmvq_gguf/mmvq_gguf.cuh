@@ -211,16 +211,19 @@ template <int vdr>
 static __device__ __forceinline__ float
 vec_dot_q4_0_q8_1_impl(const int *v, const int *u, const float &d4,
                        const half2 &ds8) {
+  // offsets and mins take the activations' int8 sums, not the stored half sum (a half steps by 2-4 at thousands)
   int sumi = 0;
+  int offset = 0;
 #pragma unroll
   for (int i = 0; i < vdr; ++i) {
     const int vi0 = (v[i] >> 0) & 0x0F0F0F0F;
     const int vi1 = (v[i] >> 4) & 0x0F0F0F0F;
     sumi = ggml_cuda_dp4a(vi0, u[2 * i + 0], sumi);
     sumi = ggml_cuda_dp4a(vi1, u[2 * i + 1], sumi);
+    offset = ggml_cuda_dp4a(0x08080808, u[2 * i + 0], offset);
+    offset = ggml_cuda_dp4a(0x08080808, u[2 * i + 1], offset);
   }
-  const float2 ds8f = __half22float2(ds8);
-  return d4 * (sumi * ds8f.x - (8 * vdr / QI4_0) * ds8f.y);
+  return d4 * (sumi - offset) * __low2float(ds8);
 }
 
 template <int vdr>
@@ -228,18 +231,18 @@ static __device__ __forceinline__ float
 vec_dot_q4_1_q8_1_impl(const int *v, const int *u, const half2 &dm4,
                        const half2 &ds8) {
   int sumi = 0;
+  int sumu = 0;
 #pragma unroll
   for (int i = 0; i < vdr; ++i) {
     const int vi0 = (v[i] >> 0) & 0x0F0F0F0F;
     const int vi1 = (v[i] >> 4) & 0x0F0F0F0F;
     sumi = ggml_cuda_dp4a(vi0, u[2 * i + 0], sumi);
     sumi = ggml_cuda_dp4a(vi1, u[2 * i + 1], sumi);
+    sumu = ggml_cuda_dp4a(0x01010101, u[2 * i + 0], sumu);
+    sumu = ggml_cuda_dp4a(0x01010101, u[2 * i + 1], sumu);
   }
   const float2 dm4f = __half22float2(dm4);
-  const float2 ds8f = __half22float2(ds8);
-  const float d4d8 = dm4f.x * ds8f.x;
-  const float m4s8 = dm4f.y * ds8f.y;
-  return sumi * d4d8 + m4s8 / (QI8_1 / (vdr * QR4_1));
+  return __low2float(ds8) * (sumi * dm4f.x + sumu * dm4f.y);
 }
 
 template <int vdr>
@@ -247,6 +250,7 @@ static __device__ __forceinline__ float
 vec_dot_q5_0_q8_1_impl(const int *vl, const int *vh, const int *u,
                        const float &d5, const half2 &ds8) {
   int sumi = 0;
+  int offset = 0;
 #pragma unroll
   for (int i = 0; i < vdr; ++i) {
     int vi0 = (vl[i] >> 0) & 0x0F0F0F0F;
@@ -262,9 +266,10 @@ vec_dot_q5_0_q8_1_impl(const int *vl, const int *vh, const int *u,
     vi1 |= (vh[i] << 2) & 0x00100000;
     vi1 |= (vh[i] << 9) & 0x10000000;
     sumi = ggml_cuda_dp4a(vi1, u[2 * i + 1], sumi);
+    offset = ggml_cuda_dp4a(0x10101010, u[2 * i + 0], offset);
+    offset = ggml_cuda_dp4a(0x10101010, u[2 * i + 1], offset);
   }
-  const float2 ds8f = __half22float2(ds8);
-  return d5 * (sumi * ds8f.x - (16 * vdr / QI5_0) * ds8f.y);
+  return d5 * (sumi - offset) * __low2float(ds8);
 }
 
 template <int vdr>
@@ -272,6 +277,7 @@ static __device__ __forceinline__ float
 vec_dot_q5_1_q8_1_impl(const int *vl, const int *vh, const int *u,
                        const half2 &dm5, const half2 &ds8) {
   int sumi = 0;
+  int sumu = 0;
 #pragma unroll
   for (int i = 0; i < vdr; ++i) {
     int vi0 = (vl[i] >> 0) & 0x0F0F0F0F;
@@ -287,12 +293,11 @@ vec_dot_q5_1_q8_1_impl(const int *vl, const int *vh, const int *u,
     vi1 |= (vh[i] << 2) & 0x00100000;
     vi1 |= (vh[i] << 9) & 0x10000000;
     sumi = ggml_cuda_dp4a(vi1, u[2 * i + 1], sumi);
+    sumu = ggml_cuda_dp4a(0x01010101, u[2 * i + 0], sumu);
+    sumu = ggml_cuda_dp4a(0x01010101, u[2 * i + 1], sumu);
   }
   const float2 dm5f = __half22float2(dm5);
-  const float2 ds8f = __half22float2(ds8);
-  const float d5d8 = dm5f.x * ds8f.x;
-  const float m5s8 = dm5f.y * ds8f.y;
-  return sumi * d5d8 + m5s8 / (QI5_1 / vdr);
+  return __low2float(ds8) * (sumi * dm5f.x + sumu * dm5f.y);
 }
 
 template <int vdr>
