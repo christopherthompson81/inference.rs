@@ -176,3 +176,52 @@ Greedy, 200 tokens, pool on vs `INFERENCE_RS_SLIDING_POOL=0` at 512-token forwar
 - Gemma 3 4B (Q4_K_M GGUF): identical at 8, 1.4K, 7K and 19.6K tokens; KV at 32K 4,352 MB -> 640 MB + 728 MB pool
 - gpt-oss 20B (MXFP4 GGUF): identical at 8, 1.3K, 6.3K and 17.3K tokens; KV at 32K 1,536 MB -> 768 MB + 66 MB pool
   (128-token windows). Raw text without gpt-oss's chat format reads as junk both ways: an equivalence check only.
+
+## Run 8 - 2026-12-11 21:09
+
+Question (#1138): why Gemma 4 long prefill trails vLLM past ~43K. Reproduce on master (dc99c838e).
+
+Command: `scratchpad/swa/serve.sh BIN base --pa-cache-type none` (GGUF QAT q4_0, BF16 KV, default 512-token prompt
+chunks), then `needle.py CHARS` (chat endpoint, thinking off, needle mid-prompt, filler wiki_b + rust_b).
+
+- 39,306 tokens 17.8 s, 67,475 tokens 38.8 s, 95,840 tokens 67.8 s; all answer "violet harbor 7342". Per-token cost
+  0.45 -> 0.58 -> 0.71 ms: superlinear as in the issue.
+
+## Run 9 - 2026-12-11 21:30
+
+Question: where the 67K prefill's time goes, ours against vLLM's, by trace.
+
+Commands: `nsys_g4.sh BIN p67 300000 --pa-cache-type none` and `vllm_g4.sh p67 300000` (`nsys launch` the server,
+warm with a 20K-character prompt, trace one 67,475-token needle prefill between `nsys start`/`stop`); vLLM 0.34.0 untimed
+by nsys with `--no-enable-prefix-caching --max-num-seqs 1 --max-model-len 110000`.
+
+- Ours, 38.9 s: head-512 fattn `<512,512,8,8>` 20.8 s (1,048 calls = 8 full layers x 131 chunks), Q4_0 MMQ 13.3 s,
+  head-256 fattn (sliding) 2.0 s, the rest under 0.6 s each.
+- The head-512 calls launch 128 blocks a chunk (512 tokens x 16 heads / 64 columns) at one block per SM on 82 SMs:
+  1.56 waves. Per SM the tile runs ~434 GFLOPS, x82 = 35.6 TFLOPS, the 3090's dense f16 rate with f32 accumulation:
+  compute-bound at peak, the loss is the half-empty second wave. Stream-k is off: the Ampere rule takes it only below
+  75% wave fill (here 78%); only the last partial chunk (82 blocks) used it.
+- vLLM, traced 50.3 s: TRITON_ATTN forced ("heterogeneous head dimensions ... FA4 not available"),
+  `kernel_unified_attention` 28.2 s over all 48 layers, Marlin W4A16 20.9 s; 2,496-token chunks.
+- vLLM untraced: 39,306 tokens 23.1 s, 67,475 50.6 s, 95,840 88.1 s (ours 17.8 / 38.8 / 67.8). Ours is faster at
+  every length. Run 6's vLLM times (26 / 35 / 43 s) do not reproduce: those prompts share their filler opening and
+  vLLM caches prefixes by default, so its longer prompts likely restored most of the shorter one's K/V while ours ran
+  with no prefix cache. #1138's premise is that measurement.
+
+## Run 10 - 2026-12-11 21:46
+
+Question: does stream-k fill the head-512 tail wave, and at what cost elsewhere?
+
+Change: fattn's launch takes stream-k on pre-Ada NVIDIA when a tile covers at least 64 KV tiles (2,048 keys at
+`nbatch_fa` 32) and the waves are under 90% full (the old rule: under 75%, any length).
+
+- Gemma 4, same needle runs: 39,306 tokens 17.2 s (17.8), 67,475 37.0 s (38.8), 95,840 63.6 s (67.8); all correct.
+- Trace at 67K: head-512 fattn 20.8 -> 18.5 s plus 0.17 s of `stream_k_fixup_general`, 82 blocks a call; the chunk
+  at ~60K context 36.4 -> 32.2 ms. Half of the ideal 22% (a full tail wave): with all 82 SMs streaming the same K/V at
+  once each tile runs slower than the 46 of the old tail wave did, so the kernel is partly bandwidth-bound here.
+- Qwen3.6-35B-A3B-NVFP4 (head-256 full layers), three ~29K prompts, alternating builds: 4,153-4,166 tok/s before,
+  4,231-4,241 after (+1.9%).
+
+Reading: ours was already ahead of vLLM (Run 9); this widens it to 26-28%. A wider tile (all 16 heads of the KV head,
+128 columns) would halve the K/V traffic, but at head 512 its Q tile alone (128 KB) overflows Ampere's 99 KB of
+shared memory, so that is not a config change.
