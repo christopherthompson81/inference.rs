@@ -132,18 +132,17 @@ impl DeviceMappedModelLoader for Inkling2Loader {
     fn checkpoint_tensor_bytes(
         &self,
         _config: &str,
-        tensor_name: &str,
-        dtype: &str,
-        stored_bytes: usize,
-    ) -> Option<usize> {
-        if !tensor_name.contains(".mlp.experts.") {
-            return None;
-        }
-        let widened = dtype == "U8" && tensor_name.ends_with("_weight_scale");
-        Some(if widened {
-            stored_bytes * DType::F32.size_in_bytes()
-        } else {
-            stored_bytes
+    ) -> inference_nn::loaders::CheckpointTensorBytes {
+        Box::new(|tensor_name, dtype, stored_bytes| {
+            if !tensor_name.contains(".mlp.experts.") {
+                return None;
+            }
+            let widened = dtype == "U8" && tensor_name.ends_with("_weight_scale");
+            Some(if widened {
+                stored_bytes * DType::F32.size_in_bytes()
+            } else {
+                stored_bytes
+            })
         })
     }
 

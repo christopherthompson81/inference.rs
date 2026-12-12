@@ -1549,6 +1549,7 @@ pub(crate) fn open_load_session(
                 embeddings_on_host,
                 moe_expert_cache,
                 vulkan: available_devices.first().is_some_and(Device::is_vulkan),
+                cuda: available_devices.first().is_some_and(Device::is_cuda),
             },
         },
         paged_attn_config,

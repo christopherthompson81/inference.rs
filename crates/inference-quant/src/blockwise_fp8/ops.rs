@@ -752,6 +752,129 @@ pub(crate) fn fp8_quantize_activation_static(input: &Tensor, scale: &Tensor) -> 
     )))
 }
 
+/// Activation rows the FP8 W8A16 GEMV takes at once (`W8A16_MAX_ROWS` in `blockwise_fp8_gemm.cu`).
+#[cfg(feature = "cuda")]
+pub const FP8_W8A16_GEMV_MAX_ROWS: usize = 8;
+#[cfg(feature = "cuda")]
+const FP8_W8A16_CHUNK: usize = 16;
+#[cfg(feature = "cuda")]
+const FP8_W8A16_ALIGN: usize = 16;
+
+#[cfg(feature = "cuda")]
+type W8a16Launch<T> = unsafe extern "C" fn(
+    *const T,
+    *const F8E4M3,
+    *const f32,
+    *mut T,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    inference_tensor::cuda::cudarc::driver::sys::CUstream,
+);
+
+/// `x @ weight.T` with `weight` E4M3 and 16-bit or f32 activations, scales read at `(n / block[0], k / block[1])` of
+/// a rank-2 `scales`; `None` where the GEMV can't run it (too many rows, misaligned rows, a block narrower than a chunk).
+#[cfg(feature = "cuda")]
+pub fn fp8_w8a16_gemv(
+    x: &Tensor,
+    weight: &Tensor,
+    scales: &Tensor,
+    block: [usize; 2],
+) -> Result<Option<Tensor>> {
+    use crate::blockwise_fp8::ffi;
+
+    let (Ok((m, k)), Ok((_, weight_k)), Ok(_)) = (x.dims2(), weight.dims2(), scales.dims2()) else {
+        return Ok(None);
+    };
+    let aligned = |t: &Tensor| {
+        t.is_contiguous()
+            && (t.layout().start_offset() * t.dtype().size_in_bytes())
+                .is_multiple_of(FP8_W8A16_ALIGN)
+    };
+    if !ffi::HAVE_BLOCKWISE_GEMM_KERNELS
+        || m == 0
+        || m > FP8_W8A16_GEMV_MAX_ROWS
+        || k != weight_k
+        || !k.is_multiple_of(FP8_W8A16_CHUNK)
+        || !block[1].is_multiple_of(FP8_W8A16_CHUNK)
+        || block[0] == 0
+        || weight.dtype() != DType::F8E4M3
+        || scales.dtype() != DType::F32
+        || !matches!(x.device(), inference_tensor::Device::Cuda(_))
+        || !aligned(x)
+        || !aligned(weight)
+        || !scales.is_contiguous()
+    {
+        return Ok(None);
+    }
+    let out = match x.dtype() {
+        DType::BF16 => w8a16_gemv_as(x, weight, scales, block, ffi::launch_fp8_w8a16_gemv_bf16)?,
+        DType::F16 => w8a16_gemv_as(x, weight, scales, block, ffi::launch_fp8_w8a16_gemv_f16)?,
+        DType::F32 => w8a16_gemv_as(x, weight, scales, block, ffi::launch_fp8_w8a16_gemv_f32)?,
+        _ => return Ok(None),
+    };
+    Ok(Some(out))
+}
+
+#[cfg(feature = "cuda")]
+fn w8a16_gemv_as<
+    T: inference_tensor::cuda_backend::CudaDType
+        + inference_tensor::cuda::cudarc::driver::DeviceRepr
+        + WithDType,
+>(
+    x: &Tensor,
+    weight: &Tensor,
+    scales: &Tensor,
+    block: [usize; 2],
+    launch: W8a16Launch<T>,
+) -> Result<Tensor> {
+    use inference_tensor::{CudaStorage, Storage};
+
+    use crate::utils::slice_ptr;
+
+    let inference_tensor::Device::Cuda(dev) = x.device() else {
+        unreachable!()
+    };
+    let ((m, k), (n, _), (_, scale_stride)) = (x.dims2()?, weight.dims2()?, scales.dims2()?);
+    let (x_storage, x_layout) = x.storage_and_layout();
+    let (w_storage, w_layout) = weight.storage_and_layout();
+    let (s_storage, s_layout) = scales.storage_and_layout();
+    let (Storage::Cuda(xs), Storage::Cuda(ws), Storage::Cuda(ss)) =
+        (&*x_storage, &*w_storage, &*s_storage)
+    else {
+        inference_tensor::bail!("FP8 GEMV expects CUDA storage");
+    };
+    let out = unsafe { dev.alloc::<T>(m * n)? };
+    {
+        let (x_ptr, _x_guard) = slice_ptr(xs.as_cuda_slice::<T>()?, x_layout.start_offset());
+        let (w_ptr, _w_guard) = slice_ptr(ws.as_cuda_slice::<F8E4M3>()?, w_layout.start_offset());
+        let (s_ptr, _s_guard) = slice_ptr(ss.as_cuda_slice::<f32>()?, s_layout.start_offset());
+        let (out_ptr, _out_guard) = slice_ptr(&out, 0);
+        unsafe {
+            launch(
+                x_ptr as *const T,
+                w_ptr as *const F8E4M3,
+                s_ptr as *const f32,
+                out_ptr as *mut T,
+                m as i32,
+                n as i32,
+                k as i32,
+                scale_stride as i32,
+                block[0] as i32,
+                block[1] as i32,
+                dev.cuda_stream().cu_stream(),
+            )
+        };
+    }
+    Ok(Tensor::from((
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+        inference_tensor::Shape::from_dims(&[m, n]),
+    )))
+}
+
 /// FP8 blockwise matmul.
 /// Computes output = input @ weight.T where weight is FP8 blockwise quantized.
 /// - input: [M, K] in fp16/bf16

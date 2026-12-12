@@ -121,6 +121,8 @@ pub(crate) struct AutoDeviceMapSizingInputs<'a> {
     pub moe_expert_cache: Option<usize>,
     // Vulkan keeps some checkpoint tensors in its own layouts (FP8 as Q8_0, a large token table f16)
     pub vulkan: bool,
+    // CUDA keeps FP8 checkpoint linears as their E4M3 bytes
+    pub cuda: bool,
 }
 
 impl AutoDeviceMapSizes {
@@ -287,6 +289,7 @@ pub(crate) fn checkpoint_inventory(
         config: inputs.config.to_string(),
         dtype,
         vulkan: inputs.vulkan,
+        cuda: inputs.cuda,
         num_layers,
     };
     let mut last = LAST_INVENTORY.lock().expect("inventory memo poisoned");
@@ -300,12 +303,9 @@ pub(crate) fn checkpoint_inventory(
         num_layers,
         dtype,
         inputs.vulkan,
+        inputs.cuda,
         |name| inputs.loader.checkpoint_layer_index(inputs.config, name),
-        |name, dtype, stored| {
-            inputs
-                .loader
-                .checkpoint_tensor_bytes(inputs.config, name, dtype, stored)
-        },
+        inputs.loader.checkpoint_tensor_bytes(inputs.config),
     )?;
     *last = Some((key, sizes.clone()));
     Ok(sizes)
@@ -317,6 +317,7 @@ struct InventoryKey {
     config: String,
     dtype: DType,
     vulkan: bool,
+    cuda: bool,
     num_layers: usize,
 }
 

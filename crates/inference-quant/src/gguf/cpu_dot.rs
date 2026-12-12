@@ -7,7 +7,7 @@ use inference_tensor::quantized::k_quants::{
 
 use super::iq_tables::{IQ2XXS_GRID, IQ3S_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS};
 use super::kernel::GgufType;
-use super::raw::KVALUES_IQ4NL;
+use super::raw::{KVALUES_FP4, KVALUES_IQ4NL, NVFP4_SCALES, NVFP4_SUB_BLOCK};
 
 #[path = "grid_dot.rs"]
 mod grid;
@@ -34,6 +34,57 @@ const IQ4_KS_BYTES: usize = QK_K / 32 + QK_K / 2;
 const IQ4_KSS_ROW_SCALE: usize = 4;
 // ik's shifted IQ4_K table is the IQ4_NL one plus this, picked by a sub-block scale code's low bit
 const IQ4_KSS_SHIFT: i8 = 4;
+
+// block_nvfp4: a UE4M3 scale per 16 values, then 32 bytes (a sub-block's byte j holding its values j and j + 8)
+const NVFP4_BYTES: usize = NVFP4_SCALES + 2 * NVFP4_SUB_BLOCK;
+// raw.rs's ue4m3_to_f32 for every byte: the halved scale the doubled E2M1 values take
+const UE4M3_HALF: [f32; 256] = ue4m3_half();
+
+const fn ue4m3_half() -> [f32; 256] {
+    let mut table = [0f32; 256];
+    let mut x = 1;
+    while x < 256 {
+        let (exp, man) = (((x >> 3) & 0x0F) as i32, (x & 0x07) as f32);
+        // (1 + man / 8) * 2^(exp - 7) / 2, or man * 2^-9 / 2 for a denormal; 0x7F is NaN, read as zero
+        let (mut value, mut shift) = if exp == 0 {
+            (man, 10)
+        } else {
+            (8.0 + man, 11 - exp)
+        };
+        while shift > 0 {
+            value *= 0.5;
+            shift -= 1;
+        }
+        while shift < 0 {
+            value *= 2.0;
+            shift += 1;
+        }
+        table[x] = if x == 0x7F { 0.0 } else { value };
+        x += 1;
+    }
+    table
+}
+
+// one NVFP4 block against its two Q8 blocks: sub-block s takes Q8 block s / 2's half s % 2
+fn nvfp4_block_generic(block: &[u8; NVFP4_BYTES], ys: &[Q8Block32; 2]) -> f32 {
+    let (scales, qs) = block.split_at(NVFP4_SCALES);
+    let half = NVFP4_SUB_BLOCK / 2;
+    (0..NVFP4_SCALES)
+        .map(|s| {
+            let y = &ys[s / 2];
+            let base = s % 2 * NVFP4_SUB_BLOCK;
+            let q = &qs[s * half..][..half];
+            let sum = (0..half)
+                .map(|j| {
+                    i32::from(KVALUES_FP4[usize::from(q[j] & 0x0F)]) * i32::from(y.qs[base + j])
+                        + i32::from(KVALUES_FP4[usize::from(q[j] >> 4)])
+                            * i32::from(y.qs[base + half + j])
+                })
+                .sum::<i32>();
+            UE4M3_HALF[usize::from(scales[s])] * y.d * sum as f32
+        })
+        .sum()
+}
 
 const fn iq2_xxs_signs() -> [u64; 128] {
     let mut table = [0u64; 128];
@@ -162,6 +213,7 @@ pub(crate) fn supports_32(ty: GgufType) -> bool {
             | GgufType::Q8_0
             | GgufType::Q4_1
             | GgufType::Q5_1
+            | GgufType::Nvfp4
     )
 }
 
@@ -200,6 +252,7 @@ pub(crate) fn vec_dot_32_x4(ty: GgufType, row: &[u8], ys: [&[Q8Block32]; 4]) -> 
             GgufType::Q4_0 => return unsafe { avx2::q4_0_32_x4(row, ys) },
             GgufType::Q5_0 => return unsafe { avx2::q5_0_32_x4(row, ys) },
             GgufType::Q8_0 => return unsafe { avx2::q8_0_32_x4(row, ys) },
+            GgufType::Nvfp4 => return unsafe { avx2::nvfp4_32_x4(row, ys) },
             _ => {}
         }
     }
@@ -237,6 +290,7 @@ pub(crate) fn vec_dot_32(ty: GgufType, row: &[u8], ys: &[Q8Block32]) -> f32 {
             GgufType::Q4_0 => return unsafe { avx2::q4_0_32(row, ys) },
             GgufType::Q5_0 => return unsafe { avx2::q5_0_32(row, ys) },
             GgufType::Q8_0 => return unsafe { avx2::q8_0_32(row, ys) },
+            GgufType::Nvfp4 => return unsafe { avx2::nvfp4_32(row, ys) },
             _ => {}
         }
     }
@@ -245,6 +299,13 @@ pub(crate) fn vec_dot_32(ty: GgufType, row: &[u8], ys: &[Q8Block32]) -> f32 {
 
 fn vec_dot_32_generic(ty: GgufType, row: &[u8], ys: &[Q8Block32]) -> f32 {
     match ty {
+        GgufType::Nvfp4 => row
+            .as_chunks::<NVFP4_BYTES>()
+            .0
+            .iter()
+            .zip(ys.as_chunks::<2>().0)
+            .map(|(block, ys)| nvfp4_block_generic(block, ys))
+            .sum(),
         GgufType::Iq4Nl => row
             .as_chunks::<IQ4_NL_BYTES>()
             .0
@@ -700,9 +761,10 @@ mod avx2 {
     use super::{
         BLOCK32_QS, IQ2_XXS_BYTES, IQ2_XXS_SCALE, IQ2_XXS_SIGNS, IQ2XXS_GRID, IQ3_S_BYTES,
         IQ3_S_QH, IQ3_S_QS, IQ3_S_SCALES, IQ3_S_SIGNS, IQ3S_GRID, IQ4_KS_BYTES, IQ4_KSS_BYTES,
-        IQ4_KSS_ROW_SCALE, IQ4_KSS_SHIFT, IQ4_NL_BYTES, IQ4_XS_BYTES, IQ4_XS_QS, KVALUES_IQ4NL,
-        PREFETCH_AHEAD, Q4_0_BYTES, Q4_0_OFFSET, Q5_0_BYTES, Q5_0_OFFSET, Q5_0_QH, Q5_0_QS,
-        Q8_0_BYTES, Q8Block32, TileRow, f16_at, iq2_xxs_words, iq4_xs_sub_scale, row_scale,
+        IQ4_KSS_ROW_SCALE, IQ4_KSS_SHIFT, IQ4_NL_BYTES, IQ4_XS_BYTES, IQ4_XS_QS, KVALUES_FP4,
+        KVALUES_IQ4NL, NVFP4_BYTES, NVFP4_SCALES, NVFP4_SUB_BLOCK, PREFETCH_AHEAD, Q4_0_BYTES,
+        Q4_0_OFFSET, Q5_0_BYTES, Q5_0_OFFSET, Q5_0_QH, Q5_0_QS, Q8_0_BYTES, Q8Block32, TileRow,
+        UE4M3_HALF, f16_at, iq2_xxs_words, iq4_xs_sub_scale, row_scale,
     };
 
     // byte b of each 32-bit sign word spread over lanes 8b..8b+8, then each lane's bit
@@ -1016,6 +1078,78 @@ mod avx2 {
             unsafe { _mm256_storeu_ps(out[t].as_mut_ptr(), acc[t]) };
         }
         out
+    }
+
+    // an NVFP4 block's two halves (sub-blocks 2h and 2h + 1, a Q8 block's 32 values) as signed values
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn decode_nvfp4(block: &[u8; NVFP4_BYTES]) -> [__m256i; 2] {
+        // SAFETY: the codebook holds 16 bytes, a block 32 nibble bytes past its scales
+        let (values, bits) = unsafe {
+            (
+                _mm_loadu_si128(KVALUES_FP4.as_ptr().cast()),
+                [
+                    _mm_loadu_si128(block[NVFP4_SCALES..].as_ptr().cast()),
+                    _mm_loadu_si128(block[NVFP4_SCALES + NVFP4_SUB_BLOCK..].as_ptr().cast()),
+                ],
+            )
+        };
+        let m4 = _mm_set1_epi8(0x0f);
+        bits.map(|bits| {
+            let lo = _mm_shuffle_epi8(values, _mm_and_si128(bits, m4));
+            let hi = _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits, 4), m4));
+            // a sub-block's byte j holds its values j and j + 8: its low nibbles, then its high ones
+            _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi))
+        })
+    }
+
+    // a half's values against a Q8 block, scaled per sub-block (lanes 0-3 the first, 4-7 the second) into `acc`
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn nvfp4_half(w: __m256i, y: &Q8Block32, scales: [u8; 2], acc: __m256) -> __m256 {
+        let q = load_q8(&y.qs);
+        // |w| <= 12 against |y| <= 127: a pair sum stays within i16
+        let p16 = _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(q, w));
+        let sum = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+        let d = _mm256_set_m128(
+            _mm_set1_ps(UE4M3_HALF[usize::from(scales[1])] * y.d),
+            _mm_set1_ps(UE4M3_HALF[usize::from(scales[0])] * y.d),
+        );
+        _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), d, acc)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn nvfp4_32(row: &[u8], ys: &[Q8Block32]) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        for (block, y) in row
+            .as_chunks::<NVFP4_BYTES>()
+            .0
+            .iter()
+            .zip(ys.as_chunks::<2>().0)
+        {
+            prefetch_ahead(block, 1);
+            let w = decode_nvfp4(block);
+            for h in 0..2 {
+                acc = nvfp4_half(w[h], &y[h], [block[2 * h], block[2 * h + 1]], acc);
+            }
+        }
+        hsum(acc)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn nvfp4_32_x4(row: &[u8], ys: [&[Q8Block32]; 4]) -> [f32; 4] {
+        let mut acc = [_mm256_setzero_ps(); 4];
+        for (b, block) in row.as_chunks::<NVFP4_BYTES>().0.iter().enumerate() {
+            prefetch_ahead(block, 1);
+            let w = decode_nvfp4(block);
+            for t in 0..4 {
+                for h in 0..2 {
+                    let scales = [block[2 * h], block[2 * h + 1]];
+                    acc[t] = nvfp4_half(w[h], &ys[t][2 * b + h], scales, acc[t]);
+                }
+            }
+        }
+        acc.map(|a| hsum(a))
     }
 
     // a block's 16 nibble bytes as 32 values: the low nibbles first, then the high ones
@@ -2049,6 +2183,56 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    // NVFP4 (64-value blocks, a UE4M3 scale per 16) dots as its dequantized row does, the AVX2 kernel within rounding of
+    // the generic one and its four-row form bit for bit; random scale bytes cover NaN (0x7F) and denormals
+    #[test]
+    fn nvfp4_dots_match_dequantized_rows() {
+        for x in 0..=u8::MAX {
+            assert_eq!(
+                UE4M3_HALF[usize::from(x)].to_bits(),
+                super::super::raw::ue4m3_to_f32(x).to_bits(),
+                "scale byte {x:#x}"
+            );
+        }
+        let xs = (0..BLOCKS * QK32)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 13.0)
+            .collect::<Vec<_>>();
+        let mut ys = vec![Q8Block32::ZERO; BLOCKS];
+        Q8Block32::quantize(&xs, &mut ys);
+        let values = ys
+            .iter()
+            .flat_map(|y| y.qs.iter().map(move |&q| y.d * f32::from(q)))
+            .collect::<Vec<_>>();
+        assert!(supports_32(GgufType::Nvfp4));
+        for seed in 0..8 {
+            let row = bytes(BLOCKS / 2 * NVFP4_BYTES, seed);
+            let weights =
+                super::super::raw::dequantize_rows(GgufType::Nvfp4, BLOCKS * QK32, &row).unwrap();
+            let expected: f32 = weights.iter().zip(&values).map(|(w, x)| w * x).sum();
+            let tolerance = 1e-4
+                * weights
+                    .iter()
+                    .zip(&values)
+                    .map(|(w, x)| (w * x).abs())
+                    .sum::<f32>();
+            let generic = vec_dot_32_generic(GgufType::Nvfp4, &row, &ys);
+            let got = vec_dot_32(GgufType::Nvfp4, &row, &ys);
+            assert!(
+                (generic - expected).abs() <= tolerance,
+                "seed {seed}: generic {generic} vs {expected}"
+            );
+            assert!(
+                (got - expected).abs() <= tolerance,
+                "seed {seed}: {got} vs {expected}"
+            );
+            let quad = vec_dot_32_x4(GgufType::Nvfp4, &row, [&ys[..]; 4]);
+            assert!(
+                quad.iter().all(|q| q.to_bits() == got.to_bits()),
+                "seed {seed}: {quad:?} vs {got}"
+            );
         }
     }
 

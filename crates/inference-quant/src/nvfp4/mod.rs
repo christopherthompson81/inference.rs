@@ -340,13 +340,24 @@ impl Nvfp4Layer {
         if !in_dim.is_multiple_of(gguf_blocks::GGUF_BLOCK_VALUES) {
             return Ok(None);
         }
-        let mut bytes = Vec::new();
-        let mut globals = Vec::with_capacity(experts.len());
-        for vb in experts {
-            let weight =
-                Self::modelopt_weight(in_dim, out_dim, spec, &vb.clone().set_device(Device::Cpu))?;
-            bytes.extend(weight.block_bytes()?);
-            globals.push(weight.global_scale);
+        use rayon::prelude::*;
+        let parts = experts
+            .par_iter()
+            .map(|vb| {
+                let weight = Self::modelopt_weight(
+                    in_dim,
+                    out_dim,
+                    spec,
+                    &vb.clone().set_device(Device::Cpu),
+                )?;
+                Ok((weight.block_bytes()?, weight.global_scale))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut bytes = Vec::with_capacity(parts.iter().map(|(part, _)| part.len()).sum());
+        let mut globals = Vec::with_capacity(parts.len());
+        for (part, global) in parts {
+            bytes.extend_from_slice(&part);
+            globals.push(global);
         }
         Ok(Some((bytes, globals)))
     }

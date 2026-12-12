@@ -319,7 +319,8 @@ impl MoEExperts {
         #[cfg(feature = "cuda")]
         if let (Some(slots), Some(device)) =
             (vb.moe_expert_cache(), offload::cuda_device(&layer_device))
-            && let Some(offloaded) = Self::load_offloaded(cfg, &vb, comm, slots, device, act)?
+            && let Some(offloaded) =
+                Self::load_offloaded(cfg, &vb, comm, slots, device, act, quantization_config)?
         {
             return Ok(Self::from_backend(
                 MoEExpertsBackendImpl::Offloaded(offloaded),
@@ -871,6 +872,7 @@ impl MoEExperts {
         slots: usize,
         device: &inference_tensor::CudaDevice,
         act: Activation,
+        quantization_config: &Option<QuantizedConfig>,
     ) -> Result<Option<Box<offload::OffloadedExperts>>> {
         let Some(glu) = backends::glu_activation(act) else {
             return Ok(None);
@@ -903,7 +905,14 @@ impl MoEExperts {
             }
         }
         let Some(fast) = FastExpertsWeights::from_weight_source(cfg, &host_vb, comm)? else {
-            return Ok(None);
+            return Self::load_offloaded_checkpoint(
+                cfg,
+                &host_vb,
+                quantization_config,
+                slots,
+                device,
+                glu,
+            );
         };
         let mut stacks = Vec::with_capacity(3);
         for projection in [
@@ -936,6 +945,56 @@ impl MoEExperts {
             cfg.num_experts_per_tok,
             device,
             offload::OffloadGate::Glu(glu),
+        )
+        .map(|experts| Some(Box::new(experts)))
+    }
+
+    // a ModelOpt NVFP4 checkpoint's experts as llama.cpp's blocks in pinned memory, each with its second-level scales
+    #[cfg(feature = "cuda")]
+    fn load_offloaded_checkpoint(
+        cfg: &MoEExpertsConfig,
+        host_vb: &ShardedVarBuilder,
+        quantization_config: &Option<QuantizedConfig>,
+        slots: usize,
+        device: &inference_tensor::CudaDevice,
+        glu: inference_quant::GluActivationType,
+    ) -> Result<Option<Box<offload::OffloadedExperts>>> {
+        let Some(config) = quantization_config else {
+            return Ok(None);
+        };
+        if inference_quant::get_immediate_isq().is_some() || host_vb.lora_registry().is_some() {
+            return Ok(None);
+        }
+        let names = cfg.expert_proj_names;
+        let Some(stacks) = inference_quant::checkpoint_nvfp4_expert_stacks(
+            config,
+            host_vb,
+            cfg.num_experts,
+            cfg.hidden_size,
+            cfg.moe_intermediate_size,
+            [names.gate, names.up, names.down],
+        )?
+        else {
+            return Ok(None);
+        };
+        if !stacks
+            .iter()
+            .all(|s| inference_quant::cpu_experts::supports(s.ty, s.dims[2]))
+        {
+            return Ok(None);
+        }
+        let host = stacks
+            .iter()
+            .map(|s| inference_quant::HostExpertStack::new(s.ty, s.dims, &s.bytes, device))
+            .collect::<Result<Vec<_>>>()?;
+        let [gate, up, down] = stacks.map(|s| s.scales);
+        offload::OffloadedExperts::new_scaled(
+            host,
+            slots,
+            cfg.num_experts_per_tok,
+            device,
+            offload::OffloadGate::Glu(glu),
+            Some(offload::ExpertScaleSet { gate, up, down }),
         )
         .map(|experts| Some(Box::new(experts)))
     }

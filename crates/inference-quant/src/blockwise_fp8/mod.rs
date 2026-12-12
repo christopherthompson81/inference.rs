@@ -11,6 +11,8 @@ mod deepgemm;
 #[cfg(all(feature = "cuda", has_blockwise_fp8_kernels))]
 pub(crate) mod mma;
 pub(crate) mod ops;
+#[cfg(feature = "cuda")]
+pub use ops::{FP8_W8A16_GEMV_MAX_ROWS, fp8_w8a16_gemv};
 pub use ops::{
     fp8_blockwise_dequantize, fp8_blockwise_quantize, fused_add_rms_norm_quantized,
     fused_add_rms_norm_quantized_with_normalized,

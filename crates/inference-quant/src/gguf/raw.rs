@@ -31,9 +31,9 @@ const TILE_GROUP_ROWS: usize = 16;
 // ggml-common.h's kvalues_fp4: E2M1 doubled, which the UE4M3 scale halves back
 // 2^-128's f32 bits (a denormal), the halved scale of E8M0's 0
 const E8M0_HALF_DENORMAL: u32 = 0x0020_0000;
-const KVALUES_FP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
-const NVFP4_SCALES: usize = 4;
-const NVFP4_SUB_BLOCK: usize = 16;
+pub(super) const KVALUES_FP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+pub(super) const NVFP4_SCALES: usize = 4;
+pub(super) const NVFP4_SUB_BLOCK: usize = 16;
 const UE4M3_NAN: u8 = 0x7F;
 const DEQUANT_MIN_BLOCKS_PER_TASK: usize = 64;
 
@@ -874,7 +874,7 @@ fn e8m0_to_f32_half(e: u8) -> f32 {
 }
 
 // ggml_ue4m3_to_fp32: E4M3 without its sign, halved for the doubled E2M1 table; 0x7F (NaN) reads as zero
-fn ue4m3_to_f32(x: u8) -> f32 {
+pub(super) fn ue4m3_to_f32(x: u8) -> f32 {
     if x == 0 || x == UE4M3_NAN {
         return 0.0;
     }
