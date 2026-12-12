@@ -893,6 +893,10 @@ static __global__ void flash_attn_mask_to_KV_max(
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t n_kv_max, cudaStream_t stream);
 
+// KV tiles from which a tile's work dwarfs the stream-k fixup, and the wave fill below which stream-k pays there
+static constexpr int FATTN_STREAM_K_LONG_KV_TILES = 64;
+static constexpr int FATTN_STREAM_K_LONG_KV_EFFICIENCY = 90;
+
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
@@ -1360,7 +1364,8 @@ void launch_fattn(
 
     dim3 blocks_num;
     if (stream_k) {
-        auto should_use_stream_k = [](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
+        auto should_use_stream_k = [](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ,
+                                      const int ntiles_KV) {
             const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
             const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
 
@@ -1370,11 +1375,15 @@ void launch_fattn(
             if (amd_wmma_available(cc) && DKQ == 64) {
                 return true; // TODO better configuration
             }
+            // a tile over a long context outweighs the fixup: the tail wave's idle SMs cost more
+            if (GGML_CUDA_CC_IS_NVIDIA(cc) && ntiles_KV >= FATTN_STREAM_K_LONG_KV_TILES) {
+                return tiles_efficiency_percent < FATTN_STREAM_K_LONG_KV_EFFICIENCY;
+            }
             return tiles_efficiency_percent < 75;
         };
 
         const int  max_blocks   = max_blocks_per_sm*nsm;
-        const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
+        const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0], ntiles_KV);
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;
