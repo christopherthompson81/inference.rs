@@ -2668,6 +2668,8 @@ pub(crate) const ROUTER_PUSH_BYTES: u32 = 13 * 4;
 // the expert matvec's rows a workgroup, and the router shader's limits
 const MATVEC_ROWS: usize = 8;
 const MAX_ROUTER_EXPERTS: usize = 1024;
+// moe_router_256.comp's cap, below which a thread's experts stay in registers
+const REGISTER_ROUTER_EXPERTS: usize = 256;
 const MAX_ROUTER_TOP_K: usize = 32;
 
 /// `y[slot] = W[ids[slot]] x[slot / x_div]` over a stack of Q5_0 experts (each `rows x cols`) in `weights`, each
@@ -3133,7 +3135,13 @@ impl Recorder<'_> {
         bytes.extend(words(&[op.logits.1])?);
         let bias = op.bias.unwrap_or(op.logits.0);
         let buffers = [op.logits.0, bias, op.values, op.indices];
-        self.context.kernels.moe_router.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = if op.experts <= REGISTER_ROUTER_EXPERTS {
+            &kernels.moe_router_256
+        } else {
+            &kernels.moe_router
+        };
+        pipeline.dispatch(
             self,
             &buffers.map(|b| b.buffer),
             &bytes,

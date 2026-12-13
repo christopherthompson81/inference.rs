@@ -675,6 +675,8 @@ mod tests {
     const EXPERTS: usize = 16;
     // past the kernel's 128 threads, so a thread holds two experts and ties fall across the stride
     const WIDE_EXPERTS: usize = 160;
+    // past Vulkan's 256-expert register build, onto its shared-memory kernel
+    const WIDER_EXPERTS: usize = 320;
     const TOKENS: usize = 5;
     const TOLERANCE: f32 = 1e-6;
 
@@ -686,7 +688,7 @@ mod tests {
         let Ok(vk) = Device::new_vulkan(0) else {
             return Ok(());
         };
-        for experts in [EXPERTS, WIDE_EXPERTS] {
+        for experts in [EXPERTS, WIDE_EXPERTS, WIDER_EXPERTS] {
             vulkan_router_case(&vk, experts)?;
         }
         Ok(())

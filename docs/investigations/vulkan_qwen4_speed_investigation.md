@@ -2137,3 +2137,34 @@ Part of the spread is the greedy text diverging with the new summation order.
 Negative: a router build for <= 256 experts (each thread scans 8 selection values a pick instead of 32) moved
 `moe_router` 8.8 -> 8.4 us. The scan isn't where its time goes; reverted. The router's remaining cost is its serial
 chain (max, softmax sum, eight `best` reductions, thread 0's tail) on one workgroup.
+
+## Run 79 - 2026-12-13 17:36
+
+Question: does CUDA's router design (a thread's logits, scores and selection values in registers, each pick's owner
+handing its values to thread 0) beat our shared-memory `moe_router` on Vulkan?
+
+Kit profile, resident IQ4_XS decode (`bench --gen-len 512`), `moe_router` per dispatch (Qwen4: 256 experts, top 8):
+```
+shared-memory kernel (1024 cap)     8.8 us
+register design, 1024 cap          10.9 us
+register design, 256 cap            6.9 us
+```
+Under the 1024 cap the three 32-wide register arrays cost more than shared memory saves; at 256 they are 8 wide. Shipped
+as `moe_router_256.comp` for routers of up to 256 experts; wider ones (QFN's 512) keep the shared-memory kernel, now
+covered by a 320-expert case in `the_vulkan_router_routes_as_the_cpu_does`. A break probe (pick score swapped for the
+logit in the 256 build) fails that test. The host-timed router row in `vulkan_decode_matvec_bandwidth` couldn't tell
+them apart: its 4-value floor moved 6.2 -> 9.0 us between runs.
+
+Real-text decode (`dec_text.sh`, IQ4_XS resident), same sitting, wall seconds for 1000 tokens and the server's figure:
+```
+master Vulkan        8.74-9.19 s   124.8-125.2 tok/s
+vec4 dot (Run 78)    8.11-8.50 s   131.5-140.4
+vec4 dot + router    8.06-8.46 s   129.8-141.9
+CUDA                 7.87-7.91 s   142.9-143.0
+```
+The server's decode figure swings 130-142 within one Vulkan build (not on CUDA or master), so wall time is the steadier
+read: Vulkan ~4% faster than master, ~93-94% of CUDA (from ~89%). An hour earlier the vec4 build read 128-137, so the
+3090 drifted between sittings; the kernel times above decide, the end-to-end rows only confirm.
+
+Left of the decode gap: GPU idle after read-backs (~2 a token, ~700 us each, both backends' engine path), the swinging
+Vulkan decode figure, and the offload plan's quantized-KV attention fallback (0.40 vs 0.24 ms a token).

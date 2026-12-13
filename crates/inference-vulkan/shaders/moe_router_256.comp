@@ -1,0 +1,123 @@
+#version 450
+// moe_router.comp for up to 256 experts, as CUDA's moe_router_topk_kernel: a thread's logits, scores and selection
+// values stay in registers and each pick's owner hands thread 0 its logit and score. Under the 1024 cap those arrays
+// cost more than shared memory saves (a Qwen4 token's router 10.9 us vs 8.8; 6.9 at this cap).
+#extension GL_GOOGLE_include_directive : require
+const uint MAX_EXPERTS = 256;
+#include "moe_router_common.glsl"
+
+// each pick's logit and score, from the thread that owns it, for thread 0's weights
+shared float pick_logit[MAX_TOP_K];
+shared float pick_score[MAX_TOP_K];
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint base = pc.logits_off + tok * pc.experts;
+    // this thread's experts' clipped logits, scores and selection values, in registers through the picks
+    float raw[PER];
+    float sc[PER];
+    float cand[PER];
+    float m = -1.0 / 0.0;
+    [[unroll]] for (uint p = 0; p < PER; p++) {
+        uint e = t + p * THREADS;
+        float l = 0.0;
+        if (e < pc.experts) {
+            l = logits[base + e];
+            l = pc.has_clip != 0 ? clamp(l, pc.clip_min, pc.clip_max) : l;
+            m = max(m, l);
+        }
+        raw[p] = l;
+    }
+    float bv;
+    uint bi;
+    best(m, t < pc.experts ? t : NONE, bv, bi);
+    m = bv;
+    float total = 0.0;
+    [[unroll]] for (uint p = 0; p < PER; p++) {
+        float s = raw[p];
+        if (pc.score_fn == SOFTMAX) {
+            s = exp(s - m);
+            total += t + p * THREADS < pc.experts ? s : 0.0;
+        } else if (pc.score_fn == SIGMOID) {
+            s = 1.0 / (1.0 + exp(-s));
+        }
+        sc[p] = s;
+    }
+    if (pc.score_fn == SOFTMAX) {
+        total = total_of(total);
+        [[unroll]] for (uint p = 0; p < PER; p++) {
+            sc[p] /= total;
+        }
+    }
+    // bit p: this thread's expert t + p * THREADS is picked
+    uint taken = 0;
+    [[unroll]] for (uint p = 0; p < PER; p++) {
+        uint e = t + p * THREADS;
+        cand[p] = e < pc.experts ? sc[p] + (pc.has_bias != 0 ? bias[e] : 0.0) : 0.0;
+    }
+    uint chosen[MAX_TOP_K];
+    for (uint j = 0; j < pc.top_k; j++) {
+        float v = 0.0;
+        uint idx = NONE;
+        [[unroll]] for (uint p = 0; p < PER; p++) {
+            uint e = t + p * THREADS;
+            if (e < pc.experts && (taken >> p & 1u) == 0 && (idx == NONE || cand[p] > v)) {
+                v = cand[p];
+                idx = e;
+            }
+        }
+        best(v, idx, bv, bi);
+        chosen[j] = bi;
+        if (bi != NONE && bi % THREADS == t) {
+            uint q = bi / THREADS;
+            taken |= 1u << q;
+            float pl = 0.0;
+            float ps = 0.0;
+            [[unroll]] for (uint p = 0; p < PER; p++) {
+                if (p == q) {
+                    pl = raw[p];
+                    ps = sc[p];
+                }
+            }
+            pick_logit[j] = pl;
+            pick_score[j] = ps;
+        }
+    }
+    // thread 0 reads the picks' logits and scores, which their owners wrote
+    barrier();
+    if (t != 0) {
+        return;
+    }
+    float picked[MAX_TOP_K];
+    float wm = -1.0 / 0.0;
+    for (uint j = 0; j < pc.top_k; j++) {
+        wm = max(wm, pick_logit[j]);
+    }
+    float wsum = 0.0;
+    for (uint j = 0; j < pc.top_k; j++) {
+        float w = pick_score[j];
+        if (pc.weight_fn == SOFTMAX) {
+            w = exp(pick_logit[j] - wm);
+            wsum += w;
+        } else if (pc.weight_fn == SIGMOID) {
+            w = 1.0 / (1.0 + exp(-pick_logit[j]));
+        }
+        picked[j] = w;
+    }
+    float denominator = 0.0;
+    for (uint j = 0; j < pc.top_k; j++) {
+        if (pc.weight_fn == SOFTMAX) {
+            picked[j] /= wsum;
+        }
+        denominator += picked[j];
+    }
+    if (pc.norm_min > 0.0) {
+        denominator = max(denominator, pc.norm_min);
+    }
+    for (uint j = 0; j < pc.top_k; j++) {
+        float w = pc.renormalize != 0 ? picked[j] / denominator : picked[j];
+        values[tok * pc.top_k + j] = w * pc.output_scale;
+        indices[tok * pc.top_k + j] = chosen[j];
+    }
+}
