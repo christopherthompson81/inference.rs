@@ -3066,3 +3066,18 @@ alternating; greedy chat output (`temperature 0`, 300 tokens) on Vulkan and CUDA
 
 **Next:** opt Gemma 4 into replay (it is opt-in per model; Run 111 measured prefill -1.4% with replay forced on, worth
 re-measuring with the lookahead), then back to kernel time.
+
+## Run 114 - 2026-12-13 10:28
+
+**Question:** with the lookahead running (Run 113), should dense Gemma 4 replay its Vulkan decode by default?
+
+**Command:** `inference bench --vulkan ... gemma-4-12b-it-qat-q4_0 --prompt-len 1024 --gen-len 600`, the build with
+Gemma 4 opted in against the same build under `INFERENCE_VULKAN_REPLAY=0`, 3 alternating pairs; greedy chat output
+against the Run 110 reference.
+
+**Finding:** decode 87.1 / 85.9 / 86.9 replayed against 81.7 / 82.0 / 82.0 (+6.3, +4.8, +6.0%, 3 of 3). Prefill
+(TTFT) 1130 / 1020 / 759 against 1142 / 1209 / 739 tok/s, each run +-70-170 inside itself: noise, as replay captures
+decode steps only. Greedy output byte-identical.
+
+**Change:** Gemma 4 replays by default where it has the dense layout checked here (no MoE block, no per-layer inputs,
+no shared K/V); the E-series and the MoE model stay opt-in until measured.

@@ -2723,6 +2723,16 @@ impl crate::speculative::SpeculativeTargetMixin for TextModel {}
 
 impl crate::model::BlockDiffusionMixin for TextModel {}
 
+impl TextModel {
+    // the dense layout without per-layer inputs or shared K/V (12B): measured and checked under replay
+    pub(crate) fn replays_vulkan_decode(&self) -> bool {
+        self.embed_tokens_per_layer.is_none()
+            && self.layers.iter().all(|layer| {
+                layer.moe_block.is_none() && layer.self_attn.kv_shared_layer_index.is_none()
+            })
+    }
+}
+
 impl MultimodalModel for TextModel {
     fn forward(
         &self,
@@ -2736,6 +2746,10 @@ impl MultimodalModel for TextModel {
     fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn std::any::Any> {
         unreachable!()
     }
+    fn replays_vulkan_decode(&self) -> bool {
+        self.replays_vulkan_decode()
+    }
+
     fn cache(&self) -> &EitherCache {
         &self.cache
     }
