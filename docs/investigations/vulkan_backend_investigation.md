@@ -3021,3 +3021,22 @@ arithmetic, cached for the o projection. `fused_residual_blocks_match_quantized_
 32 threads, which the GLU's own comment measured 11 us slower on this shape; the small dispatches left are each worth
 under 1% and the same overlap may eat them. The rest of the gap to CUDA is in the matvecs' in-model time (GLU 80 us,
 CUDA 78; down 47, CUDA 41).
+
+## Run 112 - 2026-12-13 08:52
+
+**Question:** why replay gives Gemma 4 12B nothing (Run 111): is there idle time left for it to take, and what does
+its own per-step host work cost? (Replay was built and checked on Qwen4 only.)
+
+**Command:** `INFERENCE_VULKAN_REPLAY=0|1 VULKAN_KIT_PROFILE=batches inference bench --vulkan ... gemma-4-12b-it-qat-q4_0
+--prompt-len 1024 --gen-len 600` on the Run 110 build.
+
+**Finding:**
+- Off: decode 83.0 tok/s; idle between batches 265-287 ms of each 5 s window (~0.66 ms a token, 5.5% of it), of
+  which the host's turn after the sampled token's read-back is 142-149 ms (361-380 us each, ~0.35 ms a token).
+- On: decode 83.1. The batch view cannot see inside a replayed capture (its "idle" is the whole window), but the host's
+  turn after the read-back grows to 509-695 us each: replay's per-step host work (metadata staging and patching)
+  costs about what the in-step gaps it removes did.
+
+**Next:** time replay's per-step host path on Gemma (what it stages and patches each step: two block-table sets for the
+sliding pool and the full cache, shared-KV layers) before opting any other model in; the ~0.35 ms a token host turn
+after the read-back is there with or without replay and is the larger idle share.
