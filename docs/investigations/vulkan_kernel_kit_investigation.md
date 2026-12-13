@@ -1290,3 +1290,26 @@ idle): the GPU is saturated and what remains to CUDA is kernel time.
 
 **Next:** the per-dispatch profile under lookahead times only replays nothing overlapped; a per-replay pool there
 needs the dispatch stamps outside the captured buffers, not worth it while the batch view answers the question.
+
+## Run 37 - 2026-12-13 10:51
+
+**Question:** is the prefill spread of backend Run 114 (TTFT 740-1210 tok/s, +-70-170 within a run) the GPU's
+PowerMizer Adaptive mode ramping from P8 (210 MHz SM, 405 MHz memory at idle) at each ~1 s prefill?
+
+**Command:** `nvidia-settings -a '[gpu:0]/GPUPowerMizerMode=0|1'` (Adaptive, Prefer Maximum Performance; no root),
+5 s settle, then `inference bench --vulkan ... gemma-4-12b-it-qat-q4_0 --prompt-len 1024 --gen-len 300 --iterations
+5`, 3 alternating pairs, the Run 114 build; Adaptive restored after.
+
+**Finding:**
+- Adaptive: TTFT 1755.9 +-23.9, 1757.1 +-60.1, 1687.8 +-33.7; decode 83.7 +-0.3, 83.2 +-1.3, 83.1 +-2.3.
+- Maximum Performance: TTFT 1628.1 +-164.7, 1639.5 +-79.3, 1548.7 +-287.2; decode 85.6 +-0.3, 85.3 +-0.2, 85.7 +-0.5.
+- So not the ramp: Maximum Performance makes prefill ~7% slower and noisier, decode ~2.5% faster and steadier.
+  Likely the 370 W cap: memory held at full clock leaves the SM less of the budget in compute-bound prefill, which
+  then rides the power limit; memory-bound decode gains from never dropping the memory clock.
+- The large spread of Run 114 came with `--gen-len 600` and the default 3 iterations: the same build reads TTFT
+  ~1700 at `--gen-len 300 --iterations 5` against 740-1210 there. A prefill after a long decode reads slower;
+  unexplained (heat after 7 s at the power cap is a guess), and it means prefill and decode want separate runs.
+
+**Next:** leave the desktop on Adaptive; A/Bs keep both sides in one mode anyway. For consistency the lever is an SM
+clock locked below where the power cap bites (`nvidia-smi -lgc`, needs root), which should take out both the boost
+and power-cap swings; prefill rows measured in their own short-decode runs.
