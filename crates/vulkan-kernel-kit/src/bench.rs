@@ -377,6 +377,10 @@ pub struct Bench {
     roofline: std::sync::OnceLock<Roofline>,
     // what the warm-up's FMA kernel binds (written only on a sum it never makes)
     spin_out: Arc<Buffer>,
+    // NvPerf's sampler, opened on first use, or why there is none
+    sampler: std::sync::OnceLock<
+        std::result::Result<std::sync::Mutex<crate::counters::Sampler>, String>,
+    >,
 }
 
 /// Where [`compile`] finds `glslc`: this variable, else `glslc` on the path.
@@ -506,6 +510,7 @@ impl Bench {
                 device,
                 FMA_GROUPS as usize * WORKGROUP as usize * 4,
             )?),
+            sampler: std::sync::OnceLock::new(),
         })
     }
 
@@ -790,6 +795,26 @@ impl Bench {
             pipelines: counts.2.0,
             units: counts.2.1,
         })
+    }
+
+    /// The hardware counters (NVIDIA, through NvPerf's runtime where [`crate::NVPERF_ENV`] or the kit's cache has it)
+    /// while what `rep` records replays, as [`Self::sample`] runs it, repeated for a few milliseconds of GPU time per
+    /// counter config; else why there are none. The device's samples: the GPU should run nothing else meanwhile.
+    pub fn counters(
+        &self,
+        warmup: usize,
+        reps: usize,
+        rep: &mut dyn FnMut(&Recorder<'_>, usize) -> Result<()>,
+    ) -> Result<std::result::Result<crate::Counters, String>> {
+        let sampler = self.sampler.get_or_init(|| {
+            crate::counters::Sampler::open(&self.device).map(std::sync::Mutex::new)
+        });
+        let sampler = match sampler {
+            Ok(sampler) => sampler,
+            Err(why) => return Ok(Err(why.clone())),
+        };
+        let mut sampler = sampler.lock().expect("sampler lock");
+        sampler.measure(&mut || Ok(self.sample(warmup, reps, rep)?.ns * reps.max(1) as f64))
     }
 
     /// GPU nanoseconds a dispatch costs where it does nothing and each waits for the last on a barrier: what a
@@ -1132,6 +1157,54 @@ mod tests {
         assert!(compile(&source, &[]).is_err());
         let spirv = compile_for(&source, &[], Target::Vulkan13).expect("compiles for Vulkan 1.3");
         assert_eq!(spirv[..4], [0x03, 0x02, 0x23, 0x07]);
+    }
+
+    // NvPerf's sampler reads the warm-up's FMA kernel as issue bound with DRAM idle, and `selected` (one warp an issue
+    // by definition, counted in another pass than the issues) near 1: the stalls' per-nanosecond scaling holds
+    // (skips where there is no runtime)
+    #[test]
+    fn counters_read_an_fma_kernel_as_issue_bound() -> Result<()> {
+        let device = match Device::new() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        let bench = Bench::new(&device)?;
+        let counters = bench.counters(1, 20, &mut |r, _| {
+            let push = [FMA_ITERATIONS, NEVER];
+            bench.fma.dispatch(
+                r,
+                &[bench.spin_out.buffer],
+                &push_bytes(&push),
+                [FMA_GROUPS, 1, 1],
+            );
+            r.retain(bench.spin_out.clone());
+            Ok(())
+        })?;
+        let counters = match counters {
+            Ok(counters) => counters,
+            Err(why) => {
+                eprintln!("skipping: {why}");
+                return Ok(());
+            }
+        };
+        eprintln!("{counters}");
+        let share = |name| counters.shares.iter().find(|s| s.0 == name).map(|s| s.1);
+        assert!(counters.samples > 10, "{counters:?}");
+        assert!(share("issue").is_some_and(|v| v > 50.0), "{counters:?}");
+        assert!(share("DRAM").is_some_and(|v| v < 20.0), "{counters:?}");
+        let selected = counters
+            .stalls
+            .iter()
+            .find(|s| s.0 == "selected")
+            .map(|s| s.1);
+        assert!(
+            selected.is_some_and(|v| (0.9..1.1).contains(&v)),
+            "{counters:?}"
+        );
+        Ok(())
     }
 
     // the matrix shapes a kernel may be written for differ by vendor and driver; prints them for the device at hand

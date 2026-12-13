@@ -4736,6 +4736,10 @@ mod tests {
         const BLOCK: usize = 32;
         const HEADS: usize = 16;
         const MAX_CONTEXT: usize = 8192;
+        // with VULKAN_KIT_COUNTERS set, each line gets the hardware counters of its step (decode and reduce together)
+        let bench = std::env::var_os(crate::kit::COUNTERS_ENV)
+            .map(|_| crate::kit::Bench::new(context.device()))
+            .transpose()?;
         for (kv_heads, head, window) in [
             (8usize, 256usize, Some(1024usize)),
             (2, 512, None),
@@ -4820,6 +4824,14 @@ mod tests {
                         "head {head}, {kv_heads} kv heads, {len} positions, chunk {chunk:?}: {}",
                         each.join(", ")
                     );
+                    if let Some(bench) = &bench {
+                        match bench.counters(2, REPEATS, &mut |raw, _| {
+                            context.wrap(raw).paged_decode_at(&op, chunk)
+                        })? {
+                            Ok(counters) => println!("{counters}"),
+                            Err(why) => println!("  counters: none ({why})"),
+                        }
+                    }
                 }
             }
         }

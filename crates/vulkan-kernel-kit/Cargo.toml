@@ -11,10 +11,11 @@ license.workspace = true
 
 [dependencies]
 ash.workspace = true
+libloading = { version = "0.8", optional = true }
 
 [features]
 default = []
 # the measuring tools (timer, floor, roofline) and their built-in kernels, compiled with glslc
-bench = []
+bench = ["dep:libloading"]
 # tests that open a Vulkan device; `scripts/local_ci.sh --vulkan` runs them
 device-tests = ["bench"]

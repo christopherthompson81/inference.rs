@@ -590,6 +590,11 @@ impl Device {
         &self.device
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) fn entry(&self) -> &ash::Entry {
+        &self._entry
+    }
+
     /// The instance the device was opened from.
     pub fn instance(&self) -> &ash::Instance {
         &self.instance

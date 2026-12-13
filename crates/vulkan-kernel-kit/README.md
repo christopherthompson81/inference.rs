@@ -46,6 +46,14 @@ A Vulkan compute runtime for writing and measuring kernels, with the defaults CU
   bound from 75% of it, else "occupancy or issue" where no access costs much. A kernel that reads past the measured
   roofline, or computes past its unit's peak, gives the verdict "unknown": the roofline was measured slow (most often
   beside another process on the GPU), or its declared work or unit is wrong.
+- **Hardware counters** (also `bench`, NVIDIA): `Bench::counters` samples the device's counters every 20 us through
+  NVIDIA's NvPerf runtime while recorded work replays, and gives warps active, issue and DRAM shares of peak and the
+  warps stalled per instruction issued for each stall reason (long scoreboard, wait, not selected, ...). With
+  `VULKAN_KIT_COUNTERS` set, every `compare` variant and `diagnose` carries them. The runtime
+  (`libnvperf_grfx_host.so`, NVIDIA/nvperf-core's releases, under NVIDIA's Nsight Perf SDK license) is loaded at run
+  time from `VULKAN_KIT_NVPERF` or `~/.cache/vulkan-kernel-kit/nvperf/`; without it there are none. Samples cover the
+  whole device, so the GPU should run nothing else meanwhile. NvPerf's per-range profiler would attribute counters per
+  dispatch, but does not complete on an RTX 3090 (driver 620.70.10), and as a user the driver refuses its registers.
 - **Matrix shapes**: `Device::cooperative_matrix_shapes` lists every cooperative-matrix multiply the driver offers
   (sizes, component types, scope), as kernels are written per shape and the shapes differ by vendor and driver;
   `Device::cooperative_matrix_flexible_shapes` lists NVIDIA's cooperative matrix 2 granularities.

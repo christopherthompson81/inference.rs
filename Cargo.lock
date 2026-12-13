@@ -6946,6 +6946,7 @@ name = "vulkan-kernel-kit"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "libloading 0.8.9",
 ]
 
 [[package]]
