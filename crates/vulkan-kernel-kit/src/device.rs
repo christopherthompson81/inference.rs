@@ -83,6 +83,9 @@ const REQUIRED_EXTENSIONS: [&CStr; 3] = [
 /// data uploaded before the work that reads it. Two streams' open batches each reading what the other wrote would wait
 /// on each other: streams are for independent work that exchanges nothing else.
 pub struct Device {
+    // itself, for what a recorder makes on the side (a recording's snapshots)
+    #[cfg(feature = "bench")]
+    me: std::sync::Weak<Device>,
     _entry: ash::Entry,
     instance: ash::Instance,
     pub(crate) device: ash::Device,
@@ -245,6 +248,8 @@ pub struct Recorder<'a> {
     profiled: RefCell<Vec<crate::stream::Profiled>>,
     // the shape and multiply-adds the next profiled dispatch reports, set by its op
     shape: RefCell<Option<(String, u64)>>,
+    // why the next profiled dispatch's op turned down a faster kernel, set by its op
+    fallback: RefCell<Option<String>>,
     // the bytes the next profiled dispatch reads and writes, set by its op
     profile_bytes: Cell<u64>,
     profile_host_bytes: Cell<u64>,
@@ -520,7 +525,9 @@ impl Device {
             float8_matrix: has_fp8,
             matrix_subgroup: options.cooperative_matrix.filter(|_| has_coop),
         };
-        Ok(Arc::new(Self {
+        Ok(Arc::new_cyclic(|_me| Self {
+            #[cfg(feature = "bench")]
+            me: _me.clone(),
             labels,
             properties,
             pipeline_cache_dir: options.pipeline_cache_dir.clone(),
@@ -549,6 +556,11 @@ impl Device {
             executable_properties,
             shut: std::sync::atomic::AtomicBool::new(false),
         }))
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn arc(&self) -> Option<Arc<Device>> {
+        self.me.upgrade()
     }
 
     /// Calls `hook` with every buffer a copy, fill, write or dispatch is about to write, from then on: for a cache of
@@ -917,6 +929,7 @@ impl Device {
             queries: batch.queries,
             profiled: RefCell::new(std::mem::take(&mut batch.profiled)),
             shape: RefCell::new(None),
+            fallback: RefCell::new(None),
             profile_bytes: Cell::new(0),
             profile_host_bytes: Cell::new(0),
             profile_traffic: Cell::new(0),
@@ -1295,6 +1308,14 @@ pub fn constant_uploads<T>(upload: impl FnOnce() -> T) -> T {
     out
 }
 
+// whether a recording (`VULKAN_KIT_RECORD`) wants each dispatch's profile label
+fn recording() -> bool {
+    #[cfg(feature = "bench")]
+    return crate::record::wanted();
+    #[cfg(not(feature = "bench"))]
+    false
+}
+
 thread_local! {
     // when this thread recorded its last profiled dispatch
     static LAST_PROFILED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
@@ -1304,8 +1325,37 @@ impl Recorder<'_> {
     // a timestamp after `kernel`'s dispatch, while profiling and the batch's pool has room
     /// While profiling, the shape and multiply-adds the next dispatch reports (its op's main one).
     pub fn profile_shape(&self, shape: impl FnOnce() -> String, macs: usize) {
-        if self.queries.is_some() {
+        if self.queries.is_some() || recording() {
             *self.shape.borrow_mut() = Some((shape(), macs as u64));
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn pending_shape(&self) -> Option<String> {
+        self.shape.borrow().as_ref().map(|(shape, _)| shape.clone())
+    }
+
+    // runs `f` (commands recorded ahead of the next dispatch on the side) without its profile marks reaching them
+    #[cfg(feature = "bench")]
+    pub(crate) fn beside_next_dispatch(&self, f: impl FnOnce()) {
+        let shape = self.shape.borrow_mut().take();
+        let fallback = self.fallback.borrow_mut().take();
+        let bytes = self.profile_bytes.replace(0);
+        let host_bytes = self.profile_host_bytes.replace(0);
+        let traffic = self.profile_traffic.replace(0);
+        f();
+        *self.shape.borrow_mut() = shape;
+        *self.fallback.borrow_mut() = fallback;
+        self.profile_bytes.set(bytes);
+        self.profile_host_bytes.set(host_bytes);
+        self.profile_traffic.set(traffic);
+    }
+
+    /// While profiling, why the next dispatch's op chose it over a faster kernel it has (a gate the call fails): the
+    /// profile totals the time each kernel spends turned down for each reason.
+    pub fn profile_fallback(&self, reason: impl FnOnce() -> String) {
+        if self.queries.is_some() || recording() {
+            *self.fallback.borrow_mut() = Some(reason());
         }
     }
 
@@ -1342,6 +1392,9 @@ impl Recorder<'_> {
         groups: u64,
         footprint: crate::Footprint,
     ) {
+        // spent on this dispatch whether or not it is timed (a recording labels dispatches unprofiled)
+        let shape = self.shape.borrow_mut().take();
+        let fallback = self.fallback.borrow_mut().take();
         let Some(pool) = self.queries else {
             return;
         };
@@ -1352,7 +1405,6 @@ impl Recorder<'_> {
         let host = LAST_PROFILED
             .with(|last| last.replace(Some(now)))
             .map_or(0.0, |last| (now - last).as_nanos() as f64);
-        let shape = self.shape.borrow_mut().take();
         let bytes = self.profile_bytes.replace(0);
         let host_bytes = self.profile_host_bytes.replace(0);
         let traffic = self.profile_traffic.replace(0);
@@ -1365,6 +1417,7 @@ impl Recorder<'_> {
             kernel,
             unit,
             shape,
+            fallback,
             bytes,
             host_bytes,
             waited,

@@ -1055,3 +1055,105 @@ Reading:
 
 Next: head-512 decode with more workgroups in flight (split the head's value columns or positions further, as CUDA's
 stream-k does), measured with these counters; then the tile kernel's unrolling.
+
+## Run 29 - 2026-12-12 21:53
+
+**Question:** the decode round (#1246, backend Run 102) found three places the profile misled or said nothing
+(#1247): an unlabelled kernel's decode and prompt calls averaged into one row (the reduce: 8 us "each" over 2-6 us
+decode calls and 37 us prompt ones); a fallback kernel's time unseen (Gemma 4 12B's 1-kv-head global layers sat in
+`paged_decode_h512_f16` because their group of 16 failed the stream kernel's gate); and the small-grid advice
+("fewer, larger dispatches") pointing the wrong way. This run takes the first two.
+
+**Change:**
+- An unlabelled dispatch's row is keyed by its grid (`grid <=N`, the power of two at or above its workgroups), and one
+  line names the unlabelled kernels whose grid rows differ more than 3x a dispatch. The reduce now carries
+  `rows= chunks= head=`.
+- `Recorder::profile_fallback(reason)`: an op says why the next dispatch is not its faster kernel; the profile totals
+  each (kernel, reason) and its share of the window. inference-vulkan reports the stream decode's gate (quantized or
+  f32 cache, an uneven group split, a head without a build) and the cm2 / cm prompt attention's.
+- The counters test now runs alone (it rode with the GPU suite and read "selected" 1.19 against 0.9-1.1: the sampler
+  sees the whole GPU and reruns the workload per metric group).
+
+**Command:** `INFERENCE_VULKAN_REPLAY=0 VULKAN_KIT_PROFILE=1 inference bench --vulkan [--pa-cache-type q8] --format
+gguf -m gemma-4-12b-qat -f gemma-4-12b-it-qat-q4_0.gguf --prompt-len 4096 --gen-len 128`.
+
+**Finding:**
+- q8 KV: `fallbacks: 289.1 ms (5.9% of the GPU time) in kernels their ops chose over a faster one`, all decode:
+  `paged_decode_h256_quant` 196.5 ms and `paged_decode_h512_quant` 92.6 ms, "stream reads f16 caches, not quantized
+  ones". A quantized cache's decode has no in-place stream build; the f16 cache's step is ~2x faster.
+- f16 KV: no fallback line. The reduce's rows: decode `rows=64 chunks=1` 2.9-3.1 us; prompt `rows=8192 chunks=1`
+  36.6 us (head 256) and 70.4 us (head 512). A one-chunk reduce only copies, so prompt passes pay 7.4 ms over the window
+  for nothing: the prompt kernel could write its output when it does not split.
+- Still unlabelled with wide spreads: `convert_f16`, `embed_q6_k`, `paged_cache_write_f16`, `rms_norm_q8`, `rope`.
+
+**Next:** the one-workgroup / one-wave probe for the small-grid advice (#1247 item 3); the quantized decode's stream
+build and the one-chunk prompt reduce go to the backend log.
+
+## Run 30 - 2026-12-12 22:06
+
+**Question:** can the kit tell a dispatch bound by each workgroup's own chain from one bound by launch cost (#1247
+item 3)? The planner told Gemma 4 12B's 512-head decode (64 workgroups, 47 us) "fewer, larger dispatches"; the fix was
+the opposite.
+
+**Change:**
+- The planner reads a small grid against the dispatch floor: within two floors a dispatch, launch cost ("fewer, larger
+  dispatches"); past them, "most units idle while each workgroup's chain runs; split its work over more workgroups or
+  threads". The 47 us dispatch is ~43 floors: the second.
+- `Bench::diagnose` replays the kernel with every dispatch cut to one workgroup (and to one wave, where the residency
+  is known), through a bench-only grid cap on `Pipeline`'s dispatch. One workgroup alone at 60% of the whole grid's
+  time or more gives the verdict "chain", ahead of the probes' and occupancy's (kept in brackets); a bound verdict
+  (dispatch, memory, compute) stays. One alone past 1.5x the whole is a grid-stride kernel handing it the cut
+  workgroups' work: flagged as a problem, never read as a chain.
+- `paged_decode_at` takes a variant build of the same geometry, for diagnosis.
+
+**Command:** `cargo test -p vulkan-kernel-kit --features bench,device-tests --lib -- diagnose::`;
+`cargo test -p inference-vulkan --features vulkan --lib -- --ignored --nocapture diagnose_stream_decode_grid`.
+
+**Finding:**
+- Test kernel (dependent FMA chain, no stride): 8 workgroups 224.5 us, one alone 224.5 us (100%): "chain"; 8192
+  workgroups 744.6 us, one alone 14.9 us (2%): "compute or occupancy". The grid-stride `probed.comp` (1024
+  workgroups): one alone 8711 us, 145x the whole: flagged, verdict unchanged ("work on fma").
+- paged_decode_stream at 2 kv heads of 512, 1024 positions, chunk 32 (with its reduce): the 128-thread build 24.4 us,
+  one workgroup alone 23.9 (98%): "chain"; the 512-thread build 15.5 us, one alone 14.2 (91%): still "chain", which
+  the 16-position chunks then cut further (backend Run 102). The verdict names the fix that worked, first time.
+- The one-wave probe did not run: `diagnose`'s builds carry no driver statistics, so the residency is unknown.
+
+**Next:** driver statistics on diagnose's builds (for the wave probe), then recorded model shapes replayed as bench
+cases (#1247 item 4).
+
+## Run 31 - 2026-12-12 22:29
+
+**Question:** can a model run's own dispatches become bench cases (#1247 item 4)? Last round the hand-written bench ran
+Gemma 4 26B's 2 kv heads of 512 while 12B runs 1, and the gap stayed hidden.
+
+**Change:**
+- `VULKAN_KIT_RECORD=<dir>`: `Pipeline`'s dispatch writes the first of each (pipeline, push constants, grid, bound
+  buffers' sizes) with its SPIR-V, specialization constants, profile label and a running count. Bound buffers of up to
+  1 MiB are copied into mapped host buffers just before it, in stream order (the copies keep the dispatch's profile
+  marks off themselves). A snapshot is written once its batch has released it (its only owner left the recording).
+  Every allocation path (pooled, exact, imported) notes its buffer's size for this; `profile_shape` keeps a label
+  while recording even unprofiled.
+- `Bench::replay_recorded` rebuilds each pipeline, restores the snapshots, zeroes the rest, and times the whole grid
+  and one workgroup alone; records whose buffers will not allocate are skipped with the reason.
+- The ignored `record::tests::replay_a_recording` prints a recording (`VULKAN_KIT_REPLAY_DIR`) ranked by time alone
+  times count.
+
+**Command:** `INFERENCE_VULKAN_REPLAY=0 VULKAN_KIT_RECORD=<dir> inference bench --vulkan --format gguf -m gemma-4-12b-qat
+-f gemma-4-12b-it-qat-q4_0.gguf --prompt-len 1024 --gen-len 64` (decode 78.0 tok/s while recording: only first
+dispatches pay), then `VULKAN_KIT_REPLAY_DIR=<dir> cargo test -p vulkan-kernel-kit --features bench,device-tests --lib
+-- --ignored --nocapture replay_a_recording`.
+
+**Finding** (169 dispatches, 44 MB; the first pass missed every weight-bound kernel until exact and imported buffers
+noted their sizes):
+- Replayed times match the model's: GLU q4_0 15360 x 3840 79.8 us (85 in the model's profile), zero weights and all.
+- Decode, by time in the run: GLU 964 ms, down projection (`mat_vecs_long` 3840 x 15360) 550, lm head q6_k 248 (953
+  us a call), `rms_norm_q8` 244 ms over 48576 calls on ONE workgroup at ~5.0 us each (and 85 ms at 8 workgroups,
+  98% one alone: chain); `quantize_q8_1` at 2-8 workgroups ~4 us, chain; `mat_vecs_q4_0` 2048 x 3840 6.25 us, one
+  workgroup alone 66%: chain.
+- Prompt (512-row matmuls): `mul_mm_cm2_q4_0` 3840 x 512 x 15360 1044 us on 120 workgroups, one alone 870 us (83%):
+  chain, under a wave, a split-k candidate; 2048 x 512 x 3840 on 64 workgroups 92%.
+- `map_f32`, `copy_b32`, `rope` and `paged_cache_write_f16` stride over capped grids: flagged, their one-workgroup
+  times unread.
+
+**Next:** the decode norms on one workgroup and the prompt matmul's split-k go to the backend log; the coverage report
+(recorded shapes no bench case runs) is #1247 item 4's last part.

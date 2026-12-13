@@ -21,10 +21,45 @@ pub struct Pipeline {
     threads: Option<u32>,
     // the driver's statistics, under STATISTICS_ENV
     statistics: Option<std::sync::Arc<[crate::Executable]>>,
+    // what it was built from, for a recording to rebuild it
+    #[cfg(feature = "bench")]
+    pub(crate) spec: PipelineSpec,
 }
 
 // VkPipelineCacheHeaderVersionOne: header length, version, vendor, device (u32 each), then the cache UUID
 const CACHE_HEADER_BYTES: usize = 16 + vk::UUID_SIZE;
+
+#[cfg(feature = "bench")]
+thread_local! {
+    // a diagnosis's cap on each dispatch's workgroups on this thread, and the most a dispatch asked for under it
+    static GRID_CAP: std::cell::Cell<(Option<u64>, u64)> = const { std::cell::Cell::new((None, 0)) };
+}
+
+/// Runs `f` with every dispatch this thread records cut to at most `cap` workgroups (x first, then y, then z), and
+/// returns its result with the most workgroups a dispatch asked for. Timing only: the cut dispatches' results are wrong.
+#[cfg(feature = "bench")]
+pub(crate) fn with_grid_cap<T>(cap: Option<u64>, f: impl FnOnce() -> T) -> (T, u64) {
+    let previous = GRID_CAP.with(|c| c.replace((cap, 0)));
+    let out = f();
+    let (_, asked) = GRID_CAP.with(|c| c.replace(previous));
+    (out, asked)
+}
+
+#[cfg(feature = "bench")]
+fn capped(groups: [u32; 3]) -> [u32; 3] {
+    GRID_CAP.with(|c| {
+        let (cap, asked) = c.get();
+        let total = groups.iter().map(|&g| u64::from(g)).product::<u64>();
+        c.set((cap, asked.max(total)));
+        let Some(cap) = cap else { return groups };
+        let mut left = cap.max(1);
+        groups.map(|g| {
+            let kept = u64::from(g).min(left).max(1);
+            left = (left / kept).max(1);
+            kept as u32
+        })
+    })
+}
 
 // SPIR-V opcodes and decorations the binding scan reads
 const OP_TYPE_POINTER: u32 = 32;
@@ -188,11 +223,11 @@ impl PipelineCache {
 /// What [`PipelineCache::build_all`] builds one pipeline from.
 #[derive(Clone, Copy)]
 pub struct PipelineSpec {
-    spirv: &'static [u8],
-    bindings: usize,
-    push_bytes: u32,
-    name: &'static str,
-    subgroup: Option<u32>,
+    pub(crate) spirv: &'static [u8],
+    pub(crate) bindings: usize,
+    pub(crate) push_bytes: u32,
+    pub(crate) name: &'static str,
+    pub(crate) subgroup: Option<u32>,
     // the shader's specialization constant 0, where it is given
     constant: Option<u32>,
     // its specialization constants 0, 1, ... in order, where given (over `constant`)
@@ -200,6 +235,15 @@ pub struct PipelineSpec {
 }
 
 impl PipelineSpec {
+    // its specialization constants' values, in order
+    pub(crate) fn values(&self) -> Vec<u32> {
+        if self.constants.is_empty() {
+            self.constant.into_iter().collect()
+        } else {
+            self.constants.to_vec()
+        }
+    }
+
     /// A compute shader's SPIR-V, the storage buffers it binds, its push constants' size, and the name profiles and
     /// debug labels give it.
     pub const fn new(
@@ -295,21 +339,14 @@ impl Pipeline {
             push_bytes,
             name,
             subgroup,
-            constant,
-            constants,
+            ..
         } = *spec;
         let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv))
             .map_err(|err| Error::Invalid(format!("embedded SPIR-V: {err}")))?;
         let writes = writable_bindings(&code);
         let unit = crate::Unit::of_spirv(&code);
-        let threads = {
-            let values: Vec<u32> = if constants.is_empty() {
-                constant.into_iter().collect()
-            } else {
-                constants.to_vec()
-            };
-            crate::units::workgroup_threads(&code, &values)
-        };
+        let values = spec.values();
+        let threads = crate::units::workgroup_threads(&code, &values);
         let layout_bindings: Vec<_> = (0..bindings as u32)
             .map(|binding| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -349,11 +386,6 @@ impl Pipeline {
             if subgroup.is_some() {
                 stage = stage.push_next(&mut required);
             }
-            let values: Vec<u32> = if constants.is_empty() {
-                constant.into_iter().collect()
-            } else {
-                constants.to_vec()
-            };
             let entries: Vec<_> = (0..values.len() as u32)
                 .map(|id| {
                     vk::SpecializationMapEntry::default()
@@ -398,6 +430,8 @@ impl Pipeline {
                 unit,
                 threads,
                 statistics,
+                #[cfg(feature = "bench")]
+                spec: *spec,
             })
         }
     }
@@ -481,6 +515,10 @@ impl Pipeline {
         let hazards = crate::stream::time(crate::stream::HostPhase::Hazards);
         recorder.order_dispatch(buffers, self.writes, !ordered);
         drop(hazards);
+        #[cfg(feature = "bench")]
+        crate::record::note(recorder, self, buffers, push, groups);
+        #[cfg(feature = "bench")]
+        let groups = capped(groups);
         let _commands = crate::stream::time(crate::stream::HostPhase::Commands);
         // SAFETY: the command buffer is recording, and the descriptors' buffers outlive the submit (its caller waits)
         unsafe {

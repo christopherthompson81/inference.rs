@@ -25,6 +25,11 @@ const PAST_ROOFLINE: f64 = 1.1;
 const FLOOR_BOUND: f64 = 2.0;
 // a probe saving less than this share of the time leaves its access off the verdict
 const NOTABLE_SAVING: f64 = 0.1;
+// one workgroup alone taking this share of the whole dispatch's time: its own chain bounds the dispatch
+pub(crate) const CHAIN_BOUND: f64 = 0.6;
+// one workgroup alone past this multiple of the whole dispatch did more than its share: the kernel strides over the
+// grid, handing the cut workgroups' work to the one left, and the probe says nothing of its chain
+pub(crate) const GRID_STRIDED: f64 = 1.5;
 
 /// A kernel's limiter, from its time against the roofline and the dispatch floor and from what each probe saves.
 #[derive(Clone, Debug)]
@@ -46,9 +51,22 @@ pub struct Diagnosis {
     pub verdict: String,
     /// What makes its timings untrustworthy (a slowed or idle clock right after one).
     pub problems: Vec<String>,
+    /// One workgroup's and one wave's time against the whole grid's, where the dispatch has more than one.
+    pub grid: Option<Grid>,
+    // whether the verdict is the probes' or occupancy's, which a workgroup's chain (`grid`) overrides
+    open: bool,
     /// The hardware counters while it replayed ([`Bench::counters`]), or why there are none; asked for by
     /// [`crate::COUNTERS_ENV`].
     pub counters: Option<std::result::Result<crate::Counters, String>>,
+}
+
+/// A dispatch's grid cut down: its workgroups, one workgroup's GPU time alone, and one wave's (the workgroups its compute
+/// units hold at once, and their time) where the grid passes a wave and the residency is known.
+#[derive(Clone, Copy, Debug)]
+pub struct Grid {
+    pub groups: u64,
+    pub one_ns: f64,
+    pub wave: Option<(u64, f64)>,
 }
 
 /// A kernel's compute against its unit's peak.
@@ -72,6 +90,7 @@ impl Diagnosis {
             .iter()
             .map(|&(name, probe_ns)| (name, 1.0 - probe_ns / ns))
             .max_by(|a, b| a.1.total_cmp(&b.1));
+        let mut open = false;
         let verdict = if ns < FLOOR_BOUND * floor_ns {
             "dispatch: within two dispatch floors; fuse it into a neighbour".to_owned()
         } else if read_share > PAST_ROOFLINE {
@@ -97,6 +116,7 @@ impl Diagnosis {
                 c.peak_tflops
             )
         } else {
+            open = true;
             match costliest {
                 Some((name, saving))
                     if saving >= NOTABLE_SAVING && !PROBES.iter().any(|p| p.0 == name) =>
@@ -140,8 +160,31 @@ impl Diagnosis {
             probes,
             verdict,
             problems: Vec::new(),
+            grid: None,
+            open,
             counters: None,
         }
+    }
+
+    // a workgroup alone near the whole dispatch's time says more than the probes: its chain, not the GPU, is the limit
+    fn with_grid(mut self, grid: Grid) -> Self {
+        let share = grid.one_ns / self.ns;
+        if share > GRID_STRIDED {
+            self.problems.push(format!(
+                "one workgroup alone ran {share:.1}x the whole dispatch: the kernel strides over its grid, so the grid \
+                 probe reads more work, not its chain"
+            ));
+        } else if self.open && grid.groups > 1 && share >= CHAIN_BOUND {
+            self.verdict = format!(
+                "chain: one workgroup alone takes {:.0}% of the {} workgroups' time; split each workgroup's work over \
+                 more workgroups or threads (within one: {})",
+                100.0 * share,
+                grid.groups,
+                self.verdict
+            );
+        }
+        self.grid = Some(grid);
+        self
     }
 }
 
@@ -174,6 +217,23 @@ impl std::fmt::Display for Diagnosis {
                 ns / 1e3,
                 100.0 * (ns / self.ns - 1.0)
             )?;
+        }
+        if let Some(grid) = &self.grid {
+            write!(
+                f,
+                "\n  grid: {} workgroups; one alone {:.2} us ({:.0}%)",
+                grid.groups,
+                grid.one_ns / 1e3,
+                100.0 * grid.one_ns / self.ns
+            )?;
+            if let Some((groups, ns)) = grid.wave {
+                write!(
+                    f,
+                    ", one wave of {groups} {:.2} us ({:.0}%)",
+                    ns / 1e3,
+                    100.0 * ns / self.ns
+                )?;
+            }
         }
         match &self.counters {
             Some(Ok(counters)) => write!(f, "\n{counters}")?,
@@ -309,6 +369,30 @@ impl Bench {
             ));
         }
         diagnosis.useful_share = (subject.traffic > subject.bytes).then_some(useful_share);
+        let pipeline = &builds[0].1;
+        let time_capped =
+            |cap: u64, rep: &mut dyn FnMut(&Recorder<'_>, &Pipeline, usize) -> Result<()>| {
+                crate::pipeline::with_grid_cap(Some(cap), || {
+                    self.time(subject.warmup, subject.reps, |r, i| rep(r, pipeline, i))
+                })
+            };
+        let (one_ns, groups) = time_capped(1, &mut rep);
+        if groups > 1 {
+            let peaks = roofline.peaks(floor_ns);
+            let wave = peaks
+                .resident(&pipeline.footprint())
+                .map(|(resident, _)| u64::from(resident) * u64::from(peaks.compute_units))
+                .filter(|&wave| wave > 0 && wave < groups);
+            let wave = match wave {
+                Some(wave) => Some((wave, time_capped(wave, &mut rep).0?)),
+                None => None,
+            };
+            diagnosis = diagnosis.with_grid(Grid {
+                groups,
+                one_ns: one_ns?,
+                wave,
+            });
+        }
         if crate::counters::wanted() {
             let pipeline = &builds[0].1;
             diagnosis.counters =
@@ -316,6 +400,7 @@ impl Bench {
                     rep(r, pipeline, i)
                 })?);
         }
+        problems.append(&mut diagnosis.problems);
         diagnosis.problems = problems;
         Ok(diagnosis)
     }
@@ -420,6 +505,89 @@ mod tests {
         assert!(issue.verdict.starts_with("occupancy"), "{}", issue.verdict);
         let past = Diagnosis::new(10_000.0, 1000.0, 900.0, 0.2, at(2.0), quiet());
         assert!(past.verdict.starts_with("unknown"), "{}", past.verdict);
+        // a workgroup alone near the whole grid's time: its chain bounds the dispatch, ahead of the probes; a bound
+        // verdict stays; one alone far past the whole is a grid-stride kernel, flagged and never read as a chain
+        let grid = |one_ns| Grid {
+            groups: 64,
+            one_ns,
+            wave: None,
+        };
+        let chain =
+            Diagnosis::new(10_000.0, 1000.0, 900.0, 0.1, None, quiet()).with_grid(grid(9000.0));
+        assert!(
+            chain
+                .verdict
+                .starts_with("chain: one workgroup alone takes 90%"),
+            "{}",
+            chain.verdict
+        );
+        let wide =
+            Diagnosis::new(10_000.0, 1000.0, 900.0, 0.1, None, quiet()).with_grid(grid(500.0));
+        assert!(
+            wide.verdict.starts_with("compute or occupancy"),
+            "{}",
+            wide.verdict
+        );
+        let memory =
+            Diagnosis::new(10_000.0, 1000.0, 900.0, 0.9, None, quiet()).with_grid(grid(9000.0));
+        assert!(memory.verdict.starts_with("memory"), "{}", memory.verdict);
+        let strided =
+            Diagnosis::new(10_000.0, 1000.0, 900.0, 0.1, None, quiet()).with_grid(grid(300_000.0));
+        assert!(!strided.verdict.starts_with("chain"), "{}", strided.verdict);
+        assert!(
+            strided.problems.iter().any(|p| p.contains("strides")),
+            "{:?}",
+            strided.problems
+        );
+    }
+
+    // the grid probe: a few workgroups of a long dependent chain read as chain-bound; many short ones do not
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn the_grid_probe_tells_a_workgroups_chain_from_a_full_gpu() -> Result<()> {
+        let device = match crate::Device::new() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        const FEW: (u32, u32) = (8, 1 << 16);
+        const MANY: (u32, u32) = (8192, 4096);
+        let bench = Bench::new(&device)?;
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/tests/chain.comp");
+        let subject = Subject {
+            source: &source,
+            defines: &[],
+            target: Target::default(),
+            bindings: 1,
+            push_bytes: 8,
+            bytes: 0,
+            traffic: 0,
+            macs: 0,
+            warmup: 3,
+            reps: 10,
+            work_probes: &[],
+        };
+        let mut verdicts = Vec::new();
+        for (groups, iterations) in [FEW, MANY] {
+            let dst = Arc::new(crate::Buffer::new(&device, 4 * 256 * groups as usize)?);
+            let push: Vec<u8> = [iterations, u32::MAX]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            let diagnosis = bench.diagnose(&subject, |r, pipeline, _| {
+                pipeline.dispatch(r, &[dst.buffer], &push, [groups, 1, 1]);
+                r.retain(dst.clone());
+                Ok(())
+            })?;
+            eprintln!("{groups} workgroups:\n{diagnosis}");
+            assert_eq!(diagnosis.grid.map(|g| g.groups), Some(u64::from(groups)));
+            verdicts.push(diagnosis.verdict);
+        }
+        assert!(verdicts[0].starts_with("chain"), "{verdicts:?}");
+        assert!(!verdicts[1].starts_with("chain"), "{verdicts:?}");
+        Ok(())
     }
 
     // a kernel's own work probe is built, timed and named in the verdict when its work is what the time goes to

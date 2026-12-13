@@ -82,6 +82,60 @@ pub struct Roofline {
     pub unit_registers: Option<u32>,
 }
 
+/// A recorded dispatch [`Bench::replay_recorded`] could not run here: its directory, and why.
+pub type Skipped = (String, String);
+
+/// A recorded dispatch run alone ([`Bench::replay_recorded`]): its workgroups, GPU ns over the whole grid, and one
+/// workgroup's alone where it has more than one. One alone near the whole grid's time is bound by its own chain; far past
+/// it, the kernel strides over its grid (the one left did all the work).
+#[derive(Clone)]
+pub struct Replayed {
+    pub recorded: crate::record::Recorded,
+    pub groups: u64,
+    pub ns: f64,
+    pub one_ns: Option<f64>,
+}
+
+impl Replayed {
+    /// Its GPU ns alone times its dispatches in the run (once where no count was written).
+    pub fn run_ns(&self) -> f64 {
+        self.ns * self.recorded.count.max(1) as f64
+    }
+}
+
+impl std::fmt::Display for Replayed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let r = &self.recorded;
+        write!(
+            f,
+            "{:<30} {:<36} {:>6}x {:>8.2} ms: {:>6} workgroups {:>9.2} us",
+            r.name,
+            r.label,
+            r.count,
+            self.run_ns() / 1e6,
+            self.groups,
+            self.ns / 1e3
+        )?;
+        if let Some(one) = self.one_ns {
+            let share = one / self.ns;
+            let note = if share > crate::diagnose::GRID_STRIDED {
+                ": strides over its grid"
+            } else if share >= crate::diagnose::CHAIN_BOUND {
+                ": chain"
+            } else {
+                ""
+            };
+            write!(
+                f,
+                "; one alone {:.2} us ({:.0}%){note}",
+                one / 1e3,
+                100.0 * share
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// What bounds a piece of work: its multiply-adds' time at its unit's peak and its bytes' at the read bandwidth.
 #[derive(Clone, Copy, Debug)]
 pub struct WorkBound {
@@ -540,6 +594,77 @@ impl Bench {
     }
 
     // `spec`'s pipeline, destroyed with the bench
+    /// Every dispatch recorded under `root` ([`crate::RECORD_ENV`]) run alone: its snapshot buffers as recorded, the
+    /// rest zeroed, timed over its whole grid and cut to one workgroup (see [`Replayed`]); with the records whose
+    /// buffers would not allocate here (a binding past the device's limit), and why.
+    pub fn replay_recorded(
+        &self,
+        root: &std::path::Path,
+        warmup: usize,
+        reps: usize,
+    ) -> Result<(Vec<Replayed>, Vec<Skipped>)> {
+        let mut out = Vec::new();
+        let mut skipped = Vec::new();
+        for recorded in crate::record::Recorded::read_all(root)? {
+            let made: Result<Vec<Arc<Buffer>>> = recorded
+                .buffers
+                .iter()
+                .map(|(size, snapshot)| {
+                    Ok(Arc::new(match snapshot {
+                        Some(bytes) => Buffer::with_bytes(&self.device, bytes)?,
+                        None => Buffer::new(&self.device, *size as usize)?,
+                    }))
+                })
+                .collect();
+            let buffers = match made {
+                Ok(buffers) => buffers,
+                Err(err) => {
+                    skipped.push((recorded.dir.display().to_string(), err.to_string()));
+                    continue;
+                }
+            };
+            let pipeline = self.build(recorded.spec())?;
+            self.device.submit(|r| {
+                for (buffer, (size, snapshot)) in buffers.iter().zip(&recorded.buffers) {
+                    if snapshot.is_none() {
+                        r.fill(buffer.buffer, *size, 0);
+                    }
+                    r.retain(buffer.clone());
+                }
+                Ok(())
+            })?;
+            let handles: Vec<_> = buffers.iter().map(|b| b.buffer).collect();
+            let mut rep = |r: &Recorder<'_>, _: usize| {
+                pipeline.dispatch(r, &handles, &recorded.push, recorded.groups);
+                for buffer in &buffers {
+                    r.retain(buffer.clone());
+                }
+                Ok(())
+            };
+            let ns = self.time(warmup, reps, &mut rep)?;
+            let groups = recorded
+                .groups
+                .iter()
+                .map(|&g| u64::from(g))
+                .product::<u64>();
+            let one_ns = if groups > 1 {
+                Some(
+                    crate::pipeline::with_grid_cap(Some(1), || self.time(warmup, reps, &mut rep))
+                        .0?,
+                )
+            } else {
+                None
+            };
+            out.push(Replayed {
+                recorded,
+                groups,
+                ns,
+                one_ns,
+            });
+        }
+        Ok((out, skipped))
+    }
+
     fn build(&self, spec: PipelineSpec) -> Result<Arc<Pipeline>> {
         let cache = PipelineCache::open(&self.device)?;
         let built = cache.build_all(&self.device, &[spec]);

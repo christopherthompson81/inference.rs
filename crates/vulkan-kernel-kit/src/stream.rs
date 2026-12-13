@@ -200,6 +200,8 @@ pub(crate) struct Profiled {
     pub(crate) kernel: &'static str,
     pub(crate) unit: crate::Unit,
     pub(crate) shape: Option<(String, u64)>,
+    // why its op turned down a faster kernel for it
+    pub(crate) fallback: Option<String>,
     // the bytes it reads and writes, as its op estimated them (0: undeclared)
     pub(crate) bytes: u64,
     // of what it reads, the bytes in host memory, over the bus
@@ -705,6 +707,10 @@ const PLAN_PAST_BOUND: f64 = 1.1;
 const PLAN_FASTER: f64 = 1.2;
 // fusion runs the planner lists, by time a fused dispatch would save
 const FUSION_ROWS: usize = 8;
+// an unlabelled kernel's rows split by its grid, to this prefix and the power of two at or above its workgroups
+const GRID_LABEL: &str = "grid <=";
+// an unlabelled kernel whose grids' times a dispatch differ past this ratio is asked for a shape label
+const GRID_SPREAD: f64 = 3.0;
 
 /// Runs of two or more consecutive dispatches, each after a barrier and within `PLAN_FLOOR_BOUND` floors, from one
 /// batch's `(kernel, ns, waited)` in recorded order: each run's kernels with its GPU ns and the ns one fused dispatch
@@ -751,8 +757,9 @@ pub(crate) struct PlanRow {
     pub(crate) faster: Option<(crate::Unit, f64)>,
     // its dispatches that did not wait on a barrier, whose marginal times the share was not read from
     pub(crate) overlapped: u64,
-    // where its dispatches average fewer workgroups than the device has compute units: that average and the units
-    pub(crate) small_grid: Option<(f64, u32)>,
+    // where its dispatches average fewer workgroups than the device has compute units: that average, the units, and
+    // the GPU ns a dispatch in floors (near the floor, launch cost; well past it, each workgroup's own chain)
+    pub(crate) small_grid: Option<(f64, u32, f64)>,
     // where it declared its traffic: that as a multiple of its useful bytes, and its rate's share of the read bandwidth
     pub(crate) traffic: Option<(f64, f64)>,
     // where its last waves run part full: the share of its time they leave idle if a part-full wave runs as long as a
@@ -816,8 +823,12 @@ pub(crate) fn plan(rows: &[((&'static str, String), KernelStats)], peaks: &Peaks
                     .filter(|w| w.0 >= PLAN_WAVE_IDLE),
                 small_grid: {
                     let each = all.groups as f64 / all.count as f64;
-                    (each > 0.0 && each < f64::from(peaks.compute_units))
-                        .then_some((each, peaks.compute_units))
+                    let floors = all.ns / all.count as f64 / peaks.floor_ns.max(f64::MIN_POSITIVE);
+                    (each > 0.0 && each < f64::from(peaks.compute_units)).then_some((
+                        each,
+                        peaks.compute_units,
+                        floors,
+                    ))
                 },
                 limit,
                 unmeasured: k.macs > 0 && measured.is_none(),
@@ -844,6 +855,8 @@ pub(crate) struct Profile {
     pub(crate) peaks: Option<Peaks>,
     // each fusion run's occurrences, GPU ns and ns saved fused, since the last print
     runs: std::collections::HashMap<Vec<&'static str>, (u64, f64, f64)>,
+    // each fallback kernel and the reason its op gave: dispatches and GPU ns, since the last print
+    fallbacks: std::collections::HashMap<(&'static str, String), (u64, f64)>,
     pub(crate) ns_per_tick: f64,
     // whether a batch's query pool resets from the host
     host_reset: bool,
@@ -897,7 +910,15 @@ impl Profile {
         self.busy.0 += span as f64 * self.ns_per_tick;
         self.busy.1 += 1;
         for (i, d) in dispatches.iter().enumerate() {
-            let (shape, macs) = d.shape.clone().unwrap_or_default();
+            let (shape, macs) = d.shape.clone().unwrap_or_else(|| (grid_label(d.groups), 0));
+            if let Some(reason) = &d.fallback {
+                let fallen = self
+                    .fallbacks
+                    .entry((d.kernel, reason.clone()))
+                    .or_default();
+                fallen.0 += 1;
+                fallen.1 += ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
+            }
             let entry = self.kernels.entry((d.kernel, shape)).or_default();
             entry.unit = d.unit;
             entry.count += 1;
@@ -1028,6 +1049,12 @@ impl Profile {
                     );
                 }
             }
+            if let Some(line) = grid_spreads(&rows) {
+                eprintln!("  {line}");
+            }
+            for line in fallback_lines(std::mem::take(&mut self.fallbacks), total) {
+                eprintln!("  {line}");
+            }
             if let Some(peaks) = &self.peaks {
                 print_plan(&plan(&rows, peaks), total, peaks);
                 let mut runs: Vec<_> = self.runs.drain().collect();
@@ -1064,6 +1091,57 @@ impl Profile {
             self.since = Some(std::time::Instant::now());
         }
     }
+}
+
+// an unlabelled dispatch's row: decode and prompt calls of one kernel run grids far apart, so they stay apart
+fn grid_label(groups: u64) -> String {
+    format!("{GRID_LABEL}{}", groups.max(1).next_power_of_two())
+}
+
+// unlabelled kernels whose grid rows' times a dispatch spread past GRID_SPREAD (rows split by grid, a shape label
+// would say which call each is), in one line
+fn grid_spreads(rows: &[((&'static str, String), KernelStats)]) -> Option<String> {
+    let mut each: std::collections::BTreeMap<&str, (f64, f64, usize)> = Default::default();
+    for ((name, shape), k) in rows {
+        if shape.starts_with(GRID_LABEL) && k.count > 0 {
+            let us = k.ns / 1e3 / k.count as f64;
+            let e = each.entry(name).or_insert((f64::MAX, 0.0, 0));
+            *e = (e.0.min(us), e.1.max(us), e.2 + 1);
+        }
+    }
+    let spread: Vec<String> = each
+        .into_iter()
+        .filter(|(_, (lo, hi, grids))| *grids > 1 && *hi > GRID_SPREAD * lo)
+        .map(|(name, (lo, hi, grids))| format!("{name} ({grids}, {lo:.1}-{hi:.1} us)"))
+        .collect();
+    (!spread.is_empty()).then(|| {
+        format!(
+            "unlabelled, rows split by grid (grids, us a dispatch); a shape label would name each: {}",
+            spread.join(", ")
+        )
+    })
+}
+
+// the time kernels ran in place of a faster one their op turned down, most first, with the reasons it gave
+fn fallback_lines(
+    fallbacks: std::collections::HashMap<(&'static str, String), (u64, f64)>,
+    total_ns: f64,
+) -> Vec<String> {
+    if fallbacks.is_empty() {
+        return Vec::new();
+    }
+    let mut rows: Vec<_> = fallbacks.into_iter().collect();
+    rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    let ns: f64 = rows.iter().map(|r| r.1.1).sum();
+    let mut lines = vec![format!(
+        "fallbacks: {:.1} ms ({:.1}% of the GPU time) in kernels their ops chose over a faster one",
+        ns / 1e6,
+        100.0 * ns / total_ns.max(1.0)
+    )];
+    lines.extend(rows.into_iter().map(|((kernel, reason), (count, ns))| {
+        format!("  {kernel:<22} {count:>8}x {:>8.1} ms: {reason}", ns / 1e6)
+    }));
+    lines
 }
 
 // the planner's rows: what each loses against its bound, and the share of the window's GPU time that is
@@ -1106,10 +1184,17 @@ fn plan_line(row: &PlanRow, total_ns: f64) -> String {
             100.0 * share
         ));
     }
-    if let Some((each, units)) = row.small_grid {
-        line.push_str(&format!(
-            "; {each:.0} workgroups a dispatch, under one a compute unit ({units}): fewer, larger dispatches"
-        ));
+    match row.small_grid {
+        Some((each, units, floors)) if floors < PLAN_FLOOR_BOUND => line.push_str(&format!(
+            "; {each:.0} workgroups a dispatch, under one a compute unit ({units}), {floors:.1} floors each: launch \
+             cost, so fewer, larger dispatches"
+        )),
+        Some((each, units, floors)) => line.push_str(&format!(
+            "; {each:.0} workgroups a dispatch, under one a compute unit ({units}), {floors:.0} floors each: past \
+             launch cost, most units idle while each workgroup's chain runs; split its work over more workgroups or \
+             threads (diagnose's grid probe times one workgroup alone)"
+        )),
+        None => {}
     }
     if let (Some((idle, resident, limit)), None) = (row.waves, row.small_grid) {
         line.push_str(&format!(
@@ -1652,7 +1737,11 @@ mod tests {
         let overlapped: Vec<_> = plan.iter().map(|r| r.overlapped).collect();
         assert_eq!(overlapped, [0, 3, 0, 0, 0, 0, 0, 0]);
         let small: Vec<_> = plan.iter().map(|r| r.small_grid).collect();
-        assert_eq!(small[0], Some((20.0, 82)));
+        assert_eq!(small[0].map(|s| (s.0, s.1)), Some((20.0, 82)));
+        assert!(
+            small[0].is_some_and(|s| s.2 > super::PLAN_FLOOR_BOUND),
+            "{small:?}"
+        );
         assert!(small[1..].iter().all(Option::is_none));
         // twice its useful bytes in 2 ms: 1000 GB/s, all of the read bandwidth
         assert_eq!(plan[0].traffic, Some((2.0, 1.0)));
@@ -1865,5 +1954,55 @@ mod tests {
         hazards.note(&[a, d], 0b10, false);
         assert!(hazards.conflicts(&[c], 0));
         assert!(hazards.conflicts(&[d], 0));
+    }
+
+    // an unlabelled kernel's decode and prompt grids land in their own rows; asked for a label only when their times
+    // a dispatch differ widely
+    #[test]
+    fn unlabelled_grids_split_and_wide_spreads_ask_for_a_label() {
+        assert_eq!(super::grid_label(694), format!("{}1024", super::GRID_LABEL));
+        assert_eq!(
+            super::grid_label(6224),
+            format!("{}8192", super::GRID_LABEL)
+        );
+        assert_eq!(super::grid_label(0), format!("{}1", super::GRID_LABEL));
+        let row = |name: &'static str, groups: u64, us: f64| {
+            (
+                (name, super::grid_label(groups)),
+                KernelStats {
+                    count: 10,
+                    ns: us * 1e4,
+                    ..Default::default()
+                },
+            )
+        };
+        let rows = [
+            row("reduce", 694, 6.0),
+            row("reduce", 6224, 37.0),
+            row("norm", 64, 2.0),
+            row("norm", 4096, 3.0),
+        ];
+        let spreads = super::grid_spreads(&rows).expect("reduce spreads");
+        assert!(spreads.ends_with("reduce (2, 6.0-37.0 us)"), "{spreads}");
+        assert!(super::grid_spreads(&rows[2..]).is_none());
+    }
+
+    // fallbacks summed by kernel and reason, most time first, as a share of the window
+    #[test]
+    fn fallbacks_total_by_kernel_and_reason() {
+        let mut fallbacks = std::collections::HashMap::new();
+        fallbacks.insert(("slow", "group 16 > 8".to_string()), (4u64, 4e6));
+        fallbacks.insert(("slower", "f32 cache".to_string()), (2u64, 6e6));
+        let lines = super::fallback_lines(fallbacks, 100e6);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].contains("10.0 ms (10.0% of the GPU time)"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("slower") && lines[1].ends_with("f32 cache"),
+            "{lines:?}"
+        );
+        assert!(super::fallback_lines(Default::default(), 1.0).is_empty());
     }
 }
