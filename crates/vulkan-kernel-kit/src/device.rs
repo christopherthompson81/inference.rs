@@ -245,6 +245,8 @@ pub struct Recorder<'a> {
     profiled: RefCell<Vec<crate::stream::Profiled>>,
     // the shape and multiply-adds the next profiled dispatch reports, set by its op
     shape: RefCell<Option<(String, u64)>>,
+    // why the next profiled dispatch's op turned down a faster kernel, set by its op
+    fallback: RefCell<Option<String>>,
     // the bytes the next profiled dispatch reads and writes, set by its op
     profile_bytes: Cell<u64>,
     profile_host_bytes: Cell<u64>,
@@ -917,6 +919,7 @@ impl Device {
             queries: batch.queries,
             profiled: RefCell::new(std::mem::take(&mut batch.profiled)),
             shape: RefCell::new(None),
+            fallback: RefCell::new(None),
             profile_bytes: Cell::new(0),
             profile_host_bytes: Cell::new(0),
             profile_traffic: Cell::new(0),
@@ -1309,6 +1312,14 @@ impl Recorder<'_> {
         }
     }
 
+    /// While profiling, why the next dispatch's op chose it over a faster kernel it has (a gate the call fails): the
+    /// profile totals the time each kernel spends turned down for each reason.
+    pub fn profile_fallback(&self, reason: impl FnOnce() -> String) {
+        if self.queries.is_some() {
+            *self.fallback.borrow_mut() = Some(reason());
+        }
+    }
+
     /// While profiling, the bytes the next dispatch reads and writes (its op's estimate), read against the device's
     /// bandwidth in the profile's planner.
     pub fn profile_bytes(&self, bytes: usize) {
@@ -1353,6 +1364,7 @@ impl Recorder<'_> {
             .with(|last| last.replace(Some(now)))
             .map_or(0.0, |last| (now - last).as_nanos() as f64);
         let shape = self.shape.borrow_mut().take();
+        let fallback = self.fallback.borrow_mut().take();
         let bytes = self.profile_bytes.replace(0);
         let host_bytes = self.profile_host_bytes.replace(0);
         let traffic = self.profile_traffic.replace(0);
@@ -1365,6 +1377,7 @@ impl Recorder<'_> {
             kernel,
             unit,
             shape,
+            fallback,
             bytes,
             host_bytes,
             waited,

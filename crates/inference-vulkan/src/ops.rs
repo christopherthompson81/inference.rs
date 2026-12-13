@@ -3520,6 +3520,24 @@ impl Recorder<'_> {
             .and_then(|coop| coop.paged_prefill_cm2(s))
             .map(|shipped| variant.unwrap_or(shipped));
         // the kernel and the prompt rows a workgroup takes
+        if let Some(coop) = self.context.coop.as_ref() {
+            let cm2_builds = coop.has_paged_prefill_cm2();
+            if cm2.is_none() && cm2_builds {
+                self.profile_fallback(|| match (s.head_size, s.f16, s.quant) {
+                    (PREFILL_CM2_HEAD | PREFILL_CM2_WIDE_HEAD, false, None) => {
+                        "cm2 prompt attention reads f16 or quantized caches, not f32".to_string()
+                    }
+                    (head, ..) => format!("cm2 prompt attention has no build for head {head}"),
+                });
+            } else if cm2.is_none() && self.prefill_cm(s, group).is_none() {
+                self.profile_fallback(|| {
+                    format!(
+                        "cm prompt attention has no build for head {} at group {group}",
+                        s.head_size
+                    )
+                });
+            }
+        }
         let (pipeline, workgroup_rows) = match cm2 {
             Some((pipeline, cm2_rows)) => (pipeline, (cm2_rows / group).max(1)),
             None => match self.prefill_cm(s, group) {
@@ -3544,6 +3562,7 @@ impl Recorder<'_> {
                 op.rows.div_ceil(workgroup_rows) as u32,
             ],
         );
+        self.profile_reduce(op.rows * op.heads, splits, s.head_size);
         self.context.kernels.paged_decode_reduce.dispatch(
             self,
             &[op.partials.buffer, op.out.0.buffer],
@@ -3674,6 +3693,7 @@ impl Recorder<'_> {
             &bytes,
             [splits as u32, s.kv_heads as u32, op.rows as u32],
         );
+        self.profile_reduce(op.rows * op.heads, splits, s.head_size);
         self.context.kernels.paged_decode_reduce.dispatch(
             self,
             &[op.partials.buffer, op.out.0.buffer],
@@ -3707,6 +3727,14 @@ impl Recorder<'_> {
         Some((self.context.coop.as_ref()?.paged_prefill(s, width), rows))
     }
 
+    // paged_decode_reduce's label: decode and prompt calls combine very different numbers of rows and chunks
+    fn profile_reduce(&self, rows: usize, chunks: usize, head_size: usize) {
+        self.profile_shape(
+            || format!("rows={rows} chunks={chunks} head={head_size}"),
+            0,
+        );
+    }
+
     pub fn paged_decode(&self, op: &PagedDecode<'_>) -> Result<()> {
         self.paged_decode_at(op, None)
     }
@@ -3722,12 +3750,24 @@ impl Recorder<'_> {
         // an f16 cache's query heads read their keys in place (paged_decode_stream_f16), a larger group split evenly
         // over workgroups of up to PAGED_STREAM_GROUP heads, each reading the kv head's keys and values
         let stream_splits = group.div_ceil(PAGED_STREAM_GROUP).max(1);
-        let stream = s.f16
-            && s.quant.is_none()
-            && group.is_multiple_of(stream_splits)
-            && s.head_size <= PAGED_STREAM_MAX_HEAD
-            && s.head_size
-                .is_multiple_of(PAGED_X_F16 * PAGED_STREAM_CHUNK / PAGED_STREAM_MIN_CHUNK);
+        let stream_rejection = if s.quant.is_some() {
+            Some("stream reads f16 caches, not quantized ones".to_string())
+        } else if !s.f16 {
+            Some("stream reads f16 caches, not f32".to_string())
+        } else if !group.is_multiple_of(stream_splits) {
+            Some(format!(
+                "stream: group {group} splits unevenly into workgroups of {PAGED_STREAM_GROUP}"
+            ))
+        } else if s.head_size > PAGED_STREAM_MAX_HEAD
+            || !s
+                .head_size
+                .is_multiple_of(PAGED_X_F16 * PAGED_STREAM_CHUNK / PAGED_STREAM_MIN_CHUNK)
+        {
+            Some(format!("stream has no build for head {}", s.head_size))
+        } else {
+            None
+        };
+        let stream = stream_rejection.is_none();
         let wide = stream && s.head_size.is_multiple_of(PAGED_STREAM_WIDE_HEAD);
         let chunk = if stream {
             stream_chunk.unwrap_or_else(|| {
@@ -3822,6 +3862,9 @@ impl Recorder<'_> {
             bytes.extend(words(&s.bits())?);
             bytes.extend(words(&[op.window.unwrap_or(0), head_splits])?);
             let kernels = &self.context.kernels;
+            if let Some(reason) = &stream_rejection {
+                self.profile_fallback(|| reason.clone());
+            }
             let pipeline = if stream {
                 kernels.paged_decode_stream(chunk, wide)
             } else {
@@ -3852,6 +3895,7 @@ impl Recorder<'_> {
                     seqs as u32,
                 ],
             );
+            self.profile_reduce(seqs * op.heads, chunks, s.head_size);
             self.context.kernels.paged_decode_reduce.dispatch(
                 self,
                 &[op.partials.buffer, op.out.buffer],

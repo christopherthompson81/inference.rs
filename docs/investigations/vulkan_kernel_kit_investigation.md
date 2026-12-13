@@ -1055,3 +1055,36 @@ Reading:
 
 Next: head-512 decode with more workgroups in flight (split the head's value columns or positions further, as CUDA's
 stream-k does), measured with these counters; then the tile kernel's unrolling.
+
+## Run 29 - 2026-12-12 21:53
+
+**Question:** the decode round (#1246, backend Run 102) found three places the profile misled or said nothing
+(#1247): an unlabelled kernel's decode and prompt calls averaged into one row (the reduce: 8 us "each" over 2-6 us
+decode calls and 37 us prompt ones); a fallback kernel's time unseen (Gemma 4 12B's 1-kv-head global layers sat in
+`paged_decode_h512_f16` because their group of 16 failed the stream kernel's gate); and the small-grid advice
+("fewer, larger dispatches") pointing the wrong way. This run takes the first two.
+
+**Change:**
+- An unlabelled dispatch's row is keyed by its grid (`grid <=N`, the power of two at or above its workgroups), and one
+  line names the unlabelled kernels whose grid rows differ more than 3x a dispatch. The reduce now carries
+  `rows= chunks= head=`.
+- `Recorder::profile_fallback(reason)`: an op says why the next dispatch is not its faster kernel; the profile totals
+  each (kernel, reason) and its share of the window. inference-vulkan reports the stream decode's gate (quantized or
+  f32 cache, an uneven group split, a head without a build) and the cm2 / cm prompt attention's.
+- The counters test now runs alone (it rode with the GPU suite and read "selected" 1.19 against 0.9-1.1: the sampler
+  sees the whole GPU and reruns the workload per metric group).
+
+**Command:** `INFERENCE_VULKAN_REPLAY=0 VULKAN_KIT_PROFILE=1 inference bench --vulkan [--pa-cache-type q8] --format
+gguf -m gemma-4-12b-qat -f gemma-4-12b-it-qat-q4_0.gguf --prompt-len 4096 --gen-len 128`.
+
+**Finding:**
+- q8 KV: `fallbacks: 289.1 ms (5.9% of the GPU time) in kernels their ops chose over a faster one`, all decode:
+  `paged_decode_h256_quant` 196.5 ms and `paged_decode_h512_quant` 92.6 ms, "stream reads f16 caches, not quantized
+  ones". A quantized cache's decode has no in-place stream build; the f16 cache's step is ~2x faster.
+- f16 KV: no fallback line. The reduce's rows: decode `rows=64 chunks=1` 2.9-3.1 us; prompt `rows=8192 chunks=1`
+  36.6 us (head 256) and 70.4 us (head 512). A one-chunk reduce only copies, so prompt passes pay 7.4 ms over the window
+  for nothing: the prompt kernel could write its output when it does not split.
+- Still unlabelled with wide spreads: `convert_f16`, `embed_q6_k`, `paged_cache_write_f16`, `rms_norm_q8`, `rope`.
+
+**Next:** the one-workgroup / one-wave probe for the small-grid advice (#1247 item 3); the quantized decode's stream
+build and the one-chunk prompt reduce go to the backend log.

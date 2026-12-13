@@ -1165,6 +1165,10 @@ impl CoopKernels {
 
     /// The cm2 prompt attention, where the device has it, for an f16 cache of 256-wide heads.
     /// The cm2 prompt attention for caches of `shape`, and its (row, head) pairs a workgroup.
+    pub(crate) fn has_paged_prefill_cm2(&self) -> bool {
+        self.paged_prefill_cm2.is_some()
+    }
+
     pub(crate) fn paged_prefill_cm2(&self, shape: ops::CacheShape) -> Option<(&Pipeline, usize)> {
         let [f16, quant, _, _, f16_512, quant_512] = self.paged_prefill_cm2.as_ref()?;
         let (f16, quant, rows) = match shape.head_size {
