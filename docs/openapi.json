@@ -11300,6 +11300,13 @@
               "null"
             ],
             "description": "In place of `runtime.recipe_vision` for this model: a checkpoint loaded through its recipe (Inkling 2's) loads\nits vision tower too."
+          },
+          "residual_activations": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Residual activation blocks for this model's quantized matmuls forced on or off, in place of\n`runtime.residual_activations`."
           }
         },
         "additionalProperties": false
@@ -15550,6 +15557,13 @@
               "null"
             ],
             "description": "A checkpoint loaded through its recipe (Inkling 2's) loads its vision tower too, written once beside the recipe\nas a projector; off unless set."
+          },
+          "residual_activations": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Quantized matmuls also read each int8 activation block's residual (f32-level products); unset leaves it to\nthe model (on for models that need it, such as Gemma 4)."
           },
           "seed": {
             "type": [

@@ -117,6 +117,8 @@ pub struct NormalSpecificConfig {
     pub max_model_len: Option<usize>,
     pub matformer_config_path: Option<PathBuf>,
     pub matformer_slice_name: Option<String>,
+    /// Residual activation blocks on or off, over the model's own choice.
+    pub residual_activations: Option<bool>,
 }
 
 impl NormalLoaderBuilder {
@@ -265,6 +267,17 @@ impl NormalLoader {
         if !self.inner.supports_paged_attention(&config)? {
             paged_attn_config = None;
         }
+        let residual_activations = self
+            .config
+            .residual_activations
+            .unwrap_or_else(|| self.inner.residual_activations(&config));
+        let residual_dtype = inference_nn::utils::normal::ResidualDType {
+            dtype,
+            residual: residual_activations,
+        };
+        let dtype: &dyn TryIntoDType = &residual_dtype;
+        // the caches sized and made below take the model's precision
+        let _residual = inference_tensor::residual::enter(residual_activations);
 
         debug!("Prompt chunk size is {ATTENTION_CHUNK_SIZE}.");
 
@@ -467,6 +480,7 @@ impl NormalLoader {
                 .and_then(|source| source.label_decision.clone()),
             audio_transcriber: None,
             output_special_tokens: false,
+            residual_activations,
             prompt_activation_bytes_per_token: self
                 .inner
                 .prompt_activation_bytes_per_token(&config)?,

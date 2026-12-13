@@ -2313,6 +2313,7 @@ class ModelSpec:
     paged_kv_on_host: bool | None = None
     pinned: bool | None = None
     recipe_vision: bool | None = None
+    residual_activations: bool | None = None
 
 
 @dataclass(kw_only=True)
@@ -3292,6 +3293,7 @@ class RuntimeSpec:
     prefix_cache_ram_gib: int | None = None
     recipe_dir: str | None = None
     recipe_vision: bool | None = None
+    residual_activations: bool | None = None
     seed: int | None = None
     throughput_logging: bool | None = None
     token_source: str | None = None

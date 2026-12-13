@@ -622,6 +622,7 @@ impl SpeechPipeline {
                 label_decision: None,
                 audio_transcriber: None,
                 prompt_activation_bytes_per_token: None,
+                residual_activations: false,
                 bf16_matmuls: false,
                 output_special_tokens: false,
                 window_keeps_prompt: false,

@@ -2491,12 +2491,11 @@ impl TextModel {
         {
             *hidden = Some(xs.clone());
         }
-        let mut xs = ctx.lm_head(&*self.lm_head, &xs)?;
-        if let Some(final_logit_softcapping) = self.final_logit_softcapping {
-            xs = softcap(&xs, final_logit_softcapping as f32)?;
-        }
-
-        Ok(xs)
+        ctx.lm_head_scoring(
+            &*self.lm_head,
+            &xs,
+            self.final_logit_softcapping.map(|cap| cap as f32),
+        )
     }
 
     fn apply_image_bidirectional_mask(

@@ -1056,6 +1056,10 @@ pub struct DefaultModelOptions {
     #[arg(long, value_parser = crate::args::model::parse_positive_usize)]
     pub max_model_len: Option<usize>,
 
+    /// Quantized matmuls also read each int8 activation block's residual [default: the model's choice, on for Gemma 4]
+    #[arg(long, value_name = "true|false")]
+    pub residual_activations: Option<bool>,
+
     #[command(flatten)]
     pub format: FormatOptions,
 
@@ -1107,6 +1111,7 @@ impl DefaultModelOptions {
                 dtype: self.dtype,
                 hf_overrides: self.hf_overrides,
                 max_model_len: self.max_model_len,
+                residual_activations: self.residual_activations,
             },
             format: self.format,
             adapter: self.adapter,

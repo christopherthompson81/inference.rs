@@ -196,6 +196,27 @@ impl TryIntoDType for ModelDType {
     }
 }
 
+/// A model's dtype as loaded with residual activations (`residual`): `Auto` resolves to f32 where any device is CUDA,
+/// whose residual quantizers read f32 activations (elsewhere auto already picks f32 or the residual has no kernel).
+pub struct ResidualDType<'a> {
+    pub dtype: &'a dyn TryIntoDType,
+    pub residual: bool,
+}
+
+impl TryIntoDType for ResidualDType<'_> {
+    fn is_auto(&self) -> bool {
+        self.dtype.is_auto()
+    }
+
+    fn try_into_dtype(&self, devices: &[&Device]) -> Result<DType> {
+        if self.residual && self.dtype.is_auto() && devices.iter().any(|d| d.is_cuda()) {
+            once_log_info("DType selected is F32 (residual activations).");
+            return Ok(DType::F32);
+        }
+        self.dtype.try_into_dtype(devices)
+    }
+}
+
 /// Returns `true` if the given device has integrated/unified memory where CPU and GPU
 /// share the same physical memory. This includes:
 /// - Metal (Apple Silicon)

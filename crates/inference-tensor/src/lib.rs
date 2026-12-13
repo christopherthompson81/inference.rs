@@ -60,6 +60,7 @@ pub mod op;
 pub mod pickle;
 pub mod profile;
 pub mod quantized;
+pub mod residual;
 pub mod safetensors;
 pub mod scalar;
 pub mod shape;

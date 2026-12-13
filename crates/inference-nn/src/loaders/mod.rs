@@ -161,6 +161,11 @@ pub trait DeviceMappedModelLoader {
     fn prompt_activation_bytes_per_token(&self, _config: &str) -> Result<Option<usize>> {
         Ok(None)
     }
+    /// Whether the model's quantized matmuls take residual activation blocks unless the load says otherwise
+    /// (`inference_tensor::residual`): measured where int8 activations alone cost it real divergence.
+    fn residual_activations(&self, _config: &str) -> bool {
+        false
+    }
     /// weight_pack_factor only applies to quantized weights.
     fn layer_sizes_in_bytes(
         &self,

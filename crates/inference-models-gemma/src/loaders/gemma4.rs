@@ -152,6 +152,10 @@ impl IsqModelLoader for Gemma4Loader {
 }
 
 impl DeviceMappedModelLoader for Gemma4Loader {
+    // normed activations reach ~800: q8_1 alone cost 12B q4_0 decode KLD 0.10 against f32, its residual 0.006
+    fn residual_activations(&self, _config: &str) -> bool {
+        true
+    }
     fn mapped_max_act_size_elems(
         &self,
         config: &str,

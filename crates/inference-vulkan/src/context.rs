@@ -34,6 +34,8 @@ pub(crate) struct Quantized {
     values: usize,
     pub(crate) blocks: Arc<crate::Buffer>,
     pub(crate) s_off: usize,
+    // the rows' residuals' blocks follow theirs
+    residual: bool,
 }
 
 /// The 32-value blocks a fused matvec's counters cover: a decode activation's at most.
@@ -216,17 +218,24 @@ impl Context {
         self.coop.as_deref().filter(|_| self.coop_matmuls)
     }
 
-    /// The cached int8 blocks of `values` floats of `x` from `x_off`, if nothing has written either since.
+    /// The cached int8 blocks of `values` floats of `x` from `x_off` (with their residuals' where `residual`), if
+    /// nothing has written either since.
     pub(crate) fn find_quantized(
         &self,
         x: &Arc<crate::Buffer>,
         x_off: usize,
         values: usize,
+        residual: bool,
     ) -> Option<(Arc<crate::Buffer>, usize)> {
         let cache = self.quantized.lock().expect("quantized cache poisoned");
         cache
             .iter()
-            .find(|q| Arc::ptr_eq(&q.x, x) && q.x_off == x_off && q.values == values)
+            .find(|q| {
+                Arc::ptr_eq(&q.x, x)
+                    && q.x_off == x_off
+                    && q.values == values
+                    && q.residual == residual
+            })
             .map(|q| (q.blocks.clone(), q.s_off))
     }
 
@@ -237,6 +246,7 @@ impl Context {
         values: usize,
         blocks: &Arc<crate::Buffer>,
         s_off: usize,
+        residual: bool,
     ) {
         let mut cache = self.quantized.lock().expect("quantized cache poisoned");
         if cache.len() >= QUANTIZED_KEPT {
@@ -248,6 +258,7 @@ impl Context {
             values,
             blocks: blocks.clone(),
             s_off,
+            residual,
         });
     }
 }

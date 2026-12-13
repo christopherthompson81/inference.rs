@@ -98,6 +98,10 @@ pub struct KldOptions {
     /// to measure what the cache's quantization costs
     #[arg(long = "pa-cache-type", requires = "resident", value_parser = |s: &str| s.parse::<PagedCacheType>())]
     pub cache_type: Option<PagedCacheType>,
+
+    /// With `--resident`, the device to score on (`cuda:N`, `vulkan:N`, ...) [default: the best available]
+    #[arg(long, requires = "resident")]
+    pub device: Option<String>,
 }
 
 #[derive(Args, Clone)]

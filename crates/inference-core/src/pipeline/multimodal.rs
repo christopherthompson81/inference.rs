@@ -82,6 +82,8 @@ pub struct MultimodalSpecificConfig {
     pub matformer_config_path: Option<PathBuf>,
     pub matformer_slice_name: Option<String>,
     pub organization: IsqOrganization,
+    /// Residual activation blocks on or off, over the model's own choice.
+    pub residual_activations: Option<bool>,
 }
 
 impl MultimodalLoaderBuilder {
@@ -294,6 +296,17 @@ impl MultimodalLoader {
         };
         super::loaders::validate_lora_qk_rope_layout(&config, self.lora_adapters.is_some())?;
         let modalities = self.inner.modalities(&config)?;
+        let residual_activations = self
+            .config
+            .residual_activations
+            .unwrap_or_else(|| self.inner.residual_activations(&config));
+        let residual_dtype = inference_nn::utils::normal::ResidualDType {
+            dtype,
+            residual: residual_activations,
+        };
+        let dtype: &dyn TryIntoDType = &residual_dtype;
+        // the caches sized and made below take the model's precision
+        let _residual = inference_tensor::residual::enter(residual_activations);
         let runtime_config = self
             .inner
             .runtime_config(&config, self.config.max_model_len)?;
@@ -627,6 +640,7 @@ impl MultimodalLoader {
                 }),
             audio_transcriber: self.inner.audio_transcriber(&config),
             output_special_tokens: self.inner.output_special_tokens(&config),
+            residual_activations,
             prompt_activation_bytes_per_token: self
                 .inner
                 .prompt_activation_bytes_per_token(&config)?,

@@ -141,6 +141,9 @@ impl DeviceMappedModelLoader for AutoNormalLoader {
     fn prompt_activation_bytes_per_token(&self, config: &str) -> Result<Option<usize>> {
         Self::get_loader(config)?.prompt_activation_bytes_per_token(config)
     }
+    fn residual_activations(&self, config: &str) -> bool {
+        Self::get_loader(config).is_ok_and(|loader| loader.residual_activations(config))
+    }
     fn layer_sizes_in_bytes(
         &self,
         config: &str,

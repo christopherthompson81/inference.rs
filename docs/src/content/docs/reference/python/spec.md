@@ -571,6 +571,7 @@ One of several models an engine serves; unset settings fall back to `runtime`'s.
 | `paged_kv_on_host` | `bool \| None` | optional |
 | `pinned` | `bool \| None` | optional |
 | `recipe_vision` | `bool \| None` | optional |
+| `residual_activations` | `bool \| None` | optional |
 
 
 ## `ModelSpeculativeStats`
@@ -795,6 +796,7 @@ How much the paged-attention KV cache holds; at most one of `context_len`, `memo
 | `prefix_cache_ram_gib` | `int \| None` | optional |
 | `recipe_dir` | `str \| None` | optional |
 | `recipe_vision` | `bool \| None` | optional |
+| `residual_activations` | `bool \| None` | optional |
 | `seed` | `int \| None` | optional |
 | `throughput_logging` | `bool \| None` | optional |
 | `token_source` | `str \| None` | optional |

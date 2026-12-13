@@ -21,6 +21,7 @@ inference serve [OPTIONS] [COMMAND]
 | `--dtype <DTYPE>` | `auto` | Model data type |
 | `--hf-overrides <HF_OVERRIDES>` |  | Recursively merged JSON overrides for the Hugging Face model config |
 | `--max-model-len <MAX_MODEL_LEN>` |  | Runtime model context length |
+| `--residual-activations <true\|false>` |  | Quantized matmuls also read each int8 activation block's residual [default: the model's choice, on for Gemma 4]. Possible values: `true`, `false`. |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
 | `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
 | `--mmproj <MMPROJ>` |  | GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (semicolon-separated) |
@@ -148,6 +149,7 @@ inference serve auto [OPTIONS] --model-id <MODEL_ID>
 | `--dtype <DTYPE>` | `auto` | Model data type |
 | `--hf-overrides <HF_OVERRIDES>` |  | Recursively merged JSON overrides for the Hugging Face model config |
 | `--max-model-len <MAX_MODEL_LEN>` |  | Runtime model context length |
+| `--residual-activations <true\|false>` |  | Quantized matmuls also read each int8 activation block's residual [default: the model's choice, on for Gemma 4]. Possible values: `true`, `false`. |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
 | `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
 | `--mmproj <MMPROJ>` |  | GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (semicolon-separated) |
@@ -200,6 +202,7 @@ inference serve text [OPTIONS] --model-id <MODEL_ID>
 | `--dtype <DTYPE>` | `auto` | Model data type |
 | `--hf-overrides <HF_OVERRIDES>` |  | Recursively merged JSON overrides for the Hugging Face model config |
 | `--max-model-len <MAX_MODEL_LEN>` |  | Runtime model context length |
+| `--residual-activations <true\|false>` |  | Quantized matmuls also read each int8 activation block's residual [default: the model's choice, on for Gemma 4]. Possible values: `true`, `false`. |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
 | `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
 | `--mmproj <MMPROJ>` |  | GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (semicolon-separated) |
@@ -248,6 +251,7 @@ inference serve multimodal [OPTIONS] --model-id <MODEL_ID>
 | `--dtype <DTYPE>` | `auto` | Model data type |
 | `--hf-overrides <HF_OVERRIDES>` |  | Recursively merged JSON overrides for the Hugging Face model config |
 | `--max-model-len <MAX_MODEL_LEN>` |  | Runtime model context length |
+| `--residual-activations <true\|false>` |  | Quantized matmuls also read each int8 activation block's residual [default: the model's choice, on for Gemma 4]. Possible values: `true`, `false`. |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
 | `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
 | `--mmproj <MMPROJ>` |  | GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (semicolon-separated) |
@@ -300,6 +304,7 @@ inference serve diffusion [OPTIONS] --model-id <MODEL_ID>
 | `--dtype <DTYPE>` | `auto` | Model data type |
 | `--hf-overrides <HF_OVERRIDES>` |  | Recursively merged JSON overrides for the Hugging Face model config |
 | `--max-model-len <MAX_MODEL_LEN>` |  | Runtime model context length |
+| `--residual-activations <true\|false>` |  | Quantized matmuls also read each int8 activation block's residual [default: the model's choice, on for Gemma 4]. Possible values: `true`, `false`. |
 | `--diffusion-arch <DIFFUSION_ARCH>` | `flux` | Diffusion architecture: flux, flux-offloaded, hidream-o1 or hidream-o1-dev |
 | `--cpu` | `false` | Force CPU-only execution |
 | `--vulkan` | `false` | Run on Vulkan (a `vulkan` build), a discrete GPU where there is one; ops without a Vulkan kernel run on the CPU |
@@ -325,6 +330,7 @@ inference serve speech [OPTIONS] --model-id <MODEL_ID>
 | `--dtype <DTYPE>` | `auto` | Model data type |
 | `--hf-overrides <HF_OVERRIDES>` |  | Recursively merged JSON overrides for the Hugging Face model config |
 | `--max-model-len <MAX_MODEL_LEN>` |  | Runtime model context length |
+| `--residual-activations <true\|false>` |  | Quantized matmuls also read each int8 activation block's residual [default: the model's choice, on for Gemma 4]. Possible values: `true`, `false`. |
 | `--cpu` | `false` | Force CPU-only execution |
 | `--vulkan` | `false` | Run on Vulkan (a `vulkan` build), a discrete GPU where there is one; ops without a Vulkan kernel run on the CPU |
 | `-n, --device-layers <DEVICE_LAYERS>` |  | Device layer mapping (format: ORD:NUM;... e.g., "0:10;1:20") Omit for automatic device mapping |
@@ -349,6 +355,7 @@ inference serve embedding [OPTIONS] --model-id <MODEL_ID>
 | `--dtype <DTYPE>` | `auto` | Model data type |
 | `--hf-overrides <HF_OVERRIDES>` |  | Recursively merged JSON overrides for the Hugging Face model config |
 | `--max-model-len <MAX_MODEL_LEN>` |  | Runtime model context length |
+| `--residual-activations <true\|false>` |  | Quantized matmuls also read each int8 activation block's residual [default: the model's choice, on for Gemma 4]. Possible values: `true`, `false`. |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
 | `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
 | `--mmproj <MMPROJ>` |  | GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (semicolon-separated) |

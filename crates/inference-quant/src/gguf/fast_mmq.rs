@@ -235,6 +235,61 @@ type QuantizeLauncher = unsafe extern "C" fn(
     stream: *mut std::ffi::c_void,
 );
 
+// the residual quantizers read f32 activations
+fn takes_residual(input_ty: DType, dtype: GgufType) -> bool {
+    input_ty == DType::F32
+        && residual_supported(dtype)
+        && inference_tensor::residual::residual_activations()
+}
+
+// mmq_residual_supported in mmq_gguf.cuh
+fn residual_supported(dtype: GgufType) -> bool {
+    matches!(
+        dtype,
+        GgufType::Q4_0 | GgufType::Q5_0 | GgufType::Q8_0 | GgufType::Q8_0Tiled
+    )
+}
+
+type QuantizeGluResLauncher = unsafe extern "C" fn(
+    gate: *const std::ffi::c_void,
+    up: *const std::ffi::c_void,
+    ids: *const i32,
+    vy: *mut std::ffi::c_void,
+    vy_lo: *mut std::ffi::c_void,
+    type_x: i32,
+    ne00: i64,
+    s01: i64,
+    ne0: i64,
+    ne1: i64,
+    activation: i32,
+    stream: *mut std::ffi::c_void,
+);
+
+fn quantize_glu_res_launcher(layout: DsLayout) -> QuantizeGluResLauncher {
+    match layout {
+        DsLayout::D4 => ffi::launch_mmq_quantize_glu_q8_1_res_D4,
+        DsLayout::DS4 => ffi::launch_mmq_quantize_glu_q8_1_res_DS4,
+        DsLayout::D2S6 => ffi::launch_mmq_quantize_glu_q8_1_res_D2S6,
+    }
+}
+
+type QuantizeResLauncher = unsafe extern "C" fn(
+    x: *const std::ffi::c_void,
+    ids: *const i32,
+    vy: *mut std::ffi::c_void,
+    vy_lo: *mut std::ffi::c_void,
+    type_x: i32,
+    ne00: i64,
+    s01: i64,
+    s02: i64,
+    s03: i64,
+    ne0: i64,
+    ne1: i64,
+    ne2: i64,
+    ne3: i64,
+    stream: *mut std::ffi::c_void,
+);
+
 type QuantizeGluF32Launcher = unsafe extern "C" fn(
     gate: *const f32,
     up: *const f32,
@@ -275,6 +330,14 @@ fn quantize_launcher(layout: DsLayout) -> QuantizeLauncher {
     }
 }
 
+fn quantize_res_launcher(layout: DsLayout) -> QuantizeResLauncher {
+    match layout {
+        DsLayout::D4 => ffi::launch_mmq_quantize_q8_1_res_D4,
+        DsLayout::DS4 => ffi::launch_mmq_quantize_q8_1_res_DS4,
+        DsLayout::D2S6 => ffi::launch_mmq_quantize_q8_1_res_D2S6,
+    }
+}
+
 fn quantize_glu_f32_launcher(layout: DsLayout) -> QuantizeGluF32Launcher {
     match layout {
         DsLayout::D4 => ffi::launch_mmq_quantize_glu_q8_1_D4_f32,
@@ -295,6 +358,7 @@ type MmqLauncher = unsafe extern "C" fn(
     tmp_fixup: *mut std::ffi::c_void,
     x: *const std::ffi::c_void,
     y: *const std::ffi::c_void,
+    y_lo: *const std::ffi::c_void,
     dst: *mut std::ffi::c_void,
     ncols_x: i64,
     nrows_x: i64,
@@ -477,6 +541,8 @@ struct DenseMmqRun<'a, W: KernelWeight + ?Sized> {
     dev: &'a CudaDevice,
     stream: &'a CudaStream,
     scratch_ptr: *mut std::ffi::c_void,
+    // the activations' q8_1 residual, for a second pass of each weight tile
+    residual: Option<(*mut std::ffi::c_void, QuantizeResLauncher)>,
     fixup_ptr: *mut std::ffi::c_void,
     quantize: QuantizeLauncher,
     launcher: MmqLauncher,
@@ -496,23 +562,46 @@ impl<W: KernelWeight + ?Sized> DenseMmqRun<'_, W> {
     ) -> Result<Vec<Tensor>> {
         let stream_ptr = self.stream.cu_stream() as *mut std::ffi::c_void;
         let (xs_ptr, _xs_guard) = slice_ptr_on_stream(xs_slice, xs_offset, self.stream);
+        let x = xs_ptr as *const std::ffi::c_void;
+        let (k, k_padded, batch) = (self.k as i64, self.k_padded as i64, self.batch_size as i64);
         unsafe {
-            (self.quantize)(
-                xs_ptr as *const std::ffi::c_void,
-                std::ptr::null(),
-                self.scratch_ptr,
-                self.type_x,
-                self.k as i64,
-                self.k as i64,
-                0,
-                0,
-                self.k_padded as i64,
-                self.batch_size as i64,
-                1,
-                1,
-                stream_ptr,
-            );
+            match self.residual {
+                Some((lo, quantize_res)) => quantize_res(
+                    x,
+                    std::ptr::null(),
+                    self.scratch_ptr,
+                    lo,
+                    self.type_x,
+                    k,
+                    k,
+                    0,
+                    0,
+                    k_padded,
+                    batch,
+                    1,
+                    1,
+                    stream_ptr,
+                ),
+                None => (self.quantize)(
+                    x,
+                    std::ptr::null(),
+                    self.scratch_ptr,
+                    self.type_x,
+                    k,
+                    k,
+                    0,
+                    0,
+                    k_padded,
+                    batch,
+                    1,
+                    1,
+                    stream_ptr,
+                ),
+            }
         }
+        let y_lo = self
+            .residual
+            .map_or(std::ptr::null(), |(lo, _)| lo as *const std::ffi::c_void);
 
         let mut outputs = Vec::with_capacity(self.weights.len());
         for weight in self.weights {
@@ -526,6 +615,7 @@ impl<W: KernelWeight + ?Sized> DenseMmqRun<'_, W> {
                         self.fixup_ptr,
                         weight_ptr as *const std::ffi::c_void,
                         self.scratch_ptr as *const std::ffi::c_void,
+                        y_lo,
                         out_ptr as *mut std::ffi::c_void,
                         self.k as i64,
                         nrows as i64,
@@ -557,6 +647,7 @@ struct DenseGluDownRun<'a> {
     dev: &'a CudaDevice,
     stream: &'a CudaStream,
     scratch_ptr: *mut std::ffi::c_void,
+    residual: Option<(*mut std::ffi::c_void, QuantizeGluResLauncher)>,
     fixup_ptr: *mut std::ffi::c_void,
     quantize: QuantizeGluLauncher,
     launcher: MmqLauncher,
@@ -580,21 +671,45 @@ impl DenseGluDownRun<'_> {
         let stream_ptr = self.stream.cu_stream() as *mut std::ffi::c_void;
         let (gate_ptr, _gate_guard) = slice_ptr_on_stream(gate_slice, gate_offset, self.stream);
         let (up_ptr, _up_guard) = slice_ptr_on_stream(up_slice, up_offset, self.stream);
+        let (gate, up) = (
+            gate_ptr as *const std::ffi::c_void,
+            up_ptr as *const std::ffi::c_void,
+        );
+        let (k, k_padded, batch) = (self.k as i64, self.k_padded as i64, self.batch_size as i64);
         unsafe {
-            (self.quantize)(
-                gate_ptr as *const std::ffi::c_void,
-                up_ptr as *const std::ffi::c_void,
-                std::ptr::null(),
-                self.scratch_ptr,
-                self.type_x,
-                self.k as i64,
-                self.k as i64,
-                self.k_padded as i64,
-                self.batch_size as i64,
-                self.activation,
-                stream_ptr,
-            );
+            match self.residual {
+                Some((lo, quantize_res)) => quantize_res(
+                    gate,
+                    up,
+                    std::ptr::null(),
+                    self.scratch_ptr,
+                    lo,
+                    self.type_x,
+                    k,
+                    k,
+                    k_padded,
+                    batch,
+                    self.activation,
+                    stream_ptr,
+                ),
+                None => (self.quantize)(
+                    gate,
+                    up,
+                    std::ptr::null(),
+                    self.scratch_ptr,
+                    self.type_x,
+                    k,
+                    k,
+                    k_padded,
+                    batch,
+                    self.activation,
+                    stream_ptr,
+                ),
+            }
         }
+        let y_lo = self
+            .residual
+            .map_or(std::ptr::null(), |(lo, _)| lo as *const std::ffi::c_void);
 
         let (nrows, _) = self.down.shape().dims2()?;
         let (weight_ptr, _weight_guard) = self.down.device_ptr_with_guard(self.stream)?;
@@ -606,6 +721,7 @@ impl DenseGluDownRun<'_> {
                     self.fixup_ptr,
                     weight_ptr as *const std::ffi::c_void,
                     self.scratch_ptr as *const std::ffi::c_void,
+                    y_lo,
                     out_ptr as *mut std::ffi::c_void,
                     self.k as i64,
                     nrows as i64,
@@ -709,9 +825,15 @@ fn shared_lhs<W: KernelWeight + ?Sized>(weights: &[&W], xs: &Tensor) -> Result<V
     let workspace_main = batch_size * blocks_per_row * BLOCK_Q8_1_MMQ_SIZE;
     let workspace_extra = MMQ_X_MAX * BLOCK_Q8_1_MMQ_SIZE;
     let workspace_bytes = workspace_main + workspace_extra;
-    let mut workspace = MMQ_WORKSPACE.ensure(&dev, workspace_bytes, &stream)?;
+    let residual = takes_residual(input_ty, dtype);
+    let copies = if residual { 2 } else { 1 };
+    let mut workspace = MMQ_WORKSPACE.ensure(&dev, copies * workspace_bytes, &stream)?;
     let (scratch_ptr, _scratch_guard) = workspace.ptr_mut();
     let scratch_ptr = scratch_ptr as *mut std::ffi::c_void;
+    let residual = residual.then(|| {
+        let lo = unsafe { scratch_ptr.byte_add(workspace_bytes) };
+        (lo, quantize_res_launcher(ds_layout_for(dtype)))
+    });
 
     let fixup_bytes = fixup_workspace_bytes(&dev);
     let mut fixup_workspace = FIXUP_WORKSPACE.ensure(&dev, fixup_bytes, &stream)?;
@@ -724,6 +846,7 @@ fn shared_lhs<W: KernelWeight + ?Sized>(weights: &[&W], xs: &Tensor) -> Result<V
         dev: &dev,
         stream: &stream,
         scratch_ptr,
+        residual,
         fixup_ptr,
         quantize: quantize_launcher(ds_layout_for(dtype)),
         launcher: mmq_launcher(dtype).expect("supports() checked"),
@@ -817,9 +940,15 @@ fn down_from_glu(
     let workspace_main = batch_size * blocks_per_row * BLOCK_Q8_1_MMQ_SIZE;
     let workspace_extra = MMQ_X_MAX * BLOCK_Q8_1_MMQ_SIZE;
     let workspace_bytes = workspace_main + workspace_extra;
-    let mut workspace = MMQ_WORKSPACE.ensure(&dev, workspace_bytes, &stream)?;
+    let residual = takes_residual(input_ty, dtype);
+    let copies = if residual { 2 } else { 1 };
+    let mut workspace = MMQ_WORKSPACE.ensure(&dev, copies * workspace_bytes, &stream)?;
     let (scratch_ptr, _scratch_guard) = workspace.ptr_mut();
     let scratch_ptr = scratch_ptr as *mut std::ffi::c_void;
+    let residual = residual.then(|| {
+        let lo = unsafe { scratch_ptr.byte_add(workspace_bytes) };
+        (lo, quantize_glu_res_launcher(ds_layout_for(dtype)))
+    });
 
     let fixup_bytes = fixup_workspace_bytes(&dev);
     let mut fixup_workspace = FIXUP_WORKSPACE.ensure(&dev, fixup_bytes, &stream)?;
@@ -832,6 +961,7 @@ fn down_from_glu(
         dev: &dev,
         stream: &stream,
         scratch_ptr,
+        residual,
         fixup_ptr,
         quantize: quantize_glu_launcher(ds_layout_for(dtype)),
         launcher: mmq_launcher(dtype).expect("supports() checked"),
@@ -1721,6 +1851,7 @@ mod tests {
             exact_q8_0_matvec_matches_the_dequantized_weight,
             mmvq_q4k_rank4_unequal_qkv_matches_independent,
             offset_formats_mmvq_match_their_quantized_activations,
+            residual_activations_match_f32_products,
             short_row_mmvq_matches_mmq
         ]
     );
@@ -1762,6 +1893,79 @@ mod tests {
         assert!(
             off.is_empty(),
             "MMVQ off its quantized activations: {off:?}"
+        );
+        Ok(())
+    }
+
+    // Large activations (q8_1 alone is ~7e-3 off): with residual blocks every path lands near the f32 product.
+    fn residual_activations_match_f32_products() -> Result<()> {
+        const PROMPT_ROWS: usize = 16;
+        const DECODE_ROWS: usize = 3;
+        const RESIDUAL_TOLERANCE: f32 = 5e-4;
+        // the residual must beat q8_1 alone by at least this much on every path
+        const GAIN: f32 = 8.0;
+        let cuda = Device::new_cuda(0)?;
+        let rel = |actual: &Tensor, expected: &Tensor| -> Result<f32> {
+            let actual = actual.to_device(&Device::Cpu)?;
+            Ok((&actual - expected)?.abs()?.max_all()?.to_scalar::<f32>()?
+                / expected.abs()?.max_all()?.to_scalar::<f32>()?)
+        };
+        let mut off = Vec::new();
+        for dtype in [GgmlDType::Q4_0, GgmlDType::Q5_0, GgmlDType::Q8_0] {
+            let weight = |rows, cols, salt| -> Result<(QTensor, Tensor)> {
+                let w =
+                    QTensor::quantize_onto(&patterned((rows, cols), salt, 0.03)?, dtype, &cuda)?;
+                let dense = w.dequantize(&Device::Cpu)?;
+                Ok((w, dense))
+            };
+            let (gate, gate_d) = weight(INTERMEDIATE, HIDDEN, 11)?;
+            let (up, up_d) = weight(INTERMEDIATE, HIDDEN, 23)?;
+            let (down, down_d) = weight(HIDDEN, INTERMEDIATE, 37)?;
+            for rows in [PROMPT_ROWS, DECODE_ROWS] {
+                let xs = (patterned((rows, HIDDEN), 3, 200.0)? + 600.0)?;
+                let on_gpu = xs.to_device(&cuda)?;
+                let projection = xs.matmul(&gate_d.t()?)?;
+                let glu = crate::fused_glu(
+                    &projection,
+                    &xs.matmul(&up_d.t()?)?,
+                    GluActivationType::Silu,
+                )?;
+                let ffn = glu.matmul(&down_d.t()?)?;
+                let run = |residual: bool| -> Result<[f32; 3]> {
+                    inference_tensor::residual::with_residual_activations(residual, || {
+                        let (plain_out, glu_out) = if rows > DECODE_ROWS {
+                            (
+                                plain(&gate, &on_gpu)?,
+                                fused_glu(&gate, &up, &on_gpu, GluActivationType::Silu)?,
+                            )
+                        } else {
+                            (
+                                fast_mmvq::plain(&gate, &on_gpu)?,
+                                fast_mmvq::fused_glu(&gate, &up, &on_gpu, GluActivationType::Silu)?,
+                            )
+                        };
+                        let ffn_out =
+                            fused_ffn(&gate, &up, &down, &on_gpu, GluActivationType::Silu)?;
+                        Ok([
+                            rel(&plain_out, &projection)?,
+                            rel(&glu_out, &glu)?,
+                            rel(&ffn_out, &ffn)?,
+                        ])
+                    })
+                };
+                let (alone, with) = (run(false)?, run(true)?);
+                for (path, (a, w)) in ["plain", "glu", "ffn"].iter().zip(alone.iter().zip(with)) {
+                    if w > RESIDUAL_TOLERANCE || w * GAIN > *a {
+                        off.push(format!(
+                            "{dtype:?} {rows} rows {path}: {w} (q8_1 alone {a})"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            off.is_empty(),
+            "residual activations off the f32 products: {off:?}"
         );
         Ok(())
     }

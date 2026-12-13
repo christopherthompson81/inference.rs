@@ -335,9 +335,17 @@ fn write_kv_cache(
                     slot_mapping,
                 )
             } else {
+                // f32 activations over a half cache: rounded to the cache's dtype on the way in, as Vulkan's are
+                let cast = |t: &Tensor| -> Result<Option<Tensor>> {
+                    let float_cache = matches!(key_cache.dtype(), DType::F16 | DType::BF16);
+                    (float_cache && t.dtype() != key_cache.dtype())
+                        .then(|| t.to_dtype(key_cache.dtype()))
+                        .transpose()
+                };
+                let (key_cast, value_cast) = (cast(key)?, cast(value)?);
                 reshape_and_cache_flashinfer(
-                    key,
-                    value,
+                    key_cast.as_ref().unwrap_or(key),
+                    value_cast.as_ref().unwrap_or(value),
                     key_cache,
                     value_cache,
                     slot_mapping,

@@ -53,6 +53,9 @@ pub struct ModelConfig {
     pub jinja_explicit: Option<String>,
     #[serde(default)]
     pub max_model_len: Option<usize>,
+    /// Residual activation blocks for this model's quantized matmuls forced on or off instead of the engine's setting.
+    #[serde(default)]
+    pub residual_activations: Option<bool>,
     #[serde(default)]
     pub hf_config_overrides: Option<HfConfigOverrides>,
     /// Model-specific device layers
@@ -99,6 +102,7 @@ impl ModelConfig {
             chat_template: None,
             jinja_explicit: None,
             max_model_len: None,
+            residual_activations: None,
             hf_config_overrides: None,
             num_device_layers: None,
             in_situ_quant: None,
@@ -247,6 +251,9 @@ pub struct InferenceRsForServerBuilder {
     /// Optional runtime context length applied by the selected model loader.
     max_model_len: Option<usize>,
 
+    /// Residual activation blocks for quantized matmuls forced on or off; unset leaves it to each model.
+    residual_activations: Option<bool>,
+
     /// Optional recursively merged Hugging Face config.json overrides.
     hf_config_overrides: Option<HfConfigOverrides>,
 
@@ -362,6 +369,7 @@ impl Default for InferenceRsForServerBuilder {
             chat_template: defaults::CHAT_TEMPLATE,
             jinja_explicit: defaults::JINJA_EXPLICIT,
             max_model_len: None,
+            residual_activations: None,
             hf_config_overrides: None,
             token_source: defaults::TOKEN_SOURCE,
             interactive_mode: defaults::INTERACTIVE_MODE,
@@ -571,6 +579,12 @@ impl InferenceRsForServerBuilder {
         if let Some(max_model_len) = max_model_len {
             self = self.with_max_model_len(max_model_len);
         }
+        self
+    }
+
+    /// Forces residual activation blocks for quantized matmuls on or off; `None` leaves it to each model.
+    pub fn with_residual_activations(mut self, residual_activations: Option<bool>) -> Self {
+        self.residual_activations = residual_activations;
         self
     }
 
@@ -890,6 +904,7 @@ impl InferenceRsForServerBuilder {
             chat_template: self.chat_template.clone(),
             jinja_explicit: self.jinja_explicit.clone(),
             max_model_len: self.max_model_len,
+            residual_activations: self.residual_activations,
             hf_config_overrides: self.hf_config_overrides.clone(),
             encoder_cache_memory_bytes: self.encoder_cache_memory_bytes,
             embeddings_on_host: self.embeddings_on_host,
@@ -1049,6 +1064,7 @@ impl InferenceRsForServerBuilder {
             chat_template: self.chat_template,
             jinja_explicit: self.jinja_explicit,
             max_model_len: self.max_model_len,
+            residual_activations: self.residual_activations,
             hf_config_overrides: self.hf_config_overrides,
             mtp_config: mtp_config.clone(),
             encoder_cache_memory_bytes: self.encoder_cache_memory_bytes,
@@ -1414,6 +1430,7 @@ pub struct ModelLoadSettings {
     chat_template: Option<String>,
     jinja_explicit: Option<String>,
     max_model_len: Option<usize>,
+    residual_activations: Option<bool>,
     hf_config_overrides: Option<HfConfigOverrides>,
     encoder_cache_memory_bytes: Option<usize>,
     embeddings_on_host: bool,
@@ -1499,6 +1516,9 @@ impl ModelLoadSettings {
                 .clone()
                 .or(self.jinja_explicit.clone()),
             max_model_len: model_config.max_model_len.or(self.max_model_len),
+            residual_activations: model_config
+                .residual_activations
+                .or(self.residual_activations),
             hf_config_overrides: model_config
                 .hf_config_overrides
                 .clone()

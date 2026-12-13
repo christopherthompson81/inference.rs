@@ -22,6 +22,7 @@ pub struct LoaderBuilder {
     chat_template: Option<String>,
     jinja_explicit: Option<String>,
     max_model_len: Option<usize>,
+    residual_activations: Option<bool>,
     hf_config_overrides: Option<HfConfigOverrides>,
     mtp: bool,
     mtp_checkpoint: Option<String>,
@@ -37,6 +38,7 @@ impl LoaderBuilder {
             chat_template: None,
             jinja_explicit: None,
             max_model_len: None,
+            residual_activations: None,
             hf_config_overrides: None,
             mtp: false,
             mtp_checkpoint: None,
@@ -86,6 +88,10 @@ impl LoaderBuilder {
         self.max_model_len = max_model_len;
         self
     }
+    pub fn with_residual_activations(mut self, residual_activations: Option<bool>) -> Self {
+        self.residual_activations = residual_activations;
+        self
+    }
     pub fn with_hf_config_overrides(
         mut self,
         hf_config_overrides: Option<HfConfigOverrides>,
@@ -110,6 +116,7 @@ impl LoaderSource for ModelSelected {
             .with_chat_template(config.chat_template.clone())
             .with_jinja_explicit(config.jinja_explicit.clone())
             .with_max_model_len(config.max_model_len)
+            .with_residual_activations(config.residual_activations)
             .with_hf_config_overrides(config.hf_config_overrides.clone())
             .with_mtp(
                 config
@@ -185,6 +192,7 @@ struct SafetensorsOptions {
     matformer_slice_name: Option<String>,
     hf_config_overrides: Option<HfConfigOverrides>,
     max_model_len: Option<usize>,
+    residual_activations: Option<bool>,
 }
 
 impl SafetensorsOptions {
@@ -192,6 +200,7 @@ impl SafetensorsOptions {
         Self {
             hf_config_overrides: args.hf_config_overrides.clone(),
             max_model_len: args.max_model_len,
+            residual_activations: args.residual_activations,
             ..Default::default()
         }
     }
@@ -209,6 +218,7 @@ impl SafetensorsOptions {
             hf_cache_path: self.hf_cache_path.clone(),
             hf_config_overrides: self.hf_config_overrides.clone(),
             max_model_len: self.max_model_len,
+            residual_activations: self.residual_activations,
             matformer_config_path: self.matformer_config_path.clone(),
             matformer_slice_name: self.matformer_slice_name.clone(),
         }
@@ -221,6 +231,7 @@ impl SafetensorsOptions {
             from_uqff: self.from_uqff.clone(),
             max_edge,
             max_model_len: self.max_model_len,
+            residual_activations: self.residual_activations,
             hf_config_overrides: self.hf_config_overrides.clone(),
             imatrix: self.imatrix.clone(),
             calibration_file: self.calibration_file.clone(),
@@ -615,6 +626,7 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
                     hessians_out,
                     max_edge,
                     max_model_len: args.max_model_len,
+                    residual_activations: args.residual_activations,
                     hf_cache_path,
                     matformer_config_path,
                     matformer_slice_name,
@@ -761,6 +773,7 @@ mod tests {
             chat_template: None,
             jinja_explicit: None,
             max_model_len,
+            residual_activations: None,
             hf_config_overrides: None,
             mtp_config: None,
             encoder_cache_memory_bytes: None,

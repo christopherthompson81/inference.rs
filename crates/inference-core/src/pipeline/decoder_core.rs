@@ -84,6 +84,7 @@ pub(crate) struct DecoderCoreArgs<'a> {
     pub audio_transcriber: Option<inference_nn::loaders::AudioTranscriber>,
     pub output_special_tokens: bool,
     pub prompt_activation_bytes_per_token: Option<usize>,
+    pub residual_activations: bool,
 }
 
 impl DecoderCore {
@@ -196,6 +197,7 @@ impl DecoderCore {
                 audio_transcriber: args.audio_transcriber,
                 prompt_activation_bytes_per_token: args.prompt_activation_bytes_per_token,
                 bf16_matmuls: false,
+                residual_activations: args.residual_activations,
                 output_special_tokens: args.output_special_tokens,
                 prompt_chunk_tokens,
             }),

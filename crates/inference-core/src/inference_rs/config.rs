@@ -155,6 +155,8 @@ pub struct ModelLoaderConfig {
     pub jinja_explicit: Option<String>,
     /// Optional runtime context cap applied by loaders that support it.
     pub max_model_len: Option<usize>,
+    /// Residual activation blocks for quantized matmuls forced on or off; unset leaves it to the model.
+    pub residual_activations: Option<bool>,
     /// Optional recursively merged Hugging Face config.json overrides.
     pub hf_config_overrides: Option<HfConfigOverrides>,
     /// Optional speculative decoding attachment to recreate after reload.

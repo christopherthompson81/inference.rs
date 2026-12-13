@@ -47,6 +47,10 @@ pub struct ModelSourceOptions {
     /// Runtime model context length
     #[arg(long, value_parser = parse_positive_usize)]
     pub max_model_len: Option<usize>,
+
+    /// Quantized matmuls also read each int8 activation block's residual [default: the model's choice, on for Gemma 4]
+    #[arg(long, value_name = "true|false")]
+    pub residual_activations: Option<bool>,
 }
 
 pub(super) fn parse_positive_usize(value: &str) -> Result<usize, String> {

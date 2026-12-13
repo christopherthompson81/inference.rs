@@ -506,19 +506,24 @@ impl<'a> ModelForwardContext<'a> {
         self.cache.needs_logits()
     }
 
-    /// As [`Self::lm_head`], for a model whose head output is its final logits (no softcap or scale after it): a
-    /// scoring request's scorer takes them a slice at a time where they are computed, so the whole prompt's need not
+    /// As [`Self::lm_head`] then the model's final `softcap`, if any (no other scale may follow the head): a scoring
+    /// request's scorer takes the logits a slice at a time where they are computed, so the whole prompt's need not
     /// fit or cross to the host, and a one-column placeholder is returned.
     pub fn lm_head_scoring(
         &self,
         head: &dyn QuantMethod,
         xs: &Tensor,
+        softcap: Option<f32>,
     ) -> inference_tensor::Result<Tensor> {
+        let capped = |logits: Tensor| match softcap {
+            Some(cap) => inference_quant::softcap(&logits, cap),
+            None => Ok(logits),
+        };
         let Some(scorer) = self.cache.row_scorer().filter(|_| self.needs_logits()) else {
-            return self.lm_head(head, xs);
+            return capped(self.lm_head(head, xs)?);
         };
         if xs.rank() != 3 || xs.dim(0)? != 1 {
-            return self.lm_head(head, xs);
+            return capped(self.lm_head(head, xs)?);
         }
         #[cfg(feature = "cuda")]
         let exl3 = head.exl3_layer().is_some();
@@ -532,7 +537,7 @@ impl<'a> ModelForwardContext<'a> {
         let rows = xs.dim(1)?;
         for first in (0..rows).step_by(LM_HEAD_DEVICE_ROWS) {
             let n = LM_HEAD_DEVICE_ROWS.min(rows - first);
-            let logits = head.forward(&xs.narrow(1, first, n)?.contiguous()?)?;
+            let logits = capped(head.forward(&xs.narrow(1, first, n)?.contiguous()?)?)?;
             scorer.0.score(&logits.squeeze(0)?)?;
         }
         Tensor::zeros((1, rows, 1), DType::F32, xs.device())
