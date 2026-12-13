@@ -86,6 +86,8 @@ pub struct Outcome {
     pub pipelines: Vec<crate::PipelineStatistics>,
     /// The pipelines it dispatched, with their units.
     pub units: Vec<(&'static str, crate::Unit)>,
+    /// Its hardware counters, or why there are none; asked for by [`crate::COUNTERS_ENV`].
+    pub counters: Option<std::result::Result<crate::Counters, String>>,
 }
 
 impl Outcome {
@@ -168,6 +170,11 @@ impl std::fmt::Display for Comparison {
                     writeln!(f, "    {name}: {}", executable.summary())?;
                 }
             }
+            match &o.counters {
+                Some(Ok(counters)) => writeln!(f, "  {counters}")?,
+                Some(Err(why)) => writeln!(f, "    counters: none ({why})")?,
+                None => {}
+            }
         }
         let sampled: Vec<&GpuState> = self.states.iter().filter_map(|(_, s)| s.as_ref()).collect();
         if let (Some(lo), Some(hi)) = (
@@ -207,6 +214,7 @@ impl Bench {
                 error: None,
                 pipelines: Vec::new(),
                 units: Vec::new(),
+                counters: None,
             })
             .collect();
         let mut states = Vec::new();
@@ -257,6 +265,20 @@ impl Bench {
                         .map(|check| check())
                         .transpose()?;
                 }
+            }
+        }
+        // after the timed rounds, so sampling never sits between them
+        if crate::counters::wanted() {
+            for (variant, outcome) in variants
+                .iter_mut()
+                .zip(outcomes.iter_mut())
+                .filter(|(v, _)| !v.mutant)
+            {
+                outcome.counters = Some(self.counters(
+                    opts.warmup,
+                    opts.reps,
+                    &mut serialized(&mut variant.rep, opts.serial),
+                )?);
             }
         }
         for o in &outcomes {
@@ -335,6 +357,7 @@ mod tests {
             error: None,
             pipelines: Vec::new(),
             units: Vec::new(),
+            counters: None,
         }
     }
 

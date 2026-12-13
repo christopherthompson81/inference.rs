@@ -46,6 +46,9 @@ pub struct Diagnosis {
     pub verdict: String,
     /// What makes its timings untrustworthy (a slowed or idle clock right after one).
     pub problems: Vec<String>,
+    /// The hardware counters while it replayed ([`Bench::counters`]), or why there are none; asked for by
+    /// [`crate::COUNTERS_ENV`].
+    pub counters: Option<std::result::Result<crate::Counters, String>>,
 }
 
 /// A kernel's compute against its unit's peak.
@@ -137,6 +140,7 @@ impl Diagnosis {
             probes,
             verdict,
             problems: Vec::new(),
+            counters: None,
         }
     }
 }
@@ -170,6 +174,11 @@ impl std::fmt::Display for Diagnosis {
                 ns / 1e3,
                 100.0 * (ns / self.ns - 1.0)
             )?;
+        }
+        match &self.counters {
+            Some(Ok(counters)) => write!(f, "\n{counters}")?,
+            Some(Err(why)) => write!(f, "\n  counters: none ({why})")?,
+            None => {}
         }
         write!(f, "\n  verdict: {}", self.verdict)?;
         for problem in &self.problems {
@@ -300,6 +309,13 @@ impl Bench {
             ));
         }
         diagnosis.useful_share = (subject.traffic > subject.bytes).then_some(useful_share);
+        if crate::counters::wanted() {
+            let pipeline = &builds[0].1;
+            diagnosis.counters =
+                Some(self.counters(subject.warmup, subject.reps, &mut |r, i| {
+                    rep(r, pipeline, i)
+                })?);
+        }
         diagnosis.problems = problems;
         Ok(diagnosis)
     }

@@ -6,7 +6,10 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_clustered : require
 
-layout(local_size_x = 128) in;
+#ifndef STREAM_THREADS
+#define STREAM_THREADS 128
+#endif
+layout(local_size_x = STREAM_THREADS) in;
 
 layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
 layout(std430, binding = 1) readonly buffer KC { f16vec4 key_cache[]; };
@@ -32,9 +35,11 @@ layout(push_constant) uniform PushConstants {
     uint v_bits;
     // a sliding window's positions (the sequence's last `window`), or 0 for the whole context
     uint window;
+    // workgroups a kv head's query heads split over, each taking group / head_splits of them
+    uint head_splits;
 } pc;
 
-const uint THREADS = 128;
+const uint THREADS = STREAM_THREADS;
 const uint CHUNK = STREAM_CHUNK;
 // the threads splitting a position's key, each over a contiguous share of its 8-dimension rows
 const uint KEY_PARTS = THREADS / CHUNK;
@@ -43,7 +48,7 @@ const uint MAX_HEAD = 512;
 // the dimensions a value thread sums
 const uint DIM_STEPS = MAX_HEAD / THREADS;
 // a head's lanes in the softmax
-const uint LANES = THREADS / MAX_GROUP;
+const uint LANES = THREADS / MAX_GROUP > 32 ? 32 : THREADS / MAX_GROUP;
 
 shared vec4 qs[MAX_GROUP * MAX_HEAD / 4];
 shared vec4 probs[MAX_GROUP * CHUNK / 4];
@@ -53,10 +58,12 @@ shared float stat_l[MAX_GROUP];
 
 void main() {
     uint c = gl_WorkGroupID.x;
-    uint kvh = gl_WorkGroupID.y;
+    uint kvh = gl_WorkGroupID.y / pc.head_splits;
     uint seq = gl_WorkGroupID.z;
     uint t = gl_LocalInvocationID.x;
-    uint group = pc.heads / pc.kv_heads;
+    uint group = pc.heads / pc.kv_heads / pc.head_splits;
+    // the first query head this workgroup takes
+    uint head0 = kvh * (pc.heads / pc.kv_heads) + gl_WorkGroupID.y % pc.head_splits * group;
     uint hs = pc.head_size;
     uint hs4 = hs / 4;
     uint bs = pc.block_size;
@@ -68,7 +75,7 @@ void main() {
     uint table = pc.tables_off + seq * pc.max_blocks;
 
     for (uint i = t; i < group * hs4; i += THREADS) {
-        qs[i] = q[pc.q_off + (seq * pc.heads + kvh * group) * hs4 + i];
+        qs[i] = q[pc.q_off + (seq * pc.heads + head0) * hs4 + i];
     }
     barrier();
 
@@ -180,13 +187,13 @@ void main() {
         uint d = t + j * THREADS;
         [[unroll]] for (uint g = 0; g < MAX_GROUP; g++) {
             if (g < group && d < hs) {
-                uint row = (seq * pc.heads + kvh * group + g) * pc.chunks + c;
+                uint row = (seq * pc.heads + head0 + g) * pc.chunks + c;
                 part[row * stride + 2 + d] = acc[j * MAX_GROUP + g];
             }
         }
     }
     if (t < group) {
-        uint row = (seq * pc.heads + kvh * group + t) * pc.chunks + c;
+        uint row = (seq * pc.heads + head0 + t) * pc.chunks + c;
         part[row * stride] = stat_m[t];
         part[row * stride + 1] = stat_l[t];
     }

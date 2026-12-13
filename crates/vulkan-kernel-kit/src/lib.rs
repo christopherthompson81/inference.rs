@@ -5,6 +5,8 @@
 
 #[cfg(feature = "bench")]
 mod bench;
+#[cfg(feature = "bench")]
+mod counters;
 mod device;
 #[cfg(feature = "bench")]
 mod diagnose;
@@ -24,6 +26,8 @@ pub use bench::{
     Bench, GLSLC_ENV, HostPeaks, Link, MatrixOperands, MatrixPeak, Roofline, SLANGC_ENV, Sample,
     ShapeCheck, Target, WorkBound, compile, compile_for,
 };
+#[cfg(feature = "bench")]
+pub use counters::{COUNTERS_ENV, Counters, NVPERF_CACHE_DIR, NVPERF_ENV};
 pub use device::{
     CAPTURE_TRACE_ENV, Capture, Device, DeviceSummary, Features, FlexibleShape, MatrixShape,
     Options, PipelineStatistics, Recorder, STATISTICS_ENV, StreamScope, Teardown, WriteHook,

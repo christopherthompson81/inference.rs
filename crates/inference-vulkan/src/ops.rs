@@ -3008,6 +3008,8 @@ const MAX_PREFILL_SPLITS: usize = 32;
 const PREFILL_PARTIALS_BYTES: usize = 32 << 20;
 pub(crate) const PAGED_REDUCE_BINDINGS: usize = 2;
 pub(crate) const PAGED_REDUCE_PUSH_BYTES: u32 = 3 * 4;
+// paged_decode_reduce.comp's workgroup: the dimensions a workgroup combines
+const PAGED_REDUCE_THREADS: usize = 128;
 // the decode shader's geometry: the positions a workgroup takes, a tile of whole blocks, its threads, the query heads
 // a kv head serves and those a value thread sums, and the cache's vec4 rows (x)
 const PAGED_CHUNK: usize = 64;
@@ -3022,12 +3024,12 @@ const PAGED_STREAM_FILL: usize = 16;
 const PAGED_STREAM_FILL_DISCRETE: usize = 128;
 const PAGED_STREAM_GROUP: usize = 8;
 const PAGED_STREAM_MAX_HEAD: usize = 512;
-// paged_decode_tile_f16's positions a workgroup, cache block and head
-const PAGED_TILE_CHUNK: usize = 64;
-const PAGED_TILE_BLOCK: usize = 32;
-const PAGED_TILE_HEAD: usize = 256;
-/// `paged_decode_at`'s chunk asking for paged_decode_tile_f16 whatever the fill
-pub(crate) const PAGED_DECODE_TILE: usize = 0;
+// heads of a multiple of this take paged_decode_stream's 512-thread builds, which go down to 16 positions a workgroup
+// while that many workgroups fit one wave on a discrete GPU (3090, Gemma 4's 2 kv heads of 512: 9.4 us a step at 128
+// positions on 16, 12.3 on 32; 15.9 against 14.5 at 1024, where 16's 128 workgroups pass the wave)
+pub(crate) const PAGED_STREAM_WIDE_HEAD: usize = 256;
+pub(crate) const PAGED_STREAM_WIDE_MIN_CHUNK: usize = 16;
+pub(crate) const PAGED_STREAM_WAVE: usize = 64;
 // the shared tiles' head size, sized for occupancy; decode and prefill have wide builds to 256 (Qwen3.5's)
 pub(crate) const MAX_PAGED_NARROW_HEAD: usize = 128;
 pub(crate) const MAX_PAGED_WIDE_HEAD: usize = 256;
@@ -3285,12 +3287,16 @@ impl PagedDecode<'_> {
 
     // a sequence's partials, and the sequences one piece of the call takes within PAGED_PARTIALS_BYTES
     fn row_bytes(heads: usize, head_size: usize, max_context: usize) -> usize {
-        heads
-            * max_context
-                .div_ceil(PAGED_STREAM_MIN_CHUNK.min(PAGED_CHUNK))
-                .max(1)
-            * (head_size + 2)
-            * 4
+        heads * Self::row_chunks(max_context) * (head_size + 2) * 4
+    }
+
+    // the most chunks a sequence's context splits into: 16-position chunks are taken only while they fit one wave
+    fn row_chunks(max_context: usize) -> usize {
+        let narrowest = max_context.div_ceil(PAGED_STREAM_MIN_CHUNK.min(PAGED_CHUNK));
+        let wide = max_context
+            .div_ceil(PAGED_STREAM_WIDE_MIN_CHUNK)
+            .min(PAGED_STREAM_WAVE);
+        narrowest.max(wide).max(1)
     }
 
     fn piece_seqs(heads: usize, head_size: usize, max_context: usize) -> usize {
@@ -3542,7 +3548,11 @@ impl Recorder<'_> {
             self,
             &[op.partials.buffer, op.out.0.buffer],
             &words(&[s.head_size, splits, op.out.1])?,
-            [(op.rows * op.heads) as u32, 1, 1],
+            [
+                (op.rows * op.heads) as u32,
+                s.head_size.div_ceil(PAGED_REDUCE_THREADS) as u32,
+                1,
+            ],
         );
         self.add_work((op.rows * op.context * op.heads * s.head_size) as u64);
         for buffer in buffers.iter().copied().chain([op.out.0]) {
@@ -3668,7 +3678,11 @@ impl Recorder<'_> {
             self,
             &[op.partials.buffer, op.out.0.buffer],
             &words(&[s.head_size, splits, op.out.1])?,
-            [(op.rows * op.heads) as u32, 1, 1],
+            [
+                (op.rows * op.heads) as u32,
+                s.head_size.div_ceil(PAGED_REDUCE_THREADS) as u32,
+                1,
+            ],
         );
         self.add_work((op.rows * op.width * op.heads * s.head_size) as u64);
         for buffer in buffers.iter().copied().chain([op.out.0]) {
@@ -3705,48 +3719,53 @@ impl Recorder<'_> {
     ) -> Result<()> {
         let s = op.shape;
         let group = op.heads / s.kv_heads.max(1);
-        // an f16 cache's few query heads a kv head read their keys in place (paged_decode_stream_f16)
+        // an f16 cache's query heads read their keys in place (paged_decode_stream_f16), a larger group split evenly
+        // over workgroups of up to PAGED_STREAM_GROUP heads, each reading the kv head's keys and values
+        let stream_splits = group.div_ceil(PAGED_STREAM_GROUP).max(1);
         let stream = s.f16
             && s.quant.is_none()
-            && group <= PAGED_STREAM_GROUP
+            && group.is_multiple_of(stream_splits)
             && s.head_size <= PAGED_STREAM_MAX_HEAD
             && s.head_size
                 .is_multiple_of(PAGED_X_F16 * PAGED_STREAM_CHUNK / PAGED_STREAM_MIN_CHUNK);
-        let forced_tile = stream_chunk == Some(PAGED_DECODE_TILE);
-        let chunk = if forced_tile {
-            PAGED_TILE_CHUNK
-        } else if stream {
+        let wide = stream && s.head_size.is_multiple_of(PAGED_STREAM_WIDE_HEAD);
+        let chunk = if stream {
             stream_chunk.unwrap_or_else(|| {
                 let span = op.window.map_or(op.max_context, |w| w.min(op.max_context));
-                let fill = if self.context.is_unified() {
+                let unified = self.context.is_unified();
+                let fill = if unified {
                     PAGED_STREAM_FILL
                 } else {
                     PAGED_STREAM_FILL_DISCRETE
                 };
+                let workgroups =
+                    |chunk: usize| span.div_ceil(chunk) * s.kv_heads * stream_splits * op.seqs;
                 let mut chunk = PAGED_STREAM_CHUNK;
-                while chunk > PAGED_STREAM_MIN_CHUNK
-                    && span.div_ceil(chunk) * s.kv_heads * op.seqs < fill
-                {
+                while chunk > PAGED_STREAM_MIN_CHUNK && workgroups(chunk) < fill {
                     chunk /= 2;
+                }
+                // a wide build's 16 positions pay while their workgroups fit one wave; past it, the reduce's chunks cost more
+                if wide
+                    && !unified
+                    && chunk == PAGED_STREAM_MIN_CHUNK
+                    && workgroups(PAGED_STREAM_WIDE_MIN_CHUNK) <= PAGED_STREAM_WAVE
+                {
+                    chunk = PAGED_STREAM_WIDE_MIN_CHUNK;
                 }
                 chunk
             })
         } else {
             PAGED_CHUNK
         };
-        // paged_decode_tile_f16 in place of the stream kernel's chunks of 64 or more (enough workgroups to fill the GPU)
-        let tile = stream
-            && (forced_tile || stream_chunk.is_none() && chunk >= PAGED_TILE_CHUNK)
-            && s.block_size == PAGED_TILE_BLOCK
-            && s.head_size == PAGED_TILE_HEAD;
-        let chunk = if tile { PAGED_TILE_CHUNK } else { chunk };
         let mut chunks = op.max_context.div_ceil(chunk).max(1);
         if let (true, Some(window)) = (stream, op.window) {
             // a window's positions straddle one more chunk than they fill
             chunks = chunks.min(window.div_ceil(chunk) + 1);
         }
         let head_512 = s.head_size == PAGED_HEAD_512;
-        let head_splits = if head_512 {
+        let head_splits = if stream {
+            stream_splits
+        } else if head_512 {
             group.div_ceil(PAGED_HEAD_512_GROUP).max(1)
         } else {
             1
@@ -3765,9 +3784,10 @@ impl Recorder<'_> {
             || !op.q.1.is_multiple_of(PAGED_X)
             || op.partials.len()
                 < PagedDecode::partials_bytes(op.seqs, op.heads, s.head_size, op.max_context)
+            || chunks > PagedDecode::row_chunks(op.max_context)
         {
             return Err(Error::Invalid(format!(
-                "paged decode of {} heads over {} kv heads, head size {}, context {}",
+                "paged decode of {} heads over {} kv heads, head size {}, context {} ({chunks} chunks)",
                 op.heads, s.kv_heads, s.head_size, op.max_context
             )));
         }
@@ -3802,10 +3822,8 @@ impl Recorder<'_> {
             bytes.extend(words(&s.bits())?);
             bytes.extend(words(&[op.window.unwrap_or(0), head_splits])?);
             let kernels = &self.context.kernels;
-            let pipeline = if tile {
-                &kernels.paged_decode_tile_f16
-            } else if stream {
-                kernels.paged_decode_stream(chunk)
+            let pipeline = if stream {
+                kernels.paged_decode_stream(chunk, wide)
             } else {
                 kernels.paged_decode(s)
             };
@@ -3838,7 +3856,11 @@ impl Recorder<'_> {
                 self,
                 &[op.partials.buffer, op.out.buffer],
                 &words(&[s.head_size, chunks, first * op.heads * s.head_size])?,
-                [(seqs * op.heads) as u32, 1, 1],
+                [
+                    (seqs * op.heads) as u32,
+                    s.head_size.div_ceil(PAGED_REDUCE_THREADS) as u32,
+                    1,
+                ],
             );
         }
         for buffer in buffers.iter().copied().chain([op.out]) {

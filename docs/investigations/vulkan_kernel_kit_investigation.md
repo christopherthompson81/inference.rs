@@ -944,3 +944,114 @@ Found:
 
 Implies: the head-512 prompt kernel's lever is its re-reads (rows a workgroup: at 2 rows x 16 heads a workgroup each
 key tile serves 32 query rows), then overlapping its loads; not its grid.
+
+## Run 26 - 2026-12-12 19:15
+
+Question: can the kit read hardware counters (warp stall reasons, occupancy) for its own Vulkan dispatches on the 3090,
+through NvPerf (`NVIDIA/nvperf-core`: Apache-2.0 headers, EULA runtime `libnvperf_grfx_host.so` from its GitHub release,
+2026.4.1, sha256 checked)? The umbrella `nsight-perf-sdk-for-ai` README says Blackwell/Rubin and CUDA only.
+
+Probe (C, scratch, outside the repo): `NVPW_InitializeHost`/`InitializeTarget`, a Vulkan instance, `NVPW_VK_LoadDriver`,
+then `NVPW_GPU_PeriodicSampler_IsGpuSupported`. Device count is 0 until a driver is loaded; after it: "NVIDIA GeForce RTX
+3090 (GA102)", supported 1. The runtime carries GA10x/AD10x/GH100/GB* chip tables, the Vulkan range profiler
+(`NVPW_VK_Profiler_*`: per-command-buffer push/pop range, multi-pass queue sessions) and the stall metrics
+(`smsp__average_warps_issue_stalled_*_per_issue_active`, `smsp__pcsamp_warps_issue_stalled_*`).
+
+Prototype: metrics evaluator -> raw dependencies -> raw metrics config and counter data prefix, then a queue session
+around two labelled dispatches (a memory stream and a dependent FMA chain). Needs `NVPW_InitializeTarget` before
+`NVPW_VK_LoadDriver` (status 3 otherwise), the device extensions the profiler asks for (`VK_KHR_timeline_semaphore`)
+with the `timelineSemaphore` feature on. 12 metrics (time, warps active, SM and DRAM throughput, 8 stall reasons) =
+53 raw counters, 36 passes; `gpu__time_duration` alone = 1 pass.
+
+Raw finding: every session, even the 1-pass one, never completes on the GPU: `vkQueueWaitIdle` hangs, and polling
+`DecodeCounters` for 1 s never collects the pass. The plain dispatch without a session finishes. Kernel log at each run:
+28 lines of `NVRM: GPU0 gpuValidateRegOffset_IMPL: User does not have permission to access register offset 0x5x3ac0`
+(and 0x...a54, 0x...8c0, 0x...854 across the GPCs). The Nsight Graphics GPU Trace runs (Runs 45-47 of the backend log)
+logged the same denials and finished with triage metrics only, which is likely why their export has no stall reasons.
+Driver 620.70.10, `RmProfilingAdminOnly: 0`.
+
+Why (open-gpu-kernel-modules 620.85.02, `gpu_access.c`, `gpu_register_access_map.c`): a regop passes for a user only if
+the offset is in the chip's compiled user register access map; `RmProfilingAdminOnly=0` only stops RM from removing the
+profiling ranges from that map. These 28 offsets are not in it at all; only `osIsAdministrator()` bypasses the check.
+So the graphics-side PerfWorks profiler on this driver needs root (or the capability RM treats as admin) on the 3090.
+
+Implies: the kit's NvPerf path is feasible only as a privileged run. Next: confirm the prototype under sudo returns the
+12 metrics for both dispatches with plausible values (stream: DRAM-bound, long scoreboard; chain: wait/math). If it
+does, the kit loads the runtime when `VULKAN_KIT_PROFILE` asks for counters and says plainly when it is not root.
+
+## Run 27 - 2026-12-12 19:33
+
+Question: does the range profiler complete as root, and if not, does NvPerf's periodic sampler (what Nsight Graphics
+GPU Trace does) give stall reasons without root?
+
+Root (user ran it via sudo): no regop denials in the kernel log any more, but the 1-pass and the 36-pass sessions both
+still time out on the first pass's fence (5 s), and the process then sits in the driver until SIGKILL lands (Ctrl-C does
+nothing). Negative: `NVPW_VK_Profiler_*` replay sessions do not run on this 3090/driver 620.70.10 at all; dropped.
+
+Periodic sampler (scratch C prototype, normal user): `NVPW_GPU_PeriodicSampler_*`, GPU time-interval trigger every
+20 us, `NVPA_ACTIVITY_KIND_REALTIME_SAMPLED` config built through the `NVPW_Device_*` metrics evaluator with the
+sampler's counter availability, one Start/Stop range around a 200-dispatch command buffer of one kernel, first and last
+sample dropped, sample means. Metrics greedily packed into single-pass groups, the workload rerun once per group.
+3400-4900 samples a run, none dropped or merged. Raw results (memory stream / dependent FMA chain):
+
+    dram__throughput pct of peak                         94.97 / 7.44
+    smsp__issue_active pct of peak                        6.69 / 99.06
+    sm__warps_active pct of peak                         82.75 / 96.49
+    stalled per issue (stalled_X.sum / issue_active.sum):
+      long_scoreboard_pipe_l1tex                         68.06 / 0.00
+      lg_throttle                                        33.71 / 0.00
+      misc                                               23.85 / 0.03
+      short_scoreboard                                    8.19 / 0.01
+      not_selected                                        0.43 / 7.58
+      wait                                                0.76 / 2.92
+      selected                                            1.00 / 0.98   (1 by definition: sanity check)
+
+Not collectible in one sampling pass: the `_per_issue_active.ratio` metrics (2-3 passes, so take the `.sum` counters
+and divide), `long_scoreboard.sum` and `mio_throttle.sum` (2 passes; `long_scoreboard_pipe_l1tex` covers the memory
+part), `sm__throughput` (15 passes). `smsp__pcsamp_*` names are not in this evaluator.
+
+Implies: the kit can get stall reasons as a normal user by sampling while a bench replays one kernel; no per-dispatch
+ranges, so the measured window must hold one kernel only (the benches already replay one kernel back to back). Next:
+the kit side behind `VULKAN_KIT_PROFILE`: dlopen the runtime when present, sample each bench kernel's replay window,
+print the stall breakdown beside the existing verdict.
+
+## Run 28 - 2026-12-12 19:55
+
+Question: can the kit give per-kernel stall reasons in its own benches, and what do they say about the decode attention
+kernels still behind CUDA?
+
+Built: `counters.rs` in the kit (`bench` feature): dlopens `libnvperf_grfx_host.so` (`VULKAN_KIT_NVPERF`, else the kit's
+cache dir), opens the periodic sampler through the kit's own Vulkan instance/device (`NVPW_VK_LoadDriver`,
+`NVPW_VK_Device_GetDeviceIndex`), packs the metrics into single-pass configs, and samples while `Bench::sample` replays
+the work for >= 5 ms of GPU time per config. `Bench::counters`; `VULKAN_KIT_COUNTERS` adds them to every `compare`
+variant and `diagnose`.
+
+First version required `smsp__issue_active.sum` in every config: every stall counter then failed to pack (a stall
+counter takes a pass to itself beside it), all 17 reported unavailable. Fix: the first config is led by the issue count
+(it also tells busy samples from idle ones); stall-only configs are summed over every sample, idle ones adding nothing,
+and read as (stalls / GPU ns) / (issues / GPU ns). Check: `selected` (one warp a issue by definition, from a different
+pass than the issues) = 0.977 on the bench's FMA kernel; now a test assertion (0.9-1.1). FMA kernel: issue 98%, DRAM
+0%, warps active 49%, `not selected` 4.5. All 17 stall reasons collect (`mio_throttle_pipe_mio` and
+`long_scoreboard_pipe_l1tex` in place of the two-pass totals).
+
+`decode_attention_at_each_chunk` with `VULKAN_KIT_PROFILE=1 VULKAN_KIT_COUNTERS=1` (step = decode + reduce together),
+raw lines at the engine's picks (chunk None):
+
+    head 256, 8 kv, 1024 pos (tile 23.2 us):   warps active 25%, issue 13%, DRAM 34%; long scoreboard 7.4,
+                                               no instruction 5.9, wait 2.4, short scoreboard 1.7, barrier 1.1
+    head 256, 8 kv, 4096 pos (tile 19.8 us):   warps 26%, issue 15%, DRAM 38%; long sb 7.1, wait 2.4, no instr 1.8
+    head 256, 8 kv, chunk 32 stream (17.9 us): warps 23%, issue 22%, DRAM 37%; long sb 5.9, wait 1.8 (no `no instr`)
+    head 512, 2 kv, 1024 pos (c32, 21.3 us):   warps active 8%, issue 13%, DRAM 1%; long sb 2.3, wait 1.9, short 0.7
+    head 512, 2 kv, 4096 pos (c64, 50.7 us):   warps 12%, issue 17%, DRAM 28%; long sb 4.0, wait 1.8
+    head 256, 2 kv, 1024 pos (c32, 12.3 us):   warps 8%, issue 13%, DRAM 0%; wait 2.0, long sb 1.7
+
+Reading:
+- head 512 (Gemma 4 global layers, CUDA ~28 us vs our 52 in the model): 8% of warp slots active, few stalls per issue,
+  DRAM idle (the cache is L2-resident at 1024 positions): starved of warps, not of bandwidth or latency hiding per warp.
+  The lever is more independent work in flight (CUDA's fattn runs stream-k over 80 blocks), not memory changes.
+- the tile kernel at 8 kv heads shows `no instruction` 1.8-5.9 a issue that the stream kernel does not: its unrolled
+  code misses the instruction cache. Less unrolling may buy back the 1.3 us it trails the chunk-32 stream kernel here.
+- `wait` ~2 a issue everywhere: fixed-latency dependent chains (the softmax/accumulate arithmetic), second-order.
+
+Next: head-512 decode with more workgroups in flight (split the head's value columns or positions further, as CUDA's
+stream-k does), measured with these counters; then the tile kernel's unrolling.

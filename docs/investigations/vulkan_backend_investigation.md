@@ -2772,3 +2772,50 @@ the shared desktop GPU: 73.3, 73.2, 69.4 +- 6.3). Vulkan suite 141/141.
 
 **Next:** the 512-head global decode (52 us against CUDA's 24 + 4), the norm dispatches (289 a token), then
 kit diagnostics (single-wave timing, shader-clock phases, pipeline executable statistics).
+
+## Run 102 — 2026-12-12 20:43
+
+**Question:** where Gemma 4 12B's attention loses to CUDA's (1.72 ms a token against 0.75, Run 99): the global
+layers' 512-wide heads (`paged_decode_h512_f16`, 47 us at 64 workgroups) and the window layers' 256-wide ones
+(`paged_decode_tile_f16`, 16-18 us).
+
+**Commands:** `VULKAN_KIT_PROFILE=1 [VULKAN_KIT_COUNTERS=1] cargo test -p inference-vulkan --features vulkan --lib --
+--ignored --nocapture decode_attention_at_each_chunk` (now with 12B's 1 kv head of 512 and 16-position chunks);
+`inference bench --vulkan --format gguf -m gemma-4-12b-qat -f gemma-4-12b-it-qat-q4_0.gguf --prompt-len 4096
+--gen-len 128`, master and this build alternated three times; the same under `INFERENCE_VULKAN_REPLAY=0
+VULKAN_KIT_PROFILE=1` for kernel times.
+
+**Finding:**
+- The reduce ran a workgroup a (sequence, head) row: at 2 kv heads of 512, 1024 positions it took 10.9 us, as long as
+  half the stream kernel. Split over 128-dimension slices with subgroup max/sum: 3.8 us (4096 positions 20.7 -> 5.6;
+  head 256 at 128 positions 2.2 -> 2.3, level).
+- The stream kernel's time is flat in the context: one workgroup's serial chain, issue-limited (kit counters, Run 28:
+  8% warps active, DRAM 1%; on 512 threads 19% active, stalls long scoreboard 2.5, wait 2.1 a issue). More threads a
+  workgroup shorten the chain: head 512 at 1024 positions, chunk 32, 21.2 us on 128 threads, 13.6 on 256, 10.5-10.9 on
+  512; at 4096, chunk 64, 50.3 / 34.3 / 31.4. Head 256 (2 kv heads, chunk 32, 1024): 12.2 / 8.5 / 7.7.
+- 16 positions a workgroup on 512 threads: head 512 at 128 positions 9.9 -> 6.9 us, but past one wave of workgroups
+  the reduce over twice the chunks costs more than it saves (4096: reduce 6.4 -> 27.7 us). Taken only while its
+  workgroups fit 64 on a discrete GPU.
+- The window layers (8 kv heads of 256, window 1024) on the 512-thread chunk-64 build: 17.8 us in the bench against
+  the tiled kernel's 18.8 at 1024 positions, and 10.3-11.5 us against 16.1-17.7 in the model (where the tiled kernel's
+  part-full last waves idled up to 59%). The tiled kernel goes.
+- 12B's global layers have 1 kv head and 16 query heads, past the stream kernel's 8, so they never reached it. Split
+  over two workgroups of 8 (the `head_splits` the h512 kernel already pushes): 1 kv head of 512 at 4096 positions
+  27.7 + 5.7 us reduce, 1024 positions 10.7 + 3.8; in the model 11.3 us a dispatch against 47.
+- Dead ends: unrolling the value loop with clamped loads (no change); 512 threads for heads of 128 (the key loop needs
+  the head a multiple of 8 x threads / chunk, so they keep the 128-thread builds).
+
+**Change:** `paged_decode_reduce` over dimension slices; `paged_decode_stream_wide_c{128,64,32,16}_f16` on 512 threads
+for heads of a multiple of 256; the stream kernel takes any group splitting evenly into workgroups of up to 8;
+`paged_decode_tile_f16` removed; the partials sized for 16-position chunks to a wave. Tests:
+`stream_decode_builds_match_at_every_chunk` (every build against its 128-position one, 1 kv head of 512 among them;
+fails with one key part's rows dropped from the 16-position build only) and the CPU-reference
+`vulkan_f16_paged_decode_matches_the_cache_at_every_chunk_size` with 1 kv head of 512 at 16 query heads (fails with
+the split's head offset dropped).
+
+**Result:** decode 68.5-69.3 -> 73.3-76.7 tok/s (pairs 69.2/73.3, 68.5/76.7, 69.3/76.2; CUDA 94). A 300-token greedy
+answer over a 6000-character wikitext prompt is byte-identical to master's (`quantize kld` scores prompt passes, so
+it does not see decode kernels). Vulkan suite 144/144, lint clean.
+
+**Next:** the norm dispatches (289 a token), the tile-free stream kernel's remaining issue stalls (long scoreboard on
+the key reads), then kit diagnostics.

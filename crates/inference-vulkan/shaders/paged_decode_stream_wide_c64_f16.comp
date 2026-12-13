@@ -1,0 +1,10 @@
+#version 450
+// paged_decode_stream_main.glsl at 64 positions a workgroup on 512 threads, for heads of 256 or 512: a thread's share
+// of a position's key and of the values is a quarter of the 128-thread build's, which shortens the chain of loads a
+// workgroup waits on.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STREAM_CHUNK 64
+#define STREAM_THREADS 512
+#include "paged_decode_stream_main.glsl"
