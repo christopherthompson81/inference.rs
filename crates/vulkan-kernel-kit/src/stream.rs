@@ -609,36 +609,16 @@ pub struct Peaks {
     pub unit_registers: u32,
 }
 
-// NVIDIA allocates a warp's registers in blocks of this many
-const NVIDIA_REGISTER_BLOCK: u32 = 256;
-const WARP: u32 = 32;
-
 impl Peaks {
     /// The workgroups of `footprint` a compute unit holds at once, and what limits them: its invocations, registers,
     /// shared memory, or the unit's workgroup limit. None without the driver's statistics or a measured residency.
     pub fn resident(&self, footprint: &Footprint) -> Option<(u32, &'static str)> {
-        let threads = footprint.threads?;
-        let shared = footprint.shared?;
-        let (smallest, most) = *self.residency.iter().min_by_key(|r| r.0)?;
-        let mut limits = vec![(most, "the unit's workgroup limit")];
-        if shared > smallest {
-            // the probe's next size up: a conservative count
-            let fit = self
-                .residency
-                .iter()
-                .filter(|r| r.0 >= shared)
-                .min_by_key(|r| r.0)?;
-            limits.push((fit.1, "shared memory"));
-        }
-        if self.unit_threads > 0 {
-            limits.push((self.unit_threads / threads, "invocations"));
-        }
-        if let (true, Some(registers)) = (self.unit_registers > 0, footprint.registers) {
-            let warp = (registers * WARP).div_ceil(NVIDIA_REGISTER_BLOCK) * NVIDIA_REGISTER_BLOCK;
-            let warps = threads.div_ceil(WARP);
-            limits.push(((self.unit_registers / warp.max(1)) / warps, "registers"));
-        }
-        limits.into_iter().min_by_key(|l| l.0).filter(|l| l.0 > 0)
+        crate::resident::resident(
+            &self.residency,
+            self.unit_threads,
+            self.unit_registers,
+            footprint,
+        )
     }
 }
 

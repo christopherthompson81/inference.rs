@@ -134,7 +134,7 @@ pub struct PipelineCache {
     loaded: usize,
 }
 
-fn user_cache() -> Option<PathBuf> {
+pub(crate) fn user_cache() -> Option<PathBuf> {
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
@@ -191,6 +191,7 @@ impl PipelineCache {
         Pipeline::build_all(
             device.raw(),
             device.executable_properties.as_ref(),
+            device.features().statistics,
             self.cache,
             specs,
         )
@@ -232,6 +233,8 @@ pub struct PipelineSpec {
     constant: Option<u32>,
     // its specialization constants 0, 1, ... in order, where given (over `constant`)
     constants: &'static [u32],
+    // the driver's statistics captured whatever STATISTICS_ENV says, for its workgroups a compute unit
+    resident: bool,
 }
 
 impl PipelineSpec {
@@ -260,6 +263,16 @@ impl PipelineSpec {
             subgroup: None,
             constant: None,
             constants: &[],
+            resident: false,
+        }
+    }
+
+    /// With the driver's statistics captured where the device reports them, so
+    /// [`Pipeline::workgroups_a_unit`] can answer.
+    pub const fn resident(self) -> Self {
+        Self {
+            resident: true,
+            ..self
         }
     }
 
@@ -296,6 +309,7 @@ impl Pipeline {
     fn build_all(
         device: &ash::Device,
         props: Option<&ash::khr::pipeline_executable_properties::Device>,
+        every: bool,
         cache: vk::PipelineCache,
         specs: &[PipelineSpec],
     ) -> Result<Vec<Self>> {
@@ -313,6 +327,8 @@ impl Pipeline {
                             let Some(spec) = specs.get(index) else {
                                 break out;
                             };
+                            // statistics for every pipeline under STATISTICS_ENV, else for those that ask
+                            let props = props.filter(|_| every || spec.resident);
                             out.push((index, Self::build(device, props, cache, spec)));
                         }
                     })

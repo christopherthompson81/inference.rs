@@ -16,7 +16,7 @@ layout(buffer_reference, std430, buffer_reference_align = 2) buffer DecodeW {
 
 const float IQ4NL[16] = float[16](-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0,
     53.0, 69.0, 89.0, 113.0);
-// the table in shared memory, filled with the first tile scales (llama.cpp's kvalues_iq4nl shmem)
+// the table in shared memory, filled with the tile's (or its K split's) first scales (llama.cpp's kvalues_iq4nl shmem)
 shared float iq4nl_s[16];
 
 float iq4nl(uint q) {
@@ -30,7 +30,7 @@ shared float tile_s[8 * SC_STRIDE];
 
 void load_tile_scales(uint kb) {
     uint row = gl_LocalInvocationID.x;
-    if (kb == 0 && row < 16) {
+    if (kb == k_begin / QK && row < 16) {
         iq4nl_s[row] = IQ4NL[row];
     }
     uint at = w_at + ((n0 + row) * (pc.cols / QK) + kb) * BLOCK_U16;

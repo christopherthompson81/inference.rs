@@ -33,6 +33,12 @@ layout(push_constant) uniform PushConstants {
     uint tiles_off;
     // the gathered rows, padding included
     uint h_rows;
+#ifdef DENSE
+    // the values of K a split takes (0: no split, the sums go to `y`), and the floats from one split's partial sums
+    // to the next (each split's land in `y` at its own slice, split_k_sum's to add)
+    uint k_split;
+    uint part_floats;
+#endif
 } pc;
 
 #ifndef TILE_ROWS
@@ -53,6 +59,9 @@ const uint QK = 32;
 
 uint first;
 uint tokens;
+// the tile's span of K: a split's, or the whole row
+uint k_begin;
+uint k_end;
 // the tile's first row, and where its matrix starts in `w`
 uint n0;
 uint w_at;

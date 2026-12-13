@@ -21,15 +21,7 @@ const FMA_ITERATIONS: u32 = 1024;
 // independent vec4 chains per thread in fma.comp, two operations a multiply-add
 const FMA_FLOPS_PER_ITERATION: f64 = (16 * 4 * 2) as f64;
 // a matrix unit's peak kernel: workgroups, subgroups each, independent accumulators each, rounds
-// the residency probe's shared-memory sizes as divisors of the device's per-workgroup limit, the most workgroups a
-// unit it tries, its chain's rounds, and the time over one a unit's past which a count no longer fits at once
-const RESIDENCY_DIVISORS: [u32; 7] = [1, 2, 3, 4, 6, 8, 16];
-const RESIDENCY_MAX: u32 = 32;
-const RESIDENCY_ITERATIONS: u32 = 4096;
-const RESIDENCY_STEP: f64 = 1.5;
-const NVIDIA_VENDOR_ID: u32 = 0x10de;
-// every NVIDIA SM since Kepler has 64K 32-bit registers
-const NVIDIA_SM_REGISTERS: u32 = 65536;
+use crate::resident::{NVIDIA_SM_REGISTERS, NVIDIA_VENDOR_ID};
 const MATRIX_GROUPS: u32 = 1024;
 const MATRIX_SUBGROUPS: u32 = 4;
 const MATRIX_ITERATIONS: u32 = 2048;
@@ -1335,44 +1327,8 @@ impl Bench {
         Ok(Ok(2.0 * macs / ns / 1e3))
     }
 
-    // each probed shared-memory size's workgroups a compute unit holds at once: the most of RESIDENCY_MAX whose
-    // dispatch of that many a unit runs within RESIDENCY_STEP of one a unit's time
     fn measure_residency(&self) -> Result<Vec<(u32, u32)>> {
-        let Some(units) = self.device.compute_units() else {
-            return Ok(Vec::new());
-        };
-        let max = self
-            .device
-            .properties()
-            .limits
-            .max_compute_shared_memory_size;
-        let out = Buffer::new(&self.device, (units * RESIDENCY_MAX * 32) as usize * 4)?;
-        let push = push_bytes(&[RESIDENCY_ITERATIONS, NEVER]);
-        let mut fits = Vec::new();
-        for divisor in RESIDENCY_DIVISORS {
-            let words = max / 4 / divisor;
-            let name: &'static str =
-                Box::leak(format!("bench_residency {}", words * 4).into_boxed_str());
-            let constants: &'static [u32] = Box::leak(Box::new([words]));
-            let pipeline =
-                self.build(PipelineSpec::new(shaders::RESIDENCY, 1, 8, name).constants(constants))?;
-            let time = |k: u32| {
-                self.fastest(|r, _| {
-                    pipeline.dispatch(r, &[out.buffer], &push, [units * k, 1, 1]);
-                    Ok(())
-                })
-            };
-            let one = time(1)?;
-            let mut resident = RESIDENCY_MAX;
-            for k in 2..=RESIDENCY_MAX {
-                if time(k)? > RESIDENCY_STEP * one {
-                    resident = k - 1;
-                    break;
-                }
-            }
-            fits.push((words * 4, resident));
-        }
-        Ok(fits)
+        crate::resident::measure_residency(&self.device)
     }
 
     // the bus both ways, a shader reading host memory, and a host thread's copies
@@ -1464,7 +1420,7 @@ mod spirv_tests {
         let words = |spirv: &[u8]| {
             ash::util::read_spv(&mut std::io::Cursor::new(spirv)).expect("built SPIR-V")
         };
-        let residency = words(super::shaders::RESIDENCY);
+        let residency = words(crate::resident::shaders::RESIDENCY);
         assert_eq!(
             crate::units::workgroup_threads(&residency, &[1024]),
             Some(32)
