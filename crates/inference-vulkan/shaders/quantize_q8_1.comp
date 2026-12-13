@@ -1,11 +1,14 @@
 #version 450
 // Activation rows as int8 blocks for the int8 matvecs: block i of x (32 f32s from x_base) becomes 8 packed words,
 // q = round(x / d) with d = max |x| / 127, and (d, d * sum q) for its scale and the offset a weight type's needs.
+// 8 lanes take a block, 4 values each, its max and sum clustered over them (q8_cluster.glsl, as the fused norms do):
+// a thread a block walked its 32 values three times over, a chain a decode row's few workgroups waited on.
+#extension GL_KHR_shader_subgroup_clustered : require
 
 layout(local_size_x = 64) in;
 
 layout(std430, binding = 0) readonly buffer X { float x[]; };
-layout(std430, binding = 1) writeonly buffer Q { uvec4 q[]; };
+layout(std430, binding = 1) writeonly buffer Q { uint q[]; };
 layout(std430, binding = 2) writeonly buffer S { vec2 s[]; };
 
 layout(push_constant) uniform PushConstants {
@@ -18,56 +21,35 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 const uint QK = 32;
+const uint BLOCK_LANES = 8;
+
+#include "q8_cluster.glsl"
 
 void main() {
-    uint i = gl_GlobalInvocationID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint i = group * (gl_WorkGroupSize.x / BLOCK_LANES) + t / BLOCK_LANES;
+    // a block's 8 lanes leave together, so a cluster that runs has all its lanes
     if (i >= pc.blocks) {
         return;
     }
-    uint xb = pc.x_base + i * QK;
-    float amax = 0.0;
-    for (uint j = 0; j < QK; j++) {
-        amax = max(amax, abs(x[xb + j]));
+    uint lane = t % BLOCK_LANES;
+    uint xb = pc.x_base + i * QK + lane * 4;
+    vec4 v = vec4(x[xb], x[xb + 1], x[xb + 2], x[xb + 3]);
+    vec2 ds;
+    vec4 rest;
+    uint word = q8_cluster(v, ds, rest);
+    q[i * BLOCK_LANES + lane] = word;
+    if (lane == 0) {
+        s[pc.s_off + i] = ds;
     }
-    float d = amax / 127.0;
-    float inv = d > 0.0 ? 1.0 / d : 0.0;
-    int sum = 0;
-    uint words[QK / 4];
-    for (uint w = 0; w < QK / 4; w++) {
-        uint packed = 0;
-        for (uint k = 0; k < 4; k++) {
-            int v = int(round(x[xb + 4 * w + k] * inv));
-            sum += v;
-            packed |= (uint(v) & 0xffu) << (8 * k);
-        }
-        words[w] = packed;
-    }
-    q[2 * i] = uvec4(words[0], words[1], words[2], words[3]);
-    q[2 * i + 1] = uvec4(words[4], words[5], words[6], words[7]);
-    s[pc.s_off + i] = vec2(d, d * float(sum));
     if (pc.residual == 0) {
         return;
     }
-    float rmax = 0.0;
-    for (uint j = 0; j < QK; j++) {
-        float v = x[xb + j];
-        rmax = max(rmax, abs(v - round(v * inv) * d));
-    }
-    float dr = rmax / 127.0;
-    float rinv = dr > 0.0 ? 1.0 / dr : 0.0;
-    int rsum = 0;
-    for (uint w = 0; w < QK / 4; w++) {
-        uint packed = 0;
-        for (uint k = 0; k < 4; k++) {
-            float v = x[xb + 4 * w + k];
-            int r = int(round((v - round(v * inv) * d) * rinv));
-            rsum += r;
-            packed |= (uint(r) & 0xffu) << (8 * k);
-        }
-        words[w] = packed;
-    }
     uint ri = i + pc.residual;
-    q[2 * ri] = uvec4(words[0], words[1], words[2], words[3]);
-    q[2 * ri + 1] = uvec4(words[4], words[5], words[6], words[7]);
-    s[pc.s_off + ri] = vec2(dr, dr * float(rsum));
+    word = q8_cluster(rest, ds, rest);
+    q[ri * BLOCK_LANES + lane] = word;
+    if (lane == 0) {
+        s[pc.s_off + ri] = ds;
+    }
 }

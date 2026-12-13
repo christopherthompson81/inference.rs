@@ -27,7 +27,7 @@ pub(crate) const IM2COL_BINDINGS: usize = 2;
 const UNFOLD_MIN_K: usize = 64;
 // conv2d_f32's outputs a workgroup
 const CONV2D_THREADS: usize = 256;
-const MAX_GROUPS_X: usize = 65_535;
+pub(crate) const MAX_GROUPS_X: usize = 65_535;
 
 // a grid's first dimension for `groups` workgroups, balanced so the last grid row launches almost none past them
 pub(crate) fn grid_x(groups: usize) -> usize {
@@ -2451,7 +2451,8 @@ pub const OFFLOAD_MAX_VICTIMS: usize = 8;
 pub(crate) const MOE_SPLIT_PUSH_BYTES: u32 = 12 * 4;
 pub(crate) const MOE_SORT_BINDINGS: usize = 2;
 pub(crate) const RMS_Q8_BINDINGS: usize = 7;
-// rms_norm_q8's widest row: its 1024 threads hold 4 values a pass, 4 passes
+// rms_norm_q8's widest row: its 512 threads hold 4 values a pass, 8 passes (fewer threads wait less on one another
+// at a decode row: 3840 wide 5.1 -> 3.7 us with its add, the dead passes skipped)
 const RMS_Q8_MAX_COLS: usize = 16384;
 pub(crate) const GATED_Q8_BINDINGS: usize = 6;
 pub(crate) const GATED_Q8_PUSH_BYTES: u32 = 10 * 4;

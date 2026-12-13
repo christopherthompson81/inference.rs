@@ -49,7 +49,8 @@ const QUANTIZE_PUSH_BYTES: u32 = 4 * 4;
 // a matvec's activation-row count with this bit set reads each row's residual blocks too (they follow the rows')
 const RESIDUAL_ROWS: usize = 1 << 16;
 
-const QUANTIZE_THREADS: usize = 64;
+// quantize_q8_1's blocks a workgroup: 64 threads, 8 lanes a block
+const QUANTIZE_BLOCKS_A_GROUP: usize = 8;
 // the most activation rows the matvec kernels take (their MAX_M); more take the tiled matmul, its tile's weight rows
 // and tokens
 pub const MATVEC_MAX_ROWS: usize = 8;
@@ -1499,11 +1500,13 @@ impl Recorder<'_> {
             0
         };
         let s_off = (x_blocks + residual) * Q8_WORD_BYTES / Q8_SCALE_BYTES;
+        let groups = x_blocks.div_ceil(QUANTIZE_BLOCKS_A_GROUP);
+        let groups_x = crate::ops::grid_x(groups);
         self.context.kernels.quantize_q8_1.dispatch(
             self,
             &[x.0.buffer, scratch.buffer, scratch.buffer],
             &push_words(&[x_blocks, x.1, s_off, residual])?,
-            [x_blocks.div_ceil(QUANTIZE_THREADS) as u32, 1, 1],
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
         );
         self.retain(x.0.clone());
         self.retain(scratch.clone());
@@ -2360,6 +2363,95 @@ mod tests {
     }
 
     // matvecs (and past 8 rows the tiled matmul) take int8 activations: each output within the rounding bound of its
+    // quantize_q8_1 against quantizing on the CPU (a value off by one and scales off in their last bits, as GPU division
+    // and FMA round): a decode row with its residual blocks, a few prompt rows, and a grid past one row of workgroups
+    #[test]
+    fn quantized_blocks_match_the_cpu() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        // a residual block's scales come of a cancelling subtraction, FMA'd or not: looser
+        const SCALE_REL: [f32; 2] = [1e-5, 1e-4];
+        // the int8 values a block may round differently, each moving d * sum q by d
+        const OFF_BY_ONES: f32 = 2.0;
+        let device = context.device();
+        let past_grid_x = (ops::MAX_GROUPS_X + 1) * QUANTIZE_BLOCKS_A_GROUP * BLOCK_VALUES;
+        let quantize = |x: &[f32]| -> (Vec<u32>, (f32, f32), Vec<f32>) {
+            let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let rcp = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let q: Vec<i32> = x.iter().map(|v| (v * rcp).round() as i32).collect();
+            let words = q
+                .chunks(4)
+                .map(|c| {
+                    c.iter()
+                        .enumerate()
+                        .fold(0u32, |w, (k, &v)| w | ((v as u32 & 0xff) << (8 * k)))
+                })
+                .collect();
+            let rest = x.iter().zip(&q).map(|(v, &q)| v - q as f32 * d).collect();
+            (words, (d, d * q.iter().sum::<i32>() as f32), rest)
+        };
+        for (rows, cols, residual) in [
+            (1usize, 3840usize, true),
+            (3, 2048, false),
+            (1, past_grid_x, false),
+        ] {
+            let x: Vec<f32> = (0..rows * cols)
+                .map(|i| (i as f32 * 0.37).sin() * (1.0 + (i % 13) as f32))
+                .collect();
+            let xs = Arc::new(Buffer::with_f32(device, &x)?);
+            let scratch = Arc::new(Buffer::new(
+                device,
+                MatVec::scratch_bytes(rows, cols, residual),
+            )?);
+            let s_off =
+                context.submit(|r| r.quantize_rows((&xs, 0), rows, cols, &scratch, residual))?;
+            let bytes = scratch.read()?;
+            let word =
+                |i: usize| u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().expect("4 bytes"));
+            let float =
+                |i: usize| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().expect("4 bytes"));
+            let blocks = rows * cols / BLOCK_VALUES;
+            let mut off = 0;
+            for (b, chunk) in x.chunks(BLOCK_VALUES).enumerate() {
+                let (words, ds, rest) = quantize(chunk);
+                let mut want = vec![(words, ds)];
+                if residual {
+                    let (words, ds, _) = quantize(&rest);
+                    want.push((words, ds));
+                }
+                for (k, (words, ds)) in want.into_iter().enumerate() {
+                    let block = b + k * blocks;
+                    let got: Vec<u32> = (0..8).map(|w| word(block * 8 + w)).collect();
+                    let scale = 2 * (s_off + block);
+                    let near = |a: f32, b: f32| (a - b).abs() <= SCALE_REL[k] * b.abs();
+                    let int8s = |w: &[u32]| -> Vec<i32> {
+                        w.iter()
+                            .flat_map(|w| w.to_le_bytes().map(|b| b as i8 as i32))
+                            .collect()
+                    };
+                    let values_near = int8s(&got)
+                        .iter()
+                        .zip(int8s(&words))
+                        .all(|(a, b)| (a - b).abs() <= 1);
+                    if !values_near
+                        || !near(float(scale), ds.0)
+                        || (float(scale + 1) - ds.1).abs()
+                            > SCALE_REL[k] * ds.1.abs() + ds.0 * OFF_BY_ONES
+                    {
+                        off += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                off, 0,
+                "{rows} rows of {cols}, residual {residual}: {off} blocks off the CPU's"
+            );
+        }
+        Ok(())
+    }
+
     // the SPIR-V scan's writable bindings: quantize writes its blocks and scales, a matvec its output alone
     #[test]
     fn pipelines_know_which_bindings_they_write() {
@@ -4738,6 +4830,86 @@ mod tests {
             off.is_empty(),
             "stream decode builds off their 128-position build: {off:?}"
         );
+        Ok(())
+    }
+
+    // a decode row's fused norms on one workgroup (Gemma 4 12B's 3840: ~5.8 us a call in the model, 98% of it one
+    // workgroup's chain): add + RMS norm and the plain norm, each writing its int8 blocks, and quantize_q8_1 on the
+    // row; GPU time a call, and the hardware counters with VULKAN_KIT_COUNTERS set
+    #[test]
+    #[ignore = "benchmark"]
+    fn decode_norm_latency() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const REPS: usize = 200;
+        let device = context.device();
+        let bench = crate::kit::Bench::new(device)?;
+        for cols in [3840usize, 2560, 5120] {
+            let x: Vec<f32> = (0..cols)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 9.0)
+                .collect();
+            let alpha: Vec<f32> = (0..cols).map(|i| 0.5 + (i % 11) as f32 / 10.0).collect();
+            let xs = Arc::new(Buffer::with_f32(device, &x)?);
+            let residual = Arc::new(Buffer::with_f32(device, &x)?);
+            let alphas = Arc::new(Buffer::with_f32(device, &alpha)?);
+            let sum = Arc::new(Buffer::new(device, cols * 4)?);
+            let out = Arc::new(Buffer::new(device, cols * 4)?);
+            for add in [true, false] {
+                let mut rep = |raw: &crate::kit::Recorder<'_>, _: usize| {
+                    let r = context.wrap(raw);
+                    if add {
+                        r.add_rms_norm(&crate::AddRmsNorm {
+                            rows: 1,
+                            cols,
+                            eps: 1e-6,
+                            x: (&xs, 0),
+                            residual: (&residual, 0),
+                            alpha: (&alphas, 0),
+                            sum: &sum,
+                            out: &out,
+                        })
+                    } else {
+                        r.rows_f32(&crate::Rows {
+                            op: crate::RowOp::RmsNorm,
+                            rows: 1,
+                            cols,
+                            eps: 1e-6,
+                            x: &xs,
+                            x_offset: 0,
+                            alpha: Some((&alphas, 0)),
+                            beta: None,
+                            out: &out,
+                            out_offset: 0,
+                        })
+                    }
+                };
+                let ns = bench.time(10, REPS, &mut rep)?;
+                println!("cols {cols}, add {add}: {:.2} us", ns / 1e3);
+                // the quantize a matvec runs on an input no fused producer wrote
+                let residual = !add;
+                let scratch = Arc::new(Buffer::new(
+                    device,
+                    MatVec::scratch_bytes(1, cols, residual),
+                )?);
+                let quantize_ns = bench.time(10, REPS, |raw, _| {
+                    context
+                        .wrap(raw)
+                        .quantize_rows((&xs, 0), 1, cols, &scratch, residual)
+                        .map(|_| ())
+                })?;
+                println!(
+                    "cols {cols}, quantize, residual {residual}: {:.2} us",
+                    quantize_ns / 1e3
+                );
+                if std::env::var_os(crate::kit::COUNTERS_ENV).is_some() {
+                    match bench.counters(10, REPS, &mut rep)? {
+                        Ok(counters) => println!("{counters}"),
+                        Err(why) => println!("  counters: none ({why})"),
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

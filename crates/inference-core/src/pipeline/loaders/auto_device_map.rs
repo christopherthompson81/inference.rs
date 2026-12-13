@@ -381,7 +381,11 @@ pub fn get_device_layers(
             over
         );
     }
-    if has_paged_attn && includes_cpu && !inference_nn::utils::paged_attn_supported_on(&Device::Cpu)
+    // layers spilled to the host beside a GPU: map again with the weights first, the paged cache taking what is left
+    let beside_gpu = devices.iter().any(|d| !d.is_cpu());
+    if has_paged_attn
+        && includes_cpu
+        && (beside_gpu || !inference_nn::utils::paged_attn_supported_on(&Device::Cpu))
     {
         let original_layers = layer_sizes_backup
             .take()
