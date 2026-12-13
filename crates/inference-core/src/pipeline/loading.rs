@@ -783,6 +783,23 @@ impl ExpertCachePlan<'_> {
             .map_or(0, |bytes| bytes * tokens))
     }
 
+    // What a resident model's prompt chunks draw from free memory on its primary device (`resident_prompt_reserve`)
+    fn lone_prompt_chunk_bytes(&self) -> Result<usize> {
+        let Some(cfg) = self.paged_attn_config else {
+            return Ok(0);
+        };
+        let primary = &self.devices[0];
+        if !primary.is_cuda() {
+            return Ok(0);
+        }
+        let (loader, config) = (self.sizing.loader, self.sizing.config);
+        let Some(per_token) = loader.prompt_activation_bytes_per_token(config)? else {
+            return Ok(0);
+        };
+        let total = crate::MemoryUsage.query(primary)?.total();
+        Ok(resident_prompt_reserve(cfg, per_token, total))
+    }
+
     // The longest prompt chunk, in multiples of the default chunk up to MAX_PLANNED_PROMPT_CHUNK, whose activations fit
     // beside `slots` cached experts a layer and the planned context, with the bytes it reserves; `None` for the default
     fn prompt_chunk(
@@ -1021,6 +1038,23 @@ fn default_floor_overlap(cfg: &PagedAttentionConfig, primary: &Device) -> Result
     )
 }
 
+// The lone prompt chunk a CUDA scheduler runs and the warm pool cache its preflight keeps beside it, which a cache
+// filling the free memory would leave to the free floor; a cache asked for by size or context leaves the rest free, and
+// the preflight shrinks a chunk that does not fit there
+fn resident_prompt_reserve(cfg: &PagedAttentionConfig, per_token: usize, total: usize) -> usize {
+    if !matches!(
+        cfg.mem_gpu,
+        crate::MemoryGpuConfig::Utilization(_) | crate::MemoryGpuConfig::BestEffortMbAmount { .. }
+    ) {
+        return 0;
+    }
+    let tokens = cfg
+        .prompt_chunk_tokens
+        .unwrap_or(0)
+        .max(crate::scheduler::LONE_PROMPT_CHUNK_TOKENS);
+    per_token * tokens + crate::paged_attention::cuda_warm_cache_bytes(total)
+}
+
 /// UQFF writing loads unmapped, tensor parallelism shards instead of mapping, and an automatic map is sized here.
 pub(crate) fn resolve_map_setting(
     inputs: MapSettingInputs<'_>,
@@ -1175,7 +1209,16 @@ pub(crate) fn resolve_map_setting(
     let planned_moe_expert_cache = plan.slots(params)?;
     let prompt_chunk = match planned_moe_expert_cache.or(sizing.moe_expert_cache) {
         Some(slots) => plan.prompt_chunk(slots, params)?,
-        None => None,
+        None => {
+            // a resident model's cache would otherwise fill what its prompt chunks draw, leaving them the free floor
+            let bytes = plan.lone_prompt_chunk_bytes()?;
+            if bytes > 0
+                && let Some(cfg) = paged_attn_config.take()
+            {
+                *paged_attn_config = Some(cfg.with_base_device_memory_reservation(bytes)?);
+            }
+            None
+        }
     };
     if let Some((chunk, bytes)) = prompt_chunk
         && let Some(cfg) = paged_attn_config.take()
@@ -1889,6 +1932,43 @@ mod tests {
         );
         for pinned in [PagedCacheType::Unquantized, q8] {
             assert_eq!(offload_cache_type(pinned, true, true, crowded)?, pinned);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_cache_filling_free_memory_leaves_the_lone_prompt_chunk_and_the_warm_cache()
+    -> anyhow::Result<()> {
+        use crate::{MemoryGpuConfig, PagedCacheType};
+        const PER_TOKEN: usize = 1000;
+        const TOTAL: usize = 24 << 30;
+        let warm = crate::paged_attention::cuda_warm_cache_bytes(TOTAL);
+        let lone = crate::scheduler::LONE_PROMPT_CHUNK_TOKENS;
+        let config = |mem_gpu| PagedAttentionConfig::new(Some(32), mem_gpu, PagedCacheType::Auto);
+        let best_effort = MemoryGpuConfig::BestEffortMbAmount {
+            target_mb: 1,
+            min_mb: None,
+        };
+        for mem_gpu in [best_effort, MemoryGpuConfig::Utilization(0.9)] {
+            let cfg = config(mem_gpu)?;
+            assert_eq!(
+                resident_prompt_reserve(&cfg, PER_TOKEN, TOTAL),
+                PER_TOKEN * lone + warm
+            );
+            let longer = cfg.with_prompt_chunk_tokens(Some(2 * lone));
+            assert_eq!(
+                resident_prompt_reserve(&longer, PER_TOKEN, TOTAL),
+                PER_TOKEN * 2 * lone + warm
+            );
+        }
+        for mem_gpu in [
+            MemoryGpuConfig::ContextSize(32768),
+            MemoryGpuConfig::MbAmount(1024),
+        ] {
+            assert_eq!(
+                resident_prompt_reserve(&config(mem_gpu)?, PER_TOKEN, TOTAL),
+                0
+            );
         }
         Ok(())
     }
