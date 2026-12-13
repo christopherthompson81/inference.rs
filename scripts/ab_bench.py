@@ -5,7 +5,8 @@ warmer half of the run. A run that exits badly after its table (a crash at exit)
 Each run logs the GPU's clocks, temperature, power and throttle reasons before and after it (nvidia-smi, when there
 is one), and each build's load facts: its device map, dtype, fused attention, KV cache and window pool. A pair whose
 load facts differ is refused, since a different load (a layer on the CPU, a smaller cache) moves the numbers more than
-any kernel does; `--allow-load-diff` runs it anyway, for a change meant to move them.
+any kernel does (their numbers may differ by 1%, as the KV cache sizes to free VRAM); `--allow-load-diff` runs it
+anyway, for a change meant to move them.
 
 A build is a binary (`--a`/`--b`) or a git revision (`--a-rev`/`--b-rev`), built with `scripts/build_cli.sh
 <features>` in this checkout (which must be clean) and copied aside.
@@ -15,8 +16,8 @@ per-pair ratio's 99% interval excludes no change, or is within +-`--resolution` 
 resolution"), after at least `--min-pairs` and at most `--max-pairs` pairs. `--pairs N` runs exactly N.
 
 On the 3090 the spread is not the clocks (graphics and memory sat at 1950 and 9751 MHz through runs 3.5% apart) nor
-the host's cores (pinning changed nothing): it drifts over minutes, neighbouring runs slow together, which the pairs
-cancel in part.
+the host's cores (pinning changed nothing), nor boost or the power cap (an SM clock locked at 1695 MHz spread decode
+as widely and prefill wider): it drifts over minutes, neighbouring runs slow together, which the pairs cancel in part.
 
 Usage: ab_bench.py (--a BIN | --a-rev REV) (--b BIN | --b-rev REV) [--features cuda,vulkan] [--pairs N |
        --min-pairs 3 --max-pairs 8] [--decide Decode] [--resolution 0.5] [--out DIR]
@@ -59,6 +60,9 @@ T99 = {
     15: 2.947,
 }
 T99_LARGE = 2.576
+NUMBER = re.compile(r"\d+(?:\.\d+)?")
+# a load fact's numbers may differ this much (a fraction) between runs: the desktop's VRAM use moves the KV cache size
+LOAD_TOLERANCE = 0.01
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # log lines that say how a build loaded the model, each kept from after its log level
 LOAD_FACTS = re.compile(
@@ -226,6 +230,20 @@ def main():
     report(args, builds, runs, verdict)
 
 
+def same_load(a, b):
+    """Whether two runs' load facts match, their numbers within `LOAD_TOLERANCE` (the KV cache sizes to free VRAM)."""
+    if len(a) != len(b):
+        return False
+    for x, y in zip(a, b):
+        if NUMBER.sub("#", x) != NUMBER.sub("#", y):
+            return False
+        for u, v in zip(NUMBER.findall(x), NUMBER.findall(y)):
+            u, v = float(u), float(v)
+            if abs(u - v) > LOAD_TOLERANCE * max(abs(u), abs(v)):
+                return False
+    return True
+
+
 def compare(args, builds, bench_args):
     """Runs pairs (A B, then B A, ...) until the decision row settles or `max_pairs`; the runs and the verdict."""
     facts, results, failed = {}, {"A": [], "B": []}, []
@@ -267,7 +285,11 @@ def run_one(args, builds, bench_args, n, side, facts, results, failed):
         + (f"  [GPU before {before}; after {after}]" if before else ""),
         flush=True,
     )
-    if len(facts) == 2 and facts["A"] != facts["B"] and not args.allow_load_diff:
+    if (
+        len(facts) == 2
+        and not same_load(facts["A"], facts["B"])
+        and not args.allow_load_diff
+    ):
         print("\nthe builds load differently (--allow-load-diff to run anyway):")
         for side_ in ("A", "B"):
             print(f"  {side_} ({builds[side_]}):")

@@ -1313,3 +1313,26 @@ PowerMizer Adaptive mode ramping from P8 (210 MHz SM, 405 MHz memory at idle) at
 **Next:** leave the desktop on Adaptive; A/Bs keep both sides in one mode anyway. For consistency the lever is an SM
 clock locked below where the power cap bites (`nvidia-smi -lgc`, needs root), which should take out both the boost
 and power-cap swings; prefill rows measured in their own short-decode runs.
+
+## Run 38 - 2026-12-13 11:16
+
+**Question:** does an SM clock locked below the power cap narrow the A/B spread (Runs 35, 37)?
+
+**Commands:** `ab_bench.py --a X --b X --pairs 4 [--lock-clocks] -- --vulkan ... gemma-4-12b-it-qat-q4_0 --prompt-len
+1024 --gen-len 600`, the same build both sides, locked (`sudo -n gpu-clocks lock 1695`, a root-owned script the
+user installed with a sudoers rule for it alone) then unlocked straight after.
+
+**Finding:**
+- Locked at 1695 MHz (186-196 W, well under the 370 W cap): decode 83.0-85.8 tok/s, per-pair interval +-3.6% (99%);
+  TTFT 1113-1732, +-26%.
+- Unlocked (1965 MHz, ~240 W): decode 83.9-86.7, +-3.2%; TTFT 1598-1861, +-10.6%.
+- Locking takes out neither spread and widens prefill's. Today's A/A spread is also wider than Run 35's (per-pair
+  0.7-1.3%), so the noise moves with something outside the GPU's clocks and power: the desktop sharing the GPU is the
+  likeliest, untested.
+- The first locked attempt was refused: two runs of one build sized the KV cache 12559 and 12561 MB (free VRAM moves
+  with the desktop), and load facts had to match exactly.
+
+**Change:** load facts match with their numbers within 1%. `--lock-clocks` tried and dropped from `ab_bench.py`.
+
+**Next:** whole-run A/Bs stay at this noise; the in-process step A/B (Run 35's Next) is the way to cheaper decisions
+for GPU-side changes.
