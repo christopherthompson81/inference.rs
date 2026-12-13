@@ -2999,3 +2999,85 @@ decode 81.6 -> 82.5 tok/s (+1.1%, 3 of 3), prefill level (2033 / 2026). Greedy 3
 
 **Next:** the cache write (2.8 us a layer, waited) could take k and v straight from this kernel; the kernel itself is
 latency-bound at 5.5 us for 8 KB, so the gain is mostly the dispatch it saves.
+
+## Run 111 - 2026-12-13 08:46
+
+**Question:** with the norm fusions in (Runs 109-110), are decode replay for Gemma 4 and the o projection's input
+quantize (fused into the attention reduce) still worth anything on 12B q4_0 decode?
+
+**Replay:** `INFERENCE_VULKAN_REPLAY=0` against `=1` on the Run 110 build, `scripts/ab_bench.py` 3 pairs: decode 83.7 /
+83.7 tok/s (B ahead in 1 of 3), prompt 2038 / 2009 (-1.4%, 0 of 3). The greedy 300-token answer under replay is
+byte-identical to the one without. Run 109's +1.4% came from host time the fusions since removed; Gemma stays off
+replay.
+
+**Reduce with int8 blocks (not kept):** `paged_decode_reduce` given an optional q8 output: each workgroup's 128 values
+staged in shared memory, 32 threads writing quantize_q8_1's blocks (and the residual blocks) with q8_cluster's
+arithmetic, cached for the o projection. `fused_residual_blocks_match_quantized_ones` gained the decode as a producer
+(passed; failed with the block index shifted and with the residual blocks skipped). In the profile the 16- and
+32-workgroup `quantize_q8_1` dispatches went (2.2 us a layer) while the reduce rose 3.4 -> 4.0 us (256 heads) and 4.3
+-> 5.1 (512). A/B 3 pairs: decode 82.9 / 82.5 (-0.5%, 2 of 3); 6 pairs: 82.7 / 82.8 (+0.2%, 3 of 6). No gain, reverted.
+
+**Next:** the GLU's output quantize (2.5 us a layer) would take the q8 output path the Q8_0 GLU has, but that build is
+32 threads, which the GLU's own comment measured 11 us slower on this shape; the small dispatches left are each worth
+under 1% and the same overlap may eat them. The rest of the gap to CUDA is in the matvecs' in-model time (GLU 80 us,
+CUDA 78; down 47, CUDA 41).
+
+## Run 112 - 2026-12-13 08:52
+
+**Question:** why replay gives Gemma 4 12B nothing (Run 111): is there idle time left for it to take, and what does
+its own per-step host work cost? (Replay was built and checked on Qwen4 only.)
+
+**Command:** `INFERENCE_VULKAN_REPLAY=0|1 VULKAN_KIT_PROFILE=batches inference bench --vulkan ... gemma-4-12b-it-qat-q4_0
+--prompt-len 1024 --gen-len 600` on the Run 110 build.
+
+**Finding:**
+- Off: decode 83.0 tok/s; idle between batches 265-287 ms of each 5 s window (~0.66 ms a token, 5.5% of it), of
+  which the host's turn after the sampled token's read-back is 142-149 ms (361-380 us each, ~0.35 ms a token).
+- On: decode 83.1. The batch view cannot see inside a replayed capture (its "idle" is the whole window), but the host's
+  turn after the read-back grows to 509-695 us each: replay's per-step host work (metadata staging and patching)
+  costs about what the in-step gaps it removes did.
+
+**Next:** time replay's per-step host path on Gemma (what it stages and patches each step: two block-table sets for the
+sliding pool and the full cache, shared-KV layers) before opting any other model in; the ~0.35 ms a token host turn
+after the read-back is there with or without replay and is the larger idle share.
+
+## Run 113 - 2026-12-13 09:53
+
+**Question:** replay removes Gemma 4 12B's in-step gaps but lengthens the host's turn after each read-back (Run 112):
+does Gemma get the one-token lookahead that hides that turn on Qwen4?
+
+**Commands:** throwaway builds printing each term of `step.rs`'s `decode_lookahead` and the lookahead paths, then
+`INFERENCE_VULKAN_REPLAY=0|1 inference bench --vulkan ... gemma-4-12b-it-qat-q4_0 --prompt-len 1024 --gen-len 600`,
+alternating; greedy chat output (`temperature 0`, 300 tokens) on Vulkan and CUDA against the Run 110 build.
+
+**Finding:**
+- No lookahead ever ran. `can_submit_token_batch_seqs` was false: Gemma's `generation_config.json` lists
+  `suppress_tokens`, which become a logits bias, and every device sampling plan refused a biased row. Bench and chat
+  requests both carry it.
+- With the bias allowed (device samplers add a cached bias row first), the lookahead's forward launch fired but its
+  replay of the next step did not: `DecodePagedRows::advance_one_token` refused rows with a sliding pool, which Gemma
+  uses. `INFERENCE_RS_SLIDING_POOL=0` then gave 87.4 tok/s replayed against 81.5 plain.
+- Advancing the sliding rows within their block (the next sliding slot is the current plus one; a block boundary still
+  stops the chain, the manager picks the next block): default pool, replay off 81.7 / 83.8, replay on 87.3 / 87.2.
+  Stopping once a block costs nothing visible (87.4 without the pool). Greedy output byte-identical replayed and not.
+- CUDA's graph replay shares `advance_one_token`: Gemma there 93.1 / 92.9 before, 92.5 / 93.6 after, greedy output
+  identical. CUDA hid the host turn already.
+- Replayed decode now keeps the GPU busy 4985 of 5000 ms (kit Run 36): the rest of the gap to CUDA's 93 is kernels.
+
+**Next:** opt Gemma 4 into replay (it is opt-in per model; Run 111 measured prefill -1.4% with replay forced on, worth
+re-measuring with the lookahead), then back to kernel time.
+
+## Run 114 - 2026-12-13 10:28
+
+**Question:** with the lookahead running (Run 113), should dense Gemma 4 replay its Vulkan decode by default?
+
+**Command:** `inference bench --vulkan ... gemma-4-12b-it-qat-q4_0 --prompt-len 1024 --gen-len 600`, the build with
+Gemma 4 opted in against the same build under `INFERENCE_VULKAN_REPLAY=0`, 3 alternating pairs; greedy chat output
+against the Run 110 reference.
+
+**Finding:** decode 87.1 / 85.9 / 86.9 replayed against 81.7 / 82.0 / 82.0 (+6.3, +4.8, +6.0%, 3 of 3). Prefill
+(TTFT) 1130 / 1020 / 759 against 1142 / 1209 / 739 tok/s, each run +-70-170 inside itself: noise, as replay captures
+decode steps only. Greedy output byte-identical.
+
+**Change:** Gemma 4 replays by default where it has the dense layout checked here (no MoE block, no per-layer inputs,
+no shared K/V); the E-series and the MoE model stay opt-in until measured.

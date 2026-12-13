@@ -714,6 +714,7 @@ impl DecoderPipeline {
         if q_len != 1 || position_ids.len() != batch {
             return Ok(None);
         }
+        let _step = inference_tensor::vulkan::host_span("replay step");
         let mut state = self
             .core
             .vulkan_replay
@@ -727,7 +728,9 @@ impl DecoderPipeline {
             .clone()
             .expect("a replayed decode step has decode rows");
         // a replay writes the step's metadata from the host; only a capture makes it on the device
+        let metadata_span = inference_tensor::vulkan::host_span("replay host metadata");
         let mut host_meta = super::vulkan_replay::host_metadata(&rows, position_ids, q_len)?;
+        drop(metadata_span);
         // a recurrent cache's state slots, which the capture's copy replaces in the cache while it records
         let hybrid = self.model.cache().is_hybrid();
         let mut extra = Vec::new();

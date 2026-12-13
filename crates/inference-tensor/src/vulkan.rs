@@ -781,6 +781,13 @@ pub fn replay(capture: &Capture) -> Result<()> {
         .map_err(crate::Error::wrap)
 }
 
+/// Times host work under `label` until the guard drops, printed with the Vulkan kit's host phases
+/// (`VULKAN_KIT_HOST_PHASES`).
+#[cfg(feature = "vulkan")]
+pub fn host_span(label: &'static str) -> inference_vulkan::kit::HostSpan {
+    inference_vulkan::kit::host_span(label)
+}
+
 /// `0..n` as u32 on `device`, made once per device and length: identity slots a kernel indexes by, which a step
 /// would otherwise upload each time (and a captured step replay stale).
 pub fn identity_u32(device: &crate::Device, n: usize) -> Result<Tensor> {

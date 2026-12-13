@@ -940,7 +940,7 @@ fn try_sample_batch_vulkan(
     {
         return Ok(None);
     }
-    let tokens = final_batched_logits(logits)?
+    let tokens = biased_rows(final_batched_logits(logits)?, seqs)?
         .argmax_keepdim(inference_tensor::D::Minus1)?
         .flatten_all()?
         .to_vec1::<u32>()?;
@@ -1145,6 +1145,7 @@ fn try_submit_cuda_token_batch_inner(
     if logits.dim(0)? != seqs.len() {
         return Ok(None);
     }
+    let logits = biased_rows(logits, seqs)?;
     let Some(plan) = prepare_cuda_token_batch(seqs, rng) else {
         return Ok(None);
     };
@@ -1241,7 +1242,7 @@ fn try_submit_vulkan_token_batch(
     if logits.dim(0)? != seqs.len() {
         return Ok(None);
     }
-    let tokens = logits.argmax_keepdim(inference_tensor::D::Minus1)?;
+    let tokens = biased_rows(logits, seqs)?.argmax_keepdim(inference_tensor::D::Minus1)?;
     if let Some(resident_input) = resident_input {
         let written = tokens
             .reshape(resident_input.shape())?
@@ -1435,6 +1436,34 @@ fn stack_final_logits(logits: &[Tensor]) -> Result<Tensor> {
     Tensor::stack(&rows.iter().collect::<Vec<_>>(), 0)?
         .contiguous()?
         .to_dtype(DType::F32)
+}
+
+// `logits` `(rows, vocab)` with each live row's sampler's logits bias added, as the host sampler adds it: the device
+// token batches' plans allow a bias on that understanding
+fn biased_rows(logits: Tensor, seqs: &[&mut Sequence]) -> Result<Tensor> {
+    let vocab = logits.dim(1)?;
+    let device = logits.device().clone();
+    let rows = seqs
+        .iter()
+        .map(|seq| {
+            if seq.is_finished_paged_attn() {
+                return Ok(None);
+            }
+            seq.sampler().device_logits_bias(vocab, &device)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if rows.iter().all(Option::is_none) {
+        return Ok(logits);
+    }
+    let zeros = Tensor::zeros((1, vocab), DType::F32, &device)?;
+    let bias = Tensor::cat(
+        &rows
+            .iter()
+            .map(|row| row.as_ref().unwrap_or(&zeros))
+            .collect::<Vec<_>>(),
+        0,
+    )?;
+    logits.add(&bias.to_dtype(logits.dtype())?)
 }
 
 fn final_batched_logits(logits: &Tensor) -> Result<Tensor> {

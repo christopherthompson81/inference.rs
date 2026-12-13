@@ -1233,3 +1233,106 @@ building many pipelines and destroying them at once reproduce it (a lead for #12
 the cm2 matmul builds), or the destroy is a bystander and the corruption came earlier. No reproduction; nothing posted
 to #1218. Next try: the same shape with the cm2 builds (inference-vulkan's `Kernels`), or a whole-model exit loop under
 core dumps.
+
+## Run 35 - 2026-12-13 09:15
+
+**Question:** where `scripts/ab_bench.py`'s run-to-run noise comes from on the 3090, and whether a stopping rule
+lets an A/B end once settled instead of after a fixed count.
+
+**Commands:** `ab_bench.py --a X --b X --pairs 4` (the same build both sides) on Gemma 4 12B q4_0 decode, plain and
+with each run under `taskset -c 2-7`; the stopping rule replayed over the session's earlier A/B numbers.
+
+**Finding:**
+- A/A, same binary: decode 81.1-84.0 tok/s (3.5%) with the SM clock 1950-1965 MHz in every run; the per-pair ratio's
+  spread about 1.3%. Pinned: 80.6-84.1, memory clock 9751 MHz throughout, per-pair spread about 0.7%. Neither the clocks
+  (locking them would hold what already holds) nor the host's cores; neighbouring runs slow together (runs 3 and 4 at
+  81.7 and 80.6, the rest 82.9-84.1), a drift over minutes that pairing cancels in part. Inside a run decode spreads
+  +-0.6.
+- The host's CPU runs `powersave` with `balance_performance`; changing it needs root, untried.
+- A 95% interval checked after every pair called the q/k/v fusion settled at 2 pairs (+0.80 +-0.75) and unsettled at 3
+  (+1.10 +-1.32): looking each pair and stopping at the first interval past zero calls noise a result. At 99% none of
+  the session's A/Bs settles in 3-6 pairs at this noise; resolving 0.5% would take some 30 pairs.
+
+**Change:** `ab_bench.py` runs pairs until the decision row's (`--decide`, Decode by default) 99% interval on the
+per-pair ratios excludes no change or sits within `--resolution` (0.5%) of it, between `--min-pairs` (3) and
+`--max-pairs` (8), `--pairs N` for a fixed count; every row reports its interval; the GPU's memory clock is logged
+beside the SM clock. Clock locking and core pinning were tried in the script and dropped, neither moving the spread.
+
+**Next:** whole-run A/Bs cannot get much cheaper at this noise. The cheaper path for a GPU-side change is in-process: a
+recorded decode step replayed with A's and B's pipelines alternating (the candidate replay over a whole step), free of
+loads and drift; host-side changes stay on whole runs.
+
+## Run 36 - 2026-12-13 09:53
+
+**Question:** can the kit see inside replays well enough to say why replay gives Gemma 4 12B nothing (vulkan backend
+Runs 111-112)?
+
+**Commands:** `INFERENCE_VULKAN_REPLAY=0|1 VULKAN_KIT_PROFILE=batches VULKAN_KIT_HOST_PHASES=1 inference bench --vulkan
+... gemma-4-12b-it-qat-q4_0 --prompt-len 1024 --gen-len 600`, across the changes below.
+
+**Finding:**
+- The batch-only profile was blind inside replays: captured batches got no query pool in that mode, and the reap read
+  one tick of a pool sized for dispatches. Giving captures a pool with a closing stamp fixed the off-lookahead case.
+- Host spans (new `host_span`, printed under `VULKAN_KIT_HOST_PHASES`) put a replay step at 300-400 us of host time:
+  the kit's replay submit 100-155 us (the open batch's submit ~30, `vkQueueSubmit` of the capture ~100, reap 0.3),
+  input writes 82-106, logits copy 45-54, host metadata 42-53, model hooks <1.
+- Tried and reverted: captures without SIMULTANEOUS_USE, waiting for the previous replay first. The submit fell to
+  63-83 us but the wait added 45-60 us.
+- The real cause was elsewhere (backend Run 113): Gemma never ran the one-token lookahead, so every replay waited on
+  the host. With the lookahead running, a replay's next replay is submitted before it is reaped and resets the
+  capture's shared pools: 405 of ~418 replays a window read `VK_NOT_READY` (the step failed outright at first).
+
+**Change:** under the batch-only profile each replay is submitted between two stamp command buffers (reset and
+start stamp, end stamp) over a query pool of its own, recycled from the stream at reap; captures carry pools only for
+the per-dispatch profile, where an overlapped replay is now skipped and counted ("N replays untimed") instead of
+failing the step. With it, Gemma's replayed decode reads busy 4985 of 5000 ms, idle 15 ms (replay off: 4791 busy, 210
+idle): the GPU is saturated and what remains to CUDA is kernel time.
+
+**Next:** the per-dispatch profile under lookahead times only replays nothing overlapped; a per-replay pool there
+needs the dispatch stamps outside the captured buffers, not worth it while the batch view answers the question.
+
+## Run 37 - 2026-12-13 10:51
+
+**Question:** is the prefill spread of backend Run 114 (TTFT 740-1210 tok/s, +-70-170 within a run) the GPU's
+PowerMizer Adaptive mode ramping from P8 (210 MHz SM, 405 MHz memory at idle) at each ~1 s prefill?
+
+**Command:** `nvidia-settings -a '[gpu:0]/GPUPowerMizerMode=0|1'` (Adaptive, Prefer Maximum Performance; no root),
+5 s settle, then `inference bench --vulkan ... gemma-4-12b-it-qat-q4_0 --prompt-len 1024 --gen-len 300 --iterations
+5`, 3 alternating pairs, the Run 114 build; Adaptive restored after.
+
+**Finding:**
+- Adaptive: TTFT 1755.9 +-23.9, 1757.1 +-60.1, 1687.8 +-33.7; decode 83.7 +-0.3, 83.2 +-1.3, 83.1 +-2.3.
+- Maximum Performance: TTFT 1628.1 +-164.7, 1639.5 +-79.3, 1548.7 +-287.2; decode 85.6 +-0.3, 85.3 +-0.2, 85.7 +-0.5.
+- So not the ramp: Maximum Performance makes prefill ~7% slower and noisier, decode ~2.5% faster and steadier.
+  Likely the 370 W cap: memory held at full clock leaves the SM less of the budget in compute-bound prefill, which
+  then rides the power limit; memory-bound decode gains from never dropping the memory clock.
+- The large spread of Run 114 came with `--gen-len 600` and the default 3 iterations: the same build reads TTFT
+  ~1700 at `--gen-len 300 --iterations 5` against 740-1210 there. A prefill after a long decode reads slower;
+  unexplained (heat after 7 s at the power cap is a guess), and it means prefill and decode want separate runs.
+
+**Next:** leave the desktop on Adaptive; A/Bs keep both sides in one mode anyway. For consistency the lever is an SM
+clock locked below where the power cap bites (`nvidia-smi -lgc`, needs root), which should take out both the boost
+and power-cap swings; prefill rows measured in their own short-decode runs.
+
+## Run 38 - 2026-12-13 11:16
+
+**Question:** does an SM clock locked below the power cap narrow the A/B spread (Runs 35, 37)?
+
+**Commands:** `ab_bench.py --a X --b X --pairs 4 [--lock-clocks] -- --vulkan ... gemma-4-12b-it-qat-q4_0 --prompt-len
+1024 --gen-len 600`, the same build both sides, locked (`sudo -n gpu-clocks lock 1695`, a root-owned script the
+user installed with a sudoers rule for it alone) then unlocked straight after.
+
+**Finding:**
+- Locked at 1695 MHz (186-196 W, well under the 370 W cap): decode 83.0-85.8 tok/s, per-pair interval +-3.6% (99%);
+  TTFT 1113-1732, +-26%.
+- Unlocked (1965 MHz, ~240 W): decode 83.9-86.7, +-3.2%; TTFT 1598-1861, +-10.6%.
+- Locking takes out neither spread and widens prefill's. Today's A/A spread is also wider than Run 35's (per-pair
+  0.7-1.3%), so the noise moves with something outside the GPU's clocks and power: the desktop sharing the GPU is the
+  likeliest, untested.
+- The first locked attempt was refused: two runs of one build sized the KV cache 12559 and 12561 MB (free VRAM moves
+  with the desktop), and load facts had to match exactly.
+
+**Change:** load facts match with their numbers within 1%. `--lock-clocks` tried and dropped from `ab_bench.py`.
+
+**Next:** whole-run A/Bs stay at this noise; the in-process step A/B (Run 35's Next) is the way to cheaper decisions
+for GPU-side changes.

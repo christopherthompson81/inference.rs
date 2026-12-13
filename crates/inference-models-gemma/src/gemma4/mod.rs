@@ -994,6 +994,10 @@ impl MultimodalModel for Gemma4Model {
         self.language_model.supports_packed_prefill()
     }
 
+    fn replays_vulkan_decode(&self) -> bool {
+        self.language_model.replays_vulkan_decode()
+    }
+
     fn supports_mixed_media_batches(&self) -> bool {
         true
     }

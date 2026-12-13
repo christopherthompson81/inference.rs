@@ -775,10 +775,9 @@ impl DecodePagedRows {
 
     /// The first `real_batch` rows one decoded token on, unpadded: each row's next slot (within its blocks already
     /// allocated) and its lengths one longer. `None` where a row's next slot needs a block it does not hold yet, or
-    /// for a sliding group's rows, whose next block comes from their manager.
+    /// where a sliding group's row leaves its block, as its next one comes from the manager.
     pub fn advance_one_token(&self, real_batch: usize) -> Option<Self> {
-        if self.sliding.is_some()
-            || self.query_len != 1
+        if self.query_len != 1
             || self.decode_window != 1
             || real_batch == 0
             || real_batch > self.batch_size()
@@ -789,8 +788,20 @@ impl DecodePagedRows {
         let mut block_tables = Vec::with_capacity(real_batch);
         let mut context_lens = Vec::with_capacity(real_batch);
         let mut full_context_lens = Vec::with_capacity(real_batch);
+        let mut sliding_slots = Vec::with_capacity(real_batch);
         for row in 0..real_batch {
             let current_slot = usize::try_from(*self.slot_mappings[row].first()?).ok()?;
+            if let Some(sliding) = &self.sliding {
+                if current_slot % self.block_size + 1 == self.block_size {
+                    return None;
+                }
+                // within the block the sliding slot moves with the full one, through the same block's entry
+                let slot = *sliding.slot_mappings[row].first()?;
+                if slot < 0 {
+                    return None;
+                }
+                sliding_slots.push(vec![slot + 1]);
+            }
             let full_table = self.full_block_table(row);
             let current_block = current_slot / self.block_size;
             let current_block_idx = full_table
@@ -835,7 +846,19 @@ impl DecodePagedRows {
             num_kv_heads: self.num_kv_heads,
             // a row's prompt does not move as it decodes
             keep_lens: self.keep_lens.iter().take(real_batch).copied().collect(),
-            sliding: None,
+            sliding: self.sliding.as_ref().map(|sliding| SlidingRows {
+                block_tables: BlockTableSnapshot::from_sequence_tables(
+                    (0..real_batch)
+                        .map(|row| {
+                            sliding
+                                .block_tables
+                                .table_arc(sliding.block_tables.row_table_index(row))
+                        })
+                        .collect(),
+                    1,
+                ),
+                slot_mappings: sliding_slots,
+            }),
         })
     }
 
@@ -1386,4 +1409,52 @@ pub struct PagedAttentionMeta {
     pub final_prompt_rows: Vec<bool>,
     /// A scoring request's scorer, which takes the final head's logits in place of the response.
     pub row_scorer: Option<crate::logits_reference::RowScorerHandle>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BLOCK: usize = 4;
+    const NULL: usize = 0;
+
+    fn rows(slot: i64, full: &[usize], sliding: &[usize]) -> DecodePagedRows {
+        let len = usize::try_from(slot).unwrap() % BLOCK + BLOCK + 1;
+        DecodePagedRows {
+            slot_mappings: vec![vec![slot]],
+            block_tables: BlockTableSnapshot::from_sequence_tables(vec![full.into()], 1),
+            context_lens: vec![len],
+            full_context_lens: vec![len],
+            query_len: 1,
+            block_size: BLOCK,
+            use_standard_metadata: false,
+            max_paged_context_len: 64,
+            sliding_window: Some(BLOCK),
+            decode_window: 1,
+            devices: vec![Device::Cpu],
+            num_kv_heads: 1,
+            keep_lens: Vec::new(),
+            sliding: None,
+        }
+        .with_sliding_tables(Some(SlidingTables {
+            tables: vec![sliding.into()],
+            null: NULL,
+        }))
+    }
+
+    #[test]
+    fn a_sliding_row_advances_within_its_block_as_a_rebuild_would() {
+        let (full, sliding) = ([3, 5], [NULL, 7]);
+        let advanced = rows(21, &full, &sliding).advance_one_token(1).unwrap();
+        let rebuilt = rows(22, &full, &sliding);
+        assert_eq!(advanced.slot_mappings, rebuilt.slot_mappings);
+        let (a, r) = (advanced.sliding.unwrap(), rebuilt.sliding.unwrap());
+        assert_eq!(a.slot_mappings, r.slot_mappings);
+        assert_eq!(a.block_tables.row(0), r.block_tables.row(0));
+    }
+
+    #[test]
+    fn a_sliding_row_leaving_its_block_does_not_advance() {
+        assert!(rows(23, &[3, 5], &[NULL, 7]).advance_one_token(1).is_none());
+    }
 }
