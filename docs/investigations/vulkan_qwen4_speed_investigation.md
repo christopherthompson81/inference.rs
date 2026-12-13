@@ -2037,3 +2037,35 @@ Finding: done in 21.8 s, 7 rounds, 14 tool calls (find, five reads, three test r
 retries or errors; the project's suite then `Ran 19 tests ... OK`. Decode per round 100.6-126.6 tok/s (2,229 tokens),
 prompts 3.1K tok/s cold, 8-82K tok/s with the prefix cache. Nothing to debug on this load; the open fault is the default
 plan's OOM (Run 74).
+
+## Run 76 - 2026-12-13 16:31
+
+Question: does Run 74's router kernel move the 2K resident prompt end to end, and does it change output?
+
+Command: master b590e2b73 and the branch (2307b1847) built `cuda,vulkan`, `inference bench --vulkan --format gguf -m
+Qwen4-35B-A3B-GGUF/UD-IQ4_XS -f "<shards>" --pa-context-len 32768 --prompt-len 2048 --gen-len 16 --iterations 5`,
+alternated twice; then each once under `VULKAN_KIT_PROFILE=1` at `--iterations 10`.
+
+Kernel time (the deciding signal), per 2048 x 256 x 2048 router product:
+```
+master  matmul_f32_tiled32       617.6 us each (303 dispatches)
+branch  matmul_f32_split_vec4    195.3 us each + split_k_sum 5.7 us (324 dispatches)
+```
+~16.6 ms of GPU time saved a prompt over 40 layers. The split dispatch costs 40.4 us of host time each against 11.5 (its
+parts buffer), behind the GPU at this size.
+
+End to end (tok/s, TTFT row):
+```
+          master          branch
+round 1   4147.4 +- 323   4452.7 +- 4.5
+round 2   4155.4 +- 281   4460.3 +- 4.5
+decode    127.9 / 127.9   128.1 / 128.6
+```
++7.3%, and the per-iteration spread collapses (Run 73: Vulkan's was 20-30x CUDA's). Against CUDA's 4,487-4,500 (Run
+73) the 2K prompt is now ~99%.
+
+Output: greedy (`temperature 0`, 300 tokens, `serve --vulkan`), each build twice. Each build repeats itself exactly;
+the two differ: a 1,666-token prompt at character 150 (~30 tokens), a 33-token prompt at character 56 (~12 tokens),
+both continuations fluent. `exact_f32_router_compare`'s largest error against the f64 product, relative to the largest
+output: branch 0.85-1.51e-6, old tiles 1.26e-6 at every shape. Same accuracy, different summation order (k in slices),
+and a near-tie in the router or the logits tips greedy. CUDA runs this product in bf16.
