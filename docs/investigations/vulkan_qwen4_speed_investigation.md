@@ -2069,3 +2069,102 @@ the two differ: a 1,666-token prompt at character 150 (~30 tokens), a 33-token p
 both continuations fluent. `exact_f32_router_compare`'s largest error against the f64 product, relative to the largest
 output: branch 0.85-1.51e-6, old tiles 1.26e-6 at every shape. Same accuracy, different summation order (k in slices),
 and a near-tie in the router or the logits tips greedy. CUDA runs this product in bf16.
+
+## Run 77 - 2026-12-13 17:18 (backfilled from the 16:40-17:07 runs)
+
+Question: after #1257, what is left of #1205: the offloaded long prompt, and where does decode lose to CUDA?
+
+Offloaded 28K prompt (UD-Q5_K_S, `--moe-expert-cache 176`, `bench --prompt-len 28672`): Vulkan 3,069-3,093 tok/s vs
+CUDA 3,001-3,006. Vulkan is ahead; that item is done.
+
+Decode: `bench`'s decode at depth 4 misleads (CUDA ~130 there, 143 through `serve`). Real-text greedy decode through
+`serve` (`temperature 0`, 1000 tokens, a story prompt and a compiler prompt, tok/s as the server reports it):
+```
+                   CUDA          Vulkan
+IQ4_XS resident    142.8-143.0   124.8-125.6   (~88%)
+IQ4_XS 176 slots   119.9-126.5   107.9-120.9
+Q5_K_S 176 slots   115.5-119.6    99.1-107.8
+```
+The main gap is resident decode, not offload. Decode lookahead runs on both: a temporary probe in `step.rs` counted
+2002 lookahead steps through `paged_step` on CUDA; on Vulkan 65 went there and the rest through the decode-lease
+continuation. Neither run used MTP.
+
+Host side: GPU idle after read-backs (~700 us each, ~2 a token) shows in resident and offloaded Vulkan profiles alike,
+so it is engine overhead, not offload. Offload hooks, split into two spans for this run: "before" 89-171 us (on the
+critical path: it processes landed route logs and admissions), "after" 227-335 us (in the GPU's shadow).
+
+Kernels, resident IQ4_XS, per token: CUDA graph kernels (nsys) 7.75 ms, Vulkan kit busy 7.90 ms. Most categories are
+level or better on Vulkan; the gaps:
+```
+                                       Vulkan                        CUDA
+f32 dot n=257 k=2048 (router + gate)   9.1 us x 40, 257 groups      gemv_kernel_batched 2.6 us
+f32 dot n=512 / 8192 / 2048            14.0 / 114.4 / 28.8 us
+f32 dot total                          0.657 ms                     0.267 ms
+moe_router (one workgroup)             8.8 us x 40 = 0.35 ms        moe_router_topk_kernel 4.5 us = 0.18 ms
+```
+Together ~0.56 ms of the ~1 ms/token gap. Offloaded only: `paged_decode_h256_quant` (the offload plan quantizes the
+KV cache) runs the fallback at ~40 us each, 0.40 ms/token, vs CUDA `flash_attn_quant_decode` 0.24 ms.
+
+Next: the small-n f32 dot first, then the router.
+
+## Run 78 - 2026-12-13 17:18
+
+Question: do four-float loads along k close the f32 dot gap, and is the router's time in its per-pick scan?
+
+Change: `matmul_f32_dot_vec4.comp`, the dot build with `VEC4` (both operands contiguous along k at four-float
+boundaries, the condition the split build already checked, now shared): each thread loads two vec4s of the column a
+pass, so k = 2048 is one pass of 256 threads.
+
+`f32_dot_compare` (kit, 3090), m=1, k=2048:
+```
+n       scalar      vec4       2 cols/4 loads  4 cols/4 loads  8 cols/8 loads  8 cols/16 loads
+257     7.25 us     4.73 us    4.79            5.18            5.89            5.04
+512    12.07        6.63       6.37            6.44            7.30            5.92
+8192  125.06       76.98      80.27           79.27           81.18           85.40
+m=8 n=257  8.41     7.94       8.61           10.14           13.79           10.51
+```
+Errors against f64 2.1-4.0e-7 for all. Several columns a workgroup (CUDA's gemv shape) wins only at n=512 and loses at
+n=8192 and m=8, so the shipped build stays one column a workgroup; the bench keeps scalar vs vec4.
+
+In the model (kit profile, `bench --gen-len 512`): n=257 9.1 -> 6.5 us, n=512 14.0 -> 8.6, n=8192 114.4 -> 76.5, ~0.2
+ms a token. Real-text decode, IQ4_XS resident, alternated:
+```
+master  125.1 / 125.3, 124.7 / 124.8
+vec4    128.3 / 131.3, 137.2 / 135.5
+```
+Part of the spread is the greedy text diverging with the new summation order.
+
+Negative: a router build for <= 256 experts (each thread scans 8 selection values a pick instead of 32) moved
+`moe_router` 8.8 -> 8.4 us. The scan isn't where its time goes; reverted. The router's remaining cost is its serial
+chain (max, softmax sum, eight `best` reductions, thread 0's tail) on one workgroup.
+
+## Run 79 - 2026-12-13 17:36
+
+Question: does CUDA's router design (a thread's logits, scores and selection values in registers, each pick's owner
+handing its values to thread 0) beat our shared-memory `moe_router` on Vulkan?
+
+Kit profile, resident IQ4_XS decode (`bench --gen-len 512`), `moe_router` per dispatch (Qwen4: 256 experts, top 8):
+```
+shared-memory kernel (1024 cap)     8.8 us
+register design, 1024 cap          10.9 us
+register design, 256 cap            6.9 us
+```
+Under the 1024 cap the three 32-wide register arrays cost more than shared memory saves; at 256 they are 8 wide. Shipped
+as `moe_router_256.comp` for routers of up to 256 experts; wider ones (QFN's 512) keep the shared-memory kernel, now
+covered by a 320-expert case in `the_vulkan_router_routes_as_the_cpu_does`. A break probe (pick score swapped for the
+logit in the 256 build) fails that test. The host-timed router row in `vulkan_decode_matvec_bandwidth` couldn't tell
+them apart: its 4-value floor moved 6.2 -> 9.0 us between runs.
+
+Real-text decode (`dec_text.sh`, IQ4_XS resident), same sitting, wall seconds for 1000 tokens and the server's figure:
+```
+master Vulkan        8.74-9.19 s   124.8-125.2 tok/s
+vec4 dot (Run 78)    8.11-8.50 s   131.5-140.4
+vec4 dot + router    8.06-8.46 s   129.8-141.9
+CUDA                 7.87-7.91 s   142.9-143.0
+```
+The server's decode figure swings 130-142 within one Vulkan build (not on CUDA or master), so wall time is the steadier
+read: Vulkan ~4% faster than master, ~93-94% of CUDA (from ~89%). An hour earlier the vec4 build read 128-137, so the
+3090 drifted between sittings; the kernel times above decide, the end-to-end rows only confirm.
+
+Left of the decode gap: GPU idle after read-backs (~2 a token, ~700 us each, both backends' engine path), the swinging
+Vulkan decode figure, and the offload plan's quantized-KV attention fallback (0.40 vs 0.24 ms a token).

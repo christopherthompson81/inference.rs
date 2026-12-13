@@ -1636,6 +1636,20 @@ impl Recorder<'_> {
             4 * (reads(a.batch_stride, op.m * op.k) + reads(b.batch_stride, op.n * op.k) + count),
         );
         let tiled = op.m >= TILED_MIN && op.n >= TILED_MIN && op.batch <= MAX_GROUPS_Z;
+        // both operands run along k from four-float boundaries: the builds that load four at a time apply
+        let contiguous_k = a.col_stride == 1
+            && b.row_stride == 1
+            && [
+                a.offset,
+                a.row_stride,
+                a.batch_stride,
+                b.offset,
+                b.col_stride,
+                b.batch_stride,
+                op.k,
+            ]
+            .iter()
+            .all(|v| v.is_multiple_of(4));
         // on an iGPU too, unlike the quantized matmuls: f32 has no int8 dot product to lose to (a 780M's Parakeet
         // encoder products ran ~1 TFLOPS tiled, 1.5-2.4 here)
         if tiled
@@ -1655,19 +1669,6 @@ impl Recorder<'_> {
                 ],
             );
         } else if tiled && let Some(splits) = self.f32_splits(op) {
-            let contiguous_k = a.col_stride == 1
-                && b.row_stride == 1
-                && [
-                    a.offset,
-                    a.row_stride,
-                    a.batch_stride,
-                    b.offset,
-                    b.col_stride,
-                    b.batch_stride,
-                    op.k,
-                ]
-                .iter()
-                .all(|v| v.is_multiple_of(4));
             let kernels = &self.context.kernels;
             let pipeline = if contiguous_k {
                 &kernels.matmul_f32_split_vec4
@@ -1726,7 +1727,13 @@ impl Recorder<'_> {
         } else if op.k >= DOT_MIN_K && (op.k >= DOT_ANY_OUTPUTS_K || count <= op.k) {
             let groups = dot_groups(op);
             let groups_x = grid_x(groups);
-            self.context.kernels.matmul_f32_dot.dispatch(
+            let kernels = &self.context.kernels;
+            let pipeline = if contiguous_k {
+                &kernels.matmul_f32_dot_vec4
+            } else {
+                &kernels.matmul_f32_dot
+            };
+            pipeline.dispatch(
                 self,
                 &buffers,
                 &bytes,
@@ -2661,6 +2668,8 @@ pub(crate) const ROUTER_PUSH_BYTES: u32 = 13 * 4;
 // the expert matvec's rows a workgroup, and the router shader's limits
 const MATVEC_ROWS: usize = 8;
 const MAX_ROUTER_EXPERTS: usize = 1024;
+// moe_router_256.comp's cap, below which a thread's experts stay in registers
+const REGISTER_ROUTER_EXPERTS: usize = 256;
 const MAX_ROUTER_TOP_K: usize = 32;
 
 /// `y[slot] = W[ids[slot]] x[slot / x_div]` over a stack of Q5_0 experts (each `rows x cols`) in `weights`, each
@@ -3126,7 +3135,13 @@ impl Recorder<'_> {
         bytes.extend(words(&[op.logits.1])?);
         let bias = op.bias.unwrap_or(op.logits.0);
         let buffers = [op.logits.0, bias, op.values, op.indices];
-        self.context.kernels.moe_router.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = if op.experts <= REGISTER_ROUTER_EXPERTS {
+            &kernels.moe_router_256
+        } else {
+            &kernels.moe_router
+        };
+        pipeline.dispatch(
             self,
             &buffers.map(|b| b.buffer),
             &bytes,

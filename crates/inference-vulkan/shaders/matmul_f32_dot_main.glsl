@@ -21,6 +21,10 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer A { ELEM a[]; };
 layout(std430, binding = 1) readonly buffer B { ELEM bm[]; };
 layout(std430, binding = 2) buffer C { ELEM c[]; };
+#ifdef VEC4
+layout(std430, binding = 0) readonly buffer A4 { vec4 a4[]; };
+layout(std430, binding = 1) readonly buffer B4 { vec4 b4[]; };
+#endif
 
 layout(push_constant) uniform PushConstants {
     uint batch;
@@ -60,6 +64,27 @@ void main() {
     for (uint r = 0; r < ROWS; r++) {
         s[r] = 0.0;
     }
+#ifdef VEC4
+    // two four-float loads a thread in flight at once: k = 2048 is one pass of 256 threads
+    uint k4 = pc.k / 4;
+    uint ia4 = ia / 4;
+    uint ib4 = ib / 4;
+    uint ams4 = pc.a_ms / 4;
+    for (uint j = t; j < k4; j += 2 * THREADS) {
+        bool second = j + THREADS < k4;
+        vec4 w0 = b4[ib4 + j];
+        vec4 w1 = second ? b4[ib4 + j + THREADS] : vec4(0.0);
+        [[unroll]] for (uint r = 0; r < ROWS; r++) {
+            if (r < rows) {
+                uint at = ia4 + r * ams4 + j;
+                s[r] += dot(a4[at], w0);
+                if (second) {
+                    s[r] += dot(a4[at + THREADS], w1);
+                }
+            }
+        }
+    }
+#else
     for (uint j = t; j < pc.k; j += THREADS) {
         float w = LOAD(bm[ib + j * pc.b_ks]);
         [[unroll]] for (uint r = 0; r < ROWS; r++) {
@@ -68,6 +93,7 @@ void main() {
             }
         }
     }
+#endif
     [[unroll]] for (uint r = 0; r < ROWS; r++) {
         float sum = subgroupAdd(s[r]);
         if (subgroupElect()) {
