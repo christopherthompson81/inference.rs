@@ -4506,7 +4506,8 @@ mod tests {
     }
 
     // one token through a hybrid MoE's dense weights (Nemotron Lightning's: Mamba in and out, attention q and k, the
-    // shared expert's up), timed in one command buffer with the weights rotated past L2, against the read roofline
+    // shared expert's up) and Gemma 4 12B's (q, k/v, o, the GLU's gate and up, down), timed in one command buffer with
+    // the weights rotated past L2, against the read roofline
     #[test]
     #[ignore = "benchmark"]
     fn matvec_bandwidth_at_decode_shapes() -> Result<()> {
@@ -4534,7 +4535,17 @@ mod tests {
             (BlockType::Q4_0, 1024, 2816),
             (BlockType::Q6K, 262_144, 2816),
             (BlockType::Q8_0, 262_144, 2816),
-        ];
+        ]
+        .map(|(ty, rows, cols)| (ty, rows, cols, false, false))
+        .into_iter()
+        // Gemma 4 runs with residual activation blocks
+        .chain([
+            (BlockType::Q4_0, 4096, 3840, false, true),
+            (BlockType::Q4_0, 2048, 3840, false, true),
+            (BlockType::Q4_0, 3840, 4096, false, true),
+            (BlockType::Q4_0, 15_360, 3840, true, true),
+            (BlockType::Q4_0, 3840, 15_360, false, true),
+        ]);
         let bench = crate::kit::Bench::new(context.device())?;
         let roofline = bench.roofline()?;
         let floor = bench.floor(REPS)?;
@@ -4544,9 +4555,9 @@ mod tests {
             roofline.read_gbps,
             floor / 1e3
         );
-        for (ty, rows, cols) in shapes {
+        for (ty, rows, cols, glu, residual) in shapes {
             let len = len(ty, rows, cols);
-            let copies = ROTATED_BYTES.div_ceil(len).clamp(1, MAX_COPIES);
+            let copies = ROTATED_BYTES.div_ceil(len).clamp(2, MAX_COPIES);
             let mut pages = Pages::new(len);
             weights(ty, pages.bytes(), rows, cols);
             let weights = (0..copies)
@@ -4563,26 +4574,47 @@ mod tests {
             );
             let scratch = Arc::new(Buffer::new(
                 context.device(),
-                MatVec::scratch_bytes(1, cols, false),
+                MatVec::scratch_bytes(1, cols, residual),
             )?);
             let ns = bench.time(WARMUP, REPS, |raw, i| {
-                context.wrap(raw).mat_vec(&MatVec {
-                    ty,
-                    weights: &weights[i % copies],
-                    rows,
-                    cols,
-                    x: &xs,
-                    x_offset: 0,
-                    y: &ys,
-                    y_offset: 0,
-                    x_rows: 1,
-                    scratch: &scratch,
-                    residual: false,
-                })
+                let r = context.wrap(raw);
+                if glu {
+                    r.glu_mat_vec(&GluMatVec {
+                        ty,
+                        gate: &weights[i % copies],
+                        up: &weights[(i + 1) % copies],
+                        act: crate::map::MapOp::SiluMul,
+                        scales: GLU_UNSCALED,
+                        rows,
+                        cols,
+                        x: &xs,
+                        x_offset: 0,
+                        y: &ys,
+                        x_rows: 1,
+                        scratch: &scratch,
+                        residual,
+                    })
+                } else {
+                    r.mat_vec(&MatVec {
+                        ty,
+                        weights: &weights[i % copies],
+                        rows,
+                        cols,
+                        x: &xs,
+                        x_offset: 0,
+                        y: &ys,
+                        y_offset: 0,
+                        x_rows: 1,
+                        scratch: &scratch,
+                        residual,
+                    })
+                }
             })?;
-            let gbps = len as f64 / ns;
+            let gbps = if glu { 2 * len } else { len } as f64 / ns;
             println!(
-                "{ty:?} {rows} x {cols}: {:.2} us, {gbps:.0} GB/s, {:.0}% of read ({copies} copies)",
+                "{ty:?} {rows} x {cols}{}{}: {:.2} us, {gbps:.0} GB/s, {:.0}% of read ({copies} copies)",
+                if glu { " GLU" } else { "" },
+                if residual { " residual" } else { "" },
                 ns / 1e3,
                 100.0 * gbps / roofline.read_gbps
             );
@@ -4672,7 +4704,8 @@ mod tests {
                     .iter()
                     .zip(&outs[1])
                     .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
-                if !(error <= TOLERANCE) {
+                // max drops NaN, so a NaN output is checked on its own
+                if error > TOLERANCE || outs.iter().flatten().any(|v| v.is_nan()) {
                     off.push(format!(
                         "{kv_heads} kv heads of {head}, {len} positions, window {window:?}: {error}"
                     ));

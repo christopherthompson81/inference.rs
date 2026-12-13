@@ -2753,3 +2753,22 @@ decode 70.2 -> 70.8-71.9 tok/s.
 **Reading:** the remaining gap to CUDA here is tensor-core PV/QK (few instructions a tile); a cooperative-matrix decode
 over 8 columns is the next structural step if attention stays the gap. Next: the GLU matvec (4.42 ms a token against
 3.73).
+
+## Run 101 — 2026-12-12 18:49
+
+**Question:** why Gemma 4 12B's 15360 x 3840 q4_0 GLU matvec runs at 79% of read bandwidth (92 us) against CUDA mmvq's
+78 us, both at 7680 workgroups.
+
+**Finding:** the Vulkan GLU workgroup is one 32-thread subgroup (2 rows); Ampere holds at most 16 workgroups an SM, so
+16 warps of 48. CUDA's mmvq blocks are 128 threads splitting the row. `matvec_bandwidth_at_decode_shapes` now takes
+Gemma's shapes with residual blocks as the model runs them (and the GLU): GLU 32 threads 94.2 us (77%), 64 threads
+85.1 (85%); plain, 3.1% (84.7 -> 82.2). With the residual's second dot per block the 32-thread build is latency-bound.
+Dead ends: the 64-thread long build from 1024 columns for the 4096 x 3840 q projection (17.9 -> 17.7 in the model);
+the long build at 128 threads for the down projection (45.8 -> 45.2). CUDA under nsys with the residual: down 40.8,
+o 15.2, fused qkv 24.5 us; Vulkan down 45.8, o 14.6, q 14.2 + overlapped k and v 7.9 each.
+
+**Result:** GLU builds (not the Q8_OUT one) at 64 threads. Gemma 4 12B decode ~71.4 -> ~73.5 tok/s (runs noisy on
+the shared desktop GPU: 73.3, 73.2, 69.4 +- 6.3). Vulkan suite 141/141.
+
+**Next:** the 512-head global decode (52 us against CUDA's 24 + 4), the norm dispatches (289 a token), then
+kit diagnostics (single-wave timing, shader-clock phases, pipeline executable statistics).
