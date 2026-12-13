@@ -14,15 +14,23 @@ pub fn residual_activations() -> bool {
 /// Sets this thread's scope to `on` until the guard drops (a load that sizes and makes caches as the model runs).
 #[must_use = "the scope ends when the guard drops"]
 pub fn enter(on: bool) -> ScopeGuard {
-    ScopeGuard(IN_SCOPE.replace(on))
+    ScopeGuard {
+        previous: IN_SCOPE.replace(on),
+        #[cfg(feature = "vulkan")]
+        _vulkan: inference_vulkan::residual::enter(on),
+    }
 }
 
 /// [`enter`]'s guard: puts the thread's previous scope back.
-pub struct ScopeGuard(bool);
+pub struct ScopeGuard {
+    previous: bool,
+    #[cfg(feature = "vulkan")]
+    _vulkan: inference_vulkan::residual::ResidualGuard,
+}
 
 impl Drop for ScopeGuard {
     fn drop(&mut self) {
-        IN_SCOPE.set(self.0);
+        IN_SCOPE.set(self.previous);
     }
 }
 

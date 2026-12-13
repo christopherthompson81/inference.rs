@@ -3000,6 +3000,120 @@ mod tests {
         Ok(())
     }
 
+    // In the residual setting the producers that quantize as they write (the add + RMS norm, a GLU map) leave residual
+    // blocks the matvec takes from the cache, matching what quantize_q8_1 makes of the same values
+    #[test]
+    fn fused_residual_blocks_match_quantized_ones() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const ROWS: usize = 96;
+        const COLS: usize = 2688;
+        const X_ROWS: usize = 2;
+        const TOLERANCE: f64 = 1e-6;
+        let ty = BlockType::Q8_0;
+        let len = len(ty, ROWS, COLS);
+        let mut pages = Pages::new(len);
+        weights(ty, pages.bytes(), ROWS, COLS);
+        let weights: Arc<dyn Bound> =
+            Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
+        let n = X_ROWS * COLS;
+        let values = |seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i * seed % 101) as f32 - 50.0) * 8.0 + 3.0)
+                .collect()
+        };
+        let device = context.device();
+        let (a, b) = (
+            Arc::new(Buffer::with_f32(device, &values(37))?),
+            Arc::new(Buffer::with_f32(device, &values(53))?),
+        );
+        let alpha = Arc::new(Buffer::with_f32(device, &vec![300.0; COLS])?);
+        let mut off = Vec::new();
+        for (name, x_rows, glu) in [("add + RMS norm", X_ROWS, false), ("GLU map", 1, true)] {
+            let n = x_rows * COLS;
+            let out = Arc::new(Buffer::new(device, n * 4)?);
+            let sum = Arc::new(Buffer::new(device, n * 4)?);
+            let matvec = |r: &Recorder<'_>, x: &Arc<Buffer>, y: &Arc<Buffer>| -> Result<()> {
+                let scratch = Arc::new(Buffer::new(
+                    device,
+                    MatVec::scratch_bytes(x_rows, COLS, true),
+                )?);
+                r.mat_vec(&MatVec {
+                    ty,
+                    weights: &weights,
+                    rows: ROWS,
+                    cols: COLS,
+                    x,
+                    x_offset: 0,
+                    y,
+                    y_offset: 0,
+                    x_rows,
+                    scratch: &scratch,
+                    residual: true,
+                })
+            };
+            let fused = Arc::new(Buffer::new(device, x_rows * ROWS * 4)?);
+            let cached = {
+                let _residual = crate::residual::enter(true);
+                context.submit(|r| {
+                    if glu {
+                        let strides = [1];
+                        r.map_f32(&crate::Map {
+                            op: crate::MapOp::SiluMul,
+                            dims: &[n],
+                            a: crate::Operand {
+                                buffer: &a,
+                                offset: 0,
+                                strides: &strides,
+                            },
+                            b: Some(crate::Operand {
+                                buffer: &b,
+                                offset: 0,
+                                strides: &strides,
+                            }),
+                            out: crate::Operand {
+                                buffer: &out,
+                                offset: 0,
+                                strides: &strides,
+                            },
+                            params: [0.0; 2],
+                        })?;
+                    } else {
+                        r.add_rms_norm(&crate::AddRmsNorm {
+                            rows: x_rows,
+                            cols: COLS,
+                            eps: 1e-6,
+                            x: (&a, 0),
+                            residual: (&b, 0),
+                            alpha: (&alpha, 0),
+                            sum: &sum,
+                            out: &out,
+                        })?;
+                    }
+                    let cached = context.find_quantized(&out, 0, n, true).is_some();
+                    matvec(r, &out, &fused)?;
+                    Ok(cached)
+                })?
+            };
+            let copy = Arc::new(Buffer::with_f32(device, &out.read_f32()?)?);
+            let fresh = Arc::new(Buffer::new(device, x_rows * ROWS * 4)?);
+            context.submit(|r| matvec(r, &copy, &fresh))?;
+            let (got, want) = (fused.read_f32()?, fresh.read_f32()?);
+            let scale = want.iter().fold(0f64, |m, &v| m.max(f64::from(v).abs()));
+            let error = got
+                .iter()
+                .zip(&want)
+                .fold(0f64, |m, (&g, &w)| m.max(f64::from(g - w).abs()))
+                / scale;
+            if !cached || error > TOLERANCE {
+                off.push(format!("{name}: cached {cached}, off by {error}"));
+            }
+        }
+        assert!(off.is_empty(), "fused residual blocks: {off:?}");
+        Ok(())
+    }
+
     // the matrix-core prompt matmuls (64 x 64 and 128 x 128 tiles, both with partial tiles of rows and tokens) against
     // an f64 product on sampled rows, within the f16 rounding of the weights and the activations
     #[test]

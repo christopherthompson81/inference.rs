@@ -41,6 +41,8 @@ layout(push_constant) uniform PushConstants {
 #ifdef Q8
     // where (d, d * sum q) start in their buffer, in vec2s
     uint s_off;
+    // where each block's residual block goes, in blocks past it; 0 for none
+    uint residual;
 #else
     uint o_strides[MAX_DIMS];
 #endif

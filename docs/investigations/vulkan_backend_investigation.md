@@ -2682,3 +2682,38 @@ other text or the measured prompts hit the prefix cache (78K tok/s); the pre-#12
 **Reading:** the dequant is now near its bandwidth floor; folding it into a W8A16 tensor-core GEMM would save at most
 the remaining ~2%. The rest of the gap to Q8_0 is bf16 against int8 tensor throughput, the price of keeping the
 weights exact (E4M3 has no lossless int8 form).
+
+## Run 99 — 2026-12-12 18:13
+
+**Question:** where Vulkan's Gemma 4 12B q4_0 decode (68 tok/s with residual activations, PR #1244) loses to CUDA's
+(94), kernel by kernel at the same shapes.
+
+**Command:** `INFERENCE_VULKAN_REPLAY=0 VULKAN_KIT_PROFILE=1 inference bench --vulkan --format gguf -m gemma-4-12b-qat
+-f gemma-4-12b-it-qat-q4_0.gguf --prompt-len 64 --gen-len 1500`; CUDA the same under `nsys profile -t cuda
+--cuda-graph-trace=node` (86.6 tok/s traced), CUPTI kernel time by name over 600 tokens.
+
+**Finding** (ms a token, both with residual blocks):
+
+| | Vulkan | CUDA |
+|---|---|---|
+| GLU 15360x3840 (48) | 4.42 (92 us, 79% of bandwidth) | 3.73 (78 us) |
+| down + o (96) + 8 long rows | 3.10 | 2.87 |
+| q/k/v | 1.10 (separate) | 0.98 (fused qkv) |
+| lm head q6_k | 0.97 | 0.96 |
+| norms + quantize + adds | 2.3 (rms_norm_q8 289 a token, quantize_q8_1 193, add 96) | 1.0 |
+| attention (window 256-head + global 512-head + reduce) | 1.72 | 0.75 |
+
+Under the residual the fused producers (add + RMS norm, GLU map, hyper, gated norm) wrote plain blocks only, so the
+matvecs missed the cache and `quantize_q8_1` ran again for every one.
+
+**Change:** those producers write residual blocks too in the residual setting (`inference_vulkan::residual`, a
+thread-local that inference-tensor's residual scope sets), through a shared `q8_cluster` (clustered lanes) or a second
+`store_q8` pass (shared memory). Test `fused_residual_blocks_match_quantized_ones`: the norm's and the GLU map's
+cached blocks give the matvec of a fresh quantize (and fail with the shaders' residual writes skipped).
+
+**Result:** quantize_q8_1 193 -> 96 dispatches a token (left: the down projection's input, whose GLU q8 output is off
+under the residual, and the attention output); decode 68.1 -> 70.2 tok/s (4096 prompt, 128 tokens); KLD 0.00513,
+unchanged.
+
+**Next:** attention (~1 ms a token behind: the 256-head window decode at 24 us against fattn's 14 + 3 fixup, 37% of
+bandwidth with part-full waves), then the GLU's 79%.

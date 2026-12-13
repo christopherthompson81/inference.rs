@@ -30,6 +30,8 @@ layout(push_constant) uniform PushConstants {
     uint mode;
     // rows down y and on through z (a long prompt's rows past one grid dimension), the last slice's overhang idle
     uint rows;
+    // where each block's residual block goes, in blocks past it; 0 for none
+    uint residual;
 } pc;
 
 const uint THREADS = 256;
@@ -59,6 +61,8 @@ float gated(uint i) {
 float scaled(uint i, float s) {
     return (pc.mode & NORM_FIRST) != 0u ? x[pc.x_off + i] * s * act(i) : gated(i) * s;
 }
+
+#include "q8_cluster.glsl"
 
 void main() {
     uint row = gl_WorkGroupID.z * gl_NumWorkGroups.y + gl_WorkGroupID.y;
@@ -99,18 +103,24 @@ void main() {
                 v[j] = scaled(base + i + j, inv * weight[pc.weight_off + group * pc.group_size + i + j]);
             }
         }
-        vec4 av = abs(v);
-        float amax = subgroupClusteredMax(max(max(av.x, av.y), max(av.z, av.w)), BLOCK_LANES);
-        float d = amax / 127.0;
-        float rcp = d > 0.0 ? 1.0 / d : 0.0;
-        ivec4 qv = ivec4(round(v * rcp));
-        int sum = subgroupClusteredAdd(qv.x + qv.y + qv.z + qv.w, BLOCK_LANES);
+        vec2 ds;
+        vec4 rest;
+        uint word = q8_cluster(v, ds, rest);
+        uint k = base / QK + b;
         if (live) {
-            uint k = base / QK + b;
-            q[k * BLOCK_LANES + lane] = (uint(qv.x) & 0xffu) | ((uint(qv.y) & 0xffu) << 8)
-                | ((uint(qv.z) & 0xffu) << 16) | ((uint(qv.w) & 0xffu) << 24);
+            q[k * BLOCK_LANES + lane] = word;
             if (lane == 0) {
-                s[pc.s_off + k] = vec2(d, d * float(sum));
+                s[pc.s_off + k] = ds;
+            }
+        }
+        if (pc.residual != 0) {
+            word = q8_cluster(rest, ds, rest);
+            k += pc.residual;
+            if (live) {
+                q[k * BLOCK_LANES + lane] = word;
+                if (lane == 0) {
+                    s[pc.s_off + k] = ds;
+                }
             }
         }
     }

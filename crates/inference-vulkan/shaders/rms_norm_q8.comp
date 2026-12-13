@@ -30,6 +30,8 @@ layout(push_constant) uniform PushConstants {
     uint add;
     uint r_off;
     uint sum_off;
+    // where each block's residual block goes, in blocks past it; 0 for none
+    uint residual;
 } pc;
 
 const uint THREADS = 1024;
@@ -40,6 +42,8 @@ const uint MAX_PASSES = 4;
 const uint MAX_SUBGROUPS = THREADS / 8;
 
 shared float red[MAX_SUBGROUPS];
+
+#include "q8_cluster.glsl"
 
 void main() {
     uint row = gl_WorkGroupID.x;
@@ -92,18 +96,24 @@ void main() {
             o[out_at + 2] = w.z;
             o[out_at + 3] = w.w;
         }
-        vec4 aw = abs(w);
-        float amax = subgroupClusteredMax(max(max(aw.x, aw.y), max(aw.z, aw.w)), BLOCK_LANES);
-        float d = amax / 127.0;
-        float rcp = d > 0.0 ? 1.0 / d : 0.0;
-        ivec4 qv = ivec4(round(w * rcp));
-        int sum = subgroupClusteredAdd(qv.x + qv.y + qv.z + qv.w, BLOCK_LANES);
+        vec2 ds;
+        vec4 rest;
+        uint word = q8_cluster(w, ds, rest);
+        uint block = row * (pc.cols / 32) + at / 32;
         if (live) {
-            uint block = row * (pc.cols / 32) + at / 32;
-            q[block * BLOCK_LANES + lane] = (uint(qv.x) & 0xffu) | ((uint(qv.y) & 0xffu) << 8)
-                | ((uint(qv.z) & 0xffu) << 16) | ((uint(qv.w) & 0xffu) << 24);
+            q[block * BLOCK_LANES + lane] = word;
             if (lane == 0) {
-                s[pc.s_off + block] = vec2(d, d * float(sum));
+                s[pc.s_off + block] = ds;
+            }
+        }
+        if (pc.residual != 0) {
+            word = q8_cluster(rest, ds, rest);
+            block += pc.residual;
+            if (live) {
+                q[block * BLOCK_LANES + lane] = word;
+                if (lane == 0) {
+                    s[pc.s_off + block] = ds;
+                }
             }
         }
     }
