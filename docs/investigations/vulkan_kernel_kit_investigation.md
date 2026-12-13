@@ -1217,3 +1217,18 @@ driver's statistics for that spec alone (the device enables VK_KHR_pipeline_exec
 **Finding:** 3090 limits `[(49152, 2), (24576, 4), (16384, 6), (12288, 8), (8192, 12), (6144, 16), (3072, 16)]`, 1536
 invocations, 65536 registers; a probe-sized resident pipeline reports the probe's count; uncached probe 0.37 s. First
 user: inference-vulkan's split-k (backend log Run 108).
+
+## Run 34 - 2026-12-13 01:07
+
+**Question:** an inference profile run segfaulted at exit (backend log Run 107): main thread in `Pipeline::destroy`
+(`vkDestroyPipeline`), a driver thread in its SPIR-V compiler (`_nv002nvvm`, libnvidia-gpucomp) in memcmp. Does
+building many pipelines and destroying them at once reproduce it (a lead for #1218)?
+
+**Command:** a throwaway ignored test building N residency-probe pipelines (distinct specialization constants) through
+`build_all`, then destroying them all and dropping the device; each run a fresh process. 60 runs at N=128 with an empty
+`XDG_CACHE_HOME` each, then 100 runs at N=512 from a warm cache.
+
+**Finding:** 0 of 160 crashed. Either the background compile needs heavier shaders (the crashing run had just compiled
+the cm2 matmul builds), or the destroy is a bystander and the corruption came earlier. No reproduction; nothing posted
+to #1218. Next try: the same shape with the cm2 builds (inference-vulkan's `Kernels`), or a whole-model exit loop under
+core dumps.
