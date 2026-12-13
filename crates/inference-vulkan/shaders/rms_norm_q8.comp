@@ -3,7 +3,8 @@
 // (row-major over the rows' blocks), so the matvecs that read it run no quantize. A thread holds 4 adjacent values of
 // each 2048 the row has (at most MAX_PASSES), so the row is read once; 8 lanes are a block, its max and sum clustered
 // over them. A value is the expression the output's is written with, so the blocks match quantizing the written row.
-// With `add` set, the row is x + r, written to `sum` as well (a residual add before the norm).
+// With `add` set, the row is x + r, written to `sum` as well (a residual add before the norm); with `pre` set as well,
+// x is RMS-normed first (times `w1`), and with `scaled` the sum is times scale[0] (Gemma 4's layer scalar).
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_control_flow_attributes : require
@@ -17,6 +18,8 @@ layout(std430, binding = 3) writeonly buffer Q { uint q[]; };
 layout(std430, binding = 4) writeonly buffer S { vec2 s[]; };
 layout(std430, binding = 5) readonly buffer R { float r[]; };
 layout(std430, binding = 6) writeonly buffer Sum { float sum_out[]; };
+layout(std430, binding = 7) readonly buffer W1 { float w1[]; };
+layout(std430, binding = 8) readonly buffer Scale { float scale_in[]; };
 
 layout(push_constant) uniform PushConstants {
     uint rows;
@@ -32,6 +35,11 @@ layout(push_constant) uniform PushConstants {
     uint sum_off;
     // where each block's residual block goes, in blocks past it; 0 for none
     uint residual;
+    uint pre;
+    float pre_eps;
+    uint w1_off;
+    uint scaled;
+    uint scale_off;
 } pc;
 
 const uint THREADS = 512;
@@ -42,6 +50,8 @@ const uint MAX_PASSES = 8;
 const uint MAX_SUBGROUPS = THREADS / 8;
 
 shared float red[MAX_SUBGROUPS];
+// the first norm's partials, apart from red so neither reduction waits on the other's readers
+shared float red_pre[MAX_SUBGROUPS];
 
 #include "q8_cluster.glsl"
 
@@ -54,6 +64,8 @@ void main() {
     uint base = pc.x_off + row * pc.cols;
     vec4 v[MAX_PASSES];
     vec4 al[MAX_PASSES];
+    // the residual, loaded with x so its reads overlap the first norm's reduction
+    vec4 rv[MAX_PASSES];
     float ss = 0.0;
     [[unroll]] for (uint p = 0; p < MAX_PASSES; p++) {
         // a pass past the row is past it for every thread: its cluster ops on zeros would only lengthen the chain
@@ -63,13 +75,52 @@ void main() {
         uint at = (p * THREADS + t) * LANE_VALUES;
         v[p] = vec4(0.0);
         al[p] = vec4(0.0);
+        rv[p] = vec4(0.0);
         if (at < pc.cols) {
             v[p] = vec4(x[base + at], x[base + at + 1], x[base + at + 2], x[base + at + 3]);
             uint a = pc.alpha_off + at;
             al[p] = vec4(alpha[a], alpha[a + 1], alpha[a + 2], alpha[a + 3]);
             if (pc.add != 0u) {
                 uint ra = pc.r_off + row * pc.cols + at;
-                v[p] += vec4(r[ra], r[ra + 1], r[ra + 2], r[ra + 3]);
+                rv[p] = vec4(r[ra], r[ra + 1], r[ra + 2], r[ra + 3]);
+            }
+            if (pc.pre != 0u) {
+                ss += dot(v[p], v[p]);
+            }
+        }
+    }
+    if (pc.pre != 0u) {
+        ss = subgroupAdd(ss);
+        if (subgroupElect()) {
+            red_pre[gl_SubgroupID] = ss;
+        }
+        barrier();
+        float total = 0.0;
+        for (uint g = 0; g < gl_NumSubgroups; g++) {
+            total += red_pre[g];
+        }
+        float inv = 1.0 / sqrt(total / float(pc.cols) + pc.pre_eps);
+        [[unroll]] for (uint p = 0; p < MAX_PASSES; p++) {
+            if (p * THREADS * LANE_VALUES >= pc.cols) {
+                break;
+            }
+            uint at = (p * THREADS + t) * LANE_VALUES;
+            if (at < pc.cols) {
+                uint a = pc.w1_off + at;
+                v[p] = v[p] * inv * vec4(w1[a], w1[a + 1], w1[a + 2], w1[a + 3]);
+            }
+        }
+    }
+    float factor = pc.scaled != 0u ? scale_in[pc.scale_off] : 1.0;
+    ss = 0.0;
+    [[unroll]] for (uint p = 0; p < MAX_PASSES; p++) {
+        if (p * THREADS * LANE_VALUES >= pc.cols) {
+            break;
+        }
+        uint at = (p * THREADS + t) * LANE_VALUES;
+        if (at < pc.cols) {
+            if (pc.add != 0u) {
+                v[p] = (v[p] + rv[p]) * factor;
                 uint sa = pc.sum_off + row * pc.cols + at;
                 sum_out[sa] = v[p].x;
                 sum_out[sa + 1] = v[p].y;

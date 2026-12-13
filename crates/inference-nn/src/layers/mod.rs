@@ -564,6 +564,18 @@ fn rms_norm_forward_residual_then_rms_norm(
             round_normed,
         );
     }
+    if !round_normed
+        && x.device().is_vulkan()
+        && let Some(fused) = inference_tensor::vulkan::residual_then_rms_norm(
+            x,
+            residual,
+            (residual_weight, residual_eps as f32),
+            scale,
+            (norm_weight, norm_eps as f32),
+        )?
+    {
+        return Ok(fused);
+    }
 
     let xs = rms_norm_forward_residual(
         x,

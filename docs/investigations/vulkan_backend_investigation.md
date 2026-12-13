@@ -2944,3 +2944,38 @@ limits the residency probe measures once a device and driver and caches), does s
 2048): the kit reads 2 a unit for `mul_mm_cm2_q4_0` on the 3090. The probe costs ~0.4 s uncached
 (`~/.cache/vulkan-kernel-kit/residency-<vendor>-<device>-<driver>.txt` after). Where the driver gives no statistics or
 unit count, slots are 0 and nothing splits.
+
+## Run 109 - 2026-12-13 01:39
+
+**Question:** where Gemma 4 12B q4_0 decode's ~2.2 ms a token behind CUDA (12.9 ms against ~10.6) is now.
+
+**Commands:** `INFERENCE_VULKAN_REPLAY=0 VULKAN_KIT_PROFILE=1|batches inference bench --vulkan --format gguf -m gemma-4-12b-qat
+... --prompt-len 1024 --gen-len 600`; the kit's `replay_a_candidate` over Run 103's recording for the matvecs;
+`matvec_bandwidth_at_decode_shapes` with GLU shapes of other types added (not kept); `scripts/ab_bench.py`.
+
+**Finding:**
+- The per-dispatch profile put the GLU at 98.6 us (CUDA 78), but its replay is 79.9 and a 128-thread build that
+  profiled at 79.8 in the model gave the same token time (A/B 78.0 / 78.0 tok/s, 0 of 3 pairs). The in-model figure
+  was attribution, not the kernel. The bandwidth bench (weights rotated past L2) has the 64- and 128-thread GLU level
+  for q4_0 (84.6 / 83.3 us with residual blocks) and 128 threads 8-30% slower for Q4_K, Q6_K, IQ4_XS, IQ4_KS, Q5_K and
+  small q4_0 rows: kept at 64. Replayed alone the matvecs sit at CUDA's (down 46.9 against 40.8, o 14.1 against 15.2,
+  q with k and v beside it ahead of the fused qkv).
+- Batch-only profile: GPU busy 11.95 ms a token, idle 0.59 (0.21 of it the host's turn after the sampled token's read-
+  back). Replay forced on (`INFERENCE_VULKAN_REPLAY=1`; Gemma does not opt in) gave 78.9 against 77.8 tok/s.
+- The dispatch count: 1134 a token, 23.6 a layer. Gemma's `forward_residual_then_rms_norm` (after attention) and
+  `forward_residual_scaled_then_rms_norm` (after the MLP, times the layer scalar) were fused on CUDA and Metal only;
+  on Vulkan they ran norm, add, norm and norm, add, mul, norm: 209 `rms_norm_q8` (4.7 us), 96 adds (2.7), 48 muls (2.4)
+  a token.
+
+**Change:** `rms_norm_q8` takes an optional first norm (its weight and eps) and an optional scalar ahead of its add,
+the two reductions on separate shared arrays and the residual loaded with x; `inference_tensor::vulkan::
+residual_then_rms_norm`; inference-nn's residual-then-norm takes it on Vulkan (not the rounded F32RmsNorm variant).
+Test `vulkan_residual_then_rms_norm_matches_the_cpu` (fused and unfused rows, with and without the scalar); fails with
+the first norm's scale dropped (sum off by 14.1) and with the scalar ignored (2.65).
+
+**Result:** 112 norms a token at 6.2 us, no adds or muls; 904 dispatches a token. Decode 77.4 -> 81.1 tok/s (+4.8%, 3 of
+3 pairs), prefill level. A 300-token greedy answer over the 6000-character wikitext prompt is byte-identical to the
+previous build's. Vulkan suite 151/151.
+
+**Next:** the rest of the small dispatches (q/k norm + rope + cache write, the attention output's quantize, the down
+projection's input quantize under residual blocks), then replay for Gemma.

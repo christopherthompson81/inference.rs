@@ -960,10 +960,35 @@ pub fn add_rms_norm(
     eps: f32,
 ) -> Result<Option<(Tensor, Tensor)>> {
     #[cfg(feature = "vulkan")]
-    return crate::vulkan_backend::add_rms_norm(x, residual, weight, eps);
+    return crate::vulkan_backend::add_rms_norm(x, residual, None, None, weight, eps);
     #[cfg(not(feature = "vulkan"))]
     {
         let _ = (x, residual, weight, eps);
+        Ok(None)
+    }
+}
+
+/// `(sum, rms_norm(sum) * weight)` with `sum = (residual + rms_norm(x) * pre_weight) * scale` (`scale` one value), in
+/// one dispatch for a decode's few f32 rows on Vulkan; `None` where the kernel does not take the shapes.
+pub fn residual_then_rms_norm(
+    x: &Tensor,
+    residual: &Tensor,
+    (pre_weight, pre_eps): (&Tensor, f32),
+    scale: Option<&Tensor>,
+    (weight, eps): (&Tensor, f32),
+) -> Result<Option<(Tensor, Tensor)>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::add_rms_norm(
+        x,
+        residual,
+        Some((pre_weight, pre_eps)),
+        scale,
+        weight,
+        eps,
+    );
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (x, residual, pre_weight, pre_eps, scale, weight, eps);
         Ok(None)
     }
 }
