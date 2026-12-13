@@ -1157,3 +1157,47 @@ noted their sizes):
 
 **Next:** the decode norms on one workgroup and the prompt matmul's split-k go to the backend log; the coverage report
 (recorded shapes no bench case runs) is #1247 item 4's last part.
+
+## Run 32 - 2026-12-13 00:16
+
+**Question:** #1247's two additions before the next leads: a paired A/B runner that refuses builds that load
+differently, and a recorded dispatch replayed against a candidate build. And with them, where Qwen4's
+`hyper_inject_norm` stands.
+
+**Change:**
+- `scripts/ab_bench.py`: two builds (binaries, or revisions built with `build_cli.sh` in a clean checkout) run
+  A B B A on one `inference bench` command. Each run logs the GPU's clocks, temperature, power and throttle reasons
+  before and after it, and each build's load facts (device map, dtype, fused attention, KV cache, window pool). A pair
+  whose facts differ is refused. A run that crashes after its table keeps its numbers and fails the A/B at the end.
+- `Bench::replay_against`: a recorded dispatch against `Candidate`s over its own buffers, each run once on freshly
+  restored buffers to compare the bindings the pipeline writes (words that differ, largest relative difference), then
+  timed. `Candidate::spirv` rebuilds the recorded pipeline from other SPIR-V; `Fill::Pattern` puts varying finite
+  values where the snapshot limit left zeros, so a weight-bound kernel's output means something.
+- The ignored `replay_a_candidate` does it from shader sources (`VULKAN_KIT_CANDIDATE=path?DEFINE=1,...`).
+
+**Commands:** `scripts/ab_bench.py --a-rev d444ad590 --b-rev 0bc72d563 -- --vulkan --format gguf -m gemma-4-12b-qat ...
+--prompt-len 1024 --gen-len 128`; `VULKAN_KIT_RECORD=<dir> inference bench --vulkan ... Qwen4-35B-A3B UD-IQ4_XS
+--prompt-len 1024 --gen-len 128` (104.5 tok/s decode, 3418 tok/s prefill, all 40 layers on the GPU), then
+`replay_a_recording` and `replay_a_candidate` on it, and `VULKAN_KIT_PROFILE=1` the same run for the model's own times.
+
+**Finding:**
+- The A/B's first real run: decode 77.3 (A) against 81.3 (B), then run 3 B exited by SIGABRT after its table, glibc
+  "corrupted double-linked list" at exit. 28 more runs of the two builds (16 short, 12 full) exited clean: about 1 in
+  31, in both builds' code (the #1248 kit is in both). Not chased here; the runner now keeps such a run's numbers.
+- **The full replay was wrong for prompt kernels on a large model.** Replayed `hyper_inject_norm` over 4096
+  workgroups took 1802 us, `gdn_chunk_scan` 2095, `gdn_chunk_prepare` 2084; the model's profile says 143, 451, 274.
+  Replayed alone through the candidate path: 144 us. The pool kept every replayed dispatch's buffers (Qwen4's expert
+  and head bindings are GBs), so later dispatches' buffers landed in host memory and read over PCIe. Now each
+  replayed dispatch's buffers are released before the next (`release_idle`), and a row whose binding still lands in
+  host memory says so. After: `gdn_chunk_scan` 464 us (451 in the model), no host rows. Gemma's recording barely
+  moved (its prompt matmul 1044 -> 1061 us, still 83% one workgroup alone): the split-k lead stands.
+- Candidate check: `hyper_inject_norm.comp` rebuilt as a candidate matches the recorded pipeline word for word
+  (16384 / 65536 / 16777216 words) at every recorded shape.
+- Qwen4 decode by time in the run (per token at ~40 layers): `mat_vec_exact_q8_0` m=260 6.0 us chain (~80 a token,
+  ~5%); `moe_router` ONE workgroup 9.1 us (40 a token, ~3.7%); the router logits `matmul_f32_dot` n=257 7.5 us, 72%
+  one alone (~3%); `hyper_inject_norm` 4 workgroups 2.7 us, chain (~77 a token, ~2.2%); `hyper_q8` Mix 2.3 us on 8
+  workgroups and ScaledSilu 1.9 us on one (~3.5% together). Prompt: `hyper_inject_norm` 144 us x 40 layers, ~2% of
+  the 300 ms; the gdn chunk kernels and the cm2 matmuls take more.
+
+**Next:** `hyper_inject_norm` alone is ~2% of Qwen4 decode; its single-workgroup neighbours (router, router logits,
+hyper mix) add up to ~12%, so they go together. Gemma's prompt split-k stands at ~20% of its prefill.

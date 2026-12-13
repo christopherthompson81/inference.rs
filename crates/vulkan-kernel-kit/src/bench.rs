@@ -94,6 +94,8 @@ pub struct Replayed {
     pub groups: u64,
     pub ns: f64,
     pub one_ns: Option<f64>,
+    /// Whether a binding landed in host memory (read over the bus, so the time isn't the model's).
+    pub host: bool,
 }
 
 impl Replayed {
@@ -101,6 +103,121 @@ impl Replayed {
     pub fn run_ns(&self) -> f64 {
         self.ns * self.recorded.count.max(1) as f64
     }
+}
+
+/// A recorded dispatch as a candidate runs it: its bound buffers (restored), push constants and grid.
+pub struct Replaying<'a> {
+    pub buffers: &'a [Arc<Buffer>],
+    pub push: &'a [u8],
+    pub groups: [u32; 3],
+}
+
+type ReplayRun<'a> = dyn FnMut(&Recorder<'_>, &Replaying<'_>) -> Result<()> + 'a;
+type CandidateRun<'a> = Box<ReplayRun<'a>>;
+
+/// Another way to do a recorded dispatch's work over its buffers, for [`Bench::replay_against`].
+pub struct Candidate<'a> {
+    name: String,
+    run: CandidateRun<'a>,
+}
+
+impl<'a> Candidate<'a> {
+    pub fn new(
+        name: impl Into<String>,
+        run: impl FnMut(&Recorder<'_>, &Replaying<'_>) -> Result<()> + 'a,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            run: Box::new(run),
+        }
+    }
+
+    /// The recorded pipeline built from `spirv` (same bindings, push constants and grid), as from an edited shader.
+    pub fn spirv(
+        bench: &Bench,
+        recorded: &crate::record::Recorded,
+        name: impl Into<String>,
+        spirv: &'static [u8],
+    ) -> Result<Self> {
+        let pipeline = bench.build(recorded.spec().with_spirv(spirv))?;
+        Ok(Self::new(name, move |r, replaying| {
+            let handles: Vec<_> = replaying.buffers.iter().map(|b| b.buffer).collect();
+            pipeline.dispatch(r, &handles, replaying.push, replaying.groups);
+            Ok(())
+        }))
+    }
+}
+
+/// What a replay's bindings past the snapshot limit hold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fill {
+    /// Zeros: safe as indices, but a weight-bound kernel's output is all zero whatever it computes.
+    Zero,
+    /// Finite halves and floats that differ word to word, so wrong indexing shows; as an index, out of range.
+    Pattern,
+}
+
+// a pattern half: f16 exponent of 0.5 with a varying mantissa, so the word's float is small and finite too
+const PATTERN_HALF: u16 = 0x3800;
+const PATTERN_MANTISSA: u32 = 0x3ff;
+
+impl Fill {
+    fn bytes(self, len: usize) -> Vec<u8> {
+        match self {
+            Fill::Zero => vec![0; len],
+            Fill::Pattern => (0..len / 2)
+                .flat_map(|i| {
+                    let mixed = (i as u32).wrapping_mul(0x9e37_79b9) >> 7;
+                    (PATTERN_HALF | (mixed & PATTERN_MANTISSA) as u16).to_le_bytes()
+                })
+                .chain(std::iter::repeat_n(0, len % 2))
+                .collect(),
+        }
+    }
+}
+
+/// A run of [`Bench::replay_against`]: its GPU time, and against the recorded pipeline's output (0 for itself) the
+/// 4-byte words compared, those that differ, and the largest relative difference among those finite as floats.
+#[derive(Clone, Debug)]
+pub struct Against {
+    pub name: String,
+    pub ns: f64,
+    pub words: usize,
+    pub differing: usize,
+    pub max_rel: f64,
+}
+
+impl std::fmt::Display for Against {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:<30} {:>9.2} us", self.name, self.ns / 1e3)?;
+        if self.words > 0 {
+            write!(
+                f,
+                ": {} of {} words differ, largest relative {:.2e}",
+                self.differing, self.words, self.max_rel
+            )?;
+        }
+        Ok(())
+    }
+}
+
+// (words, words that differ, the largest relative difference of those finite as f32s)
+fn compare(want: &[Vec<u8>], got: &[Vec<u8>]) -> (usize, usize, f64) {
+    let (mut words, mut differing, mut max_rel) = (0, 0, 0f64);
+    for (want, got) in want.iter().zip(got) {
+        for (w, g) in want.as_chunks::<4>().0.iter().zip(got.as_chunks::<4>().0) {
+            words += 1;
+            if w == g {
+                continue;
+            }
+            differing += 1;
+            let (w, g) = (f32::from_le_bytes(*w) as f64, f32::from_le_bytes(*g) as f64);
+            if w.is_finite() && g.is_finite() {
+                max_rel = max_rel.max((w - g).abs() / w.abs().max(f64::MIN_POSITIVE));
+            }
+        }
+    }
+    (words, differing, max_rel)
 }
 
 impl std::fmt::Display for Replayed {
@@ -131,6 +248,9 @@ impl std::fmt::Display for Replayed {
                 one / 1e3,
                 100.0 * share
             )?;
+        }
+        if self.host {
+            write!(f, " [a binding in host memory: not the model's time]")?;
         }
         Ok(())
     }
@@ -655,14 +775,103 @@ impl Bench {
             } else {
                 None
             };
+            let host = buffers.iter().any(|b| b.in_host_memory());
             out.push(Replayed {
                 recorded,
                 groups,
                 ns,
                 one_ns,
+                host,
             });
+            // the pool would keep each dispatch's buffers, and later ones would land in host memory
+            drop(buffers);
+            self.device.synchronize()?;
+            self.device.release_idle();
         }
         Ok((out, skipped))
+    }
+
+    /// `recorded` against `candidates` over its own buffers: each candidate's GPU time, and how far the bindings the
+    /// recorded pipeline writes end from where it leaves them, both run once on freshly restored buffers. `fill` is
+    /// what the bindings past the snapshot limit hold.
+    pub fn replay_against(
+        &self,
+        recorded: &crate::record::Recorded,
+        candidates: &mut [Candidate<'_>],
+        fill: Fill,
+        warmup: usize,
+        reps: usize,
+    ) -> Result<Vec<Against>> {
+        let pipeline = self.build(recorded.spec())?;
+        let writes = pipeline.writes();
+        let restored = || -> Result<Vec<Arc<Buffer>>> {
+            recorded
+                .buffers
+                .iter()
+                .map(|(size, snapshot)| {
+                    let bytes = match snapshot {
+                        Some(bytes) => bytes.clone(),
+                        None => fill.bytes(*size as usize),
+                    };
+                    Ok(Arc::new(Buffer::with_bytes(&self.device, &bytes)?))
+                })
+                .collect()
+        };
+        let written = |buffers: &[Arc<Buffer>]| -> Result<Vec<Vec<u8>>> {
+            buffers
+                .iter()
+                .enumerate()
+                .filter(|(b, _)| writes >> b & 1 == 1)
+                .map(|(_, buffer)| buffer.read())
+                .collect()
+        };
+        let mut reference = |r: &Recorder<'_>, replaying: &Replaying<'_>| {
+            let handles: Vec<_> = replaying.buffers.iter().map(|b| b.buffer).collect();
+            pipeline.dispatch(r, &handles, replaying.push, replaying.groups);
+            Ok(())
+        };
+        let mut runs: Vec<(&str, &mut ReplayRun<'_>)> = vec![("recorded", &mut reference)];
+        for candidate in candidates.iter_mut() {
+            runs.push((&candidate.name, &mut *candidate.run));
+        }
+        let mut out = Vec::new();
+        let mut want: Option<Vec<Vec<u8>>> = None;
+        for (name, run) in runs {
+            let buffers = restored()?;
+            let replaying = Replaying {
+                buffers: &buffers,
+                push: &recorded.push,
+                groups: recorded.groups,
+            };
+            self.device.submit(|r| {
+                run(r, &replaying)?;
+                for buffer in &buffers {
+                    r.retain(buffer.clone());
+                }
+                Ok(())
+            })?;
+            let got = written(&buffers)?;
+            let (words, differing, max_rel) = match &want {
+                None => (0, 0, 0.0),
+                Some(want) => compare(want, &got),
+            };
+            want.get_or_insert(got);
+            let ns = self.time(warmup, reps, |r, _| {
+                run(r, &replaying)?;
+                for buffer in &buffers {
+                    r.retain(buffer.clone());
+                }
+                Ok(())
+            })?;
+            out.push(Against {
+                name: name.to_string(),
+                ns,
+                words,
+                differing,
+                max_rel,
+            });
+        }
+        Ok(out)
     }
 
     fn build(&self, spec: PipelineSpec) -> Result<Arc<Pipeline>> {
