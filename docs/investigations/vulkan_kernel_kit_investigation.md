@@ -1233,3 +1233,31 @@ building many pipelines and destroying them at once reproduce it (a lead for #12
 the cm2 matmul builds), or the destroy is a bystander and the corruption came earlier. No reproduction; nothing posted
 to #1218. Next try: the same shape with the cm2 builds (inference-vulkan's `Kernels`), or a whole-model exit loop under
 core dumps.
+
+## Run 35 - 2026-12-13 09:15
+
+**Question:** where `scripts/ab_bench.py`'s run-to-run noise comes from on the 3090, and whether a stopping rule
+lets an A/B end once settled instead of after a fixed count.
+
+**Commands:** `ab_bench.py --a X --b X --pairs 4` (the same build both sides) on Gemma 4 12B q4_0 decode, plain and
+with each run under `taskset -c 2-7`; the stopping rule replayed over the session's earlier A/B numbers.
+
+**Finding:**
+- A/A, same binary: decode 81.1-84.0 tok/s (3.5%) with the SM clock 1950-1965 MHz in every run; the per-pair ratio's
+  spread about 1.3%. Pinned: 80.6-84.1, memory clock 9751 MHz throughout, per-pair spread about 0.7%. Neither the clocks
+  (locking them would hold what already holds) nor the host's cores; neighbouring runs slow together (runs 3 and 4 at
+  81.7 and 80.6, the rest 82.9-84.1), a drift over minutes that pairing cancels in part. Inside a run decode spreads
+  +-0.6.
+- The host's CPU runs `powersave` with `balance_performance`; changing it needs root, untried.
+- A 95% interval checked after every pair called the q/k/v fusion settled at 2 pairs (+0.80 +-0.75) and unsettled at 3
+  (+1.10 +-1.32): looking each pair and stopping at the first interval past zero calls noise a result. At 99% none of
+  the session's A/Bs settles in 3-6 pairs at this noise; resolving 0.5% would take some 30 pairs.
+
+**Change:** `ab_bench.py` runs pairs until the decision row's (`--decide`, Decode by default) 99% interval on the
+per-pair ratios excludes no change or sits within `--resolution` (0.5%) of it, between `--min-pairs` (3) and
+`--max-pairs` (8), `--pairs N` for a fixed count; every row reports its interval; the GPU's memory clock is logged
+beside the SM clock. Clock locking and core pinning were tried in the script and dropped, neither moving the spread.
+
+**Next:** whole-run A/Bs cannot get much cheaper at this noise. The cheaper path for a GPU-side change is in-process: a
+recorded decode step replayed with A's and B's pipelines alternating (the candidate replay over a whole step), free of
+loads and drift; host-side changes stay on whole runs.
