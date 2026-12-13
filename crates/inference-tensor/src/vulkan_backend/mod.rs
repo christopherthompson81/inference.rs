@@ -1197,10 +1197,13 @@ pub(crate) fn linear_half_weight(x: &Tensor, weight: &Tensor) -> Result<Option<T
     Ok(Some(tensor_of(out, dims)))
 }
 
-/// [`crate::vulkan::add_rms_norm`]'s kernel: `None` unless all three are contiguous f32 on Vulkan and the rows a decode's.
+/// [`crate::vulkan::add_rms_norm`]'s and [`crate::vulkan::residual_then_rms_norm`]'s kernel: `None` unless every
+/// tensor is contiguous f32 on Vulkan and the rows a decode's.
 pub(crate) fn add_rms_norm(
     x: &Tensor,
     residual: &Tensor,
+    pre: Option<(&Tensor, f32)>,
+    scale: Option<&Tensor>,
     weight: &Tensor,
     eps: f32,
 ) -> Result<Option<(Tensor, Tensor)>> {
@@ -1211,6 +1214,8 @@ pub(crate) fn add_rms_norm(
     };
     let rows = x.elem_count() / cols.max(1);
     if !(on_vulkan(x) && on_vulkan(residual) && on_vulkan(weight))
+        || pre.is_some_and(|(w, _)| !on_vulkan(w) || w.elem_count() != cols)
+        || scale.is_some_and(|s| !on_vulkan(s) || s.elem_count() != 1)
         || residual.dims() != x.dims()
         || weight.elem_count() != cols
         || !inference_vulkan::AddRmsNorm::fits(rows, cols)
@@ -1218,6 +1223,10 @@ pub(crate) fn add_rms_norm(
         return Ok(None);
     }
     let (xb, rb, wb) = (bound(x, f32)?, bound(residual, f32)?, bound(weight, f32)?);
+    let pre = pre
+        .map(|(w, eps)| Ok::<_, crate::Error>((bound(w, f32)?, eps)))
+        .transpose()?;
+    let scale = scale.map(|s| bound(s, f32)).transpose()?;
     let device = x.device().as_vulkan_device()?.clone();
     let count = x.elem_count();
     let storage = || -> Result<VulkanStorage> {
@@ -1239,6 +1248,8 @@ pub(crate) fn add_rms_norm(
                 x: (&xb.0, xb.1),
                 residual: (&rb.0, rb.1),
                 alpha: (&wb.0, wb.1),
+                pre: pre.as_ref().map(|((b, at), eps)| ((b, *at), *eps)),
+                scale: scale.as_ref().map(|(b, at)| (b, *at)),
                 sum: &sum.buffer,
                 out: &out.buffer,
             })

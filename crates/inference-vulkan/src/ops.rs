@@ -134,7 +134,8 @@ impl Rows<'_> {
 }
 
 /// A residual add and the RMS norm of its sum, for a decode's few rows: `sum = x + residual`, `out` its norm times
-/// `alpha`, both `rows x cols` from offset 0; see [`AddRmsNorm::fits`].
+/// `alpha`, both `rows x cols` from offset 0; see [`AddRmsNorm::fits`]. With `pre` (a weight of `cols` and its eps),
+/// x is RMS-normed times it before the add; with `scale` (one value), the sum is times it.
 pub struct AddRmsNorm<'a> {
     pub rows: usize,
     pub cols: usize,
@@ -142,6 +143,8 @@ pub struct AddRmsNorm<'a> {
     pub x: At<'a>,
     pub residual: At<'a>,
     pub alpha: At<'a>,
+    pub pre: Option<(At<'a>, f32)>,
+    pub scale: Option<At<'a>>,
     pub sum: &'a Arc<Buffer>,
     pub out: &'a Arc<Buffer>,
 }
@@ -165,6 +168,8 @@ struct RmsQ8<'a> {
     alpha: At<'a>,
     out: At<'a>,
     add: Option<(At<'a>, At<'a>)>,
+    pre: Option<(At<'a>, f32)>,
+    scale: Option<At<'a>>,
 }
 
 /// Row selection over 32-bit words of `src`, contiguous as `(left, src_dim, right)`, into a contiguous `out`.
@@ -612,6 +617,8 @@ impl Recorder<'_> {
                 alpha: (alpha, alpha_offset),
                 out: (op.out, op.out_offset),
                 add: None,
+                pre: None,
+                scale: None,
             });
         }
         let mut bytes = words(&[op.rows, op.cols, op.op as usize])?;
@@ -658,6 +665,8 @@ impl Recorder<'_> {
             && op.x.0.len() / 4 >= op.x.1 + len
             && op.residual.0.len() / 4 >= op.residual.1 + len
             && op.alpha.0.len() / 4 >= op.alpha.1 + op.cols
+            && op.pre.is_none_or(|(w, _)| w.0.len() / 4 >= w.1 + op.cols)
+            && op.scale.is_none_or(|s| s.0.len() / 4 > s.1)
             && op.sum.len() / 4 >= len
             && op.out.len() / 4 >= len
             && !Arc::ptr_eq(op.x.0, op.out)
@@ -676,6 +685,8 @@ impl Recorder<'_> {
             alpha: op.alpha,
             out: (op.out, 0),
             add: Some((op.residual, (op.sum, 0))),
+            pre: op.pre,
+            scale: op.scale,
         })
     }
 
@@ -689,11 +700,16 @@ impl Recorder<'_> {
             alpha,
             out,
             add,
+            pre,
+            scale,
         } = *op;
         let q8 = crate::residual::FusedQ8::new(rows, cols);
         let blocks = Arc::new(Buffer::new(out.0.device(), q8.bytes)?);
-        // without an add, x stands in for the residual and the sum, neither read nor written
+        // without an add, x stands in for the residual and the sum, neither read nor written; so does alpha for an
+        // unused first weight or scale
         let (r, sum) = add.unwrap_or((x, x));
+        let (w1, pre_eps) = pre.unwrap_or((alpha, 0.0));
+        let factor = scale.unwrap_or(alpha);
         let mut bytes = words(&[rows, cols])?;
         bytes.extend_from_slice(&eps.to_bits().to_le_bytes());
         bytes.extend(words(&[
@@ -705,7 +721,10 @@ impl Recorder<'_> {
             r.1,
             sum.1,
             q8.shift,
+            usize::from(pre.is_some()),
         ])?);
+        bytes.extend_from_slice(&pre_eps.to_bits().to_le_bytes());
+        bytes.extend(words(&[w1.1, usize::from(scale.is_some()), factor.1])?);
         self.context.kernels.rms_norm_q8.dispatch(
             self,
             &[
@@ -716,6 +735,8 @@ impl Recorder<'_> {
                 blocks.buffer,
                 r.0.buffer,
                 sum.0.buffer,
+                w1.0.buffer,
+                factor.0.buffer,
             ],
             &bytes,
             [rows as u32, 1, 1],
@@ -728,7 +749,7 @@ impl Recorder<'_> {
             q8.s_off,
             q8.residual(),
         );
-        for buffer in [x.0, alpha.0, out.0, &blocks, r.0, sum.0] {
+        for buffer in [x.0, alpha.0, out.0, &blocks, r.0, sum.0, w1.0, factor.0] {
             self.retain(buffer.clone());
         }
         Ok(())
@@ -2450,13 +2471,13 @@ const OFFLOAD_ROUTE_MAX_ROUTES: usize = 64;
 pub const OFFLOAD_MAX_VICTIMS: usize = 8;
 pub(crate) const MOE_SPLIT_PUSH_BYTES: u32 = 12 * 4;
 pub(crate) const MOE_SORT_BINDINGS: usize = 2;
-pub(crate) const RMS_Q8_BINDINGS: usize = 7;
+pub(crate) const RMS_Q8_BINDINGS: usize = 9;
 // rms_norm_q8's widest row: its 512 threads hold 4 values a pass, 8 passes (fewer threads wait less on one another
 // at a decode row: 3840 wide 5.1 -> 3.7 us with its add, the dead passes skipped)
 const RMS_Q8_MAX_COLS: usize = 16384;
 pub(crate) const GATED_Q8_BINDINGS: usize = 6;
 pub(crate) const GATED_Q8_PUSH_BYTES: u32 = 10 * 4;
-pub(crate) const RMS_Q8_PUSH_BYTES: u32 = 11 * 4;
+pub(crate) const RMS_Q8_PUSH_BYTES: u32 = 16 * 4;
 pub(crate) const MOE_SORT_PUSH_BYTES: u32 = 5 * 4;
 pub(crate) const MOE_MM_BINDINGS: usize = 5;
 pub(crate) const MOE_MM_PUSH_BYTES: u32 = 8 * 4;

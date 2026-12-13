@@ -3065,6 +3065,77 @@ fn vulkan_add_rms_norm_matches_the_cpu() -> inference_tensor::Result<()> {
     Ok(())
 }
 
+// a norm, a residual add (times a scalar or not) and the next norm of the sum on Vulkan, fused for a decode's rows and
+// unfused past them, against the CPU's
+#[test]
+fn vulkan_residual_then_rms_norm_matches_the_cpu() -> inference_tensor::Result<()> {
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    const TOLERANCE: f32 = 1e-4;
+    const EPS: f64 = 1e-6;
+    const PRE_EPS: f64 = 1e-5;
+    let cpu = Device::Cpu;
+    let max_diff = |got: &Tensor, want: &Tensor| -> inference_tensor::Result<f32> {
+        (got.to_device(&cpu)? - want)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()
+    };
+    for (rows, cols, scaled) in [
+        (1usize, 3840usize, false),
+        (1, 3840, true),
+        (3, 2048, true),
+        (1, 5120, false),
+        (9, 1024, true),
+    ] {
+        let x = Tensor::randn(0f32, 4.0, (1, rows, cols), &cpu)?;
+        let residual = Tensor::randn(0f32, 3.0, (1, rows, cols), &cpu)?;
+        let pre_weight = Tensor::randn(1f32, 0.2, cols, &cpu)?;
+        let weight = Tensor::randn(1f32, 0.2, cols, &cpu)?;
+        let scale = Tensor::new(&[0.75f32], &cpu)?;
+        let mut want_sum = (crate::ops::rms_norm(&x, &pre_weight, PRE_EPS as f32)? + &residual)?;
+        if scaled {
+            want_sum = want_sum.broadcast_mul(&scale)?;
+        }
+        let want = crate::ops::rms_norm(&want_sum, &weight, EPS as f32)?;
+        let (xv, rv, sv) = (
+            x.to_device(&vk)?,
+            residual.to_device(&vk)?,
+            scale.to_device(&vk)?,
+        );
+        let (pre_v, next_v) = (
+            crate::layers::RmsNorm::from_w(pre_weight.to_device(&vk)?, PRE_EPS)?,
+            crate::layers::RmsNorm::from_w(weight.to_device(&vk)?, EPS)?,
+        );
+        let fused = inference_tensor::vulkan::residual_then_rms_norm(
+            &xv,
+            &rv,
+            (pre_v.weight(), PRE_EPS as f32),
+            scaled.then_some(&sv),
+            (next_v.weight(), EPS as f32),
+        )?;
+        assert_eq!(fused.is_some(), rows <= 8, "{rows} rows of {cols}");
+        let (got_sum, got) = if scaled {
+            pre_v.forward_residual_scaled_then_rms_norm(&xv, &rv, &sv, &next_v)?
+        } else {
+            pre_v.forward_residual_then_rms_norm(&xv, &rv, &next_v)?
+        };
+        let sum_diff = max_diff(&got_sum, &want_sum)?;
+        assert!(
+            sum_diff < TOLERANCE,
+            "{rows} rows of {cols}, scaled {scaled}: the sum {sum_diff}"
+        );
+        let diff = max_diff(&got, &want)?;
+        assert!(
+            diff < TOLERANCE,
+            "{rows} rows of {cols}, scaled {scaled}: {diff}"
+        );
+    }
+    Ok(())
+}
+
 // a per-tensor FP8 checkpoint linear on Vulkan becomes Q8_0 blocks, on CUDA keeps its E4M3 bytes; each matches the FP8
 // layer's own output on the CPU within its rounding
 #[test]

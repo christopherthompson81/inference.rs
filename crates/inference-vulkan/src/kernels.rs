@@ -3253,6 +3253,8 @@ mod tests {
                             x: (&a, 0),
                             residual: (&b, 0),
                             alpha: (&alpha, 0),
+                            pre: None,
+                            scale: None,
                             sum: &sum,
                             out: &out,
                         })?;
@@ -4927,6 +4929,8 @@ mod tests {
                             x: (&xs, 0),
                             residual: (&residual, 0),
                             alpha: (&alphas, 0),
+                            pre: None,
+                            scale: None,
                             sum: &sum,
                             out: &out,
                         })
