@@ -459,15 +459,16 @@ fn vulkan_paged_decode_keeps_to_its_window() -> Result<()> {
 }
 
 // an f16 cache's in-place decode at each of its chunk sizes (128 positions over the whole context, 64 at a 400 window,
-// 32 at a 100 one) and both of Gemma 4's head sizes, at its 2 query heads a kv head
+// 32 at a 100 one) and both of Gemma 4's head sizes, at its window layers' 2 query heads a kv head and its global
+// layers' 16 (split over two workgroups)
 #[test]
 fn vulkan_f16_paged_decode_matches_the_cache_at_every_chunk_size() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
     };
-    for head in [256, 512] {
+    for (kv_heads, head) in [(8, 256), (8, 512), (1, 512)] {
         for window in [None, Some(400), Some(100)] {
-            windowed_decode_case(&vk, DType::F16, 8, 16, head, window)?;
+            windowed_decode_case(&vk, DType::F16, kv_heads, 16, head, window)?;
         }
     }
     Ok(())

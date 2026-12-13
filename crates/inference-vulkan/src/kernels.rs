@@ -360,7 +360,10 @@ kernels! {
     paged_decode_stream_f16: PAGED_DECODE_STREAM_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_stream_c64_f16: PAGED_DECODE_STREAM_C64_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_stream_c32_f16: PAGED_DECODE_STREAM_C32_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
-    paged_decode_tile_f16: PAGED_DECODE_TILE_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
+    paged_decode_stream_wide_f16: PAGED_DECODE_STREAM_WIDE_C128_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
+    paged_decode_stream_wide_c64_f16: PAGED_DECODE_STREAM_WIDE_C64_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
+    paged_decode_stream_wide_c32_f16: PAGED_DECODE_STREAM_WIDE_C32_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
+    paged_decode_stream_wide_c16_f16: PAGED_DECODE_STREAM_WIDE_C16_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_h512_quant: PAGED_DECODE_H512_QUANT, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_cache_write_quant: PAGED_CACHE_WRITE_QUANT, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_QUANT_PUSH_BYTES;
     hadamard_32: HADAMARD_32, ops::HADAMARD_BINDINGS, ops::HADAMARD_PUSH_BYTES;
@@ -395,12 +398,17 @@ impl Kernels {
         }
     }
 
-    /// paged_decode_stream's build for `chunk` positions a workgroup (128, 64 or 32).
-    pub(crate) fn paged_decode_stream(&self, chunk: usize) -> &Pipeline {
-        match chunk {
-            32 => &self.paged_decode_stream_c32_f16,
-            64 => &self.paged_decode_stream_c64_f16,
-            _ => &self.paged_decode_stream_f16,
+    /// paged_decode_stream's build for `chunk` positions a workgroup (128, 64 or 32; and 16 where `wide`), on 512
+    /// threads where `wide` (heads of a multiple of 256), else 128.
+    pub(crate) fn paged_decode_stream(&self, chunk: usize, wide: bool) -> &Pipeline {
+        match (wide, chunk) {
+            (true, 16) => &self.paged_decode_stream_wide_c16_f16,
+            (true, 32) => &self.paged_decode_stream_wide_c32_f16,
+            (true, 64) => &self.paged_decode_stream_wide_c64_f16,
+            (true, _) => &self.paged_decode_stream_wide_f16,
+            (false, 32) => &self.paged_decode_stream_c32_f16,
+            (false, 64) => &self.paged_decode_stream_c64_f16,
+            (false, _) => &self.paged_decode_stream_f16,
         }
     }
 
@@ -4622,10 +4630,11 @@ mod tests {
         Ok(())
     }
 
-    // paged_decode_tile_f16 against the stream kernel (64 positions a workgroup) over the same patterned f16 cache:
-    // whole contexts and windows, chunk-aligned or not, one and two query heads a kv head, heads of 128 and 256
+    // every paged_decode_stream build (its 512-thread ones for heads of 256 and 512, down to 16 positions a workgroup,
+    // and the 128-thread ones for 128) against its 128-position build over the same patterned f16 cache: whole
+    // contexts and windows, chunk-aligned or not, one to eight query heads a kv head
     #[test]
-    fn tiled_decode_matches_the_stream_kernel() -> Result<()> {
+    fn stream_decode_builds_match_at_every_chunk() -> Result<()> {
         let Some(context) = context() else {
             return Ok(());
         };
@@ -4635,7 +4644,7 @@ mod tests {
         const TOLERANCE: f32 = 1e-4;
         let device = context.device();
         let mut off = Vec::new();
-        for (kv_heads, head) in [(4usize, 256usize), (8, 128)] {
+        for (kv_heads, head) in [(4usize, 256usize), (1, 512), (8, 128)] {
             let blocks = MAX_CONTEXT / BLOCK;
             let halves = blocks * kv_heads * head * BLOCK;
             let cache = |seed: usize| -> Result<Arc<Buffer>> {
@@ -4668,7 +4677,14 @@ mod tests {
             ] {
                 let lens = Arc::new(Buffer::with_bytes(device, &(len as u32).to_le_bytes())?);
                 let mut outs = Vec::new();
-                for chunk in [Some(ops::PAGED_DECODE_TILE), Some(64)] {
+                let wide = head.is_multiple_of(ops::PAGED_STREAM_WIDE_HEAD);
+                let chunks: &[usize] = if wide {
+                    &[128, 64, 32, ops::PAGED_STREAM_WIDE_MIN_CHUNK]
+                } else {
+                    &[128, 64, 32]
+                };
+                for &chunk in chunks {
+                    let chunk = Some(chunk);
                     let partials = Arc::new(Buffer::new(
                         device,
                         crate::PagedDecode::partials_bytes(1, HEADS, head, len),
@@ -4700,27 +4716,29 @@ mod tests {
                     context.submit(|r| r.paged_decode_at(&op, chunk))?;
                     outs.push(out.read_f32()?);
                 }
-                let error = outs[0]
-                    .iter()
-                    .zip(&outs[1])
-                    .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
-                // max drops NaN, so a NaN output is checked on its own
-                if error > TOLERANCE || outs.iter().flatten().any(|v| v.is_nan()) {
-                    off.push(format!(
-                        "{kv_heads} kv heads of {head}, {len} positions, window {window:?}: {error}"
-                    ));
+                for (out, chunk) in outs[1..].iter().zip(&chunks[1..]) {
+                    let error = outs[0]
+                        .iter()
+                        .zip(out)
+                        .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+                    // max drops NaN, so a NaN output is checked on its own
+                    if error > TOLERANCE || out.iter().any(|v| v.is_nan()) {
+                        off.push(format!(
+                            "{kv_heads} kv heads of {head}, chunk {chunk}, {len} positions, window {window:?}: {error}"
+                        ));
+                    }
                 }
             }
         }
         assert!(
             off.is_empty(),
-            "tiled decode off the stream kernel: {off:?}"
+            "stream decode builds off their 128-position build: {off:?}"
         );
         Ok(())
     }
 
     // one decode step's attention over Gemma 4 26B-A4B's f16 caches (sliding: 8 kv heads at 256, a 1024 window;
-    // global: 2 kv heads at 512) and Qwen4 35B-A3B's (2 kv heads at 256), 16 query heads, at each of paged_decode_stream's chunk sizes and the one it picks;
+    // global: 2 kv heads at 512; 12B's 1 at 512, its 16 query heads split over two workgroups) and Qwen4 35B-A3B's (2 kv heads at 256), 16 query heads, at each of paged_decode_stream's chunk sizes and the one it picks;
     // GPU time from the profiler's timestamps (run with VULKAN_KIT_PROFILE set)
     #[test]
     #[ignore = "benchmark"]
@@ -4743,6 +4761,7 @@ mod tests {
         for (kv_heads, head, window) in [
             (8usize, 256usize, Some(1024usize)),
             (2, 512, None),
+            (1, 512, None),
             (2, 256, None),
         ] {
             let blocks = MAX_CONTEXT / BLOCK;
@@ -4798,9 +4817,15 @@ mod tests {
                     Some(128),
                     Some(64),
                     Some(32),
-                    Some(ops::PAGED_DECODE_TILE),
+                    Some(ops::PAGED_STREAM_WIDE_MIN_CHUNK),
                     None,
                 ] {
+                    // the partials hold 16-position chunks only to a wave of them
+                    if chunk == Some(ops::PAGED_STREAM_WIDE_MIN_CHUNK)
+                        && len.div_ceil(ops::PAGED_STREAM_WIDE_MIN_CHUNK) > ops::PAGED_STREAM_WAVE
+                    {
+                        continue;
+                    }
                     let run = || -> Result<()> {
                         for _ in 0..REPEATS {
                             context.record(|r| r.paged_decode_at(&op, chunk))?;

@@ -1,6 +1,9 @@
 #version 450
-// Combines paged_decode's chunks: a workgroup a (sequence, head) rescales each chunk's sums to the overall max score;
-// the output is their value sum over their exponentials' sum plus SOFTMAX_EPS, as the CPU kernel's.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Combines paged_decode's chunks: a workgroup a (sequence and head, slice of THREADS dimensions) rescales each chunk's
+// sums to the overall max score; the output is their value sum over their exponentials' sum plus SOFTMAX_EPS, as the
+// CPU kernel's. Each tile of chunks has its weights computed once into shared memory, then every dimension's thread
+// sums the tile's values against them.
 
 layout(local_size_x = 128) in;
 
@@ -18,30 +21,69 @@ const uint THREADS = 128;
 const float SOFTMAX_EPS = 1e-6;
 const float NEG_INF = -1.0 / 0.0;
 
+// a subgroup's max or sum each, then the workgroup's
+shared float red[THREADS];
+shared float weights[THREADS];
+
 void main() {
     uint row = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint d = gl_WorkGroupID.y * THREADS + t;
     uint stride = pc.head_size + 2;
     uint base = row * pc.chunks * stride;
+
     float m = NEG_INF;
-    for (uint c = 0; c < pc.chunks; c++) {
+    for (uint c = t; c < pc.chunks; c += THREADS) {
         m = max(m, part[base + c * stride]);
     }
+    m = subgroupMax(m);
+    if (subgroupElect()) {
+        red[gl_SubgroupID] = m;
+    }
+    barrier();
+    m = red[0];
+    for (uint i = 1; i < gl_NumSubgroups; i++) {
+        m = max(m, red[i]);
+    }
+    barrier();
+
     float l = 0.0;
-    for (uint c = 0; c < pc.chunks; c++) {
+    for (uint c = t; c < pc.chunks; c += THREADS) {
         float mc = part[base + c * stride];
         if (mc > NEG_INF) {
             l += exp(mc - m) * part[base + c * stride + 1];
         }
     }
+    l = subgroupAdd(l);
+    if (subgroupElect()) {
+        red[gl_SubgroupID] = l;
+    }
+    barrier();
+    l = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; i++) {
+        l += red[i];
+    }
     float inv = 1.0 / (l + SOFTMAX_EPS);
-    for (uint d = gl_LocalInvocationID.x; d < pc.head_size; d += THREADS) {
-        float acc = 0.0;
-        for (uint c = 0; c < pc.chunks; c++) {
-            float mc = part[base + c * stride];
-            if (mc > NEG_INF) {
-                acc += exp(mc - m) * part[base + c * stride + 2 + d];
+
+    float acc = 0.0;
+    for (uint c0 = 0; c0 < pc.chunks; c0 += THREADS) {
+        barrier();
+        uint c = c0 + t;
+        float mc = c < pc.chunks ? part[base + c * stride] : NEG_INF;
+        weights[t] = mc > NEG_INF ? exp(mc - m) : 0.0;
+        barrier();
+        uint n = min(THREADS, pc.chunks - c0);
+        if (d < pc.head_size) {
+            for (uint i = 0; i < n; i++) {
+                // an empty chunk's sums were never written: its weight is 0, and it must not be read into a NaN
+                float w = weights[i];
+                if (w > 0.0) {
+                    acc += w * part[base + (c0 + i) * stride + 2 + d];
+                }
             }
         }
+    }
+    if (d < pc.head_size) {
         o[pc.o_off + row * pc.head_size + d] = acc * inv;
     }
 }
