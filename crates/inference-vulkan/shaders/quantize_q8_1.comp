@@ -13,6 +13,8 @@ layout(push_constant) uniform PushConstants {
     uint x_base;
     // where (d, d * sum q) start in their buffer, in vec2s
     uint s_off;
+    // where each block's residual (x less its int8 value, as a block of its own) goes, in blocks; 0 for none
+    uint residual;
 } pc;
 
 const uint QK = 32;
@@ -43,4 +45,29 @@ void main() {
     q[2 * i] = uvec4(words[0], words[1], words[2], words[3]);
     q[2 * i + 1] = uvec4(words[4], words[5], words[6], words[7]);
     s[pc.s_off + i] = vec2(d, d * float(sum));
+    if (pc.residual == 0) {
+        return;
+    }
+    float rmax = 0.0;
+    for (uint j = 0; j < QK; j++) {
+        float v = x[xb + j];
+        rmax = max(rmax, abs(v - round(v * inv) * d));
+    }
+    float dr = rmax / 127.0;
+    float rinv = dr > 0.0 ? 1.0 / dr : 0.0;
+    int rsum = 0;
+    for (uint w = 0; w < QK / 4; w++) {
+        uint packed = 0;
+        for (uint k = 0; k < 4; k++) {
+            float v = x[xb + 4 * w + k];
+            int r = int(round((v - round(v * inv) * d) * rinv));
+            rsum += r;
+            packed |= (uint(r) & 0xffu) << (8 * k);
+        }
+        words[w] = packed;
+    }
+    uint ri = i + pc.residual;
+    q[2 * ri] = uvec4(words[0], words[1], words[2], words[3]);
+    q[2 * ri + 1] = uvec4(words[4], words[5], words[6], words[7]);
+    s[pc.s_off + ri] = vec2(dr, dr * float(rsum));
 }

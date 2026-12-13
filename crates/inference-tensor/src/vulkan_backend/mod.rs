@@ -3398,7 +3398,8 @@ pub(crate) fn quantized_mat_vec(
     let rows = l.shape().elem_count() / k;
     let out = xs.empty(rows * n, DType::F32)?;
     let weights: Arc<dyn Bound> = weights.clone();
-    let scratch = Arc::new(xs.device.buffer(MatVec::scratch_bytes(rows, k))?);
+    let residual = crate::residual::residual_activations();
+    let scratch = Arc::new(xs.device.buffer(MatVec::scratch_bytes(rows, k, residual))?);
     xs.device
         .context
         .record(|r| {
@@ -3413,6 +3414,7 @@ pub(crate) fn quantized_mat_vec(
                 y_offset: 0,
                 x_rows: rows,
                 scratch: &scratch,
+                residual,
             })
         })
         .map_err(vk_err)?;
@@ -3442,7 +3444,8 @@ pub(crate) fn glu_mat_vec(
         return Ok(None);
     }
     let out = x.empty(rows * n, DType::F32)?;
-    let scratch = Arc::new(x.device.buffer(MatVec::scratch_bytes(rows, k))?);
+    let residual = crate::residual::residual_activations();
+    let scratch = Arc::new(x.device.buffer(MatVec::scratch_bytes(rows, k, residual))?);
     let (gate, up): (Arc<dyn Bound>, Arc<dyn Bound>) = (gate.clone(), up.clone());
     x.device
         .context
@@ -3460,6 +3463,7 @@ pub(crate) fn glu_mat_vec(
                 y: &out.buffer,
                 x_rows: rows,
                 scratch: &scratch,
+                residual,
             })
         })
         .map_err(vk_err)?;

@@ -401,6 +401,7 @@ impl Engine {
         ) = {
             let pipeline = get_mut_arcmutex!(self.pipeline);
             let metadata = pipeline.get_metadata();
+            let _residual = inference_tensor::residual::enter(metadata.residual_activations);
             let cache_act = inference_nn::paged_attention::cache_activation_dtype(
                 metadata.activation_dtype,
                 &pipeline.device(),

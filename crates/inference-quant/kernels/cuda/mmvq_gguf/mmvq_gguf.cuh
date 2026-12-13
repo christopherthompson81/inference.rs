@@ -699,7 +699,7 @@ template <typename dst_t, int qk, int qi, typename block_q_t, int vdr,
 static __device__ void
 mmvq_core_impl(const void *__restrict__ vx, const block_q8_1 *__restrict__ y,
                dst_t *__restrict__ dst, const int ncols_x, const int nrows_x,
-               const int stride_col_y, const int stride_col_dst) {
+               const int stride_col_y, const int stride_col_dst, const int residual) {
 
   const int tid = WARP_SIZE * threadIdx.y + threadIdx.x;
   const int row0 = rows_per_cuda_block * blockIdx.x;
@@ -726,6 +726,11 @@ mmvq_core_impl(const void *__restrict__ vx, const block_q8_1 *__restrict__ y,
         const int weight_kbx = row * blocks_per_row_x + kbx;
         tmp[j][i] +=
             vec_dot_q_cuda(vx, &y[j * stride_col_y + kby], weight_kbx, kqs);
+        // the activations' residual columns follow theirs
+        if (residual) {
+          tmp[j][i] += vec_dot_q_cuda(
+              vx, &y[(ncols_dst + j) * stride_col_y + kby], weight_kbx, kqs);
+        }
       }
     }
   }
@@ -771,7 +776,7 @@ static __device__ void mmvq_core_fused_glu_impl(
     const void *__restrict__ vx_gate, const void *__restrict__ vx_up,
     const block_q8_1 *__restrict__ y, dst_t *__restrict__ dst,
     const int ncols_x, const int nrows_x, const int stride_col_y,
-    const int stride_col_dst, const int activation) {
+    const int stride_col_dst, const int activation, const int residual) {
 
   constexpr int nwarps = mmvq_nwarps_fused_glu_for(ncols_dst);
   constexpr int rows_per_cuda_block = mmvq_rows_per_cuda_block_fused_glu_for(ncols_dst);
@@ -798,6 +803,11 @@ static __device__ void mmvq_core_fused_glu_impl(
         const block_q8_1 *yj = &y[j * stride_col_y + kby];
         tmp_gate[j][i] += vec_dot_q_cuda(vx_gate, yj, weight_kbx, kqs);
         tmp_up[j][i] += vec_dot_q_cuda(vx_up, yj, weight_kbx, kqs);
+        if (residual) {
+          const block_q8_1 *yj_lo = yj + ncols_dst * stride_col_y;
+          tmp_gate[j][i] += vec_dot_q_cuda(vx_gate, yj_lo, weight_kbx, kqs);
+          tmp_up[j][i] += vec_dot_q_cuda(vx_up, yj_lo, weight_kbx, kqs);
+        }
       }
     }
   }
@@ -853,7 +863,8 @@ static __device__ void mmvq_core_fused_qkv_impl(
     const void *__restrict__ vx_v, const block_q8_1 *__restrict__ y,
     dst_t *__restrict__ q_dst, dst_t *__restrict__ k_dst,
     dst_t *__restrict__ v_dst, const int ncols_x, const int nrows_q,
-    const int nrows_k, const int nrows_v, const int stride_col_y) {
+    const int nrows_k, const int nrows_v, const int stride_col_y,
+    const int residual) {
 
   constexpr int nwarps = mmvq_nwarps_fused_qkv_for(ncols_dst);
   constexpr int rows_per_cuda_block = mmvq_rows_per_cuda_block_fused_qkv_for(ncols_dst);
@@ -926,6 +937,11 @@ static __device__ void mmvq_core_fused_qkv_impl(
         const int weight_kbx = row * blocks_per_row_x + kbx;
         tmp[j][i] +=
             vec_dot_q_cuda(vx, &y[j * stride_col_y + kby], weight_kbx, kqs);
+        // the activations' residual columns follow theirs
+        if (residual) {
+          tmp[j][i] += vec_dot_q_cuda(
+              vx, &y[(ncols_dst + j) * stride_col_y + kby], weight_kbx, kqs);
+        }
       }
     }
   }
@@ -1547,10 +1563,11 @@ static __global__ void dequantize_block_iq1_m(const void *__restrict__ vx, dst_t
       mmvq_gguf_##tag##_##dst_tag##_plain_cuda##ncols(                         \
           const void *__restrict__ vx, const void *__restrict__ vy,            \
           dst_c_type *__restrict__ dst, const int ncols_x, const int nrows_x,  \
-          const int stride_col_y, const int stride_col_dst) {                  \
+          const int stride_col_y, const int stride_col_dst,                    \
+          const int residual) {                                                \
     mmvq_core_impl<dst_c_type, qk_val, qi_val, block_q_t, vdr_val, vec_dot,    \
                    ncols>(vx, (const block_q8_1 *)vy, dst, ncols_x, nrows_x,   \
-                          stride_col_y, stride_col_dst);                       \
+                          stride_col_y, stride_col_dst, residual);             \
   }
 
 #define MMVQ_PLAIN_SHORT_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, \
@@ -1559,11 +1576,12 @@ static __global__ void dequantize_block_iq1_m(const void *__restrict__ vx, dst_t
       mmvq_gguf_##tag##_##dst_tag##_plain_short_cuda1(                       \
           const void *__restrict__ vx, const void *__restrict__ vy,            \
           dst_c_type *__restrict__ dst, const int ncols_x, const int nrows_x,  \
-          const int stride_col_y, const int stride_col_dst) {                  \
+          const int stride_col_y, const int stride_col_dst,                    \
+          const int residual) {                                                \
     mmvq_core_impl<dst_c_type, qk_val, qi_val, block_q_t, vdr_val, vec_dot, 1, \
                    1, MMVQ_ROWS_PER_BLOCK_SHORT_ROWS>(                        \
         vx, (const block_q8_1 *)vy, dst, ncols_x, nrows_x, stride_col_y,       \
-        stride_col_dst);                                                       \
+        stride_col_dst, residual);                                             \
   }
 
 #define MMVQ_FUSED_GLU_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, \
@@ -1574,11 +1592,12 @@ static __global__ void dequantize_block_iq1_m(const void *__restrict__ vx, dst_t
           const void *__restrict__ vx_gate, const void *__restrict__ vx_up,    \
           const void *__restrict__ vy, dst_c_type *__restrict__ dst,           \
           const int ncols_x, const int nrows_x, const int stride_col_y,        \
-          const int stride_col_dst, const int activation) {                    \
+          const int stride_col_dst, const int activation,                      \
+          const int residual) {                                                \
     mmvq_core_fused_glu_impl<dst_c_type, qk_val, qi_val, block_q_t, vdr_val,   \
                              vec_dot, ncols>(                                  \
         vx_gate, vx_up, (const block_q8_1 *)vy, dst, ncols_x, nrows_x,         \
-        stride_col_y, stride_col_dst, activation);                             \
+        stride_col_y, stride_col_dst, activation, residual);                   \
   }
 
 #define MMVQ_FUSED_QKV_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, \
@@ -1591,11 +1610,11 @@ static __global__ void dequantize_block_iq1_m(const void *__restrict__ vx, dst_t
           dst_c_type *__restrict__ q_dst, dst_c_type *__restrict__ k_dst,      \
           dst_c_type *__restrict__ v_dst, const int ncols_x,                   \
           const int nrows_q, const int nrows_k, const int nrows_v,             \
-          const int stride_col_y) {                                            \
+          const int stride_col_y, const int residual) {                        \
     mmvq_core_fused_qkv_impl<dst_c_type, qk_val, qi_val, block_q_t, vdr_val,   \
                              vec_dot, ncols>(                                  \
         vx_q, vx_k, vx_v, (const block_q8_1 *)vy, q_dst, k_dst, v_dst,         \
-        ncols_x, nrows_q, nrows_k, nrows_v, stride_col_y);                     \
+        ncols_x, nrows_q, nrows_k, nrows_v, stride_col_y, residual);           \
   }
 
 // A null vx_up runs the plain projection; otherwise gate and up fuse with the activation. `grouped` (several tokens,
@@ -1843,7 +1862,8 @@ static __device__ void mmvq_clusters_impl(const void *__restrict__ vx, const blo
 #define MMVQ_LAUNCHER_PLAIN(tag, dst_tag, dst_c_type)                          \
   extern "C" void launch_mmvq_gguf_##tag##_##dst_tag##_plain(                  \
       const void *vx, const void *vy, void *dst, int ncols_x, int nrows_x,     \
-      int stride_col_y, int stride_col_dst, int b_size, void *stream) {        \
+      int stride_col_y, int stride_col_dst, int b_size, int residual,        \
+      void *stream) {                                                          \
     cudaStream_t s = static_cast<cudaStream_t>(stream);                        \
     if (b_size == 1 && ncols_x <= MMVQ_SHORT_ROW_MAX_COLS) {                   \
       dim3 grid((unsigned int)((nrows_x + MMVQ_ROWS_PER_BLOCK_SHORT_ROWS - 1) / \
@@ -1851,7 +1871,7 @@ static __device__ void mmvq_clusters_impl(const void *__restrict__ vx, const blo
                 1, 1);                                                         \
       mmvq_gguf_##tag##_##dst_tag##_plain_short_cuda1<<<grid, WARP_SIZE, 0, s>>>( \
           vx, vy, (dst_c_type *)dst, ncols_x, nrows_x, stride_col_y,           \
-          stride_col_dst);                                                     \
+          stride_col_dst, residual);                                           \
       return;                                                                  \
     }                                                                          \
     const unsigned int rows_per_block =                                        \
@@ -1872,42 +1892,42 @@ static __device__ void mmvq_clusters_impl(const void *__restrict__ vx, const blo
     case 1:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_plain_cuda1<<<grid, block, 0, s>>>(        \
           vx, vy, (dst_c_type *)dst, ncols_x, nrows_x, stride_col_y,           \
-          stride_col_dst);                                                     \
+          stride_col_dst, residual);                                           \
       break;                                                                   \
     case 2:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_plain_cuda2<<<grid, block, 0, s>>>(        \
           vx, vy, (dst_c_type *)dst, ncols_x, nrows_x, stride_col_y,           \
-          stride_col_dst);                                                     \
+          stride_col_dst, residual);                                           \
       break;                                                                   \
     case 3:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_plain_cuda3<<<grid, block, 0, s>>>(        \
           vx, vy, (dst_c_type *)dst, ncols_x, nrows_x, stride_col_y,           \
-          stride_col_dst);                                                     \
+          stride_col_dst, residual);                                           \
       break;                                                                   \
     case 4:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_plain_cuda4<<<grid, block, 0, s>>>(        \
           vx, vy, (dst_c_type *)dst, ncols_x, nrows_x, stride_col_y,           \
-          stride_col_dst);                                                     \
+          stride_col_dst, residual);                                           \
       break;                                                                   \
     case 5:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_plain_cuda5<<<grid, block, 0, s>>>(        \
           vx, vy, (dst_c_type *)dst, ncols_x, nrows_x, stride_col_y,           \
-          stride_col_dst);                                                     \
+          stride_col_dst, residual);                                           \
       break;                                                                   \
     case 6:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_plain_cuda6<<<grid, block, 0, s>>>(        \
           vx, vy, (dst_c_type *)dst, ncols_x, nrows_x, stride_col_y,           \
-          stride_col_dst);                                                     \
+          stride_col_dst, residual);                                           \
       break;                                                                   \
     case 7:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_plain_cuda7<<<grid, block, 0, s>>>(        \
           vx, vy, (dst_c_type *)dst, ncols_x, nrows_x, stride_col_y,           \
-          stride_col_dst);                                                     \
+          stride_col_dst, residual);                                           \
       break;                                                                   \
     case 8:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_plain_cuda8<<<grid, block, 0, s>>>(        \
           vx, vy, (dst_c_type *)dst, ncols_x, nrows_x, stride_col_y,           \
-          stride_col_dst);                                                     \
+          stride_col_dst, residual);                                           \
       break;                                                                   \
     default:                                                                   \
       break;                                                                   \
@@ -1918,7 +1938,7 @@ static __device__ void mmvq_clusters_impl(const void *__restrict__ vx, const blo
   extern "C" void launch_mmvq_gguf_##tag##_##dst_tag##_fused_glu(              \
       const void *vx_gate, const void *vx_up, const void *vy, void *dst,       \
       int ncols_x, int nrows_x, int stride_col_y, int stride_col_dst,          \
-      int b_size, int activation, void *stream) {                              \
+      int b_size, int activation, int residual, void *stream) {                \
     const unsigned int rows_per_block =                                        \
         (b_size <= 1) ? MMVQ_ROWS_PER_BLOCK_SINGLE_COL_FUSED_GLU              \
                       : ((b_size <= 4) ? 1 : 2);                              \
@@ -1937,42 +1957,42 @@ static __device__ void mmvq_clusters_impl(const void *__restrict__ vx, const blo
     case 1:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_fused_glu_cuda1<<<grid, block, 0, s>>>(    \
           vx_gate, vx_up, vy, (dst_c_type *)dst, ncols_x, nrows_x,             \
-          stride_col_y, stride_col_dst, activation);                           \
+          stride_col_y, stride_col_dst, activation, residual);                 \
       break;                                                                   \
     case 2:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_fused_glu_cuda2<<<grid, block, 0, s>>>(    \
           vx_gate, vx_up, vy, (dst_c_type *)dst, ncols_x, nrows_x,             \
-          stride_col_y, stride_col_dst, activation);                           \
+          stride_col_y, stride_col_dst, activation, residual);                 \
       break;                                                                   \
     case 3:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_fused_glu_cuda3<<<grid, block, 0, s>>>(    \
           vx_gate, vx_up, vy, (dst_c_type *)dst, ncols_x, nrows_x,             \
-          stride_col_y, stride_col_dst, activation);                           \
+          stride_col_y, stride_col_dst, activation, residual);                 \
       break;                                                                   \
     case 4:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_fused_glu_cuda4<<<grid, block, 0, s>>>(    \
           vx_gate, vx_up, vy, (dst_c_type *)dst, ncols_x, nrows_x,             \
-          stride_col_y, stride_col_dst, activation);                           \
+          stride_col_y, stride_col_dst, activation, residual);                 \
       break;                                                                   \
     case 5:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_fused_glu_cuda5<<<grid, block, 0, s>>>(    \
           vx_gate, vx_up, vy, (dst_c_type *)dst, ncols_x, nrows_x,             \
-          stride_col_y, stride_col_dst, activation);                           \
+          stride_col_y, stride_col_dst, activation, residual);                 \
       break;                                                                   \
     case 6:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_fused_glu_cuda6<<<grid, block, 0, s>>>(    \
           vx_gate, vx_up, vy, (dst_c_type *)dst, ncols_x, nrows_x,             \
-          stride_col_y, stride_col_dst, activation);                           \
+          stride_col_y, stride_col_dst, activation, residual);                 \
       break;                                                                   \
     case 7:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_fused_glu_cuda7<<<grid, block, 0, s>>>(    \
           vx_gate, vx_up, vy, (dst_c_type *)dst, ncols_x, nrows_x,             \
-          stride_col_y, stride_col_dst, activation);                           \
+          stride_col_y, stride_col_dst, activation, residual);                 \
       break;                                                                   \
     case 8:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_fused_glu_cuda8<<<grid, block, 0, s>>>(    \
           vx_gate, vx_up, vy, (dst_c_type *)dst, ncols_x, nrows_x,             \
-          stride_col_y, stride_col_dst, activation);                           \
+          stride_col_y, stride_col_dst, activation, residual);                 \
       break;                                                                   \
     default:                                                                   \
       break;                                                                   \
@@ -1983,7 +2003,8 @@ static __device__ void mmvq_clusters_impl(const void *__restrict__ vx, const blo
   extern "C" void launch_mmvq_gguf_##tag##_##dst_tag##_fused_qkv(              \
       const void *vx_q, const void *vx_k, const void *vx_v, const void *vy,    \
       void *q_dst, void *k_dst, void *v_dst, int ncols_x, int nrows_q,         \
-      int nrows_k, int nrows_v, int stride_col_y, int b_size, void *stream) {  \
+      int nrows_k, int nrows_v, int stride_col_y, int b_size, int residual,  \
+      void *stream) {                                                          \
     const unsigned int rows_per_block =                                        \
         (b_size <= 1) ? MMVQ_ROWS_PER_BLOCK_SINGLE_COL_FUSED_QKV : 2;         \
     int max_nrows = nrows_q > nrows_k ? nrows_q : nrows_k;                     \
@@ -2017,49 +2038,49 @@ static __device__ void mmvq_clusters_impl(const void *__restrict__ vx, const blo
       mmvq_gguf_##tag##_##dst_tag##_fused_qkv_cuda1<<<grid, block, 0, s>>>(    \
           vx_q, vx_k, vx_v, vy, (dst_c_type *)q_dst, (dst_c_type *)k_dst,      \
           (dst_c_type *)v_dst, ncols_x, nrows_q, nrows_k, nrows_v,             \
-          stride_col_y);                                                       \
+          stride_col_y, residual);                                             \
       break;                                                                   \
     case 2:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_fused_qkv_cuda2<<<grid, block, 0, s>>>(    \
           vx_q, vx_k, vx_v, vy, (dst_c_type *)q_dst, (dst_c_type *)k_dst,      \
           (dst_c_type *)v_dst, ncols_x, nrows_q, nrows_k, nrows_v,             \
-          stride_col_y);                                                       \
+          stride_col_y, residual);                                             \
       break;                                                                   \
     case 3:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_fused_qkv_cuda3<<<grid, block, 0, s>>>(    \
           vx_q, vx_k, vx_v, vy, (dst_c_type *)q_dst, (dst_c_type *)k_dst,      \
           (dst_c_type *)v_dst, ncols_x, nrows_q, nrows_k, nrows_v,             \
-          stride_col_y);                                                       \
+          stride_col_y, residual);                                             \
       break;                                                                   \
     case 4:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_fused_qkv_cuda4<<<grid, block, 0, s>>>(    \
           vx_q, vx_k, vx_v, vy, (dst_c_type *)q_dst, (dst_c_type *)k_dst,      \
           (dst_c_type *)v_dst, ncols_x, nrows_q, nrows_k, nrows_v,             \
-          stride_col_y);                                                       \
+          stride_col_y, residual);                                             \
       break;                                                                   \
     case 5:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_fused_qkv_cuda5<<<grid, block, 0, s>>>(    \
           vx_q, vx_k, vx_v, vy, (dst_c_type *)q_dst, (dst_c_type *)k_dst,      \
           (dst_c_type *)v_dst, ncols_x, nrows_q, nrows_k, nrows_v,             \
-          stride_col_y);                                                       \
+          stride_col_y, residual);                                             \
       break;                                                                   \
     case 6:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_fused_qkv_cuda6<<<grid, block, 0, s>>>(    \
           vx_q, vx_k, vx_v, vy, (dst_c_type *)q_dst, (dst_c_type *)k_dst,      \
           (dst_c_type *)v_dst, ncols_x, nrows_q, nrows_k, nrows_v,             \
-          stride_col_y);                                                       \
+          stride_col_y, residual);                                             \
       break;                                                                   \
     case 7:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_fused_qkv_cuda7<<<grid, block, 0, s>>>(    \
           vx_q, vx_k, vx_v, vy, (dst_c_type *)q_dst, (dst_c_type *)k_dst,      \
           (dst_c_type *)v_dst, ncols_x, nrows_q, nrows_k, nrows_v,             \
-          stride_col_y);                                                       \
+          stride_col_y, residual);                                             \
       break;                                                                   \
     case 8:                                                                    \
       mmvq_gguf_##tag##_##dst_tag##_fused_qkv_cuda8<<<grid, block, 0, s>>>(    \
           vx_q, vx_k, vx_v, vy, (dst_c_type *)q_dst, (dst_c_type *)k_dst,      \
           (dst_c_type *)v_dst, ncols_x, nrows_q, nrows_k, nrows_v,             \
-          stride_col_y);                                                       \
+          stride_col_y, residual);                                             \
       break;                                                                   \
     default:                                                                   \
       break;                                                                   \

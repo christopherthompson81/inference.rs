@@ -167,6 +167,7 @@ fn build_model_specs(
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
             max_model_len: entry.max_model_len,
+            residual_activations: entry.residual_activations,
             hf_config_overrides: entry.hf_overrides.clone(),
             device_layers: entry.device.device_layers.clone(),
             isq: crate::commands::serve::extract_isq_setting(&model_type),

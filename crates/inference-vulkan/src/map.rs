@@ -246,7 +246,7 @@ impl Recorder<'_> {
         }
         let blocks = Arc::new(Buffer::new(
             map.out.buffer.device(),
-            crate::MatVec::scratch_bytes(1, n),
+            crate::MatVec::scratch_bytes(1, n, false),
         )?);
         let s_off = n / crate::kernels::BLOCK_VALUES * crate::kernels::Q8_WORD_BYTES
             / crate::kernels::Q8_SCALE_BYTES;
@@ -266,7 +266,7 @@ impl Recorder<'_> {
             [threads.div_ceil(THREADS) as u32, 1, 1],
         );
         self.context
-            .remember_quantized(map.out.buffer, map.out.offset, n, &blocks, s_off);
+            .remember_quantized(map.out.buffer, map.out.offset, n, &blocks, s_off, false);
         for buffer in [map.a.buffer, b.buffer, map.out.buffer, &blocks] {
             self.retain(buffer.clone());
         }

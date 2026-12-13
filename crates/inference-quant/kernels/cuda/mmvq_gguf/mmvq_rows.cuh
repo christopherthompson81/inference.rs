@@ -154,7 +154,9 @@ static void launch_mmvq_rows(const void *vx, const void *vy, void *dst, int ncol
 #define MMVQ_ROWS_LAUNCHER(tag, traits, dst_tag, dst_c_type)                                                    \
   extern "C" void launch_mmvq_gguf_##tag##_##dst_tag##_plain(const void *vx, const void *vy, void *dst,        \
                                                             int ncols_x, int nrows_x, int stride_col_y,        \
-                                                            int stride_col_dst, int b_size, void *stream) {   \
+                                                            int stride_col_dst, int b_size, int residual,     \
+                                                            void *stream) {                                   \
+    (void)residual; /* no residual columns on this path */                                                     \
     launch_mmvq_rows<traits, dst_c_type>(vx, vy, dst, ncols_x, nrows_x, stride_col_y, stride_col_dst, b_size,    \
                                          stream);                                                              \
   }

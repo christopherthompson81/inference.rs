@@ -106,6 +106,45 @@ mmvq_gguf_quantize_q8_1_f32(const float *__restrict__ x, void *__restrict__ vy,
   reinterpret_cast<half &>(y[ib].ds.y) = (half)sum;
 }
 
+// Rows past num_rows take each row's residual: its own scale, a zero sum (the main block's sum is the exact one).
+extern "C" __global__ void
+mmvq_gguf_quantize_q8_1_res_f32(const float *__restrict__ x, void *__restrict__ vy,
+                                const int kx, const int kx_padded, const int num_rows) {
+  const int ix = blockDim.x * blockIdx.x + threadIdx.x;
+  if (ix >= kx_padded) {
+    return;
+  }
+  const int iy = blockDim.y * blockIdx.y + threadIdx.y;
+  const int i_padded = iy * kx_padded + ix;
+  const int i_lo = (iy + num_rows) * kx_padded + ix;
+
+  block_q8_1 *y = (block_q8_1 *)vy;
+  const int ib = i_padded / QK8_1;
+  const int ib_lo = i_lo / QK8_1;
+  const int iqs = i_padded % QK8_1;
+
+  const float xi = (ix < kx) ? x[iy * kx + ix] : 0.0f;
+  float amax = warp_reduce_max_f32(fabsf(xi));
+  const float sum = warp_reduce_sum_f32(xi);
+
+  const float d = amax / 127.0f;
+  const int8_t q = (amax == 0.0f) ? 0 : (int8_t)roundf(xi / d);
+  y[ib].qs[iqs] = q;
+
+  const float r = xi - q * __half2float(__float2half(d));
+  const float amax_r = warp_reduce_max_f32(fabsf(r));
+  const float d_r = amax_r / 127.0f;
+  y[ib_lo].qs[iqs] = (amax_r == 0.0f) ? 0 : (int8_t)roundf(r / d_r);
+
+  if (iqs > 0) {
+    return;
+  }
+  reinterpret_cast<half &>(y[ib].ds.x) = (half)d;
+  reinterpret_cast<half &>(y[ib].ds.y) = (half)sum;
+  reinterpret_cast<half &>(y[ib_lo].ds.x) = (half)d_r;
+  reinterpret_cast<half &>(y[ib_lo].ds.y) = (half)0.0f;
+}
+
 // Quantize launchers.
 
 extern "C" void launch_mmvq_gguf_quantize_q8_1_bf16(const void *x, void *vy,
@@ -143,6 +182,18 @@ extern "C" void launch_mmvq_gguf_quantize_q8_1_f32(const void *x, void *vy,
   cudaStream_t s = static_cast<cudaStream_t>(stream);
   mmvq_gguf_quantize_q8_1_f32<<<grid, block, 0, s>>>((const float *)x, vy, kx,
                                                      kx_padded);
+}
+
+extern "C" void launch_mmvq_gguf_quantize_q8_1_res_f32(const void *x, void *vy,
+                                                       int kx, int kx_padded,
+                                                       int num_rows, void *stream) {
+  const int num_blocks_x =
+      (kx_padded + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE;
+  dim3 grid(num_blocks_x, num_rows, 1);
+  dim3 block(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  mmvq_gguf_quantize_q8_1_res_f32<<<grid, block, 0, s>>>((const float *)x, vy, kx,
+                                                         kx_padded, num_rows);
 }
 
 // A grouped MoE matvec's plan from its pairs' expert ids: groups[0] distinct experts, then the experts (ascending),

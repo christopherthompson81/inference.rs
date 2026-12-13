@@ -107,6 +107,7 @@ fn model_runtime_spec(model_type: &ModelType, global: &GlobalOptions) -> Result<
         device: device_spec(model_type, cpu),
         seed: global.seed,
         max_model_len,
+        residual_activations: model_source(model_type).residual_activations,
         isq: extract_isq_setting(model_type),
         paged_attn,
         token_source: Some(global.token_source.to_string()),
@@ -935,17 +936,21 @@ pub(crate) fn extract_quant_flag(model_type: &ModelType) -> Option<String> {
     model_type.quantization().and_then(|q| q.quant.clone())
 }
 
-pub(crate) fn extract_hf_config_settings(
-    model_type: &ModelType,
-) -> (Option<usize>, Option<HfConfigOverrides>) {
-    let model = match model_type {
+fn model_source(model_type: &ModelType) -> &ModelSourceOptions {
+    match model_type {
         ModelType::Auto { model, .. }
         | ModelType::Text { model, .. }
         | ModelType::Multimodal { model, .. }
         | ModelType::Diffusion { model, .. }
         | ModelType::Speech { model, .. }
         | ModelType::Embedding { model, .. } => model,
-    };
+    }
+}
+
+pub(crate) fn extract_hf_config_settings(
+    model_type: &ModelType,
+) -> (Option<usize>, Option<HfConfigOverrides>) {
+    let model = model_source(model_type);
     (model.max_model_len, model.hf_overrides.clone())
 }
 
@@ -1251,6 +1256,7 @@ mod tests {
             dtype: ModelDType::Auto,
             hf_overrides: None,
             max_model_len: None,
+            residual_activations: None,
         }
     }
 

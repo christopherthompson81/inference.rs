@@ -15,7 +15,8 @@ static void instantiate_mmq(float *tmp_fixup, const mmq_args &args,
                         : 64;
   const int nwarps = 256 / warp_size_host;
   const int nbytes_shared =
-      mmq_get_nbytes_shared<type>(mmq_x, mmq_y, cc, warp_size_host, nwarps);
+      mmq_get_nbytes_shared<type>(mmq_x, mmq_y, cc, warp_size_host, nwarps,
+                                  args.y_lo != nullptr);
   const int nty = (args.nrows_x + mmq_y - 1) / mmq_y;
   const int ntx = (args.ncols_max + mmq_x - 1) / mmq_x;
   const int ntzw = args.nchannels_y * args.nsamples_y;
@@ -31,15 +32,16 @@ static void instantiate_mmq(float *tmp_fixup, const mmq_args &args,
   const uint3 channel_ratio_fd = init_fastdiv_values(channel_ratio);
   const uint3 sample_ratio_fd = init_fastdiv_values(sample_ratio);
 
-  CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, mmq_x, false>), nbytes_shared);
-  CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, mmq_x, true>), nbytes_shared);
+  // raised once to the device's opt-in limit: a residual launch's extra y tile may follow a plain one
+  CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, mmq_x, false>), smpbo);
+  CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, mmq_x, true>), smpbo);
 
   if (!args.use_stream_k) {
     const dim3 grid(nty, ntx, ntzw);
     if (args.nrows_x % mmq_y == 0) {
       mul_mat_q<type, mmq_x, false>
           <<<grid, block_dims, nbytes_shared, stream>>>(
-              args.x, args.y, args.ids_dst, args.expert_bounds, args.dst,
+              args.x, args.y, args.y_lo, args.ids_dst, args.expert_bounds, args.dst,
               nullptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
               args.stride_row_x, args.ncols_y, args.nrows_dst, channel_ratio_fd,
               nchannels_y_fd, args.stride_channel_x, args.stride_channel_y,
@@ -48,7 +50,7 @@ static void instantiate_mmq(float *tmp_fixup, const mmq_args &args,
               args.stride_sample_dst, args.type_dst, ntx_fd);
     } else {
       mul_mat_q<type, mmq_x, true><<<grid, block_dims, nbytes_shared, stream>>>(
-          args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nullptr,
+          args.x, args.y, args.y_lo, args.ids_dst, args.expert_bounds, args.dst, nullptr,
           blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x,
           args.ncols_y, args.nrows_dst, channel_ratio_fd, nchannels_y_fd,
           args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
@@ -74,7 +76,7 @@ static void instantiate_mmq(float *tmp_fixup, const mmq_args &args,
   if (args.nrows_x % mmq_y == 0) {
     mul_mat_q<type, mmq_x, false>
         <<<grid_sk, block_dims, nbytes_shared, stream>>>(
-            args.x, args.y, args.ids_dst, args.expert_bounds, args.dst,
+            args.x, args.y, args.y_lo, args.ids_dst, args.expert_bounds, args.dst,
             tmp_fixup, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
             args.stride_row_x, args.ncols_y, args.nrows_dst, channel_ratio_fd,
             nchannels_y_fd, args.stride_channel_x, args.stride_channel_y,
@@ -92,7 +94,7 @@ static void instantiate_mmq(float *tmp_fixup, const mmq_args &args,
   } else {
     mul_mat_q<type, mmq_x, true>
         <<<grid_sk, block_dims, nbytes_shared, stream>>>(
-            args.x, args.y, args.ids_dst, args.expert_bounds, args.dst,
+            args.x, args.y, args.y_lo, args.ids_dst, args.expert_bounds, args.dst,
             tmp_fixup, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
             args.stride_row_x, args.ncols_y, args.nrows_dst, channel_ratio_fd,
             nchannels_y_fd, args.stride_channel_x, args.stride_channel_y,
@@ -142,7 +144,8 @@ static void launch_mmq_case(float *tmp_fixup, const mmq_args &args,
     if (mmq_x % granularity != 0)
       continue;
     const size_t nbs =
-        mmq_get_nbytes_shared<type>(mmq_x, mmq_y, cc, warp_size_host, nwarps);
+        mmq_get_nbytes_shared<type>(mmq_x, mmq_y, cc, warp_size_host, nwarps,
+                                  args.y_lo != nullptr);
     if (nbs > smpbo)
       continue;
     const int ntiles_x = (ncols_opt + mmq_x - 1) / mmq_x;
@@ -225,7 +228,7 @@ static void launch_mmq_case(float *tmp_fixup, const mmq_args &args,
 template <ggml_type type>
 static void
 launch_mmq_gguf(void *tmp_fixup_ptr, const void *x, const void *y_q8_1_mmq,
-                void *dst, int64_t ncols_x, int64_t nrows_x, int64_t ncols_y,
+                const void *y_lo, void *dst, int64_t ncols_x, int64_t nrows_x, int64_t ncols_y,
                 int64_t stride_row_x, int64_t stride_col_dst, int cc, int nsm,
                 int64_t smpbo, int warp_size_host, int type_dst, void *stream) {
 
@@ -257,7 +260,8 @@ launch_mmq_gguf(void *tmp_fixup_ptr, const void *x, const void *y_q8_1_mmq,
                          0,
                          0,
                          use_stream_k,
-                         ncols_y};
+                         ncols_y,
+                         (const int *)y_lo};
 
   launch_mmq_case<type>((float *)tmp_fixup_ptr, args, (cudaStream_t)stream, cc,
                         nsm, smpbo, warp_size_host);
@@ -265,11 +269,13 @@ launch_mmq_gguf(void *tmp_fixup_ptr, const void *x, const void *y_q8_1_mmq,
 
 #define DEFINE_MMQ_GGUF_INSTANCE(name, type)                                   \
   extern "C" void launch_mmq_gguf_##name(                                      \
-      void *tmp_fixup_ptr, const void *x, const void *y_q8_1_mmq, void *dst,   \
-      int64_t ncols_x, int64_t nrows_x, int64_t ncols_y, int64_t stride_row_x, \
-      int64_t stride_col_dst, int cc, int nsm, int64_t smpbo,                  \
-      int warp_size_host, int type_dst, void *stream) {                        \
-    launch_mmq_gguf<type>(tmp_fixup_ptr, x, y_q8_1_mmq, dst, ncols_x, nrows_x, \
+      void *tmp_fixup_ptr, const void *x, const void *y_q8_1_mmq,              \
+      const void *y_lo, void *dst, int64_t ncols_x, int64_t nrows_x,           \
+      int64_t ncols_y, int64_t stride_row_x, int64_t stride_col_dst, int cc,   \
+      int nsm, int64_t smpbo, int warp_size_host, int type_dst,                \
+      void *stream) {                                                          \
+    launch_mmq_gguf<type>(tmp_fixup_ptr, x, y_q8_1_mmq, y_lo, dst, ncols_x,    \
+                          nrows_x,                                             \
                           ncols_y, stride_row_x, stride_col_dst, cc, nsm,      \
                           smpbo, warp_size_host, type_dst, stream);            \
   }                                                                            \

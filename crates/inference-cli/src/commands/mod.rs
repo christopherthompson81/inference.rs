@@ -109,6 +109,7 @@ mod tests {
                 dtype: ModelDType::Auto,
                 hf_overrides: None,
                 max_model_len: None,
+                residual_activations: None,
             },
             format: FormatOptions::default(),
             adapter,

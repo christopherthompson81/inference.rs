@@ -33,6 +33,8 @@ const HOST_DEVICE: &str = "cpu";
 const GGUF_EXTENSION: &str = "gguf";
 // a KLD base's chunks are 512 tokens by default; the paged cache a quantized-cache score runs through takes a few
 const KLD_PAGED_CONTEXT: usize = 4096;
+// tokens past a chunk's the paged cache is sized for: the planner's context comes out a block short of what it is asked
+const KLD_PAGED_SLACK: usize = 64;
 const REPORT_HESSIANS_ENV: &str = "INFERENCE_GPTQ_REPORT_HESSIANS";
 // the Hessian directory a scoring run names but never writes
 const KLD_SCRATCH_DIR: &str = "inference-kld";
@@ -448,14 +450,19 @@ async fn run_kld_resident(options: KldOptions, global: GlobalOptions) -> Result<
     };
     use inference_api::operations::TokenizeRequest;
     initialize_logging();
-    let model = resolve_model_source(
-        bf16_model(options.model_id, None),
-        &global.token_source,
-        false,
-        QuantPolicy::GgufInput,
-    )
-    .await?
-    .model;
+    // the dtype the engine serves in: a Vulkan cache holds f16, not BF16
+    let mut model = bf16_model(options.model_id, None);
+    if let ModelSelected::GGUF { dtype, .. } | ModelSelected::Run { dtype, .. } = &mut model {
+        *dtype = inference_api::engine::ModelDType::Auto;
+    }
+    let model = resolve_model_source(model, &global.token_source, false, QuantPolicy::GgufInput)
+        .await?
+        .model;
+    // a chunk's tokens: the base's when scoring against one
+    let n_ctx = match &options.text {
+        Some(_) => options.ctx,
+        None => KldBase::open(&options.kld_base)?.n_ctx,
+    };
     let spec = EngineSpec {
         model: Some(model),
         model_id: None,
@@ -466,11 +473,14 @@ async fn run_kld_resident(options: KldOptions, global: GlobalOptions) -> Result<
             // what is measured, then sized for a chunk
             paged_attn: Some(options.cache_type.is_some()),
             paged_cache: inference_api::engine::PagedCacheSpec {
-                context_len: options.cache_type.map(|_| KLD_PAGED_CONTEXT),
+                context_len: options
+                    .cache_type
+                    .map(|_| (n_ctx + KLD_PAGED_SLACK).max(KLD_PAGED_CONTEXT)),
                 cache_type: options.cache_type.unwrap_or_default(),
                 ..Default::default()
             },
             token_source: Some(global.token_source.to_string()),
+            device: options.device.clone(),
             ..Default::default()
         },
         ..Default::default()
@@ -489,19 +499,17 @@ async fn run_kld_resident(options: KldOptions, global: GlobalOptions) -> Result<
         .tokens
         .first()
         .copied();
+    // the base's records (each chunk's second half) encoded where the head computes them, so no chunk's full logits
+    // are held: at a 262K vocabulary a 16K chunk's are 17 GB
     let score = |tokens: Vec<u32>,
                  reference: Option<inference_api::engine_logits::LogitsReference>| {
         PromptLogitsRequest {
             model: None,
             prompt: PromptInput::Tokens(tokens),
-            output: if reference.is_some() {
-                LogitsOutput::Logprobs
-            } else {
-                LogitsOutput::Logits
-            },
+            output: LogitsOutput::Logprobs,
             audio: Vec::new(),
+            record_from: reference.is_none().then_some(n_ctx / 2),
             reference,
-            record_from: None,
         }
     };
     let chunk_of = |chunk: &[u32]| {
@@ -533,9 +541,9 @@ async fn run_kld_resident(options: KldOptions, global: GlobalOptions) -> Result<
                 .await
                 .map_err(anyhow::Error::msg)?;
             let vocab = scored.vocab_size;
-            let logits = scored
-                .logits
-                .ok_or_else(|| anyhow::anyhow!("prompt scoring returned no logits"))?;
+            let records = scored
+                .records
+                .ok_or_else(|| anyhow::anyhow!("prompt scoring returned no records"))?;
             let writer = match &mut writer {
                 Some(writer) => writer,
                 None => writer.insert(KldBaseWriter::create(
@@ -545,9 +553,7 @@ async fn run_kld_resident(options: KldOptions, global: GlobalOptions) -> Result<
                     tokens,
                 )?),
             };
-            // the second half's rows but the last, each predicting the token after it
-            let first = options.ctx / 2;
-            writer.write_chunk(&logits[first * vocab..(options.ctx - 1) * vocab])?;
+            writer.write_records(&records)?;
         }
         writer.expect("at least one chunk").finish()?;
         info!(
@@ -1067,6 +1073,7 @@ fn as_model_type(model_type: &QuantizeModelType) -> ModelType {
             dtype: model.dtype,
             hf_overrides: None,
             max_model_len: None,
+            residual_activations: None,
         };
     let quantization =
         |options: &QuantizeQuantizationOptions, quant: Option<String>| QuantizationOptions {
@@ -1141,6 +1148,7 @@ fn as_model_type(model_type: &QuantizeModelType) -> ModelType {
                 dtype: model.dtype,
                 hf_overrides: None,
                 max_model_len: None,
+                residual_activations: None,
             },
             format: FormatOptions::default(),
             quantization: quantization(options, None),

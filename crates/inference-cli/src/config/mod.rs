@@ -101,6 +101,9 @@ pub struct ModelEntry {
     pub hf_overrides: Option<inference_api::engine::HfConfigOverrides>,
     #[serde(default)]
     pub max_model_len: Option<usize>,
+    /// Residual activation blocks for quantized matmuls forced on or off; unset leaves it to the model.
+    #[serde(default)]
+    pub residual_activations: Option<bool>,
     /// Sequences this model serves at once, in place of `[runtime] max_seqs`.
     #[serde(default)]
     pub max_seqs: Option<usize>,
@@ -279,6 +282,7 @@ impl ModelEntry {
             dtype: self.dtype,
             hf_overrides: self.hf_overrides.clone(),
             max_model_len: self.max_model_len,
+            residual_activations: self.residual_activations,
         };
 
         let device = self.device.to_device_options(cpu);

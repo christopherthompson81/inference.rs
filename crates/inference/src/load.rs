@@ -382,6 +382,12 @@ macro_rules! load_options_methods {
             self
         }
 
+        /// Forces residual activation blocks for quantized matmuls on or off, in place of the model's own choice.
+        pub fn with_residual_activations(mut self, residual_activations: bool) -> Self {
+            self.options.runtime.residual_activations = Some(residual_activations);
+            self
+        }
+
         /// MoE experts (GGUF or EXL3, on CUDA) stay in host memory with this many per layer cached on the GPU.
         pub fn with_moe_expert_cache(mut self, experts: usize) -> Self {
             self.options.runtime.moe_expert_cache = Some(experts);

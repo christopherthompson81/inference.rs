@@ -1329,7 +1329,28 @@ impl DecoderPipeline {
     }
 
     /// Captures after one eager warmup; live calls roll it back so the first replay is canonical.
+    // the capture bakes the model's activation precision into the graph
     fn capture_cuda_decode_graph_step(
+        &self,
+        state: &mut CudaDecodeGraphState,
+        key: CudaDecodeGraphKey,
+        step: &CudaGraphDecodeStep,
+        inputs: CudaDecodeGraphCaptureInputs<'_>,
+        rollback_live_state: bool,
+    ) -> inference_tensor::Result<Tensor> {
+        let residual = self.core.metadata.residual_activations;
+        inference_tensor::residual::with_residual_activations(residual, || {
+            self.capture_cuda_decode_graph_step_scoped(
+                state,
+                key,
+                step,
+                inputs,
+                rollback_live_state,
+            )
+        })
+    }
+
+    fn capture_cuda_decode_graph_step_scoped(
         &self,
         state: &mut CudaDecodeGraphState,
         key: CudaDecodeGraphKey,
@@ -1741,177 +1762,183 @@ impl Pipeline for DecoderPipeline {
         inputs: Box<dyn Any>,
         return_raw_logits: bool,
     ) -> inference_tensor::Result<ForwardStepResult> {
-        // offloaded MoE layers ring a host thread this wakes; a replayed graph never runs their code
-        #[cfg(feature = "cuda")]
-        inference_nn::moe::offload_activity();
-        let StepInputs {
-            input_ids,
-            seqlen_offsets,
-            context_lens,
-            position_ids,
-            pixel_values,
-            model_specific_args,
-            paged_attn_meta,
-            flash_meta,
-            recurrent_batch_kind,
-            adapter_leases,
-            token_window,
-            switch_slots,
-        } = StepInputs::from_processor_output(&self.model, inputs);
-        let lora_execution = match (&self.core.switch_adapters, &switch_slots) {
-            (Some(adapters), Some(slots)) => adapters.execution(slots)?,
-            _ => super::resolve_lora_execution(
-                self.core.dynamic_lora.as_deref(),
+        let residual = self.core.metadata.residual_activations;
+        inference_tensor::residual::with_residual_activations(residual, || {
+            // offloaded MoE layers ring a host thread this wakes; a replayed graph never runs their code
+            #[cfg(feature = "cuda")]
+            inference_nn::moe::offload_activity();
+            let StepInputs {
+                input_ids,
+                seqlen_offsets,
+                context_lens,
+                position_ids,
+                pixel_values,
+                model_specific_args,
+                paged_attn_meta,
+                flash_meta,
+                recurrent_batch_kind,
+                adapter_leases,
+                token_window,
+                switch_slots,
+            } = StepInputs::from_processor_output(&self.model, inputs);
+            let lora_execution = match (&self.core.switch_adapters, &switch_slots) {
+                (Some(adapters), Some(slots)) => adapters.execution(slots)?,
+                _ => super::resolve_lora_execution(
+                    self.core.dynamic_lora.as_deref(),
+                    &input_ids,
+                    paged_attn_meta.as_ref(),
+                    &flash_meta,
+                    &adapter_leases,
+                )?,
+            };
+            let metadata = self.get_metadata();
+            let paged_attn_meta = match (&metadata.cache_engine, &paged_attn_meta) {
+                (Some(engine), Some(meta)) => Some((engine.get_kv_cache().clone(), meta)),
+                (Some(_), None) => {
+                    // This can happen if Rust-side user code is wrong
+                    inference_tensor::bail!(
+                        "Forward step expected a PagedAttention input metadata. This was not provided, please ensure that the scheduler config is correctly configured for PagedAttention."
+                    )
+                }
+                (None, Some(_)) => {
+                    // This should never happen but we handle it anyway
+                    inference_tensor::bail!(
+                        "Forward step got a PagedAttention input metadata but there is no cache engine. Please raise an issue."
+                    )
+                }
+                (None, None) => None,
+            };
+            let recurrent_batch_kind = self.recurrent_batch_kind(
                 &input_ids,
-                paged_attn_meta.as_ref(),
-                &flash_meta,
-                &adapter_leases,
-            )?,
-        };
-        let metadata = self.get_metadata();
-        let paged_attn_meta = match (&metadata.cache_engine, &paged_attn_meta) {
-            (Some(engine), Some(meta)) => Some((engine.get_kv_cache().clone(), meta)),
-            (Some(_), None) => {
-                // This can happen if Rust-side user code is wrong
-                inference_tensor::bail!(
-                    "Forward step expected a PagedAttention input metadata. This was not provided, please ensure that the scheduler config is correctly configured for PagedAttention."
-                )
-            }
-            (None, Some(_)) => {
-                // This should never happen but we handle it anyway
-                inference_tensor::bail!(
-                    "Forward step got a PagedAttention input metadata but there is no cache engine. Please raise an issue."
-                )
-            }
-            (None, None) => None,
-        };
-        let recurrent_batch_kind = self.recurrent_batch_kind(
-            &input_ids,
-            paged_attn_meta.as_ref().map(|(_, meta)| *meta),
-            recurrent_batch_kind,
-        )?;
-        if self.model.has_speculative_proposer() {
-            *self
-                .last_prompt_attention
-                .lock()
-                .expect("prompt attention mutex poisoned") = paged_attn_meta
-                .as_ref()
-                .filter(|(_, meta)| meta.is_first_prompt_chunk || meta.num_cached_tokens.is_some())
-                .map(|(_, meta)| ((*meta).clone(), flash_meta.clone()));
-        }
-        #[cfg(feature = "cuda")]
-        let mut cuda_graph_eager_fallback = None;
-        #[cfg(feature = "cuda")]
-        if lora_execution.is_none() && !return_raw_logits && pixel_values.is_none() {
-            match self.try_cuda_decode_graph_forward(CudaDecodeGraphForwardInput {
-                input_ids: &input_ids,
-                seqlen_offsets: &seqlen_offsets,
-                context_lens: &context_lens,
-                position_ids: &position_ids,
-                paged_attn_meta: paged_attn_meta.as_ref().map(|(a, b)| (a.clone(), *b)),
-                flash_meta: &flash_meta,
-                model_specific_args: model_specific_args.as_deref(),
+                paged_attn_meta.as_ref().map(|(_, meta)| *meta),
                 recurrent_batch_kind,
-                token_window: token_window.as_ref(),
-            }) {
-                Ok(Some(replay)) => {
-                    return Ok(ForwardStepResult::device_decode(
-                        ForwardInputsResult::CausalGeneration {
-                            logits: replay.logits,
-                        },
-                        replay.launch.map(super::execution::DecodeLaunch::Cuda),
-                    ));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    if !disable_cuda_decode_graph(
-                        &self.core.cuda_decode_graph,
-                        self.model.cache(),
-                        &err,
-                    ) {
-                        return Err(err);
+            )?;
+            if self.model.has_speculative_proposer() {
+                *self
+                    .last_prompt_attention
+                    .lock()
+                    .expect("prompt attention mutex poisoned") = paged_attn_meta
+                    .as_ref()
+                    .filter(|(_, meta)| {
+                        meta.is_first_prompt_chunk || meta.num_cached_tokens.is_some()
+                    })
+                    .map(|(_, meta)| ((*meta).clone(), flash_meta.clone()));
+            }
+            #[cfg(feature = "cuda")]
+            let mut cuda_graph_eager_fallback = None;
+            #[cfg(feature = "cuda")]
+            if lora_execution.is_none() && !return_raw_logits && pixel_values.is_none() {
+                match self.try_cuda_decode_graph_forward(CudaDecodeGraphForwardInput {
+                    input_ids: &input_ids,
+                    seqlen_offsets: &seqlen_offsets,
+                    context_lens: &context_lens,
+                    position_ids: &position_ids,
+                    paged_attn_meta: paged_attn_meta.as_ref().map(|(a, b)| (a.clone(), *b)),
+                    flash_meta: &flash_meta,
+                    model_specific_args: model_specific_args.as_deref(),
+                    recurrent_batch_kind,
+                    token_window: token_window.as_ref(),
+                }) {
+                    Ok(Some(replay)) => {
+                        return Ok(ForwardStepResult::device_decode(
+                            ForwardInputsResult::CausalGeneration {
+                                logits: replay.logits,
+                            },
+                            replay.launch.map(super::execution::DecodeLaunch::Cuda),
+                        ));
                     }
-                    cuda_graph_eager_fallback = Some(CudaGraphEventGuard::new(
-                        CudaGraphComponent::Target,
-                        CudaGraphEvent::EagerFallback,
-                    ));
+                    Ok(None) => {}
+                    Err(err) => {
+                        if !disable_cuda_decode_graph(
+                            &self.core.cuda_decode_graph,
+                            self.model.cache(),
+                            &err,
+                        ) {
+                            return Err(err);
+                        }
+                        cuda_graph_eager_fallback = Some(CudaGraphEventGuard::new(
+                            CudaGraphComponent::Target,
+                            CudaGraphEvent::EagerFallback,
+                        ));
+                    }
                 }
             }
-        }
-        #[cfg(feature = "vulkan")]
-        if lora_execution.is_none()
-            && !return_raw_logits
-            && pixel_values.is_none()
-            && self
-                .model
-                .supports_decode_graphs(model_specific_args.as_deref())
-            && let Some((kv_cache, metadata)) = &paged_attn_meta
-            && let Some((logits, launch)) = self.try_vulkan_decode_replay(VulkanReplayInput {
-                input_ids: &input_ids,
-                seqlen_offsets: &seqlen_offsets,
-                context_lens: &context_lens,
-                position_ids: &position_ids,
-                kv_cache: kv_cache.as_slice(),
-                metadata,
-                flash_meta: &flash_meta,
-                recurrent_batch_kind,
-                token_window: token_window.as_ref(),
-            })?
-        {
-            return Ok(ForwardStepResult::device_decode(
-                ForwardInputsResult::CausalGeneration { logits },
-                launch.map(super::execution::DecodeLaunch::Vulkan),
-            ));
-        }
-        let paged_attn_meta = paged_attn_meta
-            .map(|(kv_cache, metadata)| {
-                metadata
-                    .materialize_decode_tensors()
-                    .map(|metadata| (kv_cache, metadata))
-            })
-            .transpose()
-            .map_err(inference_tensor::Error::msg)?;
-        let mut ctx = ModelForwardContext::new(
-            &seqlen_offsets,
-            &context_lens,
-            &position_ids,
-            paged_attn_meta
-                .as_ref()
-                .map(|(kv_cache, meta)| (kv_cache.as_slice(), meta)),
-            &flash_meta,
-        )
-        .with_recurrent_cache(self.model.cache(), recurrent_batch_kind)
-        .with_token_window(token_window.as_ref());
-        let eager_result = inference_quant::with_lora_execution(lora_execution, || {
-            self.model
-                .forward(&input_ids, pixel_values, model_specific_args, &mut ctx)
-        });
-        #[cfg(feature = "cuda")]
-        if eager_result.is_ok()
-            && let Some(graph_event) = cuda_graph_eager_fallback.take()
-        {
-            graph_event.success();
-        }
-        let logits = eager_result?;
-        if let Some(model) = self.model.multimodal()
-            && model.is_block_diffusion()
-            && !return_raw_logits
-        {
-            return Ok(ForwardStepResult::eager(
-                ForwardInputsResult::BlockGeneration {
-                    token_blocks: logits
-                        .to_dtype(inference_tensor::DType::U32)?
-                        .to_vec2::<u32>()?,
-                    denoise_time: model.take_block_denoise_time().unwrap_or_default(),
-                },
-            ));
-        }
-        let output = if return_raw_logits {
-            ForwardInputsResult::RawLogits { logits }
-        } else {
-            ForwardInputsResult::CausalGeneration { logits }
-        };
-        Ok(ForwardStepResult::eager(output))
+            #[cfg(feature = "vulkan")]
+            if lora_execution.is_none()
+                && !return_raw_logits
+                && pixel_values.is_none()
+                && self
+                    .model
+                    .supports_decode_graphs(model_specific_args.as_deref())
+                && let Some((kv_cache, metadata)) = &paged_attn_meta
+                && let Some((logits, launch)) =
+                    self.try_vulkan_decode_replay(VulkanReplayInput {
+                        input_ids: &input_ids,
+                        seqlen_offsets: &seqlen_offsets,
+                        context_lens: &context_lens,
+                        position_ids: &position_ids,
+                        kv_cache: kv_cache.as_slice(),
+                        metadata,
+                        flash_meta: &flash_meta,
+                        recurrent_batch_kind,
+                        token_window: token_window.as_ref(),
+                    })?
+            {
+                return Ok(ForwardStepResult::device_decode(
+                    ForwardInputsResult::CausalGeneration { logits },
+                    launch.map(super::execution::DecodeLaunch::Vulkan),
+                ));
+            }
+            let paged_attn_meta = paged_attn_meta
+                .map(|(kv_cache, metadata)| {
+                    metadata
+                        .materialize_decode_tensors()
+                        .map(|metadata| (kv_cache, metadata))
+                })
+                .transpose()
+                .map_err(inference_tensor::Error::msg)?;
+            let mut ctx = ModelForwardContext::new(
+                &seqlen_offsets,
+                &context_lens,
+                &position_ids,
+                paged_attn_meta
+                    .as_ref()
+                    .map(|(kv_cache, meta)| (kv_cache.as_slice(), meta)),
+                &flash_meta,
+            )
+            .with_recurrent_cache(self.model.cache(), recurrent_batch_kind)
+            .with_token_window(token_window.as_ref());
+            let eager_result = inference_quant::with_lora_execution(lora_execution, || {
+                self.model
+                    .forward(&input_ids, pixel_values, model_specific_args, &mut ctx)
+            });
+            #[cfg(feature = "cuda")]
+            if eager_result.is_ok()
+                && let Some(graph_event) = cuda_graph_eager_fallback.take()
+            {
+                graph_event.success();
+            }
+            let logits = eager_result?;
+            if let Some(model) = self.model.multimodal()
+                && model.is_block_diffusion()
+                && !return_raw_logits
+            {
+                return Ok(ForwardStepResult::eager(
+                    ForwardInputsResult::BlockGeneration {
+                        token_blocks: logits
+                            .to_dtype(inference_tensor::DType::U32)?
+                            .to_vec2::<u32>()?,
+                        denoise_time: model.take_block_denoise_time().unwrap_or_default(),
+                    },
+                ));
+            }
+            let output = if return_raw_logits {
+                ForwardInputsResult::RawLogits { logits }
+            } else {
+                ForwardInputsResult::CausalGeneration { logits }
+            };
+            Ok(ForwardStepResult::eager(output))
+        })
     }
 
     #[cfg(device_decode)]

@@ -619,6 +619,7 @@ impl ModelManager {
             chat_template: None,
             jinja_explicit: None,
             max_model_len: None,
+            residual_activations: None,
             hf_config_overrides: inference_core::HfConfigOverrides::with_loop(
                 None,
                 request.loop_guidance_logits == Some(true),

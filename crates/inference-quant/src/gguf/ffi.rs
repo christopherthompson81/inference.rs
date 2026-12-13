@@ -638,6 +638,14 @@ inference_tensor::kernel_library! {
         );
 
         /// F32 -> Q8_1 quantize
+        pub fn launch_mmvq_gguf_quantize_q8_1_res_f32(
+            x: *const c_void,
+            vy: *mut c_void,
+            kx: i32,
+            kx_padded: i32,
+            num_rows: i32,
+            stream: *mut c_void,
+        );
         pub fn launch_mmvq_gguf_quantize_q8_1_f32(
             x: *const c_void,
             vy: *mut c_void,
@@ -673,6 +681,96 @@ inference_tensor::kernel_library! {
         // MMQ (prompt) kernels
 
         // MMQ quantize launchers (f32 -> block_q8_1_mmq)
+        pub fn launch_mmq_quantize_glu_q8_1_res_D4(
+            gate: *const c_void,
+            up: *const c_void,
+            ids: *const i32,
+            vy: *mut c_void,
+            vy_lo: *mut c_void,
+            type_x: i32,
+            ne00: i64,
+            s01: i64,
+            ne0: i64,
+            ne1: i64,
+            activation: i32,
+            stream: *mut c_void,
+        );
+        pub fn launch_mmq_quantize_glu_q8_1_res_DS4(
+            gate: *const c_void,
+            up: *const c_void,
+            ids: *const i32,
+            vy: *mut c_void,
+            vy_lo: *mut c_void,
+            type_x: i32,
+            ne00: i64,
+            s01: i64,
+            ne0: i64,
+            ne1: i64,
+            activation: i32,
+            stream: *mut c_void,
+        );
+        pub fn launch_mmq_quantize_glu_q8_1_res_D2S6(
+            gate: *const c_void,
+            up: *const c_void,
+            ids: *const i32,
+            vy: *mut c_void,
+            vy_lo: *mut c_void,
+            type_x: i32,
+            ne00: i64,
+            s01: i64,
+            ne0: i64,
+            ne1: i64,
+            activation: i32,
+            stream: *mut c_void,
+        );
+        pub fn launch_mmq_quantize_q8_1_res_D4(
+            x: *const c_void,
+            ids: *const i32,
+            vy: *mut c_void,
+            vy_lo: *mut c_void,
+            type_x: i32,
+            ne00: i64,
+            s01: i64,
+            s02: i64,
+            s03: i64,
+            ne0: i64,
+            ne1: i64,
+            ne2: i64,
+            ne3: i64,
+            stream: *mut c_void,
+        );
+        pub fn launch_mmq_quantize_q8_1_res_DS4(
+            x: *const c_void,
+            ids: *const i32,
+            vy: *mut c_void,
+            vy_lo: *mut c_void,
+            type_x: i32,
+            ne00: i64,
+            s01: i64,
+            s02: i64,
+            s03: i64,
+            ne0: i64,
+            ne1: i64,
+            ne2: i64,
+            ne3: i64,
+            stream: *mut c_void,
+        );
+        pub fn launch_mmq_quantize_q8_1_res_D2S6(
+            x: *const c_void,
+            ids: *const i32,
+            vy: *mut c_void,
+            vy_lo: *mut c_void,
+            type_x: i32,
+            ne00: i64,
+            s01: i64,
+            s02: i64,
+            s03: i64,
+            ne0: i64,
+            ne1: i64,
+            ne2: i64,
+            ne3: i64,
+            stream: *mut c_void,
+        );
         pub fn launch_mmq_quantize_q8_1_D4(
             x: *const c_void,
             ids: *const i32,
@@ -886,6 +984,7 @@ macro_rules! gguf_type_library {
                             stride_col_y: i32,
                             stride_col_dst: i32,
                             b_size: i32,
+                            residual: i32,
                             stream: *mut c_void,
                         );
                         pub fn [<launch_mmvq_gguf_ $t _f16_plain>](
@@ -897,6 +996,7 @@ macro_rules! gguf_type_library {
                             stride_col_y: i32,
                             stride_col_dst: i32,
                             b_size: i32,
+                            residual: i32,
                             stream: *mut c_void,
                         );
                         pub fn [<launch_mmvq_gguf_ $t _f32_plain>](
@@ -908,6 +1008,7 @@ macro_rules! gguf_type_library {
                             stride_col_y: i32,
                             stride_col_dst: i32,
                             b_size: i32,
+                            residual: i32,
                             stream: *mut c_void,
                         );
                         pub fn [<launch_mmvq_gguf_ $t _moe>](
@@ -950,6 +1051,7 @@ macro_rules! gguf_mmq_type_library {
                     tmp_fixup: *mut c_void,
                     x: *const c_void,
                     y: *const c_void,
+                    y_lo: *const c_void,
                     dst: *mut c_void,
                     ncols_x: i64,
                     nrows_x: i64,
@@ -1127,6 +1229,7 @@ macro_rules! gguf_standard_type {
                 tmp_fixup: *mut c_void,
                 x: *const c_void,
                 y: *const c_void,
+                y_lo: *const c_void,
                 dst: *mut c_void,
                 ncols_x: i64,
                 nrows_x: i64,
@@ -1215,6 +1318,7 @@ macro_rules! gguf_standard_type {
                 tmp_fixup: *mut c_void,
                 x: *const c_void,
                 y: *const c_void,
+                y_lo: *const c_void,
                 dst: *mut c_void,
                 ncols_x: i64,
                 nrows_x: i64,
@@ -1283,6 +1387,7 @@ macro_rules! gguf_standard_type {
                     stride_col_dst: i32,
                     b_size: i32,
                     activation: i32,
+                    residual: i32,
                     stream: *mut c_void,
                 );
                 pub fn [<launch_mmvq_gguf_ $t _f16_fused_glu>](
@@ -1296,6 +1401,7 @@ macro_rules! gguf_standard_type {
                     stride_col_dst: i32,
                     b_size: i32,
                     activation: i32,
+                    residual: i32,
                     stream: *mut c_void,
                 );
                 pub fn [<launch_mmvq_gguf_ $t _f32_fused_glu>](
@@ -1309,6 +1415,7 @@ macro_rules! gguf_standard_type {
                     stride_col_dst: i32,
                     b_size: i32,
                     activation: i32,
+                    residual: i32,
                     stream: *mut c_void,
                 );
                 pub fn [<launch_mmvq_gguf_ $t _bf16_fused_qkv>](
@@ -1325,6 +1432,7 @@ macro_rules! gguf_standard_type {
                     nrows_v: i32,
                     stride_col_y: i32,
                     b_size: i32,
+                    residual: i32,
                     stream: *mut c_void,
                 );
                 pub fn [<launch_mmvq_gguf_ $t _f16_fused_qkv>](
@@ -1341,6 +1449,7 @@ macro_rules! gguf_standard_type {
                     nrows_v: i32,
                     stride_col_y: i32,
                     b_size: i32,
+                    residual: i32,
                     stream: *mut c_void,
                 );
                 pub fn [<launch_mmvq_gguf_ $t _f32_fused_qkv>](
@@ -1357,6 +1466,7 @@ macro_rules! gguf_standard_type {
                     nrows_v: i32,
                     stride_col_y: i32,
                     b_size: i32,
+                    residual: i32,
                     stream: *mut c_void,
                 );
             }
@@ -1451,6 +1561,7 @@ macro_rules! gguf_iq_tc_types {
                     tmp_fixup_ptr: *mut c_void,
                     x: *const c_void,
                     y_q8_1_mmq: *const c_void,
+                    y_lo: *const c_void,
                     dst: *mut c_void,
                     ncols_x: i64,
                     nrows_x: i64,
@@ -1586,6 +1697,7 @@ gguf_mmq_type_library! {
         tmp_fixup: *mut c_void,
         x: *const c_void,
         y: *const c_void,
+        y_lo: *const c_void,
         dst: *mut c_void,
         ncols_x: i64,
         nrows_x: i64,

@@ -663,6 +663,11 @@ impl KldBaseWriter {
         Ok(())
     }
 
+    /// One chunk's records, already encoded (a prompt scoring's `records`).
+    pub fn write_records(&mut self, records: &[u8]) -> Result<()> {
+        Ok(self.writer.write_all(records)?)
+    }
+
     pub fn finish(mut self) -> Result<()> {
         Ok(self.writer.flush()?)
     }

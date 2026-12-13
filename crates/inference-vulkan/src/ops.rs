@@ -692,7 +692,7 @@ impl Recorder<'_> {
         } = *op;
         let blocks = Arc::new(Buffer::new(
             out.0.device(),
-            crate::MatVec::scratch_bytes(rows, cols),
+            crate::MatVec::scratch_bytes(rows, cols, false),
         )?);
         let s_off = rows * cols / crate::kernels::BLOCK_VALUES * crate::kernels::Q8_WORD_BYTES
             / crate::kernels::Q8_SCALE_BYTES;
@@ -724,7 +724,7 @@ impl Recorder<'_> {
             [rows as u32, 1, 1],
         );
         self.context
-            .remember_quantized(out.0, out.1, rows * cols, &blocks, s_off);
+            .remember_quantized(out.0, out.1, rows * cols, &blocks, s_off, false);
         for buffer in [x.0, alpha.0, out.0, &blocks, r.0, sum.0] {
             self.retain(buffer.clone());
         }
@@ -1092,7 +1092,7 @@ impl Recorder<'_> {
         {
             let blocks = Arc::new(Buffer::new(
                 op.out.device(),
-                crate::MatVec::scratch_bytes(1, n),
+                crate::MatVec::scratch_bytes(1, n, false),
             )?);
             let s_off = n / crate::kernels::BLOCK_VALUES * crate::kernels::Q8_WORD_BYTES
                 / crate::kernels::Q8_SCALE_BYTES;
@@ -1106,7 +1106,7 @@ impl Recorder<'_> {
                 [threads.div_ceil(INDEX_THREADS) as u32, 1, 1],
             );
             self.context
-                .remember_quantized(op.out, 0, n, &blocks, s_off);
+                .remember_quantized(op.out, 0, n, &blocks, s_off, false);
             for buffer in buffers {
                 self.retain(buffer.clone());
             }
@@ -1949,7 +1949,7 @@ impl MoeMatVec<'_> {
         x_div: usize,
         cols: usize,
     ) -> usize {
-        let int8 = crate::MatVec::scratch_bytes(slots.div_ceil(x_div), cols);
+        let int8 = crate::MatVec::scratch_bytes(slots.div_ceil(x_div), cols, false);
         if context.matmul_coop().is_none() {
             return int8;
         }
@@ -2142,7 +2142,7 @@ impl Recorder<'_> {
         {
             let blocks = Arc::new(Buffer::new(
                 op.out.device(),
-                crate::MatVec::scratch_bytes(op.rows, cols),
+                crate::MatVec::scratch_bytes(op.rows, cols, false),
             )?);
             let s_off = op.rows * cols / crate::kernels::BLOCK_VALUES
                 * crate::kernels::Q8_WORD_BYTES
@@ -2156,7 +2156,7 @@ impl Recorder<'_> {
                 grid,
             );
             self.context
-                .remember_quantized(op.out, 0, op.rows * cols, &blocks, s_off);
+                .remember_quantized(op.out, 0, op.rows * cols, &blocks, s_off, false);
             for buffer in buffers {
                 self.retain(buffer.clone());
             }
@@ -2603,12 +2603,22 @@ impl Recorder<'_> {
             }
         }
         if op.slots > MOE_TILED_MIN_SLOTS {
-            let s_off =
-                self.quantize_rows(op.x, op.slots.div_ceil(op.x_div), op.cols, op.scratch)?;
+            let s_off = self.quantize_rows(
+                op.x,
+                op.slots.div_ceil(op.x_div),
+                op.cols,
+                op.scratch,
+                false,
+            )?;
             return self.moe_mm(op, s_off, expert_bytes);
         }
-        let (blocks, s_off) =
-            self.quantized(op.x, op.slots.div_ceil(op.x_div), op.cols, op.scratch)?;
+        let (blocks, s_off) = self.quantized(
+            op.x,
+            op.slots.div_ceil(op.x_div),
+            op.cols,
+            op.scratch,
+            false,
+        )?;
         if op.slots > MAX_GROUPS_X {
             return Err(Error::Invalid(format!("{} expert routes", op.slots)));
         }
@@ -3421,11 +3431,12 @@ impl Recorder<'_> {
     }
 
     /// [`Self::paged_prefill`] with `variant` in place of its matrix-core (cm2) kernel, where it would take one: a
-    /// kernel variant built from the same source with other defines, for a bench.
+    /// kernel variant built from the same source with other defines, and the (row, head) pairs a workgroup of it
+    /// takes, for a bench.
     pub fn paged_prefill_on(
         &self,
         op: &PagedPrefill<'_>,
-        variant: Option<&crate::kit::Pipeline>,
+        variant: Option<(&crate::kit::Pipeline, usize)>,
     ) -> Result<()> {
         let s = op.shape;
         let group = op.heads / s.kv_heads.max(1);
@@ -3495,7 +3506,7 @@ impl Recorder<'_> {
             .coop
             .as_ref()
             .and_then(|coop| coop.paged_prefill_cm2(s))
-            .map(|(pipeline, rows)| (variant.unwrap_or(pipeline), rows));
+            .map(|shipped| variant.unwrap_or(shipped));
         // the kernel and the prompt rows a workgroup takes
         let (pipeline, workgroup_rows) = match cm2 {
             Some((pipeline, cm2_rows)) => (pipeline, (cm2_rows / group).max(1)),

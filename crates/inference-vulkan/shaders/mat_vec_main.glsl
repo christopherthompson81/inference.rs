@@ -13,15 +13,20 @@ shared bool last_of_block;
 #define REDUCE2(r, mi)
 #define STORE2(r, mi)
 #endif
-// activation row mi's share of a block: its int8 words and scales dotted with every weight row's
-#define ACCUM_BODY(mi) { \
-        uint xb = (mi) * blocks + b; \
-        uvec4 x_lo = XQ(2 * xb), x_hi = XQ(2 * xb + 1); \
-        XSCALE sx = pack_xs(XS(pc.s_off + xb)); \
+// activation block xb (of row mi) dotted with every weight row's
+#define ACCUM_BLOCK(mi, xb) { \
+        uvec4 x_lo = XQ(2 * (xb)), x_hi = XQ(2 * (xb) + 1); \
+        XSCALE sx = pack_xs(XS(pc.s_off + (xb))); \
         [[unroll]] for (uint r = 0; r < ROWS; r++) { \
             acc[r * MAX_M + (mi)] += block_dot(lo[r], hi[r], coef[r], x_lo, x_hi, sx); \
             ACCUM2(r, (mi)) \
         } \
+    }
+// activation row mi's share of a block, and its residual's (the rows' residual blocks follow the rows')
+#define ACCUM_BODY(mi) { \
+        uint xb = (mi) * blocks + b; \
+        ACCUM_BLOCK(mi, xb) \
+        if (RESIDUAL) ACCUM_BLOCK(mi, xb + M * blocks) \
     }
 #define REDUCE_BODY(mi) \
     [[unroll]] for (uint r = 0; r < ROWS; r++) { \
@@ -32,13 +37,16 @@ shared bool last_of_block;
             STORE2(r, (mi)) \
         } \
     }
-#define ACCUM_ROW(mi) if ((mi) < pc.m) ACCUM_BODY(mi)
-#define REDUCE_ROW(mi) if ((mi) < pc.m) { REDUCE_BODY(mi) }
+#define ACCUM_ROW(mi) if ((mi) < M) ACCUM_BODY(mi)
+#define REDUCE_ROW(mi) if ((mi) < M) { REDUCE_BODY(mi) }
+// pc.m's activation rows, and whether its RESIDUAL_ROWS bit is set
+#define M_RES uint M = pc.m & 0xffffu; bool RESIDUAL = pc.m > 0xffffu;
 
 #ifdef SHORT_ROWS
 // Rows of few blocks (MATVEC_SHORT_COLS): SHORT_LANES lanes a row, each over every SHORT_LANES-th block of it, summed
 // by a clustered subgroup add, so no lane carries the other rows' sums and no shared memory or barrier is needed.
 void main() {
+    M_RES
     uint tid = gl_LocalInvocationID.x;
     uint row = (gl_WorkGroupID.y * pc.groups_x + gl_WorkGroupID.x) * ROWS + tid / SHORT_LANES;
     uint lane = tid % SHORT_LANES;
@@ -53,15 +61,19 @@ void main() {
         uvec4 lo, hi;
         COEF coef = pack_coef(unpack(pc.w_base, w_row, b, blocks, lo, hi));
         [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
-            if (mi >= pc.m) {
+            if (mi >= M) {
                 break;
             }
             uint xb = mi * blocks + b;
             acc[mi] += block_dot(lo, hi, coef, XQ(2 * xb), XQ(2 * xb + 1), pack_xs(XS(pc.s_off + xb)));
+            if (RESIDUAL) {
+                uint rb = xb + M * blocks;
+                acc[mi] += block_dot(lo, hi, coef, XQ(2 * rb), XQ(2 * rb + 1), pack_xs(XS(pc.s_off + rb)));
+            }
         }
     }
     [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
-        if (mi >= pc.m) {
+        if (mi >= M) {
             break;
         }
         float sum = subgroupClusteredAdd(acc[mi], SHORT_LANES);
@@ -72,6 +84,7 @@ void main() {
 }
 #else
 void main() {
+    M_RES
 #ifdef TYPE_SHARED_INIT
     // the block type's lookup tables into shared memory, before any thread can leave
     type_shared_init();
@@ -114,7 +127,7 @@ void main() {
 #else
         // constant bounds, so the accumulators stay in registers
         [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
-            if (mi >= pc.m) {
+            if (mi >= M) {
                 break;
             }
             ACCUM_BODY(mi)
@@ -126,7 +139,7 @@ void main() {
     REDUCE_ROW(4u) REDUCE_ROW(5u) REDUCE_ROW(6u) REDUCE_ROW(7u)
 #else
     [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
-        if (mi >= pc.m) {
+        if (mi >= M) {
             break;
         }
         REDUCE_BODY(mi)
@@ -138,7 +151,7 @@ void main() {
             if (row0 + r >= pc.rows) {
                 break;
             }
-            for (uint mi = 0; mi < pc.m; mi++) {
+            for (uint mi = 0; mi < M; mi++) {
                 float sum = 0.0;
                 for (uint g = 0; g < gl_NumSubgroups; g++) {
                     sum += partial[r * MAX_M + mi][g];
@@ -175,7 +188,7 @@ void main() {
         // quantize_q8_1's arithmetic, so the blocks match its: a value a lane where the workgroup is one subgroup of
         // a block's width (the max and the sum are order-free), else a block a thread
         if (THREADS == QK && gl_NumSubgroups == 1) {
-            for (uint mi = 0; mi < pc.m; mi++) {
+            for (uint mi = 0; mi < M; mi++) {
                 uint i = mi * (pc.rows / QK) + row0 / QK;
                 float v = y[pc.y_base + i * QK + tid];
                 float d = subgroupMax(abs(v)) / 127.0;
@@ -193,7 +206,7 @@ void main() {
             }
             return;
         }
-        for (uint mi = tid; mi < pc.m; mi += THREADS) {
+        for (uint mi = tid; mi < M; mi += THREADS) {
             uint i = mi * (pc.rows / QK) + row0 / QK;
             uint xb = pc.y_base + i * QK;
             float amax = 0.0;

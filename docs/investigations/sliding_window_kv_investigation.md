@@ -312,3 +312,411 @@ does with `coopMatLoadTensorNV`) close the head-512 prompt kernel's gap? And how
   TFLOPS through `_f16acc` cm2 pipelines, f16 accumulation (the 3090's tensor peak with f16 accumulate is twice f32's,
   ~142 vs ~71 dense). Ours accumulate in f32 at 53-66 TFLOPS, near that f32 ceiling. Closing it is a precision
   choice (f16 accumulation over k up to 15,360), to be measured by KLD before taking.
+
+## Run 15 - 2026-12-12 10:12
+
+Question: can the head-512 prompt kernel re-read K and V less (more rows a workgroup) or hide its V loads, and what
+holds it back? Variants of `paged_prefill_cm2_main.glsl` (scratchpad, `h512_*.comp`) through
+`prompt_attention_variants_compare` at Gemma's shape (512 rows, 16 heads over 1, f16 K/V), 4K and 16K keys. The bench
+now prints each build's driver statistics, and a variant entry takes `@pairs` when its workgroup covers other than 32
+(row, head) pairs (the declared traffic follows).
+
+- Every cm2 prompt build sits at the 255-register cap with spills: shipped h512 704 B local, the head-256 and
+  quantized builds too. The kernel holds Q (BR x 512 f16, 64 registers a thread) and O (BR x 512 f32, 128) as
+  workgroup matrices across the loop.
+- Row rescale through shared memory instead of a BR x HS smeared matrix: x1.003 / x1.014, same registers. Dropped.
+- 64 pairs a workgroup (two 32-row halves sharing each staged K and V tile, 256 threads): x2.01 at 4K, 1344 B local.
+  Halving the re-reads loses to spilling two O accumulators.
+- Half the output dims a workgroup (every score computed twice, V staged and multiplied for one half): x1.38 / x1.34;
+  with 64 pairs x2.34. Diagnose on the half-dims build reads "memory: 80% of the read roofline": the loads stop being
+  the problem, the duplicated score work costs more than the halved V.
+- Q reloaded from global memory each tile (parked in the workgroup's own partials rows) to free its 64 registers:
+  x1.81, 1008 B local. The driver does not hand those registers to anything useful.
+- O accumulated in f16 (the f16-accumulate matrix rate, twice f32's on this card): x0.556 at 4K, x0.517 at 16K, 176 B
+  local, but error 9.4e-3 at 4K and 1.6e-2 at 16K (tolerance 1e-2, random inputs relative to the largest output),
+  growing with context; the unnormalized sum can also pass f16's 65504 on long diffuse rows. llama.cpp's Gemma path
+  runs prec f32 (f32 O) too.
+- f16 runs folded into the f32 partials every N tiles: N=8 x1.35 (1.0e-3), N=16 x0.98 (1.7e-3), N=32 x0.77 (3.8e-3).
+  The folds' global read-modify-write eats the gain.
+- Each tile's P V in a fresh f16 accumulator, added into f32 O: x1.43 (3.6e-4). More live matrices, more spills.
+
+Implication: registers bound this kernel, and every layout that adds live matrix state loses; the only win so far is
+f16 O, which is a precision trade. Next: a normalized f16 O (a running mean, bounded by max |V|, so no overflow) and
+f16 O with 64 pairs (two f16 accumulators cost what one f32 does), then real-model KLD before taking any of it.
+
+Follow-ups (10:31):
+
+- Normalized f16 O (the running mean, rescaled by l_old / l_new each tile, times l into the partials): x0.557 / x0.532,
+  240 B local, error 9.1e-3 at 4K but 2.6e-2 at 16K. Safe from overflow, less accurate than the plain f16 sum.
+- 64 pairs with f16 O: x1.37 / x1.33, 848 B local. Two f16 accumulators still spill; more rows a workgroup is out
+  at head 512 on this register file whatever O's type.
+- Where llama.cpp's 1.2x comes from at f32 (Run 14: 3.56 ms at 4K against our ~4.1): its K and V are row-major
+  [position, dims] in memory, loaded straight into the matrices with no shared staging or barriers. Ours are vLLM's
+  paged layouts (K `[head/8, block, 8]`, V `[head, block]`), which Run 14 showed the tensor loads handle badly.
+
+Implication: at f32 the kernel's levers are used up short of a different cache layout on Vulkan. f16 O is 1.9x on
+the kernel; whether to take it is a model-quality question the random-input tolerance can't answer. Measuring it
+needs long-context KLD on Vulkan: the `quantize kld --resident` path has no Vulkan device option, and at Gemma's
+262K vocabulary a 16K chunk's full logits are 17 GB, so it also needs the tail-only recording (`record_from`) the
+engine already has.
+
+## Run 16 - 2026-12-12 11:01
+
+Question: what does f16 O cost the model at long context? `quantize kld --resident` gained `--device` (scored here on
+`vulkan:0`), writes its base from records encoded where the head computes them (`record_from`: a 16K chunk's full
+logits at Gemma's 262K vocabulary would be 17 GB), sizes its paged cache to the chunk, and loads in the engine's auto
+dtype (BF16 forced a BF16 cache, which Vulkan does not take). Base: Gemma 4 12B QAT q4_0 on Vulkan with the shipped
+f32 kernel, f16 cache, wikitext-2 test, 3 chunks of 16,384 tokens (scored rows at 8K-16K context: 24,573 positions,
+12.9 GB). Writing took 77 s; each scoring ~7 min (the divergence on Vulkan is the slow part).
+
+    target/debug/inference quantize kld --resident --device vulkan:0 --pa-cache-type auto \
+      -m gemma-4-12b-it-qat-q4_0.gguf --kld-base base16k_f32.bin --text wiki.test.raw --ctx 16384 --chunks 3
+
+| scored with | mean KLD | median | p99 | same top |
+|---|---|---|---|---|
+| shipped kernel (self) | 0.00000 | 0.00000 | 0.0000 | 100.00% |
+| shipped kernel, q8 KV cache | 0.02552 | 0.00098 | 0.2942 | 96.74% |
+| f16 O | 0.09030 | 0.00688 | 1.7276 | 91.87% |
+| f16 O, normalized | 0.10580 | 0.00898 | 2.1311 | 90.71% |
+
+- f16 O costs 3.5x what the q8 cache does: dropped, both forms. The f32 kernel's levers stay as Run 15 left them.
+- Open: the q8 cache's mean (0.0255) is high for q8 with a small median, a tail; worth its own look. And the reported
+  PPL disagrees with the base's (141.38 against 125.75) even at zero divergence: the scored and the reference
+  log-probabilities of the target token are picked differently somewhere.
+
+## Run 17 - 2026-12-12 11:34
+
+Question: before moving Vulkan's f16 caches to position-major rows (`[blocks, kv_heads, block_size, head]`, the
+`FlashInferHnd` layout Vulkan already gives its auxiliary layers and quantized caches), does the head-512 prompt
+kernel gain from reading such rows straight into its matrices, as llama.cpp's does? Variants over the bench's random
+cache (same bytes read as position-major rows, so timings hold and the error column does not; block size 32, so a
+32-position tile is one block).
+
+| variant | 4K | 16K | registers | local | shared |
+|---|---|---|---|---|---|
+| shipped (staged through shared memory) | 1.000 | 1.000 | 255 | 704 B | 48,784 B |
+| `coopMatLoad` K (column-major) and V (row-major) from the cache | 1.123 | 1.111 | 255 | 864 B | 76,432 B |
+| `coopMatLoadTensorNV` (2-D layout a tile, zeros past the context) | 2.678 | 2.601 | 255 | 1,200 B | 76,432 B |
+| first row, Q loaded as an f32 matrix and converted, no shared array | 1.454 | 1.398 | 255 | 1,792 B | 68,240 B |
+| second row, the same | 2.204 | 2.231 | 255 | 2,272 B | 68,240 B |
+
+- Loading from memory into workgroup matrices takes the driver's own shared memory (~68 KB here), more than our
+  staging array did, and spills more: residency and registers both get worse.
+- So the layout alone buys this kernel nothing on this driver; llama.cpp's ~1.2x (Run 14) is not explained by its
+  loads as written here. Whether its exact shader is faster in our harness is untested.
+
+## Run 18 - 2026-12-12 11:44
+
+Question: what does our CUDA kernel (fattn, `flash_attn_paged`) take at the Vulkan bench's shape? That is the target
+the Vulkan kernel should be chasing, not llama.cpp's Vulkan one. `inference-fattn`'s `paged_vs_dense` bench gained a
+Gemma 4 full-attention shape (16 heads over 1, head 512) and 512-row prefill rows; bf16 cache in fattn's paged
+layout (`[blocks, kv_heads, 32, head]`, position-major), causal over the last 512 rows as the Vulkan bench.
+
+    FATTN_BENCH_FILTER="q   512 kv" cargo nextest run --profile cuda --features cuda --workspace --lib --bins \
+      --tests --run-ignored only -E 'package(inference-fattn) & test(/paged_vs_dense/)' --no-capture
+
+| keys | CUDA paged | CUDA dense | Vulkan cm2 (ours) | llama.cpp Vulkan |
+|---|---|---|---|---|
+| 4K | 2.58 ms | 1.91 ms | 4.1 ms | 3.56 ms |
+| 16K | 7.75 ms | 7.46 ms | 16.8 ms | 13.3 ms |
+
+- CUDA is 1.6x ours at 4K and 2.2x at 16K, the gap widening with context: per 1K extra keys CUDA adds ~0.43 ms,
+  ours ~1.06 ms. The hardware runs this shape far faster than any Vulkan variant so far.
+- (The bench's head-512 decode row has no fattn kernel: "fattn has no kernel for q [1, 1, 16, 512]"; filtered out.)
+
+Implication: port fattn's head-512 structure to Vulkan rather than tune the cm2 one. Next: read which fattn kernel
+runs this shape and how it tiles, owns registers and pipelines its loads.
+
+## Run 19 - 2026-12-12 11:46
+
+Question: Run 18's fattn accumulates V·P in f16 (`T_C_VKQ` is `half2`; f32 value sums, `f32_values`, are opt-in and
+compiled for head 128 only). So how far is CUDA itself from the Vulkan f32 base of Run 16?
+
+- First try OOMed on CUDA: memory climbed ~2.5 GB/s through the prompt (8.9 -> 23.3 GB) and failed. Gemma 4 called
+  `ctx.lm_head`, not `lm_head_scoring`, because its logits are softcapped after the head; so the row scorer never ran
+  and every 512-row chunk's full logits (537 MB) were kept for scoring afterwards: 17 GB at 16K. (On Vulkan they went
+  to host memory: the 37 GB RSS and slow scorings of Run 16.) `lm_head_scoring` now takes the model's final softcap
+  and applies it to each slice before the scorer; Gemma 4 uses it. CUDA scoring after: 34 s for the 3 chunks, 16.6 GB
+  peak RSS.
+
+| scored against the Vulkan f32 base | mean KLD | median | p99 | same top |
+|---|---|---|---|---|
+| Vulkan, f16 O (Run 16) | 0.0903 | 0.00688 | 1.7276 | 91.87% |
+| CUDA (fattn f16 V·P sums, bf16 activations and cache) | 0.0786 | 0.00618 | 1.6631 | 92.82% |
+
+- CUDA is as far from Vulkan's f32 kernel as Vulkan's own f16 O is. Vulkan with f16 O differs from the base only in
+  O's type, so f16 V·P sums alone cost ~0.09 at 8K-16K context; CUDA's distance is the same size and shape (median,
+  p99, same-top), which points at the same cause rather than at bf16. Not yet proven: a CUDA run with f32 value sums
+  at head 512 would settle it.
+- So CUDA's 2x over our Vulkan kernel at this shape is in large part f16 accumulation, which Vulkan's f16 O matches
+  (8.7 ms at 16K against CUDA's 7.75). The open question is a precision policy for both backends, not a Vulkan port.
+
+## Run 20 - 2026-12-12 12:14
+
+Decision (user): attention value sums accumulate in f32 on CUDA too ("when people offer unquantized weights to an
+engine, they don't expect a KLD of 0.079 to come back out"). Question: what does f32 cost fattn at head 512, and how
+much of CUDA's 0.0786 does it remove?
+
+- The f32 gate (`fattn_mma_f32_values_built`, heads 64/128 without GQA) widened to head 512 at 16+ columns, GQA
+  allowed, and kernel selection likewise (experiment, unreviewed). The fattn bench's paged rows take
+  `FATTN_BENCH_F32_VALUES=1`:
+
+| keys | fattn f16 sums | fattn f32 sums | Vulkan cm2 f32 (ours) |
+|---|---|---|---|
+| 4K | 2.13 ms | 11.89 ms | 4.1 ms |
+| 16K | 7.79 ms | 47.83 ms | 16.8 ms |
+
+- fattn's f32 sums at head 512 are 5.6-6.1x its f16 ones (the mma kernel's VKQ tile doubles a per-thread footprint
+  already at the cap), and 2.8x slower than our Vulkan kernel. For f32 at this shape the Vulkan design is the better
+  one; CUDA would want a port of it, not the reverse.
+- KLD with the f32 sums at head 512 only (a temporary `TEMP_FATTN_F32_512` switch in `flash_attn_paged`):
+
+| scored against the Vulkan f32 base | mean KLD | median | p99 | same top |
+|---|---|---|---|---|
+| CUDA, f16 sums (Run 19) | 0.0786 | 0.00618 | 1.6631 | 92.82% |
+| CUDA, f32 sums at head 512 | 0.0660 | 0.00527 | 1.2495 | 93.84% |
+
+- Only 0.0126 of CUDA's distance goes; Vulkan's own f16 O cost 0.090 against the same base. The rest of CUDA's is
+  elsewhere: bf16 activations and cache (Vulkan runs f32 activations, f16 cache) or the sliding layers' f16 sums
+  (head 256, 1024-key windows). Apportioning it needs a reference nearer the truth than either backend: KLDs against
+  a base are not additive, and the Vulkan base is itself not exact (f16 cache).
+
+## Run 21 - 2026-12-12 12:37
+
+Question: apportion CUDA's distance (Run 20) against a reference nearer the truth than either backend.
+
+Reference: Vulkan with an f32 cache (temporary `TEMP_VULKAN_F32_CACHE` in `cache_activation_dtype`), so f32
+activations, cache and value sums; matmul inputs still f16 as every GGUF engine's are. Bases at 16K (3 chunks, as
+before) and 1K (24 chunks of 1024, rows 512-1023). Temporary switches on CUDA: `TEMP_FATTN_F32_ALL` (f32 sums at
+heads 256 and 512; gate widened to 256), `TEMP_KLD_F16` (load in f16, so f16 activations and cache).
+
+| scored against the Vulkan f32-cache reference | 16K mean KLD | 16K same top | 1K mean KLD | 1K same top |
+|---|---|---|---|---|
+| Vulkan f16 cache (shipped) | 0.0046 | 99.01% | 0.0051 | 98.83% |
+| CUDA (shipped) | 0.0804 | 92.76% | 0.1330 | 89.39% |
+| CUDA, f32 sums at 512 | 0.0679 | 93.78% | | |
+| CUDA, f32 sums at 256 and 512 | 0.0715 | 93.35% | | |
+| CUDA, f16 activations and cache | 0.0702 | 93.34% | | |
+| CUDA, f16 activations and cache, f32 sums | 0.0583 | 93.96% | 0.0927 | 90.79% |
+| Vulkan, residual rounded to bf16 between layers | | | 0.0231 | 96.67% |
+
+- CUDA is further off at 1K than at 16K: not a long-context or attention-sum problem. Attention sums and bf16 explain
+  about a quarter of it.
+- Independent judge: llama.cpp CUDA (56354d960, `-fa on`) wrote a 1K base (`--kl-divergence-base`, same format; its
+  PPL 430.28, ours read 437.7 Vulkan / 422.9 CUDA). Against it: Vulkan 0.1043 (f32 cache 0.1032), CUDA 0.1364 (f16 +
+  f32 sums 0.1048). All three implementations sit ~0.1 apart at 1K.
+- Layer by layer (temporary `TEMP_DUMP_DIR`: each layer's output for the first 512-row chunk), CUDA bf16 against
+  Vulkan: ~0.9% relative after layer 0 (bf16's rounding), flat to layer 22, then a few rows (261, 362, 370, 404) blow
+  up: cosine 0.99 at layer 24, 0.59 at 32, 0.20 at 41. CUDA f16 against Vulkan diverges more (cos 0.14 at 30), and
+  CUDA bf16 against CUDA f16 as much as either against Vulkan, at the same rows.
+- Rounding only Vulkan's residual stream to bf16 between layers: 0.0231 against its own f32 run. Gemma 4 amplifies
+  activation rounding at some positions; Vulkan's f32 activations are stable (its f16 cache costs 0.005).
+- CUDA in f32 could not run: no f32 paged cache for fattn ("prompt KV gather requires 178257920 bytes ...
+  workspace limit of 0"), and an f16 cache under f32 activations fails the cache write ("reshape_and_cache_flashinfer
+  requires matching activation/cache dtypes").
+
+Reading: CUDA's (and llama.cpp's) distance is mostly half-precision activations throughout the layer (bf16 or f16
+alike: the model is sensitive at a few positions), with the attention sums a smaller part. Vulkan's f32 activations
+are what keeps it near the reference. Not yet shown: that CUDA with f32 activations lands near Vulkan.
+
+## Run 22 - 2026-12-12 13:23
+
+Question: does CUDA with f32 activations over an f16 cache (Vulkan's precision) land near the f32-cache reference?
+
+Temporary changes to run it: CUDA's cache write casts K/V to a half cache's dtype (`write_kv_cache`), fattn paged
+prefill accepts an f32 query (`fattn_paged_prefill_supported`), `TEMP_KLD_F32` loads in f32, `TEMP_CUDA_F16_CACHE`
+keeps an f16 cache under f32 activations. `TEMP_NO_MMQ` sends q4_0 prompt matmuls (plain, fused QKV, fused FFN) to the
+dequantize-to-f32 matmul instead of MMQ, which quantizes activations to q8_1. All against `base1k_f32cache.bin`:
+
+| CUDA configuration | mean KLD | median | p99 | same top |
+|---|---|---|---|---|
+| shipped: bf16 activations, MMQ, f16 sums | 0.1330 | | | 89.39% |
+| f32 activations, MMQ, f32 sums | 0.0901 | 0.0120 | 1.739 | 90.80% |
+| f32, MMQ except fused QKV/FFN, f32 sums | 0.0788 | 0.0084 | 1.561 | 91.89% |
+| bf16, no MMQ anywhere, f16 sums | 0.0583 | 0.0045 | 0.938 | 93.26% |
+| bf16, no MMQ anywhere, f32 sums | 0.0676 | 0.0046 | 1.145 | 92.98% |
+| f32, no MMQ anywhere, f16 sums | 0.0066 | 0.00004 | 0.047 | 98.65% |
+| f32, no MMQ anywhere, f32 sums | 0.0053 | 0.00003 | 0.048 | 98.79% |
+| f32, Marlin packed affine (f16 inputs, weight copy) | 0.0082 | 0.0001 | 0.063 | 98.51% |
+| (Vulkan shipped, for scale) | 0.0051 | | | 98.83% |
+
+Layer dumps with no MMQ anywhere and f32 activations: layer 0 rel 0.0002 against Vulkan (was 0.008), layer 47 cos min
+0.9998 (was 0.71). With MMQ the q/k/v projections alone differed by 0.5%: MMQ's q8_1 activations.
+
+Speed (`inference bench`, 4096 prompt, 128 decode, dev build):
+
+| CUDA configuration | prefill tok/s | decode tok/s |
+|---|---|---|
+| shipped bf16 + MMQ | 3274 | 99.2 |
+| f32 + MMQ | 3128 | 97.6 |
+| bf16, no MMQ | 721 | 94.9 |
+| f32, no MMQ | 714 | 93.2 |
+| f32, no MMQ, f32 sums | 671 | 93.1 |
+| f32, Marlin f16 inputs | 2046 | 93.3 |
+
+Reading: CUDA's distance is two equal causes, MMQ's q8_1 activations (~0.06) and bf16 activations (~0.05); with both
+gone it matches Vulkan (0.0053 vs 0.0051), and f32 attention sums are then worth only 0.001. f32 activations cost ~4%
+prefill, ~2% decode. The cost is all in the matmul: the dequantize fallback is 4.5x slower, Marlin (f16 inputs, f32
+accumulate) is 0.62x but needs a second weight copy. Not measured: decode's MMVQ also quantizes activations to q8_1;
+the KLD here scores prompt rows only.
+
+## Run 23 - 2026-12-12 14:25
+
+Question: a CUDA prompt matmul at Vulkan's accuracy that beats Marlin (2046 tok/s, KLD 0.0082) without a weight copy.
+
+Same setup as Run 22 (f32 activations, f16 cache, f16 attention sums unless noted), against `base1k_f32cache.bin`;
+speed from `inference bench`, 4096 prompt, 128 decode.
+
+Correction to Run 22's plan: on the 3090 (GeForce) f16 mma with f32 accumulate runs at a quarter of the int8 rate,
+not half, so an f16-input kernel tops out near Marlin. MMQ itself runs ~72 TOPS of the int8 peak: its per-mma float
+epilogue (`sum += C*dA*dB`), not the mma, bounds it.
+
+| CUDA prompt matmul | mean KLD | p99 | same top | prefill tok/s | decode tok/s |
+|---|---|---|---|---|---|
+| dequantize to f16 per call + cuBLAS (f16 in/out, f32 compute) | 0.0091 | 0.066 | 98.34% | 1628 | 93.7 |
+| f32 matmul on f16-rounded activations (f32 out) | 0.0062 | 0.060 | 98.60% | | |
+| MMQ twice in tensor ops: q8_1 + MMQ of the q8_1 residual | 0.0072 | 0.054 | 98.64% | 1186 | 92.3 |
+| residual MMQ kernel, second pass per weight tile | 0.0079 | 0.058 | 98.65% | 1940 | 97.7 |
+| same, residual only on attention projections | 0.0790 | 1.266 | 91.98% | | |
+| same, residual only on the FFN | 0.0813 | 1.409 | 91.17% | | |
+| residual MMQ, int-combined in the accumulator | 0.0076 | 0.052 | 98.61% | 2146 | 97.6 |
+| + residual from the fused GLU quantizer (no GLU round trip) | 0.0076 | 0.052 | 98.61% | 2196 | 97.9 |
+
+- f16 inputs cost ~0.001, an f16 output ~0.003: a kernel must write f32.
+- The residual is needed on both attention and FFN projections; either alone stays near 0.08.
+- The int-combined form: the activations' residual is stored in steps of the block's scale / 224 (`MMQ_RESIDUAL_SCALE`,
+  under 127 even with DS4's half scales), so `C = mma(A, B_hi); C *= 224; C = mma(A, B_lo, C)` then MMQ's one float
+  epilogue. Both activation tiles sit in shared memory at once (+18 KB at mmq_x 128). Implemented for the formats on
+  `vec_dot_q8_0_q8_1_mma`: q4_0 (DS4 scales), q5_0, q8_0, q8_0 tiled (D4).
+
+Reading: the residual MMQ beats Marlin by 7% at a lower KLD (0.0076 vs 0.0082) with no weight copy; against f32 MMQ
+(3128 tok/s) it costs 30% of prefill; decode is unchanged (MMVQ). Still open: decode's MMVQ also quantizes activations
+to q8_1 (unscored here); k-quants and i-quants have their own dot functions; the default stays undecided.
+
+## Run 24 - 2026-12-12 15:05
+
+Question: how precise is CUDA's decode? Decode runs every matmul through MMVQ (q8_1 activations); Run 23's KLD scored
+prompt rows only.
+
+Method: temporary `TEMP_ALL_MMVQ` routes every prompt matmul through `fast_mmvq::plain` in chunks of 8 rows (MMVQ's
+batch limit), with `TEMP_NO_MMQ` so the fused QKV/FFN take it too. Teacher-forced decode computes each row and its
+K/V the same way, so the prompt KLD measures decode precision. Against `base1k_f32cache.bin`, f32 activations:
+
+| decode path | mean KLD | median | p99 | same top |
+|---|---|---|---|---|
+| MMVQ as shipped | 0.2273 | 0.0427 | 4.791 | 84.07% |
+| (bf16 activations, MMVQ as shipped) | 0.2029 | 0.0403 | 3.821 | 84.63% |
+| q4_0 dot without the half-precision sum | 0.1007 | 0.0120 | 1.828 | 90.58% |
+| + residual columns | 0.0070 | 0.0001 | 0.052 | 98.67% |
+
+Probe (temporary test, real layer-0 activations from the Vulkan dump, |x| up to 796; synthetic 2048x3840 weights;
+relative error against the f32 dequantized matmul):
+
+| format | MMQ | MMVQ (8 rows) | MMVQ after the fix |
+|---|---|---|---|
+| q4_0 | 0.0069 | 0.0135 | 0.0069 |
+| q8_0 | 0.0069 | 0.0069 | |
+| q4_K | 0.0139 | 0.0068 | |
+
+- Bug: MMVQ's q4_0 dot applied the weights' -8 offset as `8 * s8`, the activation block's sum stored as a half. On
+  activations this large a 32-value sum runs to thousands, where a half's step is 2-4. Fixed by an integer offset,
+  `dp4a(0x08080808, u)` subtracted from the dot (MMQ already subtracts on the weights). `__vsubss4` on the nibbles
+  works too but is not one instruction on sm_86. Same-session A/B, shipped bf16 decode: 98.0 before, 98.1 after.
+- q4_K's MMQ is the worse of its two paths (one activation scale per 64 values, D2S6).
+- Residual columns: the MMVQ quantizer writes each row's residual (own scale, zero sum: the main block's sum is the
+  exact one, so q4_1-style min terms don't count it twice) after the rows; the plain, fused GLU and fused QKV kernels
+  take a `residual` flag and add the second dot. Formats with dp4a matvecs only (q4_0, q5_0, q8_0); the row-major
+  `mmvq_rows.cuh` launcher takes the flag and ignores it.
+
+Speed, alternating pairs (512 prompt, 256 decode): shipped bf16 98.2/97.6, f32 + residual MMQ and MMVQ 93.7/93.3 tok/s:
+the residual costs decode ~4.5%. Prefill with both residuals: 2153 tok/s at 4096.
+
+Reading: CUDA decode on q4_0 was far worse than its prompt path (0.227); the half-sum fix halves it for every user of
+q4_0 MMVQ, whatever the activation dtype, at no cost; with f32 activations and the residual, decode lands at 0.007,
+level with Vulkan.
+
+## Run 25 - 2026-12-12 15:47
+
+Question: Vulkan's decode precision. Its prompt matmuls on the 3090 run f16 coopmat2 (no activation quantization,
+hence 0.005); its decode matvec quantizes activations to q8_1 (`quantize_q8_1.comp`: f32 `d` and `d * sum q`, the
+quantized values' own sum, so no half-sum bug).
+
+Method as Run 24: temporary `TEMP_ALL_MATVEC` splits every Vulkan `GgufMatMul::forward_raw` past 8 rows into 8-row
+calls, each the decode matvec. `vs_ref.sh base1k_f32cache.bin ... vulkan:0 TEMP_ALL_MATVEC=1`:
+
+    mean 0.10783, median 0.01308, p99 2.2688, same top 90.20%
+
+Reading: Vulkan's decode sits at the same q8_1 floor as CUDA's after the q4_0 fix (0.101); its 0.005 was the prompt
+path only. Both backends need the residual (or f16/f32 activations) in decode for f32-level precision.
+
+## Run 26 - 2026-12-12 16:20
+
+Question: does Run 24's residual bring Vulkan's decode to f32 precision, and at what cost?
+
+Change (temporary switch `TEMP_Q8_RES`): `quantize_q8_1.comp` takes a `residual` push word and writes each block's
+residual (x less its int8 value) as a q8_1 block of its own, `residual` blocks on: the residuals sit where m more
+activation rows would, so readers that don't know of them (MoE matvecs) see the same main blocks. The residual block
+keeps its own `d * sum q`, so the offset types' `OFFSET_RATIO * xs.y` adds up over both blocks. `mat_vec_main.glsl`
+reads the activation-row count's bit 16 (`RESIDUAL_ROWS`) and adds the residual block's dot (plain, multi, long, GLU,
+short rows). The fused quantizers (rms_norm_q8, gated norm, map/hyper, the Q8_0 GLU's Q8_OUT) write no residual, so
+with the switch on they are not cached and the matvec requantizes from floats.
+
+KLD as Run 25 (`TEMP_ALL_MATVEC=1 TEMP_Q8_RES=1`, against `base1k_f32cache.bin`):
+
+    mean 0.00558, median 0.00004, p99 0.0557, same top 98.58%   (0.108 without the residual)
+
+Decode, alternating runs (512 prompt, 256 decode, 3090):
+
+| | tok/s |
+|---|---|
+| plain | 75.5 / 75.6 |
+| fused quantizers off (`TEMP_NO_FUSED_Q8`) | 74.4 / 73.4 |
+| residual | 68.7 / 67.9 |
+
+HEAD's `mat_vec_main.glsl` against the flagged one, flag off: 76.0 / 74.7 against 75.9 / 76.0, so the runtime bit costs
+the default path nothing.
+
+- The residual costs Vulkan decode ~10%: ~2% from losing the fused quantizers (recoverable by writing residuals there
+  too), ~7% the second dot itself, against CUDA's ~4.5%.
+- `local_ci.sh --vulkan`: 137 of 138; `vulkan_matrix_core_paged_prefill_matches_each_row_scored_alone` passed and then
+  aborted at exit ("corrupted double-linked list") under the suite's concurrency; alone it passed 3 of 3. A teardown
+  flake to chase separately, not this change (it runs no matvec).
+
+Reading: both backends reach decode KLD ~0.006-0.007 with the residual, against ~0.10 with plain q8_1 activations,
+for 4.5% (CUDA) or 7-10% (Vulkan) of decode speed.
+
+## Run 27 - 2026-12-12 17:27
+
+Question: with the residual as a per-model setting (user: "follow the model and its quantizations or configuration";
+f32 auto for flagged models on CUDA; a CLI/SDK override), does Gemma 4 land where Runs 23-26 measured, by default?
+
+Change: the temporary switches gave way to `inference_tensor::residual` (a thread-local scope like
+`with_bf16_matmuls`), entered around `DecoderPipeline::forward_step` and each CUDA graph capture with
+`GeneralMetadata::residual_activations`. That comes from the loader's `residual_activations` hook (Gemma 4: true), over
+`--residual-activations <true|false>` / `ModelSpec.residual_activations`. `ResidualDType` resolves `Auto` to f32 on
+CUDA for such a model; an f32 activation cache on CUDA is f16, as on Vulkan. Inside the scope, CUDA's MMQ (q4_0, q5_0,
+q8_0, q8_0 tiled) and MMVQ (q4_0, q5_0, q8_0) take residual blocks on f32 inputs; Vulkan's int8 matvecs take them on
+decode rows (op flag `residual`; the quantized-activation cache keys on it).
+
+Found on the way: MMQ raised a kernel's shared-memory limit once, to its first launch's size, so a residual launch after
+a plain one failed ("invalid argument", reported at the next checked launch); now raised to the device's opt-in limit.
+
+KLD against `base1k_f32cache.bin`, no flags:
+
+| | mean KLD | same top |
+|---|---|---|
+| CUDA default (now f32 + residual) | 0.00763 | 98.61% |
+| Vulkan default | 0.00513 | 98.83% |
+
+Speed (4096 prompt; decode 128, alternating pairs), default against `--residual-activations false`:
+
+| | prefill tok/s | decode tok/s |
+|---|---|---|
+| CUDA default | 2231 | 94.3 / 94.0 |
+| CUDA off (bf16) | 3212 | 98.5 / 98.5 |
+| Vulkan default | 1854 | 67.9 / 68.3 |
+| Vulkan off | 1854 | 76.1 / 75.3 |
+
+Reading: as Runs 23-26: CUDA trades 31% of prefill and 4.5% of decode for 0.133 -> 0.0076; Vulkan 10% of decode
+(prefill untouched: its prompt matmuls take f16 activations). The fattn f32-sums gate widening (Run 20) is reverted:
+5.6-6x slower at head 512 for 0.013 of the distance; the f32 attention port of Vulkan's design is its own work.

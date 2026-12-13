@@ -28,6 +28,7 @@ fn per_model(model: ModelSelected, options: LoadOptions) -> ModelSpec {
         chat_template: runtime.chat_template,
         jinja_explicit: runtime.jinja_explicit,
         max_model_len: runtime.max_model_len,
+        residual_activations: runtime.residual_activations,
         hf_config_overrides: runtime.hf_config_overrides,
         device_layers: runtime.device_layers,
         isq: runtime.isq,

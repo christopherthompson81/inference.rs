@@ -96,44 +96,14 @@ __device__ __forceinline__ float4 load_mmq4<__nv_bfloat16>(
   return load_mmq4_scalar(x, base, i0, ne00);
 }
 
-template <typename input_t, mmq_q8_1_ds_layout ds_layout>
-static __global__ void
-quantize_mmq_q8_1(const input_t *__restrict__ x,
-                  const int32_t *__restrict__ ids, void *__restrict__ vy,
-                  const int64_t ne00, const int64_t s01, const int64_t s02,
-                  const int64_t s03, const int64_t ne0, const int ne1,
-                  const int ne2) {
-
+// Quantizes 4 values per thread into y[ib] and returns what the stored block leaves of them, with the block's scale.
+template <mmq_q8_1_ds_layout ds_layout>
+static __device__ __forceinline__ float4 quantize_store_mmq_q8_1(
+    const float4 xi, block_q8_1_mmq *__restrict__ y, const int64_t ib,
+    const int64_t iqs, float &dq_out) {
   constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
   constexpr int vals_per_sum = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
 
-  const int64_t i0 = ((int64_t)blockDim.x * blockIdx.y + threadIdx.x) * 4;
-
-  if (i0 >= ne0) {
-    return;
-  }
-
-  const int64_t i1 = blockIdx.x;
-  const int64_t i2 = blockIdx.z % ne2;
-  const int64_t i3 = blockIdx.z / ne2;
-
-  const int64_t i00 = i0;
-  const int64_t i01 = ids ? ids[i1] : i1;
-  const int64_t i02 = i2;
-  const int64_t i03 = i3;
-
-  block_q8_1_mmq *y = (block_q8_1_mmq *)vy;
-
-  const int64_t ib0 =
-      blockIdx.z * ((int64_t)gridDim.x * gridDim.y * blockDim.x /
-                    QK8_1); // first block of channel
-  const int64_t ib =
-      ib0 + (i0 / (4 * QK8_1)) * ne1 + blockIdx.x; // block index in channel
-  const int64_t iqs = i0 % (4 * QK8_1);            // quant index in block
-
-  // Load 4 floats per thread and calculate max. abs. value between them:
-  const int64_t base = i03 * s03 + i02 * s02 + i01 * s01 + i00;
-  const float4 xi = load_mmq4(x, base, i0, ne00);
   float amax = fabsf(xi.x);
   amax = fmaxf(amax, fabsf(xi.y));
   amax = fmaxf(amax, fabsf(xi.z));
@@ -145,7 +115,7 @@ quantize_mmq_q8_1(const input_t *__restrict__ x,
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
   }
 
-  float sum;
+  float sum = 0.0f;
   if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
     sum = xi.x + xi.y + xi.z + xi.w;
 
@@ -168,34 +138,80 @@ quantize_mmq_q8_1(const input_t *__restrict__ x,
   char4 *yqs4 = (char4 *)y[ib].qs;
   yqs4[iqs / 4] = q;
 
-  if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-    if (iqs % 16 != 0 || iqs >= 96) {
-      return;
-    }
-
-    y[ib].d2s6[2 + iqs / 16] = sum;
-
-    if (iqs % 64 != 0) {
-      return;
-    }
-
-    const float d = 1.0f / d_inv;
-
-    y[ib].d2s6[iqs / 64] = d;
-
-    return;
-  }
-
-  if (iqs % 32 != 0) {
-    return;
-  }
-
   const float d = 1.0f / d_inv;
+  if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
+    if (iqs % 16 == 0 && iqs < 96) {
+      y[ib].d2s6[2 + iqs / 16] = sum;
+    }
+    if (iqs % 64 == 0) {
+      y[ib].d2s6[iqs / 64] = d;
+    }
+  } else if (iqs % 32 == 0) {
+    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+      y[ib].ds4[iqs / 32] = make_half2(d, sum);
+    } else {
+      y[ib].d4[iqs / 32] = d;
+    }
+  }
 
-  if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-    y[ib].ds4[iqs / 32] = make_half2(d, sum);
-  } else {
-    y[ib].d4[iqs / 32] = d;
+  // the scale the dot product reads: DS4 keeps it as a half
+  const float dq = ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4 ? __half2float(__float2half(d)) : d;
+  dq_out = dq;
+  return make_float4(xi.x - q.x * dq, xi.y - q.y * dq, xi.z - q.z * dq,
+                     xi.w - q.w * dq);
+}
+
+// The residual in steps of dq / MMQ_RESIDUAL_SCALE: only quants, the block's scale implies its own.
+static __device__ __forceinline__ void
+store_mmq_residual(const float4 r, block_q8_1_mmq *__restrict__ y,
+                   const int64_t ib, const int64_t iqs, const float dq) {
+  const float inv = dq > 0.0f ? MMQ_RESIDUAL_SCALE / dq : 0.0f;
+  char4 q;
+  q.x = fminf(fmaxf(roundf(r.x * inv), -127.0f), 127.0f);
+  q.y = fminf(fmaxf(roundf(r.y * inv), -127.0f), 127.0f);
+  q.z = fminf(fmaxf(roundf(r.z * inv), -127.0f), 127.0f);
+  q.w = fminf(fmaxf(roundf(r.w * inv), -127.0f), 127.0f);
+  ((char4 *)y[ib].qs)[iqs / 4] = q;
+}
+
+// With vy_lo, also writes each block's residual there (about 15 bits per value between the two).
+template <typename input_t, mmq_q8_1_ds_layout ds_layout>
+static __global__ void
+quantize_mmq_q8_1(const input_t *__restrict__ x,
+                  const int32_t *__restrict__ ids, void *__restrict__ vy,
+                  void *__restrict__ vy_lo, const int64_t ne00,
+                  const int64_t s01, const int64_t s02, const int64_t s03,
+                  const int64_t ne0, const int ne1, const int ne2) {
+
+  const int64_t i0 = ((int64_t)blockDim.x * blockIdx.y + threadIdx.x) * 4;
+
+  if (i0 >= ne0) {
+    return;
+  }
+
+  const int64_t i1 = blockIdx.x;
+  const int64_t i2 = blockIdx.z % ne2;
+  const int64_t i3 = blockIdx.z / ne2;
+
+  const int64_t i00 = i0;
+  const int64_t i01 = ids ? ids[i1] : i1;
+  const int64_t i02 = i2;
+  const int64_t i03 = i3;
+
+  const int64_t ib0 =
+      blockIdx.z * ((int64_t)gridDim.x * gridDim.y * blockDim.x /
+                    QK8_1); // first block of channel
+  const int64_t ib =
+      ib0 + (i0 / (4 * QK8_1)) * ne1 + blockIdx.x; // block index in channel
+  const int64_t iqs = i0 % (4 * QK8_1);            // quant index in block
+
+  const int64_t base = i03 * s03 + i02 * s02 + i01 * s01 + i00;
+  const float4 xi = load_mmq4(x, base, i0, ne00);
+  float dq;
+  const float4 residual = quantize_store_mmq_q8_1<ds_layout>(
+      xi, (block_q8_1_mmq *)vy, ib, iqs, dq);
+  if (vy_lo) {
+    store_mmq_residual(residual, (block_q8_1_mmq *)vy_lo, ib, iqs, dq);
   }
 }
 
@@ -218,10 +234,7 @@ static __global__ void quantize_mmq_q8_1_glu(
     const float gate_cap, const float up_cap,
     const uint32_t *__restrict__ row_experts,
     const float *__restrict__ gate_scales,
-    const float *__restrict__ up_scales) {
-
-  constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
-  constexpr int vals_per_sum = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
+    const float *__restrict__ up_scales, void *__restrict__ vy_lo) {
 
   const int64_t i0 = ((int64_t)blockDim.x * blockIdx.y + threadIdx.x) * 4;
 
@@ -232,8 +245,6 @@ static __global__ void quantize_mmq_q8_1_glu(
   const int64_t i1 = blockIdx.x;
   const int64_t i00 = i0;
   const int64_t i01 = ids ? ids[i1] : i1;
-
-  block_q8_1_mmq *y = (block_q8_1_mmq *)vy;
 
   const int64_t ib = (i0 / (4 * QK8_1)) * ne1 + blockIdx.x;
   const int64_t iqs = i0 % (4 * QK8_1);
@@ -256,66 +267,18 @@ static __global__ void quantize_mmq_q8_1_glu(
       mmq_glu_product<input_t>(gate4.z, up4.z, activation, gate_cap, up_cap),
       mmq_glu_product<input_t>(gate4.w, up4.w, activation, gate_cap, up_cap));
 
-  float amax = fabsf(xi.x);
-  amax = fmaxf(amax, fabsf(xi.y));
-  amax = fmaxf(amax, fabsf(xi.z));
-  amax = fmaxf(amax, fabsf(xi.w));
-
-#pragma unroll
-  for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
-  }
-
-  float sum;
-  if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-    sum = xi.x + xi.y + xi.z + xi.w;
-#pragma unroll
-    for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
-      sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
-    }
-  }
-
-  const float d_inv = 127.0f / amax;
-  char4 q;
-  q.x = roundf(xi.x * d_inv);
-  q.y = roundf(xi.y * d_inv);
-  q.z = roundf(xi.z * d_inv);
-  q.w = roundf(xi.w * d_inv);
-
-  char4 *yqs4 = (char4 *)y[ib].qs;
-  yqs4[iqs / 4] = q;
-
-  if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-    if (iqs % 16 != 0 || iqs >= 96) {
-      return;
-    }
-
-    y[ib].d2s6[2 + iqs / 16] = sum;
-
-    if (iqs % 64 != 0) {
-      return;
-    }
-
-    const float d = 1.0f / d_inv;
-    y[ib].d2s6[iqs / 64] = d;
-    return;
-  }
-
-  if (iqs % 32 != 0) {
-    return;
-  }
-
-  const float d = 1.0f / d_inv;
-  if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-    y[ib].ds4[iqs / 32] = make_half2(d, sum);
-  } else {
-    y[ib].d4[iqs / 32] = d;
+  float dq;
+  const float4 residual = quantize_store_mmq_q8_1<ds_layout>(
+      xi, (block_q8_1_mmq *)vy, ib, iqs, dq);
+  if (vy_lo) {
+    store_mmq_residual(residual, (block_q8_1_mmq *)vy_lo, ib, iqs, dq);
   }
 }
 
 template <mmq_q8_1_ds_layout ds_layout>
 static void launch_mmq_quantize_q8_1_typed(const void *x, const int32_t *ids,
-                                           void *vy, int type_x, int64_t ne00,
+                                           void *vy, void *vy_lo, int type_x,
+                                           int64_t ne00,
                                            int64_t s01, int64_t s02,
                                            int64_t s03, int64_t ne0,
                                            int64_t ne1, int64_t ne2,
@@ -329,16 +292,17 @@ static void launch_mmq_quantize_q8_1_typed(const void *x, const int32_t *ids,
   switch ((ggml_type)type_x) {
   case GGML_TYPE_F32:
     quantize_mmq_q8_1<float, ds_layout><<<num_blocks, block_size, 0, s>>>(
-        (const float *)x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
+        (const float *)x, ids, vy, vy_lo, ne00, s01, s02, s03, ne0, ne1, ne2);
     break;
   case GGML_TYPE_F16:
     quantize_mmq_q8_1<half, ds_layout><<<num_blocks, block_size, 0, s>>>(
-        (const half *)x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
+        (const half *)x, ids, vy, vy_lo, ne00, s01, s02, s03, ne0, ne1, ne2);
     break;
   case GGML_TYPE_BF16:
     quantize_mmq_q8_1<__nv_bfloat16, ds_layout>
         <<<num_blocks, block_size, 0, s>>>((const __nv_bfloat16 *)x, ids, vy,
-                                           ne00, s01, s02, s03, ne0, ne1, ne2);
+                                           vy_lo, ne00, s01, s02, s03, ne0, ne1,
+                                           ne2);
     break;
   default:
     break;
@@ -351,7 +315,7 @@ static void launch_mmq_quantize_glu_q8_1_typed(
     int64_t ne00, int64_t s01, int64_t ne0, int64_t ne1, int activation,
     void *stream, float gate_cap = 0.0f, float up_cap = 0.0f,
     const uint32_t *row_experts = nullptr, const float *gate_scales = nullptr,
-    const float *up_scales = nullptr) {
+    const float *up_scales = nullptr, void *vy_lo = nullptr) {
   const int64_t block_num_y = (ne0 + 4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) /
                               (4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
   const dim3 num_blocks(ne1, block_num_y, 1);
@@ -362,19 +326,19 @@ static void launch_mmq_quantize_glu_q8_1_typed(
   case GGML_TYPE_F32:
     quantize_mmq_q8_1_glu<float, ds_layout><<<num_blocks, block_size, 0, s>>>(
         (const float *)gate, (const float *)up, ids, vy, ne00, s01, ne0, ne1,
-        activation, gate_cap, up_cap, row_experts, gate_scales, up_scales);
+        activation, gate_cap, up_cap, row_experts, gate_scales, up_scales, vy_lo);
     break;
   case GGML_TYPE_F16:
     quantize_mmq_q8_1_glu<half, ds_layout><<<num_blocks, block_size, 0, s>>>(
         (const half *)gate, (const half *)up, ids, vy, ne00, s01, ne0, ne1,
-        activation, gate_cap, up_cap, row_experts, gate_scales, up_scales);
+        activation, gate_cap, up_cap, row_experts, gate_scales, up_scales, vy_lo);
     break;
   case GGML_TYPE_BF16:
     quantize_mmq_q8_1_glu<__nv_bfloat16, ds_layout>
         <<<num_blocks, block_size, 0, s>>>(
             (const __nv_bfloat16 *)gate, (const __nv_bfloat16 *)up, ids, vy,
             ne00, s01, ne0, ne1, activation, gate_cap, up_cap, row_experts,
-            gate_scales, up_scales);
+            gate_scales, up_scales, vy_lo);
     break;
   default:
     break;
@@ -390,7 +354,7 @@ extern "C" void launch_mmq_quantize_q8_1_D4(const void *x, const int32_t *ids,
                                             int64_t ne1, int64_t ne2,
                                             int64_t ne3, void *stream) {
   launch_mmq_quantize_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_D4>(
-      x, ids, vy, type_x, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
+      x, ids, vy, nullptr, type_x, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
 }
 
 extern "C" void launch_mmq_quantize_q8_1_DS4(const void *x, const int32_t *ids,
@@ -400,7 +364,7 @@ extern "C" void launch_mmq_quantize_q8_1_DS4(const void *x, const int32_t *ids,
                                              int64_t ne1, int64_t ne2,
                                              int64_t ne3, void *stream) {
   launch_mmq_quantize_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_DS4>(
-      x, ids, vy, type_x, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
+      x, ids, vy, nullptr, type_x, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
 }
 
 extern "C" void launch_mmq_quantize_q8_1_D2S6(
@@ -408,7 +372,7 @@ extern "C" void launch_mmq_quantize_q8_1_D2S6(
     int64_t s01, int64_t s02, int64_t s03, int64_t ne0, int64_t ne1,
     int64_t ne2, int64_t ne3, void *stream) {
   launch_mmq_quantize_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_D2S6>(
-      x, ids, vy, type_x, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
+      x, ids, vy, nullptr, type_x, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
 }
 
 extern "C" void launch_mmq_quantize_glu_q8_1_D4_f32(
@@ -466,4 +430,58 @@ launch_mmq_quantize_glu_q8_1_D2S6(const void *gate, const void *up,
                                   int64_t ne1, int activation, void *stream) {
   launch_mmq_quantize_glu_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_D2S6>(
       gate, up, ids, vy, type_x, ne00, s01, ne0, ne1, activation, stream);
+}
+
+extern "C" void launch_mmq_quantize_q8_1_res_D4(
+    const void *x, const int32_t *ids, void *vy, void *vy_lo, int type_x,
+    int64_t ne00, int64_t s01, int64_t s02, int64_t s03, int64_t ne0,
+    int64_t ne1, int64_t ne2, int64_t ne3, void *stream) {
+  launch_mmq_quantize_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_D4>(
+      x, ids, vy, vy_lo, type_x, ne00, s01, s02, s03, ne0, ne1, ne2, ne3,
+      stream);
+}
+
+extern "C" void launch_mmq_quantize_q8_1_res_DS4(
+    const void *x, const int32_t *ids, void *vy, void *vy_lo, int type_x,
+    int64_t ne00, int64_t s01, int64_t s02, int64_t s03, int64_t ne0,
+    int64_t ne1, int64_t ne2, int64_t ne3, void *stream) {
+  launch_mmq_quantize_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_DS4>(
+      x, ids, vy, vy_lo, type_x, ne00, s01, s02, s03, ne0, ne1, ne2, ne3,
+      stream);
+}
+
+extern "C" void launch_mmq_quantize_q8_1_res_D2S6(
+    const void *x, const int32_t *ids, void *vy, void *vy_lo, int type_x,
+    int64_t ne00, int64_t s01, int64_t s02, int64_t s03, int64_t ne0,
+    int64_t ne1, int64_t ne2, int64_t ne3, void *stream) {
+  launch_mmq_quantize_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_D2S6>(
+      x, ids, vy, vy_lo, type_x, ne00, s01, s02, s03, ne0, ne1, ne2, ne3,
+      stream);
+}
+
+extern "C" void launch_mmq_quantize_glu_q8_1_res_D4(
+    const void *gate, const void *up, const int32_t *ids, void *vy, void *vy_lo,
+    int type_x, int64_t ne00, int64_t s01, int64_t ne0, int64_t ne1,
+    int activation, void *stream) {
+  launch_mmq_quantize_glu_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_D4>(
+      gate, up, ids, vy, type_x, ne00, s01, ne0, ne1, activation, stream, 0.0f,
+      0.0f, nullptr, nullptr, nullptr, vy_lo);
+}
+
+extern "C" void launch_mmq_quantize_glu_q8_1_res_DS4(
+    const void *gate, const void *up, const int32_t *ids, void *vy, void *vy_lo,
+    int type_x, int64_t ne00, int64_t s01, int64_t ne0, int64_t ne1,
+    int activation, void *stream) {
+  launch_mmq_quantize_glu_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_DS4>(
+      gate, up, ids, vy, type_x, ne00, s01, ne0, ne1, activation, stream, 0.0f,
+      0.0f, nullptr, nullptr, nullptr, vy_lo);
+}
+
+extern "C" void launch_mmq_quantize_glu_q8_1_res_D2S6(
+    const void *gate, const void *up, const int32_t *ids, void *vy, void *vy_lo,
+    int type_x, int64_t ne00, int64_t s01, int64_t ne0, int64_t ne1,
+    int activation, void *stream) {
+  launch_mmq_quantize_glu_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_D2S6>(
+      gate, up, ids, vy, type_x, ne00, s01, ne0, ne1, activation, stream, 0.0f,
+      0.0f, nullptr, nullptr, nullptr, vy_lo);
 }

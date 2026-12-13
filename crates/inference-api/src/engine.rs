@@ -173,6 +173,10 @@ pub struct ModelSpec {
     pub jinja_explicit: Option<String>,
     #[serde(default)]
     pub max_model_len: Option<usize>,
+    /// Residual activation blocks for this model's quantized matmuls forced on or off, in place of
+    /// `runtime.residual_activations`.
+    #[serde(default)]
+    pub residual_activations: Option<bool>,
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub hf_config_overrides: Option<HfConfigOverrides>,
@@ -281,6 +285,7 @@ impl ModelSpec {
         config.chat_template = self.chat_template;
         config.jinja_explicit = self.jinja_explicit;
         config.max_model_len = self.max_model_len;
+        config.residual_activations = self.residual_activations;
         config.hf_config_overrides = self.hf_config_overrides;
         config.num_device_layers = self.device_layers;
         config.in_situ_quant = self.isq;
@@ -408,6 +413,10 @@ pub struct RuntimeSpec {
     pub jinja_explicit: Option<String>,
     #[serde(default)]
     pub max_model_len: Option<usize>,
+    /// Quantized matmuls also read each int8 activation block's residual (f32-level products); unset leaves it to
+    /// the model (on for models that need it, such as Gemma 4).
+    #[serde(default)]
+    pub residual_activations: Option<bool>,
     /// In-situ quantization, e.g. `q4k`.
     #[serde(default)]
     pub isq: Option<String>,
@@ -915,6 +924,7 @@ impl EngineSpec {
             .with_chat_template_optional(runtime.chat_template)
             .with_jinja_explicit_optional(runtime.jinja_explicit)
             .with_max_model_len_optional(runtime.max_model_len)
+            .with_residual_activations(runtime.residual_activations)
             .with_in_situ_quant_optional(runtime.isq)
             .with_recipes(recipes)
             .with_hf_revision_optional(runtime.hf_revision)

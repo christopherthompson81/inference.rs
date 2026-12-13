@@ -34,7 +34,9 @@ use crate::gguf::{
 use crate::pipeline::LoadOptions;
 use crate::pipeline::chat_template::GenerationConfig;
 use crate::pipeline::hf::{build_api, get_file, list_repo_files};
-use crate::pipeline::loaders::{MultimodalLoaderTypeExt, stamp_qk_rope_layout};
+use crate::pipeline::loaders::{
+    MultimodalLoaderTypeExt, NormalLoaderTypeExt, stamp_qk_rope_layout,
+};
 use crate::pipeline::loading::PreparedSource;
 use crate::pipeline::multimodal::{MultimodalLoaderBuilder, MultimodalSpecificConfig};
 use crate::pipeline::normal::{NormalLoaderBuilder, NormalSpecificConfig};
@@ -217,6 +219,8 @@ pub struct GGUFSpecificConfig {
     /// Recursively merged into the config the GGUF's metadata synthesizes (or the external one), as a checkpoint's
     /// `config.json` takes them.
     pub hf_config_overrides: Option<super::HfConfigOverrides>,
+    /// Residual activation blocks on or off, over the model's own choice.
+    pub residual_activations: Option<bool>,
 }
 
 impl GGUFSpecificConfig {
@@ -233,6 +237,7 @@ impl GGUFSpecificConfig {
             matformer_config_path: self.matformer_config_path.clone(),
             matformer_slice_name: self.matformer_slice_name.clone(),
             hf_config_overrides: self.hf_config_overrides.clone(),
+            residual_activations: self.residual_activations,
             ..Default::default()
         }
     }
@@ -1283,6 +1288,19 @@ impl GGUFLoader {
                 );
             }
         }
+        // the source's dtype as the loader will resolve it
+        let residual_dtype = inference_nn::utils::normal::ResidualDType {
+            dtype: options.dtype,
+            residual: self.config.residual_activations.unwrap_or_else(|| {
+                loader_type
+                    .loader()
+                    .is_ok_and(|loader| loader.residual_activations(&config))
+            }),
+        };
+        let options = LoadOptions {
+            dtype: &residual_dtype,
+            ..options
+        };
         let mut source =
             self.prepare_source(&archive, &bindings, paths, &options, config, rope_pairing)?;
         source.switch = switch.map(Arc::new);
@@ -1299,6 +1317,7 @@ impl GGUFLoader {
                 matformer_config_path: self.config.matformer_config_path.clone(),
                 matformer_slice_name: self.config.matformer_slice_name.clone(),
                 max_model_len: self.config.max_model_len,
+                residual_activations: self.config.residual_activations,
                 ..Default::default()
             },
             None,
@@ -1628,6 +1647,19 @@ impl GGUFLoader {
             ensure_gemma3_vision_config(&config)?;
         }
         let template_overrides_gguf = loader_type.loader()?.template_overrides_gguf(&config);
+        // the source's dtype as the loader will resolve it
+        let residual_dtype = inference_nn::utils::normal::ResidualDType {
+            dtype: options.dtype,
+            residual: self.config.residual_activations.unwrap_or_else(|| {
+                loader_type
+                    .loader()
+                    .is_ok_and(|l| l.residual_activations(&config))
+            }),
+        };
+        let options = LoadOptions {
+            dtype: &residual_dtype,
+            ..options
+        };
         let mut source =
             self.prepare_source(&archive, &bindings, paths, &options, config, rope_pairing)?;
         if template_overrides_gguf {

@@ -162,6 +162,13 @@ pub fn with_shared_input<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     out
 }
 
+// the dp4a matvecs of these formats take residual columns (mmvq_rows.cuh's don't), quantized from f32
+fn takes_residual(input_ty: DType, dtype: GgufType) -> bool {
+    input_ty == DType::F32
+        && matches!(dtype, GgufType::Q4_0 | GgufType::Q5_0 | GgufType::Q8_0)
+        && inference_tensor::residual::residual_activations()
+}
+
 // Launcher dispatch by weight and output dtype.
 
 type PlainLauncher = unsafe extern "C" fn(
@@ -173,6 +180,7 @@ type PlainLauncher = unsafe extern "C" fn(
     stride_col_y: i32,
     stride_col_dst: i32,
     b_size: i32,
+    residual: i32,
     stream: *mut std::ffi::c_void,
 );
 
@@ -187,6 +195,7 @@ type FusedGluLauncher = unsafe extern "C" fn(
     stride_col_dst: i32,
     b_size: i32,
     activation: i32,
+    residual: i32,
     stream: *mut std::ffi::c_void,
 );
 
@@ -204,6 +213,7 @@ type FusedQkvLauncher = unsafe extern "C" fn(
     nrows_v: i32,
     stride_col_y: i32,
     b_size: i32,
+    residual: i32,
     stream: *mut std::ffi::c_void,
 );
 
@@ -544,7 +554,8 @@ pub fn plain<W: KernelWeight + ?Sized>(w: &W, xs: &Tensor) -> Result<Tensor> {
     let k_padded = pad(k, MATRIX_ROW_PADDING);
     let num_blocks_per_row = k_padded / Q8_1_BLOCK_SIZE;
     let dst_row_bytes = num_blocks_per_row * Q8_1_TYPE_SIZE;
-    let scratch_bytes = b_size * dst_row_bytes;
+    let residual = takes_residual(xs.dtype(), dtype);
+    let scratch_bytes = if residual { 2 } else { 1 } * b_size * dst_row_bytes;
 
     let mut workspace = WORKSPACE.ensure(&dev, scratch_bytes, &stream)?;
     let (scratch_ptr, _scratch_guard) = workspace.ptr_mut();
@@ -582,6 +593,7 @@ pub fn plain<W: KernelWeight + ?Sized>(w: &W, xs: &Tensor) -> Result<Tensor> {
                         stride_col_y,
                         stride_col_dst,
                         b_size as i32,
+                        residual as i32,
                         stream_ptr,
                     );
                 }
@@ -620,6 +632,7 @@ pub fn plain<W: KernelWeight + ?Sized>(w: &W, xs: &Tensor) -> Result<Tensor> {
                         stride_col_y,
                         stride_col_dst,
                         b_size as i32,
+                        residual as i32,
                         stream_ptr,
                     );
                 }
@@ -640,7 +653,11 @@ pub fn plain<W: KernelWeight + ?Sized>(w: &W, xs: &Tensor) -> Result<Tensor> {
                 let (out_ptr, _out_guard) = slice_ptr_mut_on_stream(&mut out, 0, &stream);
 
                 unsafe {
-                    ffi::launch_mmvq_gguf_quantize_q8_1_f32(
+                    (if residual {
+                        ffi::launch_mmvq_gguf_quantize_q8_1_res_f32
+                    } else {
+                        ffi::launch_mmvq_gguf_quantize_q8_1_f32
+                    })(
                         xs_ptr as *const std::ffi::c_void,
                         scratch_ptr,
                         k as i32,
@@ -658,6 +675,7 @@ pub fn plain<W: KernelWeight + ?Sized>(w: &W, xs: &Tensor) -> Result<Tensor> {
                         stride_col_y,
                         stride_col_dst,
                         b_size as i32,
+                        residual as i32,
                         stream_ptr,
                     );
                 }
@@ -747,7 +765,8 @@ pub fn fused_glu(
     let k_padded = pad(k, MATRIX_ROW_PADDING);
     let num_blocks_per_row = k_padded / Q8_1_BLOCK_SIZE;
     let dst_row_bytes = num_blocks_per_row * Q8_1_TYPE_SIZE;
-    let scratch_bytes = b_size * dst_row_bytes;
+    let residual = takes_residual(xs.dtype(), dtype);
+    let scratch_bytes = if residual { 2 } else { 1 } * b_size * dst_row_bytes;
 
     let mut workspace = WORKSPACE.ensure(&dev, scratch_bytes, &stream)?;
     let (scratch_ptr, _scratch_guard) = workspace.ptr_mut();
@@ -789,6 +808,7 @@ pub fn fused_glu(
                         stride_col_dst,
                         b_size as i32,
                         activation,
+                        residual as i32,
                         stream_ptr,
                     );
                 }
@@ -828,6 +848,7 @@ pub fn fused_glu(
                         stride_col_dst,
                         b_size as i32,
                         activation,
+                        residual as i32,
                         stream_ptr,
                     );
                 }
@@ -848,7 +869,11 @@ pub fn fused_glu(
                 let (out_ptr, _out_guard) = slice_ptr_mut_on_stream(&mut out, 0, &stream);
 
                 unsafe {
-                    ffi::launch_mmvq_gguf_quantize_q8_1_f32(
+                    (if residual {
+                        ffi::launch_mmvq_gguf_quantize_q8_1_res_f32
+                    } else {
+                        ffi::launch_mmvq_gguf_quantize_q8_1_f32
+                    })(
                         xs_ptr as *const std::ffi::c_void,
                         scratch_ptr,
                         k as i32,
@@ -867,6 +892,7 @@ pub fn fused_glu(
                         stride_col_dst,
                         b_size as i32,
                         activation,
+                        residual as i32,
                         stream_ptr,
                     );
                 }
@@ -962,7 +988,8 @@ pub fn fused_qkv(
     let k_padded = pad(k, MATRIX_ROW_PADDING);
     let num_blocks_per_row = k_padded / Q8_1_BLOCK_SIZE;
     let dst_row_bytes = num_blocks_per_row * Q8_1_TYPE_SIZE;
-    let scratch_bytes = b_size * dst_row_bytes;
+    let residual = takes_residual(xs.dtype(), dtype);
+    let scratch_bytes = if residual { 2 } else { 1 } * b_size * dst_row_bytes;
 
     let mut workspace = WORKSPACE.ensure(&dev, scratch_bytes, &stream)?;
     let (scratch_ptr, _scratch_guard) = workspace.ptr_mut();
@@ -1011,6 +1038,7 @@ pub fn fused_qkv(
                         v_nrows as i32,
                         stride_col_y,
                         b_size as i32,
+                        residual as i32,
                         stream_ptr,
                     );
                 }
@@ -1066,6 +1094,7 @@ pub fn fused_qkv(
                         v_nrows as i32,
                         stride_col_y,
                         b_size as i32,
+                        residual as i32,
                         stream_ptr,
                     );
                 }
@@ -1099,7 +1128,11 @@ pub fn fused_qkv(
                 let (v_out_ptr, _v_out_guard) = slice_ptr_mut_on_stream(&mut v_out, 0, &stream);
 
                 unsafe {
-                    ffi::launch_mmvq_gguf_quantize_q8_1_f32(
+                    (if residual {
+                        ffi::launch_mmvq_gguf_quantize_q8_1_res_f32
+                    } else {
+                        ffi::launch_mmvq_gguf_quantize_q8_1_f32
+                    })(
                         xs_ptr as *const std::ffi::c_void,
                         scratch_ptr,
                         k as i32,
@@ -1121,6 +1154,7 @@ pub fn fused_qkv(
                         v_nrows as i32,
                         stride_col_y,
                         b_size as i32,
+                        residual as i32,
                         stream_ptr,
                     );
                 }
