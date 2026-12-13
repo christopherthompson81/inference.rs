@@ -145,6 +145,8 @@ pub(crate) struct Stream {
     spare: Vec<(vk::CommandBuffer, vk::Fence)>,
     // fences for replays' submits, one each, as replays of one capture may be in flight together
     replay_fences: Vec<vk::Fence>,
+    // spare replay stamps, for the batch-only profile
+    stamps: Vec<ReplayStamp>,
     // batches recorded under a capture: ended, never submitted, kept for replays
     pub(crate) captured: Option<Vec<Batch>>,
 }
@@ -174,6 +176,46 @@ pub(crate) struct Batch {
     pub(crate) idle_check_at: usize,
     // the host read back from the device between the previous submit and this one, while profiling
     pub(crate) after_read_back: bool,
+    // a replay's start and end timestamps, under the batch-only profile
+    stamp: Option<ReplayStamp>,
+}
+
+// command buffers stamping a replay's start and end into a pool of its own, submitted around the capture's buffers: the
+// capture's own pools are shared by every replay, and the next replay may reset them before this one is read
+struct ReplayStamp {
+    begin: vk::CommandBuffer,
+    end: vk::CommandBuffer,
+    pool: vk::QueryPool,
+}
+
+impl ReplayStamp {
+    fn new(device: &ash::Device, command_pool: vk::CommandPool) -> Result<Self> {
+        let alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(2);
+        let info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(2);
+        // SAFETY: the buffers are recorded once here and resubmitted only after the replay using them finished
+        unsafe {
+            let buffers = device.allocate_command_buffers(&alloc)?;
+            let pool = device.create_query_pool(&info, None)?;
+            let begin = vk::CommandBufferBeginInfo::default();
+            device.begin_command_buffer(buffers[0], &begin)?;
+            device.cmd_reset_query_pool(buffers[0], pool, 0, 2);
+            device.cmd_write_timestamp(buffers[0], vk::PipelineStageFlags::TOP_OF_PIPE, pool, 0);
+            device.end_command_buffer(buffers[0])?;
+            device.begin_command_buffer(buffers[1], &begin)?;
+            device.cmd_write_timestamp(buffers[1], vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 1);
+            device.end_command_buffer(buffers[1])?;
+            Ok(Self {
+                begin: buffers[0],
+                end: buffers[1],
+                pool,
+            })
+        }
+    }
 }
 
 /// Set to profile the GPU time of each kernel, printed every `PROFILE_PRINT_SECS`.
@@ -500,14 +542,73 @@ pub(crate) fn count_phase_dispatch() {
     if !host_phases_on() {
         return;
     }
-    let dispatches = HOST_PHASE_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    HOST_PHASE_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    print_host_phases();
+}
+
+// each caller-named span's count and ns since the last print, in first-seen order
+static HOST_SPANS: std::sync::Mutex<Vec<(&'static str, u64, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Host work outside recording a caller names (a replayed step's input writes, its hooks), timed until the guard
+/// drops under [`HOST_PHASES_ENV`] and printed beside the phases: count, microseconds each and in all.
+pub struct HostSpan(Option<(&'static str, std::time::Instant)>);
+
+/// Starts timing `label`'s span (nothing unless [`HOST_PHASES_ENV`] is set).
+pub fn host_span(label: &'static str) -> HostSpan {
+    HostSpan(host_phases_on().then(|| (label, std::time::Instant::now())))
+}
+
+impl Drop for HostSpan {
+    fn drop(&mut self) {
+        let Some((label, start)) = self.0 else {
+            return;
+        };
+        let ns = start.elapsed().as_nanos() as u64;
+        {
+            let mut spans = HOST_SPANS.lock().expect("host spans poisoned");
+            match spans.iter_mut().find(|s| s.0 == label) {
+                Some(span) => {
+                    span.1 += 1;
+                    span.2 += ns;
+                }
+                None => spans.push((label, 1, ns)),
+            }
+        }
+        print_host_phases();
+    }
+}
+
+// prints the phases a dispatch and the spans every `PROFILE_PRINT_SECS`
+fn print_host_phases() {
     let mut since = HOST_PHASE_SINCE.lock().expect("host phase clock poisoned");
     let start = *since.get_or_insert_with(std::time::Instant::now);
     if start.elapsed().as_secs() < PROFILE_PRINT_SECS {
         return;
     }
     *since = Some(std::time::Instant::now());
-    HOST_PHASE_DISPATCHES.store(0, std::sync::atomic::Ordering::Relaxed);
+    let spans = std::mem::take(&mut *HOST_SPANS.lock().expect("host spans poisoned"));
+    if !spans.is_empty() {
+        let spans: Vec<String> = spans
+            .iter()
+            .map(|(label, count, ns)| {
+                format!(
+                    "{label} {count}x {:.1} us ({:.1} ms)",
+                    *ns as f64 / 1e3 / *count as f64,
+                    *ns as f64 / 1e6
+                )
+            })
+            .collect();
+        eprintln!(
+            "vulkan host spans over {:.1} s: {}",
+            start.elapsed().as_secs_f64(),
+            spans.join(", ")
+        );
+    }
+    let dispatches = HOST_PHASE_DISPATCHES.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if dispatches == 0 {
+        return;
+    }
     let us: Vec<String> = HOST_PHASE_NAMES
         .iter()
         .zip(&HOST_PHASE_NS)
@@ -847,6 +948,8 @@ pub(crate) struct Profile {
     idle: [(u64, f64); IDLE_BUCKETS_US.len() + 1],
     // of those gaps, the ones before a batch submitted after a read-back: a count and ns
     idle_after_read: (u64, f64),
+    // replays reaped after a later replay of their capture reset its pool, so missing from the times above
+    untimed_replays: u64,
 }
 
 impl Profile {
@@ -990,8 +1093,12 @@ impl Profile {
             } else {
                 String::new()
             };
+            let untimed = match std::mem::take(&mut self.untimed_replays) {
+                0 => String::new(),
+                n => format!("; {n} replays untimed (overlapped by the next)"),
+            };
             eprintln!(
-                "  idle between batches {:.1} ms ({}){after_read}",
+                "  idle between batches {:.1} ms ({}){after_read}{untimed}",
                 idle / 1e6,
                 buckets.join(", ")
             );
@@ -1241,6 +1348,7 @@ impl Stream {
             in_flight: VecDeque::new(),
             spare: Vec::new(),
             replay_fences: Vec::new(),
+            stamps: Vec::new(),
             captured: None,
         })
     }
@@ -1298,6 +1406,7 @@ impl Stream {
                 replayed: Vec::new(),
                 idle_check_at: DISPATCHES_WHEN_IDLE,
                 after_read_back: false,
+                stamp: None,
             });
         }
         Ok(self.open.as_mut().expect("opened above"))
@@ -1340,6 +1449,24 @@ impl Stream {
             // SAFETY: a fence for this stream's replays, destroyed with the stream
             None => unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None)? },
         };
+        let stamp = match self.profile.is_some() && profile_batches_only() {
+            true => Some(match self.stamps.pop() {
+                Some(stamp) => stamp,
+                None => ReplayStamp::new(device, self.pool)?,
+            }),
+            false => None,
+        };
+        let stamped: Vec<vk::CommandBuffer>;
+        let buffers = match &stamp {
+            Some(stamp) => {
+                stamped = std::iter::once(stamp.begin)
+                    .chain(buffers.iter().copied())
+                    .chain(std::iter::once(stamp.end))
+                    .collect();
+                &stamped[..]
+            }
+            None => buffers,
+        };
         let serial = self.submitted + 1;
         let signal = [self.timeline];
         let signal_values = [serial];
@@ -1370,6 +1497,7 @@ impl Stream {
             replayed,
             idle_check_at: DISPATCHES_WHEN_IDLE,
             after_read_back: take_read_back_since_submit(),
+            stamp,
         });
         // whatever records next orders after the replay's commands
         self.owed = Some(Owed::ALL);
@@ -1426,17 +1554,7 @@ impl Stream {
         batch.bytes = bytes;
         self.owed = batch.owed;
         self.hazards = std::mem::take(&mut batch.hazards);
-        if let Some(pool) = batch.queries.filter(|_| profile_batches_only()) {
-            // SAFETY: the buffer is recording and query 1 of its pool is reset and unwritten
-            unsafe {
-                device.cmd_write_timestamp(
-                    batch.buffer,
-                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    pool,
-                    1,
-                );
-            }
-        }
+        close_stamp(device, &batch);
         let buffers = [batch.buffer];
         let (semaphores, values): (Vec<_>, Vec<_>) = waits.iter().copied().unzip();
         let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
@@ -1512,7 +1630,23 @@ impl Stream {
             if !done {
                 break;
             }
-            let batch = self.in_flight.pop_front().expect("checked above");
+            let mut batch = self.in_flight.pop_front().expect("checked above");
+            if let Some(stamp) = batch.stamp.take() {
+                let mut ticks = [0u64; 2];
+                // SAFETY: the replay finished, so both of its stamps are written
+                unsafe {
+                    device.get_query_pool_results(
+                        stamp.pool,
+                        0,
+                        &mut ticks,
+                        vk::QueryResultFlags::TYPE_64,
+                    )?;
+                }
+                if let Some(profile) = profile.as_deref_mut() {
+                    profile.add(&[], &ticks, batch.after_read_back);
+                }
+                self.stamps.push(stamp);
+            }
             if let (Some(pool), Some(profile)) = (batch.queries, profile.as_deref_mut()) {
                 let written = if profile_batches_only() {
                     2
@@ -1535,16 +1669,21 @@ impl Stream {
             if let Some(profile) = profile.as_deref_mut() {
                 for (i, (pool, profiled)) in batch.replayed.iter().enumerate() {
                     let mut ticks = vec![0u64; profiled.len() + 1];
-                    // SAFETY: the replay finished, so every timestamp its batches wrote is available
-                    unsafe {
+                    // SAFETY: the pool outlives the capture and `ticks` holds `written` results
+                    let read = unsafe {
                         device.get_query_pool_results(
                             *pool,
                             0,
                             &mut ticks,
                             vk::QueryResultFlags::TYPE_64,
-                        )?;
+                        )
+                    };
+                    match read {
+                        Ok(()) => profile.add(profiled, &ticks, i == 0 && batch.after_read_back),
+                        // a later replay of the capture, already submitted, reset its pool: this one goes untimed
+                        Err(vk::Result::NOT_READY) => profile.untimed_replays += 1,
+                        Err(err) => return Err(err.into()),
                     }
-                    profile.add(profiled, &ticks, i == 0 && batch.after_read_back);
                 }
             }
             if batch.replay {
@@ -1574,8 +1713,26 @@ impl Stream {
             for fence in self.replay_fences.drain(..) {
                 device.destroy_fence(fence, None);
             }
+            for stamp in self.stamps.drain(..) {
+                device.destroy_query_pool(stamp.pool, None);
+            }
             device.destroy_semaphore(self.timeline, None);
             device.destroy_command_pool(self.pool, None);
+        }
+    }
+}
+
+// a batch's closing timestamp (query 1 of its pool) when only batches are timed
+fn close_stamp(device: &ash::Device, batch: &Batch) {
+    if let Some(pool) = batch.queries.filter(|_| profile_batches_only()) {
+        // SAFETY: the buffer is recording and query 1 of its pool is reset and unwritten
+        unsafe {
+            device.cmd_write_timestamp(
+                batch.buffer,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                pool,
+                1,
+            );
         }
     }
 }

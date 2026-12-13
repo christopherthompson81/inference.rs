@@ -205,6 +205,7 @@ impl VulkanDecodeReplay {
         // most recent last, so the eviction below drops the least recently replayed
         let entry = self.entries.remove(at);
         let skip = usize::from(resident);
+        let inputs = inference_tensor::vulkan::host_span("replay inputs");
         // host inputs (the metadata) go in together from one staging buffer; device ones (token ids, slots) by a copy
         let mut host = Vec::new();
         for (dst, src) in entry.inputs.iter().zip(&step.tensors).skip(skip) {
@@ -215,13 +216,21 @@ impl VulkanDecodeReplay {
             }
         }
         inference_tensor::vulkan::write_from_host(&host)?;
+        drop(inputs);
         if !before_submit()? {
             self.entries.push(entry);
             return Ok(None);
         }
-        (hooks.before)()?;
+        {
+            let _hooks = inference_tensor::vulkan::host_span("replay model hooks");
+            (hooks.before)()?;
+        }
         inference_tensor::vulkan::replay(&entry.capture)?;
-        (hooks.after)(entry.serial)?;
+        {
+            let _hooks = inference_tensor::vulkan::host_span("replay model hooks");
+            (hooks.after)(entry.serial)?;
+        }
+        let _logits = inference_tensor::vulkan::host_span("replay logits copy");
         let logits = entry.logits.copy()?;
         let resident_input = entry.inputs[0].clone();
         self.entries.push(entry);

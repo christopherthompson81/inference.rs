@@ -1205,6 +1205,7 @@ impl Device {
     /// once the stream next synchronizes. It queues behind an earlier replay of it still running rather than waiting
     /// for it: the captured buffers allow simultaneous use, and each opens on a barrier after all before it.
     pub fn replay(&self, capture: &Capture) -> Result<()> {
+        let _span = crate::host_span("kit replay submit");
         let index = capture.inner.stream;
         let lane = &self.lanes[index];
         let mut stream = lane.stream.lock().expect("vulkan stream poisoned");
@@ -1212,8 +1213,15 @@ impl Device {
         if stream.captured.is_some() {
             return Err(crate::Error::Capture("replays inside a capture"));
         }
-        self.flush_lane(index, &mut stream)?;
-        stream.reap(&self.device, false)?;
+        {
+            let _flush = crate::host_span("kit replay: open batch submit");
+            self.flush_lane(index, &mut stream)?;
+        }
+        {
+            let _reap = crate::host_span("kit replay: reap");
+            stream.reap(&self.device, false)?;
+        }
+        let _submit = crate::host_span("kit replay: queue submit");
         let serial = stream.submit_replay(
             &self.device,
             &capture.inner.buffers,
