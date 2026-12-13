@@ -1636,6 +1636,20 @@ impl Recorder<'_> {
             4 * (reads(a.batch_stride, op.m * op.k) + reads(b.batch_stride, op.n * op.k) + count),
         );
         let tiled = op.m >= TILED_MIN && op.n >= TILED_MIN && op.batch <= MAX_GROUPS_Z;
+        // both operands run along k from four-float boundaries: the builds that load four at a time apply
+        let contiguous_k = a.col_stride == 1
+            && b.row_stride == 1
+            && [
+                a.offset,
+                a.row_stride,
+                a.batch_stride,
+                b.offset,
+                b.col_stride,
+                b.batch_stride,
+                op.k,
+            ]
+            .iter()
+            .all(|v| v.is_multiple_of(4));
         // on an iGPU too, unlike the quantized matmuls: f32 has no int8 dot product to lose to (a 780M's Parakeet
         // encoder products ran ~1 TFLOPS tiled, 1.5-2.4 here)
         if tiled
@@ -1655,19 +1669,6 @@ impl Recorder<'_> {
                 ],
             );
         } else if tiled && let Some(splits) = self.f32_splits(op) {
-            let contiguous_k = a.col_stride == 1
-                && b.row_stride == 1
-                && [
-                    a.offset,
-                    a.row_stride,
-                    a.batch_stride,
-                    b.offset,
-                    b.col_stride,
-                    b.batch_stride,
-                    op.k,
-                ]
-                .iter()
-                .all(|v| v.is_multiple_of(4));
             let kernels = &self.context.kernels;
             let pipeline = if contiguous_k {
                 &kernels.matmul_f32_split_vec4
@@ -1726,7 +1727,13 @@ impl Recorder<'_> {
         } else if op.k >= DOT_MIN_K && (op.k >= DOT_ANY_OUTPUTS_K || count <= op.k) {
             let groups = dot_groups(op);
             let groups_x = grid_x(groups);
-            self.context.kernels.matmul_f32_dot.dispatch(
+            let kernels = &self.context.kernels;
+            let pipeline = if contiguous_k {
+                &kernels.matmul_f32_dot_vec4
+            } else {
+                &kernels.matmul_f32_dot
+            };
+            pipeline.dispatch(
                 self,
                 &buffers,
                 &bytes,

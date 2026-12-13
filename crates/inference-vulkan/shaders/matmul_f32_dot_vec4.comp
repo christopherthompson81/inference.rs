@@ -1,0 +1,5 @@
+#version 450
+// matmul_f32_dot.comp for operands contiguous along k and aligned to four floats, loading four at a time
+#extension GL_GOOGLE_include_directive : require
+#define VEC4
+#include "matmul_f32_dot_main.glsl"

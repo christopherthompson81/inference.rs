@@ -246,6 +246,7 @@ kernels! {
     conv2d_f16: CONV2D_BF16, ops::BINDINGS, ops::CONV2D_PUSH_BYTES, HALF_F16;
     im2col_bf16: IM2COL_BF16, ops::IM2COL_BINDINGS, ops::CONV2D_PUSH_BYTES;
     matmul_f32_dot: MATMUL_F32_DOT, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
+    matmul_f32_dot_vec4: MATMUL_F32_DOT_VEC4, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
     matmul_bf16: MATMUL_BF16, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
     matmul_f16: MATMUL_BF16, ops::BINDINGS, ops::MATMUL_PUSH_BYTES, HALF_F16;
     matmul_bf16_dot: MATMUL_BF16_DOT, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
@@ -5940,6 +5941,101 @@ mod tests {
                 },
             )?;
             println!("router {tokens} tokens x {experts} experts x {hidden}:\n{comparison}");
+        }
+        Ok(())
+    }
+
+    // A decode's f32 products by matmul_f32_dot's scalar and four-float builds, against the f64 product
+    #[test]
+    #[ignore = "benchmark"]
+    fn f32_dot_compare() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const TOLERANCE: f64 = 1e-5;
+        const ROWS: usize = 8;
+        let bench = crate::kit::Bench::new(context.device())?;
+        for (m, n, k) in [
+            (1, 257, 2048),
+            (1, 512, 2048),
+            (1, 8192, 2048),
+            (8, 257, 2048),
+        ] {
+            let x: Vec<f32> = (0..m * k)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
+                .collect();
+            let w: Vec<f32> = (0..n * k)
+                .map(|i| ((i * 53 % 97) as f32 - 48.0) / 480.0)
+                .collect();
+            let expected: Vec<f64> = (0..m * n)
+                .map(|o| {
+                    let (r, c) = (o / n, o % n);
+                    (0..k)
+                        .map(|h| f64::from(x[r * k + h]) * f64::from(w[c * k + h]))
+                        .sum()
+                })
+                .collect();
+            let scale = expected.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+            let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+            let ws = Arc::new(Buffer::with_f32(context.device(), &w)?);
+            let outs = (0..2)
+                .map(|_| Buffer::new(context.device(), m * n * 4).map(Arc::new))
+                .collect::<Result<Vec<_>>>()?;
+            let push = push_words(&[1, m, n, k, 0, 0, k, 1, 0, 0, 1, k])?;
+            let error = |y: &Arc<Buffer>| -> Result<f64> {
+                Ok(y.read_f32()?
+                    .iter()
+                    .zip(&expected)
+                    .map(|(&g, &e)| (f64::from(g) - e).abs() / scale)
+                    .fold(0.0, f64::max))
+            };
+            let run = |r: &Recorder<'_>,
+                       pipeline: &Pipeline,
+                       cols: usize,
+                       y: &Arc<Buffer>|
+             -> Result<()> {
+                let groups = m.div_ceil(ROWS) * n.div_ceil(cols);
+                let groups_x = crate::ops::grid_x(groups);
+                pipeline.dispatch(
+                    r,
+                    &[xs.buffer, ws.buffer, y.buffer],
+                    &push,
+                    [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+                );
+                r.retain(xs.clone());
+                r.retain(ws.clone());
+                r.retain(y.clone());
+                Ok(())
+            };
+            let (run, error, context, outs) = (&run, &error, &context, &outs);
+            let mut variants = vec![
+                crate::kit::Variant::new("scalar", move |raw, _| {
+                    run(
+                        &context.wrap(raw),
+                        &context.kernels.matmul_f32_dot,
+                        1,
+                        &outs[0],
+                    )
+                })
+                .checked(move || error(&outs[0])),
+                crate::kit::Variant::new("vec4", move |raw, _| {
+                    run(
+                        &context.wrap(raw),
+                        &context.kernels.matmul_f32_dot_vec4,
+                        1,
+                        &outs[1],
+                    )
+                })
+                .checked(move || error(&outs[1])),
+            ];
+            let comparison = bench.compare(
+                &mut variants,
+                &crate::kit::Compare {
+                    tolerance: TOLERANCE,
+                    ..Default::default()
+                },
+            )?;
+            println!("f32 dot m={m} n={n} k={k}:\n{comparison}");
         }
         Ok(())
     }
