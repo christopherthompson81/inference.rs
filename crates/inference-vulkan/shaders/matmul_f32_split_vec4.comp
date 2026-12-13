@@ -1,0 +1,10 @@
+#version 450
+// matmul_f32_split.comp for operands contiguous along k, loading four floats at a time
+#extension GL_GOOGLE_include_directive : require
+#define TILE_M 128
+#define TILE_N 64
+#define THREAD_M 8
+#define THREAD_N 8
+#define TILE_K 32
+#define VEC4_K
+#include "matmul_f32_tiled_main.glsl"

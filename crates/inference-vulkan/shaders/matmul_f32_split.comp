@@ -1,0 +1,9 @@
+#version 450
+// matmul_f32_tiled_main.glsl in 128 x 64 tiles of 8 x 8 a thread, k split across grid z where the grid is short
+#extension GL_GOOGLE_include_directive : require
+#define TILE_M 128
+#define TILE_N 64
+#define THREAD_M 8
+#define THREAD_N 8
+#define TILE_K 32
+#include "matmul_f32_tiled_main.glsl"

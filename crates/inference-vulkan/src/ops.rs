@@ -48,6 +48,9 @@ const TILE_N: usize = 64;
 const TILED_MIN: usize = 16;
 // matmul_f32_tiled32's tile, taken below this many 64 x 64 tiles
 const SMALL_TILE: usize = 32;
+// matmul_f32_split's tile, its rows and columns
+const SPLIT_TILE_M: usize = 128;
+const SPLIT_TILE_N: usize = 64;
 // matmul_f32_cm's tile
 const CM_TILE: usize = 128;
 // the shortest inner dimension an f32 product takes to the matrix cores: one 16-wide step. A rank-1 product (a RoPE
@@ -1651,6 +1654,53 @@ impl Recorder<'_> {
                     op.batch as u32,
                 ],
             );
+        } else if tiled && let Some(splits) = self.f32_splits(op) {
+            let contiguous_k = a.col_stride == 1
+                && b.row_stride == 1
+                && [
+                    a.offset,
+                    a.row_stride,
+                    a.batch_stride,
+                    b.offset,
+                    b.col_stride,
+                    b.batch_stride,
+                    op.k,
+                ]
+                .iter()
+                .all(|v| v.is_multiple_of(4));
+            let kernels = &self.context.kernels;
+            let pipeline = if contiguous_k {
+                &kernels.matmul_f32_split_vec4
+            } else {
+                &kernels.matmul_f32_split
+            };
+            let count = op.batch * op.m * op.n;
+            // each split's sums in a slice of their own, added in order after: the same output every run
+            let parts = (splits > 1)
+                .then(|| Buffer::new(op.out.device(), splits * count * 4).map(Arc::new))
+                .transpose()?;
+            let target = parts.as_ref().map_or(op.out.buffer, |p| p.buffer);
+            pipeline.dispatch(
+                self,
+                &[a.buffer.buffer, b.buffer.buffer, target],
+                &bytes,
+                [
+                    op.n.div_ceil(SPLIT_TILE_N) as u32,
+                    op.m.div_ceil(SPLIT_TILE_M) as u32,
+                    (op.batch * splits) as u32,
+                ],
+            );
+            if let Some(parts) = parts {
+                let groups = count.div_ceil(crate::kernels::SPLIT_K_SUM_THREADS);
+                let groups_x = grid_x(groups);
+                kernels.split_k_sum.dispatch(
+                    self,
+                    &[parts.buffer, op.out.buffer],
+                    &words(&[count, splits, count, 0])?,
+                    [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+                );
+                self.retain(parts);
+            }
         } else if tiled {
             // a product whose 64 x 64 tiles leave most of the device idle (a router's 128 experts) takes 32 x 32
             let tiles = op.n.div_ceil(TILE_N) * op.m.div_ceil(TILE_M) * op.batch;
@@ -1693,6 +1743,18 @@ impl Recorder<'_> {
             self.retain(buffer.clone());
         }
         Ok(())
+    }
+}
+
+impl Recorder<'_> {
+    // the splits of k an f32 product's split build takes, or None where the device's residency is unknown
+    fn f32_splits(&self, op: &MatMul<'_>) -> Option<usize> {
+        let device = self.context.device();
+        let pipeline = &self.context.kernels.matmul_f32_split;
+        let slots = device.compute_units()? * pipeline.workgroups_a_unit(device)?;
+        let tiles = op.m.div_ceil(SPLIT_TILE_M) * op.n.div_ceil(SPLIT_TILE_N) * op.batch;
+        let (splits, _) = crate::kernels::cm2_splits(tiles, op.k, slots as usize);
+        (op.batch * splits <= MAX_GROUPS_Z).then_some(splits)
     }
 }
 

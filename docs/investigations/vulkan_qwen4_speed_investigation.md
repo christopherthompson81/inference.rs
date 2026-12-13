@@ -1962,3 +1962,110 @@ the decode tests fail with the copy writing zeros.
 
 Left: the misses' own bus reads (Run 71's ~3%; CUDA runs them on the CPU) and the ~2% kernel gap a resident model
 shows.
+
+## Run 73 - 2026-12-13 12:54
+
+Question (#1205): where does the 2K resident prompt stand after #1245-#1255, and what is left of the 87%?
+
+Command: `inference bench [--vulkan] --format gguf -m Qwen4-35B-A3B-GGUF/UD-IQ4_XS -f "<shard 1>;<shard 2>"
+--prompt-len 2048 --gen-len 16 --iterations 5`, master b590e2b73 built `cuda,vulkan`, CUDA and Vulkan alternated twice.
+
+With the default plan CUDA fails every prompt of 1024 tokens or more with `CUDA_ERROR_OUT_OF_MEMORY` (512 runs). The
+KV cache fills free VRAM (3469 MB, 172K tokens) behind a 32 MB predicted activation reserve; the LAN server's Dec 10
+binary (87e4a741a) fails the same way, so it predates this week. Free VRAM ~23.7 GB before load. GPU memory sampled
+every 50 ms at a 32K cap: a 512 prompt peaks ~290 MB over the loaded plateau, 1K ~420 MB, 4K/8K plateau 700 MB higher
+(the pool keeps it). The reserve is the loader's `max_batch * heads * min(seq, ATTENTION_CHUNK_SIZE)^2`, which says
+nothing about the MoE or GDN chunk transients. Vulkan sizes its cache smaller (64 MB reserve, 1124 MB KV) and runs.
+
+So both backends at `--pa-context-len 32768` (tok/s, TTFT row = prompt throughput):
+```
+          CUDA          Vulkan
+round 1   4486.7 +- 7   4136.7 +- 163
+round 2   4499.5 +- 7   4101.6 +- 225
+decode    124.0 / 126.4 126.5 / 125.3
+```
+2K prompt: Vulkan ~92% of CUDA (the issue's 87% measured 3,413 / 3,915 on Dec 10, before #1251's split-K and the kit
+rounds). Vulkan's per-iteration spread is 20-30x CUDA's. Next: per-kernel time of one 2K prompt on both.
+
+## Run 74 - 2026-12-13 13:30
+
+Question: is CUDA's out-of-memory on the default plan (Run 73) a regression? It shows Qwen4 failing a 1K prompt where
+it ran 1M-token contexts last week.
+
+CUDA, master b590e2b73, UD-IQ4_XS, 2K prompt, `bench --prompt-len 2048 --gen-len 16 --iterations 3`:
+```
+load                                     VRAM K/V             host K/V              2K prompt
+--pa-cache-type q8 --pa-context-len 70000  770 MB, 70,048 tok   342 MB              4,508 tok/s
+--pa-kv-on-host                          3,041 MB             25,600 MB, 1,048,576  4,431 tok/s
+--pa-cache-type q8                       3,361 MB, 305,888    1,493 MB              CUDA_ERROR_OUT_OF_MEMORY
+(default)                                3,361 MB, 166,816    814 MB                CUDA_ERROR_OUT_OF_MEMORY
+```
+#1115's own build (d25e4952e, the 1M commit), default plan: the same 32 MB reserve, 3,352 MB for 166,368 tokens, the
+same OOM. Not a regression in that range: the 1M runs used `--pa-kv-on-host`, Run 63 a 70K q8 cache. A plan that sizes
+the VRAM cache to free memory has never left room for the prompt's transients (~420 MB at 1K, ~700 MB from 4K, Run
+73), and the CUDA prompt preflight does not save it. Next: why the preflight misses, then a reserve that covers it.
+
+The router kernel (Run 73's lead, branch `vulkan/qwen4-short-prompt` 2307b1847): exact f32 products now take
+`matmul_f32_split[_vec4]`, 128 x 64 tiles of 8 x 8 a thread, BK 32, four-float loads where both operands run along k,
+k split across grid z by #1251's residency rule (82 units x 2 workgroups: 5 splits at 2048 x 256) and summed in order
+by `split_k_sum` (moved to the base kernels). `exact_f32_router_compare`, against the f64 product (all within 1e-5):
+```
+tokens x experts x k   shipped (split)   tiled 32x32   tiled 64x64
+32 x 256 x 2048        31.9 us           108.9         208.5
+128 x 256              34.8              107.6         199.0
+512 x 256              50.6              194.0         238.1
+2048 x 256             183.2             598.1         378.8
+2048 x 128             99.2              357.3         250.2
+8192 x 256             753.5             2123.9        1278.4
+2048 x 2048 x 2048     1340.9            4276.6        2352.9
+```
+Sweep before settling (2048 x 256): 32x32 2x2 (shipped) 592; 4x4 a thread at 32/64 tiles 359-385; 64x64 8x8 BK32 275;
++ split 2-8 205-225; + vec4 184-198. Unsplit 128x64 lost at small grids (2.4x slower at 32 tokens), hence the split.
+`vulkan_exact_matmuls_match_the_cpu` (new) fails with each split's last BK dropped and with the vec4 lanes reversed.
+
+## Run 75 - 2026-12-13 13:34
+
+Question: does Qwen4 on CUDA at its 1M window carry the web UI's Code-tab demo (the stockroom package: eight planted
+bugs and a missing `undo`, 14 of 19 tests failing) to the end?
+
+Command: `inference serve -p 9940 --pa-kv-on-host --format gguf -m Qwen4-35B-A3B-GGUF/UD-IQ4_XS -f "<shards>"`
+(branch build 2307b1847, CUDA side as master): `Layers 0-39: cuda[0]`, host K/V 25,600 MB for 1,048,576 tokens.
+Driver `scratch/code_demo.py`: `POST /ui/api/code/demo`, then `send` with the demo prompt in `auto` mode, events to
+`demo1_events.jsonl`, the project's tests run after.
+
+Finding: done in 21.8 s, 7 rounds, 14 tool calls (find, five reads, three test reads, four edits, one test run), no
+retries or errors; the project's suite then `Ran 19 tests ... OK`. Decode per round 100.6-126.6 tok/s (2,229 tokens),
+prompts 3.1K tok/s cold, 8-82K tok/s with the prefix cache. Nothing to debug on this load; the open fault is the default
+plan's OOM (Run 74).
+
+## Run 76 - 2026-12-13 16:31
+
+Question: does Run 74's router kernel move the 2K resident prompt end to end, and does it change output?
+
+Command: master b590e2b73 and the branch (2307b1847) built `cuda,vulkan`, `inference bench --vulkan --format gguf -m
+Qwen4-35B-A3B-GGUF/UD-IQ4_XS -f "<shards>" --pa-context-len 32768 --prompt-len 2048 --gen-len 16 --iterations 5`,
+alternated twice; then each once under `VULKAN_KIT_PROFILE=1` at `--iterations 10`.
+
+Kernel time (the deciding signal), per 2048 x 256 x 2048 router product:
+```
+master  matmul_f32_tiled32       617.6 us each (303 dispatches)
+branch  matmul_f32_split_vec4    195.3 us each + split_k_sum 5.7 us (324 dispatches)
+```
+~16.6 ms of GPU time saved a prompt over 40 layers. The split dispatch costs 40.4 us of host time each against 11.5 (its
+parts buffer), behind the GPU at this size.
+
+End to end (tok/s, TTFT row):
+```
+          master          branch
+round 1   4147.4 +- 323   4452.7 +- 4.5
+round 2   4155.4 +- 281   4460.3 +- 4.5
+decode    127.9 / 127.9   128.1 / 128.6
+```
++7.3%, and the per-iteration spread collapses (Run 73: Vulkan's was 20-30x CUDA's). Against CUDA's 4,487-4,500 (Run
+73) the 2K prompt is now ~99%.
+
+Output: greedy (`temperature 0`, 300 tokens, `serve --vulkan`), each build twice. Each build repeats itself exactly;
+the two differ: a 1,666-token prompt at character 150 (~30 tokens), a 33-token prompt at character 56 (~12 tokens),
+both continuations fluent. `exact_f32_router_compare`'s largest error against the f64 product, relative to the largest
+output: branch 0.85-1.51e-6, old tiles 1.26e-6 at every shape. Same accuracy, different summation order (k in slices),
+and a near-tie in the router or the logits tips greedy. CUDA runs this product in bf16.
