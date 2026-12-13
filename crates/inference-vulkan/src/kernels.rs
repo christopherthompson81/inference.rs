@@ -259,6 +259,7 @@ kernels! {
     ssm_scan_step: SSM_SCAN_STEP, ops::SCAN_STEP_BINDINGS, ops::SCAN_STEP_PUSH_BYTES;
     gdn_recurrence: GDN_RECURRENCE, ops::GDN_BINDINGS, ops::GDN_PUSH_BYTES;
     rope: ROPE, ops::ROPE_BINDINGS, ops::ROPE_PUSH_BYTES;
+    qkv_norm_rope: QKV_NORM_ROPE, ops::QKV_NORM_ROPE_BINDINGS, ops::QKV_NORM_ROPE_PUSH_BYTES;
     ssd_chunk_state: SSD_CHUNK_STATE, ops::SSD_BINDINGS, ops::SCAN_STEP_PUSH_BYTES;
     ssd_state_pass: SSD_STATE_PASS, ops::SSD_BINDINGS, ops::SCAN_STEP_PUSH_BYTES;
     ssd_chunk_out: SSD_CHUNK_OUT, ops::SSD_BINDINGS, ops::SCAN_STEP_PUSH_BYTES;

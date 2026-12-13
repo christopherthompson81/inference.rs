@@ -2237,6 +2237,23 @@ pub fn qkv_rms_norm_rope(
     )? {
         return Ok((q, k, v));
     }
+    if q.device().is_vulkan()
+        && let Some(fused) =
+            inference_tensor::vulkan::qkv_norm_rope(&inference_tensor::vulkan::QkvNormRope {
+                q,
+                k,
+                v,
+                q_norm: (q_weight, q_eps as f32),
+                k_norm: (k_weight, k_eps as f32),
+                v_norm: (v_weight, v_eps as f32),
+                cos: cos_cache,
+                sin: sin_cache,
+                positions,
+                is_neox: is_gpt_neox,
+            })?
+    {
+        return Ok(fused);
+    }
 
     let q = crate::ops::rms_norm(q, q_weight, q_eps as f32)?;
     let k = crate::ops::rms_norm(k, k_weight, k_eps as f32)?;

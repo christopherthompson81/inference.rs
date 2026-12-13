@@ -791,6 +791,80 @@ pub(crate) fn rope(
     Ok(Some(tensor_of(out, (batch, heads, seq, head_dim))))
 }
 
+pub(crate) fn qkv_norm_rope(
+    op: &crate::vulkan::QkvNormRope<'_>,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    let f32 = DType::F32;
+    let on_vulkan = |t: &Tensor, dtype: DType| {
+        t.device().is_vulkan() && t.dtype() == dtype && t.is_contiguous()
+    };
+    let (batch, q_heads, seq, head_dim) = op.q.dims4()?;
+    let (k_batch, kv_heads, k_seq, k_head) = op.k.dims4()?;
+    let Ok((_, rot)) = op.cos.dims2() else {
+        return Ok(None);
+    };
+    let rows = batch * seq * (q_heads + 2 * kv_heads);
+    if (k_batch, k_seq, k_head) != (batch, seq, head_dim)
+        || op.v.dims() != op.k.dims()
+        || ![op.q, op.k, op.v, op.cos, op.sin]
+            .iter()
+            .all(|t| on_vulkan(t, f32))
+        || ![op.q_norm.0, op.k_norm.0, op.v_norm.0]
+            .iter()
+            .all(|w| on_vulkan(w, f32) && w.elem_count() == head_dim)
+        || op.sin.dims() != op.cos.dims()
+        || !on_vulkan(op.positions, DType::U32)
+        || op.positions.elem_count() != batch * seq
+        || !inference_vulkan::QkvNormRope::fits(rows, head_dim, rot)
+    {
+        return Ok(None);
+    }
+    let [qb, kb, vb, cb, sb] = [op.q, op.k, op.v, op.cos, op.sin].map(|t| bound(t, f32));
+    let [wq, wk, wv] = [op.q_norm.0, op.k_norm.0, op.v_norm.0].map(|t| bound(t, f32));
+    let (qb, kb, vb, cb, sb, wq, wk, wv) = (qb?, kb?, vb?, cb?, sb?, wq?, wk?, wv?);
+    let pb = bound(op.positions, DType::U32)?;
+    let device = op.q.device().as_vulkan_device()?.clone();
+    let storage = |count: usize| -> Result<VulkanStorage> {
+        Ok(VulkanStorage {
+            buffer: Arc::new(device.buffer(count * 4)?),
+            device: device.clone(),
+            count,
+            dtype: f32,
+        })
+    };
+    let (oq, ok, ov) = (
+        storage(op.q.elem_count())?,
+        storage(op.k.elem_count())?,
+        storage(op.v.elem_count())?,
+    );
+    device
+        .context
+        .record(|r| {
+            r.qkv_norm_rope(&inference_vulkan::QkvNormRope {
+                batch,
+                q_heads,
+                kv_heads,
+                seq,
+                head_dim,
+                rot,
+                neox: op.is_neox,
+                q: ((&qb.0, qb.1), (&wq.0, wq.1), op.q_norm.1),
+                k: ((&kb.0, kb.1), (&wk.0, wk.1), op.k_norm.1),
+                v: ((&vb.0, vb.1), (&wv.0, wv.1), op.v_norm.1),
+                cos: (&cb.0, cb.1),
+                sin: (&sb.0, sb.1),
+                positions: (&pb.0, pb.1),
+                out: [&oq.buffer, &ok.buffer, &ov.buffer],
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some((
+        tensor_of(oq, op.q.dims()),
+        tensor_of(ok, op.k.dims()),
+        tensor_of(ov, op.v.dims()),
+    )))
+}
+
 pub(crate) fn gdn_recurrence(
     op: &crate::vulkan::GdnRecurrence<'_>,
 ) -> Result<Option<(Tensor, Tensor)>> {
