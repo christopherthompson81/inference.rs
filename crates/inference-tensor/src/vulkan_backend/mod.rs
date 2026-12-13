@@ -5511,6 +5511,30 @@ mod tests {
         Ok(())
     }
 
+    // exact f32 products (a router's) against the CPU: split along k where the grid is short, a batch, an odd k, a
+    // strided a (no vector loads) and a transposed weight
+    #[test]
+    fn vulkan_exact_matmuls_match_the_cpu() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        let check = |a: &Tensor, b: &Tensor| -> Result<()> {
+            let got =
+                crate::vulkan::exact_f32_products(|| a.to_device(&vk)?.matmul(&b.to_device(&vk)?))?;
+            assert_close(&got, &a.matmul(b)?, DOT_TOLERANCE)
+        };
+        let x = Tensor::randn(0f32, 1., (1, 70, 2048), &Device::Cpu)?;
+        let router = Tensor::randn(0f32, 1., (256, 2048), &Device::Cpu)?;
+        check(&x, &router.t()?.unsqueeze(0)?)?;
+        check(
+            &x.transpose(1, 2)?.contiguous()?.transpose(1, 2)?,
+            &router.t()?.unsqueeze(0)?,
+        )?;
+        let xs = Tensor::randn(0f32, 1., (3, 130, 1031), &Device::Cpu)?;
+        let w = Tensor::randn(0f32, 1., (3, 1031, 40), &Device::Cpu)?;
+        check(&xs, &w)?;
+        check(&xs.narrow(2, 0, 1028)?, &w.narrow(1, 0, 1028)?)?;
+        Ok(())
+    }
+
     // f32 matmul throughput at a speech encoder's shapes (Parakeet over 10 minutes: 7500 frames, 1024 wide, a
     // transposed weight), on whichever kernel the device takes
     #[test]

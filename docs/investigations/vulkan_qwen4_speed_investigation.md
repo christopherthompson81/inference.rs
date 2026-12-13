@@ -1962,3 +1962,27 @@ the decode tests fail with the copy writing zeros.
 
 Left: the misses' own bus reads (Run 71's ~3%; CUDA runs them on the CPU) and the ~2% kernel gap a resident model
 shows.
+
+## Run 73 - 2026-12-13 12:54
+
+Question (#1205): where does the 2K resident prompt stand after #1245-#1255, and what is left of the 87%?
+
+Command: `inference bench [--vulkan] --format gguf -m Qwen4-35B-A3B-GGUF/UD-IQ4_XS -f "<shard 1>;<shard 2>"
+--prompt-len 2048 --gen-len 16 --iterations 5`, master b590e2b73 built `cuda,vulkan`, CUDA and Vulkan alternated twice.
+
+With the default plan CUDA fails every prompt of 1024 tokens or more with `CUDA_ERROR_OUT_OF_MEMORY` (512 runs). The
+KV cache fills free VRAM (3469 MB, 172K tokens) behind a 32 MB predicted activation reserve; the LAN server's Dec 10
+binary (87e4a741a) fails the same way, so it predates this week. Free VRAM ~23.7 GB before load. GPU memory sampled
+every 50 ms at a 32K cap: a 512 prompt peaks ~290 MB over the loaded plateau, 1K ~420 MB, 4K/8K plateau 700 MB higher
+(the pool keeps it). The reserve is the loader's `max_batch * heads * min(seq, ATTENTION_CHUNK_SIZE)^2`, which says
+nothing about the MoE or GDN chunk transients. Vulkan sizes its cache smaller (64 MB reserve, 1124 MB KV) and runs.
+
+So both backends at `--pa-context-len 32768` (tok/s, TTFT row = prompt throughput):
+```
+          CUDA          Vulkan
+round 1   4486.7 +- 7   4136.7 +- 163
+round 2   4499.5 +- 7   4101.6 +- 225
+decode    124.0 / 126.4 126.5 / 125.3
+```
+2K prompt: Vulkan ~92% of CUDA (the issue's 87% measured 3,413 / 3,915 on Dec 10, before #1251's split-K and the kit
+rounds). Vulkan's per-iteration spread is 20-30x CUDA's. Next: per-kernel time of one 2K prompt on both.

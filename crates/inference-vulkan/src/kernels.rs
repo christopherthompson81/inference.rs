@@ -63,7 +63,7 @@ const MATMUL_Q_PUSH_BYTES: u32 = 6 * 4;
 
 /// Every kernel's pipeline on one device: its field, its embedded SPIR-V, its storage buffers and push-constant bytes.
 macro_rules! kernels {
-    ($($name:ident: $spirv:ident, $bindings:expr, $push:expr $(, $constant:expr)?;)*) => {
+    ($($name:ident: $spirv:ident, $bindings:expr, $push:expr $(, $constant:expr)? $(=> $modifier:ident)?;)*) => {
         pub(crate) struct Kernels {
             $(pub(crate) $name: Pipeline,)*
         }
@@ -90,7 +90,7 @@ macro_rules! kernels {
     }
 
             pub(crate) fn new(device: &crate::kit::Device, cache: &PipelineCache) -> Result<Self> {
-                let specs = [$(PipelineSpec::new(shaders::$spirv, $bindings, $push, stringify!($name))$(.constant($constant))?,)*];
+                let specs = [$(PipelineSpec::new(shaders::$spirv, $bindings, $push, stringify!($name))$(.constant($constant))?$(.$modifier())?,)*];
                 let mut built = cache.build_all(device, &specs)?.into_iter();
                 Ok(Self {
                     $($name: built.next().expect("a pipeline a spec"),)*
@@ -252,6 +252,9 @@ kernels! {
     matmul_f16_dot: MATMUL_BF16_DOT, ops::BINDINGS, ops::MATMUL_PUSH_BYTES, HALF_F16;
     matmul_f32_tiled: MATMUL_F32_TILED, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
     matmul_f32_tiled32: MATMUL_F32_TILED32, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
+    matmul_f32_split: MATMUL_F32_SPLIT, ops::BINDINGS, ops::MATMUL_PUSH_BYTES => resident;
+    matmul_f32_split_vec4: MATMUL_F32_SPLIT_VEC4, ops::BINDINGS, ops::MATMUL_PUSH_BYTES => resident;
+    split_k_sum: SPLIT_K_SUM, SPLIT_K_SUM_BINDINGS, SPLIT_K_SUM_PUSH_BYTES;
     ssm_conv_step: SSM_CONV_STEP, ops::CONV_STEP_BINDINGS, ops::CONV_STEP_PUSH_BYTES;
     ssm_conv_prompt: SSM_CONV_PROMPT, ops::CONV_STEP_BINDINGS, ops::CONV_STEP_PUSH_BYTES;
     short_conv_step: SHORT_CONV_STEP, ops::CONV_STEP_BINDINGS, ops::SHORT_CONV_STEP_PUSH_BYTES;
@@ -569,7 +572,6 @@ pub(crate) struct CoopKernels {
     // by BlockType
     moe_mmc: Vec<Pipeline>,
     pub(crate) moe_gather_f16: Pipeline,
-    split_k_sum: Pipeline,
     // prompt attention over f32, f16 and quantized paged caches
     // f32, f16 and quantized caches, then the same for heads past 128
     paged_prefill: [Pipeline; 9],
@@ -619,9 +621,9 @@ pub(crate) const MOE_CM2_BINDINGS: usize = 4;
 pub(crate) const MOE_CM2_PUSH_BYTES: u32 = 8 * 4;
 // the dense builds' push constants add a split's K and its partials' stride
 const MUL_CM2_PUSH_BYTES: u32 = 10 * 4;
-const SPLIT_K_SUM_BINDINGS: usize = 2;
-const SPLIT_K_SUM_PUSH_BYTES: u32 = 4 * 4;
-const SPLIT_K_SUM_THREADS: usize = 256;
+pub(crate) const SPLIT_K_SUM_BINDINGS: usize = 2;
+pub(crate) const SPLIT_K_SUM_PUSH_BYTES: u32 = 4 * 4;
+pub(crate) const SPLIT_K_SUM_THREADS: usize = 256;
 // the most K splits: each adds a slice of partial sums to write and add
 const CM2_SPLIT_MAX: usize = 16;
 // a split's least K: superblock types' scales are a superblock's, and fewer steps leave little to split
@@ -631,7 +633,7 @@ const CM2_SPLIT_MIN_K: usize = 256;
 // only while the grid still fits one wave, so a split's workgroup runs beside the others (more waves of shorter
 // workgroups lost on Gemma 4's down projection, 1061 -> 1170 us at 2 and worse past it: the tiles run near the
 // tensor cores' rate already), at least CM2_SPLIT_MIN_K a split
-fn cm2_splits(tiles: usize, cols: usize, slots: usize) -> (usize, usize) {
+pub(crate) fn cm2_splits(tiles: usize, cols: usize, slots: usize) -> (usize, usize) {
     let splits = (slots / tiles.max(1))
         .min(cols / CM2_SPLIT_MIN_K)
         .min(CM2_SPLIT_MAX);
@@ -933,12 +935,6 @@ impl CoopKernels {
             "convert_f16",
         ));
         specs.push(PipelineSpec::new(
-            shaders::SPLIT_K_SUM,
-            SPLIT_K_SUM_BINDINGS,
-            SPLIT_K_SUM_PUSH_BYTES,
-            "split_k_sum",
-        ));
-        specs.push(PipelineSpec::new(
             shaders::MOE_GATHER_F16,
             MOE_GATHER_BINDINGS,
             MOE_GATHER_PUSH_BYTES,
@@ -1110,8 +1106,8 @@ impl CoopKernels {
             .try_into()
             .ok()
             .expect("one relative-position pipeline");
-        let [convert_f16, split_k_sum, moe_gather_f16]: [Pipeline; 3] =
-            take(3).try_into().ok().expect("three pipelines");
+        let [convert_f16, moe_gather_f16]: [Pipeline; 2] =
+            take(2).try_into().ok().expect("two pipelines");
         let mut mul_mvc: Vec<Option<[Pipeline; 2]>> = (0..BLOCK_TYPES).map(|_| None).collect();
         for (ty, _) in mul_mvc_types {
             mul_mvc[ty as usize] = Some(take(2).try_into().ok().expect("a plain and a GLU build"));
@@ -1156,7 +1152,6 @@ impl CoopKernels {
             mul_mvc,
             moe_mmc,
             moe_gather_f16,
-            split_k_sum,
             paged_prefill,
             flash_attn,
             matmul_f32,
@@ -1929,7 +1924,7 @@ impl Recorder<'_> {
                     self.profile_shape(|| format!("splits={splits} n={count}"), count * splits);
                     let groups = count.div_ceil(SPLIT_K_SUM_THREADS);
                     let groups_x = crate::ops::grid_x(groups);
-                    coop.split_k_sum.dispatch(
+                    self.context.kernels.split_k_sum.dispatch(
                         self,
                         &[parts.buffer, op.y.buffer],
                         &push_words(&[count, splits, count, op.y_offset])?,
@@ -5825,6 +5820,126 @@ mod tests {
                 secs * 1e3,
                 (2 * slots * rows * cols) as f64 / secs / 1e12
             );
+        }
+        Ok(())
+    }
+
+    // exact f32 products at an MoE router's shape (tokens x hidden against experts x hidden) and two larger ones: the
+    // shipped split build against the 32 x 32 and 64 x 64 tiled builds, checked against an f64 product
+    #[test]
+    #[ignore = "benchmark"]
+    fn exact_f32_router_compare() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const TOLERANCE: f64 = 1e-5;
+        let bench = crate::kit::Bench::new(context.device())?;
+        let device = context.device();
+        let slots = device
+            .compute_units()
+            .zip(context.kernels.matmul_f32_split.workgroups_a_unit(device));
+        println!("split build: compute units and workgroups a unit {slots:?}");
+        for (tokens, experts, hidden) in [
+            (32, 256, 2048),
+            (128, 256, 2048),
+            (512, 256, 2048),
+            (2048, 256, 2048),
+            (2048, 128, 2048),
+            (8192, 256, 2048),
+            (2048, 2048, 2048),
+        ] {
+            let x: Vec<f32> = (0..tokens * hidden)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
+                .collect();
+            let w: Vec<f32> = (0..experts * hidden)
+                .map(|i| ((i * 53 % 97) as f32 - 48.0) / 480.0)
+                .collect();
+            let expected: Vec<f64> = (0..tokens * experts)
+                .map(|o| {
+                    let (t, e) = (o / experts, o % experts);
+                    (0..hidden)
+                        .map(|h| f64::from(x[t * hidden + h]) * f64::from(w[e * hidden + h]))
+                        .sum()
+                })
+                .collect();
+            let scale = expected.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let xs = Arc::new(Buffer::with_f32(device, &x)?);
+            let ws = Arc::new(Buffer::with_f32(device, &w)?);
+            let outs = (0..3)
+                .map(|_| Buffer::new(device, tokens * experts * 4).map(Arc::new))
+                .collect::<Result<Vec<_>>>()?;
+            let push = push_words(&[1, tokens, experts, hidden, 0, 0, hidden, 1, 0, 0, 1, hidden])?;
+            let error = |y: &Arc<Buffer>| -> Result<f64> {
+                Ok(y.read_f32()?
+                    .iter()
+                    .zip(&expected)
+                    .map(|(&g, &e)| (f64::from(g) - e).abs() / scale)
+                    .fold(0.0, f64::max))
+            };
+            let (error, context, outs, push, xs, ws) = (&error, &context, &outs, &push, &xs, &ws);
+            let tiled = move |raw: &crate::kit::Recorder<'_>,
+                              pipeline: &Pipeline,
+                              tile: usize,
+                              y: &Arc<Buffer>| {
+                let r = context.wrap(raw);
+                pipeline.dispatch(
+                    &r,
+                    &[xs.buffer, ws.buffer, y.buffer],
+                    push,
+                    [
+                        experts.div_ceil(tile) as u32,
+                        tokens.div_ceil(tile) as u32,
+                        1,
+                    ],
+                );
+                r.retain(xs.clone());
+                r.retain(ws.clone());
+                r.retain(y.clone());
+                Ok(())
+            };
+            let tiled = &tiled;
+            let mut variants = vec![
+                crate::kit::Variant::new("shipped", move |raw, _| {
+                    context.wrap(raw).matmul_f32_exact(&crate::ops::MatMul {
+                        batch: 1,
+                        m: tokens,
+                        n: experts,
+                        k: hidden,
+                        a: crate::ops::MatOperand {
+                            buffer: xs,
+                            offset: 0,
+                            batch_stride: 0,
+                            row_stride: hidden,
+                            col_stride: 1,
+                        },
+                        b: crate::ops::MatOperand {
+                            buffer: ws,
+                            offset: 0,
+                            batch_stride: 0,
+                            row_stride: 1,
+                            col_stride: hidden,
+                        },
+                        out: &outs[0],
+                    })
+                })
+                .checked(move || error(&outs[0])),
+                crate::kit::Variant::new("tiled 32x32", move |raw, _| {
+                    tiled(raw, &context.kernels.matmul_f32_tiled32, 32, &outs[1])
+                })
+                .checked(move || error(&outs[1])),
+                crate::kit::Variant::new("tiled 64x64", move |raw, _| {
+                    tiled(raw, &context.kernels.matmul_f32_tiled, 64, &outs[2])
+                })
+                .checked(move || error(&outs[2])),
+            ];
+            let comparison = bench.compare(
+                &mut variants,
+                &crate::kit::Compare {
+                    tolerance: TOLERANCE,
+                    ..Default::default()
+                },
+            )?;
+            println!("router {tokens} tokens x {experts} experts x {hidden}:\n{comparison}");
         }
         Ok(())
     }
