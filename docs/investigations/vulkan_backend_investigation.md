@@ -2999,3 +2999,25 @@ decode 81.6 -> 82.5 tok/s (+1.1%, 3 of 3), prefill level (2033 / 2026). Greedy 3
 
 **Next:** the cache write (2.8 us a layer, waited) could take k and v straight from this kernel; the kernel itself is
 latency-bound at 5.5 us for 8 KB, so the gain is mostly the dispatch it saves.
+
+## Run 111 - 2026-12-13 08:46
+
+**Question:** with the norm fusions in (Runs 109-110), are decode replay for Gemma 4 and the o projection's input
+quantize (fused into the attention reduce) still worth anything on 12B q4_0 decode?
+
+**Replay:** `INFERENCE_VULKAN_REPLAY=0` against `=1` on the Run 110 build, `scripts/ab_bench.py` 3 pairs: decode 83.7 /
+83.7 tok/s (B ahead in 1 of 3), prompt 2038 / 2009 (-1.4%, 0 of 3). The greedy 300-token answer under replay is
+byte-identical to the one without. Run 109's +1.4% came from host time the fusions since removed; Gemma stays off
+replay.
+
+**Reduce with int8 blocks (not kept):** `paged_decode_reduce` given an optional q8 output: each workgroup's 128 values
+staged in shared memory, 32 threads writing quantize_q8_1's blocks (and the residual blocks) with q8_cluster's
+arithmetic, cached for the o projection. `fused_residual_blocks_match_quantized_ones` gained the decode as a producer
+(passed; failed with the block index shifted and with the residual blocks skipped). In the profile the 16- and
+32-workgroup `quantize_q8_1` dispatches went (2.2 us a layer) while the reduce rose 3.4 -> 4.0 us (256 heads) and 4.3
+-> 5.1 (512). A/B 3 pairs: decode 82.9 / 82.5 (-0.5%, 2 of 3); 6 pairs: 82.7 / 82.8 (+0.2%, 3 of 6). No gain, reverted.
+
+**Next:** the GLU's output quantize (2.5 us a layer) would take the q8 output path the Q8_0 GLU has, but that build is
+32 threads, which the GLU's own comment measured 11 us slower on this shape; the small dispatches left are each worth
+under 1% and the same overlap may eat them. The rest of the gap to CUDA is in the matvecs' in-model time (GLU 80 us,
+CUDA 78; down 47, CUDA 41).
