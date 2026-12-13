@@ -1,14 +1,14 @@
 #version 450
 // rows_f32's RMS norm (times `alpha`, a workgroup a row) that also writes its output as quantize_q8_1's int8 blocks
 // (row-major over the rows' blocks), so the matvecs that read it run no quantize. A thread holds 4 adjacent values of
-// each 4096 the row has (at most MAX_PASSES), so the row is read once; 8 lanes are a block, its max and sum clustered
+// each 2048 the row has (at most MAX_PASSES), so the row is read once; 8 lanes are a block, its max and sum clustered
 // over them. A value is the expression the output's is written with, so the blocks match quantizing the written row.
 // With `add` set, the row is x + r, written to `sum` as well (a residual add before the norm).
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_control_flow_attributes : require
 
-layout(local_size_x = 1024) in;
+layout(local_size_x = 512) in;
 
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 1) readonly buffer Alpha { float alpha[]; };
@@ -34,11 +34,11 @@ layout(push_constant) uniform PushConstants {
     uint residual;
 } pc;
 
-const uint THREADS = 1024;
+const uint THREADS = 512;
 const uint LANE_VALUES = 4;
 const uint BLOCK_LANES = 8;
 // the row's passes of THREADS * LANE_VALUES values (ops.rs's RMS_Q8_MAX_COLS), and subgroups as narrow as 8 lanes
-const uint MAX_PASSES = 4;
+const uint MAX_PASSES = 8;
 const uint MAX_SUBGROUPS = THREADS / 8;
 
 shared float red[MAX_SUBGROUPS];
@@ -53,12 +53,20 @@ void main() {
     uint t = gl_LocalInvocationID.x;
     uint base = pc.x_off + row * pc.cols;
     vec4 v[MAX_PASSES];
+    vec4 al[MAX_PASSES];
     float ss = 0.0;
     [[unroll]] for (uint p = 0; p < MAX_PASSES; p++) {
+        // a pass past the row is past it for every thread: its cluster ops on zeros would only lengthen the chain
+        if (p * THREADS * LANE_VALUES >= pc.cols) {
+            break;
+        }
         uint at = (p * THREADS + t) * LANE_VALUES;
         v[p] = vec4(0.0);
+        al[p] = vec4(0.0);
         if (at < pc.cols) {
             v[p] = vec4(x[base + at], x[base + at + 1], x[base + at + 2], x[base + at + 3]);
+            uint a = pc.alpha_off + at;
+            al[p] = vec4(alpha[a], alpha[a + 1], alpha[a + 2], alpha[a + 3]);
             if (pc.add != 0u) {
                 uint ra = pc.r_off + row * pc.cols + at;
                 v[p] += vec4(r[ra], r[ra + 1], r[ra + 2], r[ra + 3]);
@@ -83,13 +91,16 @@ void main() {
     float scale = 1.0 / sqrt(total / float(pc.cols) + pc.eps);
     uint lane = t % BLOCK_LANES;
     [[unroll]] for (uint p = 0; p < MAX_PASSES; p++) {
+        // a pass past the row is past it for every thread: its cluster ops on zeros would only lengthen the chain
+        if (p * THREADS * LANE_VALUES >= pc.cols) {
+            break;
+        }
         uint at = (p * THREADS + t) * LANE_VALUES;
         // whole blocks of whole clusters (cols a multiple of 32), so a cluster is live or not as one
         bool live = at < pc.cols;
         vec4 w = vec4(0.0);
         if (live) {
-            uint a = pc.alpha_off + at;
-            w = v[p] * scale * vec4(alpha[a], alpha[a + 1], alpha[a + 2], alpha[a + 3]);
+            w = v[p] * scale * al[p];
             uint out_at = pc.o_off + row * pc.cols + at;
             o[out_at] = w.x;
             o[out_at + 1] = w.y;

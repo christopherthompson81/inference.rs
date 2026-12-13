@@ -2819,3 +2819,50 @@ it does not see decode kernels). Vulkan suite 144/144, lint clean.
 
 **Next:** the norm dispatches (289 a token), the tile-free stream kernel's remaining issue stalls (long scoreboard on
 the key reads), then kit diagnostics.
+
+## Run 103 - 2026-12-12 23:12
+
+**Question:** the kit's replay (kit log Run 31) ranked Gemma 4 12B's decode `rms_norm_q8` at 5.8 us a call on ONE
+workgroup (60847 calls, 354 ms a run, 98% one workgroup's chain) and `quantize_q8_1` at 2-8 workgroups ~4.5-5.8 us
+(chain). How short can a one-row norm and quantize get?
+
+**Command:** `[VULKAN_KIT_COUNTERS=1] cargo test -p inference-vulkan --features vulkan --lib -- --ignored --nocapture
+decode_norm_latency` (new: add + norm and the plain norm at one row of 2560/3840/5120, and quantize_q8_1 on it).
+
+**Finding** (3840 wide, add + norm / plain norm, us):
+- master: 5.08 / 4.00. Counters: warps active 60%, issue 28%, DRAM 0%; stalls per issue: long scoreboard 4.1, short
+  scoreboard 2.5, wait 2.5, barrier 1.2. A latency chain: nothing to stream.
+- alpha loaded with x (before the reduction, not after): 4.44 / 3.94.
+- probe, int8 blocks not written: 3.27 / 2.78; the blocks cost ~1.2 us of the chain.
+- passes past the row's end skipped (a 3840 row ran 4 passes of 4096 on 1024 threads, the dead ones still doing the
+  clustered max/sum): 3.98 / 3.42.
+- partials summed by one subgroup behind a second barrier: 4.34 / 3.82 (worse; dropped).
+- 512 threads (2 passes at 3840): 3.71 / 3.26; 256 threads: 5.96 / 5.32 (more passes cost more than the barrier saves).
+  Kept 512 with the early stop; 5120 goes 5.21 -> 4.60.
+- `quantize_q8_1` walked a block per thread three times over (max, quantize, and again for the residual): one row
+  2.73 us, 4.42 with residual blocks. Rewritten on `q8_cluster.glsl` (the fused norms' 8 lanes a block): 1.48 / 1.83.
+  The new `quantized_blocks_match_the_cpu` (a decode row with residual, prompt rows, a grid past 65535 workgroups)
+  fails on a lane swap (120 blocks) and on dropping the grid's y (262144 blocks). It holds int8 values to +-1 and
+  scales to 1e-5 (1e-4 for residual blocks): the old kernel misses an exact CPU reference the same way (GPU division
+  and FMA round differently, and ties in the residual flip sign).
+
+**Next:** decode A/B against master (Run 104).
+
+## Run 104 - 2026-12-12 23:37
+
+**Question:** what Run 103's norm and quantize kernels give a decode token.
+
+**Command:** `inference bench --vulkan --format gguf -m gemma-4-12b-qat -f gemma-4-12b-it-qat-q4_0.gguf --prompt-len 1024
+--gen-len 128`, master (d444ad590) and this build alternated three times, both `scripts/build_cli.sh cuda,vulkan`.
+
+**Finding:**
+- TPOT master 13.74 / 13.88 / 13.16 ms, this build 13.04 / 13.34 / 13.31 (means 13.59 -> 13.23, -2.6%; 73.6 -> 76.1
+  tok/s). Prefill unchanged (2006 / 1993 / 1993 against 2003 / 1992 / 1984 tok/s).
+- Dead end on the way: the first A/B used `build_cli.sh vulkan` builds and both ran 19 tok/s decode, 35 tok/s
+  prefill, with layers 41-47 on the CPU. `using_flash_attn()` is CUDA's fattn alone, so a build without `cuda`
+  reports no fused attention: the mapper sizes the full attention matrix, the sliding-window pool stays off (14077 MB
+  of KV against 12707 + a 510 MB window pool), and seven layers spill. With `cuda` compiled in it is true on Vulkan
+  runs too, the configuration every Vulkan run here used. A vulkan-only build (the laptop's, the C# app's) loses all
+  of this.
+
+**Next:** `using_flash_attn()` true in vulkan builds, as it is wherever CUDA's is (its own change).
