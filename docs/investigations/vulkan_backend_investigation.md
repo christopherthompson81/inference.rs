@@ -2865,4 +2865,20 @@ decode_norm_latency` (new: add + norm and the plain norm at one row of 2560/3840
   runs too, the configuration every Vulkan run here used. A vulkan-only build (the laptop's, the C# app's) loses all
   of this.
 
-**Next:** `using_flash_attn()` true in vulkan builds, as it is wherever CUDA's is (its own change).
+**Next:** why a vulkan-only build maps differently (Run 105).
+
+## Run 105 - 2026-12-12 23:48
+
+**Question:** why a `build_cli.sh vulkan` build puts Gemma 4 12B's layers 41-47 on the CPU (Run 104's dead end) when
+a `cuda,vulkan` build maps all 48 to the GPU.
+
+**Finding:**
+- Wrong first guess: `using_flash_attn()` made true with a Vulkan device. The load then logs "FlashAttention is
+  enabled" and still maps 41-47 to the CPU (18.1 / 18.8 tok/s decode, 36 tok/s prefill), no window pool. Reverted.
+- The cuda,vulkan build logs the mapper's parameters twice: `get_device_layers` maps once with the paged cache sized
+  in, spills to the CPU, and maps again weights first, the cache taking what is left (12707 MB + the 510 MB window
+  pool, against 14077 MB in the spilled map). It retries only when `paged_attn_supported_on(Cpu)` is false, which
+  holds in CUDA and Metal builds alone; in a vulkan-only build the CPU serves paged attention, so the spill stood.
+- Fix: retry whenever a GPU is among the mapped devices (CUDA and Metal builds already always did). Vulkan-only
+  build: layers 0-47 on vulkan[0], window pool 510 MB, KV 12700 MB, prefill 2005 tok/s, decode 73.3 (the cuda,vulkan
+  build's figures).
