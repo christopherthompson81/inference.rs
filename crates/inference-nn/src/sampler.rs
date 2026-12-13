@@ -405,6 +405,8 @@ pub struct Sampler {
     top1_cache: Arc<Mutex<Option<crate::ops::CudaTop1LogitsWorkspace>>>,
     #[cfg(feature = "cuda")]
     topk_sampling_cache: Arc<Mutex<Option<crate::ops::CudaTopKSamplingWorkspace>>>,
+    // `logits_bias` as a dense row on the device the logits are on, made once
+    device_bias: Arc<Mutex<Option<Tensor>>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1072,7 +1074,32 @@ impl Sampler {
             top1_cache: Arc::new(Mutex::new(None)),
             #[cfg(feature = "cuda")]
             topk_sampling_cache: Arc::new(Mutex::new(None)),
+            device_bias: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// `logits_bias` as a `(1, vocab)` f32 row on `device`, added to the logits where a device sampler takes them
+    /// ([`Self::resident_sampling_plan`] allows the bias); `None` without one. Made on first use and kept.
+    pub fn device_logits_bias(&self, vocab: usize, device: &Device) -> Result<Option<Tensor>> {
+        if self.logits_bias.is_empty() {
+            return Ok(None);
+        }
+        let mut cached = self.device_bias.lock().expect("device bias poisoned");
+        if let Some(row) = cached.as_ref()
+            && row.dim(1)? == vocab
+            && row.device().same_device(device)
+        {
+            return Ok(Some(row.clone()));
+        }
+        let mut dense = vec![0f32; vocab];
+        for (&token, &bias) in &self.logits_bias {
+            if let Some(value) = dense.get_mut(token as usize) {
+                *value += bias;
+            }
+        }
+        let row = Tensor::from_vec(dense, (1, vocab), device)?;
+        *cached = Some(row.clone());
+        Ok(Some(row))
     }
 
     pub fn is_argmax(&self) -> bool {
@@ -1113,14 +1140,16 @@ impl Sampler {
     }
 
     pub fn device_sampling_plan(&self, return_logprobs: bool) -> Option<DeviceSamplingPlan> {
-        self.sampling_plan(return_logprobs, false)
+        self.sampling_plan(return_logprobs, false, false)
     }
 
-    // `with_penalties`: the caller applies `cuda_penalties` to the logits itself, so they do not bar a plan
+    // `with_penalties`: the caller applies `cuda_penalties` to the logits itself, so they do not bar a plan; likewise
+    // `with_bias` and `device_logits_bias`
     fn sampling_plan(
         &self,
         return_logprobs: bool,
         with_penalties: bool,
+        with_bias: bool,
     ) -> Option<DeviceSamplingPlan> {
         let has_penalties = !with_penalties && self.cuda_penalties().is_some();
         let has_dry_penalty = self
@@ -1130,7 +1159,7 @@ impl Sampler {
         if return_logprobs
             || has_penalties
             || has_dry_penalty
-            || !self.logits_bias.is_empty()
+            || (!with_bias && !self.logits_bias.is_empty())
             || !self.logits_processors.is_empty()
         {
             return None;
@@ -1187,7 +1216,7 @@ impl Sampler {
         &self,
         return_logprobs: bool,
     ) -> Option<CudaSpeculativeSamplingPlan> {
-        self.speculative_plan(self.sampling_plan(return_logprobs, true)?)
+        self.speculative_plan(self.sampling_plan(return_logprobs, true, false)?)
     }
 
     #[cfg(feature = "cuda")]
@@ -1210,8 +1239,9 @@ impl Sampler {
         })
     }
 
+    /// The plan of a device token batch, whose sampler adds [`Self::device_logits_bias`] to the logits first.
     pub fn resident_sampling_plan(&self, return_logprobs: bool) -> Option<DeviceSamplingPlan> {
-        let plan = self.device_sampling_plan(return_logprobs)?;
+        let plan = self.sampling_plan(return_logprobs, false, true)?;
         if matches!(plan.kind, DeviceSamplingKind::Categorical)
             || !plan.top_p.is_finite()
             || !plan.min_p.is_finite()
@@ -3513,6 +3543,50 @@ mod tests {
             .unwrap();
 
         assert_eq!(res.token, 1);
+    }
+
+    // a device token batch adds the bias row before its argmax, so a biased greedy row picks what the host sampler would
+    #[test]
+    fn a_biased_greedy_sampler_has_a_device_plan_whose_bias_row_moves_the_argmax() {
+        use super::Sampler;
+
+        let sampler = Sampler::new(
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            -1,
+            1.0,
+            0.0,
+            HashMap::from([(2, -1.0e9), (7, 3.0)]),
+            vec![],
+        )
+        .unwrap();
+        assert!(sampler.device_sampling_plan(false).is_none());
+        assert!(
+            sampler
+                .resident_sampling_plan(false)
+                .unwrap()
+                .kind
+                .is_argmax()
+        );
+        let logits = Tensor::new(&[[0.0f32, 1.0, 10.0]], &Device::Cpu).unwrap();
+        let bias = sampler
+            .device_logits_bias(3, &Device::Cpu)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bias.to_vec2::<f32>().unwrap(), [[0.0, 0.0, -1.0e9]]);
+        let token = logits
+            .add(&bias)
+            .unwrap()
+            .argmax(1)
+            .unwrap()
+            .to_vec1::<u32>()
+            .unwrap();
+        assert_eq!(token, [1]);
     }
 
     // transformers' NoRepeatNGramLogitsProcessor: the last n-1 tokens recur, so what followed them is barred

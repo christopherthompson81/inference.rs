@@ -1261,3 +1261,32 @@ beside the SM clock. Clock locking and core pinning were tried in the script and
 **Next:** whole-run A/Bs cannot get much cheaper at this noise. The cheaper path for a GPU-side change is in-process: a
 recorded decode step replayed with A's and B's pipelines alternating (the candidate replay over a whole step), free of
 loads and drift; host-side changes stay on whole runs.
+
+## Run 36 - 2026-12-13 09:53
+
+**Question:** can the kit see inside replays well enough to say why replay gives Gemma 4 12B nothing (vulkan backend
+Runs 111-112)?
+
+**Commands:** `INFERENCE_VULKAN_REPLAY=0|1 VULKAN_KIT_PROFILE=batches VULKAN_KIT_HOST_PHASES=1 inference bench --vulkan
+... gemma-4-12b-it-qat-q4_0 --prompt-len 1024 --gen-len 600`, across the changes below.
+
+**Finding:**
+- The batch-only profile was blind inside replays: captured batches got no query pool in that mode, and the reap read
+  one tick of a pool sized for dispatches. Giving captures a pool with a closing stamp fixed the off-lookahead case.
+- Host spans (new `host_span`, printed under `VULKAN_KIT_HOST_PHASES`) put a replay step at 300-400 us of host time:
+  the kit's replay submit 100-155 us (the open batch's submit ~30, `vkQueueSubmit` of the capture ~100, reap 0.3),
+  input writes 82-106, logits copy 45-54, host metadata 42-53, model hooks <1.
+- Tried and reverted: captures without SIMULTANEOUS_USE, waiting for the previous replay first. The submit fell to
+  63-83 us but the wait added 45-60 us.
+- The real cause was elsewhere (backend Run 113): Gemma never ran the one-token lookahead, so every replay waited on
+  the host. With the lookahead running, a replay's next replay is submitted before it is reaped and resets the
+  capture's shared pools: 405 of ~418 replays a window read `VK_NOT_READY` (the step failed outright at first).
+
+**Change:** under the batch-only profile each replay is submitted between two stamp command buffers (reset and
+start stamp, end stamp) over a query pool of its own, recycled from the stream at reap; captures carry pools only for
+the per-dispatch profile, where an overlapped replay is now skipped and counted ("N replays untimed") instead of
+failing the step. With it, Gemma's replayed decode reads busy 4985 of 5000 ms, idle 15 ms (replay off: 4791 busy, 210
+idle): the GPU is saturated and what remains to CUDA is kernel time.
+
+**Next:** the per-dispatch profile under lookahead times only replays nothing overlapped; a per-replay pool there
+needs the dispatch stamps outside the captured buffers, not worth it while the batch view answers the question.

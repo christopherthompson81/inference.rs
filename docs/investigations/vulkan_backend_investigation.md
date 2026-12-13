@@ -3040,3 +3040,29 @@ its own per-step host work cost? (Replay was built and checked on Qwen4 only.)
 **Next:** time replay's per-step host path on Gemma (what it stages and patches each step: two block-table sets for the
 sliding pool and the full cache, shared-KV layers) before opting any other model in; the ~0.35 ms a token host turn
 after the read-back is there with or without replay and is the larger idle share.
+
+## Run 113 - 2026-12-13 09:53
+
+**Question:** replay removes Gemma 4 12B's in-step gaps but lengthens the host's turn after each read-back (Run 112):
+does Gemma get the one-token lookahead that hides that turn on Qwen4?
+
+**Commands:** throwaway builds printing each term of `step.rs`'s `decode_lookahead` and the lookahead paths, then
+`INFERENCE_VULKAN_REPLAY=0|1 inference bench --vulkan ... gemma-4-12b-it-qat-q4_0 --prompt-len 1024 --gen-len 600`,
+alternating; greedy chat output (`temperature 0`, 300 tokens) on Vulkan and CUDA against the Run 110 build.
+
+**Finding:**
+- No lookahead ever ran. `can_submit_token_batch_seqs` was false: Gemma's `generation_config.json` lists
+  `suppress_tokens`, which become a logits bias, and every device sampling plan refused a biased row. Bench and chat
+  requests both carry it.
+- With the bias allowed (device samplers add a cached bias row first), the lookahead's forward launch fired but its
+  replay of the next step did not: `DecodePagedRows::advance_one_token` refused rows with a sliding pool, which Gemma
+  uses. `INFERENCE_RS_SLIDING_POOL=0` then gave 87.4 tok/s replayed against 81.5 plain.
+- Advancing the sliding rows within their block (the next sliding slot is the current plus one; a block boundary still
+  stops the chain, the manager picks the next block): default pool, replay off 81.7 / 83.8, replay on 87.3 / 87.2.
+  Stopping once a block costs nothing visible (87.4 without the pool). Greedy output byte-identical replayed and not.
+- CUDA's graph replay shares `advance_one_token`: Gemma there 93.1 / 92.9 before, 92.5 / 93.6 after, greedy output
+  identical. CUDA hid the host turn already.
+- Replayed decode now keeps the GPU busy 4985 of 5000 ms (kit Run 36): the rest of the gap to CUDA's 93 is kernels.
+
+**Next:** opt Gemma 4 into replay (it is opt-in per model; Run 111 measured prefill -1.4% with replay forced on, worth
+re-measuring with the lookahead), then back to kernel time.
