@@ -1,0 +1,217 @@
+#version 450
+// paged_decode_stream_main.glsl's decode with fattn's loads: a workgroup a (CHUNK positions, kv head, sequence) over an
+// f16 cache of BS-position blocks, its threads issuing the chunk's whole value slab at once as coalesced 16-byte loads
+// held in registers until the scores are in (keys read in place, as the stream kernel does), so the values are in
+// flight beside the keys rather than after them. Each value unit is 8 positions of one dimension;
+// OCTETS neighbouring lanes share a dimension and add their sums at the end. Writes the stream kernel's partials.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
+layout(std430, binding = 1) readonly buffer KC { uvec4 key_cache[]; };
+layout(std430, binding = 2) readonly buffer VC { uvec4 value_cache[]; };
+layout(std430, binding = 3) readonly buffer BT { uint block_tables[]; };
+layout(std430, binding = 4) readonly buffer CL { uint context_lens[]; };
+layout(std430, binding = 5) writeonly buffer P { float part[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint heads;
+    uint kv_heads;
+    uint head_size;
+    uint block_size;
+    uint max_blocks;
+    float scale;
+    // in vec4s
+    uint q_off;
+    uint tables_off;
+    uint lens_off;
+    uint chunks;
+    uint k_bits;
+    uint v_bits;
+    // a sliding window's positions (the sequence's last `window`), or 0 for the whole context
+    uint window;
+} pc;
+
+const uint THREADS = 256;
+const uint CHUNK = 64;
+// the cache's positions a block (ops.rs's PAGED_TILE_BLOCK)
+const uint BS = 32;
+const uint BLOCKS = CHUNK / BS;
+// the head, fixed so every register array's index is a constant (a runtime one puts the array in local memory)
+const uint HEAD = 256;
+const uint MAX_GROUP = 8;
+// a block's keys ([HEAD / 8, BS, 8] halves) and values ([HEAD, BS]) for one kv head, in 16-byte units
+const uint SLAB = HEAD * BS / 8;
+// a thread's 16-byte units of the chunk's keys, and of its values
+const uint UNITS = BLOCKS * SLAB / THREADS;
+// a thread's units in one block, which are the dimensions it sums (8-position units, OCTETS lanes a dimension)
+const uint DIMS = SLAB / THREADS;
+const uint OCTETS = BS / 8;
+const uint KEY_PARTS = THREADS / CHUNK;
+const uint LANES = THREADS / MAX_GROUP;
+
+shared vec4 qs[MAX_GROUP * HEAD / 4];
+shared float probs[MAX_GROUP * CHUNK];
+shared float part_scores[KEY_PARTS * MAX_GROUP * CHUNK];
+shared float stat_m[MAX_GROUP];
+shared float stat_l[MAX_GROUP];
+
+vec4 lo_half(uvec4 u) {
+    return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+}
+
+vec4 hi_half(uvec4 u) {
+    return vec4(unpackHalf2x16(u.z), unpackHalf2x16(u.w));
+}
+
+void main() {
+    uint c = gl_WorkGroupID.x;
+    uint kvh = gl_WorkGroupID.y;
+    uint seq = gl_WorkGroupID.z;
+    uint t = gl_LocalInvocationID.x;
+    uint group = pc.heads / pc.kv_heads;
+    const uint hs4 = HEAD / 4;
+    uint len = context_lens[pc.lens_off + seq];
+    uint lo = pc.window != 0 && len > pc.window ? len - pc.window : 0;
+    uint start = lo / CHUNK * CHUNK + c * CHUNK;
+    uint end = min(start + CHUNK, len);
+    uint table = pc.tables_off + seq * pc.max_blocks;
+
+    uint base[BLOCKS];
+    bool live[BLOCKS];
+    [[unroll]] for (uint b = 0; b < BLOCKS; b++) {
+        uint first = start + b * BS;
+        // blocks wholly before the window may be unmapped, those past the context unwritten
+        live[b] = first + BS > lo && first < end;
+        base[b] = live[b] ? (block_tables[table + first / BS] * pc.kv_heads + kvh) * SLAB : 0;
+    }
+    uvec4 vv[UNITS];
+    [[unroll]] for (uint k = 0; k < UNITS; k++) {
+        const uint b = k / DIMS;
+        uint u = t + k * THREADS;
+        vv[k] = uvec4(0);
+        if (live[b]) {
+            vv[k] = value_cache[base[b] + u % SLAB];
+        }
+    }
+    for (uint i = t; i < group * hs4; i += THREADS) {
+        qs[i] = q[pc.q_off + (seq * pc.heads + kvh * group) * hs4 + i];
+    }
+    barrier();
+
+    uint pl = t % CHUNK;
+    uint p = start + pl;
+    uint key_part = t / CHUNK;
+    bool valid = p < end && p >= lo;
+    float s[MAX_GROUP];
+    [[unroll]] for (uint g = 0; g < MAX_GROUP; g++) {
+        s[g] = 0.0;
+    }
+    if (valid) {
+        const uint rows = HEAD / 8 / KEY_PARTS;
+        uint row = pl % BS;
+        [[unroll]] for (uint b = 0; b < BLOCKS; b++) {
+            row += pl / BS == b ? base[b] : 0;
+        }
+        // read in place: a row's 8 dimensions of neighbouring positions are neighbouring 16-byte units
+        [[unroll]] for (uint i = 0; i < rows; i++) {
+            uint d8 = key_part * rows + i;
+            uvec4 k = key_cache[row + d8 * BS];
+            vec4 k0 = lo_half(k);
+            vec4 k1 = hi_half(k);
+            [[unroll]] for (uint g = 0; g < MAX_GROUP; g++) {
+                if (g < group) {
+                    s[g] += dot(qs[g * hs4 + 2 * d8], k0) + dot(qs[g * hs4 + 2 * d8 + 1], k1);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint g = 0; g < MAX_GROUP; g++) {
+        if (g < group) {
+            part_scores[(key_part * MAX_GROUP + g) * CHUNK + pl] = s[g];
+        }
+    }
+    barrier();
+    for (uint i = t; i < group * CHUNK; i += THREADS) {
+        float sum = 0.0;
+        [[unroll]] for (uint k = 0; k < KEY_PARTS; k++) {
+            sum += part_scores[k * MAX_GROUP * CHUNK + i];
+        }
+        probs[i] = sum * pc.scale;
+    }
+    barrier();
+    {
+        uint g = t / LANES;
+        uint lane = t % LANES;
+        // a head's lanes are one cluster, all in or all out
+        if (g < group) {
+            float m = -1.0 / 0.0;
+            for (uint i = lane; i < CHUNK; i += LANES) {
+                if (start + i < end && start + i >= lo) {
+                    m = max(m, probs[g * CHUNK + i]);
+                }
+            }
+            m = subgroupClusteredMax(m, LANES);
+            float l = 0.0;
+            for (uint i = lane; i < CHUNK; i += LANES) {
+                float e = start + i < end && start + i >= lo ? exp(probs[g * CHUNK + i] - m) : 0.0;
+                probs[g * CHUNK + i] = e;
+                l += e;
+            }
+            l = subgroupClusteredAdd(l, LANES);
+            if (lane == 0) {
+                stat_m[g] = m;
+                stat_l[g] = l;
+            }
+        }
+    }
+    barrier();
+
+    float acc[DIMS * MAX_GROUP];
+    [[unroll]] for (uint k = 0; k < DIMS * MAX_GROUP; k++) {
+        acc[k] = 0.0;
+    }
+    uint octet = t % OCTETS;
+    [[unroll]] for (uint k = 0; k < UNITS; k++) {
+        const uint b = k / DIMS;
+        const uint kd = k % DIMS;
+        {
+            uint pos = b * BS + octet * 8;
+            vec4 v0 = lo_half(vv[k]);
+            vec4 v1 = hi_half(vv[k]);
+            // past the context or before the window, stale values (maybe NaN) meet zero scores: zeroed
+            [[unroll]] for (uint i = 0; i < 4; i++) {
+                uint at = start + pos + i;
+                v0[i] = at < end && at >= lo ? v0[i] : 0.0;
+                v1[i] = at + 4 < end && at + 4 >= lo ? v1[i] : 0.0;
+            }
+            [[unroll]] for (uint g = 0; g < MAX_GROUP; g++) {
+                if (g < group) {
+                    uint pi = g * CHUNK + pos;
+                    vec4 p0 = vec4(probs[pi], probs[pi + 1], probs[pi + 2], probs[pi + 3]);
+                    vec4 p1 = vec4(probs[pi + 4], probs[pi + 5], probs[pi + 6], probs[pi + 7]);
+                    acc[kd * MAX_GROUP + g] += dot(p0, v0) + dot(p1, v1);
+                }
+            }
+        }
+    }
+    const uint stride = HEAD + 2;
+    [[unroll]] for (uint kd = 0; kd < DIMS; kd++) {
+        [[unroll]] for (uint g = 0; g < MAX_GROUP; g++) {
+            float sum = subgroupClusteredAdd(acc[kd * MAX_GROUP + g], OCTETS);
+            uint d = t / OCTETS + kd * (THREADS / OCTETS);
+            if (octet == 0 && g < group) {
+                uint row = (seq * pc.heads + kvh * group + g) * pc.chunks + c;
+                part[row * stride + 2 + d] = sum;
+            }
+        }
+    }
+    if (t < group) {
+        uint row = (seq * pc.heads + kvh * group + t) * pc.chunks + c;
+        part[row * stride] = stat_m[t];
+        part[row * stride + 1] = stat_l[t];
+    }
+}

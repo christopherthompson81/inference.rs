@@ -2682,3 +2682,93 @@ other text or the measured prompts hit the prefix cache (78K tok/s); the pre-#12
 **Reading:** the dequant is now near its bandwidth floor; folding it into a W8A16 tensor-core GEMM would save at most
 the remaining ~2%. The rest of the gap to Q8_0 is bf16 against int8 tensor throughput, the price of keeping the
 weights exact (E4M3 has no lossless int8 form).
+
+## Run 99 — 2026-12-12 18:13
+
+**Question:** where Vulkan's Gemma 4 12B q4_0 decode (68 tok/s with residual activations, PR #1244) loses to CUDA's
+(94), kernel by kernel at the same shapes.
+
+**Command:** `INFERENCE_VULKAN_REPLAY=0 VULKAN_KIT_PROFILE=1 inference bench --vulkan --format gguf -m gemma-4-12b-qat
+-f gemma-4-12b-it-qat-q4_0.gguf --prompt-len 64 --gen-len 1500`; CUDA the same under `nsys profile -t cuda
+--cuda-graph-trace=node` (86.6 tok/s traced), CUPTI kernel time by name over 600 tokens.
+
+**Finding** (ms a token, both with residual blocks):
+
+| | Vulkan | CUDA |
+|---|---|---|
+| GLU 15360x3840 (48) | 4.42 (92 us, 79% of bandwidth) | 3.73 (78 us) |
+| down + o (96) + 8 long rows | 3.10 | 2.87 |
+| q/k/v | 1.10 (separate) | 0.98 (fused qkv) |
+| lm head q6_k | 0.97 | 0.96 |
+| norms + quantize + adds | 2.3 (rms_norm_q8 289 a token, quantize_q8_1 193, add 96) | 1.0 |
+| attention (window 256-head + global 512-head + reduce) | 1.72 | 0.75 |
+
+Under the residual the fused producers (add + RMS norm, GLU map, hyper, gated norm) wrote plain blocks only, so the
+matvecs missed the cache and `quantize_q8_1` ran again for every one.
+
+**Change:** those producers write residual blocks too in the residual setting (`inference_vulkan::residual`, a
+thread-local that inference-tensor's residual scope sets), through a shared `q8_cluster` (clustered lanes) or a second
+`store_q8` pass (shared memory). Test `fused_residual_blocks_match_quantized_ones`: the norm's and the GLU map's
+cached blocks give the matvec of a fresh quantize (and fail with the shaders' residual writes skipped).
+
+**Result:** quantize_q8_1 193 -> 96 dispatches a token (left: the down projection's input, whose GLU q8 output is off
+under the residual, and the attention output); decode 68.1 -> 70.2 tok/s (4096 prompt, 128 tokens); KLD 0.00513,
+unchanged.
+
+**Next:** attention (~1 ms a token behind: the 256-head window decode at 24 us against fattn's 14 + 3 fixup, 37% of
+bandwidth with part-full waves), then the GLU's 79%.
+
+## Run 100 — 2026-12-12 18:33
+
+**Question:** why the 256-head window decode (8 kv heads, 16 query heads, 1024 positions) takes 24 us on Vulkan
+against CUDA fattn's 14 + 2.7 fixup, and what of fattn's structure carries over.
+
+**CUDA's structure** (`fattn-mma-f16.cuh`, Ampere config for D 256, 8 columns: 2 heads x 4 tokens): 128 threads,
+occupancy 2, 64-row KV tiles requested whole by 16-byte cp.async (32 KB in flight a block), two stages, tensor-core
+QK and PV, stream-k over 80 blocks: ~8.7 us a tile at this shape.
+
+**Command:** `VULKAN_KIT_PROFILE=1 cargo test -p inference-vulkan --features vulkan --lib -- --ignored
+decode_attention_at_each_chunk` (block size now 32, the engine's), ablating the stream kernel's loops.
+
+**Finding:**
+- Stream kernel at chunk 64, 1024 positions: 23.4 us; no value loop 9.1, no key loop 13.3, neither 3.1. The phases run
+  back to back (~6 us keys, ~10 values) where each is ~4.6 us of bytes at the 3090's read rate.
+- Dead ends: unrolling the key loop to the widest head (no change); 4 value loads issued together (no change at 1024,
+  worse at 128 positions).
+- A tile kernel issuing the chunk's whole K and V slabs as 16-byte loads at once (K staged in shared memory, V in
+  registers): 33 us at first, its register arrays indexed by the runtime head (local memory); with the head fixed at 256,
+  24.0, level with the stream kernel, and 15.8 us with only 32 workgroups. So a workgroup is bound by its own
+  instruction latency (one warp a scheduler running a ~2000-instruction chain), not by bytes in flight: 256 threads
+  took 32 workgroups to 9.2 us, but at 1024 positions stayed at 24.0 (50 KB of shared memory, one workgroup an SM, two
+  rounds).
+- Keys read in place (the stream kernel's coalesced rows), values tile-loaded into registers up front, 256 threads:
+  18.8 + 4.6 reduce at 1024 positions (stream chunk 64: 24.2 + 4.5; chunk 32: 17.8 + 7.3). At 2 kv heads (Qwen4) the
+  stream kernel's chunk of 32 stays ahead below ~2K positions (11.6 against 14.5), so the tile kernel takes over only
+  where the stream heuristic would pick chunks of 64 or more.
+
+**Result:** `paged_decode_tile_f16` (head 256, block 32, f16 cache) with test `tiled_decode_matches_the_stream_kernel`
+(whole contexts and windows, aligned or not, reversed block tables; fails with half the value sum dropped). Gemma 4 12B
+decode 70.2 -> 70.8-71.9 tok/s.
+
+**Reading:** the remaining gap to CUDA here is tensor-core PV/QK (few instructions a tile); a cooperative-matrix decode
+over 8 columns is the next structural step if attention stays the gap. Next: the GLU matvec (4.42 ms a token against
+3.73).
+
+## Run 101 — 2026-12-12 18:49
+
+**Question:** why Gemma 4 12B's 15360 x 3840 q4_0 GLU matvec runs at 79% of read bandwidth (92 us) against CUDA mmvq's
+78 us, both at 7680 workgroups.
+
+**Finding:** the Vulkan GLU workgroup is one 32-thread subgroup (2 rows); Ampere holds at most 16 workgroups an SM, so
+16 warps of 48. CUDA's mmvq blocks are 128 threads splitting the row. `matvec_bandwidth_at_decode_shapes` now takes
+Gemma's shapes with residual blocks as the model runs them (and the GLU): GLU 32 threads 94.2 us (77%), 64 threads
+85.1 (85%); plain, 3.1% (84.7 -> 82.2). With the residual's second dot per block the 32-thread build is latency-bound.
+Dead ends: the 64-thread long build from 1024 columns for the 4096 x 3840 q projection (17.9 -> 17.7 in the model);
+the long build at 128 threads for the down projection (45.8 -> 45.2). CUDA under nsys with the residual: down 40.8,
+o 15.2, fused qkv 24.5 us; Vulkan down 45.8, o 14.6, q 14.2 + overlapped k and v 7.9 each.
+
+**Result:** GLU builds (not the Q8_OUT one) at 64 threads. Gemma 4 12B decode ~71.4 -> ~73.5 tok/s (runs noisy on
+the shared desktop GPU: 73.3, 73.2, 69.4 +- 6.3). Vulkan suite 141/141.
+
+**Next:** the 512-head global decode (52 us against CUDA's 24 + 4), the norm dispatches (289 a token), then
+kit diagnostics (single-wave timing, shader-clock phases, pipeline executable statistics).

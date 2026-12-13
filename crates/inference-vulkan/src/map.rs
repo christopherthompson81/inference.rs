@@ -244,13 +244,9 @@ impl Recorder<'_> {
         {
             return Ok(false);
         }
-        let blocks = Arc::new(Buffer::new(
-            map.out.buffer.device(),
-            crate::MatVec::scratch_bytes(1, n, false),
-        )?);
-        let s_off = n / crate::kernels::BLOCK_VALUES * crate::kernels::Q8_WORD_BYTES
-            / crate::kernels::Q8_SCALE_BYTES;
-        let bytes = push_bytes(map, b, n, params, &[s_off])?;
+        let q8 = crate::residual::FusedQ8::new(1, n);
+        let blocks = Arc::new(Buffer::new(map.out.buffer.device(), q8.bytes)?);
+        let bytes = push_bytes(map, b, n, params, &[q8.s_off, q8.shift])?;
         let threads = n;
         self.profile_shape(|| format!("{:?} n={n} q8", map.op), 0);
         self.context.kernels.map_q8.dispatch(
@@ -265,8 +261,14 @@ impl Recorder<'_> {
             &bytes,
             [threads.div_ceil(THREADS) as u32, 1, 1],
         );
-        self.context
-            .remember_quantized(map.out.buffer, map.out.offset, n, &blocks, s_off, false);
+        self.context.remember_quantized(
+            map.out.buffer,
+            map.out.offset,
+            n,
+            &blocks,
+            q8.s_off,
+            q8.residual(),
+        );
         for buffer in [map.a.buffer, b.buffer, map.out.buffer, &blocks] {
             self.retain(buffer.clone());
         }

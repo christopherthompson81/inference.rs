@@ -446,7 +446,7 @@ pub(crate) const HYPER_INJECT_NORM_PUSH_BYTES: u32 = 7 * 4;
 // hyper_inject_norm.comp's workgroup holds a stream's values in registers: 256 threads of 16
 pub const HYPER_INJECT_NORM_MAX_HIDDEN: usize = 1024 * 4;
 pub(crate) const HYPER_Q8_BINDINGS: usize = 6;
-pub(crate) const HYPER_Q8_PUSH_BYTES: u32 = 11 * 4;
+pub(crate) const HYPER_Q8_PUSH_BYTES: u32 = 12 * 4;
 
 pub(crate) const QSA_GATHER_BINDINGS: usize = 4;
 pub(crate) const QSA_GATHER_PUSH_BYTES: u32 = 11 * 4;
@@ -690,12 +690,8 @@ impl Recorder<'_> {
             out,
             add,
         } = *op;
-        let blocks = Arc::new(Buffer::new(
-            out.0.device(),
-            crate::MatVec::scratch_bytes(rows, cols, false),
-        )?);
-        let s_off = rows * cols / crate::kernels::BLOCK_VALUES * crate::kernels::Q8_WORD_BYTES
-            / crate::kernels::Q8_SCALE_BYTES;
+        let q8 = crate::residual::FusedQ8::new(rows, cols);
+        let blocks = Arc::new(Buffer::new(out.0.device(), q8.bytes)?);
         // without an add, x stands in for the residual and the sum, neither read nor written
         let (r, sum) = add.unwrap_or((x, x));
         let mut bytes = words(&[rows, cols])?;
@@ -704,10 +700,11 @@ impl Recorder<'_> {
             x.1,
             alpha.1,
             out.1,
-            s_off,
+            q8.s_off,
             usize::from(add.is_some()),
             r.1,
             sum.1,
+            q8.shift,
         ])?);
         self.context.kernels.rms_norm_q8.dispatch(
             self,
@@ -723,8 +720,14 @@ impl Recorder<'_> {
             &bytes,
             [rows as u32, 1, 1],
         );
-        self.context
-            .remember_quantized(out.0, out.1, rows * cols, &blocks, s_off, false);
+        self.context.remember_quantized(
+            out.0,
+            out.1,
+            rows * cols,
+            &blocks,
+            q8.s_off,
+            q8.residual(),
+        );
         for buffer in [x.0, alpha.0, out.0, &blocks, r.0, sum.0] {
             self.retain(buffer.clone());
         }
@@ -1090,13 +1093,9 @@ impl Recorder<'_> {
                 .into_iter()
                 .any(|b| Arc::ptr_eq(b, op.out))
         {
-            let blocks = Arc::new(Buffer::new(
-                op.out.device(),
-                crate::MatVec::scratch_bytes(1, n, false),
-            )?);
-            let s_off = n / crate::kernels::BLOCK_VALUES * crate::kernels::Q8_WORD_BYTES
-                / crate::kernels::Q8_SCALE_BYTES;
-            bytes.extend(words(&[s_off])?);
+            let q8 = crate::residual::FusedQ8::new(1, n);
+            let blocks = Arc::new(Buffer::new(op.out.device(), q8.bytes)?);
+            bytes.extend(words(&[q8.s_off, q8.shift])?);
             let buffers = [op.a.0, op.b.0, op.c.0, op.out, &blocks, &blocks];
             let threads = n;
             self.context.kernels.hyper_q8.dispatch(
@@ -1106,7 +1105,7 @@ impl Recorder<'_> {
                 [threads.div_ceil(INDEX_THREADS) as u32, 1, 1],
             );
             self.context
-                .remember_quantized(op.out, 0, n, &blocks, s_off, false);
+                .remember_quantized(op.out, 0, n, &blocks, q8.s_off, q8.residual());
             for buffer in buffers {
                 self.retain(buffer.clone());
             }
@@ -2140,14 +2139,9 @@ impl Recorder<'_> {
                 .into_iter()
                 .any(|b| Arc::ptr_eq(b, op.out))
         {
-            let blocks = Arc::new(Buffer::new(
-                op.out.device(),
-                crate::MatVec::scratch_bytes(op.rows, cols, false),
-            )?);
-            let s_off = op.rows * cols / crate::kernels::BLOCK_VALUES
-                * crate::kernels::Q8_WORD_BYTES
-                / crate::kernels::Q8_SCALE_BYTES;
-            bytes.extend(words(&[s_off, mode, op.rows])?);
+            let q8 = crate::residual::FusedQ8::new(op.rows, cols);
+            let blocks = Arc::new(Buffer::new(op.out.device(), q8.bytes)?);
+            bytes.extend(words(&[q8.s_off, mode, op.rows, q8.shift])?);
             let buffers = [op.x.0, op.gate.0, op.weight.0, op.out, &blocks, &blocks];
             self.context.kernels.gated_rmsnorm_q8.dispatch(
                 self,
@@ -2155,8 +2149,14 @@ impl Recorder<'_> {
                 &bytes,
                 grid,
             );
-            self.context
-                .remember_quantized(op.out, 0, op.rows * cols, &blocks, s_off, false);
+            self.context.remember_quantized(
+                op.out,
+                0,
+                op.rows * cols,
+                &blocks,
+                q8.s_off,
+                q8.residual(),
+            );
             for buffer in buffers {
                 self.retain(buffer.clone());
             }
@@ -2454,8 +2454,8 @@ pub(crate) const RMS_Q8_BINDINGS: usize = 7;
 // rms_norm_q8's widest row: its 1024 threads hold 4 values a pass, 4 passes
 const RMS_Q8_MAX_COLS: usize = 16384;
 pub(crate) const GATED_Q8_BINDINGS: usize = 6;
-pub(crate) const GATED_Q8_PUSH_BYTES: u32 = 9 * 4;
-pub(crate) const RMS_Q8_PUSH_BYTES: u32 = 10 * 4;
+pub(crate) const GATED_Q8_PUSH_BYTES: u32 = 10 * 4;
+pub(crate) const RMS_Q8_PUSH_BYTES: u32 = 11 * 4;
 pub(crate) const MOE_SORT_PUSH_BYTES: u32 = 5 * 4;
 pub(crate) const MOE_MM_BINDINGS: usize = 5;
 pub(crate) const MOE_MM_PUSH_BYTES: u32 = 8 * 4;
@@ -3022,6 +3022,12 @@ const PAGED_STREAM_FILL: usize = 16;
 const PAGED_STREAM_FILL_DISCRETE: usize = 128;
 const PAGED_STREAM_GROUP: usize = 8;
 const PAGED_STREAM_MAX_HEAD: usize = 512;
+// paged_decode_tile_f16's positions a workgroup, cache block and head
+const PAGED_TILE_CHUNK: usize = 64;
+const PAGED_TILE_BLOCK: usize = 32;
+const PAGED_TILE_HEAD: usize = 256;
+/// `paged_decode_at`'s chunk asking for paged_decode_tile_f16 whatever the fill
+pub(crate) const PAGED_DECODE_TILE: usize = 0;
 // the shared tiles' head size, sized for occupancy; decode and prefill have wide builds to 256 (Qwen3.5's)
 pub(crate) const MAX_PAGED_NARROW_HEAD: usize = 128;
 pub(crate) const MAX_PAGED_WIDE_HEAD: usize = 256;
@@ -3706,7 +3712,10 @@ impl Recorder<'_> {
             && s.head_size <= PAGED_STREAM_MAX_HEAD
             && s.head_size
                 .is_multiple_of(PAGED_X_F16 * PAGED_STREAM_CHUNK / PAGED_STREAM_MIN_CHUNK);
-        let chunk = if stream {
+        let forced_tile = stream_chunk == Some(PAGED_DECODE_TILE);
+        let chunk = if forced_tile {
+            PAGED_TILE_CHUNK
+        } else if stream {
             stream_chunk.unwrap_or_else(|| {
                 let span = op.window.map_or(op.max_context, |w| w.min(op.max_context));
                 let fill = if self.context.is_unified() {
@@ -3725,6 +3734,12 @@ impl Recorder<'_> {
         } else {
             PAGED_CHUNK
         };
+        // paged_decode_tile_f16 in place of the stream kernel's chunks of 64 or more (enough workgroups to fill the GPU)
+        let tile = stream
+            && (forced_tile || stream_chunk.is_none() && chunk >= PAGED_TILE_CHUNK)
+            && s.block_size == PAGED_TILE_BLOCK
+            && s.head_size == PAGED_TILE_HEAD;
+        let chunk = if tile { PAGED_TILE_CHUNK } else { chunk };
         let mut chunks = op.max_context.div_ceil(chunk).max(1);
         if let (true, Some(window)) = (stream, op.window) {
             // a window's positions straddle one more chunk than they fill
@@ -3787,7 +3802,9 @@ impl Recorder<'_> {
             bytes.extend(words(&s.bits())?);
             bytes.extend(words(&[op.window.unwrap_or(0), head_splits])?);
             let kernels = &self.context.kernels;
-            let pipeline = if stream {
+            let pipeline = if tile {
+                &kernels.paged_decode_tile_f16
+            } else if stream {
                 kernels.paged_decode_stream(chunk)
             } else {
                 kernels.paged_decode(s)

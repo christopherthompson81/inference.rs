@@ -360,6 +360,7 @@ kernels! {
     paged_decode_stream_f16: PAGED_DECODE_STREAM_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_stream_c64_f16: PAGED_DECODE_STREAM_C64_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_stream_c32_f16: PAGED_DECODE_STREAM_C32_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
+    paged_decode_tile_f16: PAGED_DECODE_TILE_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_h512_quant: PAGED_DECODE_H512_QUANT, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_cache_write_quant: PAGED_CACHE_WRITE_QUANT, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_QUANT_PUSH_BYTES;
     hadamard_32: HADAMARD_32, ops::HADAMARD_BINDINGS, ops::HADAMARD_PUSH_BYTES;
@@ -3000,6 +3001,120 @@ mod tests {
         Ok(())
     }
 
+    // In the residual setting the producers that quantize as they write (the add + RMS norm, a GLU map) leave residual
+    // blocks the matvec takes from the cache, matching what quantize_q8_1 makes of the same values
+    #[test]
+    fn fused_residual_blocks_match_quantized_ones() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const ROWS: usize = 96;
+        const COLS: usize = 2688;
+        const X_ROWS: usize = 2;
+        const TOLERANCE: f64 = 1e-6;
+        let ty = BlockType::Q8_0;
+        let len = len(ty, ROWS, COLS);
+        let mut pages = Pages::new(len);
+        weights(ty, pages.bytes(), ROWS, COLS);
+        let weights: Arc<dyn Bound> =
+            Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
+        let n = X_ROWS * COLS;
+        let values = |seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i * seed % 101) as f32 - 50.0) * 8.0 + 3.0)
+                .collect()
+        };
+        let device = context.device();
+        let (a, b) = (
+            Arc::new(Buffer::with_f32(device, &values(37))?),
+            Arc::new(Buffer::with_f32(device, &values(53))?),
+        );
+        let alpha = Arc::new(Buffer::with_f32(device, &vec![300.0; COLS])?);
+        let mut off = Vec::new();
+        for (name, x_rows, glu) in [("add + RMS norm", X_ROWS, false), ("GLU map", 1, true)] {
+            let n = x_rows * COLS;
+            let out = Arc::new(Buffer::new(device, n * 4)?);
+            let sum = Arc::new(Buffer::new(device, n * 4)?);
+            let matvec = |r: &Recorder<'_>, x: &Arc<Buffer>, y: &Arc<Buffer>| -> Result<()> {
+                let scratch = Arc::new(Buffer::new(
+                    device,
+                    MatVec::scratch_bytes(x_rows, COLS, true),
+                )?);
+                r.mat_vec(&MatVec {
+                    ty,
+                    weights: &weights,
+                    rows: ROWS,
+                    cols: COLS,
+                    x,
+                    x_offset: 0,
+                    y,
+                    y_offset: 0,
+                    x_rows,
+                    scratch: &scratch,
+                    residual: true,
+                })
+            };
+            let fused = Arc::new(Buffer::new(device, x_rows * ROWS * 4)?);
+            let cached = {
+                let _residual = crate::residual::enter(true);
+                context.submit(|r| {
+                    if glu {
+                        let strides = [1];
+                        r.map_f32(&crate::Map {
+                            op: crate::MapOp::SiluMul,
+                            dims: &[n],
+                            a: crate::Operand {
+                                buffer: &a,
+                                offset: 0,
+                                strides: &strides,
+                            },
+                            b: Some(crate::Operand {
+                                buffer: &b,
+                                offset: 0,
+                                strides: &strides,
+                            }),
+                            out: crate::Operand {
+                                buffer: &out,
+                                offset: 0,
+                                strides: &strides,
+                            },
+                            params: [0.0; 2],
+                        })?;
+                    } else {
+                        r.add_rms_norm(&crate::AddRmsNorm {
+                            rows: x_rows,
+                            cols: COLS,
+                            eps: 1e-6,
+                            x: (&a, 0),
+                            residual: (&b, 0),
+                            alpha: (&alpha, 0),
+                            sum: &sum,
+                            out: &out,
+                        })?;
+                    }
+                    let cached = context.find_quantized(&out, 0, n, true).is_some();
+                    matvec(r, &out, &fused)?;
+                    Ok(cached)
+                })?
+            };
+            let copy = Arc::new(Buffer::with_f32(device, &out.read_f32()?)?);
+            let fresh = Arc::new(Buffer::new(device, x_rows * ROWS * 4)?);
+            context.submit(|r| matvec(r, &copy, &fresh))?;
+            let (got, want) = (fused.read_f32()?, fresh.read_f32()?);
+            let scale = want.iter().fold(0f64, |m, &v| m.max(f64::from(v).abs()));
+            let error = got
+                .iter()
+                .zip(&want)
+                .fold(0f64, |m, (&g, &w)| m.max(f64::from(g - w).abs()))
+                / scale;
+            if !cached || error > TOLERANCE {
+                off.push(format!("{name}: cached {cached}, off by {error}"));
+            }
+        }
+        assert!(off.is_empty(), "fused residual blocks: {off:?}");
+        Ok(())
+    }
+
     // the matrix-core prompt matmuls (64 x 64 and 128 x 128 tiles, both with partial tiles of rows and tokens) against
     // an f64 product on sampled rows, within the f16 rounding of the weights and the activations
     #[test]
@@ -4391,7 +4506,8 @@ mod tests {
     }
 
     // one token through a hybrid MoE's dense weights (Nemotron Lightning's: Mamba in and out, attention q and k, the
-    // shared expert's up), timed in one command buffer with the weights rotated past L2, against the read roofline
+    // shared expert's up) and Gemma 4 12B's (q, k/v, o, the GLU's gate and up, down), timed in one command buffer with
+    // the weights rotated past L2, against the read roofline
     #[test]
     #[ignore = "benchmark"]
     fn matvec_bandwidth_at_decode_shapes() -> Result<()> {
@@ -4419,7 +4535,17 @@ mod tests {
             (BlockType::Q4_0, 1024, 2816),
             (BlockType::Q6K, 262_144, 2816),
             (BlockType::Q8_0, 262_144, 2816),
-        ];
+        ]
+        .map(|(ty, rows, cols)| (ty, rows, cols, false, false))
+        .into_iter()
+        // Gemma 4 runs with residual activation blocks
+        .chain([
+            (BlockType::Q4_0, 4096, 3840, false, true),
+            (BlockType::Q4_0, 2048, 3840, false, true),
+            (BlockType::Q4_0, 3840, 4096, false, true),
+            (BlockType::Q4_0, 15_360, 3840, true, true),
+            (BlockType::Q4_0, 3840, 15_360, false, true),
+        ]);
         let bench = crate::kit::Bench::new(context.device())?;
         let roofline = bench.roofline()?;
         let floor = bench.floor(REPS)?;
@@ -4429,9 +4555,9 @@ mod tests {
             roofline.read_gbps,
             floor / 1e3
         );
-        for (ty, rows, cols) in shapes {
+        for (ty, rows, cols, glu, residual) in shapes {
             let len = len(ty, rows, cols);
-            let copies = ROTATED_BYTES.div_ceil(len).clamp(1, MAX_COPIES);
+            let copies = ROTATED_BYTES.div_ceil(len).clamp(2, MAX_COPIES);
             let mut pages = Pages::new(len);
             weights(ty, pages.bytes(), rows, cols);
             let weights = (0..copies)
@@ -4448,30 +4574,148 @@ mod tests {
             );
             let scratch = Arc::new(Buffer::new(
                 context.device(),
-                MatVec::scratch_bytes(1, cols, false),
+                MatVec::scratch_bytes(1, cols, residual),
             )?);
             let ns = bench.time(WARMUP, REPS, |raw, i| {
-                context.wrap(raw).mat_vec(&MatVec {
-                    ty,
-                    weights: &weights[i % copies],
-                    rows,
-                    cols,
-                    x: &xs,
-                    x_offset: 0,
-                    y: &ys,
-                    y_offset: 0,
-                    x_rows: 1,
-                    scratch: &scratch,
-                    residual: false,
-                })
+                let r = context.wrap(raw);
+                if glu {
+                    r.glu_mat_vec(&GluMatVec {
+                        ty,
+                        gate: &weights[i % copies],
+                        up: &weights[(i + 1) % copies],
+                        act: crate::map::MapOp::SiluMul,
+                        scales: GLU_UNSCALED,
+                        rows,
+                        cols,
+                        x: &xs,
+                        x_offset: 0,
+                        y: &ys,
+                        x_rows: 1,
+                        scratch: &scratch,
+                        residual,
+                    })
+                } else {
+                    r.mat_vec(&MatVec {
+                        ty,
+                        weights: &weights[i % copies],
+                        rows,
+                        cols,
+                        x: &xs,
+                        x_offset: 0,
+                        y: &ys,
+                        y_offset: 0,
+                        x_rows: 1,
+                        scratch: &scratch,
+                        residual,
+                    })
+                }
             })?;
-            let gbps = len as f64 / ns;
+            let gbps = if glu { 2 * len } else { len } as f64 / ns;
             println!(
-                "{ty:?} {rows} x {cols}: {:.2} us, {gbps:.0} GB/s, {:.0}% of read ({copies} copies)",
+                "{ty:?} {rows} x {cols}{}{}: {:.2} us, {gbps:.0} GB/s, {:.0}% of read ({copies} copies)",
+                if glu { " GLU" } else { "" },
+                if residual { " residual" } else { "" },
                 ns / 1e3,
                 100.0 * gbps / roofline.read_gbps
             );
         }
+        Ok(())
+    }
+
+    // paged_decode_tile_f16 against the stream kernel (64 positions a workgroup) over the same patterned f16 cache:
+    // whole contexts and windows, chunk-aligned or not, one and two query heads a kv head, heads of 128 and 256
+    #[test]
+    fn tiled_decode_matches_the_stream_kernel() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const BLOCK: usize = 32;
+        const HEADS: usize = 8;
+        const MAX_CONTEXT: usize = 640;
+        const TOLERANCE: f32 = 1e-4;
+        let device = context.device();
+        let mut off = Vec::new();
+        for (kv_heads, head) in [(4usize, 256usize), (8, 128)] {
+            let blocks = MAX_CONTEXT / BLOCK;
+            let halves = blocks * kv_heads * head * BLOCK;
+            let cache = |seed: usize| -> Result<Arc<Buffer>> {
+                let bytes: Vec<u8> = (0..halves)
+                    .flat_map(|i| {
+                        let v = ((i * seed % 211) as f32 - 105.0) / 64.0;
+                        half::f16::from_f32(v).to_le_bytes()
+                    })
+                    .collect();
+                Ok(Arc::new(Buffer::with_bytes(device, &bytes)?))
+            };
+            let (kc, vc) = (cache(29)?, cache(43)?);
+            // blocks in reverse, so a chunk's two blocks are not neighbours
+            let table: Vec<u8> = (0..blocks as u32)
+                .rev()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let tables = Arc::new(Buffer::with_bytes(device, &table)?);
+            let qv: Vec<f32> = (0..HEADS * head)
+                .map(|i| ((i * 13 % 97) as f32 - 48.0) / 96.0)
+                .collect();
+            let q = Arc::new(Buffer::with_f32(device, &qv)?);
+            for (len, window) in [
+                (37, None),
+                (64, None),
+                (300, None),
+                (640, None),
+                (300, Some(100)),
+                (640, Some(256)),
+            ] {
+                let lens = Arc::new(Buffer::with_bytes(device, &(len as u32).to_le_bytes())?);
+                let mut outs = Vec::new();
+                for chunk in [Some(ops::PAGED_DECODE_TILE), Some(64)] {
+                    let partials = Arc::new(Buffer::new(
+                        device,
+                        crate::PagedDecode::partials_bytes(1, HEADS, head, len),
+                    )?);
+                    let out = Arc::new(Buffer::new(device, HEADS * head * 4)?);
+                    let op = crate::PagedDecode {
+                        shape: ops::CacheShape {
+                            kv_heads,
+                            head_size: head,
+                            block_size: BLOCK,
+                            x: 8,
+                            f16: true,
+                            quant: None,
+                        },
+                        window,
+                        seqs: 1,
+                        heads: HEADS,
+                        max_blocks: blocks,
+                        max_context: len,
+                        scale: 0.125,
+                        q: (&q, 0),
+                        key_cache: &kc,
+                        value_cache: &vc,
+                        block_tables: (&tables, 0),
+                        context_lens: (&lens, 0),
+                        partials: &partials,
+                        out: &out,
+                    };
+                    context.submit(|r| r.paged_decode_at(&op, chunk))?;
+                    outs.push(out.read_f32()?);
+                }
+                let error = outs[0]
+                    .iter()
+                    .zip(&outs[1])
+                    .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+                // max drops NaN, so a NaN output is checked on its own
+                if error > TOLERANCE || outs.iter().flatten().any(|v| v.is_nan()) {
+                    off.push(format!(
+                        "{kv_heads} kv heads of {head}, {len} positions, window {window:?}: {error}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            off.is_empty(),
+            "tiled decode off the stream kernel: {off:?}"
+        );
         Ok(())
     }
 
@@ -4489,7 +4733,7 @@ mod tests {
             return Ok(());
         }
         const REPEATS: usize = 200;
-        const BLOCK: usize = 16;
+        const BLOCK: usize = 32;
         const HEADS: usize = 16;
         const MAX_CONTEXT: usize = 8192;
         for (kv_heads, head, window) in [
@@ -4546,7 +4790,13 @@ mod tests {
                     partials: &partials,
                     out: &out,
                 };
-                for chunk in [Some(128), Some(64), Some(32), None] {
+                for chunk in [
+                    Some(128),
+                    Some(64),
+                    Some(32),
+                    Some(ops::PAGED_DECODE_TILE),
+                    None,
+                ] {
                     let run = || -> Result<()> {
                         for _ in 0..REPEATS {
                             context.record(|r| r.paged_decode_at(&op, chunk))?;

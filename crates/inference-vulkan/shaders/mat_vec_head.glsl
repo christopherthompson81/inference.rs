@@ -15,9 +15,15 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
 
-// a long row's build takes 64 threads, halving each one's walk over the row's blocks
+// a long row's build takes 64 threads, halving each one's walk over the row's blocks; so does a GLU's, two weights a
+// workgroup: at 32 threads an NVIDIA SM's workgroup limit (16) holds it to a third of its warps (Gemma 4 12B's 15360 x
+// 3840 q4_0 GLU 92 -> 81 us on a 3090)
 #ifndef MATVEC_THREADS
+#if defined(GLU) && !defined(Q8_OUT)
+#define MATVEC_THREADS 64
+#else
 #define MATVEC_THREADS 32
+#endif
 #endif
 layout(local_size_x = MATVEC_THREADS) in;
 

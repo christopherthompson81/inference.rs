@@ -7,6 +7,7 @@ mod context;
 mod kernels;
 mod map;
 mod ops;
+pub mod residual;
 mod shaders {
     include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 }
