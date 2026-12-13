@@ -993,6 +993,32 @@ pub fn residual_then_rms_norm(
     }
 }
 
+/// Per-head RMS norms of q, k and v `(batch, heads, seq, head_dim)` (each times its weight, at its eps), q and k then
+/// rotated at `positions` (u32, one a token) with `(rows, rot)` cos/sin tables.
+pub struct QkvNormRope<'a> {
+    pub q: &'a Tensor,
+    pub k: &'a Tensor,
+    pub v: &'a Tensor,
+    pub q_norm: (&'a Tensor, f32),
+    pub k_norm: (&'a Tensor, f32),
+    pub v_norm: (&'a Tensor, f32),
+    pub cos: &'a Tensor,
+    pub sin: &'a Tensor,
+    pub positions: &'a Tensor,
+    pub is_neox: bool,
+}
+
+/// [`QkvNormRope`] in one dispatch on Vulkan (contiguous f32); `None` where the kernel does not take the shapes.
+pub fn qkv_norm_rope(op: &QkvNormRope<'_>) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::qkv_norm_rope(op);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = op;
+        Ok(None)
+    }
+}
+
 /// [`gated_rmsnorm`] with the gate where `order` puts it.
 pub fn gated_rmsnorm_in(
     x: &Tensor,

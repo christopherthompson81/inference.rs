@@ -1725,6 +1725,9 @@ pub(crate) const SCAN_STEP_PUSH_BYTES: u32 = 14 * 4;
 pub(crate) const ROPE_BINDINGS: usize = 5;
 pub(crate) const ROPE_PUSH_BYTES: u32 = 11 * 4;
 const ROPE_THREADS: usize = 256;
+pub(crate) const QKV_NORM_ROPE_BINDINGS: usize = 12;
+pub(crate) const QKV_NORM_ROPE_PUSH_BYTES: u32 = 20 * 4;
+const QKV_NORM_ROPE_MAX_HEAD: usize = 512;
 pub(crate) const GDN_BINDINGS: usize = 8;
 pub(crate) const GDN_PUSH_BYTES: u32 = 14 * 4;
 // gdn_recurrence.comp's threads, a value column each, and the key rows a thread's registers hold
@@ -1926,6 +1929,35 @@ pub struct Rope<'a> {
     pub sin: At<'a>,
     pub positions: At<'a>,
     pub out: &'a Arc<Buffer>,
+}
+
+/// Per-head RMS norms of q, k and v `(batch, heads, seq, head_dim)` f32 (k and v the same heads), q and k then rotated
+/// with `rot`-wide cos/sin rows at each token's position: [`Rope`] after three norms, in one dispatch.
+pub struct QkvNormRope<'a> {
+    pub batch: usize,
+    pub q_heads: usize,
+    pub kv_heads: usize,
+    pub seq: usize,
+    pub head_dim: usize,
+    pub rot: usize,
+    pub neox: bool,
+    pub q: (At<'a>, At<'a>, f32),
+    pub k: (At<'a>, At<'a>, f32),
+    pub v: (At<'a>, At<'a>, f32),
+    pub cos: At<'a>,
+    pub sin: At<'a>,
+    pub positions: At<'a>,
+    pub out: [&'a Arc<Buffer>; 3],
+}
+
+impl QkvNormRope<'_> {
+    /// Whether the kernel takes this many head rows (q's and k's and v's), this wide, with this many rotated pairs.
+    pub fn fits(head_rows: usize, head_dim: usize, rot: usize) -> bool {
+        head_rows <= MAX_GROUPS_X
+            && (1..=QKV_NORM_ROPE_MAX_HEAD).contains(&head_dim)
+            && rot > 0
+            && 2 * rot <= head_dim
+    }
 }
 
 impl GdnRecurrence<'_> {
@@ -2229,6 +2261,71 @@ impl Recorder<'_> {
         let items = rows * (op.head_dim - op.rot);
         let groups = items.div_ceil(ROPE_THREADS).clamp(1, MAX_GROUPS_X);
         self.context.kernels.rope.dispatch(
+            self,
+            &buffers.map(|b| b.buffer),
+            &bytes,
+            [groups as u32, 1, 1],
+        );
+        for buffer in buffers {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn qkv_norm_rope(&self, op: &QkvNormRope<'_>) -> Result<()> {
+        let q_rows = op.batch * op.q_heads * op.seq;
+        let kv_rows = op.batch * op.kv_heads * op.seq;
+        let groups = q_rows + 2 * kv_rows;
+        if !QkvNormRope::fits(groups, op.head_dim, op.rot) {
+            return Err(Error::Invalid(format!(
+                "q/k/v norms and RoPE over {groups} head rows of {} with {} rotated columns",
+                op.head_dim,
+                2 * op.rot
+            )));
+        }
+        if groups == 0 {
+            return Ok(());
+        }
+        let (q, k, v) = (&op.q, &op.k, &op.v);
+        let mut bytes = words(&[
+            op.seq,
+            op.q_heads,
+            op.kv_heads,
+            op.head_dim,
+            op.rot,
+            usize::from(op.neox),
+            q_rows,
+            kv_rows,
+        ])?;
+        for eps in [q.2, k.2, v.2] {
+            bytes.extend_from_slice(&eps.to_bits().to_le_bytes());
+        }
+        bytes.extend(words(&[
+            q.0.1,
+            k.0.1,
+            v.0.1,
+            q.1.1,
+            k.1.1,
+            v.1.1,
+            op.cos.1,
+            op.sin.1,
+            op.positions.1,
+        ])?);
+        let buffers = [
+            q.0.0,
+            k.0.0,
+            v.0.0,
+            q.1.0,
+            k.1.0,
+            v.1.0,
+            op.cos.0,
+            op.sin.0,
+            op.positions.0,
+            op.out[0],
+            op.out[1],
+            op.out[2],
+        ];
+        self.context.kernels.qkv_norm_rope.dispatch(
             self,
             &buffers.map(|b| b.buffer),
             &bytes,

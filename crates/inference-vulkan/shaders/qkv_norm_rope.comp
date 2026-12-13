@@ -1,0 +1,128 @@
+#version 450
+// Per-head RMS norms of q, k and v (batch, heads, seq, head_dim) f32, each times its head_dim-wide weight, with q and k
+// then rotated as rope.comp rotates them at the token's position; v only normed. A workgroup a head row: q's rows, then
+// k's, then v's.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { float k[]; };
+layout(std430, binding = 2) readonly buffer V { float v[]; };
+layout(std430, binding = 3) readonly buffer WQ { float wq[]; };
+layout(std430, binding = 4) readonly buffer WK { float wk[]; };
+layout(std430, binding = 5) readonly buffer WV { float wv[]; };
+layout(std430, binding = 6) readonly buffer Cos { float cos_t[]; };
+layout(std430, binding = 7) readonly buffer Sin { float sin_t[]; };
+layout(std430, binding = 8) readonly buffer Pos { uint positions[]; };
+layout(std430, binding = 9) writeonly buffer OQ { float oq[]; };
+layout(std430, binding = 10) writeonly buffer OK { float ok[]; };
+layout(std430, binding = 11) writeonly buffer OV { float ov[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint seq;
+    uint q_heads;
+    uint kv_heads;
+    uint head_dim;
+    uint rot;
+    uint neox;
+    uint q_rows;
+    uint kv_rows;
+    float q_eps;
+    float k_eps;
+    float v_eps;
+    uint q_off;
+    uint k_off;
+    uint v_off;
+    uint wq_off;
+    uint wk_off;
+    uint wv_off;
+    uint cos_off;
+    uint sin_off;
+    uint pos_off;
+} pc;
+
+const uint THREADS = 64;
+const uint MAX_HEAD = 512;
+// one sum a subgroup, for subgroups as narrow as 8
+const uint MAX_SUBGROUPS = THREADS / 8;
+const uint PART_Q = 0;
+const uint PART_K = 1;
+
+shared float normed[MAX_HEAD];
+shared float partial[MAX_SUBGROUPS];
+
+float load(uint part, uint i) {
+    return part == PART_Q ? q[pc.q_off + i] : (part == PART_K ? k[pc.k_off + i] : v[pc.v_off + i]);
+}
+
+float weight(uint part, uint c) {
+    return part == PART_Q ? wq[pc.wq_off + c] : (part == PART_K ? wk[pc.wk_off + c] : wv[pc.wv_off + c]);
+}
+
+void store(uint part, uint i, float value) {
+    if (part == PART_Q) {
+        oq[i] = value;
+    } else if (part == PART_K) {
+        ok[i] = value;
+    } else {
+        ov[i] = value;
+    }
+}
+
+void main() {
+    uint id = gl_WorkGroupID.x;
+    uint part = id < pc.q_rows ? PART_Q : (id < pc.q_rows + pc.kv_rows ? PART_K : 2);
+    if (part == 2 && id >= pc.q_rows + 2 * pc.kv_rows) {
+        return;
+    }
+    uint row = part == PART_Q ? id : (part == PART_K ? id - pc.q_rows : id - pc.q_rows - pc.kv_rows);
+    uint heads = part == PART_Q ? pc.q_heads : pc.kv_heads;
+    float eps = part == PART_Q ? pc.q_eps : (part == PART_K ? pc.k_eps : pc.v_eps);
+    uint base = row * pc.head_dim;
+    uint lane = gl_LocalInvocationID.x;
+
+    float sq = 0.0;
+    for (uint c = lane; c < pc.head_dim; c += THREADS) {
+        float x = load(part, base + c);
+        normed[c] = x;
+        sq += x * x;
+    }
+    sq = subgroupAdd(sq);
+    if (gl_SubgroupInvocationID == 0) {
+        partial[gl_SubgroupID] = sq;
+    }
+    barrier();
+    float total = 0.0;
+    for (uint s = 0; s < gl_NumSubgroups; s++) {
+        total += partial[s];
+    }
+    float inv = 1.0 / sqrt(total / float(pc.head_dim) + eps);
+    for (uint c = lane; c < pc.head_dim; c += THREADS) {
+        normed[c] *= inv * weight(part, c);
+    }
+    barrier();
+
+    if (part == 2) {
+        for (uint c = lane; c < pc.head_dim; c += THREADS) {
+            store(part, base + c, normed[c]);
+        }
+        return;
+    }
+    // rows are (batch, heads, seq): the token is the row's batch and sequence index
+    uint token = (row / (heads * pc.seq)) * pc.seq + row % pc.seq;
+    uint cache_row = positions[pc.pos_off + token];
+    for (uint i = lane; i < pc.rot; i += THREADS) {
+        float c = cos_t[pc.cos_off + cache_row * pc.rot + i];
+        float s = sin_t[pc.sin_off + cache_row * pc.rot + i];
+        uint xi = pc.neox != 0 ? i : 2 * i;
+        uint yi = pc.neox != 0 ? i + pc.rot : 2 * i + 1;
+        float xv = normed[xi];
+        float yv = normed[yi];
+        store(part, base + xi, xv * c - yv * s);
+        store(part, base + yi, yv * c + xv * s);
+    }
+    for (uint c = 2 * pc.rot + lane; c < pc.head_dim; c += THREADS) {
+        store(part, base + c, normed[c]);
+    }
+}

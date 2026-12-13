@@ -3136,6 +3136,90 @@ fn vulkan_residual_then_rms_norm_matches_the_cpu() -> inference_tensor::Result<(
     Ok(())
 }
 
+// per-head q/k/v norms and q/k RoPE in one Vulkan dispatch against the CPU's separate norms and rotation: Gemma 4's
+// sliding (256) and global (512) heads, adjacent-pair rotation, a partial rotation and a few tokens
+#[test]
+fn vulkan_qkv_norm_rope_matches_the_cpu() -> inference_tensor::Result<()> {
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    const TOLERANCE: f32 = 1e-4;
+    const EPS: [f64; 3] = [1e-6, 1e-5, 1e-6];
+    const TABLE_ROWS: usize = 64;
+    let cpu = Device::Cpu;
+    let max_diff = |got: &Tensor, want: &Tensor| -> inference_tensor::Result<f32> {
+        (got.to_device(&cpu)? - want)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()
+    };
+    for (seq, q_heads, kv_heads, head_dim, rot, neox) in [
+        (1usize, 16usize, 8usize, 256usize, 128usize, true),
+        (1, 16, 1, 512, 256, true),
+        (3, 4, 2, 128, 64, false),
+        (2, 4, 4, 128, 32, true),
+    ] {
+        let x = |heads: usize| Tensor::randn(0f32, 2.0, (1, heads, seq, head_dim), &cpu);
+        let (q, k, v) = (x(q_heads)?, x(kv_heads)?, x(kv_heads)?);
+        let w = || Tensor::randn(1f32, 0.2, head_dim, &cpu);
+        let (wq, wk, wv) = (w()?, w()?, w()?);
+        let angles = Tensor::randn(0f32, 3.0, (TABLE_ROWS, rot), &cpu)?;
+        let (cos, sin) = (angles.cos()?, angles.sin()?);
+        let positions: Vec<u32> = (0..seq as u32).map(|t| 17 + 5 * t).collect();
+        let positions = Tensor::new(positions.as_slice(), &cpu)?;
+        let run = |d: &Device| -> inference_tensor::Result<(Tensor, Tensor, Tensor)> {
+            crate::layers::qkv_rms_norm_rope(
+                &q.to_device(d)?,
+                &k.to_device(d)?,
+                &v.to_device(d)?,
+                &wq.to_device(d)?,
+                &wk.to_device(d)?,
+                &wv.to_device(d)?,
+                EPS[0],
+                EPS[1],
+                EPS[2],
+                &cos.to_device(d)?,
+                &sin.to_device(d)?,
+                neox,
+                &positions.to_device(d)?,
+            )
+        };
+        let want = run(&cpu)?;
+        let fused =
+            inference_tensor::vulkan::qkv_norm_rope(&inference_tensor::vulkan::QkvNormRope {
+                q: &q.to_device(&vk)?,
+                k: &k.to_device(&vk)?,
+                v: &v.to_device(&vk)?,
+                q_norm: (&wq.to_device(&vk)?, EPS[0] as f32),
+                k_norm: (&wk.to_device(&vk)?, EPS[1] as f32),
+                v_norm: (&wv.to_device(&vk)?, EPS[2] as f32),
+                cos: &cos.to_device(&vk)?,
+                sin: &sin.to_device(&vk)?,
+                positions: &positions.to_device(&vk)?,
+                is_neox: neox,
+            })?;
+        let Some(fused) = fused else {
+            panic!("head {head_dim}, rot {rot}: the fused kernel declined");
+        };
+        let got = run(&vk)?;
+        for (name, a, b, c) in [
+            ("q", &fused.0, &got.0, &want.0),
+            ("k", &fused.1, &got.1, &want.1),
+            ("v", &fused.2, &got.2, &want.2),
+        ] {
+            for (via, t) in [("fused", a), ("layer", b)] {
+                let diff = max_diff(t, c)?;
+                assert!(
+                    diff < TOLERANCE,
+                    "seq {seq}, head {head_dim}, rot {rot}, neox {neox}: {name} {via} {diff}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 // a per-tensor FP8 checkpoint linear on Vulkan becomes Q8_0 blocks, on CUDA keeps its E4M3 bytes; each matches the FP8
 // layer's own output on the CPU within its rounding
 #[test]

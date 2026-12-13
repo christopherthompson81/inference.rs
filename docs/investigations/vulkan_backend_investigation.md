@@ -2979,3 +2979,23 @@ previous build's. Vulkan suite 151/151.
 
 **Next:** the rest of the small dispatches (q/k norm + rope + cache write, the attention output's quantize, the down
 projection's input quantize under residual blocks), then replay for Gemma.
+
+## Run 110 - 2026-12-13 04:25
+
+**Question:** what fusing Gemma 4's per-head q/k/v norms and q/k RoPE into one Vulkan dispatch (CUDA's
+`try_cuda_qkv_rms_norm_rope_positions` already does) is worth on 12B q4_0 decode.
+
+**Before:** a sliding layer ran q's norm (`rows_f32`, 4.2 us, waited), k's and v's norms (`rms_norm_q8` without blocks,
+overlapped), q's RoPE (2.6 us, waited), k's RoPE (overlapped), then the cache write.
+
+**Change:** `qkv_norm_rope.comp`, a workgroup a head row (q's, then k's, then v's): the row into shared memory with its
+sum of squares, the norm times the weight, then q and k rotated from shared at the token's position (v only normed);
+heads up to 512 wide, any rotated width up to half the head. `inference_tensor::vulkan::qkv_norm_rope`; inference-nn's
+`qkv_rms_norm_rope` takes it on Vulkan for contiguous f32. Test `vulkan_qkv_norm_rope_matches_the_cpu` (256 and 512
+heads, adjacent pairs, a partial rotation, 1-3 tokens) fails with positions ignored and with v left unnormed.
+
+**Result:** one `qkv_norm_rope` (5.5 us) a layer where four to five dispatches were. `scripts/ab_bench.py` 3 pairs:
+decode 81.6 -> 82.5 tok/s (+1.1%, 3 of 3), prefill level (2033 / 2026). Greedy 300-token answer byte-identical.
+
+**Next:** the cache write (2.8 us a layer, waited) could take k and v straight from this kernel; the kernel itself is
+latency-bound at 5.5 us for 8 KB, so the gain is mostly the dispatch it saves.
