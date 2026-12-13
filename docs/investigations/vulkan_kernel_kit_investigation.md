@@ -1207,8 +1207,9 @@ hyper mix) add up to ~12%, so they go together. Gemma's prompt split-k stands at
 **Question:** can a kernel crate ask at run time how many of its pipeline's workgroups a compute unit holds (#1247's
 "workgroups a wave from the kit"), without the bench feature or VULKAN_KIT_STATISTICS?
 
-**Change:** `resident.rs`: `Device::unit_limits` runs the residency probe (now built into every kit, not just `bench`)
-once a device and driver, caching the result in the user's cache directory; `PipelineSpec::resident()` captures the
+**Change:** `resident.rs`: `Device::unit_limits` runs the residency probe
+once a device and driver, caching the result in the user's cache directory (the probe behind a `residency` feature,
+which `bench` implies, so a build without it needs no `glslc`); `PipelineSpec::resident()` captures the
 driver's statistics for that spec alone (the device enables VK_KHR_pipeline_executable_properties wherever offered);
 `Pipeline::workgroups_a_unit` puts the two together. `Peaks::resident` and the bench's probe use the same code.
 

@@ -1,12 +1,12 @@
-//! Compiles the run-time kernels (RUNTIME_SHADERS: the residency probe) to SPIR-V with `glslc` (or `$GLSLC`) into
-//! `runtime_shaders.rs`, and under the `bench` feature the rest of `shaders/*.comp` (the built-in measuring kernels)
-//! into `shaders.rs`, one embedded constant each.
+//! Under the `residency` feature, compiles RUNTIME_SHADERS (the residency probe) to SPIR-V with `glslc` (or `$GLSLC`)
+//! into `runtime_shaders.rs`, and under `bench` the rest of `shaders/*.comp` (the built-in measuring kernels) into
+//! `shaders.rs`, one embedded constant each.
 
 use std::path::PathBuf;
 use std::process::Command;
 
 const SHADER_DIR: &str = "shaders";
-// the kernels every build embeds: `resident`'s probe of a compute unit's shared memory
+// the `residency` feature's kernels: `resident`'s probe of a compute unit's shared memory
 const RUNTIME_SHADERS: [&str; 1] = ["residency"];
 const GLSLC_ENV: &str = "GLSLC";
 const TARGET_ENV: &str = "--target-env=vulkan1.2";
@@ -35,6 +35,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed={GLSLC_ENV}");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let glslc = std::env::var(GLSLC_ENV).unwrap_or_else(|_| "glslc".into());
+    if std::env::var_os("CARGO_FEATURE_RESIDENCY").is_none() {
+        return;
+    }
     let mut runtime = String::new();
     for name in RUNTIME_SHADERS {
         let source = PathBuf::from(SHADER_DIR).join(format!("{name}.comp"));

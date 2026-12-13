@@ -2,32 +2,47 @@
 //! by a probe, its invocations and registers from the driver) against the pipeline's footprint (the driver's
 //! statistics, captured for a spec built with [`crate::PipelineSpec::resident`]).
 
+#[cfg(feature = "residency")]
 use std::path::PathBuf;
+#[cfg(feature = "residency")]
 use std::sync::Arc;
 
-use crate::{Device, Footprint, Pipeline, PipelineSpec, Result};
+use crate::Footprint;
+#[cfg(feature = "residency")]
+use crate::{Device, Pipeline, PipelineSpec, Result};
 
+#[cfg(feature = "residency")]
 pub(crate) mod shaders {
     include!(concat!(env!("OUT_DIR"), "/runtime_shaders.rs"));
 }
 
 // the probe's shared-memory sizes, as divisors of the device's largest workgroup allocation
+#[cfg(feature = "residency")]
 const RESIDENCY_DIVISORS: [u32; 7] = [1, 2, 3, 4, 6, 8, 16];
 // the most workgroups a unit the probe tries, and its chain's length
+#[cfg(feature = "residency")]
 const RESIDENCY_MAX: u32 = 32;
+#[cfg(feature = "residency")]
 const RESIDENCY_ITERATIONS: u32 = 4096;
 // a grid this much slower than one workgroup a unit has run past what fits
+#[cfg(feature = "residency")]
 const RESIDENCY_STEP: f64 = 1.5;
 // the probe's best of this many timings a grid
+#[cfg(feature = "residency")]
 const RESIDENCY_ROUNDS: usize = 3;
 // a push value the probe's chain never reaches, so it never writes
+#[cfg(feature = "residency")]
 const NEVER: u32 = u32::MAX;
+#[cfg(feature = "residency")]
 const PROBE_GROUP_THREADS: u32 = 32;
 // NVIDIA allocates a warp's registers in blocks of this many, out of this many an SM (every SM since Kepler)
 const NVIDIA_REGISTER_BLOCK: u32 = 256;
+#[cfg(feature = "residency")]
 pub(crate) const NVIDIA_SM_REGISTERS: u32 = 65536;
+#[cfg(feature = "residency")]
 pub(crate) const NVIDIA_VENDOR_ID: u32 = 0x10de;
 const WARP: u32 = 32;
+#[cfg(feature = "residency")]
 const CACHE_DIR: &str = "vulkan-kernel-kit";
 
 /// A compute unit's limits on the workgroups it holds at once.
@@ -83,6 +98,7 @@ pub(crate) fn resident(
     limits.into_iter().min_by_key(|l| l.0).filter(|l| l.0 > 0)
 }
 
+#[cfg(feature = "residency")]
 impl Device {
     /// The compute unit's limits, probed once per device and driver and kept in the user's cache directory; None
     /// where the driver does not say how many units it has or the probe fails.
@@ -152,6 +168,7 @@ impl Device {
     }
 }
 
+#[cfg(feature = "residency")]
 impl Pipeline {
     /// Its workgroups a compute unit holds at once on `device`, where its spec asked for the driver's statistics
     /// ([`PipelineSpec::resident`]) and the unit's limits are known.
@@ -163,6 +180,7 @@ impl Pipeline {
     }
 }
 
+#[cfg(feature = "residency")]
 /// Workgroups of 32 invocations holding each probe size of shared memory that fit on a compute unit at once: a chain
 /// timed at k workgroups a unit steps up once k passes what fits.
 pub(crate) fn measure_residency(device: &Arc<Device>) -> Result<Vec<(u32, u32)>> {

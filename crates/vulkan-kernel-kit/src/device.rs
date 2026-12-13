@@ -128,6 +128,7 @@ pub struct Device {
     // set by `shut_down`: the device is gone, so what drops after leaks and what records fails
     pub(crate) shut: std::sync::atomic::AtomicBool,
     // the compute unit's limits, probed on first ask (see `Device::unit_limits`)
+    #[cfg(feature = "residency")]
     pub(crate) unit_limits: std::sync::OnceLock<Option<crate::UnitLimits>>,
 }
 
@@ -561,6 +562,7 @@ impl Device {
             features,
             executable_properties,
             shut: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "residency")]
             unit_limits: std::sync::OnceLock::new(),
         }))
     }
