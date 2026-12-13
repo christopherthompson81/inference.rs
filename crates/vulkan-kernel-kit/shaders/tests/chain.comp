@@ -1,6 +1,6 @@
 #version 450
 // diagnose's grid test subject: each invocation runs `iterations` dependent FMAs on its own value, with no grid stride,
-// so a workgroup's time is its chain whatever the grid
+// so a workgroup's time is its chain whatever the grid; with ALWAYS_WRITE it writes (a candidate that changes output)
 layout(local_size_x = 256) in;
 layout(binding = 0) writeonly buffer Dst { float dst[]; };
 layout(push_constant) uniform Push { uint iterations; uint never; } pc;
@@ -9,7 +9,11 @@ void main() {
     for (uint k = 0; k < pc.iterations; k++) {
         f = fma(f, 0.999, 1.0);
     }
+#ifdef ALWAYS_WRITE
+    if (true) {
+#else
     if (f == uintBitsToFloat(pc.never)) {
+#endif
         dst[gl_GlobalInvocationID.x] = f;
     }
 }

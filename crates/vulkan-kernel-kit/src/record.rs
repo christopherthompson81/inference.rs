@@ -398,6 +398,67 @@ mod tests {
         Ok(())
     }
 
+    fn spirv_again(source: &Path) -> Result<Vec<u8>> {
+        crate::compile_for(source, &[], crate::Target::default())
+    }
+
+    // the recording in REPLAY_DIR_ENV's dispatches of CANDIDATE_NAME_ENV's pipeline, each against the shaders listed in
+    // CANDIDATE_ENV (comma-separated paths, each with `?NAME=VALUE&NAME` defines where it takes them); FILL_ENV=pattern
+    // fills the bindings past the snapshot limit with varying finite values in place of zeros (garbage as indices)
+    #[test]
+    #[ignore = "benchmark"]
+    fn replay_a_candidate() -> Result<()> {
+        const REPLAY_DIR_ENV: &str = "VULKAN_KIT_REPLAY_DIR";
+        const CANDIDATE_NAME_ENV: &str = "VULKAN_KIT_CANDIDATE_NAME";
+        const CANDIDATE_ENV: &str = "VULKAN_KIT_CANDIDATE";
+        const FILL_ENV: &str = "VULKAN_KIT_FILL";
+        let (Some(dir), Ok(name), Ok(sources)) = (
+            std::env::var_os(REPLAY_DIR_ENV),
+            std::env::var(CANDIDATE_NAME_ENV),
+            std::env::var(CANDIDATE_ENV),
+        ) else {
+            eprintln!(
+                "skipping: {REPLAY_DIR_ENV}, {CANDIDATE_NAME_ENV} and {CANDIDATE_ENV} name the run"
+            );
+            return Ok(());
+        };
+        let fill = match std::env::var(FILL_ENV).as_deref() {
+            Ok("pattern") => crate::Fill::Pattern,
+            _ => crate::Fill::Zero,
+        };
+        let mut builds = Vec::new();
+        for source in sources.split(',') {
+            let (path, defines) = source.split_once('?').unwrap_or((source, ""));
+            let defines: Vec<(&str, &str)> = defines
+                .split('&')
+                .filter(|d| !d.is_empty())
+                .map(|d| d.split_once('=').unwrap_or((d, "")))
+                .collect();
+            let spirv: &'static [u8] = crate::compile(Path::new(path), &defines)?.leak();
+            builds.push((source.to_string(), spirv));
+        }
+        let device = crate::Device::new()?;
+        let bench = crate::Bench::new(&device)?;
+        let mut recorded: Vec<_> = Recorded::read_all(Path::new(&dir))?
+            .into_iter()
+            .filter(|r| r.name == name)
+            .collect();
+        recorded.sort_by_key(|r| std::cmp::Reverse(r.count));
+        for r in &recorded {
+            let mut candidates = builds
+                .iter()
+                .map(|(label, spirv)| crate::Candidate::spirv(&bench, r, label.clone(), spirv))
+                .collect::<Result<Vec<_>>>()?;
+            let against = bench.replay_against(r, &mut candidates, fill, 5, 20)?;
+            println!("{} {:?} {}x:", r.label, r.groups, r.count);
+            for row in &against {
+                let saved = (against[0].ns - row.ns) * r.count.max(1) as f64 / 1e6;
+                println!("  {row}; {saved:+.2} ms over the run");
+            }
+        }
+        Ok(())
+    }
+
     // a dispatch recorded once however often it runs, its small buffer's bytes as they stood before it, and replayed
     #[test]
     fn a_recorded_dispatch_keeps_its_buffers_and_replays() -> Result<()> {
@@ -449,6 +510,22 @@ mod tests {
         eprintln!("{}", replayed[0]);
         assert_eq!(replayed.len(), 1);
         assert!(replayed[0].ns > 0.0 && replayed[0].one_ns.is_some());
+        // against itself rebuilt it matches word for word; a build that writes where it didn't differs everywhere
+        let writing: &'static [u8] =
+            crate::compile_for(&source, &[("ALWAYS_WRITE", "")], crate::Target::default())?.leak();
+        let same: &'static [u8] = spirv_again(&source)?.leak();
+        let mut candidates = [
+            crate::Candidate::spirv(&bench, &recorded[0], "rebuilt", same)?,
+            crate::Candidate::spirv(&bench, &recorded[0], "always writes", writing)?,
+        ];
+        let against =
+            bench.replay_against(&recorded[0], &mut candidates, crate::Fill::Pattern, 2, 5)?;
+        for row in &against {
+            eprintln!("{row}");
+        }
+        let words = pattern.len() / 4;
+        assert_eq!((against[1].words, against[1].differing), (words, 0));
+        assert_eq!((against[2].words, against[2].differing), (words, words));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

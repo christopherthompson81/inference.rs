@@ -263,6 +263,12 @@ impl PipelineSpec {
         }
     }
 
+    // the same pipeline over other SPIR-V: a candidate build replayed in its place
+    #[cfg(feature = "bench")]
+    pub(crate) fn with_spirv(self, spirv: &'static [u8]) -> Self {
+        Self { spirv, ..self }
+    }
+
     /// With its specialization constants 0, 1, ... set to `values` in order.
     pub const fn constants(self, values: &'static [u32]) -> Self {
         Self {
