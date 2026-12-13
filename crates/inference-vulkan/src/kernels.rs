@@ -4717,7 +4717,7 @@ mod tests {
                         partials: &partials,
                         out: &out,
                     };
-                    context.submit(|r| r.paged_decode_at(&op, chunk))?;
+                    context.submit(|r| r.paged_decode_at(&op, chunk, None))?;
                     outs.push(out.read_f32()?);
                 }
                 for (out, chunk) in outs[1..].iter().zip(&chunks[1..]) {
@@ -4738,6 +4738,88 @@ mod tests {
             off.is_empty(),
             "stream decode builds off their 128-position build: {off:?}"
         );
+        Ok(())
+    }
+
+    // the kit's grid probe on paged_decode_stream at 2 kv heads of 512, 1024 positions, 32 a workgroup: the 128-thread
+    // build (21 us, its 64 workgroups' chains the limit, Run 102 of the backend log) and the 512-thread one that
+    // replaced it; the step's reduce rides along, cut with it
+    #[test]
+    #[ignore = "benchmark"]
+    fn diagnose_stream_decode_grid() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const BLOCK: usize = 32;
+        const HEADS: usize = 16;
+        const KV_HEADS: usize = 2;
+        const HEAD: usize = 512;
+        const LEN: usize = 1024;
+        const CHUNK: usize = 32;
+        let device = context.device();
+        let bench = crate::kit::Bench::new(device)?;
+        let blocks = LEN / BLOCK;
+        let cache_bytes = blocks * KV_HEADS * HEAD * BLOCK * 2;
+        let kc = Arc::new(Buffer::with_bytes(device, &vec![0x3c; cache_bytes])?);
+        let vc = Arc::new(Buffer::with_bytes(device, &vec![0x3c; cache_bytes])?);
+        let table: Vec<u8> = (0..blocks as u32).flat_map(u32::to_le_bytes).collect();
+        let tables = Arc::new(Buffer::with_bytes(device, &table)?);
+        let q = Arc::new(Buffer::with_f32(device, &vec![0.01; HEADS * HEAD])?);
+        let out = Arc::new(Buffer::new(device, HEADS * HEAD * 4)?);
+        let lens = Arc::new(Buffer::with_bytes(device, &(LEN as u32).to_le_bytes())?);
+        let partials = Arc::new(Buffer::new(
+            device,
+            crate::PagedDecode::partials_bytes(1, HEADS, HEAD, LEN),
+        )?);
+        let op = crate::PagedDecode {
+            shape: ops::CacheShape {
+                kv_heads: KV_HEADS,
+                head_size: HEAD,
+                block_size: BLOCK,
+                x: 8,
+                f16: true,
+                quant: None,
+            },
+            window: None,
+            seqs: 1,
+            heads: HEADS,
+            max_blocks: blocks,
+            max_context: LEN,
+            scale: 1.0,
+            q: (&q, 0),
+            key_cache: &kc,
+            value_cache: &vc,
+            block_tables: (&tables, 0),
+            context_lens: (&lens, 0),
+            partials: &partials,
+            out: &out,
+        };
+        let shaders = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
+        for build in [
+            "paged_decode_stream_c32_f16",
+            "paged_decode_stream_wide_c32_f16",
+        ] {
+            let source = shaders.join(format!("{build}.comp"));
+            let subject = crate::kit::Subject {
+                source: &source,
+                target: crate::kit::Target::default(),
+                defines: &[],
+                bindings: ops::PAGED_DECODE_BINDINGS,
+                push_bytes: ops::PAGED_DECODE_PUSH_BYTES,
+                bytes: 2 * cache_bytes,
+                traffic: 0,
+                macs: 0,
+                warmup: 10,
+                reps: 50,
+                work_probes: &[],
+            };
+            let diagnosis = bench.diagnose(&subject, |raw, pipeline, _| {
+                context
+                    .wrap(raw)
+                    .paged_decode_at(&op, Some(CHUNK), Some(pipeline))
+            })?;
+            println!("{build}:\n{diagnosis}");
+        }
         Ok(())
     }
 
@@ -4832,7 +4914,7 @@ mod tests {
                     }
                     let run = || -> Result<()> {
                         for _ in 0..REPEATS {
-                            context.record(|r| r.paged_decode_at(&op, chunk))?;
+                            context.record(|r| r.paged_decode_at(&op, chunk, None))?;
                         }
                         context.synchronize()
                     };
@@ -4855,7 +4937,7 @@ mod tests {
                     );
                     if let Some(bench) = &bench {
                         match bench.counters(2, REPEATS, &mut |raw, _| {
-                            context.wrap(raw).paged_decode_at(&op, chunk)
+                            context.wrap(raw).paged_decode_at(&op, chunk, None)
                         })? {
                             Ok(counters) => println!("{counters}"),
                             Err(why) => println!("  counters: none ({why})"),

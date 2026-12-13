@@ -757,8 +757,9 @@ pub(crate) struct PlanRow {
     pub(crate) faster: Option<(crate::Unit, f64)>,
     // its dispatches that did not wait on a barrier, whose marginal times the share was not read from
     pub(crate) overlapped: u64,
-    // where its dispatches average fewer workgroups than the device has compute units: that average and the units
-    pub(crate) small_grid: Option<(f64, u32)>,
+    // where its dispatches average fewer workgroups than the device has compute units: that average, the units, and
+    // the GPU ns a dispatch in floors (near the floor, launch cost; well past it, each workgroup's own chain)
+    pub(crate) small_grid: Option<(f64, u32, f64)>,
     // where it declared its traffic: that as a multiple of its useful bytes, and its rate's share of the read bandwidth
     pub(crate) traffic: Option<(f64, f64)>,
     // where its last waves run part full: the share of its time they leave idle if a part-full wave runs as long as a
@@ -822,8 +823,12 @@ pub(crate) fn plan(rows: &[((&'static str, String), KernelStats)], peaks: &Peaks
                     .filter(|w| w.0 >= PLAN_WAVE_IDLE),
                 small_grid: {
                     let each = all.groups as f64 / all.count as f64;
-                    (each > 0.0 && each < f64::from(peaks.compute_units))
-                        .then_some((each, peaks.compute_units))
+                    let floors = all.ns / all.count as f64 / peaks.floor_ns.max(f64::MIN_POSITIVE);
+                    (each > 0.0 && each < f64::from(peaks.compute_units)).then_some((
+                        each,
+                        peaks.compute_units,
+                        floors,
+                    ))
                 },
                 limit,
                 unmeasured: k.macs > 0 && measured.is_none(),
@@ -1179,10 +1184,17 @@ fn plan_line(row: &PlanRow, total_ns: f64) -> String {
             100.0 * share
         ));
     }
-    if let Some((each, units)) = row.small_grid {
-        line.push_str(&format!(
-            "; {each:.0} workgroups a dispatch, under one a compute unit ({units}): fewer, larger dispatches"
-        ));
+    match row.small_grid {
+        Some((each, units, floors)) if floors < PLAN_FLOOR_BOUND => line.push_str(&format!(
+            "; {each:.0} workgroups a dispatch, under one a compute unit ({units}), {floors:.1} floors each: launch \
+             cost, so fewer, larger dispatches"
+        )),
+        Some((each, units, floors)) => line.push_str(&format!(
+            "; {each:.0} workgroups a dispatch, under one a compute unit ({units}), {floors:.0} floors each: past \
+             launch cost, most units idle while each workgroup's chain runs; split its work over more workgroups or \
+             threads (diagnose's grid probe times one workgroup alone)"
+        )),
+        None => {}
     }
     if let (Some((idle, resident, limit)), None) = (row.waves, row.small_grid) {
         line.push_str(&format!(
@@ -1725,7 +1737,11 @@ mod tests {
         let overlapped: Vec<_> = plan.iter().map(|r| r.overlapped).collect();
         assert_eq!(overlapped, [0, 3, 0, 0, 0, 0, 0, 0]);
         let small: Vec<_> = plan.iter().map(|r| r.small_grid).collect();
-        assert_eq!(small[0], Some((20.0, 82)));
+        assert_eq!(small[0].map(|s| (s.0, s.1)), Some((20.0, 82)));
+        assert!(
+            small[0].is_some_and(|s| s.2 > super::PLAN_FLOOR_BOUND),
+            "{small:?}"
+        );
         assert!(small[1..].iter().all(Option::is_none));
         // twice its useful bytes in 2 ms: 1000 GB/s, all of the read bandwidth
         assert_eq!(plan[0].traffic, Some((2.0, 1.0)));

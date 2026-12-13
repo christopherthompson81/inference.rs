@@ -26,6 +26,38 @@ pub struct Pipeline {
 // VkPipelineCacheHeaderVersionOne: header length, version, vendor, device (u32 each), then the cache UUID
 const CACHE_HEADER_BYTES: usize = 16 + vk::UUID_SIZE;
 
+#[cfg(feature = "bench")]
+thread_local! {
+    // a diagnosis's cap on each dispatch's workgroups on this thread, and the most a dispatch asked for under it
+    static GRID_CAP: std::cell::Cell<(Option<u64>, u64)> = const { std::cell::Cell::new((None, 0)) };
+}
+
+/// Runs `f` with every dispatch this thread records cut to at most `cap` workgroups (x first, then y, then z), and
+/// returns its result with the most workgroups a dispatch asked for. Timing only: the cut dispatches' results are wrong.
+#[cfg(feature = "bench")]
+pub(crate) fn with_grid_cap<T>(cap: Option<u64>, f: impl FnOnce() -> T) -> (T, u64) {
+    let previous = GRID_CAP.with(|c| c.replace((cap, 0)));
+    let out = f();
+    let (_, asked) = GRID_CAP.with(|c| c.replace(previous));
+    (out, asked)
+}
+
+#[cfg(feature = "bench")]
+fn capped(groups: [u32; 3]) -> [u32; 3] {
+    GRID_CAP.with(|c| {
+        let (cap, asked) = c.get();
+        let total = groups.iter().map(|&g| u64::from(g)).product::<u64>();
+        c.set((cap, asked.max(total)));
+        let Some(cap) = cap else { return groups };
+        let mut left = cap.max(1);
+        groups.map(|g| {
+            let kept = u64::from(g).min(left).max(1);
+            left = (left / kept).max(1);
+            kept as u32
+        })
+    })
+}
+
 // SPIR-V opcodes and decorations the binding scan reads
 const OP_TYPE_POINTER: u32 = 32;
 const OP_VARIABLE: u32 = 59;
@@ -481,6 +513,8 @@ impl Pipeline {
         let hazards = crate::stream::time(crate::stream::HostPhase::Hazards);
         recorder.order_dispatch(buffers, self.writes, !ordered);
         drop(hazards);
+        #[cfg(feature = "bench")]
+        let groups = capped(groups);
         let _commands = crate::stream::time(crate::stream::HostPhase::Commands);
         // SAFETY: the command buffer is recording, and the descriptors' buffers outlive the submit (its caller waits)
         unsafe {

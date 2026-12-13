@@ -3736,14 +3736,16 @@ impl Recorder<'_> {
     }
 
     pub fn paged_decode(&self, op: &PagedDecode<'_>) -> Result<()> {
-        self.paged_decode_at(op, None)
+        self.paged_decode_at(op, None, None)
     }
 
-    // `stream_chunk` overrides paged_decode_stream's positions a workgroup (a bench's sweep)
+    // `stream_chunk` overrides paged_decode_stream's positions a workgroup (a bench's sweep), and `variant` its build,
+    // one of the same geometry (a bench's diagnosis)
     pub(crate) fn paged_decode_at(
         &self,
         op: &PagedDecode<'_>,
         stream_chunk: Option<usize>,
+        variant: Option<&crate::kit::Pipeline>,
     ) -> Result<()> {
         let s = op.shape;
         let group = op.heads / s.kv_heads.max(1);
@@ -3865,7 +3867,9 @@ impl Recorder<'_> {
             if let Some(reason) = &stream_rejection {
                 self.profile_fallback(|| reason.clone());
             }
-            let pipeline = if stream {
+            let pipeline = if let (true, Some(variant)) = (stream, variant) {
+                variant
+            } else if stream {
                 kernels.paged_decode_stream(chunk, wide)
             } else {
                 kernels.paged_decode(s)

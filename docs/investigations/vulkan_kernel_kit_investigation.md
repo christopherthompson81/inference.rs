@@ -1088,3 +1088,35 @@ gguf -m gemma-4-12b-qat -f gemma-4-12b-it-qat-q4_0.gguf --prompt-len 4096 --gen-
 
 **Next:** the one-workgroup / one-wave probe for the small-grid advice (#1247 item 3); the quantized decode's stream
 build and the one-chunk prompt reduce go to the backend log.
+
+## Run 30 - 2026-12-12 22:06
+
+**Question:** can the kit tell a dispatch bound by each workgroup's own chain from one bound by launch cost (#1247
+item 3)? The planner told Gemma 4 12B's 512-head decode (64 workgroups, 47 us) "fewer, larger dispatches"; the fix was
+the opposite.
+
+**Change:**
+- The planner reads a small grid against the dispatch floor: within two floors a dispatch, launch cost ("fewer, larger
+  dispatches"); past them, "most units idle while each workgroup's chain runs; split its work over more workgroups or
+  threads". The 47 us dispatch is ~43 floors: the second.
+- `Bench::diagnose` replays the kernel with every dispatch cut to one workgroup (and to one wave, where the residency
+  is known), through a bench-only grid cap on `Pipeline`'s dispatch. One workgroup alone at 60% of the whole grid's
+  time or more gives the verdict "chain", ahead of the probes' and occupancy's (kept in brackets); a bound verdict
+  (dispatch, memory, compute) stays. One alone past 1.5x the whole is a grid-stride kernel handing it the cut
+  workgroups' work: flagged as a problem, never read as a chain.
+- `paged_decode_at` takes a variant build of the same geometry, for diagnosis.
+
+**Command:** `cargo test -p vulkan-kernel-kit --features bench,device-tests --lib -- diagnose::`;
+`cargo test -p inference-vulkan --features vulkan --lib -- --ignored --nocapture diagnose_stream_decode_grid`.
+
+**Finding:**
+- Test kernel (dependent FMA chain, no stride): 8 workgroups 224.5 us, one alone 224.5 us (100%): "chain"; 8192
+  workgroups 744.6 us, one alone 14.9 us (2%): "compute or occupancy". The grid-stride `probed.comp` (1024
+  workgroups): one alone 8711 us, 145x the whole: flagged, verdict unchanged ("work on fma").
+- paged_decode_stream at 2 kv heads of 512, 1024 positions, chunk 32 (with its reduce): the 128-thread build 24.4 us,
+  one workgroup alone 23.9 (98%): "chain"; the 512-thread build 15.5 us, one alone 14.2 (91%): still "chain", which
+  the 16-position chunks then cut further (backend Run 102). The verdict names the fix that worked, first time.
+- The one-wave probe did not run: `diagnose`'s builds carry no driver statistics, so the residency is unknown.
+
+**Next:** driver statistics on diagnose's builds (for the wave probe), then recorded model shapes replayed as bench
+cases (#1247 item 4).

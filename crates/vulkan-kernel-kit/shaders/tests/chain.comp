@@ -1,0 +1,15 @@
+#version 450
+// diagnose's grid test subject: each invocation runs `iterations` dependent FMAs on its own value, with no grid stride,
+// so a workgroup's time is its chain whatever the grid
+layout(local_size_x = 256) in;
+layout(binding = 0) writeonly buffer Dst { float dst[]; };
+layout(push_constant) uniform Push { uint iterations; uint never; } pc;
+void main() {
+    float f = float(gl_GlobalInvocationID.x);
+    for (uint k = 0; k < pc.iterations; k++) {
+        f = fma(f, 0.999, 1.0);
+    }
+    if (f == uintBitsToFloat(pc.never)) {
+        dst[gl_GlobalInvocationID.x] = f;
+    }
+}
