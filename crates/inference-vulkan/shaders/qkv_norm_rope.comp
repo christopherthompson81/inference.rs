@@ -3,6 +3,7 @@
 // then rotated as rope.comp rotates them at the token's position; v only normed. A workgroup a head row: q's rows, then
 // k's, then v's.
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 64) in;
 
@@ -44,6 +45,8 @@ layout(push_constant) uniform PushConstants {
 
 const uint THREADS = 64;
 const uint MAX_HEAD = 512;
+const uint PER_THREAD = MAX_HEAD / THREADS;
+const uint PAIRS_PER_THREAD = MAX_HEAD / 2 / THREADS;
 // one sum a subgroup, for subgroups as narrow as 8
 const uint MAX_SUBGROUPS = THREADS / 8;
 const uint PART_Q = 0;
@@ -81,12 +84,31 @@ void main() {
     float eps = part == PART_Q ? pc.q_eps : (part == PART_K ? pc.k_eps : pc.v_eps);
     uint base = row * pc.head_dim;
     uint lane = gl_LocalInvocationID.x;
-
+    // every read issued before the reduction waits: values, weights, the token's position, then its cos/sin
+    // rows are (batch, heads, seq): the token is the row's batch and sequence index
+    uint token = (row / (heads * pc.seq)) * pc.seq + row % pc.seq;
+    uint cache_row = part == 2 ? 0 : positions[pc.pos_off + token];
+    float xs[PER_THREAD];
+    float ws[PER_THREAD];
     float sq = 0.0;
-    for (uint c = lane; c < pc.head_dim; c += THREADS) {
-        float x = load(part, base + c);
-        normed[c] = x;
-        sq += x * x;
+    [[unroll]] for (uint j = 0; j < PER_THREAD; j++) {
+        uint c = lane + j * THREADS;
+        if (c < pc.head_dim) {
+            xs[j] = load(part, base + c);
+            ws[j] = weight(part, c);
+            sq += xs[j] * xs[j];
+        }
+    }
+    float cs[PAIRS_PER_THREAD];
+    float sn[PAIRS_PER_THREAD];
+    if (part != 2) {
+        [[unroll]] for (uint j = 0; j < PAIRS_PER_THREAD; j++) {
+            uint i = lane + j * THREADS;
+            if (i < pc.rot) {
+                cs[j] = cos_t[pc.cos_off + cache_row * pc.rot + i];
+                sn[j] = sin_t[pc.sin_off + cache_row * pc.rot + i];
+            }
+        }
     }
     sq = subgroupAdd(sq);
     if (gl_SubgroupInvocationID == 0) {
@@ -98,29 +120,29 @@ void main() {
         total += partial[s];
     }
     float inv = 1.0 / sqrt(total / float(pc.head_dim) + eps);
-    for (uint c = lane; c < pc.head_dim; c += THREADS) {
-        normed[c] *= inv * weight(part, c);
+    [[unroll]] for (uint j = 0; j < PER_THREAD; j++) {
+        uint c = lane + j * THREADS;
+        if (c < pc.head_dim) {
+            normed[c] = xs[j] * inv * ws[j];
+        }
     }
     barrier();
-
     if (part == 2) {
         for (uint c = lane; c < pc.head_dim; c += THREADS) {
             store(part, base + c, normed[c]);
         }
         return;
     }
-    // rows are (batch, heads, seq): the token is the row's batch and sequence index
-    uint token = (row / (heads * pc.seq)) * pc.seq + row % pc.seq;
-    uint cache_row = positions[pc.pos_off + token];
-    for (uint i = lane; i < pc.rot; i += THREADS) {
-        float c = cos_t[pc.cos_off + cache_row * pc.rot + i];
-        float s = sin_t[pc.sin_off + cache_row * pc.rot + i];
-        uint xi = pc.neox != 0 ? i : 2 * i;
-        uint yi = pc.neox != 0 ? i + pc.rot : 2 * i + 1;
-        float xv = normed[xi];
-        float yv = normed[yi];
-        store(part, base + xi, xv * c - yv * s);
-        store(part, base + yi, yv * c + xv * s);
+    [[unroll]] for (uint j = 0; j < PAIRS_PER_THREAD; j++) {
+        uint i = lane + j * THREADS;
+        if (i < pc.rot) {
+            uint xi = pc.neox != 0 ? i : 2 * i;
+            uint yi = pc.neox != 0 ? i + pc.rot : 2 * i + 1;
+            float xv = normed[xi];
+            float yv = normed[yi];
+            store(part, base + xi, xv * cs[j] - yv * sn[j]);
+            store(part, base + yi, yv * cs[j] + xv * sn[j]);
+        }
     }
     for (uint c = 2 * pc.rot + lane; c < pc.head_dim; c += THREADS) {
         store(part, base + c, normed[c]);

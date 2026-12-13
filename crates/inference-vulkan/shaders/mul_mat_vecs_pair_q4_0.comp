@@ -1,0 +1,9 @@
+#version 450
+// The multi-row matvec over a Q4_0 W for long rows of an even block count, two blocks a lane (mat_vec_main's
+// PAIR_BLOCKS): Gemma 4 12B's down projection 49 -> 46 us, its o projection 15.2 -> 13.8 on a 3090.
+#extension GL_GOOGLE_include_directive : require
+#define MATVEC_THREADS 32
+#define PAIR_BLOCKS
+#include "mat_vec_head.glsl"
+#include "q4_0_int8.glsl"
+#include "mat_vec_main.glsl"
