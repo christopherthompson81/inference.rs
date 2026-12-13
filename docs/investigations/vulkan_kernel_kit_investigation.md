@@ -1120,3 +1120,40 @@ the opposite.
 
 **Next:** driver statistics on diagnose's builds (for the wave probe), then recorded model shapes replayed as bench
 cases (#1247 item 4).
+
+## Run 31 - 2026-12-12 22:29
+
+**Question:** can a model run's own dispatches become bench cases (#1247 item 4)? Last round the hand-written bench ran
+Gemma 4 26B's 2 kv heads of 512 while 12B runs 1, and the gap stayed hidden.
+
+**Change:**
+- `VULKAN_KIT_RECORD=<dir>`: `Pipeline`'s dispatch writes the first of each (pipeline, push constants, grid, bound
+  buffers' sizes) with its SPIR-V, specialization constants, profile label and a running count. Bound buffers of up to
+  1 MiB are copied into mapped host buffers just before it, in stream order (the copies keep the dispatch's profile
+  marks off themselves). A snapshot is written once its batch has released it (its only owner left the recording).
+  Every allocation path (pooled, exact, imported) notes its buffer's size for this; `profile_shape` keeps a label
+  while recording even unprofiled.
+- `Bench::replay_recorded` rebuilds each pipeline, restores the snapshots, zeroes the rest, and times the whole grid
+  and one workgroup alone; records whose buffers will not allocate are skipped with the reason.
+- The ignored `record::tests::replay_a_recording` prints a recording (`VULKAN_KIT_REPLAY_DIR`) ranked by time alone
+  times count.
+
+**Command:** `INFERENCE_VULKAN_REPLAY=0 VULKAN_KIT_RECORD=<dir> inference bench --vulkan --format gguf -m gemma-4-12b-qat
+-f gemma-4-12b-it-qat-q4_0.gguf --prompt-len 1024 --gen-len 64` (decode 78.0 tok/s while recording: only first
+dispatches pay), then `VULKAN_KIT_REPLAY_DIR=<dir> cargo test -p vulkan-kernel-kit --features bench,device-tests --lib
+-- --ignored --nocapture replay_a_recording`.
+
+**Finding** (169 dispatches, 44 MB; the first pass missed every weight-bound kernel until exact and imported buffers
+noted their sizes):
+- Replayed times match the model's: GLU q4_0 15360 x 3840 79.8 us (85 in the model's profile), zero weights and all.
+- Decode, by time in the run: GLU 964 ms, down projection (`mat_vecs_long` 3840 x 15360) 550, lm head q6_k 248 (953
+  us a call), `rms_norm_q8` 244 ms over 48576 calls on ONE workgroup at ~5.0 us each (and 85 ms at 8 workgroups,
+  98% one alone: chain); `quantize_q8_1` at 2-8 workgroups ~4 us, chain; `mat_vecs_q4_0` 2048 x 3840 6.25 us, one
+  workgroup alone 66%: chain.
+- Prompt (512-row matmuls): `mul_mm_cm2_q4_0` 3840 x 512 x 15360 1044 us on 120 workgroups, one alone 870 us (83%):
+  chain, under a wave, a split-k candidate; 2048 x 512 x 3840 on 64 workgroups 92%.
+- `map_f32`, `copy_b32`, `rope` and `paged_cache_write_f16` stride over capped grids: flagged, their one-workgroup
+  times unread.
+
+**Next:** the decode norms on one workgroup and the prompt matmul's split-k go to the backend log; the coverage report
+(recorded shapes no bench case runs) is #1247 item 4's last part.

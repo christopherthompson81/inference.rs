@@ -26,10 +26,10 @@ const FLOOR_BOUND: f64 = 2.0;
 // a probe saving less than this share of the time leaves its access off the verdict
 const NOTABLE_SAVING: f64 = 0.1;
 // one workgroup alone taking this share of the whole dispatch's time: its own chain bounds the dispatch
-const CHAIN_BOUND: f64 = 0.6;
+pub(crate) const CHAIN_BOUND: f64 = 0.6;
 // one workgroup alone past this multiple of the whole dispatch did more than its share: the kernel strides over the
 // grid, handing the cut workgroups' work to the one left, and the probe says nothing of its chain
-const GRID_STRIDED: f64 = 1.5;
+pub(crate) const GRID_STRIDED: f64 = 1.5;
 
 /// A kernel's limiter, from its time against the roofline and the dispatch floor and from what each probe saves.
 #[derive(Clone, Debug)]

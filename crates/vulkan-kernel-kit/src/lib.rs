@@ -14,6 +14,8 @@ mod diagnose;
 mod harness;
 mod memory;
 mod pipeline;
+#[cfg(feature = "bench")]
+mod record;
 mod stats;
 mod stream;
 #[cfg(feature = "bench")]
@@ -23,8 +25,8 @@ mod units;
 
 #[cfg(feature = "bench")]
 pub use bench::{
-    Bench, GLSLC_ENV, HostPeaks, Link, MatrixOperands, MatrixPeak, Roofline, SLANGC_ENV, Sample,
-    ShapeCheck, Target, WorkBound, compile, compile_for,
+    Bench, GLSLC_ENV, HostPeaks, Link, MatrixOperands, MatrixPeak, Replayed, Roofline, SLANGC_ENV,
+    Sample, ShapeCheck, Target, WorkBound, compile, compile_for,
 };
 #[cfg(feature = "bench")]
 pub use counters::{COUNTERS_ENV, Counters, NVPERF_CACHE_DIR, NVPERF_ENV};
@@ -42,6 +44,8 @@ pub use memory::{
     f32_bytes,
 };
 pub use pipeline::{Pipeline, PipelineCache, PipelineSpec};
+#[cfg(feature = "bench")]
+pub use record::{RECORD_ENV, Recorded, flush_recording};
 pub use stats::{Executable, Statistic, StatisticsReport, pipeline_statistics};
 pub use stream::{
     DISPATCHES_PER_SUBMIT, Footprint, HOST_PHASES_ENV, LABELS_ENV, PROFILE_ENV, Peaks, Retained,

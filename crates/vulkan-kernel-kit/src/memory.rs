@@ -440,6 +440,8 @@ impl Buffer {
             let capacity = held.allocation.size;
             held.usage.reset();
             held.captured.store(false, Ordering::Release);
+            #[cfg(feature = "bench")]
+            crate::record::note_buffer(buffer, capacity);
             if device_local {
                 crate::stream::note_live(buffer, capacity);
             }
@@ -579,6 +581,8 @@ impl Buffer {
                 usage: Usage::default(),
                 captured: AtomicBool::new(false),
             });
+            #[cfg(feature = "bench")]
+            crate::record::note_buffer(buffer, capacity);
             Ok(Self {
                 context: context.clone(),
                 buffer,
@@ -1283,6 +1287,8 @@ impl ImportedMemory {
                 .push_next(&mut import);
             let memory = device.allocate_memory(&alloc, None)?;
             device.bind_buffer_memory(buffer, memory, 0)?;
+            #[cfg(feature = "bench")]
+            crate::record::note_buffer(buffer, size);
             Ok(Self {
                 context: context.clone(),
                 buffer,
