@@ -16,6 +16,7 @@ mod memory;
 mod pipeline;
 #[cfg(feature = "bench")]
 mod record;
+mod resident;
 mod stats;
 mod stream;
 #[cfg(feature = "bench")]
@@ -47,6 +48,7 @@ pub use memory::{
 pub use pipeline::{Pipeline, PipelineCache, PipelineSpec};
 #[cfg(feature = "bench")]
 pub use record::{RECORD_ENV, Recorded, flush_recording};
+pub use resident::UnitLimits;
 pub use stats::{Executable, Statistic, StatisticsReport, pipeline_statistics};
 pub use stream::{
     DISPATCHES_PER_SUBMIT, Footprint, HOST_PHASES_ENV, LABELS_ENV, PROFILE_ENV, Peaks, Retained,

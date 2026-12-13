@@ -1,10 +1,13 @@
-//! Under the `bench` feature, compiles `shaders/*.comp` (the built-in measuring kernels) to SPIR-V with `glslc` (or
-//! `$GLSLC`) and writes `shaders.rs`, one embedded constant each.
+//! Compiles the run-time kernels (RUNTIME_SHADERS: the residency probe) to SPIR-V with `glslc` (or `$GLSLC`) into
+//! `runtime_shaders.rs`, and under the `bench` feature the rest of `shaders/*.comp` (the built-in measuring kernels)
+//! into `shaders.rs`, one embedded constant each.
 
 use std::path::PathBuf;
 use std::process::Command;
 
 const SHADER_DIR: &str = "shaders";
+// the kernels every build embeds: `resident`'s probe of a compute unit's shared memory
+const RUNTIME_SHADERS: [&str; 1] = ["residency"];
 const GLSLC_ENV: &str = "GLSLC";
 const TARGET_ENV: &str = "--target-env=vulkan1.2";
 // the newer element types' extensions come with SPIR-V 1.6
@@ -30,15 +33,25 @@ const MATRIX_PAIRS: [(&str, &str, &str, &str, u32, &str); 12] = [
 fn main() {
     println!("cargo:rerun-if-changed={SHADER_DIR}");
     println!("cargo:rerun-if-env-changed={GLSLC_ENV}");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let glslc = std::env::var(GLSLC_ENV).unwrap_or_else(|_| "glslc".into());
+    let mut runtime = String::new();
+    for name in RUNTIME_SHADERS {
+        let source = PathBuf::from(SHADER_DIR).join(format!("{name}.comp"));
+        runtime.push_str(&compile(&glslc, &source, name, &out));
+    }
+    std::fs::write(out.join("runtime_shaders.rs"), runtime).expect("OUT_DIR is writable");
     if std::env::var_os("CARGO_FEATURE_BENCH").is_none() {
         return;
     }
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let glslc = std::env::var(GLSLC_ENV).unwrap_or_else(|_| "glslc".into());
     let mut sources: Vec<PathBuf> = std::fs::read_dir(SHADER_DIR)
         .expect("the crate ships its shaders")
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| path.extension().is_some_and(|ext| ext == "comp"))
+        .filter(|path| {
+            path.file_stem()
+                .is_none_or(|stem| !RUNTIME_SHADERS.iter().any(|r| stem == *r))
+        })
         .collect();
     sources.sort();
     let mut table = String::new();
@@ -47,24 +60,29 @@ fn main() {
             .file_stem()
             .and_then(|s| s.to_str())
             .expect("shader names are UTF-8");
-        let spv = out.join(format!("{name}.spv"));
-        let status = Command::new(&glslc)
-            .args([TARGET_ENV, "-O", "-Werror"])
-            .arg(source)
-            .arg("-o")
-            .arg(&spv)
-            .status()
-            .unwrap_or_else(|err| {
-                panic!("the `bench` feature compiles its shaders with {glslc} ({err}); install shaderc or set {GLSLC_ENV}")
-            });
-        assert!(status.success(), "{glslc} failed on {}", source.display());
-        table.push_str(&format!(
-            "pub(crate) const {}: &[u8] = include_bytes!({spv:?});\n",
-            name.to_uppercase()
-        ));
+        table.push_str(&compile(&glslc, source, name, &out));
     }
     table.push_str(&matrix_kernels(&glslc, &out));
     std::fs::write(out.join("shaders.rs"), table).expect("OUT_DIR is writable");
+}
+
+// `source` as SPIR-V in OUT_DIR, and the constant that embeds it
+fn compile(glslc: &str, source: &std::path::Path, name: &str, out: &std::path::Path) -> String {
+    let spv = out.join(format!("{name}.spv"));
+    let status = Command::new(glslc)
+        .args([TARGET_ENV, "-O", "-Werror"])
+        .arg(source)
+        .arg("-o")
+        .arg(&spv)
+        .status()
+        .unwrap_or_else(|err| {
+            panic!("the kit compiles its shaders with {glslc} ({err}); install shaderc or set {GLSLC_ENV}")
+        });
+    assert!(status.success(), "{glslc} failed on {}", source.display());
+    format!(
+        "pub(crate) const {}: &[u8] = include_bytes!({spv:?});\n",
+        name.to_uppercase()
+    )
 }
 
 // `MATRIX`: (operand, accumulator, check SPIR-V, peak SPIR-V) for each pair this glslc compiles; one it cannot (a

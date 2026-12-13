@@ -1,0 +1,278 @@
+//! How many workgroups of a pipeline a compute unit holds at once, at run time: the unit's limits (its shared memory
+//! by a probe, its invocations and registers from the driver) against the pipeline's footprint (the driver's
+//! statistics, captured for a spec built with [`crate::PipelineSpec::resident`]).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::{Device, Footprint, Pipeline, PipelineSpec, Result};
+
+pub(crate) mod shaders {
+    include!(concat!(env!("OUT_DIR"), "/runtime_shaders.rs"));
+}
+
+// the probe's shared-memory sizes, as divisors of the device's largest workgroup allocation
+const RESIDENCY_DIVISORS: [u32; 7] = [1, 2, 3, 4, 6, 8, 16];
+// the most workgroups a unit the probe tries, and its chain's length
+const RESIDENCY_MAX: u32 = 32;
+const RESIDENCY_ITERATIONS: u32 = 4096;
+// a grid this much slower than one workgroup a unit has run past what fits
+const RESIDENCY_STEP: f64 = 1.5;
+// the probe's best of this many timings a grid
+const RESIDENCY_ROUNDS: usize = 3;
+// a push value the probe's chain never reaches, so it never writes
+const NEVER: u32 = u32::MAX;
+const PROBE_GROUP_THREADS: u32 = 32;
+// NVIDIA allocates a warp's registers in blocks of this many, out of this many an SM (every SM since Kepler)
+const NVIDIA_REGISTER_BLOCK: u32 = 256;
+pub(crate) const NVIDIA_SM_REGISTERS: u32 = 65536;
+pub(crate) const NVIDIA_VENDOR_ID: u32 = 0x10de;
+const WARP: u32 = 32;
+const CACHE_DIR: &str = "vulkan-kernel-kit";
+
+/// A compute unit's limits on the workgroups it holds at once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitLimits {
+    /// Workgroups of 32 invocations that fit at once by their shared memory (bytes, workgroups), measured; the
+    /// smallest size's count is the unit's workgroup limit.
+    pub residency: Vec<(u32, u32)>,
+    /// Invocations and 32-bit registers at once (0: unknown).
+    pub unit_threads: u32,
+    pub unit_registers: u32,
+}
+
+impl UnitLimits {
+    /// The workgroups of `footprint` a unit holds at once, and what limits them: its invocations, registers, shared
+    /// memory, or the unit's workgroup limit. None without the footprint's statistics or a measured residency.
+    pub fn resident(&self, footprint: &Footprint) -> Option<(u32, &'static str)> {
+        resident(
+            &self.residency,
+            self.unit_threads,
+            self.unit_registers,
+            footprint,
+        )
+    }
+}
+
+pub(crate) fn resident(
+    residency: &[(u32, u32)],
+    unit_threads: u32,
+    unit_registers: u32,
+    footprint: &Footprint,
+) -> Option<(u32, &'static str)> {
+    let threads = footprint.threads?;
+    let shared = footprint.shared?;
+    let (smallest, most) = *residency.iter().min_by_key(|r| r.0)?;
+    let mut limits = vec![(most, "the unit's workgroup limit")];
+    if shared > smallest {
+        // the probe's next size up: a conservative count
+        let fit = residency
+            .iter()
+            .filter(|r| r.0 >= shared)
+            .min_by_key(|r| r.0)?;
+        limits.push((fit.1, "shared memory"));
+    }
+    if unit_threads > 0 {
+        limits.push((unit_threads / threads, "invocations"));
+    }
+    if let (true, Some(registers)) = (unit_registers > 0, footprint.registers) {
+        let warp = (registers * WARP).div_ceil(NVIDIA_REGISTER_BLOCK) * NVIDIA_REGISTER_BLOCK;
+        let warps = threads.div_ceil(WARP);
+        limits.push(((unit_registers / warp.max(1)) / warps, "registers"));
+    }
+    limits.into_iter().min_by_key(|l| l.0).filter(|l| l.0 > 0)
+}
+
+impl Device {
+    /// The compute unit's limits, probed once per device and driver and kept in the user's cache directory; None
+    /// where the driver does not say how many units it has or the probe fails.
+    pub fn unit_limits(self: &Arc<Self>) -> Option<&UnitLimits> {
+        self.unit_limits
+            .get_or_init(|| {
+                let residency = self.cached_residency().or_else(|| {
+                    let measured = measure_residency(self).ok().filter(|r| !r.is_empty())?;
+                    self.cache_residency(&measured);
+                    Some(measured)
+                })?;
+                Some(UnitLimits {
+                    residency,
+                    unit_threads: self.unit_threads().unwrap_or(0),
+                    unit_registers: if self.properties().vendor_id == NVIDIA_VENDOR_ID {
+                        NVIDIA_SM_REGISTERS
+                    } else {
+                        0
+                    },
+                })
+            })
+            .as_ref()
+    }
+
+    // the file the probe's result lives in: one a device and driver version
+    fn residency_file(&self) -> Option<PathBuf> {
+        let properties = self.properties();
+        let name: String = self
+            .device_name()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        crate::pipeline::user_cache().map(|dir| {
+            dir.join(CACHE_DIR).join(format!(
+                "residency-{:x}-{name}-{:x}.txt",
+                properties.vendor_id, properties.driver_version
+            ))
+        })
+    }
+
+    fn cached_residency(&self) -> Option<Vec<(u32, u32)>> {
+        let text = std::fs::read_to_string(self.residency_file()?).ok()?;
+        let residency: Vec<(u32, u32)> = text
+            .lines()
+            .filter_map(|line| {
+                let (bytes, groups) = line.split_once(' ')?;
+                Some((bytes.parse().ok()?, groups.parse().ok()?))
+            })
+            .collect();
+        (!residency.is_empty()).then_some(residency)
+    }
+
+    // best effort: an unwritable cache only costs the next process the probe
+    fn cache_residency(&self, residency: &[(u32, u32)]) {
+        let Some(path) = self.residency_file() else {
+            return;
+        };
+        let text: String = residency
+            .iter()
+            .map(|(b, g)| format!("{b} {g}\n"))
+            .collect();
+        let _ = path
+            .parent()
+            .map(std::fs::create_dir_all)
+            .transpose()
+            .and_then(|_| std::fs::write(&path, text));
+    }
+}
+
+impl Pipeline {
+    /// Its workgroups a compute unit holds at once on `device`, where its spec asked for the driver's statistics
+    /// ([`PipelineSpec::resident`]) and the unit's limits are known.
+    pub fn workgroups_a_unit(&self, device: &Arc<Device>) -> Option<u32> {
+        device
+            .unit_limits()?
+            .resident(&self.footprint())
+            .map(|(groups, _)| groups)
+    }
+}
+
+/// Workgroups of 32 invocations holding each probe size of shared memory that fit on a compute unit at once: a chain
+/// timed at k workgroups a unit steps up once k passes what fits.
+pub(crate) fn measure_residency(device: &Arc<Device>) -> Result<Vec<(u32, u32)>> {
+    let Some(units) = device.compute_units() else {
+        return Ok(Vec::new());
+    };
+    let max = device.properties().limits.max_compute_shared_memory_size;
+    let out = Arc::new(crate::Buffer::new(
+        device,
+        (units * RESIDENCY_MAX * PROBE_GROUP_THREADS) as usize * 4,
+    )?);
+    let push: Vec<u8> = [RESIDENCY_ITERATIONS, NEVER]
+        .iter()
+        .flat_map(|w| w.to_ne_bytes())
+        .collect();
+    let timer = crate::Timer::new(device, 2)?;
+    let cache = crate::PipelineCache::open(device)?;
+    let mut fits = Vec::new();
+    let mut built = Vec::new();
+    for divisor in RESIDENCY_DIVISORS {
+        let words = max / 4 / divisor;
+        let constants: &'static [u32] = Box::leak(Box::new([words]));
+        let spec =
+            PipelineSpec::new(shaders::RESIDENCY, 1, 8, "residency_probe").constants(constants);
+        let pipeline = cache
+            .build_all(device, &[spec])?
+            .pop()
+            .expect("a pipeline a spec");
+        let time = |k: u32| -> Result<f64> {
+            let mut best = f64::INFINITY;
+            for _ in 0..RESIDENCY_ROUNDS {
+                device.submit(|r| {
+                    r.mark(&timer, 0);
+                    pipeline.dispatch(r, &[out.buffer], &push, [units * k, 1, 1]);
+                    r.mark(&timer, 1);
+                    r.retain(out.clone());
+                    Ok(())
+                })?;
+                device.synchronize()?;
+                best = best.min(timer.read()?[1]);
+            }
+            Ok(best)
+        };
+        let one = time(1)?;
+        let mut fit = RESIDENCY_MAX;
+        for k in 2..=RESIDENCY_MAX {
+            if time(k)? > RESIDENCY_STEP * one {
+                fit = k - 1;
+                break;
+            }
+        }
+        fits.push((words * 4, fit));
+        built.push(pipeline);
+    }
+    device.synchronize()?;
+    cache.finish(device);
+    for pipeline in &built {
+        // SAFETY: the device is idle, and the probe's pipelines are never dispatched again
+        unsafe { pipeline.destroy(device.raw()) };
+    }
+    Ok(fits)
+}
+
+#[cfg(all(test, feature = "device-tests"))]
+mod tests {
+    use super::*;
+
+    // a probe-sized pipeline built resident reports what the probe measured for its size, and the cached limits read
+    // back as measured
+    #[test]
+    fn a_resident_pipeline_reports_the_probes_count() -> Result<()> {
+        let device = match Device::new() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        let Some(limits) = device.unit_limits() else {
+            eprintln!("skipping: the driver gives no compute unit count");
+            return Ok(());
+        };
+        eprintln!("{limits:?}");
+        assert!(!limits.residency.is_empty());
+        assert_eq!(device.cached_residency().as_ref(), Some(&limits.residency));
+        let Some(&(bytes, fit)) = limits.residency.iter().max_by_key(|r| r.0) else {
+            unreachable!("non-empty")
+        };
+        let constants: &'static [u32] = Box::leak(Box::new([bytes / 4]));
+        let spec = PipelineSpec::new(shaders::RESIDENCY, 1, 8, "residency_resident")
+            .constants(constants)
+            .resident();
+        let cache = crate::PipelineCache::open(&device)?;
+        let pipeline = cache
+            .build_all(&device, &[spec])?
+            .pop()
+            .expect("a pipeline a spec");
+        cache.finish(&device);
+        let groups = pipeline.workgroups_a_unit(&device);
+        // SAFETY: never dispatched
+        unsafe { pipeline.destroy(device.raw()) };
+        if device.executable_properties.is_none() {
+            assert_eq!(groups, None, "no statistics, no count");
+            return Ok(());
+        }
+        assert_eq!(
+            groups,
+            Some(fit),
+            "the largest probe size's count, by its shared memory"
+        );
+        Ok(())
+    }
+}

@@ -2882,3 +2882,65 @@ a `cuda,vulkan` build maps all 48 to the GPU.
 - Fix: retry whenever a GPU is among the mapped devices (CUDA and Metal builds already always did). Vulkan-only
   build: layers 0-47 on vulkan[0], window pool 510 MB, KV 12700 MB, prefill 2005 tok/s, decode 73.3 (the cuda,vulkan
   build's figures).
+
+## Run 106 - 2026-12-13 00:37
+
+**Question:** the kit's replay called Gemma 4 12B's prompt down projection (`mul_mm_cm2_q4_0` 3840 x 512 x 15360, 120
+workgroups) chain-bound, one workgroup alone 83% of the grid's 1061 us. Does splitting K help, and how does CUDA do it?
+
+**Commands:** `nsys profile -t cuda inference bench --format gguf -m gemma-4-12b-qat ... --prompt-len 1024 --gen-len 4`
+(CUDA), kernels grouped by grid from the sqlite export; `VULKAN_KIT_PROFILE=1 [VULKAN_KIT_STATISTICS=1] inference bench
+--vulkan ...` on each split rule.
+
+**Finding:**
+- CUDA prefill 2235 tok/s against Vulkan's 2006. Its MMQ runs the GLU (480 blocks) unsplit at 924 us (Vulkan's cm2:
+  863), and every other prompt matmul stream-k on 82 blocks (one an SM) plus a 20 us fixup: 1.89 ms a layer-chunk
+  over the shapes Vulkan spends ~2.17 ms on. Matching it is worth ~5-7% of prefill, not the ~20% the "chain" read
+  suggested.
+- Split-K added to the dense cm2 builds: grid z is the split, each over a whole number of 256 K values, its sums to a
+  slice of their own and `split_k_sum` adding the slices in order (no float atomics, the same output every run). The
+  IQ4_XS build's lookup table loaded only on the K loop's first superblock (`kb == 0`): a split past it read
+  uninitialized shared memory (`vulkan_raw_gguf_matmuls_match_the_dequantized_weight` IQ4_XS error 0.74). Now loaded
+  on the split's first.
+- Rule 1, fill two workgroups a compute unit: the down projection at 2 splits 1061 -> 1170 us, 3840x4096 290 -> 332,
+  4096x3840 275 -> 309, 2048x3840 (64 tiles, 3 splits) 246 -> 209 + 20, 512x3840 (16 tiles, 8 splits) 227 -> 49 + 10.
+  Prefill 1983 tok/s (against 2006).
+- The statistics say why: `mul_mm_cm2_q4_0` holds 2 workgroups a compute unit (by shared memory), 164 at once on the
+  3090, so the down projection's 120 already run as one wave; 240 run as two half-length waves, no shorter, plus the
+  partials. And it runs at 57 TFLOPS, ~80% of f16 x f16 -> f32 peak ("63% of its compute bound", up to 27% lost to the
+  part-full wave). "One workgroup alone ~ the grid" here meant "the grid is under a wave", not a chain that more
+  workgroups would shorten.
+- Rule 2, minimize waves x work a split: chose 8-15 splits (120 tiles x 15 = 11 waves of 1/15), the sums alone 140-200
+  us a dispatch. Worse.
+- Rule 3, split only while the grid still fits one wave (splits = slots / tiles, at most 16, at least 2): Gemma's big
+  shapes unsplit, 2048x3840 at 2, 512x3840 at 8 (10 by slots, rounded to whole 512-value splits). Qwen4's small-M cm2 matmuls (8-32 tiles) split 5-16.
+
+## Run 107 - 2026-12-13 00:37
+
+**Question:** what Run 106's rule 3 gives end to end.
+
+**Command:** `scripts/ab_bench.py --a <master 0bc72d563> --b <rule 3> -- --vulkan --format gguf ... --prompt-len 1024
+--gen-len 128` on Gemma 4 12B Q4_0 and Qwen4-35B-A3B UD-IQ4_XS, both `build_cli.sh cuda,vulkan`; load facts equal.
+
+**Finding:**
+- Gemma 4 12B prefill 1998 -> 2048 tok/s (+2.5%, 3 of 3 pairs); decode 75.7 -> 78.2 (noise: 2 of 3).
+- Qwen4-35B-A3B prefill 3486 -> 3688 tok/s (+5.8%, 3 of 3 pairs); decode level (129.6 / 129.5).
+- The slots were `compute_units() * 2` from a constant, this pipeline's residency on the 3090 read from the profile's
+  statistics. Run 108 replaces it.
+- Aside (#1218): one Qwen4 profile run segfaulted at exit after its table. The core: the main thread in
+  `Pipeline::destroy` (`vkDestroyPipeline`) while a driver thread was still in its SPIR-V compiler (`_nv002nvvm`,
+  libnvidia-gpucomp). Teardown destroys a pipeline the driver is still compiling in the background.
+
+## Run 108 - 2026-12-13 00:51
+
+**Question:** with the slots from the kit's runtime residency (`Pipeline::workgroups_a_unit`: the dense cm2 specs built
+`.resident()`, so the driver's statistics are captured for them without VULKAN_KIT_STATISTICS, against the unit
+limits the residency probe measures once a device and driver and caches), does split-k choose as with the constant?
+
+**Command:** `VULKAN_KIT_PROFILE=1 inference bench --vulkan --format gguf -m gemma-4-12b-qat ... --prompt-len 1024
+--gen-len 4`.
+
+**Finding:** the same splits (`split_k_sum splits=2` 240 dispatches, `splits=8` 24) and prefill 2052 tok/s (Run 107's B:
+2048): the kit reads 2 a unit for `mul_mm_cm2_q4_0` on the 3090. The probe costs ~0.4 s uncached
+(`~/.cache/vulkan-kernel-kit/residency-<vendor>-<device>-<driver>.txt` after). Where the driver gives no statistics or
+unit count, slots are 0 and nothing splits.

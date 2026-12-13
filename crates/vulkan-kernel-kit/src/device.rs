@@ -119,13 +119,16 @@ pub struct Device {
     // run once the GPU is idle, just before the device is destroyed (see `Device::on_teardown`)
     teardowns: Mutex<Vec<Teardown>>,
     features: Features,
-    // reads compiled pipelines' statistics, under STATISTICS_ENV where the device can
+    // reads compiled pipelines' statistics where the device can: every pipeline's under STATISTICS_ENV, else those
+    // whose spec asks (`PipelineSpec::resident`)
     pub(crate) executable_properties: Option<ash::khr::pipeline_executable_properties::Device>,
     properties: vk::PhysicalDeviceProperties,
     // where compiled pipelines persist, under the user's cache directory
     pub(crate) pipeline_cache_dir: Option<std::path::PathBuf>,
     // set by `shut_down`: the device is gone, so what drops after leaks and what records fails
     pub(crate) shut: std::sync::atomic::AtomicBool,
+    // the compute unit's limits, probed on first ask (see `Device::unit_limits`)
+    pub(crate) unit_limits: std::sync::OnceLock<Option<crate::UnitLimits>>,
 }
 
 /// A pipeline's name and the executables its driver compiled, with their statistics.
@@ -408,11 +411,13 @@ impl Device {
             supported.host_query_reset == vk::TRUE
         };
         // the profile reads each pipeline's registers and shared memory for its workgroups a compute unit
+        // the driver reports compiled pipelines' statistics: a resident spec's always, every one's when asked
+        let executable = executable_info(&instance, physical);
         let statistics = (std::env::var_os(STATISTICS_ENV).is_some()
             || std::env::var_os(crate::stream::PROFILE_ENV).is_some())
-            && executable_info(&instance, physical);
+            && executable;
         let mut extensions = REQUIRED_EXTENSIONS.map(CStr::as_ptr).to_vec();
-        if statistics {
+        if executable {
             extensions.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
         }
         if has_coop {
@@ -473,10 +478,11 @@ impl Device {
         if has_fp8 {
             create = create.push_next(&mut fp8_features);
         }
-        let mut executable = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
-            .pipeline_executable_info(true);
-        if statistics {
-            create = create.push_next(&mut executable);
+        let mut executable_features =
+            vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
+                .pipeline_executable_info(true);
+        if executable {
+            create = create.push_next(&mut executable_features);
         }
         // SAFETY: the create info and everything it points to outlive the call
         let device = unsafe { instance.create_device(physical, &create, None)? };
@@ -484,7 +490,7 @@ impl Device {
         let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
         let host_memory = ash::ext::external_memory_host::Device::new(&instance, &device);
         let push_descriptor = ash::khr::push_descriptor::Device::new(&instance, &device);
-        let executable_properties = statistics
+        let executable_properties = executable
             .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device));
         let mut lanes = Vec::with_capacity(streams);
         for index in 0..streams as u32 {
@@ -555,6 +561,7 @@ impl Device {
             features,
             executable_properties,
             shut: std::sync::atomic::AtomicBool::new(false),
+            unit_limits: std::sync::OnceLock::new(),
         }))
     }
 

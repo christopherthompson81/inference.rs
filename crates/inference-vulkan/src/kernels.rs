@@ -567,6 +567,7 @@ pub(crate) struct CoopKernels {
     // by BlockType
     moe_mmc: Vec<Pipeline>,
     pub(crate) moe_gather_f16: Pipeline,
+    split_k_sum: Pipeline,
     // prompt attention over f32, f16 and quantized paged caches
     // f32, f16 and quantized caches, then the same for heads past 128
     paged_prefill: [Pipeline; 9],
@@ -614,6 +615,30 @@ const CM2_TILE: usize = 128;
 pub(crate) const CM2_K_STEP: usize = 64;
 pub(crate) const MOE_CM2_BINDINGS: usize = 4;
 pub(crate) const MOE_CM2_PUSH_BYTES: u32 = 8 * 4;
+// the dense builds' push constants add a split's K and its partials' stride
+const MUL_CM2_PUSH_BYTES: u32 = 10 * 4;
+const SPLIT_K_SUM_BINDINGS: usize = 2;
+const SPLIT_K_SUM_PUSH_BYTES: u32 = 4 * 4;
+const SPLIT_K_SUM_THREADS: usize = 256;
+// the most K splits: each adds a slice of partial sums to write and add
+const CM2_SPLIT_MAX: usize = 16;
+// a split's least K: superblock types' scales are a superblock's, and fewer steps leave little to split
+const CM2_SPLIT_MIN_K: usize = 256;
+
+// (splits, K a split) for a dense cm2 matmul of `tiles` workgroups over `cols` on `slots` resident at once: K split
+// only while the grid still fits one wave, so a split's workgroup runs beside the others (more waves of shorter
+// workgroups lost on Gemma 4's down projection, 1061 -> 1170 us at 2 and worse past it: the tiles run near the
+// tensor cores' rate already), at least CM2_SPLIT_MIN_K a split
+fn cm2_splits(tiles: usize, cols: usize, slots: usize) -> (usize, usize) {
+    let splits = (slots / tiles.max(1))
+        .min(cols / CM2_SPLIT_MIN_K)
+        .min(CM2_SPLIT_MAX);
+    if splits < 2 {
+        return (1, cols);
+    }
+    let k_split = cols.div_ceil(splits).next_multiple_of(CM2_SPLIT_MIN_K);
+    (cols.div_ceil(k_split), k_split)
+}
 pub(crate) const MOE_MMC_BINDINGS: usize = 4;
 pub(crate) const MOE_MMC_PUSH_BYTES: u32 = 7 * 4;
 pub(crate) const MOE_GATHER_BINDINGS: usize = 3;
@@ -906,6 +931,12 @@ impl CoopKernels {
             "convert_f16",
         ));
         specs.push(PipelineSpec::new(
+            shaders::SPLIT_K_SUM,
+            SPLIT_K_SUM_BINDINGS,
+            SPLIT_K_SUM_PUSH_BYTES,
+            "split_k_sum",
+        ));
+        specs.push(PipelineSpec::new(
             shaders::MOE_GATHER_F16,
             MOE_GATHER_BINDINGS,
             MOE_GATHER_PUSH_BYTES,
@@ -1014,7 +1045,10 @@ impl CoopKernels {
             }));
         }
         if cm2 {
-            specs.extend(mul_mm_cm2_types.map(|(_, spirv, name)| cm2_spec((spirv, name))));
+            specs.extend(mul_mm_cm2_types.map(|(_, spirv, name)| {
+                // its workgroups a compute unit decide its K splits
+                PipelineSpec::new(spirv, MOE_CM2_BINDINGS, MUL_CM2_PUSH_BYTES, name).resident()
+            }));
             specs.extend(
                 moe_mm_cm2_types
                     .iter()
@@ -1074,8 +1108,8 @@ impl CoopKernels {
             .try_into()
             .ok()
             .expect("one relative-position pipeline");
-        let [convert_f16, moe_gather_f16]: [Pipeline; 2] =
-            take(2).try_into().ok().expect("two pipelines");
+        let [convert_f16, split_k_sum, moe_gather_f16]: [Pipeline; 3] =
+            take(3).try_into().ok().expect("three pipelines");
         let mut mul_mvc: Vec<Option<[Pipeline; 2]>> = (0..BLOCK_TYPES).map(|_| None).collect();
         for (ty, _) in mul_mvc_types {
             mul_mvc[ty as usize] = Some(take(2).try_into().ok().expect("a plain and a GLU build"));
@@ -1120,6 +1154,7 @@ impl CoopKernels {
             mul_mvc,
             moe_mmc,
             moe_gather_f16,
+            split_k_sum,
             paged_prefill,
             flash_attn,
             matmul_f32,
@@ -1850,12 +1885,28 @@ impl Recorder<'_> {
             if let Some(cm2) = coop.mul_mm_cm2[op.ty as usize].as_ref()
                 && op.cols.is_multiple_of(CM2_K_STEP)
             {
+                let tiles = [op.rows.div_ceil(CM2_TILE), op.x_rows.div_ceil(CM2_TILE)];
+                let device = self.context.device();
+                // unknown residency: no split (more waves than the grid had only cost)
+                let slots = device.compute_units().unwrap_or(0)
+                    * cm2.workgroups_a_unit(device).unwrap_or(0);
+                let (splits, k_split) = cm2_splits(tiles[0] * tiles[1], op.cols, slots as usize);
+                let count = op.rows * op.x_rows;
+                // each split's sums in a slice of their own, added in order after (no float atomics: the same
+                // output every run)
+                let parts = (splits > 1)
+                    .then(|| Buffer::new(op.y.device(), splits * count * 4).map(Arc::new))
+                    .transpose()?;
+                let (y, y_base) = match &parts {
+                    Some(parts) => (parts, 0),
+                    None => (op.y, op.y_offset),
+                };
                 cm2.dispatch(
                     self,
                     &[
                         op.weights.vk_buffer(),
                         scratch.buffer,
-                        op.y.buffer,
+                        y.buffer,
                         scratch.buffer,
                     ],
                     &push_words(&[
@@ -1863,17 +1914,27 @@ impl Recorder<'_> {
                         op.cols,
                         op.weights.offset() as usize / 2,
                         0,
-                        op.y_offset,
+                        y_base,
                         0,
                         op.x_rows,
                         op.x_rows.next_multiple_of(MMC_PAD_M),
+                        if splits > 1 { k_split } else { 0 },
+                        count,
                     ])?,
-                    [
-                        op.rows.div_ceil(CM2_TILE) as u32,
-                        op.x_rows.div_ceil(CM2_TILE) as u32,
-                        1,
-                    ],
+                    [tiles[0] as u32, tiles[1] as u32, splits as u32],
                 );
+                if let Some(parts) = &parts {
+                    self.profile_shape(|| format!("splits={splits} n={count}"), count * splits);
+                    let groups = count.div_ceil(SPLIT_K_SUM_THREADS);
+                    let groups_x = crate::ops::grid_x(groups);
+                    coop.split_k_sum.dispatch(
+                        self,
+                        &[parts.buffer, op.y.buffer],
+                        &push_words(&[count, splits, count, op.y_offset])?,
+                        [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+                    );
+                    self.retain(parts.clone());
+                }
                 self.add_work((op.rows * op.cols * op.x_rows) as u64);
                 self.retain(op.weights.clone() as crate::Retained);
                 self.retain(op.x.clone());

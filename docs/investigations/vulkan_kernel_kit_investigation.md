@@ -1201,3 +1201,19 @@ differently, and a recorded dispatch replayed against a candidate build. And wit
 
 **Next:** `hyper_inject_norm` alone is ~2% of Qwen4 decode; its single-workgroup neighbours (router, router logits,
 hyper mix) add up to ~12%, so they go together. Gemma's prompt split-k stands at ~20% of its prefill.
+
+## Run 33 - 2026-12-13 00:51
+
+**Question:** can a kernel crate ask at run time how many of its pipeline's workgroups a compute unit holds (#1247's
+"workgroups a wave from the kit"), without the bench feature or VULKAN_KIT_STATISTICS?
+
+**Change:** `resident.rs`: `Device::unit_limits` runs the residency probe (now built into every kit, not just `bench`)
+once a device and driver, caching the result in the user's cache directory; `PipelineSpec::resident()` captures the
+driver's statistics for that spec alone (the device enables VK_KHR_pipeline_executable_properties wherever offered);
+`Pipeline::workgroups_a_unit` puts the two together. `Peaks::resident` and the bench's probe use the same code.
+
+**Command:** `cargo test -p vulkan-kernel-kit --features bench,device-tests --lib -- a_resident_pipeline`.
+
+**Finding:** 3090 limits `[(49152, 2), (24576, 4), (16384, 6), (12288, 8), (8192, 12), (6144, 16), (3072, 16)]`, 1536
+invocations, 65536 registers; a probe-sized resident pipeline reports the probe's count; uncached probe 0.37 s. First
+user: inference-vulkan's split-k (backend log Run 108).

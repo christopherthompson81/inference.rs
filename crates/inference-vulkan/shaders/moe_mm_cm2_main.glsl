@@ -19,7 +19,7 @@ float store_y(const in uint r, const in uint c, const in float v) {
     uint row = n0 + r;
     if (row < pc.rows && c < tokens) {
 #ifdef DENSE
-        y[pc.y_base + (first + c) * pc.rows + row] = v;
+        y[pc.y_base + gl_WorkGroupID.z * pc.part_floats + (first + c) * pc.rows + row] = v;
 #else
         y[pc.y_base + routing[first + c] * pc.rows + row] = v;
 #endif
@@ -45,7 +45,7 @@ const float16_t ACC_MAX = float16_t(65504.0);
 #define TILE_LOOP(NC, KS, STORE, DECODE) \
     coopmat<ACC, gl_ScopeWorkgroup, BM, NC, gl_MatrixUseAccumulator> sum = \
         coopmat<ACC, gl_ScopeWorkgroup, BM, NC, gl_MatrixUseAccumulator>(ACC(0.0)); \
-    [[dont_unroll]] for (uint k = 0; k < pc.cols; k += KS) { \
+    [[dont_unroll]] for (uint k = k_begin; k < k_end; k += KS) { \
         TILE_SCALES(k) \
         coopmat<float16_t, gl_ScopeWorkgroup, BM, KS, gl_MatrixUseA> a; \
         coopmat<float16_t, gl_ScopeWorkgroup, KS, NC, gl_MatrixUseB> b; \
@@ -84,6 +84,12 @@ void main() {
         return;
     }
     tokens = min(WIDTH, pc.tiles_off - first);
+    k_begin = 0;
+    k_end = pc.cols;
+    if (pc.k_split != 0) {
+        k_begin = gl_WorkGroupID.z * pc.k_split;
+        k_end = min(k_begin + pc.k_split, pc.cols);
+    }
 #else
     uint tile = gl_WorkGroupID.y;
     if (tile >= routing[pc.tiles_off]) {
@@ -98,6 +104,8 @@ void main() {
     if (tokens > WIDTH || (WIDTH > BN_QUARTER && tokens <= WIDTH / 2)) {
         return;
     }
+    k_begin = 0;
+    k_end = pc.cols;
 #endif
     n0 = gl_WorkGroupID.x * BM;
 
