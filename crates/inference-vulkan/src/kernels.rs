@@ -360,6 +360,7 @@ kernels! {
     paged_decode_stream_f16: PAGED_DECODE_STREAM_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_stream_c64_f16: PAGED_DECODE_STREAM_C64_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_stream_c32_f16: PAGED_DECODE_STREAM_C32_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
+    paged_decode_tile_f16: PAGED_DECODE_TILE_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_h512_quant: PAGED_DECODE_H512_QUANT, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_cache_write_quant: PAGED_CACHE_WRITE_QUANT, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_QUANT_PUSH_BYTES;
     hadamard_32: HADAMARD_32, ops::HADAMARD_BINDINGS, ops::HADAMARD_PUSH_BYTES;
@@ -4589,6 +4590,102 @@ mod tests {
         Ok(())
     }
 
+    // paged_decode_tile_f16 against the stream kernel (64 positions a workgroup) over the same patterned f16 cache:
+    // whole contexts and windows, chunk-aligned or not, one and two query heads a kv head, heads of 128 and 256
+    #[test]
+    fn tiled_decode_matches_the_stream_kernel() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const BLOCK: usize = 32;
+        const HEADS: usize = 8;
+        const MAX_CONTEXT: usize = 640;
+        const TOLERANCE: f32 = 1e-4;
+        let device = context.device();
+        let mut off = Vec::new();
+        for (kv_heads, head) in [(4usize, 256usize), (8, 128)] {
+            let blocks = MAX_CONTEXT / BLOCK;
+            let halves = blocks * kv_heads * head * BLOCK;
+            let cache = |seed: usize| -> Result<Arc<Buffer>> {
+                let bytes: Vec<u8> = (0..halves)
+                    .flat_map(|i| {
+                        let v = ((i * seed % 211) as f32 - 105.0) / 64.0;
+                        half::f16::from_f32(v).to_le_bytes()
+                    })
+                    .collect();
+                Ok(Arc::new(Buffer::with_bytes(device, &bytes)?))
+            };
+            let (kc, vc) = (cache(29)?, cache(43)?);
+            // blocks in reverse, so a chunk's two blocks are not neighbours
+            let table: Vec<u8> = (0..blocks as u32)
+                .rev()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let tables = Arc::new(Buffer::with_bytes(device, &table)?);
+            let qv: Vec<f32> = (0..HEADS * head)
+                .map(|i| ((i * 13 % 97) as f32 - 48.0) / 96.0)
+                .collect();
+            let q = Arc::new(Buffer::with_f32(device, &qv)?);
+            for (len, window) in [
+                (37, None),
+                (64, None),
+                (300, None),
+                (640, None),
+                (300, Some(100)),
+                (640, Some(256)),
+            ] {
+                let lens = Arc::new(Buffer::with_bytes(device, &(len as u32).to_le_bytes())?);
+                let mut outs = Vec::new();
+                for chunk in [Some(ops::PAGED_DECODE_TILE), Some(64)] {
+                    let partials = Arc::new(Buffer::new(
+                        device,
+                        crate::PagedDecode::partials_bytes(1, HEADS, head, len),
+                    )?);
+                    let out = Arc::new(Buffer::new(device, HEADS * head * 4)?);
+                    let op = crate::PagedDecode {
+                        shape: ops::CacheShape {
+                            kv_heads,
+                            head_size: head,
+                            block_size: BLOCK,
+                            x: 8,
+                            f16: true,
+                            quant: None,
+                        },
+                        window,
+                        seqs: 1,
+                        heads: HEADS,
+                        max_blocks: blocks,
+                        max_context: len,
+                        scale: 0.125,
+                        q: (&q, 0),
+                        key_cache: &kc,
+                        value_cache: &vc,
+                        block_tables: (&tables, 0),
+                        context_lens: (&lens, 0),
+                        partials: &partials,
+                        out: &out,
+                    };
+                    context.submit(|r| r.paged_decode_at(&op, chunk))?;
+                    outs.push(out.read_f32()?);
+                }
+                let error = outs[0]
+                    .iter()
+                    .zip(&outs[1])
+                    .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+                if !(error <= TOLERANCE) {
+                    off.push(format!(
+                        "{kv_heads} kv heads of {head}, {len} positions, window {window:?}: {error}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            off.is_empty(),
+            "tiled decode off the stream kernel: {off:?}"
+        );
+        Ok(())
+    }
+
     // one decode step's attention over Gemma 4 26B-A4B's f16 caches (sliding: 8 kv heads at 256, a 1024 window;
     // global: 2 kv heads at 512) and Qwen4 35B-A3B's (2 kv heads at 256), 16 query heads, at each of paged_decode_stream's chunk sizes and the one it picks;
     // GPU time from the profiler's timestamps (run with VULKAN_KIT_PROFILE set)
@@ -4603,7 +4700,7 @@ mod tests {
             return Ok(());
         }
         const REPEATS: usize = 200;
-        const BLOCK: usize = 16;
+        const BLOCK: usize = 32;
         const HEADS: usize = 16;
         const MAX_CONTEXT: usize = 8192;
         for (kv_heads, head, window) in [
@@ -4660,7 +4757,13 @@ mod tests {
                     partials: &partials,
                     out: &out,
                 };
-                for chunk in [Some(128), Some(64), Some(32), None] {
+                for chunk in [
+                    Some(128),
+                    Some(64),
+                    Some(32),
+                    Some(ops::PAGED_DECODE_TILE),
+                    None,
+                ] {
                     let run = || -> Result<()> {
                         for _ in 0..REPEATS {
                             context.record(|r| r.paged_decode_at(&op, chunk))?;

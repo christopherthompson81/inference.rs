@@ -2717,3 +2717,39 @@ unchanged.
 
 **Next:** attention (~1 ms a token behind: the 256-head window decode at 24 us against fattn's 14 + 3 fixup, 37% of
 bandwidth with part-full waves), then the GLU's 79%.
+
+## Run 100 — 2026-12-12 18:33
+
+**Question:** why the 256-head window decode (8 kv heads, 16 query heads, 1024 positions) takes 24 us on Vulkan
+against CUDA fattn's 14 + 2.7 fixup, and what of fattn's structure carries over.
+
+**CUDA's structure** (`fattn-mma-f16.cuh`, Ampere config for D 256, 8 columns: 2 heads x 4 tokens): 128 threads,
+occupancy 2, 64-row KV tiles requested whole by 16-byte cp.async (32 KB in flight a block), two stages, tensor-core
+QK and PV, stream-k over 80 blocks: ~8.7 us a tile at this shape.
+
+**Command:** `VULKAN_KIT_PROFILE=1 cargo test -p inference-vulkan --features vulkan --lib -- --ignored
+decode_attention_at_each_chunk` (block size now 32, the engine's), ablating the stream kernel's loops.
+
+**Finding:**
+- Stream kernel at chunk 64, 1024 positions: 23.4 us; no value loop 9.1, no key loop 13.3, neither 3.1. The phases run
+  back to back (~6 us keys, ~10 values) where each is ~4.6 us of bytes at the 3090's read rate.
+- Dead ends: unrolling the key loop to the widest head (no change); 4 value loads issued together (no change at 1024,
+  worse at 128 positions).
+- A tile kernel issuing the chunk's whole K and V slabs as 16-byte loads at once (K staged in shared memory, V in
+  registers): 33 us at first, its register arrays indexed by the runtime head (local memory); with the head fixed at 256,
+  24.0, level with the stream kernel, and 15.8 us with only 32 workgroups. So a workgroup is bound by its own
+  instruction latency (one warp a scheduler running a ~2000-instruction chain), not by bytes in flight: 256 threads
+  took 32 workgroups to 9.2 us, but at 1024 positions stayed at 24.0 (50 KB of shared memory, one workgroup an SM, two
+  rounds).
+- Keys read in place (the stream kernel's coalesced rows), values tile-loaded into registers up front, 256 threads:
+  18.8 + 4.6 reduce at 1024 positions (stream chunk 64: 24.2 + 4.5; chunk 32: 17.8 + 7.3). At 2 kv heads (Qwen4) the
+  stream kernel's chunk of 32 stays ahead below ~2K positions (11.6 against 14.5), so the tile kernel takes over only
+  where the stream heuristic would pick chunks of 64 or more.
+
+**Result:** `paged_decode_tile_f16` (head 256, block 32, f16 cache) with test `tiled_decode_matches_the_stream_kernel`
+(whole contexts and windows, aligned or not, reversed block tables; fails with half the value sum dropped). Gemma 4 12B
+decode 70.2 -> 70.8-71.9 tok/s.
+
+**Reading:** the remaining gap to CUDA here is tensor-core PV/QK (few instructions a tile); a cooperative-matrix decode
+over 8 columns is the next structural step if attention stays the gap. Next: the GLU matvec (4.42 ms a token against
+3.73).

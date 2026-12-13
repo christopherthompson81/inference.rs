@@ -3022,6 +3022,12 @@ const PAGED_STREAM_FILL: usize = 16;
 const PAGED_STREAM_FILL_DISCRETE: usize = 128;
 const PAGED_STREAM_GROUP: usize = 8;
 const PAGED_STREAM_MAX_HEAD: usize = 512;
+// paged_decode_tile_f16's positions a workgroup, cache block and head
+const PAGED_TILE_CHUNK: usize = 64;
+const PAGED_TILE_BLOCK: usize = 32;
+const PAGED_TILE_HEAD: usize = 256;
+/// `paged_decode_at`'s chunk asking for paged_decode_tile_f16 whatever the fill
+pub(crate) const PAGED_DECODE_TILE: usize = 0;
 // the shared tiles' head size, sized for occupancy; decode and prefill have wide builds to 256 (Qwen3.5's)
 pub(crate) const MAX_PAGED_NARROW_HEAD: usize = 128;
 pub(crate) const MAX_PAGED_WIDE_HEAD: usize = 256;
@@ -3706,7 +3712,10 @@ impl Recorder<'_> {
             && s.head_size <= PAGED_STREAM_MAX_HEAD
             && s.head_size
                 .is_multiple_of(PAGED_X_F16 * PAGED_STREAM_CHUNK / PAGED_STREAM_MIN_CHUNK);
-        let chunk = if stream {
+        let forced_tile = stream_chunk == Some(PAGED_DECODE_TILE);
+        let chunk = if forced_tile {
+            PAGED_TILE_CHUNK
+        } else if stream {
             stream_chunk.unwrap_or_else(|| {
                 let span = op.window.map_or(op.max_context, |w| w.min(op.max_context));
                 let fill = if self.context.is_unified() {
@@ -3725,6 +3734,12 @@ impl Recorder<'_> {
         } else {
             PAGED_CHUNK
         };
+        // paged_decode_tile_f16 in place of the stream kernel's chunks of 64 or more (enough workgroups to fill the GPU)
+        let tile = stream
+            && (forced_tile || stream_chunk.is_none() && chunk >= PAGED_TILE_CHUNK)
+            && s.block_size == PAGED_TILE_BLOCK
+            && s.head_size == PAGED_TILE_HEAD;
+        let chunk = if tile { PAGED_TILE_CHUNK } else { chunk };
         let mut chunks = op.max_context.div_ceil(chunk).max(1);
         if let (true, Some(window)) = (stream, op.window) {
             // a window's positions straddle one more chunk than they fill
@@ -3787,7 +3802,9 @@ impl Recorder<'_> {
             bytes.extend(words(&s.bits())?);
             bytes.extend(words(&[op.window.unwrap_or(0), head_splits])?);
             let kernels = &self.context.kernels;
-            let pipeline = if stream {
+            let pipeline = if tile {
+                &kernels.paged_decode_tile_f16
+            } else if stream {
                 kernels.paged_decode_stream(chunk)
             } else {
                 kernels.paged_decode(s)
