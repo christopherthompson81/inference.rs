@@ -42,7 +42,82 @@ shared bool last_of_block;
 // pc.m's activation rows, and whether its RESIDUAL_ROWS bit is set
 #define M_RES uint M = pc.m & 0xffffu; bool RESIDUAL = pc.m > 0xffffu;
 
-#ifdef SHORT_ROWS
+#ifdef PAIR_BLOCKS
+// Q4_0 only: a lane takes two neighbouring blocks, 36 bytes and 4-aligned (an even count a row, the matrix 4-aligned):
+// nine 32-bit reads in place of eighteen 16-bit ones, the load latency that bounds the long rows halved in count
+layout(std430, binding = 0) readonly buffer W32 { uint w32[]; };
+void main() {
+    M_RES
+    uint row0 = (gl_WorkGroupID.y * pc.groups_x + gl_WorkGroupID.x) * ROWS;
+    uint tid = gl_LocalInvocationID.x;
+    uint blocks = pc.cols / QK;
+    float acc[ROWS * MAX_M];
+    [[unroll]] for (uint i = 0; i < ROWS * MAX_M; i++) {
+        acc[i] = 0.0;
+    }
+    for (uint pb = tid; pb < blocks / 2; pb += THREADS) {
+        uint b = 2 * pb;
+        float d[ROWS * 2];
+        uvec4 lo[ROWS * 2];
+        uvec4 hi[ROWS * 2];
+        [[unroll]] for (uint r = 0; r < ROWS; r++) {
+            uint at = (pc.w_base + (min(row0 + r, pc.rows - 1) * blocks + b) * SUPER_U16) / 2;
+            uint v[9];
+            [[unroll]] for (uint i = 0; i < 9; i++) {
+                v[i] = w32[at + i];
+            }
+            uvec4 q0 = uvec4((v[0] >> 16) | (v[1] << 16), (v[1] >> 16) | (v[2] << 16), (v[2] >> 16) | (v[3] << 16),
+                (v[3] >> 16) | (v[4] << 16));
+            uvec4 q1 = uvec4(v[5], v[6], v[7], v[8]);
+            d[2 * r] = unpackHalf2x16(v[0]).x;
+            d[2 * r + 1] = unpackHalf2x16(v[4]).y;
+            lo[2 * r] = q0 & 0x0f0f0f0fu;
+            hi[2 * r] = (q0 >> 4) & 0x0f0f0f0fu;
+            lo[2 * r + 1] = q1 & 0x0f0f0f0fu;
+            hi[2 * r + 1] = (q1 >> 4) & 0x0f0f0f0fu;
+        }
+        [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
+            if (mi >= M) {
+                break;
+            }
+            [[unroll]] for (uint pass = 0; pass < 2; pass++) {
+                if (pass == 1 && !RESIDUAL) {
+                    break;
+                }
+                [[unroll]] for (uint k = 0; k < 2; k++) {
+                    uint xb = mi * blocks + b + k + pass * M * blocks;
+                    uvec4 x_lo = XQ(2 * xb), x_hi = XQ(2 * xb + 1);
+                    vec2 sx = XS(pc.s_off + xb);
+                    [[unroll]] for (uint r = 0; r < ROWS; r++) {
+                        acc[r * MAX_M + mi] += block_dot(lo[2 * r + k], hi[2 * r + k], d[2 * r + k], x_lo, x_hi, sx);
+                    }
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint mi = 0; mi < MAX_M; mi++) {
+        if (mi >= M) {
+            break;
+        }
+        REDUCE_BODY(mi)
+    }
+    barrier();
+    if (tid == 0) {
+        for (uint r = 0; r < ROWS; r++) {
+            if (row0 + r >= pc.rows) {
+                break;
+            }
+            for (uint mi = 0; mi < M; mi++) {
+                float sum = 0.0;
+                for (uint g = 0; g < gl_NumSubgroups; g++) {
+                    sum += partial[r * MAX_M + mi][g];
+                }
+                y[pc.y_base + mi * pc.rows + row0 + r] = sum;
+            }
+        }
+    }
+}
+#elif defined(SHORT_ROWS)
 // Rows of few blocks (MATVEC_SHORT_COLS): SHORT_LANES lanes a row, each over every SHORT_LANES-th block of it, summed
 // by a clustered subgroup add, so no lane carries the other rows' sums and no shared memory or barrier is needed.
 void main() {

@@ -3081,3 +3081,34 @@ decode steps only. Greedy output byte-identical.
 
 **Change:** Gemma 4 replays by default where it has the dense layout checked here (no MoE block, no per-layer inputs,
 no shared K/V); the E-series and the MoE model stay opt-in until measured.
+
+## Run 115 - 2026-12-13 11:47
+
+**Question:** where Gemma 4 12B's last ~0.75 ms a token to CUDA sits (Vulkan replayed 87 tok/s, CUDA 93), by kernel
+time rather than whole-run A/Bs (kit Run 38: those spread +-3% on the shared card).
+
+**Commands:** `INFERENCE_VULKAN_REPLAY=0 VULKAN_KIT_PROFILE=1 inference bench --vulkan ... --prompt-len 64 --gen-len
+800`; CUDA the same under `nsys profile -t cuda --cuda-graph-trace=node`, CUPTI kernel time over 1599 tokens; the
+matvec variants through the kit's `diagnose` (probes) at 3840 x 15360 / 4096 / 8192 with residual blocks, repeated
+and alternated.
+
+**Finding** (ms a token, CUDA against Vulkan): m=3840 matvecs (down + o) 2.79 against 3.33; GLU 3.87 against 4.09;
+q/k/v norm + rope 0.12 against 0.31; q/k/v 1.24 against 1.36; residual norms 0.61 against 0.70; lm head and attention
+level. CUDA's durations split by shape: down ~40.5 us (Vulkan 50.2), o ~12.5 (15.5), global o ~23 (30.2). CUDA's
+mmvq runs 256 threads (8 warps) a block, 2 rows, two lanes a q4_0 block.
+- The diagnose verdict on the 64-thread long build: latency on weights (no weights -62%), more reads in flight a lane.
+- Dead ends at kernel level: two lanes a block (CUDA's layout) at 64, 128 or 256 threads (down 49 -> 50-54, o worse);
+  the plain long build at 128 threads (45.4-48.2 against 45.4-49.0, noise; Run 101's dead end again).
+- Two neighbouring blocks a lane read as nine 32-bit words (36 bytes, 4-aligned) in place of eighteen 16-bit ones, 32
+  threads: 5 alternated repeats, o 13.5-14.4 against 14.8-15.9 (5 of 5 apart), down median 46.4 against 49.1. In the
+  model: down 50.2 -> 45.8 us, o 15.5 -> 14.0, global o 30.2 -> 26.9.
+- `qkv_norm_rope` issued its reads as a serial chain (values, then weights after the barrier, then the position, then
+  cos/sin): all issued before the reduction, 6.0-6.5 -> 4.8-6.3 us a dispatch (CUDA 2.5); kept, small.
+
+**Change:** `mat_vecs_pair_q4_0` (mat_vec_main's PAIR_BLOCKS) for Q4_0 rows past MATVEC_LONG_COLS of an even block
+count with the matrix 4-aligned, the 64-thread long build otherwise; `matvecs_round_only_their_activations` takes an
+odd long row too. Break probe (the second block's scale from the wrong half-word) fails both matvec tests.
+
+**Result:** decode (prompt 64, 600 tokens, replay on) 85.6-85.8 -> 87.3-87.4 tok/s, 3 of 3 pairs; greedy output
+byte-identical. Left to CUDA: down 45.8 against 40.5, GLU 81 against 80.6, the small kernels (q/k/v norm, residual norms,
+quantize) ~0.3 ms.

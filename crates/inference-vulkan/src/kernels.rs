@@ -129,6 +129,7 @@ kernels! {
     mat_vecs_q5_0: MUL_MAT_VECS_Q5_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_q4_0: MUL_MAT_VECS_Q4_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_long_q4_0: MUL_MAT_VECS_LONG_Q4_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_pair_q4_0: MUL_MAT_VECS_PAIR_Q4_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_long_q8_0: MUL_MAT_VECS_LONG_Q8_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_short_q6_k: MUL_MAT_VECS_SHORT_Q6_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_q4_1: MUL_MAT_VECS_Q4_1, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
@@ -2025,6 +2026,11 @@ impl Recorder<'_> {
         let long = op.cols >= MATVEC_LONG_COLS;
         let multi = op.x_rows >= MATVEC_UNROLL_ROWS;
         let long_build = long && matches!(op.ty, BlockType::Q8_0 | BlockType::Q4_0);
+        // two Q4_0 blocks a lane read as 32-bit words: an even count a row, the matrix 4-aligned
+        let pairs = long
+            && op.ty == BlockType::Q4_0
+            && (op.cols / BLOCK_VALUES).is_multiple_of(2)
+            && op.weights.offset().is_multiple_of(4);
         let wide = multi && !long_build && op.rows >= MATVEC_WIDE_MIN_ROWS;
         let rows_a_group = if short {
             MATVEC_SHORT_ROWS
@@ -2047,6 +2053,7 @@ impl Recorder<'_> {
         let pipeline = match (op.ty, multi) {
             (BlockType::Q6K, _) if short => &kernels.mat_vecs_short_q6_k,
             (BlockType::Q8_0, false) if long => &kernels.mat_vecs_long_q8_0,
+            (BlockType::Q4_0, false) if pairs => &kernels.mat_vecs_pair_q4_0,
             (BlockType::Q4_0, false) if long => &kernels.mat_vecs_long_q4_0,
             (BlockType::Q8_0, true) if long => &kernels.mat_vecs_multi_long_q8_0,
             (BlockType::Q4_0, true) if long => &kernels.mat_vecs_multi_long_q4_0,
@@ -2983,8 +2990,9 @@ mod tests {
         };
         const ROWS: usize = 333;
         const COLS: usize = 2688;
-        // past MATVEC_LONG_COLS, so its 64-thread builds
+        // past MATVEC_LONG_COLS, so its long builds: an even block count (Q4_0's pair build), and an odd one
         const LONG_COLS: usize = 4160;
+        const ODD_LONG_COLS: usize = 4128;
         const X_AT: usize = 3;
         for (ty, x_rows, cols) in [
             (BlockType::Q8_0, 1, COLS),
@@ -2997,6 +3005,7 @@ mod tests {
             (BlockType::Q8_0, 3, LONG_COLS),
             (BlockType::Q4_0, 1, LONG_COLS),
             (BlockType::Q4_0, 3, LONG_COLS),
+            (BlockType::Q4_0, 1, ODD_LONG_COLS),
         ] {
             let len = len(ty, ROWS, cols);
             let mut pages = Pages::new(len);
@@ -4061,7 +4070,7 @@ mod tests {
                         (_, true, _) => kernels.glu_mat_vecs(ty, false),
                         (BlockType::Q8_0, false, true) => &kernels.mat_vecs_long_q8_0,
                         (BlockType::Q8_0, false, false) => &kernels.mat_vecs_q8_0,
-                        (BlockType::Q4_0, false, true) => &kernels.mat_vecs_long_q4_0,
+                        (BlockType::Q4_0, false, true) => &kernels.mat_vecs_pair_q4_0,
                         (BlockType::Q4_0, false, false) => &kernels.mat_vecs_q4_0,
                         (BlockType::Q4K, false, _) => &kernels.mat_vecs_q4_k,
                         _ => &kernels.mat_vecs_q6_k,
