@@ -21,8 +21,8 @@ use crate::{
     },
     pipeline::prompt_chunks::{PromptChunkPlan, build_prompt_chunk_plan, next_prompt_chunk_group},
     scheduler::{
-        PagedPrefixCacheValidation, PagedPrefixCacheValidator, Scheduler, SchedulerOutput,
-        modality_signature,
+        LONE_PROMPT_CHUNK_TOKENS, PagedPrefixCacheValidation, PagedPrefixCacheValidator, Scheduler,
+        SchedulerOutput, modality_signature,
     },
     sequence::{
         SeqStepType, Sequence, SequenceState, StopReason, clamp_prefix_cache_len_for_mm_features,
@@ -41,9 +41,6 @@ pub const MIXED_DECODE_ROWS_METRIC: &str = "inference_paged_mixed_decode_rows_to
 // the shortest chunk memory pressure halves a lone prompt's down to; below it the step runs as planned
 #[cfg(any(test, feature = "cuda"))]
 const MIN_SHRUNK_PROMPT_CHUNK_TOKENS: usize = 256;
-// a lone prompt's chunk with nothing decoding beside it: prefill throughput levels off from here (Inkling 2 on a 3090:
-// 1,543 tok/s at 512, 1,864 at 2048, 1,929 at 4096), and a longer one leaves too little room on a card the cache fills
-const LONE_PROMPT_CHUNK_TOKENS: usize = 2048;
 // the shortest prompt step a latency target sizes: below it a step is mostly fixed cost
 const MIN_LATENCY_CHUNK_TOKENS: usize = 256;
 // how a latency target's chunk moves on a measured gap: down past the target, up well under it

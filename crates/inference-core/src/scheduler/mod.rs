@@ -26,6 +26,9 @@ pub const DEFAULT_MAX_NUM_BATCHED_TOKENS: usize = 4096;
 pub const DEFAULT_MAX_PREFILL_CHUNK_TOKENS: usize =
     crate::paged_attention::DEFAULT_PROMPT_CHUNK_TOKENS;
 pub const DEFAULT_MAX_DECODE_STEPS_BEFORE_PREFILL: usize = 8;
+// a lone prompt's chunk with nothing decoding beside it: prefill throughput levels off from here (Inkling 2 on a 3090:
+// 1,543 tok/s at 512, 1,864 at 2048, 1,929 at 4096), and a longer one leaves too little room on a card the cache fills
+pub(crate) const LONE_PROMPT_CHUNK_TOKENS: usize = 2048;
 // an iGPU's prompt chunk: its working set comes out of host RAM, and past 1024 tokens it grows faster than the chunk
 // (Lightning: +4.3 GB at 1024, +21 GB at 4096) for no speed
 const IGPU_MAX_NUM_BATCHED_TOKENS: usize = 1024;

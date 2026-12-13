@@ -190,3 +190,45 @@ is the resident load.
 The issue's third item (activation reserve following the prompt chunk): with the MLA prefix path flat, a resident
 prefill peaks ~260 MiB above idle at 512-token chunks (Run 3) and runs inside the free floor, so the 64 MB estimate
 is left as it is.
+
+## Run 6 - 2026-12-13 16:12
+
+Question: why does Qwen4-35B-A3B (UD-IQ4_XS, resident) run out of memory on CUDA for any prompt over 512 tokens on the
+default plan (no context or K/V flags), while `--pa-kv-on-host` and a stated context run? Not a regression: #1115's
+build (d25e4952e) fails the same way. The lone 2048-token chunk (#1096, 2026-11-27) predates the Qwen4 port.
+
+Command: `RUST_BACKTRACE=1 inference bench --format gguf -m Qwen4-35B-A3B-GGUF/UD-IQ4_XS -f "<shards>" --prompt-len
+1024 --gen-len 8 --iterations 1 --warmup 0`, then the same with `RUST_LOG=inference_core::engine::cuda_memory=debug`
+and `nvidia-smi` sampled every 0.1-0.2 s.
+
+Finding:
+- The failing allocation is the GDN prefill recurrence's output (`gdn.rs` `launch_recurrence`) in the first prompt step.
+- The default plan reserves the cache's free floor (512 MB), then, for a model whose experts could offload, takes it
+  back as the same memory as `device_memory_cap`'s 512 MB (#861). Activations are the attention estimate, 32 MB. That
+  leaves ~540 MB free beside a 3,117 MB (154,720-token) cache.
+- A lone prompt on CUDA runs in chunks of up to 2048 tokens, which the preflight admits from free memory. It counted
+  the chunk (`prompt_activation_bytes_per_token` x tokens + 256 MB warm cache - cached) and let a 1024-token chunk in.
+- The pool's own draw stays under that estimate: peak 90 MiB at 512 tokens (estimate 120), 180 at 1024 (240), 361 at
+  2048 (480). VRAM rises more than the pool does: +418 MB at 1024 tokens against the pool's 180 (32K cap), so ~240 MB
+  comes from outside the pool on the first prompt, where the preflight cannot see it.
+
+Change: a resident load whose cache fills free memory (default best effort, `--pa-memory-fraction`) on CUDA reserves
+the lone chunk's activations (`max(--max-prefill-chunk-tokens, 2048)` x per-token bytes) and the pool's warm cache
+(`cuda_warm_cache_bytes`, now shared with the engine). A cache sized by `--pa-context-len` or `--pa-memory-mb` is left
+as it was: the rest of the device stays free, and the preflight halves a chunk that does not fit there.
+
+First attempt, the chunk alone (480 MB): every prompt runs, but a prompt left free memory at the engine's 512 MB floor,
+so each prompt reclaimed the decode graph and the next decode recaptured it (4 captures in a run, ~85 ms each):
+```
+--prompt-len 1024,2048,4096,8192 --gen-len 16   default plan 85.9 tok/s decode   --pa-context-len 32768  128.3
+--prompt-len 1024,8192 --gen-len 64             default plan 113.4 +- 4.1        --pa-context-len 32768  129.7
+```
+With the warm cache reserved too (736 MB), one capture a run:
+```
+load                 context        1K TTFT        2K             8K              decode @ d4 (64)
+default (before)     154,720        OOM            OOM            OOM             -
+default              118,176        3,965 tok/s    4,552          4,201           130.4 tok/s
+--pa-kv-on-host      1,048,576      3,896          4,501          4,107           128.0
+--pa-context-len 32K 32,768         3,870          4,558          4,197           129.7
+```
+The default plan gives up 36,544 tokens (154,720 -> 118,176) for prompts of any length at full decode speed.

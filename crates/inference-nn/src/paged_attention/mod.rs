@@ -54,6 +54,10 @@ const GPU_MIN_RESERVE_BYTES: usize = 512 * 1024 * 1024;
 const CUDA_FREE_FLOOR_DIVISOR: usize = 128;
 const CUDA_FREE_FLOOR_MIN_BYTES: usize = 512 * 1024 * 1024;
 const CUDA_FREE_FLOOR_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+// the freed memory a CUDA engine's pool keeps between prompts: a share of the device, within these bounds
+const CUDA_WARM_CACHE_DIVISOR: usize = 128;
+const CUDA_WARM_CACHE_MIN_BYTES: usize = 256 * 1024 * 1024;
+const CUDA_WARM_CACHE_MAX_BYTES: usize = 1024 * 1024 * 1024;
 // the device memory a discrete Vulkan GPU's KV cache leaves for activations: its buffer pool holds a recorded step's
 // temporaries until the step's fence, more than CUDA's stream-ordered frees do
 const VULKAN_ACTIVATION_RESERVE_BYTES: usize = 2 * 1024 * 1024 * 1024;
@@ -72,6 +76,12 @@ pub fn device_reservation_bytes(device: &Device, reserved: usize) -> usize {
 pub fn cuda_free_floor_bytes(total_bytes: usize) -> usize {
     (total_bytes / CUDA_FREE_FLOOR_DIVISOR)
         .clamp(CUDA_FREE_FLOOR_MIN_BYTES, CUDA_FREE_FLOOR_MAX_BYTES)
+}
+
+/// Freed memory a CUDA engine's pool keeps cached between prompts on a device of `total_bytes`.
+pub fn cuda_warm_cache_bytes(total_bytes: usize) -> usize {
+    (total_bytes / CUDA_WARM_CACHE_DIVISOR)
+        .clamp(CUDA_WARM_CACHE_MIN_BYTES, CUDA_WARM_CACHE_MAX_BYTES)
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]

@@ -8,9 +8,6 @@ use crate::{
 };
 
 const BYTES_PER_MIB: usize = 1024 * 1024;
-const WARM_CACHE_DIVISOR: usize = 128;
-const WARM_CACHE_MIN_BYTES: usize = 256 * BYTES_PER_MIB;
-const WARM_CACHE_MAX_BYTES: usize = 1024 * BYTES_PER_MIB;
 const IDLE_RECLAIM_MULTIPLIER: usize = 2;
 const TRIM_COOLDOWN: Duration = Duration::from_secs(1);
 pub(super) const GRAPH_RECLAIM_BATCH_SIZE: usize = 16;
@@ -425,8 +422,7 @@ impl PressureThresholds {
         Self {
             base_free,
             hard_free: base_free / 2,
-            warm_cache: (snapshot.total / WARM_CACHE_DIVISOR)
-                .clamp(WARM_CACHE_MIN_BYTES, WARM_CACHE_MAX_BYTES),
+            warm_cache: crate::paged_attention::cuda_warm_cache_bytes(snapshot.total),
         }
     }
 
@@ -773,10 +769,7 @@ mod tests {
         let mut large = snapshot(1, 1, 1);
         large.total = 512 * GIB;
         assert_eq!(PressureThresholds::from_snapshot(large).base_free, 2 * GIB);
-        assert_eq!(
-            PressureThresholds::from_snapshot(large).warm_cache,
-            WARM_CACHE_MAX_BYTES
-        );
+        assert_eq!(PressureThresholds::from_snapshot(large).warm_cache, GIB);
     }
 
     #[test]
