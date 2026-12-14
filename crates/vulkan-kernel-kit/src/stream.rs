@@ -338,6 +338,16 @@ impl ReplayCopy {
     }
 }
 
+unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+}
+
+/// Runs `callback` as the process exits, before the handlers registered earlier (the C runtime's `atexit`).
+pub(crate) fn at_exit(callback: extern "C" fn()) {
+    // SAFETY: registering a plain function; the C runtime calls it once, on the exiting thread
+    unsafe { atexit(callback) };
+}
+
 /// Set to profile the GPU time of each kernel, printed every `PROFILE_PRINT_SECS`.
 pub const PROFILE_ENV: &str = "VULKAN_KIT_PROFILE";
 // PROFILE_ENV's value for timing batches alone (a start and an end timestamp each), which barely perturbs the GPU

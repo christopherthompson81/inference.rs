@@ -269,6 +269,40 @@ pub struct Recorder<'a> {
     hazards: RefCell<crate::stream::Hazards>,
 }
 
+// devices whose profiles print what they gathered since their last window at exit: a process may exit without
+// dropping its device, and a short run's whole profile is in that window
+static PROFILED: Mutex<Vec<std::sync::Weak<Device>>> = Mutex::new(Vec::new());
+
+fn profile_at_exit(device: &Arc<Device>) {
+    let mut profiled = PROFILED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if profiled.is_empty() {
+        crate::stream::at_exit(print_profiles_at_exit);
+    }
+    profiled.push(Arc::downgrade(device));
+}
+
+extern "C" fn print_profiles_at_exit() {
+    let profiled = std::mem::take(
+        &mut *PROFILED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    for device in profiled.iter().filter_map(std::sync::Weak::upgrade) {
+        for lane in &device.lanes {
+            // a stream another thread holds as the process exits is left as it is
+            let Ok(mut stream) = lane.stream.try_lock() else {
+                continue;
+            };
+            // the batches still running hold the window's last timestamps
+            if stream.reap(&device.device, true).is_ok() {
+                drop(stream.profile.take());
+            }
+        }
+    }
+}
+
 impl Device {
     /// The preferred device ([`devices`]' first) that takes compute work and imports host memory, with no optional
     /// features.
@@ -285,6 +319,15 @@ impl Device {
             Ok(device) => {
                 #[cfg(feature = "bench")]
                 device.measure_profile_peaks()?;
+                if device.lanes.iter().any(|lane| {
+                    lane.stream
+                        .lock()
+                        .expect("vulkan stream poisoned")
+                        .profile
+                        .is_some()
+                }) {
+                    profile_at_exit(&device);
+                }
                 Ok(device)
             }
             Err(err) => {
