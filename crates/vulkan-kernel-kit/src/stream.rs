@@ -1168,7 +1168,7 @@ impl Profile {
                 let rate = rate_note(count, waited, alone.0, alone.1);
                 eprintln!(
                     "  {name:<22} {shape:<36} {count:>8} dispatches {:>9.1} ms {:>8.1} us each, {waited} waited, \
-                     {:.1} us host each, {:.0} workgroups each{rate}",
+                     {:.1} us of host time since the dispatch before, {:.0} workgroups each{rate}",
                     ns / 1e6,
                     ns / 1e3 / count as f64,
                     host / 1e3 / count as f64,

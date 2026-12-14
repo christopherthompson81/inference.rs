@@ -2210,3 +2210,29 @@ master (#1258)   8.44-8.75 s
 this             7.76-8.48 s
 CUDA             7.87-7.88 s
 ```
+
+## Run 81 - 2026-12-13 18:35
+
+Question: what is the GPU idle after read-backs in Vulkan `serve` decode (Runs 77, 80), and does lookahead run?
+
+Profile (kit, IQ4_XS default plan, after #1259): the GPU busy 92.5% of a decode window; ~1.9 read-backs a token, each
+followed by ~263 us idle (~0.5 ms a token; CUDA's gaps total ~0.1 ms). `VULKAN_KIT_HOST_PHASES=1` per replayed
+token: replay inputs 74 us, replay submit 166 us (open batch flush 31, `vkQueueSubmit` 130), logits copy 50 us.
+
+Temporary probes (removed): `submit_decode_tail` launched the one-token lookahead in 1,498 of 1,499 steps. In
+`continue_decode_batch` per token: submit 7.4-7.7 ms, await 84-152 us, finish 8-33 us. The submit blocks for a whole
+GPU step. The kit's per-op host column showed why: the `copies` transfer at 3,865 us "host each", ~2 a token. That
+column is the host time since the previous dispatch on the thread, waits included, so it pointed at what ran before the
+copy: `replay_vulkan_decode_one_token`'s `before_submit` reads token N back synchronously
+(`resident_input.to_vec1`) to advance the PLE token window and gather the n-gram rows on the host
+(`stage_ple_rows` -> `write_from_host`, the `copies`). Token N exists only once replay N ends, so replay N+1 is
+recorded and submitted after it: the GPU waits through the token's wake, the gather, the flush and `vkQueueSubmit`.
+
+CUDA's graph does the same gather in a host function on the stream (`ple.rs`: "a CUDA decode step gathers in a host
+function, so it never waits on the host"): the replay is queued ahead and only the gather itself sits between steps.
+Vulkan command buffers can't call the host. The equivalent: submit replay N+1 at once, its staged PLE rows' copy
+waiting on a timeline value the host signals; a host thread waits for token N (the copy already read back), gathers
+into mapped memory and signals. The flush and submit (~166 us) leave the critical path; the token's wake and the
+gather stay. Captures are one command buffer already (never split), so the submit cost is not a buffer count.
+
+The profile's per-op host column now reads "us of host time since the dispatch before", which is what it measures.

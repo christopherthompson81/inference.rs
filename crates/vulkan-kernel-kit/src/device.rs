@@ -1419,6 +1419,7 @@ impl Recorder<'_> {
             return;
         }
         let now = std::time::Instant::now();
+        // the host time since this thread's previous dispatch: its recording, and any wait the host did in between
         let host = LAST_PROFILED
             .with(|last| last.replace(Some(now)))
             .map_or(0.0, |last| (now - last).as_nanos() as f64);
