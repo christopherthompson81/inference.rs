@@ -1,0 +1,6 @@
+#version 450
+// paged_decode_quant_rows.comp at 32 positions a workgroup: twice the workgroups where a short context leaves the
+// device underfilled at 64
+#extension GL_GOOGLE_include_directive : require
+#define QUANT_CHUNK 32
+#include "paged_decode_quant_rows_main.glsl"

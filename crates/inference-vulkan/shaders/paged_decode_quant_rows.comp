@@ -1,0 +1,4 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define QUANT_CHUNK 64
+#include "paged_decode_quant_rows_main.glsl"
