@@ -1037,6 +1037,44 @@ pub fn linear_half_weight(x: &Tensor, weight: &Tensor) -> Result<Option<Tensor>>
     }
 }
 
+/// The activation rows [`fp8_mat_vec`] takes.
+pub const FP8_MATVEC_MAX_ROWS: usize = 8;
+
+/// `x` (f32, `(.., k)`, 1 to 8 rows) times an E4M3 `(n, k)` weight transposed, each `block` of it scaled by its entry
+/// of the f32 `scales` grid (`(n / block[0], k / block[1])`, rounded up): the W8A16 matvec of FP8 checkpoint linears.
+/// `(.., n)` f32, or `None` where the kernel does not take the shapes.
+pub fn fp8_mat_vec(
+    x: &Tensor,
+    weight: &Tensor,
+    scales: &Tensor,
+    block: [usize; 2],
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::fp8_mat_vec(x, weight, scales, block);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (x, weight, scales, block);
+        Ok(None)
+    }
+}
+
+/// An E4M3 `(n, k)` weight times its `scales` grid (as [`fp8_mat_vec`]), as `dtype` (f32, f16 or bf16) on the device;
+/// `None` where the kernel does not take the shapes.
+pub fn fp8_dequantize(
+    weight: &Tensor,
+    scales: &Tensor,
+    block: [usize; 2],
+    dtype: crate::DType,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::fp8_dequantize(weight, scales, block, dtype);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (weight, scales, block, dtype);
+        Ok(None)
+    }
+}
+
 /// `(x + residual, rms_norm(x + residual) * weight)` in one dispatch, for a decode's few f32 rows on Vulkan; `None`
 /// where the kernel does not take the shapes.
 pub fn add_rms_norm(

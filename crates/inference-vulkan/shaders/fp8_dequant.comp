@@ -1,0 +1,4 @@
+#version 450
+// fp8_dequant_main.glsl writing f32.
+#extension GL_GOOGLE_include_directive : require
+#include "fp8_dequant_main.glsl"

@@ -3220,14 +3220,66 @@ fn vulkan_qkv_norm_rope_matches_the_cpu() -> inference_tensor::Result<()> {
     Ok(())
 }
 
-// a per-tensor FP8 checkpoint linear on Vulkan becomes Q8_0 blocks, on CUDA keeps its E4M3 bytes; each matches the FP8
-// layer's own output on the CPU within its rounding
+// a per-tensor FP8 checkpoint linear keeps its E4M3 bytes on Vulkan and CUDA and matches the FP8 layer's own output on
+// the CPU: the matvec to summation order, Vulkan's prompt matmul to its f16 activations
 #[test]
-fn vulkan_fp8_checkpoint_linears_run_as_q8_0() -> inference_tensor::Result<()> {
+fn vulkan_fp8_checkpoint_linears_keep_e4m3() -> inference_tensor::Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
     };
-    fp8_checkpoint_linears_match_the_cpu(&vk, "gguf-raw", 1e-2)
+    fp8_checkpoint_linears_match_the_cpu(&vk, "pertensor-fp8-linear", 1e-3)
+}
+
+// every E4M3 byte but NaN (subnormals and zeros included) under a block scale grid, through Vulkan's matvec at each row
+// count it takes and its dequantization to f32, bf16 and f16, against the CPU's conversion
+#[test]
+fn vulkan_fp8_kernels_decode_every_e4m3_value() -> inference_tensor::Result<()> {
+    use inference_tensor::vulkan::{FP8_MATVEC_MAX_ROWS, fp8_dequantize, fp8_mat_vec};
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    const ROWS: usize = 40;
+    const COLS: usize = 512;
+    const BLOCK: [usize; 2] = [16, 128];
+    const NANS: [u8; 2] = [0x7f, 0xff];
+    const TOLERANCE: f32 = 1e-5;
+    let cpu = Device::Cpu;
+    let values: Vec<float8::F8E4M3> = (0..ROWS * COLS)
+        .map(|i| ((i * 2_654_435_761) % 256) as u8)
+        .map(|b| float8::F8E4M3::from_bits(if NANS.contains(&b) { 0 } else { b }))
+        .collect();
+    let grid = (ROWS.div_ceil(BLOCK[0]), COLS.div_ceil(BLOCK[1]));
+    let scale_of =
+        |row: usize, col: usize| ((row / BLOCK[0]) * grid.1 + col / BLOCK[1] + 1) as f32 * 0.25;
+    let dense: Vec<f32> = (0..ROWS * COLS)
+        .map(|i| values[i].to_f32() * scale_of(i / COLS, i % COLS))
+        .collect();
+    let scales: Vec<f32> = (0..grid.0 * grid.1)
+        .map(|i| scale_of(i / grid.1 * BLOCK[0], i % grid.1 * BLOCK[1]))
+        .collect();
+    let weight = Tensor::from_vec(values, (ROWS, COLS), &cpu)?;
+    let scales = Tensor::from_vec(scales, grid, &cpu)?;
+    let dense = Tensor::from_vec(dense, (ROWS, COLS), &cpu)?;
+    let (w, s) = (weight.to_device(&vk)?, scales.to_device(&vk)?);
+    let relative = |got: &Tensor, want: &Tensor| -> inference_tensor::Result<f32> {
+        let peak = want.abs()?.max_all()?.to_scalar::<f32>()?;
+        Ok((got - want)?.abs()?.max_all()?.to_scalar::<f32>()? / peak)
+    };
+    for dtype in [DType::F32, DType::BF16, DType::F16] {
+        let got = fp8_dequantize(&w, &s, BLOCK, dtype)?.expect("the kernel takes the grid");
+        let want = dense.to_dtype(dtype)?.to_dtype(DType::F32)?;
+        let error = relative(&got.to_device(&cpu)?.to_dtype(DType::F32)?, &want)?;
+        assert!(error == 0.0, "{dtype:?}: {error}");
+    }
+    for rows in 1..=FP8_MATVEC_MAX_ROWS {
+        let x = Tensor::randn(0f32, 1.0, (rows, COLS), &cpu)?;
+        let got =
+            fp8_mat_vec(&x.to_device(&vk)?, &w, &s, BLOCK)?.expect("the kernel takes the rows");
+        let want = x.matmul(&dense.t()?)?;
+        let error = relative(&got.to_device(&cpu)?, &want)?;
+        assert!(error < TOLERANCE, "{rows} rows: {error}");
+    }
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]
@@ -3282,56 +3334,6 @@ fn fp8_checkpoint_linears_match_the_cpu(
         let error = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()? / peak;
         assert!(error < tolerance, "{tokens} tokens: {error}");
     }
-    Ok(())
-}
-
-// a gate and up loaded as the models load them (column-parallel FP8, kept as Q8_0) reach the fused GLU matvec
-#[test]
-fn vulkan_column_parallel_checkpoint_linears_fuse_their_glu() -> inference_tensor::Result<()> {
-    use inference_quant::GluActivationType;
-    let Ok(vk) = Device::new_vulkan(0) else {
-        return Ok(());
-    };
-    const ROWS: usize = 64;
-    const COLS: usize = 256;
-    const TOLERANCE: f32 = 1e-4;
-    let cpu = Device::Cpu;
-    let weight = |seed: usize| -> inference_tensor::Result<Tensor> {
-        let values = (0..ROWS * COLS)
-            .map(|i| ((i * 2_654_435_761 + seed) % 33) as f32 / 8.0 - 2.0)
-            .collect();
-        Tensor::from_vec(values, (ROWS, COLS), &cpu)?.to_dtype(DType::F8E4M3)
-    };
-    let mut tensors = HashMap::new();
-    for (name, seed) in [("gate", 3), ("up", 4)] {
-        tensors.insert(format!("{name}.weight"), weight(seed)?);
-        tensors.insert(format!("{name}.weight_scale"), Tensor::new(0.05f32, &cpu)?);
-    }
-    let config = Some(inference_quant::QuantizedConfig::Fp8 {
-        weight_block_size: None,
-        activation_scheme: None,
-        fmt: None,
-        modules_to_not_convert: Vec::new(),
-    });
-    let comm = Arc::new(inference_quant::Comm::from_device(
-        inference_quant::Id::new(),
-        &vk,
-        0,
-        1,
-    )?);
-    let vb = ShardedSafeTensors::wrap(tensors, DType::F32, vk.clone());
-    let layer = |name| {
-        inference_quant::ColumnParallelLayer::new(COLS, ROWS, &config, false, &comm, vb.pp(name))
-    };
-    let (gate, up) = (layer("gate")?, layer("up")?);
-    let x = Tensor::randn(0f32, 1.0, (1, 1, COLS), &vk)?;
-    let act = GluActivationType::Silu;
-    let got = inference_quant::try_fused_gate_up_vulkan(&x, &*gate, &*up, act)?
-        .expect("column-parallel Q8_0 weights fuse their GLU");
-    let want = inference_quant::fused_glu(&gate.forward(&x)?, &up.forward(&x)?, act)?;
-    let peak = want.abs()?.max_all()?.to_scalar::<f32>()?;
-    let error = (got - &want)?.abs()?.max_all()?.to_scalar::<f32>()? / peak;
-    assert!(error < TOLERANCE, "{error}");
     Ok(())
 }
 

@@ -1,0 +1,92 @@
+#version 450
+// y[r] = W x[r] for up to MAX_ROWS f32 rows over an E4M3 W (rows x cols bytes) and its f32 scale grid, the W8A16 matvec
+// of FP8 checkpoint linears, laid out as CUDA's: ROW_LANES lanes a W row, each reading 16 bytes of it a step, scaled by
+// the grid entry at (row / block_rows, col / block_cols), the lanes' sums added within their cluster.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "e4m3.glsl"
+
+const uint ROW_LANES = 32;
+const uint ROWS_PER_GROUP = 4;
+const uint MAX_ROWS = 8;
+const uint CHUNK = 16;
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer W { uvec4 w[]; };
+layout(std430, binding = 1) readonly buffer S { float s[]; };
+layout(std430, binding = 2) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint cols;
+    // activation rows, at most MAX_ROWS
+    uint m;
+    // W's start in 16-byte units, x's in vec4s, the others in floats
+    uint w_base;
+    uint s_base;
+    uint x_base;
+    uint y_base;
+    uint block_rows;
+    uint block_cols;
+    // the scale grid's row length
+    uint scale_cols;
+} pc;
+
+// for subgroups narrower than a row's lanes
+shared float red[MAX_ROWS][ROWS_PER_GROUP * ROW_LANES];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t % ROW_LANES;
+    uint row = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * ROWS_PER_GROUP + t / ROW_LANES;
+    bool live = row < pc.rows;
+    uint chunks = pc.cols / CHUNK;
+    uint w_row = pc.w_base + row * chunks;
+    uint s_row = pc.s_base + (row / pc.block_rows) * pc.scale_cols;
+    uint x_row = pc.cols / 4;
+    float acc[MAX_ROWS];
+    [[unroll]] for (uint r = 0; r < MAX_ROWS; r++) {
+        acc[r] = 0.0;
+    }
+    for (uint c = lane; live && c < chunks; c += ROW_LANES) {
+        uvec4 q = w[w_row + c];
+        float scale = s[s_row + c * CHUNK / pc.block_cols];
+        vec4 v0 = e4m3x4(q.x) * scale;
+        vec4 v1 = e4m3x4(q.y) * scale;
+        vec4 v2 = e4m3x4(q.z) * scale;
+        vec4 v3 = e4m3x4(q.w) * scale;
+        uint at = pc.x_base + c * (CHUNK / 4);
+        [[unroll]] for (uint r = 0; r < MAX_ROWS; r++) {
+            if (r < pc.m) {
+                uint a = at + r * x_row;
+                acc[r] += dot(v0, x[a]) + dot(v1, x[a + 1]) + dot(v2, x[a + 2]) + dot(v3, x[a + 3]);
+            }
+        }
+    }
+    if (gl_SubgroupSize >= ROW_LANES) {
+        [[unroll]] for (uint r = 0; r < MAX_ROWS; r++) {
+            if (r < pc.m) {
+                float sum = subgroupClusteredAdd(acc[r], ROW_LANES);
+                if (live && lane == 0) {
+                    y[pc.y_base + r * pc.rows + row] = sum;
+                }
+            }
+        }
+        return;
+    }
+    [[unroll]] for (uint r = 0; r < MAX_ROWS; r++) {
+        red[r][t] = acc[r];
+    }
+    barrier();
+    if (live && lane < pc.m) {
+        float sum = 0.0;
+        for (uint i = 0; i < ROW_LANES; i++) {
+            sum += red[lane][t - lane + i];
+        }
+        y[pc.y_base + lane * pc.rows + row] = sum;
+    }
+}

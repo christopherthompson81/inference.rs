@@ -706,14 +706,9 @@ pub(crate) fn checkpoint_linear_b(
         hints,
         fused_partitions,
     )?;
-    let device = vb.device().clone();
-    let q8_0 = Fp8Storage::for_device(&device, in_dim) == Fp8Storage::Q8_0;
-    // the requantization runs on the host, so its transients never sit in the device's pool
-    let vb = if q8_0 {
-        vb.set_device(inference_tensor::Device::Cpu)
-    } else {
-        vb
-    };
+    // Vulkan reads the E4M3 bytes with 16-bit-or-wider activations whatever the checkpoint's activation scheme
+    let vulkan_native = vb.device().is_vulkan()
+        && Fp8Storage::for_device(vb.device(), in_dim) == Fp8Storage::Native;
     let weight = vb.get_with_hints_dtype((out_dim, in_dim), "weight", hints, DType::F8E4M3)?;
     let weight_scale = vb.get_with_hints_dtype(scale_shape, scale_name, scale_hints, DType::F32)?;
     let weight_shape: [usize; 2] = weight.dims2().map(|(rows, cols)| [rows, cols])?;
@@ -745,20 +740,18 @@ pub(crate) fn checkpoint_linear_b(
     } else {
         None
     };
-    // Q8_0 blocks quantize from the exact products, not from a 16-bit rounding of them
-    let dequant_dtype = if q8_0 {
-        DType::F32
-    } else {
-        bias.as_ref()
-            .map(Tensor::dtype)
-            .filter(|dtype| matches!(dtype, DType::F16 | DType::BF16 | DType::F32))
-            .unwrap_or_else(|| match vb.dtype() {
-                DType::F16 | DType::BF16 | DType::F32 => vb.dtype(),
-                _ => DType::BF16,
-            })
-    };
-    let kept_bias = bias.clone();
+    let dequant_dtype = bias
+        .as_ref()
+        .map(Tensor::dtype)
+        .filter(|dtype| matches!(dtype, DType::F16 | DType::BF16 | DType::F32))
+        .unwrap_or_else(|| match vb.dtype() {
+            DType::F16 | DType::BF16 | DType::F32 => vb.dtype(),
+            _ => DType::BF16,
+        });
     let layer: Arc<dyn crate::QuantMethod> = match spec.activation {
+        Fp8ActivationMode::DynamicBlock(_) if vulkan_native => {
+            crate::fp8_w8a16_linear(weight, weight_scale, spec.weight_scale, bias, dequant_dtype)?
+        }
         Fp8ActivationMode::DynamicBlock(_) => {
             let Fp8WeightScaleLayout::Block(block_size) = spec.weight_scale else {
                 inference_tensor::bail!("blockwise FP8 activation requires blockwise weights");
@@ -789,32 +782,24 @@ pub(crate) fn checkpoint_linear_b(
             })?
         }
     };
-    if q8_0 {
-        let bias = kept_bias.map(|bias| bias.to_device(&device)).transpose()?;
-        return fp8_as_q8_0(&*layer, (out_dim, in_dim), bias, &device);
-    }
     Ok(layer)
 }
 
-const Q8_0_BLOCK_VALUES: usize = 32;
-// the W8A16 GEMV reads 16 weight bytes a lane a step
+// the W8A16 GEMVs (CUDA's, Vulkan's) read 16 weight bytes a lane a step
 const FP8_NATIVE_COLS: usize = 16;
-const Q8_0_BLOCK_BYTES: usize = 34;
 
-/// How a device keeps an FP8 checkpoint linear: CUDA reads the E4M3 bytes (a W8A16 GEMV for decode, dequantizing per
-/// prompt pass), Vulkan Q8_0 blocks, anything else the weight dequantized.
+/// How a device keeps an FP8 checkpoint linear: CUDA and Vulkan read the E4M3 bytes (a W8A16 GEMV for decode,
+/// dequantizing per prompt pass), anything else the weight dequantized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fp8Storage {
     Native,
-    Q8_0,
     Dequantized,
 }
 
 impl Fp8Storage {
     pub fn on(cuda: bool, vulkan: bool, cols: usize) -> Self {
-        if vulkan && cols.is_multiple_of(Q8_0_BLOCK_VALUES) {
-            Self::Q8_0
-        } else if cuda && cfg!(has_blockwise_fp8_kernels) && cols.is_multiple_of(FP8_NATIVE_COLS) {
+        let kernels = vulkan || (cuda && cfg!(has_blockwise_fp8_kernels));
+        if kernels && cols.is_multiple_of(FP8_NATIVE_COLS) {
             Self::Native
         } else {
             Self::Dequantized
@@ -829,36 +814,9 @@ impl Fp8Storage {
     pub fn bytes(self, rows: usize, cols: usize) -> Option<usize> {
         match self {
             Self::Native => Some(rows * cols),
-            Self::Q8_0 => Some(rows * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES),
             Self::Dequantized => None,
         }
     }
-}
-
-// the FP8 weight once dequantized, as Q8_0: half the bytes of 16-bit weights for kernels every GPU backend has
-fn fp8_as_q8_0(
-    layer: &dyn crate::QuantMethod,
-    (rows, cols): (usize, usize),
-    bias: Option<Tensor>,
-    device: &inference_tensor::Device,
-) -> CandleResult<Arc<dyn crate::QuantMethod>> {
-    use crate::{GgufRawMatMul, GgufType, RawGgufTensor};
-    let values = layer
-        .dequantize_w()?
-        .to_device(&inference_tensor::Device::Cpu)?
-        .to_dtype(DType::F32)?
-        .flatten_all()?
-        .to_vec1::<f32>()?;
-    let bytes = crate::gguf::requantize::quantize_matrix(
-        GgufType::Q8_0,
-        cols,
-        &values,
-        None,
-        rows,
-        crate::gguf::requantize::Quantizer::default(),
-    )?;
-    let raw = RawGgufTensor::new(GgufType::Q8_0, &[rows, cols], bytes, device)?;
-    Ok(Arc::new(GgufRawMatMul::new(raw, bias)))
 }
 
 fn unquantized_linear_b(

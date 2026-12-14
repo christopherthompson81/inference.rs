@@ -4,6 +4,7 @@
 #![cfg(feature = "vulkan")]
 
 mod context;
+mod fp8;
 mod kernels;
 mod map;
 mod ops;
@@ -21,6 +22,7 @@ mod shaders {
 }
 
 pub use context::{Context, MatrixCores, NO_CM2_ENV, NO_INT8_CM_ENV, Recorder};
+pub use fp8::{FP8_COLS, FP8_MATVEC_MAX_ROWS, Fp8Dequant, Fp8MatVec, Fp8Weight};
 pub use kernels::{
     BlockType, Embed, GLU_UNSCALED, GluMatVec, IQ4_KS_GROUP_ROWS, MATVEC_MAX_ROWS, MatVec,
     iq4_ks_groups,

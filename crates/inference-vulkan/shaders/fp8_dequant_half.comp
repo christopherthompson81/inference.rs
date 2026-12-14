@@ -1,0 +1,5 @@
+#version 450
+// fp8_dequant.comp writing bf16 (f16 under HALF_F16).
+#define HALF_OUT
+#extension GL_GOOGLE_include_directive : require
+#include "fp8_dequant_main.glsl"
