@@ -117,7 +117,7 @@ impl Context {
                         &cache,
                         features.subgroup_pinned.then_some(COOP_SUBGROUP),
                         features.cooperative_matrix2,
-                        features.int8_cooperative_matrix,
+                        features.int8_matrix_depth,
                     )
                 })
                 .transpose();

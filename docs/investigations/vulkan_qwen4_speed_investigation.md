@@ -2271,3 +2271,209 @@ Break probe: no existing tiny test reached the gated path. `complete` asks for l
 and the lookahead off (rows shifted by +0.5 in the gather passed every Vulkan test, with no gather run). New
 `flash_next_vulkan_lookahead_decode_matches_host_steps`: 100 greedy tokens without logprobs (95 gated gathers) against
 the same with logprobs. Shifted rows fail it; the real gather passes.
+
+## Run 83 - 2026-12-13 19:16
+
+Question (#1205): where do the two prompt figures stand on master a02f0c166 (#1257-#1260 since they were measured)?
+
+Command (scratch `prompt_bench.sh`, CUDA and Vulkan alternated twice, one `cuda,vulkan` build):
+`inference bench [--vulkan] --format gguf -m Qwen4-35B-A3B-GGUF/<quant> -f "<shards>"`, then for 2K resident UD-IQ4_XS
+`--pa-context-len 32768 --prompt-len 2048 --gen-len 16 --iterations 5`, for 28K offloaded UD-Q5_K_S
+`--pa-context-len 40960 --moe-expert-cache 176 --prompt-len 28672 --gen-len 16 --iterations 2`.
+
+Prompt throughput (TTFT row, tok/s):
+```
+                         CUDA            Vulkan              Vulkan / CUDA
+2K IQ4_XS  round 1       4579.2 +- 11    4414.1 +- 6         96%
+           round 2       4543.3 +- 7     3978.9 +- 491       88% (one or more slow iterations)
+28K Q5_K_S round 1       2981.4 +- 2     3139.5 +- 7         105%
+176 slots  round 2       2962.8 +- 12    3070.1 +- 3         104%
+```
+The offloaded long prompt is now ahead of CUDA (Run 70: ~91%). The 2K resident prompt reaches 96% when its iterations
+are steady, but Vulkan's spread is still 50-70x CUDA's in some rounds (Run 73 saw 20-30x): a slow iteration costs more
+than the kernels' remaining ~4%. Next: what makes one 2K iteration slow (per-iteration times, the host phases of a
+slow one against a fast one).
+
+## Run 84 - 2026-12-13 19:22
+
+Question: what makes some of Vulkan's 2K iterations slow (Run 83's +-491)?
+
+Per-iteration wall from the bench's `Iteration i/N` log stamps (prompt + 16 decode tokens), Vulkan, 12 iterations:
+```
+607 602 603 800 663 611 607 608 606 608 613
+608 603 770 685 609 1121 613 607 613 616 620
+608 616 861 628 1026 655 604 603 618 635 614
+```
+Steady ~605 ms; one to three slow ones, at iterations 3-6 but not the same ones run to run (each iteration's tokens are
+fixed: a cyclic shift of the same 2048, so not routing). Not allocation: with `VULKAN_KIT_HOST_PHASES`, new device
+memory cost ~63 ms over the 5 s window that held a 1,087 ms iteration. Not idle: `nvidia-smi` at 20 ms through a run
+with a 1,255 ms iteration shows utilization >= 50% in every sample, SM 1785-1950 MHz and the power cap (0x4) in fast
+and slow iterations alike. The kit already runs on the compute-only family. So the GPU works longer, early on only.
+
+With `--warmup 8` (~5.8 s of warmup) every iteration is steady (604-648 ms, 4,292 +- 60 tok/s, two runs). Then,
+alternated, both with `--warmup 8 --iterations 12`:
+```
+          CUDA            Vulkan            Vulkan / CUDA
+round 1   4549.0 +- 24    4230.3 +- 124     93%
+round 2   4541.4 +- 11    4285.8 +- 48      94%
+```
+The 2K resident prompt is at 93-94% steady. Two separate things are left: a Vulkan-only transient in the first ~5 s
+after load (CUDA's spread is tight without warmup), and ~6% of steady prompt time. Next: per-kernel time of one 2K
+prompt on both backends (Run 73's next step), then what the GPU does in the early slow iterations.
+
+## Run 85 - 2026-12-13 19:27
+
+Question: where are the 2K resident prompt's remaining ~6% (Run 84), kernel by kernel?
+
+Command: `bench --format gguf -m UD-IQ4_XS ... --pa-context-len 32768 --prompt-len 2048 --gen-len 1 --warmup 8
+--iterations 20`, Vulkan under `VULKAN_KIT_PROFILE` (windows printed after iteration 3, ~10.5 prompts by the MoE and
+GDN dispatch counts over 40 and 30 layers), CUDA under `nsys -t cuda` (30 prompts: 28 plus two at load). Scratch
+`vk_kernels.py`, `cats.py`. Profiled TTFT 4,178 / 4,447 tok/s.
+```
+ms of GPU time per 2K prompt          Vulkan    CUDA     gap
+MoE matmuls                            104.7     ~120    (CUDA's mul_mat_q IQ4_XS gate/up 55.2 + Q4_K down 57.3 + 7.9)
+dense quant matmuls                    135.6     ~92     (CUDA mul_mat_q Q5_K 32.4, Q8_0 31.9, Q6_K 12.5 + q8_1 quantize 11.3 + fixup 4.4)
+other (embed_q8_0 6.1, fill 4.0, ...)   16.5      1.0
+f32/bf16 matmuls                        56.5     44.9
+hyper-connections                       40.7     32.1
+GDN                                     62.3     54.0
+attention                               18.4     11.4
+casts/copies/elementwise                25.7     62.1    (CUDA's cast_bf16_f32 42.6)
+total                                  460.3    420.9    39.3
+```
+(The category script put CUDA's MoE `mul_mat_q` under dense; split here by template type: 12 Q4_K, 23 IQ4_XS, 13 Q5_K,
+8 Q8_0, 14 Q6_K.)
+
+The dense quantized matmuls are the gap: Vulkan's `mul_mm_cm2_{q5_k,q8_0,q6_k}` 135 ms against CUDA's ~92, +43 ms of a
+39 ms total (MoE and casts come out ahead on Vulkan; the small categories add ~+50). The architectures differ: CUDA's
+`mmq` quantizes the activations to q8_1 and runs int8 MMA, which the kit's planner rates at 290 TOPS on the 3090;
+Vulkan dequantizes weights to f16 and runs f16 x f16 -> f32 matrices (79 TFLOPS on GA102), at 62-72% of that bound
+already. Vulkan has an int8 matrix-core matmul (`mul_mmq_cm_*`, `moe_mmq_cm_*`), enabled only on AMD: it scales the
+int32 products in RDNA3's accumulator layout. On NVIDIA, KHR fragments are opaque. NVIDIA's driver lists int8 only at
+K = 32 (16x8x32, 16x16x32; vulkan_kernel_kit Run 19). Q8_0 and Q5_K blocks are 32 wide, so a K = 32 int8 product a
+block lines up. Its per-row and per-token scales can go through cm2's per-element callback, as
+vulkan_backend Run 74 noted. Q6_K's 16-value scales don't fit that (CUDA uses K = 16, which this driver computes as
+zeros).
+
+Next: an int8 cm2 dense prompt matmul for 32-wide blocks (Q8_0 first, then Q5_K), measured bottom-up on Qwen4's
+shapes (m=2048 n=2048 k=4096; m=8192 n=2048 k=2048) against `mul_mm_cm2` with the kit's compare bench.
+
+## Run 86 - 2026-12-13 19:33
+
+Question: can the int8 matrix-core prompt matmul (`mul_mmq_cm_*`, AMD only so far) beat `mul_mm_cm2` on the 3090 at
+Qwen4's dense shapes? Changes: the kit reports the int8 depth (`int8_matrix_depth`: 16 RDNA3, 32 NVIDIA, as listed),
+the shader takes it as a specialization constant (CK) and reads its accumulator layout at the start from a loaded
+position matrix instead of assuming RDNA3's. `prompt_matmul_throughput` gained Qwen4's 2048-token shapes (rows x
+cols x tokens). `matrix_core_prompt_matmuls_match_their_reference` passes on the 3090 with int8 on.
+
+```
+us per matmul, 3090                 cm2 f16   int8 BK2   int8 BK4   BK4 unscaled   BK4 unscaled,    CUDA mmq
+                                                                                    no weight reads  (nsys, Run 85)
+Q8_0 2048 x 4096 x 2048               681      1030        905         669            415
+Q8_0 8192 x 2048 x 2048              1221      1730       1565        1040            625              720
+Q8_0  512 x 2048 x 2048               145       158        143         105             77
+Q5_K 8192 x 2048 x 2048              1275      1480       1472         848            618              770
+Q5_K 4096 x 2048 x 2048               708       787        770         462            351
+```
+("unscaled" drops the per-block scaling of the int32 products, so it is wrong but bounds that cost; "no weight reads"
+also skips the weight blocks' global loads.) CUDA's figures are the grid-1024 `mul_mat_q` launches of Run 85's
+profile, which match those shapes' tile counts.
+
+Three costs, each about the size of the products themselves at Q8_0 8192: the products ~625 us, the weight reads +415,
+the scaling +525. Steps on the scaling and reads:
+- cm2's per-element callback for the scaling (`mul_mmq_cm2_{q8_0,q5_k}`, NV_SCALES; float coopmat sums, stored
+  through a per-element callback): no better than the probe layout (Q8_0 8192 1650 at BK2).
+- with NO_OFFSET types skipping the offset term, at BK 4: Q8_0 750 / 1302 / 123.
+- Q8_0 blocks read as 9 aligned 32-bit words instead of 17 u16s: Q8_0 689 / 1214 / 111. That is level with cm2 f16
+  (681 / 1221 / 145), still far from CUDA's 720.
+
+The products alone (625) already run 1.15x faster than CUDA's whole kernel, so the int8 path's ceiling is above CUDA.
+What's left is a per-thread strided block read (each lane a 34-byte block, so each load instruction spans ~1 KB) and
+a per-element scale (LDS of both scales, convert, multiply, FMA, on 8 of 16x16 elements a lane per block).
+
+Next: coalesced weight loads (a tile row's BK blocks are contiguous: lanes read consecutive words, unpacked from
+shared), then fewer per-element instructions in the scaling (the scales' product a row and column a block, the int to
+float conversion folded through llama.cpp's magic bias).
+
+## Run 87 - 2026-12-13 19:55
+
+Continuing Run 86's next steps, bench `prompt_matmul_throughput` (us; Q8_0 2048x4096 / 8192x2048 / 512x2048, then Q5_K
+8192x2048 at 2048 tokens):
+- Coalesced Q8_0 weight loads (a tile row's BK blocks read as consecutive words into shared, then unpacked to the
+  int8 tile): 651 / 1107 / 111. Q8_0 now beats cm2 f16 (681 / 1221 / 145) by 5-23%; Q5_K 1435 stays behind (1275).
+  (First try showed no change: the `#if` tested `const uint`s, which the preprocessor reads as 0.)
+- Magic-bias scaling (the int32 tile starts at 1.5 * 2^23's bits, one FMA converts and scales) in the probe path: Q8_0
+  8192 1158, Q5_K 1384. Within noise of the cm2 per-element callback path (1107 / 1435).
+- Each 16x16 tile scaled right after its product (one int32 tile live instead of eight): no change.
+- BK 2 vs 4 on either path: within 1110-1230.
+
+Driver statistics (`print_pipeline_statistics`): `mul_mmq_cm_q8_0` 255 registers, 62-63 KiB shared, so one 256-thread
+workgroup an SM. `mul_mm_cm2_q8_0` is 255 registers too, but 29 KiB shared.
+
+NvPerf periodic sampler (scratch `tools/sampler/sampler_ext.c`: SAMPLE_EXTERNAL samples the GPU while the bench, a
+single shape for ~35 s, runs in another process; it must run from its own directory for `stream.spv`), Q8_0 8192:
+```
+                                        int8 mmq   cm2 f16
+warps active, % of peak                    17.7      18.2
+issue active, % of peak                    34.8      18.1
+instructions issued (per 20 us sample)    3.58M     1.90M
+dram throughput, % of peak                 29.3      19.1
+stalls per issue: long scoreboard l1tex    1.12      3.26
+                  wait (fixed latency)     1.07      2.19
+                  math pipe throttle       0.80      3.89
+                  barrier                  0.46      0.36
+                  short scoreboard         0.28      0.36
+                  dispatch                 0.24      0.04
+```
+Both run ~2 warps an SM sub-partition. cm2 f16 waits mostly on the matrix pipe (math throttle), so it sits near its
+f16 ceiling. The int8 kernel issues 1.9x as many instructions, so it is bound by instruction issue at low occupancy:
+the scaling, unpack and address arithmetic around the products, not the products. CUDA's `mul_mat_q` also runs one
+block an SM, so its edge is a leaner instruction stream (per-thread scales in registers by its known mma layout).
+
+Next options: fewer instructions an element (load each lane's 2 distinct rows' and 4 distinct columns' scales once a
+block, which needs the accumulator layout known at compile time: an NVIDIA build with mma.m16n8's layout pinned and
+checked against the probe at start), or two workgroups an SM (128 registers, <= 48 KiB shared: a 64-token tile).
+
+## Run 88 - 2026-12-13 20:18
+
+Run 87's first option: the accumulator layout pinned at NVIDIA's depth, so the compiler sees each lane's rows and
+columns and loads its scales once a block. The probe stays: its layout dumped on the 3090 is lane l rows l / 4
+(+ 8), columns 2 (l % 4) (+ 1, + 8), the column step before the row step (`e`: bit 0 column + 1, bit 1 column + 8,
+bit 2 row + 8; my first guess had bits 1 and 2 swapped and failed the reference test). The shader checks the probe
+against the pinned layout and writes NaNs on a mismatch; a break probe (pinned rows wrong) fails
+`matrix_core_prompt_matmuls_match_their_reference`, and the check costs nothing measurable. The pin is a
+specialization constant (CK == 32), so every int8 type gets it; the cm2 per-element callback path (NV_SCALES) is gone.
+
+```
+us, 3090                         cm2 f16    int8 (pinned layout)
+Q4_0 2112 x 2816 x 512              143        121
+Q4_0 4096 x 2816 x 512              222        239
+Q4_0 2816 x 4096 x 512              329        342
+Q4_0 8192 x 2816 x 512              439        517
+Q5_K 8192 x 2048 x 512              354        386
+Q6_K (no int8 build)                 84         87
+Q8_0 2048 x 4096 x 2048             678        566
+Q8_0 8192 x 2048 x 2048            1231        958     (CUDA mul_mat_q 720)
+Q8_0  512 x 2048 x 2048             144         99
+Q5_K 8192 x 2048 x 2048            1279       1325
+Q5_K 4096 x 2048 x 2048             712        685
+```
+Only Q8_0 wins (it alone has the coalesced word loads), so beside cm2 on NVIDIA the int8 kernels build for the dense
+Q8_0 prompt matmul only; the expert matmuls stay on cm2 (MoE was already ahead of CUDA, Run 85).
+
+Local CI caught a tiny-model failure (`a_long_quantized_prompt_on_vulkan_matrix_cores_scores_near_its_decode`,
+Q8_0): the word-wise tile rows assume each row's step starts on a word, which an odd block count or a 2-byte matrix
+offset breaks. Handling either parity in the shader cost 975 -> 1211 us even behind a uniform branch, so instead
+`mmq_cm_takes` sends those matrices (columns not a multiple of 128, offsets not 4-byte) to the other kernels.
+
+End to end, Qwen4 UD-IQ4_XS 2K resident prompt, `--warmup 8`, alternated:
+```
+master (a02f0c166) Vulkan   4348.8 / 4326.6 tok/s
+int8 Q8_0 Vulkan            4486.7 / 4500.5 tok/s   (+3.5 %)
+CUDA                        4532.6 tok/s
+```
+Vulkan's 2K prompt is at 99 % of CUDA's (Run 84: 93-94 %). A greedy summary of a 2,903-token document stays coherent
+on all three (their wording differs from the first sentence's end, as CUDA's and master Vulkan's also do).
+
+Left from Run 87: Q5_K (the int8 products already beat cm2, 618 us unscaled; its unpack is the cost) and two
+workgroups an SM.
