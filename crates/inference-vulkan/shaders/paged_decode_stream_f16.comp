@@ -1,7 +1,6 @@
 #version 450
-// paged_decode_stream_main.glsl at 128 positions a workgroup.
+// paged_decode_stream_main.glsl on 128 threads.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#define STREAM_CHUNK 128
 #include "paged_decode_stream_main.glsl"

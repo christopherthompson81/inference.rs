@@ -2018,3 +2018,38 @@ decode_attention_at_each_chunk`. The bench gains a 640-position length and print
 **On other GPUs:** this is a measured rule on one GPU (one 16-position workgroup a unit), now scaled by each device's
 own unit count rather than a fixed 64. The 780M (12 CUs) would keep 16-position chunks only to 96 positions on one kv
 head. That boundary isn't measured; the laptop is left alone.
+
+## Run 56 - 2026-12-14 13:17
+
+**Question:** #1247 item 14 asks for one build measured against its `#define` form before variants go through
+specialization constants. Does the driver compile a specialization-constant build to the same kernel?
+
+**Command:** a temporary ignored bench, removed once it had answered. Each of the seven `paged_decode_stream` builds
+as shipped (`STREAM_CHUNK` a `#define`, one `.comp` each) against the same source with `CHUNK` as
+`layout(constant_id = 0)`. The pairs were alternated in `Bench::compare` (5 rounds), checked word for word against the
+shipped output, under `VULKAN_KIT_STATISTICS=1`:
+- narrow (128 threads): 32, 64 and 128 positions, 8 kv heads of 128, 4096 positions;
+- wide (512 threads): 16, 32, 64 and 128 positions, 2 kv heads of 512, 1024 positions. The 16-position build can't
+  take 4096: its chunks pass the partials' wave.
+
+**Finding:**
+- **Output:** bit-identical in all seven.
+- **Registers and shared memory:** identical in all seven (91, 39, 40 or 59 registers by build). The one exception:
+  the narrow 128-position build's shared memory reads 20560 B against 20544.
+- **Time:** every pair is within noise.
+  - Ratios run from 0.96 to 1.00, with paired intervals holding 1.
+  - The one outlier, the wide 128 at x1.18, has a spread of 29% and an interval of 0.91..1.16.
+- **So on NVIDIA's compiler, the specialization constant gives the `#define` build's kernel.**
+
+**Change:** the stream builds take their chunk as specialization constant 0.
+- The seven `.comp` files become two, `paged_decode_stream_f16` (128 threads) and `paged_decode_stream_wide_f16`
+  (512 threads; renamed from `wide_c128`).
+- Each pipeline sets its chunk in `kernels!`. The pipeline names are unchanged, so profiles and recordings read as
+  before.
+- `diagnose_stream_decode_grid` builds its subjects with `Subject::shipped`, constants included, rather than by
+  file name. It diagnoses as before: c32 24.5 us, wide c32 15.4 us.
+- **Correctness:** the decode attention tests pass, the every-build test among them. All 16 builds are still picked.
+
+**Open:** other drivers (AMD, Intel) weren't measured; the laptop is left alone. A specialization constant is core
+Vulkan, and the matvec's `ROWS` and the int8 matmul's depth already use one. Variant search over constants (a grid
+axis that sets a pipeline's constants rather than recompiling) is the next step for item 14.

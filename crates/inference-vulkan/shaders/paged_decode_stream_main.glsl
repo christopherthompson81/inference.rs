@@ -1,5 +1,5 @@
 // paged_decode_main.glsl's decode over an f16 cache for up to MAX_GROUP query heads a kv head, a head to MAX_HEAD:
-// a workgroup a (STREAM_CHUNK positions, kv head, sequence), KEY_PARTS threads scoring each position for every query
+// a workgroup a (CHUNK positions, kv head, sequence), KEY_PARTS threads scoring each position for every query
 // head over their share of its key, read straight from the cache (its 8-dimension rows coalesce across neighbouring
 // positions), then each thread summing the chunk's values for its dimensions. No tile is staged, so a workgroup's
 // shared memory is its query and scores. It writes paged_decode_main.glsl's partials, which paged_decode_reduce combines.
@@ -40,7 +40,8 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 const uint THREADS = STREAM_THREADS;
-const uint CHUNK = STREAM_CHUNK;
+// positions a workgroup, a build each (as fast as a #define form: same registers, shared memory and output)
+layout(constant_id = 0) const uint CHUNK = 128;
 // the threads splitting a position's key, each over a contiguous share of its 8-dimension rows
 const uint KEY_PARTS = THREADS / CHUNK;
 const uint MAX_GROUP = 8;
