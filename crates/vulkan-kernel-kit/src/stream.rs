@@ -950,6 +950,9 @@ pub(crate) struct Profile {
     idle_after_read: (u64, f64),
     // replays reaped after a later replay of their capture reset its pool, so missing from the times above
     untimed_replays: u64,
+    // the device's counters sampled over the run, shared by its streams' profiles
+    #[cfg(feature = "bench")]
+    pub(crate) context: Option<std::sync::Arc<crate::counters::ContextCounters>>,
 }
 
 impl Profile {
@@ -993,6 +996,14 @@ impl Profile {
         self.busy.1 += 1;
         for (i, d) in dispatches.iter().enumerate() {
             let (shape, macs) = d.shape.clone().unwrap_or_else(|| (grid_label(d.groups), 0));
+            // a transfer's interval holds what the SMs ran around it (work the profile doesn't time), not the transfer
+            #[cfg(feature = "bench")]
+            if let Some(context) = &self.context
+                && d.unit != crate::Unit::Transfer
+            {
+                let at = |tick: u64| (tick as f64 * self.ns_per_tick) as u64;
+                context.note(d.kernel, &shape, at(ticks[i]), at(ticks[i + 1]));
+            }
             if let Some(reason) = &d.fallback {
                 let fallen = self
                     .fallbacks

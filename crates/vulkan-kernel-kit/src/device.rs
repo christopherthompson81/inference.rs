@@ -307,11 +307,18 @@ impl Device {
         let roofline = bench.roofline()?;
         eprintln!("vulkan hardware, {}:\n{roofline}", self.device_name());
         let peaks = roofline.peaks(bench.floor(PEAKS_FLOOR_REPS)?);
+        let context = crate::counters::context_wanted().then(|| {
+            crate::counters::ContextCounters::open(self)
+                .map(Arc::new)
+                .inspect_err(|why| eprintln!("vulkan profile counters: none ({why})"))
+                .ok()
+        });
         for lane in &self.lanes {
             let mut stream = lane.stream.lock().expect("stream poisoned");
             if let Some(profile) = stream.profile.as_mut() {
                 profile.take();
                 profile.peaks = Some(peaks.clone());
+                profile.context = context.clone().flatten();
             }
         }
         Ok(())

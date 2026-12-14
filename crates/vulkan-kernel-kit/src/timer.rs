@@ -29,6 +29,16 @@ impl Timer {
     /// Each mark's time in nanoseconds after mark 0, once the work that wrote them has finished (after a
     /// [`Device::synchronize`]).
     pub fn read(&self) -> Result<Vec<f64>> {
+        let ticks = self.ticks()?;
+        let ns_per_tick = f64::from(self.device.properties().limits.timestamp_period);
+        Ok(ticks
+            .iter()
+            .map(|&t| t.saturating_sub(ticks[0]) as f64 * ns_per_tick)
+            .collect())
+    }
+
+    /// Each mark's raw device timestamp, once the work that wrote them has finished.
+    pub fn ticks(&self) -> Result<Vec<u64>> {
         let mut ticks = vec![0u64; self.marks as usize];
         // SAFETY: the pool belongs to this device, and the caller waited for the marks
         unsafe {
@@ -39,11 +49,7 @@ impl Timer {
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             )?;
         }
-        let ns_per_tick = f64::from(self.device.properties().limits.timestamp_period);
-        Ok(ticks
-            .iter()
-            .map(|&t| t.saturating_sub(ticks[0]) as f64 * ns_per_tick)
-            .collect())
+        Ok(ticks)
     }
 }
 

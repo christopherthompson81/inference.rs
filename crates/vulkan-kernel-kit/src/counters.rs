@@ -2,7 +2,8 @@
 //! NVIDIA/nvperf-core, under NVIDIA's Nsight Perf SDK license), loaded at run time where it is found. Its periodic
 //! sampler reads the device's counters every few microseconds while a kernel replays; its range profiler, which would
 //! attribute counters per dispatch, does not complete on an RTX 3090 (driver 620.70.10) even as root, and as a user
-//! the driver refuses its registers. Samples are device wide: another process's work on the GPU lands in them.
+//! the driver refuses its registers; in a profiled run, samples are attributed by their timestamps instead
+//! ([`PROFILE_COUNTERS_ENV`]). Samples are device wide: another process's work on the GPU lands in them.
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
@@ -227,6 +228,9 @@ params!(BeginSession {
 } last record_buffer_append_mode);
 params!(SetConfig { device_index: usize, config: *const u8, config_size: usize, pass_index: usize } last pass_index);
 params!(DeviceOnly { device_index: usize } last device_index);
+#[cfg(all(test, feature = "device-tests"))]
+params!(GpuTimestamp { device_index: usize, timestamp: u64 } last timestamp);
+params!(SampleTime { image: *const u8, range_index: usize, start: u64, end: u64 } last end);
 params!(ImageSize { device_index: usize, options: *const ImageOptions, image_size: usize } last image_size);
 params!(ImageInitialize { device_index: usize, options: *const ImageOptions, image: *mut u8, image_size: usize }
     last image_size);
@@ -442,6 +446,159 @@ impl Sampler {
         };
         sampler.pack(&chip, &availability)?;
         Ok(sampler)
+    }
+
+    // a sampling session on group `g`'s config, sampling: its counter data image and the image's size
+    fn begin(&mut self, g: usize) -> std::result::Result<(Aligned, usize), String> {
+        let device_index = self.device_index;
+        let group = &mut self.groups[g];
+        let mut record = RecordBufferSize::new();
+        record.device_index = device_index;
+        record.config = group.config.ptr();
+        record.config_size = group.config_size;
+        record.max_undecoded_samples = MAX_SAMPLES as usize;
+        self.api.call(
+            "NVPW_GPU_PeriodicSampler_CalculateRecordBufferSize",
+            &mut record,
+        )?;
+        let trigger = TRIGGER_SOURCE_GPU_TIME_INTERVAL;
+        let mut begin = BeginSession::new();
+        begin.device_index = device_index;
+        begin.max_undecoded_ranges = 1;
+        begin.trigger_sources = &trigger;
+        begin.num_trigger_sources = 1;
+        begin.sampling_interval = SAMPLE_INTERVAL_NS;
+        begin.record_buffer_size = record.record_buffer_size;
+        begin.record_buffer_append_mode = RECORD_BUFFER_KEEP_OLDEST;
+        self.api
+            .call("NVPW_GPU_PeriodicSampler_BeginSession_V2", &mut begin)?;
+        let api = &self.api;
+        let started = (|| {
+            let mut set = SetConfig::new();
+            set.device_index = device_index;
+            set.config = group.config.ptr();
+            set.config_size = group.config_size;
+            api.call("NVPW_GPU_PeriodicSampler_SetConfig", &mut set)?;
+            let options = ImageOptions {
+                struct_size: IMAGE_OPTIONS_SIZE,
+                prefix: group.prefix.ptr(),
+                prefix_size: group.prefix_size,
+                max_samples: MAX_SAMPLES,
+                append_mode: COUNTER_DATA_LINEAR,
+            };
+            let mut size = ImageSize::new();
+            size.device_index = device_index;
+            size.options = &options;
+            api.call(
+                "NVPW_GPU_PeriodicSampler_CounterDataImage_CalculateSize",
+                &mut size,
+            )?;
+            let mut image = Aligned::new(size.image_size);
+            let mut init = ImageInitialize::new();
+            init.device_index = device_index;
+            init.options = &options;
+            init.image = image.ptr();
+            init.image_size = size.image_size;
+            api.call(
+                "NVPW_GPU_PeriodicSampler_CounterDataImage_Initialize",
+                &mut init,
+            )?;
+            let mut start = DeviceOnly::new();
+            start.device_index = device_index;
+            api.call("NVPW_GPU_PeriodicSampler_StartSampling", &mut start)?;
+            Ok((image, size.image_size))
+        })();
+        if started.is_err() {
+            self.end_session();
+        }
+        started
+    }
+
+    fn end_session(&self) {
+        let mut end = DeviceOnly::new();
+        end.device_index = self.device_index;
+        let _ = self
+            .api
+            .call("NVPW_GPU_PeriodicSampler_EndSession", &mut end);
+    }
+
+    // stops [`Self::begin`]'s sampling and ends its session: each sample's values of group `g`'s metrics, in order,
+    // and its span on the sampler's clock (Vulkan's timestamps' clock, in ns)
+    fn finish(
+        &self,
+        g: usize,
+        mut image: Aligned,
+        image_size: usize,
+    ) -> std::result::Result<Vec<Timed>, String> {
+        let mut read = || {
+            let mut stop = DeviceOnly::new();
+            stop.device_index = self.device_index;
+            self.api
+                .call("NVPW_GPU_PeriodicSampler_StopSampling", &mut stop)?;
+            let mut decode = Decode::new();
+            decode.device_index = self.device_index;
+            decode.image = image.ptr();
+            decode.image_size = image_size;
+            decode.num_ranges = 1;
+            self.api
+                .call("NVPW_GPU_PeriodicSampler_DecodeCounters_V2", &mut decode)?;
+            let mut info = CounterDataInfo::new();
+            info.image = image.ptr();
+            info.image_size = image_size;
+            self.api
+                .call("NVPW_PeriodicSampler_CounterData_GetInfo", &mut info)?;
+            let mut attributes = SetDeviceAttributes::new();
+            attributes.evaluator = self.evaluator;
+            attributes.image = image.ptr();
+            attributes.image_size = image_size;
+            self.api
+                .call("NVPW_MetricsEvaluator_SetDeviceAttributes", &mut attributes)?;
+            let requests: Vec<EvalRequest> = self.groups[g]
+                .metrics
+                .iter()
+                .map(|&m| self.metrics[m].request)
+                .collect();
+            let mut samples = Vec::with_capacity(info.num_completed_ranges);
+            for range in 0..info.num_completed_ranges {
+                let mut row = vec![0.0; requests.len()];
+                let mut eval = Evaluate::new();
+                eval.evaluator = self.evaluator;
+                eval.requests = requests.as_ptr();
+                eval.num_requests = requests.len();
+                eval.request_struct_size = EVAL_REQUEST_SIZE;
+                eval.request_stride = size_of::<EvalRequest>();
+                eval.image = image.ptr();
+                eval.image_size = image_size;
+                eval.range_index = range;
+                eval.values = row.as_mut_ptr();
+                self.api
+                    .call("NVPW_MetricsEvaluator_EvaluateToGpuValues", &mut eval)?;
+                let mut time = SampleTime::new();
+                time.image = image.ptr();
+                time.range_index = range;
+                self.api
+                    .call("NVPW_PeriodicSampler_CounterData_GetSampleTime", &mut time)?;
+                samples.push(Timed {
+                    values: row,
+                    start: time.start,
+                    end: time.end,
+                });
+            }
+            Ok(samples)
+        };
+        let samples = read();
+        self.end_session();
+        samples
+    }
+
+    /// The sampler's GPU clock now, in nanoseconds (in a session).
+    #[cfg(all(test, feature = "device-tests"))]
+    fn gpu_timestamp(&self) -> std::result::Result<u64, String> {
+        let mut now = GpuTimestamp::new();
+        now.device_index = self.device_index;
+        self.api
+            .call("NVPW_GPU_PeriodicSampler_GetGpuTimestamp", &mut now)?;
+        Ok(now.timestamp)
     }
 
     // every known metric into single-pass groups, the first led by ISSUE (what tells its busy samples from idle ones);
@@ -705,172 +862,29 @@ impl Sampler {
         g: usize,
         run: &mut dyn FnMut() -> Result<f64>,
     ) -> Result<std::result::Result<GroupRead, String>> {
-        let device_index = self.device_index;
-        let group = &mut self.groups[g];
-        let mut record = RecordBufferSize::new();
-        record.device_index = device_index;
-        record.config = group.config.ptr();
-        record.config_size = group.config_size;
-        record.max_undecoded_samples = MAX_SAMPLES as usize;
-        if let Err(e) = self.api.call(
-            "NVPW_GPU_PeriodicSampler_CalculateRecordBufferSize",
-            &mut record,
-        ) {
-            return Ok(Err(e));
-        }
-        let trigger = TRIGGER_SOURCE_GPU_TIME_INTERVAL;
-        let mut begin = BeginSession::new();
-        begin.device_index = device_index;
-        begin.max_undecoded_ranges = 1;
-        begin.trigger_sources = &trigger;
-        begin.num_trigger_sources = 1;
-        begin.sampling_interval = SAMPLE_INTERVAL_NS;
-        begin.record_buffer_size = record.record_buffer_size;
-        begin.record_buffer_append_mode = RECORD_BUFFER_KEEP_OLDEST;
-        if let Err(e) = self
-            .api
-            .call("NVPW_GPU_PeriodicSampler_BeginSession_V2", &mut begin)
-        {
-            return Ok(Err(e));
-        }
-        let mut session = || -> Result<Sampled> {
-            let group = &mut self.groups[g];
-            let mut set = SetConfig::new();
-            set.device_index = device_index;
-            set.config = group.config.ptr();
-            set.config_size = group.config_size;
-            if let Err(e) = self
-                .api
-                .call("NVPW_GPU_PeriodicSampler_SetConfig", &mut set)
-            {
-                return Ok(Err(e));
-            }
-            let options = ImageOptions {
-                struct_size: IMAGE_OPTIONS_SIZE,
-                prefix: group.prefix.ptr(),
-                prefix_size: group.prefix_size,
-                max_samples: MAX_SAMPLES,
-                append_mode: COUNTER_DATA_LINEAR,
-            };
-            let mut size = ImageSize::new();
-            size.device_index = device_index;
-            size.options = &options;
-            if let Err(e) = self.api.call(
-                "NVPW_GPU_PeriodicSampler_CounterDataImage_CalculateSize",
-                &mut size,
-            ) {
-                return Ok(Err(e));
-            }
-            let mut image = Aligned::new(size.image_size);
-            let mut init = ImageInitialize::new();
-            init.device_index = device_index;
-            init.options = &options;
-            init.image = image.ptr();
-            init.image_size = size.image_size;
-            if let Err(e) = self.api.call(
-                "NVPW_GPU_PeriodicSampler_CounterDataImage_Initialize",
-                &mut init,
-            ) {
-                return Ok(Err(e));
-            }
-            let mut start = DeviceOnly::new();
-            start.device_index = device_index;
-            if let Err(e) = self
-                .api
-                .call("NVPW_GPU_PeriodicSampler_StartSampling", &mut start)
-            {
-                return Ok(Err(e));
-            }
-            let mut ran = 0.0;
-            let mut runs = 0;
-            let mut failed = None;
-            while ran < WINDOW_NS && runs < MAX_RUNS {
-                match run() {
-                    Ok(ns) => ran += ns,
-                    Err(e) => {
-                        failed = Some(e);
-                        break;
-                    }
-                }
-                runs += 1;
-            }
-            let mut stop = DeviceOnly::new();
-            stop.device_index = device_index;
-            let stopped = self
-                .api
-                .call("NVPW_GPU_PeriodicSampler_StopSampling", &mut stop);
-            if let Some(e) = failed {
-                return Err(e);
-            }
-            if let Err(e) = stopped {
-                return Ok(Err(e));
-            }
-            let mut decode = Decode::new();
-            decode.device_index = device_index;
-            decode.image = image.ptr();
-            decode.image_size = size.image_size;
-            decode.num_ranges = 1;
-            if let Err(e) = self
-                .api
-                .call("NVPW_GPU_PeriodicSampler_DecodeCounters_V2", &mut decode)
-            {
-                return Ok(Err(e));
-            }
-            let mut info = CounterDataInfo::new();
-            info.image = image.ptr();
-            info.image_size = size.image_size;
-            if let Err(e) = self
-                .api
-                .call("NVPW_PeriodicSampler_CounterData_GetInfo", &mut info)
-            {
-                return Ok(Err(e));
-            }
-            let mut attributes = SetDeviceAttributes::new();
-            attributes.evaluator = self.evaluator;
-            attributes.image = image.ptr();
-            attributes.image_size = size.image_size;
-            if let Err(e) = self
-                .api
-                .call("NVPW_MetricsEvaluator_SetDeviceAttributes", &mut attributes)
-            {
-                return Ok(Err(e));
-            }
-            let requests: Vec<EvalRequest> = group
-                .metrics
-                .iter()
-                .map(|&m| self.metrics[m].request)
-                .collect();
-            let mut rows = Vec::with_capacity(info.num_completed_ranges);
-            for range in 0..info.num_completed_ranges {
-                let mut row = vec![0.0; requests.len()];
-                let mut eval = Evaluate::new();
-                eval.evaluator = self.evaluator;
-                eval.requests = requests.as_ptr();
-                eval.num_requests = requests.len();
-                eval.request_struct_size = EVAL_REQUEST_SIZE;
-                eval.request_stride = size_of::<EvalRequest>();
-                eval.image = image.ptr();
-                eval.image_size = size.image_size;
-                eval.range_index = range;
-                eval.values = row.as_mut_ptr();
-                if let Err(e) = self
-                    .api
-                    .call("NVPW_MetricsEvaluator_EvaluateToGpuValues", &mut eval)
-                {
-                    return Ok(Err(e));
-                }
-                rows.push(row);
-            }
-            Ok(Ok((rows, ran)))
+        let (image, image_size) = match self.begin(g) {
+            Ok(started) => started,
+            Err(e) => return Ok(Err(e)),
         };
-        let rows = session();
-        let mut end = DeviceOnly::new();
-        end.device_index = device_index;
-        let _ = self
-            .api
-            .call("NVPW_GPU_PeriodicSampler_EndSession", &mut end);
-        let (rows, ran_ns) = match rows? {
-            Ok(read) => read,
+        let mut ran_ns = 0.0;
+        let mut runs = 0;
+        let mut failed = None;
+        while ran_ns < WINDOW_NS && runs < MAX_RUNS {
+            match run() {
+                Ok(ns) => ran_ns += ns,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+            runs += 1;
+        }
+        let read = self.finish(g, image, image_size);
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let rows: Vec<Vec<f64>> = match read {
+            Ok(samples) => samples.into_iter().map(|s| s.values).collect(),
             Err(e) => return Ok(Err(e)),
         };
         let group = &self.groups[g];
@@ -908,8 +922,382 @@ impl Sampler {
     }
 }
 
-// a config's rows of metric values, one a sample, and the GPU nanoseconds its work ran; or why there are none
-type Sampled = std::result::Result<(Vec<Vec<f64>>, f64), String>;
+/// Set with [`crate::PROFILE_ENV`], the profile samples one metric group's counters while the run runs and attributes
+/// each sample to the kernel and shape whose dispatches fill it, on the timestamps' clock. The group is named by its
+/// index or a word of its metric's label (`long scoreboard`); anything else takes group 0 (issue, warps active, DRAM).
+/// One group a run: a group read for a while in turn would see only the phase (prompt or decode) then running.
+pub const PROFILE_COUNTERS_ENV: &str = "VULKAN_KIT_PROFILE_COUNTERS";
+// a sample is a kernel and shape's where its dispatches cover this share of the sample and of the work in it
+const PURE_SAMPLE: f64 = 0.8;
+// a session's span on the GPU clock before its samples are read and the next session begins (under what MAX_SAMPLES
+// holds at SAMPLE_INTERVAL_NS)
+const CONTEXT_SPAN_NS: u64 = MAX_SAMPLES as u64 * SAMPLE_INTERVAL_NS * 3 / 4;
+// sessions between prints
+const CONTEXT_PRINT_SESSIONS: usize = 8;
+const CONTEXT_ROWS: usize = 25;
+
+pub(crate) fn context_wanted() -> bool {
+    std::env::var_os(PROFILE_COUNTERS_ENV).is_some()
+}
+
+// a metric's label on a printed line
+fn metric_label(name: &str) -> &str {
+    if name == ISSUE {
+        return "issued";
+    }
+    SHARES
+        .iter()
+        .chain(&STALLS)
+        .find(|m| m.1 == name)
+        .map_or(name, |m| m.0)
+}
+
+// a kernel and its shape label, as the profile keys rows
+type ContextKey = (&'static str, String);
+
+// one kernel and shape's pure samples: per metric their summed value, summed span (ns) and count
+type MetricSums = Vec<(f64, f64, u64)>;
+
+// the key whose dispatches (`intervals`: start, end, key; sorted by start) cover `PURE_SAMPLE` of the sample from
+// `start` to `end` and of all the dispatches' time in it
+fn pure_key(intervals: &[(u64, u64, usize)], start: u64, end: u64) -> Option<usize> {
+    let mut cover: Vec<(usize, u64)> = Vec::new();
+    for &(from, to, key) in intervals {
+        if from >= end {
+            break;
+        }
+        let overlap = to.min(end).saturating_sub(from.max(start));
+        if overlap == 0 {
+            continue;
+        }
+        match cover.iter_mut().find(|c| c.0 == key) {
+            Some(c) => c.1 += overlap,
+            None => cover.push((key, overlap)),
+        }
+    }
+    let total: u64 = cover.iter().map(|c| c.1).sum();
+    let &(key, best) = cover.iter().max_by_key(|c| c.1)?;
+    let best = best as f64;
+    (best >= PURE_SAMPLE * (end - start) as f64 && best >= PURE_SAMPLE * total as f64)
+        .then_some(key)
+}
+
+// what the profile notes for the reader: dispatches since its last take (start, end in GPU ns, key), the keys and the
+// latest end
+#[derive(Default)]
+struct Noted {
+    intervals: Vec<(u64, u64, usize)>,
+    keys: Vec<ContextKey>,
+    key_index: std::collections::HashMap<ContextKey, usize>,
+    last_end: u64,
+}
+
+// how often the reader looks at the clock and the stop flag
+const CONTEXT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The counters sampled over a profiled run, attributed to the dispatches each sample fell in: the profile notes each
+/// dispatch here, and a thread of its own reads the sampler (seconds of host work a session) off the streams' path.
+pub(crate) struct ContextCounters {
+    noted: std::sync::Arc<std::sync::Mutex<Noted>>,
+}
+
+// the reader's stop flag and thread, stopped and joined by the last of the counters' drop and exit: a process that
+// exits without dropping its device would otherwise run NvPerf's destructors under a reader inside a session
+type ReaderThread = (
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+);
+static READER: std::sync::Mutex<Option<ReaderThread>> = std::sync::Mutex::new(None);
+
+unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+}
+
+extern "C" fn stop_reader() {
+    let reader = READER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some((stop, thread)) = reader {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = thread.join();
+    }
+}
+
+impl ContextCounters {
+    pub(crate) fn open(device: &Device) -> std::result::Result<Self, String> {
+        let sampler = Sampler::open(device)?;
+        let wanted = std::env::var(PROFILE_COUNTERS_ENV).unwrap_or_default();
+        let labels: Vec<String> = sampler
+            .groups
+            .iter()
+            .map(|g| {
+                g.metrics
+                    .iter()
+                    .map(|&m| metric_label(sampler.metrics[m].name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .collect();
+        let group = wanted
+            .parse::<usize>()
+            .ok()
+            .filter(|&g| g < labels.len())
+            .or_else(|| {
+                (!wanted.is_empty())
+                    .then(|| labels.iter().position(|l| l.contains(&wanted)))
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let others: Vec<String> = labels
+            .iter()
+            .enumerate()
+            .map(|(g, l)| format!("{g} {l}"))
+            .collect();
+        eprintln!(
+            "vulkan profile counters: group {group} ({}) over the run; {PROFILE_COUNTERS_ENV} names another by index \
+             or label: {}",
+            labels[group],
+            others.join("; ")
+        );
+        let noted = std::sync::Arc::new(std::sync::Mutex::new(Noted::default()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reader = Reader {
+            sampler,
+            group,
+            noted: noted.clone(),
+            intervals: Vec::new(),
+            keys: Vec::new(),
+            pending: Vec::new(),
+            sums: Vec::new(),
+            last_end: 0,
+            pure: 0,
+            read: 0,
+            sessions: 0,
+        };
+        let stopping = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("vulkan-counters".into())
+            .spawn(move || reader.run(&stopping))
+            .map_err(|e| e.to_string())?;
+        *READER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((stop, thread));
+        // registered after NvPerf loaded, so it runs before NvPerf's own exit handlers
+        // SAFETY: the callback is a plain function that only joins the reader
+        unsafe { atexit(stop_reader) };
+        Ok(Self { noted })
+    }
+
+    /// A dispatch of `kernel` at `shape` that ran from `start` to `end` (GPU ns).
+    pub(crate) fn note(&self, kernel: &'static str, shape: &str, start: u64, end: u64) {
+        let mut noted = self
+            .noted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let noted = &mut *noted;
+        let key = (kernel, shape.to_string());
+        let index = match noted.key_index.get(&key) {
+            Some(&index) => index,
+            None => {
+                noted.keys.push(key.clone());
+                noted.key_index.insert(key, noted.keys.len() - 1);
+                noted.keys.len() - 1
+            }
+        };
+        noted.intervals.push((start, end, index));
+        noted.last_end = noted.last_end.max(end);
+    }
+}
+
+impl Drop for ContextCounters {
+    fn drop(&mut self) {
+        stop_reader();
+    }
+}
+
+// the sampler's side: sessions begun and read in turn, their samples attributed to the noted dispatches
+struct Reader {
+    sampler: Sampler,
+    group: usize,
+    noted: std::sync::Arc<std::sync::Mutex<Noted>>,
+    // dispatches taken from `noted` and still near a pending sample
+    intervals: Vec<(u64, u64, usize)>,
+    keys: Vec<ContextKey>,
+    // samples read, waiting for every dispatch up to their end to be noted
+    pending: Vec<Timed>,
+    sums: Vec<MetricSums>,
+    last_end: u64,
+    // samples attributed, and those read, since the last print
+    pure: u64,
+    read: u64,
+    sessions: usize,
+}
+
+impl Reader {
+    fn run(&mut self, stop: &std::sync::atomic::AtomicBool) {
+        let stopping = || stop.load(std::sync::atomic::Ordering::Relaxed);
+        // the first session begins at the first dispatch: one begun earlier would fill with the model's loading
+        while !stopping() && self.take() == 0 {
+            std::thread::sleep(CONTEXT_POLL);
+        }
+        while !stopping() {
+            let (image, size) = match self.sampler.begin(self.group) {
+                Ok(session) => session,
+                Err(why) => {
+                    eprintln!("vulkan profile counters: stopped ({why})");
+                    return;
+                }
+            };
+            let began = std::time::Instant::now();
+            while !stopping() && began.elapsed().as_nanos() < u128::from(CONTEXT_SPAN_NS) {
+                std::thread::sleep(CONTEXT_POLL);
+            }
+            match self.sampler.finish(self.group, image, size) {
+                Ok(samples) => {
+                    self.read += samples.len() as u64;
+                    self.pending.extend(samples);
+                }
+                Err(why) => {
+                    eprintln!("vulkan profile counters: stopped ({why})");
+                    return;
+                }
+            }
+            self.take();
+            self.attribute();
+            self.sessions += 1;
+            if self.sessions >= CONTEXT_PRINT_SESSIONS {
+                self.print();
+            }
+        }
+        self.take();
+        self.attribute();
+        self.print();
+    }
+
+    // the dispatches noted since the last take, and how many
+    fn take(&mut self) -> usize {
+        let mut noted = self
+            .noted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let taken = noted.intervals.len();
+        self.intervals.append(&mut noted.intervals);
+        self.last_end = noted.last_end;
+        if self.keys.len() < noted.keys.len() {
+            self.keys.extend_from_slice(&noted.keys[self.keys.len()..]);
+            self.sums.resize(
+                self.keys.len(),
+                vec![(0.0, 0.0, 0); self.sampler.metrics.len()],
+            );
+        }
+        taken
+    }
+
+    // each pending sample whose span every noted dispatch has passed, to the key covering it, if one does
+    fn attribute(&mut self) {
+        self.intervals.sort_unstable_by_key(|i| i.0);
+        let last_end = self.last_end;
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|s| s.end != 0 && s.end <= last_end);
+        self.pending = waiting;
+        let metrics = &self.sampler.groups[self.group].metrics;
+        // led by ISSUE, a sample issuing next to nothing is the GPU idle inside a dispatch's interval (a wait)
+        let led = metrics.first() == Some(&0);
+        let issue_rate = |s: &Timed| s.values[0] / s.end.saturating_sub(s.start).max(1) as f64;
+        let busiest = if led {
+            ready.iter().map(issue_rate).fold(0.0, f64::max)
+        } else {
+            0.0
+        };
+        for sample in ready {
+            // the first sample of a session holds what ran before its first trigger
+            if sample.start == 0
+                || sample.end <= sample.start
+                || (led && issue_rate(&sample) < IDLE_ISSUE_SHARE * busiest)
+            {
+                continue;
+            }
+            let from = self
+                .intervals
+                .partition_point(|i| i.0 < sample.start.saturating_sub(CONTEXT_SPAN_NS));
+            let Some(key) = pure_key(&self.intervals[from..], sample.start, sample.end) else {
+                continue;
+            };
+            let span = (sample.end - sample.start) as f64;
+            self.pure += 1;
+            for (k, &m) in metrics.iter().enumerate() {
+                let sum = &mut self.sums[key][m];
+                sum.0 += sample.values[k];
+                sum.1 += span;
+                sum.2 += 1;
+            }
+        }
+        let oldest = self
+            .pending
+            .iter()
+            .map(|s| s.start)
+            .min()
+            .unwrap_or(self.last_end);
+        self.intervals
+            .retain(|i| i.1.saturating_add(CONTEXT_SPAN_NS) >= oldest);
+    }
+
+    // each kernel and shape's counters over its pure samples since the last print, most sampled first
+    fn print(&mut self) {
+        if self.pure == 0 {
+            return;
+        }
+        let metrics = &self.sampler.groups[self.group].metrics;
+        let mut rows: Vec<(usize, u64)> = self
+            .sums
+            .iter()
+            .enumerate()
+            .map(|(key, sums)| (key, sums[metrics[0]].2))
+            .filter(|r| r.1 > 0)
+            .collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.1));
+        eprintln!(
+            "vulkan counters in context: {} of {} samples ({} us apart) inside one kernel and shape's dispatches; \
+             shares of peak averaged, counts per us of the samples",
+            self.pure,
+            self.read,
+            SAMPLE_INTERVAL_NS / 1000,
+        );
+        for &(key, samples) in rows.iter().take(CONTEXT_ROWS) {
+            let sums = &self.sums[key];
+            let mut line = format!(
+                "  {:<34} {:<36} {samples:>6} samples:",
+                self.keys[key].0, self.keys[key].1
+            );
+            for &m in metrics {
+                let (total, ns, count) = sums[m];
+                let name = self.sampler.metrics[m].name;
+                let label = metric_label(name);
+                if SHARES.iter().any(|s| s.1 == name) {
+                    line.push_str(&format!(" {label} {:.0}%", total / count as f64));
+                } else {
+                    line.push_str(&format!(" {label} {:.0}/us", total / ns * 1e3));
+                }
+            }
+            eprintln!("{line}");
+        }
+        for sums in &mut self.sums {
+            sums.fill((0.0, 0.0, 0));
+        }
+        self.pure = 0;
+        self.read = 0;
+        self.sessions = 0;
+    }
+}
+
+// one sample: its group's metric values and its span on the GPU clock
+struct Timed {
+    values: Vec<f64>,
+    start: u64,
+    end: u64,
+}
 
 struct GroupRead {
     busy: usize,
@@ -944,9 +1332,94 @@ mod tests {
         assert_eq!(BeginSession::new().struct_size, 68);
         assert_eq!(Decode::new().struct_size, 88);
         assert_eq!(Evaluate::new().struct_size, 96);
+        assert_eq!(SampleTime::new().struct_size, 48);
         assert_eq!(EVAL_REQUEST_SIZE, 12);
         assert_eq!(RAW_REQUEST_SIZE, 26);
         assert_eq!(IMAGE_OPTIONS_SIZE, 32);
+    }
+
+    // the sampler's clock and Vulkan's timestamps: a timestamp written between two reads of the sampler's clock falls
+    // between them where the two are one clock
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn the_sampler_and_vulkan_timestamps_share_a_clock() -> Result<()> {
+        let device = match crate::Device::new() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        let sampler = match Sampler::open(&device) {
+            Ok(sampler) => sampler,
+            Err(why) => {
+                eprintln!("skipping: {why}");
+                return Ok(());
+            }
+        };
+        for (g, group) in sampler.groups.iter().enumerate() {
+            let names: Vec<&str> = group
+                .metrics
+                .iter()
+                .map(|&m| sampler.metrics[m].name)
+                .collect();
+            eprintln!("group {g}: {}", names.join(", "));
+        }
+        let timer = crate::Timer::new(&device, 1)?;
+        let ns_per_tick = f64::from(device.properties().limits.timestamp_period);
+        let mut sampler = sampler;
+        let (image, image_size) = sampler.begin(0).map_err(crate::Error::Invalid)?;
+        let probe = |sampler: &Sampler| -> Result<()> {
+            for _ in 0..3 {
+                let before = sampler.gpu_timestamp().map_err(crate::Error::Invalid)?;
+                device.submit(|r| {
+                    r.reset_timer(&timer);
+                    r.mark(&timer, 0);
+                    Ok(())
+                })?;
+                device.synchronize()?;
+                let after = sampler.gpu_timestamp().map_err(crate::Error::Invalid)?;
+                let stamp = (timer.ticks()?[0] as f64 * ns_per_tick) as u64;
+                eprintln!(
+                    "sampler {before} .. {after} ({} ns apart), vulkan {stamp} ({} ns after the first read)",
+                    after - before,
+                    stamp as i128 - before as i128
+                );
+                assert!((before..=after).contains(&stamp));
+            }
+            Ok(())
+        };
+        let probed = probe(&sampler);
+        sampler
+            .finish(0, image, image_size)
+            .map_err(crate::Error::Invalid)?;
+        probed
+    }
+
+    // a sample is a key's only where that key fills it: idle time or another key's dispatches (another stream's,
+    // overlapping) past a fifth of it leave it unattributed
+    #[test]
+    fn a_sample_goes_to_the_key_that_fills_it() {
+        let one_stream = [(0, 50, 0), (50, 100, 1), (100, 190, 1), (190, 200, 2)];
+        assert_eq!(pure_key(&one_stream, 50, 150), Some(1));
+        assert_eq!(
+            pure_key(&one_stream, 100, 200),
+            Some(1),
+            "key 2's tenth leaves key 1 the sample"
+        );
+        assert_eq!(
+            pure_key(&one_stream, 20, 120),
+            None,
+            "split between keys 0 and 1"
+        );
+        assert_eq!(pure_key(&one_stream, 150, 300), None, "mostly idle");
+        assert_eq!(pure_key(&one_stream, 400, 500), None);
+        let two_streams = [(50, 100, 1), (100, 190, 1), (120, 180, 3)];
+        assert_eq!(
+            pure_key(&two_streams, 100, 190),
+            None,
+            "key 3 overlaps on another stream"
+        );
     }
 
     #[test]
