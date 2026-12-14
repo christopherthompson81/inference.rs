@@ -7,6 +7,7 @@
 #define NO_OFFSET
 #define SPLIT_HALVES 0
 const uint IQ4_KS_GROUP = 16;
+#define ROW_GROUP IQ4_KS_GROUP
 // a block's u16s in a group: the rows' scale bytes, then their nibbles
 const uint IQ4_KS_BLOCK_U16 = IQ4_KS_GROUP / 2 + IQ4_KS_GROUP * 8;
 // the second table's shift, a byte a value (no value reaches a carry: the first half's largest is 113)

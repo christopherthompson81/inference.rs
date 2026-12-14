@@ -1,5 +1,10 @@
 #include "block_at.glsl"
 
+// rows a type's layout interleaves (its `*_int8.glsl` defines it where more than one): a copy takes whole groups
+#ifndef ROW_GROUP
+#define ROW_GROUP 1u
+#endif
+
 void main() {
 #ifdef TYPE_SHARED_INIT
     // the block type's lookup tables into shared memory, before any thread can leave
@@ -40,11 +45,14 @@ void main() {
         uint into = dst[slot];
         if (into != SKIP_ROUTE) {
             // this workgroup's rows copied raw into the slot, then read back from there: the bus crossed once (the GPU
-            // keeps no host memory in its caches); no other route of the step reads the slot, so none of it is cached
-            uint row_u16 = pc.expert_u16 / pc.rows;
-            uint count = (min(row0 + ROWS, pc.rows) - row0) * row_u16;
-            uint from = w_expert + row0 * row_u16;
-            uint to = pc.w_base + into * pc.expert_u16 + row0 * row_u16;
+            // keeps no host memory in its caches); no other route of the step reads the slot, so none of it is cached.
+            // Whole layout groups (IQ4_KS interleaves 16 rows): a neighbour copying the same group writes the same bytes
+            uint groups = (pc.rows + ROW_GROUP - 1) / ROW_GROUP;
+            uint group_u16 = pc.expert_u16 / groups;
+            uint first = row0 / ROW_GROUP;
+            uint count = (min((row0 + ROWS + ROW_GROUP - 1) / ROW_GROUP, groups) - first) * group_u16;
+            uint from = w_expert + first * group_u16;
+            uint to = pc.w_base + into * pc.expert_u16 + first * group_u16;
             for (uint i = tid; i < count; i += THREADS) {
                 wc[to + i] = w2[from + i];
             }
