@@ -280,7 +280,7 @@ pub use request::{
     ControlVectorRequest, DetokenizationRequest, DiarizationProgressHook, FINISH_REASON_CANCELED,
     FINISH_REASON_LENGTH, ImageGenerationResponseFormat, JointDecisionRequest, LlguidanceGrammar,
     MessageContent, NormalRequest, ReasoningEffort, RequantizeRequest, Request,
-    RequestCancellation, RequestMessage, SearchContextSize, TokenizationRequest,
+    RequestCancellation, RequestMessage, SearchContextSize, TeacherForcing, TokenizationRequest,
     TranscriptionProgressHook, TranscriptionStreamOp, TranscriptionStreamRequest,
     TranscriptionStreamUpdate, WebSearchContentType, WebSearchFilters, WebSearchImageSettings,
     WebSearchOptions, WebSearchReturnTokenBudget, WebSearchUserLocation, WordTimestampsRequest,

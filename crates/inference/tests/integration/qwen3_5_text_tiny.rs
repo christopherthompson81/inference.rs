@@ -139,6 +139,7 @@ async fn first_row_logits(model: &Model, prompt: &[u32]) -> anyhow::Result<Vec<f
         .prompt_logits(PromptLogitsRequest {
             reference: None,
             record_from: None,
+            decode_from: None,
             model: None,
             prompt: PromptInput::Tokens(prompt.to_vec()),
             output: LogitsOutput::Logits,
@@ -230,6 +231,7 @@ async fn a_paged_cache_smaller_than_the_model_caps_its_listed_length() -> anyhow
         .prompt_logits(PromptLogitsRequest {
             reference: None,
             record_from: None,
+            decode_from: None,
             model: None,
             prompt,
             output: LogitsOutput::Logits,
@@ -258,6 +260,7 @@ async fn a_decision_head_replaces_the_vocabulary_logits() -> anyhow::Result<()> 
         .prompt_logits(PromptLogitsRequest {
             reference: None,
             record_from: None,
+            decode_from: None,
             model: None,
             prompt: PromptInput::Tokens(PROMPT.to_vec()),
             output: LogitsOutput::Logits,
@@ -288,6 +291,7 @@ async fn a_joint_head_returns_the_hidden_states() -> anyhow::Result<()> {
         .prompt_logits(PromptLogitsRequest {
             reference: None,
             record_from: None,
+            decode_from: None,
             model: None,
             prompt: PromptInput::Tokens(PROMPT.to_vec()),
             output: LogitsOutput::Logits,

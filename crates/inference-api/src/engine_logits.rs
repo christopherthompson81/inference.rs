@@ -8,6 +8,7 @@ use inference_core::logits_reference::{
 };
 use inference_core::{
     InferenceRs, ModelCategory, NormalRequest, Request, RequestMessage, Response, SamplingParams,
+    TeacherForcing,
 };
 use inference_tensor::{DType, Device, Tensor};
 use serde::Serialize;
@@ -68,6 +69,10 @@ pub struct PromptLogitsRequest {
     /// `records`, a slice at a time where the logits are computed; Rust callers only.
     #[serde(skip)]
     pub record_from: Option<usize>,
+    /// Scores the rows from this one on through decode steps instead: the prompt's tokens before it prefill, then
+    /// each later token is fed one a step as generation feeds its sampled ones (teacher forcing); Rust callers only.
+    #[serde(skip)]
+    pub decode_from: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -142,6 +147,20 @@ pub(crate) async fn prompt_logits(
         )));
     }
 
+    if let Some(from) = request.decode_from {
+        if request.output != LogitsOutput::Logprobs || !request.audio.is_empty() {
+            return Err(ApiError::invalid_request(
+                "decode scoring returns log-probabilities of a text prompt",
+            ));
+        }
+        let scorer = ReferenceScorer::new(
+            tokens.clone(),
+            request.reference.take(),
+            request.record_from,
+        )
+        .from_row(from);
+        return decode_logits(state, model, tokens, scorer, from).await;
+    }
     let mut audios = Vec::with_capacity(request.audio.len());
     for source in &request.audio {
         audios.push(
@@ -243,6 +262,93 @@ pub(crate) async fn prompt_logits(
         let message = error.to_string();
         InferenceRs::maybe_log_error(state.clone(), &ModelErrorMessage(message.clone()));
         ApiError::model_failure(&message)
+    })
+}
+
+// `decode_from`: the rows from `from` on scored as decode steps compute them, the given tokens fed in place of sampled
+async fn decode_logits(
+    state: &SharedInferenceRsState,
+    model: Option<&str>,
+    tokens: Vec<u32>,
+    scorer: ReferenceScorer,
+    from: usize,
+) -> Result<PromptLogits, ApiError> {
+    if from == 0 || from + 1 >= tokens.len() {
+        return Err(ApiError::invalid_request(format!(
+            "decode scoring from row {from} of a {}-token prompt leaves no prompt or no decode step",
+            tokens.len()
+        )));
+    }
+    let scorer = Arc::new(scorer);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let sampling = SamplingParams {
+        max_len: Some(tokens.len() - from),
+        ignore_eos: true,
+        ..SamplingParams::deterministic()
+    };
+    let mut normal = NormalRequest::new_simple(
+        RequestMessage::CompletionTokens(tokens[..from].to_vec()),
+        sampling,
+        tx,
+        state.next_request_id(),
+        None,
+        None,
+    );
+    normal.teacher = Some(TeacherForcing {
+        tokens: tokens[from..].to_vec(),
+        scorer: RowScorerHandle(scorer.clone() as Arc<dyn RowScorer>),
+    });
+    send_request_with_model(state, Request::Normal(Box::new(normal)), model)
+        .await
+        .map_err(|error| ApiError::from_error(&error, ApiErrorKind::Internal))?;
+    loop {
+        match rx.recv().await {
+            Some(Response::CompletionDone(_)) => break,
+            Some(Response::CompletionChunk(_)) => {}
+            Some(Response::ValidationError(error)) => {
+                return Err(ApiError::from_error(
+                    error.as_ref(),
+                    ApiErrorKind::InvalidRequest,
+                ));
+            }
+            Some(Response::InternalError(error)) => {
+                InferenceRs::maybe_log_error(state.clone(), error.as_ref());
+                return Err(ApiError::from_error(error.as_ref(), ApiErrorKind::Internal));
+            }
+            Some(Response::CompletionModelError(message, _)) => {
+                InferenceRs::maybe_log_error(state.clone(), &ModelErrorMessage(message.clone()));
+                return Err(ApiError::model_failure(&message));
+            }
+            _ => {
+                return Err(ApiError::new(
+                    ApiErrorKind::Internal,
+                    SCORING_FAILED,
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+    let Some(rows) = scorer.finish() else {
+        return Err(ApiError::model_failure(
+            "the decode steps did not score every row",
+        ));
+    };
+    if rows.logprobs.iter().flatten().any(|lp| !lp.is_finite()) {
+        let message = "the model's logits are not finite".to_string();
+        InferenceRs::maybe_log_error(state.clone(), &ModelErrorMessage(message.clone()));
+        return Err(ApiError::model_failure(&message));
+    }
+    // token_logprobs[i] scores token i, which row i - 1 predicts: none before the first decode row's
+    Ok(PromptLogits {
+        tokens,
+        vocab_size: rows.vocab,
+        token_logprobs: std::iter::repeat_n(None, from + 1)
+            .chain(rows.logprobs)
+            .collect(),
+        logits: None,
+        divergence: rows.divergence,
+        records: rows.records,
     })
 }
 

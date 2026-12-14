@@ -1396,3 +1396,64 @@ work started.
    for built pipelines).
 4. A per-category report (matmuls, attention, elementwise), plus a script that reads nsys kernel times by shape for
    the CUDA side.
+
+## Run 40 - 2026-12-13 21:32
+
+**Question:** #1247's open item "decode-path KLD (decode steps teacher-forced, logits against the base)". Decode
+fusions (#1252, #1253), the pair matvec (#1255) and split sums reorder decode arithmetic, checked so far by greedy
+identity only. `sliding_window_kv_investigation.md` Runs 24-26 approximated decode precision by routing prompt
+matmuls through the decode matvec (`TEMP_ALL_MATVEC`), not by running decode.
+
+**Change:** a request can carry `TeacherForcing` (tokens and a row scorer). Each step's logits row goes to the scorer
+on the device, then the given token is fed in place of a sampled one; device sampling and the lookahead turn off for
+such a sequence (`token_sampling_plan`). `PromptLogitsRequest::decode_from` prefills the prompt before that row and
+scores every later row from a decode step; `quantize kld --resident --decode` scores a base that way over a paged
+cache. The tiny Llama test writes a reference from the prompt pass and scores it through decode steps: rounding only.
+Break probe: scoring the prompt's last row as the first decode row (rows one off) gives KLD 0.4-2.7 and fails it.
+
+**Run:** Gemma 4 12B QAT q4_0 against `base1k_f32cache.bin` (24 chunks of 1024, 12,264 scored rows), `--pa-cache-type
+auto`, CLI built `cuda,vulkan` at this branch (master f60d711b1 + the change):
+
+| device, path | mean KLD | median | p99 | same top | PPL | wall |
+|---|---|---|---|---|---|---|
+| Vulkan, prompt | 0.00873 | 0.00006 | 0.1014 | 98.34% | 436.78 | 192 s (beside a lint build) |
+| Vulkan, decode steps | 0.00772 | 0.00005 | 0.0899 | 98.39% | 436.22 | 446 s |
+| CUDA, prompt | 0.00763 | 0.00009 | 0.0520 | 98.61% | 440.23 | 21 s |
+| CUDA, decode steps | 0.00509 | 0.00008 | 0.0457 | 98.72% | 440.37 | 160 s |
+
+- Decode is as precise as the prompt path on both backends, and where Runs 26-27 put it with residual activations
+  (~0.006-0.007): the decode fusions and the pair matvec cost nothing measurable.
+- Vulkan's prompt KLD reads 0.0087 here against 0.0051 "Vulkan shipped" in sliding-window Run 22 (2026-12-12, same
+  base). Not yet explained: the prompt path may have moved since (the Q4_0 two-block reads, the fusions are decode
+  only), or Run 22 ran another cache type. Worth a bisect before blaming a change.
+- Cost: 12K teacher-forced steps take 2.5-7.5 min (host sampling, no lookahead), so a decode KLD fits a PR check on a
+  model that fits in VRAM.
+
+**Next:** bisect the Vulkan prompt KLD between Run 22's binary and now; Qwen4 (offloaded MoE) decode KLD.
+
+## Run 41 - 2026-12-13 21:51
+
+**Question:** Qwen4 35B-A3B decode KLD, offloaded as it is served. Correction to Run 40's "Qwen4's GGUFs don't fit the
+3090": they don't fit whole, but the resident scorer loads them as `serve` does, experts offloaded to the planner's
+cache. The first try failed only because `quantize kld -m` took one GGUF file ("1 GGUF shards were supplied, but split
+metadata declares 2"); it now takes a split GGUF's shards `;`-separated, as `-f` does.
+
+**Run:** UD-Q5_K_S (two shards) against `llama-bf16-wikib-c512-ch40.kld` (llama.cpp's BF16 logits, 40 chunks of 512,
+10,200 scored rows), the planner's default offload on each backend:
+
+| device, path | mean KLD | median | p99 | same top | PPL (base 7.5550) | wall |
+|---|---|---|---|---|---|---|
+| Vulkan, prompt | 0.03640 | 0.01170 | 0.4219 | 92.35% | 7.5541 | 148 s |
+| Vulkan, decode steps | 0.05559 | 0.01953 | 0.5886 | 90.98% | 7.6317 | 303 s |
+| CUDA, prompt | 0.04060 | 0.01368 | 0.4804 | 92.30% | 7.5833 | 42 s |
+| CUDA, decode steps | 0.05588 | 0.01993 | 0.5856 | 90.56% | 7.5971 | 122 s |
+
+- Qwen4's decode is ~0.017 KLD (40-50%) further from BF16 than its prompt pass, on both backends alike, and loses
+  1.4-1.7 points of top-token agreement. Gemma 4's (Run 40) wasn't, but Gemma 4 decodes with residual activations
+  (sliding-window Run 27); Qwen4's loader doesn't set `residual_activations`, so its decode matvecs read q8_1
+  activations, the floor sliding-window Runs 24-25 measured at ~0.1 on Gemma 4. Likeliest cause; not yet shown.
+- Both backends agree, so it isn't one backend's kernel. Prompt-only KLD (every recipe comparison so far) understates
+  what generation sees for this model.
+
+**Next:** the same runs with residual activations on for Qwen4 (`--residual-activations true`, which `quantize kld`
+doesn't expose yet), and their decode cost.

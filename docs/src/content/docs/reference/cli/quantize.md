@@ -328,7 +328,7 @@ inference quantize kld [OPTIONS] --model-id <MODEL_ID> --kld-base <KLD_BASE>
 
 | Option | Default | Description |
 |---|---|---|
-| `-m, --model-id <MODEL_ID>` | required | Hugging Face model ID, local model directory or GGUF file |
+| `-m, --model-id <MODEL_ID>` | required | Hugging Face model ID, local model directory or GGUF file (a split one's shards `;`-separated) |
 | `--kld-base <KLD_BASE>` | required | The llama-perplexity KL divergence base to score against, or with `--text` the base to write |
 | `--text <TEXT>` |  | Write `--kld-base` from this model over this text (special tokens parsed, as a chat template writes them), in llama-perplexity's format, instead of scoring against it |
 | `--ctx <CTX>` | `512` | With `--text`, the tokens a chunk (each chunk's second half is recorded) |
@@ -336,4 +336,5 @@ inference quantize kld [OPTIONS] --model-id <MODEL_ID> --kld-base <KLD_BASE>
 | `--resident` | `false` | Load the model whole onto its device and score through it, for a model that fits and the streamed load cannot run a layer at a time (a looped core) |
 | `--pa-cache-type <CACHE_TYPE>` |  | With `--resident`, score through a paged KV cache of this storage (`q8`, `f8e4m3`, ...), sized for one chunk, to measure what the cache's quantization costs |
 | `--device <DEVICE>` |  | With `--resident`, the device to score on (`cuda:N`, `vulkan:N`, ...) [default: the best available] |
+| `--decode` | `false` | With `--resident`, score the base's rows through decode steps over a paged cache, each token fed one at a time as generation feeds its sampled ones (teacher forcing), instead of through one prompt pass: what the decode path's kernels cost |
 
