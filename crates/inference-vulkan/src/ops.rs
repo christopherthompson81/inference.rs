@@ -3487,7 +3487,8 @@ pub struct PagedDecode<'a> {
 
 /// A paged decode's build and geometry ([`Recorder::decode_plan`]).
 pub(crate) struct DecodePlan<'k> {
-    pub(crate) pipeline: &'k crate::kit::Pipeline,
+    // none where no build takes the shape
+    pub(crate) pipeline: Option<&'k crate::kit::Pipeline>,
     chunk_fits: bool,
     group: usize,
     chunks: usize,
@@ -4084,11 +4085,11 @@ impl Recorder<'_> {
         };
         let kernels = &self.context.kernels;
         let pipeline = if stream {
-            kernels.paged_decode_stream(chunk, wide)
+            Some(kernels.paged_decode_stream(chunk, wide))
         } else if quant_rows && chunk == QUANT_ROWS_SHORT_CHUNK {
-            &kernels.paged_decode_quant_rows_c32
+            Some(&kernels.paged_decode_quant_rows_c32)
         } else if quant_rows {
-            &kernels.paged_decode_quant_rows
+            Some(&kernels.paged_decode_quant_rows)
         } else {
             kernels.paged_decode(s)
         };
@@ -4120,9 +4121,14 @@ impl Recorder<'_> {
             head_splits,
             stream_rejection,
         } = self.decode_plan(op, stream_chunk);
-        let pipeline = variant.unwrap_or(pipeline);
-        if !chunk_fits
-            || s.head_size == 0
+        let pipeline = variant.or(pipeline);
+        let Some(pipeline) = pipeline.filter(|_| chunk_fits) else {
+            return Err(Error::Invalid(format!(
+                "no paged decode build for head size {} over this cache (positions a workgroup fitting it)",
+                s.head_size
+            )));
+        };
+        if s.head_size == 0
             || (s.head_size > MAX_PAGED_WIDE_HEAD && !head_512)
             || !(PAGED_THREADS.is_multiple_of(s.head_size) || head_512)
             || !s.readable()
