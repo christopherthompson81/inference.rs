@@ -122,8 +122,8 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn token_window(&self) -> Option<usize> {
         None
     }
-    /// Whether Vulkan replays this model's decode steps from a capture by default (the model was measured and checked
-    /// under replay); `INFERENCE_VULKAN_REPLAY` overrides it either way.
+    /// Whether Vulkan replays this model's decode steps from a capture by default (the model was measured, and checked
+    /// with `scripts/vulkan_replay_check.py`); `INFERENCE_VULKAN_REPLAY` overrides it either way.
     fn replays_vulkan_decode(&self) -> bool {
         false
     }

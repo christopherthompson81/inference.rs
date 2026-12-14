@@ -1501,3 +1501,44 @@ Level with #1261's hand-timed 566 / 958 / 99 us (int8) and 678 / 1231 / 144 (cm2
 
 **Verdict:** the family now takes `diagnose` (stub probes through defines) and `compare` (alternated, checked,
 mutants) in one call each. Not covered: the expert (`moe_*`) builds, whose routing tables need their own fixture.
+
+## Run 43 - 2026-12-14 00:26
+
+**Question:** #1247's replay opt-in check: a model's replayed decode against its eager decode (tokens and logits),
+run before `replays_vulkan_decode` turns replay on for it. Until now this was greedy chat output compared by hand
+(vulkan backend Run 114 for dense Gemma 4).
+
+**Tool:** `scripts/vulkan_replay_check.py -- <serve args>` serves the model under `INFERENCE_VULKAN_REPLAY=0` then
+`=1` and sends both the same greedy completions, 256 tokens each:
+- without logprobs (device sampling, so the one-token lookahead replays ahead): the text;
+- with top-5 logprobs (each step back on the host first): every step's token and logprobs.
+
+Three prompt lengths (120, 1500 and 6000 characters of `--text`, README.md by default), each alone and as 3 rows of one
+request (`n`). Tokens must match; logprobs within 1e-3 nats. The server now counts decode captures and replayed steps
+(`inference_vulkan_decode_{captures,replays}_total` on `/metrics`). The check fails when the eager server replayed, or
+when the replayed one replayed nothing (a model that cannot replay would otherwise pass unchecked).
+
+**Findings while building it:**
+- Concurrent separate requests are not comparable: eager against eager (`--control`) differed by 0.77 nats on
+  Gemma 4 12B, since which steps the requests share depends on arrival time, and a step's logits move with its rows.
+  Batches therefore come from one request's `n` rows, which the scheduler adds together. Rows of one batch at different
+  positions stay unchecked for that reason.
+- `n` > 1 failed on Gemma 4 12B (Vulkan, Q4_0) with HTTP 500, "input tensor is not contiguous": equal-length rows cut to
+  their last token (`LogitsSelection::Decode`, `narrow` on dim 1) are a strided view past one row, and the quantized
+  head's matmul takes contiguous input only. The cut is now made contiguous (unit test
+  `equal_rows_cut_to_their_last_token_are_contiguous`).
+- Break probe: with the replay's host-input write skipped (positions stale), the check fails at step 1 of the
+  6000-character prompt, alone and in every batch row.
+
+**Results** (both checks pass, eager control 0 nats as well):
+
+| model | captures | replayed steps | largest logprob difference | tokens |
+|---|---|---|---|---|
+| Gemma 4 12B Q4_0 (replays by default) | 4 | 3056 | 0 | identical |
+| Qwen3.8 27B recipe A (does not) | 4 | 3056 | 0 | identical |
+
+3056 is every decode step: 12 requests (6 of one row, 6 of three sharing their steps) of 255 steps after the prompt
+pass make 3060, less the 4 that ran as captures.
+
+**Next:** Qwen3.8 27B (the Qwen3.5 layout without QSA) passes the correctness half of the opt-in. Its replayed requests
+ran no faster here (7.4-13.5 s against 7.5-12.6 s eager, one pass each), so opting it in waits on a bench A/B.
