@@ -8,6 +8,9 @@ use inference_tensor::{DType, Result, Tensor};
 
 // captures kept at once: a sequence's table widths step through a few buckets, batches change the rest
 const MAX_ENTRIES: usize = 16;
+/// Decode steps captured, and steps replayed from a capture (`/metrics`; `scripts/vulkan_replay_check.py` reads them).
+const CAPTURES_METRIC: &str = "inference_vulkan_decode_captures_total";
+const REPLAYS_METRIC: &str = "inference_vulkan_decode_replays_total";
 
 /// A decode step's attention metadata built on the host from its rows, with its positions: what a replay writes into its
 /// capture's inputs, without device tensors made and copied for each.
@@ -233,6 +236,7 @@ impl VulkanDecodeReplay {
             (hooks.before)()?;
         }
         inference_tensor::vulkan::replay(&entry.capture)?;
+        metrics::counter!(REPLAYS_METRIC).increment(1);
         {
             let _hooks = inference_tensor::vulkan::host_span("replay model hooks");
             (hooks.after)(entry.serial)?;
@@ -286,6 +290,7 @@ impl VulkanDecodeReplay {
         let logits = forward(&input_ids, &meta);
         let capture = inference_tensor::vulkan::end_capture(device);
         let (logits, capture) = (logits?, capture?);
+        metrics::counter!(CAPTURES_METRIC).increment(1);
         tracing::debug!(
             "Captured a Vulkan decode step: {} dispatches, inputs {:?}",
             capture.dispatches(),

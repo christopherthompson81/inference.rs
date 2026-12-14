@@ -809,7 +809,8 @@ impl LogitsSelection {
                 if *start == 0 && *len == seq_len {
                     Ok(logits.clone())
                 } else {
-                    logits.narrow(1, *start, *len)
+                    // past one row the cut is strided, and a quantized head's matmul takes contiguous rows only
+                    logits.narrow(1, *start, *len)?.contiguous()
                 }
             }
             Self::Indices {
@@ -914,6 +915,20 @@ mod tests {
         assert_eq!(tokens, vec![(vec![6, 7, 8, 9, 10], 2), (vec![4, 5, 6], 0)]);
         // a row with one token too few for the step
         assert!(window.decode_rows(2, 4).is_none());
+    }
+
+    // equal-length prompt rows (a request's `n` choices) cut to their last token come out contiguous, as a quantized
+    // head's matmul needs
+    #[test]
+    fn equal_rows_cut_to_their_last_token_are_contiguous() -> Result<()> {
+        let hidden = Tensor::arange(0f32, 24.0, &Device::Cpu)?.reshape((3, 4, 2))?;
+        let selected = extract_logits(&hidden, vec![(3, 1); 3])?;
+        assert!(selected.is_contiguous());
+        assert_eq!(
+            selected.flatten_all()?.to_vec1::<f32>()?,
+            vec![6.0, 7.0, 14.0, 15.0, 22.0, 23.0]
+        );
+        Ok(())
     }
 
     #[test]
