@@ -379,13 +379,13 @@ kernels! {
     paged_decode_quant_rows: PAGED_DECODE_QUANT_ROWS, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_quant_rows_c32: PAGED_DECODE_QUANT_ROWS_C32, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_h512: PAGED_DECODE_H512, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
-    paged_decode_stream_f16: PAGED_DECODE_STREAM_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
-    paged_decode_stream_c64_f16: PAGED_DECODE_STREAM_C64_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
-    paged_decode_stream_c32_f16: PAGED_DECODE_STREAM_C32_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
-    paged_decode_stream_wide_f16: PAGED_DECODE_STREAM_WIDE_C128_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
-    paged_decode_stream_wide_c64_f16: PAGED_DECODE_STREAM_WIDE_C64_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
-    paged_decode_stream_wide_c32_f16: PAGED_DECODE_STREAM_WIDE_C32_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
-    paged_decode_stream_wide_c16_f16: PAGED_DECODE_STREAM_WIDE_C16_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
+    paged_decode_stream_f16: PAGED_DECODE_STREAM_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES, 128;
+    paged_decode_stream_c64_f16: PAGED_DECODE_STREAM_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES, 64;
+    paged_decode_stream_c32_f16: PAGED_DECODE_STREAM_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES, 32;
+    paged_decode_stream_wide_f16: PAGED_DECODE_STREAM_WIDE_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES, 128;
+    paged_decode_stream_wide_c64_f16: PAGED_DECODE_STREAM_WIDE_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES, 64;
+    paged_decode_stream_wide_c32_f16: PAGED_DECODE_STREAM_WIDE_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES, 32;
+    paged_decode_stream_wide_c16_f16: PAGED_DECODE_STREAM_WIDE_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES, 16;
     paged_decode_h512_quant: PAGED_DECODE_H512_QUANT, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_cache_write_quant: PAGED_CACHE_WRITE_QUANT, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_QUANT_PUSH_BYTES;
     hadamard_32: HADAMARD_32, ops::HADAMARD_BINDINGS, ops::HADAMARD_PUSH_BYTES;
@@ -7297,33 +7297,23 @@ mod tests {
             partials: &partials,
             out: &out,
         };
-        let shaders = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
         for build in [
-            "paged_decode_stream_c32_f16",
-            "paged_decode_stream_wide_c32_f16",
+            &context.kernels.paged_decode_stream_c32_f16,
+            &context.kernels.paged_decode_stream_wide_c32_f16,
         ] {
-            let source = shaders.join(format!("{build}.comp"));
             let subject = crate::kit::Subject {
-                source: &source,
-                target: crate::kit::Target::default(),
-                subgroup: None,
-                constants: &[],
-                defines: &[],
-                bindings: ops::PAGED_DECODE_BINDINGS,
-                push_bytes: ops::PAGED_DECODE_PUSH_BYTES,
                 bytes: 2 * cache_bytes,
-                traffic: 0,
-                macs: 0,
                 warmup: 10,
                 reps: 50,
-                work_probes: &[],
+                ..crate::kit::Subject::shipped(build)
+                    .ok_or_else(|| Error::Invalid(format!("{} has no source", build.name())))?
             };
             let diagnosis = bench.diagnose(&subject, |raw, pipeline, _| {
                 context
                     .wrap(raw)
                     .paged_decode_at(&op, Some(CHUNK), Some(pipeline))
             })?;
-            println!("{build}:\n{diagnosis}");
+            println!("{}:\n{diagnosis}", build.name());
         }
         Ok(())
     }
