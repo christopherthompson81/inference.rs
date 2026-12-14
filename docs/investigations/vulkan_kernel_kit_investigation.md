@@ -1840,4 +1840,6 @@ the one place that picks a build. Two tests share one reference:
 **Item 13 status:** every multi-build family now has an every-build test: dense and expert prompt matmuls (Runs
 45-46), every matvec family (Runs 49-50), and decode and prompt attention.
 
-**Open:** delete the two unreachable decode builds, or keep them for a future shape?
+**Follow-up:** both unreachable decode builds deleted. `paged_decode` now returns no build for an f16 cache past
+128-wide heads, and the op refuses such a shape rather than falling back. The decode test now requires every build
+to be picked.

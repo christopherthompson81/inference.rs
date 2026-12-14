@@ -371,12 +371,10 @@ kernels! {
     paged_prefill_h256_quant: PAGED_PREFILL_H256_QUANT, ops::PAGED_PREFILL_BINDINGS, ops::PAGED_PREFILL_PUSH_BYTES;
     paged_decode_quant: PAGED_DECODE_QUANT, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_h256: PAGED_DECODE_H256, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
-    paged_decode_h256_f16: PAGED_DECODE_H256_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_h256_quant: PAGED_DECODE_H256_QUANT, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_quant_rows: PAGED_DECODE_QUANT_ROWS, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_quant_rows_c32: PAGED_DECODE_QUANT_ROWS_C32, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_h512: PAGED_DECODE_H512, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
-    paged_decode_h512_f16: PAGED_DECODE_H512_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_stream_f16: PAGED_DECODE_STREAM_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_stream_c64_f16: PAGED_DECODE_STREAM_C64_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_stream_c32_f16: PAGED_DECODE_STREAM_C32_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
@@ -399,22 +397,23 @@ impl Kernels {
         }
     }
 
-    pub(crate) fn paged_decode(&self, shape: ops::CacheShape) -> &Pipeline {
+    // none for an f16 cache past 128-wide heads: the stream builds take every shape a plain one would
+    pub(crate) fn paged_decode(&self, shape: ops::CacheShape) -> Option<&Pipeline> {
         if shape.head_size > ops::MAX_PAGED_WIDE_HEAD {
             return match (shape.quant.is_some(), shape.f16) {
-                (true, _) => &self.paged_decode_h512_quant,
-                (false, true) => &self.paged_decode_h512_f16,
-                (false, false) => &self.paged_decode_h512,
+                (true, _) => Some(&self.paged_decode_h512_quant),
+                (false, true) => None,
+                (false, false) => Some(&self.paged_decode_h512),
             };
         }
         let wide = shape.head_size > ops::MAX_PAGED_NARROW_HEAD;
         match (shape.quant.is_some(), shape.f16, wide) {
-            (true, _, false) => &self.paged_decode_quant,
-            (true, _, true) => &self.paged_decode_h256_quant,
-            (false, true, false) => &self.paged_decode_f16,
-            (false, true, true) => &self.paged_decode_h256_f16,
-            (false, false, false) => &self.paged_decode,
-            (false, false, true) => &self.paged_decode_h256,
+            (true, _, false) => Some(&self.paged_decode_quant),
+            (true, _, true) => Some(&self.paged_decode_h256_quant),
+            (false, true, false) => Some(&self.paged_decode_f16),
+            (false, true, true) => None,
+            (false, false, false) => Some(&self.paged_decode),
+            (false, false, true) => Some(&self.paged_decode_h256),
         }
     }
 
@@ -5422,8 +5421,6 @@ mod tests {
         // probe (twice the scale) 0.13+
         const TOLERANCE: f64 = 1e-4;
         const F16_STAGED_TOLERANCE: f64 = 5e-4;
-        // f16 caches of 256- and 512-wide heads always take the stream builds: the shapes it turns down these refuse too
-        const UNREACHABLE: [&str; 2] = ["paged_decode_h256_f16", "paged_decode_h512_f16"];
         let max_context = LENS[0];
         let max_blocks = max_context.div_ceil(BLOCK);
         let blocks = LENS.len() * max_blocks;
@@ -5492,7 +5489,7 @@ mod tests {
                             };
                             let mut build = "";
                             let run = context.submit(|r| {
-                                build = r.decode_plan(&op, chunk).pipeline.name();
+                                build = r.decode_plan(&op, chunk).pipeline.map_or("", |p| p.name());
                                 r.paged_decode_at(&op, chunk, None)
                             });
                             // a shape the op refuses, or an override no build of it takes
@@ -5543,7 +5540,7 @@ mod tests {
             "{} decode attention builds over {total} runs",
             picked.len() - 1
         );
-        assert_eq!(missed, UNREACHABLE, "builds no shape picked");
+        assert!(missed.is_empty(), "builds no shape picked: {missed:?}");
         assert!(
             differing.is_empty(),
             "builds off their reference: {differing:#?}"
