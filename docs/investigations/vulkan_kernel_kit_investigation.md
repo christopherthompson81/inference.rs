@@ -2303,3 +2303,67 @@ session.
   presumably the host reading ~20x the timestamps in reap (`Profile::add` per dispatch), since the GPU times match.
 
 **Next:** none for this item. The profile's decode windows are now the steady state the model runs in.
+
+## Run 63 - 2026-12-14 15:51
+
+**Question:** #1247 item 22, the CUDA cross-reference. For one workload, where does Vulkan's GPU time differ from
+CUDA's, by category (matmuls, attention, norms, elementwise...) and then by kernel and shape?
+
+**Change:**
+- **`scripts/vulkan_cuda_cross_reference.py <nsys sqlite> <vulkan log> [--rows N]`.**
+  - CUDA side: kernel launches from an nsys export, grouped by short name and grid/block.
+  - Vulkan side: the `VULKAN_KIT_PROFILE` windows summed by kernel and declared shape.
+  - Both are binned by one ordered regex table, with each category's totals and their ratio; `--rows` lists each
+    side's costliest kernels.
+  - Vulkan's transfer commands get a category of their own (see below).
+- **The kit: the profile prints at exit.** It prints the window since its last print when the process exits holding
+  its device, which the CLI does. Before this, a run's last window (up to 5 s) was lost, so the windows didn't sum to
+  the run. This is an `atexit` handler over the profiled devices (weak references). It `try_lock`s each stream, reaps
+  with a wait, and drops the profile. The `atexit` declaration moved from `counters` to `stream::at_exit`.
+
+**Commands (same session, same bench):**
+- `nsys profile --cuda-graph-trace=node --trace=cuda --export=sqlite -o gemma_cuda inference bench --format gguf
+  -m gemma-4-12b-qat -f gemma-4-12b-it-qat-q4_0.gguf --prompt-len 1024 --gen-len 300`. CUDA: 2152 tok/s prompt, 88.3
+  decode.
+- `VULKAN_KIT_PROFILE=1 inference bench --vulkan ...` (same arguments).
+
+**Check: the same work.** lm_head ran 1206 times on CUDA (`mmvq_gguf_q6_k`) and 1205 on Vulkan (`mat_vecs_q6_k`
+m=262144). The exit window printed (1.2 s, 36K dispatches).
+
+**Finding (Gemma 4 12B q4_0, whole run):**
+
+| Category | CUDA ms | Vulkan ms | Vulkan/CUDA |
+|---|---|---|---|
+| matmul | 12371 | 12899 | 1.04x |
+| norm | 945 | 1199 | 1.27x |
+| attention | 1111 | 1092 | 0.98x |
+| quantize | 463 | 279 | 0.60x |
+| copy (kernels) | 215 | 115 | 0.54x |
+| kv write | 136 | 187 | 1.37x |
+| elementwise | 47 | 173 | 3.72x |
+| other | 16 | 34 | 2.09x |
+| Vulkan transfers | - | 1163 | - |
+
+- **Kernels alone:** CUDA 15302 ms, Vulkan 15977 ms (+4.4%).
+- **Matmuls:**
+  - Fused GLU matvec: 83.1 us against CUDA's 80.7 us.
+  - lm_head: Vulkan 1016 against 1053 us, ahead.
+  - Down projection: Vulkan's `mat_vecs_pair_q4_0` takes 46.4 us a dispatch at 57408 dispatches. CUDA's plain
+    q4_0 matvec takes 29.2 us at 114912. The launches pair differently, so compare the category totals.
+- **Norms:** `qkv_norm_rope` 5.0 us against CUDA's `qkv_rms_norm_rope_positions` 2.5 us (290 against 121 ms). The
+  fused residual + norm (`rms_norm_q8` 7.1 us, CUDA 6.3 us) makes up the rest.
+- **Quantize is cheaper on Vulkan,** partly because CUDA quantizes for each matvec while Vulkan's norms emit q8.
+- **Elementwise:** prompt-only GeluMul/Add, 126 ms more.
+
+**Dead end: Vulkan transfers.** Their 1163 ms aren't comparable. `copy` grid <=1 took 1819 dispatches at 624 us
+each. A transfer's interval runs from the timestamp before it. When it opens a batch (the read-back after a replay),
+that timestamp is the batch's opening top-of-pipe stamp, written as soon as the queue reaches the batch, so the
+interval holds the replay still running ahead of it. Writing the opening stamp at bottom of pipe instead only cut it
+to 456 us, and it serialized batches: prompt fell 1950 -> 660 tok/s. Reverted. The script reports transfers apart
+and prints the kernels-only totals.
+
+**Next:**
+- **Compare per token.** The cross-reference covers prompt and decode together. Running each on its own (`--gen-len`
+  small, or `--prompt-len` small) splits them.
+- **Candidates to port from CUDA (CUDA first):** `qkv_norm_rope` (2x), and the down projection's pairing against
+  CUDA's plain matvec.

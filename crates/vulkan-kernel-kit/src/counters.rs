@@ -1009,10 +1009,6 @@ type ReaderThread = (
 );
 static READER: std::sync::Mutex<Option<ReaderThread>> = std::sync::Mutex::new(None);
 
-unsafe extern "C" {
-    fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
-}
-
 extern "C" fn stop_reader() {
     let reader = READER
         .lock()
@@ -1084,8 +1080,7 @@ impl ContextCounters {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((stop, thread));
         // registered after NvPerf loaded, so it runs before NvPerf's own exit handlers
-        // SAFETY: the callback is a plain function that only joins the reader
-        unsafe { atexit(stop_reader) };
+        crate::stream::at_exit(stop_reader);
         Ok(Self { noted })
     }
 
