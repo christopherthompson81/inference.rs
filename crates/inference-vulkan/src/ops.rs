@@ -3485,6 +3485,18 @@ pub struct PagedDecode<'a> {
     pub out: &'a Arc<Buffer>,
 }
 
+/// A paged decode's build and geometry ([`Recorder::decode_plan`]).
+pub(crate) struct DecodePlan<'k> {
+    pub(crate) pipeline: &'k crate::kit::Pipeline,
+    chunk_fits: bool,
+    group: usize,
+    chunks: usize,
+    head_512: bool,
+    head_splits: usize,
+    // why the stream build was passed over, where a fallback took the decode
+    stream_rejection: Option<String>,
+}
+
 impl PagedDecode<'_> {
     pub fn partials_bytes(
         seqs: usize,
@@ -3663,11 +3675,11 @@ impl Recorder<'_> {
     ) -> Result<()> {
         let s = op.shape;
         let group = op.heads / s.kv_heads.max(1);
-        // the wide build holds a (row, head) in four threads, half the narrow one's rows a workgroup
-        let (lanes, rows_a_group) = if s.head_size > MAX_PAGED_NARROW_HEAD {
-            (PREFILL_WIDE_LANES, PREFILL_ROWS / 2)
+        // the wide build holds a (row, head) in four threads
+        let lanes = if s.head_size > MAX_PAGED_NARROW_HEAD {
+            PREFILL_WIDE_LANES
         } else {
-            (PREFILL_LANES, PREFILL_ROWS)
+            PREFILL_LANES
         };
         // past the scalar kernels' widest heads only the matrix cores' 512-wide build takes a prompt
         let past_scalar = s.head_size > MAX_PAGED_WIDE_HEAD;
@@ -3749,13 +3761,7 @@ impl Recorder<'_> {
                 });
             }
         }
-        let (pipeline, workgroup_rows) = match cm2 {
-            Some((pipeline, cm2_rows)) => (pipeline, (cm2_rows / group).max(1)),
-            None => match self.prefill_cm(s, group) {
-                Some((pipeline, rows)) => (pipeline, (rows / group).max(1)),
-                None => (self.context.kernels.paged_prefill(s), rows_a_group),
-            },
-        };
+        let (pipeline, workgroup_rows) = self.prefill_build(s, group, variant);
         self.profile_attention(
             s,
             (op.heads, op.window),
@@ -3924,7 +3930,38 @@ impl Recorder<'_> {
 
     // the matrix-core prompt attention and its query rows a workgroup, for heads it tiles (multiples of 16 to 128, to
     // 256 at half the rows, or 512 at a quarter) and groups within those rows
-    fn prefill_cm(&self, s: CacheShape, group: usize) -> Option<(&crate::kit::Pipeline, usize)> {
+    // the prompt attention's build for `s` at `group` query heads a kv head (`variant` in place of a cm2 one), and the
+    // prompt rows a workgroup takes: the one place that picks it, for the op and the test running every build
+    pub(crate) fn prefill_build<'p>(
+        &'p self,
+        s: CacheShape,
+        group: usize,
+        variant: Option<(&'p crate::kit::Pipeline, usize)>,
+    ) -> (&'p crate::kit::Pipeline, usize) {
+        let cm2 = self
+            .context
+            .coop
+            .as_ref()
+            .and_then(|coop| coop.paged_prefill_cm2(s))
+            .map(|shipped| variant.unwrap_or(shipped));
+        match cm2 {
+            Some((pipeline, cm2_rows)) => (pipeline, (cm2_rows / group).max(1)),
+            None => match self.prefill_cm(s, group) {
+                Some((pipeline, rows)) => (pipeline, (rows / group).max(1)),
+                // the wide build holds a (row, head) in four threads, half the narrow one's rows a workgroup
+                None if s.head_size > MAX_PAGED_NARROW_HEAD => {
+                    (self.context.kernels.paged_prefill(s), PREFILL_ROWS / 2)
+                }
+                None => (self.context.kernels.paged_prefill(s), PREFILL_ROWS),
+            },
+        }
+    }
+
+    pub(crate) fn prefill_cm(
+        &self,
+        s: CacheShape,
+        group: usize,
+    ) -> Option<(&crate::kit::Pipeline, usize)> {
         use crate::kernels::PrefillWidth as W;
         let (width, rows) = match s.head_size {
             h if h <= PREFILL_CM_MAX_HEAD => (W::Narrow, PREFILL_CM_ROWS),
@@ -3952,12 +3989,13 @@ impl Recorder<'_> {
 
     // `stream_chunk` overrides paged_decode_stream's positions a workgroup (a bench's sweep), and `variant` the build
     // chosen, one of the same geometry (a bench's diagnosis or comparison)
-    pub(crate) fn paged_decode_at(
+    // the decode's build and its geometry: positions a workgroup (`stream_chunk` overrides the stream and quant_rows
+    // builds'), chunks and head splits; the one place that picks a build, for the op and the test running every build
+    pub(crate) fn decode_plan(
         &self,
         op: &PagedDecode<'_>,
         stream_chunk: Option<usize>,
-        variant: Option<&crate::kit::Pipeline>,
-    ) -> Result<()> {
+    ) -> DecodePlan<'_> {
         let s = op.shape;
         let group = op.heads / s.kv_heads.max(1);
         // an f16 cache's query heads read their keys in place (paged_decode_stream_f16), a larger group split evenly
@@ -4044,7 +4082,47 @@ impl Recorder<'_> {
         } else {
             1
         };
-        if s.head_size == 0
+        let kernels = &self.context.kernels;
+        let pipeline = if stream {
+            kernels.paged_decode_stream(chunk, wide)
+        } else if quant_rows && chunk == QUANT_ROWS_SHORT_CHUNK {
+            &kernels.paged_decode_quant_rows_c32
+        } else if quant_rows {
+            &kernels.paged_decode_quant_rows
+        } else {
+            kernels.paged_decode(s)
+        };
+        DecodePlan {
+            pipeline,
+            // the quant_rows builds take 32 or 64 positions a workgroup, an override past them leaving positions unread
+            chunk_fits: !quant_rows || [QUANT_ROWS_SHORT_CHUNK, PAGED_CHUNK].contains(&chunk),
+            group,
+            chunks,
+            head_512,
+            head_splits,
+            stream_rejection: stream_rejection.filter(|_| !quant_rows),
+        }
+    }
+
+    pub(crate) fn paged_decode_at(
+        &self,
+        op: &PagedDecode<'_>,
+        stream_chunk: Option<usize>,
+        variant: Option<&crate::kit::Pipeline>,
+    ) -> Result<()> {
+        let s = op.shape;
+        let DecodePlan {
+            pipeline,
+            chunk_fits,
+            group,
+            chunks,
+            head_512,
+            head_splits,
+            stream_rejection,
+        } = self.decode_plan(op, stream_chunk);
+        let pipeline = variant.unwrap_or(pipeline);
+        if !chunk_fits
+            || s.head_size == 0
             || (s.head_size > MAX_PAGED_WIDE_HEAD && !head_512)
             || !(PAGED_THREADS.is_multiple_of(s.head_size) || head_512)
             || !s.readable()
@@ -4095,21 +4173,9 @@ impl Recorder<'_> {
             ])?);
             bytes.extend(words(&s.bits())?);
             bytes.extend(words(&[op.window.unwrap_or(0), head_splits])?);
-            let kernels = &self.context.kernels;
-            if let (Some(reason), false) = (&stream_rejection, quant_rows) {
+            if let Some(reason) = &stream_rejection {
                 self.profile_fallback(|| reason.clone());
             }
-            let pipeline = if let Some(variant) = variant {
-                variant
-            } else if stream {
-                kernels.paged_decode_stream(chunk, wide)
-            } else if quant_rows && chunk == QUANT_ROWS_SHORT_CHUNK {
-                &kernels.paged_decode_quant_rows_c32
-            } else if quant_rows {
-                &kernels.paged_decode_quant_rows
-            } else {
-                kernels.paged_decode(s)
-            };
             // context lengths are on the device: the bound is the longest
             let span = op.window.map_or(op.max_context, |w| w.min(op.max_context));
             // each head split reads the kv head's keys and values; each chunk its queries, and writes its partials

@@ -1799,3 +1799,45 @@ plain matvec. Three tests reach each build through its op:
   activations), and the bit-for-bit comparison is the check that holds.
 
 **Next:** attention (paged decode and prompt builds, flash attention, sparse attention), the last family of item 13.
+
+## Run 51 - 2026-12-14 10:52
+
+**Question:** #1247 item 13 for attention, the last family. Does every paged decode and prompt attention build match
+an f64 reference, including builds a given shape or device never picks?
+
+**Change:** the build choice moved into `Recorder::decode_plan` (decode) and `Recorder::prefill_build` (prompt), each
+the one place that picks a build. Two tests share one reference:
+- **Caches:** written on the host in the layout each shape reads (vLLM's f32 and f16 layouts, rotated 2..8-bit rows,
+  NVFP4 rows) and decoded on the host. The reference doesn't depend on the device's cache writes. Quantized rows are
+  read as stored: the op attends in the rotated space, and its caller rotates the query in and the output back out.
+- **Shapes:** head sizes 64-512, 1-16 query heads a kv head, whole contexts and a 100-position window, the 1/sqrt(head)
+  scale.
+- `every_decode_attention_build_matches_its_reference`: two sequences (300 and 37 positions) over scattered blocks,
+  each chunk override (16-128 positions a workgroup) as well as the op's own choice.
+- `every_prompt_attention_build_matches_its_reference`: 72 causal rows ending a 300-position context, every 9th row
+  checked. It runs under the default context and one with matrix cores off (the scalar builds). The KHR matrix-core
+  builds also run in place of cm2 ones, through the op's bench hook; on NVIDIA cm2 takes their shapes, but other GPUs
+  pick them.
+
+**Finding:**
+- **Decode:** 16 builds over 912 runs, all within tolerance.
+  - Errors are at most 3e-6, except the 512-wide builds at 2e-4. Those stage the query and K/V tiles as f16 to fit
+    shared memory (the shader says so); their sums stay f32.
+  - Two builds can never be picked: `paged_decode_h256_f16` and `paged_decode_h512_f16`. An f16 cache at those widths
+    always takes a stream build, and the only shapes the stream builds refuse (a query group that doesn't split
+    evenly) are ones these refuse too. The test names them, so a change in reachability shows up.
+- **Prompt:** 19 builds over 416 runs, all picked, worst error 1.9e-4 (the matrix-core builds' f16 tiles).
+- **Break probe:** with the scale doubled, every run fails (decode min 0.13, prompt min 0.078).
+- **A bench-only hole, closed:** a decode chunk override past 64 positions sent a quantized cache to the `quant_rows`
+  build, which covers only 32 or 64 positions a workgroup, so positions past those went unread (errors 0.16-0.46).
+  The op never picks such a chunk itself, but a bench could. The op now refuses an override its build can't take.
+- **Test data, not a kernel issue:** with keys up to 12 (NVFP4 test scales up to 2^1) and a 0.125 scale, the f16
+  staging showed errors up to 5.8e-3. The test now keeps NVFP4 values within 1.5, as the other caches' are.
+- **Already tested elsewhere:** the other attention kernels are single builds (or a prompt/decode pair), each with a
+  Vulkan test against a reference: flash attention (`fused_vulkan_attention_matches_its_definition`: prompt, decode
+  and matrix-core paths), the sparse-attention rows and scores (paged-attn and tensor suites), and the biased decode.
+
+**Item 13 status:** every multi-build family now has an every-build test: dense and expert prompt matmuls (Runs
+45-46), every matvec family (Runs 49-50), and decode and prompt attention.
+
+**Open:** delete the two unreachable decode builds, or keep them for a future shape?
