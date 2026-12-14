@@ -153,6 +153,20 @@ pub enum RequestMessage {
     },
 }
 
+/// Tokens a request generates in place of sampling (teacher forcing), each decode step's logits row going to `scorer`
+/// first (rows from the prompt's length on): the decode path's own logits over given tokens.
+#[derive(Clone)]
+pub struct TeacherForcing {
+    pub tokens: Vec<u32>,
+    pub scorer: inference_nn::logits_reference::RowScorerHandle,
+}
+
+impl std::fmt::Debug for TeacherForcing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TeacherForcing({} tokens)", self.tokens.len())
+    }
+}
+
 fn default_responder<T>() -> Sender<T> {
     let (sender, _) = tokio::sync::mpsc::channel(1);
     sender
@@ -217,6 +231,9 @@ pub struct NormalRequest {
     /// With `return_raw_logits`, the prompt's layer outputs (unsteered) in place of its logits, a tensor a layer.
     #[serde(skip)]
     pub capture_layer_outputs: bool,
+    /// Generates these tokens in place of sampling, scoring each decode step's logits.
+    #[serde(skip)]
+    pub teacher: Option<TeacherForcing>,
     pub web_search_options: Option<WebSearchOptions>,
     /// When true, registered code-execution tools are injected and the agentic loop runs.
     #[serde(default)]
@@ -426,6 +443,7 @@ impl NormalRequest {
             raw_logits_on_device: false,
             row_scorer: None,
             capture_layer_outputs: false,
+            teacher: None,
             web_search_options: None,
             enable_code_execution: false,
             enable_shell: false,

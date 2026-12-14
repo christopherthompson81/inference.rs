@@ -868,6 +868,15 @@ async fn sample_and_add_toks_inner(
     let max_model_len = metadata.max_seq_len;
     let eos_toks = metadata.eos_tok.clone();
 
+    let forced = teacher_tokens(&logits, seqs)?;
+    if forced.iter().all(Option::is_some) {
+        for (token, seq) in std::iter::zip(forced, seqs.iter_mut()) {
+            let eos_tok = seq.effective_eos_tokens(&eos_toks, disable_eos_stop);
+            let token = token.expect("every row forced");
+            finish_or_add_toks_to_seq(this, prefix_cacher, seq, token, eos_tok, true).await?;
+        }
+        return Ok(());
+    }
     let device_sampled = match try_sample_batch_vulkan(&logits, seqs)? {
         Some(sampled) => Some(sampled),
         None => try_sample_batch_cuda(&logits, seqs, &rng)?,
@@ -898,9 +907,9 @@ async fn sample_and_add_toks_inner(
         }
     };
 
-    for (sampled, seq) in std::iter::zip(sampled_vec, seqs.iter_mut()) {
+    for ((sampled, forced), seq) in std::iter::zip(sampled_vec, forced).zip(seqs.iter_mut()) {
         // A sequence that fails to sample must not cost the rest of the batch this step's token.
-        let next_token = match sampled {
+        let next_token = match forced.map_or(sampled, Ok) {
             Ok(token) => token,
             Err(error) => {
                 if seq
@@ -923,6 +932,46 @@ async fn sample_and_add_toks_inner(
     }
 
     Ok(())
+}
+
+// each teacher-forced row's next given token, its logits scored first when a decode step computed them
+fn teacher_tokens(
+    logits: &CausalLogitsBatch,
+    seqs: &mut [&mut Sequence],
+) -> Result<Vec<Option<Logprobs>>> {
+    let mut forced = Vec::with_capacity(seqs.len());
+    for (idx, seq) in seqs.iter_mut().enumerate() {
+        let Some((teacher, generated)) = &mut seq.teacher else {
+            forced.push(None);
+            continue;
+        };
+        if *generated > 0 {
+            let row = match logits {
+                CausalLogitsBatch::PerSequence(rows) => rows[idx].clone(),
+                CausalLogitsBatch::Batched(rows) => rows.i(idx)?,
+            };
+            let vocab = row.dim(inference_tensor::D::Minus1)?;
+            let row = row.flatten_all()?;
+            teacher
+                .scorer
+                .0
+                .score(&row.narrow(0, row.dim(0)? - vocab, vocab)?.unsqueeze(0)?)?;
+        }
+        let Some(&token) = teacher.tokens.get(*generated) else {
+            inference_tensor::bail!(
+                "a teacher-forced sequence ran past its {} tokens",
+                teacher.tokens.len()
+            );
+        };
+        *generated += 1;
+        forced.push(Some(Logprobs {
+            token,
+            logprob: 0.0,
+            bytes: None,
+            top_logprobs: None,
+        }));
+    }
+    Ok(forced)
 }
 
 // a batch whose rows are all greedy, sampled on Vulkan: the argmax on the device, so only the tokens come back (their
@@ -966,6 +1015,7 @@ pub(crate) fn can_sample_batch_cuda(seqs: &[&mut Sequence]) -> bool {
         for seq in seqs {
             if !matches!(&seq.recognizer, SequenceRecognizer::None)
                 || seq.tool_call_constrains_sampling()
+                || seq.teacher.is_some()
             {
                 return false;
             }
@@ -1048,6 +1098,7 @@ struct CudaTokenBatchPlan {
 #[cfg(device_decode)]
 fn token_sampling_plan(seq: &Sequence) -> Option<DeviceSamplingPlan> {
     if !matches!(&seq.recognizer, SequenceRecognizer::None)
+        || seq.teacher.is_some()
         || seq.tool_call_constrains_sampling()
         || seq.sampling_logprob_required()
         || seq.active_staged_speculative_len() != 0

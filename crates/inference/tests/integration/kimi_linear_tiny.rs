@@ -297,6 +297,7 @@ async fn scores(model: &inference::Model, tokens: Vec<u32>) -> anyhow::Result<Ve
     let request = PromptLogitsRequest {
         reference: None,
         record_from: None,
+        decode_from: None,
         model: None,
         prompt: PromptInput::Tokens(tokens),
         output: Default::default(),

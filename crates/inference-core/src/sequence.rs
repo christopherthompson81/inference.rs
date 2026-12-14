@@ -259,6 +259,8 @@ pub struct Sequence {
     pub(crate) raw_logits_on_device: bool,
     pub(crate) row_scorer: Option<inference_nn::logits_reference::RowScorerHandle>,
     pub(crate) capture_layer_outputs: bool,
+    // with the count of its tokens generated so far
+    pub(crate) teacher: Option<(crate::request::TeacherForcing, usize)>,
     token_offset: usize,
     eos_tokens: Vec<u32>,
     adapter: Option<AdapterLease>,
@@ -488,6 +490,7 @@ impl Sequence {
             raw_logits_on_device: false,
             row_scorer: None,
             capture_layer_outputs: false,
+            teacher: None,
             token_offset: 0,
             eos_tokens,
             adapter: None,

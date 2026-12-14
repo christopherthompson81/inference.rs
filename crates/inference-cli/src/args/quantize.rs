@@ -102,6 +102,12 @@ pub struct KldOptions {
     /// With `--resident`, the device to score on (`cuda:N`, `vulkan:N`, ...) [default: the best available]
     #[arg(long, requires = "resident")]
     pub device: Option<String>,
+
+    /// With `--resident`, score the base's rows through decode steps over a paged cache, each token fed one at a time
+    /// as generation feeds its sampled ones (teacher forcing), instead of through one prompt pass: what the decode
+    /// path's kernels cost
+    #[arg(long, requires = "resident", conflicts_with = "text")]
+    pub decode: bool,
 }
 
 #[derive(Args, Clone)]

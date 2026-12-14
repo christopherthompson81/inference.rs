@@ -266,6 +266,8 @@ pub struct ReferenceScorer {
     tokens: Vec<u32>,
     reference: Option<LogitsReference>,
     record_from: Option<usize>,
+    // the row the first logits handed over predict from
+    first_row: usize,
     state: std::sync::Mutex<ScorerState>,
 }
 
@@ -290,18 +292,29 @@ impl ReferenceScorer {
             tokens,
             reference,
             record_from,
+            first_row: 0,
             state: std::sync::Mutex::default(),
         }
+    }
+
+    /// Takes rows from `row` on (decode steps after a prompt of `row` tokens) instead of from the prompt's first.
+    pub fn from_row(mut self, row: usize) -> Self {
+        self.first_row = row;
+        self.state
+            .get_mut()
+            .expect("scorer state poisoned")
+            .next_row = row;
+        self
     }
 
     pub fn reference(&self) -> Option<&LogitsReference> {
         self.reference.as_ref()
     }
 
-    /// The rows scored, when every predicting row was; `None` when the head never handed them over.
+    /// The rows scored, when every predicting row from the first was; `None` when they were never handed over.
     pub fn finish(&self) -> Option<ScoredRows> {
         let state = std::mem::take(&mut *self.state.lock().expect("scorer state poisoned"));
-        (state.logprobs.len() + 1 == self.tokens.len()).then(|| ScoredRows {
+        (self.first_row + state.logprobs.len() + 1 == self.tokens.len()).then(|| ScoredRows {
             vocab: state.vocab,
             logprobs: state.logprobs,
             divergence: self.reference.as_ref().map(|_| state.divergence),

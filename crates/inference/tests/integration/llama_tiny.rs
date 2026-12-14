@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use inference::{
-    IsqType, LoraModelBuilder, Model, ModelDType, PromptInput, PromptLogitsRequest, RequestBuilder,
-    TextMessageRole, TextMessages, TextModelBuilder, UqffTextModelBuilder,
+    IsqType, LogitsOutput, LogitsReference, LoraModelBuilder, Model, ModelDType, PromptInput,
+    PromptLogitsRequest, RequestBuilder, TextMessageRole, TextMessages, TextModelBuilder,
+    UqffTextModelBuilder,
 };
 use inference_tensor::{Device, Tensor};
 
@@ -43,6 +44,10 @@ const CACHED_LOGPROB_TOLERANCE: f32 = 1e-3;
 const SPLIT_ERROR_RATIO: f32 = 1.25;
 // token ids the split test scores, inside the tiny vocabulary
 const SPLIT_TOKENS: [u32; 12] = [1, 15, 40, 7, 99, 3, 61, 22, 8, 130, 5, 77];
+// tokens a decode-scoring test feeds, inside the tiny vocabulary: the second half decodes
+const DECODE_TOKENS: [u32; 16] = [1, 15, 40, 7, 99, 3, 61, 22, 8, 130, 5, 77, 41, 2, 96, 18];
+// a reference record's 16-bit encoding, as the KLD it leaves against the logits it encodes
+const REFERENCE_ROUNDING_KLD: f32 = 1e-4;
 // Part of the engine's refusal to requantize a model with no tracked layers.
 const NOT_AN_ISQ_LOAD: &str = "loaded with ISQ";
 
@@ -705,6 +710,7 @@ async fn score(model: &Model, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         .prompt_logits(PromptLogitsRequest {
             reference: None,
             record_from: None,
+            decode_from: None,
             model: None,
             prompt: PromptInput::Tokens(tokens.to_vec()),
             output: Default::default(),
@@ -717,6 +723,75 @@ async fn score(model: &Model, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         .skip(1)
         .map(|logprob| logprob.unwrap_or(f32::NAN))
         .collect())
+}
+
+// A reference written from one prompt pass, scored through decode steps fed its tokens one at a time: the decode
+// path computes those rows itself (no prompt row scored) and diverges from the prompt's by rounding only.
+async fn decode_steps_score_a_prompt_reference_as_the_prompt_pass() -> anyhow::Result<()> {
+    let checkpoint = tiny_llama_checkpoint()?;
+    let model = cpu_text_builder(checkpoint.path()).build().await?;
+    let request = |output, reference, decode_from| PromptLogitsRequest {
+        reference,
+        record_from: None,
+        decode_from,
+        model: None,
+        prompt: PromptInput::Tokens(DECODE_TOKENS.to_vec()),
+        output,
+        audio: Vec::new(),
+    };
+    let full = model
+        .prompt_logits(request(LogitsOutput::Logits, None, None))
+        .await?;
+    let (vocab, logits) = (full.vocab_size, full.logits.clone().expect("full logits"));
+    let first = DECODE_TOKENS.len() / 2;
+    let mut reference = LogitsReference {
+        first_row: first,
+        ..Default::default()
+    };
+    for row in first..DECODE_TOKENS.len() - 1 {
+        let record = inference::base_record(&logits[row * vocab..][..vocab], vocab);
+        reference
+            .scales
+            .push(f32::from_le_bytes(record[..4].try_into()?));
+        reference
+            .floors
+            .push(f32::from_le_bytes(record[4..8].try_into()?));
+        reference.width = (record.len() - 8) / 2;
+        reference.codes.extend_from_slice(&record[8..]);
+    }
+    let decoded = model
+        .prompt_logits(request(
+            LogitsOutput::Logprobs,
+            Some(reference),
+            Some(first),
+        ))
+        .await?;
+    let divergence = decoded.divergence.expect("a divergence");
+    anyhow::ensure!(
+        divergence.kld.len() == DECODE_TOKENS.len() - 1 - first
+            && divergence
+                .kld
+                .iter()
+                .all(|kld| kld.abs() < REFERENCE_ROUNDING_KLD)
+            && divergence.same_top.iter().all(|same| *same),
+        "decode rows diverge from the prompt's: {:?}",
+        divergence.kld
+    );
+    for (token, (got, want)) in decoded
+        .token_logprobs
+        .iter()
+        .zip(&full.token_logprobs)
+        .enumerate()
+    {
+        let ok = match got {
+            None => token <= first,
+            Some(got) => {
+                token > first && want.is_some_and(|w| (got - w).abs() < CACHED_LOGPROB_TOLERANCE)
+            }
+        };
+        anyhow::ensure!(ok, "token {token}: {got:?} decoded vs {want:?} prompted");
+    }
+    Ok(())
 }
 
 // A layer on the CPU beside the GPU runs in F32 and hands BF16 back: the split model scores the F32 reference no worse
@@ -995,6 +1070,7 @@ concurrent_cases!(
         a_lora_adapter_applies_only_when_a_request_selects_it: 0,
         paged_gpu_decode_through_the_gather_matches_the_cpu: 348,
         a_model_split_across_gpu_and_cpu_scores_as_on_the_gpu: 354,
+        decode_steps_score_a_prompt_reference_as_the_prompt_pass: 0,
         a_lazy_model_loads_on_its_first_request: 0,
     ]
 );

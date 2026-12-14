@@ -463,6 +463,7 @@ async fn run_kld_resident(options: KldOptions, global: GlobalOptions) -> Result<
         Some(_) => options.ctx,
         None => KldBase::open(&options.kld_base)?.n_ctx,
     };
+    let paged = options.cache_type.is_some() || options.decode;
     let spec = EngineSpec {
         model: Some(model),
         model_id: None,
@@ -470,12 +471,10 @@ async fn run_kld_resident(options: KldOptions, global: GlobalOptions) -> Result<
             max_seqs: Some(1),
             prefix_cache_n: Some(0),
             // one sequence at a time; a paged cache would take the memory the full logits need, unless its storage is
-            // what is measured, then sized for a chunk
-            paged_attn: Some(options.cache_type.is_some()),
+            // what is measured or decode steps score (generation's path), then sized for a chunk
+            paged_attn: Some(paged),
             paged_cache: inference_api::engine::PagedCacheSpec {
-                context_len: options
-                    .cache_type
-                    .map(|_| (n_ctx + KLD_PAGED_SLACK).max(KLD_PAGED_CONTEXT)),
+                context_len: paged.then(|| (n_ctx + KLD_PAGED_SLACK).max(KLD_PAGED_CONTEXT)),
                 cache_type: options.cache_type.unwrap_or_default(),
                 ..Default::default()
             },
@@ -509,6 +508,10 @@ async fn run_kld_resident(options: KldOptions, global: GlobalOptions) -> Result<
             output: LogitsOutput::Logprobs,
             audio: Vec::new(),
             record_from: reference.is_none().then_some(n_ctx / 2),
+            decode_from: reference
+                .as_ref()
+                .filter(|_| options.decode)
+                .map(|reference| reference.first_row),
             reference,
         }
     };
@@ -598,11 +601,12 @@ async fn run_kld_resident(options: KldOptions, global: GlobalOptions) -> Result<
         klds.sort_by(f32::total_cmp);
         let pick = |hundredths: usize| klds[(klds.len() - 1) * hundredths / 100];
         info!(
-            "KLD over {} positions ({} chunks of {}): mean {mean:.5}, median {:.5}, p99 {:.4}, same top {:.2}%, \
+            "KLD over {} positions ({} chunks of {}{}): mean {mean:.5}, median {:.5}, p99 {:.4}, same top {:.2}%, \
              PPL {:.4} (base {:.4})",
             klds.len(),
             base.n_chunk,
             base.n_ctx,
+            if options.decode { ", decode steps" } else { "" },
             pick(50),
             pick(99),
             100.0 * f64::from(u32::try_from(same)?) / n,

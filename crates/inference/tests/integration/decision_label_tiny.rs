@@ -86,6 +86,7 @@ async fn group_softmax(
         .prompt_logits(PromptLogitsRequest {
             reference: None,
             record_from: None,
+            decode_from: None,
             model: None,
             prompt: PromptInput::Tokens(ids.clone()),
             output: LogitsOutput::Logits,

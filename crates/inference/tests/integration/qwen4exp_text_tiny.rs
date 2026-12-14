@@ -327,6 +327,7 @@ async fn flash_next_decode_matches_prefill_scoring() -> anyhow::Result<()> {
         .prompt_logits(PromptLogitsRequest {
             reference: None,
             record_from: None,
+            decode_from: None,
             model: None,
             prompt: PromptInput::Tokens(tokens),
             output: Default::default(),
@@ -366,6 +367,7 @@ async fn flash_next_gathered_prefill_scores_as_decode() -> anyhow::Result<()> {
         .prompt_logits(PromptLogitsRequest {
             reference: None,
             record_from: None,
+            decode_from: None,
             model: None,
             prompt: PromptInput::Tokens(tokens),
             output: Default::default(),
@@ -459,6 +461,7 @@ async fn vulkan_prefill_scores_as_decode(shape: &TinyShape) -> anyhow::Result<()
             .prompt_logits(PromptLogitsRequest {
                 reference: None,
                 record_from: None,
+                decode_from: None,
                 model: None,
                 prompt: PromptInput::Tokens(tokens),
                 output: Default::default(),
@@ -718,6 +721,7 @@ async fn score(model: &Model, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         .prompt_logits(PromptLogitsRequest {
             reference: None,
             record_from: None,
+            decode_from: None,
             model: None,
             prompt: PromptInput::Tokens(tokens.to_vec()),
             output: Default::default(),
@@ -1182,6 +1186,7 @@ async fn flash_next_streams_its_layers_as_the_resident_model_scores() -> anyhow:
             },
             reference,
             record_from: None,
+            decode_from: None,
             model: None,
             prompt: PromptInput::Tokens(tokens.to_vec()),
             audio: Vec::new(),
@@ -1279,6 +1284,7 @@ async fn flash_next_scores_a_reference_where_the_head_computes_it() -> anyhow::R
     let request = |output, reference| PromptLogitsRequest {
         reference,
         record_from: None,
+        decode_from: None,
         model: None,
         prompt: PromptInput::Tokens(prompt.clone()),
         output,
@@ -1378,6 +1384,7 @@ async fn flash_next_kv_on_host_decodes_as_in_vram() -> anyhow::Result<()> {
                 .prompt_logits(PromptLogitsRequest {
                     reference: None,
                     record_from: None,
+                    decode_from: None,
                     model: None,
                     prompt: PromptInput::Tokens(prompt),
                     output: Default::default(),
@@ -1445,6 +1452,7 @@ async fn flash_next_vulkan_kv_on_host_decodes_as_in_vram() -> anyhow::Result<()>
                     .prompt_logits(PromptLogitsRequest {
                         reference: None,
                         record_from: None,
+                        decode_from: None,
                         model: None,
                         prompt: PromptInput::Tokens(prompt),
                         output: Default::default(),

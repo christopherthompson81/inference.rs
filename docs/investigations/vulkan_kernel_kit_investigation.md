@@ -1396,3 +1396,38 @@ work started.
    for built pipelines).
 4. A per-category report (matmuls, attention, elementwise), plus a script that reads nsys kernel times by shape for
    the CUDA side.
+
+## Run 40 - 2026-12-13 21:32
+
+**Question:** #1247's open item "decode-path KLD (decode steps teacher-forced, logits against the base)". Decode
+fusions (#1252, #1253), the pair matvec (#1255) and split sums reorder decode arithmetic, checked so far by greedy
+identity only. `sliding_window_kv_investigation.md` Runs 24-26 approximated decode precision by routing prompt
+matmuls through the decode matvec (`TEMP_ALL_MATVEC`), not by running decode.
+
+**Change:** a request can carry `TeacherForcing` (tokens and a row scorer). Each step's logits row goes to the scorer
+on the device, then the given token is fed in place of a sampled one; device sampling and the lookahead turn off for
+such a sequence (`token_sampling_plan`). `PromptLogitsRequest::decode_from` prefills the prompt before that row and
+scores every later row from a decode step; `quantize kld --resident --decode` scores a base that way over a paged
+cache. The tiny Llama test writes a reference from the prompt pass and scores it through decode steps: rounding only.
+Break probe: scoring the prompt's last row as the first decode row (rows one off) gives KLD 0.4-2.7 and fails it.
+
+**Run:** Gemma 4 12B QAT q4_0 against `base1k_f32cache.bin` (24 chunks of 1024, 12,264 scored rows), `--pa-cache-type
+auto`, CLI built `cuda,vulkan` at this branch (master f60d711b1 + the change):
+
+| device, path | mean KLD | median | p99 | same top | PPL | wall |
+|---|---|---|---|---|---|---|
+| Vulkan, prompt | 0.00873 | 0.00006 | 0.1014 | 98.34% | 436.78 | 192 s (beside a lint build) |
+| Vulkan, decode steps | 0.00772 | 0.00005 | 0.0899 | 98.39% | 436.22 | 446 s |
+| CUDA, prompt | 0.00763 | 0.00009 | 0.0520 | 98.61% | 440.23 | 21 s |
+| CUDA, decode steps | 0.00509 | 0.00008 | 0.0457 | 98.72% | 440.37 | 160 s |
+
+- Decode is as precise as the prompt path on both backends, and where Runs 26-27 put it with residual activations
+  (~0.006-0.007): the decode fusions and the pair matvec cost nothing measurable.
+- Vulkan's prompt KLD reads 0.0087 here against 0.0051 "Vulkan shipped" in sliding-window Run 22 (2026-12-12, same
+  base). Not yet explained: the prompt path may have moved since (the Q4_0 two-block reads, the fusions are decode
+  only), or Run 22 ran another cache type. Worth a bisect before blaming a change.
+- Cost: 12K teacher-forced steps take 2.5-7.5 min (host sampling, no lookahead), so a decode KLD fits a PR check on a
+  model that fits in VRAM.
+
+**Next:** bisect the Vulkan prompt KLD between Run 22's binary and now; offloaded MoE decode KLD needs a resident scorer
+over an offloaded model (Qwen4's GGUFs don't fit the 3090).
