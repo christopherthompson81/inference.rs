@@ -5766,6 +5766,7 @@ mod tests {
                 scratch: &scratch,
                 routing: &routing,
                 skips: false,
+                keep: false,
             };
             let run = || -> Result<()> {
                 for _ in 0..REPEATS {
@@ -5918,6 +5919,7 @@ mod tests {
                 scratch: &scratch,
                 routing: &routing,
                 skips: false,
+                keep: false,
             };
             // a submit of BATCH back to back, as a prompt records its layers, so its wall time is the GPU's
             let batch = |r: &crate::Recorder<'_>| {

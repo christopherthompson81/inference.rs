@@ -1862,6 +1862,9 @@ pub(crate) struct ExpertRoutes<'a> {
     pub ids: &'a Tensor,
     pub x_div: usize,
     pub skips: bool,
+    /// with `skips`, an f32 `(slots, rows)` output already holding the skipped routes' rows (another stack's), which
+    /// this one's routes are written into
+    pub into: Option<&'a Tensor>,
     /// a second stack that ids at or past `base` read, and each route's cached slot to copy its expert into (or none)
     pub host: Option<SplitHost<'a>>,
 }
@@ -1884,6 +1887,7 @@ pub(crate) fn expert_mat_vec(
         ids,
         x_div,
         skips,
+        into,
         host,
     } = routes;
     let (xb, ib) = (bound(x, DType::F32)?, bound(ids, DType::U32)?);
@@ -1897,11 +1901,17 @@ pub(crate) fn expert_mat_vec(
     ))?);
     let routing =
         Arc::new(device.buffer(inference_vulkan::MoeMatVec::routing_bytes(slots, experts))?);
-    let out = VulkanStorage {
-        buffer: Arc::new(device.buffer(slots * rows * 4)?),
-        device: device.clone(),
-        count: slots * rows,
-        dtype: DType::F32,
+    let out = match into {
+        Some(into) => {
+            let (buffer, offset) = bound(into, DType::F32)?;
+            if offset != 0 || into.elem_count() != slots * rows {
+                crate::bail!(
+                    "an expert matvec's output to keep is {slots} x {rows} f32 from its buffer's start"
+                );
+            }
+            buffer
+        }
+        None => Arc::new(device.buffer(slots * rows * 4)?),
     };
     let weights: Arc<dyn Bound> = weights.clone();
     let dst = match host.as_ref().map(|h| h.dst) {
@@ -1947,13 +1957,23 @@ pub(crate) fn expert_mat_vec(
                 x_div,
                 x: (&xb.0, xb.1),
                 ids: (&ib.0, ib.1),
-                y: &out.buffer,
+                y: &out,
                 scratch: &scratch,
                 routing: &routing,
                 skips,
+                keep: into.is_some(),
             })
         })
         .map_err(vk_err)?;
+    if let Some(into) = into {
+        return Ok(into.clone());
+    }
+    let out = VulkanStorage {
+        buffer: out,
+        device: device.clone(),
+        count: slots * rows,
+        dtype: DType::F32,
+    };
     Ok(tensor_of(out, (slots, rows)))
 }
 

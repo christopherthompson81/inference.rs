@@ -93,6 +93,15 @@ const _: () = assert!(SKIP_ROUTE == inference_vulkan::MOE_SKIP_ROUTE);
 /// The most routes [`BlockWeight::expert_mat_vec_split`] takes: a decode or verify step's, the matvec's reach.
 pub const SPLIT_MAX_ROUTES: usize = 64;
 
+// how an expert matvec's routes read: one stack; one whose skipped routes give zeros, or keep `into`'s rows; or two,
+// the second (host) for ids at or past `base`, copied into `dst`'s slots
+enum Routing<'a> {
+    Plain,
+    Skips,
+    SkipsInto(&'a Tensor),
+    Split(&'a BlockWeight, usize, Option<&'a Tensor>),
+}
+
 #[cfg(feature = "vulkan")]
 const _: () = assert!(SPLIT_MAX_ROUTES == inference_vulkan::MOE_TILED_MIN_SLOTS);
 
@@ -469,7 +478,7 @@ impl BlockWeight {
 
     /// `y[slot] = W[ids[slot]] x[slot / x_div]`: `x` f32 rows of `cols`, `ids` u32 `(tokens, k)`; `(slots, rows)`.
     pub fn expert_mat_vec(&self, x: &Tensor, ids: &Tensor, x_div: usize) -> Result<Tensor> {
-        self.routed_mat_vec(x, ids, x_div, false)
+        self.routed(x, ids, x_div, Routing::Plain)
     }
 
     /// As [`Self::expert_mat_vec`], with `ids` that may be [`SKIP_ROUTE`], whose rows are zeros.
@@ -479,7 +488,21 @@ impl BlockWeight {
         ids: &Tensor,
         x_div: usize,
     ) -> Result<Tensor> {
-        self.routed_mat_vec(x, ids, x_div, true)
+        self.routed(x, ids, x_div, Routing::Skips)
+    }
+
+    /// As [`Self::expert_mat_vec_skipping`], writing the routes this stack serves into `into` (`(slots, rows)` f32,
+    /// another stack's output for the routes skipped here, which keep their rows) and returning it. Past
+    /// [`SPLIT_MAX_ROUTES`] routes only. Each route's row comes from one stack, so no sum changes with which stack
+    /// served it.
+    pub fn expert_mat_vec_skipping_into(
+        &self,
+        x: &Tensor,
+        ids: &Tensor,
+        x_div: usize,
+        into: &Tensor,
+    ) -> Result<Tensor> {
+        self.routed(x, ids, x_div, Routing::SkipsInto(into))
     }
 
     /// As [`Self::expert_mat_vec`] over this stack and `host` (the same type and shape): an id at or past `base`
@@ -497,17 +520,7 @@ impl BlockWeight {
         if host.kind != self.kind || host.dims.1 != self.dims.1 || host.dims.2 != self.dims.2 {
             crate::bail!("a split expert matvec over stacks of different shapes");
         }
-        self.routed(x, ids, x_div, false, Some((host, base, dst)))
-    }
-
-    fn routed_mat_vec(
-        &self,
-        x: &Tensor,
-        ids: &Tensor,
-        x_div: usize,
-        skips: bool,
-    ) -> Result<Tensor> {
-        self.routed(x, ids, x_div, skips, None)
+        self.routed(x, ids, x_div, Routing::Split(host, base, dst))
     }
 
     fn routed(
@@ -515,9 +528,14 @@ impl BlockWeight {
         x: &Tensor,
         ids: &Tensor,
         x_div: usize,
-        skips: bool,
-        host: Option<(&Self, usize, Option<&Tensor>)>,
+        routing: Routing<'_>,
     ) -> Result<Tensor> {
+        let (skips, into, host) = match routing {
+            Routing::Plain => (false, None, None),
+            Routing::Skips => (true, None, None),
+            Routing::SkipsInto(into) => (true, Some(into), None),
+            Routing::Split(host, base, dst) => (false, None, Some((host, base, dst))),
+        };
         #[cfg(feature = "vulkan")]
         return crate::vulkan_backend::expert_mat_vec(
             &self.buffer,
@@ -528,6 +546,7 @@ impl BlockWeight {
                 ids: &ids.to_dtype(crate::DType::U32)?.contiguous()?,
                 x_div,
                 skips,
+                into,
                 host: host.map(|(host, base, dst)| crate::vulkan_backend::SplitHost {
                     buffer: &host.buffer,
                     experts: host.dims.0,
@@ -538,7 +557,7 @@ impl BlockWeight {
         );
         #[cfg(not(feature = "vulkan"))]
         {
-            let _ = (x, ids, x_div, skips, host);
+            let _ = (x, ids, x_div, skips, into, host);
             Err(crate::Error::NotCompiledWithVulkanSupport)
         }
     }

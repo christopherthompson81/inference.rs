@@ -1336,3 +1336,63 @@ user installed with a sudoers rule for it alone) then unlocked straight after.
 
 **Next:** whole-run A/Bs stay at this noise; the in-process step A/B (Run 35's Next) is the way to cheaper decisions
 for GPU-side changes.
+
+## Run 39 - 2026-12-13 20:39
+
+**Question:** after #1205 (closed; `vulkan_qwen4_speed_investigation.md` Runs 69-89, PRs #1259-#1261), what did the
+kit do for that work, what did the work route around, and what was missing? Measured against the proposal's phase 2
+test: re-running an investigation should take one command, not a dozen probe builds.
+
+**Used, and it decided things:**
+- `VULKAN_KIT_PROFILE` per-kernel GPU time found the target: the dense quantized prompt matmuls, 135 ms against CUDA's
+  ~92 of a 2K prompt (qwen4 Run 85). Summing the rows after warmup and bucketing them took scratch scripts
+  (`vk_kernels.py`, `cats.py`), and CUDA's side came from hand-written `nsys` sqlite queries.
+- The profile's per-op host column was misread as recording cost; it is the host time since the dispatch before,
+  waits included, and was renamed so (#1260).
+- `VULKAN_KIT_HOST_PHASES` ruled allocation out of the post-load slowdown (qwen4 Run 84, now #1265).
+- New in the runtime: `HostEvent` and `Recorder::wait_host_then_copy` (#1260), a host-set event that holds recorded
+  work until the host rings it. The alternative, a shader polling mapped host memory, never saw the host's write on the
+  3090 (`coherent volatile` and memory-model atomics alike), and one long poll lost the device.
+- New in the capability report: `Features::int8_matrix_depth` (#1261). The old check accepted only AMD with RDNA3's
+  16-deep int8 shape, which hid that NVIDIA lists 32-deep int8 shapes. The int8 prompt matmul was AMD-only until then.
+- `print_pipeline_statistics` showed the int8 matmul at 255 registers (one workgroup an SM).
+
+**Routed around, though the kit has it:**
+- `Bench::diagnose` (R1.5 probes, defines compiled at run time). The int8 matmul's probes ("unscaled", "no weight
+  reads", qwen4 Run 86) were done by editing the shader and rebuilding the test binary, about 15 cycles of 1-2 min
+  each over ~2 h. As `work_probes` defines on a `Subject` they would have been one call.
+- `Bench::compare` (alternated variants, a correctness check each, mutants as break probes). Variants were compared
+  instead by an env var across processes in `prompt_matmul_throughput`, which times without alternation or checks.
+- `VULKAN_KIT_COUNTERS` (the NvPerf sampler, `counters.rs`). A scratch copy of the Run 27 prototype was extended to
+  sample another process instead (it segfaulted twice: it opens `stream.spv` from its working directory). Its finding
+  decided the next step: the int8 kernel issued 1.9x cm2's instructions at the same ~2 warps a sub-partition.
+- Why: the op-level bench in `inference-vulkan` was the nearest thing to extend, and the variants started as source
+  edits, not defines. Nothing in that path points at `diagnose` or `compare`, and no prompt-matmul `Subject` exists
+  for them to take.
+
+**Missing, and what it cost:**
+- The cooperative-matrix accumulator layout. KHR fragments are opaque, and pinning NVIDIA's layout made the int8 kernel
+  1.25x faster (qwen4 Run 88). Reading it took an in-shader probe matrix, an output-dump hack, and one wrong guess
+  (bits 1 and 2 of the element index swapped) caught by the reference test. A `Bench::matrix_layout(operand,
+  accumulator, shape)` giving each lane's (row, col) would make this a lookup, and the shader-side check reusable.
+- Statistics for the pipeline as specialized. `print_pipeline_statistics` builds the SPIR-V standalone with default
+  specialization constants, so the int8 kernel's default depth had to be edited to see NVIDIA's build.
+- `VULKAN_KIT_PROFILE` printed nothing during two `prompt_matmul_throughput` runs (6 s and 10 s); its window rows
+  never appeared. Cause not checked. A summary on exit would cover benches shorter than a window.
+- No CUDA cross-reference. Matching a Vulkan dispatch to CUDA's kernel at the same shape meant reading nsys grid sizes
+  by hand (`mul_mat_q` grid 1024 = 8192 x 2048 tiles).
+- No ISA on NVIDIA (the driver gives none), so the instruction mix stays a guess. The sampler's issued-instruction
+  count was the best evidence of where the cost went.
+
+**Verdict:** for this investigation, phase 2's goal held only where its tools were used. Profile-driven targeting
+took one command. Kernel diagnosis was the dozen-build loop again, mostly because its entry points weren't where the
+work started.
+
+**Next, in order of time saved:**
+1. A prompt-matmul `Subject` in `inference-vulkan` (the dense and expert int8/cm2 kernels at a model's declared
+   shapes), so `compare` and `diagnose` are the default for that family; matvecs and attention have theirs.
+2. `Bench::matrix_layout`, and the pinned-layout check as a kit helper.
+3. A profile summary at exit, and pipeline statistics per specialization (`Pipeline::statistics` already carries them
+   for built pipelines).
+4. A per-category report (matmuls, attention, elementwise), plus a script that reads nsys kernel times by shape for
+   the CUDA side.
