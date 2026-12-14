@@ -96,6 +96,9 @@ macro_rules! kernels {
         }
     }
 
+            #[cfg(test)]
+            const NAMES: &[&str] = &[$(stringify!($name),)*];
+
             pub(crate) fn new(device: &crate::kit::Device, cache: &PipelineCache) -> Result<Self> {
                 let specs = [$(PipelineSpec::new(shaders::$spirv, $bindings, $push, stringify!($name))$(.constant($constant))?$(.$modifier())?,)*];
                 let mut built = cache.build_all(device, &specs)?.into_iter();
@@ -2041,23 +2044,8 @@ impl Recorder<'_> {
             self.retain(op.y.clone());
             return Ok(());
         }
-        let short = op.ty == BlockType::Q6K && op.cols <= MATVEC_SHORT_COLS;
-        let long = op.cols >= MATVEC_LONG_COLS;
-        let multi = op.x_rows >= MATVEC_UNROLL_ROWS;
-        let long_build = long && matches!(op.ty, BlockType::Q8_0 | BlockType::Q4_0);
-        // two Q4_0 blocks a lane read as 32-bit words: an even count a row, the matrix 4-aligned
-        let pairs = long
-            && op.ty == BlockType::Q4_0
-            && (op.cols / BLOCK_VALUES).is_multiple_of(2)
-            && op.weights.offset().is_multiple_of(4);
-        let wide = multi && !long_build && op.rows >= MATVEC_WIDE_MIN_ROWS;
-        let rows_a_group = if short {
-            MATVEC_SHORT_ROWS
-        } else if wide {
-            MATVEC_WIDE_ROWS
-        } else {
-            MATVEC_ROWS
-        };
+        let (pipeline, rows_a_group) =
+            kernels.mat_vec_build(op.ty, op.rows, op.cols, op.x_rows, op.weights.offset());
         let groups = op.rows.div_ceil(rows_a_group);
         let groups_x = crate::ops::grid_x(groups);
         let bytes = push_words(&[
@@ -2069,59 +2057,6 @@ impl Recorder<'_> {
             op.x_rows | if op.residual { RESIDUAL_ROWS } else { 0 },
             s_off,
         ])?;
-        let pipeline = match (op.ty, multi) {
-            (BlockType::Q6K, _) if short => &kernels.mat_vecs_short_q6_k,
-            (BlockType::Q8_0, false) if long => &kernels.mat_vecs_long_q8_0,
-            (BlockType::Q4_0, false) if pairs => &kernels.mat_vecs_pair_q4_0,
-            (BlockType::Q4_0, false) if long => &kernels.mat_vecs_long_q4_0,
-            (BlockType::Q8_0, true) if long => &kernels.mat_vecs_multi_long_q8_0,
-            (BlockType::Q4_0, true) if long => &kernels.mat_vecs_multi_long_q4_0,
-            (BlockType::Q8_0, false) => &kernels.mat_vecs_q8_0,
-            (BlockType::Q8_0, true) if wide => &kernels.mat_vecs_multi_wide_q8_0,
-            (BlockType::Q8_0, true) => &kernels.mat_vecs_multi_q8_0,
-            (BlockType::Q5_0, false) => &kernels.mat_vecs_q5_0,
-            (BlockType::Q5_0, true) if wide => &kernels.mat_vecs_multi_wide_q5_0,
-            (BlockType::Q5_0, true) => &kernels.mat_vecs_multi_q5_0,
-            (BlockType::Q4_0, false) => &kernels.mat_vecs_q4_0,
-            (BlockType::Q4_0, true) if wide => &kernels.mat_vecs_multi_wide_q4_0,
-            (BlockType::Q4_0, true) => &kernels.mat_vecs_multi_q4_0,
-            (BlockType::Q4_1, false) => &kernels.mat_vecs_q4_1,
-            (BlockType::Q4_1, true) if wide => &kernels.mat_vecs_multi_wide_q4_1,
-            (BlockType::Q4_1, true) => &kernels.mat_vecs_multi_q4_1,
-            (BlockType::Q5_1, false) => &kernels.mat_vecs_q5_1,
-            (BlockType::Q5_1, true) if wide => &kernels.mat_vecs_multi_wide_q5_1,
-            (BlockType::Q5_1, true) => &kernels.mat_vecs_multi_q5_1,
-            (BlockType::Q4K, false) => &kernels.mat_vecs_q4_k,
-            (BlockType::Q4K, true) if wide => &kernels.mat_vecs_multi_wide_q4_k,
-            (BlockType::Q4K, true) => &kernels.mat_vecs_multi_q4_k,
-            (BlockType::Q5K, false) => &kernels.mat_vecs_q5_k,
-            (BlockType::Q5K, true) if wide => &kernels.mat_vecs_multi_wide_q5_k,
-            (BlockType::Q5K, true) => &kernels.mat_vecs_multi_q5_k,
-            (BlockType::Q6K, false) => &kernels.mat_vecs_q6_k,
-            (BlockType::Q6K, true) if wide => &kernels.mat_vecs_multi_wide_q6_k,
-            (BlockType::Q6K, true) => &kernels.mat_vecs_multi_q6_k,
-            (BlockType::IQ4XS, false) => &kernels.mat_vecs_iq4_xs,
-            (BlockType::IQ4XS, true) if wide => &kernels.mat_vecs_multi_wide_iq4_xs,
-            (BlockType::IQ4XS, true) => &kernels.mat_vecs_multi_iq4_xs,
-            (BlockType::IQ4NL, false) => &kernels.mat_vecs_iq4_nl,
-            (BlockType::NVFP4, false) => &kernels.mat_vecs_nvfp4,
-            (BlockType::IQ4KS, false) => &kernels.mat_vecs_iq4_ks,
-            (BlockType::IQ4NL, true) if wide => &kernels.mat_vecs_multi_wide_iq4_nl,
-            (BlockType::NVFP4, true) if wide => &kernels.mat_vecs_multi_wide_nvfp4,
-            (BlockType::IQ4NL, true) => &kernels.mat_vecs_multi_iq4_nl,
-            (BlockType::NVFP4, true) => &kernels.mat_vecs_multi_nvfp4,
-            (BlockType::IQ4KS, true) if wide => &kernels.mat_vecs_multi_wide_iq4_ks,
-            (BlockType::IQ4KS, true) => &kernels.mat_vecs_multi_iq4_ks,
-            (BlockType::IQ3S, false) => &kernels.mat_vecs_iq3_s,
-            (BlockType::IQ3S, true) if wide => &kernels.mat_vecs_multi_wide_iq3_s,
-            (BlockType::IQ3S, true) => &kernels.mat_vecs_multi_iq3_s,
-            (BlockType::Q3K, false) => &kernels.mat_vecs_q3_k,
-            (BlockType::Q3K, true) if wide => &kernels.mat_vecs_multi_wide_q3_k,
-            (BlockType::Q3K, true) => &kernels.mat_vecs_multi_q3_k,
-            (BlockType::MXFP4, false) => &kernels.mat_vecs_mxfp4,
-            (BlockType::MXFP4, true) if wide => &kernels.mat_vecs_multi_wide_mxfp4,
-            (BlockType::MXFP4, true) => &kernels.mat_vecs_multi_mxfp4,
-        };
         self.profile_shape(
             || format!("m={} n={} k={}", op.rows, op.x_rows, op.cols),
             op.rows * op.cols * op.x_rows,
@@ -2277,6 +2212,92 @@ impl Recorder<'_> {
         self.retain(op.x.clone());
         self.retain(op.y.clone());
         Ok(())
+    }
+}
+
+impl Kernels {
+    /// The decode matvec build for `x_rows` rows of a `rows x cols` matrix of `ty` at `weight_offset` bytes, and its
+    /// weight rows a workgroup: the one place that picks it, for the op and for the test that runs every build.
+    pub(crate) fn mat_vec_build(
+        &self,
+        ty: BlockType,
+        rows: usize,
+        cols: usize,
+        x_rows: usize,
+        weight_offset: u64,
+    ) -> (&Pipeline, usize) {
+        let kernels = self;
+        let short = ty == BlockType::Q6K && cols <= MATVEC_SHORT_COLS;
+        let long = cols >= MATVEC_LONG_COLS;
+        let multi = x_rows >= MATVEC_UNROLL_ROWS;
+        let long_build = long && matches!(ty, BlockType::Q8_0 | BlockType::Q4_0);
+        // two Q4_0 blocks a lane read as 32-bit words: an even count a row, the matrix 4-aligned
+        let pairs = long
+            && ty == BlockType::Q4_0
+            && (cols / BLOCK_VALUES).is_multiple_of(2)
+            && weight_offset.is_multiple_of(4);
+        let wide = multi && !long_build && rows >= MATVEC_WIDE_MIN_ROWS;
+        let rows_a_group = if short {
+            MATVEC_SHORT_ROWS
+        } else if wide {
+            MATVEC_WIDE_ROWS
+        } else {
+            MATVEC_ROWS
+        };
+        let pipeline = match (ty, multi) {
+            (BlockType::Q6K, _) if short => &kernels.mat_vecs_short_q6_k,
+            (BlockType::Q8_0, false) if long => &kernels.mat_vecs_long_q8_0,
+            (BlockType::Q4_0, false) if pairs => &kernels.mat_vecs_pair_q4_0,
+            (BlockType::Q4_0, false) if long => &kernels.mat_vecs_long_q4_0,
+            (BlockType::Q8_0, true) if long => &kernels.mat_vecs_multi_long_q8_0,
+            (BlockType::Q4_0, true) if long => &kernels.mat_vecs_multi_long_q4_0,
+            (BlockType::Q8_0, false) => &kernels.mat_vecs_q8_0,
+            (BlockType::Q8_0, true) if wide => &kernels.mat_vecs_multi_wide_q8_0,
+            (BlockType::Q8_0, true) => &kernels.mat_vecs_multi_q8_0,
+            (BlockType::Q5_0, false) => &kernels.mat_vecs_q5_0,
+            (BlockType::Q5_0, true) if wide => &kernels.mat_vecs_multi_wide_q5_0,
+            (BlockType::Q5_0, true) => &kernels.mat_vecs_multi_q5_0,
+            (BlockType::Q4_0, false) => &kernels.mat_vecs_q4_0,
+            (BlockType::Q4_0, true) if wide => &kernels.mat_vecs_multi_wide_q4_0,
+            (BlockType::Q4_0, true) => &kernels.mat_vecs_multi_q4_0,
+            (BlockType::Q4_1, false) => &kernels.mat_vecs_q4_1,
+            (BlockType::Q4_1, true) if wide => &kernels.mat_vecs_multi_wide_q4_1,
+            (BlockType::Q4_1, true) => &kernels.mat_vecs_multi_q4_1,
+            (BlockType::Q5_1, false) => &kernels.mat_vecs_q5_1,
+            (BlockType::Q5_1, true) if wide => &kernels.mat_vecs_multi_wide_q5_1,
+            (BlockType::Q5_1, true) => &kernels.mat_vecs_multi_q5_1,
+            (BlockType::Q4K, false) => &kernels.mat_vecs_q4_k,
+            (BlockType::Q4K, true) if wide => &kernels.mat_vecs_multi_wide_q4_k,
+            (BlockType::Q4K, true) => &kernels.mat_vecs_multi_q4_k,
+            (BlockType::Q5K, false) => &kernels.mat_vecs_q5_k,
+            (BlockType::Q5K, true) if wide => &kernels.mat_vecs_multi_wide_q5_k,
+            (BlockType::Q5K, true) => &kernels.mat_vecs_multi_q5_k,
+            (BlockType::Q6K, false) => &kernels.mat_vecs_q6_k,
+            (BlockType::Q6K, true) if wide => &kernels.mat_vecs_multi_wide_q6_k,
+            (BlockType::Q6K, true) => &kernels.mat_vecs_multi_q6_k,
+            (BlockType::IQ4XS, false) => &kernels.mat_vecs_iq4_xs,
+            (BlockType::IQ4XS, true) if wide => &kernels.mat_vecs_multi_wide_iq4_xs,
+            (BlockType::IQ4XS, true) => &kernels.mat_vecs_multi_iq4_xs,
+            (BlockType::IQ4NL, false) => &kernels.mat_vecs_iq4_nl,
+            (BlockType::NVFP4, false) => &kernels.mat_vecs_nvfp4,
+            (BlockType::IQ4KS, false) => &kernels.mat_vecs_iq4_ks,
+            (BlockType::IQ4NL, true) if wide => &kernels.mat_vecs_multi_wide_iq4_nl,
+            (BlockType::NVFP4, true) if wide => &kernels.mat_vecs_multi_wide_nvfp4,
+            (BlockType::IQ4NL, true) => &kernels.mat_vecs_multi_iq4_nl,
+            (BlockType::NVFP4, true) => &kernels.mat_vecs_multi_nvfp4,
+            (BlockType::IQ4KS, true) if wide => &kernels.mat_vecs_multi_wide_iq4_ks,
+            (BlockType::IQ4KS, true) => &kernels.mat_vecs_multi_iq4_ks,
+            (BlockType::IQ3S, false) => &kernels.mat_vecs_iq3_s,
+            (BlockType::IQ3S, true) if wide => &kernels.mat_vecs_multi_wide_iq3_s,
+            (BlockType::IQ3S, true) => &kernels.mat_vecs_multi_iq3_s,
+            (BlockType::Q3K, false) => &kernels.mat_vecs_q3_k,
+            (BlockType::Q3K, true) if wide => &kernels.mat_vecs_multi_wide_q3_k,
+            (BlockType::Q3K, true) => &kernels.mat_vecs_multi_q3_k,
+            (BlockType::MXFP4, false) => &kernels.mat_vecs_mxfp4,
+            (BlockType::MXFP4, true) if wide => &kernels.mat_vecs_multi_wide_mxfp4,
+            (BlockType::MXFP4, true) => &kernels.mat_vecs_multi_mxfp4,
+        };
+        (pipeline, rows_a_group)
     }
 }
 
@@ -3824,7 +3845,8 @@ mod tests {
     // a check compares every this-many rows and tokens (and the last of each) with the f64 product
     const PROMPT_CHECK_STEP: usize = 37;
     // largest error a build may show against the f64 product, as a share of the output's absolute mass: measured
-    // up to 7e-5 (f16 activations) and 8e-4 (int8 activations, the scalar tiles' NVFP4) on the 3090, a break probe 0.05+
+    // up to 7e-5 (f16 activations) and 1.4e-3 (int8 activations, the unrolled NVFP4 matvec) on the 3090, a break
+    // probe 0.05+
     const CM2_PROMPT_TOLERANCE: f64 = 2e-4;
     const INT8_PROMPT_TOLERANCE: f64 = 2e-3;
     // the cm2 expert builds sum in f16 (as llama.cpp's MUL_MAT_ID; KLD level with f32 sums when chosen): up to 6e-4
@@ -3894,6 +3916,41 @@ mod tests {
     // activations converted or quantized), any build of the family dispatched as the op dispatches it (no K split), and
     // its output checked against an f64 product over the weights the device's embedding gather dequantizes (checked
     // against the CPU's in inference-tensor), so `diagnose` and `compare` take the family
+    // a matrix's weights as the device's embedding gather dequantizes them (checked against the CPU's in inference-tensor)
+    fn dequantized(
+        context: &Arc<Context>,
+        ty: BlockType,
+        weights: &Arc<Buffer>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>> {
+        let ids: Vec<u32> = (0..rows as u32).collect();
+        let ids = Arc::new(Buffer::with_bytes(
+            context.device(),
+            &ids.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>(),
+        )?);
+        let out = Arc::new(Buffer::new(context.device(), rows * cols * 4)?);
+        let w: Arc<dyn Bound> = weights.clone();
+        context.submit(|r| {
+            r.embed(&Embed {
+                ty,
+                weights: &w,
+                vocab: rows,
+                cols,
+                ids: (&ids, 0),
+                count: rows,
+                y: &out,
+            })
+        })?;
+        let dense = out.read_f32()?;
+        if let Some(bad) = dense.iter().find(|v| !v.is_finite()) {
+            return Err(Error::Invalid(format!(
+                "{ty:?} test weights dequantize to {bad}"
+            )));
+        }
+        Ok(dense)
+    }
+
     struct PromptMatmul {
         context: Arc<Context>,
         family: PromptFamily,
@@ -3933,32 +3990,7 @@ mod tests {
                 MatVec::scratch_bytes(tokens, cols, false),
             )?);
             let y = Arc::new(Buffer::new(context.device(), tokens * rows * 4)?);
-            let dense = {
-                let ids: Vec<u32> = (0..rows as u32).collect();
-                let ids = Arc::new(Buffer::with_bytes(
-                    context.device(),
-                    &ids.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>(),
-                )?);
-                let out = Arc::new(Buffer::new(context.device(), rows * cols * 4)?);
-                let w: Arc<dyn Bound> = weights[0].clone();
-                context.submit(|r| {
-                    r.embed(&Embed {
-                        ty,
-                        weights: &w,
-                        vocab: rows,
-                        cols,
-                        ids: (&ids, 0),
-                        count: rows,
-                        y: &out,
-                    })
-                })?;
-                out.read_f32()?
-            };
-            if let Some(bad) = dense.iter().find(|v| !v.is_finite()) {
-                return Err(Error::Invalid(format!(
-                    "{ty:?} test weights dequantize to {bad}"
-                )));
-            }
+            let dense = dequantized(context, ty, &weights[0], rows, cols)?;
             let mut s_off = 0;
             context.submit(|r| {
                 if family.int8_activations() {
@@ -4683,6 +4715,106 @@ mod tests {
             }
         }
         eprintln!("{total} expert-matmul builds checked");
+        assert!(
+            differing.is_empty(),
+            "builds off their reference: {differing:#?}"
+        );
+        Ok(())
+    }
+
+    // a decode matvec's shapes, (rows, cols, x_rows), that make the op pick each build for `ty`: plain, unrolled (3+ rows)
+    // and wide (4096+ rows unrolled), the long Q8_0/Q4_0 builds (4096+ cols; Q4_0's in pairs at an even block count),
+    // and Q6_K's short one (512 cols or fewer)
+    fn matvec_shapes(ty: BlockType) -> Vec<(usize, usize, usize)> {
+        let mut shapes = vec![(320, 2048, 1), (320, 2048, 4), (4096, 2048, 4)];
+        match ty {
+            BlockType::Q8_0 => shapes.extend([(320, 4096, 1), (320, 4096, 4)]),
+            BlockType::Q4_0 => shapes.extend([(320, 4096, 1), (320, 4128, 1), (320, 4096, 4)]),
+            BlockType::Q6K => shapes.extend([(320, 512, 1), (320, 512, 4)]),
+            _ => {}
+        }
+        shapes
+    }
+
+    // every decode matvec build (mat_vecs_*), each reached through the op at a shape that picks it, its residual rows on
+    // and off, against the f64 product of the dequantized weights; the matrix-core verify matvec is left out
+    #[test]
+    fn every_decode_matvec_build_matches_its_reference() -> Result<()> {
+        let Ok(context) = Context::new() else {
+            return Ok(());
+        };
+        let mut picked = std::collections::BTreeSet::new();
+        let mut total = 0;
+        let mut differing = Vec::new();
+        for ty in EVERY_BLOCK_TYPE {
+            for (rows, cols, x_rows) in matvec_shapes(ty) {
+                let mut host = vec![0u8; len(ty, rows, cols)];
+                finite_weights(ty, &mut host, rows, cols);
+                let buffer = Arc::new(Buffer::with_bytes(context.device(), &host)?);
+                let dense = dequantized(&context, ty, &buffer, rows, cols)?;
+                let weights: Arc<dyn Bound> = buffer;
+                let build = context
+                    .kernels
+                    .mat_vec_build(ty, rows, cols, x_rows, 0)
+                    .0
+                    .name();
+                picked.insert(build);
+                let x: Vec<f32> = (0..x_rows * cols)
+                    .map(|i| ((i * 37 % 101) as f32 - 50.0) / (25.0 + (i / cols) as f32))
+                    .collect();
+                for residual in [false, true] {
+                    let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+                    let scratch = Arc::new(Buffer::new(
+                        context.device(),
+                        MatVec::scratch_bytes(x_rows, cols, residual),
+                    )?);
+                    let y = Arc::new(Buffer::new(context.device(), x_rows * rows * 4)?);
+                    let op = MatVec {
+                        ty,
+                        weights: &weights,
+                        rows,
+                        cols,
+                        x: &xs,
+                        x_offset: 0,
+                        y: &y,
+                        y_offset: 0,
+                        x_rows,
+                        scratch: &scratch,
+                        residual,
+                    };
+                    let name =
+                        format!("{build} ({rows}x{cols}, {x_rows} rows, residual {residual})");
+                    let (ran, off) = every_build([(name, ())], INT8_PROMPT_TOLERANCE, |_| {
+                        context.submit(|r| r.mat_vec_routed(&op, false))?;
+                        let got = y.read_f32()?;
+                        let mut worst = 0f64;
+                        for m in 0..x_rows {
+                            let xm = &x[m * cols..][..cols];
+                            for row in 0..rows {
+                                let (mut want, mut mass) = (0f64, 0f64);
+                                for (w, x) in dense[row * cols..][..cols].iter().zip(xm) {
+                                    let p = f64::from(*w) * f64::from(*x);
+                                    want += p;
+                                    mass += p.abs();
+                                }
+                                let error = (f64::from(got[m * rows + row]) - want).abs()
+                                    / mass.max(f64::MIN_POSITIVE);
+                                worst = worst.max(error);
+                            }
+                        }
+                        Ok(worst)
+                    });
+                    total += ran;
+                    differing.extend(off);
+                }
+            }
+        }
+        let missed: Vec<_> = Kernels::NAMES
+            .iter()
+            .filter(|name| name.starts_with("mat_vecs_") && !picked.contains(*name))
+            .collect();
+        eprintln!("{} decode matvec builds over {total} runs", picked.len());
+        assert!(missed.is_empty(), "builds no shape picked: {missed:?}");
         assert!(
             differing.is_empty(),
             "builds off their reference: {differing:#?}"

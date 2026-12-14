@@ -1715,3 +1715,43 @@ the cause?
 **Change:** a cache file past 64 MiB (5x a full set) is not loaded. That process compiles what it uses (~9 s, once)
 and writes back only those pipelines, so the file stays bounded without tracking entries. With the 171 MB file back in
 place, the first test ran 6.6 s and wrote 12.8 MB; the next ran 0.40 s.
+
+## Run 49 - 2026-12-14 06:51
+
+**Question:** #1247 item 13 for the decode matvecs. Does every `mat_vecs_*` build match its reference, including the
+ones a given model's shapes never pick? Run 41 left Qwen4's decode ~0.017 KLD above its prompt pass on both backends.
+
+**Change:** the op's build choice moved into `Kernels::mat_vec_build(ty, rows, cols, x_rows, weight_offset)`, the one
+place that picks a build. The test reaches each build through the op itself (matrix-core verify matvec off), at shapes
+that make it pick that build:
+- plain: 320 x 2048, 1 row
+- unrolled: 4 rows
+- wide: 4096 rows, unrolled
+- long Q8_0/Q4_0: 4096 cols, 1 and 4 rows
+- Q4_0 pairs vs long: 4096 vs 4128 cols, 1 row
+- Q6_K short: 512 cols
+
+Each shape runs with residual rows off and on. The f64 reference uses weights the embedding gather dequantizes. A list
+of pipeline names from `kernels!` checks that every `mat_vecs_*` build was picked.
+
+**Command:** `cargo nextest run -p vulkan-kernel-kit -p inference-vulkan --features
+inference-vulkan/vulkan,vulkan-kernel-kit/device-tests -E 'test(/every_decode_matvec_build/)'`
+
+**Finding:**
+- **Coverage and result:** every build is picked (51 builds over 104 runs) and all pass.
+- **Worst errors**, as a share of the output's absolute mass:
+
+| build | worst error |
+|---|---|
+| `mat_vecs_multi_nvfp4`, `mat_vecs_multi_wide_nvfp4` | 1.4e-3 |
+| `mat_vecs_nvfp4` | 8.9e-4 |
+| `mat_vecs_short_q6_k` | 8.7e-4 |
+| every other build | below 8.7e-4 |
+
+  These sit at the int8-activation level the scalar prompt tiles showed (Run 45).
+- **Break probe:** with each build told half its cols, all 104 runs fail (min 4.8e-2).
+- **Not the decode gap:** no build is off its reference by more than its activation rounding, so Run 41's decode gap
+  isn't one broken build. q8_1 activation rounding stays the likelier cause.
+
+**Next:** the matrix-core verify matvec (`mul_mvc`) and the GLU / expert matvecs, which have their own build choices;
+then attention.
