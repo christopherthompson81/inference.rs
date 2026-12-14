@@ -1981,3 +1981,40 @@ The Q4_0 records came from the branch build, so their shipped baseline is 128. Q
 
 **Decision:** drop the 128-thread Q4_0 GLU. A 1-2% kernel gain at one width doesn't pay for a 16% loss at another,
 and choosing threads by width needs a second build for a 0.5% decode effect.
+## Run 55 - 2026-12-14 12:40
+
+**Question:** #1247 item 12. `PAGED_STREAM_WAVE = 64`, a 3090 constant, decides how long the wide-head (512-thread)
+decode stream builds keep 16-position chunks; it also sizes the partials. Can it come from the device, so other GPUs
+get their own boundary?
+
+**Command:** `VULKAN_KIT_PROFILE=1 cargo test -p inference-vulkan --features vulkan --lib -- --ignored --nocapture
+decode_attention_at_each_chunk`. The bench gains a 640-position length and prints the wave in use.
+
+**Finding:**
+- **The kit's residency overshoots.** With the wave set to the compute units times the 16-position build's
+  workgroups a unit (`Pipeline::workgroups_a_unit`), the 3090 got 164: 82 SMs x 2.
+- **The real crossover is near one workgroup a unit.** Decode plus reduce for 512-wide heads, 2 kv heads:
+
+  | Positions | 16-position chunks | 32-position chunks | 16-chunk workgroups |
+  |---|---|---|---|
+  | 512 | 12.3 us | 13.0 us | 64 |
+  | 640 | 12.1 us | 13.3 us | 80 |
+  | 768 | 14.6 us | 13.7 us | 96 |
+  | 1024 | 16.6 us | 14.3 us | 128 |
+
+  So at 164, the op kept 16-position chunks at 768 and 1024 and lost 1-2 us there.
+- **Why:** past one workgroup a unit, the reduce's extra chunks cost more than the extra parallelism saves, even
+  though two workgroups fit. The old 64 was a conservative guess at the same boundary: it gave up 1.2 us at 640.
+- **The change:** the wave is the device's compute units (`ops::stream_wave`), with 64 where the driver doesn't say.
+  The context holds it, and `PagedDecode::partials_bytes` takes the context.
+- **At 82, the op's pick is the fastest build** at every length for 512-wide heads with 1 or 2 kv heads (Gemma 4 12B
+  and 26B).
+  - For 256-wide heads, it misses by 0.5 us at one point (8 kv heads, 384 positions: 32 at 11.1 against 16 at 10.6);
+    the old 64 made the same choice there.
+  - Gains over the old 64 come at 640 positions: 12.1 against 13.3 us for 512-wide heads, 10.3 against 10.7 for
+    256-wide.
+- **Correctness:** the decode attention tests pass, the every-build test among them.
+
+**On other GPUs:** this is a measured rule on one GPU (one 16-position workgroup a unit), now scaled by each device's
+own unit count rather than a fixed 64. The 780M (12 CUs) would keep 16-position chunks only to 96 positions on one kv
+head. That boundary isn't measured; the laptop is left alone.

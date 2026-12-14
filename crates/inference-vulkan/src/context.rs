@@ -52,6 +52,8 @@ pub struct Context {
     pub(crate) kernels: Arc<Kernels>,
     // the matrix-core kernels, on a device that has them
     pub(crate) coop: Option<Arc<CoopKernels>>,
+    // the most workgroups the wide decode stream build takes at 16 positions (`ops::stream_wave`)
+    pub(crate) stream_wave: usize,
     // the prompt matmuls take them too (prompt attention always does)
     coop_matmuls: bool,
     // decode activations already quantized, until something writes their buffer or their blocks'
@@ -140,8 +142,10 @@ impl Context {
         let watched = quantized.clone();
         device.on_write(Box::new(move |buffer| forget(&watched, buffer)))?;
         let block_counters = (0..=device.streams()).map(|_| Mutex::new(None)).collect();
+        let stream_wave = crate::ops::stream_wave(&device);
         Ok(Arc::new(Self {
             coop_matmuls: mode == MatrixCores::Any || !device.is_unified(),
+            stream_wave,
             device,
             kernels,
             coop,

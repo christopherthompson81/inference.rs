@@ -3509,6 +3509,7 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
         dtype: f32,
     };
     let partials = Arc::new(device.buffer(inference_vulkan::PagedDecode::partials_bytes(
+        &device.context,
         seqs,
         heads,
         head_size,
