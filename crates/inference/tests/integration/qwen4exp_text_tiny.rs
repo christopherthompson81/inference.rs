@@ -475,6 +475,50 @@ async fn vulkan_prefill_scores_as_decode(shape: &TinyShape) -> anyhow::Result<()
     Ok(())
 }
 
+// A Vulkan greedy decode that samples on the device replays each step before the token it reads is back, its PLE rows
+// copied in once the host has gathered them: it writes what a decode with logprobs (each step on the host) does.
+#[tokio::test]
+async fn flash_next_vulkan_lookahead_decode_matches_host_steps() -> anyhow::Result<()> {
+    if !cfg!(feature = "vulkan") || inference_tensor::Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    let checkpoint = tiny_flash_next_shaped(SPARSE_BUDGET, false, &TINY_SHAPE)?;
+    let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_device("vulkan:0")
+        .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let text = |logprobs: bool| {
+        let model = &model;
+        async move {
+            let mut request = serde_json::json!({
+                "model": "default", "prompt": PROMPT.to_vec(), "max_tokens": DECODED_STEPS, "temperature": 0.0,
+                "ignore_eos": true,
+            });
+            if logprobs {
+                request["logprobs"] = 1.into();
+            }
+            let response: serde_json::Value = serde_json::from_str(
+                &model
+                    .completion_json(request.to_string().as_bytes())
+                    .await?,
+            )?;
+            response["choices"][0]["text"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| anyhow::anyhow!("no text in {response}"))
+        }
+    };
+    let stepped = text(true).await?;
+    let lookahead = text(false).await?;
+    assert_eq!(
+        lookahead, stepped,
+        "device-sampled decode left the host-stepped one"
+    );
+    Ok(())
+}
+
 // Each prompt's trace, per round of concurrent requests (batches of 1, 3, then 5 rows at different positions).
 async fn sparse_paged_rounds() -> anyhow::Result<decode_graphs::Rounds> {
     let checkpoint = tiny_flash_next(SPARSE_BUDGET)?;

@@ -41,7 +41,14 @@ pub struct VulkanDecodeLaunch {
     pub(crate) position_ids: Vec<usize>,
     pub(crate) extra: Vec<(&'static str, Tensor)>,
     // what a token-window model reads before the step's tokens, its rows' tokens up to the step's input
-    pub(crate) window: Option<crate::model::TokenWindow>,
+    pub(crate) window: Option<LaunchWindow>,
+}
+
+/// The token window a launched step's model reads: known on the host, or kept by the model's gather thread, which
+/// advanced it past the step's input tokens once they were read back.
+pub(crate) enum LaunchWindow {
+    Host(crate::model::TokenWindow),
+    Gathered,
 }
 
 impl VulkanDecodeLaunch {

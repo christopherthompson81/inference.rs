@@ -144,6 +144,16 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
         Ok(false)
     }
     fn unstage_decode_window(&self) {}
+    /// As [`NormalModel::stage_decode_window`] for `window` (none: the window the last call left) advanced by `tokens`,
+    /// which the device holds once the work recorded so far runs: the step waits on the device for the host to gather
+    /// them, so it can be submitted before they exist. False for a model that cannot.
+    fn stage_decode_window_after(
+        &self,
+        _window: Option<&crate::model::TokenWindow>,
+        _tokens: &Tensor,
+    ) -> inference_tensor::Result<bool> {
+        Ok(false)
+    }
     /// True only when the full forward handles packed prompts and never treats physical rows as logical requests.
     fn supports_packed_prefill(&self) -> bool {
         false
@@ -321,6 +331,14 @@ pub trait MultimodalModel:
         Ok(false)
     }
     fn unstage_decode_window(&self) {}
+    /// As `NormalModel::stage_decode_window_after`.
+    fn stage_decode_window_after(
+        &self,
+        _window: Option<&crate::model::TokenWindow>,
+        _tokens: &Tensor,
+    ) -> inference_tensor::Result<bool> {
+        Ok(false)
+    }
     fn device(&self) -> &Device;
     fn cache(&self) -> &EitherCache;
     fn max_seq_len(&self) -> usize;

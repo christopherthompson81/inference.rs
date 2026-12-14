@@ -2236,3 +2236,38 @@ into mapped memory and signals. The flush and submit (~166 us) leave the critica
 gather stay. Captures are one command buffer already (never split), so the submit cost is not a buffer count.
 
 The profile's per-op host column now reads "us of host time since the dispatch before", which is what it measures.
+
+## Run 82 - 2026-12-13 18:58
+
+Question: does submitting replay N+1 before token N exists, with the PLE rows copied in behind a wait for the host,
+close Run 81's per-token idle?
+
+First try, a one-thread shader polling a mapped host word (`coherent volatile`, then `#pragma
+use_vulkan_memory_model` atomic loads with device-scope acquire + make-visible): neither ever saw the host's write. A
+gate test that rings after 20 ms spun to its bound (2^28 plain reads ~11 s, then device lost; 2^24 atomic loads
+3.7 s, ~220 ns each). The 3090 caches the host page; Vulkan makes host writes visible only at a submit or through a
+host-stage dependency. An early "pass" at 2^21 reads was the bound running out (~20 ms) just as the host rang.
+
+What works: `vkCmdWaitEvents` on an event the host sets (`vkSetEvent`), source stage HOST with a HOST_WRITE ->
+TRANSFER_READ barrier, then the copy, then `vkCmdResetEvent` after it. The kit's `HostEvent` +
+`Recorder::wait_host_then_copy`; inference-tensor's `HostGate` (payload in a mapped host buffer); the Qwen PLE
+`DecodeGather` thread reads token N back (its own `read_u32_later`, a submit ahead of the waiting batch), advances the
+window it keeps, gathers every PLE layer's rows into the payload and sets the event. The decode launch carries
+`LaunchWindow::Gathered` once the thread holds the window. The device waits without a bound, so the thread rings even
+when the gather fails or panics, and the next staging reports it.
+
+`dec_text2.sh` (UD-IQ4_XS default serve plan, 2 x 1000 greedy tokens, md5 of each reply), alternating:
+
+| build | wall (s) | server decode tok/s | replies |
+|---|---|---|---|
+| #1259 (`inference.qr3`) | 8.10 / 8.42, 8.11 / 8.45 | 134.4 / 135.6, 133.6 / 134.1 | 17cfaa17 0b3fd5ed |
+| gated (`inference.gate`) | 7.69 / 8.06, 7.69 / 8.04 | 143.0 / 143.0, 142.9 / 143.0 | 17cfaa17 0b3fd5ed |
+| CUDA, same build | 7.79 / 7.84 | 143.0 / 143.0 | (own) |
+
+Same replies, -0.4 s per 1000 tokens, server decode level with CUDA. Under `VULKAN_KIT_PROFILE` the gate's wait sits
+inside a batch (busy, not idle), and the profiler's own cost (122 tok/s) swamps it: unprofiled pairs decide this one.
+
+Break probe: no existing tiny test reached the gated path. `complete` asks for logprobs, which keeps sampling on the host
+and the lookahead off (rows shifted by +0.5 in the gather passed every Vulkan test, with no gather run). New
+`flash_next_vulkan_lookahead_decode_matches_host_steps`: 100 greedy tokens without logprobs (95 gated gathers) against
+the same with logprobs. Shifted rows fail it; the real gather passes.

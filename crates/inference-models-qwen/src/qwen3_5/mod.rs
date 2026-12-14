@@ -289,6 +289,14 @@ impl MultimodalModel for Qwen3_5Model {
         NormalModel::unstage_decode_window(&self.text);
     }
 
+    fn stage_decode_window_after(
+        &self,
+        window: Option<&crate::model::TokenWindow>,
+        tokens: &Tensor,
+    ) -> Result<bool> {
+        NormalModel::stage_decode_window_after(&self.text, window, tokens)
+    }
+
     fn supports_mixed_media_batches(&self) -> bool {
         true
     }

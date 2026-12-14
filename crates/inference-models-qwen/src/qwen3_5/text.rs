@@ -1548,6 +1548,8 @@ pub struct Qwen3_5TextModel {
     ple_stash: Mutex<Option<PleStash>>,
     // a Vulkan decode step's n-gram rows for every PLE layer, gathered before the step into a buffer a batch size
     ple_staged: Mutex<StagedPle>,
+    // the gather thread a gated decode step's rows come from, started by the first gated step
+    ple_gather: Mutex<Option<Arc<super::ple::DecodeGather>>>,
     // Target layers whose outputs a DFlash drafter consumes; empty when none is attached
     dflash_tap_layers: Mutex<Vec<usize>>,
     dflash_hyper_tap: Mutex<HyperTap>,
@@ -2312,6 +2314,7 @@ impl Qwen3_5TextModel {
             deferred_tree_moves: Mutex::new(None),
             ple_stash: Mutex::new(None),
             ple_staged: Mutex::new(StagedPle::default()),
+            ple_gather: Mutex::new(None),
             dflash_tap_layers: Mutex::new(Vec::new()),
             dflash_hyper_tap: Mutex::new(HyperTap::default()),
             rebuild,
@@ -3497,6 +3500,47 @@ impl Qwen3_5TextModel {
         Ok(true)
     }
 
+    /// As [`Self::stage_ple_rows`] for `window` (none: the window the last gated step left) advanced by `tokens`,
+    /// which the device holds once the work recorded so far runs: gathered on a thread once they are read back, behind a
+    /// wait on the device, so the step can be submitted before they exist. False where the ungated staging never ran.
+    pub fn stage_ple_rows_after(
+        &self,
+        window: Option<&crate::model::TokenWindow>,
+        tokens: &Tensor,
+    ) -> Result<bool> {
+        let ples: Vec<&PleLayer> = self.layers.iter().filter_map(|l| l.ple.as_ref()).collect();
+        if ples.is_empty() || !self.device.is_vulkan() {
+            return Ok(false);
+        }
+        let Some(staged) = self
+            .ple_staged
+            .lock()
+            .expect("staged PLE rows poisoned")
+            .buffers
+            .get(&tokens.elem_count())
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        let gather = {
+            let mut gather = self.ple_gather.lock().expect("PLE gather poisoned");
+            match &*gather {
+                Some(gather) => gather.clone(),
+                None => {
+                    let lookups = ples.iter().map(|ple| ple.lookup()).collect();
+                    let started = Arc::new(super::ple::DecodeGather::new(
+                        lookups,
+                        ples[0].preceding_tokens(),
+                    )?);
+                    *gather = Some(started.clone());
+                    started
+                }
+            }
+        };
+        gather.stage(window, tokens, &staged)?;
+        Ok(true)
+    }
+
     pub fn unstage_ple_rows(&self) {
         self.ple_staged
             .lock()
@@ -4206,6 +4250,14 @@ impl NormalModel for Qwen3_5TextModel {
 
     fn unstage_decode_window(&self) {
         self.unstage_ple_rows();
+    }
+
+    fn stage_decode_window_after(
+        &self,
+        window: Option<&crate::model::TokenWindow>,
+        tokens: &Tensor,
+    ) -> Result<bool> {
+        self.stage_ple_rows_after(window, tokens)
     }
 
     fn token_window(&self) -> Option<usize> {
