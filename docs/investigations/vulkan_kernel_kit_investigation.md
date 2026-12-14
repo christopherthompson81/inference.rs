@@ -1755,3 +1755,47 @@ inference-vulkan/vulkan,vulkan-kernel-kit/device-tests -E 'test(/every_decode_ma
 
 **Next:** the matrix-core verify matvec (`mul_mvc`) and the GLU / expert matvecs, which have their own build choices;
 then attention.
+
+## Run 50 - 2026-12-14 10:17
+
+**Question:** #1247 item 13 for the rest of the matvecs: the GLU decode matvecs, the expert decode matvecs (cache-only
+and split over a host stack) and the matrix-core verify matvec. Does every build match its reference?
+
+**Change:** the GLU's build choice moved into `Kernels::glu_mat_vec_build` and `glu_writes_q8`, as Run 49 did for the
+plain matvec. Three tests reach each build through its op:
+- `every_glu_matvec_build_matches_its_reference`:
+  - SiluMul over distinct gate and up weights, 1 and 4 rows, residual rows on and off.
+  - Q8_0's int8-output builds are also checked through the Q8_0 matvec that reads their blocks next. It must give,
+    bit for bit, what it gives over the output quantized afresh.
+- `every_expert_matvec_build_matches_its_reference`:
+  - 6 cached and 4 host experts, three route sets: a token's 8 routes over one row (one skipped), a row a route, and a
+    split set with two host routes admitted into cache slots.
+  - Skipped routes must read zero, and the admitted experts' bytes must match the host's.
+- `every_verify_matvec_build_matches_its_reference`: `mul_mvc` plain and fused, at the smallest matrix it takes
+  (10240 x 4096) and 6 and 8 rows, every 97th row checked.
+
+**Finding:**
+- **Coverage and result:** every build is picked and all pass on the 3090.
+
+| family | builds (runs) | worst error | break probe (half cols) |
+|---|---|---|---|
+| GLU | 32 (60) | 9.3e-4 (NVFP4) | all 60 fail, min 2.3e-2 |
+| expert | 30 (45) | 1.35e-3 (NVFP4) | all 45 fail, min 6.1e-2 |
+| verify (IQ4_KS only on this device) | 2 (4) | 2.5e-5 | all 4 fail, min 1.09 |
+
+- **A race in `moe_mat_vecs_split_iq4_ks`**, found on the expert test's first run:
+  - The failure was intermittent: 17 of 30 runs failed, with errors from 2.9e-2 to 6.7e-2.
+  - Cause: as the split build reads a host expert it copies the expert into a cache slot, then reads the rows back
+    from there. Each workgroup copied its 8 rows' bytes as if rows were contiguous. IQ4_KS is uploaded in interleaved
+    16-row groups, so a workgroup copied half a group and read back bytes its neighbour hadn't copied yet.
+  - The copy itself ended whole, which is why the admitted bytes matched. Only the products read in that pass were
+    wrong, on every step that admitted an IQ4_KS expert.
+  - Fix: a type's reader names its layout group (`ROW_GROUP`, 16 for IQ4_KS, 1 elsewhere), and the copy takes the whole
+    groups covering the workgroup's rows. A neighbour writes the same bytes, so the overlap is harmless. After the fix,
+    30 of 30 runs pass.
+- **GLU int8-output error is rounding, not a bug:** checked against the f64 product, the matvec reading these builds'
+  output was 2.6e-3 (1 row) and 3.9e-3 (4 rows) off. The same matvec over the output quantized afresh was off by
+  exactly the same amounts. So the excess is int8 rounding of the GLU's output (heavier-tailed than the test
+  activations), and the bit-for-bit comparison is the check that holds.
+
+**Next:** attention (paged decode and prompt builds, flash attention, sparse attention), the last family of item 13.

@@ -2131,13 +2131,7 @@ impl Recorder<'_> {
             op.scratch,
             op.residual,
         )?;
-        // its output's blocks would carry no residuals
-        let q8_out = fuse
-            && !op.residual
-            && op.ty == BlockType::Q8_0
-            && op.rows.is_multiple_of(BLOCK_VALUES)
-            && op.x_rows * op.rows <= FUSED_Q8_MAX
-            && !Arc::ptr_eq(op.x, op.y);
+        let q8_out = fuse && glu_writes_q8(op);
         let multi = op.x_rows >= GLU_MATVEC_UNROLL_ROWS;
         let groups = op.rows.div_ceil(if q8_out { 1 } else { MATVEC_ROWS });
         let groups_x = crate::ops::grid_x(groups);
@@ -2168,43 +2162,43 @@ impl Recorder<'_> {
             )?);
             let out_s_off = values / BLOCK_VALUES * Q8_WORD_BYTES / Q8_SCALE_BYTES;
             bytes.extend(push_words(&[out_s_off])?);
-            let kernels = &self.context.kernels;
-            let pipeline = if multi {
-                &kernels.glu_mat_vecs_multi_q8_0_q8
-            } else {
-                &kernels.glu_mat_vecs_q8_0_q8
-            };
-            pipeline.dispatch(
-                self,
-                &[
-                    op.gate.vk_buffer(),
-                    blocks.buffer,
-                    op.y.buffer,
-                    blocks.buffer,
-                    op.up.vk_buffer(),
-                    out.buffer,
-                    out.buffer,
-                    counters,
-                ],
-                &bytes,
-                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
-            );
+            self.context
+                .kernels
+                .glu_mat_vec_build(op.ty, multi, true)
+                .dispatch(
+                    self,
+                    &[
+                        op.gate.vk_buffer(),
+                        blocks.buffer,
+                        op.y.buffer,
+                        blocks.buffer,
+                        op.up.vk_buffer(),
+                        out.buffer,
+                        out.buffer,
+                        counters,
+                    ],
+                    &bytes,
+                    [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+                );
             self.context
                 .remember_quantized(op.y, 0, values, &out, out_s_off, false);
             self.retain(out);
         } else {
-            self.context.kernels.glu_mat_vecs(op.ty, multi).dispatch(
-                self,
-                &[
-                    op.gate.vk_buffer(),
-                    blocks.buffer,
-                    op.y.buffer,
-                    blocks.buffer,
-                    op.up.vk_buffer(),
-                ],
-                &bytes,
-                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
-            );
+            self.context
+                .kernels
+                .glu_mat_vec_build(op.ty, multi, false)
+                .dispatch(
+                    self,
+                    &[
+                        op.gate.vk_buffer(),
+                        blocks.buffer,
+                        op.y.buffer,
+                        blocks.buffer,
+                        op.up.vk_buffer(),
+                    ],
+                    &bytes,
+                    [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+                );
         }
         self.retain(blocks);
         self.retain(op.gate.clone() as crate::Retained);
@@ -2215,7 +2209,26 @@ impl Recorder<'_> {
     }
 }
 
+// whether a GLU matvec writes its output's int8 blocks too (Q8_0 over whole 32-row blocks), for the matvec reading it;
+// residual rows' blocks would carry no residuals
+fn glu_writes_q8(op: &GluMatVec<'_>) -> bool {
+    !op.residual
+        && op.ty == BlockType::Q8_0
+        && op.rows.is_multiple_of(BLOCK_VALUES)
+        && op.x_rows * op.rows <= FUSED_Q8_MAX
+        && !Arc::ptr_eq(op.x, op.y)
+}
+
 impl Kernels {
+    /// The GLU matvec build for `ty`: unrolled where `multi`, writing its output's int8 blocks too where `q8_out`.
+    pub(crate) fn glu_mat_vec_build(&self, ty: BlockType, multi: bool, q8_out: bool) -> &Pipeline {
+        match (q8_out, multi) {
+            (true, true) => &self.glu_mat_vecs_multi_q8_0_q8,
+            (true, false) => &self.glu_mat_vecs_q8_0_q8,
+            (false, _) => self.glu_mat_vecs(ty, multi),
+        }
+    }
+
     /// The decode matvec build for `x_rows` rows of a `rows x cols` matrix of `ty` at `weight_offset` bytes, and its
     /// weight rows a workgroup: the one place that picks it, for the op and for the test that runs every build.
     pub(crate) fn mat_vec_build(
@@ -4722,6 +4735,105 @@ mod tests {
         Ok(())
     }
 
+    // `N` matrices of `ty` (distinct weights), each as a bound buffer and as the embedding gather dequantizes it
+    fn test_matrices<const N: usize>(
+        context: &Arc<Context>,
+        ty: BlockType,
+        rows: usize,
+        cols: usize,
+    ) -> Result<[(Arc<Buffer>, Vec<f32>); N]> {
+        let mut host = vec![0u8; len(ty, N * rows, cols)];
+        finite_weights(ty, &mut host, N * rows, cols);
+        let buffer = Arc::new(Buffer::with_bytes(context.device(), &host)?);
+        let dense = dequantized(context, ty, &buffer, N * rows, cols)?;
+        let bytes = len(ty, rows, cols);
+        let mut matrices = Vec::with_capacity(N);
+        for i in 0..N {
+            let weights = Arc::new(Buffer::with_bytes(
+                context.device(),
+                &host[i * bytes..][..bytes],
+            )?);
+            matrices.push((weights, dense[i * rows * cols..][..rows * cols].to_vec()));
+        }
+        Ok(matrices.try_into().unwrap_or_else(|_| unreachable!()))
+    }
+
+    // u32s as the bytes a buffer holds them in
+    fn u32_bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    // `x_rows` activation rows of `cols`, each row its own scale
+    fn test_rows(x_rows: usize, cols: usize) -> Vec<f32> {
+        (0..x_rows * cols)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / (25.0 + (i / cols) as f32))
+            .collect()
+    }
+
+    // a row's product with `x`, and its absolute mass
+    fn dot(w: &[f32], x: &[f32]) -> (f64, f64) {
+        w.iter().zip(x).fold((0.0, 0.0), |(sum, mass), (w, x)| {
+            let p = f64::from(*w) * f64::from(*x);
+            (sum + p, mass + p.abs())
+        })
+    }
+
+    // the worst error of `got` (x rows by weight rows) against the f64 product, as a share of each output's absolute
+    // mass, over every `step`th weight row and the last
+    fn product_error(
+        dense: &[f32],
+        x: &[f32],
+        got: &[f32],
+        (rows, cols): (usize, usize),
+        step: usize,
+    ) -> f64 {
+        let mut worst = 0f64;
+        for m in 0..x.len() / cols {
+            for row in (0..rows).step_by(step).chain([rows - 1]) {
+                let (want, mass) = dot(&dense[row * cols..][..cols], &x[m * cols..][..cols]);
+                let error =
+                    (f64::from(got[m * rows + row]) - want).abs() / mass.max(f64::MIN_POSITIVE);
+                worst = worst.max(error);
+            }
+        }
+        worst
+    }
+
+    // the worst error of a SiluMul GLU's `got` against its f64 halves, as a share of what each half's mass moves it by
+    fn glu_error(
+        gate: &[f32],
+        up: &[f32],
+        x: &[f32],
+        got: &[f32],
+        (rows, cols): (usize, usize),
+        step: usize,
+    ) -> f64 {
+        let silu = |v: f64| v / (1.0 + (-v).exp());
+        let mut worst = 0f64;
+        for m in 0..x.len() / cols {
+            let xm = &x[m * cols..][..cols];
+            for row in (0..rows).step_by(step).chain([rows - 1]) {
+                let (g, g_mass) = dot(&gate[row * cols..][..cols], xm);
+                let (u, u_mass) = dot(&up[row * cols..][..cols], xm);
+                // silu's slope stays under 1.1
+                let moved = 1.1 * g_mass * u.abs() + silu(g).abs() * u_mass;
+                let error = (f64::from(got[m * rows + row]) - silu(g) * u).abs()
+                    / moved.max(f64::MIN_POSITIVE);
+                worst = worst.max(error);
+            }
+        }
+        worst
+    }
+
+    // the names of every build of a family (`prefix`) no run picked
+    fn unpicked(prefix: &str, picked: &std::collections::BTreeSet<&str>) -> Vec<&'static str> {
+        Kernels::NAMES
+            .iter()
+            .copied()
+            .filter(|name| name.starts_with(prefix) && !picked.contains(name))
+            .collect()
+    }
+
     // a decode matvec's shapes, (rows, cols, x_rows), that make the op pick each build for `ty`: plain, unrolled (3+ rows)
     // and wide (4096+ rows unrolled), the long Q8_0/Q4_0 builds (4096+ cols; Q4_0's in pairs at an even block count),
     // and Q6_K's short one (512 cols or fewer)
@@ -4748,20 +4860,15 @@ mod tests {
         let mut differing = Vec::new();
         for ty in EVERY_BLOCK_TYPE {
             for (rows, cols, x_rows) in matvec_shapes(ty) {
-                let mut host = vec![0u8; len(ty, rows, cols)];
-                finite_weights(ty, &mut host, rows, cols);
-                let buffer = Arc::new(Buffer::with_bytes(context.device(), &host)?);
-                let dense = dequantized(&context, ty, &buffer, rows, cols)?;
-                let weights: Arc<dyn Bound> = buffer;
+                let [(weights, dense)] = test_matrices(&context, ty, rows, cols)?;
+                let weights: Arc<dyn Bound> = weights;
                 let build = context
                     .kernels
                     .mat_vec_build(ty, rows, cols, x_rows, 0)
                     .0
                     .name();
                 picked.insert(build);
-                let x: Vec<f32> = (0..x_rows * cols)
-                    .map(|i| ((i * 37 % 101) as f32 - 50.0) / (25.0 + (i / cols) as f32))
-                    .collect();
+                let x = test_rows(x_rows, cols);
                 for residual in [false, true] {
                     let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
                     let scratch = Arc::new(Buffer::new(
@@ -4786,35 +4893,351 @@ mod tests {
                         format!("{build} ({rows}x{cols}, {x_rows} rows, residual {residual})");
                     let (ran, off) = every_build([(name, ())], INT8_PROMPT_TOLERANCE, |_| {
                         context.submit(|r| r.mat_vec_routed(&op, false))?;
-                        let got = y.read_f32()?;
-                        let mut worst = 0f64;
-                        for m in 0..x_rows {
-                            let xm = &x[m * cols..][..cols];
-                            for row in 0..rows {
-                                let (mut want, mut mass) = (0f64, 0f64);
-                                for (w, x) in dense[row * cols..][..cols].iter().zip(xm) {
-                                    let p = f64::from(*w) * f64::from(*x);
-                                    want += p;
-                                    mass += p.abs();
-                                }
-                                let error = (f64::from(got[m * rows + row]) - want).abs()
-                                    / mass.max(f64::MIN_POSITIVE);
-                                worst = worst.max(error);
-                            }
-                        }
-                        Ok(worst)
+                        Ok(product_error(&dense, &x, &y.read_f32()?, (rows, cols), 1))
                     });
                     total += ran;
                     differing.extend(off);
                 }
             }
         }
-        let missed: Vec<_> = Kernels::NAMES
-            .iter()
-            .filter(|name| name.starts_with("mat_vecs_") && !picked.contains(*name))
-            .collect();
+        let missed = unpicked("mat_vecs_", &picked);
         eprintln!("{} decode matvec builds over {total} runs", picked.len());
         assert!(missed.is_empty(), "builds no shape picked: {missed:?}");
+        assert!(
+            differing.is_empty(),
+            "builds off their reference: {differing:#?}"
+        );
+        Ok(())
+    }
+
+    // every GLU decode matvec build (glu_mat_vecs_*), through the op: plain and unrolled (2+ rows), residual rows on and
+    // off; Q8_0's int8-output builds (no residuals) also by the Q8_0 matvec that reads their blocks next, which must
+    // give what it gives over the output quantized afresh, bit for bit
+    #[test]
+    fn every_glu_matvec_build_matches_its_reference() -> Result<()> {
+        let Ok(context) = Context::new() else {
+            return Ok(());
+        };
+        const SHAPE: (usize, usize) = (320, 2048);
+        const NEXT_ROWS: usize = 64;
+        let (rows, cols) = SHAPE;
+        let mut picked = std::collections::BTreeSet::new();
+        let mut total = 0;
+        let mut differing = Vec::new();
+        for ty in EVERY_BLOCK_TYPE {
+            let [(gate, gate_dense), (up, up_dense)] = test_matrices(&context, ty, rows, cols)?;
+            let [(next, _)] = test_matrices(&context, BlockType::Q8_0, NEXT_ROWS, rows)?;
+            let [gate, up, next]: [Arc<dyn Bound>; 3] = [gate, up, next];
+            for x_rows in [1, 4] {
+                let x = test_rows(x_rows, cols);
+                for residual in [false, true] {
+                    let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+                    let scratch = Arc::new(Buffer::new(
+                        context.device(),
+                        MatVec::scratch_bytes(x_rows, cols, residual),
+                    )?);
+                    let y = Arc::new(Buffer::new(context.device(), x_rows * rows * 4)?);
+                    let op = GluMatVec {
+                        ty,
+                        gate: &gate,
+                        up: &up,
+                        act: crate::MapOp::SiluMul,
+                        scales: GLU_UNSCALED,
+                        rows,
+                        cols,
+                        x: &xs,
+                        x_offset: 0,
+                        y: &y,
+                        x_rows,
+                        scratch: &scratch,
+                        residual,
+                    };
+                    let q8_out = glu_writes_q8(&op);
+                    let build = context
+                        .kernels
+                        .glu_mat_vec_build(ty, x_rows >= GLU_MATVEC_UNROLL_ROWS, q8_out)
+                        .name();
+                    picked.insert(build);
+                    let next_scratch = Arc::new(Buffer::new(
+                        context.device(),
+                        MatVec::scratch_bytes(x_rows, rows, false),
+                    )?);
+                    let next_y = Arc::new(Buffer::new(context.device(), x_rows * NEXT_ROWS * 4)?);
+                    let name = format!("{build} ({x_rows} rows, residual {residual})");
+                    let (ran, off) = every_build([(name, ())], INT8_PROMPT_TOLERANCE, |_| {
+                        context.submit(|r| {
+                            r.glu_mat_vec(&op)?;
+                            if q8_out {
+                                r.mat_vec_routed(
+                                    &MatVec {
+                                        ty: BlockType::Q8_0,
+                                        weights: &next,
+                                        rows: NEXT_ROWS,
+                                        cols: rows,
+                                        x: &y,
+                                        x_offset: 0,
+                                        y: &next_y,
+                                        y_offset: 0,
+                                        x_rows,
+                                        scratch: &next_scratch,
+                                        residual: false,
+                                    },
+                                    false,
+                                )?;
+                            }
+                            Ok(())
+                        })?;
+                        let got = y.read_f32()?;
+                        if q8_out {
+                            let fresh = Arc::new(Buffer::with_f32(context.device(), &got)?);
+                            let fresh_y =
+                                Arc::new(Buffer::new(context.device(), x_rows * NEXT_ROWS * 4)?);
+                            context.submit(|r| {
+                                r.mat_vec_routed(
+                                    &MatVec {
+                                        ty: BlockType::Q8_0,
+                                        weights: &next,
+                                        rows: NEXT_ROWS,
+                                        cols: rows,
+                                        x: &fresh,
+                                        x_offset: 0,
+                                        y: &fresh_y,
+                                        y_offset: 0,
+                                        x_rows,
+                                        scratch: &next_scratch,
+                                        residual: false,
+                                    },
+                                    false,
+                                )
+                            })?;
+                            if next_y.read()? != fresh_y.read()? {
+                                return Err(Error::Invalid(
+                                    "the next matvec reads other int8 blocks than the output's"
+                                        .into(),
+                                ));
+                            }
+                        }
+                        Ok(glu_error(&gate_dense, &up_dense, &x, &got, SHAPE, 1))
+                    });
+                    total += ran;
+                    differing.extend(off);
+                }
+            }
+        }
+        let missed = unpicked("glu_mat_vecs_", &picked);
+        eprintln!("{} GLU matvec builds over {total} runs", picked.len());
+        assert!(missed.is_empty(), "builds no run picked: {missed:?}");
+        assert!(
+            differing.is_empty(),
+            "builds off their reference: {differing:#?}"
+        );
+        Ok(())
+    }
+
+    // every matrix-core verify matvec build (mul_mvc, plain and fused GLU) the device holds, at the smallest matrix
+    // that takes it (40M values) and its fewest and most rows, every 97th weight row checked
+    #[test]
+    fn every_verify_matvec_build_matches_its_reference() -> Result<()> {
+        let Ok(context) = Context::new() else {
+            return Ok(());
+        };
+        let Some(coop) = context.matmul_coop() else {
+            return Ok(());
+        };
+        const SHAPE: (usize, usize) = (10240, 4096);
+        const CHECK_STEP: usize = 97;
+        let (rows, cols) = SHAPE;
+        let mut total = 0;
+        let mut differing = Vec::new();
+        for ty in EVERY_BLOCK_TYPE {
+            let (Some(plain), Some(fused)) = (coop.mul_mvc(ty, false), coop.mul_mvc(ty, true))
+            else {
+                continue;
+            };
+            let [(gate, gate_dense), (up, up_dense)] = test_matrices(&context, ty, rows, cols)?;
+            let (gate, up): (Arc<dyn Bound>, Arc<dyn Bound>) = (gate, up);
+            for x_rows in [MVC_MIN_ROWS, MATVEC_MAX_ROWS] {
+                let x = test_rows(x_rows, cols);
+                let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+                let scratch = Arc::new(Buffer::new(
+                    context.device(),
+                    MatVec::scratch_bytes(x_rows, cols, false).max(MVC_X_ROWS * cols * 2),
+                )?);
+                let y = Arc::new(Buffer::new(context.device(), x_rows * rows * 4)?);
+                let op = MatVec {
+                    ty,
+                    weights: &gate,
+                    rows,
+                    cols,
+                    x: &xs,
+                    x_offset: 0,
+                    y: &y,
+                    y_offset: 0,
+                    x_rows,
+                    scratch: &scratch,
+                    residual: false,
+                };
+                let builds = [
+                    (format!("{} ({x_rows} rows)", plain.name()), false),
+                    (format!("{} glu ({x_rows} rows)", fused.name()), true),
+                ];
+                let (ran, off) = every_build(builds, CM2_PROMPT_TOLERANCE, |&glu| {
+                    let mut taken = false;
+                    context.submit(|r| {
+                        let glu = glu.then_some((&up, crate::MapOp::SiluMul, GLU_UNSCALED));
+                        taken = r.mat_vec_mvc(&op, glu)?;
+                        Ok(())
+                    })?;
+                    if !taken {
+                        return Err(Error::Invalid("the op passed the shape over".into()));
+                    }
+                    let got = y.read_f32()?;
+                    Ok(if glu {
+                        glu_error(&gate_dense, &up_dense, &x, &got, SHAPE, CHECK_STEP)
+                    } else {
+                        product_error(&gate_dense, &x, &got, SHAPE, CHECK_STEP)
+                    })
+                });
+                total += ran;
+                differing.extend(off);
+            }
+        }
+        eprintln!("{total} verify matvec runs");
+        assert!(
+            differing.is_empty(),
+            "builds off their reference: {differing:#?}"
+        );
+        Ok(())
+    }
+
+    // every expert decode matvec build (moe_mat_vecs_*, cache-only and split over a host stack), through the op: a
+    // token's routes over one activation row (a skipped one zeroed) and a row a route; the split one copies the host
+    // experts it reads into the cache slots its `dst` names
+    #[test]
+    fn every_expert_matvec_build_matches_its_reference() -> Result<()> {
+        use crate::ops::{MOE_SKIP_ROUTE, MoeHostStack, MoeMatVec};
+        let Ok(context) = Context::new() else {
+            return Ok(());
+        };
+        const SHAPE: (usize, usize) = (320, 2048);
+        const CACHED: usize = 6;
+        const HOSTED: usize = 4;
+        const SKIP: u32 = MOE_SKIP_ROUTE;
+        let (rows, cols) = SHAPE;
+        let base = CACHED as u32;
+        // (ids, x_div, dst: each route's cache slot to copy its host expert into, for the split build)
+        let cases: [(Vec<u32>, usize, Option<Vec<u32>>); 3] = [
+            (vec![3, 0, 5, 1, SKIP, 2, 4, 3], 8, None),
+            (vec![2, 2, 5, 0], 1, None),
+            (
+                vec![1, base + 2, 4, base, base + 3, SKIP, 0, base + 1],
+                8,
+                Some(vec![SKIP, 3, SKIP, SKIP, 5, SKIP, SKIP, SKIP]),
+            ),
+        ];
+        let mut picked = std::collections::BTreeSet::new();
+        let mut total = 0;
+        let mut differing = Vec::new();
+        for ty in EVERY_BLOCK_TYPE {
+            let expert_bytes = len(ty, rows, cols);
+            let [(cache, cache_dense)] = test_matrices(&context, ty, CACHED * rows, cols)?;
+            let [(host, host_dense)] = test_matrices(&context, ty, HOSTED * rows, cols)?;
+            let hosted = host.read()?;
+            let host: Arc<dyn Bound> = host;
+            for (ids, x_div, dst) in &cases {
+                let slots = ids.len();
+                let x_rows = slots.div_ceil(*x_div);
+                let x = test_rows(x_rows, cols);
+                let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+                let id_buffer = Arc::new(Buffer::with_bytes(context.device(), &u32_bytes(ids))?);
+                let scratch = Arc::new(Buffer::new(
+                    context.device(),
+                    MatVec::scratch_bytes(x_rows, cols, false),
+                )?);
+                let routing = Arc::new(Buffer::new(
+                    context.device(),
+                    MoeMatVec::routing_bytes(slots, CACHED),
+                )?);
+                let y = Arc::new(Buffer::new(context.device(), slots * rows * 4)?);
+                // the cache as a copy, so a split run's copies leave the next case's experts as they were
+                let cache_copy = Arc::new(Buffer::with_bytes(context.device(), &cache.read()?)?);
+                let cache_bound: Arc<dyn Bound> = cache_copy.clone();
+                let dst_buffer = dst
+                    .as_ref()
+                    .map(|dst| Buffer::with_bytes(context.device(), &u32_bytes(dst)).map(Arc::new))
+                    .transpose()?;
+                let op = MoeMatVec {
+                    ty,
+                    weights: &cache_bound,
+                    experts: CACHED,
+                    rows,
+                    cols,
+                    slots,
+                    x_div: *x_div,
+                    x: (&xs, 0),
+                    ids: (&id_buffer, 0),
+                    y: &y,
+                    scratch: &scratch,
+                    routing: &routing,
+                    skips: true,
+                    keep: false,
+                    host: dst_buffer.as_ref().map(|dst| MoeHostStack {
+                        weights: &host,
+                        experts: HOSTED,
+                        base: CACHED,
+                        dst,
+                    }),
+                };
+                let build = match op.host {
+                    Some(_) => context.kernels.moe_mat_vecs_split(ty),
+                    None => context.kernels.moe_mat_vecs(ty),
+                }
+                .name();
+                picked.insert(build);
+                let name = format!("{build} ({slots} routes, {x_div} a row)");
+                let (ran, off) = every_build([(name, ())], INT8_PROMPT_TOLERANCE, |_| {
+                    context.submit(|r| r.moe_mat_vec(&op))?;
+                    let got = y.read_f32()?;
+                    let mut worst = 0f64;
+                    for (route, &id) in ids.iter().enumerate() {
+                        let out = &got[route * rows..][..rows];
+                        let xm = &x[route / x_div * cols..][..cols];
+                        let expert = match id {
+                            SKIP => {
+                                if out.iter().any(|&v| v != 0.0) {
+                                    return Err(Error::Invalid(format!(
+                                        "skipped route {route} written"
+                                    )));
+                                }
+                                continue;
+                            }
+                            id if id < base => &cache_dense[id as usize * rows * cols..],
+                            id => &host_dense[(id - base) as usize * rows * cols..],
+                        };
+                        worst = worst.max(product_error(expert, xm, out, SHAPE, 1));
+                    }
+                    if let Some(dst) = dst {
+                        let cached = cache_copy.read()?;
+                        for (route, &slot) in dst.iter().enumerate().filter(|(_, s)| **s != SKIP) {
+                            let expert = (ids[route] - base) as usize;
+                            if cached[slot as usize * expert_bytes..][..expert_bytes]
+                                != hosted[expert * expert_bytes..][..expert_bytes]
+                            {
+                                return Err(Error::Invalid(format!(
+                                    "host expert {expert} not copied into slot {slot}"
+                                )));
+                            }
+                        }
+                    }
+                    Ok(worst)
+                });
+                total += ran;
+                differing.extend(off);
+            }
+        }
+        let missed = unpicked("moe_mat_vecs_", &picked);
+        eprintln!("{} expert matvec builds over {total} runs", picked.len());
+        assert!(missed.is_empty(), "builds no run picked: {missed:?}");
         assert!(
             differing.is_empty(),
             "builds off their reference: {differing:#?}"
