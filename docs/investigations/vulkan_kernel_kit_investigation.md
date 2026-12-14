@@ -1843,3 +1843,79 @@ the one place that picks a build. Two tests share one reference:
 **Follow-up:** both unreachable decode builds deleted. `paged_decode` now returns no build for an f16 cache past
 128-wide heads, and the op refuses such a shape rather than falling back. The decode test now requires every build
 to be picked.
+
+## Run 52 - 2026-12-14 11:42
+
+**Question:** #1247 item 16. Can a recorded model run drive a `#define` variant search on its own shapes, with no
+hand-written test? The same round adds the expert prompt-matmul fixture item 15 left open, and item 21.
+
+**Change:**
+- **Recording names its source.** inference-vulkan's build writes each shader's source path beside its SPIR-V, and
+  the context registers a lookup with the kit (`set_source_lookup`). A record's `dispatch.txt` gains a `source` line.
+- **Compiling a variant.** `compile_variant(recorded, defines)` rebuilds from that source. A `#define` the `.comp`
+  sets is rewritten in place (glslc refuses a `-D` that the source redefines), other defines are passed with `-D`,
+  and the target follows the recorded SPIR-V's version.
+- **The search.** `search_variants` replays every record of one pipeline against each combination from
+  `variant_grid("NAME=a,b;OTHER=c")`, weighting each dispatch by its count in the run.
+  - It reports a paired ratio with a 95% interval and the milliseconds saved over the run.
+  - It flags any build whose written words differ from the shipped build's.
+  - Builds that fail to compile come back with their errors.
+- **The bench.** The ignored `search_a_recordings_variants` runs it from the environment.
+
+**Command:** recorded Gemma 4 12B QAT Q4_0 with `INFERENCE_VULKAN_REPLAY=0 VULKAN_KIT_RECORD=<dir> inference bench
+--vulkan ... --prompt-len 1024 --gen-len 64`. Then:
+`VULKAN_KIT_REPLAY_DIR=<dir> VULKAN_KIT_CANDIDATE_NAME=glu_mat_vecs_q4_0 VULKAN_KIT_VARIANTS="MATVEC_THREADS=32,64,128"
+VULKAN_KIT_FILL=pattern cargo test -p vulkan-kernel-kit --features bench,device-tests --lib -- --ignored --nocapture
+search_a_recordings_variants`.
+
+**Finding:**
+- **Sources recorded:** 163 of 165 records name their source. The two without one are kit-internal.
+- **First search, unusable.** Intervals ran +-100 to 400%, and the sign flipped between runs. Per-round times showed
+  why:
+  - Most replays took about 81 us, but some rounds took 169 to 1220 us.
+  - The 3090 sat at 210 MHz between replays: a replay restores and reads back its buffers on the host, and the clocks
+    drop while it does.
+  - An unscored warm round didn't help.
+- **The fix:**
+  - `Bench::warm_up` (clocks seen to leave idle) runs before every replay.
+  - Rounds go from 5 to 9.
+  - A round in which any build ran past 1.25x its own median is dropped, and the count kept is printed.
+- **After the fix:**
+  - Shipped `MATVEC_THREADS=64` scores +0.1% (-0.0..+0.3%), which is the noise floor.
+  - 32 threads is +14.8% (+14.4..+15.1%), slower.
+  - 128 threads is -2.2% (-2.8..-1.5%), 21 ms over the run.
+  - A second run kept 5 of 9 rounds, with wider intervals (128: -5.6%, -11.9..+1.1). The desktop shares this GPU.
+  - With pattern weights, no variant's output differed.
+- **128 threads is a lead, not a decision.** Per the kit-first rule, it needs a decode A/B on the model before the
+  shipped value moves.
+- **The expert fixture.** `ExpertMatmul` gains `subject` (through the new `Subject::shipped`) and `dispatch_raw`. The
+  benches use a 35B-A3B MoE's 2K prompt: 256 experts, 16348 routes, IQ4_XS.
+  - **The reference was too heavy.** It dequantized the whole stack (1 GB of f32 at these shapes) though only every
+    37th row is checked. It now gathers only the checked rows, and the every-build test still passes.
+  - **`compare_expert_matmul_families`:**
+
+    | Shape (rows x cols) | cm2 | KHR | Tiles |
+    |---|---|---|---|
+    | 512 x 2048 | 1030 us | 1.52x | 1.53x |
+    | 2048 x 512 | 920 us | 1.99x | 1.54x |
+
+    The int8 family isn't built for IQ4_XS on this context.
+  - **`diagnose_expert_matmuls`:**
+    - cm2's n16 band is chain-bound: one workgroup alone takes 66% of the dispatch.
+    - The n64 and n128 bands reach 36-60% of the f16 matrix peak at 26-39% of the read roofline. The verdict is
+      occupancy or issue.
+    - KHR and tiles reach 15-23% of read.
+  - **An accounting bug, fixed.** Each cm2 build was first charged the whole stack's bytes, so it read 225-473% of the
+    roofline. It is now charged only the experts in its route band.
+- **Item 21, profile at exit.** `Profile`'s window print is its own method, and dropping the profile prints what is
+  left. A 0.1 s test under `VULKAN_KIT_PROFILE` now prints its summary, where before it printed nothing.
+- **Item 21, statistics as specialized.**
+  - `print_pipeline_statistics` used to build raw `.spv` files on a bare device: no specialization constants, no
+    required subgroup, no matrix-core features (so cm shaders failed).
+  - It now opens a context under `VULKAN_KIT_STATISTICS` and reads each pipeline as built. `all` lists all 387 by
+    registers.
+- **A leak found on the way.** `CoopKernels::destroy` missed 9 kinds of pipeline: matmul_f32/_bh, the bf16/f16 cm
+  matmuls, the cm64 set, flash_attn_relpos, mul_mvc, mul_mmq_cm and moe_mmq_cm. Both kernel sets now have one `all()`
+  list, which destroy and the statistics share.
+
+**Next:** local CI. The 128-thread GLU matvec goes to a decode A/B when kernel work resumes.

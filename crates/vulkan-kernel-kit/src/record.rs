@@ -47,6 +47,23 @@ struct State {
 }
 
 static TARGET: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// A shader's source path by its SPIR-V, where known.
+pub type SourceLookup = fn(&[u8]) -> Option<&'static str>;
+static SOURCES: OnceLock<SourceLookup> = OnceLock::new();
+
+// the source `spirv` was built from, by the lookup set
+pub(crate) fn source_of(spirv: &[u8]) -> Option<&'static Path> {
+    SOURCES
+        .get()
+        .and_then(|lookup| lookup(spirv))
+        .map(Path::new)
+}
+
+/// Where the pipelines' shaders came from, by their SPIR-V: a recorded dispatch names its source, so a variant search
+/// ([`crate::compile_variant`]) compiles from it. The first lookup set stays.
+pub fn set_source_lookup(lookup: SourceLookup) {
+    let _ = SOURCES.set(lookup);
+}
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 // every buffer's size as made, while recording: a handle the driver reuses is noted again when its buffer is made
 static SIZES: Mutex<Option<std::collections::HashMap<vk::Buffer, u64>>> = Mutex::new(None);
@@ -213,6 +230,218 @@ pub(crate) fn note(
     state.pending.push(Pending { dir, snapshots });
 }
 
+// a variant search's rounds (each replays every dispatch once per build), and each replay's warmup and repetitions
+const SEARCH_ROUNDS: usize = 9;
+// a round in which any build ran past this over its own median is dropped: the shared GPU was busy with other work
+const SEARCH_OUTLIER: f64 = 1.25;
+const SEARCH_WARMUP: usize = 5;
+const SEARCH_REPS: usize = 20;
+
+/// A variant that didn't compile, and why.
+pub type NotBuilt = (String, String);
+
+/// One build of a variant search: its time over the shipped build's across the run, as replayed.
+pub struct Searched {
+    pub name: String,
+    /// Its run time over the shipped build's, rounds paired, with the 95% interval.
+    pub ratio: Option<crate::Ratio>,
+    /// Rounds kept of those run (the rest had a build past its median by `SEARCH_OUTLIER`).
+    pub rounds: (usize, usize),
+    /// Milliseconds it saves over the run, each dispatch weighted by its count.
+    pub saved_ms: f64,
+    pub words: usize,
+    /// Words written that differ from the shipped build's, over every dispatch.
+    pub differing: usize,
+    pub max_rel: f64,
+}
+
+impl std::fmt::Display for Searched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ratio = self
+            .ratio
+            .as_ref()
+            .map_or("-".into(), crate::Ratio::percent);
+        write!(
+            f,
+            "{:<40} {ratio:<24} {:+8.3} ms over the run ({} of {} rounds)",
+            self.name, self.saved_ms, self.rounds.0, self.rounds.1
+        )?;
+        if self.differing > 0 {
+            write!(
+                f,
+                "; DIFFERS: {} of {} words, largest relative {:.2e}",
+                self.differing, self.words, self.max_rel
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Every combination of `grid`'s values, `NAME=a,b;OTHER=c,d` (each its own define), as define lists.
+pub fn variant_grid(grid: &str) -> Vec<Vec<(String, String)>> {
+    let mut out: Vec<Vec<(String, String)>> = vec![Vec::new()];
+    for axis in grid.split(';').filter(|a| !a.trim().is_empty()) {
+        let (name, values) = axis.split_once('=').unwrap_or((axis, ""));
+        out = out
+            .into_iter()
+            .flat_map(|done| {
+                values.split(',').map(move |value| {
+                    let mut next = done.clone();
+                    next.push((name.trim().to_string(), value.trim().to_string()));
+                    next
+                })
+            })
+            .collect();
+    }
+    out
+}
+
+/// `recorded` (one pipeline's dispatches) replayed against each of `variants` compiled from its source, ranked by
+/// time saved over the run (rounds paired, so drift between rounds cancels); a variant that fails to compile is
+/// returned with its error.
+pub fn search_variants(
+    bench: &crate::Bench,
+    recorded: &[Recorded],
+    variants: &[Vec<(String, String)>],
+    fill: crate::Fill,
+) -> Result<(Vec<Searched>, Vec<NotBuilt>)> {
+    let Some(first) = recorded.first() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let mut builds = Vec::new();
+    let mut failed = Vec::new();
+    for defines in variants {
+        let name = defines
+            .iter()
+            .map(|(n, v)| {
+                if v.is_empty() {
+                    n.clone()
+                } else {
+                    format!("{n}={v}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let pairs: Vec<(&str, &str)> = defines
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
+        match compile_variant(first, &pairs) {
+            Ok(spirv) => builds.push((name, &*spirv.leak())),
+            Err(err) => failed.push((name, err.to_string())),
+        }
+    }
+    let mut candidates = recorded
+        .iter()
+        .map(|r| {
+            builds
+                .iter()
+                .map(|(name, spirv)| crate::Candidate::spirv(bench, r, name.clone(), spirv))
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut base = vec![0f64; SEARCH_ROUNDS];
+    let mut times = vec![vec![0f64; SEARCH_ROUNDS]; builds.len()];
+    let mut diffs = vec![(0usize, 0usize, 0f64); builds.len()];
+    // the clocks fall to idle while a replay restores and reads back its buffers: back up before each
+    let telemetry = crate::Telemetry::new(bench.device());
+    for round in 0..SEARCH_ROUNDS {
+        for (r, candidates) in recorded.iter().zip(&mut candidates) {
+            bench.warm_up(&telemetry)?;
+            let count = r.count.max(1) as f64;
+            let against = bench.replay_against(r, candidates, fill, SEARCH_WARMUP, SEARCH_REPS)?;
+            base[round] += against[0].ns * count;
+            for (i, row) in against[1..].iter().enumerate() {
+                times[i][round] += row.ns * count;
+                if round == 0 {
+                    diffs[i].0 += row.words;
+                    diffs[i].1 += row.differing;
+                    diffs[i].2 = diffs[i].2.max(row.max_rel);
+                }
+            }
+        }
+    }
+    let median = |v: &[f64]| {
+        let mut v = v.to_vec();
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let calm = |v: &[f64], round: usize| v[round] <= SEARCH_OUTLIER * median(v);
+    let kept: Vec<usize> = (0..SEARCH_ROUNDS)
+        .filter(|&round| calm(&base, round) && times.iter().all(|t| calm(t, round)))
+        .collect();
+    let pick = |v: &[f64]| kept.iter().map(|&round| v[round]).collect::<Vec<_>>();
+    let base = pick(&base);
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+    let mut out: Vec<Searched> = builds
+        .iter()
+        .zip(times.iter().zip(&diffs))
+        .map(
+            |((name, _), (time, &(words, differing, max_rel)))| Searched {
+                name: name.clone(),
+                ratio: crate::paired_ratio(&pick(time), &base),
+                rounds: (kept.len(), SEARCH_ROUNDS),
+                saved_ms: (mean(&base) - mean(&pick(time))) / 1e6,
+                words,
+                differing,
+                max_rel,
+            },
+        )
+        .collect();
+    out.sort_by(|a, b| b.saved_ms.total_cmp(&a.saved_ms));
+    Ok((out, failed))
+}
+
+static NEXT_VARIANT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `recorded`'s shader compiled again from its source with `defines` changed: a `#define` the source sets is rewritten
+/// in place, one it doesn't is passed to the compiler; built for the Vulkan version its SPIR-V was.
+pub fn compile_variant(recorded: &Recorded, defines: &[(&str, &str)]) -> Result<Vec<u8>> {
+    let source = recorded.source.as_deref().ok_or_else(|| {
+        crate::Error::Invalid(format!("{} was recorded without its source", recorded.name))
+    })?;
+    let text = std::fs::read_to_string(source)
+        .map_err(|err| crate::Error::Invalid(format!("{}: {err}", source.display())))?;
+    let (text, passed) = with_defines(&text, defines);
+    let target = recorded.spec.target();
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("comp");
+    let file = std::env::temp_dir().join(format!(
+        "vulkan-kit-variant-{}-{}.{ext}",
+        std::process::id(),
+        NEXT_VARIANT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&file, text)
+        .map_err(|err| crate::Error::Invalid(format!("{}: {err}", file.display())))?;
+    let spirv = crate::bench::compile_with(&file, source.parent(), &passed, target);
+    let _ = std::fs::remove_file(&file);
+    spirv
+}
+
+// `text` with each define the source sets rewritten, and the defines it doesn't set
+fn with_defines<'a>(
+    text: &str,
+    defines: &[(&'a str, &'a str)],
+) -> (String, Vec<(&'a str, &'a str)>) {
+    let mut passed = Vec::new();
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    for &(name, value) in defines {
+        let sets = |line: &str| {
+            let mut words = line.split_whitespace();
+            words.next() == Some("#define") && words.next() == Some(name)
+        };
+        match lines.iter_mut().find(|l| sets(l)) {
+            Some(line) => *line = format!("#define {name} {value}"),
+            None => passed.push((name, value)),
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    (out, passed)
+}
+
 fn spirv_path(root: &Path, name: &str) -> PathBuf {
     root.join(SPIRV_DIR).join(format!("{name}.spv"))
 }
@@ -245,6 +474,9 @@ fn write_meta(
         push.iter().map(|b| format!("{b:02x}")).collect::<String>()
     );
     let _ = writeln!(meta, "sizes {}", join(sizes));
+    if let Some(source) = source_of(spec.spirv) {
+        let _ = writeln!(meta, "source {}", source.display());
+    }
     std::fs::write(dir.join(META_FILE), meta)
 }
 
@@ -261,6 +493,8 @@ pub struct Recorded {
     pub buffers: Vec<(u64, Option<Vec<u8>>)>,
     /// Its dispatches in the run, as last written (0: no count written).
     pub count: u64,
+    /// The shader source its pipeline was built from, where the run named one.
+    pub source: Option<PathBuf>,
     spec: PipelineSpec,
 }
 
@@ -360,6 +594,9 @@ impl Recorded {
             push,
             buffers,
             count: 0,
+            source: Some(field("source"))
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
             spec,
         })
     }
@@ -457,6 +694,132 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    // the recording in REPLAY_DIR_ENV's dispatches of CANDIDATE_NAME_ENV's pipeline against every combination of
+    // VARIANTS_ENV's defines (`NAME=a,b;OTHER=c,d`), each compiled from the source the run built it from
+    #[test]
+    #[ignore = "benchmark"]
+    fn search_a_recordings_variants() -> Result<()> {
+        const REPLAY_DIR_ENV: &str = "VULKAN_KIT_REPLAY_DIR";
+        const CANDIDATE_NAME_ENV: &str = "VULKAN_KIT_CANDIDATE_NAME";
+        const VARIANTS_ENV: &str = "VULKAN_KIT_VARIANTS";
+        const FILL_ENV: &str = "VULKAN_KIT_FILL";
+        let (Some(dir), Ok(name), Ok(grid)) = (
+            std::env::var_os(REPLAY_DIR_ENV),
+            std::env::var(CANDIDATE_NAME_ENV),
+            std::env::var(VARIANTS_ENV),
+        ) else {
+            eprintln!(
+                "skipping: {REPLAY_DIR_ENV}, {CANDIDATE_NAME_ENV} and {VARIANTS_ENV} name the run"
+            );
+            return Ok(());
+        };
+        let fill = match std::env::var(FILL_ENV).as_deref() {
+            Ok("pattern") => crate::Fill::Pattern,
+            _ => crate::Fill::Zero,
+        };
+        let device = crate::Device::new()?;
+        let bench = crate::Bench::new(&device)?;
+        let recorded: Vec<_> = Recorded::read_all(Path::new(&dir))?
+            .into_iter()
+            .filter(|r| r.name == name)
+            .collect();
+        let shapes: u64 = recorded.iter().map(|r| r.count).sum();
+        println!(
+            "{name}: {} recorded shapes, {shapes} dispatches, from {:?}",
+            recorded.len(),
+            recorded.first().and_then(|r| r.source.as_deref())
+        );
+        let (searched, failed) = search_variants(&bench, &recorded, &variant_grid(&grid), fill)?;
+        for row in &searched {
+            println!("  {row}");
+        }
+        for (variant, err) in &failed {
+            println!("  {variant}: not built: {err}");
+        }
+        Ok(())
+    }
+
+    const CHAIN_SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/tests/chain.comp");
+
+    // a recorded dispatch's variants compile from the source it names: a define the source sets rewritten, one it
+    // doesn't passed on (here one that writes, so its output differs), and one that doesn't compile reported
+    #[test]
+    fn a_variant_search_builds_from_the_recorded_source() -> Result<()> {
+        const GROUPS: [u32; 3] = [4, 1, 1];
+        let dir = std::env::temp_dir().join(format!("vulkan-kit-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        record_into(dir.clone());
+        set_source_lookup(|_| Some(CHAIN_SOURCE));
+        let device = match crate::Device::new() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        let bench = crate::Bench::new(&device)?;
+        let spirv = crate::compile_for(Path::new(CHAIN_SOURCE), &[], crate::Target::default())?;
+        let pipeline = bench.pipeline(spirv, 1, 8, "chain")?;
+        let dst = Arc::new(Buffer::with_bytes(
+            &device,
+            &vec![0u8; 4 * 256 * GROUPS[0] as usize],
+        )?);
+        let push: Vec<u8> = [64u32, u32::MAX]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        device.submit(|r| {
+            pipeline.dispatch(r, &[dst.buffer], &push, GROUPS);
+            r.retain(dst.clone());
+            Ok(())
+        })?;
+        device.synchronize()?;
+        flush_recording();
+        let recorded = Recorded::read_all(&dir)?;
+        assert_eq!(recorded[0].source.as_deref(), Some(Path::new(CHAIN_SOURCE)));
+        let mut variants = variant_grid("STEP=0.999,0.5");
+        variants.push(vec![("ALWAYS_WRITE".into(), String::new())]);
+        variants.push(vec![("STEP".into(), "not_a_number".into())]);
+        let (searched, failed) = search_variants(&bench, &recorded, &variants, crate::Fill::Zero)?;
+        for row in &searched {
+            eprintln!("{row}");
+        }
+        let differing = |name: &str| {
+            searched
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.differing)
+        };
+        assert_eq!(differing("STEP=0.999"), Some(0));
+        assert_eq!(differing("STEP=0.5"), Some(0), "writes nothing either way");
+        assert!(differing("ALWAYS_WRITE").is_some_and(|d| d > 0));
+        assert!(searched.iter().all(|s| s.ratio.is_some()));
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, "STEP=not_a_number");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_variant_grid_takes_every_combination() {
+        let grid = variant_grid("A=1,2;B=x,y,z");
+        assert_eq!(grid.len(), 6);
+        assert_eq!(
+            grid[0],
+            [("A".into(), "1".into()), ("B".into(), "x".into())]
+        );
+        assert_eq!(
+            grid[5],
+            [("A".into(), "2".into()), ("B".into(), "z".into())]
+        );
+        let (text, passed) = with_defines(
+            "#version 450\n#define A 4\nvoid main() {}\n",
+            &[("A", "8"), ("C", "1")],
+        );
+        assert!(text.contains("#define A 8\n") && !text.contains("#define A 4"));
+        assert_eq!(passed, [("C", "1")]);
     }
 
     // a dispatch recorded once however often it runs, its small buffer's bytes as they stood before it, and replayed

@@ -290,6 +290,34 @@ pub struct Subject<'a> {
     pub work_probes: &'a [(&'static str, &'static str)],
 }
 
+// a subject's repetitions where it gives none
+const SUBJECT_WARMUP: usize = 10;
+const SUBJECT_REPS: usize = 40;
+
+impl<'a> Subject<'a> {
+    /// A subject built as `pipeline` was (its source, by [`crate::set_source_lookup`], Vulkan version, subgroup and
+    /// specialization constants), with no work counted: set `bytes`, `macs` and the rest over it. None where the
+    /// pipeline's source is not known.
+    pub fn shipped(pipeline: &'a Pipeline) -> Option<Self> {
+        let spec = &pipeline.spec;
+        Some(Self {
+            source: crate::record::source_of(spec.spirv)?,
+            defines: &[],
+            target: spec.target(),
+            subgroup: spec.subgroup,
+            constants: spec.value_slice(),
+            bindings: spec.bindings,
+            push_bytes: spec.push_bytes,
+            bytes: 0,
+            traffic: 0,
+            macs: 0,
+            warmup: SUBJECT_WARMUP,
+            reps: SUBJECT_REPS,
+            work_probes: &[],
+        })
+    }
+}
+
 impl Bench {
     /// `subject`'s limiter: the kernel built as given and once with each of [`PROBES`] defined, each run by `rep` (with
     /// the build to dispatch and the repetition's index) in alternated rounds, read against the roofline and floor.

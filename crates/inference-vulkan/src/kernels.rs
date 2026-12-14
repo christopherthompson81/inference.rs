@@ -107,12 +107,16 @@ macro_rules! kernels {
                 })
             }
 
+            pub(crate) fn all(&self) -> impl Iterator<Item = &Pipeline> {
+                [$(&self.$name,)*].into_iter()
+            }
+
             /// # Safety
             /// No submit may still use the pipelines.
             pub(crate) unsafe fn destroy(&self, device: &crate::kit::ash::Device) {
-                // SAFETY: the caller's contract
-                unsafe {
-                    $(self.$name.destroy(device);)*
+                for pipeline in self.all() {
+                    // SAFETY: the caller's contract
+                    unsafe { pipeline.destroy(device) };
                 }
             }
         }
@@ -1268,20 +1272,35 @@ impl CoopKernels {
         self.moe_mm_cm2[ty as usize].as_ref()
     }
 
-    /// # Safety
-    /// No submit may still use the pipelines.
-    pub(crate) unsafe fn destroy(&self, device: &crate::kit::ash::Device) {
-        for pipeline in self
-            .mul_mmc
+    pub(crate) fn all(&self) -> impl Iterator<Item = &Pipeline> {
+        self.mul_mmc
             .iter()
             .chain(&self.mul_mmcl)
             .chain(&self.moe_mmc)
-            .chain([&self.convert_f16, &self.moe_gather_f16, &self.flash_attn])
+            .chain([
+                &self.convert_f16,
+                &self.moe_gather_f16,
+                &self.flash_attn,
+                &self.matmul_f32,
+                &self.matmul_f32_bh,
+                &self.matmul_bf16_cm,
+                &self.matmul_f16_cm,
+                &self.flash_attn_relpos,
+            ])
+            .chain(&self.matmul_cm64)
             .chain(&self.paged_prefill)
+            .chain(self.mul_mvc.iter().flatten().flatten())
             .chain(self.moe_mm_cm2.iter().flatten().flatten())
             .chain(self.mul_mm_cm2.iter().flatten())
             .chain(self.paged_prefill_cm2.iter().flatten())
-        {
+            .chain(self.mul_mmq_cm.iter().flatten())
+            .chain(self.moe_mmq_cm.iter().flatten())
+    }
+
+    /// # Safety
+    /// No submit may still use the pipelines.
+    pub(crate) unsafe fn destroy(&self, device: &crate::kit::ash::Device) {
+        for pipeline in self.all() {
             // SAFETY: the caller's contract
             unsafe { pipeline.destroy(device) };
         }
@@ -4456,12 +4475,15 @@ mod tests {
     // One expert stack's prompt routes, sorted and prepared for a family, with an f64 reference over the stack the
     // embedding gather dequantizes: any build of the family dispatched as the op dispatches it
     struct ExpertMatmul {
+        context: Arc<Context>,
         family: ExpertFamily,
         ty: BlockType,
         rows: usize,
         cols: usize,
         experts: usize,
         slots: usize,
+        // the checked rows, and each expert's of them as the embedding gather dequantizes them
+        checked: Vec<usize>,
         dense: Vec<f32>,
         x: Vec<f32>,
         ids: Vec<u32>,
@@ -4485,13 +4507,20 @@ mod tests {
             let mut host = vec![0u8; len(ty, experts * rows, cols)];
             finite_weights(ty, &mut host, experts * rows, cols);
             let weights = Arc::new(Buffer::with_bytes(context.device(), &host)?);
+            let mut checked: Vec<usize> = (0..rows).step_by(PROMPT_CHECK_STEP).collect();
+            if checked.last() != Some(&(rows - 1)) {
+                checked.push(rows - 1);
+            }
             let dense = {
-                let all: Vec<u32> = (0..(experts * rows) as u32).collect();
+                let all: Vec<u32> = (0..experts)
+                    .flat_map(|e| checked.iter().map(move |&row| (e * rows + row) as u32))
+                    .collect();
+                let count = all.len();
                 let all = Arc::new(Buffer::with_bytes(
                     context.device(),
                     &all.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>(),
                 )?);
-                let out = Arc::new(Buffer::new(context.device(), experts * rows * cols * 4)?);
+                let out = Arc::new(Buffer::new(context.device(), count * cols * 4)?);
                 let w: Arc<dyn Bound> = weights.clone();
                 context.submit(|r| {
                     r.embed(&Embed {
@@ -4500,7 +4529,7 @@ mod tests {
                         vocab: experts * rows,
                         cols,
                         ids: (&all, 0),
-                        count: experts * rows,
+                        count,
                         y: &out,
                     })
                 })?;
@@ -4574,12 +4603,14 @@ mod tests {
                 Ok(())
             })?;
             Ok(Self {
+                context: context.clone(),
                 family,
                 ty,
                 rows,
                 cols,
                 experts,
                 slots,
+                checked,
                 dense,
                 x,
                 ids,
@@ -4648,6 +4679,35 @@ mod tests {
             Ok(())
         }
 
+        // `Self::dispatch` on a bench's recorder, unmarked
+        fn dispatch_raw(&self, raw: &crate::kit::Recorder<'_>, pipeline: &Pipeline) -> Result<()> {
+            self.dispatch(&self.context.wrap(raw), pipeline, false)
+        }
+
+        // `pipeline` as a `diagnose` subject, its work the routes it writes (cm2's builds each take a band of sizes);
+        // none where the build's source is unknown
+        fn subject<'p>(&self, pipeline: &'p Pipeline) -> Result<Option<crate::kit::Subject<'p>>> {
+            self.context.submit(|r| self.dispatch(r, pipeline, true))?;
+            let written = self.check()?.0;
+            let routes = written.iter().filter(|&&w| w).count();
+            let mut experts: Vec<u32> = (0..self.slots)
+                .filter(|&s| written[s])
+                .map(|s| self.ids[s])
+                .collect();
+            experts.sort_unstable();
+            experts.dedup();
+            let activation_bytes = if self.family.int8_activations() { 1 } else { 2 };
+            Ok(
+                crate::kit::Subject::shipped(pipeline).map(|subject| crate::kit::Subject {
+                    bytes: self.ty.matrix_bytes(experts.len() * self.rows, self.cols)
+                        + routes * self.cols * activation_bytes
+                        + routes * self.rows * 4,
+                    macs: routes * self.rows * self.cols,
+                    ..subject
+                }),
+            )
+        }
+
         // the routes written (in slot order), and the worst sampled output's error among them against the f64 product
         // over the route's expert, as a share of its absolute mass
         fn check(&self) -> Result<(Vec<bool>, f64)> {
@@ -4663,8 +4723,8 @@ mod tests {
                 }
                 let xs = &self.x[slot * cols..][..cols];
                 let expert = self.ids[slot] as usize;
-                for row in (0..rows).step_by(PROMPT_CHECK_STEP).chain([rows - 1]) {
-                    let w = &self.dense[(expert * rows + row) * cols..][..cols];
+                for (k, &row) in self.checked.iter().enumerate() {
+                    let w = &self.dense[(expert * self.checked.len() + k) * cols..][..cols];
                     let (mut want, mut mass) = (0f64, 0f64);
                     for (w, x) in w.iter().zip(xs) {
                         let p = f64::from(*w) * f64::from(*x);
@@ -4677,6 +4737,87 @@ mod tests {
             }
             Ok((written, worst))
         }
+    }
+
+    // a 35B-A3B MoE's 2K-token prompt: 256 experts of 512 x 2048 (gate, up) and 2048 x 512 (down), eight routes a
+    // token, skewed across experts as a router's are
+    const MOE_PROMPT_SHAPES: [(usize, usize); 2] = [(512, 2048), (2048, 512)];
+    const MOE_PROMPT_EXPERTS: usize = 256;
+
+    fn moe_prompt_routes() -> Vec<usize> {
+        (0..MOE_PROMPT_EXPERTS).map(|e| 16 + e * 37 % 97).collect()
+    }
+
+    // the expert prompt-matmul builds through `diagnose` at a MoE's 2K-prompt shapes, each family's shipped builds
+    // (cm2's each over the band of routes it takes): a limiter read before editing one
+    #[test]
+    #[ignore = "benchmark"]
+    fn diagnose_expert_matmuls() -> Result<()> {
+        let Ok(context) = Context::with_matrix_cores(crate::MatrixCores::Any) else {
+            return Ok(());
+        };
+        let bench = crate::kit::Bench::new(context.device())?;
+        let ty = BlockType::IQ4XS;
+        for family in ExpertFamily::ALL {
+            for shape in MOE_PROMPT_SHAPES {
+                let subject = ExpertMatmul::new(&context, family, ty, shape, &moe_prompt_routes())?;
+                for (name, pipeline) in family.shipped(&context, ty) {
+                    let Some(diagnosed) = subject.subject(pipeline)? else {
+                        eprintln!("{name}: no source known");
+                        continue;
+                    };
+                    let diagnosis = bench.diagnose(&diagnosed, |r, pipeline, _| {
+                        subject.dispatch_raw(r, pipeline)
+                    })?;
+                    println!("{name} {shape:?} (rows, cols):\n{diagnosis}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // the expert families against each other at a MoE's 2K-prompt shapes, each running every build it ships (as the
+    // op does), alternated and checked against the f64 product
+    #[test]
+    #[ignore = "benchmark"]
+    fn compare_expert_matmul_families() -> Result<()> {
+        let Ok(context) = Context::with_matrix_cores(crate::MatrixCores::Any) else {
+            return Ok(());
+        };
+        let bench = crate::kit::Bench::new(context.device())?;
+        let ty = BlockType::IQ4XS;
+        for shape in MOE_PROMPT_SHAPES {
+            let subjects = ExpertFamily::ALL
+                .into_iter()
+                .filter(|family| !family.shipped(&context, ty).is_empty())
+                .map(|family| ExpertMatmul::new(&context, family, ty, shape, &moe_prompt_routes()))
+                .collect::<Result<Vec<_>>>()?;
+            let mut variants: Vec<_> = subjects
+                .iter()
+                .map(|subject| {
+                    let builds = subject.family.shipped(&context, ty);
+                    crate::kit::Variant::new(format!("{:?}", subject.family), move |r, _| {
+                        for (_, pipeline) in &builds {
+                            subject.dispatch_raw(r, pipeline)?;
+                        }
+                        Ok(())
+                    })
+                    .checked(|| subject.check().map(|(_, error)| error))
+                })
+                .collect();
+            let comparison = bench.compare(
+                &mut variants,
+                &crate::kit::Compare {
+                    tolerance: F16_SUM_TOLERANCE,
+                    ..Default::default()
+                },
+            )?;
+            println!(
+                "{ty:?} {shape:?} (rows, cols), {} routes:\n{comparison}",
+                subjects[0].slots
+            );
+        }
+        Ok(())
     }
 
     // every expert prompt-matmul build the context holds (each family, each block type, each of cm2's tile widths

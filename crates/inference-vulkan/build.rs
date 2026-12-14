@@ -63,6 +63,9 @@ fn main() {
         }
     });
     let mut table = String::new();
+    // each built shader's source, so a recorded dispatch names the file its variants compile from
+    let mut paths = String::new();
+    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
     for (source, ok) in sources.iter().zip(&compiled) {
         let name = name(source);
         let spv = out.join(format!("{name}.spv"));
@@ -72,6 +75,11 @@ fn main() {
                 "pub(crate) const {}: &[u8] = include_bytes!({:?});\n",
                 name.to_uppercase(),
                 spv
+            ));
+            paths.push_str(&format!(
+                "    ({}, {:?}),\n",
+                name.to_uppercase(),
+                manifest.join(source)
             ));
         } else if cm2 && !cm2_glslc {
             println!(
@@ -85,6 +93,9 @@ fn main() {
             panic!("{glslc} failed on {}", source.display());
         }
     }
+    table.push_str(&format!(
+        "pub(crate) const SOURCES: &[(&[u8], &str)] = &[\n{paths}];\n"
+    ));
     std::fs::write(out.join("shaders.rs"), table).expect("OUT_DIR is writable");
 }
 

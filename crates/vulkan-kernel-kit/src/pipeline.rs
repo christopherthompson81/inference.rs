@@ -243,6 +243,30 @@ pub struct PipelineSpec {
 }
 
 impl PipelineSpec {
+    // its specialization constants as a slice, in order
+    #[cfg(feature = "bench")]
+    pub(crate) fn value_slice(&self) -> &[u32] {
+        match &self.constant {
+            Some(c) if self.constants.is_empty() => std::slice::from_ref(c),
+            _ => self.constants,
+        }
+    }
+
+    // the Vulkan version its SPIR-V was built for: past 1.5 (what a 1.2 target writes), 1.3
+    #[cfg(feature = "bench")]
+    pub(crate) fn target(&self) -> crate::Target {
+        const SPIRV_1_5: u32 = 0x0001_0500;
+        let version = self
+            .spirv
+            .get(4..8)
+            .map_or(0, |w| u32::from_le_bytes(w.try_into().expect("four bytes")));
+        if version > SPIRV_1_5 {
+            crate::Target::Vulkan13
+        } else {
+            crate::Target::Vulkan12
+        }
+    }
+
     // its specialization constants' values, in order
     pub(crate) fn values(&self) -> Vec<u32> {
         if self.constants.is_empty() {
@@ -613,12 +637,12 @@ impl Pipeline {
         );
     }
 
-    /// The name it was built with.
     /// The driver's statistics for what it compiled, where [`crate::STATISTICS_ENV`] asked for them.
     pub fn statistics(&self) -> Option<&[crate::Executable]> {
         self.statistics.as_deref()
     }
 
+    /// The name it was built with.
     pub fn name(&self) -> &'static str {
         self.name
     }
