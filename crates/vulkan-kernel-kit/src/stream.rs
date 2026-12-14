@@ -147,6 +147,8 @@ pub(crate) struct Stream {
     replay_fences: Vec<vk::Fence>,
     // spare replay stamps, for the batch-only profile
     stamps: Vec<ReplayStamp>,
+    // spare replay copies, for the per-dispatch profile
+    copies: Vec<ReplayCopy>,
     // batches recorded under a capture: ended, never submitted, kept for replays
     pub(crate) captured: Option<Vec<Batch>>,
 }
@@ -178,6 +180,8 @@ pub(crate) struct Batch {
     pub(crate) after_read_back: bool,
     // a replay's start and end timestamps, under the batch-only profile
     stamp: Option<ReplayStamp>,
+    // a replay's copy of its captured batches' timestamps, under the per-dispatch profile
+    copy: Option<ReplayCopy>,
 }
 
 // command buffers stamping a replay's start and end into a pool of its own, submitted around the capture's buffers: the
@@ -214,6 +218,122 @@ impl ReplayStamp {
                 end: buffers[1],
                 pool,
             })
+        }
+    }
+}
+
+// a replay's copy of its captured batches' timestamps, taken by a command buffer submitted after the capture's: the
+// capture's pools are shared by every replay, and the next replay, overlapping this one, resets them
+pub(crate) struct ReplayCopy {
+    command: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    ticks: *const u64,
+    // the timestamps it holds
+    len: usize,
+}
+
+// SAFETY: the mapping belongs to the stream that owns the copy, read only once its replay finished
+unsafe impl Send for ReplayCopy {}
+
+impl ReplayCopy {
+    // `memory_type` picks a host-visible, coherent type from the buffer's allowed bits
+    fn new(
+        device: &ash::Device,
+        command_pool: vk::CommandPool,
+        len: usize,
+        memory_type: &dyn Fn(u32) -> Option<u32>,
+    ) -> Result<Self> {
+        let size = (len * std::mem::size_of::<u64>()) as u64;
+        let alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST);
+        // SAFETY: the infos outlive their calls; the memory is bound once and mapped whole
+        unsafe {
+            let buffer = device.create_buffer(&info, None)?;
+            let requirements = device.get_buffer_memory_requirements(buffer);
+            let Some(index) = memory_type(requirements.memory_type_bits) else {
+                device.destroy_buffer(buffer, None);
+                return Err(crate::Error::NoMemoryType);
+            };
+            let memory = device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(index),
+                None,
+            )?;
+            device.bind_buffer_memory(buffer, memory, 0)?;
+            let ticks =
+                device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty())? as *const u64;
+            Ok(Self {
+                command: device.allocate_command_buffers(&alloc)?[0],
+                buffer,
+                memory,
+                ticks,
+                len,
+            })
+        }
+    }
+
+    // records the copy of each pool's first `written` timestamps, in order, after everything submitted before it
+    fn record(&self, device: &ash::Device, pools: &[(vk::QueryPool, Vec<Profiled>)]) -> Result<()> {
+        // SAFETY: the buffer is idle (its last replay finished) and every pool outlives the replay
+        unsafe {
+            device.reset_command_buffer(self.command, vk::CommandBufferResetFlags::empty())?;
+            device.begin_command_buffer(
+                self.command,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            let mut at = 0u64;
+            for (pool, profiled) in pools {
+                let written = profiled.len() as u32 + 1;
+                device.cmd_copy_query_pool_results(
+                    self.command,
+                    *pool,
+                    0,
+                    written,
+                    self.buffer,
+                    at,
+                    std::mem::size_of::<u64>() as u64,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                );
+                at += u64::from(written) * std::mem::size_of::<u64>() as u64;
+            }
+            let to_host = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ);
+            device.cmd_pipeline_barrier(
+                self.command,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[to_host],
+                &[],
+                &[],
+            );
+            device.end_command_buffer(self.command)?;
+        }
+        Ok(())
+    }
+
+    // the copied timestamps, once the replay finished
+    fn ticks(&self, written: usize) -> &[u64] {
+        // SAFETY: the mapping holds `len` timestamps, written by the finished copy
+        unsafe { std::slice::from_raw_parts(self.ticks, written.min(self.len)) }
+    }
+
+    // SAFETY: the copy's replay finished
+    unsafe fn destroy(self, device: &ash::Device) {
+        // SAFETY: the caller's contract; the command buffer goes with the stream's pool
+        unsafe {
+            device.unmap_memory(self.memory);
+            device.destroy_buffer(self.buffer, None);
+            device.free_memory(self.memory, None);
         }
     }
 }
@@ -948,8 +1068,6 @@ pub(crate) struct Profile {
     idle: [(u64, f64); IDLE_BUCKETS_US.len() + 1],
     // of those gaps, the ones before a batch submitted after a read-back: a count and ns
     idle_after_read: (u64, f64),
-    // replays reaped after a later replay of their capture reset its pool, so missing from the times above
-    untimed_replays: u64,
     // the device's counters sampled over the run, shared by its streams' profiles
     #[cfg(feature = "bench")]
     pub(crate) context: Option<std::sync::Arc<crate::counters::ContextCounters>>,
@@ -1109,12 +1227,8 @@ impl Profile {
         } else {
             String::new()
         };
-        let untimed = match std::mem::take(&mut self.untimed_replays) {
-            0 => String::new(),
-            n => format!("; {n} replays untimed (overlapped by the next)"),
-        };
         eprintln!(
-            "  idle between batches {:.1} ms ({}){after_read}{untimed}",
+            "  idle between batches {:.1} ms ({}){after_read}",
             idle / 1e6,
             buckets.join(", ")
         );
@@ -1376,6 +1490,7 @@ impl Stream {
             spare: Vec::new(),
             replay_fences: Vec::new(),
             stamps: Vec::new(),
+            copies: Vec::new(),
             captured: None,
         })
     }
@@ -1410,8 +1525,23 @@ impl Stream {
             // SAFETY: a spare buffer finished (its fence was waited on and reset) and was reset below in `reap`
             unsafe { device.begin_command_buffer(buffer, &begin)? };
             // a captured batch resets its pool as it starts, so each replay times its dispatches afresh
-            let queries = if self.captured.is_some() {
+            let queries = if let Some(captured) = &self.captured {
                 let timed = self.profile.is_some() && !profile_batches_only();
+                // a replay's first reset waits for the replay before it, its timestamps copied out
+                if timed && captured.is_empty() {
+                    // SAFETY: the buffer is recording
+                    unsafe {
+                        device.cmd_pipeline_barrier(
+                            buffer,
+                            vk::PipelineStageFlags::ALL_COMMANDS,
+                            vk::PipelineStageFlags::ALL_COMMANDS,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[],
+                        )
+                    };
+                }
                 profile_pool(device, buffer, timed.then_some(false))?
             } else {
                 profile_pool(device, buffer, self.profile.as_ref().map(|p| p.host_reset))?
@@ -1434,6 +1564,7 @@ impl Stream {
                 idle_check_at: DISPATCHES_WHEN_IDLE,
                 after_read_back: false,
                 stamp: None,
+                copy: None,
             });
         }
         Ok(self.open.as_mut().expect("opened above"))
@@ -1469,6 +1600,7 @@ impl Stream {
         buffers: &[vk::CommandBuffer],
         retained: Retained,
         replayed: Vec<(vk::QueryPool, Vec<Profiled>)>,
+        memory_type: &dyn Fn(u32) -> Option<u32>,
     ) -> Result<u64> {
         debug_assert!(self.open.is_none());
         let fence = match self.replay_fences.pop() {
@@ -1483,16 +1615,36 @@ impl Stream {
             }),
             false => None,
         };
+        let copy = match replayed.is_empty() {
+            true => None,
+            false => {
+                let len = replayed.iter().map(|(_, p)| p.len() + 1).sum::<usize>();
+                let copy = match self.copies.iter().position(|c| c.len >= len) {
+                    Some(at) => self.copies.swap_remove(at),
+                    None => ReplayCopy::new(device, self.pool, len, memory_type)?,
+                };
+                copy.record(device, &replayed)?;
+                Some(copy)
+            }
+        };
         let stamped: Vec<vk::CommandBuffer>;
-        let buffers = match &stamp {
-            Some(stamp) => {
+        let buffers = match (&stamp, &copy) {
+            (Some(stamp), _) => {
                 stamped = std::iter::once(stamp.begin)
                     .chain(buffers.iter().copied())
                     .chain(std::iter::once(stamp.end))
                     .collect();
                 &stamped[..]
             }
-            None => buffers,
+            (None, Some(copy)) => {
+                stamped = buffers
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(copy.command))
+                    .collect();
+                &stamped[..]
+            }
+            (None, None) => buffers,
         };
         let serial = self.submitted + 1;
         let signal = [self.timeline];
@@ -1525,6 +1677,7 @@ impl Stream {
             idle_check_at: DISPATCHES_WHEN_IDLE,
             after_read_back: take_read_back_since_submit(),
             stamp,
+            copy,
         });
         // whatever records next orders after the replay's commands
         self.owed = Some(Owed::ALL);
@@ -1693,25 +1846,16 @@ impl Stream {
                 }
                 profile.add(&batch.profiled, &ticks, batch.after_read_back);
             }
-            if let Some(profile) = profile.as_deref_mut() {
-                for (i, (pool, profiled)) in batch.replayed.iter().enumerate() {
-                    let mut ticks = vec![0u64; profiled.len() + 1];
-                    // SAFETY: the pool outlives the capture and `ticks` holds `written` results
-                    let read = unsafe {
-                        device.get_query_pool_results(
-                            *pool,
-                            0,
-                            &mut ticks,
-                            vk::QueryResultFlags::TYPE_64,
-                        )
-                    };
-                    match read {
-                        Ok(()) => profile.add(profiled, &ticks, i == 0 && batch.after_read_back),
-                        // a later replay of the capture, already submitted, reset its pool: this one goes untimed
-                        Err(vk::Result::NOT_READY) => profile.untimed_replays += 1,
-                        Err(err) => return Err(err.into()),
+            if let Some(copy) = batch.copy.take() {
+                if let Some(profile) = profile.as_deref_mut() {
+                    let mut at = 0;
+                    for (i, (_, profiled)) in batch.replayed.iter().enumerate() {
+                        let ticks = &copy.ticks(at + profiled.len() + 1)[at..];
+                        profile.add(profiled, ticks, i == 0 && batch.after_read_back);
+                        at += profiled.len() + 1;
                     }
                 }
+                self.copies.push(copy);
             }
             if batch.replay {
                 // SAFETY: the replay finished, so its fence is idle; the capture keeps its buffers
@@ -1739,6 +1883,9 @@ impl Stream {
             }
             for fence in self.replay_fences.drain(..) {
                 device.destroy_fence(fence, None);
+            }
+            for copy in self.copies.drain(..) {
+                copy.destroy(device);
             }
             for stamp in self.stamps.drain(..) {
                 device.destroy_query_pool(stamp.pool, None);
