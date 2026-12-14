@@ -3789,6 +3789,8 @@ mod tests {
                 let subject = crate::kit::Subject {
                     source: &source,
                     target: crate::kit::Target::default(),
+                    subgroup: None,
+                    constants: &[],
                     defines: &[
                         ("BLOCKS", &blocks_define),
                         ("A_TILES", "1"),
@@ -3813,6 +3815,403 @@ mod tests {
                 })?;
                 println!("mvc {rows} x {cols}, {blocks} blocks a step:\n{diagnosis}");
             }
+        }
+        Ok(())
+    }
+
+    // prompt-matmul subjects: inputs in the 512 MB the weights rotate through, so a repetition reads them from VRAM
+    const PROMPT_ROTATED_BYTES: usize = 256 << 20;
+    // a check compares every this-many rows and tokens (and the last of each) with the f64 product
+    const PROMPT_CHECK_STEP: usize = 37;
+    // largest error a build may show against the f64 product, as a share of the output's absolute mass: measured
+    // 2-4e-5 (cm2, f16 activations) and 3-5e-4 (int8 activations) on the 3090, a break probe ~0.1
+    const CM2_PROMPT_TOLERANCE: f64 = 2e-4;
+    const INT8_PROMPT_TOLERANCE: f64 = 2e-3;
+
+    // which prompt-matmul kernels: the f16 cooperative-matrix-2 build (mul_mm_cm2) or the int8 matrix-core one
+    // (mul_mmq_cm), each with its activations prepared as the op prepares them
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum PromptFamily {
+        Cm2,
+        Int8,
+    }
+
+    // One prompt matmul as a kit subject: a family, a type and a shape with inputs ready (weights rotated past L2, the
+    // activations converted or quantized), any build of the family dispatched as the op dispatches it (no K split), and
+    // its output checked against an f64 product, so `diagnose` and `compare` take the family
+    struct PromptMatmul {
+        context: Arc<Context>,
+        family: PromptFamily,
+        ty: BlockType,
+        rows: usize,
+        cols: usize,
+        tokens: usize,
+        host: Vec<u8>,
+        weights: Vec<Arc<Buffer>>,
+        x: Vec<f32>,
+        scratch: Arc<Buffer>,
+        s_off: usize,
+        y: Arc<Buffer>,
+    }
+
+    impl PromptMatmul {
+        fn new(
+            context: &Arc<Context>,
+            family: PromptFamily,
+            ty: BlockType,
+            (rows, cols, tokens): (usize, usize, usize),
+        ) -> Result<Self> {
+            let len = len(ty, rows, cols);
+            let mut host = vec![0u8; len];
+            weights(ty, &mut host, rows, cols);
+            let copies = PROMPT_ROTATED_BYTES.div_ceil(len).clamp(2, 8);
+            let weights = (0..copies)
+                .map(|_| Buffer::with_bytes(context.device(), &host).map(Arc::new))
+                .collect::<Result<Vec<_>>>()?;
+            let x: Vec<f32> = (0..tokens * cols)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / (25.0 + (i / cols) as f32))
+                .collect();
+            let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+            let scratch = Arc::new(Buffer::new(
+                context.device(),
+                MatVec::scratch_bytes(tokens, cols, false),
+            )?);
+            let y = Arc::new(Buffer::new(context.device(), tokens * rows * 4)?);
+            let mut s_off = 0;
+            context.submit(|r| match family {
+                PromptFamily::Int8 => {
+                    s_off = r.quantize_rows((&xs, 0), tokens, cols, &scratch, false)?;
+                    Ok(())
+                }
+                PromptFamily::Cm2 => {
+                    let coop = r.context.matmul_coop().ok_or_else(|| {
+                        Error::Invalid("cm2 prompt matmuls need matrix cores".into())
+                    })?;
+                    let padded = tokens.next_multiple_of(MMC_PAD_M) * cols * 2;
+                    r.fill(scratch.buffer, padded.next_multiple_of(4) as u64, 0);
+                    let pairs = (tokens * cols).div_ceil(2).div_ceil(CONVERT_THREADS);
+                    let pairs_x = crate::ops::grid_x(pairs);
+                    coop.convert_f16.dispatch(
+                        r,
+                        &[xs.buffer, scratch.buffer],
+                        &push_words(&[tokens * cols, 0, 0])?,
+                        [pairs_x as u32, pairs.div_ceil(pairs_x) as u32, 1],
+                    );
+                    Ok(())
+                }
+            })?;
+            Ok(Self {
+                context: context.clone(),
+                family,
+                ty,
+                rows,
+                cols,
+                tokens,
+                host,
+                weights,
+                x,
+                scratch,
+                s_off,
+                y,
+            })
+        }
+
+        // the shipped build's source
+        fn source(&self) -> std::path::PathBuf {
+            let ty = match self.ty {
+                BlockType::Q8_0 => "q8_0",
+                BlockType::Q4_0 => "q4_0",
+                BlockType::Q5_0 => "q5_0",
+                other => unreachable!("{other:?}: the f64 check reads Q8_0, Q4_0 and Q5_0"),
+            };
+            let stem = match self.family {
+                PromptFamily::Cm2 => "mul_mm_cm2",
+                PromptFamily::Int8 => "mul_mmq_cm",
+            };
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("shaders/{stem}_{ty}.comp"))
+        }
+
+        // the family's specialization constants as the context builds them: the int8 build's matrix depth
+        fn constants(&self) -> Vec<u32> {
+            match self.family {
+                PromptFamily::Cm2 => Vec::new(),
+                PromptFamily::Int8 => vec![self.context.device().features().int8_matrix_depth],
+            }
+        }
+
+        fn tolerance(&self) -> f64 {
+            match self.family {
+                PromptFamily::Cm2 => CM2_PROMPT_TOLERANCE,
+                PromptFamily::Int8 => INT8_PROMPT_TOLERANCE,
+            }
+        }
+
+        // `defines` over the shipped source, built as the context builds it; `constants` from `Self::constants`
+        fn subject<'a>(
+            &self,
+            source: &'a std::path::Path,
+            defines: &'a [(&'a str, &'a str)],
+            constants: &'a [u32],
+        ) -> crate::kit::Subject<'a> {
+            let features = self.context.device().features();
+            let (target, push_bytes, activation_bytes) = match self.family {
+                PromptFamily::Cm2 => (crate::kit::Target::Vulkan13, MUL_CM2_PUSH_BYTES, 2),
+                PromptFamily::Int8 => (crate::kit::Target::default(), MATMUL_Q_PUSH_BYTES, 1),
+            };
+            crate::kit::Subject {
+                source,
+                defines,
+                target,
+                subgroup: features
+                    .subgroup_pinned
+                    .then_some(features.matrix_subgroup)
+                    .flatten(),
+                constants,
+                bindings: MATVECS_BINDINGS,
+                push_bytes,
+                bytes: self.host.len()
+                    + self.tokens * self.cols * activation_bytes
+                    + self.tokens * self.rows * 4,
+                traffic: 0,
+                macs: self.rows * self.cols * self.tokens,
+                warmup: 10,
+                reps: 40,
+                work_probes: &[],
+            }
+        }
+
+        // `pipeline` (a build of this family) over repetition `i`'s weights; `cols` is the K it is told (a break probe
+        // passes less)
+        fn dispatch(
+            &self,
+            raw: &crate::kit::Recorder<'_>,
+            pipeline: &crate::kit::Pipeline,
+            i: usize,
+            cols: usize,
+        ) -> Result<()> {
+            let r = self.context.wrap(raw);
+            let (rows, tokens) = (self.rows, self.tokens);
+            let (push, tile) = match self.family {
+                PromptFamily::Cm2 => (
+                    push_words(&[
+                        rows,
+                        cols,
+                        0,
+                        0,
+                        0,
+                        0,
+                        tokens,
+                        tokens.next_multiple_of(MMC_PAD_M),
+                        0,
+                        rows * tokens,
+                    ])?,
+                    CM2_TILE,
+                ),
+                PromptFamily::Int8 => (
+                    push_words(&[rows, cols, 0, 0, tokens, self.s_off])?,
+                    MMQ_CM_TILE,
+                ),
+            };
+            let w = &self.weights[i % self.weights.len()];
+            pipeline.dispatch(
+                &r,
+                &[
+                    w.buffer,
+                    self.scratch.buffer,
+                    self.y.buffer,
+                    self.scratch.buffer,
+                ],
+                &push,
+                [rows.div_ceil(tile) as u32, tokens.div_ceil(tile) as u32, 1],
+            );
+            r.retain(w.clone());
+            r.retain(self.scratch.clone());
+            r.retain(self.y.clone());
+            Ok(())
+        }
+
+        // the worst sampled output's error against the f64 product, as a share of its absolute mass
+        fn check(&self) -> Result<f64> {
+            let got = self.y.read_f32()?;
+            let (size, blocks) = (self.ty.block_bytes(), self.cols / BLOCK_VALUES);
+            let mut worst = 0f64;
+            for row in (0..self.rows)
+                .step_by(PROMPT_CHECK_STEP)
+                .chain([self.rows - 1])
+            {
+                for m in (0..self.tokens)
+                    .step_by(PROMPT_CHECK_STEP)
+                    .chain([self.tokens - 1])
+                {
+                    let xm = &self.x[m * self.cols..][..self.cols];
+                    let (mut want, mut mass) = (0f64, 0f64);
+                    for b in 0..blocks {
+                        let block = &self.host[(row * blocks + b) * size..][..size];
+                        let d = f64::from(half::f16::from_le_bytes([block[0], block[1]]).to_f32());
+                        for j in 0..BLOCK_VALUES {
+                            let p =
+                                d * value(self.ty, block, j) * f64::from(xm[b * BLOCK_VALUES + j]);
+                            want += p;
+                            mass += p.abs();
+                        }
+                    }
+                    let error = (f64::from(got[m * self.rows + row]) - want).abs()
+                        / mass.max(f64::MIN_POSITIVE);
+                    worst = worst.max(error);
+                }
+            }
+            Ok(worst)
+        }
+
+        // the shipped build, built for the bench
+        fn shipped(&self, bench: &crate::kit::Bench) -> Result<Arc<crate::kit::Pipeline>> {
+            let source = self.source();
+            let subject = self.subject(&source, &[], &[]);
+            let spirv = crate::kit::compile_for(subject.source, &[], subject.target)?;
+            bench.specialized_pipeline(
+                spirv,
+                subject.bindings,
+                subject.push_bytes,
+                format!(
+                    "{:?} {:?} {}x{} x {}",
+                    self.family, self.ty, self.rows, self.cols, self.tokens
+                ),
+                subject.subgroup,
+                &self.constants(),
+            )
+        }
+
+        // this family's matrix units on this device
+        fn available(context: &Context, family: PromptFamily) -> bool {
+            match family {
+                PromptFamily::Cm2 => {
+                    context.matmul_coop().is_some()
+                        && context.device().features().cooperative_matrix2
+                }
+                PromptFamily::Int8 => context.device().features().int8_matrix_depth != 0,
+            }
+        }
+    }
+
+    // each family's shipped build checks against the f64 product through the subject, and a break probe (rows read at
+    // half their length) fails its check, so a `compare` or `diagnose` over the family stands on a working check
+    #[test]
+    fn prompt_matmul_subjects_check_their_builds() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        let bench = crate::kit::Bench::new(context.device())?;
+        let mut ran = 0;
+        for family in [PromptFamily::Cm2, PromptFamily::Int8] {
+            if !PromptMatmul::available(&context, family) {
+                continue;
+            }
+            for ty in [BlockType::Q8_0, BlockType::Q4_0] {
+                let subject = PromptMatmul::new(&context, family, ty, (384, 2048, 256))?;
+                let shipped = subject.shipped(&bench)?;
+                let mut variants = [
+                    crate::kit::Variant::new("shipped", |r, i| {
+                        subject.dispatch(r, &shipped, i, subject.cols)
+                    })
+                    .checked(|| subject.check()),
+                    crate::kit::Variant::new("half rows", |r, i| {
+                        subject.dispatch(r, &shipped, i, subject.cols / 2)
+                    })
+                    .checked(|| subject.check())
+                    .mutant(),
+                ];
+                let comparison = bench.compare(
+                    &mut variants,
+                    &crate::kit::Compare {
+                        rounds: 1,
+                        warmup: 1,
+                        reps: 2,
+                        tolerance: subject.tolerance(),
+                        serial: false,
+                    },
+                )?;
+                let real: Vec<_> = comparison
+                    .problems
+                    .iter()
+                    .filter(|p| p.contains("check") || p.contains("mutant"))
+                    .collect();
+                assert!(real.is_empty(), "{family:?} {ty:?}: {comparison}");
+                ran += 1;
+            }
+        }
+        if ran == 0 {
+            eprintln!("skipping: no prompt-matmul matrix units");
+        }
+        Ok(())
+    }
+
+    // Qwen4's dense prompt matmuls (2K prompt) through `diagnose`, each family's shipped build: Q8_0 attention and
+    // shared-expert shapes, run by hand to read a limiter before editing a build
+    #[test]
+    #[ignore = "benchmark"]
+    fn diagnose_prompt_matmuls() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        let bench = crate::kit::Bench::new(context.device())?;
+        for family in [PromptFamily::Int8, PromptFamily::Cm2] {
+            if !PromptMatmul::available(&context, family) {
+                continue;
+            }
+            for shape in [(2048, 4096, 2048), (8192, 2048, 2048), (512, 2048, 2048)] {
+                let subject = PromptMatmul::new(&context, family, BlockType::Q8_0, shape)?;
+                let source = subject.source();
+                let constants = subject.constants();
+                let diagnosis = bench.diagnose(
+                    &subject.subject(&source, &[], &constants),
+                    |r, pipeline, i| subject.dispatch(r, pipeline, i, subject.cols),
+                )?;
+                println!(
+                    "{family:?} Q8_0 {shape:?} (rows, cols, tokens):\n{diagnosis}\n  check {:.2e}",
+                    subject.check()?
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // the int8 and cm2 families against each other at Qwen4's 2K-prompt Q8_0 shapes, alternated and checked: the
+    // question #1261 answered by hand, one call
+    #[test]
+    #[ignore = "benchmark"]
+    fn compare_prompt_matmul_families() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        if ![PromptFamily::Cm2, PromptFamily::Int8]
+            .iter()
+            .all(|&f| PromptMatmul::available(&context, f))
+        {
+            eprintln!("skipping: needs both families");
+            return Ok(());
+        }
+        let bench = crate::kit::Bench::new(context.device())?;
+        for shape in [(2048, 4096, 2048), (8192, 2048, 2048), (512, 2048, 2048)] {
+            let int8 = PromptMatmul::new(&context, PromptFamily::Int8, BlockType::Q8_0, shape)?;
+            let cm2 = PromptMatmul::new(&context, PromptFamily::Cm2, BlockType::Q8_0, shape)?;
+            let (int8_build, cm2_build) = (int8.shipped(&bench)?, cm2.shipped(&bench)?);
+            let mut variants = [
+                crate::kit::Variant::new("int8", |r, i| {
+                    int8.dispatch(r, &int8_build, i, int8.cols)
+                })
+                .checked(|| int8.check()),
+                crate::kit::Variant::new("cm2", |r, i| cm2.dispatch(r, &cm2_build, i, cm2.cols))
+                    .checked(|| cm2.check()),
+            ];
+            let comparison = bench.compare(
+                &mut variants,
+                &crate::kit::Compare {
+                    tolerance: INT8_PROMPT_TOLERANCE,
+                    ..Default::default()
+                },
+            )?;
+            println!("Q8_0 {shape:?} (rows, cols, tokens):\n{comparison}");
         }
         Ok(())
     }
@@ -4365,6 +4764,8 @@ mod tests {
             let subject = crate::kit::Subject {
                 source: &source,
                 target: crate::kit::Target::default(),
+                subgroup: None,
+                constants: &[],
                 defines: &[("MATVEC_ROWS", &rows_define)],
                 bindings: MATVECS_BINDINGS,
                 push_bytes: MATVECS_PUSH_BYTES,
@@ -4430,6 +4831,8 @@ mod tests {
             let subject = crate::kit::Subject {
                 source: &source,
                 target: crate::kit::Target::default(),
+                subgroup: None,
+                constants: &[],
                 defines: &[("LANES_PER_BLOCK", &lanes_define)],
                 bindings: crate::ops::EXACT_BINDINGS,
                 push_bytes: crate::ops::EXACT_PUSH_BYTES,
@@ -5069,6 +5472,8 @@ mod tests {
             let subject = crate::kit::Subject {
                 source: &source,
                 target: crate::kit::Target::default(),
+                subgroup: None,
+                constants: &[],
                 defines: &[],
                 bindings: ops::PAGED_DECODE_BINDINGS,
                 push_bytes: ops::PAGED_DECODE_PUSH_BYTES,
@@ -5619,6 +6024,8 @@ mod tests {
                     source: path,
                     defines: &[],
                     target: crate::kit::Target::Vulkan13,
+                    subgroup: None,
+                    constants: &[],
                     bindings: ops::PAGED_PREFILL_BINDINGS,
                     push_bytes: ops::PAGED_PREFILL_PUSH_BYTES,
                     bytes: bytes as usize,

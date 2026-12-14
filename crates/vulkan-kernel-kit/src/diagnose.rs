@@ -254,6 +254,10 @@ pub struct Subject<'a> {
     pub defines: &'a [(&'a str, &'a str)],
     /// The Vulkan version its builds compile for (1.3 for NV_cooperative_matrix2 kernels).
     pub target: Target,
+    /// The subgroup size its builds require, as the shipped spec does (a matrix kernel's), or none.
+    pub subgroup: Option<u32>,
+    /// Its specialization constants 0, 1, ... as the shipped spec sets them (none: the shader's defaults).
+    pub constants: &'a [u32],
     pub bindings: usize,
     pub push_bytes: u32,
     /// The bytes a repetition reads, for its share of the roofline.
@@ -304,7 +308,14 @@ impl Bench {
             };
             builds.push((
                 probe,
-                self.pipeline(spirv, subject.bindings, subject.push_bytes, label)?,
+                self.specialized_pipeline(
+                    spirv,
+                    subject.bindings,
+                    subject.push_bytes,
+                    label,
+                    subject.subgroup,
+                    subject.constants,
+                )?,
             ));
         }
         let mut problems = Vec::new();
@@ -560,6 +571,8 @@ mod tests {
             source: &source,
             defines: &[],
             target: Target::default(),
+            subgroup: None,
+            constants: &[],
             bindings: 1,
             push_bytes: 8,
             bytes: 0,
@@ -611,6 +624,8 @@ mod tests {
             source: &source,
             defines: &[],
             target: Target::default(),
+            subgroup: None,
+            constants: &[],
             bindings: 2,
             push_bytes: 8,
             bytes: BYTES,

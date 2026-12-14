@@ -689,20 +689,28 @@ impl Bench {
         push_bytes: u32,
         name: impl Into<String>,
     ) -> Result<Arc<Pipeline>> {
-        self.pipeline_pinned(spirv, bindings, push_bytes, name, None)
+        self.specialized_pipeline(spirv, bindings, push_bytes, name, None, &[])
     }
 
-    fn pipeline_pinned(
+    /// As [`Self::pipeline`], built as the shipped spec builds it: a required `subgroup` size and specialization
+    /// constants 0, 1, ... set to `constants` (none: the shader's defaults).
+    pub fn specialized_pipeline(
         &self,
         spirv: Vec<u8>,
         bindings: usize,
         push_bytes: u32,
         name: impl Into<String>,
         subgroup: Option<u32>,
+        constants: &[u32],
     ) -> Result<Arc<Pipeline>> {
         let spirv: &'static [u8] = Box::leak(spirv.into_boxed_slice());
         let name: &'static str = Box::leak(name.into().into_boxed_str());
-        self.build(PipelineSpec::new(spirv, bindings, push_bytes, name).subgroup(subgroup))
+        let constants: &'static [u32] = Box::leak(constants.to_vec().into_boxed_slice());
+        self.build(
+            PipelineSpec::new(spirv, bindings, push_bytes, name)
+                .subgroup(subgroup)
+                .constants(constants),
+        )
     }
 
     // `spec`'s pipeline, destroyed with the bench
