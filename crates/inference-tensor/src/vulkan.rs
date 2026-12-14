@@ -748,28 +748,88 @@ pub fn read_to_host_later(tensors: &[Tensor]) -> Result<HostReads> {
 }
 
 /// A read of a u32 tensor's values started without waiting, see [`read_u32_later`].
-#[cfg(feature = "vulkan")]
-pub struct PendingU32s(inference_vulkan::PendingRead);
+pub struct PendingU32s(#[cfg(feature = "vulkan")] inference_vulkan::PendingRead);
 
-#[cfg(feature = "vulkan")]
 impl PendingU32s {
     /// Waits for the read's copy (not for later work) and returns the values.
     pub fn finish(self) -> Result<Vec<u32>> {
-        let bytes = self.0.finish().map_err(crate::Error::wrap)?;
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| u32::from_le_bytes(*b))
-            .collect())
+        #[cfg(feature = "vulkan")]
+        {
+            let bytes = self.0.finish().map_err(crate::Error::wrap)?;
+            Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
+                .collect())
+        }
+        #[cfg(not(feature = "vulkan"))]
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
+/// Host memory that recorded work copies from once the host is ready: [`HostGate::wait_then_copy`] holds the copy (and
+/// what is recorded after it) until the host [`HostGate::ring`]s, having written the payload. Work submitted before the
+/// host has what it needs (a token not yet read back) then runs as soon as the host does, with no submit in between.
+/// Each recorded wait takes one ring, and the device waits for it without end.
+pub struct HostGate {
+    #[cfg(feature = "vulkan")]
+    inner: crate::vulkan_backend::HostGate,
+}
+
+impl HostGate {
+    /// A gate on `device` with room for a `payload`-byte payload.
+    pub fn new(device: &crate::Device, payload: usize) -> Result<Self> {
+        #[cfg(feature = "vulkan")]
+        return crate::vulkan_backend::HostGate::new(device, payload).map(|inner| Self { inner });
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = (device, payload);
+            Err(crate::Error::NotCompiledWithVulkanSupport)
+        }
+    }
+
+    /// Records, on this thread's stream, a copy of the payload into `dst` (contiguous) once the host rings.
+    pub fn wait_then_copy(&self, dst: &Tensor) -> Result<()> {
+        #[cfg(feature = "vulkan")]
+        return self.inner.wait_then_copy(dst);
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = dst;
+            Err(crate::Error::NotCompiledWithVulkanSupport)
+        }
+    }
+
+    /// Writes the payload: only once the copy the last ring let go has run (it ran before what needed this one).
+    pub fn write(&self, bytes: &[u8]) -> Result<()> {
+        #[cfg(feature = "vulkan")]
+        return self.inner.write(bytes);
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = bytes;
+            Err(crate::Error::NotCompiledWithVulkanSupport)
+        }
+    }
+
+    /// Lets the waiting copy go, with the payload written before.
+    pub fn ring(&self) -> Result<()> {
+        #[cfg(feature = "vulkan")]
+        return self.inner.ring();
+        #[cfg(not(feature = "vulkan"))]
+        Err(crate::Error::NotCompiledWithVulkanSupport)
     }
 }
 
 /// Starts reading `t`'s values (u32) as of what this thread recorded so far: the copy is submitted now, and
 /// [`PendingU32s::finish`] waits for it alone, so work recorded after (a next decode step) keeps running.
-#[cfg(feature = "vulkan")]
 pub fn read_u32_later(t: &Tensor) -> Result<PendingU32s> {
-    crate::vulkan_backend::read_u32_later(t).map(PendingU32s)
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::read_u32_later(t).map(PendingU32s);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = t;
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
 }
 
 /// Runs `capture` again after what this thread recorded before (the inputs it rewrote).

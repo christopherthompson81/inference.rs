@@ -325,6 +325,18 @@ impl DecoderPipeline {
     }
 
     #[cfg(feature = "vulkan")]
+    fn stage_decode_window_after(
+        &self,
+        window: Option<&crate::model::TokenWindow>,
+        tokens: &Tensor,
+    ) -> inference_tensor::Result<bool> {
+        match &self.model {
+            DecoderModel::Text(model) => model.stage_decode_window_after(window, tokens),
+            DecoderModel::Multimodal(model) => model.stage_decode_window_after(window, tokens),
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
     fn unstage_decode_window(&self) {
         match &self.model {
             DecoderModel::Text(model) => model.unstage_decode_window(),
@@ -676,7 +688,7 @@ impl DecoderPipeline {
 }
 
 #[cfg(feature = "vulkan")]
-use super::vulkan_replay::VulkanDecodeLaunch;
+use super::vulkan_replay::{LaunchWindow, VulkanDecodeLaunch};
 
 #[cfg(feature = "vulkan")]
 impl DecoderPipeline {
@@ -756,7 +768,7 @@ impl DecoderPipeline {
                 rows: rows.clone(),
                 position_ids: position_ids.to_vec(),
                 extra: extra.clone(),
-                window: token_window.cloned(),
+                window: token_window.cloned().map(LaunchWindow::Host),
             })
         };
         // what the model reads from the token window, written where the capture reads it
@@ -872,13 +884,24 @@ impl DecoderPipeline {
             let (Some(window), Some(preceding)) = (&window, preceding) else {
                 return Ok(true);
             };
+            let base = match window {
+                LaunchWindow::Host(window) => Some(window),
+                LaunchWindow::Gathered => None,
+            };
+            if self.stage_decode_window_after(base, &resident_input)? {
+                next_window = Some(LaunchWindow::Gathered);
+                return Ok(true);
+            }
+            let LaunchWindow::Host(window) = window else {
+                return Ok(false);
+            };
             let tokens = resident_input.flatten_all()?.to_vec1::<u32>()?;
             let advanced = window.advanced(&tokens, preceding);
             if !self.stage_decode_window(&advanced)? {
                 return Ok(false);
             }
             staged = Some(Unstage(self));
-            next_window = Some(advanced);
+            next_window = Some(LaunchWindow::Host(advanced));
             Ok(true)
         })?;
         drop(staged);

@@ -12,6 +12,7 @@ mod device;
 mod diagnose;
 #[cfg(feature = "bench")]
 mod harness;
+mod host_event;
 mod memory;
 mod pipeline;
 #[cfg(feature = "bench")]
@@ -41,6 +42,7 @@ pub use device::{
 pub use diagnose::{Compute, Diagnosis, PROBES, Subject};
 #[cfg(feature = "bench")]
 pub use harness::{Check, Compare, Comparison, Outcome, Rep, Variant};
+pub use host_event::HostEvent;
 pub use memory::{
     Batch, Bound, Buffer, EXACT_RESERVE_BYTES, ImportedMemory, MAX_BINDING_BYTES, PendingRead,
     f32_bytes,

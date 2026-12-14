@@ -173,7 +173,7 @@ struct PromptGather {
 }
 
 /// What hashing a window into table rows and gathering them needs, shared with the host gather.
-struct NgramLookup {
+pub(super) struct NgramLookup {
     cfg: PleConfig,
     hash: PleHash,
     table: NgramTable,
@@ -502,6 +502,11 @@ impl PleLayer {
             .contiguous()?;
         pool.scatter_conv_state(indices, &next_state)?;
         Ok((out, keep_history.then_some(history)))
+    }
+
+    /// What gathering this layer's table rows needs, for a gather on another thread.
+    pub(super) fn lookup(&self) -> Arc<NgramLookup> {
+        self.lookup.clone()
     }
 
     /// A one-token decode step's rows `[batch * heads, head_dim]` f32 on the host, which `PleTokens::Staged` carries.
@@ -970,6 +975,141 @@ mod host_gather {
                 len,
             })
         }
+    }
+}
+
+/// One-token decode steps' rows for every PLE layer, gathered on a thread of their own once the tokens they hash are
+/// read back, into a host gate the step waits on: a replayed step is submitted before the token before it exists.
+pub(super) struct DecodeGather {
+    jobs: std::sync::Mutex<std::sync::mpsc::Sender<GatherJob>>,
+    failed: Arc<std::sync::Mutex<Option<String>>>,
+    // per batch size: the payload is that batch's rows
+    gates:
+        std::sync::Mutex<std::collections::HashMap<usize, Arc<inference_tensor::vulkan::HostGate>>>,
+}
+
+struct GatherJob {
+    gate: Arc<inference_tensor::vulkan::HostGate>,
+    // the window before `tokens`; none continues from the last job's
+    window: Option<TokenWindow>,
+    tokens: inference_tensor::vulkan::PendingU32s,
+}
+
+impl DecodeGather {
+    pub(super) fn new(lookups: Vec<Arc<NgramLookup>>, preceding: usize) -> Result<Self> {
+        let (jobs, received) = std::sync::mpsc::channel::<GatherJob>();
+        let failed = Arc::new(std::sync::Mutex::new(None));
+        let report = failed.clone();
+        std::thread::Builder::new()
+            .name("ple-gather".into())
+            .spawn(move || {
+                let mut last: Option<TokenWindow> = None;
+                for job in received {
+                    let window = job.window.or(last.take());
+                    let gathered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Self::gather(&lookups, preceding, window, job.tokens, &job.gate)
+                    }));
+                    let failure = match gathered {
+                        Ok(Ok(window)) => {
+                            last = Some(window);
+                            None
+                        }
+                        Ok(Err(err)) => Some(err.to_string()),
+                        Err(_) => Some("the gather panicked".to_string()),
+                    };
+                    // rung whatever happened: the device waits on it without end; the next staging reports the failure
+                    let rung = job.gate.ring();
+                    if let Some(failure) = failure.or(rung.err().map(|err| err.to_string())) {
+                        *report.lock().expect("PLE gather report poisoned") = Some(failure);
+                    }
+                }
+            })
+            .map_err(inference_tensor::Error::wrap)?;
+        Ok(Self {
+            jobs: std::sync::Mutex::new(jobs),
+            failed,
+            gates: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    fn gather(
+        lookups: &[Arc<NgramLookup>],
+        preceding: usize,
+        window: Option<TokenWindow>,
+        tokens: inference_tensor::vulkan::PendingU32s,
+        gate: &inference_tensor::vulkan::HostGate,
+    ) -> Result<TokenWindow> {
+        let Some(window) = window else {
+            inference_tensor::bail!("a PLE gather continues from a window it never had");
+        };
+        let tokens = tokens.finish()?;
+        let window = window.advanced(&tokens, preceding);
+        let mut bytes = Vec::new();
+        for lookup in lookups {
+            let (rows, real_lens) = lookup.rows(&window, 1)?;
+            if real_lens.iter().any(|&real| real != 1) {
+                inference_tensor::bail!("gated PLE rows are a one-token decode step's");
+            }
+            for value in rows.flatten_all()?.to_vec1::<f32>()? {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        gate.write(&bytes)?;
+        Ok(window)
+    }
+
+    /// Records into `staged` (on the device) the rows of `window` (none: the last call's) advanced by `tokens`, which
+    /// the device holds once what is recorded so far runs; the copy waits on the device for this thread's gather.
+    pub(super) fn stage(
+        &self,
+        window: Option<&TokenWindow>,
+        tokens: &Tensor,
+        staged: &Tensor,
+    ) -> Result<()> {
+        if let Some(err) = self
+            .failed
+            .lock()
+            .expect("PLE gather report poisoned")
+            .take()
+        {
+            inference_tensor::bail!("a gated PLE gather failed: {err}");
+        }
+        let batch = tokens.elem_count();
+        let gate = {
+            let mut gates = self.gates.lock().expect("PLE gates poisoned");
+            match gates.get(&batch) {
+                Some(gate) => gate.clone(),
+                None => {
+                    let bytes = staged.elem_count() * staged.dtype().size_in_bytes();
+                    let gate = Arc::new(inference_tensor::vulkan::HostGate::new(
+                        staged.device(),
+                        bytes,
+                    )?);
+                    gates.insert(batch, gate.clone());
+                    gate
+                }
+            }
+        };
+        // the read goes out in a submit of its own, ahead of the batch the wait is in: the gather waits for it alone
+        let pending = inference_tensor::vulkan::read_u32_later(&tokens.flatten_all()?)?;
+        gate.wait_then_copy(staged)?;
+        let job = GatherJob {
+            gate: gate.clone(),
+            window: window.cloned(),
+            tokens: pending,
+        };
+        if self
+            .jobs
+            .lock()
+            .expect("PLE gather jobs poisoned")
+            .send(job)
+            .is_err()
+        {
+            // a recorded wait must be rung; the rows it copies are stale, so the step fails
+            gate.ring()?;
+            inference_tensor::bail!("the PLE gather thread is gone");
+        }
+        Ok(())
     }
 }
 

@@ -708,6 +708,70 @@ pub(crate) fn copy_later(
     Ok((read, t.device().as_vulkan_device()?.context.clone()))
 }
 
+/// A mapped host buffer the device copies from once the host sets an event, after writing it.
+pub(crate) struct HostGate {
+    payload: Arc<Buffer>,
+    at: std::ptr::NonNull<u8>,
+    event: Arc<inference_vulkan::kit::HostEvent>,
+    context: Arc<Context>,
+}
+
+// SAFETY: the mapping lives as long as `payload`; the host writes it only while no gated copy reads it
+unsafe impl Send for HostGate {}
+unsafe impl Sync for HostGate {}
+
+impl HostGate {
+    pub(crate) fn new(device: &crate::Device, payload: usize) -> Result<Self> {
+        let context = device.as_vulkan_device()?.context.clone();
+        let buffer = Buffer::host(context.device(), payload).map_err(vk_err)?;
+        let Some(at) = buffer.mapped_ptr() else {
+            crate::bail!("a host gate's buffer is not mapped");
+        };
+        Ok(Self {
+            payload: Arc::new(buffer),
+            at,
+            event: inference_vulkan::kit::HostEvent::new(context.device()).map_err(vk_err)?,
+            context,
+        })
+    }
+
+    pub(crate) fn wait_then_copy(&self, dst: &Tensor) -> Result<()> {
+        let len = dst.elem_count() * dst.dtype().size_in_bytes();
+        if len > self.payload.len() {
+            crate::bail!(
+                "a {len}-byte copy out of a {}-byte host gate",
+                self.payload.len()
+            );
+        }
+        let (buffer, at) = bound(dst, dst.dtype())?;
+        let dst_at = (at * dst.dtype().size_in_bytes()) as u64;
+        self.context
+            .device()
+            .record(|r| {
+                r.wait_host_then_copy(&self.event, &self.payload, 0, &buffer, dst_at, len as u64);
+                Ok(())
+            })
+            .map_err(vk_err)
+    }
+
+    pub(crate) fn write(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() > self.payload.len() {
+            crate::bail!(
+                "{} bytes into a {}-byte host gate",
+                bytes.len(),
+                self.payload.len()
+            );
+        }
+        // SAFETY: the range is in the mapping; the caller writes only before setting the event the copy reading it waits on
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.at.as_ptr(), bytes.len()) };
+        Ok(())
+    }
+
+    pub(crate) fn ring(&self) -> Result<()> {
+        self.event.set().map_err(vk_err)
+    }
+}
+
 pub(crate) fn read_u32_later(t: &Tensor) -> Result<inference_vulkan::PendingRead> {
     let (buffer, at) = bound(&t.contiguous()?, DType::U32)?;
     buffer
@@ -4832,6 +4896,41 @@ mod tests {
     }
 
     // several host tensors of mixed types written into Vulkan ones (one a view at an offset) in one batch
+    #[test]
+    fn vulkan_host_gate_holds_work_until_rung() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        let gate = std::sync::Arc::new(crate::vulkan::HostGate::new(&vk, 16)?);
+        let dst = Tensor::zeros(4, DType::F32, &vk)?;
+        let late = Tensor::zeros(4, DType::F32, &vk)?;
+        for value in [2.5f32, -1.0] {
+            gate.wait_then_copy(&dst)?;
+            // recorded after the gate, so it sees the copy
+            late.slice_set(&(&dst + 1.0)?, 0, 0)?;
+            vk.as_vulkan_device()?
+                .context
+                .device()
+                .flush()
+                .map_err(super::vk_err)?;
+            let ringer = gate.clone();
+            let started = std::time::Instant::now();
+            let ring = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let bytes: Vec<u8> = [value; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+                ringer.write(&bytes).expect("gate payload");
+                ringer.ring().expect("gate ring");
+            });
+            assert_eq!(late.to_vec1::<f32>()?, [value + 1.0; 4]);
+            ring.join().expect("ringer");
+            let waited = started.elapsed();
+            assert!(
+                waited >= std::time::Duration::from_millis(20)
+                    && waited < std::time::Duration::from_millis(500),
+                "the gated work ran {waited:?} after its wait began"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn vulkan_write_from_host_lands_each_tensor() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
