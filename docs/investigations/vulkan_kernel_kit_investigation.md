@@ -2080,3 +2080,45 @@ recorded SPIR-V, with no recompile? Run 56 found a constant compiles to its `#de
 
 **Item 14 status:** both halves done. The measurement and the stream conversion went in with #1283; this adds the
 search over constants.
+
+## Run 58 - 2026-12-14 14:09
+
+**Question:** #1247 item 9. Which shapes does a model's run dispatch that no bench measures? This is the gap behind
+#1246, where "the hand-written bench ran another model's shapes".
+
+**Change:**
+- **`uncovered_shapes(model, benches)`.** It reads recordings' metadata only (a bench run's snapshots may never be
+  written). Every shape the model's recording dispatched that none of the bench recordings did is listed, most
+  dispatches first. A shape is the pipeline plus its profile label, or its grid where unlabelled, the way the profile
+  keys rows. Each row lists the shapes the benches did run that pipeline at, or says it was never benched.
+- **The bench side needs nothing new.** Benches dispatch through the same `Pipeline::dispatch`, and ops set the same
+  labels, so `VULKAN_KIT_RECORD` over a bench run records the bench's coverage.
+- **The report.** The ignored `record::tests::report_shapes_no_bench_covers` prints it from `VULKAN_KIT_REPLAY_DIR`
+  (the model) and `VULKAN_KIT_BENCH_DIRS` (colon-separated). A unit test pins the matching.
+
+**Commands:**
+1. Recorded every inference-vulkan ignored bench:
+   `VULKAN_KIT_RECORD=<dir> VULKAN_KIT_PROFILE=1 cargo test -p inference-vulkan --features vulkan --lib -- --ignored --test-threads=1`.
+   All 33 passed in 1672 s and wrote 875 records, under the 1024 cap.
+2. Ran the report against the earlier Gemma 4 12B and Qwen4 35B-A3B decode recordings.
+
+**Finding:**
+- **Gemma 4 12B:** 109 shapes (of 163 records) and 51K of 188K dispatches (27%) are uncovered.
+  - The top two pipelines were never benched: `paged_cache_write_f16` (10K) and `qkv_norm_rope` (10K).
+  - Decode matvecs are benched only at other widths: `mat_vecs_q4_0` m=512 and m=8192 at k=3840 (2K each, benched at
+    k=2816 shapes), and `mat_vecs_pair_q4_0` m=3840 k=8192.
+  - The prompt `mul_mm_cm2_q4_0` is benched only at 2816/4096-wide shapes, not Gemma's 3840.
+- **Qwen4 35B-A3B:** 224 shapes and 616K of 705K dispatches (87%) are uncovered.
+  - Never benched: `hyper_q8`/`hyper` (hyper-connections, 41K + 20K), `mat_vecs_short_q6_k` (41K),
+    `hyper_inject_norm` (40K), `moe_router` (20K), `gdn_recurrence` (15K) and `ssm_conv_step` (15K).
+  - Also never benched are the decode expert matvecs, `moe_mat_vecs_iq4_xs` m=1024 k=2048 e=256 and
+    `moe_mat_vecs_q4_k` m=2048 k=512 (20K each), and `mat_vecs_q5_k` (2 x 15K). The expert benches cover the prompt
+    matmuls and `expert_matvec_bandwidth_at_decode`'s other families.
+  - `mat_vec_exact_q8_0` m=256+4 shows as uncovered beside a benched m=260+0: the label splits the same rows
+    differently. Matching is exact by design, so near-misses list beside it.
+- **The ranking is by dispatches, not time.** A small shape run often can top a big one; weighting by time needs a
+  replay (`replay_recorded` already ranks a model's records by time x count).
+
+**Implication:** the benches follow the kernels that were being tuned, not the model's mix. The never-benched rows
+point at Qwen4's decode expert matvecs and hyper-connection kernels, and at Gemma's cache write and qkv_norm_rope,
+as the unmeasured parts of decode. The next decode round can start from this list instead of hand-picked shapes.
