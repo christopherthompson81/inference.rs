@@ -10,6 +10,14 @@ mod ops;
 pub mod residual;
 mod shaders {
     include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
+
+    // the source a built shader's SPIR-V came from, by its bytes (a const's address is not guaranteed one per item)
+    pub(crate) fn source_of(spirv: &[u8]) -> Option<&'static str> {
+        SOURCES
+            .iter()
+            .find(|(built, _)| !built.is_empty() && *built == spirv)
+            .map(|&(_, path)| path)
+    }
 }
 
 pub use context::{Context, MatrixCores, NO_CM2_ENV, NO_INT8_CM_ENV, Recorder};

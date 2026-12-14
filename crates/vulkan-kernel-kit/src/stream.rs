@@ -954,11 +954,10 @@ pub(crate) struct Profile {
 
 impl Profile {
     pub(crate) fn new(ns_per_tick: f64, host_reset: bool) -> Self {
-        Self {
-            ns_per_tick,
-            host_reset,
-            ..Default::default()
-        }
+        let mut profile = Self::default();
+        profile.ns_per_tick = ns_per_tick;
+        profile.host_reset = host_reset;
+        profile
     }
 
     // each kernel's dispatches and GPU nanoseconds since the last take or print, for a bench
@@ -1051,131 +1050,148 @@ impl Profile {
         }
         let since = *self.since.get_or_insert_with(std::time::Instant::now);
         if since.elapsed().as_secs() >= PROFILE_PRINT_SECS {
-            let mut rows: Vec<_> = self.kernels.drain().collect();
-            rows.sort_by(|a, b| b.1.ns.total_cmp(&a.1.ns));
-            let total: f64 = rows.iter().map(|r| r.1.ns).sum();
-            let dispatches: u64 = rows.iter().map(|r| r.1.count).sum();
-            let barriers: u64 = rows.iter().map(|r| r.1.waited).sum();
-            let host: f64 = rows.iter().map(|r| r.1.host).sum();
-            let waited = BLOCKED_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
-            let (busy, batches) = std::mem::take(&mut self.busy);
-            eprintln!(
-                "vulkan batches over {:.1} s: {batches} batches busy {:.1} ms",
-                since.elapsed().as_secs_f64(),
-                busy / 1e6
-            );
-            eprintln!(
-                "vulkan profile over {:.1} s: {:.1} ms on the GPU, {:.1} ms recording ({:.1} ms of it waiting on the GPU), \
+            self.print(since);
+        }
+    }
+
+    // the window since `since`, printed and reset
+    fn print(&mut self, since: std::time::Instant) {
+        let mut rows: Vec<_> = self.kernels.drain().collect();
+        rows.sort_by(|a, b| b.1.ns.total_cmp(&a.1.ns));
+        let total: f64 = rows.iter().map(|r| r.1.ns).sum();
+        let dispatches: u64 = rows.iter().map(|r| r.1.count).sum();
+        let barriers: u64 = rows.iter().map(|r| r.1.waited).sum();
+        let host: f64 = rows.iter().map(|r| r.1.host).sum();
+        let waited = BLOCKED_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
+        let (busy, batches) = std::mem::take(&mut self.busy);
+        eprintln!(
+            "vulkan batches over {:.1} s: {batches} batches busy {:.1} ms",
+            since.elapsed().as_secs_f64(),
+            busy / 1e6
+        );
+        eprintln!(
+            "vulkan profile over {:.1} s: {:.1} ms on the GPU, {:.1} ms recording ({:.1} ms of it waiting on the GPU), \
                  {dispatches} dispatches, {barriers} after a barrier",
-                since.elapsed().as_secs_f64(),
-                total / 1e6,
-                host / 1e6,
-                waited / 1e6
-            );
-            let idle: f64 = self.idle.iter().map(|b| b.1).sum();
-            let buckets: Vec<String> = std::mem::take(&mut self.idle)
-                .iter()
-                .enumerate()
-                .map(|(i, (count, ns))| {
-                    let bound = IDLE_BUCKETS_US
-                        .get(i)
-                        .map_or_else(|| "more".to_string(), |us| format!("<{us} us"));
-                    format!("{bound}: {count} {:.1} ms", ns / 1e6)
-                })
-                .collect();
-            let (after, after_ns) = std::mem::take(&mut self.idle_after_read);
-            let after_read = if after > 0 {
-                format!(
-                    "; {after} after a read-back, {:.1} ms ({:.0} us each): the host's turn with what it read",
-                    after_ns / 1e6,
-                    after_ns / 1e3 / after as f64
-                )
-            } else {
-                String::new()
-            };
-            let untimed = match std::mem::take(&mut self.untimed_replays) {
-                0 => String::new(),
-                n => format!("; {n} replays untimed (overlapped by the next)"),
-            };
-            eprintln!(
-                "  idle between batches {:.1} ms ({}){after_read}{untimed}",
-                idle / 1e6,
-                buckets.join(", ")
-            );
-            let (download, upload) = self
-                .peaks
-                .as_ref()
-                .map_or((0.0, 0.0), |p| (p.download_gbps, p.upload_gbps));
-            eprintln!(
-                "  host transfers: read back {}, uploaded {}",
-                READ_BACK.take_over(download),
-                UPLOADED.take_over(upload)
-            );
-            eprintln!(
-                "  device memory: allocated {}, freed {}, {} waits on a batch for room, {:.1} MB held at most",
-                NEW_DEVICE.take(),
-                FREED_DEVICE.take(),
-                ROOM_WAITS.swap(0, std::sync::atomic::Ordering::Relaxed),
-                {
-                    // a window with no allocation peaks at what it held throughout
-                    let held = HELD.load(std::sync::atomic::Ordering::Relaxed);
-                    HELD_PEAK
-                        .swap(held, std::sync::atomic::Ordering::Relaxed)
-                        .max(held) as f64
-                        / 1e6
-                }
-            );
-            if let Some(since) = self.since {
-                let (count, bytes, largest) = unread_since(since);
-                if count > 0 {
-                    eprintln!(
-                        "  unread device memory: {:.1} MB in {count} buffers older than the window that nothing has \
-                         read (largest {:.2} MB): dead weight, or read only by the host",
-                        bytes as f64 / 1e6,
-                        largest as f64 / 1e6
-                    );
-                }
+            since.elapsed().as_secs_f64(),
+            total / 1e6,
+            host / 1e6,
+            waited / 1e6
+        );
+        let idle: f64 = self.idle.iter().map(|b| b.1).sum();
+        let buckets: Vec<String> = std::mem::take(&mut self.idle)
+            .iter()
+            .enumerate()
+            .map(|(i, (count, ns))| {
+                let bound = IDLE_BUCKETS_US
+                    .get(i)
+                    .map_or_else(|| "more".to_string(), |us| format!("<{us} us"));
+                format!("{bound}: {count} {:.1} ms", ns / 1e6)
+            })
+            .collect();
+        let (after, after_ns) = std::mem::take(&mut self.idle_after_read);
+        let after_read = if after > 0 {
+            format!(
+                "; {after} after a read-back, {:.1} ms ({:.0} us each): the host's turn with what it read",
+                after_ns / 1e6,
+                after_ns / 1e3 / after as f64
+            )
+        } else {
+            String::new()
+        };
+        let untimed = match std::mem::take(&mut self.untimed_replays) {
+            0 => String::new(),
+            n => format!("; {n} replays untimed (overlapped by the next)"),
+        };
+        eprintln!(
+            "  idle between batches {:.1} ms ({}){after_read}{untimed}",
+            idle / 1e6,
+            buckets.join(", ")
+        );
+        let (download, upload) = self
+            .peaks
+            .as_ref()
+            .map_or((0.0, 0.0), |p| (p.download_gbps, p.upload_gbps));
+        eprintln!(
+            "  host transfers: read back {}, uploaded {}",
+            READ_BACK.take_over(download),
+            UPLOADED.take_over(upload)
+        );
+        eprintln!(
+            "  device memory: allocated {}, freed {}, {} waits on a batch for room, {:.1} MB held at most",
+            NEW_DEVICE.take(),
+            FREED_DEVICE.take(),
+            ROOM_WAITS.swap(0, std::sync::atomic::Ordering::Relaxed),
+            {
+                // a window with no allocation peaks at what it held throughout
+                let held = HELD.load(std::sync::atomic::Ordering::Relaxed);
+                HELD_PEAK
+                    .swap(held, std::sync::atomic::Ordering::Relaxed)
+                    .max(held) as f64
+                    / 1e6
             }
-            if let Some(line) = grid_spreads(&rows) {
-                eprintln!("  {line}");
-            }
-            for line in fallback_lines(std::mem::take(&mut self.fallbacks), total) {
-                eprintln!("  {line}");
-            }
-            if let Some(peaks) = &self.peaks {
-                print_plan(&plan(&rows, peaks), total, peaks);
-                let mut runs: Vec<_> = self.runs.drain().collect();
-                runs.sort_by(|a, b| b.1.2.total_cmp(&a.1.2));
-                for (kernels, (count, ns, saved)) in runs.into_iter().take(FUSION_ROWS) {
-                    eprintln!(
-                        "    fuse {count:>6}x {:.1} ms, saves ~{:.1} ms: {}",
-                        ns / 1e6,
-                        saved / 1e6,
-                        kernels.join(" > ")
-                    );
-                }
-            }
-            for ((name, shape), k) in rows {
-                let KernelStats {
-                    count,
-                    ns,
-                    waited,
-                    host,
-                    alone,
-                    groups,
-                    ..
-                } = k;
-                let rate = rate_note(count, waited, alone.0, alone.1);
+        );
+        if let Some(since) = self.since {
+            let (count, bytes, largest) = unread_since(since);
+            if count > 0 {
                 eprintln!(
-                    "  {name:<22} {shape:<36} {count:>8} dispatches {:>9.1} ms {:>8.1} us each, {waited} waited, \
-                     {:.1} us of host time since the dispatch before, {:.0} workgroups each{rate}",
-                    ns / 1e6,
-                    ns / 1e3 / count as f64,
-                    host / 1e3 / count as f64,
-                    groups as f64 / count as f64
+                    "  unread device memory: {:.1} MB in {count} buffers older than the window that nothing has \
+                         read (largest {:.2} MB): dead weight, or read only by the host",
+                    bytes as f64 / 1e6,
+                    largest as f64 / 1e6
                 );
             }
-            self.since = Some(std::time::Instant::now());
+        }
+        if let Some(line) = grid_spreads(&rows) {
+            eprintln!("  {line}");
+        }
+        for line in fallback_lines(std::mem::take(&mut self.fallbacks), total) {
+            eprintln!("  {line}");
+        }
+        if let Some(peaks) = &self.peaks {
+            print_plan(&plan(&rows, peaks), total, peaks);
+            let mut runs: Vec<_> = self.runs.drain().collect();
+            runs.sort_by(|a, b| b.1.2.total_cmp(&a.1.2));
+            for (kernels, (count, ns, saved)) in runs.into_iter().take(FUSION_ROWS) {
+                eprintln!(
+                    "    fuse {count:>6}x {:.1} ms, saves ~{:.1} ms: {}",
+                    ns / 1e6,
+                    saved / 1e6,
+                    kernels.join(" > ")
+                );
+            }
+        }
+        for ((name, shape), k) in rows {
+            let KernelStats {
+                count,
+                ns,
+                waited,
+                host,
+                alone,
+                groups,
+                ..
+            } = k;
+            let rate = rate_note(count, waited, alone.0, alone.1);
+            eprintln!(
+                "  {name:<22} {shape:<36} {count:>8} dispatches {:>9.1} ms {:>8.1} us each, {waited} waited, \
+                     {:.1} us of host time since the dispatch before, {:.0} workgroups each{rate}",
+                ns / 1e6,
+                ns / 1e3 / count as f64,
+                host / 1e3 / count as f64,
+                groups as f64 / count as f64
+            );
+        }
+        self.since = Some(std::time::Instant::now());
+    }
+}
+
+// a run shorter than a window (a short bench) still prints what it profiled, once its stream goes
+impl Drop for Profile {
+    fn drop(&mut self) {
+        if let Some(since) = self.since
+            && !self.kernels.is_empty()
+        {
+            eprintln!("vulkan profile at exit:");
+            self.print(since);
         }
     }
 }

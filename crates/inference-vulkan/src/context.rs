@@ -98,6 +98,7 @@ impl Context {
     /// [`Self::with_matrix_cores`] on [`devices`](crate::devices)' `ordinal`th device.
     pub fn open(ordinal: usize, mode: MatrixCores) -> Result<Arc<Self>> {
         let coop = mode != MatrixCores::Off;
+        kit::set_source_lookup(crate::shaders::source_of);
         let options = kit::Options {
             cooperative_matrix: coop.then_some(COOP_SUBGROUP),
             int8_cooperative_matrix: std::env::var_os(NO_INT8_CM_ENV).is_none(),
@@ -304,72 +305,65 @@ mod pipeline_statistics {
     use super::*;
 
     const SHADER_ENV: &str = "INFERENCE_VULKAN_STATS_SHADER";
-    // every embedded shader at once, reporting those past the device's shared memory or failing to build
+    // every pipeline the context builds, a line each
     const ALL_SHADERS: &str = "all";
     const SHARED_STAT: &str = "Shared Memory Size";
+    const REGISTER_STAT: &str = "Register Count";
 
-    // the driver's statistics for one embedded shader (its file stem in INFERENCE_VULKAN_STATS_SHADER): registers,
-    // spills, shared memory and the like, as VK_KHR_pipeline_executable_properties reports them; or, for "all", every
-    // shader whose shared memory passes the device's limit or that fails to build
+    // the driver's statistics for the context's pipelines as it builds them (specialization constants, required
+    // subgroup size, matrix-core features on), under kit::STATISTICS_ENV: one by name (INFERENCE_VULKAN_STATS_SHADER,
+    // all its executables' statistics), or "all", each pipeline's registers and shared memory, most registers first
     #[test]
     #[ignore = "diagnostic"]
     fn print_pipeline_statistics() -> Result<()> {
-        let Some(shader) = std::env::var_os(SHADER_ENV) else {
+        let Some(shader) = std::env::var(SHADER_ENV).ok() else {
             eprintln!("skipping: {SHADER_ENV} unset");
             return Ok(());
         };
-        let out_dir = std::path::Path::new(env!("OUT_DIR"));
-        let all = shader == ALL_SHADERS;
-        let paths: Vec<_> = if all {
-            let mut paths: Vec<_> = std::fs::read_dir(out_dir)
-                .map_err(|err| crate::Error::Invalid(err.to_string()))?
-                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|path| path.extension().is_some_and(|ext| ext == "spv"))
-                .collect();
-            paths.sort();
-            paths
-        } else {
-            vec![out_dir.join(shader).with_extension("spv")]
-        };
-        let shaders: Vec<_> = paths
-            .iter()
-            .filter_map(|path| {
-                let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                match std::fs::read(path) {
-                    Ok(spirv) => Some((name.into_owned(), spirv)),
-                    Err(_) => {
-                        println!("{name}: unreadable");
-                        None
-                    }
-                }
-            })
+        if std::env::var_os(kit::STATISTICS_ENV).is_none() {
+            eprintln!(
+                "skipping: set {} so the context's builds capture statistics",
+                kit::STATISTICS_ENV
+            );
+            return Ok(());
+        }
+        let context = Context::open(0, MatrixCores::Any)?;
+        let pipelines: Vec<&kit::Pipeline> = context
+            .kernels
+            .all()
+            .chain(context.coop.iter().flat_map(|coop| coop.all()))
             .collect();
-        let Some(report) = kit::pipeline_statistics(&shaders)? else {
+        if shader == ALL_SHADERS {
+            let mut rows: Vec<_> = pipelines
+                .iter()
+                .map(|p| {
+                    let first = p.statistics().and_then(|e| e.first());
+                    let stat = |name| first.and_then(|e| e.number(name));
+                    (p.name(), stat(REGISTER_STAT), stat(SHARED_STAT))
+                })
+                .collect();
+            rows.sort_by_key(|row| std::cmp::Reverse(row.1));
+            let shown = |n: Option<u64>| n.map_or("-".into(), |n| n.to_string());
+            for (name, registers, shared) in rows {
+                println!(
+                    "{name:<40} registers {:>4}  shared {:>6}",
+                    shown(registers),
+                    shown(shared)
+                );
+            }
+            return Ok(());
+        }
+        let Some(pipeline) = pipelines.iter().find(|p| p.name() == shader) else {
+            println!("no pipeline named {shader}");
             return Ok(());
         };
-        let limit = report.max_shared_memory;
-        for (name, built) in &report.pipelines {
-            let executables = match built {
-                Ok(executables) => executables,
-                Err(err) => {
-                    println!("{name}: not built here ({err:?})");
-                    continue;
-                }
-            };
-            for executable in executables {
-                if all {
-                    if let Some(shared) = executable.number(SHARED_STAT).filter(|&b| b > limit) {
-                        println!("{name}: {shared} bytes of shared memory (limit {limit})");
-                    }
-                    continue;
-                }
-                println!(
-                    "{:?} (subgroup {})",
-                    executable.name, executable.subgroup_size
-                );
-                for stat in &executable.statistics {
-                    println!("  {:?}: {}", stat.name, stat.value);
-                }
+        for executable in pipeline.statistics().unwrap_or_default() {
+            println!(
+                "{:?} (subgroup {})",
+                executable.name, executable.subgroup_size
+            );
+            for stat in &executable.statistics {
+                println!("  {:?}: {}", stat.name, stat.value);
             }
         }
         Ok(())

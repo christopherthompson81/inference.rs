@@ -588,6 +588,16 @@ pub fn compile_for(
     defines: &[(&str, &str)],
     target: Target,
 ) -> Result<Vec<u8>> {
+    compile_with(source, source.parent(), defines, target)
+}
+
+// `source` compiled with `include` on the include path (a variant written elsewhere includes its original's neighbors)
+pub(crate) fn compile_with(
+    source: &std::path::Path,
+    include: Option<&std::path::Path>,
+    defines: &[(&str, &str)],
+    target: Target,
+) -> Result<Vec<u8>> {
     let slang = source.extension().is_some_and(|ext| ext == "slang");
     let (env, default) = if slang {
         (SLANGC_ENV, "slangc")
@@ -617,7 +627,7 @@ pub fn compile_for(
     } else {
         command.args([target.glslc_arg(), "-O", "-Werror"]);
     }
-    if let Some(dir) = source.parent() {
+    if let Some(dir) = include {
         command.arg("-I").arg(dir);
     }
     for (name, value) in defines {
