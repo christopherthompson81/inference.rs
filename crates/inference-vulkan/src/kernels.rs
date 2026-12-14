@@ -363,6 +363,8 @@ kernels! {
     paged_decode_h256: PAGED_DECODE_H256, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_h256_f16: PAGED_DECODE_H256_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_h256_quant: PAGED_DECODE_H256_QUANT, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
+    paged_decode_quant_rows: PAGED_DECODE_QUANT_ROWS, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
+    paged_decode_quant_rows_c32: PAGED_DECODE_QUANT_ROWS_C32, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_h512: PAGED_DECODE_H512, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_h512_f16: PAGED_DECODE_H512_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_stream_f16: PAGED_DECODE_STREAM_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
@@ -5188,6 +5190,95 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    // a decode step over quantized caches (Qwen4's 16 query heads over 2, head 256): paged_decode_quant_rows as chosen
+    // and at each of its chunks, against the per-value reads it replaced
+    #[test]
+    #[ignore = "benchmark"]
+    fn quantized_decode_attention_compare() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const BLOCK: usize = 32;
+        const HEADS: usize = 16;
+        const KV_HEADS: usize = 2;
+        const HEAD: usize = 256;
+        const MAX_CONTEXT: usize = 16_384;
+        let bench = crate::kit::Bench::new(context.device())?;
+        let blocks = MAX_CONTEXT / BLOCK;
+        let table: Vec<u8> = (0..blocks as u32).flat_map(u32::to_le_bytes).collect();
+        let tables = Arc::new(Buffer::with_bytes(context.device(), &table)?);
+        let q = Arc::new(Buffer::with_f32(
+            context.device(),
+            &vec![0.01; HEADS * HEAD],
+        )?);
+        let out = Arc::new(Buffer::new(context.device(), HEADS * HEAD * 4)?);
+        for bits in [3u32, 8] {
+            let row = HEAD * bits as usize / 8 + HEAD / 16;
+            // 0x3c bytes: every code mid-range, every scale an f16 near 1
+            let cache = || {
+                Buffer::with_bytes(
+                    context.device(),
+                    &vec![0x3c; blocks * KV_HEADS * BLOCK * row],
+                )
+            };
+            let (kc, vc) = (Arc::new(cache()?), Arc::new(cache()?));
+            for len in [1024usize, 4096, 16_384] {
+                let lens = Arc::new(Buffer::with_bytes(
+                    context.device(),
+                    &(len as u32).to_le_bytes(),
+                )?);
+                let partials = Arc::new(Buffer::new(
+                    context.device(),
+                    crate::PagedDecode::partials_bytes(1, HEADS, HEAD, len),
+                )?);
+                let op = crate::PagedDecode {
+                    shape: ops::CacheShape {
+                        kv_heads: KV_HEADS,
+                        head_size: HEAD,
+                        block_size: BLOCK,
+                        x: 8,
+                        f16: true,
+                        quant: Some((bits, bits)),
+                    },
+                    window: None,
+                    seqs: 1,
+                    heads: HEADS,
+                    max_blocks: blocks,
+                    max_context: len,
+                    scale: 1.0,
+                    q: (&q, 0),
+                    key_cache: &kc,
+                    value_cache: &vc,
+                    block_tables: (&tables, 0),
+                    context_lens: (&lens, 0),
+                    partials: &partials,
+                    out: &out,
+                };
+                let (op, context) = (&op, &context);
+                let mut variants = vec![
+                    crate::kit::Variant::new("quant rows", move |raw, _| {
+                        context.wrap(raw).paged_decode_at(op, None, None)
+                    }),
+                    crate::kit::Variant::new("per-value reads", move |raw, _| {
+                        let old = &context.kernels.paged_decode_h256_quant;
+                        context
+                            .wrap(raw)
+                            .paged_decode_at(op, Some(ops::PAGED_CHUNK), Some(old))
+                    }),
+                ];
+                for chunk in [ops::QUANT_ROWS_SHORT_CHUNK, ops::PAGED_CHUNK] {
+                    variants.push(crate::kit::Variant::new(
+                        format!("chunk {chunk}"),
+                        move |raw, _| context.wrap(raw).paged_decode_at(op, Some(chunk), None),
+                    ));
+                }
+                let comparison = bench.compare(&mut variants, &crate::kit::Compare::default())?;
+                println!("q{bits} cache, {len} positions:\n{comparison}");
             }
         }
         Ok(())

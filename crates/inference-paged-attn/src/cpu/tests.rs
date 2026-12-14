@@ -1193,6 +1193,28 @@ fn quantized_cache_case(vk: &Device, head: usize) -> Result<()> {
             None,
             None,
         )?;
+        // one sequence alone leaves the device underfilled, which takes Vulkan's shorter decode chunks
+        let last = ROWS - 1;
+        let lone = paged_attention(
+            &on(&q.narrow(0, last, 1)?)?,
+            None,
+            None,
+            &qk,
+            &qv,
+            &on(&tables.narrow(0, last, 1)?)?,
+            &on(&lens.narrow(0, last, 1)?)?,
+            None,
+            CONTEXT,
+            scale,
+            NO_SOFTCAP,
+            None,
+            None,
+        )?;
+        let lone_diff = max_diff(&lone.to_device(&Device::Cpu)?, &want.narrow(0, last, 1)?)?;
+        assert!(
+            lone_diff <= QUANT_DECODE_TOLERANCE,
+            "q{k_bits}/q{v_bits} lone decode: max diff {lone_diff}"
+        );
         for (name, got, tolerance) in [
             ("prefill", prefill, QUANT_PREFILL_TOLERANCE),
             ("decode", decode, QUANT_DECODE_TOLERANCE),

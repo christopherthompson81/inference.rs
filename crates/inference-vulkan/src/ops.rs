@@ -3208,7 +3208,7 @@ pub(crate) const PAGED_REDUCE_PUSH_BYTES: u32 = 3 * 4;
 const PAGED_REDUCE_THREADS: usize = 128;
 // the decode shader's geometry: the positions a workgroup takes, a tile of whole blocks, its threads, the query heads
 // a kv head serves and those a value thread sums, and the cache's vec4 rows (x)
-const PAGED_CHUNK: usize = 64;
+pub(crate) const PAGED_CHUNK: usize = 64;
 // paged_decode_stream's positions a workgroup (its threads, halved down to the narrowest build while fewer workgroups
 // than the fill would cover the context), and the query heads a kv head and head it takes. A workgroup's chain of loads
 // bounds a call (a chunk's cost is near flat in the context), so narrower chunks pay until the GPU fills: on a 780M past
@@ -3244,6 +3244,11 @@ pub(crate) const PREFILL_CM2_WIDE_HEAD: usize = 512;
 pub(crate) const PREFILL_CM2_WIDE_ROWS: usize = 32;
 const PAGED_THREADS: usize = 256;
 const MAX_PAGED_GROUP: usize = 16;
+// paged_decode_quant_rows.comp's query heads a kv head and its threads, a multiple of the head sizes it takes
+const QUANT_ROWS_MAX_GROUP: usize = 8;
+const QUANT_ROWS_THREADS: usize = 256;
+// paged_decode_quant_rows_c32.comp's positions a workgroup, for contexts too short to fill the device at PAGED_CHUNK
+pub(crate) const QUANT_ROWS_SHORT_CHUNK: usize = 32;
 const PAGED_VALUE_HEADS: usize = 8;
 const PAGED_X: usize = 4;
 // an f16 cache's key rows hold 8 dimensions a position (16 bytes, as vLLM's layout has it)
@@ -3935,8 +3940,8 @@ impl Recorder<'_> {
         self.paged_decode_at(op, None, None)
     }
 
-    // `stream_chunk` overrides paged_decode_stream's positions a workgroup (a bench's sweep), and `variant` its build,
-    // one of the same geometry (a bench's diagnosis)
+    // `stream_chunk` overrides paged_decode_stream's positions a workgroup (a bench's sweep), and `variant` the build
+    // chosen, one of the same geometry (a bench's diagnosis or comparison)
     pub(crate) fn paged_decode_at(
         &self,
         op: &PagedDecode<'_>,
@@ -3967,7 +3972,28 @@ impl Recorder<'_> {
         };
         let stream = stream_rejection.is_none();
         let wide = stream && s.head_size.is_multiple_of(PAGED_STREAM_WIDE_HEAD);
-        let chunk = if stream {
+        // a quantized cache of 2..8 bits reads its rows whole (paged_decode_quant_rows)
+        let quant_rows = !stream
+            && s.head_size != PAGED_HEAD_512
+            && group <= QUANT_ROWS_MAX_GROUP
+            && QUANT_ROWS_THREADS.is_multiple_of(s.head_size)
+            && s.quant
+                .is_some_and(|(k, v)| QUANT_BITS.contains(&k) && QUANT_BITS.contains(&v));
+        let chunk = if quant_rows {
+            stream_chunk.unwrap_or_else(|| {
+                let fill = if self.context.is_unified() {
+                    PAGED_STREAM_FILL
+                } else {
+                    PAGED_STREAM_FILL_DISCRETE
+                };
+                let span = op.window.map_or(op.max_context, |w| w.min(op.max_context));
+                if span.div_ceil(PAGED_CHUNK) * s.kv_heads * op.seqs < fill {
+                    QUANT_ROWS_SHORT_CHUNK
+                } else {
+                    PAGED_CHUNK
+                }
+            })
+        } else if stream {
             stream_chunk.unwrap_or_else(|| {
                 let span = op.window.map_or(op.max_context, |w| w.min(op.max_context));
                 let unified = self.context.is_unified();
@@ -4060,13 +4086,17 @@ impl Recorder<'_> {
             bytes.extend(words(&s.bits())?);
             bytes.extend(words(&[op.window.unwrap_or(0), head_splits])?);
             let kernels = &self.context.kernels;
-            if let Some(reason) = &stream_rejection {
+            if let (Some(reason), false) = (&stream_rejection, quant_rows) {
                 self.profile_fallback(|| reason.clone());
             }
-            let pipeline = if let (true, Some(variant)) = (stream, variant) {
+            let pipeline = if let Some(variant) = variant {
                 variant
             } else if stream {
                 kernels.paged_decode_stream(chunk, wide)
+            } else if quant_rows && chunk == QUANT_ROWS_SHORT_CHUNK {
+                &kernels.paged_decode_quant_rows_c32
+            } else if quant_rows {
+                &kernels.paged_decode_quant_rows
             } else {
                 kernels.paged_decode(s)
             };

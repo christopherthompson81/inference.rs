@@ -2168,3 +2168,45 @@ read: Vulkan ~4% faster than master, ~93-94% of CUDA (from ~89%). An hour earlie
 
 Left of the decode gap: GPU idle after read-backs (~2 a token, ~700 us each, both backends' engine path), the swinging
 Vulkan decode figure, and the offload plan's quantized-KV attention fallback (0.40 vs 0.24 ms a token).
+
+## Run 80 - 2026-12-13 18:17
+
+Question: Runs 77-79 called the decode rows "resident", but what does `serve` actually run, and what is left?
+
+`serve` at `--pa-context-len 40960` with no other flags logs "MoE experts leave the GPU; quantizing the KV cache":
+the default plan offloads some experts and keeps the KV cache at q3 (q8 for the first cached layer), on CUDA and Vulkan
+alike. So every default `serve` decode on Vulkan ran attention through `paged_decode_h256_quant`, the fallback that
+reads each value on its own (`stream reads f16 caches, not quantized ones`): 41-42 us a dispatch, 0.40 ms a token,
+4.8% of GPU time. `bench` keeps an f16 cache, which is why its profiles (Run 77) showed the stream kernel instead.
+
+Change: `paged_decode_quant_rows` for 2..8-bit caches (NVFP4 keeps the fallback), heads up to 256, up to 8 query heads
+a kv head; same partials and reduce. Kit times (`quantized_decode_attention_compare`, 16 heads over 2, head 256), each
+step from the previous one:
+```
+                                        q3 1K     q3 4K     q3 16K
+old per-value reads                     42.5 us   53.9      219
+rows whole, a value a thread a position 37.6      48.6      144
+  + block lookups shared, loads issued
+    together (branch-free)              33.4      47.9      152
+  + values four dimensions a thread     18.9      29.6      107
+  + query read as vec4s                 18.0      26.1       97
+  + 32-position chunks where 64 leaves
+    the device underfilled (shipped)    14.0      26.1       92-99
+```
+Phase probes on the first version (scores or values removed) put ~10 us in scores and ~22 us in values at 1K
+positions, with only 5.5 us fixed. Issuing loads together did little; cutting the value phase's load count (192 a
+thread to ~48, four dimensions from one or two words) halved it. Load count bounds this kernel, not bytes: a 16K q3
+pass reads ~7 MB, ~8 us of bandwidth. q8 is within a few percent of q3 throughout.
+
+Correctness: `vulkan_quantized_cache_scores_as_its_dequantized_rows` (q8/q8, q4/q4, q3/q5, NVFP4; heads 128 and 256)
+passes and gains a lone-sequence decode, which takes the 32-position build. Break probes: zeroed keys fail it (max
+diff 0.026); a 0.25 code shift on keys does not (1,500 random positions keep softmax near uniform); zeroed values in
+the 32 build alone fail it.
+
+`serve` decode (IQ4_XS default plan): the kernel 41-42 -> 10.2-12.0 us a dispatch (32-position build at these
+contexts), no fallback left. Real text, wall seconds for 1000 tokens, alternated:
+```
+master (#1258)   8.44-8.75 s
+this             7.76-8.48 s
+CUDA             7.87-7.88 s
+```
