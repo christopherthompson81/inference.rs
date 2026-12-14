@@ -51,6 +51,41 @@ static TARGET: OnceLock<Option<PathBuf>> = OnceLock::new();
 pub type SourceLookup = fn(&[u8]) -> Option<&'static str>;
 static SOURCES: OnceLock<SourceLookup> = OnceLock::new();
 
+// a grid axis naming specialization constant N, as `#N`
+const CONSTANT_AXIS: char = '#';
+
+// a variant's SPIR-V (the recorded one where it changes no define) and its specialization constants
+fn variant_build(
+    recorded: &Recorded,
+    entries: &[(String, String)],
+) -> Result<(&'static [u8], &'static [u32])> {
+    let mut constants = recorded.spec.values();
+    let mut defines = Vec::new();
+    for (name, value) in entries {
+        let Some(index) = name.strip_prefix(CONSTANT_AXIS) else {
+            defines.push((name.as_str(), value.as_str()));
+            continue;
+        };
+        let invalid = |what: &str| crate::Error::Invalid(format!("{name}={value}: {what}"));
+        let index: usize = index
+            .parse()
+            .map_err(|_| invalid("not a constant's index"))?;
+        let value: u32 = value.parse().map_err(|_| invalid("not a u32"))?;
+        let set = constants.len();
+        *constants.get_mut(index).ok_or_else(|| {
+            invalid(&format!(
+                "the build sets {set} constants, so those past them have unknown defaults"
+            ))
+        })? = value;
+    }
+    let spirv = if defines.is_empty() {
+        recorded.spec.spirv
+    } else {
+        &*compile_variant(recorded, &defines)?.leak()
+    };
+    Ok((spirv, &*constants.leak()))
+}
+
 // the source `spirv` was built from, by the lookup set
 pub(crate) fn source_of(spirv: &[u8]) -> Option<&'static Path> {
     SOURCES
@@ -296,8 +331,9 @@ pub fn variant_grid(grid: &str) -> Vec<Vec<(String, String)>> {
     out
 }
 
-/// `recorded` (one pipeline's dispatches) replayed against each of `variants` compiled from its source, ranked by
-/// time saved over the run (rounds paired, so drift between rounds cancels); a variant that fails to compile is
+/// `recorded` (one pipeline's dispatches) replayed against each of `variants`, ranked by time saved over the run
+/// (rounds paired, so drift between rounds cancels). A variant's `#N` entries set specialization constant N; one with
+/// only those keeps the recorded SPIR-V, and the rest compile from its source. A variant that can't be built is
 /// returned with its error.
 pub fn search_variants(
     bench: &crate::Bench,
@@ -322,12 +358,8 @@ pub fn search_variants(
             })
             .collect::<Vec<_>>()
             .join(" ");
-        let pairs: Vec<(&str, &str)> = defines
-            .iter()
-            .map(|(n, v)| (n.as_str(), v.as_str()))
-            .collect();
-        match compile_variant(first, &pairs) {
-            Ok(spirv) => builds.push((name, &*spirv.leak())),
+        match variant_build(first, defines) {
+            Ok((spirv, constants)) => builds.push((name, spirv, constants)),
             Err(err) => failed.push((name, err.to_string())),
         }
     }
@@ -336,7 +368,9 @@ pub fn search_variants(
         .map(|r| {
             builds
                 .iter()
-                .map(|(name, spirv)| crate::Candidate::spirv(bench, r, name.clone(), spirv))
+                .map(|(name, spirv, constants)| {
+                    crate::Candidate::specialized(bench, r, name.clone(), spirv, constants)
+                })
                 .collect::<Result<Vec<_>>>()
         })
         .collect::<Result<Vec<_>>>()?;
@@ -377,7 +411,7 @@ pub fn search_variants(
         .iter()
         .zip(times.iter().zip(&diffs))
         .map(
-            |((name, _), (time, &(words, differing, max_rel)))| Searched {
+            |((name, ..), (time, &(words, differing, max_rel)))| Searched {
                 name: name.clone(),
                 ratio: crate::paired_ratio(&pick(time), &base),
                 rounds: (kept.len(), SEARCH_ROUNDS),
@@ -744,7 +778,8 @@ mod tests {
     const CHAIN_SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/tests/chain.comp");
 
     // a recorded dispatch's variants compile from the source it names: a define the source sets rewritten, one it
-    // doesn't passed on (here one that writes, so its output differs), and one that doesn't compile reported
+    // doesn't passed on (here one that writes, so its output differs), and one that doesn't compile reported; a
+    // constant axis set on the recorded SPIR-V
     #[test]
     fn a_variant_search_builds_from_the_recorded_source() -> Result<()> {
         const GROUPS: [u32; 3] = [4, 1, 1];
@@ -761,7 +796,7 @@ mod tests {
         };
         let bench = crate::Bench::new(&device)?;
         let spirv = crate::compile_for(Path::new(CHAIN_SOURCE), &[], crate::Target::default())?;
-        let pipeline = bench.pipeline(spirv, 1, 8, "chain")?;
+        let pipeline = bench.specialized_pipeline(spirv, 1, 8, "chain", None, &[1])?;
         let dst = Arc::new(Buffer::with_bytes(
             &device,
             &vec![0u8; 4 * 256 * GROUPS[0] as usize],
@@ -782,6 +817,9 @@ mod tests {
         let mut variants = variant_grid("STEP=0.999,0.5");
         variants.push(vec![("ALWAYS_WRITE".into(), String::new())]);
         variants.push(vec![("STEP".into(), "not_a_number".into())]);
+        // a constant set on the recorded SPIR-V; one past those the build sets can't be
+        variants.push(vec![("#0".into(), "4".into())]);
+        variants.push(vec![("#1".into(), "2".into())]);
         let (searched, failed) = search_variants(&bench, &recorded, &variants, crate::Fill::Zero)?;
         for row in &searched {
             eprintln!("{row}");
@@ -796,8 +834,13 @@ mod tests {
         assert_eq!(differing("STEP=0.5"), Some(0), "writes nothing either way");
         assert!(differing("ALWAYS_WRITE").is_some_and(|d| d > 0));
         assert!(searched.iter().all(|s| s.ratio.is_some()));
-        assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].0, "STEP=not_a_number");
+        assert_eq!(
+            differing("#0=4"),
+            Some(0),
+            "a longer chain still writes nothing"
+        );
+        let failed: Vec<&str> = failed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(failed, ["STEP=not_a_number", "#1=2"]);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

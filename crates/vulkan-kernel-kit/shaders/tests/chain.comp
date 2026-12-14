@@ -3,11 +3,13 @@
 // so a workgroup's time is its chain whatever the grid; with ALWAYS_WRITE it writes (a candidate that changes output)
 layout(local_size_x = 256) in;
 #define STEP 0.999
+// the chain's length a multiple of `iterations`: a constant a variant search can set
+layout(constant_id = 0) const uint REPEAT = 1;
 layout(binding = 0) writeonly buffer Dst { float dst[]; };
 layout(push_constant) uniform Push { uint iterations; uint never; } pc;
 void main() {
     float f = float(gl_GlobalInvocationID.x);
-    for (uint k = 0; k < pc.iterations; k++) {
+    for (uint k = 0; k < pc.iterations * REPEAT; k++) {
         f = fma(f, STEP, 1.0);
     }
 #ifdef ALWAYS_WRITE
