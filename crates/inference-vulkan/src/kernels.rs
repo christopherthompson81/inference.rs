@@ -3827,6 +3827,8 @@ mod tests {
     // up to 7e-5 (f16 activations) and 8e-4 (int8 activations, the scalar tiles' NVFP4) on the 3090, a break probe 0.05+
     const CM2_PROMPT_TOLERANCE: f64 = 2e-4;
     const INT8_PROMPT_TOLERANCE: f64 = 2e-3;
+    // the cm2 expert builds sum in f16 (as llama.cpp's MUL_MAT_ID; KLD level with f32 sums when chosen): up to 6e-4
+    const F16_SUM_TOLERANCE: f64 = 2e-3;
     // an MXFP4 block's E8M0 scale byte: 2^-7, small and finite as `weights`' f16 scales are
     const MXFP4_SCALE: u8 = 120;
 
@@ -4350,6 +4352,407 @@ mod tests {
             differing.is_empty(),
             "builds off their reference: {differing:#?}"
         );
+        Ok(())
+    }
+
+    // an expert stack's routes, each expert's count: the cm2 sort cuts them into tiles of every width it builds (128 and
+    // 72 of 200, 100, 50, 25, then four of 16 or fewer)
+    const EXPERT_ROUTES: [usize; 8] = [200, 100, 50, 25, 12, 8, 4, 1];
+    // a route's output left unwritten reads as this (NaN): which build wrote which routes
+    const UNWRITTEN: u32 = 0x7fc0_0000;
+
+    // which expert prompt-matmul kernels, each with its routes sorted and activations prepared as the op does: f16 rows
+    // gathered in expert order for the cooperative-matrix-2 builds (moe_mm_cm2, a build a tile width) and the KHR tile
+    // (moe_mmc), int8 rows for the int8 matrix-core build (moe_mmq_cm) and the scalar tiles (moe_mm)
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum ExpertFamily {
+        Cm2,
+        Khr,
+        Int8,
+        Tiles,
+    }
+
+    impl ExpertFamily {
+        const ALL: [Self; 4] = [Self::Cm2, Self::Khr, Self::Int8, Self::Tiles];
+
+        fn int8_activations(self) -> bool {
+            matches!(self, Self::Int8 | Self::Tiles)
+        }
+
+        // the builds the context holds for `ty`, each named: cm2's four tile widths, one for the rest
+        fn shipped(self, context: &Context, ty: BlockType) -> Vec<(String, &Pipeline)> {
+            let coop = context.coop.as_deref();
+            match self {
+                Self::Cm2 => coop
+                    .and_then(|c| c.moe_mm_cm2(ty))
+                    .map(|builds| builds.iter().map(|p| (p.name().to_owned(), p)).collect())
+                    .unwrap_or_default(),
+                Self::Khr => named(coop.map(|c| c.moe_mmc(ty))),
+                Self::Int8 => named(coop.and_then(|c| c.moe_mmq_cm(ty))),
+                Self::Tiles => named(Some(context.kernels.moe_mm(ty))),
+            }
+        }
+
+        fn tolerance(self) -> f64 {
+            match self {
+                Self::Int8 | Self::Tiles => INT8_PROMPT_TOLERANCE,
+                Self::Cm2 => F16_SUM_TOLERANCE,
+                Self::Khr => CM2_PROMPT_TOLERANCE,
+            }
+        }
+    }
+
+    // a build named, where there is one
+    fn named(pipeline: Option<&Pipeline>) -> Vec<(String, &Pipeline)> {
+        pipeline
+            .map(|p| vec![(p.name().to_owned(), p)])
+            .unwrap_or_default()
+    }
+
+    // One expert stack's prompt routes, sorted and prepared for a family, with an f64 reference over the stack the
+    // embedding gather dequantizes: any build of the family dispatched as the op dispatches it
+    struct ExpertMatmul {
+        family: ExpertFamily,
+        ty: BlockType,
+        rows: usize,
+        cols: usize,
+        experts: usize,
+        slots: usize,
+        dense: Vec<f32>,
+        x: Vec<f32>,
+        ids: Vec<u32>,
+        weights: Arc<Buffer>,
+        routing: Arc<Buffer>,
+        scratch: Arc<Buffer>,
+        y: Arc<Buffer>,
+        s_off: usize,
+    }
+
+    impl ExpertMatmul {
+        fn new(
+            context: &Arc<Context>,
+            family: ExpertFamily,
+            ty: BlockType,
+            (rows, cols): (usize, usize),
+            routes: &[usize],
+        ) -> Result<Self> {
+            let experts = routes.len();
+            let slots: usize = routes.iter().sum();
+            let mut host = vec![0u8; len(ty, experts * rows, cols)];
+            finite_weights(ty, &mut host, experts * rows, cols);
+            let weights = Arc::new(Buffer::with_bytes(context.device(), &host)?);
+            let dense = {
+                let all: Vec<u32> = (0..(experts * rows) as u32).collect();
+                let all = Arc::new(Buffer::with_bytes(
+                    context.device(),
+                    &all.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>(),
+                )?);
+                let out = Arc::new(Buffer::new(context.device(), experts * rows * cols * 4)?);
+                let w: Arc<dyn Bound> = weights.clone();
+                context.submit(|r| {
+                    r.embed(&Embed {
+                        ty,
+                        weights: &w,
+                        vocab: experts * rows,
+                        cols,
+                        ids: (&all, 0),
+                        count: experts * rows,
+                        y: &out,
+                    })
+                })?;
+                out.read_f32()?
+            };
+            if let Some(bad) = dense.iter().find(|v| !v.is_finite()) {
+                return Err(Error::Invalid(format!(
+                    "{ty:?} test experts dequantize to {bad}"
+                )));
+            }
+            // routes in a scattered order, so the sort has work to do
+            let mut ids: Vec<u32> = routes
+                .iter()
+                .enumerate()
+                .flat_map(|(e, &n)| std::iter::repeat_n(e as u32, n))
+                .collect();
+            let mut order: Vec<usize> = (0..slots).collect();
+            order.sort_by_key(|&i| i * 7919 % slots);
+            ids = order.iter().map(|&i| ids[i]).collect();
+            let x: Vec<f32> = (0..slots * cols)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / (25.0 + (i / cols) as f32))
+                .collect();
+            let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+            let id_buffer = Arc::new(Buffer::with_bytes(
+                context.device(),
+                &ids.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>(),
+            )?);
+            let routing = Arc::new(Buffer::new(
+                context.device(),
+                crate::MoeMatVec::routing_bytes(slots, experts),
+            )?);
+            let scratch = Arc::new(Buffer::new(
+                context.device(),
+                crate::MoeMatVec::scratch_bytes(context, slots, 1, cols)
+                    .max((slots + crate::ops::MOE_GATHER_PAD) * cols * 2),
+            )?);
+            let y = Arc::new(Buffer::new(context.device(), slots * rows * 4)?);
+            let tile = match family {
+                ExpertFamily::Cm2 => crate::ops::MOE_CM2_TILE_M,
+                ExpertFamily::Khr => MMC_TILE_M,
+                ExpertFamily::Int8 | ExpertFamily::Tiles => crate::ops::MOE_TILE,
+            };
+            let mut s_off = 0;
+            context.submit(|r| {
+                r.context.kernels.moe_sort.dispatch(
+                    r,
+                    &[id_buffer.buffer, routing.buffer],
+                    &push_words(&[slots, experts, 0, slots, tile])?,
+                    [1, 1, 1],
+                );
+                if family.int8_activations() {
+                    s_off = r.quantize_rows((&xs, 0), slots, cols, &scratch, false)?;
+                    return Ok(());
+                }
+                let coop =
+                    r.context.coop.as_deref().ok_or_else(|| {
+                        Error::Invalid("f16 expert matmuls need matrix cores".into())
+                    })?;
+                let pad = crate::ops::MOE_GATHER_PAD * cols * 2;
+                r.fill_range(scratch.buffer, (slots * cols * 2) as u64, pad as u64, 0);
+                let pairs = (slots * cols / 2).div_ceil(CONVERT_THREADS);
+                let pairs_x = crate::ops::grid_x(pairs);
+                coop.moe_gather_f16.dispatch(
+                    r,
+                    &[xs.buffer, routing.buffer, scratch.buffer],
+                    &push_words(&[slots, cols, 1, 0])?,
+                    [pairs_x as u32, pairs.div_ceil(pairs_x) as u32, 1],
+                );
+                r.retain(id_buffer.clone());
+                r.retain(xs.clone());
+                Ok(())
+            })?;
+            Ok(Self {
+                family,
+                ty,
+                rows,
+                cols,
+                experts,
+                slots,
+                dense,
+                x,
+                ids,
+                weights,
+                routing,
+                scratch,
+                y,
+                s_off,
+            })
+        }
+
+        // `pipeline` (a build of this family) over every route, its output's routes first marked unwritten with `mark`
+        fn dispatch(&self, r: &Recorder<'_>, pipeline: &Pipeline, mark: bool) -> Result<()> {
+            let (rows, cols, slots, experts) = (self.rows, self.cols, self.slots, self.experts);
+            let expert_half_words = self.ty.matrix_bytes(rows, cols) / 2;
+            let tiles = crate::MoeMatVec::max_tiles(slots, experts) as u32;
+            if mark {
+                r.fill(self.y.buffer, (slots * rows * 4) as u64, UNWRITTEN);
+            }
+            let (w, x, y, routing) = (
+                self.weights.buffer,
+                self.scratch.buffer,
+                self.y.buffer,
+                self.routing.buffer,
+            );
+            match self.family {
+                ExpertFamily::Cm2 => pipeline.dispatch(
+                    r,
+                    &[w, x, y, routing],
+                    &push_words(&[
+                        rows,
+                        cols,
+                        0,
+                        0,
+                        0,
+                        expert_half_words,
+                        slots,
+                        slots + crate::ops::MOE_GATHER_PAD,
+                    ])?,
+                    [rows.div_ceil(crate::ops::MOE_CM2_TILE_N) as u32, tiles, 1],
+                ),
+                ExpertFamily::Khr => pipeline.dispatch(
+                    r,
+                    &[w, x, y, routing],
+                    &push_words(&[rows, cols, 0, 0, 0, expert_half_words, slots])?,
+                    [rows.div_ceil(crate::ops::MMC_TILE_N) as u32, tiles, 1],
+                ),
+                ExpertFamily::Int8 | ExpertFamily::Tiles => {
+                    let tile_n = if self.family == ExpertFamily::Int8 {
+                        MMQ_CM_TILE
+                    } else {
+                        crate::ops::MOE_TILE_N
+                    };
+                    pipeline.dispatch(
+                        r,
+                        &[w, x, y, x, routing],
+                        &push_words(&[rows, cols, 0, 0, 1, expert_half_words, self.s_off, slots])?,
+                        [rows.div_ceil(tile_n) as u32, tiles, 1],
+                    );
+                }
+            }
+            r.retain(self.weights.clone());
+            r.retain(self.scratch.clone());
+            r.retain(self.y.clone());
+            r.retain(self.routing.clone());
+            Ok(())
+        }
+
+        // the routes written (in slot order), and the worst sampled output's error among them against the f64 product
+        // over the route's expert, as a share of its absolute mass
+        fn check(&self) -> Result<(Vec<bool>, f64)> {
+            let got = self.y.read_f32()?;
+            let (rows, cols) = (self.rows, self.cols);
+            let mut written = vec![false; self.slots];
+            let mut worst = 0f64;
+            for (slot, done) in written.iter_mut().enumerate() {
+                let out = &got[slot * rows..][..rows];
+                *done = !out[0].is_nan();
+                if !*done {
+                    continue;
+                }
+                let xs = &self.x[slot * cols..][..cols];
+                let expert = self.ids[slot] as usize;
+                for row in (0..rows).step_by(PROMPT_CHECK_STEP).chain([rows - 1]) {
+                    let w = &self.dense[(expert * rows + row) * cols..][..cols];
+                    let (mut want, mut mass) = (0f64, 0f64);
+                    for (w, x) in w.iter().zip(xs) {
+                        let p = f64::from(*w) * f64::from(*x);
+                        want += p;
+                        mass += p.abs();
+                    }
+                    worst =
+                        worst.max((f64::from(out[row]) - want).abs() / mass.max(f64::MIN_POSITIVE));
+                }
+            }
+            Ok((written, worst))
+        }
+    }
+
+    // every expert prompt-matmul build the context holds (each family, each block type, each of cm2's tile widths
+    // alone), against the f64 product over the route's expert: each route written by exactly one of a family's builds
+    #[test]
+    fn every_expert_matmul_build_matches_its_reference() -> Result<()> {
+        let Ok(context) = Context::with_matrix_cores(crate::MatrixCores::Any) else {
+            return Ok(());
+        };
+        let mut total = 0;
+        let mut differing = Vec::new();
+        for family in ExpertFamily::ALL {
+            for ty in EVERY_BLOCK_TYPE {
+                let builds = family.shipped(&context, ty);
+                if builds.is_empty() {
+                    continue;
+                }
+                let subject = ExpertMatmul::new(&context, family, ty, (320, 2048), &EXPERT_ROUTES)?;
+                let mut covered = vec![0usize; subject.slots];
+                let (ran, off) = every_build(
+                    builds
+                        .into_iter()
+                        .map(|(name, p)| (format!("{family:?} {ty:?} ({name})"), p)),
+                    family.tolerance(),
+                    |pipeline| {
+                        context.submit(|r| subject.dispatch(r, pipeline, true))?;
+                        let (written, error) = subject.check()?;
+                        for (count, w) in covered.iter_mut().zip(&written) {
+                            *count += usize::from(*w);
+                        }
+                        if !written.contains(&true) {
+                            return Err(Error::Invalid("it wrote no route".into()));
+                        }
+                        Ok(error)
+                    },
+                );
+                total += ran;
+                differing.extend(off);
+                let wrong: Vec<usize> = (0..subject.slots).filter(|&s| covered[s] != 1).collect();
+                if !wrong.is_empty() {
+                    differing.push(format!(
+                        "{family:?} {ty:?}: {} routes written by other than one build (first: slot {}, {} times)",
+                        wrong.len(),
+                        wrong[0],
+                        covered[wrong[0]]
+                    ));
+                }
+            }
+        }
+        eprintln!("{total} expert-matmul builds checked");
+        assert!(
+            differing.is_empty(),
+            "builds off their reference: {differing:#?}"
+        );
+        Ok(())
+    }
+
+    // Qwen4's 2K-prompt expert matmuls (256 experts, 16384 routes, uneven) on the cm2 builds: their f16 sums as shipped
+    // against the same sources summing in f32 (`F32_ACC`, as the dense builds do), the four tile widths a repetition,
+    // alternated and checked
+    #[test]
+    #[ignore = "benchmark"]
+    fn compare_expert_cm2_sums() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        let bench = crate::kit::Bench::new(context.device())?;
+        let routes: Vec<usize> = (0..256).map(|e| 16 + e * 37 % 97).collect();
+        for (ty, stem, shape) in [
+            (BlockType::Q4K, "q4_k", (512, 2048)),
+            (BlockType::Q6K, "q6_k", (2048, 512)),
+        ] {
+            let Some(shipped) = context.coop.as_deref().and_then(|c| c.moe_mm_cm2(ty)) else {
+                eprintln!("skipping: no cm2 expert builds");
+                return Ok(());
+            };
+            let f32_sums = ["n16", "n32", "n64", "n128"]
+                .iter()
+                .map(|width| {
+                    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join(format!("shaders/moe_mm_cm2_{stem}_{width}.comp"));
+                    let spirv = crate::kit::compile_for(
+                        &source,
+                        &[("F32_ACC", "")],
+                        crate::kit::Target::Vulkan13,
+                    )?;
+                    bench.pipeline(
+                        spirv,
+                        MOE_CM2_BINDINGS,
+                        MOE_CM2_PUSH_BYTES,
+                        format!("{stem} {width} f32 sums"),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let subject = ExpertMatmul::new(&context, ExpertFamily::Cm2, ty, shape, &routes)?;
+            let run = |raw: &crate::kit::Recorder<'_>, builds: &[&Pipeline]| {
+                let r = context.wrap(raw);
+                builds
+                    .iter()
+                    .try_for_each(|p| subject.dispatch(&r, p, false))
+            };
+            let check = || subject.check().map(|(_, error)| error);
+            let f16: Vec<&Pipeline> = shipped.iter().collect();
+            let f32: Vec<&Pipeline> = f32_sums.iter().map(|p| &**p).collect();
+            let mut variants = [
+                crate::kit::Variant::new("f16 sums (shipped)", |r, _| run(r, &f16)).checked(check),
+                crate::kit::Variant::new("f32 sums", |r, _| run(r, &f32)).checked(check),
+            ];
+            let comparison = bench.compare(
+                &mut variants,
+                &crate::kit::Compare {
+                    tolerance: F16_SUM_TOLERANCE,
+                    ..Default::default()
+                },
+            )?;
+            println!(
+                "{ty:?} {shape:?} (rows, cols), {} routes:\n{comparison}",
+                subject.slots
+            );
+        }
         Ok(())
     }
 
