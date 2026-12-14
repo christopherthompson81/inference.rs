@@ -3231,11 +3231,21 @@ const PAGED_STREAM_FILL_DISCRETE: usize = 128;
 const PAGED_STREAM_GROUP: usize = 8;
 const PAGED_STREAM_MAX_HEAD: usize = 512;
 // heads of a multiple of this take paged_decode_stream's 512-thread builds, which go down to 16 positions a workgroup
-// while that many workgroups fit one wave on a discrete GPU (3090, Gemma 4's 2 kv heads of 512: 9.4 us a step at 128
-// positions on 16, 12.3 on 32; 15.9 against 14.5 at 1024, where 16's 128 workgroups pass the wave)
+// to one workgroup a compute unit on a discrete GPU (3090, Gemma 4's 2 kv heads of 512: 9.4 us a step at 128 positions
+// on 16, 12.3 on 32; 15.9 against 14.5 at 1024, where 16's 128 workgroups pass the 3090's 82 units)
 pub(crate) const PAGED_STREAM_WIDE_HEAD: usize = 256;
 pub(crate) const PAGED_STREAM_WIDE_MIN_CHUNK: usize = 16;
-pub(crate) const PAGED_STREAM_WAVE: usize = 64;
+// where the device doesn't say its compute units
+const PAGED_STREAM_WAVE_UNKNOWN: usize = 64;
+
+// the most 16-position workgroups the wide build takes: one a compute unit. Past it the reduce's extra chunks cost more
+// than they save, though two fit a unit (3090, 82 SMs, 512-wide heads: 12.1 against 13.3 us at 80 workgroups, 14.6
+// against 13.7 at 96)
+pub(crate) fn stream_wave(device: &crate::kit::Device) -> usize {
+    device
+        .compute_units()
+        .map_or(PAGED_STREAM_WAVE_UNKNOWN, |units| units as usize)
+}
 // the shared tiles' head size, sized for occupancy; decode and prefill have wide builds to 256 (Qwen3.5's)
 pub(crate) const MAX_PAGED_NARROW_HEAD: usize = 128;
 pub(crate) const MAX_PAGED_WIDE_HEAD: usize = 256;
@@ -3500,31 +3510,31 @@ pub(crate) struct DecodePlan<'k> {
 
 impl PagedDecode<'_> {
     pub fn partials_bytes(
+        context: &crate::Context,
         seqs: usize,
         heads: usize,
         head_size: usize,
         max_context: usize,
     ) -> usize {
-        seqs.min(Self::piece_seqs(heads, head_size, max_context))
-            * Self::row_bytes(heads, head_size, max_context)
+        let wave = context.stream_wave;
+        seqs.min(Self::piece_seqs(wave, heads, head_size, max_context))
+            * Self::row_bytes(wave, heads, head_size, max_context)
     }
 
     // a sequence's partials, and the sequences one piece of the call takes within PAGED_PARTIALS_BYTES
-    fn row_bytes(heads: usize, head_size: usize, max_context: usize) -> usize {
-        heads * Self::row_chunks(max_context) * (head_size + 2) * 4
+    fn row_bytes(wave: usize, heads: usize, head_size: usize, max_context: usize) -> usize {
+        heads * Self::row_chunks(wave, max_context) * (head_size + 2) * 4
     }
 
     // the most chunks a sequence's context splits into: 16-position chunks are taken only while they fit one wave
-    fn row_chunks(max_context: usize) -> usize {
+    fn row_chunks(wave: usize, max_context: usize) -> usize {
         let narrowest = max_context.div_ceil(PAGED_STREAM_MIN_CHUNK.min(PAGED_CHUNK));
-        let wide = max_context
-            .div_ceil(PAGED_STREAM_WIDE_MIN_CHUNK)
-            .min(PAGED_STREAM_WAVE);
+        let wide = max_context.div_ceil(PAGED_STREAM_WIDE_MIN_CHUNK).min(wave);
         narrowest.max(wide).max(1)
     }
 
-    fn piece_seqs(heads: usize, head_size: usize, max_context: usize) -> usize {
-        (PAGED_PARTIALS_BYTES / Self::row_bytes(heads, head_size, max_context)).max(1)
+    fn piece_seqs(wave: usize, heads: usize, head_size: usize, max_context: usize) -> usize {
+        (PAGED_PARTIALS_BYTES / Self::row_bytes(wave, heads, head_size, max_context)).max(1)
     }
 }
 
@@ -4061,7 +4071,7 @@ impl Recorder<'_> {
                 if wide
                     && !unified
                     && chunk == PAGED_STREAM_MIN_CHUNK
-                    && workgroups(PAGED_STREAM_WIDE_MIN_CHUNK) <= PAGED_STREAM_WAVE
+                    && workgroups(PAGED_STREAM_WIDE_MIN_CHUNK) <= self.context.stream_wave
                 {
                     chunk = PAGED_STREAM_WIDE_MIN_CHUNK;
                 }
@@ -4141,8 +4151,14 @@ impl Recorder<'_> {
             || !s.block_size.is_multiple_of(PAGED_X)
             || !op.q.1.is_multiple_of(PAGED_X)
             || op.partials.len()
-                < PagedDecode::partials_bytes(op.seqs, op.heads, s.head_size, op.max_context)
-            || chunks > PagedDecode::row_chunks(op.max_context)
+                < PagedDecode::partials_bytes(
+                    self.context,
+                    op.seqs,
+                    op.heads,
+                    s.head_size,
+                    op.max_context,
+                )
+            || chunks > PagedDecode::row_chunks(self.context.stream_wave, op.max_context)
         {
             return Err(Error::Invalid(format!(
                 "paged decode of {} heads over {} kv heads, head size {}, context {} ({chunks} chunks)",
@@ -4152,7 +4168,12 @@ impl Recorder<'_> {
         if op.seqs == 0 {
             return Ok(());
         }
-        let piece = PagedDecode::piece_seqs(op.heads, s.head_size, op.max_context);
+        let piece = PagedDecode::piece_seqs(
+            self.context.stream_wave,
+            op.heads,
+            s.head_size,
+            op.max_context,
+        );
         let buffers = [
             op.q.0,
             op.key_cache,

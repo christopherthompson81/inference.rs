@@ -5659,7 +5659,13 @@ mod tests {
                     let q = Arc::new(Buffer::with_f32(context.device(), &qv)?);
                     let partials = Arc::new(Buffer::new(
                         context.device(),
-                        crate::PagedDecode::partials_bytes(LENS.len(), heads, head, max_context),
+                        crate::PagedDecode::partials_bytes(
+                            &context,
+                            LENS.len(),
+                            heads,
+                            head,
+                            max_context,
+                        ),
                     )?);
                     let out = Arc::new(Buffer::new(
                         context.device(),
@@ -7106,7 +7112,7 @@ mod tests {
                     let chunk = Some(chunk);
                     let partials = Arc::new(Buffer::new(
                         device,
-                        crate::PagedDecode::partials_bytes(1, HEADS, head, len),
+                        crate::PagedDecode::partials_bytes(&context, 1, HEADS, head, len),
                     )?);
                     let out = Arc::new(Buffer::new(device, HEADS * head * 4)?);
                     let op = crate::PagedDecode {
@@ -7266,7 +7272,7 @@ mod tests {
         let lens = Arc::new(Buffer::with_bytes(device, &(LEN as u32).to_le_bytes())?);
         let partials = Arc::new(Buffer::new(
             device,
-            crate::PagedDecode::partials_bytes(1, HEADS, HEAD, LEN),
+            crate::PagedDecode::partials_bytes(&context, 1, HEADS, HEAD, LEN),
         )?);
         let op = crate::PagedDecode {
             shape: ops::CacheShape {
@@ -7335,6 +7341,7 @@ mod tests {
             eprintln!("skipping: {} unset", crate::kit::PROFILE_ENV);
             return Ok(());
         }
+        println!("16-position chunks to {} workgroups", context.stream_wave);
         const REPEATS: usize = 200;
         const BLOCK: usize = 32;
         const HEADS: usize = 16;
@@ -7366,14 +7373,14 @@ mod tests {
                 &vec![0.01; HEADS * head],
             )?);
             let out = Arc::new(Buffer::new(context.device(), HEADS * head * 4)?);
-            for len in [128usize, 260, 384, 512, 768, 1024, 4096] {
+            for len in [128usize, 260, 384, 512, 640, 768, 1024, 4096] {
                 let lens = Arc::new(Buffer::with_bytes(
                     context.device(),
                     &(len as u32).to_le_bytes(),
                 )?);
                 let partials = Arc::new(Buffer::new(
                     context.device(),
-                    crate::PagedDecode::partials_bytes(1, HEADS, head, len),
+                    crate::PagedDecode::partials_bytes(&context, 1, HEADS, head, len),
                 )?);
                 let op = crate::PagedDecode {
                     shape: ops::CacheShape {
@@ -7407,7 +7414,7 @@ mod tests {
                 ] {
                     // the partials hold 16-position chunks only to a wave of them
                     if chunk == Some(ops::PAGED_STREAM_WIDE_MIN_CHUNK)
-                        && len.div_ceil(ops::PAGED_STREAM_WIDE_MIN_CHUNK) > ops::PAGED_STREAM_WAVE
+                        && len.div_ceil(ops::PAGED_STREAM_WIDE_MIN_CHUNK) > context.stream_wave
                     {
                         continue;
                     }
@@ -7487,7 +7494,7 @@ mod tests {
                 )?);
                 let partials = Arc::new(Buffer::new(
                     context.device(),
-                    crate::PagedDecode::partials_bytes(1, HEADS, HEAD, len),
+                    crate::PagedDecode::partials_bytes(&context, 1, HEADS, HEAD, len),
                 )?);
                 let op = crate::PagedDecode {
                     shape: ops::CacheShape {
@@ -7630,7 +7637,7 @@ mod tests {
                 let lens = Arc::new(Buffer::with_bytes(device, &(ctx as u32).to_le_bytes())?);
                 let partials = Arc::new(Buffer::new(
                     device,
-                    crate::PagedDecode::partials_bytes(1, heads, head, ctx),
+                    crate::PagedDecode::partials_bytes(&context, 1, heads, head, ctx),
                 )?);
                 let op = crate::PagedDecode {
                     shape,
