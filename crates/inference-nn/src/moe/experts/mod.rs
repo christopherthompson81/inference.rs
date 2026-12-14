@@ -137,6 +137,21 @@ impl VulkanExperts {
         config: MoEForwardConfig,
         scale_ids: Option<&Tensor>,
     ) -> Result<Tensor> {
+        let ys = self.route_outputs(host, forward, config, scale_ids, None)?;
+        self.combine(&ys, forward, config, scale_ids)
+    }
+
+    /// Each route's output before its routing weight, `(tokens * k, hidden)`: zeros where this stack skips the route,
+    /// or with `into` (another stack's route outputs, past SPLIT_MAX_ROUTES routes) its rows there, this stack's routes
+    /// written into it.
+    fn route_outputs(
+        &self,
+        host: Option<(&VulkanExperts, usize, Option<&Tensor>)>,
+        forward: &MoEForward,
+        config: MoEForwardConfig,
+        scale_ids: Option<&Tensor>,
+        into: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let down = &self.down;
         let (tokens, k) = (forward.shape.num_tokens, config.num_experts_per_tok);
         let xs = forward
@@ -187,7 +202,7 @@ impl VulkanExperts {
                 (both.narrow(1, 0, rows)?, both.narrow(1, rows, rows)?)
             }
         };
-        let [gate_scales, up_scales, down_scales] = &self.scales;
+        let [gate_scales, up_scales, _] = &self.scales;
         let (g, u) = (scaled(g, gate_scales)?, scaled(u, up_scales)?);
         let hidden = match inference_tensor::vulkan::glu(&g, &u, self.act)? {
             Some(hidden) => hidden,
@@ -202,7 +217,29 @@ impl VulkanExperts {
                 }
             }
         };
-        let ys = mat_vec(down, host.map(|(host, _, _)| &host.down), &hidden, 1)?;
+        match into {
+            Some(into) => down.expert_mat_vec_skipping_into(&hidden, &ids, 1, into),
+            None => mat_vec(down, host.map(|(host, _, _)| &host.down), &hidden, 1),
+        }
+    }
+
+    /// Route outputs summed by their routing weights (and the down projection's scales), a token's routes in order.
+    fn combine(
+        &self,
+        ys: &Tensor,
+        forward: &MoEForward,
+        config: MoEForwardConfig,
+        scale_ids: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let (tokens, k) = (forward.shape.num_tokens, config.num_experts_per_tok);
+        let route_scales = |scales: &Tensor| -> Result<Tensor> {
+            let ids = forward
+                .topk_ids
+                .to_dtype(inference_tensor::DType::U32)?
+                .flatten_all()?;
+            scales.index_select(&scale_ids.unwrap_or(&ids).flatten_all()?, 0)
+        };
+        let down_scales = &self.scales[2];
         let weights = forward
             .topk_weights
             .to_dtype(inference_tensor::DType::F32)?

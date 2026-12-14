@@ -2477,3 +2477,54 @@ on all three (their wording differs from the first sentence's end, as CUDA's and
 
 Left from Run 87: Q5_K (the int8 products already beat cm2, 618 us unscaled; its unpack is the cost) and two
 workgroups an SM.
+
+## Run 89 - 2026-12-13 20:33
+
+Question: where does #1205's last figure, offloaded decode (95-96% of CUDA at #1203), stand on master f60d711b1, with
+the slots pinned as the issue asks? Scratch `dec_text2.sh` with `SLOTS=176` (UD-Q5_K_S, `--moe-expert-cache 176`,
+two 1000-token greedy replies), CUDA and Vulkan alternated twice in one session.
+```
+                 story (md5, server decode)            compiler (md5, server decode)
+round 1 CUDA     b689e1e2  119.7 tok/s  9.18 s         06fb7255  115.3 tok/s   9.56 s
+round 1 Vulkan   a7b5b890  117.5 tok/s  9.62 s         f69c1010  109.8 tok/s  10.74 s
+round 2 CUDA     b689e1e2  119.4 tok/s  9.15 s         06fb7255  116.7 tok/s   9.43 s
+round 2 Vulkan   14e4abb7  117.1 tok/s  9.64 s         5a6161f8  109.7 tok/s  10.75 s
+```
+Server decode, Vulkan / CUDA: story 98.1%, compiler 94.6%, ~96% overall. That is where #1203 left it: #1260's gated
+lookahead closed the resident gap but not the offloaded one, which is the missed experts' PCIe reads (CUDA computes
+them on the CPU).
+
+Unexpected: Vulkan's offloaded greedy replies differ between the two rounds (story a7b5b890 vs 14e4abb7, compiler
+f69c1010 vs 5a6161f8) while CUDA's repeat exactly; #1260's resident runs repeated on Vulkan too. Some offloaded
+Vulkan step is not deterministic run to run.
+
+## Run 90 - 2026-12-13 20:58
+
+#1262: why Vulkan's offloaded greedy decode doesn't repeat. Narrowing (scratch `rep.sh`, the same greedy prompt three
+times a server, UD-Q5_K_S at 176 slots):
+- 300 and 1000 tokens, story first: e43e1b17 / 9ad23a86 on every request and every server start. Resident too.
+- With `dec_text2.sh`'s 8-token "Say hi." first: two back-to-back Vulkan-only runs gave a7b5b890 and 01f1340c. Two
+  more `rep.sh` runs with the warmup gave a7b5b890 three times each, so it is intermittent, not per-harness.
+
+Cause: the expert cache's admissions come from route logs read with `try_read` once they have landed, so which experts
+a prompt finds cached depends on timing. That is fine if the output doesn't depend on it, but a prompt (past
+SPLIT_MAX_ROUTES routes) ran one pass over the cache and one over the host or staged stack, each summing a token's
+top-k routes by weight (zeros for the other stack's), then added the two sums. The order of that sum moves with which
+routes were cached. `vulkan_offload` tests with their differences printed: decode bit-exact (one split pass), prompt
+1.2e-4 of 4e4, staged prompt 2e-3 of 5e4.
+
+Fix: each pass gives its route outputs before the weighting (`VulkanExperts::route_outputs`), and one weighted sum
+follows (`combine`). First as an add of the two stacks' route outputs (exact, one side zero): bit-exact, but the
+28K offloaded prompt fell to 2,285 / 2,190 tok/s from 2,855 / 3,220. Per dispatch the add was ~2 ms a layer an 8K
+chunk; the rest was the two 512 MB route tensors and their sum alive together in a VRAM-tight plan. Then the second
+pass writes its routes into the first pass's output (`BlockWeight::expert_mat_vec_skipping_into`; the tiled kernel's
+zero fill skipped, `MoeMatVec::keep`), so one buffer holds every route and no add runs.
+
+The offload tests now compare bit for bit (they'd have failed before: the prompt differences above). Results:
+```
+28K UD-Q5_K_S prompt, 176 slots, alternated   master f60d711b1      fix
+round 1                                        3,079 +-162 tok/s     3,328 +-29
+round 2                                        3,110 +-168           3,366 +-11
+dec_text2.sh, Vulkan, 176 slots, starts 1-7:   8cdd30ee | c35493a3 every time; decode 111-119 tok/s as before
+```
+One weighted sum where there were two, and no zero fill for the second pass: the prompt is ~8% faster and steadier.

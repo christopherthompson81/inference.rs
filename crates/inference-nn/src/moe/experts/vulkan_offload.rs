@@ -385,9 +385,11 @@ impl Layer {
             .to_dtype(DType::U32)?
             .flatten_all()?
             .contiguous()?;
-        let pass = |experts: &VulkanExperts, table: &Tensor| {
+        // a stack's route outputs, its skipped routes' rows zeros or kept from `into` (the other stack's): one buffer
+        // holds every route's row before one weighted sum, so a token's sum is the same whichever stack served each
+        let pass = |experts: &VulkanExperts, table: &Tensor, into: Option<&Tensor>| {
             let routed = table.index_select(&ids, 0)?.reshape((tokens, self.topk))?;
-            experts.forward_with(
+            experts.route_outputs(
                 None,
                 &MoEForward {
                     xs: forward.xs,
@@ -400,6 +402,7 @@ impl Layer {
                 },
                 config,
                 Some(&ids),
+                into,
             )
         };
         // a decode's few routes read both stacks in one pass and admit its misses; a prompt's tiles take a stack a pass
@@ -432,24 +435,25 @@ impl Layer {
                 Some(&ids),
             )?
         } else if routes >= STAGE_MIN_ROUTES {
-            let cached = pass(&self.cache, &self.cache_table)?;
+            let cached = pass(&self.cache, &self.cache_table, None)?;
             let uncached = self.uncached();
             let staged = match prefetched {
                 Some(staged) if staged.uncached == uncached => Some(staged.experts),
                 _ if uncached.is_empty() => None,
                 _ => Some(self.stage(device, &uncached)?),
             };
-            let ys = match staged {
+            let routes = match staged {
                 Some(staged) => {
                     let mut table = vec![SKIP_ROUTE; self.table.elem_count()];
                     for (i, &expert) in uncached.iter().enumerate() {
                         table[expert] = expert_id(i);
                     }
                     write_u32(&self.stage_table, 0, &table)?;
-                    (cached + pass(&staged, &self.stage_table)?)?
+                    pass(&staged, &self.stage_table, Some(&cached))?
                 }
                 None => cached,
             };
+            let ys = self.cache.combine(&routes, forward, config, Some(&ids))?;
             let next = self
                 .next
                 .lock()
@@ -460,7 +464,9 @@ impl Layer {
             }
             ys
         } else {
-            (pass(&self.cache, &self.cache_table)? + pass(&self.host, &self.host_table)?)?
+            let cached = pass(&self.cache, &self.cache_table, None)?;
+            let routes = pass(&self.host, &self.host_table, Some(&cached))?;
+            self.cache.combine(&routes, forward, config, Some(&ids))?
         };
         let mut lru = self.state.lock().expect("expert cache poisoned");
         if capturing {
@@ -532,8 +538,6 @@ mod tests {
     const INTERMEDIATE: usize = 64;
     const TOPK: usize = 4;
     const SLOTS: usize = 5;
-    // the same kernels over the same int8 activations, a route's sum in either stack
-    const TOLERANCE: f32 = 1e-5;
     // a prompt's routes, past what the matvec takes (the tiled kernels)
     const PROMPT_TOKENS: usize = 30;
     // a prompt long enough to stage the uncached experts
@@ -568,10 +572,11 @@ mod tests {
         experts(&forward, config)
     }
 
-    fn assert_close(got: &Tensor, want: &Tensor, what: &str) -> Result<()> {
+    // bit for bit: which stack serves a route (the cache's contents, which follow when route logs land) must not
+    // change any output, or greedy text drifts with timing
+    fn assert_same(got: &Tensor, want: &Tensor, what: &str) -> Result<()> {
         let diff = (got - want)?.abs()?.max_all()?.to_scalar::<f32>()?;
-        let scale = want.abs()?.max_all()?.to_scalar::<f32>()?;
-        assert!(diff <= TOLERANCE * scale, "{what}: {diff} of {scale}");
+        assert!(diff == 0.0, "{what}: off by {diff}");
         Ok(())
     }
 
@@ -637,7 +642,7 @@ mod tests {
                 .collect();
             let ids = Tensor::from_vec(ids, (1, TOPK), &vk)?;
             let xs = Tensor::randn(0f32, 1., (1, HIDDEN), &vk)?;
-            assert_close(
+            assert_same(
                 &run(&offload, &xs, &ids)?,
                 &run(&resident, &xs, &ids)?,
                 "decode",
@@ -662,7 +667,7 @@ mod tests {
             .collect();
         let ids = Tensor::from_vec(ids, (PROMPT_TOKENS, TOPK), &vk)?;
         let xs = Tensor::randn(0f32, 1., (PROMPT_TOKENS, HIDDEN), &vk)?;
-        assert_close(
+        assert_same(
             &run(&offload, &xs, &ids)?,
             &run(&resident, &xs, &ids)?,
             "prompt",
@@ -705,9 +710,9 @@ mod tests {
             .collect::<Result<Vec<_>>>()?;
         let prompt = run(&offload, &xs, &ids)?;
         for (got, (xs, ids)) in steps.iter().zip(&inputs) {
-            assert_close(got, &run(&resident, xs, ids)?, "decode")?;
+            assert_same(got, &run(&resident, xs, ids)?, "decode")?;
         }
-        assert_close(&prompt, &run(&resident, &xs, &ids)?, "staged prompt")?;
+        assert_same(&prompt, &run(&resident, &xs, &ids)?, "staged prompt")?;
         let lru = offloaded.state.lock().expect("expert cache poisoned");
         assert!(
             lru.cache.slot_of[SLOTS..].iter().any(Option::is_some),
@@ -759,7 +764,7 @@ mod tests {
                 &step_xs.to_device(&vk)?,
                 &step_ids.to_device(&vk)?,
             )?;
-            assert_close(&out, &want, "replayed decode")?;
+            assert_same(&out, &want, "replayed decode")?;
         }
         let cached = offloaded
             .state
@@ -802,7 +807,7 @@ mod tests {
                     "the first layer's prompt prefetched nothing"
                 );
             }
-            assert_close(
+            assert_same(
                 &run(&|f, c| offloaded.forward(f, c), &xs, &ids)?,
                 &run(&|f, c| resident.forward(f, c), &xs, &ids)?,
                 what,
@@ -820,7 +825,7 @@ mod tests {
         let step = Tensor::from_vec(vec![0u32, 3, 6, 9], (1, TOPK), &vk)?;
         let x = Tensor::randn(0f32, 1., (1, HIDDEN), &vk)?;
         run(&|f, c| offloaded_a.forward(f, c), &xs, &ids)?;
-        assert_close(
+        assert_same(
             &run(&|f, c| offloaded_b.forward(f, c), &x, &step)?,
             &run(&|f, c| resident_b.forward(f, c), &x, &step)?,
             "decode after a prefetch",

@@ -2692,6 +2692,9 @@ pub struct MoeMatVec<'a> {
     pub routing: &'a Arc<Buffer>,
     /// whether `ids` may hold [`MOE_SKIP_ROUTE`]
     pub skips: bool,
+    /// with `skips`, the skipped routes' rows of `y` left as they are (another stack's routes, written before) instead
+    /// of zeroed; past MOE_TILED_MIN_SLOTS routes only, whose tiles write just their own routes
+    pub keep: bool,
     /// a second stack routes at or past its `base` read (a decode's few routes only)
     pub host: Option<MoeHostStack<'a>>,
 }
@@ -2775,7 +2778,13 @@ impl Recorder<'_> {
         if op.slots == 0 {
             return Ok(());
         }
-        if op.skips && op.slots > MOE_TILED_MIN_SLOTS {
+        if op.keep && (!op.skips || op.slots <= MOE_TILED_MIN_SLOTS) {
+            return Err(Error::Invalid(format!(
+                "an expert matvec keeping the skipped routes' rows takes skips past {MOE_TILED_MIN_SLOTS} routes, not {}",
+                op.slots
+            )));
+        }
+        if op.skips && op.slots > MOE_TILED_MIN_SLOTS && !op.keep {
             // the tiles leave a skipped route's rows unwritten
             self.fill(op.y.buffer, (op.slots * op.rows * 4) as u64, 0);
         }
