@@ -1542,3 +1542,46 @@ pass make 3060, less the 4 that ran as captures.
 
 **Next:** Qwen3.8 27B (the Qwen3.5 layout without QSA) passes the correctness half of the opt-in. Its replayed requests
 ran no faster here (7.4-13.5 s against 7.5-12.6 s eager, one pass each), so opting it in waits on a bench A/B.
+
+## Run 44 - 2026-12-14 05:44
+
+**Question:** #1247's "bench and `diagnose` repeats alternate the builds and report each one's spread and an interval
+on the difference". `diagnose` already alternated its builds (3 rounds) and `compare` its variants (5). But both
+printed point medians: `compare` a ratio (noise marked only when two variants' sample ranges met) and `diagnose` probe
+deltas with no spread at all. Run 42's probe deltas (+7%, -1%, +6%) could not be told from the 3090's +-5% drift.
+
+**Change:**
+- `paired_ratio(samples, base)`: each round's ratio of one build to another (both in run order), geometric mean,
+  95% Student-t interval. Pairing by round cancels drift the builds share.
+- `compare` prints `x1.195 (1.184-1.239)` and marks `~` when the interval holds 1. This replaces the range-overlap
+  rule, which missed a steady small change inside wide drift: 2% at 100/110/120 now reads as a difference.
+- `diagnose` prints its build's spread over the rounds and each probe as `+1.4% (-0.8..+3.8%)`. Rounds go 3 -> 5,
+  since at 3 the t factor is 4.3. A build whose rounds spread past 20% is reported as a problem.
+
+**Command:** `cargo nextest run ... --run-ignored all -E 'test(/diagnose_prompt_matmuls|compare_prompt_matmul_families/)'`
+(Run 42's benches), 3 then 5 rounds.
+
+**Finding:**
+
+`compare` (5 rounds), cm2 over int8:
+
+| shape | ratio (95% interval) |
+|---|---|
+| 2048, 4096, 2048 | 1.195 (1.184-1.239) |
+| 8192, 2048, 2048 | 1.302 (1.291-1.312) |
+| 512, 2048, 2048 | 2.245 (2.234-2.258) |
+
+`diagnose`:
+- **Run 42's deltas were noise:** every probe at the two large shapes is within its interval of no change (e.g. cm2
+  2048x4096 "no writes" -1.9% (-8.0..+4.7%)). The verdicts stand, since they ignore savings under 10% anyway; the
+  printed deltas were what misled.
+- **A cold first subject:** at 3 rounds, the process's first subject (int8 2048x4096) had one round 3.4x slow. Its
+  medians still read a plausible 488 us; the interval read -37% (-91..+368%) and flagged it. At 5 rounds, a different
+  stray round spread it 239%, now stated as a problem.
+- **Clocks still ramping:** raw rounds of the first subject on a quiet run were 552, 491, 488, 486, 486 us for the build
+  and the same shape for each probe: the first rounds of a process run ~13% slow. The warm-up before round 0 ends when
+  the clocks leave idle, and they keep rising after that. Pairing cancels it where the builds share it.
+- The small shapes are steady: 512x2048 spreads 0.1%, intervals +-0.1%.
+
+**Next:** a longer warm-up (until two timed repetitions agree) would remove the first-subject ramp; not needed while
+the intervals report it.
