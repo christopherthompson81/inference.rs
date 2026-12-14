@@ -1457,3 +1457,47 @@ metadata declares 2"); it now takes a split GGUF's shards `;`-separated, as `-f`
 
 **Next:** the same runs with residual activations on for Qwen4 (`--residual-activations true`, which `quantize kld`
 doesn't expose yet), and their decode cost.
+
+## Run 42 - 2026-12-13 23:41
+
+**Question:** #1247's prompt-matmul `Subject` item (Run 39's first "next"): can `diagnose` and `compare` take the dense
+prompt matmuls, so the int8 work of #1261 would have been one call instead of ~15 shader-edit rebuilds?
+
+**Kit change:** `Subject` gains `subgroup` and `constants`, and `Bench::specialized_pipeline` builds a pipeline as a
+shipped spec does (required subgroup size, specialization constants). Before, `diagnose` could not build the int8
+kernel as it ships: its K depth is specialization constant 0 (32 on NVIDIA, 16 on AMD), its subgroup pinned at 32.
+
+**Fixture** (`kernels.rs` tests, `PromptMatmul`): a family (cm2 f16 or int8), a type (Q8_0, Q4_0, Q5_0) and a shape;
+the weights rotated past L2, the activations converted to f16 or quantized as the op prepares them, any build of the
+family dispatched as the op dispatches it (no K split), and a check against an f64 product on sampled outputs (error
+as a share of the output's absolute mass). `prompt_matmul_subjects_check_their_builds` (in the `--vulkan` suite) runs
+each family's shipped build on Q8_0 and Q4_0 with a break probe (rows read at half their length):
+
+| 384 x 2048, 256 tokens | shipped error | break probe error |
+|---|---|---|
+| cm2 Q8_0 / Q4_0 | 2.0e-5 / 2.7e-5 | 0.110 / 0.147 |
+| int8 Q8_0 / Q4_0 | 2.9e-4 / 3.1e-4 | 0.110 / 0.147 |
+
+Tolerances 2e-4 (cm2) and 2e-3 (int8).
+
+**Benches** (ignored, by hand), Qwen4's 2K-prompt Q8_0 shapes (rows, cols, tokens):
+
+`compare_prompt_matmul_families` (5 alternated rounds, checked):
+
+| shape | int8 | cm2 | cm2 / int8 | errors |
+|---|---|---|---|---|
+| 2048, 4096, 2048 | 507 us | 619 us | 1.22 | 2.9e-4 / 2.4e-5 |
+| 8192, 2048, 2048 | 938 us | 1218 us | 1.30 | 5.0e-4 / 3.7e-5 |
+| 512, 2048, 2048 | 63 us | 147 us | 2.32 | 4.2e-4 / 3.7e-5 |
+
+Level with #1261's hand-timed 566 / 958 / 99 us (int8) and 678 / 1231 / 144 (cm2); some rounds flagged power-capped.
+
+`diagnose_prompt_matmuls`:
+- int8 at 23-26% of its i8 matrix peak (301 TFLOPS), cm2 at 73-75% of its f16 peak (78 TFLOPS): "occupancy or issue"
+  for both large shapes; no access probe saves over 7%.
+- 512 x 2048 (64 workgroups): "chain: one workgroup alone takes 93% of the 64 workgroups' time" for both families.
+  cm2 splits K there in production since #1251 (this fixture dispatches unsplit); int8 has no split. A split-K for
+  the int8 build is the next candidate the kit names for Qwen4's small dense matmuls.
+
+**Verdict:** the family now takes `diagnose` (stub probes through defines) and `compare` (alternated, checked,
+mutants) in one call each. Not covered: the expert (`moe_*`) builds, whose routing tables need their own fixture.
