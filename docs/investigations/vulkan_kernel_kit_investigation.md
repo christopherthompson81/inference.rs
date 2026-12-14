@@ -1621,3 +1621,73 @@ path reaches on this device, which before this ran only on the devices whose dis
 
 **Next:** the expert (`moe_*`) builds, which need routing tables in the fixture; then the same helper over the
 attention and matvec families.
+
+## Run 46 - 2026-12-14 06:15
+
+**Question:** Run 45's every-build helper over the expert prompt matmuls: does every build hold, and does each cm2 tile
+width write exactly its own routes?
+
+**Change:**
+- An `ExpertMatmul` fixture covers the four expert families: cm2 (`moe_mm_cm2`, a build a tile width of 16 to 128
+  routes), KHR (`moe_mmc`), int8 (`moe_mmq_cm`) and the scalar tiles (`moe_mm`).
+- Inputs: 8 experts of 320 x 2048, with 400 routes in a scattered order. Per-expert counts of 200, 100, 50, 25, 12, 8,
+  4 and 1 give tiles of every cm2 width. Routes are sorted, gathered (f16) or quantized (int8) as the op does them.
+- The reference is an f64 product over the stack the embedding gather dequantizes.
+- The output is filled with NaN before each build, so each build's routes show. Every route must be written by
+  exactly one of a family's builds.
+- `every_expert_matmul_build_matches_its_reference` runs in the `--vulkan` suite.
+
+**Command:** `cargo nextest run ... -E 'test(/every_expert_matmul_build/)'`, then with every build told half its K.
+
+**Finding:** 66 builds on the 3090: cm2 9 types x 4 widths, KHR 15, scalar tiles 15. The int8 expert build is not
+built on NVIDIA.
+
+| family | worst error (type) | tolerance |
+|---|---|---|
+| cm2 (f16 sums) | 6.0e-4 (Q6K) | 2e-3 |
+| KHR | 8.3e-5 (NVFP4) | 2e-4 |
+| scalar tiles | 1.2e-3 (NVFP4) | 2e-3 |
+
+- **The cm2 expert builds missed the f16-activation tolerance** (2e-4) at first: 2.1-6.0e-4 against the dense cm2
+  builds' 3.6e-5. They sum in f16 (`F32_ACC` unset in every `moe_mm_cm2_*.comp`). That is #819's recorded choice,
+  llama.cpp's MUL_MAT_ID, with KLD vs BF16 0.01857 against 0.01849 then. The dense builds took f32 sums there, after f16
+  missed a test's tolerance 3 runs in 30. They are now held to their own f16-sum tolerance.
+- **Width coverage:** the widths split the routes 25 / 25 / 50 / 300, each route once.
+- **Break probe:** half K fails all 66, the closest at 3.8e-2.
+
+**Next:** whether the expert cm2 builds should sum in f32 as the dense ones do (attention went to f32 sums after a KLD
+finding): a kit `compare` of the two builds at Qwen4's expert shape, and a prompt KLD.
+
+## Run 47 - 2026-12-14 06:31
+
+**Question:** Run 46's open question: should the cm2 expert builds sum in f32, as the dense ones do? They take every
+prompt's expert matmuls on NVIDIA, Qwen4's included.
+
+**Commands:**
+- `compare_expert_cm2_sums` (ignored bench, `kernels.rs`): Qwen4's 2K-prompt expert matmuls, 256 experts, 16,348
+  routes uneven over them (16 to 112 an expert). The shipped builds (all four widths a repetition) against the same
+  sources built with `F32_ACC`, 5 alternated rounds, each checked against the f64 product.
+- `inference quantize kld -m <UD-Q5_K_S shards> --kld-base llama-bf16-wikib-c512-ch40.kld --resident --device
+  vulkan:0`, on the shipped build and on one with `#define F32_ACC` in every `moe_mm_cm2_*_n*.comp` (36 files,
+  reverted after).
+
+**Finding:**
+
+| expert matmul | f16 sums (shipped) | f32 sums | ratio (95% interval) |
+|---|---|---|---|
+| Q4_K gate/up, 512 x 2048 | 954 us, error 5.0e-4 | 1152 us, error 4.4e-5 | 1.207 (1.171-1.239) |
+| Q6_K down, 2048 x 512 | 1349 us, error 1.0e-3 | 1388 us, error 1.2e-4 | 1.028 (1.026-1.033) |
+
+| Qwen4 UD-Q5_K_S, Vulkan prompt | mean KLD | median | p99 | same top | PPL (base 7.5550) |
+|---|---|---|---|---|---|
+| f16 expert sums (shipped) | 0.03528 | 0.01178 | 0.3929 | 92.60% | 7.5295 |
+| f32 expert sums | 0.03585 | 0.01180 | 0.4054 | 92.46% | 7.5581 |
+
+- f32 sums cut the kernel error ~10x and cost 21% on the gate/up shape (the larger K), 3% on down. Some rounds were
+  power-capped; the intervals hold.
+- The KLD doesn't move: medians 0.01178 against 0.01180, means within Gemma's noise (Run 28 there), f32 if anything
+  slightly further from BF16. As #819 found on Lightning, the expert sums' f16 rounding is below what the model's
+  quantization leaves.
+
+**Verdict:** keep f16 sums for the cm2 expert builds; the test holds them to their own tolerance (Run 46). The bench
+stays for a later shape or model where the K grows.

@@ -2058,7 +2058,7 @@ pub const MOE_SKIP_ROUTE: u32 = u32::MAX;
 
 impl MoeMatVec<'_> {
     // the tiles moe_sort cuts `slots` routes over `experts` into, at most
-    fn max_tiles(slots: usize, experts: usize) -> usize {
+    pub(crate) fn max_tiles(slots: usize, experts: usize) -> usize {
         slots.div_ceil(MOE_TILE) + experts
     }
 
@@ -2650,17 +2650,17 @@ pub(crate) const MOE_MM_PUSH_BYTES: u32 = 8 * 4;
 // past this many routes a step's experts take the tiled matmul over routes grouped by expert (moe_sort's tiles of
 // MOE_TILE), its weight rows a tile, and the sort's expert limit
 pub const MOE_TILED_MIN_SLOTS: usize = 64;
-const MOE_TILE: usize = 64;
-const MOE_TILE_N: usize = 256;
+pub(crate) const MOE_TILE: usize = 64;
+pub(crate) const MOE_TILE_N: usize = 256;
 // moe_mm_cm2's weight rows and routes a tile, and the gathered rows' zero padding past the last route (a tile's
 // reach, the larger of the matrix-core kernels')
-const MOE_CM2_TILE_N: usize = 128;
-const MOE_CM2_TILE_M: usize = 128;
-const MOE_GATHER_PAD: usize = 128;
+pub(crate) const MOE_CM2_TILE_N: usize = 128;
+pub(crate) const MOE_CM2_TILE_M: usize = 128;
+pub(crate) const MOE_GATHER_PAD: usize = 128;
 // the matrix-core expert kernel's weight rows a workgroup, and the routes an expert averages before it beats
 // streaming the rows (its 64-token tiles mostly empty below: 3090, 128 experts, 24 a expert 2.37 against 1.97 ms,
 // 96 a expert 5.16 against 5.55 ms)
-const MMC_TILE_N: usize = 64;
+pub(crate) const MMC_TILE_N: usize = 64;
 const MMC_MIN_ROUTES_PER_EXPERT: usize = 48;
 const MAX_SORT_EXPERTS: usize = 1024;
 pub(crate) const ROUTER_BINDINGS: usize = 4;
