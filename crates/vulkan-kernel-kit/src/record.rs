@@ -514,6 +514,117 @@ fn write_meta(
     std::fs::write(dir.join(META_FILE), meta)
 }
 
+// the most of a pipeline's benched shapes an uncovered row lists
+const BENCHED_LISTED: usize = 4;
+
+/// A shape a model's recorded run dispatched that no recorded bench run did ([`uncovered_shapes`]).
+pub struct Uncovered {
+    pub name: String,
+    /// Its profile label, or its grid where it has none (as the profile keys it).
+    pub shape: String,
+    /// Its dispatches in the model's run.
+    pub dispatches: u64,
+    /// The shapes the benches ran this pipeline at (none: the pipeline was never benched).
+    pub benched: Vec<String>,
+}
+
+impl std::fmt::Display for Uncovered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:<40} {:<44} {:>8} dispatches; ",
+            self.name, self.shape, self.dispatches
+        )?;
+        if self.benched.is_empty() {
+            return write!(f, "pipeline never benched");
+        }
+        let listed: Vec<&str> = self
+            .benched
+            .iter()
+            .take(BENCHED_LISTED)
+            .map(String::as_str)
+            .collect();
+        let more = self.benched.len().saturating_sub(BENCHED_LISTED);
+        write!(f, "benched at {}", listed.join(" | "))?;
+        if more > 0 {
+            write!(f, " (+{more} more)")?;
+        }
+        Ok(())
+    }
+}
+
+// each record's (pipeline, shape) under `root` with its dispatches, from the metadata alone (a bench run's records
+// may lack their snapshots, written only once a batch finishes)
+fn recorded_shapes(root: &Path) -> Result<std::collections::HashMap<(String, String), u64>> {
+    let counts: std::collections::HashMap<String, u64> =
+        std::fs::read_to_string(root.join(COUNTS_FILE))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (record, count) = l.split_once(' ')?;
+                Some((record.to_string(), count.parse().ok()?))
+            })
+            .collect();
+    let mut shapes = std::collections::HashMap::new();
+    for entry in std::fs::read_dir(root)
+        .map_err(|err| crate::Error::Invalid(format!("{}: {err}", root.display())))?
+    {
+        let Ok(entry) = entry else { continue };
+        let Ok(meta) = std::fs::read_to_string(entry.path().join(META_FILE)) else {
+            continue;
+        };
+        let field = |key: &str| {
+            meta.lines()
+                .find_map(|l| l.strip_prefix(key).and_then(|rest| rest.strip_prefix(' ')))
+                .unwrap_or("")
+                .to_string()
+        };
+        let label = field("label");
+        let shape = if label.is_empty() {
+            format!("groups {}", field("groups"))
+        } else {
+            label
+        };
+        let record = entry.file_name().to_string_lossy().into_owned();
+        *shapes.entry((field("name"), shape)).or_insert(0) +=
+            counts.get(&record).copied().unwrap_or(0);
+    }
+    Ok(shapes)
+}
+
+/// The shapes recorded under `model` (a model's run under [`RECORD_ENV`]) that none of `benches` (bench runs recorded
+/// the same way) dispatched, matched by pipeline and profile label (its grid where it has none), most dispatches
+/// first: where a bench measures other shapes than the model runs.
+pub fn uncovered_shapes(model: &Path, benches: &[PathBuf]) -> Result<Vec<Uncovered>> {
+    let mut benched: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for bench in benches {
+        for (name, shape) in recorded_shapes(bench)?.into_keys() {
+            benched.entry(name).or_default().push(shape);
+        }
+    }
+    for shapes in benched.values_mut() {
+        shapes.sort();
+        shapes.dedup();
+    }
+    let mut uncovered: Vec<Uncovered> = recorded_shapes(model)?
+        .into_iter()
+        .filter(|((name, shape), _)| !benched.get(name).is_some_and(|b| b.contains(shape)))
+        .map(|((name, shape), dispatches)| Uncovered {
+            benched: benched.get(&name).cloned().unwrap_or_default(),
+            name,
+            shape,
+            dispatches,
+        })
+        .collect();
+    uncovered.sort_by(|a, b| {
+        b.dispatches
+            .cmp(&a.dispatches)
+            .then_with(|| (&a.name, &a.shape).cmp(&(&b.name, &b.shape)))
+    });
+    Ok(uncovered)
+}
+
 /// A recorded dispatch, read back for replay.
 #[derive(Clone)]
 pub struct Recorded {
@@ -842,6 +953,83 @@ mod tests {
         let failed: Vec<&str> = failed.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(failed, ["STEP=not_a_number", "#1=2"]);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    // lists the shapes the recording in REPLAY_DIR_ENV (a model's run) dispatched that none of BENCH_DIRS_ENV's
+    // recordings (bench runs under RECORD_ENV, colon-separated) did
+    #[test]
+    #[ignore = "benchmark"]
+    fn report_shapes_no_bench_covers() -> Result<()> {
+        const REPLAY_DIR_ENV: &str = "VULKAN_KIT_REPLAY_DIR";
+        const BENCH_DIRS_ENV: &str = "VULKAN_KIT_BENCH_DIRS";
+        let (Some(model), Some(benches)) = (
+            std::env::var_os(REPLAY_DIR_ENV),
+            std::env::var_os(BENCH_DIRS_ENV),
+        ) else {
+            eprintln!("skipping: {REPLAY_DIR_ENV} or {BENCH_DIRS_ENV} unset");
+            return Ok(());
+        };
+        let benches: Vec<PathBuf> = std::env::split_paths(&benches).collect();
+        let uncovered = uncovered_shapes(Path::new(&model), &benches)?;
+        let total: u64 = uncovered.iter().map(|u| u.dispatches).sum();
+        println!(
+            "{} shapes no bench covers, {total} dispatches:",
+            uncovered.len()
+        );
+        for row in &uncovered {
+            println!("{row}");
+        }
+        Ok(())
+    }
+
+    // a shape is covered by pipeline and label (grid where unlabelled), counts summed over its records
+    #[test]
+    fn uncovered_shapes_match_pipeline_and_label() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("kit-uncovered-{}", std::process::id()));
+        let write = |run: &str, record: &str, name: &str, label: &str, groups: &str| {
+            let dir = root.join(run).join(record);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(META_FILE),
+                format!("name {name}\nlabel {label}\ngroups {groups}\n"),
+            )
+            .unwrap();
+        };
+        write("model", "0000", "matvec", "rows=8 cols=64", "8,1,1");
+        write("model", "0001", "matvec", "rows=8 cols=64", "8,1,1");
+        write("model", "0002", "matvec", "rows=16 cols=64", "16,1,1");
+        write("model", "0003", "copy", "", "4,1,1");
+        write("model", "0004", "norm", "", "2,1,1");
+        std::fs::write(
+            root.join("model").join(COUNTS_FILE),
+            "0000 3\n0001 2\n0002 7\n0003 1\n0004 9\n",
+        )
+        .unwrap();
+        write("bench", "0000", "matvec", "rows=8 cols=64", "8,1,1");
+        write("bench", "0001", "matvec", "rows=32 cols=64", "32,1,1");
+        write("bench", "0002", "norm", "", "2,1,1");
+        let uncovered = uncovered_shapes(&root.join("model"), &[root.join("bench")])?;
+        let rows: Vec<(&str, &str, u64, usize)> = uncovered
+            .iter()
+            .map(|u| {
+                (
+                    u.name.as_str(),
+                    u.shape.as_str(),
+                    u.dispatches,
+                    u.benched.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("matvec", "rows=16 cols=64", 7, 2),
+                ("copy", "groups 4,1,1", 1, 0)
+            ]
+        );
+        assert!(uncovered[1].to_string().ends_with("pipeline never benched"));
+        std::fs::remove_dir_all(&root).ok();
         Ok(())
     }
 
