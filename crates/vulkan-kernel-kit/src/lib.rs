@@ -51,7 +51,8 @@ pub use pipeline::{Pipeline, PipelineCache, PipelineSpec};
 #[cfg(feature = "bench")]
 pub use record::{
     NotBuilt, RECORD_ENV, Recorded, Searched, SourceLookup, Uncovered, compile_variant,
-    flush_recording, search_variants, set_source_lookup, uncovered_shapes, variant_grid,
+    flush_recording, rank_by_time, search_variants, set_source_lookup, uncovered_shapes,
+    variant_grid,
 };
 pub use resident::UnitLimits;
 pub use stats::{Executable, Statistic, StatisticsReport, pipeline_statistics};

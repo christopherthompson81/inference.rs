@@ -526,10 +526,19 @@ pub struct Uncovered {
     pub dispatches: u64,
     /// The shapes the benches ran this pipeline at (none: the pipeline was never benched).
     pub benched: Vec<String>,
+    /// The model's records of it.
+    pub records: Vec<PathBuf>,
+    /// Its records' replayed GPU ms times their dispatches, once [`rank_by_time`] has set it.
+    pub gpu_ms: Option<f64>,
+    /// A replay of it bound host memory, so its time isn't the model's.
+    pub host: bool,
 }
 
 impl std::fmt::Display for Uncovered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(ms) = self.gpu_ms {
+            write!(f, "{ms:>9.3} ms{} ", if self.host { " (host)" } else { "" })?;
+        }
         write!(
             f,
             "{:<40} {:<44} {:>8} dispatches; ",
@@ -555,7 +564,9 @@ impl std::fmt::Display for Uncovered {
 
 // each record's (pipeline, shape) under `root` with its dispatches, from the metadata alone (a bench run's records
 // may lack their snapshots, written only once a batch finishes)
-fn recorded_shapes(root: &Path) -> Result<std::collections::HashMap<(String, String), u64>> {
+type Shapes = std::collections::HashMap<(String, String), (u64, Vec<PathBuf>)>;
+
+fn recorded_shapes(root: &Path) -> Result<Shapes> {
     let counts: std::collections::HashMap<String, u64> =
         std::fs::read_to_string(root.join(COUNTS_FILE))
             .unwrap_or_default()
@@ -586,8 +597,10 @@ fn recorded_shapes(root: &Path) -> Result<std::collections::HashMap<(String, Str
             label
         };
         let record = entry.file_name().to_string_lossy().into_owned();
-        *shapes.entry((field("name"), shape)).or_insert(0) +=
-            counts.get(&record).copied().unwrap_or(0);
+        let (dispatches, records): &mut (u64, Vec<PathBuf>) =
+            shapes.entry((field("name"), shape)).or_default();
+        *dispatches += counts.get(&record).copied().unwrap_or(0);
+        records.push(entry.path());
     }
     Ok(shapes)
 }
@@ -610,11 +623,14 @@ pub fn uncovered_shapes(model: &Path, benches: &[PathBuf]) -> Result<Vec<Uncover
     let mut uncovered: Vec<Uncovered> = recorded_shapes(model)?
         .into_iter()
         .filter(|((name, shape), _)| !benched.get(name).is_some_and(|b| b.contains(shape)))
-        .map(|((name, shape), dispatches)| Uncovered {
+        .map(|((name, shape), (dispatches, records))| Uncovered {
             benched: benched.get(&name).cloned().unwrap_or_default(),
             name,
             shape,
             dispatches,
+            records,
+            gpu_ms: None,
+            host: false,
         })
         .collect();
     uncovered.sort_by(|a, b| {
@@ -623,6 +639,26 @@ pub fn uncovered_shapes(model: &Path, benches: &[PathBuf]) -> Result<Vec<Uncover
             .then_with(|| (&a.name, &a.shape).cmp(&(&b.name, &b.shape)))
     });
     Ok(uncovered)
+}
+
+/// Each of `uncovered`'s GPU ms over the run from `replayed` (the model's recording through
+/// [`crate::Bench::replay_recorded`]), ranked by it: a shape dispatched often can cost less than one dispatched seldom.
+/// A shape none of whose records replayed goes last.
+pub fn rank_by_time(uncovered: &mut [Uncovered], replayed: &[crate::Replayed]) {
+    for row in uncovered.iter_mut() {
+        let replays: Vec<&crate::Replayed> = replayed
+            .iter()
+            .filter(|r| row.records.contains(&r.recorded.dir))
+            .collect();
+        row.gpu_ms =
+            (!replays.is_empty()).then(|| replays.iter().map(|r| r.run_ns()).sum::<f64>() / 1e6);
+        row.host = replays.iter().any(|r| r.host);
+    }
+    uncovered.sort_by(|a, b| {
+        b.gpu_ms
+            .unwrap_or(-1.0)
+            .total_cmp(&a.gpu_ms.unwrap_or(-1.0))
+    });
 }
 
 /// A recorded dispatch, read back for replay.
@@ -971,11 +1007,20 @@ mod tests {
             return Ok(());
         };
         let benches: Vec<PathBuf> = std::env::split_paths(&benches).collect();
-        let uncovered = uncovered_shapes(Path::new(&model), &benches)?;
+        let mut uncovered = uncovered_shapes(Path::new(&model), &benches)?;
         let total: u64 = uncovered.iter().map(|u| u.dispatches).sum();
+        let device = crate::Device::new()?;
+        let bench = crate::Bench::new(&device)?;
+        let (replayed, skipped) = bench.replay_recorded(Path::new(&model), 5, 20)?;
+        rank_by_time(&mut uncovered, &replayed);
+        let run_ms = replayed.iter().map(|r| r.run_ns()).sum::<f64>() / 1e6;
+        let uncovered_ms: f64 = uncovered.iter().filter_map(|u| u.gpu_ms).sum();
         println!(
-            "{} shapes no bench covers, {total} dispatches:",
-            uncovered.len()
+            "{} shapes no bench covers, {total} dispatches, {uncovered_ms:.1} of the run's {run_ms:.1} replayed GPU ms \
+             ({:.0}%; {} records not replayed):",
+            uncovered.len(),
+            100.0 * uncovered_ms / run_ms,
+            skipped.len()
         );
         for row in &uncovered {
             println!("{row}");
@@ -1029,6 +1074,7 @@ mod tests {
             ]
         );
         assert!(uncovered[1].to_string().ends_with("pipeline never benched"));
+        assert_eq!(uncovered[0].records, [root.join("model").join("0002")]);
         std::fs::remove_dir_all(&root).ok();
         Ok(())
     }

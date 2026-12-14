@@ -2122,3 +2122,37 @@ search over constants.
 **Implication:** the benches follow the kernels that were being tuned, not the model's mix. The never-benched rows
 point at Qwen4's decode expert matvecs and hyper-connection kernels, and at Gemma's cache write and qkv_norm_rope,
 as the unmeasured parts of decode. The next decode round can start from this list instead of hand-picked shapes.
+
+## Run 59 - 2026-12-14 14:21
+
+**Question:** a #1247 item added after Run 58. Does ranking the uncovered shapes by GPU time, not by dispatch count,
+change which gaps matter?
+
+**Change:**
+- **`rank_by_time(uncovered, replayed)`.** Each `Uncovered` row now keeps its model records. The function sets each
+  row's GPU ms over the run from the model recording's `replay_recorded` (per-dispatch time x count) and sorts by it.
+  A row with a host-memory binding is marked `(host)`.
+- **The report.** `report_shapes_no_bench_covers` replays the model's recording (warmup 5, reps 20), ranks the rows
+  and prints the uncovered share of the replayed run.
+
+**Command:** `VULKAN_KIT_REPLAY_DIR=<model> VULKAN_KIT_BENCH_DIRS=<Run 58's bench recording> cargo test -p vulkan-kernel-kit --features device-tests --lib -- --ignored --nocapture report_shapes_no_bench_covers`,
+on the same Gemma 4 12B and Qwen4 35B-A3B recordings (each a prompt then decode). Every record replayed, none on host.
+
+**Finding:**
+- **Gemma 4 12B: 27% of dispatches, but 52% of replayed GPU time** (2511 of 4813 ms).
+  - By time, the prompt matmuls at Gemma's 3840 widths lead: `mul_mm_cm2_q4_0` m=15360 k=3840 (693 ms) and m=3840
+    k=15360 (414 ms). They're benched only at 2816/4096 widths.
+  - Next: the lm_head `mat_vecs_q6_k` m=262144 k=3840 (259 ms) and the never-benched `glu_mat_vecs_multi_q4_0` verify
+    GLU (133 ms).
+  - Run 58's top two by count drop to 28 ms (`qkv_norm_rope`) and 17 ms (`paged_cache_write_f16`).
+- **Qwen4 35B-A3B: 88% of replayed GPU time** (4915 of 5579 ms), close to its 87% of dispatches, but the order changes.
+  - Leaders: `hyper_inject_norm` at prompt size (331 ms), `mat_vecs_q5_k` m=8192 (295 ms), the GDN prompt kernels
+    `gdn_chunk_prepare` and `gdn_chunk_scan` (278 + 275 ms, only 120 dispatches each), and the decode expert matvec
+    `moe_mat_vecs_iq4_xs` (274 ms).
+  - `hyper_q8`, top by count (41K dispatches each), sits at 93 and 69 ms.
+- **Caveat:** these are replay times. Each dispatch runs alone, with buffers over 1 MiB zeroed, so overlap in the run
+  and data-dependent time are both absent. The zero-fill check is the next #1247 item.
+
+**Implication:** the count ranking pointed at small, frequent decode kernels. Time points at the prompt matmuls'
+widths (Gemma) and at GDN and hyper-connection prompt kernels plus the decode expert and q5_k matvecs (Qwen4). Time
+is the ranking to plan bench work from.
