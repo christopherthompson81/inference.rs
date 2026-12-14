@@ -5,6 +5,7 @@ use std::process::Command;
 
 const SHADER_DIR: &str = "shaders";
 const GLSLC_ENV: &str = "GLSLC";
+const KIT_INCLUDE_ENV: &str = "DEP_VULKAN_KERNEL_KIT_INCLUDE";
 const TARGET_ENV: &str = "--target-env=vulkan1.2";
 // NV_cooperative_matrix2 shaders take SPIR-V 1.6; a glslc too old for them (the probe fails) leaves them empty, and the
 // device without
@@ -17,6 +18,7 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_VULKAN").is_none() {
         return;
     }
+    println!("cargo:rerun-if-changed={}", kit_include());
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let glslc = std::env::var(GLSLC_ENV).unwrap_or_else(|_| "glslc".into());
     let mut sources: Vec<PathBuf> = std::fs::read_dir(SHADER_DIR)
@@ -108,9 +110,16 @@ fn cm2_supported(glslc: &str, out: &Path) -> bool {
 const CM2_PROBE: &str =
     "#version 450\n#extension GL_NV_cooperative_matrix2 : require\nvoid main() {}\n";
 
+// the kit's shader includes (`kit_matrix_layout.glsl`), from its build script
+fn kit_include() -> String {
+    std::env::var(KIT_INCLUDE_ENV)
+        .expect("vulkan-kernel-kit's build script names its include directory")
+}
+
 fn compile(glslc: &str, target: &str, source: &Path, spv: &Path) -> bool {
     let status = Command::new(glslc)
         .args([target, "-O", "-Werror"])
+        .arg(format!("-I{}", kit_include()))
         .arg(source)
         .arg("-o")
         .arg(spv)

@@ -28,6 +28,12 @@ const MATRIX_ITERATIONS: u32 = 2048;
 const MATRIX_CHAINS: u32 = 4;
 // its operands' value: a float's products stay well inside f16 and fp8 sums over every round, an integer's in int32
 const MATRIX_FLOAT_VALUE: f32 = 1.0 / 16.0;
+// the kit's own shader includes (`kit_matrix_layout.glsl`), which a kernel compiled from source here may use
+const KIT_INCLUDE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/include");
+// a lane's elements a fragment the layout probe holds; kept in step with MAX_ELEMS in shaders/matrix/layout.comp
+const MATRIX_LAYOUT_MAX_ELEMS: usize = 64;
+// the layout probe's fragments: A, B and the accumulator
+const MATRIX_FRAGMENTS: usize = 3;
 // the int8 dot probe's dot products per iteration, four multiply-adds each, two operations each
 const DOT_OPS_PER_ITERATION: f64 = (16 * 4 * 2) as f64;
 // bytes each host transfer probe moves, and the host copy that times the host's own memory
@@ -312,6 +318,29 @@ impl WorkBound {
             "bandwidth bound".to_owned()
         };
         format!("{:.0}% of its {limit}", 100.0 * self.ns() / ns)
+    }
+}
+
+/// [`Bench::matrix_layout`]'s fragments: per lane, each element's (row, col).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatrixLayout {
+    pub a: Vec<Vec<(u32, u32)>>,
+    pub b: Vec<Vec<(u32, u32)>>,
+    pub accumulator: Vec<Vec<(u32, u32)>>,
+}
+
+impl MatrixLayout {
+    /// Whether every place of a `rows` x `cols` fragment is held exactly once over the lanes (a layout that replicates
+    /// elements across lanes holds some more than once).
+    pub fn covers(fragment: &[Vec<(u32, u32)>], rows: u32, cols: u32) -> bool {
+        let mut held = vec![0u32; (rows * cols) as usize];
+        for &(row, col) in fragment.iter().flatten() {
+            if row >= rows || col >= cols {
+                return false;
+            }
+            held[(row * cols + col) as usize] += 1;
+        }
+        held.iter().all(|&h| h == 1)
     }
 }
 
@@ -672,6 +701,7 @@ pub(crate) fn compile_with(
     if let Some(dir) = include {
         command.arg("-I").arg(dir);
     }
+    command.arg("-I").arg(KIT_INCLUDE);
     for (name, value) in defines {
         command.arg(if value.is_empty() {
             format!("-D{name}")
@@ -1039,7 +1069,7 @@ impl Bench {
                 && Element::from_component(p.result) == Some(accumulator)
                 && p.scope == vk::ScopeKHR::SUBGROUP
         });
-        let Some((check, _)) = matrix_kernels(operand, accumulator) else {
+        let Some((check, ..)) = matrix_kernels(operand, accumulator) else {
             return Ok(ShapeCheck::Fails(format!(
                 "not built: the build's glslc cannot compile {operand} matrices"
             )));
@@ -1115,6 +1145,69 @@ impl Bench {
             ShapeCheck::Listed
         } else {
             ShapeCheck::Unlisted
+        })
+    }
+
+    /// Where each lane's elements of a cooperative-matrix fragment sit at `shape` (m, n, k) with `operand` inputs into
+    /// `accumulator` sums: per fragment (A m x k, B k x n, the accumulator m x n), per lane, each element's (row, col).
+    /// KHR fragments are opaque; a kernel that pins a layout (indexes its elements by row and column at compile time)
+    /// reads it here, and checks it on the device with `kit_matrix_layout.glsl`.
+    pub fn matrix_layout(
+        &self,
+        operand: Element,
+        accumulator: Element,
+        shape: [u32; 3],
+    ) -> Result<MatrixLayout> {
+        let Some((.., layout)) = matrix_kernels(operand, accumulator) else {
+            return Err(crate::Error::Invalid(format!(
+                "no {operand} into {accumulator} matrix kernels in this build"
+            )));
+        };
+        let [m, n, k] = shape;
+        let width = self.matrix_subgroup();
+        let pipeline = self.matrix_pipeline(
+            layout,
+            [m, n, k, width],
+            1,
+            0,
+            format!("layout {operand}>{accumulator} {m}x{n}x{k}"),
+        )?;
+        let words = MATRIX_FRAGMENTS + MATRIX_FRAGMENTS * width as usize * MATRIX_LAYOUT_MAX_ELEMS;
+        let out = Buffer::new(&self.device, words * 4)?;
+        self.device.submit(|r| {
+            pipeline.dispatch(r, &[out.buffer], &[], [1, 1, 1]);
+            Ok(())
+        })?;
+        let mut bytes = vec![0u8; words * 4];
+        out.read_into(&mut bytes)?;
+        let words: Vec<u32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&w| u32::from_le_bytes(w))
+            .collect();
+        let fragment = |index: usize, cols: u32| -> Result<Vec<Vec<(u32, u32)>>> {
+            let len = words[index] as usize;
+            if len > MATRIX_LAYOUT_MAX_ELEMS {
+                return Err(crate::Error::Invalid(format!(
+                    "{len} elements a lane, past the probe's {MATRIX_LAYOUT_MAX_ELEMS}"
+                )));
+            }
+            let base = MATRIX_FRAGMENTS + index * width as usize * MATRIX_LAYOUT_MAX_ELEMS;
+            Ok((0..width as usize)
+                .map(|lane| {
+                    let at = base + lane * MATRIX_LAYOUT_MAX_ELEMS;
+                    words[at..at + len]
+                        .iter()
+                        .map(|&p| (p / cols, p % cols))
+                        .collect()
+                })
+                .collect())
+        };
+        Ok(MatrixLayout {
+            a: fragment(0, k)?,
+            b: fragment(1, n)?,
+            accumulator: fragment(2, n)?,
         })
     }
 
@@ -1408,7 +1501,7 @@ impl Bench {
         accumulator: Element,
         shape: [u32; 3],
     ) -> Result<std::result::Result<f64, String>> {
-        let Some((_, peak)) = matrix_kernels(operand, accumulator) else {
+        let Some((_, peak, _)) = matrix_kernels(operand, accumulator) else {
             return Ok(Err(format!(
                 "not built: the build's glslc cannot compile {operand} matrices"
             )));
@@ -1495,15 +1588,16 @@ impl Bench {
 }
 
 // the built-in check and peak kernels for `operand` into `accumulator`, where the build compiled them
+// a pair's check, peak and layout kernels
 fn matrix_kernels(
     operand: Element,
     accumulator: Element,
-) -> Option<(&'static [u8], &'static [u8])> {
+) -> Option<(&'static [u8], &'static [u8], &'static [u8])> {
     let (operand, accumulator) = (operand.to_string(), accumulator.to_string());
     shaders::MATRIX
         .iter()
         .find(|(o, a, ..)| *o == operand && *a == accumulator)
-        .map(|&(_, _, check, peak)| (check, peak))
+        .map(|&(_, _, check, peak, layout)| (check, peak, layout))
 }
 
 fn push_bytes(words: &[u32]) -> Vec<u8> {
@@ -1542,7 +1636,7 @@ mod spirv_tests {
             crate::units::workgroup_threads(&residency, &[1024]),
             Some(32)
         );
-        let (_, _, _, peak) = super::shaders::MATRIX[0];
+        let (_, _, _, peak, _) = super::shaders::MATRIX[0];
         let peak = words(peak);
         assert_eq!(
             crate::units::workgroup_threads(&peak, &[16, 8, 16, 128]),
@@ -1644,6 +1738,88 @@ mod tests {
 
     // every shape the driver lists multiplies correctly through the check (its ground truth), then candidates it does
     // not list are tried: Ampere's int8 MMA takes k = 16, which NVIDIA's Vulkan driver lists only at k = 32
+    // every listed subgroup shape's fragments hold each place once; NVIDIA's 16 x 16 int32 accumulator is the layout
+    // kit_matrix_layout.glsl pins (kit_nv_acc16_row/col)
+    #[test]
+    fn matrix_layouts_cover_their_fragments() -> Result<()> {
+        const NVIDIA: u32 = 0x10de;
+        let options = crate::Options {
+            cooperative_matrix: Some(32),
+            ..Default::default()
+        };
+        let device = match Device::open(0, &options) {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        if !device.features().cooperative_matrix {
+            eprintln!("skipping: no cooperative matrices");
+            return Ok(());
+        }
+        let bench = Bench::new(&device)?;
+        let mut read = 0;
+        for p in device.cooperative_matrix_shapes() {
+            let (Some(operand), Some(accumulator)) =
+                (Element::from_component(p.a), Element::from_component(p.c))
+            else {
+                continue;
+            };
+            if p.scope != vk::ScopeKHR::SUBGROUP
+                || p.b != p.a
+                || p.result != p.c
+                || matrix_kernels(operand, accumulator).is_none()
+                || matches!(
+                    bench.check_matrix(operand, accumulator, [p.m, p.n, p.k])?,
+                    ShapeCheck::Fails(_)
+                )
+            {
+                continue;
+            }
+            let layout = bench.matrix_layout(operand, accumulator, [p.m, p.n, p.k])?;
+            let name = format!("{operand}>{accumulator} {}x{}x{}", p.m, p.n, p.k);
+            assert!(
+                MatrixLayout::covers(&layout.a, p.m, p.k),
+                "{name} A: {:?}",
+                layout.a
+            );
+            assert!(
+                MatrixLayout::covers(&layout.b, p.k, p.n),
+                "{name} B: {:?}",
+                layout.b
+            );
+            assert!(
+                MatrixLayout::covers(&layout.accumulator, p.m, p.n),
+                "{name} accumulator: {:?}",
+                layout.accumulator
+            );
+            eprintln!(
+                "{name}: lane 0 A {:?}, B {:?}, accumulator {:?}",
+                layout.a[0], layout.b[0], layout.accumulator[0]
+            );
+            if device.properties().vendor_id == NVIDIA
+                && (operand, accumulator, p.m, p.n) == (Element::I8, Element::I32, 16, 16)
+            {
+                for (lane, elements) in layout.accumulator.iter().enumerate() {
+                    let lane = lane as u32;
+                    let pinned: Vec<(u32, u32)> = (0..8)
+                        .map(|e| {
+                            (
+                                lane / 4 + ((e >> 2) & 1) * 8,
+                                (lane % 4) * 2 + (e & 1) + ((e >> 1) & 1) * 8,
+                            )
+                        })
+                        .collect();
+                    assert_eq!(elements, &pinned, "{name} lane {lane}");
+                }
+            }
+            read += 1;
+        }
+        eprintln!("{read} layouts read");
+        Ok(())
+    }
+
     #[test]
     fn listed_matrix_shapes_check_out_and_unlisted_ones_are_tried() -> Result<()> {
         const UNLISTED: [(MatrixOperands, u32, u32, u32); 3] = [

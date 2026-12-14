@@ -71,6 +71,14 @@ A Vulkan compute runtime for writing and measuring kernels, with the defaults CU
   against a CPU reference and says whether the driver lists it: `Listed`, `Unlisted` (it works anyway, outside the spec) or `Fails` (with why). A
   driver may build a shape it does not list and compute nothing: RTX 3090, driver 620.70.10, int8 16x8x16 returns
   zeros.
+- **Fragment layouts**: KHR cooperative-matrix fragments are opaque, but a kernel that indexes a lane's elements by
+  row and column at compile time (scales loaded once a block, say) has to know them. `Bench::matrix_layout(operand,
+  accumulator, shape)` gives each lane's (row, col) of every element of the A, B and accumulator fragments, read by
+  loading each bit of every position as a 0/1 matrix (exact in every type). On an RTX 3090 every listed shape's
+  accumulator puts lane l at rows l / 4 (+ 8) and columns 2 (l % 4) (+ 1, + 8). `shaders/include/kit_matrix_layout.glsl`
+  (passed to dependents' build scripts as `DEP_VULKAN_KERNEL_KIT_INCLUDE`) carries that layout
+  (`kit_nv_acc16_row/col`), the position fill (`KIT_FILL_POSITIONS`) and the per-element check (`kit_layout_at`) a
+  kernel pinning it runs once.
 - **Warm clocks**: timings start from a warm-up that runs until the memory clock leaves idle (by `nvidia-smi` on NVIDIA,
   half a second elsewhere), and a timing taken at an idle or slowed clock is retaken or reported.
 - **Compiled statistics** beside each timing: with `VULKAN_KIT_STATISTICS` set, pipelines carry the driver's
