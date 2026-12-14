@@ -4,6 +4,8 @@ description = "A Vulkan compute runtime for kernel development: streams with haz
 readme = "README.md"
 authors = ["Chris Thompson"]
 version = "0.1.0"
+# carries the shader include directory to dependents' build scripts (DEP_VULKAN_KERNEL_KIT_INCLUDE)
+links = "vulkan_kernel_kit"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true

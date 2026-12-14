@@ -13,8 +13,12 @@ const TARGET_ENV: &str = "--target-env=vulkan1.2";
 // the newer element types' extensions come with SPIR-V 1.6
 const TARGET_ENV_13: &str = "--target-env=vulkan1.3";
 const MATRIX_DIR: &str = "shaders/matrix";
-// operand, accumulator, GLSL types, the operand's values a 32-bit word, and its defines: each pair's check and peak
-// kernels (its shape and widths are specialization constants)
+const MATRIX_KERNELS: [&str; 3] = ["check", "peak", "layout"];
+// GLSL the kit's users include (`#include "kit_matrix_layout.glsl"`), passed to their build scripts as
+// DEP_VULKAN_KERNEL_KIT_INCLUDE
+const INCLUDE_DIR: &str = "shaders/include";
+// operand, accumulator, GLSL types, the operand's values a 32-bit word, and its defines: each pair's check, peak and
+// layout kernels (its shape and widths are specialization constants)
 const MATRIX_PAIRS: [(&str, &str, &str, &str, u32, &str); 12] = [
     ("f16", "f16", "float16_t", "float16_t", 2, ""),
     ("f16", "f32", "float16_t", "float", 2, ""),
@@ -32,6 +36,8 @@ const MATRIX_PAIRS: [(&str, &str, &str, &str, u32, &str); 12] = [
 
 fn main() {
     println!("cargo:rerun-if-changed={SHADER_DIR}");
+    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
+    println!("cargo:include={}", manifest.join(INCLUDE_DIR).display());
     println!("cargo:rerun-if-env-changed={GLSLC_ENV}");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let glslc = std::env::var(GLSLC_ENV).unwrap_or_else(|_| "glslc".into());
@@ -88,10 +94,13 @@ fn compile(glslc: &str, source: &std::path::Path, name: &str, out: &std::path::P
     )
 }
 
-// `MATRIX`: (operand, accumulator, check SPIR-V, peak SPIR-V) for each pair this glslc compiles; one it cannot (a
+// `MATRIX`: (operand, accumulator, check, peak and layout SPIR-V) for each pair this glslc compiles; one it cannot (a
 // glslc without bf16 or fp8) is left out with a warning, and the roofline reports it unbuilt
 fn matrix_kernels(glslc: &str, out: &std::path::Path) -> String {
-    let mut table = String::from("pub(crate) const MATRIX: &[(&str, &str, &[u8], &[u8])] = &[\n");
+    let mut table = String::from(
+        "pub(crate) type MatrixKernels = (&'static str, &'static str, &'static [u8], &'static [u8], &'static [u8]);\n\
+         pub(crate) const MATRIX: &[MatrixKernels] = &[\n",
+    );
     for (operand, accumulator, ab, acc, per_word, flag) in MATRIX_PAIRS {
         let target = if matches!(flag, "BF16" | "E4M3" | "E5M2") {
             TARGET_ENV_13
@@ -99,7 +108,7 @@ fn matrix_kernels(glslc: &str, out: &std::path::Path) -> String {
             TARGET_ENV
         };
         let mut built = Vec::new();
-        for kernel in ["check", "peak"] {
+        for kernel in MATRIX_KERNELS {
             let spv = out.join(format!("matrix_{kernel}_{operand}_{accumulator}.spv"));
             let mut command = Command::new(glslc);
             command
@@ -126,9 +135,10 @@ fn matrix_kernels(glslc: &str, out: &std::path::Path) -> String {
                 break;
             }
         }
-        if let [check, peak] = built.as_slice() {
+        if let [check, peak, layout] = built.as_slice() {
             table.push_str(&format!(
-                "    ({operand:?}, {accumulator:?}, include_bytes!({check:?}), include_bytes!({peak:?})),\n"
+                "    ({operand:?}, {accumulator:?}, include_bytes!({check:?}), include_bytes!({peak:?}), \
+                 include_bytes!({layout:?})),\n"
             ));
         }
     }

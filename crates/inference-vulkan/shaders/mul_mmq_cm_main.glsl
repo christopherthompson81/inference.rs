@@ -1,4 +1,5 @@
 #include "block_at.glsl"
+#include "kit_matrix_layout.glsl"
 
 #if SPLIT_HALVES
 #error "mul_mmq_cm takes a scale and offset a block"
@@ -126,20 +127,19 @@ void main() {
     uint e_row[ELEMS];
     uint e_col[ELEMS];
     // the accumulator's layout is the device's own: each element's row and column, read from a loaded position matrix
-    lay_probe[t] = int(t);
+    KIT_FILL_POSITIONS(lay_probe, t, THREADS, CM * CM);
     barrier();
-    // at NVIDIA's depth its layout (3090's, probed) is pinned instead, so a lane's scales load once a block: lane l holds
-    // rows l / 4 (+ 8), columns 2 (l % 4) (+ 1, + 8), the columns' steps first; a device laying it out otherwise gets NaNs
+    // at NVIDIA's depth its layout (kit_matrix_layout.glsl's, Bench::matrix_layout's on a 3090) is pinned instead, so a
+    // lane's scales load once a block; a device laying it out otherwise gets NaNs
     bool layout_held = true;
     {
         coopmat<int32_t, gl_ScopeSubgroup, CM, CM, gl_MatrixUseAccumulator> lay;
         coopMatLoad(lay, lay_probe, 0, CM, gl_CooperativeMatrixLayoutRowMajor);
         [[unroll]] for (uint e = 0; e < ELEMS; e++) {
             if (NV_LAYOUT) {
-                uint lane = gl_SubgroupInvocationID;
-                e_row[e] = lane / 4 + ((e >> 2) & 1) * 8;
-                e_col[e] = (lane % 4) * 2 + (e & 1) + ((e >> 1) & 1) * 8;
-                layout_held = layout_held && uint(lay[e]) == e_row[e] * CM + e_col[e];
+                e_row[e] = kit_nv_acc16_row(gl_SubgroupInvocationID, e);
+                e_col[e] = kit_nv_acc16_col(gl_SubgroupInvocationID, e);
+                layout_held = layout_held && kit_layout_at(uint(lay[e]), e_row[e], e_col[e], CM);
             } else {
                 e_row[e] = uint(lay[e]) / CM;
                 e_col[e] = uint(lay[e]) % CM;

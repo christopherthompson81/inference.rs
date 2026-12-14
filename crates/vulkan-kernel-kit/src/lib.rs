@@ -27,9 +27,9 @@ mod units;
 
 #[cfg(feature = "bench")]
 pub use bench::{
-    Against, Bench, Candidate, Fill, GLSLC_ENV, HostPeaks, Link, MatrixOperands, MatrixPeak,
-    Replayed, Replaying, Roofline, SLANGC_ENV, Sample, ShapeCheck, Skipped, Target, WorkBound,
-    compile, compile_for,
+    Against, Bench, Candidate, Fill, GLSLC_ENV, HostPeaks, Link, MatrixLayout, MatrixOperands,
+    MatrixPeak, Replayed, Replaying, Roofline, SLANGC_ENV, Sample, ShapeCheck, Skipped, Target,
+    WorkBound, compile, compile_for,
 };
 #[cfg(feature = "bench")]
 pub use counters::{COUNTERS_ENV, Counters, NVPERF_CACHE_DIR, NVPERF_ENV, PROFILE_COUNTERS_ENV};

@@ -2367,3 +2367,52 @@ and prints the kernels-only totals.
   small, or `--prompt-len` small) splits them.
 - **Candidates to port from CUDA (CUDA first):** `qkv_norm_rope` (2x), and the down projection's pairing against
   CUDA's plain matvec.
+
+## Run 64 - 2026-12-14 16:13
+
+**Question:** #1247 item 20. Can the kit give a cooperative-matrix fragment's layout (each lane's elements' row and
+column) as a lookup, instead of qwen4 Run 88's in-shader probe, output dump and one wrong guess? And can the int8
+matmul's pinned-layout check become a shared helper?
+
+**Change:**
+- **`Bench::matrix_layout(operand, accumulator, [m, n, k]) -> MatrixLayout`.** Per fragment (A, B, the accumulator),
+  per lane, each element's (row, col).
+  - The kernel is `shaders/matrix/layout.comp`, built for each operand/accumulator pair beside `check` and `peak`.
+  - It loads every bit of every position (row * cols + col) as a 0/1 matrix, which is exact in fp8 and int8 alike,
+    and ORs the bits back together in each lane.
+  - `MatrixLayout::covers` says whether the lanes hold every place exactly once.
+- **`shaders/include/kit_matrix_layout.glsl`.** It holds NVIDIA's 16x16 accumulator layout (`kit_nv_acc16_row/col`),
+  the position fill (`KIT_FILL_POSITIONS`) and the per-element check (`kit_layout_at`).
+  - The kit declares `links = "vulkan_kernel_kit"` and prints `cargo:include`, so `inference-vulkan`'s build script
+    passes `-I$DEP_VULKAN_KERNEL_KIT_INCLUDE` to glslc.
+  - `mul_mmq_cm_main.glsl` uses the include instead of its inline formulas.
+
+**Commands:**
+- `cargo nextest run -p vulkan-kernel-kit --features device-tests -E 'test(matrix_layouts_cover_their_fragments)'
+  --no-capture`
+- `scripts/local_ci.sh --tests --vulkan --filter='test(/matrix_core_prompt_matmuls_match_their_reference/)'`
+
+**Finding (RTX 3090):**
+- **13 listed subgroup shapes read:** f16 into f16/f32 at 16x16x16, 16x8x16 and 16x8x8; i8/u8 into i32/u32 at
+  16x16x32 and 16x8x32; bf16 into f32 at 16x16x16. Every fragment covers its matrix exactly once.
+- **The int8 16x16 accumulator** matches the pinned formula lane for lane, the one Run 88 found by hand. The f16, f32
+  and bf16 accumulators share it (lane 0: (0,0) (0,1) (0,8) (0,9) (8,0) (8,1) (8,8) (8,9)).
+- **A fragments** step by row in the same way: lane 0 of f16 A 16x16 holds (0,0) (0,1) (0,8) (0,9) (8,...). For the
+  int8 32-deep A it holds 4 consecutive columns, then +16.
+- **B fragments** are the transpose: lane 0 holds (0,0) (1,0) (8,0) (9,0) ...
+- **The reference test passes** with the include. Break probe: the helper's row formula taking bit 1 instead of bit 2
+  makes `matrix_core_prompt_matmuls_match_their_reference` fail (the check writes NaNs).
+- **SPIR-V against master's source** (`moe_mmq_cm_iq4_nl`, `mul_mmq_cm_iq3_s`, `mul_mmq_cm_iq4_ks`):
+  - A whole-fragment check macro (its own loop, not unrolled) came out 780 bytes smaller and different. That changes
+    the kernel, so it was dropped.
+  - The per-element `kit_layout_at`, called in the shader's own unrolled loop, leaves one difference: the position
+    fill's loop, which runs one iteration per thread once per workgroup (THREADS = CM * CM = 256). That adds 140
+    bytes. `spirv-dis` (SPIRV-Tools, installed after this run started), with ids normalized, shows the 10 lines of
+    that loop around the fill's store as the only change; the check, the matrix loads and the main loop are
+    instruction for instruction master's.
+
+**Caught by local CI:** `prompt_matmul_subjects_check_their_builds` failed. The kit's run-time compile (variants,
+probes) passed glslc only the source's own directory, so the include wasn't found. Run-time compiles now also get
+the kit's `shaders/include`; then 174 Vulkan and 3554 CPU tests passed.
+
+**Next:** none for this item. #1247's checklist is complete.

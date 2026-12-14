@@ -1,0 +1,90 @@
+#version 450
+// One subgroup reads where each lane's elements of an A (M x K), B (K x N) and accumulator (M x N) fragment sit:
+// Bench::matrix_layout's kernel, built for each type pair. Each bit of every position (row * cols + col) is loaded as
+// a 0/1 matrix, exact in every type, so fp8 and int8 fragments read as surely as f32 ones. Out: the three fragments'
+// lengths, then each fragment's positions, lane by lane, MAX_ELEMS a lane.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#ifdef BF16
+#extension GL_EXT_bfloat16 : require
+#endif
+#ifdef E4M3
+#extension GL_EXT_float_e4m3 : require
+#endif
+#ifdef E5M2
+#extension GL_EXT_float_e5m2 : require
+#endif
+
+layout(local_size_x_id = 3) in;
+layout(constant_id = 0) const uint M = 16;
+layout(constant_id = 1) const uint N = 16;
+layout(constant_id = 2) const uint K = 16;
+layout(constant_id = 3) const uint WIDTH = 32;
+// a lane's elements a fragment, at most; kept in step with MATRIX_LAYOUT_MAX_ELEMS in bench.rs
+const uint MAX_ELEMS = 64;
+const uint FRAGMENTS = 3;
+
+layout(std430, binding = 0) writeonly buffer Out { uint positions[]; };
+
+shared AB plane_a[M * K];
+shared AB plane_b[K * N];
+shared ACC plane_c[M * N];
+
+uint bits_for(uint count) {
+    return count <= 1 ? 1 : findMSB(count - 1) + 1;
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint pos_a[MAX_ELEMS];
+    uint pos_b[MAX_ELEMS];
+    uint pos_c[MAX_ELEMS];
+    for (uint e = 0; e < MAX_ELEMS; e++) {
+        pos_a[e] = 0;
+        pos_b[e] = 0;
+        pos_c[e] = 0;
+    }
+    coopmat<AB, gl_ScopeSubgroup, M, K, gl_MatrixUseA> ma;
+    coopmat<AB, gl_ScopeSubgroup, K, N, gl_MatrixUseB> mb;
+    coopmat<ACC, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> mc;
+    uint bits = bits_for(max(M * K, max(K * N, M * N)));
+    for (uint bit = 0; bit < bits; bit++) {
+        barrier();
+        for (uint i = lane; i < M * K; i += WIDTH) {
+            plane_a[i] = AB(float((i >> bit) & 1));
+        }
+        for (uint i = lane; i < K * N; i += WIDTH) {
+            plane_b[i] = AB(float((i >> bit) & 1));
+        }
+        for (uint i = lane; i < M * N; i += WIDTH) {
+            plane_c[i] = ACC(float((i >> bit) & 1));
+        }
+        barrier();
+        coopMatLoad(ma, plane_a, 0, K, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mb, plane_b, 0, N, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mc, plane_c, 0, N, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint e = 0; e < min(ma.length(), MAX_ELEMS); e++) {
+            pos_a[e] |= uint(float(ma[e]) != 0.0) << bit;
+        }
+        for (uint e = 0; e < min(mb.length(), MAX_ELEMS); e++) {
+            pos_b[e] |= uint(float(mb[e]) != 0.0) << bit;
+        }
+        for (uint e = 0; e < min(mc.length(), MAX_ELEMS); e++) {
+            pos_c[e] |= uint(float(mc[e]) != 0.0) << bit;
+        }
+    }
+    if (lane == 0) {
+        positions[0] = ma.length();
+        positions[1] = mb.length();
+        positions[2] = mc.length();
+    }
+    uint at = FRAGMENTS + lane * MAX_ELEMS;
+    uint fragment = WIDTH * MAX_ELEMS;
+    for (uint e = 0; e < MAX_ELEMS; e++) {
+        positions[at + e] = pos_a[e];
+        positions[at + fragment + e] = pos_b[e];
+        positions[at + 2 * fragment + e] = pos_c[e];
+    }
+}
