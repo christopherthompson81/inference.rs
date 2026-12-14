@@ -59,6 +59,13 @@ const MATMUL_Q_TILE_M: usize = 64;
 // mul_mmq_cm's tile, weight rows by tokens, and the fewest tokens it takes (780M, Q8_0 131072 x 2688: 64 tokens 8 %
 // slower than mul_mm, 512 tokens 13 % faster)
 pub(crate) const MMQ_CM_TILE: usize = 128;
+// mul_mmq_cm_main.glsl's step (BK blocks): Q8_0 rows read whole words a step, so each row's steps must be
+const MMQ_CM_K_STEP: usize = 4 * BLOCK_VALUES;
+
+// whether mul_mmq_cm_main.glsl takes these weights: Q8_0's word-wise tile rows need whole steps from a 4-byte offset
+pub(crate) fn mmq_cm_takes(ty: BlockType, cols: usize, weight_offset: u64) -> bool {
+    ty != BlockType::Q8_0 || (cols.is_multiple_of(MMQ_CM_K_STEP) && weight_offset.is_multiple_of(4))
+}
 const MATMUL_Q_PUSH_BYTES: u32 = 6 * 4;
 
 /// Every kernel's pipeline on one device: its field, its embedded SPIR-V, its storage buffers and push-constant bytes.
@@ -601,8 +608,8 @@ pub(crate) struct CoopKernels {
     // the f16 and quantized prompt attentions, then QSA's gathered rows over each
     // f16 and quantized prompt builds at 256, QSA's two, then the prompt builds at 512
     paged_prefill_cm2: Option<[Pipeline; 6]>,
-    // by BlockType, where the device has int8 matrix cores in RDNA3's layout: the prompt matmul on them, and the
-    // many-route expert matmul
+    // by BlockType, where the device has int8 matrix cores (RDNA3's, or NVIDIA's for the types they win there): the
+    // prompt matmul on them, and the many-route expert matmul
     mul_mmq_cm: Vec<Option<Pipeline>>,
     moe_mmq_cm: Vec<Option<Pipeline>>,
 }
@@ -665,8 +672,10 @@ impl CoopKernels {
         cache: &PipelineCache,
         subgroup: Option<u32>,
         cm2: bool,
-        int8: bool,
+        // the int8 products' depth (16 or 32), 0 without them
+        int8_depth: u32,
     ) -> Result<Self> {
+        let int8 = int8_depth > 0;
         let mul_mmc: [_; BLOCK_TYPES] = [
             (shaders::MUL_MMC_Q8_0, "mul_mmc_q8_0"),
             (shaders::MUL_MMC_Q5_0, "mul_mmc_q5_0"),
@@ -1036,14 +1045,27 @@ impl CoopKernels {
                 "moe_mmq_cm_iq4_ks",
             ),
         ];
+        // beside cm2 on NVIDIA, int8 only where it beats cm2's f16 (Run 88): the dense Q8_0 prompt matmul
+        let nvidia_beside_cm2 = cm2 && int8_depth == 32;
+        let mul_mmq_cm_types: Vec<_> = mul_mmq_cm_types
+            .into_iter()
+            .filter(|&(ty, ..)| !nvidia_beside_cm2 || ty == BlockType::Q8_0)
+            .collect();
+        let moe_mmq_cm_types: Vec<_> = if nvidia_beside_cm2 {
+            Vec::new()
+        } else {
+            moe_mmq_cm_types.to_vec()
+        };
         if int8 {
-            specs.extend(mul_mmq_cm_types.map(|(_, spirv, name)| {
+            specs.extend(mul_mmq_cm_types.iter().map(|&(_, spirv, name)| {
                 PipelineSpec::new(spirv, MATVECS_BINDINGS, MATMUL_Q_PUSH_BYTES, name)
                     .subgroup(subgroup)
+                    .constant(int8_depth)
             }));
-            specs.extend(moe_mmq_cm_types.map(|(_, spirv, name)| {
+            specs.extend(moe_mmq_cm_types.iter().map(|&(_, spirv, name)| {
                 PipelineSpec::new(spirv, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES, name)
                     .subgroup(subgroup)
+                    .constant(int8_depth)
             }));
         }
         if cm2 {
@@ -1118,19 +1140,15 @@ impl CoopKernels {
         }
         let mut mul_mmq_cm: Vec<Option<Pipeline>> = (0..BLOCK_TYPES).map(|_| None).collect();
         if int8 {
-            for ((ty, _, _), pipeline) in mul_mmq_cm_types
-                .into_iter()
-                .zip(take(mul_mmq_cm_types.len()))
-            {
+            let count = mul_mmq_cm_types.len();
+            for ((ty, _, _), pipeline) in mul_mmq_cm_types.into_iter().zip(take(count)) {
                 mul_mmq_cm[ty as usize] = Some(pipeline);
             }
         }
         let mut moe_mmq_cm: Vec<Option<Pipeline>> = (0..BLOCK_TYPES).map(|_| None).collect();
         if int8 {
-            for ((ty, _, _), pipeline) in moe_mmq_cm_types
-                .into_iter()
-                .zip(take(moe_mmq_cm_types.len()))
-            {
+            let count = moe_mmq_cm_types.len();
+            for ((ty, _, _), pipeline) in moe_mmq_cm_types.into_iter().zip(take(count)) {
                 moe_mmq_cm[ty as usize] = Some(pipeline);
             }
         }
@@ -1851,7 +1869,9 @@ impl Recorder<'_> {
             .context
             .coop
             .as_ref()
-            .filter(|_| op.x_rows >= MMQ_CM_TILE)
+            .filter(|_| {
+                op.x_rows >= MMQ_CM_TILE && mmq_cm_takes(op.ty, op.cols, op.weights.offset())
+            })
             .and_then(|coop| coop.mul_mmq_cm(op.ty));
         if op.x_rows > MATVEC_MAX_ROWS
             && int8.is_none()
@@ -5624,35 +5644,39 @@ mod tests {
         Ok(())
     }
 
-    // a 512-token prompt through Gemma 4 26B-A4B's dense Q4_0 projections, then Qwen3.6 35B-A3B's Q5_K and Q6_K ones, a
-    // record each as a prompt makes them
+    // a 512-token prompt through Gemma 4 26B-A4B's dense Q4_0 projections and Qwen3.6 35B-A3B's Q5_K and Q6_K ones,
+    // then a 2048-token chunk through Qwen4 35B-A3B UD-IQ4_XS's Q8_0 and Q5_K ones, a record each as a prompt makes them
     #[test]
     #[ignore = "benchmark"]
     fn prompt_matmul_throughput() -> Result<()> {
         let Some(context) = context() else {
             return Ok(());
         };
-        const TOKENS: usize = 512;
         const REPEATS: usize = 40;
-        for (ty, rows, cols) in [
-            (BlockType::Q4_0, 2112usize, 2816usize),
-            (BlockType::Q4_0, 4096, 2816),
-            (BlockType::Q4_0, 2816, 4096),
-            (BlockType::Q4_0, 8192, 2816),
-            (BlockType::Q5K, 8192, 2048),
-            (BlockType::Q6K, 8192, 256),
+        for (ty, rows, cols, tokens) in [
+            (BlockType::Q4_0, 2112usize, 2816usize, 512usize),
+            (BlockType::Q4_0, 4096, 2816, 512),
+            (BlockType::Q4_0, 2816, 4096, 512),
+            (BlockType::Q4_0, 8192, 2816, 512),
+            (BlockType::Q5K, 8192, 2048, 512),
+            (BlockType::Q6K, 8192, 256, 512),
+            (BlockType::Q8_0, 2048, 4096, 2048),
+            (BlockType::Q8_0, 8192, 2048, 2048),
+            (BlockType::Q8_0, 512, 2048, 2048),
+            (BlockType::Q5K, 8192, 2048, 2048),
+            (BlockType::Q5K, 4096, 2048, 2048),
         ] {
             let len = len(ty, rows, cols);
             let mut pages = Pages::new(len);
             weights(ty, pages.bytes(), rows, cols);
             let weights: Arc<dyn Bound> =
                 Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
-            let x: Vec<f32> = (0..TOKENS * cols).map(|i| (i % 13) as f32 - 6.0).collect();
+            let x: Vec<f32> = (0..tokens * cols).map(|i| (i % 13) as f32 - 6.0).collect();
             let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
-            let ys = Arc::new(Buffer::new(context.device(), TOKENS * rows * 4)?);
+            let ys = Arc::new(Buffer::new(context.device(), tokens * rows * 4)?);
             let scratch = Arc::new(Buffer::new(
                 context.device(),
-                MatVec::scratch_bytes(TOKENS, cols, false),
+                MatVec::scratch_bytes(tokens, cols, false),
             )?);
             let op = MatVec {
                 ty,
@@ -5663,7 +5687,7 @@ mod tests {
                 x_offset: 0,
                 y: &ys,
                 y_offset: 0,
-                x_rows: TOKENS,
+                x_rows: tokens,
                 scratch: &scratch,
                 residual: false,
             };
@@ -5678,9 +5702,9 @@ mod tests {
             run()?;
             let secs = start.elapsed().as_secs_f64() / REPEATS as f64;
             println!(
-                "{ty:?} {rows} x {cols} x {TOKENS}: {:.0} us, {:.2} int8 TOPS",
+                "{ty:?} {rows} x {cols} x {tokens}: {:.0} us, {:.2} int8 TOPS",
                 secs * 1e6,
-                (2 * TOKENS * rows * cols) as f64 / secs / 1e12
+                (2 * tokens * rows * cols) as f64 / secs / 1e12
             );
         }
         Ok(())

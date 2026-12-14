@@ -3039,6 +3039,7 @@ impl Recorder<'_> {
             .context
             .coop
             .as_ref()
+            .filter(|_| crate::kernels::mmq_cm_takes(op.ty, op.cols, op.weights.offset()))
             .and_then(|coop| coop.moe_mmq_cm(op.ty));
         let (pipeline, tile_n) = match int8 {
             Some(pipeline) => (pipeline, crate::kernels::MMQ_CM_TILE),

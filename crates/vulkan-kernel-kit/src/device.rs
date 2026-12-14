@@ -146,8 +146,8 @@ pub struct Options {
     /// VK_KHR_cooperative_matrix with 16 x 16 x 16 f16 multiplies into f32, for kernels whose subgroups are this wide
     /// (pinned per pipeline with VK_EXT_subgroup_size_control where the device's default differs).
     pub cooperative_matrix: Option<u32>,
-    /// With `cooperative_matrix`: 16 x 16 x 16 int8 multiplies into int32 in RDNA3's accumulator layout (AMD devices
-    /// without VK_EXT_shader_float8).
+    /// With `cooperative_matrix`: int8 multiplies into int32, 16 x 16 x 16 on RDNA3 (AMD devices without
+    /// VK_EXT_shader_float8), 16 x 16 x 32 on NVIDIA's (its only int8 depth).
     pub int8_cooperative_matrix: bool,
     /// With `cooperative_matrix`: NVIDIA's cooperative matrix 2 with every feature, the decode vector and device
     /// addresses (Vulkan 1.3; its shaders are SPIR-V 1.6).
@@ -177,6 +177,8 @@ pub struct Features {
     /// Cooperative-matrix pipelines must pin their subgroup width (VK_EXT_subgroup_size_control).
     pub subgroup_pinned: bool,
     pub int8_cooperative_matrix: bool,
+    /// The depth (K) of `int8_cooperative_matrix`'s 16 x 16 products: 16 or 32, 0 without them.
+    pub int8_matrix_depth: u32,
     pub cooperative_matrix2: bool,
     /// Pipelines carry the driver's statistics ([`STATISTICS_ENV`]).
     pub statistics: bool,
@@ -388,10 +390,12 @@ impl Device {
             .and_then(|width| coop_subgroup(&instance, physical, width));
         let has_coop = pin.is_some() && coop_matrix_f16(&entry, &instance, physical);
         let pin_subgroup = has_coop && pin == Some(SubgroupPin::Required);
-        let has_int8_coop = has_coop
-            && options.int8_cooperative_matrix
-            && properties.vendor_id == AMD_VENDOR_ID
-            && coop_matrix_int8_rdna3(&entry, &instance, physical);
+        let int8_depth = if has_coop && options.int8_cooperative_matrix {
+            int8_matrix_depth(&entry, &instance, physical, properties.vendor_id)
+        } else {
+            0
+        };
+        let has_int8_coop = int8_depth > 0;
         let shader_int8 = has_coop && supports_shader_int8(&instance, physical);
         let shader_float16 = has_coop || supports_shader_float16(&instance, physical);
         let (has_bf16, has_fp8) = if has_coop {
@@ -524,6 +528,7 @@ impl Device {
             cooperative_matrix: has_coop,
             subgroup_pinned: pin_subgroup,
             int8_cooperative_matrix: has_int8_coop,
+            int8_matrix_depth: int8_depth,
             cooperative_matrix2: has_cm2,
             statistics,
             shader_int8: has_int8_coop || shader_int8,
@@ -1857,44 +1862,53 @@ fn coop_matrix_f16(
 }
 
 const AMD_VENDOR_ID: u32 = 0x1002;
+const NVIDIA_VENDOR_ID: u32 = 0x10de;
 // RDNA4 has it and a blocked accumulator layout; RDNA3 does not
 const SHADER_FLOAT8_NAME: &CStr = c"VK_EXT_shader_float8";
 
-// whether an AMD device multiplies 16 x 16 x 16 int8 matrices into int32 on its matrix cores with RDNA3's accumulator
-// layout, with int8 arithmetic
-fn coop_matrix_int8_rdna3(
+// the depth of the int8 16 x 16 products the kernels take here: RDNA3's 16 (AMD without float8, whose later parts
+// differ), NVIDIA's 32; 0 elsewhere or without shaderInt8
+fn int8_matrix_depth(
     entry: &ash::Entry,
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
-) -> bool {
+    vendor: u32,
+) -> u32 {
+    let depth = match vendor {
+        AMD_VENDOR_ID => 16,
+        NVIDIA_VENDOR_ID => 32,
+        _ => return 0,
+    };
     // SAFETY: `physical` came from this instance
     let extensions =
         unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
-    if extensions
-        .iter()
-        .any(|ext| ext.extension_name_as_c_str() == Ok(SHADER_FLOAT8_NAME))
+    if vendor == AMD_VENDOR_ID
+        && extensions
+            .iter()
+            .any(|ext| ext.extension_name_as_c_str() == Ok(SHADER_FLOAT8_NAME))
     {
-        return false;
+        return 0;
     }
     let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
     let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut features12);
     // SAFETY: as above, and the chained struct outlives the call
     unsafe { instance.get_physical_device_features2(physical, &mut features) };
     if features12.shader_int8 == vk::FALSE {
-        return false;
+        return 0;
     }
     let coop = ash::khr::cooperative_matrix::Instance::new(entry, instance);
     // SAFETY: as above
     let shapes = unsafe { coop.get_physical_device_cooperative_matrix_properties(physical) }
         .unwrap_or_default();
-    shapes.iter().any(|p| {
-        (p.m_size, p.n_size, p.k_size) == (16, 16, 16)
+    let listed = shapes.iter().any(|p| {
+        (p.m_size, p.n_size, p.k_size) == (16, 16, depth)
             && p.a_type == vk::ComponentTypeKHR::SINT8
             && p.b_type == vk::ComponentTypeKHR::SINT8
             && p.c_type == vk::ComponentTypeKHR::SINT32
             && p.result_type == vk::ComponentTypeKHR::SINT32
             && p.scope == vk::ScopeKHR::SUBGROUP
-    })
+    });
+    if listed { depth } else { 0 }
 }
 
 const BFLOAT16_NAME: &CStr = c"VK_KHR_shader_bfloat16";
