@@ -2053,3 +2053,30 @@ shipped output, under `VULKAN_KIT_STATISTICS=1`:
 **Open:** other drivers (AMD, Intel) weren't measured; the laptop is left alone. A specialization constant is core
 Vulkan, and the matvec's `ROWS` and the int8 matmul's depth already use one. Variant search over constants (a grid
 axis that sets a pipeline's constants rather than recompiling) is the next step for item 14.
+
+## Run 57 - 2026-12-14 13:26
+
+**Question:** item 14's second half. Can the variant search vary a pipeline's specialization constants on the
+recorded SPIR-V, with no recompile? Run 56 found a constant compiles to its `#define` form's kernel.
+
+**Change:**
+- **A new axis.** A grid axis named `#N` (`VULKAN_KIT_VARIANTS="#0=16,32;OTHER=a,b"`) sets specialization constant N.
+- **No recompile where it isn't needed.** A variant with only constant axes keeps the recorded SPIR-V, so glslc
+  doesn't run. One with defines too compiles from the source as before, and its constants apply on top.
+- **Known defaults only.** A constant past those the recorded build sets is refused, since its default is unknown.
+- **The kit side.** `Candidate::specialized` builds a recorded pipeline with given constants, and `Candidate::spirv`
+  shares its body.
+- **The test shader.** `chain.comp` gains a `REPEAT` constant (the chain's length a multiple of `iterations`), and
+  the kit's variant-search test adds `#0=4` and `#1=2`.
+
+**Command:** `cargo nextest run -p vulkan-kernel-kit --features device-tests --no-capture -E 'test(/variant/)'`
+
+**Finding:**
+- **`#0=4`: +302.9% (+296.0..+310.0%).** Four times the chain reads as four times the time. The output is unchanged
+  (the kernel writes nothing either way), and the SPIR-V is the recorded one.
+- **`#1=2` is refused.** The build sets one constant.
+- **The other rows are as before.** The two STEP rows, identical builds, read -1.9% together: that's this run's drift
+  between the recorded build and its rebuilds, well inside the noise of the kernels the search is for.
+
+**Item 14 status:** both halves done. The measurement and the stream conversion went in with #1283; this adds the
+search over constants.

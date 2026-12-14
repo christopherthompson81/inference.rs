@@ -131,7 +131,26 @@ impl<'a> Candidate<'a> {
         name: impl Into<String>,
         spirv: &'static [u8],
     ) -> Result<Self> {
-        let pipeline = bench.build(recorded.spec().with_spirv(spirv))?;
+        Self::built(bench, recorded.spec().with_spirv(spirv), name)
+    }
+
+    /// [`Self::spirv`] with its specialization constants 0, 1, ... set to `constants`.
+    pub fn specialized(
+        bench: &Bench,
+        recorded: &crate::record::Recorded,
+        name: impl Into<String>,
+        spirv: &'static [u8],
+        constants: &'static [u32],
+    ) -> Result<Self> {
+        Self::built(
+            bench,
+            recorded.spec().with_spirv(spirv).constants(constants),
+            name,
+        )
+    }
+
+    fn built(bench: &Bench, spec: PipelineSpec, name: impl Into<String>) -> Result<Self> {
+        let pipeline = bench.build(spec)?;
         Ok(Self::new(name, move |r, replaying| {
             let handles: Vec<_> = replaying.buffers.iter().map(|b| b.buffer).collect();
             pipeline.dispatch(r, &handles, replaying.push, replaying.groups);
