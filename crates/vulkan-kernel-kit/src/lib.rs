@@ -41,7 +41,7 @@ pub use device::{
 #[cfg(feature = "bench")]
 pub use diagnose::{Compute, Diagnosis, PROBES, Subject};
 #[cfg(feature = "bench")]
-pub use harness::{Check, Compare, Comparison, Outcome, Rep, Variant};
+pub use harness::{Check, Compare, Comparison, Outcome, Ratio, Rep, Variant, paired_ratio};
 pub use host_event::HostEvent;
 pub use memory::{
     Batch, Bound, Buffer, EXACT_RESERVE_BYTES, ImportedMemory, MAX_BINDING_BYTES, PendingRead,

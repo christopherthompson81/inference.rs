@@ -14,7 +14,10 @@ pub const PROBES: [(&str, &str); 3] = [
     ("writes", "PROBE_NO_Y"),
 ];
 
-const ROUNDS: usize = 3;
+// alternated rounds: under 5 a 95% interval on a probe's paired ratio is too wide to read (t at 2 degrees is 4.3)
+const ROUNDS: usize = 5;
+// the build's rounds spread past this share of its median: a round ran off the others (a clock still ramping)
+const NOISY_SPREAD: f64 = 0.2;
 // achieved share of the read roofline from which a kernel is bandwidth bound, and of its unit's peak compute bound
 const MEMORY_BOUND: f64 = 0.75;
 const COMPUTE_BOUND: f64 = 0.75;
@@ -48,6 +51,10 @@ pub struct Diagnosis {
     pub compute: Option<Compute>,
     /// Each probe's name and GPU nanoseconds.
     pub probes: Vec<(&'static str, f64)>,
+    /// Each probe's time over the build's, round by round, with its 95% interval (in `probes`' order).
+    pub probe_ratios: Vec<Option<crate::Ratio>>,
+    /// The build's samples' range as a share of its median, over the rounds.
+    pub spread: f64,
     pub verdict: String,
     /// What makes its timings untrustworthy (a slowed or idle clock right after one).
     pub problems: Vec<String>,
@@ -158,6 +165,8 @@ impl Diagnosis {
             read_gbps,
             compute,
             probes,
+            probe_ratios: Vec::new(),
+            spread: 0.0,
             verdict,
             problems: Vec::new(),
             grid: None,
@@ -210,13 +219,19 @@ impl std::fmt::Display for Diagnosis {
                 c.peak_tflops
             )?;
         }
-        for (name, ns) in &self.probes {
-            write!(
-                f,
-                "; no {name} {:.2} us ({:+.0}%)",
-                ns / 1e3,
-                100.0 * (ns / self.ns - 1.0)
-            )?;
+        if self.spread > 0.0 {
+            write!(f, ", spread {:.1}%", 100.0 * self.spread)?;
+        }
+        for (i, (name, ns)) in self.probes.iter().enumerate() {
+            match self.probe_ratios.get(i).copied().flatten() {
+                Some(ratio) => write!(f, "; no {name} {:.2} us {}", ns / 1e3, ratio.percent())?,
+                None => write!(
+                    f,
+                    "; no {name} {:.2} us ({:+.0}%)",
+                    ns / 1e3,
+                    100.0 * (ns / self.ns - 1.0)
+                )?,
+            }
         }
         if let Some(grid) = &self.grid {
             write!(
@@ -345,6 +360,18 @@ impl Bench {
             v.sort_by(f64::total_cmp);
             v[v.len() / 2]
         };
+        let probe_ratios = times[1..]
+            .iter()
+            .map(|t| crate::paired_ratio(t, &times[0]))
+            .collect();
+        let spread = {
+            let (lo, hi) = times[0]
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &t| {
+                    (lo.min(t), hi.max(t))
+                });
+            (hi - lo) / median(&mut times[0].clone())
+        };
         let ns = median(&mut times[0]);
         let probes = builds
             .iter()
@@ -372,6 +399,15 @@ impl Bench {
             compute,
             probes,
         );
+        diagnosis.probe_ratios = probe_ratios;
+        diagnosis.spread = spread;
+        if spread > NOISY_SPREAD {
+            problems.push(format!(
+                "its rounds spread {:.0}% of its median: a round ran off the others, and the probes' intervals say \
+                 how far to trust them",
+                100.0 * spread
+            ));
+        }
         if read_share > PAST_ROOFLINE {
             problems.push(format!(
                 "it reads at {:.0}% of the measured read roofline ({:.0} GB/s): the roofline was measured slow",
