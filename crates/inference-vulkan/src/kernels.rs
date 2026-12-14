@@ -5050,6 +5050,61 @@ mod tests {
         Ok(())
     }
 
+    // GLU decode matvecs of each block type through the op at FFN shapes from narrow to wide (hidden 2048 to 5120),
+    // for a variant search under the kit's recorder: run with VULKAN_KIT_RECORD set, then search the records
+    #[test]
+    #[ignore = "benchmark"]
+    fn record_glu_matvec_shapes() -> Result<()> {
+        const SHAPES: [(usize, usize); 4] =
+            [(6144, 2048), (9728, 2560), (15360, 3840), (13824, 5120)];
+        const TYPES: [BlockType; 3] = [BlockType::Q4_0, BlockType::Q4K, BlockType::IQ4XS];
+        const DISPATCHES: usize = 64;
+        let Ok(context) = Context::new() else {
+            return Ok(());
+        };
+        for ty in TYPES {
+            for (rows, cols) in SHAPES {
+                let mut host = vec![0u8; len(ty, 2 * rows, cols)];
+                finite_weights(ty, &mut host, 2 * rows, cols);
+                let half = len(ty, rows, cols);
+                let gate: Arc<dyn Bound> =
+                    Arc::new(Buffer::with_bytes(context.device(), &host[..half])?);
+                let up: Arc<dyn Bound> =
+                    Arc::new(Buffer::with_bytes(context.device(), &host[half..])?);
+                let xs = Arc::new(Buffer::with_f32(context.device(), &test_rows(1, cols))?);
+                let scratch = Arc::new(Buffer::new(
+                    context.device(),
+                    MatVec::scratch_bytes(1, cols, false),
+                )?);
+                let y = Arc::new(Buffer::new(context.device(), rows * 4)?);
+                let op = GluMatVec {
+                    ty,
+                    gate: &gate,
+                    up: &up,
+                    act: crate::MapOp::SiluMul,
+                    scales: GLU_UNSCALED,
+                    rows,
+                    cols,
+                    x: &xs,
+                    x_offset: 0,
+                    y: &y,
+                    x_rows: 1,
+                    scratch: &scratch,
+                    residual: false,
+                };
+                context.submit(|r| {
+                    for _ in 0..DISPATCHES {
+                        r.glu_mat_vec(&op)?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        context.device().synchronize()?;
+        crate::kit::flush_recording();
+        Ok(())
+    }
+
     // every GLU decode matvec build (glu_mat_vecs_*), through the op: plain and unrolled (2+ rows), residual rows on and
     // off; Q8_0's int8-output builds (no residuals) also by the Q8_0 matvec that reads their blocks next, which must
     // give what it gives over the output quantized afresh, bit for bit

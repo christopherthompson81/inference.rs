@@ -1919,3 +1919,65 @@ search_a_recordings_variants`.
   list, which destroy and the statistics share.
 
 **Next:** local CI. The 128-thread GLU matvec goes to a decode A/B when kernel work resumes.
+
+## Run 53 - 2026-12-14 12:11
+
+**Question:** is Run 52's lead real? The variant search had the Q4_0 GLU matvec (`glu_mat_vecs_q4_0`) at
+`MATVEC_THREADS=128` 2.2% faster than the shipped 64, on Gemma 4 12B's recorded shape (15360 x 3840).
+
+**Command:** two CLI builds, master and master with `#define MATVEC_THREADS 128` in `mul_mat_vecs_glu_q4_0.comp`.
+- **Per-kernel time:** `VULKAN_KIT_PROFILE=1 inference bench --vulkan --format gguf -m gemma-4-12b-qat -f
+  gemma-4-12b-it-qat-q4_0.gguf --prompt-len 512 --gen-len 256`, the builds alternated 64, 128, 64, 128.
+- **Whole run:** `scripts/ab_bench.py` with 4 to 10 pairs on the same command, without the profiler.
+
+**Finding:**
+- **Per-kernel time (the decision):**
+
+  | Run | 64 threads | 128 threads |
+  |---|---|---|
+  | First | 79.92 us | 78.44 us |
+  | Second | 79.98 us | 78.40 us |
+
+  That's -1.9%, the same in both alternations. Each run had 36720 dispatches (all decode), and the GLU's total fell
+  from 2935 to 2880 ms.
+- **Whole-run A/B:** decode -0.3% +-1.4% (99%) over 10 pairs, with B ahead in 5 of 10. It didn't settle at +-0.5%.
+  The expected gain is 1.5 us on each of 48 layers, about 0.5% of a 14.5 ms token. That is below the A/B's
+  resolution, and 3090 decode sits at the power cap. The A/B doesn't contradict the kernel time.
+- **Correctness:** the every-build GLU test passes, and the replay showed no output difference with pattern weights.
+- **Not shipped:** Run 54 found 128 threads loses at narrower widths.
+
+**Next:** the same search on the other GLU types (the Q4_K and IQ4 families in the Qwen recipes) when there's a
+recording of a model that runs them.
+
+## Run 54 - 2026-12-14 12:28
+
+**Question:** does Run 53's 128-thread Q4_0 GLU hold at other model widths? With fewer 32-value blocks per row than
+threads, part of each workgroup has nothing to do. The same search covered the Q4_K and IQ4_XS GLUs.
+
+**Command:**
+1. Recorded the op at four FFN shapes, hidden 2048 to 5120: `VULKAN_KIT_RECORD=<dir> cargo test -p inference-vulkan
+   --features vulkan --lib -- --ignored record_glu_matvec_shapes` (the new ignored bench).
+2. Searched `MATVEC_THREADS=64,128` on each record alone with `search_a_recordings_variants`, pattern fill.
+
+The Q4_0 records came from the branch build, so their shipped baseline is 128. Q4_K and IQ4_XS ship 64.
+
+**Finding:** each value is time against the shipped build.
+
+| Type, shape | 64 threads | 128 threads |
+|---|---|---|
+| Q4_0, 6144 x 2048 | **-16.4%** (-18.3..-14.4) | shipped |
+| Q4_0, 9728 x 2560 | **-5.4%** (-5.9..-4.9) | shipped |
+| Q4_0, 15360 x 3840 | +1.0% (+0.4..+1.7) | shipped |
+| Q4_0, 13824 x 5120 | +0.5% (-6.0..+7.5) | shipped |
+| Q4_K, 2048 to 5120 | shipped | +5% to +34% |
+| IQ4_XS, 2048 to 5120 | shipped | +9% to +36% |
+
+- **The shape risk is real.** 128 threads helps Q4_0 only at Gemma's 3840 width, by about 1-2%, and costs 16% at
+  2048 and 5% at 2560: half or more of each workgroup has no block.
+- **At 5120, Q4_0 is a tie.** The 128 rebuild read +6.8% against its identical shipped self (7 of 9 rounds kept),
+  which is that shape's noise.
+- **Q4_K and IQ4_XS lose at every width.** Their 128-thread builds also gave different words (relative to 3.8e-3, a
+  different summation order with pattern weights).
+
+**Decision:** drop the 128-thread Q4_0 GLU. A 1-2% kernel gain at one width doesn't pay for a 16% loss at another,
+and choosing threads by width needs a second build for a 0.5% decode effect.
