@@ -720,3 +720,45 @@ Speed (4096 prompt; decode 128, alternating pairs), default against `--residual-
 Reading: as Runs 23-26: CUDA trades 31% of prefill and 4.5% of decode for 0.133 -> 0.0076; Vulkan 10% of decode
 (prefill untouched: its prompt matmuls take f16 activations). The fattn f32-sums gate widening (Run 20) is reverted:
 5.6-6x slower at head 512 for 0.013 of the distance; the f32 attention port of Vulkan's design is its own work.
+
+## Run 28 - 2026-12-13 23:05
+
+**Question:** why Gemma 4 12B q4_0's Vulkan prompt KLD against `base1k_f32cache.bin` reads 0.00873 on master
+(1692bb470), against Run 27's 0.00513, while CUDA's reproduces Run 27's 0.00763 exactly.
+
+**Bisect** (`git bisect run`, each step `build_cli.sh cuda,vulkan` and `quantize kld --resident --device vulkan:0
+--pa-cache-type auto`, good below 0.0065): 0bc72d563 (#1249) and 2f3569137 (#1250) read 0.00513, 9105d6235 (#1251) and
+37e9eddee (#1254) 0.00873. First bad: #1251, split K of small-grid dense cm2 prompt matmuls. Its notes measured speed
+and determinism, no KLD. Master with the split forced off (temporary `TEMP_NO_SPLIT`): 0.00513 again.
+
+**What splits:** only Gemma's K/V projections on 512-row prompt chunks, both Q4_0: 2048x3840 in 2 splits (K 2048) and
+512x3840 in 8 (K 512). Temporary op-level probe at those shapes and 1024 tokens against an f64 product: mean relative
+error 4.74e-6 split, 4.73e-6 unsplit; worst 1.97e-5 / 2.00e-5. The split is as precise as the single pass (f32 sums,
+f32 partials added in order).
+
+**Is 0.0087 noise?** Precision-neutral perturbations (temporary `TEMP_FORCE_K`), same base:
+
+| change | mean KLD | median | p99 | same top |
+|---|---|---|---|---|
+| unsplit (Run 27's kernels) | 0.00513 | 0.00005 | 0.0466 | 98.83% |
+| shipped #1251 (K/V at K 2048 and 512) | 0.00873 | 0.00006 | 0.1014 | 98.34% |
+| every dense matmul split, K 1920 / 1280 / 768 / 256 | 0.0066 / 0.0058 / 0.0053 / 0.0060 | 0.00005-6 | 0.048-0.058 | 98.57-98.75% |
+| K/V split only, K 2048 / 1024 / 1280 / 768 / 512 | 0.0048 / 0.0128 / 0.0057 / 0.0033 / 0.0062 | 0.00005 | 0.022-0.194 | 98.22-99.05% |
+| K/V split only, K 1024 again / 1536 / 1792 / 256 | 0.0128 / 0.0070 / 0.0133 / 0.0058 | 0.00004-5 | 0.052-0.219 | 98.14-98.69% |
+| K/V through the split path, one split (K 3840, control) | 0.00513 | 0.00005 | 0.0466 | 98.83% |
+
+K 1024 looked like the odd one out at first; checked before calling it noise. The probe again, every row and every
+fifth token at 512 tokens: mean relative error 4.853e-6 (K 1024), 4.854e-6 (2048), 4.853e-6 (512), 4.857e-6 unsplit,
+worst 2.6-2.9e-5 for all. K 1024 repeats exactly (deterministic), and K 1792 lands beside it (0.0133). Ten draws
+spread 0.0033-0.0133 with no gap; the one-split control through the same path gives back 0.00513.
+
+- K/V rounding moves the mean KLD from 0.0033 to 0.0133 (4x) and p99 10x with the median fixed at 5e-5: the mean is a
+  handful of positions where Gemma amplifies rounding (Run 21's layer dumps: rows 261, 362, 370, 404 blowing up past
+  layer 22). Shipped 0.0087 is one draw inside that spread, not a precision loss. Nothing to revert.
+- The base was written by the unsplit kernels (f32 cache), so 0.00513 was one draw too, with no claim to be the floor.
+- Consequence for Runs 22-27: single-run differences below ~2x in Gemma 4's mean KLD (Vulkan 0.0051 vs CUDA 0.0053,
+  residual variants 0.0072-0.0079, Marlin 0.0082) are inside this noise. The large ones (0.06-0.23 down to ~0.007)
+  stand.
+
+**Next:** for Gemma 4, compare means across a few precision-neutral draws, or read the median and same-top (stable
+here); a `quantize kld` option to report a trimmed mean or the top positions' share would make this visible per run.
