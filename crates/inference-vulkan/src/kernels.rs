@@ -5245,6 +5245,476 @@ mod tests {
         Ok(())
     }
 
+    // an E4M3 byte's value (sign bit clear)
+    fn e4m3(byte: u8) -> f32 {
+        let (e, m) = (i32::from(byte >> 3 & 0xf), f32::from(byte & 7));
+        if e == 0 {
+            m / 8.0 * 2f32.powi(-6)
+        } else {
+            (1.0 + m / 8.0) * 2f32.powi(e - 7)
+        }
+    }
+
+    // a quantized cache row's values as stored (the op attends in the rotated space; its caller rotates the query in and
+    // the output out), from kv_quant's format: 2..8 bits a value on a midpoint grid of each 32-value group's f16
+    // scale, or NVFP4 (E2M1 codes, an E4M3 scale a 16)
+    fn quant_row_values(row: &[u8], head: usize, bits: u32) -> Vec<f32> {
+        if bits == ops::NVFP4_BITS {
+            const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+            return (0..head)
+                .map(|i| {
+                    let code = row[i / 2] >> (4 * (i % 2)) & 0xf;
+                    let v = E2M1[usize::from(code & 7)] * e4m3(row[head / 2 + i / 16]);
+                    if code & 8 != 0 { -v } else { v }
+                })
+                .collect();
+        }
+        let bits = bits as usize;
+        let mid = (1u32 << (bits - 1)) as f32;
+        let data = head * bits / 8;
+        let mut values = Vec::with_capacity(head);
+        for g in 0..head / 32 {
+            let scale =
+                half::f16::from_le_bytes([row[data + 2 * g], row[data + 2 * g + 1]]).to_f32();
+            values.extend((0..32).map(|i| {
+                let at = g * 32 * bits + i * bits;
+                let code = (at..at + bits)
+                    .map(|b| u32::from(row[b / 8] >> (b % 8) & 1) << (b - at))
+                    .sum::<u32>() as f32;
+                (code + 0.5 - mid) / mid * scale
+            }));
+        }
+        values
+    }
+
+    // a paged cache of `blocks` blocks filled on the host in the layout its shape reads, and the values its every
+    // (block, kv head, position) row holds: vLLM's f32 and f16 layouts (keys x-interleaved), or quantized rows
+    fn test_cache(
+        context: &Arc<Context>,
+        shape: &ops::CacheShape,
+        blocks: usize,
+        bits: Option<u32>,
+        keys: bool,
+    ) -> Result<(Arc<Buffer>, Vec<f32>)> {
+        let (kv, head, block) = (shape.kv_heads, shape.head_size, shape.block_size);
+        let rows = blocks * kv * block;
+        let mut state = if keys {
+            0x9e37_79b9_7f4a_7c15u64
+        } else {
+            0x2545_f491_4f6c_dd1d
+        };
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let Some(bits) = bits else {
+            let values: Vec<f32> = (0..rows * head)
+                .map(|_| {
+                    let v = (next() % 2001) as f32 / 1000.0 - 1.0;
+                    if shape.f16 {
+                        half::f16::from_f32(v).to_f32()
+                    } else {
+                        v
+                    }
+                })
+                .collect();
+            let x = shape.x;
+            let mut cache = vec![0f32; rows * head];
+            for (r, row) in values.chunks(head).enumerate() {
+                let (bk, pos) = (r / block, r % block);
+                for (d, &v) in row.iter().enumerate() {
+                    // keys (blocks, kv, head / x, block, x), values (blocks, kv, head, block)
+                    let at = if keys {
+                        ((bk * head / x + d / x) * block + pos) * x + d % x
+                    } else {
+                        (bk * head + d) * block + pos
+                    };
+                    cache[at] = v;
+                }
+            }
+            let bytes: Vec<u8> = if shape.f16 {
+                cache
+                    .iter()
+                    .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+                    .collect()
+            } else {
+                cache.iter().flat_map(|v| v.to_le_bytes()).collect()
+            };
+            return Ok((
+                Arc::new(Buffer::with_bytes(context.device(), &bytes)?),
+                values,
+            ));
+        };
+        let nvfp4 = bits == ops::NVFP4_BITS;
+        let row_bytes = if nvfp4 {
+            head / 2 + head / 16
+        } else {
+            head * bits as usize / 8 + head / 16
+        };
+        let mut bytes = vec![0u8; rows * row_bytes];
+        let mut values = Vec::with_capacity(rows * head);
+        for row in bytes.chunks_mut(row_bytes) {
+            row.iter_mut().for_each(|b| *b = next() as u8);
+            if nvfp4 {
+                // scales of 2^-5 to 2^-2, values within 1.5 as the other caches' are
+                row[head / 2..]
+                    .iter_mut()
+                    .for_each(|b| *b = (2 + (*b % 4)) << 3 | (*b >> 5));
+            } else {
+                let data = head * bits as usize / 8;
+                for g in 0..head / 32 {
+                    let scale = half::f16::from_f32(0.25 + (next() % 1000) as f32 / 1000.0);
+                    row[data + 2 * g..][..2].copy_from_slice(&scale.to_le_bytes());
+                }
+            }
+            values.extend(quant_row_values(row, head, bits));
+        }
+        Ok((
+            Arc::new(Buffer::with_bytes(context.device(), &bytes)?),
+            values,
+        ))
+    }
+
+    // the worst error of an attention row's `got` against its f64 softmax over `rows` (key, value), as a share of the
+    // weighted absolute values it sums (NaN as infinite)
+    fn attention_error(q: &[f32], scale: f32, rows: &[(Vec<f32>, Vec<f32>)], got: &[f32]) -> f64 {
+        let scores: Vec<f64> = rows
+            .iter()
+            .map(|(k, _)| f64::from(scale) * dot(k, q).0)
+            .collect();
+        let top = scores.iter().copied().fold(f64::MIN, f64::max);
+        let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+        let sum: f64 = weights.iter().sum();
+        let mut worst = 0f64;
+        for (d, &g) in got.iter().enumerate() {
+            let (want, mass) =
+                weights
+                    .iter()
+                    .zip(rows)
+                    .fold((0f64, 0f64), |(acc, m), (w, (_, v))| {
+                        let x = w / sum * f64::from(v[d]);
+                        (acc + x, m + x.abs())
+                    });
+            let error = (f64::from(g) - want).abs() / mass.max(1e-3);
+            worst = if error.is_nan() {
+                f64::INFINITY
+            } else {
+                worst.max(error)
+            };
+        }
+        worst
+    }
+
+    // every paged decode build the op picks (paged_decode_*), over caches written on the host (f32, f16, 2..8-bit
+    // rotated and NVFP4 rows) and an f64 reference of their values: head sizes 64 to 512, one to 16 query heads a kv
+    // head, the stream and quant_rows builds at each positions-a-workgroup, whole contexts and windows
+    #[test]
+    fn every_decode_attention_build_matches_its_reference() -> Result<()> {
+        let Ok(context) = Context::new() else {
+            return Ok(());
+        };
+        const BLOCK: usize = 32;
+        const KV_HEADS: usize = 2;
+        const LENS: [usize; 2] = [300, 37];
+        // up to 3e-6 on the 3090, a 512-wide build (query and tiles staged as f16 to fit its shared memory) 2e-4; a break
+        // probe (twice the scale) 0.13+
+        const TOLERANCE: f64 = 1e-4;
+        const F16_STAGED_TOLERANCE: f64 = 5e-4;
+        // f16 caches of 256- and 512-wide heads always take the stream builds: the shapes it turns down these refuse too
+        const UNREACHABLE: [&str; 2] = ["paged_decode_h256_f16", "paged_decode_h512_f16"];
+        let max_context = LENS[0];
+        let max_blocks = max_context.div_ceil(BLOCK);
+        let blocks = LENS.len() * max_blocks;
+        // each sequence's blocks scattered: sequence s's block b at (b * 7 + s) % blocks
+        let table: Vec<u32> = (0..LENS.len())
+            .flat_map(|s| (0..max_blocks).map(move |b| ((b * 7 + s) % blocks) as u32))
+            .collect();
+        let tables = Arc::new(Buffer::with_bytes(context.device(), &u32_bytes(&table))?);
+        let lens: Vec<u32> = LENS.iter().map(|&l| l as u32).collect();
+        let lens = Arc::new(Buffer::with_bytes(context.device(), &u32_bytes(&lens))?);
+        let caches: [(bool, Option<(u32, u32)>); 6] = [
+            (false, None),
+            (true, None),
+            (true, Some((8, 8))),
+            (true, Some((4, 4))),
+            (true, Some((3, 5))),
+            (true, Some((ops::NVFP4_BITS, ops::NVFP4_BITS))),
+        ];
+        let mut picked = std::collections::BTreeSet::new();
+        let mut total = 0;
+        let mut differing = Vec::new();
+        for (f16, quant) in caches {
+            for head in [64, 128, 256, 512] {
+                let scale = 1.0 / (head as f32).sqrt();
+                let shape = ops::CacheShape {
+                    kv_heads: KV_HEADS,
+                    head_size: head,
+                    block_size: BLOCK,
+                    x: if f16 { 8 } else { 4 },
+                    f16,
+                    quant,
+                };
+                let (kc, keys) = test_cache(&context, &shape, blocks, quant.map(|q| q.0), true)?;
+                let (vc, values) = test_cache(&context, &shape, blocks, quant.map(|q| q.1), false)?;
+                for group in [1, 4, 8, 9, 16] {
+                    let heads = group * KV_HEADS;
+                    let qv: Vec<f32> = (0..LENS.len() * heads * head)
+                        .map(|i| ((i * 13 % 97) as f32 - 48.0) / 48.0)
+                        .collect();
+                    let q = Arc::new(Buffer::with_f32(context.device(), &qv)?);
+                    let partials = Arc::new(Buffer::new(
+                        context.device(),
+                        crate::PagedDecode::partials_bytes(LENS.len(), heads, head, max_context),
+                    )?);
+                    let out = Arc::new(Buffer::new(
+                        context.device(),
+                        LENS.len() * heads * head * 4,
+                    )?);
+                    for window in [None, Some(100)] {
+                        for chunk in [None, Some(16), Some(32), Some(64), Some(128)] {
+                            let op = crate::PagedDecode {
+                                shape,
+                                window,
+                                seqs: LENS.len(),
+                                heads,
+                                max_blocks,
+                                max_context,
+                                scale,
+                                q: (&q, 0),
+                                key_cache: &kc,
+                                value_cache: &vc,
+                                block_tables: (&tables, 0),
+                                context_lens: (&lens, 0),
+                                partials: &partials,
+                                out: &out,
+                            };
+                            let mut build = "";
+                            let run = context.submit(|r| {
+                                build = r.decode_plan(&op, chunk).pipeline.name();
+                                r.paged_decode_at(&op, chunk, None)
+                            });
+                            // a shape the op refuses, or an override no build of it takes
+                            if run.is_err() {
+                                continue;
+                            }
+                            picked.insert(build);
+                            total += 1;
+                            let got = out.read_f32()?;
+                            let mut worst = 0f64;
+                            for (seq, &len) in LENS.iter().enumerate() {
+                                let first = window.map_or(0, |w| len.saturating_sub(w));
+                                for h in 0..heads {
+                                    let kvh = h / group;
+                                    let qh = &qv[(seq * heads + h) * head..][..head];
+                                    let row = |cache: &[f32], p: usize| {
+                                        let bk = table[seq * max_blocks + p / BLOCK] as usize;
+                                        let at = ((bk * KV_HEADS + kvh) * BLOCK + p % BLOCK) * head;
+                                        cache[at..at + head].to_vec()
+                                    };
+                                    let rows: Vec<_> = (first..len)
+                                        .map(|p| (row(&keys, p), row(&values, p)))
+                                        .collect();
+                                    let got = &got[(seq * heads + h) * head..][..head];
+                                    worst = worst.max(attention_error(qh, scale, &rows, got));
+                                }
+                            }
+                            let tolerance = if head == 512 {
+                                F16_STAGED_TOLERANCE
+                            } else {
+                                TOLERANCE
+                            };
+                            if worst > tolerance {
+                                differing.push(format!(
+                                    "{build} (f16 {f16}, quant {quant:?}, head {head}, group {group}, window \
+                                     {window:?}, chunk {chunk:?}): error {worst:.3e}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // not a decode build: it combines every decode's chunks
+        picked.insert(context.kernels.paged_decode_reduce.name());
+        let missed = unpicked("paged_decode_", &picked);
+        eprintln!(
+            "{} decode attention builds over {total} runs",
+            picked.len() - 1
+        );
+        assert_eq!(missed, UNREACHABLE, "builds no shape picked");
+        assert!(
+            differing.is_empty(),
+            "builds off their reference: {differing:#?}"
+        );
+        Ok(())
+    }
+
+    // every paged prompt attention build (the cm2, KHR matrix-core and scalar families), under the default context and
+    // one with matrix cores off: 72 causal rows ending a 300-position context over caches written on the host (f32,
+    // f16, 2..8-bit rotated and NVFP4 rows), head sizes 64 to 512, one to 16 query heads a kv head, windows
+    #[test]
+    fn every_prompt_attention_build_matches_its_reference() -> Result<()> {
+        const BLOCK: usize = 32;
+        const KV_HEADS: usize = 2;
+        const ROWS: usize = 72;
+        const CONTEXT: usize = 300;
+        // every 9th row and the last checked: each workgroup's rows meet one
+        const CHECK_STEP: usize = 9;
+        // up to 2e-4 on the 3090 (the matrix-core builds' f16 tiles), a break probe (twice the scale) 0.078+
+        const TOLERANCE: f64 = 5e-4;
+        let max_blocks = CONTEXT.div_ceil(BLOCK);
+        let table: Vec<u32> = (0..max_blocks)
+            .map(|b| ((b * 7 + 3) % max_blocks) as u32)
+            .collect();
+        let caches: [(bool, Option<(u32, u32)>); 6] = [
+            (false, None),
+            (true, None),
+            (true, Some((8, 8))),
+            (true, Some((4, 4))),
+            (true, Some((3, 5))),
+            (true, Some((ops::NVFP4_BITS, ops::NVFP4_BITS))),
+        ];
+        let mut builds = std::collections::BTreeSet::new();
+        let mut picked = std::collections::BTreeSet::new();
+        let mut total = 0;
+        let mut differing = Vec::new();
+        for mode in [crate::MatrixCores::Default, crate::MatrixCores::Off] {
+            let Ok(context) = Context::with_matrix_cores(mode) else {
+                return Ok(());
+            };
+            builds.extend(
+                Kernels::NAMES
+                    .iter()
+                    .copied()
+                    .filter(|n| n.starts_with("paged_prefill")),
+            );
+            if let Some(coop) = context.coop.as_deref() {
+                builds.extend(coop.paged_prefill.iter().map(Pipeline::name));
+                // the cm2 set's third and fourth builds are QSA's gathered rows
+                if let Some(cm2) = &coop.paged_prefill_cm2 {
+                    builds.extend([0, 1, 4, 5].map(|i| cm2[i].name()));
+                }
+            }
+            let tables = Arc::new(Buffer::with_bytes(context.device(), &u32_bytes(&table))?);
+            for (f16, quant) in caches {
+                for head in [64, 128, 256, 512] {
+                    let scale = 1.0 / (head as f32).sqrt();
+                    let shape = ops::CacheShape {
+                        kv_heads: KV_HEADS,
+                        head_size: head,
+                        block_size: BLOCK,
+                        x: if f16 { 8 } else { 4 },
+                        f16,
+                        quant,
+                    };
+                    let (kc, keys) =
+                        test_cache(&context, &shape, max_blocks, quant.map(|q| q.0), true)?;
+                    let (vc, values) =
+                        test_cache(&context, &shape, max_blocks, quant.map(|q| q.1), false)?;
+                    for group in [1, 4, 8, 16] {
+                        let heads = group * KV_HEADS;
+                        let qv: Vec<f32> = (0..ROWS * heads * head)
+                            .map(|i| ((i * 13 % 97) as f32 - 48.0) / 48.0)
+                            .collect();
+                        let q = Arc::new(Buffer::with_f32(context.device(), &qv)?);
+                        let partials = Arc::new(Buffer::new(
+                            context.device(),
+                            crate::PagedPrefill::partials_bytes(ROWS, heads, head, CONTEXT),
+                        )?);
+                        let out = Arc::new(Buffer::new(context.device(), ROWS * heads * head * 4)?);
+                        for window in [None, Some(100)] {
+                            let op = crate::PagedPrefill {
+                                shape,
+                                window,
+                                rows: ROWS,
+                                heads,
+                                context: CONTEXT,
+                                scale,
+                                q: (&q, 0),
+                                key_cache: &kc,
+                                value_cache: &vc,
+                                block_table: (&tables, 0),
+                                partials: &partials,
+                                out: (&out, 0),
+                                keep: None,
+                            };
+                            // the op's build, then a KHR matrix-core one in place of a cm2 one (other GPUs take it)
+                            let khr = context.submit(|r| {
+                                let cm2 = context
+                                    .coop
+                                    .as_deref()
+                                    .and_then(|coop| coop.paged_prefill_cm2(shape));
+                                Ok(cm2
+                                    .and(r.prefill_cm(shape, group))
+                                    .map(|(p, rows)| (p.name(), rows)))
+                            })?;
+                            // the recorder's borrow ends with the submit: the build again by name
+                            let khr = khr.and_then(|(name, rows)| {
+                                let coop = context.coop.as_deref()?;
+                                let build = coop.paged_prefill.iter().find(|p| p.name() == name)?;
+                                Some((build, rows))
+                            });
+                            for variant in [None].into_iter().chain(khr.map(Some)) {
+                                let mut build = "";
+                                let run = context.submit(|r| {
+                                    build = r.prefill_build(shape, group, variant).0.name();
+                                    r.paged_prefill_on(&op, variant)
+                                });
+                                // a shape no build of this context takes
+                                if run.is_err() {
+                                    continue;
+                                }
+                                picked.insert(build);
+                                total += 1;
+                                let got = out.read_f32()?;
+                                let mut worst = 0f64;
+                                for r in (0..ROWS).step_by(CHECK_STEP).chain([ROWS - 1]) {
+                                    let len = CONTEXT - ROWS + r + 1;
+                                    let first = window.map_or(0, |w| len.saturating_sub(w));
+                                    for h in 0..heads {
+                                        let kvh = h / group;
+                                        let row = |cache: &[f32], p: usize| {
+                                            let bk = table[p / BLOCK] as usize;
+                                            let at =
+                                                ((bk * KV_HEADS + kvh) * BLOCK + p % BLOCK) * head;
+                                            cache[at..at + head].to_vec()
+                                        };
+                                        let rows: Vec<_> = (first..len)
+                                            .map(|p| (row(&keys, p), row(&values, p)))
+                                            .collect();
+                                        let at = (r * heads + h) * head;
+                                        worst = worst.max(attention_error(
+                                            &qv[at..][..head],
+                                            scale,
+                                            &rows,
+                                            &got[at..][..head],
+                                        ));
+                                    }
+                                }
+                                if worst > TOLERANCE {
+                                    differing.push(format!(
+                                    "{build} (f16 {f16}, quant {quant:?}, head {head}, group {group}, window \
+                                     {window:?}): error {worst:.3e}"
+                                ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let missed: Vec<_> = builds.difference(&picked).collect();
+        eprintln!("{} prompt attention builds over {total} runs", picked.len());
+        assert!(missed.is_empty(), "builds no shape picked: {missed:?}");
+        assert!(
+            differing.is_empty(),
+            "builds off their reference: {differing:#?}"
+        );
+        Ok(())
+    }
+
     // Qwen4's 2K-prompt expert matmuls (256 experts, 16384 routes, uneven) on the cm2 builds: their f16 sums as shipped
     // against the same sources summing in f32 (`F32_ACC`, as the dense builds do), the four tile widths a repetition,
     // alternated and checked
