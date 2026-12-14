@@ -1691,3 +1691,27 @@ prompt's expert matmuls on NVIDIA, Qwen4's included.
 
 **Verdict:** keep f16 sums for the cm2 expert builds; the test holds them to their own tolerance (Run 46). The bench
 stays for a later shape or model where the K grows.
+
+## Run 48 - 2026-12-14 06:44
+
+**Question:** local CI slowed sharply after Run 47. Is the kit's pipeline cache (171 MB in `~/.cache/inference-rs/vulkan/`)
+the cause?
+
+**Finding:**
+- **Not the slowdown:** that was a rebuild. Run 47's temporary shader edit, and its revert, each reran inference-vulkan's
+  build script, which rebuilt it and every crate above it in each CI mode's profile. The suites themselves ran at their
+  usual times (Vulkan 58.6 s).
+- **Why the cache grows:** a driver keeps every entry it loads, and the kit writes the whole cache back whenever it
+  grew. Every shader edit and every bench variant (diagnose probes, the f32-sum builds) has added entries no later
+  build reads.
+- **Its cost**, one Vulkan test process (`a_gated_norms_blocks_match_quantizing_its_output`):
+
+| cache | test time | file |
+|---|---|---|
+| 171 MB | 0.55-0.60 s | 171 MB |
+| none (first run) | 8.8 s | written: 12.8 MB |
+| 12.8 MB | 0.33-0.42 s | 12.8 MB |
+
+**Change:** a cache file past 64 MiB (5x a full set) is not loaded. That process compiles what it uses (~9 s, once)
+and writes back only those pipelines, so the file stays bounded without tracking entries. With the 171 MB file back in
+place, the first test ran 6.6 s and wrote 12.8 MB; the next ran 0.40 s.

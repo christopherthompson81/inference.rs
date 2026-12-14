@@ -28,6 +28,10 @@ pub struct Pipeline {
 
 // VkPipelineCacheHeaderVersionOne: header length, version, vendor, device (u32 each), then the cache UUID
 const CACHE_HEADER_BYTES: usize = 16 + vk::UUID_SIZE;
+// a cache file past this is not loaded, so the next run writes back only the pipelines it built: a driver keeps every
+// entry it loads, and each shader edit or bench variant adds one no later build reads (a 3090's full set is ~13 MB; a
+// dev cache had grown to 171 MB, 0.2 s more each process to read)
+const MAX_CACHE_BYTES: usize = 64 << 20;
 
 #[cfg(feature = "bench")]
 thread_local! {
@@ -140,10 +144,11 @@ pub(crate) fn user_cache() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
 }
 
-// whether `data` is a cache this device and driver wrote: drivers need not check a foreign one
-fn header_matches(data: &[u8], properties: &vk::PhysicalDeviceProperties) -> bool {
+// whether to load `data`: a cache this device and driver wrote (drivers need not check a foreign one), under the cap
+fn loadable(data: &[u8], properties: &vk::PhysicalDeviceProperties) -> bool {
     let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().expect("4 bytes"));
     data.len() >= CACHE_HEADER_BYTES
+        && data.len() <= MAX_CACHE_BYTES
         && word(0) as usize >= CACHE_HEADER_BYTES
         && word(4) == vk::PipelineCacheHeaderVersion::ONE.as_raw() as u32
         && word(8) == properties.vendor_id
@@ -169,7 +174,7 @@ impl PipelineCache {
         let data = path
             .as_ref()
             .and_then(|path| std::fs::read(path).ok())
-            .filter(|data| header_matches(data, properties))
+            .filter(|data| loadable(data, properties))
             .unwrap_or_default();
         // SAFETY: the create info and its data outlive the call
         let cache = unsafe {
@@ -653,5 +658,43 @@ impl Pipeline {
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::{CACHE_HEADER_BYTES, MAX_CACHE_BYTES, loadable};
+    use ash::vk;
+
+    // a cache this device's driver wrote loads up to the cap; past it, or another device's, it does not
+    #[test]
+    fn a_cache_loads_when_it_is_this_devices_and_under_the_cap() {
+        let properties = vk::PhysicalDeviceProperties {
+            vendor_id: 0x10de,
+            device_id: 0x2204,
+            pipeline_cache_uuid: [7; vk::UUID_SIZE],
+            ..Default::default()
+        };
+        let mut data = Vec::new();
+        for word in [
+            CACHE_HEADER_BYTES as u32,
+            vk::PipelineCacheHeaderVersion::ONE.as_raw() as u32,
+            properties.vendor_id,
+            properties.device_id,
+        ] {
+            data.extend(word.to_le_bytes());
+        }
+        data.extend(properties.pipeline_cache_uuid);
+        assert!(loadable(&data, &properties));
+        data.resize(MAX_CACHE_BYTES, 0);
+        assert!(loadable(&data, &properties));
+        data.push(0);
+        assert!(!loadable(&data, &properties));
+        data.truncate(CACHE_HEADER_BYTES);
+        let other = vk::PhysicalDeviceProperties {
+            device_id: 0x2208,
+            ..properties
+        };
+        assert!(!loadable(&data, &other));
     }
 }
