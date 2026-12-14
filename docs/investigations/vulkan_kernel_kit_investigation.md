@@ -1585,3 +1585,39 @@ deltas with no spread at all. Run 42's probe deltas (+7%, -1%, +6%) could not be
 
 **Next:** a longer warm-up (until two timed repetitions agree) would remove the first-subject ramp; not needed while
 the intervals report it.
+
+## Run 45 - 2026-12-14 06:05
+
+**Question:** #1247's "a test helper running every build of a kernel family against a reference, reporting the builds
+that differ". The prompt-matmul reference tests go through `mat_vec`, so they check only the build the dispatcher picks
+for each shape on the device at hand. On the 3090 that leaves, for one, cm2's Q8_0 build (int8 takes Q8_0 since
+#1261), and every KHR 64- and 128-tile build (cm2 takes their shapes).
+
+**Change:**
+- `every_build(builds, tolerance, run)`: each build's worst error, every build past the tolerance (or failing to run)
+  named with its error, in one report.
+- `PromptMatmul` covers all five dense families: cm2, int8, KHR 64-tile, KHR 128-tile, scalar tiles, each with its own
+  activations (f16 or q8_1), push words, bindings and tiles. Its f64 reference is now taken over the weights the
+  device's `embed` gather dequantizes (checked against the CPU's in inference-tensor), so it reads every block type,
+  not only Q8_0/Q4_0/Q5_0. `finite_weights` keeps every type's scales finite and small.
+- `every_prompt_matmul_build_matches_its_reference` (in the `--vulkan` suite): every build the context holds, each
+  family by each block type, dispatched directly at 320 x 2048 x 200 tokens (partial tiles of rows and tokens).
+
+**Command:** `cargo nextest run ... -E 'test(/every_prompt_matmul_build/)'`, then with every build told half its K (a
+break probe).
+
+**Finding:** 55 builds on the 3090 (cm2 9 types, int8 Q8_0, the KHR tiles and the scalar tiles 15 each), all within
+tolerance:
+
+| family | worst error (type) | tolerance |
+|---|---|---|
+| cm2 | 3.6e-5 (Q6K) | 2e-4 |
+| KHR 64 / 128 | 6.7e-5 (NVFP4) | 2e-4 |
+| int8 | 2.7e-4 (Q8_0) | 2e-3 |
+| scalar tiles | 7.7e-4 (NVFP4) | 2e-3 |
+
+The half-K probe fails all 55, the closest at 4.7e-2. No build differs today. The test runs the builds no dispatcher
+path reaches on this device, which before this ran only on the devices whose dispatch picks them.
+
+**Next:** the expert (`moe_*`) builds, which need routing tables in the fixture; then the same helper over the
+attention and matvec families.

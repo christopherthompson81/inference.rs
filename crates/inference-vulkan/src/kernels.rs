@@ -3824,21 +3824,74 @@ mod tests {
     // a check compares every this-many rows and tokens (and the last of each) with the f64 product
     const PROMPT_CHECK_STEP: usize = 37;
     // largest error a build may show against the f64 product, as a share of the output's absolute mass: measured
-    // 2-4e-5 (cm2, f16 activations) and 3-5e-4 (int8 activations) on the 3090, a break probe ~0.1
+    // up to 7e-5 (f16 activations) and 8e-4 (int8 activations, the scalar tiles' NVFP4) on the 3090, a break probe 0.05+
     const CM2_PROMPT_TOLERANCE: f64 = 2e-4;
     const INT8_PROMPT_TOLERANCE: f64 = 2e-3;
+    // an MXFP4 block's E8M0 scale byte: 2^-7, small and finite as `weights`' f16 scales are
+    const MXFP4_SCALE: u8 = 120;
 
-    // which prompt-matmul kernels: the f16 cooperative-matrix-2 build (mul_mm_cm2) or the int8 matrix-core one
-    // (mul_mmq_cm), each with its activations prepared as the op prepares them
+    // which prompt-matmul kernels, each with its activations prepared as the op prepares them: f16 for the
+    // cooperative-matrix-2 build (mul_mm_cm2) and the KHR matrix-core tiles (mul_mmc 64, mul_mmcl 128), int8 for the
+    // int8 matrix-core build (mul_mmq_cm) and the scalar tiles (mul_mm)
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum PromptFamily {
         Cm2,
         Int8,
+        Khr64,
+        Khr128,
+        Tiles,
+    }
+
+    impl PromptFamily {
+        const ALL: [Self; 5] = [
+            Self::Cm2,
+            Self::Int8,
+            Self::Khr64,
+            Self::Khr128,
+            Self::Tiles,
+        ];
+
+        fn int8_activations(self) -> bool {
+            matches!(self, Self::Int8 | Self::Tiles)
+        }
+
+        // the build the context holds for `ty`, where it holds one
+        fn shipped(self, context: &Context, ty: BlockType) -> Option<&Pipeline> {
+            let coop = context.coop.as_deref();
+            match self {
+                Self::Cm2 => coop?.mul_mm_cm2[ty as usize].as_ref(),
+                Self::Int8 => coop?.mul_mmq_cm(ty),
+                Self::Khr64 => Some(coop?.mul_mmc(ty)),
+                Self::Khr128 => Some(coop?.mul_mmcl(ty)),
+                Self::Tiles => Some(context.kernels.mul_mm(ty)),
+            }
+        }
+    }
+
+    // `matvec_weights`, with every block type's scales finite and small: Q4_1/Q5_1/Q5K's second f16, Q3K's trailing d,
+    // MXFP4's exponent byte
+    fn finite_weights(ty: BlockType, bytes: &mut [u8], rows: usize, cols: usize) {
+        matvec_weights(ty, bytes, rows, cols);
+        for block in bytes[..len(ty, rows, cols)].chunks_exact_mut(ty.block_bytes()) {
+            let d = half::f16::from_f32(0.001 + f32::from(block[5] % 100) * 1e-5).to_le_bytes();
+            match ty {
+                BlockType::Q4_1 | BlockType::Q5_1 | BlockType::Q5K => {
+                    block[2..4].copy_from_slice(&d)
+                }
+                BlockType::Q3K => {
+                    let at = block.len() - 2;
+                    block[at..].copy_from_slice(&d);
+                }
+                BlockType::MXFP4 => block[0] = MXFP4_SCALE,
+                _ => {}
+            }
+        }
     }
 
     // One prompt matmul as a kit subject: a family, a type and a shape with inputs ready (weights rotated past L2, the
     // activations converted or quantized), any build of the family dispatched as the op dispatches it (no K split), and
-    // its output checked against an f64 product, so `diagnose` and `compare` take the family
+    // its output checked against an f64 product over the weights the device's embedding gather dequantizes (checked
+    // against the CPU's in inference-tensor), so `diagnose` and `compare` take the family
     struct PromptMatmul {
         context: Arc<Context>,
         family: PromptFamily,
@@ -3847,6 +3900,7 @@ mod tests {
         cols: usize,
         tokens: usize,
         host: Vec<u8>,
+        dense: Vec<f32>,
         weights: Vec<Arc<Buffer>>,
         x: Vec<f32>,
         scratch: Arc<Buffer>,
@@ -3863,7 +3917,7 @@ mod tests {
         ) -> Result<Self> {
             let len = len(ty, rows, cols);
             let mut host = vec![0u8; len];
-            weights(ty, &mut host, rows, cols);
+            finite_weights(ty, &mut host, rows, cols);
             let copies = PROMPT_ROTATED_BYTES.div_ceil(len).clamp(2, 8);
             let weights = (0..copies)
                 .map(|_| Buffer::with_bytes(context.device(), &host).map(Arc::new))
@@ -3877,15 +3931,39 @@ mod tests {
                 MatVec::scratch_bytes(tokens, cols, false),
             )?);
             let y = Arc::new(Buffer::new(context.device(), tokens * rows * 4)?);
+            let dense = {
+                let ids: Vec<u32> = (0..rows as u32).collect();
+                let ids = Arc::new(Buffer::with_bytes(
+                    context.device(),
+                    &ids.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>(),
+                )?);
+                let out = Arc::new(Buffer::new(context.device(), rows * cols * 4)?);
+                let w: Arc<dyn Bound> = weights[0].clone();
+                context.submit(|r| {
+                    r.embed(&Embed {
+                        ty,
+                        weights: &w,
+                        vocab: rows,
+                        cols,
+                        ids: (&ids, 0),
+                        count: rows,
+                        y: &out,
+                    })
+                })?;
+                out.read_f32()?
+            };
+            if let Some(bad) = dense.iter().find(|v| !v.is_finite()) {
+                return Err(Error::Invalid(format!(
+                    "{ty:?} test weights dequantize to {bad}"
+                )));
+            }
             let mut s_off = 0;
-            context.submit(|r| match family {
-                PromptFamily::Int8 => {
+            context.submit(|r| {
+                if family.int8_activations() {
                     s_off = r.quantize_rows((&xs, 0), tokens, cols, &scratch, false)?;
-                    Ok(())
-                }
-                PromptFamily::Cm2 => {
-                    let coop = r.context.matmul_coop().ok_or_else(|| {
-                        Error::Invalid("cm2 prompt matmuls need matrix cores".into())
+                } else {
+                    let coop = r.context.coop.as_deref().ok_or_else(|| {
+                        Error::Invalid("f16 prompt matmuls need matrix cores".into())
                     })?;
                     let padded = tokens.next_multiple_of(MMC_PAD_M) * cols * 2;
                     r.fill(scratch.buffer, padded.next_multiple_of(4) as u64, 0);
@@ -3897,8 +3975,8 @@ mod tests {
                         &push_words(&[tokens * cols, 0, 0])?,
                         [pairs_x as u32, pairs.div_ceil(pairs_x) as u32, 1],
                     );
-                    Ok(())
                 }
+                Ok(())
             })?;
             Ok(Self {
                 context: context.clone(),
@@ -3908,6 +3986,7 @@ mod tests {
                 cols,
                 tokens,
                 host,
+                dense,
                 weights,
                 x,
                 scratch,
@@ -3920,13 +3999,27 @@ mod tests {
         fn source(&self) -> std::path::PathBuf {
             let ty = match self.ty {
                 BlockType::Q8_0 => "q8_0",
-                BlockType::Q4_0 => "q4_0",
                 BlockType::Q5_0 => "q5_0",
-                other => unreachable!("{other:?}: the f64 check reads Q8_0, Q4_0 and Q5_0"),
+                BlockType::Q4_0 => "q4_0",
+                BlockType::Q4_1 => "q4_1",
+                BlockType::Q5_1 => "q5_1",
+                BlockType::Q4K => "q4_k",
+                BlockType::Q5K => "q5_k",
+                BlockType::Q6K => "q6_k",
+                BlockType::IQ4XS => "iq4_xs",
+                BlockType::IQ3S => "iq3_s",
+                BlockType::Q3K => "q3_k",
+                BlockType::MXFP4 => "mxfp4",
+                BlockType::IQ4NL => "iq4_nl",
+                BlockType::IQ4KS => "iq4_ks",
+                BlockType::NVFP4 => "nvfp4",
             };
             let stem = match self.family {
                 PromptFamily::Cm2 => "mul_mm_cm2",
                 PromptFamily::Int8 => "mul_mmq_cm",
+                PromptFamily::Khr64 => "mul_mmc",
+                PromptFamily::Khr128 => "mul_mmcl",
+                PromptFamily::Tiles => "mul_mm",
             };
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("shaders/{stem}_{ty}.comp"))
@@ -3935,15 +4028,16 @@ mod tests {
         // the family's specialization constants as the context builds them: the int8 build's matrix depth
         fn constants(&self) -> Vec<u32> {
             match self.family {
-                PromptFamily::Cm2 => Vec::new(),
                 PromptFamily::Int8 => vec![self.context.device().features().int8_matrix_depth],
+                _ => Vec::new(),
             }
         }
 
         fn tolerance(&self) -> f64 {
-            match self.family {
-                PromptFamily::Cm2 => CM2_PROMPT_TOLERANCE,
-                PromptFamily::Int8 => INT8_PROMPT_TOLERANCE,
+            if self.family.int8_activations() {
+                INT8_PROMPT_TOLERANCE
+            } else {
+                CM2_PROMPT_TOLERANCE
             }
         }
 
@@ -3955,20 +4049,30 @@ mod tests {
             constants: &'a [u32],
         ) -> crate::kit::Subject<'a> {
             let features = self.context.device().features();
-            let (target, push_bytes, activation_bytes) = match self.family {
-                PromptFamily::Cm2 => (crate::kit::Target::Vulkan13, MUL_CM2_PUSH_BYTES, 2),
-                PromptFamily::Int8 => (crate::kit::Target::default(), MATMUL_Q_PUSH_BYTES, 1),
+            let (target, push_bytes, bindings) = match self.family {
+                PromptFamily::Cm2 => (
+                    crate::kit::Target::Vulkan13,
+                    MUL_CM2_PUSH_BYTES,
+                    MATVECS_BINDINGS,
+                ),
+                PromptFamily::Int8 | PromptFamily::Tiles => (
+                    crate::kit::Target::default(),
+                    MATMUL_Q_PUSH_BYTES,
+                    MATVECS_BINDINGS,
+                ),
+                PromptFamily::Khr64 | PromptFamily::Khr128 => {
+                    (crate::kit::Target::default(), MMC_PUSH_BYTES, MMC_BINDINGS)
+                }
             };
+            let activation_bytes = if self.family.int8_activations() { 1 } else { 2 };
+            let pinned = self.family != PromptFamily::Tiles && features.subgroup_pinned;
             crate::kit::Subject {
                 source,
                 defines,
                 target,
-                subgroup: features
-                    .subgroup_pinned
-                    .then_some(features.matrix_subgroup)
-                    .flatten(),
+                subgroup: pinned.then_some(features.matrix_subgroup).flatten(),
                 constants,
-                bindings: MATVECS_BINDINGS,
+                bindings,
                 push_bytes,
                 bytes: self.host.len()
                     + self.tokens * self.cols * activation_bytes
@@ -3990,9 +4094,19 @@ mod tests {
             i: usize,
             cols: usize,
         ) -> Result<()> {
-            let r = self.context.wrap(raw);
+            self.dispatch_on(&self.context.wrap(raw), pipeline, i, cols)
+        }
+
+        // `Self::dispatch` on the context's recorder
+        fn dispatch_on(
+            &self,
+            r: &Recorder<'_>,
+            pipeline: &Pipeline,
+            i: usize,
+            cols: usize,
+        ) -> Result<()> {
             let (rows, tokens) = (self.rows, self.tokens);
-            let (push, tile) = match self.family {
+            let (push, [tile_n, tile_m]) = match self.family {
                 PromptFamily::Cm2 => (
                     push_words(&[
                         rows,
@@ -4006,24 +4120,39 @@ mod tests {
                         0,
                         rows * tokens,
                     ])?,
-                    CM2_TILE,
+                    [CM2_TILE; 2],
                 ),
                 PromptFamily::Int8 => (
                     push_words(&[rows, cols, 0, 0, tokens, self.s_off])?,
-                    MMQ_CM_TILE,
+                    [MMQ_CM_TILE; 2],
                 ),
+                PromptFamily::Tiles => (
+                    push_words(&[rows, cols, 0, 0, tokens, self.s_off])?,
+                    [MATMUL_Q_TILE_N, MATMUL_Q_TILE_M],
+                ),
+                PromptFamily::Khr64 => (
+                    push_words(&[rows, cols, 0, 0, 0, tokens])?,
+                    [MMC_TILE_N, MMC_TILE_M],
+                ),
+                PromptFamily::Khr128 => {
+                    (push_words(&[rows, cols, 0, 0, 0, tokens])?, [MMCL_TILE; 2])
+                }
             };
             let w = &self.weights[i % self.weights.len()];
+            let (scratch, y) = (self.scratch.buffer, self.y.buffer);
+            let bindings: &[_] = match self.family {
+                PromptFamily::Khr64 | PromptFamily::Khr128 => &[w.buffer, scratch, y],
+                _ => &[w.buffer, scratch, y, scratch],
+            };
             pipeline.dispatch(
-                &r,
-                &[
-                    w.buffer,
-                    self.scratch.buffer,
-                    self.y.buffer,
-                    self.scratch.buffer,
-                ],
+                r,
+                bindings,
                 &push,
-                [rows.div_ceil(tile) as u32, tokens.div_ceil(tile) as u32, 1],
+                [
+                    rows.div_ceil(tile_n) as u32,
+                    tokens.div_ceil(tile_m) as u32,
+                    1,
+                ],
             );
             r.retain(w.clone());
             r.retain(self.scratch.clone());
@@ -4034,7 +4163,6 @@ mod tests {
         // the worst sampled output's error against the f64 product, as a share of its absolute mass
         fn check(&self) -> Result<f64> {
             let got = self.y.read_f32()?;
-            let (size, blocks) = (self.ty.block_bytes(), self.cols / BLOCK_VALUES);
             let mut worst = 0f64;
             for row in (0..self.rows)
                 .step_by(PROMPT_CHECK_STEP)
@@ -4045,16 +4173,12 @@ mod tests {
                     .chain([self.tokens - 1])
                 {
                     let xm = &self.x[m * self.cols..][..self.cols];
+                    let wr = &self.dense[row * self.cols..][..self.cols];
                     let (mut want, mut mass) = (0f64, 0f64);
-                    for b in 0..blocks {
-                        let block = &self.host[(row * blocks + b) * size..][..size];
-                        let d = f64::from(half::f16::from_le_bytes([block[0], block[1]]).to_f32());
-                        for j in 0..BLOCK_VALUES {
-                            let p =
-                                d * value(self.ty, block, j) * f64::from(xm[b * BLOCK_VALUES + j]);
-                            want += p;
-                            mass += p.abs();
-                        }
+                    for (w, x) in wr.iter().zip(xm) {
+                        let p = f64::from(*w) * f64::from(*x);
+                        want += p;
+                        mass += p.abs();
                     }
                     let error = (f64::from(got[m * self.rows + row]) - want).abs()
                         / mass.max(f64::MIN_POSITIVE);
@@ -4090,6 +4214,8 @@ mod tests {
                         && context.device().features().cooperative_matrix2
                 }
                 PromptFamily::Int8 => context.device().features().int8_matrix_depth != 0,
+                PromptFamily::Khr64 | PromptFamily::Khr128 => context.coop.is_some(),
+                PromptFamily::Tiles => true,
             }
         }
     }
@@ -4143,6 +4269,87 @@ mod tests {
         if ran == 0 {
             eprintln!("skipping: no prompt-matmul matrix units");
         }
+        Ok(())
+    }
+
+    // Each of `builds` through `run` (its worst error against its reference): the ones past `tolerance`, or failing to
+    // run, each named with its error, so one test reports every differing build of a family rather than the first
+    fn every_build<B>(
+        builds: impl IntoIterator<Item = (String, B)>,
+        tolerance: f64,
+        mut run: impl FnMut(&B) -> Result<f64>,
+    ) -> (usize, Vec<String>) {
+        let mut ran = 0;
+        let mut differing = Vec::new();
+        for (name, build) in builds {
+            ran += 1;
+            match run(&build) {
+                Ok(error) if error <= tolerance => {}
+                Ok(error) => {
+                    differing.push(format!("{name}: error {error:.3e} past {tolerance:.1e}"))
+                }
+                Err(err) => differing.push(format!("{name}: {err}")),
+            }
+        }
+        (ran, differing)
+    }
+
+    // every block type, in declaration order
+    const EVERY_BLOCK_TYPE: [BlockType; BLOCK_TYPES] = [
+        BlockType::Q8_0,
+        BlockType::Q5_0,
+        BlockType::Q4_0,
+        BlockType::Q4_1,
+        BlockType::Q5_1,
+        BlockType::Q4K,
+        BlockType::Q5K,
+        BlockType::Q6K,
+        BlockType::IQ4XS,
+        BlockType::IQ3S,
+        BlockType::Q3K,
+        BlockType::MXFP4,
+        BlockType::IQ4NL,
+        BlockType::IQ4KS,
+        BlockType::NVFP4,
+    ];
+
+    // every dense prompt-matmul build the context holds (each family, each block type), dispatched directly rather than
+    // where the op sends a shape, against the f64 product: partial tiles of rows (320) and tokens (200)
+    #[test]
+    fn every_prompt_matmul_build_matches_its_reference() -> Result<()> {
+        // an iGPU's matrix cores too, which the default context leaves off
+        let Ok(context) = Context::with_matrix_cores(crate::MatrixCores::Any) else {
+            return Ok(());
+        };
+        const SHAPE: (usize, usize, usize) = (320, 2048, 200);
+        let mut total = 0;
+        let mut differing = Vec::new();
+        for family in PromptFamily::ALL {
+            if !PromptMatmul::available(&context, family) {
+                continue;
+            }
+            for ty in EVERY_BLOCK_TYPE {
+                let Some(pipeline) = family.shipped(&context, ty) else {
+                    continue;
+                };
+                let subject = PromptMatmul::new(&context, family, ty, SHAPE)?;
+                let (ran, off) = every_build(
+                    [(format!("{family:?} {ty:?} ({})", pipeline.name()), pipeline)],
+                    subject.tolerance(),
+                    |pipeline| {
+                        context.submit(|r| subject.dispatch_on(r, pipeline, 0, subject.cols))?;
+                        subject.check()
+                    },
+                );
+                total += ran;
+                differing.extend(off);
+            }
+        }
+        eprintln!("{total} prompt-matmul builds checked");
+        assert!(
+            differing.is_empty(),
+            "builds off their reference: {differing:#?}"
+        );
         Ok(())
     }
 
