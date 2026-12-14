@@ -1429,5 +1429,31 @@ auto`, CLI built `cuda,vulkan` at this branch (master f60d711b1 + the change):
 - Cost: 12K teacher-forced steps take 2.5-7.5 min (host sampling, no lookahead), so a decode KLD fits a PR check on a
   model that fits in VRAM.
 
-**Next:** bisect the Vulkan prompt KLD between Run 22's binary and now; offloaded MoE decode KLD needs a resident scorer
-over an offloaded model (Qwen4's GGUFs don't fit the 3090).
+**Next:** bisect the Vulkan prompt KLD between Run 22's binary and now; Qwen4 (offloaded MoE) decode KLD.
+
+## Run 41 - 2026-12-13 21:51
+
+**Question:** Qwen4 35B-A3B decode KLD, offloaded as it is served. Correction to Run 40's "Qwen4's GGUFs don't fit the
+3090": they don't fit whole, but the resident scorer loads them as `serve` does, experts offloaded to the planner's
+cache. The first try failed only because `quantize kld -m` took one GGUF file ("1 GGUF shards were supplied, but split
+metadata declares 2"); it now takes a split GGUF's shards `;`-separated, as `-f` does.
+
+**Run:** UD-Q5_K_S (two shards) against `llama-bf16-wikib-c512-ch40.kld` (llama.cpp's BF16 logits, 40 chunks of 512,
+10,200 scored rows), the planner's default offload on each backend:
+
+| device, path | mean KLD | median | p99 | same top | PPL (base 7.5550) | wall |
+|---|---|---|---|---|---|---|
+| Vulkan, prompt | 0.03640 | 0.01170 | 0.4219 | 92.35% | 7.5541 | 148 s |
+| Vulkan, decode steps | 0.05559 | 0.01953 | 0.5886 | 90.98% | 7.6317 | 303 s |
+| CUDA, prompt | 0.04060 | 0.01368 | 0.4804 | 92.30% | 7.5833 | 42 s |
+| CUDA, decode steps | 0.05588 | 0.01993 | 0.5856 | 90.56% | 7.5971 | 122 s |
+
+- Qwen4's decode is ~0.017 KLD (40-50%) further from BF16 than its prompt pass, on both backends alike, and loses
+  1.4-1.7 points of top-token agreement. Gemma 4's (Run 40) wasn't, but Gemma 4 decodes with residual activations
+  (sliding-window Run 27); Qwen4's loader doesn't set `residual_activations`, so its decode matvecs read q8_1
+  activations, the floor sliding-window Runs 24-25 measured at ~0.1 on Gemma 4. Likeliest cause; not yet shown.
+- Both backends agree, so it isn't one backend's kernel. Prompt-only KLD (every recipe comparison so far) understates
+  what generation sees for this model.
+
+**Next:** the same runs with residual activations on for Qwen4 (`--residual-activations true`, which `quantize kld`
+doesn't expose yet), and their decode cost.

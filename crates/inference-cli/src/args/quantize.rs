@@ -68,7 +68,7 @@ pub struct HessiansOptions {
 
 #[derive(Args, Clone)]
 pub struct KldOptions {
-    /// Hugging Face model ID, local model directory or GGUF file
+    /// Hugging Face model ID, local model directory or GGUF file (a split one's shards `;`-separated)
     #[arg(short = 'm', long)]
     pub model_id: String,
 
