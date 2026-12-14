@@ -1,0 +1,17 @@
+#version 450
+// a kernel whose time follows its input's contents: each invocation runs as many dependent FMAs as byte 1 of its word
+// says (none over zeros), so a replay over a zeroed large buffer flatters it
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer Src { uint src[]; };
+layout(binding = 1) writeonly buffer Dst { float dst[]; };
+layout(push_constant) uniform Push { uint never; } pc;
+void main() {
+    uint steps = (src[gl_GlobalInvocationID.x] >> 8) & 0xff;
+    float f = float(gl_GlobalInvocationID.x);
+    for (uint k = 0; k < steps * 64; k++) {
+        f = fma(f, 0.999, 1.0);
+    }
+    if (f == uintBitsToFloat(pc.never)) {
+        dst[gl_GlobalInvocationID.x] = f;
+    }
+}

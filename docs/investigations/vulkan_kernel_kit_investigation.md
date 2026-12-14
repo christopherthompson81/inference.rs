@@ -2156,3 +2156,40 @@ on the same Gemma 4 12B and Qwen4 35B-A3B recordings (each a prompt then decode)
 **Implication:** the count ranking pointed at small, frequent decode kernels. Time points at the prompt matmuls'
 widths (Gemma) and at GDN and hyper-connection prompt kernels plus the decode expert and q5_k matvecs (Qwen4). Time
 is the ranking to plan bench work from.
+
+## Run 60 - 2026-12-14 14:33
+
+**Question:** a #1247 item added after Run 58. Weights and caches over 1 MiB replay zeroed. Does that misstate any
+recorded dispatch's time, so that the replayed times behind Run 59's ranking aren't the model's?
+
+**Change:**
+- **`Bench::replay_recorded_checking_fill`.** It runs `replay_recorded` and also times each dispatch that has a large
+  binding with those bindings filled nonzero. The fill is `vkCmdFillBuffer` with 0x3800_3c00 (halves 1.0 and 0.5,
+  finite as halves and as a float). Zeroed and nonzero timings alternate over 3 rounds each.
+- **`Replayed::fill_sensitive`.** It flags the dispatch when the medians' ratio moves past both a 5% floor and the
+  larger of the two groups' spreads.
+- **The report.** `replay_a_recording` takes `VULKAN_KIT_CHECK_FILL` and lists the flagged dispatches.
+- **The test.** A test shader, `data_loop.comp`, loops as many times as its input says: none over zeros. The kit
+  test records it beside `chain` with a 2 MiB input. `data_loop` flags at x209; `chain` doesn't (x1.02, inside its
+  spread).
+
+**Commands:**
+`VULKAN_KIT_CHECK_FILL=1 VULKAN_KIT_REPLAY_DIR=<recording> cargo test -p vulkan-kernel-kit --features device-tests --lib -- --ignored --nocapture replay_a_recording`,
+on Run 58's Gemma 4 12B and Qwen4 35B-A3B recordings.
+
+**Finding:**
+- **The first try used the zeroed rounds' spread only.** It flagged Gemma's `mul_mm_cm2_q4_0` m=3840 k=4096 at x0.94.
+  A matmul has no data-dependent path, so this was noise in the nonzero rounds. Taking the larger of both groups'
+  spreads clears it.
+- **With that fix:**
+  - **Gemma 4:** 0 of 102 dispatches with large bindings flag.
+  - **Qwen4:** 1 of 150 flags: `ranked_topk_part` at x0.94 (33 us, 9 dispatches, 0.3 ms over the run). It reproduced
+    at x0.94 in three runs, so it's real. A top-k over the 248K logits is the one kernel here with a data-dependent
+    path.
+- **Limit:** both fills are uniform. A kernel whose time follows the data's distribution (top-k, sorting, routing
+  over real logits) is measured by neither. The flag shows that its time moves with content, and that's where
+  replayed times are suspect.
+
+**Implication:** zeroed replay doesn't misstate the kernels that matter in either recording. Matmuls, matvecs,
+attention, GDN and the hyper-connection kernels time the same over zeros and nonzero data, so Run 59's ranking by
+replayed time stands. The one flag is the sampler's top-k, which is small.

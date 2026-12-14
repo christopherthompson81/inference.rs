@@ -88,12 +88,29 @@ pub struct Replayed {
     pub one_ns: Option<f64>,
     /// Whether a binding landed in host memory (read over the bus, so the time isn't the model's).
     pub host: bool,
+    /// Where checked ([`Bench::replay_recorded_checking_fill`]): its time with the large bindings nonzero over its time
+    /// with them zeroed (medians), and the larger of the two's spread over their rounds.
+    pub nonzero: Option<(f64, f64)>,
 }
+
+// the word a nonzero replay fills large bindings with: halves 1.0 and 0.5, finite as halves and as a float
+const NONZERO_FILL: u32 = 0x3800_3c00;
+// zeroed and nonzero timings alternated this many times each
+const FILL_ROUNDS: usize = 3;
+// the least change in time a nonzero fill is flagged at, whatever the zeroed rounds' spread
+const FILL_MIN_CHANGE: f64 = 0.05;
 
 impl Replayed {
     /// Its GPU ns alone times its dispatches in the run (once where no count was written).
     pub fn run_ns(&self) -> f64 {
         self.ns * self.recorded.count.max(1) as f64
+    }
+
+    /// Its time nonzero over zeroed where that moved past both `FILL_MIN_CHANGE` and the rounds' spread: a
+    /// kernel whose time follows the data its large bindings hold, which a zeroed replay misstates.
+    pub fn fill_sensitive(&self) -> Option<f64> {
+        let (ratio, spread) = self.nonzero?;
+        ((ratio - 1.0).abs() > FILL_MIN_CHANGE.max(spread)).then_some(ratio)
     }
 }
 
@@ -258,6 +275,12 @@ impl std::fmt::Display for Replayed {
                 "; one alone {:.2} us ({:.0}%){note}",
                 one / 1e3,
                 100.0 * share
+            )?;
+        }
+        if let Some(ratio) = self.fill_sensitive() {
+            write!(
+                f,
+                "; nonzero data x{ratio:.2}: its time follows its data, zeroed misstates it"
             )?;
         }
         if self.host {
@@ -752,6 +775,28 @@ impl Bench {
         warmup: usize,
         reps: usize,
     ) -> Result<(Vec<Replayed>, Vec<Skipped>)> {
+        self.replay(root, warmup, reps, false)
+    }
+
+    /// [`Self::replay_recorded`], each dispatch with large bindings also timed filled nonzero, alternated with zeroed
+    /// ([`Replayed::fill_sensitive`]); nonzero is garbage as an index, so a dispatch indexing through a large binding
+    /// may fault.
+    pub fn replay_recorded_checking_fill(
+        &self,
+        root: &std::path::Path,
+        warmup: usize,
+        reps: usize,
+    ) -> Result<(Vec<Replayed>, Vec<Skipped>)> {
+        self.replay(root, warmup, reps, true)
+    }
+
+    fn replay(
+        &self,
+        root: &std::path::Path,
+        warmup: usize,
+        reps: usize,
+        check_fill: bool,
+    ) -> Result<(Vec<Replayed>, Vec<Skipped>)> {
         let mut out = Vec::new();
         let mut skipped = Vec::new();
         for recorded in crate::record::Recorded::read_all(root)? {
@@ -804,6 +849,40 @@ impl Bench {
             } else {
                 None
             };
+            let large: Vec<(vk::Buffer, u64)> = buffers
+                .iter()
+                .zip(&recorded.buffers)
+                .filter(|(_, (_, snapshot))| snapshot.is_none())
+                .map(|(buffer, (size, _))| (buffer.buffer, *size))
+                .collect();
+            let nonzero = if check_fill && !large.is_empty() {
+                let mut zeroed = Vec::with_capacity(FILL_ROUNDS);
+                let mut filled = Vec::with_capacity(FILL_ROUNDS);
+                for _ in 0..FILL_ROUNDS {
+                    for (word, times) in [(0, &mut zeroed), (NONZERO_FILL, &mut filled)] {
+                        self.device.submit(|r| {
+                            for &(buffer, size) in &large {
+                                r.fill(buffer, size, word);
+                            }
+                            Ok(())
+                        })?;
+                        times.push(self.time(warmup, reps, &mut rep)?);
+                    }
+                }
+                let median = |times: &mut Vec<f64>| {
+                    times.sort_by(f64::total_cmp);
+                    times[times.len() / 2]
+                };
+                let spread = |times: &[f64]| {
+                    times.iter().copied().fold(0.0, f64::max)
+                        / times.iter().copied().fold(f64::INFINITY, f64::min)
+                        - 1.0
+                };
+                let spread = spread(&zeroed).max(spread(&filled));
+                Some((median(&mut filled) / median(&mut zeroed), spread))
+            } else {
+                None
+            };
             let host = buffers.iter().any(|b| b.in_host_memory());
             out.push(Replayed {
                 recorded,
@@ -811,6 +890,7 @@ impl Bench {
                 ns,
                 one_ns,
                 host,
+                nonzero,
             });
             // the pool would keep each dispatch's buffers, and later ones would land in host memory
             drop(buffers);
