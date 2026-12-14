@@ -1768,6 +1768,54 @@ mod tests {
         Ok(())
     }
 
+    // replays submitted back to back overlap, each resetting the capture's timestamp pools as it starts: every one is
+    // still timed, from its own copy of them
+    #[test]
+    fn a_profile_times_every_overlapping_replay() -> Result<()> {
+        const DISPATCHES: usize = 3;
+        const REPLAYS: usize = 32;
+        // SAFETY: nextest runs each test in a process of its own, and nothing else reads the environment here
+        unsafe { std::env::set_var(crate::PROFILE_ENV, "1") };
+        let device = match Device::new() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        let bench = Bench::new(&device)?;
+        // a read long enough (a few ms) that the next replay is submitted while one runs
+        let src = Arc::new(Buffer::new(&device, READ_BYTES)?);
+        let sink = Arc::new(Buffer::new(&device, COPY_BYTES)?);
+        device.begin_capture()?;
+        device.record(|r| {
+            for _ in 0..DISPATCHES {
+                bench.read.dispatch(
+                    r,
+                    &[src.buffer, sink.buffer],
+                    &push_bytes(&[(READ_BYTES / 16) as u32, NEVER]),
+                    [STREAM_GROUPS, 1, 1],
+                );
+            }
+            r.retain(src.clone());
+            r.retain(sink.clone());
+            Ok(())
+        })?;
+        let capture = device.end_capture()?;
+        device.take_profile()?;
+        for _ in 0..REPLAYS {
+            device.replay(&capture)?;
+        }
+        let rows = device.take_profile()?;
+        let timed: u64 = rows
+            .iter()
+            .filter(|&&(name, _, _)| name != "copy")
+            .map(|&(_, count, _)| count)
+            .sum();
+        assert_eq!(timed, (DISPATCHES * REPLAYS) as u64, "{rows:?}");
+        Ok(())
+    }
+
     // under STATISTICS_ENV a timing names the pipelines it dispatched, with the driver's statistics where it gives them
     #[test]
     fn statistics_follow_the_pipelines_a_timing_dispatched() -> Result<()> {

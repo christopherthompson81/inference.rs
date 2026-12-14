@@ -1239,6 +1239,12 @@ impl Device {
             &capture.inner.buffers,
             capture.inner.clone(),
             capture.inner.profiles.clone(),
+            &|bits| {
+                self.memory_type(
+                    bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+            },
         )?;
         lane.submitted.store(serial, Ordering::Release);
         Ok(())

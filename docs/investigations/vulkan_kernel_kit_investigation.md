@@ -2264,3 +2264,42 @@ profiler (Run 27) would have given.
 - **Stalls per issue across runs.** Stall groups have no issue counter in the same pass, so they print stalled warps
   per us. Stalls per issue need group 0's issue rate from another run.
 - **Small kernels.** A kernel shorter than a sample (20 us) only gets samples where its dispatches run back to back.
+
+## Run 62 - 2026-12-14 15:34
+
+**Question:** #1247 item 17. Can the profile time every dispatch of replays that overlap (the one-token lookahead
+submits step N+1's replay while step N's runs), not only the replays nothing overlaps (#1254 skipped and counted
+the rest)?
+
+**Change:**
+- **A copy per replay.** Under the per-dispatch profile, each replay's submit ends in a command buffer of its own that
+  copies every captured batch's written timestamps (`vkCmdCopyQueryPoolResults`, `WAIT`) into a host-visible buffer.
+  It then makes them visible to the host. Copies are kept spare per stream and grown when a capture needs more.
+- **Reading at reap.** Reap reads the copy, not the capture's pools.
+- **Ordering.** The first captured batch records a full barrier before it resets its pool. A replay's resets therefore
+  wait for the replay before it, copy included. Replays already opened on a barrier after everything before them, so
+  this one moves earlier rather than adding a wait.
+- **Gone:** the "replays untimed (overlapped by the next)" count.
+
+**Test:** `bench::tests::a_profile_times_every_overlapping_replay`. It captures 3 memory reads (256 MiB each, a few ms)
+and replays them 32 times back to back without synchronizing.
+- On master: 9 of 96 dispatches timed (fails).
+- With the change: 96 of 96 (passes).
+- With 3 empty dispatches, the old code passed too, because each replay finished before the next was submitted. The
+  replays have to run long to overlap.
+
+**Command:** `VULKAN_KIT_PROFILE=1 inference bench --vulkan --format gguf -m gemma-4-12b-qat -f
+gemma-4-12b-it-qat-q4_0.gguf --prompt-len 1024 --gen-len 300`, with master's build and the branch's run in the same
+session.
+
+**Finding:**
+- **Coverage.** In a decode window (5 s), master's profile saw 689 ms of GPU time and 17,161 dispatches. Its idle line
+  read 4.3 s, mostly "after a read-back" (11 ms each), which was really the untimed replays. The branch sees 4866 ms
+  and 255,358 dispatches, with idle 138 ms (305 us after each read-back). Master's profile missed ~93% of decode.
+- **Per-dispatch times are unchanged.** For example, `glu_mat_vecs_q4_0` m=15360 reads 85.0 against 86.9 us,
+  `mat_vecs_pair_q4_0` 48.1 against 47.4 us, the lm_head `mat_vecs_q6_k` 1031 against 1012 us, and
+  `paged_decode_stream_wide_c64` 13.2 against 13.3 us. The counts are 21x master's.
+- **Decode under the profile:** 82.6, 82.1 and 81.9 tok/s against master's 83.9 and 84.0, about 2% slower. This is
+  presumably the host reading ~20x the timestamps in reap (`Profile::add` per dispatch), since the GPU times match.
+
+**Next:** none for this item. The profile's decode windows are now the steady state the model runs in.
