@@ -3112,3 +3112,31 @@ odd long row too. Break probe (the second block's scale from the wrong half-word
 **Result:** decode (prompt 64, 600 tokens, replay on) 85.6-85.8 -> 87.3-87.4 tok/s, 3 of 3 pairs; greedy output
 byte-identical. Left to CUDA: down 45.8 against 40.5, GLU 81 against 80.6, the small kernels (q/k/v norm, residual norms,
 quantize) ~0.3 ms.
+
+## Run 116 - 2026-12-14 17:15
+
+**Question (#1235):** with FP8 checkpoint linears kept as E4M3 on Vulkan too (`Fp8Storage::Native` for both GPU
+backends, Q8_0 gone): a W8A16 matvec (`fp8_mat_vec`, 1-8 rows) for decode, a dequantize (`fp8_dequant`, f32/bf16/f16)
+feeding the f16 matrix-core matmul for prompt passes. KLD against the bf16 base of Run 96, and speed against master.
+
+**Commands:** `inference quantize kld -m Qwen3.6-35B-A3B-NVFP4 --resident --device vulkan:0 --kld-base fp8bf16.kld` with
+master and the branch; `inference bench --vulkan ... --prompt-len 2048 --gen-len 256 --iterations 2`, master and branch
+alternated twice; `VULKAN_KIT_PROFILE=1` runs for per-kernel time.
+
+**Finding:**
+- KLD vs the bf16 base: master (Q8_0) mean 0.00687, median 0.00311, p99 0.0614, same top 95.87%, PPL 6.8790; native
+  0.00611, 0.00266, 0.0531, 96.01%, PPL 6.8873. An experiment build scoring the prompt pass through f32 weights and
+  exact f32 products gave 0.00613 / 96.11%: the FP8 linears no longer cost anything measurable, and Vulkan's remaining
+  ~0.006 floor against the CUDA-made base sits elsewhere (Q8_0's share on Vulkan was ~0.0008, not CUDA's 0.007).
+- First matvec (a 256-thread workgroup a W row, shared-memory sum): 23% of bandwidth, decode 116.5/114.1 -> 82.8/77.6
+  tok/s. At k=2048 half the threads held no chunk. Ported CUDA's layout (32 lanes a row, 4 rows a workgroup, x as vec4,
+  clustered subgroup add): 28.6 us vs Q8_0's 27.0 at 8192x2048, 14.7 vs 14.8 at 2048x4096, 7.9 vs 7.3 at 4096x2048.
+- Decode A/B: master 110.9 / 113.1, branch 111.6 / 114.5 tok/s. Prefill at 2048: master 3593 / 3572, branch 3248 / 3234
+  (-9.5%). Per kernel: `fp8_dequant_f16` 66 us at 8192x2048 (cheap); `matmul_f32_cm_bh` 1860 us vs `mul_mmq_cm_q8_0`
+  889 us at the same shape (~37 TFLOPS f16 with f32 sums against int8 units at 4x the rate on GA102).
+- Tests: every E4M3 byte (subnormals included) under a block grid dequantizes bit-exact to f32/bf16/f16, and the matvec
+  is within 1e-5 at 1-8 rows; a scale break probe (256 -> 255) fails the layer test. The FP8 GLU fusion test is gone:
+  gate/up no longer become Q8_0 blocks; the local NVFP4 checkpoints keep only attention/GDN linears in FP8.
+
+**Reading:** lossless on the FP8 linears and level at decode; prefill pays ~10% for f16 matrix cores over int8, as CUDA's
+native path does (Run 97). Closing it would take an E4M3-reading matmul at int8 rate, which has no exact form.

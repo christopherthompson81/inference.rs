@@ -190,7 +190,7 @@ impl PerTensorFP8Linear {
         false
     }
 
-    // CUDA keeps the E4M3 bytes: decode runs the W8A16 GEMV, a prompt pass dequantizes for its matmul
+    // CUDA and Vulkan keep the E4M3 bytes: decode runs the W8A16 GEMV, a prompt pass dequantizes for its matmul
     fn reads_native(&self) -> bool {
         let [_, k] = self.weight_shape;
         let block_k = match self.weight_scale_layout {
@@ -209,6 +209,36 @@ impl PerTensorFP8Linear {
             Fp8WeightScaleLayout::Channel => (self.weight_scale_inv.reshape((n, 1))?, [1, k]),
             Fp8WeightScaleLayout::Block(block) => (self.weight_scale_inv.clone(), block),
         })
+    }
+
+    // decode rows through the W8A16 matvec; a prompt pass's weight dequantized to f16 for the matrix cores
+    fn try_vulkan(&self, x: &Tensor) -> Result<Option<Tensor>> {
+        let Some(weight) = self.weight.as_ref() else {
+            return Ok(None);
+        };
+        let [_, k] = self.weight_shape;
+        if !x.device().is_vulkan() || x.dims().last() != Some(&k) {
+            return Ok(None);
+        }
+        let (scales, block) = self.scale_grid()?;
+        let rows = x.elem_count() / k.max(1);
+        let input = x.to_dtype(DType::F32)?.contiguous()?;
+        let out = if rows <= inference_tensor::vulkan::FP8_MATVEC_MAX_ROWS {
+            inference_tensor::vulkan::fp8_mat_vec(&input, weight, &scales, block)?
+        } else {
+            match inference_tensor::vulkan::fp8_dequantize(weight, &scales, block, DType::F16)? {
+                Some(half) => inference_tensor::vulkan::linear_half_weight(&input, &half)?,
+                None => None,
+            }
+        };
+        let Some(out) = out else {
+            return Ok(None);
+        };
+        let out = out.to_dtype(x.dtype())?;
+        Ok(Some(match &self.bias {
+            Some(bias) => out.broadcast_add(bias)?,
+            None => out,
+        }))
     }
 
     #[cfg(feature = "cuda")]
@@ -252,6 +282,14 @@ impl PerTensorFP8Linear {
             return Tensor::zeros(&self.weight_shape, self.dequant_dtype, &self.device);
         }
         let (scales, block) = self.scale_grid()?;
+        if let Some(weight) = inference_tensor::vulkan::fp8_dequantize(
+            &quantized,
+            &scales,
+            block,
+            self.dequant_dtype,
+        )? {
+            return Ok(weight);
+        }
         #[cfg(all(feature = "cuda", not(has_blockwise_fp8_kernels)))]
         if matches!(&self.device, Device::Cuda(_)) {
             let device = Device::Cpu;
@@ -526,6 +564,9 @@ impl QuantMethod for PerTensorFP8Linear {
         }
         #[cfg(feature = "cuda")]
         if let Some(result) = self.try_gemv(x)? {
+            return Ok(result);
+        }
+        if let Some(result) = self.try_vulkan(x)? {
             return Ok(result);
         }
         let unquant = UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(

@@ -1280,6 +1280,135 @@ pub(crate) fn relu_sqr(x: &Tensor) -> Result<Option<Tensor>> {
 }
 
 /// [`crate::vulkan::linear_half_weight`]'s kernel.
+// an FP8 weight and its scale grid as the kernels bind them, or None where they don't take them
+fn fp8_weight<'a>(
+    w: &'a (Arc<Buffer>, usize),
+    s: &'a (Arc<Buffer>, usize),
+    (n, k): (usize, usize),
+    block: [usize; 2],
+    scales: &Tensor,
+) -> Option<inference_vulkan::Fp8Weight<'a>> {
+    let grid = scales.dims2().ok()?;
+    let fits = k.is_multiple_of(inference_vulkan::FP8_COLS)
+        && block[1].is_multiple_of(inference_vulkan::FP8_COLS)
+        && w.1.is_multiple_of(inference_vulkan::FP8_COLS)
+        && block[0] > 0
+        && grid == (n.div_ceil(block[0]), k.div_ceil(block[1]));
+    fits.then_some(inference_vulkan::Fp8Weight {
+        w: &w.0,
+        w_offset: w.1,
+        scales: &s.0,
+        s_offset: s.1,
+        rows: n,
+        cols: k,
+        block,
+        scale_cols: grid.1,
+    })
+}
+
+pub(crate) fn fp8_mat_vec(
+    x: &Tensor,
+    weight: &Tensor,
+    scales: &Tensor,
+    block: [usize; 2],
+) -> Result<Option<Tensor>> {
+    let (n, k) = weight.dims2()?;
+    let rows = x.elem_count() / k.max(1);
+    if x.dtype() != DType::F32
+        || weight.dtype() != DType::F8E4M3
+        || scales.dtype() != DType::F32
+        || !x.is_contiguous()
+        || !weight.is_contiguous()
+        || !scales.is_contiguous()
+        || x.dims().last() != Some(&k)
+        || !x.device().is_vulkan()
+        || !(1..=inference_vulkan::FP8_MATVEC_MAX_ROWS).contains(&rows)
+    {
+        return Ok(None);
+    }
+    let (xb, wb, sb) = (
+        bound(x, DType::F32)?,
+        bound(weight, DType::F8E4M3)?,
+        bound(scales, DType::F32)?,
+    );
+    // the kernel reads x as vec4s
+    if !xb.1.is_multiple_of(4) {
+        return Ok(None);
+    }
+    let Some(fp8) = fp8_weight(&wb, &sb, (n, k), block, scales) else {
+        return Ok(None);
+    };
+    let device = x.device().as_vulkan_device()?.clone();
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(rows * n * 4)?),
+        device: device.clone(),
+        count: rows * n,
+        dtype: DType::F32,
+    };
+    device
+        .context
+        .record(|r| {
+            r.fp8_mat_vec(&inference_vulkan::Fp8MatVec {
+                weight: fp8,
+                x: &xb.0,
+                x_offset: xb.1,
+                x_rows: rows,
+                y: &out.buffer,
+                y_offset: 0,
+            })
+        })
+        .map_err(vk_err)?;
+    let mut dims = x.dims().to_vec();
+    *dims.last_mut().expect("dims hold k") = n;
+    Ok(Some(tensor_of(out, dims)))
+}
+
+pub(crate) fn fp8_dequantize(
+    weight: &Tensor,
+    scales: &Tensor,
+    block: [usize; 2],
+    dtype: DType,
+) -> Result<Option<Tensor>> {
+    let half = match dtype {
+        DType::F32 => None,
+        DType::BF16 => Some(inference_vulkan::Half::Bf16),
+        DType::F16 => Some(inference_vulkan::Half::F16),
+        _ => return Ok(None),
+    };
+    let (n, k) = weight.dims2()?;
+    if weight.dtype() != DType::F8E4M3
+        || scales.dtype() != DType::F32
+        || !weight.is_contiguous()
+        || !scales.is_contiguous()
+        || !weight.device().is_vulkan()
+    {
+        return Ok(None);
+    }
+    let (wb, sb) = (bound(weight, DType::F8E4M3)?, bound(scales, DType::F32)?);
+    let Some(fp8) = fp8_weight(&wb, &sb, (n, k), block, scales) else {
+        return Ok(None);
+    };
+    let device = weight.device().as_vulkan_device()?.clone();
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(n * k * dtype.size_in_bytes())?),
+        device: device.clone(),
+        count: n * k,
+        dtype,
+    };
+    device
+        .context
+        .record(|r| {
+            r.fp8_dequant(&inference_vulkan::Fp8Dequant {
+                weight: fp8,
+                out: &out.buffer,
+                out_offset: 0,
+                half,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, (n, k))))
+}
+
 pub(crate) fn linear_half_weight(x: &Tensor, weight: &Tensor) -> Result<Option<Tensor>> {
     let (n, k) = weight.dims2()?;
     if x.dtype() != DType::F32

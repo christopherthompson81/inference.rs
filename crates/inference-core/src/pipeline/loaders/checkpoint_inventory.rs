@@ -514,8 +514,7 @@ mod tests {
         let nvfp4 = nibbles.len() + scales.len();
         let scales = tensor_scale.len() + block_scales.len();
         let fp8_bf16 = fp8.len() * DType::BF16.size_in_bytes();
-        let q8_0 = Fp8Storage::Q8_0.bytes(ROWS, COLS).unwrap();
-        // CUDA keeps both layouts' E4M3 bytes where its kernels are built
+        // CUDA keeps both layouts' E4M3 bytes where its kernels are built, Vulkan always
         let cuda = Fp8Storage::on(true, false, COLS)
             .bytes(ROWS, COLS)
             .unwrap_or(fp8_bf16);
@@ -525,7 +524,7 @@ mod tests {
         );
         assert_eq!(
             layer_bytes(DType::F32, false, true)?,
-            nvfp4 + 2 * q8_0 + scales
+            nvfp4 + 2 * fp8.len() + scales
         );
         assert_eq!(
             layer_bytes(DType::BF16, false, false)?,
