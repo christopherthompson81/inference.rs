@@ -32,7 +32,7 @@ pub use bench::{
     compile, compile_for,
 };
 #[cfg(feature = "bench")]
-pub use counters::{COUNTERS_ENV, Counters, NVPERF_CACHE_DIR, NVPERF_ENV};
+pub use counters::{COUNTERS_ENV, Counters, NVPERF_CACHE_DIR, NVPERF_ENV, PROFILE_COUNTERS_ENV};
 pub use device::{
     CAPTURE_TRACE_ENV, Capture, Device, DeviceSummary, Features, FlexibleShape, MatrixShape,
     Options, PipelineStatistics, Recorder, STATISTICS_ENV, StreamScope, Teardown, WriteHook,

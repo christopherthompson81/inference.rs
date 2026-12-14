@@ -2193,3 +2193,74 @@ on Run 58's Gemma 4 12B and Qwen4 35B-A3B recordings.
 **Implication:** zeroed replay doesn't misstate the kernels that matter in either recording. Matmuls, matvecs,
 attention, GDN and the hyper-connection kernels time the same over zeros and nonzero data, so Run 59's ranking by
 replayed time stands. The one flag is the sampler's top-k, which is small.
+
+## Run 61 - 2026-12-14 15:04
+
+**Question:** #1247 item 11, counters in context. Can the periodic sampler's samples be attributed to the dispatches
+of a real model run, rather than read only over a replayed kernel? This is the per-dispatch view the dead range
+profiler (Run 27) would have given.
+
+**Probe (one clock):**
+- **The API.** NvPerf gives each sample's span (`NVPW_PeriodicSampler_CounterData_GetSampleTime`) and reads its clock
+  (`NVPW_GPU_PeriodicSampler_GetGpuTimestamp`, only inside a session: outside, status 18, invalid context state).
+- **The test.** The new `counters::tests::the_sampler_and_vulkan_timestamps_share_a_clock` reads the sampler's clock,
+  submits a Vulkan timestamp, and reads the clock again, three times. The Vulkan stamp fell between the two reads
+  each time (stamp 694528, 14912 and 12992 ns after the first read; reads 747104, 65984 and 105152 ns apart). Same
+  clock, both in ns.
+- **Groups on the 3090.** Group 0 is issue + warps active + DRAM; group 1 is issue %; groups 2-18 hold one stall
+  reason each.
+
+**Change:**
+- **The sampler.** `Sampler::begin`/`finish` split the session out of `measure_group`. `finish` returns each sample's
+  values with its span.
+- **`ContextCounters`, under `VULKAN_KIT_PROFILE` + `VULKAN_KIT_PROFILE_COUNTERS`.**
+  - The profile notes every dispatch's interval and key (kernel, shape label) as it reads its timestamps.
+  - A thread of its own runs ~1 s sessions of one group back to back. Each session's samples go to the key whose
+    dispatches cover 80% of the sample and 80% of the dispatch time in it (`pure_key`, unit-tested).
+  - Group 0 drops samples issuing under 5% of the busiest, as the bench path does.
+  - It prints every 8 sessions and at exit.
+- **The group.** It's named by index or by a word of its label (`long scoreboard`); the opening line lists them.
+- **Transfers aren't attributed.**
+
+**Commands:**
+`VULKAN_KIT_PROFILE=1 VULKAN_KIT_PROFILE_COUNTERS=<group> inference bench --vulkan --format gguf -m gemma-4-12b-qat
+-f gemma-4-12b-it-qat-q4_0.gguf --prompt-len 1024 --gen-len 300`, plus a profile-only run as the baseline.
+
+**Dead ends, in order:**
+1. **Rotating all 19 groups, ~1 s each, through one run.** Each group saw only the phase (prompt or decode) then
+   running. Most rows had samples but no values for the groups that mattered, and the first session filled with model
+   loading, so group 0 (issue) never saw a dispatch. Fixed by starting at the first dispatch and taking one group a
+   run, which is what the item asked for.
+2. **Reading sessions on the profile's reap path, under the stream lock.** Stopping, decoding and evaluating ~36K
+   samples stalled submission:
+
+   | Run | Prompt (tok/s) | Decode (tok/s) |
+   |---|---|---|
+   | Profile only | 1993 | 87.6 |
+   | Group 0, reading on the reap path | 1095 | 50.9 |
+   | Long scoreboard, reading on the reap path | 388 | 28.9 |
+
+   Per-kernel GPU times were unchanged (`mul_mm_cm2_q4_0` m=15360: 931-1007 us against 950-1013 us), so the stall
+   was on the host. Fixed with the reader thread: prompt 1981, decode 85.9 and 86.2 tok/s, about 2% off.
+3. **An abort at exit** (`double free or corruption`). The CLI exits without dropping the device, so the reader could
+   be inside an NvPerf session while NvPerf's exit handlers ran. Fixed with an `atexit` handler, registered after
+   NvPerf loads (so it runs first), that stops and joins the reader. That also gives the final print. Two reruns
+   exited 0.
+4. **A `copy` row taking 24-28K samples in the stall runs.** Its intervals hold what ran around the transfer (the
+   profile's untimed overlapped replays); group 0's idle filter had dropped most of them. Transfers are now not noted,
+   so those samples count as uncovered.
+
+**Finding (Gemma 4 12B):**
+- **Group 0:** 53K of 396K samples attributed.
+  - Prompt matmuls (`mul_mm_cm2_q4_0`): warps active 13-16%, DRAM 7-17%.
+  - Decode matvecs: DRAM 82-92% (`glu_mat_vecs_q4_0` 92%, `mat_vecs_q6_k` 88% against the planner's 91% of the
+    bandwidth bound, `mat_vecs_pair_q4_0` 82%). `glu_mat_vecs_multi_q4_0` n=2 reads DRAM 80% at warps active 40%.
+- **Long scoreboard (l1tex):** 81K of 239K samples attributed.
+  - Decode matvecs: 1.26-1.67M stalled warps per us.
+  - Prompt matmuls: 0.13-0.24M.
+  - `mat_vecs_q6_k`, the lm_head: 0.45M.
+
+**Open:**
+- **Stalls per issue across runs.** Stall groups have no issue counter in the same pass, so they print stalled warps
+  per us. Stalls per issue need group 0's issue rate from another run.
+- **Small kernels.** A kernel shorter than a sample (20 us) only gets samples where its dispatches run back to back.
