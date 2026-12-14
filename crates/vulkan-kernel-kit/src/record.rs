@@ -791,7 +791,8 @@ impl Recorded {
 mod tests {
     use super::*;
 
-    // replays the recording in REPLAY_DIR_ENV (a run under RECORD_ENV), slowest first
+    // replays the recording in REPLAY_DIR_ENV (a run under RECORD_ENV), slowest first; with CHECK_FILL_ENV set, each
+    // also filled nonzero, listing those whose time follows their data
     #[test]
     #[ignore = "benchmark"]
     fn replay_a_recording() -> Result<()> {
@@ -803,7 +804,12 @@ mod tests {
         };
         let device = crate::Device::new()?;
         let bench = crate::Bench::new(&device)?;
-        let (mut replayed, skipped) = bench.replay_recorded(Path::new(&dir), 5, 20)?;
+        const CHECK_FILL_ENV: &str = "VULKAN_KIT_CHECK_FILL";
+        let (mut replayed, skipped) = if std::env::var_os(CHECK_FILL_ENV).is_some() {
+            bench.replay_recorded_checking_fill(Path::new(&dir), 5, 20)?
+        } else {
+            bench.replay_recorded(Path::new(&dir), 5, 20)?
+        };
         for (record, why) in &skipped {
             println!("skipped {record}: {why}");
         }
@@ -812,6 +818,20 @@ mod tests {
         println!("{} dispatches replayed", replayed.len());
         for r in replayed.iter().take(ROWS) {
             println!("{r}");
+        }
+        let sensitive: Vec<&crate::Replayed> = replayed
+            .iter()
+            .filter(|r| r.fill_sensitive().is_some())
+            .collect();
+        if replayed.iter().any(|r| r.nonzero.is_some()) {
+            let checked = replayed.iter().filter(|r| r.nonzero.is_some()).count();
+            println!(
+                "{} of {checked} dispatches with large bindings have a time that follows their data:",
+                sensitive.len()
+            );
+            for r in sensitive {
+                println!("{r}");
+            }
         }
         Ok(())
     }
@@ -1097,6 +1117,74 @@ mod tests {
         );
         assert!(text.contains("#define A 8\n") && !text.contains("#define A 4"));
         assert_eq!(passed, [("C", "1")]);
+    }
+
+    // a replay checking its fill flags a kernel whose time follows the contents of a binding too large to snapshot, and
+    // leaves one whose time doesn't
+    #[test]
+    fn a_replay_flags_a_kernel_whose_time_follows_its_data() -> Result<()> {
+        const GROUPS: [u32; 3] = [2048, 1, 1];
+        let dir = std::env::temp_dir().join(format!("vulkan-kit-fill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        record_into(dir.clone());
+        let device = match crate::Device::new() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        let bench = crate::Bench::new(&device)?;
+        let words = 256 * GROUPS[0] as usize;
+        assert!(
+            4 * words as u64 > SNAPSHOT_MAX_BYTES,
+            "the input replays filled, not snapshot"
+        );
+        let shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/tests");
+        let data_loop = crate::compile_for(
+            &shaders.join("data_loop.comp"),
+            &[],
+            crate::Target::default(),
+        )?;
+        let data_loop = bench.pipeline(data_loop, 2, 4, "data_loop")?;
+        let chain = crate::compile_for(&shaders.join("chain.comp"), &[], crate::Target::default())?;
+        let chain = bench.specialized_pipeline(chain, 1, 8, "chain", None, &[1])?;
+        let src = Arc::new(Buffer::new(&device, 4 * words)?);
+        let dst = Arc::new(Buffer::new(&device, 4 * words)?);
+        let never = u32::MAX.to_le_bytes();
+        let chain_push: Vec<u8> = [64u32, u32::MAX]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        device.submit(|r| {
+            r.fill(src.buffer, 4 * words as u64, 0);
+            data_loop.dispatch(r, &[src.buffer, dst.buffer], &never, GROUPS);
+            chain.dispatch(r, &[src.buffer], &chain_push, GROUPS);
+            r.retain(src.clone());
+            r.retain(dst.clone());
+            Ok(())
+        })?;
+        device.synchronize()?;
+        flush_recording();
+        let (replayed, skipped) = bench.replay_recorded_checking_fill(&dir, 2, 10)?;
+        assert!(skipped.is_empty(), "{skipped:?}");
+        for r in &replayed {
+            eprintln!("{r} (nonzero {:?})", r.nonzero);
+        }
+        let by_name = |name: &str| {
+            replayed
+                .iter()
+                .find(|r| r.recorded.name == name)
+                .expect(name)
+        };
+        assert!(
+            by_name("data_loop")
+                .fill_sensitive()
+                .is_some_and(|ratio| ratio > 2.0)
+        );
+        assert_eq!(by_name("chain").fill_sensitive(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     // a dispatch recorded once however often it runs, its small buffer's bytes as they stood before it, and replayed
