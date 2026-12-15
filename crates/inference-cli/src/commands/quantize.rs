@@ -491,6 +491,7 @@ async fn run_kld_resident(options: KldOptions, global: GlobalOptions) -> Result<
             },
             token_source: Some(global.token_source.to_string()),
             device: options.device.clone(),
+            residual_activations: options.residual_activations,
             ..Default::default()
         },
         ..Default::default()

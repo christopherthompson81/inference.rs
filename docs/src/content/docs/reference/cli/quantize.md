@@ -338,4 +338,5 @@ inference quantize kld [OPTIONS] --model-id <MODEL_ID> --kld-base <KLD_BASE>
 | `--device <DEVICE>` |  | With `--resident`, the device to score on (`cuda:N`, `vulkan:N`, ...) [default: the best available] |
 | `--decode` | `false` | With `--resident`, score the base's rows through decode steps over a paged cache, each token fed one at a time as generation feeds its sampled ones (teacher forcing), instead of through one prompt pass: what the decode path's kernels cost |
 | `--dtype <DTYPE>` | `auto` | With `--resident`, the activation dtype to score in (`auto` is the engine's for the device) |
+| `--residual-activations <true\|false>` |  | With `--resident`, whether quantized matmuls also read each int8 activation block's residual [default: the model's choice]. Possible values: `true`, `false`. |
 
