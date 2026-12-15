@@ -790,7 +790,8 @@ impl PendingU32s {
 /// Host memory that recorded work copies from once the host is ready: [`HostGate::wait_then_copy`] holds the copy (and
 /// what is recorded after it) until the host [`HostGate::ring`]s, having written the payload. Work submitted before the
 /// host has what it needs (a token not yet read back) then runs as soon as the host does, with no submit in between.
-/// Each recorded wait takes one ring, and the device waits for it without end.
+/// Each recorded wait takes one ring, and the device waits for it without end. The device may keep the payload's page
+/// cached for the rest of a submission, so a gate is read at most once a submission (a flush between waits).
 pub struct HostGate {
     #[cfg(feature = "vulkan")]
     inner: crate::vulkan_backend::HostGate,
