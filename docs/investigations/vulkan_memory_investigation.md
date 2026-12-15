@@ -199,3 +199,19 @@ the 515 MiB embedding in VRAM. With the head (515) and the rest (~140) both now 
 What still separates the backends' plans (~12 slots): the embedding in VRAM on Vulkan (515 MiB, ~6 slots), the staged
 experts (277 MiB), F32 storage of unquantized layer tensors (~105 MiB). Next: an embedding read from host memory on
 Vulkan, as CUDA does.
+
+## Run 9 - 2026-12-14 22:46
+
+An untied token embedding in host memory on a discrete Vulkan GPU too: `QTensor::to_mapped_host` moves a Vulkan
+weight's blocks into one `exact_host` buffer, which the gather reads over the bus and the CPU side views in place
+(`MappedBlocks`, now for every block type the kernels take, not only an iGPU's Q8_0/Q5_0), and the loader's gate
+takes discrete Vulkan as it takes CUDA (`serve` asks for it unless `--no-embeddings-on-host`).
+
+Default plan (`serve_peak.sh`, nothing pinned, 40K prompt, base 866 MiB): 204 -> 212 experts a layer, chunk 1,536,
+after load 21,495 MiB, peak 23,015 (~0.7 GiB free), prompt 14.9 s. Decode at 204 slots, embedding in VRAM against
+host memory, alternated twice (`dec_text2.sh`, tok/s story / compiler): VRAM 122.2 / 120.3, 122.0 / 120.3; host
+122.3 / 120.4, 122.1 / 119.9; outputs identical. A step reads one row per token over the bus: nothing to measure.
+
+Where the plans stand (default, same desktop): Vulkan 212, CUDA 216. Left between them: the staged experts (~280 MiB)
+and F32 storage of unquantized layer tensors (~105 MiB). Free memory at the peak is lower on Vulkan (~0.7 against
+~1.5 GiB): the arena grows into what the plan leaves while a block fits past `ROOM_MARGIN_BYTES`.
