@@ -58,8 +58,8 @@ pub use record::{
 pub use resident::UnitLimits;
 pub use stats::{Executable, Statistic, StatisticsReport, pipeline_statistics};
 pub use stream::{
-    DISPATCHES_PER_SUBMIT, Footprint, HOST_PHASES_ENV, HostSpan, LABELS_ENV, PROFILE_ENV, Peaks,
-    Retained, WORK_PER_SUBMIT, host_span,
+    DISPATCHES_PER_SUBMIT, Footprint, HOST_PHASES_ENV, HostSpan, LABELS_ENV, PROFILE_ENV,
+    PROFILE_STEPS_ENV, Peaks, Retained, WORK_PER_SUBMIT, host_span, profile_step,
 };
 #[cfg(feature = "bench")]
 pub use telemetry::{GpuState, Telemetry};

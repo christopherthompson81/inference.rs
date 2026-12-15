@@ -215,6 +215,14 @@ impl dyn Pipeline {
         logger: &'a IntervalLogger,
         lookahead: StepLookahead,
     ) -> BoxFuture<'a, Result<StepSubmission, inference_tensor::Error>> {
+        #[cfg(feature = "vulkan")]
+        if self.device().is_vulkan() {
+            inference_tensor::vulkan::profile_step(|| {
+                let tokens: usize = input_seqs.iter().map(|seq| seq.len()).sum();
+                let kind = if is_prompt { "prompt" } else { "decode" };
+                format!("{kind} seqs={} tokens={tokens}", input_seqs.len())
+            });
+        }
         Box::pin(async move {
             let mut ctx = StepCtx {
                 is_prompt,
