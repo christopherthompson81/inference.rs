@@ -566,6 +566,7 @@ impl Pipeline {
         let hazards = crate::stream::time(crate::stream::HostPhase::Hazards);
         recorder.order_dispatch(buffers, self.writes, !ordered);
         drop(hazards);
+        crate::count::note_dispatch(self.name);
         #[cfg(feature = "bench")]
         crate::record::note(recorder, self, buffers, push, groups);
         #[cfg(feature = "bench")]

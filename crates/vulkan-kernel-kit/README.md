@@ -13,6 +13,8 @@ A Vulkan compute runtime for writing and measuring kernels, with the defaults CU
 - **A profiler**: GPU time per dispatch or per batch, host time per recording phase, and debug labels for an
   external GPU profiler.
 - **Compiler statistics** per pipeline (`VK_KHR_pipeline_executable_properties`).
+- **Dispatch counts** for tests: `count_dispatches` tallies each pipeline's dispatches while it lives, and
+  `DispatchCount::assert_ran` fails a test whose op routed its call past the build it means to check.
 - **Workgroups a compute unit** at run time (the `residency` feature, whose probe kernel needs `glslc`; `bench`
   implies it): `Pipeline::workgroups_a_unit` for a spec built `.resident()`, from its statistics and the unit's limits
   (`Device::unit_limits`: a shared-memory probe run once a device and driver and cached).
