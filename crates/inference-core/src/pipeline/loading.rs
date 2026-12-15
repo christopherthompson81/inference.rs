@@ -517,6 +517,9 @@ const OFFLOAD_RUNTIME_RESERVE_BYTES: usize = 1 << 30;
 // Device memory a Vulkan device's mapping of host memory takes, a GiB of host experts (~0.7 MiB measured on a 3090,
 // vulkan_expert_offload investigation Run 4)
 const VULKAN_HOST_MAPPING_BYTES_PER_GIB: usize = 1 << 20;
+// Layers whose uncached experts a long prompt holds staged on a Vulkan device at once: the computing one's, and the next
+// one's copying in beside it
+const VULKAN_STAGED_LAYERS: usize = 2;
 // The paged cache an `auto` cache becomes when MoE experts leave the GPU: its room goes to cached experts, and 3-bit
 // K and V cost nothing measurable on the hybrid models tried (qwen4exp investigation Run 35)
 const OFFLOAD_CACHE_TYPE: crate::PagedCacheType = crate::PagedCacheType::Quant { k: 3, v: 3 };
@@ -638,32 +641,41 @@ impl ExpertCachePlan<'_> {
                 activations,
             ),
         };
-        let mapping = self.host_mapping_bytes(slots)?;
-        Ok(cap.checked_sub(sizes.total_model_size_in_bytes + reserved + cache + mapping))
+        let offloaded = match slots {
+            Some(slots) if primary.is_vulkan() => self.vulkan_offload_bytes(slots)?,
+            _ => 0,
+        };
+        Ok(cap.checked_sub(sizes.total_model_size_in_bytes + reserved + cache + offloaded))
     }
 
-    // What a Vulkan device's page tables for the host experts take of its memory, when they are offloaded
-    fn host_mapping_bytes(&self, slots: Option<usize>) -> Result<usize> {
-        if slots.is_none() || !self.devices[0].is_vulkan() {
-            return Ok(0);
-        }
-        let layers = match self.sizing.weight_source {
-            Some(source) => source.layer_expert_bytes()?.map(|(layers, _)| layers),
+    // What offloaded experts take of a Vulkan device beside their cache: the page tables mapping the host experts, and a
+    // long prompt's staged copies of the uncached ones
+    fn vulkan_offload_bytes(&self, slots: usize) -> Result<usize> {
+        let inventory = match self.sizing.weight_source {
+            Some(source) => source.layer_expert_bytes()?,
             None if matches!(
                 self.sizing.sizing,
                 super::isq_flow::AutoDeviceMapSizing::Checkpoint
             ) =>
             {
                 super::isq_flow::checkpoint_inventory(&self.sizing, self.dtype)?
-                    .map(|inventory| inventory.layer_expert_bytes)
+                    .map(|inventory| (inventory.layer_expert_bytes, inventory.layer_experts))
             }
             None => None,
         };
-        let Some(layers) = layers else {
+        let Some((layers, experts)) = inventory else {
             return Ok(0);
         };
         let host: usize = layers.iter().sum();
-        Ok(((host >> 30) + 1) * VULKAN_HOST_MAPPING_BYTES_PER_GIB)
+        let mapping = ((host >> 30) + 1) * VULKAN_HOST_MAPPING_BYTES_PER_GIB;
+        let staged = layers
+            .iter()
+            .zip(&experts)
+            .filter(|&(_, &n)| n > 0)
+            .map(|(&bytes, &n)| bytes / n * n.saturating_sub(slots))
+            .max()
+            .unwrap_or(0);
+        Ok(mapping + VULKAN_STAGED_LAYERS * staged)
     }
 
     // The paged cache's bytes on the GPU for `tokens`: a host K/V keeps there only the blocks a sparse attention gathers

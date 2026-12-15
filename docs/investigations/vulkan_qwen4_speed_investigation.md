@@ -2754,3 +2754,23 @@ the CPU costs more than its read over the bus, and the per-layer event round tri
 Conclusion: the backends keep different miss paths. CUDA's CPU misses beat any bus read because its doorbell skips the
 host on layers without misses and overlaps the rest (Run 94); Vulkan cannot skip (Run 98), so the bus path stays its
 default and its CPU mode helps nowhere measured.
+
+## Run 102 - 2026-12-14 20:51
+
+#1264, first item: the offload planner did not count a long prompt's staging on Vulkan (each layer stages the next
+one's uncached experts, two layers' worth live at once). `ExpertCachePlan::vulkan_offload_bytes` now adds
+`VULKAN_STAGED_LAYERS` (2) x the largest layer's uncached experts' bytes beside the page tables. Default plans, UD-Q5_K_S,
+3090: `serve --pa-context-len 40960` 192 -> 188 slots; `bench` (28K prompt) 196 -> 192.
+
+Did the old plan overcommit? 28K offloaded prompt (`bench --prompt-len 28672 --iterations 2`), VRAM sampled every 100
+ms (`nvidia-smi`, includes the desktop's ~1 GB):
+```
+                         slots   peak MiB   free MiB   prompt tok/s
+Vulkan, staging ignored    196     23,591        985        3,129
+Vulkan, staging counted    192     23,417      1,159        3,157
+CUDA default plan          208     22,658      1,918        3,013
+```
+No: the reserves around it absorbed the staging, so the fix is correctness, not a failure seen. But the CUDA row says
+Vulkan spends ~2 GB more than CUDA outside the expert cache: 12 fewer slots a layer (~1 GB less cache) and still ~930
+MiB higher at the peak. CUDA at a pinned 196 is not comparable (a pinned cache sizes the paged KV differently: 22,712
+MiB).
