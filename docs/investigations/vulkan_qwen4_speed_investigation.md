@@ -2905,3 +2905,154 @@ abort has turned rare: 0 of 22 runs of the fixed build (plain, profiled and samp
 12 with the cache on and 2 of 12 with `__GL_SHADER_DISK_CACHE=0` set by hand (so not clearly the cache), the
 step-marks build profiled 5 of 9. Too rare now to test a mitigation; #1218 keeps
 the diagnosis (the driver's `[vkrt]_Analysis` thread against our pipeline destroys) for when it shows again.
+
+## Run 109 - 2026-12-15 12:01
+
+#1266: the int8 matrix-core Q5_K prompt matmul on NVIDIA. Its build now exists beside cm2 while it is worked on (the
+NVIDIA filter takes Q5_K too), and `compare_prompt_matmul_families` (alternated, checked) takes Q5_K's Qwen4 shapes.
+Baseline, today's Q5_K kernel (per-lane unpack from global memory), `cargo test -p inference-vulkan --features
+vulkan,vulkan-kernel-kit/device-tests --lib -- --ignored --nocapture compare_prompt_matmul_families` (nextest's
+120 s limit stops it before Q5_K):
+```
+us                         int8      cm2       cm2 / int8
+Q8_0 2048 x 4096 x 2048    563.6     623.8     1.107 (1.091-1.120)
+Q8_0 8192 x 2048 x 2048   1044.0    1259.9     1.207 (1.096-1.270)
+Q8_0  512 x 2048 x 2048     71.2     141.0     1.980
+Q5_K 8192 x 2048 x 2048   1347.5    1319.4     0.979 (0.951-1.029)
+Q5_K 4096 x 2048 x 2048    674.7     694.8     1.030 (1.013-1.038)
+```
+As Run 88. First change: Q5_K's tile rows read coalesced into shared memory, as Q8_0's are (a step of 4 sub-blocks is
+half a super-block: its header and fifth bits, 12 words, and that half's nibbles, 16 words, a row).
+
+## Run 110 - 2026-12-15 12:18
+
+Q5_K's tile rows read coalesced into shared memory (`RAW_TILE_ROWS` in `q5_k_int8.glsl`, the dense build only; the
+main's raw path generalized to a type's own word places, `UNPACK_RAW_ROW`), then unpacked a block a lane. Correct
+(`every_prompt_matmul_build_matches_its_reference`, `matrix_core_prompt_matmuls_match_their_reference`), not faster:
+```
+us                         int8      cm2       cm2 / int8
+Q5_K 8192 x 2048 x 2048   1397.5    1330.9     0.952 (0.932-0.989)
+Q5_K 4096 x 2048 x 2048    727.2     744.4     1.024 (1.012-1.051)
+```
+The sub-block's scale read indexed a uvec3 by a lane's runtime sub-block; rewritten branch-free over three bytes:
+1372.5 / 700.1 against cm2 1308.4 / 701.9. No change either.
+
+## Run 111 - 2026-12-15 12:18
+
+Probes (not kept): `NO_OFFSET` (drops the min term `-dmin * m * d_x * sum q_x`, wrong output) on each path.
+```
+us                                   Q5_K 8192 x 2048    Q5_K 4096 x 2048    cm2 alongside
+per-lane unpack, min term (Run 109)       1347.5              674.7          1319 / 695
+per-lane unpack, no min term              1262.5              620.9          1350 / 712
+raw rows, min term (Run 110)              1372.5              701.0          1308 / 702
+raw rows, no min term                     1045.7              550.6          1383 / 735
+Q8_0 8192 x 2048 (no min term by type)    1073.0
+```
+Unpacking is not the cost once the rows come coalesced: without the min term, Q5_K runs at Q8_0's speed (1.32x cm2).
+The min term costs 330 us on the raw path (85 us on the per-lane one): its third FMA a product, and wc.y, xd.y kept,
+past 255 registers (most likely spill; the raw path also keeps 14 prefetch words a lane). Next: take the min term
+off the per-element loop. It is a rank-K product of its own, O (rows x blocks, -dmin * m) times Y (blocks x tokens,
+d_x * sum q_x): one f16 matrix-core product a 16 blocks (4 steps) into an f32 accumulator, added to the sums, in
+place of 16 FMAs an element. CUDA keeps both as half2 too (x_dm, y ds).
+
+## Run 112 - 2026-12-15 12:30
+
+The min term as a product of its own on NVIDIA's layout (`mul_mmq_cm_main.glsl`, `#ifndef NO_OFFSET` and
+`NV_LAYOUT`): each step writes its blocks' offsets (`-dmin * m`, rows) and `d * sum q` (tokens) as f16 into a 16-block
+round in shared memory; after every 16 blocks (or the last step, the round's stale slots zeroed) each subgroup runs
+one 16 x 16 x 16 f16 product a tile into a zeroed f32 accumulator and adds it to its sums. The f32 accumulator's
+layout is checked against the pinned int32 one at the start, as the int32 one is. RDNA keeps the per-element FMA.
+```
+us                         int8      cm2       cm2 / int8
+Q8_0 8192 x 2048 x 2048   1071.0    1299.8     1.214 (1.140-1.284)
+Q5_K 8192 x 2048 x 2048   1147.9    1363.2     1.188 (1.175-1.284)
+Q5_K 4096 x 2048 x 2048    593.4     721.4     1.216 (1.179-1.236)
+```
+From 0.95-1.03x cm2 to 1.19-1.22x; error the same (4.549e-4 relative, against 4.548e-4 per element in f32), as
+CUDA's half2 ds would have it. 100 us short of the no-min-term probe (1046): the round's shared writes and products.
+
+Break probes (each restored): skipping the short round's zero fill, and adding `0.0 * mins`, both passed the two
+prompt matmul tests. Their activations were symmetric about zero, so a block's `d * sum q` (what the min term scales)
+was near zero, and Q5_K was not among the routing test's cases (its 2688 columns are not whole super-blocks). Now:
+activations about a mean (`biased_rows`, both tests), and the routing test takes per-case columns, Q5_K at 2304
+(72 blocks: a short last round), against `dequantized`'s weights instead of a simple-block reference. The probes
+then fail: no zero fill, `Q5K 4096 x 130: token 0 row 0: 1415.32 vs 1422.17`; no min product, the same test plus
+`Int8 Q5K (mul_mmq_cm_q5_k): error 5.843e-2 past 2.0e-3`. `--lint --vulkan`: 188/188, lint clean.
+
+## Run 113 - 2026-12-15 12:33
+
+End to end, Qwen4 UD-IQ4_XS 2K prompt resident (`iters.sh`), 4 alternated pairs: the #1306 build against this one.
+```
+           prompt tok/s                       TTFT ms
+base       4533  4514  4506  4516  (4517)     451.8  453.8  454.6  453.5  (453.4)
+int8 Q5_K  4636  4605  4589  4568  (4599)     441.7  444.8  446.4  448.5  (445.3)
+```
++1.8% prompt, -8 ms TTFT, every pair the same way. `VULKAN_KIT_PROFILE_STEPS`: each 2K step runs `mul_mmq_cm_q5_k`
+30 times at each shape, 1093 us (8192 x 2048) and 593 us (4096 x 2048), 50.6 ms against cm2's ~61 ms. Run 88 put
+CUDA's mmq at 770 us for the larger shape, so ~10 ms more would be there.
+
+## Run 114 - 2026-12-15 12:47
+
+Numerics. `quantize kld --resident` takes one GGUF file, so the UD-IQ4_XS shards were merged with llama.cpp's
+`llama-gguf-split --merge` (deleted after). Our GGUF loader refused the result, `GGUF split.count must be positive`:
+the merge writes `split.count = 0` on the whole file (gguf-split.cpp), and llama.cpp's loader reads a count of 0 or
+1 as no split. Fixed to match (`declared_split_count`), with a test (break-probed: failing on the old rule).
+
+Base: Vulkan F32 with no int8 builds (`INFERENCE_VULKAN_NO_INT8_CM=1`, cm2's f16 activations everywhere), wikitext-2
+test, 12 chunks of 2,048. Master's int8 set is a build with this branch's filter reverted to Q8_0 alone.
+```
+scored as                         mean KLD   median    p99      same top   PPL (base 6.1598)
+int8 Q8_0 (master)                0.01555    0.00425   0.1849   95.19%     6.1748
+int8 Q8_0 + Q5_K (this)           0.01590    0.00436   0.1800   95.10%     6.1796
+CUDA BF16 (F32 refused: its recurrence kernels take f16/bf16)
+                                  0.02706    0.00874   0.2764   93.63%     6.1511
+```
+Q5_K's int8 build adds 0.0004 to master's, within one run's noise; the int8 activations as a whole sit nearer the
+cm2 base than CUDA does. That master's Q8_0 int8 alone moves Qwen4 by 0.0156 against cm2 is worth its own look
+(q8_1 activations a block against f16): not this change's.
+
+## Run 115 - 2026-12-15 14:06
+
+Run 114's 0.0156 (master's Q8_0 int8 against a cm2 base) measured int8 against f16 activations, not against the model.
+Earlier work this repeats in part: q8_1 activations cost Qwen3.8 27B ~0.0001-0.0009 (tqllm Run 15, exl3 Run 58);
+Qwen4's hyper-connection reads lost ~0.04 to q8_1 and 0.0135 to f16 (#620, Run 53), which is why they read f32 (no
+int8 path); Gemma 4's q8_1 floor (~0.1) is why `residual_activations` exists (sliding-window Runs 23-27), and kit
+Run 41 left Qwen4 with the residual unmeasured (`quantize kld` didn't take it). Found on the way: the int8 prompt gate
+ignored `op.residual`, so a residual model (Gemma 4) with Q8_0 (now Q5_K) tensors took plain q8_1 prompts on NVIDIA
+since Run 88; the gate now declines them to cm2 (test case per type, break-probed), and `quantize kld` takes
+`--residual-activations`.
+
+Against llama.cpp's BF16 base (`llama-bf16-wikib-c512-ch40.kld`, 40 x 512), Qwen4 UD-IQ4_XS (shards `;`-joined),
+`kld_res.sh`:
+```
+                                        mean KLD   median    p99      same top   PPL (base 7.5550)
+Vulkan, int8 off (NO_INT8_CM)           0.05841    0.02074   0.6671   90.71%     7.6321
+Vulkan, master (Q8_0 int8)              0.05904    0.02063   0.6858   90.57%     7.5890
+Vulkan, this branch (Q8_0 + Q5_K int8)  0.05843    0.02065   0.6278   90.47%     7.6035
+Vulkan, residual on (prompts to cm2)    0.05841    0.02074   0.6671   90.71%     7.6321
+CUDA default                            0.06357    0.02231   0.6848   90.18%     7.5808
+Vulkan decode steps                     0.05953    0.02122   0.6807   90.29%     7.5780
+Vulkan decode steps, residual on        0.05941    0.02079   0.7021   90.62%     7.6194
+CUDA decode steps                       0.06260    0.02257   0.6886   90.30%     7.6052
+CUDA, residual on (prompt or decode)    fails: residual resolves CUDA's dtype to f32, whose GDN recurrence kernels
+                                        (`prepare_recurrence_inputs_cuda`) take f16/bf16 only
+```
+- Against the model the int8 sets are level with f16 (within 0.0006 mean, medians 0.0206-0.0207): Run 114's 0.0156
+  was a sideways move between two roundings, both ~0.058 from BF16. Nothing to remedy; the int8 Q5_K build stays.
+- Qwen4's decode is 0.001 above its prompt pass on Vulkan here (kit Run 41 saw ~0.017 on UD-Q5_K_S), and the residual
+  doesn't move it: no case for `residual_activations` on Qwen4.
+- Lesson: score a numerics change against the model's own reference; a base from another rounding mixes in its own.
+
+## Run 116 - 2026-12-15 14:06
+
+#1218 again: the int8-off run above aborted at exit (glibc: `corrupted double-linked list`,
+from `unlink_chunk` in `_int_malloc`). `coredumpctl dump`, gdb over every thread (core deleted after): thread 1 (the abort) in
+`libnvidia-gpucomp.so.620.70.10` -> `malloc`; the main thread in `vkDestroyDevice` <- `ash destroy_device` <-
+`vulkan-kernel-kit device.rs:1815 destroy` <- `shut_down` <- `inference-tensor shut_down_at_exit` <-
+`__run_exit_handlers`. Same window as Run 108's sample (`Kernels::destroy`): our teardown frees driver state while the
+driver's compiler thread works. 1 abort in this session's ~11 model runs since #1306.
+Vulkan offers no query for that thread (pipeline creation feedback and executable properties end at creation;
+deferred host operations cover ray tracing only; `VK_NV_disk_cache_utils` is listed but not in the 1.4.341 registry).
+Options: wait at teardown until `[vkrt]_Analysis`'s CPU time (`/proc/self/task/*/stat`) stops moving; skip device
+teardown at process exit; or pipeline binaries (`VK_KHR_pipeline_binary`, untested whether they leave the driver
+anything to analyze).

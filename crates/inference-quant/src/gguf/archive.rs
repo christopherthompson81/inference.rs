@@ -742,21 +742,7 @@ impl GgufArchive {
 
         let mut components = Vec::new();
         while !parsed.is_empty() {
-            let has_split_metadata = parsed[0].metadata.contains_key(SPLIT_NO)
-                || parsed[0].metadata.contains_key(SPLIT_COUNT);
-            let count = if has_split_metadata {
-                metadata_usize(&parsed[0].metadata, SPLIT_COUNT)?.ok_or_else(|| {
-                    Error::msg(format!(
-                        "GGUF shard `{}` is missing `{SPLIT_COUNT}`",
-                        parsed[0].path.display()
-                    ))
-                })?
-            } else {
-                1
-            };
-            if count == 0 {
-                inference_tensor::bail!("GGUF `{SPLIT_COUNT}` must be positive");
-            }
+            let count = declared_split_count(&parsed[0].metadata)?.unwrap_or(1);
             if count > parsed.len() {
                 inference_tensor::bail!(
                     "{} GGUF shards remain, but split metadata declares {count}",
@@ -1530,9 +1516,10 @@ fn validate_header_minimum(
 }
 
 fn validate_and_order_splits(shards: &mut [ParsedShard]) -> Result<()> {
-    let has_split_metadata = shards.iter().any(|shard| {
-        shard.metadata.contains_key(SPLIT_NO) || shard.metadata.contains_key(SPLIT_COUNT)
-    });
+    let mut has_split_metadata = false;
+    for shard in shards.iter() {
+        has_split_metadata |= declared_split_count(&shard.metadata)?.is_some();
+    }
     if !has_split_metadata {
         if shards.len() != 1 {
             inference_tensor::bail!(
@@ -1705,6 +1692,12 @@ fn validate_component_type(component: &GgufArchive) -> Result<()> {
             ),
         },
     }
+}
+
+// a shard's count, where it declares more than one: llama.cpp's merge leaves `split.count` 0 on the whole file, and its
+// loader reads 0 or 1 as no split
+fn declared_split_count(metadata: &HashMap<String, Value>) -> Result<Option<usize>> {
+    Ok(metadata_usize(metadata, SPLIT_COUNT)?.filter(|&count| count > 1))
 }
 
 fn metadata_usize(metadata: &HashMap<String, Value>, key: &str) -> Result<Option<usize>> {
@@ -2226,6 +2219,30 @@ pub(crate) mod tests {
         );
         let archive = GgufArchive::open_file(file.path())?;
         assert!(archive.tensor_data("odd.weight").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_merged_file_with_split_count_zero_opens_whole() -> Result<()> {
+        let merged = write_test_gguf(
+            &[
+                ("general.architecture", Value::String("qwen3".to_string())),
+                (GENERAL_ALIGNMENT, Value::U32(DEFAULT_ALIGNMENT as u32)),
+                (SPLIT_NO, Value::U16(0)),
+                (SPLIT_COUNT, Value::U16(0)),
+                (SPLIT_TENSORS_COUNT, Value::I32(1)),
+            ],
+            &[TestTensor {
+                name: "whole.weight",
+                shape: vec![8],
+                dtype: 0,
+                data: vec![2; 32],
+                offset: None,
+            }],
+            DEFAULT_ALIGNMENT,
+        );
+        let archive = GgufArchive::open([merged.path()])?;
+        assert_eq!(archive.tensor_data("whole.weight")?.bytes(), [2u8; 32]);
         Ok(())
     }
 

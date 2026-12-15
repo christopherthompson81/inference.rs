@@ -245,6 +245,7 @@ async fn main() -> Result<()> {
         let request = PromptLogitsRequest {
             reference: None,
             record_from: None,
+            decode_from: None,
             model: None,
             prompt: PromptInput::Tokens([vec![bos_token], chunk.to_vec()].concat()),
             output: LogitsOutput::Logprobs,
@@ -256,6 +257,7 @@ async fn main() -> Result<()> {
                 let warm = PromptLogitsRequest {
                     reference: None,
                     record_from: None,
+                    decode_from: None,
                     model: None,
                     prompt: PromptInput::Tokens(prompt[..=prefix].to_vec()),
                     output: LogitsOutput::Logprobs,
@@ -318,6 +320,7 @@ async fn llama_cpp_window(model: &Model, text: String, ctx: usize) -> Result<f64
     let request = PromptLogitsRequest {
         reference: None,
         record_from: None,
+        decode_from: None,
         model: None,
         prompt: PromptInput::Tokens(tokens[..ctx].to_vec()),
         output: LogitsOutput::Logprobs,
@@ -416,6 +419,7 @@ async fn write_kld_base(
             .prompt_logits(PromptLogitsRequest {
                 reference: None,
                 record_from: Some(first),
+                decode_from: None,
                 model: None,
                 prompt: PromptInput::Tokens(chunk_prompt(chunk, bos)),
                 output: LogitsOutput::Logprobs,
@@ -539,6 +543,7 @@ async fn kl_divergence(model: &Model, path: &Path, out: Option<&Path>) -> Result
                 audio: Vec::new(),
                 reference: Some(reference),
                 record_from: None,
+                decode_from: None,
             })
             .await?;
         let vocab = scored.vocab_size;

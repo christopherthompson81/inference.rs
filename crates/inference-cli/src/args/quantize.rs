@@ -111,6 +111,10 @@ pub struct KldOptions {
     /// With `--resident`, the activation dtype to score in (`auto` is the engine's for the device)
     #[arg(long, default_value = "auto", requires = "resident", value_parser = |s: &str| s.parse::<ModelDType>())]
     pub dtype: ModelDType,
+    /// With `--resident`, whether quantized matmuls also read each int8 activation block's residual [default: the
+    /// model's choice]
+    #[arg(long, value_name = "true|false", requires = "resident")]
+    pub residual_activations: Option<bool>,
 }
 
 #[derive(Args, Clone)]
