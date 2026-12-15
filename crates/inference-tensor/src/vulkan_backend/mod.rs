@@ -6443,7 +6443,8 @@ mod tests {
     }
 
     // the per-output dot products, which take up to 8 of a column's rows a workgroup: rows across a block's edge, a
-    // batch, b transposed, each dtype; every row is bitwise its one-row product (a verify row is a decode row)
+    // batch, b transposed, each dtype, k off four values (the one-at-a-time loads); every row is bitwise its one-row
+    // product (a verify row is a decode row)
     #[test]
     fn vulkan_dot_matmul_rows_match_their_one_row_products() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
@@ -6453,6 +6454,7 @@ mod tests {
                 (2, 3, 5, 700),
                 (1, 8, 40, 5120),
                 (3, 11, 7, 300),
+                (1, 3, 9, 1001),
             ] {
                 let a = Tensor::randn(0f32, 1.0, (batch, m, k), &Device::Cpu)?.to_dtype(dtype)?;
                 let b = Tensor::randn(0f32, 1.0, (batch, n, k), &Device::Cpu)?

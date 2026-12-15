@@ -297,3 +297,21 @@ f32 values do. Break probes fail them: the bf16 gather's pair swapped, the route
 prompt. BF16 14.5 s, F32 14.88 s (Run 7: BF16 34.9 s against F32 14.8 s). Peak over load 1262 MiB BF16, 1281 MiB F32:
 the prompt chunk's activations are a small part of it. The long-prompt gap from Run 7 is gone; BF16 prompts are level
 with F32 or slightly ahead, as on Qwen3.5 (Run 12).
+
+## Run 16 - 2026-12-15 07:30
+
+Question: what is left of Qwen4's BF16 decode gap (Run 14: ~116 against F32 122)? `VULKAN_KIT_PROFILE=1` over
+`dec_text2.sh`, F32 and BF16 kernel totals side by side: the largest loss was `matmul_bf16_dot`, the per-output product
+over the unquantized weights. It loaded one 16-bit value at a time while `matmul_f32_dot_vec4` loads four floats. The
+router (n=257, k=2048) took 8.5 us against F32's 6.0, the 8192-row product 108.9 us against 75.0 (half the bytes),
+the 2048-row one 24.6 us against 1.0.
+
+Change: `matmul_bf16_dot_vec4` (and its f16 build), the same shader loading four 16-bit values as a uvec2 when both
+operands run along k from four-value boundaries (`contiguous_k`, now shared with the f32 path).
+
+After: router 5.8 us, 8192 rows 56.1 us, 2048 rows 10.5 us. `dec_text2.sh` BF16 117.3 / 118.0 and 121.1 / 119.1, F32
+121.8 / 121.6. The BF16 text changed (sums in the four-wide order). KLD unchanged: Qwen3.5-0.8B 0.00124, Qwen3-8B
+0.00055. The tiny Flash-Next BF16 log-prob error was 0.609 before this change (Run 13's figure); tolerance stays 0.75.
+
+`vulkan_dot_matmul_rows_match_their_one_row_products` gained a k = 1001 case for the one-at-a-time loads. Break probe:
+b's lanes swapped fails it. (Swapping both operands' lanes alike passed, since the dot product is the same.)

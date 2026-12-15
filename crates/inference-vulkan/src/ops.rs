@@ -542,6 +542,24 @@ fn words(values: &[usize]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// both operands run along k from four-value boundaries: the builds that load four at a time apply
+fn contiguous_k(op: &MatMul<'_>) -> bool {
+    let (a, b) = (op.a, op.b);
+    a.col_stride == 1
+        && b.row_stride == 1
+        && [
+            a.offset,
+            a.row_stride,
+            a.batch_stride,
+            b.offset,
+            b.col_stride,
+            b.batch_stride,
+            op.k,
+        ]
+        .iter()
+        .all(|v| v.is_multiple_of(4))
+}
+
 impl Recorder<'_> {
     /// A reduction of few long f32 rows over many workgroups ([`Rows::split_scratch_words`]), partials in `values`
     /// and `indices`, then a workgroup a row.
@@ -1554,9 +1572,12 @@ impl Recorder<'_> {
         let work = (count as u64).saturating_mul(op.k as u64);
         self.add_work(work);
         let kernels = &self.context.kernels;
-        let (dot, simple) = match half {
-            Half::Bf16 => (&kernels.matmul_bf16_dot, &kernels.matmul_bf16),
-            Half::F16 => (&kernels.matmul_f16_dot, &kernels.matmul_f16),
+        let vec4 = contiguous_k(op);
+        let (dot, simple) = match (half, vec4) {
+            (Half::Bf16, false) => (&kernels.matmul_bf16_dot, &kernels.matmul_bf16),
+            (Half::Bf16, true) => (&kernels.matmul_bf16_dot_vec4, &kernels.matmul_bf16),
+            (Half::F16, false) => (&kernels.matmul_f16_dot, &kernels.matmul_f16),
+            (Half::F16, true) => (&kernels.matmul_f16_dot_vec4, &kernels.matmul_f16),
         };
         if op.k >= DOT_MIN_K {
             let groups = dot_groups(op);
@@ -1688,20 +1709,7 @@ impl Recorder<'_> {
             4 * (reads(a.batch_stride, op.m * op.k) + reads(b.batch_stride, op.n * op.k) + count),
         );
         let tiled = op.m >= TILED_MIN && op.n >= TILED_MIN && op.batch <= MAX_GROUPS_Z;
-        // both operands run along k from four-float boundaries: the builds that load four at a time apply
-        let contiguous_k = a.col_stride == 1
-            && b.row_stride == 1
-            && [
-                a.offset,
-                a.row_stride,
-                a.batch_stride,
-                b.offset,
-                b.col_stride,
-                b.batch_stride,
-                op.k,
-            ]
-            .iter()
-            .all(|v| v.is_multiple_of(4));
+        let contiguous_k = contiguous_k(op);
         // on an iGPU too, unlike the quantized matmuls: f32 has no int8 dot product to lose to (a 780M's Parakeet
         // encoder products ran ~1 TFLOPS tiled, 1.5-2.4 here)
         if tiled

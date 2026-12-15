@@ -21,9 +21,23 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer A { ELEM a[]; };
 layout(std430, binding = 1) readonly buffer B { ELEM bm[]; };
 layout(std430, binding = 2) buffer C { ELEM c[]; };
-#ifdef VEC4
+#if defined(VEC4) && defined(BF16)
+// four 16-bit values a load
+layout(std430, binding = 0) readonly buffer A4 { uvec2 a4[]; };
+layout(std430, binding = 1) readonly buffer B4 { uvec2 b4[]; };
+vec4 load4(uvec2 v) {
+    if (HALF_F16) {
+        return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
+    }
+    return uintBitsToFloat(uvec4(v.x << 16, v.x & 0xffff0000u, v.y << 16, v.y & 0xffff0000u));
+}
+#define A4(i) load4(a4[i])
+#define B4(i) load4(b4[i])
+#elif defined(VEC4)
 layout(std430, binding = 0) readonly buffer A4 { vec4 a4[]; };
 layout(std430, binding = 1) readonly buffer B4 { vec4 b4[]; };
+#define A4(i) a4[i]
+#define B4(i) b4[i]
 #endif
 
 layout(push_constant) uniform PushConstants {
@@ -72,14 +86,14 @@ void main() {
     uint ams4 = pc.a_ms / 4;
     for (uint j = t; j < k4; j += 2 * THREADS) {
         bool second = j + THREADS < k4;
-        vec4 w0 = b4[ib4 + j];
-        vec4 w1 = second ? b4[ib4 + j + THREADS] : vec4(0.0);
+        vec4 w0 = B4(ib4 + j);
+        vec4 w1 = second ? B4(ib4 + j + THREADS) : vec4(0.0);
         [[unroll]] for (uint r = 0; r < ROWS; r++) {
             if (r < rows) {
                 uint at = ia4 + r * ams4 + j;
-                s[r] += dot(a4[at], w0);
+                s[r] += dot(A4(at), w0);
                 if (second) {
-                    s[r] += dot(a4[at + THREADS], w1);
+                    s[r] += dot(A4(at + THREADS), w1);
                 }
             }
         }
