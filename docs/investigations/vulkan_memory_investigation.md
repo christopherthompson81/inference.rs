@@ -138,3 +138,37 @@ Left: Vulkan still holds ~0.9 GiB more than CUDA right after load at equal slots
 the staged experts ~235 MiB at 200 slots, and the warmup's temporaries, now in arena blocks), which is what keeps the
 planner 8 slots short of CUDA; and the arena grows into the headroom while the device has room for a block, so its
 peak sits ~1 GiB under the device's size whatever the plan.
+
+## Run 7 - 2026-12-14 22:18
+
+Why the default plan gives Vulkan 200 slots and CUDA 208 (probes, removed; `load_only.sh`, a server loaded and stopped
+with no request; process memory from `nvidia-smi --query-compute-apps`).
+
+Real memory after load at 200 slots, CHUNK 2048: CUDA 20,074 MiB, Vulkan 20,968 MiB (+894). Vulkan's live buffers (a
+probe logging each device buffer's creation and drop) come to 20,184 MiB: expert stacks and layer weights 17,952,
+embedding + output head 1,035 (Q8_0, as on CUDA), recurrent state 452 (61 buffers), per-layer small weights 470,
+`load_serving_written` 253. Beside them: free arena ranges 584 MiB (the warmup's temporaries' holes, in blocks the
+long-lived recurrent buffers also sit in; the next prompt's temporaries take them) and ~200 MiB of driver objects.
+The F32 storage of the file's unquantized tensors (112 MiB at BF16) adds ~110 MiB.
+
+The planner's terms at 208 slots (probe in `ExpertCachePlan::spare`):
+```
+          available  cap     model   reserved  cache  offloaded
+CUDA      22,936     22,424  20,179  1,296     659    0
+Vulkan    23,053     22,541  20,611  1,328     659    258
+```
+Vulkan sees more free memory; it loses on the model's estimated size (+432 MiB) and the staging charge. The model is
+sized in the activation dtype, BF16 on CUDA and F32 on Vulkan (its kernels take F32 activations):
+```
+          total   non-mapped  layers
+CUDA      19,521  1,110       18,411
+Vulkan    19,953  1,433       18,519      (200 slots)
+```
+The layers come from the file's bytes (`layer_resident_bytes`), +108 MiB for F32: about what F32 storage costs. The
+non-mapped part comes from the loader's formula, whose embedding and head terms are element counts over whole-number
+pack factors: Q8_0 at BF16 floors to 1 (970 MiB each), at F32 to 3 (646 MiB each), against 515 MiB real. Later
+adjustments then take CUDA's down to 1,110 and bring Vulkan's up to 1,433, against ~1,034 MiB real on both.
+
+So the 8 slots are a sizing error, not memory Vulkan uses: the non-mapped estimate is off by +76 MiB on CUDA and +399
+MiB on Vulkan. Fix to try: size a GGUF's language-model ends (and other non-layer tensors that live on the device) from
+the file's bytes, as the layers already are.
