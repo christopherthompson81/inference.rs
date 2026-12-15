@@ -142,3 +142,23 @@ Break probes:
 - BF16 `paged_decode` returning zeros: passes. It never runs; with BF16 the QSA layers' decode declines its kernels
   (`qsa_rows_attention` returns `None` unless F32) and attends through generic ops.
 - BF16 keys zeroed in the cache write: 0.587 / 1.253 / 1.516 / 1.287 by prompt (~1.39 overall): fails.
+
+## Run 9 - 2026-12-15 05:06
+
+Step 2, first family: the quantized matvec reads and writes bf16. `MatVec` gained `x_bf16`/`y_bf16`; `quantize_q8_1`
+and `convert_f16` have twins reading bf16 (spec constant `X_BF16`); the decode matvecs store bf16 under a `pc.m` bit
+(no twin pipelines for the 51 builds); the tiled, matrix-core and verify builds stage f32 and narrow once. GGUF matmuls
+(`qmatmul_forward`, `block_matmul`) pass bf16 through. Test `bf16_matvecs_store_the_f32_sums_rounded`: decode,
+verify and prompt rows give the f32 sums rounded, bit for bit (break probe: a truncating narrowing fails it).
+
+`small_gen.sh`, Qwen3-8B Q4_K_M, `--vulkan --dtype bf16` (texts identical to Run 2's):
+
+| run | decode tok/s | 2.9K prompt tok/s |
+|---|---|---|
+| widening (Run 2 binary, rerun) | 90.7 / 89.9 | 2,706 |
+| native matvec I/O | 93.4 / 89.5 | 2,701 |
+
+Barely moved. The profile shows why: `convert_bf16` still runs ~100K times in 5 s (~6 a layer a token), now as other
+ops narrowing their f32 outputs (attention's `paged_decode_reduce > convert_bf16`, RoPE's `map_bf16` chain, the
+widened cache write) before a matvec reads them; dispatches 352K -> 348K. The matvec's own edges were a small share; the
+generic ops between them are the cost. Next: the fused norms and `qkv_norm_rope` in bf16, then attention's q and output.

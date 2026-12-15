@@ -553,6 +553,13 @@ pub fn qmatmul_forward(w: &QMatMul, a: &Tensor) -> Result<Tensor> {
             );
         }
     }
+    // Vulkan's quantized matvec reads and writes bf16 itself
+    if a.dtype() == DType::BF16
+        && let QMatMul::QTensor(q) = w
+        && q.vulkan_block_weight()?.is_some()
+    {
+        return w.forward(&a.contiguous()?);
+    }
     // candle's QMatMul only takes F32
     let original_dtype = a.dtype();
     let x = w.forward(&a.to_dtype(DType::F32)?)?;

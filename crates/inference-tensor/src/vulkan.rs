@@ -578,7 +578,7 @@ impl BlockWeight {
         }
     }
 
-    /// `x (.., cols)` times the first expert's matrix transposed: `(.., rows)` f32.
+    /// `x (.., cols)` times the first expert's matrix transposed: `(.., rows)`, bf16 for bf16 `x`, else f32.
     pub fn matmul(&self, x: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "vulkan")]
         return crate::vulkan_backend::block_matmul(

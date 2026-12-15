@@ -1980,7 +1980,11 @@ pub(crate) fn block_matmul(
     (rows, cols): (usize, usize),
     x: &Tensor,
 ) -> Result<Tensor> {
-    let x = x.to_dtype(DType::F32)?.contiguous()?;
+    // bf16 rows stay bf16, the matvec reading and writing them
+    let x = match x.dtype() {
+        DType::BF16 => x.contiguous()?,
+        _ => x.to_dtype(DType::F32)?.contiguous()?,
+    };
     let mut dims = x.dims().to_vec();
     if dims.last() != Some(&cols) {
         crate::bail!("a ({rows}, {cols}) block weight times {:?}", x.shape());
@@ -3715,7 +3719,8 @@ pub(crate) fn quantized_mat_vec(
     k: usize,
 ) -> Result<VulkanStorage> {
     let rows = l.shape().elem_count() / k;
-    let out = xs.empty(rows * n, DType::F32)?;
+    let bf16 = xs.dtype() == DType::BF16;
+    let out = xs.empty(rows * n, xs.dtype())?;
     let weights: Arc<dyn Bound> = weights.clone();
     let residual = crate::residual::residual_activations();
     let scratch = Arc::new(xs.device.buffer(MatVec::scratch_bytes(rows, k, residual))?);
@@ -3734,6 +3739,8 @@ pub(crate) fn quantized_mat_vec(
                 x_rows: rows,
                 scratch: &scratch,
                 residual,
+                x_bf16: bf16,
+                y_bf16: bf16,
             })
         })
         .map_err(vk_err)?;

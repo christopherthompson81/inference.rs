@@ -315,7 +315,10 @@ impl QVulkanStorage {
         };
         let (n, k) = shape.dims2()?;
         let dims = l.shape().dims();
-        if xs.dtype() != DType::F32 || !l.is_contiguous() || dims.last() != Some(&k) {
+        if !matches!(xs.dtype(), DType::F32 | DType::BF16)
+            || !l.is_contiguous()
+            || dims.last() != Some(&k)
+        {
             return Ok(None);
         }
         let weights = self.gpu_copy()?;

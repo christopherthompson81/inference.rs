@@ -40,7 +40,14 @@ shared bool last_of_block;
 #define ACCUM_ROW(mi) if ((mi) < M) ACCUM_BODY(mi)
 #define REDUCE_ROW(mi) if ((mi) < M) { REDUCE_BODY(mi) }
 // pc.m's activation rows, and whether its RESIDUAL_ROWS bit is set
-#define M_RES uint M = pc.m & 0xffffu; bool RESIDUAL = pc.m > 0xffffu;
+#define M_RES uint M = pc.m & 0xffffu; bool RESIDUAL = (pc.m & 0x10000u) != 0u;
+#ifdef Q8_OUT
+#define STORE_Y(at, v) y[at] = v;
+#else
+#include "bf16.glsl"
+// y as bf16 where pc.m's Y_BF16_ROWS bit is set
+#define STORE_Y(at, v) if ((pc.m & 0x20000u) != 0u) { y16[at] = uint16_t(f32_to_bf16_bits(v)); } else { y[at] = v; }
+#endif
 
 #ifdef PAIR_BLOCKS
 // Q4_0 only: a lane takes two neighbouring blocks, 36 bytes and 4-aligned (an even count a row, the matrix 4-aligned):
@@ -112,7 +119,7 @@ void main() {
                 for (uint g = 0; g < gl_NumSubgroups; g++) {
                     sum += partial[r * MAX_M + mi][g];
                 }
-                y[pc.y_base + mi * pc.rows + row0 + r] = sum;
+                STORE_Y(pc.y_base + mi * pc.rows + row0 + r, sum)
             }
         }
     }
@@ -153,7 +160,7 @@ void main() {
         }
         float sum = subgroupClusteredAdd(acc[mi], SHORT_LANES);
         if (lane == 0 && row < pc.rows) {
-            y[pc.y_base + mi * pc.rows + row] = sum;
+            STORE_Y(pc.y_base + mi * pc.rows + row, sum)
         }
     }
 }
@@ -244,7 +251,7 @@ void main() {
                     continue;
                 }
 #endif
-                y[pc.y_base + mi * pc.rows + row0 + r] = sum;
+                STORE_Y(pc.y_base + mi * pc.rows + row0 + r, sum)
             }
         }
     }
