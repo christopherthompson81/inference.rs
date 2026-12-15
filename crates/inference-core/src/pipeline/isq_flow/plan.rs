@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc};
 use anyhow::Result;
 use inference_nn::moe::OFFLOAD_STAGING_EXPERTS;
 use inference_quant::GgufType;
-use inference_quant::{IsqType, QuantizedWeightSource};
+use inference_quant::{EndBytes, IsqType, QuantizedWeightSource};
 use inference_tensor::{DType, Device};
 use tracing::{debug, info};
 
@@ -126,6 +126,24 @@ pub(crate) struct AutoDeviceMapSizingInputs<'a> {
 }
 
 impl AutoDeviceMapSizes {
+    // A whole-number pack factor rounds down, so the embedding and head cost up to twice their bytes; the source knows
+    // them. Never below those bytes, should a loader have counted them with a larger pack factor.
+    fn with_source_ends(mut self, ends: [Option<EndBytes>; 2], embedding_on_host: bool) -> Self {
+        let (mut over, mut resident) = (0, 0);
+        for end in ends
+            .into_iter()
+            .skip(usize::from(embedding_on_host))
+            .flatten()
+        {
+            over += end.estimated.saturating_sub(end.resident);
+            resident += end.resident;
+        }
+        let cut = over.min(self.non_mapped_size_in_bytes.saturating_sub(resident));
+        self.non_mapped_size_in_bytes -= cut;
+        self.total_model_size_in_bytes -= cut;
+        self
+    }
+
     // An embedding in host memory takes nothing on the devices; ISQ'd embeddings stay put, so callers skip ISQ.
     fn without_host_embedding(
         mut self,
@@ -429,6 +447,13 @@ pub(crate) fn auto_device_map_sizes(
                     sizes = sizes.with_source_layers(resident);
                 }
             }
+            let ends = if matches!(sizing, AutoDeviceMapSizing::PreparedWeightSource)
+                && inputs.topology.is_none()
+            {
+                source.language_model_end_bytes(dtype)?
+            } else {
+                [None, None]
+            };
             sizes
                 .without_host_embedding(
                     &inputs,
@@ -436,6 +461,7 @@ pub(crate) fn auto_device_map_sizes(
                     non_mapped_pack_factor,
                     Some(&quantization),
                 )?
+                .with_source_ends(ends, inputs.embeddings_on_host)
                 .without_offloaded_experts(&inputs, source.as_ref())
         }
         AutoDeviceMapSizing::Isq(isq) => {
@@ -801,6 +827,30 @@ mod tests {
         let resident = [10, 1, 20, 2, 30, 7];
         let groups = [0, 0, 1, 1, 2];
         assert_eq!(fold_layer_groups(&resident, &groups), vec![11, 22, 30, 7]);
+    }
+
+    // an embedding and head each charged 970 for 515: the plan keeps their bytes and what else it counted
+    #[test]
+    fn source_ends_replace_the_rounded_estimate() {
+        let sizes = |non_mapped| AutoDeviceMapSizes {
+            layer_sizes_in_bytes: vec![100],
+            non_mapped_size_in_bytes: non_mapped,
+            non_mapped_layer_sizes_in_bytes: Vec::new(),
+            total_model_size_in_bytes: 100 + non_mapped,
+        };
+        let end = Some(EndBytes {
+            estimated: 970,
+            resident: 515,
+        });
+        let both = sizes(2000).with_source_ends([end, end], false);
+        assert_eq!(both.non_mapped_size_in_bytes, 2000 - 2 * 455);
+        assert_eq!(both.total_model_size_in_bytes, 100 + 2000 - 2 * 455);
+        // the embedding already left with the host's: only the head's rounding comes off
+        let host = sizes(1030).with_source_ends([end, end], true);
+        assert_eq!(host.non_mapped_size_in_bytes, 1030 - 455);
+        // a loader that charged less than the source's rounding: never below the ends' own bytes
+        let low = sizes(1100).with_source_ends([end, end], false);
+        assert_eq!(low.non_mapped_size_in_bytes, 1030);
     }
 
     struct Loader;
