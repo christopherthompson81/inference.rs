@@ -641,6 +641,11 @@ pub(crate) fn rel_pos_attn(op: &crate::vulkan::RelPosAttn<'_>) -> Result<Option<
     Ok(Some(tensor_of(out, (batch, heads, positions, head_size))))
 }
 
+// a kernel that takes f32 activations reads bf16 ones widened
+fn widened(t: &Tensor) -> Result<Tensor> {
+    t.to_dtype(DType::F32)?.contiguous()
+}
+
 fn bound(t: &Tensor, dtype: DType) -> Result<(Arc<Buffer>, usize)> {
     if t.dtype() != dtype || !t.is_contiguous() {
         crate::bail!(
@@ -803,13 +808,14 @@ pub(crate) fn rope(
     is_neox: bool,
 ) -> Result<Option<Tensor>> {
     let (batch, heads, seq, head_dim) = x.dims4()?;
-    let f32 = DType::F32;
-    if x.dtype() != f32 {
+    let dtype = x.dtype();
+    if !matches!(dtype, DType::F32 | DType::BF16) {
         return Ok(None);
     }
     let rot = cos.dim(crate::D::Minus1)?;
     let device = x.device().as_vulkan_device()?.clone();
-    let table = |t: &Tensor| t.to_dtype(f32)?.to_device(x.device())?.contiguous();
+    // the tables in x's dtype, as the kernel reads them
+    let table = |t: &Tensor| t.to_dtype(dtype)?.to_device(x.device())?.contiguous();
     let (cos, sin) = (table(cos)?, table(sin)?);
     let tokens = batch * seq;
     let rows = match positions {
@@ -828,17 +834,17 @@ pub(crate) fn rope(
     };
     let x = x.contiguous()?;
     let [xb, cb, sb, pb] = [
-        bound(&x, f32)?,
-        bound(&cos, f32)?,
-        bound(&sin, f32)?,
+        bound(&x, dtype)?,
+        bound(&cos, dtype)?,
+        bound(&sin, dtype)?,
         bound(&positions, DType::U32)?,
     ];
     let count = x.elem_count();
     let out = VulkanStorage {
-        buffer: Arc::new(device.buffer(count * 4)?),
+        buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
         device: device.clone(),
         count,
-        dtype: f32,
+        dtype,
     };
     device
         .context
@@ -856,6 +862,7 @@ pub(crate) fn rope(
                 sin: (&sb.0, sb.1),
                 positions: (&pb.0, pb.1),
                 out: &out.buffer,
+                bf16: dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -942,32 +949,38 @@ pub(crate) fn gdn_recurrence(
     let (batch, seq, conv_dim) = op.mixed.dims3()?;
     let (state_batch, v_heads, head_k, head_v) = op.state.dims4()?;
     let f32 = DType::F32;
+    // mixed, b and a in one activation dtype, the state and gate weights f32
+    let act = op.mixed.dtype();
     if state_batch != batch
         || !inference_vulkan::GdnRecurrence::supports(head_k, head_v)
         || op.b.dims3()? != (batch, seq, v_heads)
         || op.a.dims3()? != (batch, seq, v_heads)
-        || ![op.mixed, op.b, op.a, op.a_log, op.dt_bias, op.state]
+        || !matches!(act, DType::F32 | DType::BF16)
+        || [op.b, op.a].iter().any(|t| t.dtype() != act)
+        || [op.a_log, op.dt_bias, op.state]
             .iter()
-            .all(|t| t.dtype() == f32)
+            .any(|t| t.dtype() != f32)
     {
         return Ok(None);
     }
-    let [mixed, b, a, a_log, dt_bias, state] =
-        [op.mixed, op.b, op.a, op.a_log, op.dt_bias, op.state].map(|t| t.contiguous());
-    let [mixed, b, a, a_log, dt_bias, state] = [mixed?, b?, a?, a_log?, dt_bias?, state?];
-    let [mb, bb, ab, a_logb, dt_biasb, sb] =
-        [&mixed, &b, &a, &a_log, &dt_bias, &state].map(|t| bound(t, f32));
-    let [mb, bb, ab, a_logb, dt_biasb, sb] = [mb?, bb?, ab?, a_logb?, dt_biasb?, sb?];
+    let [mixed, b, a] = [op.mixed, op.b, op.a].map(|t| t.contiguous());
+    let [mixed, b, a] = [mixed?, b?, a?];
+    let [a_log, dt_bias, state] = [op.a_log, op.dt_bias, op.state].map(|t| t.contiguous());
+    let [a_log, dt_bias, state] = [a_log?, dt_bias?, state?];
+    let [mb, bb, ab] = [&mixed, &b, &a].map(|t| bound(t, act));
+    let [mb, bb, ab] = [mb?, bb?, ab?];
+    let [a_logb, dt_biasb, sb] = [&a_log, &dt_bias, &state].map(|t| bound(t, f32));
+    let [a_logb, dt_biasb, sb] = [a_logb?, dt_biasb?, sb?];
     if [a_logb.1, dt_biasb.1] != [0; 2] {
         crate::bail!("the GDN recurrence reads a_log and dt_bias from their buffers' start");
     }
     let device = op.mixed.device().as_vulkan_device()?.clone();
-    let alloc = |count: usize| -> Result<VulkanStorage> {
+    let alloc = |count: usize, dtype: DType| -> Result<VulkanStorage> {
         Ok(VulkanStorage {
-            buffer: Arc::new(device.buffer(count * 4)?),
+            buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
             device: device.clone(),
             count,
-            dtype: f32,
+            dtype,
         })
     };
     // in place only where the caller's tensor is itself the contiguous state, so the write lands in its storage
@@ -975,9 +988,9 @@ pub(crate) fn gdn_recurrence(
     let state_out = if in_place {
         None
     } else {
-        Some(alloc(state.elem_count())?)
+        Some(alloc(state.elem_count(), f32)?)
     };
-    let out = alloc(batch * seq * v_heads * head_v)?;
+    let out = alloc(batch * seq * v_heads * head_v, act)?;
     device
         .context
         .record(|r| {
@@ -1003,6 +1016,7 @@ pub(crate) fn gdn_recurrence(
                     None => (&sb.0, sb.1),
                 },
                 out: &out.buffer,
+                bf16: act == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -1087,21 +1101,22 @@ pub(crate) fn ssm_conv_step(
 ) -> Result<Tensor> {
     let (batch, seq, channels) = x.dims3()?;
     let kernel = weight.dim(1)?;
-    let f32 = DType::F32;
+    // every float operand the pool's dtype, f32 or bf16
+    let dtype = pool.dtype();
     let (xb, wb, pb, sb) = (
-        bound(x, f32)?,
-        bound(weight, f32)?,
-        bound(pool, f32)?,
+        bound(x, dtype)?,
+        bound(weight, dtype)?,
+        bound(pool, dtype)?,
         bound(slots, DType::U32)?,
     );
-    let bias = bias.map(|b| bound(b, f32)).transpose()?;
+    let bias = bias.map(|b| bound(b, dtype)).transpose()?;
     let device = x.device().as_vulkan_device()?.clone();
     let count = batch * seq * channels;
     let out = VulkanStorage {
-        buffer: Arc::new(device.buffer(count * 4)?),
+        buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
         device: device.clone(),
         count,
-        dtype: f32,
+        dtype,
     };
     device
         .context
@@ -1117,6 +1132,7 @@ pub(crate) fn ssm_conv_step(
                 pool: (&pb.0, pb.1),
                 slots: (&sb.0, sb.1),
                 out: &out.buffer,
+                bf16: dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -1481,13 +1497,15 @@ pub(crate) fn add_rms_norm(
     weight: &Tensor,
     eps: f32,
 ) -> Result<Option<(Tensor, Tensor)>> {
-    let f32 = DType::F32;
-    let on_vulkan = |t: &Tensor| t.device().is_vulkan() && t.dtype() == f32 && t.is_contiguous();
+    // every operand f32, or every one bf16
+    let dtype = x.dtype();
+    let on_vulkan = |t: &Tensor| t.device().is_vulkan() && t.dtype() == dtype && t.is_contiguous();
     let Some(&cols) = x.dims().last() else {
         return Ok(None);
     };
     let rows = x.elem_count() / cols.max(1);
-    if !(on_vulkan(x) && on_vulkan(residual) && on_vulkan(weight))
+    if !matches!(dtype, DType::F32 | DType::BF16)
+        || !(on_vulkan(x) && on_vulkan(residual) && on_vulkan(weight))
         || pre.is_some_and(|(w, _)| !on_vulkan(w) || w.elem_count() != cols)
         || scale.is_some_and(|s| !on_vulkan(s) || s.elem_count() != 1)
         || residual.dims() != x.dims()
@@ -1496,19 +1514,23 @@ pub(crate) fn add_rms_norm(
     {
         return Ok(None);
     }
-    let (xb, rb, wb) = (bound(x, f32)?, bound(residual, f32)?, bound(weight, f32)?);
+    let (xb, rb, wb) = (
+        bound(x, dtype)?,
+        bound(residual, dtype)?,
+        bound(weight, dtype)?,
+    );
     let pre = pre
-        .map(|(w, eps)| Ok::<_, crate::Error>((bound(w, f32)?, eps)))
+        .map(|(w, eps)| Ok::<_, crate::Error>((bound(w, dtype)?, eps)))
         .transpose()?;
-    let scale = scale.map(|s| bound(s, f32)).transpose()?;
+    let scale = scale.map(|s| bound(s, dtype)).transpose()?;
     let device = x.device().as_vulkan_device()?.clone();
     let count = x.elem_count();
     let storage = || -> Result<VulkanStorage> {
         Ok(VulkanStorage {
-            buffer: Arc::new(device.buffer(count * 4)?),
+            buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
             device: device.clone(),
             count,
-            dtype: f32,
+            dtype,
         })
     };
     let (sum, out) = (storage()?, storage()?);
@@ -1526,6 +1548,7 @@ pub(crate) fn add_rms_norm(
                 scale: scale.as_ref().map(|(b, at)| (b, *at)),
                 sum: &sum.buffer,
                 out: &out.buffer,
+                bf16: dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -1553,16 +1576,21 @@ pub(crate) fn gated_rmsnorm(
             weight.dims()
         );
     }
-    let f32 = DType::F32;
+    // every operand x's dtype, f32 or bf16
+    let dtype = x.dtype();
     let (x, gate, weight) = (x.contiguous()?, gate.contiguous()?, weight.contiguous()?);
-    let (xb, gb, wb) = (bound(&x, f32)?, bound(&gate, f32)?, bound(&weight, f32)?);
+    let (xb, gb, wb) = (
+        bound(&x, dtype)?,
+        bound(&gate, dtype)?,
+        bound(&weight, dtype)?,
+    );
     let device = x.device().as_vulkan_device()?.clone();
     let count = x.elem_count();
     let out = VulkanStorage {
-        buffer: Arc::new(device.buffer(count * 4)?),
+        buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
         device: device.clone(),
         count,
-        dtype: f32,
+        dtype,
     };
     device
         .context
@@ -1578,6 +1606,7 @@ pub(crate) fn gated_rmsnorm(
                 gate: (&gb.0, gb.1),
                 weight: (&wb.0, wb.1),
                 out: &out.buffer,
+                bf16: dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -1618,7 +1647,11 @@ pub(crate) fn glu(a: &Tensor, b: &Tensor, act: crate::vulkan::GluAct) -> Result<
 pub(crate) fn moe_router(route: &crate::vulkan::Route<'_>) -> Result<(Tensor, Tensor)> {
     use crate::vulkan::RouterFn as F;
     let (tokens, experts) = route.logits.dims2()?;
-    let logits = bound(route.logits, DType::F32)?;
+    let logits_bf16 = route.logits.dtype() == DType::BF16;
+    let logits = bound(
+        route.logits,
+        if logits_bf16 { DType::BF16 } else { DType::F32 },
+    )?;
     let bias = route
         .selection_bias
         .map(|b| bound(b, DType::F32))
@@ -1659,6 +1692,7 @@ pub(crate) fn moe_router(route: &crate::vulkan::Route<'_>) -> Result<(Tensor, Te
                 bias: bias.as_ref().map(|b| &b.0),
                 values: &values.buffer,
                 indices: &indices.buffer,
+                logits_bf16,
             })
         })
         .map_err(vk_err)?;
@@ -1975,7 +2009,11 @@ pub(crate) fn block_matmul(
     (rows, cols): (usize, usize),
     x: &Tensor,
 ) -> Result<Tensor> {
-    let x = x.to_dtype(DType::F32)?.contiguous()?;
+    // bf16 rows stay bf16, the matvec reading and writing them
+    let x = match x.dtype() {
+        DType::BF16 => x.contiguous()?,
+        _ => x.to_dtype(DType::F32)?.contiguous()?,
+    };
     let mut dims = x.dims().to_vec();
     if dims.last() != Some(&cols) {
         crate::bail!("a ({rows}, {cols}) block weight times {:?}", x.shape());
@@ -2026,7 +2064,10 @@ pub(crate) fn expert_mat_vec(
         into,
         host,
     } = routes;
-    let (xb, ib) = (bound(x, DType::F32)?, bound(ids, DType::U32)?);
+    // f32 or bf16 activations; the routes' rows come out f32
+    let x_bf16 = x.dtype() == DType::BF16;
+    let x_dtype = if x_bf16 { DType::BF16 } else { DType::F32 };
+    let (xb, ib) = (bound(x, x_dtype)?, bound(ids, DType::U32)?);
     let slots = ids.elem_count();
     let device = x.device().as_vulkan_device()?.clone();
     let scratch = Arc::new(device.buffer(inference_vulkan::MoeMatVec::scratch_bytes(
@@ -2098,6 +2139,7 @@ pub(crate) fn expert_mat_vec(
                 routing: &routing,
                 skips,
                 keep: into.is_some(),
+                x_bf16,
             })
         })
         .map_err(vk_err)?;
@@ -2172,18 +2214,23 @@ fn mat_vec_exact_with(
     if x_rows == 0 || x_rows > inference_vulkan::MatVecExact::MAX_ROWS {
         return Ok(None);
     }
-    let xb = bound(&x.to_dtype(DType::F32)?.contiguous()?, DType::F32)?;
-    // the kernel reads the activations as vec4s
+    // bf16 activations and outputs stay bf16; anything else runs as f32
+    let dtype = match x.dtype() {
+        DType::BF16 => DType::BF16,
+        _ => DType::F32,
+    };
+    let xb = bound(&x.to_dtype(dtype)?.contiguous()?, dtype)?;
+    // the kernel reads the activations four at a time
     if !xb.1.is_multiple_of(4) {
         return Ok(None);
     }
     let device = x.device().as_vulkan_device()?.clone();
     let output = |rows: usize| -> Result<VulkanStorage> {
         Ok(VulkanStorage {
-            buffer: Arc::new(device.buffer(x_rows * rows * 4)?),
+            buffer: Arc::new(device.buffer(x_rows * rows * dtype.size_in_bytes())?),
             device: device.clone(),
             count: x_rows * rows,
-            dtype: DType::F32,
+            dtype,
         })
     };
     let out = output(rows)?;
@@ -2206,6 +2253,7 @@ fn mat_vec_exact_with(
                         inject_scale,
                     }
                 }),
+                bf16: dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -2227,11 +2275,12 @@ pub(crate) fn hyper(
     c: &Tensor,
 ) -> Result<Tensor> {
     use crate::vulkan::HyperOp as H;
-    let f32 = DType::F32;
+    // every operand a's dtype, f32 or bf16
+    let dtype = a.dtype();
     let (ab, bb, cb) = (
-        bound(&a.contiguous()?, f32)?,
-        bound(&b.contiguous()?, f32)?,
-        bound(&c.contiguous()?, f32)?,
+        bound(&a.contiguous()?, dtype)?,
+        bound(&b.contiguous()?, dtype)?,
+        bound(&c.contiguous()?, dtype)?,
     );
     let mut dims = a.dims().to_vec();
     let last = *dims
@@ -2263,10 +2312,10 @@ pub(crate) fn hyper(
     };
     let device = a.device().as_vulkan_device()?.clone();
     let out = VulkanStorage {
-        buffer: Arc::new(device.buffer(count * 4)?),
+        buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
         device: device.clone(),
         count,
-        dtype: f32,
+        dtype,
     };
     device
         .context
@@ -2293,6 +2342,7 @@ pub(crate) fn hyper(
                 b: (&bb.0, bb.1),
                 c: (&cb.0, cb.1),
                 out: &out.buffer,
+                bf16: dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -2306,7 +2356,8 @@ pub(crate) fn hyper_inject_norm(
     scale: &Tensor,
     eps: f32,
 ) -> Result<Option<(Tensor, Tensor)>> {
-    let f32 = DType::F32;
+    // every operand the streams' dtype, f32 or bf16
+    let dtype = streams.dtype();
     let dims = streams.dims().to_vec();
     let width = *dims
         .last()
@@ -2321,19 +2372,19 @@ pub(crate) fn hyper_inject_norm(
     }
     let rows = streams.elem_count() / width.max(1);
     let (sb, ob, ib, cb) = (
-        bound(&streams.contiguous()?, f32)?,
-        bound(&output.contiguous()?, f32)?,
-        bound(&inject.contiguous()?, f32)?,
-        bound(&scale.contiguous()?, f32)?,
+        bound(&streams.contiguous()?, dtype)?,
+        bound(&output.contiguous()?, dtype)?,
+        bound(&inject.contiguous()?, dtype)?,
+        bound(&scale.contiguous()?, dtype)?,
     );
     let device = streams.device().as_vulkan_device()?.clone();
     let count = streams.elem_count();
     let storage = || -> Result<VulkanStorage> {
         Ok(VulkanStorage {
-            buffer: Arc::new(device.buffer(count.max(1) * 4)?),
+            buffer: Arc::new(device.buffer(count.max(1) * dtype.size_in_bytes())?),
             device: device.clone(),
             count,
-            dtype: f32,
+            dtype,
         })
     };
     let (streams_out, normed) = (storage()?, storage()?);
@@ -2351,6 +2402,7 @@ pub(crate) fn hyper_inject_norm(
                 scale: (&cb.0, cb.1),
                 streams_out: &streams_out.buffer,
                 normed: &normed.buffer,
+                bf16: dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -2602,13 +2654,23 @@ pub(crate) fn copy_rows(src: &Tensor, dst: &Tensor, indices: &Tensor) -> Result<
     let rows = indices.dims1()?;
     let row_elems = dst.dims()[1..].iter().product::<usize>();
     let size = dst.dtype().size_in_bytes();
+    // a row of an odd count of 16-bit values (a bf16 state of one value a slot) moves in halves
+    let unit = if size == 2
+        && !((row_elems * size).is_multiple_of(4)
+            && (dst.layout().start_offset() * size).is_multiple_of(4)
+            && (src.layout().start_offset() * size).is_multiple_of(4))
+    {
+        2
+    } else {
+        4
+    };
     if src.dtype() != dst.dtype()
         || src.elem_count() != rows * row_elems
-        || !(row_elems * size).is_multiple_of(4)
-        || !(dst.layout().start_offset() * size).is_multiple_of(4)
+        || !(row_elems * size).is_multiple_of(unit)
+        || !(dst.layout().start_offset() * size).is_multiple_of(unit)
     {
         crate::bail!(
-            "copy_rows takes {rows} rows of a {:?} {:?} into {:?} {:?} in whole words",
+            "copy_rows takes {rows} rows of a {:?} {:?} into {:?} {:?} in whole units",
             src.dtype(),
             src.shape(),
             dst.dtype(),
@@ -2616,22 +2678,23 @@ pub(crate) fn copy_rows(src: &Tensor, dst: &Tensor, indices: &Tensor) -> Result<
         );
     }
     let src = src.contiguous()?;
-    if !(src.layout().start_offset() * size).is_multiple_of(4) {
-        crate::bail!("copy_rows' source starts mid-word");
+    if !(src.layout().start_offset() * size).is_multiple_of(unit) {
+        crate::bail!("copy_rows' source starts mid-unit");
     }
     let (sb, db, ib) = (
         bound(&src, src.dtype())?,
         bound(dst, dst.dtype())?,
         bound(&indices.contiguous()?, DType::U32)?,
     );
-    let words = |at: usize| at * size / 4;
+    let words = |at: usize| at * size / unit;
     let device = dst.device().as_vulkan_device()?.clone();
     device
         .context
         .record(|r| {
             r.copy_rows(&inference_vulkan::CopyRows {
                 rows,
-                row_words: row_elems * size / 4,
+                row_words: row_elems * size / unit,
+                halves: unit == 2,
                 src: (&sb.0, words(sb.1)),
                 dst: (&db.0, words(db.1)),
                 indices: (&ib.0, ib.1),
@@ -3039,11 +3102,14 @@ pub(crate) fn paged_cache_write(
     }
     let shape = cache_shape(key_cache, value_cache, key.dim(2)?)?;
     let tokens = key.dim(0)?;
-    let f32 = DType::F32;
-    let (k, v) = (
-        bound(&key.contiguous()?, f32)?,
-        bound(&value.contiguous()?, f32)?,
-    );
+    // bf16 rows go into an f16 cache as they are; a quantized cache's write takes f32
+    let bf16 = key.dtype() == DType::BF16 && value.dtype() == DType::BF16 && shape.f16;
+    let rows = |t: &Tensor| match bf16 {
+        true => t.contiguous(),
+        false => widened(t),
+    };
+    let dtype = if bf16 { DType::BF16 } else { DType::F32 };
+    let (k, v) = (bound(&rows(key)?, dtype)?, bound(&rows(value)?, dtype)?);
     let (kc, vc) = (
         bound(key_cache, key_cache.dtype())?,
         bound(value_cache, value_cache.dtype())?,
@@ -3068,6 +3134,7 @@ pub(crate) fn paged_cache_write(
                 key_cache: &kc.0,
                 value_cache: &vc.0,
                 slots: (&sb.0, sb.1),
+                bf16,
             })
         })
         .map_err(vk_err)
@@ -3316,7 +3383,7 @@ fn paged_prefill_in_pieces(
         .to_dtype(DType::U32)?
         .contiguous()?;
     let (q, kc, vc, tb) = (
-        bound(&op.q.contiguous()?, f32)?,
+        bound(&widened(op.q)?, f32)?,
         bound(op.key_cache, op.key_cache.dtype())?,
         bound(op.value_cache, op.value_cache.dtype())?,
         bound(&table, DType::U32)?,
@@ -3421,7 +3488,7 @@ fn paged_prefill_in_pieces(
         .context
         .record(|r| unrotate(r, &shape, &out.buffer, count))
         .map_err(vk_err)?;
-    Ok(tensor_of(out, (rows, heads, head_size)))
+    tensor_of(out, (rows, heads, head_size)).to_dtype(op.q.dtype())
 }
 
 pub(crate) fn penalize(
@@ -3630,8 +3697,16 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
             .contiguous()
     };
     let (tables, lens) = (on_device(op.block_tables)?, on_device(op.context_lens)?);
+    // a bf16 query read and its output written as they are, but into a quantized cache's rotation as f32
+    let bf16 = op.q.dtype() == DType::BF16 && shape.quant.is_none();
+    let dtype = if bf16 { DType::BF16 } else { f32 };
+    let q = if bf16 {
+        op.q.contiguous()?
+    } else {
+        widened(op.q)?
+    };
     let (q, kc, vc) = (
-        bound(&op.q.contiguous()?, f32)?,
+        bound(&q, dtype)?,
         bound(op.key_cache, op.key_cache.dtype())?,
         bound(op.value_cache, op.value_cache.dtype())?,
     );
@@ -3639,10 +3714,10 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
     let count = seqs * heads * head_size;
     let q = rotated_query(&device, &shape, q, count)?;
     let out = VulkanStorage {
-        buffer: Arc::new(device.buffer(count * 4)?),
+        buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
         device: device.clone(),
         count,
-        dtype: f32,
+        dtype,
     };
     let partials = Arc::new(device.buffer(inference_vulkan::PagedDecode::partials_bytes(
         &device.context,
@@ -3669,11 +3744,12 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
                 context_lens: (&lb.0, lb.1),
                 partials: &partials,
                 out: &out.buffer,
+                bf16,
             })?;
             unrotate(r, &shape, &out.buffer, count)
         })
         .map_err(vk_err)?;
-    Ok(tensor_of(out, (seqs, heads, head_size)))
+    tensor_of(out, (seqs, heads, head_size)).to_dtype(op.q.dtype())
 }
 
 // the stride between batches of a matmul operand whose batch dims (all but its last two) collapse into one
@@ -3702,7 +3778,8 @@ pub(crate) fn quantized_mat_vec(
     k: usize,
 ) -> Result<VulkanStorage> {
     let rows = l.shape().elem_count() / k;
-    let out = xs.empty(rows * n, DType::F32)?;
+    let bf16 = xs.dtype() == DType::BF16;
+    let out = xs.empty(rows * n, xs.dtype())?;
     let weights: Arc<dyn Bound> = weights.clone();
     let residual = crate::residual::residual_activations();
     let scratch = Arc::new(xs.device.buffer(MatVec::scratch_bytes(rows, k, residual))?);
@@ -3721,6 +3798,8 @@ pub(crate) fn quantized_mat_vec(
                 x_rows: rows,
                 scratch: &scratch,
                 residual,
+                x_bf16: bf16,
+                y_bf16: bf16,
             })
         })
         .map_err(vk_err)?;
@@ -3741,7 +3820,7 @@ pub(crate) fn glu_mat_vec(
         return Ok(None);
     };
     let rows = l.shape().elem_count() / k.max(1);
-    if x.dtype != DType::F32
+    if !matches!(x.dtype, DType::F32 | DType::BF16)
         || !l.is_contiguous()
         || l.shape().dims().last() != Some(&k)
         || !(1..=inference_vulkan::MATVEC_MAX_ROWS).contains(&rows)
@@ -3749,7 +3828,7 @@ pub(crate) fn glu_mat_vec(
     {
         return Ok(None);
     }
-    let out = x.empty(rows * n, DType::F32)?;
+    let out = x.empty(rows * n, x.dtype)?;
     let residual = crate::residual::residual_activations();
     let scratch = Arc::new(x.device.buffer(MatVec::scratch_bytes(rows, k, residual))?);
     let (gate, up): (Arc<dyn Bound>, Arc<dyn Bound>) = (gate.clone(), up.clone());
@@ -3770,6 +3849,7 @@ pub(crate) fn glu_mat_vec(
                 x_rows: rows,
                 scratch: &scratch,
                 residual,
+                bf16: x.dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -4574,6 +4654,8 @@ mod tests {
     const BF16_TOLERANCE: f32 = 8e-3;
     // a 2688-term dot product summed in another order
     const DOT_TOLERANCE: f32 = 1e-3;
+    // a value one bf16 rounding (half its 2^-8 step) plus f32 sums apart, relative
+    const BF16_ROUNDING: f32 = 1.0 / 128.0;
     // attention with f16 queries, keys, values and probabilities (f32 sums): unit-variance inputs land within ~1.5e-3
     const F16_ATTENTION_TOLERANCE: f32 = 4e-3;
     // a 2688-term dot product over activations rounded to int8 blocks, against the outputs' RMS: unit-normal weights
@@ -4843,7 +4925,7 @@ mod tests {
 
     // an expert stack's routes, for each block type the kernels take: one token's (a kernel a route), then several
     // tokens sharing experts (the kernel reading each expert once), over a token's input (x_div k) and over each
-    // route's own row (x_div 1)
+    // route's own row (x_div 1); bf16 rows give what their f32 values do
     #[test]
     fn vulkan_expert_matvecs_match_the_dequantized_experts() -> Result<()> {
         use crate::quantized::{GgmlDType, QTensor};
@@ -4895,6 +4977,19 @@ mod tests {
                         want.push(row.matmul(&dense.get(e as usize)?.t()?)?);
                     }
                     assert_int8_close(&got, &Tensor::cat(&want, 0)?)?;
+                    let rounded = x.to_dtype(DType::BF16)?;
+                    let [wide, narrow] = [rounded.to_dtype(DType::F32)?, rounded].map(|x| {
+                        weight
+                            .vulkan_expert_mat_vec(
+                                &x.to_device(&vk)?,
+                                &id_t.to_device(&vk)?,
+                                x_div,
+                            )?
+                            .expect("the type runs on Vulkan")
+                            .flatten_all()?
+                            .to_vec1::<f32>()
+                    });
+                    assert_eq!(wide?, narrow?, "{dtype:?} {} routes", ids.len());
                 }
             }
         }
@@ -4940,13 +5035,19 @@ mod tests {
         Ok(())
     }
 
-    // rows copied into the slots u32 indices name on the device, in place, f32 and bf16 alike, as slice_set does
+    // rows copied into the slots u32 indices name on the device, in place, f32 and bf16 alike, as slice_set does; bf16
+    // rows of an odd count of values (one a slot: neighbours share a word) too
     #[test]
     fn vulkan_copies_rows_to_indexed_slots() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
-        for dtype in [DType::F32, DType::BF16] {
-            let dst = Tensor::randn(0f32, 1., (6, 3, 4), &Device::Cpu)?.to_dtype(dtype)?;
-            let src = Tensor::randn(0f32, 1., (2, 3, 4), &Device::Cpu)?.to_dtype(dtype)?;
+        for (dtype, row) in [
+            (DType::F32, (3, 4)),
+            (DType::BF16, (3, 4)),
+            (DType::BF16, (1, 1)),
+            (DType::BF16, (3, 1)),
+        ] {
+            let dst = Tensor::randn(0f32, 1., (6, row.0, row.1), &Device::Cpu)?.to_dtype(dtype)?;
+            let src = Tensor::randn(0f32, 1., (2, row.0, row.1), &Device::Cpu)?.to_dtype(dtype)?;
             let on = dst.to_device(&vk)?;
             crate::vulkan::copy_rows(
                 &src.to_device(&vk)?,
@@ -4959,7 +5060,7 @@ mod tests {
             assert_eq!(
                 on.to_dtype(DType::F32)?.to_vec3::<f32>()?,
                 want.to_dtype(DType::F32)?.to_vec3::<f32>()?,
-                "{dtype:?}"
+                "{dtype:?} {row:?}"
             );
         }
         Ok(())
@@ -5122,34 +5223,53 @@ mod tests {
         Ok(())
     }
 
-    // the exact Q8_0 matvec against the dequantized weight in f32: a few rows and many, one activation row and eight
+    // the exact Q8_0 matvec against the dequantized weight in f32: a few rows and many, one activation row and eight; bf16
+    // activations too (bf16 out, within one rounding of the f32 product over the same values)
     #[test]
     fn vulkan_exact_q8_0_matvec_keeps_f32_activations() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         // long rows a workgroup each; short ones (8 blocks, 1 block) 8 and 32 to a workgroup, summed within a subgroup,
         // 7 and 259 leaving the last part empty
         for (cols, rows_list) in [(8192, [4usize, 256]), (256, [7, 259]), (32, [7, 259])] {
-            exact_cases(&vk, cols, &rows_list)?;
+            for (dtype, tolerance) in [(DType::F32, DOT_TOLERANCE), (DType::BF16, BF16_ROUNDING)] {
+                exact_cases(&vk, cols, &rows_list, dtype, tolerance)?;
+            }
         }
         Ok(())
     }
 
-    fn exact_cases(vk: &Device, cols: usize, rows_list: &[usize]) -> Result<()> {
+    fn exact_cases(
+        vk: &Device,
+        cols: usize,
+        rows_list: &[usize],
+        dtype: DType,
+        tolerance: f32,
+    ) -> Result<()> {
         const INJECT_SCALE: f32 = 0.25;
         use crate::quantized::{GgmlDType, QTensor};
         use crate::vulkan::{BlockKind, BlockWeight};
         let vk = vk.clone();
+        let activations = |x_rows: usize| -> Result<Tensor> {
+            Tensor::randn(0f32, 1., (x_rows, cols), &Device::Cpu)?
+                .to_dtype(dtype)?
+                .to_dtype(DType::F32)
+        };
+        let on = |x: &Tensor| x.to_device(&vk)?.to_dtype(dtype);
+        let check = |got: &Tensor, want: &Tensor| {
+            assert_eq!(got.dtype(), dtype);
+            assert_close(&got.to_dtype(DType::F32)?, want, tolerance)
+        };
         for &rows in rows_list {
             let w = Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?;
             let q = QTensor::quantize(&w, GgmlDType::Q8_0)?;
             let weight = BlockWeight::new(&vk, BlockKind::Q8_0, (1, rows, cols), &q.data()?)?;
             let dense = q.dequantize(&Device::Cpu)?;
             for x_rows in [1usize, 8] {
-                let x = Tensor::randn(0f32, 1., (x_rows, cols), &Device::Cpu)?;
+                let x = activations(x_rows)?;
                 let got = weight
-                    .mat_vec_exact(&x.to_device(&vk)?)?
+                    .mat_vec_exact(&on(&x)?)?
                     .expect("Q8_0 takes the exact matvec");
-                assert_close(&got, &x.matmul(&dense.t()?)?, DOT_TOLERANCE)?;
+                check(&got, &x.matmul(&dense.t()?)?)?;
             }
         }
         // a hyper-connection read's pair, 256 and 4 rows over one input in one dispatch: each its own product, the
@@ -5165,36 +5285,54 @@ mod tests {
         let [first, second] = weights;
         let ((first, first_dense), (second, second_dense)) = (first?, second?);
         for x_rows in [1usize, 8] {
-            let x = Tensor::randn(0f32, 1., (x_rows, cols), &Device::Cpu)?;
+            let x = activations(x_rows)?;
             let (y1, y2) = first
-                .mat_vec_exact_pair(&second, None, &x.to_device(&vk)?)?
+                .mat_vec_exact_pair(&second, None, &on(&x)?)?
                 .expect("two Q8_0 weights take the paired matvec");
-            assert_close(&y1, &x.matmul(&first_dense.t()?)?, DOT_TOLERANCE)?;
+            check(&y1, &x.matmul(&first_dense.t()?)?)?;
             let want = x.matmul(&second_dense.t()?)?;
-            assert_close(&y2, &want, DOT_TOLERANCE)?;
+            check(&y2, &want)?;
             let (_, weights) = first
-                .mat_vec_exact_pair(&second, Some(INJECT_SCALE), &x.to_device(&vk)?)?
+                .mat_vec_exact_pair(&second, Some(INJECT_SCALE), &on(&x)?)?
                 .expect("two Q8_0 weights take the paired matvec");
             let want = (crate::nn::ops::sigmoid(&(want * f64::from(INJECT_SCALE))?)? * 2.0)?;
-            assert_close(&weights, &want, DOT_TOLERANCE)?;
+            check(&weights, &want)?;
         }
         Ok(())
     }
 
-    // the fused hyper-connection ops against the tensor ops they stand for: 4 streams of 96, 3 rows
+    // the fused hyper-connection ops against the tensor ops they stand for: 4 streams of 96, 3 rows; in bf16 too,
+    // against the f32 ops over the rounded inputs, within one bf16 rounding
     #[test]
     fn vulkan_hyper_ops_match_their_formulas() -> Result<()> {
-        use crate::vulkan::{HyperOp, hyper};
         let Some(vk) = device() else { return Ok(()) };
+        for (dtype, tolerance) in [(DType::F32, DOT_TOLERANCE), (DType::BF16, BF16_ROUNDING)] {
+            hyper_ops_match_their_formulas(&vk, dtype, tolerance)?;
+        }
+        Ok(())
+    }
+
+    fn hyper_ops_match_their_formulas(vk: &Device, dtype: DType, tolerance: f32) -> Result<()> {
+        use crate::vulkan::{HyperOp, hyper};
         let (rows, streams, hidden) = (3usize, 4usize, 96usize);
         let cpu = Device::Cpu;
-        let a = Tensor::randn(0f32, 1., (rows, streams * hidden), &cpu)?;
-        let b = Tensor::randn(0f32, 1., (rows, streams * hidden), &cpu)?;
-        let out = Tensor::randn(0f32, 1., (rows, hidden), &cpu)?;
-        let inject = Tensor::randn(0f32, 1., (rows, streams), &cpu)?;
-        let scale = Tensor::randn(1f32, 0.1, streams * hidden, &cpu)?;
-        let on = |t: &Tensor| t.to_device(&vk);
-        let check = |got: Tensor, want: Tensor| assert_close(&got, &want, DOT_TOLERANCE);
+        let randn = |mean: f32, shape: &[usize]| -> Result<Tensor> {
+            Tensor::randn(mean, 1f32, shape, &cpu)?
+                .to_dtype(dtype)?
+                .to_dtype(DType::F32)
+        };
+        let a = randn(0., &[rows, streams * hidden])?;
+        let b = randn(0., &[rows, streams * hidden])?;
+        let out = randn(0., &[rows, hidden])?;
+        let inject = randn(0., &[rows, streams])?;
+        let scale = Tensor::randn(1f32, 0.1, streams * hidden, &cpu)?
+            .to_dtype(dtype)?
+            .to_dtype(DType::F32)?;
+        let on = |t: &Tensor| t.to_device(vk)?.to_dtype(dtype);
+        let check = |got: Tensor, want: Tensor| {
+            assert_eq!(got.dtype(), dtype);
+            assert_close(&got.to_dtype(DType::F32)?, &want, tolerance)
+        };
         let sigmoid = |t: &Tensor| crate::nn::ops::sigmoid(t);
 
         let eps = 1e-6f32;
@@ -5254,43 +5392,46 @@ mod tests {
         let op = HyperOp::InjectAdd { streams, hidden };
         check(hyper(op, &on(&a)?, &on(&out)?, &on(&inject)?)?, want)?;
 
-        let gate = Tensor::randn(0f32, 1., rows, &cpu)?;
+        let gate = randn(0., &[rows])?;
         let want = (&out + out.broadcast_mul(&sigmoid(&gate)?.reshape((rows, 1))?)?)?;
         let op = HyperOp::GatedAdd { hidden };
         check(hyper(op, &on(&out)?, &on(&out)?, &on(&gate)?)?, want)
     }
 
     // the fused write-back and read norm against the two ops it replaces: 96 values a stream (one a thread), and 2,500
-    // (several a thread, the last pass partial)
+    // (several a thread, the last pass partial); f32 and bf16 (the norm over the streams as written)
     #[test]
     fn vulkan_hyper_inject_norm_matches_its_ops() -> Result<()> {
         use crate::vulkan::{HyperOp, hyper, hyper_inject_norm};
         let Some(vk) = device() else { return Ok(()) };
         let cpu = Device::Cpu;
         let eps = 1e-6f32;
-        for (rows, streams, hidden) in [(3usize, 4usize, 96usize), (2, 4, 2500)] {
-            let on = |t: Tensor| t.to_device(&vk);
-            let streams_in = on(Tensor::randn(0f32, 1., (rows, streams * hidden), &cpu)?)?;
-            let out = on(Tensor::randn(0f32, 1., (rows, hidden), &cpu)?)?;
-            let inject = on(Tensor::randn(0f32, 1., (rows, streams), &cpu)?)?;
-            let scale = on(Tensor::randn(1f32, 0.1, streams * hidden, &cpu)?)?;
-            let written = hyper(
-                HyperOp::InjectAdd { streams, hidden },
-                &streams_in,
-                &out,
-                &inject,
-            )?;
-            let op = HyperOp::GroupNorm {
-                group: hidden,
-                width: streams * hidden,
-                eps,
-            };
-            let normed = hyper(op, &written, &scale, &written)?;
-            let (got_written, got_normed) =
-                hyper_inject_norm(&streams_in, &out, &inject, &scale, eps)?
-                    .expect("the shapes fit the fused kernel");
-            assert_close(&got_written, &written, DOT_TOLERANCE)?;
-            assert_close(&got_normed, &normed, DOT_TOLERANCE)?;
+        for (dtype, tolerance) in [(DType::F32, DOT_TOLERANCE), (DType::BF16, BF16_ROUNDING)] {
+            for (rows, streams, hidden) in [(3usize, 4usize, 96usize), (2, 4, 2500)] {
+                let on = |t: Tensor| t.to_device(&vk)?.to_dtype(dtype);
+                let streams_in = on(Tensor::randn(0f32, 1., (rows, streams * hidden), &cpu)?)?;
+                let out = on(Tensor::randn(0f32, 1., (rows, hidden), &cpu)?)?;
+                let inject = on(Tensor::randn(0f32, 1., (rows, streams), &cpu)?)?;
+                let scale = on(Tensor::randn(1f32, 0.1, streams * hidden, &cpu)?)?;
+                let written = hyper(
+                    HyperOp::InjectAdd { streams, hidden },
+                    &streams_in,
+                    &out,
+                    &inject,
+                )?;
+                let op = HyperOp::GroupNorm {
+                    group: hidden,
+                    width: streams * hidden,
+                    eps,
+                };
+                let normed = hyper(op, &written, &scale, &written)?;
+                let (got_written, got_normed) =
+                    hyper_inject_norm(&streams_in, &out, &inject, &scale, eps)?
+                        .expect("the shapes fit the fused kernel");
+                let wide = |t: &Tensor| t.to_dtype(DType::F32);
+                assert_close(&wide(&got_written)?, &wide(&written)?, tolerance)?;
+                assert_close(&wide(&got_normed)?, &wide(&normed)?, tolerance)?;
+            }
         }
         Ok(())
     }
@@ -6302,7 +6443,8 @@ mod tests {
     }
 
     // the per-output dot products, which take up to 8 of a column's rows a workgroup: rows across a block's edge, a
-    // batch, b transposed, each dtype; every row is bitwise its one-row product (a verify row is a decode row)
+    // batch, b transposed, each dtype, k off four values (the one-at-a-time loads); every row is bitwise its one-row
+    // product (a verify row is a decode row)
     #[test]
     fn vulkan_dot_matmul_rows_match_their_one_row_products() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
@@ -6312,6 +6454,7 @@ mod tests {
                 (2, 3, 5, 700),
                 (1, 8, 40, 5120),
                 (3, 11, 7, 300),
+                (1, 3, 9, 1001),
             ] {
                 let a = Tensor::randn(0f32, 1.0, (batch, m, k), &Device::Cpu)?.to_dtype(dtype)?;
                 let b = Tensor::randn(0f32, 1.0, (batch, n, k), &Device::Cpu)?

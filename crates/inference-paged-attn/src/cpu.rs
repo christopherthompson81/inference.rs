@@ -382,7 +382,7 @@ pub fn paged_attention(
             );
         }
         return inference_tensor::vulkan::paged_decode(&inference_tensor::vulkan::PagedDecode {
-            q: &q.to_dtype(DType::F32)?,
+            q,
             key_cache,
             value_cache,
             block_tables,

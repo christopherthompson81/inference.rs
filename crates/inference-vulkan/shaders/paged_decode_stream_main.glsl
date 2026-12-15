@@ -5,6 +5,8 @@
 // shared memory is its query and scores. It writes paged_decode_main.glsl's partials, which paged_decode_reduce combines.
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "bf16.glsl"
 
 #ifndef STREAM_THREADS
 #define STREAM_THREADS 128
@@ -12,6 +14,7 @@
 layout(local_size_x = STREAM_THREADS) in;
 
 layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
+layout(std430, binding = 0) readonly buffer Q16 { uint16_t q16[]; };
 layout(std430, binding = 1) readonly buffer KC { f16vec4 key_cache[]; };
 layout(std430, binding = 2) readonly buffer VC { f16vec4 value_cache[]; };
 layout(std430, binding = 3) readonly buffer BT { uint block_tables[]; };
@@ -37,7 +40,18 @@ layout(push_constant) uniform PushConstants {
     uint window;
     // workgroups a kv head's query heads split over, each taking group / head_splits of them
     uint head_splits;
+    // the query is bf16
+    uint q_bf16;
 } pc;
+
+// the query's vec4 at index i (in vec4s), from bf16 values where pc.q_bf16 is set
+vec4 load_q(uint i) {
+    if (pc.q_bf16 == 0u) {
+        return q[i];
+    }
+    return vec4(bf16_bits_to_f32(uint(q16[4 * i])), bf16_bits_to_f32(uint(q16[4 * i + 1])),
+        bf16_bits_to_f32(uint(q16[4 * i + 2])), bf16_bits_to_f32(uint(q16[4 * i + 3])));
+}
 
 const uint THREADS = STREAM_THREADS;
 // positions a workgroup, a build each (as fast as a #define form: same registers, shared memory and output)
@@ -76,7 +90,7 @@ void main() {
     uint table = pc.tables_off + seq * pc.max_blocks;
 
     for (uint i = t; i < group * hs4; i += THREADS) {
-        qs[i] = q[pc.q_off + (seq * pc.heads + head0) * hs4 + i];
+        qs[i] = load_q(pc.q_off + (seq * pc.heads + head0) * hs4 + i);
     }
     barrier();
 

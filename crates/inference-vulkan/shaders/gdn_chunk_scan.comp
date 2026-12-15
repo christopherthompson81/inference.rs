@@ -6,8 +6,14 @@
 // gdn_recurrence.comp's (rows, head_k, head_v) key-major f32, read and written in place of the same tile; the output
 // its (sequence, token, v_heads, head_v) rows.
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
 
 layout(local_size_x = 128) in;
+
+// the output bf16
+layout(constant_id = 0) const bool ACT_BF16 = false;
 
 layout(std430, binding = 0) readonly buffer KN { vec4 k4[]; };
 layout(std430, binding = 1) readonly buffer WS { float ws[]; };
@@ -16,6 +22,7 @@ layout(std430, binding = 3) readonly buffer StateIn { float state_in[]; };
 // may be StateIn's own buffer: a workgroup reads its tile before the chunks and writes it after
 layout(std430, binding = 4) writeonly buffer StateOut { float state_out[]; };
 layout(std430, binding = 5) writeonly buffer Out { float o[]; };
+layout(std430, binding = 5) writeonly buffer Out16 { uint16_t o16[]; };
 
 layout(push_constant) uniform PushConstants {
     uint seq;
@@ -171,8 +178,13 @@ void main() {
                     uint row = ty * 4 + r;
                     if (row < len) {
                         uint at = ((seq_idx * pc.seq + t0 + row) * pc.v_heads + head) * D + v0 + tx * 2;
-                        o[at] = acc[r][0];
-                        o[at + 1] = acc[r][1];
+                        if (ACT_BF16) {
+                            o16[at] = uint16_t(f32_to_bf16_bits(acc[r][0]));
+                            o16[at + 1] = uint16_t(f32_to_bf16_bits(acc[r][1]));
+                        } else {
+                            o[at] = acc[r][0];
+                            o[at + 1] = acc[r][1];
+                        }
                     }
                     acc[r][0] = 0.0;
                     acc[r][1] = 0.0;

@@ -4,8 +4,12 @@
 // each 2048 the row has (at most MAX_PASSES), so the row is read once; 8 lanes are a block, its max and sum clustered
 // over them. A value is the expression the output's is written with, so the blocks match quantizing the written row.
 // With `add` set, the row is x + r, written to `sum` as well (a residual add before the norm); with `pre` set as well,
-// x is RMS-normed first (times `w1`), and with `scaled` the sum is times scale[0] (Gemma 4's layer scalar).
+// x is RMS-normed first (times `w1`), and with `scaled` the sum is times scale[0] (Gemma 4's layer scalar). With ACT_BF16
+// every float buffer holds bf16, and the sum and output are rounded to it where they are made, so the norm and the
+// blocks see what was written.
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_control_flow_attributes : require
 
@@ -20,6 +24,15 @@ layout(std430, binding = 5) readonly buffer R { float r[]; };
 layout(std430, binding = 6) writeonly buffer Sum { float sum_out[]; };
 layout(std430, binding = 7) readonly buffer W1 { float w1[]; };
 layout(std430, binding = 8) readonly buffer Scale { float scale_in[]; };
+layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
+layout(std430, binding = 1) readonly buffer Alpha16 { uint16_t alpha16[]; };
+layout(std430, binding = 2) writeonly buffer O16 { uint16_t o16[]; };
+layout(std430, binding = 5) readonly buffer R16 { uint16_t r16[]; };
+layout(std430, binding = 6) writeonly buffer Sum16 { uint16_t sum16[]; };
+layout(std430, binding = 7) readonly buffer W116 { uint16_t w116[]; };
+layout(std430, binding = 8) readonly buffer Scale16 { uint16_t scale16[]; };
+
+layout(constant_id = 0) const bool ACT_BF16 = false;
 
 layout(push_constant) uniform PushConstants {
     uint rows;
@@ -54,6 +67,48 @@ shared float red[MAX_SUBGROUPS];
 shared float red_pre[MAX_SUBGROUPS];
 
 #include "q8_cluster.glsl"
+#include "bf16.glsl"
+
+#define B16(h) bf16_bits_to_f32(uint(h))
+#define LOAD4(buf, buf16, a) (ACT_BF16 ? vec4(B16(buf16[a]), B16(buf16[(a) + 1]), B16(buf16[(a) + 2]), \
+    B16(buf16[(a) + 3])) : vec4(buf[a], buf[(a) + 1], buf[(a) + 2], buf[(a) + 3]))
+
+// v as the stored dtype holds it
+vec4 stored(vec4 v) {
+    if (!ACT_BF16) {
+        return v;
+    }
+    return vec4(B16(f32_to_bf16_bits(v.x)), B16(f32_to_bf16_bits(v.y)), B16(f32_to_bf16_bits(v.z)),
+        B16(f32_to_bf16_bits(v.w)));
+}
+
+void store_sum(uint a, vec4 v) {
+    if (ACT_BF16) {
+        sum16[a] = uint16_t(f32_to_bf16_bits(v.x));
+        sum16[a + 1] = uint16_t(f32_to_bf16_bits(v.y));
+        sum16[a + 2] = uint16_t(f32_to_bf16_bits(v.z));
+        sum16[a + 3] = uint16_t(f32_to_bf16_bits(v.w));
+    } else {
+        sum_out[a] = v.x;
+        sum_out[a + 1] = v.y;
+        sum_out[a + 2] = v.z;
+        sum_out[a + 3] = v.w;
+    }
+}
+
+void store_out(uint a, vec4 v) {
+    if (ACT_BF16) {
+        o16[a] = uint16_t(f32_to_bf16_bits(v.x));
+        o16[a + 1] = uint16_t(f32_to_bf16_bits(v.y));
+        o16[a + 2] = uint16_t(f32_to_bf16_bits(v.z));
+        o16[a + 3] = uint16_t(f32_to_bf16_bits(v.w));
+    } else {
+        o[a] = v.x;
+        o[a + 1] = v.y;
+        o[a + 2] = v.z;
+        o[a + 3] = v.w;
+    }
+}
 
 void main() {
     uint row = gl_WorkGroupID.x;
@@ -77,12 +132,10 @@ void main() {
         al[p] = vec4(0.0);
         rv[p] = vec4(0.0);
         if (at < pc.cols) {
-            v[p] = vec4(x[base + at], x[base + at + 1], x[base + at + 2], x[base + at + 3]);
-            uint a = pc.alpha_off + at;
-            al[p] = vec4(alpha[a], alpha[a + 1], alpha[a + 2], alpha[a + 3]);
+            v[p] = LOAD4(x, x16, base + at);
+            al[p] = LOAD4(alpha, alpha16, pc.alpha_off + at);
             if (pc.add != 0u) {
-                uint ra = pc.r_off + row * pc.cols + at;
-                rv[p] = vec4(r[ra], r[ra + 1], r[ra + 2], r[ra + 3]);
+                rv[p] = LOAD4(r, r16, pc.r_off + row * pc.cols + at);
             }
             if (pc.pre != 0u) {
                 ss += dot(v[p], v[p]);
@@ -106,12 +159,11 @@ void main() {
             }
             uint at = (p * THREADS + t) * LANE_VALUES;
             if (at < pc.cols) {
-                uint a = pc.w1_off + at;
-                v[p] = v[p] * inv * vec4(w1[a], w1[a + 1], w1[a + 2], w1[a + 3]);
+                v[p] = v[p] * inv * LOAD4(w1, w116, pc.w1_off + at);
             }
         }
     }
-    float factor = pc.scaled != 0u ? scale_in[pc.scale_off] : 1.0;
+    float factor = pc.scaled == 0u ? 1.0 : ACT_BF16 ? B16(scale16[pc.scale_off]) : scale_in[pc.scale_off];
     ss = 0.0;
     [[unroll]] for (uint p = 0; p < MAX_PASSES; p++) {
         if (p * THREADS * LANE_VALUES >= pc.cols) {
@@ -120,12 +172,8 @@ void main() {
         uint at = (p * THREADS + t) * LANE_VALUES;
         if (at < pc.cols) {
             if (pc.add != 0u) {
-                v[p] = (v[p] + rv[p]) * factor;
-                uint sa = pc.sum_off + row * pc.cols + at;
-                sum_out[sa] = v[p].x;
-                sum_out[sa + 1] = v[p].y;
-                sum_out[sa + 2] = v[p].z;
-                sum_out[sa + 3] = v[p].w;
+                v[p] = stored((v[p] + rv[p]) * factor);
+                store_sum(pc.sum_off + row * pc.cols + at, v[p]);
             }
             ss += dot(v[p], v[p]);
         }
@@ -151,12 +199,8 @@ void main() {
         bool live = at < pc.cols;
         vec4 w = vec4(0.0);
         if (live) {
-            w = v[p] * scale * al[p];
-            uint out_at = pc.o_off + row * pc.cols + at;
-            o[out_at] = w.x;
-            o[out_at + 1] = w.y;
-            o[out_at + 2] = w.z;
-            o[out_at + 3] = w.w;
+            w = stored(v[p] * scale * al[p]);
+            store_out(pc.o_off + row * pc.cols + at, w);
         }
         vec2 ds;
         vec4 rest;

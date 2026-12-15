@@ -3,10 +3,15 @@
 // tokens, each of its LANES lanes TT / LANES consecutive tokens with the window in registers; an output is
 // silu(bias + sum_j w_j e_{t+j}) over the row's window e (the pool's last kernel - 1 inputs, then x). Only the first
 // tile reads the pool, so it also writes the new one (the last `kernel` entries of e) once its lanes have read it:
-// a prompt longer than a tile takes them from x alone.
+// a prompt longer than a tile takes them from x alone. With ACT_BF16 every float buffer holds bf16.
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
 
 layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const bool ACT_BF16 = false;
 
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 1) readonly buffer W { float weight[]; };
@@ -14,6 +19,28 @@ layout(std430, binding = 2) readonly buffer Bias { float bias[]; };
 layout(std430, binding = 3) buffer Pool { float pool[]; };
 layout(std430, binding = 4) readonly buffer Slots { uint slots[]; };
 layout(std430, binding = 5) writeonly buffer O { float o[]; };
+layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
+layout(std430, binding = 1) readonly buffer W16 { uint16_t weight16[]; };
+layout(std430, binding = 2) readonly buffer Bias16 { uint16_t bias16[]; };
+layout(std430, binding = 3) buffer Pool16 { uint16_t pool16[]; };
+layout(std430, binding = 5) writeonly buffer O16 { uint16_t o16[]; };
+
+#define LD(buf, buf16, i) (ACT_BF16 ? bf16_bits_to_f32(uint(buf16[i])) : buf[i])
+
+// a pool entry written is one read from x or the pool: as bf16 its narrowing is exact
+void store(bool to_pool, uint i, float v) {
+    if (ACT_BF16) {
+        if (to_pool) {
+            pool16[i] = uint16_t(f32_to_bf16_bits(v));
+        } else {
+            o16[i] = uint16_t(f32_to_bf16_bits(v));
+        }
+    } else if (to_pool) {
+        pool[i] = v;
+    } else {
+        o[i] = v;
+    }
+}
 
 layout(push_constant) uniform PushConstants {
     uint batch;
@@ -42,7 +69,8 @@ uint ch;
 uint w0;
 
 float window(uint i) {
-    return i + 1 < pc.kernel ? pool[w0 + 1 + i] : x[pc.x_off + (b * pc.seq + i + 1 - pc.kernel) * pc.channels + ch];
+    return i + 1 < pc.kernel ? LD(pool, pool16, w0 + 1 + i)
+        : LD(x, x16, pc.x_off + (b * pc.seq + i + 1 - pc.kernel) * pc.channels + ch);
 }
 
 void main() {
@@ -56,7 +84,7 @@ void main() {
     uint t_end = min(t0 + RUN, pc.seq);
     if (slot > PAD_SLOT) {
         for (uint t = t0; live && t < t_end; t++) {
-            o[(b * pc.seq + t) * pc.channels + ch] = 0.0;
+            store(false, (b * pc.seq + t) * pc.channels + ch, 0.0);
         }
         return;
     }
@@ -65,9 +93,9 @@ void main() {
     float w[MAX_K];
     [[unroll]] for (uint i = 0; i < MAX_K; i++) {
         uint j = i + pc.kernel - MAX_K;
-        w[i] = live && i + pc.kernel >= MAX_K ? weight[pc.weight_off + ch * pc.kernel + j] : 0.0;
+        w[i] = live && i + pc.kernel >= MAX_K ? LD(weight, weight16, pc.weight_off + ch * pc.kernel + j) : 0.0;
     }
-    float b0 = live && pc.has_bias != 0 ? bias[pc.bias_off + ch] : 0.0;
+    float b0 = live && pc.has_bias != 0 ? LD(bias, bias16, pc.bias_off + ch) : 0.0;
     // as after the token before t0: entry i is e_{t0 + kernel - 1 - MAX_K + i}
     float win[MAX_K];
     [[unroll]] for (uint i = 0; i < MAX_K; i++) {
@@ -83,7 +111,7 @@ void main() {
         [[unroll]] for (uint i = 0; i < MAX_K; i++) {
             sum = fma(w[i], win[i], sum);
         }
-        o[(b * pc.seq + t) * pc.channels + ch] = sum / (1.0 + exp(-sum));
+        store(false, (b * pc.seq + t) * pc.channels + ch, sum / (1.0 + exp(-sum)));
     }
     if (tile != 0) {
         return;
@@ -98,7 +126,7 @@ void main() {
     if (live && lane == 0) {
         [[unroll]] for (uint j = 0; j < MAX_K; j++) {
             if (j < pc.kernel) {
-                pool[w0 + j] = last[j];
+                store(true, w0 + j, last[j]);
             }
         }
     }

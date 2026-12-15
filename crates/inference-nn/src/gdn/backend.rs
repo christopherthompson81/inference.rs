@@ -236,20 +236,23 @@ pub fn apply_recurrence_from_convolved(
         );
     }
 
+    // the kernel reads f32 or bf16 activations
+    let act = match mixed_qkv.dtype() {
+        DType::BF16 => DType::BF16,
+        _ => DType::F32,
+    };
     if mixed_qkv.device().is_vulkan()
         && cache.state_layout == RecurrentStateLayout::GdnKeyMajor
         && let Some((output, state)) =
             inference_tensor::vulkan::gdn_recurrence(&inference_tensor::vulkan::GdnRecurrence {
-                mixed: &mixed_qkv.to_dtype(DType::F32)?.reshape((
-                    batch_size,
-                    seq_len,
-                    dims.conv_dim,
-                ))?,
+                mixed: &mixed_qkv
+                    .to_dtype(act)?
+                    .reshape((batch_size, seq_len, dims.conv_dim))?,
                 b: &b
-                    .to_dtype(DType::F32)?
+                    .to_dtype(act)?
                     .reshape((batch_size, seq_len, dims.num_v_heads))?,
                 a: &a
-                    .to_dtype(DType::F32)?
+                    .to_dtype(act)?
                     .reshape((batch_size, seq_len, dims.num_v_heads))?,
                 a_log: &a_log.to_dtype(DType::F32)?.flatten_all()?,
                 dt_bias: &dt_bias.to_dtype(DType::F32)?.flatten_all()?,
@@ -848,17 +851,15 @@ pub fn causal_conv1d(
     }
     // Mamba's conv step is this conv (the state the last `kernel` inputs, no bias, SiLU), in place on the checked-out
     // rows for a prompt as for a step
+    let state = cache.conv_state.dtype();
     if x.device().is_vulkan()
-        && cache.conv_state.dtype() == DType::F32
+        && matches!(state, DType::F32 | DType::BF16)
         && cache.conv_state.is_contiguous()
     {
-        let weight = conv1d_weight
-            .squeeze(1)?
-            .to_dtype(DType::F32)?
-            .contiguous()?;
+        let weight = conv1d_weight.squeeze(1)?.to_dtype(state)?.contiguous()?;
         let slots = inference_tensor::vulkan::identity_u32(x.device(), batch)?;
         return inference_tensor::vulkan::ssm_conv_step(
-            &x.to_dtype(DType::F32)?.contiguous()?,
+            &x.to_dtype(state)?.contiguous()?,
             &weight,
             None,
             &cache.conv_state,
@@ -2250,90 +2251,103 @@ mod tests {
     }
 
     // the fused Vulkan recurrence against the CPU pass: Qwen3.6's widths (16 key heads, 32 value heads, 128 wide),
-    // both value-head layouts, a decode step and a prompt over two sequences, output and advanced state
+    // both value-head layouts, a decode step and a prompt over two sequences, output and advanced state; with bf16
+    // inputs too, against the CPU's f32 pass over their values, the output within a bf16 rounding of its largest
     #[test]
     fn vulkan_gdn_recurrence_matches_the_cpu() -> CandleResult<()> {
         let Ok(vk) = Device::new_vulkan(0) else {
             return Ok(());
         };
         const TOLERANCE: f32 = 1e-4;
-        for layout in [GdnVHeadLayout::Grouped, GdnVHeadLayout::Tiled] {
-            let dims = dims_with_layout(16, 32, 128, 128, layout);
-            // 150 tokens take Vulkan's chunked recurrence: two whole 64-token chunks and a part
-            for (batch, seq) in [(2usize, 1usize), (2, 37), (2, 150)] {
-                let tokens = batch * seq;
-                let cpu = Device::Cpu;
-                let mixed = Tensor::from_vec(
-                    patterned(tokens * dims.conv_dim, 1, 0.5, 0.0),
-                    (tokens, dims.conv_dim),
-                    &cpu,
-                )?;
-                let gates = |salt| {
-                    Tensor::from_vec(
-                        patterned(tokens * dims.num_v_heads, salt, 2.0, 0.0),
-                        (batch, seq, dims.num_v_heads),
+        const BF16_STEP: f32 = 1.0 / 256.0;
+        for dtype in [DType::F32, DType::BF16] {
+            let rounded = |t: Tensor| t.to_dtype(dtype)?.to_dtype(DType::F32);
+            for layout in [GdnVHeadLayout::Grouped, GdnVHeadLayout::Tiled] {
+                let dims = dims_with_layout(16, 32, 128, 128, layout);
+                // 150 tokens take Vulkan's chunked recurrence: two whole 64-token chunks and a part
+                for (batch, seq) in [(2usize, 1usize), (2, 37), (2, 150)] {
+                    let tokens = batch * seq;
+                    let cpu = Device::Cpu;
+                    let mixed = rounded(Tensor::from_vec(
+                        patterned(tokens * dims.conv_dim, 1, 0.5, 0.0),
+                        (tokens, dims.conv_dim),
                         &cpu,
-                    )
-                };
-                let (b, a) = (gates(2)?, gates(3)?);
-                let a_log = Tensor::from_vec(
-                    patterned(dims.num_v_heads, 4, 1.0, 0.0),
-                    dims.num_v_heads,
-                    &cpu,
-                )?;
-                let dt_bias = Tensor::from_vec(
-                    patterned(dims.num_v_heads, 5, 0.5, 0.0),
-                    dims.num_v_heads,
-                    &cpu,
-                )?;
-                let state = Tensor::from_vec(
-                    patterned(
-                        batch * dims.num_v_heads * dims.head_k_dim * dims.head_v_dim,
-                        6,
-                        0.02,
-                        0.0,
-                    ),
-                    (batch, dims.num_v_heads, dims.head_k_dim, dims.head_v_dim),
-                    &cpu,
-                )?;
-                let conv = Tensor::zeros(
-                    (batch, dims.conv_dim, dims.conv_kernel_size),
-                    DType::F32,
-                    &cpu,
-                )?;
-                let run = |device: &Device| -> CandleResult<(Tensor, Tensor)> {
-                    let mut cache = GdnLayerCache::gathered(
-                        conv.to_device(device)?,
-                        state.copy()?.to_device(device)?,
-                        RecurrentStateLayout::GdnKeyMajor,
-                    );
-                    let out = apply_recurrence_from_convolved(
-                        &mixed.to_device(device)?,
-                        &b.to_device(device)?,
-                        &a.to_device(device)?,
-                        &a_log.to_device(device)?,
-                        &dt_bias.to_device(device)?,
-                        &dims,
-                        batch,
-                        seq,
-                        &mut cache,
-                        DType::F32,
+                    )?)?;
+                    let gates = |salt| {
+                        rounded(Tensor::from_vec(
+                            patterned(tokens * dims.num_v_heads, salt, 2.0, 0.0),
+                            (batch, seq, dims.num_v_heads),
+                            &cpu,
+                        )?)
+                    };
+                    let (b, a) = (gates(2)?, gates(3)?);
+                    let a_log = Tensor::from_vec(
+                        patterned(dims.num_v_heads, 4, 1.0, 0.0),
+                        dims.num_v_heads,
+                        &cpu,
                     )?;
-                    Ok((out.to_device(&cpu)?, cache.recurrent_state.to_device(&cpu)?))
-                };
-                let (want, want_state) = run(&cpu)?;
-                let (got, got_state) = run(&vk)?;
-                for (got, want) in [(&got, &want), (&got_state, &want_state)] {
-                    assert_eq!(got.shape(), want.shape());
-                    let diff = (got - want)?
-                        .abs()?
-                        .flatten_all()?
-                        .max(0)?
-                        .to_scalar::<f32>()?;
-                    assert!(
-                        diff < TOLERANCE,
-                        "{layout:?} batch {batch} seq {seq}: {diff}"
-                    );
+                    let dt_bias = Tensor::from_vec(
+                        patterned(dims.num_v_heads, 5, 0.5, 0.0),
+                        dims.num_v_heads,
+                        &cpu,
+                    )?;
+                    let state = Tensor::from_vec(
+                        patterned(
+                            batch * dims.num_v_heads * dims.head_k_dim * dims.head_v_dim,
+                            6,
+                            0.02,
+                            0.0,
+                        ),
+                        (batch, dims.num_v_heads, dims.head_k_dim, dims.head_v_dim),
+                        &cpu,
+                    )?;
+                    let conv = Tensor::zeros(
+                        (batch, dims.conv_dim, dims.conv_kernel_size),
+                        DType::F32,
+                        &cpu,
+                    )?;
+                    let run = |device: &Device, dtype: DType| -> CandleResult<(Tensor, Tensor)> {
+                        let mut cache = GdnLayerCache::gathered(
+                            conv.to_device(device)?,
+                            state.copy()?.to_device(device)?,
+                            RecurrentStateLayout::GdnKeyMajor,
+                        );
+                        let out = apply_recurrence_from_convolved(
+                            &mixed.to_dtype(dtype)?.to_device(device)?,
+                            &b.to_dtype(dtype)?.to_device(device)?,
+                            &a.to_dtype(dtype)?.to_device(device)?,
+                            &a_log.to_device(device)?,
+                            &dt_bias.to_device(device)?,
+                            &dims,
+                            batch,
+                            seq,
+                            &mut cache,
+                            dtype,
+                        )?;
+                        assert_eq!(out.dtype(), dtype);
+                        Ok((
+                            out.to_device(&cpu)?.to_dtype(DType::F32)?,
+                            cache.recurrent_state.to_device(&cpu)?,
+                        ))
+                    };
+                    let (want, want_state) = run(&cpu, DType::F32)?;
+                    let (got, got_state) = run(&vk, dtype)?;
+                    let max = |t: &Tensor| t.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>();
+                    let out_tolerance = match dtype {
+                        DType::BF16 => TOLERANCE + max(&want)? * BF16_STEP,
+                        _ => TOLERANCE,
+                    };
+                    for (got, want, tolerance) in [
+                        (&got, &want, out_tolerance),
+                        (&got_state, &want_state, TOLERANCE),
+                    ] {
+                        assert_eq!(got.shape(), want.shape());
+                        let diff = max(&(got - want)?)?;
+                        assert!(
+                            diff < tolerance,
+                            "{dtype:?} {layout:?} batch {batch} seq {seq}: {diff}"
+                        );
+                    }
                 }
             }
         }
@@ -2394,68 +2408,78 @@ mod tests {
     }
 
     // the Vulkan conv (Mamba's conv step over the checked-out rows) against the CPU's: a decode step and a prompt over
-    // two sequences, output and conv state
+    // two sequences, output and conv state; in bf16 too (a bf16 conv state), against the CPU's f32 over its values
     #[test]
     fn vulkan_gdn_conv_matches_the_cpu() -> CandleResult<()> {
         let Ok(vk) = Device::new_vulkan(0) else {
             return Ok(());
         };
         const TOLERANCE: f32 = 1e-5;
+        // one bf16 rounding of an output up to 2; the state's values move as they are
+        const BF16_TOLERANCE: f32 = 8e-3;
         let dims = dims(4, 8, 32, 32);
         let cpu = Device::Cpu;
-        for (batch, seq, kind) in [
-            (2usize, 1usize, RecurrentBatchKind::Decode),
-            (2, 13, RecurrentBatchKind::Prefill),
-            // shorter than the kernel: the new window keeps old pool entries
-            (2, 2, RecurrentBatchKind::Prefill),
-            // past one 64-token tile of the prompt kernel, the last tile partial
-            (2, 150, RecurrentBatchKind::Prefill),
-        ] {
-            let x = Tensor::from_vec(
-                patterned(batch * seq * dims.conv_dim, 1, 0.5, 0.0),
-                (batch, seq, dims.conv_dim),
-                &cpu,
-            )?;
-            let weight = Tensor::from_vec(
-                patterned(dims.conv_dim * dims.conv_kernel_size, 2, 0.4, 0.0),
-                (dims.conv_dim, 1, dims.conv_kernel_size),
-                &cpu,
-            )?;
-            let conv = Tensor::from_vec(
-                patterned(batch * dims.conv_dim * dims.conv_kernel_size, 3, 0.3, 0.0),
-                (batch, dims.conv_dim, dims.conv_kernel_size),
-                &cpu,
-            )?;
-            let state = Tensor::zeros(
-                (batch, dims.num_v_heads, dims.head_k_dim, dims.head_v_dim),
-                DType::F32,
-                &cpu,
-            )?;
-            let run = |device: &Device| -> CandleResult<(Tensor, Tensor)> {
-                let mut cache = GdnLayerCache::gathered(
-                    conv.copy()?.to_device(device)?,
-                    state.to_device(device)?,
-                    RecurrentStateLayout::GdnKeyMajor,
-                );
-                let out = causal_conv1d(
-                    &x.to_device(device)?,
-                    &weight.to_device(device)?,
-                    &dims,
-                    &mut cache,
-                    kind,
+        for (dtype, tolerance) in [(DType::F32, TOLERANCE), (DType::BF16, BF16_TOLERANCE)] {
+            let rounded = |t: Tensor| t.to_dtype(dtype)?.to_dtype(DType::F32);
+            for (batch, seq, kind) in [
+                (2usize, 1usize, RecurrentBatchKind::Decode),
+                (2, 13, RecurrentBatchKind::Prefill),
+                // shorter than the kernel: the new window keeps old pool entries
+                (2, 2, RecurrentBatchKind::Prefill),
+                // past one 64-token tile of the prompt kernel, the last tile partial
+                (2, 150, RecurrentBatchKind::Prefill),
+            ] {
+                let x = rounded(Tensor::from_vec(
+                    patterned(batch * seq * dims.conv_dim, 1, 0.5, 0.0),
+                    (batch, seq, dims.conv_dim),
+                    &cpu,
+                )?)?;
+                let weight = rounded(Tensor::from_vec(
+                    patterned(dims.conv_dim * dims.conv_kernel_size, 2, 0.4, 0.0),
+                    (dims.conv_dim, 1, dims.conv_kernel_size),
+                    &cpu,
+                )?)?;
+                let conv = rounded(Tensor::from_vec(
+                    patterned(batch * dims.conv_dim * dims.conv_kernel_size, 3, 0.3, 0.0),
+                    (batch, dims.conv_dim, dims.conv_kernel_size),
+                    &cpu,
+                )?)?;
+                let state = Tensor::zeros(
+                    (batch, dims.num_v_heads, dims.head_k_dim, dims.head_v_dim),
+                    DType::F32,
+                    &cpu,
                 )?;
-                Ok((out.to_device(&cpu)?, cache.conv_state.to_device(&cpu)?))
-            };
-            let (want, want_state) = run(&cpu)?;
-            let (got, got_state) = run(&vk)?;
-            for (got, want) in [(&got, &want), (&got_state, &want_state)] {
-                assert_eq!(got.shape(), want.shape());
-                let diff = (got - want)?
-                    .abs()?
-                    .flatten_all()?
-                    .max(0)?
-                    .to_scalar::<f32>()?;
-                assert!(diff < TOLERANCE, "batch {batch} seq {seq}: {diff}");
+                let run = |device: &Device, dtype: DType| -> CandleResult<(Tensor, Tensor)> {
+                    let mut cache = GdnLayerCache::gathered(
+                        conv.to_dtype(dtype)?.to_device(device)?,
+                        state.to_device(device)?,
+                        RecurrentStateLayout::GdnKeyMajor,
+                    );
+                    let out = causal_conv1d(
+                        &x.to_dtype(dtype)?.to_device(device)?,
+                        &weight.to_dtype(dtype)?.to_device(device)?,
+                        &dims,
+                        &mut cache,
+                        kind,
+                    )?;
+                    assert_eq!(out.dtype(), dtype);
+                    let wide = |t: &Tensor| t.to_device(&cpu)?.to_dtype(DType::F32);
+                    Ok((wide(&out)?, wide(&cache.conv_state)?))
+                };
+                let (want, want_state) = run(&cpu, DType::F32)?;
+                let (got, got_state) = run(&vk, dtype)?;
+                for (got, want) in [(&got, &want), (&got_state, &want_state)] {
+                    assert_eq!(got.shape(), want.shape());
+                    let diff = (got - want)?
+                        .abs()?
+                        .flatten_all()?
+                        .max(0)?
+                        .to_scalar::<f32>()?;
+                    assert!(
+                        diff < tolerance,
+                        "{dtype:?} batch {batch} seq {seq}: {diff}"
+                    );
+                }
             }
         }
         Ok(())

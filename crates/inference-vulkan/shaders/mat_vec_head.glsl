@@ -33,6 +33,7 @@ layout(std430, binding = 1) readonly buffer Q { uvec4 xq[]; };
 layout(std430, binding = 2) coherent buffer Y { float y[]; };
 #else
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 2) writeonly buffer Y16 { uint16_t y16[]; };
 #endif
 layout(std430, binding = 3) readonly buffer S { vec2 xs[]; };
 #ifdef GLU
@@ -70,7 +71,7 @@ layout(push_constant) uniform PushConstants {
     uint y_base;
     // workgroups per grid row, the grid's second dimension carrying what one dimension's limit cannot
     uint groups_x;
-    // activation rows; output row m is `rows` long
+    // activation rows; output row m is `rows` long; bit 16 marks residual blocks, bit 17 y as bf16
     uint m;
     // where the blocks' (d, d * sum q) start, in vec2s (the packed words come first in the same buffer)
     uint s_off;

@@ -211,7 +211,11 @@ impl SparseMoeBlock {
         let xs_flat = xs.reshape(((), hidden_dim))?;
 
         // Vulkan sums the experts and the gated shared expert in one op, so the closure leaves the gate to it
-        let fused = xs.device().is_vulkan() && xs.dtype() == inference_tensor::DType::F32;
+        let fused = xs.device().is_vulkan()
+            && matches!(
+                xs.dtype(),
+                inference_tensor::DType::F32 | inference_tensor::DType::BF16
+            );
         // one token's router logits and shared-expert gate from one product (its row contiguous, so both are views)
         let joined = match &self.router_and_gate {
             Some(joined) if fused && xs_flat.dim(0)? == 1 => {
@@ -279,7 +283,7 @@ impl SparseMoeBlock {
                 op,
                 &y,
                 &shared_out.to_dtype(y.dtype())?,
-                &gate,
+                &gate.to_dtype(y.dtype())?,
             );
         }
         y + shared_out

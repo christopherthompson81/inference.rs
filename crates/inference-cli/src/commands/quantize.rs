@@ -462,10 +462,9 @@ async fn run_kld_resident(options: KldOptions, global: GlobalOptions) -> Result<
     };
     use inference_api::operations::TokenizeRequest;
     initialize_logging();
-    // the dtype the engine serves in: a Vulkan cache holds f16, not BF16
     let mut model = bf16_model(options.model_id, None);
     if let ModelSelected::GGUF { dtype, .. } | ModelSelected::Run { dtype, .. } = &mut model {
-        *dtype = inference_api::engine::ModelDType::Auto;
+        *dtype = options.dtype;
     }
     let model = resolve_model_source(model, &global.token_source, false, QuantPolicy::GgufInput)
         .await?

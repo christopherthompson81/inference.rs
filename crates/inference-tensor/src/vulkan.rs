@@ -402,7 +402,7 @@ impl BlockWeight {
     }
 
     /// `act(x G^T) * (x U^T)` for this gate and `up`, dense weights of one shape and kind, as one matvec: `None` unless
-    /// `x` is a decode's few contiguous f32 rows on Vulkan.
+    /// `x` is a decode's few contiguous f32 or bf16 rows on Vulkan, the output its dtype.
     pub fn glu_mat_vec(
         &self,
         up: &Self,
@@ -476,7 +476,8 @@ impl BlockWeight {
         }
     }
 
-    /// `y[slot] = W[ids[slot]] x[slot / x_div]`: `x` f32 rows of `cols`, `ids` u32 `(tokens, k)`; `(slots, rows)`.
+    /// `y[slot] = W[ids[slot]] x[slot / x_div]`: `x` f32 or bf16 rows of `cols`, `ids` u32 `(tokens, k)`; `(slots,
+    /// rows)` f32.
     pub fn expert_mat_vec(&self, x: &Tensor, ids: &Tensor, x_div: usize) -> Result<Tensor> {
         self.routed(x, ids, x_div, Routing::Plain)
     }
@@ -541,7 +542,10 @@ impl BlockWeight {
             &self.buffer,
             crate::vulkan_backend::block_type(self.kind),
             self.dims,
-            &x.to_dtype(crate::DType::F32)?.contiguous()?,
+            &match x.dtype() {
+                crate::DType::BF16 => x.contiguous()?,
+                _ => x.to_dtype(crate::DType::F32)?.contiguous()?,
+            },
             crate::vulkan_backend::ExpertRoutes {
                 ids: &ids.to_dtype(crate::DType::U32)?.contiguous()?,
                 x_div,
@@ -578,7 +582,7 @@ impl BlockWeight {
         }
     }
 
-    /// `x (.., cols)` times the first expert's matrix transposed: `(.., rows)` f32.
+    /// `x (.., cols)` times the first expert's matrix transposed: `(.., rows)`, bf16 for bf16 `x`, else f32.
     pub fn matmul(&self, x: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "vulkan")]
         return crate::vulkan_backend::block_matmul(
@@ -615,9 +619,9 @@ pub fn rope(
 }
 
 /// Gated DeltaNet's recurrence from the convolved `mixed` `(batch, seq, conv_dim)` (q and k `k_heads * head_k` each,
-/// then v), `b` and `a` `(batch, seq, v_heads)`, `a_log` and `dt_bias` `(v_heads,)`, all f32, over `state` `(batch,
-/// v_heads, head_k, head_v)` f32 key-major; value head h reads key head h % k_heads when `tiled`, else h / (v_heads /
-/// k_heads). `None` where the device has no kernel for the widths.
+/// then v), `b` and `a` `(batch, seq, v_heads)` (f32 or bf16, the output's dtype), `a_log` and `dt_bias` `(v_heads,)`
+/// f32, over `state` `(batch, v_heads, head_k, head_v)` f32 key-major; value head h reads key head h % k_heads when
+/// `tiled`, else h / (v_heads / k_heads). `None` where the device has no kernel for the widths.
 pub struct GdnRecurrence<'a> {
     pub mixed: &'a Tensor,
     pub b: &'a Tensor,
@@ -893,7 +897,8 @@ pub fn identity_u32(device: &crate::Device, n: usize) -> Result<Tensor> {
 }
 
 /// `seq` steps of Mamba's causal conv and SiLU: `x` `(batch, seq, channels)`, `weight` `(channels, kernel)`, `bias`
-/// `(channels,)`, f32; the pool `(rows, channels, kernel)` shifts in place at the u32 `slots` rows.
+/// `(channels,)`, in the pool's dtype (f32 or bf16); the pool `(rows, channels, kernel)` shifts in place at the u32
+/// `slots` rows.
 pub fn ssm_conv_step(
     x: &Tensor,
     weight: &Tensor,
@@ -977,8 +982,8 @@ pub fn short_conv_step(op: &ShortConvStep<'_>) -> Result<Tensor> {
     }
 }
 
-/// Mamba-2's gated RMSNorm, as `mamba_gated_rmsnorm_cuda` computes it: `x` and `gate` f32 `(.., width)`, `weight`
-/// `(width,)` f32, groups of `group_size` along the last dimension.
+/// Mamba-2's gated RMSNorm, as `mamba_gated_rmsnorm_cuda` computes it: `x` and `gate` `(.., width)`, `weight`
+/// `(width,)`, all f32 or all bf16 (the output's dtype), groups of `group_size` along the last dimension.
 pub fn gated_rmsnorm(
     x: &Tensor,
     gate: &Tensor,
@@ -1170,7 +1175,7 @@ pub enum RouterFn {
     Sigmoid,
 }
 
-/// Top-k routing of `(tokens, experts)` f32 logits, as inference_nn's CPU router computes it.
+/// Top-k routing of `(tokens, experts)` f32 or bf16 logits (f32 weights), as inference_nn's CPU router computes it.
 pub struct Route<'a> {
     pub logits: &'a Tensor,
     /// added to the scores for choosing the experts, not for weighing them
@@ -1537,7 +1542,8 @@ pub enum HyperOp {
     GatedAdd { hidden: usize },
 }
 
-/// A hyper-connection op over f32 Vulkan tensors (`a`, and `b`, `c` where the op reads them; any tensor otherwise).
+/// A hyper-connection op over f32 or bf16 Vulkan tensors, all of `a`'s dtype (`a`, and `b`, `c` where the op reads
+/// them; any tensor of that dtype otherwise).
 pub fn hyper(op: HyperOp, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "vulkan")]
     return crate::vulkan_backend::hyper(op, a, b, c);
@@ -1548,7 +1554,7 @@ pub fn hyper(op: HyperOp, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<Tensor> 
     }
 }
 
-/// A block's hyper-connection write-back fused with the next block's read norm, f32: `streams + output[.., h] *
+/// A block's hyper-connection write-back fused with the next block's read norm, f32 or bf16: `streams + output[.., h] *
 /// inject[.., s]` (the new streams, `(.., streams * hidden)`) and its RMS norm over each `hidden` slice times `scale`
 /// (`streams * hidden`). None where the shapes don't fit the fused kernel.
 pub fn hyper_inject_norm(

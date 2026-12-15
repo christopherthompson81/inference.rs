@@ -1,11 +1,17 @@
 // reshape_and_cache over vLLM-layout caches (f32, or f16 with CACHE_F16): token t's key and value rows go to slot
 // slot_mapping[t] (i64, a negative slot skipped); keys as [blocks, kv_heads, head_size / X, block_size, X], values as
-// [blocks, kv_heads, head_size, block_size].
+// [blocks, kv_heads, head_size, block_size]. With ACT_BF16 the key and value rows are bf16.
+#extension GL_EXT_shader_16bit_storage : require
+#include "bf16.glsl"
 
 layout(local_size_x = 256) in;
 
+layout(constant_id = 0) const bool ACT_BF16 = false;
+
 layout(std430, binding = 0) readonly buffer K { float key[]; };
 layout(std430, binding = 1) readonly buffer V { float value[]; };
+layout(std430, binding = 0) readonly buffer K16 { uint16_t key16[]; };
+layout(std430, binding = 1) readonly buffer V16 { uint16_t value16[]; };
 #ifdef CACHE_F16
 #define CACHE_T float16_t
 #else
@@ -43,7 +49,9 @@ void main() {
         uint off = lo % pc.block_size;
         uint kidx = (((block * pc.kv_heads + h) * (pc.head_size / pc.x) + d / pc.x) * pc.block_size + off) * pc.x + d % pc.x;
         uint vidx = ((block * pc.kv_heads + h) * pc.head_size + d) * pc.block_size + off;
-        key_cache[kidx] = CACHE_T(key[pc.key_off + e]);
-        value_cache[vidx] = CACHE_T(value[pc.value_off + e]);
+        uint ki = pc.key_off + e;
+        uint vi = pc.value_off + e;
+        key_cache[kidx] = CACHE_T(ACT_BF16 ? bf16_bits_to_f32(uint(key16[ki])) : key[ki]);
+        value_cache[vidx] = CACHE_T(ACT_BF16 ? bf16_bits_to_f32(uint(value16[vi])) : value[vi]);
     }
 }

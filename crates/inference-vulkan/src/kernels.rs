@@ -48,6 +48,12 @@ const QUANTIZE_BINDINGS: usize = 3;
 const QUANTIZE_PUSH_BYTES: u32 = 4 * 4;
 // a matvec's activation-row count with this bit set reads each row's residual blocks too (they follow the rows')
 const RESIDUAL_ROWS: usize = 1 << 16;
+// mat_vec_main.glsl's pc.m bit for y stored as bf16
+const Y_BF16_ROWS: usize = 1 << 17;
+// quantize_q8_1's and convert_f16's X_BF16
+const X_BF16: u32 = 1;
+// a fused kernel's ACT_BF16: its activations (and their weights) bf16
+const ACT_BF16: u32 = 1;
 
 // quantize_q8_1's blocks a workgroup: 64 threads, 8 lanes a block
 const QUANTIZE_BLOCKS_A_GROUP: usize = 8;
@@ -59,6 +65,8 @@ const MATMUL_Q_TILE_M: usize = 64;
 // mul_mmq_cm's tile, weight rows by tokens, and the fewest tokens it takes (780M, Q8_0 131072 x 2688: 64 tokens 8 %
 // slower than mul_mm, 512 tokens 13 % faster)
 pub(crate) const MMQ_CM_TILE: usize = 128;
+// the bit of a dense mul_mmq_cm's activation-row count that has it store bf16 (its Y_BF16_BIT)
+const MMQ_Y_BF16: usize = 1 << 31;
 // mul_mmq_cm_main.glsl's step (BK blocks): Q8_0 rows read whole words a step, so each row's steps must be
 const MMQ_CM_K_STEP: usize = 4 * BLOCK_VALUES;
 
@@ -223,6 +231,7 @@ kernels! {
     glu_mat_vecs_multi_mxfp4: MUL_MAT_VECS_GLU_MULTI_MXFP4, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
     glu_mat_vecs_multi_q8_0_q8: MUL_MAT_VECS_GLU_MULTI_Q8_0_Q8, GLU_Q8_BINDINGS, GLU_Q8_PUSH_BYTES;
     quantize_q8_1: QUANTIZE_Q8_1, QUANTIZE_BINDINGS, QUANTIZE_PUSH_BYTES;
+    quantize_q8_1_bf16: QUANTIZE_Q8_1, QUANTIZE_BINDINGS, QUANTIZE_PUSH_BYTES, X_BF16;
     widen_f16: WIDEN_F16, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
     widen_u32: WIDEN_U32, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
     widen_u32_i64: WIDEN_U32_I64, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
@@ -252,6 +261,7 @@ kernels! {
     rows_bf16: ROWS_BF16, ops::ROWS_BINDINGS, ops::ROWS_PUSH_BYTES;
     rows_f16: ROWS_BF16, ops::ROWS_BINDINGS, ops::ROWS_PUSH_BYTES, HALF_F16;
     rms_norm_q8: RMS_NORM_Q8, ops::RMS_Q8_BINDINGS, ops::RMS_Q8_PUSH_BYTES;
+    rms_norm_q8_bf16: RMS_NORM_Q8, ops::RMS_Q8_BINDINGS, ops::RMS_Q8_PUSH_BYTES, ACT_BF16;
     map_q8: MAP_Q8, crate::map::MAP_Q8_BINDINGS, MAP_PUSH_BYTES;
     index_b32: INDEX_B32, ops::BINDINGS, ops::INDEX_PUSH_BYTES;
     matmul_f32: MATMUL_F32, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
@@ -269,19 +279,26 @@ kernels! {
     matmul_f16: MATMUL_BF16, ops::BINDINGS, ops::MATMUL_PUSH_BYTES, HALF_F16;
     matmul_bf16_dot: MATMUL_BF16_DOT, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
     matmul_f16_dot: MATMUL_BF16_DOT, ops::BINDINGS, ops::MATMUL_PUSH_BYTES, HALF_F16;
+    matmul_bf16_dot_vec4: MATMUL_BF16_DOT_VEC4, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
+    matmul_f16_dot_vec4: MATMUL_BF16_DOT_VEC4, ops::BINDINGS, ops::MATMUL_PUSH_BYTES, HALF_F16;
     matmul_f32_tiled: MATMUL_F32_TILED, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
     matmul_f32_tiled32: MATMUL_F32_TILED32, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
     matmul_f32_split: MATMUL_F32_SPLIT, ops::BINDINGS, ops::MATMUL_PUSH_BYTES => resident;
     matmul_f32_split_vec4: MATMUL_F32_SPLIT_VEC4, ops::BINDINGS, ops::MATMUL_PUSH_BYTES => resident;
     split_k_sum: SPLIT_K_SUM, SPLIT_K_SUM_BINDINGS, SPLIT_K_SUM_PUSH_BYTES;
+    split_k_sum_bf16: SPLIT_K_SUM, SPLIT_K_SUM_BINDINGS, SPLIT_K_SUM_PUSH_BYTES, X_BF16;
     ssm_conv_step: SSM_CONV_STEP, ops::CONV_STEP_BINDINGS, ops::CONV_STEP_PUSH_BYTES;
+    ssm_conv_step_bf16: SSM_CONV_STEP, ops::CONV_STEP_BINDINGS, ops::CONV_STEP_PUSH_BYTES, ACT_BF16;
     ssm_conv_prompt: SSM_CONV_PROMPT, ops::CONV_STEP_BINDINGS, ops::CONV_STEP_PUSH_BYTES;
+    ssm_conv_prompt_bf16: SSM_CONV_PROMPT, ops::CONV_STEP_BINDINGS, ops::CONV_STEP_PUSH_BYTES, ACT_BF16;
     short_conv_step: SHORT_CONV_STEP, ops::CONV_STEP_BINDINGS, ops::SHORT_CONV_STEP_PUSH_BYTES;
     row_norm: ROW_NORM, ops::ROW_NORM_BINDINGS, ops::ROW_NORM_PUSH_BYTES;
     depth_mix: DEPTH_MIX, ops::DEPTH_MIX_BINDINGS, ops::DEPTH_MIX_PUSH_BYTES;
     ssm_scan_step: SSM_SCAN_STEP, ops::SCAN_STEP_BINDINGS, ops::SCAN_STEP_PUSH_BYTES;
     gdn_recurrence: GDN_RECURRENCE, ops::GDN_BINDINGS, ops::GDN_PUSH_BYTES;
+    gdn_recurrence_bf16: GDN_RECURRENCE, ops::GDN_BINDINGS, ops::GDN_PUSH_BYTES, ACT_BF16;
     rope: ROPE, ops::ROPE_BINDINGS, ops::ROPE_PUSH_BYTES;
+    rope_bf16: ROPE, ops::ROPE_BINDINGS, ops::ROPE_PUSH_BYTES, ACT_BF16;
     qkv_norm_rope: QKV_NORM_ROPE, ops::QKV_NORM_ROPE_BINDINGS, ops::QKV_NORM_ROPE_PUSH_BYTES;
     ssd_chunk_state: SSD_CHUNK_STATE, ops::SSD_BINDINGS, ops::SCAN_STEP_PUSH_BYTES;
     ssd_state_pass: SSD_STATE_PASS, ops::SSD_BINDINGS, ops::SCAN_STEP_PUSH_BYTES;
@@ -322,13 +339,19 @@ kernels! {
     qsa_gather_cached: QSA_GATHER_CACHED, ops::QSA_GATHER_CACHED_BINDINGS, ops::QSA_GATHER_PUSH_BYTES;
     qsa_cache_invalidate: QSA_CACHE_INVALIDATE, ops::QSA_INVALIDATE_BINDINGS, ops::QSA_INVALIDATE_PUSH_BYTES;
     hyper: HYPER, ops::HYPER_BINDINGS, ops::HYPER_PUSH_BYTES;
+    hyper_bf16: HYPER, ops::HYPER_BINDINGS, ops::HYPER_PUSH_BYTES, ACT_BF16;
     hyper_inject_norm: HYPER_INJECT_NORM, ops::HYPER_INJECT_NORM_BINDINGS, ops::HYPER_INJECT_NORM_PUSH_BYTES;
+    hyper_inject_norm_bf16: HYPER_INJECT_NORM, ops::HYPER_INJECT_NORM_BINDINGS, ops::HYPER_INJECT_NORM_PUSH_BYTES, ACT_BF16;
     gdn_chunk_inputs: GDN_CHUNK_INPUTS, ops::GDN_INPUTS_BINDINGS, ops::GDN_INPUTS_PUSH_BYTES;
+    gdn_chunk_inputs_bf16: GDN_CHUNK_INPUTS, ops::GDN_INPUTS_BINDINGS, ops::GDN_INPUTS_PUSH_BYTES, ACT_BF16;
     gdn_chunk_prepare: GDN_CHUNK_PREPARE, ops::GDN_PREPARE_BINDINGS, ops::GDN_PREPARE_PUSH_BYTES;
     gdn_chunk_scan: GDN_CHUNK_SCAN, ops::GDN_SCAN_BINDINGS, ops::GDN_SCAN_PUSH_BYTES;
+    gdn_chunk_scan_bf16: GDN_CHUNK_SCAN, ops::GDN_SCAN_BINDINGS, ops::GDN_SCAN_PUSH_BYTES, ACT_BF16;
     hyper_q8: HYPER_Q8, ops::HYPER_Q8_BINDINGS, ops::HYPER_Q8_PUSH_BYTES;
+    hyper_q8_bf16: HYPER_Q8, ops::HYPER_Q8_BINDINGS, ops::HYPER_Q8_PUSH_BYTES, ACT_BF16;
     rows_split: ROWS_SPLIT, ops::ROWS_SPLIT_BINDINGS, ops::ROWS_SPLIT_PUSH_BYTES;
     mat_vec_exact_q8_0: MAT_VEC_EXACT_Q8_0, ops::EXACT_BINDINGS, ops::EXACT_PUSH_BYTES;
+    mat_vec_exact_q8_0_bf16: MAT_VEC_EXACT_Q8_0, ops::EXACT_BINDINGS, ops::EXACT_PUSH_BYTES, ACT_BF16;
     qsa_select_cells: QSA_SELECT_CELLS, ops::QSA_SELECT_BINDINGS, ops::QSA_SELECT_PUSH_BYTES;
     kv_dequant_f16: KV_DEQUANT_F16, ops::KV_DEQUANT_BINDINGS, ops::KV_DEQUANT_PUSH_BYTES;
     qsa_scores_bf16: QSA_SCORES, ops::QSA_SCORES_BINDINGS, ops::QSA_SCORES_PUSH_BYTES;
@@ -336,6 +359,7 @@ kernels! {
     qsa_keep_bits: QSA_KEEP_BITS, ops::QSA_KEEP_BITS_BINDINGS, ops::QSA_KEEP_BITS_PUSH_BYTES;
     qsa_decode_plan: QSA_DECODE_PLAN, ops::QSA_PLAN_BINDINGS, ops::QSA_PLAN_PUSH_BYTES;
     copy_rows: COPY_ROWS, ops::COPY_ROWS_BINDINGS, ops::COPY_ROWS_PUSH_BYTES;
+    copy_rows_halves: COPY_ROWS, ops::COPY_ROWS_BINDINGS, ops::COPY_ROWS_PUSH_BYTES, COPY_HALVES;
     paged_rows_write: PAGED_ROWS_WRITE, ops::ROWS_WRITE_BINDINGS, ops::ROWS_WRITE_PUSH_BYTES;
     paged_rows_write_bf16: PAGED_ROWS_WRITE_F32, ops::ROWS_WRITE_BINDINGS, ops::ROWS_WRITE_PUSH_BYTES;
     paged_rows_write_f16: PAGED_ROWS_WRITE_F32, ops::ROWS_WRITE_BINDINGS, ops::ROWS_WRITE_PUSH_BYTES, HALF_F16;
@@ -355,10 +379,13 @@ kernels! {
     moe_mm_q3_k: MOE_MM_Q3_K, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES;
     moe_mm_mxfp4: MOE_MM_MXFP4, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES;
     moe_router: MOE_ROUTER, ops::ROUTER_BINDINGS, ops::ROUTER_PUSH_BYTES;
+    moe_router_bf16: MOE_ROUTER, ops::ROUTER_BINDINGS, ops::ROUTER_PUSH_BYTES, ACT_BF16;
     moe_router_256: MOE_ROUTER_256, ops::ROUTER_BINDINGS, ops::ROUTER_PUSH_BYTES;
+    moe_router_256_bf16: MOE_ROUTER_256, ops::ROUTER_BINDINGS, ops::ROUTER_PUSH_BYTES, ACT_BF16;
     moe_offload_route: MOE_OFFLOAD_ROUTE, ops::OFFLOAD_ROUTE_BINDINGS, ops::OFFLOAD_ROUTE_PUSH_BYTES;
     paged_cache_write: PAGED_CACHE_WRITE, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_PUSH_BYTES;
     paged_cache_write_f16: PAGED_CACHE_WRITE_F16, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_PUSH_BYTES;
+    paged_cache_write_f16_bf16: PAGED_CACHE_WRITE_F16, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_PUSH_BYTES, ACT_BF16;
     paged_decode: PAGED_DECODE, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_f16: PAGED_DECODE_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_reduce: PAGED_DECODE_REDUCE, ops::PAGED_REDUCE_BINDINGS, ops::PAGED_REDUCE_PUSH_BYTES;
@@ -366,7 +393,9 @@ kernels! {
     flash_decode: FLASH_DECODE, ops::FLASH_BINDINGS, ops::FLASH_PUSH_BYTES;
     biased_decode: BIASED_DECODE, ops::FLASH_BINDINGS, ops::BIASED_DECODE_PUSH_BYTES;
     gated_rmsnorm: GATED_RMSNORM, ops::GATED_RMSNORM_BINDINGS, ops::GATED_RMSNORM_PUSH_BYTES;
+    gated_rmsnorm_bf16: GATED_RMSNORM, ops::GATED_RMSNORM_BINDINGS, ops::GATED_RMSNORM_PUSH_BYTES, ACT_BF16;
     gated_rmsnorm_q8: GATED_RMSNORM_Q8, ops::GATED_Q8_BINDINGS, ops::GATED_Q8_PUSH_BYTES;
+    gated_rmsnorm_q8_bf16: GATED_RMSNORM_Q8, ops::GATED_Q8_BINDINGS, ops::GATED_Q8_PUSH_BYTES, ACT_BF16;
     paged_prefill: PAGED_PREFILL, ops::PAGED_PREFILL_BINDINGS, ops::PAGED_PREFILL_PUSH_BYTES;
     paged_prefill_f16: PAGED_PREFILL_F16, ops::PAGED_PREFILL_BINDINGS, ops::PAGED_PREFILL_PUSH_BYTES;
     ranked_topk: RANKED_TOPK, ops::RANKED_BINDINGS, ops::RANKED_PUSH_BYTES;
@@ -397,11 +426,12 @@ kernels! {
 
 impl Kernels {
     /// The paged-cache kernels for a cache of `shape`'s element type.
-    pub(crate) fn paged_cache_write(&self, shape: ops::CacheShape) -> &Pipeline {
-        if shape.f16 {
-            &self.paged_cache_write_f16
-        } else {
-            &self.paged_cache_write
+    // bf16 rows only into an f16 cache
+    pub(crate) fn paged_cache_write(&self, shape: ops::CacheShape, bf16: bool) -> &Pipeline {
+        match (shape.f16, bf16) {
+            (true, true) => &self.paged_cache_write_f16_bf16,
+            (true, false) => &self.paged_cache_write_f16,
+            (false, _) => &self.paged_cache_write,
         }
     }
 
@@ -588,11 +618,13 @@ pub(crate) struct CoopKernels {
     // by BlockType: 128 x 128 tiles
     mul_mmcl: Vec<Pipeline>,
     pub(crate) convert_f16: Pipeline,
+    convert_f16_bf16: Pipeline,
     // by BlockType, where the type has it: the verify matvec on matrix cores, plain and GLU
     mul_mvc: Vec<Option<[Pipeline; 2]>>,
     // by BlockType
     moe_mmc: Vec<Pipeline>,
     pub(crate) moe_gather_f16: Pipeline,
+    moe_gather_f16_bf16: Pipeline,
     // prompt attention over f32, f16 and quantized paged caches
     // f32, f16 and quantized caches, then the same for heads past 128
     paged_prefill: [Pipeline; 9],
@@ -674,6 +706,8 @@ const CONVERT_PUSH_BYTES: u32 = 3 * 4;
 const CONVERT_BF16_PUSH_BYTES: u32 = 4 * 4;
 // the 16-bit float kernels' specialization constant: their values f16 rather than bf16
 const HALF_F16: u32 = 1;
+// copy_rows' HALVES
+const COPY_HALVES: u32 = 1;
 pub(crate) const CONVERT_THREADS: usize = 256;
 
 impl CoopKernels {
@@ -957,12 +991,30 @@ impl CoopKernels {
             CONVERT_PUSH_BYTES,
             "convert_f16",
         ));
+        specs.push(
+            PipelineSpec::new(
+                shaders::CONVERT_F16,
+                CONVERT_BINDINGS,
+                CONVERT_PUSH_BYTES,
+                "convert_f16_bf16",
+            )
+            .constant(X_BF16),
+        );
         specs.push(PipelineSpec::new(
             shaders::MOE_GATHER_F16,
             MOE_GATHER_BINDINGS,
             MOE_GATHER_PUSH_BYTES,
             "moe_gather_f16",
         ));
+        specs.push(
+            PipelineSpec::new(
+                shaders::MOE_GATHER_F16,
+                MOE_GATHER_BINDINGS,
+                MOE_GATHER_PUSH_BYTES,
+                "moe_gather_f16_bf16",
+            )
+            .constant(X_BF16),
+        );
         // the verify matvec on matrix cores, plain and GLU, for the types that have it
         let mul_mvc_types = [(
             BlockType::IQ4KS,
@@ -1142,8 +1194,12 @@ impl CoopKernels {
             .try_into()
             .ok()
             .expect("one relative-position pipeline");
-        let [convert_f16, moe_gather_f16]: [Pipeline; 2] =
-            take(2).try_into().ok().expect("two pipelines");
+        let [
+            convert_f16,
+            convert_f16_bf16,
+            moe_gather_f16,
+            moe_gather_f16_bf16,
+        ]: [Pipeline; 4] = take(4).try_into().ok().expect("four pipelines");
         let mut mul_mvc: Vec<Option<[Pipeline; 2]>> = (0..BLOCK_TYPES).map(|_| None).collect();
         for (ty, _) in mul_mvc_types {
             mul_mvc[ty as usize] = Some(take(2).try_into().ok().expect("a plain and a GLU build"));
@@ -1181,9 +1237,11 @@ impl CoopKernels {
             mul_mmc,
             mul_mmcl,
             convert_f16,
+            convert_f16_bf16,
             mul_mvc,
             moe_mmc,
             moe_gather_f16,
+            moe_gather_f16_bf16,
             paged_prefill,
             flash_attn,
             matmul_f32,
@@ -1205,6 +1263,23 @@ impl CoopKernels {
     }
 
     /// The verify matvec on matrix cores over `ty`, plain or GLU, where the type has one.
+    // the f16 conversion of f32 activations, or of bf16 ones
+    pub(crate) fn moe_gather_from(&self, bf16: bool) -> &Pipeline {
+        if bf16 {
+            &self.moe_gather_f16_bf16
+        } else {
+            &self.moe_gather_f16
+        }
+    }
+
+    fn convert_f16_from(&self, bf16: bool) -> &Pipeline {
+        if bf16 {
+            &self.convert_f16_bf16
+        } else {
+            &self.convert_f16
+        }
+    }
+
     fn mul_mvc(&self, ty: BlockType, glu: bool) -> Option<&Pipeline> {
         self.mul_mvc[ty as usize]
             .as_ref()
@@ -1283,7 +1358,9 @@ impl CoopKernels {
             .chain(&self.moe_mmc)
             .chain([
                 &self.convert_f16,
+                &self.convert_f16_bf16,
                 &self.moe_gather_f16,
+                &self.moe_gather_f16_bf16,
                 &self.flash_attn,
                 &self.matmul_f32,
                 &self.matmul_f32_bh,
@@ -1479,6 +1556,10 @@ pub struct MatVec<'a> {
     pub scratch: &'a Arc<Buffer>,
     /// Decode rows (up to [`MATVEC_MAX_ROWS`]) also as their residuals' int8 blocks, read beside their own.
     pub residual: bool,
+    /// `x` holds bf16 values, `x_offset` counting them.
+    pub x_bf16: bool,
+    /// `y` takes bf16 values, `y_offset` counting them.
+    pub y_bf16: bool,
 }
 
 impl MatVec<'_> {
@@ -1521,6 +1602,8 @@ pub struct GluMatVec<'a> {
     pub scratch: &'a Arc<Buffer>,
     /// As [`MatVec::residual`].
     pub residual: bool,
+    /// `x` and `y` hold bf16 values.
+    pub bf16: bool,
 }
 
 /// A GLU's weights unscaled, as their tensor-wide scales.
@@ -1554,8 +1637,7 @@ fn push_words(values: &[usize]) -> Result<Vec<u8>> {
 }
 
 impl Recorder<'_> {
-    // `rows` f32 rows of `cols` from `x` as int8 blocks in `scratch` (decode rows' residuals' blocks after theirs where
-    // `residual`), giving where their scales start (in vec2s)
+    #[cfg(test)]
     pub(crate) fn quantize_rows(
         &self,
         x: crate::At<'_>,
@@ -1564,9 +1646,24 @@ impl Recorder<'_> {
         scratch: &Arc<Buffer>,
         residual: bool,
     ) -> Result<usize> {
+        self.quantize_rows_as(x, rows, cols, scratch, residual, false)
+    }
+
+    // `rows` f32 (or, where `bf16`, bf16) rows of `cols` from `x` as int8 blocks in `scratch` (decode rows' residuals'
+    // blocks after theirs where `residual`), giving where their scales start (in vec2s)
+    pub(crate) fn quantize_rows_as(
+        &self,
+        x: crate::At<'_>,
+        rows: usize,
+        cols: usize,
+        scratch: &Arc<Buffer>,
+        residual: bool,
+        bf16: bool,
+    ) -> Result<usize> {
         let x_blocks = rows * cols / BLOCK_VALUES;
+        let x_size = if bf16 { 2 } else { 4 };
         if scratch.len() < MatVec::scratch_bytes(rows, cols, residual)
-            || x.0.len() / 4 < x.1 + rows * cols
+            || x.0.len() / x_size < x.1 + rows * cols
         {
             return Err(Error::Invalid(format!(
                 "{rows} rows of {cols} quantized into {} bytes",
@@ -1581,7 +1678,13 @@ impl Recorder<'_> {
         let s_off = (x_blocks + residual) * Q8_WORD_BYTES / Q8_SCALE_BYTES;
         let groups = x_blocks.div_ceil(QUANTIZE_BLOCKS_A_GROUP);
         let groups_x = crate::ops::grid_x(groups);
-        self.context.kernels.quantize_q8_1.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = if bf16 {
+            &kernels.quantize_q8_1_bf16
+        } else {
+            &kernels.quantize_q8_1
+        };
+        pipeline.dispatch(
             self,
             &[x.0.buffer, scratch.buffer, scratch.buffer],
             &push_words(&[x_blocks, x.1, s_off, residual])?,
@@ -1592,22 +1695,24 @@ impl Recorder<'_> {
         Ok(s_off)
     }
 
-    /// A decode activation's int8 blocks: the cached ones when nothing has written `x` or them since they were made,
-    /// else quantized into `scratch` and cached. The buffer to bind for them, and where their scales start.
-    pub(crate) fn quantized(
+    /// A decode activation's int8 blocks (from bf16 rows where `bf16`): the cached ones when nothing has written `x`
+    /// or them since they were made, else quantized into `scratch` and cached. The buffer to bind for them, and where
+    /// their scales start.
+    pub(crate) fn quantized_as(
         &self,
         x: crate::At<'_>,
         rows: usize,
         cols: usize,
         scratch: &Arc<Buffer>,
         residual: bool,
+        bf16: bool,
     ) -> Result<(Arc<Buffer>, usize)> {
         let residual = residual && rows <= MATVEC_MAX_ROWS;
         if let Some(hit) = self.context.find_quantized(x.0, x.1, rows * cols, residual) {
             self.retain(hit.0.clone());
             return Ok(hit);
         }
-        let s_off = self.quantize_rows(x, rows, cols, scratch, residual)?;
+        let s_off = self.quantize_rows_as(x, rows, cols, scratch, residual, bf16)?;
         self.context
             .remember_quantized(x.0, x.1, rows * cols, scratch, s_off, residual);
         Ok((scratch.clone(), s_off))
@@ -1803,7 +1908,7 @@ impl Recorder<'_> {
         let count = op.x_rows * op.cols;
         let pairs = count.div_ceil(2).div_ceil(CONVERT_THREADS);
         let pairs_x = crate::ops::grid_x(pairs);
-        coop.convert_f16.dispatch(
+        coop.convert_f16_from(op.x_bf16).dispatch(
             self,
             &[op.x.buffer, op.scratch.buffer],
             &push_words(&[count, op.x_offset, 0])?,
@@ -1861,12 +1966,36 @@ impl Recorder<'_> {
     }
 
     // `mat_vec`, the verify matvec on matrix cores left out where `matrix_cores` is false (benches compare on it)
+    // an f32 build's output for a bf16 y, narrowed into it by `narrow_staged`
+    fn staged_y(&self, op: &MatVec<'_>) -> Result<Arc<Buffer>> {
+        Ok(Arc::new(Buffer::new(
+            op.y.device(),
+            op.x_rows * op.rows * 4,
+        )?))
+    }
+
+    fn narrow_staged(&self, op: &MatVec<'_>, staged: Arc<Buffer>) -> Result<()> {
+        let count = op.x_rows * op.rows;
+        let groups = count.div_ceil(CONVERT_THREADS);
+        let groups_x = crate::ops::grid_x(groups);
+        self.context.kernels.convert_bf16.dispatch(
+            self,
+            &[staged.buffer, op.y.buffer],
+            &push_words(&[count, 0, op.y_offset, 0])?,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(staged);
+        self.retain(op.y.clone());
+        Ok(())
+    }
+
     pub(crate) fn mat_vec_routed(&self, op: &MatVec<'_>, matrix_cores: bool) -> Result<()> {
+        let size = |bf16| if bf16 { 2 } else { 4 };
         let fits = op.cols.is_multiple_of(op.ty.block_values())
             && op.weights.offset().is_multiple_of(2)
             && op.weights.bytes() >= op.ty.matrix_bytes(op.rows, op.cols)
-            && op.x.len() / 4 >= op.x_offset + op.x_rows * op.cols
-            && op.y.len() / 4 >= op.y_offset + op.x_rows * op.rows
+            && op.x.len() / size(op.x_bf16) >= op.x_offset + op.x_rows * op.cols
+            && op.y.len() / size(op.y_bf16) >= op.y_offset + op.x_rows * op.rows
             && op.x_rows > 0;
         if !fits {
             return Err(Error::Invalid(format!(
@@ -1885,6 +2014,19 @@ impl Recorder<'_> {
                 op.x_rows,
                 scratch.len()
             )));
+        }
+        if op.y_bf16 && matrix_cores && (MVC_MIN_ROWS..=MATVEC_MAX_ROWS).contains(&op.x_rows) {
+            // the matrix-core matvec stores f32: its sums staged, then narrowed into y
+            let staged = self.staged_y(op)?;
+            let inner = MatVec {
+                y: &staged,
+                y_offset: 0,
+                y_bf16: false,
+                ..*op
+            };
+            self.mat_vec_routed(&inner, matrix_cores)?;
+            self.narrow_staged(op, staged)?;
+            return Ok(());
         }
         if matrix_cores && self.mat_vec_mvc(op, None)? {
             return Ok(());
@@ -1909,7 +2051,7 @@ impl Recorder<'_> {
             self.fill(scratch.buffer, padded.next_multiple_of(4), 0);
             let pairs = count.div_ceil(2).div_ceil(CONVERT_THREADS);
             let pairs_x = crate::ops::grid_x(pairs);
-            coop.convert_f16.dispatch(
+            coop.convert_f16_from(op.x_bf16).dispatch(
                 self,
                 &[op.x.buffer, scratch.buffer],
                 &push_words(&[count, op.x_offset, 0])?,
@@ -1943,9 +2085,14 @@ impl Recorder<'_> {
                 let parts = (splits > 1)
                     .then(|| Buffer::new(op.y.device(), splits * count * 4).map(Arc::new))
                     .transpose()?;
-                let (y, y_base) = match &parts {
-                    Some(parts) => (parts, 0),
-                    None => (op.y, op.y_offset),
+                // a bf16 y takes the split sums narrowed, or an unsplit build's staged
+                let staged = (op.y_bf16 && parts.is_none())
+                    .then(|| self.staged_y(op))
+                    .transpose()?;
+                let (y, y_base) = match (&parts, &staged) {
+                    (Some(parts), _) => (parts, 0),
+                    (None, Some(staged)) => (staged, 0),
+                    (None, None) => (op.y, op.y_offset),
                 };
                 cm2.dispatch(
                     self,
@@ -1973,13 +2120,22 @@ impl Recorder<'_> {
                     self.profile_shape(|| format!("splits={splits} n={count}"), count * splits);
                     let groups = count.div_ceil(SPLIT_K_SUM_THREADS);
                     let groups_x = crate::ops::grid_x(groups);
-                    self.context.kernels.split_k_sum.dispatch(
+                    let kernels = &self.context.kernels;
+                    let sum = if op.y_bf16 {
+                        &kernels.split_k_sum_bf16
+                    } else {
+                        &kernels.split_k_sum
+                    };
+                    sum.dispatch(
                         self,
                         &[parts.buffer, op.y.buffer],
                         &push_words(&[count, splits, count, op.y_offset])?,
                         [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
                     );
                     self.retain(parts.clone());
+                }
+                if let Some(staged) = staged {
+                    self.narrow_staged(op, staged)?;
                 }
                 self.add_work((op.rows * op.cols * op.x_rows) as u64);
                 self.retain(op.weights.clone() as crate::Retained);
@@ -1996,9 +2152,25 @@ impl Recorder<'_> {
             } else {
                 (coop.mul_mmc(op.ty), MMC_TILE_N, MMC_TILE_M)
             };
+            let staged = op.y_bf16.then(|| self.staged_y(op)).transpose()?;
+            let bytes = match &staged {
+                Some(_) => push_words(&[
+                    op.rows,
+                    op.cols,
+                    op.weights.offset() as usize / 2,
+                    0,
+                    0,
+                    op.x_rows,
+                ])?,
+                None => bytes,
+            };
             pipeline.dispatch(
                 self,
-                &[op.weights.vk_buffer(), scratch.buffer, op.y.buffer],
+                &[
+                    op.weights.vk_buffer(),
+                    scratch.buffer,
+                    staged.as_ref().unwrap_or(op.y).buffer,
+                ],
                 &bytes,
                 [
                     op.rows.div_ceil(tile_n) as u32,
@@ -2006,6 +2178,9 @@ impl Recorder<'_> {
                     1,
                 ],
             );
+            if let Some(staged) = staged {
+                self.narrow_staged(op, staged)?;
+            }
             self.add_work((op.rows * op.cols * op.x_rows) as u64);
             self.retain(op.weights.clone() as crate::Retained);
             self.retain(op.x.clone());
@@ -2014,16 +2189,23 @@ impl Recorder<'_> {
             return Ok(());
         }
         let (blocks, s_off) = if op.x_rows <= MATVEC_MAX_ROWS {
-            self.quantized(
+            self.quantized_as(
                 (op.x, op.x_offset),
                 op.x_rows,
                 op.cols,
                 scratch,
                 op.residual,
+                op.x_bf16,
             )?
         } else {
-            let s_off =
-                self.quantize_rows((op.x, op.x_offset), op.x_rows, op.cols, scratch, false)?;
+            let s_off = self.quantize_rows_as(
+                (op.x, op.x_offset),
+                op.x_rows,
+                op.cols,
+                scratch,
+                false,
+                op.x_bf16,
+            )?;
             (scratch.clone(), s_off)
         };
         let scratch = &blocks;
@@ -2032,12 +2214,21 @@ impl Recorder<'_> {
                 Some(pipeline) => (pipeline, MMQ_CM_TILE, MMQ_CM_TILE),
                 None => (kernels.mul_mm(op.ty), MATMUL_Q_TILE_N, MATMUL_Q_TILE_M),
             };
+            // the int8 matrix-core build stores bf16 itself, the scalar tiles f32 staged
+            let staged = (op.y_bf16 && int8.is_none())
+                .then(|| self.staged_y(op))
+                .transpose()?;
+            let y_bf16 = if op.y_bf16 && int8.is_some() {
+                MMQ_Y_BF16
+            } else {
+                0
+            };
             let bytes = push_words(&[
                 op.rows,
                 op.cols,
                 op.weights.offset() as usize / 2,
-                op.y_offset,
-                op.x_rows,
+                if staged.is_some() { 0 } else { op.y_offset },
+                op.x_rows | y_bf16,
                 s_off,
             ])?;
             self.profile_shape(
@@ -2050,7 +2241,7 @@ impl Recorder<'_> {
                 &[
                     op.weights.vk_buffer(),
                     scratch.buffer,
-                    op.y.buffer,
+                    staged.as_ref().unwrap_or(op.y).buffer,
                     scratch.buffer,
                 ],
                 &bytes,
@@ -2060,6 +2251,9 @@ impl Recorder<'_> {
                     1,
                 ],
             );
+            if let Some(staged) = staged {
+                self.narrow_staged(op, staged)?;
+            }
             self.add_work((op.rows * op.cols * op.x_rows) as u64);
             self.retain(scratch.clone());
             self.retain(op.weights.clone() as crate::Retained);
@@ -2076,7 +2270,9 @@ impl Recorder<'_> {
             op.weights.offset() as usize / 2,
             op.y_offset,
             groups_x,
-            op.x_rows | if op.residual { RESIDUAL_ROWS } else { 0 },
+            op.x_rows
+                | if op.residual { RESIDUAL_ROWS } else { 0 }
+                | if op.y_bf16 { Y_BF16_ROWS } else { 0 },
             s_off,
         ])?;
         self.profile_shape(
@@ -2116,12 +2312,13 @@ impl Recorder<'_> {
         let weight_fits = |w: &Arc<dyn Bound>| {
             w.offset().is_multiple_of(2) && w.bytes() >= op.ty.matrix_bytes(op.rows, op.cols)
         };
+        let size = if op.bf16 { 2 } else { 4 };
         let fits = op.cols.is_multiple_of(op.ty.block_values())
             && weight_fits(op.gate)
             && weight_fits(op.up)
             && op.act.is_glu()
-            && op.x.len() / 4 >= op.x_offset + op.x_rows * op.cols
-            && op.y.len() / 4 >= op.x_rows * op.rows
+            && op.x.len() / size >= op.x_offset + op.x_rows * op.cols
+            && op.y.len() / size >= op.x_rows * op.rows
             && (1..=MATVEC_MAX_ROWS).contains(&op.x_rows)
             && op.scratch.len() >= MatVec::scratch_bytes(op.x_rows, op.cols, op.residual);
         if !fits {
@@ -2142,18 +2339,23 @@ impl Recorder<'_> {
             x_rows: op.x_rows,
             scratch: op.scratch,
             residual: op.residual,
+            x_bf16: false,
+            y_bf16: false,
         };
-        if matrix_cores && self.mat_vec_mvc(&plain, Some((op.up, op.act, op.scales)))? {
+        // the verify build stores f32
+        if matrix_cores && !op.bf16 && self.mat_vec_mvc(&plain, Some((op.up, op.act, op.scales)))? {
             return Ok(());
         }
-        let (blocks, s_off) = self.quantized(
+        let (blocks, s_off) = self.quantized_as(
             (op.x, op.x_offset),
             op.x_rows,
             op.cols,
             op.scratch,
             op.residual,
+            op.bf16,
         )?;
-        let q8_out = fuse && glu_writes_q8(op);
+        // its int8 blocks are of the f32 sums it reads back
+        let q8_out = fuse && !op.bf16 && glu_writes_q8(op);
         let multi = op.x_rows >= GLU_MATVEC_UNROLL_ROWS;
         let groups = op.rows.div_ceil(if q8_out { 1 } else { MATVEC_ROWS });
         let groups_x = crate::ops::grid_x(groups);
@@ -2163,7 +2365,9 @@ impl Recorder<'_> {
             op.gate.offset() as usize / 2,
             0,
             groups_x,
-            op.x_rows | if op.residual { RESIDUAL_ROWS } else { 0 },
+            op.x_rows
+                | if op.residual { RESIDUAL_ROWS } else { 0 }
+                | if op.bf16 { Y_BF16_ROWS } else { 0 },
             s_off,
             op.up.offset() as usize / 2,
             op.act as usize,
@@ -2651,6 +2855,8 @@ mod tests {
                 x_rows,
                 scratch: &scratch,
                 residual: false,
+                x_bf16: false,
+                y_bf16: false,
             };
             context.submit(|r| {
                 r.rows_f32(&crate::Rows {
@@ -2690,7 +2896,267 @@ mod tests {
         Ok(())
     }
 
-    // the same for Mamba-2's gated RMS norm (a row of 8 groups of 512, Lightning's)
+    // the same over bf16 rows: the norm's blocks match quantizing the bf16 row it wrote
+    #[test]
+    fn a_bf16_norms_blocks_match_quantizing_its_output() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const ROWS: usize = 96;
+        let bf16_bytes = |values: &[f32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
+                .collect()
+        };
+        let read_bf16 = |buffer: &Buffer, count: usize| -> Result<Vec<f32>> {
+            let mut bytes = vec![0u8; count * 2];
+            buffer.read_into(&mut bytes)?;
+            Ok(bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| half::bf16::from_le_bytes(*b).to_f32())
+                .collect())
+        };
+        for (x_rows, cols) in [(1usize, 2688usize), (3, 4128)] {
+            let ty = BlockType::Q8_0;
+            let len = len(ty, ROWS, cols);
+            let mut pages = Pages::new(len);
+            weights(ty, pages.bytes(), ROWS, cols);
+            let weights: Arc<dyn Bound> =
+                Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
+            let x: Vec<f32> = (0..x_rows * cols)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / (9.0 + (i / cols) as f32))
+                .collect();
+            let alpha: Vec<f32> = (0..cols).map(|i| 0.5 + (i % 11) as f32 / 10.0).collect();
+            let (xs, alphas) = (
+                Arc::new(Buffer::with_bytes(context.device(), &bf16_bytes(&x))?),
+                Arc::new(Buffer::with_bytes(context.device(), &bf16_bytes(&alpha))?),
+            );
+            let normed = Arc::new(Buffer::new(context.device(), x_rows * cols * 2)?);
+            let (cached_y, apart_y) = (
+                Arc::new(Buffer::new(context.device(), x_rows * ROWS * 2)?),
+                Arc::new(Buffer::new(context.device(), x_rows * ROWS * 2)?),
+            );
+            let scratch = Arc::new(Buffer::new(
+                context.device(),
+                MatVec::scratch_bytes(x_rows, cols, false),
+            )?);
+            let op = |x, y| MatVec {
+                ty,
+                weights: &weights,
+                rows: ROWS,
+                cols,
+                x,
+                x_offset: 0,
+                y,
+                y_offset: 0,
+                x_rows,
+                scratch: &scratch,
+                residual: false,
+                x_bf16: true,
+                y_bf16: true,
+            };
+            context.submit(|r| {
+                r.rows_half(
+                    &crate::Rows {
+                        op: crate::RowOp::RmsNorm,
+                        rows: x_rows,
+                        cols,
+                        eps: 1e-5,
+                        x: &xs,
+                        x_offset: 0,
+                        alpha: Some((&alphas, 0)),
+                        beta: None,
+                        out: &normed,
+                        out_offset: 0,
+                    },
+                    crate::Half::Bf16,
+                )?;
+                r.mat_vec(&op(&normed, &cached_y))
+            })?;
+            let values = read_bf16(&normed, x_rows * cols)?;
+            for (r, row) in x.chunks(cols).enumerate() {
+                let row: Vec<f32> = row
+                    .iter()
+                    .map(|v| half::bf16::from_f32(*v).to_f32())
+                    .collect();
+                let rms = (row.iter().map(|v| v * v).sum::<f32>() / cols as f32 + 1e-5).sqrt();
+                for (c, (&v, &a)) in row.iter().zip(&alpha).enumerate() {
+                    let want = v / rms * half::bf16::from_f32(a).to_f32();
+                    let got = values[r * cols + c];
+                    assert!(
+                        (got - want).abs() <= 8e-3 * want.abs().max(1.0),
+                        "{r},{c}: {got} vs {want}"
+                    );
+                }
+            }
+            let apart = Arc::new(Buffer::with_bytes(context.device(), &bf16_bytes(&values))?);
+            context.submit(|r| r.mat_vec(&op(&apart, &apart_y)))?;
+            assert_eq!(
+                read_bf16(&cached_y, x_rows * ROWS)?,
+                read_bf16(&apart_y, x_rows * ROWS)?,
+                "{x_rows} x {cols}"
+            );
+        }
+        Ok(())
+    }
+
+    // a matvec over bf16 activations stores the f32 one's sums over the same values, rounded to bf16: decode rows,
+    // verify rows (staged on a matrix-core device) and prompt rows (the tiled builds), at offsets into x and y
+    #[test]
+    fn bf16_matvecs_store_the_f32_sums_rounded() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const ROWS: usize = 256;
+        const COLS: usize = 4096;
+        const X_OFFSET: usize = 64;
+        const Y_OFFSET: usize = 32;
+        for ty in [BlockType::Q8_0, BlockType::Q4K] {
+            let len = len(ty, ROWS, COLS);
+            let mut pages = Pages::new(len);
+            matvec_weights(ty, pages.bytes(), ROWS, COLS);
+            let weights: Arc<dyn Bound> =
+                Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
+            for x_rows in [1usize, 4, 7, 40, 160] {
+                let x: Vec<half::bf16> = (0..X_OFFSET + x_rows * COLS)
+                    .map(|i| half::bf16::from_f32(((i * 37 % 101) as f32 - 50.0) / 17.0))
+                    .collect();
+                let wide: Vec<f32> = x.iter().map(|v| v.to_f32()).collect();
+                let narrow: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let (x32, x16) = (
+                    Arc::new(Buffer::with_f32(context.device(), &wide)?),
+                    Arc::new(Buffer::with_bytes(context.device(), &narrow)?),
+                );
+                let out = Y_OFFSET + x_rows * ROWS;
+                let (y32, y16) = (
+                    Arc::new(Buffer::new(context.device(), out * 4)?),
+                    Arc::new(Buffer::new(context.device(), out * 2)?),
+                );
+                let scratch = Arc::new(Buffer::new(
+                    context.device(),
+                    MatVec::scratch_bytes(x_rows, COLS, false),
+                )?);
+                let op = |x, y, bf16| MatVec {
+                    ty,
+                    weights: &weights,
+                    rows: ROWS,
+                    cols: COLS,
+                    x,
+                    x_offset: X_OFFSET,
+                    y,
+                    y_offset: Y_OFFSET,
+                    x_rows,
+                    scratch: &scratch,
+                    residual: false,
+                    x_bf16: bf16,
+                    y_bf16: bf16,
+                };
+                context.submit(|r| r.mat_vec(&op(&x32, &y32, false)))?;
+                context.submit(|r| r.mat_vec(&op(&x16, &y16, true)))?;
+                let want = y32.read_f32()?;
+                let mut got = vec![0u8; out * 2];
+                y16.read_into(&mut got)?;
+                for (i, (pair, w)) in got
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(&want)
+                    .enumerate()
+                    .skip(Y_OFFSET)
+                {
+                    let got = half::bf16::from_le_bytes(*pair);
+                    assert_eq!(
+                        got.to_bits(),
+                        half::bf16::from_f32(*w).to_bits(),
+                        "{ty:?} {x_rows} rows, value {i}: {got} vs {w}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // the GLU matvec over bf16 activations stores the f32 one's outputs over the same values, rounded to bf16
+    #[test]
+    fn bf16_glu_mat_vecs_store_the_f32_outputs_rounded() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const ROWS: usize = 256;
+        const COLS: usize = 2048;
+        const X_OFFSET: usize = 64;
+        for ty in [BlockType::Q8_0, BlockType::Q4K] {
+            let len = len(ty, ROWS, COLS);
+            let upload = |seed: u32| -> Result<Arc<dyn Bound>> {
+                let mut pages = Pages::new(len);
+                matvec_weights(ty, pages.bytes(), ROWS, COLS);
+                pages.bytes()[..len]
+                    .iter_mut()
+                    .step_by(7)
+                    .for_each(|b| *b ^= seed as u8);
+                Ok(Arc::new(Buffer::with_bytes(
+                    context.device(),
+                    &pages.bytes()[..len],
+                )?))
+            };
+            let (gate, up) = (upload(0)?, upload(0x5a)?);
+            for x_rows in [1usize, 4] {
+                let x: Vec<half::bf16> = (0..X_OFFSET + x_rows * COLS)
+                    .map(|i| half::bf16::from_f32(((i * 37 % 101) as f32 - 50.0) / 17.0))
+                    .collect();
+                let wide: Vec<f32> = x.iter().map(|v| v.to_f32()).collect();
+                let narrow: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let (x32, x16) = (
+                    Arc::new(Buffer::with_f32(context.device(), &wide)?),
+                    Arc::new(Buffer::with_bytes(context.device(), &narrow)?),
+                );
+                let out = x_rows * ROWS;
+                let (y32, y16) = (
+                    Arc::new(Buffer::new(context.device(), out * 4)?),
+                    Arc::new(Buffer::new(context.device(), out * 2)?),
+                );
+                let scratch = Arc::new(Buffer::new(
+                    context.device(),
+                    MatVec::scratch_bytes(x_rows, COLS, false),
+                )?);
+                let op = |x, y, bf16| GluMatVec {
+                    ty,
+                    gate: &gate,
+                    up: &up,
+                    act: crate::map::MapOp::SiluMul,
+                    scales: GLU_UNSCALED,
+                    rows: ROWS,
+                    cols: COLS,
+                    x,
+                    x_offset: X_OFFSET,
+                    y,
+                    x_rows,
+                    scratch: &scratch,
+                    residual: false,
+                    bf16,
+                };
+                context.submit(|r| r.glu_mat_vec(&op(&x32, &y32, false)))?;
+                context.submit(|r| r.glu_mat_vec(&op(&x16, &y16, true)))?;
+                let want = y32.read_f32()?;
+                let mut got = vec![0u8; out * 2];
+                y16.read_into(&mut got)?;
+                for (i, (pair, w)) in got.as_chunks::<2>().0.iter().zip(&want).enumerate() {
+                    let got = half::bf16::from_le_bytes(*pair);
+                    assert_eq!(
+                        got.to_bits(),
+                        half::bf16::from_f32(*w).to_bits(),
+                        "{ty:?} {x_rows} rows, value {i}: {got} vs {w}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // the same for Mamba-2's gated RMS norm (a row of 8 groups of 512, Lightning's), and for its bf16 build
     #[test]
     fn a_gated_norms_blocks_match_quantizing_its_output() -> Result<()> {
         let Some(context) = context() else {
@@ -2711,51 +3177,69 @@ mod tests {
                 .map(|i| ((i * k % 101) as f32 - 50.0) / 13.0)
                 .collect()
         };
-        let (xs, gate, scale) = (
-            Arc::new(Buffer::with_f32(context.device(), &wave(37))?),
-            Arc::new(Buffer::with_f32(context.device(), &wave(53))?),
-            Arc::new(Buffer::with_f32(context.device(), &wave(7))?),
-        );
-        let normed = Arc::new(Buffer::new(context.device(), COLS * 4)?);
-        let (cached_y, apart_y) = (
-            Arc::new(Buffer::new(context.device(), ROWS * 4)?),
-            Arc::new(Buffer::new(context.device(), ROWS * 4)?),
-        );
-        let scratch = Arc::new(Buffer::new(
-            context.device(),
-            MatVec::scratch_bytes(1, COLS, false),
-        )?);
-        let op = |x, y| MatVec {
-            ty,
-            weights: &weights,
-            rows: ROWS,
-            cols: COLS,
-            x,
-            x_offset: 0,
-            y,
-            y_offset: 0,
-            x_rows: 1,
-            scratch: &scratch,
-            residual: false,
-        };
-        context.submit(|r| {
-            r.gated_rmsnorm(&crate::GatedRmsNorm {
-                rows: 1,
-                groups: GROUPS,
-                group_size: GROUP,
-                eps: 1e-5,
-                norm_first: false,
-                sigmoid: false,
-                x: (&xs, 0),
-                gate: (&gate, 0),
-                weight: (&scale, 0),
-                out: &normed,
+        for bf16 in [false, true] {
+            let size = if bf16 { 2 } else { 4 };
+            let upload = |values: &[f32]| -> Result<Arc<Buffer>> {
+                let bytes: Vec<u8> = if bf16 {
+                    values
+                        .iter()
+                        .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
+                        .collect()
+                } else {
+                    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+                };
+                Ok(Arc::new(Buffer::with_bytes(context.device(), &bytes)?))
+            };
+            let (xs, gate, scale) = (upload(&wave(37))?, upload(&wave(53))?, upload(&wave(7))?);
+            let normed = Arc::new(Buffer::new(context.device(), COLS * size)?);
+            let (cached_y, apart_y) = (
+                Arc::new(Buffer::new(context.device(), ROWS * size)?),
+                Arc::new(Buffer::new(context.device(), ROWS * size)?),
+            );
+            let scratch = Arc::new(Buffer::new(
+                context.device(),
+                MatVec::scratch_bytes(1, COLS, false),
+            )?);
+            let op = |x, y| MatVec {
+                ty,
+                weights: &weights,
+                rows: ROWS,
+                cols: COLS,
+                x,
+                x_offset: 0,
+                y,
+                y_offset: 0,
+                x_rows: 1,
+                scratch: &scratch,
+                residual: false,
+                x_bf16: bf16,
+                y_bf16: bf16,
+            };
+            context.submit(|r| {
+                r.gated_rmsnorm(&crate::GatedRmsNorm {
+                    rows: 1,
+                    groups: GROUPS,
+                    group_size: GROUP,
+                    eps: 1e-5,
+                    norm_first: false,
+                    sigmoid: false,
+                    x: (&xs, 0),
+                    gate: (&gate, 0),
+                    weight: (&scale, 0),
+                    out: &normed,
+                    bf16,
+                })?;
+                r.mat_vec(&op(&normed, &cached_y))
             })?;
-            r.mat_vec(&op(&normed, &cached_y))
-        })?;
-        let apart = Arc::new(Buffer::with_f32(context.device(), &normed.read_f32()?)?);
-        context.submit(|r| r.mat_vec(&op(&apart, &apart_y)))?;
-        assert_eq!(cached_y.read_f32()?, apart_y.read_f32()?);
+            let read = |buffer: &Buffer, count: usize| -> Result<Vec<u8>> {
+                let mut bytes = vec![0u8; count * size];
+                buffer.read_into(&mut bytes)?;
+                Ok(bytes)
+            };
+            let apart = Arc::new(Buffer::with_bytes(context.device(), &read(&normed, COLS)?)?);
+            context.submit(|r| r.mat_vec(&op(&apart, &apart_y)))?;
+            assert_eq!(read(&cached_y, ROWS)?, read(&apart_y, ROWS)?, "bf16 {bf16}");
+        }
         Ok(())
     }
 
@@ -2817,6 +3301,7 @@ mod tests {
                     x_rows,
                     scratch: &scratch,
                     residual: false,
+                    bf16: false,
                 })?;
                 r.mat_vec(&MatVec {
                     ty,
@@ -2830,6 +3315,8 @@ mod tests {
                     x_rows,
                     scratch: &down_scratch,
                     residual: false,
+                    x_bf16: false,
+                    y_bf16: false,
                 })
             })?;
             // the GLU's own blocks, not ones the down projection quantized into its scratch
@@ -2851,6 +3338,8 @@ mod tests {
                     x_rows,
                     scratch: &down_scratch,
                     residual: false,
+                    x_bf16: false,
+                    y_bf16: false,
                 })
             })?;
             assert_eq!(cached_y.read_f32()?, apart_y.read_f32()?, "{x_rows} rows");
@@ -2900,6 +3389,8 @@ mod tests {
                 x_rows: X_ROWS,
                 scratch,
                 residual: false,
+                x_bf16: false,
+                y_bf16: false,
             }
         }
         let silu = |v: f32| v / (1.0 + (-v).exp());
@@ -2982,12 +3473,59 @@ mod tests {
                 b: (&xs, 0),
                 c: (&xs, 0),
                 out: &out,
+                bf16: false,
             })?;
             r.mat_vec(&op(&weights, &scratch, &out, &cached_y))
         })?;
         let apart = Arc::new(Buffer::with_f32(context.device(), &out.read_f32()?)?);
         context.submit(|r| r.mat_vec(&op(&weights, &scratch, &apart, &apart_y)))?;
         assert_eq!(cached_y.read_f32()?, apart_y.read_f32()?, "Mix");
+        // and in bf16, its blocks quantizing the values as stored
+        let bf16_bytes: Vec<u8> = a
+            .iter()
+            .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
+            .collect();
+        let xs16 = Arc::new(Buffer::with_bytes(context.device(), &bf16_bytes)?);
+        let out = Arc::new(Buffer::new(context.device(), X_ROWS * COLS * 2)?);
+        let (cached_y, apart_y) = (
+            Arc::new(Buffer::new(context.device(), X_ROWS * ROWS * 2)?),
+            Arc::new(Buffer::new(context.device(), X_ROWS * ROWS * 2)?),
+        );
+        let op16 = |x, y| MatVec {
+            x_bf16: true,
+            y_bf16: true,
+            ..op(&weights, &scratch, x, y)
+        };
+        context.submit(|r| {
+            r.hyper(&crate::Hyper {
+                op: crate::HyperOp::Mix {
+                    streams: 2,
+                    hidden: COLS,
+                },
+                rows: X_ROWS,
+                a: (&xs16, 0),
+                b: (&xs16, 0),
+                c: (&xs16, 0),
+                out: &out,
+                bf16: true,
+            })?;
+            r.mat_vec(&op16(&out, &cached_y))
+        })?;
+        let read = |buffer: &Buffer, count: usize| -> Result<Vec<u8>> {
+            let mut bytes = vec![0u8; count * 2];
+            buffer.read_into(&mut bytes)?;
+            Ok(bytes)
+        };
+        let apart = Arc::new(Buffer::with_bytes(
+            context.device(),
+            &read(&out, X_ROWS * COLS)?,
+        )?);
+        context.submit(|r| r.mat_vec(&op16(&apart, &apart_y)))?;
+        assert_eq!(
+            read(&cached_y, X_ROWS * ROWS)?,
+            read(&apart_y, X_ROWS * ROWS)?,
+            "bf16 Mix"
+        );
         Ok(())
     }
 
@@ -3029,6 +3567,8 @@ mod tests {
             x_rows: 1,
             scratch,
             residual: false,
+            x_bf16: false,
+            y_bf16: false,
         };
         context.submit(|r| {
             r.mat_vec(&op(&ys[0], &scratches[0]))?;
@@ -3115,6 +3655,8 @@ mod tests {
                     x_rows,
                     scratch: &scratch,
                     residual: false,
+                    x_bf16: false,
+                    y_bf16: false,
                 })
             })?;
             let got = ys.read_f32()?;
@@ -3212,6 +3754,7 @@ mod tests {
                             x_rows,
                             scratch: &scratch,
                             residual,
+                            bf16: false,
                         })
                     } else {
                         r.mat_vec(&MatVec {
@@ -3226,6 +3769,8 @@ mod tests {
                             x_rows,
                             scratch: &scratch,
                             residual,
+                            x_bf16: false,
+                            y_bf16: false,
                         })
                     }
                 })?;
@@ -3302,6 +3847,8 @@ mod tests {
                     x_rows,
                     scratch: &scratch,
                     residual: true,
+                    x_bf16: false,
+                    y_bf16: false,
                 })
             };
             let fused = Arc::new(Buffer::new(device, x_rows * ROWS * 4)?);
@@ -3342,6 +3889,7 @@ mod tests {
                             scale: None,
                             sum: &sum,
                             out: &out,
+                            bf16: false,
                         })?;
                     }
                     let cached = context.find_quantized(&out, 0, n, true).is_some();
@@ -3416,6 +3964,8 @@ mod tests {
                     x_rows,
                     scratch: &scratch,
                     residual: false,
+                    x_bf16: false,
+                    y_bf16: false,
                 })
             })?;
             let got = ys.read_f32()?;
@@ -3484,6 +4034,8 @@ mod tests {
                         x_rows: 1,
                         scratch: &scratch,
                         residual: false,
+                        x_bf16: false,
+                        y_bf16: false,
                     })
                 })?;
             }
@@ -3539,6 +4091,8 @@ mod tests {
                     x_rows,
                     scratch: &scratch,
                     residual: false,
+                    x_bf16: false,
+                    y_bf16: false,
                 };
                 // a record a call, as the backend's ops do, so heavy calls split across submits
                 let run = || -> Result<()> {
@@ -3631,6 +4185,7 @@ mod tests {
                     x: (&xs, x_at),
                     y,
                     second: None,
+                    bf16: false,
                 };
                 match build {
                     Some((lanes, pipeline)) => r.mat_vec_exact_on(pipeline, *lanes, &op),
@@ -3745,6 +4300,7 @@ mod tests {
                                 x_rows,
                                 scratch: &scratch,
                                 residual: false,
+                                bf16: false,
                             },
                             true,
                             matrix_cores,
@@ -3763,6 +4319,8 @@ mod tests {
                             x_rows,
                             scratch: &scratch,
                             residual: false,
+                            x_bf16: false,
+                            y_bf16: false,
                         },
                         matrix_cores,
                     )
@@ -5032,6 +5590,8 @@ mod tests {
                         x_rows,
                         scratch: &scratch,
                         residual,
+                        x_bf16: false,
+                        y_bf16: false,
                     };
                     let name =
                         format!("{build} ({rows}x{cols}, {x_rows} rows, residual {residual})");
@@ -5095,6 +5655,7 @@ mod tests {
                     x_rows: 1,
                     scratch: &scratch,
                     residual: false,
+                    bf16: false,
                 };
                 context.submit(|r| {
                     for _ in 0..DISPATCHES {
@@ -5150,6 +5711,7 @@ mod tests {
                         x_rows,
                         scratch: &scratch,
                         residual,
+                        bf16: false,
                     };
                     let q8_out = glu_writes_q8(&op);
                     let build = context
@@ -5180,6 +5742,8 @@ mod tests {
                                         x_rows,
                                         scratch: &next_scratch,
                                         residual: false,
+                                        x_bf16: false,
+                                        y_bf16: false,
                                     },
                                     false,
                                 )?;
@@ -5205,6 +5769,8 @@ mod tests {
                                         x_rows,
                                         scratch: &next_scratch,
                                         residual: false,
+                                        x_bf16: false,
+                                        y_bf16: false,
                                     },
                                     false,
                                 )
@@ -5275,6 +5841,8 @@ mod tests {
                     x_rows,
                     scratch: &scratch,
                     residual: false,
+                    x_bf16: false,
+                    y_bf16: false,
                 };
                 let builds = [
                     (format!("{} ({x_rows} rows)", plain.name()), false),
@@ -5386,6 +5954,7 @@ mod tests {
                         base: CACHED,
                         dst,
                     }),
+                    x_bf16: false,
                 };
                 let build = match op.host {
                     Some(_) => context.kernels.moe_mat_vecs_split(ty),
@@ -5692,6 +6261,7 @@ mod tests {
                                 context_lens: (&lens, 0),
                                 partials: &partials,
                                 out: &out,
+                                bf16: false,
                             };
                             let mut build = "";
                             let run = context.submit(|r| {
@@ -6247,6 +6817,8 @@ mod tests {
                         x_rows,
                         scratch: &scratch,
                         residual: false,
+                        x_bf16: false,
+                        y_bf16: false,
                     })
                 };
                 let run = &run;
@@ -6693,6 +7265,7 @@ mod tests {
                         x: (&xs, 0),
                         y: &y,
                         second: None,
+                        bf16: false,
                     },
                 )
             })?;
@@ -6773,6 +7346,7 @@ mod tests {
                         x_rows: 1,
                         scratch: &scratch,
                         residual: false,
+                        bf16: false,
                     },
                     fuse,
                     true,
@@ -6789,6 +7363,8 @@ mod tests {
                     x_rows: 1,
                     scratch: &down_scratch,
                     residual: false,
+                    x_bf16: false,
+                    y_bf16: false,
                 })
             };
         context.submit(|r| pair(r, 0, 3, false, false))?;
@@ -6892,6 +7468,7 @@ mod tests {
                     x: (&xs, x_at),
                     y,
                     second: None,
+                    bf16: false,
                 })
             };
             let as_bound: Vec<Arc<dyn Bound>> = weights
@@ -6918,6 +7495,8 @@ mod tests {
                         x_rows: 1,
                         scratch: &scratch,
                         residual: false,
+                        x_bf16: false,
+                        y_bf16: false,
                     })
                 })
                 .checked(|| error(&outs[1])),
@@ -7030,6 +7609,7 @@ mod tests {
                         x_rows: 1,
                         scratch: &scratch,
                         residual,
+                        bf16: false,
                     })
                 } else {
                     r.mat_vec(&MatVec {
@@ -7044,6 +7624,8 @@ mod tests {
                         x_rows: 1,
                         scratch: &scratch,
                         residual,
+                        x_bf16: false,
+                        y_bf16: false,
                     })
                 }
             })?;
@@ -7141,6 +7723,7 @@ mod tests {
                         context_lens: (&lens, 0),
                         partials: &partials,
                         out: &out,
+                        bf16: false,
                     };
                     context.submit(|r| r.paged_decode_at(&op, chunk, None))?;
                     outs.push(out.read_f32()?);
@@ -7203,6 +7786,7 @@ mod tests {
                             scale: None,
                             sum: &sum,
                             out: &out,
+                            bf16: false,
                         })
                     } else {
                         r.rows_f32(&crate::Rows {
@@ -7300,6 +7884,7 @@ mod tests {
             context_lens: (&lens, 0),
             partials: &partials,
             out: &out,
+            bf16: false,
         };
         for build in [
             &context.kernels.paged_decode_stream_c32_f16,
@@ -7398,6 +7983,7 @@ mod tests {
                     context_lens: (&lens, 0),
                     partials: &partials,
                     out: &out,
+                    bf16: false,
                 };
                 for chunk in [
                     Some(128),
@@ -7512,6 +8098,7 @@ mod tests {
                     context_lens: (&lens, 0),
                     partials: &partials,
                     out: &out,
+                    bf16: false,
                 };
                 let (op, context) = (&op, &context);
                 let mut variants = vec![
@@ -7648,6 +8235,7 @@ mod tests {
                     context_lens: (&lens, 0),
                     partials: &partials,
                     out: &out,
+                    bf16: false,
                 };
                 let sample = bench.sample(WARMUP, REPS, &mut |raw, _| {
                     context.wrap(raw).paged_decode(&op)
@@ -7926,6 +8514,8 @@ mod tests {
                 x_rows: tokens,
                 scratch: &scratch,
                 residual: false,
+                x_bf16: false,
+                y_bf16: false,
             };
             let run = || -> Result<()> {
                 for _ in 0..REPEATS {
@@ -8003,6 +8593,7 @@ mod tests {
                 routing: &routing,
                 skips: false,
                 keep: false,
+                x_bf16: false,
             };
             let run = || -> Result<()> {
                 for _ in 0..REPEATS {
@@ -8156,6 +8747,7 @@ mod tests {
                 routing: &routing,
                 skips: false,
                 keep: false,
+                x_bf16: false,
             };
             // a submit of BATCH back to back, as a prompt records its layers, so its wall time is the GPU's
             let batch = |r: &crate::Recorder<'_>| {

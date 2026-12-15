@@ -1,10 +1,17 @@
 // moe_router.comp's bindings, constants and workgroup reductions; a build defines MAX_EXPERTS first
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
 
 layout(local_size_x = 32) in;
 
+// the logits bf16
+layout(constant_id = 0) const bool LOGITS_BF16 = false;
+
 layout(std430, binding = 0) readonly buffer L { float logits[]; };
+layout(std430, binding = 0) readonly buffer L16 { uint16_t logits16[]; };
 layout(std430, binding = 1) readonly buffer Bias { float bias[]; };
 layout(std430, binding = 2) writeonly buffer V { float values[]; };
 layout(std430, binding = 3) writeonly buffer I { uint indices[]; };
@@ -24,6 +31,10 @@ layout(push_constant) uniform PushConstants {
     float output_scale;
     uint logits_off;
 } pc;
+
+float logit_at(uint i) {
+    return LOGITS_BF16 ? bf16_bits_to_f32(uint(logits16[i])) : logits[i];
+}
 
 const uint THREADS = 32;
 // the experts a thread owns, at most: their selection values sit in registers through the picks

@@ -553,6 +553,13 @@ pub fn qmatmul_forward(w: &QMatMul, a: &Tensor) -> Result<Tensor> {
             );
         }
     }
+    // Vulkan's quantized matvec reads and writes bf16 itself
+    if a.dtype() == DType::BF16
+        && let QMatMul::QTensor(q) = w
+        && q.vulkan_block_weight()?.is_some()
+    {
+        return w.forward(&a.contiguous()?);
+    }
     // candle's QMatMul only takes F32
     let original_dtype = a.dtype();
     let x = w.forward(&a.to_dtype(DType::F32)?)?;
@@ -729,9 +736,9 @@ impl QuantMethod for GgufMatMul {
         ) {
             return None;
         }
-        // cpu handles bf16 activations natively (widened once inside the packed matmul)
+        // cpu handles bf16 activations natively (widened once inside the packed matmul), Vulkan in qmatmul_forward
         if let QMatMul::QTensor(qt) = &self.w
-            && qt.device().is_cpu()
+            && (qt.device().is_cpu() || qt.device().is_vulkan())
         {
             return None;
         }

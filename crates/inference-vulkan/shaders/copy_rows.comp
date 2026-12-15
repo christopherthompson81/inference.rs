@@ -1,11 +1,16 @@
 #version 450
-// `rows` rows of `row_words` words from src into dst's rows idx[r], a word a thread (a recurrent cache's state rows
-// written to their sequences' slots).
+// `rows` rows of `row_words` units from src into dst's rows idx[r], a unit a thread (a recurrent cache's state rows
+// written to their sequences' slots): 32-bit words, or 16-bit halves under HALVES for rows of an odd count of them.
+#extension GL_EXT_shader_16bit_storage : require
 
 layout(local_size_x = 256) in;
 
+layout(constant_id = 0) const bool HALVES = false;
+
 layout(std430, binding = 0) readonly buffer S { uint src[]; };
+layout(std430, binding = 0) readonly buffer S16 { uint16_t src16[]; };
 layout(std430, binding = 1) buffer D { uint dst[]; };
+layout(std430, binding = 1) buffer D16 { uint16_t dst16[]; };
 layout(std430, binding = 2) readonly buffer I { uint idx[]; };
 
 layout(push_constant) uniform PushConstants {
@@ -23,5 +28,11 @@ void main() {
     }
     uint r = e / pc.row_words;
     uint w = e % pc.row_words;
-    dst[pc.dst_off + idx[pc.idx_off + r] * pc.row_words + w] = src[pc.src_off + r * pc.row_words + w];
+    uint to = pc.dst_off + idx[pc.idx_off + r] * pc.row_words + w;
+    uint from = pc.src_off + r * pc.row_words + w;
+    if (HALVES) {
+        dst16[to] = src16[from];
+    } else {
+        dst[to] = src[from];
+    }
 }

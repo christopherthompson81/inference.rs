@@ -261,8 +261,13 @@ void main() {
                 uint row = n0 + a_row0 + r * CM + e_row[e];
                 if (token < tokens && row < pc.rows) {
                     uint out_row = y_row(token);
-                    y[pc.y_base + out_row * pc.rows + row] =
-                        layout_held ? sums[(r * CM_COLS + c) * ELEMS + e] : uintBitsToFloat(0x7fc00000u);
+                    float v = layout_held ? sums[(r * CM_COLS + c) * ELEMS + e] : uintBitsToFloat(0x7fc00000u);
+                    uint at = pc.y_base + out_row * pc.rows + row;
+                    if (y_bf16()) {
+                        y16[at] = uint16_t(f32_to_bf16_bits(v));
+                    } else {
+                        y[at] = v;
+                    }
                 }
             }
         }

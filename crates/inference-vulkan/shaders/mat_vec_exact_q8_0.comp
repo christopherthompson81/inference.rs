@@ -5,20 +5,29 @@
 // (17 u16s), each taken by 4 threads 8 values apiece; the sums in f32. A row within one subgroup sums by shuffles, a
 // longer one through shared memory. A second weight of `rows2` rows over the same activations (W2 into Y2) takes the
 // workgroups past `rows`, so two small projections of one input fill the GPU in one dispatch; with `second_scale`
-// nonzero it writes 2 sigmoid(y * second_scale) (a hyper-connection's inject weights) instead.
+// nonzero it writes 2 sigmoid(y * second_scale) (a hyper-connection's inject weights) instead. With ACT_BF16 the
+// activations and both outputs are bf16, the sums still f32.
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
 
 layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const bool ACT_BF16 = false;
 
 layout(std430, binding = 0) readonly buffer W { uint16_t w[]; };
 layout(std430, binding = 1) readonly buffer X { vec4 x[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 layout(std430, binding = 3) readonly buffer W2 { uint16_t w2[]; };
 layout(std430, binding = 4) writeonly buffer Y2 { float y2[]; };
+// four bf16 activations a uvec2, at the vec4s' indices
+layout(std430, binding = 1) readonly buffer X16 { uvec2 x16[]; };
+layout(std430, binding = 2) writeonly buffer Y16 { uint16_t y16[]; };
+layout(std430, binding = 4) writeonly buffer Y2_16 { uint16_t y2_16[]; };
 
 layout(push_constant) uniform PushConstants {
     uint rows;
@@ -57,8 +66,13 @@ shared float partial[MAX_M][MAX_SUBGROUPS];
 #ifdef PROBE_NO_X
 #define XV(at) vec4(float((at) & 7u))
 #else
-#define XV(at) x[at]
+#define XV(at) (ACT_BF16 ? bf16x4(x16[at]) : x[at])
 #endif
+
+vec4 bf16x4(uvec2 p) {
+    return vec4(uintBitsToFloat(p.x << 16), uintBitsToFloat(p.x & 0xffff0000u), uintBitsToFloat(p.y << 16),
+                uintBitsToFloat(p.y & 0xffff0000u));
+}
 
 float lo(uint pair) {
     return float(int(pair << 24) >> 24);
@@ -80,7 +94,13 @@ void store(bool second, uint m, uint out_rows, uint row, float total) {
         if (pc.second_scale != 0.0) {
             total = 2.0 * (1.0 / (1.0 + exp(-(total * pc.second_scale))));
         }
-        y2[m * out_rows + row] = total;
+        if (ACT_BF16) {
+            y2_16[m * out_rows + row] = uint16_t(f32_to_bf16_bits(total));
+        } else {
+            y2[m * out_rows + row] = total;
+        }
+    } else if (ACT_BF16) {
+        y16[pc.y_off + m * out_rows + row] = uint16_t(f32_to_bf16_bits(total));
     } else {
         y[pc.y_off + m * out_rows + row] = total;
     }

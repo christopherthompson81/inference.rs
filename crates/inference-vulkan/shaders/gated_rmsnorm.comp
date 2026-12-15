@@ -5,12 +5,38 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
 
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
+
 layout(local_size_x = 256) in;
+
+// x, gate, weight and the output bf16
+layout(constant_id = 0) const bool ACT_BF16 = false;
 
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 1) readonly buffer G { float gate[]; };
 layout(std430, binding = 2) readonly buffer W { float weight[]; };
 layout(std430, binding = 3) writeonly buffer O { float out_[]; };
+layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
+layout(std430, binding = 1) readonly buffer G16 { uint16_t gate16[]; };
+layout(std430, binding = 2) readonly buffer W16 { uint16_t weight16[]; };
+layout(std430, binding = 3) writeonly buffer O16 { uint16_t out16[]; };
+
+#define LD(buf, buf16, i) (ACT_BF16 ? bf16_bits_to_f32(uint(buf16[i])) : buf[i])
+
+// the value as the output holds it
+float stored(float v) {
+    return ACT_BF16 ? bf16_bits_to_f32(f32_to_bf16_bits(v)) : v;
+}
+
+void store_out(uint i, float v) {
+    if (ACT_BF16) {
+        out16[i] = uint16_t(f32_to_bf16_bits(v));
+    } else {
+        out_[i] = v;
+    }
+}
 
 layout(push_constant) uniform PushConstants {
     uint group_size;
@@ -35,18 +61,18 @@ const uint NORM_FIRST = 1u;
 const uint SIGMOID_GATE = 2u;
 
 float act(uint i) {
-    float g = gate[pc.gate_off + i];
+    float g = LD(gate, gate16, pc.gate_off + i);
     return (pc.mode & SIGMOID_GATE) != 0u ? 1.0 / (1.0 + exp(-g)) : g / (1.0 + exp(-g));
 }
 
 // what the norm sums the squares of: x, or x gated
 float gated(uint i) {
-    return (pc.mode & NORM_FIRST) != 0u ? x[pc.x_off + i] : x[pc.x_off + i] * act(i);
+    return (pc.mode & NORM_FIRST) != 0u ? LD(x, x16, pc.x_off + i) : LD(x, x16, pc.x_off + i) * act(i);
 }
 
 // value i scaled by `s` (the norm and the weight), gated after the norm in that mode
 float scaled(uint i, float s) {
-    return (pc.mode & NORM_FIRST) != 0u ? x[pc.x_off + i] * s * act(i) : gated(i) * s;
+    return (pc.mode & NORM_FIRST) != 0u ? LD(x, x16, pc.x_off + i) * s * act(i) : gated(i) * s;
 }
 
 void main() {
@@ -73,6 +99,6 @@ void main() {
     }
     float inv = inversesqrt(total / float(pc.group_size) + pc.eps);
     for (uint i = t; i < pc.group_size; i += THREADS) {
-        out_[base + i] = scaled(base + i, inv * weight[pc.weight_off + group * pc.group_size + i]);
+        store_out(base + i, scaled(base + i, inv * LD(weight, weight16, pc.weight_off + group * pc.group_size + i)));
     }
 }

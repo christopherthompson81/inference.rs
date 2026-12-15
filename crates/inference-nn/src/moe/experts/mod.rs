@@ -154,10 +154,14 @@ impl VulkanExperts {
     ) -> Result<Tensor> {
         let down = &self.down;
         let (tokens, k) = (forward.shape.num_tokens, config.num_experts_per_tok);
-        let xs = forward
-            .xs_flat
-            .to_dtype(inference_tensor::DType::F32)?
-            .contiguous()?;
+        // the matvecs quantize f32 or bf16 activations themselves
+        let xs = match forward.xs_flat.dtype() {
+            inference_tensor::DType::BF16 => forward.xs_flat.contiguous()?,
+            _ => forward
+                .xs_flat
+                .to_dtype(inference_tensor::DType::F32)?
+                .contiguous()?,
+        };
         let ids = forward
             .topk_ids
             .to_dtype(inference_tensor::DType::U32)?

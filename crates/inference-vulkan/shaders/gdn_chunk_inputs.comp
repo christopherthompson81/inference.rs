@@ -5,12 +5,23 @@
 // decay g = -exp(a_log) softplus(a + dt_bias) and beta = sigmoid(b) a (row, token).
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
 
 layout(local_size_x = 128) in;
+
+// mixed, b and a bf16
+layout(constant_id = 0) const bool ACT_BF16 = false;
 
 layout(std430, binding = 0) readonly buffer Mixed { float mixed[]; };
 layout(std430, binding = 1) readonly buffer B { float b[]; };
 layout(std430, binding = 2) readonly buffer A { float a[]; };
+layout(std430, binding = 0) readonly buffer Mixed16 { uint16_t mixed16[]; };
+layout(std430, binding = 1) readonly buffer B16 { uint16_t b16[]; };
+layout(std430, binding = 2) readonly buffer A16 { uint16_t a16[]; };
+
+#define LD(buf, buf16, i) (ACT_BF16 ? bf16_bits_to_f32(uint(buf16[i])) : buf[i])
 layout(std430, binding = 3) readonly buffer ALog { float a_log[]; };
 layout(std430, binding = 4) readonly buffer DtBias { float dt_bias[]; };
 layout(std430, binding = 5) writeonly buffer QN { float qn[]; };
@@ -49,9 +60,9 @@ void main() {
     uint hk = pc.tiled != 0 ? hv % pc.k_heads : hv / (pc.v_heads / pc.k_heads);
     uint token = bi * pc.seq + t;
     uint row = pc.mixed_off + token * pc.conv_dim;
-    float qj = mixed[row + hk * D + j];
-    float kj = mixed[row + pc.key_dim + hk * D + j];
-    float vj = mixed[row + 2 * pc.key_dim + hv * D + j];
+    float qj = LD(mixed, mixed16, row + hk * D + j);
+    float kj = LD(mixed, mixed16, row + pc.key_dim + hk * D + j);
+    float vj = LD(mixed, mixed16, row + 2 * pc.key_dim + hv * D + j);
     float sq = subgroupAdd(qj * qj);
     float sk = subgroupAdd(kj * kj);
     if (subgroupElect()) {
@@ -71,9 +82,9 @@ void main() {
     vn[out_row * D + j] = vj;
     if (j == 0) {
         uint gate = token * pc.v_heads + hv;
-        float x = a[pc.a_off + gate] + dt_bias[hv];
+        float x = LD(a, a16, pc.a_off + gate) + dt_bias[hv];
         float softplus = x > SOFTPLUS_LINEAR ? x : (x > 0.0 ? x + log(1.0 + exp(-x)) : log(1.0 + exp(x)));
         g[out_row] = -exp(a_log[hv]) * softplus;
-        beta[out_row] = 1.0 / (1.0 + exp(-b[pc.b_off + gate]));
+        beta[out_row] = 1.0 / (1.0 + exp(-LD(b, b16, pc.b_off + gate)));
     }
 }

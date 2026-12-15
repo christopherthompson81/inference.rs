@@ -3076,7 +3076,7 @@ impl PagedAttention {
         }
         let (rows, heads, _, d) = call.query.dims4()?;
         let out = inference_tensor::vulkan::paged_decode(&inference_tensor::vulkan::PagedDecode {
-            q: &call.query.reshape((rows, heads, d))?.to_dtype(DType::F32)?,
+            q: &call.query.reshape((rows, heads, d))?,
             window: None,
             key_cache: &k_cache,
             value_cache: &v_cache,
