@@ -3994,6 +3994,14 @@ mod tests {
                 context.device(),
                 MatVec::scratch_bytes(x_rows, COLS, false),
             )?);
+            // where the device has an int8 build for the type, prompt rows past its tile must reach it
+            let int8 = context
+                .coop
+                .as_ref()
+                .and_then(|coop| coop.mul_mmq_cm(ty))
+                .filter(|_| x_rows >= MMQ_CM_TILE)
+                .map(Pipeline::name);
+            let count = crate::kit::count_dispatches();
             context.submit(|r| {
                 r.mat_vec(&MatVec {
                     ty,
@@ -4011,6 +4019,9 @@ mod tests {
                     y_bf16: false,
                 })
             })?;
+            if let Some(name) = int8 {
+                count.assert_ran(name);
+            }
             let got = ys.read_f32()?;
             let sampled = (0..rows).step_by(ROW_STEP).chain([rows - 1]);
             for row in sampled {

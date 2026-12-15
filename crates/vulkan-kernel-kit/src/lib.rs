@@ -6,6 +6,7 @@
 mod arena;
 #[cfg(feature = "bench")]
 mod bench;
+mod count;
 #[cfg(feature = "bench")]
 mod counters;
 mod device;
@@ -32,6 +33,7 @@ pub use bench::{
     MatrixPeak, Replayed, Replaying, Roofline, SLANGC_ENV, Sample, ShapeCheck, Skipped, Target,
     WorkBound, compile, compile_for,
 };
+pub use count::{DispatchCount, count_dispatches};
 #[cfg(feature = "bench")]
 pub use counters::{COUNTERS_ENV, Counters, NVPERF_CACHE_DIR, NVPERF_ENV, PROFILE_COUNTERS_ENV};
 pub use device::{
