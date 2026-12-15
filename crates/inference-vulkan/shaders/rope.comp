@@ -1,15 +1,35 @@
 #version 450
 // RoPE as inference_quant's CPU kernel takes it: x (batch, heads, seq, head_dim) f32, a thread a rotated pair (x, y)
 // of a row: (i, i + rot) for neox, (2i, 2i + 1) otherwise, rotated by the row's cos/sin (rot wide) at the token's
-// position, its token row, or its sequence index; the head's columns past 2 rot copy through.
+// position, its token row, or its sequence index; the head's columns past 2 rot copy through. With ACT_BF16, x, the
+// tables and o hold bf16.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
 
 layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const bool ACT_BF16 = false;
 
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 1) readonly buffer Cos { float cos_t[]; };
 layout(std430, binding = 2) readonly buffer Sin { float sin_t[]; };
 layout(std430, binding = 3) readonly buffer Pos { uint positions[]; };
 layout(std430, binding = 4) writeonly buffer O { float o[]; };
+layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
+layout(std430, binding = 1) readonly buffer Cos16 { uint16_t cos16[]; };
+layout(std430, binding = 2) readonly buffer Sin16 { uint16_t sin16[]; };
+layout(std430, binding = 4) writeonly buffer O16 { uint16_t o16[]; };
+
+#define LOAD(buf, buf16, i) (ACT_BF16 ? bf16_bits_to_f32(uint(buf16[i])) : buf[i])
+
+void store(uint i, float v) {
+    if (ACT_BF16) {
+        o16[i] = uint16_t(f32_to_bf16_bits(v));
+    } else {
+        o[i] = v;
+    }
+}
 
 layout(push_constant) uniform PushConstants {
     uint batch;
@@ -38,20 +58,24 @@ void main() {
         uint base = row * pc.head_dim;
         if (item >= pc.rot) {
             uint col = 2 * pc.rot + item - pc.rot;
-            o[base + col] = x[pc.x_off + base + col];
+            if (ACT_BF16) {
+                o16[base + col] = x16[pc.x_off + base + col];
+            } else {
+                o[base + col] = x[pc.x_off + base + col];
+            }
             continue;
         }
         uint b = row / (pc.heads * pc.seq);
         uint t = row % pc.seq;
         uint token = b * pc.seq + t;
         uint cache_row = pc.mode == 0 ? positions[pc.pos_off + token] : (pc.mode == 1 ? token : t);
-        float c = cos_t[pc.cos_off + cache_row * pc.rot + item];
-        float s = sin_t[pc.sin_off + cache_row * pc.rot + item];
+        float c = LOAD(cos_t, cos16, pc.cos_off + cache_row * pc.rot + item);
+        float s = LOAD(sin_t, sin16, pc.sin_off + cache_row * pc.rot + item);
         uint xi = pc.neox != 0 ? item : 2 * item;
         uint yi = pc.neox != 0 ? item + pc.rot : 2 * item + 1;
-        float xv = x[pc.x_off + base + xi];
-        float yv = x[pc.x_off + base + yi];
-        o[base + xi] = xv * c - yv * s;
-        o[base + yi] = yv * c + xv * s;
+        float xv = LOAD(x, x16, pc.x_off + base + xi);
+        float yv = LOAD(x, x16, pc.x_off + base + yi);
+        store(base + xi, xv * c - yv * s);
+        store(base + yi, yv * c + xv * s);
     }
 }

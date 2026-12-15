@@ -162,3 +162,36 @@ Barely moved. The profile shows why: `convert_bf16` still runs ~100K times in 5 
 ops narrowing their f32 outputs (attention's `paged_decode_reduce > convert_bf16`, RoPE's `map_bf16` chain, the
 widened cache write) before a matvec reads them; dispatches 352K -> 348K. The matvec's own edges were a small share; the
 generic ops between them are the cost. Next: the fused norms and `qkv_norm_rope` in bf16, then attention's q and output.
+
+## Run 10 - 2026-12-15 05:40
+
+The rest of a dense decoder layer's kernels in bf16, each by the profile's next gap (Qwen3-8B Q4_K_M, `small_gen.sh`):
+
+| change | decode tok/s | 2.9K prompt | dispatches in the 5 s window |
+|---|---|---|---|
+| Run 9 (matvec I/O) | 93.4 / 89.5 | 2,701 | 348K |
+| `rms_norm_q8` bf16 (norm + int8 blocks, `rows_half` takes it) | 99.7 / 91.0 | 2,706 | |
+| `rope` bf16 (tables in x's dtype) | 104.1 / 99.9 | 2,783 | 293K |
+| `add_rms_norm` bf16 | 103.4 / 91.2 | 2,788 | 260K |
+| GGUF `quantized_act_type` None on Vulkan | 122.9 / 105.2 | 2,878 | 160K |
+| GLU matvec bf16 | 118.1 / 106.3 | 2,881 | 142K |
+| cache write and decode attention bf16 (f16 cache) | 124.1 / 119.8, 125.0 / 119.3 | 2,890 | 130K |
+
+The large step was not a kernel: GGUF linears reported F32 as their activation type on Vulkan, so `forward_autocast`
+widened every matvec's input and narrowed its output around the native path (`convert_bf16 > convert_bf16 >
+quantize_q8_1`). Vulkan now handles the dtype in `qmatmul_forward`, as the CPU does.
+
+The norm rounds its sum and output to bf16 before quantizing them, so the cached int8 blocks are the written row's
+(test `a_bf16_norms_blocks_match_quantizing_its_output`; break probe: blocks of the unrounded values fail it). Decode
+attention reads a bf16 query and its reduce writes bf16 under push words (`q_bf16`, `o_bf16`), not twin pipelines over
+its 14 builds; a quantized cache's query still widens (its Hadamard rotation is f32). Tests: `rope` bf16 against the CPU
+(zeroing store probe fails it), `vulkan_bf16_rows_write_an_f16_cache_as_their_f32_values` (shifted read probe fails it),
+`vulkan_bf16_decode_rounds_the_f32_queries_output` bit for bit at heads 64/128/256 (zeroing store probe fails it, once
+the two callers stopped widening the query themselves: with them the probe passed, the native path never ran).
+
+Alternating pairs, same binary: F32 125.1 / 124.8 and 121.0 / 111.6, BF16 124.1 / 119.8 and 125.0 / 119.3; prompt F32
+2,934 / 2,931, BF16 2,890 / 2,890. The 5 s decode window now runs F32's kernel set (130K dispatches, F32 139K).
+
+KLD against the Vulkan F32 base (Run 3's text): mean 0.00055, median 0.00012, p99 0.0040, same top 99.22%, PPL 8.4572
+(base 8.4336); the widening path was 0.00041 and CUDA BF16 0.00195. More values round to bf16 where they are made (the
+GLU's product, the norm's sum), still a quarter of CUDA's error.

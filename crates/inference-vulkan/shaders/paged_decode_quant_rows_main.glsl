@@ -36,6 +36,8 @@ layout(push_constant) uniform PushConstants {
     uint window;
     // 1 here: a workgroup takes every query head of its kv head
     uint head_splits;
+    // the query is bf16 (0 here: a quantized cache's query is rotated into f32)
+    uint q_bf16;
 } pc;
 
 const uint THREADS = 256;

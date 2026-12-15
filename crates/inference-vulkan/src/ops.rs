@@ -150,6 +150,8 @@ pub struct AddRmsNorm<'a> {
     pub scale: Option<At<'a>>,
     pub sum: &'a Arc<Buffer>,
     pub out: &'a Arc<Buffer>,
+    /// Every buffer holds bf16.
+    pub bf16: bool,
 }
 
 impl AddRmsNorm<'_> {
@@ -173,6 +175,8 @@ struct RmsQ8<'a> {
     add: Option<(At<'a>, At<'a>)>,
     pre: Option<(At<'a>, f32)>,
     scale: Option<At<'a>>,
+    // every float buffer bf16
+    bf16: bool,
 }
 
 /// Row selection over 32-bit words of `src`, contiguous as `(left, src_dim, right)`, into a contiguous `out`.
@@ -609,7 +613,7 @@ impl Recorder<'_> {
         }
         let (beta, beta_offset) = op.beta.unwrap_or((op.x, 0));
         // a decode row's norm writes its int8 blocks too, cached for the matvecs that read it
-        if half.is_none()
+        if matches!(half, None | Some(Half::Bf16))
             && op.op == RowOp::RmsNorm
             && AddRmsNorm::fits(op.rows, op.cols)
             && !Arc::ptr_eq(op.x, op.out)
@@ -624,6 +628,7 @@ impl Recorder<'_> {
                 add: None,
                 pre: None,
                 scale: None,
+                bf16: half.is_some(),
             });
         }
         let mut bytes = words(&[op.rows, op.cols, op.op as usize])?;
@@ -666,14 +671,17 @@ impl Recorder<'_> {
 
     pub fn add_rms_norm(&self, op: &AddRmsNorm<'_>) -> Result<()> {
         let len = op.rows * op.cols;
+        let size = if op.bf16 { 2 } else { 4 };
         let fits = AddRmsNorm::fits(op.rows, op.cols)
-            && op.x.0.len() / 4 >= op.x.1 + len
-            && op.residual.0.len() / 4 >= op.residual.1 + len
-            && op.alpha.0.len() / 4 >= op.alpha.1 + op.cols
-            && op.pre.is_none_or(|(w, _)| w.0.len() / 4 >= w.1 + op.cols)
-            && op.scale.is_none_or(|s| s.0.len() / 4 > s.1)
-            && op.sum.len() / 4 >= len
-            && op.out.len() / 4 >= len
+            && op.x.0.len() / size >= op.x.1 + len
+            && op.residual.0.len() / size >= op.residual.1 + len
+            && op.alpha.0.len() / size >= op.alpha.1 + op.cols
+            && op
+                .pre
+                .is_none_or(|(w, _)| w.0.len() / size >= w.1 + op.cols)
+            && op.scale.is_none_or(|s| s.0.len() / size > s.1)
+            && op.sum.len() / size >= len
+            && op.out.len() / size >= len
             && !Arc::ptr_eq(op.x.0, op.out)
             && !Arc::ptr_eq(op.residual.0, op.out);
         if !fits {
@@ -692,6 +700,7 @@ impl Recorder<'_> {
             add: Some((op.residual, (op.sum, 0))),
             pre: op.pre,
             scale: op.scale,
+            bf16: op.bf16,
         })
     }
 
@@ -707,6 +716,7 @@ impl Recorder<'_> {
             add,
             pre,
             scale,
+            bf16,
         } = *op;
         let q8 = crate::residual::FusedQ8::new(rows, cols);
         let blocks = Arc::new(Buffer::new(out.0.device(), q8.bytes)?);
@@ -730,7 +740,13 @@ impl Recorder<'_> {
         ])?);
         bytes.extend_from_slice(&pre_eps.to_bits().to_le_bytes());
         bytes.extend(words(&[w1.1, usize::from(scale.is_some()), factor.1])?);
-        self.context.kernels.rms_norm_q8.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = if bf16 {
+            &kernels.rms_norm_q8_bf16
+        } else {
+            &kernels.rms_norm_q8
+        };
+        pipeline.dispatch(
             self,
             &[
                 x.0.buffer,
@@ -2008,6 +2024,8 @@ pub struct Rope<'a> {
     pub sin: At<'a>,
     pub positions: At<'a>,
     pub out: &'a Arc<Buffer>,
+    /// x, the tables and out hold bf16
+    pub bf16: bool,
 }
 
 /// Per-head RMS norms of q, k and v `(batch, heads, seq, head_dim)` f32 (k and v the same heads), q and k then rotated
@@ -2339,7 +2357,13 @@ impl Recorder<'_> {
         let buffers = [op.x.0, op.cos.0, op.sin.0, op.positions.0, op.out];
         let items = rows * (op.head_dim - op.rot);
         let groups = items.div_ceil(ROPE_THREADS).clamp(1, MAX_GROUPS_X);
-        self.context.kernels.rope.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = if op.bf16 {
+            &kernels.rope_bf16
+        } else {
+            &kernels.rope
+        };
+        pipeline.dispatch(
             self,
             &buffers.map(|b| b.buffer),
             &bytes,
@@ -3178,7 +3202,7 @@ pub(crate) const PAGED_WRITE_BINDINGS: usize = 5;
 pub(crate) const PAGED_WRITE_PUSH_BYTES: u32 = 8 * 4;
 pub(crate) const PAGED_WRITE_QUANT_PUSH_BYTES: u32 = 9 * 4;
 pub(crate) const PAGED_DECODE_BINDINGS: usize = 6;
-pub(crate) const PAGED_DECODE_PUSH_BYTES: u32 = 14 * 4;
+pub(crate) const PAGED_DECODE_PUSH_BYTES: u32 = 15 * 4;
 pub(crate) const GATED_RMSNORM_BINDINGS: usize = 4;
 pub(crate) const GATED_RMSNORM_PUSH_BYTES: u32 = 8 * 4;
 pub(crate) const PAGED_PREFILL_BINDINGS: usize = 6;
@@ -3223,7 +3247,7 @@ const PREFILL_MIN_SPAN: usize = 1024;
 const MAX_PREFILL_SPLITS: usize = 32;
 const PREFILL_PARTIALS_BYTES: usize = 32 << 20;
 pub(crate) const PAGED_REDUCE_BINDINGS: usize = 2;
-pub(crate) const PAGED_REDUCE_PUSH_BYTES: u32 = 3 * 4;
+pub(crate) const PAGED_REDUCE_PUSH_BYTES: u32 = 4 * 4;
 // paged_decode_reduce.comp's workgroup: the dimensions a workgroup combines
 const PAGED_REDUCE_THREADS: usize = 128;
 // the decode shader's geometry: the positions a workgroup takes, a tile of whole blocks, its threads, the query heads
@@ -3393,6 +3417,8 @@ pub struct PagedWrite<'a> {
     pub key_cache: &'a Arc<Buffer>,
     pub value_cache: &'a Arc<Buffer>,
     pub slots: At<'a>,
+    /// The key and value rows are bf16 (into an f16 cache only).
+    pub bf16: bool,
 }
 
 /// One sequence's `rows` prompt queries `(rows, heads, head_size)` over its `context` cached positions (the rows'
@@ -3503,6 +3529,8 @@ pub struct PagedDecode<'a> {
     pub context_lens: At<'a>,
     pub partials: &'a Arc<Buffer>,
     pub out: &'a Arc<Buffer>,
+    /// `q` and `out` hold bf16 (over an f16 cache only).
+    pub bf16: bool,
 }
 
 /// A paged decode's build and geometry ([`Recorder::decode_plan`]).
@@ -3554,6 +3582,11 @@ impl Recorder<'_> {
         if op.tokens == 0 {
             return Ok(());
         }
+        if op.bf16 && !s.f16 {
+            return Err(Error::Invalid(
+                "bf16 rows are written only into an f16 cache".into(),
+            ));
+        }
         if let Some((k_bits, v_bits)) = s.quant {
             return self.paged_cache_write_quant(op, k_bits, v_bits);
         }
@@ -3577,12 +3610,10 @@ impl Recorder<'_> {
         let groups = (op.tokens * s.kv_heads * s.head_size)
             .div_ceil(INDEX_THREADS)
             .min(MAX_GROUPS) as u32;
-        self.context.kernels.paged_cache_write(op.shape).dispatch(
-            self,
-            &buffers.map(|b| b.buffer),
-            &bytes,
-            [groups, 1, 1],
-        );
+        self.context
+            .kernels
+            .paged_cache_write(op.shape, op.bf16)
+            .dispatch(self, &buffers.map(|b| b.buffer), &bytes, [groups, 1, 1]);
         for buffer in buffers {
             self.retain(buffer.clone());
         }
@@ -3804,7 +3835,7 @@ impl Recorder<'_> {
         self.context.kernels.paged_decode_reduce.dispatch(
             self,
             &[op.partials.buffer, op.out.0.buffer],
-            &words(&[s.head_size, splits, op.out.1])?,
+            &words(&[s.head_size, splits, op.out.1, 0])?,
             [
                 (op.rows * op.heads) as u32,
                 s.head_size.div_ceil(PAGED_REDUCE_THREADS) as u32,
@@ -3935,7 +3966,7 @@ impl Recorder<'_> {
         self.context.kernels.paged_decode_reduce.dispatch(
             self,
             &[op.partials.buffer, op.out.0.buffer],
-            &words(&[s.head_size, splits, op.out.1])?,
+            &words(&[s.head_size, splits, op.out.1, 0])?,
             [
                 (op.rows * op.heads) as u32,
                 s.head_size.div_ceil(PAGED_REDUCE_THREADS) as u32,
@@ -4150,6 +4181,8 @@ impl Recorder<'_> {
         };
         if s.head_size == 0
             || (s.head_size > MAX_PAGED_WIDE_HEAD && !head_512)
+            // a quantized cache's query is rotated into f32 first
+            || op.bf16 && s.quant.is_some()
             || !(PAGED_THREADS.is_multiple_of(s.head_size) || head_512)
             || !s.readable()
             || s.kv_heads == 0
@@ -4209,7 +4242,11 @@ impl Recorder<'_> {
                 chunks,
             ])?);
             bytes.extend(words(&s.bits())?);
-            bytes.extend(words(&[op.window.unwrap_or(0), head_splits])?);
+            bytes.extend(words(&[
+                op.window.unwrap_or(0),
+                head_splits,
+                usize::from(op.bf16),
+            ])?);
             if let Some(reason) = &stream_rejection {
                 self.profile_fallback(|| reason.clone());
             }
@@ -4242,7 +4279,12 @@ impl Recorder<'_> {
             self.context.kernels.paged_decode_reduce.dispatch(
                 self,
                 &[op.partials.buffer, op.out.buffer],
-                &words(&[s.head_size, chunks, first * op.heads * s.head_size])?,
+                &words(&[
+                    s.head_size,
+                    chunks,
+                    first * op.heads * s.head_size,
+                    usize::from(op.bf16),
+                ])?,
                 [
                     (seqs * op.heads) as u32,
                     s.head_size.div_ceil(PAGED_REDUCE_THREADS) as u32,

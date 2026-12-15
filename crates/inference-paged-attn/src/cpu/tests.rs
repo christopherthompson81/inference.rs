@@ -375,6 +375,99 @@ fn vulkan_paged_attention_case(
     Ok(())
 }
 
+// bf16 rows written into a Vulkan f16 cache land as their f32 values do, bit for bit
+#[test]
+fn vulkan_bf16_rows_write_an_f16_cache_as_their_f32_values() -> Result<()> {
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    const BLOCKS: usize = 4;
+    const BLOCK: usize = 4;
+    const KV_HEADS: usize = 2;
+    const HEAD: usize = 64;
+    const X: usize = 8;
+    const TOKENS: usize = 9;
+    let rows = |scale: f64| -> Result<Tensor> {
+        (Tensor::randn(0f32, 1., (TOKENS, KV_HEADS, HEAD), &Device::Cpu)? * scale)?
+            .to_dtype(DType::BF16)?
+            .to_device(&vk)
+    };
+    let (key, value) = (rows(1.0)?, rows(0.5)?);
+    let slots: Vec<i64> = (0..TOKENS as i64)
+        .map(|i| if i == 3 { -1 } else { 13 - i })
+        .collect();
+    let slots = Tensor::new(slots.as_slice(), &vk)?;
+    let write = |key: &Tensor, value: &Tensor| -> Result<(Vec<u16>, Vec<u16>)> {
+        let kc = Tensor::zeros((BLOCKS, KV_HEADS, HEAD / X, BLOCK, X), DType::F16, &vk)?;
+        let vc = Tensor::zeros((BLOCKS, KV_HEADS, HEAD, BLOCK), DType::F16, &vk)?;
+        reshape_and_cache(key, value, None, None, &kc, &vc, &slots)?;
+        let bits = |t: &Tensor| -> Result<Vec<u16>> {
+            Ok(t.flatten_all()?
+                .to_vec1::<half::f16>()?
+                .iter()
+                .map(|v| v.to_bits())
+                .collect())
+        };
+        Ok((bits(&kc)?, bits(&vc)?))
+    };
+    let wide = |t: &Tensor| t.to_dtype(DType::F32);
+    assert_eq!(write(&key, &value)?, write(&wide(&key)?, &wide(&value)?)?);
+    Ok(())
+}
+
+// a bf16 query's decode over a Vulkan f16 cache gives its f32 values' output rounded to bf16, bit for bit, through the
+// plain, stream and wide stream builds
+#[test]
+fn vulkan_bf16_decode_rounds_the_f32_queries_output() -> Result<()> {
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    const BLOCKS: usize = 6;
+    const BLOCK: usize = 16;
+    const KV_HEADS: usize = 2;
+    const HEADS: usize = 8;
+    const X: usize = 8;
+    const TOKENS: usize = 40;
+    for head in [64usize, 128, 256] {
+        let rows = |scale: f64| -> Result<Tensor> {
+            (Tensor::randn(0f32, 1., (TOKENS, KV_HEADS, head), &Device::Cpu)? * scale)?
+                .to_device(&vk)
+        };
+        let (key, value) = (rows(1.0)?, rows(0.5)?);
+        let slots: Vec<i64> = (0..TOKENS as i64)
+            .map(|i| (i + BLOCK as i64) % (BLOCKS * BLOCK) as i64)
+            .collect();
+        let slots = Tensor::new(slots.as_slice(), &vk)?;
+        let kc = Tensor::zeros((BLOCKS, KV_HEADS, head / X, BLOCK, X), DType::F16, &vk)?;
+        let vc = Tensor::zeros((BLOCKS, KV_HEADS, head, BLOCK), DType::F16, &vk)?;
+        reshape_and_cache(&key, &value, None, None, &kc, &vc, &slots)?;
+        let q = Tensor::randn(0f32, 1., (2, HEADS, head), &Device::Cpu)?
+            .to_dtype(DType::BF16)?
+            .to_device(&vk)?;
+        let tables = Tensor::new(&[[1u32, 2, 3], [1, 2, 0]], &vk)?;
+        let lens = Tensor::new(&[TOKENS as u32, 23], &vk)?;
+        let scale = 1.0 / (head as f32).sqrt();
+        let decode = |q: &Tensor| {
+            paged_attention(
+                q, None, None, &kc, &vc, &tables, &lens, None, TOKENS, scale, NO_SOFTCAP, None,
+                None,
+            )
+        };
+        let got = decode(&q)?;
+        assert_eq!(got.dtype(), DType::BF16);
+        let want = decode(&q.to_dtype(DType::F32)?)?.to_dtype(DType::BF16)?;
+        let bits = |t: &Tensor| -> Result<Vec<u16>> {
+            Ok(t.flatten_all()?
+                .to_vec1::<half::bf16>()?
+                .iter()
+                .map(|v| v.to_bits())
+                .collect())
+        };
+        assert_eq!(bits(&got)?, bits(&want)?, "head {head}");
+    }
+    Ok(())
+}
+
 // Nemotron-H's attention shape (32 heads over 2 kv heads, head 128) over contexts spanning several of the Vulkan
 // kernel's chunks, one ending partway through a block, through a shuffled block table twice as wide as either needs
 #[test]

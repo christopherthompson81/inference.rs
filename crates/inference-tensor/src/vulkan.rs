@@ -402,7 +402,7 @@ impl BlockWeight {
     }
 
     /// `act(x G^T) * (x U^T)` for this gate and `up`, dense weights of one shape and kind, as one matvec: `None` unless
-    /// `x` is a decode's few contiguous f32 rows on Vulkan.
+    /// `x` is a decode's few contiguous f32 or bf16 rows on Vulkan, the output its dtype.
     pub fn glu_mat_vec(
         &self,
         up: &Self,

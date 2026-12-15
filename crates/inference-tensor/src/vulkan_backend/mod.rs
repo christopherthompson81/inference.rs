@@ -808,13 +808,14 @@ pub(crate) fn rope(
     is_neox: bool,
 ) -> Result<Option<Tensor>> {
     let (batch, heads, seq, head_dim) = x.dims4()?;
-    let f32 = DType::F32;
-    if x.dtype() != f32 {
+    let dtype = x.dtype();
+    if !matches!(dtype, DType::F32 | DType::BF16) {
         return Ok(None);
     }
     let rot = cos.dim(crate::D::Minus1)?;
     let device = x.device().as_vulkan_device()?.clone();
-    let table = |t: &Tensor| t.to_dtype(f32)?.to_device(x.device())?.contiguous();
+    // the tables in x's dtype, as the kernel reads them
+    let table = |t: &Tensor| t.to_dtype(dtype)?.to_device(x.device())?.contiguous();
     let (cos, sin) = (table(cos)?, table(sin)?);
     let tokens = batch * seq;
     let rows = match positions {
@@ -833,17 +834,17 @@ pub(crate) fn rope(
     };
     let x = x.contiguous()?;
     let [xb, cb, sb, pb] = [
-        bound(&x, f32)?,
-        bound(&cos, f32)?,
-        bound(&sin, f32)?,
+        bound(&x, dtype)?,
+        bound(&cos, dtype)?,
+        bound(&sin, dtype)?,
         bound(&positions, DType::U32)?,
     ];
     let count = x.elem_count();
     let out = VulkanStorage {
-        buffer: Arc::new(device.buffer(count * 4)?),
+        buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
         device: device.clone(),
         count,
-        dtype: f32,
+        dtype,
     };
     device
         .context
@@ -861,6 +862,7 @@ pub(crate) fn rope(
                 sin: (&sb.0, sb.1),
                 positions: (&pb.0, pb.1),
                 out: &out.buffer,
+                bf16: dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -1486,13 +1488,15 @@ pub(crate) fn add_rms_norm(
     weight: &Tensor,
     eps: f32,
 ) -> Result<Option<(Tensor, Tensor)>> {
-    let f32 = DType::F32;
-    let on_vulkan = |t: &Tensor| t.device().is_vulkan() && t.dtype() == f32 && t.is_contiguous();
+    // every operand f32, or every one bf16
+    let dtype = x.dtype();
+    let on_vulkan = |t: &Tensor| t.device().is_vulkan() && t.dtype() == dtype && t.is_contiguous();
     let Some(&cols) = x.dims().last() else {
         return Ok(None);
     };
     let rows = x.elem_count() / cols.max(1);
-    if !(on_vulkan(x) && on_vulkan(residual) && on_vulkan(weight))
+    if !matches!(dtype, DType::F32 | DType::BF16)
+        || !(on_vulkan(x) && on_vulkan(residual) && on_vulkan(weight))
         || pre.is_some_and(|(w, _)| !on_vulkan(w) || w.elem_count() != cols)
         || scale.is_some_and(|s| !on_vulkan(s) || s.elem_count() != 1)
         || residual.dims() != x.dims()
@@ -1501,19 +1505,23 @@ pub(crate) fn add_rms_norm(
     {
         return Ok(None);
     }
-    let (xb, rb, wb) = (bound(x, f32)?, bound(residual, f32)?, bound(weight, f32)?);
+    let (xb, rb, wb) = (
+        bound(x, dtype)?,
+        bound(residual, dtype)?,
+        bound(weight, dtype)?,
+    );
     let pre = pre
-        .map(|(w, eps)| Ok::<_, crate::Error>((bound(w, f32)?, eps)))
+        .map(|(w, eps)| Ok::<_, crate::Error>((bound(w, dtype)?, eps)))
         .transpose()?;
-    let scale = scale.map(|s| bound(s, f32)).transpose()?;
+    let scale = scale.map(|s| bound(s, dtype)).transpose()?;
     let device = x.device().as_vulkan_device()?.clone();
     let count = x.elem_count();
     let storage = || -> Result<VulkanStorage> {
         Ok(VulkanStorage {
-            buffer: Arc::new(device.buffer(count * 4)?),
+            buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
             device: device.clone(),
             count,
-            dtype: f32,
+            dtype,
         })
     };
     let (sum, out) = (storage()?, storage()?);
@@ -1531,6 +1539,7 @@ pub(crate) fn add_rms_norm(
                 scale: scale.as_ref().map(|(b, at)| (b, *at)),
                 sum: &sum.buffer,
                 out: &out.buffer,
+                bf16: dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -3059,8 +3068,14 @@ pub(crate) fn paged_cache_write(
     }
     let shape = cache_shape(key_cache, value_cache, key.dim(2)?)?;
     let tokens = key.dim(0)?;
-    let f32 = DType::F32;
-    let (k, v) = (bound(&widened(key)?, f32)?, bound(&widened(value)?, f32)?);
+    // bf16 rows go into an f16 cache as they are; a quantized cache's write takes f32
+    let bf16 = key.dtype() == DType::BF16 && value.dtype() == DType::BF16 && shape.f16;
+    let rows = |t: &Tensor| match bf16 {
+        true => t.contiguous(),
+        false => widened(t),
+    };
+    let dtype = if bf16 { DType::BF16 } else { DType::F32 };
+    let (k, v) = (bound(&rows(key)?, dtype)?, bound(&rows(value)?, dtype)?);
     let (kc, vc) = (
         bound(key_cache, key_cache.dtype())?,
         bound(value_cache, value_cache.dtype())?,
@@ -3085,6 +3100,7 @@ pub(crate) fn paged_cache_write(
                 key_cache: &kc.0,
                 value_cache: &vc.0,
                 slots: (&sb.0, sb.1),
+                bf16,
             })
         })
         .map_err(vk_err)
@@ -3647,8 +3663,16 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
             .contiguous()
     };
     let (tables, lens) = (on_device(op.block_tables)?, on_device(op.context_lens)?);
+    // a bf16 query read and its output written as they are, but into a quantized cache's rotation as f32
+    let bf16 = op.q.dtype() == DType::BF16 && shape.quant.is_none();
+    let dtype = if bf16 { DType::BF16 } else { f32 };
+    let q = if bf16 {
+        op.q.contiguous()?
+    } else {
+        widened(op.q)?
+    };
     let (q, kc, vc) = (
-        bound(&widened(op.q)?, f32)?,
+        bound(&q, dtype)?,
         bound(op.key_cache, op.key_cache.dtype())?,
         bound(op.value_cache, op.value_cache.dtype())?,
     );
@@ -3656,10 +3680,10 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
     let count = seqs * heads * head_size;
     let q = rotated_query(&device, &shape, q, count)?;
     let out = VulkanStorage {
-        buffer: Arc::new(device.buffer(count * 4)?),
+        buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
         device: device.clone(),
         count,
-        dtype: f32,
+        dtype,
     };
     let partials = Arc::new(device.buffer(inference_vulkan::PagedDecode::partials_bytes(
         &device.context,
@@ -3686,6 +3710,7 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
                 context_lens: (&lb.0, lb.1),
                 partials: &partials,
                 out: &out.buffer,
+                bf16,
             })?;
             unrotate(r, &shape, &out.buffer, count)
         })
@@ -3761,7 +3786,7 @@ pub(crate) fn glu_mat_vec(
         return Ok(None);
     };
     let rows = l.shape().elem_count() / k.max(1);
-    if x.dtype != DType::F32
+    if !matches!(x.dtype, DType::F32 | DType::BF16)
         || !l.is_contiguous()
         || l.shape().dims().last() != Some(&k)
         || !(1..=inference_vulkan::MATVEC_MAX_ROWS).contains(&rows)
@@ -3769,7 +3794,7 @@ pub(crate) fn glu_mat_vec(
     {
         return Ok(None);
     }
-    let out = x.empty(rows * n, DType::F32)?;
+    let out = x.empty(rows * n, x.dtype)?;
     let residual = crate::residual::residual_activations();
     let scratch = Arc::new(x.device.buffer(MatVec::scratch_bytes(rows, k, residual))?);
     let (gate, up): (Arc<dyn Bound>, Arc<dyn Bound>) = (gate.clone(), up.clone());
@@ -3790,6 +3815,7 @@ pub(crate) fn glu_mat_vec(
                 x_rows: rows,
                 scratch: &scratch,
                 residual,
+                bf16: x.dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;

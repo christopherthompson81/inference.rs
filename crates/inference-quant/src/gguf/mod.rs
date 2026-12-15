@@ -736,9 +736,9 @@ impl QuantMethod for GgufMatMul {
         ) {
             return None;
         }
-        // cpu handles bf16 activations natively (widened once inside the packed matmul)
+        // cpu handles bf16 activations natively (widened once inside the packed matmul), Vulkan in qmatmul_forward
         if let QMatMul::QTensor(qt) = &self.w
-            && qt.device().is_cpu()
+            && (qt.device().is_cpu() || qt.device().is_vulkan())
         {
             return None;
         }

@@ -1,5 +1,8 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
 // Combines paged_decode's chunks: a workgroup a (sequence and head, slice of THREADS dimensions) rescales each chunk's
 // sums to the overall max score; the output is their value sum over their exponentials' sum plus SOFTMAX_EPS, as the
 // CPU kernel's. Each tile of chunks has its weights computed once into shared memory, then every dimension's thread
@@ -9,12 +12,15 @@ layout(local_size_x = 128) in;
 
 layout(std430, binding = 0) readonly buffer P { float part[]; };
 layout(std430, binding = 1) writeonly buffer O { float o[]; };
+layout(std430, binding = 1) writeonly buffer O16 { uint16_t o16[]; };
 
 layout(push_constant) uniform PushConstants {
     uint head_size;
     uint chunks;
     // where this piece's rows start in `o`
     uint o_off;
+    // `o` is bf16
+    uint o_bf16;
 } pc;
 
 const uint THREADS = 128;
@@ -84,6 +90,11 @@ void main() {
         }
     }
     if (d < pc.head_size) {
-        o[pc.o_off + row * pc.head_size + d] = acc * inv;
+        uint at = pc.o_off + row * pc.head_size + d;
+        if (pc.o_bf16 != 0u) {
+            o16[at] = uint16_t(f32_to_bf16_bits(acc * inv));
+        } else {
+            o[at] = acc * inv;
+        }
     }
 }
