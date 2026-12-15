@@ -2096,8 +2096,8 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
         )
     }
 
-    /// This layer with its weight in pinned host memory mapped into its CUDA device, so an embedding table leaves
-    /// VRAM and the gather reads its rows over the bus. `None` when the layer can't move.
+    /// This layer with its weight in host memory its device reads over the bus (pinned and mapped on CUDA), so an
+    /// embedding table leaves VRAM and the gather reads its rows over the bus. `None` when the layer can't move.
     fn to_mapped_host(&self) -> Result<Option<Arc<dyn QuantMethod>>> {
         Ok(None)
     }

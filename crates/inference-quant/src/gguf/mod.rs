@@ -596,7 +596,6 @@ impl QuantMethod for GgufMatMul {
         self.w.embedding(ids)
     }
 
-    #[cfg(feature = "cuda")]
     fn to_mapped_host(&self) -> Result<Option<Arc<dyn QuantMethod>>> {
         let QMatMul::QTensor(w) = &self.w else {
             return Ok(None);

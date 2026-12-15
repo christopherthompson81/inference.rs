@@ -176,10 +176,33 @@ impl QVulkanStorage {
             return None;
         }
         let buffer = device.weight_copy(&bytes).ok()?;
-        let blocks: Box<dyn QuantizedType> = match blocks.dtype() {
-            GgmlDType::Q8_0 => Box::new(MappedBlocks::<BlockQ8_0>::new(buffer.clone())?),
-            _ => Box::new(MappedBlocks::<BlockQ5_0>::new(buffer.clone())?),
-        };
+        Self::over(blocks.dtype(), buffer, device)
+    }
+
+    // storage whose blocks are `buffer`'s mapping, which the GPU reads too; `None` for a type the kernels do not take
+    #[cfg(feature = "vulkan")]
+    fn over(
+        dtype: GgmlDType,
+        buffer: std::sync::Arc<inference_vulkan::Buffer>,
+        device: &crate::VulkanDevice,
+    ) -> Option<Self> {
+        fn mapped<T: k_quants::GgmlType + Send + Sync + 'static>(
+            buffer: &std::sync::Arc<inference_vulkan::Buffer>,
+        ) -> Option<Box<dyn QuantizedType>> {
+            Some(Box::new(MappedBlocks::<T>::new(buffer.clone())?))
+        }
+        let blocks = match dtype {
+            GgmlDType::Q8_0 => mapped::<BlockQ8_0>(&buffer),
+            GgmlDType::Q5_0 => mapped::<BlockQ5_0>(&buffer),
+            GgmlDType::Q4_0 => mapped::<BlockQ4_0>(&buffer),
+            GgmlDType::Q4_1 => mapped::<BlockQ4_1>(&buffer),
+            GgmlDType::Q5_1 => mapped::<BlockQ5_1>(&buffer),
+            GgmlDType::Q3K => mapped::<BlockQ3K>(&buffer),
+            GgmlDType::Q4K => mapped::<BlockQ4K>(&buffer),
+            GgmlDType::Q5K => mapped::<BlockQ5K>(&buffer),
+            GgmlDType::Q6K => mapped::<BlockQ6K>(&buffer),
+            _ => None,
+        }?;
         let gpu = std::sync::OnceLock::new();
         gpu.set(buffer).ok()?;
         Some(Self {
@@ -188,6 +211,26 @@ impl QVulkanStorage {
             gpu,
             rows: std::sync::OnceLock::new(),
         })
+    }
+
+    // the blocks moved to host memory a discrete GPU reads over the bus (a token table, of which a step reads a few
+    // rows), held once for both sides; `None` on a unified device or for a type the kernels do not take
+    #[cfg(feature = "vulkan")]
+    fn to_mapped_host(&self) -> Result<Option<Self>> {
+        if self.device.context().is_unified() || vulkan_block_type(self.blocks.dtype()).is_none() {
+            return Ok(None);
+        }
+        // SAFETY: the pointer and size are the blocks' own
+        let bytes = unsafe {
+            std::slice::from_raw_parts(self.blocks.as_ptr(), self.blocks.storage_size_in_bytes())
+        };
+        let buffer = self.device.host_weight_copy(bytes)?;
+        Ok(Self::over(self.blocks.dtype(), buffer, &self.device))
+    }
+
+    #[cfg(not(feature = "vulkan"))]
+    fn to_mapped_host(&self) -> Result<Option<Self>> {
+        Ok(None)
     }
 
     // the blocks in driver-allocated memory, copied on first use
@@ -1066,14 +1109,22 @@ impl QTensor {
         }
     }
 
-    /// The weight in pinned host memory mapped into its CUDA device, read over the bus; `None` off CUDA.
-    #[cfg(feature = "cuda")]
+    /// The weight in host memory its CUDA device or discrete Vulkan GPU reads over the bus (pinned and mapped on CUDA);
+    /// `None` elsewhere.
     pub fn to_mapped_host(&self) -> Result<Option<Self>> {
         match &self.storage {
+            #[cfg(feature = "cuda")]
             QStorage::Cuda(storage) => Ok(Some(Self::new(
                 QStorage::Cuda(storage.to_mapped_host()?),
                 self.shape.clone(),
             )?)),
+            QStorage::Vulkan(storage) => match storage.to_mapped_host()? {
+                Some(storage) => Ok(Some(Self::new(
+                    QStorage::Vulkan(storage),
+                    self.shape.clone(),
+                )?)),
+                None => Ok(None),
+            },
             _ => Ok(None),
         }
     }
@@ -2098,6 +2149,47 @@ mod vulkan_storage_tests {
                     "{dtype:?}: {g} vs {w}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    // a table moved to host memory gathers on the device as its VRAM copy does, and its CPU view holds the same blocks
+    #[test]
+    fn a_host_mapped_vulkan_embedding_gathers_as_in_vram() -> Result<()> {
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let w = Tensor::randn(0f32, 1., (40, 512), &Device::Cpu)?;
+        let ids = Tensor::new(&[3u32, 0, 39, 3, 17], &vk)?;
+        for dtype in [
+            GgmlDType::Q8_0,
+            GgmlDType::Q5_0,
+            GgmlDType::Q4_0,
+            GgmlDType::Q4_1,
+            GgmlDType::Q5_1,
+            GgmlDType::Q3K,
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+        ] {
+            let in_vram = QTensor::quantize(&w.to_device(&vk)?, dtype)?;
+            let mapped = in_vram.to_mapped_host()?;
+            if vk.as_vulkan_device()?.context().is_unified() {
+                assert!(
+                    mapped.is_none(),
+                    "{dtype:?}: an iGPU's memory is the host's already"
+                );
+                continue;
+            }
+            let mapped = mapped.expect("a discrete GPU maps every type its kernels take");
+            let got = mapped.embedding(&ids)?.to_vec2::<f32>()?;
+            assert_eq!(got, in_vram.embedding(&ids)?.to_vec2::<f32>()?, "{dtype:?}");
+            let cpu_view = mapped.dequantize(&Device::Cpu)?.to_vec2::<f32>()?;
+            assert_eq!(
+                cpu_view,
+                in_vram.dequantize(&Device::Cpu)?.to_vec2::<f32>()?,
+                "{dtype:?}"
+            );
         }
         Ok(())
     }

@@ -1545,7 +1545,7 @@ pub(crate) fn open_load_session(
             .is_some_and(|source| source.contains(name))
     });
     let embeddings_on_host = embeddings_on_host
-        && device.is_cuda()
+        && (device.is_cuda() || inference_tensor::vulkan::is_discrete(&device))
         && !write_uqff
         && !distributed
         && in_situ_quant.is_none()

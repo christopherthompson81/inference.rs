@@ -83,6 +83,13 @@ impl VulkanDevice {
         Ok(Arc::new(buffer))
     }
 
+    // as `weight_copy`, in host memory the device reads over the bus
+    pub(crate) fn host_weight_copy(&self, bytes: &[u8]) -> Result<Arc<Buffer>> {
+        let mut buffer = Buffer::exact_host(self.context.device(), bytes.len()).map_err(vk_err)?;
+        buffer.write(0, bytes).map_err(vk_err)?;
+        Ok(Arc::new(buffer))
+    }
+
     fn storage_from_bytes(
         &self,
         bytes: &[u8],
