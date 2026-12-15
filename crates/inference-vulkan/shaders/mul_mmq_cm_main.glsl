@@ -39,23 +39,50 @@ shared vec2 a_c[BK * BM];
 shared uint b_q[BN * PITCH];
 // a token block's (d, d * sum q)
 shared vec2 b_s[BK * BN];
+#ifndef NO_OFFSET
+// on NVIDIA's layout the min term is a product of its own: the weight blocks' offsets (rows x blocks) times the token
+// blocks' d * sum q (blocks x tokens), MIN_K blocks (MIN_K / BK steps) a 16-deep f16 product, as CUDA's half2 x_dm, y ds
+const uint MIN_K = 16;
+const uint MIN_PITCH = MIN_K + 8;
+shared float16_t a_min[BM * MIN_PITCH];
+shared float16_t b_min[BN * MIN_PITCH];
+#endif
 // row * CM + col at each place of an int32 accumulator, loaded once to read which elements a lane holds
 shared int lay_probe[CM * CM];
 
 // a thread's share of a step's weight and token blocks, read a step ahead so the reads overlap the products
 const uint A_LOADS = (BM * BK + THREADS - 1) / THREADS;
 const uint B_LOADS = (BN * BK + THREADS - 1) / THREADS;
-#if defined(UNPACK_BLOCK_WORDS) && defined(WORDS_ALIAS)
-// a tile row's BK blocks are contiguous whole words (the caller's: an even u16 offset, steps of whole BK blocks in
-// rows of an even count): lanes read consecutive words, unpacked from shared
+#if defined(WORDS_ALIAS) && (defined(UNPACK_BLOCK_WORDS) || defined(UNPACK_RAW_ROW))
+// lanes read a tile row's words for a step consecutively, unpacked from shared: a type's own words a row and their
+// places (UNPACK_RAW_ROW), or its BK blocks as contiguous whole words (the caller's: an even u16 offset, steps of whole
+// BK blocks in rows of an even count)
 #define RAW_A
+#ifdef UNPACK_RAW_ROW
+const uint ROW_WORDS = RAW_ROW_WORDS;
+#else
 const uint ROW_WORDS = BK * SUPER_U16 / 2;
+#endif
 const uint RAW_LOADS = (BM * ROW_WORDS + THREADS - 1) / THREADS;
 shared uint a_raw[BM * ROW_WORDS];
 uint pa_raw[RAW_LOADS];
 
-vec4 unpack_raw(uint base, out uvec4 lo, out uvec4 hi) {
+uint raw_word_at(uint w_matrix, uint row, uint k0, uint blocks, uint wi) {
+#ifdef UNPACK_RAW_ROW
+    return RAW_WORD_AT(w_matrix, row, k0, blocks, wi);
+#else
+    return (w_matrix + (row * blocks + k0) * SUPER_U16) / 2 + wi;
+#endif
+}
+
+// tile row `row`'s block `kb` of the step at block k0
+vec4 unpack_raw(uint row, uint kb, uint k0, out uvec4 lo, out uvec4 hi) {
+#ifdef UNPACK_RAW_ROW
+    UNPACK_RAW_ROW(a_raw, row * ROW_WORDS, kb, k0)
+#else
+    uint base = row * ROW_WORDS * 2 + kb * SUPER_U16;
     UNPACK_BLOCK_WORDS(a_raw, base)
+#endif
 }
 #else
 uvec4 pa_lo[A_LOADS];
@@ -75,7 +102,7 @@ void prefetch(uint k0, uint n0, uint tokens, uint w_matrix, uint blocks) {
         uint wi = i % ROW_WORDS;
         pa_raw[l] = 0u;
         if (i < BM * ROW_WORDS && n0 + lr < pc.rows) {
-            pa_raw[l] = w32[(w_matrix + ((n0 + lr) * blocks + k0) * SUPER_U16) / 2 + wi];
+            pa_raw[l] = w32[raw_word_at(w_matrix, n0 + lr, k0, blocks, wi)];
         }
     }
 #else
@@ -140,6 +167,12 @@ void main() {
                 e_row[e] = kit_nv_acc16_row(gl_SubgroupInvocationID, e);
                 e_col[e] = kit_nv_acc16_col(gl_SubgroupInvocationID, e);
                 layout_held = layout_held && kit_layout_at(uint(lay[e]), e_row[e], e_col[e], CM);
+#ifndef NO_OFFSET
+                // the min product's f32 sums are added element by element, so its layout must be the same
+                coopmat<float, gl_ScopeSubgroup, CM, CM, gl_MatrixUseAccumulator> flay =
+                    coopmat<float, gl_ScopeSubgroup, CM, CM, gl_MatrixUseAccumulator>(lay);
+                layout_held = layout_held && kit_layout_at(uint(flay[e]), e_row[e], e_col[e], CM);
+#endif
             } else {
                 e_row[e] = uint(lay[e]) / CM;
                 e_col[e] = uint(lay[e]) % CM;
@@ -168,13 +201,18 @@ void main() {
             }
             uvec4 lo;
             uvec4 hi;
-            vec4 c = unpack_raw((i / BK) * ROW_WORDS * 2 + (i % BK) * SUPER_U16, lo, hi);
+            vec4 c = unpack_raw(i / BK, i % BK, k0, lo, hi);
             uint at = (i / BK) * PITCH + (i % BK) * 8;
             [[unroll]] for (uint j = 0; j < 4; j++) {
                 a_q[at + j] = lo[j];
                 a_q[at + 4 + j] = hi[j];
             }
             a_c[(i % BK) * BM + i / BK] = c.xz;
+#ifndef NO_OFFSET
+            if (NV_LAYOUT) {
+                a_min[(i / BK) * MIN_PITCH + k0 % MIN_K + i % BK] = float16_t(c.z);
+            }
+#endif
         }
 #else
         [[unroll]] for (uint l = 0; l < A_LOADS; l++) {
@@ -188,6 +226,27 @@ void main() {
                 a_q[at + 4 + j] = pa_hi[l][j];
             }
             a_c[(i % BK) * BM + i / BK] = pa_c[l];
+#ifndef NO_OFFSET
+            if (NV_LAYOUT) {
+                a_min[(i / BK) * MIN_PITCH + k0 % MIN_K + i % BK] = float16_t(pa_c[l].y);
+            }
+#endif
+        }
+#endif
+#ifndef NO_OFFSET
+        // a last round short of MIN_K blocks: its slots past the step hold the round before's
+        if (NV_LAYOUT && k0 + BK >= blocks && k0 % MIN_K + BK < MIN_K) {
+            uint first = k0 % MIN_K + BK;
+            uint span = MIN_K - first;
+            for (uint i = t; i < (BM + BN) * span; i += THREADS) {
+                uint row = i / span;
+                uint slot = first + i % span;
+                if (row < BM) {
+                    a_min[row * MIN_PITCH + slot] = float16_t(0.0);
+                } else {
+                    b_min[(row - BM) * MIN_PITCH + slot] = float16_t(0.0);
+                }
+            }
         }
 #endif
         [[unroll]] for (uint l = 0; l < B_LOADS; l++) {
@@ -201,6 +260,11 @@ void main() {
                 b_q[at + 4 + j] = pb_hi[l][j];
             }
             b_s[(i % BK) * BN + i / BK] = pb_s[l];
+#ifndef NO_OFFSET
+            if (NV_LAYOUT) {
+                b_min[(i / BK) * MIN_PITCH + k0 % MIN_K + i % BK] = float16_t(pb_s[l].y);
+            }
+#endif
         }
         barrier();
         if (k0 + BK < blocks) {
@@ -242,15 +306,39 @@ void main() {
                             vec2 xd = b_s[kb * BN + b_col0 + c * CM + e_col[e]];
                             // the biased sum's bits are the float bias + q exactly, so one FMA converts and scales
                             float wq = fma(intBitsToFloat(acc[e]), wc[e].x, nbias[e]);
-#ifdef NO_OFFSET
-                            sums[tile + e] = fma(wq, xd.x, sums[tile + e]);
-#else
-                            sums[tile + e] = fma(wq, xd.x, fma(wc[e].y, xd.y, sums[tile + e]));
+#ifndef NO_OFFSET
+                            if (!NV_LAYOUT) {
+                                sums[tile + e] = fma(wq, xd.x, fma(wc[e].y, xd.y, sums[tile + e]));
+                                continue;
+                            }
 #endif
+                            sums[tile + e] = fma(wq, xd.x, sums[tile + e]);
                         }
                     }
                 }
             }
+#ifndef NO_OFFSET
+            if (NV_LAYOUT && ((k0 + BK) % MIN_K == 0 || k0 + BK >= blocks)) {
+                coopmat<float16_t, gl_ScopeSubgroup, MIN_K, CM, gl_MatrixUseB> om[CM_COLS];
+                [[unroll]] for (uint c = 0; c < CM_COLS; c++) {
+                    coopMatLoad(om[c], b_min, (b_col0 + c * CM) * MIN_PITCH, MIN_PITCH,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                [[unroll]] for (uint r = 0; r < CM_ROWS; r++) {
+                    coopmat<float16_t, gl_ScopeSubgroup, CM, MIN_K, gl_MatrixUseA> oa;
+                    coopMatLoad(oa, a_min, (a_row0 + r * CM) * MIN_PITCH, MIN_PITCH,
+                        gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint c = 0; c < CM_COLS; c++) {
+                        coopmat<float, gl_ScopeSubgroup, CM, CM, gl_MatrixUseAccumulator> mins = coopMatMulAdd(oa,
+                            om[c], coopmat<float, gl_ScopeSubgroup, CM, CM, gl_MatrixUseAccumulator>(0.0));
+                        uint tile = (r * CM_COLS + c) * ELEMS;
+                        [[unroll]] for (uint e = 0; e < ELEMS; e++) {
+                            sums[tile + e] += mins[e];
+                        }
+                    }
+                }
+            }
+#endif
         }
         barrier();
     }

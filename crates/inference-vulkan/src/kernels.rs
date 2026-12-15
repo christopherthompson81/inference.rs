@@ -73,9 +73,14 @@ const MMQ_Y_BF16: usize = 1 << 31;
 // mul_mmq_cm_main.glsl's step (BK blocks): Q8_0 rows read whole words a step, so each row's steps must be
 const MMQ_CM_K_STEP: usize = 4 * BLOCK_VALUES;
 
-// whether mul_mmq_cm_main.glsl takes these weights: Q8_0's word-wise tile rows need whole steps from a 4-byte offset
+// whether mul_mmq_cm_main.glsl takes these weights: Q8_0's word-wise tile rows need whole steps from a 4-byte offset,
+// Q5_K's (whole 176-byte super-blocks) the offset
 pub(crate) fn mmq_cm_takes(ty: BlockType, cols: usize, weight_offset: u64) -> bool {
-    ty != BlockType::Q8_0 || (cols.is_multiple_of(MMQ_CM_K_STEP) && weight_offset.is_multiple_of(4))
+    match ty {
+        BlockType::Q8_0 => cols.is_multiple_of(MMQ_CM_K_STEP) && weight_offset.is_multiple_of(4),
+        BlockType::Q5K => weight_offset.is_multiple_of(4),
+        _ => true,
+    }
 }
 const MATMUL_Q_PUSH_BYTES: u32 = 6 * 4;
 
@@ -1119,11 +1124,13 @@ impl CoopKernels {
                 "moe_mmq_cm_iq4_ks",
             ),
         ];
-        // beside cm2 on NVIDIA, int8 only where it beats cm2's f16 (Run 88): the dense Q8_0 prompt matmul
+        // beside cm2 on NVIDIA, int8 only where it beats cm2's f16 (Runs 88, 112): the dense Q8_0 and Q5_K prompt matmuls
         let nvidia_beside_cm2 = cm2 && int8_depth == 32;
         let mul_mmq_cm_types: Vec<_> = mul_mmq_cm_types
             .into_iter()
-            .filter(|&(ty, ..)| !nvidia_beside_cm2 || ty == BlockType::Q8_0)
+            .filter(|&(ty, ..)| {
+                !nvidia_beside_cm2 || matches!(ty, BlockType::Q8_0 | BlockType::Q5K)
+            })
             .collect();
         let moe_mmq_cm_types: Vec<_> = if nvidia_beside_cm2 {
             Vec::new()
@@ -3969,30 +3976,28 @@ mod tests {
         if context.coop.is_none() {
             return Ok(());
         }
-        const COLS: usize = 2688;
         const ROW_STEP: usize = 41;
         // two halves of f16 rounding (the weight's and the activation's) on each product
         const F16_STEP: f64 = 1.0 / 1024.0;
-        for (ty, rows, x_rows) in [
-            (BlockType::Q8_0, 333usize, 70usize),
-            (BlockType::Q8_0, 4100, 200),
-            (BlockType::Q5_0, 4096, 130),
+        // Q5_K's 72 blocks end on a short round of its min product's 16
+        for (ty, rows, cols, x_rows) in [
+            (BlockType::Q8_0, 333usize, 2688usize, 70usize),
+            (BlockType::Q8_0, 4100, 2688, 200),
+            (BlockType::Q5_0, 4096, 2688, 130),
+            (BlockType::Q5K, 4096, 2304, 130),
         ] {
-            let len = len(ty, rows, COLS);
-            let mut pages = Pages::new(len);
-            weights(ty, pages.bytes(), rows, COLS);
-            let x: Vec<f32> = (0..x_rows * COLS)
-                .map(|i| ((i * 37 % 101) as f32 - 50.0) / (25.0 + (i / COLS) as f32))
-                .collect();
-            let size = ty.block_bytes();
-            let blocks = COLS / BLOCK_VALUES;
-            let weights: Arc<dyn Bound> =
-                Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
+            let len = len(ty, rows, cols);
+            let mut host = vec![0u8; len];
+            finite_weights(ty, &mut host, rows, cols);
+            let x = biased_rows(x_rows, cols);
+            let buffer = Arc::new(Buffer::with_bytes(context.device(), &host)?);
+            let dense = dequantized(&context, ty, &buffer, rows, cols)?;
+            let weights: Arc<dyn Bound> = buffer;
             let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
             let ys = Arc::new(Buffer::new(context.device(), x_rows * rows * 4)?);
             let scratch = Arc::new(Buffer::new(
                 context.device(),
-                MatVec::scratch_bytes(x_rows, COLS, false),
+                MatVec::scratch_bytes(x_rows, cols, false),
             )?);
             // where the device has an int8 build for the type, prompt rows past its tile must reach it
             let int8 = context
@@ -4007,7 +4012,7 @@ mod tests {
                     ty,
                     weights: &weights,
                     rows,
-                    cols: COLS,
+                    cols,
                     x: &xs,
                     x_offset: 0,
                     y: &ys,
@@ -4026,16 +4031,13 @@ mod tests {
             let sampled = (0..rows).step_by(ROW_STEP).chain([rows - 1]);
             for row in sampled {
                 for m in [0, x_rows / 2, x_rows - 1] {
-                    let xm = &x[m * COLS..][..COLS];
+                    let xm = &x[m * cols..][..cols];
+                    let wr = &dense[row * cols..][..cols];
                     let (mut want, mut mass) = (0f64, 0f64);
-                    for b in 0..blocks {
-                        let block = &pages.bytes()[(row * blocks + b) * size..][..size];
-                        let d = f64::from(half::f16::from_le_bytes([block[0], block[1]]).to_f32());
-                        for j in 0..BLOCK_VALUES {
-                            let p = d * value(ty, block, j) * f64::from(xm[b * BLOCK_VALUES + j]);
-                            want += p;
-                            mass += p.abs();
-                        }
+                    for (w, x) in wr.iter().zip(xm) {
+                        let p = f64::from(*w) * f64::from(*x);
+                        want += p;
+                        mass += p.abs();
                     }
                     let got = f64::from(got[m * rows + row]);
                     assert!(
@@ -4539,6 +4541,13 @@ mod tests {
         }
     }
 
+    // prompt activation rows, each its own scale, about a mean, so a block's sum (a type's min term) is not near zero
+    fn biased_rows(x_rows: usize, cols: usize) -> Vec<f32> {
+        (0..x_rows * cols)
+            .map(|i| ((i * 37 % 101) as f32 - 30.0) / (25.0 + (i / cols) as f32))
+            .collect()
+    }
+
     // `matvec_weights`, with every block type's scales finite and small: Q4_1/Q5_1/Q5K's second f16, Q3K's trailing d,
     // MXFP4's exponent byte
     fn finite_weights(ty: BlockType, bytes: &mut [u8], rows: usize, cols: usize) {
@@ -4628,9 +4637,7 @@ mod tests {
             let weights = (0..copies)
                 .map(|_| Buffer::with_bytes(context.device(), &host).map(Arc::new))
                 .collect::<Result<Vec<_>>>()?;
-            let x: Vec<f32> = (0..tokens * cols)
-                .map(|i| ((i * 37 % 101) as f32 - 50.0) / (25.0 + (i / cols) as f32))
-                .collect();
+            let x = biased_rows(tokens, cols);
             let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
             let scratch = Arc::new(Buffer::new(
                 context.device(),
@@ -6638,7 +6645,7 @@ mod tests {
         Ok(())
     }
 
-    // the int8 and cm2 families against each other at Qwen4's 2K-prompt Q8_0 shapes, alternated and checked: the
+    // the int8 and cm2 families against each other at Qwen4's 2K-prompt Q8_0 and Q5_K shapes, alternated and checked: the
     // question #1261 answered by hand, one call
     #[test]
     #[ignore = "benchmark"]
@@ -6654,9 +6661,15 @@ mod tests {
             return Ok(());
         }
         let bench = crate::kit::Bench::new(context.device())?;
-        for shape in [(2048, 4096, 2048), (8192, 2048, 2048), (512, 2048, 2048)] {
-            let int8 = PromptMatmul::new(&context, PromptFamily::Int8, BlockType::Q8_0, shape)?;
-            let cm2 = PromptMatmul::new(&context, PromptFamily::Cm2, BlockType::Q8_0, shape)?;
+        for (ty, shape) in [
+            (BlockType::Q8_0, (2048, 4096, 2048)),
+            (BlockType::Q8_0, (8192, 2048, 2048)),
+            (BlockType::Q8_0, (512, 2048, 2048)),
+            (BlockType::Q5K, (8192, 2048, 2048)),
+            (BlockType::Q5K, (4096, 2048, 2048)),
+        ] {
+            let int8 = PromptMatmul::new(&context, PromptFamily::Int8, ty, shape)?;
+            let cm2 = PromptMatmul::new(&context, PromptFamily::Cm2, ty, shape)?;
             let (int8_build, cm2_build) = (int8.shipped(&bench)?, cm2.shipped(&bench)?);
             let mut variants = [
                 crate::kit::Variant::new("int8", |r, i| {
@@ -6673,7 +6686,7 @@ mod tests {
                     ..Default::default()
                 },
             )?;
-            println!("Q8_0 {shape:?} (rows, cols, tokens):\n{comparison}");
+            println!("{ty:?} {shape:?} (rows, cols, tokens):\n{comparison}");
         }
         Ok(())
     }
