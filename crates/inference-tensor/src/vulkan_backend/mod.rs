@@ -641,6 +641,11 @@ pub(crate) fn rel_pos_attn(op: &crate::vulkan::RelPosAttn<'_>) -> Result<Option<
     Ok(Some(tensor_of(out, (batch, heads, positions, head_size))))
 }
 
+// a kernel that takes f32 activations reads bf16 ones widened
+fn widened(t: &Tensor) -> Result<Tensor> {
+    t.to_dtype(DType::F32)?.contiguous()
+}
+
 fn bound(t: &Tensor, dtype: DType) -> Result<(Arc<Buffer>, usize)> {
     if t.dtype() != dtype || !t.is_contiguous() {
         crate::bail!(
@@ -2602,13 +2607,23 @@ pub(crate) fn copy_rows(src: &Tensor, dst: &Tensor, indices: &Tensor) -> Result<
     let rows = indices.dims1()?;
     let row_elems = dst.dims()[1..].iter().product::<usize>();
     let size = dst.dtype().size_in_bytes();
+    // a row of an odd count of 16-bit values (a bf16 state of one value a slot) moves in halves
+    let unit = if size == 2
+        && !((row_elems * size).is_multiple_of(4)
+            && (dst.layout().start_offset() * size).is_multiple_of(4)
+            && (src.layout().start_offset() * size).is_multiple_of(4))
+    {
+        2
+    } else {
+        4
+    };
     if src.dtype() != dst.dtype()
         || src.elem_count() != rows * row_elems
-        || !(row_elems * size).is_multiple_of(4)
-        || !(dst.layout().start_offset() * size).is_multiple_of(4)
+        || !(row_elems * size).is_multiple_of(unit)
+        || !(dst.layout().start_offset() * size).is_multiple_of(unit)
     {
         crate::bail!(
-            "copy_rows takes {rows} rows of a {:?} {:?} into {:?} {:?} in whole words",
+            "copy_rows takes {rows} rows of a {:?} {:?} into {:?} {:?} in whole units",
             src.dtype(),
             src.shape(),
             dst.dtype(),
@@ -2616,22 +2631,23 @@ pub(crate) fn copy_rows(src: &Tensor, dst: &Tensor, indices: &Tensor) -> Result<
         );
     }
     let src = src.contiguous()?;
-    if !(src.layout().start_offset() * size).is_multiple_of(4) {
-        crate::bail!("copy_rows' source starts mid-word");
+    if !(src.layout().start_offset() * size).is_multiple_of(unit) {
+        crate::bail!("copy_rows' source starts mid-unit");
     }
     let (sb, db, ib) = (
         bound(&src, src.dtype())?,
         bound(dst, dst.dtype())?,
         bound(&indices.contiguous()?, DType::U32)?,
     );
-    let words = |at: usize| at * size / 4;
+    let words = |at: usize| at * size / unit;
     let device = dst.device().as_vulkan_device()?.clone();
     device
         .context
         .record(|r| {
             r.copy_rows(&inference_vulkan::CopyRows {
                 rows,
-                row_words: row_elems * size / 4,
+                row_words: row_elems * size / unit,
+                halves: unit == 2,
                 src: (&sb.0, words(sb.1)),
                 dst: (&db.0, words(db.1)),
                 indices: (&ib.0, ib.1),
@@ -3040,10 +3056,7 @@ pub(crate) fn paged_cache_write(
     let shape = cache_shape(key_cache, value_cache, key.dim(2)?)?;
     let tokens = key.dim(0)?;
     let f32 = DType::F32;
-    let (k, v) = (
-        bound(&key.contiguous()?, f32)?,
-        bound(&value.contiguous()?, f32)?,
-    );
+    let (k, v) = (bound(&widened(key)?, f32)?, bound(&widened(value)?, f32)?);
     let (kc, vc) = (
         bound(key_cache, key_cache.dtype())?,
         bound(value_cache, value_cache.dtype())?,
@@ -3316,7 +3329,7 @@ fn paged_prefill_in_pieces(
         .to_dtype(DType::U32)?
         .contiguous()?;
     let (q, kc, vc, tb) = (
-        bound(&op.q.contiguous()?, f32)?,
+        bound(&widened(op.q)?, f32)?,
         bound(op.key_cache, op.key_cache.dtype())?,
         bound(op.value_cache, op.value_cache.dtype())?,
         bound(&table, DType::U32)?,
@@ -3421,7 +3434,7 @@ fn paged_prefill_in_pieces(
         .context
         .record(|r| unrotate(r, &shape, &out.buffer, count))
         .map_err(vk_err)?;
-    Ok(tensor_of(out, (rows, heads, head_size)))
+    tensor_of(out, (rows, heads, head_size)).to_dtype(op.q.dtype())
 }
 
 pub(crate) fn penalize(
@@ -3631,7 +3644,7 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
     };
     let (tables, lens) = (on_device(op.block_tables)?, on_device(op.context_lens)?);
     let (q, kc, vc) = (
-        bound(&op.q.contiguous()?, f32)?,
+        bound(&widened(op.q)?, f32)?,
         bound(op.key_cache, op.key_cache.dtype())?,
         bound(op.value_cache, op.value_cache.dtype())?,
     );
@@ -3673,7 +3686,7 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
             unrotate(r, &shape, &out.buffer, count)
         })
         .map_err(vk_err)?;
-    Ok(tensor_of(out, (seqs, heads, head_size)))
+    tensor_of(out, (seqs, heads, head_size)).to_dtype(op.q.dtype())
 }
 
 // the stride between batches of a matmul operand whose batch dims (all but its last two) collapse into one
@@ -4940,13 +4953,19 @@ mod tests {
         Ok(())
     }
 
-    // rows copied into the slots u32 indices name on the device, in place, f32 and bf16 alike, as slice_set does
+    // rows copied into the slots u32 indices name on the device, in place, f32 and bf16 alike, as slice_set does; bf16
+    // rows of an odd count of values (one a slot: neighbours share a word) too
     #[test]
     fn vulkan_copies_rows_to_indexed_slots() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
-        for dtype in [DType::F32, DType::BF16] {
-            let dst = Tensor::randn(0f32, 1., (6, 3, 4), &Device::Cpu)?.to_dtype(dtype)?;
-            let src = Tensor::randn(0f32, 1., (2, 3, 4), &Device::Cpu)?.to_dtype(dtype)?;
+        for (dtype, row) in [
+            (DType::F32, (3, 4)),
+            (DType::BF16, (3, 4)),
+            (DType::BF16, (1, 1)),
+            (DType::BF16, (3, 1)),
+        ] {
+            let dst = Tensor::randn(0f32, 1., (6, row.0, row.1), &Device::Cpu)?.to_dtype(dtype)?;
+            let src = Tensor::randn(0f32, 1., (2, row.0, row.1), &Device::Cpu)?.to_dtype(dtype)?;
             let on = dst.to_device(&vk)?;
             crate::vulkan::copy_rows(
                 &src.to_device(&vk)?,
@@ -4959,7 +4978,7 @@ mod tests {
             assert_eq!(
                 on.to_dtype(DType::F32)?.to_vec3::<f32>()?,
                 want.to_dtype(DType::F32)?.to_vec3::<f32>()?,
-                "{dtype:?}"
+                "{dtype:?} {row:?}"
             );
         }
         Ok(())

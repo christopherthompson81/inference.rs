@@ -52,13 +52,14 @@ pub struct PagedKvLayout {
 const QUANT_PREFIX: char = 'q';
 const KV_SEPARATOR: char = '/';
 
-/// The activation dtype an unquantized cache takes its element type from: Vulkan's f32 activations keep the cache in
-/// f16, half the memory a context takes, as do CUDA's for a model with residual activations (in their scope: its
-/// prompts run on fattn, which reads half caches; other f32 models' paths read an f32 cache).
+/// The activation dtype an unquantized cache takes its element type from: Vulkan's f32 and bf16 activations keep the
+/// cache in f16 (its attention kernels read f16 caches), half an f32 context, as do CUDA's f32 ones for a model with
+/// residual activations (in their scope: its prompts run on fattn, which reads half caches; other f32 models' paths
+/// read an f32 cache).
 pub fn cache_activation_dtype(act_dtype: DType, device: &Device) -> DType {
     let half = device.is_vulkan()
         || device.is_cuda() && inference_tensor::residual::residual_activations();
-    if half && act_dtype == DType::F32 {
+    if half && act_dtype == DType::F32 || device.is_vulkan() && act_dtype == DType::BF16 {
         DType::F16
     } else {
         act_dtype

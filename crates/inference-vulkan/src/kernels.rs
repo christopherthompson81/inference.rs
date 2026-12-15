@@ -336,6 +336,7 @@ kernels! {
     qsa_keep_bits: QSA_KEEP_BITS, ops::QSA_KEEP_BITS_BINDINGS, ops::QSA_KEEP_BITS_PUSH_BYTES;
     qsa_decode_plan: QSA_DECODE_PLAN, ops::QSA_PLAN_BINDINGS, ops::QSA_PLAN_PUSH_BYTES;
     copy_rows: COPY_ROWS, ops::COPY_ROWS_BINDINGS, ops::COPY_ROWS_PUSH_BYTES;
+    copy_rows_halves: COPY_ROWS, ops::COPY_ROWS_BINDINGS, ops::COPY_ROWS_PUSH_BYTES, COPY_HALVES;
     paged_rows_write: PAGED_ROWS_WRITE, ops::ROWS_WRITE_BINDINGS, ops::ROWS_WRITE_PUSH_BYTES;
     paged_rows_write_bf16: PAGED_ROWS_WRITE_F32, ops::ROWS_WRITE_BINDINGS, ops::ROWS_WRITE_PUSH_BYTES;
     paged_rows_write_f16: PAGED_ROWS_WRITE_F32, ops::ROWS_WRITE_BINDINGS, ops::ROWS_WRITE_PUSH_BYTES, HALF_F16;
@@ -674,6 +675,8 @@ const CONVERT_PUSH_BYTES: u32 = 3 * 4;
 const CONVERT_BF16_PUSH_BYTES: u32 = 4 * 4;
 // the 16-bit float kernels' specialization constant: their values f16 rather than bf16
 const HALF_F16: u32 = 1;
+// copy_rows' HALVES
+const COPY_HALVES: u32 = 1;
 pub(crate) const CONVERT_THREADS: usize = 256;
 
 impl CoopKernels {

@@ -60,6 +60,9 @@ const STEPS_PER_TIE: usize = 50;
 const DECODED_PROMPT_LEN: usize = 4;
 const DECODED_STEPS: usize = 100;
 const VULKAN_DECODED_LOGPROB_TOLERANCE: f32 = 0.1;
+// mean |log-prob| difference of Vulkan's BF16 activations from its F32 ones on this checkpoint, which amplifies BF16
+// rounding: 0.60 measured, where CUDA's BF16 scores the same F32 run 0.47 off (median 0.27 and 0.20)
+const VULKAN_BF16_LOGPROB_ERROR: f32 = 0.75;
 // long enough past SPARSE_BUDGET that a prompt chunk gathers its rows' kept cells rather than masking the context
 const GATHERED_PREFILL_PROMPT_LEN: usize = 300;
 const DFLASH_TAPS: [usize; 2] = [1, 3];
@@ -1480,6 +1483,72 @@ async fn flash_next_vulkan_kv_on_host_decodes_as_in_vram() -> anyhow::Result<()>
             );
         }
     }
+    Ok(())
+}
+
+// On a discrete Vulkan GPU BF16 activations run every path F32 does (dense, masked and gathered prompts, decode steps,
+// the recurrent pool's one-value-a-slot state) and score the F32 run's log-probabilities within BF16's rounding.
+#[tokio::test]
+async fn flash_next_vulkan_bf16_scores_as_f32() -> anyhow::Result<()> {
+    let discrete = inference_tensor::Device::new_vulkan(0)
+        .is_ok_and(|device| inference_tensor::vulkan::is_discrete(&device));
+    if !cfg!(feature = "vulkan") || !discrete {
+        return Ok(());
+    }
+    let checkpoint = tiny_flash_next_shaped(SPARSE_BUDGET, false, &QWEN4_SHAPE)?;
+    // each prompt with the rows it scores through decode steps from, if any
+    let prompts = [
+        (long_prompt()[..SPARSE_BUDGET].to_vec(), None),
+        (long_prompt(), None),
+        (gathered_prefill_prompt(), None),
+        (long_prompt(), Some(DECODED_PROMPT_LEN)),
+    ];
+    let run = |dtype: ModelDType| {
+        let path = checkpoint.path().to_string_lossy().to_string();
+        let prompts = prompts.clone();
+        async move {
+            let model = TextModelBuilder::new(path)
+                .with_dtype(dtype)
+                .with_device("vulkan:0")
+                .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+                .build()
+                .await?;
+            let mut scores = Vec::new();
+            for (prompt, decode_from) in prompts {
+                let scored = model
+                    .prompt_logits(PromptLogitsRequest {
+                        reference: None,
+                        record_from: None,
+                        decode_from,
+                        model: None,
+                        prompt: PromptInput::Tokens(prompt),
+                        output: Default::default(),
+                        audio: Vec::new(),
+                    })
+                    .await?;
+                scores.extend(scored.token_logprobs.into_iter().flatten());
+            }
+            anyhow::Ok(scores)
+        }
+    };
+    let f32 = run(ModelDType::F32).await?;
+    let bf16 = run(ModelDType::BF16).await?;
+    anyhow::ensure!(
+        f32.len() == bf16.len(),
+        "{} against {} scores",
+        bf16.len(),
+        f32.len()
+    );
+    let mean_error = f32
+        .iter()
+        .zip(&bf16)
+        .map(|(a, b)| (a - b).abs())
+        .sum::<f32>()
+        / f32.len() as f32;
+    anyhow::ensure!(
+        mean_error <= VULKAN_BF16_LOGPROB_ERROR,
+        "BF16 scored the F32 run's log-probabilities {mean_error} off on average"
+    );
     Ok(())
 }
 

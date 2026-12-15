@@ -306,7 +306,8 @@ impl QsaIndexer {
             .to_dtype(dtype)?
             .reshape((1, 1, blocks, d))?;
         let rotation = rotation.to_dtype(dtype)?;
-        let pooled = crate::ops::rms_norm(&pooled, self.k_norm.weight(), self.k_norm.eps() as f32)?;
+        let k_norm = self.k_norm.weight().to_dtype(dtype)?;
+        let pooled = crate::ops::rms_norm(&pooled, &k_norm, self.k_norm.eps() as f32)?;
         let pooled = rope_prefix(
             &pooled,
             &(
@@ -738,7 +739,8 @@ fn scores_gemm(
         .to_dtype(DType::F32)?;
         let rows = q
             .narrow(0, seq * rows_per_seq, rows_per_seq)?
-            .reshape((rows_per_seq * heads, d))?;
+            .reshape((rows_per_seq * heads, d))?
+            .to_dtype(DType::F32)?;
         out.push(
             (rows
                 .matmul(&pooled.t()?)?

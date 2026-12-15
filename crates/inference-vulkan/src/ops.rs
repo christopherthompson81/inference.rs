@@ -325,10 +325,12 @@ pub struct QsaKeepBits<'a> {
 pub(crate) const QSA_KEEP_BITS_BINDINGS: usize = 2;
 pub(crate) const QSA_KEEP_BITS_PUSH_BYTES: u32 = 4 * 4;
 
-/// Rows of `row_words` 32-bit words from `src` into the rows of `dst` that `indices` names, one an index.
+/// Rows of `row_words` units from `src` into the rows of `dst` that `indices` names, one an index.
 pub struct CopyRows<'a> {
     pub rows: usize,
+    /// A row's units: 32-bit words, or 16-bit halves where `halves`.
     pub row_words: usize,
+    pub halves: bool,
     pub src: At<'a>,
     pub dst: At<'a>,
     pub indices: At<'a>,
@@ -795,7 +797,9 @@ impl Recorder<'_> {
         if count == 0 {
             return Ok(());
         }
-        if op.src.0.len() / 4 < op.src.1 + count || op.indices.0.len() / 4 < op.indices.1 + op.rows
+        let unit = if op.halves { 2 } else { 4 };
+        if op.src.0.len() / unit < op.src.1 + count
+            || op.indices.0.len() / 4 < op.indices.1 + op.rows
         {
             return Err(Error::Invalid(format!(
                 "a copy of {} rows of {} words",
@@ -805,7 +809,13 @@ impl Recorder<'_> {
         let bytes = words(&[op.rows, op.row_words, op.src.1, op.dst.1, op.indices.1])?;
         let groups = count.div_ceil(COPY_ROWS_THREADS);
         let groups_x = grid_x(groups);
-        self.context.kernels.copy_rows.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = if op.halves {
+            &kernels.copy_rows_halves
+        } else {
+            &kernels.copy_rows
+        };
+        pipeline.dispatch(
             self,
             &[op.src.0.buffer, op.dst.0.buffer, op.indices.0.buffer],
             &bytes,

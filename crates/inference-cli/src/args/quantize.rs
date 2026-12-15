@@ -108,6 +108,9 @@ pub struct KldOptions {
     /// path's kernels cost
     #[arg(long, requires = "resident", conflicts_with = "text")]
     pub decode: bool,
+    /// With `--resident`, the activation dtype to score in (`auto` is the engine's for the device)
+    #[arg(long, default_value = "auto", requires = "resident", value_parser = |s: &str| s.parse::<ModelDType>())]
+    pub dtype: ModelDType,
 }
 
 #[derive(Args, Clone)]

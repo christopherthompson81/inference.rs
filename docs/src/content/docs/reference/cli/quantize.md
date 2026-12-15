@@ -337,4 +337,5 @@ inference quantize kld [OPTIONS] --model-id <MODEL_ID> --kld-base <KLD_BASE>
 | `--pa-cache-type <CACHE_TYPE>` |  | With `--resident`, score through a paged KV cache of this storage (`q8`, `f8e4m3`, ...), sized for one chunk, to measure what the cache's quantization costs |
 | `--device <DEVICE>` |  | With `--resident`, the device to score on (`cuda:N`, `vulkan:N`, ...) [default: the best available] |
 | `--decode` | `false` | With `--resident`, score the base's rows through decode steps over a paged cache, each token fed one at a time as generation feeds its sampled ones (teacher forcing), instead of through one prompt pass: what the decode path's kernels cost |
+| `--dtype <DTYPE>` | `auto` | With `--resident`, the activation dtype to score in (`auto` is the engine's for the device) |
 
