@@ -215,3 +215,30 @@ host memory, alternated twice (`dec_text2.sh`, tok/s story / compiler): VRAM 122
 Where the plans stand (default, same desktop): Vulkan 212, CUDA 216. Left between them: the staged experts (~280 MiB)
 and F32 storage of unquantized layer tensors (~105 MiB). Free memory at the peak is lower on Vulkan (~0.7 against
 ~1.5 GiB): the arena grows into what the plan leaves while a block fits past `ROOM_MARGIN_BYTES`.
+
+## Run 10 - 2026-12-14 23:19
+
+Headroom: Vulkan's prompt peaks higher above load than CUDA's at equal settings (master f12c80e24, `serve_peak.sh`
+CHUNK 1024, default slots, 40K prompt): Vulkan 212 slots, +1,520 MiB, 14.8 s; CUDA 216 slots, +1,048 MiB, 14.8 s.
+
+Waiting for finished work before opening a block (probe, removed; up to N waits on the oldest batch, then grow): N =
+0, 2, 8, 64 gave peaks of +1,282 to +1,518 MiB, which is the spread of one build's runs. Growth is not the cause.
+
+Capping the arena (probe, removed): it holds 1.5 GiB after warmup and opens two more blocks (2.5 GiB) during the
+prompt. Capped at 2,048 MiB the prompt takes 16.9 s, at 1,536 22.8 s, at 1,024 27.3 s (uncapped 14.7 s): the prompt
+needs that memory to run at speed. Even capped at 1.5 GiB (no growth after load) VRAM still peaks ~1.3 GiB above load.
+
+## Run 11 - 2026-12-14 23:28
+
+What is live at the prompt's peak (probe logging each 32 MiB+ device buffer's creation, with frames, and its drop):
+live buffers +1,217 MiB over load, the new ones being the GDN recurrence's outputs (4 x 112 MiB), the decoder step's
+residual streams (4 x 96 MiB), a shared QKV/Z projection's (2 x 96 MiB) and the feed-forward's (3 x 40 MiB). Four at a
+time is Qwen4's four hyper-connection streams; each is F32 on Vulkan (`gdn_recurrence` and the rest allocate `count *
+4`), where CUDA holds them in BF16, half the size.
+
+So what separates the backends now comes from Vulkan's F32 activations (its kernels take F32), not from the allocator:
+- the prompt's working set, about twice CUDA's at the same chunk (~0.5 GiB here);
+- F32 storage of the file's unquantized layer tensors (~105 MiB);
+- and the staged experts (~280 MiB in the plan), which are the Vulkan offload's own design.
+Plans now differ by 4 slots (212 against 216) and the prompt is as fast. Narrowing further means F16/BF16
+activations on Vulkan: every kernel, a project of its own.
