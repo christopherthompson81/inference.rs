@@ -411,6 +411,18 @@ pub struct HyperInjectNorm<'a> {
     pub bf16: bool,
 }
 
+/// A MoE layer's route outputs summed by their weights: `y[row]` = sum over `j < k` of `weights[row, j] ys[row k + j]`,
+/// `ys` f32 `(rows k, hidden)`, `weights` f32 `(rows, k)`, `y` `(rows, hidden)` f32 or (`y_bf16`) bf16.
+pub struct MoeCombine<'a> {
+    pub rows: usize,
+    pub k: usize,
+    pub hidden: usize,
+    pub ys: At<'a>,
+    pub weights: At<'a>,
+    pub y: &'a Arc<Buffer>,
+    pub y_bf16: bool,
+}
+
 pub struct Hyper<'a> {
     pub op: HyperOp,
     pub rows: usize,
@@ -460,6 +472,7 @@ const EXACT_MIN_ROW_THREADS: usize = MatVecExact::MAX_ROWS;
 const EXACT_MAX_GROUP_ROWS: usize = EXACT_THREADS / EXACT_MIN_ROW_THREADS;
 
 pub(crate) const HYPER_BINDINGS: usize = 4;
+pub(crate) const MOE_COMBINE_PUSH_BYTES: u32 = 5 * 4;
 pub(crate) const HYPER_PUSH_BYTES: u32 = 10 * 4;
 pub(crate) const HYPER_INJECT_NORM_BINDINGS: usize = 6;
 pub(crate) const HYPER_INJECT_NORM_PUSH_BYTES: u32 = 7 * 4;
@@ -1130,6 +1143,46 @@ impl Recorder<'_> {
             &buffers.map(|b| b.buffer),
             &bytes,
             [op.streams as u32, op.rows as u32, 1],
+        );
+        for buffer in buffers {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn moe_combine(&self, op: &MoeCombine<'_>) -> Result<()> {
+        let count = op.rows * op.hidden;
+        let y_size = if op.y_bf16 { 2 } else { 4 };
+        if op.ys.0.len() / 4 < op.ys.1 + count * op.k
+            || op.weights.0.len() / 4 < op.weights.1 + op.rows * op.k
+            || op.y.len() / y_size < count
+        {
+            return Err(Error::Invalid(format!(
+                "a combine of {} rows' {} routes of {}",
+                op.rows, op.k, op.hidden
+            )));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        self.profile_shape(
+            || format!("rows={} k={} hidden={}", op.rows, op.k, op.hidden),
+            count * op.k,
+        );
+        let groups = count.div_ceil(INDEX_THREADS);
+        let groups_x = grid_x(groups);
+        let kernels = &self.context.kernels;
+        let pipeline = if op.y_bf16 {
+            &kernels.moe_combine_bf16
+        } else {
+            &kernels.moe_combine
+        };
+        let buffers = [op.ys.0, op.weights.0, op.y];
+        pipeline.dispatch(
+            self,
+            &buffers.map(|b| b.buffer),
+            &words(&[op.rows, op.k, op.hidden, op.ys.1, op.weights.1])?,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
         );
         for buffer in buffers {
             self.retain(buffer.clone());

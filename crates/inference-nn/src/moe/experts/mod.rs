@@ -252,6 +252,18 @@ impl VulkanExperts {
             Some(scales) => (weights * route_scales(scales)?.reshape((tokens, 1, k))?)?,
             None => weights,
         };
+        if matches!(
+            forward.original_dtype,
+            inference_tensor::DType::F32 | inference_tensor::DType::BF16
+        ) {
+            let weights = weights.reshape((tokens, k))?.contiguous()?;
+            return inference_tensor::vulkan::moe_combine(
+                &ys.contiguous()?,
+                &weights,
+                forward.original_dtype,
+            )?
+            .reshape(forward.shape.flat());
+        }
         weights
             .matmul(&ys.reshape((tokens, k, ys.dim(1)?))?)?
             .reshape(forward.shape.flat())?

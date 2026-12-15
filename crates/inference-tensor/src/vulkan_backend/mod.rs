@@ -2268,6 +2268,38 @@ fn mat_vec_exact_with(
     Ok(Some((shaped(out, rows), y2)))
 }
 
+pub(crate) fn moe_combine(ys: &Tensor, weights: &Tensor, dtype: DType) -> Result<Tensor> {
+    let (rows, k) = weights.dims2()?;
+    let (slots, hidden) = ys.dims2()?;
+    if slots != rows * k || !matches!(dtype, DType::F32 | DType::BF16) {
+        crate::bail!("a {dtype:?} combine of {slots} routes by ({rows}, {k}) weights");
+    }
+    let (yb, wb) = (bound(ys, DType::F32)?, bound(weights, DType::F32)?);
+    let device = ys.device().as_vulkan_device()?.clone();
+    let count = rows * hidden;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
+        device: device.clone(),
+        count,
+        dtype,
+    };
+    device
+        .context
+        .record(|r| {
+            r.moe_combine(&inference_vulkan::MoeCombine {
+                rows,
+                k,
+                hidden,
+                ys: (&yb.0, yb.1),
+                weights: (&wb.0, wb.1),
+                y: &out.buffer,
+                y_bf16: dtype == DType::BF16,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(tensor_of(out, (rows, hidden)))
+}
+
 pub(crate) fn hyper(
     op: crate::vulkan::HyperOp,
     a: &Tensor,
@@ -4018,6 +4050,15 @@ impl BackendStorage for VulkanStorage {
                         .map_err(vk_err)?;
                     return Ok(out);
                 }
+                (DType::BF16, DType::F16) | (DType::F16, DType::BF16) => {
+                    let out = self.empty(count, dtype)?;
+                    let to = half_of(dtype).expect("a 16-bit float");
+                    self.device
+                        .context
+                        .record(|r| r.convert_other_half(at, count, &out.buffer, to))
+                        .map_err(vk_err)?;
+                    return Ok(out);
+                }
                 (DType::F16, DType::F32) => {
                     let out = self.empty(count, dtype)?;
                     self.device
@@ -4835,7 +4876,7 @@ mod tests {
         Ok(())
     }
 
-    // f16 and f32 convert on the device as the CPU converts them: an odd count, and from a slice's offset
+    // f16, bf16 and f32 convert on the device as the CPU converts them: an odd count, and from a slice's offset
     #[test]
     fn vulkan_half_conversions_match_the_cpu() -> Result<()> {
         use crate::IndexOp;
@@ -4851,6 +4892,20 @@ mod tests {
             assert_eq!(
                 wide.to_vec1::<f32>()?,
                 want.to_dtype(DType::F32)?.to_vec1::<f32>()?
+            );
+            // between the 16-bit floats directly, rounding as through f32
+            let (bf16, want_bf16) = (gpu.to_dtype(DType::BF16)?, cpu.to_dtype(DType::BF16)?);
+            assert_eq!(
+                bf16.to_dtype(DType::F16)?.to_vec1::<half::f16>()?,
+                want_bf16.to_dtype(DType::F16)?.to_vec1::<half::f16>()?
+            );
+            assert_eq!(
+                half.i(1..)?
+                    .to_dtype(DType::BF16)?
+                    .to_vec1::<half::bf16>()?,
+                want.i(1..)?
+                    .to_dtype(DType::BF16)?
+                    .to_vec1::<half::bf16>()?
             );
         }
         Ok(())
@@ -4991,6 +5046,34 @@ mod tests {
                     });
                     assert_eq!(wide?, narrow?, "{dtype:?} {} routes", ids.len());
                 }
+            }
+        }
+        Ok(())
+    }
+
+    // a MoE combine's weighted sums of each row's routes against the CPU's, f32 and bf16 out: one decode row and a
+    // prompt's rows, a width off the workgroup's
+    #[test]
+    fn vulkan_moe_combine_sums_each_rows_routes() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        for (rows, k, hidden) in [(1usize, 8usize, 2048usize), (5, 3, 1001)] {
+            let ys = Tensor::randn(0f32, 1., (rows * k, hidden), &Device::Cpu)?;
+            let w = Tensor::rand(0f32, 1., (rows, k), &Device::Cpu)?;
+            let want = w
+                .reshape((rows, 1, k))?
+                .matmul(&ys.reshape((rows, k, hidden))?)?
+                .reshape((rows, hidden))?;
+            for dtype in [DType::F32, DType::BF16] {
+                let got =
+                    crate::vulkan::moe_combine(&ys.to_device(&vk)?, &w.to_device(&vk)?, dtype)?;
+                assert_eq!(got.dtype(), dtype);
+                let want = want.to_dtype(dtype)?.to_dtype(DType::F32)?;
+                let tolerance = if dtype == DType::F32 {
+                    DOT_TOLERANCE
+                } else {
+                    BF16_TOLERANCE
+                };
+                assert_close(&got.to_dtype(DType::F32)?, &want, tolerance)?;
             }
         }
         Ok(())

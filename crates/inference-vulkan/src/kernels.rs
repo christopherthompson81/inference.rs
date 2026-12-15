@@ -339,6 +339,8 @@ kernels! {
     qsa_gather_cached: QSA_GATHER_CACHED, ops::QSA_GATHER_CACHED_BINDINGS, ops::QSA_GATHER_PUSH_BYTES;
     qsa_cache_invalidate: QSA_CACHE_INVALIDATE, ops::QSA_INVALIDATE_BINDINGS, ops::QSA_INVALIDATE_PUSH_BYTES;
     hyper: HYPER, ops::HYPER_BINDINGS, ops::HYPER_PUSH_BYTES;
+    moe_combine: MOE_COMBINE, ops::BINDINGS, ops::MOE_COMBINE_PUSH_BYTES;
+    moe_combine_bf16: MOE_COMBINE, ops::BINDINGS, ops::MOE_COMBINE_PUSH_BYTES, ACT_BF16;
     hyper_bf16: HYPER, ops::HYPER_BINDINGS, ops::HYPER_PUSH_BYTES, ACT_BF16;
     hyper_inject_norm: HYPER_INJECT_NORM, ops::HYPER_INJECT_NORM_BINDINGS, ops::HYPER_INJECT_NORM_PUSH_BYTES;
     hyper_inject_norm_bf16: HYPER_INJECT_NORM, ops::HYPER_INJECT_NORM_BINDINGS, ops::HYPER_INJECT_NORM_PUSH_BYTES, ACT_BF16;
@@ -709,6 +711,10 @@ const HALF_F16: u32 = 1;
 // copy_rows' HALVES
 const COPY_HALVES: u32 = 1;
 pub(crate) const CONVERT_THREADS: usize = 256;
+// convert_bf16.comp's modes
+const CONVERT_NARROW: usize = 0;
+const CONVERT_WIDEN: usize = 1;
+const CONVERT_FROM_OTHER: usize = 2;
 
 impl CoopKernels {
     pub(crate) fn new(
@@ -1844,6 +1850,37 @@ impl Recorder<'_> {
         if count == 0 {
             return Ok(());
         }
+        let mode = if widen { CONVERT_WIDEN } else { CONVERT_NARROW };
+        self.convert_dispatch(src, count, dst, half, mode)
+    }
+
+    /// `count` 16-bit floats at `src` of the other kind as `to` into `dst` from its start, rounded as through f32.
+    pub fn convert_other_half(
+        &self,
+        src: crate::At<'_>,
+        count: usize,
+        dst: &Arc<Buffer>,
+        to: crate::Half,
+    ) -> Result<()> {
+        if src.0.len() / 2 < src.1 + count || dst.len() / 2 < count {
+            return Err(Error::Invalid(format!(
+                "a conversion of {count} values to {to:?}"
+            )));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        self.convert_dispatch(src, count, dst, to, CONVERT_FROM_OTHER)
+    }
+
+    fn convert_dispatch(
+        &self,
+        src: crate::At<'_>,
+        count: usize,
+        dst: &Arc<Buffer>,
+        half: crate::Half,
+        mode: usize,
+    ) -> Result<()> {
         let groups = count.div_ceil(CONVERT_THREADS);
         let groups_x = crate::ops::grid_x(groups);
         let pipeline = match half {
@@ -1853,7 +1890,7 @@ impl Recorder<'_> {
         pipeline.dispatch(
             self,
             &[src.0.buffer, dst.buffer],
-            &push_words(&[count, src.1, 0, usize::from(widen)])?,
+            &push_words(&[count, src.1, 0, mode])?,
             [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
         );
         self.retain(src.0.clone());

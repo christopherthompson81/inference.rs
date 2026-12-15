@@ -315,3 +315,22 @@ After: router 5.8 us, 8192 rows 56.1 us, 2048 rows 10.5 us. `dec_text2.sh` BF16 
 
 `vulkan_dot_matmul_rows_match_their_one_row_products` gained a k = 1001 case for the one-at-a-time loads. Break probe:
 b's lanes swapped fails it. (Swapping both operands' lanes alike passed, since the dot product is the same.)
+
+## Run 17 - 2026-12-15 07:54
+
+The converts left in Run 16's BF16 profile, ~32 a token, with two fixes:
+
+- BF16 to F16 (the indexer keys and the quantized cache's f16 rows) converted through f32, two dispatches. `convert_bf16.comp` gained a
+  mode reading the other 16-bit float (`convert_other_half`), rounding as through f32; `to_dtype` takes it for contiguous
+  BF16 <-> F16. Same text (41a9838d).
+- The MoE route combine ran an f32 `matmul_f32` (m=1 n=2048 k=8, ~2.3 us) then `convert_bf16` (~2.2 us) a layer. New
+  `moe_combine` (one thread a value, the k weighted route rows summed, f32 or bf16 stored) replaces both on Vulkan, for
+  F32 layers too: 2.5 us a layer. Same texts in both dtypes (the same sum order).
+
+`dec_text2.sh inference.bf15`, alternating: BF16 122.3 / 120.4 and 121.7 / 120.3, F32 122.0 / 119.4 and 122.4 / 121.5.
+BF16 decode is level with F32 on Qwen4-35B-A3B (Run 7: 88 against 122). Converts left ~12 a token, under 1% of GPU time:
+f16 cache rows (`convert_half_f16 > paged_rows_write`) and `convert_bf16 > map_bf16 > quantize_q8_1_bf16`.
+
+Tests: `vulkan_half_conversions_match_the_cpu` checks BF16 <-> F16 bitwise against the CPU (break probe: reading the
+source as this half fails it); `vulkan_moe_combine_sums_each_rows_routes` (f32 and bf16, decode and prompt rows; break
+probe: the bf16 sum scaled by 0.98 fails it). `--lint --vulkan` 186/186.
