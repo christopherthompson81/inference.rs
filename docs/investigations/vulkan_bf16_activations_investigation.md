@@ -195,3 +195,33 @@ Alternating pairs, same binary: F32 125.1 / 124.8 and 121.0 / 111.6, BF16 124.1 
 KLD against the Vulkan F32 base (Run 3's text): mean 0.00055, median 0.00012, p99 0.0040, same top 99.22%, PPL 8.4572
 (base 8.4336); the widening path was 0.00041 and CUDA BF16 0.00195. More values round to bf16 where they are made (the
 GLU's product, the norm's sum), still a quarter of CUDA's error.
+
+## Run 11 - 2026-12-15 06:01
+
+Qwen3.5-0.8B Q8_0 (GDN) on Run 10's binary, `small_gen.sh` (short decode / 2.9K-prompt decode, prompt tok/s):
+
+| | short | long | prompt |
+|---|---|---|---|
+| F32 | 502.5 | 498.8 | 28,304 |
+| BF16, Run 10 | 402.4 | 254.8 | 3,121 |
+
+The GDN cache's conv state takes the activation dtype, so a bf16 model's conv state is bf16 and the fused Vulkan conv
+(which wanted f32) declined, leaving the composite: 69K `copy_b16`, 63K `map_bf16`, 57K `rows_bf16` in a 5 s decode
+window. The recurrence and gated norm took f32 inputs, widened and narrowed around each.
+
+Changes, each an `ACT_BF16` twin of its SPIR-V:
+- conv step and prompt conv: x, weight, bias, the conv-state pool and out in bf16 (the pool's entries are inputs moved
+  as their bits, so a bf16 pool loses nothing the input had). Prompt 3,121 -> 25,777, decode 497.5 / 497.5.
+- recurrence: mixed, b, a and its output bf16; the state, a_log and dt_bias stay f32. The chunked prompt path (several
+  kernels) still reads f32, widened once a prompt (`GdnRecurrence::chunked`).
+- gated norm (and its int8-block build): x, gate, weight and out bf16, the values rounded to bf16 before they are
+  quantized, as `rms_norm_q8`'s.
+
+Tests: the conv, recurrence and gated-norm tests run bf16 against the CPU's f32 over the rounded inputs;
+`a_gated_norms_blocks_match_quantizing_its_output` checks the bf16 blocks byte for byte. Break probes fail each:
+zero bf16 store in the conv step, in the prompt conv, in the recurrence; no rounding before the norm's blocks.
+
+Alternating pairs: F32 495.0 / 497.5 and 510.2 / 500.0, BF16 500.0 / 496.3 and 500.0 / 498.8; prompt F32 27,760 /
+28,304, BF16 25,549 / 26,009 (8% behind: the chunked recurrence's widening and the prompt kernels not yet in bf16).
+Decode window converts 84.6K -> 3.5K. KLD from the Vulkan F32 base: mean 0.00124, median 0.00092, p99 0.0065, same
+top 97.93%, PPL 15.1059 (Run 6: Vulkan BF16 widening 0.00127, CUDA BF16 0.00123).

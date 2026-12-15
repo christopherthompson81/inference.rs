@@ -615,9 +615,9 @@ pub fn rope(
 }
 
 /// Gated DeltaNet's recurrence from the convolved `mixed` `(batch, seq, conv_dim)` (q and k `k_heads * head_k` each,
-/// then v), `b` and `a` `(batch, seq, v_heads)`, `a_log` and `dt_bias` `(v_heads,)`, all f32, over `state` `(batch,
-/// v_heads, head_k, head_v)` f32 key-major; value head h reads key head h % k_heads when `tiled`, else h / (v_heads /
-/// k_heads). `None` where the device has no kernel for the widths.
+/// then v), `b` and `a` `(batch, seq, v_heads)` (f32 or bf16, the output's dtype), `a_log` and `dt_bias` `(v_heads,)`
+/// f32, over `state` `(batch, v_heads, head_k, head_v)` f32 key-major; value head h reads key head h % k_heads when
+/// `tiled`, else h / (v_heads / k_heads). `None` where the device has no kernel for the widths.
 pub struct GdnRecurrence<'a> {
     pub mixed: &'a Tensor,
     pub b: &'a Tensor,
@@ -893,7 +893,8 @@ pub fn identity_u32(device: &crate::Device, n: usize) -> Result<Tensor> {
 }
 
 /// `seq` steps of Mamba's causal conv and SiLU: `x` `(batch, seq, channels)`, `weight` `(channels, kernel)`, `bias`
-/// `(channels,)`, f32; the pool `(rows, channels, kernel)` shifts in place at the u32 `slots` rows.
+/// `(channels,)`, in the pool's dtype (f32 or bf16); the pool `(rows, channels, kernel)` shifts in place at the u32
+/// `slots` rows.
 pub fn ssm_conv_step(
     x: &Tensor,
     weight: &Tensor,
@@ -977,8 +978,8 @@ pub fn short_conv_step(op: &ShortConvStep<'_>) -> Result<Tensor> {
     }
 }
 
-/// Mamba-2's gated RMSNorm, as `mamba_gated_rmsnorm_cuda` computes it: `x` and `gate` f32 `(.., width)`, `weight`
-/// `(width,)` f32, groups of `group_size` along the last dimension.
+/// Mamba-2's gated RMSNorm, as `mamba_gated_rmsnorm_cuda` computes it: `x` and `gate` `(.., width)`, `weight`
+/// `(width,)`, all f32 or all bf16 (the output's dtype), groups of `group_size` along the last dimension.
 pub fn gated_rmsnorm(
     x: &Tensor,
     gate: &Tensor,

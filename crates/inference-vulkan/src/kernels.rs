@@ -283,12 +283,15 @@ kernels! {
     matmul_f32_split_vec4: MATMUL_F32_SPLIT_VEC4, ops::BINDINGS, ops::MATMUL_PUSH_BYTES => resident;
     split_k_sum: SPLIT_K_SUM, SPLIT_K_SUM_BINDINGS, SPLIT_K_SUM_PUSH_BYTES;
     ssm_conv_step: SSM_CONV_STEP, ops::CONV_STEP_BINDINGS, ops::CONV_STEP_PUSH_BYTES;
+    ssm_conv_step_bf16: SSM_CONV_STEP, ops::CONV_STEP_BINDINGS, ops::CONV_STEP_PUSH_BYTES, ACT_BF16;
     ssm_conv_prompt: SSM_CONV_PROMPT, ops::CONV_STEP_BINDINGS, ops::CONV_STEP_PUSH_BYTES;
+    ssm_conv_prompt_bf16: SSM_CONV_PROMPT, ops::CONV_STEP_BINDINGS, ops::CONV_STEP_PUSH_BYTES, ACT_BF16;
     short_conv_step: SHORT_CONV_STEP, ops::CONV_STEP_BINDINGS, ops::SHORT_CONV_STEP_PUSH_BYTES;
     row_norm: ROW_NORM, ops::ROW_NORM_BINDINGS, ops::ROW_NORM_PUSH_BYTES;
     depth_mix: DEPTH_MIX, ops::DEPTH_MIX_BINDINGS, ops::DEPTH_MIX_PUSH_BYTES;
     ssm_scan_step: SSM_SCAN_STEP, ops::SCAN_STEP_BINDINGS, ops::SCAN_STEP_PUSH_BYTES;
     gdn_recurrence: GDN_RECURRENCE, ops::GDN_BINDINGS, ops::GDN_PUSH_BYTES;
+    gdn_recurrence_bf16: GDN_RECURRENCE, ops::GDN_BINDINGS, ops::GDN_PUSH_BYTES, ACT_BF16;
     rope: ROPE, ops::ROPE_BINDINGS, ops::ROPE_PUSH_BYTES;
     rope_bf16: ROPE, ops::ROPE_BINDINGS, ops::ROPE_PUSH_BYTES, ACT_BF16;
     qkv_norm_rope: QKV_NORM_ROPE, ops::QKV_NORM_ROPE_BINDINGS, ops::QKV_NORM_ROPE_PUSH_BYTES;
@@ -377,7 +380,9 @@ kernels! {
     flash_decode: FLASH_DECODE, ops::FLASH_BINDINGS, ops::FLASH_PUSH_BYTES;
     biased_decode: BIASED_DECODE, ops::FLASH_BINDINGS, ops::BIASED_DECODE_PUSH_BYTES;
     gated_rmsnorm: GATED_RMSNORM, ops::GATED_RMSNORM_BINDINGS, ops::GATED_RMSNORM_PUSH_BYTES;
+    gated_rmsnorm_bf16: GATED_RMSNORM, ops::GATED_RMSNORM_BINDINGS, ops::GATED_RMSNORM_PUSH_BYTES, ACT_BF16;
     gated_rmsnorm_q8: GATED_RMSNORM_Q8, ops::GATED_Q8_BINDINGS, ops::GATED_Q8_PUSH_BYTES;
+    gated_rmsnorm_q8_bf16: GATED_RMSNORM_Q8, ops::GATED_Q8_BINDINGS, ops::GATED_Q8_PUSH_BYTES, ACT_BF16;
     paged_prefill: PAGED_PREFILL, ops::PAGED_PREFILL_BINDINGS, ops::PAGED_PREFILL_PUSH_BYTES;
     paged_prefill_f16: PAGED_PREFILL_F16, ops::PAGED_PREFILL_BINDINGS, ops::PAGED_PREFILL_PUSH_BYTES;
     ranked_topk: RANKED_TOPK, ops::RANKED_BINDINGS, ops::RANKED_PUSH_BYTES;
@@ -3066,7 +3071,7 @@ mod tests {
         Ok(())
     }
 
-    // the same for Mamba-2's gated RMS norm (a row of 8 groups of 512, Lightning's)
+    // the same for Mamba-2's gated RMS norm (a row of 8 groups of 512, Lightning's), and for its bf16 build
     #[test]
     fn a_gated_norms_blocks_match_quantizing_its_output() -> Result<()> {
         let Some(context) = context() else {
@@ -3087,53 +3092,69 @@ mod tests {
                 .map(|i| ((i * k % 101) as f32 - 50.0) / 13.0)
                 .collect()
         };
-        let (xs, gate, scale) = (
-            Arc::new(Buffer::with_f32(context.device(), &wave(37))?),
-            Arc::new(Buffer::with_f32(context.device(), &wave(53))?),
-            Arc::new(Buffer::with_f32(context.device(), &wave(7))?),
-        );
-        let normed = Arc::new(Buffer::new(context.device(), COLS * 4)?);
-        let (cached_y, apart_y) = (
-            Arc::new(Buffer::new(context.device(), ROWS * 4)?),
-            Arc::new(Buffer::new(context.device(), ROWS * 4)?),
-        );
-        let scratch = Arc::new(Buffer::new(
-            context.device(),
-            MatVec::scratch_bytes(1, COLS, false),
-        )?);
-        let op = |x, y| MatVec {
-            ty,
-            weights: &weights,
-            rows: ROWS,
-            cols: COLS,
-            x,
-            x_offset: 0,
-            y,
-            y_offset: 0,
-            x_rows: 1,
-            scratch: &scratch,
-            residual: false,
-            x_bf16: false,
-            y_bf16: false,
-        };
-        context.submit(|r| {
-            r.gated_rmsnorm(&crate::GatedRmsNorm {
-                rows: 1,
-                groups: GROUPS,
-                group_size: GROUP,
-                eps: 1e-5,
-                norm_first: false,
-                sigmoid: false,
-                x: (&xs, 0),
-                gate: (&gate, 0),
-                weight: (&scale, 0),
-                out: &normed,
+        for bf16 in [false, true] {
+            let size = if bf16 { 2 } else { 4 };
+            let upload = |values: &[f32]| -> Result<Arc<Buffer>> {
+                let bytes: Vec<u8> = if bf16 {
+                    values
+                        .iter()
+                        .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
+                        .collect()
+                } else {
+                    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+                };
+                Ok(Arc::new(Buffer::with_bytes(context.device(), &bytes)?))
+            };
+            let (xs, gate, scale) = (upload(&wave(37))?, upload(&wave(53))?, upload(&wave(7))?);
+            let normed = Arc::new(Buffer::new(context.device(), COLS * size)?);
+            let (cached_y, apart_y) = (
+                Arc::new(Buffer::new(context.device(), ROWS * size)?),
+                Arc::new(Buffer::new(context.device(), ROWS * size)?),
+            );
+            let scratch = Arc::new(Buffer::new(
+                context.device(),
+                MatVec::scratch_bytes(1, COLS, false),
+            )?);
+            let op = |x, y| MatVec {
+                ty,
+                weights: &weights,
+                rows: ROWS,
+                cols: COLS,
+                x,
+                x_offset: 0,
+                y,
+                y_offset: 0,
+                x_rows: 1,
+                scratch: &scratch,
+                residual: false,
+                x_bf16: bf16,
+                y_bf16: bf16,
+            };
+            context.submit(|r| {
+                r.gated_rmsnorm(&crate::GatedRmsNorm {
+                    rows: 1,
+                    groups: GROUPS,
+                    group_size: GROUP,
+                    eps: 1e-5,
+                    norm_first: false,
+                    sigmoid: false,
+                    x: (&xs, 0),
+                    gate: (&gate, 0),
+                    weight: (&scale, 0),
+                    out: &normed,
+                    bf16,
+                })?;
+                r.mat_vec(&op(&normed, &cached_y))
             })?;
-            r.mat_vec(&op(&normed, &cached_y))
-        })?;
-        let apart = Arc::new(Buffer::with_f32(context.device(), &normed.read_f32()?)?);
-        context.submit(|r| r.mat_vec(&op(&apart, &apart_y)))?;
-        assert_eq!(cached_y.read_f32()?, apart_y.read_f32()?);
+            let read = |buffer: &Buffer, count: usize| -> Result<Vec<u8>> {
+                let mut bytes = vec![0u8; count * size];
+                buffer.read_into(&mut bytes)?;
+                Ok(bytes)
+            };
+            let apart = Arc::new(Buffer::with_bytes(context.device(), &read(&normed, COLS)?)?);
+            context.submit(|r| r.mat_vec(&op(&apart, &apart_y)))?;
+            assert_eq!(read(&cached_y, ROWS)?, read(&apart_y, ROWS)?, "bf16 {bf16}");
+        }
         Ok(())
     }
 

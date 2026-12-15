@@ -1,9 +1,14 @@
 #version 450
 // `seq` steps of Mamba's causal conv on a conv-state pool, in place: batch row b shifts x[b, t] into the pool's row
 // slots[b] (pool f32 (rows, channels, kernel)) and writes silu(window . weight + bias) for each t; a slot past
-// i32::MAX marks a padding row, which writes 0 and leaves the pool.
+// i32::MAX marks a padding row, which writes 0 and leaves the pool. With ACT_BF16 every float buffer holds bf16.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
 
 layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const bool ACT_BF16 = false;
 
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 1) readonly buffer W { float weight[]; };
@@ -11,6 +16,21 @@ layout(std430, binding = 2) readonly buffer Bias { float bias[]; };
 layout(std430, binding = 3) buffer Pool { float pool[]; };
 layout(std430, binding = 4) readonly buffer Slots { uint slots[]; };
 layout(std430, binding = 5) writeonly buffer O { float o[]; };
+layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
+layout(std430, binding = 1) readonly buffer W16 { uint16_t weight16[]; };
+layout(std430, binding = 2) readonly buffer Bias16 { uint16_t bias16[]; };
+layout(std430, binding = 3) buffer Pool16 { uint16_t pool16[]; };
+layout(std430, binding = 5) writeonly buffer O16 { uint16_t o16[]; };
+
+#define LD(buf, buf16, i) (ACT_BF16 ? bf16_bits_to_f32(uint(buf16[i])) : buf[i])
+
+void store_o(uint i, float v) {
+    if (ACT_BF16) {
+        o16[i] = uint16_t(f32_to_bf16_bits(v));
+    } else {
+        o[i] = v;
+    }
+}
 
 layout(push_constant) uniform PushConstants {
     uint batch;
@@ -35,25 +55,36 @@ void main() {
         uint slot = slots[pc.slots_off + b];
         if (slot > PAD_SLOT) {
             for (uint t = 0; t < pc.seq; t++) {
-                o[(b * pc.seq + t) * pc.channels + ch] = 0.0;
+                store_o((b * pc.seq + t) * pc.channels + ch, 0.0);
             }
             continue;
         }
         uint w0 = pc.pool_off + (slot * pc.channels + ch) * pc.kernel;
         uint wt = pc.weight_off + ch * pc.kernel;
-        float b0 = pc.has_bias != 0 ? bias[pc.bias_off + ch] : 0.0;
+        float b0 = pc.has_bias != 0 ? LD(bias, bias16, pc.bias_off + ch) : 0.0;
         for (uint t = 0; t < pc.seq; t++) {
             uint at = (b * pc.seq + t) * pc.channels + ch;
             float sum = b0;
+            // bf16 values move through the pool as their bits
             for (uint j = 0; j + 1 < pc.kernel; j++) {
-                float v = pool[w0 + j + 1];
-                pool[w0 + j] = v;
-                sum += v * weight[wt + j];
+                float v;
+                if (ACT_BF16) {
+                    pool16[w0 + j] = pool16[w0 + j + 1];
+                    v = bf16_bits_to_f32(uint(pool16[w0 + j + 1]));
+                } else {
+                    v = pool[w0 + j + 1];
+                    pool[w0 + j] = v;
+                }
+                sum += v * LD(weight, weight16, wt + j);
             }
-            float xv = x[pc.x_off + at];
-            pool[w0 + pc.kernel - 1] = xv;
-            sum += xv * weight[wt + pc.kernel - 1];
-            o[at] = sum / (1.0 + exp(-sum));
+            float xv = LD(x, x16, pc.x_off + at);
+            if (ACT_BF16) {
+                pool16[w0 + pc.kernel - 1] = x16[pc.x_off + at];
+            } else {
+                pool[w0 + pc.kernel - 1] = xv;
+            }
+            sum += xv * LD(weight, weight16, wt + pc.kernel - 1);
+            store_o(at, sum / (1.0 + exp(-sum)));
         }
     }
 }

@@ -949,32 +949,41 @@ pub(crate) fn gdn_recurrence(
     let (batch, seq, conv_dim) = op.mixed.dims3()?;
     let (state_batch, v_heads, head_k, head_v) = op.state.dims4()?;
     let f32 = DType::F32;
+    // mixed, b and a in one activation dtype, the state and gate weights f32
+    let act = op.mixed.dtype();
     if state_batch != batch
         || !inference_vulkan::GdnRecurrence::supports(head_k, head_v)
         || op.b.dims3()? != (batch, seq, v_heads)
         || op.a.dims3()? != (batch, seq, v_heads)
-        || ![op.mixed, op.b, op.a, op.a_log, op.dt_bias, op.state]
+        || !matches!(act, DType::F32 | DType::BF16)
+        || [op.b, op.a].iter().any(|t| t.dtype() != act)
+        || [op.a_log, op.dt_bias, op.state]
             .iter()
-            .all(|t| t.dtype() == f32)
+            .any(|t| t.dtype() != f32)
     {
         return Ok(None);
     }
-    let [mixed, b, a, a_log, dt_bias, state] =
-        [op.mixed, op.b, op.a, op.a_log, op.dt_bias, op.state].map(|t| t.contiguous());
-    let [mixed, b, a, a_log, dt_bias, state] = [mixed?, b?, a?, a_log?, dt_bias?, state?];
-    let [mb, bb, ab, a_logb, dt_biasb, sb] =
-        [&mixed, &b, &a, &a_log, &dt_bias, &state].map(|t| bound(t, f32));
-    let [mb, bb, ab, a_logb, dt_biasb, sb] = [mb?, bb?, ab?, a_logb?, dt_biasb?, sb?];
+    // a chunked prompt's kernels read f32, widened once a prompt
+    let widen = act == DType::BF16 && inference_vulkan::GdnRecurrence::chunked(seq, head_k, head_v);
+    let io = if widen { f32 } else { act };
+    let [mixed, b, a] = [op.mixed, op.b, op.a].map(|t| t.to_dtype(io)?.contiguous());
+    let [mixed, b, a] = [mixed?, b?, a?];
+    let [a_log, dt_bias, state] = [op.a_log, op.dt_bias, op.state].map(|t| t.contiguous());
+    let [a_log, dt_bias, state] = [a_log?, dt_bias?, state?];
+    let [mb, bb, ab] = [&mixed, &b, &a].map(|t| bound(t, io));
+    let [mb, bb, ab] = [mb?, bb?, ab?];
+    let [a_logb, dt_biasb, sb] = [&a_log, &dt_bias, &state].map(|t| bound(t, f32));
+    let [a_logb, dt_biasb, sb] = [a_logb?, dt_biasb?, sb?];
     if [a_logb.1, dt_biasb.1] != [0; 2] {
         crate::bail!("the GDN recurrence reads a_log and dt_bias from their buffers' start");
     }
     let device = op.mixed.device().as_vulkan_device()?.clone();
-    let alloc = |count: usize| -> Result<VulkanStorage> {
+    let alloc = |count: usize, dtype: DType| -> Result<VulkanStorage> {
         Ok(VulkanStorage {
-            buffer: Arc::new(device.buffer(count * 4)?),
+            buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
             device: device.clone(),
             count,
-            dtype: f32,
+            dtype,
         })
     };
     // in place only where the caller's tensor is itself the contiguous state, so the write lands in its storage
@@ -982,9 +991,9 @@ pub(crate) fn gdn_recurrence(
     let state_out = if in_place {
         None
     } else {
-        Some(alloc(state.elem_count())?)
+        Some(alloc(state.elem_count(), f32)?)
     };
-    let out = alloc(batch * seq * v_heads * head_v)?;
+    let out = alloc(batch * seq * v_heads * head_v, io)?;
     device
         .context
         .record(|r| {
@@ -1010,6 +1019,7 @@ pub(crate) fn gdn_recurrence(
                     None => (&sb.0, sb.1),
                 },
                 out: &out.buffer,
+                bf16: io == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -1017,7 +1027,8 @@ pub(crate) fn gdn_recurrence(
         Some(fresh) => tensor_of(fresh, (batch, v_heads, head_k, head_v)),
         None => op.state.clone(),
     };
-    Ok(Some((tensor_of(out, (batch, seq, v_heads, head_v)), state)))
+    let out = tensor_of(out, (batch, seq, v_heads, head_v)).to_dtype(act)?;
+    Ok(Some((out, state)))
 }
 
 pub(crate) fn ssm_scan_step(step: &crate::vulkan::ScanStep<'_>) -> Result<Tensor> {
@@ -1094,21 +1105,22 @@ pub(crate) fn ssm_conv_step(
 ) -> Result<Tensor> {
     let (batch, seq, channels) = x.dims3()?;
     let kernel = weight.dim(1)?;
-    let f32 = DType::F32;
+    // every float operand the pool's dtype, f32 or bf16
+    let dtype = pool.dtype();
     let (xb, wb, pb, sb) = (
-        bound(x, f32)?,
-        bound(weight, f32)?,
-        bound(pool, f32)?,
+        bound(x, dtype)?,
+        bound(weight, dtype)?,
+        bound(pool, dtype)?,
         bound(slots, DType::U32)?,
     );
-    let bias = bias.map(|b| bound(b, f32)).transpose()?;
+    let bias = bias.map(|b| bound(b, dtype)).transpose()?;
     let device = x.device().as_vulkan_device()?.clone();
     let count = batch * seq * channels;
     let out = VulkanStorage {
-        buffer: Arc::new(device.buffer(count * 4)?),
+        buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
         device: device.clone(),
         count,
-        dtype: f32,
+        dtype,
     };
     device
         .context
@@ -1124,6 +1136,7 @@ pub(crate) fn ssm_conv_step(
                 pool: (&pb.0, pb.1),
                 slots: (&sb.0, sb.1),
                 out: &out.buffer,
+                bf16: dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -1567,16 +1580,21 @@ pub(crate) fn gated_rmsnorm(
             weight.dims()
         );
     }
-    let f32 = DType::F32;
+    // every operand x's dtype, f32 or bf16
+    let dtype = x.dtype();
     let (x, gate, weight) = (x.contiguous()?, gate.contiguous()?, weight.contiguous()?);
-    let (xb, gb, wb) = (bound(&x, f32)?, bound(&gate, f32)?, bound(&weight, f32)?);
+    let (xb, gb, wb) = (
+        bound(&x, dtype)?,
+        bound(&gate, dtype)?,
+        bound(&weight, dtype)?,
+    );
     let device = x.device().as_vulkan_device()?.clone();
     let count = x.elem_count();
     let out = VulkanStorage {
-        buffer: Arc::new(device.buffer(count * 4)?),
+        buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
         device: device.clone(),
         count,
-        dtype: f32,
+        dtype,
     };
     device
         .context
@@ -1592,6 +1610,7 @@ pub(crate) fn gated_rmsnorm(
                 gate: (&gb.0, gb.1),
                 weight: (&wb.0, wb.1),
                 out: &out.buffer,
+                bf16: dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;

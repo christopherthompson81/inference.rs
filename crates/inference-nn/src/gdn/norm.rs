@@ -73,10 +73,15 @@ impl RmsNormGated {
                 GdnOutputGate::Silu => inference_tensor::vulkan::GatedNorm::NormThenSilu,
                 GdnOutputGate::Sigmoid => inference_tensor::vulkan::GatedNorm::NormThenSigmoid,
             };
+            // f32 or bf16 throughout
+            let act = match x.dtype() {
+                DType::BF16 => DType::BF16,
+                _ => DType::F32,
+            };
             return inference_tensor::vulkan::gated_rmsnorm_in(
-                &x.to_dtype(DType::F32)?,
-                &gate.reshape(x.shape().clone())?.to_dtype(DType::F32)?,
-                &self.weight.to_dtype(DType::F32)?,
+                &x.to_dtype(act)?,
+                &gate.reshape(x.shape().clone())?.to_dtype(act)?,
+                &self.weight.to_dtype(act)?,
                 self.eps as f32,
                 self.weight.elem_count(),
                 order,
@@ -113,43 +118,51 @@ impl RmsNormGated {
 
 #[cfg(test)]
 mod vulkan_tests {
-    use inference_tensor::{Device, Result, Tensor};
+    use inference_tensor::{DType, Device, Result, Tensor};
 
     use super::{GdnOutputGate, RmsNormGated};
 
     // the one-pass Vulkan norm against the composite on the CPU: both gates, a decode row (whose norm also writes int8
-    // blocks for the next matvec), a prompt's rows, and a long prompt's head rows past one grid dimension; 16 heads of 128
+    // blocks for the next matvec), a prompt's rows, and a long prompt's head rows past one grid dimension; 16 heads of 128;
+    // bf16 too, against the CPU's f32 over its values, within a bf16 rounding of the largest output
     #[test]
     fn vulkan_gated_gdn_norm_matches_the_cpu() -> Result<()> {
         let Ok(vk) = Device::new_vulkan(0) else {
             return Ok(());
         };
         const TOLERANCE: f32 = 1e-5;
+        const BF16_STEP: f32 = 1.0 / 256.0;
         let cpu = Device::Cpu;
-        let weight = Tensor::randn(1f32, 0.1, 128, &cpu)?;
-        for gate in [GdnOutputGate::Silu, GdnOutputGate::Sigmoid] {
-            let norm = RmsNormGated {
-                weight: weight.clone(),
-                eps: 1e-6,
-                gate,
-            };
-            let on_vk = RmsNormGated {
-                weight: weight.to_device(&vk)?,
-                eps: 1e-6,
-                gate,
-            };
-            // 4200 tokens: 67,200 head rows
-            for rows in [1usize, 37, 4200] {
-                let x = Tensor::randn(0f32, 1.0, (rows, 16, 128), &cpu)?;
-                let g = Tensor::randn(0f32, 2.0, (rows, 16, 128), &cpu)?;
-                let want = norm.forward(&x, &g)?;
-                let got = on_vk.forward(&x.to_device(&vk)?, &g.to_device(&vk)?)?;
-                let diff = (got.to_device(&cpu)? - &want)?
-                    .abs()?
-                    .flatten_all()?
-                    .max(0)?
-                    .to_scalar::<f32>()?;
-                assert!(diff < TOLERANCE, "{gate:?} {rows} rows: {diff}");
+        for dtype in [DType::F32, DType::BF16] {
+            let rounded = |t: Tensor| t.to_dtype(dtype)?.to_dtype(DType::F32);
+            let weight = rounded(Tensor::randn(1f32, 0.1, 128, &cpu)?)?;
+            for gate in [GdnOutputGate::Silu, GdnOutputGate::Sigmoid] {
+                let norm = RmsNormGated {
+                    weight: weight.clone(),
+                    eps: 1e-6,
+                    gate,
+                };
+                let on_vk = RmsNormGated {
+                    weight: weight.to_dtype(dtype)?.to_device(&vk)?,
+                    eps: 1e-6,
+                    gate,
+                };
+                // 4200 tokens: 67,200 head rows
+                for rows in [1usize, 37, 4200] {
+                    let x = rounded(Tensor::randn(0f32, 1.0, (rows, 16, 128), &cpu)?)?;
+                    let g = rounded(Tensor::randn(0f32, 2.0, (rows, 16, 128), &cpu)?)?;
+                    let want = norm.forward(&x, &g)?;
+                    let on = |t: &Tensor| t.to_dtype(dtype)?.to_device(&vk);
+                    let got = on_vk.forward(&on(&x)?, &on(&g)?)?;
+                    assert_eq!(got.dtype(), dtype);
+                    let max = |t: &Tensor| t.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>();
+                    let diff = max(&(got.to_device(&cpu)?.to_dtype(DType::F32)? - &want)?)?;
+                    let tolerance = match dtype {
+                        DType::BF16 => TOLERANCE + max(&want)? * BF16_STEP,
+                        _ => TOLERANCE,
+                    };
+                    assert!(diff < tolerance, "{dtype:?} {gate:?} {rows} rows: {diff}");
+                }
             }
         }
         Ok(())

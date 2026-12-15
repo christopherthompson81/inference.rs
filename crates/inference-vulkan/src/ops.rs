@@ -1867,6 +1867,8 @@ pub struct ConvStep<'a> {
     pub pool: At<'a>,
     pub slots: At<'a>,
     pub out: &'a Arc<Buffer>,
+    /// x, the weight and bias, the pool and out hold bf16.
+    pub bf16: bool,
 }
 
 /// One decode step of a short causal conv with a residual on a conv-state pool, in place: `x` and `out` are `(batch,
@@ -1946,6 +1948,8 @@ pub struct GatedRmsNorm<'a> {
     pub gate: At<'a>,
     pub weight: At<'a>,
     pub out: &'a Arc<Buffer>,
+    /// x, gate, weight and out hold bf16.
+    pub bf16: bool,
 }
 
 /// `seq` steps of Mamba-2's selective scan on a state pool (`(rows, heads, head_dim, state)` f32, in place); `a`, `d`
@@ -1997,6 +2001,8 @@ pub struct GdnRecurrence<'a> {
     /// the advanced state: `state_in`'s own rows (in place) or a fresh buffer's
     pub state_out: At<'a>,
     pub out: &'a Arc<Buffer>,
+    /// mixed, b, a and out hold bf16 (not taken by a chunked prompt, see `chunked`).
+    pub bf16: bool,
 }
 
 /// Where a RoPE row's cos/sin come from.
@@ -2061,6 +2067,11 @@ impl GdnRecurrence<'_> {
     /// Whether the kernel takes heads of these widths.
     pub fn supports(head_k: usize, head_v: usize) -> bool {
         (1..=GDN_MAX_HEAD).contains(&head_k) && (1..=GDN_MAX_HEAD).contains(&head_v)
+    }
+
+    /// Whether a prompt of `seq` tokens runs in chunks (f32 inputs only) rather than token by token.
+    pub fn chunked(seq: usize, head_k: usize, head_v: usize) -> bool {
+        seq >= GDN_CHUNKED_MIN_SEQ && head_k == GDN_CHUNKED_HEAD && head_v == GDN_CHUNKED_HEAD
     }
 }
 
@@ -2135,14 +2146,23 @@ impl Recorder<'_> {
                 op.batch as u32,
             ];
             let kernels = &self.context.kernels;
-            kernels
-                .ssm_conv_prompt
-                .dispatch(self, &buffers.map(|b| b.buffer), &bytes, groups);
+            let pipeline = if op.bf16 {
+                &kernels.ssm_conv_prompt_bf16
+            } else {
+                &kernels.ssm_conv_prompt
+            };
+            pipeline.dispatch(self, &buffers.map(|b| b.buffer), &bytes, groups);
         } else {
             let groups = (op.batch * op.channels)
                 .div_ceil(INDEX_THREADS)
                 .min(MAX_GROUPS) as u32;
-            self.context.kernels.ssm_conv_step.dispatch(
+            let kernels = &self.context.kernels;
+            let pipeline = if op.bf16 {
+                &kernels.ssm_conv_step_bf16
+            } else {
+                &kernels.ssm_conv_step
+            };
+            pipeline.dispatch(
                 self,
                 &buffers.map(|b| b.buffer),
                 &bytes,
@@ -2293,12 +2313,13 @@ impl Recorder<'_> {
             let blocks = Arc::new(Buffer::new(op.out.device(), q8.bytes)?);
             bytes.extend(words(&[q8.s_off, mode, op.rows, q8.shift])?);
             let buffers = [op.x.0, op.gate.0, op.weight.0, op.out, &blocks, &blocks];
-            self.context.kernels.gated_rmsnorm_q8.dispatch(
-                self,
-                &buffers.map(|b| b.buffer),
-                &bytes,
-                grid,
-            );
+            let kernels = &self.context.kernels;
+            let pipeline = if op.bf16 {
+                &kernels.gated_rmsnorm_q8_bf16
+            } else {
+                &kernels.gated_rmsnorm_q8
+            };
+            pipeline.dispatch(self, &buffers.map(|b| b.buffer), &bytes, grid);
             self.context.remember_quantized(
                 op.out,
                 0,
@@ -2314,10 +2335,13 @@ impl Recorder<'_> {
         }
         bytes.extend(words(&[mode, op.rows])?);
         let buffers = [op.x.0, op.gate.0, op.weight.0, op.out];
-        self.context
-            .kernels
-            .gated_rmsnorm
-            .dispatch(self, &buffers.map(|b| b.buffer), &bytes, grid);
+        let kernels = &self.context.kernels;
+        let pipeline = if op.bf16 {
+            &kernels.gated_rmsnorm_bf16
+        } else {
+            &kernels.gated_rmsnorm
+        };
+        pipeline.dispatch(self, &buffers.map(|b| b.buffer), &bytes, grid);
         for buffer in buffers {
             self.retain(buffer.clone());
         }
@@ -2453,10 +2477,12 @@ impl Recorder<'_> {
         if op.batch == 0 || op.seq == 0 {
             return Ok(());
         }
-        if op.seq >= GDN_CHUNKED_MIN_SEQ
-            && op.head_k == GDN_CHUNKED_HEAD
-            && op.head_v == GDN_CHUNKED_HEAD
-        {
+        if GdnRecurrence::chunked(op.seq, op.head_k, op.head_v) {
+            if op.bf16 {
+                return Err(Error::Invalid(
+                    "a chunked GDN recurrence of bf16 inputs".into(),
+                ));
+            }
             return self.gdn_chunked(op);
         }
         let mut bytes = words(&[
@@ -2485,7 +2511,13 @@ impl Recorder<'_> {
             op.state_out.0,
             op.out,
         ];
-        self.context.kernels.gdn_recurrence.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = if op.bf16 {
+            &kernels.gdn_recurrence_bf16
+        } else {
+            &kernels.gdn_recurrence
+        };
+        pipeline.dispatch(
             self,
             &buffers.map(|b| b.buffer),
             &bytes,
