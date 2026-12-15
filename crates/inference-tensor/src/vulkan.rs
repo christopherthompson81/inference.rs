@@ -1538,7 +1538,8 @@ pub enum HyperOp {
     GatedAdd { hidden: usize },
 }
 
-/// A hyper-connection op over f32 Vulkan tensors (`a`, and `b`, `c` where the op reads them; any tensor otherwise).
+/// A hyper-connection op over f32 or bf16 Vulkan tensors, all of `a`'s dtype (`a`, and `b`, `c` where the op reads
+/// them; any tensor of that dtype otherwise).
 pub fn hyper(op: HyperOp, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "vulkan")]
     return crate::vulkan_backend::hyper(op, a, b, c);
@@ -1549,7 +1550,7 @@ pub fn hyper(op: HyperOp, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<Tensor> 
     }
 }
 
-/// A block's hyper-connection write-back fused with the next block's read norm, f32: `streams + output[.., h] *
+/// A block's hyper-connection write-back fused with the next block's read norm, f32 or bf16: `streams + output[.., h] *
 /// inject[.., s]` (the new streams, `(.., streams * hidden)`) and its RMS norm over each `hidden` slice times `scale`
 /// (`streams * hidden`). None where the shapes don't fit the fused kernel.
 pub fn hyper_inject_norm(

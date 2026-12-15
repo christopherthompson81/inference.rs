@@ -244,3 +244,33 @@ Break probes fail `bf16_matvecs_store_the_f32_sums_rounded` (zero mmq bf16 store
 Alternating pairs (prompt / long decode): F32 27,236 / 497.5 and 27,760 / 500.0; BF16 28,304 / 500.0 and 28,029 /
 498.8. The prompt is level now. KLD unchanged (mean 0.00124, same top 97.93%): the widening was exact, so reading bf16
 gives the kernels the same values. Qwen3-8B: BF16 124.7 / 115.3 and prompt 2,875, F32 123.9 / 123.7 and 2,913.
+
+## Run 13 - 2026-12-15 06:54
+
+Qwen4-35B-A3B UD-Q5_K_S offloaded, `dec_text2.sh` (two 1,000-token greedy decodes), Vulkan F32 122-123 tok/s
+throughout. BF16 on Run 12's binary: 88.4 / 87.2. Its profile against F32's, per layer-token (`moe_router_256`
+counts one): F32 runs `hyper_q8` 4, `hyper_inject_norm` 2, `hyper` 1.2; BF16 ran 20 `map_bf16` and 19
+`convert_bf16` instead, the hyper-connection kernels and their Qwen gate (`on_vulkan`) taking f32 only.
+
+| change | BF16 tok/s | converts a layer-token |
+|---|---|---|
+| Run 12 | 88.4 / 87.2 | 19 |
+| hyper kernels bf16 (`hyper`, `hyper_q8`, `hyper_inject_norm`; GatedAdd in the MoE) | 107.4 / 105.5 | 15 |
+| exact Q8_0 matvec bf16 (the hyper reads' mix-down and inject pair) | 112.3 / 110.3 | 4.9 |
+| joined router + shared-expert gate product in bf16 too | 118.0 / 113.6 | 3.8 |
+
+The hyper kernels round what they store before a later read uses it: `hyper_q8` quantizes the bf16 value it
+writes, `hyper_inject_norm` norms the streams as stored. The exact matvec reads four bf16 activations as a uvec2 at
+the vec4 offsets, summing in f32. The joined product was F32-only because `exact_f32_products` keeps f32 matmuls off
+matrix cores; a bf16 product runs the dot kernel either way, so joining changes no value, only dispatches (the 1-row
+gate alone took one workgroup, 6.4 us).
+
+Tests: `vulkan_hyper_ops_match_their_formulas`, `vulkan_hyper_inject_norm_matches_its_ops` and
+`vulkan_exact_q8_0_matvec_keeps_f32_activations` run bf16 against the f32 ops over rounded inputs;
+`a_maps_blocks_match_quantizing_its_output` checks the bf16 Mix's blocks byte for byte. Break probes fail them: no
+rounding before `hyper_q8`'s blocks, a zero bf16 streams store, swapped bf16 lanes in the exact matvec. The tiny
+Flash-Next check (`flash_next_vulkan_bf16_scores_as_f32`) reads a mean |log-prob| error of 0.609 (Run 8's widening
+path 0.599, CUDA BF16 0.470).
+
+Left on this model (3.8 converts a layer-token): the MoE router reads f32 logits and the expert matvecs take and give
+f32, so the gated shared-expert add runs in f32 with its operands widened and its sum narrowed.

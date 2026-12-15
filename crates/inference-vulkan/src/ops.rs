@@ -407,6 +407,8 @@ pub struct HyperInjectNorm<'a> {
     pub scale: At<'a>,
     pub streams_out: &'a Arc<Buffer>,
     pub normed: &'a Arc<Buffer>,
+    /// every operand bf16
+    pub bf16: bool,
 }
 
 pub struct Hyper<'a> {
@@ -416,6 +418,8 @@ pub struct Hyper<'a> {
     pub b: At<'a>,
     pub c: At<'a>,
     pub out: &'a Arc<Buffer>,
+    /// every operand bf16
+    pub bf16: bool,
 }
 
 /// `y[m] = W x[m]` for up to [`MatVecExact::MAX_ROWS`] f32 activation rows against a Q8_0 `rows x cols` weight, the
@@ -430,6 +434,8 @@ pub struct MatVecExact<'a> {
     pub y: &'a Arc<Buffer>,
     /// A second weight over the same activations, its rows and its own output, in the same dispatch.
     pub second: Option<ExactSecond<'a>>,
+    /// x and both outputs bf16
+    pub bf16: bool,
 }
 
 pub struct ExactSecond<'a> {
@@ -1001,11 +1007,13 @@ impl Recorder<'_> {
     }
 
     pub fn mat_vec_exact(&self, op: &MatVecExact<'_>) -> Result<()> {
-        self.mat_vec_exact_on(
-            &self.context.kernels.mat_vec_exact_q8_0,
-            EXACT_LANES_PER_BLOCK,
-            op,
-        )
+        let kernels = &self.context.kernels;
+        let pipeline = if op.bf16 {
+            &kernels.mat_vec_exact_q8_0_bf16
+        } else {
+            &kernels.mat_vec_exact_q8_0
+        };
+        self.mat_vec_exact_on(pipeline, EXACT_LANES_PER_BLOCK, op)
     }
 
     // `mat_vec_exact` on `pipeline`, a build of its shader taking a block in `lanes` threads (variants compare on it)
@@ -1093,7 +1101,13 @@ impl Recorder<'_> {
             op.streams_out,
             op.normed,
         ];
-        self.context.kernels.hyper_inject_norm.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = if op.bf16 {
+            &kernels.hyper_inject_norm_bf16
+        } else {
+            &kernels.hyper_inject_norm
+        };
+        pipeline.dispatch(
             self,
             &buffers.map(|b| b.buffer),
             &bytes,
@@ -1148,7 +1162,13 @@ impl Recorder<'_> {
             bytes.extend(words(&[q8.s_off, q8.shift])?);
             let buffers = [op.a.0, op.b.0, op.c.0, op.out, &blocks, &blocks];
             let threads = n;
-            self.context.kernels.hyper_q8.dispatch(
+            let kernels = &self.context.kernels;
+            let pipeline = if op.bf16 {
+                &kernels.hyper_q8_bf16
+            } else {
+                &kernels.hyper_q8
+            };
+            pipeline.dispatch(
                 self,
                 &buffers.map(|b| b.buffer),
                 &bytes,
@@ -1161,7 +1181,13 @@ impl Recorder<'_> {
             }
             return Ok(());
         }
-        self.context.kernels.hyper.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = if op.bf16 {
+            &kernels.hyper_bf16
+        } else {
+            &kernels.hyper
+        };
+        pipeline.dispatch(
             self,
             &[op.a.0.buffer, op.b.0.buffer, op.c.0.buffer, op.out.buffer],
             &bytes,

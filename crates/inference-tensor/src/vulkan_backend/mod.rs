@@ -2205,18 +2205,23 @@ fn mat_vec_exact_with(
     if x_rows == 0 || x_rows > inference_vulkan::MatVecExact::MAX_ROWS {
         return Ok(None);
     }
-    let xb = bound(&x.to_dtype(DType::F32)?.contiguous()?, DType::F32)?;
-    // the kernel reads the activations as vec4s
+    // bf16 activations and outputs stay bf16; anything else runs as f32
+    let dtype = match x.dtype() {
+        DType::BF16 => DType::BF16,
+        _ => DType::F32,
+    };
+    let xb = bound(&x.to_dtype(dtype)?.contiguous()?, dtype)?;
+    // the kernel reads the activations four at a time
     if !xb.1.is_multiple_of(4) {
         return Ok(None);
     }
     let device = x.device().as_vulkan_device()?.clone();
     let output = |rows: usize| -> Result<VulkanStorage> {
         Ok(VulkanStorage {
-            buffer: Arc::new(device.buffer(x_rows * rows * 4)?),
+            buffer: Arc::new(device.buffer(x_rows * rows * dtype.size_in_bytes())?),
             device: device.clone(),
             count: x_rows * rows,
-            dtype: DType::F32,
+            dtype,
         })
     };
     let out = output(rows)?;
@@ -2239,6 +2244,7 @@ fn mat_vec_exact_with(
                         inject_scale,
                     }
                 }),
+                bf16: dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -2260,11 +2266,12 @@ pub(crate) fn hyper(
     c: &Tensor,
 ) -> Result<Tensor> {
     use crate::vulkan::HyperOp as H;
-    let f32 = DType::F32;
+    // every operand a's dtype, f32 or bf16
+    let dtype = a.dtype();
     let (ab, bb, cb) = (
-        bound(&a.contiguous()?, f32)?,
-        bound(&b.contiguous()?, f32)?,
-        bound(&c.contiguous()?, f32)?,
+        bound(&a.contiguous()?, dtype)?,
+        bound(&b.contiguous()?, dtype)?,
+        bound(&c.contiguous()?, dtype)?,
     );
     let mut dims = a.dims().to_vec();
     let last = *dims
@@ -2296,10 +2303,10 @@ pub(crate) fn hyper(
     };
     let device = a.device().as_vulkan_device()?.clone();
     let out = VulkanStorage {
-        buffer: Arc::new(device.buffer(count * 4)?),
+        buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
         device: device.clone(),
         count,
-        dtype: f32,
+        dtype,
     };
     device
         .context
@@ -2326,6 +2333,7 @@ pub(crate) fn hyper(
                 b: (&bb.0, bb.1),
                 c: (&cb.0, cb.1),
                 out: &out.buffer,
+                bf16: dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -2339,7 +2347,8 @@ pub(crate) fn hyper_inject_norm(
     scale: &Tensor,
     eps: f32,
 ) -> Result<Option<(Tensor, Tensor)>> {
-    let f32 = DType::F32;
+    // every operand the streams' dtype, f32 or bf16
+    let dtype = streams.dtype();
     let dims = streams.dims().to_vec();
     let width = *dims
         .last()
@@ -2354,19 +2363,19 @@ pub(crate) fn hyper_inject_norm(
     }
     let rows = streams.elem_count() / width.max(1);
     let (sb, ob, ib, cb) = (
-        bound(&streams.contiguous()?, f32)?,
-        bound(&output.contiguous()?, f32)?,
-        bound(&inject.contiguous()?, f32)?,
-        bound(&scale.contiguous()?, f32)?,
+        bound(&streams.contiguous()?, dtype)?,
+        bound(&output.contiguous()?, dtype)?,
+        bound(&inject.contiguous()?, dtype)?,
+        bound(&scale.contiguous()?, dtype)?,
     );
     let device = streams.device().as_vulkan_device()?.clone();
     let count = streams.elem_count();
     let storage = || -> Result<VulkanStorage> {
         Ok(VulkanStorage {
-            buffer: Arc::new(device.buffer(count.max(1) * 4)?),
+            buffer: Arc::new(device.buffer(count.max(1) * dtype.size_in_bytes())?),
             device: device.clone(),
             count,
-            dtype: f32,
+            dtype,
         })
     };
     let (streams_out, normed) = (storage()?, storage()?);
@@ -2384,6 +2393,7 @@ pub(crate) fn hyper_inject_norm(
                 scale: (&cb.0, cb.1),
                 streams_out: &streams_out.buffer,
                 normed: &normed.buffer,
+                bf16: dtype == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -4635,6 +4645,8 @@ mod tests {
     const BF16_TOLERANCE: f32 = 8e-3;
     // a 2688-term dot product summed in another order
     const DOT_TOLERANCE: f32 = 1e-3;
+    // a value one bf16 rounding (half its 2^-8 step) plus f32 sums apart, relative
+    const BF16_ROUNDING: f32 = 1.0 / 128.0;
     // attention with f16 queries, keys, values and probabilities (f32 sums): unit-variance inputs land within ~1.5e-3
     const F16_ATTENTION_TOLERANCE: f32 = 4e-3;
     // a 2688-term dot product over activations rounded to int8 blocks, against the outputs' RMS: unit-normal weights
@@ -5189,34 +5201,53 @@ mod tests {
         Ok(())
     }
 
-    // the exact Q8_0 matvec against the dequantized weight in f32: a few rows and many, one activation row and eight
+    // the exact Q8_0 matvec against the dequantized weight in f32: a few rows and many, one activation row and eight; bf16
+    // activations too (bf16 out, within one rounding of the f32 product over the same values)
     #[test]
     fn vulkan_exact_q8_0_matvec_keeps_f32_activations() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         // long rows a workgroup each; short ones (8 blocks, 1 block) 8 and 32 to a workgroup, summed within a subgroup,
         // 7 and 259 leaving the last part empty
         for (cols, rows_list) in [(8192, [4usize, 256]), (256, [7, 259]), (32, [7, 259])] {
-            exact_cases(&vk, cols, &rows_list)?;
+            for (dtype, tolerance) in [(DType::F32, DOT_TOLERANCE), (DType::BF16, BF16_ROUNDING)] {
+                exact_cases(&vk, cols, &rows_list, dtype, tolerance)?;
+            }
         }
         Ok(())
     }
 
-    fn exact_cases(vk: &Device, cols: usize, rows_list: &[usize]) -> Result<()> {
+    fn exact_cases(
+        vk: &Device,
+        cols: usize,
+        rows_list: &[usize],
+        dtype: DType,
+        tolerance: f32,
+    ) -> Result<()> {
         const INJECT_SCALE: f32 = 0.25;
         use crate::quantized::{GgmlDType, QTensor};
         use crate::vulkan::{BlockKind, BlockWeight};
         let vk = vk.clone();
+        let activations = |x_rows: usize| -> Result<Tensor> {
+            Tensor::randn(0f32, 1., (x_rows, cols), &Device::Cpu)?
+                .to_dtype(dtype)?
+                .to_dtype(DType::F32)
+        };
+        let on = |x: &Tensor| x.to_device(&vk)?.to_dtype(dtype);
+        let check = |got: &Tensor, want: &Tensor| {
+            assert_eq!(got.dtype(), dtype);
+            assert_close(&got.to_dtype(DType::F32)?, want, tolerance)
+        };
         for &rows in rows_list {
             let w = Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?;
             let q = QTensor::quantize(&w, GgmlDType::Q8_0)?;
             let weight = BlockWeight::new(&vk, BlockKind::Q8_0, (1, rows, cols), &q.data()?)?;
             let dense = q.dequantize(&Device::Cpu)?;
             for x_rows in [1usize, 8] {
-                let x = Tensor::randn(0f32, 1., (x_rows, cols), &Device::Cpu)?;
+                let x = activations(x_rows)?;
                 let got = weight
-                    .mat_vec_exact(&x.to_device(&vk)?)?
+                    .mat_vec_exact(&on(&x)?)?
                     .expect("Q8_0 takes the exact matvec");
-                assert_close(&got, &x.matmul(&dense.t()?)?, DOT_TOLERANCE)?;
+                check(&got, &x.matmul(&dense.t()?)?)?;
             }
         }
         // a hyper-connection read's pair, 256 and 4 rows over one input in one dispatch: each its own product, the
@@ -5232,36 +5263,54 @@ mod tests {
         let [first, second] = weights;
         let ((first, first_dense), (second, second_dense)) = (first?, second?);
         for x_rows in [1usize, 8] {
-            let x = Tensor::randn(0f32, 1., (x_rows, cols), &Device::Cpu)?;
+            let x = activations(x_rows)?;
             let (y1, y2) = first
-                .mat_vec_exact_pair(&second, None, &x.to_device(&vk)?)?
+                .mat_vec_exact_pair(&second, None, &on(&x)?)?
                 .expect("two Q8_0 weights take the paired matvec");
-            assert_close(&y1, &x.matmul(&first_dense.t()?)?, DOT_TOLERANCE)?;
+            check(&y1, &x.matmul(&first_dense.t()?)?)?;
             let want = x.matmul(&second_dense.t()?)?;
-            assert_close(&y2, &want, DOT_TOLERANCE)?;
+            check(&y2, &want)?;
             let (_, weights) = first
-                .mat_vec_exact_pair(&second, Some(INJECT_SCALE), &x.to_device(&vk)?)?
+                .mat_vec_exact_pair(&second, Some(INJECT_SCALE), &on(&x)?)?
                 .expect("two Q8_0 weights take the paired matvec");
             let want = (crate::nn::ops::sigmoid(&(want * f64::from(INJECT_SCALE))?)? * 2.0)?;
-            assert_close(&weights, &want, DOT_TOLERANCE)?;
+            check(&weights, &want)?;
         }
         Ok(())
     }
 
-    // the fused hyper-connection ops against the tensor ops they stand for: 4 streams of 96, 3 rows
+    // the fused hyper-connection ops against the tensor ops they stand for: 4 streams of 96, 3 rows; in bf16 too,
+    // against the f32 ops over the rounded inputs, within one bf16 rounding
     #[test]
     fn vulkan_hyper_ops_match_their_formulas() -> Result<()> {
-        use crate::vulkan::{HyperOp, hyper};
         let Some(vk) = device() else { return Ok(()) };
+        for (dtype, tolerance) in [(DType::F32, DOT_TOLERANCE), (DType::BF16, BF16_ROUNDING)] {
+            hyper_ops_match_their_formulas(&vk, dtype, tolerance)?;
+        }
+        Ok(())
+    }
+
+    fn hyper_ops_match_their_formulas(vk: &Device, dtype: DType, tolerance: f32) -> Result<()> {
+        use crate::vulkan::{HyperOp, hyper};
         let (rows, streams, hidden) = (3usize, 4usize, 96usize);
         let cpu = Device::Cpu;
-        let a = Tensor::randn(0f32, 1., (rows, streams * hidden), &cpu)?;
-        let b = Tensor::randn(0f32, 1., (rows, streams * hidden), &cpu)?;
-        let out = Tensor::randn(0f32, 1., (rows, hidden), &cpu)?;
-        let inject = Tensor::randn(0f32, 1., (rows, streams), &cpu)?;
-        let scale = Tensor::randn(1f32, 0.1, streams * hidden, &cpu)?;
-        let on = |t: &Tensor| t.to_device(&vk);
-        let check = |got: Tensor, want: Tensor| assert_close(&got, &want, DOT_TOLERANCE);
+        let randn = |mean: f32, shape: &[usize]| -> Result<Tensor> {
+            Tensor::randn(mean, 1f32, shape, &cpu)?
+                .to_dtype(dtype)?
+                .to_dtype(DType::F32)
+        };
+        let a = randn(0., &[rows, streams * hidden])?;
+        let b = randn(0., &[rows, streams * hidden])?;
+        let out = randn(0., &[rows, hidden])?;
+        let inject = randn(0., &[rows, streams])?;
+        let scale = Tensor::randn(1f32, 0.1, streams * hidden, &cpu)?
+            .to_dtype(dtype)?
+            .to_dtype(DType::F32)?;
+        let on = |t: &Tensor| t.to_device(vk)?.to_dtype(dtype);
+        let check = |got: Tensor, want: Tensor| {
+            assert_eq!(got.dtype(), dtype);
+            assert_close(&got.to_dtype(DType::F32)?, &want, tolerance)
+        };
         let sigmoid = |t: &Tensor| crate::nn::ops::sigmoid(t);
 
         let eps = 1e-6f32;
@@ -5321,43 +5370,46 @@ mod tests {
         let op = HyperOp::InjectAdd { streams, hidden };
         check(hyper(op, &on(&a)?, &on(&out)?, &on(&inject)?)?, want)?;
 
-        let gate = Tensor::randn(0f32, 1., rows, &cpu)?;
+        let gate = randn(0., &[rows])?;
         let want = (&out + out.broadcast_mul(&sigmoid(&gate)?.reshape((rows, 1))?)?)?;
         let op = HyperOp::GatedAdd { hidden };
         check(hyper(op, &on(&out)?, &on(&out)?, &on(&gate)?)?, want)
     }
 
     // the fused write-back and read norm against the two ops it replaces: 96 values a stream (one a thread), and 2,500
-    // (several a thread, the last pass partial)
+    // (several a thread, the last pass partial); f32 and bf16 (the norm over the streams as written)
     #[test]
     fn vulkan_hyper_inject_norm_matches_its_ops() -> Result<()> {
         use crate::vulkan::{HyperOp, hyper, hyper_inject_norm};
         let Some(vk) = device() else { return Ok(()) };
         let cpu = Device::Cpu;
         let eps = 1e-6f32;
-        for (rows, streams, hidden) in [(3usize, 4usize, 96usize), (2, 4, 2500)] {
-            let on = |t: Tensor| t.to_device(&vk);
-            let streams_in = on(Tensor::randn(0f32, 1., (rows, streams * hidden), &cpu)?)?;
-            let out = on(Tensor::randn(0f32, 1., (rows, hidden), &cpu)?)?;
-            let inject = on(Tensor::randn(0f32, 1., (rows, streams), &cpu)?)?;
-            let scale = on(Tensor::randn(1f32, 0.1, streams * hidden, &cpu)?)?;
-            let written = hyper(
-                HyperOp::InjectAdd { streams, hidden },
-                &streams_in,
-                &out,
-                &inject,
-            )?;
-            let op = HyperOp::GroupNorm {
-                group: hidden,
-                width: streams * hidden,
-                eps,
-            };
-            let normed = hyper(op, &written, &scale, &written)?;
-            let (got_written, got_normed) =
-                hyper_inject_norm(&streams_in, &out, &inject, &scale, eps)?
-                    .expect("the shapes fit the fused kernel");
-            assert_close(&got_written, &written, DOT_TOLERANCE)?;
-            assert_close(&got_normed, &normed, DOT_TOLERANCE)?;
+        for (dtype, tolerance) in [(DType::F32, DOT_TOLERANCE), (DType::BF16, BF16_ROUNDING)] {
+            for (rows, streams, hidden) in [(3usize, 4usize, 96usize), (2, 4, 2500)] {
+                let on = |t: Tensor| t.to_device(&vk)?.to_dtype(dtype);
+                let streams_in = on(Tensor::randn(0f32, 1., (rows, streams * hidden), &cpu)?)?;
+                let out = on(Tensor::randn(0f32, 1., (rows, hidden), &cpu)?)?;
+                let inject = on(Tensor::randn(0f32, 1., (rows, streams), &cpu)?)?;
+                let scale = on(Tensor::randn(1f32, 0.1, streams * hidden, &cpu)?)?;
+                let written = hyper(
+                    HyperOp::InjectAdd { streams, hidden },
+                    &streams_in,
+                    &out,
+                    &inject,
+                )?;
+                let op = HyperOp::GroupNorm {
+                    group: hidden,
+                    width: streams * hidden,
+                    eps,
+                };
+                let normed = hyper(op, &written, &scale, &written)?;
+                let (got_written, got_normed) =
+                    hyper_inject_norm(&streams_in, &out, &inject, &scale, eps)?
+                        .expect("the shapes fit the fused kernel");
+                let wide = |t: &Tensor| t.to_dtype(DType::F32);
+                assert_close(&wide(&got_written)?, &wide(&written)?, tolerance)?;
+                assert_close(&wide(&got_normed)?, &wide(&normed)?, tolerance)?;
+            }
         }
         Ok(())
     }

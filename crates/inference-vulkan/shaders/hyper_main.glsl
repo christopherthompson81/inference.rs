@@ -5,14 +5,24 @@
 // INJECT_ADD: a + b[row, h] * c[row, s] for every (row, s, h), a (rows, streams * hidden), b (rows, hidden), c (rows, streams);
 // GATED_ADD: a + sigmoid(c[row]) * b for a and b (rows, hidden), c (rows) (a MoE's gated shared expert).
 // Under Q8 (an elementwise mode, n a multiple of 32) a thread a value, also written as quantize_q8_1's int8 blocks for
-// the matvec that reads them (q8_lanes.glsl).
+// the matvec that reads them (q8_lanes.glsl). With ACT_BF16 every float buffer holds bf16, the blocks quantizing the
+// values as stored.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
 
 layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const bool ACT_BF16 = false;
 
 layout(std430, binding = 0) readonly buffer A { float a[]; };
 layout(std430, binding = 1) readonly buffer B { float b[]; };
 layout(std430, binding = 2) readonly buffer C { float c[]; };
 layout(std430, binding = 3) writeonly buffer O { float o[]; };
+layout(std430, binding = 0) readonly buffer A16 { uint16_t a16[]; };
+layout(std430, binding = 1) readonly buffer B16 { uint16_t b16[]; };
+layout(std430, binding = 2) readonly buffer C16 { uint16_t c16[]; };
+layout(std430, binding = 3) writeonly buffer O16 { uint16_t o16[]; };
 #ifdef Q8
 layout(std430, binding = 4) writeonly buffer Q { uint q[]; };
 layout(std430, binding = 5) writeonly buffer S { vec2 s[]; };
@@ -48,6 +58,31 @@ const uint THREADS = 256;
 
 shared float partial[THREADS];
 
+float ra(uint i) {
+    return ACT_BF16 ? bf16_bits_to_f32(uint(a16[i])) : a[i];
+}
+
+float rb(uint i) {
+    return ACT_BF16 ? bf16_bits_to_f32(uint(b16[i])) : b[i];
+}
+
+float rc(uint i) {
+    return ACT_BF16 ? bf16_bits_to_f32(uint(c16[i])) : c[i];
+}
+
+// the value as the output holds it
+float stored(float v) {
+    return ACT_BF16 ? bf16_bits_to_f32(f32_to_bf16_bits(v)) : v;
+}
+
+void store_o(uint i, float v) {
+    if (ACT_BF16) {
+        o16[i] = uint16_t(f32_to_bf16_bits(v));
+    } else {
+        o[i] = v;
+    }
+}
+
 float sigmoid(float x) {
     return 1.0 / (1.0 + exp(-x));
 }
@@ -60,24 +95,24 @@ float elem(uint i) {
         uint at = row * pc.streams * pc.hidden + h;
         float acc = 0.0;
         for (uint s = 0; s < pc.streams; s++) {
-            acc += sigmoid(a[pc.a_off + at + s * pc.hidden]) * b[pc.b_off + at + s * pc.hidden];
+            acc += sigmoid(ra(pc.a_off + at + s * pc.hidden)) * rb(pc.b_off + at + s * pc.hidden);
         }
         return acc / float(pc.streams);
     } else if (pc.mode == SCALED_SILU) {
-        float v = a[pc.a_off + i] * pc.scale;
+        float v = ra(pc.a_off + i) * pc.scale;
         return v / (1.0 + exp(-v));
     } else if (pc.mode == INJECT_WEIGHTS) {
-        return 2.0 * sigmoid(a[pc.a_off + i] * pc.scale);
+        return 2.0 * sigmoid(ra(pc.a_off + i) * pc.scale);
     } else if (pc.mode == GATED_ADD) {
         uint row = i / pc.hidden;
-        return a[pc.a_off + i] + sigmoid(c[pc.c_off + row]) * b[pc.b_off + i];
+        return ra(pc.a_off + i) + sigmoid(rc(pc.c_off + row)) * rb(pc.b_off + i);
     }
     uint width = pc.streams * pc.hidden;
     uint row = i / width;
     uint col = i - row * width;
     uint s = col / pc.hidden;
     uint h = col - s * pc.hidden;
-    return a[pc.a_off + i] + b[pc.b_off + row * pc.hidden + h] * c[pc.c_off + row * pc.streams + s];
+    return ra(pc.a_off + i) + rb(pc.b_off + row * pc.hidden + h) * rc(pc.c_off + row * pc.streams + s);
 }
 
 #ifdef Q8
@@ -86,9 +121,9 @@ float elem(uint i) {
 void main() {
     uint t = gl_GlobalInvocationID.x;
     bool live = t < pc.n;
-    float v = live ? elem(t) : 0.0;
+    float v = live ? stored(elem(t)) : 0.0;
     if (live) {
-        o[t] = v;
+        store_o(t, v);
     }
     store_q8(t, v, live);
 }
@@ -100,7 +135,7 @@ void main() {
         uint scale_base = gl_WorkGroupID.x * pc.group;
         float ss = 0.0;
         for (uint i = t; i < pc.group; i += THREADS) {
-            float v = a[pc.a_off + base + i];
+            float v = ra(pc.a_off + base + i);
             ss += v * v;
         }
         partial[t] = ss;
@@ -114,13 +149,13 @@ void main() {
         // `scale` carries eps here
         float inv = inversesqrt(partial[0] / float(pc.group) + pc.scale);
         for (uint i = t; i < pc.group; i += THREADS) {
-            o[base + i] = a[pc.a_off + base + i] * inv * b[pc.b_off + scale_base + i];
+            store_o(base + i, ra(pc.a_off + base + i) * inv * rb(pc.b_off + scale_base + i));
         }
         return;
     }
     uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * THREADS;
     if (i < pc.n) {
-        o[i] = elem(i);
+        store_o(i, elem(i));
     }
 }
 #endif

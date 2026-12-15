@@ -337,15 +337,19 @@ kernels! {
     qsa_gather_cached: QSA_GATHER_CACHED, ops::QSA_GATHER_CACHED_BINDINGS, ops::QSA_GATHER_PUSH_BYTES;
     qsa_cache_invalidate: QSA_CACHE_INVALIDATE, ops::QSA_INVALIDATE_BINDINGS, ops::QSA_INVALIDATE_PUSH_BYTES;
     hyper: HYPER, ops::HYPER_BINDINGS, ops::HYPER_PUSH_BYTES;
+    hyper_bf16: HYPER, ops::HYPER_BINDINGS, ops::HYPER_PUSH_BYTES, ACT_BF16;
     hyper_inject_norm: HYPER_INJECT_NORM, ops::HYPER_INJECT_NORM_BINDINGS, ops::HYPER_INJECT_NORM_PUSH_BYTES;
+    hyper_inject_norm_bf16: HYPER_INJECT_NORM, ops::HYPER_INJECT_NORM_BINDINGS, ops::HYPER_INJECT_NORM_PUSH_BYTES, ACT_BF16;
     gdn_chunk_inputs: GDN_CHUNK_INPUTS, ops::GDN_INPUTS_BINDINGS, ops::GDN_INPUTS_PUSH_BYTES;
     gdn_chunk_inputs_bf16: GDN_CHUNK_INPUTS, ops::GDN_INPUTS_BINDINGS, ops::GDN_INPUTS_PUSH_BYTES, ACT_BF16;
     gdn_chunk_prepare: GDN_CHUNK_PREPARE, ops::GDN_PREPARE_BINDINGS, ops::GDN_PREPARE_PUSH_BYTES;
     gdn_chunk_scan: GDN_CHUNK_SCAN, ops::GDN_SCAN_BINDINGS, ops::GDN_SCAN_PUSH_BYTES;
     gdn_chunk_scan_bf16: GDN_CHUNK_SCAN, ops::GDN_SCAN_BINDINGS, ops::GDN_SCAN_PUSH_BYTES, ACT_BF16;
     hyper_q8: HYPER_Q8, ops::HYPER_Q8_BINDINGS, ops::HYPER_Q8_PUSH_BYTES;
+    hyper_q8_bf16: HYPER_Q8, ops::HYPER_Q8_BINDINGS, ops::HYPER_Q8_PUSH_BYTES, ACT_BF16;
     rows_split: ROWS_SPLIT, ops::ROWS_SPLIT_BINDINGS, ops::ROWS_SPLIT_PUSH_BYTES;
     mat_vec_exact_q8_0: MAT_VEC_EXACT_Q8_0, ops::EXACT_BINDINGS, ops::EXACT_PUSH_BYTES;
+    mat_vec_exact_q8_0_bf16: MAT_VEC_EXACT_Q8_0, ops::EXACT_BINDINGS, ops::EXACT_PUSH_BYTES, ACT_BF16;
     qsa_select_cells: QSA_SELECT_CELLS, ops::QSA_SELECT_BINDINGS, ops::QSA_SELECT_PUSH_BYTES;
     kv_dequant_f16: KV_DEQUANT_F16, ops::KV_DEQUANT_BINDINGS, ops::KV_DEQUANT_PUSH_BYTES;
     qsa_scores_bf16: QSA_SCORES, ops::QSA_SCORES_BINDINGS, ops::QSA_SCORES_PUSH_BYTES;
@@ -3451,12 +3455,59 @@ mod tests {
                 b: (&xs, 0),
                 c: (&xs, 0),
                 out: &out,
+                bf16: false,
             })?;
             r.mat_vec(&op(&weights, &scratch, &out, &cached_y))
         })?;
         let apart = Arc::new(Buffer::with_f32(context.device(), &out.read_f32()?)?);
         context.submit(|r| r.mat_vec(&op(&weights, &scratch, &apart, &apart_y)))?;
         assert_eq!(cached_y.read_f32()?, apart_y.read_f32()?, "Mix");
+        // and in bf16, its blocks quantizing the values as stored
+        let bf16_bytes: Vec<u8> = a
+            .iter()
+            .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
+            .collect();
+        let xs16 = Arc::new(Buffer::with_bytes(context.device(), &bf16_bytes)?);
+        let out = Arc::new(Buffer::new(context.device(), X_ROWS * COLS * 2)?);
+        let (cached_y, apart_y) = (
+            Arc::new(Buffer::new(context.device(), X_ROWS * ROWS * 2)?),
+            Arc::new(Buffer::new(context.device(), X_ROWS * ROWS * 2)?),
+        );
+        let op16 = |x, y| MatVec {
+            x_bf16: true,
+            y_bf16: true,
+            ..op(&weights, &scratch, x, y)
+        };
+        context.submit(|r| {
+            r.hyper(&crate::Hyper {
+                op: crate::HyperOp::Mix {
+                    streams: 2,
+                    hidden: COLS,
+                },
+                rows: X_ROWS,
+                a: (&xs16, 0),
+                b: (&xs16, 0),
+                c: (&xs16, 0),
+                out: &out,
+                bf16: true,
+            })?;
+            r.mat_vec(&op16(&out, &cached_y))
+        })?;
+        let read = |buffer: &Buffer, count: usize| -> Result<Vec<u8>> {
+            let mut bytes = vec![0u8; count * 2];
+            buffer.read_into(&mut bytes)?;
+            Ok(bytes)
+        };
+        let apart = Arc::new(Buffer::with_bytes(
+            context.device(),
+            &read(&out, X_ROWS * COLS)?,
+        )?);
+        context.submit(|r| r.mat_vec(&op16(&apart, &apart_y)))?;
+        assert_eq!(
+            read(&cached_y, X_ROWS * ROWS)?,
+            read(&apart_y, X_ROWS * ROWS)?,
+            "bf16 Mix"
+        );
         Ok(())
     }
 
@@ -4116,6 +4167,7 @@ mod tests {
                     x: (&xs, x_at),
                     y,
                     second: None,
+                    bf16: false,
                 };
                 match build {
                     Some((lanes, pipeline)) => r.mat_vec_exact_on(pipeline, *lanes, &op),
@@ -7194,6 +7246,7 @@ mod tests {
                         x: (&xs, 0),
                         y: &y,
                         second: None,
+                        bf16: false,
                     },
                 )
             })?;
@@ -7396,6 +7449,7 @@ mod tests {
                     x: (&xs, x_at),
                     y,
                     second: None,
+                    bf16: false,
                 })
             };
             let as_bound: Vec<Arc<dyn Bound>> = weights

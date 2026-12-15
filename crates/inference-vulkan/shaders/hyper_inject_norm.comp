@@ -6,8 +6,14 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
 
 layout(local_size_x = 1024) in;
+
+// every float buffer bf16, the norm over the new streams as stored
+layout(constant_id = 0) const bool ACT_BF16 = false;
 
 layout(std430, binding = 0) readonly buffer A { float streams[]; };
 layout(std430, binding = 1) readonly buffer B { float block_out[]; };
@@ -15,6 +21,14 @@ layout(std430, binding = 2) readonly buffer C { float inject[]; };
 layout(std430, binding = 3) readonly buffer D { float scale[]; };
 layout(std430, binding = 4) writeonly buffer O { float streams_out[]; };
 layout(std430, binding = 5) writeonly buffer N { float normed[]; };
+layout(std430, binding = 0) readonly buffer A16 { uint16_t streams16[]; };
+layout(std430, binding = 1) readonly buffer B16 { uint16_t block_out16[]; };
+layout(std430, binding = 2) readonly buffer C16 { uint16_t inject16[]; };
+layout(std430, binding = 3) readonly buffer D16 { uint16_t scale16[]; };
+layout(std430, binding = 4) writeonly buffer O16 { uint16_t streams_out16[]; };
+layout(std430, binding = 5) writeonly buffer N16 { uint16_t normed16[]; };
+
+#define LD(buf, buf16, i) (ACT_BF16 ? bf16_bits_to_f32(uint(buf16[i])) : buf[i])
 
 layout(push_constant) uniform PushConstants {
     uint streams;
@@ -39,15 +53,22 @@ void main() {
     uint s = gl_WorkGroupID.x;
     uint row = gl_WorkGroupID.y;
     uint base = (row * pc.streams + s) * pc.hidden;
-    float w = inject[pc.c_off + row * pc.streams + s];
+    float w = LD(inject, inject16, pc.c_off + row * pc.streams + s);
     float v[VALS];
     float ss = 0.0;
     [[unroll]] for (uint j = 0; j < VALS; j++) {
         uint h = t + j * THREADS;
         v[j] = 0.0;
         if (h < pc.hidden) {
-            v[j] = streams[pc.a_off + base + h] + block_out[pc.b_off + row * pc.hidden + h] * w;
-            streams_out[base + h] = v[j];
+            v[j] = LD(streams, streams16, pc.a_off + base + h)
+                + LD(block_out, block_out16, pc.b_off + row * pc.hidden + h) * w;
+            if (ACT_BF16) {
+                // the norm reads the streams as stored
+                v[j] = bf16_bits_to_f32(f32_to_bf16_bits(v[j]));
+                streams_out16[base + h] = uint16_t(f32_to_bf16_bits(v[j]));
+            } else {
+                streams_out[base + h] = v[j];
+            }
             ss += v[j] * v[j];
         }
     }
@@ -64,7 +85,12 @@ void main() {
     [[unroll]] for (uint j = 0; j < VALS; j++) {
         uint h = t + j * THREADS;
         if (h < pc.hidden) {
-            normed[base + h] = v[j] * inv * scale[pc.d_off + s * pc.hidden + h];
+            float n = v[j] * inv * LD(scale, scale16, pc.d_off + s * pc.hidden + h);
+            if (ACT_BF16) {
+                normed16[base + h] = uint16_t(f32_to_bf16_bits(n));
+            } else {
+                normed[base + h] = n;
+            }
         }
     }
 }

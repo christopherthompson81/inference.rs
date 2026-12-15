@@ -17,7 +17,11 @@ pub(super) fn defers_write_back(streams: &Tensor) -> bool {
 }
 
 fn on_vulkan(x: &Tensor) -> bool {
-    x.device().is_vulkan() && x.dtype() == inference_tensor::DType::F32
+    x.device().is_vulkan()
+        && matches!(
+            x.dtype(),
+            inference_tensor::DType::F32 | inference_tensor::DType::BF16
+        )
 }
 
 fn vulkan(op: HyperOp, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<Tensor> {
