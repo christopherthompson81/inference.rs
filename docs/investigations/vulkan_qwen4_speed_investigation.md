@@ -3010,3 +3010,49 @@ CUDA BF16 (F32 refused: its recurrence kernels take f16/bf16)
 Q5_K's int8 build adds 0.0004 to master's, within one run's noise; the int8 activations as a whole sit nearer the
 cm2 base than CUDA does. That master's Q8_0 int8 alone moves Qwen4 by 0.0156 against cm2 is worth its own look
 (q8_1 activations a block against f16): not this change's.
+
+## Run 115 - 2026-12-15 14:06
+
+Run 114's 0.0156 (master's Q8_0 int8 against a cm2 base) measured int8 against f16 activations, not against the model.
+Earlier work this repeats in part: q8_1 activations cost Qwen3.8 27B ~0.0001-0.0009 (tqllm Run 15, exl3 Run 58);
+Qwen4's hyper-connection reads lost ~0.04 to q8_1 and 0.0135 to f16 (#620, Run 53), which is why they read f32 (no
+int8 path); Gemma 4's q8_1 floor (~0.1) is why `residual_activations` exists (sliding-window Runs 23-27), and kit
+Run 41 left Qwen4 with the residual unmeasured (`quantize kld` didn't take it). Found on the way: the int8 prompt gate
+ignored `op.residual`, so a residual model (Gemma 4) with Q8_0 (now Q5_K) tensors took plain q8_1 prompts on NVIDIA
+since Run 88; the gate now declines them to cm2 (test case per type, break-probed), and `quantize kld` takes
+`--residual-activations`.
+
+Against llama.cpp's BF16 base (`llama-bf16-wikib-c512-ch40.kld`, 40 x 512), Qwen4 UD-IQ4_XS (shards `;`-joined),
+`kld_res.sh`:
+```
+                                        mean KLD   median    p99      same top   PPL (base 7.5550)
+Vulkan, int8 off (NO_INT8_CM)           0.05841    0.02074   0.6671   90.71%     7.6321
+Vulkan, master (Q8_0 int8)              0.05904    0.02063   0.6858   90.57%     7.5890
+Vulkan, this branch (Q8_0 + Q5_K int8)  0.05843    0.02065   0.6278   90.47%     7.6035
+Vulkan, residual on (prompts to cm2)    0.05841    0.02074   0.6671   90.71%     7.6321
+CUDA default                            0.06357    0.02231   0.6848   90.18%     7.5808
+Vulkan decode steps                     0.05953    0.02122   0.6807   90.29%     7.5780
+Vulkan decode steps, residual on        0.05941    0.02079   0.7021   90.62%     7.6194
+CUDA decode steps                       0.06260    0.02257   0.6886   90.30%     7.6052
+CUDA, residual on (prompt or decode)    fails: residual resolves CUDA's dtype to f32, whose GDN recurrence kernels
+                                        (`prepare_recurrence_inputs_cuda`) take f16/bf16 only
+```
+- Against the model the int8 sets are level with f16 (within 0.0006 mean, medians 0.0206-0.0207): Run 114's 0.0156
+  was a sideways move between two roundings, both ~0.058 from BF16. Nothing to remedy; the int8 Q5_K build stays.
+- Qwen4's decode is 0.001 above its prompt pass on Vulkan here (kit Run 41 saw ~0.017 on UD-Q5_K_S), and the residual
+  doesn't move it: no case for `residual_activations` on Qwen4.
+- Lesson: score a numerics change against the model's own reference; a base from another rounding mixes in its own.
+
+## Run 116 - 2026-12-15 14:06
+
+#1218 again: the int8-off run above aborted at exit (glibc: `corrupted double-linked list`,
+from `unlink_chunk` in `_int_malloc`). `coredumpctl dump`, gdb over every thread (core deleted after): thread 1 (the abort) in
+`libnvidia-gpucomp.so.620.70.10` -> `malloc`; the main thread in `vkDestroyDevice` <- `ash destroy_device` <-
+`vulkan-kernel-kit device.rs:1815 destroy` <- `shut_down` <- `inference-tensor shut_down_at_exit` <-
+`__run_exit_handlers`. Same window as Run 108's sample (`Kernels::destroy`): our teardown frees driver state while the
+driver's compiler thread works. 1 abort in this session's ~11 model runs since #1306.
+Vulkan offers no query for that thread (pipeline creation feedback and executable properties end at creation;
+deferred host operations cover ray tracing only; `VK_NV_disk_cache_utils` is listed but not in the 1.4.341 registry).
+Options: wait at teardown until `[vkrt]_Analysis`'s CPU time (`/proc/self/task/*/stat`) stops moving; skip device
+teardown at process exit; or pipeline binaries (`VK_KHR_pipeline_binary`, untested whether they leave the driver
+anything to analyze).
