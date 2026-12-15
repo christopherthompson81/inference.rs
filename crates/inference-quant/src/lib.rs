@@ -103,6 +103,13 @@ pub use uqff::{
     write_uqff_report,
 };
 
+/// A tensor's bytes once loaded, and what a device map's pack-factor estimate charges for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EndBytes {
+    pub estimated: usize,
+    pub resident: usize,
+}
+
 pub trait QuantizedWeightSource: Send + Sync {
     fn contains(&self, name: &str) -> bool;
 
@@ -124,6 +131,13 @@ pub trait QuantizedWeightSource: Send + Sync {
     /// Bytes each text layer's weights occupy once loaded, indexed by layer; `None` when only a pack factor is known.
     fn layer_resident_bytes(&self, _dtype: DType) -> Result<Option<Vec<usize>>> {
         Ok(None)
+    }
+
+    /// The token embedding's and the output head's bytes once loaded, each beside what its whole-number
+    /// [`Self::pack_factor_for`] estimates (which rounds down, so up to twice them); `None` for one the source does
+    /// not hold apart (a tied head is the embedding).
+    fn language_model_end_bytes(&self, _dtype: DType) -> Result<[Option<EndBytes>; 2]> {
+        Ok([None, None])
     }
 
     /// Bytes of each text layer's routed MoE experts and how many experts it holds (indexed by layer, 0 for a dense
@@ -181,6 +195,10 @@ impl<T: QuantizedWeightSource + ?Sized> QuantizedWeightSource for Arc<T> {
 
     fn layer_resident_bytes(&self, dtype: DType) -> Result<Option<Vec<usize>>> {
         (**self).layer_resident_bytes(dtype)
+    }
+
+    fn language_model_end_bytes(&self, dtype: DType) -> Result<[Option<EndBytes>; 2]> {
+        (**self).language_model_end_bytes(dtype)
     }
 
     fn mapped_blocks(&self, key: &str) -> Option<MappedBlocks> {

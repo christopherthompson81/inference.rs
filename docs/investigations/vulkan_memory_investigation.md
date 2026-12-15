@@ -172,3 +172,30 @@ adjustments then take CUDA's down to 1,110 and bring Vulkan's up to 1,433, again
 So the 8 slots are a sizing error, not memory Vulkan uses: the non-mapped estimate is off by +76 MiB on CUDA and +399
 MiB on Vulkan. Fix to try: size a GGUF's language-model ends (and other non-layer tensors that live on the device) from
 the file's bytes, as the layers already are.
+
+## Run 8 - 2026-12-14 22:28
+
+Fix: a GGUF source reports its token embedding's and output head's bytes beside the pack-factor estimate the loaders
+charge them (`QuantizedWeightSource::language_model_end_bytes`), and weight-source sizing takes the difference off
+the non-mapped size (`AutoDeviceMapSizes::with_source_ends`: not for an embedding already moved to the host, never
+below the ends' own bytes, only where the layers are sized from the source too). The loaders' 30 call sites stay.
+
+Default plans after the fix (`serve_peak.sh`, nothing pinned, 40K prompt, base 866 MiB):
+```
+            slots   chunk  after load  peak     prompt   free at peak
+Vulkan     200->204 2048   21,353      22,633   14.7 s   ~1.1 GiB
+CUDA       208->216 1024   21,155      22,171   15.0 s   ~1.5 GiB
+```
+Planner terms at the chosen plan (probe in `spare`):
+```
+          slots  model   non-mapped  layers  reserved  cache  offloaded  spare
+CUDA      216    20,382     655      19,727  1,296     659      0          86
+Vulkan    204    20,019   1,171      18,848  1,328     659    277         256    (208: does not fit)
+```
+CUDA's non-mapped is 655 MiB because serving puts an untied token embedding in pinned host memory by default (`serve`
+passes `embeddings_on_host` unless `--no-embeddings-on-host`), which the loader honours on CUDA only; Vulkan keeps
+the 515 MiB embedding in VRAM. With the head (515) and the rest (~140) both now match the file.
+
+What still separates the backends' plans (~12 slots): the embedding in VRAM on Vulkan (515 MiB, ~6 slots), the staged
+experts (277 MiB), F32 storage of unquantized layer tensors (~105 MiB). Next: an embedding read from host memory on
+Vulkan, as CUDA does.

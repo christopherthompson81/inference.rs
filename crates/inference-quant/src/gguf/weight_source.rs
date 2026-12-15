@@ -18,6 +18,9 @@ use crate::{
 
 // llama.cpp's routed expert stacks (`ffn_gate_exps.weight`, ...); the shared expert is `_shexp`
 const EXPERT_TENSOR_SUFFIX: &str = "_exps.weight";
+// the language model's token embedding and output head, by the end of their bound names
+const EMBEDDING_SUFFIX: &str = "embed_tokens.weight";
+const HEAD_SUFFIX: &str = "lm_head.weight";
 // No per-rank column count is a multiple of this, so tensor parallelism replicates row-scaled weights
 const ROW_SCALED_SHARD_ALIGNMENT: usize = usize::MAX;
 const DIRECT_GGUF_DTYPES: &str = "F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K through Q8_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, NVFP4, MXFP4, IQ1_KT through IQ4_KT, IQ2_K through IQ6_K, and the IQ*_KS / IQ4_KSS / IQ2_KL types";
@@ -1020,6 +1023,42 @@ impl QuantizedWeightSource for GgufWeightSource {
                 .ok_or_else(|| Error::msg("GGUF resident byte estimate overflow"))?;
         }
         Ok((!layers.is_empty() && !layers.contains(&0)).then_some(layers))
+    }
+
+    fn language_model_end_bytes(&self, dtype: DType) -> Result<[Option<crate::EndBytes>; 2]> {
+        let mut ends = [None, None];
+        let mut sources = [None, None];
+        for (native_name, binding) in &self.bindings {
+            let end = if native_name.ends_with(EMBEDDING_SUFFIX) {
+                0
+            } else if native_name.ends_with(HEAD_SUFFIX) {
+                1
+            } else {
+                continue;
+            };
+            let Some(source) = binding.direct_tensor() else {
+                continue;
+            };
+            if binding.text_layer_index().is_some() || sources[end] == Some(source) {
+                continue;
+            }
+            // two different tensors under one suffix (a second model's): which one the map counted is unknown
+            if sources[end].is_some() {
+                return Ok([None, None]);
+            }
+            sources[end] = Some(source);
+            let (elements, resident) = self.binding_storage(native_name, binding, dtype)?;
+            let pack_factor = self.binding_pack_factor(native_name, binding, dtype)?;
+            ends[end] = Some(crate::EndBytes {
+                estimated: elements / pack_factor * dtype.size_in_bytes(),
+                resident,
+            });
+        }
+        // a tied head binds the embedding's tensor, which the map counts once
+        if sources[0].is_some() && sources[0] == sources[1] {
+            ends[1] = None;
+        }
+        Ok(ends)
     }
 
     fn mapped_blocks(&self, key: &str) -> Option<crate::MappedBlocks> {
@@ -2064,6 +2103,42 @@ mod tests {
         );
         assert!(concat_packed_bindings(vec![half(0..240), half(240..480)], 1).is_err());
         assert_eq!(shard_unit(dtype), ROW_SCALED_SHARD_ALIGNMENT);
+        Ok(())
+    }
+
+    #[test]
+    fn language_model_ends_report_their_bytes_beside_the_rounded_estimate() -> Result<()> {
+        let weights = Tensor::randn(0f32, 1f32, (8, 64), &Device::Cpu)?;
+        let wide = QTensor::quantize(&weights, GgmlDType::Q8_0)?;
+        let mut file = NamedTempFile::new().map_err(Error::wrap)?;
+        gguf_file::write(
+            file.as_file_mut(),
+            &[],
+            &[("token_embd.weight", &wide), ("output.weight", &wide)],
+        )?;
+        file.as_file_mut().flush().map_err(Error::wrap)?;
+        let archive = Arc::new(GgufArchive::open_file(file.path())?);
+        let open = |head: &str| -> Result<GgufWeightSource> {
+            let bindings = GgufBindingMap::new()
+                .with_binding(
+                    "model.embed_tokens.weight",
+                    GgufTensorBinding::tensor("token_embd.weight"),
+                )
+                .with_binding("lm_head.weight", GgufTensorBinding::tensor(head));
+            GgufWeightSource::new(archive.clone(), &bindings, DType::BF16)
+        };
+        let resident = wide.storage_size_in_bytes();
+        // Q8_0 packs 1.9 values per BF16 slot and 3.8 per F32 one, which whole-number factors floor to 1 and 3
+        for (dtype, pack_factor) in [(DType::BF16, 1), (DType::F32, 3)] {
+            let end = crate::EndBytes {
+                estimated: weights.elem_count() / pack_factor * dtype.size_in_bytes(),
+                resident,
+            };
+            let untied = open("output.weight")?.language_model_end_bytes(dtype)?;
+            assert_eq!(untied, [Some(end), Some(end)]);
+            let tied = open("token_embd.weight")?.language_model_end_bytes(dtype)?;
+            assert_eq!(tied, [Some(end), None]);
+        }
         Ok(())
     }
 
