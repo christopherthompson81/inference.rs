@@ -143,3 +143,37 @@ everywhere (#1319).
 
 Break probes: Vulkan's expert combine scaling its routing weights by 1.1 fails 195 expert entries (the host-path
 types and float stacks don't pass through it); reverted. `--lint --tests` 3566/3566, `--lint --vulkan` 190/190.
+
+## Run 5 - 2026-12-15 17:58
+
+Slice 3a, attention: `Sdpa::run_attention` as decoders call it, 8 query heads, against softmax(scale QK^T + mask)V
+written out in F32 (`crates/inference-nn/src/op_matrix/attention.rs`). Shapes: head 64/128/256/512 at GQA 4 as a
+70-token prompt (causal), decode and a 4-token verify against a 300-token cache, and a bidirectional prompt; GQA 1
+and 8 at head 128; window 32 (prompt, decode), softcap (prompt, decode), sinks (prompt, decode, windowed prompt) and a
+two-block custom mask (a vision encoder's two images). q and k are scaled by 2 (exact) so scores reach a few units.
+
+Causal masks come from `CausalMasker::make_causal_mask`, as decoders get them: `CausalFlash` on CUDA (flash) and
+Vulkan, a rank-2 tensor elsewhere. The first CPU run passed `CausalFlash` everywhere and showed BF16 1.6e-2 on CPU
+prompts: that's the eager fallback a CPU-mapped layer of a CUDA model takes (`run_attention` builds the mask and
+runs `run_attention_noflash`), not the CPU decoder's path, which at 2e-3 matches decode. Noted, not listed.
+
+Measured (each row's RMS error over its RMS):
+- Fused paths: F32 <= 3e-6 (Vulkan's flash_attn_cm 8e-4, its f16 matrix-core products), F16 <= 1e-3, BF16 <= 2.3e-3.
+- Eager paths in 16 bits: BF16 0.77-1.7e-2, F16 1.1-2.2e-3. The probabilities are rounded to the dtype before P.V.
+  Where: every 16-bit Vulkan shape (no BF16/F16 flash kernel: `matmul_bf16_cm64`/`_dot` + `rows_f32` softmax, and
+  widened), CUDA head 512 (prompt 1.4e-2, decode 8.4e-3, verify 1.7e-2, bidirectional 1.5e-2; heads 64-256 at
+  ~2e-3), CPU windowed decode (8.3e-3; unwindowed decode 1.8e-3) and CPU sinks (8.6e-3, unfused). Softcap cases sit
+  lower (3.9-4.6e-3) as the cap flattens the scores.
+- Vulkan's F32 flash kernels (`flash_attn_cm`, `flash_decode`) take heads 64 and 128 only; 256 and 512 run eager in
+  F32 (exact, slower).
+- Vulkan sinks error in every dtype: `softmax_with_sinks cpu_fwd: sinks must be on CPU`. The op has no Vulkan kernel;
+  the custom-op host fallback moves the logits but the op carries its sinks tensor inside, still on the device.
+  gpt-oss doesn't hit it by default (paged attention on Vulkan), only with paging off.
+- CPU sinks decode F16 3.9e-3 against 1.3e-3 for the sinks prompt; within the attention tolerance.
+
+Tolerance for every attention case and dtype: 5e-3, between the fused paths' worst (2.3e-3) and the eager BF16
+paths' best (7.7e-3). Lists: CPU 4 (windowed decode, sinks x3, BF16), CUDA 4 (head 512, BF16), Vulkan 59 (23 BF16 off,
+all 16-bit widened, sinks erroring).
+
+Break probe: softmax scale x1.02 at the top of `run_attention` fails all 80 attention entries not already listed on
+CPU and on CUDA; reverted. `--lint --tests` 3566/3566, `--lint --vulkan` 190/190, CUDA op matrix filter passes.

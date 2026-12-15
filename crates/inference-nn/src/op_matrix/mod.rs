@@ -12,6 +12,8 @@ use inference_tensor::op_matrix::{Case, check_gaps, spread, sweep};
 use inference_tensor::quantized::gguf_file;
 use inference_tensor::{DType, Device, Result, Tensor};
 
+mod attention;
+
 use crate::layers::Activation;
 use crate::moe::{ExpertProjNames, MoEExperts, MoEExpertsConfig};
 
@@ -250,7 +252,12 @@ fn expert_cases() -> Vec<Case> {
 }
 
 fn all() -> Vec<Case> {
-    [quantized_cases(), expert_cases()].concat()
+    [
+        quantized_cases(),
+        expert_cases(),
+        attention::attention_cases(),
+    ]
+    .concat()
 }
 
 fn gap_list(backend: &str) -> String {

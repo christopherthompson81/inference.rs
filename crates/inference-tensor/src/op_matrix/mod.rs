@@ -62,7 +62,8 @@ impl Inputs<'_> {
         Inputs { dtype, ..*self }
     }
 
-    fn tensor(&self, values: Vec<f32>, dims: &[usize]) -> Result<Tensor> {
+    /// `values` rounded to the dtype under test and held in the run's dtype, on its device.
+    pub fn tensor(&self, values: Vec<f32>, dims: &[usize]) -> Result<Tensor> {
         Tensor::from_vec(values, dims, &Device::Cpu)?
             .to_dtype(self.round)?
             .to_dtype(self.dtype)?

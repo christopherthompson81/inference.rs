@@ -735,3 +735,62 @@ experts_iq2kl_70_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen
 experts_iq2kl_200_tokens f32 cpu:moe_experts_mapped_cpu
 experts_iq2kl_200_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
 experts_iq2kl_200_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
+attn_prompt_d64_g4 bf16 off widened:convert_bf16
+attn_prompt_d64_g4 f16 widened:convert_f16,widen_f16
+attn_decode_d64_g4 bf16 off widened:convert_bf16
+attn_decode_d64_g4 f16 widened:convert_f16,widen_f16
+attn_verify_d64_g4 bf16 off widened:convert_bf16
+attn_verify_d64_g4 f16 widened:convert_f16,widen_f16
+attn_bidirectional_d64_g4 bf16 off widened:convert_bf16
+attn_bidirectional_d64_g4 f16 widened:convert_f16,widen_f16
+attn_prompt_d128_g4 bf16 off widened:convert_bf16
+attn_prompt_d128_g4 f16 widened:convert_f16,widen_f16
+attn_decode_d128_g4 bf16 off widened:convert_bf16
+attn_decode_d128_g4 f16 widened:convert_f16,widen_f16
+attn_verify_d128_g4 bf16 off widened:convert_bf16
+attn_verify_d128_g4 f16 widened:convert_f16,widen_f16
+attn_bidirectional_d128_g4 bf16 off widened:convert_bf16
+attn_bidirectional_d128_g4 f16 widened:convert_f16,widen_f16
+attn_prompt_d256_g4 bf16 off widened:convert_bf16
+attn_prompt_d256_g4 f16 widened:convert_f16,widen_f16
+attn_decode_d256_g4 bf16 off widened:convert_bf16
+attn_decode_d256_g4 f16 widened:convert_f16,widen_f16
+attn_verify_d256_g4 bf16 off widened:convert_bf16
+attn_verify_d256_g4 f16 widened:convert_f16,widen_f16
+attn_bidirectional_d256_g4 bf16 off widened:convert_bf16
+attn_bidirectional_d256_g4 f16 widened:convert_f16,widen_f16
+attn_prompt_d512_g4 bf16 off widened:convert_bf16
+attn_prompt_d512_g4 f16 widened:convert_f16,widen_f16
+attn_decode_d512_g4 bf16 off widened:convert_bf16
+attn_decode_d512_g4 f16 widened:convert_f16,widen_f16
+attn_verify_d512_g4 bf16 off widened:convert_bf16
+attn_verify_d512_g4 f16 widened:convert_f16,widen_f16
+attn_bidirectional_d512_g4 bf16 off widened:convert_bf16
+attn_bidirectional_d512_g4 f16 widened:convert_f16,widen_f16
+attn_prompt_d128_g1 bf16 off widened:convert_bf16
+attn_prompt_d128_g1 f16 widened:convert_f16,widen_f16
+attn_decode_d128_g1 bf16 off widened:convert_bf16
+attn_decode_d128_g1 f16 widened:convert_f16,widen_f16
+attn_prompt_d128_g8 bf16 off widened:convert_bf16
+attn_prompt_d128_g8 f16 widened:convert_f16,widen_f16
+attn_decode_d128_g8 bf16 off widened:convert_bf16
+attn_decode_d128_g8 f16 widened:convert_f16,widen_f16
+attn_window_prompt_d256_g4 bf16 off widened:convert_bf16
+attn_window_prompt_d256_g4 f16 widened:convert_f16,widen_f16
+attn_window_decode_d256_g4 bf16 off widened:convert_bf16
+attn_window_decode_d256_g4 f16 widened:convert_f16,widen_f16
+attn_softcap_prompt_d256_g4 bf16 widened:convert_bf16
+attn_softcap_prompt_d256_g4 f16 widened:convert_f16,widen_f16
+attn_softcap_decode_d256_g4 bf16 widened:convert_bf16
+attn_softcap_decode_d256_g4 f16 widened:convert_f16,widen_f16
+attn_sinks_prompt_d64_g8 f32 error cpu:softmax-with-sinks
+attn_sinks_prompt_d64_g8 bf16 error cpu:softmax-with-sinks widened:convert_bf16
+attn_sinks_prompt_d64_g8 f16 error cpu:softmax-with-sinks widened:convert_f16
+attn_sinks_decode_d64_g8 f32 error cpu:softmax-with-sinks
+attn_sinks_decode_d64_g8 bf16 error cpu:softmax-with-sinks
+attn_sinks_decode_d64_g8 f16 error cpu:softmax-with-sinks
+attn_sinks_window_prompt_d64_g8 f32 error cpu:softmax-with-sinks
+attn_sinks_window_prompt_d64_g8 bf16 error cpu:softmax-with-sinks widened:convert_bf16
+attn_sinks_window_prompt_d64_g8 f16 error cpu:softmax-with-sinks widened:convert_f16
+attn_blocks_d64_g1 bf16 off widened:convert_bf16
+attn_blocks_d64_g1 f16 widened:convert_f16,widen_f16
