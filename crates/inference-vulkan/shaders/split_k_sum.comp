@@ -1,10 +1,16 @@
 #version 450
 // A split-K prompt matmul's partial sums added into its output: out[i] = the splits' slices' i-th floats, in order.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
 
 layout(local_size_x = 256) in;
 
+layout(constant_id = 0) const bool Y_BF16 = false;
+
 layout(std430, binding = 0) readonly buffer Part { float part[]; };
 layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+layout(std430, binding = 1) writeonly buffer Y16 { uint16_t y16[]; };
 
 layout(push_constant) uniform PushConstants {
     uint count;
@@ -23,5 +29,9 @@ void main() {
     for (uint s = 0; s < pc.splits; s++) {
         sum += part[s * pc.part_floats + i];
     }
-    y[pc.y_base + i] = sum;
+    if (Y_BF16) {
+        y16[pc.y_base + i] = uint16_t(f32_to_bf16_bits(sum));
+    } else {
+        y[pc.y_base + i] = sum;
+    }
 }

@@ -23,13 +23,17 @@ uint m0;
 
 bool begin_tile(out uint tokens, out uint w_matrix) {
     m0 = gl_WorkGroupID.y * TILE_TOKENS;
-    tokens = min(TILE_TOKENS, pc.m - m0);
+    tokens = min(TILE_TOKENS, (pc.m & ~Y_BF16_BIT) - m0);
     w_matrix = pc.w_base;
     return true;
 }
 
 uint x_row(uint j) {
     return m0 + j;
+}
+
+bool y_bf16() {
+    return (pc.m & Y_BF16_BIT) != 0u;
 }
 
 uint y_row(uint j) {

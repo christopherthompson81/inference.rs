@@ -225,3 +225,22 @@ Alternating pairs: F32 495.0 / 497.5 and 510.2 / 500.0, BF16 500.0 / 496.3 and 5
 28,304, BF16 25,549 / 26,009 (8% behind: the chunked recurrence's widening and the prompt kernels not yet in bf16).
 Decode window converts 84.6K -> 3.5K. KLD from the Vulkan F32 base: mean 0.00124, median 0.00092, p99 0.0065, same
 top 97.93%, PPL 15.1059 (Run 6: Vulkan BF16 widening 0.00127, CUDA BF16 0.00123).
+
+## Run 12 - 2026-12-15 06:29
+
+The BF16 prompt's remaining gap on Qwen3.5-0.8B (Run 11: 8%). A profile of repeated 2.9K prompts (each with its own
+prefix, one output token; `prompt_prof.sh`) put 14.8K `convert_bf16` (380 ms of 5 s) beside F32's kernels: every
+prompt matmul stored f32 into a staging buffer narrowed after (`split_k_sum > convert_bf16`), and the chunked
+recurrence widened mixed, b and a and narrowed its output.
+
+- The int8 matrix-core prompt matmul (`mul_mmq_cm_*`) stores bf16 itself under a bit of its row count
+  (`MMQ_Y_BF16`); the cm2 build's split-K sum has a bf16 twin; only an f32-only build (unsplit cm2, mmc/mmcl, the
+  scalar tiles, the matrix-core matvec) still stages, each at its own dispatch. Window converts 14.8K -> 4.1K.
+- The chunked recurrence's inputs and scan kernels read and write bf16 (`ACT_BF16`); the widening is gone.
+
+Break probes fail `bf16_matvecs_store_the_f32_sums_rounded` (zero mmq bf16 store; zero split-sum bf16 store) and
+`vulkan_gdn_recurrence_matches_the_cpu` (zero scan store; inputs reading the next token's b).
+
+Alternating pairs (prompt / long decode): F32 27,236 / 497.5 and 27,760 / 500.0; BF16 28,304 / 500.0 and 28,029 /
+498.8. The prompt is level now. KLD unchanged (mean 0.00124, same top 97.93%): the widening was exact, so reading bf16
+gives the kernels the same values. Qwen3-8B: BF16 124.7 / 115.3 and prompt 2,875, F32 123.9 / 123.7 and 2,913.

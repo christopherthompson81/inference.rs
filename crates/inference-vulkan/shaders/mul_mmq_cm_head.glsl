@@ -22,6 +22,12 @@ layout(std430, binding = 0) readonly buffer W32 { uint w32[]; };
 #define WORDS_ALIAS
 layout(std430, binding = 1) readonly buffer Q { uvec4 xq[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+// y as bf16, where the including shader's y_bf16() says so
+layout(std430, binding = 2) writeonly buffer Y16 { uint16_t y16[]; };
 layout(std430, binding = 3) readonly buffer S { vec2 xs[]; };
 
 #include "int8_dot.glsl"
+#include "bf16.glsl"
+
+// the bit of a dense build's activation-row count that has it store bf16 (kernels::MMQ_Y_BF16)
+const uint Y_BF16_BIT = 0x80000000u;

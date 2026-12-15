@@ -963,14 +963,11 @@ pub(crate) fn gdn_recurrence(
     {
         return Ok(None);
     }
-    // a chunked prompt's kernels read f32, widened once a prompt
-    let widen = act == DType::BF16 && inference_vulkan::GdnRecurrence::chunked(seq, head_k, head_v);
-    let io = if widen { f32 } else { act };
-    let [mixed, b, a] = [op.mixed, op.b, op.a].map(|t| t.to_dtype(io)?.contiguous());
+    let [mixed, b, a] = [op.mixed, op.b, op.a].map(|t| t.contiguous());
     let [mixed, b, a] = [mixed?, b?, a?];
     let [a_log, dt_bias, state] = [op.a_log, op.dt_bias, op.state].map(|t| t.contiguous());
     let [a_log, dt_bias, state] = [a_log?, dt_bias?, state?];
-    let [mb, bb, ab] = [&mixed, &b, &a].map(|t| bound(t, io));
+    let [mb, bb, ab] = [&mixed, &b, &a].map(|t| bound(t, act));
     let [mb, bb, ab] = [mb?, bb?, ab?];
     let [a_logb, dt_biasb, sb] = [&a_log, &dt_bias, &state].map(|t| bound(t, f32));
     let [a_logb, dt_biasb, sb] = [a_logb?, dt_biasb?, sb?];
@@ -993,7 +990,7 @@ pub(crate) fn gdn_recurrence(
     } else {
         Some(alloc(state.elem_count(), f32)?)
     };
-    let out = alloc(batch * seq * v_heads * head_v, io)?;
+    let out = alloc(batch * seq * v_heads * head_v, act)?;
     device
         .context
         .record(|r| {
@@ -1019,7 +1016,7 @@ pub(crate) fn gdn_recurrence(
                     None => (&sb.0, sb.1),
                 },
                 out: &out.buffer,
-                bf16: io == DType::BF16,
+                bf16: act == DType::BF16,
             })
         })
         .map_err(vk_err)?;
@@ -1027,8 +1024,7 @@ pub(crate) fn gdn_recurrence(
         Some(fresh) => tensor_of(fresh, (batch, v_heads, head_k, head_v)),
         None => op.state.clone(),
     };
-    let out = tensor_of(out, (batch, seq, v_heads, head_v)).to_dtype(act)?;
-    Ok(Some((out, state)))
+    Ok(Some((tensor_of(out, (batch, seq, v_heads, head_v)), state)))
 }
 
 pub(crate) fn ssm_scan_step(step: &crate::vulkan::ScanStep<'_>) -> Result<Tensor> {

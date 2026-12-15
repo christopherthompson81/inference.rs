@@ -65,6 +65,8 @@ const MATMUL_Q_TILE_M: usize = 64;
 // mul_mmq_cm's tile, weight rows by tokens, and the fewest tokens it takes (780M, Q8_0 131072 x 2688: 64 tokens 8 %
 // slower than mul_mm, 512 tokens 13 % faster)
 pub(crate) const MMQ_CM_TILE: usize = 128;
+// the bit of a dense mul_mmq_cm's activation-row count that has it store bf16 (its Y_BF16_BIT)
+const MMQ_Y_BF16: usize = 1 << 31;
 // mul_mmq_cm_main.glsl's step (BK blocks): Q8_0 rows read whole words a step, so each row's steps must be
 const MMQ_CM_K_STEP: usize = 4 * BLOCK_VALUES;
 
@@ -282,6 +284,7 @@ kernels! {
     matmul_f32_split: MATMUL_F32_SPLIT, ops::BINDINGS, ops::MATMUL_PUSH_BYTES => resident;
     matmul_f32_split_vec4: MATMUL_F32_SPLIT_VEC4, ops::BINDINGS, ops::MATMUL_PUSH_BYTES => resident;
     split_k_sum: SPLIT_K_SUM, SPLIT_K_SUM_BINDINGS, SPLIT_K_SUM_PUSH_BYTES;
+    split_k_sum_bf16: SPLIT_K_SUM, SPLIT_K_SUM_BINDINGS, SPLIT_K_SUM_PUSH_BYTES, X_BF16;
     ssm_conv_step: SSM_CONV_STEP, ops::CONV_STEP_BINDINGS, ops::CONV_STEP_PUSH_BYTES;
     ssm_conv_step_bf16: SSM_CONV_STEP, ops::CONV_STEP_BINDINGS, ops::CONV_STEP_PUSH_BYTES, ACT_BF16;
     ssm_conv_prompt: SSM_CONV_PROMPT, ops::CONV_STEP_BINDINGS, ops::CONV_STEP_PUSH_BYTES;
@@ -336,8 +339,10 @@ kernels! {
     hyper: HYPER, ops::HYPER_BINDINGS, ops::HYPER_PUSH_BYTES;
     hyper_inject_norm: HYPER_INJECT_NORM, ops::HYPER_INJECT_NORM_BINDINGS, ops::HYPER_INJECT_NORM_PUSH_BYTES;
     gdn_chunk_inputs: GDN_CHUNK_INPUTS, ops::GDN_INPUTS_BINDINGS, ops::GDN_INPUTS_PUSH_BYTES;
+    gdn_chunk_inputs_bf16: GDN_CHUNK_INPUTS, ops::GDN_INPUTS_BINDINGS, ops::GDN_INPUTS_PUSH_BYTES, ACT_BF16;
     gdn_chunk_prepare: GDN_CHUNK_PREPARE, ops::GDN_PREPARE_BINDINGS, ops::GDN_PREPARE_PUSH_BYTES;
     gdn_chunk_scan: GDN_CHUNK_SCAN, ops::GDN_SCAN_BINDINGS, ops::GDN_SCAN_PUSH_BYTES;
+    gdn_chunk_scan_bf16: GDN_CHUNK_SCAN, ops::GDN_SCAN_BINDINGS, ops::GDN_SCAN_PUSH_BYTES, ACT_BF16;
     hyper_q8: HYPER_Q8, ops::HYPER_Q8_BINDINGS, ops::HYPER_Q8_PUSH_BYTES;
     rows_split: ROWS_SPLIT, ops::ROWS_SPLIT_BINDINGS, ops::ROWS_SPLIT_PUSH_BYTES;
     mat_vec_exact_q8_0: MAT_VEC_EXACT_Q8_0, ops::EXACT_BINDINGS, ops::EXACT_PUSH_BYTES;
@@ -1939,6 +1944,29 @@ impl Recorder<'_> {
     }
 
     // `mat_vec`, the verify matvec on matrix cores left out where `matrix_cores` is false (benches compare on it)
+    // an f32 build's output for a bf16 y, narrowed into it by `narrow_staged`
+    fn staged_y(&self, op: &MatVec<'_>) -> Result<Arc<Buffer>> {
+        Ok(Arc::new(Buffer::new(
+            op.y.device(),
+            op.x_rows * op.rows * 4,
+        )?))
+    }
+
+    fn narrow_staged(&self, op: &MatVec<'_>, staged: Arc<Buffer>) -> Result<()> {
+        let count = op.x_rows * op.rows;
+        let groups = count.div_ceil(CONVERT_THREADS);
+        let groups_x = crate::ops::grid_x(groups);
+        self.context.kernels.convert_bf16.dispatch(
+            self,
+            &[staged.buffer, op.y.buffer],
+            &push_words(&[count, 0, op.y_offset, 0])?,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(staged);
+        self.retain(op.y.clone());
+        Ok(())
+    }
+
     pub(crate) fn mat_vec_routed(&self, op: &MatVec<'_>, matrix_cores: bool) -> Result<()> {
         let size = |bf16| if bf16 { 2 } else { 4 };
         let fits = op.cols.is_multiple_of(op.ty.block_values())
@@ -1965,10 +1993,9 @@ impl Recorder<'_> {
                 scratch.len()
             )));
         }
-        if op.y_bf16 && (op.x_rows > MATVEC_MAX_ROWS || matrix_cores && op.x_rows >= MVC_MIN_ROWS) {
-            // the tiled and matrix-core builds store f32: their sums staged, then narrowed into y
-            let count = op.x_rows * op.rows;
-            let staged = Arc::new(Buffer::new(op.y.device(), count * 4)?);
+        if op.y_bf16 && matrix_cores && (MVC_MIN_ROWS..=MATVEC_MAX_ROWS).contains(&op.x_rows) {
+            // the matrix-core matvec stores f32: its sums staged, then narrowed into y
+            let staged = self.staged_y(op)?;
             let inner = MatVec {
                 y: &staged,
                 y_offset: 0,
@@ -1976,16 +2003,7 @@ impl Recorder<'_> {
                 ..*op
             };
             self.mat_vec_routed(&inner, matrix_cores)?;
-            let groups = count.div_ceil(CONVERT_THREADS);
-            let groups_x = crate::ops::grid_x(groups);
-            self.context.kernels.convert_bf16.dispatch(
-                self,
-                &[staged.buffer, op.y.buffer],
-                &push_words(&[count, 0, op.y_offset, 0])?,
-                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
-            );
-            self.retain(staged);
-            self.retain(op.y.clone());
+            self.narrow_staged(op, staged)?;
             return Ok(());
         }
         if matrix_cores && self.mat_vec_mvc(op, None)? {
@@ -2045,9 +2063,14 @@ impl Recorder<'_> {
                 let parts = (splits > 1)
                     .then(|| Buffer::new(op.y.device(), splits * count * 4).map(Arc::new))
                     .transpose()?;
-                let (y, y_base) = match &parts {
-                    Some(parts) => (parts, 0),
-                    None => (op.y, op.y_offset),
+                // a bf16 y takes the split sums narrowed, or an unsplit build's staged
+                let staged = (op.y_bf16 && parts.is_none())
+                    .then(|| self.staged_y(op))
+                    .transpose()?;
+                let (y, y_base) = match (&parts, &staged) {
+                    (Some(parts), _) => (parts, 0),
+                    (None, Some(staged)) => (staged, 0),
+                    (None, None) => (op.y, op.y_offset),
                 };
                 cm2.dispatch(
                     self,
@@ -2075,13 +2098,22 @@ impl Recorder<'_> {
                     self.profile_shape(|| format!("splits={splits} n={count}"), count * splits);
                     let groups = count.div_ceil(SPLIT_K_SUM_THREADS);
                     let groups_x = crate::ops::grid_x(groups);
-                    self.context.kernels.split_k_sum.dispatch(
+                    let kernels = &self.context.kernels;
+                    let sum = if op.y_bf16 {
+                        &kernels.split_k_sum_bf16
+                    } else {
+                        &kernels.split_k_sum
+                    };
+                    sum.dispatch(
                         self,
                         &[parts.buffer, op.y.buffer],
                         &push_words(&[count, splits, count, op.y_offset])?,
                         [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
                     );
                     self.retain(parts.clone());
+                }
+                if let Some(staged) = staged {
+                    self.narrow_staged(op, staged)?;
                 }
                 self.add_work((op.rows * op.cols * op.x_rows) as u64);
                 self.retain(op.weights.clone() as crate::Retained);
@@ -2098,9 +2130,25 @@ impl Recorder<'_> {
             } else {
                 (coop.mul_mmc(op.ty), MMC_TILE_N, MMC_TILE_M)
             };
+            let staged = op.y_bf16.then(|| self.staged_y(op)).transpose()?;
+            let bytes = match &staged {
+                Some(_) => push_words(&[
+                    op.rows,
+                    op.cols,
+                    op.weights.offset() as usize / 2,
+                    0,
+                    0,
+                    op.x_rows,
+                ])?,
+                None => bytes,
+            };
             pipeline.dispatch(
                 self,
-                &[op.weights.vk_buffer(), scratch.buffer, op.y.buffer],
+                &[
+                    op.weights.vk_buffer(),
+                    scratch.buffer,
+                    staged.as_ref().unwrap_or(op.y).buffer,
+                ],
                 &bytes,
                 [
                     op.rows.div_ceil(tile_n) as u32,
@@ -2108,6 +2156,9 @@ impl Recorder<'_> {
                     1,
                 ],
             );
+            if let Some(staged) = staged {
+                self.narrow_staged(op, staged)?;
+            }
             self.add_work((op.rows * op.cols * op.x_rows) as u64);
             self.retain(op.weights.clone() as crate::Retained);
             self.retain(op.x.clone());
@@ -2141,12 +2192,21 @@ impl Recorder<'_> {
                 Some(pipeline) => (pipeline, MMQ_CM_TILE, MMQ_CM_TILE),
                 None => (kernels.mul_mm(op.ty), MATMUL_Q_TILE_N, MATMUL_Q_TILE_M),
             };
+            // the int8 matrix-core build stores bf16 itself, the scalar tiles f32 staged
+            let staged = (op.y_bf16 && int8.is_none())
+                .then(|| self.staged_y(op))
+                .transpose()?;
+            let y_bf16 = if op.y_bf16 && int8.is_some() {
+                MMQ_Y_BF16
+            } else {
+                0
+            };
             let bytes = push_words(&[
                 op.rows,
                 op.cols,
                 op.weights.offset() as usize / 2,
-                op.y_offset,
-                op.x_rows,
+                if staged.is_some() { 0 } else { op.y_offset },
+                op.x_rows | y_bf16,
                 s_off,
             ])?;
             self.profile_shape(
@@ -2159,7 +2219,7 @@ impl Recorder<'_> {
                 &[
                     op.weights.vk_buffer(),
                     scratch.buffer,
-                    op.y.buffer,
+                    staged.as_ref().unwrap_or(op.y).buffer,
                     scratch.buffer,
                 ],
                 &bytes,
@@ -2169,6 +2229,9 @@ impl Recorder<'_> {
                     1,
                 ],
             );
+            if let Some(staged) = staged {
+                self.narrow_staged(op, staged)?;
+            }
             self.add_work((op.rows * op.cols * op.x_rows) as u64);
             self.retain(scratch.clone());
             self.retain(op.weights.clone() as crate::Retained);

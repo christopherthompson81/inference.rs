@@ -2001,7 +2001,7 @@ pub struct GdnRecurrence<'a> {
     /// the advanced state: `state_in`'s own rows (in place) or a fresh buffer's
     pub state_out: At<'a>,
     pub out: &'a Arc<Buffer>,
-    /// mixed, b, a and out hold bf16 (not taken by a chunked prompt, see `chunked`).
+    /// mixed, b, a and out hold bf16.
     pub bf16: bool,
 }
 
@@ -2067,11 +2067,6 @@ impl GdnRecurrence<'_> {
     /// Whether the kernel takes heads of these widths.
     pub fn supports(head_k: usize, head_v: usize) -> bool {
         (1..=GDN_MAX_HEAD).contains(&head_k) && (1..=GDN_MAX_HEAD).contains(&head_v)
-    }
-
-    /// Whether a prompt of `seq` tokens runs in chunks (f32 inputs only) rather than token by token.
-    pub fn chunked(seq: usize, head_k: usize, head_v: usize) -> bool {
-        seq >= GDN_CHUNKED_MIN_SEQ && head_k == GDN_CHUNKED_HEAD && head_v == GDN_CHUNKED_HEAD
     }
 }
 
@@ -2477,12 +2472,10 @@ impl Recorder<'_> {
         if op.batch == 0 || op.seq == 0 {
             return Ok(());
         }
-        if GdnRecurrence::chunked(op.seq, op.head_k, op.head_v) {
-            if op.bf16 {
-                return Err(Error::Invalid(
-                    "a chunked GDN recurrence of bf16 inputs".into(),
-                ));
-            }
+        if op.seq >= GDN_CHUNKED_MIN_SEQ
+            && op.head_k == GDN_CHUNKED_HEAD
+            && op.head_v == GDN_CHUNKED_HEAD
+        {
             return self.gdn_chunked(op);
         }
         let mut bytes = words(&[
@@ -2562,7 +2555,13 @@ impl Recorder<'_> {
             op.a.1,
         ])?;
         bytes.extend_from_slice(&op.eps.to_bits().to_le_bytes());
-        self.context.kernels.gdn_chunk_inputs.dispatch(
+        let kernels = &self.context.kernels;
+        let (inputs, scan) = if op.bf16 {
+            (&kernels.gdn_chunk_inputs_bf16, &kernels.gdn_chunk_scan_bf16)
+        } else {
+            (&kernels.gdn_chunk_inputs, &kernels.gdn_chunk_scan)
+        };
+        inputs.dispatch(
             self,
             &[
                 op.mixed.0.buffer,
@@ -2592,7 +2591,7 @@ impl Recorder<'_> {
             &words(&[op.seq, chunks])?,
             [chunks as u32, rows as u32, 1],
         );
-        self.context.kernels.gdn_chunk_scan.dispatch(
+        scan.dispatch(
             self,
             &[
                 kn.buffer,
