@@ -97,3 +97,6 @@ at 200 `mul_mmq_cm_q8_0`, Q5_K too), `mul_mmc_<t>` for Q3_K, IQ4_NL, IQ3_S, IQ4_
 
 Break probe: Vulkan's quantized forward scaling Q4_K's output by 1.1 fails all 15 Q4_K entries (`off`); reverted.
 `--lint --vulkan` 190/190.
+
+Filed: Vulkan's 16 unsupported types #1317, F32/F16/BF16 GGUF linears and Q2_K on the CPU #1318, BF16/F16 activation
+conversions #1319; the six types no writer produces (IQ4_KT, IQ5_K, IQ6_K, IQ5_KS, MXFP4, NVFP4) #1320.
