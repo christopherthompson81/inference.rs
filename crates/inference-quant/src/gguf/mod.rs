@@ -70,6 +70,7 @@ mod weight_source;
 
 pub use weight_source::{
     GgufBindingMap, GgufBindingResolver, GgufTensorBackend, GgufTensorBinding, GgufWeightSource,
+    gguf_linear,
 };
 
 use inference_tensor::nn::{Linear, Module};

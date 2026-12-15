@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
 use crate::{DType, Device, Result, Tensor};
 
@@ -35,9 +36,15 @@ pub struct Inputs<'a> {
     device: &'a Device,
     dtype: DType,
     round: DType,
+    reference: bool,
 }
 
 impl Inputs<'_> {
+    /// Whether this run is the CPU F32 reference, where a case may compute the exact product its kernels approximate.
+    pub fn is_reference(&self) -> bool {
+        self.reference
+    }
+
     pub fn device(&self) -> &Device {
         self.device
     }
@@ -57,7 +64,7 @@ impl Inputs<'_> {
     /// Values spread over [-1, 1), a different spread per seed.
     pub fn x(&self, dims: &[usize], seed: u64) -> Result<Tensor> {
         let n = dims.iter().product();
-        self.tensor((0..n).map(|i| unit(seed, i) * 2.0 - 1.0).collect(), dims)
+        self.tensor(spread(n, seed), dims)
     }
 
     /// Values over [0.1, 2), for logs, roots, reciprocals and divisors.
@@ -106,6 +113,25 @@ impl Inputs<'_> {
     }
 }
 
+/// `n` values spread over [-1, 1) as [`Inputs::x`] spreads them, for weights a case builds once.
+pub fn spread(n: usize, seed: u64) -> Vec<f32> {
+    (0..n).map(|i| unit(seed, i) * 2.0 - 1.0).collect()
+}
+
+/// The device's vendor as a gap list names it (`nvidia`), or the backend's name off Vulkan.
+pub fn vendor(device: &Device) -> String {
+    #[cfg(feature = "vulkan")]
+    if let Ok(d) = device.as_vulkan_device() {
+        let name = d.context().device_name();
+        return name
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
+    }
+    format!("{:?}", device.location()).to_lowercase()
+}
+
 // a deterministic value in [0, 1) for (seed, i)
 fn unit(seed: u64, i: usize) -> f32 {
     let mut z =
@@ -116,26 +142,41 @@ fn unit(seed: u64, i: usize) -> f32 {
 }
 
 /// One op at one set of shapes.
+type Run = Arc<dyn Fn(&Inputs) -> Result<Tensor> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Case {
-    pub name: &'static str,
+    pub name: String,
     pub dtypes: &'static [DType],
-    pub run: fn(&Inputs) -> Result<Tensor>,
+    pub run: Run,
+    /// The largest error over the reference's RMS this case allows in place of its dtype's.
+    pub tolerance: Option<f32>,
     /// Whether the op is a conversion, so conversion kernels are its own and not a widening around it.
     pub converts: bool,
 }
 
 impl Case {
-    pub const fn new(name: &'static str, run: fn(&Inputs) -> Result<Tensor>) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        run: impl Fn(&Inputs) -> Result<Tensor> + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            name,
+            name: name.into(),
             dtypes: FLOATS,
-            run,
+            run: Arc::new(run),
+            tolerance: None,
             converts: false,
         }
     }
 
-    pub const fn converting(self) -> Self {
+    pub fn with_tolerance(self, tolerance: f32) -> Self {
+        Self {
+            tolerance: Some(tolerance),
+            ..self
+        }
+    }
+
+    pub fn converting(self) -> Self {
         Self {
             converts: true,
             ..self
@@ -146,7 +187,7 @@ impl Case {
 /// How one case ran in one dtype.
 #[derive(Debug, Default)]
 pub struct Entry {
-    pub case: &'static str,
+    pub case: String,
     pub dtype: Option<DType>,
     pub error: Option<String>,
     /// The largest error over the reference's RMS, where past the dtype's tolerance (or a differing shape or index).
@@ -260,9 +301,24 @@ fn dispatched(count: &Dispatches) -> BTreeSet<&'static str> {
     }
 }
 
-fn run_one(case: &Case, device: &Device, dtype: DType) -> Entry {
+fn conversions(kernels: &BTreeSet<&'static str>) -> BTreeSet<&'static str> {
+    kernels
+        .iter()
+        .copied()
+        .filter(|k| CONVERSION_KERNELS.iter().any(|c| k.starts_with(c)))
+        .collect()
+}
+
+// `f32_conversions`: the conversions the case's F32 run dispatched (a matrix-core kernel's f16 operands, say), which a
+// 16-bit run converting as many times does in place of, not besides
+fn run_one(
+    case: &Case,
+    device: &Device,
+    dtype: DType,
+    f32_conversions: &BTreeSet<&'static str>,
+) -> Entry {
     let mut entry = Entry {
-        case: case.name,
+        case: case.name.clone(),
         dtype: Some(dtype),
         ..Entry::default()
     };
@@ -270,6 +326,7 @@ fn run_one(case: &Case, device: &Device, dtype: DType) -> Entry {
         device: &Device::Cpu,
         dtype: DType::F32,
         round: dtype,
+        reference: true,
     })
     .unwrap_or_else(|e| panic!("{}'s F32 reference failed: {e}", case.name));
     let before = fallback_counts();
@@ -278,6 +335,7 @@ fn run_one(case: &Case, device: &Device, dtype: DType) -> Entry {
         device,
         dtype,
         round: dtype,
+        reference: false,
     };
     let got = catch_unwind(AssertUnwindSafe(|| {
         let out = (case.run)(&inputs)?;
@@ -293,17 +351,15 @@ fn run_one(case: &Case, device: &Device, dtype: DType) -> Entry {
         }
     }
     entry.kernels = dispatched(&count);
-    if !case.converts && dtype != DType::F32 {
-        entry.widened = entry
-            .kernels
-            .iter()
-            .copied()
-            .filter(|k| CONVERSION_KERNELS.iter().any(|c| k.starts_with(c)))
-            .collect();
+    let converted = conversions(&entry.kernels);
+    if !case.converts && dtype != DType::F32 && converted.len() > f32_conversions.len() {
+        entry.widened = converted.difference(f32_conversions).copied().collect();
     }
     match got {
         Ok(Ok(out)) => match error(&out, &reference) {
-            Ok(err) if err > tolerance(dtype) || err.is_nan() => entry.off = Some(err),
+            Ok(err) if err > case.tolerance.unwrap_or(tolerance(dtype)) || err.is_nan() => {
+                entry.off = Some(err)
+            }
             Ok(_) => {}
             Err(e) => entry.error = Some(e.to_string()),
         },
@@ -322,16 +378,20 @@ fn run_one(case: &Case, device: &Device, dtype: DType) -> Entry {
     entry
 }
 
-/// Runs every case in each of its dtypes on `device`.
+/// Runs every case in each of its dtypes on `device` (F32 first, where a case runs in F32).
 pub fn sweep(device: &Device, cases: &[Case]) -> Vec<Entry> {
-    cases
-        .iter()
-        .flat_map(|case| {
-            case.dtypes
-                .iter()
-                .map(move |&dtype| run_one(case, device, dtype))
-        })
-        .collect()
+    let mut entries = Vec::new();
+    for case in cases {
+        let mut f32_conversions = BTreeSet::new();
+        for &dtype in case.dtypes {
+            let entry = run_one(case, device, dtype, &f32_conversions);
+            if dtype == DType::F32 {
+                f32_conversions = conversions(&entry.kernels);
+            }
+            entries.push(entry);
+        }
+    }
+    entries
 }
 
 /// The whole table, one line an entry: status, then the kernels it dispatched.

@@ -63,3 +63,37 @@ Break probe: Vulkan `affine` adding 0.01 fails the test (`new: affine f32 off ..
 Filed: Vulkan compares/where_cond/erf/conversions #1310, sorting #1311, scatter/index_add/16-bit selects #1312,
 transposed convs/pools/upsampling #1313; CUDA's tensor-level rms_norm and sorts #1314; CPU BF16 conv2d and one-row
 F16 matmul #1315.
+
+## Run 3 - 2026-12-15 16:39
+
+Slice 2, dense quantized matmuls: `crates/inference-nn/src/op_matrix/` builds each type `requantize::writable_types()`
+writes (33: F32/F16/BF16, the legacy and K types but Q8_1/Q8_K, IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL/XS and
+ik's IQ2-4_K/KS/KSS/KL/KT) at 256 x 2816 (flat imatrix), through `gguf_linear` (new: the loader's own `quant_linear`,
+multi-row decode on as decoders load), at 1, 3, 8, 70 and 200 rows. Reference: the CPU F32 product with the layer's
+`dequantize_w`. Tolerance 5e-2 (int8 activation blocks). Not covered, no writer: IQ4_KT, IQ5_K, IQ6_K, IQ5_KS,
+MXFP4, NVFP4.
+
+Harness change first: the BF16 run of a cm2 prompt matmul dispatched `convert_f16_bf16` (its f16 operand), which the
+F32 run does too as `convert_f16`, and it read as widening. A 16-bit run now counts as widened only when it dispatches
+more conversion kernels than the case's F32 run, and lists the ones the F32 run lacks.
+
+CPU 6.3 s, Vulkan 6.8 s, CUDA 8.2 s.
+
+CPU: no gaps. CUDA: no gaps (errors and results only: CUDA has no fallback or conversion count).
+
+Vulkan (386 entries):
+- 16 types fail at load in every dtype and row count (`<type> weights are not supported on Vulkan`): IQ1_S, IQ1_M,
+  IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ2_K, IQ3_K, IQ4_K, IQ2_KS, IQ3_KS, IQ4_KSS, IQ2_KL, IQ1_KT, IQ2_KT, IQ3_KT.
+- F32, F16 and BF16 GGUF weights and Q2_K run the whole product on the CPU (`cpu:qmatmul`): their QTensor stays in
+  host storage and `QTensor::vulkan_fwd` declines anything but `QStorage::Vulkan`. The loader builds exactly this for
+  a GGUF linear stored unquantized.
+- BF16 activations: the 8-row multi-row matvec writes f32 and narrows (`convert_bf16`) for every type, where 3 rows
+  writes bf16; the `mul_mmc_*` prompt kernels (Q3_K, IQ4_NL, IQ3_S, IQ4_KS at 70 and 200 rows) have no bf16 output.
+  The cm2 and int8 matrix-core kernels take bf16 natively.
+- F16 activations: every type widens (`widen_f16` in, `convert_f16` out); there are no f16 activation builds.
+
+Kernels by rows (F32, NVIDIA): 1 row `mat_vecs_<t>`, 3 and 8 `mat_vecs_multi_<t>`, 70 and 200 `mul_mm_cm2_<t>` (Q8_0
+at 200 `mul_mmq_cm_q8_0`, Q5_K too), `mul_mmc_<t>` for Q3_K, IQ4_NL, IQ3_S, IQ4_KS.
+
+Break probe: Vulkan's quantized forward scaling Q4_K's output by 1.1 fails all 15 Q4_K entries (`off`); reverted.
+`--lint --vulkan` 190/190.

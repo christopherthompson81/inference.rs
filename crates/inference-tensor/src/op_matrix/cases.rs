@@ -310,14 +310,7 @@ fn vulkan_op_matrix_matches_its_gap_list() {
         eprintln!("skipping: no Vulkan device");
         return;
     };
-    let vendor = device.as_vulkan_device().map_or(String::new(), |d| {
-        d.context()
-            .device_name()
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_lowercase()
-    });
+    let vendor = super::vendor(&device);
     check_gaps(
         &sweep(&device, &all()),
         &gap_list(&format!("vulkan-{vendor}")),

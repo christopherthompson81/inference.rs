@@ -1351,6 +1351,22 @@ fn quant_linear(
     Ok(Arc::new(layer))
 }
 
+/// A linear layer over GGUF blocks of `ty`, built as the GGUF loader builds one (no bias or scale).
+pub fn gguf_linear(
+    ty: GgufType,
+    dims: &[usize],
+    bytes: Vec<u8>,
+    device: &Device,
+    multi_row_decode: bool,
+) -> Result<Arc<dyn QuantMethod>> {
+    let weight = PackedBinding {
+        dtype: ty,
+        dims: dims.to_vec(),
+        data: bytes.into(),
+    };
+    quant_linear(weight, None, None, device, multi_row_decode)
+}
+
 // A row-scaled row keeps one scale for its whole length, so no column split lines up with it
 fn shard_unit(dtype: GgufType) -> usize {
     if dtype.has_row_scale() {
