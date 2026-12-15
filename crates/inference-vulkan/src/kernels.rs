@@ -54,6 +54,9 @@ const Y_BF16_ROWS: usize = 1 << 17;
 const X_BF16: u32 = 1;
 // a fused kernel's ACT_BF16: its activations (and their weights) bf16
 const ACT_BF16: u32 = 1;
+// hadamard_32.comp's HALVES
+const HADAMARD_FROM_BF16: u32 = 1;
+const HADAMARD_TO_BF16: u32 = 2;
 
 // quantize_q8_1's blocks a workgroup: 64 threads, 8 lanes a block
 const QUANTIZE_BLOCKS_A_GROUP: usize = 8;
@@ -423,7 +426,10 @@ kernels! {
     paged_decode_stream_wide_c16_f16: PAGED_DECODE_STREAM_WIDE_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES, 16;
     paged_decode_h512_quant: PAGED_DECODE_H512_QUANT, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_cache_write_quant: PAGED_CACHE_WRITE_QUANT, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_QUANT_PUSH_BYTES;
+    paged_cache_write_quant_bf16: PAGED_CACHE_WRITE_QUANT, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_QUANT_PUSH_BYTES, ACT_BF16;
     hadamard_32: HADAMARD_32, ops::HADAMARD_BINDINGS, ops::HADAMARD_PUSH_BYTES;
+    hadamard_32_from_bf16: HADAMARD_32, ops::HADAMARD_BINDINGS, ops::HADAMARD_PUSH_BYTES, HADAMARD_FROM_BF16;
+    hadamard_32_to_bf16: HADAMARD_32, ops::HADAMARD_BINDINGS, ops::HADAMARD_PUSH_BYTES, HADAMARD_TO_BF16;
 }
 
 impl Kernels {

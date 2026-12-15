@@ -334,3 +334,23 @@ f16 cache rows (`convert_half_f16 > paged_rows_write`) and `convert_bf16 > map_b
 Tests: `vulkan_half_conversions_match_the_cpu` checks BF16 <-> F16 bitwise against the CPU (break probe: reading the
 source as this half fails it); `vulkan_moe_combine_sums_each_rows_routes` (f32 and bf16, decode and prompt rows; break
 probe: the bf16 sum scaled by 0.98 fails it). `--lint --vulkan` 186/186.
+
+## Run 18 - 2026-12-15 08:12
+
+Quantized KV caches under BF16 activations. `small_gen.sh` on Qwen3-8B Q4_K_M with `--pa-cache-type q8` before the change: BF16
+111.4 / 102.5 tok/s (25-token / 2.9K-token prompts), F32 123.7 / 111.5. A profile normalized per decoded token (the lm_head
+matvec counting tokens) put BF16 ~440 us a token over F32: the cache's Hadamard rotation is f32, so a BF16 query widened
+before it (`convert_bf16`, 4096 values a layer), attention's output narrowed after it, and K and V widened before the
+quantized write (1024 values each); `hadamard_32` itself ran 148 us a token more.
+
+Change: `hadamard_32` builds reading bf16 (the query's rotation) or writing bf16 (the output's unrotation), used by the
+paged decode when a BF16 query meets a rotated cache; `paged_cache_write_quant` reads bf16 K/V rows (`ACT_BF16`).
+Prefill and QSA rows still widen.
+
+After (`inference.bf16`): q8 BF16 123.2 / 111.4, F32 120.5 / 111.4; q4 three rounds BF16 117.0, 114.2, 113.1 / 111.3,
+108.0, 110.9, F32 125.1, 116.8, 117.4 / 111.5, 100.2, 98.0 (this pair drifts ~5% round to round). BF16 texts unchanged:
+the bf16 values widen exactly. The 2.9K prompt stays ~2% slower in BF16 (prefill's widening).
+
+Tests: `vulkan_quantized_cache_scores_as_its_dequantized_rows` checks a BF16 query decodes bitwise as its f32 values (output
+rounded) and BF16 K/V rows write the same cache units as their f32 values, for q8, q4, q3/q5 and NVFP4. Break probes fail
+it: the bf16 unrotation truncating, the rotation reading the neighbouring value, the write reading the neighbouring key.

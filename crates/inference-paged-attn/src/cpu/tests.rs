@@ -1260,6 +1260,25 @@ fn quantized_cache_case(vk: &Device, head: usize) -> Result<()> {
         let (qk, qv) = (rows(k_bits)?, rows(v_bits)?);
         let on = |t: &Tensor| t.to_device(vk);
         reshape_and_cache(&on(&k)?, &on(&v)?, None, None, &qk, &qv, &on(&cpu_slots)?)?;
+        // bf16 rows quantize as their f32 values do
+        let (k16, v16) = (k.to_dtype(DType::BF16)?, v.to_dtype(DType::BF16)?);
+        // u8 or i16 units, exact as f32
+        let written = |k: &Tensor, v: &Tensor| -> Result<(Vec<f32>, Vec<f32>)> {
+            let (wk, wv) = (rows(k_bits)?, rows(v_bits)?);
+            reshape_and_cache(&on(k)?, &on(v)?, None, None, &wk, &wv, &on(&cpu_slots)?)?;
+            let bytes = |t: &Tensor| -> Result<Vec<f32>> {
+                t.to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()
+            };
+            Ok((bytes(&wk)?, bytes(&wv)?))
+        };
+        assert!(
+            written(&k16.to_dtype(DType::F32)?, &v16.to_dtype(DType::F32)?)?
+                == written(&k16, &v16)?,
+            "q{k_bits}/q{v_bits} bf16 rows"
+        );
         let prefill =
             inference_tensor::vulkan::paged_prefill(&inference_tensor::vulkan::PagedPrefill {
                 window: None,
@@ -1303,6 +1322,39 @@ fn quantized_cache_case(vk: &Device, head: usize) -> Result<()> {
             None,
             None,
         )?;
+        // a bf16 query decodes as its f32 values do, the output rounded to bf16 (the rotations read and write bf16)
+        let q16 = q.to_dtype(DType::BF16)?;
+        let [wide, narrow] = [q16.to_dtype(DType::F32)?, q16].map(|q| {
+            paged_attention(
+                &on(&q)?,
+                None,
+                None,
+                &qk,
+                &qv,
+                &on(&tables)?,
+                &on(&lens)?,
+                None,
+                CONTEXT,
+                scale,
+                NO_SOFTCAP,
+                None,
+                None,
+            )
+        });
+        let narrow = narrow?;
+        assert_eq!(narrow.dtype(), DType::BF16);
+        let bits = |t: &Tensor| -> Result<Vec<u16>> {
+            Ok(t.flatten_all()?
+                .to_vec1::<half::bf16>()?
+                .iter()
+                .map(|v| v.to_bits())
+                .collect())
+        };
+        assert_eq!(
+            bits(&wide?.to_dtype(DType::BF16)?)?,
+            bits(&narrow)?,
+            "q{k_bits}/q{v_bits} bf16 decode"
+        );
         let lone_diff = max_diff(&lone.to_device(&Device::Cpu)?, &want.narrow(0, last, 1)?)?;
         assert!(
             lone_diff <= QUANT_DECODE_TOLERANCE,

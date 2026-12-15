@@ -423,6 +423,14 @@ pub struct MoeCombine<'a> {
     pub y_bf16: bool,
 }
 
+/// Which side of [`Recorder::hadamard_32`] holds bf16.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HadamardHalves {
+    None,
+    FromBf16,
+    ToBf16,
+}
+
 pub struct Hyper<'a> {
     pub op: HyperOp,
     pub rows: usize,
@@ -3542,7 +3550,7 @@ pub struct PagedWrite<'a> {
     pub key_cache: &'a Arc<Buffer>,
     pub value_cache: &'a Arc<Buffer>,
     pub slots: At<'a>,
-    /// The key and value rows are bf16 (into an f16 cache only).
+    /// The key and value rows are bf16 (into an f16 or quantized cache only).
     pub bf16: bool,
 }
 
@@ -3707,9 +3715,9 @@ impl Recorder<'_> {
         if op.tokens == 0 {
             return Ok(());
         }
-        if op.bf16 && !s.f16 {
+        if op.bf16 && !s.f16 && s.quant.is_none() {
             return Err(Error::Invalid(
-                "bf16 rows are written only into an f16 cache".into(),
+                "bf16 rows are written only into an f16 or quantized cache".into(),
             ));
         }
         if let Some((k_bits, v_bits)) = s.quant {
@@ -3773,7 +3781,13 @@ impl Recorder<'_> {
             op.value_cache,
             op.slots.0,
         ];
-        self.context.kernels.paged_cache_write_quant.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = if op.bf16 {
+            &kernels.paged_cache_write_quant_bf16
+        } else {
+            &kernels.paged_cache_write_quant
+        };
+        pipeline.dispatch(
             self,
             &buffers.map(|b| b.buffer),
             &bytes,
@@ -3787,8 +3801,14 @@ impl Recorder<'_> {
 
     /// `out` = `x` with each of `values / 32` consecutive groups through the normalized 32-wide Hadamard transform
     /// (its own inverse: a query into a quantized cache's space, attention's output back out); in place when both
-    /// name the same place.
-    pub fn hadamard_32(&self, x: At<'_>, out: At<'_>, values: usize) -> Result<()> {
+    /// name the same place. f32 both, or bf16 `x` or (not both) `out` per `halves`.
+    pub fn hadamard_32(
+        &self,
+        x: At<'_>,
+        out: At<'_>,
+        values: usize,
+        halves: HadamardHalves,
+    ) -> Result<()> {
         if !values.is_multiple_of(QUANT_GROUP) {
             return Err(Error::Invalid(format!("hadamard of {values} values")));
         }
@@ -3798,7 +3818,13 @@ impl Recorder<'_> {
         }
         let wide = groups.div_ceil(QUANT_THREADS);
         let x_groups = wide.min(MAX_DISPATCH_GROUPS);
-        self.context.kernels.hadamard_32.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = match halves {
+            HadamardHalves::None => &kernels.hadamard_32,
+            HadamardHalves::FromBf16 => &kernels.hadamard_32_from_bf16,
+            HadamardHalves::ToBf16 => &kernels.hadamard_32_to_bf16,
+        };
+        pipeline.dispatch(
             self,
             &[x.0.buffer, out.0.buffer],
             &words(&[groups, x.1, out.1])?,

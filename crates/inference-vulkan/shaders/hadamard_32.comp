@@ -1,15 +1,24 @@
 #version 450
 // `out` = `x` with every 32 consecutive values (from x_off, `groups` of them) through the normalized 32-wide Hadamard
-// transform: a query rotated into a quantized cache's space, or attention's output rotated back out of it.
+// transform: a query rotated into a quantized cache's space, or attention's output rotated back out of it. HALVES
+// FROM_BF16 reads bf16 `x` (a bf16 query), TO_BF16 writes bf16 `o` (a bf16 layer's attention output).
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
 #include "kv_quant.glsl"
+#include "bf16.glsl"
 
 layout(local_size_x = 64) in;
 
+const uint FROM_BF16 = 1;
+const uint TO_BF16 = 2;
+layout(constant_id = 0) const uint HALVES = 0;
+
 layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 0) buffer X16 { uint16_t x16[]; };
 // in place where both bind one buffer: a thread reads its group whole before writing it
 layout(std430, binding = 1) buffer O { float o[]; };
+layout(std430, binding = 1) buffer O16 { uint16_t o16[]; };
 
 layout(push_constant) uniform PushConstants {
     uint groups;
@@ -24,10 +33,16 @@ void main() {
     }
     float v[32];
     [[unroll]] for (uint i = 0; i < 32; i++) {
-        v[i] = x[pc.x_off + g * 32 + i];
+        uint at = pc.x_off + g * 32 + i;
+        v[i] = HALVES == FROM_BF16 ? bf16_bits_to_f32(uint(x16[at])) : x[at];
     }
     hadamard32(v);
     [[unroll]] for (uint i = 0; i < 32; i++) {
-        o[pc.o_off + g * 32 + i] = v[i];
+        uint at = pc.o_off + g * 32 + i;
+        if (HALVES == TO_BF16) {
+            o16[at] = uint16_t(f32_to_bf16_bits(v[i]));
+        } else {
+            o[at] = v[i];
+        }
     }
 }
