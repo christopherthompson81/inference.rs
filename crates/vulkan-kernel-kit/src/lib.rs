@@ -3,6 +3,7 @@
 //! stream-ordered buffer pool shared across streams, capture and replay, pipelines built from SPIR-V with a persistent
 //! cache, and a per-dispatch profiler. It knows buffers, streams, pipelines and timings; kernels are its users'.
 
+mod arena;
 #[cfg(feature = "bench")]
 mod bench;
 #[cfg(feature = "bench")]

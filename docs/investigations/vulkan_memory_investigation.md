@@ -1,0 +1,140 @@
+# Vulkan device memory beside the offloaded expert cache (#1294)
+
+Qwen4-35B-A3B UD-Q5_K_S, RTX 3090, offloaded experts. Question: where does Vulkan spend the ~2 GB more than CUDA that
+#1294 reports, and how much of it can go back to cached experts?
+
+Method: VRAM from `nvidia-smi` every 100 ms, the desktop's use before the run subtracted ("base"). Scratch scripts:
+`peak.sh` (`bench`, 28K prompt), `serve_peak.sh` (`serve`, a ~40K-token prompt and 16 tokens; `SLOTS`/`CHUNK` pin
+`--moe-expert-cache` and `--max-prefill-chunk-tokens`), `trace.py` (after-load plateau and peak).
+
+## Run 1 - 2026-12-14 21:05
+
+Confounds first. Default plans differ in slots (CUDA 208, Vulkan 192-196) and in the prompt chunk the planner hands the
+spare memory to (CUDA 1,536, Vulkan 1,024 at default; pinned at 192 slots CUDA 8,192, Vulkan 2,048), and the desktop's
+own use moved between runs (764-1,982 MiB). Pinning only the slots leaves the chunks unequal, so it compares nothing.
+
+Equal settings, `serve_peak.sh` with `SLOTS=192 CHUNK=1024`, 40,208 prompt tokens, base 764 MiB:
+```
+          after load   peak        peak over load   prompt
+CUDA      19,493 MiB   20,397 MiB     +904 MiB      15.2 s
+Vulkan    20,431 MiB   22,691 MiB   +2,260 MiB      15.5 s
+```
+The gap is real: ~0.9 GiB already after load, ~1.35 GiB more during a long prompt. Of the latter, a long prompt's
+staged experts (two layers x 64 uncached x ~2.1 MB, ~270 MB) are a part.
+
+Allocation sites on Vulkan (probe, removed: every new device allocation of 4 MiB or more with its call site, `bench`
+28K at 192 slots): expert cache 120 stacks, 15.74 GiB (2.1 MB an expert x 192 x 40); embedding and output head 2 x 515
+MiB (Q8_0; CUDA keeps the embedding on the device too unless asked); per-layer tables 30 x 20 MiB; recurrent pool 240
+MiB; paged KV 228 MiB. Churn over the run: engine forward temporaries 9.3 GiB in 148 new allocations, staging 4.0 GiB
+in 99. The kit's live pool buffers (profiler) are ~1.6 GB during the prompt, 64 and 128 MiB temporaries the largest.
+
+Next: what Vulkan holds after load that CUDA does not (warmup temporaries kept by the pool's `STALE_KEEP_BYTES` 1 GiB?
+driver memory outside the kit?), then the prompt's extra (temporaries held to their batch's fence).
+
+## Run 2 - 2026-12-14 21:15
+
+Where Vulkan's extra sits (probes, removed; `serve_peak.sh SLOTS=192 CHUNK=1024`, `VULKAN_KIT_PROFILE=batches`):
+- Outside the kit (driver, pipelines, descriptors): `nvidia-smi` minus the kit's held bytes, ~280 MiB after load, ~570
+  at the prompt's peak.
+- The pool's idle device bytes (its free lists, a probe mirroring `Pool::device_bytes`): 648 MB right after load
+  (warmup temporaries), 1.5 GB at the prompt's window ends, up to 2.46 GB within them, while the same windows made
+  ~2.3-3.0 GB of new allocations.
+- The pool's keep limit is not it: `STALE_KEEP_BYTES = 0` gave the same after-load and peak to the MiB (`release_idle`
+  does not run between load and the prompt).
+
+The cause is the allocator's policy: a miss takes fresh device memory while `device_free()` exceeds the request plus
+`ROOM_MARGIN_BYTES`, and waits on the oldest batch only below that. So Vulkan grows into whatever headroom the plan
+leaves, and the planner keeps that headroom on purpose (`VULKAN_ACTIVATION_RESERVE_BYTES`, 2 GiB).
+
+Without that reserve (probe build `VULKAN_ACTIVATION_RESERVE_BYTES = 0`; the stock planner shrinks a requested 208 or
+216 back to 192), 208 slots, CHUNK 1024:
+```
+                        after load   peak        over load   40K prompt
+Vulkan 192 (stock)      20,431 MiB   22,691 MiB  +2,260       15.0 s
+Vulkan 208 (no floor)   21,747 MiB   22,837 MiB  +1,090       23.4 s (27.6 s profiled: 4,955 waits for room)
+CUDA 192                19,493 MiB   20,397 MiB    +904       15.2 s
+```
+Decode (`dec_text2.sh`, alternated twice, tok/s story / compiler): 192 slots 120.6 / 117.9, 119.9 / 116.4; 208 slots
+119.5 / 120.3, 120.4 / 120.0. So 16 more slots are worth ~+2.6% on the compiler prompt and nothing on the story, and
+they fit, but a long prompt then runs 55% slower: its temporaries wait for room instead of reusing freed buffers, which
+CUDA's stream-ordered frees allow at once. The memory to win back is the prompt's, and it has to come from reuse, not
+from a smaller reserve alone.
+
+Next: which allocations wait (size classes, streams: the staged experts are written on the transfer queue and read on
+compute, so they are takeable only once idle).
+
+## Run 3 - 2026-12-14 21:20
+
+Which allocations wait for room (probe, removed; no activation floor, 208 slots, CHUNK 1024; 40K prompt 19.6 s in
+this build). 1,484 waits: 160 MiB x448, 256 MiB x420, 128 MiB x264 on the compute stream, 40 MiB x106 on the transfer
+stream (staging). At each wait the pool's idle device memory had a median of 880 MiB (max 1,621), of which ~743 MiB
+(median) was in classes smaller than the request and none was a takeable class that fit (other-stream fitting: max
+160 MiB, captured: 0).
+
+So the memory is there but cut into the wrong sizes: the pool reuses whole buffers of one size class (or up to
+`FIT_RATIO` larger), each its own `vkAllocateMemory`, and cannot join two idle 128 MiB buffers into a 256 MiB one.
+CUDA's stream-ordered allocator splits and merges ranges of a few large blocks, so the same frees serve any size.
+
+## Run 4 - 2026-12-14 21:28
+
+Stopgaps, same settings (no floor, 208 slots, CHUNK 1024, 40K prompt; stock 192 slots with the floor is 15.0 s):
+```
+no floor, stock pool                     21.6 s   peak 22,730 MiB
+free idle buffers before waiting         17.3 s   peak 22,966 MiB
+ROOM_MARGIN_BYTES 512 -> 128 MiB         34.5 s   peak 23,154 MiB
+```
+Freeing idle buffers of other sizes first (instead of waiting on the oldest batch) recovers half the loss: a free and
+a fresh `vkAllocateMemory` per miss still cost. A smaller margin is much worse: allocating near the edge stalls the
+driver, as `ROOM_MARGIN_BYTES`'s comment says. Neither is the fix.
+
+Next: suballocate. A few large device blocks allocated once; buffers bound at offsets with best-fit placement and freed
+neighbours merged; reuse of a freed range keeps the pool's stream and fence rules. That removes the per-buffer
+allocations and makes idle memory of any size reusable, which should let the 2 GiB activation floor shrink to what a
+prompt's live temporaries need.
+
+## Run 5 - 2026-12-14 21:34
+
+Suballocation (`crates/vulkan-kernel-kit/src/arena.rs`): pooled device buffers (up to `MAX_POOLED_BYTES`) get their
+own `vk::Buffer` bound at an offset of a 512 MiB block, best fit across blocks, neighbours merged as ranges come back.
+A range comes back when its allocation drops (its batches finished); the pool's whole-buffer, stream-ordered reuse
+stays in front. A pool miss carves a range; else frees the pool's idle buffers (now a `vkDestroyBuffer` and a merge
+each) and carves again; else opens a block while the device has room past `ROOM_MARGIN_BYTES`; else waits on the
+oldest batch. The barriers are global memory barriers, so a new buffer over an old buffer's range needs no new rule.
+
+`serve_peak.sh`, CHUNK 1024, 40K prompt, base 869 MiB:
+```
+                                     after load   peak        over load   prompt
+stock, 192 (2 GiB floor)             20,431       22,691      +2,260      15.0 s
+stock pool, no floor, 208            21,419       22,730      +1,311      21.6 s
+arena, 192 (2 GiB floor)             20,365       22,556      +2,191      14.7 s
+arena, no floor, 208                 21,352       22,696      +1,344      14.8 s
+CUDA 192 (Run 1, base 764)           19,493       20,397        +904      15.2 s
+```
+The arena makes the floor unnecessary for the prompt's speed: 16 more slots at the same peak as stock 192 and no
+slower. The prompt's working set above load is still ~440 MiB more than CUDA's.
+
+## Run 6 - 2026-12-14 21:58
+
+The arena kept, the 2 GiB activation floor now for Vulkan iGPUs only (their buffers are mapped host RAM, outside the
+arena). Two kit tests pinned per-buffer device bytes and the stale drain: the arena's miss path had skipped
+`drain_stale`, so an earlier phase's idle buffers would have kept their ranges (fixed: it drains first); the device
+bytes test now pins blocks (a range back to its block, the empty block freed). New device test: two idle quarter-block
+buffers serve a half-block one without a second block; with merging broken on purpose it fails (a second block).
+
+Suite: `--lint --vulkan` 177/178, the one failure an abort with `malloc(): unsorted double linked list corrupted` in
+`flash_next_vulkan_kv_on_host_decodes_as_in_vram` (#1218's abort); that test passed 8/8 alone, and three more full runs
+passed 178/178, so one abort in five full runs here against one in about three on master this session.
+
+Default plans, `serve_peak.sh` with nothing pinned, 40K prompt, base 866 MiB:
+```
+            slots  chunk  after load  peak        over load  prompt
+Vulkan       200   2048   21,023      22,798      +1,775     14.6 s   (stock: 192-196 slots, 1,024 chunk)
+CUDA         208   2048   20,483      21,467        +984     15.1 s
+```
+Decode at 208 slots (no floor) against stock 192, alternated twice (`dec_text2.sh`, tok/s story / compiler): stock
+119.7 / 117.4, 119.7 / 115.7; arena 122.1 / 120.7, 121.7 / 119.4, outputs identical.
+
+Left: Vulkan still holds ~0.9 GiB more than CUDA right after load at equal slots (Run 1: driver objects ~280 MiB,
+the staged experts ~235 MiB at 200 slots, and the warmup's temporaries, now in arena blocks), which is what keeps the
+planner 8 slots short of CUDA; and the arena grows into the headroom while the device has room for a block, so its
+peak sits ~1 GiB under the device's size whatever the plan.

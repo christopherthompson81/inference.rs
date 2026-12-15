@@ -99,6 +99,9 @@ struct Allocation {
     memory: vk::DeviceMemory,
     ptr: *mut u8,
     size: u64,
+    // the range of an arena block it is bound to, `range` 0 for memory of its own
+    offset: u64,
+    range: u64,
 }
 
 /// A pooled allocation, shared by the buffer using it, the pool while it is idle, and the batches whose commands use
@@ -228,6 +231,16 @@ impl BufferPool {
 impl Allocation {
     // frees it, and takes device memory off the context's count
     unsafe fn release(self, context: &Device) {
+        if self.range != 0 {
+            // SAFETY: the caller's contract
+            unsafe { context.device.destroy_buffer(self.buffer, None) };
+            context
+                .arena
+                .lock()
+                .expect("vulkan arena poisoned")
+                .give_back(self.memory, self.offset, self.range);
+            return;
+        }
         if self.ptr.is_null() {
             let held = context.device_bytes.fetch_sub(self.size, Ordering::Relaxed) - self.size;
             crate::stream::note_device_free(self.size, held);
@@ -239,10 +252,14 @@ impl Allocation {
     unsafe fn free(self, device: &ash::Device) {
         // SAFETY: the caller's contract that the GPU no longer uses it
         unsafe {
+            device.destroy_buffer(self.buffer, None);
+            // an arena's block is freed with the arena
+            if self.range != 0 {
+                return;
+            }
             if !self.ptr.is_null() {
                 device.unmap_memory(self.memory);
             }
-            device.destroy_buffer(self.buffer, None);
             device.free_memory(self.memory, None);
         }
     }
@@ -421,18 +438,12 @@ impl Buffer {
             )
         };
         let mut pooled = take();
-        // short of room, finished work's buffers come back before any idle one is freed: a prompt's temporaries
-        // (recorded a forward ahead of the GPU) are the sizes the next ones take
-        let waiting = crate::stream::time(crate::stream::HostPhase::AllocWait);
-        while pooled.is_none()
-            && device_local
-            && context.device_free() < capacity + ROOM_MARGIN_BYTES
-            && context.try_wait_oldest()?
-        {
-            crate::stream::note_room_wait();
-            pooled = take();
+        if pooled.is_none() && device_local && !context.unified && capacity <= MAX_POOLED_BYTES {
+            match Self::from_arena(context, len, capacity, &take)? {
+                Ok(made) => return Ok(made),
+                Err(taken) => pooled = taken,
+            }
         }
-        drop(waiting);
         if let Some(held) = pooled {
             let Allocation { buffer, ptr, .. } = held.allocation;
             let early = !ptr.is_null() && !Held::idle(&held);
@@ -461,6 +472,154 @@ impl Buffer {
             crate::stream::note_live(made.buffer, capacity);
         }
         Ok(made)
+    }
+
+    // a pool miss's device buffer, bound into the arena: a range that fits, else one the pool's idle buffers leave
+    // once freed (merged with their neighbours), else a new block while the device has room for one, else one finished
+    // work leaves, whose buffers may also come back to the pool for `take`; `Err` with what `take` found, or with
+    // `None` when nothing is left to wait on, for a buffer of its own
+    fn from_arena(
+        context: &Arc<Device>,
+        len: usize,
+        capacity: u64,
+        take: &dyn Fn() -> Option<Arc<Held>>,
+    ) -> Result<std::result::Result<Self, Option<Arc<Held>>>> {
+        let stale = context
+            .pool
+            .lock()
+            .expect("vulkan pool poisoned")
+            .drain_stale(std::time::Instant::now());
+        drop(stale);
+        let mut freed_idle = false;
+        loop {
+            if let Some(made) = Self::carved(context, len, capacity, freed_idle)? {
+                crate::stream::note_live(made.buffer, capacity);
+                return Ok(Ok(made));
+            }
+            if !freed_idle {
+                freed_idle = true;
+                let _timer = crate::stream::time(crate::stream::HostPhase::AllocFreeIdle);
+                let idle = context
+                    .pool
+                    .lock()
+                    .expect("vulkan pool poisoned")
+                    .drain_idle(true);
+                drop(idle);
+                continue;
+            }
+            let waiting = crate::stream::time(crate::stream::HostPhase::AllocWait);
+            if !context.try_wait_oldest()? {
+                return Ok(Err(None));
+            }
+            drop(waiting);
+            crate::stream::note_room_wait();
+            if let Some(held) = take() {
+                return Ok(Err(Some(held)));
+            }
+            freed_idle = false;
+        }
+    }
+
+    // a buffer bound to a free range of the arena, or with `grow` to a new block when none fits and the device has
+    // room for one past ROOM_MARGIN_BYTES; `None` when neither
+    fn carved(
+        context: &Arc<Device>,
+        len: usize,
+        capacity: u64,
+        grow: bool,
+    ) -> Result<Option<Self>> {
+        let _timer = crate::stream::time(crate::stream::HostPhase::AllocNew);
+        let device = &context.device;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        let info = sharing(
+            context,
+            vk::BufferCreateInfo::default().size(capacity).usage(usage),
+        );
+        // SAFETY: the create info outlives the call
+        let buffer = unsafe { device.create_buffer(&info, None)? };
+        // SAFETY: the buffer was created on this device
+        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let range = requirements
+            .size
+            .next_multiple_of(crate::arena::RANGE_ALIGN);
+        let mut arena = context.arena.lock().expect("vulkan arena poisoned");
+        let memory_type = arena.memory_type().or_else(|| {
+            context.memory_type(
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+        });
+        let usable = requirements.alignment <= crate::arena::RANGE_ALIGN
+            && memory_type.is_some_and(|t| requirements.memory_type_bits & (1 << t) != 0);
+        let mut place = usable.then(|| arena.carve(range)).flatten();
+        if place.is_none() && usable && grow {
+            let block = range.max(crate::arena::BLOCK_BYTES);
+            if context.device_free() >= block + ROOM_MARGIN_BYTES {
+                let memory_type = memory_type.expect("a usable memory type");
+                let alloc = vk::MemoryAllocateInfo::default()
+                    .allocation_size(block)
+                    .memory_type_index(memory_type);
+                // SAFETY: the block is freed with the arena
+                match unsafe { device.allocate_memory(&alloc, None) } {
+                    Ok(memory) => {
+                        let held = context.device_bytes.fetch_add(block, Ordering::Relaxed) + block;
+                        crate::stream::note_device_allocation(block, held);
+                        arena.add(memory, block, memory_type);
+                        place = arena.carve(range);
+                    }
+                    Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) => {}
+                    Err(err) => {
+                        // SAFETY: the buffer is unused
+                        unsafe { device.destroy_buffer(buffer, None) };
+                        return Err(err.into());
+                    }
+                }
+            }
+        }
+        drop(arena);
+        let Some((memory, offset)) = place else {
+            // SAFETY: the buffer is unused
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Ok(None);
+        };
+        // SAFETY: the range is this buffer's alone until the buffer's allocation drops
+        if let Err(err) = unsafe { device.bind_buffer_memory(buffer, memory, offset) } {
+            // SAFETY: the buffer is unused
+            unsafe { device.destroy_buffer(buffer, None) };
+            context
+                .arena
+                .lock()
+                .expect("vulkan arena poisoned")
+                .give_back(memory, offset, range);
+            return Err(err.into());
+        }
+        let held = Arc::new(Held {
+            context: Arc::downgrade(context),
+            allocation: Allocation {
+                buffer,
+                memory,
+                ptr: std::ptr::null_mut(),
+                size: capacity,
+                offset,
+                range,
+            },
+            usage: Usage::default(),
+            captured: AtomicBool::new(false),
+        });
+        #[cfg(feature = "bench")]
+        crate::record::note_buffer(buffer, capacity);
+        Ok(Some(Self {
+            context: context.clone(),
+            buffer,
+            ptr: std::ptr::null_mut(),
+            len,
+            capacity,
+            held: Some(held),
+            pooled: true,
+            early: AtomicBool::new(false),
+        }))
     }
 
     /// A buffer of `len` bytes placed as `new` places it, allocated to size and freed when dropped, for long-lived data
@@ -577,6 +736,8 @@ impl Buffer {
                     memory,
                     ptr,
                     size: capacity,
+                    offset: 0,
+                    range: 0,
                 },
                 usage: Usage::default(),
                 captured: AtomicBool::new(false),
@@ -1023,7 +1184,26 @@ impl Device {
         }
         drop(pool);
         drop(idle);
+        free_empty_blocks(self);
     }
+}
+
+// frees the arena's blocks no buffer is bound into, returning how many bytes
+fn free_empty_blocks(context: &Device) -> u64 {
+    let empty = context
+        .arena
+        .lock()
+        .expect("vulkan arena poisoned")
+        .take_empty();
+    let mut freed = 0;
+    for (memory, size) in empty {
+        // SAFETY: no buffer is bound into the block
+        unsafe { context.device.free_memory(memory, None) };
+        let held = context.device_bytes.fetch_sub(size, Ordering::Relaxed) - size;
+        crate::stream::note_device_free(size, held);
+        freed += size;
+    }
+    freed
 }
 
 // frees idle device buffers, the largest first, until `capacity` more device memory leaves ROOM_MARGIN_BYTES free;
@@ -1038,6 +1218,7 @@ fn make_room(context: &Device, capacity: u64) -> Result<()> {
             .pop_largest(true);
         match largest {
             Some(held) => drop(held),
+            None if free_empty_blocks(context) > 0 => {}
             None if !synchronized => {
                 synchronized = true;
                 if !context.try_synchronize()? {
@@ -1103,6 +1284,31 @@ impl BufferPool {
                 .count();
             out.extend(entries.drain(..stale).map(|(_, held)| held));
             self.forget(key, stale);
+        }
+        out
+    }
+
+    // the allocations of one placement nothing but the pool holds, out of the pool
+    fn drain_idle(&mut self, device_local: bool) -> Vec<Arc<Held>> {
+        let mut out = Vec::new();
+        let mut gone = Vec::new();
+        for (&key, entries) in self
+            .free
+            .iter_mut()
+            .filter(|(key, _)| key.0 == device_local)
+        {
+            let before = entries.len();
+            entries.retain(|(_, held)| {
+                let idle = Held::idle(held);
+                if idle {
+                    out.push(held.clone());
+                }
+                !idle
+            });
+            gone.push((key, before - entries.len()));
+        }
+        for (key, n) in gone {
+            self.forget(key, n);
         }
         out
     }
@@ -1741,22 +1947,60 @@ mod tests {
             .iter()
             .map(|&len| Buffer::new(&context, len))
             .collect::<Result<_>>()?;
-        let held: u64 = sizes.iter().map(|&len| capacity(len as u64)).sum();
-        let device = !context.is_unified();
-        let expect = |bytes| if device { base + bytes } else { base };
-        assert_eq!(context.device_bytes.load(Ordering::Relaxed), expect(held));
-        drop(buffers);
-        assert_eq!(context.device_bytes.load(Ordering::Relaxed), expect(held));
-        if device {
-            let largest = context.pool.lock().unwrap().pop_largest(true).unwrap();
-            assert_eq!(largest.allocation.size, capacity(40 << 20));
-            // the pool's was the last hold, so it frees as it drops
-            drop(largest);
-            assert_eq!(
-                context.device_bytes.load(Ordering::Relaxed),
-                expect(held - capacity(40 << 20))
-            );
+        if context.is_unified() {
+            drop(buffers);
+            assert_eq!(context.device_bytes.load(Ordering::Relaxed), base);
+            return Ok(());
         }
+        let block = crate::arena::BLOCK_BYTES;
+        let ranges = || context.arena.lock().unwrap().free_bytes();
+        let held: u64 = sizes.iter().map(|&len| capacity(len as u64)).sum();
+        // one block holds all three
+        assert_eq!(context.device_bytes.load(Ordering::Relaxed), base + block);
+        assert_eq!(ranges(), block - held);
+        drop(buffers);
+        let largest = context.pool.lock().unwrap().pop_largest(true).unwrap();
+        assert_eq!(largest.allocation.size, capacity(40 << 20));
+        // the pool's was the last hold: its range goes back to the block, which stays
+        drop(largest);
+        assert_eq!(ranges(), block - held + capacity(40 << 20));
+        assert_eq!(context.device_bytes.load(Ordering::Relaxed), base + block);
+        drop(context.pool.lock().unwrap().drain(true));
+        assert_eq!(free_empty_blocks(&context), block);
+        assert_eq!(context.device_bytes.load(Ordering::Relaxed), base);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_neighbours_serve_a_larger_buffer_without_a_new_block() -> Result<()> {
+        let context = match Device::new() {
+            Ok(context) => context,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        if context.is_unified() {
+            return Ok(());
+        }
+        let half = crate::arena::BLOCK_BYTES as usize / 4;
+        let base = context.device_bytes.load(Ordering::Relaxed);
+        let first = Buffer::new(&context, half)?;
+        let second = Buffer::new(&context, half)?;
+        let rest = Buffer::new(&context, 2 * half)?;
+        assert_eq!(
+            context.device_bytes.load(Ordering::Relaxed),
+            base + crate::arena::BLOCK_BYTES
+        );
+        drop(first);
+        drop(second);
+        // no class holds one this size, so the two idle ones are freed and their merged range taken
+        let joined = Buffer::new(&context, 2 * half)?;
+        assert_eq!(
+            context.device_bytes.load(Ordering::Relaxed),
+            base + crate::arena::BLOCK_BYTES
+        );
+        drop((joined, rest));
         Ok(())
     }
 

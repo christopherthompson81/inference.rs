@@ -58,14 +58,14 @@ const CUDA_FREE_FLOOR_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const CUDA_WARM_CACHE_DIVISOR: usize = 128;
 const CUDA_WARM_CACHE_MIN_BYTES: usize = 256 * 1024 * 1024;
 const CUDA_WARM_CACHE_MAX_BYTES: usize = 1024 * 1024 * 1024;
-// the device memory a discrete Vulkan GPU's KV cache leaves for activations: its buffer pool holds a recorded step's
-// temporaries until the step's fence, more than CUDA's stream-ordered frees do
+// the memory a Vulkan iGPU's KV cache leaves for activations: its buffer pool holds a recorded step's temporaries
+// until the step's fence, more than CUDA's stream-ordered frees do (a discrete GPU's arena reuses any freed range)
 const VULKAN_ACTIVATION_RESERVE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
-/// The device memory a cache leaves for later use on `device` when `reserved` is asked: at least a discrete Vulkan GPU's
+/// The device memory a cache leaves for later use on `device` when `reserved` is asked: at least a Vulkan iGPU's
 /// activation reserve there.
 pub fn device_reservation_bytes(device: &Device, reserved: usize) -> usize {
-    if device.is_vulkan() {
+    if device.is_vulkan() && !inference_tensor::vulkan::is_discrete(device) {
         reserved.max(VULKAN_ACTIVATION_RESERVE_BYTES)
     } else {
         reserved
