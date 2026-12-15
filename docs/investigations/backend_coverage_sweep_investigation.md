@@ -100,3 +100,46 @@ Break probe: Vulkan's quantized forward scaling Q4_K's output by 1.1 fails all 1
 
 Filed: Vulkan's 16 unsupported types #1317, F32/F16/BF16 GGUF linears and Q2_K on the CPU #1318, BF16/F16 activation
 conversions #1319; the six types no writer produces (IQ4_KT, IQ5_K, IQ6_K, IQ5_KS, MXFP4, NVFP4) #1320.
+
+## Run 4 - 2026-12-15 17:12
+
+Slice 2b, MoE experts: each writable type's gated stacks (4 experts, hidden 512, intermediate 256, top 2) written to a
+temporary GGUF (`gguf_file::write_header`), opened through `GgufWeightSource` and built by `MoEExperts::new` as Qwen's
+layers build them, at 1, 3, 8, 70 and 200 tokens. Reference: the routed SwiGLU over the dequantized stacks in F32.
+
+Three harness mistakes on the way, each found by a probe rather than assumed:
+- First CPU run: every quantized type "off" growing with tokens (1 token fine, 200 tokens 0.3). Per-token probe on
+  Q8_0: each token 3% of its own RMS, batch-independent (a token's output identical in batches of 3 to 8). The
+  metric was the fault: the worst value over the whole output's RMS punishes tokens whose outputs are large. Then
+  still 7-11% on the 256-block types at 8+ tokens: the CPU quantizes the down projection's input (silu(gate) * up,
+  heavy-tailed) to Q8_K, one scale per 256, and the worst value of a long row lands several times its RMS error out.
+  The metric is now each row's RMS error over the row's RMS (floored at a quarter of the output's), worst row.
+- Unquantized stacks erred in BF16/F16 (`dtype mismatch in mul, lhs: F32, rhs: BF16`): the harness opened the
+  weight source in F32 and passed routing weights in the activation dtype. Models open the source in their dtype and
+  the router's top-k returns F32 weights (`moe_router_topk`). Fixed both; then the BF16 runs showed `convert_bf16` on
+  every type: the harness converting its own weights on the device. `Inputs::held_in` builds them in F32 directly.
+- Error messages kept only their first line (`moe experts forward`); the table now joins the chain.
+
+Expert stacks of a type with no Vulkan expert kernel run on the host from the mapped blocks (`MappedCpuExperts`),
+dispatching nothing and counted nowhere; it now counts as `cpu:moe_experts_mapped_cpu`
+(`inference_tensor::vulkan::note_cpu_fallback` is public for crates above inference-tensor).
+
+Tolerances set from measured worst cases, each with ~2x margin to the next: F32 2e-3, BF16 1.5e-2, F16 2e-3; dense
+quantized 1e-2 (CPU and Vulkan worst 5.1e-3); experts 8e-2 (worst 5.0e-2). The table prints each entry's error.
+
+Measured:
+- Dense quantized: CPU and Vulkan <= 5.1e-3 every type. CUDA 4-5e-3 except the types with a per-block minimum or
+  delta at 70 and 200 rows, in every dtype: Q4_1, Q5_1, Q2_K, Q4_K, Q5_K, IQ1_S 1.6-2.0e-2 (8 rows 3.9-6.4e-3).
+- Experts at 200 tokens: Vulkan 0.6-5e-3 (cm2 and grouped kernels); CPU up to 2.8e-2 (Q8_K on the down input);
+  CUDA 1.4-2.0e-2, and the same minimum-term types 3.1-4.6e-2 (Q2_K 4.6e-2, Q5_K 4.1e-2, Q4_K 3.8e-2, Q5_1 3.5e-2,
+  IQ1_S 3.4e-2, Q4_1 3.1e-2). CUDA's IQ1_M experts 5e-7 (an exact path).
+- Tensor ops: CUDA `sum_last` F16 4.4e-3 (sum_long_row 8.1e-4, so the short-row reduction sums in f16), new on the
+  list; CPU `softmax_first` BF16 8.2e-3, off the list (four bf16 roundings, within 1.5e-2); CPU `matmul_1_row` F16
+  3.5e-3, still on.
+
+Lists: CPU none (dense and experts). CUDA: the six minimum-term types at 70/200 rows, 36 entries. Vulkan experts: 17
+types on the host in every dtype (Q2_K and #1317's 16), unquantized stacks converting in BF16, F16 widening
+everywhere (#1319).
+
+Break probes: Vulkan's expert combine scaling its routing weights by 1.1 fails 195 expert entries (the host-path
+types and float stacks don't pass through it); reverted. `--lint --tests` 3566/3566, `--lint --vulkan` 190/190.

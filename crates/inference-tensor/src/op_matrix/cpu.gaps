@@ -1,5 +1,4 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-softmax_first bf16 off
 matmul_1_row f16 off
 conv2d bf16 error
 conv2d_stride bf16 error

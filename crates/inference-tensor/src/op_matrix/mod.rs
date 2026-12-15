@@ -17,13 +17,15 @@ pub const UPDATE_ENV: &str = "INFERENCE_OP_MATRIX_UPDATE";
 /// The activation dtypes a float case runs in.
 pub const FLOATS: &[DType] = &[DType::F32, DType::BF16, DType::F16];
 
-// largest error over the reference's RMS: F32 allows f32 matmuls rounded to f16 on matrix cores, BF16 and F16 their
-// output's rounding and 16-bit sums
-const F32_TOLERANCE: f32 = 5e-3;
-const BF16_TOLERANCE: f32 = 3e-2;
-const F16_TOLERANCE: f32 = 5e-3;
+// largest RMS error of a row over its RMS: F32 allows f32 matmuls rounded to f16 on matrix cores, BF16 a bf16 rounding
+// a step of a composed op (softmax over a non-last dim takes four), F16 its output's rounding and f32 sums
+const F32_TOLERANCE: f32 = 2e-3;
+const BF16_TOLERANCE: f32 = 1.5e-2;
+const F16_TOLERANCE: f32 = 2e-3;
+// a row's RMS counts as at least this share of the whole output's
+const ROW_RMS_FLOOR: f32 = 0.25;
 // an error message's share of the table
-const DETAIL_CHARS: usize = 100;
+const DETAIL_CHARS: usize = 240;
 // pipelines that convert between dtypes: a case dispatching one around its kernel runs in F32
 const CONVERSION_KERNELS: &[&str] = &["convert", "widen"];
 // the first line of a written gap list
@@ -52,6 +54,12 @@ impl Inputs<'_> {
     /// The dtype the op runs in (F32 for the reference).
     pub fn dtype(&self) -> DType {
         self.dtype
+    }
+
+    /// These inputs held in `dtype` (still rounded to the dtype under test), for an operand a model keeps in its own
+    /// dtype whatever the activations' (a router's F32 weights).
+    pub fn held_in(&self, dtype: DType) -> Inputs<'_> {
+        Inputs { dtype, ..*self }
     }
 
     fn tensor(&self, values: Vec<f32>, dims: &[usize]) -> Result<Tensor> {
@@ -149,7 +157,7 @@ pub struct Case {
     pub name: String,
     pub dtypes: &'static [DType],
     pub run: Run,
-    /// The largest error over the reference's RMS this case allows in place of its dtype's.
+    /// The largest RMS error of a row over its RMS this case allows in place of its dtype's.
     pub tolerance: Option<f32>,
     /// Whether the op is a conversion, so conversion kernels are its own and not a widening around it.
     pub converts: bool,
@@ -190,8 +198,10 @@ pub struct Entry {
     pub case: String,
     pub dtype: Option<DType>,
     pub error: Option<String>,
-    /// The largest error over the reference's RMS, where past the dtype's tolerance (or a differing shape or index).
+    /// The largest RMS error of a row over its RMS, where past the dtype's tolerance (or a differing shape or index).
     pub off: Option<f32>,
+    /// The error measured (as `off`), past tolerance or not.
+    pub measured: Option<f32>,
     /// Ops that ran on the CPU over host copies.
     pub cpu: BTreeSet<&'static str>,
     /// Conversion kernels around the op's kernel.
@@ -242,7 +252,13 @@ fn values(t: &Tensor) -> Result<Vec<f32>> {
         .to_vec1()
 }
 
-// the largest error over the reference's RMS, or infinite for a differing shape, a NaN or a wrong index
+fn rms(values: &[f32]) -> f32 {
+    (values.iter().map(|v| v * v).sum::<f32>() / values.len().max(1) as f32).sqrt()
+}
+
+// the largest RMS error of a row (along the last dim) over that row's RMS, floored at a share of the whole output's so
+// a near-zero row doesn't divide by nothing; infinite for a differing shape, a NaN or a wrong index. RMS, not the worst
+// value: int8 activation blocks put a long row's worst value several times its RMS error out
 fn error(got: &Tensor, want: &Tensor) -> Result<f32> {
     if got.dims() != want.dims() {
         return Ok(f32::INFINITY);
@@ -251,19 +267,17 @@ fn error(got: &Tensor, want: &Tensor) -> Result<f32> {
     if !want.dtype().is_float() {
         return Ok(if g == w { 0.0 } else { f32::INFINITY });
     }
-    let rms = (w.iter().map(|v| v * v).sum::<f32>() / w.len().max(1) as f32).sqrt();
-    let worst = g
-        .iter()
-        .zip(&w)
-        .map(|(g, w)| {
-            if g.is_nan() != w.is_nan() {
-                f32::INFINITY
-            } else {
-                (g - w).abs()
-            }
-        })
-        .fold(0.0, f32::max);
-    Ok(worst / rms.max(f32::MIN_POSITIVE))
+    let floor = (rms(&w) * ROW_RMS_FLOOR).max(f32::MIN_POSITIVE);
+    let width = want.dims().last().copied().unwrap_or(1).max(1);
+    let mut worst = 0f32;
+    for (g, w) in g.chunks(width).zip(w.chunks(width)) {
+        if g.iter().zip(w).any(|(g, w)| g.is_nan() != w.is_nan()) {
+            return Ok(f32::INFINITY);
+        }
+        let diff: Vec<f32> = g.iter().zip(w).map(|(g, w)| g - w).collect();
+        worst = worst.max(rms(&diff) / rms(w).max(floor));
+    }
+    Ok(worst)
 }
 
 fn fallback_counts() -> Vec<crate::vulkan::CpuFallback> {
@@ -357,23 +371,20 @@ fn run_one(
     }
     match got {
         Ok(Ok(out)) => match error(&out, &reference) {
-            Ok(err) if err > case.tolerance.unwrap_or(tolerance(dtype)) || err.is_nan() => {
-                entry.off = Some(err)
+            Ok(err) => {
+                entry.measured = Some(err);
+                if err > case.tolerance.unwrap_or(tolerance(dtype)) || err.is_nan() {
+                    entry.off = Some(err);
+                }
             }
-            Ok(_) => {}
             Err(e) => entry.error = Some(e.to_string()),
         },
         Ok(Err(e)) => entry.error = Some(e.to_string()),
         Err(_) => entry.error = Some("panicked".to_string()),
     }
     if let Some(e) = &mut entry.error {
-        *e = e
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .take(DETAIL_CHARS)
-            .collect();
+        let lines: Vec<&str> = e.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        *e = lines.join(" | ").chars().take(DETAIL_CHARS).collect();
     }
     entry
 }
@@ -402,9 +413,9 @@ pub fn table(entries: &[Entry]) -> String {
         let status = e.gap().map_or("native".to_string(), |g| {
             g.splitn(3, ' ').nth(2).unwrap_or_default().to_string()
         });
-        let detail = match (&e.error, e.off) {
+        let detail = match (&e.error, e.measured) {
             (Some(err), _) => format!(" ({err})"),
-            (None, Some(off)) => format!(" (error {off:.2e})"),
+            (None, Some(measured)) => format!(" ({measured:.1e})"),
             _ => String::new(),
         };
         let kernels = e.kernels.iter().copied().collect::<Vec<_>>().join(" ");

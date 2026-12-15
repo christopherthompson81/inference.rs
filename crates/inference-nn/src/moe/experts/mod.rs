@@ -84,6 +84,13 @@ struct MappedCpuExperts {
 
 impl MappedCpuExperts {
     fn forward(&self, forward: &MoEForward, config: MoEForwardConfig) -> Result<Tensor> {
+        // a Vulkan layer's experts with no Vulkan kernel for their type run here, on the host
+        if forward.xs.device().is_vulkan() {
+            inference_tensor::vulkan::note_cpu_fallback(
+                "moe_experts_mapped_cpu",
+                forward.xs.dtype(),
+            );
+        }
         let [gate, up, down] = self.stacks.each_ref().map(|blocks| {
             inference_quant::cpu_experts::CpuExpertProjection {
                 ty: blocks.ty,

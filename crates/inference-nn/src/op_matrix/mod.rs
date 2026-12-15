@@ -1,25 +1,51 @@
 //! The op matrix (`inference_tensor::op_matrix`) over the layers models build: each GGUF weight type the quantizer
 //! writes, built as the GGUF loader builds it, at decode, verify and prompt row counts, against the dense product of
-//! its dequantized weight.
+//! its dequantized weight; and each type's gated expert stacks, read from a GGUF as a MoE layer reads them, against
+//! the routed products of the dequantized stacks.
 
+use std::io::Write;
 use std::sync::Arc;
 
 use inference_quant::requantize::{Quantizer, quantize_matrix, writable_types};
 use inference_quant::{GgufType, QuantMethod, gguf_linear};
 use inference_tensor::op_matrix::{Case, check_gaps, spread, sweep};
-use inference_tensor::{Device, Result};
+use inference_tensor::quantized::gguf_file;
+use inference_tensor::{DType, Device, Result, Tensor};
+
+use crate::layers::Activation;
+use crate::moe::{ExpertProjNames, MoEExperts, MoEExpertsConfig};
 
 // output rows and columns: whole 256-value blocks, 11 of them so no thread stride divides the row evenly
 const OUT: usize = 256;
 const COLS: usize = 2816;
 // decode, a verify step, the prompt kernels' threshold, a prompt chunk and past the int8 matrix-core threshold
 const ROWS: [usize; 5] = [1, 3, 8, 70, 200];
-// activations rounded to int8 blocks leave ~0.6% of the outputs' RMS a value, the worst of 51k outputs ~3%
-const QUANTIZED_TOLERANCE: f32 = 5e-2;
+// activations rounded to int8 blocks leave each backend <= 5.1e-3 RMS error a row
+const QUANTIZED_TOLERANCE: f32 = 1e-2;
 const WEIGHT_SEED: u64 = 31;
 const ACTIVATION_SEED: u64 = 32;
 // the loader's default for decoders: tile the weights the multi-row matvec reads where the device takes them
 const MULTI_ROW_DECODE: bool = true;
+
+// experts, routes a token, and the stacks' widths: whole 256-value blocks along both projections' rows
+const EXPERTS: usize = 4;
+const TOP_K: usize = 2;
+const HIDDEN: usize = 512;
+const INTERMEDIATE: usize = 256;
+// tokens: decode, a verify step, and prompt chunks past the grouped and tiled expert kernels' thresholds
+const TOKENS: [usize; 5] = [1, 3, 8, 70, 200];
+// two int8-rounded products in a row, the second's activations heavy-tailed (silu(gate) * up): up to 5e-2 a row
+const EXPERT_TOLERANCE: f32 = 8e-2;
+// a route's other expert: odd, so a token's two experts differ
+const SECOND_ROUTE: usize = 5;
+const ROUTE_STEP: usize = 3;
+const ROUTE_SEED: u64 = 33;
+// GGUF names for the three stacks, and ours
+const STACKS: [(&str, &str, usize, usize); 3] = [
+    ("ffn_gate_exps", "gate_proj", INTERMEDIATE, HIDDEN),
+    ("ffn_up_exps", "up_proj", INTERMEDIATE, HIDDEN),
+    ("ffn_down_exps", "down_proj", HIDDEN, INTERMEDIATE),
+];
 
 fn layer(ty: GgufType, bytes: &[u8], device: &Device) -> Result<Arc<dyn QuantMethod>> {
     gguf_linear(ty, &[OUT, COLS], bytes.to_vec(), device, MULTI_ROW_DECODE)
@@ -54,6 +80,179 @@ fn quantized_cases() -> Vec<Case> {
     cases
 }
 
+// one GGUF holding a type's three expert stacks, and each stack's dequantized values
+struct ExpertFile {
+    file: tempfile::NamedTempFile,
+    dense: Vec<Tensor>,
+}
+
+fn expert_file(ty: GgufType) -> Result<ExpertFile> {
+    let mut blocks = Vec::new();
+    let mut dense = Vec::new();
+    for (i, &(_, _, rows, cols)) in STACKS.iter().enumerate() {
+        let values = spread(EXPERTS * rows * cols, WEIGHT_SEED + i as u64);
+        let imatrix = vec![1.0f32; cols * EXPERTS];
+        let bytes = quantize_matrix(
+            ty,
+            cols,
+            &values,
+            Some(&imatrix),
+            rows,
+            Quantizer::default(),
+        )?;
+        let flat = gguf_linear(
+            ty,
+            &[EXPERTS * rows, cols],
+            bytes.clone(),
+            &Device::Cpu,
+            false,
+        )?;
+        dense.push(flat.dequantize_w()?.reshape((EXPERTS, rows, cols))?);
+        blocks.push(bytes);
+    }
+    let names: Vec<String> = STACKS
+        .iter()
+        .map(|s| format!("blk.0.{}.weight", s.0))
+        .collect();
+    let dims: Vec<[usize; 3]> = STACKS.iter().map(|s| [EXPERTS, s.2, s.3]).collect();
+    let entries: Vec<_> = (0..STACKS.len())
+        .map(|i| gguf_file::TensorEntry {
+            name: &names[i],
+            dims: &dims[i],
+            ggml_dtype: ty.id(),
+            size_in_bytes: blocks[i].len(),
+        })
+        .collect();
+    let mut file = tempfile::NamedTempFile::new()?;
+    {
+        let mut w = std::io::BufWriter::new(file.as_file_mut());
+        gguf_file::write_header(&mut w, 0, &[], &entries)?;
+        for bytes in &blocks {
+            gguf_file::write_tensor_data(&mut w, bytes)?;
+        }
+        w.flush()?;
+    }
+    Ok(ExpertFile { file, dense })
+}
+
+// the source in the run's dtype, as a model opens its checkpoint
+fn experts(file: &ExpertFile, device: &Device, dtype: DType) -> Result<MoEExperts> {
+    let archive = Arc::new(inference_quant::GgufArchive::open([file.file.path()])?);
+    let bindings = STACKS
+        .iter()
+        .map(|s| {
+            let binding =
+                inference_quant::GgufTensorBinding::tensor(format!("blk.0.{}.weight", s.0));
+            (format!("experts.{}.weight", s.1), binding)
+        })
+        .collect::<inference_quant::GgufBindingMap>();
+    let source = Arc::new(inference_quant::GgufWeightSource::new(
+        archive, &bindings, dtype,
+    )?);
+    let comm = Arc::new(inference_quant::Comm::from_device(
+        inference_quant::Id::new(),
+        device,
+        0,
+        1,
+    )?);
+    let cfg = MoEExpertsConfig {
+        num_experts: EXPERTS,
+        num_experts_per_tok: TOP_K,
+        hidden_size: HIDDEN,
+        moe_intermediate_size: INTERMEDIATE,
+        expert_proj_names: ExpertProjNames::DEFAULT,
+        gated: true,
+    };
+    let vb = source.sharded_var_builder(device.clone());
+    MoEExperts::new(
+        &cfg,
+        vb,
+        device.clone(),
+        &comm,
+        false,
+        &None,
+        Activation::Silu,
+    )
+}
+
+// each token's two experts and their (positive) weights
+fn routes(tokens: usize, i: &inference_tensor::op_matrix::Inputs) -> Result<(Tensor, Tensor)> {
+    let ids: Vec<u32> = (0..tokens)
+        .flat_map(|t| {
+            [
+                t * ROUTE_STEP % EXPERTS,
+                (t * ROUTE_STEP + SECOND_ROUTE) % EXPERTS,
+            ]
+        })
+        .map(|e| u32::try_from(e).expect("an expert id"))
+        .collect();
+    let ids = Tensor::from_vec(ids, (tokens, TOP_K), i.device())?;
+    // F32 in every dtype, as the router's top-k returns them
+    let weights = i
+        .held_in(DType::F32)
+        .positive(&[tokens, TOP_K], ROUTE_SEED)?;
+    Ok((ids, weights))
+}
+
+// the routed SwiGLU over the dequantized stacks, in F32
+fn routed_reference(
+    file: &ExpertFile,
+    x: &Tensor,
+    ids: &Tensor,
+    weights: &Tensor,
+) -> Result<Tensor> {
+    let [gate, up, down] = [&file.dense[0], &file.dense[1], &file.dense[2]];
+    let tokens = ids.dim(0)?;
+    let (ids, weights) = (
+        ids.to_vec2::<u32>()?,
+        weights.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+    );
+    let x = x.reshape((tokens, HIDDEN))?;
+    let mut rows = Vec::with_capacity(tokens);
+    for t in 0..tokens {
+        let xt = x.narrow(0, t, 1)?;
+        let mut sum = Tensor::zeros((1, HIDDEN), DType::F32, &Device::Cpu)?;
+        for k in 0..TOP_K {
+            let e = ids[t][k] as usize;
+            let g = xt.matmul(&gate.get(e)?.t()?)?;
+            let u = xt.matmul(&up.get(e)?.t()?)?;
+            let h = (g.silu()? * u)?;
+            sum = (sum + (h.matmul(&down.get(e)?.t()?)? * f64::from(weights[t][k]))?)?;
+        }
+        rows.push(sum);
+    }
+    Tensor::cat(&rows, 0)?.reshape((1, tokens, HIDDEN))
+}
+
+fn expert_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for ty in writable_types() {
+        let file = Arc::new(expert_file(ty).unwrap_or_else(|e| panic!("{ty:?} experts: {e}")));
+        for tokens in TOKENS {
+            let file = file.clone();
+            cases.push(
+                Case::new(
+                    format!("experts_{ty:?}_{tokens}_tokens").to_lowercase(),
+                    move |i| {
+                        let x = i.x(&[1, tokens, HIDDEN], ACTIVATION_SEED)?;
+                        let (ids, weights) = routes(tokens, i)?;
+                        if i.is_reference() {
+                            return routed_reference(&file, &x, &ids, &weights);
+                        }
+                        experts(&file, i.device(), i.dtype())?.forward(&x, weights, &ids)
+                    },
+                )
+                .with_tolerance(EXPERT_TOLERANCE),
+            );
+        }
+    }
+    cases
+}
+
+fn all() -> Vec<Case> {
+    [quantized_cases(), expert_cases()].concat()
+}
+
 fn gap_list(backend: &str) -> String {
     format!(
         "{}/src/op_matrix/{backend}.gaps",
@@ -63,7 +262,7 @@ fn gap_list(backend: &str) -> String {
 
 #[test]
 fn cpu_quantized_op_matrix_matches_its_gap_list() {
-    check_gaps(&sweep(&Device::Cpu, &quantized_cases()), &gap_list("cpu"));
+    check_gaps(&sweep(&Device::Cpu, &all()), &gap_list("cpu"));
 }
 
 #[cfg(feature = "cuda")]
@@ -73,7 +272,7 @@ fn cuda_quantized_op_matrix_matches_its_gap_list() {
         eprintln!("skipping: no CUDA device");
         return;
     };
-    check_gaps(&sweep(&device, &quantized_cases()), &gap_list("cuda"));
+    check_gaps(&sweep(&device, &all()), &gap_list("cuda"));
 }
 
 #[cfg(feature = "vulkan")]
@@ -85,7 +284,7 @@ fn vulkan_quantized_op_matrix_matches_its_gap_list() {
     };
     let vendor = inference_tensor::op_matrix::vendor(&device);
     check_gaps(
-        &sweep(&device, &quantized_cases()),
+        &sweep(&device, &all()),
         &gap_list(&format!("vulkan-{vendor}")),
     );
 }

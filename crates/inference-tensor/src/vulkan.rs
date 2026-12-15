@@ -16,7 +16,8 @@ pub struct CpuFallback {
     pub count: u64,
 }
 
-pub(crate) fn note_cpu_fallback(op: &'static str, dtype: DType) {
+/// Counts a host round trip a Vulkan op took for `dtype`; crates above this one call it for their own.
+pub fn note_cpu_fallback(op: &'static str, dtype: DType) {
     let mut counts = CPU_FALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
     *counts
         .get_or_insert_with(HashMap::new)
