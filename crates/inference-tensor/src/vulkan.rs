@@ -476,7 +476,8 @@ impl BlockWeight {
         }
     }
 
-    /// `y[slot] = W[ids[slot]] x[slot / x_div]`: `x` f32 rows of `cols`, `ids` u32 `(tokens, k)`; `(slots, rows)`.
+    /// `y[slot] = W[ids[slot]] x[slot / x_div]`: `x` f32 or bf16 rows of `cols`, `ids` u32 `(tokens, k)`; `(slots,
+    /// rows)` f32.
     pub fn expert_mat_vec(&self, x: &Tensor, ids: &Tensor, x_div: usize) -> Result<Tensor> {
         self.routed(x, ids, x_div, Routing::Plain)
     }
@@ -541,7 +542,10 @@ impl BlockWeight {
             &self.buffer,
             crate::vulkan_backend::block_type(self.kind),
             self.dims,
-            &x.to_dtype(crate::DType::F32)?.contiguous()?,
+            &match x.dtype() {
+                crate::DType::BF16 => x.contiguous()?,
+                _ => x.to_dtype(crate::DType::F32)?.contiguous()?,
+            },
             crate::vulkan_backend::ExpertRoutes {
                 ids: &ids.to_dtype(crate::DType::U32)?.contiguous()?,
                 x_div,
@@ -1171,7 +1175,7 @@ pub enum RouterFn {
     Sigmoid,
 }
 
-/// Top-k routing of `(tokens, experts)` f32 logits, as inference_nn's CPU router computes it.
+/// Top-k routing of `(tokens, experts)` f32 or bf16 logits (f32 weights), as inference_nn's CPU router computes it.
 pub struct Route<'a> {
     pub logits: &'a Tensor,
     /// added to the scores for choosing the experts, not for weighing them

@@ -1552,9 +1552,9 @@ fn narrow_bf16(src: &[f32]) -> Vec<half::bf16> {
 const WIDEN_CHUNK: usize = 32 * 1024;
 
 impl QTensor {
-    /// `y[slot] = W[ids[slot]] x[slot / x_div]` for this `(experts, rows, cols)` stack on Vulkan, with `x` f32 rows of
-    /// `cols` and `ids` u32 `(tokens, k)`, a slot a route: `(slots, rows)`, or `None` where the Vulkan kernels do not
-    /// take its type.
+    /// `y[slot] = W[ids[slot]] x[slot / x_div]` for this `(experts, rows, cols)` stack on Vulkan, with `x` f32 or bf16
+    /// rows of `cols` and `ids` u32 `(tokens, k)`, a slot a route: `(slots, rows)` f32, or `None` where the Vulkan
+    /// kernels do not take its type.
     pub fn vulkan_expert_mat_vec(
         &self,
         x: &Tensor,

@@ -274,3 +274,19 @@ path 0.599, CUDA BF16 0.470).
 
 Left on this model (3.8 converts a layer-token): the MoE router reads f32 logits and the expert matvecs take and give
 f32, so the gated shared-expert add runs in f32 with its operands widened and its sum narrowed.
+
+## Run 14 - 2026-12-15 07:07
+
+Qwen4's MoE in bf16: the expert matvecs quantize bf16 activations themselves (`quantize_rows_as`/`quantized_as` for
+the decode and tiled builds, a bf16 twin of `moe_gather_f16` for the matrix-core prompt), their route outputs still
+f32; the router kernels read bf16 logits (`LOGITS_BF16`), their weights f32. inference-nn's `route_outputs` and
+`moe_router_topk` stopped widening.
+
+`dec_text2.sh`: BF16 119.3 / 116.2 and 113.6 / 115.4, F32 123.0 / 121.7 (Run 13: BF16 118.0 / 113.6). The texts keep
+Run 13's hashes: bf16 values widen exactly, so the kernels see the same numbers. Converts 3.8 -> 2.9 a layer-token;
+left: the route combine (an f32 `matmul_f32` of the weights by the route rows, then narrowed), the quantized cache's
+query widening on the attention layers (its Hadamard rotation is f32), QSA's indexer keys.
+
+Tests: `vulkan_expert_matvecs_match_the_dequantized_experts` (every type, decode and prompt routes) and
+`the_vulkan_router_routes_as_the_cpu_does` (every score and weight function) check bf16 input gives exactly what its
+f32 values do. Break probes fail them: the bf16 gather's pair swapped, the router reading the neighbouring logit.

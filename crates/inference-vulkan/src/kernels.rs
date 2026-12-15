@@ -377,7 +377,9 @@ kernels! {
     moe_mm_q3_k: MOE_MM_Q3_K, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES;
     moe_mm_mxfp4: MOE_MM_MXFP4, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES;
     moe_router: MOE_ROUTER, ops::ROUTER_BINDINGS, ops::ROUTER_PUSH_BYTES;
+    moe_router_bf16: MOE_ROUTER, ops::ROUTER_BINDINGS, ops::ROUTER_PUSH_BYTES, ACT_BF16;
     moe_router_256: MOE_ROUTER_256, ops::ROUTER_BINDINGS, ops::ROUTER_PUSH_BYTES;
+    moe_router_256_bf16: MOE_ROUTER_256, ops::ROUTER_BINDINGS, ops::ROUTER_PUSH_BYTES, ACT_BF16;
     moe_offload_route: MOE_OFFLOAD_ROUTE, ops::OFFLOAD_ROUTE_BINDINGS, ops::OFFLOAD_ROUTE_PUSH_BYTES;
     paged_cache_write: PAGED_CACHE_WRITE, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_PUSH_BYTES;
     paged_cache_write_f16: PAGED_CACHE_WRITE_F16, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_PUSH_BYTES;
@@ -620,6 +622,7 @@ pub(crate) struct CoopKernels {
     // by BlockType
     moe_mmc: Vec<Pipeline>,
     pub(crate) moe_gather_f16: Pipeline,
+    moe_gather_f16_bf16: Pipeline,
     // prompt attention over f32, f16 and quantized paged caches
     // f32, f16 and quantized caches, then the same for heads past 128
     paged_prefill: [Pipeline; 9],
@@ -1001,6 +1004,15 @@ impl CoopKernels {
             MOE_GATHER_PUSH_BYTES,
             "moe_gather_f16",
         ));
+        specs.push(
+            PipelineSpec::new(
+                shaders::MOE_GATHER_F16,
+                MOE_GATHER_BINDINGS,
+                MOE_GATHER_PUSH_BYTES,
+                "moe_gather_f16_bf16",
+            )
+            .constant(X_BF16),
+        );
         // the verify matvec on matrix cores, plain and GLU, for the types that have it
         let mul_mvc_types = [(
             BlockType::IQ4KS,
@@ -1180,8 +1192,12 @@ impl CoopKernels {
             .try_into()
             .ok()
             .expect("one relative-position pipeline");
-        let [convert_f16, convert_f16_bf16, moe_gather_f16]: [Pipeline; 3] =
-            take(3).try_into().ok().expect("three pipelines");
+        let [
+            convert_f16,
+            convert_f16_bf16,
+            moe_gather_f16,
+            moe_gather_f16_bf16,
+        ]: [Pipeline; 4] = take(4).try_into().ok().expect("four pipelines");
         let mut mul_mvc: Vec<Option<[Pipeline; 2]>> = (0..BLOCK_TYPES).map(|_| None).collect();
         for (ty, _) in mul_mvc_types {
             mul_mvc[ty as usize] = Some(take(2).try_into().ok().expect("a plain and a GLU build"));
@@ -1223,6 +1239,7 @@ impl CoopKernels {
             mul_mvc,
             moe_mmc,
             moe_gather_f16,
+            moe_gather_f16_bf16,
             paged_prefill,
             flash_attn,
             matmul_f32,
@@ -1245,6 +1262,14 @@ impl CoopKernels {
 
     /// The verify matvec on matrix cores over `ty`, plain or GLU, where the type has one.
     // the f16 conversion of f32 activations, or of bf16 ones
+    pub(crate) fn moe_gather_from(&self, bf16: bool) -> &Pipeline {
+        if bf16 {
+            &self.moe_gather_f16_bf16
+        } else {
+            &self.moe_gather_f16
+        }
+    }
+
     fn convert_f16_from(&self, bf16: bool) -> &Pipeline {
         if bf16 {
             &self.convert_f16_bf16
@@ -1331,7 +1356,9 @@ impl CoopKernels {
             .chain(&self.moe_mmc)
             .chain([
                 &self.convert_f16,
+                &self.convert_f16_bf16,
                 &self.moe_gather_f16,
+                &self.moe_gather_f16_bf16,
                 &self.flash_attn,
                 &self.matmul_f32,
                 &self.matmul_f32_bh,
@@ -1608,8 +1635,7 @@ fn push_words(values: &[usize]) -> Result<Vec<u8>> {
 }
 
 impl Recorder<'_> {
-    // `rows` f32 rows of `cols` from `x` as int8 blocks in `scratch` (decode rows' residuals' blocks after theirs where
-    // `residual`), giving where their scales start (in vec2s)
+    #[cfg(test)]
     pub(crate) fn quantize_rows(
         &self,
         x: crate::At<'_>,
@@ -1621,8 +1647,9 @@ impl Recorder<'_> {
         self.quantize_rows_as(x, rows, cols, scratch, residual, false)
     }
 
-    // `quantize_rows`, from bf16 rows where `bf16`
-    fn quantize_rows_as(
+    // `rows` f32 (or, where `bf16`, bf16) rows of `cols` from `x` as int8 blocks in `scratch` (decode rows' residuals'
+    // blocks after theirs where `residual`), giving where their scales start (in vec2s)
+    pub(crate) fn quantize_rows_as(
         &self,
         x: crate::At<'_>,
         rows: usize,
@@ -1666,21 +1693,10 @@ impl Recorder<'_> {
         Ok(s_off)
     }
 
-    /// A decode activation's int8 blocks: the cached ones when nothing has written `x` or them since they were made,
-    /// else quantized into `scratch` and cached. The buffer to bind for them, and where their scales start.
-    pub(crate) fn quantized(
-        &self,
-        x: crate::At<'_>,
-        rows: usize,
-        cols: usize,
-        scratch: &Arc<Buffer>,
-        residual: bool,
-    ) -> Result<(Arc<Buffer>, usize)> {
-        self.quantized_as(x, rows, cols, scratch, residual, false)
-    }
-
-    // `quantized`, from bf16 rows where `bf16`
-    fn quantized_as(
+    /// A decode activation's int8 blocks (from bf16 rows where `bf16`): the cached ones when nothing has written `x`
+    /// or them since they were made, else quantized into `scratch` and cached. The buffer to bind for them, and where
+    /// their scales start.
+    pub(crate) fn quantized_as(
         &self,
         x: crate::At<'_>,
         rows: usize,
@@ -5936,6 +5952,7 @@ mod tests {
                         base: CACHED,
                         dst,
                     }),
+                    x_bf16: false,
                 };
                 let build = match op.host {
                     Some(_) => context.kernels.moe_mat_vecs_split(ty),
@@ -8574,6 +8591,7 @@ mod tests {
                 routing: &routing,
                 skips: false,
                 keep: false,
+                x_bf16: false,
             };
             let run = || -> Result<()> {
                 for _ in 0..REPEATS {
@@ -8727,6 +8745,7 @@ mod tests {
                 routing: &routing,
                 skips: false,
                 keep: false,
+                x_bf16: false,
             };
             // a submit of BATCH back to back, as a prompt records its layers, so its wall time is the GPU's
             let batch = |r: &crate::Recorder<'_>| {

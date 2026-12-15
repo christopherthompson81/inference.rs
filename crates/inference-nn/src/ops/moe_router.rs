@@ -358,7 +358,10 @@ fn vulkan_moe_router_topk(
         .transpose()?;
     let (values, indices) =
         inference_tensor::vulkan::moe_router(&inference_tensor::vulkan::Route {
-            logits: &logits.to_dtype(DType::F32)?.contiguous()?,
+            logits: &match logits.dtype() {
+                DType::BF16 => logits.contiguous()?,
+                _ => logits.to_dtype(DType::F32)?.contiguous()?,
+            },
             selection_bias: bias.as_ref(),
             top_k: config.top_k,
             score_fn,
@@ -768,6 +771,21 @@ mod tests {
                             "{config:?}: {g} vs {w}"
                         );
                     }
+                    // bf16 logits route as their f32 values do
+                    let rounded = logits.to_dtype(DType::BF16)?;
+                    let [wide, narrow] = [rounded.to_dtype(DType::F32)?, rounded].map(|l| {
+                        let out = moe_router_topk(
+                            &l.to_device(vk)?,
+                            config,
+                            with_bias.then_some(&vbias),
+                            with_scale.then_some(&vscale),
+                        )?;
+                        Ok::<_, inference_tensor::Error>((
+                            out.indices.to_vec2::<u32>()?,
+                            out.values.flatten_all()?.to_vec1::<f32>()?,
+                        ))
+                    });
+                    assert_eq!(wide?, narrow?, "bf16 {config:?}");
                 }
             }
         }

@@ -1647,7 +1647,11 @@ pub(crate) fn glu(a: &Tensor, b: &Tensor, act: crate::vulkan::GluAct) -> Result<
 pub(crate) fn moe_router(route: &crate::vulkan::Route<'_>) -> Result<(Tensor, Tensor)> {
     use crate::vulkan::RouterFn as F;
     let (tokens, experts) = route.logits.dims2()?;
-    let logits = bound(route.logits, DType::F32)?;
+    let logits_bf16 = route.logits.dtype() == DType::BF16;
+    let logits = bound(
+        route.logits,
+        if logits_bf16 { DType::BF16 } else { DType::F32 },
+    )?;
     let bias = route
         .selection_bias
         .map(|b| bound(b, DType::F32))
@@ -1688,6 +1692,7 @@ pub(crate) fn moe_router(route: &crate::vulkan::Route<'_>) -> Result<(Tensor, Te
                 bias: bias.as_ref().map(|b| &b.0),
                 values: &values.buffer,
                 indices: &indices.buffer,
+                logits_bf16,
             })
         })
         .map_err(vk_err)?;
@@ -2059,7 +2064,10 @@ pub(crate) fn expert_mat_vec(
         into,
         host,
     } = routes;
-    let (xb, ib) = (bound(x, DType::F32)?, bound(ids, DType::U32)?);
+    // f32 or bf16 activations; the routes' rows come out f32
+    let x_bf16 = x.dtype() == DType::BF16;
+    let x_dtype = if x_bf16 { DType::BF16 } else { DType::F32 };
+    let (xb, ib) = (bound(x, x_dtype)?, bound(ids, DType::U32)?);
     let slots = ids.elem_count();
     let device = x.device().as_vulkan_device()?.clone();
     let scratch = Arc::new(device.buffer(inference_vulkan::MoeMatVec::scratch_bytes(
@@ -2131,6 +2139,7 @@ pub(crate) fn expert_mat_vec(
                 routing: &routing,
                 skips,
                 keep: into.is_some(),
+                x_bf16,
             })
         })
         .map_err(vk_err)?;
@@ -4916,7 +4925,7 @@ mod tests {
 
     // an expert stack's routes, for each block type the kernels take: one token's (a kernel a route), then several
     // tokens sharing experts (the kernel reading each expert once), over a token's input (x_div k) and over each
-    // route's own row (x_div 1)
+    // route's own row (x_div 1); bf16 rows give what their f32 values do
     #[test]
     fn vulkan_expert_matvecs_match_the_dequantized_experts() -> Result<()> {
         use crate::quantized::{GgmlDType, QTensor};
@@ -4968,6 +4977,19 @@ mod tests {
                         want.push(row.matmul(&dense.get(e as usize)?.t()?)?);
                     }
                     assert_int8_close(&got, &Tensor::cat(&want, 0)?)?;
+                    let rounded = x.to_dtype(DType::BF16)?;
+                    let [wide, narrow] = [rounded.to_dtype(DType::F32)?, rounded].map(|x| {
+                        weight
+                            .vulkan_expert_mat_vec(
+                                &x.to_device(&vk)?,
+                                &id_t.to_device(&vk)?,
+                                x_div,
+                            )?
+                            .expect("the type runs on Vulkan")
+                            .flatten_all()?
+                            .to_vec1::<f32>()
+                    });
+                    assert_eq!(wide?, narrow?, "{dtype:?} {} routes", ids.len());
                 }
             }
         }

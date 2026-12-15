@@ -17,7 +17,7 @@ void main() {
     uint base = pc.logits_off + tok * pc.experts;
     float m = -1.0 / 0.0;
     for (uint e = t; e < pc.experts; e += THREADS) {
-        float l = logits[base + e];
+        float l = logit_at(base + e);
         l = pc.has_clip != 0 ? clamp(l, pc.clip_min, pc.clip_max) : l;
         logit[e] = l;
         m = max(m, l);

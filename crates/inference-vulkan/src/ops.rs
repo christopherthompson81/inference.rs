@@ -2788,6 +2788,8 @@ pub struct MoeMatVec<'a> {
     pub keep: bool,
     /// a second stack routes at or past its `base` read (a decode's few routes only)
     pub host: Option<MoeHostStack<'a>>,
+    /// x holds bf16 (y stays f32)
+    pub x_bf16: bool,
 }
 
 /// An offloaded layer's host experts beside its cache: route `base + e` reads expert `e` of `weights`.
@@ -2843,6 +2845,8 @@ pub struct Router<'a> {
     pub bias: Option<&'a Arc<Buffer>>,
     pub values: &'a Arc<Buffer>,
     pub indices: &'a Arc<Buffer>,
+    /// the logits bf16 (the values come out f32)
+    pub logits_bf16: bool,
 }
 
 impl Recorder<'_> {
@@ -2893,21 +2897,23 @@ impl Recorder<'_> {
             }
         }
         if op.slots > MOE_TILED_MIN_SLOTS {
-            let s_off = self.quantize_rows(
+            let s_off = self.quantize_rows_as(
                 op.x,
                 op.slots.div_ceil(op.x_div),
                 op.cols,
                 op.scratch,
                 false,
+                op.x_bf16,
             )?;
             return self.moe_mm(op, s_off, expert_bytes);
         }
-        let (blocks, s_off) = self.quantized(
+        let (blocks, s_off) = self.quantized_as(
             op.x,
             op.slots.div_ceil(op.x_div),
             op.cols,
             op.scratch,
             false,
+            op.x_bf16,
         )?;
         if op.slots > MAX_GROUPS_X {
             return Err(Error::Invalid(format!("{} expert routes", op.slots)));
@@ -3020,7 +3026,7 @@ impl Recorder<'_> {
         self.fill_range(op.scratch.buffer, pad_at, pad, 0);
         let pairs = (op.slots * op.cols / 2).div_ceil(crate::kernels::CONVERT_THREADS);
         let pairs_x = grid_x(pairs);
-        coop.moe_gather_f16.dispatch(
+        coop.moe_gather_from(op.x_bf16).dispatch(
             self,
             &[op.x.0.buffer, op.routing.buffer, op.scratch.buffer],
             &words(&[op.slots, op.cols, op.x_div, op.x.1])?,
@@ -3237,10 +3243,11 @@ impl Recorder<'_> {
         let bias = op.bias.unwrap_or(op.logits.0);
         let buffers = [op.logits.0, bias, op.values, op.indices];
         let kernels = &self.context.kernels;
-        let pipeline = if op.experts <= REGISTER_ROUTER_EXPERTS {
-            &kernels.moe_router_256
-        } else {
-            &kernels.moe_router
+        let pipeline = match (op.experts <= REGISTER_ROUTER_EXPERTS, op.logits_bf16) {
+            (true, false) => &kernels.moe_router_256,
+            (true, true) => &kernels.moe_router_256_bf16,
+            (false, false) => &kernels.moe_router,
+            (false, true) => &kernels.moe_router_bf16,
         };
         pipeline.dispatch(
             self,

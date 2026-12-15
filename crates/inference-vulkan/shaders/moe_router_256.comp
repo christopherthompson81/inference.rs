@@ -23,7 +23,7 @@ void main() {
         uint e = t + p * THREADS;
         float l = 0.0;
         if (e < pc.experts) {
-            l = logits[base + e];
+            l = logit_at(base + e);
             l = pc.has_clip != 0 ? clamp(l, pc.clip_min, pc.clip_max) : l;
             m = max(m, l);
         }
