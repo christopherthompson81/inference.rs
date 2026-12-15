@@ -2211,7 +2211,25 @@ fn memory_budget(instance: &ash::Instance, physical: vk::PhysicalDevice) -> (boo
 }
 
 // the loader and an instance on it, with debug labels when asked
+// NVIDIA's shader disk cache: a pipeline it serves runs some kernels 5-15x slower for a while after load, until the
+// driver swaps in a binary it compiles in the background (#1265); the kit's own pipeline cache carries load without it
+const NVIDIA_DISK_CACHE_ENV: &str = "__GL_SHADER_DISK_CACHE";
+const NVIDIA_DISK_CACHE_OFF: &str = "0";
+
+// turns the driver's disk cache off for the process unless the user set it, before the driver first loads
+fn configure_driver_caches() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os(NVIDIA_DISK_CACHE_ENV).is_none() {
+            // SAFETY: std's readers take the lock set_var holds; a C reader racing it would need another thread calling
+            // getenv at this moment, and the Vulkan driver, the one that reads this variable, is not loaded yet
+            unsafe { std::env::set_var(NVIDIA_DISK_CACHE_ENV, NVIDIA_DISK_CACHE_OFF) };
+        }
+    });
+}
+
 pub(crate) fn open_instance(labels: bool) -> Result<(ash::Entry, ash::Instance)> {
+    configure_driver_caches();
     // SAFETY: the loader stays open as long as the returned entry
     let entry = unsafe { ash::Entry::load() }.map_err(|err| Error::Load(err.to_string()))?;
     // 1.3 where the device has it: NV_cooperative_matrix2's shaders are SPIR-V 1.6

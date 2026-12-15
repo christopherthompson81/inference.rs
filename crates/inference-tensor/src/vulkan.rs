@@ -865,6 +865,13 @@ pub fn replay(capture: &Capture) -> Result<()> {
         .map_err(crate::Error::wrap)
 }
 
+/// Starts a new step of the Vulkan kit's profile (a decode step, a prompt chunk): the window prints its figures a step,
+/// and `VULKAN_KIT_PROFILE_STEPS` writes each step's kernels.
+#[cfg(feature = "vulkan")]
+pub fn profile_step(label: impl FnOnce() -> String) {
+    inference_vulkan::kit::profile_step(label)
+}
+
 /// Times host work under `label` until the guard drops, printed with the Vulkan kit's host phases
 /// (`VULKAN_KIT_HOST_PHASES`).
 #[cfg(feature = "vulkan")]

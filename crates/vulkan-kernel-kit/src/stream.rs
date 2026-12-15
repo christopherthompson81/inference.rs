@@ -178,6 +178,8 @@ pub(crate) struct Batch {
     pub(crate) idle_check_at: usize,
     // the host read back from the device between the previous submit and this one, while profiling
     pub(crate) after_read_back: bool,
+    // the profile step it began recording in
+    step: u64,
     // a replay's start and end timestamps, under the batch-only profile
     stamp: Option<ReplayStamp>,
     // a replay's copy of its captured batches' timestamps, under the per-dispatch profile
@@ -590,6 +592,82 @@ static READ_BACK_SINCE_SUBMIT: std::sync::atomic::AtomicBool =
 
 fn take_read_back_since_submit() -> bool {
     READ_BACK_SINCE_SUBMIT.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set (with [`PROFILE_ENV`]) to a file the profile writes each marked step's kernels to, a JSON line a stream a step:
+/// what [`profile_step`] marks (a decode step, a prompt chunk), for `scripts/vulkan_profile_steps.py` to compare.
+pub const PROFILE_STEPS_ENV: &str = "VULKAN_KIT_PROFILE_STEPS";
+// the step the batches opened now belong to (0: before the first mark)
+static STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// streams profiled so far: each profile's id in the steps file
+static PROFILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// the steps file, opened at the first mark
+static STEPS_FILE: std::sync::Mutex<Option<std::io::BufWriter<std::fs::File>>> =
+    std::sync::Mutex::new(None);
+
+fn steps_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| profile_on() && std::env::var_os(PROFILE_STEPS_ENV).is_some())
+}
+
+fn current_step() -> u64 {
+    STEP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn write_steps_line(line: &str) {
+    use std::io::Write;
+    let mut file = STEPS_FILE.lock().expect("steps file poisoned");
+    if file.is_none() {
+        let path = std::env::var_os(PROFILE_STEPS_ENV).expect("steps_on checked it");
+        match std::fs::File::create(&path) {
+            Ok(f) => *file = Some(std::io::BufWriter::new(f)),
+            Err(err) => {
+                eprintln!("vulkan profile: cannot write steps to {path:?}: {err}");
+                return;
+            }
+        }
+    }
+    let file = file.as_mut().expect("opened above");
+    let _ = writeln!(file, "{line}").and_then(|()| file.flush());
+}
+
+/// Starts a new step of the profile: the batches opened from here on count toward it (a batch belongs to the step it
+/// began recording in), and the printed window gives its figures a step. Nothing unless profiling.
+pub fn profile_step(label: impl FnOnce() -> String) {
+    if profile_on() {
+        mark_step(steps_on().then(label));
+    }
+}
+
+fn mark_step(label: Option<String>) {
+    let step = STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let Some(label) = label else {
+        return;
+    };
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let at = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros();
+    write_steps_line(&format!(
+        "{{\"mark\":{step},\"label\":{},\"host_us\":{at}}}",
+        json_string(&label)
+    ));
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Counts bytes the host wrote to device-visible memory (in place, or inline in a command buffer), while profiling.
@@ -1057,6 +1135,13 @@ pub(crate) fn plan(rows: &[((&'static str, String), KernelStats)], peaks: &Peaks
     plan
 }
 
+// a step's batches (count, GPU ns start to end) and its kernels and shapes (dispatches, GPU ns), on one stream
+#[derive(Default)]
+struct StepTotals {
+    batches: (u64, f64),
+    kernels: std::collections::HashMap<(&'static str, String), (u64, f64)>,
+}
+
 /// Each kernel and shape's dispatch count, GPU time and multiply-adds since the last print.
 #[derive(Default)]
 pub(crate) struct Profile {
@@ -1078,6 +1163,11 @@ pub(crate) struct Profile {
     idle: [(u64, f64); IDLE_BUCKETS_US.len() + 1],
     // of those gaps, the ones before a batch submitted after a read-back: a count and ns
     idle_after_read: (u64, f64),
+    // under PROFILE_STEPS_ENV: this profile's id, and each unwritten step's kernels and shapes (dispatches, GPU ns)
+    id: u64,
+    steps: std::collections::BTreeMap<u64, StepTotals>,
+    // the step mark at the window's start, for its per-step figures
+    window_step: Option<u64>,
     // the device's counters sampled over the run, shared by its streams' profiles
     #[cfg(feature = "bench")]
     pub(crate) context: Option<std::sync::Arc<crate::counters::ContextCounters>>,
@@ -1088,6 +1178,7 @@ impl Profile {
         let mut profile = Self::default();
         profile.ns_per_tick = ns_per_tick;
         profile.host_reset = host_reset;
+        profile.id = PROFILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         profile
     }
 
@@ -1100,7 +1191,8 @@ impl Profile {
             .collect()
     }
 
-    fn add(&mut self, dispatches: &[Profiled], ticks: &[u64], after_read_back: bool) {
+    fn add(&mut self, dispatches: &[Profiled], ticks: &[u64], after_read_back: bool, step: u64) {
+        self.window_step.get_or_insert(current_step());
         if let Some(end) = self.last_end {
             let ns = ticks[0].saturating_sub(end) as f64 * self.ns_per_tick;
             if after_read_back {
@@ -1122,6 +1214,11 @@ impl Profile {
             .saturating_sub(ticks[0]);
         self.busy.0 += span as f64 * self.ns_per_tick;
         self.busy.1 += 1;
+        if steps_on() {
+            let batches = &mut self.steps.entry(step).or_default().batches;
+            batches.0 += 1;
+            batches.1 += span as f64 * self.ns_per_tick;
+        }
         for (i, d) in dispatches.iter().enumerate() {
             let (shape, macs) = d.shape.clone().unwrap_or_else(|| (grid_label(d.groups), 0));
             // a transfer's interval holds what the SMs ran around it (work the profile doesn't time), not the transfer
@@ -1139,6 +1236,18 @@ impl Profile {
                     .or_default();
                 fallen.0 += 1;
                 fallen.1 += ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
+            }
+            if steps_on() {
+                let ns = ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
+                let stepped = self
+                    .steps
+                    .entry(step)
+                    .or_default()
+                    .kernels
+                    .entry((d.kernel, shape.clone()))
+                    .or_default();
+                stepped.0 += 1;
+                stepped.1 += ns;
             }
             let entry = self.kernels.entry((d.kernel, shape)).or_default();
             entry.unit = d.unit;
@@ -1187,9 +1296,20 @@ impl Profile {
                 entry.2 += saved;
             }
         }
+        self.write_steps_before(step);
         let since = *self.since.get_or_insert_with(std::time::Instant::now);
         if since.elapsed().as_secs() >= PROFILE_PRINT_SECS {
             self.print(since);
+        }
+    }
+
+    // writes the steps before `step` (a stream's batches finish in order, so they are complete) and drops them
+    fn write_steps_before(&mut self, step: u64) {
+        while let Some(entry) = self.steps.first_entry()
+            && *entry.key() < step
+        {
+            let (at, totals) = entry.remove_entry();
+            write_steps_line(&step_line(at, self.id, totals));
         }
     }
 
@@ -1203,6 +1323,18 @@ impl Profile {
         let host: f64 = rows.iter().map(|r| r.1.host).sum();
         let waited = BLOCKED_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
         let (busy, batches) = std::mem::take(&mut self.busy);
+        // steps the engine marked over the window (all streams'), so totals read per step
+        let steps = self
+            .window_step
+            .take()
+            .map_or(0, |at| current_step().saturating_sub(at));
+        if steps > 0 {
+            eprintln!(
+                "vulkan profile steps: {steps} marked, {:.1} ms on the GPU and {:.0} dispatches a step",
+                total / 1e6 / steps as f64,
+                dispatches as f64 / steps as f64
+            );
+        }
         eprintln!(
             "vulkan batches over {:.1} s: {batches} batches busy {:.1} ms",
             since.elapsed().as_secs_f64(),
@@ -1319,9 +1451,31 @@ impl Profile {
     }
 }
 
+// one stream's step as a JSON line: its batches, and its kernels and shapes by GPU time, most first
+fn step_line(step: u64, stream: u64, totals: StepTotals) -> String {
+    let mut rows: Vec<_> = totals.kernels.into_iter().collect();
+    rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    let ns: f64 = rows.iter().map(|r| r.1.1).sum();
+    let count: u64 = rows.iter().map(|r| r.1.0).sum();
+    let kernels: Vec<String> = rows
+        .iter()
+        .map(|((name, shape), (n, ns))| {
+            format!("[{},{},{n},{ns:.0}]", json_string(name), json_string(shape))
+        })
+        .collect();
+    format!(
+        "{{\"step\":{step},\"stream\":{stream},\"batches\":{},\"busy_ns\":{:.0},\"gpu_ns\":{ns:.0},\
+         \"dispatches\":{count},\"kernels\":[{}]}}",
+        totals.batches.0,
+        totals.batches.1,
+        kernels.join(",")
+    )
+}
+
 // a run shorter than a window (a short bench) still prints what it profiled, once its stream goes
 impl Drop for Profile {
     fn drop(&mut self) {
+        self.write_steps_before(u64::MAX);
         if let Some(since) = self.since
             && !self.kernels.is_empty()
         {
@@ -1573,6 +1727,7 @@ impl Stream {
                 replayed: Vec::new(),
                 idle_check_at: DISPATCHES_WHEN_IDLE,
                 after_read_back: false,
+                step: current_step(),
                 stamp: None,
                 copy: None,
             });
@@ -1686,6 +1841,7 @@ impl Stream {
             replayed,
             idle_check_at: DISPATCHES_WHEN_IDLE,
             after_read_back: take_read_back_since_submit(),
+            step: current_step(),
             stamp,
             copy,
         });
@@ -1833,7 +1989,7 @@ impl Stream {
                     )?;
                 }
                 if let Some(profile) = profile.as_deref_mut() {
-                    profile.add(&[], &ticks, batch.after_read_back);
+                    profile.add(&[], &ticks, batch.after_read_back, batch.step);
                 }
                 self.stamps.push(stamp);
             }
@@ -1854,14 +2010,14 @@ impl Stream {
                     )?;
                     device.destroy_query_pool(pool, None);
                 }
-                profile.add(&batch.profiled, &ticks, batch.after_read_back);
+                profile.add(&batch.profiled, &ticks, batch.after_read_back, batch.step);
             }
             if let Some(copy) = batch.copy.take() {
                 if let Some(profile) = profile.as_deref_mut() {
                     let mut at = 0;
                     for (i, (_, profiled)) in batch.replayed.iter().enumerate() {
                         let ticks = &copy.ticks(at + profiled.len() + 1)[at..];
-                        profile.add(profiled, ticks, i == 0 && batch.after_read_back);
+                        profile.add(profiled, ticks, i == 0 && batch.after_read_back, batch.step);
                         at += profiled.len() + 1;
                     }
                 }
@@ -2306,6 +2462,27 @@ mod tests {
         let spreads = super::grid_spreads(&rows).expect("reduce spreads");
         assert!(spreads.ends_with("reduce (2, 6.0-37.0 us)"), "{spreads}");
         assert!(super::grid_spreads(&rows[2..]).is_none());
+    }
+
+    // a step's line sums its kernels, lists them by time, and escapes what a shape label holds
+    #[test]
+    fn a_steps_line_totals_its_kernels_by_time() {
+        let mut totals = super::StepTotals {
+            batches: (3, 1500.0),
+            ..Default::default()
+        };
+        totals
+            .kernels
+            .insert(("fast", "m=1".to_string()), (2, 100.0));
+        totals
+            .kernels
+            .insert(("slow", "say \"hi\"\\".to_string()), (1, 900.0));
+        let line = super::step_line(7, 2, totals);
+        assert_eq!(
+            line,
+            r#"{"step":7,"stream":2,"batches":3,"busy_ns":1500,"gpu_ns":1000,"dispatches":3,"kernels":[["slow","say \"hi\"\\",1,900],["fast","m=1",2,100]]}"#
+        );
+        assert_eq!(super::json_string("a\nb"), r#""a\u000ab""#);
     }
 
     // fallbacks summed by kernel and reason, most time first, as a share of the window
