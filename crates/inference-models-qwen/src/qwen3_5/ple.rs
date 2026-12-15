@@ -1091,6 +1091,7 @@ impl DecodeGather {
             }
         };
         // the read goes out in a submit of its own, ahead of the batch the wait is in: the gather waits for it alone
+        // (that flush also submits the last step's wait: the gate's page is read once a submission, as it must be)
         let pending = inference_tensor::vulkan::read_u32_later(&tokens.flatten_all()?)?;
         gate.wait_then_copy(staged)?;
         let job = GatherJob {

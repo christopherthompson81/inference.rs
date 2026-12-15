@@ -2528,3 +2528,229 @@ round 2                                        3,110 +-168           3,366 +-11
 dec_text2.sh, Vulkan, 176 slots, starts 1-7:   8cdd30ee | c35493a3 every time; decode 111-119 tok/s as before
 ```
 One weighted sum where there were two, and no zero fill for the second pass: the prompt is ~8% faster and steadier.
+
+## Run 91 - 2026-12-14 17:39
+
+Question (#1263): can a decode step hand its missed experts to a host thread and wait for the answer inside one
+submission, as CUDA's doorbell does, and what does a round trip cost? The kit gains the device-to-host half:
+`Recorder::copy_then_signal` (a copy into mapped memory, a TRANSFER -> HOST barrier, `vkCmdSetEvent`) with
+`HostEvent::is_set` / `reset` for the host, and `Recorder::wait_host_then_copy_held` (the wait without the device's own
+unset). Test `a_batch_round_trips_through_the_host`: one batch of 400 trips, each copying a word out, the host adding one
+and the device copying the answer back before the next trip.
+
+Finding, in order of the attempts:
+- One event each way, the device unsetting its wait's event after the copy (as #1260's gate): words after trip 0 all 2.
+  The host saw the trips (no hang), but the device's copies got stale answers.
+- Two wait events by trip parity, never unset by the device, the host resetting the one the device last passed: the
+  same. Three trips with a 5 ms host delay each: [1, 2, 3, 0], the first reused event's trip wrong.
+- An event per trip each way (no reuse at all), answers 4 bytes apart in one host buffer: 399 of 400 words wrong, mostly
+  0, the answer slots' contents before the host wrote them.
+- The same with each trip's answer on its own 4 KiB page: all 400 right, host and device. So the waits hold; the device
+  reads host memory through a cache the wait's HOST_WRITE -> TRANSFER_READ barrier does not invalidate (Run 82's
+  polling shader saw the same). Uncached (write-combined, type 3) host memory instead of the kit's HOST_CACHED type 4:
+  right only on separate pages too.
+- Cost: 400 trips 2.6-3.2 ms against 0.40-0.52 ms for the same copies without the host, 5.5-7.1 us a round trip (5.8 on
+  write-combined memory), the host spinning on `vkGetEventStatus`.
+- Offloaded decode under `VULKAN_KIT_PROFILE=1` (`dec_text2.sh`, UD-Q5_K_S, 176 slots, 94.9 / 91.2 tok/s profiled): a
+  token's expert matvecs (8 routes, both stacks in one pass) take 17-20 us for gate or up and 25-30 us for down. A
+  route's Q5_K gate is ~0.7 MB: ~0.75 us from VRAM, ~30 us over the bus, so a dispatch with a miss runs at the bus's
+  pace.
+
+Reading: the round trip itself (~6 us a layer, ~40 layers a step) is affordable if the GPU has the cached experts to run
+meanwhile. Making it safe in a captured, replayed step is the cost: every replay reuses its recorded events and payload
+pages, so a step needs its own events and pages for each layer, rotated across replays (several captures, or events and
+payloads written fresh before each replay), and anything not rotated reads stale. The shipped PLE gate (#1260) reuses one
+event, unset by the device, and one payload page every step; the waits it relies on hold a step apart in its test and
+in use, but nothing in Vulkan or this driver guarantees that.
+
+Correction (found after this run): event reuse is not the hazard. Test `a_batch_round_trips_through_the_host`, made
+parametric (trips a batch, batches, event pairs, answer pages), 400 trips each:
+
+| plan | device wrong | host wrong | us a trip |
+|---|---|---|---|
+| fresh events, fresh pages | 0 | 0 | 10.0 |
+| one event pair, fresh pages | 0 | 0 | 9.3 |
+| fresh events, one page | 399 | 398 | 7.8 |
+| 40 a batch x 10, events and pages reused per batch | 0 | 0 | 9.1 |
+| 40 a batch x 10, one event pair, pages reused | 0 | 0 | 8.5 |
+
+One event pair reused 400 times, unset by the device each time, is right. The only failure is a host page the device
+reads twice in one submission: the second read sees the first's bytes past the wait's barrier. A page read once a
+submission, reused across submissions, is right. The earlier attempts above all read one page many times in one batch.
+So the rule is one read of a host page per submission, and the test now asserts the safe plans (the one-page plan is
+printed as the rule's evidence). #1260's PLE gate keeps it: each step's `stage` starts with `read_u32_later`, whose
+`read_later` flushes the stream, so the previous step's gate wait is submitted before the next one is recorded, and each
+replay is its own submission. The kit's `wait_host_then_copy` stays as it was (device unset); `copy_then_signal`,
+`HostEvent::is_set`/`reset` stay.
+
+## Run 92 - 2026-12-14 18:13
+
+#1263: CPU misses on Vulkan offloaded decode, first version. `vulkan_misses.rs`: a decode step (routes <=
+SPLIT_MAX_ROUTES) copies ids, the cache table's slots for them and its rows out (`HostExchange::signal`), runs the cached
+routes, then copies in each route's output from the host once rung; one host thread for every layer runs the missed
+routes with `CpuExperts::forward` from the host stacks in place. Admission: the host thread's notes of each step read by
+the recording thread 2 steps later, fills closed on the stream, copied on the transfer queue untracked
+(`copy_experts_unordered`) after the closing batch, opened 2 admissions later (waiting for the copy). Two exchanges a
+layer in turn, flushed when one's answer was read in the batch recording (the page rule). Tests: CPU misses near resident
+(2e-2 of the largest output: the CPU kernels quantize their rows), a replay version, and two fresh layers agreeing bit for
+bit (`cpu_misses_repeat`). Break probes: zeroed answers fail both match tests; opening fills when their copies land (not
+at the fixed lag) does not fail the repeat test, since in the tiny test every copy lands before the next admission.
+
+`ab_cpu.sh` (`dec_text2.sh` alternated, UD-Q5_K_S, 176 slots, 2 x 1000 greedy tokens, dev build), tok/s:
+```
+            story          compiler
+vk CPU      73.1 / 73.5    66.2 / 66.7
+vk bus      115.4 / 113.6  109.8 / 108.4
+CUDA        115.6 / 117.4  110.0 / 112.3
+```
+Hashes equal across rounds in each mode (CPU mode's differ from bus mode's: other rounding on the missed routes). The
+bus path is now level with CUDA (Run 89 had Vulkan at ~96%).
+
+Host-thread timing (temporary counters): 0.15 misses a layer step, yet 158 us a job; of a job with no misses, 121 us
+was turning the 64 KB answer into bytes element by element. Fix: answers are written as f32 rows in place, only the
+rows that change (last answer's zeroed, this one's written). Then: vk CPU 100.0 / 99.3 story, 76.0 / 89.2 compiler.
+A job with no misses now turns around in 1.1 us; a job with misses (1.3 a job) runs 272 us in the CPU kernels, ~210 us
+a missed Q5_K expert (dev build, debug assertions on), against ~86 us to read one over PCIe 4.0. Lags of 1 instead of 2:
+99.0 / 102.0 story, 89.8 / 92.0 compiler, +1-2%.
+
+Next: the admission lags, which CUDA doesn't have.
+
+## Run 93 - 2026-12-14 18:44
+
+#1263, second version (user's call): the host thread keeps the cache, as CUDA's split does. It sees every step's ids, so
+it stamps the slots read and closes victims for the step's misses as it answers; its answer carries the layer's cache
+and host tables, which the device copies in after the outputs (one wait, several copies:
+`Recorder::wait_host_then_copies`), so table changes land in stream order and prompts see them consistently. A closed
+slot's copy starts at the host thread's next signal (the device has then run past the answer that closed it), on the
+transfer queue, untracked; the layer's next step opens it, waiting for the copy if late. Prompts drain the host thread
+first. Device-side stamps (CUDA's) are not needed: CUDA stamps on the GPU because it skips the host on steps without
+misses; Vulkan's host sees every step. Same tests pass; a probe shipping tables pointed one slot off fails both match
+tests.
+
+```
+            story          compiler
+vk CPU      99.1 / 101.3   92.5 / 94.8
+vk bus      116.9 / 117.8  112.3 / 112.5
+CUDA        118.3 / 118.1  114.4 / 112.7
+```
+Repeatable (equal hashes). Misses over the run: Vulkan 11,379 in 8,984 jobs (was ~12,200); CUDA (counters in `split`)
+9,572 in 7,400 doorbell jobs, its CPU kernels 438 us a job. So CUDA pays ~3.2 s of CPU misses over a ~17 s run with the
+GPU spinning on them, about what Vulkan's CPU mode pays; Vulkan's bus path costs the same as CUDA's doorbell. The
+doorbell is not what makes CUDA fast here, and CUDA may gain from reading misses over the bus as Vulkan does (not
+measured).
+
+Decision: CPU misses on Vulkan stay opt-in (`INFERENCE_VULKAN_CPU_MISSES=1`), the bus path the default.
+
+## Run 94 - 2026-12-14 19:07
+
+Question (user's): does CUDA gain by reading misses over the bus, as Vulkan does? Experiment (`ab_bus.sh`, reverted
+after): behind `INFERENCE_CUDA_BUS_MISSES=1`, the doorbell still rings and the GPU still waits (the host closes slots
+while it is parked, so fills stay safe), but the host only admits; a second indexed matvec reads the missed picks from
+the host stacks (pinned or registered with DEVICEMAP) with a skip id in `mmvq_moe_impl` (zeros for the cached picks),
+added to the cached pass. Offload tests passed in that mode; a probe dropping the bus pass failed
+`offloaded_experts_match_resident_ones` (relative error 0.73), so they ran it.
+
+Alternated, 176 slots, tok/s (story / compiler):
+```
+CUDA doorbell (CPU misses)   120.2 / 115.8   120.2 / 115.9
+CUDA bus misses              104.6 / 96.3    104.8 / 96.5
+Vulkan bus misses            117.5 / 111.7   118.0 / 112.4
+```
+Probes (wrong output, timing only), CUDA in bus mode:
+- every host pick skipped (passes run, nothing read over the bus): 111.3 / 111.2, 112.7 / 110.8
+- no bus pass at all, the host answering without CPU kernels (misses free): 125.0 / 125.0 twice
+
+So on CUDA the CPU misses cost ~4% (story) to ~7% (compiler) against the 125 floor: most of the doorbell job's 438 us
+of CPU overlaps the GPU (the ring comes before the cached pass and the `overlap` closure, the shared expert, runs before
+the wait). Bus reads through the matvec cost ~0.6 ms a token on their own (112 -> 104.7, ~130 us a miss), twice the
+CPU's ~0.3 ms, before the extra passes' ~0.9 ms. CUDA keeps the doorbell; Run 93's "CUDA pays ~3.2 s of CPU" was
+wrong, it overlaps.
+
+## Run 95 - 2026-12-14 19:15
+
+The same floor on Vulkan: CPU-miss mode with the CPU kernels skipped (zeros), host thread, waits and table copies kept:
+109.2 / 107.0, 109.7 / 107.8 tok/s, against 117.5 / 112 on the bus path and 99-101 / 92-95 with the CPU kernels. The
+per-layer host wait itself costs ~0.6 ms a token (~15 us a layer: the signal's barrier and event, the wait, three
+copies, the zeros and the add), and the CPU kernels another ~0.9 ms, three times CUDA's ~0.3, since only the cached
+pass runs between signal and wait (CUDA also runs the shared expert there). Even with CUDA's overlap and no fixed cost,
+the CPU path would land near the bus path, not above it. Each backend's default is its faster one; Vulkan's CPU misses
+stay opt-in.
+
+## Run 96 - 2026-12-14 19:28
+
+CPU mode, two changes after Run 95: the signal carries only the routes' experts and rows (the host reads its own view
+of the cache for the misses; no device-side `index_select`), the signal's and answer's copies go out as one transfer
+each (`Recorder::copy_many`), the answer lands in an uninitialized tensor (no zero fill), and the caller's overlap (the
+shared expert) runs inside the window, between signal and wait, as CUDA's does (`forward_overlapping` now reaches the
+Vulkan offload). Alternated, 176 slots, tok/s (story / compiler):
+```
+committed CPU mode   100.1 / 94.1   101.6 / 95.1
+overlapped           104.5 / 99.0   105.1 / 98.4
+bus                  118.3 / 112.2  118.0 / 113.3
+```
++4 tok/s; bus still ahead.
+
+## Run 97 - 2026-12-14 19:32
+
+Floor of the overlapped CPU mode (CPU kernels skipped, wrong output, timing only): 111.6 / 110.4, 111.2 / 110.2 tok/s.
+Against the bus numbers' implied no-miss floor (~125, ~8.0 ms a token) the exchange's fixed cost is ~1.0 ms a token
+(~25 us a layer x 40), the CPU kernels ~0.5 (story) to ~1.0 (compiler) on top. Only ~4.5 of a token's 40 layer steps
+miss at all, so most of the fixed cost is round trips with nothing to compute.
+
+## Run 98 - 2026-12-14 19:32-20:02 (between the logged runs)
+
+Question: can Vulkan do CUDA's conditional doorbell (a shader rings only on a miss, a shader spins on host memory only
+if it rang), so a layer without misses never involves the host? Probe (removed after): `doorbell_ring.comp` writes a
+payload and a sequence word into a host buffer, `doorbell_wait.comp` spins (one thread) on the host's answer word, then
+copies its payload; 400 chained rounds in one submission, each answer feeding the next ring, logs of both device sides.
+- Device to host works: every ring the host saw carried the right payload once the chain was right.
+- Host to device does not: spinning `coherent volatile` loads (also atomics, also the Vulkan memory model, which glslc
+  rejects with `coherent`/`volatile` and needs device scope) see the host's word late or never. At 2^20 polls a cap,
+  waits fail at random after the first ~10-100 rounds (0-180K polls on the good ones); at 2^28 the device is lost
+  after 6 s (SIGSEGV), which on the desktop's GPU is a risk in itself. Host memory without HOST_CACHED: same, 332 of 400
+  failed.
+So a running Vulkan shader cannot rely on seeing host writes on this driver (nothing in the spec promises it; CUDA has
+`.sys` scope loads for this). Events stay; the fixed cost has to come down another way.
+
+## Run 99 - 2026-12-14 20:02
+
+Where the ~25 us a layer goes. Profiled floor build (`VULKAN_KIT_PROFILE=1`, the transfers named apart): `host signal`
+3.3 us each, `host answer` 25.4 us each (it carries the wait). Host thread phases, timed per job on the unprofiled CPU
+mode (20:06, mean of 20,000 jobs, us): before the CPU kernels 3-6 (beginning the last answers' fills, the cache lookup),
+CPU kernels 22-51 (all jobs, most run none), rows 0.7, admission 2.7, ring 0.4. Signals arrive ~213 us after the thread
+starts looking, just past the 200 us spin, so many looks are in the yield phase.
+
+Found reading the fill path: a fill closed at step k began copying at signal k+1 and opened in the same job, and
+opening waits for the copy, so the job that opened a fill blocked the ring on a multi-MB PCIe copy.
+
+## Run 100 - 2026-12-14 20:15
+
+Changes: spin 2 ms (a whole step) before yielding; fills begun after the ring, a layer's own fills from the answer just
+written held for its next signal (`start_copies(before)`), and a fill opens only once its copy has begun (one step
+later than before, never blocking on it). Offload tests pass (`cpu_misses_match_resident_experts` now checks that a
+CPU-only expert is admitted at some step: with 5 slots a fill opened a step later is evicted before the end).
+
+A/B not valid: `ovl` read 95.1 / 84.9 and 92.2 / 79.2 against Run 96's 104.5 / 99.0, the new build 83.9 / 72.7 and
+88.7 / 77.7. Three `te4-server` processes from other work held ~1.9 cores (load average 11.5), and the CPU path depends
+on free cores. To rerun on a quiet machine.
+
+## Run 101 - 2026-12-14 20:21
+
+Quiet machine (load 1.9). Run 100's A/B again, then the crossover question: the CPU path's fixed cost stays put while
+the bus's grows with the misses, so does fewer slots favour the CPU? Alternated, tok/s (story / compiler):
+```
+176 slots   overlapped CPU   103.7 / 98.2   102.7 / 97.8
+            + host changes   102.7 / 96.8   102.5 / 96.8
+            bus              116.9 / 111.6  117.3 / 112.0
+128 slots   CPU               95.5 / 81.4    97.4 / 82.6
+            bus              106.0 / 92.8   106.9 / 94.0
+ 96 slots   CPU               83.6 / 69.7    84.2 / 74.2
+            bus               96.9 / 77.6    96.9 / 79.1
+```
+Run 100's host changes are neutral: the thread's spin phase and the fill blocking were not the 25 us. Bus wins at every
+slot count, by ~10-13 tok/s on the story and ~5-12 on the compiler; there is no crossover in reach. Each Vulkan miss on
+the CPU costs more than its read over the bus, and the per-layer event round trip comes on top.
+
+Conclusion: the backends keep different miss paths. CUDA's CPU misses beat any bus read because its doorbell skips the
+host on layers without misses and overlaps the rest (Run 94); Vulkan cannot skip (Run 98), so the bus path stays its
+default and its CPU mode helps nowhere measured.
