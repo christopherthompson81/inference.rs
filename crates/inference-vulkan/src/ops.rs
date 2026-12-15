@@ -411,6 +411,26 @@ pub struct HyperInjectNorm<'a> {
     pub bf16: bool,
 }
 
+/// A MoE layer's route outputs summed by their weights: `y[row]` = sum over `j < k` of `weights[row, j] ys[row k + j]`,
+/// `ys` f32 `(rows k, hidden)`, `weights` f32 `(rows, k)`, `y` `(rows, hidden)` f32 or (`y_bf16`) bf16.
+pub struct MoeCombine<'a> {
+    pub rows: usize,
+    pub k: usize,
+    pub hidden: usize,
+    pub ys: At<'a>,
+    pub weights: At<'a>,
+    pub y: &'a Arc<Buffer>,
+    pub y_bf16: bool,
+}
+
+/// Which side of [`Recorder::hadamard_32`] holds bf16.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HadamardHalves {
+    None,
+    FromBf16,
+    ToBf16,
+}
+
 pub struct Hyper<'a> {
     pub op: HyperOp,
     pub rows: usize,
@@ -460,6 +480,7 @@ const EXACT_MIN_ROW_THREADS: usize = MatVecExact::MAX_ROWS;
 const EXACT_MAX_GROUP_ROWS: usize = EXACT_THREADS / EXACT_MIN_ROW_THREADS;
 
 pub(crate) const HYPER_BINDINGS: usize = 4;
+pub(crate) const MOE_COMBINE_PUSH_BYTES: u32 = 5 * 4;
 pub(crate) const HYPER_PUSH_BYTES: u32 = 10 * 4;
 pub(crate) const HYPER_INJECT_NORM_BINDINGS: usize = 6;
 pub(crate) const HYPER_INJECT_NORM_PUSH_BYTES: u32 = 7 * 4;
@@ -1130,6 +1151,46 @@ impl Recorder<'_> {
             &buffers.map(|b| b.buffer),
             &bytes,
             [op.streams as u32, op.rows as u32, 1],
+        );
+        for buffer in buffers {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn moe_combine(&self, op: &MoeCombine<'_>) -> Result<()> {
+        let count = op.rows * op.hidden;
+        let y_size = if op.y_bf16 { 2 } else { 4 };
+        if op.ys.0.len() / 4 < op.ys.1 + count * op.k
+            || op.weights.0.len() / 4 < op.weights.1 + op.rows * op.k
+            || op.y.len() / y_size < count
+        {
+            return Err(Error::Invalid(format!(
+                "a combine of {} rows' {} routes of {}",
+                op.rows, op.k, op.hidden
+            )));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        self.profile_shape(
+            || format!("rows={} k={} hidden={}", op.rows, op.k, op.hidden),
+            count * op.k,
+        );
+        let groups = count.div_ceil(INDEX_THREADS);
+        let groups_x = grid_x(groups);
+        let kernels = &self.context.kernels;
+        let pipeline = if op.y_bf16 {
+            &kernels.moe_combine_bf16
+        } else {
+            &kernels.moe_combine
+        };
+        let buffers = [op.ys.0, op.weights.0, op.y];
+        pipeline.dispatch(
+            self,
+            &buffers.map(|b| b.buffer),
+            &words(&[op.rows, op.k, op.hidden, op.ys.1, op.weights.1])?,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
         );
         for buffer in buffers {
             self.retain(buffer.clone());
@@ -3489,7 +3550,7 @@ pub struct PagedWrite<'a> {
     pub key_cache: &'a Arc<Buffer>,
     pub value_cache: &'a Arc<Buffer>,
     pub slots: At<'a>,
-    /// The key and value rows are bf16 (into an f16 cache only).
+    /// The key and value rows are bf16 (into an f16 or quantized cache only).
     pub bf16: bool,
 }
 
@@ -3654,9 +3715,9 @@ impl Recorder<'_> {
         if op.tokens == 0 {
             return Ok(());
         }
-        if op.bf16 && !s.f16 {
+        if op.bf16 && !s.f16 && s.quant.is_none() {
             return Err(Error::Invalid(
-                "bf16 rows are written only into an f16 cache".into(),
+                "bf16 rows are written only into an f16 or quantized cache".into(),
             ));
         }
         if let Some((k_bits, v_bits)) = s.quant {
@@ -3720,7 +3781,13 @@ impl Recorder<'_> {
             op.value_cache,
             op.slots.0,
         ];
-        self.context.kernels.paged_cache_write_quant.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = if op.bf16 {
+            &kernels.paged_cache_write_quant_bf16
+        } else {
+            &kernels.paged_cache_write_quant
+        };
+        pipeline.dispatch(
             self,
             &buffers.map(|b| b.buffer),
             &bytes,
@@ -3734,8 +3801,14 @@ impl Recorder<'_> {
 
     /// `out` = `x` with each of `values / 32` consecutive groups through the normalized 32-wide Hadamard transform
     /// (its own inverse: a query into a quantized cache's space, attention's output back out); in place when both
-    /// name the same place.
-    pub fn hadamard_32(&self, x: At<'_>, out: At<'_>, values: usize) -> Result<()> {
+    /// name the same place. f32 both, or bf16 `x` or (not both) `out` per `halves`.
+    pub fn hadamard_32(
+        &self,
+        x: At<'_>,
+        out: At<'_>,
+        values: usize,
+        halves: HadamardHalves,
+    ) -> Result<()> {
         if !values.is_multiple_of(QUANT_GROUP) {
             return Err(Error::Invalid(format!("hadamard of {values} values")));
         }
@@ -3745,7 +3818,13 @@ impl Recorder<'_> {
         }
         let wide = groups.div_ceil(QUANT_THREADS);
         let x_groups = wide.min(MAX_DISPATCH_GROUPS);
-        self.context.kernels.hadamard_32.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = match halves {
+            HadamardHalves::None => &kernels.hadamard_32,
+            HadamardHalves::FromBf16 => &kernels.hadamard_32_from_bf16,
+            HadamardHalves::ToBf16 => &kernels.hadamard_32_to_bf16,
+        };
+        pipeline.dispatch(
             self,
             &[x.0.buffer, out.0.buffer],
             &words(&[groups, x.1, out.1])?,

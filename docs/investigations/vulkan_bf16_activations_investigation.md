@@ -315,3 +315,61 @@ After: router 5.8 us, 8192 rows 56.1 us, 2048 rows 10.5 us. `dec_text2.sh` BF16 
 
 `vulkan_dot_matmul_rows_match_their_one_row_products` gained a k = 1001 case for the one-at-a-time loads. Break probe:
 b's lanes swapped fails it. (Swapping both operands' lanes alike passed, since the dot product is the same.)
+
+## Run 17 - 2026-12-15 07:54
+
+The converts left in Run 16's BF16 profile, ~32 a token, with two fixes:
+
+- BF16 to F16 (the indexer keys and the quantized cache's f16 rows) converted through f32, two dispatches. `convert_bf16.comp` gained a
+  mode reading the other 16-bit float (`convert_other_half`), rounding as through f32; `to_dtype` takes it for contiguous
+  BF16 <-> F16. Same text (41a9838d).
+- The MoE route combine ran an f32 `matmul_f32` (m=1 n=2048 k=8, ~2.3 us) then `convert_bf16` (~2.2 us) a layer. New
+  `moe_combine` (one thread a value, the k weighted route rows summed, f32 or bf16 stored) replaces both on Vulkan, for
+  F32 layers too: 2.5 us a layer. Same texts in both dtypes (the same sum order).
+
+`dec_text2.sh inference.bf15`, alternating: BF16 122.3 / 120.4 and 121.7 / 120.3, F32 122.0 / 119.4 and 122.4 / 121.5.
+BF16 decode is level with F32 on Qwen4-35B-A3B (Run 7: 88 against 122). Converts left ~12 a token, under 1% of GPU time:
+f16 cache rows (`convert_half_f16 > paged_rows_write`) and `convert_bf16 > map_bf16 > quantize_q8_1_bf16`.
+
+Tests: `vulkan_half_conversions_match_the_cpu` checks BF16 <-> F16 bitwise against the CPU (break probe: reading the
+source as this half fails it); `vulkan_moe_combine_sums_each_rows_routes` (f32 and bf16, decode and prompt rows; break
+probe: the bf16 sum scaled by 0.98 fails it). `--lint --vulkan` 186/186.
+
+## Run 18 - 2026-12-15 08:12
+
+Quantized KV caches under BF16 activations. `small_gen.sh` on Qwen3-8B Q4_K_M with `--pa-cache-type q8` before the change: BF16
+111.4 / 102.5 tok/s (25-token / 2.9K-token prompts), F32 123.7 / 111.5. A profile normalized per decoded token (the lm_head
+matvec counting tokens) put BF16 ~440 us a token over F32: the cache's Hadamard rotation is f32, so a BF16 query widened
+before it (`convert_bf16`, 4096 values a layer), attention's output narrowed after it, and K and V widened before the
+quantized write (1024 values each); `hadamard_32` itself ran 148 us a token more.
+
+Change: `hadamard_32` builds reading bf16 (the query's rotation) or writing bf16 (the output's unrotation), used by the
+paged decode when a BF16 query meets a rotated cache; `paged_cache_write_quant` reads bf16 K/V rows (`ACT_BF16`).
+Prefill and QSA rows still widen.
+
+After (`inference.bf16`): q8 BF16 123.2 / 111.4, F32 120.5 / 111.4; q4 three rounds BF16 117.0, 114.2, 113.1 / 111.3,
+108.0, 110.9, F32 125.1, 116.8, 117.4 / 111.5, 100.2, 98.0 (this pair drifts ~5% round to round). BF16 texts unchanged:
+the bf16 values widen exactly. The 2.9K prompt stays ~2% slower in BF16 (prefill's widening).
+
+Tests: `vulkan_quantized_cache_scores_as_its_dequantized_rows` checks a BF16 query decodes bitwise as its f32 values (output
+rounded) and BF16 K/V rows write the same cache units as their f32 values, for q8, q4, q3/q5 and NVFP4. Break probes fail
+it: the bf16 unrotation truncating, the rotation reading the neighbouring value, the write reading the neighbouring key.
+
+## Run 19 - 2026-12-15 08:24
+
+The rest of the quantized-cache paths: prefill and QSA's row attention take a BF16 query as Run 18's decode does (the
+rotation reading it, the unrotation writing bf16 output), with helpers shared by the three (`rotated_bf16`,
+`query_for`, `narrowed_out`). Their callers (inference-nn's Vulkan prefill, Qwen's QSA rows and masked prefill) stopped
+widening a BF16 query. QSA rows over an unrotated (f16) cache returns the query's dtype now, as the others do.
+
+`small_gen.sh inference.bf17` Qwen3-8B q8 cache, alternating: BF16 116.3 / 2946 and 122.9 / 2937 (decode tok/s / 2.9K prompt
+tok/s), F32 124.9 / 2937 and 118.0 / 2931. Run 18 had the BF16 prompt ~2% behind; now level. `serve_peak.sh` Qwen4-35B-A3B
+(auto q3 cache, layer 3 q8): BF16 14.44 s, F32 14.93 s for the 40,208-token prompt.
+
+Tiny Flash-Next BF16 mean log-prob error: 0.609 again (unchanged to four digits since Run 13); its tolerance tightened
+0.75 -> 0.66. Real checkpoints' KLD sit at CUDA's (Qwen3.5-0.8B 0.00124 against CUDA BF16 0.00123), so the tiny model's gap
+to CUDA's 0.47 was left.
+
+Tests: `vulkan_quantized_cache_scores_as_its_dequantized_rows` adds prefill, `vulkan_qsa_rows_attend_their_kept_cells` the
+gathered and masked rows: a BF16 query bitwise its f32 values' output rounded (`assert_bf16_as_f32`). Break probe: prefill's
+rotation told the query is f32 fails both. `--lint --vulkan` 186/186.

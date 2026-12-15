@@ -3,15 +3,21 @@
 // K or V, pair of 32-value groups) rotates, scales and quantizes its two groups (kv_quant.glsl) and writes their words
 // and their scales' shared word; token t goes to slot slot_mapping[t] (i64, a negative slot skipped). At NVFP4_BITS
 // the thread's 64 values are four NVFP4 groups (as inference_paged_attn's nvfp4_quantize): 8 code words and the word
-// of their four scale bytes.
+// of their four scale bytes. Under ACT_BF16 the rows are bf16.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
 #include "kv_quant.glsl"
+#include "bf16.glsl"
 
 layout(local_size_x = 64) in;
 
+layout(constant_id = 0) const bool ACT_BF16 = false;
+
 layout(std430, binding = 0) readonly buffer K { float key[]; };
+layout(std430, binding = 0) readonly buffer K16 { uint16_t key16[]; };
 layout(std430, binding = 1) readonly buffer V { float value[]; };
+layout(std430, binding = 1) readonly buffer V16 { uint16_t value16[]; };
 layout(std430, binding = 2) buffer KC { uint key_cache[]; };
 layout(std430, binding = 3) buffer VC { uint value_cache[]; };
 layout(std430, binding = 4) readonly buffer S { uint slots[]; };
@@ -27,6 +33,14 @@ layout(push_constant) uniform PushConstants {
     uint slots_off;
     uint v_bits;
 } pc;
+
+float key_at(uint i) {
+    return ACT_BF16 ? bf16_bits_to_f32(uint(key16[i])) : key[i];
+}
+
+float value_at(uint i) {
+    return ACT_BF16 ? bf16_bits_to_f32(uint(value16[i])) : value[i];
+}
 
 // nvfp4_quantize's E4M3 scale bounds
 const float FP4_MIN_SCALE = 1.0 / 512.0;
@@ -70,7 +84,7 @@ uint e4m3_bits(float f) {
             float v[NVFP4_GROUP];                                                                                    \
             float amax = 0.0;                                                                                        \
             [[unroll]] for (uint i = 0; i < NVFP4_GROUP; i++) {                                                      \
-                v[i] = bf16_round(SRC[(SRC_OFF) + g * NVFP4_GROUP + i]);                                             \
+                v[i] = bf16_round(SRC((SRC_OFF) + g * NVFP4_GROUP + i));                                             \
                 amax = max(amax, isnan(v[i]) ? uintBitsToFloat(0x7f800000u) : abs(v[i]));                            \
             }                                                                                                        \
             uint byte = e4m3_bits(clamp(amax * (1.0 / 6.0), FP4_MIN_SCALE, FP4_MAX_SCALE));                          \
@@ -101,7 +115,7 @@ uint e4m3_bits(float f) {
         for (uint g = 2 * (PAIR); g < 2 * (PAIR) + 2; g++) {                                                         \
             float v[32];                                                                                             \
             [[unroll]] for (uint i = 0; i < 32; i++) {                                                               \
-                v[i] = SRC[(SRC_OFF) + g * QGROUP + i];                                                              \
+                v[i] = SRC((SRC_OFF) + g * QGROUP + i);                                                              \
             }                                                                                                        \
             hadamard32(v);                                                                                           \
             float amax = 0.0;                                                                                        \
@@ -154,14 +168,14 @@ void main() {
     uint src = (t * pc.kv_heads + h) * pc.head_size;
     uint slot_row = (block * pc.kv_heads + h) * pc.block_size + off;
     if (is_value == 0 && pc.k_bits == NVFP4_BITS) {
-        NVFP4_ROW(key, pc.key_off + src, key_cache, slot_row * quant_row_words(pc.head_size, NVFP4_BITS), pair)
+        NVFP4_ROW(key_at, pc.key_off + src, key_cache, slot_row * quant_row_words(pc.head_size, NVFP4_BITS), pair)
     } else if (is_value == 1 && pc.v_bits == NVFP4_BITS) {
-        NVFP4_ROW(value, pc.value_off + src, value_cache, slot_row * quant_row_words(pc.head_size, NVFP4_BITS), pair)
+        NVFP4_ROW(value_at, pc.value_off + src, value_cache, slot_row * quant_row_words(pc.head_size, NVFP4_BITS), pair)
     } else if (is_value == 0) {
-        QUANTIZE_ROW(key, pc.key_off + src, key_cache, pc.k_bits, slot_row * quant_row_words(pc.head_size, pc.k_bits),
+        QUANTIZE_ROW(key_at, pc.key_off + src, key_cache, pc.k_bits, slot_row * quant_row_words(pc.head_size, pc.k_bits),
                      pair)
     } else {
-        QUANTIZE_ROW(value, pc.value_off + src, value_cache, pc.v_bits,
+        QUANTIZE_ROW(value_at, pc.value_off + src, value_cache, pc.v_bits,
                      slot_row * quant_row_words(pc.head_size, pc.v_bits), pair)
     }
 }

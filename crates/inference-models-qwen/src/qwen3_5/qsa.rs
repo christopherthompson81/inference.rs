@@ -468,7 +468,7 @@ impl QsaIndexer {
                         .narrow(2, start, rows)?
                         .transpose(1, 2)?
                         .reshape((b * rows, q_heads, q_dim))?
-                        .to_dtype(DType::F32)?;
+                        .to_dtype(attention_dtype(query))?;
                     let out = inference_tensor::vulkan::qsa_rows_attention(
                         &inference_tensor::vulkan::QsaRows {
                             q: &q_rows,
@@ -617,13 +617,14 @@ impl QsaIndexer {
             for (seq, &(len, context)) in selection.row_lens.iter().enumerate() {
                 // the slice's real rows of this sequence, the last of them at `context - (len - start - real)`
                 let real = len.saturating_sub(start).min(rows);
-                let mut out = Tensor::zeros((q_heads, rows, q_dim), DType::F32, query.device())?;
+                let act = attention_dtype(query);
+                let mut out = Tensor::zeros((q_heads, rows, q_dim), act, query.device())?;
                 if real > 0 {
                     let q = query
                         .get(seq)?
                         .narrow(1, start, real)?
                         .transpose(0, 1)?
-                        .to_dtype(DType::F32)?;
+                        .to_dtype(act)?;
                     let attended = inference_tensor::vulkan::paged_prefill(
                         &inference_tensor::vulkan::PagedPrefill {
                             q: &q,
@@ -1047,4 +1048,12 @@ fn gather_plan(
         kept: Tensor::new(kept.as_slice(), device)?,
         compact_table: Tensor::from_vec(compact, (positions.len(), pages), device)?,
     })
+}
+
+// Vulkan's attention takes a bf16 query as it is (its output bf16), anything else as f32
+fn attention_dtype(query: &Tensor) -> DType {
+    match query.dtype() {
+        DType::BF16 => DType::BF16,
+        _ => DType::F32,
+    }
 }

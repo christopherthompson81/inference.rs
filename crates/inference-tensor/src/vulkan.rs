@@ -1542,6 +1542,18 @@ pub enum HyperOp {
     GatedAdd { hidden: usize },
 }
 
+/// A MoE layer's route outputs summed by their routing weights: `ys` f32 `(rows * k, hidden)` (a row's routes in
+/// order), `weights` f32 `(rows, k)`, as `(rows, hidden)` f32 or bf16 `dtype`.
+pub fn moe_combine(ys: &Tensor, weights: &Tensor, dtype: crate::DType) -> Result<Tensor> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::moe_combine(ys, weights, dtype);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (ys, weights, dtype);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 /// A hyper-connection op over f32 or bf16 Vulkan tensors, all of `a`'s dtype (`a`, and `b`, `c` where the op reads
 /// them; any tensor of that dtype otherwise).
 pub fn hyper(op: HyperOp, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<Tensor> {

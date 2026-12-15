@@ -2268,6 +2268,38 @@ fn mat_vec_exact_with(
     Ok(Some((shaped(out, rows), y2)))
 }
 
+pub(crate) fn moe_combine(ys: &Tensor, weights: &Tensor, dtype: DType) -> Result<Tensor> {
+    let (rows, k) = weights.dims2()?;
+    let (slots, hidden) = ys.dims2()?;
+    if slots != rows * k || !matches!(dtype, DType::F32 | DType::BF16) {
+        crate::bail!("a {dtype:?} combine of {slots} routes by ({rows}, {k}) weights");
+    }
+    let (yb, wb) = (bound(ys, DType::F32)?, bound(weights, DType::F32)?);
+    let device = ys.device().as_vulkan_device()?.clone();
+    let count = rows * hidden;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
+        device: device.clone(),
+        count,
+        dtype,
+    };
+    device
+        .context
+        .record(|r| {
+            r.moe_combine(&inference_vulkan::MoeCombine {
+                rows,
+                k,
+                hidden,
+                ys: (&yb.0, yb.1),
+                weights: (&wb.0, wb.1),
+                y: &out.buffer,
+                y_bf16: dtype == DType::BF16,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(tensor_of(out, (rows, hidden)))
+}
+
 pub(crate) fn hyper(
     op: crate::vulkan::HyperOp,
     a: &Tensor,
@@ -3068,20 +3100,26 @@ fn cache_shape(
     })
 }
 
-// a quantized cache's query in its rotated space, in a buffer of its own
+// a quantized cache's query in its rotated space, f32 in a buffer of its own (from a bf16 `q` where `q_bf16`)
 fn rotated_query(
     device: &VulkanDevice,
     shape: &inference_vulkan::CacheShape,
     q: (Arc<inference_vulkan::Buffer>, usize),
     count: usize,
+    q_bf16: bool,
 ) -> Result<(Arc<inference_vulkan::Buffer>, usize)> {
     if !shape.rotated() {
         return Ok(q);
     }
     let rotated = Arc::new(device.buffer(count * 4)?);
+    let halves = if q_bf16 {
+        inference_vulkan::HadamardHalves::FromBf16
+    } else {
+        inference_vulkan::HadamardHalves::None
+    };
     device
         .context
-        .record(|r| r.hadamard_32((&q.0, q.1), (&rotated, 0), count))
+        .record(|r| r.hadamard_32((&q.0, q.1), (&rotated, 0), count, halves))
         .map_err(vk_err)?;
     Ok((rotated, 0))
 }
@@ -3102,8 +3140,10 @@ pub(crate) fn paged_cache_write(
     }
     let shape = cache_shape(key_cache, value_cache, key.dim(2)?)?;
     let tokens = key.dim(0)?;
-    // bf16 rows go into an f16 cache as they are; a quantized cache's write takes f32
-    let bf16 = key.dtype() == DType::BF16 && value.dtype() == DType::BF16 && shape.f16;
+    // bf16 rows go into an f16 or quantized cache as they are
+    let bf16 = key.dtype() == DType::BF16
+        && value.dtype() == DType::BF16
+        && (shape.f16 || shape.quant.is_some());
     let rows = |t: &Tensor| match bf16 {
         true => t.contiguous(),
         false => widened(t),
@@ -3346,17 +3386,62 @@ pub(crate) fn biased_decode(op: &crate::vulkan::BiasedDecode<'_>) -> Result<Opti
     Ok(Some(tensor_of(out, (batch, heads, 1, head_size))))
 }
 
-// attention's output over a quantized cache, rotated back out of the cache's space in place
+// a bf16 query over a rotated cache: read by the query's rotation, its output written bf16 by the unrotation
+fn rotated_bf16(q: &Tensor, shape: &inference_vulkan::CacheShape) -> bool {
+    q.dtype() == DType::BF16 && shape.rotated()
+}
+
+// the query bound for a rotation or an f32 kernel: bf16 as it is where `rotated_bf16`, else widened
+fn query_for(q: &Tensor, rotated_bf16: bool) -> Result<(Arc<inference_vulkan::Buffer>, usize)> {
+    if rotated_bf16 {
+        bound(&q.contiguous()?, DType::BF16)
+    } else {
+        bound(&widened(q)?, DType::F32)
+    }
+}
+
+// the bf16 output an unrotation narrows into where `rotated_bf16`
+fn narrowed_out(
+    device: &VulkanDevice,
+    count: usize,
+    rotated_bf16: bool,
+) -> Result<Option<VulkanStorage>> {
+    rotated_bf16
+        .then(|| -> Result<VulkanStorage> {
+            Ok(VulkanStorage {
+                buffer: Arc::new(device.buffer(count * 2)?),
+                device: device.clone(),
+                count,
+                dtype: DType::BF16,
+            })
+        })
+        .transpose()
+}
+
+// attention's output over a quantized cache, rotated back out of the cache's space in place, or as bf16 into `narrow`
+// (a rotated cache's only)
 fn unrotate(
     r: &inference_vulkan::Recorder<'_>,
     shape: &inference_vulkan::CacheShape,
     out: &Arc<inference_vulkan::Buffer>,
     count: usize,
+    narrow: Option<&Arc<inference_vulkan::Buffer>>,
 ) -> std::result::Result<(), inference_vulkan::Error> {
-    if shape.rotated() {
-        r.hadamard_32((out, 0), (out, 0), count)?;
+    match narrow {
+        Some(narrow) => r.hadamard_32(
+            (out, 0),
+            (narrow, 0),
+            count,
+            inference_vulkan::HadamardHalves::ToBf16,
+        ),
+        None if shape.rotated() => r.hadamard_32(
+            (out, 0),
+            (out, 0),
+            count,
+            inference_vulkan::HadamardHalves::None,
+        ),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 pub(crate) fn paged_prefill(op: &crate::vulkan::PagedPrefill<'_>) -> Result<Tensor> {
@@ -3382,8 +3467,9 @@ fn paged_prefill_in_pieces(
         .to_device(op.q.device())?
         .to_dtype(DType::U32)?
         .contiguous()?;
+    let to_bf16 = rotated_bf16(op.q, &shape);
     let (q, kc, vc, tb) = (
-        bound(&widened(op.q)?, f32)?,
+        query_for(op.q, to_bf16)?,
         bound(op.key_cache, op.key_cache.dtype())?,
         bound(op.value_cache, op.value_cache.dtype())?,
         bound(&table, DType::U32)?,
@@ -3399,13 +3485,14 @@ fn paged_prefill_in_pieces(
         })
         .transpose()?;
     let count = rows * heads * head_size;
-    let q = rotated_query(&device, &shape, q, count)?;
+    let q = rotated_query(&device, &shape, q, count, to_bf16)?;
     let out = VulkanStorage {
         buffer: Arc::new(device.buffer(count * 4)?),
         device: device.clone(),
         count,
         dtype: f32,
     };
+    let narrow = narrowed_out(&device, count, to_bf16)?;
     // a long prompt over a quantized cache: its context as f16 once (still rotated, as the query is), then the f16 kernel
     let f16_shape = inference_vulkan::CacheShape {
         x: PAGED_X_F16,
@@ -3486,9 +3573,20 @@ fn paged_prefill_in_pieces(
     }
     device
         .context
-        .record(|r| unrotate(r, &shape, &out.buffer, count))
+        .record(|r| {
+            unrotate(
+                r,
+                &shape,
+                &out.buffer,
+                count,
+                narrow.as_ref().map(|n| &n.buffer),
+            )
+        })
         .map_err(vk_err)?;
-    tensor_of(out, (rows, heads, head_size)).to_dtype(op.q.dtype())
+    match narrow {
+        Some(narrow) => Ok(tensor_of(narrow, (rows, heads, head_size))),
+        None => tensor_of(out, (rows, heads, head_size)).to_dtype(op.q.dtype()),
+    }
 }
 
 pub(crate) fn penalize(
@@ -3632,8 +3730,9 @@ pub(crate) fn qsa_rows_attention(op: &crate::vulkan::QsaRows<'_>) -> Result<Opti
     let (_, width) = op.cells.dims2()?;
     let u32s = |t: &Tensor| -> Result<Tensor> { t.to_dtype(DType::U32)?.contiguous() };
     let (tables, cells, kept) = (u32s(op.block_tables)?, u32s(op.cells)?, u32s(op.kept)?);
+    let to_bf16 = rotated_bf16(op.q, &shape);
     let (q, kc, vc) = (
-        bound(&op.q.contiguous()?, DType::F32)?,
+        query_for(op.q, to_bf16)?,
         bound(op.key_cache, op.key_cache.dtype())?,
         bound(op.value_cache, op.value_cache.dtype())?,
     );
@@ -3643,13 +3742,14 @@ pub(crate) fn qsa_rows_attention(op: &crate::vulkan::QsaRows<'_>) -> Result<Opti
         bound(&kept, DType::U32)?,
     );
     let count = rows * heads * head_size;
-    let q = rotated_query(&device, &shape, q, count)?;
+    let q = rotated_query(&device, &shape, q, count, to_bf16)?;
     let out = VulkanStorage {
         buffer: Arc::new(device.buffer(count * 4)?),
         device: device.clone(),
         count,
         dtype: DType::F32,
     };
+    let narrow = narrowed_out(&device, count, to_bf16)?;
     let partials = Arc::new(
         device.buffer(inference_vulkan::QsaRowsAttention::partials_bytes(
             rows, heads, head_size, width,
@@ -3675,12 +3775,24 @@ pub(crate) fn qsa_rows_attention(op: &crate::vulkan::QsaRows<'_>) -> Result<Opti
                 out: (&out.buffer, 0),
             })?;
             if ran {
-                unrotate(r, &shape, &out.buffer, count)?;
+                unrotate(
+                    r,
+                    &shape,
+                    &out.buffer,
+                    count,
+                    narrow.as_ref().map(|n| &n.buffer),
+                )?;
             }
             Ok(ran)
         })
         .map_err(vk_err)?;
-    Ok(ran.then(|| tensor_of(out, (rows, heads, head_size))))
+    if !ran {
+        return Ok(None);
+    }
+    Ok(Some(match narrow {
+        Some(narrow) => tensor_of(narrow, (rows, heads, head_size)),
+        None => tensor_of(out, (rows, heads, head_size)).to_dtype(op.q.dtype())?,
+    }))
 }
 
 pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor> {
@@ -3697,28 +3809,31 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
             .contiguous()
     };
     let (tables, lens) = (on_device(op.block_tables)?, on_device(op.context_lens)?);
-    // a bf16 query read and its output written as they are, but into a quantized cache's rotation as f32
+    // a bf16 query read and its output written as they are; a rotated quantized cache's rotations read and write them
+    // around its f32 attention
     let bf16 = op.q.dtype() == DType::BF16 && shape.quant.is_none();
+    let to_bf16 = rotated_bf16(op.q, &shape);
     let dtype = if bf16 { DType::BF16 } else { f32 };
-    let q = if bf16 {
+    let q = if bf16 || to_bf16 {
         op.q.contiguous()?
     } else {
         widened(op.q)?
     };
     let (q, kc, vc) = (
-        bound(&q, dtype)?,
+        bound(&q, if to_bf16 { DType::BF16 } else { dtype })?,
         bound(op.key_cache, op.key_cache.dtype())?,
         bound(op.value_cache, op.value_cache.dtype())?,
     );
     let (tb, lb) = (bound(&tables, DType::U32)?, bound(&lens, DType::U32)?);
     let count = seqs * heads * head_size;
-    let q = rotated_query(&device, &shape, q, count)?;
+    let q = rotated_query(&device, &shape, q, count, to_bf16)?;
     let out = VulkanStorage {
         buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
         device: device.clone(),
         count,
         dtype,
     };
+    let narrow = narrowed_out(&device, count, to_bf16)?;
     let partials = Arc::new(device.buffer(inference_vulkan::PagedDecode::partials_bytes(
         &device.context,
         seqs,
@@ -3746,10 +3861,19 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
                 out: &out.buffer,
                 bf16,
             })?;
-            unrotate(r, &shape, &out.buffer, count)
+            unrotate(
+                r,
+                &shape,
+                &out.buffer,
+                count,
+                narrow.as_ref().map(|n| &n.buffer),
+            )
         })
         .map_err(vk_err)?;
-    tensor_of(out, (seqs, heads, head_size)).to_dtype(op.q.dtype())
+    match narrow {
+        Some(narrow) => Ok(tensor_of(narrow, (seqs, heads, head_size))),
+        None => tensor_of(out, (seqs, heads, head_size)).to_dtype(op.q.dtype()),
+    }
 }
 
 // the stride between batches of a matmul operand whose batch dims (all but its last two) collapse into one
@@ -4015,6 +4139,15 @@ impl BackendStorage for VulkanStorage {
                     self.device
                         .context
                         .record(|r| r.widen_u32(at, count, &out.buffer, dtype == DType::I64))
+                        .map_err(vk_err)?;
+                    return Ok(out);
+                }
+                (DType::BF16, DType::F16) | (DType::F16, DType::BF16) => {
+                    let out = self.empty(count, dtype)?;
+                    let to = half_of(dtype).expect("a 16-bit float");
+                    self.device
+                        .context
+                        .record(|r| r.convert_other_half(at, count, &out.buffer, to))
                         .map_err(vk_err)?;
                     return Ok(out);
                 }
@@ -4835,7 +4968,7 @@ mod tests {
         Ok(())
     }
 
-    // f16 and f32 convert on the device as the CPU converts them: an odd count, and from a slice's offset
+    // f16, bf16 and f32 convert on the device as the CPU converts them: an odd count, and from a slice's offset
     #[test]
     fn vulkan_half_conversions_match_the_cpu() -> Result<()> {
         use crate::IndexOp;
@@ -4851,6 +4984,20 @@ mod tests {
             assert_eq!(
                 wide.to_vec1::<f32>()?,
                 want.to_dtype(DType::F32)?.to_vec1::<f32>()?
+            );
+            // between the 16-bit floats directly, rounding as through f32
+            let (bf16, want_bf16) = (gpu.to_dtype(DType::BF16)?, cpu.to_dtype(DType::BF16)?);
+            assert_eq!(
+                bf16.to_dtype(DType::F16)?.to_vec1::<half::f16>()?,
+                want_bf16.to_dtype(DType::F16)?.to_vec1::<half::f16>()?
+            );
+            assert_eq!(
+                half.i(1..)?
+                    .to_dtype(DType::BF16)?
+                    .to_vec1::<half::bf16>()?,
+                want.i(1..)?
+                    .to_dtype(DType::BF16)?
+                    .to_vec1::<half::bf16>()?
             );
         }
         Ok(())
@@ -4991,6 +5138,34 @@ mod tests {
                     });
                     assert_eq!(wide?, narrow?, "{dtype:?} {} routes", ids.len());
                 }
+            }
+        }
+        Ok(())
+    }
+
+    // a MoE combine's weighted sums of each row's routes against the CPU's, f32 and bf16 out: one decode row and a
+    // prompt's rows, a width off the workgroup's
+    #[test]
+    fn vulkan_moe_combine_sums_each_rows_routes() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        for (rows, k, hidden) in [(1usize, 8usize, 2048usize), (5, 3, 1001)] {
+            let ys = Tensor::randn(0f32, 1., (rows * k, hidden), &Device::Cpu)?;
+            let w = Tensor::rand(0f32, 1., (rows, k), &Device::Cpu)?;
+            let want = w
+                .reshape((rows, 1, k))?
+                .matmul(&ys.reshape((rows, k, hidden))?)?
+                .reshape((rows, hidden))?;
+            for dtype in [DType::F32, DType::BF16] {
+                let got =
+                    crate::vulkan::moe_combine(&ys.to_device(&vk)?, &w.to_device(&vk)?, dtype)?;
+                assert_eq!(got.dtype(), dtype);
+                let want = want.to_dtype(dtype)?.to_dtype(DType::F32)?;
+                let tolerance = if dtype == DType::F32 {
+                    DOT_TOLERANCE
+                } else {
+                    BF16_TOLERANCE
+                };
+                assert_close(&got.to_dtype(DType::F32)?, &want, tolerance)?;
             }
         }
         Ok(())

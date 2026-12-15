@@ -1015,6 +1015,24 @@ fn vulkan_nvfp4_cache_rows_match_the_reference() -> Result<()> {
     Ok(())
 }
 
+// a bf16 query's attention bitwise its f32 values' rounded to bf16
+fn assert_bf16_as_f32(wide: &Tensor, narrow: &Tensor, what: &str) -> Result<()> {
+    assert_eq!(narrow.dtype(), DType::BF16, "{what}");
+    let bits = |t: &Tensor| -> Result<Vec<u16>> {
+        Ok(t.flatten_all()?
+            .to_vec1::<half::bf16>()?
+            .iter()
+            .map(|v| v.to_bits())
+            .collect())
+    };
+    assert_eq!(
+        bits(&wide.to_dtype(DType::BF16)?)?,
+        bits(narrow)?,
+        "{what}: bf16 query"
+    );
+    Ok(())
+}
+
 // 128-wide heads take the KHR matrix-core prompt kernel, 256-wide ones the cm2 one where the device has it
 #[test]
 fn vulkan_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
@@ -1150,20 +1168,39 @@ fn vulkan_qsa_rows_attend_their_kept_cells() -> Result<()> {
             eprintln!("skipping: no cm2 kernels on this device");
             return Ok(());
         };
-        let masked =
+        let keep = inference_tensor::vulkan::qsa_keep_bits(&on(&cells_t)?, CONTEXT)?;
+        let masked_of = |q: &Tensor| {
             inference_tensor::vulkan::paged_prefill(&inference_tensor::vulkan::PagedPrefill {
                 window: None,
-                q: &on(&q)?,
+                q: &on(q)?,
                 key_cache: &kc,
                 value_cache: &vc,
                 block_table: &Tensor::new(table.as_slice(), &vk)?,
                 context: CONTEXT,
                 scale,
-                keep: Some(&inference_tensor::vulkan::qsa_keep_bits(
-                    &on(&cells_t)?,
-                    CONTEXT,
-                )?),
-            })?;
+                keep: Some(&keep),
+            })
+        };
+        let masked = masked_of(&q)?;
+        // a bf16 query attends as its f32 values do, the output rounded to bf16
+        let q16 = q.to_dtype(DType::BF16)?;
+        let gathered_of = |q: &Tensor| -> Result<Tensor> {
+            Ok(
+                inference_tensor::vulkan::qsa_rows_attention(&inference_tensor::vulkan::QsaRows {
+                    q: &on(q)?,
+                    key_cache: &kc,
+                    value_cache: &vc,
+                    block_tables: &on(&tables)?,
+                    cells: &on(&cells_t)?,
+                    kept: &on(&kept_t)?,
+                    scale,
+                })?
+                .expect("ran in f32"),
+            )
+        };
+        let wide = q16.to_dtype(DType::F32)?;
+        assert_bf16_as_f32(&gathered_of(&wide)?, &gathered_of(&q16)?, "gathered")?;
+        assert_bf16_as_f32(&masked_of(&wide)?, &masked_of(&q16)?, "masked")?;
         for (name, got) in [("gathered", got), ("masked", masked)] {
             let diff = max_diff(&got.to_device(&Device::Cpu)?, &want)?;
             assert!(
@@ -1260,6 +1297,25 @@ fn quantized_cache_case(vk: &Device, head: usize) -> Result<()> {
         let (qk, qv) = (rows(k_bits)?, rows(v_bits)?);
         let on = |t: &Tensor| t.to_device(vk);
         reshape_and_cache(&on(&k)?, &on(&v)?, None, None, &qk, &qv, &on(&cpu_slots)?)?;
+        // bf16 rows quantize as their f32 values do
+        let (k16, v16) = (k.to_dtype(DType::BF16)?, v.to_dtype(DType::BF16)?);
+        // u8 or i16 units, exact as f32
+        let written = |k: &Tensor, v: &Tensor| -> Result<(Vec<f32>, Vec<f32>)> {
+            let (wk, wv) = (rows(k_bits)?, rows(v_bits)?);
+            reshape_and_cache(&on(k)?, &on(v)?, None, None, &wk, &wv, &on(&cpu_slots)?)?;
+            let bytes = |t: &Tensor| -> Result<Vec<f32>> {
+                t.to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()
+            };
+            Ok((bytes(&wk)?, bytes(&wv)?))
+        };
+        assert!(
+            written(&k16.to_dtype(DType::F32)?, &v16.to_dtype(DType::F32)?)?
+                == written(&k16, &v16)?,
+            "q{k_bits}/q{v_bits} bf16 rows"
+        );
         let prefill =
             inference_tensor::vulkan::paged_prefill(&inference_tensor::vulkan::PagedPrefill {
                 window: None,
@@ -1303,6 +1359,40 @@ fn quantized_cache_case(vk: &Device, head: usize) -> Result<()> {
             None,
             None,
         )?;
+        // a bf16 query decodes as its f32 values do, the output rounded to bf16 (the rotations read and write bf16)
+        let q16 = q.to_dtype(DType::BF16)?;
+        let wide_q = q16.to_dtype(DType::F32)?;
+        let [wide, narrow] = [wide_q.clone(), q16.clone()].map(|q| {
+            paged_attention(
+                &on(&q)?,
+                None,
+                None,
+                &qk,
+                &qv,
+                &on(&tables)?,
+                &on(&lens)?,
+                None,
+                CONTEXT,
+                scale,
+                NO_SOFTCAP,
+                None,
+                None,
+            )
+        });
+        assert_bf16_as_f32(&wide?, &narrow?, &format!("q{k_bits}/q{v_bits} decode"))?;
+        let prefill_of = |q: &Tensor| {
+            inference_tensor::vulkan::paged_prefill(&inference_tensor::vulkan::PagedPrefill {
+                window: None,
+                q: &on(q)?,
+                key_cache: &qk,
+                value_cache: &qv,
+                block_table: &Tensor::new(table.as_slice(), vk)?,
+                context: CONTEXT,
+                scale,
+                keep: None,
+            })
+        };
+        assert_bf16_as_f32(&prefill_of(&wide_q)?, &prefill_of(&q16)?, "prefill")?;
         let lone_diff = max_diff(&lone.to_device(&Device::Cpu)?, &want.narrow(0, last, 1)?)?;
         assert!(
             lone_diff <= QUANT_DECODE_TOLERANCE,
