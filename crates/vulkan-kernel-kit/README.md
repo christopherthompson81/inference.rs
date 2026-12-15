@@ -162,6 +162,7 @@ counters per dispatch.
 | `VULKAN_KIT_LABELS` | A debug label per dispatch, named after its pipeline, for an external GPU profiler |
 | `VULKAN_KIT_CAPTURE_TRACE` | Print each host upload or wait inside a capture with its backtrace |
 | `VULKAN_KIT_STATISTICS` | Pipelines carry the driver's compiled statistics (`Pipeline::statistics`), listed in comparisons |
+| `__GL_SHADER_DISK_CACHE` | NVIDIA's shader disk cache: the kit sets it to `0` before the driver loads unless it is set (pipelines served from it ran some kernels 5-15x slower for a step seconds after load); the kit's own pipeline cache carries load |
 
 ## Tests
 

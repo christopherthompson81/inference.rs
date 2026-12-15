@@ -2774,3 +2774,134 @@ No: the reserves around it absorbed the staging, so the fix is correctness, not 
 Vulkan spends ~2 GB more than CUDA outside the expert cache: 12 fewer slots a layer (~1 GB less cache) and still ~930
 MiB higher at the peak. CUDA at a pinned 196 is not comparable (a pinned cache sizes the paged KV differently: 22,712
 MiB).
+
+## Run 103 - 2026-12-15 09:19
+
+Question (#1265): is the post-load transient still there after the arena (#1296) replaced per-buffer allocations with
+512 MiB blocks? Master b6f5f82db, scratch `iters.sh` (Run 84's 2K resident UD-IQ4_XS bench on Vulkan, 12 iterations, no
+warmup, per-iteration wall from the `Iteration i/N` stamps), three runs:
+```
+584 596 911 662 675 585 585 583 584 583 583     4306.8 +- 555.9 tok/s
+580 585 604 896 646 577 577 575 576 575 577     4342.2 +- 535.4
+584 591 596 996 593 580 579 576 578 577 578     4348.4 +- 601.4
+```
+Still there: one iteration of 896-996 ms at iteration 3 or 4 in every run, sometimes one or two at ~650 after it,
+then steady at ~578 ms (Run 84: ~605). The arena did not remove it. Next: per-iteration kernel times to compare a slow
+iteration with a steady one, which the profile's 5 s window cannot give (#1305: step marks and a profile diff).
+
+## Run 104 - 2026-12-15 09:39
+
+Question (#1265): in which step, and in which kernels, does a slow iteration spend its time? New kit step marks
+(branch `vulkan-kit-step-marks`): the engine marks each step (`profile_step` in `submit_step`) and
+`VULKAN_KIT_PROFILE_STEPS=<file>` writes each step's batches and kernels as JSON lines
+(`scripts/vulkan_profile_steps.py` lists and diffs them). The batch-only profile now carries steps too.
+
+Every profile mode reproduces the transient; the first five profiled runs happened not to (chance: 15 alternated runs,
+plain / `VULKAN_KIT_HOST_PHASES` / `VULKAN_KIT_PROFILE=batches`, show slow iterations in all three modes).
+Batch-only steps of two runs with one slow iteration each:
+```
+step  busy ms  batches  label
+  11   475.05      465  prompt seqs=1 tokens=2048
+  14   948.88      465  prompt seqs=1 tokens=2048     <- slow iteration (run 3)
+  17   465.49      465  prompt seqs=1 tokens=2048
+  14   448.62      465  prompt seqs=1 tokens=2048
+  17  1021.03      477  prompt seqs=1 tokens=2048     <- slow iteration (run 5)
+  20   477.40      465  prompt seqs=1 tokens=2048
+```
+The 2,048-token prompt step's GPU time (first to last timestamp of each batch, summed) doubles, with the same batches;
+the decode steps (~113 ms) and the 4-token step (~13 ms) do not move. So the GPU runs the same prompt work twice as
+long inside its batches: not host gaps, not allocation.
+
+Found on the way: profiled runs abort at exit about half the time (`corrupted double-linked list`, 4 of 9 with the
+per-dispatch profile on the step-marks build; 0 of 4 on master's binary, a small sample). The core's crashing thread is
+NVIDIA's shader compiler (`libnvidia-gpucomp` under `libnvidia-glvkspirv` `_nv002nvvm`, a driver thread) calling
+`malloc` while the process exits. A probe logging each `vkCreateComputePipelines` shows all 417 pipelines created in
+the first 0.38 s of load (5.4 s of compile across threads, up to 50 ms each) and none during the iterations, so the
+driver is compiling something after our creates return, still at exit. That is a candidate for #1218's exit abort and
+for this transient both (a background recompile swapping a prompt kernel's code early on).
+
+Next: which kernels double (per-dispatch steps diff of a slow step against a steady one; three such runs are on disk),
+and whether the driver's background compile lines up with the slow step (`__GL_SHADER_DISK_CACHE=0`, its thread's
+activity over time).
+
+## Run 105 - 2026-12-15 09:39
+
+Which kernels slow down: per-dispatch step files of three runs that caught slow prompt steps, each slow step diffed
+against steady prompt steps of its run (`vulkan_profile_steps.py <file> --diff <slow> <steady...> --label "prompt seqs=1
+tokens=2048"`), the largest changes (us a step; slow against steady):
+```
+run 1 step 14 (944 ms)  mul_mmq_cm_q8_0 m=2048 n=2048 k=4096     209,181 vs 23,555   x8.9
+                        mul_mmq_cm_q8_0 m=8192 n=2048 k=2048      98,790 vs 10,108   x9.8
+                        moe_mm_cm2_iq4_xs_n16                     85,896 vs 13,937   x6.2
+                        matmul_f32_split_vec4 m=2048 n=256        32,240 vs  7,925   x4.1
+                        mul_mm_cm2_q5_k m=8192 n=2048 k=2048      38,271 vs 39,131   unchanged
+run 1 step 17 (1074)    moe_mm_cm2_iq4_xs_n128                   451,540 vs 32,136   x14
+                        matmul_f32_cm64 m=2048 n=256 k=8192      206,345 vs 28,200   x7.3
+                        mul_mmq_cm_q8_0 m=32                       7,350 vs  6,733   steady again
+run 3 step 17 (727)     mul_mmq_cm_q8_0 (all shapes)                  x5-x8
+run 3 step 20 (694)     matmul_f32_cm64 m=2048 n=256 k=8192      258,956 vs 28,370   x9.1; mul_mmq_cm_q8_0 steady
+run 5 step 14 (999)     mul_mmq_cm_q8_0 x8.8, matmul_f32_split_vec4 x11, moe_mm_cm2_iq4_xs_n16 x6.2
+```
+Not the GPU as a whole (clocks, memory, power): in a slow step most kernels keep their time, and a few pipelines run
+5-15x slower for that one step only. Which pipelines varies, and two slow steps in a row slow different sets (run 1:
+the q8_0 int8 matmuls, then the IQ4_XS n128 expert tiles and `matmul_f32_cm64`). It looks per-pipeline: each
+affected pipeline is slow for one step some hundreds of uses after load, then steady. That matches a driver swapping
+pipeline binaries in the background after `vkCreateComputePipelines` returned, which Run 104's core also shows (its
+compiler thread still running at exit).
+
+Not tried yet: the driver's knobs (`__GL_SHADER_DISK_CACHE=0`, its pipeline-cache paths), and whether a pipeline that
+runs its first few hundred dispatches at load (a fuller warmup of each matmul family) is then steady. The root disk was
+full during these runs (998 MB free), which the driver's shader cache writes may also feel.
+
+## Run 106 - 2026-12-15 09:58
+
+Question: does the driver's shader disk cache cause the slow steps? Master's binary, `iters.sh`, alternated: plain;
+`__GL_SHADER_DISK_CACHE=0`; `__GL_SHADER_DISK_CACHE_PATH` set to an empty private directory (filled by the first run);
+`__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1`. Eight rounds of plain/off (two sessions), four of the others:
+```
+disk cache on (default)        8 of 8 runs with slow iterations (726-1,181 ms)
+disk cache off                 0 of 8 (worst iteration 593 ms; steady ~585, as with the cache)
+private dir, empty at first    steady, steady, then slow, slow (once it held 16 MB)
+skip cleanup                   4 of 4 slow
+```
+Load to warmup 6.4-6.7 s either way: the kit's own `VkPipelineCache` carries load, the driver's disk cache adds
+nothing to it. So the transient comes from pipelines the driver serves from its disk cache: those run slowly
+(Run 105: 5-15x on some prompt kernels) for one step some seconds in, then steady, which looks like the driver
+swapping in a binary it compiles in the background.
+
+#1218 is separate: with the cache off, 1 of 8 runs still aborted at exit, plain master too (2 of 8 plain). Both cores:
+the crashing thread is the driver's compiler thread (`libnvidia-gpucomp`, started inside `libnvidia-glcore`) in
+`malloc`, while the main thread is in the driver's `free` called from `inference_vulkan::kernels::Kernels::destroy`
+(the device teardown hook destroying our pipelines). A race inside the driver between destroying pipelines and a
+compile it still runs for them.
+
+Next: turn the driver's disk cache off for the process from the kit (unless the user set the variable), and measure
+the post-load iterations with it; then #1218 on its own.
+
+## Run 107 - 2026-12-15 10:03
+
+The kit now sets `__GL_SHADER_DISK_CACHE=0` before the Vulkan loader opens, unless the variable is already set
+(`configure_driver_caches` in `device.rs`). Master against the fix, no environment, alternated four rounds:
+```
+master  603 592 668 608 900 666 ...     615 619 689 882 ...     613 613 1107 ...      586 593 587 594 597 957 862 ...
+fix     592 602 602 598 600 602 ...     585 585 582 585 ...     616 620 623 618 ...   585 591 586 588 587 586 ...
+```
+Master 4 of 4 runs with slow iterations, the fix 0 of 4 (the third round's ~620-645 drift is in both: the card warm).
+Prompt TTFT spread over the 12 iterations: master +-454 to +-677 tok/s, fix +-29 to +-83 (one +-240).
+
+What the driver runs in the background (per-thread CPU from `/proc` every 200 ms, the fixed binary): a thread named
+`[vkrt]_Analysis` (NVIDIA's Vulkan runtime) takes 3.4 s of CPU between 5 s and exit, ~40% of a core over the first
+iterations and a whole core in the last second before teardown. It runs with the disk cache off as well. It is the
+thread whose `malloc` aborts in #1218's cores. The driver's switches: `__GL_SINGLE_THREADED=1` removes it but the
+process segfaults during load; `__GL_THREADED_OPTIMIZATIONS=0` leaves it. The kit reads pipeline statistics only at
+load, so this is the driver's own work during the run.
+
+## Run 108 - 2026-12-15 10:07
+
+#1218 with the fix: does a delay before teardown stop the exit abort? Probe (removed): an optional sleep in the
+device teardown hook before `Kernels::destroy`; six alternated pairs under the per-dispatch profile (where Run 104's
+build aborted in 4 of 9). Neither aborted: control 0 of 6, 3 s delay 0 of 6. With the driver's disk cache off the
+abort has turned rare: 0 of 22 runs of the fixed build (plain, profiled and sampled). Before it: master plain 2 of
+12 with the cache on and 2 of 12 with `__GL_SHADER_DISK_CACHE=0` set by hand (so not clearly the cache), the
+step-marks build profiled 5 of 9. Too rare now to test a mitigation; #1218 keeps
+the diagnosis (the driver's `[vkrt]_Analysis` thread against our pipeline destroys) for when it shows again.
