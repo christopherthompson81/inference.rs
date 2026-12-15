@@ -112,6 +112,8 @@ pub struct Device {
     assigned: Mutex<HashMap<usize, usize>>,
     next_stream: AtomicUsize,
     pub(crate) pool: Mutex<BufferPool>,
+    // device memory blocks the pooled device buffers are bound into
+    pub(crate) arena: Mutex<crate::arena::Arena>,
     // labels each dispatch records, under LABELS_ENV
     pub(crate) labels: Option<ash::ext::debug_utils::Device>,
     // called with each buffer a command or dispatch is about to write (see `Device::on_write`)
@@ -612,6 +614,7 @@ impl Device {
             assigned: Mutex::default(),
             next_stream: AtomicUsize::new(0),
             pool: Mutex::new(BufferPool::new(unified)),
+            arena: Mutex::new(crate::arena::Arena::default()),
             write_hook: std::sync::OnceLock::new(),
             teardowns: Mutex::default(),
             features,
@@ -901,7 +904,8 @@ impl Device {
     }
 
     /// A discrete device's memory as `(total, free)`: its device-local heap, and what is free in it counting the
-    /// buffer pool's idle device memory, which an allocation frees first; `None` on a unified device.
+    /// buffer pool's idle device memory, which an allocation frees first, and the arena's free ranges; `None` on a
+    /// unified device.
     pub fn device_memory(&self) -> Option<(u64, u64)> {
         if self.unified {
             return None;
@@ -911,7 +915,12 @@ impl Device {
             .lock()
             .expect("vulkan pool poisoned")
             .device_bytes();
-        Some((self.heap_size, self.device_free() + idle))
+        let ranges = self
+            .arena
+            .lock()
+            .expect("vulkan arena poisoned")
+            .free_bytes();
+        Some((self.heap_size, self.device_free() + idle + ranges))
     }
 
     /// Whether the device's memory is the host's (an iGPU, or a CPU device), so its buffers are mapped host RAM.
@@ -1799,6 +1808,10 @@ impl Device {
                 stream.destroy(&self.device);
             }
             pool.destroy(&self.device);
+            self.arena
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .destroy(&self.device);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
