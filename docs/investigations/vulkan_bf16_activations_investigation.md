@@ -290,3 +290,10 @@ query widening on the attention layers (its Hadamard rotation is f32), QSA's ind
 Tests: `vulkan_expert_matvecs_match_the_dequantized_experts` (every type, decode and prompt routes) and
 `the_vulkan_router_routes_as_the_cpu_does` (every score and weight function) check bf16 input gives exactly what its
 f32 values do. Break probes fail them: the bf16 gather's pair swapped, the router reading the neighbouring logit.
+
+## Run 15 - 2026-12-15 07:09
+
+`serve_peak.sh inference.bf12 "--vulkan --dtype bf16"` and `"--vulkan"`: Qwen4-35B-A3B UD-Q5_K_S offloaded, the 40,208-token
+prompt. BF16 14.5 s, F32 14.88 s (Run 7: BF16 34.9 s against F32 14.8 s). Peak over load 1262 MiB BF16, 1281 MiB F32:
+the prompt chunk's activations are a small part of it. The long-prompt gap from Run 7 is gone; BF16 prompts are level
+with F32 or slightly ahead, as on Qwen3.5 (Run 12).
