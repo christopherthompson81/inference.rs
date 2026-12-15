@@ -652,7 +652,11 @@ fn vulkan_paged_prefill(call: VulkanPrefill<'_>) -> Result<Option<Tensor>> {
     {
         return Ok(None);
     }
-    let query = call.query.to_dtype(DType::F32)?;
+    // a bf16 query as it is (its output bf16), anything else as f32
+    let query = match call.query.dtype() {
+        DType::BF16 => call.query.clone(),
+        _ => call.query.to_dtype(DType::F32)?,
+    };
     let mut rows = Vec::with_capacity(call.query_lens.len());
     for (seq, (&q_len, &kv_len)) in call.query_lens.iter().zip(call.kv_lens).enumerate() {
         // (heads, seq, head) -> (seq, heads, head)

@@ -61,8 +61,8 @@ const DECODED_PROMPT_LEN: usize = 4;
 const DECODED_STEPS: usize = 100;
 const VULKAN_DECODED_LOGPROB_TOLERANCE: f32 = 0.1;
 // mean |log-prob| difference of Vulkan's BF16 activations from its F32 ones on this checkpoint, which amplifies BF16
-// rounding: 0.60 measured, where CUDA's BF16 scores the same F32 run 0.47 off (median 0.27 and 0.20)
-const VULKAN_BF16_LOGPROB_ERROR: f32 = 0.75;
+// rounding: 0.609 measured (the same run to run), where CUDA's BF16 scores the same F32 run 0.47 off
+const VULKAN_BF16_LOGPROB_ERROR: f32 = 0.66;
 // long enough past SPARSE_BUDGET that a prompt chunk gathers its rows' kept cells rather than masking the context
 const GATHERED_PREFILL_PROMPT_LEN: usize = 300;
 const DFLASH_TAPS: [usize; 2] = [1, 3];

@@ -3386,6 +3386,38 @@ pub(crate) fn biased_decode(op: &crate::vulkan::BiasedDecode<'_>) -> Result<Opti
     Ok(Some(tensor_of(out, (batch, heads, 1, head_size))))
 }
 
+// a bf16 query over a rotated cache: read by the query's rotation, its output written bf16 by the unrotation
+fn rotated_bf16(q: &Tensor, shape: &inference_vulkan::CacheShape) -> bool {
+    q.dtype() == DType::BF16 && shape.rotated()
+}
+
+// the query bound for a rotation or an f32 kernel: bf16 as it is where `rotated_bf16`, else widened
+fn query_for(q: &Tensor, rotated_bf16: bool) -> Result<(Arc<inference_vulkan::Buffer>, usize)> {
+    if rotated_bf16 {
+        bound(&q.contiguous()?, DType::BF16)
+    } else {
+        bound(&widened(q)?, DType::F32)
+    }
+}
+
+// the bf16 output an unrotation narrows into where `rotated_bf16`
+fn narrowed_out(
+    device: &VulkanDevice,
+    count: usize,
+    rotated_bf16: bool,
+) -> Result<Option<VulkanStorage>> {
+    rotated_bf16
+        .then(|| -> Result<VulkanStorage> {
+            Ok(VulkanStorage {
+                buffer: Arc::new(device.buffer(count * 2)?),
+                device: device.clone(),
+                count,
+                dtype: DType::BF16,
+            })
+        })
+        .transpose()
+}
+
 // attention's output over a quantized cache, rotated back out of the cache's space in place, or as bf16 into `narrow`
 // (a rotated cache's only)
 fn unrotate(
@@ -3435,8 +3467,9 @@ fn paged_prefill_in_pieces(
         .to_device(op.q.device())?
         .to_dtype(DType::U32)?
         .contiguous()?;
+    let to_bf16 = rotated_bf16(op.q, &shape);
     let (q, kc, vc, tb) = (
-        bound(&widened(op.q)?, f32)?,
+        query_for(op.q, to_bf16)?,
         bound(op.key_cache, op.key_cache.dtype())?,
         bound(op.value_cache, op.value_cache.dtype())?,
         bound(&table, DType::U32)?,
@@ -3452,13 +3485,14 @@ fn paged_prefill_in_pieces(
         })
         .transpose()?;
     let count = rows * heads * head_size;
-    let q = rotated_query(&device, &shape, q, count, false)?;
+    let q = rotated_query(&device, &shape, q, count, to_bf16)?;
     let out = VulkanStorage {
         buffer: Arc::new(device.buffer(count * 4)?),
         device: device.clone(),
         count,
         dtype: f32,
     };
+    let narrow = narrowed_out(&device, count, to_bf16)?;
     // a long prompt over a quantized cache: its context as f16 once (still rotated, as the query is), then the f16 kernel
     let f16_shape = inference_vulkan::CacheShape {
         x: PAGED_X_F16,
@@ -3539,9 +3573,20 @@ fn paged_prefill_in_pieces(
     }
     device
         .context
-        .record(|r| unrotate(r, &shape, &out.buffer, count, None))
+        .record(|r| {
+            unrotate(
+                r,
+                &shape,
+                &out.buffer,
+                count,
+                narrow.as_ref().map(|n| &n.buffer),
+            )
+        })
         .map_err(vk_err)?;
-    tensor_of(out, (rows, heads, head_size)).to_dtype(op.q.dtype())
+    match narrow {
+        Some(narrow) => Ok(tensor_of(narrow, (rows, heads, head_size))),
+        None => tensor_of(out, (rows, heads, head_size)).to_dtype(op.q.dtype()),
+    }
 }
 
 pub(crate) fn penalize(
@@ -3685,8 +3730,9 @@ pub(crate) fn qsa_rows_attention(op: &crate::vulkan::QsaRows<'_>) -> Result<Opti
     let (_, width) = op.cells.dims2()?;
     let u32s = |t: &Tensor| -> Result<Tensor> { t.to_dtype(DType::U32)?.contiguous() };
     let (tables, cells, kept) = (u32s(op.block_tables)?, u32s(op.cells)?, u32s(op.kept)?);
+    let to_bf16 = rotated_bf16(op.q, &shape);
     let (q, kc, vc) = (
-        bound(&op.q.contiguous()?, DType::F32)?,
+        query_for(op.q, to_bf16)?,
         bound(op.key_cache, op.key_cache.dtype())?,
         bound(op.value_cache, op.value_cache.dtype())?,
     );
@@ -3696,13 +3742,14 @@ pub(crate) fn qsa_rows_attention(op: &crate::vulkan::QsaRows<'_>) -> Result<Opti
         bound(&kept, DType::U32)?,
     );
     let count = rows * heads * head_size;
-    let q = rotated_query(&device, &shape, q, count, false)?;
+    let q = rotated_query(&device, &shape, q, count, to_bf16)?;
     let out = VulkanStorage {
         buffer: Arc::new(device.buffer(count * 4)?),
         device: device.clone(),
         count,
         dtype: DType::F32,
     };
+    let narrow = narrowed_out(&device, count, to_bf16)?;
     let partials = Arc::new(
         device.buffer(inference_vulkan::QsaRowsAttention::partials_bytes(
             rows, heads, head_size, width,
@@ -3728,12 +3775,24 @@ pub(crate) fn qsa_rows_attention(op: &crate::vulkan::QsaRows<'_>) -> Result<Opti
                 out: (&out.buffer, 0),
             })?;
             if ran {
-                unrotate(r, &shape, &out.buffer, count, None)?;
+                unrotate(
+                    r,
+                    &shape,
+                    &out.buffer,
+                    count,
+                    narrow.as_ref().map(|n| &n.buffer),
+                )?;
             }
             Ok(ran)
         })
         .map_err(vk_err)?;
-    Ok(ran.then(|| tensor_of(out, (rows, heads, head_size))))
+    if !ran {
+        return Ok(None);
+    }
+    Ok(Some(match narrow {
+        Some(narrow) => tensor_of(narrow, (rows, heads, head_size)),
+        None => tensor_of(out, (rows, heads, head_size)).to_dtype(op.q.dtype())?,
+    }))
 }
 
 pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor> {
@@ -3753,37 +3812,28 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
     // a bf16 query read and its output written as they are; a rotated quantized cache's rotations read and write them
     // around its f32 attention
     let bf16 = op.q.dtype() == DType::BF16 && shape.quant.is_none();
-    let rotated_bf16 = op.q.dtype() == DType::BF16 && shape.quant.is_some() && shape.rotated();
+    let to_bf16 = rotated_bf16(op.q, &shape);
     let dtype = if bf16 { DType::BF16 } else { f32 };
-    let q = if bf16 || rotated_bf16 {
+    let q = if bf16 || to_bf16 {
         op.q.contiguous()?
     } else {
         widened(op.q)?
     };
     let (q, kc, vc) = (
-        bound(&q, if rotated_bf16 { DType::BF16 } else { dtype })?,
+        bound(&q, if to_bf16 { DType::BF16 } else { dtype })?,
         bound(op.key_cache, op.key_cache.dtype())?,
         bound(op.value_cache, op.value_cache.dtype())?,
     );
     let (tb, lb) = (bound(&tables, DType::U32)?, bound(&lens, DType::U32)?);
     let count = seqs * heads * head_size;
-    let q = rotated_query(&device, &shape, q, count, rotated_bf16)?;
+    let q = rotated_query(&device, &shape, q, count, to_bf16)?;
     let out = VulkanStorage {
         buffer: Arc::new(device.buffer(count * dtype.size_in_bytes())?),
         device: device.clone(),
         count,
         dtype,
     };
-    let narrow = rotated_bf16
-        .then(|| -> Result<VulkanStorage> {
-            Ok(VulkanStorage {
-                buffer: Arc::new(device.buffer(count * 2)?),
-                device: device.clone(),
-                count,
-                dtype: DType::BF16,
-            })
-        })
-        .transpose()?;
+    let narrow = narrowed_out(&device, count, to_bf16)?;
     let partials = Arc::new(device.buffer(inference_vulkan::PagedDecode::partials_bytes(
         &device.context,
         seqs,
