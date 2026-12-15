@@ -2086,8 +2086,11 @@ impl Recorder<'_> {
             .context
             .coop
             .as_ref()
+            // the int8 build reads no residual blocks, so a model keeping its activations' rounding takes cm2's f16
             .filter(|_| {
-                op.x_rows >= MMQ_CM_TILE && mmq_cm_takes(op.ty, op.cols, op.weights.offset())
+                !op.residual
+                    && op.x_rows >= MMQ_CM_TILE
+                    && mmq_cm_takes(op.ty, op.cols, op.weights.offset())
             })
             .and_then(|coop| coop.mul_mmq_cm(op.ty));
         if op.x_rows > MATVEC_MAX_ROWS
@@ -3979,12 +3982,15 @@ mod tests {
         const ROW_STEP: usize = 41;
         // two halves of f16 rounding (the weight's and the activation's) on each product
         const F16_STEP: f64 = 1.0 / 1024.0;
-        // Q5_K's 72 blocks end on a short round of its min product's 16
-        for (ty, rows, cols, x_rows) in [
-            (BlockType::Q8_0, 333usize, 2688usize, 70usize),
-            (BlockType::Q8_0, 4100, 2688, 200),
-            (BlockType::Q5_0, 4096, 2688, 130),
-            (BlockType::Q5K, 4096, 2304, 130),
+        // Q5_K's 72 blocks end on a short round of its min product's 16; a residual op (a model asking for its
+        // activations' rounding back) must not reach the int8 build, which takes no residual
+        for (ty, rows, cols, x_rows, residual) in [
+            (BlockType::Q8_0, 333usize, 2688usize, 70usize, false),
+            (BlockType::Q8_0, 4100, 2688, 200, false),
+            (BlockType::Q8_0, 4100, 2688, 200, true),
+            (BlockType::Q5_0, 4096, 2688, 130, false),
+            (BlockType::Q5K, 4096, 2304, 130, false),
+            (BlockType::Q5K, 4096, 2304, 130, true),
         ] {
             let len = len(ty, rows, cols);
             let mut host = vec![0u8; len];
@@ -3997,7 +4003,7 @@ mod tests {
             let ys = Arc::new(Buffer::new(context.device(), x_rows * rows * 4)?);
             let scratch = Arc::new(Buffer::new(
                 context.device(),
-                MatVec::scratch_bytes(x_rows, cols, false),
+                MatVec::scratch_bytes(x_rows, cols, residual),
             )?);
             // where the device has an int8 build for the type, prompt rows past its tile must reach it
             let int8 = context
@@ -4019,13 +4025,17 @@ mod tests {
                     y_offset: 0,
                     x_rows,
                     scratch: &scratch,
-                    residual: false,
+                    residual,
                     x_bf16: false,
                     y_bf16: false,
                 })
             })?;
-            if let Some(name) = int8 {
-                count.assert_ran(name);
+            match int8 {
+                Some(name) if residual => {
+                    assert_eq!(count.of(name), 0, "{ty:?}: a residual op ran {name}")
+                }
+                Some(name) => count.assert_ran(name),
+                None => {}
             }
             let got = ys.read_f32()?;
             let sampled = (0..rows).step_by(ROW_STEP).chain([rows - 1]);
