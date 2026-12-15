@@ -1,7 +1,40 @@
 //! Vulkan kernels model code calls on tensors directly: Mamba's decode steps on its state pools. Every function errs
 //! off a Vulkan build; callers branch on `Device::is_vulkan`.
 
-use crate::{Result, Tensor};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use crate::{DType, Result, Tensor};
+
+static CPU_FALLBACKS: Mutex<Option<HashMap<(&'static str, DType), u64>>> = Mutex::new(None);
+
+/// An op a Vulkan device ran on the CPU over host copies of its inputs, and how many times this process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuFallback {
+    pub op: &'static str,
+    pub dtype: DType,
+    pub count: u64,
+}
+
+pub(crate) fn note_cpu_fallback(op: &'static str, dtype: DType) {
+    let mut counts = CPU_FALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
+    *counts
+        .get_or_insert_with(HashMap::new)
+        .entry((op, dtype))
+        .or_insert(0) += 1;
+}
+
+/// The host round trips so far, by op and input dtype: each is a missing Vulkan kernel for that input.
+pub fn cpu_fallbacks() -> Vec<CpuFallback> {
+    let counts = CPU_FALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<CpuFallback> = counts
+        .iter()
+        .flatten()
+        .map(|(&(op, dtype), &count)| CpuFallback { op, dtype, count })
+        .collect();
+    out.sort_by_key(|f| (f.op, f.dtype.as_str()));
+    out
+}
 
 /// Set to keep a Vulkan device's prompt matmuls off its matrix cores, on the int8 kernels decode uses.
 pub const NO_MATRIX_CORES_ENV: &str = "INFERENCE_VULKAN_NO_COOPMAT";

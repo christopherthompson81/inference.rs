@@ -298,6 +298,7 @@ impl Storage {
                 if let Some((out, shape)) = c.vulkan_fwd(storage, l)? {
                     return Ok((Self::Vulkan(out), shape));
                 }
+                crate::vulkan::note_cpu_fallback(c.name(), storage.dtype());
                 let (out, shape) = c.cpu_fwd(&storage.to_cpu_storage()?, l)?;
                 Ok((
                     Self::Vulkan(storage.device().storage_from_cpu_storage_owned(out)?),
@@ -332,6 +333,7 @@ impl Storage {
                 if let Some((s, shape)) = c.vulkan_fwd(s1, l1, s2, l2)? {
                     return Ok((Self::Vulkan(s), shape));
                 }
+                crate::vulkan::note_cpu_fallback(c.name(), s1.dtype());
                 let (s, shape) = c.cpu_fwd(&s1.to_cpu_storage()?, l1, &s2.to_cpu_storage()?, l2)?;
                 Ok((
                     Self::Vulkan(s1.device().storage_from_cpu_storage_owned(s)?),
@@ -370,6 +372,7 @@ impl Storage {
                 if let Some((s, shape)) = c.vulkan_fwd(s1, l1, s2, l2, s3, l3)? {
                     return Ok((Self::Vulkan(s), shape));
                 }
+                crate::vulkan::note_cpu_fallback(c.name(), s1.dtype());
                 let (s1c, s2c, s3c) = (
                     s1.to_cpu_storage()?,
                     s2.to_cpu_storage()?,
@@ -410,6 +413,7 @@ impl Storage {
             Storage::Cuda(dst) => inplace_dispatch!(dst, Cuda, cuda_fwd),
             Storage::Metal(dst) => inplace_dispatch!(dst, Metal, metal_fwd),
             Storage::Vulkan(dst) => {
+                crate::vulkan::note_cpu_fallback(c.name(), dst.dtype());
                 let srcs = srcs
                     .iter()
                     .map(|&(s, l)| match s {

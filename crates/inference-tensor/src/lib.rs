@@ -57,6 +57,8 @@ pub mod nditer;
 pub mod nn;
 pub mod npy;
 pub mod op;
+#[doc(hidden)]
+pub mod op_matrix;
 pub mod pickle;
 pub mod profile;
 pub mod quantized;
