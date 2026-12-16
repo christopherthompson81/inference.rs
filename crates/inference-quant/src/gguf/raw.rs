@@ -1489,7 +1489,8 @@ mod tests {
             tiled_iq4_ks_matches_the_row_major_weight,
             tiled_matvecs_share_one_inputs_quantized_activations,
             expert_stacks_tile_on_cuda_and_read_back_as_their_blocks,
-            a_host_nvfp4_layer_moved_to_the_gpu_runs_as_gguf_blocks
+            a_host_nvfp4_layer_moved_to_the_gpu_runs_as_gguf_blocks,
+            a_host_nvfp4_expert_stack_moved_to_the_gpu_keeps_each_experts_scale
         ]
     );
 
@@ -1540,6 +1541,58 @@ mod tests {
             let similarity = cosine(&actual.to_device(&Device::Cpu)?, &expected)?;
             assert!(similarity > 0.999, "batch {batch}: cosine {similarity}");
         }
+        Ok(())
+    }
+
+    // a ModelOpt expert stack moved off the host becomes one GGUF NVFP4 stack, each expert's tensor scale its own
+    #[cfg(feature = "cuda")]
+    fn a_host_nvfp4_expert_stack_moved_to_the_gpu_keeps_each_experts_scale() -> Result<()> {
+        use crate::{Nvfp4ActivationMode, Nvfp4Layer, Nvfp4LayerParts, QuantizeOntoGuard};
+        const ROWS: usize = 48;
+        const COLS: usize = 256;
+        const TENSOR_SCALES: [f32; 3] = [0.5, 0.125, 2.0];
+        let Ok(cuda) = Device::new_cuda(0) else {
+            eprintln!("SKIP: no CUDA device");
+            return Ok(());
+        };
+        if !crate::nvfp4::reads_gguf_blocks(&cuda) {
+            eprintln!("SKIP: cuTile runs NVFP4 on this device");
+            return Ok(());
+        }
+        let experts = TENSOR_SCALES.len();
+        let codes = (0..experts * ROWS * COLS / 2)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect::<Vec<_>>();
+        let blocks = COLS / crate::NVFP4_BLOCK_SIZE;
+        let scales = (0..experts * ROWS * blocks)
+            .map(|i| float8::F8E4M3::from_f32(0.25 + (i % 7) as f32 * 0.125))
+            .collect::<Vec<_>>();
+        let layer = Arc::new(Nvfp4Layer::from_parts(Nvfp4LayerParts {
+            weight: Tensor::from_vec(codes, (experts, ROWS, COLS / 2), &Device::Cpu)?,
+            scales: Tensor::from_vec(scales, (experts, ROWS, blocks), &Device::Cpu)?,
+            global_scales: Tensor::new(&TENSOR_SCALES, &Device::Cpu)?
+                .unsqueeze(1)?
+                .repeat((1, ROWS))?,
+            input_scale: None,
+            activation: Nvfp4ActivationMode::None,
+            bias: None,
+            dtype: DType::BF16,
+        })?);
+        let weight = layer.dequantize_w()?.to_dtype(DType::F32)?;
+        let moved = layer.apply_isq(
+            None,
+            cuda.clone(),
+            &std::sync::atomic::AtomicUsize::new(0),
+            None,
+            QuantizeOntoGuard::new(),
+        )?;
+        let moved = moved
+            .dequantize_w()?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        assert_eq!(moved.dims(), weight.dims());
+        let error = (moved - &weight)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert_eq!(error, 0.0);
         Ok(())
     }
 

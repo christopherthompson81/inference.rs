@@ -8,7 +8,7 @@ macro_rules! normal_loader_types {
     ($($variant:ident {
         cli: $cli:tt,
         hf: $hf:literal $(| $hf_alias:literal)*,
-        model_type: $model_type:literal,
+        model_type: $model_type:literal $(| $model_type_alias:literal)*,
         loader: $loader:ident
         $(, feature: $feature:literal)? $(,)?
     }),* $(,)?) => {
@@ -47,7 +47,10 @@ macro_rules! normal_loader_types {
             /// The loader for a config that names no `architectures`, as transformers' Auto classes take its
             /// `model_type` (early HF conversions such as state-spaces' Mamba-2 write only that).
             pub fn from_model_type(model_type: &str) -> Option<Self> {
-                [$(Self::$variant),*].into_iter().find(|loader| loader.model_type_name() == model_type)
+                match model_type {
+                    $($model_type $(| $model_type_alias)* => Some(Self::$variant),)*
+                    _ => None,
+                }
             }
         }
 
@@ -228,7 +231,8 @@ macro_rules! normal_loader_table {
             Qwen4Exp {
                 cli: "qwen4exp",
                 hf: "Qwen4ExpForCausalLM" | "Qwen4MoeForCausalLM",
-                model_type: "qwen4_exp_text",
+                // the release renamed the preview's model type
+                model_type: "qwen4_exp_text" | "qwen4_moe_text",
                 loader: Qwen3_5MoeTextLoader, feature: "models-qwen",
             },
             Olmo { cli: "olmo", hf: "OlmoForCausalLM", model_type: "olmo", loader: OlmoLoader, feature: "models-other" },

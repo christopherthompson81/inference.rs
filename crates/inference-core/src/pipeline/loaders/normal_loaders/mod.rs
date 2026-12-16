@@ -26,7 +26,7 @@ macro_rules! normal_loader_dispatch {
     ($($variant:ident {
         cli: $cli:tt,
         hf: $hf:literal $(| $hf_alias:literal)*,
-        model_type: $model_type:literal,
+        model_type: $model_type:literal $(| $model_type_alias:literal)*,
         loader: $loader:ident
         $(, feature: $feature:literal)? $(,)?
     }),* $(,)?) => {

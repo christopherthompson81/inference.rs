@@ -71,3 +71,37 @@ ranks it with the recipes. Its MTP head is the original one, which predates the 
 (`--mtp-checkpoint`); speed runs with MTP should load the updated head.
 
 Next: the KLD run of Run 1's plan.
+
+## Run 3 - 2026-12-16 06:29
+
+Command: `inference quantize kld -m Qwen4-35B-A3B-NVFP4 --kld-base Qwen4-35B-A3B-recipe/llama-bf16-wikib-c512-ch40.kld`
+(streamed, CUDA), then R5 and R4 with the same binary.
+
+Engine fixes needed first, each found by the run failing:
+- "imatrix quantization requires an ISQ type": the release's text `model_type` is `qwen4_moe_text`, the loader table
+  knew only the preview's `qwen4_exp_text`, so a streamed load could not take the text model and fell to the
+  multimodal pipeline (which has no streamed path). The table rows take model-type aliases now. Every earlier Qwen4
+  score was a GGUF, so nothing had loaded a release safetensors checkpoint this way.
+- "PendingIsqLayer is in an invalid transitional state": a failed background layer job left the layer in a state that
+  hid its error. It keeps the error now: "NVFP4 CUDA inference requires the cuda and cutile features".
+- That one: a host ModelOpt NVFP4 expert stack moved to the GPU only became GGUF NVFP4 blocks when 2-D (Qwen3.8's
+  dense layers); stacks fell to the cuTile path. Stacks convert now, each expert's tensor scale its own (tensor scales
+  are per row, `[experts, rows]`, constant within an expert). Break probe: the conversion skipped fails the new test with
+  the run's error.
+
+Raw findings (same session, base PPL 7.5550; R5 and R4 equal Run 116 of `qwen4exp_investigation.md` to every digit):
+```
+model                  bytes      KLD mean   median    p99      same top   PPL
+NVFP4 (NVIDIA PTQ)     46.88 GB   0.06377    0.02274   0.7490   90.35%     7.6161
+R5                     47.00 GB   0.03798    0.01302   0.4146   92.30%     7.5137
+R4                     43.24 GB   0.04753    0.01684   0.5097   91.35%     7.5803
+```
+Streamed scoring took 44 s, 48 GB of RAM.
+
+Implication: at R5's size NVIDIA's checkpoint is 68% further from BF16, and further than the smaller R4. It spends its
+bytes on 4.5-bit experts with no importance weighting and an FP8 n-gram table; the recipes give the bytes to the
+tensors that measure as sensitive. Activations here are q8_1 with the input scale ignored; the W4A4 arithmetic NVIDIA
+calibrated for rounds activations further, so it can only add error on a PTQ checkpoint (Run 2: not trained for it),
+and is not worth a CPU run. Nothing here beats R5 for the 3090.
+
+Next: none for this checkpoint; the loader fixes go in with the ModelOpt n-gram table work.
