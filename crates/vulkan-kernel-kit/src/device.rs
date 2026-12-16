@@ -18,6 +18,15 @@ use crate::{Error, Result};
 #[cfg(feature = "bench")]
 const PEAKS_FLOOR_REPS: usize = 2000;
 const MAX_STREAMS: usize = 4;
+// NVIDIA's background shader analysis threads (`[vkrt] Analysis`, `[vkcf] Analysis`): destroying pipelines under
+// them corrupts the heap
+const DRIVER_THREAD_PREFIX: &str = "[vk";
+const DRIVER_ANALYSIS_SUFFIX: &str = "] Analysis";
+// those threads count as idle once their CPU time holds still this many polls in a row (ticks are 10 ms)
+const DRIVER_IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+const DRIVER_IDLE_POLLS: usize = 5;
+// the longest a teardown waits on them
+const DRIVER_IDLE_CAP: std::time::Duration = std::time::Duration::from_secs(3);
 
 thread_local! {
     // the stream this thread records on, set by a `StreamScope`
@@ -1795,6 +1804,7 @@ impl Device {
         // SAFETY: the caller's contract; every object here was created from this device
         unsafe {
             let _ = self.device.device_wait_idle();
+            wait_for_driver_analysis();
             let teardowns = std::mem::take(
                 &mut *self
                     .teardowns
@@ -1814,6 +1824,65 @@ impl Device {
                 .destroy(&self.device);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
+        }
+    }
+}
+
+// the CPU ticks (user + system) of the driver's analysis threads, `None` where there are none
+#[cfg(target_os = "linux")]
+fn driver_analysis_ticks() -> Option<u64> {
+    let mut found = false;
+    let mut ticks = 0;
+    for task in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
+        let path = task.path();
+        let named = std::fs::read_to_string(path.join("comm")).is_ok_and(|comm| {
+            let comm = comm.trim_end();
+            comm.starts_with(DRIVER_THREAD_PREFIX) && comm.ends_with(DRIVER_ANALYSIS_SUFFIX)
+        });
+        let Some(stat) = named
+            .then(|| std::fs::read_to_string(path.join("stat")).ok())
+            .flatten()
+        else {
+            continue;
+        };
+        // utime and stime: the 12th and 13th fields after the parenthesized name, which may hold spaces
+        let fields = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+        let mut fields = fields.split_whitespace().skip(11);
+        let mut next = || {
+            fields
+                .next()
+                .and_then(|f| f.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        ticks += next() + next();
+        found = true;
+    }
+    found.then_some(ticks)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn driver_analysis_ticks() -> Option<u64> {
+    None
+}
+
+// waits, up to the cap, for the driver's analysis threads to stop using CPU: they compile pipelines in the background
+// after creation, and Vulkan has no call that waits for them
+fn wait_for_driver_analysis() {
+    let Some(mut last) = driver_analysis_ticks() else {
+        return;
+    };
+    let start = std::time::Instant::now();
+    let mut still = 0;
+    while still < DRIVER_IDLE_POLLS && start.elapsed() < DRIVER_IDLE_CAP {
+        std::thread::sleep(DRIVER_IDLE_POLL);
+        let Some(ticks) = driver_analysis_ticks() else {
+            return;
+        };
+        if ticks == last {
+            still += 1;
+        } else {
+            still = 0;
+            last = ticks;
         }
     }
 }
