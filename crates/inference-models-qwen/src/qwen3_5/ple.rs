@@ -14,6 +14,8 @@ use crate::utils::unvarbuilder::UnVarBuilder;
 
 const MASK64: u128 = (1 << 64) - 1;
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+// a ModelOpt FP8 table's one scale, beside its shards
+const TABLE_SCALE: &str = "weight_scale";
 const SPLITMIX_M1: u64 = 0xBF58_476D_1CE4_E5B9;
 const SPLITMIX_M2: u64 = 0x94D0_49BB_1331_11EB;
 // each PLE layer offsets its seed by this prime
@@ -195,6 +197,14 @@ struct NgramTable {
     mapped: Option<inference_quant::MappedBlocks>,
     // an EXL3 checkpoint's table, kept as exllamav3's trellis rings and decoded a row at a time
     rings: Option<inference_quant::exl3::ring::NgramRings>,
+    // a ModelOpt checkpoint's table: E4M3 row shards under one scale for the whole table
+    fp8: Option<Fp8Shards>,
+}
+
+struct Fp8Shards {
+    // (first row, rows, the shard's E4M3 rows)
+    shards: Vec<(usize, usize, Tensor)>,
+    scale: f64,
 }
 
 impl NgramTable {
@@ -220,6 +230,7 @@ impl NgramTable {
                 shards: Vec::new(),
                 mapped: Some(blocks),
                 rings: None,
+                fp8: None,
             });
         }
         // only an EXL3 conversion codes its table as rings; a recording checkpoint holds every name it is asked about
@@ -232,6 +243,7 @@ impl NgramTable {
                 shards: Vec::new(),
                 mapped: None,
                 rings: Some(Self::load_rings(rows, head_dim, &vb)?),
+                fp8: None,
             });
         }
         if vb.contains_tensor("weight") {
@@ -239,6 +251,7 @@ impl NgramTable {
                 shards: vec![(0, rows, table(vb, rows)?)],
                 mapped: None,
                 rings: None,
+                fp8: None,
             });
         }
         let parts = (0..)
@@ -246,6 +259,15 @@ impl NgramTable {
             .count();
         if parts == 0 {
             inference_tensor::bail!("PLE has neither an n-gram table nor its shards");
+        }
+        if vb.contains_tensor(TABLE_SCALE) && !vb.contains_tensor(&format!("shard_0.{TABLE_SCALE}"))
+        {
+            return Ok(Self {
+                shards: Vec::new(),
+                mapped: None,
+                rings: None,
+                fp8: Some(Self::load_fp8(parts, head_dim, &vb)?),
+            });
         }
         // the reference splits the table into equal row chunks, the last one shorter
         let chunk = rows.div_ceil(parts);
@@ -262,6 +284,36 @@ impl NgramTable {
             shards,
             mapped: None,
             rings: None,
+            fp8: None,
+        })
+    }
+
+    fn load_fp8(parts: usize, head_dim: usize, vb: &ShardedVarBuilder) -> Result<Fp8Shards> {
+        let scale = vb
+            .get_unchecked_dtype(TABLE_SCALE, DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let [scale] = scale[..] else {
+            inference_tensor::bail!(
+                "an FP8 n-gram table takes one scale, this one {}",
+                scale.len()
+            );
+        };
+        let mut shards = Vec::with_capacity(parts);
+        for part in 0..parts {
+            let shard = vb.get_unchecked_dtype(&format!("shard_{part}.weight"), DType::F8E4M3)?;
+            let (shard_rows, cols) = shard.dims2()?;
+            if cols != head_dim {
+                inference_tensor::bail!(
+                    "FP8 n-gram shard {part} rows are {cols} wide, the table's {head_dim}"
+                );
+            }
+            let first = shards.last().map_or(0, |(first, rows, _)| first + rows);
+            shards.push((first, shard_rows, shard));
+        }
+        Ok(Fp8Shards {
+            shards,
+            scale: f64::from(scale),
         })
     }
 
@@ -317,36 +369,59 @@ impl NgramTable {
             return Tensor::from_vec(blocks.gather_rows(ids)?, (ids.len(), cols), &Device::Cpu)?
                 .to_dtype(dtype);
         }
+        if let Some(fp8) = &self.fp8 {
+            let ranges = fp8.shards.iter().map(|(first, rows, _)| (*first, *rows));
+            return gather_sharded(ids, ranges, |shard, local| {
+                fp8.shards[shard]
+                    .2
+                    .index_select(local, 0)?
+                    .to_dtype(DType::F32)?
+                    .affine(fp8.scale, 0.)?
+                    .to_dtype(dtype)
+            });
+        }
         if let [(_, _, table)] = self.shards.as_slice() {
             let ids = Tensor::from_vec(ids.to_vec(), (ids.len(),), &Device::Cpu)?;
             return table.embedding_forward(&ids, dtype);
         }
-        let mut parts = Vec::with_capacity(self.shards.len());
-        let mut order = vec![0u32; ids.len()];
-        let mut next = 0u32;
-        for (first, rows, table) in &self.shards {
-            let (positions, local): (Vec<usize>, Vec<u32>) = ids
-                .iter()
-                .enumerate()
-                .filter(|(_, id)| (*first..first + rows).contains(&(**id as usize)))
-                .map(|(position, id)| (position, *id - *first as u32))
-                .unzip();
-            if local.is_empty() {
-                continue;
-            }
-            for position in positions {
-                order[position] = next;
-                next += 1;
-            }
-            let local = Tensor::from_vec(local.clone(), (local.len(),), &Device::Cpu)?;
-            parts.push(table.embedding_forward(&local, dtype)?);
-        }
-        if next as usize != ids.len() {
-            inference_tensor::bail!("an n-gram id falls outside every PLE table shard");
-        }
-        let order = Tensor::from_vec(order, (ids.len(),), &Device::Cpu)?;
-        Tensor::cat(&parts, 0)?.index_select(&order, 0)
+        let ranges = self.shards.iter().map(|(first, rows, _)| (*first, *rows));
+        gather_sharded(ids, ranges, |shard, local| {
+            self.shards[shard].2.embedding_forward(local, dtype)
+        })
     }
+}
+
+/// Rows `ids` of a table split into row shards (`(first row, rows)` each), gathered shard by shard by `gather`.
+fn gather_sharded(
+    ids: &[u32],
+    ranges: impl Iterator<Item = (usize, usize)>,
+    gather: impl Fn(usize, &Tensor) -> Result<Tensor>,
+) -> Result<Tensor> {
+    let mut parts = Vec::new();
+    let mut order = vec![0u32; ids.len()];
+    let mut next = 0u32;
+    for (shard, (first, rows)) in ranges.enumerate() {
+        let (positions, local): (Vec<usize>, Vec<u32>) = ids
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| (first..first + rows).contains(&(**id as usize)))
+            .map(|(position, id)| (position, *id - first as u32))
+            .unzip();
+        if local.is_empty() {
+            continue;
+        }
+        for position in positions {
+            order[position] = next;
+            next += 1;
+        }
+        let local = Tensor::from_vec(local.clone(), (local.len(),), &Device::Cpu)?;
+        parts.push(gather(shard, &local)?);
+    }
+    if next as usize != ids.len() {
+        inference_tensor::bail!("an n-gram id falls outside every PLE table shard");
+    }
+    let order = Tensor::from_vec(order, (ids.len(),), &Device::Cpu)?;
+    Tensor::cat(&parts, 0)?.index_select(&order, 0)
 }
 
 /// Where a forward's token window is: the host's, or a decode step's in `TokenWindow::decode_rows`' layout on the

@@ -779,6 +779,227 @@ async fn qwen4_release_layout_scores_as_flash_next() -> anyhow::Result<()> {
     Ok(())
 }
 
+// NVIDIA's ModelOpt Qwen4 layout: routed experts NVFP4 one tensor set per expert, the n-gram table FP8 row shards under
+// one table scale
+const MODELOPT_SEED: u64 = 0x6d6f_7074;
+const E2M1: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+const NVFP4_BLOCK: usize = 16;
+// block scales of 0.25 to 0.47, table values of 1/32 to 1.9 (E4M3 bytes)
+const NVFP4_SCALE_BYTES: std::ops::Range<u8> = 0x28..0x30;
+const FP8_VALUE_BYTES: std::ops::Range<u8> = 0x10..0x3f;
+// each expert projection's second-level scale, 2^-6 to 2^-4, and the table's
+const NVFP4_GLOBAL_EXPONENTS: std::ops::RangeInclusive<i32> = -6..=-4;
+const FP8_TABLE_SCALE: f32 = 0.0625;
+const TABLE_SHARDS: usize = 2;
+const MODELOPT_LOGPROB_TOLERANCE: f32 = 1e-3;
+
+fn e4m3(byte: u8) -> f32 {
+    let (exponent, mantissa) = (i32::from((byte >> 3) & 0x0f), f32::from(byte & 0x07));
+    let magnitude = if exponent == 0 {
+        mantissa / 8.0 * 2f32.powi(-6)
+    } else {
+        (1.0 + mantissa / 8.0) * 2f32.powi(exponent - 7)
+    };
+    if byte & 0x80 == 0 {
+        magnitude
+    } else {
+        -magnitude
+    }
+}
+
+// One expert projection as ModelOpt stores its weights (`weight`, `weight_scale`, `weight_scale_2`) and the
+// `[rows, cols]` values it decodes to.
+fn nvfp4_projection(
+    rng: &mut rand::rngs::StdRng,
+    rows: usize,
+    cols: usize,
+) -> anyhow::Result<(
+    Vec<(&'static str, inference_tensor::Tensor)>,
+    inference_tensor::Tensor,
+)> {
+    use inference_tensor::{DType, Device, Tensor};
+    use rand::Rng;
+    let dev = &Device::Cpu;
+    let packed = (0..rows * cols / 2)
+        .map(|_| rng.random::<u8>())
+        .collect::<Vec<_>>();
+    let scales = (0..rows * cols / NVFP4_BLOCK)
+        .map(|_| rng.random_range(NVFP4_SCALE_BYTES))
+        .collect::<Vec<_>>();
+    let global = 2f32.powi(rng.random_range(NVFP4_GLOBAL_EXPONENTS));
+    let values = (0..rows * cols)
+        .map(|i| {
+            let nibble = (packed[i / 2] >> (4 * (i % 2))) & 0x0f;
+            E2M1[usize::from(nibble)] * e4m3(scales[i / NVFP4_BLOCK]) * global
+        })
+        .collect::<Vec<_>>();
+    let stored = vec![
+        (
+            "weight",
+            Tensor::from_raw_buffer(&packed, DType::U8, &[rows, cols / 2], dev)?,
+        ),
+        (
+            "weight_scale",
+            Tensor::from_raw_buffer(&scales, DType::F8E4M3, &[rows, cols / NVFP4_BLOCK], dev)?,
+        ),
+        ("weight_scale_2", Tensor::new(global, dev)?),
+    ];
+    Ok((stored, Tensor::from_vec(values, (rows, cols), dev)?))
+}
+
+// The tiny checkpoint in ModelOpt's layout, and its twin holding the values the ModelOpt one decodes to.
+fn modelopt_checkpoints() -> anyhow::Result<(tempfile::TempDir, tempfile::TempDir)> {
+    use inference_tensor::{DType, Device, Tensor};
+    use rand::{Rng, SeedableRng};
+    let base = tiny_flash_next(DENSE_BUDGET)?;
+    let dev = &Device::Cpu;
+    let mut weights =
+        inference_tensor::safetensors::load(base.path().join("model.safetensors"), dev)?;
+    let rng = &mut rand::rngs::StdRng::seed_from_u64(MODELOPT_SEED);
+    let mut modelopt = std::collections::HashMap::new();
+    let mut quantized_layers = serde_json::Map::new();
+    for layer in 0..NUM_LAYERS {
+        let experts = format!("{EXPERTS_PREFIX}.{layer}.mlp.experts");
+        let dtype = weights[&format!("{experts}.gate_up_proj")].dtype();
+        let (mut gate_up, mut down) = (Vec::new(), Vec::new());
+        for expert in 0..MOE_EXPERTS {
+            let mut decoded = Vec::new();
+            for (name, rows, cols) in [
+                ("gate_proj", MOE_INTERMEDIATE, HIDDEN),
+                ("up_proj", MOE_INTERMEDIATE, HIDDEN),
+                ("down_proj", HIDDEN, MOE_INTERMEDIATE),
+            ] {
+                let (stored, values) = nvfp4_projection(rng, rows, cols)?;
+                for (suffix, tensor) in stored {
+                    modelopt.insert(format!("{experts}.{expert}.{name}.{suffix}"), tensor);
+                }
+                decoded.push(values);
+            }
+            gate_up.push(Tensor::cat(&decoded[..2], 0)?);
+            down.push(decoded[2].clone());
+        }
+        weights.insert(
+            format!("{experts}.gate_up_proj"),
+            Tensor::stack(&gate_up, 0)?.to_dtype(dtype)?,
+        );
+        weights.insert(
+            format!("{experts}.down_proj"),
+            Tensor::stack(&down, 0)?.to_dtype(dtype)?,
+        );
+        quantized_layers.insert(
+            experts,
+            serde_json::json!({"quant_algo": "W4A16_NVFP4", "group_size": NVFP4_BLOCK}),
+        );
+    }
+    let table_name = weights
+        .keys()
+        .find(|name| name.ends_with("ngram_embedding.weight"))
+        .ok_or_else(|| anyhow::anyhow!("the tiny checkpoint has no n-gram table"))?
+        .clone();
+    let table = weights[&table_name].clone();
+    let (rows, cols) = table.dims2()?;
+    let bytes = (0..rows * cols)
+        .map(|_| rng.random_range(FP8_VALUE_BYTES) | if rng.random() { 0x80 } else { 0 })
+        .collect::<Vec<_>>();
+    let values = bytes
+        .iter()
+        .map(|&b| e4m3(b) * FP8_TABLE_SCALE)
+        .collect::<Vec<_>>();
+    weights.insert(
+        table_name.clone(),
+        Tensor::from_vec(values, (rows, cols), dev)?.to_dtype(table.dtype())?,
+    );
+    let table_prefix = table_name.trim_end_matches(".weight").to_string();
+    let chunk = rows.div_ceil(TABLE_SHARDS);
+    for (part, shard) in bytes.chunks(chunk * cols).enumerate() {
+        modelopt.insert(
+            format!("{table_prefix}.shard_{part}.weight"),
+            Tensor::from_raw_buffer(shard, DType::F8E4M3, &[shard.len() / cols, cols], dev)?,
+        );
+    }
+    modelopt.insert(
+        format!("{table_prefix}.weight_scale"),
+        Tensor::new(&[FP8_TABLE_SCALE], dev)?,
+    );
+    quantized_layers.insert(
+        table_prefix.clone(),
+        serde_json::json!({"quant_algo": "FP8"}),
+    );
+    for (name, tensor) in &weights {
+        let quantized = name.contains(".mlp.experts.") || *name == table_name;
+        if !quantized {
+            modelopt.insert(name.clone(), tensor.clone());
+        }
+    }
+    let copy_dir = |weights: &std::collections::HashMap<String, Tensor>,
+                    quantization: Option<serde_json::Value>|
+     -> anyhow::Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir()?;
+        for entry in std::fs::read_dir(base.path())? {
+            let path = entry?.path();
+            std::fs::copy(&path, dir.path().join(path.file_name().expect("a file")))?;
+        }
+        inference_tensor::safetensors::save(weights, dir.path().join("model.safetensors"))?;
+        if let Some(quantization) = quantization {
+            let config_path = dir.path().join("config.json");
+            let mut config: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
+            config["quantization_config"] = quantization;
+            std::fs::write(&config_path, config.to_string())?;
+        }
+        Ok(dir)
+    };
+    // the release's config but weight-only NVFP4 (it also quantizes activations, by static input scales), so the
+    // experts decode exactly
+    let quantization = serde_json::json!({
+        "quant_method": "modelopt",
+        "quant_algo": "MIXED_PRECISION",
+        "producer": {"name": "modelopt", "version": "0.0.0"},
+        "quantized_layers": quantized_layers,
+        "config_groups": {
+            "group_0": {
+                "weights": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": NVFP4_BLOCK},
+                "targets": quantized_layers.keys().filter(|k| k.ends_with(".experts")).collect::<Vec<_>>()
+            },
+            "group_1": {
+                "input_activations": {"dynamic": false, "num_bits": 8, "type": "float"},
+                "weights": {"dynamic": false, "num_bits": 8, "type": "float"},
+                "targets": [table_prefix]
+            }
+        },
+        "ignore": ["lm_head"]
+    });
+    let modelopt = copy_dir(&modelopt, Some(quantization))?;
+    let twin = copy_dir(&weights, None)?;
+    Ok((modelopt, twin))
+}
+
+// NVIDIA's ModelOpt Qwen4 layout loads and scores as the values it decodes to.
+async fn qwen4_modelopt_checkpoint_scores_as_its_values() -> anyhow::Result<()> {
+    let (modelopt, twin) = modelopt_checkpoints()?;
+    let load = |dir: &std::path::Path| {
+        TextModelBuilder::new(dir.to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+            .build()
+    };
+    let tokens = long_prompt();
+    let values = score(&load(twin.path()).await?, &tokens).await?;
+    let stored = score(&load(modelopt.path()).await?, &tokens).await?;
+    let worst = values
+        .iter()
+        .zip(&stored)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    anyhow::ensure!(
+        worst <= MODELOPT_LOGPROB_TOLERANCE,
+        "the ModelOpt checkpoint scores {worst} off its values: {stored:?} vs {values:?}"
+    );
+    Ok(())
+}
+
 // Layers on the CPU beside the GPU run in F32 and hand BF16 back: a split model scores the F32 reference no worse
 // than the model all on the GPU in BF16 does (this random checkpoint amplifies BF16 error at a few positions, so
 // the comparison is of the mean).
@@ -1563,6 +1784,7 @@ concurrent_cases!(
     [
         flash_next_decode_matches_prefill_scoring: 0,
         qwen4_release_layout_scores_as_flash_next: 0,
+        qwen4_modelopt_checkpoint_scores_as_its_values: 0,
         flash_next_split_across_gpu_and_cpu_scores_as_on_the_gpu: 354,
         flash_next_autotuned_mtp_varies_its_depth_and_keeps_greedy_output: 610,
         flash_next_prefix_hit_restores_the_ple_state: 360,
