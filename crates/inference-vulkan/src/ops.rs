@@ -10,6 +10,10 @@ pub(crate) const ROWS_BINDINGS: usize = 4;
 pub(crate) const ROWS_PUSH_BYTES: u32 = 9 * 4;
 pub(crate) const ROWS_SPLIT_BINDINGS: usize = 4;
 pub(crate) const ROWS_SPLIT_PUSH_BYTES: u32 = 8 * 4;
+pub(crate) const SOFTMAX_SPLIT_BINDINGS: usize = 3;
+pub(crate) const SOFTMAX_SPLIT_PUSH_BYTES: u32 = 5 * 4;
+// a softmax row past this many columns splits into chunks of it across workgroups
+const SOFTMAX_SPAN: usize = 4096;
 // a reduction of at most this many rows, each this long or longer, splits a row over workgroups of this many values (a
 // greedy step's argmax over a 248K vocabulary on one workgroup took ~290 us on a 3090)
 const SPLIT_MAX_ROWS: usize = 8;
@@ -133,6 +137,13 @@ impl Rows<'_> {
     pub fn split_scratch_words(op: RowOp, rows: usize, cols: usize) -> Option<usize> {
         (op.reduces() && rows <= SPLIT_MAX_ROWS && cols >= SPLIT_MIN_COLS)
             .then(|| rows * cols.div_ceil(SPLIT_SPAN))
+    }
+
+    /// The f32 words of scratch (a max and a sum a chunk) a softmax of `rows` rows of `cols` takes through
+    /// [`Recorder::softmax_split`]; `None` when it runs a row a workgroup.
+    pub fn softmax_split_words(rows: usize, cols: usize) -> Option<usize> {
+        (cols > SOFTMAX_SPAN && rows <= MAX_GROUPS_Z)
+            .then(|| rows * cols.div_ceil(SOFTMAX_SPAN) * 2)
     }
 }
 
@@ -628,6 +639,51 @@ impl Recorder<'_> {
             );
         }
         for buffer in [op.x, values, indices, op.out] {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    /// A softmax of long rows over many workgroups ([`Rows::softmax_split_words`]): each chunk's max and sum into
+    /// `stats`, then each chunk combines its row's and writes. `half` as [`Self::rows_half`]'s.
+    pub fn softmax_split(
+        &self,
+        op: &Rows<'_>,
+        half: Option<Half>,
+        stats: &Arc<Buffer>,
+    ) -> Result<()> {
+        let Some(words_needed) = Rows::softmax_split_words(op.rows, op.cols) else {
+            return Err(Error::Invalid(format!(
+                "a split softmax of {} rows of {}",
+                op.rows, op.cols
+            )));
+        };
+        if op.op != RowOp::Softmax || stats.len() < words_needed * 4 {
+            return Err(Error::Invalid(
+                "a split softmax takes a softmax and its stats".into(),
+            ));
+        }
+        let groups = op.cols.div_ceil(SOFTMAX_SPAN);
+        self.profile_shape(
+            || format!("Softmax rows={} cols={} split", op.rows, op.cols),
+            op.rows * op.cols,
+        );
+        let kernels = &self.context.kernels;
+        let pipeline = match half {
+            None => &kernels.softmax_split_f32,
+            Some(Half::Bf16) => &kernels.softmax_split_bf16,
+            Some(Half::F16) => &kernels.softmax_split_f16,
+        };
+        for stage in [0usize, 1] {
+            let bytes = words(&[op.cols, SOFTMAX_SPAN, op.x_offset, op.out_offset, stage])?;
+            pipeline.dispatch(
+                self,
+                &[op.x.buffer, stats.buffer, op.out.buffer],
+                &bytes,
+                [groups as u32, op.rows as u32, 1],
+            );
+        }
+        for buffer in [op.x, stats, op.out] {
             self.retain(buffer.clone());
         }
         Ok(())

@@ -1,0 +1,4 @@
+#version 450
+// The split softmax over f32 rows.
+#extension GL_GOOGLE_include_directive : require
+#include "softmax_split_main.glsl"

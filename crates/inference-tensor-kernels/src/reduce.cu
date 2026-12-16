@@ -265,50 +265,172 @@ __device__ void layernorm(const T * x, T * dst, const T * alpha, const T * beta,
     }
 }
 
-// RmsNorm implementation adapted from ggml, accumulation is made using f32.
-// https://github.com/ggerganov/llama.cpp/blob/d59bd97065cd7ded6c4ecab54b1d5e0b1b11e318/ggml-cuda.cu#L523
-// Softmax implementation adapted from ggml.
-// https://github.com/ggerganov/llama.cpp/blob/d59bd97065cd7ded6c4ecab54b1d5e0b1b11e318/ggml-cuda.cu#L4159
+// Softmax over the last dim. Each thread keeps a running max and the sum of exp(x - max) in ACC (online softmax), the
+// block combines them, then writes exp(x - max) / sum. A row past one block's chunk splits across blocks: the stats
+// kernel leaves a (max, sum) a chunk, the write kernel combines its row's chunks and writes its own.
+template <typename ACC> __device__ __forceinline__ ACC softmax_exp(ACC v);
+template <> __device__ __forceinline__ float softmax_exp<float>(float v) { return expf(v); }
+template <> __device__ __forceinline__ double softmax_exp<double>(double v) { return exp(v); }
+
+template <typename ACC> __device__ __forceinline__ void softmax_combine(ACC &m, ACC &s, const ACC m2, const ACC s2) {
+  if (m2 == -INFINITY) {
+    return;
+  }
+  if (m == -INFINITY) {
+    m = m2;
+    s = s2;
+  } else if (m2 > m) {
+    s = s * softmax_exp(m - m2) + s2;
+    m = m2;
+  } else {
+    s += s2 * softmax_exp(m2 - m);
+  }
+}
+
+template <typename ACC> __device__ __forceinline__ void softmax_block_reduce(ACC &m, ACC &s) {
+  __shared__ ACC shared_m[32];
+  __shared__ ACC shared_s[32];
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    softmax_combine(m, s, __shfl_xor_sync(0xffffffff, m, mask, 32), __shfl_xor_sync(0xffffffff, s, mask, 32));
+  }
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  if (lane == 0) {
+    shared_m[warp] = m;
+    shared_s[warp] = s;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const int warps = (blockDim.x + 31) / 32;
+    m = lane < warps ? shared_m[lane] : static_cast<ACC>(-INFINITY);
+    s = lane < warps ? shared_s[lane] : static_cast<ACC>(0);
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      softmax_combine(m, s, __shfl_xor_sync(0xffffffff, m, mask, 32), __shfl_xor_sync(0xffffffff, s, mask, 32));
+    }
+    if (lane == 0) {
+      shared_m[0] = m;
+      shared_s[0] = s;
+    }
+  }
+  __syncthreads();
+  m = shared_m[0];
+  s = shared_s[0];
+}
+
+// 16 bytes of T: rows whose span starts 16-byte aligned load whole vectors, the tail one element at a time
+template <typename T> struct alignas(16) softmax_vec {
+  static constexpr int N = 16 / sizeof(T);
+  T v[N];
+};
+
+template <typename T> __device__ __forceinline__ bool softmax_aligned(const T *p) {
+  return reinterpret_cast<uintptr_t>(p) % 16 == 0;
+}
+
 template <typename T, typename ACC>
-__device__ void softmax(const T * x, T * dst, const int ncols) {
-    const int row = blockDim.x*blockIdx.x + threadIdx.x;
-    const int block_size = blockDim.y;
-    const int tid = threadIdx.y;
-
-    T max_val = -INFINITY;
-
-    for (int col = tid; col < ncols; col += block_size) {
-        const int i = row*ncols + col;
-        max_val = maxg(max_val, x[i]);
-    }
-
-    // find the max value in the block
+__device__ __forceinline__ void softmax_stats(const T *x, const int64_t begin, const int64_t end, ACC &m, ACC &s) {
+  using Vec = softmax_vec<T>;
+  constexpr int N = Vec::N;
+  m = -INFINITY;
+  s = 0;
+  int64_t tail = begin;
+  if (softmax_aligned(x + begin)) {
+    const int64_t vecs = (end - begin) / N;
+    const Vec *xv = reinterpret_cast<const Vec *>(x + begin);
+    for (int64_t i = threadIdx.x; i < vecs; i += blockDim.x) {
+      const Vec v = xv[i];
+      ACC vm = static_cast<ACC>(v.v[0]);
 #pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-        max_val = maxg(max_val, __shfl_xor_sync(0xffffffff, max_val, mask, 32));
-    }
-
-    ACC tmp = 0.;
-
-    for (int col = tid; col < ncols; col += block_size) {
-        const int i = row*ncols + col;
-        const T val = expg(x[i] - max_val);
-        tmp += static_cast<ACC>(val);
-        dst[i] = val;
-    }
-
-    // sum up partial sums
+      for (int k = 1; k < N; ++k) {
+        vm = max(vm, static_cast<ACC>(v.v[k]));
+      }
+      if (vm == -INFINITY) {
+        continue;
+      }
+      ACC vs = 0;
 #pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-        tmp += __shfl_xor_sync(0xffffffff, tmp, mask, 32);
+      for (int k = 0; k < N; ++k) {
+        vs += softmax_exp(static_cast<ACC>(v.v[k]) - vm);
+      }
+      softmax_combine(m, s, vm, vs);
     }
-
-    const ACC inv_tmp = 1. / tmp;
-
-    for (int col = tid; col < ncols; col += block_size) {
-        const int i = row*ncols + col;
-        dst[i] *= inv_tmp;
+    tail = begin + vecs * N;
+  }
+  for (int64_t i = tail + threadIdx.x; i < end; i += blockDim.x) {
+    const ACC v = static_cast<ACC>(x[i]);
+    if (v > m) {
+      s = s * softmax_exp(m - v) + 1;
+      m = v;
+    } else if (m != -INFINITY) {
+      s += softmax_exp(v - m);
     }
+  }
+  softmax_block_reduce(m, s);
+}
+
+template <typename T, typename ACC>
+__device__ __forceinline__ void softmax_write(const T *x, T *dst, const int64_t begin, const int64_t end, const ACC m,
+                                              const ACC s) {
+  using Vec = softmax_vec<T>;
+  constexpr int N = Vec::N;
+  const ACC inv = static_cast<ACC>(1) / s;
+  int64_t tail = begin;
+  if (softmax_aligned(x + begin) && softmax_aligned(dst + begin)) {
+    const int64_t vecs = (end - begin) / N;
+    const Vec *xv = reinterpret_cast<const Vec *>(x + begin);
+    Vec *dv = reinterpret_cast<Vec *>(dst + begin);
+    for (int64_t i = threadIdx.x; i < vecs; i += blockDim.x) {
+      const Vec v = xv[i];
+      Vec o;
+#pragma unroll
+      for (int k = 0; k < N; ++k) {
+        o.v[k] = static_cast<T>(softmax_exp(static_cast<ACC>(v.v[k]) - m) * inv);
+      }
+      dv[i] = o;
+    }
+    tail = begin + vecs * N;
+  }
+  for (int64_t i = tail + threadIdx.x; i < end; i += blockDim.x) {
+    dst[i] = static_cast<T>(softmax_exp(static_cast<ACC>(x[i]) - m) * inv);
+  }
+}
+
+// a block a row
+template <typename T, typename ACC> __device__ void softmax_rows(const T *x, T *dst, const int ncols) {
+  const int64_t begin = static_cast<int64_t>(blockIdx.x) * ncols;
+  ACC m, s;
+  softmax_stats(x, begin, begin + ncols, m, s);
+  softmax_write(x, dst, begin, begin + ncols, m, s);
+}
+
+// grid (chunks, rows): stats[row][chunk] = (max, sum)
+template <typename T, typename ACC>
+__device__ void softmax_chunk_stats(const T *x, ACC *stats, const int ncols, const int chunk) {
+  const int64_t row = static_cast<int64_t>(blockIdx.y) * ncols;
+  const int c0 = blockIdx.x * chunk;
+  ACC m, s;
+  softmax_stats(x, row + c0, row + min(c0 + chunk, ncols), m, s);
+  if (threadIdx.x == 0) {
+    const int64_t at = (static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * 2;
+    stats[at] = m;
+    stats[at + 1] = s;
+  }
+}
+
+template <typename T, typename ACC>
+__device__ void softmax_chunk_write(const T *x, const ACC *stats, T *dst, const int ncols, const int chunk) {
+  const ACC *row_stats = stats + static_cast<int64_t>(blockIdx.y) * gridDim.x * 2;
+  ACC m = -INFINITY;
+  ACC s = 0;
+  for (int c = threadIdx.x; c < gridDim.x; c += blockDim.x) {
+    softmax_combine(m, s, row_stats[2 * c], row_stats[2 * c + 1]);
+  }
+  softmax_block_reduce(m, s);
+  const int64_t row = static_cast<int64_t>(blockIdx.y) * ncols;
+  const int c0 = blockIdx.x * chunk;
+  softmax_write(x, dst, row + c0, row + min(c0 + chunk, ncols), m, s);
 }
 
 template <typename T>
@@ -475,12 +597,18 @@ fast_argmax(const size_t src_numel, const size_t el_to_sum_per_block,
     fast_sum(src_numel, el_to_sum_per_block, num_dims, info, src, dst);        \
   }
 
-#define SOFTMAX_OP(TYPENAME, ACC_TYPENAME, FN_NAME) \
-  extern "C" __global__ void FN_NAME(                                          \
-      const TYPENAME *src, TYPENAME *dst,                                      \
-      const int n_cols) {                                                      \
-    softmax<TYPENAME, ACC_TYPENAME>(src, dst, n_cols);                         \
-  }                                                                            \
+#define SOFTMAX_OP(TYPENAME, ACC_TYPENAME, SUFFIX) \
+  extern "C" __global__ void softmax_##SUFFIX(const TYPENAME *src, TYPENAME *dst, const int n_cols) {                 \
+    softmax_rows<TYPENAME, ACC_TYPENAME>(src, dst, n_cols);                                                          \
+  }                                                                                                                  \
+  extern "C" __global__ void softmax_stats_##SUFFIX(const TYPENAME *src, ACC_TYPENAME *stats, const int n_cols,      \
+                                                    const int chunk) {                                              \
+    softmax_chunk_stats<TYPENAME, ACC_TYPENAME>(src, stats, n_cols, chunk);                                          \
+  }                                                                                                                  \
+  extern "C" __global__ void softmax_write_##SUFFIX(const TYPENAME *src, const ACC_TYPENAME *stats, TYPENAME *dst,   \
+                                                    const int n_cols, const int chunk) {                            \
+    softmax_chunk_write<TYPENAME, ACC_TYPENAME>(src, stats, dst, n_cols, chunk);                                     \
+  }
 
 // RMS norm over the last dim of a (batch, heads, seq, dim) view read through its strides, a row a block, sums in f32.
 // `round_normed` follows transformers: the normalized value cast to the activation dtype before the weight scales it,
@@ -882,7 +1010,7 @@ extern "C" __global__ void fast_sum_small_f16(
 #endif
 
 #if __CUDA_ARCH__ >= 800
-SOFTMAX_OP(__nv_bfloat16, float, softmax_bf16)
+SOFTMAX_OP(__nv_bfloat16, float, bf16)
 LAYERNORM_OP(__nv_bfloat16, layernorm_bf16)
 RMSNORM_OP(__nv_bfloat16, bf16)
 ASORT_OP(__nv_bfloat16, bf16)
@@ -914,21 +1042,21 @@ extern "C" __global__ void fast_argmax_bf16(
 }
 
 // NOTE: No reduce ops for f8
-// SOFTMAX_OP(__nv_fp8_e4m3, float, softmax_fp8_e4m3)
+// SOFTMAX_OP(__nv_fp8_e4m3, float, fp8_e4m3)
 // LAYERNORM_OP(__nv_fp8_e4m3, layernorm_fp8_e4m3)
 // FAST_OP(__nv_fp8_e4m3, fast_min_fp8_e4m3, fast_max_fp8_e4m3, fast_argmax_fp8_e4m3, fast_sum_fp8_e4m3)
 #endif
 
 #if __CUDA_ARCH__ >= 530
-SOFTMAX_OP(__half, float, softmax_f16)
+SOFTMAX_OP(__half, float, f16)
 LAYERNORM_OP(__half, layernorm_f16)
 RMSNORM_OP(__half, f16)
 ASORT_OP(__half, f16)
 FAST_OP(__half, fast_min_f16, fast_max_f16, fast_argmax_f16, fast_sum_f16)
 #endif
 
-SOFTMAX_OP(float, float, softmax_f32)
-SOFTMAX_OP(double, double, softmax_f64)
+SOFTMAX_OP(float, float, f32)
+SOFTMAX_OP(double, double, f64)
 LAYERNORM_OP(float, layernorm_f32)
 RMSNORM_OP(float, f32)
 ASORT_OP(float, f32)

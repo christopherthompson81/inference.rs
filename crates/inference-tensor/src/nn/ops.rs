@@ -318,6 +318,14 @@ impl crate::ModuleT for Dropout {
     }
 }
 
+// rows up to this many columns take one block; longer ones split into chunks of it across blocks
+#[cfg(feature = "cuda")]
+const SOFTMAX_CHUNK: usize = 4096;
+#[cfg(feature = "cuda")]
+const SOFTMAX_BLOCK: usize = 1024;
+#[cfg(feature = "cuda")]
+const SOFTMAX_SPLIT_BLOCK: usize = 512;
+
 struct SoftmaxLastDim;
 
 impl crate::CustomOp1 for SoftmaxLastDim {
@@ -407,6 +415,40 @@ impl crate::CustomOp1 for SoftmaxLastDim {
         use crate::cuda_backend::{Map1, WrapErr, kernel_name, kernels};
         use crate::{CudaDevice, WithDType};
 
+        // a row past one chunk: a (max, sum) a chunk in the kernels' accumulator `A`, then a write combining its row's
+        fn softmax_split<T: DeviceRepr + WithDType, A: DeviceRepr>(
+            dev: &CudaDevice,
+            src: &crate::cuda_backend::cudarc::driver::CudaView<'_, T>,
+            dst: &CudaSlice<T>,
+            cfg: LaunchConfig,
+            cols: i32,
+        ) -> Result<()> {
+            let chunk = SOFTMAX_CHUNK as i32;
+            let pairs = (cfg.grid_dim.0 * cfg.grid_dim.1 * 2) as usize;
+            // SAFETY: the stats kernel writes every pair.
+            let stats = unsafe { dev.alloc::<A>(pairs)? };
+            let func =
+                dev.get_or_load_func(&kernel_name::<T>("softmax_stats"), &kernels::REDUCE)?;
+            let mut builder = func.builder();
+            builder.arg(src);
+            builder.arg(&stats);
+            builder.arg(&cols);
+            builder.arg(&chunk);
+            // SAFETY: ffi.
+            unsafe { builder.launch(cfg) }.w()?;
+            let func =
+                dev.get_or_load_func(&kernel_name::<T>("softmax_write"), &kernels::REDUCE)?;
+            let mut builder = func.builder();
+            builder.arg(src);
+            builder.arg(&stats);
+            builder.arg(dst);
+            builder.arg(&cols);
+            builder.arg(&chunk);
+            // SAFETY: ffi.
+            unsafe { builder.launch(cfg) }.w()?;
+            Ok(())
+        }
+
         struct S;
         impl Map1 for S {
             fn f<T: DeviceRepr + WithDType>(
@@ -421,23 +463,41 @@ impl crate::CustomOp1 for SoftmaxLastDim {
                 };
                 let el = layout.shape().elem_count();
                 let dims = layout.shape().dims();
-                let dim_m1 = dims[dims.len() - 1];
-                let (n_rows, n_cols) = (el / dim_m1, dim_m1);
-
-                let cfg = LaunchConfig {
-                    grid_dim: (n_rows as u32, 1, 1),
-                    block_dim: (1, 32, 1),
-                    shared_mem_bytes: 0,
-                };
-                let func = dev.get_or_load_func(&kernel_name::<T>("softmax"), &kernels::REDUCE)?;
+                let n_cols = dims[dims.len() - 1];
                 // SAFETY: Set later by running the kernel.
                 let dst = unsafe { dev.alloc::<T>(el)? };
-                let mut builder = func.builder();
-                builder.arg(&src);
-                builder.arg(&dst);
-                crate::builder_arg!(builder, n_cols as i32);
-                // SAFETY: ffi.
-                unsafe { builder.launch(cfg) }.w()?;
+                if el == 0 {
+                    return Ok(dst);
+                }
+                let n_rows = u32::try_from(el / n_cols).map_err(crate::Error::wrap)?;
+                let cols = i32::try_from(n_cols).map_err(crate::Error::wrap)?;
+                if n_cols <= SOFTMAX_CHUNK {
+                    let cfg = LaunchConfig {
+                        grid_dim: (n_rows, 1, 1),
+                        block_dim: (n_cols.next_multiple_of(32).min(SOFTMAX_BLOCK) as u32, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let func =
+                        dev.get_or_load_func(&kernel_name::<T>("softmax"), &kernels::REDUCE)?;
+                    let mut builder = func.builder();
+                    builder.arg(&src);
+                    builder.arg(&dst);
+                    builder.arg(&cols);
+                    // SAFETY: ffi.
+                    unsafe { builder.launch(cfg) }.w()?;
+                    return Ok(dst);
+                }
+                let chunks = n_cols.div_ceil(SOFTMAX_CHUNK);
+                let cfg = LaunchConfig {
+                    grid_dim: (chunks as u32, n_rows, 1),
+                    block_dim: (SOFTMAX_SPLIT_BLOCK as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                if T::DTYPE == crate::DType::F64 {
+                    softmax_split::<T, f64>(dev, &src, &dst, cfg, cols)?;
+                } else {
+                    softmax_split::<T, f32>(dev, &src, &dst, cfg, cols)?;
+                }
                 Ok(dst)
             }
         }
@@ -1511,5 +1571,68 @@ mod tests {
             assert!(err < 1e-2, "{dtype:?} sum off by {err}");
         }
         Ok(())
+    }
+}
+
+// softmax rows from one block's span to a vocabulary's, one row half masked to -inf, against the CPU's
+#[cfg(all(test, any(feature = "cuda", feature = "vulkan")))]
+fn softmax_long_rows_match_the_cpu(device: &crate::Device) -> Result<()> {
+    use crate::{DType, Device, Tensor};
+    const SHAPES: [(usize, usize); 5] =
+        [(2, 4096), (2, 4097), (3, 10_000), (2, 33_000), (1, 248_320)];
+    for (rows, cols) in SHAPES {
+        let mut x = (Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)? * 4.)?;
+        if rows > 1 {
+            let masked = Tensor::full(f32::NEG_INFINITY, (1, cols / 2), &Device::Cpu)?;
+            x = x.slice_assign(&[0..1, 0..cols / 2], &masked)?;
+        }
+        // relative tolerance plus a floor: the CPU's exp leaves a masked -inf at ~1e-38, f16 rounds below 6e-8 to subnormals
+        for (dtype, rel, abs) in [
+            (DType::F32, 1e-4, 1e-30),
+            (DType::BF16, 1. / 128., 1e-30),
+            (DType::F16, 1. / 1024., 1e-7),
+        ] {
+            let x = x.to_dtype(dtype)?;
+            // the CPU's 16-bit softmax runs in 16 bits, so the reference is f32's on the same input, rounded once
+            let want = softmax_last_dim(&x.to_dtype(DType::F32)?)?
+                .to_dtype(dtype)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let got = softmax_last_dim(&x.to_device(device)?)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (g - w).abs() <= rel * w.abs() + abs,
+                    "{rows}x{cols} {dtype:?} at {i}: {g} vs {w}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_softmax_tests {
+    crate::gpu_cases!(cuda_cases, [softmax_long_rows]);
+
+    fn softmax_long_rows() -> crate::Result<()> {
+        let Ok(device) = crate::Device::new_cuda(0) else {
+            return Ok(());
+        };
+        super::softmax_long_rows_match_the_cpu(&device)
+    }
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+mod vulkan_softmax_tests {
+    #[test]
+    fn vulkan_softmax_long_rows_match_the_cpu() -> crate::Result<()> {
+        let Ok(device) = crate::Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        super::softmax_long_rows_match_the_cpu(&device)
     }
 }

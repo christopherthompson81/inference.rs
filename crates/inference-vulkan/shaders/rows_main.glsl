@@ -146,16 +146,21 @@ void main() {
             o[o_at] = STORE((LOAD(x[base + c]) - mean) * inv_std * LOAD(alpha[pc.alpha_off + c]) + LOAD(beta[pc.beta_off + c]));
         }
     } else if (pc.op == SOFTMAX) {
+        // each thread's running max and sum of exp(x - max), rescaled to the row's max: one read before the write
         float m = -1.0 / 0.0;
-        for (uint c = t; c < pc.cols; c += THREADS) {
-            m = max(m, LOAD(x[base + c]));
-        }
-        m = reduce(m, 0, MAX);
         float s = 0.0;
         for (uint c = t; c < pc.cols; c += THREADS) {
-            s += exp(LOAD(x[base + c]) - m);
+            float v = LOAD(x[base + c]);
+            if (v > m) {
+                s = s * exp(m - v) + 1.0;
+                m = v;
+            } else if (m != -1.0 / 0.0) {
+                s += exp(v - m);
+            }
         }
-        s = reduce(s, 0, SUM);
+        float row_max = reduce(m, 0, MAX);
+        s = reduce(m == -1.0 / 0.0 ? 0.0 : s * exp(m - row_max), 0, SUM);
+        m = row_max;
         for (uint c = t; c < pc.cols; c += THREADS) {
             o[pc.o_off + row * pc.cols + c] = STORE(exp(LOAD(x[base + c]) - m) / s);
         }
