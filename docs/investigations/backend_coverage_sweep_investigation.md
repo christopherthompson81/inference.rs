@@ -825,3 +825,21 @@ head). Partials of `head_size + 2` floats a (batch, head, chunk), combined by `p
 - Op matrix decode rows (g1/g4/g8, heads 64-512, window masks): pass; the 16-bit decode rows no longer list `widen_*`.
 - CUDA (fattn, 16-bit) for reference: head 128 257, head 256 244; Vulkan's 16-bit decode is 1.6x behind at head 128
   (35% of bound: the score loop, a thread a (head, key) over the head's vec4s in shared memory).
+
+## Run 31 - 2026-12-16 17:24
+
+#1323, Vulkan prompts past head 128 (and windowed ones) ran eager: head 256 2048 prompt 6.8-7.8 ms against CUDA 1.0.
+
+- The paged prompt kernels already take heads to 512 and windows. `vulkan::paged_prompt_attn` writes the call's K/V
+  into a cache of its own (identity block table, `paged_cache_write` with i64 slots built on the host: a u32 slot
+  tensor's conversion round trips through the host, #1310) and runs `paged_prefill`, Q and the output transposed
+  between `(heads, positions)` and `(positions, heads)`. `run_attention` tries it for a causal Vulkan call the
+  flash kernels decline. Its shape check is `Context::takes_paged_prefill`, which the recorder's own check now calls.
+- F32 cache: head 256 prompt 6,542-6,821 us, `paged_prefill_cm_wide` 92-94% (7% of bound).
+- F16 cache on matrix-core devices (their kernels stage K/V as f16 whatever the cache; an f16 cache takes cm2):
+  1,587 (F32) / 1,646 (BF16) / 1,674 (F16) us, `paged_prefill_cm2` 70-77%. F32 cache kept where the device has none.
+- Negative: the paged route first for head 128 too (32q/8kv): 2,750-2,823 us on `paged_prefill_cm_f16` (group 4 is
+  not a cm2 shape there) against `flash_attn_cm`'s 1,876-2,049. Kept flash first. Paged head-128 prompts in real
+  models run that same kernel: a cm2 build for group 4 would speed them.
+- Op matrix: head 256/512 prompt, verify and window-prompt rows move to the paged kernels and pass. Full local CI:
+  CPU 3565/3565, CUDA 3812/3812, Vulkan 194/194.

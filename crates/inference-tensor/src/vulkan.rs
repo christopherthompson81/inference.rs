@@ -1288,6 +1288,29 @@ pub fn flash_attn(op: &FlashAttn<'_>) -> Result<Option<Tensor>> {
     }
 }
 
+/// Causal prompt attention through the paged prompt kernels: `k` and `v` `(batch, kv_heads, keys, head_size)` are
+/// written into a cache of their own (f16 where the device has matrix cores, whose kernels round to it anyway), and `q`
+/// `(batch, heads, positions, head_size)` attends over it as a prompt's last `positions` rows, each row to its last
+/// `window` keys where given. These take the head sizes (to 512) and windows [`flash_attn`]'s kernels don't. `None`
+/// for a shape they don't take.
+pub struct PagedPromptAttn<'a> {
+    pub q: &'a Tensor,
+    pub k: &'a Tensor,
+    pub v: &'a Tensor,
+    pub scale: f32,
+    pub window: Option<usize>,
+}
+
+pub fn paged_prompt_attn(op: &PagedPromptAttn<'_>) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::paged_prompt_attn(op);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = op;
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 /// The attention of a KV cache's last position over the cache read in place, with a relative bias of every head's own
 /// and a sink.
 pub struct BiasedDecode<'a> {

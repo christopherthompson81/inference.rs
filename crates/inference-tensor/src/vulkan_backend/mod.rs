@@ -30,8 +30,11 @@ const PAGED_PREFILL_MIN_PIECE_ROWS: usize = 8;
 const DEQUANT_PREFILL_MIN_ROWS: usize = 64;
 // the most bytes that copy may take (K and V), past which the prompt reads the quantized cache in place
 const DEQUANT_PREFILL_MAX_BYTES: usize = 1 << 30;
-// an f16 cache's dimensions a key row holds (16 bytes, vLLM's layout)
+// an f16 cache's dimensions a key row holds (16 bytes, vLLM's layout), and an f32 one's
 const PAGED_X_F16: usize = 8;
+const PAGED_X_F32: usize = 4;
+// the positions a block of a prompt's own cache holds (paged_prompt_attn)
+const PROMPT_CACHE_BLOCK: usize = 16;
 // pools a segment of a QSA selection's first pass (as CUDA's)
 const QSA_SELECT_SEGMENT: usize = 8192;
 // a selection of this many rows fills the GPU a workgroup a row, so a segment pass only adds work (a prompt chunk)
@@ -3365,6 +3368,80 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
     Ok(Some(
         tensor_of(out, (batch, heads, positions, head_size)).to_dtype(dtype)?,
     ))
+}
+
+pub(crate) fn paged_prompt_attn(op: &crate::vulkan::PagedPromptAttn<'_>) -> Result<Option<Tensor>> {
+    let (batch, heads, positions, head_size) = op.q.dims4()?;
+    let (k_batch, kv_heads, keys, k_head) = op.k.dims4()?;
+    if k_batch != batch
+        || k_head != head_size
+        || op.v.dims() != op.k.dims()
+        || positions < 2
+        || keys < positions
+        || !head_size.is_multiple_of(PAGED_X_F32)
+    {
+        return Ok(None);
+    }
+    let device = op.q.device();
+    let context = &device.as_vulkan_device()?.context;
+    // the matrix-core kernels stage keys and values as f16 whatever the cache, and read an f16 one on cm2
+    let f16 = context.has_matrix_cores();
+    let (x, dtype) = if f16 {
+        (PAGED_X_F16, DType::F16)
+    } else {
+        (PAGED_X_F32, DType::F32)
+    };
+    let shape = inference_vulkan::CacheShape {
+        kv_heads,
+        head_size,
+        block_size: PROMPT_CACHE_BLOCK,
+        x,
+        f16,
+        quant: None,
+    };
+    if !head_size.is_multiple_of(x) || !context.takes_paged_prefill(shape, heads) {
+        return Ok(None);
+    }
+    let blocks = keys.div_ceil(PROMPT_CACHE_BLOCK);
+    let table = crate::vulkan::identity_u32(device, blocks)?;
+    // i64 as the write takes them: a u32 conversion would round trip through the host
+    let slots = Tensor::arange(0i64, keys as i64, device)?;
+    let mut outs = Vec::with_capacity(batch);
+    for b in 0..batch {
+        let key_cache = Tensor::zeros(
+            (blocks, kv_heads, head_size / x, PROMPT_CACHE_BLOCK, x),
+            dtype,
+            device,
+        )?;
+        let value_cache = Tensor::zeros(
+            (blocks, kv_heads, head_size, PROMPT_CACHE_BLOCK),
+            dtype,
+            device,
+        )?;
+        // (keys, kv_heads, head_size) rows, as a model writes its cache
+        let rows = |t: &Tensor| t.get(b)?.transpose(0, 1)?.contiguous();
+        paged_cache_write(&rows(op.k)?, &rows(op.v)?, &key_cache, &value_cache, &slots)?;
+        let q =
+            op.q.get(b)?
+                .transpose(0, 1)?
+                .to_dtype(DType::F32)?
+                .contiguous()?;
+        let out = paged_prefill(&crate::vulkan::PagedPrefill {
+            q: &q,
+            window: op.window,
+            key_cache: &key_cache,
+            value_cache: &value_cache,
+            block_table: &table,
+            context: keys,
+            scale: op.scale,
+            keep: None,
+        })?;
+        outs.push(out.transpose(0, 1)?.unsqueeze(0)?);
+    }
+    Tensor::cat(&outs, 0)?
+        .to_dtype(op.q.dtype())?
+        .contiguous()
+        .map(Some)
 }
 
 // a strided operand's buffer and start, where its last two dims are contiguous rows of `cols`
