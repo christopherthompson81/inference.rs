@@ -147,21 +147,21 @@ uqff_q8_0_70_rows f16 widened:widen_f16
 isq_q8_1_1_rows f32 cpu:qmatmul
 isq_q8_1_1_rows bf16 cpu:qmatmul widened:convert_bf16
 isq_q8_1_1_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-uqff_q8_1_1_rows f32 error
-uqff_q8_1_1_rows bf16 error
-uqff_q8_1_1_rows f16 error
+uqff_q8_1_1_rows f32 cpu:qmatmul
+uqff_q8_1_1_rows bf16 cpu:qmatmul widened:convert_bf16
+uqff_q8_1_1_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
 isq_q8_1_8_rows f32 cpu:qmatmul
 isq_q8_1_8_rows bf16 cpu:qmatmul widened:convert_bf16
 isq_q8_1_8_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-uqff_q8_1_8_rows f32 error
-uqff_q8_1_8_rows bf16 error
-uqff_q8_1_8_rows f16 error
+uqff_q8_1_8_rows f32 cpu:qmatmul
+uqff_q8_1_8_rows bf16 cpu:qmatmul widened:convert_bf16
+uqff_q8_1_8_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
 isq_q8_1_70_rows f32 cpu:qmatmul
 isq_q8_1_70_rows bf16 cpu:qmatmul widened:convert_bf16
 isq_q8_1_70_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-uqff_q8_1_70_rows f32 error
-uqff_q8_1_70_rows bf16 error
-uqff_q8_1_70_rows f16 error
+uqff_q8_1_70_rows f32 cpu:qmatmul
+uqff_q8_1_70_rows bf16 cpu:qmatmul widened:convert_bf16
+uqff_q8_1_70_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
 isq_q2k_1_rows f32 cpu:qmatmul
 isq_q2k_1_rows bf16 cpu:qmatmul widened:convert_bf16
 isq_q2k_1_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
@@ -217,21 +217,21 @@ uqff_q6k_70_rows f16 widened:widen_f16
 isq_q8k_1_rows f32 cpu:qmatmul
 isq_q8k_1_rows bf16 cpu:qmatmul widened:convert_bf16
 isq_q8k_1_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-uqff_q8k_1_rows f32 error
-uqff_q8k_1_rows bf16 error
-uqff_q8k_1_rows f16 error
+uqff_q8k_1_rows f32 cpu:qmatmul
+uqff_q8k_1_rows bf16 cpu:qmatmul widened:convert_bf16
+uqff_q8k_1_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
 isq_q8k_8_rows f32 cpu:qmatmul
 isq_q8k_8_rows bf16 cpu:qmatmul widened:convert_bf16
 isq_q8k_8_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-uqff_q8k_8_rows f32 error
-uqff_q8k_8_rows bf16 error
-uqff_q8k_8_rows f16 error
+uqff_q8k_8_rows f32 cpu:qmatmul
+uqff_q8k_8_rows bf16 cpu:qmatmul widened:convert_bf16
+uqff_q8k_8_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
 isq_q8k_70_rows f32 cpu:qmatmul
 isq_q8k_70_rows bf16 cpu:qmatmul widened:convert_bf16
 isq_q8k_70_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-uqff_q8k_70_rows f32 error
-uqff_q8k_70_rows bf16 error
-uqff_q8k_70_rows f16 error
+uqff_q8k_70_rows f32 cpu:qmatmul
+uqff_q8k_70_rows bf16 cpu:qmatmul widened:convert_bf16
+uqff_q8k_70_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
 isq_hqq8_1_rows f32 cpu:dequant-hqq-8bit,reduce_op,to_dtype
 isq_hqq8_1_rows bf16 cpu:dequant-hqq-8bit,reduce_op,to_dtype widened:convert_bf16
 isq_hqq8_1_rows f16 cpu:dequant-hqq-8bit,reduce_op,to_dtype widened:convert_f16,widen_f16

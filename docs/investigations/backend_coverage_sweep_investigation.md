@@ -507,3 +507,16 @@ Command: the CPU, CUDA and Vulkan quantized op matrices with `INFERENCE_OP_MATRI
 closed: CPU 9 (MXFP4 x3 dtypes), CUDA 15 (F32 of MXFP4 checkpoint/ISQ/UQFF/gpt-oss and FP8 block), Vulkan 9 (now widened
 in 16-bit, as its other rows). Errors: CPU F32 0, BF16 1.7e-3; CUDA F32 3.7e-3 to 4.4e-3 (MXFP4), 2.3e-3 (FP8 block);
 Vulkan F32 3.7e-3. CUDA's loader list keeps Q8_1/Q8K/F8Q8 ISQ errors and the min-term precision rows, other issues.
+
+## Run 17 - 2026-12-16 07:49
+
+Question: UQFF with Q8_1 or Q8K ISQ layers (#1345).
+
+Finding: writing worked; reading back failed in `qtensor_from_ggml`, which had no arm for either type although both block
+types exist with CPU matmuls (and CUDA/Metal storage). With the two arms every `GgmlDType` is matched, so the
+catch-all bail went too.
+
+Command: CPU and Vulkan quantized op matrices with `INFERENCE_OP_MATRIX_UPDATE=1`. CPU: 18 UQFF rows from error to
+native (3.8e-3 to 4.8e-3, level with the ISQ rows). Vulkan: the same 18 rows now run as their ISQ rows do, on the CPU
+qmatmul fallback (#1346). CUDA's Q8_1/Q8K/F8Q8 rows stay errors by design: ISQ refuses them there (no weight kernels;
+Q8_1 and Q8K are llama.cpp's activation formats, F8Q8 is CPU-only).
