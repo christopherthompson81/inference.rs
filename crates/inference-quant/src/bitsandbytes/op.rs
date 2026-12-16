@@ -152,46 +152,19 @@ impl DequantizeOp {
                 }
                 out
             }
-            BnbQuantType::Fp4 => {
+            BnbQuantType::Fp4 | BnbQuantType::Nf4 => {
                 let mut out = vec![T::zero(); self.shape.elem_count()];
-                for block_idx in (0..self.n).step_by(self.blocksize) {
-                    let valid_items = if self.n > self.blocksize + block_idx {
-                        self.blocksize
-                    } else {
-                        self.n - block_idx
-                    };
-                    let block_end = block_idx + valid_items;
-
-                    let local_abs_max = absmax[block_idx / self.blocksize];
-
-                    for i in block_idx..block_end {
-                        out[i * 2] =
-                            T::from_f64(d_dequantize_fp4_tree(input[i] >> 4, local_abs_max) as f64);
-                        out[i * 2 + 1] = T::from_f64(d_dequantize_fp4_tree(
-                            input[i] & 0x0F,
-                            local_abs_max,
-                        ) as f64);
-                    }
-                }
-                out
-            }
-            BnbQuantType::Nf4 => {
-                let mut out = vec![T::zero(); self.shape.elem_count()];
-                for block_idx in (0..self.n).step_by(self.blocksize) {
-                    let valid_items = if self.n > self.blocksize + block_idx {
-                        self.blocksize
-                    } else {
-                        self.n - block_idx
-                    };
-                    let block_end = block_idx + valid_items;
-
-                    let local_abs_max = absmax[block_idx / (self.blocksize / 2)];
-
-                    for i in block_idx..block_end {
-                        out[i * 2] =
-                            T::from_f64((d_dequantize_nf4(input[i] >> 4) * local_abs_max) as f64);
-                        out[i * 2 + 1] =
-                            T::from_f64((d_dequantize_nf4(input[i] & 0x0F) * local_abs_max) as f64);
+                let value = |nibble: u8, absmax: f32| match quant_ty {
+                    BnbQuantType::Fp4 => d_dequantize_fp4_tree(nibble, absmax),
+                    _ => d_dequantize_nf4(nibble) * absmax,
+                };
+                // two values a byte, high nibble first; a block's absmax covers `blocksize` values
+                for (i, &byte) in input.iter().enumerate() {
+                    let local_abs_max = absmax[2 * i / self.blocksize];
+                    for (k, nibble) in [byte >> 4, byte & 0x0F].into_iter().enumerate() {
+                        if let Some(slot) = out.get_mut(2 * i + k) {
+                            *slot = T::from_f64(f64::from(value(nibble, local_abs_max)));
+                        }
                     }
                 }
                 out

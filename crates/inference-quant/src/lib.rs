@@ -1504,26 +1504,6 @@ impl TryFrom<IsqType> for GgmlDType {
             IsqType::Q8_1 => Self::Q8_1,
             _ => inference_tensor::bail!("Expected valid GGML ISQ type."),
         };
-        #[cfg(feature = "cuda")]
-        {
-            if !matches!(
-                tp,
-                GgmlDType::Q4_0
-                    | GgmlDType::Q4_1
-                    | GgmlDType::Q5_0
-                    | GgmlDType::Q5_1
-                    | GgmlDType::Q8_0
-                    | GgmlDType::Q2K
-                    | GgmlDType::Q3K
-                    | GgmlDType::Q4K
-                    | GgmlDType::Q5K
-                    | GgmlDType::Q6K
-            ) {
-                inference_tensor::bail!(
-                    "GGML ISQ type on CUDA must be one of `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2K`, `Q3K`, `Q4K`, `Q5K`, `Q6K`, `HQQ8`, `HQQ4`"
-                )
-            }
-        }
         Ok(tp)
     }
 }

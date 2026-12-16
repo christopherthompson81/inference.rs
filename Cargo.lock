@@ -3248,6 +3248,7 @@ dependencies = [
  "rand_isaac",
  "rayon",
  "regex",
+ "safetensors",
  "serde",
  "serde-saphyr",
  "serde_json",

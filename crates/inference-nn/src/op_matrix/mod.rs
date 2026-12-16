@@ -13,6 +13,7 @@ use inference_tensor::quantized::gguf_file;
 use inference_tensor::{DType, Device, Result, Tensor};
 
 mod attention;
+mod loaders;
 mod paged;
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 mod speed;
@@ -319,6 +320,10 @@ fn check(device: &Device, backend: &str) {
             &gap_list(&format!("{backend}-paged")),
         );
     }
+    check_gaps(
+        &sweep(device, &loaders::loader_cases()),
+        &gap_list(&format!("{backend}-loaders")),
+    );
 }
 
 #[test]

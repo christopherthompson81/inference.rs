@@ -574,6 +574,9 @@ impl QuantMethod for UnquantLinear {
                     return Ok(Arc::new(GgufMatMul::from_qtensor(w, b)?));
                 }
                 let dtype: GgmlDType = ty.try_into()?;
+                if device.is_cuda() && matches!(dtype, GgmlDType::Q8_1 | GgmlDType::Q8K) {
+                    inference_tensor::bail!("ISQ to {dtype:?} has no CUDA kernels");
+                }
                 let res = if let Some(imatrix_weight) = imatrix_weight {
                     generate_isq_imatrix!(self.w, imatrix_weight, device, dtype, n_quantized, guard)
                 } else {

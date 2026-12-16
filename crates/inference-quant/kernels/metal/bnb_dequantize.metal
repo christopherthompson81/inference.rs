@@ -114,7 +114,7 @@ template <typename T>
   int block_end = block_idx + valid_items;
 
   for (int i = block_idx; i < block_end; ++i) {
-    float local_abs_max = absmax[block_idx / (blocksize / 2)];
+    float local_abs_max = absmax[i / (blocksize / 2)];
 
     uint8_t input_value = static_cast<uint8_t>(input[i]);
     float high_nibble = dequantize_nf4(input_value >> 4);
@@ -139,7 +139,7 @@ template <typename T>
   int block_end = block_idx + valid_items;
 
   for (int i = block_idx; i < block_end; ++i) {
-    float local_abs_max = absmax[block_idx / (blocksize / 2)];
+    float local_abs_max = absmax[i / (blocksize / 2)];
 
     // Extract the high and low nibbles from the input value
     uint8_t input_value = static_cast<uint8_t>(input[i]);
