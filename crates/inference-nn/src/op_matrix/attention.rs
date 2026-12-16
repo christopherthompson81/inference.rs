@@ -7,13 +7,13 @@ use inference_tensor::{D, DType, Device, Result, Tensor};
 use crate::attention::{AttentionMask, FlashParams, Sdpa, SdpaParams};
 use crate::layers::{CausalMaskConfig, CausalMasker};
 
-const HEADS: usize = 8;
+pub(super) const HEADS: usize = 8;
 // a prompt chunk, decode and verify against a long cache, and the cache's length
 const PROMPT: usize = 70;
 const VERIFY: usize = 4;
 const CACHE: usize = 300;
 // q and k scaled (exactly, a power of two) so scores reach a few units: a flat softmax would hide weight errors
-const SHARPEN: f64 = 2.0;
+pub(super) const SHARPEN: f64 = 2.0;
 const WINDOW: usize = 32;
 const SOFTCAP: f32 = 2.0;
 // two bidirectional blocks, as a vision encoder's mask over two images
@@ -26,7 +26,7 @@ const SINK_SEED: u64 = 44;
 const ATTENTION_TOLERANCE: f32 = 5e-3;
 
 #[derive(Clone, Copy)]
-enum Mask {
+pub(super) enum Mask {
     Causal,
     None,
     Bidirectional,
@@ -34,7 +34,7 @@ enum Mask {
 }
 
 #[derive(Clone, Copy)]
-struct Shape {
+pub(super) struct Shape {
     head_dim: usize,
     groups: usize,
     q_len: usize,
@@ -46,11 +46,11 @@ struct Shape {
 }
 
 impl Shape {
-    fn kv_heads(&self) -> usize {
+    pub(super) fn kv_heads(&self) -> usize {
         HEADS / self.groups
     }
 
-    fn scale(&self) -> f32 {
+    pub(super) fn scale(&self) -> f32 {
         1.0 / f32::from(u16::try_from(self.head_dim).expect("a head size")).sqrt()
     }
 
@@ -81,7 +81,7 @@ impl Shape {
     }
 }
 
-fn reference(
+pub(super) fn reference(
     s: &Shape,
     q: &Tensor,
     k: &Tensor,
@@ -154,7 +154,13 @@ fn run(s: &Shape, i: &Inputs) -> Result<Tensor> {
     Sdpa.run_attention(&q, &k, &v, &mask, Some(&flash), &params)
 }
 
-fn shape(head_dim: usize, groups: usize, q_len: usize, k_len: usize, mask: Mask) -> Shape {
+pub(super) fn shape(
+    head_dim: usize,
+    groups: usize,
+    q_len: usize,
+    k_len: usize,
+    mask: Mask,
+) -> Shape {
     Shape {
         head_dim,
         groups,

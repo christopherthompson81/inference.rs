@@ -177,3 +177,49 @@ all 16-bit widened, sinks erroring).
 
 Break probe: softmax scale x1.02 at the top of `run_attention` fails all 80 attention entries not already listed on
 CPU and on CUDA; reverted. `--lint --tests` 3566/3566, `--lint --vulkan` 190/190, CUDA op matrix filter passes.
+
+## Run 6 - 2026-12-15 18:24
+
+Slice 3b, the paged KV cache (`crates/inference-nn/src/op_matrix/paged.rs`): per storage type (dense, F8E4M3, q8, q8/q4,
+q4, q3, NVFP4), heads 128 and 256 at GQA 4, caches allocated by `CacheEngine::new` as the loader allocates them, a
+300-token prompt written through `PagedAttention::forward` (a first chunk, the masker's mask), then a decode step or
+a 4-token verify step over it (`DecodePagedRows::build_materialized`, Standard or FlashInfer metadata as
+`AttentionBackendKind::from_cache` picks), against F32 attention over the unrounded K/V.
+
+Harness mistakes found on the way:
+- `build()` stages decode tensors on the host for graphs; CUDA rejected them (`slot_mapping must be a cuda tensor`).
+  The tests use `build_materialized()`, and so does this.
+- Verify passed the masker's 4-token mask. Decoders pass `AttentionMask::None` on every step after a first prompt
+  chunk (`DecoderModel::masks`), the metadata's per-row lengths doing the masking. With a mask, a step takes another
+  route: GPU through the prompt path (error ~8, garbage), CPU through the custom-mask decode where every row saw
+  row 0's 301 keys (probe: each row equal to attention over the first 301 keys to 4e-8). No decoder passes that, so
+  not listed; noted in case a model ever does.
+- `decode_window` is the step's width (core passes the input width), not 1.
+- A GPU build has no paged backend on the CPU (`reshape_and_cache` sends non-Vulkan caches to CUDA: `key must be a
+  cuda tensor`), and the loader turns paging off there (`paged_attn_supported_on`). The paged cases now run on
+  their own lists (`{backend}-paged.gaps`) where that rule allows, so the CPU list doesn't depend on the build.
+
+Measured (row RMS error over row RMS; decode and verify alike):
+
+| cache | CUDA | Vulkan | CPU |
+|---|---|---|---|
+| dense | <= 1.8e-3 | <= 1.7e-3 | <= 1.7e-3 |
+| F8E4M3 | 3.8-4.8e-2 | refused | refused |
+| q8 | 0.9-1.1e-2 | 0.9-1.1e-2 | refused |
+| q8/q4 | 8.6-9.5e-2 | same | refused |
+| q4 | 0.14-0.15 | same | refused |
+| q3 | 0.28-0.31 | same | refused |
+| NVFP4 | 0.15-0.19 | same | refused |
+
+CUDA and Vulkan agree to two digits on every quantized type: the cost is the cache's own rounding, amplified by the
+sharpened scores (q and k x2). V at 4 bits is most of q8/q4's cost (10x q8). Refusals come at allocation: FP8 "only
+supported on CUDA or Metal" (Vulkan, CPU), quantized "requires the CUDA or Vulkan paged-attention backend" (CPU).
+Vulkan's 16-bit entries widen (the prompt's eager attention and the cache write's conversions, #1319/#1322).
+
+Tolerances per type, ~1.6x its measured cost: dense 5e-3, F8 5e-2, q8 1.5e-2, q8/q4 0.15, q4 0.25, q3 0.45,
+NVFP4 0.3. Break probe (softmax scale x1.05 in `forward_impl`, CUDA) fails all 36 dense, F8 and q8 entries and none
+of the 4-bit and lower ones: their tolerance absorbs a 5% scale error. Tightening them needs a reference over the
+dequantized cache (a host q-bit quantizer, which `kv_quant` lacks; it has NVFP4's), left as a follow-up.
+
+Lists: CPU paged 72 (every non-dense type refused), CUDA paged none, Vulkan paged 60 (F8 refused, 16-bit widening).
+`--lint --tests` 3566/3566, `--lint --vulkan` 190/190, CUDA op matrix 4/4.

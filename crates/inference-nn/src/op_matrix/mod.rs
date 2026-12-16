@@ -13,6 +13,7 @@ use inference_tensor::quantized::gguf_file;
 use inference_tensor::{DType, Device, Result, Tensor};
 
 mod attention;
+mod paged;
 
 use crate::layers::Activation;
 use crate::moe::{ExpertProjNames, MoEExperts, MoEExpertsConfig};
@@ -267,9 +268,21 @@ fn gap_list(backend: &str) -> String {
     )
 }
 
+// the paged cache on its own list, where the build has a paged backend for the device (a GPU build has none on the
+// CPU, and the loader turns paging off there)
+fn check(device: &Device, backend: &str) {
+    check_gaps(&sweep(device, &all()), &gap_list(backend));
+    if crate::utils::paged_attn_supported_on(device) {
+        check_gaps(
+            &sweep(device, &paged::paged_cases()),
+            &gap_list(&format!("{backend}-paged")),
+        );
+    }
+}
+
 #[test]
 fn cpu_quantized_op_matrix_matches_its_gap_list() {
-    check_gaps(&sweep(&Device::Cpu, &all()), &gap_list("cpu"));
+    check(&Device::Cpu, "cpu");
 }
 
 #[cfg(feature = "cuda")]
@@ -279,7 +292,7 @@ fn cuda_quantized_op_matrix_matches_its_gap_list() {
         eprintln!("skipping: no CUDA device");
         return;
     };
-    check_gaps(&sweep(&device, &all()), &gap_list("cuda"));
+    check(&device, "cuda");
 }
 
 #[cfg(feature = "vulkan")]
@@ -290,8 +303,5 @@ fn vulkan_quantized_op_matrix_matches_its_gap_list() {
         return;
     };
     let vendor = inference_tensor::op_matrix::vendor(&device);
-    check_gaps(
-        &sweep(&device, &all()),
-        &gap_list(&format!("vulkan-{vendor}")),
-    );
+    check(&device, &format!("vulkan-{vendor}"));
 }
