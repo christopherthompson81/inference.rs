@@ -1422,30 +1422,59 @@ struct MatMul((usize, usize, usize, usize));
 // Weight elements past which a single-row F32 matmul is split across threads
 const GEMV_THREADED_MIN_ELEMS: usize = 1 << 18;
 const DOT_LANES: usize = 16;
-// BF16 matmuls of at most this many rows read the weight as is; more widen it to F32 for gemm
-const BF16_GEMV_MAX_ROWS: usize = 4;
-// BF16 elements one thread widens at a time
+// weight elements a 16-bit dot widens at once
+const DOT_BLOCK: usize = 256;
+// 16-bit matmuls of at most this many rows read the weight as is; more widen it to F32 for gemm (BF16 only)
+const HALF_GEMV_MAX_ROWS: usize = 4;
+// 16-bit elements one thread widens at a time
 const WIDEN_CHUNK: usize = 1 << 16;
 
-fn dot_bf16(a: &[f32], b: &[bf16]) -> f32 {
-    let mut acc = [0f32; DOT_LANES];
-    let (a_lanes, a_tail) = a.as_chunks::<DOT_LANES>();
-    let (b_lanes, b_tail) = b.as_chunks::<DOT_LANES>();
-    for (x, y) in a_lanes.iter().zip(b_lanes) {
-        for lane in 0..DOT_LANES {
-            acc[lane] = x[lane].mul_add(y[lane].to_f32(), acc[lane]);
+// the 16-bit float types, whose products the CPU sums in f32
+trait Half16: Copy + Send + Sync + 'static {
+    const ZERO: Self;
+    fn widen(self) -> f32;
+    fn narrow(v: f32) -> Self;
+    fn widen_slice(src: &[Self], dst: &mut [f32]);
+    fn narrow_vec(src: &[f32]) -> Vec<Self>;
+}
+
+macro_rules! half16 {
+    ($t:ty) => {
+        impl Half16 for $t {
+            const ZERO: Self = <$t>::ZERO;
+            fn widen(self) -> f32 {
+                self.to_f32()
+            }
+            fn narrow(v: f32) -> Self {
+                <$t>::from_f32(v)
+            }
+            fn widen_slice(src: &[Self], dst: &mut [f32]) {
+                src.convert_to_f32_slice(dst)
+            }
+            fn narrow_vec(src: &[f32]) -> Vec<Self> {
+                Vec::from_f32_slice(src)
+            }
         }
+    };
+}
+half16!(bf16);
+half16!(f16);
+
+// the weight widens a block at a time through half's slice conversion, which takes F16C where the CPU has it at run
+// time; per element, a build without host codegen converts each f16 in software (4x slower)
+fn dot_half<T: Half16>(a: &[f32], b: &[T]) -> f32 {
+    let mut buf = [0f32; DOT_BLOCK];
+    let mut sum = 0f32;
+    for (a, b) in a.chunks(DOT_BLOCK).zip(b.chunks(DOT_BLOCK)) {
+        let buf = &mut buf[..b.len()];
+        T::widen_slice(b, buf);
+        sum += dot_f32(a, buf);
     }
-    acc.iter().sum::<f32>()
-        + a_tail
-            .iter()
-            .zip(b_tail)
-            .map(|(x, y)| x * y.to_f32())
-            .sum::<f32>()
+    sum
 }
 
 // The span of `v` a layout reaches, widened to F32 across threads, with the layout rebased onto it
-fn widen_bf16(v: &[bf16], l: &Layout) -> (Vec<f32>, Layout) {
+fn widen_half<T: Half16>(v: &[T], l: &Layout) -> (Vec<f32>, Layout) {
     let start = l.start_offset();
     let reach = l
         .dims()
@@ -1457,18 +1486,43 @@ fn widen_bf16(v: &[bf16], l: &Layout) -> (Vec<f32>, Layout) {
     let mut out = vec![0f32; span.len()];
     out.par_chunks_mut(WIDEN_CHUNK)
         .zip(span.par_chunks(WIDEN_CHUNK))
-        .for_each(|(dst, src)| src.convert_to_f32_slice(dst));
+        .for_each(|(dst, src)| T::widen_slice(src, dst));
     (out, Layout::new(l.shape().clone(), l.stride().to_vec(), 0))
 }
 
-// `lhs` rows against a weight whose rows run along k (`rhs` k-stride 1), each output column a dot over threads
-fn bf16_gemv(
-    lhs: &[bf16],
+// a 16-bit product summed in f32: a few rows against a large weight read it as is, the rest widen to f32 for gemm
+fn half_matmul<T: Half16>(
+    lhs: &[T],
     lhs_l: &Layout,
-    rhs: &[bf16],
+    rhs: &[T],
+    rhs_l: &Layout,
+    bmnk: (usize, usize, usize, usize),
+) -> Result<Vec<T>> {
+    let (b, m, n, k) = bmnk;
+    let rank = lhs_l.stride().len();
+    if b == 1
+        && m <= HALF_GEMV_MAX_ROWS
+        && lhs_l.stride()[rank - 1] == 1
+        && rhs_l.stride()[rank - 2] == 1
+        && crate::utils::get_num_threads() > 1
+        && n * k >= GEMV_THREADED_MIN_ELEMS
+    {
+        return Ok(half_gemv(lhs, lhs_l, rhs, rhs_l, (m, n, k)));
+    }
+    let (lhs32, lhs_l) = widen_half(lhs, lhs_l);
+    let (rhs32, rhs_l) = widen_half(rhs, rhs_l);
+    let out = MatMul(bmnk).f(&lhs32, &lhs_l, &rhs32, &rhs_l)?;
+    Ok(T::narrow_vec(&out))
+}
+
+// `lhs` rows against a weight whose rows run along k (`rhs` k-stride 1), each output column a dot over threads
+fn half_gemv<T: Half16>(
+    lhs: &[T],
+    lhs_l: &Layout,
+    rhs: &[T],
     rhs_l: &Layout,
     (m, n, k): (usize, usize, usize),
-) -> Vec<bf16> {
+) -> Vec<T> {
     let rank = lhs_l.stride().len();
     let lhs_rs = lhs_l.stride()[rank - 2];
     let rhs_cs = rhs_l.stride()[rank - 1];
@@ -1478,27 +1532,42 @@ fn bf16_gemv(
             let at = lhs_l.start_offset() + row * lhs_rs;
             lhs[at..at + k]
                 .iter()
-                .map(|v| v.to_f32())
+                .map(|v| v.widen())
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    let mut dst = vec![bf16::ZERO; m * n];
+    let mut dst = vec![T::ZERO; m * n];
     let dst_ptr = dst.as_mut_ptr() as usize;
     crate::utils::barrier_pool().execute_chunked(n, |cols| {
         for col in cols {
             let w = &rhs[col * rhs_cs..][..k];
             for (row, x) in rows.iter().enumerate() {
                 // SAFETY: the chunks are disjoint columns of `dst`, which outlives the call
-                unsafe {
-                    *(dst_ptr as *mut bf16).add(row * n + col) = bf16::from_f32(dot_bf16(x, w))
-                };
+                unsafe { *(dst_ptr as *mut T).add(row * n + col) = T::narrow(dot_half(x, w)) };
             }
         }
     });
     dst
 }
 
+// a build without host codegen (the wheels) turns mul_add into a libm call; the AVX2+FMA copy is chosen at run time
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: both features were detected above
+        return unsafe { dot_f32_fma(a, b) };
+    }
+    dot_f32_lanes(a, b)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "avx2,fma")]
+fn dot_f32_fma(a: &[f32], b: &[f32]) -> f32 {
+    dot_f32_lanes(a, b)
+}
+
+#[inline(always)]
+fn dot_f32_lanes(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0f32; DOT_LANES];
     let (a_lanes, a_tail) = a.as_chunks::<DOT_LANES>();
     let (b_lanes, b_tail) = b.as_chunks::<DOT_LANES>();
@@ -3172,6 +3241,17 @@ impl BackendStorage for CpuStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConv2D,
     ) -> Result<Self> {
+        // the im2col product has no bf16 gemm: widen, convolve in f32 and narrow back, as a bf16 matmul does
+        if let (Self::BF16(src), Self::BF16(w)) = (self, kernel) {
+            let (src, l) = widen_half(src, l);
+            let (w, kernel_l) = widen_half(w, kernel_l);
+            let Self::F32(out) =
+                BackendStorage::conv2d(&Self::F32(src), &l, &Self::F32(w), &kernel_l, params)?
+            else {
+                crate::bail!("conv2d dtype mismatch")
+            };
+            return Ok(Self::BF16(bf16::narrow_vec(&out)));
+        }
         if params.groups > 1 {
             return GroupedConv::conv2d(params).map(self, l, kernel, kernel_l);
         }
@@ -3300,24 +3380,13 @@ impl BackendStorage for CpuStorage {
     ) -> Result<Self> {
         // no bf16 gemm kernel yet: a few rows read the weight as is; more widen to f32, multiply, narrow back
         if let (Self::BF16(lhs_v), Self::BF16(rhs_v)) = (self, rhs) {
-            let (b, m, n, k) = bmnk;
-            let rank = lhs_l.stride().len();
-            if b == 1
-                && m <= BF16_GEMV_MAX_ROWS
-                && lhs_l.stride()[rank - 1] == 1
-                && rhs_l.stride()[rank - 2] == 1
-                && crate::utils::get_num_threads() > 1
-                && n * k >= GEMV_THREADED_MIN_ELEMS
-            {
-                return Ok(Self::BF16(bf16_gemv(lhs_v, lhs_l, rhs_v, rhs_l, (m, n, k))));
-            }
-            let (lhs32, lhs_l) = widen_bf16(lhs_v, lhs_l);
-            let (rhs32, rhs_l) = widen_bf16(rhs_v, rhs_l);
-            let out = MatMul(bmnk).map(&Self::F32(lhs32), &lhs_l, &Self::F32(rhs32), &rhs_l)?;
-            let Self::F32(out_v) = out else {
-                crate::bail!("matmul dtype mismatch")
-            };
-            return Ok(Self::BF16(Vec::from_f32_slice(&out_v)));
+            return Ok(Self::BF16(half_matmul(lhs_v, lhs_l, rhs_v, rhs_l, bmnk)?));
+        }
+        // gemm's f16 kernels sum a few rows in f16 (2e-2 of the RMS at one row); more rows keep its f16 gemm
+        if let (Self::F16(lhs_v), Self::F16(rhs_v)) = (self, rhs)
+            && bmnk.1 <= HALF_GEMV_MAX_ROWS
+        {
+            return Ok(Self::F16(half_matmul(lhs_v, lhs_l, rhs_v, rhs_l, bmnk)?));
         }
         MatMul(bmnk).map(self, lhs_l, rhs, rhs_l)
     }
@@ -3735,7 +3804,7 @@ mod tests {
         let weight = Tensor::randn(0f32, 1., (n + 64, k), &dev)?
             .to_dtype(DType::BF16)?
             .narrow(0, 32, n)?;
-        for m in [1, super::BF16_GEMV_MAX_ROWS, 37] {
+        for m in [1, super::HALF_GEMV_MAX_ROWS, 37] {
             let x = Tensor::randn(0f32, 1., (m, k), &dev)?.to_dtype(DType::BF16)?;
             let got = x.matmul(&weight.t()?)?.to_dtype(DType::F32)?;
             let want = x

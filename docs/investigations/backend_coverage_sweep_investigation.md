@@ -520,3 +520,29 @@ Command: CPU and Vulkan quantized op matrices with `INFERENCE_OP_MATRIX_UPDATE=1
 native (3.8e-3 to 4.8e-3, level with the ISQ rows). Vulkan: the same 18 rows now run as their ISQ rows do, on the CPU
 qmatmul fallback (#1346). CUDA's Q8_1/Q8K/F8Q8 rows stay errors by design: ISQ refuses them there (no weight kernels;
 Q8_1 and Q8K are llama.cpp's activation formats, F8Q8 is CPU-only).
+
+## Run 18 - 2026-12-16 08:21
+
+Question: the CPU op matrix's last gaps (#1315): BF16 conv2d errors, one-row F16 matmul 2.0e-2 off.
+
+Findings:
+- conv2d's im2col calls the generic matmul body, which takes no BF16; the storage-level matmul widens BF16 to F32
+  first, and conv1d goes through it. conv2d now widens BF16 the same way (grouped included): 2.5e-3 to 3.0e-3.
+- One-row F16 went to the gemm crate's f16 kernel, which sums in f16. A few F16 rows (4 or fewer) now take the BF16
+  gemv (made generic over both 16-bit types) or widen to F32: 2.1e-4, level with 7 and 130 rows.
+- Timing (scratch example, 1x4096 by 4096x4096, removed after): the gemv's per-element f16 widening was 3.8x slower
+  than gemm's f16 kernel in a build without host codegen (x86-64-v2: 7421 vs 1928 us); widening a 256-element block at
+  a time through half's slice conversion (runtime F16C) left 4648 us, which was the f32 dot itself: `mul_add` without
+  target FMA is a libm call. BF16 one-row was already 4357 us there (native 833). An AVX2+FMA copy of the dot chosen
+  at run time:
+
+| build | f16 before | f16 after | bf16 before | bf16 after |
+|---|---|---|---|---|
+| native | 1863 us | 736 | 833 | 826 |
+| x86-64-v2 | 1928 | 849 | 4357 | 866 |
+| x86-64 (wheels) | - | 879 | - | 820 |
+
+  The wheels build with `RUSTFLAGS=""` (no host codegen), so their one-row F32/BF16 matmuls gain ~5x too.
+- CPU op-matrix gap list now empty. Full `--lint --tests --cuda --vulkan`: one failure, #1218's
+  `flash_next_vulkan_kv_on_host_decodes_as_in_vram` (passed, then `malloc(): unsorted double linked list corrupted`
+  at exit); 3 of 3 passes on rerun.
