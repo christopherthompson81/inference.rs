@@ -1265,10 +1265,10 @@ pub fn paged_cache_write(
     }
 }
 
-/// Fused attention: softmax(`scale` q k^T + `mask`) v over f32 `q` `(batch, heads, positions, head_size)` and `k`, `v`
-/// `(batch, kv_heads, keys, head_size)`, `mask` additive and broadcast from `(positions, keys)`; `causal` lets the
-/// kernel skip keys past each position's diagonal, which the mask must hide as well. `None` for a shape or mask the
-/// kernel does not take.
+/// Fused attention: softmax(`scale` q k^T + `mask`) v over `q` `(batch, heads, positions, head_size)` and `k`, `v`
+/// `(batch, kv_heads, keys, head_size)` of one float dtype (summed in f32), `mask` additive and broadcast from
+/// `(positions, keys)`; `causal` lets the kernel skip keys past each position's diagonal, which the mask must hide as
+/// well. `None` for a shape or mask the kernel does not take.
 pub struct FlashAttn<'a> {
     pub q: &'a Tensor,
     pub k: &'a Tensor,

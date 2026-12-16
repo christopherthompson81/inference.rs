@@ -752,3 +752,49 @@ Question: where do the tiny Qwen3.5-MoE's MTP verify rows part from decode (Run 
   rather than cold. Runtime: Vulkan ~52 -> 174 s, CUDA ~40 -> 154 s.
 - No kernel change: the issue's dispatch bug was the harness. `local_ci --lint --cuda --vulkan`: Vulkan 194/194,
   CUDA 3811/3812 (`llama_tiny` #1365).
+
+## Run 28 - 2026-12-16 15:17
+
+#1334 (Vulkan half): 16-bit attention ran eager because `vulkan_backend::flash_attn` took F32 only. Warmed speed column
+(Run 27) before: head 128 decode 32K BF16 22,166 us vs CUDA 257; 4K 1,844 vs 39; 2048 prompt 11,590 vs 651.
+
+- Step 1, 16-bit Q/K/V (and mask) widened to F32 around the existing kernels, output rounded back once (exact; the op
+  matrix's F16 attention rows pass, 5.3e-4): decode 32K 2,228 (`flash_decode` 78%, conversions 22%), 4K 276, prompt
+  3,414 (`flash_attn_cm` 54%, `copy` 40%). F32 prompt also showed `copy` 42%.
+- The prompt's `copy`: on Vulkan the masker gives `CausalFlash`, and `run_attention` then builds a dense
+  (positions, keys) f32 mask on the host and uploads it each call (16 MiB at 2048). Both flash shaders hide keys past
+  each row's diagonal themselves (`key < row_end`), so a purely causal mask is redundant. Step 2: a causal call with
+  no window tries Vulkan flash with no mask first. Prompt head 128: F32 3,230 -> 1,847, BF16 3,414 -> 1,981, F16
+  3,452 -> 1,995 (`flash_attn_cm` 92-100%).
+- Left: head 256 everywhere (kernels stop at 128, #1323): decode 32K 22,149-22,359 us, `copy_b16` 47% (GQA expansion
+  of the cache) plus two matmuls; F32 decode at 17-18% of bound with one workgroup a head (32 at head 128).
+
+## Run 29 - 2026-12-16 15:48
+
+Eager attention's GQA: every eager path (`run_attention_noflash` tail: cuBLASLt on CUDA, `naive_sdpa` elsewhere)
+`repeat_kv`s K and V to every query head first, a copy of the cache `group` times (Vulkan head 256 decode 32K:
+`copy_b16` 47%). `grouped_sdpa` (`attention/backends/naive.rs`) reshapes Q `(b, heads, s, d)` to
+`(b, kv_heads, group * s, d)` instead (query head h reads kv head h / group, as `repeat_kv` lays them out) and
+multiplies against K/V as stored, a mask of one `(s, keys)` matrix added through a 5-d view. Taken when
+`group * s <= ATTENTION_CHUNK_SIZE`, the mask is shared by batch and head, and the call isn't causal-without-a-mask
+(the cuBLASLt path masks that itself). Op matrix on CPU, CUDA and Vulkan: passes, gap lists unchanged.
+
+Speed column (Run 27 warmed baseline -> now), decode:
+
+| case | before | after |
+|---|---|---|
+| CUDA F32 head 128 32K | 4,316 | 695 (46%) |
+| CUDA F32 head 128 4K | 564 | 95 |
+| CUDA F32 head 256 32K | 4,391 | 616 |
+| CUDA F32 head 256 4K | 607 | 87 |
+| Vulkan F32 head 256 32K | 7,281 | 755 (20%) |
+| Vulkan BF16/F16 head 256 32K | 22,390-22,493 | 2,625 (3%) |
+| Vulkan BF16/F16 head 256 4K | 1,606-1,646 | 170 |
+
+- Negative: the same grouped form chunked over positions (`ATTENTION_CHUNK_SIZE / group` a chunk) for prompts is
+  slower than the paths it replaced: CUDA F32 head 256 2048 prompt 8,747 -> 12,871, head 128 11,367 -> 12,272;
+  Vulkan F32 head 256 6,836 -> 7,884 (`map_f32` 33%, the 5-d mask add). Reverted; prompts keep the old paths.
+- Note: Vulkan F32 head 128 decode 32K on `flash_decode` (1,672, one workgroup a head) is now slower than CUDA's
+  eager F32 (695): a split-key decode kernel would help both it and head 256.
+- Left for #1334: CUDA F32 prompts (11.4 ms head 128, 8.7 ms head 256); for #1323: Vulkan head 256/512 prompts
+  (6.8-7.8 ms) and 16-bit head 256 decode still eager.
