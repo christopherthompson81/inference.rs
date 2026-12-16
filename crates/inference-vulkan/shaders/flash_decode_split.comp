@@ -1,0 +1,4 @@
+#version 450
+// flash_decode_split over f32 queries, keys and values
+#extension GL_GOOGLE_include_directive : require
+#include "flash_decode_split_main.glsl"

@@ -3287,7 +3287,11 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
         && [op.k, op.v].iter().all(|t| t.dtype() == dtype);
     if !shapes_match
         || !one_float_dtype
-        || !inference_vulkan::FlashAttn::supports(heads, kv_heads, head_size)
+        || !(if positions == 1 {
+            inference_vulkan::FlashAttn::supports_decode(heads, kv_heads, head_size)
+        } else {
+            inference_vulkan::FlashAttn::supports(heads, kv_heads, head_size)
+        })
         || (op.causal && keys < positions)
     {
         return Ok(None);
@@ -3310,13 +3314,16 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
         None => None,
     };
     let device = op.q.device().as_vulkan_device()?.clone();
-    // 16-bit operands widen exactly to the kernels' f32, and the output rounds back once
-    let (q, k, v) = (
-        op.q.to_dtype(f32)?.contiguous()?,
-        op.k.to_dtype(f32)?.contiguous()?,
-        op.v.to_dtype(f32)?.contiguous()?,
-    );
-    let (qb, kb, vb) = (bound(&q, f32)?, bound(&k, f32)?, bound(&v, f32)?);
+    // decode reads 16-bit operands as they are; the prompt kernels take them widened (exactly) to f32. Either way the
+    // output is f32, rounded back once
+    let half = half_of(dtype).filter(|_| positions == 1);
+    let operand = |t: &Tensor| match half {
+        Some(_) => t.contiguous(),
+        None => t.to_dtype(f32)?.contiguous(),
+    };
+    let (q, k, v) = (operand(op.q)?, operand(op.k)?, operand(op.v)?);
+    let read = q.dtype();
+    let (qb, kb, vb) = (bound(&q, read)?, bound(&k, read)?, bound(&v, read)?);
     let mb = mask.as_ref().map(|m| bound(m, f32)).transpose()?;
     if [qb.1, kb.1, vb.1].iter().any(|o| o % 4 != 0) {
         return Ok(None);
@@ -3350,6 +3357,7 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
                     v: (&vb.0, vb.1),
                     mask: mb.as_ref().map(|m| (&m.0, m.1)),
                     out: &out.buffer,
+                    half,
                 })
             })
             .map_err(vk_err)?;

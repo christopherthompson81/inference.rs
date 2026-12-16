@@ -798,3 +798,30 @@ Speed column (Run 27 warmed baseline -> now), decode:
   eager F32 (695): a split-key decode kernel would help both it and head 256.
 - Left for #1334: CUDA F32 prompts (11.4 ms head 128, 8.7 ms head 256); for #1323: Vulkan head 256/512 prompts
   (6.8-7.8 ms) and 16-bit head 256 decode still eager.
+
+## Run 30 - 2026-12-16 16:45
+
+Vulkan decode attention split over the keys (`flash_decode_split`, replacing `flash_decode`'s one workgroup a query
+head). Partials of `head_size + 2` floats a (batch, head, chunk), combined by `paged_decode_reduce`. Decode µs at
+32K (master after #1370 -> each step):
+
+| case | master | per-head split | + native 16-bit | kv-head workgroups |
+|---|---|---|---|---|
+| F32 head 128 | 1,672 | 511 (58%) | 515 | 445 (66%) |
+| 16-bit head 128 | 2,170 | 975 (conversions 50%) | 415 | 426 |
+| F32 head 256 | 755 (grouped eager) | 940 | 961 | 389 (38%) |
+| 16-bit head 256 | 2,625 (grouped eager) | 1,183 | 1,114 | 385 |
+
+- Per-head split (a workgroup a query head and chunk, subgroups splitting the chunk's keys): chunk 64 / 128 / 256
+  keys: head 128 F32 538 / 511 / 509, head 256 F32 997 / 940 / 931. Head 256 F32 lost to the grouped eager path
+  (755): each of a kv head's 8 query heads read its keys, through L2.
+- Native 16-bit: the bf16 build (f16 under `HALF_F16`) reads Q/K/V as packed pairs instead of their F32 widening;
+  the widening's `convert_*`/`widen_*` had been ~50% of 16-bit decode.
+- KV-head workgroups: a workgroup a (slice of a kv head's query heads, chunk, batch), the slice the largest divisor
+  of the group whose queries fit 512 vec4s; it stages a tile of keys (1024 vec4s), scores every head of the slice
+  against it, then stages the values over the same memory. Chunks sized for ~1,024 workgroups. One build a dtype
+  for heads up to 512 (the per-head split needed a wide build). At 4K: 67-76 µs everywhere (head 128 16-bit 69 -> 74,
+  head 256 16-bit 190 -> 67).
+- Op matrix decode rows (g1/g4/g8, heads 64-512, window masks): pass; the 16-bit decode rows no longer list `widen_*`.
+- CUDA (fattn, 16-bit) for reference: head 128 257, head 256 244; Vulkan's 16-bit decode is 1.6x behind at head 128
+  (35% of bound: the score loop, a thread a (head, key) over the head's vec4s in shared memory).
