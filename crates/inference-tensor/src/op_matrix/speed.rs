@@ -9,8 +9,10 @@ use crate::{DType, Device, Result, Tensor};
 /// Set (with a path) to write the table there as markdown as well as printing it.
 pub const TABLE_ENV: &str = "INFERENCE_OP_MATRIX_SPEED_TABLE";
 
-// calls before timing (pipelines built, pools filled), then samples of calls each
+// calls before timing (pipelines built, pools filled), for at least WARMUP: the GPU drops its clocks while a case is
+// prepared on the host, and the 3090 takes ~370 ms of work to raise them (its first case read 30x slow), then samples
 const WARMUP_CALLS: usize = 3;
+const WARMUP: std::time::Duration = std::time::Duration::from_millis(500);
 const SAMPLES: usize = 7;
 const CALLS_PER_SAMPLE: usize = 10;
 // the CUDA probes: a read past the caches and a matmul big enough to saturate the matrix units
@@ -137,10 +139,14 @@ pub fn peaks(device: &Device) -> Result<Peaks> {
 
 // GPU nanoseconds a call of `f`: the median sample's, each sample `CALLS_PER_SAMPLE` calls
 fn time(device: &Device, f: &dyn Fn() -> Result<Tensor>) -> Result<Timed> {
-    for _ in 0..WARMUP_CALLS {
+    let start = std::time::Instant::now();
+    let mut calls = 0;
+    while calls < WARMUP_CALLS || start.elapsed() < WARMUP {
         f()?;
+        // each call finished before the next, so the time is the GPU's work rather than the host's queueing
+        device.synchronize()?;
+        calls += 1;
     }
-    device.synchronize()?;
     let mut samples = Vec::with_capacity(SAMPLES);
     // filled from the Vulkan kit's profile alone
     #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))]

@@ -731,3 +731,24 @@ Question: where do the tiny Qwen3.5-MoE's MTP verify rows part from decode (Run 
   a masked -inf at ~1e-38 where both GPUs give 0 (the floor). Both pass within 1e-4 (F32), 1/128 (BF16), 1/1024
   (F16). Break probe: stage 1 combining only its own chunk fails it (2x4097 F32 at 4096: 1 vs 4.1e-5).
 - `local_ci --lint --tests --cuda --vulkan`: CPU 3565/3565, Vulkan 194/194, CUDA 3811/3812 (`llama_tiny` #1365).
+
+## Run 27 - 2026-12-16 14:52
+
+#1333: Vulkan F32 dense matvec at one row, 2,227-2,848 us (3%) in `matmul_f32_dot_vec4`, against 103-133 at 8 rows.
+
+- F32 and BF16 compile the same `matmul_f32_dot_main.glsl` and dispatch the same grid at one row, so the kernel was
+  not the suspect. The case's weight buffer is in device memory (`in_host_memory` false for every dense case).
+- The dense cases timed again at the end of the sweep: `again_dense_1_rows` F32 76.6 us (96%). Rows order swapped (8
+  first): `dense_8_rows` F32 3,297, `dense_1_rows` 77.1. The slow row is whichever case runs first.
+- Per-sample times of the first case over 60 samples of 10: 2,358-3,125 us a call for the first ~370 ms, one sample
+  at 338, then 76.7-77.6 to the end. An abrupt step after ~370 ms of work: the GPU's clocks (the 3090's idle memory
+  clock is ~1/24 of its full one) dropped while the case's 64 MiB of weights were generated on the host, and three
+  warm-up calls (~8 ms) never brought them back.
+- Fix (`inference_tensor::op_matrix::speed`): warm up for at least 500 ms (and 3 calls), synchronizing each call so
+  the time is the GPU's work. Vulkan column: dense_1 F32 2,825 -> 76.7 (96%); the IQ4_KS expert prompts I put down
+  to drift in Run 26 settle at 1,523-1,549 (BF16/F16, from 2,321-2,438) and Q5_0 512 rows BF16 at 365: they were
+  partly timed at low clocks too. CUDA column: three near-bound rows 15-25% slower (decode head 128 32K F16 232 ->
+  274, NVFP4 512 rows BF16 214 -> 266, Q8_0 512 rows F32 247 -> 287): timed after 500 ms of load at the 370 W cap
+  rather than cold. Runtime: Vulkan ~52 -> 174 s, CUDA ~40 -> 154 s.
+- No kernel change: the issue's dispatch bug was the harness. `local_ci --lint --cuda --vulkan`: Vulkan 194/194,
+  CUDA 3811/3812 (`llama_tiny` #1365).
