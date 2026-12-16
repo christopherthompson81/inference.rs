@@ -3936,24 +3936,7 @@ impl Recorder<'_> {
     ) -> Result<()> {
         let s = op.shape;
         let group = op.heads / s.kv_heads.max(1);
-        // the wide build holds a (row, head) in four threads
-        let lanes = if s.head_size > MAX_PAGED_NARROW_HEAD {
-            PREFILL_WIDE_LANES
-        } else {
-            PREFILL_LANES
-        };
-        // past the scalar kernels' widest heads only the matrix cores' 512-wide build takes a prompt
-        let past_scalar = s.head_size > MAX_PAGED_WIDE_HEAD;
-        if s.head_size == 0
-            || (past_scalar
-                && (s.head_size != PAGED_HEAD_512 || self.prefill_cm(s, group).is_none()))
-            || !s.head_size.is_multiple_of(lanes * PAGED_X)
-            || !s.readable()
-            || s.kv_heads == 0
-            || !op.heads.is_multiple_of(s.kv_heads)
-            || group > MAX_PAGED_GROUP
-            || !PAGED_TILE.is_multiple_of(s.block_size)
-            || !s.block_size.is_multiple_of(PAGED_X)
+        if !self.context.takes_paged_prefill(s, op.heads)
             || !op.q.1.is_multiple_of(PAGED_X)
             || op.rows > op.context
             || op.partials.len()
@@ -4223,6 +4206,39 @@ impl Recorder<'_> {
         s: CacheShape,
         group: usize,
     ) -> Option<(&crate::kit::Pipeline, usize)> {
+        self.context.prefill_cm(s, group)
+    }
+}
+
+impl crate::Context {
+    /// Whether prompt attention ([`Recorder::paged_prefill`]) runs over caches of `s` for `heads` query heads.
+    pub fn takes_paged_prefill(&self, s: CacheShape, heads: usize) -> bool {
+        let group = heads / s.kv_heads.max(1);
+        // the wide build holds a (row, head) in four threads
+        let lanes = if s.head_size > MAX_PAGED_NARROW_HEAD {
+            PREFILL_WIDE_LANES
+        } else {
+            PREFILL_LANES
+        };
+        // past the scalar kernels' widest heads only the matrix cores' 512-wide build takes a prompt
+        let past_scalar = s.head_size > MAX_PAGED_WIDE_HEAD;
+        s.head_size != 0
+            && !(past_scalar
+                && (s.head_size != PAGED_HEAD_512 || self.prefill_cm(s, group).is_none()))
+            && s.head_size.is_multiple_of(lanes * PAGED_X)
+            && s.readable()
+            && s.kv_heads != 0
+            && heads.is_multiple_of(s.kv_heads)
+            && group <= MAX_PAGED_GROUP
+            && PAGED_TILE.is_multiple_of(s.block_size)
+            && s.block_size.is_multiple_of(PAGED_X)
+    }
+
+    pub(crate) fn prefill_cm(
+        &self,
+        s: CacheShape,
+        group: usize,
+    ) -> Option<(&crate::kit::Pipeline, usize)> {
         use crate::kernels::PrefillWidth as W;
         let (width, rows) = match s.head_size {
             h if h <= PREFILL_CM_MAX_HEAD => (W::Narrow, PREFILL_CM_ROWS),
@@ -4233,9 +4249,11 @@ impl Recorder<'_> {
         if !s.head_size.is_multiple_of(PREFILL_CM_HEAD_STEP) || group > rows {
             return None;
         }
-        Some((self.context.coop.as_ref()?.paged_prefill(s, width), rows))
+        Some((self.coop.as_ref()?.paged_prefill(s, width), rows))
     }
+}
 
+impl Recorder<'_> {
     // paged_decode_reduce's label: decode and prompt calls combine very different numbers of rows and chunks
     fn profile_reduce(&self, rows: usize, chunks: usize, head_size: usize) {
         self.profile_shape(

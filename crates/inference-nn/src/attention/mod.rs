@@ -534,6 +534,22 @@ impl Sdpa {
             {
                 return Ok(out);
             }
+            // wider heads and windows: the paged prompt kernels, over a cache of the call's own
+            if causal
+                && q.device().is_vulkan()
+                && sdpa_params.softcap.is_none_or(|x| x == 1.0)
+                && let Some(out) = inference_tensor::vulkan::paged_prompt_attn(
+                    &inference_tensor::vulkan::PagedPromptAttn {
+                        q,
+                        k,
+                        v,
+                        scale: sdpa_params.softmax_scale,
+                        window: sdpa_params.sliding_window,
+                    },
+                )?
+            {
+                return Ok(out);
+            }
             let fallback_mask = eager_attention_mask(
                 q.dim(2)?,
                 k.dim(2)?,
