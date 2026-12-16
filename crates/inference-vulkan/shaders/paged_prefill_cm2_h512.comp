@@ -4,4 +4,7 @@
 #define CM2_HS 512
 #define CM2_BR 32
 #define CM2_ALIAS_KV
+// unpadded V: 48 KB less the 8 KB workgroup matrices reserve holds the K tile and lists then (padded, V alone fills
+// it), and no slower on the 3090
+#define CM2_V_PAD 0
 #include "paged_prefill_cm2_main.glsl"

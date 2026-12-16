@@ -296,8 +296,7 @@ impl PipelineSpec {
         }
     }
 
-    /// With the driver's statistics captured where the device reports them, so
-    /// [`Pipeline::workgroups_a_unit`] can answer.
+    /// With the driver's statistics captured where the device reports them, for `Pipeline::workgroups_a_unit`.
     pub const fn resident(self) -> Self {
         Self {
             resident: true,

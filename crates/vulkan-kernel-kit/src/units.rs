@@ -19,6 +19,26 @@ const BUILT_IN_WORKGROUP_SIZE: u32 = 25;
 const OP_SDOT: u32 = 4450;
 const OP_SUDOT_ACC_SAT: u32 = 4455;
 const OP_TYPE_COOPERATIVE_MATRIX: u32 = 4456;
+const OP_TYPE_BOOL: u32 = 20;
+const OP_TYPE_VECTOR: u32 = 23;
+const OP_TYPE_MATRIX: u32 = 24;
+const OP_TYPE_ARRAY: u32 = 28;
+const OP_TYPE_STRUCT: u32 = 30;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_VARIABLE: u32 = 59;
+const STORAGE_WORKGROUP: u32 = 4;
+const OP_SPEC_CONSTANT_TRUE: u32 = 48;
+const OP_SPEC_CONSTANT_FALSE: u32 = 49;
+const OP_SPEC_CONSTANT_OP: u32 = 52;
+const OP_I_ADD: u32 = 128;
+const OP_I_SUB: u32 = 130;
+const OP_I_MUL: u32 = 132;
+const OP_U_DIV: u32 = 134;
+const OP_LOGICAL_NOT: u32 = 168;
+const OP_SELECT: u32 = 169;
+const OP_I_EQUAL: u32 = 170;
+const OP_U_GREATER_THAN: u32 = 172;
+const SCOPE_WORKGROUP: u32 = 2;
 const FP_ENCODING_BFLOAT16: u32 = 0;
 const FP_ENCODING_E4M3: u32 = 4214;
 const FP_ENCODING_E5M2: u32 = 4215;
@@ -220,6 +240,131 @@ pub(crate) fn workgroup_threads(code: &[u32], values: &[u32]) -> Option<u32> {
         (None, None) => return None,
     };
     ids.into_iter().map(value).product::<Option<u32>>()
+}
+
+/// A compute shader's shared memory, from its SPIR-V with `values` for specialization constants 0..
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SharedMemory {
+    /// Its workgroup variables' bytes, packed, as the validation layers count them (none where an array's length is
+    /// a specialization constant expression).
+    pub bytes: Option<u64>,
+    /// It declares workgroup-scope cooperative matrices (VK_NV_cooperative_matrix2), whose shared memory the driver
+    /// reserves out of the device's.
+    pub workgroup_matrices: bool,
+}
+
+pub(crate) fn shared_memory(code: &[u32], values: &[u32]) -> SharedMemory {
+    use std::collections::HashMap;
+    let mut spec_ids: HashMap<u32, u32> = HashMap::new();
+    let mut scalars: HashMap<u32, u32> = HashMap::new();
+    let mut types: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut pointers: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut variables: Vec<u32> = Vec::new();
+    let mut matrix_scopes: Vec<u32> = Vec::new();
+    let mut spec_ops: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut at = 5;
+    while at < code.len() {
+        let count = ((code[at] >> 16) as usize).max(1);
+        let op = code[at] & 0xffff;
+        let w = &code[at..(at + count).min(code.len())];
+        match op {
+            OP_DECORATE if w.len() >= 4 && w[2] == DECORATION_SPEC_ID => {
+                spec_ids.insert(w[1], w[3]);
+            }
+            OP_CONSTANT | OP_SPEC_CONSTANT if w.len() >= 4 => {
+                scalars.insert(w[2], w[3]);
+            }
+            OP_SPEC_CONSTANT_TRUE | OP_SPEC_CONSTANT_FALSE if w.len() >= 3 => {
+                scalars.insert(w[2], u32::from(op == OP_SPEC_CONSTANT_TRUE));
+            }
+            OP_SPEC_CONSTANT_OP if w.len() >= 4 => {
+                spec_ops.insert(w[2], w[3..].to_vec());
+            }
+            OP_TYPE_BOOL | OP_TYPE_INT | OP_TYPE_FLOAT | OP_TYPE_VECTOR | OP_TYPE_MATRIX
+            | OP_TYPE_ARRAY | OP_TYPE_STRUCT
+                if w.len() >= 2 =>
+            {
+                types.insert(w[1], w.to_vec());
+            }
+            OP_TYPE_COOPERATIVE_MATRIX if w.len() >= 4 => {
+                matrix_scopes.push(w[3]);
+            }
+            OP_TYPE_POINTER if w.len() >= 4 => {
+                pointers.insert(w[1], (w[2], w[3]));
+            }
+            OP_VARIABLE if w.len() >= 4 && w[3] == STORAGE_WORKGROUP => {
+                variables.push(w[1]);
+            }
+            _ => {}
+        }
+        at += count;
+    }
+    // a constant's value: a specialization constant's given or default, or the integer ops lengths are made of
+    fn evaluate(
+        id: u32,
+        spec_ids: &HashMap<u32, u32>,
+        scalars: &HashMap<u32, u32>,
+        spec_ops: &HashMap<u32, Vec<u32>>,
+        values: &[u32],
+    ) -> Option<u32> {
+        if let Some(v) = spec_ids
+            .get(&id)
+            .and_then(|&spec| values.get(spec as usize).copied())
+            .or_else(|| scalars.get(&id).copied())
+        {
+            return Some(v);
+        }
+        let ops = spec_ops.get(&id)?;
+        let arg = |i: usize| evaluate(*ops.get(i)?, spec_ids, scalars, spec_ops, values);
+        Some(match ops[0] {
+            OP_I_ADD => arg(1)?.wrapping_add(arg(2)?),
+            OP_I_SUB => arg(1)?.wrapping_sub(arg(2)?),
+            OP_I_MUL => arg(1)?.wrapping_mul(arg(2)?),
+            OP_U_DIV => arg(1)?.checked_div(arg(2)?)?,
+            OP_LOGICAL_NOT => u32::from(arg(1)? == 0),
+            OP_I_EQUAL => u32::from(arg(1)? == arg(2)?),
+            OP_U_GREATER_THAN => u32::from(arg(1)? > arg(2)?),
+            OP_SELECT => {
+                if arg(1)? != 0 {
+                    arg(2)?
+                } else {
+                    arg(3)?
+                }
+            }
+            _ => return None,
+        })
+    }
+    let value = |id: u32| evaluate(id, &spec_ids, &scalars, &spec_ops, values);
+    fn size(
+        id: u32,
+        types: &HashMap<u32, Vec<u32>>,
+        value: &dyn Fn(u32) -> Option<u32>,
+    ) -> Option<u64> {
+        let w = types.get(&id)?;
+        match w[0] & 0xffff {
+            OP_TYPE_BOOL => Some(4),
+            OP_TYPE_INT | OP_TYPE_FLOAT => Some(u64::from(*w.get(2)?) / 8),
+            OP_TYPE_VECTOR | OP_TYPE_MATRIX => {
+                Some(size(*w.get(2)?, types, value)? * u64::from(*w.get(3)?))
+            }
+            OP_TYPE_ARRAY => Some(size(*w.get(2)?, types, value)? * u64::from(value(*w.get(3)?)?)),
+            OP_TYPE_STRUCT => w[2..].iter().map(|&m| size(m, types, value)).sum(),
+            _ => None,
+        }
+    }
+    let bytes = variables
+        .iter()
+        .map(|&pointer| {
+            let &(_, pointee) = pointers.get(&pointer)?;
+            size(pointee, &types, &value)
+        })
+        .sum();
+    SharedMemory {
+        bytes,
+        workgroup_matrices: matrix_scopes
+            .iter()
+            .any(|&scope| value(scope) == Some(SCOPE_WORKGROUP)),
+    }
 }
 
 impl Unit {

@@ -33,10 +33,31 @@ const uint ELEMS = CM * CM / SUBGROUP;
 // a row's packed words in shared memory, BK blocks of 8 and a pad that spreads banks
 const uint PITCH = BK * 8 + 4;
 
+#if defined(WORDS_ALIAS) && (defined(UNPACK_BLOCK_WORDS) || defined(UNPACK_RAW_ROW))
+// lanes read a tile row's words for a step consecutively, unpacked from shared: a type's own words a row and their
+// places (UNPACK_RAW_ROW), or its BK blocks as contiguous whole words (the caller's: an even u16 offset, steps of whole
+// BK blocks in rows of an even count)
+#define RAW_A
+#ifdef UNPACK_RAW_ROW
+const uint ROW_WORDS = RAW_ROW_WORDS;
+#else
+const uint ROW_WORDS = BK * SUPER_U16 / 2;
+#endif
+#endif
+
 shared uint a_q[BM * PITCH];
 // a weight block's (scale, offset)
 shared vec2 a_c[BK * BM];
+#if defined(RAW_A) && defined(RAW_SHARES_TOKENS)
+// a step's raw weight words go in the token tile's memory, unpacked into a_q before the step's tokens are written
+shared uint b_q[BN * PITCH > BM * ROW_WORDS ? BN * PITCH : BM * ROW_WORDS];
+#define a_raw b_q
+#else
 shared uint b_q[BN * PITCH];
+#ifdef RAW_A
+shared uint a_raw[BM * ROW_WORDS];
+#endif
+#endif
 // a token block's (d, d * sum q)
 shared vec2 b_s[BK * BN];
 #ifndef NO_OFFSET
@@ -53,18 +74,8 @@ shared int lay_probe[CM * CM];
 // a thread's share of a step's weight and token blocks, read a step ahead so the reads overlap the products
 const uint A_LOADS = (BM * BK + THREADS - 1) / THREADS;
 const uint B_LOADS = (BN * BK + THREADS - 1) / THREADS;
-#if defined(WORDS_ALIAS) && (defined(UNPACK_BLOCK_WORDS) || defined(UNPACK_RAW_ROW))
-// lanes read a tile row's words for a step consecutively, unpacked from shared: a type's own words a row and their
-// places (UNPACK_RAW_ROW), or its BK blocks as contiguous whole words (the caller's: an even u16 offset, steps of whole
-// BK blocks in rows of an even count)
-#define RAW_A
-#ifdef UNPACK_RAW_ROW
-const uint ROW_WORDS = RAW_ROW_WORDS;
-#else
-const uint ROW_WORDS = BK * SUPER_U16 / 2;
-#endif
+#ifdef RAW_A
 const uint RAW_LOADS = (BM * ROW_WORDS + THREADS - 1) / THREADS;
-shared uint a_raw[BM * ROW_WORDS];
 uint pa_raw[RAW_LOADS];
 
 uint raw_word_at(uint w_matrix, uint row, uint k0, uint blocks, uint wi) {
@@ -248,6 +259,10 @@ void main() {
                 }
             }
         }
+#endif
+#if defined(RAW_A) && defined(RAW_SHARES_TOKENS)
+        // every thread has unpacked its raw words before the tokens overwrite them
+        barrier();
 #endif
         [[unroll]] for (uint l = 0; l < B_LOADS; l++) {
             uint i = t + l * THREADS;
