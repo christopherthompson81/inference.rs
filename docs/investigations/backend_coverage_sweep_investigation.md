@@ -460,3 +460,33 @@ dtype after the kernel (the GDN path never converted, which is why Qwen3.5 ran).
 Command: the Vulkan model matrix with `INFERENCE_OP_MATRIX_UPDATE=1`. Before: the 8 BF16/F16 rows of the two models
 (eager and paged) `error`. After: all 8 run within tolerance (BF16 1.3e-2 to 2.3e-2, F16 1.8e-3 to 2.4e-3), widened as
 Vulkan's other 16-bit rows; Nemotron-H's `cpu:index_add` gap stays (F32 too, a separate item).
+
+## Run 15 - 2026-12-16 07:04
+
+Question: the CUDA model matrix's GDN and hybrid errors: F32 GDN models (#1326), residual activations on GDN (#1309),
+paged hybrids at head sizes fattn lacks (#1328).
+
+Commands: the CUDA model matrix with `INFERENCE_OP_MATRIX_UPDATE=1` after each change; temporary prints at the paged
+prompt preflight and the gather check (removed); `inference quantize kld --resident` on Qwen3.5-0.8B Q8_0 against a base
+it wrote itself (10 chunks of 512), residual off and on, prompt and `--decode`.
+
+Raw findings, in the order the rows failed:
+- `prepare_recurrence_inputs_cuda only supports f16/bf16`, then `fused_decode_recurrence_cuda`: both kernels are
+  templates over the activation type; F32 instantiations (dtype code 2) close both eager F32 rows (Qwen3.5 3.6e-5,
+  Flash-Next 2.0e-4).
+- Every paged hybrid row (Qwen3.5, Nemotron-H, Falcon-H1, in all three dtypes, not only F32) then failed on `prompt KV
+  gather requires N bytes, exceeding its preflight workspace limit of 0 bytes`. Prints: admission saw the whole 40-token
+  prompt (query 40 of 40, no prefix attention, limit 0), and the layer gathered for query 8 over 40 keys. The step splits
+  a hybrid's prompt at its recurrent checkpoints (block boundaries, 32 here) after admission, so the second piece attends
+  over the first; where fattn can't take the layer (heads 16/32, or F32 at 64) that is a gather the preflight never
+  budgeted. Admission now counts a hybrid prompt longer than a block as needing prefix attention.
+- Flash-Next F32 paged: `fattn's paged kernels do not run this gathered attention`: QSA's gathered cells on CUDA ran only
+  through fattn, which takes no F32. A float cache now falls back to reading each row's kept cells out and SDPA over
+  them (quantized caches still need fattn).
+- After: both CUDA model-matrix gap lists empty (12 rows closed).
+- Residual activations, Qwen3.5-0.8B: before, the first step failed (issue); now prompt KLD 0.00106 and decode 0.00106
+  against the residual-off base (residual off: prompt 0.00000, decode 0.00135).
+- Not covered: the speculative GDN kernels (verify recurrence, commit, transition, gated RMSNorm) stay 16-bit; F32 or
+  residual activations with a drafter still refuse there.
+- Size: +0.06 MiB in libinferencenn; the baseline also gains the MXFP4 per-type library from #1351 (0.66 MiB), which
+  together passed the gate.

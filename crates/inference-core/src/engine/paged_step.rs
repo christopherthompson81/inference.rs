@@ -398,6 +398,7 @@ impl Engine {
             has_sliding_window,
             fa3_num_sm_by_layer,
             prompt_activation_bytes_per_token,
+            hybrid_recurrent,
         ) = {
             let pipeline = get_mut_arcmutex!(self.pipeline);
             let metadata = pipeline.get_metadata();
@@ -428,6 +429,7 @@ impl Engine {
                 metadata
                     .prompt_activation_bytes_per_token
                     .unwrap_or_default(),
+                pipeline.cache().is_hybrid(),
             )
         };
         let rejection = loop {
@@ -483,8 +485,13 @@ impl Engine {
             let has_donor_cache_layers = model_metadata
                 .as_deref()
                 .is_some_and(crate::paged_attention::plan::model_has_donor_paged_cache_layers);
+            // a hybrid's step splits a prompt at its recurrent checkpoints (block boundaries), and the later pieces
+            // attend over the earlier ones
+            let splits_at_checkpoints =
+                hybrid_recurrent && query_lens.iter().any(|&query| query > block_size);
             let requires_prefix_attention = has_noncausal_mm_context
                 || has_donor_cache_layers
+                || splits_at_checkpoints
                 || query_lens
                     .iter()
                     .zip(&full_context_lens)

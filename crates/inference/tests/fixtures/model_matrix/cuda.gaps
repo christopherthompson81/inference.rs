@@ -1,3 +1,2 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-qwen3_5_eager f32 error
-flash_next_eager f32 error
+

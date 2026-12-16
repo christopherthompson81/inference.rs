@@ -3040,7 +3040,14 @@ impl PagedAttention {
             })?;
             let q = rotate_for_quant(&query.transpose(1, 2)?, &opts, kv_quant::k_rotation)?;
             if !inference_fattn::supported_paged(&q, &kv, &opts)? {
-                inference_tensor::bail!("fattn's paged kernels do not run this gathered attention");
+                return self.attend_gathered_sdpa(
+                    query,
+                    &k_cache,
+                    &v_cache,
+                    compact_table,
+                    kept,
+                    sdpa_params,
+                );
             }
             rotate_for_quant(
                 &inference_fattn::flash_attn_paged(&q, &kv, &opts)?,
@@ -3054,6 +3061,64 @@ impl PagedAttention {
             let _ = call;
             inference_tensor::bail!("gathered attention runs on CUDA only")
         }
+    }
+
+    // where fattn takes neither the dtype nor the cache (F32): each row's kept cells read out and attended by SDPA
+    #[cfg(all(feature = "cuda", target_family = "unix"))]
+    fn attend_gathered_sdpa(
+        &self,
+        query: &Tensor,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        compact_table: &Tensor,
+        kept: &Tensor,
+        sdpa_params: &SdpaParams,
+    ) -> Result<Tensor> {
+        if !matches!(key_cache.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+            inference_tensor::bail!(
+                "gathered attention over a {:?} cache needs fattn",
+                key_cache.dtype()
+            );
+        }
+        let (rows, _, _, head_dim) = query.dims4()?;
+        let kv_lens = kept
+            .to_dtype(DType::U32)?
+            .to_vec1::<u32>()?
+            .into_iter()
+            .map(|len| len as usize)
+            .collect::<Vec<_>>();
+        let num_kv_tokens = checked_sequence_token_count(&kv_lens)?;
+        let cu_kv = cumulative_seqlens_from_lengths(&kv_lens, query.device())?;
+        let (k, v) = gather_kv_cache_for_layout(
+            key_cache,
+            value_cache,
+            self.cache_scales(key_cache),
+            compact_table,
+            &cu_kv,
+            num_kv_tokens,
+            head_dim,
+            query.dtype(),
+        )?;
+        let kv_heads = k.dim(1)?;
+        let k = unpack_gathered_kv(&k, &kv_lens, kv_heads, head_dim, query.device())?;
+        let v = unpack_gathered_kv(&v, &kv_lens, kv_heads, head_dim, query.device())?;
+        let max_kv = kv_lens.iter().copied().max().unwrap_or(0);
+        let mask = if kv_lens.iter().any(|&len| len != max_kv) {
+            prefix_gather_causal_mask(
+                &vec![1; rows],
+                &kv_lens,
+                None,
+                1,
+                max_kv,
+                None,
+                None,
+                query.dtype(),
+                query.device(),
+            )?
+        } else {
+            AttentionMask::None
+        };
+        Sdpa.run_attention(query, &k, &v, &mask, None, sdpa_params)
     }
 
     // Vulkan's: the kept cells gathered into a compact cache, then its paged decode kernel a row a sequence over them

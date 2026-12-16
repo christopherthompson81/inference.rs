@@ -111,7 +111,19 @@ extern "C" void gdn_prepare_recurrence(
     int num_k_heads, int num_v_heads, int head_k_dim, int head_v_dim,
     int tiled_v_heads, int dtype, int out_bf16, int64_t stream) {
   const cudaStream_t custream = (cudaStream_t)stream;
-  if (dtype == 0 && out_bf16) {
+  if (dtype == 2) {
+    if (out_bf16) {
+      launch_gdn_prepare_recurrence<float, __nv_bfloat16>(
+          mixed_qkv, b, a, a_log, dt_bias, q_out, k_out, v_out, g_out, beta_out,
+          batch_size, seq_len, token_stride, num_k_heads, num_v_heads,
+          head_k_dim, head_v_dim, tiled_v_heads, custream);
+    } else {
+      launch_gdn_prepare_recurrence<float, float>(
+          mixed_qkv, b, a, a_log, dt_bias, q_out, k_out, v_out, g_out, beta_out,
+          batch_size, seq_len, token_stride, num_k_heads, num_v_heads,
+          head_k_dim, head_v_dim, tiled_v_heads, custream);
+    }
+  } else if (dtype == 0 && out_bf16) {
     launch_gdn_prepare_recurrence<__half, __nv_bfloat16>(
         mixed_qkv, b, a, a_log, dt_bias, q_out, k_out, v_out, g_out, beta_out,
         batch_size, seq_len, token_stride, num_k_heads, num_v_heads,
@@ -1019,6 +1031,13 @@ extern "C" void gdn_decode_recurrence(
         num_v_heads, head_k_dim, head_v_dim, tiled_v_heads, b_batch_stride,
         b_head_stride, a_batch_stride, a_head_stride, slot_indices, kernel_kind,
         state_dtype, custream);
+  } else if (dtype == 2) {
+    dispatch_gdn_decode_recurrence(
+        (const float *)mixed_qkv, (const float *)b, (const float *)a, a_log,
+        dt_bias, state, (float *)output, batch_size, num_k_heads, num_v_heads,
+        head_k_dim, head_v_dim, tiled_v_heads, b_batch_stride, b_head_stride,
+        a_batch_stride, a_head_stride, slot_indices, kernel_kind, state_dtype,
+        custream);
   } else {
     dispatch_gdn_decode_recurrence(
         (const __nv_bfloat16 *)mixed_qkv, (const __nv_bfloat16 *)b,
