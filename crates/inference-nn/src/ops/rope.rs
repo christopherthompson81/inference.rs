@@ -43,9 +43,6 @@ pub fn try_cuda_qk_rms_norm_rope(
     }
 
     let (batch, q_heads, seq_len, head_dim) = q.dims4()?;
-    if seq_len == 1 && q.is_contiguous() && k.is_none_or(Tensor::is_contiguous) {
-        return Ok(None);
-    }
 
     let (k_heads, k_elem_count) = if let Some(k) = k {
         let (k_batch, k_heads, k_seq_len, k_head_dim) = k.dims4()?;
