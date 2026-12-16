@@ -92,11 +92,22 @@ ALONE='package(inference-sandbox) & test(rlimit_nproc_caps_processes)'
 narrowed() { if [[ -n $filter ]]; then echo "($1) & ($filter)"; else echo "$1"; fi; }
 NO_TESTS=(--no-tests=pass)
 cuda_pid= bindings_pid= size_pid= cuda_log= bindings_log= size_log= tiny=
+# each nextest run's failed tests, from the JUnit report nextest.toml has it write, named again at the end
+failures=$(mktemp)
+nextest() {
+    local profile=default status=0 args=("$@") i
+    for ((i = 0; i + 1 < ${#args[@]}; i++)); do [[ ${args[i]} == --profile ]] && profile=${args[i + 1]}; done
+    local report=target/nextest/$profile/junit.xml
+    rm -f -- "$report"
+    cargo nextest run "$@" || status=$?
+    if [[ $status -ne 0 && -f $report ]]; then scripts/junit_failures.py "$report" >> "$failures"; fi
+    return $status
+}
 cleanup() {
     if [[ -n $cuda_pid ]]; then kill "$cuda_pid" 2> /dev/null || true; fi
     if [[ -n $bindings_pid ]]; then kill "$bindings_pid" 2> /dev/null || true; fi
     if [[ -n $size_pid ]]; then kill "$size_pid" 2> /dev/null || true; fi
-    rm -rf "$cuda_log" "$bindings_log" "$size_log" "$tiny"
+    rm -rf "$cuda_log" "$bindings_log" "$size_log" "$tiny" "$failures"
 }
 # What the wheels bundle: the default model set, fat LTO, stripped, no host-specific codegen (build_wheels.py). Its
 # fat LTO runs mostly on one core under target/bundle's own lock, so it builds while the suites run.
@@ -116,11 +127,11 @@ if [[ $cuda -eq 1 ]]; then
         # The CUDA suite is GPU-bound, so it runs in the background while the CPU lint and tests use the cores.
         cargo nextest run --no-run --features cuda "${TEST_TARGETS[@]}"
         cuda_log=$(mktemp)
-        cargo nextest run --no-fail-fast "${NO_TESTS[@]}" --profile cuda --features cuda "${TEST_TARGETS[@]}" \
+        nextest --no-fail-fast "${NO_TESTS[@]}" --profile cuda --features cuda "${TEST_TARGETS[@]}" \
             -E "$(narrowed "not ($ALONE)")" > "$cuda_log" 2>&1 &
         cuda_pid=$!
     else
-        cargo nextest run --no-fail-fast "${NO_TESTS[@]}" --profile cuda --features cuda "${TEST_TARGETS[@]}" \
+        nextest --no-fail-fast "${NO_TESTS[@]}" --profile cuda --features cuda "${TEST_TARGETS[@]}" \
             -E "$(narrowed "all()")"
     fi
 fi
@@ -128,7 +139,7 @@ failed=0
 if [[ $metal -eq 1 ]]; then
     # Metal and the CPU suite share one chip, so this runs in series rather than beside them like the CUDA suite
     cargo "${CLIPPY[@]}" --features metal -- -D warnings || failed=1
-    cargo nextest run --no-fail-fast --profile metal --features metal "${TEST_TARGETS[@]}" || failed=1
+    nextest --no-fail-fast --profile metal --features metal "${TEST_TARGETS[@]}" || failed=1
 fi
 VULKAN_PACKAGES=(-p vulkan-kernel-kit -p inference-vulkan -p inference-tensor -p inference-paged-attn -p inference-nn -p inference-drafters -p inference)
 VULKAN_FEATURES=vulkan,vulkan-kernel-kit/device-tests
@@ -139,7 +150,7 @@ if [[ $vulkan -eq 1 ]]; then
         failed=1
     fi
     cargo clippy "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" --tests -- -D warnings || failed=1
-    cargo nextest run --no-fail-fast "${NO_TESTS[@]}" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
+    nextest --no-fail-fast "${NO_TESTS[@]}" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
         -E "$(narrowed 'package(inference-vulkan) | package(vulkan-kernel-kit) | test(vulkan)')" || failed=1
 fi
 if [[ $lint -eq 1 ]]; then
@@ -149,10 +160,10 @@ if [[ $tests -eq 1 ]]; then
     cargo nextest run --no-run "${TEST_TARGETS[@]}"
     start_size_build
     if [[ -n $cuda_pid ]]; then
-        cargo nextest run --no-fail-fast "${NO_TESTS[@]}" "${TEST_TARGETS[@]}" -E "$(narrowed "not ($ALONE)")" \
+        nextest --no-fail-fast "${NO_TESTS[@]}" "${TEST_TARGETS[@]}" -E "$(narrowed "not ($ALONE)")" \
             || failed=1
     else
-        cargo nextest run --no-fail-fast "${NO_TESTS[@]}" "${TEST_TARGETS[@]}" -E "$(narrowed "all()")" || failed=1
+        nextest --no-fail-fast "${NO_TESTS[@]}" "${TEST_TARGETS[@]}" -E "$(narrowed "all()")" || failed=1
     fi
     # nextest does not run doctests
     if [[ -z $filter ]]; then cargo test --workspace --no-fail-fast --doc || failed=1; fi
@@ -234,10 +245,14 @@ if [[ -n $cuda_pid ]]; then
     echo "---- CUDA suite ----"
     cat "$cuda_log"
     # Last and alone: it counts every process the user runs, the lint and binding tests above included.
-    cargo nextest run --no-fail-fast "${NO_TESTS[@]}" --profile cuda --features cuda "${TEST_TARGETS[@]}" \
+    nextest --no-fail-fast "${NO_TESTS[@]}" --profile cuda --features cuda "${TEST_TARGETS[@]}" \
         -E "$(narrowed "$ALONE")" || failed=1
 fi
 cuda_pid= bindings_pid=
+if [[ -s $failures ]]; then
+    echo "---- failed tests ----"
+    sort -u "$failures"
+fi
 builds=$((lint + tests + cuda + metal + vulkan + slim + docs + bindings))
 # A failed run records nothing (a replay would rebuild what failed) and deletes only what live units no longer read:
 # renamed codegen units' split debug info and older incremental sessions, which need no replay to find.
