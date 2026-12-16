@@ -160,6 +160,8 @@ pub struct Case {
     pub run: Run,
     /// The largest RMS error of a row over its RMS this case allows in place of its dtype's.
     pub tolerance: Option<f32>,
+    /// Per dtype, in place of `tolerance`.
+    pub dtype_tolerances: Vec<(DType, f32)>,
     /// Whether the op is a conversion, so conversion kernels are its own and not a widening around it.
     pub converts: bool,
 }
@@ -174,6 +176,7 @@ impl Case {
             dtypes: FLOATS,
             run: Arc::new(run),
             tolerance: None,
+            dtype_tolerances: Vec::new(),
             converts: false,
         }
     }
@@ -183,6 +186,20 @@ impl Case {
             tolerance: Some(tolerance),
             ..self
         }
+    }
+
+    pub fn with_dtype_tolerance(mut self, dtype: DType, tolerance: f32) -> Self {
+        self.dtype_tolerances.push((dtype, tolerance));
+        self
+    }
+
+    fn tolerance_for(&self, dtype: DType) -> f32 {
+        self.dtype_tolerances
+            .iter()
+            .find(|(d, _)| *d == dtype)
+            .map(|(_, t)| *t)
+            .or(self.tolerance)
+            .unwrap_or_else(|| tolerance(dtype))
     }
 
     pub fn converting(self) -> Self {
@@ -374,7 +391,7 @@ fn run_one(
         Ok(Ok(out)) => match error(&out, &reference) {
             Ok(err) => {
                 entry.measured = Some(err);
-                if err > case.tolerance.unwrap_or(tolerance(dtype)) || err.is_nan() {
+                if err > case.tolerance_for(dtype) || err.is_nan() {
                     entry.off = Some(err);
                 }
             }

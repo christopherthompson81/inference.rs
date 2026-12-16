@@ -64,12 +64,12 @@ const SPLIT_LOGPROB_TOLERANCE: f32 = 5e-3;
 
 // how the checkpoint stores MLA's kv_b: HF's one projection, or the per-head key and value halves GGUFs carry
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     FusedKvB,
     SplitKvB,
 }
 
-const KIND: Kind = Kind::FusedKvB;
+pub(crate) const KIND: Kind = Kind::FusedKvB;
 
 // (name, shape, all ones / random)
 #[derive(Clone, Copy)]
@@ -201,7 +201,7 @@ fn weight_shapes() -> Vec<(String, Vec<usize>, Init)> {
     shapes
 }
 
-fn checkpoint(kind: Kind) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn checkpoint(kind: Kind) -> anyhow::Result<tempfile::TempDir> {
     let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED);
     let normal = Normal::new(0f32, WEIGHT_STD)?;
     let mut weights = HashMap::new();

@@ -1,0 +1,14 @@
+# case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+qwen3_5_paged f32 error
+qwen3_5_paged bf16 error
+qwen3_5_paged f16 error
+flash_next_paged f32 error
+flash_next_paged f16 error
+nemotron_h_paged f32 error
+nemotron_h_paged bf16 error
+nemotron_h_paged f16 error
+kimi_linear_paged f16 error
+falcon_h1_paged f32 error
+falcon_h1_paged bf16 error
+falcon_h1_paged f16 error
+ernie4_5_moe_paged f16 error

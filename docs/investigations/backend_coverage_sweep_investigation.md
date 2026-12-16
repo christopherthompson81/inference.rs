@@ -223,3 +223,54 @@ dequantized cache (a host q-bit quantizer, which `kv_quant` lacks; it has NVFP4'
 
 Lists: CPU paged 72 (every non-dense type refused), CUDA paged none, Vulkan paged 60 (F8 refused, 16-bit widening).
 `--lint --tests` 3566/3566, `--lint --vulkan` 190/190, CUDA op matrix 4/4.
+
+## Run 7 - 2026-12-15 18:46
+
+Slice 4, whole models (`crates/inference/tests/integration/model_matrix.rs`): each architecture's tiny random-weight
+checkpoint (Llama, Gemma 3, Qwen3.5, Qwen3.8-Flash-Next dense, Nemotron-H, Kimi Linear, Falcon-H1, ERNIE 4.5 MoE),
+loaded through the SDK on a backend in F32, BF16 and F16, eager and paged, scoring a 40-token prompt through one
+prefill (row 0) and through decode steps from token 32 (row 1); log-probs centred (the shared -ln V dropped).
+Reference: the CPU, F32, eager. The sparse Flash-Next fixture accepts 11 tokens, left out.
+
+Tolerance: a random tiny model amplifies rounding by its own measure (CPU BF16 alone: Gemma 3 7.8e-3, Llama 1.8e-2,
+Kimi 0.16, Flash-Next 0.30), so no per-dtype constant fits. Each case is held to 2x the CPU's eager error for its model
+and dtype, F32 to 2x the CPU's F16 error (Vulkan's F32 multiplies f16 operands on matrix cores). The harness gained
+`Case::with_dtype_tolerance`. The CPU column is then the baseline (its eager list holds only errors); CPU paged stays
+within 2x eager everywhere. Paged lists apart, by `paged_attn_supported_on` as in the nn matrix.
+
+Errors hide behind "The model failed to process the request."; loads use `with_logging()` so the engine logs the
+cause (`error response: ...`). Findings:
+
+CUDA
+- Qwen3.5 and Flash-Next in F32: `prepare_recurrence_inputs_cuda only supports f16/bf16, got F32` (eager and paged).
+- F16 Flash-Next, Kimi Linear, ERNIE 4.5 MoE: `the model's logits are not finite` (eager and paged). CPU and Vulkan
+  F16 run them (CPU F16 errors 2.0e-2, 4.5e-3, 6.1e-3).
+- Paged, every hybrid model (Qwen3.5, Nemotron-H, Falcon-H1) in every dtype it otherwise runs: `prompt KV gather
+  requires 17792-33024 bytes, exceeding its preflight workspace limit of 0 bytes`, on the first request after load.
+  Eager runs them. Unknown yet whether a real-size load sets the limit; first suspect the SDK path's planning.
+
+Vulkan
+- Nemotron-H and Falcon-H1 in BF16/F16 (eager and paged): `copy_rows takes 1 rows of a F32 [1, 544, 4] into BF16
+  [9, 544, 4]`: an F32 conv-state row into a 16-bit state pool.
+- Kimi Linear paged, every dtype: `paged decode of 2 heads over 2 kv heads, head size 80, context 512 (8 chunks)`
+  (the paged decode refuses head 80).
+- Host round trips a real model takes: Gemma 3 `cmp, where_cond` (every dtype), Flash-Next `index_select` (16-bit;
+  paged adds `add, affine, try_clone` in every dtype), Nemotron-H `index_add`, Kimi Linear `argsort,
+  rwkv7-state-write, scatter_add_set`, Falcon-H1 `selective-scan-cpu-slots` (F32; its 16-bit runs fail first).
+- 16-bit widening on every model (#1319).
+- Errors within 2x the CPU's elsewhere: Vulkan F32 1.6e-3 to 6.5e-3 (f16 matrix-core products), BF16 and F16 at the
+  CPU's level.
+
+CPU: no gaps, eager or paged.
+
+Break probe: Vulkan's `rms_norm` output x1.01 fails 11 F32/F16 entries over seven models; BF16 slips through (2x a
+BF16 error of up to 0.3 is wide). Reverted.
+
+Suites: `--lint --tests` 3567/3567; CUDA op and model matrices 6/6; `--lint --vulkan` failed one test once (190/191)
+and passed in six reruns; the failing run's output wasn't kept, so the test is unidentified. The Vulkan model matrix
+alone passed five of five.
+
+Follow-up on CUDA's paged hybrid failure: the tiny fixtures' heads are 32 (Qwen3.5) and 16 (Nemotron-H, Falcon-H1),
+sizes fattn lacks. With Qwen3.5 at head 64 (its graph fixture's) the paged runs score natively (BF16 2.7e-2, F16
+3.8e-3, the eager level). So a hybrid model whose head size fattn lacks gathers its prompt's KV, which the CUDA prompt
+admission's preflight never budgets (limit 0). Real hybrids at 64-256 don't reach it.

@@ -36,6 +36,7 @@ mod llava_tiny;
 mod local_attention_tiny;
 mod mamba_tiny;
 mod meralion2_tiny;
+mod model_matrix;
 mod nemotron3_diarization_tiny;
 mod nemotron_h_tiny;
 mod nemotron_omni_tiny;
