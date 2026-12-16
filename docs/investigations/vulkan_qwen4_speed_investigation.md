@@ -3056,3 +3056,68 @@ deferred host operations cover ray tracing only; `VK_NV_disk_cache_utils` is lis
 Options: wait at teardown until `[vkrt]_Analysis`'s CPU time (`/proc/self/task/*/stat`) stops moving; skip device
 teardown at process exit; or pipeline binaries (`VK_KHR_pipeline_binary`, untested whether they leave the driver
 anything to analyze).
+
+## Run 117 - 2026-12-16 09:07
+
+Question (#1218): why the exit-time heap corruption still happens with #1349's wait for the driver's analysis threads.
+
+Setup: full `scripts/local_ci.sh --vulkan`, now with glibc's checking malloc preloaded for the suite
+(`LD_PRELOAD=libc_malloc_debug.so.0 MALLOC_CHECK_=3`). Plain, it aborted `flash_next_vulkan_kv_on_host_decodes_as_in_vram`
+in 2 of 2 runs (once without the checker, once with). With `INFERENCE_VULKAN_NO_INT8_CM=1 INFERENCE_VULKAN_NO_CM2=1`
+every run aborts at exit, in that test and `vulkan_matrix_core_paged_prefill_matches_each_row_scored_alone`; alone
+(3 tries each) neither does: it takes the suite's contention, which keeps the driver compiling at exit.
+
+Cores:
+- With the wait: the abort lands inside it (main thread sleeping in `wait_for_driver_analysis`, nothing destroyed
+  yet), on `[vkrt]_Analysis` in `libnvidia-gpucomp` (`corrupted double-linked list`). glibc's exit-handler lists in
+  the core (pointers demangled with the TCB guard): ~9,000 handlers in 293 lists, nearly all the driver's; three
+  `libnvidia-gpucomp` handlers were registered after ours (`stop_work_for_exit`) and had already run. The
+  compiler's lazily registered destructors run before our handler, then the wait keeps the process alive while the
+  analysis thread compiles against freed state.
+- Without the wait: the main thread in our `destroy_pipeline_layout` beside the analysis thread
+  (`free(): invalid pointer`), the original race.
+- With no teardown at exit: the main thread in `libGLX_nvidia`'s own destructor (from `_dl_fini`) closing the device,
+  the analysis thread aborting beside it. The driver tears itself down under its own thread.
+
+Validation layer (`VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`, the test alone, builds made serial): no threading
+errors. Four pipelines declare more shared memory than allowed (`mul_mmq_cm_q5_k` 72704, `mul_mmq_cm_q8_0` 63488,
+`paged_prefill_cm2_h512` and `_quant` 43140 against 40960 after the cooperative-matrix reserve). Not the cause:
+turning their paths off made the abort more frequent (above), and the first sighting predates all four.
+
+A/B, 3 full runs each with int8 CM and cm2 off (runs aborting, flash_next / paged prefill):
+
+| variant | flash_next | paged prefill |
+|---|---|---|
+| master (wait at exit) | 3 | 3 |
+| wait for the analysis threads after load, before registering the exit handler (~50 ms, idle) | 1 | 3 |
+| no wait at exit | 2 | 0 |
+| no teardown at exit | 1 | 0 |
+| exit handler registered again whenever the engine goes idle | 0 | 2 |
+
+Reading: the analysis thread is idle after load and busy again by the end (the driver's own background work; every
+pipeline is built at load). Whatever tears down under it (our destroys, the compiler's late-registered destructors,
+the driver's library destructors) corrupts the heap. Waiting helps only when our handler runs before the driver's;
+when it runs after (no engine to re-register it), the wait only lengthens the exposure.
+
+## Run 118 - 2026-12-16 09:28
+
+Question (#1218): does shutting the device down from a main-thread TLS destructor, which glibc runs at `exit()` before
+any exit handler, keep the driver's late-registered handlers from running first?
+
+Change: a `thread_local!` guard on the main thread, touched by an `.init_array` constructor, whose drop runs the
+Vulkan shutdown (wait for the analysis threads, then destroy); the `atexit` handler stays as the fallback for an exit
+from another thread, both behind one `Once`.
+
+Result, full `scripts/local_ci.sh --vulkan` runs (runs with an abort at exit):
+- int8 CM and cm2 off, with the checking malloc: 0 of 3 at exit (master: 3 of 3, both tests each time). One run lost
+  `vulkan_gdn_recurrence_advances_a_pool_row_in_place` at 0.5 s, mid-test, to `double free or corruption (out)` in
+  `libGLX_nvidia`'s constructor during `dlopen` (`call_init`): the driver's `free` there reached libc's
+  `__libc_free` directly, not the preloaded checker's, an artifact of the preload. So the checker does not go into
+  `local_ci.sh`.
+- int8 CM and cm2 off, no preload: 0 of 3.
+- defaults: 0 of 2 (192 of 192 passed).
+
+For the next occurrence, `local_ci.sh` now saves every thread's stack (gdb over the core, ~2 s) of each core this
+checkout's test binaries dumped during the run, to `target/nextest/cores/`, while the binary still matches it.
+systemd's own trace (`coredumpctl info`) stops after two threads, unsymbolized, and a rebuilt binary turns every
+frame of an older core into `??`.
