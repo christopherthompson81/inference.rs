@@ -1,7 +1,7 @@
 //! The op matrix (`inference_tensor::op_matrix`) over the layers models build: each GGUF weight type the quantizer
 //! writes, built as the GGUF loader builds it, at decode, verify and prompt row counts, against the dense product of
-//! its dequantized weight; and each type's gated expert stacks, read from a GGUF as a MoE layer reads them, against
-//! the routed products of the dequantized stacks.
+//! its dequantized weight; and each type's gated expert stacks, read from a GGUF as a MoE layer reads them, and
+//! unquantized ones from a checkpoint in the dtype under test, against the routed products of the dequantized stacks.
 
 use std::io::Write;
 use std::sync::Arc;
@@ -240,12 +240,12 @@ fn routes(tokens: usize, i: &inference_tensor::op_matrix::Inputs) -> Result<(Ten
 
 // the routed SwiGLU over the dequantized stacks, in F32
 fn routed_reference(
-    file: &ExpertFile,
+    dense: &[Tensor],
     x: &Tensor,
     ids: &Tensor,
     weights: &Tensor,
 ) -> Result<Tensor> {
-    let [gate, up, down] = [&file.dense[0], &file.dense[1], &file.dense[2]];
+    let [gate, up, down] = [&dense[0], &dense[1], &dense[2]];
     let tokens = ids.dim(0)?;
     let (ids, weights) = (
         ids.to_vec2::<u32>()?,
@@ -281,7 +281,7 @@ fn expert_cases() -> Vec<Case> {
                         let x = i.x(&[1, tokens, HIDDEN], ACTIVATION_SEED)?;
                         let (ids, weights) = routes(tokens, i)?;
                         if i.is_reference() {
-                            return routed_reference(&file, &x, &ids, &weights);
+                            return routed_reference(&file.dense, &x, &ids, &weights);
                         }
                         experts(file.file.path(), &SHAPE, i.device(), i.dtype())?
                             .forward(&x, weights, &ids)
@@ -294,10 +294,88 @@ fn expert_cases() -> Vec<Case> {
     cases
 }
 
+// the stacks in the dtype under test, one tensor an expert and projection as a checkpoint holds them
+fn dense_stacks(i: &inference_tensor::op_matrix::Inputs) -> Result<Vec<Tensor>> {
+    SHAPE
+        .stacks()
+        .iter()
+        .enumerate()
+        .map(|(n, &(_, _, rows, cols))| {
+            i.tensor(
+                spread(EXPERTS * rows * cols, WEIGHT_SEED + n as u64),
+                &[EXPERTS, rows, cols],
+            )
+        })
+        .collect()
+}
+
+fn dense_experts(i: &inference_tensor::op_matrix::Inputs) -> Result<MoEExperts> {
+    let mut tensors = std::collections::HashMap::new();
+    for (stack, &(_, name, _, _)) in dense_stacks(i)?.iter().zip(&SHAPE.stacks()) {
+        for e in 0..EXPERTS {
+            let weight = stack.get(e)?.to_dtype(i.dtype())?.to_device(&Device::Cpu)?;
+            tensors.insert(format!("experts.{e}.{name}.weight"), weight);
+        }
+    }
+    let file = tempfile::Builder::new().suffix(".safetensors").tempfile()?;
+    inference_tensor::safetensors::save(&tensors, file.path())?;
+    // SAFETY: the file is ours and stays unchanged while mapped
+    let vb = unsafe {
+        inference_quant::ShardedSafeTensors::sharded(
+            &[file.path()],
+            i.dtype(),
+            i.device(),
+            None,
+            Arc::new(|_| true),
+        )?
+    };
+    let comm = Arc::new(inference_quant::Comm::from_device(
+        inference_quant::Id::new(),
+        i.device(),
+        0,
+        1,
+    )?);
+    let cfg = MoEExpertsConfig {
+        num_experts: EXPERTS,
+        num_experts_per_tok: TOP_K,
+        hidden_size: HIDDEN,
+        moe_intermediate_size: INTERMEDIATE,
+        expert_proj_names: ExpertProjNames::DEFAULT,
+        gated: true,
+    };
+    MoEExperts::new(
+        &cfg,
+        vb,
+        i.device().clone(),
+        &comm,
+        false,
+        &None,
+        Activation::Silu,
+    )
+}
+
+// unquantized experts, as a checkpoint in the model's dtype loads them (each device's grouped kernels for F16 and BF16)
+fn dense_expert_cases() -> Vec<Case> {
+    TOKENS
+        .into_iter()
+        .map(|tokens| {
+            Case::new(format!("experts_dense_{tokens}_tokens"), move |i| {
+                let x = i.x(&[1, tokens, HIDDEN], ACTIVATION_SEED)?;
+                let (ids, weights) = routes(tokens, i)?;
+                if i.is_reference() {
+                    return routed_reference(&dense_stacks(i)?, &x, &ids, &weights);
+                }
+                dense_experts(i)?.forward(&x, weights, &ids)
+            })
+        })
+        .collect()
+}
+
 fn all() -> Vec<Case> {
     [
         quantized_cases(),
         expert_cases(),
+        dense_expert_cases(),
         attention::attention_cases(),
     ]
     .concat()

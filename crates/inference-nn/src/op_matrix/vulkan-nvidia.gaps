@@ -735,6 +735,16 @@ experts_iq2kl_70_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen
 experts_iq2kl_200_tokens f32 cpu:moe_experts_mapped_cpu
 experts_iq2kl_200_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
 experts_iq2kl_200_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
+experts_dense_1_tokens bf16 widened:convert_bf16
+experts_dense_1_tokens f16 widened:convert_f16,widen_f16
+experts_dense_3_tokens bf16 widened:convert_bf16
+experts_dense_3_tokens f16 widened:convert_f16,widen_f16
+experts_dense_8_tokens bf16 widened:convert_bf16
+experts_dense_8_tokens f16 widened:convert_f16,widen_f16
+experts_dense_70_tokens bf16 widened:convert_bf16
+experts_dense_70_tokens f16 widened:convert_f16,widen_f16
+experts_dense_200_tokens bf16 widened:convert_bf16
+experts_dense_200_tokens f16 widened:convert_f16,widen_f16
 attn_prompt_d64_g4 bf16 off widened:convert_bf16
 attn_prompt_d64_g4 f16 widened:convert_f16,widen_f16
 attn_decode_d64_g4 bf16 off widened:convert_bf16
