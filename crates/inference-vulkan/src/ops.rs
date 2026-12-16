@@ -4520,6 +4520,14 @@ impl Recorder<'_> {
 
 pub(crate) const FLASH_BINDINGS: usize = 5;
 pub(crate) const FLASH_PUSH_BYTES: u32 = 16 * 4;
+pub(crate) const FLASH_SPLIT_PUSH_BYTES: u32 = 14 * 4;
+// flash_decode_split: the query vec4s and heads a workgroup holds, the workgroups a call aims for (its chunks sized to
+// fill them), and the step a chunk's keys are counted in
+const FLASH_SPLIT_Q4: usize = 512;
+const FLASH_SPLIT_MAX_SLICE: usize = 32;
+const FLASH_SPLIT_WORKGROUPS: usize = 1024;
+const FLASH_SPLIT_KEY_STEP: usize = 32;
+const FLASH_DECODE_MAX_HEAD: usize = 512;
 pub(crate) const BIASED_DECODE_PUSH_BYTES: u32 = 13 * 4;
 // flash_attn.comp's rows a workgroup, widest head and vec4 width
 const FLASH_ROWS: usize = 128;
@@ -4546,15 +4554,30 @@ pub struct FlashAttn<'a> {
     pub v: At<'a>,
     pub mask: Option<At<'a>>,
     pub out: &'a Arc<Buffer>,
+    /// `q`, `k` and `v` as this 16-bit float (one position only), or f32; `out` is f32 either way.
+    pub half: Option<crate::Half>,
 }
 
 impl FlashAttn<'_> {
     /// Whether the kernel takes this shape.
     pub fn supports(heads: usize, kv_heads: usize, head_size: usize) -> bool {
+        head_size <= FLASH_MAX_HEAD && Self::supports_decode(heads, kv_heads, head_size)
+    }
+
+    fn shape_supported(&self) -> bool {
+        if self.positions == 1 {
+            Self::supports_decode(self.heads, self.kv_heads, self.head_size)
+        } else {
+            Self::supports(self.heads, self.kv_heads, self.head_size)
+        }
+    }
+
+    /// Whether the kernel takes this shape at one position (decode), which reads wider heads.
+    pub fn supports_decode(heads: usize, kv_heads: usize, head_size: usize) -> bool {
         kv_heads > 0
             && heads.is_multiple_of(kv_heads)
             && head_size > 0
-            && head_size <= FLASH_MAX_HEAD
+            && head_size <= FLASH_DECODE_MAX_HEAD
             && head_size.is_multiple_of(FLASH_VEC)
     }
 
@@ -4600,6 +4623,76 @@ pub struct BiasedDecode<'a> {
 }
 
 impl Recorder<'_> {
+    // one position a head over chunks of the keys, then paged_decode_reduce's combine
+    fn flash_decode_split(&self, op: &FlashAttn<'_>) -> Result<()> {
+        let group = op.heads / op.kv_heads;
+        let head4 = op.head_size / FLASH_VEC;
+        // the most query heads of a kv head a workgroup holds: a divisor of the group
+        let slice = (1..=group.min(FLASH_SPLIT_MAX_SLICE))
+            .rev()
+            .find(|s| group.is_multiple_of(*s) && s * head4 <= FLASH_SPLIT_Q4)
+            .unwrap_or(1);
+        let columns = op.kv_heads * (group / slice);
+        let chunk = (op.keys * columns * op.batch)
+            .div_ceil(FLASH_SPLIT_WORKGROUPS)
+            .next_multiple_of(FLASH_SPLIT_KEY_STEP);
+        let chunks = op.keys.div_ceil(chunk).max(1);
+        let rows = op.batch * op.heads;
+        let partials = Arc::new(Buffer::new(
+            self.context.device(),
+            rows * chunks * (op.head_size + 2) * 4,
+        )?);
+        let mut bytes = words(&[op.keys, op.heads, op.kv_heads, head4])?;
+        bytes.extend_from_slice(&op.scale.to_bits().to_le_bytes());
+        bytes.extend(words(&[
+            op.q.1 / FLASH_VEC,
+            op.k.1 / FLASH_VEC,
+            op.v.1 / FLASH_VEC,
+            op.mask.map_or(0, |m| m.1),
+            usize::from(op.mask.is_some()),
+            chunks,
+            chunk,
+            slice,
+            group / slice,
+        ])?);
+        // without a mask the queries stand in for its binding, never read
+        let mask = op.mask.map_or(op.q.0, |m| m.0);
+        let kernels = &self.context.kernels;
+        let pipeline = match op.half {
+            None => &kernels.flash_decode_split,
+            Some(crate::Half::Bf16) => &kernels.flash_decode_split_bf16,
+            Some(crate::Half::F16) => &kernels.flash_decode_split_f16,
+        };
+        pipeline.dispatch(
+            self,
+            &[
+                op.q.0.buffer,
+                op.k.0.buffer,
+                op.v.0.buffer,
+                mask.buffer,
+                partials.buffer,
+            ],
+            &bytes,
+            [columns as u32, chunks as u32, op.batch as u32],
+        );
+        kernels.paged_decode_reduce.dispatch(
+            self,
+            &[partials.buffer, op.out.buffer, partials.buffer],
+            &words(&[op.head_size, chunks, 0, 0, op.heads, 0, 0])?,
+            [
+                rows as u32,
+                op.head_size.div_ceil(PAGED_REDUCE_THREADS) as u32,
+                1,
+            ],
+        );
+        self.add_work((2 * rows * op.keys * op.head_size) as u64);
+        for buffer in [op.q.0, op.k.0, op.v.0, mask, op.out] {
+            self.retain(buffer.clone());
+        }
+        self.retain(partials);
+        Ok(())
+    }
+
     pub fn biased_decode(&self, op: &BiasedDecode<'_>) -> Result<()> {
         let vec4 = |at: usize| at.is_multiple_of(FLASH_VEC);
         if !FlashAttn::supports(op.heads, op.kv_heads, op.head_size)
@@ -4651,9 +4744,10 @@ impl Recorder<'_> {
 impl Recorder<'_> {
     pub fn flash_attn(&self, op: &FlashAttn<'_>) -> Result<()> {
         let vec4 = |at: usize| at.is_multiple_of(FLASH_VEC);
-        if !FlashAttn::supports(op.heads, op.kv_heads, op.head_size)
+        if !op.shape_supported()
             || (op.causal && op.keys < op.positions)
             || op.first + op.count > op.positions
+            || (op.half.is_some() && op.positions != 1)
             || ![op.q.1, op.k.1, op.v.1].into_iter().all(vec4)
         {
             return Err(Error::Invalid(format!(
@@ -4663,6 +4757,9 @@ impl Recorder<'_> {
         }
         if op.count == 0 || op.batch == 0 {
             return Ok(());
+        }
+        if op.positions == 1 {
+            return self.flash_decode_split(op);
         }
         let (row_heads, row_positions) = op.rows();
         let chunks = op.heads / op.kv_heads / row_heads;
@@ -4689,15 +4786,7 @@ impl Recorder<'_> {
         // without a mask the queries stand in for its binding, never read
         let mask = op.mask.map_or(op.q.0, |m| m.0);
         let buffers = [op.q.0, op.k.0, op.v.0, mask, op.out];
-        if op.positions == 1 {
-            // one query a head: a workgroup a head, its subgroups splitting the keys
-            self.context.kernels.flash_decode.dispatch(
-                self,
-                &buffers.map(|b| b.buffer),
-                &bytes,
-                [op.heads as u32, 1, op.batch as u32],
-            );
-        } else if let Some(pipeline) = self.flash_attn_cm(op) {
+        if let Some(pipeline) = self.flash_attn_cm(op) {
             let group = op.heads / op.kv_heads;
             pipeline.dispatch(
                 self,

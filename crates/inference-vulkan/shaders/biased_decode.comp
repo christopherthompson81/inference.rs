@@ -1,5 +1,5 @@
 #version 450
-// flash_decode.comp at the cache's last position over the cache read in place (each kv head `kv_head_stride` vec4s
+// Attention at the cache's last position over the cache read in place (each kv head `kv_head_stride` vec4s
 // apart, a key a row of the head's vec4s), with a relative bias of every head's own: a row of `extent + 1` floats a
 // (batch, head), the bias at distances 0..extent (none past them), then the head's sink, a logit of its own with a zero
 // value; keys `window` or more back are hidden. A workgroup a query head, its subgroups splitting the keys, an online

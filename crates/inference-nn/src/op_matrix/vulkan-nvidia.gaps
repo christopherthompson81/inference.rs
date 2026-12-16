@@ -774,7 +774,7 @@ experts_dense_200_tokens f16 widened:convert_f16,widen_f16
 attn_prompt_d64_g4 bf16 widened:convert_bf16
 attn_prompt_d64_g4 f16 widened:convert_f16,widen_f16
 attn_decode_d64_g4 bf16 widened:convert_bf16
-attn_decode_d64_g4 f16 widened:convert_f16,widen_f16
+attn_decode_d64_g4 f16 widened:convert_f16
 attn_verify_d64_g4 bf16 widened:convert_bf16
 attn_verify_d64_g4 f16 widened:convert_f16,widen_f16
 attn_bidirectional_d64_g4 bf16 widened:convert_bf16
@@ -782,7 +782,7 @@ attn_bidirectional_d64_g4 f16 widened:convert_f16,widen_f16
 attn_prompt_d128_g4 bf16 widened:convert_bf16
 attn_prompt_d128_g4 f16 widened:convert_f16,widen_f16
 attn_decode_d128_g4 bf16 widened:convert_bf16
-attn_decode_d128_g4 f16 widened:convert_f16,widen_f16
+attn_decode_d128_g4 f16 widened:convert_f16
 attn_verify_d128_g4 bf16 widened:convert_bf16
 attn_verify_d128_g4 f16 widened:convert_f16,widen_f16
 attn_bidirectional_d128_g4 bf16 widened:convert_bf16
@@ -790,7 +790,7 @@ attn_bidirectional_d128_g4 f16 widened:convert_f16,widen_f16
 attn_prompt_d256_g4 bf16 widened:convert_bf16
 attn_prompt_d256_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
 attn_decode_d256_g4 bf16 widened:convert_bf16
-attn_decode_d256_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
+attn_decode_d256_g4 f16 widened:convert_f16
 attn_verify_d256_g4 bf16 widened:convert_bf16
 attn_verify_d256_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
 attn_bidirectional_d256_g4 bf16 widened:convert_bf16
@@ -798,7 +798,7 @@ attn_bidirectional_d256_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
 attn_prompt_d512_g4 bf16 widened:convert_bf16
 attn_prompt_d512_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
 attn_decode_d512_g4 bf16 widened:convert_bf16
-attn_decode_d512_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
+attn_decode_d512_g4 f16 widened:convert_f16
 attn_verify_d512_g4 bf16 widened:convert_bf16
 attn_verify_d512_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
 attn_bidirectional_d512_g4 bf16 widened:convert_bf16
@@ -806,15 +806,15 @@ attn_bidirectional_d512_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
 attn_prompt_d128_g1 bf16 widened:convert_bf16
 attn_prompt_d128_g1 f16 widened:convert_f16,widen_f16
 attn_decode_d128_g1 bf16 widened:convert_bf16
-attn_decode_d128_g1 f16 widened:convert_f16,widen_f16
+attn_decode_d128_g1 f16 widened:convert_f16
 attn_prompt_d128_g8 bf16 widened:convert_bf16
 attn_prompt_d128_g8 f16 widened:convert_f16,widen_f16
 attn_decode_d128_g8 bf16 widened:convert_bf16
-attn_decode_d128_g8 f16 widened:convert_f16,widen_f16
+attn_decode_d128_g8 f16 widened:convert_f16
 attn_window_prompt_d256_g4 bf16 widened:convert_bf16
 attn_window_prompt_d256_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
 attn_window_decode_d256_g4 bf16 widened:convert_bf16
-attn_window_decode_d256_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
+attn_window_decode_d256_g4 f16 widened:convert_f16,widen_f16
 attn_softcap_prompt_d256_g4 bf16 widened:convert_bf16
 attn_softcap_prompt_d256_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
 attn_softcap_decode_d256_g4 bf16 widened:convert_bf16

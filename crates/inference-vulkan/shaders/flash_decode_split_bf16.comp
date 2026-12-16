@@ -1,0 +1,5 @@
+#version 450
+// flash_decode_split over bf16 (f16 under HALF_F16) queries, keys and values
+#extension GL_GOOGLE_include_directive : require
+#define BF16
+#include "flash_decode_split_main.glsl"
