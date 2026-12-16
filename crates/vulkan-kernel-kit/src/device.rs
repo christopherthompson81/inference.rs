@@ -20,7 +20,9 @@ const PEAKS_FLOOR_REPS: usize = 2000;
 const MAX_STREAMS: usize = 4;
 // NVIDIA's background shader analysis threads (`[vkrt] Analysis`, `[vkcf] Analysis`): destroying pipelines under
 // them corrupts the heap
+#[cfg(target_os = "linux")]
 const DRIVER_THREAD_PREFIX: &str = "[vk";
+#[cfg(target_os = "linux")]
 const DRIVER_ANALYSIS_SUFFIX: &str = "] Analysis";
 // those threads count as idle once their CPU time holds still this many polls in a row (ticks are 10 ms)
 const DRIVER_IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
