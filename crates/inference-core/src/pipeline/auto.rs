@@ -1052,6 +1052,15 @@ mod tests {
             text_loader_of_multimodal(config),
             Some(NormalLoaderType::Qwen3_5Moe)
         );
+        for model_type in ["qwen4_exp_text", "qwen4_moe_text"] {
+            let config = format!(
+                r#"{{"architectures":["Qwen4MoeForConditionalGeneration"],"text_config":{{"model_type":"{model_type}"}}}}"#
+            );
+            assert_eq!(
+                text_loader_of_multimodal(&config),
+                Some(NormalLoaderType::Qwen4Exp)
+            );
+        }
         assert_eq!(text_loader_of_multimodal(r#"{"model_type":"llama"}"#), None);
     }
 

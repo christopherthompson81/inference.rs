@@ -20,6 +20,8 @@ enum PendingState {
     /// Transitional state used during resolve to avoid holding both the old
     /// receiver and the new layer simultaneously.
     Taken,
+    // the job's error, kept so every later resolve reports it (callers like `resolved_layer` drop the first)
+    Failed(String),
 }
 
 /// A wrapper around a `QuantMethod` that resolves lazily from a background
@@ -50,14 +52,18 @@ impl PendingIsqLayer {
             PendingState::Taken => {
                 inference_tensor::bail!("PendingIsqLayer is in an invalid transitional state")
             }
+            PendingState::Failed(e) => inference_tensor::bail!("{e}"),
             PendingState::Pending(_) => {
                 // Take the receiver out so we can receive without holding the
                 // lock on the enum variant (swap to Taken first).
                 let old = std::mem::replace(&mut *state, PendingState::Taken);
                 if let PendingState::Pending(rx) = old {
-                    let result = rx.recv().map_err(|e| {
-                        inference_tensor::Error::Msg(format!("ISQ channel error: {e}"))
-                    })?;
+                    let result = rx
+                        .recv()
+                        .map_err(|e| {
+                            inference_tensor::Error::Msg(format!("ISQ channel error: {e}"))
+                        })
+                        .and_then(|result| result);
                     match result {
                         Ok(output) => {
                             let layer = output.value;
@@ -65,7 +71,7 @@ impl PendingIsqLayer {
                             Ok(layer)
                         }
                         Err(e) => {
-                            // Leave in Taken state; the error is propagated.
+                            *state = PendingState::Failed(e.to_string());
                             Err(e)
                         }
                     }
@@ -83,6 +89,7 @@ impl Debug for PendingIsqLayer {
             PendingState::Pending(_) => "Pending",
             PendingState::Ready(_) => "Ready",
             PendingState::Taken => "Taken",
+            PendingState::Failed(_) => "Failed",
         };
         write!(f, "PendingIsqLayer({state_str})")
     }

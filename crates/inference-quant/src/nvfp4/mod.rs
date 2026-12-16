@@ -255,9 +255,13 @@ impl Nvfp4Layer {
         )?))
     }
 
-    // a dense layer with one tensor scale as GGUF blocks on `device`; None for stacks, biases and odd widths
+    // a dense layer with one tensor scale, or an expert stack with one per expert, as GGUF blocks on `device`; None for
+    // biases and odd widths
     fn gguf_blocks_onto(&self, device: &Device) -> Result<Option<Arc<dyn QuantMethod>>> {
         let parts = &self.parts;
+        if parts.weight.rank() == 3 {
+            return self.gguf_expert_blocks_onto(device);
+        }
         let Ok((_, half)) = parts.weight.dims2() else {
             return Ok(None);
         };
@@ -279,6 +283,49 @@ impl Nvfp4Layer {
             global_scale,
         };
         Ok(Some(gguf_blocks::gguf_nvfp4_linear(&[weight], device)?.0))
+    }
+
+    fn gguf_expert_blocks_onto(&self, device: &Device) -> Result<Option<Arc<dyn QuantMethod>>> {
+        use rayon::prelude::*;
+        let parts = &self.parts;
+        let (experts, rows, half) = parts.weight.dims3()?;
+        let cols = half * VALUES_PER_BYTE;
+        if parts.bias.is_some() || !cols.is_multiple_of(gguf_blocks::GGUF_BLOCK_VALUES) {
+            return Ok(None);
+        }
+        // one tensor scale per row; the blocks carry one per expert
+        let row_scales = parts.global_scales.flatten_all()?.to_vec1::<f32>()?;
+        if row_scales.len() != experts * rows {
+            return Ok(None);
+        }
+        let per_expert = row_scales.chunks_exact(rows).collect::<Vec<_>>();
+        if per_expert.iter().any(|e| e.iter().any(|&g| g != e[0])) {
+            return Ok(None);
+        }
+        let globals = per_expert.iter().map(|e| e[0]).collect::<Vec<_>>();
+        let weight = parts.weight.to_device(&Device::Cpu)?;
+        let scales = parts.scales.to_device(&Device::Cpu)?;
+        let blocks = (0..experts)
+            .into_par_iter()
+            .map(|e| {
+                gguf_blocks::ModeloptNvfp4Weight {
+                    weight: weight.i(e)?,
+                    scales: scales.i(e)?,
+                    global_scale: globals[e],
+                }
+                .block_bytes()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let raw = crate::gguf::raw::RawGgufTensor::from_bytes(
+            crate::gguf::kernel::GgufType::Nvfp4,
+            &[experts, rows, cols],
+            blocks.concat().into(),
+            device,
+        )?;
+        let scales = Tensor::new(globals, device)?;
+        Ok(Some(Arc::new(
+            crate::gguf::raw::GgufRawMatMul::new(raw, None).with_expert_scales(Some(scales)),
+        )))
     }
 
     // the stored codes and scales as llama.cpp NVFP4 blocks, run by the GGUF kernels on any CUDA arch
