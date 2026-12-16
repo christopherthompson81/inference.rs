@@ -3121,3 +3121,47 @@ For the next occurrence, `local_ci.sh` now saves every thread's stack (gdb over 
 checkout's test binaries dumped during the run, to `target/nextest/cores/`, while the binary still matches it.
 systemd's own trace (`coredumpctl info`) stops after two threads, unsymbolized, and a rebuilt binary turns every
 frame of an older core into `??`.
+
+## Run 119 - 2026-12-16 10:04
+
+Question: can the four kernels the validation layer flagged (Run 117) fit their shared-memory limit without losing
+speed? Kit timings on the 3090, paired alternating reps.
+
+- `paged_prefill_cm2_h512` (and `_quant`): V pad 4 gives error inf, since the cooperative-matrix loads need 16-byte
+  strides. V pad 0 (unpadded) is the same speed or faster than pad 8. Shipped with pad 0, against pad 8 as a variant:
+  x1.075 slower for pad 8 at both 4096 and 16384 keys, error 0. 35460 B, under the 40960 left after the 8 KB
+  workgroup-matrix reserve. The bench's break probe had always reported error 0: `PROBE_NO_K` was defined nowhere,
+  so it compiled the shipped kernel. Now stubbed in the cm2 kernel (`PROBE_NO_K` / `PROBE_NO_V`): error 0.36-0.40.
+- `mul_mmq_cm` raw words (`a_raw`) sharing the token tile (`b_q`), one more barrier a step. Two runs at Qwen4's
+  2K-prompt shapes:
+  - Q8_0: x1.016 / x1.017 / x1.016 (63488 -> 46080 B).
+  - Q5_K: x0.983 / x0.984 / x0.982 (72704 -> 58368 B, still past 49152: `a_min`/`b_min` hold another 12 KB).
+- The MoE Q8_0/Q5_K variants (BN 64) were over too, by the same arithmetic (52224 B, 58368 B). No test creates them,
+  so the validation layer never saw them.
+- A check at pipeline creation (SPIR-V workgroup variables against `maxComputeSharedMemorySize`, less the cm2
+  reserve for workgroup-scope matrices) made `Context::new` fail on Q5_K. The kernel tests' `context()` treats any
+  open error as "no device" and skips, so the guard test passed both with and without the fixes.
+
+Open: whether NVIDIA-tolerated oversize (the driver runs it to the SM's ~99 KB) is worth the spec limit at a speed
+cost. Q8_0 at 63488 B also fits RDNA3's 65536; Q5_K's 72704 does not, so the int8 Q5_K matmul is past an AMD limit
+too.
+
+## Run 120 - 2026-12-16 10:23
+
+Decision (user): keep shared-memory fixes that cost no speed; tolerate NVIDIA-run oversize where fitting would be
+slower, as long as the kernel fits the limits a real device enforces (RDNA3's 64 KB).
+
+- Kept: h512 cm2 prompt attention unpadded (Run 119, x0.93); Q5_K's raw words sharing the token tile, dense and MoE.
+  MoE Q5_K with cm2 off (its int8 build only exists without cm2): x0.988 at (512, 2048), x1.001 at (2048, 512),
+  49152 B. Q8_0 back to separate tiles.
+- The check left pipeline creation (a refused kernel must not stop a load) for a device test over every built shader,
+  `every_shader_fits_the_device_shared_memory`: within the device's limit (less the cm2 reserve for workgroup-scope
+  matrices), or, for named int8 matmuls, within 64 KB. Specialization-constant lengths (the multi-row matvecs: IMul,
+  UDiv, IEqual, LogicalNot, UGreaterThan, Select) are evaluated at their defaults, not the values a build passes.
+- It found five more dense int8 matmuls past 48 KB (Q4_0, Q4_1, Q4_K, Q5_0, Q5_1: 58368 B, the offset types' min
+  tiles), built on NVIDIA only with cm2 off; named in the test's list beside Q8_0 (dense, MoE) and dense Q5_K.
+- Break probe: h512 back at pad 8 fails it with "43140 bytes of shared memory, past 40960", the validation layer's
+  figures.
+- The kernel tests' `context()` now fails where a device opens and the context does not, instead of skipping.
+
+`scripts/local_ci.sh --lint --tests --cuda --vulkan`: Vulkan 193/193, CPU 3565/3565, CUDA 3812/3812.

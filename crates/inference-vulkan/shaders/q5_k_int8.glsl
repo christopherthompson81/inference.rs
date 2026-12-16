@@ -6,6 +6,9 @@
 
 const uint SUPER_VALUES = 256;
 #define SPLIT_HALVES 0
+// apart, the raw words and min tiles pass RDNA3's 64 KB; sharing is also ~2% faster on a 3090 (the Q8_0 matmul keeps
+// them apart: 2% slower shared, and its 62 KB fits)
+#define RAW_SHARES_TOKENS
 const uint SUPER_U16 = 88;
 
 #ifdef RAW_TILE_ROWS

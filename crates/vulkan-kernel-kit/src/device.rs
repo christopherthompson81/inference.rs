@@ -136,6 +136,8 @@ pub struct Device {
     // whose spec asks (`PipelineSpec::resident`)
     pub(crate) executable_properties: Option<ash::khr::pipeline_executable_properties::Device>,
     properties: vk::PhysicalDeviceProperties,
+    // shared memory the driver keeps from a workgroup using workgroup-scope matrices (0 without cm2)
+    matrix_shared_reserve: u32,
     // where compiled pipelines persist, under the user's cache directory
     pub(crate) pipeline_cache_dir: Option<std::path::PathBuf>,
     // set by `shut_down`: the device is gone, so what drops after leaks and what records fails
@@ -470,6 +472,11 @@ impl Device {
             && options.cooperative_matrix2
             && properties.api_version >= vk::API_VERSION_1_3
             && coop_matrix2(&instance, physical);
+        let matrix_shared_reserve = if has_cm2 {
+            matrix_shared_reserve(&instance, physical)
+        } else {
+            0
+        };
         // a profile's query pools reset from the host, so the GPU's reset of each batch's pool stays out of its timings
         let host_query_reset = std::env::var_os(crate::stream::PROFILE_ENV).is_some() && {
             let mut supported = vk::PhysicalDeviceVulkan12Features::default();
@@ -630,6 +637,7 @@ impl Device {
             teardowns: Mutex::default(),
             features,
             executable_properties,
+            matrix_shared_reserve,
             shut: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "residency")]
             unit_limits: std::sync::OnceLock::new(),
@@ -668,6 +676,28 @@ impl Device {
     /// The optional features the device opened with.
     pub fn features(&self) -> Features {
         self.features
+    }
+
+    /// The shared memory a workgroup may declare: the device's, less the driver's reserve where the shader uses
+    /// workgroup-scope cooperative matrices (VK_NV_cooperative_matrix2).
+    pub fn shared_memory_limit(&self, workgroup_matrices: bool) -> u32 {
+        let max = self.properties.limits.max_compute_shared_memory_size;
+        if workgroup_matrices {
+            max.saturating_sub(self.matrix_shared_reserve)
+        } else {
+            max
+        }
+    }
+
+    /// A shader's shared memory from its SPIR-V (none where a length is a specialization expression) and its limit here.
+    pub fn shared_memory(&self, spirv: &[u8], values: &[u32]) -> Result<(Option<u64>, u32)> {
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv))
+            .map_err(|err| Error::Invalid(format!("SPIR-V: {err}")))?;
+        let shared = crate::units::shared_memory(&code, values);
+        Ok((
+            shared.bytes,
+            self.shared_memory_limit(shared.workgroup_matrices),
+        ))
     }
 
     /// The device's properties: its limits, vendor and IDs.
@@ -2236,6 +2266,36 @@ fn executable_info(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bo
 
 // whether the device has NVIDIA's cooperative matrix 2 with every feature (the decode vector too),
 // and device addresses
+// VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_PROPERTIES_NV, past ash's headers
+const COOP_MATRIX2_PROPERTIES: vk::StructureType = vk::StructureType::from_raw(1_000_593_002);
+
+// VkPhysicalDeviceCooperativeMatrix2PropertiesNV
+#[repr(C)]
+struct CoopMatrix2Properties {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    workgroup_scope_max_workgroup_size: u32,
+    flexible_dimensions_max_dimension: u32,
+    workgroup_scope_reserved_shared_memory: u32,
+}
+
+// SAFETY: a repr(C) Vulkan structure led by its sType and pNext
+unsafe impl vk::ExtendsPhysicalDeviceProperties2 for CoopMatrix2Properties {}
+
+fn matrix_shared_reserve(instance: &ash::Instance, physical: vk::PhysicalDevice) -> u32 {
+    let mut cm2 = CoopMatrix2Properties {
+        s_type: COOP_MATRIX2_PROPERTIES,
+        p_next: std::ptr::null_mut(),
+        workgroup_scope_max_workgroup_size: 0,
+        flexible_dimensions_max_dimension: 0,
+        workgroup_scope_reserved_shared_memory: 0,
+    };
+    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut cm2);
+    // SAFETY: `physical` came from this instance, and the chained struct outlives the call
+    unsafe { instance.get_physical_device_properties2(physical, &mut props) };
+    cm2.workgroup_scope_reserved_shared_memory
+}
+
 fn coop_matrix2(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
     // SAFETY: `physical` came from this instance
     let extensions =

@@ -2630,9 +2630,13 @@ mod tests {
         }
     }
 
+    // none only without a device: a device that opens while its context fails (a kernel's build) fails the test
     fn context() -> Option<Arc<Context>> {
         match Context::new() {
             Ok(context) => Some(context),
+            Err(err) if crate::devices().is_ok_and(|devices| !devices.is_empty()) => {
+                panic!("a Vulkan device opens but its context does not: {err}")
+            }
             Err(err) => {
                 eprintln!("skipping: {err}");
                 None
@@ -6699,6 +6703,55 @@ mod tests {
             )?;
             println!("{ty:?} {shape:?} (rows, cols, tokens):\n{comparison}");
         }
+        Ok(())
+    }
+
+    // every built shader within the device's shared memory, not only those a test or model creates; past the reported
+    // limit only by name, up to RDNA3's 64 KB (NVIDIA's driver runs a workgroup up to the SM's ~99 KB)
+    #[test]
+    fn every_shader_fits_the_device_shared_memory() -> Result<()> {
+        const RDNA3_SHARED: u64 = 64 << 10;
+        // int8 matmuls: Q8_0's separate raw-word tile (faster than sharing it), the dense offset types' min tiles (9 KB)
+        const PAST_REPORTED: &[&str] = &[
+            "mul_mmq_cm_q8_0",
+            "moe_mmq_cm_q8_0",
+            "mul_mmq_cm_q4_0",
+            "mul_mmq_cm_q4_1",
+            "mul_mmq_cm_q4_k",
+            "mul_mmq_cm_q5_0",
+            "mul_mmq_cm_q5_1",
+            "mul_mmq_cm_q5_k",
+        ];
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        let mut over = Vec::new();
+        for &(spirv, path) in crate::shaders::SOURCES {
+            if spirv.is_empty() {
+                continue;
+            }
+            let name = std::path::Path::new(path)
+                .file_stem()
+                .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+            let (bytes, limit) = context.device().shared_memory(spirv, &[])?;
+            let Some(bytes) = bytes else {
+                over.push(format!(
+                    "{name}: shared memory sized by a specialization expression"
+                ));
+                continue;
+            };
+            let cap = if PAST_REPORTED.contains(&name.as_str()) {
+                RDNA3_SHARED
+            } else {
+                u64::from(limit)
+            };
+            if bytes > cap {
+                over.push(format!(
+                    "{name}: {bytes} bytes of shared memory, past {cap}"
+                ));
+            }
+        }
+        assert!(over.is_empty(), "{}", over.join("\n"));
         Ok(())
     }
 

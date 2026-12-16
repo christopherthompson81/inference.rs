@@ -110,9 +110,13 @@ const uint BR = CM2_BR;
 const uint BR = 64;
 #endif
 const uint BC = 32;
-// tile row strides in halves, padded against bank conflicts: K as (position, dims), V as (dims, position)
+// tile row strides in halves, padded against bank conflicts: K as (position, dims), V as (dims, position); a kernel
+// may set V's pad (a multiple of 8: the matrix loads take 16-byte strides)
 const uint K_STRIDE = HS + 8;
-const uint V_STRIDE = BC + 8;
+#ifndef CM2_V_PAD
+#define CM2_V_PAD 8
+#endif
+const uint V_STRIDE = BC + CM2_V_PAD;
 // a masked score: finite, as NVIDIA's exp of -inf came out wrong (see paged_prefill_main.glsl)
 const float MASKED = -1e30;
 const float MASKED_HALF = -5e29;
@@ -279,7 +283,19 @@ void stage_quant_tile(uint end, uint kvh, uint lo, uint hi) {
         uint pos = p0 + p;
         uint bits = is_value ? pc.v_bits : pc.k_bits;
         float v[QGROUP];
+#if defined(PROBE_NO_K) || defined(PROBE_NO_V)
+        // a benchmark's break probe: that kind's tile left zero
+        bool probed = false;
+#ifdef PROBE_NO_K
+        probed = probed || !is_value;
+#endif
+#ifdef PROBE_NO_V
+        probed = probed || is_value;
+#endif
+        if (pos < end && !probed) {
+#else
         if (pos < end) {
+#endif
             uint cell = cell_at(pos);
             uint block = cell_block(cell);
             uint row = ((block * pc.kv_heads + kvh) * bs + cell % bs) * quant_row_words(HS, bits);
@@ -316,7 +332,11 @@ void stage_key_tile(uint end, uint kvh) {
     uint bs = pc.block_size;
     uint p = t % BC;
     uint pos = p0 + p;
+#ifdef PROBE_NO_K
+    bool live = false;
+#else
     bool live = pos < end;
+#endif
     // [blocks, kv_heads, head_size / 8, block_size, 8] halves, two f16vec4s a (dims, position)
     uint cell = live ? cell_at(pos) : 0;
     uint row = live ? ((cell_block(cell) * pc.kv_heads + kvh) * (HS / 8)) * bs + cell % bs : 0;
@@ -339,7 +359,11 @@ void stage_value_tile(uint end, uint kvh) {
     uint bs = pc.block_size;
     uint p = (t % (BC / 4)) * 4;
     uint pos = p0 + p;
+#ifdef PROBE_NO_V
+    bool live = false;
+#else
     bool live = pos < end;
+#endif
     // [blocks, kv_heads, head_size, block_size]: positions pos..pos+3 of a dimension (one block: bs % 4 == 0;
     // QSA's kept cells run in aligned fours, its blocks and tail a multiple of 4 cells long and aligned)
     uint cell = live ? cell_at(pos) : 0;
