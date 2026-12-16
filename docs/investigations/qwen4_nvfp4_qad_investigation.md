@@ -47,3 +47,27 @@ Raw findings:
 
 Next: when the download lands, load it on CUDA (resident or planner offload), score KLD vs the BF16 base and the rust
 base, then the same on the CPU path for the W4A4 vs q8_1 question.
+
+## Run 2 - 2026-12-16 06:17
+
+Question: is this checkpoint a post-training quantization of Qwen's BF16 release, or a distillation (QAD) that moved
+the model? If it moved, KLD against BF16 cannot rank it (`qwen38_qad_investigation.md` Run 2). The card says "Post
+Training Quantization", but it is vague, and NVFP4 beats BF16 on 5 of its 6 evals.
+
+Method: range requests against `Qwen/Qwen4-35B-A3B` (BF16, by revision) compared with the local download; scripts
+kept in the scratchpad, not committed.
+
+Raw findings:
+- Experts, gate_proj of experts 0, 7, 200 in layers 0 and 20: under the stored scales, 99.81-99.96% of the FP4 codes
+  are the nearest grid value to the BF16 weight (the rest near ties); cosine to BF16 0.99668-0.99670 in all six. Block
+  scale over amax/6: median 1.03, p5 0.91, p95 1.57, so scales were searched (calibrated PTQ), weights rounded to nearest.
+- BF16-kept tensors (shared experts, router, hyper-connection norms, attention o_proj, q/k norms, indexer norms in
+  layers 0, 20, 39; 21 tensors): byte-identical to Qwen's current main.
+- MTP head: differs from Qwen's main (Dec 8 update) and the Dec 7 update, and is byte-identical to revision
+  849378c8db (Dec 4), Qwen's original head.
+
+Implication: a PTQ of the original release; the main model is Qwen's weights rounded, so KLD against the BF16 base
+ranks it with the recipes. Its MTP head is the original one, which predates the update that gave Qwen4 MTP +31%
+(`--mtp-checkpoint`); speed runs with MTP should load the updated head.
+
+Next: the KLD run of Run 1's plan.
