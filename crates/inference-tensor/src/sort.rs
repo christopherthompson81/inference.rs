@@ -56,6 +56,111 @@ impl ArgSort {
     }
 }
 
+// a row padded to at most this many columns sorts its indices in shared memory (4 bytes a column, under 48 KiB)
+#[cfg(feature = "cuda")]
+const CUDA_SHARED_SORT_MAX_COLS: usize = 8192;
+#[cfg(feature = "cuda")]
+const CUDA_SORT_BLOCK: usize = 1024;
+
+#[cfg(feature = "cuda")]
+impl ArgSort {
+    fn cuda_sort<T>(
+        &self,
+        src: &crate::cuda_backend::cudarc::driver::CudaSlice<T>,
+        layout: &crate::Layout,
+        dev: &crate::CudaDevice,
+    ) -> Result<crate::cuda_backend::cudarc::driver::CudaSlice<u32>>
+    where
+        T: crate::WithDType + crate::cuda_backend::cudarc::driver::DeviceRepr,
+    {
+        use crate::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use crate::cuda_backend::{WrapErr, kernel_name, kernels};
+
+        let el = layout.shape().elem_count();
+        // SAFETY: every element is written by the kernels below.
+        let dst = unsafe { dev.alloc::<u32>(el)? };
+        if el == 0 {
+            return Ok(dst);
+        }
+        let src = src.slice(layout.start_offset()..);
+        let ncols_pad = self.last_dim.next_power_of_two();
+        let to_i32 = |v: usize| i32::try_from(v).map_err(crate::Error::wrap);
+        let (nrows, ncols, pad) = (
+            to_i32(el / self.last_dim)?,
+            to_i32(self.last_dim)?,
+            to_i32(ncols_pad)?,
+        );
+        let order = if self.asc { "asc" } else { "desc" };
+        if ncols_pad <= CUDA_SHARED_SORT_MAX_COLS {
+            let func = dev.get_or_load_func(
+                &kernel_name::<T>(&format!("asort_rows_{order}")),
+                &kernels::REDUCE,
+            )?;
+            let cfg = LaunchConfig {
+                grid_dim: (nrows as u32, 1, 1),
+                block_dim: (ncols_pad.min(CUDA_SORT_BLOCK) as u32, 1, 1),
+                shared_mem_bytes: (ncols_pad * std::mem::size_of::<u32>()) as u32,
+            };
+            let mut builder = func.builder();
+            builder.arg(&src);
+            builder.arg(&dst);
+            crate::builder_arg!(builder, ncols, pad);
+            // SAFETY: ffi.
+            unsafe { builder.launch(cfg) }.w()?;
+            return Ok(dst);
+        }
+        let padded = el / self.last_dim * ncols_pad;
+        let blocks = |n: usize| -> Result<LaunchConfig> {
+            Ok(LaunchConfig {
+                grid_dim: (
+                    u32::try_from(n.div_ceil(CUDA_SORT_BLOCK)).map_err(crate::Error::wrap)?,
+                    1,
+                    1,
+                ),
+                block_dim: (CUDA_SORT_BLOCK as u32, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        };
+        // SAFETY: the fill kernel writes every padded element.
+        let vals = unsafe { dev.alloc::<T>(padded)? };
+        let idx = unsafe { dev.alloc::<u32>(padded)? };
+        let fill = dev.get_or_load_func(&kernel_name::<T>("asort_fill"), &kernels::REDUCE)?;
+        let mut builder = fill.builder();
+        builder.arg(&src);
+        builder.arg(&vals);
+        builder.arg(&idx);
+        crate::builder_arg!(builder, nrows, ncols, pad, i32::from(self.asc));
+        // SAFETY: ffi.
+        unsafe { builder.launch(blocks(padded)?) }.w()?;
+        let step = dev.get_or_load_func(
+            &kernel_name::<T>(&format!("asort_step_{order}")),
+            &kernels::REDUCE,
+        )?;
+        let mut k = 2;
+        while k <= pad {
+            let mut j = k / 2;
+            while j > 0 {
+                let mut builder = step.builder();
+                builder.arg(&vals);
+                builder.arg(&idx);
+                crate::builder_arg!(builder, nrows, pad, j, k);
+                // SAFETY: ffi.
+                unsafe { builder.launch(blocks(padded)?) }.w()?;
+                j /= 2;
+            }
+            k *= 2;
+        }
+        let unpad = dev.get_or_load_func("asort_unpad", &kernels::REDUCE)?;
+        let mut builder = unpad.builder();
+        builder.arg(&idx);
+        builder.arg(&dst);
+        crate::builder_arg!(builder, nrows, ncols, pad);
+        // SAFETY: ffi.
+        unsafe { builder.launch(blocks(el)?) }.w()?;
+        Ok(dst)
+    }
+}
+
 impl crate::CustomOp1 for ArgSort {
     fn name(&self) -> &'static str {
         "argsort"
@@ -99,6 +204,35 @@ impl crate::CustomOp1 for ArgSort {
         };
         let sort_indexes = crate::CpuStorage::U32(sort_indexes);
         Ok((sort_indexes, layout.shape().into()))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        storage: &crate::CudaStorage,
+        layout: &crate::Layout,
+    ) -> Result<(crate::CudaStorage, crate::Shape)> {
+        use crate::backend::BackendStorage;
+        use crate::cuda_backend::CudaStorageSlice as S;
+
+        let dev = storage.device();
+        let dst = match &storage.slice {
+            S::U8(src) => self.cuda_sort(src, layout, dev)?,
+            S::U32(src) => self.cuda_sort(src, layout, dev)?,
+            S::I64(src) => self.cuda_sort(src, layout, dev)?,
+            S::BF16(src) => self.cuda_sort(src, layout, dev)?,
+            S::F16(src) => self.cuda_sort(src, layout, dev)?,
+            S::F32(src) => self.cuda_sort(src, layout, dev)?,
+            S::F64(src) => self.cuda_sort(src, layout, dev)?,
+            _ => {
+                return Err(crate::Error::UnsupportedDTypeForOp(storage.dtype(), "argsort").bt());
+            }
+        };
+        let dst = crate::CudaStorage {
+            slice: S::U32(dst),
+            device: dev.clone(),
+        };
+        Ok((dst, layout.shape().clone()))
     }
 
     #[cfg(feature = "metal")]
@@ -424,6 +558,113 @@ mod metal_tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_tests {
+    use crate::{DType, Device, Result, Tensor};
+
+    crate::gpu_cases!(
+        cuda_cases,
+        [
+            cuda_sort_matches_the_cpu_on_both_kernels,
+            cuda_sort_pads_a_row_with_negatives
+        ]
+    );
+
+    // Distinct keys (a stride coprime to the length) so the unstable sort has one answer; unsigned dtypes shift up.
+    #[allow(clippy::cast_precision_loss)]
+    fn distinct_rows(rows: usize, cols: usize, dtype: DType) -> Result<Tensor> {
+        const STRIDE: usize = 7919;
+        let values = (0..rows * cols)
+            .map(|i| ((i % cols) * STRIDE % cols + (i / cols) * 3) as f32 - cols as f32 / 2.0)
+            .collect::<Vec<_>>();
+        let keys = Tensor::from_vec(values, (rows, cols), &Device::Cpu)?;
+        let keys = if matches!(dtype, DType::U8 | DType::U32) {
+            keys.affine(1.0, (cols / 2) as f64)?
+        } else {
+            keys
+        };
+        keys.to_dtype(dtype)
+    }
+
+    fn cuda_sort_matches_the_cpu_on_both_kernels() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        // up to 8192 columns the shared-memory rows kernel runs (1500 loops past 1024 threads); past it the global one
+        let cases = [
+            (3usize, 5usize, DType::F32),
+            (1500, 4, DType::F32),
+            (8192, 2, DType::F32),
+            (8193, 2, DType::F32),
+            (20_000, 1, DType::F32),
+            (1500, 3, DType::I64),
+            (9000, 1, DType::I64),
+            (300, 2, DType::F64),
+            (9000, 1, DType::F64),
+            (9000, 1, DType::U32),
+            (200, 3, DType::BF16),
+            (200, 3, DType::F16),
+            (200, 2, DType::U8),
+        ];
+        for (cols, rows, dtype) in cases {
+            // one extra leading row, narrowed off, puts the CUDA view at a nonzero offset
+            let keys = distinct_rows(rows + 1, cols, dtype)?;
+            let cpu = keys.narrow(0, 1, rows)?;
+            let cuda = keys.to_device(&device)?.narrow(0, 1, rows)?;
+            for asc in [true, false] {
+                let expected = cpu.arg_sort_last_dim(asc)?.to_vec2::<u32>()?;
+                assert_eq!(
+                    cuda.arg_sort_last_dim(asc)?.to_vec2::<u32>()?,
+                    expected,
+                    "{cols} {dtype:?} {asc}"
+                );
+                let (values, indices) = cuda.sort_last_dim(asc)?;
+                assert_eq!(
+                    indices.to_vec2::<u32>()?,
+                    expected,
+                    "sort {cols} {dtype:?} {asc}"
+                );
+                let (expected_values, _) = cpu.sort_last_dim(asc)?;
+                assert_eq!(
+                    values.to_dtype(DType::F64)?.to_vec2::<f64>()?,
+                    expected_values.to_dtype(DType::F64)?.to_vec2::<f64>()?,
+                    "sort values {cols} {dtype:?} {asc}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // Three columns pad to four, so the padding has to sort past every value in either direction and dtype.
+    fn cuda_sort_pads_a_row_with_negatives() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let row = Tensor::new(&[[-3f32, -1., -2.]], &device)?;
+        let (desc, desc_ids) = row.sort_last_dim(false)?;
+        assert_eq!(desc.to_vec2::<f32>()?, [[-1., -2., -3.]]);
+        assert_eq!(desc_ids.to_vec2::<u32>()?, [[1, 2, 0]]);
+        let (asc, asc_ids) = row.sort_last_dim(true)?;
+        assert_eq!(asc.to_vec2::<f32>()?, [[-3., -2., -1.]]);
+        assert_eq!(asc_ids.to_vec2::<u32>()?, [[0, 2, 1]]);
+        for dtype in [DType::BF16, DType::F16] {
+            let row = Tensor::new(&[[-3f32, 1., -2.]], &device)?.to_dtype(dtype)?;
+            assert_eq!(
+                row.arg_sort_last_dim(false)?.to_vec2::<u32>()?,
+                [[1, 2, 0]],
+                "{dtype:?}"
+            );
+            let row = Tensor::new(&[[3f32, -1., 2.]], &device)?.to_dtype(dtype)?;
+            assert_eq!(
+                row.arg_sort_last_dim(true)?.to_vec2::<u32>()?,
+                [[1, 2, 0]],
+                "{dtype:?}"
+            );
         }
         Ok(())
     }

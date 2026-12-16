@@ -482,6 +482,269 @@ fast_argmax(const size_t src_numel, const size_t el_to_sum_per_block,
     softmax<TYPENAME, ACC_TYPENAME>(src, dst, n_cols);                         \
   }                                                                            \
 
+// RMS norm over the last dim of a (batch, heads, seq, dim) view read through its strides, a row a block, sums in f32.
+// `round_normed` follows transformers: the normalized value cast to the activation dtype before the weight scales it,
+// with a correctly rounded 1 / sqrt (rsqrtf's approximation flips some of those casts).
+template <typename T> __device__ __forceinline__ float rms_to_float(T v) { return static_cast<float>(v); }
+template <> __device__ __forceinline__ float rms_to_float<__half>(__half v) { return __half2float(v); }
+#if __CUDA_ARCH__ >= 800
+template <> __device__ __forceinline__ float rms_to_float<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
+#endif
+template <typename T> __device__ __forceinline__ T rms_from_float(float v) { return static_cast<T>(v); }
+template <> __device__ __forceinline__ __half rms_from_float<__half>(float v) { return __float2half(v); }
+#if __CUDA_ARCH__ >= 800
+template <> __device__ __forceinline__ __nv_bfloat16 rms_from_float<__nv_bfloat16>(float v) { return __float2bfloat16(v); }
+#endif
+
+template <typename T> struct alignas(16) rms_vec8 { T data[8]; };
+
+__device__ __forceinline__ float rms_block_sum(float value, float *warp_sums) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    value += __shfl_down_sync(0xffffffffu, value, offset);
+  }
+  if (lane == 0) {
+    warp_sums[warp] = value;
+  }
+  __syncthreads();
+  const int num_warps = (blockDim.x + 31) >> 5;
+  value = threadIdx.x < num_warps ? warp_sums[lane] : 0.0f;
+  if (warp == 0) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      value += __shfl_down_sync(0xffffffffu, value, offset);
+    }
+  }
+  if (threadIdx.x == 0) {
+    warp_sums[0] = value;
+  }
+  __syncthreads();
+  return warp_sums[0];
+}
+
+__device__ __forceinline__ float rms_inv(const bool round_normed, const float mean_square) {
+  return round_normed ? __fdiv_rn(1.0f, __fsqrt_rn(mean_square)) : rsqrtf(mean_square);
+}
+
+template <typename T>
+__device__ __forceinline__ float rms_scaled(const float x, const float inv_rms, const float weight,
+                                            const bool round_normed) {
+  if (!round_normed) {
+    return x * inv_rms * weight;
+  }
+  const float normed = rms_to_float(rms_from_float<T>(x * inv_rms));
+  return rms_to_float(rms_from_float<T>(normed * weight));
+}
+
+template <typename T>
+__device__ void rmsnorm_strided(const T *__restrict__ x, const T *__restrict__ weight, T *__restrict__ dst,
+                                const int64_t stride_b, const int64_t stride_h, const int64_t stride_s,
+                                const int64_t stride_d, const int heads, const int seq_len, const int head_dim,
+                                const float eps, const bool round_normed) {
+  __shared__ float reduce[32];
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int seq = row % seq_len;
+  const int tmp = row / seq_len;
+  const int64_t base = static_cast<int64_t>(tmp / heads) * stride_b + static_cast<int64_t>(tmp % heads) * stride_h +
+                       static_cast<int64_t>(seq) * stride_s;
+  const int64_t out = static_cast<int64_t>(row) * head_dim;
+  float sum = 0.0f;
+  for (int col = tid; col < head_dim; col += blockDim.x) {
+    const float v = rms_to_float(x[base + col * stride_d]);
+    sum += v * v;
+  }
+  const float inv_rms = rms_inv(round_normed, rms_block_sum(sum, reduce) / static_cast<float>(head_dim) + eps);
+  for (int col = tid; col < head_dim; col += blockDim.x) {
+    dst[out + col] = rms_from_float<T>(
+        rms_scaled<T>(rms_to_float(x[base + col * stride_d]), inv_rms, rms_to_float(weight[col]), round_normed));
+  }
+}
+
+// rows of unit stride whose bases and length are multiples of 8 elements: 16-byte loads, the strided kernel's math
+template <typename T>
+__device__ void rmsnorm_rows_vec8(const T *__restrict__ x, const T *__restrict__ weight, T *__restrict__ dst,
+                                  const int64_t stride_b, const int64_t stride_h, const int64_t stride_s,
+                                  const int heads, const int seq_len, const int head_dim, const float eps,
+                                  const bool round_normed) {
+  using Vec = rms_vec8<T>;
+  __shared__ float reduce[32];
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int seq = row % seq_len;
+  const int tmp = row / seq_len;
+  const int vec_cols = head_dim / 8;
+  const Vec *__restrict__ x_vec = reinterpret_cast<const Vec *>(
+      x + static_cast<int64_t>(tmp / heads) * stride_b + static_cast<int64_t>(tmp % heads) * stride_h +
+      static_cast<int64_t>(seq) * stride_s);
+  const Vec *__restrict__ weight_vec = reinterpret_cast<const Vec *>(weight);
+  Vec *__restrict__ dst_vec = reinterpret_cast<Vec *>(dst + static_cast<int64_t>(row) * head_dim);
+  float sum = 0.0f;
+  for (int col = tid; col < vec_cols; col += blockDim.x) {
+    const Vec v = x_vec[col];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float f = rms_to_float(v.data[i]);
+      sum += f * f;
+    }
+  }
+  const float inv_rms = rms_inv(round_normed, rms_block_sum(sum, reduce) / static_cast<float>(head_dim) + eps);
+  for (int col = tid; col < vec_cols; col += blockDim.x) {
+    const Vec xv = x_vec[col];
+    const Vec wv = weight_vec[col];
+    Vec o;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      o.data[i] = rms_from_float<T>(
+          rms_scaled<T>(rms_to_float(xv.data[i]), inv_rms, rms_to_float(wv.data[i]), round_normed));
+    }
+    dst_vec[col] = o;
+  }
+}
+
+#define RMSNORM_OP(TYPENAME, SUFFIX) \
+  extern "C" __global__ void rmsnorm_strided_##SUFFIX(                                                    \
+      const TYPENAME *x, const TYPENAME *weight, TYPENAME *dst, const int64_t stride_b,                   \
+      const int64_t stride_h, const int64_t stride_s, const int64_t stride_d, const int heads,            \
+      const int seq_len, const int head_dim, const float eps, const int round_normed) {                  \
+    rmsnorm_strided<TYPENAME>(x, weight, dst, stride_b, stride_h, stride_s, stride_d, heads, seq_len,    \
+                              head_dim, eps, round_normed != 0);                                          \
+  }                                                                                                       \
+  extern "C" __global__ void rmsnorm_rows_vec8_##SUFFIX(                                                  \
+      const TYPENAME *x, const TYPENAME *weight, TYPENAME *dst, const int64_t stride_b,                   \
+      const int64_t stride_h, const int64_t stride_s, const int heads, const int seq_len,                 \
+      const int head_dim, const float eps, const int round_normed) {                                     \
+    rmsnorm_rows_vec8<TYPENAME>(x, weight, dst, stride_b, stride_h, stride_s, heads, seq_len, head_dim,  \
+                                eps, round_normed != 0);                                                  \
+  }
+
+// Argsort along rows. Rows padded to a power of two up to ASORT_SHARED_MAX_COLS sort their indices in shared memory,
+// one block a row; padding slots compare past every real index (from llama.cpp's ggml-cuda/argsort.cu, MIT).
+template <typename T, bool ASC>
+__device__ void asort_rows(const T *__restrict__ x, uint32_t *__restrict__ dst, const int ncols, const int ncols_pad) {
+  extern __shared__ int asort_rows_idx[];
+  const T *x_row = x + static_cast<int64_t>(blockIdx.x) * ncols;
+  for (int col = threadIdx.x; col < ncols_pad; col += blockDim.x) {
+    asort_rows_idx[col] = col;
+  }
+  __syncthreads();
+  for (int k = 2; k <= ncols_pad; k *= 2) {
+    for (int j = k / 2; j > 0; j /= 2) {
+      for (int col = threadIdx.x; col < ncols_pad; col += blockDim.x) {
+        const int ixj = col ^ j;
+        if (ixj > col) {
+          const int a = asort_rows_idx[col];
+          const int b = asort_rows_idx[ixj];
+          const bool swap_pair =
+              (col & k) == 0
+                  ? a >= ncols || (b < ncols && (ASC ? x_row[a] > x_row[b] : x_row[a] < x_row[b]))
+                  : b >= ncols || (a < ncols && (ASC ? x_row[a] < x_row[b] : x_row[a] > x_row[b]));
+          if (swap_pair) {
+            asort_rows_idx[col] = b;
+            asort_rows_idx[ixj] = a;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+  uint32_t *dst_row = dst + static_cast<int64_t>(blockIdx.x) * ncols;
+  for (int col = threadIdx.x; col < ncols; col += blockDim.x) {
+    dst_row[col] = asort_rows_idx[col];
+  }
+}
+
+// Longer rows: padded copies of values and indices in global memory, a launch per bitonic step over every row.
+// The pad sorts past every value: +inf (or the max) ascending, -inf (or the lowest) descending.
+template <typename T> __device__ __forceinline__ T asort_pad(bool asc) {
+  if constexpr (cuda::std::numeric_limits<T>::has_infinity) {
+    return asc ? cuda::std::numeric_limits<T>::infinity() : -cuda::std::numeric_limits<T>::infinity();
+  } else {
+    return asc ? cuda::std::numeric_limits<T>::max() : cuda::std::numeric_limits<T>::lowest();
+  }
+}
+template <> __device__ __forceinline__ __half asort_pad<__half>(bool asc) {
+  __half_raw raw;
+  raw.x = asc ? 0x7c00 : 0xfc00;
+  return __half(raw);
+}
+#if __CUDA_ARCH__ >= 800
+template <> __device__ __forceinline__ __nv_bfloat16 asort_pad<__nv_bfloat16>(bool asc) {
+  __nv_bfloat16_raw raw;
+  raw.x = asc ? 0x7f80 : 0xff80;
+  return __nv_bfloat16(raw);
+}
+#endif
+
+template <typename T>
+__device__ void asort_fill(const T *__restrict__ x, T *__restrict__ vals, uint32_t *__restrict__ idx, const int nrows,
+                           const int ncols, const int ncols_pad, const bool asc) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= static_cast<int64_t>(nrows) * ncols_pad) {
+    return;
+  }
+  const int col = static_cast<int>(i & (ncols_pad - 1));
+  const int64_t row = i / ncols_pad;
+  vals[i] = col < ncols ? x[row * ncols + col] : asort_pad<T>(asc);
+  idx[i] = col;
+}
+
+// rows start at multiples of the power-of-two `ncols_pad`, so i ^ j stays in the row and its column gives the direction
+template <typename T, bool ASC>
+__device__ void asort_step(T *__restrict__ vals, uint32_t *__restrict__ idx, const int nrows, const int ncols_pad,
+                           const int j, const int k) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= static_cast<int64_t>(nrows) * ncols_pad) {
+    return;
+  }
+  const int64_t ij = i ^ j;
+  if (ij <= i) {
+    return;
+  }
+  const T a = vals[i];
+  const T b = vals[ij];
+  const bool first = (i & (ncols_pad - 1) & k) == 0;
+  const bool swap_pair = ASC ? (first ? a > b : a < b) : (first ? a < b : a > b);
+  if (swap_pair) {
+    vals[i] = b;
+    vals[ij] = a;
+    const uint32_t t = idx[i];
+    idx[i] = idx[ij];
+    idx[ij] = t;
+  }
+}
+
+extern "C" __global__ void asort_unpad(const uint32_t *__restrict__ idx, uint32_t *__restrict__ dst, const int nrows,
+                                       const int ncols, const int ncols_pad) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= static_cast<int64_t>(nrows) * ncols) {
+    return;
+  }
+  dst[i] = idx[(i / ncols) * ncols_pad + i % ncols];
+}
+
+#define ASORT_OP(TYPENAME, SUFFIX) \
+  extern "C" __global__ void asort_rows_asc_##SUFFIX(const TYPENAME *x, uint32_t *dst, const int ncols,              \
+                                                     const int ncols_pad) {                                         \
+    asort_rows<TYPENAME, true>(x, dst, ncols, ncols_pad);                                                            \
+  }                                                                                                                  \
+  extern "C" __global__ void asort_rows_desc_##SUFFIX(const TYPENAME *x, uint32_t *dst, const int ncols,             \
+                                                      const int ncols_pad) {                                        \
+    asort_rows<TYPENAME, false>(x, dst, ncols, ncols_pad);                                                           \
+  }                                                                                                                  \
+  extern "C" __global__ void asort_fill_##SUFFIX(const TYPENAME *x, TYPENAME *vals, uint32_t *idx, const int nrows,  \
+                                                 const int ncols, const int ncols_pad, const int asc) {             \
+    asort_fill<TYPENAME>(x, vals, idx, nrows, ncols, ncols_pad, asc != 0);                                           \
+  }                                                                                                                  \
+  extern "C" __global__ void asort_step_asc_##SUFFIX(TYPENAME *vals, uint32_t *idx, const int nrows,                 \
+                                                     const int ncols_pad, const int j, const int k) {               \
+    asort_step<TYPENAME, true>(vals, idx, nrows, ncols_pad, j, k);                                                   \
+  }                                                                                                                  \
+  extern "C" __global__ void asort_step_desc_##SUFFIX(TYPENAME *vals, uint32_t *idx, const int nrows,                \
+                                                      const int ncols_pad, const int j, const int k) {              \
+    asort_step<TYPENAME, false>(vals, idx, nrows, ncols_pad, j, k);                                                  \
+  }
+
 #define LAYERNORM_OP(TYPENAME, FN_NAME) \
   extern "C" __global__ void FN_NAME(                                          \
       const TYPENAME *src, TYPENAME *dst, const TYPENAME *alpha,               \
@@ -621,6 +884,8 @@ extern "C" __global__ void fast_sum_small_f16(
 #if __CUDA_ARCH__ >= 800
 SOFTMAX_OP(__nv_bfloat16, float, softmax_bf16)
 LAYERNORM_OP(__nv_bfloat16, layernorm_bf16)
+RMSNORM_OP(__nv_bfloat16, bf16)
+ASORT_OP(__nv_bfloat16, bf16)
 
 // Use vectorized fast_sum for bf16, original for other ops
 extern "C" __global__ void fast_sum_bf16(
@@ -657,12 +922,20 @@ extern "C" __global__ void fast_argmax_bf16(
 #if __CUDA_ARCH__ >= 530
 SOFTMAX_OP(__half, float, softmax_f16)
 LAYERNORM_OP(__half, layernorm_f16)
+RMSNORM_OP(__half, f16)
+ASORT_OP(__half, f16)
 FAST_OP(__half, fast_min_f16, fast_max_f16, fast_argmax_f16, fast_sum_f16)
 #endif
 
 SOFTMAX_OP(float, float, softmax_f32)
 SOFTMAX_OP(double, double, softmax_f64)
 LAYERNORM_OP(float, layernorm_f32)
+RMSNORM_OP(float, f32)
+ASORT_OP(float, f32)
+ASORT_OP(double, f64)
+ASORT_OP(uint8_t, u8)
+ASORT_OP(uint32_t, u32)
+ASORT_OP(int64_t, i64)
 LAYERNORM_OP(double, layernorm_f64)
 
 // Vectorized fast_sum for f32: 4 elements per float4 load

@@ -314,6 +314,14 @@ fn cuda_op_matrix_speed() {
         eprintln!("skipping: no CUDA device");
         return;
     };
+    // as an engine does: a pool at its default threshold hands memory back at each sync, and a sample's first
+    // allocation then maps it again (~750 us for 4 MiB on the 3090)
+    let stream = device
+        .as_cuda_device()
+        .expect("a CUDA device")
+        .cuda_stream();
+    let _retained = crate::cuda::graph_capture::retain_cuda_memory_pool(&stream)
+        .expect("retaining the CUDA memory pool");
     run(&device, "cuda");
 }
 

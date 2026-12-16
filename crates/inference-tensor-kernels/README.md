@@ -28,8 +28,10 @@ Apache-2.0, see `LICENSE-MIT` and `LICENSE-APACHE`), and maintained here; upstre
 - `src/fill.cu`: adds `const_set_i16`/`_i32` and `copy2d_i16`/`_i32`, which candle-core's CUDA backend maps but
   upstream never defined, so filling or concatenating an I16/I32 CUDA tensor failed at kernel load.
 - `src/reduce.cu`: the `rope`, `rope_i` and `rope_thd` kernels are removed with candle-nn's `rotary_emb`.
-- `src/reduce.cu`: the `rmsnorm` kernels are removed with candle-nn's CUDA `rms_norm`.
-- `src/sort.cu` is removed with candle-core's CUDA argsort; its kernel lives on as inference-nn's `argsort_rows`.
+- `src/reduce.cu`: candle-nn's `rmsnorm` kernels are replaced by `rmsnorm_strided_*` (a rank-4 view through its
+  strides) and `rmsnorm_rows_vec8_*` (16-byte loads), both with an optional transformers rounding order.
+- `src/sort.cu` is removed; its argsort lives on in `src/reduce.cu` as `asort_rows_*` (llama.cpp's shared-memory row
+  sort) plus `asort_fill_*`, `asort_step_*` and `asort_unpad` for rows past 8192 columns.
 - `src/quantized.cu`: only the `dequantize_block_*` and `get_rows_*` kernels and what they use remain; the matvec,
   MMQ and dot-product device code (2,268 lines) went once nothing launched it.
 - Removed as never requested by the backend: `fill_*` (`const_set_*` fills), `sum_*` (reductions run `fast_sum`),
