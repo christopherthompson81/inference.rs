@@ -504,9 +504,20 @@ pub fn softmax_last_dim(xs: &Tensor) -> Result<Tensor> {
     xs.apply_op1_no_bwd(&SoftmaxLastDim)
 }
 
+// rows whose unit-stride bases and length are multiples of this take the 16-byte load kernel
+#[cfg(feature = "cuda")]
+const RMS_NORM_VEC: usize = 8;
+#[cfg(feature = "cuda")]
+const RMS_NORM_MAX_BLOCK: usize = 1024;
+#[cfg(feature = "cuda")]
+const RMS_NORM_WARP: usize = 32;
+
 #[derive(Debug, Clone)]
 struct RmsNorm {
     eps: f32,
+    // transformers' order: the normalized value cast to the input dtype, then scaled (only CUDA builds this)
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    round_normed: bool,
 }
 
 impl crate::CustomOp2 for RmsNorm {
@@ -633,6 +644,146 @@ impl crate::CustomOp2 for RmsNorm {
         }
     }
 
+    // rank 4 read through its strides (a head view of q or k), any other rank contiguous
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &crate::CudaStorage,
+        l1: &Layout,
+        s2: &crate::CudaStorage,
+        l2: &Layout,
+    ) -> Result<(crate::CudaStorage, Shape)> {
+        use crate::backend::BackendStorage;
+        use crate::cuda_backend::cudarc::driver::{
+            CudaSlice, DeviceRepr, LaunchConfig, PushKernelArg, ValidAsZeroBits,
+        };
+        use crate::cuda_backend::{Map2, WrapErr, kernel_name, kernels};
+        use crate::{CudaDevice, WithDType};
+
+        struct S {
+            eps: f32,
+            round_normed: bool,
+        }
+        impl Map2 for S {
+            fn f<T: DeviceRepr + WithDType + ValidAsZeroBits>(
+                &self,
+                src: &CudaSlice<T>,
+                layout: &Layout,
+                alpha: &CudaSlice<T>,
+                alpha_layout: &Layout,
+                dev: &CudaDevice,
+            ) -> Result<CudaSlice<T>> {
+                if !matches!(
+                    T::DTYPE,
+                    crate::DType::F32 | crate::DType::F16 | crate::DType::BF16
+                ) {
+                    crate::bail!(
+                        "rms-norm on CUDA takes f32, f16 or bf16, got {:?}",
+                        T::DTYPE
+                    );
+                }
+                let alpha_offset = match alpha_layout.contiguous_offsets() {
+                    None => crate::bail!("alpha has to be contiguous"),
+                    Some((o1, _)) => o1,
+                };
+                let dims = layout.dims();
+                let el = layout.shape().elem_count();
+                let dim = dims[dims.len() - 1];
+                let dst = unsafe { dev.alloc::<T>(el)? };
+                if el == 0 {
+                    return Ok(dst);
+                }
+                let rows = el / dim;
+                let (heads, seq_len, stride) = if let [_, h, s, _] = *dims {
+                    let st = layout.stride();
+                    (h, s, [st[0], st[1], st[2], st[3]])
+                } else if layout.is_contiguous() {
+                    (1, rows, [el, el, dim, 1])
+                } else {
+                    crate::bail!(
+                        "rms-norm on CUDA reads rank 4 through strides, other ranks contiguous"
+                    )
+                };
+                let to_i32 = |v: usize| i32::try_from(v).map_err(crate::Error::wrap);
+                let (rows_i32, heads, seq_len, dim_i32) = (
+                    to_i32(rows)?,
+                    to_i32(heads)?,
+                    to_i32(seq_len)?,
+                    to_i32(dim)?,
+                );
+                let src = src.slice(layout.start_offset()..);
+                let alpha = alpha.slice(alpha_offset..);
+                let vec = stride[3] == 1
+                    && [
+                        dim,
+                        stride[0],
+                        stride[1],
+                        stride[2],
+                        layout.start_offset(),
+                        alpha_offset,
+                    ]
+                    .iter()
+                    .all(|v| v.is_multiple_of(RMS_NORM_VEC));
+                let block = if vec {
+                    (dim / RMS_NORM_VEC)
+                        .next_multiple_of(RMS_NORM_WARP)
+                        .min(RMS_NORM_MAX_BLOCK)
+                } else {
+                    dim.next_power_of_two()
+                        .clamp(RMS_NORM_WARP, RMS_NORM_MAX_BLOCK)
+                };
+                let cfg = LaunchConfig {
+                    grid_dim: (rows_i32 as u32, 1, 1),
+                    block_dim: (block as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let root = if vec {
+                    "rmsnorm_rows_vec8"
+                } else {
+                    "rmsnorm_strided"
+                };
+                let func = dev.get_or_load_func(&kernel_name::<T>(root), &kernels::REDUCE)?;
+                let mut builder = func.builder();
+                builder.arg(&src);
+                builder.arg(&alpha);
+                builder.arg(&dst);
+                crate::builder_arg!(
+                    builder,
+                    stride[0] as i64,
+                    stride[1] as i64,
+                    stride[2] as i64
+                );
+                let stride_d = stride[3] as i64;
+                if !vec {
+                    builder.arg(&stride_d);
+                }
+                crate::builder_arg!(
+                    builder,
+                    heads,
+                    seq_len,
+                    dim_i32,
+                    self.eps,
+                    i32::from(self.round_normed)
+                );
+                // SAFETY: ffi.
+                unsafe { builder.launch(cfg) }.w()?;
+                Ok(dst)
+            }
+        }
+
+        let dev = s1.device();
+        let slice = S {
+            eps: self.eps,
+            round_normed: self.round_normed,
+        }
+        .map(&s1.slice, l1, &s2.slice, l2, dev)?;
+        let dst = crate::CudaStorage {
+            slice,
+            device: dev.clone(),
+        };
+        Ok((dst, l1.shape().clone()))
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -694,7 +845,48 @@ pub fn rms_norm(xs: &Tensor, alpha: &Tensor, eps: f32) -> Result<Tensor> {
             alpha.shape()
         )
     }
-    xs.apply_op2_no_bwd(alpha, &RmsNorm { eps })
+    let xs = if xs.device().is_cuda() && xs.rank() == 4 {
+        xs.clone()
+    } else {
+        xs.contiguous()?
+    };
+    xs.apply_op2_no_bwd(
+        &alpha.contiguous()?,
+        &RmsNorm {
+            eps,
+            round_normed: false,
+        },
+    )
+}
+
+/// RMS norm in transformers' order: normalize in f32, cast to the input dtype, then scale by the weight.
+pub fn rms_norm_cast_then_scale(xs: &Tensor, alpha: &Tensor, eps: f32) -> Result<Tensor> {
+    if xs.device().is_cuda() && alpha.dtype() == xs.dtype() {
+        if xs.dim(D::Minus1)? != alpha.dims1()? {
+            crate::bail!(
+                "shape mismatch in rms-norm {:?} {:?}",
+                xs.shape(),
+                alpha.shape()
+            )
+        }
+        let xs = if xs.rank() == 4 {
+            xs.clone()
+        } else {
+            xs.contiguous()?
+        };
+        return xs.apply_op2_no_bwd(
+            &alpha.contiguous()?,
+            &RmsNorm {
+                eps,
+                round_normed: true,
+            },
+        );
+    }
+    let dtype = xs.dtype();
+    let xs = xs.to_dtype(crate::DType::F32)?;
+    let var = xs.powf(2.)?.mean_keepdim(D::Minus1)?;
+    let xs = xs.broadcast_mul(&(var + f64::from(eps))?.recip()?.sqrt()?)?;
+    xs.to_dtype(dtype)?.broadcast_mul(alpha)
 }
 
 #[derive(Debug, Clone)]

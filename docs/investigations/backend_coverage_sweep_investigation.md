@@ -661,3 +661,30 @@ Question: where do the tiny Qwen3.5-MoE's MTP verify rows part from decode (Run 
   silently). Quantized caches still refuse it: `QUANT_HEAD_MULTIPLE`, the KV format's own limit.
 - Model matrix: `kimi_linear_paged` f32/bf16/f16 lose their `error`; what remains is the CPU fallbacks it shares
   with the eager rows (#1311, #1312). `local_ci --lint --vulkan`: 193/193.
+
+## Run 24 - 2026-12-16 13:05
+
+#1336 (CUDA F32 RMS norm 89 us in the speed column, 12% of bound) and #1314 (inference-tensor's `rms_norm`,
+`arg_sort_last_dim`, `sort_last_dim` erroring on CUDA; inference-nn had its own copies).
+
+- Called directly (CUDA events around 10 calls, median of 20), 512 x 2048: F32 15.0 us, BF16 8.7 us. The speed column
+  reproduced 89.1 / 5.3 us; nsys over it: `rms_norm_rows_vec8_kernel<float>` 12.3 us a call (73 calls), so the kernel
+  was never slow.
+- The GPU sat idle between F32 calls: host launch gaps 7 us, but each sample's first `cuMemAllocAsync` took 743-747
+  us (14 in the F32 window, none in BF16's, which had one 414 us H2D copy). A pool at its default release threshold
+  hands memory back at every event sync, and the next sample maps the 4 MiB output again. Engines retain the pool
+  (`retain_cuda_memory_pool`, threshold u64::MAX); the speed test didn't.
+- Speed test now retains the pool for its run. Whole column before/after, rows moving past 1.3x: rms_norm F32 89.1 ->
+  13.7 (12% -> 73%), attention decode head 128 32K BF16 300.9 -> 230.4. Nothing else moved.
+- One implementation per op: the strided-4D and vec8 RMS norm kernels move from inference-nn's `sort.cu` (host
+  launchers) into inference-tensor-kernels' `reduce.cu` (`rmsnorm_strided_*`, `rmsnorm_rows_vec8_*`), behind
+  `inference_tensor::nn::ops::rms_norm` and a new `rms_norm_cast_then_scale` (transformers' rounding order; CUDA by
+  the kernel, elsewhere composed). inference-nn's `ops::rms_norm` and `rms_norm_cast_then_scale` re-export them.
+- The argsort kernels move the same way: the shared-memory row sort (padded row up to 8192 columns), and for longer
+  rows a global bitonic sort over every row in one launch a step (the old path looped launches row by row, with a
+  `cudaMallocAsync` per call). `ArgSortOp` is gone; its callers use `arg_sort_last_dim` / `sort_last_dim`, and its
+  two CUDA tests (both kernels, 13 shape/dtype cases incl. 8193-20000 columns, offset views; padding with
+  negatives) now run in inference-tensor's `sort::cuda_tests` and pass.
+- Speed column after the move: rms_norm F32 13.7 us (83% of that run's bound), F16 5.4, BF16 5.3: unchanged.
+- `cuda.gaps` (inference-tensor op matrix) loses all 12 rows (rms_norm, arg_sort asc/desc, sort_values, each dtype):
+  the CUDA column has no gaps left.

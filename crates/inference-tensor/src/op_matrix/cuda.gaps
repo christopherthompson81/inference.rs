@@ -1,13 +1,2 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-rms_norm f32 error
-rms_norm bf16 error
-rms_norm f16 error
-arg_sort_asc f32 error
-arg_sort_asc bf16 error
-arg_sort_asc f16 error
-arg_sort_desc f32 error
-arg_sort_desc bf16 error
-arg_sort_desc f16 error
-sort_values f32 error
-sort_values bf16 error
-sort_values f16 error
+

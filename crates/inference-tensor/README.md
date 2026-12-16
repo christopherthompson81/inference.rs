@@ -33,8 +33,9 @@ Derived from [candle](https://github.com/huggingface/candle) 0.11.0 at rev `e65e
 - `src/cuda_backend/mod.rs`: kernel names spell F8E4M3 `f8_e4m3`, as candle-kernels defines them (upstream asked for
   `f8e4m3`, so every F8E4M3 cast, binary and comparison kernel failed to load), and a strided F8E4M3 copy runs
   `ucopy_u8` (`ucopy_f8_e4m3` is sm89+ only, the casts sm80+).
-- `src/sort.rs`: the CUDA arm of `arg_sort_last_dim`/`sort_last_dim` is removed with candle-kernels' `sort.cu`;
-  inference-nn's `ArgSortOp` sorts on CUDA.
+- `src/sort.rs`: the CUDA arm of `arg_sort_last_dim`/`sort_last_dim` launches inference-tensor-kernels' `asort_*`
+  (one block a row from shared memory up to 8192 padded columns; past that a global bitonic sort over every row, a
+  launch a step) in place of candle's per-row kernel.
 
 ## Changes from candle-nn
 
@@ -48,9 +49,10 @@ Paths are candle-nn's, now under `src/nn/`.
   flash attention), `kv_cache`, `rnn`, `encoding`, `sequential`, `func` and `sampling` with their re-exports;
   `src/rotary_emb.rs` (inference-quant's `rotary` is the one RoPE); and the npz, pth, routing, sharded and
   renaming backends in `src/var_builder.rs` (inference-quant has its own sharded loader); `rms_norm_slow` and
-  `layer_norm_slow` in `src/ops.rs`; the CUDA arm of `ops::rms_norm`, so `ops::rms_norm` and `RmsNorm` fail on
-  contiguous CUDA input (inference-nn's `ops::rms_norm` is the CUDA one, f32/f16/bf16; candle's f64 CUDA kernel is
-  gone).
+  `layer_norm_slow` in `src/ops.rs`.
+- `src/ops.rs`: the CUDA arm of `rms_norm` runs inference-tensor-kernels' `rmsnorm_*` (f32/f16/bf16; candle's f64
+  CUDA kernel is gone) and reads a rank-4 input through its strides; `rms_norm_cast_then_scale` added
+  (transformers' rounding order).
 - Rust edition 2024 (upstream is 2021), inherited from the workspace: `cargo fix --edition`'s rewrites (`unsafe extern`
   blocks, `unsafe {}` around the unsafe operations inside an `unsafe fn`, including the NEON kernels, and two closure
   patterns written out), the thread pool's `gen` variable and field renamed `generation` (`gen` is now reserved),
