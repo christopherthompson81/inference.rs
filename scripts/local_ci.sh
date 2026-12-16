@@ -86,8 +86,10 @@ if [[ $tests -eq 1 || $cuda -eq 1 || $metal -eq 1 ]] && ! cargo nextest --versio
     echo "cargo-nextest is required: curl -LsSf https://get.nexte.st/latest/$platform | tar zxf - -C ~/.cargo/bin" >&2
     exit 2
 fi
-# RLIMIT_NPROC counts every process the user runs, so this test never shares the machine with another suite.
-ALONE='package(inference-sandbox) & test(rlimit_nproc_caps_processes)'
+# RLIMIT_NPROC counts every process the user runs, and the llama_tiny ones read the device's free memory, which the
+# Vulkan suite moves on the same GPU, so these never share the machine with another suite.
+ALONE='(package(inference-sandbox) & test(rlimit_nproc_caps_processes))
+    | (package(inference) & test(/^llama_tiny::(a_cuda_model_reports_its_memory|a_full_device_evicts_the_idle_model|a_removed_cuda_model_frees_its_memory_before_returning)$/))'
 # a suite's own expression narrowed by --filter; a filter matching none of a suite's tests passes it
 narrowed() { if [[ -n $filter ]]; then echo "($1) & ($filter)"; else echo "$1"; fi; }
 NO_TESTS=(--no-tests=pass)
