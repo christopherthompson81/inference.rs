@@ -59,7 +59,7 @@ const SSM_OUT: f32 = 0.24;
 const SSM: [f32; 5] = [0.35, 0.25, 0.4, 0.5, 0.3];
 const MLP: [f32; 2] = [0.88, 0.59];
 
-fn config(gated_norm: bool, mup: bool) -> serde_json::Value {
+pub(crate) fn config(gated_norm: bool, mup: bool) -> serde_json::Value {
     let mut config = serde_json::json!({
         "architectures": ["FalconH1ForCausalLM"],
         "model_type": "falcon_h1",
@@ -101,7 +101,7 @@ fn config(gated_norm: bool, mup: bool) -> serde_json::Value {
     config
 }
 
-fn weights(gated_norm: bool) -> anyhow::Result<HashMap<String, Tensor>> {
+pub(crate) fn weights(gated_norm: bool) -> anyhow::Result<HashMap<String, Tensor>> {
     let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED);
     let normal = Normal::new(0f32, WEIGHT_STD)?;
     let mut random = |shape: &[usize]| {
@@ -194,7 +194,7 @@ fn folded(weights: &HashMap<String, Tensor>) -> anyhow::Result<HashMap<String, T
         .collect()
 }
 
-fn checkpoint(
+pub(crate) fn checkpoint(
     config: serde_json::Value,
     weights: &HashMap<String, Tensor>,
 ) -> anyhow::Result<tempfile::TempDir> {

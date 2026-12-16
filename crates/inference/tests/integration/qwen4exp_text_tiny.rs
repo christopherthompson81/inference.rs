@@ -74,7 +74,7 @@ const MTP_N_PREDICT: usize = 2;
 // every drafter layer windowed, which its decode graphs need
 const DFLASH_WINDOW: usize = 32;
 // above every test's context, so QSA keeps every key
-const DENSE_BUDGET: usize = 1024;
+pub(crate) const DENSE_BUDGET: usize = 1024;
 // two blocks of 4: QSA selects from the 12th token on
 const SPARSE_BUDGET: usize = 8;
 // a reference coded from the model's own logits diverges from them by the code's rounding alone
@@ -101,7 +101,7 @@ const STREAM_TEXT_REPEATS: usize = 8;
 const STREAM_CTX: usize = 48;
 const STREAM_CHUNKS: usize = 3;
 
-fn tiny_flash_next(budget: usize) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn tiny_flash_next(budget: usize) -> anyhow::Result<tempfile::TempDir> {
     tiny_flash_next_with(budget, false)
 }
 

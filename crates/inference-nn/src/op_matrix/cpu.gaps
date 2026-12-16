@@ -1,0 +1,5 @@
+# case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+attn_window_decode_d256_g4 bf16 off
+attn_sinks_prompt_d64_g8 bf16 off
+attn_sinks_decode_d64_g8 bf16 off
+attn_sinks_window_prompt_d64_g8 bf16 off

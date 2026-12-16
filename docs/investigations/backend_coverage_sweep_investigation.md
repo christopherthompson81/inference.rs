@@ -1,0 +1,276 @@
+# Backend coverage sweep (#1304)
+
+Gap finding: the same ops, weights and inputs through the CPU, CUDA and Vulkan, in F32, BF16 and F16, against the CPU's
+F32 result. A gap is a missing kernel (error), a host round trip (Vulkan's `on_cpu!` and custom ops without a Vulkan
+build), a conversion to F32 around a kernel, or a result out of tolerance. Each gap found gets its own issue; this log
+tracks the harness and the table.
+
+Slices, in order: (1) the op matrix over inference-tensor's ops, (2) the quantized matmuls by weight type and row count,
+(3) attention and caches, (4) the loaders by format, (5) the tiny models end to end, then the speed column.
+
+## Run 1 - 2026-12-15 16:02
+
+Starting slice 1. What exists: Vulkan's backend falls back to the CPU in 22 `on_cpu!` sites plus `scatter_set`,
+`scatter_add_set`, `copy_strided_src`, `copy2d` and `const_set` (each copies to the host by hand) and any custom op
+whose `vulkan_fwd` returns `None` (`storage.rs` `apply_op1/2/3`). None of them is counted or reported. `cmp` has no
+Vulkan kernel at all (always `on_cpu!`). 16-bit reductions over a non-last dim and 16-bit matmuls without a 16-bit
+kernel widen to F32 (`widened()`), which only the kit's dispatch counts show (`convert_*` pipelines).
+
+Plan: count each fallback by op and input dtype (`inference_tensor::vulkan::cpu_fallbacks`), and a harness
+(`inference_tensor::op_matrix`) that runs each case on a backend in each dtype, classifies it (native / widened /
+cpu / error / off), and compares the non-native entries against a committed gap list per backend, so a new gap and a
+closed one both fail the test until the list is updated.
+
+## Run 2 - 2026-12-15 16:18
+
+Slice 1 built: `note_cpu_fallback` at every Vulkan host round trip (the 22 `on_cpu!` sites, the five hand-written ones,
+custom ops without a Vulkan build in `apply_op1/2/3` and every in-place custom op), `inference_tensor::op_matrix` with
+96 cases over inference-tensor's ops (elementwise and strided, broadcasts, compares, reductions and the long row,
+softmax/norms, sorts, conversions, matmuls at 1/7/130 rows and odd widths, cat/select/gather/scatter/index_add,
+convs and transposed convs, pools, upsampling), each in F32/BF16/F16 against the CPU's F32 result over the same
+rounded inputs. Tolerance: the largest error over the reference's RMS, F32 5e-3, BF16 3e-2, F16 5e-3; indices exact.
+
+`INFERENCE_OP_MATRIX_UPDATE=1 scripts/local_ci.sh --tests|--vulkan|--cuda --filter='test(op_matrix)'` wrote the
+lists (`crates/inference-tensor/src/op_matrix/{cpu,cuda,vulkan-nvidia}.gaps`). Times: CPU 0.06 s, CUDA 0.8 s,
+Vulkan 0.6 s.
+
+CPU (5):
+- `conv2d`, `conv2d_stride`, `conv2d_1x1` BF16: error `unsupported dtype BF16 for op matmul` (the im2col product).
+  `conv1d` and the plain BF16 matmuls pass.
+- `matmul_1_row` F16 off, 2.0e-2: a one-row F16 product (7 and 130 rows pass).
+- `softmax_first` BF16 off, 4.1e-2: softmax over dim 0 is composed of ops, each rounding to bf16 (`softmax_last`,
+  one fused op, passes). CUDA and Vulkan both pass it in BF16.
+
+CUDA (12): inference-tensor's own `rms_norm` (`no cuda implementation for rms-norm`) and `arg_sort_last_dim` /
+`sort_last_dim` (`no cuda implementation for argsort`) in every dtype. Models don't reach them: inference-nn's
+`ops::rms_norm` and `ArgSortOp` route CUDA to inference-nn's kernels. Two implementations per op, the lower one
+failing on CUDA.
+
+Vulkan (69), all host round trips, no error and nothing off:
+- every dtype: `cmp` (eq/lt/ge, and `cumsum` through it), `where_cond`, `erf`, `argsort` (both sorts), `scatter_set`,
+  `scatter_add_set`, `index_add`, `conv_transpose1d/2d`, `avg_pool2d`, `max_pool2d`, `upsample_nearest2d`,
+  `upsample_bilinear2d` (both corner modes), `to_dtype` from U8 and to U32;
+- BF16/F16 only: `index_select` (rows and columns), `gather`;
+- `cumsum` BF16/F16 also widens (`convert_bf16`, `convert_half_f16`).
+
+Native everywhere on Vulkan: the unary set but erf, binaries and broadcasts, strided inputs, reductions both ways,
+softmax/norms, F32/BF16/F16 matmuls at every shape, conv1d (depthwise too), conv2d (1x1, stride, depthwise), cat,
+F32 index_select/gather.
+
+Break probe: Vulkan `affine` adding 0.01 fails the test (`new: affine f32 off ... ceil/floor/round off` through their
+`* 4.0`, and `eq` moving from `cpu:cmp` to `off cpu:cmp`); reverted. `--lint --vulkan` 189/189.
+
+Filed: Vulkan compares/where_cond/erf/conversions #1310, sorting #1311, scatter/index_add/16-bit selects #1312,
+transposed convs/pools/upsampling #1313; CUDA's tensor-level rms_norm and sorts #1314; CPU BF16 conv2d and one-row
+F16 matmul #1315.
+
+## Run 3 - 2026-12-15 16:39
+
+Slice 2, dense quantized matmuls: `crates/inference-nn/src/op_matrix/` builds each type `requantize::writable_types()`
+writes (33: F32/F16/BF16, the legacy and K types but Q8_1/Q8_K, IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL/XS and
+ik's IQ2-4_K/KS/KSS/KL/KT) at 256 x 2816 (flat imatrix), through `gguf_linear` (new: the loader's own `quant_linear`,
+multi-row decode on as decoders load), at 1, 3, 8, 70 and 200 rows. Reference: the CPU F32 product with the layer's
+`dequantize_w`. Tolerance 5e-2 (int8 activation blocks). Not covered, no writer: IQ4_KT, IQ5_K, IQ6_K, IQ5_KS,
+MXFP4, NVFP4.
+
+Harness change first: the BF16 run of a cm2 prompt matmul dispatched `convert_f16_bf16` (its f16 operand), which the
+F32 run does too as `convert_f16`, and it read as widening. A 16-bit run now counts as widened only when it dispatches
+more conversion kernels than the case's F32 run, and lists the ones the F32 run lacks.
+
+CPU 6.3 s, Vulkan 6.8 s, CUDA 8.2 s.
+
+CPU: no gaps. CUDA: no gaps (errors and results only: CUDA has no fallback or conversion count).
+
+Vulkan (386 entries):
+- 16 types fail at load in every dtype and row count (`<type> weights are not supported on Vulkan`): IQ1_S, IQ1_M,
+  IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ2_K, IQ3_K, IQ4_K, IQ2_KS, IQ3_KS, IQ4_KSS, IQ2_KL, IQ1_KT, IQ2_KT, IQ3_KT.
+- F32, F16 and BF16 GGUF weights and Q2_K run the whole product on the CPU (`cpu:qmatmul`): their QTensor stays in
+  host storage and `QTensor::vulkan_fwd` declines anything but `QStorage::Vulkan`. The loader builds exactly this for
+  a GGUF linear stored unquantized.
+- BF16 activations: the 8-row multi-row matvec writes f32 and narrows (`convert_bf16`) for every type, where 3 rows
+  writes bf16; the `mul_mmc_*` prompt kernels (Q3_K, IQ4_NL, IQ3_S, IQ4_KS at 70 and 200 rows) have no bf16 output.
+  The cm2 and int8 matrix-core kernels take bf16 natively.
+- F16 activations: every type widens (`widen_f16` in, `convert_f16` out); there are no f16 activation builds.
+
+Kernels by rows (F32, NVIDIA): 1 row `mat_vecs_<t>`, 3 and 8 `mat_vecs_multi_<t>`, 70 and 200 `mul_mm_cm2_<t>` (Q8_0
+at 200 `mul_mmq_cm_q8_0`, Q5_K too), `mul_mmc_<t>` for Q3_K, IQ4_NL, IQ3_S, IQ4_KS.
+
+Break probe: Vulkan's quantized forward scaling Q4_K's output by 1.1 fails all 15 Q4_K entries (`off`); reverted.
+`--lint --vulkan` 190/190.
+
+Filed: Vulkan's 16 unsupported types #1317, F32/F16/BF16 GGUF linears and Q2_K on the CPU #1318, BF16/F16 activation
+conversions #1319; the six types no writer produces (IQ4_KT, IQ5_K, IQ6_K, IQ5_KS, MXFP4, NVFP4) #1320.
+
+## Run 4 - 2026-12-15 17:12
+
+Slice 2b, MoE experts: each writable type's gated stacks (4 experts, hidden 512, intermediate 256, top 2) written to a
+temporary GGUF (`gguf_file::write_header`), opened through `GgufWeightSource` and built by `MoEExperts::new` as Qwen's
+layers build them, at 1, 3, 8, 70 and 200 tokens. Reference: the routed SwiGLU over the dequantized stacks in F32.
+
+Three harness mistakes on the way, each found by a probe rather than assumed:
+- First CPU run: every quantized type "off" growing with tokens (1 token fine, 200 tokens 0.3). Per-token probe on
+  Q8_0: each token 3% of its own RMS, batch-independent (a token's output identical in batches of 3 to 8). The
+  metric was the fault: the worst value over the whole output's RMS punishes tokens whose outputs are large. Then
+  still 7-11% on the 256-block types at 8+ tokens: the CPU quantizes the down projection's input (silu(gate) * up,
+  heavy-tailed) to Q8_K, one scale per 256, and the worst value of a long row lands several times its RMS error out.
+  The metric is now each row's RMS error over the row's RMS (floored at a quarter of the output's), worst row.
+- Unquantized stacks erred in BF16/F16 (`dtype mismatch in mul, lhs: F32, rhs: BF16`): the harness opened the
+  weight source in F32 and passed routing weights in the activation dtype. Models open the source in their dtype and
+  the router's top-k returns F32 weights (`moe_router_topk`). Fixed both; then the BF16 runs showed `convert_bf16` on
+  every type: the harness converting its own weights on the device. `Inputs::held_in` builds them in F32 directly.
+- Error messages kept only their first line (`moe experts forward`); the table now joins the chain.
+
+Expert stacks of a type with no Vulkan expert kernel run on the host from the mapped blocks (`MappedCpuExperts`),
+dispatching nothing and counted nowhere; it now counts as `cpu:moe_experts_mapped_cpu`
+(`inference_tensor::vulkan::note_cpu_fallback` is public for crates above inference-tensor).
+
+Tolerances set from measured worst cases, each with ~2x margin to the next: F32 2e-3, BF16 1.5e-2, F16 2e-3; dense
+quantized 1e-2 (CPU and Vulkan worst 5.1e-3); experts 8e-2 (worst 5.0e-2). The table prints each entry's error.
+
+Measured:
+- Dense quantized: CPU and Vulkan <= 5.1e-3 every type. CUDA 4-5e-3 except the types with a per-block minimum or
+  delta at 70 and 200 rows, in every dtype: Q4_1, Q5_1, Q2_K, Q4_K, Q5_K, IQ1_S 1.6-2.0e-2 (8 rows 3.9-6.4e-3).
+- Experts at 200 tokens: Vulkan 0.6-5e-3 (cm2 and grouped kernels); CPU up to 2.8e-2 (Q8_K on the down input);
+  CUDA 1.4-2.0e-2, and the same minimum-term types 3.1-4.6e-2 (Q2_K 4.6e-2, Q5_K 4.1e-2, Q4_K 3.8e-2, Q5_1 3.5e-2,
+  IQ1_S 3.4e-2, Q4_1 3.1e-2). CUDA's IQ1_M experts 5e-7 (an exact path).
+- Tensor ops: CUDA `sum_last` F16 4.4e-3 (sum_long_row 8.1e-4, so the short-row reduction sums in f16), new on the
+  list; CPU `softmax_first` BF16 8.2e-3, off the list (four bf16 roundings, within 1.5e-2); CPU `matmul_1_row` F16
+  3.5e-3, still on.
+
+Lists: CPU none (dense and experts). CUDA: the six minimum-term types at 70/200 rows, 36 entries. Vulkan experts: 17
+types on the host in every dtype (Q2_K and #1317's 16), unquantized stacks converting in BF16, F16 widening
+everywhere (#1319).
+
+Break probes: Vulkan's expert combine scaling its routing weights by 1.1 fails 195 expert entries (the host-path
+types and float stacks don't pass through it); reverted. `--lint --tests` 3566/3566, `--lint --vulkan` 190/190.
+
+## Run 5 - 2026-12-15 17:58
+
+Slice 3a, attention: `Sdpa::run_attention` as decoders call it, 8 query heads, against softmax(scale QK^T + mask)V
+written out in F32 (`crates/inference-nn/src/op_matrix/attention.rs`). Shapes: head 64/128/256/512 at GQA 4 as a
+70-token prompt (causal), decode and a 4-token verify against a 300-token cache, and a bidirectional prompt; GQA 1
+and 8 at head 128; window 32 (prompt, decode), softcap (prompt, decode), sinks (prompt, decode, windowed prompt) and a
+two-block custom mask (a vision encoder's two images). q and k are scaled by 2 (exact) so scores reach a few units.
+
+Causal masks come from `CausalMasker::make_causal_mask`, as decoders get them: `CausalFlash` on CUDA (flash) and
+Vulkan, a rank-2 tensor elsewhere. The first CPU run passed `CausalFlash` everywhere and showed BF16 1.6e-2 on CPU
+prompts: that's the eager fallback a CPU-mapped layer of a CUDA model takes (`run_attention` builds the mask and
+runs `run_attention_noflash`), not the CPU decoder's path, which at 2e-3 matches decode. Noted, not listed.
+
+Measured (each row's RMS error over its RMS):
+- Fused paths: F32 <= 3e-6 (Vulkan's flash_attn_cm 8e-4, its f16 matrix-core products), F16 <= 1e-3, BF16 <= 2.3e-3.
+- Eager paths in 16 bits: BF16 0.77-1.7e-2, F16 1.1-2.2e-3. The probabilities are rounded to the dtype before P.V.
+  Where: every 16-bit Vulkan shape (no BF16/F16 flash kernel: `matmul_bf16_cm64`/`_dot` + `rows_f32` softmax, and
+  widened), CUDA head 512 (prompt 1.4e-2, decode 8.4e-3, verify 1.7e-2, bidirectional 1.5e-2; heads 64-256 at
+  ~2e-3), CPU windowed decode (8.3e-3; unwindowed decode 1.8e-3) and CPU sinks (8.6e-3, unfused). Softcap cases sit
+  lower (3.9-4.6e-3) as the cap flattens the scores.
+- Vulkan's F32 flash kernels (`flash_attn_cm`, `flash_decode`) take heads 64 and 128 only; 256 and 512 run eager in
+  F32 (exact, slower).
+- Vulkan sinks error in every dtype: `softmax_with_sinks cpu_fwd: sinks must be on CPU`. The op has no Vulkan kernel;
+  the custom-op host fallback moves the logits but the op carries its sinks tensor inside, still on the device.
+  gpt-oss doesn't hit it by default (paged attention on Vulkan), only with paging off.
+- CPU sinks decode F16 3.9e-3 against 1.3e-3 for the sinks prompt; within the attention tolerance.
+
+Tolerance for every attention case and dtype: 5e-3, between the fused paths' worst (2.3e-3) and the eager BF16
+paths' best (7.7e-3). Lists: CPU 4 (windowed decode, sinks x3, BF16), CUDA 4 (head 512, BF16), Vulkan 59 (23 BF16 off,
+all 16-bit widened, sinks erroring).
+
+Break probe: softmax scale x1.02 at the top of `run_attention` fails all 80 attention entries not already listed on
+CPU and on CUDA; reverted. `--lint --tests` 3566/3566, `--lint --vulkan` 190/190, CUDA op matrix filter passes.
+
+## Run 6 - 2026-12-15 18:24
+
+Slice 3b, the paged KV cache (`crates/inference-nn/src/op_matrix/paged.rs`): per storage type (dense, F8E4M3, q8, q8/q4,
+q4, q3, NVFP4), heads 128 and 256 at GQA 4, caches allocated by `CacheEngine::new` as the loader allocates them, a
+300-token prompt written through `PagedAttention::forward` (a first chunk, the masker's mask), then a decode step or
+a 4-token verify step over it (`DecodePagedRows::build_materialized`, Standard or FlashInfer metadata as
+`AttentionBackendKind::from_cache` picks), against F32 attention over the unrounded K/V.
+
+Harness mistakes found on the way:
+- `build()` stages decode tensors on the host for graphs; CUDA rejected them (`slot_mapping must be a cuda tensor`).
+  The tests use `build_materialized()`, and so does this.
+- Verify passed the masker's 4-token mask. Decoders pass `AttentionMask::None` on every step after a first prompt
+  chunk (`DecoderModel::masks`), the metadata's per-row lengths doing the masking. With a mask, a step takes another
+  route: GPU through the prompt path (error ~8, garbage), CPU through the custom-mask decode where every row saw
+  row 0's 301 keys (probe: each row equal to attention over the first 301 keys to 4e-8). No decoder passes that, so
+  not listed; noted in case a model ever does.
+- `decode_window` is the step's width (core passes the input width), not 1.
+- A GPU build has no paged backend on the CPU (`reshape_and_cache` sends non-Vulkan caches to CUDA: `key must be a
+  cuda tensor`), and the loader turns paging off there (`paged_attn_supported_on`). The paged cases now run on
+  their own lists (`{backend}-paged.gaps`) where that rule allows, so the CPU list doesn't depend on the build.
+
+Measured (row RMS error over row RMS; decode and verify alike):
+
+| cache | CUDA | Vulkan | CPU |
+|---|---|---|---|
+| dense | <= 1.8e-3 | <= 1.7e-3 | <= 1.7e-3 |
+| F8E4M3 | 3.8-4.8e-2 | refused | refused |
+| q8 | 0.9-1.1e-2 | 0.9-1.1e-2 | refused |
+| q8/q4 | 8.6-9.5e-2 | same | refused |
+| q4 | 0.14-0.15 | same | refused |
+| q3 | 0.28-0.31 | same | refused |
+| NVFP4 | 0.15-0.19 | same | refused |
+
+CUDA and Vulkan agree to two digits on every quantized type: the cost is the cache's own rounding, amplified by the
+sharpened scores (q and k x2). V at 4 bits is most of q8/q4's cost (10x q8). Refusals come at allocation: FP8 "only
+supported on CUDA or Metal" (Vulkan, CPU), quantized "requires the CUDA or Vulkan paged-attention backend" (CPU).
+Vulkan's 16-bit entries widen (the prompt's eager attention and the cache write's conversions, #1319/#1322).
+
+Tolerances per type, ~1.6x its measured cost: dense 5e-3, F8 5e-2, q8 1.5e-2, q8/q4 0.15, q4 0.25, q3 0.45,
+NVFP4 0.3. Break probe (softmax scale x1.05 in `forward_impl`, CUDA) fails all 36 dense, F8 and q8 entries and none
+of the 4-bit and lower ones: their tolerance absorbs a 5% scale error. Tightening them needs a reference over the
+dequantized cache (a host q-bit quantizer, which `kv_quant` lacks; it has NVFP4's), left as a follow-up.
+
+Lists: CPU paged 72 (every non-dense type refused), CUDA paged none, Vulkan paged 60 (F8 refused, 16-bit widening).
+`--lint --tests` 3566/3566, `--lint --vulkan` 190/190, CUDA op matrix 4/4.
+
+## Run 7 - 2026-12-15 18:46
+
+Slice 4, whole models (`crates/inference/tests/integration/model_matrix.rs`): each architecture's tiny random-weight
+checkpoint (Llama, Gemma 3, Qwen3.5, Qwen3.8-Flash-Next dense, Nemotron-H, Kimi Linear, Falcon-H1, ERNIE 4.5 MoE),
+loaded through the SDK on a backend in F32, BF16 and F16, eager and paged, scoring a 40-token prompt through one
+prefill (row 0) and through decode steps from token 32 (row 1); log-probs centred (the shared -ln V dropped).
+Reference: the CPU, F32, eager. The sparse Flash-Next fixture accepts 11 tokens, left out.
+
+Tolerance: a random tiny model amplifies rounding by its own measure (CPU BF16 alone: Gemma 3 7.8e-3, Llama 1.8e-2,
+Kimi 0.16, Flash-Next 0.30), so no per-dtype constant fits. Each case is held to 2x the CPU's eager error for its model
+and dtype, F32 to 2x the CPU's F16 error (Vulkan's F32 multiplies f16 operands on matrix cores). The harness gained
+`Case::with_dtype_tolerance`. The CPU column is then the baseline (its eager list holds only errors); CPU paged stays
+within 2x eager everywhere. Paged lists apart, by `paged_attn_supported_on` as in the nn matrix.
+
+Errors hide behind "The model failed to process the request."; loads use `with_logging()` so the engine logs the
+cause (`error response: ...`). Findings:
+
+CUDA
+- Qwen3.5 and Flash-Next in F32: `prepare_recurrence_inputs_cuda only supports f16/bf16, got F32` (eager and paged).
+- F16 Flash-Next, Kimi Linear, ERNIE 4.5 MoE: `the model's logits are not finite` (eager and paged). CPU and Vulkan
+  F16 run them (CPU F16 errors 2.0e-2, 4.5e-3, 6.1e-3).
+- Paged, every hybrid model (Qwen3.5, Nemotron-H, Falcon-H1) in every dtype it otherwise runs: `prompt KV gather
+  requires 17792-33024 bytes, exceeding its preflight workspace limit of 0 bytes`, on the first request after load.
+  Eager runs them. Unknown yet whether a real-size load sets the limit; first suspect the SDK path's planning.
+
+Vulkan
+- Nemotron-H and Falcon-H1 in BF16/F16 (eager and paged): `copy_rows takes 1 rows of a F32 [1, 544, 4] into BF16
+  [9, 544, 4]`: an F32 conv-state row into a 16-bit state pool.
+- Kimi Linear paged, every dtype: `paged decode of 2 heads over 2 kv heads, head size 80, context 512 (8 chunks)`
+  (the paged decode refuses head 80).
+- Host round trips a real model takes: Gemma 3 `cmp, where_cond` (every dtype), Flash-Next `index_select` (16-bit;
+  paged adds `add, affine, try_clone` in every dtype), Nemotron-H `index_add`, Kimi Linear `argsort,
+  rwkv7-state-write, scatter_add_set`, Falcon-H1 `selective-scan-cpu-slots` (F32; its 16-bit runs fail first).
+- 16-bit widening on every model (#1319).
+- Errors within 2x the CPU's elsewhere: Vulkan F32 1.6e-3 to 6.5e-3 (f16 matrix-core products), BF16 and F16 at the
+  CPU's level.
+
+CPU: no gaps, eager or paged.
+
+Break probe: Vulkan's `rms_norm` output x1.01 fails 11 F32/F16 entries over seven models; BF16 slips through (2x a
+BF16 error of up to 0.3 is wide). Reverted.
+
+Suites: `--lint --tests` 3567/3567; CUDA op and model matrices 6/6; `--lint --vulkan` failed one test once (190/191)
+and passed in six reruns; the failing run's output wasn't kept, so the test is unidentified. The Vulkan model matrix
+alone passed five of five.
+
+Follow-up on CUDA's paged hybrid failure: the tiny fixtures' heads are 32 (Qwen3.5) and 16 (Nemotron-H, Falcon-H1),
+sizes fattn lacks. With Qwen3.5 at head 64 (its graph fixture's) the paged runs score natively (BF16 2.7e-2, F16
+3.8e-3, the eager level). So a hybrid model whose head size fattn lacks gathers its prompt's KV, which the CUDA prompt
+admission's preflight never budgets (limit 0). Real hybrids at 64-256 don't reach it.

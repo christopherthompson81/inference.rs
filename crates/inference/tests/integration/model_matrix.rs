@@ -1,0 +1,270 @@
+//! The op matrix (`inference_tensor::op_matrix`) over whole models: each architecture's tiny random-weight checkpoint
+//! loaded on a backend in F32, BF16 and F16, scoring one prompt through a prefill (row 0) and through decode steps from
+//! `DECODE_FROM` (row 1), against the CPU's F32 scores. On Vulkan the entries also list the kernels a real model
+//! dispatched and the ops it ran on the host.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use inference::{
+    Model, ModelDType, MultimodalModelBuilder, PagedCacheSpec, PromptInput, PromptLogitsRequest,
+    TextModelBuilder,
+};
+use inference_tensor::op_matrix::{Case, Entry, Inputs, check_gaps, sweep};
+use inference_tensor::{DType, Device, Tensor};
+
+#[path = "../support/gemma3_tiny.rs"]
+mod gemma3_support;
+#[path = "../support/llama_tiny.rs"]
+mod llama_support;
+
+const PROMPT_LEN: u32 = 40;
+// the rows from here on score through decode steps in row 1
+const DECODE_FROM: usize = 32;
+// token ids below every tiny tokenizer's vocabulary
+const TOKEN_SPAN: u32 = 60;
+const TOKEN_STEP: u32 = 7;
+const FIRST_TOKEN: u32 = 3;
+// a random tiny model amplifies rounding by its own measure, so each backend is held to a multiple of the CPU's error
+// for the same model and dtype; F32 to the CPU's F16 error (Vulkan's F32 multiplies f16 operands on matrix cores)
+const BASELINE_FACTOR: f32 = 2.0;
+
+type Build = fn() -> anyhow::Result<tempfile::TempDir>;
+
+// (name, checkpoint, loads through the multimodal builder)
+fn architectures() -> Vec<(&'static str, Build, bool)> {
+    vec![
+        ("llama", llama_support::tiny_llama_checkpoint, false),
+        ("gemma3", gemma3_support::tiny_gemma3, true),
+        (
+            "qwen3_5",
+            || {
+                crate::qwen3_5_text_tiny::tiny_qwen3_5_text(
+                    crate::qwen3_5_text_tiny::HEAD_DIM,
+                    false,
+                )
+            },
+            false,
+        ),
+        (
+            "flash_next",
+            || crate::qwen4exp_text_tiny::tiny_flash_next(crate::qwen4exp_text_tiny::DENSE_BUDGET),
+            false,
+        ),
+        ("nemotron_h", crate::nemotron_h_tiny::checkpoint, false),
+        (
+            "kimi_linear",
+            || crate::kimi_linear_tiny::checkpoint(crate::kimi_linear_tiny::KIND),
+            false,
+        ),
+        (
+            "falcon_h1",
+            || {
+                let weights = crate::falcon_h1_tiny::weights(false)?;
+                crate::falcon_h1_tiny::checkpoint(
+                    crate::falcon_h1_tiny::config(false, false),
+                    &weights,
+                )
+            },
+            false,
+        ),
+        (
+            "ernie4_5_moe",
+            crate::ernie4_5_tiny::tiny_ernie4_5_moe,
+            false,
+        ),
+    ]
+}
+
+fn prompt() -> Vec<u32> {
+    (0..PROMPT_LEN)
+        .map(|i| FIRST_TOKEN + i * TOKEN_STEP % TOKEN_SPAN)
+        .collect()
+}
+
+fn device_name(device: &Device) -> &'static str {
+    if device.is_cuda() {
+        "cuda:0"
+    } else if device.is_vulkan() {
+        "vulkan:0"
+    } else if device.is_metal() {
+        "metal:0"
+    } else {
+        "cpu"
+    }
+}
+
+fn model_dtype(dtype: DType) -> ModelDType {
+    match dtype {
+        DType::BF16 => ModelDType::BF16,
+        DType::F16 => ModelDType::F16,
+        _ => ModelDType::F32,
+    }
+}
+
+async fn load(
+    dir: &Path,
+    multimodal: bool,
+    device: &str,
+    dtype: ModelDType,
+    paged: bool,
+) -> anyhow::Result<Model> {
+    let path = dir.to_string_lossy().to_string();
+    if multimodal {
+        let builder = MultimodalModelBuilder::new(path)
+            .with_dtype(dtype)
+            .with_device(device)
+            .with_logging();
+        let builder = if paged {
+            builder.with_paged_attn(PagedCacheSpec::default())
+        } else {
+            builder
+        };
+        return Ok(builder.build().await?);
+    }
+    let builder = TextModelBuilder::new(path)
+        .with_dtype(dtype)
+        .with_device(device)
+        .with_logging();
+    let builder = if paged {
+        builder.with_paged_attn(PagedCacheSpec::default())
+    } else {
+        builder
+    };
+    Ok(builder.build().await?)
+}
+
+// each position's log-prob of the next token, less the row's mean (the vocabulary's -ln(V) every row shares)
+async fn scores(model: &Model, decode_from: Option<usize>) -> anyhow::Result<Vec<f32>> {
+    let scored = model
+        .prompt_logits(PromptLogitsRequest {
+            reference: None,
+            record_from: None,
+            decode_from,
+            model: None,
+            prompt: PromptInput::Tokens(prompt()),
+            output: Default::default(),
+            audio: Vec::new(),
+        })
+        .await?;
+    let row: Vec<f32> = scored
+        .token_logprobs
+        .iter()
+        .skip(1)
+        .map(|l| l.unwrap_or(f32::NAN))
+        .collect();
+    let mean = row.iter().sum::<f32>() / row.len() as f32;
+    Ok(row.iter().map(|l| l - mean).collect())
+}
+
+fn run(dir: &Path, multimodal: bool, paged: bool, i: &Inputs) -> inference_tensor::Result<Tensor> {
+    // the reference: the CPU in F32, unpaged
+    let (device, dtype, paged) = match i.is_reference() {
+        true => ("cpu", ModelDType::F32, false),
+        false => (device_name(i.device()), model_dtype(i.dtype()), paged),
+    };
+    let runtime = tokio::runtime::Runtime::new()?;
+    let rows = runtime
+        .block_on(async {
+            let model = load(dir, multimodal, device, dtype, paged).await?;
+            anyhow::Ok([
+                scores(&model, None).await?,
+                scores(&model, Some(DECODE_FROM)).await?,
+            ])
+        })
+        .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))?;
+    let width = rows[0].len();
+    if rows[1].len() != width {
+        inference_tensor::bail!("decode scored {} rows, prefill {width}", rows[1].len());
+    }
+    Tensor::from_vec(rows.concat(), (2, width), &Device::Cpu)
+}
+
+fn cases(paged: bool) -> Vec<Case> {
+    architectures()
+        .into_iter()
+        .map(|(name, build, multimodal)| {
+            let dir =
+                Arc::new(build().unwrap_or_else(|e| panic!("building the tiny {name}: {e:#}")));
+            let attention = if paged { "paged" } else { "eager" };
+            Case::new(format!("{name}_{attention}"), move |i| {
+                run(dir.path(), multimodal, paged, i)
+            })
+        })
+        .collect()
+}
+
+// each case held to BASELINE_FACTOR times the CPU's eager error for its model and dtype
+fn with_baseline(cases: Vec<Case>, baseline: &[Entry]) -> Vec<Case> {
+    let cpu = |case: &str, dtype: DType| {
+        let model = case.rsplit_once('_').map_or(case, |(model, _)| model);
+        baseline
+            .iter()
+            .find(|e| e.case == format!("{model}_eager") && e.dtype == Some(dtype))
+            .and_then(|e| e.measured)
+    };
+    cases
+        .into_iter()
+        .map(|mut case| {
+            for dtype in [DType::F32, DType::BF16, DType::F16] {
+                let from = if dtype == DType::F32 {
+                    DType::F16
+                } else {
+                    dtype
+                };
+                if let Some(err) = cpu(&case.name, from) {
+                    case = case.with_dtype_tolerance(dtype, BASELINE_FACTOR * err);
+                }
+            }
+            case
+        })
+        .collect()
+}
+
+fn gap_list(backend: &str) -> String {
+    format!(
+        "{}/tests/fixtures/model_matrix/{backend}.gaps",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+// paged attention on its own list, where the build has a paged backend for the device (a GPU build has none on the
+// CPU, and the loader turns paging off there)
+fn check(device: &Device, backend: &str) {
+    let baseline = sweep(&Device::Cpu, &cases(false));
+    let eager = with_baseline(cases(false), &baseline);
+    check_gaps(&sweep(device, &eager), &gap_list(backend));
+    if inference_nn::utils::paged_attn_supported_on(device) {
+        let paged = with_baseline(cases(true), &baseline);
+        check_gaps(
+            &sweep(device, &paged),
+            &gap_list(&format!("{backend}-paged")),
+        );
+    }
+}
+
+#[test]
+fn cpu_model_matrix_matches_its_gap_list() {
+    check(&Device::Cpu, "cpu");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_model_matrix_matches_its_gap_list() {
+    let Ok(device) = Device::new_cuda(0) else {
+        eprintln!("skipping: no CUDA device");
+        return;
+    };
+    check(&device, "cuda");
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_model_matrix_matches_its_gap_list() {
+    let Ok(device) = Device::new_vulkan(0) else {
+        eprintln!("skipping: no Vulkan device");
+        return;
+    };
+    let vendor = inference_tensor::op_matrix::vendor(&device);
+    check(&device, &format!("vulkan-{vendor}"));
+}

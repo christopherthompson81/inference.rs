@@ -4019,7 +4019,8 @@ pub(crate) fn quantized_embedding(
 
 /// Runs a CPU kernel on the storages' copies, and gives back the Vulkan storage of its result.
 macro_rules! on_cpu {
-    ($self:ident, |$cpu:ident $(, $other:ident)*| $body:expr) => {{
+    ($self:ident, $op:expr, |$cpu:ident $(, $other:ident)*| $body:expr) => {{
+        crate::vulkan::note_cpu_fallback($op, $self.dtype);
         let $cpu = $self.cpu()?;
         $(let $other = $other.cpu()?;)*
         let out: CpuStorage = $body?;
@@ -4036,7 +4037,7 @@ impl BackendStorage for VulkanStorage {
             self.copy_words(&Layout::contiguous(self.count), &out, 0, &[1])?;
             return Ok(out);
         }
-        on_cpu!(self, |cpu| Ok::<_, crate::Error>(cpu))
+        on_cpu!(self, "try_clone", |cpu| Ok::<_, crate::Error>(cpu))
     }
 
     fn dtype(&self) -> DType {
@@ -4055,21 +4056,21 @@ impl BackendStorage for VulkanStorage {
         if self.native(l) {
             return self.map_f32(MapOp::Affine, l, None, [mul as f32, add as f32]);
         }
-        on_cpu!(self, |cpu| cpu.affine(l, mul, add))
+        on_cpu!(self, "affine", |cpu| cpu.affine(l, mul, add))
     }
 
     fn powf(&self, l: &Layout, e: f64) -> Result<Self> {
         if self.native(l) {
             return self.map_f32(MapOp::Powf, l, None, [e as f32, 0.0]);
         }
-        on_cpu!(self, |cpu| cpu.powf(l, e))
+        on_cpu!(self, "powf", |cpu| cpu.powf(l, e))
     }
 
     fn elu(&self, l: &Layout, alpha: f64) -> Result<Self> {
         if self.native(l) {
             return self.map_f32(MapOp::Elu, l, None, [alpha as f32, 0.0]);
         }
-        on_cpu!(self, |cpu| cpu.elu(l, alpha))
+        on_cpu!(self, "elu", |cpu| cpu.elu(l, alpha))
     }
 
     fn reduce_op(&self, op: ReduceOp, l: &Layout, dims: &[usize]) -> Result<Self> {
@@ -4118,11 +4119,11 @@ impl BackendStorage for VulkanStorage {
             }
             return Ok(out);
         }
-        on_cpu!(self, |cpu| cpu.reduce_op(op, l, dims))
+        on_cpu!(self, "reduce_op", |cpu| cpu.reduce_op(op, l, dims))
     }
 
     fn cmp(&self, op: CmpOp, rhs: &Self, l: &Layout, rhs_l: &Layout) -> Result<Self> {
-        on_cpu!(self, |cpu, rhs| cpu.cmp(op, &rhs, l, rhs_l))
+        on_cpu!(self, "cmp", |cpu, rhs| cpu.cmp(op, &rhs, l, rhs_l))
     }
 
     fn to_dtype(&self, l: &Layout, dtype: DType) -> Result<Self> {
@@ -4201,21 +4202,22 @@ impl BackendStorage for VulkanStorage {
             }
             return src.convert_half(from, count, dtype);
         }
-        on_cpu!(self, |cpu| cpu.to_dtype(l, dtype))
+        on_cpu!(self, "to_dtype", |cpu| cpu.to_dtype(l, dtype))
     }
 
     fn unary_impl<B: UnaryOpT>(&self, l: &Layout) -> Result<Self> {
         if let Some(op) = unary_op(B::NAME).filter(|_| self.native(l)) {
             return self.map_f32(op, l, None, [0.0; 2]);
         }
-        on_cpu!(self, |cpu| cpu.unary_impl::<B>(l))
+        on_cpu!(self, B::NAME, |cpu| cpu.unary_impl::<B>(l))
     }
 
     fn binary_impl<B: BinaryOpT>(&self, rhs: &Self, l: &Layout, rhs_l: &Layout) -> Result<Self> {
         if let Some(op) = binary_op(B::NAME).filter(|_| self.native(l) && rhs.dtype == self.dtype) {
             return self.map_f32(op, l, Some((rhs, rhs_l)), [0.0; 2]);
         }
-        on_cpu!(self, |cpu, rhs| cpu.binary_impl::<B>(&rhs, l, rhs_l))
+        on_cpu!(self, B::NAME, |cpu, rhs| cpu
+            .binary_impl::<B>(&rhs, l, rhs_l))
     }
 
     fn where_cond(
@@ -4226,7 +4228,8 @@ impl BackendStorage for VulkanStorage {
         f: &Self,
         f_l: &Layout,
     ) -> Result<Self> {
-        on_cpu!(self, |cpu, t, f| cpu.where_cond(l, &t, t_l, &f, f_l))
+        on_cpu!(self, "where_cond", |cpu, t, f| cpu
+            .where_cond(l, &t, t_l, &f, f_l))
     }
 
     fn conv1d(
@@ -4277,7 +4280,8 @@ impl BackendStorage for VulkanStorage {
                 .map_err(vk_err)?;
             return Ok(out);
         }
-        on_cpu!(self, |cpu, kernel| cpu.conv1d(l, &kernel, kernel_l, params))
+        on_cpu!(self, "conv1d", |cpu, kernel| cpu
+            .conv1d(l, &kernel, kernel_l, params))
     }
 
     fn conv_transpose1d(
@@ -4287,7 +4291,7 @@ impl BackendStorage for VulkanStorage {
         kernel_l: &Layout,
         params: &ParamsConvTranspose1D,
     ) -> Result<Self> {
-        on_cpu!(self, |cpu, kernel| cpu
+        on_cpu!(self, "conv_transpose1d", |cpu, kernel| cpu
             .conv_transpose1d(l, &kernel, kernel_l, params))
     }
 
@@ -4338,7 +4342,8 @@ impl BackendStorage for VulkanStorage {
                 .map_err(vk_err)?;
             return Ok(out);
         }
-        on_cpu!(self, |cpu, kernel| cpu.conv2d(l, &kernel, kernel_l, params))
+        on_cpu!(self, "conv2d", |cpu, kernel| cpu
+            .conv2d(l, &kernel, kernel_l, params))
     }
 
     fn conv_transpose2d(
@@ -4348,7 +4353,7 @@ impl BackendStorage for VulkanStorage {
         kernel_l: &Layout,
         params: &ParamsConvTranspose2D,
     ) -> Result<Self> {
-        on_cpu!(self, |cpu, kernel| cpu
+        on_cpu!(self, "conv_transpose2d", |cpu, kernel| cpu
             .conv_transpose2d(l, &kernel, kernel_l, params))
     }
 
@@ -4358,7 +4363,7 @@ impl BackendStorage for VulkanStorage {
         kernel: (usize, usize),
         stride: (usize, usize),
     ) -> Result<Self> {
-        on_cpu!(self, |cpu| cpu.avg_pool2d(l, kernel, stride))
+        on_cpu!(self, "avg_pool2d", |cpu| cpu.avg_pool2d(l, kernel, stride))
     }
 
     fn max_pool2d(
@@ -4367,11 +4372,12 @@ impl BackendStorage for VulkanStorage {
         kernel: (usize, usize),
         stride: (usize, usize),
     ) -> Result<Self> {
-        on_cpu!(self, |cpu| cpu.max_pool2d(l, kernel, stride))
+        on_cpu!(self, "max_pool2d", |cpu| cpu.max_pool2d(l, kernel, stride))
     }
 
     fn upsample_nearest2d(&self, l: &Layout, h: usize, w: usize) -> Result<Self> {
-        on_cpu!(self, |cpu| cpu.upsample_nearest2d(l, h, w))
+        on_cpu!(self, "upsample_nearest2d", |cpu| cpu
+            .upsample_nearest2d(l, h, w))
     }
 
     fn upsample_bilinear2d(
@@ -4383,7 +4389,7 @@ impl BackendStorage for VulkanStorage {
         scale_h: Option<f64>,
         scale_w: Option<f64>,
     ) -> Result<Self> {
-        on_cpu!(self, |cpu| cpu.upsample_bilinear2d(
+        on_cpu!(self, "upsample_bilinear2d", |cpu| cpu.upsample_bilinear2d(
             l,
             h,
             w,
@@ -4403,7 +4409,7 @@ impl BackendStorage for VulkanStorage {
         {
             return out;
         }
-        on_cpu!(self, |cpu, ids| cpu.gather(l, &ids, ids_l, dim))
+        on_cpu!(self, "gather", |cpu, ids| cpu.gather(l, &ids, ids_l, dim))
     }
 
     fn scatter_set(
@@ -4415,6 +4421,7 @@ impl BackendStorage for VulkanStorage {
         src_l: &Layout,
         dim: usize,
     ) -> Result<()> {
+        crate::vulkan::note_cpu_fallback("scatter_set", self.dtype);
         let mut cpu = self.cpu()?;
         cpu.scatter_set(l, &ids.cpu()?, ids_l, &src.cpu()?, src_l, dim)?;
         self.replace(&cpu)
@@ -4429,6 +4436,7 @@ impl BackendStorage for VulkanStorage {
         src_l: &Layout,
         dim: usize,
     ) -> Result<()> {
+        crate::vulkan::note_cpu_fallback("scatter_add_set", self.dtype);
         let mut cpu = self.cpu()?;
         cpu.scatter_add_set(l, &ids.cpu()?, ids_l, &src.cpu()?, src_l, dim)?;
         self.replace(&cpu)
@@ -4438,7 +4446,8 @@ impl BackendStorage for VulkanStorage {
         if let Some(out) = self.select(l, ids, ids_l, dim, false) {
             return out;
         }
-        on_cpu!(self, |cpu, ids| cpu.index_select(&ids, l, ids_l, dim))
+        on_cpu!(self, "index_select", |cpu, ids| cpu
+            .index_select(&ids, l, ids_l, dim))
     }
 
     fn index_add(
@@ -4450,7 +4459,7 @@ impl BackendStorage for VulkanStorage {
         src_l: &Layout,
         dim: usize,
     ) -> Result<Self> {
-        on_cpu!(self, |cpu, ids, src| cpu
+        on_cpu!(self, "index_add", |cpu, ids, src| cpu
             .index_add(l, &ids, ids_l, &src, src_l, dim))
     }
 
@@ -4545,7 +4554,7 @@ impl BackendStorage for VulkanStorage {
             let product = self.widened()?.matmul(&rhs.widened()?, bmnk, l, rhs_l)?;
             return product.to_dtype(&Layout::contiguous(batch * m * n), self.dtype);
         }
-        on_cpu!(self, |cpu, rhs| cpu.matmul(&rhs, bmnk, l, rhs_l))
+        on_cpu!(self, "matmul", |cpu, rhs| cpu.matmul(&rhs, bmnk, l, rhs_l))
     }
 
     fn copy_strided_src(&self, dst: &mut Self, dst_offset: usize, src_l: &Layout) -> Result<()> {
@@ -4560,6 +4569,7 @@ impl BackendStorage for VulkanStorage {
                 &contiguous_strides(src_l.shape().dims()),
             );
         }
+        crate::vulkan::note_cpu_fallback("copy_strided_src", self.dtype);
         let mut out = dst.cpu()?;
         self.cpu()?.copy_strided_src(&mut out, dst_offset, src_l)?;
         dst.replace(&out)
@@ -4579,6 +4589,7 @@ impl BackendStorage for VulkanStorage {
             let src_l = Layout::new(Shape::from((d1, d2)), vec![src_stride1, 1], src_offset);
             return self.copy_words(&src_l, dst, dst_offset, &[dst_stride1, 1]);
         }
+        crate::vulkan::note_cpu_fallback("copy2d", self.dtype);
         let mut out = dst.cpu()?;
         self.cpu()?.copy2d(
             &mut out,
@@ -4629,6 +4640,7 @@ impl BackendStorage for VulkanStorage {
                 })
                 .map_err(vk_err);
         }
+        crate::vulkan::note_cpu_fallback("const_set", self.dtype);
         let mut cpu = self.cpu()?;
         cpu.const_set(v, l)?;
         self.replace(&cpu)

@@ -350,7 +350,7 @@ fn moe_tensors(
     Ok(moe)
 }
 
-fn checkpoint() -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn checkpoint() -> anyhow::Result<tempfile::TempDir> {
     checkpoint_with(Shape::BASE)
 }
 

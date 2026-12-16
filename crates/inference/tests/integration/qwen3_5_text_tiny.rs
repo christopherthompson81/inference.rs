@@ -31,13 +31,13 @@ const NUM_LAYERS: usize = 4;
 const VOCAB: usize = 266;
 // the target's hidden size, which a DFlash drafter must share
 const HIDDEN: usize = 64;
-const HEAD_DIM: usize = 32;
+pub(crate) const HEAD_DIM: usize = 32;
 // 32 decodes through the gather, which a graph cannot capture
 const GRAPH_HEAD_DIM: usize = 64;
 const PARTIAL_ROTARY_FACTOR: f64 = 0.25;
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
-fn tiny_qwen3_5_text(head_dim: usize, mtp: bool) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn tiny_qwen3_5_text(head_dim: usize, mtp: bool) -> anyhow::Result<tempfile::TempDir> {
     tiny_qwen3_5_text_with(head_dim, mtp, serde_json::json!({}))
 }
 

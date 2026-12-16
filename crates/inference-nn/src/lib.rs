@@ -46,6 +46,8 @@ pub mod metal;
 pub mod mla;
 pub mod model;
 pub mod moe;
+#[cfg(test)]
+mod op_matrix;
 pub mod ops;
 pub mod optim;
 pub mod option_head;

@@ -74,7 +74,7 @@ fn expert_shapes() -> HashMap<String, Vec<usize>> {
         .collect()
 }
 
-fn tiny_ernie4_5_moe() -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn tiny_ernie4_5_moe() -> anyhow::Result<tempfile::TempDir> {
     let scratch = tempfile::tempdir()?;
     let config_path = scratch.path().join("config.json");
     std::fs::write(&config_path, config().to_string())?;
