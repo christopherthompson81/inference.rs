@@ -389,3 +389,32 @@ Raw findings, in order:
   signature; 6 of 6 isolated reruns pass.
 
 Next: the remaining sweep issues continue from the triage (#1327 CUDA F16 NaNs next); #1218's teardown race separately.
+
+## Run 12 - 2026-12-15 22:36
+
+Question: why are Flash-Next, Kimi Linear and ERNIE 4.5 MoE's logits not finite in F16 on CUDA (#1327) when CPU and Vulkan
+F16 are fine?
+
+Commands: the CUDA model matrix as is and with `INFERENCE_RS_MOE_BACKEND=fast`; new `experts_dense_{1,3,8,70,200}_tokens`
+op-matrix cases (unquantized expert stacks loaded from a checkpoint in the dtype under test, through `MoEExperts::new`);
+a probe printing each stage's max |value| in `FusedExpertsWeights::forward_impl`.
+
+Raw findings:
+
+- All three share MoE experts; the models that pass in F16 are dense. CUDA resolves unquantized F16 experts to the
+  `Fused` backend (wmma prompt kernel, gemv/gemm decode); BF16 to CUTLASS where supported, else `Fused` too.
+- `INFERENCE_RS_MOE_BACKEND=fast` (gather path): the three eager rows turn finite, 1.2e-2, 5.4e-3, 5.1e-3, as the CPU's F16.
+- The dense expert cases reproduce it on one layer: CUDA F16 `off (inf)` at every token count, F32 and BF16 native. The op
+  matrix had no dense expert case; its expert cases are GGUF-quantized only, which take other kernels.
+- Probe on the same inputs and weights: BF16 `gate_up` max 172, F16 `gate_up` 52640, then `inf` after the activation.
+  The first matmul is already wrong, in all three kernels, so the shared code: `moe_utils.h`.
+- Cause: `vllm::from_float(half&, float)` did `static_cast<half>(float_to_half(src))`. `float_to_half` returns the half's
+  bit pattern as a `uint16_t`, and the cast converts that integer's value (1.0, bits 0x3C00, stored as 15360.0).
+  `to_float(half)` mirrored it (`static_cast<uint16_t>(u)` takes the value, not the bits). BF16 used the intrinsics.
+  No other copy of the helper in the tree.
+- Fix: `__float2half_rn` / `__half2float`. After: dense experts F16 native 4.8e-4 to 7.4e-4 on CUDA; the model matrix's
+  six F16 rows native (eager and paged: Flash-Next 1.3e-2 / 1.4e-2, Kimi Linear 5.3e-3, ERNIE 5.2e-3). CPU dense rows
+  native; Vulkan's widened (per-expert dot matmuls, no grouped kernel for dense F16/BF16 experts).
+- Any unquantized MoE checkpoint run in F16 on CUDA was affected (F16 is the dtype where BF16 is unavailable, pre-Ampere).
+
+Next: #1339 (CUDA MXFP4 GGUF outside gpt-oss) from the triage.
