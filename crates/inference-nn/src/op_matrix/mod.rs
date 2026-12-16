@@ -32,6 +32,15 @@ const WEIGHT_SEED: u64 = 31;
 const ACTIVATION_SEED: u64 = 32;
 // the loader's default for decoders: tile the weights the multi-row matvec reads where the device takes them
 const MULTI_ROW_DECODE: bool = true;
+// the types the quantizer does not write, built from a byte pattern with each block's scale set to a moderate value
+const PATTERN_TYPES: [GgufType; 2] = [GgufType::Mxfp4, GgufType::Nvfp4];
+// MXFP4: an E8M0 exponent leads each 17-byte block; 2^-6 to 2^-3
+const MXFP4_BLOCK_BYTES: usize = 17;
+const MXFP4_EXPONENTS: std::ops::Range<u8> = 121..125;
+// NVFP4: four UE4M3 scales lead each 36-byte block; 2^-4 to 2^-4 * 1.875, as MXFP4's weights
+const NVFP4_BLOCK_BYTES: usize = 36;
+const NVFP4_SCALES: usize = 4;
+const NVFP4_SCALE_BYTES: std::ops::Range<u8> = 0x18..0x20;
 
 // experts, routes a token, and the stacks' widths: whole 256-value blocks along both projections' rows
 const EXPERTS: usize = 4;
@@ -76,17 +85,57 @@ fn layer(ty: GgufType, bytes: &[u8], device: &Device) -> Result<Arc<dyn QuantMet
     gguf_linear(ty, &[OUT, COLS], bytes.to_vec(), device, MULTI_ROW_DECODE)
 }
 
+// `values` (rows of `cols`, in stacks of `rows` with an importance each) in `ty`: quantized where the quantizer
+// writes the type, else a byte pattern with moderate scales (the reference dequantizes the same bytes either way)
+fn type_blocks(
+    ty: GgufType,
+    values: &[f32],
+    rows: usize,
+    cols: usize,
+    seed: u64,
+) -> Result<Vec<u8>> {
+    if !PATTERN_TYPES.contains(&ty) {
+        // a flat importance per column: the grid types refuse to quantize without one
+        let imatrix = vec![1.0f32; cols * (values.len() / (rows * cols))];
+        return quantize_matrix(ty, cols, values, Some(&imatrix), rows, Quantizer::default());
+    }
+    let Some(row_bytes) = ty.row_bytes(cols) else {
+        inference_tensor::bail!("{ty:?} has no blocks for rows of {cols}");
+    };
+    let mut state = seed | 1;
+    let mut bytes: Vec<u8> = (0..values.len() / cols * row_bytes)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect();
+    let (block_bytes, scales, range) = match ty {
+        GgufType::Mxfp4 => (MXFP4_BLOCK_BYTES, 1, MXFP4_EXPONENTS),
+        _ => (NVFP4_BLOCK_BYTES, NVFP4_SCALES, NVFP4_SCALE_BYTES),
+    };
+    let span = range.end - range.start;
+    for block in bytes.chunks_exact_mut(block_bytes) {
+        for scale in &mut block[..scales] {
+            *scale = range.start + *scale % span;
+        }
+    }
+    Ok(bytes)
+}
+
+fn matrix_types() -> impl Iterator<Item = GgufType> {
+    writable_types().chain(PATTERN_TYPES)
+}
+
 fn quantized_cases() -> Vec<Case> {
     let values = spread(OUT * COLS, WEIGHT_SEED);
-    // a flat importance per column: the grid types refuse to quantize without one
-    let imatrix = vec![1.0f32; COLS];
     let mut cases = Vec::new();
-    for ty in writable_types() {
-        let bytes =
-            match quantize_matrix(ty, COLS, &values, Some(&imatrix), OUT, Quantizer::default()) {
-                Ok(bytes) => Arc::new(bytes),
-                Err(e) => panic!("{ty:?} does not quantize: {e}"),
-            };
+    for ty in matrix_types() {
+        let bytes = match type_blocks(ty, &values, OUT, COLS, WEIGHT_SEED) {
+            Ok(bytes) => Arc::new(bytes),
+            Err(e) => panic!("{ty:?} does not quantize: {e}"),
+        };
         for rows in ROWS {
             let bytes = bytes.clone();
             cases.push(
@@ -115,16 +164,9 @@ fn expert_file(ty: GgufType) -> Result<ExpertFile> {
     let mut blocks = Vec::new();
     let mut dense = Vec::new();
     for (i, &(_, _, rows, cols)) in SHAPE.stacks().iter().enumerate() {
-        let values = spread(EXPERTS * rows * cols, WEIGHT_SEED + i as u64);
-        let imatrix = vec![1.0f32; cols * EXPERTS];
-        let bytes = quantize_matrix(
-            ty,
-            cols,
-            &values,
-            Some(&imatrix),
-            rows,
-            Quantizer::default(),
-        )?;
+        let seed = WEIGHT_SEED + i as u64;
+        let values = spread(EXPERTS * rows * cols, seed);
+        let bytes = type_blocks(ty, &values, rows, cols, seed)?;
         let flat = gguf_linear(
             ty,
             &[EXPERTS * rows, cols],
@@ -270,7 +312,7 @@ fn routed_reference(
 
 fn expert_cases() -> Vec<Case> {
     let mut cases = Vec::new();
-    for ty in writable_types() {
+    for ty in matrix_types() {
         let file = Arc::new(expert_file(ty).unwrap_or_else(|e| panic!("{ty:?} experts: {e}")));
         for tokens in TOKENS {
             let file = file.clone();

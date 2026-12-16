@@ -1444,9 +1444,9 @@ mod tests {
     }
 
     // The CPU and whichever GPUs this build and machine have
-    // MXFP4's raw blocks have CPU and Vulkan kernels alone
+    // Metal has no MXFP4 kernel
     fn has_gpu_kernels(ty: GgufType) -> bool {
-        ty != GgufType::Mxfp4
+        ty != GgufType::Mxfp4 || !cfg!(feature = "metal")
     }
 
     fn devices() -> Vec<Device> {
@@ -2193,12 +2193,7 @@ mod tests {
             }
             Ok(())
         };
-        // MXFP4 has only Vulkan's expert matvec; CUDA takes another path for its experts
-        for ty in GgufType::RAW_BLOCKS
-            .into_iter()
-            .chain(TILED_CANDLE_TYPES)
-            .filter(|&ty| ty != GgufType::Mxfp4)
-        {
+        for ty in GgufType::RAW_BLOCKS.into_iter().chain(TILED_CANDLE_TYPES) {
             let intermediate = if ty.row_bytes(TAIL_INTERMEDIATE).is_some() && ty.is_trellis() {
                 TAIL_INTERMEDIATE
             } else {

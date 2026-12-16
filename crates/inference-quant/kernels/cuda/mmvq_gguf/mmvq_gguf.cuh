@@ -1214,6 +1214,52 @@ vec_dot_nvfp4_q8_1(const void *__restrict__ vbq,
   return sum;
 }
 
+// MXFP4: 32 E2M1 values with an E8M0 scale, from ggml-cuda's vecdotq.cuh and convert.cu
+#define QK_MXFP4 32
+#define QR_MXFP4 2
+#define QI_MXFP4 (QK_MXFP4 / (4 * QR_MXFP4))
+typedef struct {
+  uint8_t e;
+  uint8_t qs[QK_MXFP4 / 2];
+} block_mxfp4;
+
+// the 17-byte block leaves its nibbles unaligned
+static __device__ __forceinline__ int get_int_b1(const void *x, const int &i32) {
+  const uint8_t *x8 = (const uint8_t *)x;
+  int x32 = x8[4 * i32 + 0] << 0;
+  x32 |= x8[4 * i32 + 1] << 8;
+  x32 |= x8[4 * i32 + 2] << 16;
+  x32 |= x8[4 * i32 + 3] << 24;
+  return x32;
+}
+
+// 2^(e - 127); e == 0 is 2^-127, a subnormal
+static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
+  const uint32_t bits = x == 0 ? 0x00400000u : (uint32_t)x << 23;
+  return __uint_as_float(bits);
+}
+
+#define VDR_MXFP4_Q8_1_MMVQ 2
+
+static __device__ __forceinline__ float
+vec_dot_mxfp4_q8_1(const void *__restrict__ vbq,
+                   const block_q8_1 *__restrict__ bq8_1, const int &kbx,
+                   const int &iqs) {
+  const block_mxfp4 *bq4 = (const block_mxfp4 *)vbq + kbx;
+  const int *q8 = (const int *)bq8_1->qs + iqs;
+  int sumi = 0;
+#pragma unroll
+  for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
+    const int aux_q4 = get_int_b1(bq4->qs, iqs + l);
+    const int2 v = get_int_from_table_16(aux_q4, kvalues_fp4);
+    sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+    sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
+  }
+  // kvalues_fp4 holds E2M1 doubled
+  const float d = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f * __low2float(bq8_1->ds);
+  return d * sumi;
+}
+
 #define VDR_IQ4_XS_Q8_1_MMVQ 4
 
 static __device__ __forceinline__ float
@@ -2254,6 +2300,24 @@ static __global__ void dequantize_block_nvfp4(const void *__restrict__ vx, dst_t
   y[0] = ggml_cuda_cast<dst_t>(d * kvalues_fp4[q & 0x0F]);
   y[QK_NVFP4_SUB / 2] = ggml_cuda_cast<dst_t>(d * kvalues_fp4[q >> 4]);
 }
+
+// one 32-value block per CUDA block of 16 threads, each byte's two values (j and j + 16)
+template <typename dst_t>
+static __global__ void dequantize_block_mxfp4(const void *__restrict__ vx, dst_t *__restrict__ yy) {
+  const block_mxfp4 &xb = ((const block_mxfp4 *)vx)[blockIdx.x];
+  const float d = ggml_cuda_e8m0_to_fp32(xb.e) * 0.5f;
+  const uint8_t q = xb.qs[threadIdx.x];
+  dst_t *y = yy + (int64_t)blockIdx.x * QK_MXFP4 + threadIdx.x;
+  y[0] = ggml_cuda_cast<dst_t>(d * kvalues_fp4[q & 0x0F]);
+  y[QK_MXFP4 / 2] = ggml_cuda_cast<dst_t>(d * kvalues_fp4[q >> 4]);
+}
+
+#define DEQUANTIZE_MXFP4_LAUNCHER(dst_tag, dst_c_type)                                                  \
+  extern "C" void launch_dequantize_mxfp4_##dst_tag(const void *vx, void *dst, int64_t nrows, int64_t ncols, \
+                                                   void *stream) {                                     \
+    dequantize_block_mxfp4<dst_c_type><<<(unsigned int)(nrows * ncols / QK_MXFP4), QK_MXFP4 / 2, 0,     \
+                                         static_cast<cudaStream_t>(stream)>>>(vx, (dst_c_type *)dst);  \
+  }
 
 #define DEQUANTIZE_NVFP4_LAUNCHER(dst_tag, dst_c_type)                                                  \
   extern "C" void launch_dequantize_nvfp4_##dst_tag(const void *vx, void *dst, int64_t nrows, int64_t ncols, \
