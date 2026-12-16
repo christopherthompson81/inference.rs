@@ -12,6 +12,10 @@ metal-model = { max-threads = 4 }
 
 # Real-checkpoint tests (parity goldens, end-to-end runs on real weights) are deep checks: `scripts/deep_checks.sh` runs
 # them on request, and neither the default nor the CUDA profile does. Restated per profile: filters do not carry over.
+# every run leaves target/nextest/<profile>/junit.xml, which names its failures (local_ci.sh lists them at the end)
+[profile.default.junit]
+path = "junit.xml"
+
 [profile.default]
 default-filter = """
 not (
