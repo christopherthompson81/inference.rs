@@ -385,6 +385,22 @@ iq2kl_70_rows f16 error
 iq2kl_200_rows f32 error
 iq2kl_200_rows bf16 error
 iq2kl_200_rows f16 error
+mxfp4_1_rows f16 widened:convert_f16,widen_f16
+mxfp4_3_rows f16 widened:convert_f16,widen_f16
+mxfp4_8_rows bf16 widened:convert_bf16
+mxfp4_8_rows f16 widened:convert_f16,widen_f16
+mxfp4_70_rows bf16 widened:convert_bf16,convert_f16_bf16
+mxfp4_70_rows f16 widened:widen_f16
+mxfp4_200_rows bf16 widened:convert_bf16,convert_f16_bf16
+mxfp4_200_rows f16 widened:widen_f16
+nvfp4_1_rows f16 widened:convert_f16,widen_f16
+nvfp4_3_rows f16 widened:convert_f16,widen_f16
+nvfp4_8_rows bf16 widened:convert_bf16
+nvfp4_8_rows f16 widened:convert_f16,widen_f16
+nvfp4_70_rows bf16 widened:convert_bf16,convert_f16_bf16
+nvfp4_70_rows f16 widened:widen_f16
+nvfp4_200_rows bf16 widened:convert_bf16,convert_f16_bf16
+nvfp4_200_rows f16 widened:widen_f16
 experts_f32_1_tokens bf16 widened:convert_bf16
 experts_f32_1_tokens f16 widened:convert_f16,widen_f16
 experts_f32_3_tokens bf16 widened:convert_bf16
@@ -735,6 +751,16 @@ experts_iq2kl_70_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen
 experts_iq2kl_200_tokens f32 cpu:moe_experts_mapped_cpu
 experts_iq2kl_200_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
 experts_iq2kl_200_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
+experts_mxfp4_1_tokens f16 widened:convert_f16,widen_f16
+experts_mxfp4_3_tokens f16 widened:convert_f16,widen_f16
+experts_mxfp4_8_tokens f16 widened:convert_f16,widen_f16
+experts_mxfp4_70_tokens f16 widened:convert_f16,widen_f16
+experts_mxfp4_200_tokens f16 widened:convert_f16,widen_f16
+experts_nvfp4_1_tokens f16 widened:convert_f16,widen_f16
+experts_nvfp4_3_tokens f16 widened:convert_f16,widen_f16
+experts_nvfp4_8_tokens f16 widened:convert_f16,widen_f16
+experts_nvfp4_70_tokens f16 widened:convert_f16,widen_f16
+experts_nvfp4_200_tokens f16 widened:convert_f16,widen_f16
 experts_dense_1_tokens bf16 widened:convert_bf16
 experts_dense_1_tokens f16 widened:convert_f16,widen_f16
 experts_dense_3_tokens bf16 widened:convert_bf16

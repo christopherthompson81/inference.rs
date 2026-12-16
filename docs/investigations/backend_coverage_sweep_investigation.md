@@ -418,3 +418,32 @@ Raw findings:
 - Any unquantized MoE checkpoint run in F16 on CUDA was affected (F16 is the dtype where BF16 is unavailable, pre-Ampere).
 
 Next: #1339 (CUDA MXFP4 GGUF outside gpt-oss) from the triage.
+
+## Run 13 - 2026-12-15 23:00
+
+Question: can CUDA run GGUF MXFP4 tensors outside gpt-oss (#1339), and what do MXFP4 and NVFP4 score in the correctness
+matrix, which never covered them?
+
+Commands: the CUDA, CPU and Vulkan op matrices with MXFP4 and NVFP4 added (`mxfp4_*_rows`, `nvfp4_*_rows`,
+`experts_{mxfp4,nvfp4}_*_tokens`); `scripts/local_ci.sh --cuda --filter='package(inference-quant) & test(/gguf::raw::/)'`
+with MXFP4 no longer excluded, and once with a deliberately broken MXFP4 dot product.
+
+Raw findings:
+
+- Our MMQ header already carried llama.cpp's MXFP4 tile loader and `vec_dot_mxfp4_q8_1`, but MXFP4 had no instance file
+  or library; the MMVQ header had neither. Added after NVFP4's pattern (#790): `block_mxfp4`, `get_int_b1`,
+  `ggml_cuda_e8m0_to_fp32`, `vec_dot_mxfp4_q8_1` (reusing `kvalues_fp4`, E2M1 doubled, so the 0.5), a 16-thread
+  dequantizer, `mmvq_instance_mxfp4.cu`, `mmq_instance_mxfp4.cu`, and MXFP4 beside IQ4_NL in the Rust dispatch
+  (q8_1 layout D4 as llama.cpp's MMQ).
+- raw.rs's CUDA cases (MMVQ, MMQ, dequantize, the indexed MoE matvec against the CPU's dequantization) now include MXFP4
+  and pass. Probe: the dot product's scale doubled fails `cuda_cases` (`Mxfp4 x256 1 tokens: cosine 0.987532`).
+- Matrix cases for the two types the quantizer does not write: blocks from a byte pattern with each block's scale set to
+  a moderate value (MXFP4 E8M0 2^-6 to 2^-3; NVFP4 UE4M3 around 2^-4), against the CPU's dequantization of the same
+  bytes. A first NVFP4 range (UE4M3 0.5-0.94, weights to ~5.6) overflowed F16 in the expert stacks on CUDA and Vulkan
+  alike (`off (inf)` at 3+ tokens: two chained products ~8e4); real NVFP4 weights are far smaller, so the range moved
+  down to MXFP4's.
+- After: CUDA native in every MXFP4 and NVFP4 row, linear and experts, all dtypes (`cuda.gaps` unchanged); CPU native;
+  Vulkan widened in F16/BF16 (26 lines, its usual conversions), no `off` or errors.
+- No GGUF of another architecture with MXFP4 tensors is on disk, so no end-to-end model run.
+
+Next: the remaining triage items (#1329 Vulkan Mamba BF16/F16).
