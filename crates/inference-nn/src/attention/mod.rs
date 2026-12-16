@@ -335,6 +335,25 @@ impl Sdpa {
         {
             inference_tensor::bail!("packed prefill requires causal varlen attention support");
         }
+        // fattn takes 16-bit operands: an F32 prompt rounds to f16 for it (~1e-3 against exact F32, as Vulkan's F32
+        // prompt kernels do; bf16's ~6e-3 is too coarse) rather than run unfused at 8-10x the time
+        if q.device().is_cuda()
+            && crate::utils::using_flash_attn()
+            && q.dtype() == DType::F32
+            && q.dim(2)? > 1
+            && !mask.is_custom()
+        {
+            let half = DType::F16;
+            let out = self.run_attention(
+                &q.to_dtype(half)?,
+                &k.to_dtype(half)?,
+                &v.to_dtype(half)?,
+                mask,
+                flash_params,
+                sdpa_params,
+            )?;
+            return out.to_dtype(DType::F32);
+        }
 
         // chunks run on fattn alone; a custom mask carries them itself
         if sdpa_params.chunk.is_some() && !mask.is_custom() {

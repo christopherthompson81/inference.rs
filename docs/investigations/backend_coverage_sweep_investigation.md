@@ -843,3 +843,15 @@ head). Partials of `head_size + 2` floats a (batch, head, chunk), combined by `p
   models run that same kernel: a cm2 build for group 4 would speed them.
 - Op matrix: head 256/512 prompt, verify and window-prompt rows move to the paged kernels and pass. Full local CI:
   CPU 3565/3565, CUDA 3812/3812, Vulkan 194/194.
+
+## Run 32 - 2026-12-16 17:43
+
+#1334's CUDA half: F32 prompts ran unfused (fattn takes 16-bit). Experiment: `run_attention` rounding F32 Q/K/V to
+a 16-bit type for a multi-query CUDA call without a custom mask, the output back to F32.
+
+- Op matrix error against exact F32 (prompt, verify, bidirectional, window, softcap and sinks rows, heads 64-512):
+  native ~2-20e-7; f16 6.5e-4 to 1.2e-3 (passes the matrix); bf16 4.6e-3 to 7.2e-3 (fails it: the F32 rows go
+  `off`). Decode rows unchanged (one query keeps the exact grouped path).
+- Speed (f16): 2048 prompt head 128 11,367 -> 1,155 us, head 256 8,747 -> 1,497 us.
+- Decision (user, 2026-12-16): f16 fattn by default, as Vulkan's F32 prompt kernels already round to f16. Full local
+  CI: CPU 3565/3565, CUDA 3812/3812, Vulkan 194/194.
