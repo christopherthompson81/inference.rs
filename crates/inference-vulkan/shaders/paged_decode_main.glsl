@@ -274,11 +274,12 @@ void main() {
         }
     }
     barrier();
-    // thread t sums dimension t % span (+ span, ... up to DIM_STEPS) for heads t / span, + heads_step, ...
+    // thread t sums dimension t % span (+ span, ... up to DIM_STEPS) for heads t / span, + heads_step, ...; a head
+    // size not dividing THREADS leaves the threads past heads_step * span idle
     uint span = min(pc.head_size, THREADS);
     uint d = t % span;
-    uint g0 = t / span;
     uint heads_step = THREADS / span;
+    uint g0 = t / span < heads_step ? t / span : MAX_GROUP;
     float acc[DIM_STEPS * MAX_OUT];
     [[unroll]] for (uint k = 0; k < DIM_STEPS * MAX_OUT; k++) {
         acc[k] = 0.0;

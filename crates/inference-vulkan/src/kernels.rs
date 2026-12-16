@@ -6287,7 +6287,7 @@ mod tests {
         let mut total = 0;
         let mut differing = Vec::new();
         for (f16, quant) in caches {
-            for head in [64, 128, 256, 512] {
+            for head in [64, 80, 128, 256, 512] {
                 let scale = 1.0 / (head as f32).sqrt();
                 let shape = ops::CacheShape {
                     kv_heads: KV_HEADS,

@@ -4336,7 +4336,7 @@ impl Recorder<'_> {
             || (s.head_size > MAX_PAGED_WIDE_HEAD && !head_512)
             // a quantized cache's query is rotated into f32 first
             || op.bf16 && s.quant.is_some()
-            || !(PAGED_THREADS.is_multiple_of(s.head_size) || head_512)
+            || !s.head_size.is_multiple_of(PAGED_X)
             || !s.readable()
             || s.kv_heads == 0
             || !op.heads.is_multiple_of(s.kv_heads)

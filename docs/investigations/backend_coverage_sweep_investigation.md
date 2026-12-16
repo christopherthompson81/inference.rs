@@ -648,3 +648,16 @@ Question: where do the tiny Qwen3.5-MoE's MTP verify rows part from decode (Run 
 - `local_ci --lint --tests --cuda --vulkan --docs`: CPU 3565/3565, Vulkan 192/192, CUDA 3811/3812; the one failure
   is `llama_tiny::a_decode_riding_a_prompt_step_decodes_as_alone` ("no decode rode a prompt step"), a scheduling
   check that fails under full-suite load only (3/3 alone; also seen before this work).
+
+## Run 23 - 2026-12-16 12:33
+
+#1330: Vulkan paged decode refused Kimi Linear's head size 80 (the check wanted it to divide the 256 threads).
+
+- The kernel's value stage maps thread t to dimension t % head and head t / head; at 80, threads 240-255 form a
+  partial fourth group repeating group 0's heads with identical sums, so the shader was already right. Those threads
+  now sit out (`g0` past `heads_step`), and the host check asks only for a multiple of 4.
+- `every_decode_attention_build_matches_its_reference` with head 80 added: f32 and f16 caches run at every group
+  (1-16), window and chunk override within tolerance (checked by logging each head-80 run, as refused runs are skipped
+  silently). Quantized caches still refuse it: `QUANT_HEAD_MULTIPLE`, the KV format's own limit.
+- Model matrix: `kimi_linear_paged` f32/bf16/f16 lose their `error`; what remains is the CPU fallbacks it shares
+  with the eager rows (#1311, #1312). `local_ci --lint --vulkan`: 193/193.

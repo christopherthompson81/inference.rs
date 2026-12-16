@@ -12,9 +12,9 @@ flash_next_paged f16 cpu:add,affine,index_select,try_clone widened:convert_f16,c
 nemotron_h_paged f32 cpu:index_add
 nemotron_h_paged bf16 cpu:index_add widened:convert_bf16
 nemotron_h_paged f16 cpu:index_add widened:convert_f16,convert_half_f16,widen_f16
-kimi_linear_paged f32 error cpu:argsort,rwkv7-state-write,scatter_add_set
-kimi_linear_paged bf16 error cpu:argsort,rwkv7-state-write,scatter_add_set widened:convert_bf16
-kimi_linear_paged f16 error cpu:argsort,rwkv7-state-write,scatter_add_set widened:convert_f16,convert_half_f16,widen_f16
+kimi_linear_paged f32 cpu:argsort,rwkv7-state-write,scatter_add_set
+kimi_linear_paged bf16 cpu:argsort,rwkv7-state-write,scatter_add_set widened:convert_bf16
+kimi_linear_paged f16 cpu:argsort,rwkv7-state-write,scatter_add_set widened:convert_f16,convert_half_f16,widen_f16
 falcon_h1_paged f32 cpu:selective-scan-cpu-slots
 falcon_h1_paged bf16 widened:convert_bf16
 falcon_h1_paged f16 widened:convert_f16,convert_half_f16,widen_f16
