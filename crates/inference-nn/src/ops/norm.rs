@@ -1,4 +1,4 @@
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use super::*;
 
 pub use inference_tensor::nn::ops::{rms_norm, rms_norm_cast_then_scale};
