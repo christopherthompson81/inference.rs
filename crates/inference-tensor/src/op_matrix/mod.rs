@@ -10,6 +10,7 @@ use crate::{DType, Device, Result, Tensor};
 
 #[cfg(test)]
 mod cases;
+pub mod speed;
 
 /// Set to rewrite the gap list from this run instead of comparing against it.
 pub const UPDATE_ENV: &str = "INFERENCE_OP_MATRIX_UPDATE";

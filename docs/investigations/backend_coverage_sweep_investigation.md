@@ -274,3 +274,50 @@ Follow-up on CUDA's paged hybrid failure: the tiny fixtures' heads are 32 (Qwen3
 sizes fattn lacks. With Qwen3.5 at head 64 (its graph fixture's) the paged runs score natively (BF16 2.7e-2, F16
 3.8e-3, the eager level). So a hybrid model whose head size fattn lacks gathers its prompt's KV, which the CUDA prompt
 admission's preflight never budgets (limit 0). Real hybrids at 64-256 don't reach it.
+
+## Run 8 - 2026-12-15 19:56
+
+Slice 5, the speed column (`inference_tensor::op_matrix::speed`, cases in `inference-nn/src/op_matrix/speed.rs`):
+real-width cases timed on each GPU backend against the least time their work can take at the device's measured
+peaks. Reported, not asserted (3090 timings drift); `#[ignore]`d, run on request with `--run-ignored only`, the
+table printed and written to `INFERENCE_OP_MATRIX_SPEED_TABLE`.
+
+Cases: 4096x4096 dense and GGUF linears (Vulkan's 15 types) at 1, 8, 512 rows; Qwen4's expert stacks (256 x 2048 x
+512, top 8) at 1, 8, 512 tokens (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, IQ4_KS, MXFP4, NVFP4; one expert quantized and
+repeated); attention decode at 4K and 32K and a 2048 causal prompt, heads 256 (16q/2kv) and 128 (32q/8kv); RMS norm
+512 x 2048; softmax over 8 rows of Qwen4's 248,320 vocabulary. Each in F32, BF16, F16. MXFP4 and NVFP4 blocks are a
+fixed byte pattern (the quantizer writes neither, which also keeps them out of the correctness matrix).
+
+Timing: 3 warm-up calls, 7 samples of 10, the median; CUDA by events, Vulkan by the kit's per-kernel GPU times
+(`VULKAN_KIT_PROFILE`, so a row names its kernels). Bounds: Vulkan the kit's roofline (read 911 GB/s, F16 and BF16
+matrix into F32 78.8 / 78.9 TFLOPS); CUDA a 1 GiB device copy and 8192^3 cuBLAS matmuls (803 GB/s, 80.0 / 81.0). A
+first CUDA probe read by `sum_all` measured 51 GB/s (the reduction kernel, not memory): replaced by the copy. The
+compute bound is the half-precision matrix rate, so int8 prompt kernels can pass 100% (CUDA's reach 112%).
+Runtime: CUDA 31 s, Vulkan 52 s.
+
+Findings (Vulkan / CUDA, us; share of own bound):
+1. Vulkan F32 dense matvec at 1 row: 2,227 vs 81 (3% vs 103%), `matmul_f32_dot_vec4`; the same kernel at 8 rows takes
+   122 (60%), BF16/F16 at 1 row 46 (81%). A one-row F32 dispatch bug.
+2. Vulkan BF16/F16 attention (the eager path, #1323): decode 20-33x CUDA (head 128, 32K: 9,720 vs 297; 1-2% of
+   bound), 2048 prompt 6-18x (`map`, `convert`, `matmul_*_cm`). F32 takes the flash kernels and beats CUDA.
+3. CUDA F32 attention (eager; fattn takes 16-bit): head 128 decode 32K 4,854 vs Vulkan 1,666, 2048 prompt 12,084 vs
+   3,178 (4-7% of bound).
+4. Softmax over vocabulary rows: CUDA 5,181-5,561 (0% of bound) in every dtype, Vulkan 362-476 (2-4%).
+5. CUDA RMS norm (inference-nn's, what models call) in F32: 89 (12%); BF16/F16 5.4 (96%). (inference-tensor's
+   `rms_norm` errors on CUDA: #1314.)
+6. Vulkan prompt matmuls on `mul_mmcl` (no cm2/mmq_cm kernel): Q3_K, IQ4_NL, IQ3_S, IQ4_KS, MXFP4, NVFP4 at 512 rows
+   409-540 (41-53%) vs CUDA 191-244 (88-112%), 2.1-2.7x; the cm2 and mmq_cm types 300-384 (55-72%), 1.3-1.8x.
+7. Vulkan Q6_K expert prompt (512 tokens): 4,059-4,080 vs 2,316-2,341 (18% vs 36%); every other expert type's prompt
+   is level with CUDA or ahead (Q4_K 1,539 vs 1,970, Q8_0 2,040 vs 2,677).
+8. Vulkan 8-row matvecs (verify): Q4_K, IQ4_KS 1.8-2.1x CUDA (31% vs 72%), IQ3_S 1-row 1.7-1.9x; NVFP4 level.
+9. CUDA: a GGUF MXFP4 tensor bound as plain blocks has no kernel (`fast_mmvq: unsupported quant dtype Mxfp4`, `no
+   CUDA dequantizer for Mxfp4`), linear and experts. Only gpt-oss's bindings turn MXFP4 into its own layer, so any
+   other architecture's MXFP4 tensors (llama.cpp's MXFP4_MOE) fail on CUDA; Vulkan runs them (prompt at 20-44%).
+10. FP4 expert prompts are the slowest expert type on both: NVFP4 2,393-2,614 (CUDA 24%, Vulkan 19%), MXFP4 Vulkan
+    2,326-2,388 (20%).
+11. Vulkan F16 activations cost conversions where BF16/F32 don't (IQ4_KS experts at 512 tokens: F16 2,595 vs 1,476).
+12. CUDA F32 dense GEMM at 512 rows: 934 (23%; no TF32), Vulkan 598 (36%, f16 matrix cores): a precision choice.
+
+Side note: `llama_tiny::a_removed_cuda_model_frees_its_memory_before_returning` failed once in `--lint --cuda --vulkan`
+(162,922,496 of 337,707,008 bytes returned) and passed three of three alone: it reads the device's free memory while
+other GPU tests run.
