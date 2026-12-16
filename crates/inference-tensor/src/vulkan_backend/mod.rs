@@ -555,6 +555,11 @@ pub(crate) fn rows(
             ))
         })
         .transpose()?;
+    let softmax_stats = (op == RowOp::Softmax)
+        .then(|| inference_vulkan::Rows::softmax_split_words(rows, cols))
+        .flatten()
+        .map(|words| storage.device.buffer(words * 4).map(Arc::new))
+        .transpose()?;
     storage
         .device
         .context
@@ -571,6 +576,9 @@ pub(crate) fn rows(
                 out: &out.buffer,
                 out_offset: 0,
             };
+            if let Some(stats) = &softmax_stats {
+                return r.softmax_split(&op, half, stats);
+            }
             match (half, &split) {
                 (_, Some((values, indices))) => r.rows_split(&op, values, indices),
                 (Some(half), None) => r.rows_half(&op, half),

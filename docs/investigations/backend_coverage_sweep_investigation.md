@@ -688,3 +688,46 @@ Question: where do the tiny Qwen3.5-MoE's MTP verify rows part from decode (Run 
 - Speed column after the move: rms_norm F32 13.7 us (83% of that run's bound), F16 5.4, BF16 5.3: unchanged.
 - `cuda.gaps` (inference-tensor op matrix) loses all 12 rows (rms_norm, arg_sort asc/desc, sort_values, each dtype):
   the CUDA column has no gaps left.
+
+## Run 25 - 2026-12-16 13:47
+
+#1335, CUDA half: softmax over 8 rows of 248,320 (the speed column's `softmax_logits`) at 5,259-5,843 us, 0% of bound.
+
+- The kernel ran one warp a row (`block_dim (1, 32, 1)`): 8 rows, 8 warps for the whole GPU. It also took exp in the
+  storage dtype and stored the 16-bit exps before scaling them.
+- Rewritten (`reduce.cu`): online softmax, each thread a running max and sum of exp(x - max) in f32 (f64 for f64),
+  combined across the block; then exp(x - max) / sum written. Rows up to `SOFTMAX_CHUNK` columns take one block
+  (threads = columns rounded to a warp, up to 1024); longer rows split into chunks across blocks: a stats kernel
+  leaves a (max, sum) a chunk, a write kernel combines its row's and writes its chunk.
+- Speed column, chunk/split block sweep (us, F32 / 16-bit): 8192/1024 49 / 37; 2048/256 42 / 28.5; 4096/512 42 /
+  28. nsys at 4096/512: 16-bit stats 13.7 us against F32's 9.4, though half the bytes: instruction bound (a scalar
+  load and an online update an element).
+- 16-byte vector loads with a max over the vector before one rescale: 4096/512 38 / 21; 8192/1024 41 / 27;
+  2048/256 38 / 21. Kept 4096/512. Reading the row twice puts the design's floor near 1.5x the column's bound
+  (one read, one write): ~30 / 15 us, so this sits at 70-80% of it.
+- Whole column against Run 24's: softmax_logits F32 5,259 -> 38.3, F16 5,842 -> 21.7, BF16 5,843 -> 21.3; the F32
+  eager attention rows, which run this softmax, decode head 128 32K 4,892 -> 4,356 and 2048 prompt 12,568 ->
+  11,076. Nothing else moved past 10%.
+- `local_ci --lint --tests --cuda --vulkan`: CUDA 3810/3811 (`llama_tiny` #1365), Vulkan 193/193, CPU 3564/3565:
+  `gguf::weight_source::tests::a_raw_linear_applies_its_tensor_wide_scale` (max diff 0.0036 over its 0.003; its
+  input is an unseeded `randn`; passes alone). Not touched by this change.
+
+## Run 26 - 2026-12-16 14:11
+
+#1335, Vulkan half: the same 8 x 248,320 softmax at 361-543 us (Run 8: 362-476).
+
+- `rows_main.glsl` ran softmax a workgroup a row (256 threads), reading the row three times (max, sum, write); Vulkan's
+  split path (`rows_split`) took only f32 reductions.
+- New `softmax_split_{f32,bf16}.comp` (f16 by the HALF_F16 constant): a workgroup a (4096-column chunk, row); stage 0
+  an online (max, sum) a chunk into a stats buffer, stage 1 combines the row's and writes its chunk. Taken past 4096
+  columns (`Rows::softmax_split_words`). The one-workgroup softmax turned online too, two reads of the row.
+- Speed column, master's rows shader vs this (same build otherwise): softmax_logits F32 543 -> 35.0, BF16 361 ->
+  18.5, F16 362 -> 18.4 (47-50% of bound, level with Run 25's CUDA 21 / 38). Other rows past 10%: IQ4_KS experts at
+  512 tokens (F32 2,582 -> 1,505, F16 2,665 -> 2,321) and Q5_0 512 rows BF16 (360 -> 427), none of which run a
+  softmax: the 3090's run-to-run drift.
+- New test `softmax_long_rows_match_the_cpu` (CUDA gpu case, Vulkan test): rows of 4096, 4097, 10,000, 33,000 and
+  248,320, one row half masked to -inf, F32/BF16/F16, against the CPU. The CPU's 16-bit softmax computes in 16 bits
+  (2-3 bf16 ulps from either GPU), so the reference is f32's softmax of the same input rounded once; its exp leaves
+  a masked -inf at ~1e-38 where both GPUs give 0 (the floor). Both pass within 1e-4 (F32), 1/128 (BF16), 1/1024
+  (F16). Break probe: stage 1 combining only its own chunk fails it (2x4097 F32 at 4096: 1 vs 4.1e-5).
+- `local_ci --lint --tests --cuda --vulkan`: CPU 3565/3565, Vulkan 194/194, CUDA 3811/3812 (`llama_tiny` #1365).
