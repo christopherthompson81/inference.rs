@@ -108,6 +108,33 @@ pub fn sliding_window_left(sliding_window: Option<usize>) -> Option<usize> {
     sliding_window.map(|window| window.saturating_sub(1))
 }
 
+// Vulkan's fused attention, or None where the device or shape isn't one its kernels take
+fn vulkan_flash_attn(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    sdpa_params: &SdpaParams,
+    causal: bool,
+) -> Result<Option<Tensor>> {
+    let head_dim = q.dim(3)?;
+    if !q.device().is_vulkan()
+        || k.dim(3)? != head_dim
+        || v.dim(3)? != head_dim
+        || sdpa_params.softcap.is_some_and(|x| x != 1.0)
+    {
+        return Ok(None);
+    }
+    inference_tensor::vulkan::flash_attn(&inference_tensor::vulkan::FlashAttn {
+        q,
+        k,
+        v,
+        mask,
+        scale: sdpa_params.softmax_scale,
+        causal,
+    })
+}
+
 fn eager_attention_mask(
     query_len: usize,
     key_len: usize,
@@ -500,6 +527,13 @@ impl Sdpa {
         // CausalFlash carries no tensor, and the eager kernels apply neither its causality nor a window themselves
         if needs_mask {
             let causal = matches!(mask, AttentionMask::CausalFlash) || do_causal;
+            // Vulkan's fused kernels hide the keys past each diagonal themselves: no dense mask to build and upload
+            if causal
+                && sdpa_params.sliding_window.is_none()
+                && let Some(out) = vulkan_flash_attn(q, k, v, None, sdpa_params, causal)?
+            {
+                return Ok(out);
+            }
             let fallback_mask = eager_attention_mask(
                 q.dim(2)?,
                 k.dim(2)?,
@@ -543,19 +577,7 @@ impl Sdpa {
         // If the mask is provided, then softcapping isn't allowed - default back to naive SDPA
         // Softcapping is implemented for vector SDPA.
         let all_head_dims_match = head_dim == k_head_dim && k_head_dim == v_head_dim;
-        if q.device().is_vulkan()
-            && all_head_dims_match
-            && sdpa_params.softcap.is_none_or(|x| x == 1.0)
-            && let Some(out) =
-                inference_tensor::vulkan::flash_attn(&inference_tensor::vulkan::FlashAttn {
-                    q,
-                    k,
-                    v,
-                    mask,
-                    scale: sdpa_params.softmax_scale,
-                    causal,
-                })?
-        {
+        if let Some(out) = vulkan_flash_attn(q, k, v, mask, sdpa_params, causal)? {
             return Ok(out);
         }
         let tgt_mask_shape = vec![b_sz, n_attn_heads, seq_len, k.dim(2)?];
@@ -639,6 +661,11 @@ impl Sdpa {
             );
         }
 
+        // a causal call without a mask relies on the cuBLASLt path's own causal masking
+        let unmasked_causal = causal && mask.is_none() && seq_len > 1;
+        if !unmasked_causal && let Some(out) = backends::grouped_sdpa(q, k, v, mask, sdpa_params)? {
+            return Ok(out);
+        }
         let k = repeat_kv(k.clone(), sdpa_params.n_kv_groups)?;
         let v = repeat_kv(v.clone(), sdpa_params.n_kv_groups)?;
 

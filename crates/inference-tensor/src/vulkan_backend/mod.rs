@@ -3282,9 +3282,11 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
     let (batch, heads, positions, head_size) = op.q.dims4()?;
     let (k_batch, kv_heads, keys, k_head) = op.k.dims4()?;
     let shapes_match = k_batch == batch && k_head == head_size && op.v.dims() == op.k.dims();
-    let all_f32 = [op.q, op.k, op.v].iter().all(|t| t.dtype() == f32);
+    let dtype = op.q.dtype();
+    let one_float_dtype = matches!(dtype, DType::F32 | DType::BF16 | DType::F16)
+        && [op.k, op.v].iter().all(|t| t.dtype() == dtype);
     if !shapes_match
-        || !all_f32
+        || !one_float_dtype
         || !inference_vulkan::FlashAttn::supports(heads, kv_heads, head_size)
         || (op.causal && keys < positions)
     {
@@ -3296,16 +3298,24 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
             let dims = m.dims();
             let rank = dims.len();
             let leading_ones = dims[..rank.saturating_sub(2)].iter().all(|&d| d == 1);
-            if m.dtype() != f32 || rank < 2 || !leading_ones {
+            if !matches!(m.dtype(), DType::F32 | DType::BF16 | DType::F16)
+                || rank < 2
+                || !leading_ones
+            {
                 return Ok(None);
             }
-            let m = m.reshape((dims[rank - 2], dims[rank - 1]))?;
+            let m = m.reshape((dims[rank - 2], dims[rank - 1]))?.to_dtype(f32)?;
             Some(m.broadcast_as((positions, keys))?.contiguous()?)
         }
         None => None,
     };
     let device = op.q.device().as_vulkan_device()?.clone();
-    let (q, k, v) = (op.q.contiguous()?, op.k.contiguous()?, op.v.contiguous()?);
+    // 16-bit operands widen exactly to the kernels' f32, and the output rounds back once
+    let (q, k, v) = (
+        op.q.to_dtype(f32)?.contiguous()?,
+        op.k.to_dtype(f32)?.contiguous()?,
+        op.v.to_dtype(f32)?.contiguous()?,
+    );
     let (qb, kb, vb) = (bound(&q, f32)?, bound(&k, f32)?, bound(&v, f32)?);
     let mb = mask.as_ref().map(|m| bound(m, f32)).transpose()?;
     if [qb.1, kb.1, vb.1].iter().any(|o| o % 4 != 0) {
@@ -3344,7 +3354,9 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
             })
             .map_err(vk_err)?;
     }
-    Ok(Some(tensor_of(out, (batch, heads, positions, head_size))))
+    Ok(Some(
+        tensor_of(out, (batch, heads, positions, head_size)).to_dtype(dtype)?,
+    ))
 }
 
 // a strided operand's buffer and start, where its last two dims are contiguous rows of `cols`

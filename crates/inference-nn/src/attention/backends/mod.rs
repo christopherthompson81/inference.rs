@@ -13,8 +13,8 @@ pub use flash::{
     fattn_paged_supports, fattn_supports, flash_attn, flash_backend_supports,
     flash_backend_supports_dense_sdpa, flash_backend_supports_sdpa,
 };
-pub(crate) use naive::attention_scores;
 pub use naive::naive_sdpa;
+pub(crate) use naive::{attention_scores, grouped_sdpa};
 pub use sinks::{sinks_attn, sinks_backend_is_available, sinks_backend_supports};
 
 #[cfg(not(feature = "metal"))]
