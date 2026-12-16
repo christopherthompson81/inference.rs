@@ -1965,9 +1965,10 @@ impl MambaLayer {
             let f32 = inference_tensor::DType::F32;
             let device = hidden_states_b_c.device();
             // the kernel shifts the state in place, and a gathered state may share a snapshot's storage
+            let state_dtype = cache.conv_state.dtype();
             cache.conv_state = cache.conv_state.to_dtype(f32)?.force_contiguous()?;
             let slots = self.identity_slots(hidden_states_b_c.dim(0)?, device)?;
-            return inference_tensor::vulkan::ssm_conv_step(
+            let out = inference_tensor::vulkan::ssm_conv_step(
                 &hidden_states_b_c.to_dtype(f32)?.contiguous()?,
                 &self.conv1d_weight.squeeze(1)?.to_dtype(f32)?.contiguous()?,
                 self.conv1d_bias
@@ -1978,7 +1979,10 @@ impl MambaLayer {
                 &cache.conv_state,
                 &slots,
             )?
-            .to_dtype(hidden_states_b_c.dtype());
+            .to_dtype(hidden_states_b_c.dtype())?;
+            // the pool stores the state in its own dtype
+            cache.conv_state = cache.conv_state.to_dtype(state_dtype)?;
+            return Ok(out);
         }
         let hidden_states_b_c_t = hidden_states_b_c.transpose(1, 2)?;
         let state_width = cache.conv_state.dim(2)?;

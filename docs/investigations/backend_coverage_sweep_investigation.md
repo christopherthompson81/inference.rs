@@ -447,3 +447,16 @@ Raw findings:
 - No GGUF of another architecture with MXFP4 tensors is on disk, so no end-to-end model run.
 
 Next: the remaining triage items (#1329 Vulkan Mamba BF16/F16).
+
+## Run 14 - 2026-12-16 06:44
+
+Question: why do Nemotron-H and Falcon-H1 fail in BF16/F16 on Vulkan (#1329: `copy_rows takes 1 rows of a F32 [1, 544, 4]
+into BF16 [9, 544, 4]`)?
+
+Finding: the Mamba conv step's Vulkan branch (granite.rs) converts the layer's conv state to F32 for `ssm_conv_step`
+and left it F32, so the pool scatter wrote an F32 row into the activation-dtype pool. The state now goes back to its own
+dtype after the kernel (the GDN path never converted, which is why Qwen3.5 ran).
+
+Command: the Vulkan model matrix with `INFERENCE_OP_MATRIX_UPDATE=1`. Before: the 8 BF16/F16 rows of the two models
+(eager and paged) `error`. After: all 8 run within tolerance (BF16 1.3e-2 to 2.3e-2, F16 1.8e-3 to 2.4e-3), widened as
+Vulkan's other 16-bit rows; Nemotron-H's `cpu:index_add` gap stays (F32 too, a separate item).
