@@ -3379,8 +3379,8 @@ const PREFILL_CM_H512_ROWS: usize = 64;
 const PREFILL_MIN_SPAN: usize = 1024;
 const MAX_PREFILL_SPLITS: usize = 32;
 const PREFILL_PARTIALS_BYTES: usize = 32 << 20;
-pub(crate) const PAGED_REDUCE_BINDINGS: usize = 2;
-pub(crate) const PAGED_REDUCE_PUSH_BYTES: u32 = 4 * 4;
+pub(crate) const PAGED_REDUCE_BINDINGS: usize = 3;
+pub(crate) const PAGED_REDUCE_PUSH_BYTES: u32 = 7 * 4;
 // paged_decode_reduce.comp's workgroup: the dimensions a workgroup combines
 const PAGED_REDUCE_THREADS: usize = 128;
 // the decode shader's geometry: the positions a workgroup takes, a tile of whole blocks, its threads, the query heads
@@ -3664,6 +3664,8 @@ pub struct PagedDecode<'a> {
     pub out: &'a Arc<Buffer>,
     /// `q` and `out` hold bf16 (over an f16 cache only).
     pub bf16: bool,
+    /// An f32 sink score a query head: one more score each head's softmax takes, with a zero value.
+    pub sinks: Option<At<'a>>,
 }
 
 /// A paged decode's build and geometry ([`Recorder::decode_plan`]).
@@ -3985,8 +3987,8 @@ impl Recorder<'_> {
         self.profile_reduce(op.rows * op.heads, splits, s.head_size);
         self.context.kernels.paged_decode_reduce.dispatch(
             self,
-            &[op.partials.buffer, op.out.0.buffer],
-            &words(&[s.head_size, splits, op.out.1, 0])?,
+            &[op.partials.buffer, op.out.0.buffer, op.partials.buffer],
+            &words(&[s.head_size, splits, op.out.1, 0, op.heads, 0, 0])?,
             [
                 (op.rows * op.heads) as u32,
                 s.head_size.div_ceil(PAGED_REDUCE_THREADS) as u32,
@@ -4116,8 +4118,8 @@ impl Recorder<'_> {
         self.profile_reduce(op.rows * op.heads, splits, s.head_size);
         self.context.kernels.paged_decode_reduce.dispatch(
             self,
-            &[op.partials.buffer, op.out.0.buffer],
-            &words(&[s.head_size, splits, op.out.1, 0])?,
+            &[op.partials.buffer, op.out.0.buffer, op.partials.buffer],
+            &words(&[s.head_size, splits, op.out.1, 0, op.heads, 0, 0])?,
             [
                 (op.rows * op.heads) as u32,
                 s.head_size.div_ceil(PAGED_REDUCE_THREADS) as u32,
@@ -4429,12 +4431,19 @@ impl Recorder<'_> {
             self.profile_reduce(seqs * op.heads, chunks, s.head_size);
             self.context.kernels.paged_decode_reduce.dispatch(
                 self,
-                &[op.partials.buffer, op.out.buffer],
+                &[
+                    op.partials.buffer,
+                    op.out.buffer,
+                    op.sinks.map_or(op.partials.buffer, |s| s.0.buffer),
+                ],
                 &words(&[
                     s.head_size,
                     chunks,
                     first * op.heads * s.head_size,
                     usize::from(op.bf16),
+                    op.heads,
+                    usize::from(op.sinks.is_some()),
+                    op.sinks.map_or(0, |s| s.1),
                 ])?,
                 [
                     (seqs * op.heads) as u32,
@@ -4445,6 +4454,9 @@ impl Recorder<'_> {
         }
         for buffer in buffers.iter().copied().chain([op.out]) {
             self.retain(buffer.clone());
+        }
+        if let Some(sinks) = op.sinks {
+            self.retain(sinks.0.clone());
         }
         Ok(())
     }

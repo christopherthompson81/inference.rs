@@ -376,10 +376,8 @@ pub fn paged_attention(
 ) -> Result<Tensor> {
     if key_cache.device().is_vulkan() {
         check_vulkan_cache("paged_attention", key_cache, k_scale, v_scale)?;
-        if alibi_slopes.is_some() || sinks.is_some() || softcapping != NO_SOFTCAP {
-            inference_tensor::bail!(
-                "paged_attention: Vulkan's kernel takes no ALiBi, sinks or softcap"
-            );
+        if alibi_slopes.is_some() || softcapping != NO_SOFTCAP {
+            inference_tensor::bail!("paged_attention: Vulkan's kernel takes no ALiBi or softcap");
         }
         return inference_tensor::vulkan::paged_decode(&inference_tensor::vulkan::PagedDecode {
             q,
@@ -389,6 +387,7 @@ pub fn paged_attention(
             context_lens,
             scale: softmax_scale,
             window: sliding_window,
+            sinks,
         })?
         .to_dtype(q.dtype());
     }

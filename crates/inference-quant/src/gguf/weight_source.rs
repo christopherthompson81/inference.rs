@@ -1367,6 +1367,22 @@ pub fn gguf_linear(
     quant_linear(weight, None, None, device, multi_row_decode)
 }
 
+/// As [`gguf_linear`], with a bias (`(experts, rows)` for an expert stack).
+pub fn gguf_linear_b(
+    ty: GgufType,
+    dims: &[usize],
+    bytes: Vec<u8>,
+    bias: Option<Tensor>,
+    device: &Device,
+) -> Result<Arc<dyn QuantMethod>> {
+    let weight = PackedBinding {
+        dtype: ty,
+        dims: dims.to_vec(),
+        data: bytes.into(),
+    };
+    quant_linear(weight, bias, None, device, false)
+}
+
 // A row-scaled row keeps one scale for its whole length, so no column split lines up with it
 fn shard_unit(dtype: GgufType) -> usize {
     if dtype.has_row_scale() {

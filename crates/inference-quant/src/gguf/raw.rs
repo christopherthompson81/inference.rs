@@ -988,6 +988,27 @@ impl GgufRawMatMul {
         ))
     }
 
+    // `(slots, rows)` routed outputs scaled, each slot's expert scale and bias applied, shaped `out_dims`
+    fn expert_tail(&self, out: Tensor, indices: &Tensor, out_dims: Vec<usize>) -> Result<Tensor> {
+        let out = self.scaled(out)?;
+        let out = match &self.expert_scales {
+            Some(scales) => {
+                let ids = indices.flatten_all()?.to_device(scales.device())?;
+                let per_slot = scales.index_select(&ids, 0)?.unsqueeze(1)?;
+                out.broadcast_mul(&per_slot.to_device(out.device())?.to_dtype(out.dtype())?)?
+            }
+            None => out,
+        };
+        let out = match &self.b {
+            Some(b) => {
+                let b = b.index_select(&indices.flatten_all()?.to_device(b.device())?, 0)?;
+                out.broadcast_add(&b.to_device(out.device())?.to_dtype(out.dtype())?)?
+            }
+            None => out,
+        };
+        out.reshape(out_dims)
+    }
+
     fn add_bias(&self, x: Tensor) -> Result<Tensor> {
         let x = self.scaled(x)?;
         match &self.b {
@@ -1186,6 +1207,17 @@ impl QuantMethod for GgufRawMatMul {
         if slots == 0 {
             return Tensor::zeros(out_dims, a.dtype(), a.device());
         }
+        if let RawStorage::Vulkan { weight, .. } = &self.w.storage
+            && a.device().is_vulkan()
+        {
+            let ids = indices
+                .flatten_all()?
+                .to_dtype(DType::U32)?
+                .reshape((slots / k, k))?;
+            let x_div = if per_slot { 1 } else { k };
+            let out = weight.expert_mat_vec(&a.reshape((inputs, cols))?, &ids, x_div)?;
+            return self.expert_tail(out.to_dtype(a.dtype())?, indices, out_dims);
+        }
         let ids = indices
             .flatten_all()?
             .to_dtype(DType::U32)?
@@ -1216,23 +1248,11 @@ impl QuantMethod for GgufRawMatMul {
             inverse[slot as usize] = at as u32;
         }
         let inverse = Tensor::from_vec(inverse, slots, a.device())?;
-        let out = self.scaled(Tensor::cat(&outputs, 0)?.index_select(&inverse, 0)?)?;
-        let out = match &self.expert_scales {
-            Some(scales) => {
-                let ids = indices.flatten_all()?.to_device(scales.device())?;
-                let per_slot = scales.index_select(&ids, 0)?.unsqueeze(1)?;
-                out.broadcast_mul(&per_slot.to_device(out.device())?.to_dtype(out.dtype())?)?
-            }
-            None => out,
-        };
-        let out = match &self.b {
-            Some(b) => {
-                let b = b.index_select(&indices.flatten_all()?.to_device(b.device())?, 0)?;
-                out.broadcast_add(&b.to_device(out.device())?.to_dtype(out.dtype())?)?
-            }
-            None => out,
-        };
-        out.reshape(out_dims)
+        self.expert_tail(
+            Tensor::cat(&outputs, 0)?.index_select(&inverse, 0)?,
+            indices,
+            out_dims,
+        )
     }
 
     fn forward_raw(&self, a: &Tensor) -> Result<Tensor> {

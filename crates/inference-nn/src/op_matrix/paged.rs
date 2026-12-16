@@ -26,6 +26,9 @@ const HEAD_DIMS: [usize; 2] = [128, 256];
 const Q_SEED: u64 = 51;
 const K_SEED: u64 = 52;
 const V_SEED: u64 = 53;
+const SINK_SEED: u64 = 54;
+// gpt-oss's head, the sinks model
+const SINKS_HEAD_DIM: usize = 64;
 // each type with its tolerance: the error its own rounding leaves at these sharp scores (CUDA and Vulkan alike), x1.6
 const CACHE_TYPES: [(&str, PagedCacheType, f32); 7] = [
     ("dense", PagedCacheType::Unquantized, 5e-3),
@@ -41,7 +44,13 @@ fn to_i64(n: usize) -> i64 {
     i64::try_from(n).expect("a slot")
 }
 
-fn run(head_dim: usize, step: usize, cache_type: PagedCacheType, i: &Inputs) -> Result<Tensor> {
+fn run(
+    head_dim: usize,
+    step: usize,
+    cache_type: PagedCacheType,
+    with_sinks: bool,
+    i: &Inputs,
+) -> Result<Tensor> {
     let total = PROMPT + step;
     let kv_heads = HEADS / GROUPS;
     let q = (i.x(&[1, HEADS, total, head_dim], Q_SEED)? * SHARPEN)?;
@@ -49,9 +58,10 @@ fn run(head_dim: usize, step: usize, cache_type: PagedCacheType, i: &Inputs) -> 
     let v = i.x(&[1, kv_heads, total, head_dim], V_SEED)?;
     let tail = |t: &Tensor| t.narrow(2, PROMPT, step)?.contiguous();
     let s = shape(head_dim, GROUPS, step, total, Mask::Causal);
+    let sinks = with_sinks.then(|| i.x(&[HEADS], SINK_SEED)).transpose()?;
     if i.is_reference() {
         // (1, step, heads * head_dim), as the decoder merges heads
-        let out = reference(&s, &tail(&q)?, &k, &v, None)?;
+        let out = reference(&s, &tail(&q)?, &k, &v, sinks.as_ref())?;
         return out.transpose(1, 2)?.reshape((1, step, ()));
     }
     let device = i.device();
@@ -84,7 +94,7 @@ fn run(head_dim: usize, step: usize, cache_type: PagedCacheType, i: &Inputs) -> 
         softcap: None,
         softmax_scale: s.scale(),
         sliding_window: None,
-        sinks: None,
+        sinks,
         chunk: None,
     };
     let prompt_mask = || {
@@ -165,12 +175,23 @@ pub(super) fn paged_cases() -> Vec<Case> {
                 let kind = if step == 1 { "decode" } else { "verify" };
                 cases.push(
                     Case::new(format!("kv_{name}_{kind}_d{head_dim}"), move |i| {
-                        run(head_dim, step, cache_type, i)
+                        run(head_dim, step, cache_type, false, i)
                     })
                     .with_tolerance(tolerance),
                 );
             }
         }
+    }
+    let (_, dense, tolerance) = CACHE_TYPES[0];
+    for step in STEPS {
+        let kind = if step == 1 { "decode" } else { "verify" };
+        cases.push(
+            Case::new(
+                format!("kv_dense_sinks_{kind}_d{SINKS_HEAD_DIM}"),
+                move |i| run(SINKS_HEAD_DIM, step, dense, true, i),
+            )
+            .with_tolerance(tolerance),
+        );
     }
     cases
 }

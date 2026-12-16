@@ -1413,6 +1413,16 @@ pub fn softmax_with_sinks(
         );
     }
 
+    // Vulkan has no kernel of its own: the sink as one more logit a row, softmaxed with the keys, then dropped
+    if logits.device().is_vulkan() {
+        let batch = dims[0];
+        let sinks = sinks
+            .to_dtype(logits.dtype())?
+            .reshape((1, num_heads, 1, 1))?
+            .broadcast_as((batch, num_heads, q_len, 1))?;
+        let rows = Tensor::cat(&[&logits, &sinks], 3)?.contiguous()?;
+        return inference_tensor::nn::ops::softmax_last_dim(&rows)?.narrow(3, 0, k_len);
+    }
     logits.apply_op1_no_bwd(&SoftmaxWithSinks {
         sinks: sinks.clone(),
         num_heads,

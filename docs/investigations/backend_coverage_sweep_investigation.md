@@ -356,3 +356,36 @@ Gaps (CPU / CUDA / Vulkan on the 3090):
 - Vulkan runs on the CPU: bitsandbytes dequant, HQQ dequant (4 and 8), ISQ F8E4M3's conversions, ISQ Q2_K/Q8_1/Q8K
   matmuls. Elsewhere it widens 16-bit activations around F32-in kernels (FP8, NVFP4, AFQ, GGUF types), as the op matrix.
 - EXL3: native on all three.
+
+## Run 11 - 2026-12-15 21:52
+
+Question: what does gpt-oss (#1303, #1324) need to run on Vulkan, the top item of the triage of the sweep's open issues?
+
+Commands: `inference serve --vulkan` over gpt-oss-20b-MXFP4.gguf, one short chat request (a one-word answer, 79 prompt tokens,
+38 generated), with `nvidia-smi` sampling the GPU; then the Vulkan, CPU and CUDA op matrices with the new cases.
+
+Raw findings, in order:
+
+- Before: the request failed after 119 s, `paged_attention: Vulkan's kernel takes no ALiBi, sinks or softcap`. The eager path's
+  `softmax_with_sinks` had no Vulkan kernel either (the `attn_sinks_*` rows errored).
+- Eager sinks: on Vulkan the sink is one more logit a row (cat, softmax, narrow). `attn_sinks_*` rows now native in F32 and
+  F16; BF16 is off at 8.2e-3 to 8.7e-3, the #1322 class.
+- Paged sinks: `paged_decode_reduce.comp` takes a sink score a head (binding 2, `sinks`/`sink_off`/`heads` push constants),
+  folded into the chunks' max and denominator; every paged decode build ends in that reduce. New `kv_dense_sinks_{decode,
+  verify}_d64` cases: Vulkan native 3.2e-4 (the F16 cache's rounding), CPU and CUDA native.
+- With sinks fixed the request completed, but took 325 s: prompt 0.66 tok/s, decode 0.19 tok/s, GPU at 0% for most samples
+  and the server at ~70% of one core. gpt-oss's MXFP4 experts load from GGUF as `MXFP4Layer` (the checkpoint's packed
+  blocks), whose gather dequantizes every routed expert on the host off a Vulkan device.
+- Fix: on Vulkan, `packed_gptoss_linear` repacks the blocks into GGUF's MXFP4 layout (scale byte, then values j and j + 16 a
+  byte) and loads a raw GGUF expert stack with its bias; the raw stack's gather gained a Vulkan branch through
+  `BlockWeight::expert_mat_vec`. After: 0.55 s for the same request, prompt 246 tok/s, decode 167 tok/s, same answer.
+- New `gptoss_mxfp4_experts_{1,8,70}_rows` loader cases (4 experts, top 2, bias): Vulkan native 3.7e-3 to 5.2e-3 over
+  `moe_mat_vecs_mxfp4` / `moe_mm_mxfp4` (q8_1 activations); CPU native; CUDA F32 errors (`Unsupported dtype for MXFP4 indexed
+  MoE GEMM: F32`, #1344's class), BF16/F16 native.
+
+- `local_attention_tiny::gpt_oss_decodes_alike_on_cpu_and_vulkan`: the tiny gpt-oss checkpoint's eager, paged and
+  paged-repeat decodes on Vulkan against the CPU trace; passes. Break probe (the reduce told no sinks): fails at `Paged`.
+- The full `--vulkan` run aborted one test after its body passed (`corrupted double-linked list` at exit), #1218's
+  signature; 6 of 6 isolated reruns pass.
+
+Next: the remaining sweep issues continue from the triage (#1327 CUDA F16 NaNs next); #1218's teardown race separately.

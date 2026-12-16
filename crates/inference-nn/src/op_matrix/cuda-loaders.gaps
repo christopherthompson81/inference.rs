@@ -110,3 +110,6 @@ isq_mxfp4_8_rows f32 error
 uqff_mxfp4_8_rows f32 error
 isq_mxfp4_70_rows f32 error
 uqff_mxfp4_70_rows f32 error
+gptoss_mxfp4_experts_1_rows f32 error
+gptoss_mxfp4_experts_8_rows f32 error
+gptoss_mxfp4_experts_70_rows f32 error

@@ -1560,6 +1560,8 @@ pub struct PagedDecode<'a> {
     pub block_tables: &'a Tensor,
     pub context_lens: &'a Tensor,
     pub scale: f32,
+    /// A sink score a query head (`heads`): one more score each head's softmax takes, with a zero value.
+    pub sinks: Option<&'a Tensor>,
 }
 
 /// A hyper-connection op, as CUDA's fused ones (Qwen3.8-Flash-Next's reads and writes of its residual streams).

@@ -333,8 +333,15 @@ macro_rules! configure {
 }
 
 async fn gpt_oss(dir: &Path, run: Run) -> anyhow::Result<Model> {
+    gpt_oss_on(dir, run, None).await
+}
+
+async fn gpt_oss_on(dir: &Path, run: Run, device: Option<&str>) -> anyhow::Result<Model> {
     // f16 rounds finer than bf16, so another kernel's rounding flips fewer of the random weights' near ties
-    let builder = TextModelBuilder::new(dir.to_string_lossy()).with_dtype(ModelDType::F16);
+    let mut builder = TextModelBuilder::new(dir.to_string_lossy()).with_dtype(ModelDType::F16);
+    if let Some(device) = device {
+        builder = builder.with_device(device);
+    }
     Ok(configure!(builder, run).build().await?)
 }
 
@@ -399,6 +406,22 @@ async fn gpt_oss_decodes_alike_on_cpu_and_gpu() -> anyhow::Result<()> {
             let gpu = traces(&gpt_oss(checkpoint.path(), run).await?, run).await?;
             ensure_close(&gpu, &cpu).map_err(|e| e.context(format!("{run:?}")))?;
         }
+    }
+    Ok(())
+}
+
+// sinks through Vulkan's eager softmax and its paged decode
+#[tokio::test]
+async fn gpt_oss_decodes_alike_on_cpu_and_vulkan() -> anyhow::Result<()> {
+    if !cfg!(feature = "vulkan") || inference_tensor::Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    let checkpoint = tiny_gpt_oss(GPT_OSS_LAYERS)?;
+    let cpu = traces(&gpt_oss(checkpoint.path(), Run::Cpu).await?, Run::Cpu).await?;
+    for run in GPU_RUNS {
+        let model = gpt_oss_on(checkpoint.path(), run, Some("vulkan:0")).await?;
+        let vulkan = traces(&model, run).await?;
+        ensure_close(&vulkan, &cpu).map_err(|e| e.context(format!("{run:?}")))?;
     }
     Ok(())
 }
