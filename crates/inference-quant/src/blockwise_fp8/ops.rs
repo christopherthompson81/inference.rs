@@ -900,6 +900,16 @@ pub fn fp8_blockwise_matmul(
     if !matches!(input.device(), Device::Cuda(_)) {
         inference_tensor::bail!("FP8 blockwise matmul only supported on CUDA");
     }
+    // the kernels take 16-bit activations; an F32 model's go through them as BF16
+    if input.dtype() == inference_tensor::DType::F32 {
+        return fp8_blockwise_matmul(
+            &input.to_dtype(inference_tensor::DType::BF16)?,
+            weight,
+            scales,
+            weight_block_size,
+        )?
+        .to_dtype(inference_tensor::DType::F32);
+    }
 
     let input = input.contiguous()?;
     let input = if input.layout().start_offset() * input.dtype().size_in_bytes() % 16 == 0 {

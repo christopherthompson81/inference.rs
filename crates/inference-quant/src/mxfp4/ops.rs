@@ -22,6 +22,19 @@ pub fn mxfp4_matmul(
     if !ffi::HAVE_MXFP4_GEMM_KERNELS {
         inference_tensor::bail!("MXFP4 GEMM kernels not available");
     }
+    // the kernels take 16-bit activations; an F32 model's go through them as BF16
+    if input.dtype() == inference_tensor::DType::F32 {
+        let bias = bias
+            .map(|b| b.to_dtype(inference_tensor::DType::BF16))
+            .transpose()?;
+        return mxfp4_matmul(
+            &input.to_dtype(inference_tensor::DType::BF16)?,
+            weight,
+            scale,
+            bias.as_ref(),
+        )?
+        .to_dtype(inference_tensor::DType::F32);
+    }
 
     let input = if input.is_contiguous() {
         input.clone()
@@ -323,6 +336,19 @@ pub fn mxfp4_indexed_moe_gemm(
 ) -> Result<Tensor> {
     if !ffi::HAVE_MXFP4_GEMM_KERNELS {
         inference_tensor::bail!("MXFP4 GEMM kernels not available");
+    }
+    if input.dtype() == inference_tensor::DType::F32 {
+        let bias = bias
+            .map(|b| b.to_dtype(inference_tensor::DType::BF16))
+            .transpose()?;
+        return mxfp4_indexed_moe_gemm(
+            &input.to_dtype(inference_tensor::DType::BF16)?,
+            weight,
+            scale,
+            bias.as_ref(),
+            indices,
+        )?
+        .to_dtype(inference_tensor::DType::F32);
     }
 
     let input = if input.is_contiguous() {

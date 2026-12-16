@@ -1,7 +1,4 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-fp8_block_1_rows f32 error
-fp8_block_8_rows f32 error
-fp8_block_70_rows f32 error
 modelopt_nvfp4_w4a4_1_rows f32 off
 modelopt_nvfp4_w4a4_1_rows bf16 off
 modelopt_nvfp4_w4a4_1_rows f16 off
@@ -11,9 +8,6 @@ modelopt_nvfp4_w4a4_8_rows f16 off
 modelopt_nvfp4_w4a4_70_rows f32 off
 modelopt_nvfp4_w4a4_70_rows bf16 off
 modelopt_nvfp4_w4a4_70_rows f16 off
-mxfp4_1_rows f32 error
-mxfp4_8_rows f32 error
-mxfp4_70_rows f32 error
 isq_q4_1_70_rows f32 off
 isq_q4_1_70_rows bf16 off
 isq_q4_1_70_rows f16 off
@@ -104,12 +98,3 @@ isq_f8q8_70_rows f16 error
 uqff_f8q8_70_rows f32 error
 uqff_f8q8_70_rows bf16 error
 uqff_f8q8_70_rows f16 error
-isq_mxfp4_1_rows f32 error
-uqff_mxfp4_1_rows f32 error
-isq_mxfp4_8_rows f32 error
-uqff_mxfp4_8_rows f32 error
-isq_mxfp4_70_rows f32 error
-uqff_mxfp4_70_rows f32 error
-gptoss_mxfp4_experts_1_rows f32 error
-gptoss_mxfp4_experts_8_rows f32 error
-gptoss_mxfp4_experts_70_rows f32 error

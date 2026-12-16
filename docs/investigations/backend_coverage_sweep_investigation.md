@@ -490,3 +490,20 @@ Raw findings, in the order the rows failed:
   residual activations with a drafter still refuse there.
 - Size: +0.06 MiB in libinferencenn; the baseline also gains the MXFP4 per-type library from #1351 (0.66 MiB), which
   together passed the gate.
+
+## Run 16 - 2026-12-16 07:37
+
+Question: the loader matrix's MXFP4 checkpoint and FP8 block errors (#1343, #1344).
+
+Findings and changes:
+- An MXFP4 checkpoint linear bailed "requires CUDA or Metal" on CPU and Vulkan, every dtype. Where the layer's own
+  kernels don't run, its blocks now become GGUF MXFP4 blocks (the repack the gpt-oss experts took on Vulkan, now one
+  path for plain, packed and gpt-oss layers) on the raw kernels. A side effect: gpt-oss on the CPU runs the raw
+  MXFP4 kernels instead of dequantizing every weight each forward (its CPU/Vulkan tiny test still passes).
+- On CUDA the MXFP4 (checkpoint, ISQ, UQFF, gpt-oss experts) and FP8 128x128 block kernels took only 16-bit
+  activations; F32 ones now go through them as BF16 and come back F32.
+
+Command: the CPU, CUDA and Vulkan quantized op matrices with `INFERENCE_OP_MATRIX_UPDATE=1`. 33 loader error rows
+closed: CPU 9 (MXFP4 x3 dtypes), CUDA 15 (F32 of MXFP4 checkpoint/ISQ/UQFF/gpt-oss and FP8 block), Vulkan 9 (now widened
+in 16-bit, as its other rows). Errors: CPU F32 0, BF16 1.7e-3; CUDA F32 3.7e-3 to 4.4e-3 (MXFP4), 2.3e-3 (FP8 block);
+Vulkan F32 3.7e-3. CUDA's loader list keeps Q8_1/Q8K/F8Q8 ISQ errors and the min-term precision rows, other issues.
