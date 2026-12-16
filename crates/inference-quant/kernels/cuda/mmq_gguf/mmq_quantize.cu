@@ -97,10 +97,12 @@ __device__ __forceinline__ float4 load_mmq4<__nv_bfloat16>(
 }
 
 // Quantizes 4 values per thread into y[ib] and returns what the stored block leaves of them, with the block's scale.
+// The sums a min term multiplies are of the stored quants (their own rounding cancels against the main term's), or
+// of the values where a residual pass makes the main term see them nearly exactly.
 template <mmq_q8_1_ds_layout ds_layout>
 static __device__ __forceinline__ float4 quantize_store_mmq_q8_1(
     const float4 xi, block_q8_1_mmq *__restrict__ y, const int64_t ib,
-    const int64_t iqs, float &dq_out) {
+    const int64_t iqs, const bool residual, float &dq_out) {
   constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
   constexpr int vals_per_sum = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
 
@@ -115,17 +117,6 @@ static __device__ __forceinline__ float4 quantize_store_mmq_q8_1(
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
   }
 
-  float sum = 0.0f;
-  if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-    sum = xi.x + xi.y + xi.z + xi.w;
-
-    // Calculate sums across vals_per_sum/4 threads.
-#pragma unroll
-    for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
-      sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
-    }
-  }
-
   const float d_inv = 127.0f / amax;
   char4 q;
   q.x = roundf(xi.x * d_inv);
@@ -133,12 +124,29 @@ static __device__ __forceinline__ float4 quantize_store_mmq_q8_1(
   q.z = roundf(xi.z * d_inv);
   q.w = roundf(xi.w * d_inv);
 
+  const float d = 1.0f / d_inv;
+  // the scale the dot product reads: DS4 keeps it as a half
+  const float dq = ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4 ? __half2float(__float2half(d)) : d;
+
+  float sum = 0.0f;
+  if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+    sum = residual ? xi.x + xi.y + xi.z + xi.w : (float)(q.x + q.y + q.z + q.w);
+
+    // Calculate sums across vals_per_sum/4 threads.
+#pragma unroll
+    for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
+      sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
+    }
+    if (!residual) {
+      sum *= dq;
+    }
+  }
+
   // Write back 4 int8 values as a single 32 bit value for better memory
   // bandwidth:
   char4 *yqs4 = (char4 *)y[ib].qs;
   yqs4[iqs / 4] = q;
 
-  const float d = 1.0f / d_inv;
   if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
     if (iqs % 16 == 0 && iqs < 96) {
       y[ib].d2s6[2 + iqs / 16] = sum;
@@ -154,8 +162,6 @@ static __device__ __forceinline__ float4 quantize_store_mmq_q8_1(
     }
   }
 
-  // the scale the dot product reads: DS4 keeps it as a half
-  const float dq = ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4 ? __half2float(__float2half(d)) : d;
   dq_out = dq;
   return make_float4(xi.x - q.x * dq, xi.y - q.y * dq, xi.z - q.z * dq,
                      xi.w - q.w * dq);
@@ -209,7 +215,7 @@ quantize_mmq_q8_1(const input_t *__restrict__ x,
   const float4 xi = load_mmq4(x, base, i0, ne00);
   float dq;
   const float4 residual = quantize_store_mmq_q8_1<ds_layout>(
-      xi, (block_q8_1_mmq *)vy, ib, iqs, dq);
+      xi, (block_q8_1_mmq *)vy, ib, iqs, vy_lo != nullptr, dq);
   if (vy_lo) {
     store_mmq_residual(residual, (block_q8_1_mmq *)vy_lo, ib, iqs, dq);
   }
@@ -269,7 +275,7 @@ static __global__ void quantize_mmq_q8_1_glu(
 
   float dq;
   const float4 residual = quantize_store_mmq_q8_1<ds_layout>(
-      xi, (block_q8_1_mmq *)vy, ib, iqs, dq);
+      xi, (block_q8_1_mmq *)vy, ib, iqs, vy_lo != nullptr, dq);
   if (vy_lo) {
     store_mmq_residual(residual, (block_q8_1_mmq *)vy_lo, ib, iqs, dq);
   }

@@ -546,3 +546,32 @@ Findings:
 - CPU op-matrix gap list now empty. Full `--lint --tests --cuda --vulkan`: one failure, #1218's
   `flash_next_vulkan_kv_on_host_decodes_as_in_vram` (passed, then `malloc(): unsorted double linked list corrupted`
   at exit); 3 of 3 passes on rerun.
+
+## Run 19 - 2026-12-16 10:42
+
+Question (#1321): why do CUDA's min-term types (Q4_1, Q5_1, Q2_K, Q4_K, Q5_K, IQ1_S) lose precision in the prompt and
+expert kernels? Command: `NEXTEST_SUCCESS_OUTPUT=immediate scripts/local_ci.sh --tests --cuda --filter=...op_matrix...`.
+
+Cause: `quantize_store_mmq_q8_1` stored each activation block's min-term sum from the unquantized values, while
+the main term multiplies the int8 quants. Their errors then do not cancel: the result's error is
+`sum(d_w q_w (x_q - x))`, over the weight's uncentered codes, rather than `sum(w (x_q - x))`. The matvec kernels
+already take the min term from the quants (`sumu`, a dp4a over them), which is why decode rows were clean. A numpy
+model of Q4_1 against int8 activations (scratch `minterm.py`): original sum 1.4e-2 (normal) / 6.6e-3 (uniform),
+quantized sum 5.2e-3 / 3.8e-3; storing the sum as f16 changes neither, so the issue's guess (f16 `ds` sums) was
+wrong. Upstream llama.cpp's quantizer already sums the quants (`sum = d * float(sum_q)`); our copy predates it.
+
+Change: the sum of the stored quants times the scale the dot reads (DS4's half), except with a residual pass
+(Q4_0/Q5_0/Q8_0's ~15-bit activations), where the values' own sum is the consistent one.
+
+| 200 rows (f32 / bf16 / f16) | before | after |
+|---|---|---|
+| dense Q4_1, Q5_1, Q4_K, Q5_K | 1.6-2.0e-2 | 4.4-5.0e-3 |
+| dense Q2_K | 1.3-1.7e-2 | 4.5-5.1e-3 |
+| dense IQ1_S | 1.4-1.6e-2 | 4.4-5.0e-3 |
+| experts, min-term types | 3.1-5.0e-2 | 1.2-1.8e-2 (Q4_0 1.3-1.4e-2, Q6_K 1.3-1.6e-2) |
+| dense Q4_0, Q6_K (unchanged) | 4.4-5.0e-3 | 4.4-5.0e-3 |
+
+36 dense gaps and 32 loader gaps (ISQ and UQFF in the same types) closed; nothing new.
+
+Second item: `fast_sum` accumulated in the element type, so F16 sums ran in f16. Now f32 for `__half` (BF16 already
+had its own f32 path). `sum_last` F16 4.4e-3 -> 4.0e-4, `sum_long_row` F16 8.1e-4 -> 1.9e-4.
