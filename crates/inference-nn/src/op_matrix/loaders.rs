@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicUsize;
 
 use float8::F8E4M3;
 use inference_quant::{
-    CheckpointLinearSpec, IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard,
+    CheckpointLinearSpec, IsqType, MXFP4Layer, QuantMethod, QuantMethodConfig, QuantizeOntoGuard,
     QuantizedConfig, Shard, ShardedSafeTensors, UnquantLinear, UqffReader, linear_no_bias,
     uqff_version_tensors,
 };
@@ -41,6 +41,10 @@ const MXFP4_SCALE_BYTES: std::ops::Range<u8> = 121..126;
 const E2M1: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
+// gpt-oss's packed expert stack: experts, routes a token, and the expert each route takes
+const GPTOSS_EXPERTS: usize = 4;
+const GPTOSS_TOP_K: usize = 2;
+const GPTOSS_BIAS_SEED: u64 = 43;
 const BNB_BLOCK: usize = 64;
 const BNB_NESTED_BLOCK: usize = 256;
 const BNB_NESTED_OFFSET: f64 = 0.05;
@@ -632,6 +636,114 @@ fn isq_cases() -> Vec<Case> {
     cases
 }
 
+// expert e's weight from the packed blocks and e8m0 scales, as `mxfp4_checkpoint` decodes one
+fn decode_mxfp4(blocks: &[u8], scales: &[u8], expert: usize) -> Vec<f32> {
+    let base = expert * OUT * COLS;
+    (0..OUT * COLS)
+        .map(|i| {
+            let byte = blocks[(base + i) / 2];
+            let nibble = if i % 2 == 0 { byte & 0xf } else { byte >> 4 };
+            let exponent = i32::from(scales[(base + i) / MXFP4_BLOCK]) - 127;
+            E2M1[usize::from(nibble)] * 2f32.powi(exponent)
+        })
+        .collect()
+}
+
+fn gptoss_expert_routes(rows: usize) -> Vec<u32> {
+    (0..rows * GPTOSS_TOP_K)
+        .map(|slot| {
+            u32::try_from((slot * 3 + slot / GPTOSS_TOP_K) % GPTOSS_EXPERTS).expect("an expert")
+        })
+        .collect()
+}
+
+// gpt-oss's MXFP4 experts as its checkpoint packs them, with a bias each, gathered by route
+fn gptoss_expert_cases() -> Vec<Case> {
+    let blocks = Arc::new(bytes(GPTOSS_EXPERTS * OUT * COLS / 2, 11));
+    let span = MXFP4_SCALE_BYTES.end - MXFP4_SCALE_BYTES.start;
+    let scale_bytes: Arc<Vec<u8>> = Arc::new(
+        bytes(GPTOSS_EXPERTS * OUT * COLS / MXFP4_BLOCK, 12)
+            .into_iter()
+            .map(|b| MXFP4_SCALE_BYTES.start + b % span)
+            .collect(),
+    );
+    let bias = Arc::new(spread(GPTOSS_EXPERTS * OUT, GPTOSS_BIAS_SEED));
+    let file = Arc::new(
+        write(HashMap::from([
+            (
+                "proj_blocks".to_string(),
+                Tensor::from_vec(
+                    blocks.to_vec(),
+                    (GPTOSS_EXPERTS, OUT, COLS / MXFP4_BLOCK, MXFP4_BLOCK / 2),
+                    &Device::Cpu,
+                )
+                .expect("blocks"),
+            ),
+            (
+                "proj_scales".to_string(),
+                Tensor::from_vec(
+                    scale_bytes.to_vec(),
+                    (GPTOSS_EXPERTS, OUT, COLS / MXFP4_BLOCK),
+                    &Device::Cpu,
+                )
+                .expect("scales"),
+            ),
+            (
+                "proj_bias".to_string(),
+                Tensor::from_vec(bias.to_vec(), (GPTOSS_EXPERTS, OUT), &Device::Cpu).expect("bias"),
+            ),
+        ]))
+        .unwrap_or_else(|e| panic!("writing the expert stack: {e}")),
+    );
+    ROWS.into_iter()
+        .map(|rows| {
+            let (blocks, scale_bytes, bias, file) = (
+                blocks.clone(),
+                scale_bytes.clone(),
+                bias.clone(),
+                file.clone(),
+            );
+            Case::new(format!("gptoss_mxfp4_experts_{rows}_rows"), move |i| {
+                let x = i.x(&[rows, COLS], ACTIVATION_SEED)?;
+                let routes = gptoss_expert_routes(rows);
+                if i.is_reference() {
+                    let mut out = Vec::with_capacity(rows * GPTOSS_TOP_K * OUT);
+                    for (slot, &expert) in routes.iter().enumerate() {
+                        let expert = expert as usize;
+                        let weight =
+                            host(decode_mxfp4(&blocks, &scale_bytes, expert), &[OUT, COLS])?;
+                        let b = host(bias[expert * OUT..(expert + 1) * OUT].to_vec(), &[OUT])?;
+                        let row = x.narrow(0, slot / GPTOSS_TOP_K, 1)?;
+                        out.push(product(&row, &weight)?.squeeze(0)?.add(&b)?);
+                    }
+                    return Tensor::stack(&out, 0)?.reshape((rows, GPTOSS_TOP_K, OUT));
+                }
+                // SAFETY: the file is ours and stays unchanged while mapped
+                let vb = unsafe {
+                    ShardedSafeTensors::sharded(
+                        &[file.path()],
+                        i.dtype(),
+                        i.device(),
+                        None,
+                        Arc::new(|_| true),
+                    )?
+                };
+                let layer = MXFP4Layer::packed_gptoss_linear(
+                    GPTOSS_EXPERTS,
+                    COLS,
+                    OUT,
+                    true,
+                    "proj",
+                    vb.pp(PREFIX),
+                )?;
+                let ids = Tensor::from_vec(routes, (rows, GPTOSS_TOP_K), i.device())?;
+                layer.gather_forward(&x.unsqueeze(1)?, &ids)
+            })
+            .with_tolerance(QUANTIZED_TOLERANCE)
+        })
+        .collect()
+}
+
 pub(super) fn loader_cases() -> Vec<Case> {
-    [checkpoint_cases(), isq_cases()].concat()
+    [checkpoint_cases(), isq_cases(), gptoss_expert_cases()].concat()
 }

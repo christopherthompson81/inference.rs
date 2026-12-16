@@ -6318,6 +6318,7 @@ mod tests {
                     for window in [None, Some(100)] {
                         for chunk in [None, Some(16), Some(32), Some(64), Some(128)] {
                             let op = crate::PagedDecode {
+                                sinks: None,
                                 shape,
                                 window,
                                 seqs: LENS.len(),
@@ -7779,6 +7780,7 @@ mod tests {
                     )?);
                     let out = Arc::new(Buffer::new(device, HEADS * head * 4)?);
                     let op = crate::PagedDecode {
+                        sinks: None,
                         shape: ops::CacheShape {
                             kv_heads,
                             head_size: head,
@@ -7940,6 +7942,7 @@ mod tests {
             crate::PagedDecode::partials_bytes(&context, 1, HEADS, HEAD, LEN),
         )?);
         let op = crate::PagedDecode {
+            sinks: None,
             shape: ops::CacheShape {
                 kv_heads: KV_HEADS,
                 head_size: HEAD,
@@ -8039,6 +8042,7 @@ mod tests {
                     crate::PagedDecode::partials_bytes(&context, 1, HEADS, head, len),
                 )?);
                 let op = crate::PagedDecode {
+                    sinks: None,
                     shape: ops::CacheShape {
                         kv_heads,
                         head_size: head,
@@ -8154,6 +8158,7 @@ mod tests {
                     crate::PagedDecode::partials_bytes(&context, 1, HEADS, HEAD, len),
                 )?);
                 let op = crate::PagedDecode {
+                    sinks: None,
                     shape: ops::CacheShape {
                         kv_heads: KV_HEADS,
                         head_size: HEAD,
@@ -8298,6 +8303,7 @@ mod tests {
                     crate::PagedDecode::partials_bytes(&context, 1, heads, head, ctx),
                 )?);
                 let op = crate::PagedDecode {
+                    sinks: None,
                     shape,
                     window,
                     seqs: 1,

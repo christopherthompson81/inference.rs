@@ -292,7 +292,8 @@ pub use gguf::kernel::GgufType;
 pub use gguf::mapped::MappedBlocks;
 pub use gguf::raw::{GgufRawMatMul, RawGgufTensor, dequantize_rows};
 pub use gguf::{
-    GgufMatMul, gguf_linear, unquantized_activation_forward, unquantized_activation_pair,
+    GgufMatMul, gguf_linear, gguf_linear_b, unquantized_activation_forward,
+    unquantized_activation_pair,
 };
 pub use gguf::{iq_quantize, requantize};
 /// Runs `f`; without CUDA there are no tile-ordered matvecs to share an input's quantized activations.

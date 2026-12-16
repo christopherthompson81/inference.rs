@@ -576,12 +576,50 @@ impl MXFP4Layer {
         } else {
             None
         };
+        // Vulkan's MoE kernels read GGUF's MXFP4 blocks; this layer's own forward dequantizes on the host
+        if vb.device().is_vulkan() {
+            let bytes = Self::gguf_blocks(&blocks, &scales)?;
+            return crate::gguf_linear_b(
+                crate::GgufType::Mxfp4,
+                &[num_local_experts, out_dim, in_dim],
+                bytes,
+                bias,
+                vb.device(),
+            );
+        }
 
         Ok(Arc::new(Self {
             blocks,
             scales,
             bias,
         }))
+    }
+
+    // GGUF's MXFP4 block: the E8M0 scale, then 16 bytes holding values j and j + 16 in each byte's low and high nibble
+    fn gguf_blocks(blocks: &Tensor, scales: &Tensor) -> Result<Vec<u8>> {
+        let blocks = blocks
+            .flatten_all()?
+            .to_device(&Device::Cpu)?
+            .to_vec1::<u8>()?;
+        let scales = scales
+            .flatten_all()?
+            .to_device(&Device::Cpu)?
+            .to_vec1::<u8>()?;
+        let mut out = Vec::with_capacity(scales.len() * (1 + MXFP4_BLOCK_SIZE / 2));
+        for (pairs, &scale) in blocks
+            .as_chunks::<{ MXFP4_BLOCK_SIZE / 2 }>()
+            .0
+            .iter()
+            .zip(&scales)
+        {
+            let value = |i: usize| (pairs[i / 2] >> (4 * (i % 2))) & 0x0f;
+            out.push(scale);
+            out.extend(
+                (0..MXFP4_BLOCK_SIZE / 2)
+                    .map(|j| value(j) | (value(j + MXFP4_BLOCK_SIZE / 2) << 4)),
+            );
+        }
+        Ok(out)
     }
 
     /// Combined FP4 x E8M0 dequant table: `DEQUANT_LUT[scale][nibble]`.
@@ -930,6 +968,58 @@ impl QuantizedSerde for MXFP4Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // the GGUF blocks Vulkan's experts load from, run through GGUF's own matmul, against this layer's dequantized experts
+    #[test]
+    fn gguf_blocks_hold_the_same_experts() -> Result<()> {
+        const EXPERTS: usize = 4;
+        const N: usize = 64;
+        const K: usize = 256;
+        const TOPK: usize = 2;
+        const TOKENS: usize = 3;
+        const SCALE_BASE: u8 = 124;
+        const SCALE_SPAN: u8 = 5;
+        // GGUF's CPU matmul rounds the activations to q8_0
+        const RELATIVE_TOLERANCE: f32 = 2e-2;
+        let cpu = Device::Cpu;
+        let mut state = 0x2545_f491_u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        let blocks = (0..EXPERTS * N * K / 2)
+            .map(|_| (next() & 0xff) as u8)
+            .collect::<Vec<_>>();
+        let scales = (0..EXPERTS * N * K / MXFP4_BLOCK_SIZE)
+            .map(|_| SCALE_BASE + (next() % u32::from(SCALE_SPAN)) as u8)
+            .collect::<Vec<_>>();
+        let blocks = Tensor::from_vec(blocks, (EXPERTS, N, K / 2), &cpu)?;
+        let scales = Tensor::from_vec(scales, (EXPERTS, N, K / MXFP4_BLOCK_SIZE), &cpu)?;
+        let bias = Tensor::randn(0f32, 1., (EXPERTS, N), &cpu)?;
+        let layer = MXFP4Layer::from_parts(blocks.clone(), scales.clone(), Some(bias.clone()));
+        let gguf = crate::gguf_linear_b(
+            crate::GgufType::Mxfp4,
+            &[EXPERTS, N, K],
+            MXFP4Layer::gguf_blocks(&blocks, &scales)?,
+            Some(bias),
+            &cpu,
+        )?;
+        let x = Tensor::randn(0f32, 0.1, (TOKENS, K), &cpu)?;
+        let indices = (0..TOKENS * TOPK)
+            .map(|i| ((i * 3) % EXPERTS) as u32)
+            .collect::<Vec<_>>();
+        let indices = Tensor::from_vec(indices, (TOKENS, TOPK), &cpu)?;
+        let expected = layer.gather_forward_dequantize(&x, &indices)?;
+        let actual = gguf.gather_forward(&x.unsqueeze(1)?, &indices)?;
+        assert_eq!(actual.dims(), expected.dims());
+        let scale = expected.abs()?.max_all()?.to_scalar::<f32>()?;
+        let diff = (actual - &expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            diff <= RELATIVE_TOLERANCE * scale,
+            "max abs diff {diff} against outputs up to {scale}"
+        );
+        Ok(())
+    }
 
     #[cfg(feature = "cuda")]
     inference_tensor::gpu_cases!(

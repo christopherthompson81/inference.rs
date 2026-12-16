@@ -3825,6 +3825,13 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
         bound(op.value_cache, op.value_cache.dtype())?,
     );
     let (tb, lb) = (bound(&tables, DType::U32)?, bound(&lens, DType::U32)?);
+    let sinks = op
+        .sinks
+        .map(|s| {
+            let s = s.to_device(op.q.device())?.to_dtype(f32)?.contiguous()?;
+            bound(&s, f32)
+        })
+        .transpose()?;
     let count = seqs * heads * head_size;
     let q = rotated_query(&device, &shape, q, count, to_bf16)?;
     let out = VulkanStorage {
@@ -3860,6 +3867,7 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
                 partials: &partials,
                 out: &out.buffer,
                 bf16,
+                sinks: sinks.as_ref().map(|s| (&s.0, s.1)),
             })?;
             unrotate(
                 r,

@@ -59,3 +59,7 @@ kv_nvfp4_decode_d256 bf16 widened:convert_bf16
 kv_nvfp4_decode_d256 f16 widened:convert_f16,widen_f16
 kv_nvfp4_verify_d256 bf16 widened:convert_bf16
 kv_nvfp4_verify_d256 f16 widened:convert_f16,widen_f16
+kv_dense_sinks_decode_d64 bf16 widened:convert_bf16
+kv_dense_sinks_decode_d64 f16 widened:convert_f16,widen_f16
+kv_dense_sinks_verify_d64 bf16 widened:convert_bf16
+kv_dense_sinks_verify_d64 f16 widened:convert_f16,widen_f16

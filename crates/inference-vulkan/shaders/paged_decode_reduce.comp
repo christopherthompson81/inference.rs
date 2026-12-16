@@ -5,7 +5,7 @@
 #include "bf16.glsl"
 // Combines paged_decode's chunks: a workgroup a (sequence and head, slice of THREADS dimensions) rescales each chunk's
 // sums to the overall max score; the output is their value sum over their exponentials' sum plus SOFTMAX_EPS, as the
-// CPU kernel's. Each tile of chunks has its weights computed once into shared memory, then every dimension's thread
+// CPU kernel's. A head's sink, where given, is one more score with a zero value. Each tile of chunks has its weights computed once into shared memory, then every dimension's thread
 // sums the tile's values against them.
 
 layout(local_size_x = 128) in;
@@ -13,6 +13,8 @@ layout(local_size_x = 128) in;
 layout(std430, binding = 0) readonly buffer P { float part[]; };
 layout(std430, binding = 1) writeonly buffer O { float o[]; };
 layout(std430, binding = 1) writeonly buffer O16 { uint16_t o16[]; };
+// a sink score a head (read where `sinks` is set; any buffer bound otherwise)
+layout(std430, binding = 2) readonly buffer S { float sink[]; };
 
 layout(push_constant) uniform PushConstants {
     uint head_size;
@@ -21,6 +23,10 @@ layout(push_constant) uniform PushConstants {
     uint o_off;
     // `o` is bf16
     uint o_bf16;
+    // heads a row cycles through, and whether `sink` holds a score a head (at `sink_off`)
+    uint heads;
+    uint sinks;
+    uint sink_off;
 } pc;
 
 const uint THREADS = 128;
@@ -51,6 +57,8 @@ void main() {
     for (uint i = 1; i < gl_NumSubgroups; i++) {
         m = max(m, red[i]);
     }
+    float s = pc.sinks != 0u ? sink[pc.sink_off + row % pc.heads] : NEG_INF;
+    m = max(m, s);
     barrier();
 
     float l = 0.0;
@@ -65,7 +73,7 @@ void main() {
         red[gl_SubgroupID] = l;
     }
     barrier();
-    l = 0.0;
+    l = s > NEG_INF ? exp(s - m) : 0.0;
     for (uint i = 0; i < gl_NumSubgroups; i++) {
         l += red[i];
     }

@@ -3075,8 +3075,8 @@ impl PagedAttention {
                 None => (gather(call.key_cache)?, gather(call.value_cache)?),
             };
         let params = call.sdpa_params;
-        if params.sinks.is_some() || params.softcap.is_some() {
-            inference_tensor::bail!("Vulkan's gathered attention takes no sinks or softcap");
+        if params.softcap.is_some() {
+            inference_tensor::bail!("Vulkan's gathered attention takes no softcap");
         }
         let (rows, heads, _, d) = call.query.dims4()?;
         let out = inference_tensor::vulkan::paged_decode(&inference_tensor::vulkan::PagedDecode {
@@ -3087,6 +3087,7 @@ impl PagedAttention {
             block_tables: call.compact_table,
             context_lens: call.kept,
             scale: params.softmax_scale,
+            sinks: params.sinks.as_ref(),
         })?;
         out.to_dtype(call.query.dtype())?
             .reshape((rows, heads, 1, d))
