@@ -14,6 +14,8 @@ use inference_tensor::{DType, Device, Result, Tensor};
 
 mod attention;
 mod paged;
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+mod speed;
 
 use crate::layers::Activation;
 use crate::moe::{ExpertProjNames, MoEExperts, MoEExpertsConfig};
@@ -43,12 +45,31 @@ const EXPERT_TOLERANCE: f32 = 8e-2;
 const SECOND_ROUTE: usize = 5;
 const ROUTE_STEP: usize = 3;
 const ROUTE_SEED: u64 = 33;
-// GGUF names for the three stacks, and ours
-const STACKS: [(&str, &str, usize, usize); 3] = [
-    ("ffn_gate_exps", "gate_proj", INTERMEDIATE, HIDDEN),
-    ("ffn_up_exps", "up_proj", INTERMEDIATE, HIDDEN),
-    ("ffn_down_exps", "down_proj", HIDDEN, INTERMEDIATE),
-];
+const SHAPE: ExpertShape = ExpertShape {
+    experts: EXPERTS,
+    top_k: TOP_K,
+    hidden: HIDDEN,
+    intermediate: INTERMEDIATE,
+};
+
+#[derive(Clone, Copy)]
+struct ExpertShape {
+    experts: usize,
+    top_k: usize,
+    hidden: usize,
+    intermediate: usize,
+}
+
+impl ExpertShape {
+    // GGUF names for the three stacks, ours, and each expert's rows and columns
+    fn stacks(&self) -> [(&'static str, &'static str, usize, usize); 3] {
+        [
+            ("ffn_gate_exps", "gate_proj", self.intermediate, self.hidden),
+            ("ffn_up_exps", "up_proj", self.intermediate, self.hidden),
+            ("ffn_down_exps", "down_proj", self.hidden, self.intermediate),
+        ]
+    }
+}
 
 fn layer(ty: GgufType, bytes: &[u8], device: &Device) -> Result<Arc<dyn QuantMethod>> {
     gguf_linear(ty, &[OUT, COLS], bytes.to_vec(), device, MULTI_ROW_DECODE)
@@ -92,7 +113,7 @@ struct ExpertFile {
 fn expert_file(ty: GgufType) -> Result<ExpertFile> {
     let mut blocks = Vec::new();
     let mut dense = Vec::new();
-    for (i, &(_, _, rows, cols)) in STACKS.iter().enumerate() {
+    for (i, &(_, _, rows, cols)) in SHAPE.stacks().iter().enumerate() {
         let values = spread(EXPERTS * rows * cols, WEIGHT_SEED + i as u64);
         let imatrix = vec![1.0f32; cols * EXPERTS];
         let bytes = quantize_matrix(
@@ -113,12 +134,25 @@ fn expert_file(ty: GgufType) -> Result<ExpertFile> {
         dense.push(flat.dequantize_w()?.reshape((EXPERTS, rows, cols))?);
         blocks.push(bytes);
     }
-    let names: Vec<String> = STACKS
+    Ok(ExpertFile {
+        file: expert_gguf(ty, &SHAPE, &blocks)?,
+        dense,
+    })
+}
+
+// a GGUF of a type's three expert stacks, `blocks` each stack's bytes
+fn expert_gguf(
+    ty: GgufType,
+    shape: &ExpertShape,
+    blocks: &[Vec<u8>],
+) -> Result<tempfile::NamedTempFile> {
+    let stacks = shape.stacks();
+    let names: Vec<String> = stacks
         .iter()
         .map(|s| format!("blk.0.{}.weight", s.0))
         .collect();
-    let dims: Vec<[usize; 3]> = STACKS.iter().map(|s| [EXPERTS, s.2, s.3]).collect();
-    let entries: Vec<_> = (0..STACKS.len())
+    let dims: Vec<[usize; 3]> = stacks.iter().map(|s| [shape.experts, s.2, s.3]).collect();
+    let entries: Vec<_> = (0..stacks.len())
         .map(|i| gguf_file::TensorEntry {
             name: &names[i],
             dims: &dims[i],
@@ -130,18 +164,24 @@ fn expert_file(ty: GgufType) -> Result<ExpertFile> {
     {
         let mut w = std::io::BufWriter::new(file.as_file_mut());
         gguf_file::write_header(&mut w, 0, &[], &entries)?;
-        for bytes in &blocks {
+        for bytes in blocks {
             gguf_file::write_tensor_data(&mut w, bytes)?;
         }
         w.flush()?;
     }
-    Ok(ExpertFile { file, dense })
+    Ok(file)
 }
 
 // the source in the run's dtype, as a model opens its checkpoint
-fn experts(file: &ExpertFile, device: &Device, dtype: DType) -> Result<MoEExperts> {
-    let archive = Arc::new(inference_quant::GgufArchive::open([file.file.path()])?);
-    let bindings = STACKS
+fn experts(
+    file: &std::path::Path,
+    shape: &ExpertShape,
+    device: &Device,
+    dtype: DType,
+) -> Result<MoEExperts> {
+    let archive = Arc::new(inference_quant::GgufArchive::open([file])?);
+    let bindings = shape
+        .stacks()
         .iter()
         .map(|s| {
             let binding =
@@ -159,10 +199,10 @@ fn experts(file: &ExpertFile, device: &Device, dtype: DType) -> Result<MoEExpert
         1,
     )?);
     let cfg = MoEExpertsConfig {
-        num_experts: EXPERTS,
-        num_experts_per_tok: TOP_K,
-        hidden_size: HIDDEN,
-        moe_intermediate_size: INTERMEDIATE,
+        num_experts: shape.experts,
+        num_experts_per_tok: shape.top_k,
+        hidden_size: shape.hidden,
+        moe_intermediate_size: shape.intermediate,
         expert_proj_names: ExpertProjNames::DEFAULT,
         gated: true,
     };
@@ -242,7 +282,8 @@ fn expert_cases() -> Vec<Case> {
                         if i.is_reference() {
                             return routed_reference(&file, &x, &ids, &weights);
                         }
-                        experts(&file, i.device(), i.dtype())?.forward(&x, weights, &ids)
+                        experts(file.file.path(), &SHAPE, i.device(), i.dtype())?
+                            .forward(&x, weights, &ids)
                     },
                 )
                 .with_tolerance(EXPERT_TOLERANCE),
