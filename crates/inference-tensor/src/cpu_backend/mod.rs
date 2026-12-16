@@ -3391,6 +3391,40 @@ impl BackendStorage for CpuStorage {
         MatMul(bmnk).map(self, lhs_l, rhs, rhs_l)
     }
 
+    fn matmul_f32(
+        &self,
+        rhs: &Self,
+        bmnk: (usize, usize, usize, usize),
+        lhs_l: &Layout,
+        rhs_l: &Layout,
+    ) -> Result<Self> {
+        let widened = match (self, rhs) {
+            (Self::BF16(lhs), Self::BF16(rhs)) => {
+                Some((widen_half(lhs, lhs_l), widen_half(rhs, rhs_l)))
+            }
+            (Self::F16(lhs), Self::F16(rhs)) => {
+                Some((widen_half(lhs, lhs_l), widen_half(rhs, rhs_l)))
+            }
+            (Self::F32(_), Self::F32(_)) => return self.matmul(rhs, bmnk, lhs_l, rhs_l),
+            _ => None,
+        };
+        match widened {
+            Some(((lhs, lhs_l), (rhs, rhs_l))) => {
+                Ok(Self::F32(MatMul(bmnk).f(&lhs, &lhs_l, &rhs, &rhs_l)?))
+            }
+            None => {
+                let lhs = self.to_dtype(lhs_l, DType::F32)?;
+                let rhs = rhs.to_dtype(rhs_l, DType::F32)?;
+                lhs.matmul(
+                    &rhs,
+                    bmnk,
+                    &Layout::contiguous(lhs_l.shape()),
+                    &Layout::contiguous(rhs_l.shape()),
+                )
+            }
+        }
+    }
+
     fn device(&self) -> &Self::Device {
         &CpuDevice
     }

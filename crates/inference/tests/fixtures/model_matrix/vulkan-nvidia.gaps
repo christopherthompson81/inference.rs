@@ -1,9 +1,9 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
 llama_eager bf16 widened:convert_bf16
-llama_eager f16 widened:convert_f16,widen_f16
+llama_eager f16 widened:convert_f16,convert_half_f16,widen_f16
 gemma3_eager f32 cpu:cmp,where_cond
 gemma3_eager bf16 cpu:cmp,where_cond widened:convert_bf16
-gemma3_eager f16 cpu:cmp,where_cond widened:convert_f16,widen_f16
+gemma3_eager f16 cpu:cmp,where_cond widened:convert_f16,convert_half_f16,widen_f16
 qwen3_5_eager bf16 widened:convert_bf16
 qwen3_5_eager f16 widened:convert_f16,convert_half_f16,widen_f16
 flash_next_eager bf16 cpu:index_select widened:convert_bf16
@@ -18,4 +18,4 @@ falcon_h1_eager f32 cpu:selective-scan-cpu-slots
 falcon_h1_eager bf16 widened:convert_bf16
 falcon_h1_eager f16 widened:convert_f16,convert_half_f16,widen_f16
 ernie4_5_moe_eager bf16 widened:convert_bf16
-ernie4_5_moe_eager f16 widened:convert_f16,widen_f16
+ernie4_5_moe_eager f16 widened:convert_f16,convert_half_f16,widen_f16

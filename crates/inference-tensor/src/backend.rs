@@ -119,6 +119,25 @@ pub trait BackendStorage: Sized {
         _: &Layout,
     ) -> Result<Self>;
 
+    /// [`Self::matmul`] with an f32 product whatever the operands' float dtype, its sums never rounded to theirs; by
+    /// default the operands widened first.
+    fn matmul_f32(
+        &self,
+        rhs: &Self,
+        bmnk: (usize, usize, usize, usize),
+        lhs_l: &Layout,
+        rhs_l: &Layout,
+    ) -> Result<Self> {
+        let lhs = self.to_dtype(lhs_l, DType::F32)?;
+        let rhs = rhs.to_dtype(rhs_l, DType::F32)?;
+        lhs.matmul(
+            &rhs,
+            bmnk,
+            &Layout::contiguous(lhs_l.shape()),
+            &Layout::contiguous(rhs_l.shape()),
+        )
+    }
+
     fn copy_strided_src(&self, _: &mut Self, _: usize, _: &Layout) -> Result<()>;
 
     #[allow(clippy::too_many_arguments)]

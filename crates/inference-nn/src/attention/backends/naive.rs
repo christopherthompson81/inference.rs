@@ -3,7 +3,7 @@
 use crate::utils::memory_usage::MemoryUsage;
 
 use inference_quant::MatMul;
-use inference_tensor::{Device, Result, Tensor};
+use inference_tensor::{DType, Device, Result, Tensor};
 
 use crate::attention::{SdpaParams, chunked_attention};
 
@@ -36,8 +36,7 @@ pub fn naive_sdpa(
 
     // Use chunked attention with a closure that captures the necessary parameters
     chunked_attention(q, k, v, mask, |q_chunk, k, v, mask_chunk| {
-        let mut att =
-            MatMul.matmul_affine_mul(q_chunk, &k.t()?, sdpa_params.softmax_scale.into())?;
+        let mut att = attention_scores(q_chunk, &k.t()?, sdpa_params.softmax_scale.into())?;
 
         if let Some(softcap) = sdpa_params.softcap {
             att = (att / softcap as f64)?;
@@ -46,18 +45,19 @@ pub fn naive_sdpa(
         }
 
         if let Some(mask) = mask_chunk {
-            att = att.broadcast_add(mask)?;
+            att = att.broadcast_add(&mask.to_dtype(att.dtype())?)?;
         }
 
-        // Compute softmax in F32 for precision (BF16 exp() loses information).
-        let att_dtype = att.dtype();
-        if att_dtype == inference_tensor::DType::BF16 || att_dtype == inference_tensor::DType::F16 {
-            att = att.to_dtype(inference_tensor::DType::F32)?;
-        }
         att = inference_tensor::nn::ops::softmax_last_dim(&att)?;
-        if att.dtype() != att_dtype {
-            att = att.to_dtype(att_dtype)?;
-        }
-        MatMul.matmul(&att, v)
+        MatMul.matmul(&att.to_dtype(q_chunk.dtype())?, v)
     })
+}
+
+/// `q k_t * scale`, f32 from 16-bit operands: scores rounded to bf16 put ~1% into each exp (5x the fused kernels' error)
+pub(crate) fn attention_scores(q: &Tensor, k_t: &Tensor, scale: f64) -> Result<Tensor> {
+    if matches!(q.dtype(), DType::BF16 | DType::F16) && k_t.dtype() == q.dtype() {
+        q.matmul_f32(k_t)? * scale
+    } else {
+        MatMul.matmul_affine_mul(q, k_t, scale)
+    }
 }

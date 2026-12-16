@@ -575,3 +575,76 @@ Change: the sum of the stored quants times the scale the dot reads (DS4's half),
 
 Second item: `fast_sum` accumulated in the element type, so F16 sums ran in f16. Now f32 for `__half` (BF16 already
 had its own f32 path). `sum_last` F16 4.4e-3 -> 4.0e-4, `sum_long_row` F16 8.1e-4 -> 1.9e-4.
+
+## Run 20 - 2026-12-16 11:07
+
+Question (#1322): does keeping the softmax probabilities in ~16 bits into P.V bring eager 16-bit attention level
+with the fused kernels? CPU and CUDA op matrices, 3 variants.
+
+1. P split into its 16-bit rounding plus the remainder, two P.V products (`naive_sdpa` and the cuBLASLt path): barely
+   moves. BF16 head-512 prompt 1.4e-2 -> 1.3e-2, decode 8.4e-3 -> 8.1e-3, CPU window decode 8.3e-3 -> 6.8e-3.
+   Reverted: P's rounding is not the main error.
+2. Scores `QK^T` in f32 (Q and K widened, throwaway), P still rounded to 16 bits: every eager case level with fused.
+
+| case | BF16 before | BF16 f32 scores | F16 before | F16 f32 scores |
+|---|---|---|---|---|
+| prompt d512 | 1.4e-2 | 3.6e-3 | 1.8e-3 | 4.6e-4 |
+| decode d512 | 8.4e-3 | 2.8e-3 | 1.5e-3 | 3.5e-4 |
+| verify d512 | 1.7e-2 | 2.7e-3 | 2.1e-3 | 3.7e-4 |
+| bidirectional d512 | 1.5e-2 | 3.4e-3 | 2.2e-3 | 4.5e-4 |
+| window decode d256 (CPU) | 8.3e-3 | 3.0e-3 | 6.0e-4 | 4.6e-4 |
+
+Reading: the matmul writes the scores in the activation dtype before the f32 softmax; at logits of a few units BF16's
+8 bits put ~1% into each exp. The issue's attribution (P's rounding) was wrong. Next: a 16-bit matmul with f32 output
+(cuBLAS takes R_32F C at full tensor-core rate), which also drops the eager path's widening pass over the scores.
+
+## Run 21 - 2026-12-16 11:39
+
+Fix for #1322: `Tensor::matmul_f32` (16-bit operands, f32 product; cuBLAS `gemm_ex` with R_32F C and 32F compute on
+CUDA, widen-then-f32 on CPU, the trait default (widen) on Vulkan and Metal). `naive_sdpa`, `sinks_attn_unfused` and
+the cuBLASLt eager path take their scores from it; the mask adds in f32, P narrows to Q's dtype before P.V.
+
+- Op matrices: every eager `off` row closed (CPU 4, CUDA 4, Vulkan all 16-bit attention rows); values as Run 20.
+  First Vulkan run failed the model matrix (`gemma3_eager` F32: dtype mismatch F16 vs F32): P had been narrowed to
+  V's dtype, but a mixed-dtype cache wants the product in Q's, as before. Fixed.
+- Speed, head 512, 16 q / 4 kv heads, BF16, `run_attention_noflash` on the 3090 (throwaway timing test, old code twice):
+
+| case | old us | new us |
+|---|---|---|
+| prompt 2048x2048 causal | 7326 / 7170 | 6247 / 6149 |
+| prompt 2048x2048 mask | 7598 / 7343 | 7025 / 6978 |
+| decode 1x16384 | 3316 / 3322 | 3297 / 3278 |
+| verify 8x16384 mask | 3791 / 3786 | 3761 / 3874 |
+
+  The f32 GEMM output replaces the widening pass, so the prompt is ~15% faster; decode and verify level.
+- `local_ci --lint --tests --cuda --vulkan --docs`: CPU 3565/3565, Vulkan 192/192, CUDA 3810/3812. Failures:
+  `llama_tiny::a_decode_riding_a_prompt_step_decodes_as_alone` (known load flake) and
+  `qwen_vl_tiny::concurrent_cases` case `qwen3_5_moe_builtin_mtp_keeps_greedy_output`, deterministic: MTP and plain
+  greedy part at step 4 of the image request, the plain run's top two 0.125 apart (tie margin 0.1).
+- Only 4 calls reach the new scores in that case: the two full-attention layers' 16-token prefill, shared by both runs.
+  Decode and verify take fused kernels. Printing both traces with master's attention: verify already moves logprobs by
+  up to 0.074 (image request, step 3: -0.609 vs -0.535), past the test comment's "up to 0.035". The swap is that
+  pre-existing verify/decode divergence on a trajectory the more accurate prefill moved.
+
+## Run 22 - 2026-12-16 12:16
+
+Question: where do the tiny Qwen3.5-MoE's MTP verify rows part from decode (Run 21's 0.074 logprob moves)?
+
+- Temporary per-layer dumps of each forward's rows, keyed by position, plain model vs MTP model, comparing each verify
+  call's first row (always an accepted token) with the decode row at that position: every layer input bitwise
+  equal; the last layer (the one full-attention layer) parts at its output by 3e-3 to 1e-2 relative.
+- Inside that layer: the output gate and V bitwise, Q and K after the norm+RoPE 1-4e-3 apart, cos/sin bitwise.
+- `try_cuda_qk_rms_norm_rope` returned None for one contiguous row, so decode ran the unfused norm (rounded to BF16)
+  then RoPE, while verify rows (3) took the fused kernel. Its comment said the fused launch was slower for one row.
+- nsys, one decode row (16/2 heads d 256, 32/4 d 128, 2/1 d 64): unfused 2 x `rms_norm_rows_vec8` (1.95 us) +
+  2 x `rotary_embedding_kernel` (1.6 us) ~7.1 us of GPU time; fused `qk_rms_norm_rope_kernel` 2.3 us. Host wall per
+  call 17.5 vs 7.8 us. The fused kernel wins on both counts, so the bypass went: decode now runs the fused kernel.
+- Dead end on the way: fattn paged, 3-row causal block vs 1-row decode, is bitwise at the tiny model's shape (2/1
+  heads, d 64, block 32) across table widths 2-64 (decode passes graph-padded 64-block tables, verify 16). Not
+  bitwise at GQA 4 past 64 keys (d 64, 8/2 heads): 1 row takes the 2-column tile, 3 rows the 4-column one, ~1e-3.
+  Left as is; noted for drafter tests on GQA-4 shapes.
+- New case `cuda_decode_qk_norm_rope_matches_its_verify_rows` (ops gpu_cases): passes; with the bypass put back it
+  fails (break probe). The MTP cases all pass, `qwen3_5_moe_builtin_mtp_keeps_greedy_output` included.
+- `local_ci --lint --tests --cuda --vulkan --docs`: CPU 3565/3565, Vulkan 192/192, CUDA 3811/3812; the one failure
+  is `llama_tiny::a_decode_riding_a_prompt_step_decodes_as_alone` ("no decode rode a prompt step"), a scheduling
+  check that fails under full-suite load only (3/3 alone; also seen before this work).

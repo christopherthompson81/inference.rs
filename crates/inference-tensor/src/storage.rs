@@ -961,6 +961,37 @@ impl Storage {
         }
     }
 
+    pub(crate) fn matmul_f32(
+        &self,
+        rhs: &Self,
+        bmnk: (usize, usize, usize, usize),
+        lhs_layout: &Layout,
+        rhs_layout: &Layout,
+    ) -> Result<Self> {
+        self.same_device(rhs, "matmul_f32")?;
+        self.same_dtype(rhs, "matmul_f32")?;
+        match (self, rhs) {
+            (Self::Cpu(lhs), Self::Cpu(rhs)) => Ok(Self::Cpu(
+                lhs.matmul_f32(rhs, bmnk, lhs_layout, rhs_layout)?,
+            )),
+            (Self::Cuda(lhs), Self::Cuda(rhs)) => Ok(Self::Cuda(
+                lhs.matmul_f32(rhs, bmnk, lhs_layout, rhs_layout)?,
+            )),
+            (Self::Metal(lhs), Self::Metal(rhs)) => Ok(Self::Metal(
+                lhs.matmul_f32(rhs, bmnk, lhs_layout, rhs_layout)?,
+            )),
+            (Self::Vulkan(lhs), Self::Vulkan(rhs)) => Ok(Self::Vulkan(
+                lhs.matmul_f32(rhs, bmnk, lhs_layout, rhs_layout)?,
+            )),
+            (lhs, rhs) => Err(Error::DeviceMismatchBinaryOp {
+                lhs: lhs.device().location(),
+                rhs: rhs.device().location(),
+                op: "matmul_f32",
+            }
+            .bt()),
+        }
+    }
+
     // self, the source can be strided whereas dst is contiguous.
     pub(crate) fn copy_strided_src(
         &self,
