@@ -44,9 +44,38 @@ static OPENED: OnceLock<usize> = OnceLock::new();
 // the device goes before the libraries' own exit handlers, which otherwise tear the driver down under its threads
 #[cfg(unix)]
 extern "C" fn shut_down_at_exit() {
-    if let Some(Ok(context)) = CONTEXT.get() {
-        context.shut_down();
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Some(Ok(context)) = CONTEXT.get() {
+            context.shut_down();
+        }
+    });
+}
+
+// The driver's compiler registers exit handlers lazily, after ours, so they run first and free its state under its
+// still-busy analysis thread (#1218). glibc runs the exiting thread's TLS destructors before any exit handler, so a
+// guard on the main thread, armed by a startup constructor, shuts the device down ahead of them.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod exit_guard {
+    struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            super::shut_down_at_exit();
+        }
     }
+
+    thread_local! {
+        static GUARD: Guard = const { Guard };
+    }
+
+    extern "C" fn arm() {
+        GUARD.with(|_| {});
+    }
+
+    #[used]
+    #[unsafe(link_section = ".init_array")]
+    pub(super) static ARM: extern "C" fn() = arm;
 }
 
 pub(crate) fn vk_err(err: inference_vulkan::Error) -> crate::Error {
@@ -4686,6 +4715,9 @@ impl BackendDevice for VulkanDevice {
                     MatrixCores::Default
                 };
                 let context = Context::open(opened, mode).map_err(|err| err.to_string())?;
+                // keeps the guard's object, and with it the constructor, in the link
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                std::hint::black_box(&exit_guard::ARM);
                 #[cfg(unix)]
                 // SAFETY: the handler only reads the initialized static
                 unsafe {

@@ -96,6 +96,9 @@ NO_TESTS=(--no-tests=pass)
 cuda_pid= bindings_pid= size_pid= cuda_log= bindings_log= size_log= tiny=
 # each nextest run's failed tests, from the JUnit report nextest.toml has it write, named again at the end
 failures=$(mktemp)
+# a test binary that dies on a signal leaves a core with systemd-coredump; its threads' stacks are kept from these
+run_start=$(date '+%Y-%m-%d %H:%M:%S')
+CORES_DIR=target/nextest/cores
 nextest() {
     local profile=default status=0 args=("$@") i
     for ((i = 0; i + 1 < ${#args[@]}; i++)); do [[ ${args[i]} == --profile ]] && profile=${args[i + 1]}; done
@@ -254,6 +257,24 @@ cuda_pid= bindings_pid=
 if [[ -s $failures ]]; then
     echo "---- failed tests ----"
     sort -u "$failures"
+fi
+# Rare crashes (#1218's heap corruption at exit) are reviewed from the run that hit them: every thread's stack of each
+# core this checkout's binaries dumped, saved before coredumpctl's retention drops the core
+if command -v coredumpctl > /dev/null; then
+    while read -r pid exe; do
+        mkdir -p "$CORES_DIR"
+        saved="$CORES_DIR/$(date '+%Y%m%d-%H%M%S')-$pid.txt"
+        core=$(mktemp)
+        # systemd's own trace stops after a few threads, unsymbolized; gdb gives every thread with our frames named
+        if coredumpctl --no-pager dump "$pid" -o "$core" > /dev/null 2>&1 && command -v gdb > /dev/null; then
+            gdb -q -batch -ex 'set debuginfod enabled off' -ex 'thread apply all bt' "$exe" "$core" > "$saved" 2> /dev/null
+        else
+            coredumpctl --no-pager info "$pid" > "$saved" 2>&1
+        fi
+        rm -f -- "$core"
+        echo "core of $(basename "$exe") (pid $pid): stacks in $saved, core via coredumpctl dump $pid"
+    done < <(coredumpctl --no-pager --no-legend list --since "$run_start" 2> /dev/null \
+        | awk -v root="$PWD/target/" 'index($10, root) == 1 { print $5, $10 }')
 fi
 builds=$((lint + tests + cuda + metal + vulkan + slim + docs + bindings))
 # A failed run records nothing (a replay would rebuild what failed) and deletes only what live units no longer read:
