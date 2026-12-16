@@ -228,11 +228,57 @@ fn dflash_sample_selector_reference(
     (selected, candidate_ids, candidate_probs)
 }
 
+// Speculative verify rows go through the same kernel as one decode row, so a draft never moves the greedy output
+#[cfg(feature = "cuda")]
+fn cuda_decode_qk_norm_rope_matches_its_verify_rows() -> inference_tensor::Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let (rows, heads, kv_heads, head_dim, rot) = (3, 4, 2, 64, 16);
+    let bf16 = |dims: &[usize]| -> inference_tensor::Result<Tensor> {
+        Tensor::randn(0f32, 1., dims, &dev)?.to_dtype(DType::BF16)
+    };
+    let (q, k) = (
+        bf16(&[1, rows, heads, head_dim])?,
+        bf16(&[1, rows, kv_heads, head_dim])?,
+    );
+    let (q_w, k_w) = (bf16(&[head_dim])?, bf16(&[head_dim])?);
+    let (cos, sin) = (bf16(&[1, rows, rot])?, bf16(&[1, rows, rot])?);
+    let norm_rope = |q: &Tensor, k: &Tensor, cos: &Tensor, sin: &Tensor| {
+        crate::layers::qk_rms_norm_mrope_layout(
+            &q.transpose(1, 2)?,
+            &k.transpose(1, 2)?,
+            &q_w,
+            &k_w,
+            1e-6,
+            1e-6,
+            cos,
+            sin,
+            true,
+            true,
+        )
+    };
+    let (q_all, k_all) = norm_rope(&q, &k, &cos, &sin)?;
+    for r in 0..rows {
+        let row = |t: &Tensor| t.narrow(1, r, 1);
+        let (q_one, k_one) = norm_rope(&row(&q)?, &row(&k)?, &row(&cos)?, &row(&sin)?)?;
+        for (all, one) in [(&q_all, &q_one), (&k_all, &k_one)] {
+            let all = all
+                .narrow(2, r, 1)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let one = one.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            assert_eq!(all, one, "row {r}");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 inference_tensor::gpu_cases!(
     cuda_cases,
     [
         cast_then_scale_rms_norms_on_cuda_match_the_composite,
+        cuda_decode_qk_norm_rope_matches_its_verify_rows,
         cuda_add_rms_norm_matches_separate_ops,
         cuda_async_top1_device_and_host_tokens_match,
         cuda_async_top1_marks_nan_token_invalid,

@@ -1306,6 +1306,17 @@ impl Tensor {
     ///
     /// The resulting tensor has dimensions `b1, b2, ..., bi, m, n`.
     pub fn matmul(&self, rhs: &Self) -> Result<Self> {
+        self.matmul_as(rhs, false)
+    }
+
+    /// [`Self::matmul`] into an f32 product whatever the operands' float dtype (both the same), its sums never rounded
+    /// to theirs: attention scores from 16-bit queries and keys, before an f32 softmax.
+    pub fn matmul_f32(&self, rhs: &Self) -> Result<Self> {
+        self.matmul_as(rhs, true)
+    }
+
+    fn matmul_as(&self, rhs: &Self, f32_out: bool) -> Result<Self> {
+        let op_name = if f32_out { "matmul_f32" } else { "matmul" };
         let a_dims = self.shape().dims();
         let b_dims = rhs.shape().dims();
 
@@ -1315,7 +1326,7 @@ impl Tensor {
             Err(Error::ShapeMismatchBinaryOp {
                 lhs: self.shape().clone(),
                 rhs: rhs.shape().clone(),
-                op: "matmul",
+                op: op_name,
             }
             .bt())?
         }
@@ -1332,7 +1343,7 @@ impl Tensor {
             Err(Error::ShapeMismatchBinaryOp {
                 lhs: self.shape().clone(),
                 rhs: rhs.shape().clone(),
-                op: "matmul",
+                op: op_name,
             }
             .bt())?
         }
@@ -1340,21 +1351,23 @@ impl Tensor {
             {
                 let lhs_storage = self.storage();
                 let rhs_storage = rhs.storage();
-                lhs_storage.same_device(&rhs_storage, "matmul")?;
-                lhs_storage.same_dtype(&rhs_storage, "matmul")?;
+                lhs_storage.same_device(&rhs_storage, op_name)?;
+                lhs_storage.same_dtype(&rhs_storage, op_name)?;
             }
 
-            let storage = self.device().zeros(&c_shape, self.dtype())?;
+            let dtype = if f32_out { DType::F32 } else { self.dtype() };
+            let storage = self.device().zeros(&c_shape, dtype)?;
             let op = BackpropOp::new2(self, rhs, Op::Matmul);
             return Ok(from_storage(storage, c_shape, op, false));
         }
 
-        let storage = self.storage().matmul(
-            &rhs.storage(),
-            (batching, m, n, k),
-            self.layout(),
-            rhs.layout(),
-        )?;
+        let (lhs_storage, rhs_storage) = (self.storage(), rhs.storage());
+        let bmnk = (batching, m, n, k);
+        let storage = if f32_out {
+            lhs_storage.matmul_f32(&rhs_storage, bmnk, self.layout(), rhs.layout())?
+        } else {
+            lhs_storage.matmul(&rhs_storage, bmnk, self.layout(), rhs.layout())?
+        };
         let op = BackpropOp::new2(self, rhs, Op::Matmul);
         Ok(from_storage(storage, c_shape, op, false))
     }

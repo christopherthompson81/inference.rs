@@ -200,9 +200,11 @@ fn sinks_attn_unfused(
 
     // a prompt's query arrives head-transposed, which the GPU matmul cannot stride over
     let q = q.contiguous()?;
-    let att = MatMul.matmul_affine_mul(&q, &k.t()?, sdpa_params.softmax_scale.into())?;
-    let att = inference_quant::softmax_with_sinks(&att, sinks, mask)?;
-    MatMul.matmul(&att, &v)
+    let att = super::attention_scores(&q, &k.t()?, sdpa_params.softmax_scale.into())?;
+    let mask = mask.map(|m| m.to_dtype(att.dtype())).transpose()?;
+    let att =
+        inference_quant::softmax_with_sinks(&att, &sinks.to_dtype(att.dtype())?, mask.as_ref())?;
+    MatMul.matmul(&att.to_dtype(q.dtype())?, &v)
 }
 
 /// CPU fallback for varlen: per-sequence unfused loop

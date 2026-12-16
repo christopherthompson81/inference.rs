@@ -2380,6 +2380,68 @@ impl BackendStorage for CudaStorage {
         Ok(Self { slice, device })
     }
 
+    fn matmul_f32(
+        &self,
+        rhs: &Self,
+        (b, m, n, k): (usize, usize, usize, usize),
+        lhs_l: &Layout,
+        rhs_l: &Layout,
+    ) -> Result<Self> {
+        use cudarc::cublas::sys::cudaDataType_t;
+        let dev = &self.device;
+        let cfg = gemm_config(1f32, 0f32, (b, m, n, k), lhs_l, rhs_l)?;
+        let mut out = unsafe { dev.alloc::<f32>(b * m * n)? };
+        match (&self.slice, &rhs.slice) {
+            (CudaStorageSlice::BF16(lhs), CudaStorageSlice::BF16(rhs)) => {
+                let lhs = &lhs.slice(lhs_l.start_offset()..);
+                let rhs = &rhs.slice(rhs_l.start_offset()..);
+                unsafe {
+                    gemm_half_into_f32(
+                        &dev.blas,
+                        cfg,
+                        rhs,
+                        lhs,
+                        &mut out,
+                        cudaDataType_t::CUDA_R_16BF,
+                    )
+                }
+                .w()?;
+            }
+            (CudaStorageSlice::F16(lhs), CudaStorageSlice::F16(rhs)) => {
+                let lhs = &lhs.slice(lhs_l.start_offset()..);
+                let rhs = &rhs.slice(rhs_l.start_offset()..);
+                unsafe {
+                    gemm_half_into_f32(
+                        &dev.blas,
+                        cfg,
+                        rhs,
+                        lhs,
+                        &mut out,
+                        cudaDataType_t::CUDA_R_16F,
+                    )
+                }
+                .w()?;
+            }
+            (CudaStorageSlice::F32(_), CudaStorageSlice::F32(_)) => {
+                return self.matmul(rhs, (b, m, n, k), lhs_l, rhs_l);
+            }
+            _ => {
+                let lhs = self.to_dtype(lhs_l, DType::F32)?;
+                let rhs = rhs.to_dtype(rhs_l, DType::F32)?;
+                return lhs.matmul(
+                    &rhs,
+                    (b, m, n, k),
+                    &Layout::contiguous(lhs_l.shape()),
+                    &Layout::contiguous(rhs_l.shape()),
+                );
+            }
+        }
+        Ok(Self {
+            slice: CudaStorageSlice::F32(out),
+            device: dev.clone(),
+        })
+    }
+
     fn copy2d(
         &self,
         dst: &mut Self,
@@ -2743,6 +2805,51 @@ unsafe fn gemm_strided_batched_f16(
             cfg.stride_c,
             cfg.batch_size,
             compute_type,
+            sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+        )
+    }
+}
+
+// 16-bit a and b (`input`) into an f32 c, the sums f32
+unsafe fn gemm_half_into_f32<T>(
+    cublas: &cudarc::cublas::CudaBlas,
+    cfg: StridedBatchedConfig<f32>,
+    a: &cudarc::driver::CudaView<T>,
+    b: &cudarc::driver::CudaView<T>,
+    c: &mut CudaSlice<f32>,
+    input: cudarc::cublas::sys::cudaDataType_t,
+) -> std::result::Result<(), cudarc::cublas::result::CublasError> {
+    unsafe {
+        use cudarc::cublas::sys;
+        use cudarc::driver::{DevicePtr, DevicePtrMut};
+
+        let stream = c.stream().clone();
+        let (a, _guard_a) = a.device_ptr(&stream);
+        let (b, _guard_b) = b.device_ptr(&stream);
+        let (c, _guard_c) = c.device_ptr_mut(&stream);
+        cudarc::cublas::result::gemm_strided_batched_ex(
+            *cublas.handle(),
+            cfg.gemm.transa,
+            cfg.gemm.transb,
+            cfg.gemm.m,
+            cfg.gemm.n,
+            cfg.gemm.k,
+            (&cfg.gemm.alpha) as *const f32 as *const _,
+            a as *const _,
+            input,
+            cfg.gemm.lda,
+            cfg.stride_a,
+            b as *const _,
+            input,
+            cfg.gemm.ldb,
+            cfg.stride_b,
+            (&cfg.gemm.beta) as *const f32 as *const _,
+            c as *mut _,
+            sys::cudaDataType_t::CUDA_R_32F,
+            cfg.gemm.ldc,
+            cfg.stride_c,
+            cfg.batch_size,
+            sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
             sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
         )
     }

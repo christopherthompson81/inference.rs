@@ -693,35 +693,18 @@ impl Sdpa {
                             None => None,
                         };
 
-                        // If attention_bias is set, we fuse the add by giving it as the output matrix
-                        // and setting beta to 1.0
-                        let beta = match attention_bias.is_some() {
-                            true => Some(1.0),
-                            false => None,
-                        };
-
-                        // Batch matrix multiplication
-                        // Fuse softmax scale and attention_bias add
-                        let mut attention_scores = cublaslt.batch_matmul(
-                            &k_flat,
+                        let mut attention_scores = backends::attention_scores(
                             &q_flat,
-                            attention_bias.as_ref(),
-                            Some(sdpa_params.softmax_scale / sdpa_params.softcap.unwrap_or(1.0)),
-                            beta,
-                            None,
-                            None,
+                            &k_flat.t()?,
+                            (sdpa_params.softmax_scale / sdpa_params.softcap.unwrap_or(1.0)) as f64,
                         )?;
                         if let Some(softcap) = sdpa_params.softcap {
                             attention_scores = (attention_scores.tanh()? * softcap as f64)?;
                         }
-                        // Compute softmax in F32 for precision. BF16's 7 mantissa
-                        // bits cause exp() to lose information on long sequences.
-                        // Flash attention already computes softmax in F32; this
-                        // matches that behaviour for the eager path.
-                        let scores_dtype = attention_scores.dtype();
-                        if scores_dtype == DType::BF16 || scores_dtype == DType::F16 {
-                            attention_scores = attention_scores.to_dtype(DType::F32)?;
+                        if let Some(bias) = attention_bias {
+                            attention_scores = (attention_scores + bias.to_dtype(DType::F32)?)?;
                         }
+                        let scores_dtype = q_flat.dtype();
                         if causal && mask_chunk.is_none() {
                             crate::ops::cuda_apply_causal_mask_f32(
                                 &attention_scores,
