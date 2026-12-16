@@ -2000,8 +2000,9 @@ pub fn prepare_recurrence_inputs_cuda_typed(
     match inputs.mixed_qkv.dtype() {
         DType::F16 => cuda_fwd::<half::f16>(&inputs, 0),
         DType::BF16 => cuda_fwd::<half::bf16>(&inputs, 1),
+        DType::F32 => cuda_fwd::<f32>(&inputs, 2),
         other => inference_tensor::bail!(
-            "prepare_recurrence_inputs_cuda only supports f16/bf16, got {:?}",
+            "prepare_recurrence_inputs_cuda only supports f16/bf16/f32, got {:?}",
             other
         ),
     }
@@ -2812,8 +2813,9 @@ fn fused_decode_recurrence_cuda_impl(launch: GdnDecodeLaunch<'_>) -> Result<Tens
     match launch.mixed_qkv.dtype() {
         DType::F16 => cuda_fwd::<half::f16>(launch, 0),
         DType::BF16 => cuda_fwd::<half::bf16>(launch, 1),
+        DType::F32 => cuda_fwd::<f32>(launch, 2),
         other => inference_tensor::bail!(
-            "fused_decode_recurrence_cuda only supports f16/bf16, got {:?}",
+            "fused_decode_recurrence_cuda only supports f16/bf16/f32, got {:?}",
             other
         ),
     }
