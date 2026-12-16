@@ -321,3 +321,38 @@ Findings (Vulkan / CUDA, us; share of own bound):
 Side note: `llama_tiny::a_removed_cuda_model_frees_its_memory_before_returning` failed once in `--lint --cuda --vulkan`
 (162,922,496 of 337,707,008 bytes returned) and passed three of three alone: it reads the device's free memory while
 other GPU tests run.
+
+## Run 9 - 2026-12-15 20:34
+
+Part 3, the loader matrix (`inference-nn/src/op_matrix/loaders.rs`, lists `{backend}-loaders.gaps`): one 2816 -> 256
+linear per pre-quantized method, written to a safetensors file as that method's checkpoints hold it and loaded through
+`linear_no_bias` with its config, at 1, 8 and 70 rows in F32, BF16, F16. Methods: FP8 (native 128x128 blocks,
+compressed-tensors per tensor and per channel, ModelOpt static), NVFP4 (ModelOpt W4A16 and W4A4, compressed-tensors),
+bitsandbytes (NF4, FP4, nested NF4), AFQ 4/8, MXFP4 (`blocks`/`scales`), GPTQ and AWQ 4-bit, EXL3 2 and 4 bits; then
+each of the 22 ISQ types applied on the device, and the same layer written to a UQFF file and read back. References:
+the CPU's dequantized weight; for MXFP4 and GPTQ/AWQ (the CPU loads neither) a decode written in the test; for NVFP4
+W4A4 the CPU's forward (it emulates the activation rounding); for ISQ the CPU's ISQ of the weight rounded to the
+dtype under test (without that rounding, BF16 rows read 1-7e-2 off: weights rounded differently quantize
+differently).
+
+Two bugs fixed on the way:
+1. **bitsandbytes 4-bit on the CPU read the wrong absmax** for half (NF4) or most (FP4) of the blocks: the loop stepped
+   `blocksize` packed bytes (two blocks of values) and took one absmax for the step (`absmax[2k]` NF4, `absmax[k]`
+   FP4). CUDA indexed per byte and read 0.27 (NF4) and 0.42 (FP4) off the CPU; after the fix they agree to 3e-7 in
+   F32. Every bnb 4-bit model on the CPU, or on Vulkan (which dequantizes bnb on the CPU), ran with wrong weights. The
+   Metal kernel had the same loop; fixed by inspection (not built here).
+2. **A CUDA build refused Q8_1 and Q8K ISQ on any device**, CPU layers included: the type check was compiled in by
+   feature. Now it applies to CUDA placements only.
+
+Gaps (CPU / CUDA / Vulkan on the 3090):
+- MXFP4 checkpoints load only on CUDA (and Metal): CPU and Vulkan bail, though both run MXFP4 GGUF blocks and MXFP4 ISQ.
+- GPTQ/AWQ load only on CUDA (where they match the written decode, 7.4e-4 to 2.1e-3).
+- CUDA: FP8 block and MXFP4 (checkpoint and ISQ) error in F32 (`Unsupported input dtype for FP8 matmul: F32`).
+- CUDA: ISQ Q8_1/Q8K have no kernels; F8Q8 is CPU-only on both GPUs.
+- CUDA: ISQ Q4_1, Q5_1, Q2_K, Q4_K, Q5_K at 70 rows 1.3-1.6e-2 (the op matrix's known q8_1 prompt rounding).
+- UQFF cannot hold Q8_1 or Q8K (`quantized type Q8_1 is not supported yet`) on any backend.
+- NVFP4 W4A4: CUDA and Vulkan skip the activation rounding the CPU emulates: 0.11 apart (the method's own rounding
+  error, not a kernel's). Which is the reference for a QAD checkpoint is the NVFP4 investigation's question.
+- Vulkan runs on the CPU: bitsandbytes dequant, HQQ dequant (4 and 8), ISQ F8E4M3's conversions, ISQ Q2_K/Q8_1/Q8K
+  matmuls. Elsewhere it widens 16-bit activations around F32-in kernels (FP8, NVFP4, AFQ, GGUF types), as the op matrix.
+- EXL3: native on all three.
