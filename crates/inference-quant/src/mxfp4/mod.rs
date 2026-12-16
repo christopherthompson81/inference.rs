@@ -461,10 +461,6 @@ impl MXFP4Layer {
         bias: bool,
         vb: ShardedVarBuilder,
     ) -> Result<Arc<dyn QuantMethod>> {
-        if !Self::device_supported(vb.device()) {
-            inference_tensor::bail!("MXFP4Layer requires CUDA or Metal device.");
-        }
-
         let QuantizedConfig::MXFP4 {} = config else {
             inference_tensor::bail!("Unexpected quantization config.")
         };
@@ -487,12 +483,7 @@ impl MXFP4Layer {
         } else {
             None
         };
-
-        Ok(Arc::new(Self {
-            blocks,
-            scales,
-            bias,
-        }))
+        Self::on_device(blocks, scales, bias, &[out_dim, in_dim], vb.device())
     }
 
     pub fn packed_linear_b(
@@ -503,10 +494,6 @@ impl MXFP4Layer {
         bias: bool,
         vb: ShardedVarBuilder,
     ) -> Result<Arc<dyn QuantMethod>> {
-        if !Self::device_supported(vb.device()) {
-            inference_tensor::bail!("MXFP4Layer requires CUDA or Metal device.");
-        }
-
         let QuantizedConfig::MXFP4 {} = config else {
             inference_tensor::bail!("Unexpected quantization config.")
         };
@@ -529,12 +516,13 @@ impl MXFP4Layer {
         } else {
             None
         };
-
-        Ok(Arc::new(Self {
+        Self::on_device(
             blocks,
             scales,
             bias,
-        }))
+            &[num_local_experts, out_dim, in_dim],
+            vb.device(),
+        )
     }
 
     /// Load GPT-OSS style MXFP4 experts (combined gate_up_proj format).
@@ -576,23 +564,33 @@ impl MXFP4Layer {
         } else {
             None
         };
-        // Vulkan's MoE kernels read GGUF's MXFP4 blocks; this layer's own forward dequantizes on the host
-        if vb.device().is_vulkan() {
-            let bytes = Self::gguf_blocks(&blocks, &scales)?;
-            return crate::gguf_linear_b(
-                crate::GgufType::Mxfp4,
-                &[num_local_experts, out_dim, in_dim],
-                bytes,
-                bias,
-                vb.device(),
-            );
-        }
-
-        Ok(Arc::new(Self {
+        Self::on_device(
             blocks,
             scales,
             bias,
-        }))
+            &[num_local_experts, out_dim, in_dim],
+            vb.device(),
+        )
+    }
+
+    // without this layer's kernels (CPU, Vulkan) the same values run as GGUF MXFP4 blocks on the raw kernels, where its
+    // own forward would dequantize the whole weight on the host each call
+    fn on_device(
+        blocks: Tensor,
+        scales: Tensor,
+        bias: Option<Tensor>,
+        dims: &[usize],
+        device: &Device,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        if Self::device_supported(device) {
+            return Ok(Arc::new(Self {
+                blocks,
+                scales,
+                bias,
+            }));
+        }
+        let bytes = Self::gguf_blocks(&blocks, &scales)?;
+        crate::gguf_linear_b(crate::GgufType::Mxfp4, dims, bytes, bias, device)
     }
 
     // GGUF's MXFP4 block: the E8M0 scale, then 16 bytes holding values j and j + 16 in each byte's low and high nibble
