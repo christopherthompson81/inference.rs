@@ -921,3 +921,18 @@ cm2 decodes per element, as for Q6_K's 16-value scales.
 - Full local CI: CPU 3565/3565, CUDA 3812/3812, Vulkan 194/194.
 - #1341 now: every type it lists runs a matrix-core build, 311-362 us against CUDA's 220-267 (1.3-1.5x, the cm2/int8
   types' own ratio).
+
+## Run 37 - 2026-12-16 20:21
+
+#1337: Qwen4-sized expert prompts (256 experts, 2048 x 512, top 8, 512 tokens). Q6_K on `moe_mm_cm2_q6_k_n16`
+4,065 us vs CUDA 2,351, every other cm2 expert type level or ahead. At ~16 routes an expert tile the decode weighs
+more than the products, and `cm2_q6_k.glsl` read, sign-extended and scaled its int8 scale on every element (the
+pattern that cost NVFP4's first cm2 build 2x in Run 36).
+
+- Q6_K's sixteen scales a superblock, times d, staged for the tile's rows once a K step (`TILE_SCALES_FN`): experts
+  4,065 -> 2,698 us (1.75x -> 1.15x CUDA); the dense 512-row prompt 367 -> 344.
+- NVFP4 experts ran the scalar `moe_mm_nvfp4` (2,607 us): `moe_mm_cm2_nvfp4_n{16,32,64,128}` over Run 36's decode,
+  1,785 us (CUDA 2,510). Q3_K experts (KHR tiles before) take `moe_mm_cm2_q3_k_n*` the same way (no speed row).
+- MXFP4 experts stay on int8 (1,644 us, Run 35; CUDA 2,364).
+- Full local CI: CPU 3565/3565, CUDA 3812/3812, Vulkan 194/194.
+- #1377's metal job was cancelled before a runner took it (as #1372's); master's run checks the code.

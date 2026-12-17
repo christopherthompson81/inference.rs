@@ -939,6 +939,24 @@ impl CoopKernels {
                     (shaders::MOE_MM_CM2_IQ4_XS_N128, "moe_mm_cm2_iq4_xs_n128"),
                 ],
             ),
+            (
+                BlockType::Q3K,
+                [
+                    (shaders::MOE_MM_CM2_Q3_K_N16, "moe_mm_cm2_q3_k_n16"),
+                    (shaders::MOE_MM_CM2_Q3_K_N32, "moe_mm_cm2_q3_k_n32"),
+                    (shaders::MOE_MM_CM2_Q3_K_N64, "moe_mm_cm2_q3_k_n64"),
+                    (shaders::MOE_MM_CM2_Q3_K_N128, "moe_mm_cm2_q3_k_n128"),
+                ],
+            ),
+            (
+                BlockType::NVFP4,
+                [
+                    (shaders::MOE_MM_CM2_NVFP4_N16, "moe_mm_cm2_nvfp4_n16"),
+                    (shaders::MOE_MM_CM2_NVFP4_N32, "moe_mm_cm2_nvfp4_n32"),
+                    (shaders::MOE_MM_CM2_NVFP4_N64, "moe_mm_cm2_nvfp4_n64"),
+                    (shaders::MOE_MM_CM2_NVFP4_N128, "moe_mm_cm2_nvfp4_n128"),
+                ],
+            ),
         ];
         let mut specs = Vec::new();
         specs.extend(mul_mmc);
