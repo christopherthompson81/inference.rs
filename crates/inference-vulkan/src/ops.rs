@@ -3481,6 +3481,7 @@ const PAGED_PARTIALS_BYTES: usize = 256 << 20;
 const PAGED_TILE: usize = 32;
 // the cm2 prompt attention's head width, and the (row, head) pairs a workgroup (paged_prefill_cm2.comp's HS and BR)
 pub(crate) const PREFILL_CM2_HEAD: usize = 256;
+pub(crate) const PREFILL_CM2_NARROW_HEAD: usize = 128;
 pub(crate) const PREFILL_CM2_ROWS: usize = 64;
 // its 512-wide build's (paged_prefill_cm2_h512.comp)
 pub(crate) const PREFILL_CM2_WIDE_HEAD: usize = 512;
@@ -3991,9 +3992,11 @@ impl Recorder<'_> {
             let cm2_builds = coop.has_paged_prefill_cm2();
             if cm2.is_none() && cm2_builds {
                 self.profile_fallback(|| match (s.head_size, s.f16, s.quant) {
-                    (PREFILL_CM2_HEAD | PREFILL_CM2_WIDE_HEAD, false, None) => {
-                        "cm2 prompt attention reads f16 or quantized caches, not f32".to_string()
-                    }
+                    (
+                        PREFILL_CM2_NARROW_HEAD | PREFILL_CM2_HEAD | PREFILL_CM2_WIDE_HEAD,
+                        false,
+                        None,
+                    ) => "cm2 prompt attention reads f16 or quantized caches, not f32".to_string(),
                     (head, ..) => format!("cm2 prompt attention has no build for head {head}"),
                 });
             } else if cm2.is_none() && self.prefill_cm(s, group).is_none() {

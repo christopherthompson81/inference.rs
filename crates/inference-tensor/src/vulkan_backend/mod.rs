@@ -3402,6 +3402,13 @@ pub(crate) fn paged_prompt_attn(op: &crate::vulkan::PagedPromptAttn<'_>) -> Resu
     if !head_size.is_multiple_of(x) || !context.takes_paged_prefill(shape, heads) {
         return Ok(None);
     }
+    // the contiguous flash kernels beat the paged ones off cm2, the copy into the cache included
+    if op.window.is_none()
+        && inference_vulkan::FlashAttn::supports(heads, kv_heads, head_size)
+        && !context.prompt_attention_cm2(shape)
+    {
+        return Ok(None);
+    }
     let blocks = keys.div_ceil(PROMPT_CACHE_BLOCK);
     let table = crate::vulkan::identity_u32(device, blocks)?;
     // i64 as the write takes them: a u32 conversion would round trip through the host
