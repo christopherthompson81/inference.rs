@@ -971,7 +971,7 @@ mod tests {
     inference_tensor::gpu_cases!(
         cuda_cases,
         [
-            affine_only_unsupported_k_reports_required_backend,
+            affine_only_unsupported_k_uses_canonical_dispatch,
             aligned_copy_handles_contiguous_offset_view,
             concurrent_per_thread_streams_use_distinct_workspaces,
             direct_quant_method_dispatch_reaches_affine_only_formats_at_batch_one,
@@ -1157,25 +1157,22 @@ mod tests {
         Ok(())
     }
 
-    fn affine_only_unsupported_k_reports_required_backend() -> Result<()> {
+    fn affine_only_unsupported_k_uses_canonical_dispatch() -> Result<()> {
         const M: usize = AFFINE_ONLY_MIN_BATCH;
         const N: usize = 64;
         const K: usize = 32;
 
         let cuda = Device::new_cuda(0)?;
         let weight = QTensor::quantize_onto(&patterned(N, K, 75, 0.04)?, GgmlDType::Q8_1, &cuda)?;
+        let dequantized = weight.dequantize(&cuda)?.to_dtype(DType::BF16)?;
         let layer = GgufMatMul::from_qtensor(weight, None)?;
         let xs = patterned(M, K, 77, 0.1)?
             .to_dtype(DType::BF16)?
             .to_device(&cuda)?;
-        let error =
-            QuantMethod::forward(&layer, &xs).expect_err("Q8_1 requires packed dispatch on CUDA");
-        assert!(
-            error
-                .to_string()
-                .contains("require the packed GGUF affine backend"),
-            "unexpected error: {error}"
-        );
+        let actual = QuantMethod::forward(&layer, &xs)?;
+        let expected = xs.matmul(&dequantized.t()?)?;
+        assert_close(&actual, &expected, 0.08, 0.01)?;
+        assert!(!layer.packed_affine.get().is_some_and(Option::is_some));
         Ok(())
     }
 

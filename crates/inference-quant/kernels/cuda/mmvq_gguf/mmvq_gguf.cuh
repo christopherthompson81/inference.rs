@@ -113,6 +113,14 @@ typedef struct {
   int8_t qs[QK8_0];
 } block_q8_1;
 
+// ISQ's 8-bit k-quant: one f32 scale over 256 values; the sums serve CPU activations only
+#define QI8_K (QK_K / 4)
+typedef struct {
+  float d;
+  int8_t qs[QK_K];
+  int16_t bsums[QK_K / 16];
+} block_q8_K;
+
 #define QR2_K 4
 #define QI2_K (QK_K / (4 * QR2_K))
 typedef struct {
@@ -197,6 +205,7 @@ typedef struct {
 #define VDR_Q5_1_Q8_1_MMVQ 2
 #define VDR_Q8_0_Q8_1_MMVQ 2
 #define VDR_Q8_1_Q8_1_MMVQ 2
+#define VDR_Q8_K_Q8_1_MMVQ 2
 #define VDR_Q2_K_Q8_1_MMVQ 1
 #define VDR_Q3_K_Q8_1_MMVQ 1
 #define VDR_Q4_K_Q8_1_MMVQ 2
@@ -510,6 +519,39 @@ vec_dot_q8_0_q8_1(const void *__restrict__ vbq,
   }
   return vec_dot_q8_0_q8_1_impl<VDR_Q8_0_Q8_1_MMVQ>(v, u, bq8_0->d,
                                                     __low2half(bq8_1->ds));
+}
+
+// Q8_1 weights: Q8_0's values, their sum unused
+static __device__ __forceinline__ float
+vec_dot_q8_1_q8_1(const void *__restrict__ vbq,
+                  const block_q8_1 *__restrict__ bq8_1, const int &kbx,
+                  const int &iqs) {
+  const block_q8_1 *bw = (const block_q8_1 *)vbq + kbx;
+  int v[VDR_Q8_1_Q8_1_MMVQ];
+  int u[VDR_Q8_1_Q8_1_MMVQ];
+#pragma unroll
+  for (int i = 0; i < VDR_Q8_1_Q8_1_MMVQ; ++i) {
+    v[i] = get_int_from_int8_aligned(bw->qs, iqs + i);
+    u[i] = get_int_from_int8_aligned(bq8_1->qs, iqs + i);
+  }
+  return vec_dot_q8_0_q8_1_impl<VDR_Q8_1_Q8_1_MMVQ>(v, u, __low2half(bw->ds),
+                                                    __low2half(bq8_1->ds));
+}
+
+static __device__ __forceinline__ float
+vec_dot_q8_K_q8_1(const void *__restrict__ vbq,
+                  const block_q8_1 *__restrict__ bq8_1, const int &kbx,
+                  const int &iqs) {
+  const block_q8_K *bq8_K = (const block_q8_K *)vbq + kbx;
+  const block_q8_1 *by = bq8_1 + iqs / QI8_1;
+  const int iy = iqs % QI8_1;
+  int sumi = 0;
+#pragma unroll
+  for (int i = 0; i < VDR_Q8_K_Q8_1_MMVQ; ++i) {
+    sumi = ggml_cuda_dp4a(get_int_from_int8_aligned(bq8_K->qs, iqs + i),
+                          get_int_from_int8_aligned(by->qs, iy + i), sumi);
+  }
+  return sumi * bq8_K->d * __low2float(by->ds);
 }
 
 static __device__ __forceinline__ float

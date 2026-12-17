@@ -67,6 +67,8 @@ pub fn supports(dtype: impl Into<GgufType>) -> bool {
             | GgufType::Q5_0
             | GgufType::Q5_1
             | GgufType::Q8_0
+            | GgufType::Q8_1
+            | GgufType::Q8K
             | GgufType::Q2K
             | GgufType::Q3K
             | GgufType::Q4K
@@ -137,6 +139,7 @@ fn qk_for(dtype: GgufType) -> usize {
         | GgufType::Q5_1
         | GgufType::Q8_0
         | GgufType::Q8_0Tiled
+        | GgufType::Q8_1
         | GgufType::Iq4Nl
         | GgufType::Mxfp4 => 32,
         GgufType::Nvfp4 | GgufType::Nvfp4Tiled => 64,
@@ -146,6 +149,7 @@ fn qk_for(dtype: GgufType) -> usize {
         | GgufType::Q5K
         | GgufType::Q6K
         | GgufType::Q6KTiled
+        | GgufType::Q8K
         | GgufType::Iq4Xs
         | GgufType::Iq2Xxs
         | GgufType::Iq2Xs
@@ -186,7 +190,7 @@ fn ds_layout_for(dtype: GgufType) -> DsLayout {
         GgufType::Q4_0 | GgufType::Q4_1 => DsLayout::DS4,
         GgufType::Q5_0 => DsLayout::D4,
         GgufType::Q5_1 => DsLayout::DS4,
-        GgufType::Q8_0 | GgufType::Q8_0Tiled => DsLayout::D4,
+        GgufType::Q8_0 | GgufType::Q8_0Tiled | GgufType::Q8_1 | GgufType::Q8K => DsLayout::D4,
         GgufType::Q2K => DsLayout::D2S6,
         GgufType::Q3K => DsLayout::D4,
         GgufType::Q4K | GgufType::Q5K => DsLayout::DS4,
@@ -404,6 +408,8 @@ fn mmq_launcher(dtype: GgufType) -> Option<MmqLauncher> {
         GgufType::Q5_0 => ffi::launch_mmq_gguf_q5_0,
         GgufType::Q5_1 => ffi::launch_mmq_gguf_q5_1,
         GgufType::Q8_0 => ffi::launch_mmq_gguf_q8_0,
+        GgufType::Q8_1 => ffi::launch_mmq_gguf_q8_1,
+        GgufType::Q8K => ffi::launch_mmq_gguf_q8_k,
         GgufType::Q8_0Tiled => ffi::launch_mmq_gguf_q8_0_tiled,
         GgufType::Q2K => ffi::launch_mmq_gguf_q2_k,
         GgufType::Q3K => ffi::launch_mmq_gguf_q3_k,
@@ -450,6 +456,8 @@ fn mmq_moe_launcher(dtype: GgufType) -> Option<MmqMoeLauncher> {
         GgufType::Q5_0 => ffi::launch_mmq_gguf_q5_0_moe,
         GgufType::Q5_1 => ffi::launch_mmq_gguf_q5_1_moe,
         GgufType::Q8_0 => ffi::launch_mmq_gguf_q8_0_moe,
+        GgufType::Q8_1 => ffi::launch_mmq_gguf_q8_1_moe,
+        GgufType::Q8K => ffi::launch_mmq_gguf_q8_k_moe,
         GgufType::Q8_0Tiled => ffi::launch_mmq_gguf_q8_0_tiled_moe,
         GgufType::Q2K => ffi::launch_mmq_gguf_q2_k_moe,
         GgufType::Q3K => ffi::launch_mmq_gguf_q3_k_moe,

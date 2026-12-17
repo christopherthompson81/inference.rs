@@ -548,15 +548,6 @@ pub fn qmatmul_forward(w: &QMatMul, a: &Tensor) -> Result<Tensor> {
         if let Some(out) = try_fast_forward(w, a)? {
             return Ok(out);
         }
-        if let QMatMul::QTensor(weight) = w
-            && weight.device().is_cuda()
-            && matches!(weight.dtype(), GgmlDType::Q8_1 | GgmlDType::Q8K)
-        {
-            inference_tensor::bail!(
-                "CUDA {:?} weights require the packed GGUF affine backend with a tile-compatible shape",
-                weight.dtype()
-            );
-        }
     }
     // Vulkan's quantized matvec reads and writes bf16 itself
     if a.dtype() == DType::BF16

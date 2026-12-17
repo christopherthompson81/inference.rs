@@ -48,6 +48,8 @@ pub fn supports(dtype: impl Into<GgufType>) -> bool {
             | GgufType::Q5_0
             | GgufType::Q5_1
             | GgufType::Q8_0
+            | GgufType::Q8_1
+            | GgufType::Q8K
             | GgufType::Q2K
             | GgufType::Q3K
             | GgufType::Q4K
@@ -107,7 +109,8 @@ fn dp4a_max_rows(dtype: GgufType) -> usize {
         GgufType::Q4K | GgufType::Q5K => 3,
         // the crossover moves with the output width (4 for a 248K-row head, 6 for a 2K-row FFN)
         GgufType::Q6K => 4,
-        GgufType::Q8_0 => 7,
+        // Q8_1 and Q8_K run Q8_0's dot products
+        GgufType::Q8_0 | GgufType::Q8_1 | GgufType::Q8K => 7,
         // the ik types' MMVQ rows cost far more than the k-quants' (IQ4_KS 5.8x at 8 rows)
         GgufType::Iq4Ks | GgufType::Iq4Kss => 2,
         GgufType::Iq4Kt | GgufType::Iq3K | GgufType::Iq3Kt => 1,
@@ -225,6 +228,8 @@ fn plain_launcher_bf16(dtype: GgufType) -> Option<PlainLauncher> {
         GgufType::Q5_0 => ffi::launch_mmvq_gguf_q5_0_bf16_plain,
         GgufType::Q5_1 => ffi::launch_mmvq_gguf_q5_1_bf16_plain,
         GgufType::Q8_0 => ffi::launch_mmvq_gguf_q8_0_bf16_plain,
+        GgufType::Q8_1 => ffi::launch_mmvq_gguf_q8_1_bf16_plain,
+        GgufType::Q8K => ffi::launch_mmvq_gguf_q8_k_bf16_plain,
         GgufType::Q2K => ffi::launch_mmvq_gguf_q2_k_bf16_plain,
         GgufType::Q3K => ffi::launch_mmvq_gguf_q3_k_bf16_plain,
         GgufType::Q4K => ffi::launch_mmvq_gguf_q4_k_bf16_plain,
@@ -268,6 +273,8 @@ fn plain_launcher_f16(dtype: GgufType) -> Option<PlainLauncher> {
         GgufType::Q5_0 => ffi::launch_mmvq_gguf_q5_0_f16_plain,
         GgufType::Q5_1 => ffi::launch_mmvq_gguf_q5_1_f16_plain,
         GgufType::Q8_0 => ffi::launch_mmvq_gguf_q8_0_f16_plain,
+        GgufType::Q8_1 => ffi::launch_mmvq_gguf_q8_1_f16_plain,
+        GgufType::Q8K => ffi::launch_mmvq_gguf_q8_k_f16_plain,
         GgufType::Q2K => ffi::launch_mmvq_gguf_q2_k_f16_plain,
         GgufType::Q3K => ffi::launch_mmvq_gguf_q3_k_f16_plain,
         GgufType::Q4K => ffi::launch_mmvq_gguf_q4_k_f16_plain,
@@ -311,6 +318,8 @@ fn plain_launcher_f32(dtype: GgufType) -> Option<PlainLauncher> {
         GgufType::Q5_0 => ffi::launch_mmvq_gguf_q5_0_f32_plain,
         GgufType::Q5_1 => ffi::launch_mmvq_gguf_q5_1_f32_plain,
         GgufType::Q8_0 => ffi::launch_mmvq_gguf_q8_0_f32_plain,
+        GgufType::Q8_1 => ffi::launch_mmvq_gguf_q8_1_f32_plain,
+        GgufType::Q8K => ffi::launch_mmvq_gguf_q8_k_f32_plain,
         GgufType::Q2K => ffi::launch_mmvq_gguf_q2_k_f32_plain,
         GgufType::Q3K => ffi::launch_mmvq_gguf_q3_k_f32_plain,
         GgufType::Q4K => ffi::launch_mmvq_gguf_q4_k_f32_plain,
@@ -1211,6 +1220,8 @@ fn moe_launcher(dtype: GgufType) -> Option<MoeLauncher> {
         GgufType::Q5_0 => ffi::launch_mmvq_gguf_q5_0_moe,
         GgufType::Q5_1 => ffi::launch_mmvq_gguf_q5_1_moe,
         GgufType::Q8_0 => ffi::launch_mmvq_gguf_q8_0_moe,
+        GgufType::Q8_1 => ffi::launch_mmvq_gguf_q8_1_moe,
+        GgufType::Q8K => ffi::launch_mmvq_gguf_q8_k_moe,
         GgufType::Q2K => ffi::launch_mmvq_gguf_q2_k_moe,
         GgufType::Q3K => ffi::launch_mmvq_gguf_q3_k_moe,
         GgufType::Q4K => ffi::launch_mmvq_gguf_q4_k_moe,
