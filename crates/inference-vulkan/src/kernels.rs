@@ -850,6 +850,12 @@ impl CoopKernels {
                 shaders::MUL_MM_CM2_IQ4_XS,
                 "mul_mm_cm2_iq4_xs",
             ),
+            (BlockType::Q3K, shaders::MUL_MM_CM2_Q3_K, "mul_mm_cm2_q3_k"),
+            (
+                BlockType::NVFP4,
+                shaders::MUL_MM_CM2_NVFP4,
+                "mul_mm_cm2_nvfp4",
+            ),
         ];
         let moe_mm_cm2_types = [
             (

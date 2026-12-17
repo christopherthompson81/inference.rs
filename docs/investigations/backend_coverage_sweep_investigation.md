@@ -904,3 +904,20 @@ was dropped entirely beside cm2, the same way. Both now keep a type cm2 lacks.
 - Q3_K and NVFP4 have no int8 build: unchanged (507 / 510).
 - Gap list: the four types' 200-row BF16 rows leave it (the int8 build reads and writes bf16).
 - Full local CI: CPU 3565/3565, Vulkan 194/194, CUDA 3811/3812 (#1365's `llama_tiny` flake again).
+
+## Run 36 - 2026-12-16 20:01
+
+#1341's rest: Q3_K and NVFP4 have no int8 build (16-value sub-blocks, two scales a 32-value block, which
+`mul_mmq_cm_main.glsl`'s one scale a block doesn't take), so they ran `mul_mmcl_*` (507 / 510 us at 512 rows).
+cm2 decodes per element, as for Q6_K's 16-value scales.
+
+- `cm2_q3_k.glsl` (superblock, from `q3_k_int8.glsl`'s layout): 512 rows 507 -> 362 us F32 (CUDA 267).
+- `cm2_nvfp4.glsl`, a 64-value block (`BLOCK64` in `moe_mm_cm2_head.glsl`): per-element decode with the UE4M3 scale
+  and FP4 value computed each load: 701 us, slower than `mul_mmcl`'s 509. With the tile rows' four scales and the
+  FP4 table staged in shared memory once a K step (`TILE_SCALES_FN`, as IQ4_XS): 358 us (CUDA 239).
+  `ue4m3_half` moves to `ue4m3.glsl`, shared with `nvfp4_int8.glsl`.
+- Gap lists: the Q3_K and NVFP4 BF16 prompt rows close (GGUF, ISQ, UQFF, compressed-tensors and ModelOpt W4A16);
+  ModelOpt W4A4 BF16 stays `off` but no longer widens.
+- Full local CI: CPU 3565/3565, CUDA 3812/3812, Vulkan 194/194.
+- #1341 now: every type it lists runs a matrix-core build, 311-362 us against CUDA's 220-267 (1.3-1.5x, the cm2/int8
+  types' own ratio).

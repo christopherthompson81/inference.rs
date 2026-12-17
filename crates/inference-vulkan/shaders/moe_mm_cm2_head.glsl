@@ -50,9 +50,11 @@ const uint BN_QUARTER = 16;
 #define K_STEP 64
 #endif
 const uint BK = K_STEP;
-// values a weight block holds: K-quant and IQ4_XS superblocks (SUPERBLOCK) 256
+// values a weight block holds: K-quant and IQ4_XS superblocks (SUPERBLOCK) 256, NVFP4's (BLOCK64) 64
 #ifdef SUPERBLOCK
 const uint QK = 256;
+#elif defined(BLOCK64)
+const uint QK = 64;
 #else
 const uint QK = 32;
 #endif
