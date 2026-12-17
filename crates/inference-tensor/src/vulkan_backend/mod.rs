@@ -499,9 +499,9 @@ impl VulkanStorage {
         dim: usize,
         gather: bool,
     ) -> Option<Result<Self>> {
-        // 16-bit rows of an even length select as words, half as many (an f16 KV cache's blocks)
-        let halves = self.dtype.size_in_bytes() == 2 && !gather;
-        if !(word_sized(self.dtype) || halves)
+        // 16-bit rows of an even length select as words, half as many (an f16 KV cache's blocks); others as halves
+        let two_byte = self.dtype.size_in_bytes() == 2;
+        if !(word_sized(self.dtype) || two_byte)
             || ids.dtype != DType::U32
             || !l.is_contiguous()
             || !ids_l.is_contiguous()
@@ -511,10 +511,9 @@ impl VulkanStorage {
         let dims = l.shape().dims();
         let left: usize = dims[..dim].iter().product();
         let right: usize = dims[dim + 1..].iter().product();
-        let (words, src_offset) = if halves {
-            if !right.is_multiple_of(2) || !l.start_offset().is_multiple_of(2) {
-                return None;
-            }
+        let paired =
+            two_byte && !gather && right.is_multiple_of(2) && l.start_offset().is_multiple_of(2);
+        let (words, src_offset) = if paired {
             (right / 2, l.start_offset() / 2)
         } else {
             (right, l.start_offset())
@@ -529,16 +528,24 @@ impl VulkanStorage {
             Err(err) => return Some(Err(err)),
         };
         let recorded = self.device.context.record(|r| {
-            r.select_b32(&Select {
-                left,
-                src_dim: dims[dim],
-                right: words,
-                n,
-                gather,
-                src: (&self.buffer, src_offset),
-                ids: (&ids.buffer, ids_l.start_offset()),
-                out: &out.buffer,
-            })
+            let select = if two_byte && !paired {
+                inference_vulkan::Recorder::select_b16
+            } else {
+                inference_vulkan::Recorder::select_b32
+            };
+            select(
+                r,
+                &Select {
+                    left,
+                    src_dim: dims[dim],
+                    right: words,
+                    n,
+                    gather,
+                    src: (&self.buffer, src_offset),
+                    ids: (&ids.buffer, ids_l.start_offset()),
+                    out: &out.buffer,
+                },
+            )
         });
         Some(recorded.map_err(vk_err).map(|()| out))
     }
@@ -1176,6 +1183,53 @@ const _: () = assert!(
     crate::vulkan::SCAN_STEP_MAX_STATE == inference_vulkan::SCAN_MAX_STATE
         && crate::vulkan::SCAN_CHUNKED_STATE == inference_vulkan::SCAN_CHUNKED_STATE
 );
+
+/// The u32 indices sorting each contiguous row of `last_dim` values, or `None` for a dtype the kernels don't take.
+pub(crate) fn arg_sort(
+    storage: &VulkanStorage,
+    layout: &Layout,
+    ascending: bool,
+    last_dim: usize,
+) -> Result<Option<VulkanStorage>> {
+    let values = match storage.dtype {
+        DType::F32 => inference_vulkan::SortValues::F32,
+        DType::U32 => inference_vulkan::SortValues::U32,
+        dtype => match half_of(dtype) {
+            Some(half) => inference_vulkan::SortValues::Half(half),
+            None => return Ok(None),
+        },
+    };
+    if !layout.is_contiguous() || last_dim == 0 {
+        return Ok(None);
+    }
+    let count = layout.shape().elem_count();
+    let rows = count / last_dim;
+    let out = storage.empty(count, DType::U32)?;
+    let scratch = inference_vulkan::ArgSort::scratch_bytes(rows, last_dim)
+        .map(|bytes| -> Result<[Arc<Buffer>; 2]> {
+            Ok([
+                Arc::new(storage.device.buffer(bytes)?),
+                Arc::new(storage.device.buffer(bytes)?),
+            ])
+        })
+        .transpose()?;
+    storage
+        .device
+        .context
+        .record(|r| {
+            r.arg_sort(&inference_vulkan::ArgSort {
+                rows,
+                cols: last_dim,
+                ascending,
+                values,
+                src: (&storage.buffer, layout.start_offset()),
+                out: &out.buffer,
+                scratch: scratch.as_ref().map(|[k, i]| [k, i]),
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(out))
+}
 
 pub(crate) fn ssm_scan_step(step: &crate::vulkan::ScanStep<'_>) -> Result<Tensor> {
     let unified = step.x.device().as_vulkan_device()?.context.is_unified();
@@ -6924,6 +6978,47 @@ mod tests {
             &row.broadcast_matmul(&w.t()?)?,
             DOT_TOLERANCE,
         )?;
+        Ok(())
+    }
+
+    // argsort against the CPU's: rows sorted in shared memory (up to its cap) and over scratch rows past it, an odd row
+    // count, f32 and u32 values (distinct, a shuffled range) and bf16 where a row's range stays distinct, both orders
+    #[test]
+    fn vulkan_arg_sort_matches_the_cpu() -> Result<()> {
+        const BF16_DISTINCT: usize = 256;
+        let Some(vk) = device() else { return Ok(()) };
+        // a shuffled 0..n, so no two values tie
+        let shuffled = |n: usize, seed: usize| -> Vec<u32> {
+            let mut v: Vec<u32> = (0..n as u32).collect();
+            let mut x = seed as u64 * 0x9e37_79b9 + 1;
+            for i in (1..n).rev() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                v.swap(i, (x % (i as u64 + 1)) as usize);
+            }
+            v
+        };
+        for (rows, cols) in [(3usize, 7usize), (5, 2000), (2, 2049), (3, 5000)] {
+            let values = shuffled(rows * cols, cols);
+            let ints = Tensor::from_vec(values.clone(), (rows, cols), &Device::Cpu)?;
+            let floats = ints.to_dtype(DType::F32)?.affine(1.0 / 64.0, -16.0)?;
+            for (label, t) in [
+                ("u32", ints.clone()),
+                ("f32", floats.clone()),
+                ("bf16", ints.to_dtype(DType::BF16)?),
+            ] {
+                // bf16 holds the integers exactly only up to 256
+                if label == "bf16" && rows * cols > BF16_DISTINCT {
+                    continue;
+                }
+                for asc in [true, false] {
+                    let want = t.arg_sort_last_dim(asc)?.to_vec2::<u32>()?;
+                    let got = t.to_device(&vk)?.arg_sort_last_dim(asc)?.to_vec2::<u32>()?;
+                    assert_eq!(got, want, "{label} {rows}x{cols} asc {asc}");
+                }
+            }
+        }
         Ok(())
     }
 

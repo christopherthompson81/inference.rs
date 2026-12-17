@@ -4,6 +4,7 @@ use crate::dequant;
 use crate::kit::{Pipeline, PipelineCache, PipelineSpec};
 use crate::map::{MAP_BINDINGS, MAP_PUSH_BYTES};
 use crate::ops;
+use crate::sort;
 use crate::{Bound, Buffer};
 use crate::{Error, Recorder, Result, shaders};
 
@@ -453,6 +454,17 @@ kernels! {
     rms_norm_q8_bf16: RMS_NORM_Q8, ops::RMS_Q8_BINDINGS, ops::RMS_Q8_PUSH_BYTES, ACT_BF16;
     map_q8: MAP_Q8, crate::map::MAP_Q8_BINDINGS, MAP_PUSH_BYTES;
     index_b32: INDEX_B32, ops::BINDINGS, ops::INDEX_PUSH_BYTES;
+    index_b16: INDEX_B16, ops::BINDINGS, ops::INDEX_PUSH_BYTES;
+    asort_rows_f32: ASORT_ROWS, sort::SORT_ROWS_BINDINGS, sort::SORT_ROWS_PUSH_BYTES, 0;
+    asort_rows_bf16: ASORT_ROWS, sort::SORT_ROWS_BINDINGS, sort::SORT_ROWS_PUSH_BYTES, 1;
+    asort_rows_f16: ASORT_ROWS, sort::SORT_ROWS_BINDINGS, sort::SORT_ROWS_PUSH_BYTES, 2;
+    asort_rows_u32: ASORT_ROWS, sort::SORT_ROWS_BINDINGS, sort::SORT_ROWS_PUSH_BYTES, 3;
+    asort_fill_f32: ASORT_FILL, sort::SORT_FILL_BINDINGS, sort::SORT_FILL_PUSH_BYTES, 0;
+    asort_fill_bf16: ASORT_FILL, sort::SORT_FILL_BINDINGS, sort::SORT_FILL_PUSH_BYTES, 1;
+    asort_fill_f16: ASORT_FILL, sort::SORT_FILL_BINDINGS, sort::SORT_FILL_PUSH_BYTES, 2;
+    asort_fill_u32: ASORT_FILL, sort::SORT_FILL_BINDINGS, sort::SORT_FILL_PUSH_BYTES, 3;
+    asort_step: ASORT_STEP, sort::SORT_STEP_BINDINGS, sort::SORT_STEP_PUSH_BYTES;
+    asort_unpad: ASORT_UNPAD, sort::SORT_UNPAD_BINDINGS, sort::SORT_UNPAD_PUSH_BYTES;
     matmul_f32: MATMUL_F32, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
     conv2d_f32: CONV2D_F32, ops::BINDINGS, ops::CONV2D_PUSH_BYTES;
     conv2d_bf16: CONV2D_BF16, ops::BINDINGS, ops::CONV2D_PUSH_BYTES;

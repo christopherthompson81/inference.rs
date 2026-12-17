@@ -1498,6 +1498,15 @@ impl Recorder<'_> {
     }
 
     pub fn select_b32(&self, op: &Select<'_>) -> Result<()> {
+        self.select(op, &self.context.kernels.index_b32)
+    }
+
+    /// [`Self::select_b32`] over 2-byte elements, `right` and the offsets counted in them.
+    pub fn select_b16(&self, op: &Select<'_>) -> Result<()> {
+        self.select(op, &self.context.kernels.index_b16)
+    }
+
+    fn select(&self, op: &Select<'_>, pipeline: &crate::kit::Pipeline) -> Result<()> {
         let count = op.left * op.n * op.right;
         if count == 0 {
             return Ok(());
@@ -1513,7 +1522,7 @@ impl Recorder<'_> {
             0,
         ])?;
         let groups = count.div_ceil(INDEX_THREADS).min(MAX_GROUPS) as u32;
-        self.context.kernels.index_b32.dispatch(
+        pipeline.dispatch(
             self,
             &[op.src.0.buffer, op.ids.0.buffer, op.out.buffer],
             &bytes,

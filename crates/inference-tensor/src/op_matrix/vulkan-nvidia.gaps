@@ -1,21 +1,6 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
 cumsum_last bf16 widened:convert_bf16
 cumsum_last f16 widened:convert_half_f16
-arg_sort_asc f32 cpu:argsort
-arg_sort_asc bf16 cpu:argsort
-arg_sort_asc f16 cpu:argsort
-arg_sort_desc f32 cpu:argsort
-arg_sort_desc bf16 cpu:argsort
-arg_sort_desc f16 cpu:argsort
-sort_values f32 cpu:argsort
-sort_values bf16 cpu:argsort,gather
-sort_values f16 cpu:argsort,gather
-index_select_rows bf16 cpu:index_select
-index_select_rows f16 cpu:index_select
-index_select_columns bf16 cpu:index_select
-index_select_columns f16 cpu:index_select
-gather_last bf16 cpu:gather
-gather_last f16 cpu:gather
 scatter_last f32 cpu:scatter_set
 scatter_last bf16 cpu:scatter_set
 scatter_last f16 cpu:scatter_set

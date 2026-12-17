@@ -1,0 +1,56 @@
+#version 450
+// Argsort along rows of up to MAX_PAD columns padded to a power of two: a workgroup a row, a bitonic sort of its
+// indices in shared memory (nn's reduce.cu asort_rows, from llama.cpp's argsort.cu).
+#extension GL_GOOGLE_include_directive : require
+#include "asort_keys.glsl"
+
+layout(local_size_x = 512) in;
+
+layout(std430, binding = 1) writeonly buffer Dst { uint dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint ncols;
+    uint ncols_pad;
+    uint asc;
+    uint src_off;
+    uint rows;
+} pc;
+
+// keys and indices, 16 KiB: the shared memory every Vulkan device has
+const uint MAX_PAD = 2048;
+shared uint idx[MAX_PAD];
+shared uint keys[MAX_PAD];
+
+void main() {
+    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint base = pc.src_off + row * pc.ncols;
+    uint threads = gl_WorkGroupSize.x;
+    for (uint col = gl_LocalInvocationID.x; col < pc.ncols_pad; col += threads) {
+        idx[col] = col;
+        keys[col] = col < pc.ncols ? sort_key(base + col) : 0u;
+    }
+    barrier();
+    bool asc = pc.asc != 0u;
+    for (uint k = 2; k <= pc.ncols_pad; k *= 2) {
+        for (uint j = k / 2; j > 0; j /= 2) {
+            for (uint col = gl_LocalInvocationID.x; col < pc.ncols_pad; col += threads) {
+                uint ixj = col ^ j;
+                if (ixj > col) {
+                    uint a = idx[col];
+                    uint b = idx[ixj];
+                    if (asort_swap(a, b, keys[a], keys[b], pc.ncols, (col & k) == 0u, asc)) {
+                        idx[col] = b;
+                        idx[ixj] = a;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+    for (uint col = gl_LocalInvocationID.x; col < pc.ncols; col += threads) {
+        dst[row * pc.ncols + col] = idx[col];
+    }
+}

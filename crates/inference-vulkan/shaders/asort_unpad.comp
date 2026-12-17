@@ -1,0 +1,20 @@
+#version 450
+// Longer rows' argsort, last pass: each row's first ncols sorted indices out of its padded scratch row.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Idx { uint idx[]; };
+layout(std430, binding = 1) writeonly buffer Dst { uint dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint ncols;
+    uint ncols_pad;
+    uint total;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x;
+    if (i < pc.total) {
+        dst[i] = idx[(i / pc.ncols) * pc.ncols_pad + i % pc.ncols];
+    }
+}
