@@ -1162,3 +1162,85 @@ dequantization (and HQQ's quantizer) on the CPU every forward on Vulkan. CUDA fi
     IQ2_K/IQ2_KL -1, aligned types unchanged (512 rows within the +-5% run noise).
   - One suite run after that change timed out 9 kernels tests at 120 s (attention builds among them, which the change
     doesn't touch); alone the test took 0.5 s and the same set rerun passed in 38 s. Not reproduced.
+
+## Run 46 - 2026-12-17 13:02
+
+#1338: 8-row verify matvecs on Vulkan, Q4_K 4096 x 4096 at 32-34 us against CUDA's 16.7 (IQ4_KS 33-36 vs 17.7). CUDA's
+Q4_K and IQ4_KS cost the same at 8 rows as at 1: its tensor-core matvec (`mmvq_tc_k.cuh`, `mmvq_tc.cuh`) decodes each
+weight block once into mma fragments for every input row. Vulkan's multi-row matvec decodes once per 4 weight rows and
+re-reads all 8 rows' activations per workgroup (1024 workgroups, ~32 MB through L2 for 9.4 MB of weights).
+
+- 8 rows sent to the prompt matmuls (`MATVEC_MAX_ROWS` 7, by hand): Q4_K 87, IQ4_KS 258, Q8_0 85 us. Their 128-token
+  tiles (cm2's on this device) waste the 8 tokens. Ruled out.
+- 8 weight rows a multi-row workgroup (`MATVEC_WIDE_ROWS` 8): Q4_K 34 -> 47 us, every type slower. Register-bound.
+  Ruled out.
+- A narrow `mul_mmq_cm` build (`mul_mvq_cm_q4_k`: 32 weight rows by 16 tokens, 2 subgroups; `BM`, `MMQ_THREADS`, `BK`
+  made overridable) for 2-8 rows: 60 us with 128 workgroups. With `K_SPLIT` (grid z takes a K range in whole 16-block
+  spans, f32 slices summed by `split_k_sum`, splits from the device's workgroup slots, 8 here): 28.2 us (26.5 kernel,
+  2 the sum). Tile sweeps at 8 splits: 64 rows x 4 subgroups 29.3, 16 rows x 1 subgroup 34.6, 8 blocks a step 38.8.
+- Stall sampling (`diagnose_verify_mat_vecs`, `VULKAN_KIT_COUNTERS`), Q4_K 4096 x 4096 8 rows:
+  - multi-row matvec: 33.1 us, warps active 26%, issue 21%, DRAM 30%; stalls per issue long scoreboard 5.0, wait 1.9;
+    no weights -29%, no activations -27%.
+  - `mul_mvq_cm_q4_k`: 28.0 us, warps active 27%, DRAM 40%; long scoreboard 5.8, wait 1.5, mio throttle 0.9, barrier
+    0.8; one workgroup alone 40 us (the kit's "chain" verdict).
+  - Barrier and mio stalls are small (~1.7 of ~9 an issue); both kernels mostly wait on global loads with a quarter
+    of the warps resident.
+- Finer K splits (a split may start mid min-product round: its earlier slots zeroed first; op matrix passes at 13 and
+  32 splits), Q4_K 4096 x 4096 8 rows: 8 splits 30.8 us, 16 33.3, 32 40.7 (`split_k_sum` 7%, 10%, 15%). More
+  workgroups each pay their setup and the sum grows: not the lever. One workgroup alone over all of K (32 steps) took
+  40 us, ~1.25 us a 4-block step: about two memory round trips, so the one-step-ahead prefetch does not hide the loads.
+- Driver statistics (`VULKAN_KIT_STATISTICS`, `Pipeline::statistics`): `mul_mvq_cm_q4_k` 115 registers, 11.8 KB
+  shared, no stack; multi-row matvec 110; 1-row `mat_vecs_q4_k` 66. Q4_K takes the raw-words path: a thread holds 72
+  words of the next step, the registers that cap residency at ~8 workgroups an SM. 128 threads over the same 32 x 16
+  tile would halve that but the subgroup tiling needs WM >= 16 (no idle subgroups): not tried.
+- Reading: the shared-memory staging costs little as stalls but is what caps the pipeline. Each step needs its loads
+  stored to shared and a barrier before the matrix ops, so prefetch reaches one step ahead and a deeper one costs 72
+  registers a step; Vulkan has no asynchronous global-to-shared copy. CUDA's `mmvq_tc` loads into mma fragments in
+  registers with no barriers, so the compiler overlaps loads across iterations. A Vulkan equivalent needs the int8
+  A/B operand element layout (which lane holds which row and k), which the kit pins only for accumulators: kit work
+  after all, revising the line above.
+
+## Run 47 - 2026-12-17 13:19
+
+Question: what a register-fed int8 matrix-core matvec needs from the kit. `Bench::matrix_layout` already reads any
+listed shape's A/B layouts; `kit_matrix_layout.glsl` pins only NVIDIA's accumulator. A scratch test printed the 3090's
+i8 > i32 16 x 16 fragments:
+- k 32, A (16 x 32), 16 elements a lane: lane l holds rows l / 4 and l / 4 + 8, columns 4 (l % 4) + 0..3 and + 16;
+  B (32 x 16) the transpose (k 4 (l % 4) + 0..3 and + 16, columns l / 4 and + 8). k 16: the same without the + 16.
+- That is mma.m16n8k32's fragment layout (two n8 halves for B): a lane's 4 consecutive k bytes of a row are one
+  packed int8 word, so a lane can fill A from its own decoded weight words with no shared staging, as `mmvq_tc` does.
+- Kit work: pin these (A and B row/col functions beside `kit_nv_acc16_*`) with the coverage test checking them.
+  Kernel work: a register-fed matvec over 16 weight rows a subgroup, 8-16 tokens, K split across subgroups.
+
+## Run 48 - 2026-12-17 14:29
+
+#1338: a register-fed int8 matrix-core matvec (`mul_mvq_tc_q4_k`, `mul_mvq_tc_main.glsl`), `mmvq_tc_k.cuh`'s design on
+the pinned layouts: a subgroup takes 16 weight rows, lane (g, t) loads rows g and g + 8 and fills its A elements from
+its own words, one 16 x 16 x 32 product a 32-value block scaled at once by accumulator position; KSPLIT subgroups split
+K and add through shared memory at the end. Q4_K 4096 x 4096, 8 rows (shipped multi-row matvec 33, CUDA 16.7 us):
+- Generic `unpack` per lane and block (whole block decoded, 2 of 8 words kept), one block a loop: 55.2 us. Loads of
+  8 blocks gathered before the products: 79.8 (240 registers). Fragment fill probe (A and B from one scalar): 51.2.
+- A Q4_K lane loader (`lane_sub`, only the lane's two words and the scales by 16-bit reads): 64.7. Counters: warps
+  active 13%, one workgroup alone 22.6 us (5.6 us an 8-block group).
+- A per-superblock lane loader (`lane_load`: 4 header words + 8 qs words a row, scales from registers with
+  `scale_min_words`, as `TckQ4K::load`): 28.8 us. Fill probe now 28.2 (fill costs ~0.6). Counters: warps active 28%,
+  issue 43%, stalls per issue long scoreboard 1.9, wait 1.4, not selected 1.2, math pipe throttle 1.0.
+- Activations as 32-bit words instead of `uvec4[t]`: 28.6 (no change). KSPLIT 4 28.5, 8 28.8, 16 34.8.
+- Activations in mma fragment order (`quantize_q8_1`'s `MODE` bit 1, `tc_layout.glsl`, as `mmvq_tc_quantize`): a
+  lane's B words in one 8-byte load and its two tokens' f32 d and int16 sums in one 16-byte load, where it took 2
+  strided words and 4 `vec2` scales a block: 24.1 us (kernel 22, quantize 2). Uncached: the row-order blocks other
+  matvecs share stay as they are.
+- Next superblock's words prefetched (CUDA's PREFETCH): KSPLIT 8 25.5 (vs 24.1), KSPLIT 4 23.0 with and without.
+  Kept KSPLIT 4 without.
+- Rows (`diagnose_verify_mat_vecs`, kernel alone): multi-row matvec 2 rows 17.3, 4 23.7, 8 34.3 us; `mul_mvq_tc` 23.1,
+  23.6, 25.1, flat as CUDA's is but with a higher floor (the 1-row matvec is 15). With its own 2 us quantize it takes
+  6-8 rows (`MVQ_TC_MIN_ROWS`); 2-5 stay on the multi-row matvec.
+- IQ4_KS (its Vulkan upload is already 16-row groups, a block's rows side by side): a lane loads one nibble word, the
+  scale byte and the row's d a row and block. Speed column, 8 rows: Q4_K 33 -> 23.3 us, IQ4_KS 33.4 -> 26.1 (CUDA 16.7,
+  17.7). bf16 y now stored by the build itself: `q4k_8_rows`, `iq4ks_8_rows` and the ISQ/UQFF Q4_K rows lose
+  `widened:convert_bf16` in the gap lists.
+- Break probes (op matrix): Q4_K scale + 1 caught at 5.3e-2 on every dtype. IQ4_KS row scale -126 for -127 got through
+  on f32 (9.9e-3 vs 3.7e-3 clean; tolerance ~1e-2), caught on bf16; the table half flipped caught at 6.1e-2 on all.
+- Builds only where the int8 depth is 32 (NVIDIA, the layouts the kit pins); the shared-staged `mul_mvq_cm` build and
+  its K split in `mul_mmq_cm_main.glsl` are dropped. Left: ~1.4x CUDA (Q4_K 23.3 vs 16.7); other types need their
+  own `lane_load` (the generic whole-block unpack per lane ran 55-80 us).

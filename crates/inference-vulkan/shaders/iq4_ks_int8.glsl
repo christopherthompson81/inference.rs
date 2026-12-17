@@ -33,3 +33,27 @@ vec4 unpack(uint matrix, uint row, uint b, uint blocks, out uvec4 lo, out uvec4 
     float d = uintBitsToFloat(word(group + 2 * r)) * float(int(s & 254u) - 127);
     return vec4(d, d, 0.0, 0.0);
 }
+
+// the register-fed matvec's loads (mul_mvq_tc_main.glsl): of row `row`'s blocks from b0, lane t's nibble word t (values
+// 4t..4t + 3 low, 16 + 4t.. high) and the row's scale byte, then the row's d
+const uint LANE_BLOCKS = 8;
+const uint LANE_WORDS = 2 * LANE_BLOCKS + 1;
+void lane_load(uint matrix, uint row, uint b0, uint blocks, uint t, out uint lw[LANE_WORDS]) {
+    uint group = matrix + (row / IQ4_KS_GROUP) * (2 * IQ4_KS_GROUP + blocks * IQ4_KS_BLOCK_U16);
+    uint r = row % IQ4_KS_GROUP;
+    for (uint j = 0; j < LANE_BLOCKS; j++) {
+        uint at = group + 2 * IQ4_KS_GROUP + (b0 + j) * IQ4_KS_BLOCK_U16;
+        lw[j] = w32a[(at + IQ4_KS_GROUP / 2 + 8 * r) / 2 + t];
+        lw[LANE_BLOCKS + j] = (w32a[at / 2 + r / 4] >> (8 * (r % 4))) & 0xffu;
+    }
+    lw[2 * LANE_BLOCKS] = w32a[group / 2 + r];
+}
+
+vec2 lane_sub(uint lw[LANE_WORDS], uint sub, uint t, out uvec2 words) {
+    uint s = lw[LANE_BLOCKS + sub];
+    uint l, h;
+    iq4_nl_words(lw[sub], l, h);
+    uint shift = (s & 1u) * IQ4K_SHIFT;
+    words = uvec2(l + shift, h + shift);
+    return vec2(uintBitsToFloat(lw[2 * LANE_BLOCKS]) * float(int(s & 254u) - 127), 0.0);
+}

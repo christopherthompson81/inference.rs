@@ -63,7 +63,6 @@ q3k_70_rows f16 widened:widen_f16
 q3k_200_rows f16 widened:widen_f16
 q4k_1_rows f16 widened:convert_f16,widen_f16
 q4k_3_rows f16 widened:convert_f16,widen_f16
-q4k_8_rows bf16 widened:convert_bf16
 q4k_8_rows f16 widened:convert_f16,widen_f16
 q4k_70_rows f16 widened:widen_f16
 q4k_200_rows f16 widened:widen_f16
@@ -192,7 +191,6 @@ iq4k_200_rows bf16 widened:convert_bf16,convert_f16_bf16
 iq4k_200_rows f16 widened:widen_f16
 iq4ks_1_rows f16 widened:convert_f16,widen_f16
 iq4ks_3_rows f16 widened:convert_f16,widen_f16
-iq4ks_8_rows bf16 widened:convert_bf16
 iq4ks_8_rows f16 widened:convert_f16,widen_f16
 iq4ks_70_rows bf16 widened:convert_bf16,convert_f16_bf16
 iq4ks_70_rows f16 widened:widen_f16

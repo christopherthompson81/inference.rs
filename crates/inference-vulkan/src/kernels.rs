@@ -56,6 +56,10 @@ const RESIDUAL_ROWS: usize = 1 << 16;
 const Y_BF16_ROWS: usize = 1 << 17;
 // quantize_q8_1's and convert_f16's X_BF16
 const X_BF16: u32 = 1;
+// quantize_q8_1's MODE bit for mma fragment order (tc_layout.glsl)
+const X_FRAGMENTS: u32 = 2;
+// tc_layout.glsl's words a 32-value block, for the 8 activation rows its order holds
+const TC_BLOCK_BYTES: usize = 80 * 4;
 // a fused kernel's ACT_BF16: its activations (and their weights) bf16
 const ACT_BF16: u32 = 1;
 // hadamard_32.comp's HALVES
@@ -72,6 +76,12 @@ const MATMUL_Q_TILE_M: usize = 64;
 // mul_mmq_cm's tile, weight rows by tokens, and the fewest tokens it takes (780M, Q8_0 131072 x 2688: 64 tokens 8 %
 // slower than mul_mm, 512 tokens 13 % faster)
 pub(crate) const MMQ_CM_TILE: usize = 128;
+// mul_mvq_tc's weight rows a workgroup (a verify step's few tokens on int8 matrix cores), and the fewest rows it takes:
+// its time is flat in the rows, the multi-row matvec's ties it at 4 (Q4_K 4096 x 4096, 23.6 us) and it quantizes its own
+const MVQ_TC_ROWS: usize = 16;
+const MVQ_TC_MIN_ROWS: usize = 6;
+// the int8 product depth whose fragment layouts kit_matrix_layout.glsl pins (NVIDIA's)
+const NV_INT8_DEPTH: u32 = 32;
 // the bit of a dense mul_mmq_cm's activation-row count that has it store bf16 (its Y_BF16_BIT)
 const MMQ_Y_BF16: usize = 1 << 31;
 // mul_mmq_cm_main.glsl's step (BK blocks): Q8_0 rows read whole words a step, so each row's steps must be
@@ -370,6 +380,8 @@ kernels! {
     glu_mat_vecs_multi_q8_0_q8: MUL_MAT_VECS_GLU_MULTI_Q8_0_Q8, GLU_Q8_BINDINGS, GLU_Q8_PUSH_BYTES;
     quantize_q8_1: QUANTIZE_Q8_1, QUANTIZE_BINDINGS, QUANTIZE_PUSH_BYTES;
     quantize_q8_1_bf16: QUANTIZE_Q8_1, QUANTIZE_BINDINGS, QUANTIZE_PUSH_BYTES, X_BF16;
+    quantize_fragments: QUANTIZE_Q8_1, QUANTIZE_BINDINGS, QUANTIZE_PUSH_BYTES, X_FRAGMENTS;
+    quantize_fragments_bf16: QUANTIZE_Q8_1, QUANTIZE_BINDINGS, QUANTIZE_PUSH_BYTES, X_BF16 | X_FRAGMENTS;
     widen_f16: WIDEN_F16, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
     widen_u32: WIDEN_U32, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
     widen_u32_i64: WIDEN_U32_I64, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
@@ -973,6 +985,7 @@ pub(crate) struct CoopKernels {
     // by BlockType, where the device has int8 matrix cores (RDNA3's, or NVIDIA's for the types they win there): the
     // prompt matmul on them, and the many-route expert matmul
     mul_mmq_cm: Vec<Option<Pipeline>>,
+    mul_mvq_tc: Vec<Option<Pipeline>>,
     moe_mmq_cm: Vec<Option<Pipeline>>,
 }
 /// The matrix-core prompt attention's builds: heads to 128, to 256, and 512.
@@ -1632,7 +1645,7 @@ impl CoopKernels {
         ];
         // beside cm2 on NVIDIA, int8 only where it beats cm2's f16 (Runs 88, 112: the dense Q8_0 and Q5_K prompt
         // matmuls) or where cm2 has no build for the type (the KHR f16 tiles are slower still)
-        let nvidia_beside_cm2 = cm2 && int8_depth == 32;
+        let nvidia_beside_cm2 = cm2 && int8_depth == NV_INT8_DEPTH;
         let mul_mmq_cm_types: Vec<_> = mul_mmq_cm_types
             .into_iter()
             .filter(|&(ty, ..)| {
@@ -1641,6 +1654,17 @@ impl CoopKernels {
                     || !mul_mm_cm2_types.iter().any(|&(t, ..)| t == ty)
             })
             .collect();
+        // the register-fed builds for a verify step's tokens, beside cm2 too (whose 128-token tiles waste them), where
+        // the fragment layouts they pin hold
+        let tc = int8 && int8_depth == NV_INT8_DEPTH;
+        let mul_mvq_tc_types = [
+            (BlockType::Q4K, shaders::MUL_MVQ_TC_Q4_K, "mul_mvq_tc_q4_k"),
+            (
+                BlockType::IQ4KS,
+                shaders::MUL_MVQ_TC_IQ4_KS,
+                "mul_mvq_tc_iq4_ks",
+            ),
+        ];
         let moe_mmq_cm_types: Vec<_> = moe_mmq_cm_types
             .into_iter()
             .filter(|&(ty, ..)| {
@@ -1657,6 +1681,12 @@ impl CoopKernels {
                 PipelineSpec::new(spirv, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES, name)
                     .subgroup(subgroup)
                     .constant(int8_depth)
+            }));
+        }
+        if tc {
+            specs.extend(mul_mvq_tc_types.iter().map(|&(_, spirv, name)| {
+                PipelineSpec::new(spirv, MATVECS_BINDINGS, MATMUL_Q_PUSH_BYTES, name)
+                    .subgroup(subgroup)
             }));
         }
         if cm2 {
@@ -1752,6 +1782,13 @@ impl CoopKernels {
                 moe_mmq_cm[ty as usize] = Some(pipeline);
             }
         }
+        let mut mul_mvq_tc: Vec<Option<Pipeline>> = (0..BLOCK_TYPES).map(|_| None).collect();
+        if tc {
+            let count = mul_mvq_tc_types.len();
+            for ((ty, _, _), pipeline) in mul_mvq_tc_types.into_iter().zip(take(count)) {
+                mul_mvq_tc[ty as usize] = Some(pipeline);
+            }
+        }
         let mut moe_mm_cm2: Vec<Option<[Pipeline; 4]>> = (0..BLOCK_TYPES).map(|_| None).collect();
         let mut mul_mm_cm2: Vec<Option<Pipeline>> = (0..BLOCK_TYPES).map(|_| None).collect();
         if cm2 {
@@ -1792,6 +1829,7 @@ impl CoopKernels {
             mul_mm_cm2,
             paged_prefill_cm2,
             mul_mmq_cm,
+            mul_mvq_tc,
             moe_mmq_cm,
         })
     }
@@ -1826,6 +1864,10 @@ impl CoopKernels {
 
     pub(crate) fn mul_mmq_cm(&self, ty: BlockType) -> Option<&Pipeline> {
         self.mul_mmq_cm[ty as usize].as_ref()
+    }
+
+    pub(crate) fn mul_mvq_tc(&self, ty: BlockType) -> Option<&Pipeline> {
+        self.mul_mvq_tc[ty as usize].as_ref()
     }
 
     /// Prompt attention over `shape`'s cache on matrix cores, where this device runs it, for heads of `width`.
@@ -1916,6 +1958,7 @@ impl CoopKernels {
             .chain(self.mul_mm_cm2.iter().flatten())
             .chain(self.paged_prefill_cm2.iter().flatten())
             .chain(self.mul_mmq_cm.iter().flatten())
+            .chain(self.mul_mvq_tc.iter().flatten())
             .chain(self.moe_mmq_cm.iter().flatten())
     }
 
@@ -2203,7 +2246,13 @@ impl MatVec<'_> {
         } else {
             0
         };
-        int8.max(f16).next_multiple_of(4)
+        // the verify matvec on int8 matrix cores reads 8 rows' fragment order whatever the count
+        let fragments = if (MVQ_TC_MIN_ROWS..=MATVEC_MAX_ROWS).contains(&x_rows) {
+            cols / BLOCK_VALUES * TC_BLOCK_BYTES
+        } else {
+            0
+        };
+        int8.max(f16).max(fragments).next_multiple_of(4)
     }
 }
 
@@ -2726,6 +2775,72 @@ impl Recorder<'_> {
         Ok(true)
     }
 
+    // the register-fed int8 matrix-core build for a verify step's rows, where it takes them: each weight block decoded
+    // once for all of them; it pins NVIDIA's fragment layouts (the 32-deep int8 products only NVIDIA lists)
+    fn verify_mat_vec(&self, op: &MatVec<'_>) -> Option<&Pipeline> {
+        self.context
+            .coop
+            .as_ref()
+            .filter(|_| {
+                !op.residual
+                    && (MVQ_TC_MIN_ROWS..=MATVEC_MAX_ROWS).contains(&op.x_rows)
+                    && mmq_cm_takes(op.ty, op.cols, op.weights.offset())
+            })
+            .and_then(|coop| coop.mul_mvq_tc(op.ty))
+    }
+
+    // a verify step's rows through mul_mvq_tc, from their own fragment-order blocks
+    fn narrow_mat_vec(&self, op: &MatVec, pipeline: &Pipeline) -> Result<()> {
+        // the rows' int8 blocks in fragment order, uncached: the blocks other matvecs share are in row order
+        let scratch = op.scratch;
+        let x_blocks = op.x_rows * op.cols / BLOCK_VALUES;
+        let groups = x_blocks.div_ceil(QUANTIZE_BLOCKS_A_GROUP);
+        let groups_x = crate::ops::grid_x(groups);
+        let kernels = &self.context.kernels;
+        let quantize = if op.x_bf16 {
+            &kernels.quantize_fragments_bf16
+        } else {
+            &kernels.quantize_fragments
+        };
+        quantize.dispatch(
+            self,
+            &[op.x.buffer, scratch.buffer, scratch.buffer],
+            &push_words(&[x_blocks, op.x_offset, 0, op.cols / BLOCK_VALUES])?,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(op.x.clone());
+        let m = op.x_rows | if op.y_bf16 { MMQ_Y_BF16 } else { 0 };
+        let bytes = push_words(&[
+            op.rows,
+            op.cols,
+            op.weights.offset() as usize / 2,
+            op.y_offset,
+            m,
+            0,
+        ])?;
+        self.profile_shape(
+            || format!("m={} n={} k={}", op.rows, op.x_rows, op.cols),
+            op.rows * op.cols * op.x_rows,
+        );
+        self.profile_bytes(product_bytes(op.ty, 1, op.rows, op.cols, op.x_rows));
+        pipeline.dispatch(
+            self,
+            &[
+                op.weights.vk_buffer(),
+                scratch.buffer,
+                op.y.buffer,
+                scratch.buffer,
+            ],
+            &bytes,
+            [op.rows.div_ceil(MVQ_TC_ROWS) as u32, 1, 1],
+        );
+        self.add_work((op.rows * op.cols * op.x_rows) as u64);
+        self.retain(scratch.clone());
+        self.retain(op.weights.clone() as crate::Retained);
+        self.retain(op.y.clone());
+        Ok(())
+    }
+
     pub fn mat_vec(&self, op: &MatVec<'_>) -> Result<()> {
         self.mat_vec_routed(op, true)
     }
@@ -2780,7 +2895,11 @@ impl Recorder<'_> {
                 scratch.len()
             )));
         }
-        if op.y_bf16 && matrix_cores && (MVC_MIN_ROWS..=MATVEC_MAX_ROWS).contains(&op.x_rows) {
+        if op.y_bf16
+            && matrix_cores
+            && (MVC_MIN_ROWS..=MATVEC_MAX_ROWS).contains(&op.x_rows)
+            && self.verify_mat_vec(op).is_none()
+        {
             // the matrix-core matvec stores f32: its sums staged, then narrowed into y
             let staged = self.staged_y(op)?;
             let inner = MatVec {
@@ -2955,6 +3074,9 @@ impl Recorder<'_> {
             self.retain(op.y.clone());
             self.retain(scratch.clone());
             return Ok(());
+        }
+        if let Some(pipeline) = self.verify_mat_vec(op) {
+            return self.narrow_mat_vec(op, pipeline);
         }
         let (blocks, s_off) = if op.x_rows <= MATVEC_MAX_ROWS {
             self.quantized_as(
@@ -8118,6 +8240,114 @@ mod tests {
                 },
             )?;
             println!("{ty:?} {name} {rows} x {cols}, {x_rows} rows:\n{comparison}");
+        }
+        Ok(())
+    }
+
+    // a verify step's 8 rows over a 4096 x 4096 Q4_K, the multi-row matvec against the register-fed int8 matrix-core
+    // build (each from the activations it reads): their limiters, and with VULKAN_KIT_COUNTERS their stall reasons
+    #[test]
+    #[ignore = "benchmark"]
+    fn diagnose_verify_mat_vecs() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        let shaders = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
+        let bench = crate::kit::Bench::new(context.device())?;
+        let (ty, rows, cols, x_rows) = (BlockType::Q4K, 4096, 4096, 8);
+        let len = len(ty, rows, cols);
+        let mut pages = Pages::new(len);
+        matvec_weights(ty, pages.bytes(), rows, cols);
+        let w = Arc::new(Buffer::with_bytes(context.device(), &pages.bytes()[..len])?);
+        let x: Vec<f32> = (0..x_rows * cols)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+        let scratch = Arc::new(Buffer::new(
+            context.device(),
+            MatVec::scratch_bytes(x_rows, cols, false),
+        )?);
+        let fragments = Arc::new(Buffer::new(
+            context.device(),
+            cols / BLOCK_VALUES * TC_BLOCK_BYTES,
+        )?);
+        let mut s_off = 0;
+        context.submit(|r| {
+            s_off = r.quantize_rows((&xs, 0), x_rows, cols, &scratch, false)?;
+            let groups = (x_rows * cols / BLOCK_VALUES).div_ceil(QUANTIZE_BLOCKS_A_GROUP);
+            context.kernels.quantize_fragments.dispatch(
+                r,
+                &[xs.buffer, fragments.buffer, fragments.buffer],
+                &push_words(&[x_rows * cols / BLOCK_VALUES, 0, 0, cols / BLOCK_VALUES])?,
+                [groups as u32, 1, 1],
+            );
+            r.retain(fragments.clone());
+            Ok(())
+        })?;
+        let y = Arc::new(Buffer::new(context.device(), x_rows * rows * 4)?);
+        let features = context.device().features();
+        let rows_define = MATVEC_WIDE_ROWS.to_string();
+        let builds = [
+            ("mul_mat_vecs_multi_q4_k.comp", true),
+            ("mul_mvq_tc_q4_k.comp", false),
+        ];
+        for (file, multi) in builds {
+            let source = shaders.join(file);
+            let defines: &[(&str, &str)] = if multi {
+                &[("MATVEC_ROWS", &rows_define)]
+            } else {
+                &[]
+            };
+            let subject = crate::kit::Subject {
+                source: &source,
+                target: crate::kit::Target::default(),
+                subgroup: if multi {
+                    None
+                } else {
+                    features
+                        .subgroup_pinned
+                        .then_some(features.matrix_subgroup)
+                        .flatten()
+                },
+                constants: &[],
+                defines,
+                bindings: MATVECS_BINDINGS,
+                push_bytes: if multi {
+                    MATVECS_PUSH_BYTES
+                } else {
+                    MATMUL_Q_PUSH_BYTES
+                },
+                bytes: len + MatVec::scratch_bytes(x_rows, cols, false) + x_rows * rows * 4,
+                traffic: 0,
+                macs: x_rows * rows * cols,
+                warmup: 5,
+                reps: 20,
+                work_probes: &[],
+            };
+            let (push, grid, x) = if multi {
+                let groups = rows.div_ceil(MATVEC_WIDE_ROWS);
+                let groups_x = crate::ops::grid_x(groups);
+                (
+                    push_words(&[rows, cols, 0, 0, groups_x, x_rows, s_off])?,
+                    [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+                    &scratch,
+                )
+            } else {
+                (
+                    push_words(&[rows, cols, 0, 0, x_rows, 0])?,
+                    [(rows / MVQ_TC_ROWS) as u32, 1, 1],
+                    &fragments,
+                )
+            };
+            let diagnosis = bench.diagnose(&subject, |raw, pipeline, _| {
+                let r = context.wrap(raw);
+                pipeline.dispatch(&r, &[w.buffer, x.buffer, y.buffer, x.buffer], &push, grid);
+                r.retain(w.clone());
+                r.retain(y.clone());
+                r.retain(x.clone());
+                Ok(())
+            })?;
+            println!("{file} {rows} x {cols}, {x_rows} rows:\n{diagnosis}");
         }
         Ok(())
     }

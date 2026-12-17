@@ -77,10 +77,12 @@ A Vulkan compute runtime for writing and measuring kernels, with the defaults CU
   row and column at compile time (scales loaded once a block, say) has to know them. `Bench::matrix_layout(operand,
   accumulator, shape)` gives each lane's (row, col) of every element of the A, B and accumulator fragments, read by
   loading each bit of every position as a 0/1 matrix (exact in every type). On an RTX 3090 every listed shape's
-  accumulator puts lane l at rows l / 4 (+ 8) and columns 2 (l % 4) (+ 1, + 8). `shaders/include/kit_matrix_layout.glsl`
-  (passed to dependents' build scripts as `DEP_VULKAN_KERNEL_KIT_INCLUDE`) carries that layout
-  (`kit_nv_acc16_row/col`), the position fill (`KIT_FILL_POSITIONS`) and the per-element check (`kit_layout_at`) a
-  kernel pinning it runs once.
+  accumulator puts lane l at rows l / 4 (+ 8) and columns 2 (l % 4) (+ 1, + 8), and the int8 16 x k A operand rows
+  l / 4 (+ 8) and columns 4 (l % 4) + 0..3 (+ 16), B its transpose (mma.m16n8k32's fragments: a lane's 4 consecutive k
+  bytes are one word, so it can fill A and B from registers). `shaders/include/kit_matrix_layout.glsl` (passed to
+  dependents' build scripts as `DEP_VULKAN_KERNEL_KIT_INCLUDE`) carries those layouts (`kit_nv_acc16_row/col`,
+  `kit_nv_i8_a16_row/col`, `kit_nv_i8_b16_row/col`), the position fill (`KIT_FILL_POSITIONS`) and the per-element
+  check (`kit_layout_at`) a kernel pinning one runs once.
 - **Warm clocks**: timings start from a warm-up that runs until the memory clock leaves idle (by `nvidia-smi` on NVIDIA,
   half a second elsewhere), and a timing taken at an idle or slowed clock is retaken or reported.
 - **Compiled statistics** beside each timing: with `VULKAN_KIT_STATISTICS` set, pipelines carry the driver's
