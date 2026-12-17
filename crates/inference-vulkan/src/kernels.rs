@@ -62,6 +62,9 @@ const X_FRAGMENTS: u32 = 2;
 const TC_BLOCK_BYTES: usize = 80 * 4;
 // a fused kernel's ACT_BF16: its activations (and their weights) bf16
 const ACT_BF16: u32 = 1;
+// kda.comp's ACT constant for its 16-bit activations
+const KDA_BF16: u32 = 1;
+const KDA_F16: u32 = 2;
 // hadamard_32.comp's HALVES
 const HADAMARD_FROM_BF16: u32 = 1;
 const HADAMARD_TO_BF16: u32 = 2;
@@ -440,6 +443,7 @@ kernels! {
     cmp_bf16: CMP_BF16, MAP_BINDINGS, MAP_PUSH_BYTES;
     cmp_f16: CMP_BF16, MAP_BINDINGS, MAP_PUSH_BYTES, HALF_F16;
     cmp_u32: CMP_U32, MAP_BINDINGS, MAP_PUSH_BYTES;
+    map_u32: MAP_U32, MAP_BINDINGS, MAP_PUSH_BYTES;
     where_b32: WHERE_B32, crate::map::WHERE_BINDINGS, crate::map::WHERE_PUSH_BYTES;
     where_b16: WHERE_B16, crate::map::WHERE_BINDINGS, crate::map::WHERE_PUSH_BYTES;
     rows_f32: ROWS_F32, ops::ROWS_BINDINGS, ops::ROWS_PUSH_BYTES;
@@ -489,9 +493,15 @@ kernels! {
     short_conv_step: SHORT_CONV_STEP, ops::CONV_STEP_BINDINGS, ops::SHORT_CONV_STEP_PUSH_BYTES;
     row_norm: ROW_NORM, ops::ROW_NORM_BINDINGS, ops::ROW_NORM_PUSH_BYTES;
     depth_mix: DEPTH_MIX, ops::DEPTH_MIX_BINDINGS, ops::DEPTH_MIX_PUSH_BYTES;
-    ssm_scan_step: SSM_SCAN_STEP, ops::SCAN_STEP_BINDINGS, ops::SCAN_STEP_PUSH_BYTES;
+    ssm_scan_step_1: SSM_SCAN_STEP, ops::SCAN_STEP_BINDINGS, ops::SCAN_STEP_PUSH_BYTES, 1;
+    ssm_scan_step_2: SSM_SCAN_STEP, ops::SCAN_STEP_BINDINGS, ops::SCAN_STEP_PUSH_BYTES, 2;
+    ssm_scan_step_4: SSM_SCAN_STEP, ops::SCAN_STEP_BINDINGS, ops::SCAN_STEP_PUSH_BYTES, 4;
+    ssm_scan_step_8: SSM_SCAN_STEP, ops::SCAN_STEP_BINDINGS, ops::SCAN_STEP_PUSH_BYTES, 8;
     gdn_recurrence: GDN_RECURRENCE, ops::GDN_BINDINGS, ops::GDN_PUSH_BYTES;
     gdn_recurrence_bf16: GDN_RECURRENCE, ops::GDN_BINDINGS, ops::GDN_PUSH_BYTES, ACT_BF16;
+    kda: KDA, ops::KDA_BINDINGS, ops::KDA_PUSH_BYTES;
+    kda_bf16: KDA, ops::KDA_BINDINGS, ops::KDA_PUSH_BYTES, KDA_BF16;
+    kda_f16: KDA, ops::KDA_BINDINGS, ops::KDA_PUSH_BYTES, KDA_F16;
     rope: ROPE, ops::ROPE_BINDINGS, ops::ROPE_PUSH_BYTES;
     rope_bf16: ROPE, ops::ROPE_BINDINGS, ops::ROPE_PUSH_BYTES, ACT_BF16;
     qkv_norm_rope: QKV_NORM_ROPE, ops::QKV_NORM_ROPE_BINDINGS, ops::QKV_NORM_ROPE_PUSH_BYTES;

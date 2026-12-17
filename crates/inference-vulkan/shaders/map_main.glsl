@@ -2,8 +2,8 @@
 // A grid-stride loop over the output's elements, which are unravelled row-major over `dims`. With BF16 every operand
 // is bf16 (f16 under HALF_F16), computed in f32. Under Q8 the output is contiguous, a thread a value, and also written
 // as quantize_q8_1's int8 blocks for the matvec that reads it (n a multiple of 32, q8_lanes.glsl). Under CMP_U8 the
-// op is a compare and the output contiguous bytes, 0 or 1, packed four a word (a thread a word); with U32 its
-// operands are u32s, compared as integers.
+// op is a compare and the output contiguous bytes, 0 or 1, packed four a word (a thread a word). With U32 the
+// operands are u32s, computed as integers (the ops `apply_u32` takes, affine's factors whole u32s in p0 and p1's bits).
 #ifdef U32
 #define ELEM uint
 #define LOAD(v) float(v)
@@ -240,6 +240,24 @@ void main() {
     }
 }
 #else
+#ifdef U32
+uint apply_u32(uint i) {
+    uvec2 at = operands_at(i);
+    uint x = pc.op == FILL ? 0u : a[at.x];
+    uint y = (pc.op >= ADD && pc.op <= MINIMUM) ? b[at.y] : 0u;
+    switch (pc.op) {
+        case ADD: return x + y;
+        case SUB: return x - y;
+        case MUL: return x * y;
+        case MAXIMUM: return max(x, y);
+        case MINIMUM: return min(x, y);
+        case AFFINE: return x * floatBitsToUint(pc.p0) + floatBitsToUint(pc.p1);
+        case FILL: return floatBitsToUint(pc.p0);
+    }
+    return x;
+}
+#endif
+
 void main() {
     uint total = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
     for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += total) {
@@ -249,7 +267,11 @@ void main() {
             io += rest % pc.dims[d - 1] * pc.o_strides[d - 1];
             rest /= pc.dims[d - 1];
         }
+#ifdef U32
+        o[io] = apply_u32(i);
+#else
         o[io] = STORE(value(i));
+#endif
     }
 }
 #endif

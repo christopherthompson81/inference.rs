@@ -106,6 +106,7 @@ enum Elements {
     Half(Half),
     Bits32,
     Bits16,
+    U32,
 }
 
 /// A compare's operand type.
@@ -174,6 +175,25 @@ impl Recorder<'_> {
         self.map(map, map.params.map(f32::to_bits), elements)
     }
 
+    /// [`Self::map_f32`] over u32 operands as integers (wrapping), for Add, Sub, Mul, Maximum, Minimum, Copy, Fill and
+    /// Affine, `params` the factors as whole u32s.
+    pub fn map_u32(&self, map: &Map<'_>, params: [u32; 2]) -> Result<()> {
+        if !matches!(
+            map.op,
+            MapOp::Add
+                | MapOp::Sub
+                | MapOp::Mul
+                | MapOp::Maximum
+                | MapOp::Minimum
+                | MapOp::Copy
+                | MapOp::Fill
+                | MapOp::Affine
+        ) {
+            return Err(Error::Invalid(format!("map_u32 does not run {:?}", map.op)));
+        }
+        self.map(map, params, Elements::U32)
+    }
+
     /// [`Self::copy_b32`] over 2-byte elements, `fill` the half `Fill` writes.
     pub fn copy_b16(&self, map: &Map<'_>, fill: u16) -> Result<()> {
         if !matches!(map.op, MapOp::Copy | MapOp::Fill) {
@@ -233,6 +253,7 @@ impl Recorder<'_> {
             Elements::Half(Half::F16) => &kernels.map_f16,
             Elements::Bits32 => &kernels.copy_b32,
             Elements::Bits16 => &kernels.copy_b16,
+            Elements::U32 => &kernels.map_u32,
         };
         let threads = if map.op.is_cmp() {
             n.div_ceil(CMP_WORD)
@@ -459,6 +480,50 @@ mod tests {
             };
             context.record(|r| r.cmp(&map, CmpOperands::U32))?;
             assert_eq!(&out.read()?[..x.len()], &want, "{op:?}");
+        }
+        Ok(())
+    }
+
+    // u32 maps compute as integers past f32's 2^24, affine's factors whole
+    #[test]
+    fn u32_maps_are_exact() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        let x: [u32; 4] = [(1 << 24) + 1, 3, 1 << 30, 0];
+        let y: [u32; 4] = [2, (1 << 24) + 3, 5, 7];
+        let words = |v: &[u32]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let a = Arc::new(Buffer::with_bytes(context.device(), &words(&x))?);
+        let b = Arc::new(Buffer::with_bytes(context.device(), &words(&y))?);
+        let out = Arc::new(Buffer::new(context.device(), x.len() * 4)?);
+        let operand = |buffer| Operand {
+            buffer,
+            offset: 0,
+            strides: &[1],
+        };
+        type Case = (MapOp, [u32; 2], fn(u32, u32) -> u32);
+        let cases: [Case; 3] = [
+            (MapOp::Affine, [3, 7], |x, _| x * 3 + 7),
+            (MapOp::Add, [0; 2], |x, y| x + y),
+            (MapOp::Sub, [0; 2], u32::wrapping_sub),
+        ];
+        for (op, params, f) in cases {
+            let map = Map {
+                op,
+                dims: &[x.len()],
+                a: operand(&a),
+                b: (op != MapOp::Affine).then(|| operand(&b)),
+                out: operand(&out),
+                params: [0.0; 2],
+            };
+            context.record(|r| r.map_u32(&map, params))?;
+            let bytes = out.read()?;
+            let got: Vec<u32> = bytes.as_chunks::<4>().0[..x.len()]
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect();
+            let want: Vec<u32> = x.iter().zip(&y).map(|(&x, &y)| f(x, y)).collect();
+            assert_eq!(got, want, "{op:?}");
         }
         Ok(())
     }

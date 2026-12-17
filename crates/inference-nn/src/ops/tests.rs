@@ -1431,17 +1431,28 @@ fn cuda_qrwkv6_fused_time_mix_matches_the_composite() -> inference_tensor::Resul
     Ok(())
 }
 
-// KDA's kernel against the CPU composite at both head sizes: two sequences of 30 steps whose states are rows 2 and 0
-// of a three-row pool, as the hybrid cache's CUDA checkout hands them over
 #[cfg(feature = "cuda")]
 fn cuda_kda_matches_the_composite() -> inference_tensor::Result<()> {
+    kda_matches_the_composite(&Device::new_cuda(0)?)
+}
+
+#[test]
+fn vulkan_kda_matches_the_composite() -> inference_tensor::Result<()> {
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    kda_matches_the_composite(&vk)
+}
+
+// KDA's kernel against the CPU composite at both head sizes: two sequences of 30 steps whose states are rows 2 and 0
+// of a three-row pool, as the hybrid cache's checkout hands them over
+fn kda_matches_the_composite(device: &Device) -> inference_tensor::Result<()> {
     const B: usize = 2;
     const T: usize = 30;
     const H: usize = 2;
     const POOL: usize = 3;
     const NORM_EPS: f64 = 1e-5;
     const TOLERANCE: f32 = 1e-4;
-    let device = Device::new_cuda(0)?;
     for n in [64, 128] {
         let rand = |shape: &[usize], std: f32| Tensor::randn(0f32, std, shape, &Device::Cpu);
         let inputs =
@@ -1476,7 +1487,7 @@ fn cuda_kda_matches_the_composite() -> inference_tensor::Result<()> {
             Ok((y.to_device(&Device::Cpu)?, state.to_device(&Device::Cpu)?))
         };
         let (want_y, want_state) = run(&Device::Cpu)?;
-        let (y, gpu_state) = run(&device)?;
+        let (y, gpu_state) = run(device)?;
         for (label, actual, want) in [("output", &y, &want_y), ("state", &gpu_state, &want_state)] {
             let error = (actual - want)?.abs()?.max_all()?.to_scalar::<f32>()?;
             let scale = want.abs()?.max_all()?.to_scalar::<f32>()?;

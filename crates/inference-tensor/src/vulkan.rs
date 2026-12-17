@@ -16,13 +16,42 @@ pub struct CpuFallback {
     pub count: u64,
 }
 
+/// Set to print where each (op, dtype) first takes a host round trip: the calling frames above inference-tensor.
+pub const TRACE_FALLBACKS_ENV: &str = "INFERENCE_VULKAN_TRACE_FALLBACKS";
+// the calling frames a trace prints
+const TRACE_FRAMES: usize = 6;
+
 /// Counts a host round trip a Vulkan op took for `dtype`; crates above this one call it for their own.
 pub fn note_cpu_fallback(op: &'static str, dtype: DType) {
     let mut counts = CPU_FALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
-    *counts
+    let count = counts
         .get_or_insert_with(HashMap::new)
         .entry((op, dtype))
-        .or_insert(0) += 1;
+        .or_insert(0);
+    *count += 1;
+    if *count == 1 && std::env::var_os(TRACE_FALLBACKS_ENV).is_some() {
+        eprintln!("vulkan host round trip: {op} {dtype:?}\n{}", callers());
+    }
+}
+
+// the backtrace's frames from the first one outside this crate and the std it calls through
+fn callers() -> String {
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    let lines: Vec<&str> = trace.lines().collect();
+    let ours = |l: &str| {
+        l.contains("inference-tensor/src") || l.contains("/rustc/") || l.contains("backtrace")
+    };
+    let first = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("at ") && !ours(l))
+        .unwrap_or(0);
+    lines[first.saturating_sub(1)..]
+        .chunks(2)
+        .take(TRACE_FRAMES)
+        .flatten()
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The host round trips so far, by op and input dtype: each is a missing Vulkan kernel for that input.
@@ -70,8 +99,10 @@ pub fn has_matrix_cores(device: &crate::Device) -> bool {
     }
 }
 
-/// The states a Mamba head's row holds that [`ssm_scan_step`] takes (its lanes a row times states a lane).
-pub const SCAN_STEP_STATE: usize = 128;
+/// The most states a Mamba head's row holds that [`ssm_scan_step`] takes (its lanes a row times states a lane).
+pub const SCAN_STEP_MAX_STATE: usize = 256;
+/// The states a row holds for [`ssm_scan_step`]'s chunked prompt scan; other widths step through the prompt.
+pub const SCAN_CHUNKED_STATE: usize = 128;
 
 /// `seq` steps of Mamba-2's selective scan: `x` `(batch, seq, heads, head_dim)`, `dt` `(batch, seq, heads)`, `b` and
 /// `c` `(batch, seq, groups, state)`, `a`, `d` and `dt_bias` `(heads,)`, all f32; the pool `(rows, heads, head_dim,
@@ -686,6 +717,38 @@ pub struct GdnRecurrence<'a> {
     pub eps: f32,
     /// advance `state`'s own storage (a contiguous f32 view nothing else reads), returning it
     pub in_place: bool,
+}
+
+/// Kimi Delta Attention's recurrence and output norm: q, k, v, f, gate `(batch, seq, heads * head)` and b
+/// `(batch, seq, heads)` in the activations' dtype, dt_bias `(heads * head)`, a_log `(heads)` and norm_w `(head)`,
+/// `state` f32 `(rows, heads, head, head)` (contiguous, advanced in place), each sequence's row from `slots` or its
+/// own index.
+pub struct Kda<'a> {
+    pub q: &'a Tensor,
+    pub k: &'a Tensor,
+    pub v: &'a Tensor,
+    pub f: &'a Tensor,
+    pub gate: &'a Tensor,
+    pub b: &'a Tensor,
+    pub dt_bias: &'a Tensor,
+    pub a_log: &'a Tensor,
+    pub norm_w: &'a Tensor,
+    pub slots: Option<&'a Tensor>,
+    pub state: &'a Tensor,
+    pub heads: usize,
+    pub head: usize,
+    pub norm_eps: f32,
+}
+
+/// [`Kda`]'s output `(batch, seq, heads * head)` in the activations' dtype; `None` where the device has no kernel.
+pub fn kda(op: &Kda<'_>) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::kda(op);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = op;
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
 }
 
 /// The recurrence's output `(batch, seq, v_heads, head_v)` and the advanced state.

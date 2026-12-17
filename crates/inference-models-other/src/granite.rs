@@ -1856,7 +1856,7 @@ impl MambaLayer {
             crate::cuda::ssm::selective_scan_cuda(scan, &mut ssm_state, pool_slots)?
         } else if let Some(slots) = pool_slots.filter(|_| {
             x.device().is_vulkan()
-                && self.ssm_state_size == inference_tensor::vulkan::SCAN_STEP_STATE
+                && self.ssm_state_size <= inference_tensor::vulkan::SCAN_STEP_MAX_STATE
                 && self.selection.is_none()
         }) {
             inference_tensor::vulkan::ssm_scan_step(&inference_tensor::vulkan::ScanStep {
@@ -2152,7 +2152,7 @@ impl MambaLayer {
             cache.ssm_state = ssm_state.to_dtype(cache.ssm_state.dtype())?;
             y.reshape((batch_size, seq_len, self.intermediate_size))
         } else if hidden_states.device().is_vulkan()
-            && self.ssm_state_size == inference_tensor::vulkan::SCAN_STEP_STATE
+            && self.ssm_state_size <= inference_tensor::vulkan::SCAN_STEP_MAX_STATE
             && self.selection.is_none()
         {
             // the kernel advances the state in place, and a gathered state may share a snapshot's storage
