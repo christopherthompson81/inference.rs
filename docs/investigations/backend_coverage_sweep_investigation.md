@@ -1263,3 +1263,17 @@ Q4_K would have taken a 2-byte offset the word loads misread).
 - #1338's other item, IQ3_S at one row (33-38 vs CUDA 19-20 when filed): 23.3 us in today's speed column
   (`mat_vecs_iq3_s`), ~1.2x CUDA, from the decoder work since. Left on #1338: the verify build's ~23 us floor (Q4_K
   23.3 vs 16.7; its time is flat in rows while the 1-row matvec takes 15).
+
+## Run 50 - 2026-12-17 15:39
+
+#1338: the verify build's ~23 us floor (Q4_K 4096 x 4096, 8 rows; CUDA 16.7). Nothing kept.
+- Statistics: `mul_mvq_tc` Q4_K, Q6_K, Q8_0 96 registers, IQ4_KS 80; 5 workgroups of 128 fit an SM, so the 256-workgroup
+  grid runs as one wave of ~12 warps an SM. Not register-bound.
+- Counters (`diagnose_verify_mat_vecs`): 23.8 us, warps active 24%, issue 30%, DRAM 42% of peak, stalls per issue long
+  scoreboard 3.4, wait 1.0; one workgroup alone 9.0 us (4 superblocks a subgroup, ~2 us each). The kit's no-weights and
+  no-activations probes read no change, but they only patch `words4`, which these loads do not use: no evidence.
+- KSPLIT with fragment-order activations: 2 28.0, 4 23.0, 8 24.2.
+- The next group's weights, B words and scales all loaded while the current one multiplies: Q4_K 23.3 (level), Q5_K
+  24.5 (-1.0), IQ4_XS 25.4 (level), IQ4_KS 27.7 (+1.6), Q4_0 31.3 (+7.6), Q6_K 33.3 (+4.4), Q8_0 39.5 (+3.4). Dropped.
+- Still open: what keeps one workgroup at ~2 us a superblock (two round trips' worth) under one wave. Next would be the
+  shader's SASS (no NVIDIA Vulkan disassembly here) or a cut-down kernel per stage to time each piece.
