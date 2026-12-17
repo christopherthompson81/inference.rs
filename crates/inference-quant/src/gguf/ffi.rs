@@ -1642,6 +1642,10 @@ gguf_iq_types!(
     (iq2_kl, "IQ2_KL"),
 );
 
+// Q8_1 and Q8_K weights take Q8_0's dot products (Q8_1's sum and Q8_K's block sums unused)
+gguf_mmq_type_library! { q8_1, "Q8_1"; }
+gguf_mmq_type_library! { q8_k, "Q8_K"; }
+
 // NVFP4 adds its tile order's prompt kernels and tensor-core MoE matvec (mmvq_tc_nvfp4.cuh)
 gguf_mmq_type_library! {
     nvfp4, "NVFP4";
@@ -1768,6 +1772,8 @@ pub(crate) const TYPE_LIBRARIES: &[(&str, super::kernel::GgufType, fn() -> Resul
     ("q5_0", super::kernel::GgufType::Q5_0, q5_0::ensure_loaded),
     ("q5_1", super::kernel::GgufType::Q5_1, q5_1::ensure_loaded),
     ("q8_0", super::kernel::GgufType::Q8_0, q8_0::ensure_loaded),
+    ("q8_1", super::kernel::GgufType::Q8_1, q8_1::ensure_loaded),
+    ("q8_k", super::kernel::GgufType::Q8K, q8_k::ensure_loaded),
     ("q2_k", super::kernel::GgufType::Q2K, q2_k::ensure_loaded),
     ("q3_k", super::kernel::GgufType::Q3K, q3_k::ensure_loaded),
     ("q4_k", super::kernel::GgufType::Q4K, q4_k::ensure_loaded),

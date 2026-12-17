@@ -182,6 +182,7 @@ typedef struct { half d; uint8_t qh[4]; uint8_t qs[QK5_0 / 2]; } block_q5_0;
 typedef struct { half2 dm; uint8_t qh[4]; uint8_t qs[QK5_1 / 2]; } block_q5_1;
 typedef struct { half d; int8_t qs[QK8_0]; } block_q8_0;
 typedef struct { half2 ds; int8_t qs[QK8_1]; } block_q8_1;
+typedef struct { float d; int8_t qs[QK_K]; int16_t bsums[QK_K / 16]; } block_q8_K;
 
 typedef struct {
     uint8_t scales[QK_K/16];
@@ -493,6 +494,8 @@ template<> struct ggml_cuda_type_traits<GGML_TYPE_Q5_0>    { static constexpr in
 template<> struct ggml_cuda_type_traits<GGML_TYPE_Q5_1>    { static constexpr int qk = QK5_1;  static constexpr int qr = QR5_1;  static constexpr int qi = QI5_1; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_Q8_0>    { static constexpr int qk = QK8_0;  static constexpr int qr = QR8_0;  static constexpr int qi = QI8_0; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_Q8_0_TILED> { static constexpr int qk = QK8_0;  static constexpr int qr = QR8_0;  static constexpr int qi = QI8_0; };
+template<> struct ggml_cuda_type_traits<GGML_TYPE_Q8_1>    { static constexpr int qk = QK8_1;  static constexpr int qr = QR8_0;  static constexpr int qi = QI8_0; };
+template<> struct ggml_cuda_type_traits<GGML_TYPE_Q8_K>    { static constexpr int qk = QK_K;   static constexpr int qr = QR8_0;  static constexpr int qi = QK_K / 4; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_Q2_K>    { static constexpr int qk = QK_K;   static constexpr int qr = QR2_K;  static constexpr int qi = QI2_K; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_Q3_K>    { static constexpr int qk = QK_K;   static constexpr int qr = QR3_K;  static constexpr int qi = QI3_K; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_Q4_K>    { static constexpr int qk = QK_K;   static constexpr int qr = QR4_K;  static constexpr int qi = QI4_K; };

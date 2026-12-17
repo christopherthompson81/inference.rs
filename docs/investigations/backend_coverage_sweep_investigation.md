@@ -1066,3 +1066,30 @@ dequantization (and HQQ's quantizer) on the CPU every forward on Vulkan. CUDA fi
   at 8 rows (130 us) is 4x its 1-row time.
 - Full local CI: CPU 3567/3567, CUDA 3815/3815; Vulkan 196/197 at first (the gap list written before the bnb
   conversion fix named `convert_half_f16` where the rows now widen through `convert_f16`); rewritten: 197/197.
+
+## Run 43 - 2026-12-17 09:31
+
+#1383: CUDA refused ISQ/UQFF Q8_1 and Q8K (36 `error` rows in `cuda-loaders.gaps`, `error` in the speed column).
+
+- The error was not a batch minimum. `unquantized/mod.rs` bailed "ISQ to Q8_1 has no CUDA kernels"; past it,
+  `qmatmul_forward` bailed "require the packed GGUF affine backend". That backend (Marlin repack) takes both types from
+  1 row, but it is off unless `INFERENCE_RS_GGUF_AFFINE_BACKEND=on` (a second full copy of the weights), so the types
+  never ran on CUDA. A probe in `packed_affine_for` printed nothing: it returned at `enabled()`.
+- Fix: both types run Q8_0's dot products. MMVQ: `vec_dot_q8_1_q8_1` (Q8_0's with the half scale from `ds`) and
+  `vec_dot_q8_K_q8_1` (one f32 scale per 256, activation block `iqs / 8`). MMQ: `load_tiles_q8_0` takes the block type
+  (Q8_1's scale from `ds`), and `load_tiles_q8_K` fills the same Q8_0 tile: a 256-value tile is one Q8_K block, its
+  scale written to all 8 sub-block slots. Libraries `inferencequant_q8_1` and `inferencequant_q8_k`.
+- Op matrix: all 36 rows native, errors equal Q8_0's to the digit (1 row f32 3.8e-3, 70 rows bf16 4.7e-3): the same
+  values under the same int8 activation rounding.
+- Break probes, each caught at every size it touches: Q8_K MMQ loader reading the first half twice (70 rows off 1.1),
+  Q8_K MMVQ reading activation block 0 (1 and 8 rows off 1.2-1.5), Q8_1 scale from the sum half in MMVQ and MMQ (off
+  4.5e2-5.1e2).
+- Speed (CUDA column, bf16, 4096x4096): 1 row Q8_1 27.1 / Q8K 27.0 us (Q8_0 25.9); 512 rows 229 / 228 (Q8_0 244).
+  At 8 rows they first read 45.6 / 46.6 against Q8_0's 38.6: Q8_0 hands 8 rows to MMQ (`dp4a_max_rows` 7), the new
+  types took the default 8. Given Q8_0's crossover (same dot product): 35.6 / 35.4.
+- The packed-affine test that pinned the refusal now checks Q8_1 at K 32 against the dequantized weight through the
+  canonical kernels. A Q8K case failed it: unit tests turn the packed backend on, and every Q8K K (a multiple of 256)
+  fits the packed tiles, so Q8K took the packed path there. The op matrix covers Q8K's canonical kernels.
+- Full local CI: CPU 3567/3567, CUDA 3814/3815 (that Q8K case), then the case alone passes. `--size`: .nv_fatbin
+  +0.72 MiB (the two libraries, opened only for a layer of their type), FFI .text +0.43 MiB of drift from PRs since
+  the baseline (#1354); baseline rewritten.
