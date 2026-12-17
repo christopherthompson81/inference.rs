@@ -29,3 +29,21 @@ vec4 unpack_sub(uint base, uint sub, out uvec4 lo, out uvec4 hi) {
     float d = half_at(base);
     return vec4(d, d, 0.0, 0.0);
 }
+
+// the register-fed matvec's loads (mul_mvq_tc_main.glsl): of row `row`'s blocks from b0, lane t's words t and 4 + t,
+// then each block's d
+const uint LANE_BLOCKS = 8;
+const uint LANE_WORDS = 3 * LANE_BLOCKS;
+void lane_load(uint matrix, uint row, uint b0, uint blocks, uint t, out uint lw[LANE_WORDS]) {
+    for (uint j = 0; j < LANE_BLOCKS; j++) {
+        uint base = matrix + (row * blocks + b0 + j) * SUPER_U16;
+        lw[2 * j] = word(base + 1 + 2 * t);
+        lw[2 * j + 1] = word(base + 9 + 2 * t);
+        lw[2 * LANE_BLOCKS + j] = uint(W16(base));
+    }
+}
+
+vec2 lane_sub(uint lw[LANE_WORDS], uint sub, uint t, out uvec2 words) {
+    words = uvec2(lw[2 * sub], lw[2 * sub + 1]);
+    return vec2(unpackHalf2x16(lw[2 * LANE_BLOCKS + sub]).x, 0.0);
+}

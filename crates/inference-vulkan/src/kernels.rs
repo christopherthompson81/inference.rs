@@ -97,6 +97,15 @@ pub(crate) fn mmq_cm_takes(ty: BlockType, cols: usize, weight_offset: u64) -> bo
     }
 }
 const MATMUL_Q_PUSH_BYTES: u32 = 6 * 4;
+// mul_mvq_tc's blocks a lane loads at once (its LANE_BLOCKS: a k-quant's superblock, 8 of the 32-value types')
+const MVQ_TC_LANE_VALUES: usize = 8 * BLOCK_VALUES;
+
+// whether mul_mvq_tc's lane loads fit: whole groups of LANE_BLOCKS a row, and 4-byte weights for the types read by
+// word (Q4_0, Q8_0 and Q6_K blocks sit at odd u16s and are read 16 bits at a time)
+fn mvq_tc_takes(ty: BlockType, cols: usize, weight_offset: u64) -> bool {
+    let by_word = !matches!(ty, BlockType::Q4_0 | BlockType::Q8_0 | BlockType::Q6K);
+    cols.is_multiple_of(MVQ_TC_LANE_VALUES) && (!by_word || weight_offset.is_multiple_of(4))
+}
 
 /// Every kernel's pipeline on one device: its field, its embedded SPIR-V, its storage buffers and push-constant bytes.
 macro_rules! kernels {
@@ -1664,6 +1673,15 @@ impl CoopKernels {
                 shaders::MUL_MVQ_TC_IQ4_KS,
                 "mul_mvq_tc_iq4_ks",
             ),
+            (BlockType::Q5K, shaders::MUL_MVQ_TC_Q5_K, "mul_mvq_tc_q5_k"),
+            (
+                BlockType::IQ4XS,
+                shaders::MUL_MVQ_TC_IQ4_XS,
+                "mul_mvq_tc_iq4_xs",
+            ),
+            (BlockType::Q4_0, shaders::MUL_MVQ_TC_Q4_0, "mul_mvq_tc_q4_0"),
+            (BlockType::Q8_0, shaders::MUL_MVQ_TC_Q8_0, "mul_mvq_tc_q8_0"),
+            (BlockType::Q6K, shaders::MUL_MVQ_TC_Q6_K, "mul_mvq_tc_q6_k"),
         ];
         let moe_mmq_cm_types: Vec<_> = moe_mmq_cm_types
             .into_iter()
@@ -2784,7 +2802,7 @@ impl Recorder<'_> {
             .filter(|_| {
                 !op.residual
                     && (MVQ_TC_MIN_ROWS..=MATVEC_MAX_ROWS).contains(&op.x_rows)
-                    && mmq_cm_takes(op.ty, op.cols, op.weights.offset())
+                    && mvq_tc_takes(op.ty, op.cols, op.weights.offset())
             })
             .and_then(|coop| coop.mul_mvq_tc(op.ty))
     }
