@@ -222,6 +222,12 @@ impl GgufType {
             Self::Iq4Nl => K::Iq4Nl,
             Self::Iq4Ks => K::Iq4Ks,
             Self::Nvfp4 => K::Nvfp4,
+            Self::Iq2Xxs => K::Iq2Xxs,
+            Self::Iq2Xs => K::Iq2Xs,
+            Self::Iq2S => K::Iq2S,
+            Self::Iq3Xxs => K::Iq3Xxs,
+            Self::Iq1S => K::Iq1S,
+            Self::Iq1M => K::Iq1M,
             _ => return None,
         })
     }

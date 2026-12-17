@@ -1923,6 +1923,12 @@ pub(crate) fn block_type(kind: crate::vulkan::BlockKind) -> BlockType {
         K::Iq4Nl => BlockType::IQ4NL,
         K::Iq4Ks => BlockType::IQ4KS,
         K::Nvfp4 => BlockType::NVFP4,
+        K::Iq2Xxs => BlockType::IQ2XXS,
+        K::Iq2Xs => BlockType::IQ2XS,
+        K::Iq2S => BlockType::IQ2S,
+        K::Iq3Xxs => BlockType::IQ3XXS,
+        K::Iq1S => BlockType::IQ1S,
+        K::Iq1M => BlockType::IQ1M,
     }
 }
 
@@ -1946,6 +1952,12 @@ pub(crate) fn block_kind(ty: BlockType) -> crate::vulkan::BlockKind {
         BlockType::IQ4NL => K::Iq4Nl,
         BlockType::IQ4KS => K::Iq4Ks,
         BlockType::NVFP4 => K::Nvfp4,
+        BlockType::IQ2XXS => K::Iq2Xxs,
+        BlockType::IQ2XS => K::Iq2Xs,
+        BlockType::IQ2S => K::Iq2S,
+        BlockType::IQ3XXS => K::Iq3Xxs,
+        BlockType::IQ1S => K::Iq1S,
+        BlockType::IQ1M => K::Iq1M,
     }
 }
 
@@ -6419,6 +6431,12 @@ mod tests {
             BlockKind::Mxfp4,
             BlockKind::Iq4Ks,
             BlockKind::Nvfp4,
+            BlockKind::Iq2Xxs,
+            BlockKind::Iq2Xs,
+            BlockKind::Iq2S,
+            BlockKind::Iq3Xxs,
+            BlockKind::Iq1S,
+            BlockKind::Iq1M,
         ] {
             let ty = super::block_type(kind);
             let file_row = super::file_row_bytes(ty, cols);

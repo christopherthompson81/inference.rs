@@ -1093,3 +1093,32 @@ dequantization (and HQQ's quantizer) on the CPU every forward on Vulkan. CUDA fi
 - Full local CI: CPU 3567/3567, CUDA 3814/3815 (that Q8K case), then the case alone passes. `--size`: .nv_fatbin
   +0.72 MiB (the two libraries, opened only for a layer of their type), FFI .text +0.43 MiB of drift from PRs since
   the baseline (#1354); baseline rewritten.
+
+## Run 44 - 2026-12-17 10:36
+
+#1317, llama.cpp's half: IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS failed at load on Vulkan (180 `error` rows in
+`vulkan-nvidia.gaps`, 30 a type).
+
+- Each type is a `<type>_int8.glsl` whose `unpack_sub` gives a 32-value sub-block as int8 words and its scales, plus
+  IQ3_S's wrappers. IQ2_XXS, IQ3_XXS and IQ1_S take one scale a sub-block; IQ2_XS, IQ2_S and IQ1_M one per 16
+  (`SPLIT_HALVES`), so like Q2_K/Q3_K/Q6_K no int8 matrix-core build (`mul_mmq_cm` asserts a scale and offset a block).
+- IQ1's +-1/8 delta: values written as 8 q +- 1, the scale / 8; exact in int8, no offset term.
+- Grids generated from `iq_tables.rs`. `mul_mmq_cm_iq1_s` needed 50176 bytes of shared memory past 49152 (IQ1's 4 KiB
+  grid over the tiles); dropped, IQ1_S prompts take the f16 matrix-core build.
+- Op matrix: all 180 rows native; errors as IQ3_S's at each path (1 row ~3.6e-3, int8 tiles 4.4e-3, f16 matrix cores
+  3e-4, experts 1 token ~9e-3). New gap entries only the 16-bit conversions every type lists (#1319). MoE expert and
+  raw-weight tests against ggml's dequantization pass for the six.
+- Break probes: IQ1_M's delta sign flipped and IQ2_S's high index bits shifted: both off at every size in the op matrix
+  (1.1-1.5 relative), and the MoE/raw tests fail on IQ2_S.
+- Speed (Vulkan kit per-kernel times, 4096 x 4096 bf16, 1 row; CUDA in parentheses): first build IQ3_XXS 19.2 (17.3),
+  IQ2_XXS 24.8 (14.8), IQ1_S 42.4 (14.8), IQ1_M 43.5 (16.0), IQ2_XS 41.3 (17.1), IQ2_S 85.1 (17.1). Time followed the
+  grid each workgroup copies to shared memory (1, 2, 4, 4, 4, 8 KiB) over 2048 workgroups of 2 rows.
+  - Grid read from the constant array instead (no shared copy): 2-5x slower (IQ2_S 197, IQ1_S 108), as IQ3_S's comment
+    warns. Reverted.
+  - IQ2 grids as 2-bit codes into {8, 25, 43} (4x smaller), expanded branchless (8 + 17 c + c / 2 a byte; IQ1's
+    8 c + 8 + delta less 16 a byte with borrows kept in-byte, checked over every code byte): IQ2_S 85 -> 29, IQ2_XS
+    41 -> 20, IQ2_XXS 25 -> 17. A first per-value loop cost the 512-row tiles ~8%; branchless, 512 rows move within
+    run noise (untouched IQ3_XXS moved 4% between runs).
+  - 8 rows a single-row matvec workgroup (one grid copy for 8): IQ1_S 41 -> 24, IQ1_M 41 -> 26, IQ2_S 29 -> 25, and the
+    existing IQ3_S 28 -> 24; IQ2_XXS/IQ2_XS/IQ3_XXS gained nothing (17 -> 19, 20 -> 21, 20 -> 18). Kept for grids of
+    2 KiB or more.
