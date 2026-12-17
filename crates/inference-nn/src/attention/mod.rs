@@ -546,14 +546,9 @@ impl Sdpa {
         // CausalFlash carries no tensor, and the eager kernels apply neither its causality nor a window themselves
         if needs_mask {
             let causal = matches!(mask, AttentionMask::CausalFlash) || do_causal;
-            // Vulkan's fused kernels hide the keys past each diagonal themselves: no dense mask to build and upload
-            if causal
-                && sdpa_params.sliding_window.is_none()
-                && let Some(out) = vulkan_flash_attn(q, k, v, None, sdpa_params, causal)?
-            {
-                return Ok(out);
-            }
-            // wider heads and windows: the paged prompt kernels, over a cache of the call's own
+            // Vulkan's fused kernels hide the keys past each diagonal themselves: no dense mask to build and upload.
+            // The paged prompt kernels, over a cache of the call's own, take wider heads and windows, and on cm2 beat
+            // the contiguous flash ones
             if causal
                 && q.device().is_vulkan()
                 && sdpa_params.softcap.is_none_or(|x| x == 1.0)
@@ -566,6 +561,12 @@ impl Sdpa {
                         window: sdpa_params.sliding_window,
                     },
                 )?
+            {
+                return Ok(out);
+            }
+            if causal
+                && sdpa_params.sliding_window.is_none()
+                && let Some(out) = vulkan_flash_attn(q, k, v, None, sdpa_params, causal)?
             {
                 return Ok(out);
             }

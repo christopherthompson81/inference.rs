@@ -855,3 +855,19 @@ a 16-bit type for a multi-query CUDA call without a custom mask, the output back
 - Speed (f16): 2048 prompt head 128 11,367 -> 1,155 us, head 256 8,747 -> 1,497 us.
 - Decision (user, 2026-12-16): f16 fattn by default, as Vulkan's F32 prompt kernels already round to f16. Full local
   CI: CPU 3565/3565, CUDA 3812/3812, Vulkan 194/194.
+
+## Run 33 - 2026-12-16 18:50
+
+Run 31's open end: paged head-128 prompts ran `paged_prefill_cm_f16` (2.8 ms at 2048, 32q/8kv) since cm2 had builds
+for heads 256 and 512 only. The head size is `CM2_HS` in `paged_prefill_cm2_main.glsl`; no head-128 build had been
+tried (nothing in the investigation docs).
+
+- Added `paged_prefill_cm2_h128{,_quant}.comp` (64 rows a workgroup, as head 256). `every_prompt_attention_build_
+  matches_its_reference` covers them over every cache (f32, f16, 2..8-bit, NVFP4) and group (1..16), windows too.
+- 2048 prompt, head 128, through the paged route (temporary cache): 1,474 (F32) / 1,545 (BF16) / 1,592 (F16) us,
+  `paged_prefill_cm2_h128` 65-71%, against `flash_attn_cm` 1,864-2,027. Paged now goes first for causal Vulkan
+  prompts; `paged_prompt_attn` declines a shape the flash kernels take unless cm2 runs it (KHR-only devices keep flash).
+- Head 64 has no cm2 build and stays on flash.
+- Op matrix: only conversion kernel names move. Full local CI: CPU 3565/3565, Vulkan 194/194, CUDA 3811/3812
+  (`llama_tiny::a_decode_riding_a_prompt_step_decodes_as_alone`, #1365's flake; 3/3 on rerun).
+- Master's metal job for #1372/#1373 passed (#1372's own was cancelled before a runner took it).

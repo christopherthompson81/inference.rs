@@ -667,7 +667,7 @@ pub(crate) struct CoopKernels {
     // f16 caches, then quantized ones
     // the f16 and quantized prompt attentions, then QSA's gathered rows over each
     // f16 and quantized prompt builds at 256, QSA's two, then the prompt builds at 512
-    paged_prefill_cm2: Option<[Pipeline; 6]>,
+    paged_prefill_cm2: Option<[Pipeline; 8]>,
     // by BlockType, where the device has int8 matrix cores (RDNA3's, or NVIDIA's for the types they win there): the
     // prompt matmul on them, and the many-route expert matmul
     mul_mmq_cm: Vec<Option<Pipeline>>,
@@ -1192,6 +1192,11 @@ impl CoopKernels {
                     shaders::PAGED_PREFILL_CM2_H512_QUANT,
                     "paged_prefill_cm2_h512_quant",
                 ),
+                (shaders::PAGED_PREFILL_CM2_H128, "paged_prefill_cm2_h128"),
+                (
+                    shaders::PAGED_PREFILL_CM2_H128_QUANT,
+                    "paged_prefill_cm2_h128_quant",
+                ),
             ] {
                 specs.push(PipelineSpec::new(
                     spirv,
@@ -1255,8 +1260,12 @@ impl CoopKernels {
                 moe_mm_cm2[ty as usize] = Some(take(4).try_into().ok().expect("four tile widths"));
             }
         }
-        let paged_prefill_cm2: Option<[Pipeline; 6]> =
-            cm2.then(|| take(6).try_into().ok().expect("six cm2 prefill pipelines"));
+        let paged_prefill_cm2: Option<[Pipeline; 8]> = cm2.then(|| {
+            take(8)
+                .try_into()
+                .ok()
+                .expect("eight cm2 prefill pipelines")
+        });
         Ok(Self {
             mul_mmc,
             mul_mmcl,
@@ -1327,15 +1336,18 @@ impl CoopKernels {
         }
     }
 
-    /// The cm2 prompt attention, where the device has it, for an f16 cache of 256-wide heads.
-    /// The cm2 prompt attention for caches of `shape`, and its (row, head) pairs a workgroup.
+    /// Whether the device has the cm2 prompt attention.
     pub(crate) fn has_paged_prefill_cm2(&self) -> bool {
         self.paged_prefill_cm2.is_some()
     }
 
+    /// The cm2 prompt attention for an f16 or quantized cache of `shape` (heads of 128, 256 or 512), and its (row, head)
+    /// pairs a workgroup.
     pub(crate) fn paged_prefill_cm2(&self, shape: ops::CacheShape) -> Option<(&Pipeline, usize)> {
-        let [f16, quant, _, _, f16_512, quant_512] = self.paged_prefill_cm2.as_ref()?;
+        let [f16, quant, _, _, f16_512, quant_512, f16_128, quant_128] =
+            self.paged_prefill_cm2.as_ref()?;
         let (f16, quant, rows) = match shape.head_size {
+            ops::PREFILL_CM2_NARROW_HEAD => (f16_128, quant_128, ops::PREFILL_CM2_ROWS),
             ops::PREFILL_CM2_HEAD => (f16, quant, ops::PREFILL_CM2_ROWS),
             ops::PREFILL_CM2_WIDE_HEAD => (f16_512, quant_512, ops::PREFILL_CM2_WIDE_ROWS),
             _ => return None,
@@ -1347,7 +1359,7 @@ impl CoopKernels {
     }
 
     pub(crate) fn qsa_rows_cm2(&self, shape: ops::CacheShape) -> Option<&Pipeline> {
-        let [_, _, f16, quant, _, _] = self.paged_prefill_cm2.as_ref()?;
+        let [_, _, f16, quant, ..] = self.paged_prefill_cm2.as_ref()?;
         if shape.head_size != ops::PREFILL_CM2_HEAD {
             return None;
         }
@@ -6448,7 +6460,7 @@ mod tests {
                 builds.extend(coop.paged_prefill.iter().map(Pipeline::name));
                 // the cm2 set's third and fourth builds are QSA's gathered rows
                 if let Some(cm2) = &coop.paged_prefill_cm2 {
-                    builds.extend([0, 1, 4, 5].map(|i| cm2[i].name()));
+                    builds.extend([0, 1, 4, 5, 6, 7].map(|i| cm2[i].name()));
                 }
             }
             let tables = Arc::new(Buffer::with_bytes(context.device(), &u32_bytes(&table))?);
