@@ -4,6 +4,8 @@
 // each head's max score, its exponentials' sum and the unnormalized value sum (`head_size + 2` floats a (batch, head,
 // chunk)), which paged_decode_reduce combines.
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 128) in;
 
@@ -59,7 +61,8 @@ const float MASKED = -1e30;
 const float ABSENT = -3e38;
 
 shared vec4 qs[MAX_Q4];
-shared vec4 tile[TILE4];
+// a key's row padded a vec4: the score pass reads a column of keys, which unpadded share one bank
+shared vec4 tile[TILE4 + MAX_TILE];
 shared float sc[MAX_SLICE * MAX_TILE];
 shared float sm[MAX_SLICE];
 shared float sl[MAX_SLICE];
@@ -75,6 +78,7 @@ void main() {
     uint h4 = pc.head4;
     uint n_heads = pc.slice;
     uint tile_keys = min(MAX_TILE, TILE4 / h4);
+    uint row = h4 + 1;
     uint start = c * pc.chunk;
     uint stop = min(pc.keys, start + pc.chunk);
     uint kv_base = (batch * pc.kv_heads + kvh) * pc.keys * h4;
@@ -94,7 +98,7 @@ void main() {
         uint n = min(tile_keys, stop - p0);
         barrier();
         for (uint i = t; i < n * h4; i += THREADS) {
-            tile[i] = load4(k[pc.k_off + kv_base + p0 * h4 + i]);
+            tile[i / h4 * row + i % h4] = load4(k[pc.k_off + kv_base + p0 * h4 + i]);
         }
         barrier();
         for (uint i = t; i < n_heads * tile_keys; i += THREADS) {
@@ -104,7 +108,7 @@ void main() {
             if (p < n) {
                 s = 0.0;
                 for (uint d = 0; d < h4; d++) {
-                    s += dot(qs[g * h4 + d], tile[p * h4 + d]);
+                    s += dot(qs[g * h4 + d], tile[p * row + d]);
                 }
                 if (pc.has_mask != 0) {
                     s += mask[pc.m_off + p0 + p];
@@ -116,24 +120,29 @@ void main() {
         barrier();
         // the values replace the keys while each head's thread turns its scores into weights
         for (uint i = t; i < n * h4; i += THREADS) {
-            tile[i] = load4(v[pc.v_off + kv_base + p0 * h4 + i]);
+            tile[i / h4 * row + i % h4] = load4(v[pc.v_off + kv_base + p0 * h4 + i]);
         }
-        if (t < n_heads) {
-            float m = sm[t];
-            float m_new = m;
-            for (uint p = 0; p < n; p++) {
-                m_new = max(m_new, sc[t * tile_keys + p]);
+        // a subgroup a head, its lanes the tile's keys
+        for (uint g = gl_SubgroupID; g < n_heads; g += gl_NumSubgroups) {
+            float m = sm[g];
+            float tile_max = ABSENT;
+            for (uint p = gl_SubgroupInvocationID; p < n; p += gl_SubgroupSize) {
+                tile_max = max(tile_max, sc[g * tile_keys + p]);
             }
-            float alpha = exp(m - m_new);
-            float l = sl[t] * alpha;
-            for (uint p = 0; p < tile_keys; p++) {
-                float e = p < n ? exp(sc[t * tile_keys + p] - m_new) : 0.0;
-                sc[t * tile_keys + p] = e;
+            float m_new = max(m, subgroupMax(tile_max));
+            float l = 0.0;
+            for (uint p = gl_SubgroupInvocationID; p < tile_keys; p += gl_SubgroupSize) {
+                float e = p < n ? exp(sc[g * tile_keys + p] - m_new) : 0.0;
+                sc[g * tile_keys + p] = e;
                 l += e;
             }
-            sm[t] = m_new;
-            sl[t] = l;
-            salpha[t] = alpha;
+            l = subgroupAdd(l);
+            if (subgroupElect()) {
+                float alpha = exp(m - m_new);
+                sm[g] = m_new;
+                sl[g] = sl[g] * alpha + l;
+                salpha[g] = alpha;
+            }
         }
         barrier();
         [[unroll]] for (uint j = 0; j < ACC; j++) {
@@ -143,7 +152,7 @@ void main() {
                 uint d = i % h4;
                 vec4 sum = acc[j] * salpha[g];
                 for (uint p = 0; p < n; p++) {
-                    sum += sc[g * tile_keys + p] * tile[p * h4 + d];
+                    sum += sc[g * tile_keys + p] * tile[p * row + d];
                 }
                 acc[j] = sum;
             }

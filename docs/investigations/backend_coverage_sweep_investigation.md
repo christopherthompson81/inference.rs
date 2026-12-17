@@ -871,3 +871,19 @@ tried (nothing in the investigation docs).
 - Op matrix: only conversion kernel names move. Full local CI: CPU 3565/3565, Vulkan 194/194, CUDA 3811/3812
   (`llama_tiny::a_decode_riding_a_prompt_step_decodes_as_alone`, #1365's flake; 3/3 on rerun).
 - Master's metal job for #1372/#1373 passed (#1372's own was cancelled before a runner took it).
+
+## Run 34 - 2026-12-16 19:17
+
+Vulkan 16-bit decode at 32K sat at 424 us (head 128) / 383 (head 256) against CUDA 257 / 244. The bound for head 128
+is ~143 us (134 MB of 16-bit K/V), and the F32 build read twice the bytes in about the same time, so the kernel was
+issue/latency bound, not bandwidth bound. Two suspects in `flash_decode_split_main.glsl`:
+
+- Score pass bank conflicts: lane `p` read `tile[p * h4 + d]`, a 512-byte stride at head 128, so a warp's 32 lanes hit
+  one bank. Rows padded a vec4: head 128 16-bit 424 -> 258, head 256 383 -> 208, F32 head 128 441 -> 347 (85% of
+  bound).
+- Serial softmax: `n_heads` threads (4 of 128 at group 4) walked a tile's scores one at a time. A subgroup a head with
+  `subgroupMax`/`subgroupAdd`: head 128 16-bit 258 -> 215, head 256 unchanged (208-210), F32 head 128 338.
+- Negative/mixed: fewer, larger chunks (`FLASH_SPLIT_WORKGROUPS` 1024 -> 512) cut head 256's reduce (209 -> 198)
+  but slowed head 128 at 32K (215 -> 234); 256 workgroups worse everywhere (head 128 285). Kept 1024.
+- Now: 32K 16-bit 215 (head 128) / 209 (head 256) vs CUDA 257 / 244; 4K 39-44 us. Full local CI: CPU 3565/3565,
+  CUDA 3812/3812, Vulkan 194/194.
