@@ -13,6 +13,25 @@ uint kit_nv_acc16_col(uint lane, uint e) {
     return (lane % 4) * 2 + (e & 1) + ((e >> 1) & 1) * 8;
 }
 
+// NVIDIA's int8 16 x k A operand (k 16 or 32; mma.m16n8k32's fragment), k / 2 elements a lane: lane l holds rows
+// l / 4 (+ 8) and columns 4 (l % 4) + 0..3 (+ 16), so a lane's 4 consecutive k bytes of a row are one packed word
+uint kit_nv_i8_a16_row(uint lane, uint e, uint k) {
+    return lane / 4 + e / (k / 4) * 8;
+}
+
+uint kit_nv_i8_a16_col(uint lane, uint e, uint k) {
+    return (lane % 4) * 4 + (e & 3) + (e >> 2) % (k / 16) * 16;
+}
+
+// the k x 16 B operand: A's layout transposed
+uint kit_nv_i8_b16_row(uint lane, uint e, uint k) {
+    return kit_nv_i8_a16_col(lane, e, k);
+}
+
+uint kit_nv_i8_b16_col(uint lane, uint e, uint k) {
+    return kit_nv_i8_a16_row(lane, e, k);
+}
+
 // fills `positions` (shared or buffer ints) with each place's row * cols + col, `count` places, `threads` invocations
 // from `first`; a fragment loaded from it row-major (stride: the row's cols) holds its own positions
 #define KIT_FILL_POSITIONS(positions, first, threads, count) \

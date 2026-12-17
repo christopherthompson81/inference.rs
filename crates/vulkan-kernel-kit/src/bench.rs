@@ -1738,8 +1738,8 @@ mod tests {
 
     // every shape the driver lists multiplies correctly through the check (its ground truth), then candidates it does
     // not list are tried: Ampere's int8 MMA takes k = 16, which NVIDIA's Vulkan driver lists only at k = 32
-    // every listed subgroup shape's fragments hold each place once; NVIDIA's 16 x 16 int32 accumulator is the layout
-    // kit_matrix_layout.glsl pins (kit_nv_acc16_row/col)
+    // every listed subgroup shape's fragments hold each place once; NVIDIA's 16 x 16 int32 accumulator and int8 operands
+    // are the layouts kit_matrix_layout.glsl pins (kit_nv_acc16_*, kit_nv_i8_a16_*, kit_nv_i8_b16_*)
     #[test]
     fn matrix_layouts_cover_their_fragments() -> Result<()> {
         const NVIDIA: u32 = 0x10de;
@@ -1812,6 +1812,22 @@ mod tests {
                         })
                         .collect();
                     assert_eq!(elements, &pinned, "{name} lane {lane}");
+                }
+                // kit_nv_i8_a16_row/col, and B as their transpose
+                let k = p.k;
+                for (lane, (a, b)) in layout.a.iter().zip(&layout.b).enumerate() {
+                    let lane = lane as u32;
+                    let pinned: Vec<(u32, u32)> = (0..k / 2)
+                        .map(|e| {
+                            (
+                                lane / 4 + e / (k / 4) * 8,
+                                (lane % 4) * 4 + (e & 3) + (e >> 2) % (k / 16) * 16,
+                            )
+                        })
+                        .collect();
+                    let transposed: Vec<(u32, u32)> = pinned.iter().map(|&(r, c)| (c, r)).collect();
+                    assert_eq!(a, &pinned, "{name} A lane {lane}");
+                    assert_eq!(b, &transposed, "{name} B lane {lane}");
                 }
             }
             read += 1;

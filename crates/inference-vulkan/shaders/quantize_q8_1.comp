@@ -3,7 +3,7 @@
 // q = round(x / d) with d = max |x| / 127, and (d, d * sum q) for its scale and the offset a weight type's needs.
 // 8 lanes take a block, 4 values each, its max and sum clustered over them (q8_cluster.glsl, as the fused norms do):
 // a thread a block walked its 32 values three times over, a chain a decode row's few workgroups waited on. With X_BF16
-// x holds bf16 values (x_base counts them).
+// x holds bf16 values (x_base counts them); with TC_LAYOUT the blocks go in mma fragment order (tc_layout.glsl).
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_GOOGLE_include_directive : require
@@ -11,11 +11,15 @@
 
 layout(local_size_x = 64) in;
 
-layout(constant_id = 0) const bool X_BF16 = false;
+// bit 0: x is bf16; bit 1: fragment order
+layout(constant_id = 0) const uint MODE = 0;
+const bool X_BF16 = (MODE & 1u) != 0u;
+const bool TC_LAYOUT = (MODE & 2u) != 0u;
 
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
 layout(std430, binding = 1) writeonly buffer Q { uint q[]; };
+layout(std430, binding = 1) writeonly buffer Q16 { uint16_t q16[]; };
 layout(std430, binding = 2) writeonly buffer S { vec2 s[]; };
 
 layout(push_constant) uniform PushConstants {
@@ -23,7 +27,8 @@ layout(push_constant) uniform PushConstants {
     uint x_base;
     // where (d, d * sum q) start in their buffer, in vec2s
     uint s_off;
-    // where each block's residual (x less its int8 value, as a block of its own) goes, in blocks; 0 for none
+    // where each block's residual (x less its int8 value, as a block of its own) goes, in blocks; 0 for none; with
+    // TC_LAYOUT a row's blocks
     uint residual;
 } pc;
 
@@ -31,6 +36,7 @@ const uint QK = 32;
 const uint BLOCK_LANES = 8;
 
 #include "q8_cluster.glsl"
+#include "tc_layout.glsl"
 
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -48,6 +54,18 @@ void main() {
     vec2 ds;
     vec4 rest;
     uint word = q8_cluster(v, ds, rest);
+    if (TC_LAYOUT) {
+        uint row = i / pc.residual;
+        uint at = (i % pc.residual) * TC_BLOCK_WORDS;
+        q[at + tc_word(row, lane)] = word;
+        int sum = subgroupClusteredAdd(bitfieldExtract(int(word), 0, 8) + bitfieldExtract(int(word), 8, 8)
+            + bitfieldExtract(int(word), 16, 8) + bitfieldExtract(int(word), 24, 8), BLOCK_LANES);
+        if (lane == 0) {
+            q[at + tc_scale_word(row)] = floatBitsToUint(ds.x);
+            q16[2 * (at + tc_sums_word(row)) + row % 2] = uint16_t(sum);
+        }
+        return;
+    }
     q[i * BLOCK_LANES + lane] = word;
     if (lane == 0) {
         s[pc.s_off + i] = ds;

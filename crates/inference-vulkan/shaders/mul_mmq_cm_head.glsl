@@ -15,7 +15,11 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 
-layout(local_size_x = 256) in;
+// the workgroup's threads: 8 subgroups, or fewer for a narrow tile (the decode builds' few tokens)
+#ifndef MMQ_THREADS
+#define MMQ_THREADS 256
+#endif
+layout(local_size_x = MMQ_THREADS) in;
 
 layout(std430, binding = 0) readonly buffer W { uint16_t w[]; };
 // the same weights as words, for the tile rows read whole (RAW_A)
