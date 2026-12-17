@@ -33,13 +33,13 @@ pub use map::{CMP_WORD, CmpOperands, Half, MAX_DIMS, Map, MapOp, Operand, Where}
 pub use ops::{
     AddRmsNorm, At, BiasedDecode, CacheShape, Conv2d, ConvStep, CopyRows, DepthMix, ExactSecond,
     FlashAttn, GatedRmsNorm, GdnRecurrence, HYPER_INJECT_NORM_MAX_HIDDEN, HadamardHalves, Hyper,
-    HyperInjectNorm, HyperOp, KvDequantF16, MOE_SKIP_ROUTE, MOE_TILED_MIN_SLOTS, MatMul,
+    HyperInjectNorm, HyperOp, Kda, KvDequantF16, MOE_SKIP_ROUTE, MOE_TILED_MIN_SLOTS, MatMul,
     MatOperand, MatVecExact, MoeCombine, MoeHostStack, MoeMatVec, NVFP4_BITS, OFFLOAD_MAX_VICTIMS,
     OffloadRoute, PagedDecode, PagedPrefill, PagedRowsWrite, PagedWrite, Penalize, QkvNormRope,
     QsaCacheInvalidate, QsaCachePhase, QsaCachePlan, QsaDecodePlan, QsaGather, QsaGatherCached,
     QsaKeepBits, QsaRowsAttention, QsaScores, QsaSelectCells, QsaSelectSegments, RankedDraw,
     RankedTopK, RelPosAttn, Rope, RopeRows, Router, RouterFn, RowNorm, RowNormMode, RowOp, Rows,
-    ScanStep, Select, ShortConvStep,
+    SCAN_CHUNKED_STATE, SCAN_MAX_STATE, ScanStep, Select, ShortConvStep,
 };
 pub use vulkan_kernel_kit as kit;
 pub use vulkan_kernel_kit::{

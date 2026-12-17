@@ -372,6 +372,36 @@ impl VulkanStorage {
         Ok(out)
     }
 
+    // `op` over u32 operands as integers, `params` affine's whole factors
+    fn map_u32(
+        &self,
+        op: MapOp,
+        l: &Layout,
+        rhs: Option<(&Self, &Layout)>,
+        params: [u32; 2],
+    ) -> Result<Self> {
+        let dims = l.shape().dims();
+        let out = self.empty(l.shape().elem_count(), DType::U32)?;
+        let strides = contiguous_strides(dims);
+        let map = Map {
+            op,
+            dims,
+            a: self.operand(l),
+            b: rhs.map(|(rhs, rhs_l)| rhs.operand(rhs_l)),
+            out: Operand {
+                buffer: &out.buffer,
+                offset: 0,
+                strides: &strides,
+            },
+            params: [0.0; 2],
+        };
+        self.device
+            .context
+            .record(|r| r.map_u32(&map, params))
+            .map_err(vk_err)?;
+        Ok(out)
+    }
+
     // copies `src_l`'s elements of `self` into `dst` from `dst_offset`, at `dst_strides`, as 32- or 16-bit words
     fn copy_words(
         &self,
@@ -1075,6 +1105,78 @@ pub(crate) fn gdn_recurrence(
     Ok(Some((tensor_of(out, (batch, seq, v_heads, head_v)), state)))
 }
 
+pub(crate) fn kda(op: &crate::vulkan::Kda<'_>) -> Result<Option<Tensor>> {
+    let (batch, seq, hidden) = op.q.dims3()?;
+    let act = op.q.dtype();
+    let half = half_of(act);
+    if !inference_vulkan::Kda::supports(op.head)
+        || hidden != op.heads * op.head
+        || !(half.is_some() || act == DType::F32)
+        || op.state.dtype() != DType::F32
+        || !op.state.is_contiguous()
+    {
+        return Ok(None);
+    }
+    let same = |t: &Tensor| t.to_dtype(act)?.contiguous();
+    let [q, k, v, f, gate, b] = [op.q, op.k, op.v, op.f, op.gate, op.b].map(same);
+    let [q, k, v, f, gate, b] = [q?, k?, v?, f?, gate?, b?];
+    // the vectors are read from their buffers' start
+    let from_start = |t: &Tensor| -> Result<Tensor> {
+        let t = t.to_dtype(DType::F32)?.flatten_all()?.contiguous()?;
+        if t.layout().start_offset() == 0 {
+            Ok(t)
+        } else {
+            t.copy()
+        }
+    };
+    let [dt_bias, a_log, norm_w] = [op.dt_bias, op.a_log, op.norm_w].map(from_start);
+    let [dt_bias, a_log, norm_w] = [dt_bias?, a_log?, norm_w?];
+    let slots = op
+        .slots
+        .map(|s| s.to_dtype(DType::U32)?.contiguous())
+        .transpose()?;
+    let inputs = [&q, &k, &v, &f, &gate, &b].map(|t| bound(t, act));
+    let [qb, kb, vb, fb, gb, bb] = inputs;
+    let inputs = [qb?, kb?, vb?, fb?, gb?, bb?];
+    let [dt_bias, a_log, norm_w] = [&dt_bias, &a_log, &norm_w].map(|t| bound(t, DType::F32));
+    let [dt_bias, a_log, norm_w] = [dt_bias?, a_log?, norm_w?];
+    let slots = slots.as_ref().map(|s| bound(s, DType::U32)).transpose()?;
+    let state = bound(op.state, DType::F32)?;
+    let device = op.q.device().as_vulkan_device()?.clone();
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(batch * seq * hidden * act.size_in_bytes()))?),
+        device: device.clone(),
+        count: batch * seq * hidden,
+        dtype: act,
+    };
+    device
+        .context
+        .record(|r| {
+            r.kda(&inference_vulkan::Kda {
+                batch,
+                seq,
+                heads: op.heads,
+                head: op.head,
+                inputs: [0, 1, 2, 3, 4, 5].map(|i| (&inputs[i].0, inputs[i].1)),
+                dt_bias: &dt_bias.0,
+                a_log: &a_log.0,
+                norm_w: &norm_w.0,
+                slots: slots.as_ref().map(|s| (&s.0, s.1)),
+                state: (&state.0, state.1),
+                out: &out.buffer,
+                half,
+                norm_eps: op.norm_eps,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, (batch, seq, hidden))))
+}
+
+const _: () = assert!(
+    crate::vulkan::SCAN_STEP_MAX_STATE == inference_vulkan::SCAN_MAX_STATE
+        && crate::vulkan::SCAN_CHUNKED_STATE == inference_vulkan::SCAN_CHUNKED_STATE
+);
+
 pub(crate) fn ssm_scan_step(step: &crate::vulkan::ScanStep<'_>) -> Result<Tensor> {
     let unified = step.x.device().as_vulkan_device()?.context.is_unified();
     let chunked = !unified || step.x.dim(1)? >= UNIFIED_CHUNKED_SCAN_MIN_SEQ;
@@ -1109,7 +1211,7 @@ fn scan_step(step: &crate::vulkan::ScanStep<'_>, chunked: bool) -> Result<Tensor
         dtype: f32,
     };
     let scratch = inference_vulkan::ScanStep::chunked_scratch_bytes(batch, seq, heads, head_dim)
-        .filter(|_| chunked)
+        .filter(|_| chunked && state == inference_vulkan::SCAN_CHUNKED_STATE)
         .map(|bytes| device.buffer(bytes).map(Arc::new))
         .transpose()?;
     device
@@ -4390,6 +4492,22 @@ impl BackendStorage for VulkanStorage {
             self.copy_words(&Layout::contiguous(self.count), &out, 0, &[1])?;
             return Ok(out);
         }
+        // bytes (u8, the fp8s) copy as the whole words their buffer is allocated in
+        let words = (self.count * self.dtype.size_in_bytes()).div_ceil(CMP_WORD);
+        if self.buffer.len() >= words * CMP_WORD {
+            let as_words = VulkanStorage {
+                buffer: self.buffer.clone(),
+                device: self.device.clone(),
+                count: words,
+                dtype: DType::U32,
+            };
+            let out = as_words.try_clone(&Layout::contiguous(words))?;
+            return Ok(VulkanStorage {
+                count: self.count,
+                dtype: self.dtype,
+                ..out
+            });
+        }
         on_cpu!(self, "try_clone", |cpu| Ok::<_, crate::Error>(cpu))
     }
 
@@ -4408,6 +4526,13 @@ impl BackendStorage for VulkanStorage {
     fn affine(&self, l: &Layout, mul: f64, add: f64) -> Result<Self> {
         if self.native(l) {
             return self.map_f32(MapOp::Affine, l, None, [mul as f32, add as f32]);
+        }
+        let whole =
+            |v: f64| (v >= 0.0 && v.fract() == 0.0 && v <= f64::from(u32::MAX)).then_some(v as u32);
+        if let (DType::U32, Some(mul), Some(add)) = (self.dtype, whole(mul), whole(add))
+            && l.shape().rank() <= MAX_DIMS
+        {
+            return self.map_u32(MapOp::Affine, l, None, [mul, add]);
         }
         on_cpu!(self, "affine", |cpu| cpu.affine(l, mul, add))
     }
@@ -4666,6 +4791,14 @@ impl BackendStorage for VulkanStorage {
     fn binary_impl<B: BinaryOpT>(&self, rhs: &Self, l: &Layout, rhs_l: &Layout) -> Result<Self> {
         if let Some(op) = binary_op(B::NAME).filter(|_| self.native(l) && rhs.dtype == self.dtype) {
             return self.map_f32(op, l, Some((rhs, rhs_l)), [0.0; 2]);
+        }
+        if let Some(op) = binary_op(B::NAME).filter(|&op| {
+            op != MapOp::Div
+                && self.dtype == DType::U32
+                && rhs.dtype == DType::U32
+                && l.shape().rank() <= MAX_DIMS
+        }) {
+            return self.map_u32(op, l, Some((rhs, rhs_l)), [0; 2]);
         }
         on_cpu!(self, B::NAME, |cpu, rhs| cpu
             .binary_impl::<B>(&rhs, l, rhs_l))
@@ -6794,17 +6927,23 @@ mod tests {
         Ok(())
     }
 
-    // the scan against its formula over 128-state rows and 3 steps, one batch row advancing pool row 1 and one padding row
+    // the scan against its formula over 3 steps of a Mamba-2 hybrid's narrowest, the chunked scan's and the widest
+    // state rows, one batch row advancing pool row 1 and one padding row
     #[test]
     fn a_vulkan_scan_step_advances_its_pool_rows() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
-        let (seq, heads, head_dim, groups, state) = (
-            3usize,
-            4usize,
-            8usize,
-            2usize,
-            crate::vulkan::SCAN_STEP_STATE,
-        );
+        for state in [
+            16,
+            crate::vulkan::SCAN_CHUNKED_STATE,
+            crate::vulkan::SCAN_STEP_MAX_STATE,
+        ] {
+            scan_step_advances_pool_rows(&vk, state)?;
+        }
+        Ok(())
+    }
+
+    fn scan_step_advances_pool_rows(vk: &Device, state: usize) -> Result<()> {
+        let (seq, heads, head_dim, groups) = (3usize, 4usize, 8usize, 2usize);
         let r = |shape: &[usize]| Tensor::randn(0f32, 0.5, shape, &Device::Cpu);
         let (x, dt, b, c) = (
             r(&[2, seq, heads, head_dim])?,
@@ -6814,9 +6953,9 @@ mod tests {
         );
         let (a, d, dt_bias) = ((r(&[heads])?.abs()? * -1.)?, r(&[heads])?, r(&[heads])?);
         let pool = r(&[3, heads, head_dim, state])?;
-        let vpool = pool.to_device(&vk)?;
-        let slots = Tensor::new(&[1u32, u32::MAX], &Device::Cpu)?.to_device(&vk)?;
-        let on = |t: &Tensor| t.to_device(&vk);
+        let vpool = pool.to_device(vk)?;
+        let slots = Tensor::new(&[1u32, u32::MAX], &Device::Cpu)?.to_device(vk)?;
+        let on = |t: &Tensor| t.to_device(vk);
         let got = crate::vulkan::ssm_scan_step(&crate::vulkan::ScanStep {
             x: &on(&x)?,
             dt: &on(&dt)?,
@@ -7567,7 +7706,7 @@ mod tests {
             4usize,
             80usize,
             2usize,
-            crate::vulkan::SCAN_STEP_STATE,
+            crate::vulkan::SCAN_CHUNKED_STATE,
         );
         let r = |shape: &[usize]| Tensor::randn(0f32, 0.5, shape, &vk);
         let (x, dt, b, c) = (
@@ -7618,7 +7757,7 @@ mod tests {
     fn prompt_scan_time() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let (heads, head_dim, groups, state) =
-            (64usize, 64usize, 8usize, crate::vulkan::SCAN_STEP_STATE);
+            (64usize, 64usize, 8usize, crate::vulkan::SCAN_CHUNKED_STATE);
         for (seq, chunked) in [128usize, 512, 1024, 2048, 3072, 4096]
             .into_iter()
             .flat_map(|seq| [(seq, false), (seq, true)])

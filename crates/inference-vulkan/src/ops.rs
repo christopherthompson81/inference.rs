@@ -2022,6 +2022,10 @@ pub(crate) const QKV_NORM_ROPE_BINDINGS: usize = 12;
 pub(crate) const QKV_NORM_ROPE_PUSH_BYTES: u32 = 20 * 4;
 const QKV_NORM_ROPE_MAX_HEAD: usize = 512;
 pub(crate) const GDN_BINDINGS: usize = 8;
+pub(crate) const KDA_BINDINGS: usize = 12;
+pub(crate) const KDA_PUSH_BYTES: u32 = 13 * 4;
+// kda.comp's threads, a value column each
+const KDA_MAX_HEAD: usize = 128;
 pub(crate) const GDN_PUSH_BYTES: u32 = 14 * 4;
 // gdn_recurrence.comp's threads, a value column each, and the key rows a thread's registers hold
 const GDN_MAX_HEAD: usize = 128;
@@ -2040,9 +2044,13 @@ pub(crate) const GDN_SCAN_BINDINGS: usize = 6;
 pub(crate) const GDN_SCAN_PUSH_BYTES: u32 = 5 * 4;
 // value columns a GDN recurrence workgroup takes (gdn_recurrence.comp's COLS)
 const GDN_COLS: usize = 8;
-// the scan step's lanes a state row and states a lane, and the rows a 256-thread workgroup takes
+// the scan step's lanes a state row and most states a lane, and the rows a 256-thread workgroup takes
 const SCAN_LANES: usize = 32;
-const SCAN_VEC: usize = 4;
+const SCAN_MAX_VEC: usize = 8;
+/// The most states a scan step's rows take.
+pub const SCAN_MAX_STATE: usize = SCAN_LANES * SCAN_MAX_VEC;
+/// The states the chunked prompt scan (ssd_head.glsl's STATE) takes.
+pub const SCAN_CHUNKED_STATE: usize = 128;
 const SCAN_ROWS_PER_GROUP: usize = 256 / SCAN_LANES;
 pub(crate) const SSD_BINDINGS: usize = 11;
 // the chunked scan's positions a chunk, threads a state-pass workgroup and widest head (ssd_head.glsl's)
@@ -2203,6 +2211,35 @@ pub struct GdnRecurrence<'a> {
     pub bf16: bool,
 }
 
+/// Kimi Delta Attention's recurrence and output norm over `batch` sequences of `seq` tokens (kda.comp): q, k, v, f,
+/// gate `(batch, seq, heads * head)` and b `(batch, seq, heads)` in the activations' type, dt_bias `(heads * head)`,
+/// a_log `(heads)` and norm_w `(head)` f32 from their buffers' start, the state f32 `(rows, heads, head, head)`
+/// advanced in place, each sequence's row from `slots` (u32s) or its own index; `head` 64 or 128.
+pub struct Kda<'a> {
+    pub batch: usize,
+    pub seq: usize,
+    pub heads: usize,
+    pub head: usize,
+    /// q, k, v, f, gate and b
+    pub inputs: [At<'a>; 6],
+    pub dt_bias: &'a Arc<Buffer>,
+    pub a_log: &'a Arc<Buffer>,
+    pub norm_w: &'a Arc<Buffer>,
+    pub slots: Option<At<'a>>,
+    pub state: At<'a>,
+    pub out: &'a Arc<Buffer>,
+    /// the activations' 16-bit float type, f32 without one
+    pub half: Option<Half>,
+    pub norm_eps: f32,
+}
+
+impl Kda<'_> {
+    /// Whether kda.comp takes heads `head` wide.
+    pub fn supports(head: usize) -> bool {
+        matches!(head, 64 | KDA_MAX_HEAD)
+    }
+}
+
 /// Where a RoPE row's cos/sin come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RopeRows {
@@ -2280,7 +2317,7 @@ impl ScanStep<'_> {
             return None;
         }
         let chunks = seq.div_ceil(SSD_CHUNK);
-        let bytes = batch * chunks * heads * (SSD_CHUNK + head_dim * SCAN_LANES * SCAN_VEC) * 4;
+        let bytes = batch * chunks * heads * (SSD_CHUNK + head_dim * SCAN_CHUNKED_STATE) * 4;
         (bytes as u64 <= crate::kit::MAX_BINDING_BYTES).then_some(bytes)
     }
 }
@@ -2821,10 +2858,61 @@ impl Recorder<'_> {
         Ok(())
     }
 
+    pub fn kda(&self, op: &Kda<'_>) -> Result<()> {
+        if !Kda::supports(op.head) {
+            return Err(Error::Invalid(format!(
+                "a KDA recurrence over heads of {}",
+                op.head
+            )));
+        }
+        if op.batch == 0 || op.seq == 0 {
+            return Ok(());
+        }
+        let [q, k, v, f, gate, b] = op.inputs;
+        let slots = op.slots.unwrap_or(op.state);
+        let mut bytes = words(&[
+            op.seq,
+            op.heads,
+            op.head,
+            q.1,
+            k.1,
+            v.1,
+            f.1,
+            gate.1,
+            b.1,
+            op.state.1,
+            slots.1,
+            usize::from(op.slots.is_some()),
+        ])?;
+        bytes.extend_from_slice(&op.norm_eps.to_bits().to_le_bytes());
+        let buffers = [
+            q.0, k.0, v.0, f.0, gate.0, b.0, op.dt_bias, op.a_log, op.norm_w, slots.0, op.state.0,
+            op.out,
+        ];
+        let kernels = &self.context.kernels;
+        let pipeline = match op.half {
+            None => &kernels.kda,
+            Some(Half::Bf16) => &kernels.kda_bf16,
+            Some(Half::F16) => &kernels.kda_f16,
+        };
+        pipeline.dispatch(
+            self,
+            &buffers.map(|b| b.buffer),
+            &bytes,
+            [(op.batch * op.heads) as u32, 1, 1],
+        );
+        self.add_work((4 * op.batch * op.seq * op.heads * op.head * op.head) as u64);
+        for buffer in buffers {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
     pub fn ssm_scan_step(&self, op: &ScanStep<'_>) -> Result<()> {
         if op.groups == 0
             || !op.heads.is_multiple_of(op.groups)
-            || op.state != SCAN_LANES * SCAN_VEC
+            || op.state == 0
+            || op.state > SCAN_MAX_STATE
         {
             return Err(Error::Invalid(format!(
                 "{} heads over {} groups of {} states",
@@ -2842,7 +2930,10 @@ impl Recorder<'_> {
             op.x.0, op.dt.0, op.a, op.b.0, op.c.0, op.d, op.dt_bias, op.pool.0, op.slots.0, op.out,
         ];
         let chunked = ScanStep::chunked_scratch_bytes(op.batch, op.seq, op.heads, op.head_dim);
-        if let (Some(scratch), Some(bytes_needed)) = (op.scratch, chunked) {
+        if let (Some(scratch), Some(bytes_needed)) = (
+            op.scratch.filter(|_| op.state == SCAN_CHUNKED_STATE),
+            chunked,
+        ) {
             if scratch.len() < bytes_needed {
                 return Err(Error::Invalid(format!(
                     "a chunked scan's {bytes_needed} bytes of scratch in {}",
@@ -2877,7 +2968,14 @@ impl Recorder<'_> {
         }
         let groups = (op.batch * op.heads * op.head_dim).div_ceil(SCAN_ROWS_PER_GROUP);
         let groups_x = grid_x(groups).max(1);
-        self.context.kernels.ssm_scan_step.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = match op.state.div_ceil(SCAN_LANES) {
+            1 => &kernels.ssm_scan_step_1,
+            2 => &kernels.ssm_scan_step_2,
+            3 | 4 => &kernels.ssm_scan_step_4,
+            _ => &kernels.ssm_scan_step_8,
+        };
+        pipeline.dispatch(
             self,
             &buffers.map(|b| b.buffer),
             &bytes,

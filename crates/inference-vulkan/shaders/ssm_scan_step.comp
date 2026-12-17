@@ -2,7 +2,8 @@
 // `seq` steps of Mamba-2's selective scan on a state pool, in place: batch row b advances the pool's row slots[b]
 // (pool f32 (rows, heads, head_dim, state)): dt = clamp(softplus(dt + dt_bias)), state = state * exp(dt * a) + dt * x * B,
 // y = state . C + d * x. A cluster of LANES lanes a (b, head, p) state row, each lane VEC consecutive states of it, so a
-// row's reads coalesce; the cluster sums its lanes' dots. `state` is LANES * VEC; a slot past i32::MAX scores 0.
+// row's reads coalesce; the cluster sums its lanes' dots. `state` is at most LANES * VEC; a slot past i32::MAX scores 0.
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_clustered : require
 
 layout(local_size_x = 256) in;
@@ -37,7 +38,8 @@ layout(push_constant) uniform PushConstants {
 
 const uint PAD_SLOT = 0x7fffffffu;
 const uint LANES = 32;
-const uint VEC = 4;
+// a lane's states, the fewest of 1, 2, 4 and 8 that cover a row
+layout(constant_id = 0) const uint VEC = 4;
 
 void main() {
     uint rows_per_group = gl_WorkGroupSize.x / LANES;
@@ -63,8 +65,9 @@ void main() {
         uint g_head = h / (pc.heads / pc.groups);
         uint row = pc.pool_off + ((slot * pc.heads + h) * pc.head_dim + p) * pc.state;
         float st[VEC];
-        for (uint j = 0; j < VEC; j++) {
-            st[j] = pool[row + lane * VEC + j];
+        [[unroll]] for (uint j = 0; j < VEC; j++) {
+            uint n = lane * VEC + j;
+            st[j] = n < pc.state ? pool[row + n] : 0.0;
         }
         for (uint t = 0; t < pc.seq; t++) {
             uint step = (b * pc.seq + t) * pc.heads + h;
@@ -76,18 +79,23 @@ void main() {
             float dtx = dt_t * xv;
             uint g = ((b * pc.seq + t) * pc.groups + g_head) * pc.state;
             float acc = 0.0;
-            for (uint j = 0; j < VEC; j++) {
+            [[unroll]] for (uint j = 0; j < VEC; j++) {
                 uint n = lane * VEC + j;
-                st[j] = st[j] * decay + dtx * bm[pc.b_off + g + n];
-                acc += st[j] * cm[pc.c_off + g + n];
+                if (n < pc.state) {
+                    st[j] = st[j] * decay + dtx * bm[pc.b_off + g + n];
+                    acc += st[j] * cm[pc.c_off + g + n];
+                }
             }
             acc = subgroupClusteredAdd(acc, LANES);
             if (lane == 0) {
                 y[step * pc.head_dim + p] = acc + d[h] * xv;
             }
         }
-        for (uint j = 0; j < VEC; j++) {
-            pool[row + lane * VEC + j] = st[j];
+        [[unroll]] for (uint j = 0; j < VEC; j++) {
+            uint n = lane * VEC + j;
+            if (n < pc.state) {
+                pool[row + n] = st[j];
+            }
         }
     }
 }

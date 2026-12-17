@@ -1,0 +1,167 @@
+#version 450
+// Kimi Delta Attention's recurrence with its output norm, as nn's kda.cu: a workgroup a (sequence, head), thread j a
+// value column holding S[:, j] (state (rows, heads, key i, value j)). Per token:
+//   q, k L2-normed over the head (x / sqrt(sum x^2 + eps)), q times head^-0.5
+//   w_i = exp(-exp(a_log[h]) softplus(f_i + dt_bias_i)), beta = sigmoid(b)
+//   S_ij = S_ij w_i, S_ij += k_i beta (v_j - sum_i k_i S_ij)
+//   y_j = sum_i q_i S_ij, out_j = rmsnorm(y)_j norm_w_j sigmoid(gate_j)
+// Keys and values share the head width, 64 or 128; a 64-wide head leaves half the threads idle.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
+
+layout(local_size_x = 128) in;
+
+// the activations' type: 0 f32, 1 bf16, 2 f16 (the state and the f32 vectors f32 either way)
+layout(constant_id = 0) const uint ACT = 0;
+
+// q, k, v, f, gate and b, each in the activations' type
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { float k[]; };
+layout(std430, binding = 2) readonly buffer V { float v[]; };
+layout(std430, binding = 3) readonly buffer F { float f[]; };
+layout(std430, binding = 4) readonly buffer Gate { float gate[]; };
+layout(std430, binding = 5) readonly buffer B { float b[]; };
+layout(std430, binding = 0) readonly buffer Q16 { uint16_t q16[]; };
+layout(std430, binding = 1) readonly buffer K16 { uint16_t k16[]; };
+layout(std430, binding = 2) readonly buffer V16 { uint16_t v16[]; };
+layout(std430, binding = 3) readonly buffer F16 { uint16_t f16[]; };
+layout(std430, binding = 4) readonly buffer Gate16 { uint16_t gate16[]; };
+layout(std430, binding = 5) readonly buffer B16 { uint16_t b16[]; };
+layout(std430, binding = 6) readonly buffer DtBias { float dt_bias_v[]; };
+layout(std430, binding = 7) readonly buffer ALog { float a_log_v[]; };
+layout(std430, binding = 8) readonly buffer NormW { float norm_w_v[]; };
+layout(std430, binding = 9) readonly buffer Slots { uint slots[]; };
+layout(std430, binding = 10) buffer State { float state[]; };
+layout(std430, binding = 11) writeonly buffer Out { float o[]; };
+layout(std430, binding = 11) writeonly buffer Out16 { uint16_t o16[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint seq;
+    uint heads;
+    uint head;
+    // where q, k, v, f, gate and b start in their buffers (b's rows heads wide, the others heads * head)
+    uint q_off;
+    uint k_off;
+    uint v_off;
+    uint f_off;
+    uint gate_off;
+    uint b_off;
+    // dt_bias (heads * head), a_log (heads) and norm_w (head) start at their buffers' start
+    uint state_off;
+    uint slots_off;
+    // 1: slots name each sequence's state row, else row = sequence
+    uint use_slots;
+    float norm_eps;
+} pc;
+
+const uint MAX_HEAD = 128;
+// fla's L2 norm adds this under the square root
+const float L2_EPS = 1e-6;
+// softplus is the identity past this, as torch and fla take it
+const float SOFTPLUS_THRESHOLD = 20.0;
+// enough for the smallest subgroups 128 threads split into
+const uint MAX_SUBGROUPS = 32;
+
+shared float s_q[MAX_HEAD];
+shared float s_k[MAX_HEAD];
+shared float s_w[MAX_HEAD];
+shared float red[MAX_SUBGROUPS];
+
+float widen(uint h) {
+    return ACT == 1 ? bf16_bits_to_f32(h) : unpackHalf2x16(h).x;
+}
+
+#define LD(buf, buf16, i) (ACT == 0 ? buf[i] : widen(uint(buf16[i])))
+
+// the workgroup's sum of `v`, on every thread
+float head_sum(float v) {
+    float part = subgroupAdd(v);
+    barrier();
+    if (subgroupElect()) {
+        red[gl_SubgroupID] = part;
+    }
+    barrier();
+    float sum = 0.0;
+    for (uint w = 0; w < gl_NumSubgroups; w++) {
+        sum += red[w];
+    }
+    return sum;
+}
+
+void main() {
+    uint j = gl_LocalInvocationID.x;
+    uint batch = gl_WorkGroupID.x / pc.heads;
+    uint h = gl_WorkGroupID.x % pc.heads;
+    uint n = pc.head;
+    bool live = j < n;
+    uint hidden = pc.heads * n;
+    uint c = h * n + j;
+    uint row = pc.use_slots != 0u ? slots[pc.slots_off + batch] : batch;
+    float dt_bias = live ? dt_bias_v[c] : 0.0;
+    float rate = exp(a_log_v[h]);
+    float norm_w = live ? norm_w_v[j] : 0.0;
+    float scale = inversesqrt(float(n));
+
+    uint column = pc.state_off + (row * pc.heads + h) * n * n + j;
+    float s[MAX_HEAD];
+    [[unroll]] for (uint i = 0; i < MAX_HEAD; i++) {
+        s[i] = live && i < n ? state[column + i * n] : 0.0;
+    }
+
+    for (uint t = 0; t < pc.seq; t++) {
+        uint token = batch * pc.seq + t;
+        uint at = token * hidden + c;
+        float qj = live ? LD(q, q16, pc.q_off + at) : 0.0;
+        float kj = live ? LD(k, k16, pc.k_off + at) : 0.0;
+        float q_norm = sqrt(head_sum(qj * qj) + L2_EPS);
+        float k_norm = sqrt(head_sum(kj * kj) + L2_EPS);
+        float fj = live ? LD(f, f16, pc.f_off + at) + dt_bias : 0.0;
+        float softplus = fj > SOFTPLUS_THRESHOLD ? fj : log(1.0 + exp(fj));
+        if (live) {
+            s_q[j] = qj / q_norm * scale;
+            s_k[j] = kj / k_norm;
+            s_w[j] = exp(-rate * softplus);
+        }
+        barrier();
+        float beta = 1.0 / (1.0 + exp(-LD(b, b16, pc.b_off + token * pc.heads + h)));
+        float kv = 0.0;
+        [[unroll]] for (uint i = 0; i < MAX_HEAD; i++) {
+            if (i < n) {
+                s[i] *= s_w[i];
+                kv += s_k[i] * s[i];
+            }
+        }
+        float delta = beta * ((live ? LD(v, v16, pc.v_off + at) : 0.0) - kv);
+        float y = 0.0;
+        [[unroll]] for (uint i = 0; i < MAX_HEAD; i++) {
+            if (i < n) {
+                s[i] += s_k[i] * delta;
+                y += s_q[i] * s[i];
+            }
+        }
+        float y_live = live ? y : 0.0;
+        float mean_sq = head_sum(y_live * y_live) / float(n);
+        if (live) {
+            float g = LD(gate, gate16, pc.gate_off + at);
+            float r = y * inversesqrt(mean_sq + pc.norm_eps) * norm_w / (1.0 + exp(-g));
+            if (ACT == 1) {
+                o16[at] = uint16_t(f32_to_bf16_bits(r));
+            } else if (ACT == 2) {
+                o16[at] = uint16_t(packHalf2x16(vec2(r, 0.0)) & 0xffffu);
+            } else {
+                o[at] = r;
+            }
+        }
+    }
+    if (live) {
+        [[unroll]] for (uint i = 0; i < MAX_HEAD; i++) {
+            if (i < n) {
+                state[column + i * n] = s[i];
+            }
+        }
+    }
+}

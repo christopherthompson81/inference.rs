@@ -1277,3 +1277,26 @@ Q4_K would have taken a 2-byte offset the word loads misread).
   24.5 (-1.0), IQ4_XS 25.4 (level), IQ4_KS 27.7 (+1.6), Q4_0 31.3 (+7.6), Q6_K 33.3 (+4.4), Q8_0 39.5 (+3.4). Dropped.
 - Still open: what keeps one workgroup at ~2 us a superblock (two round trips' worth) under one wave. Next would be the
   shader's SASS (no NVIDIA Vulkan disassembly here) or a cut-down kernel per stage to time each piece.
+
+## Run 51 - 2026-12-17 17:02
+
+#1331: the model matrix's remaining host round trips (Flash-Next paged, Kimi Linear, Falcon-H1).
+- `INFERENCE_VULKAN_TRACE_FALLBACKS=1` (new) prints each (op, input dtype)'s first fallback with its callers. On the
+  tiny Flash-Next paged: `affine U32` and `add U32` from `qsa.rs` `cells` (block table times cells a block plus the
+  offset), `try_clone U8` from decode replay's capture copying a byte input. So integer arithmetic and a byte copy, not
+  a host-resident tensor as the issue guessed.
+- Fixes: `map_u32` (u32 add, sub, mul, max, min, affine with whole factors, as integers), byte tensors cloned as the
+  whole words their buffer holds. Flash-Next paged F32 has no host ops left; BF16/F16 keep `index_select` (op matrix).
+- Kimi Linear: `rwkv7-state-write` was only the tail of KDA's whole recurrence on the host (its reads are `to_vec1`,
+  which the fallback count never sees). `kda.comp` ports `kda.cu` (a workgroup a (sequence, head), a thread a value
+  column, S[:, j] in registers); `vulkan_kda_matches_the_composite` passes at heads 64 and 128 with pool slots; with
+  beta dropped it fails (0.83 at scale 1.7). The RWKV 6/7 and QRWKV6 ops write their state the same way and have no
+  Vulkan kernel either; no tiny model of theirs is in the matrix, so nothing counts them.
+- Falcon-H1: the scan step took only 128-state rows (32 lanes x 4); the tiny model has 16. Generalized to 1-256:
+  - lanes striding the row (state l + 32 j) and a runtime bound: correct at 16/128/256 but the unchunked
+    `prompt_scan_time` doubled at 128 states (seq 4096 7.84 -> 16.7-17.1 ms; seq 128 0.40 -> 0.45-0.51), unrolled
+    or not. Dropped.
+  - the consecutive layout kept, VEC (states a lane) a specialization constant, pipelines for 1, 2, 4 and 8, each
+    width taking the fewest that cover it: seq 4096 7.07 ms, seq 128 0.28 (faster than before at 128 states).
+  The chunked prompt scan stays 128-state only; other widths step through the prompt on the device instead of
+  `selective_scan_cpu`.

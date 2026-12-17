@@ -41,6 +41,26 @@ pub fn kda(kda: Kda<'_>, state: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
         return crate::cuda::kda::kda_cuda(kda, state);
     }
+    if kda.q.device().is_vulkan()
+        && let Some(out) = inference_tensor::vulkan::kda(&inference_tensor::vulkan::Kda {
+            q: kda.q,
+            k: kda.k,
+            v: kda.v,
+            f: kda.f,
+            gate: kda.gate,
+            b: kda.b,
+            dt_bias: kda.dt_bias,
+            a_log: kda.a_log,
+            norm_w: kda.norm_w,
+            slots: kda.slots,
+            state,
+            heads: kda.heads,
+            head: kda.head_dim,
+            norm_eps: kda.norm_eps as f32,
+        })?
+    {
+        return Ok(out);
+    }
     let (batch, seq, h) = kda.q.dims3()?;
     let (heads, n) = (kda.heads, kda.head_dim);
     let read =
