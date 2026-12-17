@@ -109,6 +109,7 @@ macro_rules! kernels {
             BlockType::IQ3S => &self.mul_mm_iq3_s,
             BlockType::Q3K => &self.mul_mm_q3_k,
             BlockType::Q2K => &self.mul_mm_q2_k,
+            BlockType::Q8K => &self.mul_mm_q8_k,
             BlockType::MXFP4 => &self.mul_mm_mxfp4,
         }
     }
@@ -157,6 +158,7 @@ kernels! {
     embed_iq3_s: EMBED_IQ3_S, EMBED_BINDINGS, EMBED_PUSH_BYTES;
     embed_q3_k: EMBED_Q3_K, EMBED_BINDINGS, EMBED_PUSH_BYTES;
     embed_q2_k: EMBED_Q2_K, EMBED_BINDINGS, EMBED_PUSH_BYTES;
+    embed_q8_k: EMBED_Q8_K, EMBED_BINDINGS, EMBED_PUSH_BYTES;
     embed_mxfp4: EMBED_MXFP4, EMBED_BINDINGS, EMBED_PUSH_BYTES;
     mat_vecs_q5_0: MUL_MAT_VECS_Q5_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_q4_0: MUL_MAT_VECS_Q4_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
@@ -176,6 +178,7 @@ kernels! {
     mat_vecs_iq3_s: MUL_MAT_VECS_IQ3_S, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_q3_k: MUL_MAT_VECS_Q3_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_q2_k: MUL_MAT_VECS_Q2_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_q8_k: MUL_MAT_VECS_Q8_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_mxfp4: MUL_MAT_VECS_MXFP4, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     glu_mat_vecs_q8_0: MUL_MAT_VECS_GLU_Q8_0, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
     glu_mat_vecs_q8_0_q8: MUL_MAT_VECS_GLU_Q8_0_Q8, GLU_Q8_BINDINGS, GLU_Q8_PUSH_BYTES;
@@ -193,6 +196,7 @@ kernels! {
     glu_mat_vecs_iq3_s: MUL_MAT_VECS_GLU_IQ3_S, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
     glu_mat_vecs_q3_k: MUL_MAT_VECS_GLU_Q3_K, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
     glu_mat_vecs_q2_k: MUL_MAT_VECS_GLU_Q2_K, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_q8_k: MUL_MAT_VECS_GLU_Q8_K, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
     glu_mat_vecs_mxfp4: MUL_MAT_VECS_GLU_MXFP4, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
     mat_vecs_multi_q8_0: MUL_MAT_VECS_MULTI_Q8_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_multi_wide_q8_0: MUL_MAT_VECS_MULTI_Q8_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES, WIDE;
@@ -222,8 +226,10 @@ kernels! {
     mat_vecs_multi_wide_iq3_s: MUL_MAT_VECS_MULTI_IQ3_S, MATVECS_BINDINGS, MATVECS_PUSH_BYTES, WIDE;
     mat_vecs_multi_q3_k: MUL_MAT_VECS_MULTI_Q3_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_multi_q2_k: MUL_MAT_VECS_MULTI_Q2_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
+    mat_vecs_multi_q8_k: MUL_MAT_VECS_MULTI_Q8_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_multi_wide_q3_k: MUL_MAT_VECS_MULTI_Q3_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES, WIDE;
     mat_vecs_multi_wide_q2_k: MUL_MAT_VECS_MULTI_Q2_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES, WIDE;
+    mat_vecs_multi_wide_q8_k: MUL_MAT_VECS_MULTI_Q8_K, MATVECS_BINDINGS, MATVECS_PUSH_BYTES, WIDE;
     mat_vecs_multi_mxfp4: MUL_MAT_VECS_MULTI_MXFP4, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     mat_vecs_multi_wide_mxfp4: MUL_MAT_VECS_MULTI_MXFP4, MATVECS_BINDINGS, MATVECS_PUSH_BYTES, WIDE;
     mat_vecs_multi_long_q8_0: MUL_MAT_VECS_MULTI_LONG_Q8_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
@@ -243,6 +249,7 @@ kernels! {
     glu_mat_vecs_multi_iq3_s: MUL_MAT_VECS_GLU_MULTI_IQ3_S, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
     glu_mat_vecs_multi_q3_k: MUL_MAT_VECS_GLU_MULTI_Q3_K, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
     glu_mat_vecs_multi_q2_k: MUL_MAT_VECS_GLU_MULTI_Q2_K, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
+    glu_mat_vecs_multi_q8_k: MUL_MAT_VECS_GLU_MULTI_Q8_K, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
     glu_mat_vecs_multi_mxfp4: MUL_MAT_VECS_GLU_MULTI_MXFP4, GLU_MATVECS_BINDINGS, GLU_MATVECS_PUSH_BYTES;
     glu_mat_vecs_multi_q8_0_q8: MUL_MAT_VECS_GLU_MULTI_Q8_0_Q8, GLU_Q8_BINDINGS, GLU_Q8_PUSH_BYTES;
     quantize_q8_1: QUANTIZE_Q8_1, QUANTIZE_BINDINGS, QUANTIZE_PUSH_BYTES;
@@ -267,6 +274,7 @@ kernels! {
     mul_mm_iq3_s: MUL_MM_IQ3_S, MATVECS_BINDINGS, MATMUL_Q_PUSH_BYTES;
     mul_mm_q3_k: MUL_MM_Q3_K, MATVECS_BINDINGS, MATMUL_Q_PUSH_BYTES;
     mul_mm_q2_k: MUL_MM_Q2_K, MATVECS_BINDINGS, MATMUL_Q_PUSH_BYTES;
+    mul_mm_q8_k: MUL_MM_Q8_K, MATVECS_BINDINGS, MATMUL_Q_PUSH_BYTES;
     mul_mm_mxfp4: MUL_MM_MXFP4, MATVECS_BINDINGS, MATMUL_Q_PUSH_BYTES;
     map_f32: MAP_F32, MAP_BINDINGS, MAP_PUSH_BYTES;
     map_bf16: MAP_BF16, MAP_BINDINGS, MAP_PUSH_BYTES;
@@ -338,6 +346,7 @@ kernels! {
     moe_mat_vecs_iq3_s: MOE_MAT_VECS_IQ3_S, ops::MOE_MATVEC_BINDINGS, ops::MOE_MATVEC_PUSH_BYTES;
     moe_mat_vecs_q3_k: MOE_MAT_VECS_Q3_K, ops::MOE_MATVEC_BINDINGS, ops::MOE_MATVEC_PUSH_BYTES;
     moe_mat_vecs_q2_k: MOE_MAT_VECS_Q2_K, ops::MOE_MATVEC_BINDINGS, ops::MOE_MATVEC_PUSH_BYTES;
+    moe_mat_vecs_q8_k: MOE_MAT_VECS_Q8_K, ops::MOE_MATVEC_BINDINGS, ops::MOE_MATVEC_PUSH_BYTES;
     moe_mat_vecs_mxfp4: MOE_MAT_VECS_MXFP4, ops::MOE_MATVEC_BINDINGS, ops::MOE_MATVEC_PUSH_BYTES;
     moe_mat_vecs_split_q8_0: MOE_MAT_VECS_SPLIT_Q8_0, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
     moe_mat_vecs_split_q5_0: MOE_MAT_VECS_SPLIT_Q5_0, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
@@ -354,6 +363,7 @@ kernels! {
     moe_mat_vecs_split_iq3_s: MOE_MAT_VECS_SPLIT_IQ3_S, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
     moe_mat_vecs_split_q3_k: MOE_MAT_VECS_SPLIT_Q3_K, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
     moe_mat_vecs_split_q2_k: MOE_MAT_VECS_SPLIT_Q2_K, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
+    moe_mat_vecs_split_q8_k: MOE_MAT_VECS_SPLIT_Q8_K, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
     moe_mat_vecs_split_mxfp4: MOE_MAT_VECS_SPLIT_MXFP4, ops::MOE_SPLIT_BINDINGS, ops::MOE_SPLIT_PUSH_BYTES;
     moe_sort: MOE_SORT, ops::MOE_SORT_BINDINGS, ops::MOE_SORT_PUSH_BYTES;
     qsa_gather: QSA_GATHER, ops::QSA_GATHER_BINDINGS, ops::QSA_GATHER_PUSH_BYTES;
@@ -405,6 +415,7 @@ kernels! {
     moe_mm_iq3_s: MOE_MM_IQ3_S, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES;
     moe_mm_q3_k: MOE_MM_Q3_K, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES;
     moe_mm_q2_k: MOE_MM_Q2_K, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES;
+    moe_mm_q8_k: MOE_MM_Q8_K, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES;
     moe_mm_mxfp4: MOE_MM_MXFP4, ops::MOE_MM_BINDINGS, ops::MOE_MM_PUSH_BYTES;
     moe_router: MOE_ROUTER, ops::ROUTER_BINDINGS, ops::ROUTER_PUSH_BYTES;
     moe_router_bf16: MOE_ROUTER, ops::ROUTER_BINDINGS, ops::ROUTER_PUSH_BYTES, ACT_BF16;
@@ -546,8 +557,10 @@ impl Kernels {
             (BlockType::IQ3S, true) => &self.glu_mat_vecs_multi_iq3_s,
             (BlockType::Q3K, false) => &self.glu_mat_vecs_q3_k,
             (BlockType::Q2K, false) => &self.glu_mat_vecs_q2_k,
+            (BlockType::Q8K, false) => &self.glu_mat_vecs_q8_k,
             (BlockType::Q3K, true) => &self.glu_mat_vecs_multi_q3_k,
             (BlockType::Q2K, true) => &self.glu_mat_vecs_multi_q2_k,
+            (BlockType::Q8K, true) => &self.glu_mat_vecs_multi_q8_k,
             (BlockType::MXFP4, false) => &self.glu_mat_vecs_mxfp4,
             (BlockType::MXFP4, true) => &self.glu_mat_vecs_multi_mxfp4,
         }
@@ -571,6 +584,7 @@ impl Kernels {
             BlockType::IQ3S => &self.moe_mat_vecs_iq3_s,
             BlockType::Q3K => &self.moe_mat_vecs_q3_k,
             BlockType::Q2K => &self.moe_mat_vecs_q2_k,
+            BlockType::Q8K => &self.moe_mat_vecs_q8_k,
             BlockType::MXFP4 => &self.moe_mat_vecs_mxfp4,
         }
     }
@@ -593,6 +607,7 @@ impl Kernels {
             BlockType::IQ3S => &self.moe_mat_vecs_split_iq3_s,
             BlockType::Q3K => &self.moe_mat_vecs_split_q3_k,
             BlockType::Q2K => &self.moe_mat_vecs_split_q2_k,
+            BlockType::Q8K => &self.moe_mat_vecs_split_q8_k,
             BlockType::MXFP4 => &self.moe_mat_vecs_split_mxfp4,
         }
     }
@@ -615,6 +630,7 @@ impl Kernels {
             BlockType::IQ3S => &self.moe_mm_iq3_s,
             BlockType::Q3K => &self.moe_mm_q3_k,
             BlockType::Q2K => &self.moe_mm_q2_k,
+            BlockType::Q8K => &self.moe_mm_q8_k,
             BlockType::MXFP4 => &self.moe_mm_mxfp4,
         }
     }
@@ -704,7 +720,7 @@ pub(crate) enum PrefillWidth {
 // the matrix-core prompt attention's cache types (f32, f16, quantized), a set for each PrefillWidth
 const PREFILL_CACHE_TYPES: usize = 3;
 // BlockType's variants
-const BLOCK_TYPES: usize = BlockType::Q2K as usize + 1;
+const BLOCK_TYPES: usize = BlockType::Q8K as usize + 1;
 // the cm2 kernels' tile (weight rows, and tokens of the prompt matmul), and their K step: a row a whole number of them
 const CM2_TILE: usize = 128;
 pub(crate) const CM2_K_STEP: usize = 64;
@@ -779,6 +795,7 @@ impl CoopKernels {
             (shaders::MUL_MMC_IQ4_KS, "mul_mmc_iq4_ks"),
             (shaders::MUL_MMC_NVFP4, "mul_mmc_nvfp4"),
             (shaders::MUL_MMC_Q2_K, "mul_mmc_q2_k"),
+            (shaders::MUL_MMC_Q8_K, "mul_mmc_q8_k"),
         ]
         .map(|(spirv, name)| {
             PipelineSpec::new(spirv, MMC_BINDINGS, MMC_PUSH_BYTES, name).subgroup(subgroup)
@@ -800,6 +817,7 @@ impl CoopKernels {
             (shaders::MUL_MMCL_IQ4_KS, "mul_mmcl_iq4_ks"),
             (shaders::MUL_MMCL_NVFP4, "mul_mmcl_nvfp4"),
             (shaders::MUL_MMCL_Q2_K, "mul_mmcl_q2_k"),
+            (shaders::MUL_MMCL_Q8_K, "mul_mmcl_q8_k"),
         ]
         .map(|(spirv, name)| {
             PipelineSpec::new(spirv, MMC_BINDINGS, MMC_PUSH_BYTES, name).subgroup(subgroup)
@@ -821,6 +839,7 @@ impl CoopKernels {
             (shaders::MOE_MMC_IQ4_KS, "moe_mmc_iq4_ks"),
             (shaders::MOE_MMC_NVFP4, "moe_mmc_nvfp4"),
             (shaders::MOE_MMC_Q2_K, "moe_mmc_q2_k"),
+            (shaders::MOE_MMC_Q8_K, "moe_mmc_q8_k"),
         ]
         .map(|(spirv, name)| {
             PipelineSpec::new(spirv, MOE_MMC_BINDINGS, MOE_MMC_PUSH_BYTES, name).subgroup(subgroup)
@@ -875,6 +894,7 @@ impl CoopKernels {
             ),
             (BlockType::Q3K, shaders::MUL_MM_CM2_Q3_K, "mul_mm_cm2_q3_k"),
             (BlockType::Q2K, shaders::MUL_MM_CM2_Q2_K, "mul_mm_cm2_q2_k"),
+            (BlockType::Q8K, shaders::MUL_MM_CM2_Q8_K, "mul_mm_cm2_q8_k"),
             (
                 BlockType::NVFP4,
                 shaders::MUL_MM_CM2_NVFP4,
@@ -979,6 +999,15 @@ impl CoopKernels {
                     (shaders::MOE_MM_CM2_Q2_K_N32, "moe_mm_cm2_q2_k_n32"),
                     (shaders::MOE_MM_CM2_Q2_K_N64, "moe_mm_cm2_q2_k_n64"),
                     (shaders::MOE_MM_CM2_Q2_K_N128, "moe_mm_cm2_q2_k_n128"),
+                ],
+            ),
+            (
+                BlockType::Q8K,
+                [
+                    (shaders::MOE_MM_CM2_Q8_K_N16, "moe_mm_cm2_q8_k_n16"),
+                    (shaders::MOE_MM_CM2_Q8_K_N32, "moe_mm_cm2_q8_k_n32"),
+                    (shaders::MOE_MM_CM2_Q8_K_N64, "moe_mm_cm2_q8_k_n64"),
+                    (shaders::MOE_MM_CM2_Q8_K_N128, "moe_mm_cm2_q8_k_n128"),
                 ],
             ),
             (
@@ -1522,6 +1551,8 @@ pub enum BlockType {
     NVFP4,
     /// 256 two-bit values, a 4-bit scale and a 4-bit min per 16
     Q2K,
+    /// 256 int8 values under an f32 scale, then their sums of 16
+    Q8K,
 }
 
 const NVFP4_BLOCK_VALUES: usize = 64;
@@ -1616,6 +1647,7 @@ impl BlockType {
             Self::IQ3S => 110,
             Self::Q3K => 110,
             Self::Q2K => 84,
+            Self::Q8K => 292,
             Self::MXFP4 => 18,
             Self::IQ4NL => 18,
             Self::IQ4KS => 136,
@@ -1633,6 +1665,7 @@ impl BlockType {
             | Self::IQ3S
             | Self::Q3K
             | Self::Q2K
+            | Self::Q8K
             | Self::IQ4KS => 256,
             Self::NVFP4 => NVFP4_BLOCK_VALUES,
             _ => BLOCK_VALUES,
@@ -1852,6 +1885,7 @@ impl Recorder<'_> {
             BlockType::IQ3S => &kernels.embed_iq3_s,
             BlockType::Q3K => &kernels.embed_q3_k,
             BlockType::Q2K => &kernels.embed_q2_k,
+            BlockType::Q8K => &kernels.embed_q8_k,
             BlockType::MXFP4 => &kernels.embed_mxfp4,
         };
         let bytes = push_words(&[
@@ -2667,10 +2701,13 @@ impl Kernels {
             (BlockType::IQ3S, true) => &kernels.mat_vecs_multi_iq3_s,
             (BlockType::Q3K, false) => &kernels.mat_vecs_q3_k,
             (BlockType::Q2K, false) => &kernels.mat_vecs_q2_k,
+            (BlockType::Q8K, false) => &kernels.mat_vecs_q8_k,
             (BlockType::Q3K, true) if wide => &kernels.mat_vecs_multi_wide_q3_k,
             (BlockType::Q2K, true) if wide => &kernels.mat_vecs_multi_wide_q2_k,
+            (BlockType::Q8K, true) if wide => &kernels.mat_vecs_multi_wide_q8_k,
             (BlockType::Q3K, true) => &kernels.mat_vecs_multi_q3_k,
             (BlockType::Q2K, true) => &kernels.mat_vecs_multi_q2_k,
+            (BlockType::Q8K, true) => &kernels.mat_vecs_multi_q8_k,
             (BlockType::MXFP4, false) => &kernels.mat_vecs_mxfp4,
             (BlockType::MXFP4, true) if wide => &kernels.mat_vecs_multi_wide_mxfp4,
             (BlockType::MXFP4, true) => &kernels.mat_vecs_multi_mxfp4,
@@ -4662,6 +4699,10 @@ mod tests {
                     let at = block.len() - 2;
                     block[at..].copy_from_slice(&d);
                 }
+                BlockType::Q8K => {
+                    let d = (0.001 + f32::from(block[5] % 100) * 1e-5).to_le_bytes();
+                    block[..4].copy_from_slice(&d);
+                }
                 // d and dmin
                 BlockType::Q2K => {
                     let at = block.len() - 4;
@@ -4804,6 +4845,7 @@ mod tests {
                 BlockType::IQ3S => "iq3_s",
                 BlockType::Q3K => "q3_k",
                 BlockType::Q2K => "q2_k",
+                BlockType::Q8K => "q8_k",
                 BlockType::MXFP4 => "mxfp4",
                 BlockType::IQ4NL => "iq4_nl",
                 BlockType::IQ4KS => "iq4_ks",
@@ -5103,6 +5145,7 @@ mod tests {
         BlockType::IQ3S,
         BlockType::Q3K,
         BlockType::Q2K,
+        BlockType::Q8K,
         BlockType::MXFP4,
         BlockType::IQ4NL,
         BlockType::IQ4KS,

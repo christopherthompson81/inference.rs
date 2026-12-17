@@ -217,7 +217,11 @@ impl QVulkanStorage {
     // rows), held once for both sides; `None` on a unified device or for a type the kernels do not take
     #[cfg(feature = "vulkan")]
     fn to_mapped_host(&self) -> Result<Option<Self>> {
-        if self.device.context().is_unified() || vulkan_block_type(self.blocks.dtype()).is_none() {
+        // the kernels read Q8_1 blocks as uploaded (vulkan_upload), the host's as stored
+        if self.device.context().is_unified()
+            || vulkan_block_type(self.blocks.dtype()).is_none()
+            || self.blocks.dtype() == GgmlDType::Q8_1
+        {
             return Ok(None);
         }
         // SAFETY: the pointer and size are the blocks' own
@@ -243,7 +247,9 @@ impl QVulkanStorage {
         let bytes = unsafe {
             std::slice::from_raw_parts(self.blocks.as_ptr(), self.blocks.storage_size_in_bytes())
         };
-        let gpu = self.device.weight_copy(bytes)?;
+        let gpu = self
+            .device
+            .weight_copy(&vulkan_upload(self.blocks.dtype(), bytes))?;
         Ok(self.gpu.get_or_init(|| gpu).clone())
     }
 
@@ -329,18 +335,39 @@ impl QVulkanStorage {
     }
 }
 
+// a Q8_1 block's d and 32 values are Q8_0's; its sum of the values serves only activations
+#[cfg(feature = "vulkan")]
+const Q8_1_SUM_BYTES: std::ops::Range<usize> = 2..4;
+
+// blocks as the Vulkan kernels read them: Q8_1's as Q8_0 (exact, the sums dropped), the rest as stored
+#[cfg(feature = "vulkan")]
+fn vulkan_upload(dtype: GgmlDType, bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if dtype != GgmlDType::Q8_1 {
+        return bytes.into();
+    }
+    let blocks = bytes.as_chunks::<{ std::mem::size_of::<BlockQ8_1>() }>().0;
+    let mut out = Vec::with_capacity(blocks.len() * std::mem::size_of::<BlockQ8_0>());
+    for block in blocks {
+        out.extend_from_slice(&block[..Q8_1_SUM_BYTES.start]);
+        out.extend_from_slice(&block[Q8_1_SUM_BYTES.end..]);
+    }
+    out.into()
+}
+
 // the Vulkan kernels' name for a block type they take
 #[cfg(feature = "vulkan")]
 fn vulkan_block_type(dtype: GgmlDType) -> Option<inference_vulkan::BlockType> {
     use inference_vulkan::BlockType;
     Some(match dtype {
-        GgmlDType::Q8_0 => BlockType::Q8_0,
+        // uploaded as Q8_0 blocks (vulkan_upload)
+        GgmlDType::Q8_0 | GgmlDType::Q8_1 => BlockType::Q8_0,
         GgmlDType::Q5_0 => BlockType::Q5_0,
         GgmlDType::Q4_0 => BlockType::Q4_0,
         GgmlDType::Q4_1 => BlockType::Q4_1,
         GgmlDType::Q5_1 => BlockType::Q5_1,
         GgmlDType::Q3K => BlockType::Q3K,
         GgmlDType::Q2K => BlockType::Q2K,
+        GgmlDType::Q8K => BlockType::Q8K,
         GgmlDType::Q4K => BlockType::Q4K,
         GgmlDType::Q5K => BlockType::Q5K,
         GgmlDType::Q6K => BlockType::Q6K,

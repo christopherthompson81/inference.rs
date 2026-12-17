@@ -20,11 +20,12 @@ const COLS: usize = 4096;
 const ROWS: [usize; 3] = [1, 8, 512];
 // the types Vulkan reads, which every GPU backend should run near its bound, and the float types GGUFs keep small or
 // sensitive linears in
-const LINEAR_TYPES: [GgufType; 19] = [
+const LINEAR_TYPES: [GgufType; 21] = [
     GgufType::F32,
     GgufType::F16,
     GgufType::BF16,
     GgufType::Q8_0,
+    GgufType::Q8_1,
     GgufType::Q5_0,
     GgufType::Q4_0,
     GgufType::Q4_1,
@@ -34,6 +35,7 @@ const LINEAR_TYPES: [GgufType; 19] = [
     GgufType::Q4K,
     GgufType::Q5K,
     GgufType::Q6K,
+    GgufType::Q8K,
     GgufType::Iq4Xs,
     GgufType::Iq4Nl,
     GgufType::Iq4Ks,

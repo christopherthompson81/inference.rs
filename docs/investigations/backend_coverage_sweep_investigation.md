@@ -1000,3 +1000,21 @@ type copies the weight to the host, converts it there and uploads it again, ever
   weight's cost).
 - `--size`: +0.24 MiB (quant library +0.10). Full local CI: CPU 3565/3565, Vulkan 194/194, CUDA 3812/3813 (#1365's
   flake; `llama_tiny` 3/3 alone).
+
+## Run 41 - 2026-12-16 23:05
+
+#1346's matmul half: ISQ/UQFF Q8_1 and Q8K weights ran `cpu:qmatmul` on Vulkan (Q2_K's closed in #1380).
+
+- Q8_1: a block is Q8_0's (f16 d, 32 int8 values) plus a sum that serves only activations. `gpu_copy` uploads Q8_1
+  blocks as Q8_0 (`vulkan_upload`, exact), and the kernels take them as Q8_0. `to_mapped_host` declines Q8_1 (the
+  host's mapped blocks would be read as stored). Speed column: Q8_1 = Q8_0 (1 / 8 / 512 rows 23.2 / 39.2 / 290 us).
+- Q8K (f32 d over 256 int8 values, then i16 sums): `q8_k_int8.glsl` gives the int8 family as Q2_K's did (matvecs,
+  prompt and expert matmuls, embedding gather). 512 rows on the int8 tiles (`mul_mmcl_q8_k`) took 506 us against Q8_0's
+  290, so `cm2_q8_k.glsl` adds the dense and expert cm2 builds: 347. 1 / 8 rows 25 / 39.5.
+- Break probe: Q8K's scale negated: `vulkan_quantized_matmuls_match_the_dequantized_weight` and the op matrix fail
+  (isq_q8k rows off 2.0). Restored.
+- Gap list: the q8_1 and q8k `cpu:qmatmul` rows close; what's left of them is Q8_0's own activation conversions (#1319).
+- CUDA's speed column with the two added: Q8_1 and Q8K `error` at 1, 8 and 512 rows (`cuda-loaders.gaps` lists the
+  ISQ rows as errors too): CUDA runs these only through the packed affine backend, past its minimum batch.
+- Full local CI: CPU 3565/3565, Vulkan 194/194, CUDA 3812/3812.
+- Left on #1346: bitsandbytes, HQQ and F8E4M3 dequantization.
