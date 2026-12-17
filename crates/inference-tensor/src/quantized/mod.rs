@@ -1733,12 +1733,14 @@ impl crate::Module for QMatMul {
             Self::Tensor(w) => {
                 // a weight kept as stored (a float GGUF linear) meets other activations in the wider dtype
                 let in_dtype = xs.dtype();
+                // other activations reach a 16-bit weight as f32 rows, not by widening the weight
                 if xs.device().is_vulkan()
-                    && in_dtype == DType::F32
+                    && in_dtype != w.dtype()
                     && w.dtype() != DType::F32
-                    && let Some(out) = crate::vulkan::linear_half_weight(xs, w)?
+                    && let Some(out) =
+                        crate::vulkan::linear_half_weight(&xs.to_dtype(DType::F32)?, w)?
                 {
-                    return Ok(out);
+                    return out.to_dtype(in_dtype);
                 }
                 let dtype = if in_dtype == w.dtype() {
                     in_dtype
