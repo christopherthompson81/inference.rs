@@ -5,8 +5,8 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use inference_vulkan::{
-    BlockType, Bound, Buffer, Context, Half, MAX_DIMS, Map, MapOp, MatMul, MatOperand, MatVec,
-    MatrixCores, Operand, RowOp, Rows, Select,
+    BlockType, Bound, Buffer, Context, E4M3_WORD, Half, MAX_DIMS, Map, MapOp, MatMul, MatOperand,
+    MatVec, MatrixCores, Operand, RowOp, Rows, Select,
 };
 
 use crate::backend::{BackendDevice, BackendStorage};
@@ -1470,6 +1470,164 @@ pub(crate) fn fp8_dequantize(
         })
         .map_err(vk_err)?;
     Ok(Some(tensor_of(out, (n, k))))
+}
+
+pub(crate) fn bnb_dequantize(
+    weight: &Tensor,
+    absmax: &Tensor,
+    code: &Tensor,
+    (kind, blocksize): (crate::vulkan::BnbKind, usize),
+    shape: &Shape,
+    dtype: DType,
+) -> Result<Option<Tensor>> {
+    let half = match dtype {
+        DType::F32 => None,
+        DType::BF16 => Some(Half::Bf16),
+        DType::F16 => Some(Half::F16),
+        _ => return Ok(None),
+    };
+    let kind = match kind {
+        crate::vulkan::BnbKind::Int8 => inference_vulkan::BnbKind::Int8,
+        crate::vulkan::BnbKind::Fp4 => inference_vulkan::BnbKind::Fp4,
+        crate::vulkan::BnbKind::Nf4 => inference_vulkan::BnbKind::Nf4,
+    };
+    let n = weight.elem_count() * kind.per_byte();
+    let usable =
+        |t: &Tensor, d: DType| t.dtype() == d && t.is_contiguous() && t.device().is_vulkan();
+    if n != shape.elem_count()
+        || !inference_vulkan::BnbDequant::fits(kind, n, blocksize)
+        || !usable(weight, DType::U8)
+        || !usable(absmax, DType::F32)
+        || !usable(code, DType::F32)
+        || absmax.elem_count() < n.div_ceil(blocksize)
+        || (kind == inference_vulkan::BnbKind::Int8 && code.elem_count() < 256)
+    {
+        return Ok(None);
+    }
+    let (wb, ab, cb) = (
+        bound(weight, DType::U8)?,
+        bound(absmax, DType::F32)?,
+        bound(code, DType::F32)?,
+    );
+    if !wb.1.is_multiple_of(4) {
+        return Ok(None);
+    }
+    let device = weight.device().as_vulkan_device()?.clone();
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(n * dtype.size_in_bytes())?),
+        device: device.clone(),
+        count: n,
+        dtype,
+    };
+    device
+        .context
+        .record(|r| {
+            r.bnb_dequant(&inference_vulkan::BnbDequant {
+                kind,
+                w: &wb.0,
+                w_offset: wb.1,
+                absmax: &ab.0,
+                a_offset: ab.1,
+                code: &cb.0,
+                c_offset: cb.1,
+                n,
+                blocksize,
+                out: &out.buffer,
+                out_offset: 0,
+                half,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, shape.clone())))
+}
+
+pub(crate) fn pack_nibbles(codes: &Tensor) -> Result<Option<Tensor>> {
+    let (rows, cols) = codes.dims2()?;
+    let count = rows / 2 * cols;
+    if codes.dtype() != DType::F32
+        || !codes.is_contiguous()
+        || !codes.device().is_vulkan()
+        || !rows.is_multiple_of(2)
+        || !count.is_multiple_of(E4M3_WORD)
+    {
+        return Ok(None);
+    }
+    let cb = bound(codes, DType::F32)?;
+    let device = codes.device().as_vulkan_device()?.clone();
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(count)?),
+        device: device.clone(),
+        count,
+        dtype: DType::U8,
+    };
+    device
+        .context
+        .record(|r| r.to_nibbles((&cb.0, cb.1), count, &out.buffer))
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, (rows / 2, cols))))
+}
+
+pub(crate) fn hqq_dequantize(
+    codes: &Tensor,
+    scales: &Tensor,
+    zeros: &Tensor,
+    bits: usize,
+) -> Result<Option<Tensor>> {
+    let (rows, cols) = codes.dims2()?;
+    let dtype = scales.dtype();
+    let half = match dtype {
+        DType::F32 => None,
+        DType::BF16 => Some(Half::Bf16),
+        DType::F16 => Some(Half::F16),
+        _ => return Ok(None),
+    };
+    let usable =
+        |t: &Tensor, d: DType| t.dtype() == d && t.is_contiguous() && t.device().is_vulkan();
+    if !inference_vulkan::HqqDequant::fits(bits, cols)
+        || !usable(codes, DType::U8)
+        || !usable(scales, dtype)
+        || !usable(zeros, dtype)
+        || scales.elem_count() != cols
+        || zeros.elem_count() != cols
+    {
+        return Ok(None);
+    }
+    let (wb, sb, zb) = (
+        bound(codes, DType::U8)?,
+        bound(scales, dtype)?,
+        bound(zeros, dtype)?,
+    );
+    if !wb.1.is_multiple_of(4) {
+        return Ok(None);
+    }
+    let out_rows = rows * (8 / bits);
+    let device = codes.device().as_vulkan_device()?.clone();
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(out_rows * cols * dtype.size_in_bytes())?),
+        device: device.clone(),
+        count: out_rows * cols,
+        dtype,
+    };
+    device
+        .context
+        .record(|r| {
+            r.hqq_dequant(&inference_vulkan::HqqDequant {
+                bits,
+                w: &wb.0,
+                w_offset: wb.1,
+                rows,
+                cols,
+                scales: &sb.0,
+                s_offset: sb.1,
+                zeros: &zb.0,
+                z_offset: zb.1,
+                out: &out.buffer,
+                out_offset: 0,
+                half,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, (out_rows, cols))))
 }
 
 pub(crate) fn linear_half_weight(x: &Tensor, weight: &Tensor) -> Result<Option<Tensor>> {
@@ -4269,6 +4427,17 @@ impl BackendStorage for VulkanStorage {
                 return Ok(out);
             }
         }
+        // several dims: one at a time from the last, each result's shape keeping the reduced dim as 1
+        if dims.len() > 1 && op != ReduceOp::ArgMax && dims.windows(2).all(|d| d[0] < d[1]) {
+            let mut shape = l.shape().dims().to_vec();
+            let mut out = self.reduce_op(op, l, &dims[dims.len() - 1..])?;
+            shape[dims[dims.len() - 1]] = 1;
+            for &d in dims[..dims.len() - 1].iter().rev() {
+                out = out.reduce_op(op, &Layout::contiguous(shape.clone()), &[d])?;
+                shape[d] = 1;
+            }
+            return Ok(out);
+        }
         // a 16-bit reduction no kernel takes (over another dim) reduces an f32 copy
         if half_of(self.dtype).is_some() {
             let out = self.widened()?.reduce_op(op, l, dims)?;
@@ -4329,6 +4498,39 @@ impl BackendStorage for VulkanStorage {
                     if narrowed {
                         return Ok(VulkanStorage { count, ..out });
                     }
+                }
+                (DType::F32, DType::U8) if count.is_multiple_of(E4M3_WORD) => {
+                    let out = self.empty(count, dtype)?;
+                    self.device
+                        .context
+                        .record(|r| r.to_u8(at, count, &out.buffer))
+                        .map_err(vk_err)?;
+                    return Ok(out);
+                }
+                (DType::F32, DType::F8E4M3) if count.is_multiple_of(E4M3_WORD) => {
+                    let out = self.empty(count, dtype)?;
+                    self.device
+                        .context
+                        .record(|r| r.to_e4m3(at, count, &out.buffer))
+                        .map_err(vk_err)?;
+                    return Ok(out);
+                }
+                (DType::F8E4M3, DType::F32)
+                    if count.is_multiple_of(E4M3_WORD) && at.1.is_multiple_of(E4M3_WORD) =>
+                {
+                    let out = self.empty(count, dtype)?;
+                    self.device
+                        .context
+                        .record(|r| r.from_e4m3(at, count, &out.buffer))
+                        .map_err(vk_err)?;
+                    return Ok(out);
+                }
+                (DType::BF16 | DType::F16, DType::F8E4M3)
+                | (DType::F8E4M3, DType::BF16 | DType::F16)
+                    if count.is_multiple_of(E4M3_WORD) && at.1.is_multiple_of(E4M3_WORD) =>
+                {
+                    let flat = Layout::contiguous(count);
+                    return self.to_dtype(l, DType::F32)?.to_dtype(&flat, dtype);
                 }
                 _ => {}
             }
@@ -5171,6 +5373,56 @@ mod tests {
                 want.i(1..)?
                     .to_dtype(DType::BF16)?
                     .to_vec1::<half::bf16>()?
+            );
+        }
+        Ok(())
+    }
+
+    // E4M3 bytes from f32, bf16 and f16 are the CPU's (subnormals, ties to even, saturation), and widen back as the CPU
+    #[test]
+    fn vulkan_e4m3_conversions_match_the_cpu() -> Result<()> {
+        use float8::F8E4M3;
+        let Some(vk) = device() else { return Ok(()) };
+        let normal = (Tensor::randn(0f32, 1., 1000, &Device::Cpu)? * 150.)?;
+        let tiny = (Tensor::randn(0f32, 1., 1000, &Device::Cpu)? * 0.004)?;
+        // ties between neighbors either way, the saturation edge, a value under half the smallest subnormal
+        let edges = Tensor::new(
+            &[
+                0f32,
+                -0.0,
+                1.0625,
+                1.1875,
+                448.,
+                464.,
+                464.5,
+                -500.,
+                0.0009765625,
+                0.0009,
+                0.0029296875,
+                3e-5,
+            ],
+            &Device::Cpu,
+        )?;
+        let x = Tensor::cat(&[&normal, &tiny, &edges], 0)?;
+        let bits = |t: &Tensor| -> Result<Vec<u8>> {
+            Ok(t.to_vec1::<F8E4M3>()?
+                .into_iter()
+                .map(|v| v.to_bits())
+                .collect())
+        };
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            let cpu = x.to_dtype(dtype)?;
+            let want = cpu.to_dtype(DType::F8E4M3)?;
+            let got = cpu.to_device(&vk)?.to_dtype(DType::F8E4M3)?;
+            assert_eq!(bits(&got)?, bits(&want)?, "{dtype:?}");
+            assert_eq!(
+                got.to_dtype(dtype)?
+                    .to_dtype(DType::F32)?
+                    .to_vec1::<f32>()?,
+                want.to_dtype(dtype)?
+                    .to_dtype(DType::F32)?
+                    .to_vec1::<f32>()?,
+                "{dtype:?} widened"
             );
         }
         Ok(())

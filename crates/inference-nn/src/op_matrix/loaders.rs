@@ -284,13 +284,17 @@ fn bnb_checkpoint(kind: &str, nested: bool) -> Result<Checkpoint> {
     })
 }
 
-fn unquantized(weight: Tensor) -> Result<Arc<dyn QuantMethod>> {
+pub(super) fn unquantized(weight: Tensor) -> Result<Arc<dyn QuantMethod>> {
     Ok(Arc::new(<UnquantLinear as QuantMethod>::new(
         QuantMethodConfig::Unquantized(Linear::new(weight, None)),
     )?))
 }
 
-fn isq(layer: Arc<dyn QuantMethod>, ty: IsqType, device: &Device) -> Result<Arc<dyn QuantMethod>> {
+pub(super) fn isq(
+    layer: Arc<dyn QuantMethod>,
+    ty: IsqType,
+    device: &Device,
+) -> Result<Arc<dyn QuantMethod>> {
     layer.apply_isq(
         Some(ty),
         device.clone(),

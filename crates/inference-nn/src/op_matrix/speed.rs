@@ -5,11 +5,15 @@
 use std::sync::Arc;
 
 use inference_quant::requantize::{Quantizer, quantize_matrix, writable_types};
-use inference_quant::{GgufType, gguf_linear};
+use inference_quant::{
+    BnbDType, BnbLinear, BnbQuantParams, BnbQuantType, GgufType, IsqType, QuantMethod,
+    QuantMethodConfig, gguf_linear,
+};
 use inference_tensor::op_matrix::speed::{SpeedCase, peaks, report, speed_sweep};
 use inference_tensor::op_matrix::{FLOATS, spread};
 use inference_tensor::{DType, Device, Result, Tensor};
 
+use super::loaders::{isq, unquantized};
 use super::{ExpertShape, MULTI_ROW_DECODE, expert_gguf, experts};
 use crate::attention::{AttentionMask, FlashParams, Sdpa, SdpaParams};
 use crate::layers::{CausalMaskConfig, CausalMasker};
@@ -43,6 +47,14 @@ const LINEAR_TYPES: [GgufType; 21] = [
     GgufType::Mxfp4,
     GgufType::Nvfp4,
 ];
+// weights a linear dequantizes each forward (ISQ types, bitsandbytes NF4), with their stored bits a value
+const DEQUANTIZED_TYPES: [(IsqType, f64); 3] = [
+    (IsqType::F8E4M3, 8.0),
+    (IsqType::HQQ8, 8.0),
+    (IsqType::HQQ4, 4.0),
+];
+const BNB_BLOCK: usize = 64;
+const NF4_BITS: f64 = 4.0;
 // Qwen4-35B-A3B's routed experts, at decode, a verify step and a prompt chunk
 const QWEN4_EXPERTS: ExpertShape = ExpertShape {
     experts: 256,
@@ -154,6 +166,80 @@ fn quantized_cases() -> Vec<SpeedCase> {
                     let x = activations(&[1, rows, COLS], dtype, device)?;
                     Ok(Box::new(move || layer.forward(&x)))
                 }));
+            }
+        }
+    }
+    cases
+}
+
+fn bnb_nf4(device: &Device) -> Result<Arc<dyn QuantMethod>> {
+    let n = OUT * COLS;
+    let mut state = WEIGHT_SEED | 1;
+    let bytes: Vec<u8> = (0..n / 2)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect();
+    let absmax = spread(n / BNB_BLOCK, WEIGHT_SEED)
+        .iter()
+        .map(|v| v.abs() + 0.5)
+        .collect();
+    let code: Vec<f32> = (0u8..16).map(|i| f32::from(i) / 7.5 - 1.0).collect();
+    let params = BnbQuantParams {
+        absmax: Tensor::from_vec(absmax, n / BNB_BLOCK, device)?,
+        code: Tensor::from_vec(code, 16, device)?,
+        blocksize: BNB_BLOCK,
+        shape: Some((OUT, COLS).into()),
+        nested: None,
+        offset: None,
+        dtype: BnbDType::F32,
+    };
+    Ok(Arc::new(<BnbLinear as QuantMethod>::new(
+        QuantMethodConfig::Bnb {
+            weight: Tensor::from_vec(bytes, (n / 2, 1), device)?,
+            bias: None,
+            params,
+            quant_ty: BnbQuantType::Nf4,
+        },
+    )?))
+}
+
+fn dequantized_cases() -> Vec<SpeedCase> {
+    let mut cases = Vec::new();
+    let types = DEQUANTIZED_TYPES.iter().map(|&(ty, bits)| (Some(ty), bits));
+    for (ty, bits) in types.chain([(None, NF4_BITS)]) {
+        let name = ty.map_or("bnb_nf4".to_string(), |ty| {
+            format!("isq_{ty:?}").to_lowercase()
+        });
+        for &dtype in FLOATS {
+            for rows in ROWS {
+                let macs = count(rows * OUT * COLS);
+                let moved =
+                    count(OUT * COLS) * bits / 8.0 + count(rows * (OUT + COLS)) * bytes_of(dtype);
+                cases.push(SpeedCase::new(
+                    format!("{name}_{rows}_rows"),
+                    dtype,
+                    macs,
+                    moved,
+                    move |device| {
+                        let layer = match ty {
+                            Some(ty) => {
+                                let weight = Tensor::from_vec(
+                                    spread(OUT * COLS, WEIGHT_SEED),
+                                    (OUT, COLS),
+                                    device,
+                                )?;
+                                isq(unquantized(weight)?, ty, device)?
+                            }
+                            None => bnb_nf4(device)?,
+                        };
+                        let x = activations(&[1, rows, COLS], dtype, device)?;
+                        Ok(Box::new(move || layer.forward(&x)))
+                    },
+                ));
             }
         }
     }
@@ -301,6 +387,7 @@ fn row_cases() -> Vec<SpeedCase> {
 fn all() -> Vec<SpeedCase> {
     let mut cases = dense_cases();
     cases.extend(quantized_cases());
+    cases.extend(dequantized_cases());
     cases.extend(expert_cases());
     cases.extend(attention_cases());
     cases.extend(row_cases());

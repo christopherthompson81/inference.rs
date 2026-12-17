@@ -476,6 +476,24 @@ pub fn dequantize(
     quant_ty: BnbQuantType,
     out_ty: BnbDType,
 ) -> Result<Tensor> {
+    if input.device().is_vulkan() {
+        let kind = match quant_ty {
+            BnbQuantType::Int8 => inference_tensor::vulkan::BnbKind::Int8,
+            BnbQuantType::Fp4 => inference_tensor::vulkan::BnbKind::Fp4,
+            BnbQuantType::Nf4 => inference_tensor::vulkan::BnbKind::Nf4,
+        };
+        let dequantized = inference_tensor::vulkan::bnb_dequantize(
+            input,
+            absmax,
+            code,
+            (kind, blocksize),
+            &shape,
+            out_ty.into(),
+        )?;
+        if let Some(weight) = dequantized {
+            return Ok(weight);
+        }
+    }
     input.apply_op3(
         absmax,
         code,

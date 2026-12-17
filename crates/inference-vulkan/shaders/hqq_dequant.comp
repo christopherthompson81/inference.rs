@@ -1,0 +1,4 @@
+#version 450
+// hqq_dequant_main.glsl over f32 scales and zeros.
+#extension GL_GOOGLE_include_directive : require
+#include "hqq_dequant_main.glsl"

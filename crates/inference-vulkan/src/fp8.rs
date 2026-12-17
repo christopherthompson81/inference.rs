@@ -78,7 +78,7 @@ pub struct Fp8Dequant<'a> {
     pub half: Option<crate::Half>,
 }
 
-fn push(values: &[usize]) -> Result<Vec<u8>> {
+pub(crate) fn push(values: &[usize]) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(values.len() * 4);
     for &v in values {
         let v = u32::try_from(v)

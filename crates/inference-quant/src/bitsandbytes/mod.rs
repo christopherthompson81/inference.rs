@@ -232,9 +232,10 @@ impl QuantMethod for BnbLinear {
     }
 
     fn forward_raw(&self, xs: &Tensor) -> Result<Tensor> {
+        // converted before the transpose: a strided conversion copies the weight first
         let w = Self::dequantize(&self.weight, &self.params, self.quant_ty)?
-            .t()?
-            .to_dtype(xs.dtype())?;
+            .to_dtype(xs.dtype())?
+            .t()?;
         let res = xs.broadcast_matmul(&w)?;
         if let Some(bias) = &self.bias {
             res.broadcast_add(bias)
