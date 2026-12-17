@@ -1,0 +1,66 @@
+#version 450
+// Scatters into dst (left, dst_dim, right) in place, a thread a (left, right) position looping over the indexed dim in
+// order, as the CUDA indexing kernels (no atomics, so adds land in a fixed order):
+//   SET:       dst[l, ids[l, j, r], r] = src[l, j, r]   for j < src_dim, ids laid out as src
+//   ADD:       dst[l, ids[l, j, r], r] += src[l, j, r]
+//   INDEX_ADD: dst[l, ids[j], r] += src[l, j, r]        for j < src_dim, ids one per j
+// An id past dst_dim (u32::MAX among them) is skipped. TYPE, a specialization constant: 0 f32, 1 bf16, 2 f16 (16-bit sums in f32).
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint TYPE = 0;
+
+layout(std430, binding = 0) readonly buffer Ids { uint ids[]; };
+layout(std430, binding = 1) readonly buffer Src { float src[]; };
+layout(std430, binding = 1) readonly buffer Src16 { uint16_t src16[]; };
+layout(std430, binding = 2) buffer Dst { float dst[]; };
+layout(std430, binding = 2) buffer Dst16 { uint16_t dst16[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint left;
+    uint src_dim;
+    uint dst_dim;
+    uint right;
+    uint mode;
+    uint ids_off;
+    uint src_off;
+    uint dst_off;
+} pc;
+
+const uint SET = 0;
+const uint ADD = 1;
+const uint INDEX_ADD = 2;
+
+float widen(uint h) {
+    return TYPE == 1 ? bf16_bits_to_f32(h) : unpackHalf2x16(h).x;
+}
+
+uint narrow(float v) {
+    return TYPE == 1 ? f32_to_bf16_bits(v) : packHalf2x16(vec2(v, 0.0)) & 0xffffu;
+}
+
+void main() {
+    uint total = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.left * pc.right; i += total) {
+        uint pre = i / pc.right;
+        uint post = i % pc.right;
+        for (uint j = 0; j < pc.src_dim; j++) {
+            uint s = (pre * pc.src_dim + j) * pc.right + post;
+            uint id = ids[pc.ids_off + (pc.mode == INDEX_ADD ? j : s)];
+            if (id >= pc.dst_dim) {
+                continue;
+            }
+            uint d = pc.dst_off + (pre * pc.dst_dim + id) * pc.right + post;
+            if (TYPE == 0) {
+                dst[d] = pc.mode == SET ? src[pc.src_off + s] : dst[d] + src[pc.src_off + s];
+            } else if (pc.mode == SET) {
+                dst16[d] = src16[pc.src_off + s];
+            } else {
+                dst16[d] = uint16_t(narrow(widen(uint(dst16[d])) + widen(uint(src16[pc.src_off + s]))));
+            }
+        }
+    }
+}

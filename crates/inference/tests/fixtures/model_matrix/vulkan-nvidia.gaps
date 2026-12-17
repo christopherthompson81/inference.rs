@@ -7,12 +7,10 @@ qwen3_5_eager bf16 widened:convert_bf16
 qwen3_5_eager f16 widened:convert_f16,convert_half_f16,widen_f16
 flash_next_eager bf16 widened:convert_bf16
 flash_next_eager f16 widened:convert_f16,convert_half_f16,widen_f16
-nemotron_h_eager f32 cpu:index_add
-nemotron_h_eager bf16 cpu:index_add widened:convert_bf16
-nemotron_h_eager f16 cpu:index_add widened:convert_f16,convert_half_f16,widen_f16
-kimi_linear_eager f32 cpu:scatter_add_set
-kimi_linear_eager bf16 cpu:scatter_add_set widened:convert_bf16
-kimi_linear_eager f16 cpu:scatter_add_set widened:convert_f16,convert_half_f16,widen_f16
+nemotron_h_eager bf16 widened:convert_bf16
+nemotron_h_eager f16 widened:convert_f16,convert_half_f16,widen_f16
+kimi_linear_eager bf16 widened:convert_bf16
+kimi_linear_eager f16 widened:convert_f16,convert_half_f16,widen_f16
 falcon_h1_eager bf16 widened:convert_bf16
 falcon_h1_eager f16 widened:convert_f16,convert_half_f16,widen_f16
 ernie4_5_moe_eager bf16 widened:convert_bf16

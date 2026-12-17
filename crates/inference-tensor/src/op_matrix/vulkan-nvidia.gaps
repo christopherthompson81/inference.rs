@@ -1,15 +1,6 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
 cumsum_last bf16 widened:convert_bf16
 cumsum_last f16 widened:convert_half_f16
-scatter_last f32 cpu:scatter_set
-scatter_last bf16 cpu:scatter_set
-scatter_last f16 cpu:scatter_set
-scatter_add_last f32 cpu:scatter_add_set
-scatter_add_last bf16 cpu:scatter_add_set
-scatter_add_last f16 cpu:scatter_add_set
-index_add_rows f32 cpu:index_add
-index_add_rows bf16 cpu:index_add
-index_add_rows f16 cpu:index_add
 conv_transpose1d f32 cpu:conv_transpose1d
 conv_transpose1d bf16 cpu:conv_transpose1d
 conv_transpose1d f16 cpu:conv_transpose1d

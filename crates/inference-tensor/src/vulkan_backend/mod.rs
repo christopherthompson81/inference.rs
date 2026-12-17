@@ -550,6 +550,46 @@ impl VulkanStorage {
         Some(recorded.map_err(vk_err).map(|()| out))
     }
 
+    // `src` scattered into `self` (laid out as `l`) along `dim` in place, or `None` where the kernel doesn't take it:
+    // f32 or 16-bit float values, u32 ids, every operand contiguous
+    fn scatter_into(
+        &self,
+        l: &Layout,
+        (ids, ids_l): (&Self, &Layout),
+        (src, src_l): (&Self, &Layout),
+        dim: usize,
+        mode: inference_vulkan::ScatterMode,
+    ) -> Option<Result<()>> {
+        if !computed(self.dtype)
+            || src.dtype != self.dtype
+            || ids.dtype != DType::U32
+            || ![l, ids_l, src_l].iter().all(|l| l.is_contiguous())
+        {
+            return None;
+        }
+        let dims = l.shape().dims();
+        let src_dims = src_l.shape().dims();
+        if dim >= dims.len() || src_dims.len() != dims.len() {
+            return None;
+        }
+        let left: usize = dims[..dim].iter().product();
+        let right: usize = dims[dim + 1..].iter().product();
+        let recorded = self.device.context.record(|r| {
+            r.scatter(&inference_vulkan::Scatter {
+                mode,
+                left,
+                src_dim: src_dims[dim],
+                dst_dim: dims[dim],
+                right,
+                half: half_of(self.dtype),
+                ids: (&ids.buffer, ids_l.start_offset()),
+                src: (&src.buffer, src_l.start_offset()),
+                dst: (&self.buffer, l.start_offset()),
+            })
+        });
+        Some(recorded.map_err(vk_err))
+    }
+
     // whether the elementwise kernels compute over it: f32 or a 16-bit float, of a rank they take
     fn native(&self, l: &Layout) -> bool {
         computed(self.dtype) && l.shape().rank() <= MAX_DIMS
@@ -5084,6 +5124,15 @@ impl BackendStorage for VulkanStorage {
         src_l: &Layout,
         dim: usize,
     ) -> Result<()> {
+        if let Some(done) = self.scatter_into(
+            l,
+            (ids, ids_l),
+            (src, src_l),
+            dim,
+            inference_vulkan::ScatterMode::Set,
+        ) {
+            return done;
+        }
         crate::vulkan::note_cpu_fallback("scatter_set", self.dtype);
         let mut cpu = self.cpu()?;
         cpu.scatter_set(l, &ids.cpu()?, ids_l, &src.cpu()?, src_l, dim)?;
@@ -5099,6 +5148,15 @@ impl BackendStorage for VulkanStorage {
         src_l: &Layout,
         dim: usize,
     ) -> Result<()> {
+        if let Some(done) = self.scatter_into(
+            l,
+            (ids, ids_l),
+            (src, src_l),
+            dim,
+            inference_vulkan::ScatterMode::Add,
+        ) {
+            return done;
+        }
         crate::vulkan::note_cpu_fallback("scatter_add_set", self.dtype);
         let mut cpu = self.cpu()?;
         cpu.scatter_add_set(l, &ids.cpu()?, ids_l, &src.cpu()?, src_l, dim)?;
@@ -5122,6 +5180,19 @@ impl BackendStorage for VulkanStorage {
         src_l: &Layout,
         dim: usize,
     ) -> Result<Self> {
+        if computed(self.dtype) && l.is_contiguous() {
+            let flat = Layout::contiguous(l.shape().clone());
+            let out = self.contiguous_copy(l)?;
+            if let Some(done) = out.scatter_into(
+                &flat,
+                (ids, ids_l),
+                (src, src_l),
+                dim,
+                inference_vulkan::ScatterMode::IndexAdd,
+            ) {
+                return done.map(|()| out);
+            }
+        }
         on_cpu!(self, "index_add", |cpu, ids, src| cpu
             .index_add(l, &ids, ids_l, &src, src_l, dim))
     }
