@@ -12,6 +12,8 @@ pub(crate) const MAP_BINDINGS: usize = 3;
 // n, rank, op, p0, p1 and the three offsets, then each of dims and the three operands' strides
 pub(crate) const MAP_PUSH_BYTES: u32 = ((8 + 4 * MAX_DIMS) * 4) as u32;
 const THREADS: usize = 256;
+/// The bytes a compare's thread packs into one word.
+pub const CMP_WORD: usize = 4;
 // enough workgroups to fill the GPU; past them each thread loops
 const MAX_GROUPS: usize = 4096;
 
@@ -68,6 +70,14 @@ pub enum MapOp {
     MaxScalar = 37,
     /// `min(x, p0)`
     MinScalar = 38,
+    Erf = 39,
+    /// the compares, run by [`Recorder::cmp`] into bytes
+    Eq = 40,
+    Ne = 41,
+    Lt = 42,
+    Le = 43,
+    Gt = 44,
+    Ge = 45,
 }
 
 impl MapOp {
@@ -76,18 +86,34 @@ impl MapOp {
         (MapOp::SiluMul as u32..=MapOp::SoftcapSiluMul as u32).contains(&(self as u32))
     }
 
+    /// A compare, 1 where it holds.
+    pub fn is_cmp(self) -> bool {
+        self as u32 >= MapOp::Eq as u32
+    }
+
     fn binary(self) -> bool {
-        (MapOp::Add as u32..=MapOp::Minimum as u32).contains(&(self as u32)) || self.is_glu()
+        (MapOp::Add as u32..=MapOp::Minimum as u32).contains(&(self as u32))
+            || self.is_glu()
+            || self.is_cmp()
     }
 }
 
-// what a map's kernel reads and writes: f32 or 16-bit float values, or 4- or 2-byte elements bit for bit
+// what a map's kernel reads and writes: f32 or 16-bit float values, or 4- or 2-byte elements bit for bit (a compare's
+// Bits32 operands u32s)
 #[derive(Clone, Copy, PartialEq)]
 enum Elements {
     F32,
     Half(Half),
     Bits32,
     Bits16,
+}
+
+/// A compare's operand type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CmpOperands {
+    F32,
+    Half(Half),
+    U32,
 }
 
 /// The 16-bit float format of a kernel's operands, computed in f32 either way.
@@ -125,6 +151,27 @@ impl Recorder<'_> {
     pub fn map_half(&self, map: &Map<'_>, half: Half) -> Result<()> {
         let params = map.params.map(f32::to_bits);
         self.map(map, params, Elements::Half(half))
+    }
+
+    /// A compare `map` into bytes, 0 or 1, contiguous in `map.out` from a word-aligned offset, over `operands`: f32,
+    /// a 16-bit float, or u32.
+    pub fn cmp(&self, map: &Map<'_>, operands: CmpOperands) -> Result<()> {
+        let n: usize = map.dims.iter().product();
+        if !map.op.is_cmp()
+            || !map.out.offset.is_multiple_of(CMP_WORD)
+            || map.out.buffer.len() < (map.out.offset + n).next_multiple_of(CMP_WORD)
+        {
+            return Err(Error::Invalid(format!(
+                "a {:?} compare over {:?}",
+                map.op, map.dims
+            )));
+        }
+        let elements = match operands {
+            CmpOperands::F32 => Elements::F32,
+            CmpOperands::Half(half) => Elements::Half(half),
+            CmpOperands::U32 => Elements::Bits32,
+        };
+        self.map(map, map.params.map(f32::to_bits), elements)
     }
 
     /// [`Self::copy_b32`] over 2-byte elements, `fill` the half `Fill` writes.
@@ -174,13 +221,25 @@ impl Recorder<'_> {
         let bytes = push_bytes(map, b, n, params, map.out.strides)?;
         let kernels = &self.context.kernels;
         let pipeline = match elements {
+            Elements::Bits16 if map.op.is_cmp() => {
+                return Err(Error::Invalid(format!("a {:?} over 16-bit words", map.op)));
+            }
+            Elements::Bits32 if map.op.is_cmp() => &kernels.cmp_u32,
+            Elements::F32 if map.op.is_cmp() => &kernels.cmp_f32,
+            Elements::Half(Half::Bf16) if map.op.is_cmp() => &kernels.cmp_bf16,
+            Elements::Half(Half::F16) if map.op.is_cmp() => &kernels.cmp_f16,
             Elements::F32 => &kernels.map_f32,
             Elements::Half(Half::Bf16) => &kernels.map_bf16,
             Elements::Half(Half::F16) => &kernels.map_f16,
             Elements::Bits32 => &kernels.copy_b32,
             Elements::Bits16 => &kernels.copy_b16,
         };
-        let groups = n.div_ceil(THREADS).min(MAX_GROUPS) as u32;
+        let threads = if map.op.is_cmp() {
+            n.div_ceil(CMP_WORD)
+        } else {
+            n
+        };
+        let groups = threads.div_ceil(THREADS).min(MAX_GROUPS) as u32;
         self.profile_shape(|| format!("{:?} n={n}", map.op), 0);
         pipeline.dispatch(
             self,
@@ -224,6 +283,78 @@ fn push_bytes(
 }
 
 pub(crate) const MAP_Q8_BINDINGS: usize = 5;
+pub(crate) const WHERE_BINDINGS: usize = 4;
+pub(crate) const WHERE_PUSH_BYTES: u32 = ((6 + 4 * MAX_DIMS) * 4) as u32;
+// where_main.glsl's flag for a byte condition
+const WHERE_COND_U8: u32 = 1;
+
+/// `out = cond != 0 ? t : f` over `dims`, `out` contiguous from its offset; `cond` bytes or u32s.
+pub struct Where<'a> {
+    pub dims: &'a [usize],
+    pub cond: Operand<'a>,
+    pub cond_u8: bool,
+    pub t: Operand<'a>,
+    pub f: Operand<'a>,
+    pub out: &'a Arc<Buffer>,
+}
+
+impl Recorder<'_> {
+    /// [`Where`] over 4-byte values, or 2-byte ones with `two_byte`, copied bit for bit.
+    pub fn where_cond(&self, w: &Where<'_>, two_byte: bool) -> Result<()> {
+        let rank = w.dims.len();
+        let n: usize = w.dims.iter().product();
+        if rank > MAX_DIMS
+            || [w.cond, w.t, w.f].iter().any(|o| o.strides.len() != rank)
+            || (w.cond_u8 && !w.cond.buffer.len().is_multiple_of(CMP_WORD))
+        {
+            return Err(Error::Invalid(format!("a where over {:?}", w.dims)));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let small = |v: usize| {
+            u32::try_from(v).map_err(|_| Error::Invalid(format!("where index {v} past u32")))
+        };
+        let flags = if w.cond_u8 { WHERE_COND_U8 } else { 0 };
+        let mut words = vec![
+            small(n)?,
+            small(rank)?,
+            flags,
+            small(w.cond.offset)?,
+            small(w.t.offset)?,
+            small(w.f.offset)?,
+        ];
+        for list in [w.dims, w.cond.strides, w.t.strides, w.f.strides] {
+            for i in 0..MAX_DIMS {
+                words.push(small(list.get(i).copied().unwrap_or(0))?);
+            }
+        }
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let kernels = &self.context.kernels;
+        let pipeline = if two_byte {
+            &kernels.where_b16
+        } else {
+            &kernels.where_b32
+        };
+        let groups = n.div_ceil(THREADS).min(MAX_GROUPS) as u32;
+        self.profile_shape(|| format!("where n={n}"), 0);
+        pipeline.dispatch(
+            self,
+            &[
+                w.cond.buffer.buffer,
+                w.t.buffer.buffer,
+                w.f.buffer.buffer,
+                w.out.buffer,
+            ],
+            &bytes,
+            [groups, 1, 1],
+        );
+        for buffer in [w.cond.buffer, w.t.buffer, w.f.buffer, w.out] {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+}
 
 impl Recorder<'_> {
     // the map into a contiguous output, its int8 blocks written and cached for the matvec that reads it; whether it
@@ -291,6 +422,73 @@ mod tests {
 
     fn buffer(context: &Arc<Context>, values: &[f32]) -> Result<Arc<Buffer>> {
         Ok(Arc::new(Buffer::with_f32(context.device(), values)?))
+    }
+
+    // u32s compare as integers (f32 would tie 2^24 and 2^24 + 1), into bytes past a word's end
+    #[test]
+    fn u32_compares_are_exact() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        let x: [u32; 5] = [1 << 24, (1 << 24) + 1, 7, u32::MAX, 0];
+        let y: [u32; 5] = [(1 << 24) + 1, 1 << 24, 7, u32::MAX - 1, 1];
+        let words = |v: &[u32]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let a = Arc::new(Buffer::with_bytes(context.device(), &words(&x))?);
+        let b = Arc::new(Buffer::with_bytes(context.device(), &words(&y))?);
+        let out = Arc::new(Buffer::new(
+            context.device(),
+            x.len().next_multiple_of(CMP_WORD),
+        )?);
+        let operand = |buffer| Operand {
+            buffer,
+            offset: 0,
+            strides: &[1],
+        };
+        for (op, want) in [
+            (MapOp::Lt, [1, 0, 0, 0, 1]),
+            (MapOp::Ge, [0, 1, 1, 1, 0]),
+            (MapOp::Eq, [0, 0, 1, 0, 0]),
+        ] {
+            let map = Map {
+                op,
+                dims: &[x.len()],
+                a: operand(&a),
+                b: Some(operand(&b)),
+                out: operand(&out),
+                params: [0.0; 2],
+            };
+            context.record(|r| r.cmp(&map, CmpOperands::U32))?;
+            assert_eq!(&out.read()?[..x.len()], &want, "{op:?}");
+        }
+        Ok(())
+    }
+
+    // f32 to u32 as Rust's `as`: truncated toward zero, negatives and NaN to 0, past u32 to its max
+    #[test]
+    fn u32_casts_saturate() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        let x = [
+            2.9f32,
+            -3.5,
+            f32::NAN,
+            5e9,
+            4294967040.0,
+            0.0,
+            f32::INFINITY,
+        ];
+        let src = buffer(&context, &x)?;
+        let out = Arc::new(Buffer::new(context.device(), x.len() * 4)?);
+        context.record(|r| r.to_u32((&src, 0), x.len(), &out))?;
+        let bytes = out.read()?;
+        let got: Vec<u32> = bytes.as_chunks::<4>().0[..x.len()]
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
+        let want: Vec<u32> = x.iter().map(|&v| v as u32).collect();
+        assert_eq!(got, want);
+        Ok(())
     }
 
     // a captured chain replays as often as asked with its input rewritten in place before each, matching the formula;

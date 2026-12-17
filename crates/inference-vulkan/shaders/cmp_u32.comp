@@ -1,0 +1,6 @@
+#version 450
+// The compares over u32 operands into packed bytes.
+#extension GL_GOOGLE_include_directive : require
+#define U32
+#define CMP_U8
+#include "map_main.glsl"

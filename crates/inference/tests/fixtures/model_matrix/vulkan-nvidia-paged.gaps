@@ -1,9 +1,8 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
 llama_paged bf16 widened:convert_bf16
 llama_paged f16 widened:convert_f16,convert_half_f16,widen_f16
-gemma3_paged f32 cpu:cmp,where_cond
-gemma3_paged bf16 cpu:cmp,where_cond widened:convert_bf16
-gemma3_paged f16 cpu:cmp,where_cond widened:convert_f16,convert_half_f16,widen_f16
+gemma3_paged bf16 widened:convert_bf16
+gemma3_paged f16 widened:convert_f16,convert_half_f16,widen_f16
 qwen3_5_paged bf16 widened:convert_bf16
 qwen3_5_paged f16 widened:convert_f16,convert_half_f16,widen_f16
 flash_next_paged f32 cpu:add,affine,try_clone

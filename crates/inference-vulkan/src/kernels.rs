@@ -394,6 +394,8 @@ kernels! {
     widen_f16: WIDEN_F16, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
     widen_u32: WIDEN_U32, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
     widen_u32_i64: WIDEN_U32_I64, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
+    widen_u8: WIDEN_U8, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
+    to_u32: TO_U32, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
     convert_bf16: CONVERT_BF16, CONVERT_BINDINGS, CONVERT_BF16_PUSH_BYTES;
     convert_half_f16: CONVERT_BF16, CONVERT_BINDINGS, CONVERT_BF16_PUSH_BYTES, HALF_F16;
     mul_mm_q8_0: MUL_MM_Q8_0, MATVECS_BINDINGS, MATMUL_Q_PUSH_BYTES;
@@ -434,6 +436,12 @@ kernels! {
     map_f16: MAP_BF16, MAP_BINDINGS, MAP_PUSH_BYTES, HALF_F16;
     copy_b32: COPY_B32, MAP_BINDINGS, MAP_PUSH_BYTES;
     copy_b16: COPY_B16, MAP_BINDINGS, MAP_PUSH_BYTES;
+    cmp_f32: CMP_F32, MAP_BINDINGS, MAP_PUSH_BYTES;
+    cmp_bf16: CMP_BF16, MAP_BINDINGS, MAP_PUSH_BYTES;
+    cmp_f16: CMP_BF16, MAP_BINDINGS, MAP_PUSH_BYTES, HALF_F16;
+    cmp_u32: CMP_U32, MAP_BINDINGS, MAP_PUSH_BYTES;
+    where_b32: WHERE_B32, crate::map::WHERE_BINDINGS, crate::map::WHERE_PUSH_BYTES;
+    where_b16: WHERE_B16, crate::map::WHERE_BINDINGS, crate::map::WHERE_PUSH_BYTES;
     rows_f32: ROWS_F32, ops::ROWS_BINDINGS, ops::ROWS_PUSH_BYTES;
     rows_bf16: ROWS_BF16, ops::ROWS_BINDINGS, ops::ROWS_PUSH_BYTES;
     rows_f16: ROWS_BF16, ops::ROWS_BINDINGS, ops::ROWS_PUSH_BYTES, HALF_F16;
@@ -2490,6 +2498,46 @@ impl Recorder<'_> {
         let groups = count.div_ceil(CONVERT_THREADS);
         let groups_x = crate::ops::grid_x(groups);
         self.context.kernels.widen_f16.dispatch(
+            self,
+            &[src.0.buffer, dst.buffer],
+            &push_words(&[count, src.1, 0])?,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(src.0.clone());
+        self.retain(dst.clone());
+        Ok(())
+    }
+
+    /// `count` bytes at `src` (its offset in bytes) as f32s into `dst` from its start; `src`'s buffer whole words.
+    pub fn widen_u8(&self, src: crate::At<'_>, count: usize, dst: &Arc<Buffer>) -> Result<()> {
+        if src.0.len() < src.1 + count || !src.0.len().is_multiple_of(4) || dst.len() / 4 < count {
+            return Err(Error::Invalid(format!("a widening of {count} bytes")));
+        }
+        self.convert_words(&self.context.kernels.widen_u8, src, count, dst)
+    }
+
+    /// `count` f32s at `src` as u32s into `dst` from its start, as Rust's `as` casts them (truncated, saturating).
+    pub fn to_u32(&self, src: crate::At<'_>, count: usize, dst: &Arc<Buffer>) -> Result<()> {
+        if src.0.len() / 4 < src.1 + count || dst.len() / 4 < count {
+            return Err(Error::Invalid(format!("a u32 cast of {count} floats")));
+        }
+        self.convert_words(&self.context.kernels.to_u32, src, count, dst)
+    }
+
+    // a one-a-thread conversion of `count` elements, push constants (count, source offset, 0)
+    fn convert_words(
+        &self,
+        kernel: &Pipeline,
+        src: crate::At<'_>,
+        count: usize,
+        dst: &Arc<Buffer>,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let groups = count.div_ceil(CONVERT_THREADS);
+        let groups_x = crate::ops::grid_x(groups);
+        kernel.dispatch(
             self,
             &[src.0.buffer, dst.buffer],
             &push_words(&[count, src.1, 0])?,

@@ -1,0 +1,6 @@
+#version 450
+// The compares over bf16 operands (f16 under HALF_F16) into packed bytes.
+#extension GL_GOOGLE_include_directive : require
+#define BF16
+#define CMP_U8
+#include "map_main.glsl"

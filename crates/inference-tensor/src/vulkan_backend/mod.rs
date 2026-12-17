@@ -5,8 +5,8 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use inference_vulkan::{
-    BlockType, Bound, Buffer, Context, E4M3_WORD, Half, MAX_DIMS, Map, MapOp, MatMul, MatOperand,
-    MatVec, MatrixCores, Operand, RowOp, Rows, Select,
+    BlockType, Bound, Buffer, CMP_WORD, CmpOperands, Context, E4M3_WORD, Half, MAX_DIMS, Map,
+    MapOp, MatMul, MatOperand, MatVec, MatrixCores, Operand, RowOp, Rows, Select, Where,
 };
 
 use crate::backend::{BackendDevice, BackendStorage};
@@ -129,8 +129,7 @@ impl VulkanDevice {
         dtype: DType,
     ) -> Result<VulkanStorage> {
         let mut buffer =
-            Buffer::for_upload(self.context.device(), bytes.len().max(MIN_BUFFER_BYTES))
-                .map_err(vk_err)?;
+            Buffer::for_upload(self.context.device(), word_bytes(bytes.len())).map_err(vk_err)?;
         buffer.write(0, bytes).map_err(vk_err)?;
         Ok(VulkanStorage {
             buffer: Arc::new(buffer),
@@ -255,6 +254,7 @@ fn unary_op(name: &str) -> Option<MapOp> {
         "round" => MapOp::Round,
         "relu" => MapOp::Relu,
         "sign" => MapOp::Sign,
+        "erf" => MapOp::Erf,
         _ => return None,
     })
 }
@@ -304,6 +304,11 @@ fn computed(dtype: DType) -> bool {
 }
 
 // the 16-bit float kernels' format for `dtype`
+// a buffer's bytes in whole words, so kernels read bytes and halves a word at a time
+fn word_bytes(bytes: usize) -> usize {
+    bytes.next_multiple_of(CMP_WORD).max(MIN_BUFFER_BYTES)
+}
+
 fn half_of(dtype: DType) -> Option<Half> {
     match dtype {
         DType::BF16 => Some(Half::Bf16),
@@ -315,7 +320,10 @@ fn half_of(dtype: DType) -> Option<Half> {
 impl VulkanStorage {
     fn empty(&self, count: usize, dtype: DType) -> Result<Self> {
         Ok(Self {
-            buffer: Arc::new(self.device.buffer(count * dtype.size_in_bytes())?),
+            buffer: Arc::new(
+                self.device
+                    .buffer(word_bytes(count * dtype.size_in_bytes()))?,
+            ),
             device: self.device.clone(),
             count,
             dtype,
@@ -4479,6 +4487,44 @@ impl BackendStorage for VulkanStorage {
     }
 
     fn cmp(&self, op: CmpOp, rhs: &Self, l: &Layout, rhs_l: &Layout) -> Result<Self> {
+        let operands = match self.dtype {
+            DType::U32 => Some(CmpOperands::U32),
+            DType::F32 => Some(CmpOperands::F32),
+            dtype => half_of(dtype).map(CmpOperands::Half),
+        };
+        if let Some(operands) =
+            operands.filter(|_| l.shape().rank() <= MAX_DIMS && rhs.dtype == self.dtype)
+        {
+            let map_op = match op {
+                CmpOp::Eq => MapOp::Eq,
+                CmpOp::Ne => MapOp::Ne,
+                CmpOp::Lt => MapOp::Lt,
+                CmpOp::Le => MapOp::Le,
+                CmpOp::Gt => MapOp::Gt,
+                CmpOp::Ge => MapOp::Ge,
+            };
+            let dims = l.shape().dims();
+            let count = l.shape().elem_count();
+            let out = self.empty(count, DType::U8)?;
+            let strides = contiguous_strides(dims);
+            let map = Map {
+                op: map_op,
+                dims,
+                a: self.operand(l),
+                b: Some(rhs.operand(rhs_l)),
+                out: Operand {
+                    buffer: &out.buffer,
+                    offset: 0,
+                    strides: &strides,
+                },
+                params: [0.0; 2],
+            };
+            self.device
+                .context
+                .record(|r| r.cmp(&map, operands))
+                .map_err(vk_err)?;
+            return Ok(out);
+        }
         on_cpu!(self, "cmp", |cpu, rhs| cpu.cmp(op, &rhs, l, rhs_l))
     }
 
@@ -4496,6 +4542,22 @@ impl BackendStorage for VulkanStorage {
                     self.device
                         .context
                         .record(|r| r.widen_u32(at, count, &out.buffer, dtype == DType::I64))
+                        .map_err(vk_err)?;
+                    return Ok(out);
+                }
+                (DType::U8, DType::F32) if self.buffer.len().is_multiple_of(CMP_WORD) => {
+                    let out = self.empty(count, dtype)?;
+                    self.device
+                        .context
+                        .record(|r| r.widen_u8(at, count, &out.buffer))
+                        .map_err(vk_err)?;
+                    return Ok(out);
+                }
+                (DType::F32, DType::U32) => {
+                    let out = self.empty(count, dtype)?;
+                    self.device
+                        .context
+                        .record(|r| r.to_u32(at, count, &out.buffer))
                         .map_err(vk_err)?;
                     return Ok(out);
                 }
@@ -4617,6 +4679,31 @@ impl BackendStorage for VulkanStorage {
         f: &Self,
         f_l: &Layout,
     ) -> Result<Self> {
+        let cond_u8 = self.dtype == DType::U8;
+        let cond_ok =
+            (cond_u8 && self.buffer.len().is_multiple_of(CMP_WORD)) || self.dtype == DType::U32;
+        let value_bytes = t.dtype.size_in_bytes();
+        if cond_ok
+            && matches!(value_bytes, 2 | 4)
+            && f.dtype == t.dtype
+            && l.shape().rank() <= MAX_DIMS
+        {
+            let count = l.shape().elem_count();
+            let out = t.empty(count, t.dtype)?;
+            let w = Where {
+                dims: l.shape().dims(),
+                cond: self.operand(l),
+                cond_u8,
+                t: t.operand(t_l),
+                f: f.operand(f_l),
+                out: &out.buffer,
+            };
+            self.device
+                .context
+                .record(|r| r.where_cond(&w, value_bytes == 2))
+                .map_err(vk_err)?;
+            return Ok(out);
+        }
         on_cpu!(self, "where_cond", |cpu, t, f| cpu
             .where_cond(l, &t, t_l, &f, f_l))
     }
