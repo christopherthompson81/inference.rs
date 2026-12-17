@@ -1,0 +1,6 @@
+#version 450
+// The rows of an IQ3_KT matrix at a list of ids, dequantized.
+#extension GL_GOOGLE_include_directive : require
+#include "embed_head.glsl"
+#include "iq3_kt_int8.glsl"
+#include "embed_main.glsl"

@@ -12,6 +12,8 @@ uint iq4_nl_value(uint idx) {
     return (table >> (8 * (idx & 3u))) & 0xffu;
 }
 
+// a type reading single values only (IQ4_NL_VALUES_ONLY) skips the pairs and their shared copy
+#ifndef IQ4_NL_VALUES_ONLY
 // byte b's two table values, b & 15's in bits 0..7 and b >> 4's in bits 16..23: a byte's nibbles in one read
 shared uint IQ4_PAIRS[256];
 
@@ -34,3 +36,4 @@ void iq4_nl_words(uint q, out uint low, out uint high) {
         high |= (pair >> 16) << (8 * k);
     }
 }
+#endif

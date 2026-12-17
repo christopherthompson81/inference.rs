@@ -1929,6 +1929,16 @@ pub(crate) fn block_type(kind: crate::vulkan::BlockKind) -> BlockType {
         K::Iq3Xxs => BlockType::IQ3XXS,
         K::Iq1S => BlockType::IQ1S,
         K::Iq1M => BlockType::IQ1M,
+        K::Iq2K => BlockType::IQ2K,
+        K::Iq3K => BlockType::IQ3K,
+        K::Iq4K => BlockType::IQ4K,
+        K::Iq2Ks => BlockType::IQ2KS,
+        K::Iq3Ks => BlockType::IQ3KS,
+        K::Iq4Kss => BlockType::IQ4KSS,
+        K::Iq2Kl => BlockType::IQ2KL,
+        K::Iq1Kt => BlockType::IQ1KT,
+        K::Iq2Kt => BlockType::IQ2KT,
+        K::Iq3Kt => BlockType::IQ3KT,
     }
 }
 
@@ -1958,21 +1968,28 @@ pub(crate) fn block_kind(ty: BlockType) -> crate::vulkan::BlockKind {
         BlockType::IQ3XXS => K::Iq3Xxs,
         BlockType::IQ1S => K::Iq1S,
         BlockType::IQ1M => K::Iq1M,
+        BlockType::IQ2K => K::Iq2K,
+        BlockType::IQ3K => K::Iq3K,
+        BlockType::IQ4K => K::Iq4K,
+        BlockType::IQ2KS => K::Iq2Ks,
+        BlockType::IQ3KS => K::Iq3Ks,
+        BlockType::IQ4KSS => K::Iq4Kss,
+        BlockType::IQ2KL => K::Iq2Kl,
+        BlockType::IQ1KT => K::Iq1Kt,
+        BlockType::IQ2KT => K::Iq2Kt,
+        BlockType::IQ3KT => K::Iq3Kt,
     }
 }
 
 // an MXFP4 block in a GGUF file: its E8M0 scale byte and 16 bytes of nibbles
 const MXFP4_FILE_BLOCK_BYTES: usize = 17;
-// an IQ4_KS row in a GGUF file leads with its f32 scale, then 136-byte blocks
-const IQ4_KS_ROW_SCALE_BYTES: usize = 4;
 
 // a row of `cols` values of `ty` as a GGUF file stores it
 fn file_row_bytes(ty: BlockType, cols: usize) -> usize {
     let blocks = cols / ty.block_values();
     match ty {
         BlockType::MXFP4 => blocks * MXFP4_FILE_BLOCK_BYTES,
-        BlockType::IQ4KS => IQ4_KS_ROW_SCALE_BYTES + blocks * ty.block_bytes(),
-        _ => blocks * ty.block_bytes(),
+        _ => ty.row_scale_bytes() + blocks * ty.block_bytes(),
     }
 }
 
@@ -6437,6 +6454,16 @@ mod tests {
             BlockKind::Iq3Xxs,
             BlockKind::Iq1S,
             BlockKind::Iq1M,
+            BlockKind::Iq2K,
+            BlockKind::Iq3K,
+            BlockKind::Iq4K,
+            BlockKind::Iq2Ks,
+            BlockKind::Iq3Ks,
+            BlockKind::Iq4Kss,
+            BlockKind::Iq2Kl,
+            BlockKind::Iq1Kt,
+            BlockKind::Iq2Kt,
+            BlockKind::Iq3Kt,
         ] {
             let ty = super::block_type(kind);
             let file_row = super::file_row_bytes(ty, cols);
@@ -6450,14 +6477,18 @@ mod tests {
                     (seed & 0x3f) as u8
                 })
                 .collect();
-            // MXFP4's E8M0 scales and IQ4_KS's f32 row scales near 1, where random bytes would make them vanish
-            match ty {
-                BlockType::MXFP4 => bytes
+            // MXFP4's E8M0 scales and the row scales (f32, or f16 at 2 bytes) near 1, where random bytes would make them
+            // vanish
+            match (ty, ty.row_scale_bytes()) {
+                (BlockType::MXFP4, _) => bytes
                     .as_chunks_mut::<{ super::MXFP4_FILE_BLOCK_BYTES }>()
                     .0
                     .iter_mut()
                     .for_each(|b| b[0] = 120 + b[0] % 8),
-                BlockType::IQ4KS => bytes
+                (_, 2) => bytes.chunks_exact_mut(file_row).for_each(|row| {
+                    row[..2].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes())
+                }),
+                (_, 4) => bytes
                     .chunks_exact_mut(file_row)
                     .for_each(|row| row[..4].copy_from_slice(&0.01f32.to_le_bytes())),
                 _ => {}

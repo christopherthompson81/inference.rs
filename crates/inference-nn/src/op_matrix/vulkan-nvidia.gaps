@@ -145,96 +145,51 @@ iq1m_70_rows bf16 widened:convert_bf16,convert_f16_bf16
 iq1m_70_rows f16 widened:widen_f16
 iq1m_200_rows bf16 widened:convert_bf16,convert_f16_bf16
 iq1m_200_rows f16 widened:widen_f16
-iq1kt_1_rows f32 error
-iq1kt_1_rows bf16 error
-iq1kt_1_rows f16 error
-iq1kt_3_rows f32 error
-iq1kt_3_rows bf16 error
-iq1kt_3_rows f16 error
-iq1kt_8_rows f32 error
-iq1kt_8_rows bf16 error
-iq1kt_8_rows f16 error
-iq1kt_70_rows f32 error
-iq1kt_70_rows bf16 error
-iq1kt_70_rows f16 error
-iq1kt_200_rows f32 error
-iq1kt_200_rows bf16 error
-iq1kt_200_rows f16 error
-iq2kt_1_rows f32 error
-iq2kt_1_rows bf16 error
-iq2kt_1_rows f16 error
-iq2kt_3_rows f32 error
-iq2kt_3_rows bf16 error
-iq2kt_3_rows f16 error
-iq2kt_8_rows f32 error
-iq2kt_8_rows bf16 error
-iq2kt_8_rows f16 error
-iq2kt_70_rows f32 error
-iq2kt_70_rows bf16 error
-iq2kt_70_rows f16 error
-iq2kt_200_rows f32 error
-iq2kt_200_rows bf16 error
-iq2kt_200_rows f16 error
-iq3kt_1_rows f32 error
-iq3kt_1_rows bf16 error
-iq3kt_1_rows f16 error
-iq3kt_3_rows f32 error
-iq3kt_3_rows bf16 error
-iq3kt_3_rows f16 error
-iq3kt_8_rows f32 error
-iq3kt_8_rows bf16 error
-iq3kt_8_rows f16 error
-iq3kt_70_rows f32 error
-iq3kt_70_rows bf16 error
-iq3kt_70_rows f16 error
-iq3kt_200_rows f32 error
-iq3kt_200_rows bf16 error
-iq3kt_200_rows f16 error
-iq2k_1_rows f32 error
-iq2k_1_rows bf16 error
-iq2k_1_rows f16 error
-iq2k_3_rows f32 error
-iq2k_3_rows bf16 error
-iq2k_3_rows f16 error
-iq2k_8_rows f32 error
-iq2k_8_rows bf16 error
-iq2k_8_rows f16 error
-iq2k_70_rows f32 error
-iq2k_70_rows bf16 error
-iq2k_70_rows f16 error
-iq2k_200_rows f32 error
-iq2k_200_rows bf16 error
-iq2k_200_rows f16 error
-iq3k_1_rows f32 error
-iq3k_1_rows bf16 error
-iq3k_1_rows f16 error
-iq3k_3_rows f32 error
-iq3k_3_rows bf16 error
-iq3k_3_rows f16 error
-iq3k_8_rows f32 error
-iq3k_8_rows bf16 error
-iq3k_8_rows f16 error
-iq3k_70_rows f32 error
-iq3k_70_rows bf16 error
-iq3k_70_rows f16 error
-iq3k_200_rows f32 error
-iq3k_200_rows bf16 error
-iq3k_200_rows f16 error
-iq4k_1_rows f32 error
-iq4k_1_rows bf16 error
-iq4k_1_rows f16 error
-iq4k_3_rows f32 error
-iq4k_3_rows bf16 error
-iq4k_3_rows f16 error
-iq4k_8_rows f32 error
-iq4k_8_rows bf16 error
-iq4k_8_rows f16 error
-iq4k_70_rows f32 error
-iq4k_70_rows bf16 error
-iq4k_70_rows f16 error
-iq4k_200_rows f32 error
-iq4k_200_rows bf16 error
-iq4k_200_rows f16 error
+iq1kt_1_rows f16 widened:convert_f16,widen_f16
+iq1kt_3_rows f16 widened:convert_f16,widen_f16
+iq1kt_8_rows bf16 widened:convert_bf16
+iq1kt_8_rows f16 widened:convert_f16,widen_f16
+iq1kt_70_rows bf16 widened:convert_bf16,convert_f16_bf16
+iq1kt_70_rows f16 widened:widen_f16
+iq1kt_200_rows f16 widened:convert_f16,widen_f16
+iq2kt_1_rows f16 widened:convert_f16,widen_f16
+iq2kt_3_rows f16 widened:convert_f16,widen_f16
+iq2kt_8_rows bf16 widened:convert_bf16
+iq2kt_8_rows f16 widened:convert_f16,widen_f16
+iq2kt_70_rows bf16 widened:convert_bf16,convert_f16_bf16
+iq2kt_70_rows f16 widened:widen_f16
+iq2kt_200_rows f16 widened:convert_f16,widen_f16
+iq3kt_1_rows f16 widened:convert_f16,widen_f16
+iq3kt_3_rows f16 widened:convert_f16,widen_f16
+iq3kt_8_rows bf16 widened:convert_bf16
+iq3kt_8_rows f16 widened:convert_f16,widen_f16
+iq3kt_70_rows bf16 widened:convert_bf16,convert_f16_bf16
+iq3kt_70_rows f16 widened:widen_f16
+iq3kt_200_rows f16 widened:convert_f16,widen_f16
+iq2k_1_rows f16 widened:convert_f16,widen_f16
+iq2k_3_rows f16 widened:convert_f16,widen_f16
+iq2k_8_rows bf16 widened:convert_bf16
+iq2k_8_rows f16 widened:convert_f16,widen_f16
+iq2k_70_rows bf16 widened:convert_bf16,convert_f16_bf16
+iq2k_70_rows f16 widened:widen_f16
+iq2k_200_rows bf16 widened:convert_bf16,convert_f16_bf16
+iq2k_200_rows f16 widened:widen_f16
+iq3k_1_rows f16 widened:convert_f16,widen_f16
+iq3k_3_rows f16 widened:convert_f16,widen_f16
+iq3k_8_rows bf16 widened:convert_bf16
+iq3k_8_rows f16 widened:convert_f16,widen_f16
+iq3k_70_rows bf16 widened:convert_bf16,convert_f16_bf16
+iq3k_70_rows f16 widened:widen_f16
+iq3k_200_rows bf16 widened:convert_bf16,convert_f16_bf16
+iq3k_200_rows f16 widened:widen_f16
+iq4k_1_rows f16 widened:convert_f16,widen_f16
+iq4k_3_rows f16 widened:convert_f16,widen_f16
+iq4k_8_rows bf16 widened:convert_bf16
+iq4k_8_rows f16 widened:convert_f16,widen_f16
+iq4k_70_rows bf16 widened:convert_bf16,convert_f16_bf16
+iq4k_70_rows f16 widened:widen_f16
+iq4k_200_rows bf16 widened:convert_bf16,convert_f16_bf16
+iq4k_200_rows f16 widened:widen_f16
 iq4ks_1_rows f16 widened:convert_f16,widen_f16
 iq4ks_3_rows f16 widened:convert_f16,widen_f16
 iq4ks_8_rows bf16 widened:convert_bf16
@@ -242,66 +197,34 @@ iq4ks_8_rows f16 widened:convert_f16,widen_f16
 iq4ks_70_rows bf16 widened:convert_bf16,convert_f16_bf16
 iq4ks_70_rows f16 widened:widen_f16
 iq4ks_200_rows f16 widened:convert_f16,widen_f16
-iq2ks_1_rows f32 error
-iq2ks_1_rows bf16 error
-iq2ks_1_rows f16 error
-iq2ks_3_rows f32 error
-iq2ks_3_rows bf16 error
-iq2ks_3_rows f16 error
-iq2ks_8_rows f32 error
-iq2ks_8_rows bf16 error
-iq2ks_8_rows f16 error
-iq2ks_70_rows f32 error
-iq2ks_70_rows bf16 error
-iq2ks_70_rows f16 error
-iq2ks_200_rows f32 error
-iq2ks_200_rows bf16 error
-iq2ks_200_rows f16 error
-iq4kss_1_rows f32 error
-iq4kss_1_rows bf16 error
-iq4kss_1_rows f16 error
-iq4kss_3_rows f32 error
-iq4kss_3_rows bf16 error
-iq4kss_3_rows f16 error
-iq4kss_8_rows f32 error
-iq4kss_8_rows bf16 error
-iq4kss_8_rows f16 error
-iq4kss_70_rows f32 error
-iq4kss_70_rows bf16 error
-iq4kss_70_rows f16 error
-iq4kss_200_rows f32 error
-iq4kss_200_rows bf16 error
-iq4kss_200_rows f16 error
-iq3ks_1_rows f32 error
-iq3ks_1_rows bf16 error
-iq3ks_1_rows f16 error
-iq3ks_3_rows f32 error
-iq3ks_3_rows bf16 error
-iq3ks_3_rows f16 error
-iq3ks_8_rows f32 error
-iq3ks_8_rows bf16 error
-iq3ks_8_rows f16 error
-iq3ks_70_rows f32 error
-iq3ks_70_rows bf16 error
-iq3ks_70_rows f16 error
-iq3ks_200_rows f32 error
-iq3ks_200_rows bf16 error
-iq3ks_200_rows f16 error
-iq2kl_1_rows f32 error
-iq2kl_1_rows bf16 error
-iq2kl_1_rows f16 error
-iq2kl_3_rows f32 error
-iq2kl_3_rows bf16 error
-iq2kl_3_rows f16 error
-iq2kl_8_rows f32 error
-iq2kl_8_rows bf16 error
-iq2kl_8_rows f16 error
-iq2kl_70_rows f32 error
-iq2kl_70_rows bf16 error
-iq2kl_70_rows f16 error
-iq2kl_200_rows f32 error
-iq2kl_200_rows bf16 error
-iq2kl_200_rows f16 error
+iq2ks_1_rows f16 widened:convert_f16,widen_f16
+iq2ks_3_rows f16 widened:convert_f16,widen_f16
+iq2ks_8_rows bf16 widened:convert_bf16
+iq2ks_8_rows f16 widened:convert_f16,widen_f16
+iq2ks_70_rows bf16 widened:convert_bf16,convert_f16_bf16
+iq2ks_70_rows f16 widened:widen_f16
+iq2ks_200_rows f16 widened:convert_f16,widen_f16
+iq4kss_1_rows f16 widened:convert_f16,widen_f16
+iq4kss_3_rows f16 widened:convert_f16,widen_f16
+iq4kss_8_rows bf16 widened:convert_bf16
+iq4kss_8_rows f16 widened:convert_f16,widen_f16
+iq4kss_70_rows bf16 widened:convert_bf16,convert_f16_bf16
+iq4kss_70_rows f16 widened:widen_f16
+iq4kss_200_rows f16 widened:convert_f16,widen_f16
+iq3ks_1_rows f16 widened:convert_f16,widen_f16
+iq3ks_3_rows f16 widened:convert_f16,widen_f16
+iq3ks_8_rows bf16 widened:convert_bf16
+iq3ks_8_rows f16 widened:convert_f16,widen_f16
+iq3ks_70_rows bf16 widened:convert_bf16,convert_f16_bf16
+iq3ks_70_rows f16 widened:widen_f16
+iq3ks_200_rows f16 widened:convert_f16,widen_f16
+iq2kl_1_rows f16 widened:convert_f16,widen_f16
+iq2kl_3_rows f16 widened:convert_f16,widen_f16
+iq2kl_8_rows bf16 widened:convert_bf16
+iq2kl_8_rows f16 widened:convert_f16,widen_f16
+iq2kl_70_rows bf16 widened:convert_bf16,convert_f16_bf16
+iq2kl_70_rows f16 widened:widen_f16
+iq2kl_200_rows f16 widened:convert_f16,widen_f16
 mxfp4_1_rows f16 widened:convert_f16,widen_f16
 mxfp4_3_rows f16 widened:convert_f16,widen_f16
 mxfp4_8_rows bf16 widened:convert_bf16
@@ -440,161 +363,61 @@ experts_iq1m_3_tokens f16 widened:convert_f16,widen_f16
 experts_iq1m_8_tokens f16 widened:convert_f16,widen_f16
 experts_iq1m_70_tokens f16 widened:convert_f16,widen_f16
 experts_iq1m_200_tokens f16 widened:convert_f16,widen_f16
-experts_iq1kt_1_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq1kt_1_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq1kt_1_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq1kt_3_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq1kt_3_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq1kt_3_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq1kt_8_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq1kt_8_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq1kt_8_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq1kt_70_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq1kt_70_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq1kt_70_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq1kt_200_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq1kt_200_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq1kt_200_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2kt_1_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2kt_1_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2kt_1_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2kt_3_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2kt_3_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2kt_3_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2kt_8_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2kt_8_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2kt_8_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2kt_70_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2kt_70_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2kt_70_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2kt_200_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2kt_200_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2kt_200_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq3kt_1_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq3kt_1_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq3kt_1_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq3kt_3_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq3kt_3_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq3kt_3_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq3kt_8_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq3kt_8_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq3kt_8_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq3kt_70_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq3kt_70_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq3kt_70_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq3kt_200_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq3kt_200_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq3kt_200_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2k_1_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2k_1_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2k_1_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2k_3_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2k_3_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2k_3_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2k_8_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2k_8_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2k_8_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2k_70_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2k_70_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2k_70_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2k_200_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2k_200_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2k_200_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq3k_1_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq3k_1_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq3k_1_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq3k_3_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq3k_3_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq3k_3_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq3k_8_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq3k_8_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq3k_8_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq3k_70_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq3k_70_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq3k_70_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq3k_200_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq3k_200_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq3k_200_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq4k_1_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq4k_1_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq4k_1_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq4k_3_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq4k_3_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq4k_3_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq4k_8_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq4k_8_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq4k_8_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq4k_70_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq4k_70_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq4k_70_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq4k_200_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq4k_200_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq4k_200_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
+experts_iq1kt_1_tokens f16 widened:convert_f16,widen_f16
+experts_iq1kt_3_tokens f16 widened:convert_f16,widen_f16
+experts_iq1kt_8_tokens f16 widened:convert_f16,widen_f16
+experts_iq1kt_70_tokens f16 widened:convert_f16,widen_f16
+experts_iq1kt_200_tokens f16 widened:convert_f16,widen_f16
+experts_iq2kt_1_tokens f16 widened:convert_f16,widen_f16
+experts_iq2kt_3_tokens f16 widened:convert_f16,widen_f16
+experts_iq2kt_8_tokens f16 widened:convert_f16,widen_f16
+experts_iq2kt_70_tokens f16 widened:convert_f16,widen_f16
+experts_iq2kt_200_tokens f16 widened:convert_f16,widen_f16
+experts_iq3kt_1_tokens f16 widened:convert_f16,widen_f16
+experts_iq3kt_3_tokens f16 widened:convert_f16,widen_f16
+experts_iq3kt_8_tokens f16 widened:convert_f16,widen_f16
+experts_iq3kt_70_tokens f16 widened:convert_f16,widen_f16
+experts_iq3kt_200_tokens f16 widened:convert_f16,widen_f16
+experts_iq2k_1_tokens f16 widened:convert_f16,widen_f16
+experts_iq2k_3_tokens f16 widened:convert_f16,widen_f16
+experts_iq2k_8_tokens f16 widened:convert_f16,widen_f16
+experts_iq2k_70_tokens f16 widened:convert_f16,widen_f16
+experts_iq2k_200_tokens f16 widened:convert_f16,widen_f16
+experts_iq3k_1_tokens f16 widened:convert_f16,widen_f16
+experts_iq3k_3_tokens f16 widened:convert_f16,widen_f16
+experts_iq3k_8_tokens f16 widened:convert_f16,widen_f16
+experts_iq3k_70_tokens f16 widened:convert_f16,widen_f16
+experts_iq3k_200_tokens f16 widened:convert_f16,widen_f16
+experts_iq4k_1_tokens f16 widened:convert_f16,widen_f16
+experts_iq4k_3_tokens f16 widened:convert_f16,widen_f16
+experts_iq4k_8_tokens f16 widened:convert_f16,widen_f16
+experts_iq4k_70_tokens f16 widened:convert_f16,widen_f16
+experts_iq4k_200_tokens f16 widened:convert_f16,widen_f16
 experts_iq4ks_1_tokens f16 widened:convert_f16,widen_f16
 experts_iq4ks_3_tokens f16 widened:convert_f16,widen_f16
 experts_iq4ks_8_tokens f16 widened:convert_f16,widen_f16
 experts_iq4ks_70_tokens f16 widened:convert_f16,widen_f16
 experts_iq4ks_200_tokens f16 widened:convert_f16,widen_f16
-experts_iq2ks_1_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2ks_1_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2ks_1_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2ks_3_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2ks_3_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2ks_3_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2ks_8_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2ks_8_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2ks_8_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2ks_70_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2ks_70_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2ks_70_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2ks_200_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2ks_200_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2ks_200_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq4kss_1_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq4kss_1_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq4kss_1_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq4kss_3_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq4kss_3_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq4kss_3_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq4kss_8_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq4kss_8_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq4kss_8_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq4kss_70_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq4kss_70_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq4kss_70_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq4kss_200_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq4kss_200_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq4kss_200_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq3ks_1_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq3ks_1_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq3ks_1_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq3ks_3_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq3ks_3_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq3ks_3_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq3ks_8_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq3ks_8_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq3ks_8_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq3ks_70_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq3ks_70_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq3ks_70_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq3ks_200_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq3ks_200_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq3ks_200_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2kl_1_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2kl_1_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2kl_1_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2kl_3_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2kl_3_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2kl_3_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2kl_8_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2kl_8_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2kl_8_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2kl_70_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2kl_70_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2kl_70_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
-experts_iq2kl_200_tokens f32 cpu:moe_experts_mapped_cpu
-experts_iq2kl_200_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
-experts_iq2kl_200_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
+experts_iq2ks_1_tokens f16 widened:convert_f16,widen_f16
+experts_iq2ks_3_tokens f16 widened:convert_f16,widen_f16
+experts_iq2ks_8_tokens f16 widened:convert_f16,widen_f16
+experts_iq2ks_70_tokens f16 widened:convert_f16,widen_f16
+experts_iq2ks_200_tokens f16 widened:convert_f16,widen_f16
+experts_iq4kss_1_tokens f16 widened:convert_f16,widen_f16
+experts_iq4kss_3_tokens f16 widened:convert_f16,widen_f16
+experts_iq4kss_8_tokens f16 widened:convert_f16,widen_f16
+experts_iq4kss_70_tokens f16 widened:convert_f16,widen_f16
+experts_iq4kss_200_tokens f16 widened:convert_f16,widen_f16
+experts_iq3ks_1_tokens f16 widened:convert_f16,widen_f16
+experts_iq3ks_3_tokens f16 widened:convert_f16,widen_f16
+experts_iq3ks_8_tokens f16 widened:convert_f16,widen_f16
+experts_iq3ks_70_tokens f16 widened:convert_f16,widen_f16
+experts_iq3ks_200_tokens f16 widened:convert_f16,widen_f16
+experts_iq2kl_1_tokens f16 widened:convert_f16,widen_f16
+experts_iq2kl_3_tokens f16 widened:convert_f16,widen_f16
+experts_iq2kl_8_tokens f16 widened:convert_f16,widen_f16
+experts_iq2kl_70_tokens f16 widened:convert_f16,widen_f16
+experts_iq2kl_200_tokens f16 widened:convert_f16,widen_f16
 experts_mxfp4_1_tokens f16 widened:convert_f16,widen_f16
 experts_mxfp4_3_tokens f16 widened:convert_f16,widen_f16
 experts_mxfp4_8_tokens f16 widened:convert_f16,widen_f16
