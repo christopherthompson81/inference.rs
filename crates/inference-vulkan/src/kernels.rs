@@ -4,6 +4,7 @@ use crate::dequant;
 use crate::kit::{Pipeline, PipelineCache, PipelineSpec};
 use crate::map::{MAP_BINDINGS, MAP_PUSH_BYTES};
 use crate::ops;
+use crate::scatter;
 use crate::sort;
 use crate::{Bound, Buffer};
 use crate::{Error, Recorder, Result, shaders};
@@ -463,6 +464,9 @@ kernels! {
     asort_fill_bf16: ASORT_FILL, sort::SORT_FILL_BINDINGS, sort::SORT_FILL_PUSH_BYTES, 1;
     asort_fill_f16: ASORT_FILL, sort::SORT_FILL_BINDINGS, sort::SORT_FILL_PUSH_BYTES, 2;
     asort_fill_u32: ASORT_FILL, sort::SORT_FILL_BINDINGS, sort::SORT_FILL_PUSH_BYTES, 3;
+    scatter_f32: SCATTER, scatter::SCATTER_BINDINGS, scatter::SCATTER_PUSH_BYTES, 0;
+    scatter_bf16: SCATTER, scatter::SCATTER_BINDINGS, scatter::SCATTER_PUSH_BYTES, 1;
+    scatter_f16: SCATTER, scatter::SCATTER_BINDINGS, scatter::SCATTER_PUSH_BYTES, 2;
     asort_step: ASORT_STEP, sort::SORT_STEP_BINDINGS, sort::SORT_STEP_PUSH_BYTES;
     asort_unpad: ASORT_UNPAD, sort::SORT_UNPAD_BINDINGS, sort::SORT_UNPAD_PUSH_BYTES;
     matmul_f32: MATMUL_F32, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;

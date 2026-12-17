@@ -10,6 +10,7 @@ mod kernels;
 mod map;
 mod ops;
 pub mod residual;
+mod scatter;
 mod sort;
 mod shaders {
     include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
@@ -42,6 +43,7 @@ pub use ops::{
     RankedTopK, RelPosAttn, Rope, RopeRows, Router, RouterFn, RowNorm, RowNormMode, RowOp, Rows,
     SCAN_CHUNKED_STATE, SCAN_MAX_STATE, ScanStep, Select, ShortConvStep,
 };
+pub use scatter::{Scatter, ScatterMode};
 pub use sort::{ArgSort, SORT_SHARED_MAX_COLS, SortValues};
 pub use vulkan_kernel_kit as kit;
 pub use vulkan_kernel_kit::{
