@@ -1244,3 +1244,22 @@ K and add through shared memory at the end. Q4_K 4096 x 4096, 8 rows (shipped mu
 - Builds only where the int8 depth is 32 (NVIDIA, the layouts the kit pins); the shared-staged `mul_mvq_cm` build and
   its K split in `mul_mmq_cm_main.glsl` are dropped. Left: ~1.4x CUDA (Q4_K 23.3 vs 16.7); other types need their
   own `lane_load` (the generic whole-block unpack per lane ran 55-80 us).
+
+## Run 49 - 2026-12-17 15:15
+
+#1338 continued: `lane_load`/`lane_sub` for Q5_K, IQ4_XS, Q4_0, Q8_0 and Q6_K, so their 6-8 row matvecs take
+`mul_mvq_tc`. Q4_0, Q8_0 and Q6_K blocks sit at odd u16s and are read by 16-bit pairs; the others by word, so the
+build needs 4-byte weights there and rows in whole 8-block groups (`mvq_tc_takes`, apart from `mmq_cm_takes`, whose
+Q4_K would have taken a 2-byte offset the word loads misread).
+- Q6_K's halves have their own scales: two 16 x 16 x 32 products a block, A holding only word t (first 16 values) or
+  4 + t (second), and q - 32 made signed in the words (offset binary XOR 0x20, sign-extended) so no half sums are
+  needed (`LANE_SPLIT`).
+- Speed column, 8 rows, 4096 x 4096 (before -> after): Q5_K 33.9 -> 25.5, IQ4_XS 31.1 -> 25.3, Q4_0 28.3 -> 23.7,
+  Q8_0 39.4 -> 36.1, Q6_K 36.1 -> 28.9. Q8_0 gains least: 17 u16 blocks, 16-bit loads.
+- Break probes caught on every dtype: Q5_K fifth bit of the wrong sub-block 1.3, IQ4_XS scale - 31 3.5e-2, Q4_0
+  offset -7 2.4e-1, Q8_0 words swapped 1.5, Q6_K neighbouring scale 1.4.
+- Gap lists: the bf16 rows of all five at 8 rows, and their ISQ/UQFF loader rows (Q8_1 uploads as Q8_0), lose
+  `widened:convert_bf16`.
+- #1338's other item, IQ3_S at one row (33-38 vs CUDA 19-20 when filed): 23.3 us in today's speed column
+  (`mat_vecs_iq3_s`), ~1.2x CUDA, from the decoder work since. Left on #1338: the verify build's ~23 us floor (Q4_K
+  23.3 vs 16.7; its time is flat in rows while the 1-row matvec takes 15).

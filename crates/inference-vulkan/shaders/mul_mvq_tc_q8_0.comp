@@ -1,0 +1,26 @@
+#version 450
+// The register-fed int8 matrix-core matvec over a Q8_0 W for a verify step's few activation rows (mul_mvq_tc_main.glsl).
+#extension GL_GOOGLE_include_directive : require
+#define MMQ_THREADS 128
+#define KSPLIT 4
+#include "mul_mmq_cm_head.glsl"
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint cols;
+    // element offsets into the bound buffers: `w` in u16s, `y` in floats
+    uint w_base;
+    uint y_base;
+    // activation rows; output row t is `rows` long
+    uint m;
+    // where the blocks' (d, d * sum q) start, in vec2s
+    uint s_off;
+} pc;
+
+#include "q8_0_int8.glsl"
+
+bool y_bf16() {
+    return (pc.m & Y_BF16_BIT) != 0u;
+}
+
+#include "mul_mvq_tc_main.glsl"

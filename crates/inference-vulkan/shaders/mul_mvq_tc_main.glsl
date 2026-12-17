@@ -18,7 +18,7 @@ const uint TC_DEPTH = 32;
 const uint A_ELEMS = TC_ROWS * TC_DEPTH / SUBGROUP;
 const uint ACC_ELEMS = TC_ROWS * TC_TOKENS / SUBGROUP;
 // blocks a subgroup loads before multiplying them: the type's lane_load (LANE_BLOCKS, LANE_WORDS a row), and lane_sub
-// for each block's two words and (scale, offset)
+// for each block's two words and (scale, offset), or with LANE_SPLIT signed words and its halves' two scales
 const uint GROUP = LANE_BLOCKS;
 
 // the activations in fragment order (tc_layout.glsl): a lane's B words, and its columns' scales and sums
@@ -92,8 +92,29 @@ void main() {
             coopmat<int8_t, gl_ScopeSubgroup, TC_ROWS, TC_DEPTH, gl_MatrixUseA> a;
             coopmat<int8_t, gl_ScopeSubgroup, TC_DEPTH, TC_TOKENS, gl_MatrixUseB> bm;
             [[unroll]] for (uint e = 0; e < A_ELEMS; e++) {
-                a[e] = int8_t(bitfieldExtract(int(aw[j][e >> 3][(e >> 2) & 1]), int(8 * (e & 3)), 8));
                 bm[e] = e < 8 ? int8_t(bitfieldExtract(int(bw[j][(e >> 2) & 1]), int(8 * (e & 3)), 8)) : int8_t(0);
+            }
+#ifdef LANE_SPLIT
+            // a lane's word t is in the block's first 16 values and 4 + t in its second: a product a half, each
+            // holding only its half's words
+            coopmat<int8_t, gl_ScopeSubgroup, TC_ROWS, TC_DEPTH, gl_MatrixUseA> a2;
+            [[unroll]] for (uint e = 0; e < A_ELEMS; e++) {
+                int8_t v = int8_t(bitfieldExtract(int(aw[j][e >> 3][(e >> 2) & 1]), int(8 * (e & 3)), 8));
+                a[e] = ((e >> 2) & 1) == 0 ? v : int8_t(0);
+                a2[e] = ((e >> 2) & 1) == 1 ? v : int8_t(0);
+            }
+            coopmat<int32_t, gl_ScopeSubgroup, TC_ROWS, TC_TOKENS, gl_MatrixUseAccumulator> acc =
+                coopmat<int32_t, gl_ScopeSubgroup, TC_ROWS, TC_TOKENS, gl_MatrixUseAccumulator>(0);
+            coopmat<int32_t, gl_ScopeSubgroup, TC_ROWS, TC_TOKENS, gl_MatrixUseAccumulator> acc2 = acc;
+            acc = coopMatMulAdd(a, bm, acc);
+            acc2 = coopMatMulAdd(a2, bm, acc2);
+            [[unroll]] for (uint e = 0; e < ACC_ELEMS; e++) {
+                vec2 w2 = wc[j][e >> 2];
+                sums[e] = fma(fma(float(acc[e]), w2.x, float(acc2[e]) * w2.y), xd[j][e & 3].x, sums[e]);
+            }
+#else
+            [[unroll]] for (uint e = 0; e < A_ELEMS; e++) {
+                a[e] = int8_t(bitfieldExtract(int(aw[j][e >> 3][(e >> 2) & 1]), int(8 * (e & 3)), 8));
             }
             coopmat<int32_t, gl_ScopeSubgroup, TC_ROWS, TC_TOKENS, gl_MatrixUseAccumulator> acc =
                 coopmat<int32_t, gl_ScopeSubgroup, TC_ROWS, TC_TOKENS, gl_MatrixUseAccumulator>(0);
@@ -103,6 +124,7 @@ void main() {
                 vec2 x2 = xd[j][e & 3];
                 sums[e] = fma(float(acc[e]) * w2.x, x2.x, fma(w2.y, x2.y, sums[e]));
             }
+#endif
         }
     }
 
