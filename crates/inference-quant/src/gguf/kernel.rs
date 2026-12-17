@@ -216,6 +216,7 @@ impl GgufType {
             Self::Iq4Xs => K::Iq4Xs,
             Self::Iq3S => K::Iq3S,
             Self::Q3K => K::Q3K,
+            Self::Q2K => K::Q2K,
             Self::Mxfp4 => K::Mxfp4,
             Self::Iq4Nl => K::Iq4Nl,
             Self::Iq4Ks => K::Iq4Ks,

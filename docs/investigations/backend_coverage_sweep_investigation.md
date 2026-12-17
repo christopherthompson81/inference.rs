@@ -956,3 +956,20 @@ ran on the host, outside it.
   dtypes show the activation conversions only.
 - Full local CI: CPU 3565/3565, Vulkan 194/194, CUDA 3811/3812 (#1365's flake; `llama_tiny` 3/3 alone).
 - Left on #1318: Q2_K (needs block kernels).
+
+## Run 39 - 2026-12-16 21:39
+
+#1318's last item: Q2_K weights on Vulkan ran `cpu:qmatmul` (no block kernels; the ISQ and UQFF Q2K rows too).
+
+- `q2_k_int8.glsl` (`SPLIT_HALVES`: a 32-value sub-block's halves have their own 4-bit scale and min) gives the int8
+  family: matvecs (single, multi, wide, GLU), prompt matmuls (mm, mmc, mmcl), expert matvecs (plain, split) and
+  matmuls, embedding gather. `cm2_q2_k.glsl` stages a tile row's sixteen scales and mins once a superblock (as Q6_K's
+  cm2) for the dense and expert cm2 builds. `BlockType::Q2K` is last, so the arrays indexed by type only grow.
+- Break probe: the min term's sign flipped on the low half: `vulkan_quantized_matmuls_match_the_dequantized_weight` and
+  the op matrix fail (q2k rows off 0.44-1.4). Restored.
+- Gap list: every q2k `cpu:qmatmul` row closes.
+- 4096x4096 Q2_K, F32 activations, Vulkan vs CUDA (same op-matrix speed test): 1 row 10.1 vs 15.4 us, 8 rows 23.9 vs
+  47.9, 512 rows 337 (`mul_mm_cm2_q2_k`) vs 395.
+- Aside, CUDA's speed column: its F32/F16/BF16 linear rows read 53-84 ms at every row count (0% of bound): a float
+  GGUF linear on CUDA is far off its bound. Not this change; next triage.
+- Full local CI: CPU 3565/3565, Vulkan 194/194, CUDA 3811/3812 (#1365's flake again).
