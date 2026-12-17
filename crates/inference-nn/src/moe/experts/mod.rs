@@ -1272,6 +1272,8 @@ mod vulkan_block_tests {
     const MXFP4_EXPONENT: u8 = 119;
     // a UE4M3 sub-block scale with exponent field 1: 2^-6 to 2^-5, halved
     const NVFP4_SCALE: u8 = 0x08;
+    // where an IQ1_M block's scale u16s start
+    const IQ1_M_SCALES: usize = 48;
 
     // random blocks with each block's leading f16 scale small and finite
     fn blocks(ty: GgufType, rows: usize, seed: u64) -> Vec<u8> {
@@ -1316,6 +1318,15 @@ mod vulkan_block_tests {
                 continue;
             }
             let d = half::f16::from_f32(0.002 + f32::from(block[3]) * 1e-5);
+            if ty == GgufType::Iq1M {
+                // IQ1_M spreads d over its four scale u16s' top nibbles
+                let bits = d.to_bits();
+                for (k, at) in (IQ1_M_SCALES..ty.type_size()).step_by(2).enumerate() {
+                    block[at + 1] =
+                        (block[at + 1] & 0x0f) | (((bits >> (4 * k)) as u8 & 0x0f) << 4);
+                }
+                continue;
+            }
             block[d_at..d_at + 2].copy_from_slice(&d.to_le_bytes());
         }
         bytes
@@ -1370,6 +1381,12 @@ mod vulkan_block_tests {
             (GgufType::Iq4Nl, BlockKind::Iq4Nl),
             (GgufType::Iq4Ks, BlockKind::Iq4Ks),
             (GgufType::Nvfp4, BlockKind::Nvfp4),
+            (GgufType::Iq2Xxs, BlockKind::Iq2Xxs),
+            (GgufType::Iq2Xs, BlockKind::Iq2Xs),
+            (GgufType::Iq2S, BlockKind::Iq2S),
+            (GgufType::Iq3Xxs, BlockKind::Iq3Xxs),
+            (GgufType::Iq1S, BlockKind::Iq1S),
+            (GgufType::Iq1M, BlockKind::Iq1M),
         ] {
             let bytes = blocks(ty, EXPERTS * ROWS, 7);
             let w = reference(ty, &bytes, (EXPERTS, ROWS, COLS))?;
@@ -1581,6 +1598,12 @@ mod vulkan_block_tests {
             GgufType::Mxfp4,
             GgufType::Iq4Nl,
             GgufType::Nvfp4,
+            GgufType::Iq2Xxs,
+            GgufType::Iq2Xs,
+            GgufType::Iq2S,
+            GgufType::Iq3Xxs,
+            GgufType::Iq1S,
+            GgufType::Iq1M,
         ] {
             let bytes = blocks(ty, ROWS, 11);
             let w = Tensor::from_vec(

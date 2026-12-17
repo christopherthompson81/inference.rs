@@ -1,0 +1,8 @@
+#version 450
+// The multi-row matvec over an IQ2_S W.
+#extension GL_GOOGLE_include_directive : require
+// rows a workgroup: its grid copy to shared memory serves 8 (kernels.rs' MATVEC_GRID_ROWS)
+#define MATVEC_ROWS 8
+#include "mat_vec_head.glsl"
+#include "iq2_s_int8.glsl"
+#include "mat_vec_main.glsl"
