@@ -3289,6 +3289,173 @@ fn vulkan_fp8_checkpoint_linears_keep_e4m3() -> inference_tensor::Result<()> {
     fp8_checkpoint_linears_match_the_cpu(&vk, "pertensor-fp8-linear", 1e-3)
 }
 
+// bitsandbytes weights (NF4, FP4, and NF4 under an int8 nested absmax) dequantize on Vulkan to the CPU's exact values,
+// every byte value present, as f32, bf16 and f16
+#[test]
+fn vulkan_bnb_dequantization_matches_the_cpu() -> inference_tensor::Result<()> {
+    use inference_quant::{BnbDType, BnbLinear, BnbQuantParams, BnbQuantType};
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    const OUT: usize = 64;
+    const COLS: usize = 512;
+    const BLOCK: usize = 64;
+    const NESTED_BLOCK: usize = 256;
+    const NESTED_OFFSET: f64 = 0.05;
+    let cpu = Device::Cpu;
+    let n = OUT * COLS;
+    let blocks = n / BLOCK;
+    let bytes = |count: usize, seed: usize| -> Vec<u8> {
+        (0..count)
+            .map(|i| ((i * 2_654_435_761 + seed) % 256) as u8)
+            .collect()
+    };
+    let weight = Tensor::from_vec(bytes(n / 2, 1), (n / 2, 1), &cpu)?;
+    let absmax: Vec<f32> = (0..blocks).map(|i| 0.5 + (i % 7) as f32 * 0.25).collect();
+    let nf4_map: Vec<f32> = (0u8..16).map(|i| f32::from(i) / 7.5 - 1.0).collect();
+    let nested_map: Vec<f32> = (0u16..256).map(|i| f32::from(i) / 255.0 - 0.3).collect();
+    let nested_absmax: Vec<f32> = (0..blocks / NESTED_BLOCK)
+        .map(|i| 0.75 + i as f32 * 0.5)
+        .collect();
+    let layer = |device: &Device, ty: BnbQuantType, nested: bool, dtype: BnbDType| {
+        let code = Tensor::from_vec(nf4_map.clone(), 16, device)?;
+        let params = if nested {
+            BnbQuantParams {
+                absmax: Tensor::from_vec(bytes(blocks, 5), blocks, device)?,
+                code,
+                blocksize: BLOCK,
+                shape: Some((OUT, COLS).into()),
+                nested: Some(Arc::new(BnbQuantParams {
+                    absmax: Tensor::from_vec(nested_absmax.clone(), nested_absmax.len(), device)?,
+                    code: Tensor::from_vec(nested_map.clone(), 256, device)?,
+                    blocksize: NESTED_BLOCK,
+                    shape: None,
+                    nested: None,
+                    offset: None,
+                    dtype: BnbDType::F32,
+                })),
+                offset: Some(NESTED_OFFSET),
+                dtype,
+            }
+        } else {
+            BnbQuantParams {
+                absmax: Tensor::from_vec(absmax.clone(), blocks, device)?,
+                code,
+                blocksize: BLOCK,
+                shape: Some((OUT, COLS).into()),
+                nested: None,
+                offset: None,
+                dtype,
+            }
+        };
+        <BnbLinear as QuantMethod>::new(QuantMethodConfig::Bnb {
+            weight: weight.to_device(device)?,
+            bias: None,
+            params,
+            quant_ty: ty,
+        })
+    };
+    for (ty, nested) in [
+        (BnbQuantType::Nf4, false),
+        (BnbQuantType::Fp4, false),
+        (BnbQuantType::Nf4, true),
+    ] {
+        for dtype in [BnbDType::F32, BnbDType::BF16, BnbDType::F16] {
+            let want = layer(&cpu, ty, nested, dtype)?
+                .dequantize_w()?
+                .to_dtype(DType::F32)?;
+            let got = layer(&vk, ty, nested, dtype)?.dequantize_w()?;
+            let got = got.to_device(&cpu)?.to_dtype(DType::F32)?;
+            assert_eq!(got.dims(), want.dims());
+            let (got, want) = (
+                got.flatten_all()?.to_vec1::<f32>()?,
+                want.flatten_all()?.to_vec1::<f32>()?,
+            );
+            let differ = got
+                .iter()
+                .zip(&want)
+                .filter(|(g, w)| g.to_bits() != w.to_bits())
+                .count();
+            assert_eq!(
+                differ, 0,
+                "{ty:?} nested {nested} {dtype:?}: {differ} of {n} values differ"
+            );
+        }
+    }
+    Ok(())
+}
+
+// HQQ codes cast and packed on Vulkan as the CPU casts (`as u8`) and packs them, and dequantized to the CPU's values
+// in f32, bf16 and f16 scales (each step rounded in the scales' dtype)
+#[test]
+fn vulkan_hqq_codes_match_the_cpu() -> inference_tensor::Result<()> {
+    use inference_tensor::vulkan::{hqq_dequantize, pack_nibbles};
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    const ROWS: usize = 64;
+    const COLS: usize = 96;
+    let cpu = Device::Cpu;
+    let edges = [-3.0f32, 0.0, 0.99, 3.7, 254.9, 255.0, 300.0, f32::NAN];
+    let floats: Vec<f32> = (0..ROWS * COLS)
+        .map(|i| {
+            edges
+                .get(i)
+                .copied()
+                .unwrap_or(((i * 2_654_435_761) % 256) as f32)
+        })
+        .collect();
+    let cast: Vec<u8> = floats.iter().map(|&v| v as u8).collect();
+    let got = Tensor::from_vec(floats, (ROWS, COLS), &vk)?.to_dtype(DType::U8)?;
+    assert_eq!(got.flatten_all()?.to_vec1::<u8>()?, cast);
+
+    let nibbles: Vec<f32> = (0..ROWS * COLS)
+        .map(|i| ((i * 7 + i / 5) % 16) as f32)
+        .collect();
+    let half = ROWS / 2 * COLS;
+    let want: Vec<u8> = (0..half)
+        .map(|i| ((nibbles[i] as u8) << 4) | nibbles[i + half] as u8)
+        .collect();
+    let packed = pack_nibbles(&Tensor::from_vec(nibbles.clone(), (ROWS, COLS), &vk)?)?
+        .expect("the kernel takes the codes");
+    assert_eq!(packed.dims(), &[ROWS / 2, COLS]);
+    assert_eq!(packed.flatten_all()?.to_vec1::<u8>()?, want);
+
+    let codes8 = Tensor::from_vec(cast, (ROWS, COLS), &cpu)?;
+    let scales: Vec<f32> = (0..COLS).map(|j| 0.01 + j as f32 * 0.0137).collect();
+    let zeros: Vec<f32> = (0..COLS).map(|j| 3.3 + (j % 11) as f32 * 0.71).collect();
+    for dtype in [DType::F32, DType::BF16, DType::F16] {
+        let s = Tensor::from_vec(scales.clone(), COLS, &cpu)?.to_dtype(dtype)?;
+        let z = Tensor::from_vec(zeros.clone(), COLS, &cpu)?.to_dtype(dtype)?;
+        let level = |codes: &Tensor| codes.to_dtype(dtype)?.broadcast_sub(&z)?.broadcast_mul(&s);
+        let nibble_codes = Tensor::from_vec(nibbles.clone(), (ROWS, COLS), &cpu)?;
+        for (bits, codes, want) in [
+            (8, codes8.clone(), level(&codes8.to_dtype(DType::F32)?)?),
+            (4, packed.to_device(&cpu)?, level(&nibble_codes)?),
+        ] {
+            let got = hqq_dequantize(
+                &codes.to_device(&vk)?,
+                &s.to_device(&vk)?,
+                &z.to_device(&vk)?,
+                bits,
+            )?
+            .expect("the kernel takes the codes");
+            assert_eq!(got.dims(), want.dims());
+            let bits_of = |t: &Tensor| -> inference_tensor::Result<Vec<u32>> {
+                Ok(t.to_device(&cpu)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect())
+            };
+            assert_eq!(bits_of(&got)?, bits_of(&want)?, "{bits}-bit {dtype:?}");
+        }
+    }
+    Ok(())
+}
+
 // every E4M3 byte but NaN (subnormals and zeros included) under a block scale grid, through Vulkan's matvec at each row
 // count it takes and its dequantization to f32, bf16 and f16, against the CPU's conversion
 #[test]

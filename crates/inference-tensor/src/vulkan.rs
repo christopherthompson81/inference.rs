@@ -1086,6 +1086,71 @@ pub fn linear_half_weight(x: &Tensor, weight: &Tensor) -> Result<Option<Tensor>>
     }
 }
 
+/// A bitsandbytes weight's encoding, as [`bnb_dequantize`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BnbKind {
+    Int8,
+    Fp4,
+    Nf4,
+}
+
+/// A bitsandbytes weight (u8: int8 codes into the f32 `code` map, or NF4/FP4 nibbles high first) times its f32
+/// `absmax` (one a `blocksize` values), `shape` as `dtype` (f32, f16 or bf16) on the device; `None` where the kernel
+/// does not take the shapes.
+pub fn bnb_dequantize(
+    weight: &Tensor,
+    absmax: &Tensor,
+    code: &Tensor,
+    (kind, blocksize): (BnbKind, usize),
+    shape: &crate::Shape,
+    dtype: crate::DType,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::bnb_dequantize(
+        weight,
+        absmax,
+        code,
+        (kind, blocksize),
+        shape,
+        dtype,
+    );
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (weight, absmax, code, kind, blocksize, shape, dtype);
+        Ok(None)
+    }
+}
+
+/// `(2r, c)` f32 codes (0 to 15) packed into `(r, c)` bytes, row i's codes in the high nibbles and row `r + i`'s in the
+/// low, as HQQ keeps 4-bit codes; `None` where the kernel does not take the shapes.
+pub fn pack_nibbles(codes: &Tensor) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::pack_nibbles(codes);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = codes;
+        Ok(None)
+    }
+}
+
+/// HQQ's `(r, c)` u8 codes (8-bit, or 4-bit packed as [`pack_nibbles`] packs them) as `(code - zero) * scale` with a
+/// zero and scale a column, in the scales' dtype (f32, f16 or bf16) and rounded as the CPU's arithmetic in it;
+/// `None` where the kernel does not take the shapes.
+pub fn hqq_dequantize(
+    codes: &Tensor,
+    scales: &Tensor,
+    zeros: &Tensor,
+    bits: usize,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::hqq_dequantize(codes, scales, zeros, bits);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (codes, scales, zeros, bits);
+        Ok(None)
+    }
+}
+
 /// The activation rows [`fp8_mat_vec`] takes.
 pub const FP8_MATVEC_MAX_ROWS: usize = 8;
 

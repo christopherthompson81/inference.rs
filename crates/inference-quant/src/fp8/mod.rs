@@ -121,6 +121,21 @@ impl FP8Linear {
     }
 }
 
+impl FP8Linear {
+    fn try_vulkan(&self, x: &Tensor) -> Result<Option<Tensor>> {
+        let weight = self.lin.weight();
+        if !x.device().is_vulkan() || weight.dtype() != DType::F8E4M3 {
+            return Ok(None);
+        }
+        let (n, k) = weight.dims2()?;
+        if x.dims().last() != Some(&k) {
+            return Ok(None);
+        }
+        let scales = self.dequant_w_scale.reshape((1, 1))?;
+        crate::pertensor_fp8::vulkan_fp8_linear(x, weight, &scales, [n, k], self.lin.bias())
+    }
+}
+
 impl QuantMethod for FP8Linear {
     fn new(method: QuantMethodConfig) -> inference_tensor::Result<Self>
     where
@@ -173,6 +188,9 @@ impl QuantMethod for FP8Linear {
     }
 
     fn forward_raw(&self, x: &Tensor) -> Result<Tensor> {
+        if let Some(out) = self.try_vulkan(x)? {
+            return Ok(out);
+        }
         // Batch matrix multiplication
         maybe_init_cublas_lt_wrapper(x.device().clone());
 

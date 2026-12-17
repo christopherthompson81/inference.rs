@@ -192,8 +192,8 @@ pub(crate) fn fp8_to_dtype(input: &Tensor, target_dtype: DType) -> Result<Tensor
     if input.dtype() != DType::F8E4M3 {
         inference_tensor::bail!("Input tensor must be F8E4M3, got {:?}", input.dtype());
     }
-    // candle's CUDA cast is the CUDA conversion; the op below covers CPU and Metal
-    if input.device().is_cuda() {
+    // the CUDA and Vulkan casts are those backends' conversions; the op below covers CPU and Metal
+    if input.device().is_cuda() || input.device().is_vulkan() {
         return input.to_dtype(target_dtype);
     }
     input.apply_op1_no_bwd(&Fp8ToDtype { target_dtype })
@@ -208,7 +208,7 @@ pub(crate) fn dtype_to_fp8(input: &Tensor) -> Result<Tensor> {
             source_dtype
         );
     }
-    if input.device().is_cuda() {
+    if input.device().is_cuda() || input.device().is_vulkan() {
         return input.to_dtype(DType::F8E4M3);
     }
     input.apply_op1_no_bwd(&DtypeToFp8 { source_dtype })

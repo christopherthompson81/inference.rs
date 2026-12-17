@@ -1,0 +1,4 @@
+#version 450
+// bnb_dequant_main.glsl writing f32.
+#extension GL_GOOGLE_include_directive : require
+#include "bnb_dequant_main.glsl"

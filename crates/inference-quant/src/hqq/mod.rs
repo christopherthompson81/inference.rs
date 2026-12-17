@@ -319,6 +319,9 @@ impl HqqBits {
                     return Ok(Tensor::from((storage, output_shape)));
                 }
 
+                if let Some(packed) = inference_tensor::vulkan::pack_nibbles(&wq_in)? {
+                    return Ok(packed);
+                }
                 // CPU fallback
                 let wq = wq_in.to_dtype(DType::U8)?;
                 let step = (wq.dims()[0] as f64 / 2.) as usize;
@@ -825,6 +828,17 @@ impl HqqLayer {
         #[cfg(feature = "cuda")]
         if self.w_q.device().is_cuda() {
             return self.dequantize_cuda();
+        }
+        if self.w_q.device().is_vulkan() && self.cfg.axis as usize == 0 {
+            let bits = self.cfg.bits as usize;
+            if let Some(w) = inference_tensor::vulkan::hqq_dequantize(
+                &self.w_q,
+                &self.scales,
+                &self.zeros,
+                bits,
+            )? {
+                return w.reshape(&self.w_shape);
+            }
         }
         self.dequantize_with_ops()
     }

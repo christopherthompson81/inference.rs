@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::dequant;
 use crate::kit::{Pipeline, PipelineCache, PipelineSpec};
 use crate::map::{MAP_BINDINGS, MAP_PUSH_BYTES};
 use crate::ops;
@@ -298,6 +299,12 @@ kernels! {
     fp8_dequant: FP8_DEQUANT, crate::fp8::FP8_DEQUANT_BINDINGS, crate::fp8::FP8_DEQUANT_PUSH_BYTES;
     fp8_dequant_bf16: FP8_DEQUANT_HALF, crate::fp8::FP8_DEQUANT_BINDINGS, crate::fp8::FP8_DEQUANT_PUSH_BYTES;
     fp8_dequant_f16: FP8_DEQUANT_HALF, crate::fp8::FP8_DEQUANT_BINDINGS, crate::fp8::FP8_DEQUANT_PUSH_BYTES, HALF_F16;
+    bnb_dequant: BNB_DEQUANT, dequant::BNB_DEQUANT_BINDINGS, dequant::BNB_DEQUANT_PUSH_BYTES;
+    bnb_dequant_bf16: BNB_DEQUANT_HALF, dequant::BNB_DEQUANT_BINDINGS, dequant::BNB_DEQUANT_PUSH_BYTES;
+    bnb_dequant_f16: BNB_DEQUANT_HALF, dequant::BNB_DEQUANT_BINDINGS, dequant::BNB_DEQUANT_PUSH_BYTES, HALF_F16;
+    hqq_dequant: HQQ_DEQUANT, dequant::HQQ_DEQUANT_BINDINGS, dequant::HQQ_DEQUANT_PUSH_BYTES;
+    hqq_dequant_bf16: HQQ_DEQUANT_HALF, dequant::HQQ_DEQUANT_BINDINGS, dequant::HQQ_DEQUANT_PUSH_BYTES;
+    hqq_dequant_f16: HQQ_DEQUANT_HALF, dequant::HQQ_DEQUANT_BINDINGS, dequant::HQQ_DEQUANT_PUSH_BYTES, HALF_F16;
     matmul_f32_dot_vec4: MATMUL_F32_DOT_VEC4, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
     matmul_bf16: MATMUL_BF16, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
     matmul_f16: MATMUL_BF16, ops::BINDINGS, ops::MATMUL_PUSH_BYTES, HALF_F16;
@@ -756,8 +763,8 @@ pub(crate) const MOE_GATHER_BINDINGS: usize = 3;
 pub(crate) const MOE_GATHER_PUSH_BYTES: u32 = 4 * 4;
 const CONVERT_BINDINGS: usize = 2;
 const CONVERT_PUSH_BYTES: u32 = 3 * 4;
-// count, the two bases, and the direction
-const CONVERT_BF16_PUSH_BYTES: u32 = 4 * 4;
+// count, the two bases, the direction, and TO_NIBBLES' low half offset
+const CONVERT_BF16_PUSH_BYTES: u32 = 5 * 4;
 // the 16-bit float kernels' specialization constant: their values f16 rather than bf16
 const HALF_F16: u32 = 1;
 // copy_rows' HALVES
@@ -767,6 +774,12 @@ pub(crate) const CONVERT_THREADS: usize = 256;
 const CONVERT_NARROW: usize = 0;
 const CONVERT_WIDEN: usize = 1;
 const CONVERT_FROM_OTHER: usize = 2;
+const CONVERT_TO_E4M3: usize = 3;
+const CONVERT_FROM_E4M3: usize = 4;
+const CONVERT_TO_U8: usize = 5;
+const CONVERT_TO_NIBBLES: usize = 6;
+// E4M3 values a word, the unit the E4M3 conversions take
+pub const E4M3_WORD: usize = 4;
 
 impl CoopKernels {
     pub(crate) fn new(
@@ -1981,7 +1994,7 @@ impl Recorder<'_> {
             return Ok(());
         }
         let mode = if widen { CONVERT_WIDEN } else { CONVERT_NARROW };
-        self.convert_dispatch(src, count, dst, half, mode)
+        self.convert_dispatch(src, count, dst, half, mode, 0)
     }
 
     /// `count` 16-bit floats at `src` of the other kind as `to` into `dst` from its start, rounded as through f32.
@@ -2000,7 +2013,99 @@ impl Recorder<'_> {
         if count == 0 {
             return Ok(());
         }
-        self.convert_dispatch(src, count, dst, to, CONVERT_FROM_OTHER)
+        self.convert_dispatch(src, count, dst, to, CONVERT_FROM_OTHER, 0)
+    }
+
+    /// `count` f32s at `src` as E4M3 bytes into `dst` from its start, rounded as the CPU rounds (to nearest even, past
+    /// the largest finite value saturating); `count` a multiple of [`E4M3_WORD`].
+    pub fn to_e4m3(&self, src: crate::At<'_>, count: usize, dst: &Arc<Buffer>) -> Result<()> {
+        if !count.is_multiple_of(E4M3_WORD) || src.0.len() / 4 < src.1 + count || dst.len() < count
+        {
+            return Err(Error::Invalid(format!(
+                "an E4M3 narrowing of {count} floats"
+            )));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        self.convert_dispatch(
+            src,
+            count / E4M3_WORD,
+            dst,
+            crate::Half::Bf16,
+            CONVERT_TO_E4M3,
+            0,
+        )
+    }
+
+    /// `count` E4M3 bytes at `src` (its offset in bytes, a whole word) as f32s into `dst` from its start; `count` a
+    /// multiple of [`E4M3_WORD`].
+    pub fn from_e4m3(&self, src: crate::At<'_>, count: usize, dst: &Arc<Buffer>) -> Result<()> {
+        if !count.is_multiple_of(E4M3_WORD)
+            || !src.1.is_multiple_of(E4M3_WORD)
+            || src.0.len() < src.1 + count
+            || dst.len() / 4 < count
+        {
+            return Err(Error::Invalid(format!(
+                "an E4M3 widening of {count} values"
+            )));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let words = (src.0, src.1 / E4M3_WORD);
+        self.convert_dispatch(
+            words,
+            count / E4M3_WORD,
+            dst,
+            crate::Half::Bf16,
+            CONVERT_FROM_E4M3,
+            0,
+        )
+    }
+
+    /// `count` f32s at `src` cast to bytes as Rust's `as u8` casts (truncated, saturating) into `dst` from its start;
+    /// `count` a multiple of [`E4M3_WORD`].
+    pub fn to_u8(&self, src: crate::At<'_>, count: usize, dst: &Arc<Buffer>) -> Result<()> {
+        if !count.is_multiple_of(E4M3_WORD) || src.0.len() / 4 < src.1 + count || dst.len() < count
+        {
+            return Err(Error::Invalid(format!("a byte cast of {count} floats")));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        self.convert_dispatch(
+            src,
+            count / E4M3_WORD,
+            dst,
+            crate::Half::Bf16,
+            CONVERT_TO_U8,
+            0,
+        )
+    }
+
+    /// `2 * count` f32s at `src` cast to bytes (as [`Self::to_u8`]) and packed a nibble each, byte i value i high and
+    /// value `count + i` low, into `dst` from its start; `count` a multiple of [`E4M3_WORD`].
+    pub fn to_nibbles(&self, src: crate::At<'_>, count: usize, dst: &Arc<Buffer>) -> Result<()> {
+        if !count.is_multiple_of(E4M3_WORD)
+            || src.0.len() / 4 < src.1 + 2 * count
+            || dst.len() < count
+        {
+            return Err(Error::Invalid(format!(
+                "a nibble packing of {count} float pairs"
+            )));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        self.convert_dispatch(
+            src,
+            count / E4M3_WORD,
+            dst,
+            crate::Half::Bf16,
+            CONVERT_TO_NIBBLES,
+            count,
+        )
     }
 
     fn convert_dispatch(
@@ -2010,6 +2115,7 @@ impl Recorder<'_> {
         dst: &Arc<Buffer>,
         half: crate::Half,
         mode: usize,
+        aux: usize,
     ) -> Result<()> {
         let groups = count.div_ceil(CONVERT_THREADS);
         let groups_x = crate::ops::grid_x(groups);
@@ -2020,7 +2126,7 @@ impl Recorder<'_> {
         pipeline.dispatch(
             self,
             &[src.0.buffer, dst.buffer],
-            &push_words(&[count, src.1, 0, mode])?,
+            &push_words(&[count, src.1, 0, mode, aux])?,
             [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
         );
         self.retain(src.0.clone());
@@ -2148,7 +2254,7 @@ impl Recorder<'_> {
         self.context.kernels.convert_bf16.dispatch(
             self,
             &[staged.buffer, op.y.buffer],
-            &push_words(&[count, 0, op.y_offset, 0])?,
+            &push_words(&[count, 0, op.y_offset, 0, 0])?,
             [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
         );
         self.retain(staged);

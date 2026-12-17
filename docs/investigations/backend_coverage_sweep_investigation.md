@@ -1018,3 +1018,51 @@ type copies the weight to the host, converts it there and uploads it again, ever
   ISQ rows as errors too): CUDA runs these only through the packed affine backend, past its minimum batch.
 - Full local CI: CPU 3565/3565, Vulkan 194/194, CUDA 3812/3812.
 - Left on #1346: bitsandbytes, HQQ and F8E4M3 dequantization.
+
+## Run 42 - 2026-12-17 05:42
+
+#1346's dequantization half: bitsandbytes NF4/FP4 (plain and nested), HQQ 4/8 and ISQ F8E4M3 ran their weight
+dequantization (and HQQ's quantizer) on the CPU every forward on Vulkan. CUDA filed as #1383 (Q8_1/Q8K errors).
+
+- F8E4M3: `FP8Linear` takes the FP8 checkpoint linears' route (`vulkan_fp8_linear`, shared with
+  `PerTensorFP8Linear`): the W8A16 matvec to 8 rows, an f16 dequantization and the matrix cores past that, its one
+  scale as a 1x1 grid. `to_dtype` to and from F8E4M3 on Vulkan (`convert_bf16.comp`'s TO_E4M3 / FROM_E4M3 modes, a
+  word a thread) for the quantizer and `dequantize_w`. The narrowing ports the float8 crate's routine (cuda_fp8.hpp's
+  round to nearest even, saturating past 464 to 448). `vulkan_e4m3_conversions_match_the_cpu`: bytes equal the CPU's
+  from f32, bf16 and f16 (normals, subnormals, ties both ways, the saturation edge). Break probe: ties rounded up;
+  the test fails. Restored.
+- bitsandbytes: `bnb_dequant` (int8 codes, FP4, NF4; f32 or a 16-bit output), the nested absmax's int8 pass on the
+  same kernel. NF4/FP4 levels as the CPU's trees give them. `vulkan_bnb_dequantization_matches_the_cpu`: every value
+  bit-equal for NF4, FP4 and nested NF4 into f32, bf16 and f16. Break probe: nibble order swapped; fails. Restored.
+- HQQ: `hqq_dequant` (8-bit codes, or 4-bit in two row planes), each step rounded in the scales' dtype as the CPU's
+  half arithmetic rounds it. First run: f16 scales 1720 of 6144 values 1 ulp off; the intermediate rounding
+  `unpackHalf2x16(packHalf2x16(x))` was folded away by the compiler despite `precise` (19.484375 against the CPU's
+  19.46875 for code 255, the unrounded product). Widening the f16 bits by hand keeps the rounding: bit-equal.
+  The quantizer's ops: `reduce_op` over several dims (the optimizer's error `mean_all`) now reduces one dim at a
+  time on the device; f32 to u8 `to_dtype` (`as u8`: truncating, saturating, NaN to 0) and the 4-bit nibble packing
+  are TO_U8 / TO_NIBBLES modes of the same conversion kernel. `vulkan_hqq_codes_match_the_cpu`: cast, packing, and
+  dequantization in f32/bf16/f16 bit-equal. Break probe: nibble planes swapped; fails. Restored.
+- Gap list: `vulkan-nvidia-loaders.gaps` has no `cpu:` row left. What remains on these rows is f16/bf16 activations
+  widened, as the FP8 checkpoint types already were.
+- Speed column (4096x4096, new `dequantized_cases`), before (routes off: CPU) and after, f32 / bf16 activations:
+
+  | case | 1 row | 8 rows | 512 rows |
+  | --- | --- | --- | --- |
+  | isq_f8e4m3 bf16 | 5,252 -> 31 us | 19,279 -> 131 | 20,897 -> 545 |
+  | isq_hqq4 f32 | 6,382 -> 186 | 6,483 -> 235 | 7,881 -> 705 |
+  | isq_hqq8 f32 | 7,024 -> 196 | 7,206 -> 244 | 8,831 -> 703 |
+  | bnb_nf4 f32 | 25,609 -> 184 | 26,068 -> 235 | 28,006 -> 676 |
+  | bnb_nf4 bf16 | 28,324 -> 269 | 28,435 -> 288 | 30,185 -> 618 |
+
+- bnb with 16-bit activations first read 1,460 us at every row count, 60% `copy_b32`: the forward transposed the
+  dequantized weight before converting it, so the conversion copied a strided tensor. Converting first (same values
+  on every backend) gives the 269 above.
+- isq_f8e4m3 f32 1 row read 268 us against bf16's 31, the same kernel and weight. The f32 input is the uploaded
+  activation itself (the bf16 one a device conversion): with `x * 1.0` it reads 28.7. The speed column's uploaded
+  activations slow a kernel that reads them directly; other f32 rows whose kernel reads x as uploaded may carry the
+  same skew. Not changed here.
+- Left: HQQ and bnb decode is a full dequantization per forward plus an f32 matvec (~185-270 us at 1 row against
+  FP8's matvec at 31); a fused matvec would read 4-8 bits a weight. CUDA dequantizes per forward too. The FP8 matvec
+  at 8 rows (130 us) is 4x its 1-row time.
+- Full local CI: CPU 3567/3567, CUDA 3815/3815; Vulkan 196/197 at first (the gap list written before the bnb
+  conversion fix named `convert_half_f16` where the rows now widen through `convert_f16`); rewritten: 197/197.

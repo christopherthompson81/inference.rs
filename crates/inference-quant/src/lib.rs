@@ -231,7 +231,7 @@ pub use afq::ops::{
     afq_gather_qmm_rhs_sorted, afq_gather_qmm_rhs_sorted_gate_up, metal_moe_weighted_reduce_flat,
 };
 pub use afq::{AfqBits, AfqGroupSize, AfqInner, AfqLayer};
-pub use bitsandbytes::{BnbLinear, BnbQuantParams, BnbQuantType};
+pub use bitsandbytes::{BnbDType, BnbLinear, BnbQuantParams, BnbQuantType};
 pub use blockwise_fp8::{
     BlockwiseFP8Linear, blockwise_fp8_moe, fp8_blockwise_dequantize, fp8_blockwise_quantize,
     fused_add_rms_norm_quantized, fused_add_rms_norm_quantized_with_normalized,

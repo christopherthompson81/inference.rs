@@ -1,0 +1,5 @@
+#version 450
+// hqq_dequant.comp over bf16 scales and zeros (f16 under HALF_F16).
+#define HALF_T
+#extension GL_GOOGLE_include_directive : require
+#include "hqq_dequant_main.glsl"

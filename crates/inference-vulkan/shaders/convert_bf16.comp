@@ -1,27 +1,82 @@
 #version 450
 // `count` values from src_base into dst from dst_base, one a thread: f32 to bf16 (f16 under HALF_F16), with WIDEN
-// back to f32, with FROM_OTHER the other 16-bit float to this one (rounded as through f32).
+// back to f32, with FROM_OTHER the other 16-bit float to this one (rounded as through f32); TO_E4M3 and FROM_E4M3 move
+// f32s to and from E4M3 a word (four values) a thread, `count` the words; TO_U8 casts f32s to bytes as Rust's `as u8`
+// does (truncated, saturating, NaN to 0) a word a thread, and TO_NIBBLES packs them a nibble each, value i high and
+// value i + `aux` low.
 
 const uint NARROW = 0;
 const uint WIDEN = 1;
 const uint FROM_OTHER = 2;
+const uint TO_E4M3 = 3;
+const uint FROM_E4M3 = 4;
+const uint TO_U8 = 5;
+const uint TO_NIBBLES = 6;
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_GOOGLE_include_directive : require
 #include "half.glsl"
+#include "e4m3.glsl"
 
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer S { float s32[]; };
 layout(std430, binding = 0) readonly buffer S16 { uint16_t s16[]; };
+layout(std430, binding = 0) readonly buffer SU { uint su[]; };
 layout(std430, binding = 1) writeonly buffer D { float d32[]; };
 layout(std430, binding = 1) writeonly buffer D16 { uint16_t d16[]; };
+layout(std430, binding = 1) writeonly buffer DU { uint du[]; };
+
+// E4M3's largest finite value (448) past `F32_E4M3_OVERFLOW` (464), as the float8 crate rounds (cuda_fp8.hpp's
+// round-to-nearest-even with finite saturation), so the GPU's bytes are the CPU's
+const uint F32_E4M3_HALF_UNDERFLOW = 0x3a800000u; // 2^-10
+const uint F32_E4M3_OVERFLOW = 0x43e80000u;
+const uint F32_E4M3_MIN_NORMAL = 0x3c800000u; // 2^-6
+const uint F32_E4M3_HALF_ULP = 1u << 19;
+const uint E4M3_MAX_FINITE = 0x7eu;
+const uint E4M3_NAN = 0x7fu;
+
+uint f32_to_e4m3(float x) {
+    uint bits = floatBitsToUint(x);
+    uint sign = (bits >> 24) & 0x80u;
+    uint absx = bits & 0x7fffffffu;
+    int exp = int((bits >> 23) & 0xffu) - 127 + 7;
+    uint mantissa = (bits >> 20) & 0x7u;
+    uint res;
+    if (absx <= F32_E4M3_HALF_UNDERFLOW) {
+        res = 0u;
+    } else if (absx > 0x7f800000u) {
+        res = E4M3_NAN;
+    } else if (absx > F32_E4M3_OVERFLOW) {
+        res = E4M3_MAX_FINITE;
+    } else if (absx >= F32_E4M3_MIN_NORMAL) {
+        res = (uint(exp) << 3) | mantissa;
+        uint round = bits & ((F32_E4M3_HALF_ULP << 1) - 1u);
+        if (round > F32_E4M3_HALF_ULP || (round == F32_E4M3_HALF_ULP && (mantissa & 1u) != 0u)) {
+            res += 1u;
+        }
+    } else {
+        uint shift = uint(1 - exp);
+        res = (mantissa | 0x8u) >> shift;
+        uint round = (bits | (1u << 23)) & ((F32_E4M3_HALF_ULP << (shift + 1u)) - 1u);
+        uint half_ulp = F32_E4M3_HALF_ULP << shift;
+        if (round > half_ulp || (round == half_ulp && (res & 1u) != 0u)) {
+            res += 1u;
+        }
+    }
+    return res | sign;
+}
 
 layout(push_constant) uniform PushConstants {
     uint count;
     uint src_base;
     uint dst_base;
     uint mode;
+    uint aux;
 } pc;
+
+uint f32_to_u8(float x) {
+    return isnan(x) ? 0u : uint(clamp(x, 0.0, 255.0));
+}
 
 float other_to_f32(uint h) {
     return HALF_F16 ? bf16_bits_to_f32(h) : unpackHalf2x16(h).x;
@@ -32,7 +87,29 @@ void main() {
     if (i >= pc.count) {
         return;
     }
-    if (pc.mode == WIDEN) {
+    if (pc.mode == TO_U8 || pc.mode == TO_NIBBLES) {
+        uint word = 0;
+        for (uint b = 0; b < 4; b++) {
+            uint at = pc.src_base + 4 * i + b;
+            uint v = f32_to_u8(s32[at]);
+            if (pc.mode == TO_NIBBLES) {
+                v = ((v << 4) | f32_to_u8(s32[at + pc.aux])) & 0xffu;
+            }
+            word |= v << (8 * b);
+        }
+        du[pc.dst_base + i] = word;
+    } else if (pc.mode == TO_E4M3) {
+        uint at = pc.src_base + 4 * i;
+        du[pc.dst_base + i] = f32_to_e4m3(s32[at]) | (f32_to_e4m3(s32[at + 1]) << 8) |
+                              (f32_to_e4m3(s32[at + 2]) << 16) | (f32_to_e4m3(s32[at + 3]) << 24);
+    } else if (pc.mode == FROM_E4M3) {
+        vec4 v = e4m3x4(su[pc.src_base + i]);
+        uint at = pc.dst_base + 4 * i;
+        d32[at] = v.x;
+        d32[at + 1] = v.y;
+        d32[at + 2] = v.z;
+        d32[at + 3] = v.w;
+    } else if (pc.mode == WIDEN) {
         d32[pc.dst_base + i] = half_to_f32(uint(s16[pc.src_base + i]));
     } else if (pc.mode == FROM_OTHER) {
         d16[pc.dst_base + i] = uint16_t(f32_to_half(other_to_f32(uint(s16[pc.src_base + i]))));

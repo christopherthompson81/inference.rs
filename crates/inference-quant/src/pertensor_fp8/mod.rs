@@ -211,7 +211,6 @@ impl PerTensorFP8Linear {
         })
     }
 
-    // decode rows through the W8A16 matvec; a prompt pass's weight dequantized to f16 for the matrix cores
     fn try_vulkan(&self, x: &Tensor) -> Result<Option<Tensor>> {
         let Some(weight) = self.weight.as_ref() else {
             return Ok(None);
@@ -221,24 +220,7 @@ impl PerTensorFP8Linear {
             return Ok(None);
         }
         let (scales, block) = self.scale_grid()?;
-        let rows = x.elem_count() / k.max(1);
-        let input = x.to_dtype(DType::F32)?.contiguous()?;
-        let out = if rows <= inference_tensor::vulkan::FP8_MATVEC_MAX_ROWS {
-            inference_tensor::vulkan::fp8_mat_vec(&input, weight, &scales, block)?
-        } else {
-            match inference_tensor::vulkan::fp8_dequantize(weight, &scales, block, DType::F16)? {
-                Some(half) => inference_tensor::vulkan::linear_half_weight(&input, &half)?,
-                None => None,
-            }
-        };
-        let Some(out) = out else {
-            return Ok(None);
-        };
-        let out = out.to_dtype(x.dtype())?;
-        Ok(Some(match &self.bias {
-            Some(bias) => out.broadcast_add(bias)?,
-            None => out,
-        }))
+        vulkan_fp8_linear(x, weight, &scales, block, self.bias.as_ref())
     }
 
     #[cfg(feature = "cuda")]
@@ -627,6 +609,35 @@ impl QuantizedSerde for PerTensorFP8Linear {
     fn name(&self) -> &'static str {
         "pertensor-fp8-linear"
     }
+}
+
+// decode rows through the W8A16 matvec; a prompt pass's weight dequantized to f16 for the matrix cores
+pub(crate) fn vulkan_fp8_linear(
+    x: &Tensor,
+    weight: &Tensor,
+    scales: &Tensor,
+    block: [usize; 2],
+    bias: Option<&Tensor>,
+) -> Result<Option<Tensor>> {
+    let k = weight.dim(1)?;
+    let rows = x.elem_count() / k.max(1);
+    let input = x.to_dtype(DType::F32)?.contiguous()?;
+    let out = if rows <= inference_tensor::vulkan::FP8_MATVEC_MAX_ROWS {
+        inference_tensor::vulkan::fp8_mat_vec(&input, weight, scales, block)?
+    } else {
+        match inference_tensor::vulkan::fp8_dequantize(weight, scales, block, DType::F16)? {
+            Some(half) => inference_tensor::vulkan::linear_half_weight(&input, &half)?,
+            None => None,
+        }
+    };
+    let Some(out) = out else {
+        return Ok(None);
+    };
+    let out = out.to_dtype(x.dtype())?;
+    Ok(Some(match bias {
+        Some(bias) => out.broadcast_add(bias)?,
+        None => out,
+    }))
 }
 
 #[cfg(test)]
