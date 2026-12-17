@@ -206,6 +206,23 @@ impl crate::CustomOp1 for ArgSort {
         Ok((sort_indexes, layout.shape().into()))
     }
 
+    fn vulkan_fwd(
+        &self,
+        storage: &crate::VulkanStorage,
+        layout: &crate::Layout,
+    ) -> Result<Option<(crate::VulkanStorage, crate::Shape)>> {
+        #[cfg(feature = "vulkan")]
+        return Ok(
+            crate::vulkan_backend::arg_sort(storage, layout, self.asc, self.last_dim)?
+                .map(|out| (out, layout.shape().clone())),
+        );
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = (storage, layout);
+            Ok(None)
+        }
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,

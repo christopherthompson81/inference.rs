@@ -1,0 +1,37 @@
+#version 450
+// Longer rows' argsort: one bitonic step (k, j) over every padded row of keys and indices; rows start at multiples of
+// the power-of-two ncols_pad, so i ^ j stays in the row.
+#extension GL_GOOGLE_include_directive : require
+#include "asort_swap.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Keys { uint keys[]; };
+layout(std430, binding = 1) buffer Idx { uint idx[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint ncols;
+    uint ncols_pad;
+    uint asc;
+    uint total;
+    uint j;
+    uint k;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x;
+    uint ij = i ^ pc.j;
+    if (i >= pc.total || ij <= i) {
+        return;
+    }
+    uint a = idx[i];
+    uint b = idx[ij];
+    uint ka = keys[i];
+    uint kb = keys[ij];
+    if (asort_swap(a, b, ka, kb, pc.ncols, (i & (pc.ncols_pad - 1u) & pc.k) == 0u, pc.asc != 0u)) {
+        keys[i] = kb;
+        keys[ij] = ka;
+        idx[i] = b;
+        idx[ij] = a;
+    }
+}

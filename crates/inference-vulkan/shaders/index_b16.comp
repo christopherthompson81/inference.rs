@@ -1,0 +1,5 @@
+#version 450
+// Row selection over 16-bit elements.
+#extension GL_GOOGLE_include_directive : require
+#define B16
+#include "index_main.glsl"
