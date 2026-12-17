@@ -1,0 +1,4 @@
+#version 450
+// where_cond over 4-byte values (f32, u32, i32), copied bit for bit.
+#extension GL_GOOGLE_include_directive : require
+#include "where_main.glsl"

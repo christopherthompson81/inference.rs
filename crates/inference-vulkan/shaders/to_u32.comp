@@ -1,0 +1,24 @@
+#version 450
+// `count` f32s from x_base as u32s into u, one a thread, as Rust's `as` casts: truncated, saturating, NaN to 0.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer U { uint u[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint count;
+    uint x_base;
+    uint u_base;
+} pc;
+
+// 2^32: the first f32 a u32 does not hold
+const float U32_LIMIT = 4294967296.0;
+
+void main() {
+    uint i = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256) + gl_GlobalInvocationID.x;
+    if (i < pc.count) {
+        float v = x[pc.x_base + i];
+        u[pc.u_base + i] = !(v > 0.0) ? 0u : v >= U32_LIMIT ? 0xffffffffu : uint(v);
+    }
+}

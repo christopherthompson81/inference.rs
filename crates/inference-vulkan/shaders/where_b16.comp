@@ -1,0 +1,5 @@
+#version 450
+// where_cond over 2-byte values (bf16, f16, i16), copied bit for bit.
+#extension GL_GOOGLE_include_directive : require
+#define B16
+#include "where_main.glsl"

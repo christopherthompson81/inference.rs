@@ -1,0 +1,21 @@
+#version 450
+// `count` bytes from byte u_base as f32s into x, one a thread.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer U { uint u[]; };
+layout(std430, binding = 1) writeonly buffer X { float x[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint count;
+    uint u_base;
+    uint x_base;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256) + gl_GlobalInvocationID.x;
+    if (i < pc.count) {
+        uint at = pc.u_base + i;
+        x[pc.x_base + i] = float((u[at / 4] >> (8 * (at % 4))) & 0xffu);
+    }
+}

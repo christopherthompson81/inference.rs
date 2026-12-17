@@ -1,8 +1,14 @@
 // out = op(a[, b]) elementwise over a shape of up to MAX_DIMS dims, every operand strided (a stride of 0 broadcasts).
 // A grid-stride loop over the output's elements, which are unravelled row-major over `dims`. With BF16 every operand
 // is bf16 (f16 under HALF_F16), computed in f32. Under Q8 the output is contiguous, a thread a value, and also written
-// as quantize_q8_1's int8 blocks for the matvec that reads it (n a multiple of 32, q8_lanes.glsl).
-#ifdef BF16
+// as quantize_q8_1's int8 blocks for the matvec that reads it (n a multiple of 32, q8_lanes.glsl). Under CMP_U8 the
+// op is a compare and the output contiguous bytes, 0 or 1, packed four a word (a thread a word); with U32 its
+// operands are u32s, compared as integers.
+#ifdef U32
+#define ELEM uint
+#define LOAD(v) float(v)
+#define STORE(v) uint(v)
+#elif defined(BF16)
 #extension GL_EXT_shader_16bit_storage : require
 #include "half.glsl"
 #define ELEM uint16_t
@@ -18,7 +24,11 @@ layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer A { ELEM a[]; };
 layout(std430, binding = 1) readonly buffer B { ELEM b[]; };
+#ifdef CMP_U8
+layout(std430, binding = 2) writeonly buffer O { uint o[]; };
+#else
 layout(std430, binding = 2) buffer O { ELEM o[]; };
+#endif
 #ifdef Q8
 layout(std430, binding = 3) writeonly buffer Q { uint q[]; };
 layout(std430, binding = 4) writeonly buffer S { vec2 s[]; };
@@ -84,6 +94,14 @@ const uint GELU_ERF = 30;
 const uint SOFTCAP_SILU_MUL = 36;
 const uint MAX_SCALAR = 37;
 const uint MIN_SCALAR = 38;
+const uint ERF = 39;
+// the compares, 1.0 where they hold
+const uint EQ = 40;
+const uint NE = 41;
+const uint LT = 42;
+const uint LE = 43;
+const uint GT = 44;
+const uint GE = 45;
 #include "glu_act.glsl"
 
 // Rust's powf: GLSL's pow leaves a negative base (and 0^0) undefined, where an integer exponent's parity sets the sign
@@ -143,12 +161,19 @@ float apply(float x, float y) {
         case SOFTCAP_SILU_MUL: return pc.p0 * tanh(x / pc.p0) / (1.0 + exp(-x)) * (pc.p1 * tanh(y / pc.p1));
         case MAX_SCALAR: return max(x, pc.p0);
         case MIN_SCALAR: return min(x, pc.p0);
+        case ERF: return x >= 0.0 ? 1.0 - erfc_pos(x) : erfc_pos(-x) - 1.0;
+        case EQ: return float(x == y);
+        case NE: return float(x != y);
+        case LT: return float(x < y);
+        case LE: return float(x <= y);
+        case GT: return float(x > y);
+        case GE: return float(x >= y);
     }
     return x;
 }
 
-// element i of the output from its operands
-float value(uint i) {
+// where output element i's operands are
+uvec2 operands_at(uint i) {
     uint rest = i;
     uint ia = pc.a_off;
     uint ib = pc.b_off;
@@ -158,8 +183,17 @@ float value(uint i) {
         ia += c * pc.a_strides[d - 1];
         ib += c * pc.b_strides[d - 1];
     }
+    return uvec2(ia, ib);
+}
+
+// element i of the output from its operands
+float value(uint i) {
+    uvec2 at = operands_at(i);
+    uint ia = at.x;
+    uint ib = at.y;
     float x = pc.op == FILL ? 0.0 : LOAD(a[ia]);
-    float y = (pc.op >= ADD && pc.op <= MINIMUM) || pc.op >= SILU_MUL ? LOAD(b[ib]) : 0.0;
+    bool binary = (pc.op >= ADD && pc.op <= MINIMUM) || (pc.op >= SILU_MUL && pc.op <= SOFTCAP_SILU_MUL) || pc.op >= EQ;
+    float y = binary ? LOAD(b[ib]) : 0.0;
     return apply(x, y);
 }
 
@@ -174,6 +208,36 @@ void main() {
         o[pc.o_off + t] = STORE(v);
     }
     store_q8(t, v, live);
+}
+#elif defined(CMP_U8)
+bool holds(uint i) {
+#ifdef U32
+    uvec2 at = operands_at(i);
+    uint x = a[at.x];
+    uint y = b[at.y];
+    switch (pc.op) {
+        case EQ: return x == y;
+        case NE: return x != y;
+        case LT: return x < y;
+        case LE: return x <= y;
+        case GT: return x > y;
+        case GE: return x >= y;
+    }
+    return false;
+#else
+    return value(i) != 0.0;
+#endif
+}
+
+void main() {
+    uint total = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint w = gl_GlobalInvocationID.x; w * 4 < pc.n; w += total) {
+        uint packed = 0u;
+        for (uint k = 0; k < 4 && w * 4 + k < pc.n; k++) {
+            packed |= uint(holds(w * 4 + k)) << (8 * k);
+        }
+        o[pc.o_off / 4 + w] = packed;
+    }
 }
 #else
 void main() {

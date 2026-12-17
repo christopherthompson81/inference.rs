@@ -29,7 +29,7 @@ pub use kernels::{
     BlockType, E4M3_WORD, Embed, GLU_UNSCALED, GluMatVec, IQ4_KS_GROUP_ROWS, MATVEC_MAX_ROWS,
     MatVec, iq4_ks_groups,
 };
-pub use map::{Half, MAX_DIMS, Map, MapOp, Operand};
+pub use map::{CMP_WORD, CmpOperands, Half, MAX_DIMS, Map, MapOp, Operand, Where};
 pub use ops::{
     AddRmsNorm, At, BiasedDecode, CacheShape, Conv2d, ConvStep, CopyRows, DepthMix, ExactSecond,
     FlashAttn, GatedRmsNorm, GdnRecurrence, HYPER_INJECT_NORM_MAX_HIDDEN, HadamardHalves, Hyper,
