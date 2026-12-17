@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use inference_tensor::nn::{Linear, var_builder::SimpleBackend};
-use inference_tensor::quantized::GgmlDType;
+use inference_tensor::quantized::{GgmlDType, QMatMul};
 use inference_tensor::{DType, Device, Error, Result, Shape, Tensor};
 
 use super::{
@@ -1300,6 +1300,15 @@ fn takes_expert_tiles(dtype: GgufType, dims: &[usize], device: &Device) -> bool 
     }
 }
 
+fn float_dtype(dtype: GgmlDType) -> Option<DType> {
+    match dtype {
+        GgmlDType::F32 => Some(DType::F32),
+        GgmlDType::F16 => Some(DType::F16),
+        GgmlDType::BF16 => Some(DType::BF16),
+        _ => None,
+    }
+}
+
 fn quant_linear(
     weight: PackedBinding<'_>,
     bias: Option<Tensor>,
@@ -1311,6 +1320,18 @@ fn quant_linear(
     let layer = match weight.dtype.candle() {
         Some(dtype) if !tile_experts => {
             unscaled("a linear", scale)?;
+            // Vulkan's quantized kernels take no float blocks: the dense matmuls take the weight as stored
+            if device.is_vulkan()
+                && weight.dims.len() == 2
+                && let Some(float) = float_dtype(dtype)
+            {
+                let w = Tensor::from_raw_buffer(&weight.data, float, &weight.dims, device)?;
+                return Ok(Arc::new(GgufMatMul::from_parts(
+                    QMatMul::Tensor(w),
+                    bias,
+                    crate::ImatrixLayerStats::empty(),
+                )?));
+            }
             return Ok(Arc::new(GgufMatMul::from_qtensor(
                 qtensor_from_gguf_data(dtype, &weight.data, weight.dims, device)?,
                 bias,

@@ -936,3 +936,23 @@ pattern that cost NVFP4's first cm2 build 2x in Run 36).
 - MXFP4 experts stay on int8 (1,644 us, Run 35; CUDA 2,364).
 - Full local CI: CPU 3565/3565, CUDA 3812/3812, Vulkan 194/194.
 - #1377's metal job was cancelled before a runner took it (as #1372's); master's run checks the code.
+
+## Run 38 - 2026-12-16 21:02
+
+#1318's float half: on Vulkan, a GGUF linear stored as F32, F16 or BF16 ran `cpu:qmatmul` (a `GgufMatMul` over a
+host-resident `QTensor`). The op matrix's speed column counts GPU time only, so those rows read 5-60 us: the product
+ran on the host, outside it.
+
+- `quant_linear` now builds a 2D float linear on Vulkan as `QMatMul::Tensor` over the weight as stored (from its
+  bytes: a 16-bit weight stays 16-bit). `QMatMul::Tensor`'s forward takes another activation dtype in f32, and
+  `GgufMatMul::quantized_act_type` is `None` for it on Vulkan.
+- First cut: 16-bit weights under F32 activations widened the whole weight every call: 1 row 200 us
+  (`convert_bf16`/`widen_f16` 60%), 8 rows 250, 512 rows 685-696.
+- `matmul_f32_dot_main.glsl` gains `B_HALF` (f32 a and c, a 16-bit b, f32 sums): `matmul_f32_{bf16,f16}_b_dot{,_vec4}`.
+  `linear_half_weight`, which ran f16 weights on the matrix cores' tiles only, takes few rows on these, either half.
+  4096x4096 under F32: 1 row 44 us (84% of bound), 8 rows 83; F16 512 rows 463 (`matmul_f32_cm64_bh`); BF16 512 rows
+  still widens (697: no bf16-weight tiled build). F32 weights 76 / 122 / 555.
+- Speed column gains F32, F16 and BF16 linears. Gap list: their `cpu:qmatmul` rows close; mixed weight/activation
+  dtypes show the activation conversions only.
+- Full local CI: CPU 3565/3565, Vulkan 194/194, CUDA 3811/3812 (#1365's flake; `llama_tiny` 3/3 alone).
+- Left on #1318: Q2_K (needs block kernels).

@@ -1,12 +1,25 @@
 // c[b] = a[b] (m x k) times b[b] (k x n), every operand strided, c contiguous, as matmul_f32.comp: here a workgroup an
 // output column of up to ROWS rows, its threads striding over k and summing by subgroups, then the subgroups' sums.
 // A column's rows share each b read, and every row sums in the order a one-row product does.
-// With BF16 every operand is bf16 (f16 under HALF_F16), the sums f32.
+// With BF16 every operand is bf16 (f16 under HALF_F16), with B_HALF only b; the sums f32.
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
-#ifdef BF16
+#if defined(BF16) || defined(B_HALF)
 #extension GL_EXT_shader_16bit_storage : require
 #include "half.glsl"
+vec4 load4(uvec2 v) {
+    if (HALF_F16) {
+        return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
+    }
+    return uintBitsToFloat(uvec4(v.x << 16, v.x & 0xffff0000u, v.y << 16, v.y & 0xffff0000u));
+}
+#define B_ELEM uint16_t
+#define LOAD_B(v) half_to_f32(uint(v))
+#else
+#define B_ELEM float
+#define LOAD_B(v) (v)
+#endif
+#ifdef BF16
 #define ELEM uint16_t
 #define LOAD(v) half_to_f32(uint(v))
 #define STORE(v) uint16_t(f32_to_half(v))
@@ -19,25 +32,24 @@
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer A { ELEM a[]; };
-layout(std430, binding = 1) readonly buffer B { ELEM bm[]; };
+layout(std430, binding = 1) readonly buffer B { B_ELEM bm[]; };
 layout(std430, binding = 2) buffer C { ELEM c[]; };
-#if defined(VEC4) && defined(BF16)
+#ifdef VEC4
 // four 16-bit values a load
+#ifdef BF16
 layout(std430, binding = 0) readonly buffer A4 { uvec2 a4[]; };
-layout(std430, binding = 1) readonly buffer B4 { uvec2 b4[]; };
-vec4 load4(uvec2 v) {
-    if (HALF_F16) {
-        return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
-    }
-    return uintBitsToFloat(uvec4(v.x << 16, v.x & 0xffff0000u, v.y << 16, v.y & 0xffff0000u));
-}
 #define A4(i) load4(a4[i])
-#define B4(i) load4(b4[i])
-#elif defined(VEC4)
+#else
 layout(std430, binding = 0) readonly buffer A4 { vec4 a4[]; };
-layout(std430, binding = 1) readonly buffer B4 { vec4 b4[]; };
 #define A4(i) a4[i]
+#endif
+#if defined(BF16) || defined(B_HALF)
+layout(std430, binding = 1) readonly buffer B4 { uvec2 b4[]; };
+#define B4(i) load4(b4[i])
+#else
+layout(std430, binding = 1) readonly buffer B4 { vec4 b4[]; };
 #define B4(i) b4[i]
+#endif
 #endif
 
 layout(push_constant) uniform PushConstants {
@@ -100,7 +112,7 @@ void main() {
     }
 #else
     for (uint j = t; j < pc.k; j += THREADS) {
-        float w = LOAD(bm[ib + j * pc.b_ks]);
+        float w = LOAD_B(bm[ib + j * pc.b_ks]);
         [[unroll]] for (uint r = 0; r < ROWS; r++) {
             if (r < rows) {
                 s[r] += LOAD(a[ia + r * pc.a_ms + j * pc.a_ks]) * w;

@@ -172,7 +172,11 @@ fn gguf_dtype_label(dtype: u32) -> String {
 }
 
 impl GgufMatMul {
-    fn from_parts(w: QMatMul, b: Option<Tensor>, stats: crate::ImatrixLayerStats) -> Result<Self> {
+    pub(crate) fn from_parts(
+        w: QMatMul,
+        b: Option<Tensor>,
+        stats: crate::ImatrixLayerStats,
+    ) -> Result<Self> {
         #[cfg(feature = "cuda")]
         if let QMatMul::QTensor(q) = &w
             && q.device().is_cuda()
@@ -740,6 +744,12 @@ impl QuantMethod for GgufMatMul {
         // cpu handles bf16 activations natively (widened once inside the packed matmul), Vulkan in qmatmul_forward
         if let QMatMul::QTensor(qt) = &self.w
             && (qt.device().is_cpu() || qt.device().is_vulkan())
+        {
+            return None;
+        }
+        // a float weight kept as stored on Vulkan meets each activation dtype in QMatMul::Tensor's forward
+        if let QMatMul::Tensor(w) = &self.w
+            && w.device().is_vulkan()
         {
             return None;
         }

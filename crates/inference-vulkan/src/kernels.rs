@@ -289,6 +289,10 @@ kernels! {
     matmul_f16_dot: MATMUL_BF16_DOT, ops::BINDINGS, ops::MATMUL_PUSH_BYTES, HALF_F16;
     matmul_bf16_dot_vec4: MATMUL_BF16_DOT_VEC4, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
     matmul_f16_dot_vec4: MATMUL_BF16_DOT_VEC4, ops::BINDINGS, ops::MATMUL_PUSH_BYTES, HALF_F16;
+    matmul_f32_bf16_b_dot: MATMUL_F32_HALF_B_DOT, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
+    matmul_f32_f16_b_dot: MATMUL_F32_HALF_B_DOT, ops::BINDINGS, ops::MATMUL_PUSH_BYTES, HALF_F16;
+    matmul_f32_bf16_b_dot_vec4: MATMUL_F32_HALF_B_DOT_VEC4, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
+    matmul_f32_f16_b_dot_vec4: MATMUL_F32_HALF_B_DOT_VEC4, ops::BINDINGS, ops::MATMUL_PUSH_BYTES, HALF_F16;
     matmul_f32_tiled: MATMUL_F32_TILED, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
     matmul_f32_tiled32: MATMUL_F32_TILED32, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
     matmul_f32_split: MATMUL_F32_SPLIT, ops::BINDINGS, ops::MATMUL_PUSH_BYTES => resident;

@@ -18,8 +18,12 @@ use crate::layers::{CausalMaskConfig, CausalMasker};
 const OUT: usize = 4096;
 const COLS: usize = 4096;
 const ROWS: [usize; 3] = [1, 8, 512];
-// the types Vulkan reads, which every GPU backend should run near its bound
-const LINEAR_TYPES: [GgufType; 15] = [
+// the types Vulkan reads, which every GPU backend should run near its bound, and the float types GGUFs keep small or
+// sensitive linears in
+const LINEAR_TYPES: [GgufType; 18] = [
+    GgufType::F32,
+    GgufType::F16,
+    GgufType::BF16,
     GgufType::Q8_0,
     GgufType::Q5_0,
     GgufType::Q4_0,

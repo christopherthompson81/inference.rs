@@ -1474,8 +1474,10 @@ pub(crate) fn fp8_dequantize(
 
 pub(crate) fn linear_half_weight(x: &Tensor, weight: &Tensor) -> Result<Option<Tensor>> {
     let (n, k) = weight.dims2()?;
+    let Some(half) = half_of(weight.dtype()) else {
+        return Ok(None);
+    };
     if x.dtype() != DType::F32
-        || weight.dtype() != DType::F16
         || !x.is_contiguous()
         || !weight.is_contiguous()
         || x.dims().last() != Some(&k)
@@ -1484,7 +1486,7 @@ pub(crate) fn linear_half_weight(x: &Tensor, weight: &Tensor) -> Result<Option<T
         return Ok(None);
     }
     let rows = x.elem_count() / k.max(1);
-    let (xb, wb) = (bound(x, DType::F32)?, bound(weight, DType::F16)?);
+    let (xb, wb) = (bound(x, DType::F32)?, bound(weight, weight.dtype())?);
     let device = x.device().as_vulkan_device()?.clone();
     let out = VulkanStorage {
         buffer: Arc::new(device.buffer(rows * n * 4)?),
@@ -1496,7 +1498,7 @@ pub(crate) fn linear_half_weight(x: &Tensor, weight: &Tensor) -> Result<Option<T
     let recorded = device
         .context
         .record(|r| {
-            r.matmul_f32_half_b(&MatMul {
+            let op = MatMul {
                 batch: 1,
                 m: rows,
                 n,
@@ -1516,7 +1518,10 @@ pub(crate) fn linear_half_weight(x: &Tensor, weight: &Tensor) -> Result<Option<T
                     col_stride: k,
                 },
                 out: &out.buffer,
-            })
+            };
+            // few rows on the dot kernels (either half), more on the matrix cores' f16-weight tiles
+            Ok(r.matmul_f32_half_b_dot(&op, half)?
+                || half == Half::F16 && r.matmul_f32_half_b(&op)?)
         })
         .map_err(vk_err)?;
     if !recorded {

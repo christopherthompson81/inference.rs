@@ -1,49 +1,32 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-f32_1_rows f32 cpu:qmatmul
-f32_1_rows bf16 cpu:qmatmul widened:convert_bf16
-f32_1_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-f32_3_rows f32 cpu:qmatmul
-f32_3_rows bf16 cpu:qmatmul widened:convert_bf16
-f32_3_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-f32_8_rows f32 cpu:qmatmul
-f32_8_rows bf16 cpu:qmatmul widened:convert_bf16
-f32_8_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-f32_70_rows f32 cpu:qmatmul
-f32_70_rows bf16 cpu:qmatmul widened:convert_bf16
-f32_70_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-f32_200_rows f32 cpu:qmatmul
-f32_200_rows bf16 cpu:qmatmul widened:convert_bf16
-f32_200_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-f16_1_rows f32 cpu:qmatmul
-f16_1_rows bf16 cpu:qmatmul widened:convert_bf16
-f16_1_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-f16_3_rows f32 cpu:qmatmul
-f16_3_rows bf16 cpu:qmatmul widened:convert_bf16
-f16_3_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-f16_8_rows f32 cpu:qmatmul
-f16_8_rows bf16 cpu:qmatmul widened:convert_bf16
-f16_8_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-f16_70_rows f32 cpu:qmatmul
-f16_70_rows bf16 cpu:qmatmul widened:convert_bf16
-f16_70_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-f16_200_rows f32 cpu:qmatmul
-f16_200_rows bf16 cpu:qmatmul widened:convert_bf16
-f16_200_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-bf16_1_rows f32 cpu:qmatmul
-bf16_1_rows bf16 cpu:qmatmul widened:convert_bf16
-bf16_1_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-bf16_3_rows f32 cpu:qmatmul
-bf16_3_rows bf16 cpu:qmatmul widened:convert_bf16
-bf16_3_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-bf16_8_rows f32 cpu:qmatmul
-bf16_8_rows bf16 cpu:qmatmul widened:convert_bf16
-bf16_8_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-bf16_70_rows f32 cpu:qmatmul
-bf16_70_rows bf16 cpu:qmatmul widened:convert_bf16
-bf16_70_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
-bf16_200_rows f32 cpu:qmatmul
-bf16_200_rows bf16 cpu:qmatmul widened:convert_bf16
-bf16_200_rows f16 cpu:qmatmul widened:convert_f16,widen_f16
+f32_1_rows bf16 widened:convert_bf16
+f32_1_rows f16 widened:convert_f16,widen_f16
+f32_3_rows bf16 widened:convert_bf16
+f32_3_rows f16 widened:convert_f16,widen_f16
+f32_8_rows bf16 widened:convert_bf16
+f32_8_rows f16 widened:convert_f16,widen_f16
+f32_70_rows bf16 widened:convert_bf16
+f32_70_rows f16 widened:convert_f16,widen_f16
+f32_200_rows bf16 widened:convert_bf16
+f32_200_rows f16 widened:convert_f16,widen_f16
+f16_1_rows bf16 widened:convert_bf16
+f16_1_rows f16 widened:convert_f16,widen_f16
+f16_3_rows bf16 widened:convert_bf16
+f16_3_rows f16 widened:convert_f16,widen_f16
+f16_8_rows bf16 widened:convert_bf16
+f16_8_rows f16 widened:convert_f16,widen_f16
+f16_70_rows bf16 widened:convert_bf16
+f16_70_rows f16 widened:convert_f16,widen_f16
+f16_200_rows bf16 widened:convert_bf16
+f16_200_rows f16 widened:convert_f16,widen_f16
+bf16_1_rows bf16 widened:convert_bf16
+bf16_1_rows f16 widened:convert_f16,widen_f16
+bf16_3_rows bf16 widened:convert_bf16
+bf16_3_rows f16 widened:convert_f16,widen_f16
+bf16_8_rows bf16 widened:convert_bf16
+bf16_8_rows f16 widened:convert_f16,widen_f16
+bf16_70_rows f16 widened:convert_f16,widen_f16
+bf16_200_rows f16 widened:convert_f16,widen_f16
 q4_0_1_rows f16 widened:convert_f16,widen_f16
 q4_0_3_rows f16 widened:convert_f16,widen_f16
 q4_0_8_rows bf16 widened:convert_bf16
