@@ -267,6 +267,7 @@ pub enum BlockKind {
     Iq4Ks,
     Nvfp4,
     Q2K,
+    Q8K,
 }
 
 /// A weight of ggml blocks in a Vulkan device's memory: `(experts, rows, cols)`, one expert for a dense matrix.

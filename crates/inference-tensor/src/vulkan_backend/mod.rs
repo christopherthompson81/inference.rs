@@ -1760,6 +1760,7 @@ pub(crate) fn block_type(kind: crate::vulkan::BlockKind) -> BlockType {
         K::Iq3S => BlockType::IQ3S,
         K::Q3K => BlockType::Q3K,
         K::Q2K => BlockType::Q2K,
+        K::Q8K => BlockType::Q8K,
         K::Mxfp4 => BlockType::MXFP4,
         K::Iq4Nl => BlockType::IQ4NL,
         K::Iq4Ks => BlockType::IQ4KS,
@@ -1782,6 +1783,7 @@ pub(crate) fn block_kind(ty: BlockType) -> crate::vulkan::BlockKind {
         BlockType::IQ3S => K::Iq3S,
         BlockType::Q3K => K::Q3K,
         BlockType::Q2K => K::Q2K,
+        BlockType::Q8K => K::Q8K,
         BlockType::MXFP4 => K::Mxfp4,
         BlockType::IQ4NL => K::Iq4Nl,
         BlockType::IQ4KS => K::Iq4Ks,
@@ -5219,6 +5221,7 @@ mod tests {
         let w = Tensor::randn(0f32, 1., (97, 2816), &Device::Cpu)?;
         for dtype in [
             GgmlDType::Q8_0,
+            GgmlDType::Q8_1,
             GgmlDType::Q5_0,
             GgmlDType::Q4_0,
             GgmlDType::Q4_1,
@@ -5228,6 +5231,7 @@ mod tests {
             GgmlDType::Q4K,
             GgmlDType::Q5K,
             GgmlDType::Q6K,
+            GgmlDType::Q8K,
         ] {
             let weight = QTensor::quantize(&w.to_device(&vk)?, dtype)?;
             let dense = weight.dequantize(&Device::Cpu)?;
