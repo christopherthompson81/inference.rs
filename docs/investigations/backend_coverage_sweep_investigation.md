@@ -1122,3 +1122,43 @@ dequantization (and HQQ's quantizer) on the CPU every forward on Vulkan. CUDA fi
   - 8 rows a single-row matvec workgroup (one grid copy for 8): IQ1_S 41 -> 24, IQ1_M 41 -> 26, IQ2_S 29 -> 25, and the
     existing IQ3_S 28 -> 24; IQ2_XXS/IQ2_XS/IQ3_XXS gained nothing (17 -> 19, 20 -> 21, 20 -> 18). Kept for grids of
     2 KiB or more.
+
+## Run 45 - 2026-12-17 11:50
+
+#1317, ik's half: IQ2_K, IQ3_K, IQ4_K, IQ2_KS, IQ3_KS, IQ4_KSS, IQ2_KL, IQ1_KT, IQ2_KT, IQ3_KT failed at load on Vulkan
+(150 `error` rows), and as expert stacks ran on the host (`cpu:moe_experts_mapped_cpu`).
+
+- Three shapes. IQ2_K/IQ3_K/IQ4_K: an f16 d a block and a scale per 16 (`SPLIT_HALVES`, so no int8 matrix-core
+  build). The `_KS`, `_KL` and `_KT` types: a scale ahead of each row, per-32 scales. They keep the file's layout (no
+  regrouping, no extra bytes): `row_scaled.glsl` is their `TYPE_UNPACK`, finding the row (scale u16s plus its blocks)
+  and multiplying in its scale; `BlockType::row_scale_bytes` sizes the rows for the Rust side.
+- Trellis values are byte sums of `start * 0xcbac1fed^(k+1)` masked to 0x3f3f3f3f, less 126: int8 exact, so the KT
+  types run on the int8 kernels like the rest. The 8 powers are constants, so a group's values don't chain.
+- First run: seven types matched; IQ3_K, IQ3_KS, IQ3_KT off at every size (relative 0.6-0.9). A Python emulation of
+  the IQ3_KS decoder against the CPU port disagreed on 67 of 256 values, all in each sub-block's second 16: the second
+  16 bytes of the 32-byte high-bit (and IQ3_KT's sign) array were read at +4 u16s, not +8 (`words4` is 16 bytes).
+- Op matrix: all 150 rows native; no `error` rows remain in `vulkan-nvidia.gaps`, and no expert stack runs on the host.
+  The MoE expert and raw-weight tests pass for the ten against ik's dequantization. Break probes (IQ4_KSS's scale bit
+  order, IQ2_KT's trellis start + 1): every row of the type off, both MoE tests fail on IQ4_KSS.
+- Speed (Vulkan kit per-kernel times / CUDA, 4096 x 4096 bf16, 1, 8 and 512 rows, us):
+
+  | type | 1 | 8 | 512 |
+  |---|---|---|---|
+  | IQ2_K | 19.2 / 11.6 | 33.9 / 65.5 | 458 / 238 |
+  | IQ3_K | 35.4 / 16.9 | 51.0 / 26.9 | 521 / 233 |
+  | IQ4_K | 18.0 / 17.3 | 33.7 / 91.6 | 502 / 259 |
+  | IQ2_KS | 18.5 / 12.3 | 32.7 / 71.8 | 414 / 199 |
+  | IQ3_KS | 34.0 / 16.3 | 49.9 / 97.0 | 468 / 220 |
+  | IQ4_KSS | 17.5 / 16.1 | 33.4 / 29.4 | 362 / 221 |
+  | IQ2_KL | 16.9 / 15.5 | 31.1 / 101.9 | 395 / 219 |
+  | IQ1_KT | 15.0 / 13.9 | 29.2 / 87.4 | 346 / 212 |
+  | IQ2_KT | 13.6 / 12.6 | 27.6 / 70.7 | 356 / 206 |
+  | IQ3_KT | 31.9 / 19.8 | 45.1 / 29.9 | 456 / 241 |
+
+  - The IQ3 types trail at 1 row. IQ3_KS with its high-bit reads zeroed (timing probe): 36 -> 25 us; the rest over
+    IQ2_KS's 19 is the 8-entry table select. Open.
+  - IQ3_K's and IQ3_KS's blocks are an odd u16 count, so `words4` fell to `word()`'s 16-bit loads (16 for 32 bytes).
+    Now 4 aligned 32-bit loads plus the odd index's last u16 (nothing read past the 8 u16s): IQ3 types -2 us at 1 row,
+    IQ2_K/IQ2_KL -1, aligned types unchanged (512 rows within the +-5% run noise).
+  - One suite run after that change timed out 9 kernels tests at 120 s (attention builds among them, which the change
+    doesn't touch); alone the test took 0.5 s and the same set rerun passed in 38 s. Not reproduced.

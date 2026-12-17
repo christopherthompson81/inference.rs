@@ -274,6 +274,16 @@ pub enum BlockKind {
     Iq3Xxs,
     Iq1S,
     Iq1M,
+    Iq2K,
+    Iq3K,
+    Iq4K,
+    Iq2Ks,
+    Iq3Ks,
+    Iq4Kss,
+    Iq2Kl,
+    Iq1Kt,
+    Iq2Kt,
+    Iq3Kt,
 }
 
 /// A weight of ggml blocks in a Vulkan device's memory: `(experts, rows, cols)`, one expert for a dense matrix.
