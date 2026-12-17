@@ -565,6 +565,18 @@ pub fn qmatmul_forward(w: &QMatMul, a: &Tensor) -> Result<Tensor> {
     {
         return w.forward(&a.contiguous()?);
     }
+    // a few rows over a 16-bit weight in another dtype go as f32 rows, not by widening the weight
+    #[cfg(feature = "cuda")]
+    if let QMatMul::Tensor(weight) = w
+        && a.dtype() != weight.dtype()
+        && crate::gemv::takes_half_weight(a, weight)
+    {
+        return crate::gemv::gemv(&a.to_dtype(DType::F32)?, weight, None)?.to_dtype(a.dtype());
+    }
+    // a float weight kept as stored meets the activations' dtype itself
+    if let QMatMul::Tensor(_) = w {
+        return w.forward(a);
+    }
     // candle's QMatMul only takes F32
     let original_dtype = a.dtype();
     let x = w.forward(&a.to_dtype(DType::F32)?)?;
@@ -747,9 +759,9 @@ impl QuantMethod for GgufMatMul {
         {
             return None;
         }
-        // a float weight kept as stored on Vulkan meets each activation dtype in QMatMul::Tensor's forward
+        // a float weight kept as stored on a GPU meets each activation dtype in QMatMul::Tensor's forward
         if let QMatMul::Tensor(w) = &self.w
-            && w.device().is_vulkan()
+            && (w.device().is_vulkan() || w.device().is_cuda())
         {
             return None;
         }

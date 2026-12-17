@@ -15,9 +15,11 @@ mod ffi;
 
 #[cfg(feature = "cuda")]
 use inference_tensor::{
-    CudaDevice, CudaStorage, DType, Result, Shape, Storage, Tensor,
-    cuda::cudarc::driver::DevicePtrMut,
+    CudaDevice, CudaStorage, DType, Result, Shape, Storage, Tensor, backend::BackendStorage,
+    cuda::cudarc::driver::SyncOnDrop,
 };
+#[cfg(feature = "cuda")]
+use std::ffi::c_void;
 
 #[cfg(feature = "cuda")]
 use crate::utils::{get_cuda_device, slice_ptr};
@@ -273,18 +275,40 @@ pub fn gemv(x: &Tensor, w: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
         shape
     };
 
-    // Dispatch based on dtype
-    match x.dtype() {
-        DType::BF16 => gemv_bf16(dev, x, w, bias, batch_size, m, k, &output_shape),
-        DType::F16 => gemv_f16(dev, x, w, bias, batch_size, m, k, &output_shape),
-        DType::F32 => gemv_f32(dev, x, w, bias, batch_size, m, k, &output_shape),
+    launch(dev, x, w, bias, batch_size, m, k, &output_shape)
+}
+
+/// Whether [`gemv`] takes `x`'s rows, as f32, over a weight kept 16-bit (a float GGUF linear): 1 to
+/// [`MAX_GEMV_BATCH_SIZE`] rows of a contiguous weight. Every output width: the other way widens the whole weight.
+#[cfg(feature = "cuda")]
+pub fn takes_half_weight(x: &Tensor, w: &Tensor) -> bool {
+    let Ok((_, k)) = w.dims2() else {
+        return false;
+    };
+    let rows = x.elem_count() / k.max(1);
+    x.device().is_cuda()
+        && matches!(x.dtype(), DType::F32 | DType::BF16 | DType::F16)
+        && matches!(w.dtype(), DType::BF16 | DType::F16)
+        && w.is_contiguous()
+        && x.dim(x.rank() - 1).is_ok_and(|xk| xk == k)
+        && k.is_multiple_of(2)
+        && (1..=MAX_GEMV_BATCH_SIZE).contains(&rows)
+}
+
+// a CUDA tensor's device address at its offset, by dtype
+#[cfg(feature = "cuda")]
+fn device_ptr(s: &CudaStorage, offset: usize) -> Result<(u64, SyncOnDrop<'_>)> {
+    Ok(match s.dtype() {
+        DType::BF16 => slice_ptr(s.as_cuda_slice::<bf16>()?, offset),
+        DType::F16 => slice_ptr(s.as_cuda_slice::<f16>()?, offset),
+        DType::F32 => slice_ptr(s.as_cuda_slice::<f32>()?, offset),
         dt => inference_tensor::bail!("GEMV unsupported dtype: {:?}", dt),
-    }
+    })
 }
 
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-fn gemv_bf16(
+fn launch(
     dev: &CudaDevice,
     x: &Tensor,
     w: &Tensor,
@@ -294,200 +318,95 @@ fn gemv_bf16(
     k: usize,
     output_shape: &[usize],
 ) -> Result<Tensor> {
-    // Allocate output: [B, M]
-    let mut y_buf = unsafe { dev.alloc::<bf16>(batch_size * m)? };
-
-    // Get weight pointer
-    let (w_s, w_l) = w.storage_and_layout();
-    let Storage::Cuda(w_s) = &*w_s else {
-        inference_tensor::bail!("Expected CUDA storage for weights");
+    let dtype = x.dtype();
+    let launch = match (dtype, w.dtype()) {
+        (DType::BF16, DType::BF16) => ffi::launch_gemv_bf16 as LaunchFn,
+        (DType::F16, DType::F16) => ffi::launch_gemv_f16 as LaunchFn,
+        (DType::F32, DType::F32) => ffi::launch_gemv_f32 as LaunchFn,
+        (DType::F32, DType::BF16) => ffi::launch_gemv_f32_bf16_weight as LaunchFn,
+        (DType::F32, DType::F16) => ffi::launch_gemv_f32_f16_weight as LaunchFn,
+        (x, w) => inference_tensor::bail!("GEMV unsupported dtypes: {x:?} input, {w:?} weight"),
     };
-    let (w_ptr, _w_guard) = slice_ptr(w_s.as_cuda_slice::<bf16>()?, w_l.start_offset());
+    let y = Tensor::from((
+        Storage::Cuda(match dtype {
+            DType::BF16 => CudaStorage::wrap_cuda_slice(
+                unsafe { dev.alloc::<bf16>(batch_size * m)? },
+                dev.clone(),
+            ),
+            DType::F16 => CudaStorage::wrap_cuda_slice(
+                unsafe { dev.alloc::<f16>(batch_size * m)? },
+                dev.clone(),
+            ),
+            _ => CudaStorage::wrap_cuda_slice(
+                unsafe { dev.alloc::<f32>(batch_size * m)? },
+                dev.clone(),
+            ),
+        }),
+        Shape::from(output_shape),
+    ));
 
     let x_contig;
-    let (x_s, x_l) = if batch_size == 1 && x.layout().stride()[x.rank() - 1] == 1 {
-        x.storage_and_layout()
+    let x = if batch_size == 1 && x.layout().stride()[x.rank() - 1] == 1 {
+        x
     } else {
         x_contig = x.contiguous()?;
-        x_contig.storage_and_layout()
+        &x_contig
     };
-    let Storage::Cuda(x_s) = &*x_s else {
-        inference_tensor::bail!("Expected CUDA storage for input");
-    };
-    let (x_ptr, _x_guard) = slice_ptr(x_s.as_cuda_slice::<bf16>()?, x_l.start_offset());
+    // a bias meets the output's dtype
+    let bias = bias.map(|b| b.to_dtype(dtype)).transpose()?;
 
-    let stream = dev.cuda_stream();
-    let (y_ptr, y_guard) = y_buf.device_ptr_mut(&stream);
-
-    // Get bias storage
-    let bias_storage = bias.map(|b| b.storage_and_layout());
-    let (bias_ptr, has_bias, _bias_guard) = if let Some((ref b_arc, b_l)) = bias_storage {
-        let Storage::Cuda(b_s) = &**b_arc else {
-            inference_tensor::bail!("Expected CUDA storage for bias");
+    {
+        let (w_s, w_l) = w.storage_and_layout();
+        let (x_s, x_l) = x.storage_and_layout();
+        let (y_s, _) = y.storage_and_layout();
+        let b_sl = bias.as_ref().map(|b| b.storage_and_layout());
+        let (Storage::Cuda(w_s), Storage::Cuda(x_s), Storage::Cuda(y_s)) = (&*w_s, &*x_s, &*y_s)
+        else {
+            inference_tensor::bail!("GEMV takes CUDA tensors");
         };
-        let (b_ptr, b_guard) = slice_ptr(b_s.as_cuda_slice::<bf16>()?, b_l.start_offset());
-        (b_ptr, true, Some(b_guard))
-    } else {
-        (0u64, false, None)
-    };
-
-    unsafe {
-        ffi::launch_gemv_bf16(
-            w_ptr as *const bf16,
-            x_ptr as *const bf16,
-            bias_ptr as *const bf16,
-            y_ptr as *mut bf16,
-            m as i32,
-            k as i32,
-            batch_size as i32,
-            has_bias,
-            stream.cu_stream() as *mut std::ffi::c_void,
-        );
+        let (w_ptr, _w_guard) = device_ptr(w_s, w_l.start_offset())?;
+        let (x_ptr, _x_guard) = device_ptr(x_s, x_l.start_offset())?;
+        let (y_ptr, _y_guard) = device_ptr(y_s, 0)?;
+        let (bias_ptr, _b_guard) = match &b_sl {
+            Some((b_s, b_l)) => {
+                let Storage::Cuda(b_s) = &**b_s else {
+                    inference_tensor::bail!("Expected CUDA storage for bias");
+                };
+                let (p, g) = device_ptr(b_s, b_l.start_offset())?;
+                (p, Some(g))
+            }
+            None => (0u64, None),
+        };
+        let stream = dev.cuda_stream();
+        unsafe {
+            launch(
+                w_ptr as *const c_void,
+                x_ptr as *const c_void,
+                bias_ptr as *const c_void,
+                y_ptr as *mut c_void,
+                m as i32,
+                k as i32,
+                batch_size as i32,
+                bias.is_some(),
+                stream.cu_stream() as *mut c_void,
+            );
+        }
     }
-
-    drop(y_guard);
-
-    let y_storage = CudaStorage::wrap_cuda_slice(y_buf, dev.clone());
-    let y = Tensor::from((Storage::Cuda(y_storage), Shape::from(output_shape)));
-
     Ok(y)
 }
 
 #[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn gemv_f16(
-    dev: &CudaDevice,
-    x: &Tensor,
-    w: &Tensor,
-    bias: Option<&Tensor>,
-    batch_size: usize,
-    m: usize,
-    k: usize,
-    output_shape: &[usize],
-) -> Result<Tensor> {
-    let mut y_buf = unsafe { dev.alloc::<f16>(batch_size * m)? };
-
-    let (w_s, w_l) = w.storage_and_layout();
-    let Storage::Cuda(w_s) = &*w_s else {
-        inference_tensor::bail!("Expected CUDA storage for weights");
-    };
-    let (w_ptr, _w_guard) = slice_ptr(w_s.as_cuda_slice::<f16>()?, w_l.start_offset());
-
-    let x_contig;
-    let (x_s, x_l) = if batch_size == 1 && x.layout().stride()[x.rank() - 1] == 1 {
-        x.storage_and_layout()
-    } else {
-        x_contig = x.contiguous()?;
-        x_contig.storage_and_layout()
-    };
-    let Storage::Cuda(x_s) = &*x_s else {
-        inference_tensor::bail!("Expected CUDA storage for input");
-    };
-    let (x_ptr, _x_guard) = slice_ptr(x_s.as_cuda_slice::<f16>()?, x_l.start_offset());
-
-    let stream = dev.cuda_stream();
-    let (y_ptr, y_guard) = y_buf.device_ptr_mut(&stream);
-
-    let bias_storage = bias.map(|b| b.storage_and_layout());
-    let (bias_ptr, has_bias, _bias_guard) = if let Some((ref b_arc, b_l)) = bias_storage {
-        let Storage::Cuda(b_s) = &**b_arc else {
-            inference_tensor::bail!("Expected CUDA storage for bias");
-        };
-        let (b_ptr, b_guard) = slice_ptr(b_s.as_cuda_slice::<f16>()?, b_l.start_offset());
-        (b_ptr, true, Some(b_guard))
-    } else {
-        (0u64, false, None)
-    };
-
-    unsafe {
-        ffi::launch_gemv_f16(
-            w_ptr as *const f16,
-            x_ptr as *const f16,
-            bias_ptr as *const f16,
-            y_ptr as *mut f16,
-            m as i32,
-            k as i32,
-            batch_size as i32,
-            has_bias,
-            stream.cu_stream() as *mut std::ffi::c_void,
-        );
-    }
-
-    drop(y_guard);
-
-    let y_storage = CudaStorage::wrap_cuda_slice(y_buf, dev.clone());
-    let y = Tensor::from((Storage::Cuda(y_storage), Shape::from(output_shape)));
-
-    Ok(y)
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn gemv_f32(
-    dev: &CudaDevice,
-    x: &Tensor,
-    w: &Tensor,
-    bias: Option<&Tensor>,
-    batch_size: usize,
-    m: usize,
-    k: usize,
-    output_shape: &[usize],
-) -> Result<Tensor> {
-    let mut y_buf = unsafe { dev.alloc::<f32>(batch_size * m)? };
-
-    let (w_s, w_l) = w.storage_and_layout();
-    let Storage::Cuda(w_s) = &*w_s else {
-        inference_tensor::bail!("Expected CUDA storage for weights");
-    };
-    let (w_ptr, _w_guard) = slice_ptr(w_s.as_cuda_slice::<f32>()?, w_l.start_offset());
-
-    let x_contig;
-    let (x_s, x_l) = if batch_size == 1 && x.layout().stride()[x.rank() - 1] == 1 {
-        x.storage_and_layout()
-    } else {
-        x_contig = x.contiguous()?;
-        x_contig.storage_and_layout()
-    };
-    let Storage::Cuda(x_s) = &*x_s else {
-        inference_tensor::bail!("Expected CUDA storage for input");
-    };
-    let (x_ptr, _x_guard) = slice_ptr(x_s.as_cuda_slice::<f32>()?, x_l.start_offset());
-
-    let stream = dev.cuda_stream();
-    let (y_ptr, y_guard) = y_buf.device_ptr_mut(&stream);
-
-    let bias_storage = bias.map(|b| b.storage_and_layout());
-    let (bias_ptr, has_bias, _bias_guard) = if let Some((ref b_arc, b_l)) = bias_storage {
-        let Storage::Cuda(b_s) = &**b_arc else {
-            inference_tensor::bail!("Expected CUDA storage for bias");
-        };
-        let (b_ptr, b_guard) = slice_ptr(b_s.as_cuda_slice::<f32>()?, b_l.start_offset());
-        (b_ptr, true, Some(b_guard))
-    } else {
-        (0u64, false, None)
-    };
-
-    unsafe {
-        ffi::launch_gemv_f32(
-            w_ptr as *const f32,
-            x_ptr as *const f32,
-            bias_ptr as *const f32,
-            y_ptr as *mut f32,
-            m as i32,
-            k as i32,
-            batch_size as i32,
-            has_bias,
-            stream.cu_stream() as *mut std::ffi::c_void,
-        );
-    }
-
-    drop(y_guard);
-
-    let y_storage = CudaStorage::wrap_cuda_slice(y_buf, dev.clone());
-    let y = Tensor::from((Storage::Cuda(y_storage), Shape::from(output_shape)));
-
-    Ok(y)
-}
+type LaunchFn = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    bool,
+    *mut c_void,
+);
 
 #[cfg(test)]
 mod policy_tests {
@@ -786,6 +705,44 @@ mod tests {
                     max_diff <= TOLERANCE,
                     "output_dim={output_dim} batch={batch_size} max_diff={max_diff}"
                 );
+            }
+        }
+        Ok(())
+    }
+
+    // f32 rows over a 16-bit weight read as stored: the f32 product of the widened weight, every batch, with and
+    // without a bias (the weight's dtype, met in f32)
+    #[test]
+    fn half_weight_gemv_matches_the_widened_matmul() -> Result<()> {
+        // f32 sums in another order over 5120 products
+        const TOLERANCE: f32 = 1e-4;
+        const OUTPUT_DIM: usize = 1_000;
+        let Ok(device) = Device::new_cuda(0) else {
+            eprintln!("SKIP: no CUDA device");
+            return Ok(());
+        };
+        for dtype in [DType::BF16, DType::F16] {
+            let weight = Tensor::randn(0f32, 0.02, (OUTPUT_DIM, BENCH_INPUT_DIM), &device)?
+                .to_dtype(dtype)?;
+            let bias = Tensor::randn(0f32, 1., OUTPUT_DIM, &device)?.to_dtype(dtype)?;
+            for batch_size in 1..=MAX_GEMV_BATCH_SIZE {
+                let input = Tensor::randn(0f32, 1., (batch_size, BENCH_INPUT_DIM), &device)?;
+                assert!(takes_half_weight(&input, &weight));
+                let plain = input.matmul(&weight.to_dtype(DType::F32)?.t()?)?;
+                for bias in [None, Some(&bias)] {
+                    let expected = match bias {
+                        Some(b) => plain.broadcast_add(&b.to_dtype(DType::F32)?)?,
+                        None => plain.clone(),
+                    };
+                    let got = gemv(&input, &weight, bias)?;
+                    assert_eq!(got.dtype(), DType::F32);
+                    let max_diff = (got - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                    assert!(
+                        max_diff <= TOLERANCE,
+                        "{dtype:?} batch={batch_size} bias={} max_diff={max_diff}",
+                        bias.is_some()
+                    );
+                }
             }
         }
         Ok(())

@@ -37,19 +37,31 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
 // Type conversion helpers
 __device__ __forceinline__ float to_float(float x) { return x; }
 __device__ __forceinline__ float to_float(__half x) { return __half2float(x); }
-#if __CUDA_ARCH__ >= 800
 __device__ __forceinline__ float to_float(__nv_bfloat16 x) {
   return __bfloat162float(x);
 }
-#endif
+
+__device__ __forceinline__ float2 to_float2(float2 v) { return v; }
+__device__ __forceinline__ float2 to_float2(half2 v) { return __half22float2(v); }
+__device__ __forceinline__ float2 to_float2(__nv_bfloat162 v) {
+  return __bfloat1622float2(v);
+}
+
+template <typename T> __device__ __forceinline__ T from_float(float v);
+template <> __device__ __forceinline__ float from_float<float>(float v) { return v; }
+template <> __device__ __forceinline__ __half from_float<__half>(float v) { return __float2half(v); }
+template <> __device__ __forceinline__ __nv_bfloat16 from_float<__nv_bfloat16>(float v) {
+  return __float2bfloat16(v);
+}
 
 // ============================================================================
 // Batched GEMV Kernel - supports batch sizes 1-8
 // ============================================================================
 
-template <typename T, typename Vec2, int BLOCK_SIZE, int BATCH_SIZE>
+// W the weight's element type (WVec2 its pair), T the input's, bias's and output's
+template <typename W, typename WVec2, typename T, typename Vec2, int BLOCK_SIZE, int BATCH_SIZE>
 __global__ void
-gemv_kernel_batched(const T *__restrict__ A,    // [M, K] weights (row-major)
+gemv_kernel_batched(const W *__restrict__ A,    // [M, K] weights (row-major)
                     const T *__restrict__ X,    // [B, K] input matrix
                     const T *__restrict__ bias, // [M] optional bias
                     T *__restrict__ Y,          // [B, M] output matrix
@@ -66,7 +78,7 @@ gemv_kernel_batched(const T *__restrict__ A,    // [M, K] weights (row-major)
   __shared__ float warp_sums[NUM_WARPS][BATCH_SIZE];
 
   // Direct pointer to weight row
-  const Vec2 *A_vec = reinterpret_cast<const Vec2 *>(A + row * K);
+  const WVec2 *A_vec = reinterpret_cast<const WVec2 *>(A + row * K);
 
   // Accumulators for each batch element
   float acc[BATCH_SIZE];
@@ -77,31 +89,14 @@ gemv_kernel_batched(const T *__restrict__ A,    // [M, K] weights (row-major)
 
   // Main loop over K dimension
   for (int col2 = tid; col2 < K2; col2 += BLOCK_SIZE) {
-    Vec2 a_val = __ldg(A_vec + col2);
+    float2 a_f = to_float2(__ldg(A_vec + col2));
 
-// Process each batch element
 #pragma unroll
     for (int b = 0; b < BATCH_SIZE; b++) {
       const Vec2 *x_vec = reinterpret_cast<const Vec2 *>(X + b * K);
-      Vec2 x_val = __ldg(x_vec + col2);
-
-      if constexpr (std::is_same_v<T, float>) {
-        acc[b] = fmaf(a_val.x, x_val.x, acc[b]);
-        acc[b] = fmaf(a_val.y, x_val.y, acc[b]);
-      } else if constexpr (std::is_same_v<T, __half>) {
-        float2 a_f = __half22float2(a_val);
-        float2 x_f = __half22float2(x_val);
-        acc[b] = fmaf(a_f.x, x_f.x, acc[b]);
-        acc[b] = fmaf(a_f.y, x_f.y, acc[b]);
-      }
-#if __CUDA_ARCH__ >= 800
-      else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-        acc[b] =
-            fmaf(__bfloat162float(a_val.x), __bfloat162float(x_val.x), acc[b]);
-        acc[b] =
-            fmaf(__bfloat162float(a_val.y), __bfloat162float(x_val.y), acc[b]);
-      }
-#endif
+      float2 x_f = to_float2(__ldg(x_vec + col2));
+      acc[b] = fmaf(a_f.x, x_f.x, acc[b]);
+      acc[b] = fmaf(a_f.y, x_f.y, acc[b]);
     }
   }
 
@@ -150,18 +145,7 @@ gemv_kernel_batched(const T *__restrict__ A,    // [M, K] weights (row-major)
 
 #pragma unroll
     for (int b = 0; b < BATCH_SIZE; b++) {
-      float result = acc[b] + bias_val;
-
-      if constexpr (std::is_same_v<T, float>) {
-        Y[b * M + row] = result;
-      } else if constexpr (std::is_same_v<T, __half>) {
-        Y[b * M + row] = __float2half(result);
-      }
-#if __CUDA_ARCH__ >= 800
-      else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-        Y[b * M + row] = __float2bfloat16(result);
-      }
-#endif
+      Y[b * M + row] = from_float<T>(acc[b] + bias_val);
     }
   }
 }
@@ -185,57 +169,57 @@ __host__ int get_optimal_block_size(int K) {
 // Launch macro to reduce code duplication
 // ============================================================================
 
-#define LAUNCH_GEMV_BATCHED(T, Vec2, BLOCK_SIZE, BATCH_SIZE)                   \
-  gemv_kernel_batched<T, Vec2, BLOCK_SIZE, BATCH_SIZE>                         \
+#define LAUNCH_GEMV_BATCHED(W, WVec2, T, Vec2, BLOCK_SIZE, BATCH_SIZE)        \
+  gemv_kernel_batched<W, WVec2, T, Vec2, BLOCK_SIZE, BATCH_SIZE>               \
       <<<grid, dim3(BLOCK_SIZE), 0, stream>>>(A, X, bias, Y, M, K, has_bias)
 
-#define DISPATCH_BATCH_SIZE(T, Vec2, BLOCK_SIZE)                               \
+#define DISPATCH_BATCH_SIZE(W, WVec2, T, Vec2, BLOCK_SIZE)                               \
   switch (batch_size) {                                                        \
   case 1:                                                                      \
-    LAUNCH_GEMV_BATCHED(T, Vec2, BLOCK_SIZE, 1);                               \
+    LAUNCH_GEMV_BATCHED(W, WVec2, T, Vec2, BLOCK_SIZE, 1);                               \
     break;                                                                     \
   case 2:                                                                      \
-    LAUNCH_GEMV_BATCHED(T, Vec2, BLOCK_SIZE, 2);                               \
+    LAUNCH_GEMV_BATCHED(W, WVec2, T, Vec2, BLOCK_SIZE, 2);                               \
     break;                                                                     \
   case 3:                                                                      \
-    LAUNCH_GEMV_BATCHED(T, Vec2, BLOCK_SIZE, 3);                               \
+    LAUNCH_GEMV_BATCHED(W, WVec2, T, Vec2, BLOCK_SIZE, 3);                               \
     break;                                                                     \
   case 4:                                                                      \
-    LAUNCH_GEMV_BATCHED(T, Vec2, BLOCK_SIZE, 4);                               \
+    LAUNCH_GEMV_BATCHED(W, WVec2, T, Vec2, BLOCK_SIZE, 4);                               \
     break;                                                                     \
   case 5:                                                                      \
-    LAUNCH_GEMV_BATCHED(T, Vec2, BLOCK_SIZE, 5);                               \
+    LAUNCH_GEMV_BATCHED(W, WVec2, T, Vec2, BLOCK_SIZE, 5);                               \
     break;                                                                     \
   case 6:                                                                      \
-    LAUNCH_GEMV_BATCHED(T, Vec2, BLOCK_SIZE, 6);                               \
+    LAUNCH_GEMV_BATCHED(W, WVec2, T, Vec2, BLOCK_SIZE, 6);                               \
     break;                                                                     \
   case 7:                                                                      \
-    LAUNCH_GEMV_BATCHED(T, Vec2, BLOCK_SIZE, 7);                               \
+    LAUNCH_GEMV_BATCHED(W, WVec2, T, Vec2, BLOCK_SIZE, 7);                               \
     break;                                                                     \
   case 8:                                                                      \
-    LAUNCH_GEMV_BATCHED(T, Vec2, BLOCK_SIZE, 8);                               \
+    LAUNCH_GEMV_BATCHED(W, WVec2, T, Vec2, BLOCK_SIZE, 8);                               \
     break;                                                                     \
   default:                                                                     \
-    LAUNCH_GEMV_BATCHED(T, Vec2, BLOCK_SIZE, 1);                               \
+    LAUNCH_GEMV_BATCHED(W, WVec2, T, Vec2, BLOCK_SIZE, 1);                               \
     break;                                                                     \
   }
 
-#define DISPATCH_BLOCK_SIZE(T, Vec2)                                           \
+#define DISPATCH_BLOCK_SIZE(W, WVec2, T, Vec2)                                           \
   switch (block_size) {                                                        \
   case 32:                                                                     \
-    DISPATCH_BATCH_SIZE(T, Vec2, 32);                                          \
+    DISPATCH_BATCH_SIZE(W, WVec2, T, Vec2, 32);                                          \
     break;                                                                     \
   case 64:                                                                     \
-    DISPATCH_BATCH_SIZE(T, Vec2, 64);                                          \
+    DISPATCH_BATCH_SIZE(W, WVec2, T, Vec2, 64);                                          \
     break;                                                                     \
   case 128:                                                                    \
-    DISPATCH_BATCH_SIZE(T, Vec2, 128);                                         \
+    DISPATCH_BATCH_SIZE(W, WVec2, T, Vec2, 128);                                         \
     break;                                                                     \
   case 256:                                                                    \
-    DISPATCH_BATCH_SIZE(T, Vec2, 256);                                         \
+    DISPATCH_BATCH_SIZE(W, WVec2, T, Vec2, 256);                                         \
     break;                                                                     \
   default:                                                                     \
-    DISPATCH_BATCH_SIZE(T, Vec2, 256);                                         \
+    DISPATCH_BATCH_SIZE(W, WVec2, T, Vec2, 256);                                         \
     break;                                                                     \
   }
 
@@ -320,14 +304,7 @@ __global__ void __launch_bounds__(ROWTILE_WARPS *WARP_SIZE)
     for (int w = 0; w < ROWTILE_WARPS; w++) {
       v += partial[w][r][b];
     }
-    if constexpr (std::is_same_v<T, __half>) {
-      Y[(size_t)b * M + row0 + r] = __float2half(v);
-    }
-#if __CUDA_ARCH__ >= 800
-    else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-      Y[(size_t)b * M + row0 + r] = __float2bfloat16(v);
-    }
-#endif
+    Y[(size_t)b * M + row0 + r] = from_float<T>(v);
   }
 }
 
@@ -378,7 +355,7 @@ extern "C" void launch_gemv_bf16(const __nv_bfloat16 *A, const __nv_bfloat16 *X,
   int block_size = get_optimal_block_size(K);
   dim3 grid(M);
 
-  DISPATCH_BLOCK_SIZE(__nv_bfloat16, __nv_bfloat162);
+  DISPATCH_BLOCK_SIZE(__nv_bfloat16, __nv_bfloat162, __nv_bfloat16, __nv_bfloat162);
 }
 
 // ============================================================================
@@ -396,7 +373,7 @@ extern "C" void launch_gemv_f16(const __half *A, const __half *X,
   int block_size = get_optimal_block_size(K);
   dim3 grid(M);
 
-  DISPATCH_BLOCK_SIZE(__half, half2);
+  DISPATCH_BLOCK_SIZE(__half, half2, __half, half2);
 }
 
 // ============================================================================
@@ -410,5 +387,27 @@ extern "C" void launch_gemv_f32(const float *A, const float *X,
   int block_size = get_optimal_block_size(K);
   dim3 grid(M);
 
-  DISPATCH_BLOCK_SIZE(float, float2);
+  DISPATCH_BLOCK_SIZE(float, float2, float, float2);
+}
+
+// f32 inputs, bias and output over a weight kept 16-bit: the sums f32, the weight read as stored
+
+extern "C" void launch_gemv_f32_bf16_weight(const __nv_bfloat16 *A, const float *X,
+                                            const float *bias, float *Y, int M, int K,
+                                            int batch_size, bool has_bias,
+                                            cudaStream_t stream) {
+  int block_size = get_optimal_block_size(K);
+  dim3 grid(M);
+
+  DISPATCH_BLOCK_SIZE(__nv_bfloat16, __nv_bfloat162, float, float2);
+}
+
+extern "C" void launch_gemv_f32_f16_weight(const __half *A, const float *X,
+                                           const float *bias, float *Y, int M, int K,
+                                           int batch_size, bool has_bias,
+                                           cudaStream_t stream) {
+  int block_size = get_optimal_block_size(K);
+  dim3 grid(M);
+
+  DISPATCH_BLOCK_SIZE(__half, half2, float, float2);
 }

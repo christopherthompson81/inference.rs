@@ -7,7 +7,6 @@
 #![allow(dead_code)]
 #![allow(improper_ctypes)]
 
-use half::{bf16, f16};
 use std::ffi::c_void;
 
 inference_tensor::kernel_library! {
@@ -20,10 +19,10 @@ inference_tensor::kernel_library! {
         /// A: [M, K], X: [B, K], bias: [M] (optional), Y: [B, M]
         /// batch_size: 1-8
         pub fn launch_gemv_bf16(
-            a: *const bf16,
-            x: *const bf16,
-            bias: *const bf16,
-            y: *mut bf16,
+            a: *const c_void,
+            x: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
             m: i32,
             k: i32,
             batch_size: i32,
@@ -33,10 +32,10 @@ inference_tensor::kernel_library! {
 
         /// Launch F16 GEMV kernel
         pub fn launch_gemv_f16(
-            a: *const f16,
-            x: *const f16,
-            bias: *const f16,
-            y: *mut f16,
+            a: *const c_void,
+            x: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
             m: i32,
             k: i32,
             batch_size: i32,
@@ -46,10 +45,36 @@ inference_tensor::kernel_library! {
 
         /// Launch F32 GEMV kernel
         pub fn launch_gemv_f32(
-            a: *const f32,
-            x: *const f32,
-            bias: *const f32,
-            y: *mut f32,
+            a: *const c_void,
+            x: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
+            m: i32,
+            k: i32,
+            batch_size: i32,
+            has_bias: bool,
+            stream: *mut c_void,
+        );
+
+        /// F32 GEMV over a BF16 weight (x, bias and y f32); every launch takes its element types as `c_void`
+        pub fn launch_gemv_f32_bf16_weight(
+            a: *const c_void,
+            x: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
+            m: i32,
+            k: i32,
+            batch_size: i32,
+            has_bias: bool,
+            stream: *mut c_void,
+        );
+
+        /// F32 GEMV over an F16 weight (x, bias and y f32)
+        pub fn launch_gemv_f32_f16_weight(
+            a: *const c_void,
+            x: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
             m: i32,
             k: i32,
             batch_size: i32,

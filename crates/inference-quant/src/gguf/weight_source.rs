@@ -1320,8 +1320,9 @@ fn quant_linear(
     let layer = match weight.dtype.candle() {
         Some(dtype) if !tile_experts => {
             unscaled("a linear", scale)?;
-            // Vulkan's quantized kernels take no float blocks: the dense matmuls take the weight as stored
-            if device.is_vulkan()
+            // the GPUs' quantized kernels take no float blocks (CUDA's dequantize went through the host each call): the
+            // dense matmuls take the weight as stored
+            if (device.is_vulkan() || device.is_cuda())
                 && weight.dims.len() == 2
                 && let Some(float) = float_dtype(dtype)
             {

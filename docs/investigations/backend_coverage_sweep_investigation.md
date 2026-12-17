@@ -973,3 +973,30 @@ ran on the host, outside it.
 - Aside, CUDA's speed column: its F32/F16/BF16 linear rows read 53-84 ms at every row count (0% of bound): a float
   GGUF linear on CUDA is far off its bound. Not this change; next triage.
 - Full local CI: CPU 3565/3565, Vulkan 194/194, CUDA 3811/3812 (#1365's flake again).
+
+## Run 40 - 2026-12-16 22:21
+
+CUDA's speed column put its F32/F16/BF16 GGUF linears at 53-84 ms whatever the row count (Run 39's aside). A float
+`QTensor` on CUDA has no block kernel: its forward is `dequantize_matmul`, and `CudaQStorage::dequantize` for a float
+type copies the weight to the host, converts it there and uploads it again, every call.
+
+- The loader's dense route for 2D float linears (#1379's, on Vulkan) now covers CUDA too: `QMatMul::Tensor` over the
+  weight as stored. 4096x4096: 53-84 ms -> 80 us (F32 weight, 1 row) and 220-380 us (16-bit, 1-8 rows).
+- Those 16-bit numbers were the weight widened to F32 each call: `qmatmul_forward` widened every activation to F32
+  ("candle's QMatMul only takes F32"), and `QMatMul::Tensor` then widened the weight to match. A float weight now
+  meets the activations' own dtype: BF16/BF16 and F16/F16 go to cuBLAS, 1 and 8 rows 48 us (83% of bound), 512 rows
+  285-290. On Vulkan the same change drops the matched pairs' conversions: 512 rows BF16 721 -> 397 us, F16 509 -> 388,
+  8 rows 82 -> 64.
+- Another activation dtype over a 16-bit weight: the batched gemv (`kernels/cuda/gemv/gemv.cu`, the unquantized
+  linears' 1-8 row path) takes its weight type apart from its activations'; two launches with f32 rows over a bf16 or
+  f16 weight. `qmatmul_forward` sends 1-8 rows of any other dtype there as f32 rows (with no 4096-output cap: the
+  other way widens the weight). F32 rows: 1 row 41.5 us (96%), 8 rows 87-89; cross 16-bit pairs 45-48 / 89-95. The
+  three typed launch bodies in `gemv/mod.rs` became one; the bf16 conversion helpers lost their sm_80 guards
+  (`cuda_bf16.h` emulates them below).
+- Vulkan's `QMatMul::Tensor` branch takes any other activation dtype to its dot kernels as f32 rows (else a cross pair
+  would now widen the weight).
+- Left: 8 mixed rows (~88 us) trail matched cuBLAS (48): the row-per-block kernel re-reads the eight f32 rows per
+  output; the row-tile kernel that fixes that takes one element type. 512 mixed rows stay an f32 GEMM (~1 ms, the F32
+  weight's cost).
+- `--size`: +0.24 MiB (quant library +0.10). Full local CI: CPU 3565/3565, Vulkan 194/194, CUDA 3812/3813 (#1365's
+  flake; `llama_tiny` 3/3 alone).
