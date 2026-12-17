@@ -887,3 +887,20 @@ issue/latency bound, not bandwidth bound. Two suspects in `flash_decode_split_ma
   but slowed head 128 at 32K (215 -> 234); 256 workgroups worse everywhere (head 128 285). Kept 1024.
 - Now: 32K 16-bit 215 (head 128) / 209 (head 256) vs CUDA 257 / 244; 4K 39-44 us. Full local CI: CPU 3565/3565,
   CUDA 3812/3812, Vulkan 194/194.
+
+## Run 35 - 2026-12-16 19:34
+
+#1338 (8-row verify matvecs) first: the Vulkan backend log's Runs 73-75 already took it to KHR matrix cores
+(`mul_mvc_iq4_ks`, ~375 GB/s ceiling, gated to weights of 40 Mi values or more) and left NV coopmat2 decode-in-load as
+the open route. Too large for this round; #1341 instead.
+
+#1341: IQ4_KS, IQ4_NL, IQ3_S and MXFP4 512-row prompt matmuls ran `mul_mmcl_*` (KHR f16 tiles) though each has a
+dense int8 build (`mul_mmq_cm_*`). On NVIDIA beside cm2 the int8 table was cut to Q8_0 and Q5_K (where int8 beats
+cm2's f16, Runs 88/112 of the backend log), which also dropped the types cm2 has no build for; the expert int8 table
+was dropped entirely beside cm2, the same way. Both now keep a type cm2 lacks.
+
+- 512 rows, 4096x4096, F32: IQ4_KS 413 -> 311 us (CUDA 220), IQ4_NL 503 -> 327 (223), IQ3_S 514 -> 338 (240),
+  MXFP4 504 -> 342 (229). Experts at 512 tokens: MXFP4 2,354 -> 1,644, IQ4_KS 1,490 -> 1,416.
+- Q3_K and NVFP4 have no int8 build: unchanged (507 / 510).
+- Gap list: the four types' 200-row BF16 rows leave it (the int8 build reads and writes bf16).
+- Full local CI: CPU 3565/3565, Vulkan 194/194, CUDA 3811/3812 (#1365's `llama_tiny` flake again).

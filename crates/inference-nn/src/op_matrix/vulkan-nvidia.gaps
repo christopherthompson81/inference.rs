@@ -121,8 +121,7 @@ iq4nl_8_rows bf16 widened:convert_bf16
 iq4nl_8_rows f16 widened:convert_f16,widen_f16
 iq4nl_70_rows bf16 widened:convert_bf16,convert_f16_bf16
 iq4nl_70_rows f16 widened:widen_f16
-iq4nl_200_rows bf16 widened:convert_bf16,convert_f16_bf16
-iq4nl_200_rows f16 widened:widen_f16
+iq4nl_200_rows f16 widened:convert_f16,widen_f16
 iq4xs_1_rows f16 widened:convert_f16,widen_f16
 iq4xs_3_rows f16 widened:convert_f16,widen_f16
 iq4xs_8_rows bf16 widened:convert_bf16
@@ -195,8 +194,7 @@ iq3s_8_rows bf16 widened:convert_bf16
 iq3s_8_rows f16 widened:convert_f16,widen_f16
 iq3s_70_rows bf16 widened:convert_bf16,convert_f16_bf16
 iq3s_70_rows f16 widened:widen_f16
-iq3s_200_rows bf16 widened:convert_bf16,convert_f16_bf16
-iq3s_200_rows f16 widened:widen_f16
+iq3s_200_rows f16 widened:convert_f16,widen_f16
 iq1s_1_rows f32 error
 iq1s_1_rows bf16 error
 iq1s_1_rows f16 error
@@ -323,8 +321,7 @@ iq4ks_8_rows bf16 widened:convert_bf16
 iq4ks_8_rows f16 widened:convert_f16,widen_f16
 iq4ks_70_rows bf16 widened:convert_bf16,convert_f16_bf16
 iq4ks_70_rows f16 widened:widen_f16
-iq4ks_200_rows bf16 widened:convert_bf16,convert_f16_bf16
-iq4ks_200_rows f16 widened:widen_f16
+iq4ks_200_rows f16 widened:convert_f16,widen_f16
 iq2ks_1_rows f32 error
 iq2ks_1_rows bf16 error
 iq2ks_1_rows f16 error
@@ -391,8 +388,7 @@ mxfp4_8_rows bf16 widened:convert_bf16
 mxfp4_8_rows f16 widened:convert_f16,widen_f16
 mxfp4_70_rows bf16 widened:convert_bf16,convert_f16_bf16
 mxfp4_70_rows f16 widened:widen_f16
-mxfp4_200_rows bf16 widened:convert_bf16,convert_f16_bf16
-mxfp4_200_rows f16 widened:widen_f16
+mxfp4_200_rows f16 widened:convert_f16,widen_f16
 nvfp4_1_rows f16 widened:convert_f16,widen_f16
 nvfp4_3_rows f16 widened:convert_f16,widen_f16
 nvfp4_8_rows bf16 widened:convert_bf16

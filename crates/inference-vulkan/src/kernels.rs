@@ -1129,19 +1129,23 @@ impl CoopKernels {
                 "moe_mmq_cm_iq4_ks",
             ),
         ];
-        // beside cm2 on NVIDIA, int8 only where it beats cm2's f16 (Runs 88, 112): the dense Q8_0 and Q5_K prompt matmuls
+        // beside cm2 on NVIDIA, int8 only where it beats cm2's f16 (Runs 88, 112: the dense Q8_0 and Q5_K prompt
+        // matmuls) or where cm2 has no build for the type (the KHR f16 tiles are slower still)
         let nvidia_beside_cm2 = cm2 && int8_depth == 32;
         let mul_mmq_cm_types: Vec<_> = mul_mmq_cm_types
             .into_iter()
             .filter(|&(ty, ..)| {
-                !nvidia_beside_cm2 || matches!(ty, BlockType::Q8_0 | BlockType::Q5K)
+                !nvidia_beside_cm2
+                    || matches!(ty, BlockType::Q8_0 | BlockType::Q5K)
+                    || !mul_mm_cm2_types.iter().any(|&(t, ..)| t == ty)
             })
             .collect();
-        let moe_mmq_cm_types: Vec<_> = if nvidia_beside_cm2 {
-            Vec::new()
-        } else {
-            moe_mmq_cm_types.to_vec()
-        };
+        let moe_mmq_cm_types: Vec<_> = moe_mmq_cm_types
+            .into_iter()
+            .filter(|&(ty, ..)| {
+                !nvidia_beside_cm2 || !moe_mm_cm2_types.iter().any(|&(t, _)| t == ty)
+            })
+            .collect();
         if int8 {
             specs.extend(mul_mmq_cm_types.iter().map(|&(_, spirv, name)| {
                 PipelineSpec::new(spirv, MATVECS_BINDINGS, MATMUL_Q_PUSH_BYTES, name)
