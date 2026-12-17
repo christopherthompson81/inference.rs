@@ -1648,6 +1648,53 @@ impl Recorder<'_> {
         self.matmul_cm(op, [&coop.matmul_f32_bh, &coop.matmul_cm64[1]], "half b")
     }
 
+    /// `op` over f32 `a` and `out` and a `half` `b` (a weight kept 16-bit under f32 activations), the sums f32, for the
+    /// few-row products the dot kernels take; false for one they don't (widen `b` then).
+    pub fn matmul_f32_half_b_dot(&self, op: &MatMul<'_>, half: Half) -> Result<bool> {
+        if op.k < DOT_MIN_K || op.m > DOT_ROWS {
+            return Ok(false);
+        }
+        let count = op.batch * op.m * op.n;
+        if count == 0 {
+            return Ok(true);
+        }
+        let (a, b) = (op.a, op.b);
+        let bytes = words(&[
+            op.batch,
+            op.m,
+            op.n,
+            op.k,
+            a.offset,
+            a.batch_stride,
+            a.row_stride,
+            a.col_stride,
+            b.offset,
+            b.batch_stride,
+            b.row_stride,
+            b.col_stride,
+        ])?;
+        self.add_work((count as u64).saturating_mul(op.k as u64));
+        let kernels = &self.context.kernels;
+        let dot = match (half, contiguous_k(op)) {
+            (Half::Bf16, false) => &kernels.matmul_f32_bf16_b_dot,
+            (Half::Bf16, true) => &kernels.matmul_f32_bf16_b_dot_vec4,
+            (Half::F16, false) => &kernels.matmul_f32_f16_b_dot,
+            (Half::F16, true) => &kernels.matmul_f32_f16_b_dot_vec4,
+        };
+        let groups = dot_groups(op);
+        let groups_x = grid_x(groups);
+        dot.dispatch(
+            self,
+            &[a.buffer.buffer, b.buffer.buffer, op.out.buffer],
+            &bytes,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        for buffer in [a.buffer, b.buffer, op.out] {
+            self.retain(buffer.clone());
+        }
+        Ok(true)
+    }
+
     /// [`Self::matmul_f32`] over 16-bit float operands into an `out` of the same: on matrix cores (the inputs rounded
     /// to f16 as the f32 product's are), and a product too small for their tiles in f32 sums; `false` (nothing
     /// recorded) for a tiled product on a device without them.

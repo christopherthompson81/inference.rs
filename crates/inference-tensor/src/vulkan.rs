@@ -1072,8 +1072,8 @@ pub enum GatedNorm {
     NormThenSigmoid,
 }
 
-/// `x` (f32, `(.., k)`) times an f16 `(n, k)` weight transposed, on a Vulkan device's matrix cores: `(.., n)` f32, or
-/// `None` where the device has none or the product is too small for them.
+/// `x` (f32, `(.., k)`) times a 16-bit `(n, k)` weight transposed, the sums f32: `(.., n)` f32. A few rows take the dot
+/// kernels (bf16 or f16), more an f16 weight on the matrix cores; `None` for the rest.
 pub fn linear_half_weight(x: &Tensor, weight: &Tensor) -> Result<Option<Tensor>> {
     #[cfg(feature = "vulkan")]
     return crate::vulkan_backend::linear_half_weight(x, weight);

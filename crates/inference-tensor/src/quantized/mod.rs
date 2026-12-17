@@ -1730,12 +1730,27 @@ impl crate::Module for QMatMul {
         match self {
             Self::QTensor(t) => xs.apply_op1_no_bwd(t.as_ref()),
             Self::Tensor(w) => {
+                // a weight kept as stored (a float GGUF linear) meets other activations in the wider dtype
+                let in_dtype = xs.dtype();
+                if xs.device().is_vulkan()
+                    && in_dtype == DType::F32
+                    && w.dtype() != DType::F32
+                    && let Some(out) = crate::vulkan::linear_half_weight(xs, w)?
+                {
+                    return Ok(out);
+                }
+                let dtype = if in_dtype == w.dtype() {
+                    in_dtype
+                } else {
+                    DType::F32
+                };
+                let w = w.to_dtype(dtype)?;
                 let w = match *xs.dims() {
                     [b1, b2, _, _] => w.broadcast_left((b1, b2))?.t()?,
                     [bsize, _, _] => w.broadcast_left(bsize)?.t()?,
                     _ => w.t()?,
                 };
-                xs.matmul(&w)
+                xs.to_dtype(dtype)?.matmul(&w)?.to_dtype(in_dtype)
             }
             Self::TensorF16(w) => {
                 let in_dtype = xs.dtype();

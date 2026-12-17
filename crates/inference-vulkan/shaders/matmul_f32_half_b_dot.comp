@@ -1,0 +1,6 @@
+#version 450
+// The per-output product over f32 a and c and a bf16 b (f16 under HALF_F16): a weight kept 16-bit under f32
+// activations.
+#extension GL_GOOGLE_include_directive : require
+#define B_HALF
+#include "matmul_f32_dot_main.glsl"
