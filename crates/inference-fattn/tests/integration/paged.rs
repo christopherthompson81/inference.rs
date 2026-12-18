@@ -270,9 +270,110 @@ inference_tensor::gpu_cases!(
         rejects_a_short_mask_and_odd_blocks,
         small_blocks_and_no_gqa,
         supported_paged_answers_for_kernel_limits,
-        the_window_keeps_each_prompt
+        the_window_keeps_each_prompt,
+        verify_rows_match_their_decode_rows
     ]
 );
+
+// a speculative verify block's rows, and what the sequences hold once the block's last row is in
+const VERIFY_ROWS: usize = 3;
+const VERIFY_SEQ_LENS: [usize; 3] = [100, 333, 37];
+// up to this many query heads per kv head, one row and the block share a Q tile config and match bit for bit
+const VERIFY_BITWISE_MAX_GQA: usize = 2;
+// past it (fattn_verify_bitwise_investigation.md): measured up to 3.9e-3 (BF16) and 4.9e-4 (F16), doubled
+const VERIFY_GQA_TOLERANCE: [(DType, f32); 2] = [(DType::BF16, 8e-3), (DType::F16, 1e-3)];
+
+// Each row of a causal verify block equals, bit for bit, that row decoded alone over the same cache, at GQA 1 and 2:
+// drafted and plain greedy decode part otherwise on near ties, so drafter tests keep to those shapes. At GQA 4 and 8
+// one row and the block take other Q tiles (KV batch and stream-k split differ) and stay within a tolerance.
+fn verify_rows_match_their_decode_rows() -> Result<()> {
+    let Some(dev) = cuda() else { return Ok(()) };
+    let bs = 32;
+    let b = VERIFY_SEQ_LENS.len();
+    let max_blocks = VERIFY_SEQ_LENS
+        .iter()
+        .map(|l| l.div_ceil(bs))
+        .max()
+        .unwrap();
+    let mut tables = vec![0u32; b * max_blocks];
+    let mut next = 0;
+    for (s, len) in VERIFY_SEQ_LENS.iter().enumerate() {
+        for j in 0..len.div_ceil(bs) {
+            tables[s * max_blocks + j] = ((next * BLOCK_SHUFFLE + 7) % NUM_BLOCKS) as u32;
+            next += 1;
+        }
+    }
+    let block_table = Tensor::from_vec(tables, (b, max_blocks), &dev)?;
+    let mut failures = Vec::new();
+    for d in [64, 128, 256] {
+        for h_kv in [1, 2, 4, N_HEAD] {
+            for (dtype, gqa_tolerance) in VERIFY_GQA_TOLERANCE {
+                let tolerance = if N_HEAD / h_kv <= VERIFY_BITWISE_MAX_GQA {
+                    0.
+                } else {
+                    gqa_tolerance
+                };
+                let cache =
+                    || -> Result<Tensor> {
+                        Ok(Tensor::randn(0f32, 1., (NUM_BLOCKS, h_kv, bs, d), &dev)?
+                            .to_dtype(dtype)?)
+                    };
+                let (k_cache, v_cache) = (cache()?, cache()?);
+                let q =
+                    Tensor::randn(0f32, 1., (b, VERIFY_ROWS, N_HEAD, d), &dev)?.to_dtype(dtype)?;
+                let run = |q: &Tensor, lens: &[usize], masked: bool| -> Result<Tensor> {
+                    let seq_lens = Tensor::from_vec(
+                        lens.iter().map(|&l| l as u32).collect::<Vec<_>>(),
+                        lens.len(),
+                        &dev,
+                    )?;
+                    let kv = PagedKv {
+                        k_cache: &k_cache,
+                        v_cache: &v_cache,
+                        block_table: &block_table,
+                        seq_lens: &seq_lens,
+                        full_lens: None,
+                        keep_lens: None,
+                    };
+                    let seq_q = q.dim(1)?;
+                    let opts = FattnOptions {
+                        scale: 1. / (d as f32).sqrt(),
+                        causal: !masked,
+                        mask: masked
+                            .then(|| paged_causal_mask(lens, seq_q, paged_kv_len(&kv)?, &dev))
+                            .transpose()?,
+                        ..Default::default()
+                    };
+                    Ok(flash_attn_paged(q, &kv, &opts)?)
+                };
+                for masked in [false, true] {
+                    let block = run(&q, &VERIFY_SEQ_LENS, masked)?;
+                    for r in 0..VERIFY_ROWS {
+                        let lens = VERIFY_SEQ_LENS.map(|l| l - (VERIFY_ROWS - 1 - r));
+                        let alone = run(&q.narrow(1, r, 1)?.contiguous()?, &lens, masked)?;
+                        let row = block.narrow(1, r, 1)?;
+                        let diff = (row.to_dtype(DType::F32)? - alone.to_dtype(DType::F32)?)?
+                            .abs()?
+                            .flatten_all()?
+                            .max(0)?
+                            .to_scalar::<f32>()?;
+                        if diff > tolerance {
+                            failures.push(format!(
+                                "d {d} gqa {} {dtype:?} masked {masked} row {r}: {diff:e}",
+                                N_HEAD / h_kv
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    anyhow::ensure!(
+        failures.is_empty(),
+        "verify rows differ from decode past tolerance: {failures:#?}"
+    );
+    Ok(())
+}
 
 fn decode() -> Result<()> {
     for d in [64, 128, 256] {
