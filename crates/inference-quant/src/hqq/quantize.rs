@@ -74,11 +74,18 @@ impl HqqLayer {
         )?;
 
         let quant_w = cfg.bits.bitpack_type()(wq)?.to_device(device)?;
+        // f16 weights keep f16 meta as HQQ's own does, so f16 activations run as they are; bf16's 8-bit mantissa would
+        // round a zero point (up to 255) by up to half a step, so it keeps f32
+        let meta = if input.dtype() == DType::F16 {
+            DType::F16
+        } else {
+            DType::F32
+        };
 
         let this = Self {
             w_q: quant_w,
-            zeros: zero.to_device(device)?,
-            scales: (1.0 / scale)?.to_device(device)?,
+            zeros: zero.to_dtype(meta)?.to_device(device)?,
+            scales: (1.0 / scale)?.to_dtype(meta)?.to_device(device)?,
             bias: None,
             w_shape: input.shape().clone(),
             cfg,
