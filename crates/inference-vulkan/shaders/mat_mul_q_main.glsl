@@ -97,7 +97,12 @@ void main() {
         [[unroll]] for (uint i = 0; i < TN; i++) {
             uint row = n0 + tx + i * THREADS_N;
             if (row < pc.rows) {
-                y[pc.y_base + out_row * pc.rows + row] = acc[i][j];
+                uint at = (pc.y_base & ~MM_Y_FORMAT) + out_row * pc.rows + row;
+                if ((pc.y_base & MM_Y_FORMAT) != 0u) {
+                    y16[at] = y_half(acc[i][j], (pc.y_base & MM_Y_F16) != 0u);
+                } else {
+                    y[at] = acc[i][j];
+                }
             }
         }
     }
