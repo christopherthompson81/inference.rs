@@ -97,7 +97,15 @@ layout(push_constant) uniform PushConstants {
     uint keep_off;
     // a softcap's cap (cap tanh(s / cap) on each scaled score), 0 for none
     float softcap;
+    // the positions the first prompt row sees, a row more each row after: context - rows + 1 causally, the context
+    // bidirectionally (each row's count past it is clamped by the tiles' end)
+    uint diag;
 } pc;
+
+// the positions prompt row `pos` sees, past the context bidirectionally
+uint seen_len(uint pos) {
+    return pc.diag + pos;
+}
 #endif
 
 #ifdef QSA_ROWS
@@ -198,7 +206,7 @@ float mask_score(const in uint r, const in uint c, const in float s) {
     if (pos >= pc.rows) {
         return MASKED;
     }
-    uint len = pc.context - pc.rows + pos + 1;
+    uint len = min(seen_len(pos), pc.context);
     uint p = p0 + c;
     bool seen = p < len && (pc.window == 0 || p + pc.window >= len);
     if (seen && pc.keep_words != 0u) {
@@ -444,10 +452,10 @@ void main() {
 
     // the workgroup's last position sees the most
     uint last = min((pair0 + BR - 1) / group + 1, pc.rows);
-    uint tile_len = pc.context - pc.rows + last;
+    uint tile_len = min(seen_len(last - 1u), pc.context);
     uint start = split * pc.span;
     uint end = min(start + pc.span, tile_len);
-    uint first_len = pc.context - pc.rows + pair0 / group + 1;
+    uint first_len = seen_len(pair0 / group);
     if (pc.window != 0 && first_len > pc.window) {
         start = max(start, (first_len - pc.window) / BC * BC);
     }

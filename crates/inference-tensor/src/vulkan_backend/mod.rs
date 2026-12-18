@@ -35,6 +35,8 @@ const PAGED_X_F16: usize = 8;
 const PAGED_X_F32: usize = 4;
 // the positions a block of a prompt's own cache holds (paged_prompt_attn)
 const PROMPT_CACHE_BLOCK: usize = 16;
+// past this head a bidirectional prompt's full square ran slower on the paged kernels (cm2 head 512) than eager matmuls
+const PROMPT_BIDIRECTIONAL_MAX_HEAD: usize = 256;
 // pools a segment of a QSA selection's first pass (as CUDA's)
 const QSA_SELECT_SEGMENT: usize = 8192;
 // a selection of this many rows fills the GPU a workgroup a row, so a segment pass only adds work (a prompt chunk)
@@ -3986,6 +3988,7 @@ pub(crate) fn paged_prompt_attn(op: &crate::vulkan::PagedPromptAttn<'_>) -> Resu
         || positions < 2
         || keys < positions
         || !head_size.is_multiple_of(PAGED_X_F32)
+        || (op.bidirectional && head_size > PROMPT_BIDIRECTIONAL_MAX_HEAD)
     {
         return Ok(None);
     }
@@ -4049,6 +4052,7 @@ pub(crate) fn paged_prompt_attn(op: &crate::vulkan::PagedPromptAttn<'_>) -> Resu
             keep: None,
             sinks: op.sinks,
             softcap: op.softcap,
+            bidirectional: op.bidirectional,
         })?;
         outs.push(out.transpose(0, 1)?.unsqueeze(0)?);
     }
@@ -4307,7 +4311,8 @@ fn paged_prefill_in_pieces(
     } else {
         (shape, kc, vc, tb)
     };
-    // rows [r0, r1) over the first `context - rows + r1` positions see the keys they would in one call
+    // rows [r0, r1) over the first `context - rows + r1` positions see the keys they would in one call (all of them
+    // bidirectionally)
     let row_work = (op.context * heads * head_size).max(1);
     let piece = (work_per_submit / row_work)
         .max(1)
@@ -4317,7 +4322,11 @@ fn paged_prefill_in_pieces(
     let sinks = sinks_bound(op.sinks, op.q.device())?;
     for r0 in (0..rows).step_by(piece) {
         let r1 = (r0 + piece).min(rows);
-        let context = op.context - rows + r1;
+        let context = if op.bidirectional {
+            op.context
+        } else {
+            op.context - rows + r1
+        };
         let partials = Arc::new(
             device.buffer(inference_vulkan::PagedPrefill::partials_bytes(
                 r1 - r0,
@@ -4348,6 +4357,7 @@ fn paged_prefill_in_pieces(
                     half,
                     sinks: sinks.as_ref().map(sinks_op),
                     softcap: op.softcap,
+                    bidirectional: op.bidirectional,
                 })
             })
             .map_err(vk_err)?;
@@ -6931,6 +6941,7 @@ mod tests {
                 keep: None,
                 sinks: None,
                 softcap: None,
+                bidirectional: false,
             };
             let flops = 4 * rows * (context - rows / 2) * heads * head;
             let start = std::time::Instant::now();
@@ -8162,6 +8173,7 @@ mod tests {
             keep: None,
             sinks: None,
             softcap: None,
+            bidirectional: false,
         };
         let whole = super::paged_prefill_in_pieces(&op, usize::MAX)?;
         let pieces = super::paged_prefill_in_pieces(&op, PIECE_WORK)?;

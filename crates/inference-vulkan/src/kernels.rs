@@ -7813,7 +7813,7 @@ mod tests {
     }
 
     // every paged prompt attention build (the cm2, KHR matrix-core and scalar families), under the default context and
-    // one with matrix cores off: 72 causal rows ending a 300-position context over caches written on the host (f32,
+    // one with matrix cores off: 72 causal (or bidirectional) rows ending a 300-position context over caches written on the host (f32,
     // f16, 2..8-bit rotated and NVFP4 rows), head sizes 64 to 512, one to 16 query heads a kv head, windows; each run
     // again over the same queries as bf16 or f16 (alternating), its output the f32 one's rounded, bit for bit
     #[test]
@@ -7907,9 +7907,12 @@ mod tests {
                         let count = ROWS * heads * head;
                         let out = Arc::new(Buffer::new(context.device(), count * 4)?);
                         let out16 = Arc::new(Buffer::new(context.device(), count * 2)?);
-                        for (window, softcap) in
-                            [(None, None), (Some(100), None), (None, Some(TEST_SOFTCAP))]
-                        {
+                        for (window, softcap, bidirectional) in [
+                            (None, None, false),
+                            (Some(100), None, false),
+                            (None, Some(TEST_SOFTCAP), false),
+                            (None, None, true),
+                        ] {
                             let op = crate::PagedPrefill {
                                 shape,
                                 window,
@@ -7927,6 +7930,7 @@ mod tests {
                                 half: None,
                                 sinks: None,
                                 softcap,
+                                bidirectional,
                             };
                             // the op's build, then a KHR matrix-core one in place of a cm2 one (other GPUs take it)
                             let khr = context.submit(|r| {
@@ -7962,7 +7966,11 @@ mod tests {
                                 let got = out.read_f32()?;
                                 let mut worst = 0f64;
                                 for r in (0..ROWS).step_by(CHECK_STEP).chain([ROWS - 1]) {
-                                    let len = CONTEXT - ROWS + r + 1;
+                                    let len = if bidirectional {
+                                        CONTEXT
+                                    } else {
+                                        CONTEXT - ROWS + r + 1
+                                    };
                                     let first = window.map_or(0, |w| len.saturating_sub(w));
                                     for h in 0..heads {
                                         let kvh = h / group;
@@ -7988,7 +7996,7 @@ mod tests {
                                 if worst > TOLERANCE {
                                     differing.push(format!(
                                     "{build} (f16 {f16}, quant {quant:?}, head {head}, group {group}, window \
-                                     {window:?}, softcap {softcap:?}): error {worst:.3e}"
+                                     {window:?}, softcap {softcap:?}, bidirectional {bidirectional}): error {worst:.3e}"
                                 ));
                                 }
                                 let (half, q16) = if total % 2 == 0 {
@@ -8012,7 +8020,8 @@ mod tests {
                                 {
                                     differing.push(format!(
                                         "{build} {half:?} (f16 {f16}, quant {quant:?}, head {head}, group {group}, \
-                                         window {window:?}, softcap {softcap:?}): value {i} not the f32 output rounded"
+                                         window {window:?}, softcap {softcap:?}, bidirectional {bidirectional}): value {i} not \
+                                         the f32 output rounded"
                                     ));
                                 }
                             }
@@ -9908,6 +9917,7 @@ mod tests {
                     half: None,
                     sinks: None,
                     softcap: None,
+                    bidirectional: false,
                 };
                 let sample = bench.sample(WARMUP, REPS, &mut |raw, _| {
                     context.wrap(raw).paged_prefill(&op)
@@ -10101,6 +10111,7 @@ mod tests {
                 half: None,
                 sinks: None,
                 softcap: None,
+                bidirectional: false,
             };
             context.record(|r| r.paged_prefill(&op))?;
             context.synchronize()?;

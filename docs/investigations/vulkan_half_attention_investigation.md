@@ -236,3 +236,49 @@ no longer excludes it; inference-paged-attn's Vulkan decode and the gathered QSA
 **Implies:** commit softcap. The softcap prompt is still 1.4-2.1x CUDA (the cm2 build's tile, not the cap), and the
 16-bit softcap decode 1.3-1.4x. The AMD lists need the four softcap rows closed on the 780M. Next: bidirectional through
 the paged prompt kernels, then the head-64 prompt build.
+
+## Run 8 - 2026-12-18 08:46
+
+Question: can bidirectional (encoder) attention take the paged prompt kernels, which already run 16-bit queries at
+heads to 512, so the `attn_bidirectional_d256/d512` bf16/f16 rows stop widening to f32 eager matmuls?
+
+Change: each prompt kernel's per-row length `context - rows + pos + 1` becomes `diag + pos`, `diag` a push word:
+`context - rows + 1` causally, `context` bidirectionally (rows then run past the context, clamped by the tile end; cm2's
+mask clamps it to the context, since its last tile's zero keys would otherwise score 0). `vulkan_flash_attn` tries
+`paged_prompt_attn { bidirectional: true }` first for a maskless non-causal prompt with no window.
+
+First try, a `bidirectional` flag selecting the length in `seen_len`: correct, but cm2's per-element mask paid for the
+select. `attention_against_its_bounds`, master shaders vs branch alternated twice under the branch's Rust:
+
+| shape | master ms | flag ms | ratio |
+|---|---|---|---|
+| GQA head 128, 512 rows over 4096 | 1.19 / 1.18 | 1.28 / 1.26 | 1.072 |
+| GQA head 128 over 16384 | 3.30 / 3.27 | 4.41 / 4.38 | 1.338 |
+| GQA head 128 over 32768 | 6.28 / 6.31 | 8.08 / 8.28 | 1.299 |
+| Qwen4 full over 16384 | 4.51 / 4.50 | 4.59 / 4.63 | 1.023 |
+| Gemma 4 full (h512) over 16384 | 15.55 / 15.66 | 15.47 / 15.71 | 0.999 |
+
+With `diag` (same arithmetic as master per element, a min in cm2's mask): every shape 0.994-1.004 (head 128 over 16384:
+3.32 / 3.29 master, 3.32 / 3.30 branch).
+
+Speed column (`vulkan_op_matrix_speed`, a head-128 bidirectional row added for the run only), master -> branch, us:
+
+| case | dtype | master | branch | kernel |
+|---|---|---|---|---|
+| bidirectional head128 q16 kv16 ctx2048 | bf16 / f16 / f32 | 2442 / 2443 / 1917 | 1435 / 1444 / 1477 | paged_prefill_cm2_h128 |
+| bidirectional head256 q16 kv16 ctx2048 | bf16 / f16 / f32 | 5236 / 5164 / 4350 | 3372 / 3393 / 3458 | paged_prefill_cm2 |
+| bidirectional head512 q8 kv8 ctx2048 | bf16 / f16 / f32 | 3877 / 3835 / 3218 | 5141 / 5163 / 5244 | paged_prefill_cm2_h512 |
+
+Head 512 lost 1.3-1.6x to eager matmuls: a full square on cm2_h512 (22% of compute bound causally, Run 7's lead) against
+two dense matmuls. `paged_prompt_attn` declines bidirectional heads past 256 (`PROMPT_BIDIRECTIONAL_MAX_HEAD`); with
+that, head 512 measured 1.000 and the other 486 rows a median of 1.000. `bnb_nf4_512_rows f32` and
+`isq_hqq4_512_rows bf16` swing 0.08x / 11x: an ~8 ms stall that lands on whichever runs first, seen in earlier tables
+too, not this change.
+
+Checks: `every_prompt_attention_build_matches_its_reference` gains a bidirectional case per shape (72 rows over 300
+positions, all seen). A probe ignoring the flag failed 228 bidirectional cases and no causal one; the op matrix then
+read `attn_bidirectional_d128/d256/d512` f32/bf16/f16 as off. The `diag` version first failed cm2 bidirectionally
+(error ~1.2e-2, the unclamped last tile), then passed. Gap list: the two `attn_bidirectional_d256_g4` rows close; d512
+stays widened.
+
+Next: cm2_h512's rate (Gemma 4 full prompts, then head 512 encoders).
