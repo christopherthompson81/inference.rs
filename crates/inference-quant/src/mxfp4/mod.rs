@@ -344,7 +344,8 @@ impl MXFP4Layer {
         bias: Option<Tensor>,
         device: &Device,
     ) -> Result<Arc<dyn QuantMethod>> {
-        let weight_f32 = weight.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+        // widened on the host: the device would dispatch a conversion only to read it back
+        let weight_f32 = weight.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
         let dims = weight_f32.dims2()?;
         let (n, k) = (dims.0, dims.1);
 
@@ -410,19 +411,26 @@ impl MXFP4Layer {
             scales.extend_from_slice(&row_scales);
         }
 
-        let blocks = Tensor::from_vec(packed, (n, k / 2), &Device::Cpu)?
-            .to_dtype(DType::U8)?
-            .to_device(device)?;
-        let scales = Tensor::from_vec(scales, (n, num_blocks_per_row), &Device::Cpu)?
-            .to_dtype(DType::U8)?
-            .to_device(device)?;
+        let blocks = Tensor::from_vec(packed, (n, k / 2), &Device::Cpu)?.to_device(device)?;
+        let scales =
+            Tensor::from_vec(scales, (n, num_blocks_per_row), &Device::Cpu)?.to_device(device)?;
         let bias = bias.map(|b| b.to_device(device)).transpose()?;
+        Self::on_vulkan(blocks, scales, bias, &[n, k], device)
+    }
 
-        Ok(Arc::new(Self {
-            blocks,
-            scales,
-            bias,
-        }))
+    // Vulkan has none of this layer's kernels, where its forward would dequantize on the host each call: there the same
+    // values run as GGUF MXFP4 blocks, which write this layer's UQFF back; the CPU keeps the layer (and its embedding)
+    fn on_vulkan(
+        blocks: Tensor,
+        scales: Tensor,
+        bias: Option<Tensor>,
+        dims: &[usize],
+        device: &Device,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        if device.is_vulkan() {
+            return Self::on_device(blocks, scales, bias, dims, device);
+        }
+        Ok(Arc::new(Self::from_parts(blocks, scales, bias)))
     }
 
     /// Quantize a single scaled value to the nearest FP4 E2M1 nibble (0..15).
@@ -591,6 +599,43 @@ impl MXFP4Layer {
         }
         let bytes = Self::gguf_blocks(&blocks, &scales)?;
         crate::gguf_linear_b(crate::GgufType::Mxfp4, dims, bytes, bias, device)
+    }
+
+    /// The layer `gguf_blocks` made `bytes` from: `dims` the weight's logical `[.., rows, cols]`.
+    pub(crate) fn from_gguf_blocks(
+        bytes: &[u8],
+        dims: &[usize],
+        bias: Option<Tensor>,
+    ) -> Result<Self> {
+        const FILE_BLOCK: usize = 1 + MXFP4_BLOCK_SIZE / 2;
+        let Some(&cols) = dims.last() else {
+            inference_tensor::bail!("MXFP4 blocks without a shape");
+        };
+        let count: usize = dims.iter().product();
+        if !cols.is_multiple_of(MXFP4_BLOCK_SIZE)
+            || bytes.len() != count / MXFP4_BLOCK_SIZE * FILE_BLOCK
+        {
+            inference_tensor::bail!("{} bytes are not MXFP4 blocks of {dims:?}", bytes.len());
+        }
+        let mut pairs = Vec::with_capacity(count / 2);
+        let mut scales = Vec::with_capacity(count / MXFP4_BLOCK_SIZE);
+        for block in bytes.as_chunks::<FILE_BLOCK>().0 {
+            scales.push(block[0]);
+            let value = |i: usize| {
+                (block[1 + i % (MXFP4_BLOCK_SIZE / 2)] >> (4 * (i / (MXFP4_BLOCK_SIZE / 2)))) & 0x0f
+            };
+            pairs.extend((0..MXFP4_BLOCK_SIZE / 2).map(|b| value(2 * b) | (value(2 * b + 1) << 4)));
+        }
+        let shape = |last: usize| {
+            let mut d = dims.to_vec();
+            *d.last_mut().expect("checked above") = last;
+            d
+        };
+        Ok(Self::from_parts(
+            Tensor::from_vec(pairs, shape(cols / 2), &Device::Cpu)?,
+            Tensor::from_vec(scales, shape(cols / MXFP4_BLOCK_SIZE), &Device::Cpu)?,
+            bias,
+        ))
     }
 
     // GGUF's MXFP4 block: the E8M0 scale, then 16 bytes holding values j and j + 16 in each byte's low and high nibble
@@ -956,7 +1001,10 @@ impl QuantizedSerde for MXFP4Layer {
         device: &Device,
         shard: Shard,
     ) -> Result<Arc<dyn QuantMethod>> {
-        Ok(Arc::new(Self::from_uqff(reader, prefix, device, shard)?))
+        let layer = Self::from_uqff(reader, prefix, device, shard)?;
+        let mut dims = layer.blocks.dims().to_vec();
+        *dims.last_mut().expect("MXFP4 blocks are non-empty") *= 2;
+        Self::on_vulkan(layer.blocks, layer.scales, layer.bias, &dims, device)
     }
     fn isq_type_from_uqff(_reader: &UqffReader, _prefix: &str) -> Result<IsqType> {
         Ok(IsqType::MXFP4)
@@ -966,6 +1014,36 @@ impl QuantizedSerde for MXFP4Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // the GGUF blocks a Vulkan layer keeps give back this layer's own blocks and scales, which its UQFF writes
+    #[test]
+    fn gguf_blocks_unpack_to_the_layers_own() -> Result<()> {
+        const DIMS: [usize; 3] = [2, 8, 64];
+        let cpu = Device::Cpu;
+        let count: usize = DIMS.iter().product();
+        let blocks = (0..count / 2)
+            .map(|i| (i * 37 % 256) as u8)
+            .collect::<Vec<_>>();
+        let scales = (0..count / MXFP4_BLOCK_SIZE)
+            .map(|i| 120 + (i % 9) as u8)
+            .collect::<Vec<_>>();
+        let blocks = Tensor::from_vec(blocks.clone(), (2, 8, 32), &cpu)?;
+        let scales = Tensor::from_vec(scales.clone(), (2, 8, 2), &cpu)?;
+        let bytes = MXFP4Layer::gguf_blocks(&blocks, &scales)?;
+        let back = MXFP4Layer::from_gguf_blocks(&bytes, &DIMS, None)?;
+        for (label, got, want) in [
+            ("blocks", &back.blocks, &blocks),
+            ("scales", &back.scales, &scales),
+        ] {
+            assert_eq!(got.dims(), want.dims(), "{label}");
+            assert_eq!(
+                got.flatten_all()?.to_vec1::<u8>()?,
+                want.flatten_all()?.to_vec1::<u8>()?,
+                "{label}"
+            );
+        }
+        Ok(())
+    }
 
     // the GGUF blocks Vulkan's experts load from, run through GGUF's own matmul, against this layer's dequantized experts
     #[test]

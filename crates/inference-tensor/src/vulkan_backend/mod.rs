@@ -2486,6 +2486,36 @@ fn uploaded_blocks(
     })
 }
 
+// `buffer`'s blocks as the file stores them, `uploaded_blocks` undone; IQ4_KS's regrouped scales are not
+pub(crate) fn block_weight_file_bytes(
+    buffer: &Buffer,
+    kind: crate::vulkan::BlockKind,
+    (experts, rows, cols): (usize, usize, usize),
+) -> Result<Vec<u8>> {
+    let ty = block_type(kind);
+    let uploaded = buffer.read().map_err(vk_err)?;
+    let bytes: Vec<u8> = match ty {
+        BlockType::MXFP4 => uploaded
+            .as_chunks::<{ MXFP4_FILE_BLOCK_BYTES + 1 }>()
+            .0
+            .iter()
+            .flat_map(|block| std::iter::once(block[0]).chain(block[2..].iter().copied()))
+            .collect(),
+        BlockType::IQ4KS => {
+            crate::bail!("{kind:?} blocks on Vulkan are uploaded regrouped, not read back")
+        }
+        _ => uploaded,
+    };
+    let expected = experts * rows * file_row_bytes(ty, cols);
+    if bytes.len() != expected {
+        crate::bail!(
+            "{kind:?} ({experts}, {rows}, {cols}) read back {} bytes, not {expected}",
+            bytes.len()
+        );
+    }
+    Ok(bytes)
+}
+
 // `bytes` of `kind` blocks, `(experts, rows, cols)`, in `device`'s memory
 pub(crate) fn block_weight(
     device: &crate::Device,

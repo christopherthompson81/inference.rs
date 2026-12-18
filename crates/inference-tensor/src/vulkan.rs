@@ -362,6 +362,14 @@ impl BlockWeight {
         }
     }
 
+    /// The blocks read back as the file holds them (MXFP4's scale back to one byte); IQ4_KS's regrouped ones error.
+    pub fn file_bytes(&self) -> Result<Vec<u8>> {
+        #[cfg(feature = "vulkan")]
+        return crate::vulkan_backend::block_weight_file_bytes(&self.buffer, self.kind, self.dims);
+        #[cfg(not(feature = "vulkan"))]
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+
     /// As [`Self::new`], in host memory the device reads over the bus rather than in its own.
     pub fn new_in_host(
         device: &crate::Device,
