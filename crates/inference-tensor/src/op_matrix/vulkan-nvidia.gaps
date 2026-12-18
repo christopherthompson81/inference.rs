@@ -1,24 +1,3 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
 cumsum_last bf16 widened:convert_bf16
 cumsum_last f16 widened:convert_half_f16
-conv_transpose1d f32 cpu:conv_transpose1d
-conv_transpose1d bf16 cpu:conv_transpose1d
-conv_transpose1d f16 cpu:conv_transpose1d
-conv_transpose2d f32 cpu:conv_transpose2d
-conv_transpose2d bf16 cpu:conv_transpose2d
-conv_transpose2d f16 cpu:conv_transpose2d
-avg_pool2d f32 cpu:avg_pool2d
-avg_pool2d bf16 cpu:avg_pool2d
-avg_pool2d f16 cpu:avg_pool2d
-max_pool2d f32 cpu:max_pool2d
-max_pool2d bf16 cpu:max_pool2d
-max_pool2d f16 cpu:max_pool2d
-upsample_nearest2d f32 cpu:upsample_nearest2d
-upsample_nearest2d bf16 cpu:upsample_nearest2d
-upsample_nearest2d f16 cpu:upsample_nearest2d
-upsample_bilinear2d f32 cpu:upsample_bilinear2d
-upsample_bilinear2d bf16 cpu:upsample_bilinear2d
-upsample_bilinear2d f16 cpu:upsample_bilinear2d
-upsample_bilinear2d_corners f32 cpu:upsample_bilinear2d
-upsample_bilinear2d_corners bf16 cpu:upsample_bilinear2d
-upsample_bilinear2d_corners f16 cpu:upsample_bilinear2d

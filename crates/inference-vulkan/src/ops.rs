@@ -564,7 +564,7 @@ fn conv2d_words(op: &Conv2d<'_>) -> Result<Vec<u8>> {
     ])
 }
 
-fn words(values: &[usize]) -> Result<Vec<u8>> {
+pub(crate) fn words(values: &[usize]) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(values.len() * 4);
     for &v in values {
         let w = u32::try_from(v)

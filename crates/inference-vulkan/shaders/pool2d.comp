@@ -1,0 +1,41 @@
+#version 450
+// avg or max pooling over x (b, c, h, w) strided, windows (k_h, k_w) stepped by (s_h, s_w), a thread an output, as the
+// CUDA pools; out (b, c, o_h, o_w) contiguous.
+#define OUT_BINDING 1
+#include "spatial_io.glsl"
+
+layout(push_constant) uniform PushConstants {
+    uint planes;
+    uint channels;
+    uint o_h;
+    uint o_w;
+    uint k_h;
+    uint k_w;
+    uint s_h;
+    uint s_w;
+    uint is_max;
+    uint x_off;
+    uint x_sb;
+    uint x_sc;
+    uint x_sh;
+    uint x_sw;
+} pc;
+
+void main() {
+    uint i = output_index();
+    if (i >= pc.planes * pc.o_h * pc.o_w) {
+        return;
+    }
+    uint ow = i % pc.o_w;
+    uint oh = (i / pc.o_w) % pc.o_h;
+    uint plane = i / (pc.o_w * pc.o_h);
+    uint base = pc.x_off + (plane / pc.channels) * pc.x_sb + (plane % pc.channels) * pc.x_sc;
+    float d = pc.is_max != 0 ? load_x(base + oh * pc.s_h * pc.x_sh + ow * pc.s_w * pc.x_sw) : 0.0;
+    for (uint m = 0; m < pc.k_h; m++) {
+        for (uint n = 0; n < pc.k_w; n++) {
+            float v = load_x(base + (oh * pc.s_h + m) * pc.x_sh + (ow * pc.s_w + n) * pc.x_sw);
+            d = pc.is_max != 0 ? max(d, v) : d + v;
+        }
+    }
+    store_out(i, pc.is_max != 0 ? d : d / float(pc.k_h * pc.k_w));
+}

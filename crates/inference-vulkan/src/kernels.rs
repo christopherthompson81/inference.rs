@@ -6,6 +6,7 @@ use crate::map::{MAP_BINDINGS, MAP_PUSH_BYTES};
 use crate::ops;
 use crate::scatter;
 use crate::sort;
+use crate::spatial;
 use crate::{Bound, Buffer};
 use crate::{Error, Recorder, Result, shaders};
 
@@ -163,10 +164,13 @@ macro_rules! kernels {
 
             pub(crate) fn new(device: &crate::kit::Device, cache: &PipelineCache) -> Result<Self> {
                 let specs = [$(PipelineSpec::new(shaders::$spirv, $bindings, $push, stringify!($name))$(.constant($constant))?$(.$modifier())?,)*];
-                let mut built = cache.build_all(device, &specs)?.into_iter();
-                Ok(Self {
-                    $($name: built.next().expect("a pipeline a spec"),)*
-                })
+                // one destructure, not a checked take a field: 500-odd of those overflowed LLVM's GVN stack
+                let built: [Pipeline; [$(stringify!($name),)*].len()] = cache
+                    .build_all(device, &specs)?
+                    .try_into()
+                    .unwrap_or_else(|_| unreachable!("a pipeline a spec"));
+                let [$($name,)*] = built;
+                Ok(Self { $($name,)* })
             }
 
             pub(crate) fn all(&self) -> impl Iterator<Item = &Pipeline> {
@@ -464,6 +468,15 @@ kernels! {
     asort_fill_bf16: ASORT_FILL, sort::SORT_FILL_BINDINGS, sort::SORT_FILL_PUSH_BYTES, 1;
     asort_fill_f16: ASORT_FILL, sort::SORT_FILL_BINDINGS, sort::SORT_FILL_PUSH_BYTES, 2;
     asort_fill_u32: ASORT_FILL, sort::SORT_FILL_BINDINGS, sort::SORT_FILL_PUSH_BYTES, 3;
+    conv_transpose_f32: CONV_TRANSPOSE, spatial::CONV_TRANSPOSE_BINDINGS, spatial::CONV_TRANSPOSE_PUSH_BYTES, 0;
+    conv_transpose_bf16: CONV_TRANSPOSE, spatial::CONV_TRANSPOSE_BINDINGS, spatial::CONV_TRANSPOSE_PUSH_BYTES, 1;
+    conv_transpose_f16: CONV_TRANSPOSE, spatial::CONV_TRANSPOSE_BINDINGS, spatial::CONV_TRANSPOSE_PUSH_BYTES, 2;
+    pool2d_f32: POOL2D, spatial::POOL_BINDINGS, spatial::POOL_PUSH_BYTES, 0;
+    pool2d_bf16: POOL2D, spatial::POOL_BINDINGS, spatial::POOL_PUSH_BYTES, 1;
+    pool2d_f16: POOL2D, spatial::POOL_BINDINGS, spatial::POOL_PUSH_BYTES, 2;
+    upsample2d_f32: UPSAMPLE2D, spatial::UPSAMPLE_BINDINGS, spatial::UPSAMPLE_PUSH_BYTES, 0;
+    upsample2d_bf16: UPSAMPLE2D, spatial::UPSAMPLE_BINDINGS, spatial::UPSAMPLE_PUSH_BYTES, 1;
+    upsample2d_f16: UPSAMPLE2D, spatial::UPSAMPLE_BINDINGS, spatial::UPSAMPLE_PUSH_BYTES, 2;
     scatter_f32: SCATTER, scatter::SCATTER_BINDINGS, scatter::SCATTER_PUSH_BYTES, 0;
     scatter_bf16: SCATTER, scatter::SCATTER_BINDINGS, scatter::SCATTER_PUSH_BYTES, 1;
     scatter_f16: SCATTER, scatter::SCATTER_BINDINGS, scatter::SCATTER_PUSH_BYTES, 2;
