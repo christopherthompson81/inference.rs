@@ -520,6 +520,8 @@ kernels! {
     im2col_bf16: IM2COL_BF16, ops::IM2COL_BINDINGS, ops::CONV2D_PUSH_BYTES;
     matmul_f32_dot: MATMUL_F32_DOT, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
     fp8_mat_vec: FP8_MAT_VEC, crate::fp8::FP8_MATVEC_BINDINGS, crate::fp8::FP8_MATVEC_PUSH_BYTES;
+    fp8_mat_vec_bf16: FP8_MAT_VEC, crate::fp8::FP8_MATVEC_BINDINGS, crate::fp8::FP8_MATVEC_PUSH_BYTES, ACT_BF16;
+    fp8_mat_vec_f16: FP8_MAT_VEC, crate::fp8::FP8_MATVEC_BINDINGS, crate::fp8::FP8_MATVEC_PUSH_BYTES, TYPE_F16;
     fp8_dequant: FP8_DEQUANT, crate::fp8::FP8_DEQUANT_BINDINGS, crate::fp8::FP8_DEQUANT_PUSH_BYTES;
     fp8_dequant_bf16: FP8_DEQUANT_HALF, crate::fp8::FP8_DEQUANT_BINDINGS, crate::fp8::FP8_DEQUANT_PUSH_BYTES;
     fp8_dequant_f16: FP8_DEQUANT_HALF, crate::fp8::FP8_DEQUANT_BINDINGS, crate::fp8::FP8_DEQUANT_PUSH_BYTES, HALF_F16;

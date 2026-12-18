@@ -1,12 +1,17 @@
 #version 450
-// y[r] = W x[r] for up to MAX_ROWS f32 rows over an E4M3 W (rows x cols bytes) and its f32 scale grid, the W8A16 matvec
+// y[r] = W x[r] for up to MAX_ROWS rows (f32, bf16 or f16, y the same) over an E4M3 W (rows x cols bytes) and its f32 scale grid, the W8A16 matvec
 // of FP8 checkpoint linears, laid out as CUDA's: ROW_LANES lanes a W row, each reading 16 bytes of it a step, scaled by
 // the grid entry at (row / block_rows, col / block_cols), the lanes' sums added within their cluster.
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
 #extension GL_GOOGLE_include_directive : require
 #include "e4m3.glsl"
+#include "half4.glsl"
+
+// the activations' and y's type: 0 f32, 1 bf16, 2 f16
+layout(constant_id = 0) const uint ACT = 0;
 
 const uint ROW_LANES = 32;
 const uint ROWS_PER_GROUP = 4;
@@ -18,14 +23,16 @@ layout(local_size_x = 128) in;
 layout(std430, binding = 0) readonly buffer W { uvec4 w[]; };
 layout(std430, binding = 1) readonly buffer S { float s[]; };
 layout(std430, binding = 2) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 2) readonly buffer X16 { uvec2 x16[]; };
 layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) writeonly buffer Y16 { uint16_t y16[]; };
 
 layout(push_constant) uniform PushConstants {
     uint rows;
     uint cols;
     // activation rows, at most MAX_ROWS
     uint m;
-    // W's start in 16-byte units, x's in vec4s, the others in floats
+    // W's start in 16-byte units, x's in four values, the others in values
     uint w_base;
     uint s_base;
     uint x_base;
@@ -35,6 +42,16 @@ layout(push_constant) uniform PushConstants {
     // the scale grid's row length
     uint scale_cols;
 } pc;
+
+void store(uint at, float v) {
+    if (ACT == 1) {
+        y16[at] = uint16_t(f32_to_bf16_bits(v));
+    } else if (ACT == 2) {
+        y16[at] = uint16_t(f32_to_f16_bits(v));
+    } else {
+        y[at] = v;
+    }
+}
 
 // for subgroups narrower than a row's lanes
 shared float red[MAX_ROWS][ROWS_PER_GROUP * ROW_LANES];
@@ -63,7 +80,8 @@ void main() {
         [[unroll]] for (uint r = 0; r < MAX_ROWS; r++) {
             if (r < pc.m) {
                 uint a = at + r * x_row;
-                acc[r] += dot(v0, x[a]) + dot(v1, x[a + 1]) + dot(v2, x[a + 2]) + dot(v3, x[a + 3]);
+                acc[r] += dot(v0, LOAD4(x, x16, a, ACT)) + dot(v1, LOAD4(x, x16, a + 1, ACT)) +
+                          dot(v2, LOAD4(x, x16, a + 2, ACT)) + dot(v3, LOAD4(x, x16, a + 3, ACT));
             }
         }
     }
@@ -72,7 +90,7 @@ void main() {
             if (r < pc.m) {
                 float sum = subgroupClusteredAdd(acc[r], ROW_LANES);
                 if (live && lane == 0) {
-                    y[pc.y_base + r * pc.rows + row] = sum;
+                    store(pc.y_base + r * pc.rows + row, sum);
                 }
             }
         }
@@ -87,6 +105,6 @@ void main() {
         for (uint i = 0; i < ROW_LANES; i++) {
             sum += red[lane][t - lane + i];
         }
-        y[pc.y_base + lane * pc.rows + row] = sum;
+        store(pc.y_base + lane * pc.rows + row, sum);
     }
 }

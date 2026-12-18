@@ -163,20 +163,20 @@ impl BnbLinear {
     }
 
     /// Dequantize input (u8). Handles nested absmax dequantization.
+    // the weight as `out`, the kernels writing it directly
     fn dequantize(
         input: &Tensor,
         params: &BnbQuantParams,
         quant_ty: BnbQuantType,
+        out: BnbDType,
     ) -> Result<Tensor> {
         let mut absmax = params.absmax.clone();
         if let Some(nested) = &params.nested {
-            absmax = Self::dequantize(&params.absmax, nested, BnbQuantType::Int8)?;
+            absmax = Self::dequantize(&params.absmax, nested, BnbQuantType::Int8, nested.dtype)?;
             absmax = (absmax + params.offset.context("`offset` must be present.")?)?;
         }
 
         let out_shape = params.shape.clone().unwrap_or(input.shape().clone());
-        let out_dtype: DType = params.dtype.into();
-
         if !SUPPORTED_BLOCKSIZE.contains(&params.blocksize) {
             inference_tensor::bail!(
                 "Blocksize of {} is not supported, {SUPPORTED_BLOCKSIZE:?} are.",
@@ -191,9 +191,8 @@ impl BnbLinear {
             out_shape,
             params.blocksize,
             quant_ty,
-            params.dtype,
-        )?
-        .to_dtype(out_dtype)
+            out,
+        )
     }
 }
 
@@ -228,12 +227,19 @@ impl QuantMethod for BnbLinear {
     }
 
     fn dequantize_w(&self) -> Result<Tensor> {
-        Self::dequantize(&self.weight, &self.params, self.quant_ty)
+        Self::dequantize(&self.weight, &self.params, self.quant_ty, self.params.dtype)
     }
 
     fn forward_raw(&self, xs: &Tensor) -> Result<Tensor> {
+        // dequantized as the activations, so neither side converts
+        let out = match xs.dtype() {
+            DType::F32 => BnbDType::F32,
+            DType::BF16 => BnbDType::BF16,
+            DType::F16 => BnbDType::F16,
+            _ => self.params.dtype,
+        };
         // converted before the transpose: a strided conversion copies the weight first
-        let w = Self::dequantize(&self.weight, &self.params, self.quant_ty)?
+        let w = Self::dequantize(&self.weight, &self.params, self.quant_ty, out)?
             .to_dtype(xs.dtype())?
             .t()?;
         let res = xs.broadcast_matmul(&w)?;

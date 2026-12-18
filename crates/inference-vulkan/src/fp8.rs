@@ -68,6 +68,8 @@ pub struct Fp8MatVec<'a> {
     pub x_rows: usize,
     pub y: &'a Arc<Buffer>,
     pub y_offset: usize,
+    /// x's and y's 16-bit float type, f32 without one
+    pub half: Option<crate::Half>,
 }
 
 /// The weight times its scales, row-major from `out_offset` (elements) of `out`: f32, or bf16/f16 by `half`.
@@ -93,9 +95,10 @@ impl Recorder<'_> {
     pub fn fp8_mat_vec(&self, op: &Fp8MatVec<'_>) -> Result<()> {
         let w = &op.weight;
         w.check()?;
+        let width = if op.half.is_some() { 2 } else { 4 };
         if !(1..=FP8_MATVEC_MAX_ROWS).contains(&op.x_rows)
-            || op.x.len() / 4 < op.x_offset + op.x_rows * w.cols
-            || op.y.len() / 4 < op.y_offset + op.x_rows * w.rows
+            || op.x.len() / width < op.x_offset + op.x_rows * w.cols
+            || op.y.len() / width < op.y_offset + op.x_rows * w.rows
             || !op.x_offset.is_multiple_of(4)
         {
             return Err(Error::Invalid(format!(
@@ -121,10 +124,16 @@ impl Recorder<'_> {
             || format!("m={} n={} k={} e4m3", w.rows, op.x_rows, w.cols),
             w.rows * w.cols * op.x_rows,
         );
-        self.profile_bytes(w.rows * w.cols + 4 * op.x_rows * (w.cols + w.rows));
+        self.profile_bytes(w.rows * w.cols + width * op.x_rows * (w.cols + w.rows));
         let groups = w.rows.div_ceil(MATVEC_ROWS_PER_GROUP);
         let groups_x = crate::ops::grid_x(groups);
-        self.context.kernels.fp8_mat_vec.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = match op.half {
+            None => &kernels.fp8_mat_vec,
+            Some(crate::Half::Bf16) => &kernels.fp8_mat_vec_bf16,
+            Some(crate::Half::F16) => &kernels.fp8_mat_vec_f16,
+        };
+        pipeline.dispatch(
             self,
             &[w.w.buffer, w.scales.buffer, op.x.buffer, op.y.buffer],
             &bytes,

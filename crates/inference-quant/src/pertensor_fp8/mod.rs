@@ -611,7 +611,8 @@ impl QuantizedSerde for PerTensorFP8Linear {
     }
 }
 
-// decode rows through the W8A16 matvec; a prompt pass's weight dequantized to f16 for the matrix cores
+// decode rows through the W8A16 matvec; a prompt pass's weight dequantized for the matrix cores, as the activations'
+// 16-bit type or f16 under f32 ones
 pub(crate) fn vulkan_fp8_linear(
     x: &Tensor,
     weight: &Tensor,
@@ -621,14 +622,18 @@ pub(crate) fn vulkan_fp8_linear(
 ) -> Result<Option<Tensor>> {
     let k = weight.dim(1)?;
     let rows = x.elem_count() / k.max(1);
-    let input = x.to_dtype(DType::F32)?.contiguous()?;
+    let input = x.contiguous()?;
     let out = if rows <= inference_tensor::vulkan::FP8_MATVEC_MAX_ROWS {
         inference_tensor::vulkan::fp8_mat_vec(&input, weight, scales, block)?
-    } else {
+    } else if x.dtype() == DType::F32 {
         match inference_tensor::vulkan::fp8_dequantize(weight, scales, block, DType::F16)? {
             Some(half) => inference_tensor::vulkan::linear_half_weight(&input, &half)?,
             None => None,
         }
+    } else {
+        inference_tensor::vulkan::fp8_dequantize(weight, scales, block, x.dtype())?
+            .map(|w| input.broadcast_matmul(&w.t()?))
+            .transpose()?
     };
     let Some(out) = out else {
         return Ok(None);

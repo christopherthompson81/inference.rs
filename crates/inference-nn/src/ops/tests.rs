@@ -3352,13 +3352,21 @@ fn vulkan_qkv_norm_rope_matches_the_cpu() -> inference_tensor::Result<()> {
 }
 
 // a per-tensor FP8 checkpoint linear keeps its E4M3 bytes on Vulkan and CUDA and matches the FP8 layer's own output on
-// the CPU: the matvec to summation order, Vulkan's prompt matmul to its f16 activations
+// the CPU: the matvec to summation order, Vulkan's prompt matmul to its f16 weights; 16-bit activations to their
+// output's rounding, with no conversion around the layer
 #[test]
 fn vulkan_fp8_checkpoint_linears_keep_e4m3() -> inference_tensor::Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
     };
-    fp8_checkpoint_linears_match_the_cpu(&vk, "pertensor-fp8-linear", 1e-3)
+    fp8_checkpoint_linears_match_the_cpu(
+        &vk,
+        "pertensor-fp8-linear",
+        &[(DType::F32, 1e-3), (DType::BF16, 1e-2), (DType::F16, 3e-3)],
+    )?;
+    let converted = inference_tensor::vulkan::cpu_fallbacks();
+    assert!(converted.is_empty(), "host round trips: {converted:?}");
+    Ok(())
 }
 
 // bitsandbytes weights (NF4, FP4, and NF4 under an int8 nested absmax) dequantize on Vulkan to the CPU's exact values,
@@ -3586,13 +3594,18 @@ fn cuda_fp8_checkpoint_linears_keep_e4m3() -> inference_tensor::Result<()> {
     if cfg!(feature = "cutile") {
         return Ok(());
     }
-    fp8_checkpoint_linears_match_the_cpu(&Device::new_cuda(0)?, "pertensor-fp8-linear", 1e-5)
+    fp8_checkpoint_linears_match_the_cpu(
+        &Device::new_cuda(0)?,
+        "pertensor-fp8-linear",
+        &[(DType::F32, 1e-5)],
+    )
 }
 
+// `dtypes` the activations' dtypes and each one's tolerance, the CPU taking the same values as f32
 fn fp8_checkpoint_linears_match_the_cpu(
     gpu: &Device,
     kept_as: &str,
-    tolerance: f32,
+    dtypes: &[(DType, f32)],
 ) -> inference_tensor::Result<()> {
     const ROWS: usize = 63;
     const COLS: usize = 512;
@@ -3624,13 +3637,18 @@ fn fp8_checkpoint_linears_match_the_cpu(
     };
     let (on_cpu, on_gpu) = (layer(&cpu)?, layer(gpu)?);
     assert_eq!(on_gpu.name(), kept_as);
-    for tokens in [1usize, 5, 33] {
-        let x = Tensor::from_vec(draw(tokens * COLS, tokens), (tokens, COLS), &cpu)?;
-        let want = on_cpu.forward(&x)?;
-        let got = on_gpu.forward(&x.to_device(gpu)?)?.to_device(&cpu)?;
-        let peak = want.abs()?.max_all()?.to_scalar::<f32>()?;
-        let error = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()? / peak;
-        assert!(error < tolerance, "{tokens} tokens: {error}");
+    for &(dtype, tolerance) in dtypes {
+        for tokens in [1usize, 5, 33] {
+            let x = Tensor::from_vec(draw(tokens * COLS, tokens), (tokens, COLS), &cpu)?
+                .to_dtype(dtype)?;
+            let want = on_cpu.forward(&x.to_dtype(DType::F32)?)?;
+            let got = on_gpu.forward(&x.to_device(gpu)?)?;
+            assert_eq!(got.dtype(), dtype);
+            let got = got.to_device(&cpu)?.to_dtype(DType::F32)?;
+            let peak = want.abs()?.max_all()?.to_scalar::<f32>()?;
+            let error = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()? / peak;
+            assert!(error < tolerance, "{dtype:?}, {tokens} tokens: {error}");
+        }
     }
     Ok(())
 }

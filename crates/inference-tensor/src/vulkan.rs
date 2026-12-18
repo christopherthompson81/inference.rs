@@ -1272,9 +1272,9 @@ pub fn hqq_dequantize(
 /// The activation rows [`fp8_mat_vec`] takes.
 pub const FP8_MATVEC_MAX_ROWS: usize = 8;
 
-/// `x` (f32, `(.., k)`, 1 to 8 rows) times an E4M3 `(n, k)` weight transposed, each `block` of it scaled by its entry
-/// of the f32 `scales` grid (`(n / block[0], k / block[1])`, rounded up): the W8A16 matvec of FP8 checkpoint linears.
-/// `(.., n)` f32, or `None` where the kernel does not take the shapes.
+/// `x` (f32, bf16 or f16, `(.., k)`, 1 to 8 rows) times an E4M3 `(n, k)` weight transposed, each `block` of it scaled
+/// by its entry of the f32 `scales` grid (`(n / block[0], k / block[1])`, rounded up): the W8A16 matvec of FP8
+/// checkpoint linears. `(.., n)` in x's dtype, or `None` where the kernel does not take the shapes.
 pub fn fp8_mat_vec(
     x: &Tensor,
     weight: &Tensor,
