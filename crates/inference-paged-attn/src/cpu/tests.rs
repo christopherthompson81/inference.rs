@@ -752,6 +752,7 @@ fn masked_prefill_case(tolerance: f32) -> Result<()> {
         context: CONTEXT,
         scale,
         keep: Some(&Tensor::from_vec(bits.clone(), (ROWS, words), &vk)?),
+        sinks: None,
     })?
     .flatten_all()?
     .to_vec1::<f32>()?;
@@ -901,6 +902,7 @@ fn paged_prefill_rows_score_alone_case(
                 context: CONTEXT,
                 scale,
                 keep: None,
+                sinks: None,
             })?;
         for (g, w) in got
             .flatten_all()?
@@ -1180,6 +1182,7 @@ fn vulkan_qsa_rows_attend_their_kept_cells() -> Result<()> {
                 context: CONTEXT,
                 scale,
                 keep: Some(&keep),
+                sinks: None,
             })
         };
         let masked = masked_of(&q)?;
@@ -1327,6 +1330,7 @@ fn quantized_cache_case(vk: &Device, head: usize) -> Result<()> {
                 context: CONTEXT,
                 scale,
                 keep: None,
+                sinks: None,
             })?;
         let decode = paged_attention(
             &on(&q)?,
@@ -1391,6 +1395,7 @@ fn quantized_cache_case(vk: &Device, head: usize) -> Result<()> {
                 context: CONTEXT,
                 scale,
                 keep: None,
+                sinks: None,
             })
         };
         assert_bf16_as_f32(&prefill_of(&wide_q)?, &prefill_of(&q16)?, "prefill")?;

@@ -130,3 +130,66 @@ attention filter, then a probe forcing type 0 in `paged_decode_main`'s `load_q` 
 matrix lists no widened rows now (its f8e4m3 cache rows are errors at every dtype, F32 included: not this issue). The probe fails the op matrix (`kv_nvfp4_decode_d128` bf16 1.1, f16 0.92 off; f32 0.18).
 
 **Implies:** commit. Left from Run 1: `attn_blocks_d64_g1`, the kimi rows, `gemma3_eager` and the eager shapes.
+
+## Run 5 - 2026-12-17 21:12
+
+**Question:** what converts in the rows left (eager shapes, `attn_window_decode_d256`, `attn_blocks`, the eager model
+rows)?
+
+**Command:** `mx2/probe.patch` (a backtrace in the Vulkan `to_dtype` under `PROBE_CONVERT`), then
+`PROBE_CONVERT=1 NEXTEST_SUCCESS_OUTPUT=immediate scripts/local_ci.sh --vulkan --filter='test(/vulkan_quantized_op_matrix_matches/)'`,
+grepping the attention frames. (`INFERENCE_TEST_CASE=attn_` did not narrow the sweep: the whole matrix ran.)
+
+**Raw findings (16-bit -> f32 unless noted, counts over the attention cases):**
+- `naive::attention_scores` -> `Tensor::matmul_f32` -> `matmul_as`: 8 from `grouped_sdpa` (`run_attention_noflash`: the
+  bidirectional 256/512 and softcap shapes) and 10 from `sinks_attn_unfused`. The eager scores widen Q and K so the
+  product sums in f32; the probabilities and V go the same way.
+- `sinks::sinks_attn_unfused` itself: 5 from the op matrix's sinks cases, 4 from `PagedAttention::try_regular_prompt`.
+- `eager_attention_mask`: the f32 mask narrowed to the layer dtype (f32 -> 16-bit), 4 + 2.
+- `paged_decode` closure: 2, the sinks tensor (`to_dtype(f32)`), a head's worth of values.
+- `vulkan_flash_attn` -> `flash_attn`: 2, the shapes `supports_half_prompt` refuses (`attn_blocks_d64_g1`, d64
+  bidirectional): the non-matrix-core kernel's f32 operands.
+
+**Implies:** the bulk is eager attention's f32 products. Two routes: (a) a matmul taking 16-bit operands and summing to
+f32 (no widened copies; every eager shape and the eager model rows at once), or (b) fused kernels for the eager shapes
+(sinks in flash_attn_cm's prompt, softcap, heads 256/512 bidirectional), which also drop the score matrix. (b) is the
+speed win where those shapes are hot (gpt-oss sinks, Gemma softcap); (a) is the smaller change. Neither shape is in the
+speed column yet.
+
+## Run 6 - 2026-12-17 21:39
+
+**Question:** how far are the eager shapes from CUDA, and does routing sinks through the kernels that already end in
+`paged_decode_reduce` (which applies a sink score) close the sinks rows?
+
+**Commands:** speed column with new rows (`speed.rs`: sinks at gpt-oss's head 64, 64 over 8 heads; softcap 50 at
+Gemma 2's head 256, 16 over 8; bidirectional at 256 (16/16) and 512 (8/8); 2048-position prompts, 4K decodes), on
+Vulkan and on CUDA (`cargo nextest run --profile cuda --features cuda --workspace --lib --bins --tests --run-ignored
+only -E 'test(=op_matrix::speed::cuda_op_matrix_speed)'`, `--cuda`'s targets so its build is reused).
+
+**Raw findings, before (us, Vulkan f32 / bf16 / f16; CUDA f32 / bf16 / f16):**
+
+| row | Vulkan | CUDA |
+|---|---|---|
+| sinks prompt h64 | 85,320 / 89,920 / 89,779 | 1,198 / 695 / 929 |
+| sinks decode 4K | 728 / 974 / 979 | 591 / 36.5 / 40.7 |
+| softcap prompt h256 | 10,312 / 11,236 / 11,169 | 1,609 / 1,070 / 1,281 |
+| softcap decode 4K | 310 / 621 / 625 | 124 / 47.8 / 51.9 |
+| bidirectional h256 | 4,350 / 5,241 / 5,162 | 3,115 / 2,556 / 2,746 |
+| bidirectional h512 | 3,209 / 3,876 / 3,841 | 3,312 / 3,019 / 3,058 |
+
+The sinks prompt was 78% `copy_b32` (the unfused path's copies).
+
+**Change:** `paged_decode_reduce` reads sink scores in their dtype (its `sinks` word their type plus one);
+`inference_vulkan::Sinks` on `PagedDecode`, `PagedPrefill` and `FlashAttn` (a decode's); `sinks` on the tensor
+layer's `FlashAttn`, `PagedPrefill`, `PagedPromptAttn`. inference-nn: `vulkan_sinks_attn` sends a causal sinks prompt to
+`paged_prompt_attn` and a decode (window covering its keys) to the split decode; the model's paged prompt
+(`vulkan_paged_prefill`) takes sinks (no longer "not plain") and f16 queries as they are.
+
+**After:** every sinks row closed (`attn_sinks_*`, `kv_dense_sinks_*`), and `llama_paged`/`gemma3_paged`/`ernie4_5_moe_paged`
+f16 lost `convert_half_f16`. Speed: sinks decode 42.3 / 39.0 / 39.0 (CUDA 591 / 36.5 / 40.7); sinks prompt 2,961 /
+2,918 / 2,939, `paged_prefill_cm_f16` 84% (head 64 at 8 query heads a kv head takes the KHR matrix-core build, not
+cm2), still 2.4-4x CUDA. Probe: the reduce reading f16 sinks as bf16 fails the op matrix (`attn_sinks_prompt_d64_g8`,
+`attn_sinks_window_prompt_d64_g8` f16 1.1 off) and `gpt_oss_decodes_alike_on_cpu_and_vulkan`.
+
+**Implies:** commit sinks. Next: softcap in the prompt and decode kernels (10x and 6-13x CUDA), bidirectional through
+the paged prompt kernels, and the head-64 prompt build (sinks prompt 2.4-4x CUDA).

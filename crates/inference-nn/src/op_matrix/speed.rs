@@ -1,6 +1,7 @@
 //! The speed column (`inference_tensor::op_matrix::speed`) over the layers models build, at real widths: dense and
-//! GGUF linears at decode, verify and prompt rows, Qwen4-sized expert stacks, attention over long contexts, and the
-//! norm and softmax a step runs. On request: `--run-ignored only`, the table in the test's output.
+//! GGUF linears at decode, verify and prompt rows, Qwen4-sized expert stacks, attention over long contexts and in the
+//! shapes eager attention takes (sinks, softcap, wide bidirectional heads), and the norm and softmax a step runs. On
+//! request: `--run-ignored only`, the table in the test's output.
 
 use std::sync::Arc;
 
@@ -94,6 +95,12 @@ const EXPERT_TYPES: [GgufType; 8] = [
 const HEADS: [(usize, usize, usize); 2] = [(256, 16, 2), (128, 32, 8)];
 const DECODE_CONTEXTS: [usize; 2] = [4096, 32768];
 const PROMPT: usize = 2048;
+// the shapes eager attention takes: gpt-oss's sinks, Gemma 2's softcap (its value), encoders' wide heads
+const SINKS_HEADS: (usize, usize, usize) = (64, 64, 8);
+const SOFTCAP_HEADS: (usize, usize, usize) = (256, 16, 8);
+const GEMMA2_SOFTCAP: f32 = 50.0;
+const BIDIRECTIONAL_HEADS: [(usize, usize, usize); 2] = [(256, 16, 16), (512, 8, 8)];
+const EAGER_DECODE_CONTEXT: usize = 4096;
 // a prompt chunk's rows of a 2048-wide model, and one step's logits over Qwen4's vocabulary
 const NORM_ROWS: usize = 512;
 const NORM_WIDTH: usize = 2048;
@@ -307,13 +314,23 @@ fn expert_cases() -> Vec<SpeedCase> {
     cases
 }
 
+// what an attention row adds to plain causal attention, and its name's prefix
+#[derive(Clone, Copy, Default)]
+struct Extra {
+    tag: &'static str,
+    bidirectional: bool,
+    softcap: Option<f32>,
+    sinks: bool,
+}
+
 fn attention_case(
     dtype: DType,
     (head_dim, heads, kv_heads): (usize, usize, usize),
     q_len: usize,
     k_len: usize,
+    extra: Extra,
 ) -> SpeedCase {
-    let causal = q_len > 1;
+    let causal = q_len > 1 && !extra.bidirectional;
     // a causal prompt computes half its square
     let pairs = if causal {
         q_len * k_len / 2
@@ -322,10 +339,19 @@ fn attention_case(
     };
     let macs = count(2 * heads * pairs * head_dim);
     let bytes = count((2 * kv_heads * k_len + 2 * heads * q_len) * head_dim) * bytes_of(dtype);
-    let kind = if causal { "prompt" } else { "decode" };
-    let name = format!("attention_{kind}_head{head_dim}_q{heads}_kv{kv_heads}_ctx{k_len}");
+    let kind = match (extra.bidirectional, causal) {
+        (true, _) => "bidirectional",
+        (false, true) => "prompt",
+        (false, false) => "decode",
+    };
+    let tag = extra.tag;
+    let name = format!("attention_{tag}{kind}_head{head_dim}_q{heads}_kv{kv_heads}_ctx{k_len}");
     SpeedCase::new(name, dtype, macs, bytes, move |device| {
         let q = activations(&[1, heads, q_len, head_dim], dtype, device)?;
+        let sinks = extra
+            .sinks
+            .then(|| activations(&[heads], dtype, device))
+            .transpose()?;
         let k = activations(&[1, kv_heads, k_len, head_dim], dtype, device)?;
         let v = activations(&[1, kv_heads, k_len, head_dim], dtype, device)?;
         // the mask a decoder's masker gives this device, as the correctness matrix builds it
@@ -342,10 +368,10 @@ fn attention_case(
         };
         let params = SdpaParams {
             n_kv_groups: heads / kv_heads,
-            softcap: None,
+            softcap: extra.softcap,
             softmax_scale: 1.0 / f32::from(u16::try_from(head_dim).expect("a head size")).sqrt(),
             sliding_window: None,
-            sinks: None,
+            sinks,
             chunk: None,
         };
         let flash = FlashParams::empty(causal);
@@ -360,9 +386,36 @@ fn attention_cases() -> Vec<SpeedCase> {
     for &dtype in FLOATS {
         for heads in HEADS {
             for context in DECODE_CONTEXTS {
-                cases.push(attention_case(dtype, heads, 1, context));
+                cases.push(attention_case(dtype, heads, 1, context, Extra::default()));
             }
-            cases.push(attention_case(dtype, heads, PROMPT, PROMPT));
+            cases.push(attention_case(
+                dtype,
+                heads,
+                PROMPT,
+                PROMPT,
+                Extra::default(),
+            ));
+        }
+        let sinks = Extra {
+            tag: "sinks_",
+            sinks: true,
+            ..Extra::default()
+        };
+        let softcap = Extra {
+            tag: "softcap_",
+            softcap: Some(GEMMA2_SOFTCAP),
+            ..Extra::default()
+        };
+        for (heads, extra) in [(SINKS_HEADS, sinks), (SOFTCAP_HEADS, softcap)] {
+            cases.push(attention_case(dtype, heads, 1, EAGER_DECODE_CONTEXT, extra));
+            cases.push(attention_case(dtype, heads, PROMPT, PROMPT, extra));
+        }
+        for heads in BIDIRECTIONAL_HEADS {
+            let extra = Extra {
+                bidirectional: true,
+                ..Extra::default()
+            };
+            cases.push(attention_case(dtype, heads, PROMPT, PROMPT, extra));
         }
     }
     cases

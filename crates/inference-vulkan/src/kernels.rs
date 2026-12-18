@@ -7769,6 +7769,7 @@ mod tests {
                                 out: (&out, 0),
                                 keep: None,
                                 half: None,
+                                sinks: None,
                             };
                             // the op's build, then a KHR matrix-core one in place of a cm2 one (other GPUs take it)
                             let khr = context.submit(|r| {
@@ -9738,6 +9739,7 @@ mod tests {
                     out: (&out, 0),
                     keep: None,
                     half: None,
+                    sinks: None,
                 };
                 let sample = bench.sample(WARMUP, REPS, &mut |raw, _| {
                     context.wrap(raw).paged_prefill(&op)
@@ -9928,6 +9930,7 @@ mod tests {
                 out: (&out, 0),
                 keep: None,
                 half: None,
+                sinks: None,
             };
             context.record(|r| r.paged_prefill(&op))?;
             context.synchronize()?;
