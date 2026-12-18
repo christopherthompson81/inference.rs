@@ -16,8 +16,8 @@ const CACHE: usize = 300;
 pub(super) const SHARPEN: f64 = 2.0;
 const WINDOW: usize = 32;
 const SOFTCAP: f32 = 2.0;
-// two bidirectional blocks, as a vision encoder's mask over two images
-const BLOCK: usize = 30;
+// two bidirectional blocks, as a vision encoder's mask over two images; odd, so a 16-bit mask's word straddles an edge
+const BLOCK: usize = 31;
 const Q_SEED: u64 = 41;
 const K_SEED: u64 = 42;
 const V_SEED: u64 = 43;

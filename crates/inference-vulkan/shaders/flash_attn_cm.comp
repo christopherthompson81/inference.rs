@@ -16,6 +16,7 @@
 #include "half4.glsl"
 #include "y_half.glsl"
 #include "softcap.glsl"
+#include "mask_value.glsl"
 
 layout(local_size_x = 128) in;
 
@@ -23,6 +24,7 @@ layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
 layout(std430, binding = 1) readonly buffer K { vec4 k[]; };
 layout(std430, binding = 2) readonly buffer V { vec4 v[]; };
 layout(std430, binding = 3) readonly buffer MK { float mask[]; };
+layout(std430, binding = 3) readonly buffer MW { uint mask_words[]; };
 layout(std430, binding = 4) writeonly buffer O { float o[]; };
 // Q, K, V and the output as bf16 or f16, by q_off's type (half4.glsl)
 layout(std430, binding = 0) readonly buffer Q16 { uvec2 q16[]; };
@@ -37,12 +39,13 @@ layout(push_constant) uniform PushConstants {
     uint kv_heads;
     uint head4;
     float scale;
-    // in vec4s, the mask's in floats; q_off's top bits the operands' type (half4.glsl)
+    // in vec4s, the mask's in its values; q_off's top bits the operands' type (half4.glsl)
     uint q_off;
     uint k_off;
     uint v_off;
     uint m_off;
     uint o_off;
+    // the mask's type, mask_value.glsl's MASK_* (0 for none)
     uint has_mask;
     uint causal;
     // flash_attn.comp's row split, unused here
@@ -188,7 +191,7 @@ void main() {
             bool valid = key < row_end;
             float score = soft_cap(scores[srow * S_STRIDE + side * (BC / 2) + j] * pc.scale, pc.softcap);
             if (valid && pc.has_mask != 0) {
-                score += mask[pc.m_off + spos * pc.keys + key];
+                score += MASK_AT(mask, mask_words, pc.m_off + spos * pc.keys + key, pc.has_mask);
             }
             sv[j] = valid ? max(score, MASKED) : MASKED;
             tile_max = max(tile_max, sv[j]);

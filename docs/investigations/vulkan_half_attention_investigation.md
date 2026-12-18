@@ -309,3 +309,24 @@ The other decode rows held (one f32 head-256 32K read 259.6 against 240.7, then 
 key kept) read the row off at f32/bf16/f16; the shader ignoring `key_stride` read it off the same way.
 
 Next: `attn_blocks_d64_g1` (the non-matrix-core prompt kernel's f32 operands) and cm2_h512's rate.
+
+## Run 10 - 2026-12-18 12:43
+
+**Question:** what widens in `attn_blocks_d64_g1` (bf16/f16), and does the prompt test's AMD ring timeout come from a
+long submit?
+
+**Findings:**
+- `attn_blocks` (a custom additive mask, head 64) runs `flash_attn_cm` natively. The widening was the mask: the tensor
+  layer's `flash_attn` converted every mask to f32 before the kernel read it. `flash_attn`, `flash_attn_cm` and
+  `flash_decode_split` now read the mask in its own type (`mask_value.glsl`, the buffer bound again as u32 words; the
+  kernels' mask word carries the type). The conversion pass is gone from every masked Vulkan flash call.
+- Both `attn_blocks_d64_g1` rows close and nothing opens. Probes: reading the other half of each word, and ignoring
+  16-bit masks, each read the row off at bf16 and f16. The first probe needed an odd block (31, was 30): with even
+  blocks both halves of every word hold the same value, so a swapped half passed.
+- `every_prompt_attention_build_matches_its_reference`, all 1008 submits timed on the 3090: the longest is 8.7 ms
+  (`paged_prefill_cm_h512_quant`, head 512, group 16, causal), the longest bidirectional one 7.9 ms; the test takes
+  ~25 s. The 780M's dmesg shows compute ring timeouts (no page faults). No single submit stands out, so the timeouts
+  look like suite contention over the test's longer run (#1411 took it from 756 submits to 1008); asked the laptop
+  for the same timings on the 780M.
+
+Left in #1323: `attn_bidirectional_d512_g4` (eager on purpose until cm2_h512 is faster).

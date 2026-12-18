@@ -4956,6 +4956,8 @@ pub struct FlashAttn<'a> {
     pub k: At<'a>,
     pub v: At<'a>,
     pub mask: Option<At<'a>>,
+    /// `mask` as this 16-bit float, or f32
+    pub mask_half: Option<crate::Half>,
     pub out: &'a Arc<Buffer>,
     /// `q`, `k`, `v` and `out` as this 16-bit float, or f32 (a prompt's only on the matrix-core kernel:
     /// [`FlashAttn::supports_half_prompt`]).
@@ -5071,7 +5073,7 @@ impl Recorder<'_> {
             op.k.1 / FLASH_VEC,
             op.v.1 / FLASH_VEC,
             op.mask.map_or(0, |m| m.1),
-            usize::from(op.mask.is_some()),
+            op.mask.map_or(0, |_| 1 + half_type(op.mask_half)),
             chunks,
             chunk,
             slice,
@@ -5211,7 +5213,7 @@ impl Recorder<'_> {
             op.v.1 / FLASH_VEC,
             op.mask.map_or(0, |m| m.1),
             0,
-            usize::from(op.mask.is_some()),
+            op.mask.map_or(0, |_| 1 + half_type(op.mask_half)),
             usize::from(op.causal),
             row_heads,
             row_positions,

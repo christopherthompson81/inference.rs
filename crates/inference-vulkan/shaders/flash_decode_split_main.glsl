@@ -10,6 +10,7 @@
 layout(local_size_x = 128) in;
 
 #include "softcap.glsl"
+#include "mask_value.glsl"
 
 #ifdef BF16
 // Q, K and V as bf16 (f16 under HALF_F16), four values a load
@@ -30,6 +31,7 @@ layout(std430, binding = 2) readonly buffer V { vec4 v[]; };
 #define load4(x) (x)
 #endif
 layout(std430, binding = 3) readonly buffer M { float mask[]; };
+layout(std430, binding = 3) readonly buffer MW { uint mask_words[]; };
 layout(std430, binding = 4) writeonly buffer P { float part[]; };
 
 layout(push_constant) uniform PushConstants {
@@ -38,11 +40,12 @@ layout(push_constant) uniform PushConstants {
     uint kv_heads;
     uint head4;
     float scale;
-    // in vec4s, the mask's in floats
+    // in vec4s, the mask's in its values
     uint q_off;
     uint k_off;
     uint v_off;
     uint m_off;
+    // the mask's type, mask_value.glsl's MASK_* (0 for none)
     uint has_mask;
     uint chunks;
     uint chunk;
@@ -118,7 +121,7 @@ void main() {
                 }
                 s = soft_cap(s, pc.softcap);
                 if (pc.has_mask != 0) {
-                    s += mask[pc.m_off + p0 + p];
+                    s += MASK_AT(mask, mask_words, pc.m_off + p0 + p, pc.has_mask);
                 }
                 s = max(s, MASKED);
             }

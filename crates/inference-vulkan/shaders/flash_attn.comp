@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "softcap.glsl"
+#include "mask_value.glsl"
 // Prompt attention, fused: softmax(scale * q k^T + mask) v over contiguous f32 (batch, heads, positions, head_size)
 // queries and (batch, kv_heads, keys, head_size) keys and values, online over TILE keys at a time staged in shared
 // memory. A workgroup's 128 rows are `row_heads` query heads of one kv head times `row_positions` positions, so a tile
@@ -16,6 +17,7 @@ layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
 layout(std430, binding = 1) readonly buffer K { vec4 k[]; };
 layout(std430, binding = 2) readonly buffer V { vec4 v[]; };
 layout(std430, binding = 3) readonly buffer M { float mask[]; };
+layout(std430, binding = 3) readonly buffer MW { uint mask_words[]; };
 layout(std430, binding = 4) writeonly buffer O { vec4 o[]; };
 
 layout(push_constant) uniform PushConstants {
@@ -25,12 +27,13 @@ layout(push_constant) uniform PushConstants {
     uint kv_heads;
     uint head4;
     float scale;
-    // in vec4s, the mask's in floats
+    // in vec4s, the mask's in its values
     uint q_off;
     uint k_off;
     uint v_off;
     uint m_off;
     uint o_off;
+    // the mask's type, mask_value.glsl's MASK_* (0 for none)
     uint has_mask;
     uint causal;
     uint row_heads;
@@ -108,7 +111,7 @@ void main() {
             uint key = tile0 + c;
             bool hidden = c >= n || !live || (pc.causal != 0 && key > limit);
             if (!hidden && pc.has_mask != 0) {
-                score += mask[pc.m_off + pos * pc.keys + key];
+                score += MASK_AT(mask, mask_words, pc.m_off + pos * pc.keys + key, pc.has_mask);
             }
             s[c] = hidden ? MASKED : max(score, MASKED);
             tile_max = max(tile_max, s[c]);
