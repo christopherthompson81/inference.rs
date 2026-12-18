@@ -159,8 +159,9 @@ if [[ $vulkan -eq 1 ]]; then
     vulkan_profile=igpu
     if vulkaninfo --summary 2> /dev/null | grep -q PHYSICAL_DEVICE_TYPE_DISCRETE_GPU; then vulkan_profile=default; fi
     # after a shader edit each test process would compile the same pipelines at once, every one across every core
-    # (load past 200, tests past their timeout): one process fills the pipeline cache first, the rest build on 2 threads
-    nextest "${NO_TESTS[@]}" --profile "$vulkan_profile" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
+    # (load past 200, tests past their timeout): one process fills the pipeline cache first, the rest build on 2 threads.
+    # It prunes a cache grown past half its cap, so the rest never find what it wrote past the cap
+    VULKAN_KIT_PRUNE_PIPELINE_CACHE=1 nextest "${NO_TESTS[@]}" --profile "$vulkan_profile" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
         -E 'package(inference-vulkan) & test(=kernels::tests::every_shader_fits_the_device_shared_memory)' || failed=1
     VULKAN_KIT_BUILD_THREADS=2 nextest --no-fail-fast "${NO_TESTS[@]}" --profile "$vulkan_profile" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
         -E "$(narrowed 'package(inference-vulkan) | package(vulkan-kernel-kit) | test(vulkan)')" || failed=1

@@ -29,9 +29,15 @@ pub struct Pipeline {
 // VkPipelineCacheHeaderVersionOne: header length, version, vendor, device (u32 each), then the cache UUID
 const CACHE_HEADER_BYTES: usize = 16 + vk::UUID_SIZE;
 // a cache file past this is not loaded, so the next run writes back only the pipelines it built: a driver keeps every
-// entry it loads, and each shader edit or bench variant adds one no later build reads (a 3090's full set is ~13 MB; a
+// entry it loads, and each shader edit or bench variant adds one no later build reads (a 3090's full set is ~35 MB; a
 // dev cache had grown to 171 MB, 0.2 s more each process to read)
-const MAX_CACHE_BYTES: usize = 64 << 20;
+const MAX_CACHE_BYTES: usize = 256 << 20;
+// past this a pruning process starts over: what it writes, a full set at most more, stays loadable for those after it
+const PRUNE_CACHE_BYTES: usize = MAX_CACHE_BYTES / 2;
+
+/// Set, [`PipelineCache::open`] starts from nothing where the cache file is past half its cap, so the file it writes
+/// holds only what it built: for a run's first process (a test suite's warm-up), not for processes that open it at once.
+pub const PRUNE_CACHE_ENV: &str = "VULKAN_KIT_PRUNE_PIPELINE_CACHE";
 
 #[cfg(feature = "bench")]
 thread_local! {
@@ -195,6 +201,9 @@ impl PipelineCache {
             .as_ref()
             .and_then(|path| std::fs::read(path).ok())
             .filter(|data| loadable(data, properties))
+            .filter(|data| {
+                data.len() <= PRUNE_CACHE_BYTES || std::env::var_os(PRUNE_CACHE_ENV).is_none()
+            })
             .unwrap_or_default();
         // SAFETY: the create info and its data outlive the call
         let cache = unsafe {
