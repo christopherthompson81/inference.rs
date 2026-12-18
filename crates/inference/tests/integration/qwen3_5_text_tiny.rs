@@ -1,5 +1,7 @@
 //! A tiny random-weight Qwen3.5 text checkpoint: the one text loader whose runtime config differs from the checkpoint's.
 
+use std::path::Path;
+
 use inference::{
     IsqType, LogitsOutput, MemoryGpuConfig, Model, ModelDType, PagedAttentionMetaBuilder,
     PromptInput, PromptLogitsRequest, RequestBuilder, TextMessageRole, TextMessages,
@@ -1859,3 +1861,51 @@ concurrent_cases!(
         an_isq_load_and_a_reload_of_its_uqff_decode_alike: 0,
     ]
 );
+
+async fn f32_model(checkpoint: &Path, drafter: Option<&Path>, mtp: bool) -> anyhow::Result<Model> {
+    let builder = TextModelBuilder::new(checkpoint.to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?);
+    let builder = match (drafter, mtp) {
+        (Some(drafter), _) => {
+            builder.with_mtp_model(drafter.to_string_lossy(), Some(DFLASH_N_PREDICT))
+        }
+        (None, true) => builder.with_builtin_mtp(Some(MTP_N_PREDICT)),
+        (None, false) => builder,
+    };
+    Ok(builder.build().await?)
+}
+
+// The speculative GDN kernels are 16-bit, so F32 (and residual) activations verify by replaying rejected prefixes, at
+// both GDN head widths whose 16-bit verify differs (64: checkpoints, 128: transition log), and decode as plain F32.
+#[tokio::test]
+async fn f32_drafters_verify_by_replaying_gdn_prefixes() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    let mtp_checkpoint = tiny_qwen3_5_text(GRAPH_HEAD_DIM, true)?;
+    let wide = tiny_qwen3_5_text_with(
+        GRAPH_HEAD_DIM,
+        false,
+        serde_json::json!({
+            "linear_key_head_dim": TREE_GDN_HEAD_DIM,
+            "linear_value_head_dim": TREE_GDN_HEAD_DIM,
+        }),
+    )?;
+    let drafter = tiny_dflash(DFLASH_WINDOW)?;
+    for (checkpoint, drafter, mtp) in [
+        (mtp_checkpoint.path(), None, true),
+        (wide.path(), Some(drafter.path()), false),
+    ] {
+        let plain =
+            decode_graphs::solo_traces(&f32_model(checkpoint, None, false).await?, GRAPH_MAX_LEN)
+                .await?;
+        let model = f32_model(checkpoint, drafter, mtp).await?;
+        let drafted = decode_graphs::solo_traces(&model, GRAPH_MAX_LEN).await?;
+        let stats = model.speculative_stats()?;
+        let drafts: usize = stats.data.iter().map(|m| m.drafts).sum();
+        anyhow::ensure!(drafts > 0, "no drafts: {stats:?}");
+        decode_graphs::assert_rounds_up_to_ties(&[drafted], &[plain]);
+    }
+    Ok(())
+}
