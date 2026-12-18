@@ -18,6 +18,8 @@ layout(local_size_x = 128) in;
 layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
 #extension GL_GOOGLE_include_directive : require
 #include "half4.glsl"
+#define SOFTCAP_SPECIALIZED
+#include "softcap.glsl"
 // Q as bf16 or f16, by q_off's type (half4.glsl)
 layout(std430, binding = 0) readonly buffer Q16 { uvec2 q16[]; };
 #ifdef CACHE_QUANT
@@ -60,6 +62,8 @@ layout(push_constant) uniform PushConstants {
     // words a row of `keep_bits` holds, 0 for no selection, and where the first row's start
     uint keep_words;
     uint keep_off;
+    // a softcap's cap (cap tanh(s / cap) on each scaled score), 0 for none
+    float softcap;
 } pc;
 
 const uint THREADS = 128;
@@ -289,7 +293,7 @@ void main() {
             uint col = side * (BC / 2) + j;
             bool valid = p0 + col < limit && (pc.window == 0 || p0 + col + pc.window >= len);
             valid = valid && kept(spos, p0 + col);
-            sv[j] = valid ? scores[srow * S_STRIDE + col] * pc.scale : MASKED;
+            sv[j] = valid ? capped(scores[srow * S_STRIDE + col] * pc.scale, pc.softcap) : MASKED;
             tile_max = max(tile_max, sv[j]);
         }
         tile_max = max(tile_max, subgroupShuffleXor(tile_max, 1));

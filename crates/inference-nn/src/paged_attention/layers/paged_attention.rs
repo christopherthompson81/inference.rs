@@ -647,11 +647,12 @@ struct VulkanPrefill<'a> {
     query_lens: &'a [usize],
     kv_lens: &'a [usize],
     causal: bool,
-    // no softcap, ALiBi or multimodal prefix, and every sequence's rows dense
+    // no ALiBi or multimodal prefix, and every sequence's rows dense
     plain: bool,
     window: Option<usize>,
     scale: f32,
     sinks: Option<&'a Tensor>,
+    softcap: Option<f32>,
 }
 
 // a causal prompt chunk over a Vulkan f32, f16 or quantized cache, read in place a sequence at a time (rather than gathered to the host
@@ -690,6 +691,7 @@ fn vulkan_paged_prefill(call: VulkanPrefill<'_>) -> Result<Option<Tensor>> {
                 window: call.window,
                 keep: None,
                 sinks: call.sinks,
+                softcap: call.softcap,
             })?;
         rows.push(out.transpose(0, 1)?);
     }
@@ -1485,12 +1487,12 @@ impl PagedAttention {
             kv_lens: &kv_lens,
             causal: prefix_causal || single_queries,
             plain: mm_prefix_ranges.is_none()
-                && ctx.sdpa_params.softcap.is_none()
                 && ctx.alibi_slopes.is_none()
                 && query_layout_is_dense,
             window: ctx.sdpa_params.sliding_window,
             scale: ctx.sdpa_params.softmax_scale,
             sinks: ctx.sdpa_params.sinks.as_ref(),
+            softcap: crate::attention::vulkan_softcap(ctx.sdpa_params),
         })? {
             return prefix_attention_output_layout(output, tensors.attention_mask).map(Some);
         }
@@ -1906,7 +1908,7 @@ impl PagedAttention {
             .query_lens
             .clone()
             .unwrap_or_else(|| vec![ctx.dims.seq_len; ctx.dims.batch_size]);
-        let plain = ctx.sdpa_params.softcap.is_none() && ctx.alibi_slopes.is_none();
+        let plain = ctx.alibi_slopes.is_none();
         if !tensors.query.device().is_vulkan()
             || !write_cache
             || !causal
@@ -1939,6 +1941,7 @@ impl PagedAttention {
             window: ctx.sdpa_params.sliding_window,
             scale: ctx.sdpa_params.softmax_scale,
             sinks: ctx.sdpa_params.sinks.as_ref(),
+            softcap: crate::attention::vulkan_softcap(ctx.sdpa_params),
         })
     }
 
@@ -3152,9 +3155,6 @@ impl PagedAttention {
                 None => (gather(call.key_cache)?, gather(call.value_cache)?),
             };
         let params = call.sdpa_params;
-        if params.softcap.is_some() {
-            inference_tensor::bail!("Vulkan's gathered attention takes no softcap");
-        }
         let (rows, heads, _, d) = call.query.dims4()?;
         let out = inference_tensor::vulkan::paged_decode(&inference_tensor::vulkan::PagedDecode {
             q: &call.query.reshape((rows, heads, d))?,
@@ -3165,6 +3165,7 @@ impl PagedAttention {
             context_lens: call.kept,
             scale: params.softmax_scale,
             sinks: params.sinks.as_ref(),
+            softcap: crate::attention::vulkan_softcap(params),
         })?;
         out.to_dtype(call.query.dtype())?
             .reshape((rows, heads, 1, d))

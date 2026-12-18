@@ -3887,6 +3887,7 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
                     out: &out.buffer,
                     half,
                     sinks: sinks.as_ref().map(sinks_op),
+                    softcap: op.softcap,
                 })
             })
             .map_err(vk_err)?;
@@ -3967,6 +3968,7 @@ pub(crate) fn paged_prompt_attn(op: &crate::vulkan::PagedPromptAttn<'_>) -> Resu
             scale: op.scale,
             keep: None,
             sinks: op.sinks,
+            softcap: op.softcap,
         })?;
         outs.push(out.transpose(0, 1)?.unsqueeze(0)?);
     }
@@ -4265,6 +4267,7 @@ fn paged_prefill_in_pieces(
                         .map(|(k, words)| ((&k.0, k.1 + r0 * words), *words)),
                     half,
                     sinks: sinks.as_ref().map(sinks_op),
+                    softcap: op.softcap,
                 })
             })
             .map_err(vk_err)?;
@@ -4546,6 +4549,7 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
                 out: &out.buffer,
                 half,
                 sinks: sinks.as_ref().map(sinks_op),
+                softcap: op.softcap,
             })?;
             unrotate(r, &shape, &out.buffer, count, narrow.as_ref())
         })
@@ -6846,6 +6850,7 @@ mod tests {
                 scale: 1.0 / (head as f32).sqrt(),
                 keep: None,
                 sinks: None,
+                softcap: None,
             };
             let flops = 4 * rows * (context - rows / 2) * heads * head;
             let start = std::time::Instant::now();
@@ -7926,6 +7931,8 @@ mod tests {
     // same values rounded once, bit for bit where one matrix-core build reads either (decode has its own 16-bit build).
     #[test]
     fn fused_vulkan_attention_matches_its_definition() -> Result<()> {
+        // bends these randn scores (scaled, within ~3) well short of saturating them
+        const FLASH_TEST_SOFTCAP: f32 = 2.0;
         let Some(vk) = device() else { return Ok(()) };
         for (batch, heads, kv_heads, positions, keys, head_size, masked, causal_only) in [
             (
@@ -7961,72 +7968,80 @@ mod tests {
                     .broadcast_as((batch, kv_heads, group, keys, head_size))?
                     .reshape((batch, heads, keys, head_size))
             };
-            let scores = (q.matmul(&expand(&k)?.t()?)? * f64::from(scale))?;
-            let scores = if masked || causal_only {
-                scores.broadcast_add(&mask)?
-            } else {
-                scores
-            };
-            let want = crate::nn::ops::softmax_last_dim(&scores)?.matmul(&expand(&v)?)?;
-            let on = |t: &Tensor| t.to_device(&vk);
-            let mask_vk = on(&mask)?;
-            let got = crate::vulkan::flash_attn(&crate::vulkan::FlashAttn {
-                q: &on(&q)?,
-                k: &on(&k)?,
-                v: &on(&v)?,
-                mask: masked.then_some(&mask_vk),
-                scale,
-                causal: masked || causal_only,
-                sinks: None,
-            })?
-            .expect("the kernel takes this shape");
-            let on_matrix_cores = positions > 1 && head_size.is_multiple_of(16);
-            let tolerance = if on_matrix_cores {
-                F16_ATTENTION_TOLERANCE
-            } else {
-                1e-4
-            };
-            assert_close(&got, &want, tolerance)?;
-            for dtype in [DType::BF16, DType::F16] {
-                let rounded = |t: &Tensor| on(&t.to_dtype(dtype)?);
-                let (q16, k16, v16) = (rounded(&q)?, rounded(&k)?, rounded(&v)?);
-                let call = |q: &Tensor, k: &Tensor, v: &Tensor| {
-                    crate::vulkan::flash_attn(&crate::vulkan::FlashAttn {
-                        q,
-                        k,
-                        v,
-                        mask: masked.then_some(&mask_vk),
-                        scale,
-                        causal: masked || causal_only,
-                        sinks: None,
-                    })
+            for softcap in [None, Some(FLASH_TEST_SOFTCAP)] {
+                let scores = (q.matmul(&expand(&k)?.t()?)? * f64::from(scale))?;
+                let scores = match softcap {
+                    Some(cap) => ((scores / f64::from(cap))?.tanh()? * f64::from(cap))?,
+                    None => scores,
                 };
-                let wide = |t: &Tensor| t.to_dtype(DType::F32);
-                let f32_out = call(&wide(&q16)?, &wide(&k16)?, &wide(&v16)?)?
-                    .expect("the kernel takes this shape")
-                    .to_dtype(dtype)?;
-                let got = call(&q16, &k16, &v16)?.expect("the kernel takes this shape");
-                assert_eq!(got.dtype(), dtype);
-                if on_matrix_cores {
-                    // widened, equal values are equal 16-bit ones
-                    let values =
-                        |t: &Tensor| t.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>();
-                    assert!(
-                        values(&got)? == values(&f32_out)?,
-                        "{dtype:?} {positions} positions, head {head_size}: not the f32 output rounded"
-                    );
+                let scores = if masked || causal_only {
+                    scores.broadcast_add(&mask)?
                 } else {
-                    // one rounding step of an output near 1
-                    let step = if dtype == DType::BF16 {
-                        1.0 / 128.0
-                    } else {
-                        1.0 / 1024.0
+                    scores
+                };
+                let want = crate::nn::ops::softmax_last_dim(&scores)?.matmul(&expand(&v)?)?;
+                let on = |t: &Tensor| t.to_device(&vk);
+                let mask_vk = on(&mask)?;
+                let got = crate::vulkan::flash_attn(&crate::vulkan::FlashAttn {
+                    q: &on(&q)?,
+                    k: &on(&k)?,
+                    v: &on(&v)?,
+                    mask: masked.then_some(&mask_vk),
+                    scale,
+                    causal: masked || causal_only,
+                    sinks: None,
+                    softcap,
+                })?
+                .expect("the kernel takes this shape");
+                let on_matrix_cores = positions > 1 && head_size.is_multiple_of(16);
+                let tolerance = if on_matrix_cores {
+                    F16_ATTENTION_TOLERANCE
+                } else {
+                    1e-4
+                };
+                assert_close(&got, &want, tolerance)?;
+                for dtype in [DType::BF16, DType::F16] {
+                    let rounded = |t: &Tensor| on(&t.to_dtype(dtype)?);
+                    let (q16, k16, v16) = (rounded(&q)?, rounded(&k)?, rounded(&v)?);
+                    let call = |q: &Tensor, k: &Tensor, v: &Tensor| {
+                        crate::vulkan::flash_attn(&crate::vulkan::FlashAttn {
+                            q,
+                            k,
+                            v,
+                            mask: masked.then_some(&mask_vk),
+                            scale,
+                            causal: masked || causal_only,
+                            sinks: None,
+                            softcap,
+                        })
                     };
-                    assert_close(
-                        &got.to_dtype(DType::F32)?,
-                        &f32_out.to_dtype(DType::F32)?,
-                        step,
-                    )?;
+                    let wide = |t: &Tensor| t.to_dtype(DType::F32);
+                    let f32_out = call(&wide(&q16)?, &wide(&k16)?, &wide(&v16)?)?
+                        .expect("the kernel takes this shape")
+                        .to_dtype(dtype)?;
+                    let got = call(&q16, &k16, &v16)?.expect("the kernel takes this shape");
+                    assert_eq!(got.dtype(), dtype);
+                    if on_matrix_cores {
+                        // widened, equal values are equal 16-bit ones
+                        let values =
+                            |t: &Tensor| t.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>();
+                        assert!(
+                            values(&got)? == values(&f32_out)?,
+                            "{dtype:?} {positions} positions, head {head_size}: not the f32 output rounded"
+                        );
+                    } else {
+                        // one rounding step of an output near 1
+                        let step = if dtype == DType::BF16 {
+                            1.0 / 128.0
+                        } else {
+                            1.0 / 1024.0
+                        };
+                        assert_close(
+                            &got.to_dtype(DType::F32)?,
+                            &f32_out.to_dtype(DType::F32)?,
+                            step,
+                        )?;
+                    }
                 }
             }
         }
@@ -8066,6 +8081,7 @@ mod tests {
             scale: 1.0 / (HEAD as f32).sqrt(),
             keep: None,
             sinks: None,
+            softcap: None,
         };
         let whole = super::paged_prefill_in_pieces(&op, usize::MAX)?;
         let pieces = super::paged_prefill_in_pieces(&op, PIECE_WORK)?;

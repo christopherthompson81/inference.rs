@@ -108,6 +108,11 @@ pub fn sliding_window_left(sliding_window: Option<usize>) -> Option<usize> {
     sliding_window.map(|window| window.saturating_sub(1))
 }
 
+// the cap Vulkan's fused kernels put on each scaled score: a softcap of 1.0 is none, as the other fused kernels take it
+pub(crate) fn vulkan_softcap(sdpa_params: &SdpaParams) -> Option<f32> {
+    sdpa_params.softcap.filter(|&cap| cap != 1.0)
+}
+
 // Vulkan's fused attention, or None where the device or shape isn't one its kernels take
 fn vulkan_flash_attn(
     q: &Tensor,
@@ -118,11 +123,7 @@ fn vulkan_flash_attn(
     causal: bool,
 ) -> Result<Option<Tensor>> {
     let head_dim = q.dim(3)?;
-    if !q.device().is_vulkan()
-        || k.dim(3)? != head_dim
-        || v.dim(3)? != head_dim
-        || sdpa_params.softcap.is_some_and(|x| x != 1.0)
-    {
+    if !q.device().is_vulkan() || k.dim(3)? != head_dim || v.dim(3)? != head_dim {
         return Ok(None);
     }
     inference_tensor::vulkan::flash_attn(&inference_tensor::vulkan::FlashAttn {
@@ -133,6 +134,7 @@ fn vulkan_flash_attn(
         scale: sdpa_params.softmax_scale,
         causal,
         sinks: sdpa_params.sinks.as_ref(),
+        softcap: vulkan_softcap(sdpa_params),
     })
 }
 
@@ -149,7 +151,6 @@ fn vulkan_sinks_attn(
 ) -> Result<Option<Tensor>> {
     if !q.device().is_vulkan()
         || mask.is_custom()
-        || sdpa_params.softcap.is_some_and(|x| x != 1.0)
         || k.dim(3)? != q.dim(3)?
         || v.dim(3)? != q.dim(3)?
     {
@@ -167,6 +168,7 @@ fn vulkan_sinks_attn(
                 scale: sdpa_params.softmax_scale,
                 window: sdpa_params.sliding_window,
                 sinks: Some(sinks),
+                softcap: vulkan_softcap(sdpa_params),
             },
         );
     }
@@ -179,6 +181,7 @@ fn vulkan_sinks_attn(
             scale: sdpa_params.softmax_scale,
             causal: false,
             sinks: Some(sinks),
+            softcap: vulkan_softcap(sdpa_params),
         });
     }
     Ok(None)
@@ -603,7 +606,6 @@ impl Sdpa {
             // the contiguous flash ones
             if causal
                 && q.device().is_vulkan()
-                && sdpa_params.softcap.is_none_or(|x| x == 1.0)
                 && let Some(out) = inference_tensor::vulkan::paged_prompt_attn(
                     &inference_tensor::vulkan::PagedPromptAttn {
                         q,
@@ -612,6 +614,7 @@ impl Sdpa {
                         scale: sdpa_params.softmax_scale,
                         window: sdpa_params.sliding_window,
                         sinks: None,
+                        softcap: vulkan_softcap(sdpa_params),
                     },
                 )?
             {

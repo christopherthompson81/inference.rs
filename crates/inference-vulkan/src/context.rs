@@ -204,7 +204,7 @@ impl Context {
     pub fn prompt_attention_cm2(&self, shape: crate::CacheShape) -> bool {
         self.coop
             .as_ref()
-            .is_some_and(|coop| coop.paged_prefill_cm2(shape).is_some())
+            .is_some_and(|coop| coop.paged_prefill_cm2(shape, false).is_some())
     }
 
     /// Whether QSA's gathered rows run on the matrix cores ([`crate::QsaRowsAttention`]) over caches of `shape`.

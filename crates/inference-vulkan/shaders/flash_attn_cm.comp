@@ -15,6 +15,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "half4.glsl"
 #include "y_half.glsl"
+#include "softcap.glsl"
 
 layout(local_size_x = 128) in;
 
@@ -49,6 +50,8 @@ layout(push_constant) uniform PushConstants {
     uint row_positions;
     // the first position of this piece of the call
     uint first;
+    // a softcap's cap (cap tanh(s / cap) on each scaled score), 0 for none
+    float softcap;
 } pc;
 
 const uint THREADS = 128;
@@ -183,7 +186,7 @@ void main() {
         [[unroll]] for (uint j = 0; j < BC / 2; j++) {
             uint key = p0 + side * (BC / 2) + j;
             bool valid = key < row_end;
-            float score = scores[srow * S_STRIDE + side * (BC / 2) + j] * pc.scale;
+            float score = soft_cap(scores[srow * S_STRIDE + side * (BC / 2) + j] * pc.scale, pc.softcap);
             if (valid && pc.has_mask != 0) {
                 score += mask[pc.m_off + spos * pc.keys + key];
             }

@@ -737,6 +737,13 @@ kernels! {
     paged_prefill_h256: PAGED_PREFILL_H256, ops::PAGED_PREFILL_BINDINGS, ops::PAGED_PREFILL_PUSH_BYTES;
     paged_prefill_h256_f16: PAGED_PREFILL_H256_F16, ops::PAGED_PREFILL_BINDINGS, ops::PAGED_PREFILL_PUSH_BYTES;
     paged_prefill_h256_quant: PAGED_PREFILL_H256_QUANT, ops::PAGED_PREFILL_BINDINGS, ops::PAGED_PREFILL_PUSH_BYTES;
+    // softcap.glsl's capped twins (constant 0 set)
+    paged_prefill_capped: PAGED_PREFILL, ops::PAGED_PREFILL_BINDINGS, ops::PAGED_PREFILL_PUSH_BYTES, 1;
+    paged_prefill_f16_capped: PAGED_PREFILL_F16, ops::PAGED_PREFILL_BINDINGS, ops::PAGED_PREFILL_PUSH_BYTES, 1;
+    paged_prefill_quant_capped: PAGED_PREFILL_QUANT, ops::PAGED_PREFILL_BINDINGS, ops::PAGED_PREFILL_PUSH_BYTES, 1;
+    paged_prefill_h256_capped: PAGED_PREFILL_H256, ops::PAGED_PREFILL_BINDINGS, ops::PAGED_PREFILL_PUSH_BYTES, 1;
+    paged_prefill_h256_f16_capped: PAGED_PREFILL_H256_F16, ops::PAGED_PREFILL_BINDINGS, ops::PAGED_PREFILL_PUSH_BYTES, 1;
+    paged_prefill_h256_quant_capped: PAGED_PREFILL_H256_QUANT, ops::PAGED_PREFILL_BINDINGS, ops::PAGED_PREFILL_PUSH_BYTES, 1;
     paged_decode_quant: PAGED_DECODE_QUANT, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_h256: PAGED_DECODE_H256, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_h256_quant: PAGED_DECODE_H256_QUANT, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
@@ -811,15 +818,22 @@ impl Kernels {
         }
     }
 
-    pub(crate) fn paged_prefill(&self, shape: ops::CacheShape) -> &Pipeline {
+    // `capped`: the softcap build
+    pub(crate) fn paged_prefill(&self, shape: ops::CacheShape, capped: bool) -> &Pipeline {
         let wide = shape.head_size > ops::MAX_PAGED_NARROW_HEAD;
-        match (shape.quant.is_some(), shape.f16, wide) {
-            (true, _, false) => &self.paged_prefill_quant,
-            (true, _, true) => &self.paged_prefill_h256_quant,
-            (false, true, false) => &self.paged_prefill_f16,
-            (false, true, true) => &self.paged_prefill_h256_f16,
-            (false, false, false) => &self.paged_prefill,
-            (false, false, true) => &self.paged_prefill_h256,
+        match (shape.quant.is_some(), shape.f16, wide, capped) {
+            (true, _, false, false) => &self.paged_prefill_quant,
+            (true, _, true, false) => &self.paged_prefill_h256_quant,
+            (false, true, false, false) => &self.paged_prefill_f16,
+            (false, true, true, false) => &self.paged_prefill_h256_f16,
+            (false, false, false, false) => &self.paged_prefill,
+            (false, false, true, false) => &self.paged_prefill_h256,
+            (true, _, false, true) => &self.paged_prefill_quant_capped,
+            (true, _, true, true) => &self.paged_prefill_h256_quant_capped,
+            (false, true, false, true) => &self.paged_prefill_f16_capped,
+            (false, true, true, true) => &self.paged_prefill_h256_f16_capped,
+            (false, false, false, true) => &self.paged_prefill_capped,
+            (false, false, true, true) => &self.paged_prefill_h256_capped,
         }
     }
 
@@ -1061,7 +1075,7 @@ pub(crate) struct CoopKernels {
     moe_gather_f16_f16: Pipeline,
     // prompt attention over f32, f16 and quantized paged caches
     // f32, f16 and quantized caches, then the same for heads past 128
-    paged_prefill: [Pipeline; 9],
+    paged_prefill: [Pipeline; PREFILL_CM_BUILDS],
     // prompt attention over contiguous f32 keys and values
     pub(crate) flash_attn: Pipeline,
     // matmul_f32_tiled's product, its tiles in f16
@@ -1083,7 +1097,7 @@ pub(crate) struct CoopKernels {
     // f16 caches, then quantized ones
     // the f16 and quantized prompt attentions, then QSA's gathered rows over each
     // f16 and quantized prompt builds at 256, QSA's two, then the prompt builds at 512
-    paged_prefill_cm2: Option<[Pipeline; 8]>,
+    paged_prefill_cm2: Option<[Pipeline; CM2_PREFILL_BUILDS]>,
     // by BlockType, where the device has int8 matrix cores (RDNA3's, or NVIDIA's for the types they win there): the
     // prompt matmul on them, and the many-route expert matmul
     mul_mmq_cm: Vec<Option<Pipeline>>,
@@ -1100,6 +1114,12 @@ pub(crate) enum PrefillWidth {
 
 // the matrix-core prompt attention's cache types (f32, f16, quantized), a set for each PrefillWidth
 const PREFILL_CACHE_TYPES: usize = 3;
+// PrefillWidth's variants
+const PREFILL_WIDTHS: usize = 3;
+// a build a width and cache type, and each one's softcap twin
+const PREFILL_CM_BUILDS: usize = 2 * PREFILL_WIDTHS * PREFILL_CACHE_TYPES;
+// six prompt builds (three head sizes, f16 and quantized), QSA's two rows builds, the prompt builds' capped twins
+const CM2_PREFILL_BUILDS: usize = 14;
 // BlockType's variants
 const BLOCK_TYPES: usize = BlockType::IQ3KT as usize + 1;
 // the cm2 kernels' tile (weight rows, and tokens of the prompt matmul), and their K step: a row a whole number of them
@@ -1279,30 +1299,55 @@ impl CoopKernels {
         .map(|(spirv, name)| {
             PipelineSpec::new(spirv, MOE_MMC_BINDINGS, MOE_MMC_PUSH_BYTES, name).subgroup(subgroup)
         });
+        // each build, then its softcap twin (softcap.glsl's constant 0 set)
         let prefill = [
-            (shaders::PAGED_PREFILL_CM, "paged_prefill_cm"),
-            (shaders::PAGED_PREFILL_CM_F16, "paged_prefill_cm_f16"),
-            (shaders::PAGED_PREFILL_CM_QUANT, "paged_prefill_cm_quant"),
-            (shaders::PAGED_PREFILL_CM_WIDE, "paged_prefill_cm_wide"),
+            (
+                shaders::PAGED_PREFILL_CM,
+                "paged_prefill_cm",
+                "paged_prefill_cm_capped",
+            ),
+            (
+                shaders::PAGED_PREFILL_CM_F16,
+                "paged_prefill_cm_f16",
+                "paged_prefill_cm_f16_capped",
+            ),
+            (
+                shaders::PAGED_PREFILL_CM_QUANT,
+                "paged_prefill_cm_quant",
+                "paged_prefill_cm_quant_capped",
+            ),
+            (
+                shaders::PAGED_PREFILL_CM_WIDE,
+                "paged_prefill_cm_wide",
+                "paged_prefill_cm_wide_capped",
+            ),
             (
                 shaders::PAGED_PREFILL_CM_WIDE_F16,
                 "paged_prefill_cm_wide_f16",
+                "paged_prefill_cm_wide_f16_capped",
             ),
             (
                 shaders::PAGED_PREFILL_CM_WIDE_QUANT,
                 "paged_prefill_cm_wide_quant",
+                "paged_prefill_cm_wide_quant_capped",
             ),
-            (shaders::PAGED_PREFILL_CM_H512, "paged_prefill_cm_h512"),
+            (
+                shaders::PAGED_PREFILL_CM_H512,
+                "paged_prefill_cm_h512",
+                "paged_prefill_cm_h512_capped",
+            ),
             (
                 shaders::PAGED_PREFILL_CM_H512_F16,
                 "paged_prefill_cm_h512_f16",
+                "paged_prefill_cm_h512_f16_capped",
             ),
             (
                 shaders::PAGED_PREFILL_CM_H512_QUANT,
                 "paged_prefill_cm_h512_quant",
+                "paged_prefill_cm_h512_quant_capped",
             ),
-        ]
-        .map(|(spirv, name)| {
+        ];
+        let prefill_spec = |spirv, name| {
             PipelineSpec::new(
                 spirv,
                 ops::PAGED_PREFILL_BINDINGS,
@@ -1310,7 +1355,11 @@ impl CoopKernels {
                 name,
             )
             .subgroup(subgroup)
-        });
+        };
+        let prefill = prefill
+            .map(|(spirv, name, _)| prefill_spec(spirv, name))
+            .into_iter()
+            .chain(prefill.map(|(spirv, _, capped)| prefill_spec(spirv, capped).constant(1)));
         let cm2_spec =
             |(spirv, name)| PipelineSpec::new(spirv, MOE_CM2_BINDINGS, MOE_CM2_PUSH_BYTES, name);
         let mul_mm_cm2_types = [
@@ -1869,13 +1918,50 @@ impl CoopKernels {
                     name,
                 ));
             }
+            // the prompt builds' softcap twins (softcap.glsl's constant 0 set)
+            for (spirv, name) in [
+                (shaders::PAGED_PREFILL_CM2, "paged_prefill_cm2_capped"),
+                (
+                    shaders::PAGED_PREFILL_CM2_QUANT,
+                    "paged_prefill_cm2_quant_capped",
+                ),
+                (
+                    shaders::PAGED_PREFILL_CM2_H512,
+                    "paged_prefill_cm2_h512_capped",
+                ),
+                (
+                    shaders::PAGED_PREFILL_CM2_H512_QUANT,
+                    "paged_prefill_cm2_h512_quant_capped",
+                ),
+                (
+                    shaders::PAGED_PREFILL_CM2_H128,
+                    "paged_prefill_cm2_h128_capped",
+                ),
+                (
+                    shaders::PAGED_PREFILL_CM2_H128_QUANT,
+                    "paged_prefill_cm2_h128_quant_capped",
+                ),
+            ] {
+                specs.push(
+                    PipelineSpec::new(
+                        spirv,
+                        ops::PAGED_PREFILL_BINDINGS,
+                        ops::PAGED_PREFILL_PUSH_BYTES,
+                        name,
+                    )
+                    .constant(1),
+                );
+            }
         }
         let mut built = cache.build_all(device, &specs)?.into_iter();
         let mut take = |n: usize| built.by_ref().take(n).collect::<Vec<_>>();
         let mul_mmc = take(BLOCK_TYPES);
         let mul_mmcl = take(BLOCK_TYPES);
         let moe_mmc = take(BLOCK_TYPES);
-        let paged_prefill: [Pipeline; 9] = take(9).try_into().ok().expect("nine prefill pipelines");
+        let paged_prefill: [Pipeline; PREFILL_CM_BUILDS] = take(PREFILL_CM_BUILDS)
+            .try_into()
+            .ok()
+            .expect("the prefill pipelines and their capped twins");
         let [flash_attn]: [Pipeline; 1] = take(1).try_into().ok().expect("one attention pipeline");
         let [matmul_f32, matmul_f32_bh, matmul_bf16_cm, matmul_f16_cm]: [Pipeline; 4] =
             take(4).try_into().ok().expect("four matmul pipelines");
@@ -1933,11 +2019,11 @@ impl CoopKernels {
                 moe_mm_cm2[ty as usize] = Some(take(4).try_into().ok().expect("four tile widths"));
             }
         }
-        let paged_prefill_cm2: Option<[Pipeline; 8]> = cm2.then(|| {
-            take(8)
+        let paged_prefill_cm2: Option<[Pipeline; CM2_PREFILL_BUILDS]> = cm2.then(|| {
+            take(CM2_PREFILL_BUILDS)
                 .try_into()
                 .ok()
-                .expect("eight cm2 prefill pipelines")
+                .expect("the cm2 prefill pipelines, QSA's rows and the capped twins")
         });
         Ok(Self {
             mul_mmc,
@@ -2004,8 +2090,13 @@ impl CoopKernels {
     }
 
     /// Prompt attention over `shape`'s cache on matrix cores, where this device runs it, for heads of `width`.
-    pub(crate) fn paged_prefill(&self, shape: ops::CacheShape, width: PrefillWidth) -> &Pipeline {
-        let at = width as usize * PREFILL_CACHE_TYPES;
+    pub(crate) fn paged_prefill(
+        &self,
+        shape: ops::CacheShape,
+        width: PrefillWidth,
+        capped: bool,
+    ) -> &Pipeline {
+        let at = (usize::from(capped) * PREFILL_WIDTHS + width as usize) * PREFILL_CACHE_TYPES;
         let [f32, f16, quant] = [0, 1, 2].map(|i| &self.paged_prefill[at + i]);
         if shape.quant.is_some() {
             quant
@@ -2021,11 +2112,41 @@ impl CoopKernels {
         self.paged_prefill_cm2.is_some()
     }
 
-    /// The cm2 prompt attention for an f16 or quantized cache of `shape` (heads of 128, 256 or 512), and its (row, head)
-    /// pairs a workgroup.
-    pub(crate) fn paged_prefill_cm2(&self, shape: ops::CacheShape) -> Option<(&Pipeline, usize)> {
-        let [f16, quant, _, _, f16_512, quant_512, f16_128, quant_128] =
-            self.paged_prefill_cm2.as_ref()?;
+    /// The cm2 prompt attention for an f16 or quantized cache of `shape` (heads of 128, 256 or 512), its softcap twin
+    /// where `capped`, and its (row, head) pairs a workgroup.
+    pub(crate) fn paged_prefill_cm2(
+        &self,
+        shape: ops::CacheShape,
+        capped: bool,
+    ) -> Option<(&Pipeline, usize)> {
+        let [
+            f16,
+            quant,
+            _,
+            _,
+            f16_512,
+            quant_512,
+            f16_128,
+            quant_128,
+            c_f16,
+            c_quant,
+            c_f16_512,
+            c_quant_512,
+            c_f16_128,
+            c_quant_128,
+        ] = self.paged_prefill_cm2.as_ref()?;
+        let [f16, quant, f16_512, quant_512, f16_128, quant_128] = if capped {
+            [
+                c_f16,
+                c_quant,
+                c_f16_512,
+                c_quant_512,
+                c_f16_128,
+                c_quant_128,
+            ]
+        } else {
+            [f16, quant, f16_512, quant_512, f16_128, quant_128]
+        };
         let (f16, quant, rows) = match shape.head_size {
             ops::PREFILL_CM2_NARROW_HEAD => (f16_128, quant_128, ops::PREFILL_CM2_ROWS),
             ops::PREFILL_CM2_HEAD => (f16, quant, ops::PREFILL_CM2_ROWS),
@@ -7488,12 +7609,22 @@ mod tests {
         ))
     }
 
-    // the worst error of an attention row's `got` against its f64 softmax over `rows` (key, value), as a share of the
-    // weighted absolute values it sums (NaN as infinite)
-    fn attention_error(q: &[f32], scale: f32, rows: &[(Vec<f32>, Vec<f32>)], got: &[f32]) -> f64 {
+    // a softcap that bends the test caches' scaled scores (within ~0.5) by a tenth: Gemma's 50 would leave them be
+    const TEST_SOFTCAP: f32 = 0.5;
+
+    // the worst error of an attention row's `got` against its f64 softmax over `rows` (key, value), each scaled score
+    // capped by `softcap` where given, as a share of the weighted absolute values it sums (NaN as infinite)
+    fn attention_error(
+        q: &[f32],
+        scale: f32,
+        softcap: Option<f32>,
+        rows: &[(Vec<f32>, Vec<f32>)],
+        got: &[f32],
+    ) -> f64 {
+        let cap = |s: f64| softcap.map_or(s, |c| f64::from(c) * (s / f64::from(c)).tanh());
         let scores: Vec<f64> = rows
             .iter()
-            .map(|(k, _)| f64::from(scale) * dot(k, q).0)
+            .map(|(k, _)| cap(f64::from(scale) * dot(k, q).0))
             .collect();
         let top = scores.iter().copied().fold(f64::MIN, f64::max);
         let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
@@ -7587,7 +7718,9 @@ mod tests {
                         context.device(),
                         LENS.len() * heads * head * 4,
                     )?);
-                    for window in [None, Some(100)] {
+                    for (window, softcap) in
+                        [(None, None), (Some(100), None), (None, Some(TEST_SOFTCAP))]
+                    {
                         for chunk in [None, Some(16), Some(32), Some(64), Some(128)] {
                             let op = crate::PagedDecode {
                                 sinks: None,
@@ -7606,6 +7739,7 @@ mod tests {
                                 partials: &partials,
                                 out: &out,
                                 half: None,
+                                softcap,
                             };
                             let mut build = "";
                             let run = context.submit(|r| {
@@ -7634,7 +7768,8 @@ mod tests {
                                         .map(|p| (row(&keys, p), row(&values, p)))
                                         .collect();
                                     let got = &got[(seq * heads + h) * head..][..head];
-                                    worst = worst.max(attention_error(qh, scale, &rows, got));
+                                    worst =
+                                        worst.max(attention_error(qh, scale, softcap, &rows, got));
                                 }
                             }
                             let tolerance = if head == 512 {
@@ -7645,7 +7780,7 @@ mod tests {
                             if worst > tolerance {
                                 differing.push(format!(
                                     "{build} (f16 {f16}, quant {quant:?}, head {head}, group {group}, window \
-                                     {window:?}, chunk {chunk:?}): error {worst:.3e}"
+                                     {window:?}, softcap {softcap:?}, chunk {chunk:?}): error {worst:.3e}"
                                 ));
                             }
                         }
@@ -7712,7 +7847,12 @@ mod tests {
                 builds.extend(coop.paged_prefill.iter().map(Pipeline::name));
                 // the cm2 set's third and fourth builds are QSA's gathered rows
                 if let Some(cm2) = &coop.paged_prefill_cm2 {
-                    builds.extend([0, 1, 4, 5, 6, 7].map(|i| cm2[i].name()));
+                    builds.extend(
+                        cm2.iter()
+                            .enumerate()
+                            .filter(|(i, _)| ![2, 3].contains(i))
+                            .map(|(_, p)| p.name()),
+                    );
                 }
             }
             let tables = Arc::new(Buffer::with_bytes(context.device(), &u32_bytes(&table))?);
@@ -7758,7 +7898,9 @@ mod tests {
                         let count = ROWS * heads * head;
                         let out = Arc::new(Buffer::new(context.device(), count * 4)?);
                         let out16 = Arc::new(Buffer::new(context.device(), count * 2)?);
-                        for window in [None, Some(100)] {
+                        for (window, softcap) in
+                            [(None, None), (Some(100), None), (None, Some(TEST_SOFTCAP))]
+                        {
                             let op = crate::PagedPrefill {
                                 shape,
                                 window,
@@ -7775,15 +7917,16 @@ mod tests {
                                 keep: None,
                                 half: None,
                                 sinks: None,
+                                softcap,
                             };
                             // the op's build, then a KHR matrix-core one in place of a cm2 one (other GPUs take it)
                             let khr = context.submit(|r| {
                                 let cm2 = context
                                     .coop
                                     .as_deref()
-                                    .and_then(|coop| coop.paged_prefill_cm2(shape));
+                                    .and_then(|coop| coop.paged_prefill_cm2(shape, false));
                                 Ok(cm2
-                                    .and(r.prefill_cm(shape, group))
+                                    .and(r.prefill_cm(shape, group, softcap.is_some()))
                                     .map(|(p, rows)| (p.name(), rows)))
                             })?;
                             // the recorder's borrow ends with the submit: the build again by name
@@ -7795,7 +7938,10 @@ mod tests {
                             for variant in [None].into_iter().chain(khr.map(Some)) {
                                 let mut build = "";
                                 let run = context.submit(|r| {
-                                    build = r.prefill_build(shape, group, variant).0.name();
+                                    build = r
+                                        .prefill_build(shape, group, variant, softcap.is_some())
+                                        .0
+                                        .name();
                                     r.paged_prefill_on(&op, variant)
                                 });
                                 // a shape no build of this context takes
@@ -7824,6 +7970,7 @@ mod tests {
                                         worst = worst.max(attention_error(
                                             &qv[at..][..head],
                                             scale,
+                                            softcap,
                                             &rows,
                                             &got[at..][..head],
                                         ));
@@ -7832,7 +7979,7 @@ mod tests {
                                 if worst > TOLERANCE {
                                     differing.push(format!(
                                     "{build} (f16 {f16}, quant {quant:?}, head {head}, group {group}, window \
-                                     {window:?}): error {worst:.3e}"
+                                     {window:?}, softcap {softcap:?}): error {worst:.3e}"
                                 ));
                                 }
                                 let (half, q16) = if total % 2 == 0 {
@@ -7856,7 +8003,7 @@ mod tests {
                                 {
                                     differing.push(format!(
                                         "{build} {half:?} (f16 {f16}, quant {quant:?}, head {head}, group {group}, \
-                                         window {window:?}): value {i} not the f32 output rounded"
+                                         window {window:?}, softcap {softcap:?}): value {i} not the f32 output rounded"
                                     ));
                                 }
                             }
@@ -9277,6 +9424,7 @@ mod tests {
                         partials: &partials,
                         out: &out,
                         half: None,
+                        softcap: None,
                     };
                     context.submit(|r| r.paged_decode_at(&op, chunk, None))?;
                     outs.push(out.read_f32()?);
@@ -9439,6 +9587,7 @@ mod tests {
             partials: &partials,
             out: &out,
             half: None,
+            softcap: None,
         };
         for build in [
             &context.kernels.paged_decode_stream_c32_f16,
@@ -9539,6 +9688,7 @@ mod tests {
                     partials: &partials,
                     out: &out,
                     half: None,
+                    softcap: None,
                 };
                 for chunk in [
                     Some(128),
@@ -9655,6 +9805,7 @@ mod tests {
                     partials: &partials,
                     out: &out,
                     half: None,
+                    softcap: None,
                 };
                 let (op, context) = (&op, &context);
                 let mut variants = vec![
@@ -9747,6 +9898,7 @@ mod tests {
                     keep: None,
                     half: None,
                     sinks: None,
+                    softcap: None,
                 };
                 let sample = bench.sample(WARMUP, REPS, &mut |raw, _| {
                     context.wrap(raw).paged_prefill(&op)
@@ -9795,6 +9947,7 @@ mod tests {
                     partials: &partials,
                     out: &out,
                     half: None,
+                    softcap: None,
                 };
                 let sample = bench.sample(WARMUP, REPS, &mut |raw, _| {
                     context.wrap(raw).paged_decode(&op)
@@ -9938,6 +10091,7 @@ mod tests {
                 keep: None,
                 half: None,
                 sinks: None,
+                softcap: None,
             };
             context.record(|r| r.paged_prefill(&op))?;
             context.synchronize()?;

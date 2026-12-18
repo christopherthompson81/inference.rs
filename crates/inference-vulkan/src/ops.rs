@@ -3555,15 +3555,15 @@ pub(crate) const PAGED_WRITE_BINDINGS: usize = 5;
 pub(crate) const PAGED_WRITE_PUSH_BYTES: u32 = 8 * 4;
 pub(crate) const PAGED_WRITE_QUANT_PUSH_BYTES: u32 = 9 * 4;
 pub(crate) const PAGED_DECODE_BINDINGS: usize = 6;
-pub(crate) const PAGED_DECODE_PUSH_BYTES: u32 = 15 * 4;
+pub(crate) const PAGED_DECODE_PUSH_BYTES: u32 = 16 * 4;
 pub(crate) const GATED_RMSNORM_BINDINGS: usize = 4;
 pub(crate) const GATED_RMSNORM_PUSH_BYTES: u32 = 8 * 4;
 pub(crate) const PAGED_PREFILL_BINDINGS: usize = 6;
-pub(crate) const PAGED_PREFILL_PUSH_BYTES: u32 = 16 * 4;
+pub(crate) const PAGED_PREFILL_PUSH_BYTES: u32 = 17 * 4;
 pub(crate) const KV_DEQUANT_BINDINGS: usize = 5;
 pub(crate) const KV_DEQUANT_PUSH_BYTES: u32 = 7 * 4;
 pub(crate) const QSA_ROWS_BINDINGS: usize = 7;
-pub(crate) const QSA_ROWS_PUSH_BYTES: u32 = 16 * 4;
+pub(crate) const QSA_ROWS_PUSH_BYTES: u32 = 17 * 4;
 // a QSA row's query heads a kv head: one matrix's rows (qsa_rows_cm2.comp's BR)
 const QSA_ROWS_MAX_GROUP: usize = 16;
 pub(crate) const HADAMARD_BINDINGS: usize = 2;
@@ -3798,6 +3798,8 @@ pub struct PagedPrefill<'a> {
     /// `q` and `out` as this 16-bit float, or f32.
     pub half: Option<Half>,
     pub sinks: Option<Sinks<'a>>,
+    /// softcap.glsl's cap on each scaled score
+    pub softcap: Option<f32>,
 }
 
 /// A sink score a query head (f32, or this 16-bit float): one more score each head's softmax takes, with a zero value.
@@ -3805,6 +3807,11 @@ pub struct PagedPrefill<'a> {
 pub struct Sinks<'a> {
     pub scores: At<'a>,
     pub half: Option<Half>,
+}
+
+// softcap.glsl's push word: the cap, 0 for none
+fn cap_bytes(softcap: Option<f32>) -> [u8; 4] {
+    softcap.unwrap_or(0.0).to_bits().to_le_bytes()
 }
 
 // paged_decode_reduce's sink binding and its `sinks` and `sink_off` words (`fallback` bound where there are none)
@@ -3907,6 +3914,8 @@ pub struct PagedDecode<'a> {
     /// `q` and `out` as this 16-bit float (over an f16 or NVFP4 cache), or f32.
     pub half: Option<Half>,
     pub sinks: Option<Sinks<'a>>,
+    /// softcap.glsl's cap on each scaled score
+    pub softcap: Option<f32>,
 }
 
 /// A paged decode's build and geometry ([`Recorder::decode_plan`]).
@@ -4155,6 +4164,7 @@ impl Recorder<'_> {
             None => (op.partials, 0, 0),
         };
         bytes.extend(words(&[op.window.unwrap_or(0), keep_words, keep_off])?);
+        bytes.extend(cap_bytes(op.softcap));
         let buffers = [
             op.q.0,
             op.key_cache,
@@ -4171,7 +4181,7 @@ impl Recorder<'_> {
             .context
             .coop
             .as_ref()
-            .and_then(|coop| coop.paged_prefill_cm2(s))
+            .and_then(|coop| coop.paged_prefill_cm2(s, false))
             .map(|shipped| variant.unwrap_or(shipped));
         // the kernel and the prompt rows a workgroup takes
         if let Some(coop) = self.context.coop.as_ref() {
@@ -4185,7 +4195,7 @@ impl Recorder<'_> {
                     ) => "cm2 prompt attention reads f16 or quantized caches, not f32".to_string(),
                     (head, ..) => format!("cm2 prompt attention has no build for head {head}"),
                 });
-            } else if cm2.is_none() && self.prefill_cm(s, group).is_none() {
+            } else if cm2.is_none() && self.prefill_cm(s, group, false).is_none() {
                 self.profile_fallback(|| {
                     format!(
                         "cm prompt attention has no build for head {} at group {group}",
@@ -4194,7 +4204,8 @@ impl Recorder<'_> {
                 });
             }
         }
-        let (pipeline, workgroup_rows) = self.prefill_build(s, group, variant);
+        let (pipeline, workgroup_rows) =
+            self.prefill_build(s, group, variant, op.softcap.is_some());
         self.profile_attention(
             s,
             (op.heads, op.window),
@@ -4328,6 +4339,7 @@ impl Recorder<'_> {
         ])?);
         bytes.extend(words(&s.bits())?);
         bytes.extend(words(&[op.cells.1, op.width, op.kept.1])?);
+        bytes.extend(cap_bytes(None));
         let buffers = [
             op.q.0,
             op.key_cache,
@@ -4372,29 +4384,32 @@ impl Recorder<'_> {
 
     // the matrix-core prompt attention and its query rows a workgroup, for heads it tiles (multiples of 16 to 128, to
     // 256 at half the rows, or 512 at a quarter) and groups within those rows
-    // the prompt attention's build for `s` at `group` query heads a kv head (`variant` in place of a cm2 one), and the
-    // prompt rows a workgroup takes: the one place that picks it, for the op and the test running every build
+    // the prompt attention's build for `s` at `group` query heads a kv head (`variant` in place of a cm2 one, its
+    // softcap twin where `capped`), and the prompt rows a workgroup takes: the one place that picks it, for the op and
+    // the test running every build
     pub(crate) fn prefill_build<'p>(
         &'p self,
         s: CacheShape,
         group: usize,
         variant: Option<(&'p crate::kit::Pipeline, usize)>,
+        capped: bool,
     ) -> (&'p crate::kit::Pipeline, usize) {
         let cm2 = self
             .context
             .coop
             .as_ref()
-            .and_then(|coop| coop.paged_prefill_cm2(s))
+            .and_then(|coop| coop.paged_prefill_cm2(s, capped))
             .map(|shipped| variant.unwrap_or(shipped));
         match cm2 {
             Some((pipeline, cm2_rows)) => (pipeline, (cm2_rows / group).max(1)),
-            None => match self.prefill_cm(s, group) {
+            None => match self.prefill_cm(s, group, capped) {
                 Some((pipeline, rows)) => (pipeline, (rows / group).max(1)),
                 // the wide build holds a (row, head) in four threads, half the narrow one's rows a workgroup
-                None if s.head_size > MAX_PAGED_NARROW_HEAD => {
-                    (self.context.kernels.paged_prefill(s), PREFILL_ROWS / 2)
-                }
-                None => (self.context.kernels.paged_prefill(s), PREFILL_ROWS),
+                None if s.head_size > MAX_PAGED_NARROW_HEAD => (
+                    self.context.kernels.paged_prefill(s, capped),
+                    PREFILL_ROWS / 2,
+                ),
+                None => (self.context.kernels.paged_prefill(s, capped), PREFILL_ROWS),
             },
         }
     }
@@ -4403,8 +4418,9 @@ impl Recorder<'_> {
         &self,
         s: CacheShape,
         group: usize,
+        capped: bool,
     ) -> Option<(&crate::kit::Pipeline, usize)> {
-        self.context.prefill_cm(s, group)
+        self.context.prefill_cm(s, group, capped)
     }
 }
 
@@ -4422,7 +4438,7 @@ impl crate::Context {
         let past_scalar = s.head_size > MAX_PAGED_WIDE_HEAD;
         s.head_size != 0
             && !(past_scalar
-                && (s.head_size != PAGED_HEAD_512 || self.prefill_cm(s, group).is_none()))
+                && (s.head_size != PAGED_HEAD_512 || self.prefill_cm(s, group, false).is_none()))
             && s.head_size.is_multiple_of(lanes * PAGED_X)
             && s.readable()
             && s.kv_heads != 0
@@ -4436,6 +4452,7 @@ impl crate::Context {
         &self,
         s: CacheShape,
         group: usize,
+        capped: bool,
     ) -> Option<(&crate::kit::Pipeline, usize)> {
         use crate::kernels::PrefillWidth as W;
         let (width, rows) = match s.head_size {
@@ -4447,7 +4464,7 @@ impl crate::Context {
         if !s.head_size.is_multiple_of(PREFILL_CM_HEAD_STEP) || group > rows {
             return None;
         }
-        Some((self.coop.as_ref()?.paged_prefill(s, width), rows))
+        Some((self.coop.as_ref()?.paged_prefill(s, width, capped), rows))
     }
 }
 
@@ -4672,6 +4689,7 @@ impl Recorder<'_> {
                 head_splits,
                 half_type(op.half),
             ])?);
+            bytes.extend(cap_bytes(op.softcap));
             if let Some(reason) = &stream_rejection {
                 self.profile_fallback(|| reason.clone());
             }
@@ -4732,8 +4750,8 @@ impl Recorder<'_> {
 }
 
 pub(crate) const FLASH_BINDINGS: usize = 5;
-pub(crate) const FLASH_PUSH_BYTES: u32 = 16 * 4;
-pub(crate) const FLASH_SPLIT_PUSH_BYTES: u32 = 14 * 4;
+pub(crate) const FLASH_PUSH_BYTES: u32 = 17 * 4;
+pub(crate) const FLASH_SPLIT_PUSH_BYTES: u32 = 15 * 4;
 // flash_decode_split: the query vec4s and heads a workgroup holds, the workgroups a call aims for (its chunks sized to
 // fill them), and the step a chunk's keys are counted in
 const FLASH_SPLIT_Q4: usize = 512;
@@ -4791,6 +4809,8 @@ pub struct FlashAttn<'a> {
     pub half: Option<crate::Half>,
     /// a decode's only (its split's reduce takes them)
     pub sinks: Option<Sinks<'a>>,
+    /// softcap.glsl's cap on each scaled score
+    pub softcap: Option<f32>,
 }
 
 impl FlashAttn<'_> {
@@ -4902,6 +4922,7 @@ impl Recorder<'_> {
             slice,
             group / slice,
         ])?);
+        bytes.extend(cap_bytes(op.softcap));
         // without a mask the queries stand in for its binding, never read
         let mask = op.mask.map_or(op.q.0, |m| m.0);
         let kernels = &self.context.kernels;
@@ -5040,6 +5061,7 @@ impl Recorder<'_> {
             row_positions,
             op.first,
         ])?);
+        bytes.extend(cap_bytes(op.softcap));
         // without a mask the queries stand in for its binding, never read
         let mask = op.mask.map_or(op.q.0, |m| m.0);
         let buffers = [op.q.0, op.k.0, op.v.0, mask, op.out];

@@ -193,3 +193,46 @@ cm2), still 2.4-4x CUDA. Probe: the reduce reading f16 sinks as bf16 fails the o
 
 **Implies:** commit sinks. Next: softcap in the prompt and decode kernels (10x and 6-13x CUDA), bidirectional through
 the paged prompt kernels, and the head-64 prompt build (sinks prompt 2.4-4x CUDA).
+
+## Run 7 - 2026-12-18 00:14
+
+**Question:** with softcap in the fused prompt and decode kernels, how far does the softcap row close on CUDA, and what
+does carrying a cap cost attention that has none?
+
+**Change:** `softcap.glsl`'s `soft_cap` (cap tanh(s / cap) on a scaled score, masked scores left, the tanh argument
+clamped at 15) in every paged prompt, paged decode, split decode and flash kernel, a push word each (0 for none).
+`softcap: Option<f32>` on `inference_vulkan::{PagedPrefill, PagedDecode, FlashAttn}` and the tensor layer's
+`FlashAttn`, `PagedPrefill`, `PagedPromptAttn`, `PagedDecode`. inference-nn sends a softcap (other than 1.0) through
+`vulkan_flash_attn`, `vulkan_sinks_attn` and the paged prompt instead of declining it; `vulkan_paged_prefill`'s "plain"
+no longer excludes it; inference-paged-attn's Vulkan decode and the gathered QSA decode take it.
+
+**Raw findings:**
+
+- First cut put the cap inside cm2's `mask_score` (a per-element callback): the same-session A/B (master shaders vs
+  these, `INFERENCE_OP_MATRIX_SPEED_TABLE` both ways) had plain prompt kernels slower with no cap at all:
+  `paged_prefill_cm2_h128` 1,019-1,051 -> 1,080-1,122 us, `paged_prefill_cm2` 1,131-1,142 -> 1,163-1,188,
+  `paged_prefill_cm_f16` 2,453-2,485 -> 2,620-2,634. Moving the cap to its own loop under a uniform `pc.softcap > 0`
+  branch helped head 256 but not the rest.
+- `attention_against_its_bounds` (the kit bench, master vs runtime check): GQA head 128 512 rows over 16K 3.27 ->
+  4.99 ms, over 32K 6.32 -> 9.65 ms (+52%). Register counts (`print_pipeline_statistics`) barely moved (cm2_h128
+  214 -> 215, same allocation step), so not occupancy. Decode builds flat (stream, split: 0.99-1.015).
+- Odd one: the runtime-check build made Gemma 4 full (cm2_h512) 10% faster than master (3.81 -> 3.46 ms at 4K, 31.02
+  -> 28.06 at 32K). Not kept (the twins below are master's code); a lead for the h512 build.
+- Fix: the prompt builds compile the cap only in softcap twins (`SOFTCAP_SPECIALIZED`, constant 0 `CAPPED`): 21 twins
+  (`paged_prefill*_capped`, `paged_prefill_cm*_capped`, `paged_prefill_cm2*_capped`), picked where the op has a cap.
+  Decode keeps the runtime check. After: the bench back to master (head 128 at 16K 3.26 ms, h512 0.98, Qwen4 0.97);
+  the speed column's 486 non-softcap rows median 1.000 against master shaders.
+- Softcap rows (us, f32 / bf16 / f16): prompt 10,312 / 11,236 / 11,169 -> 2,262 / 2,220 / 2,218 (CUDA 1,609 / 1,070 /
+  1,281); decode 310 / 621 / 625 -> 98.6 / 68.2 / 67.6 (CUDA 124 / 47.8 / 51.9). Prompt is 78-79%
+  `paged_prefill_cm2_capped`.
+- Op matrix: `attn_softcap_prompt_d256_g4` and `attn_softcap_decode_d256_g4` bf16/f16 closed (no widening).
+- Tests: the decode and prompt build tests run every build with a cap (0.5, which bends their ~0.5 scores a tenth) as
+  well, against an f64 reference that caps; `fused_vulkan_attention_matches_its_definition` adds a cap of 2. Probes:
+  `soft_cap` returning the score uncapped failed every decode and prompt build with the cap and none without, and the
+  fused test (1.575 vs 1.542); skipping the cap in the twins failed all 21 twins and nothing else.
+- Bug on the way: the QSA rows push gained the cap word but `QSA_ROWS_PUSH_BYTES` stayed 16 words; the kit's push-size
+  assert caught it in the Qwen4 tiny tests and `vulkan_qsa_rows_attend_their_kept_cells`.
+
+**Implies:** commit softcap. The softcap prompt is still 1.4-2.1x CUDA (the cm2 build's tile, not the cap), and the
+16-bit softcap decode 1.3-1.4x. The AMD lists need the four softcap rows closed on the 780M. Next: bidirectional through
+the paged prompt kernels, then the head-64 prompt build.
