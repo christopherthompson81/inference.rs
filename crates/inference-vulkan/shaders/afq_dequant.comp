@@ -1,0 +1,97 @@
+#version 450
+// An AFQ weight (rows of `inner` codes, `bits` each, packed little-endian into u32 words, a code may straddle two) as
+// bias + code * scale with a scale and bias a group of `group` codes, as the CPU's dequantizer: the value in f32 and
+// rounded to the scales' type, then to the output's. A thread four values of one group.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
+
+layout(local_size_x = 256) in;
+
+const uint TYPE_F32 = 0;
+const uint TYPE_BF16 = 1;
+const uint TYPE_F16 = 2;
+const uint TYPE_BITS = 2;
+const uint TYPE_MASK = 3;
+
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer S { float s[]; };
+layout(std430, binding = 1) readonly buffer S16 { uint16_t s16[]; };
+layout(std430, binding = 2) readonly buffer B { float b[]; };
+layout(std430, binding = 2) readonly buffer B16 { uint16_t b16[]; };
+layout(std430, binding = 3) writeonly buffer Out { uint o[]; };
+
+layout(push_constant) uniform PushConstants {
+    // every row's codes
+    uint n;
+    uint inner;
+    // a row's words
+    uint packed_row;
+    uint group;
+    uint bits;
+    // the codes' start in words, the scales', biases' and output's in elements (the output's even for 16 bits)
+    uint w_base;
+    uint s_base;
+    uint b_base;
+    uint o_base;
+    // the output's type, and the scales' and biases' TYPE_BITS above it
+    uint types;
+} pc;
+
+float widen(uint h, uint type) {
+    return type == TYPE_F16 ? unpackHalf2x16(h).x : bf16_bits_to_f32(h);
+}
+
+uint narrow(float v, uint type) {
+    return type == TYPE_F16 ? f32_to_f16_bits(v) : f32_to_bf16_bits(v);
+}
+
+float param(uint i, uint type, bool scale) {
+    if (type == TYPE_F32) {
+        return scale ? s[pc.s_base + i] : b[pc.b_base + i];
+    }
+    return widen(uint(scale ? s16[pc.s_base + i] : b16[pc.b_base + i]), type);
+}
+
+uint code(uint word0, uint j) {
+    uint bit = j * pc.bits;
+    uint at = word0 + bit / 32;
+    uint shift = bit % 32;
+    uint mask = (1u << pc.bits) - 1u;
+    uint q = (w[at] >> shift) & mask;
+    if (shift + pc.bits > 32) {
+        q |= (w[at + 1] << (32 - shift)) & mask;
+    }
+    return q;
+}
+
+void main() {
+    uint t = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256 + gl_LocalInvocationID.x;
+    uint first = t * 4;
+    if (first >= pc.n) {
+        return;
+    }
+    uint out_type = pc.types & TYPE_MASK;
+    uint param_type = (pc.types >> TYPE_BITS) & TYPE_MASK;
+    uint row = first / pc.inner;
+    uint j = first % pc.inner;
+    uint g = row * (pc.inner / pc.group) + j / pc.group;
+    float scale = param(g, param_type, true);
+    float bias = param(g, param_type, false);
+    uint word0 = pc.w_base + row * pc.packed_row;
+    vec4 v;
+    for (uint i = 0; i < 4; i++) {
+        precise float level = float(code(word0, j + i)) * scale;
+        precise float value = bias + level;
+        v[i] = param_type == TYPE_F32 ? value : widen(narrow(value, param_type), param_type);
+    }
+    uint at = pc.o_base + first;
+    if (out_type == TYPE_F32) {
+        for (uint i = 0; i < 4; i++) {
+            o[at + i] = floatBitsToUint(v[i]);
+        }
+    } else {
+        o[at / 2] = narrow(v.x, out_type) | (narrow(v.y, out_type) << 16);
+        o[at / 2 + 1] = narrow(v.z, out_type) | (narrow(v.w, out_type) << 16);
+    }
+}

@@ -54,6 +54,12 @@ fn callers() -> String {
         .join("\n")
 }
 
+/// Counts the process's Vulkan dispatches by kernel name from now on: a test's proof its kernel ran.
+#[cfg(feature = "vulkan")]
+pub fn count_dispatches() -> inference_vulkan::kit::DispatchCount {
+    inference_vulkan::kit::count_dispatches()
+}
+
 /// The host round trips so far, by op and input dtype: each is a missing Vulkan kernel for that input.
 pub fn cpu_fallbacks() -> Vec<CpuFallback> {
     let counts = CPU_FALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1200,6 +1206,25 @@ pub fn linear_half_weight(x: &Tensor, weight: &Tensor) -> Result<Option<Tensor>>
     #[cfg(not(feature = "vulkan"))]
     {
         let _ = (x, weight);
+        Ok(None)
+    }
+}
+
+/// An AFQ weight (u32 words of `bits`-bit codes, `(.., rows, words)`) as `bias + code * scale` with a scale and bias
+/// (`(.., rows, groups)`, f32, bf16 or f16) a `group` codes, `(.., rows, inner)` as `dtype` (f32, bf16 or f16) on the
+/// device; `None` where the kernel does not take the shapes.
+pub fn afq_dequantize(
+    w_q: &Tensor,
+    scales: &Tensor,
+    biases: &Tensor,
+    (group, bits): (usize, usize),
+    dtype: crate::DType,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::afq_dequantize(w_q, scales, biases, (group, bits), dtype);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (w_q, scales, biases, group, bits, dtype);
         Ok(None)
     }
 }
