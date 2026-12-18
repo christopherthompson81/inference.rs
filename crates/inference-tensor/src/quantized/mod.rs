@@ -321,7 +321,7 @@ impl QVulkanStorage {
         };
         let (n, k) = shape.dims2()?;
         let dims = l.shape().dims();
-        if !matches!(xs.dtype(), DType::F32 | DType::BF16)
+        if !matches!(xs.dtype(), DType::F32 | DType::BF16 | DType::F16)
             || !l.is_contiguous()
             || dims.last() != Some(&k)
         {

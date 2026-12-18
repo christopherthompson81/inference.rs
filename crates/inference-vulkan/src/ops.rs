@@ -3067,8 +3067,8 @@ pub struct MoeMatVec<'a> {
     pub keep: bool,
     /// a second stack routes at or past its `base` read (a decode's few routes only)
     pub host: Option<MoeHostStack<'a>>,
-    /// x holds bf16 (y stays f32)
-    pub x_bf16: bool,
+    /// x holds 16-bit floats of this format (y stays f32)
+    pub x_half: Option<Half>,
 }
 
 /// An offloaded layer's host experts beside its cache: route `base + e` reads expert `e` of `weights`.
@@ -3182,7 +3182,7 @@ impl Recorder<'_> {
                 op.cols,
                 op.scratch,
                 false,
-                op.x_bf16,
+                op.x_half,
             )?;
             return self.moe_mm(op, s_off, expert_bytes);
         }
@@ -3192,7 +3192,7 @@ impl Recorder<'_> {
             op.cols,
             op.scratch,
             false,
-            op.x_bf16,
+            op.x_half,
         )?;
         if op.slots > MAX_GROUPS_X {
             return Err(Error::Invalid(format!("{} expert routes", op.slots)));
@@ -3305,7 +3305,13 @@ impl Recorder<'_> {
         self.fill_range(op.scratch.buffer, pad_at, pad, 0);
         let pairs = (op.slots * op.cols / 2).div_ceil(crate::kernels::CONVERT_THREADS);
         let pairs_x = grid_x(pairs);
-        coop.moe_gather_from(op.x_bf16).dispatch(
+        let gather = coop.moe_gather_from(op.x_half).ok_or_else(|| {
+            Error::Invalid(format!(
+                "an expert prompt matmul over {:?} activations",
+                op.x_half
+            ))
+        })?;
+        gather.dispatch(
             self,
             &[op.x.0.buffer, op.routing.buffer, op.scratch.buffer],
             &words(&[op.slots, op.cols, op.x_div, op.x.1])?,

@@ -19,8 +19,8 @@ layout(push_constant) uniform PushConstants {
 
 #include "iq4_ks_int8.glsl"
 
-bool y_bf16() {
-    return (pc.m & Y_BF16_BIT) != 0u;
+uint y_format() {
+    return pc.m & Y_FORMAT_BITS;
 }
 
 #include "mul_mvq_tc_main.glsl"

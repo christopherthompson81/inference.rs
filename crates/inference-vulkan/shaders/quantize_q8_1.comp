@@ -3,7 +3,7 @@
 // q = round(x / d) with d = max |x| / 127, and (d, d * sum q) for its scale and the offset a weight type's needs.
 // 8 lanes take a block, 4 values each, its max and sum clustered over them (q8_cluster.glsl, as the fused norms do):
 // a thread a block walked its 32 values three times over, a chain a decode row's few workgroups waited on. With X_BF16
-// x holds bf16 values (x_base counts them); with TC_LAYOUT the blocks go in mma fragment order (tc_layout.glsl).
+// (X_F16) x holds bf16 (f16) values, x_base counting them; with TC_LAYOUT the blocks go in mma fragment order (tc_layout.glsl).
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_GOOGLE_include_directive : require
@@ -11,10 +11,11 @@
 
 layout(local_size_x = 64) in;
 
-// bit 0: x is bf16; bit 1: fragment order
+// bit 0: x is bf16; bit 1: fragment order; bit 2: x is f16
 layout(constant_id = 0) const uint MODE = 0;
 const bool X_BF16 = (MODE & 1u) != 0u;
 const bool TC_LAYOUT = (MODE & 2u) != 0u;
+const bool X_F16 = (MODE & 4u) != 0u;
 
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
@@ -50,6 +51,8 @@ void main() {
     uint xb = pc.x_base + i * QK + lane * 4;
     vec4 v = X_BF16 ? vec4(bf16_bits_to_f32(uint(x16[xb])), bf16_bits_to_f32(uint(x16[xb + 1])),
         bf16_bits_to_f32(uint(x16[xb + 2])), bf16_bits_to_f32(uint(x16[xb + 3])))
+        : X_F16 ? vec4(unpackHalf2x16(uint(x16[xb])).x, unpackHalf2x16(uint(x16[xb + 1])).x,
+        unpackHalf2x16(uint(x16[xb + 2])).x, unpackHalf2x16(uint(x16[xb + 3])).x)
         : vec4(x[xb], x[xb + 1], x[xb + 2], x[xb + 3]);
     vec2 ds;
     vec4 rest;

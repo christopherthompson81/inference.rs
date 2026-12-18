@@ -2551,9 +2551,9 @@ pub(crate) fn block_matmul(
     (rows, cols): (usize, usize),
     x: &Tensor,
 ) -> Result<Tensor> {
-    // bf16 rows stay bf16, the matvec reading and writing them
+    // 16-bit float rows stay as they are, the matvec reading and writing them
     let x = match x.dtype() {
-        DType::BF16 => x.contiguous()?,
+        DType::BF16 | DType::F16 => x.contiguous()?,
         _ => x.to_dtype(DType::F32)?.contiguous()?,
     };
     let mut dims = x.dims().to_vec();
@@ -2681,7 +2681,7 @@ pub(crate) fn expert_mat_vec(
                 routing: &routing,
                 skips,
                 keep: into.is_some(),
-                x_bf16,
+                x_half: x_bf16.then_some(Half::Bf16),
             })
         })
         .map_err(vk_err)?;
@@ -4553,7 +4553,7 @@ pub(crate) fn quantized_mat_vec(
     k: usize,
 ) -> Result<VulkanStorage> {
     let rows = l.shape().elem_count() / k;
-    let bf16 = xs.dtype() == DType::BF16;
+    let half = half_of(xs.dtype());
     let out = xs.empty(rows * n, xs.dtype())?;
     let weights: Arc<dyn Bound> = weights.clone();
     let residual = crate::residual::residual_activations();
@@ -4573,8 +4573,8 @@ pub(crate) fn quantized_mat_vec(
                 x_rows: rows,
                 scratch: &scratch,
                 residual,
-                x_bf16: bf16,
-                y_bf16: bf16,
+                x_half: half,
+                y_half: half,
             })
         })
         .map_err(vk_err)?;
@@ -4595,7 +4595,7 @@ pub(crate) fn glu_mat_vec(
         return Ok(None);
     };
     let rows = l.shape().elem_count() / k.max(1);
-    if !matches!(x.dtype, DType::F32 | DType::BF16)
+    if !computed(x.dtype)
         || !l.is_contiguous()
         || l.shape().dims().last() != Some(&k)
         || !(1..=inference_vulkan::MATVEC_MAX_ROWS).contains(&rows)
@@ -4624,7 +4624,7 @@ pub(crate) fn glu_mat_vec(
                 x_rows: rows,
                 scratch: &scratch,
                 residual,
-                bf16: x.dtype == DType::BF16,
+                half: half_of(x.dtype),
             })
         })
         .map_err(vk_err)?;
@@ -7326,7 +7326,11 @@ mod tests {
                     .to_dtype(DType::F32)?
                     .to_device(&Device::Cpu)?;
                 assert_eq!(got.dims(), want.dims(), "{name} {dtype:?}");
-                let err = (got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                // relative past 1: a bf16 step is 0.125 by 16, which random sums reach now and then
+                let scale = (want.abs()? + 1.0)?;
+                let err = ((got - &want)?.abs()? / scale)?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
                 assert!(err <= tol, "{name} {dtype:?}: max error {err}");
             }
         }

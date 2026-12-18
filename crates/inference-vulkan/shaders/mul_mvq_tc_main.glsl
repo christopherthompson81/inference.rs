@@ -38,7 +38,7 @@ void main() {
     uint g = lane / 4;
     uint t = lane % 4;
     uint n0 = gl_WorkGroupID.x * TC_ROWS;
-    uint tokens = pc.m & ~Y_BF16_BIT;
+    uint tokens = pc.m & ~Y_FORMAT_BITS;
     uint blocks = pc.cols / QK;
     uint chunk = (blocks + KSPLIT * GROUP - 1) / (KSPLIT * GROUP) * GROUP;
     uint k_begin = min(blocks, sg * chunk);
@@ -148,8 +148,8 @@ void main() {
             continue;
         }
         uint at = pc.y_base + x * pc.rows + row;
-        if (y_bf16()) {
-            y16[at] = uint16_t(f32_to_bf16_bits(v));
+        if (y_format() != 0u) {
+            y16[at] = y_half(v, y_format() == Y_F16_BIT);
         } else {
             y[at] = v;
         }
