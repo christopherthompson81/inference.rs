@@ -1765,7 +1765,9 @@ pub(crate) fn fp8_mat_vec(
 ) -> Result<Option<Tensor>> {
     let (n, k) = weight.dims2()?;
     let rows = x.elem_count() / k.max(1);
-    if x.dtype() != DType::F32
+    let act = x.dtype();
+    let half = half_of(act);
+    if !(half.is_some() || act == DType::F32)
         || weight.dtype() != DType::F8E4M3
         || scales.dtype() != DType::F32
         || !x.is_contiguous()
@@ -1778,11 +1780,11 @@ pub(crate) fn fp8_mat_vec(
         return Ok(None);
     }
     let (xb, wb, sb) = (
-        bound(x, DType::F32)?,
+        bound(x, act)?,
         bound(weight, DType::F8E4M3)?,
         bound(scales, DType::F32)?,
     );
-    // the kernel reads x as vec4s
+    // the kernel reads x four values at a time
     if !xb.1.is_multiple_of(4) {
         return Ok(None);
     }
@@ -1791,10 +1793,10 @@ pub(crate) fn fp8_mat_vec(
     };
     let device = x.device().as_vulkan_device()?.clone();
     let out = VulkanStorage {
-        buffer: Arc::new(device.buffer(rows * n * 4)?),
+        buffer: Arc::new(device.buffer(word_bytes(rows * n * act.size_in_bytes()))?),
         device: device.clone(),
         count: rows * n,
-        dtype: DType::F32,
+        dtype: act,
     };
     device
         .context
@@ -1806,6 +1808,7 @@ pub(crate) fn fp8_mat_vec(
                 x_rows: rows,
                 y: &out.buffer,
                 y_offset: 0,
+                half,
             })
         })
         .map_err(vk_err)?;
