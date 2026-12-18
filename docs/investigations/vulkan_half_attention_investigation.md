@@ -282,3 +282,30 @@ read `attn_bidirectional_d128/d256/d512` f32/bf16/f16 as off. The `diag` version
 stays widened.
 
 Next: cm2_h512's rate (Gemma 4 full prompts, then head 512 encoders).
+
+## Run 9 - 2026-12-18 11:33
+
+**Question:** `attn_window_decode_d256_g4` bf16/f16 still widen. Which path does a windowed decode take, and what does
+moving it onto the fused decode buy?
+
+**Finding:** a decode under a window took `run_attention_noflash` with the window as an f32 mask (the widening) into
+`flash_decode_split` over every key. A decode's window is its last `window` keys, so narrowing K and V to them leaves a
+plain decode (`decode_window_keys`, also the sinks decode's, which declined a window short of its keys). The kernel took
+contiguous K and V, so the narrowed cache was copied first; `flash_decode_split` gains `key_stride` (the rows a kv
+head's keys span) and the tensor layer passes a decode's K and V in place when each head's rows are a run.
+
+Speed column, new row `attention_window_decode_head256_q16_kv8_ctx4096` (Gemma 3's sliding layers, window 1024), us,
+bf16 / f16 / f32:
+
+| | time | top kernels |
+|---|---|---|
+| master (mask, every key) | 68.8 / 68.1 / 95.6 | flash_decode_split 80-90% |
+| narrowed, copied | 61.2 / 61.2 / 76.0 | copy 54-59% |
+| narrowed, in place | 24.6 / 24.8 / 32.4 | flash_decode_split 85-88% |
+
+The other decode rows held (one f32 head-256 32K read 259.6 against 240.7, then 240.3 on a rerun).
+
+**Checks:** the gap list closes both `attn_window_decode_d256_g4` rows and opens none. Probes: a window ignored (every
+key kept) read the row off at f32/bf16/f16; the shader ignoring `key_stride` read it off the same way.
+
+Next: `attn_blocks_d64_g1` (the non-matrix-core prompt kernel's f32 operands) and cm2_h512's rate.

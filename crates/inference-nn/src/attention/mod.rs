@@ -159,7 +159,7 @@ fn vulkan_flash_attn(
 }
 
 // Vulkan's fused sinks attention: a causal prompt through the paged prompt kernels, a decode through the split decode
-// (its window, if any, covering every key); None elsewhere
+// (over its window's keys); None elsewhere
 fn vulkan_sinks_attn(
     q: &Tensor,
     k: &Tensor,
@@ -176,7 +176,7 @@ fn vulkan_sinks_attn(
     {
         return Ok(None);
     }
-    let (positions, keys) = (q.dim(2)?, k.dim(2)?);
+    let positions = q.dim(2)?;
     let causal =
         matches!(mask, AttentionMask::CausalFlash) || flash_params.is_some_and(|p| p.causal);
     if positions > 1 && causal {
@@ -193,11 +193,12 @@ fn vulkan_sinks_attn(
             },
         );
     }
-    if positions == 1 && sdpa_params.sliding_window.is_none_or(|w| w >= keys) {
+    if positions == 1 {
+        let (k, v) = decode_window_keys(k, v, sdpa_params.sliding_window)?;
         return inference_tensor::vulkan::flash_attn(&inference_tensor::vulkan::FlashAttn {
             q,
-            k,
-            v,
+            k: &k,
+            v: &v,
             mask: None,
             scale: sdpa_params.softmax_scale,
             causal: false,
@@ -206,6 +207,16 @@ fn vulkan_sinks_attn(
         });
     }
     Ok(None)
+}
+
+// a decode's window as the keys it sees, the last `window` of them, so the fused decode needs no window of its own
+fn decode_window_keys(k: &Tensor, v: &Tensor, window: Option<usize>) -> Result<(Tensor, Tensor)> {
+    let keys = k.dim(2)?;
+    let seen = window.map_or(keys, |w| w.min(keys));
+    Ok((
+        k.narrow(2, keys - seen, seen)?,
+        v.narrow(2, keys - seen, seen)?,
+    ))
 }
 
 fn eager_attention_mask(
@@ -647,6 +658,12 @@ impl Sdpa {
                 && let Some(out) = vulkan_flash_attn(q, k, v, None, sdpa_params, causal)?
             {
                 return Ok(out);
+            }
+            if q.dim(2)? == 1 && q.device().is_vulkan() {
+                let (k, v) = decode_window_keys(k, v, sdpa_params.sliding_window)?;
+                if let Some(out) = vulkan_flash_attn(q, &k, &v, None, sdpa_params, false)? {
+                    return Ok(out);
+                }
             }
             let fallback_mask = eager_attention_mask(
                 q.dim(2)?,

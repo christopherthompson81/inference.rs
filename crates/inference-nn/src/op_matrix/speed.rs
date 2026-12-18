@@ -99,6 +99,9 @@ const PROMPT: usize = 2048;
 const SINKS_HEADS: (usize, usize, usize) = (64, 64, 8);
 const SOFTCAP_HEADS: (usize, usize, usize) = (256, 16, 8);
 const GEMMA2_SOFTCAP: f32 = 50.0;
+// Gemma 3's sliding layers
+const WINDOW_HEADS: (usize, usize, usize) = (256, 16, 8);
+const GEMMA3_WINDOW: usize = 1024;
 const BIDIRECTIONAL_HEADS: [(usize, usize, usize); 2] = [(256, 16, 16), (512, 8, 8)];
 const EAGER_DECODE_CONTEXT: usize = 4096;
 // a prompt chunk's rows of a 2048-wide model, and one step's logits over Qwen4's vocabulary
@@ -321,6 +324,7 @@ struct Extra {
     bidirectional: bool,
     softcap: Option<f32>,
     sinks: bool,
+    window: Option<usize>,
 }
 
 fn attention_case(
@@ -331,14 +335,16 @@ fn attention_case(
     extra: Extra,
 ) -> SpeedCase {
     let causal = q_len > 1 && !extra.bidirectional;
+    // a decode's window reads its last keys alone
+    let seen = extra.window.map_or(k_len, |w| w.min(k_len));
     // a causal prompt computes half its square
     let pairs = if causal {
         q_len * k_len / 2
     } else {
-        q_len * k_len
+        q_len * seen
     };
     let macs = count(2 * heads * pairs * head_dim);
-    let bytes = count((2 * kv_heads * k_len + 2 * heads * q_len) * head_dim) * bytes_of(dtype);
+    let bytes = count((2 * kv_heads * seen + 2 * heads * q_len) * head_dim) * bytes_of(dtype);
     let kind = match (extra.bidirectional, causal) {
         (true, _) => "bidirectional",
         (false, true) => "prompt",
@@ -358,7 +364,7 @@ fn attention_case(
         let mask = if causal {
             let ids = Tensor::zeros((1, q_len), DType::U32, device)?;
             let config = CausalMaskConfig {
-                sliding_window: None,
+                sliding_window: extra.window,
                 force_custom: false,
             };
             let past = [k_len - q_len];
@@ -370,7 +376,7 @@ fn attention_case(
             n_kv_groups: heads / kv_heads,
             softcap: extra.softcap,
             softmax_scale: 1.0 / f32::from(u16::try_from(head_dim).expect("a head size")).sqrt(),
-            sliding_window: None,
+            sliding_window: extra.window,
             sinks,
             chunk: None,
         };
@@ -410,6 +416,18 @@ fn attention_cases() -> Vec<SpeedCase> {
             cases.push(attention_case(dtype, heads, 1, EAGER_DECODE_CONTEXT, extra));
             cases.push(attention_case(dtype, heads, PROMPT, PROMPT, extra));
         }
+        let window = Extra {
+            tag: "window_",
+            window: Some(GEMMA3_WINDOW),
+            ..Extra::default()
+        };
+        cases.push(attention_case(
+            dtype,
+            WINDOW_HEADS,
+            1,
+            EAGER_DECODE_CONTEXT,
+            window,
+        ));
         for heads in BIDIRECTIONAL_HEADS {
             let extra = Extra {
                 bidirectional: true,

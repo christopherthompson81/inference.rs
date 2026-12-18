@@ -876,12 +876,19 @@ fn widened(t: &Tensor) -> Result<Tensor> {
 }
 
 fn bound(t: &Tensor, dtype: DType) -> Result<(Arc<Buffer>, usize)> {
-    if t.dtype() != dtype || !t.is_contiguous() {
+    if !t.is_contiguous() {
         crate::bail!(
-            "a Vulkan kernel takes contiguous {dtype:?}, got {:?} {:?}",
-            t.dtype(),
+            "a Vulkan kernel takes contiguous {dtype:?}, got {:?}",
             t.layout()
         );
+    }
+    bound_strided(t, dtype)
+}
+
+// a tensor's buffer and first element, whatever its strides: for kernels that take them as words of their own
+fn bound_strided(t: &Tensor, dtype: DType) -> Result<(Arc<Buffer>, usize)> {
+    if t.dtype() != dtype {
+        crate::bail!("a Vulkan kernel takes {dtype:?}, got {:?}", t.dtype());
     }
     match &*t.storage() {
         crate::Storage::Vulkan(s) => Ok((s.buffer.clone(), t.layout().start_offset())),
@@ -3879,6 +3886,18 @@ fn paged_rows_write(rows: &Tensor, cache: &Tensor, slot_mapping: &Tensor) -> Res
         .map_err(vk_err)
 }
 
+// the rows each kv head's keys span when a decode can read them in place: each head's rows a run, heads evenly apart
+fn decode_key_stride(t: &Tensor) -> Option<usize> {
+    let (batch, kv_heads, keys, head) = t.dims4().ok()?;
+    let s = t.stride();
+    if s[3] != 1 || s[2] != head {
+        return None;
+    }
+    let rows = if kv_heads == 1 { keys } else { s[1] / head };
+    let even = s[1].is_multiple_of(head) || kv_heads == 1;
+    (even && rows >= keys && (batch == 1 || s[0] == kv_heads * rows * head)).then_some(rows)
+}
+
 pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Tensor>> {
     let f32 = DType::F32;
     let (batch, heads, positions, head_size) = op.q.dims4()?;
@@ -3932,9 +3951,20 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
         Some(_) => t.contiguous(),
         None => t.to_dtype(f32)?.contiguous(),
     };
-    let (q, k, v) = (operand(op.q)?, operand(op.k)?, operand(op.v)?);
+    // a decode reads a narrowed cache's keys and values where they lie
+    let in_place = if positions == 1 {
+        decode_key_stride(op.k).filter(|&s| decode_key_stride(op.v) == Some(s))
+    } else {
+        None
+    };
+    let q = operand(op.q)?;
     let read = q.dtype();
-    let (qb, kb, vb) = (bound(&q, read)?, bound(&k, read)?, bound(&v, read)?);
+    let qb = bound(&q, read)?;
+    let (kb, vb) = if in_place.is_some() {
+        (bound_strided(op.k, read)?, bound_strided(op.v, read)?)
+    } else {
+        (bound(&operand(op.k)?, read)?, bound(&operand(op.v)?, read)?)
+    };
     let mb = mask.as_ref().map(|m| bound(m, f32)).transpose()?;
     if [qb.1, kb.1, vb.1].iter().any(|o| o % 4 != 0) {
         return Ok(None);
@@ -3973,6 +4003,7 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
                     half,
                     sinks: sinks.as_ref().map(sinks_op),
                     softcap: op.softcap,
+                    key_stride: in_place.unwrap_or(keys),
                 })
             })
             .map_err(vk_err)?;
