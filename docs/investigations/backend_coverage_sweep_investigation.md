@@ -1300,3 +1300,17 @@ Q4_K would have taken a 2-byte offset the word loads misread).
     width taking the fewest that cover it: seq 4096 7.07 ms, seq 128 0.28 (faster than before at 128 states).
   The chunked prompt scan stays 128-state only; other widths step through the prompt on the device instead of
   `selective_scan_cpu`.
+
+## Run 52 - 2026-12-18 08:24
+
+#1393: the RWKV-7 (and ARWKV), RWKV-6 and QRWKV6 time-mixes on Vulkan, the matrix's last host recurrences.
+- `rwkv7_time_mix.comp`, `rwkv6_time_mix.comp` and `qrwkv6_time_mix.comp` port `rwkv.cu`'s fused kernels (a
+  workgroup a (sequence, head); RWKV-7 a thread a value row, the others a value column), sharing
+  `rwkv_time_mix.glsl`'s bindings. Each takes f32, bf16 and f16 activations; RWKV-7 and RWKV-6 heads of 64, QRWKV6
+  64 or 128, as on CUDA.
+- The CUDA tests now run on either device: the `vulkan_*_fused_time_mix_matches_the_composite` tests pass in all three
+  dtypes and assert no `rwkv7-state-write` round trip (with the kernel switched off they fail on it).
+- The four tiny RWKV stacks are in the model matrix: on the 780M every layer runs its kernel, no host ops; their
+  bf16/f16 rows widen as llama's do (logits).
+- 780M, bf16, 32 heads of 64 (a 2048-wide layer), one time-mix with its output read back, kernel vs the host path:
+  RWKV-7 decode 0.13 vs 0.76 ms, 512-token prompt 3.7 vs 50.1 ms; RWKV-6 0.11 vs 0.63 ms, 1.5 vs 30.8 ms.

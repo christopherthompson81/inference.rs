@@ -74,7 +74,7 @@ const ACT_BF16: u32 = 1;
 // moe_combine.comp's TYPES for route outputs and output both bf16, or both f16
 const COMBINE_BF16_BF16: u32 = ACT_BF16 | (ACT_BF16 << 2);
 const COMBINE_F16_F16: u32 = TYPE_F16 | (TYPE_F16 << 2);
-// kda.comp's ACT constant for its 16-bit activations
+// kda.comp's and the RWKV time-mix kernels' ACT constant for their 16-bit activations
 const KDA_BF16: u32 = 1;
 const KDA_F16: u32 = 2;
 // hadamard_32.comp's HALVES
@@ -563,6 +563,15 @@ kernels! {
     kda: KDA, ops::KDA_BINDINGS, ops::KDA_PUSH_BYTES;
     kda_bf16: KDA, ops::KDA_BINDINGS, ops::KDA_PUSH_BYTES, KDA_BF16;
     kda_f16: KDA, ops::KDA_BINDINGS, ops::KDA_PUSH_BYTES, KDA_F16;
+    rwkv7_time_mix: RWKV7_TIME_MIX, ops::RWKV_BINDINGS, ops::RWKV_PUSH_BYTES;
+    rwkv7_time_mix_bf16: RWKV7_TIME_MIX, ops::RWKV_BINDINGS, ops::RWKV_PUSH_BYTES, KDA_BF16;
+    rwkv7_time_mix_f16: RWKV7_TIME_MIX, ops::RWKV_BINDINGS, ops::RWKV_PUSH_BYTES, KDA_F16;
+    rwkv6_time_mix: RWKV6_TIME_MIX, ops::RWKV_BINDINGS, ops::RWKV_PUSH_BYTES;
+    rwkv6_time_mix_bf16: RWKV6_TIME_MIX, ops::RWKV_BINDINGS, ops::RWKV_PUSH_BYTES, KDA_BF16;
+    rwkv6_time_mix_f16: RWKV6_TIME_MIX, ops::RWKV_BINDINGS, ops::RWKV_PUSH_BYTES, KDA_F16;
+    qrwkv6_time_mix: QRWKV6_TIME_MIX, ops::RWKV_BINDINGS, ops::RWKV_PUSH_BYTES;
+    qrwkv6_time_mix_bf16: QRWKV6_TIME_MIX, ops::RWKV_BINDINGS, ops::RWKV_PUSH_BYTES, KDA_BF16;
+    qrwkv6_time_mix_f16: QRWKV6_TIME_MIX, ops::RWKV_BINDINGS, ops::RWKV_PUSH_BYTES, KDA_F16;
     rope: ROPE, ops::ROPE_BINDINGS, ops::ROPE_PUSH_BYTES;
     rope_bf16: ROPE, ops::ROPE_BINDINGS, ops::ROPE_PUSH_BYTES, ACT_BF16;
     qkv_norm_rope: QKV_NORM_ROPE, ops::QKV_NORM_ROPE_BINDINGS, ops::QKV_NORM_ROPE_PUSH_BYTES;

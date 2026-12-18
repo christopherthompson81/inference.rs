@@ -1,0 +1,69 @@
+#version 450
+// QRWKV6's (RWKV6Qwen2) time-mix, as nn's rwkv.cu: thread j a value column holding S[:, j] (state (batch, heads, key i,
+// value j)), a key/value head serving heads / kv_heads heads. Per token, with the decay
+// w = exp(max(-exp(w), LOG_DECAY_FLOOR)):
+//   S_ij = S_ij w_i + k_i (1 - w_i) v_j, y_j = head^-0.5 sum_i r_i S_ij, out_j = y_j sigmoid(g_j)
+// Inputs r, k, v, w, g (k and v kv_heads wide); heads 64 or 128 wide, a 64-wide head leaving half the threads idle.
+#include "rwkv_time_mix.glsl"
+
+layout(local_size_x = 128) in;
+
+const uint MAX_HEAD = 128;
+// its HF model clamps the log decay -exp(w) at -5
+const float LOG_DECAY_FLOOR = -5.0;
+
+shared float s_r[MAX_HEAD];
+shared float s_k[MAX_HEAD];
+shared float s_w[MAX_HEAD];
+
+void main() {
+    uint j = gl_LocalInvocationID.x;
+    uint n = pc.head;
+    bool live = j < n;
+    uint batch = gl_WorkGroupID.x / pc.heads;
+    uint h = gl_WorkGroupID.x % pc.heads;
+    uint kv_h = h / (pc.heads / pc.kv_heads);
+    uint hidden = pc.heads * n;
+    uint kv_hidden = pc.kv_heads * n;
+    uint c = h * n + j;
+    uint kv_c = kv_h * n + j;
+    float scale = inversesqrt(float(n));
+
+    uint column = pc.state_off + (batch * pc.heads + h) * n * n + j;
+    float s[MAX_HEAD];
+    [[unroll]] for (uint i = 0; i < MAX_HEAD; i++) {
+        s[i] = live && i < n ? state[column + i * n] : 0.0;
+    }
+
+    for (uint t = 0; t < pc.seq; t++) {
+        uint token = batch * pc.seq + t;
+        uint at = token * hidden + c;
+        uint kv_at = token * kv_hidden + kv_c;
+        barrier();
+        if (live) {
+            float decay = exp(max(-exp(LD(3, at)), LOG_DECAY_FLOOR));
+            s_r[j] = LD(0, at) * scale;
+            s_k[j] = LD(1, kv_at) * (1.0 - decay);
+            s_w[j] = decay;
+        }
+        barrier();
+        if (live) {
+            float vj = LD(2, kv_at);
+            float y = 0.0;
+            [[unroll]] for (uint i = 0; i < MAX_HEAD; i++) {
+                if (i < n) {
+                    s[i] = s[i] * s_w[i] + s_k[i] * vj;
+                    y += s_r[i] * s[i];
+                }
+            }
+            store(at, y * sigmoid(LD(4, at)));
+        }
+    }
+    if (live) {
+        [[unroll]] for (uint i = 0; i < MAX_HEAD; i++) {
+            if (i < n) {
+                state[column + i * n] = s[i];
+            }
+        }
+    }
+}

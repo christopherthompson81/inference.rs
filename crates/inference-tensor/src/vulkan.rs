@@ -751,6 +751,45 @@ pub fn kda(op: &Kda<'_>) -> Result<Option<Tensor>> {
     }
 }
 
+/// Which RWKV time-mix [`RwkvTimeMix`] runs, and what its slots hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RwkvMix {
+    /// inputs r, w, k, v, a, then the gate, the first layer's v and the value mix's LoRA output where present; vectors
+    /// k_k, k_a, r_k, then the group norm's weight and bias where present
+    Rwkv7,
+    /// inputs r, k, v, the decay before its exps and the gate before its SiLU; vectors time_first and the group norm's
+    /// weight and bias
+    Rwkv6,
+    /// inputs r, k, v, the decay before its exps and the gate before its sigmoid, k and v `kv_heads * head` wide
+    Qrwkv6,
+}
+
+/// An RWKV time-mix between its projections and the output projection: the inputs `(batch, seq, heads * head)` in the
+/// activations' dtype, the vectors `(heads * head)`, `state` f32 `(batch, heads, head, head)` (contiguous, advanced in
+/// place).
+pub struct RwkvTimeMix<'a> {
+    pub mix: RwkvMix,
+    pub inputs: [Option<&'a Tensor>; 8],
+    pub vectors: [Option<&'a Tensor>; 5],
+    pub state: &'a Tensor,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head: usize,
+    pub norm_eps: f32,
+}
+
+/// [`RwkvTimeMix`]'s output `(batch, seq, heads * head)` in the activations' dtype; `None` where the device has no
+/// kernel.
+pub fn rwkv_time_mix(op: &RwkvTimeMix<'_>) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::rwkv_time_mix(op);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = op;
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 /// The recurrence's output `(batch, seq, v_heads, head_v)` and the advanced state.
 pub fn gdn_recurrence(op: &GdnRecurrence<'_>) -> Result<Option<(Tensor, Tensor)>> {
     #[cfg(feature = "vulkan")]

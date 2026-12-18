@@ -1,0 +1,58 @@
+#version 450
+// RWKV-6's time-mix between its projections and the output projection, as nn's rwkv.cu: thread j a value column
+// holding S[:, j] (state (batch, heads, key i, value j)). Per token, with w = exp(-exp(w)):
+//   y_j = sum_i r_i (S_ij + u_i k_i v_j), S_ij = S_ij w_i + k_i v_j
+//   out_j = groupnorm(y)_j silu(g_j)
+// Inputs r, k, v, w, g; vectors u (time_first), norm_w, norm_b.
+#include "rwkv_time_mix.glsl"
+
+layout(local_size_x = 64) in;
+
+const uint N = 64;
+
+shared float s_r[N];
+shared float s_k[N];
+shared float s_w[N];
+shared float s_u[N];
+
+void main() {
+    uint j = gl_LocalInvocationID.x;
+    uint batch = gl_WorkGroupID.x / pc.heads;
+    uint h = gl_WorkGroupID.x % pc.heads;
+    uint hidden = pc.heads * N;
+    uint c = h * N + j;
+    s_u[j] = vector0[c];
+    float norm_w = vector1[c];
+    float norm_b = vector2[c];
+
+    uint column = pc.state_off + (batch * pc.heads + h) * N * N + j;
+    float s[N];
+    [[unroll]] for (uint i = 0; i < N; i++) {
+        s[i] = state[column + i * N];
+    }
+
+    for (uint t = 0; t < pc.seq; t++) {
+        uint at = (batch * pc.seq + t) * hidden + c;
+        barrier();
+        s_r[j] = LD(0, at);
+        s_k[j] = LD(1, at);
+        s_w[j] = exp(-exp(LD(3, at)));
+        barrier();
+        float vj = LD(2, at);
+        float y = 0.0;
+        [[unroll]] for (uint i = 0; i < N; i++) {
+            float kv = s_k[i] * vj;
+            y += s_r[i] * (s[i] + s_u[i] * kv);
+            s[i] = s[i] * s_w[i] + kv;
+        }
+        float mean = head_sum(y) / float(N);
+        float centered = y - mean;
+        float var = head_sum(centered * centered) / float(N);
+        float normed = centered * inversesqrt(var + pc.norm_eps) * norm_w + norm_b;
+        float gate = LD(4, at);
+        store(at, normed * gate * sigmoid(gate));
+    }
+    [[unroll]] for (uint i = 0; i < N; i++) {
+        state[column + i * N] = s[i];
+    }
+}

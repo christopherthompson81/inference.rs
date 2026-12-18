@@ -73,6 +73,26 @@ fn architectures() -> Vec<(&'static str, Build, bool)> {
             crate::ernie4_5_tiny::tiny_ernie4_5_moe,
             false,
         ),
+        (
+            "rwkv7",
+            || crate::rwkv_tiny::checkpoint(crate::rwkv_tiny::Kind::Rwkv7),
+            false,
+        ),
+        (
+            "rwkv6",
+            || crate::rwkv_tiny::checkpoint(crate::rwkv_tiny::Kind::Rwkv6),
+            false,
+        ),
+        (
+            "arwkv",
+            || crate::rwkv_tiny::checkpoint(crate::rwkv_tiny::Kind::Arwkv),
+            false,
+        ),
+        (
+            "qrwkv6",
+            || crate::rwkv_tiny::checkpoint(crate::rwkv_tiny::Kind::Qrwkv6),
+            false,
+        ),
     ]
 }
 

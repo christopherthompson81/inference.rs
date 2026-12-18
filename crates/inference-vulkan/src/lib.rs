@@ -42,7 +42,8 @@ pub use ops::{
     QsaCacheInvalidate, QsaCachePhase, QsaCachePlan, QsaDecodePlan, QsaGather, QsaGatherCached,
     QsaKeepBits, QsaRowsAttention, QsaScores, QsaSelectCells, QsaSelectSegments, RankedDraw,
     RankedTopK, RelPosAttn, Rope, RopeRows, Router, RouterFn, RowNorm, RowNormMode, RowOp, Rows,
-    SCAN_CHUNKED_STATE, SCAN_MAX_STATE, ScanStep, Select, ShortConvStep, Sinks,
+    RwkvMix, RwkvTimeMix, SCAN_CHUNKED_STATE, SCAN_MAX_STATE, ScanStep, Select, ShortConvStep,
+    Sinks,
 };
 pub use scatter::{Scatter, ScatterMode};
 pub use sort::{ArgSort, SORT_SHARED_MAX_COLS, SortValues};

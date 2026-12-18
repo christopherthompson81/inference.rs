@@ -140,6 +140,27 @@ pub fn rwkv6_time_mix(tm: TimeMix6<'_>, state: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
         return crate::cuda::rwkv::rwkv6_time_mix_cuda(tm, state);
     }
+    if tm.r.device().is_vulkan()
+        && let Some(out) = vulkan_time_mix(
+            inference_tensor::vulkan::RwkvMix::Rwkv6,
+            [
+                Some(tm.r),
+                Some(tm.k),
+                Some(tm.v),
+                Some(tm.w),
+                Some(tm.g),
+                None,
+                None,
+                None,
+            ],
+            [Some(tm.u), Some(tm.norm_w), Some(tm.norm_b), None, None],
+            state,
+            (tm.heads, tm.heads, tm.head_dim),
+            tm.norm_eps,
+        )?
+    {
+        return Ok(out);
+    }
     let (batch, seq, h) = tm.r.dims3()?;
     let (heads, n) = (tm.heads, tm.head_dim);
     let read =
@@ -226,6 +247,33 @@ pub fn rwkv7_time_mix(tm: TimeMix7<'_>, state: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
         return crate::cuda::rwkv::rwkv7_time_mix_cuda(tm, state);
     }
+    if tm.r.device().is_vulkan()
+        && let Some(out) = vulkan_time_mix(
+            inference_tensor::vulkan::RwkvMix::Rwkv7,
+            [
+                Some(tm.r),
+                Some(tm.w),
+                Some(tm.k),
+                Some(tm.v),
+                Some(tm.a),
+                tm.g,
+                tm.v_mix.map(|(first, _)| first),
+                tm.v_mix.map(|(_, mix)| mix),
+            ],
+            [
+                Some(tm.k_k),
+                Some(tm.k_a),
+                Some(tm.r_k),
+                tm.norm.map(|(w, _)| w),
+                tm.norm.map(|(_, b)| b),
+            ],
+            state,
+            (tm.heads, tm.heads, tm.head_dim),
+            tm.norm_eps,
+        )?
+    {
+        return Ok(out);
+    }
     use inference_tensor::D;
     use inference_tensor::nn::ops::sigmoid;
     let (b, s, h) = tm.r.dims3()?;
@@ -310,6 +358,27 @@ pub fn qrwkv6_time_mix(tm: TimeMixQrwkv6<'_>, state: &Tensor) -> Result<Tensor> 
         #[cfg(feature = "cuda")]
         return crate::cuda::rwkv::qrwkv6_time_mix_cuda(tm, state);
     }
+    if tm.r.device().is_vulkan()
+        && let Some(out) = vulkan_time_mix(
+            inference_tensor::vulkan::RwkvMix::Qrwkv6,
+            [
+                Some(tm.r),
+                Some(tm.k),
+                Some(tm.v),
+                Some(tm.w),
+                Some(tm.g),
+                None,
+                None,
+                None,
+            ],
+            [None; 5],
+            state,
+            (tm.heads, tm.kv_heads, tm.head_dim),
+            0.0,
+        )?
+    {
+        return Ok(out);
+    }
     let (batch, seq, h) = tm.r.dims3()?;
     let (heads, n) = (tm.heads, tm.head_dim);
     let (kv_h, group) = (tm.kv_heads * n, heads / tm.kv_heads);
@@ -355,12 +424,37 @@ pub fn qrwkv6_time_mix(tm: TimeMixQrwkv6<'_>, state: &Tensor) -> Result<Tensor> 
     Tensor::from_vec(y, (batch, seq, h), tm.r.device())?.to_dtype(tm.r.dtype())
 }
 
+// the time-mix's Vulkan kernel, `None` where it takes no such heads; `heads` the heads, key/value heads and head size
+fn vulkan_time_mix(
+    mix: inference_tensor::vulkan::RwkvMix,
+    inputs: [Option<&Tensor>; 8],
+    vectors: [Option<&Tensor>; 5],
+    state: &Tensor,
+    (heads, kv_heads, head): (usize, usize, usize),
+    norm_eps: f64,
+) -> Result<Option<Tensor>> {
+    #[allow(clippy::cast_possible_truncation)]
+    inference_tensor::vulkan::rwkv_time_mix(&inference_tensor::vulkan::RwkvTimeMix {
+        mix,
+        inputs,
+        vectors,
+        state,
+        heads,
+        kv_heads,
+        head,
+        norm_eps: norm_eps as f32,
+    })
+}
+
+// the host path's state write, the round trip a Vulkan fallback counts
+pub(crate) const STATE_WRITE: &str = "rwkv7-state-write";
+
 // copies the advanced state back into the caller's tensor
 pub(crate) struct WriteState<'a>(pub(crate) &'a [f32]);
 
 impl inference_tensor::InplaceOp1 for WriteState<'_> {
     fn name(&self) -> &'static str {
-        "rwkv7-state-write"
+        STATE_WRITE
     }
 
     fn cpu_fwd(
