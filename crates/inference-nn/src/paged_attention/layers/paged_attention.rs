@@ -636,10 +636,11 @@ struct VulkanPrefill<'a> {
     query_lens: &'a [usize],
     kv_lens: &'a [usize],
     causal: bool,
-    // no softcap, sinks, ALiBi or multimodal prefix, and every sequence's rows dense
+    // no softcap, ALiBi or multimodal prefix, and every sequence's rows dense
     plain: bool,
     window: Option<usize>,
     scale: f32,
+    sinks: Option<&'a Tensor>,
 }
 
 // a causal prompt chunk over a Vulkan f32, f16 or quantized cache, read in place a sequence at a time (rather than gathered to the host
@@ -652,9 +653,9 @@ fn vulkan_paged_prefill(call: VulkanPrefill<'_>) -> Result<Option<Tensor>> {
     {
         return Ok(None);
     }
-    // a bf16 query as it is (its output bf16), anything else as f32
+    // a 16-bit query as it is (its output in its dtype), anything else as f32
     let query = match call.query.dtype() {
-        DType::BF16 => call.query.clone(),
+        DType::BF16 | DType::F16 => call.query.clone(),
         _ => call.query.to_dtype(DType::F32)?,
     };
     let mut rows = Vec::with_capacity(call.query_lens.len());
@@ -677,6 +678,7 @@ fn vulkan_paged_prefill(call: VulkanPrefill<'_>) -> Result<Option<Tensor>> {
                 scale: call.scale,
                 window: call.window,
                 keep: None,
+                sinks: call.sinks,
             })?;
         rows.push(out.transpose(0, 1)?);
     }
@@ -1473,11 +1475,11 @@ impl PagedAttention {
             causal: prefix_causal || single_queries,
             plain: mm_prefix_ranges.is_none()
                 && ctx.sdpa_params.softcap.is_none()
-                && ctx.sdpa_params.sinks.is_none()
                 && ctx.alibi_slopes.is_none()
                 && query_layout_is_dense,
             window: ctx.sdpa_params.sliding_window,
             scale: ctx.sdpa_params.softmax_scale,
+            sinks: ctx.sdpa_params.sinks.as_ref(),
         })? {
             return prefix_attention_output_layout(output, tensors.attention_mask).map(Some);
         }
@@ -1893,9 +1895,7 @@ impl PagedAttention {
             .query_lens
             .clone()
             .unwrap_or_else(|| vec![ctx.dims.seq_len; ctx.dims.batch_size]);
-        let plain = ctx.sdpa_params.softcap.is_none()
-            && ctx.sdpa_params.sinks.is_none()
-            && ctx.alibi_slopes.is_none();
+        let plain = ctx.sdpa_params.softcap.is_none() && ctx.alibi_slopes.is_none();
         if !tensors.query.device().is_vulkan()
             || !write_cache
             || !causal
@@ -1927,6 +1927,7 @@ impl PagedAttention {
             plain,
             window: ctx.sdpa_params.sliding_window,
             scale: ctx.sdpa_params.softmax_scale,
+            sinks: ctx.sdpa_params.sinks.as_ref(),
         })
     }
 

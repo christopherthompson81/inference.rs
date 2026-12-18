@@ -3797,6 +3797,25 @@ pub struct PagedPrefill<'a> {
     pub keep: Option<(At<'a>, usize)>,
     /// `q` and `out` as this 16-bit float, or f32.
     pub half: Option<Half>,
+    pub sinks: Option<Sinks<'a>>,
+}
+
+/// A sink score a query head (f32, or this 16-bit float): one more score each head's softmax takes, with a zero value.
+#[derive(Clone, Copy)]
+pub struct Sinks<'a> {
+    pub scores: At<'a>,
+    pub half: Option<Half>,
+}
+
+// paged_decode_reduce's sink binding and its `sinks` and `sink_off` words (`fallback` bound where there are none)
+fn sink_words<'b>(
+    sinks: Option<Sinks<'b>>,
+    fallback: &'b Arc<Buffer>,
+) -> (&'b Arc<Buffer>, [usize; 2]) {
+    match sinks {
+        Some(s) => (s.scores.0, [half_type(s.half) + 1, s.scores.1]),
+        None => (fallback, [0, 0]),
+    }
 }
 
 impl PagedPrefill<'_> {
@@ -3887,8 +3906,7 @@ pub struct PagedDecode<'a> {
     pub out: &'a Arc<Buffer>,
     /// `q` and `out` as this 16-bit float (over an f16 or NVFP4 cache), or f32.
     pub half: Option<Half>,
-    /// An f32 sink score a query head: one more score each head's softmax takes, with a zero value.
-    pub sinks: Option<At<'a>>,
+    pub sinks: Option<Sinks<'a>>,
 }
 
 /// A paged decode's build and geometry ([`Recorder::decode_plan`]).
@@ -4195,17 +4213,18 @@ impl Recorder<'_> {
             ],
         );
         self.profile_reduce(op.rows * op.heads, splits, s.head_size);
+        let (sink_buffer, [sink_type, sink_off]) = sink_words(op.sinks, op.partials);
         self.context.kernels.paged_decode_reduce.dispatch(
             self,
-            &[op.partials.buffer, op.out.0.buffer, op.partials.buffer],
+            &[op.partials.buffer, op.out.0.buffer, sink_buffer.buffer],
             &words(&[
                 s.head_size,
                 splits,
                 op.out.1,
                 half_type(op.half),
                 op.heads,
-                0,
-                0,
+                sink_type,
+                sink_off,
             ])?,
             [
                 (op.rows * op.heads) as u32,
@@ -4214,7 +4233,7 @@ impl Recorder<'_> {
             ],
         );
         self.add_work((op.rows * op.context * op.heads * s.head_size) as u64);
-        for buffer in buffers.iter().copied().chain([op.out.0]) {
+        for buffer in buffers.iter().copied().chain([op.out.0, sink_buffer]) {
             self.retain(buffer.clone());
         }
         Ok(())
@@ -4682,21 +4701,18 @@ impl Recorder<'_> {
                 ],
             );
             self.profile_reduce(seqs * op.heads, chunks, s.head_size);
+            let (sink_buffer, [sink_type, sink_off]) = sink_words(op.sinks, op.partials);
             self.context.kernels.paged_decode_reduce.dispatch(
                 self,
-                &[
-                    op.partials.buffer,
-                    op.out.buffer,
-                    op.sinks.map_or(op.partials.buffer, |s| s.0.buffer),
-                ],
+                &[op.partials.buffer, op.out.buffer, sink_buffer.buffer],
                 &words(&[
                     s.head_size,
                     chunks,
                     first * op.heads * s.head_size,
                     half_type(op.half),
                     op.heads,
-                    usize::from(op.sinks.is_some()),
-                    op.sinks.map_or(0, |s| s.1),
+                    sink_type,
+                    sink_off,
                 ])?,
                 [
                     (seqs * op.heads) as u32,
@@ -4709,7 +4725,7 @@ impl Recorder<'_> {
             self.retain(buffer.clone());
         }
         if let Some(sinks) = op.sinks {
-            self.retain(sinks.0.clone());
+            self.retain(sinks.scores.0.clone());
         }
         Ok(())
     }
@@ -4773,6 +4789,8 @@ pub struct FlashAttn<'a> {
     /// `q`, `k`, `v` and `out` as this 16-bit float, or f32 (a prompt's only on the matrix-core kernel:
     /// [`FlashAttn::supports_half_prompt`]).
     pub half: Option<crate::Half>,
+    /// a decode's only (its split's reduce takes them)
+    pub sinks: Option<Sinks<'a>>,
 }
 
 impl FlashAttn<'_> {
@@ -4904,10 +4922,19 @@ impl Recorder<'_> {
             &bytes,
             [columns as u32, chunks as u32, op.batch as u32],
         );
+        let (sink_buffer, [sink_type, sink_off]) = sink_words(op.sinks, &partials);
         kernels.paged_decode_reduce.dispatch(
             self,
-            &[partials.buffer, op.out.buffer, partials.buffer],
-            &words(&[op.head_size, chunks, 0, half_type(op.half), op.heads, 0, 0])?,
+            &[partials.buffer, op.out.buffer, sink_buffer.buffer],
+            &words(&[
+                op.head_size,
+                chunks,
+                0,
+                half_type(op.half),
+                op.heads,
+                sink_type,
+                sink_off,
+            ])?,
             [
                 rows as u32,
                 op.head_size.div_ceil(PAGED_REDUCE_THREADS) as u32,
@@ -4915,7 +4942,7 @@ impl Recorder<'_> {
             ],
         );
         self.add_work((2 * rows * op.keys * op.head_size) as u64);
-        for buffer in [op.q.0, op.k.0, op.v.0, mask, op.out] {
+        for buffer in [op.q.0, op.k.0, op.v.0, mask, op.out, sink_buffer] {
             self.retain(buffer.clone());
         }
         self.retain(partials);
@@ -4977,6 +5004,7 @@ impl Recorder<'_> {
             || (op.causal && op.keys < op.positions)
             || op.first + op.count > op.positions
             || (op.half.is_some() && op.positions != 1 && self.flash_attn_cm(op).is_none())
+            || (op.sinks.is_some() && op.positions != 1)
             || ![op.q.1, op.k.1, op.v.1].into_iter().all(vec4)
         {
             return Err(Error::Invalid(format!(

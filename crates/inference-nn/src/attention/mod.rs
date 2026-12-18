@@ -132,7 +132,56 @@ fn vulkan_flash_attn(
         mask,
         scale: sdpa_params.softmax_scale,
         causal,
+        sinks: sdpa_params.sinks.as_ref(),
     })
+}
+
+// Vulkan's fused sinks attention: a causal prompt through the paged prompt kernels, a decode through the split decode
+// (its window, if any, covering every key); None elsewhere
+fn vulkan_sinks_attn(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    sinks: &Tensor,
+    mask: &AttentionMask,
+    flash_params: Option<&FlashParams>,
+    sdpa_params: &SdpaParams,
+) -> Result<Option<Tensor>> {
+    if !q.device().is_vulkan()
+        || mask.is_custom()
+        || sdpa_params.softcap.is_some_and(|x| x != 1.0)
+        || k.dim(3)? != q.dim(3)?
+        || v.dim(3)? != q.dim(3)?
+    {
+        return Ok(None);
+    }
+    let (positions, keys) = (q.dim(2)?, k.dim(2)?);
+    let causal =
+        matches!(mask, AttentionMask::CausalFlash) || flash_params.is_some_and(|p| p.causal);
+    if positions > 1 && causal {
+        return inference_tensor::vulkan::paged_prompt_attn(
+            &inference_tensor::vulkan::PagedPromptAttn {
+                q,
+                k,
+                v,
+                scale: sdpa_params.softmax_scale,
+                window: sdpa_params.sliding_window,
+                sinks: Some(sinks),
+            },
+        );
+    }
+    if positions == 1 && sdpa_params.sliding_window.is_none_or(|w| w >= keys) {
+        return inference_tensor::vulkan::flash_attn(&inference_tensor::vulkan::FlashAttn {
+            q,
+            k,
+            v,
+            mask: None,
+            scale: sdpa_params.softmax_scale,
+            causal: false,
+            sinks: Some(sinks),
+        });
+    }
+    Ok(None)
 }
 
 fn eager_attention_mask(
@@ -380,6 +429,9 @@ impl Sdpa {
                     );
                 }
             }
+            if let Some(out) = vulkan_sinks_attn(q, k, v, sinks, mask, flash_params, sdpa_params)? {
+                return Ok(out);
+            }
             // the unfused path needs CausalFlash and the window as an explicit mask; Metal's kernels apply them
             let fused = q.device().is_metal() && sinks_backend_is_available(q, q.dim(3)?);
             let causal_mask = match mask {
@@ -559,6 +611,7 @@ impl Sdpa {
                         v,
                         scale: sdpa_params.softmax_scale,
                         window: sdpa_params.sliding_window,
+                        sinks: None,
                     },
                 )?
             {

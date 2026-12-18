@@ -3810,6 +3810,7 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
             inference_vulkan::FlashAttn::supports(heads, kv_heads, head_size)
         })
         || (op.causal && keys < positions)
+        || (op.sinks.is_some() && positions != 1)
     {
         return Ok(None);
     }
@@ -3861,6 +3862,7 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
         count,
         dtype: out_dtype,
     };
+    let sinks = sinks_bound(op.sinks, op.q.device())?;
     let piece = inference_vulkan::FlashAttn::piece_positions(heads, keys, head_size);
     // a piece a record, so the stream submits between them
     for first in (0..positions).step_by(piece) {
@@ -3884,6 +3886,7 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
                     mask: mb.as_ref().map(|m| (&m.0, m.1)),
                     out: &out.buffer,
                     half,
+                    sinks: sinks.as_ref().map(sinks_op),
                 })
             })
             .map_err(vk_err)?;
@@ -3925,8 +3928,10 @@ pub(crate) fn paged_prompt_attn(op: &crate::vulkan::PagedPromptAttn<'_>) -> Resu
     if !head_size.is_multiple_of(x) || !context.takes_paged_prefill(shape, heads) {
         return Ok(None);
     }
-    // the contiguous flash kernels beat the paged ones off cm2, the copy into the cache included
+    // the contiguous flash kernels beat the paged ones off cm2, the copy into the cache included (a prompt's sinks are
+    // the paged ones' alone)
     if op.window.is_none()
+        && op.sinks.is_none()
         && inference_vulkan::FlashAttn::supports(heads, kv_heads, head_size)
         && !context.prompt_attention_cm2(shape)
     {
@@ -3961,6 +3966,7 @@ pub(crate) fn paged_prompt_attn(op: &crate::vulkan::PagedPromptAttn<'_>) -> Resu
             context: keys,
             scale: op.scale,
             keep: None,
+            sinks: op.sinks,
         })?;
         outs.push(out.transpose(0, 1)?.unsqueeze(0)?);
     }
@@ -4047,6 +4053,29 @@ pub(crate) fn biased_decode(op: &crate::vulkan::BiasedDecode<'_>) -> Result<Opti
 }
 
 // a 16-bit query over a rotated cache: read by the query's rotation, its output written 16-bit by the unrotation
+// a sink score a head, bound in its float dtype (else widened)
+type BoundSinks = ((Arc<inference_vulkan::Buffer>, usize), Option<Half>);
+
+fn sinks_bound(sinks: Option<&Tensor>, device: &crate::Device) -> Result<Option<BoundSinks>> {
+    let Some(sinks) = sinks else {
+        return Ok(None);
+    };
+    let sinks = sinks.to_device(device)?;
+    let sinks = match half_of(sinks.dtype()) {
+        Some(_) => sinks.contiguous()?,
+        None => sinks.to_dtype(DType::F32)?.contiguous()?,
+    };
+    let half = half_of(sinks.dtype());
+    Ok(Some((bound(&sinks, sinks.dtype())?, half)))
+}
+
+fn sinks_op(s: &BoundSinks) -> inference_vulkan::Sinks<'_> {
+    inference_vulkan::Sinks {
+        scores: (&s.0.0, s.0.1),
+        half: s.1,
+    }
+}
+
 fn rotated_half(q: &Tensor, shape: &inference_vulkan::CacheShape) -> Option<Half> {
     half_of(q.dtype()).filter(|_| shape.rotated())
 }
@@ -4203,6 +4232,7 @@ fn paged_prefill_in_pieces(
         .next_multiple_of(PAGED_PREFILL_MIN_PIECE_ROWS)
         .min(rows.max(1));
     let row_len = heads * head_size;
+    let sinks = sinks_bound(op.sinks, op.q.device())?;
     for r0 in (0..rows).step_by(piece) {
         let r1 = (r0 + piece).min(rows);
         let context = op.context - rows + r1;
@@ -4234,6 +4264,7 @@ fn paged_prefill_in_pieces(
                         .as_ref()
                         .map(|(k, words)| ((&k.0, k.1 + r0 * words), *words)),
                     half,
+                    sinks: sinks.as_ref().map(sinks_op),
                 })
             })
             .map_err(vk_err)?;
@@ -4478,13 +4509,7 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
         bound(op.value_cache, op.value_cache.dtype())?,
     );
     let (tb, lb) = (bound(&tables, DType::U32)?, bound(&lens, DType::U32)?);
-    let sinks = op
-        .sinks
-        .map(|s| {
-            let s = s.to_device(op.q.device())?.to_dtype(f32)?.contiguous()?;
-            bound(&s, f32)
-        })
-        .transpose()?;
+    let sinks = sinks_bound(op.sinks, op.q.device())?;
     let count = seqs * heads * head_size;
     let q = rotated_query(&device, &shape, q, count, rot)?;
     let out = VulkanStorage {
@@ -4520,7 +4545,7 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
                 partials: &partials,
                 out: &out.buffer,
                 half,
-                sinks: sinks.as_ref().map(|s| (&s.0, s.1)),
+                sinks: sinks.as_ref().map(sinks_op),
             })?;
             unrotate(r, &shape, &out.buffer, count, narrow.as_ref())
         })
@@ -6820,6 +6845,7 @@ mod tests {
                 context,
                 scale: 1.0 / (head as f32).sqrt(),
                 keep: None,
+                sinks: None,
             };
             let flops = 4 * rows * (context - rows / 2) * heads * head;
             let start = std::time::Instant::now();
@@ -7951,6 +7977,7 @@ mod tests {
                 mask: masked.then_some(&mask_vk),
                 scale,
                 causal: masked || causal_only,
+                sinks: None,
             })?
             .expect("the kernel takes this shape");
             let on_matrix_cores = positions > 1 && head_size.is_multiple_of(16);
@@ -7971,6 +7998,7 @@ mod tests {
                         mask: masked.then_some(&mask_vk),
                         scale,
                         causal: masked || causal_only,
+                        sinks: None,
                     })
                 };
                 let wide = |t: &Tensor| t.to_dtype(DType::F32);
@@ -8037,6 +8065,7 @@ mod tests {
             context: CONTEXT,
             scale: 1.0 / (HEAD as f32).sqrt(),
             keep: None,
+            sinks: None,
         };
         let whole = super::paged_prefill_in_pieces(&op, usize::MAX)?;
         let pieces = super::paged_prefill_in_pieces(&op, PIECE_WORK)?;

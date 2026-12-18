@@ -1422,6 +1422,8 @@ pub struct FlashAttn<'a> {
     pub mask: Option<&'a Tensor>,
     pub scale: f32,
     pub causal: bool,
+    /// A sink score a query head (`heads`), a decode's only: one more score each head's softmax takes, with a zero value.
+    pub sinks: Option<&'a Tensor>,
 }
 
 pub fn flash_attn(op: &FlashAttn<'_>) -> Result<Option<Tensor>> {
@@ -1445,6 +1447,8 @@ pub struct PagedPromptAttn<'a> {
     pub v: &'a Tensor,
     pub scale: f32,
     pub window: Option<usize>,
+    /// A sink score a query head (`heads`): one more score each head's softmax takes, with a zero value.
+    pub sinks: Option<&'a Tensor>,
 }
 
 pub fn paged_prompt_attn(op: &PagedPromptAttn<'_>) -> Result<Option<Tensor>> {
@@ -1673,6 +1677,8 @@ pub struct PagedPrefill<'a> {
     /// Each row's kept positions as bits, u32 `(rows, words)` (QSA's selection, [`qsa_keep_bits`]): a row attends
     /// only to the positions it keeps.
     pub keep: Option<&'a Tensor>,
+    /// A sink score a query head (`heads`): one more score each head's softmax takes, with a zero value.
+    pub sinks: Option<&'a Tensor>,
 }
 
 pub fn paged_prefill(op: &PagedPrefill<'_>) -> Result<Tensor> {
