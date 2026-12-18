@@ -262,6 +262,15 @@ impl Counters {
             .map(|(.., n)| n)
             .sum()
     }
+
+    /// Counter `name`'s nonzero label sets and their counts.
+    pub fn matching(&self, name: &str) -> Vec<(&Labels, u64)> {
+        self.0
+            .iter()
+            .filter(|(n, _, count)| n == name && *count > 0)
+            .map(|(_, labels, count)| (labels, *count))
+            .collect()
+    }
 }
 
 impl std::fmt::Debug for Counters {

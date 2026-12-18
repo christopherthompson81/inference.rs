@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use inference::{IsqType, Model, MultimodalModelBuilder, RequestBuilder};
+use inference::{ChatStreamEvent, IsqType, Model, MultimodalModelBuilder, RequestBuilder};
 
 const UQFF_EXTENSION: &str = "uqff";
 const UQFF_FILE: &str = "model.uqff";
@@ -41,6 +41,46 @@ pub async fn greedy(
         .as_ref()
         .map_or(0, |details| details.cached_tokens);
     Ok((trace, cached))
+}
+
+/// As [`greedy`] (without the cached count), streamed: `started` fires once the first token is out, so the request
+/// is decoding rather than waiting on its prompt.
+pub async fn greedy_streamed(
+    model: &Model,
+    request: RequestBuilder,
+    max_len: usize,
+    started: tokio::sync::oneshot::Sender<()>,
+) -> anyhow::Result<Trace> {
+    let request = request
+        .set_sampler_max_len(max_len)
+        .set_sampler_topk(1)
+        .return_logprobs(true)
+        .set_sampler_topn_logprobs(1);
+    let mut stream = model.stream_chat_request(request).await?;
+    let mut started = Some(started);
+    let mut trace = Trace::new();
+    while let Some(event) = stream.next().await {
+        match event {
+            ChatStreamEvent::Chunk(chunk) => {
+                trace.extend(
+                    chunk
+                        .choices
+                        .iter()
+                        .filter_map(|choice| choice.logprobs.as_ref())
+                        .map(|lp| (lp.top_logprobs[0].token, lp.top_logprobs[0].logprob)),
+                );
+                if !trace.is_empty()
+                    && let Some(started) = started.take()
+                {
+                    let _ = started.send(());
+                }
+            }
+            ChatStreamEvent::Error(error) => anyhow::bail!("{error:?}"),
+            _ => {}
+        }
+    }
+    anyhow::ensure!(!trace.is_empty(), "the model generated nothing");
+    Ok(trace)
 }
 
 /// The same ids, each step's logprob within `tolerance`.
