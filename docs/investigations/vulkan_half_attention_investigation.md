@@ -112,3 +112,21 @@ attention/paged filter; break probes with no UPDATE env.
 - Speed column not rerun: its decode rows run `flash_decode_split`, and the prompt kernels did not change since Run 2.
 
 **Implies:** commit Runs 2-3 as one step. Next: NVFP4 caches' 16-bit query (both dtypes), then the eager shapes.
+
+## Run 4 - 2026-12-17 21:05
+
+**Question:** the NVFP4 cache rows widened at both 16-bit dtypes. NVFP4 caches are not rotated, so can the decode read
+the 16-bit query as the f16 cache's decode does?
+
+**Change:** `decode_plan` rejects a 16-bit query only over a rotated cache (was: any quantized one); the backend's
+decode keeps the query 16-bit unless the cache is rotated. A first try also gave `paged_decode_quant_rows_main` a
+16-bit read: a probe zeroing its type passed every test, as those builds serve only the 2..8-bit caches, always rotated
+into f32; reverted.
+
+**Commands:** `INFERENCE_OP_MATRIX_UPDATE=1 scripts/local_ci.sh --vulkan --filter='test(/matrix_matches/)'`, the
+attention filter, then a probe forcing type 0 in `paged_decode_main`'s `load_q` under `CACHE_QUANT`.
+
+**Raw findings:** all 8 `kv_nvfp4_*` rows closed (bf16 and f16, decode and verify, heads 128 and 256); the paged op
+matrix lists no widened rows now (its f8e4m3 cache rows are errors at every dtype, F32 included: not this issue). The probe fails the op matrix (`kv_nvfp4_decode_d128` bf16 1.1, f16 0.92 off; f32 0.18).
+
+**Implies:** commit. Left from Run 1: `attn_blocks_d64_g1`, the kimi rows, `gemma3_eager` and the eager shapes.
