@@ -556,6 +556,73 @@ mod tests {
         Ok(())
     }
 
+    // f32s narrowed to f16 round to nearest even as the CPU does, through the 16-bit kernels' conversion and the
+    // matrix-core input one: ties both ways, a step below and above each, subnormals, f16's range edge and NaN
+    #[test]
+    fn f16_narrowing_rounds_to_nearest_even() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        // -18344.027 sits 0.027 past a tie, toward the larger step
+        let mut x = vec![
+            -18344.027f32,
+            1.0 + 2f32.powi(-11),
+            1.0 + 3.0 * 2f32.powi(-11),
+            2049.0,
+            2051.0,
+            65504.0,
+            65519.0,
+            65520.0,
+            -70000.0,
+            2f32.powi(-25),
+            3.0 * 2f32.powi(-25),
+            2f32.powi(-14) - 2f32.powi(-25),
+            6e-8,
+            0.0,
+            -0.0,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        x.extend((0..2000).map(|i| ((i * 7919 % 4001) as f32 - 2000.0) * 0.37719));
+        let want: Vec<u16> = x
+            .iter()
+            .map(|&v| half::f16::from_f32(v).to_bits())
+            .collect();
+        let src = buffer(&context, &x)?;
+        let narrowed = Arc::new(Buffer::new(
+            context.device(),
+            x.len().next_multiple_of(2) * 2,
+        )?);
+        // the first value off as (value, got, want), a NaN matching any NaN (payloads differ by build)
+        let first_off = |b: &Arc<Buffer>| -> Result<Option<(f32, u16, u16)>> {
+            let bytes = b.read()?;
+            let nan = |h: u16| half::f16::from_bits(h).is_nan();
+            Ok(bytes.as_chunks::<2>().0[..x.len()]
+                .iter()
+                .map(|h| u16::from_le_bytes(*h))
+                .zip(&want)
+                .zip(&x)
+                .find(|((g, w), _)| g != *w && !(nan(*g) && nan(**w)))
+                .map(|((g, w), v)| (*v, g, *w)))
+        };
+        context
+            .record(|r| r.convert_half((&src, 0), x.len(), &narrowed, false, crate::Half::F16))?;
+        assert_eq!(first_off(&narrowed)?, None, "the 16-bit kernels' narrowing");
+        let mut fed = false;
+        context.record(|r| {
+            fed = r.narrow_f16((&src, 0), x.len(), &narrowed)?;
+            Ok(())
+        })?;
+        if fed {
+            assert_eq!(
+                first_off(&narrowed)?,
+                None,
+                "the matrix-core input conversion"
+            );
+        }
+        Ok(())
+    }
+
     // a captured chain replays as often as asked with its input rewritten in place before each, matching the formula;
     // reading back or uploading inside a capture fails rather than reading what never ran or replaying stale data
     #[test]

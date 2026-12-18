@@ -1,5 +1,5 @@
 #version 450
-// x as f16 for the matrix-core kernels: `count` f32s (bf16s with X_BF16) from x_base, two a thread, into h from pair
+// x as f16 for the matrix-core kernels: `count` f32s (bf16s or f16s by X_TYPE) from x_base, two a thread, into h from pair
 // h_base.
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -8,7 +8,8 @@
 
 layout(local_size_x = 256) in;
 
-layout(constant_id = 0) const bool X_BF16 = false;
+// 0 x as f32, 1 as bf16, 2 as f16
+layout(constant_id = 0) const uint X_TYPE = 0;
 
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
@@ -20,13 +21,17 @@ layout(push_constant) uniform PushConstants {
     uint h_base;
 } pc;
 
+float load(uint at) {
+    return X_TYPE == 1 ? bf16_bits_to_f32(uint(x16[at])) : X_TYPE == 2 ? unpackHalf2x16(uint(x16[at])).x : x[at];
+}
+
 void main() {
     uint i = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256) + gl_GlobalInvocationID.x;
     if (2 * i >= pc.count) {
         return;
     }
     uint at = pc.x_base + 2 * i;
-    float a = X_BF16 ? bf16_bits_to_f32(uint(x16[at])) : x[at];
-    float b = 2 * i + 1 >= pc.count ? 0.0 : X_BF16 ? bf16_bits_to_f32(uint(x16[at + 1])) : x[at + 1];
+    float a = load(at);
+    float b = 2 * i + 1 >= pc.count ? 0.0 : load(at + 1);
     h[pc.h_base + i] = f16vec2(float16_t(a), float16_t(b));
 }

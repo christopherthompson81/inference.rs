@@ -8,6 +8,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 #include "bf16.glsl"
+#include "y_half.glsl"
 
 #ifndef SUBGROUPS
 #define SUBGROUPS 8
@@ -35,7 +36,7 @@ layout(push_constant) uniform PushConstants {
     uint w_base;
     uint x_base;
     uint y_base;
-    // activation rows, at most 8 (`x` holds 8 from x_base); bit 17 stores y as bf16 (kernels.rs' Y_BF16_ROWS)
+    // activation rows, at most 8 (`x` holds 8 from x_base); bit 17 stores y as bf16, bit 18 as f16 (kernels.rs' Y_BF16_ROWS, Y_F16_ROWS)
     uint m;
 #ifdef GLU
     // `w2` as `w_base`, the GLU's MapOp number, and each weight's tensor-wide scale (NVFP4's second level; else 1)
@@ -47,4 +48,6 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 const uint MVC_Y_BF16 = 0x20000u;
+const uint MVC_Y_F16 = 0x40000u;
+const uint MVC_Y_FORMAT = MVC_Y_BF16 | MVC_Y_F16;
 

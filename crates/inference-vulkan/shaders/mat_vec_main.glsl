@@ -45,8 +45,9 @@ shared bool last_of_block;
 #define STORE_Y(at, v) y[at] = v;
 #else
 #include "bf16.glsl"
-// y as bf16 where pc.m's Y_BF16_ROWS bit is set
-#define STORE_Y(at, v) if ((pc.m & 0x20000u) != 0u) { y16[at] = uint16_t(f32_to_bf16_bits(v)); } else { y[at] = v; }
+#include "y_half.glsl"
+// y as bf16 or f16 where pc.m's Y_BF16_ROWS or Y_F16_ROWS bit is set
+#define STORE_Y(at, v) if ((pc.m & 0x60000u) != 0u) { y16[at] = y_half(v, (pc.m & 0x40000u) != 0u); } else { y[at] = v; }
 #endif
 
 #ifdef PAIR_BLOCKS

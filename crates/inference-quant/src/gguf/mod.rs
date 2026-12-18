@@ -549,8 +549,8 @@ pub fn qmatmul_forward(w: &QMatMul, a: &Tensor) -> Result<Tensor> {
             return Ok(out);
         }
     }
-    // Vulkan's quantized matvec reads and writes bf16 itself
-    if a.dtype() == DType::BF16
+    // Vulkan's quantized matvec reads and writes 16-bit floats itself
+    if matches!(a.dtype(), DType::BF16 | DType::F16)
         && let QMatMul::QTensor(q) = w
         && q.vulkan_block_weight()?.is_some()
     {

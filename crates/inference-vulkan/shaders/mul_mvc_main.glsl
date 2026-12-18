@@ -142,7 +142,7 @@ void main() {
     for (uint t = gl_LocalInvocationID.x; t < OUT_ROWS * TOKENS; t += gl_WorkGroupSize.x) {
         uint r = t / TOKENS;
         uint j = t % TOKENS;
-        if (n0 + r < pc.rows && j < (pc.m & ~MVC_Y_BF16)) {
+        if (n0 + r < pc.rows && j < (pc.m & ~MVC_Y_FORMAT)) {
             float sum = 0.0;
             [[unroll]] for (uint s = 0; s < SUBGROUPS; s++) {
                 sum += c_tile[s * ROWS * TOKENS + t];
@@ -159,8 +159,8 @@ void main() {
 #endif
             {
                 uint at = pc.y_base + j * pc.rows + n0 + r;
-                if ((pc.m & MVC_Y_BF16) != 0u) {
-                    y16[at] = uint16_t(f32_to_bf16_bits(sum));
+                if ((pc.m & MVC_Y_FORMAT) != 0u) {
+                    y16[at] = y_half(sum, (pc.m & MVC_Y_F16) != 0u);
                 } else {
                     y[at] = sum;
                 }

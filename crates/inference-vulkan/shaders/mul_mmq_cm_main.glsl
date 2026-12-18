@@ -366,8 +366,8 @@ void main() {
                     uint out_row = y_row(token);
                     float v = layout_held ? sums[(r * CM_COLS + c) * ELEMS + e] : uintBitsToFloat(0x7fc00000u);
                     uint at = pc.y_base + out_row * pc.rows + row;
-                    if (y_bf16()) {
-                        y16[at] = uint16_t(f32_to_bf16_bits(v));
+                    if (y_format() != 0u) {
+                        y16[at] = y_half(v, y_format() == Y_F16_BIT);
                     } else {
                         y[at] = v;
                     }

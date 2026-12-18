@@ -71,7 +71,7 @@ layout(push_constant) uniform PushConstants {
     uint y_base;
     // workgroups per grid row, the grid's second dimension carrying what one dimension's limit cannot
     uint groups_x;
-    // activation rows; output row m is `rows` long; bit 16 marks residual blocks, bit 17 y as bf16
+    // activation rows; output row m is `rows` long; bit 16 marks residual blocks, bit 17 y as bf16, bit 18 y as f16
     uint m;
     // where the blocks' (d, d * sum q) start, in vec2s (the packed words come first in the same buffer)
     uint s_off;

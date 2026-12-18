@@ -47,8 +47,8 @@ uint x_row(uint j) {
     return routing[first + j] / pc.x_div;
 }
 
-bool y_bf16() {
-    return false;
+uint y_format() {
+    return 0u;
 }
 
 uint y_row(uint j) {
