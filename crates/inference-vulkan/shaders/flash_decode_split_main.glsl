@@ -51,6 +51,8 @@ layout(push_constant) uniform PushConstants {
     uint slices;
     // a softcap's cap (cap tanh(s / cap) on each scaled score), 0 for none
     float softcap;
+    // the rows a kv head's keys and values span, keys or more (a window's last keys read in place from a wider cache)
+    uint key_stride;
 } pc;
 
 const uint THREADS = 128;
@@ -85,7 +87,7 @@ void main() {
     uint row = h4 + 1;
     uint start = c * pc.chunk;
     uint stop = min(pc.keys, start + pc.chunk);
-    uint kv_base = (batch * pc.kv_heads + kvh) * pc.keys * h4;
+    uint kv_base = (batch * pc.kv_heads + kvh) * pc.key_stride * h4;
 
     for (uint i = t; i < n_heads * h4; i += THREADS) {
         qs[i] = load4(q[pc.q_off + (batch * pc.heads + head0) * h4 + i]) * pc.scale;

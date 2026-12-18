@@ -4904,7 +4904,7 @@ impl Recorder<'_> {
 
 pub(crate) const FLASH_BINDINGS: usize = 5;
 pub(crate) const FLASH_PUSH_BYTES: u32 = 17 * 4;
-pub(crate) const FLASH_SPLIT_PUSH_BYTES: u32 = 15 * 4;
+pub(crate) const FLASH_SPLIT_PUSH_BYTES: u32 = 16 * 4;
 // flash_decode_split: the query vec4s and heads a workgroup holds, the workgroups a call aims for (its chunks sized to
 // fill them), and the step a chunk's keys are counted in
 const FLASH_SPLIT_Q4: usize = 512;
@@ -4964,6 +4964,8 @@ pub struct FlashAttn<'a> {
     pub sinks: Option<Sinks<'a>>,
     /// softcap.glsl's cap on each scaled score
     pub softcap: Option<f32>,
+    /// The rows a kv head's keys and values span in `k` and `v`, `keys` or more (a decode's only; a prompt's are `keys`).
+    pub key_stride: usize,
 }
 
 impl FlashAttn<'_> {
@@ -5076,6 +5078,7 @@ impl Recorder<'_> {
             group / slice,
         ])?);
         bytes.extend(cap_bytes(op.softcap));
+        bytes.extend(words(&[op.key_stride])?);
         // without a mask the queries stand in for its binding, never read
         let mask = op.mask.map_or(op.q.0, |m| m.0);
         let kernels = &self.context.kernels;
