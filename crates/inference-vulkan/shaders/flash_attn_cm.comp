@@ -12,6 +12,9 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_GOOGLE_include_directive : require
+#include "half4.glsl"
+#include "y_half.glsl"
 
 layout(local_size_x = 128) in;
 
@@ -20,6 +23,11 @@ layout(std430, binding = 1) readonly buffer K { vec4 k[]; };
 layout(std430, binding = 2) readonly buffer V { vec4 v[]; };
 layout(std430, binding = 3) readonly buffer MK { float mask[]; };
 layout(std430, binding = 4) writeonly buffer O { float o[]; };
+// Q, K, V and the output as bf16 or f16, by q_off's type (half4.glsl)
+layout(std430, binding = 0) readonly buffer Q16 { uvec2 q16[]; };
+layout(std430, binding = 1) readonly buffer K16 { uvec2 k16[]; };
+layout(std430, binding = 2) readonly buffer V16 { uvec2 v16[]; };
+layout(std430, binding = 4) writeonly buffer O16 { uint16_t o16[]; };
 
 layout(push_constant) uniform PushConstants {
     uint positions;
@@ -28,7 +36,7 @@ layout(push_constant) uniform PushConstants {
     uint kv_heads;
     uint head4;
     float scale;
-    // in vec4s, the mask's in floats
+    // in vec4s, the mask's in floats; q_off's top bits the operands' type (half4.glsl)
     uint q_off;
     uint k_off;
     uint v_off;
@@ -80,6 +88,8 @@ void main() {
     uint hs = hs4 * 4;
     uint chunks = hs / M;
     uint offset = pc.keys - pc.positions;
+    uint type = pc.q_off >> OFF_TYPE_SHIFT;
+    uint q_off = pc.q_off & OFF_MASK;
 
     // this thread's row of the softmax (a pair of lanes a row, half the tile each)
     uint srow = sg * M + lane / 2;
@@ -103,7 +113,7 @@ void main() {
             vec4 x = vec4(0.0);
             if (r < positions * group && p < pc.positions) {
                 uint head = kvh * group + r % group;
-                x = q[pc.q_off + ((batch * pc.heads + head) * pc.positions + p) * hs4 + d / 4];
+                x = LOAD4(q, q16, q_off + ((batch * pc.heads + head) * pc.positions + p) * hs4 + d / 4, type);
             }
             uint at = (i / hs4) * KV_STRIDE + d;
             keys_sh[at] = float16_t(x.x);
@@ -137,8 +147,8 @@ void main() {
             uint d = (i % hs4) * 4;
             bool in_tile = p0 + p < end;
             uint at4 = kv_base + (p0 + p) * hs4 + d / 4;
-            vec4 kx = in_tile ? k[pc.k_off + at4] : vec4(0.0);
-            vec4 vx = in_tile ? v[pc.v_off + at4] : vec4(0.0);
+            vec4 kx = in_tile ? LOAD4(k, k16, pc.k_off + at4, type) : vec4(0.0);
+            vec4 vx = in_tile ? LOAD4(v, v16, pc.v_off + at4, type) : vec4(0.0);
             uint at = p * KV_STRIDE + d;
             keys_sh[at] = float16_t(kx.x);
             keys_sh[at + 1] = float16_t(kx.y);
@@ -247,7 +257,12 @@ void main() {
             if (live) {
                 [[unroll]] for (uint j = 0; j < M / 2; j++) {
                     uint col = side * (M / 2) + j;
-                    o[at + c * M + col] = scores[srow * S_STRIDE + col] * inv;
+                    float y = scores[srow * S_STRIDE + col] * inv;
+                    if (type != 0u) {
+                        o16[at + c * M + col] = y_half(y, type == 2u);
+                    } else {
+                        o[at + c * M + col] = y;
+                    }
                 }
             }
             subgroupBarrier();

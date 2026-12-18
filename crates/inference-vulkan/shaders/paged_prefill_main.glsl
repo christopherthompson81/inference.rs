@@ -10,6 +10,10 @@
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
+#extension GL_GOOGLE_include_directive : require
+#include "half4.glsl"
+// Q as bf16 or f16, by q_off's type (half4.glsl)
+layout(std430, binding = 0) readonly buffer Q16 { uvec2 q16[]; };
 #ifdef CACHE_F16
 #define CACHE_VEC4 f16vec4
 #else
@@ -155,7 +159,9 @@ void main() {
     vec4 qv[HALF4];
     vec4 acc[HALF4];
     [[unroll]] for (uint i = 0; i < HALF4; i++) {
-        qv[i] = live && i < half4 ? q[pc.q_off + (row * pc.heads + head) * hs4 + side * half4 + i] : vec4(0.0);
+        qv[i] = live && i < half4 ? LOAD4(q, q16, (pc.q_off & OFF_MASK) + (row * pc.heads + head) * hs4 + side * half4 + i,
+                                          pc.q_off >> OFF_TYPE_SHIFT)
+                                  : vec4(0.0);
         acc[i] = vec4(0.0);
     }
     float m = MASKED;

@@ -1,18 +1,19 @@
 #version 450
 // `out` = `x` with every 32 consecutive values (from x_off, `groups` of them) through the normalized 32-wide Hadamard
-// transform: a query rotated into a quantized cache's space, or attention's output rotated back out of it. HALVES
-// FROM_BF16 reads bf16 `x` (a bf16 query), TO_BF16 writes bf16 `o` (a bf16 layer's attention output).
+// transform: a query rotated into a quantized cache's space, or attention's output rotated back out of it. HALVES holds
+// `x`'s type in its low two bits and `o`'s above them (0 f32, 1 bf16, 2 f16): a 16-bit query, a 16-bit layer's output.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_16bit_storage : require
 #include "kv_quant.glsl"
-#include "bf16.glsl"
+#include "half4.glsl"
+#include "y_half.glsl"
 
 layout(local_size_x = 64) in;
 
-const uint FROM_BF16 = 1;
-const uint TO_BF16 = 2;
 layout(constant_id = 0) const uint HALVES = 0;
+const uint FROM_TYPE = HALVES & 3u;
+const uint TO_TYPE = HALVES >> 2;
 
 layout(std430, binding = 0) buffer X { float x[]; };
 layout(std430, binding = 0) buffer X16 { uint16_t x16[]; };
@@ -34,13 +35,13 @@ void main() {
     float v[32];
     [[unroll]] for (uint i = 0; i < 32; i++) {
         uint at = pc.x_off + g * 32 + i;
-        v[i] = HALVES == FROM_BF16 ? bf16_bits_to_f32(uint(x16[at])) : x[at];
+        v[i] = FROM_TYPE != 0u ? half_bits_to_f32(uint(x16[at]), FROM_TYPE) : x[at];
     }
     hadamard32(v);
     [[unroll]] for (uint i = 0; i < 32; i++) {
         uint at = pc.o_off + g * 32 + i;
-        if (HALVES == TO_BF16) {
-            o16[at] = uint16_t(f32_to_bf16_bits(v[i]));
+        if (TO_TYPE != 0u) {
+            o16[at] = y_half(v[i], TO_TYPE == 2u);
         } else {
             o[at] = v[i];
         }

@@ -436,12 +436,12 @@ pub struct MoeCombine<'a> {
     pub y_half: Option<Half>,
 }
 
-/// Which side of [`Recorder::hadamard_32`] holds bf16.
+/// Which side of [`Recorder::hadamard_32`] holds a 16-bit float.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HadamardHalves {
     None,
-    FromBf16,
-    ToBf16,
+    From(Half),
+    To(Half),
 }
 
 pub struct Hyper<'a> {
@@ -3771,8 +3771,8 @@ pub struct PagedWrite<'a> {
     pub key_cache: &'a Arc<Buffer>,
     pub value_cache: &'a Arc<Buffer>,
     pub slots: At<'a>,
-    /// The key and value rows are bf16 (into an f16 or quantized cache only).
-    pub bf16: bool,
+    /// The key and value rows as this 16-bit float (into an f16 or quantized cache only), or f32.
+    pub half: Option<Half>,
 }
 
 /// One sequence's `rows` prompt queries `(rows, heads, head_size)` over its `context` cached positions (the rows'
@@ -3795,6 +3795,8 @@ pub struct PagedPrefill<'a> {
     /// Each row's kept positions as bits (QSA's selection), `(rows, words)` u32 from the given element, and the
     /// words a row: a row attends only to the positions it keeps (within its causal and window bounds).
     pub keep: Option<(At<'a>, usize)>,
+    /// `q` and `out` as this 16-bit float, or f32.
+    pub half: Option<Half>,
 }
 
 impl PagedPrefill<'_> {
@@ -3883,8 +3885,8 @@ pub struct PagedDecode<'a> {
     pub context_lens: At<'a>,
     pub partials: &'a Arc<Buffer>,
     pub out: &'a Arc<Buffer>,
-    /// `q` and `out` hold bf16 (over an f16 cache only).
-    pub bf16: bool,
+    /// `q` and `out` as this 16-bit float (over an f16 cache only), or f32.
+    pub half: Option<Half>,
     /// An f32 sink score a query head: one more score each head's softmax takes, with a zero value.
     pub sinks: Option<At<'a>>,
 }
@@ -3938,9 +3940,9 @@ impl Recorder<'_> {
         if op.tokens == 0 {
             return Ok(());
         }
-        if op.bf16 && !s.f16 && s.quant.is_none() {
+        if op.half.is_some() && !s.f16 && s.quant.is_none() {
             return Err(Error::Invalid(
-                "bf16 rows are written only into an f16 or quantized cache".into(),
+                "16-bit rows are written only into an f16 or quantized cache".into(),
             ));
         }
         if let Some((k_bits, v_bits)) = s.quant {
@@ -3968,7 +3970,7 @@ impl Recorder<'_> {
             .min(MAX_GROUPS) as u32;
         self.context
             .kernels
-            .paged_cache_write(op.shape, op.bf16)
+            .paged_cache_write(op.shape, op.half)
             .dispatch(self, &buffers.map(|b| b.buffer), &bytes, [groups, 1, 1]);
         for buffer in buffers {
             self.retain(buffer.clone());
@@ -4005,10 +4007,10 @@ impl Recorder<'_> {
             op.slots.0,
         ];
         let kernels = &self.context.kernels;
-        let pipeline = if op.bf16 {
-            &kernels.paged_cache_write_quant_bf16
-        } else {
-            &kernels.paged_cache_write_quant
+        let pipeline = match op.half {
+            Some(Half::Bf16) => &kernels.paged_cache_write_quant_bf16,
+            Some(Half::F16) => &kernels.paged_cache_write_quant_f16,
+            None => &kernels.paged_cache_write_quant,
         };
         pipeline.dispatch(
             self,
@@ -4024,7 +4026,7 @@ impl Recorder<'_> {
 
     /// `out` = `x` with each of `values / 32` consecutive groups through the normalized 32-wide Hadamard transform
     /// (its own inverse: a query into a quantized cache's space, attention's output back out); in place when both
-    /// name the same place. f32 both, or bf16 `x` or (not both) `out` per `halves`.
+    /// name the same place. f32 both, or a 16-bit `x` or (not both) `out` per `halves`.
     pub fn hadamard_32(
         &self,
         x: At<'_>,
@@ -4044,8 +4046,10 @@ impl Recorder<'_> {
         let kernels = &self.context.kernels;
         let pipeline = match halves {
             HadamardHalves::None => &kernels.hadamard_32,
-            HadamardHalves::FromBf16 => &kernels.hadamard_32_from_bf16,
-            HadamardHalves::ToBf16 => &kernels.hadamard_32_to_bf16,
+            HadamardHalves::From(Half::Bf16) => &kernels.hadamard_32_from_bf16,
+            HadamardHalves::From(Half::F16) => &kernels.hadamard_32_from_f16,
+            HadamardHalves::To(Half::Bf16) => &kernels.hadamard_32_to_bf16,
+            HadamardHalves::To(Half::F16) => &kernels.hadamard_32_to_f16,
         };
         pipeline.dispatch(
             self,
@@ -4119,7 +4123,7 @@ impl Recorder<'_> {
         let mut bytes = words(&[op.heads, s.kv_heads, s.head_size, s.block_size])?;
         bytes.extend_from_slice(&op.scale.to_bits().to_le_bytes());
         bytes.extend(words(&[
-            op.q.1 / PAGED_X,
+            typed_off(op.q.1 / PAGED_X, op.half)?,
             op.block_table.1,
             op.context,
             op.rows,
@@ -4194,7 +4198,15 @@ impl Recorder<'_> {
         self.context.kernels.paged_decode_reduce.dispatch(
             self,
             &[op.partials.buffer, op.out.0.buffer, op.partials.buffer],
-            &words(&[s.head_size, splits, op.out.1, 0, op.heads, 0, 0])?,
+            &words(&[
+                s.head_size,
+                splits,
+                op.out.1,
+                half_type(op.half),
+                op.heads,
+                0,
+                0,
+            ])?,
             [
                 (op.rows * op.heads) as u32,
                 s.head_size.div_ceil(PAGED_REDUCE_THREADS) as u32,
@@ -4576,7 +4588,7 @@ impl Recorder<'_> {
         if s.head_size == 0
             || (s.head_size > MAX_PAGED_WIDE_HEAD && !head_512)
             // a quantized cache's query is rotated into f32 first
-            || op.bf16 && s.quant.is_some()
+            || op.half.is_some() && s.quant.is_some()
             || !s.head_size.is_multiple_of(PAGED_X)
             || !s.readable()
             || s.kv_heads == 0
@@ -4639,7 +4651,7 @@ impl Recorder<'_> {
             bytes.extend(words(&[
                 op.window.unwrap_or(0),
                 head_splits,
-                usize::from(op.bf16),
+                half_type(op.half),
             ])?);
             if let Some(reason) = &stream_rejection {
                 self.profile_fallback(|| reason.clone());
@@ -4681,7 +4693,7 @@ impl Recorder<'_> {
                     s.head_size,
                     chunks,
                     first * op.heads * s.head_size,
-                    usize::from(op.bf16),
+                    half_type(op.half),
                     op.heads,
                     usize::from(op.sinks.is_some()),
                     op.sinks.map_or(0, |s| s.1),
@@ -4718,6 +4730,25 @@ pub(crate) const BIASED_DECODE_PUSH_BYTES: u32 = 13 * 4;
 const FLASH_ROWS: usize = 128;
 const FLASH_MAX_HEAD: usize = 128;
 const FLASH_VEC: usize = 4;
+// half4.glsl's OFF_TYPE_SHIFT: an operand's type (0 f32, 1 bf16, 2 f16) in its offset word's top bits
+const OFF_TYPE_SHIFT: u32 = 30;
+
+// a value's type code as the kernels read it (half4.glsl, y_half.glsl, paged_decode_reduce.comp's o_type)
+pub(crate) fn half_type(half: Option<Half>) -> usize {
+    match half {
+        None => 0,
+        Some(Half::Bf16) => 1,
+        Some(Half::F16) => 2,
+    }
+}
+
+// an offset word (in vec4s) carrying its operand's type in the top bits
+fn typed_off(off: usize, half: Option<Half>) -> Result<usize> {
+    if off >> OFF_TYPE_SHIFT != 0 {
+        return Err(Error::Invalid(format!("an operand offset of {off} vec4s")));
+    }
+    Ok(off | (half_type(half) << OFF_TYPE_SHIFT))
+}
 
 /// Fused prompt attention over contiguous f32 `q` `(batch, heads, positions, head_size)` and `k`, `v`
 /// `(batch, kv_heads, keys, head_size)` into `out` laid out as `q`, for positions `first..first + count` (a call's
@@ -4739,7 +4770,8 @@ pub struct FlashAttn<'a> {
     pub v: At<'a>,
     pub mask: Option<At<'a>>,
     pub out: &'a Arc<Buffer>,
-    /// `q`, `k` and `v` as this 16-bit float (one position only), or f32; `out` is f32 either way.
+    /// `q`, `k`, `v` and `out` as this 16-bit float, or f32 (a prompt's only on the matrix-core kernel:
+    /// [`FlashAttn::supports_half_prompt`]).
     pub half: Option<crate::Half>,
 }
 
@@ -4755,6 +4787,18 @@ impl FlashAttn<'_> {
         } else {
             Self::supports(self.heads, self.kv_heads, self.head_size)
         }
+    }
+
+    /// Whether the prompt kernel takes this shape with 16-bit operands: the matrix-core one only.
+    pub fn supports_half_prompt(
+        context: &crate::Context,
+        heads: usize,
+        kv_heads: usize,
+        head_size: usize,
+    ) -> bool {
+        context.has_matrix_cores()
+            && Self::supports(heads, kv_heads, head_size)
+            && cm_prompt_shape(heads / kv_heads, head_size)
     }
 
     /// Whether the kernel takes this shape at one position (decode), which reads wider heads.
@@ -4863,7 +4907,7 @@ impl Recorder<'_> {
         kernels.paged_decode_reduce.dispatch(
             self,
             &[partials.buffer, op.out.buffer, partials.buffer],
-            &words(&[op.head_size, chunks, 0, 0, op.heads, 0, 0])?,
+            &words(&[op.head_size, chunks, 0, half_type(op.half), op.heads, 0, 0])?,
             [
                 rows as u32,
                 op.head_size.div_ceil(PAGED_REDUCE_THREADS) as u32,
@@ -4932,7 +4976,7 @@ impl Recorder<'_> {
         if !op.shape_supported()
             || (op.causal && op.keys < op.positions)
             || op.first + op.count > op.positions
-            || (op.half.is_some() && op.positions != 1)
+            || (op.half.is_some() && op.positions != 1 && self.flash_attn_cm(op).is_none())
             || ![op.q.1, op.k.1, op.v.1].into_iter().all(vec4)
         {
             return Err(Error::Invalid(format!(
@@ -4957,7 +5001,7 @@ impl Recorder<'_> {
         ])?;
         bytes.extend_from_slice(&op.scale.to_bits().to_le_bytes());
         bytes.extend(words(&[
-            op.q.1 / FLASH_VEC,
+            typed_off(op.q.1 / FLASH_VEC, op.half)?,
             op.k.1 / FLASH_VEC,
             op.v.1 / FLASH_VEC,
             op.mask.map_or(0, |m| m.1),
@@ -5007,15 +5051,18 @@ impl Recorder<'_> {
 impl Recorder<'_> {
     // the matrix-core prompt attention, for the heads and groups paged_prefill_cm tiles
     fn flash_attn_cm(&self, op: &FlashAttn<'_>) -> Option<&crate::kit::Pipeline> {
-        let group = op.heads / op.kv_heads;
-        if !op.head_size.is_multiple_of(PREFILL_CM_HEAD_STEP)
-            || op.head_size > PREFILL_CM_MAX_HEAD
-            || group > PREFILL_CM_ROWS
-        {
+        if !cm_prompt_shape(op.heads / op.kv_heads, op.head_size) {
             return None;
         }
         Some(&self.context.coop.as_ref()?.flash_attn)
     }
+}
+
+// the heads and groups paged_prefill_cm's tiling (and flash_attn_cm's) takes
+fn cm_prompt_shape(group: usize, head_size: usize) -> bool {
+    head_size.is_multiple_of(PREFILL_CM_HEAD_STEP)
+        && head_size <= PREFILL_CM_MAX_HEAD
+        && group <= PREFILL_CM_ROWS
 }
 
 pub(crate) const RANKED_DRAW_BINDINGS: usize = 5;

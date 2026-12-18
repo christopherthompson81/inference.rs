@@ -6,7 +6,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_shader_16bit_storage : require
-#include "bf16.glsl"
+#include "half4.glsl"
 
 #ifndef STREAM_THREADS
 #define STREAM_THREADS 128
@@ -14,7 +14,7 @@
 layout(local_size_x = STREAM_THREADS) in;
 
 layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
-layout(std430, binding = 0) readonly buffer Q16 { uint16_t q16[]; };
+layout(std430, binding = 0) readonly buffer Q16 { uvec2 q16[]; };
 layout(std430, binding = 1) readonly buffer KC { f16vec4 key_cache[]; };
 layout(std430, binding = 2) readonly buffer VC { f16vec4 value_cache[]; };
 layout(std430, binding = 3) readonly buffer BT { uint block_tables[]; };
@@ -40,17 +40,13 @@ layout(push_constant) uniform PushConstants {
     uint window;
     // workgroups a kv head's query heads split over, each taking group / head_splits of them
     uint head_splits;
-    // the query is bf16
-    uint q_bf16;
+    // the query is f32, bf16 or f16 (0, 1, 2)
+    uint q_type;
 } pc;
 
-// the query's vec4 at index i (in vec4s), from bf16 values where pc.q_bf16 is set
+// the query's vec4 at index i (in vec4s)
 vec4 load_q(uint i) {
-    if (pc.q_bf16 == 0u) {
-        return q[i];
-    }
-    return vec4(bf16_bits_to_f32(uint(q16[4 * i])), bf16_bits_to_f32(uint(q16[4 * i + 1])),
-        bf16_bits_to_f32(uint(q16[4 * i + 2])), bf16_bits_to_f32(uint(q16[4 * i + 3])));
+    return LOAD4(q, q16, i, pc.q_type);
 }
 
 const uint THREADS = STREAM_THREADS;

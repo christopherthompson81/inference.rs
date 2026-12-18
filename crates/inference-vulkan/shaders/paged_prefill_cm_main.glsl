@@ -16,6 +16,10 @@
 layout(local_size_x = 128) in;
 
 layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
+#extension GL_GOOGLE_include_directive : require
+#include "half4.glsl"
+// Q as bf16 or f16, by q_off's type (half4.glsl)
+layout(std430, binding = 0) readonly buffer Q16 { uvec2 q16[]; };
 #ifdef CACHE_QUANT
 layout(std430, binding = 1) readonly buffer KC { uint key_cache[]; };
 layout(std430, binding = 2) readonly buffer VC { uint value_cache[]; };
@@ -205,7 +209,8 @@ void main() {
             uint p = pos0 + r / group;
             vec4 v = vec4(0.0);
             if (r < positions * group && p < pc.rows) {
-                v = q[pc.q_off + (p * pc.heads + kvh * group + r % group) * hs4 + d / 4];
+                v = LOAD4(q, q16, (pc.q_off & OFF_MASK) + (p * pc.heads + kvh * group + r % group) * hs4 + d / 4,
+                          pc.q_off >> OFF_TYPE_SHIFT);
             }
             uint at = (i / hs4) * KV_STRIDE + d;
             keys[at] = float16_t(v.x);

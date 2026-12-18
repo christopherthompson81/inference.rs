@@ -10,7 +10,7 @@ flash_next_paged f16 widened:convert_f16,convert_half_f16
 nemotron_h_paged bf16 widened:convert_bf16
 nemotron_h_paged f16 widened:convert_f16,convert_half_f16,widen_f16
 kimi_linear_paged bf16 widened:convert_bf16
-kimi_linear_paged f16 widened:convert_f16,convert_half_f16,widen_f16
+kimi_linear_paged f16 widened:convert_half_f16,widen_f16
 falcon_h1_paged bf16 widened:convert_bf16
 falcon_h1_paged f16 widened:convert_f16,convert_half_f16,widen_f16
 ernie4_5_moe_paged bf16 widened:convert_bf16
