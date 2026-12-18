@@ -19,7 +19,7 @@ pub use cpu::{copy_blocks, gather_kv_cache, kv_scale_update, paged_attention, re
 mod cuda;
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 pub use cuda::*;
-// a CUDA build's Vulkan device runs the shared module's kernels, which hand Vulkan tensors to its backend
+// a CUDA build's Vulkan and CPU devices run the shared module's kernels, which hand Vulkan tensors to its backend
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 pub use vulkan_or_cuda::{copy_blocks, gather_kv_cache, paged_attention, reshape_and_cache};
 
@@ -38,7 +38,7 @@ mod vulkan_or_cuda {
         value_cache: &Tensor,
         slot_mapping: &Tensor,
     ) -> Result<()> {
-        let write = if key_cache.device().is_vulkan() {
+        let write = if !key_cache.device().is_cuda() {
             crate::cpu::reshape_and_cache
         } else {
             crate::cuda::reshape_and_cache
@@ -65,7 +65,7 @@ mod vulkan_or_cuda {
         num_tokens: usize,
         out_dtype: DType,
     ) -> Result<(Tensor, Tensor)> {
-        let gather = if key_cache.device().is_vulkan() {
+        let gather = if !key_cache.device().is_cuda() {
             crate::cpu::gather_kv_cache
         } else {
             crate::cuda::gather_kv_cache
@@ -87,8 +87,8 @@ mod vulkan_or_cuda {
         value_caches: Vec<&mut Tensor>,
         block_mapping: &HashMap<usize, Vec<usize>>,
     ) -> Result<()> {
-        let vulkan = key_caches.first().is_some_and(|c| c.device().is_vulkan());
-        let copy = if vulkan {
+        let cuda = key_caches.first().is_some_and(|c| c.device().is_cuda());
+        let copy = if !cuda {
             crate::cpu::copy_blocks
         } else {
             crate::cuda::copy_blocks
@@ -96,7 +96,7 @@ mod vulkan_or_cuda {
         copy(key_caches, value_caches, block_mapping)
     }
 
-    /// The Standard layout's paged decode, which on a CUDA build only a Vulkan device runs.
+    /// The Standard layout's paged decode, which on a CUDA build only Vulkan and CPU devices run.
     pub use crate::cpu::paged_attention;
 }
 

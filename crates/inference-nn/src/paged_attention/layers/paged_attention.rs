@@ -181,13 +181,14 @@ fn block_aligned_window_len_for_query(
     full_len - block_aligned_sliding_window_start(full_len, query_len, window, block_size)
 }
 
-// Vulkan's quantized caches: HND rows of bytes, though its kernels take the standard path
-fn is_vulkan_quant_cache(key_cache: &Tensor) -> bool {
-    key_cache.device().is_vulkan() && key_cache.dtype() == DType::U8
+// Vulkan's and the CPU's quantized caches: HND rows, though their kernels take the standard path
+fn is_hnd_quant_cache(key_cache: &Tensor) -> bool {
+    !key_cache.device().is_cuda()
+        && inference_paged_attn::kv_quant::is_quant_cache(key_cache.dtype())
 }
 
 fn cache_block_size(key_cache: &Tensor, value_cache: &Tensor) -> Result<usize> {
-    if is_vulkan_quant_cache(key_cache) {
+    if is_hnd_quant_cache(key_cache) {
         return Ok(key_cache.dims4()?.2);
     }
     match AttentionBackendKind::from_cache(key_cache, value_cache) {
@@ -202,7 +203,7 @@ fn cache_kv_shape(
     value_cache: &Tensor,
     query_head_size: usize,
 ) -> Result<(usize, usize)> {
-    if is_vulkan_quant_cache(key_cache) {
+    if is_hnd_quant_cache(key_cache) {
         return Ok((key_cache.dims4()?.1, query_head_size));
     }
     match AttentionBackendKind::from_cache(key_cache, value_cache) {
@@ -386,9 +387,6 @@ fn gather_kv_cache_for_layout(
     head_dim: usize,
     dtype: DType,
 ) -> Result<(Tensor, Tensor)> {
-    // only a quantized cache, CUDA's, needs the head dim its rows hold
-    #[cfg(not(all(feature = "cuda", target_family = "unix")))]
-    let _ = head_dim;
     match AttentionBackendKind::from_cache(key_cache, value_cache) {
         AttentionBackendKind::FlashInfer => {
             #[cfg(all(feature = "cuda", target_family = "unix"))]
@@ -418,6 +416,19 @@ fn gather_kv_cache_for_layout(
             {
                 unreachable!("FlashInfer cache is only available with CUDA")
             }
+        }
+        AttentionBackendKind::Standard
+            if key_cache.device().is_cpu() && is_hnd_quant_cache(key_cache) =>
+        {
+            inference_paged_attn::cpu::gather_kv_cache_quant(
+                key_cache,
+                value_cache,
+                block_tables,
+                cu_kv,
+                num_tokens,
+                head_dim,
+                dtype,
+            )
         }
         AttentionBackendKind::Standard => inference_paged_attn::gather_kv_cache(
             key_cache,

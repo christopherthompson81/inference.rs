@@ -215,7 +215,7 @@ fn validate_quant(
             .and_then(Option::as_ref)
             .unwrap_or(device);
         let head_dim = model_config.k_head_dim_for_layer(layer_idx);
-        if layer_device.is_vulkan() {
+        if layer_device.is_vulkan() || layer_device.is_cpu() {
             if head_dim != model_config.v_head_dim_for_layer(layer_idx) {
                 return Err(format!(
                     "a quantized KV cache needs equal K and V head dims; layer {layer_idx} differs"
@@ -241,7 +241,7 @@ fn validate_cuda_quant_layer(
     layer_idx: usize,
 ) -> std::result::Result<(), String> {
     Err(format!(
-        "a quantized KV cache requires the CUDA or Vulkan paged-attention backend, got {layer_device:?} for layer {layer_idx}"
+        "a quantized KV cache requires the CPU, CUDA or Vulkan paged-attention backend, got {layer_device:?} for layer {layer_idx}"
     ))
 }
 
@@ -253,7 +253,7 @@ fn validate_cuda_quant_layer(
 ) -> std::result::Result<(), String> {
     if !layer_device.is_cuda() {
         return Err(format!(
-            "a quantized KV cache is only supported on CUDA or Vulkan, got {layer_device:?} for layer {layer_idx}"
+            "a quantized KV cache is only supported on the CPU, CUDA or Vulkan, got {layer_device:?} for layer {layer_idx}"
         ));
     }
     if !inference_fattn::mma_available() {
@@ -529,17 +529,17 @@ impl CacheEngine {
                 _ => cache_config.num_gpu_blocks,
             };
             let requested_kv_cache_layout = model_config.kv_cache_layout_for_layer(layer_idx);
-            // Vulkan's kernels read quantized caches as the HND rows CUDA's do, and float ones in vLLM's layout; the
-            // auxiliary layers (QSA's indexer) a row a cell, as their owner reads them
+            // Vulkan's and the CPU's kernels read quantized caches as the HND rows CUDA's do, and float ones in vLLM's
+            // layout; Vulkan's auxiliary layers (QSA's indexer) a row a cell, as their owner reads them
             let auxiliary =
                 layer_idx >= model_config.num_layers() - model_config.auxiliary_paged_layers();
-            let vulkan_hnd = device.is_vulkan()
-                && (auxiliary
-                    || matches!(
-                        cache_config.layer_type(layer_idx),
-                        PagedCacheType::Quant { .. } | PagedCacheType::Nvfp4
-                    ));
-            let kv_cache_layout = if vulkan_hnd {
+            let quantized = matches!(
+                cache_config.layer_type(layer_idx),
+                PagedCacheType::Quant { .. } | PagedCacheType::Nvfp4
+            );
+            let hnd =
+                device.is_vulkan() && (auxiliary || quantized) || device.is_cpu() && quantized;
+            let kv_cache_layout = if hnd {
                 KvCacheLayout::FlashInferHnd
             } else if matches!(requested_kv_cache_layout, KvCacheLayout::FlashInferHnd)
                 && !device.is_cuda()
