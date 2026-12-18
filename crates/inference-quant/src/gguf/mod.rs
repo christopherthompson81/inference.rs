@@ -542,7 +542,33 @@ pub fn unquantized_activation_forward(
 }
 
 /// `a @ w^T` for a candle `QMatMul`, through this crate's GGUF kernels wherever they cover the type.
+// a float weight stored in one dtype under activations of another: QMatMul widens them to f32 each call
+fn warn_mixed_float(w: &QMatMul, a: &Tensor) {
+    static WARNED: std::sync::Mutex<Vec<(DType, DType)>> = std::sync::Mutex::new(Vec::new());
+    let QMatMul::Tensor(t) = w else {
+        return;
+    };
+    if t.dtype() == a.dtype() {
+        return;
+    }
+    let pair = (t.dtype(), a.dtype());
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    if warned.contains(&pair) {
+        return;
+    }
+    warned.push(pair);
+    tracing::warn!(
+        "A float linear stored as {:?} meets {:?} activations, so each call converts them through f32. Running the \
+         model in {:?}, or a checkpoint storing its float tensors as {:?}, runs it natively.",
+        pair.0,
+        pair.1,
+        pair.0,
+        pair.1
+    );
+}
+
 pub fn qmatmul_forward(w: &QMatMul, a: &Tensor) -> Result<Tensor> {
+    warn_mixed_float(w, a);
     #[cfg(feature = "cuda")]
     {
         if let Some(out) = try_fast_forward(w, a)? {

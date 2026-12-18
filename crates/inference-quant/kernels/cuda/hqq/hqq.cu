@@ -1,16 +1,38 @@
 // https://github.com/mobiusml/hqq/blob/master/hqq/kernels/hqq_aten_cuda_kernel.cu
 
-#include <assert.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <vector>
 
-#if __CUDA_ARCH__ >= 530
-#include "cuda_fp16.h"
-#endif
-#if __CUDA_ARCH__ >= 800
 #include "cuda_bf16.h"
-#endif
+#include "cuda_fp16.h"
+
+// The launchers are host code, which never sees __CUDA_ARCH__, so they exist
+// for every type; the kernels compute in float through the conversion
+// intrinsics (no __half arithmetic, which sm_52 lacks), rounding each step to T
+// as the CPU's half arithmetic does: (q - zero) to T, then its product with the
+// scale to T.
+__device__ __forceinline__ float hqq_float(float v) { return v; }
+__device__ __forceinline__ float hqq_float(__half v) { return __half2float(v); }
+__device__ __forceinline__ float hqq_float(__nv_bfloat16 v) {
+  return __bfloat162float(v);
+}
+template <typename T> __device__ __forceinline__ T hqq_round(float v);
+template <> __device__ __forceinline__ float hqq_round<float>(float v) {
+  return v;
+}
+template <> __device__ __forceinline__ __half hqq_round<__half>(float v) {
+  return __float2half_rn(v);
+}
+template <>
+__device__ __forceinline__ __nv_bfloat16 hqq_round<__nv_bfloat16>(float v) {
+  return __float2bfloat16_rn(v);
+}
+template <typename T>
+__device__ __forceinline__ T hqq_level(float q, T zero, T scale) {
+  T shifted = hqq_round<T>(q - hqq_float(zero));
+  return hqq_round<T>(hqq_float(shifted) * hqq_float(scale));
+}
 
 inline unsigned int cdiv(unsigned int a, unsigned int b) {
   return (a + b - 1) / b;
@@ -31,7 +53,7 @@ __global__ void dequantize_8bit_u8_kernel(unsigned char *Wq_packed, T *scale,
     return;
 
   int j = i % w;
-  W_r[i] = ((T)(Wq_packed[i]) - zero[j]) * scale[j];
+  W_r[i] = hqq_level<T>((float)(Wq_packed[i]), zero[j], scale[j]);
 }
 
 extern "C" void dequantize_8bit_u8_kernel_f32(unsigned char *Wq_packed,
@@ -42,7 +64,6 @@ extern "C" void dequantize_8bit_u8_kernel_f32(unsigned char *Wq_packed,
                                                     h, w);
 }
 
-#if __CUDA_ARCH__ >= 530
 extern "C" void dequantize_8bit_u8_kernel_f16(unsigned char *Wq_packed,
                                               __half *scale, __half *zero,
                                               __half *W_r, int h, int w) {
@@ -50,15 +71,7 @@ extern "C" void dequantize_8bit_u8_kernel_f16(unsigned char *Wq_packed,
   dequantize_8bit_u8_kernel<<<blocks, BLOCK_SIZE>>>(Wq_packed, scale, zero, W_r,
                                                     h, w);
 }
-#else
-extern "C" void dequantize_8bit_u8_kernel_f16(unsigned char *Wq_packed,
-                                              uint16_t *scale, uint16_t *zero,
-                                              uint16_t *W_r, int h, int w) {
-  assert(false);
-}
-#endif
 
-#if __CUDA_ARCH__ >= 800
 extern "C" void dequantize_8bit_u8_kernel_bf16(unsigned char *Wq_packed,
                                                __nv_bfloat16 *scale,
                                                __nv_bfloat16 *zero,
@@ -68,13 +81,6 @@ extern "C" void dequantize_8bit_u8_kernel_bf16(unsigned char *Wq_packed,
   dequantize_8bit_u8_kernel<<<blocks, BLOCK_SIZE>>>(Wq_packed, scale, zero, W_r,
                                                     h, w);
 }
-#else
-extern "C" void dequantize_8bit_u8_kernel_bf16(unsigned char *Wq_packed,
-                                               uint16_t *scale, uint16_t *zero,
-                                               uint16_t *W_r, int h, int w) {
-  assert(false);
-}
-#endif
 
 /*******************************************************************************************************************************************/
 /************* 4-bit *************/
@@ -99,14 +105,8 @@ __global__ void dequantize_4bit_u8_kernel(unsigned char *Wq_packed, T *scale,
     return;
 
   int j = i % w;
-  // W_r[i]     = (T)((Wq_packed[i] & 0xF0) >> 4);//((T)((Wq_packed[i] & 0xF0)
-  // >> 4) - zero[j])*scale[j];  //First chunk W_r[i + n] = (T)((Wq_packed[i] &
-  // 0x0F)) + (T)10000;//((T)((Wq_packed[i] & 0x0F))      - zero[j])*scale[j];
-  // //Second chunk
-  W_r[i] = ((T)((Wq_packed[i] & 0xF0) >> 4) - zero[j]) * scale[j]; // First
-                                                                   // chunk
-  W_r[i + n] = ((T)((Wq_packed[i] & 0x0F)) - zero[j]) * scale[j];  // Second
-                                                                   // chunk
+  W_r[i] = hqq_level<T>((float)((Wq_packed[i] & 0xF0) >> 4), zero[j], scale[j]);
+  W_r[i + n] = hqq_level<T>((float)(Wq_packed[i] & 0x0F), zero[j], scale[j]);
 }
 
 extern "C" void dequantize_4bit_u8_kernel_f32(unsigned char *Wq_packed,
@@ -117,7 +117,6 @@ extern "C" void dequantize_4bit_u8_kernel_f32(unsigned char *Wq_packed,
                                                     h, w);
 }
 
-#if __CUDA_ARCH__ >= 530
 extern "C" void dequantize_4bit_u8_kernel_f16(unsigned char *Wq_packed,
                                               __half *scale, __half *zero,
                                               __half *W_r, int h, int w) {
@@ -125,15 +124,7 @@ extern "C" void dequantize_4bit_u8_kernel_f16(unsigned char *Wq_packed,
   dequantize_4bit_u8_kernel<<<blocks, BLOCK_SIZE>>>(Wq_packed, scale, zero, W_r,
                                                     h, w);
 }
-#else
-extern "C" void dequantize_4bit_u8_kernel_f16(unsigned char *Wq_packed,
-                                              uint16_t *scale, uint16_t *zero,
-                                              uint16_t *W_r, int h, int w) {
-  assert(false);
-}
-#endif
 
-#if __CUDA_ARCH__ >= 800
 extern "C" void dequantize_4bit_u8_kernel_bf16(unsigned char *Wq_packed,
                                                __nv_bfloat16 *scale,
                                                __nv_bfloat16 *zero,
@@ -143,13 +134,6 @@ extern "C" void dequantize_4bit_u8_kernel_bf16(unsigned char *Wq_packed,
   dequantize_4bit_u8_kernel<<<blocks, BLOCK_SIZE>>>(Wq_packed, scale, zero, W_r,
                                                     h, w);
 }
-#else
-extern "C" void dequantize_4bit_u8_kernel_bf16(unsigned char *Wq_packed,
-                                               uint16_t *scale, uint16_t *zero,
-                                               uint16_t *W_r, int h, int w) {
-  assert(false);
-}
-#endif
 
 /*******************************************************************************************************************************************/
 /************* 2-bit *************/
@@ -176,13 +160,14 @@ __global__ void dequantize_2bit_u8_kernel(unsigned char *Wq_packed, T *scale,
     return;
 
   int j = i % w;
-  W_r[i] = ((T)((Wq_packed[i] & 0xC0) >> 6) - zero[j]) * scale[j]; // 1st chunk
-  W_r[i + n] =
-      ((T)((Wq_packed[i] & 0x30) >> 4) - zero[j]) * scale[j]; // 2nd chunk
-  W_r[i + n * 2] =
-      ((T)((Wq_packed[i] & 0x0C) >> 2) - zero[j]) * scale[j]; // 3rd chunk
-  W_r[i + n * 3] =
-      ((T)((Wq_packed[i] & 0x03)) - zero[j]) * scale[j]; // 4th chunk
+  W_r[i] = hqq_level<T>((float)((Wq_packed[i] & 0xC0) >> 6), zero[j],
+                        scale[j]); // 1st chunk
+  W_r[i + n] = hqq_level<T>((float)((Wq_packed[i] & 0x30) >> 4), zero[j],
+                            scale[j]); // 2nd chunk
+  W_r[i + n * 2] = hqq_level<T>((float)((Wq_packed[i] & 0x0C) >> 2), zero[j],
+                                scale[j]); // 3rd chunk
+  W_r[i + n * 3] = hqq_level<T>((float)((Wq_packed[i] & 0x03)), zero[j],
+                                scale[j]); // 4th chunk
 }
 
 extern "C" void dequantize_2bit_u8_kernel_f32(unsigned char *Wq_packed,
@@ -193,7 +178,6 @@ extern "C" void dequantize_2bit_u8_kernel_f32(unsigned char *Wq_packed,
                                                     h, w);
 }
 
-#if __CUDA_ARCH__ >= 530
 extern "C" void dequantize_2bit_u8_kernel_f16(unsigned char *Wq_packed,
                                               __half *scale, __half *zero,
                                               __half *W_r, int h, int w) {
@@ -201,15 +185,7 @@ extern "C" void dequantize_2bit_u8_kernel_f16(unsigned char *Wq_packed,
   dequantize_2bit_u8_kernel<<<blocks, BLOCK_SIZE>>>(Wq_packed, scale, zero, W_r,
                                                     h, w);
 }
-#else
-extern "C" void dequantize_2bit_u8_kernel_f16(unsigned char *Wq_packed,
-                                              uint16_t *scale, uint16_t *zero,
-                                              uint16_t *W_r, int h, int w) {
-  assert(false);
-}
-#endif
 
-#if __CUDA_ARCH__ >= 800
 extern "C" void dequantize_2bit_u8_kernel_bf16(unsigned char *Wq_packed,
                                                __nv_bfloat16 *scale,
                                                __nv_bfloat16 *zero,
@@ -219,13 +195,6 @@ extern "C" void dequantize_2bit_u8_kernel_bf16(unsigned char *Wq_packed,
   dequantize_2bit_u8_kernel<<<blocks, BLOCK_SIZE>>>(Wq_packed, scale, zero, W_r,
                                                     h, w);
 }
-#else
-extern "C" void dequantize_2bit_u8_kernel_bf16(unsigned char *Wq_packed,
-                                               uint16_t *scale, uint16_t *zero,
-                                               uint16_t *W_r, int h, int w) {
-  assert(false);
-}
-#endif
 
 // //Shared
 // template <typename scalar_t>
@@ -283,21 +252,22 @@ __global__ void dequantize_1bit_u8_kernel(unsigned char *Wq_packed, T *scale,
     return;
 
   int j = i % w;
-  W_r[i] = ((T)((Wq_packed[i] & 0x80) >> 7) - zero[j]) * scale[j]; // 1st chunk
-  W_r[i + n] =
-      ((T)((Wq_packed[i] & 0x40) >> 6) - zero[j]) * scale[j]; // 2nd chunk
-  W_r[i + n * 2] =
-      ((T)((Wq_packed[i] & 0x20) >> 5) - zero[j]) * scale[j]; // 3rd chunk
-  W_r[i + n * 3] =
-      ((T)((Wq_packed[i] & 0x10) >> 4) - zero[j]) * scale[j]; // 4th chunk
-  W_r[i + n * 4] =
-      ((T)((Wq_packed[i] & 0x08) >> 3) - zero[j]) * scale[j]; // 5th chunk
-  W_r[i + n * 5] =
-      ((T)((Wq_packed[i] & 0x04) >> 2) - zero[j]) * scale[j]; // 6th chunk
-  W_r[i + n * 6] =
-      ((T)((Wq_packed[i] & 0x02) >> 1) - zero[j]) * scale[j]; // 7th chunk
-  W_r[i + n * 7] =
-      ((T)((Wq_packed[i] & 0x01)) - zero[j]) * scale[j]; // 8th chunk
+  W_r[i] = hqq_level<T>((float)((Wq_packed[i] & 0x80) >> 7), zero[j],
+                        scale[j]); // 1st chunk
+  W_r[i + n] = hqq_level<T>((float)((Wq_packed[i] & 0x40) >> 6), zero[j],
+                            scale[j]); // 2nd chunk
+  W_r[i + n * 2] = hqq_level<T>((float)((Wq_packed[i] & 0x20) >> 5), zero[j],
+                                scale[j]); // 3rd chunk
+  W_r[i + n * 3] = hqq_level<T>((float)((Wq_packed[i] & 0x10) >> 4), zero[j],
+                                scale[j]); // 4th chunk
+  W_r[i + n * 4] = hqq_level<T>((float)((Wq_packed[i] & 0x08) >> 3), zero[j],
+                                scale[j]); // 5th chunk
+  W_r[i + n * 5] = hqq_level<T>((float)((Wq_packed[i] & 0x04) >> 2), zero[j],
+                                scale[j]); // 6th chunk
+  W_r[i + n * 6] = hqq_level<T>((float)((Wq_packed[i] & 0x02) >> 1), zero[j],
+                                scale[j]); // 7th chunk
+  W_r[i + n * 7] = hqq_level<T>((float)((Wq_packed[i] & 0x01)), zero[j],
+                                scale[j]); // 8th chunk
 }
 
 extern "C" void dequantize_1bit_u8_kernel_f32(unsigned char *Wq_packed,
@@ -308,7 +278,6 @@ extern "C" void dequantize_1bit_u8_kernel_f32(unsigned char *Wq_packed,
                                                     h, w);
 }
 
-#if __CUDA_ARCH__ >= 530
 extern "C" void dequantize_1bit_u8_kernel_f16(unsigned char *Wq_packed,
                                               __half *scale, __half *zero,
                                               __half *W_r, int h, int w) {
@@ -316,15 +285,7 @@ extern "C" void dequantize_1bit_u8_kernel_f16(unsigned char *Wq_packed,
   dequantize_1bit_u8_kernel<<<blocks, BLOCK_SIZE>>>(Wq_packed, scale, zero, W_r,
                                                     h, w);
 }
-#else
-extern "C" void dequantize_1bit_u8_kernel_f16(unsigned char *Wq_packed,
-                                              uint16_t *scale, uint16_t *zero,
-                                              uint16_t *W_r, int h, int w) {
-  assert(false);
-}
-#endif
 
-#if __CUDA_ARCH__ >= 800
 extern "C" void dequantize_1bit_u8_kernel_bf16(unsigned char *Wq_packed,
                                                __nv_bfloat16 *scale,
                                                __nv_bfloat16 *zero,
@@ -334,13 +295,6 @@ extern "C" void dequantize_1bit_u8_kernel_bf16(unsigned char *Wq_packed,
   dequantize_1bit_u8_kernel<<<blocks, BLOCK_SIZE>>>(Wq_packed, scale, zero, W_r,
                                                     h, w);
 }
-#else
-extern "C" void dequantize_1bit_u8_kernel_bf16(unsigned char *Wq_packed,
-                                               uint16_t *scale, uint16_t *zero,
-                                               uint16_t *W_r, int h, int w) {
-  assert(false);
-}
-#endif
 
 // //Shared
 // template <typename scalar_t>
@@ -404,26 +358,26 @@ __global__ void dequantize_3bit_32_kernel(int32_t *Wq_packed, T *scale, T *zero,
     return;
 
   int j = i % w;
-  W_r[i] = ((T)((Wq_packed[i] & 0x38000000) >> 27) - zero[j]) *
-           scale[j]; // 1st chunk
-  W_r[i + n] = ((T)((Wq_packed[i] & 0x07000000) >> 24) - zero[j]) *
-               scale[j]; // 2nd chunk
-  W_r[i + n * 2] = ((T)((Wq_packed[i] & 0x00E00000) >> 21) - zero[j]) *
-                   scale[j]; // 3rd chunk
-  W_r[i + n * 3] = ((T)((Wq_packed[i] & 0x001C0000) >> 18) - zero[j]) *
-                   scale[j]; // 4th chunk
-  W_r[i + n * 4] = ((T)((Wq_packed[i] & 0x00038000) >> 15) - zero[j]) *
-                   scale[j]; // 5th chunk
-  W_r[i + n * 5] = ((T)((Wq_packed[i] & 0x00007000) >> 12) - zero[j]) *
-                   scale[j]; // 6th chunk
-  W_r[i + n * 6] =
-      ((T)((Wq_packed[i] & 0x00000E00) >> 9) - zero[j]) * scale[j]; // 7th chunk
-  W_r[i + n * 7] =
-      ((T)((Wq_packed[i] & 0x000001C0) >> 6) - zero[j]) * scale[j]; // 8th chunk
-  W_r[i + n * 8] =
-      ((T)((Wq_packed[i] & 0x00000038) >> 3) - zero[j]) * scale[j]; // 9th chunk
-  W_r[i + n * 9] =
-      ((T)((Wq_packed[i] & 0x00000007)) - zero[j]) * scale[j]; // 10th chunk
+  W_r[i] = hqq_level<T>((float)((Wq_packed[i] & 0x38000000) >> 27), zero[j],
+                        scale[j]); // 1st chunk
+  W_r[i + n] = hqq_level<T>((float)((Wq_packed[i] & 0x07000000) >> 24), zero[j],
+                            scale[j]); // 2nd chunk
+  W_r[i + n * 2] = hqq_level<T>((float)((Wq_packed[i] & 0x00E00000) >> 21),
+                                zero[j], scale[j]); // 3rd chunk
+  W_r[i + n * 3] = hqq_level<T>((float)((Wq_packed[i] & 0x001C0000) >> 18),
+                                zero[j], scale[j]); // 4th chunk
+  W_r[i + n * 4] = hqq_level<T>((float)((Wq_packed[i] & 0x00038000) >> 15),
+                                zero[j], scale[j]); // 5th chunk
+  W_r[i + n * 5] = hqq_level<T>((float)((Wq_packed[i] & 0x00007000) >> 12),
+                                zero[j], scale[j]); // 6th chunk
+  W_r[i + n * 6] = hqq_level<T>((float)((Wq_packed[i] & 0x00000E00) >> 9),
+                                zero[j], scale[j]); // 7th chunk
+  W_r[i + n * 7] = hqq_level<T>((float)((Wq_packed[i] & 0x000001C0) >> 6),
+                                zero[j], scale[j]); // 8th chunk
+  W_r[i + n * 8] = hqq_level<T>((float)((Wq_packed[i] & 0x00000038) >> 3),
+                                zero[j], scale[j]); // 9th chunk
+  W_r[i + n * 9] = hqq_level<T>((float)((Wq_packed[i] & 0x00000007)), zero[j],
+                                scale[j]); // 10th chunk
 }
 
 extern "C" void dequantize_3bit_32_kernel_f32(int32_t *Wq_packed, float *scale,
@@ -434,7 +388,6 @@ extern "C" void dequantize_3bit_32_kernel_f32(int32_t *Wq_packed, float *scale,
                                                     h, w);
 }
 
-#if __CUDA_ARCH__ >= 530
 extern "C" void dequantize_3bit_32_kernel_f16(int32_t *Wq_packed, __half *scale,
                                               __half *zero, __half *W_r, int h,
                                               int w) {
@@ -442,15 +395,7 @@ extern "C" void dequantize_3bit_32_kernel_f16(int32_t *Wq_packed, __half *scale,
   dequantize_3bit_32_kernel<<<blocks, BLOCK_SIZE>>>(Wq_packed, scale, zero, W_r,
                                                     h, w);
 }
-#else
-extern "C" void dequantize_3bit_32_kernel_f16(unsigned char *Wq_packed,
-                                              uint16_t *scale, uint16_t *zero,
-                                              uint16_t *W_r, int h, int w) {
-  assert(false);
-}
-#endif
 
-#if __CUDA_ARCH__ >= 800
 extern "C" void dequantize_3bit_32_kernel_bf16(int32_t *Wq_packed,
                                                __nv_bfloat16 *scale,
                                                __nv_bfloat16 *zero,
@@ -460,10 +405,3 @@ extern "C" void dequantize_3bit_32_kernel_bf16(int32_t *Wq_packed,
   dequantize_3bit_32_kernel<<<blocks, BLOCK_SIZE>>>(Wq_packed, scale, zero, W_r,
                                                     h, w);
 }
-#else
-extern "C" void dequantize_3bit_32_kernel_bf16(unsigned char *Wq_packed,
-                                               uint16_t *scale, uint16_t *zero,
-                                               uint16_t *W_r, int h, int w) {
-  assert(false);
-}
-#endif

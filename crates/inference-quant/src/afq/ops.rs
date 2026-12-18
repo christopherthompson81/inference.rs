@@ -1491,8 +1491,12 @@ mod cpu_backend {
         let device = w.device().clone();
         let levels = ((1u32 << bits) - 1) as f32;
 
-        // Flatten everything except the last dim.
-        let w_vec = w.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+        // widened and its outputs typed on the host, so a GPU weight dispatches no conversions at load
+        let w_vec = w
+            .flatten_all()?
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?;
         let outer: usize = w_vec.len() / w.dim(D::Minus1)?;
         let inner = w.dim(D::Minus1)?;
 
@@ -1548,8 +1552,7 @@ mod cpu_backend {
                 d
             },
             &device,
-        )?
-        .to_dtype(DType::U32)?;
+        )?;
         let sc = Tensor::from_vec(
             scales,
             {
@@ -1557,9 +1560,10 @@ mod cpu_backend {
                 *d.last_mut().unwrap() = groups_per_row;
                 d
             },
-            &device,
+            &Device::Cpu,
         )?
-        .to_dtype(w.dtype())?;
+        .to_dtype(w.dtype())?
+        .to_device(&device)?;
         let bs = Tensor::from_vec(
             biases,
             {
@@ -1567,9 +1571,10 @@ mod cpu_backend {
                 *d.last_mut().unwrap() = groups_per_row;
                 d
             },
-            &device,
+            &Device::Cpu,
         )?
-        .to_dtype(w.dtype())?;
+        .to_dtype(w.dtype())?
+        .to_device(&device)?;
         Ok((w_q, sc, bs))
     }
 
