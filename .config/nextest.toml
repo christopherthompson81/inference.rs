@@ -58,6 +58,11 @@ not (
 )
 """
 
+# Its thousand submits (7 ms at most on a 780M) beside three other GPU processes time a compute ring out: it runs alone
+[[profile.igpu.overrides]]
+filter = 'package(inference-vulkan) & test(every_prompt_attention_build_matches_its_reference)'
+threads-required = 'num-test-threads'
+
 [[profile.igpu.overrides]]
 filter = '(package(inference-vulkan) | package(vulkan-kernel-kit) | test(vulkan)) & !test(/op_matrix::speed::/)'
 slow-timeout = { period = "60s", terminate-after = 2 }

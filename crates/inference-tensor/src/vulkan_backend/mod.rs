@@ -3996,7 +3996,7 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
             {
                 return Ok(None);
             }
-            let m = m.reshape((dims[rank - 2], dims[rank - 1]))?.to_dtype(f32)?;
+            let m = m.reshape((dims[rank - 2], dims[rank - 1]))?;
             Some(m.broadcast_as((positions, keys))?.contiguous()?)
         }
         None => None,
@@ -4030,7 +4030,7 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
     } else {
         (bound(&operand(op.k)?, read)?, bound(&operand(op.v)?, read)?)
     };
-    let mb = mask.as_ref().map(|m| bound(m, f32)).transpose()?;
+    let mb = mask.as_ref().map(|m| bound(m, m.dtype())).transpose()?;
     if [qb.1, kb.1, vb.1].iter().any(|o| o % 4 != 0) {
         return Ok(None);
     }
@@ -4064,6 +4064,7 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
                     k: (&kb.0, kb.1),
                     v: (&vb.0, vb.1),
                     mask: mb.as_ref().map(|m| (&m.0, m.1)),
+                    mask_half: mask.as_ref().and_then(|m| half_of(m.dtype())),
                     out: &out.buffer,
                     half,
                     sinks: sinks.as_ref().map(sinks_op),

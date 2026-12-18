@@ -7816,9 +7816,10 @@ mod tests {
     }
 
     // every paged prompt attention build (the cm2, KHR matrix-core and scalar families), under the default context and
-    // one with matrix cores off: 72 causal (or bidirectional) rows ending a 300-position context over caches written on the host (f32,
-    // f16, 2..8-bit rotated and NVFP4 rows), head sizes 64 to 512, one to 16 query heads a kv head, windows; each run
-    // again over the same queries as bf16 or f16 (alternating), its output the f32 one's rounded, bit for bit
+    // one with matrix cores off: 72 causal (or bidirectional) rows ending a 300-position context over caches written on
+    // the host (f32, f16, 2..8-bit rotated and NVFP4 rows), head sizes 64 to 512, one to 16 query heads a kv head,
+    // windows; each run again over the same queries as bf16 or f16 (alternating), its output the f32 one's rounded, bit
+    // for bit
     #[test]
     fn every_prompt_attention_build_matches_its_reference() -> Result<()> {
         const BLOCK: usize = 32;
