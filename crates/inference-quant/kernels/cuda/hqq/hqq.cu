@@ -105,15 +105,8 @@ __global__ void dequantize_4bit_u8_kernel(unsigned char *Wq_packed, T *scale,
     return;
 
   int j = i % w;
-  // W_r[i]     = (T)((Wq_packed[i] & 0xF0) >>
-  // 4);//hqq_level<T>((float)((Wq_packed[i] & 0xF0) // >> 4), zero[j],
-  // scale[j]);  //First chunk W_r[i + n] = (T)((Wq_packed[i] & 0x0F)) +
-  // (T)10000;//hqq_level<T>((float)((Wq_packed[i] & 0x0F)) - zero[j])*scale[j];
-  // // //Second chunk W_r[i] = ((T)((Wq_packed[i] & 0xF0) >> 4), zero[j],
-  // scale[j]); // First chunk
-  W_r[i + n] =
-      hqq_level<T>((float)((Wq_packed[i] & 0x0F)), zero[j], scale[j]); // Second
-                                                                       // chunk
+  W_r[i] = hqq_level<T>((float)((Wq_packed[i] & 0xF0) >> 4), zero[j], scale[j]);
+  W_r[i + n] = hqq_level<T>((float)(Wq_packed[i] & 0x0F), zero[j], scale[j]);
 }
 
 extern "C" void dequantize_4bit_u8_kernel_f32(unsigned char *Wq_packed,
