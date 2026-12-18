@@ -91,8 +91,8 @@ const EXPERT_TYPES: [GgufType; 8] = [
     GgufType::Mxfp4,
     GgufType::Nvfp4,
 ];
-// (head size, query heads, kv heads): Qwen4's full attention, and a dense 8B's
-const HEADS: [(usize, usize, usize); 2] = [(256, 16, 2), (128, 32, 8)];
+// (head size, query heads, kv heads): Qwen4's full attention, a dense 8B's, and Gemma 4's full
+const HEADS: [(usize, usize, usize); 3] = [(256, 16, 2), (128, 32, 8), (512, 16, 1)];
 const DECODE_CONTEXTS: [usize; 2] = [4096, 32768];
 const PROMPT: usize = 2048;
 // the shapes eager attention takes: gpt-oss's sinks, Gemma 2's softcap (its value), encoders' wide heads
