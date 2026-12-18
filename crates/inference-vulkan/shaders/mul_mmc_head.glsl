@@ -13,12 +13,17 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
+#include "bf16.glsl"
 
 layout(local_size_x = 128) in;
 
 layout(std430, binding = 0) readonly buffer W { uint16_t w[]; };
 layout(std430, binding = 1) readonly buffer X { float16_t x[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 2) writeonly buffer Y16 { uint16_t y16[]; };
+
+// the bit of y_base that stores y as bf16, the rest its offset in floats or halves (kernels.rs' MMC_Y_BF16)
+const uint MMC_Y_BF16 = 0x80000000u;
 
 
 #include "int8_dot.glsl"
