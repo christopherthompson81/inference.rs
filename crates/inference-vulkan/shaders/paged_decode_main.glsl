@@ -8,6 +8,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_16bit_storage : require
 #include "half4.glsl"
+#include "softcap.glsl"
 
 layout(local_size_x = 256) in;
 
@@ -71,6 +72,8 @@ layout(push_constant) uniform PushConstants {
     uint head_splits;
     // the query is f32, bf16 or f16 (0, 1, 2)
     uint q_type;
+    // a softcap's cap (cap tanh(s / cap) on each scaled score), 0 for none
+    float softcap;
 } pc;
 
 // the query's vec4 at index i (in vec4s)
@@ -238,7 +241,7 @@ void main() {
                 uint g = g0 + k * (SCORE_SLOTS / split);
                 if (g < group) {
                     uint at = g * CHUNK + tile0 + p;
-                    scores[at / 4][at % 4] = start + tile0 + p >= lo ? s[k] * pc.scale : WINDOW_MASKED;
+                    scores[at / 4][at % 4] = start + tile0 + p >= lo ? soft_cap(s[k] * pc.scale, pc.softcap) : WINDOW_MASKED;
                 }
             }
         }

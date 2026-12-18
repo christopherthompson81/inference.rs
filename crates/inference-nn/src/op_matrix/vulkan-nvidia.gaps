@@ -25,9 +25,5 @@ attn_bidirectional_d512_g4 bf16 widened:convert_bf16
 attn_bidirectional_d512_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
 attn_window_decode_d256_g4 bf16 widened:convert_bf16
 attn_window_decode_d256_g4 f16 widened:convert_f16,widen_f16
-attn_softcap_prompt_d256_g4 bf16 widened:convert_bf16
-attn_softcap_prompt_d256_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
-attn_softcap_decode_d256_g4 bf16 widened:convert_bf16
-attn_softcap_decode_d256_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
 attn_blocks_d64_g1 bf16 widened:convert_bf16
 attn_blocks_d64_g1 f16 widened:widen_f16

@@ -24,6 +24,8 @@ layout(local_size_x = 128) in;
 layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
 #extension GL_GOOGLE_include_directive : require
 #include "half4.glsl"
+#define SOFTCAP_SPECIALIZED
+#include "softcap.glsl"
 // Q as bf16 or f16, by q_off's type (half4.glsl)
 layout(std430, binding = 0) readonly buffer Q16 { uvec2 q16[]; };
 #ifdef CACHE_QUANT
@@ -63,6 +65,8 @@ layout(push_constant) uniform PushConstants {
     // cells a row
     uint width;
     uint kept_off;
+    // a softcap's cap (cap tanh(s / cap) on each scaled score), 0 for none
+    float softcap;
 } pc;
 #else
 // a row's kept positions as bits, `keep_words` words a row (QSA's selection); unread where keep_words is 0
@@ -91,6 +95,8 @@ layout(push_constant) uniform PushConstants {
     uint window;
     uint keep_words;
     uint keep_off;
+    // a softcap's cap (cap tanh(s / cap) on each scaled score), 0 for none
+    float softcap;
 } pc;
 #endif
 
@@ -520,6 +526,11 @@ void main() {
 #endif
         barrier();
 #endif
+        if (CAPPED) {
+            [[unroll]] for (uint i = 0; i < s.length(); i++) {
+                s[i] = soft_cap(s[i], pc.softcap);
+            }
+        }
         coopMatPerElementNV(s, s, mask_score);
 
         coopmat<float, gl_ScopeWorkgroup, BR, BC, gl_MatrixUseAccumulator> rowmax, m_new, p, em;

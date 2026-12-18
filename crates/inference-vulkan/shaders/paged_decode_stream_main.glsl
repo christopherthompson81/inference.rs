@@ -7,6 +7,7 @@
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_shader_16bit_storage : require
 #include "half4.glsl"
+#include "softcap.glsl"
 
 #ifndef STREAM_THREADS
 #define STREAM_THREADS 128
@@ -42,6 +43,8 @@ layout(push_constant) uniform PushConstants {
     uint head_splits;
     // the query is f32, bf16 or f16 (0, 1, 2)
     uint q_type;
+    // a softcap's cap (cap tanh(s / cap) on each scaled score), 0 for none
+    float softcap;
 } pc;
 
 // the query's vec4 at index i (in vec4s)
@@ -117,7 +120,7 @@ void main() {
         [[unroll]] for (uint g = 0; g < MAX_GROUP; g++) {
             if (g < group) {
                 uint at = g * CHUNK + t;
-                probs[at / 4][at % 4] = s[g] * pc.scale;
+                probs[at / 4][at % 4] = soft_cap(s[g] * pc.scale, pc.softcap);
             }
         }
     } else {
@@ -132,7 +135,7 @@ void main() {
             [[unroll]] for (uint k = 0; k < KEY_PARTS; k++) {
                 sum += part_scores[k * MAX_GROUP * CHUNK + i];
             }
-            probs[i / 4][i % 4] = sum * pc.scale;
+            probs[i / 4][i % 4] = soft_cap(sum * pc.scale, pc.softcap);
         }
     }
     barrier();

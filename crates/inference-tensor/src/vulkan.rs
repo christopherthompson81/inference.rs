@@ -1424,6 +1424,8 @@ pub struct FlashAttn<'a> {
     pub causal: bool,
     /// A sink score a query head (`heads`), a decode's only: one more score each head's softmax takes, with a zero value.
     pub sinks: Option<&'a Tensor>,
+    /// A cap on each scaled score, `cap * tanh(s / cap)` (Gemma's attention softcap).
+    pub softcap: Option<f32>,
 }
 
 pub fn flash_attn(op: &FlashAttn<'_>) -> Result<Option<Tensor>> {
@@ -1449,6 +1451,8 @@ pub struct PagedPromptAttn<'a> {
     pub window: Option<usize>,
     /// A sink score a query head (`heads`): one more score each head's softmax takes, with a zero value.
     pub sinks: Option<&'a Tensor>,
+    /// A cap on each scaled score, `cap * tanh(s / cap)` (Gemma's attention softcap).
+    pub softcap: Option<f32>,
 }
 
 pub fn paged_prompt_attn(op: &PagedPromptAttn<'_>) -> Result<Option<Tensor>> {
@@ -1679,6 +1683,8 @@ pub struct PagedPrefill<'a> {
     pub keep: Option<&'a Tensor>,
     /// A sink score a query head (`heads`): one more score each head's softmax takes, with a zero value.
     pub sinks: Option<&'a Tensor>,
+    /// A cap on each scaled score, `cap * tanh(s / cap)` (Gemma's attention softcap).
+    pub softcap: Option<f32>,
 }
 
 pub fn paged_prefill(op: &PagedPrefill<'_>) -> Result<Tensor> {
@@ -1737,6 +1743,8 @@ pub struct PagedDecode<'a> {
     pub scale: f32,
     /// A sink score a query head (`heads`): one more score each head's softmax takes, with a zero value.
     pub sinks: Option<&'a Tensor>,
+    /// A cap on each scaled score, `cap * tanh(s / cap)` (Gemma's attention softcap).
+    pub softcap: Option<f32>,
 }
 
 /// A hyper-connection op, as CUDA's fused ones (Qwen3.8-Flash-Next's reads and writes of its residual streams).

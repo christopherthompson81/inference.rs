@@ -636,6 +636,7 @@ impl QsaIndexer {
                             scale,
                             keep: Some(&keep.narrow(0, seq * rows, real)?),
                             sinks: None,
+                            softcap: None,
                         },
                     )?
                     .transpose(0, 1)?;

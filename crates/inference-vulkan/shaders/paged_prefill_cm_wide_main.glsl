@@ -19,6 +19,8 @@ layout(local_size_x = WIDE_SUBGROUPS * 32) in;
 layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
 #extension GL_GOOGLE_include_directive : require
 #include "half4.glsl"
+#define SOFTCAP_SPECIALIZED
+#include "softcap.glsl"
 // Q as bf16 or f16, by q_off's type (half4.glsl)
 layout(std430, binding = 0) readonly buffer Q16 { uvec2 q16[]; };
 #ifdef CACHE_QUANT
@@ -61,6 +63,8 @@ layout(push_constant) uniform PushConstants {
     // words a row of `keep_bits` holds, 0 for no selection, and where the first row's start
     uint keep_words;
     uint keep_off;
+    // a softcap's cap (cap tanh(s / cap) on each scaled score), 0 for none
+    float softcap;
 } pc;
 
 #ifndef WIDE_SPLIT
@@ -327,7 +331,7 @@ void main() {
             [[unroll]] for (uint i = 0; i < WIDE_SPLIT; i++) {
                 sum += scores[((pair * WIDE_SPLIT + i) * M + r) * S_STRIDE + col];
             }
-            sv[j] = valid ? sum * pc.scale : MASKED;
+            sv[j] = valid ? capped(sum * pc.scale, pc.softcap) : MASKED;
             tile_max = max(tile_max, sv[j]);
         }
         tile_max = max(tile_max, subgroupShuffleXor(tile_max, 1));

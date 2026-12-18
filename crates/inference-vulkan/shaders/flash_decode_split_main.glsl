@@ -9,6 +9,8 @@
 
 layout(local_size_x = 128) in;
 
+#include "softcap.glsl"
+
 #ifdef BF16
 // Q, K and V as bf16 (f16 under HALF_F16), four values a load
 #include "half.glsl"
@@ -47,6 +49,8 @@ layout(push_constant) uniform PushConstants {
     // the query heads a workgroup takes (slice * head4 <= MAX_Q4), and the slices a kv head's split into
     uint slice;
     uint slices;
+    // a softcap's cap (cap tanh(s / cap) on each scaled score), 0 for none
+    float softcap;
 } pc;
 
 const uint THREADS = 128;
@@ -110,6 +114,7 @@ void main() {
                 for (uint d = 0; d < h4; d++) {
                     s += dot(qs[g * h4 + d], tile[p * row + d]);
                 }
+                s = soft_cap(s, pc.softcap);
                 if (pc.has_mask != 0) {
                     s += mask[pc.m_off + p0 + p];
                 }

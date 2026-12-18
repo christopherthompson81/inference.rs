@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "softcap.glsl"
 // Prompt attention, fused: softmax(scale * q k^T + mask) v over contiguous f32 (batch, heads, positions, head_size)
 // queries and (batch, kv_heads, keys, head_size) keys and values, online over TILE keys at a time staged in shared
 // memory. A workgroup's 128 rows are `row_heads` query heads of one kv head times `row_positions` positions, so a tile
@@ -35,6 +37,8 @@ layout(push_constant) uniform PushConstants {
     uint row_positions;
     // the first position of this piece of the call
     uint first;
+    // a softcap's cap (cap tanh(s / cap) on each scaled score), 0 for none
+    float softcap;
 } pc;
 
 const uint THREADS = 512;
@@ -100,7 +104,7 @@ void main() {
                     part += dot(qr[j], ks[c * h4 + i]);
                 }
             }
-            float score = subgroupClusteredAdd(part, LANES);
+            float score = soft_cap(subgroupClusteredAdd(part, LANES), pc.softcap);
             uint key = tile0 + c;
             bool hidden = c >= n || !live || (pc.causal != 0 && key > limit);
             if (!hidden && pc.has_mask != 0) {

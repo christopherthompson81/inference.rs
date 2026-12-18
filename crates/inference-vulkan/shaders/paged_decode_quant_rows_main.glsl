@@ -17,6 +17,7 @@ layout(std430, binding = 3) readonly buffer BT { uint block_tables[]; };
 layout(std430, binding = 4) readonly buffer CL { uint context_lens[]; };
 layout(std430, binding = 5) writeonly buffer P { float part[]; };
 #include "kv_quant.glsl"
+#include "softcap.glsl"
 
 layout(push_constant) uniform PushConstants {
     uint heads;
@@ -38,6 +39,8 @@ layout(push_constant) uniform PushConstants {
     uint head_splits;
     // the query is bf16 (0 here: a quantized cache's query is rotated into f32)
     uint q_bf16;
+    // a softcap's cap (cap tanh(s / cap) on each scaled score), 0 for none
+    float softcap;
 } pc;
 
 const uint THREADS = 256;
@@ -168,7 +171,7 @@ void main() {
             [[unroll]] for (uint k = 0; k < KEY_PARTS; k++) {
                 sum += part_scores[k * MAX_GROUP * CHUNK + i];
             }
-            probs[i] = start + ip >= lo ? sum * pc.scale : WINDOW_MASKED;
+            probs[i] = start + ip >= lo ? soft_cap(sum * pc.scale, pc.softcap) : WINDOW_MASKED;
         }
     }
     barrier();

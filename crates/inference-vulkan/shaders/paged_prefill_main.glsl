@@ -12,6 +12,8 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
 #extension GL_GOOGLE_include_directive : require
 #include "half4.glsl"
+#define SOFTCAP_SPECIALIZED
+#include "softcap.glsl"
 // Q as bf16 or f16, by q_off's type (half4.glsl)
 layout(std430, binding = 0) readonly buffer Q16 { uvec2 q16[]; };
 #ifdef CACHE_F16
@@ -76,6 +78,8 @@ layout(push_constant) uniform PushConstants {
     // words a row of `keep_bits` holds, 0 for no selection, and where the first row's start
     uint keep_words;
     uint keep_off;
+    // a softcap's cap (cap tanh(s / cap) on each scaled score), 0 for none
+    float softcap;
 } pc;
 #ifdef CACHE_QUANT
 // the first word of an HND row: block `block`'s position `p` of kv head `kvh`
@@ -240,7 +244,7 @@ void main() {
             float sc = subgroupClusteredAdd(dot_half, LANES) * pc.scale;
             bool seen = p0 + p < min(len, end) && (pc.window == 0 || p0 + p + pc.window >= len);
             seen = seen && kept(row, p0 + p);
-            s[p] = seen ? sc : MASKED;
+            s[p] = seen ? capped(sc, pc.softcap) : MASKED;
             tile_max = max(tile_max, s[p]);
         }
         if (tile_max > MASKED) {
