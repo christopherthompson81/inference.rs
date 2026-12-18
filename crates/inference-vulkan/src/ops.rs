@@ -3885,7 +3885,7 @@ pub struct PagedDecode<'a> {
     pub context_lens: At<'a>,
     pub partials: &'a Arc<Buffer>,
     pub out: &'a Arc<Buffer>,
-    /// `q` and `out` as this 16-bit float (over an f16 cache only), or f32.
+    /// `q` and `out` as this 16-bit float (over an f16 or NVFP4 cache), or f32.
     pub half: Option<Half>,
     /// An f32 sink score a query head: one more score each head's softmax takes, with a zero value.
     pub sinks: Option<At<'a>>,
@@ -4587,8 +4587,8 @@ impl Recorder<'_> {
         };
         if s.head_size == 0
             || (s.head_size > MAX_PAGED_WIDE_HEAD && !head_512)
-            // a quantized cache's query is rotated into f32 first
-            || op.half.is_some() && s.quant.is_some()
+            // a rotated cache's query is rotated into f32 first
+            || op.half.is_some() && s.rotated()
             || !s.head_size.is_multiple_of(PAGED_X)
             || !s.readable()
             || s.kv_heads == 0

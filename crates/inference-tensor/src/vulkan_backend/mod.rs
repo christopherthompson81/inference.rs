@@ -4464,7 +4464,7 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
     let (tables, lens) = (on_device(op.block_tables)?, on_device(op.context_lens)?);
     // a 16-bit query read and its output written as they are; a rotated quantized cache's rotations read and write 16-bit
     // ones around its f32 attention
-    let half = half_of(op.q.dtype()).filter(|_| shape.quant.is_none());
+    let half = half_of(op.q.dtype()).filter(|_| !shape.rotated());
     let rot = rotated_half(op.q, &shape);
     let dtype = if half.is_some() { op.q.dtype() } else { f32 };
     let q = if half.is_some() || rot.is_some() {
