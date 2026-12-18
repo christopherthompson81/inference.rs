@@ -1,0 +1,56 @@
+#version 450
+// Nearest or bilinear upsampling of x (b, c, i_h, i_w) strided to out (b, c, o_h, o_w) contiguous, a thread an output.
+// Nearest takes floor(o * i / o_size) (the f64 index the CPU takes, exactly); bilinear follows PyTorch's CUDA kernel,
+// scales and source positions in f32 as nn's CUDA port does.
+#define OUT_BINDING 1
+#include "spatial_io.glsl"
+
+layout(push_constant) uniform PushConstants {
+    uint planes;
+    uint channels;
+    uint i_h;
+    uint i_w;
+    uint o_h;
+    uint o_w;
+    uint bilinear;
+    uint align_corners;
+    float scale_h;
+    float scale_w;
+    uint x_off;
+    uint x_sb;
+    uint x_sc;
+    uint x_sh;
+    uint x_sw;
+} pc;
+
+void main() {
+    uint i = output_index();
+    if (i >= pc.planes * pc.o_h * pc.o_w) {
+        return;
+    }
+    uint ow = i % pc.o_w;
+    uint oh = (i / pc.o_w) % pc.o_h;
+    uint plane = i / (pc.o_w * pc.o_h);
+    uint base = pc.x_off + (plane / pc.channels) * pc.x_sb + (plane % pc.channels) * pc.x_sc;
+    if (pc.bilinear == 0) {
+        uint h = min(oh * pc.i_h / pc.o_h, pc.i_h - 1);
+        uint w = min(ow * pc.i_w / pc.o_w, pc.i_w - 1);
+        store_out(i, load_x(base + h * pc.x_sh + w * pc.x_sw));
+        return;
+    }
+    float fh = pc.align_corners != 0 ? pc.scale_h * float(oh) : max(pc.scale_h * (float(oh) + 0.5) - 0.5, 0.0);
+    float fw = pc.align_corners != 0 ? pc.scale_w * float(ow) : max(pc.scale_w * (float(ow) + 0.5) - 0.5, 0.0);
+    uint h0 = uint(fh);
+    uint w0 = uint(fw);
+    uint h1 = h0 < pc.i_h - 1 ? h0 + 1 : h0;
+    uint w1 = w0 < pc.i_w - 1 ? w0 + 1 : w0;
+    float lh1 = fh - float(h0);
+    float lw1 = fw - float(w0);
+    float lh0 = 1.0 - lh1;
+    float lw0 = 1.0 - lw1;
+    float v00 = load_x(base + h0 * pc.x_sh + w0 * pc.x_sw);
+    float v01 = load_x(base + h0 * pc.x_sh + w1 * pc.x_sw);
+    float v10 = load_x(base + h1 * pc.x_sh + w0 * pc.x_sw);
+    float v11 = load_x(base + h1 * pc.x_sh + w1 * pc.x_sw);
+    store_out(i, lh0 * (lw0 * v00 + lw1 * v01) + lh1 * (lw0 * v10 + lw1 * v11));
+}

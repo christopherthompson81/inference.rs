@@ -12,6 +12,7 @@ mod ops;
 pub mod residual;
 mod scatter;
 mod sort;
+mod spatial;
 mod shaders {
     include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 
@@ -45,6 +46,7 @@ pub use ops::{
 };
 pub use scatter::{Scatter, ScatterMode};
 pub use sort::{ArgSort, SORT_SHARED_MAX_COLS, SortValues};
+pub use spatial::{ConvTranspose2d, Pool2d, PoolOp, Strides4, Upsample2d, UpsampleMode};
 pub use vulkan_kernel_kit as kit;
 pub use vulkan_kernel_kit::{
     Batch, Bound, Buffer, CAPTURE_TRACE_ENV, Capture, DeviceSummary, Error, ImportedMemory,

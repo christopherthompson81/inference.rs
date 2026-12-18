@@ -1,0 +1,76 @@
+#version 450
+// A transposed 2D convolution (a 1D one is a row of it), a thread an output as the CUDA conv_transpose2d:
+// x (b, c_in, i_h, i_w) and w (c_in, c_out, k_h, k_w) strided, out (b, c_out, o_h, o_w) contiguous, summed in f32.
+#define OUT_BINDING 2
+#include "spatial_io.glsl"
+
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 1) readonly buffer W16 { uint16_t w16[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint batch;
+    uint c_in;
+    uint c_out;
+    uint i_h;
+    uint i_w;
+    uint k_h;
+    uint k_w;
+    uint o_h;
+    uint o_w;
+    uint stride;
+    uint pad_h;
+    uint pad_w;
+    uint dilation;
+    uint x_off;
+    uint x_sb;
+    uint x_sc;
+    uint x_sh;
+    uint x_sw;
+    uint w_off;
+    uint w_si;
+    uint w_so;
+    uint w_sh;
+    uint w_sw;
+} pc;
+
+float load_w(uint i) {
+    return TYPE == 0 ? w[i] : widen(uint(w16[i]));
+}
+
+void main() {
+    uint i = output_index();
+    if (i >= pc.batch * pc.c_out * pc.o_h * pc.o_w) {
+        return;
+    }
+    uint ox = i % pc.o_w;
+    uint oy = (i / pc.o_w) % pc.o_h;
+    uint co = (i / (pc.o_w * pc.o_h)) % pc.c_out;
+    uint b = i / (pc.o_w * pc.o_h * pc.c_out);
+    float d = 0.0;
+    for (uint kx = 0; kx < pc.k_w; kx++) {
+        int sx = int(ox + pc.pad_w) - int(kx * pc.dilation);
+        if (sx < 0 || uint(sx) % pc.stride != 0) {
+            continue;
+        }
+        uint ix = uint(sx) / pc.stride;
+        if (ix >= pc.i_w) {
+            continue;
+        }
+        for (uint ky = 0; ky < pc.k_h; ky++) {
+            int sy = int(oy + pc.pad_h) - int(ky * pc.dilation);
+            if (sy < 0 || uint(sy) % pc.stride != 0) {
+                continue;
+            }
+            uint iy = uint(sy) / pc.stride;
+            if (iy >= pc.i_h) {
+                continue;
+            }
+            uint xi = pc.x_off + b * pc.x_sb + iy * pc.x_sh + ix * pc.x_sw;
+            uint wi = pc.w_off + co * pc.w_so + ky * pc.w_sh + kx * pc.w_sw;
+            for (uint ci = 0; ci < pc.c_in; ci++) {
+                d += load_x(xi + ci * pc.x_sc) * load_w(wi + ci * pc.w_si);
+            }
+        }
+    }
+    store_out(i, d);
+}

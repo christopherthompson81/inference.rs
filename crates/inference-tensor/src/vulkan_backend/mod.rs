@@ -550,6 +550,108 @@ impl VulkanStorage {
         Some(recorded.map_err(vk_err).map(|()| out))
     }
 
+    // a transposed convolution on the GPU, or `None` where its kernel doesn't take the operands
+    fn conv_transpose<'a>(
+        &'a self,
+        (l, kernel, kernel_l): (&Layout, &'a Self, &Layout),
+        op: impl FnOnce(
+            inference_vulkan::At<'a>,
+            inference_vulkan::At<'a>,
+            &'a Arc<inference_vulkan::Buffer>,
+        ) -> inference_vulkan::ConvTranspose2d<'a>,
+    ) -> Option<Result<Self>> {
+        if !computed(self.dtype) || kernel.dtype != self.dtype {
+            return None;
+        }
+        let x = (&self.buffer, l.start_offset());
+        let w = (&kernel.buffer, kernel_l.start_offset());
+        let probe = op(x, w, &self.buffer);
+        let count = probe.batch * probe.c_out * probe.o_h * probe.o_w;
+        Some(self.spatial_out(count, |r, out| {
+            r.conv_transpose2d(
+                &inference_vulkan::ConvTranspose2d { out, ..probe },
+                half_of(self.dtype),
+            )
+        }))
+    }
+
+    fn pool2d(
+        &self,
+        l: &Layout,
+        kernel: (usize, usize),
+        stride: (usize, usize),
+        op: inference_vulkan::PoolOp,
+    ) -> Option<Result<Self>> {
+        let (&[batch, channels, h, w], &[sb, sc, sh, sw]) = (l.dims(), l.stride()) else {
+            return None;
+        };
+        if !computed(self.dtype) {
+            return None;
+        }
+        let (o_h, o_w) = ((h - kernel.0) / stride.0 + 1, (w - kernel.1) / stride.1 + 1);
+        Some(self.spatial_out(batch * channels * o_h * o_w, |r, out| {
+            let op = inference_vulkan::Pool2d {
+                op,
+                batch,
+                channels,
+                o_h,
+                o_w,
+                kernel,
+                stride,
+                x: (&self.buffer, l.start_offset()),
+                x_strides: [sb, sc, sh, sw],
+                out,
+            };
+            r.pool2d(&op, half_of(self.dtype))
+        }))
+    }
+
+    fn upsample2d(
+        &self,
+        l: &Layout,
+        (o_h, o_w): (usize, usize),
+        mode: inference_vulkan::UpsampleMode,
+    ) -> Option<Result<Self>> {
+        let (&[batch, channels, i_h, i_w], &[sb, sc, sh, sw]) = (l.dims(), l.stride()) else {
+            return None;
+        };
+        if !computed(self.dtype) {
+            return None;
+        }
+        Some(self.spatial_out(batch * channels * o_h * o_w, |r, out| {
+            let op = inference_vulkan::Upsample2d {
+                mode,
+                batch,
+                channels,
+                i_h,
+                i_w,
+                o_h,
+                o_w,
+                x: (&self.buffer, l.start_offset()),
+                x_strides: [sb, sc, sh, sw],
+                out,
+            };
+            r.upsample2d(&op, half_of(self.dtype))
+        }))
+    }
+
+    // a new `count`-element output of self's dtype, written by `record`
+    fn spatial_out(
+        &self,
+        count: usize,
+        record: impl FnOnce(
+            &inference_vulkan::Recorder<'_>,
+            &Arc<inference_vulkan::Buffer>,
+        ) -> inference_vulkan::Result<()>,
+    ) -> Result<Self> {
+        let out = self.empty(count, self.dtype)?;
+        self.device
+            .context
+            .record(|r| record(r, &out.buffer))
+            .map_err(vk_err)?;
+        Ok(out)
+    }
+
     // `src` scattered into `self` (laid out as `l`) along `dim` in place, or `None` where the kernel doesn't take it:
     // f32 or 16-bit float values, u32 ids, every operand contiguous
     fn scatter_into(
@@ -4994,6 +5096,31 @@ impl BackendStorage for VulkanStorage {
         kernel_l: &Layout,
         params: &ParamsConvTranspose1D,
     ) -> Result<Self> {
+        if let ([s0, s1, s2], [k0, k1, k2]) = (l.stride(), kernel_l.stride()) {
+            let p = params;
+            let op = |x, w, out| inference_vulkan::ConvTranspose2d {
+                batch: p.b_size,
+                c_in: p.c_in,
+                c_out: p.c_out,
+                i_h: 1,
+                i_w: p.l_in,
+                k_h: 1,
+                k_w: p.k_size,
+                o_h: 1,
+                o_w: p.l_out(),
+                stride: p.stride,
+                padding: (0, p.padding),
+                dilation: p.dilation,
+                x,
+                x_strides: [*s0, *s1, 0, *s2],
+                w,
+                w_strides: [*k0, *k1, 0, *k2],
+                out,
+            };
+            if let Some(out) = self.conv_transpose((l, kernel, kernel_l), op) {
+                return out;
+            }
+        }
         on_cpu!(self, "conv_transpose1d", |cpu, kernel| cpu
             .conv_transpose1d(l, &kernel, kernel_l, params))
     }
@@ -5056,6 +5183,31 @@ impl BackendStorage for VulkanStorage {
         kernel_l: &Layout,
         params: &ParamsConvTranspose2D,
     ) -> Result<Self> {
+        if let ([s0, s1, s2, s3], [k0, k1, k2, k3]) = (l.stride(), kernel_l.stride()) {
+            let p = params;
+            let op = |x, w, out| inference_vulkan::ConvTranspose2d {
+                batch: p.b_size,
+                c_in: p.c_in,
+                c_out: p.c_out,
+                i_h: p.i_h,
+                i_w: p.i_w,
+                k_h: p.k_h,
+                k_w: p.k_w,
+                o_h: p.out_h(),
+                o_w: p.out_w(),
+                stride: p.stride,
+                padding: (p.padding, p.padding),
+                dilation: p.dilation,
+                x,
+                x_strides: [*s0, *s1, *s2, *s3],
+                w,
+                w_strides: [*k0, *k1, *k2, *k3],
+                out,
+            };
+            if let Some(out) = self.conv_transpose((l, kernel, kernel_l), op) {
+                return out;
+            }
+        }
         on_cpu!(self, "conv_transpose2d", |cpu, kernel| cpu
             .conv_transpose2d(l, &kernel, kernel_l, params))
     }
@@ -5066,6 +5218,9 @@ impl BackendStorage for VulkanStorage {
         kernel: (usize, usize),
         stride: (usize, usize),
     ) -> Result<Self> {
+        if let Some(out) = self.pool2d(l, kernel, stride, inference_vulkan::PoolOp::Avg) {
+            return out;
+        }
         on_cpu!(self, "avg_pool2d", |cpu| cpu.avg_pool2d(l, kernel, stride))
     }
 
@@ -5075,10 +5230,16 @@ impl BackendStorage for VulkanStorage {
         kernel: (usize, usize),
         stride: (usize, usize),
     ) -> Result<Self> {
+        if let Some(out) = self.pool2d(l, kernel, stride, inference_vulkan::PoolOp::Max) {
+            return out;
+        }
         on_cpu!(self, "max_pool2d", |cpu| cpu.max_pool2d(l, kernel, stride))
     }
 
     fn upsample_nearest2d(&self, l: &Layout, h: usize, w: usize) -> Result<Self> {
+        if let Some(out) = self.upsample2d(l, (h, w), inference_vulkan::UpsampleMode::Nearest) {
+            return out;
+        }
         on_cpu!(self, "upsample_nearest2d", |cpu| cpu
             .upsample_nearest2d(l, h, w))
     }
@@ -5092,6 +5253,25 @@ impl BackendStorage for VulkanStorage {
         scale_h: Option<f64>,
         scale_w: Option<f64>,
     ) -> Result<Self> {
+        if let [_, _, i_h, i_w] = *l.dims() {
+            // PyTorch's CUDA scales, in f32
+            let scale = |i: usize, o: usize, factor: Option<f64>| match (align_corners, factor) {
+                (true, _) if o > 1 => (i - 1) as f32 / (o - 1) as f32,
+                (true, _) => 0.0,
+                (false, Some(f)) => (1.0 / f) as f32,
+                (false, None) => i as f32 / o as f32,
+            };
+            let mode = inference_vulkan::UpsampleMode::Bilinear {
+                align_corners,
+                scale: (scale(i_h, h, scale_h), scale(i_w, w, scale_w)),
+            };
+            if (i_h, i_w) == (h, w) && computed(self.dtype) {
+                return self.contiguous_copy(l);
+            }
+            if let Some(out) = self.upsample2d(l, (h, w), mode) {
+                return out;
+            }
+        }
         on_cpu!(self, "upsample_bilinear2d", |cpu| cpu.upsample_bilinear2d(
             l,
             h,
@@ -7088,6 +7268,66 @@ mod tests {
                     let got = t.to_device(&vk)?.arg_sort_last_dim(asc)?.to_vec2::<u32>()?;
                     assert_eq!(got, want, "{label} {rows}x{cols} asc {asc}");
                 }
+            }
+        }
+        Ok(())
+    }
+
+    // transposed convs, pools and upsamples against the CPU on what the op matrix leaves out: padding, output padding,
+    // dilation, stride past 2, uneven windows and sizes, strided (transposed) inputs and kernels
+    #[test]
+    fn vulkan_spatial_ops_match_the_cpu() -> Result<()> {
+        type Op = fn(&Tensor, &Tensor) -> Result<Tensor>;
+        let Some(vk) = device() else { return Ok(()) };
+        let r = |shape: &[usize]| Tensor::randn(0f32, 1.0, shape, &Device::Cpu);
+        let cases: [(&str, Tensor, Tensor, Op); 7] = [
+            (
+                "conv_transpose1d",
+                r(&[2, 9, 5])?.t()?,
+                r(&[3, 5, 4])?.transpose(0, 1)?,
+                |x, k| x.conv_transpose1d(k, 2, 1, 3, 2, 1),
+            ),
+            (
+                "conv_transpose2d",
+                r(&[2, 4, 6, 5])?.t()?,
+                r(&[3, 4, 3, 2])?.transpose(0, 1)?,
+                |x, k| x.conv_transpose2d(k, 1, 1, 2, 2),
+            ),
+            ("avg_pool2d", r(&[2, 3, 9, 11])?.t()?, r(&[1])?, |x, _| {
+                x.avg_pool2d_with_stride((3, 2), (2, 3))
+            }),
+            ("max_pool2d", r(&[2, 3, 9, 11])?.t()?, r(&[1])?, |x, _| {
+                x.max_pool2d_with_stride((3, 2), (2, 3))
+            }),
+            (
+                "upsample_nearest2d",
+                r(&[2, 3, 7, 5])?.t()?,
+                r(&[1])?,
+                |x, _| x.upsample_nearest2d(13, 4),
+            ),
+            (
+                "upsample_bilinear2d",
+                r(&[2, 3, 7, 5])?.t()?,
+                r(&[1])?,
+                |x, _| x.upsample_bilinear2d(11, 17, false),
+            ),
+            (
+                "upsample_bilinear2d_corners",
+                r(&[2, 3, 7, 5])?.t()?,
+                r(&[1])?,
+                |x, _| x.upsample_bilinear2d(11, 17, true),
+            ),
+        ];
+        for (name, x, k, op) in cases {
+            for (dtype, tol) in [(DType::F32, 1e-4), (DType::BF16, 0.1)] {
+                let (x, k) = (x.to_dtype(dtype)?, k.to_dtype(dtype)?);
+                let want = op(&x, &k)?.to_dtype(DType::F32)?;
+                let got = op(&x.to_device(&vk)?, &k.to_device(&vk)?)?
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?;
+                assert_eq!(got.dims(), want.dims(), "{name} {dtype:?}");
+                let err = (got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(err <= tol, "{name} {dtype:?}: max error {err}");
             }
         }
         Ok(())
