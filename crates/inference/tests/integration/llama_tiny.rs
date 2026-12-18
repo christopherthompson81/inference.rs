@@ -20,7 +20,7 @@ mod support;
 #[path = "../support/traces.rs"]
 mod traces;
 use support::{tiny_llama_checkpoint, tiny_llama_checkpoint_with};
-use traces::{close, greedy, uqff_files};
+use traces::{close, greedy, greedy_streamed, uqff_files};
 
 const PROMPT: &str = "hello";
 // Long enough to fill whole paged blocks, so the paged prefix cache has something to match.
@@ -558,9 +558,9 @@ async fn a_response_schema_waits_for_the_reasoning_to_close() -> anyhow::Result<
 // what turns mixed steps on, and the counter of decode rows they carried
 const MIXED_STEPS_ENV: &str = "INFERENCE_RS_MIXED_PAGED_STEPS";
 const MIXED_DECODE_ROWS: &str = "inference_paged_mixed_decode_rows_total";
+const MIXED_DECODE_SKIPS: &str = "inference_paged_mixed_decode_skips_total";
 // a decode long enough that a prompt arriving after its first tokens lands while it runs
 const MIXED_DECODE_LEN: usize = 256;
-const MIXED_PROMPT_DELAY: std::time::Duration = std::time::Duration::from_millis(2);
 const MIXED_PROMPT_LEN: usize = 8;
 // packed prefill runs at BF16, where a decode row through the prefill kernels rounds otherwise than a decode step
 const MIXED_LOGPROB_TOLERANCE: f32 = 0.06;
@@ -600,15 +600,24 @@ async fn a_decode_riding_a_prompt_step_decodes_as_alone() -> anyhow::Result<()> 
         .await?
         .0;
     decode_graphs::Counters::take(&snapshotter);
-    let (decode, prompt) =
-        tokio::join!(greedy(&model, prompt_request(), MIXED_DECODE_LEN), async {
-            tokio::time::sleep(MIXED_PROMPT_DELAY).await;
+    let (started, decoding) = tokio::sync::oneshot::channel();
+    let (decode, prompt) = tokio::join!(
+        greedy_streamed(&model, prompt_request(), MIXED_DECODE_LEN, started),
+        async {
+            decoding.await?;
             greedy(&model, long_prompt_request(), MIXED_PROMPT_LEN).await
-        });
-    let carried = decode_graphs::Counters::take(&snapshotter).total(MIXED_DECODE_ROWS, &[]);
-    anyhow::ensure!(carried > 0, "no decode rode a prompt step");
+        }
+    );
+    let counters = decode_graphs::Counters::take(&snapshotter);
+    let carried = counters.total(MIXED_DECODE_ROWS, &[]);
+    // the scheduler's reasons for each prompt step that carried no decode, for a rare failure under load
+    anyhow::ensure!(
+        carried > 0,
+        "no decode rode a prompt step; skips by reason: {:?}",
+        counters.matching(MIXED_DECODE_SKIPS)
+    );
     for (name, together, alone) in [
-        ("decode", decode?.0, alone_decode),
+        ("decode", decode?, alone_decode),
         ("prompt", prompt?.0, alone_prompt),
     ] {
         anyhow::ensure!(

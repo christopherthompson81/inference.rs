@@ -38,6 +38,8 @@ type BucketKey = (usize, usize, Option<usize>, u8, usize);
 const RAGGED_PROMPT_BUCKET_TOKENS: usize = 256;
 /// Decode rows a prompt step carried.
 pub const MIXED_DECODE_ROWS_METRIC: &str = "inference_paged_mixed_decode_rows_total";
+/// Prompt steps that carried no decode row and running sequences a prompt step left out, by `reason`.
+pub const MIXED_DECODE_SKIPS_METRIC: &str = "inference_paged_mixed_decode_skips_total";
 // the shortest chunk memory pressure halves a lone prompt's down to; below it the step runs as planned
 #[cfg(any(test, feature = "cuda"))]
 const MIN_SHRUNK_PROMPT_CHUNK_TOKENS: usize = 256;
@@ -534,6 +536,7 @@ impl PagedAttentionScheduler {
     /// chunk, the rest of the sequence its cached prefix. A row whose slot does not fit waits for the next step.
     fn add_mixed_decode_rows(&mut self, batch: &mut PromptBatch) {
         let Some(chunks) = batch.chunks.as_mut() else {
+            metrics::counter!(MIXED_DECODE_SKIPS_METRIC, "reason" => "unchunked").increment(1);
             return;
         };
         let scheduled = batch
@@ -546,15 +549,34 @@ impl PagedAttentionScheduler {
             .iter()
             .filter(|seq| {
                 let seq = get_mut_arcmutex!(seq);
-                seq.is_completion()
-                    && !scheduled.contains(seq.id())
-                    && seq.num_uncomputed_tokens() <= 1
-                    && seq.active_staged_speculative_len() == 0
-                    && !seq.return_raw_logits
-                    && !(seq.has_images() || seq.has_audios() || seq.has_videos())
+                if scheduled.contains(seq.id()) {
+                    return false;
+                }
+                let skip = if seq.num_uncomputed_tokens() > 1 {
+                    Some("still_prompting")
+                } else if seq.active_staged_speculative_len() != 0 {
+                    Some("speculative")
+                } else if !seq.is_completion()
+                    || seq.return_raw_logits
+                    || seq.has_images()
+                    || seq.has_audios()
+                    || seq.has_videos()
+                {
+                    Some("other")
+                } else {
+                    None
+                };
+                if let Some(reason) = skip {
+                    metrics::counter!(MIXED_DECODE_SKIPS_METRIC, "reason" => reason).increment(1);
+                }
+                skip.is_none()
             })
             .cloned()
             .collect::<Vec<_>>();
+        if decoding.is_empty() {
+            metrics::counter!(MIXED_DECODE_SKIPS_METRIC, "reason" => "no_decode_running")
+                .increment(1);
+        }
         let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
         for seq in decoding {
             let (seq_id, len, uncomputed) = {
@@ -564,6 +586,7 @@ impl PagedAttentionScheduler {
             // the decode step's own reservation: a sequence that counts its last token computed needs one slot past it
             let slots = if uncomputed > 0 { len } else { len + 1 };
             if kv_mgr.allocate_slots(seq_id, slots, &[]).is_none() {
+                metrics::counter!(MIXED_DECODE_SKIPS_METRIC, "reason" => "no_slots").increment(1);
                 continue;
             }
             chunks.push(PromptChunkPlan {
