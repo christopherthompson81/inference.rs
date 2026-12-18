@@ -559,7 +559,7 @@ impl BlockWeight {
         }
     }
 
-    /// `y[slot] = W[ids[slot]] x[slot / x_div]`: `x` f32 or bf16 rows of `cols`, `ids` u32 `(tokens, k)`; `(slots,
+    /// `y[slot] = W[ids[slot]] x[slot / x_div]`: `x` f32, bf16 or f16 rows of `cols`, `ids` u32 `(tokens, k)`; `(slots,
     /// rows)` f32.
     pub fn expert_mat_vec(&self, x: &Tensor, ids: &Tensor, x_div: usize) -> Result<Tensor> {
         self.routed(x, ids, x_div, Routing::Plain)
@@ -626,7 +626,7 @@ impl BlockWeight {
             crate::vulkan_backend::block_type(self.kind),
             self.dims,
             &match x.dtype() {
-                crate::DType::BF16 => x.contiguous()?,
+                crate::DType::BF16 | crate::DType::F16 => x.contiguous()?,
                 _ => x.to_dtype(crate::DType::F32)?.contiguous()?,
             },
             crate::vulkan_backend::ExpertRoutes {
@@ -1754,8 +1754,8 @@ pub enum HyperOp {
     GatedAdd { hidden: usize },
 }
 
-/// A MoE layer's route outputs summed by their routing weights: `ys` f32 `(rows * k, hidden)` (a row's routes in
-/// order), `weights` f32 `(rows, k)`, as `(rows, hidden)` f32 or bf16 `dtype`.
+/// A MoE layer's route outputs summed by their routing weights: `ys` `(rows * k, hidden)` (a row's routes in order)
+/// f32, or 16-bit in `dtype`, `weights` f32 `(rows, k)`, as `(rows, hidden)` f32 or 16-bit `dtype`.
 pub fn moe_combine(ys: &Tensor, weights: &Tensor, dtype: crate::DType) -> Result<Tensor> {
     #[cfg(feature = "vulkan")]
     return crate::vulkan_backend::moe_combine(ys, weights, dtype);

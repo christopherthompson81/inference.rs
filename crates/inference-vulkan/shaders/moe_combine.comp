@@ -1,15 +1,20 @@
 #version 450
 // A MoE layer's route outputs summed by their routing weights, a value a thread: y[row, h] = sum over j < k of
-// w[row, j] * ys[row * k + j, h], ys and w f32, y f32 (bf16 under Y_BF16, so a bf16 layer needs no narrowing after).
+// w[row, j] * ys[row * k + j, h], w f32, ys and y each f32, bf16 or f16 (types 0/1/2: TYPES' low two bits y's, the
+// next two ys'), so a 16-bit layer needs no conversion on either side.
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_GOOGLE_include_directive : require
 #include "bf16.glsl"
+#include "y_half.glsl"
 
 layout(local_size_x = 256) in;
 
-layout(constant_id = 0) const bool Y_BF16 = false;
+layout(constant_id = 0) const uint TYPES = 0;
+const uint Y_TYPE = TYPES & 3u;
+const uint YS_TYPE = TYPES >> 2;
 
 layout(std430, binding = 0) readonly buffer Ys { float ys[]; };
+layout(std430, binding = 0) readonly buffer Ys16 { uint16_t ys16[]; };
 layout(std430, binding = 1) readonly buffer W { float w[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 layout(std430, binding = 2) writeonly buffer Y16 { uint16_t y16[]; };
@@ -30,10 +35,14 @@ void main() {
     uint row = i / pc.hidden, h = i % pc.hidden;
     float s = 0.0;
     for (uint j = 0; j < pc.k; j++) {
-        s += w[pc.w_off + row * pc.k + j] * ys[pc.ys_off + (row * pc.k + j) * pc.hidden + h];
+        uint at = pc.ys_off + (row * pc.k + j) * pc.hidden + h;
+        float v = YS_TYPE == 0 ? ys[at]
+                : YS_TYPE == 1 ? bf16_bits_to_f32(uint(ys16[at]))
+                               : unpackHalf2x16(uint(ys16[at])).x;
+        s += w[pc.w_off + row * pc.k + j] * v;
     }
-    if (Y_BF16) {
-        y16[i] = uint16_t(f32_to_bf16_bits(s));
+    if (Y_TYPE != 0) {
+        y16[i] = y_half(s, Y_TYPE == 2);
     } else {
         y[i] = s;
     }

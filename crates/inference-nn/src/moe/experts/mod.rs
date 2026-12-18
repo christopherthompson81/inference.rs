@@ -161,9 +161,11 @@ impl VulkanExperts {
     ) -> Result<Tensor> {
         let down = &self.down;
         let (tokens, k) = (forward.shape.num_tokens, config.num_experts_per_tok);
-        // the matvecs quantize f32 or bf16 activations themselves
+        // the matvecs quantize f32 and 16-bit activations themselves
         let xs = match forward.xs_flat.dtype() {
-            inference_tensor::DType::BF16 => forward.xs_flat.contiguous()?,
+            inference_tensor::DType::BF16 | inference_tensor::DType::F16 => {
+                forward.xs_flat.contiguous()?
+            }
             _ => forward
                 .xs_flat
                 .to_dtype(inference_tensor::DType::F32)?
@@ -261,7 +263,9 @@ impl VulkanExperts {
         };
         if matches!(
             forward.original_dtype,
-            inference_tensor::DType::F32 | inference_tensor::DType::BF16
+            inference_tensor::DType::F32
+                | inference_tensor::DType::BF16
+                | inference_tensor::DType::F16
         ) {
             let weights = weights.reshape((tokens, k))?.contiguous()?;
             return inference_tensor::vulkan::moe_combine(
