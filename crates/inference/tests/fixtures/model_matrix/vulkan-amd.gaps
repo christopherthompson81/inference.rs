@@ -2,7 +2,7 @@
 llama_eager bf16 widened:convert_bf16
 llama_eager f16 widened:convert_f16,widen_f16
 gemma3_eager bf16 widened:convert_bf16
-gemma3_eager f16 widened:convert_f16,convert_half_f16,widen_f16
+gemma3_eager f16 widened:convert_f16,widen_f16
 qwen3_5_eager bf16 widened:convert_bf16
 qwen3_5_eager f16 widened:convert_f16,convert_half_f16,widen_f16
 flash_next_eager bf16 widened:convert_bf16
