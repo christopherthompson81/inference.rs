@@ -12,18 +12,6 @@ modelopt_nvfp4_w4a4_70_rows bf16 off widened:convert_bf16
 modelopt_nvfp4_w4a4_70_rows f16 off widened:convert_half_f16
 ct_nvfp4_70_rows bf16 widened:convert_bf16
 ct_nvfp4_70_rows f16 widened:convert_half_f16
-afq4_1_rows bf16 widened:convert_bf16
-afq4_1_rows f16 widened:convert_f16,widen_f16
-afq4_8_rows bf16 widened:convert_bf16
-afq4_8_rows f16 widened:convert_f16,widen_f16
-afq4_70_rows bf16 widened:convert_bf16
-afq4_70_rows f16 widened:convert_f16,widen_f16
-afq8_1_rows bf16 widened:convert_bf16
-afq8_1_rows f16 widened:convert_f16,widen_f16
-afq8_8_rows bf16 widened:convert_bf16
-afq8_8_rows f16 widened:convert_f16,widen_f16
-afq8_70_rows bf16 widened:convert_bf16
-afq8_70_rows f16 widened:convert_f16,widen_f16
 mxfp4_70_rows bf16 widened:convert_bf16
 mxfp4_70_rows f16 widened:convert_half_f16
 gptq4_1_rows f32 error

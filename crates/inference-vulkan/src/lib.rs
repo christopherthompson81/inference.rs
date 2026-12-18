@@ -26,7 +26,7 @@ mod shaders {
 }
 
 pub use context::{Context, MatrixCores, NO_CM2_ENV, NO_INT8_CM_ENV, Recorder};
-pub use dequant::{BnbDequant, BnbKind, HqqDequant};
+pub use dequant::{AfqDequant, BnbDequant, BnbKind, HqqDequant};
 pub use fp8::{FP8_COLS, FP8_MATVEC_MAX_ROWS, Fp8Dequant, Fp8MatVec, Fp8Weight};
 pub use kernels::{
     BlockType, E4M3_WORD, Embed, GLU_UNSCALED, GluMatVec, IQ4_KS_GROUP_ROWS, MATVEC_MAX_ROWS,

@@ -138,6 +138,18 @@ pub(crate) fn afq_dequantize_op(
         inference_tensor::bail!("AFQ dequantize expects all matrices of at least rank 2");
     }
 
+    if w_q.device().is_vulkan()
+        && let Some(w) = inference_tensor::vulkan::afq_dequantize(
+            w_q,
+            scales,
+            biases,
+            (group_size, bits),
+            scales.dtype(),
+        )?
+    {
+        return Ok(w);
+    }
+
     #[cfg(feature = "metal")]
     if w_q.device().is_metal() {
         let wq_s = w_q.storage_and_layout().0;
@@ -388,6 +400,25 @@ pub(crate) fn afq_mm_op(
 
         w_outer_dims
     };
+
+    // dequantized on the device as the activations, then their own matmul
+    if w.device().is_vulkan()
+        && lhs_indices.is_none()
+        && rhs_indices.is_none()
+        && let Some(w) = inference_tensor::vulkan::afq_dequantize(
+            w,
+            scales,
+            biases,
+            (group_size, bits),
+            x.dtype(),
+        )?
+    {
+        return if transpose {
+            x.broadcast_matmul(&w.t()?)
+        } else {
+            x.broadcast_matmul(&w)
+        };
+    }
 
     #[cfg(feature = "metal")]
     if w.device().is_metal() {

@@ -3369,6 +3369,101 @@ fn vulkan_fp8_checkpoint_linears_keep_e4m3() -> inference_tensor::Result<()> {
     Ok(())
 }
 
+// AFQ checkpoint linears at every width dequantize on Vulkan to the CPU's exact values in each model dtype (the 3- and
+// 6-bit codes straddling words), and their forward matches the CPU's with the activations in that dtype
+#[test]
+fn vulkan_afq_linears_match_the_cpu() -> inference_tensor::Result<()> {
+    use inference_quant::{IsqType, QuantizeOntoGuard};
+    use std::sync::atomic::AtomicUsize;
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    const ROWS: usize = 48;
+    const COLS: usize = 256;
+    const TOKENS: [usize; 2] = [1, 33];
+    let cpu = Device::Cpu;
+    let values = (0..ROWS * COLS)
+        .map(|i| ((i * 2_654_435_761) % 1009) as f32 / 504.5 - 1.0)
+        .collect::<Vec<_>>();
+    let dense = Tensor::from_vec(values, (ROWS, COLS), &cpu)?;
+    for (ty, bits) in [
+        (IsqType::AFQ2, 2),
+        (IsqType::AFQ3, 3),
+        (IsqType::AFQ4, 4),
+        (IsqType::AFQ6, 6),
+        (IsqType::AFQ8, 8),
+    ] {
+        let layer = Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
+            Linear::new(dense.clone(), None),
+        ))?)
+        .apply_isq(
+            Some(ty),
+            cpu.clone(),
+            &AtomicUsize::new(0),
+            None,
+            QuantizeOntoGuard::new(),
+        )?;
+        let inner = layer.afq_inner().expect("AFQ ISQ makes an AFQ layer");
+        let tensors = HashMap::from([
+            ("layer.weight".to_string(), inner.w_q),
+            ("layer.scales".to_string(), inner.scales),
+            ("layer.biases".to_string(), inner.biases),
+        ]);
+        let config = Some(inference_quant::QuantizedConfig::Afq {
+            bits,
+            group_size: inner.group_size as usize,
+        });
+        for (dtype, tolerance) in [(DType::F32, 1e-3), (DType::BF16, 1e-2), (DType::F16, 3e-3)] {
+            let layer = |device: &Device| {
+                let vb =
+                    ShardedSafeTensors::wrap(tensors.clone(), dtype, device.clone()).pp("layer");
+                inference_quant::ReplicatedLayer::new(COLS, ROWS, &config, false, vb)
+            };
+            let (on_cpu, on_vk) = (layer(&cpu)?, layer(&vk)?);
+            let want = on_cpu.dequantize_w()?;
+            #[cfg(feature = "vulkan")]
+            let count = inference_tensor::vulkan::count_dispatches();
+            let got = on_vk.dequantize_w()?.to_device(&cpu)?;
+            #[cfg(feature = "vulkan")]
+            assert_eq!(
+                count.of("afq_dequant"),
+                1,
+                "AFQ{bits} {dtype:?} dequantized off the device"
+            );
+            assert_eq!(got.dtype(), want.dtype());
+            let diff = (got.to_dtype(DType::F32)? - want.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert_eq!(
+                diff, 0.0,
+                "AFQ{bits} {dtype:?}: dequantized weights differ by {diff}"
+            );
+            for tokens in TOKENS {
+                let x = Tensor::from_vec(
+                    (0..tokens * COLS)
+                        .map(|i| ((i * 40_503) % 97) as f32 / 48.5 - 1.0)
+                        .collect(),
+                    (tokens, COLS),
+                    &cpu,
+                )?
+                .to_dtype(dtype)?;
+                let want = on_cpu.forward(&x)?.to_dtype(DType::F32)?;
+                let got = on_vk.forward(&x.to_device(&vk)?)?;
+                assert_eq!(got.dtype(), dtype);
+                let got = got.to_device(&cpu)?.to_dtype(DType::F32)?;
+                let peak = want.abs()?.max_all()?.to_scalar::<f32>()?;
+                let error = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()? / peak;
+                assert!(
+                    error < tolerance,
+                    "AFQ{bits} {dtype:?}, {tokens} tokens: {error}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 // bitsandbytes weights (NF4, FP4, and NF4 under an int8 nested absmax) dequantize on Vulkan to the CPU's exact values,
 // every byte value present, as f32, bf16 and f16
 #[test]

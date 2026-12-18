@@ -1,5 +1,5 @@
-//! bitsandbytes weights (NF4, FP4, and the int8 codes a nested absmax is kept in) and HQQ's 4- and 8-bit codes
-//! dequantized on the device for the matmul a linear takes.
+//! bitsandbytes weights (NF4, FP4, and the int8 codes a nested absmax is kept in), HQQ's 4- and 8-bit codes and AFQ's
+//! 2-8-bit codes dequantized on the device for the matmul a linear takes.
 
 use std::sync::Arc;
 
@@ -10,6 +10,12 @@ pub(crate) const BNB_DEQUANT_BINDINGS: usize = 4;
 pub(crate) const BNB_DEQUANT_PUSH_BYTES: u32 = 7 * 4;
 pub(crate) const HQQ_DEQUANT_BINDINGS: usize = 4;
 pub(crate) const HQQ_DEQUANT_PUSH_BYTES: u32 = 7 * 4;
+pub(crate) const AFQ_DEQUANT_BINDINGS: usize = 4;
+pub(crate) const AFQ_DEQUANT_PUSH_BYTES: u32 = 10 * 4;
+// afq_dequant.comp's values a thread, and its type codes' width in its `types` word
+const AFQ_VALUES: usize = 4;
+const AFQ_TYPE_BITS: usize = 2;
+const AFQ_BITS: [usize; 5] = [2, 3, 4, 6, 8];
 // bnb_dequant's threads a workgroup, each a word of the weight
 const DEQUANT_THREADS: usize = 256;
 const WORD_BYTES: usize = 4;
@@ -201,6 +207,106 @@ impl Recorder<'_> {
             [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
         );
         for buffer in [op.w, op.scales, op.zeros, op.out] {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+}
+
+/// An AFQ weight's `rows` of `inner` codes (`bits` each, little-endian in u32 words, a row `inner * bits / 32` words
+/// from word `w_offset`) as `bias + code * scale`, a scale and bias a `group` codes (`rows * inner / group` each from
+/// `s_offset` and `b_offset` elements, f32 or `params`), into `out` from element `out_offset` as f32 or `half`.
+pub struct AfqDequant<'a> {
+    pub bits: usize,
+    pub group: usize,
+    pub rows: usize,
+    pub inner: usize,
+    pub w: &'a Arc<Buffer>,
+    pub w_offset: usize,
+    pub scales: &'a Arc<Buffer>,
+    pub s_offset: usize,
+    pub biases: &'a Arc<Buffer>,
+    pub b_offset: usize,
+    pub params: Option<crate::Half>,
+    pub out: &'a Arc<Buffer>,
+    pub out_offset: usize,
+    pub half: Option<crate::Half>,
+}
+
+impl AfqDequant<'_> {
+    /// Whether the kernel takes `bits`-bit codes in rows of `inner` and groups of `group`: whole words a row, a
+    /// thread's four values in one group.
+    pub fn fits(bits: usize, inner: usize, group: usize) -> bool {
+        AFQ_BITS.contains(&bits)
+            && group.is_multiple_of(AFQ_VALUES)
+            && group > 0
+            && inner.is_multiple_of(group)
+            && (inner * bits).is_multiple_of(32)
+    }
+}
+
+fn type_code(half: Option<crate::Half>) -> usize {
+    match half {
+        None => 0,
+        Some(crate::Half::Bf16) => 1,
+        Some(crate::Half::F16) => 2,
+    }
+}
+
+impl Recorder<'_> {
+    /// Records [`AfqDequant`].
+    pub fn afq_dequant(&self, op: &AfqDequant<'_>) -> Result<()> {
+        let width = |half: Option<crate::Half>| if half.is_some() { 2 } else { 4 };
+        let n = op.rows * op.inner;
+        let words = n * op.bits / 32;
+        let groups = n / op.group.max(1);
+        let fits = AfqDequant::fits(op.bits, op.inner, op.group)
+            && op.w.len() / WORD_BYTES >= op.w_offset + words
+            && op.scales.len() / width(op.params) >= op.s_offset + groups
+            && op.biases.len() / width(op.params) >= op.b_offset + groups
+            && op.out.len() >= (op.out_offset + n) * width(op.half)
+            && (op.half.is_none() || op.out_offset.is_multiple_of(2));
+        if !fits {
+            return Err(Error::Invalid(format!(
+                "an AFQ dequantization of {} rows of {} {}-bit codes in groups of {}",
+                op.rows, op.inner, op.bits, op.group
+            )));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let push = crate::fp8::push(&[
+            n,
+            op.inner,
+            op.inner * op.bits / 32,
+            op.group,
+            op.bits,
+            op.w_offset,
+            op.s_offset,
+            op.b_offset,
+            op.out_offset,
+            type_code(op.half) | (type_code(op.params) << AFQ_TYPE_BITS),
+        ])?;
+        self.profile_shape(
+            || format!("{n} afq{} to {}", op.bits, width(op.half) * 8),
+            0,
+        );
+        self.profile_bytes(words * WORD_BYTES + n * width(op.half));
+        let threads = n / AFQ_VALUES;
+        let groups = threads.div_ceil(DEQUANT_THREADS);
+        let groups_x = crate::ops::grid_x(groups);
+        self.context.kernels.afq_dequant.dispatch(
+            self,
+            &[
+                op.w.buffer,
+                op.scales.buffer,
+                op.biases.buffer,
+                op.out.buffer,
+            ],
+            &push,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        for buffer in [op.w, op.scales, op.biases, op.out] {
             self.retain(buffer.clone());
         }
         Ok(())

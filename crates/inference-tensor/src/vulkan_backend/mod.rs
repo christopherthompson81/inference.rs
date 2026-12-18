@@ -1863,6 +1863,71 @@ pub(crate) fn fp8_dequantize(
     Ok(Some(tensor_of(out, (n, k))))
 }
 
+pub(crate) fn afq_dequantize(
+    w_q: &Tensor,
+    scales: &Tensor,
+    biases: &Tensor,
+    (group, bits): (usize, usize),
+    dtype: DType,
+) -> Result<Option<Tensor>> {
+    let (Some(&words), true) = (w_q.dims().last(), w_q.rank() >= 2) else {
+        return Ok(None);
+    };
+    let inner = words * 32 / bits.max(1);
+    let rows = w_q.elem_count() / words.max(1);
+    let params = scales.dtype();
+    let usable =
+        |t: &Tensor, d: DType| t.dtype() == d && t.is_contiguous() && t.device().is_vulkan();
+    if !(dtype == DType::F32 || half_of(dtype).is_some())
+        || !(params == DType::F32 || half_of(params).is_some())
+        || !inference_vulkan::AfqDequant::fits(bits, inner, group)
+        || !usable(w_q, DType::U32)
+        || !usable(scales, params)
+        || !usable(biases, params)
+        || scales.elem_count() != rows * inner / group
+        || biases.elem_count() != scales.elem_count()
+    {
+        return Ok(None);
+    }
+    let (wb, sb, bb) = (
+        bound(w_q, DType::U32)?,
+        bound(scales, params)?,
+        bound(biases, params)?,
+    );
+    let device = w_q.device().as_vulkan_device()?.clone();
+    let n = rows * inner;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(n * dtype.size_in_bytes()))?),
+        device: device.clone(),
+        count: n,
+        dtype,
+    };
+    device
+        .context
+        .record(|r| {
+            r.afq_dequant(&inference_vulkan::AfqDequant {
+                bits,
+                group,
+                rows,
+                inner,
+                w: &wb.0,
+                w_offset: wb.1,
+                scales: &sb.0,
+                s_offset: sb.1,
+                biases: &bb.0,
+                b_offset: bb.1,
+                params: half_of(params),
+                out: &out.buffer,
+                out_offset: 0,
+                half: half_of(dtype),
+            })
+        })
+        .map_err(vk_err)?;
+    let mut dims = w_q.dims().to_vec();
+    *dims.last_mut().expect("rank checked") = inner;
+    Ok(Some(tensor_of(out, dims)))
+}
+
 pub(crate) fn bnb_dequantize(
     weight: &Tensor,
     absmax: &Tensor,
