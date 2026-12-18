@@ -1128,9 +1128,17 @@ impl Bench {
         let want = |r: usize, c: usize| -> f64 {
             (0..k).map(|j| f64::from(a[r * k + j] * b[j * n + c])).sum()
         };
+        // float units need not sum as IEEE does (RDNA3's WMMA leaves small sums a few f32 steps off), so a float
+        // accumulator may round each of its k additions; an integer one stays exact
+        let bound = |r: usize, c: usize| -> f64 {
+            let magnitude: f64 = (0..k)
+                .map(|j| f64::from((a[r * k + j] * b[j * n + c]).abs()))
+                .sum();
+            magnitude * k as f64 * accumulator.epsilon()
+        };
         let wrong: Vec<(usize, usize)> = (0..m * n)
             .map(|i| (i / n, i % n))
-            .filter(|&(r, c)| got[r * n + c] != want(r, c))
+            .filter(|&(r, c)| (got[r * n + c] - want(r, c)).abs() > bound(r, c))
             .collect();
         if let Some(&(r, c)) = wrong.first() {
             return Ok(ShapeCheck::Fails(format!(
@@ -1736,10 +1744,18 @@ mod tests {
         Ok(())
     }
 
+    // covers, or a covering fragment repeated over the wave's two halves, as RDNA3's WMMA holds its operands
+    fn holds_each_place(fragment: &[Vec<(u32, u32)>], rows: u32, cols: u32) -> bool {
+        let (low, high) = fragment.split_at(fragment.len() / 2);
+        MatrixLayout::covers(fragment, rows, cols)
+            || (low == high && MatrixLayout::covers(low, rows, cols))
+    }
+
     // every shape the driver lists multiplies correctly through the check (its ground truth), then candidates it does
     // not list are tried: Ampere's int8 MMA takes k = 16, which NVIDIA's Vulkan driver lists only at k = 32
-    // every listed subgroup shape's fragments hold each place once; NVIDIA's 16 x 16 int32 accumulator and int8 operands
-    // are the layouts kit_matrix_layout.glsl pins (kit_nv_acc16_*, kit_nv_i8_a16_*, kit_nv_i8_b16_*)
+    // every listed subgroup shape's fragments hold each place once (once a half-wave on RDNA3); NVIDIA's 16 x 16 int32
+    // accumulator and int8 operands are the layouts kit_matrix_layout.glsl pins (kit_nv_acc16_*, kit_nv_i8_a16_*,
+    // kit_nv_i8_b16_*)
     #[test]
     fn matrix_layouts_cover_their_fragments() -> Result<()> {
         const NVIDIA: u32 = 0x10de;
@@ -1780,17 +1796,17 @@ mod tests {
             let layout = bench.matrix_layout(operand, accumulator, [p.m, p.n, p.k])?;
             let name = format!("{operand}>{accumulator} {}x{}x{}", p.m, p.n, p.k);
             assert!(
-                MatrixLayout::covers(&layout.a, p.m, p.k),
+                holds_each_place(&layout.a, p.m, p.k),
                 "{name} A: {:?}",
                 layout.a
             );
             assert!(
-                MatrixLayout::covers(&layout.b, p.k, p.n),
+                holds_each_place(&layout.b, p.k, p.n),
                 "{name} B: {:?}",
                 layout.b
             );
             assert!(
-                MatrixLayout::covers(&layout.accumulator, p.m, p.n),
+                holds_each_place(&layout.accumulator, p.m, p.n),
                 "{name} accumulator: {:?}",
                 layout.accumulator
             );

@@ -25,7 +25,7 @@ void store_out(uint i, float v) {
     if (TYPE == 0) {
         o[i] = v;
     } else {
-        o16[i] = uint16_t(TYPE == 1 ? f32_to_bf16_bits(v) : packHalf2x16(vec2(v, 0.0)) & 0xffffu);
+        o16[i] = uint16_t(TYPE == 1 ? f32_to_bf16_bits(v) : f32_to_f16_bits(v));
     }
 }
 

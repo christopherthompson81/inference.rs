@@ -66,8 +66,8 @@ pub fn color_cells(g: &Gaussians, res: usize) -> (Vec<[i32; 3]>, Vec<[f32; 6]>) 
                     }
                     let w = opacity * (-0.5 * q).exp();
                     let entry = sums.entry([x, y, z]).or_default();
-                    for a in 0..3 {
-                        entry.0[a] += w * color[a];
+                    for (sum, c) in entry.0.iter_mut().zip(color) {
+                        *sum += w * c;
                     }
                     entry.1 += w;
                 }
@@ -89,8 +89,8 @@ pub fn color_cells(g: &Gaussians, res: usize) -> (Vec<[i32; 3]>, Vec<[f32; 6]>) 
                         continue;
                     }
                     let entry = grown.entry(next).or_default();
-                    for k in 0..3 {
-                        entry.0[k] += color[k];
+                    for (sum, c) in entry.0.iter_mut().zip(color) {
+                        *sum += c;
                     }
                     entry.1 += 1.0;
                 }

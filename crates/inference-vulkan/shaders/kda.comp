@@ -151,7 +151,7 @@ void main() {
             if (ACT == 1) {
                 o16[at] = uint16_t(f32_to_bf16_bits(r));
             } else if (ACT == 2) {
-                o16[at] = uint16_t(packHalf2x16(vec2(r, 0.0)) & 0xffffu);
+                o16[at] = uint16_t(f32_to_f16_bits(r));
             } else {
                 o[at] = r;
             }

@@ -1,0 +1,3 @@
+# case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+cumsum_last bf16 widened:convert_bf16
+cumsum_last f16 widened:convert_half_f16

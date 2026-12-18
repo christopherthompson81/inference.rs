@@ -72,6 +72,26 @@ const OP_DECORATE: u32 = 71;
 const OP_MEMBER_DECORATE: u32 = 72;
 const DECORATION_NON_WRITABLE: u32 = 24;
 const DECORATION_BINDING: u32 = 33;
+const DECORATION_SPEC_ID: u32 = 1;
+
+// whether the module declares specialization constant `id`: NVIDIA's pipeline cache keeps no pipeline whose
+// specialization names an id the module lacks, so each such build compiles again
+fn declares_constant(code: &[u32], id: u32) -> bool {
+    let mut at = 5;
+    while at < code.len() {
+        let count = (code[at] >> 16) as usize;
+        let w = &code[at..(at + count.max(1)).min(code.len())];
+        if code[at] & 0xffff == OP_DECORATE
+            && w.len() >= 4
+            && w[2] == DECORATION_SPEC_ID
+            && w[3] == id
+        {
+            return true;
+        }
+        at += count.max(1);
+    }
+    false
+}
 
 // which bindings a module may write: a binding's variables, each writable unless it or every member of its block is
 // NonWritable
@@ -197,6 +217,7 @@ impl PipelineCache {
             device.raw(),
             device.executable_properties.as_ref(),
             device.features().statistics,
+            device.pack_half_rounds_even(),
             self.cache,
             specs,
         )
@@ -225,6 +246,14 @@ impl PipelineCache {
         unsafe { device.destroy_pipeline_cache(self.cache, None) };
     }
 }
+
+/// Caps the threads [`PipelineCache::build_all`] compiles on (default: every core), for test runs whose processes
+/// each build at once.
+pub const BUILD_THREADS_ENV: &str = "VULKAN_KIT_BUILD_THREADS";
+
+/// The specialization constant id every pipeline sets to [`Device::pack_half_rounds_even`] (1 or 0), for a shader that
+/// narrows to f16 through `packHalf2x16` where it rounds and by hand elsewhere.
+pub const PACK_HALF_RTE_CONSTANT: u32 = 100;
 
 /// What [`PipelineCache::build_all`] builds one pipeline from.
 #[derive(Clone, Copy)]
@@ -338,12 +367,18 @@ impl Pipeline {
         device: &ash::Device,
         props: Option<&ash::khr::pipeline_executable_properties::Device>,
         every: bool,
+        pack_half_rte: bool,
         cache: vk::PipelineCache,
         specs: &[PipelineSpec],
     ) -> Result<Vec<Self>> {
         let next = AtomicUsize::new(0);
+        let cap = std::env::var(BUILD_THREADS_ENV)
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0);
         let workers = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
+            .min(cap.unwrap_or(usize::MAX))
             .min(specs.len());
         let mut built: Vec<(usize, Result<Self>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..workers)
@@ -357,7 +392,10 @@ impl Pipeline {
                             };
                             // statistics for every pipeline under STATISTICS_ENV, else for those that ask
                             let props = props.filter(|_| every || spec.resident);
-                            out.push((index, Self::build(device, props, cache, spec)));
+                            out.push((
+                                index,
+                                Self::build(device, props, pack_half_rte, cache, spec),
+                            ));
                         }
                     })
                 })
@@ -380,6 +418,7 @@ impl Pipeline {
     fn build(
         device: &ash::Device,
         props: Option<&ash::khr::pipeline_executable_properties::Device>,
+        pack_half_rte: bool,
         cache: vk::PipelineCache,
         spec: &PipelineSpec,
     ) -> Result<Self> {
@@ -436,19 +475,35 @@ impl Pipeline {
             if subgroup.is_some() {
                 stage = stage.push_next(&mut required);
             }
+            // the spec's constants, then the device's the module declares
+            let device_constants: Vec<_> =
+                [(crate::PACK_HALF_RTE_CONSTANT, u32::from(pack_half_rte))]
+                    .into_iter()
+                    .filter(|&(id, _)| declares_constant(&code, id))
+                    .collect();
             let entries: Vec<_> = (0..values.len() as u32)
-                .map(|id| {
+                .map(|id| (id, 4 * id))
+                .chain(
+                    (0..device_constants.len())
+                        .map(|i| (device_constants[i].0, 4 * (values.len() + i) as u32)),
+                )
+                .map(|(id, offset)| {
                     vk::SpecializationMapEntry::default()
                         .constant_id(id)
-                        .offset(4 * id)
+                        .offset(offset)
                         .size(4)
                 })
                 .collect();
-            let data: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            let data: Vec<u8> = values
+                .iter()
+                .copied()
+                .chain(device_constants.iter().map(|c| c.1))
+                .flat_map(|v| v.to_ne_bytes())
+                .collect();
             let specialization = vk::SpecializationInfo::default()
                 .map_entries(&entries)
                 .data(&data);
-            if !values.is_empty() {
+            if !entries.is_empty() {
                 stage = stage.specialization_info(&specialization);
             }
             let created = device.create_compute_pipelines(
@@ -664,7 +719,8 @@ impl Pipeline {
         crate::Footprint {
             threads: self.threads,
             registers: number("Register Count"),
-            shared: number("Shared Memory Size"),
+            // NVIDIA's name, then RADV's
+            shared: number("Shared Memory Size").or_else(|| number("LDS size")),
         }
     }
 

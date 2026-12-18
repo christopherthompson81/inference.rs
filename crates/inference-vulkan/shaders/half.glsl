@@ -9,5 +9,5 @@ float half_to_f32(uint h) {
 }
 
 uint f32_to_half(float v) {
-    return HALF_F16 ? packHalf2x16(vec2(v, 0.0)) : f32_to_bf16_bits(v);
+    return HALF_F16 ? f32_to_f16_bits(v) : f32_to_bf16_bits(v);
 }

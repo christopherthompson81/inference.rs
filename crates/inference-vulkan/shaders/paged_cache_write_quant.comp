@@ -137,7 +137,7 @@ uint e4m3_bits(float f) {
             for (uint w = 0; w < (BITS); w++) {                                                                      \
                 DST[(ROW) + g * (BITS) + w] = words[w];                                                              \
             }                                                                                                        \
-            uint half_bits = packHalf2x16(vec2(scale, 0.0)) & 0xffffu;                                               \
+            uint half_bits = f32_to_f16_bits(scale);                                               \
             if (g % 2 == 0) {                                                                                        \
                 scale_pair = half_bits;                                                                              \
             } else {                                                                                                 \
