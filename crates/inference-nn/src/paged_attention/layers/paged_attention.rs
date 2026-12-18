@@ -692,6 +692,7 @@ fn vulkan_paged_prefill(call: VulkanPrefill<'_>) -> Result<Option<Tensor>> {
                 keep: None,
                 sinks: call.sinks,
                 softcap: call.softcap,
+                bidirectional: false,
             })?;
         rows.push(out.transpose(0, 1)?);
     }

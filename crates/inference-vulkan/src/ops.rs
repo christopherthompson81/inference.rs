@@ -3696,7 +3696,7 @@ pub(crate) const PAGED_DECODE_PUSH_BYTES: u32 = 16 * 4;
 pub(crate) const GATED_RMSNORM_BINDINGS: usize = 4;
 pub(crate) const GATED_RMSNORM_PUSH_BYTES: u32 = 8 * 4;
 pub(crate) const PAGED_PREFILL_BINDINGS: usize = 6;
-pub(crate) const PAGED_PREFILL_PUSH_BYTES: u32 = 17 * 4;
+pub(crate) const PAGED_PREFILL_PUSH_BYTES: u32 = 18 * 4;
 pub(crate) const KV_DEQUANT_BINDINGS: usize = 5;
 pub(crate) const KV_DEQUANT_PUSH_BYTES: u32 = 7 * 4;
 pub(crate) const QSA_ROWS_BINDINGS: usize = 7;
@@ -3937,6 +3937,8 @@ pub struct PagedPrefill<'a> {
     pub sinks: Option<Sinks<'a>>,
     /// softcap.glsl's cap on each scaled score
     pub softcap: Option<f32>,
+    /// Every row sees all `context` positions (an encoder's attention), not just those through its own.
+    pub bidirectional: bool,
 }
 
 /// A sink score a query head (f32, or this 16-bit float): one more score each head's softmax takes, with a zero value.
@@ -4302,6 +4304,12 @@ impl Recorder<'_> {
         };
         bytes.extend(words(&[op.window.unwrap_or(0), keep_words, keep_off])?);
         bytes.extend(cap_bytes(op.softcap));
+        let diag = if op.bidirectional {
+            op.context
+        } else {
+            op.context - op.rows + 1
+        };
+        bytes.extend(words(&[diag])?);
         let buffers = [
             op.q.0,
             op.key_cache,
@@ -4346,7 +4354,15 @@ impl Recorder<'_> {
         self.profile_attention(
             s,
             (op.heads, op.window),
-            (causal_pairs(op.rows, op.context, op.window), read, op.rows),
+            (
+                if op.bidirectional {
+                    op.rows * op.context
+                } else {
+                    causal_pairs(op.rows, op.context, op.window)
+                },
+                read,
+                op.rows,
+            ),
             op.key_cache,
             op.traffic(workgroup_rows, splits),
         );

@@ -1477,10 +1477,10 @@ pub fn flash_attn(op: &FlashAttn<'_>) -> Result<Option<Tensor>> {
     }
 }
 
-/// Causal prompt attention through the paged prompt kernels: `k` and `v` `(batch, kv_heads, keys, head_size)` are
+/// Prompt attention through the paged prompt kernels: `k` and `v` `(batch, kv_heads, keys, head_size)` are
 /// written into a cache of their own (f16 where the device has matrix cores, whose kernels round to it anyway), and `q`
 /// `(batch, heads, positions, head_size)` attends over it as a prompt's last `positions` rows, each row to its last
-/// `window` keys where given. These take the head sizes (to 512) and windows [`flash_attn`]'s kernels don't. `None`
+/// `window` keys where given, or to every key where `bidirectional`. These take the head sizes (to 512) and windows [`flash_attn`]'s kernels don't. `None`
 /// for a shape they don't take.
 pub struct PagedPromptAttn<'a> {
     pub q: &'a Tensor,
@@ -1492,6 +1492,8 @@ pub struct PagedPromptAttn<'a> {
     pub sinks: Option<&'a Tensor>,
     /// A cap on each scaled score, `cap * tanh(s / cap)` (Gemma's attention softcap).
     pub softcap: Option<f32>,
+    /// Every row attends to all keys (an encoder's attention), not just those through its own position.
+    pub bidirectional: bool,
 }
 
 pub fn paged_prompt_attn(op: &PagedPromptAttn<'_>) -> Result<Option<Tensor>> {
@@ -1724,6 +1726,8 @@ pub struct PagedPrefill<'a> {
     pub sinks: Option<&'a Tensor>,
     /// A cap on each scaled score, `cap * tanh(s / cap)` (Gemma's attention softcap).
     pub softcap: Option<f32>,
+    /// Every row attends to all keys (an encoder's attention), not just those through its own position.
+    pub bidirectional: bool,
 }
 
 pub fn paged_prefill(op: &PagedPrefill<'_>) -> Result<Tensor> {

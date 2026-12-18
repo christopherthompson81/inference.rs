@@ -80,7 +80,15 @@ layout(push_constant) uniform PushConstants {
     uint keep_off;
     // a softcap's cap (cap tanh(s / cap) on each scaled score), 0 for none
     float softcap;
+    // the positions the first prompt row sees, a row more each row after: context - rows + 1 causally, the context
+    // bidirectionally (each row's count past it is clamped by the tiles' end)
+    uint diag;
 } pc;
+
+// the positions prompt row `pos` sees, past the context bidirectionally
+uint seen_len(uint pos) {
+    return pc.diag + pos;
+}
 #ifdef CACHE_QUANT
 // the first word of an HND row: block `block`'s position `p` of kv head `kvh`
 uint quant_row(uint block, uint kvh, uint p, uint words) {
@@ -146,16 +154,16 @@ void main() {
     uint g = pair % MAX_GROUP;
     uint row = row0 + r;
     bool live = row < pc.rows && g < group;
-    uint len = live ? pc.context - pc.rows + row + 1 : 0;
+    uint len = live ? seen_len(row) : 0;
     uint head = kvh * group + g;
 
     uint table = pc.table_off;
     // the workgroup's last row sees the most positions
-    uint tile_len = pc.context - pc.rows + min(row0 + ROWS, pc.rows);
+    uint tile_len = min(seen_len(min(row0 + ROWS, pc.rows) - 1u), pc.context);
     uint start = split * pc.span;
     uint end = min(start + pc.span, tile_len);
     // the tiles before the workgroup's first row's window hold nothing any of its rows sees
-    uint first_len = pc.context - pc.rows + row0 + 1;
+    uint first_len = seen_len(row0);
     if (pc.window != 0 && first_len > pc.window) {
         start = max(start, (first_len - pc.window) / TILE * TILE);
     }

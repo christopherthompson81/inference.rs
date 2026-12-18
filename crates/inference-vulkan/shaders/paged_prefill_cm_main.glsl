@@ -64,7 +64,15 @@ layout(push_constant) uniform PushConstants {
     uint keep_off;
     // a softcap's cap (cap tanh(s / cap) on each scaled score), 0 for none
     float softcap;
+    // the positions the first prompt row sees, a row more each row after: context - rows + 1 causally, the context
+    // bidirectionally (each row's count past it is clamped by the tiles' end)
+    uint diag;
 } pc;
+
+// the positions prompt row `pos` sees, past the context bidirectionally
+uint seen_len(uint pos) {
+    return pc.diag + pos;
+}
 
 const uint THREADS = 128;
 const uint SUBGROUPS = 4;
@@ -191,15 +199,15 @@ void main() {
     uint side = lane % 2;
     uint spos = pos0 + srow / group;
     bool live = srow < positions * group && spos < pc.rows;
-    uint len = live ? pc.context - pc.rows + spos + 1 : 0;
+    uint len = live ? seen_len(spos) : 0;
 
     // the workgroup's last position sees the most
     uint last = min(pos0 + positions, pc.rows);
-    uint tile_len = pc.context - pc.rows + last;
+    uint tile_len = min(seen_len(last - 1u), pc.context);
     uint start = split * pc.span;
     uint end = min(start + pc.span, tile_len);
     // the tiles before the workgroup's first row's window hold nothing any of its rows sees
-    uint first_len = pc.context - pc.rows + pos0 + 1;
+    uint first_len = seen_len(pos0);
     if (pc.window != 0 && first_len > pc.window) {
         start = max(start, (first_len - pc.window) / BC * BC);
     }

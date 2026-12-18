@@ -105,8 +105,6 @@ nvfp4_70_rows bf16 widened:convert_bf16
 nvfp4_70_rows f16 widened:convert_half_f16
 nvfp4_200_rows bf16 widened:convert_bf16
 nvfp4_200_rows f16 widened:convert_half_f16
-attn_bidirectional_d256_g4 bf16 widened:convert_bf16
-attn_bidirectional_d256_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
 attn_bidirectional_d512_g4 bf16 widened:convert_bf16
 attn_bidirectional_d512_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
 attn_window_decode_d256_g4 bf16 widened:convert_bf16

@@ -126,6 +126,26 @@ fn vulkan_flash_attn(
     if !q.device().is_vulkan() || k.dim(3)? != head_dim || v.dim(3)? != head_dim {
         return Ok(None);
     }
+    // an encoder's: the paged prompt kernels take the head sizes the flash ones don't, and on cm2 beat them
+    if mask.is_none()
+        && !causal
+        && sdpa_params.sliding_window.is_none()
+        && q.dim(2)? > 1
+        && let Some(out) = inference_tensor::vulkan::paged_prompt_attn(
+            &inference_tensor::vulkan::PagedPromptAttn {
+                q,
+                k,
+                v,
+                scale: sdpa_params.softmax_scale,
+                window: None,
+                sinks: sdpa_params.sinks.as_ref(),
+                softcap: vulkan_softcap(sdpa_params),
+                bidirectional: true,
+            },
+        )?
+    {
+        return Ok(Some(out));
+    }
     inference_tensor::vulkan::flash_attn(&inference_tensor::vulkan::FlashAttn {
         q,
         k,
@@ -169,6 +189,7 @@ fn vulkan_sinks_attn(
                 window: sdpa_params.sliding_window,
                 sinks: Some(sinks),
                 softcap: vulkan_softcap(sdpa_params),
+                bidirectional: false,
             },
         );
     }
@@ -615,6 +636,7 @@ impl Sdpa {
                         window: sdpa_params.sliding_window,
                         sinks: None,
                         softcap: vulkan_softcap(sdpa_params),
+                        bidirectional: false,
                     },
                 )?
             {
