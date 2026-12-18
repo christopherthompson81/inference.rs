@@ -89,6 +89,21 @@ fn check_cpu_cache(
     Ok(())
 }
 
+fn check_quant_cache(
+    op: &str,
+    cache: &Tensor,
+    k_scale: Option<&Tensor>,
+    v_scale: Option<&Tensor>,
+) -> Result<()> {
+    if !cache.device().is_cpu() {
+        inference_tensor::bail!("{op}: the cache is not on the CPU");
+    }
+    if k_scale.is_some() || v_scale.is_some() {
+        inference_tensor::bail!("{op}: quantized caches take no K/V scales");
+    }
+    Ok(())
+}
+
 fn host_vec<T: inference_tensor::WithDType>(t: &Tensor, dtype: DType) -> Result<Vec<T>> {
     t.to_dtype(dtype)?.flatten_all()?.to_vec1::<T>()
 }
@@ -224,6 +239,10 @@ pub fn reshape_and_cache(
             slot_mapping,
         );
     }
+    if crate::kv_quant::is_quant_cache(key_cache.dtype()) {
+        check_quant_cache("reshape_and_cache", key_cache, k_scale, v_scale)?;
+        return quant::write(key, value, key_cache, value_cache, slot_mapping);
+    }
     check_cpu_cache("reshape_and_cache", key_cache, k_scale, v_scale)?;
     let geom = CacheGeom::of(key_cache, value_cache)?;
     let (tokens, kv_heads, head_size) = key.dims3()?;
@@ -255,6 +274,39 @@ pub fn reshape_and_cache(
     })
 }
 
+// how one query head's scores over its context become softmax weights
+struct Scoring {
+    alibi_slopes: Option<Vec<f32>>,
+    sinks: Option<Vec<f32>>,
+    softmax_scale: f32,
+    softcapping: f32,
+}
+
+impl Scoring {
+    // `logits` (the head's dot products) scaled, capped and ALiBi-biased, then exponentiated in place; returns 1 over
+    // their sum, a sink's share included
+    fn weights(&self, logits: &mut [f32], head: usize) -> f32 {
+        let ctx = logits.len();
+        let slope = self.alibi_slopes.as_ref().map_or(0.0, |s| s[head]);
+        let mut max = self.sinks.as_ref().map_or(f32::NEG_INFINITY, |s| s[head]);
+        for (t, l) in logits.iter_mut().enumerate() {
+            let mut s = *l * self.softmax_scale;
+            if self.softcapping != NO_SOFTCAP {
+                s = (s / self.softcapping).tanh() * self.softcapping;
+            }
+            s += slope * (t as f32 - ctx as f32 + 1.0);
+            *l = s;
+            max = max.max(s);
+        }
+        let mut sum = self.sinks.as_ref().map_or(0.0, |s| (s[head] - max).exp());
+        for l in logits.iter_mut() {
+            *l = (*l - max).exp();
+            sum += *l;
+        }
+        1.0 / (sum + SOFTMAX_EPS)
+    }
+}
+
 struct DecodeCall<'a> {
     geom: CacheGeom,
     q: Vec<f32>,
@@ -262,10 +314,7 @@ struct DecodeCall<'a> {
     block_tables: Vec<u32>,
     max_blocks: usize,
     context_lens: Vec<u32>,
-    alibi_slopes: Option<Vec<f32>>,
-    sinks: Option<Vec<f32>>,
-    softmax_scale: f32,
-    softcapping: f32,
+    scoring: Scoring,
     key_cache: &'a Tensor,
     value_cache: &'a Tensor,
 }
@@ -284,7 +333,6 @@ impl DecodeCall<'_> {
                 let ctx = self.context_lens[seq] as usize;
                 let q = &self.q[row * hs..(row + 1) * hs];
                 let table = &self.block_tables[seq * self.max_blocks..(seq + 1) * self.max_blocks];
-                let slope = self.alibi_slopes.as_ref().map_or(0.0, |s| s[head]);
                 logits.clear();
                 logits.resize(ctx, 0f32);
                 for (b, chunk) in logits.chunks_mut(g.block_size).enumerate() {
@@ -298,22 +346,7 @@ impl DecodeCall<'_> {
                         }
                     }
                 }
-                let mut max = self.sinks.as_ref().map_or(f32::NEG_INFINITY, |s| s[head]);
-                for (t, l) in logits.iter_mut().enumerate() {
-                    let mut s = *l * self.softmax_scale;
-                    if self.softcapping != NO_SOFTCAP {
-                        s = (s / self.softcapping).tanh() * self.softcapping;
-                    }
-                    s += slope * (t as f32 - ctx as f32 + 1.0);
-                    *l = s;
-                    max = max.max(s);
-                }
-                let mut sum = self.sinks.as_ref().map_or(0.0, |s| (s[head] - max).exp());
-                for l in logits.iter_mut() {
-                    *l = (*l - max).exp();
-                    sum += *l;
-                }
-                let inv = 1.0 / (sum + SOFTMAX_EPS);
+                let inv = self.scoring.weights(logits, head);
                 for (b, chunk) in logits.chunks(g.block_size).enumerate() {
                     let block = table[b] as usize;
                     for (d, o) in out.iter_mut().enumerate() {
@@ -394,16 +427,7 @@ pub fn paged_attention(
     if sliding_window.is_some() {
         inference_tensor::bail!("paged_attention: the CPU kernel takes no sliding window");
     }
-    check_cpu_cache("paged_attention", key_cache, k_scale, v_scale)?;
-    let geom = CacheGeom::of(key_cache, value_cache)?;
     let (seqs, num_heads, head_size) = q.dims3()?;
-    if head_size != geom.head_size || !num_heads.is_multiple_of(geom.kv_heads) {
-        inference_tensor::bail!(
-            "paged_attention: query {:?} does not fit the cache {:?}",
-            q.shape(),
-            key_cache.shape()
-        );
-    }
     let (table_rows, max_blocks) = block_tables.dims2()?;
     if table_rows != seqs || context_lens.dims1()? != seqs {
         inference_tensor::bail!(
@@ -412,21 +436,58 @@ pub fn paged_attention(
             context_lens.shape()
         );
     }
-    let call = DecodeCall {
-        geom,
-        q: f32_rows(q)?,
-        num_heads,
-        block_tables: host_vec::<u32>(block_tables, DType::U32)?,
-        max_blocks,
-        context_lens: host_vec::<u32>(context_lens, DType::U32)?,
+    let scoring = Scoring {
         alibi_slopes: alibi_slopes.map(f32_rows).transpose()?,
         sinks: sinks.map(f32_rows).transpose()?,
         softmax_scale,
         softcapping,
-        key_cache,
-        value_cache,
     };
-    let out = call.dispatch()?;
+    let (block_tables, context_lens) = (
+        host_vec::<u32>(block_tables, DType::U32)?,
+        host_vec::<u32>(context_lens, DType::U32)?,
+    );
+    let out = if crate::kv_quant::is_quant_cache(key_cache.dtype()) {
+        check_quant_cache("paged_attention", key_cache, k_scale, v_scale)?;
+        let geom = quant::QuantGeom::of(key_cache, value_cache, head_size)?;
+        if !num_heads.is_multiple_of(geom.kv_heads) {
+            inference_tensor::bail!(
+                "paged_attention: {num_heads} query heads over {} kv heads",
+                geom.kv_heads
+            );
+        }
+        quant::QuantDecode {
+            geom,
+            q: f32_rows(q)?,
+            num_heads,
+            block_tables,
+            max_blocks,
+            context_lens,
+            scoring,
+        }
+        .dispatch(key_cache, value_cache)?
+    } else {
+        check_cpu_cache("paged_attention", key_cache, k_scale, v_scale)?;
+        let geom = CacheGeom::of(key_cache, value_cache)?;
+        if head_size != geom.head_size || !num_heads.is_multiple_of(geom.kv_heads) {
+            inference_tensor::bail!(
+                "paged_attention: query {:?} does not fit the cache {:?}",
+                q.shape(),
+                key_cache.shape()
+            );
+        }
+        DecodeCall {
+            geom,
+            q: f32_rows(q)?,
+            num_heads,
+            block_tables,
+            max_blocks,
+            context_lens,
+            scoring,
+            key_cache,
+            value_cache,
+        }
+        .dispatch()?
+    };
     Tensor::from_vec(out, (seqs, num_heads, head_size), &Device::Cpu)?.to_dtype(q.dtype())
 }
 
@@ -509,6 +570,38 @@ pub fn gather_kv_cache(
     inference_tensor::bail!("gather_kv_cache: unsupported cache dtype")
 }
 
+/// [`gather_kv_cache`] over a quantized cache (`kv_quant`'s HND rows) of `head_dim`-value rows, rotated back.
+#[allow(clippy::too_many_arguments)]
+pub fn gather_kv_cache_quant(
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    block_table: &Tensor,
+    cu_seq_lens: &Tensor,
+    num_tokens: usize,
+    head_dim: usize,
+    out_dtype: DType,
+) -> Result<(Tensor, Tensor)> {
+    check_quant_cache("gather_kv_cache", key_cache, None, None)?;
+    let geom = quant::QuantGeom::of(key_cache, value_cache, head_dim)?;
+    let (_, stride) = block_table.dims2()?;
+    let table = host_vec::<u32>(block_table, DType::U32)?;
+    let cu = host_vec::<u32>(cu_seq_lens, DType::U32)?;
+    let (keys, values) = quant::gather(
+        &geom,
+        key_cache,
+        value_cache,
+        &table,
+        stride,
+        &cu,
+        num_tokens,
+    )?;
+    let shape = (num_tokens, geom.kv_heads, head_dim);
+    Ok((
+        Tensor::from_vec(keys, shape, &Device::Cpu)?.to_dtype(out_dtype)?,
+        Tensor::from_vec(values, shape, &Device::Cpu)?.to_dtype(out_dtype)?,
+    ))
+}
+
 struct GatherAt<'a> {
     geom: &'a CacheGeom,
     table: &'a [u32],
@@ -550,24 +643,27 @@ impl InplaceOp1 for CopyBlocks<'_> {
     }
     fn cpu_fwd(&self, storage: &mut CpuStorage, layout: &Layout) -> Result<()> {
         let offset = contiguous_offset(self.name(), layout)?;
-        macro_rules! go {
-            ($t:ty) => {
-                if let Some(s) = <$t>::slice_mut(storage) {
-                    let s = &mut s[offset..];
-                    for &(src, dst) in self.pairs {
-                        s.copy_within(
-                            src * self.block_elems..(src + 1) * self.block_elems,
-                            dst * self.block_elems,
-                        );
-                    }
-                    return Ok(());
-                }
-            };
+        match storage {
+            CpuStorage::BF16(s) => self.copy(&mut s[offset..]),
+            CpuStorage::F32(s) => self.copy(&mut s[offset..]),
+            CpuStorage::F16(s) => self.copy(&mut s[offset..]),
+            // quantized caches' rows
+            CpuStorage::U8(s) => self.copy(&mut s[offset..]),
+            CpuStorage::I16(s) => self.copy(&mut s[offset..]),
+            _ => inference_tensor::bail!("{}: unsupported cache dtype", self.name()),
         }
-        go!(bf16);
-        go!(f32);
-        go!(f16);
-        inference_tensor::bail!("{}: unsupported cache dtype", self.name())
+        Ok(())
+    }
+}
+
+impl CopyBlocks<'_> {
+    fn copy<T: Copy>(&self, s: &mut [T]) {
+        for &(src, dst) in self.pairs {
+            s.copy_within(
+                src * self.block_elems..(src + 1) * self.block_elems,
+                dst * self.block_elems,
+            );
+        }
     }
 }
 
@@ -602,5 +698,6 @@ pub fn kv_scale_update(
     inference_tensor::bail!("kv_scale_update: FP8 KV caches are not supported on the CPU")
 }
 
+mod quant;
 #[cfg(test)]
 mod tests;

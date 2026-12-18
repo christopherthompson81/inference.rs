@@ -8,6 +8,8 @@ pub const MAX_BITS: u32 = 8;
 // a row's head dim must make its byte length a multiple of 4, which the attention loader addresses rows in
 pub const HEAD_DIM_MULTIPLE: usize = 64;
 const SCALE_BYTES: usize = 2;
+// keeps an all-zero group's scale positive
+const MIN_SCALE: f32 = 1e-10;
 
 /// Bytes one head's row of `head_dim` values takes at `bits` bits.
 pub fn row_bytes(head_dim: usize, bits: u32) -> usize {
@@ -37,6 +39,71 @@ pub fn k_rotation(_head_dim: usize) -> usize {
 /// The Hadamard rotation width of V rows, which the attention output is rotated back by.
 pub fn v_rotation(_head_dim: usize) -> usize {
     ROTATION
+}
+
+/// The normalized Hadamard transform over each `GROUP` values of `x`, as the kernels rotate rows (its own inverse).
+pub fn hadamard_groups(x: &mut [f32]) {
+    let norm = (GROUP as f32).sqrt().recip();
+    for g in x.as_chunks_mut::<GROUP>().0 {
+        let mut s = 1;
+        while s < GROUP {
+            for i in (0..GROUP).filter(|i| i & s == 0) {
+                let (a, b) = (g[i], g[i | s]);
+                g[i] = a + b;
+                g[i | s] = a - b;
+            }
+            s <<= 1;
+        }
+        g.iter_mut().for_each(|v| *v *= norm);
+    }
+}
+
+/// One row of `values` (a multiple of `GROUP`) at `bits`, rotated and quantized into `row` as the cache stores it; the
+/// CPU counterpart of the write kernels.
+pub fn quantize_row(values: &[f32], bits: u32, row: &mut [u8]) {
+    let mut rotated = values.to_vec();
+    hadamard_groups(&mut rotated);
+    let width = bits as usize;
+    let mid = (1u32 << (bits - 1)) as f32;
+    let qmax = (1i32 << bits) - 1;
+    let data = values.len() * width / 8;
+    row[..data].fill(0);
+    for (g, group) in rotated.as_chunks::<GROUP>().0.iter().enumerate() {
+        let scale = group
+            .iter()
+            .fold(0f32, |m, x| m.max(x.abs()))
+            .max(MIN_SCALE);
+        for (k, &x) in group.iter().enumerate() {
+            let q = ((x / scale).mul_add(mid, mid).floor() as i32).clamp(0, qmax) as u16;
+            let bit = (g * GROUP + k) * width;
+            let (byte, shift) = (bit / 8, bit % 8);
+            row[byte] |= (q << shift) as u8;
+            if shift + width > 8 {
+                row[byte + 1] |= (q >> (8 - shift)) as u8;
+            }
+        }
+        row[data + SCALE_BYTES * g..data + SCALE_BYTES * (g + 1)]
+            .copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+    }
+}
+
+/// The values a row of `out.len()` at `bits` holds, still rotated.
+pub fn dequantize_row(row: &[u8], bits: u32, out: &mut [f32]) {
+    let width = bits as usize;
+    let mid = (1u32 << (bits - 1)) as f32;
+    let mask = (1u16 << bits) - 1;
+    let data = out.len() * width / 8;
+    for (d, o) in out.iter_mut().enumerate() {
+        let bit = d * width;
+        let (byte, shift) = (bit / 8, bit % 8);
+        let mut q = u16::from(row[byte]) >> shift;
+        if shift + width > 8 {
+            q |= u16::from(row[byte + 1]) << (8 - shift);
+        }
+        let at = data + SCALE_BYTES * (d / GROUP);
+        let scale = half::f16::from_le_bytes([row[at], row[at + 1]]).to_f32();
+        *o = (f32::from(q & mask) + 0.5 - mid) / mid * scale;
+    }
 }
 
 /// Average bytes a value takes at `bits` bits, scales included.
@@ -126,14 +193,20 @@ pub fn nvfp4_quantize(values: &[f32]) -> Vec<u8> {
 
 /// The values an NVFP4 row of `head_dim` holds.
 pub fn nvfp4_dequantize(row: &[u8], head_dim: usize) -> Vec<f32> {
-    (0..head_dim)
-        .map(|i| {
-            let code = (row[i / 2] >> (4 * (i % 2))) & 0xF;
-            let value = E2M1[usize::from(code & 7)];
-            let s = float8::F8E4M3::from_bits(row[head_dim / 2 + i / NVFP4_GROUP]).to_f32();
-            if code & 8 != 0 { -value * s } else { value * s }
-        })
-        .collect()
+    let mut out = vec![0f32; head_dim];
+    nvfp4_dequantize_into(row, &mut out);
+    out
+}
+
+/// The values an NVFP4 row of `out.len()` holds, into `out`.
+pub fn nvfp4_dequantize_into(row: &[u8], out: &mut [f32]) {
+    let head_dim = out.len();
+    for (i, o) in out.iter_mut().enumerate() {
+        let code = (row[i / 2] >> (4 * (i % 2))) & 0xF;
+        let value = E2M1[usize::from(code & 7)];
+        let s = float8::F8E4M3::from_bits(row[head_dim / 2 + i / NVFP4_GROUP]).to_f32();
+        *o = if code & 8 != 0 { -value * s } else { value * s };
+    }
 }
 
 #[cfg(test)]
