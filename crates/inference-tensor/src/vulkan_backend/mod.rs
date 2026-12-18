@@ -1321,6 +1321,86 @@ pub(crate) fn kda(op: &crate::vulkan::Kda<'_>) -> Result<Option<Tensor>> {
     Ok(Some(tensor_of(out, (batch, seq, hidden))))
 }
 
+pub(crate) fn rwkv_time_mix(op: &crate::vulkan::RwkvTimeMix<'_>) -> Result<Option<Tensor>> {
+    use crate::vulkan::RwkvMix;
+    let Some(r) = op.inputs[0] else {
+        crate::bail!("an RWKV time-mix without its receptance");
+    };
+    let (batch, seq, hidden) = r.dims3()?;
+    let act = r.dtype();
+    let half = half_of(act);
+    let mix = match op.mix {
+        RwkvMix::Rwkv7 => inference_vulkan::RwkvMix::Rwkv7,
+        RwkvMix::Rwkv6 => inference_vulkan::RwkvMix::Rwkv6,
+        RwkvMix::Qrwkv6 => inference_vulkan::RwkvMix::Qrwkv6,
+    };
+    if !inference_vulkan::RwkvTimeMix::supports(mix, op.head)
+        || hidden != op.heads * op.head
+        || !(half.is_some() || act == DType::F32)
+        || op.state.dtype() != DType::F32
+        || !op.state.is_contiguous()
+    {
+        return Ok(None);
+    }
+    let inputs = op
+        .inputs
+        .map(|t| t.map(|t| t.to_dtype(act)?.contiguous()).transpose());
+    let [i0, i1, i2, i3, i4, i5, i6, i7] = inputs;
+    let inputs = [i0?, i1?, i2?, i3?, i4?, i5?, i6?, i7?];
+    // the vectors are read from their buffers' start
+    let from_start = |t: &Tensor| -> Result<Tensor> {
+        let t = t.to_dtype(DType::F32)?.flatten_all()?.contiguous()?;
+        if t.layout().start_offset() == 0 {
+            Ok(t)
+        } else {
+            t.copy()
+        }
+    };
+    let vectors = op.vectors.map(|t| t.map(from_start).transpose());
+    let [v0, v1, v2, v3, v4] = vectors;
+    let vectors = [v0?, v1?, v2?, v3?, v4?];
+    let inputs = inputs
+        .each_ref()
+        .map(|t| t.as_ref().map(|t| bound(t, act)).transpose());
+    let [i0, i1, i2, i3, i4, i5, i6, i7] = inputs;
+    let inputs = [i0?, i1?, i2?, i3?, i4?, i5?, i6?, i7?];
+    let vectors = vectors
+        .each_ref()
+        .map(|t| t.as_ref().map(|t| bound(t, DType::F32)).transpose());
+    let [v0, v1, v2, v3, v4] = vectors;
+    let vectors = [v0?, v1?, v2?, v3?, v4?];
+    let state = bound(op.state, DType::F32)?;
+    let device = r.device().as_vulkan_device()?.clone();
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(batch * seq * hidden * act.size_in_bytes()))?),
+        device: device.clone(),
+        count: batch * seq * hidden,
+        dtype: act,
+    };
+    device
+        .context
+        .record(|rec| {
+            rec.rwkv_time_mix(&inference_vulkan::RwkvTimeMix {
+                mix,
+                batch,
+                seq,
+                heads: op.heads,
+                kv_heads: op.kv_heads,
+                head: op.head,
+                inputs: inputs
+                    .each_ref()
+                    .map(|i| i.as_ref().map(|(b, at)| (b, *at))),
+                vectors: vectors.each_ref().map(|v| v.as_ref().map(|(b, _)| b)),
+                state: (&state.0, state.1),
+                out: &out.buffer,
+                half,
+                norm_eps: op.norm_eps,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, (batch, seq, hidden))))
+}
+
 const _: () = assert!(
     crate::vulkan::SCAN_STEP_MAX_STATE == inference_vulkan::SCAN_MAX_STATE
         && crate::vulkan::SCAN_CHUNKED_STATE == inference_vulkan::SCAN_CHUNKED_STATE

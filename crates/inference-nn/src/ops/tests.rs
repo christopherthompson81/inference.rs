@@ -1207,10 +1207,58 @@ fn cuda_rwkv7_wkv_matches_the_cpu_recurrence() -> inference_tensor::Result<()> {
     Ok(())
 }
 
-// the fused token shift and time-mix kernels against the CPU composites, the time-mix with and without the value mix
-// and in ARWKV's form (no gate, no group norm), over two sequences of 30 steps
 #[cfg(feature = "cuda")]
 fn cuda_rwkv7_fused_time_mix_matches_the_composite() -> inference_tensor::Result<()> {
+    rwkv7_fused_time_mix_matches_the_composite(&Device::new_cuda(0)?)
+}
+
+#[test]
+fn vulkan_rwkv7_fused_time_mix_matches_the_composite() -> inference_tensor::Result<()> {
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    rwkv7_fused_time_mix_matches_the_composite(&vk)?;
+    no_host_time_mix();
+    Ok(())
+}
+
+// the time-mixes ran their kernels: the host path's state write took no round trip
+fn no_host_time_mix() {
+    let host = inference_tensor::vulkan::cpu_fallbacks()
+        .into_iter()
+        .filter(|f| f.op == super::rwkv::STATE_WRITE)
+        .collect::<Vec<_>>();
+    assert!(host.is_empty(), "the time-mix ran on the host: {host:?}");
+}
+
+// the activations' dtypes the RWKV time-mix kernels take, and their tolerances against the composite on the same values
+const RWKV_DTYPES: [(DType, f32); 3] =
+    [(DType::F32, 1e-4), (DType::BF16, 2e-2), (DType::F16, 4e-3)];
+
+// a device result within `tolerance` of the host's, relative to the host's largest magnitude (at least 1)
+fn rwkv_close(
+    label: &str,
+    actual: &Tensor,
+    expected: &Tensor,
+    tolerance: f32,
+) -> inference_tensor::Result<()> {
+    let f32 = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F32);
+    let expected = f32(expected)?;
+    let error = (f32(actual)? - &expected)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    let scale = expected.abs()?.max_all()?.to_scalar::<f32>()?;
+    assert!(
+        error < tolerance * scale.max(1.0),
+        "{label}: max error {error} at scale {scale}"
+    );
+    Ok(())
+}
+
+// the fused token shift and time-mix kernels against the CPU composites, the time-mix with and without the value mix
+// and in ARWKV's form (no gate, no group norm), over two sequences of 30 steps in each activation dtype
+fn rwkv7_fused_time_mix_matches_the_composite(device: &Device) -> inference_tensor::Result<()> {
     const B: usize = 2;
     const T: usize = 30;
     const H: usize = 2;
@@ -1218,92 +1266,95 @@ fn cuda_rwkv7_fused_time_mix_matches_the_composite() -> inference_tensor::Result
     const C: usize = H * N;
     const MIXES: usize = 6;
     const NORM_EPS: f64 = 64e-5;
-    const TOLERANCE: f32 = 1e-4;
-    let device = Device::new_cuda(0)?;
     let rand = |shape: &[usize]| Tensor::randn(0f32, 0.5, shape, &Device::Cpu);
-    let close = |label: &str, actual: &Tensor, expected: &Tensor| -> inference_tensor::Result<()> {
-        let error = (actual.to_device(&Device::Cpu)? - expected)?
-            .abs()?
-            .max_all()?
-            .to_scalar::<f32>()?;
-        let scale = expected.abs()?.max_all()?.to_scalar::<f32>()?;
-        assert!(
-            error < TOLERANCE * scale.max(1.0),
-            "{label}: max error {error} at scale {scale}"
-        );
-        Ok(())
+    let gpu = |t: &[Tensor]| {
+        t.iter()
+            .map(|t| t.to_device(device))
+            .collect::<inference_tensor::Result<Vec<_>>>()
     };
     let (x, last, mixes) = (rand(&[B, T, C])?, rand(&[B, C])?, rand(&[MIXES, C])?);
     let (want_mixed, want_last) = super::rwkv_token_shift(&x, &last, &mixes, None)?;
     let (mixed, new_last) = super::rwkv_token_shift(
-        &x.to_device(&device)?,
-        &last.to_device(&device)?,
-        &mixes.to_device(&device)?,
+        &x.to_device(device)?,
+        &last.to_device(device)?,
+        &mixes.to_device(device)?,
         None,
     )?;
-    close("token shift", &mixed, &want_mixed)?;
-    close("last token", &new_last, &want_last)?;
+    rwkv_close("token shift", &mixed, &want_mixed, RWKV_DTYPES[0].1)?;
+    rwkv_close("last token", &new_last, &want_last, RWKV_DTYPES[0].1)?;
 
-    let inputs = (0..8)
-        .map(|_| rand(&[B, T, C]))
-        .collect::<inference_tensor::Result<Vec<_>>>()?;
     let vectors = (0..5)
         .map(|_| rand(&[C]))
         .collect::<inference_tensor::Result<Vec<_>>>()?;
     let state = rand(&[B, H, N, N])?;
-    for (with_mix, gated) in [(false, true), (true, true), (true, false)] {
-        fn view<'a>(
-            t: &'a [Tensor],
-            v: &'a [Tensor],
-            with_mix: bool,
-            gated: bool,
-        ) -> super::TimeMix7<'a> {
-            super::TimeMix7 {
-                r: &t[0],
-                w: &t[1],
-                k: &t[2],
-                v: &t[3],
-                a: &t[4],
-                g: gated.then_some(&t[5]),
-                v_mix: with_mix.then_some((&t[6], &t[7])),
-                k_k: &v[0],
-                k_a: &v[1],
-                r_k: &v[2],
-                norm: gated.then_some((&v[3], &v[4])),
-                norm_eps: NORM_EPS,
-                heads: H,
-                head_dim: N,
+    for (dtype, tolerance) in RWKV_DTYPES {
+        let inputs = (0..8)
+            .map(|_| rand(&[B, T, C])?.to_dtype(dtype))
+            .collect::<inference_tensor::Result<Vec<_>>>()?;
+        for (with_mix, gated) in [(false, true), (true, true), (true, false)] {
+            fn view<'a>(
+                t: &'a [Tensor],
+                v: &'a [Tensor],
+                with_mix: bool,
+                gated: bool,
+            ) -> super::TimeMix7<'a> {
+                super::TimeMix7 {
+                    r: &t[0],
+                    w: &t[1],
+                    k: &t[2],
+                    v: &t[3],
+                    a: &t[4],
+                    g: gated.then_some(&t[5]),
+                    v_mix: with_mix.then_some((&t[6], &t[7])),
+                    k_k: &v[0],
+                    k_a: &v[1],
+                    r_k: &v[2],
+                    norm: gated.then_some((&v[3], &v[4])),
+                    norm_eps: NORM_EPS,
+                    heads: H,
+                    head_dim: N,
+                }
             }
+            let cpu_state = state.copy()?;
+            let expected =
+                super::rwkv7_time_mix(view(&inputs, &vectors, with_mix, gated), &cpu_state)?;
+            let (gpu_inputs, gpu_vectors) = (gpu(&inputs)?, gpu(&vectors)?);
+            let gpu_state = state.to_device(device)?;
+            let y = super::rwkv7_time_mix(
+                view(&gpu_inputs, &gpu_vectors, with_mix, gated),
+                &gpu_state,
+            )?;
+            let case = format!("{dtype:?}, value mix {with_mix}, gated {gated}");
+            rwkv_close(&format!("time-mix ({case})"), &y, &expected, tolerance)?;
+            rwkv_close(
+                &format!("state ({case})"),
+                &gpu_state,
+                &cpu_state,
+                RWKV_DTYPES[0].1,
+            )?;
         }
-        let cpu_state = state.copy()?;
-        let expected = super::rwkv7_time_mix(view(&inputs, &vectors, with_mix, gated), &cpu_state)?;
-        let gpu = |t: &[Tensor]| {
-            t.iter()
-                .map(|t| t.to_device(&device))
-                .collect::<inference_tensor::Result<Vec<_>>>()
-        };
-        let (gpu_inputs, gpu_vectors) = (gpu(&inputs)?, gpu(&vectors)?);
-        let gpu_state = state.to_device(&device)?;
-        let y =
-            super::rwkv7_time_mix(view(&gpu_inputs, &gpu_vectors, with_mix, gated), &gpu_state)?;
-        close(
-            &format!("time-mix (value mix {with_mix}, gated {gated})"),
-            &y,
-            &expected,
-        )?;
-        close(
-            &format!("state (value mix {with_mix}, gated {gated})"),
-            &gpu_state,
-            &cpu_state,
-        )?;
     }
     Ok(())
 }
 
-// RWKV-6: the fused time-mix kernel (a thread per value column) and the token shift with data-dependent offsets
-// against the CPU composites, two sequences of 30 steps
 #[cfg(feature = "cuda")]
 fn cuda_rwkv6_fused_time_mix_matches_the_composite() -> inference_tensor::Result<()> {
+    rwkv6_fused_time_mix_matches_the_composite(&Device::new_cuda(0)?)
+}
+
+#[test]
+fn vulkan_rwkv6_fused_time_mix_matches_the_composite() -> inference_tensor::Result<()> {
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    rwkv6_fused_time_mix_matches_the_composite(&vk)?;
+    no_host_time_mix();
+    Ok(())
+}
+
+// RWKV-6: the fused time-mix kernel (a thread per value column) and the token shift with data-dependent offsets
+// against the CPU composites, two sequences of 30 steps in each activation dtype
+fn rwkv6_fused_time_mix_matches_the_composite(device: &Device) -> inference_tensor::Result<()> {
     const B: usize = 2;
     const T: usize = 30;
     const H: usize = 2;
@@ -1311,21 +1362,7 @@ fn cuda_rwkv6_fused_time_mix_matches_the_composite() -> inference_tensor::Result
     const C: usize = H * N;
     const MIXES: usize = 5;
     const NORM_EPS: f64 = 64e-5;
-    const TOLERANCE: f32 = 1e-4;
-    let device = Device::new_cuda(0)?;
     let rand = |shape: &[usize]| Tensor::randn(0f32, 0.5, shape, &Device::Cpu);
-    let close = |label: &str, actual: &Tensor, expected: &Tensor| -> inference_tensor::Result<()> {
-        let error = (actual.to_device(&Device::Cpu)? - expected)?
-            .abs()?
-            .max_all()?
-            .to_scalar::<f32>()?;
-        let scale = expected.abs()?.max_all()?.to_scalar::<f32>()?;
-        assert!(
-            error < TOLERANCE * scale.max(1.0),
-            "{label}: max error {error} at scale {scale}"
-        );
-        Ok(())
-    };
     let (x, last, mixes, extra) = (
         rand(&[B, T, C])?,
         rand(&[B, C])?,
@@ -1333,14 +1370,11 @@ fn cuda_rwkv6_fused_time_mix_matches_the_composite() -> inference_tensor::Result
         rand(&[MIXES, B, T, C])?,
     );
     let (want, _) = super::rwkv_token_shift(&x, &last, &mixes, Some(&extra))?;
-    let gpu = |t: &Tensor| t.to_device(&device);
+    let gpu = |t: &Tensor| t.to_device(device);
     let (mixed, _) =
         super::rwkv_token_shift(&gpu(&x)?, &gpu(&last)?, &gpu(&mixes)?, Some(&gpu(&extra)?))?;
-    close("token shift with offsets", &mixed, &want)?;
+    rwkv_close("token shift with offsets", &mixed, &want, RWKV_DTYPES[0].1)?;
 
-    let inputs = (0..5)
-        .map(|_| rand(&[B, T, C]))
-        .collect::<inference_tensor::Result<Vec<_>>>()?;
     let vectors = (0..3)
         .map(|_| rand(&[C]))
         .collect::<inference_tensor::Result<Vec<_>>>()?;
@@ -1360,72 +1394,99 @@ fn cuda_rwkv6_fused_time_mix_matches_the_composite() -> inference_tensor::Result
             head_dim: N,
         }
     }
-    let cpu_state = state.copy()?;
-    let expected = super::rwkv6_time_mix(view(&inputs, &vectors), &cpu_state)?;
     let all = |t: &[Tensor]| {
         t.iter()
-            .map(|t| t.to_device(&device))
+            .map(|t| t.to_device(device))
             .collect::<inference_tensor::Result<Vec<_>>>()
     };
-    let (gpu_inputs, gpu_vectors) = (all(&inputs)?, all(&vectors)?);
-    let gpu_state = state.to_device(&device)?;
-    let y = super::rwkv6_time_mix(view(&gpu_inputs, &gpu_vectors), &gpu_state)?;
-    close("rwkv6 time-mix", &y, &expected)?;
-    close("rwkv6 state", &gpu_state, &cpu_state)?;
+    for (dtype, tolerance) in RWKV_DTYPES {
+        let inputs = (0..5)
+            .map(|_| rand(&[B, T, C])?.to_dtype(dtype))
+            .collect::<inference_tensor::Result<Vec<_>>>()?;
+        let cpu_state = state.copy()?;
+        let expected = super::rwkv6_time_mix(view(&inputs, &vectors), &cpu_state)?;
+        let (gpu_inputs, gpu_vectors) = (all(&inputs)?, all(&vectors)?);
+        let gpu_state = state.to_device(device)?;
+        let y = super::rwkv6_time_mix(view(&gpu_inputs, &gpu_vectors), &gpu_state)?;
+        rwkv_close(
+            &format!("rwkv6 time-mix {dtype:?}"),
+            &y,
+            &expected,
+            tolerance,
+        )?;
+        rwkv_close(
+            &format!("rwkv6 state {dtype:?}"),
+            &gpu_state,
+            &cpu_state,
+            RWKV_DTYPES[0].1,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_qrwkv6_fused_time_mix_matches_the_composite() -> inference_tensor::Result<()> {
+    qrwkv6_fused_time_mix_matches_the_composite(&Device::new_cuda(0)?)
+}
+
+#[test]
+fn vulkan_qrwkv6_fused_time_mix_matches_the_composite() -> inference_tensor::Result<()> {
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    qrwkv6_fused_time_mix_matches_the_composite(&vk)?;
+    no_host_time_mix();
     Ok(())
 }
 
 // QRWKV6's GLA kernel against the CPU composite at both head sizes, four heads over two key/value heads, decays that
-// reach the clamp
-#[cfg(feature = "cuda")]
-fn cuda_qrwkv6_fused_time_mix_matches_the_composite() -> inference_tensor::Result<()> {
+// reach the clamp, in each activation dtype
+fn qrwkv6_fused_time_mix_matches_the_composite(device: &Device) -> inference_tensor::Result<()> {
     const B: usize = 2;
     const T: usize = 30;
     const H: usize = 4;
     const KV: usize = 2;
-    const TOLERANCE: f32 = 1e-4;
-    let device = Device::new_cuda(0)?;
-    for n in [64, 128] {
-        let rand = |shape: &[usize], std: f32| Tensor::randn(0f32, std, shape, &Device::Cpu);
-        let (r, k, v, g) = (
-            rand(&[B, T, H * n], 0.5)?,
-            rand(&[B, T, KV * n], 0.5)?,
-            rand(&[B, T, KV * n], 0.5)?,
-            rand(&[B, T, H * n], 1.0)?,
-        );
-        let w = rand(&[B, T, H * n], 1.5)?;
-        let state = rand(&[B, H, n, n], 0.5)?;
-        fn view<'a>(t: [&'a Tensor; 5], n: usize) -> super::TimeMixQrwkv6<'a> {
-            super::TimeMixQrwkv6 {
-                r: t[0],
-                k: t[1],
-                v: t[2],
-                w: t[3],
-                g: t[4],
-                heads: H,
-                kv_heads: KV,
-                head_dim: n,
-            }
-        }
-        let cpu_state = state.copy()?;
-        let expected = super::qrwkv6_time_mix(view([&r, &k, &v, &w, &g], n), &cpu_state)?;
-        let gpu = [&r, &k, &v, &w, &g].map(|t| t.to_device(&device).unwrap());
-        let gpu_state = state.to_device(&device)?;
-        let y = super::qrwkv6_time_mix(
-            view([&gpu[0], &gpu[1], &gpu[2], &gpu[3], &gpu[4]], n),
-            &gpu_state,
-        )?;
-        for (label, actual, want) in [("output", &y, &expected), ("state", &gpu_state, &cpu_state)]
-        {
-            let error = (actual.to_device(&Device::Cpu)? - want)?
-                .abs()?
-                .max_all()?
-                .to_scalar::<f32>()?;
-            let scale = want.abs()?.max_all()?.to_scalar::<f32>()?;
-            assert!(
-                error < TOLERANCE * scale.max(1.0),
-                "qrwkv6 {label} at head size {n}: max error {error} at scale {scale}"
+    for (dtype, tolerance) in RWKV_DTYPES {
+        for n in [64, 128] {
+            let rand = |shape: &[usize], std: f32| {
+                Tensor::randn(0f32, std, shape, &Device::Cpu)?.to_dtype(dtype)
+            };
+            let (r, k, v, g) = (
+                rand(&[B, T, H * n], 0.5)?,
+                rand(&[B, T, KV * n], 0.5)?,
+                rand(&[B, T, KV * n], 0.5)?,
+                rand(&[B, T, H * n], 1.0)?,
             );
+            let w = rand(&[B, T, H * n], 1.5)?;
+            let state = Tensor::randn(0f32, 0.5, &[B, H, n, n], &Device::Cpu)?;
+            fn view<'a>(t: [&'a Tensor; 5], n: usize) -> super::TimeMixQrwkv6<'a> {
+                super::TimeMixQrwkv6 {
+                    r: t[0],
+                    k: t[1],
+                    v: t[2],
+                    w: t[3],
+                    g: t[4],
+                    heads: H,
+                    kv_heads: KV,
+                    head_dim: n,
+                }
+            }
+            let cpu_state = state.copy()?;
+            let expected = super::qrwkv6_time_mix(view([&r, &k, &v, &w, &g], n), &cpu_state)?;
+            let gpu = [&r, &k, &v, &w, &g].map(|t| t.to_device(device).unwrap());
+            let gpu_state = state.to_device(device)?;
+            let y = super::qrwkv6_time_mix(
+                view([&gpu[0], &gpu[1], &gpu[2], &gpu[3], &gpu[4]], n),
+                &gpu_state,
+            )?;
+            let case = format!("{dtype:?} at head size {n}");
+            rwkv_close(&format!("qrwkv6 output {case}"), &y, &expected, tolerance)?;
+            rwkv_close(
+                &format!("qrwkv6 state {case}"),
+                &gpu_state,
+                &cpu_state,
+                RWKV_DTYPES[0].1,
+            )?;
         }
     }
     Ok(())

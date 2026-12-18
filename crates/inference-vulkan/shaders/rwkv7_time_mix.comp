@@ -1,0 +1,90 @@
+#version 450
+// RWKV-7's time-mix between its projections and o_proj, as nn's rwkv.cu: thread i a value row holding S[i, :].
+// Per token:
+//   w = exp(DECAY_SCALE sigmoid(w)), a = sigmoid(a), v mixed toward the first layer's by sigmoid(v_mix)
+//   kk = normalize(k k_k), k = k (1 + (a - 1) k_a)
+//   S_ij = S_ij w_j + v_i k_j + (sum_j -kk_j S_ij) kk_j a_j, y_i = sum_j S_ij r_j
+//   out_i = (groupnorm(y)_i + (sum_j r_j k_j r_k_j) v_i) g_i
+// Inputs r, w, k, v, a, g, v_first, v_mix; vectors k_k, k_a, r_k, norm_w, norm_b.
+#include "rwkv_time_mix.glsl"
+
+layout(local_size_x = 64) in;
+
+const uint N = 64;
+const uint HAS_GATE = 1;
+const uint HAS_V_MIX = 2;
+const uint HAS_NORM = 4;
+// fla's `w = -exp(-0.5) * sigmoid(..)`, the decay exp(w)
+const float DECAY_SCALE = -0.6065306597126334;
+// F.normalize's floor on a head's key norm
+const float KK_EPS = 1e-12;
+
+shared float s_r[N];
+shared float s_w[N];
+shared float s_k[N];
+shared float s_a[N];
+shared float s_b[N];
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint batch = gl_WorkGroupID.x / pc.heads;
+    uint h = gl_WorkGroupID.x % pc.heads;
+    uint hidden = pc.heads * N;
+    uint c = h * N + i;
+    float k_k = vector0[c];
+    float k_a = vector1[c];
+    float r_k = vector2[c];
+    bool has_norm = (pc.flags & HAS_NORM) != 0u;
+    float norm_w = has_norm ? vector3[c] : 1.0;
+    float norm_b = has_norm ? vector4[c] : 0.0;
+
+    uint row = pc.state_off + ((batch * pc.heads + h) * N + i) * N;
+    float s[N];
+    [[unroll]] for (uint j = 0; j < N; j++) {
+        s[j] = state[row + j];
+    }
+
+    for (uint t = 0; t < pc.seq; t++) {
+        uint at = (batch * pc.seq + t) * hidden + c;
+        float ri = LD(0, at);
+        float wi = exp(DECAY_SCALE * sigmoid(LD(1, at)));
+        float ki = LD(2, at);
+        float ai = sigmoid(LD(4, at));
+        float vi = LD(3, at);
+        if ((pc.flags & HAS_V_MIX) != 0u) {
+            vi += (LD(6, at) - vi) * sigmoid(LD(7, at));
+        }
+        float kk = ki * k_k;
+        float kkn = kk / max(sqrt(head_sum(kk * kk)), KK_EPS);
+        float kn = ki * (1.0 + (ai - 1.0) * k_a);
+        barrier();
+        s_r[i] = ri;
+        s_w[i] = wi;
+        s_k[i] = kn;
+        s_a[i] = -kkn;
+        s_b[i] = kkn * ai;
+        barrier();
+        float sa = 0.0;
+        [[unroll]] for (uint j = 0; j < N; j++) {
+            sa += s_a[j] * s[j];
+        }
+        float y = 0.0;
+        [[unroll]] for (uint j = 0; j < N; j++) {
+            s[j] = s[j] * s_w[j] + vi * s_k[j] + sa * s_b[j];
+            y += s[j] * s_r[j];
+        }
+        float normed = y;
+        if (has_norm) {
+            float mean = head_sum(y) / float(N);
+            float centered = y - mean;
+            float var = head_sum(centered * centered) / float(N);
+            normed = centered * inversesqrt(var + pc.norm_eps) * norm_w + norm_b;
+        }
+        float bonus = head_sum(ri * kn * r_k);
+        float gate = (pc.flags & HAS_GATE) != 0u ? LD(5, at) : 1.0;
+        store(at, (normed + bonus * vi) * gate);
+    }
+    [[unroll]] for (uint j = 0; j < N; j++) {
+        state[row + j] = s[j];
+    }
+}

@@ -48,7 +48,7 @@ const CUDA_LOGPROB_TOLERANCE: f32 = 5e-3;
 const LONG_PROMPT_REPEATS: usize = 12;
 
 #[derive(Clone, Copy, Debug)]
-enum Kind {
+pub(crate) enum Kind {
     Rwkv7,
     Rwkv6,
     Arwkv,
@@ -242,7 +242,7 @@ fn hybrid_time_mix(kind: Kind, a: &str, shapes: &mut Vec<(String, Vec<usize>, In
     shapes.push((format!("{a}.gate.weight"), vec![HIDDEN, HIDDEN], Random));
 }
 
-fn checkpoint(kind: Kind) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn checkpoint(kind: Kind) -> anyhow::Result<tempfile::TempDir> {
     let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED);
     let normal = Normal::new(0f32, WEIGHT_STD)?;
     let mut weights = HashMap::new();

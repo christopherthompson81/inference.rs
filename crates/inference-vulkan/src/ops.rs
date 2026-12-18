@@ -2045,6 +2045,21 @@ pub(crate) const KDA_BINDINGS: usize = 12;
 pub(crate) const KDA_PUSH_BYTES: u32 = 13 * 4;
 // kda.comp's threads, a value column each
 const KDA_MAX_HEAD: usize = 128;
+pub(crate) const RWKV_BINDINGS: usize = 15;
+pub(crate) const RWKV_PUSH_BYTES: u32 = 15 * 4;
+// the RWKV time-mix kernels' activation and vector slots (rwkv_time_mix.glsl's)
+const RWKV_INPUTS: usize = 8;
+const RWKV_VECTORS: usize = 5;
+// the slots every kernel reads, past which they're optional (QRWKV6 reads no vectors)
+const RWKV_REQUIRED_INPUTS: usize = 5;
+const RWKV_REQUIRED_VECTORS: usize = 3;
+// rwkv7_time_mix.comp's and rwkv6_time_mix.comp's head (their threads), and qrwkv6_time_mix.comp's widest
+const RWKV_HEAD: usize = 64;
+const QRWKV6_MAX_HEAD: usize = 128;
+// rwkv7_time_mix.comp's flags
+const RWKV7_HAS_GATE: usize = 1;
+const RWKV7_HAS_V_MIX: usize = 2;
+const RWKV7_HAS_NORM: usize = 4;
 pub(crate) const GDN_PUSH_BYTES: u32 = 14 * 4;
 // gdn_recurrence.comp's threads, a value column each, and the key rows a thread's registers hold
 const GDN_MAX_HEAD: usize = 128;
@@ -2256,6 +2271,49 @@ impl Kda<'_> {
     /// Whether kda.comp takes heads `head` wide.
     pub fn supports(head: usize) -> bool {
         matches!(head, 64 | KDA_MAX_HEAD)
+    }
+}
+
+/// Which RWKV time-mix kernel runs, and what [`RwkvTimeMix`]'s slots hold for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RwkvMix {
+    /// RWKV-7: r, w, k, v, a, then the gate, the first layer's v and the value mix's LoRA output where present; k_k,
+    /// k_a, r_k, then the group norm's weight and bias where present
+    Rwkv7,
+    /// RWKV-6: r, k, v, the decay before its exps and the gate before its SiLU; time_first and the group norm's weight
+    /// and bias
+    Rwkv6,
+    /// QRWKV6: r, k, v, the decay before its exps and the gate before its sigmoid, k and v `kv_heads` wide; no vectors
+    Qrwkv6,
+}
+
+/// An RWKV time-mix between its projections and the output projection over `batch` sequences of `seq` tokens
+/// (rwkv7_time_mix.comp, rwkv6_time_mix.comp, qrwkv6_time_mix.comp): the activations `(batch, seq, heads * head)` in
+/// their type, the vectors `(heads * head)` f32 from their buffers' start, the state f32 `(batch, heads, head, head)`
+/// advanced in place.
+pub struct RwkvTimeMix<'a> {
+    pub mix: RwkvMix,
+    pub batch: usize,
+    pub seq: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head: usize,
+    pub inputs: [Option<At<'a>>; RWKV_INPUTS],
+    pub vectors: [Option<&'a Arc<Buffer>>; RWKV_VECTORS],
+    pub state: At<'a>,
+    pub out: &'a Arc<Buffer>,
+    /// the activations' 16-bit float type, f32 without one
+    pub half: Option<Half>,
+    pub norm_eps: f32,
+}
+
+impl RwkvTimeMix<'_> {
+    /// Whether `mix`'s kernel takes heads `head` wide.
+    pub fn supports(mix: RwkvMix, head: usize) -> bool {
+        match mix {
+            RwkvMix::Qrwkv6 => matches!(head, RWKV_HEAD | QRWKV6_MAX_HEAD),
+            RwkvMix::Rwkv7 | RwkvMix::Rwkv6 => head == RWKV_HEAD,
+        }
     }
 }
 
@@ -2921,6 +2979,85 @@ impl Recorder<'_> {
             [(op.batch * op.heads) as u32, 1, 1],
         );
         self.add_work((4 * op.batch * op.seq * op.heads * op.head * op.head) as u64);
+        for buffer in buffers {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn rwkv_time_mix(&self, op: &RwkvTimeMix<'_>) -> Result<()> {
+        let vectors = match op.mix {
+            RwkvMix::Rwkv7 | RwkvMix::Rwkv6 => RWKV_REQUIRED_VECTORS,
+            RwkvMix::Qrwkv6 => 0,
+        };
+        if !RwkvTimeMix::supports(op.mix, op.head)
+            || op.kv_heads == 0
+            || !op.heads.is_multiple_of(op.kv_heads)
+            || op.inputs[..RWKV_REQUIRED_INPUTS]
+                .iter()
+                .any(Option::is_none)
+            || op.vectors[..vectors].iter().any(Option::is_none)
+        {
+            return Err(Error::Invalid(format!(
+                "an {:?} time-mix over {} heads ({} key/value) of {}, or without its inputs",
+                op.mix, op.heads, op.kv_heads, op.head
+            )));
+        }
+        if op.batch == 0 || op.seq == 0 {
+            return Ok(());
+        }
+        let Some(first) = op.inputs[0] else {
+            unreachable!("r is required");
+        };
+        let flags = match op.mix {
+            RwkvMix::Rwkv7 => {
+                let has = |i: usize| op.inputs[i].is_some();
+                let mut flags = 0;
+                if has(5) {
+                    flags |= RWKV7_HAS_GATE;
+                }
+                if has(6) && has(7) {
+                    flags |= RWKV7_HAS_V_MIX;
+                }
+                if op.vectors[3].is_some() && op.vectors[4].is_some() {
+                    flags |= RWKV7_HAS_NORM;
+                }
+                flags
+            }
+            RwkvMix::Rwkv6 | RwkvMix::Qrwkv6 => 0,
+        };
+        let inputs = op.inputs.map(|i| i.unwrap_or(first));
+        let mut values = vec![op.seq, op.heads, op.kv_heads, op.head];
+        values.extend(inputs.map(|i| i.1));
+        values.extend([op.state.1, flags]);
+        let mut bytes = words(&values)?;
+        bytes.extend_from_slice(&op.norm_eps.to_bits().to_le_bytes());
+        let vectors = op.vectors.map(|v| v.unwrap_or(first.0));
+        let mut buffers: Vec<&Arc<Buffer>> = inputs.iter().map(|i| i.0).collect();
+        buffers.extend(vectors);
+        buffers.extend([op.state.0, op.out]);
+        let buffers: [&Arc<Buffer>; RWKV_BINDINGS] = buffers
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("inputs, vectors, the state and the output"));
+        let kernels = &self.context.kernels;
+        let pipeline = match (op.mix, op.half) {
+            (RwkvMix::Rwkv7, None) => &kernels.rwkv7_time_mix,
+            (RwkvMix::Rwkv7, Some(Half::Bf16)) => &kernels.rwkv7_time_mix_bf16,
+            (RwkvMix::Rwkv7, Some(Half::F16)) => &kernels.rwkv7_time_mix_f16,
+            (RwkvMix::Rwkv6, None) => &kernels.rwkv6_time_mix,
+            (RwkvMix::Rwkv6, Some(Half::Bf16)) => &kernels.rwkv6_time_mix_bf16,
+            (RwkvMix::Rwkv6, Some(Half::F16)) => &kernels.rwkv6_time_mix_f16,
+            (RwkvMix::Qrwkv6, None) => &kernels.qrwkv6_time_mix,
+            (RwkvMix::Qrwkv6, Some(Half::Bf16)) => &kernels.qrwkv6_time_mix_bf16,
+            (RwkvMix::Qrwkv6, Some(Half::F16)) => &kernels.qrwkv6_time_mix_f16,
+        };
+        pipeline.dispatch(
+            self,
+            &buffers.map(|b| b.buffer),
+            &bytes,
+            [(op.batch * op.heads) as u32, 1, 1],
+        );
+        self.add_work((3 * op.batch * op.seq * op.heads * op.head * op.head) as u64);
         for buffer in buffers {
             self.retain(buffer.clone());
         }
