@@ -14,9 +14,18 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer W { uint16_t w[]; };
 layout(std430, binding = 1) readonly buffer Q { uvec4 xq[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 2) writeonly buffer Y16 { uint16_t y16[]; };
 layout(std430, binding = 3) readonly buffer S { vec2 xs[]; };
 
+// the bits of y_base that store y as bf16 or f16, the rest its offset in floats or halves (kernels.rs' MMC_Y_BF16,
+// MMC_Y_F16, as the prompt matmuls take them)
+const uint MM_Y_BF16 = 0x80000000u;
+const uint MM_Y_F16 = 0x40000000u;
+const uint MM_Y_FORMAT = MM_Y_BF16 | MM_Y_F16;
+
 #include "int8_dot.glsl"
+#include "bf16.glsl"
+#include "y_half.glsl"
 
 
 const uint THREADS = 256;

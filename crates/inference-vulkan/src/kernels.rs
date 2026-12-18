@@ -102,7 +102,8 @@ const NV_INT8_DEPTH: u32 = 32;
 // the bit of a dense mul_mmq_cm's activation-row count that has it store bf16 (its Y_BF16_BIT)
 const MMQ_Y_BF16: usize = 1 << 31;
 const MMQ_Y_F16: usize = 1 << 30;
-// the bit of the prompt matmuls' (mul_mmc, mul_mmcl) y_base that stores y as bf16 (mul_mmc_head.glsl's MMC_Y_BF16)
+// the bit of the prompt matmuls' (mul_mmc, mul_mmcl, mul_mm) y_base that stores y as bf16 (mul_mmc_head.glsl's and
+// mat_mul_q_head.glsl's)
 const MMC_Y_BF16: usize = 1 << 31;
 const MMC_Y_F16: usize = 1 << 30;
 
@@ -3386,21 +3387,30 @@ impl Recorder<'_> {
                 Some(pipeline) => (pipeline, MMQ_CM_TILE, MMQ_CM_TILE),
                 None => (kernels.mul_mm(op.ty), MATMUL_Q_TILE_N, MATMUL_Q_TILE_M),
             };
-            // the int8 matrix-core build stores 16-bit y itself, the scalar tiles f32 staged
-            let staged = (op.y_half.is_some() && int8.is_none())
-                .then(|| self.staged_y(op))
-                .transpose()?;
-            let y_format = if int8.is_some() {
-                half_bit(op.y_half, MMQ_Y_BF16, MMQ_Y_F16)
-            } else {
-                0
+            // both store 16-bit y themselves: the int8 matrix-core build by its row count's bits, the scalar tiles by
+            // y_base's
+            if int8.is_none() && op.y_offset >= MMC_Y_F16 {
+                return Err(Error::Invalid(format!(
+                    "a prompt matmul's y offset {}",
+                    op.y_offset
+                )));
+            }
+            let (y_base, m) = match int8 {
+                Some(_) => (
+                    op.y_offset,
+                    op.x_rows | half_bit(op.y_half, MMQ_Y_BF16, MMQ_Y_F16),
+                ),
+                None => (
+                    op.y_offset | half_bit(op.y_half, MMC_Y_BF16, MMC_Y_F16),
+                    op.x_rows,
+                ),
             };
             let bytes = push_words(&[
                 op.rows,
                 op.cols,
                 op.weights.offset() as usize / 2,
-                if staged.is_some() { 0 } else { op.y_offset },
-                op.x_rows | y_format,
+                y_base,
+                m,
                 s_off,
             ])?;
             self.profile_shape(
@@ -3413,7 +3423,7 @@ impl Recorder<'_> {
                 &[
                     op.weights.vk_buffer(),
                     scratch.buffer,
-                    staged.as_ref().unwrap_or(op.y).buffer,
+                    op.y.buffer,
                     scratch.buffer,
                 ],
                 &bytes,
@@ -3423,9 +3433,6 @@ impl Recorder<'_> {
                     1,
                 ],
             );
-            if let Some(staged) = staged {
-                self.narrow_staged(op, staged)?;
-            }
             self.add_work((op.rows * op.cols * op.x_rows) as u64);
             self.retain(scratch.clone());
             self.retain(op.weights.clone() as crate::Retained);
