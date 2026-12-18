@@ -464,6 +464,10 @@ pub fn gptq_linear(
         inference_tensor::bail!("Unexpected quantization config.")
     };
 
+    // a CPU or Vulkan layer of a CUDA build takes the kernels those devices run
+    if !vb.device().is_cuda() {
+        return super::portable::gptq_linear(in_dim, out_dim, config, bias, vb);
+    }
     let is_awq = *is_awq;
     let mut required = vec!["qweight", "qzeros", "scales"];
     if !is_awq {

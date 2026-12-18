@@ -8,6 +8,7 @@ mod gptq_cuda;
 mod marlin_backend;
 #[cfg(feature = "cuda")]
 mod marlin_ffi;
+mod portable;
 
 #[cfg(not(feature = "cuda"))]
 pub use gptq_cpu::{GptqLayer, gptq_linear};
