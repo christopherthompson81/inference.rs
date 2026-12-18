@@ -15,3 +15,11 @@ falcon_h1_paged bf16 widened:convert_bf16
 falcon_h1_paged f16 widened:convert_f16,convert_half_f16,widen_f16
 ernie4_5_moe_paged bf16 widened:convert_bf16
 ernie4_5_moe_paged f16 widened:convert_f16,widen_f16
+rwkv7_paged bf16 widened:convert_bf16
+rwkv7_paged f16 widened:widen_f16
+rwkv6_paged bf16 widened:convert_bf16
+rwkv6_paged f16 widened:widen_f16
+arwkv_paged bf16 widened:convert_bf16
+arwkv_paged f16 widened:widen_f16
+qrwkv6_paged bf16 widened:convert_bf16
+qrwkv6_paged f16 widened:widen_f16
