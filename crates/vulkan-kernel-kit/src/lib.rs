@@ -51,7 +51,8 @@ pub use memory::{
     f32_bytes,
 };
 pub use pipeline::{
-    BUILD_THREADS_ENV, PACK_HALF_RTE_CONSTANT, Pipeline, PipelineCache, PipelineSpec,
+    BUILD_THREADS_ENV, PACK_HALF_RTE_CONSTANT, PRUNE_CACHE_ENV, Pipeline, PipelineCache,
+    PipelineSpec,
 };
 #[cfg(feature = "bench")]
 pub use record::{
