@@ -1634,6 +1634,27 @@ impl FastExpertsWeights {
             ))?
         };
 
+        // one kernel reads the 16-bit route outputs and writes the layer's dtype, summing in f32 as below
+        if forward.xs.device().is_vulkan()
+            && (ys.dtype() == forward.original_dtype || ys.dtype() == DType::F32)
+            && matches!(
+                forward.original_dtype,
+                DType::F32 | DType::BF16 | DType::F16
+            )
+        {
+            let (tokens, k) = (forward.shape.num_tokens, config.num_experts_per_tok);
+            return inference_tensor::vulkan::moe_combine(
+                &ys.reshape((tokens * k, forward.shape.hidden_dim))?
+                    .contiguous()?,
+                &forward
+                    .topk_weights
+                    .to_dtype(DType::F32)?
+                    .reshape((tokens, k))?
+                    .contiguous()?,
+                forward.original_dtype,
+            )?
+            .reshape(forward.shape.flat());
+        }
         ys.to_dtype(DType::F32)?
             .broadcast_mul(&forward.topk_weights.unsqueeze(D::Minus1)?)?
             .sum(D::Minus2)?

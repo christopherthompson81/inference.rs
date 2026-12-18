@@ -423,7 +423,8 @@ pub struct HyperInjectNorm<'a> {
 }
 
 /// A MoE layer's route outputs summed by their weights: `y[row]` = sum over `j < k` of `weights[row, j] ys[row k + j]`,
-/// `ys` f32 `(rows k, hidden)`, `weights` f32 `(rows, k)`, `y` `(rows, hidden)` f32 or (`y_bf16`) bf16.
+/// `ys` `(rows k, hidden)` f32 or the 16-bit `ys_half` (then `y` the same), `weights` f32 `(rows, k)`, `y`
+/// `(rows, hidden)` f32 or the 16-bit `y_half`.
 pub struct MoeCombine<'a> {
     pub rows: usize,
     pub k: usize,
@@ -431,7 +432,8 @@ pub struct MoeCombine<'a> {
     pub ys: At<'a>,
     pub weights: At<'a>,
     pub y: &'a Arc<Buffer>,
-    pub y_bf16: bool,
+    pub ys_half: Option<Half>,
+    pub y_half: Option<Half>,
 }
 
 /// Which side of [`Recorder::hadamard_32`] holds bf16.
@@ -1216,8 +1218,9 @@ impl Recorder<'_> {
 
     pub fn moe_combine(&self, op: &MoeCombine<'_>) -> Result<()> {
         let count = op.rows * op.hidden;
-        let y_size = if op.y_bf16 { 2 } else { 4 };
-        if op.ys.0.len() / 4 < op.ys.1 + count * op.k
+        let y_size = if op.y_half.is_some() { 2 } else { 4 };
+        let ys_size = if op.ys_half.is_some() { 2 } else { 4 };
+        if op.ys.0.len() / ys_size < op.ys.1 + count * op.k
             || op.weights.0.len() / 4 < op.weights.1 + op.rows * op.k
             || op.y.len() / y_size < count
         {
@@ -1236,10 +1239,17 @@ impl Recorder<'_> {
         let groups = count.div_ceil(INDEX_THREADS);
         let groups_x = grid_x(groups);
         let kernels = &self.context.kernels;
-        let pipeline = if op.y_bf16 {
-            &kernels.moe_combine_bf16
-        } else {
-            &kernels.moe_combine
+        let pipeline = match (op.ys_half, op.y_half) {
+            (None, None) => &kernels.moe_combine,
+            (None, Some(Half::Bf16)) => &kernels.moe_combine_bf16,
+            (None, Some(Half::F16)) => &kernels.moe_combine_f16,
+            (Some(Half::Bf16), Some(Half::Bf16)) => &kernels.moe_combine_bf16_bf16,
+            (Some(Half::F16), Some(Half::F16)) => &kernels.moe_combine_f16_f16,
+            (ys, y) => {
+                return Err(Error::Invalid(format!(
+                    "a combine of {ys:?} route outputs into {y:?}"
+                )));
+            }
         };
         let buffers = [op.ys.0, op.weights.0, op.y];
         pipeline.dispatch(
@@ -3305,13 +3315,7 @@ impl Recorder<'_> {
         self.fill_range(op.scratch.buffer, pad_at, pad, 0);
         let pairs = (op.slots * op.cols / 2).div_ceil(crate::kernels::CONVERT_THREADS);
         let pairs_x = grid_x(pairs);
-        let gather = coop.moe_gather_from(op.x_half).ok_or_else(|| {
-            Error::Invalid(format!(
-                "an expert prompt matmul over {:?} activations",
-                op.x_half
-            ))
-        })?;
-        gather.dispatch(
+        coop.moe_gather_from(op.x_half).dispatch(
             self,
             &[op.x.0.buffer, op.routing.buffer, op.scratch.buffer],
             &words(&[op.slots, op.cols, op.x_div, op.x.1])?,

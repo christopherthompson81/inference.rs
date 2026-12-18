@@ -71,6 +71,9 @@ const TYPE_F16: u32 = 2;
 const TC_BLOCK_BYTES: usize = 80 * 4;
 // a fused kernel's ACT_BF16: its activations (and their weights) bf16
 const ACT_BF16: u32 = 1;
+// moe_combine.comp's TYPES for route outputs and output both bf16, or both f16
+const COMBINE_BF16_BF16: u32 = ACT_BF16 | (ACT_BF16 << 2);
+const COMBINE_F16_F16: u32 = TYPE_F16 | (TYPE_F16 << 2);
 // kda.comp's ACT constant for its 16-bit activations
 const KDA_BF16: u32 = 1;
 const KDA_F16: u32 = 2;
@@ -638,6 +641,9 @@ kernels! {
     hyper: HYPER, ops::HYPER_BINDINGS, ops::HYPER_PUSH_BYTES;
     moe_combine: MOE_COMBINE, ops::BINDINGS, ops::MOE_COMBINE_PUSH_BYTES;
     moe_combine_bf16: MOE_COMBINE, ops::BINDINGS, ops::MOE_COMBINE_PUSH_BYTES, ACT_BF16;
+    moe_combine_f16: MOE_COMBINE, ops::BINDINGS, ops::MOE_COMBINE_PUSH_BYTES, TYPE_F16;
+    moe_combine_bf16_bf16: MOE_COMBINE, ops::BINDINGS, ops::MOE_COMBINE_PUSH_BYTES, COMBINE_BF16_BF16;
+    moe_combine_f16_f16: MOE_COMBINE, ops::BINDINGS, ops::MOE_COMBINE_PUSH_BYTES, COMBINE_F16_F16;
     hyper_bf16: HYPER, ops::HYPER_BINDINGS, ops::HYPER_PUSH_BYTES, ACT_BF16;
     hyper_inject_norm: HYPER_INJECT_NORM, ops::HYPER_INJECT_NORM_BINDINGS, ops::HYPER_INJECT_NORM_PUSH_BYTES;
     hyper_inject_norm_bf16: HYPER_INJECT_NORM, ops::HYPER_INJECT_NORM_BINDINGS, ops::HYPER_INJECT_NORM_PUSH_BYTES, ACT_BF16;
@@ -1041,6 +1047,7 @@ pub(crate) struct CoopKernels {
     moe_mmc: Vec<Pipeline>,
     pub(crate) moe_gather_f16: Pipeline,
     moe_gather_f16_bf16: Pipeline,
+    moe_gather_f16_f16: Pipeline,
     // prompt attention over f32, f16 and quantized paged caches
     // f32, f16 and quantized caches, then the same for heads past 128
     paged_prefill: [Pipeline; 9],
@@ -1549,6 +1556,15 @@ impl CoopKernels {
             )
             .constant(X_BF16),
         );
+        specs.push(
+            PipelineSpec::new(
+                shaders::MOE_GATHER_F16,
+                MOE_GATHER_BINDINGS,
+                MOE_GATHER_PUSH_BYTES,
+                "moe_gather_f16_f16",
+            )
+            .constant(TYPE_F16),
+        );
         // the verify matvec on matrix cores, plain and GLU, for the types that have it
         let mul_mvc_types = [(
             BlockType::IQ4KS,
@@ -1866,7 +1882,8 @@ impl CoopKernels {
             convert_f16_f16,
             moe_gather_f16,
             moe_gather_f16_bf16,
-        ]: [Pipeline; 5] = take(5).try_into().ok().expect("five pipelines");
+            moe_gather_f16_f16,
+        ]: [Pipeline; 6] = take(6).try_into().ok().expect("six pipelines");
         let mut mul_mvc: Vec<Option<[Pipeline; 2]>> = (0..BLOCK_TYPES).map(|_| None).collect();
         for (ty, _) in mul_mvc_types {
             mul_mvc[ty as usize] = Some(take(2).try_into().ok().expect("a plain and a GLU build"));
@@ -1921,6 +1938,7 @@ impl CoopKernels {
             moe_mmc,
             moe_gather_f16,
             moe_gather_f16_bf16,
+            moe_gather_f16_f16,
             paged_prefill,
             flash_attn,
             matmul_f32,
@@ -1942,13 +1960,12 @@ impl CoopKernels {
         self.moe_mmq_cm[ty as usize].as_ref()
     }
 
-    /// The verify matvec on matrix cores over `ty`, plain or GLU, where the type has one.
-    // the f16 conversion of f32 activations, or of bf16 ones (no f16 build)
-    pub(crate) fn moe_gather_from(&self, half: Option<Half>) -> Option<&Pipeline> {
+    // the routed activations' gather to f16, from f32, bf16 or f16
+    pub(crate) fn moe_gather_from(&self, half: Option<Half>) -> &Pipeline {
         match half {
-            None => Some(&self.moe_gather_f16),
-            Some(Half::Bf16) => Some(&self.moe_gather_f16_bf16),
-            Some(Half::F16) => None,
+            None => &self.moe_gather_f16,
+            Some(Half::Bf16) => &self.moe_gather_f16_bf16,
+            Some(Half::F16) => &self.moe_gather_f16_f16,
         }
     }
 
@@ -1960,6 +1977,7 @@ impl CoopKernels {
         }
     }
 
+    /// The verify matvec on matrix cores over `ty`, plain or GLU, where the type has one.
     fn mul_mvc(&self, ty: BlockType, glu: bool) -> Option<&Pipeline> {
         self.mul_mvc[ty as usize]
             .as_ref()
@@ -2049,6 +2067,7 @@ impl CoopKernels {
                 &self.convert_f16_f16,
                 &self.moe_gather_f16,
                 &self.moe_gather_f16_bf16,
+                &self.moe_gather_f16_f16,
                 &self.flash_attn,
                 &self.matmul_f32,
                 &self.matmul_f32_bh,
@@ -4209,6 +4228,56 @@ mod tests {
                     Y_OFFSET,
                     &format!("{ty:?} {half:?} {x_rows} rows"),
                 );
+            }
+        }
+        Ok(())
+    }
+
+    // a combine of f32 or 16-bit route outputs into a 16-bit layer stores the f32 combine's sums over the same values,
+    // rounded to its format, from offsets into both inputs
+    #[test]
+    fn half_combines_store_the_f32_sums_rounded() -> Result<()> {
+        let Some(context) = context() else {
+            return Ok(());
+        };
+        const ROWS: usize = 7;
+        const K: usize = 3;
+        const HIDDEN: usize = 333;
+        const YS_OFFSET: usize = 10;
+        const W_OFFSET: usize = 5;
+        let weights: Vec<f32> = (0..W_OFFSET + ROWS * K)
+            .map(|i| ((i * 13 % 29) as f32 - 14.0) / 9.0)
+            .collect();
+        let w = Arc::new(Buffer::with_f32(context.device(), &weights)?);
+        let count = ROWS * HIDDEN;
+        for half in [Half::Bf16, Half::F16] {
+            let (wide, narrow) = half_rows(YS_OFFSET + count * K, half);
+            let (ys32, ys16) = (
+                Arc::new(Buffer::with_f32(context.device(), &wide)?),
+                Arc::new(Buffer::with_bytes(context.device(), &narrow)?),
+            );
+            let (y32, y16) = (
+                Arc::new(Buffer::new(context.device(), count * 4)?),
+                Arc::new(Buffer::new(context.device(), count * 2)?),
+            );
+            let op = |ys, ys_half, y, y_half| crate::MoeCombine {
+                rows: ROWS,
+                k: K,
+                hidden: HIDDEN,
+                ys: (ys, YS_OFFSET),
+                weights: (&w, W_OFFSET),
+                y,
+                ys_half,
+                y_half,
+            };
+            context.submit(|r| r.moe_combine(&op(&ys32, None, &y32, None)))?;
+            let want = y32.read_f32()?;
+            for ys_half in [None, Some(half)] {
+                let ys = if ys_half.is_some() { &ys16 } else { &ys32 };
+                context.submit(|r| r.moe_combine(&op(ys, ys_half, &y16, Some(half))))?;
+                let mut got = vec![0u8; count * 2];
+                y16.read_into(&mut got)?;
+                assert_rounded(&got, &want, half, 0, &format!("{ys_half:?} into {half:?}"));
             }
         }
         Ok(())

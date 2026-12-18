@@ -2606,9 +2606,13 @@ pub(crate) fn expert_mat_vec(
         into,
         host,
     } = routes;
-    // f32 or bf16 activations; the routes' rows come out f32
-    let x_bf16 = x.dtype() == DType::BF16;
-    let x_dtype = if x_bf16 { DType::BF16 } else { DType::F32 };
+    // f32, bf16 or f16 activations; the routes' rows come out f32
+    let x_half = half_of(x.dtype());
+    let x_dtype = if x_half.is_some() {
+        x.dtype()
+    } else {
+        DType::F32
+    };
     let (xb, ib) = (bound(x, x_dtype)?, bound(ids, DType::U32)?);
     let slots = ids.elem_count();
     let device = x.device().as_vulkan_device()?.clone();
@@ -2681,7 +2685,7 @@ pub(crate) fn expert_mat_vec(
                 routing: &routing,
                 skips,
                 keep: into.is_some(),
-                x_half: x_bf16.then_some(Half::Bf16),
+                x_half,
             })
         })
         .map_err(vk_err)?;
@@ -2813,10 +2817,15 @@ fn mat_vec_exact_with(
 pub(crate) fn moe_combine(ys: &Tensor, weights: &Tensor, dtype: DType) -> Result<Tensor> {
     let (rows, k) = weights.dims2()?;
     let (slots, hidden) = ys.dims2()?;
-    if slots != rows * k || !matches!(dtype, DType::F32 | DType::BF16) {
+    if slots != rows * k || !matches!(dtype, DType::F32 | DType::BF16 | DType::F16) {
         crate::bail!("a {dtype:?} combine of {slots} routes by ({rows}, {k}) weights");
     }
-    let (yb, wb) = (bound(ys, DType::F32)?, bound(weights, DType::F32)?);
+    let ys_dtype = if half_of(ys.dtype()).is_some() {
+        ys.dtype()
+    } else {
+        DType::F32
+    };
+    let (yb, wb) = (bound(ys, ys_dtype)?, bound(weights, DType::F32)?);
     let device = ys.device().as_vulkan_device()?.clone();
     let count = rows * hidden;
     let out = VulkanStorage {
@@ -2835,7 +2844,8 @@ pub(crate) fn moe_combine(ys: &Tensor, weights: &Tensor, dtype: DType) -> Result
                 ys: (&yb.0, yb.1),
                 weights: (&wb.0, wb.1),
                 y: &out.buffer,
-                y_bf16: dtype == DType::BF16,
+                ys_half: half_of(ys_dtype),
+                y_half: half_of(dtype),
             })
         })
         .map_err(vk_err)?;

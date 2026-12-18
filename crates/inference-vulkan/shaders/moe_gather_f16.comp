@@ -8,8 +8,8 @@
 
 layout(local_size_x = 256) in;
 
-// x holds bf16
-layout(constant_id = 0) const bool X_BF16 = false;
+// x holds f32 (0), bf16 (1) or f16 (2)
+layout(constant_id = 0) const uint X_TYPE = 0;
 
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
@@ -32,7 +32,9 @@ void main() {
     }
     uint p = i / half_cols, c = i % half_cols;
     uint src = pc.x_base + (routing[p] / pc.x_div) * pc.cols + 2 * c;
-    vec2 v = X_BF16 ? vec2(bf16_bits_to_f32(uint(x16[src])), bf16_bits_to_f32(uint(x16[src + 1])))
-                    : vec2(x[src], x[src + 1]);
+    // f16 to f16 through f32 is exact
+    vec2 v = X_TYPE == 2 ? unpackHalf2x16(uint(x16[src]) | (uint(x16[src + 1]) << 16))
+           : X_TYPE == 1 ? vec2(bf16_bits_to_f32(uint(x16[src])), bf16_bits_to_f32(uint(x16[src + 1])))
+                         : vec2(x[src], x[src + 1]);
     h[i] = f16vec2(float16_t(v.x), float16_t(v.y));
 }
