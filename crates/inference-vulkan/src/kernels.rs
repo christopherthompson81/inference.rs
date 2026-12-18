@@ -78,8 +78,10 @@ const COMBINE_F16_F16: u32 = TYPE_F16 | (TYPE_F16 << 2);
 const KDA_BF16: u32 = 1;
 const KDA_F16: u32 = 2;
 // hadamard_32.comp's HALVES
-const HADAMARD_FROM_BF16: u32 = 1;
-const HADAMARD_TO_BF16: u32 = 2;
+const HADAMARD_FROM_BF16: u32 = ACT_BF16;
+const HADAMARD_FROM_F16: u32 = TYPE_F16;
+const HADAMARD_TO_BF16: u32 = ACT_BF16 << 2;
+const HADAMARD_TO_F16: u32 = TYPE_F16 << 2;
 
 // quantize_q8_1's blocks a workgroup: 64 threads, 8 lanes a block
 const QUANTIZE_BLOCKS_A_GROUP: usize = 8;
@@ -712,6 +714,7 @@ kernels! {
     paged_cache_write: PAGED_CACHE_WRITE, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_PUSH_BYTES;
     paged_cache_write_f16: PAGED_CACHE_WRITE_F16, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_PUSH_BYTES;
     paged_cache_write_f16_bf16: PAGED_CACHE_WRITE_F16, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_PUSH_BYTES, ACT_BF16;
+    paged_cache_write_f16_f16: PAGED_CACHE_WRITE_F16, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_PUSH_BYTES, TYPE_F16;
     paged_decode: PAGED_DECODE, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_f16: PAGED_DECODE_F16, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_decode_reduce: PAGED_DECODE_REDUCE, ops::PAGED_REDUCE_BINDINGS, ops::PAGED_REDUCE_PUSH_BYTES;
@@ -750,18 +753,26 @@ kernels! {
     paged_decode_h512_quant: PAGED_DECODE_H512_QUANT, ops::PAGED_DECODE_BINDINGS, ops::PAGED_DECODE_PUSH_BYTES;
     paged_cache_write_quant: PAGED_CACHE_WRITE_QUANT, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_QUANT_PUSH_BYTES;
     paged_cache_write_quant_bf16: PAGED_CACHE_WRITE_QUANT, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_QUANT_PUSH_BYTES, ACT_BF16;
+    paged_cache_write_quant_f16: PAGED_CACHE_WRITE_QUANT, ops::PAGED_WRITE_BINDINGS, ops::PAGED_WRITE_QUANT_PUSH_BYTES, TYPE_F16;
     hadamard_32: HADAMARD_32, ops::HADAMARD_BINDINGS, ops::HADAMARD_PUSH_BYTES;
     hadamard_32_from_bf16: HADAMARD_32, ops::HADAMARD_BINDINGS, ops::HADAMARD_PUSH_BYTES, HADAMARD_FROM_BF16;
     hadamard_32_to_bf16: HADAMARD_32, ops::HADAMARD_BINDINGS, ops::HADAMARD_PUSH_BYTES, HADAMARD_TO_BF16;
+    hadamard_32_from_f16: HADAMARD_32, ops::HADAMARD_BINDINGS, ops::HADAMARD_PUSH_BYTES, HADAMARD_FROM_F16;
+    hadamard_32_to_f16: HADAMARD_32, ops::HADAMARD_BINDINGS, ops::HADAMARD_PUSH_BYTES, HADAMARD_TO_F16;
 }
 
 impl Kernels {
     /// The paged-cache kernels for a cache of `shape`'s element type.
     // bf16 rows only into an f16 cache
-    pub(crate) fn paged_cache_write(&self, shape: ops::CacheShape, bf16: bool) -> &Pipeline {
-        match (shape.f16, bf16) {
-            (true, true) => &self.paged_cache_write_f16_bf16,
-            (true, false) => &self.paged_cache_write_f16,
+    pub(crate) fn paged_cache_write(
+        &self,
+        shape: ops::CacheShape,
+        half: Option<crate::Half>,
+    ) -> &Pipeline {
+        match (shape.f16, half) {
+            (true, Some(crate::Half::Bf16)) => &self.paged_cache_write_f16_bf16,
+            (true, Some(crate::Half::F16)) => &self.paged_cache_write_f16_f16,
+            (true, None) => &self.paged_cache_write_f16,
             (false, _) => &self.paged_cache_write,
         }
     }
@@ -7589,7 +7600,7 @@ mod tests {
                                 context_lens: (&lens, 0),
                                 partials: &partials,
                                 out: &out,
-                                bf16: false,
+                                half: None,
                             };
                             let mut build = "";
                             let run = context.submit(|r| {
@@ -7654,7 +7665,8 @@ mod tests {
 
     // every paged prompt attention build (the cm2, KHR matrix-core and scalar families), under the default context and
     // one with matrix cores off: 72 causal rows ending a 300-position context over caches written on the host (f32,
-    // f16, 2..8-bit rotated and NVFP4 rows), head sizes 64 to 512, one to 16 query heads a kv head, windows
+    // f16, 2..8-bit rotated and NVFP4 rows), head sizes 64 to 512, one to 16 query heads a kv head, windows; each run
+    // again over the same queries as bf16 or f16 (alternating), its output the f32 one's rounded, bit for bit
     #[test]
     fn every_prompt_attention_build_matches_its_reference() -> Result<()> {
         const BLOCK: usize = 32;
@@ -7716,15 +7728,31 @@ mod tests {
                         test_cache(&context, &shape, max_blocks, quant.map(|q| q.1), false)?;
                     for group in [1, 4, 8, 16] {
                         let heads = group * KV_HEADS;
+                        // multiples of 1/64 within 0.75: exact in bf16 and f16 alike
                         let qv: Vec<f32> = (0..ROWS * heads * head)
-                            .map(|i| ((i * 13 % 97) as f32 - 48.0) / 48.0)
+                            .map(|i| ((i * 13 % 97) as f32 - 48.0) / 64.0)
                             .collect();
                         let q = Arc::new(Buffer::with_f32(context.device(), &qv)?);
+                        let q16: [Arc<Buffer>; 2] = [Half::Bf16, Half::F16]
+                            .map(|half| {
+                                let bytes: Vec<u8> = qv
+                                    .iter()
+                                    .flat_map(|&v| to_half(v, half).0.to_le_bytes())
+                                    .collect();
+                                Buffer::with_bytes(context.device(), &bytes).map(Arc::new)
+                            })
+                            .into_iter()
+                            .collect::<Result<Vec<_>>>()?
+                            .try_into()
+                            .ok()
+                            .expect("two queries");
                         let partials = Arc::new(Buffer::new(
                             context.device(),
                             crate::PagedPrefill::partials_bytes(ROWS, heads, head, CONTEXT),
                         )?);
-                        let out = Arc::new(Buffer::new(context.device(), ROWS * heads * head * 4)?);
+                        let count = ROWS * heads * head;
+                        let out = Arc::new(Buffer::new(context.device(), count * 4)?);
+                        let out16 = Arc::new(Buffer::new(context.device(), count * 2)?);
                         for window in [None, Some(100)] {
                             let op = crate::PagedPrefill {
                                 shape,
@@ -7740,6 +7768,7 @@ mod tests {
                                 partials: &partials,
                                 out: (&out, 0),
                                 keep: None,
+                                half: None,
                             };
                             // the op's build, then a KHR matrix-core one in place of a cm2 one (other GPUs take it)
                             let khr = context.submit(|r| {
@@ -7799,6 +7828,30 @@ mod tests {
                                     "{build} (f16 {f16}, quant {quant:?}, head {head}, group {group}, window \
                                      {window:?}): error {worst:.3e}"
                                 ));
+                                }
+                                let (half, q16) = if total % 2 == 0 {
+                                    (Half::Bf16, &q16[0])
+                                } else {
+                                    (Half::F16, &q16[1])
+                                };
+                                let op16 = crate::PagedPrefill {
+                                    q: (q16, 0),
+                                    out: (&out16, 0),
+                                    half: Some(half),
+                                    ..op
+                                };
+                                context.submit(|r| r.paged_prefill_on(&op16, variant))?;
+                                let mut narrow = vec![0u8; count * 2];
+                                out16.read_into(&mut narrow)?;
+                                if let Some(i) =
+                                    narrow.as_chunks::<2>().0.iter().zip(&got).position(
+                                        |(h, &w)| u16::from_le_bytes(*h) != to_half(w, half).0,
+                                    )
+                                {
+                                    differing.push(format!(
+                                        "{build} {half:?} (f16 {f16}, quant {quant:?}, head {head}, group {group}, \
+                                         window {window:?}): value {i} not the f32 output rounded"
+                                    ));
                                 }
                             }
                         }
@@ -9215,7 +9268,7 @@ mod tests {
                         context_lens: (&lens, 0),
                         partials: &partials,
                         out: &out,
-                        bf16: false,
+                        half: None,
                     };
                     context.submit(|r| r.paged_decode_at(&op, chunk, None))?;
                     outs.push(out.read_f32()?);
@@ -9377,7 +9430,7 @@ mod tests {
             context_lens: (&lens, 0),
             partials: &partials,
             out: &out,
-            bf16: false,
+            half: None,
         };
         for build in [
             &context.kernels.paged_decode_stream_c32_f16,
@@ -9477,7 +9530,7 @@ mod tests {
                     context_lens: (&lens, 0),
                     partials: &partials,
                     out: &out,
-                    bf16: false,
+                    half: None,
                 };
                 for chunk in [
                     Some(128),
@@ -9593,7 +9646,7 @@ mod tests {
                     context_lens: (&lens, 0),
                     partials: &partials,
                     out: &out,
-                    bf16: false,
+                    half: None,
                 };
                 let (op, context) = (&op, &context);
                 let mut variants = vec![
@@ -9684,6 +9737,7 @@ mod tests {
                     partials: &partials,
                     out: (&out, 0),
                     keep: None,
+                    half: None,
                 };
                 let sample = bench.sample(WARMUP, REPS, &mut |raw, _| {
                     context.wrap(raw).paged_prefill(&op)
@@ -9731,7 +9785,7 @@ mod tests {
                     context_lens: (&lens, 0),
                     partials: &partials,
                     out: &out,
-                    bf16: false,
+                    half: None,
                 };
                 let sample = bench.sample(WARMUP, REPS, &mut |raw, _| {
                     context.wrap(raw).paged_decode(&op)
@@ -9873,6 +9927,7 @@ mod tests {
                 partials: &partials,
                 out: (&out, 0),
                 keep: None,
+                half: None,
             };
             context.record(|r| r.paged_prefill(&op))?;
             context.synchronize()?;

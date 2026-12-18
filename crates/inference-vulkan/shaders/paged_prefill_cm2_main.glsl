@@ -22,6 +22,10 @@ layout(local_size_x = 128) in;
 #endif
 
 layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
+#extension GL_GOOGLE_include_directive : require
+#include "half4.glsl"
+// Q as bf16 or f16, by q_off's type (half4.glsl)
+layout(std430, binding = 0) readonly buffer Q16 { uvec2 q16[]; };
 #ifdef CACHE_QUANT
 #extension GL_GOOGLE_include_directive : require
 #include "kv_quant.glsl"
@@ -451,7 +455,7 @@ void main() {
         vec4 v = vec4(0.0);
         if (pos < pc.rows) {
             uint head = kvh * group + (pair0 + r) % group;
-            v = q[pc.q_off + (pos * pc.heads + head) * hs4 + d / 4] * pc.scale;
+            v = LOAD4(q, q16, (pc.q_off & OFF_MASK) + (pos * pc.heads + head) * hs4 + d / 4, pc.q_off >> OFF_TYPE_SHIFT) * pc.scale;
         }
         smem[(r * K_STRIDE + d) / 4] = f16vec4(v);
     }

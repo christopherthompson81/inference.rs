@@ -3,6 +3,7 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_GOOGLE_include_directive : require
 #include "bf16.glsl"
+#include "y_half.glsl"
 // Combines paged_decode's chunks: a workgroup a (sequence and head, slice of THREADS dimensions) rescales each chunk's
 // sums to the overall max score; the output is their value sum over their exponentials' sum plus SOFTMAX_EPS, as the
 // CPU kernel's. A head's sink, where given, is one more score with a zero value. Each tile of chunks has its weights computed once into shared memory, then every dimension's thread
@@ -21,8 +22,8 @@ layout(push_constant) uniform PushConstants {
     uint chunks;
     // where this piece's rows start in `o`
     uint o_off;
-    // `o` is bf16
-    uint o_bf16;
+    // `o` is f32, bf16 or f16 (0, 1, 2)
+    uint o_type;
     // heads a row cycles through, and whether `sink` holds a score a head (at `sink_off`)
     uint heads;
     uint sinks;
@@ -99,8 +100,8 @@ void main() {
     }
     if (d < pc.head_size) {
         uint at = pc.o_off + row * pc.head_size + d;
-        if (pc.o_bf16 != 0u) {
-            o16[at] = uint16_t(f32_to_bf16_bits(acc * inv));
+        if (pc.o_type != 0u) {
+            o16[at] = y_half(acc * inv, pc.o_type == 2u);
         } else {
             o[at] = acc * inv;
         }

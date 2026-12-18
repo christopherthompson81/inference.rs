@@ -1,0 +1,114 @@
+# Vulkan 16-bit attention investigation (#1323)
+
+#1323 (filed from the op matrix's Run 5 and speed column Run 8 in `backend_coverage_sweep_investigation.md`): Vulkan's
+flash attention took only F32 at heads 64 and 128; BF16/F16 at any head and F32 at 256/512 ran eager, 16-bit decode
+20-33x CUDA. This log follows what is left of it and closes it.
+
+## Run 1 - 2026-12-17 20:04
+
+**Question:** what do the attention rows dispatch now, and what does each gap cost?
+
+**Commands:**
+- `NEXTEST_SUCCESS_OUTPUT=immediate scripts/local_ci.sh --vulkan --filter='test(=op_matrix::vulkan_quantized_op_matrix_matches_its_gap_list)'`
+  (the attention cases are part of that matrix; each row lists its kernels).
+- `INFERENCE_OP_MATRIX_SPEED_TABLE=... cargo nextest run -p vulkan-kernel-kit -p inference-vulkan -p inference-tensor
+  -p inference-paged-attn -p inference-nn -p inference-drafters -p inference --features
+  vulkan,vulkan-kernel-kit/device-tests --run-ignored only --no-capture -E 'test(=op_matrix::speed::vulkan_op_matrix_speed)'`
+  (`local_ci.sh` has no way to run ignored tests; `NEXTEST_RUN_IGNORED=only` through it ran 0 tests. This is
+  `--vulkan`'s own package and feature set, so the build is shared.) 308 s.
+
+**Raw findings (kernels per row, 3090):**
+- Decode, every head (64-512) and group: `flash_decode_split_{bf16,f16}` reads the 16-bit operands, then
+  `paged_decode_reduce` writes f32 and a `convert_*` narrows it. The only gap is that narrowing.
+- Causal prompt and verify, heads 128-512: `paged_prefill_cm2{,_h128,_h512}` (`paged_prompt_attn` writes K/V into an
+  f16 paged cache first). Q widened (`widen_f16`/`convert_bf16`), output narrowed after the reduce.
+- Prompt d64, bidirectional d64/128, `attn_blocks`: `flash_attn_cm`, which takes Q, K, V widened to f32 and writes f32
+  (`vulkan_backend::flash_attn`: "the prompt kernels take them widened (exactly) to f32").
+- Eager at every dtype (F32 included, so not listed as F32 gaps): bidirectional d256/512 (`matmul_*_cm64`, `rows`),
+  softcap prompt/decode d256 (`matmul_*_cm64` / `matmul_*_dot`), sinks prompt/decode/window d64 (`matmul_*`).
+- The paged op matrix (`vulkan-nvidia-paged.gaps`) has no gaps: models on paged attention already run 16-bit natively.
+
+Speed column (us, share of the kit's roofline):
+
+| case | f32 | bf16 | f16 | 16-bit conversion share |
+|---|---|---|---|---|
+| prompt 2048, head 256 16q/2kv | 1,515 (29%) | 1,616 | 1,656 | 8% |
+| prompt 2048, head 128 32q/8kv | 1,471 (30%) | 1,558 | 1,610 | 8% |
+| decode 32K, head 256 | 240 (61%) | 208 | 209 | 1% |
+| decode 32K, head 128 | 338 (87%) | 214 | 216 | 1% |
+| decode 4K, head 256 | 43.7 | 38.9 | 39.1 | 4-5% |
+| decode 4K, head 128 | 58.0 | 44.2 | 44.5 | 4% |
+
+Run 8 had 16-bit decode at 9,720 us (head 128, 32K) against CUDA's 297: now 214. `paged_decode_reduce` is 9% of the
+prompt and 22-30% of the 4K decodes.
+
+**Implies:** the issue's headline (16-bit eager, 20-33x) is already fixed. What is left: (1) the kernels read 16-bit Q
+and write the output's dtype themselves (prefill_cm2's Q, the reduce's output, flash_attn_cm's operands and output),
+~8% of a prompt; (2) the eager shapes (bidirectional 256/512, softcap, sinks), which need flash support and are not in
+the speed table yet. Start with (1).
+
+## Run 2 - 2026-12-17 20:32
+
+**Question:** with the kernels reading 16-bit Q and writing the output's dtype, which rows close, does anything break,
+and what does it save?
+
+**Change:** `half4.glsl` (an operand read four values at a time from f32, bf16 or f16, its type in the offset word's
+top two bits) in the four paged prefill mains (cm2, cm, wide, scalar; QSA's rows share the cm2 one and pass f32) and
+`flash_attn_cm` (Q, K, V, and its output through `y_half`); `paged_decode_reduce`'s `o_bf16` word now a type (0/1/2).
+`PagedPrefill::half`; `FlashAttn::half` now covers the output too, a prompt's only where `supports_half_prompt` (the
+matrix-core kernel). Backend: `paged_prefill_in_pieces` binds an unrotated 16-bit query as it is (the model's paged
+prompt path as well as `paged_prompt_attn`), `flash_attn` allocates the output in the activation dtype.
+
+**Commands:** `INFERENCE_OP_MATRIX_UPDATE=1 scripts/local_ci.sh --vulkan --filter='test(/matrix_matches|attention|attn|prefill|paged|flash/)'`,
+then the speed column as in Run 1.
+
+**Raw findings:**
+- Correction to Run 1: the paged op matrix does list gaps (`kv_*` rows; Run 1 grepped only `attn` rows). After: every
+  BF16 `kv_*` row closed; the F16 ones lost `convert_half_f16` (the prompt part) and keep `convert_f16,widen_f16`, the
+  paged decode kernels' (they take bf16 queries, not f16).
+- Main matrix: every BF16 `attn_*` row closed except the eager shapes; F16 decode rows closed; F16 prompt rows keep one
+  `widen_f16` (`attn_blocks`, `*_prompt`, `*_verify`). `gemma3_eager` F16 lost `convert_half_f16`.
+- Two tests timed out at 120 s in that run (`every_decode_attention_build`, `every_prompt_attention_build`); alone they
+  pass in 3 and 9 s, so contention with the matrices running beside them.
+- New checks: `every_prompt_attention_build_matches_its_reference` reruns each build over the same queries as bf16 or
+  f16 (alternating; the queries now multiples of 1/64, exact in both) and requires the f32 output rounded, bit for bit;
+  `fused_vulkan_attention_matches_its_definition` runs each case over bf16 and f16 operands against the f32 call over
+  the same rounded values (bit for bit on the matrix-core prompt build, one rounding step for decode's own builds).
+  Probes: `half4.glsl` reading bf16 as f16 fails both; the reduce storing the other 16-bit type fails both.
+- Speed column (us, before -> after): prompt 2048 head 128 bf16 1,558 -> 1,461, f16 1,610 -> 1,493 (f32 1,522);
+  head 256 bf16 1,616 -> 1,467, f16 1,656 -> 1,519 (f32 1,543). Decode 4K head 128 bf16 44.2 -> 42.9; 32K unchanged
+  (the conversion was 1%). 16-bit prompts now at or under F32.
+- Left in the prompt rows: `copy_b16` 11-12% (the query's `(rows, heads)` transpose before the kernel; F32 pays the
+  same as `copy_b32`) and `paged_decode_reduce` 9-10%.
+
+**Implies:** commit this step. Next: f16 queries in the paged decode kernels (the F16 `kv_*` rows), the F16 prompt
+rows' remaining `widen_f16`, then the eager shapes.
+
+## Run 3 - 2026-12-17 20:51
+
+**Question:** Run 2 left the F16 `kv_*` rows widening (`convert_f16,widen_f16`): the paged decode kernels, the cache
+writes and the quantized caches' rotations took bf16 but not f16. Does giving them f16 close those rows?
+
+**Change:** the decode mains (plain and stream) read the query through `LOAD4` by a type word (`q_bf16` became
+`q_type`); the cache writes' `ACT_BF16` became `ACT_TYPE` (0/1/2, new `paged_cache_write_f16_f16` and
+`paged_cache_write_quant_f16` builds) reading through `half_bits_to_f32` (new in `half4.glsl`); `hadamard_32`'s HALVES
+holds `x`'s type and `o`'s (new `_from_f16`, `_to_f16` builds). `PagedWrite`/`PagedDecode` carry `half: Option<Half>`
+for `bf16: bool`, `HadamardHalves` is `From(Half)`/`To(Half)`; the backend's `rotated_bf16` became `rotated_half`.
+
+**Commands:** `INFERENCE_OP_MATRIX_UPDATE=1 scripts/local_ci.sh --vulkan --filter='test(/matrix_matches/)'`, then the
+attention/paged filter; break probes with no UPDATE env.
+
+**Raw findings:**
+- Closed: every F16 `kv_dense_*`, `kv_q8*`, `kv_q4*`, `kv_q3*` row, and the F16 `attn_prompt`/`attn_verify`/`attn_window`
+  rows (their decode step ran the paged decode). 4 gap files, 7 lines added (reworded rows), 85 removed over Runs 2-3.
+- Left: `kv_nvfp4_*` at both 16-bit dtypes (an unrotated quantized cache's decode takes an f32 query: the check
+  `half && quant` in `decode_plan`, and `paged_decode_quant_rows_main` has no 16-bit read), `attn_blocks_d64_g1`,
+  `kimi_linear_*`, `gemma3_eager` and the eager shapes of Run 1.
+- Tests: `vulkan_bf16_rows_write_an_f16_cache_as_their_f32_values` and `vulkan_bf16_decode_rounds_the_f32_queries_output`
+  now run bf16 and f16 (renamed `vulkan_half_*`). Probes: `half_bits_to_f32` reading f16 as bf16 fails the write test
+  (and both matrices, and `gpt_oss_decodes_alike_on_cpu_and_vulkan`); `unpack_half4` reading f16 as bf16 fails the
+  decode test at head 64; the rotation storing the other 16-bit type fails the op matrix (`kv_q8_decode_d128` bf16
+  1.0, f16 17 off). No unit test covers the rotation's halves; the op matrix does.
+- Speed column not rerun: its decode rows run `flash_decode_split`, and the prompt kernels did not change since Run 2.
+
+**Implies:** commit Runs 2-3 as one step. Next: NVFP4 caches' 16-bit query (both dtypes), then the eager shapes.
