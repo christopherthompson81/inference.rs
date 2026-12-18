@@ -9,8 +9,14 @@ uint f32_to_bf16_bits(float v) {
     return isnan(v) ? (u >> 16) | 0x40u : (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
 }
 
-// f16 by hand: packHalf2x16's rounding is the driver's (RADV truncates it), and this one rounds to nearest even
+// whether packHalf2x16 rounds to nearest even on this device (the kit's PACK_HALF_RTE_CONSTANT)
+layout(constant_id = 100) const bool PACK_HALF_RTE = false;
+
+// f16 rounded to nearest even: packHalf2x16 where the driver rounds so (NVIDIA), by hand elsewhere (RADV truncates)
 uint f32_to_f16_bits(float v) {
+    if (PACK_HALF_RTE) {
+        return packHalf2x16(vec2(v, 0.0)) & 0xffffu;
+    }
     uint u = floatBitsToUint(v);
     uint sign = (u >> 16) & 0x8000u;
     uint a = u & 0x7fffffffu;

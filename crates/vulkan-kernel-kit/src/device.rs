@@ -705,6 +705,12 @@ impl Device {
         &self.properties
     }
 
+    /// Whether GLSL's `packHalf2x16` rounds to nearest even here, as every pipeline's
+    /// [`crate::PACK_HALF_RTE_CONSTANT`] says: NVIDIA's does; RADV's truncates, and others are not known to round.
+    pub fn pack_half_rounds_even(&self) -> bool {
+        self.properties.vendor_id == NVIDIA_VENDOR_ID
+    }
+
     /// The `ash` device, for what the runtime does not wrap: pipelines of one's own, queries, extension calls.
     pub fn raw(&self) -> &ash::Device {
         &self.device

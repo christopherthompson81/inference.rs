@@ -50,7 +50,9 @@ pub use memory::{
     Batch, Bound, Buffer, EXACT_RESERVE_BYTES, ImportedMemory, MAX_BINDING_BYTES, PendingRead,
     f32_bytes,
 };
-pub use pipeline::{Pipeline, PipelineCache, PipelineSpec};
+pub use pipeline::{
+    BUILD_THREADS_ENV, PACK_HALF_RTE_CONSTANT, Pipeline, PipelineCache, PipelineSpec,
+};
 #[cfg(feature = "bench")]
 pub use record::{
     NotBuilt, RECORD_ENV, Recorded, Searched, SourceLookup, Uncovered, compile_variant,

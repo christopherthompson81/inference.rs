@@ -155,7 +155,14 @@ if [[ $vulkan -eq 1 ]]; then
         failed=1
     fi
     cargo clippy "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" --tests -- -D warnings || failed=1
-    nextest --no-fail-fast "${NO_TESTS[@]}" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
+    # an iGPU's tests run a few at a time (nextest's igpu profile); without vulkaninfo, assume one
+    vulkan_profile=igpu
+    if vulkaninfo --summary 2> /dev/null | grep -q PHYSICAL_DEVICE_TYPE_DISCRETE_GPU; then vulkan_profile=default; fi
+    # after a shader edit each test process would compile the same pipelines at once, every one across every core
+    # (load past 200, tests past their timeout): one process fills the pipeline cache first, the rest build on 2 threads
+    nextest "${NO_TESTS[@]}" --profile "$vulkan_profile" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
+        -E 'package(inference-vulkan) & test(=kernels::tests::every_shader_fits_the_device_shared_memory)' || failed=1
+    VULKAN_KIT_BUILD_THREADS=2 nextest --no-fail-fast "${NO_TESTS[@]}" --profile "$vulkan_profile" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
         -E "$(narrowed 'package(inference-vulkan) | package(vulkan-kernel-kit) | test(vulkan)')" || failed=1
 fi
 if [[ $lint -eq 1 ]]; then
