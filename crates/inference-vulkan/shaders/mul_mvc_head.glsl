@@ -7,6 +7,7 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
+#include "bf16.glsl"
 
 #ifndef SUBGROUPS
 #define SUBGROUPS 8
@@ -17,6 +18,7 @@ layout(local_size_x = 32 * SUBGROUPS) in;
 layout(std430, binding = 0) readonly buffer W { uint16_t w[]; };
 layout(std430, binding = 1) readonly buffer X { float16_t x[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 2) writeonly buffer Y16 { uint16_t y16[]; };
 #ifdef GLU
 // the GLU's up projection, read beside `w` (its gate) through the type's reads
 layout(std430, binding = 3) readonly buffer W2 { uint16_t w2[]; };
@@ -33,7 +35,7 @@ layout(push_constant) uniform PushConstants {
     uint w_base;
     uint x_base;
     uint y_base;
-    // activation rows, at most 8; `x` holds 8 from x_base
+    // activation rows, at most 8 (`x` holds 8 from x_base); bit 17 stores y as bf16 (kernels.rs' Y_BF16_ROWS)
     uint m;
 #ifdef GLU
     // `w2` as `w_base`, the GLU's MapOp number, and each weight's tensor-wide scale (NVFP4's second level; else 1)
@@ -43,4 +45,6 @@ layout(push_constant) uniform PushConstants {
     float up_scale;
 #endif
 } pc;
+
+const uint MVC_Y_BF16 = 0x20000u;
 

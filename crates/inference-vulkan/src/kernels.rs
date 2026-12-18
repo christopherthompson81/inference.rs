@@ -90,6 +90,8 @@ const MVQ_TC_MIN_ROWS: usize = 6;
 const NV_INT8_DEPTH: u32 = 32;
 // the bit of a dense mul_mmq_cm's activation-row count that has it store bf16 (its Y_BF16_BIT)
 const MMQ_Y_BF16: usize = 1 << 31;
+// the bit of the prompt matmuls' (mul_mmc, mul_mmcl) y_base that stores y as bf16 (mul_mmc_head.glsl's MMC_Y_BF16)
+const MMC_Y_BF16: usize = 1 << 31;
 // mul_mmq_cm_main.glsl's step (BK blocks): Q8_0 rows read whole words a step, so each row's steps must be
 const MMQ_CM_K_STEP: usize = 4 * BLOCK_VALUES;
 
@@ -2839,7 +2841,7 @@ impl Recorder<'_> {
             op.weights.offset() as usize / 2,
             0,
             op.y_offset,
-            op.x_rows,
+            op.x_rows | if op.y_bf16 { Y_BF16_ROWS } else { 0 },
         ];
         let mut bound = vec![op.weights.vk_buffer(), op.scratch.buffer, op.y.buffer];
         let rows_a_group = match glu {
@@ -3000,23 +3002,6 @@ impl Recorder<'_> {
                 scratch.len()
             )));
         }
-        if op.y_bf16
-            && matrix_cores
-            && (MVC_MIN_ROWS..=MATVEC_MAX_ROWS).contains(&op.x_rows)
-            && self.verify_mat_vec(op).is_none()
-        {
-            // the matrix-core matvec stores f32: its sums staged, then narrowed into y
-            let staged = self.staged_y(op)?;
-            let inner = MatVec {
-                y: &staged,
-                y_offset: 0,
-                y_bf16: false,
-                ..*op
-            };
-            self.mat_vec_routed(&inner, matrix_cores)?;
-            self.narrow_staged(op, staged)?;
-            return Ok(());
-        }
         if matrix_cores && self.mat_vec_mvc(op, None)? {
             return Ok(());
         }
@@ -3049,14 +3034,6 @@ impl Recorder<'_> {
                 &push_words(&[count, op.x_offset, 0])?,
                 [pairs_x as u32, pairs.div_ceil(pairs_x) as u32, 1],
             );
-            let bytes = push_words(&[
-                op.rows,
-                op.cols,
-                op.weights.offset() as usize / 2,
-                0,
-                op.y_offset,
-                op.x_rows,
-            ])?;
             self.profile_shape(
                 || format!("m={} n={} k={}", op.rows, op.x_rows, op.cols),
                 op.rows * op.cols * op.x_rows,
@@ -3144,25 +3121,23 @@ impl Recorder<'_> {
             } else {
                 (coop.mul_mmc(op.ty), MMC_TILE_N, MMC_TILE_M)
             };
-            let staged = op.y_bf16.then(|| self.staged_y(op)).transpose()?;
-            let bytes = match &staged {
-                Some(_) => push_words(&[
-                    op.rows,
-                    op.cols,
-                    op.weights.offset() as usize / 2,
-                    0,
-                    0,
-                    op.x_rows,
-                ])?,
-                None => bytes,
-            };
+            if op.y_offset >= MMC_Y_BF16 {
+                return Err(Error::Invalid(format!(
+                    "a prompt matmul's y offset {}",
+                    op.y_offset
+                )));
+            }
+            let bytes = push_words(&[
+                op.rows,
+                op.cols,
+                op.weights.offset() as usize / 2,
+                0,
+                op.y_offset | if op.y_bf16 { MMC_Y_BF16 } else { 0 },
+                op.x_rows,
+            ])?;
             pipeline.dispatch(
                 self,
-                &[
-                    op.weights.vk_buffer(),
-                    scratch.buffer,
-                    staged.as_ref().unwrap_or(op.y).buffer,
-                ],
+                &[op.weights.vk_buffer(), scratch.buffer, op.y.buffer],
                 &bytes,
                 [
                     op.rows.div_ceil(tile_n) as u32,
@@ -3170,9 +3145,6 @@ impl Recorder<'_> {
                     1,
                 ],
             );
-            if let Some(staged) = staged {
-                self.narrow_staged(op, staged)?;
-            }
             self.add_work((op.rows * op.cols * op.x_rows) as u64);
             self.retain(op.weights.clone() as crate::Retained);
             self.retain(op.x.clone());
@@ -3334,11 +3306,10 @@ impl Recorder<'_> {
             x_rows: op.x_rows,
             scratch: op.scratch,
             residual: op.residual,
-            x_bf16: false,
-            y_bf16: false,
+            x_bf16: op.bf16,
+            y_bf16: op.bf16,
         };
-        // the verify build stores f32
-        if matrix_cores && !op.bf16 && self.mat_vec_mvc(&plain, Some((op.up, op.act, op.scales)))? {
+        if matrix_cores && self.mat_vec_mvc(&plain, Some((op.up, op.act, op.scales)))? {
             return Ok(());
         }
         let (blocks, s_off) = self.quantized_as(
@@ -5859,18 +5830,21 @@ mod tests {
             i: usize,
             cols: usize,
         ) -> Result<()> {
-            self.dispatch_on(&self.context.wrap(raw), pipeline, i, cols)
+            self.dispatch_on(&self.context.wrap(raw), pipeline, i, cols, None)
         }
 
         // `Self::dispatch` on the context's recorder
+        // `y16`, for the KHR builds alone: y stored there as bf16
         fn dispatch_on(
             &self,
             r: &Recorder<'_>,
             pipeline: &Pipeline,
             i: usize,
             cols: usize,
+            y16: Option<&Arc<Buffer>>,
         ) -> Result<()> {
             let (rows, tokens) = (self.rows, self.tokens);
+            let y_base = if y16.is_some() { MMC_Y_BF16 } else { 0 };
             let (push, [tile_n, tile_m]) = match self.family {
                 PromptFamily::Cm2 => (
                     push_words(&[
@@ -5896,15 +5870,16 @@ mod tests {
                     [MATMUL_Q_TILE_N, MATMUL_Q_TILE_M],
                 ),
                 PromptFamily::Khr64 => (
-                    push_words(&[rows, cols, 0, 0, 0, tokens])?,
+                    push_words(&[rows, cols, 0, 0, y_base, tokens])?,
                     [MMC_TILE_N, MMC_TILE_M],
                 ),
-                PromptFamily::Khr128 => {
-                    (push_words(&[rows, cols, 0, 0, 0, tokens])?, [MMCL_TILE; 2])
-                }
+                PromptFamily::Khr128 => (
+                    push_words(&[rows, cols, 0, 0, y_base, tokens])?,
+                    [MMCL_TILE; 2],
+                ),
             };
             let w = &self.weights[i % self.weights.len()];
-            let (scratch, y) = (self.scratch.buffer, self.y.buffer);
+            let (scratch, y) = (self.scratch.buffer, y16.unwrap_or(&self.y).buffer);
             let bindings: &[_] = match self.family {
                 PromptFamily::Khr64 | PromptFamily::Khr128 => &[w.buffer, scratch, y],
                 _ => &[w.buffer, scratch, y, scratch],
@@ -6120,12 +6095,35 @@ mod tests {
                     [(format!("{family:?} {ty:?} ({})", pipeline.name()), pipeline)],
                     subject.tolerance(),
                     |pipeline| {
-                        context.submit(|r| subject.dispatch_on(r, pipeline, 0, subject.cols))?;
+                        context
+                            .submit(|r| subject.dispatch_on(r, pipeline, 0, subject.cols, None))?;
                         subject.check()
                     },
                 );
                 total += ran;
                 differing.extend(off);
+                // a KHR build's bf16 y is its f32 sums rounded to nearest even, bit for bit
+                if matches!(family, PromptFamily::Khr64 | PromptFamily::Khr128) {
+                    let (rows, tokens) = (SHAPE.0, SHAPE.2);
+                    let y16 = Arc::new(Buffer::new(context.device(), rows * tokens * 2)?);
+                    context.submit(|r| {
+                        subject.dispatch_on(r, pipeline, 0, subject.cols, Some(&y16))
+                    })?;
+                    let want: Vec<u16> = subject
+                        .y
+                        .read_f32()?
+                        .iter()
+                        .map(|&v| half::bf16::from_f32(v).to_bits())
+                        .collect();
+                    let got: Vec<u16> = y16
+                        .read()?
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&b| u16::from_le_bytes(b))
+                        .collect();
+                    assert_eq!(got, want[..rows * tokens], "{family:?} {ty:?}: bf16 y");
+                }
             }
         }
         eprintln!("{total} prompt-matmul builds checked");
@@ -7023,6 +7021,39 @@ mod tests {
                 });
                 total += ran;
                 differing.extend(off);
+                // a bf16 y is the f32 sums rounded to nearest even, bit for bit
+                let y16 = Arc::new(Buffer::new(context.device(), x_rows * rows * 2)?);
+                for glu in [false, true] {
+                    let glu = glu.then_some((&up, crate::MapOp::SiluMul, GLU_UNSCALED));
+                    let narrow = MatVec {
+                        y: &y16,
+                        y_bf16: true,
+                        ..op
+                    };
+                    context.submit(|r| {
+                        r.mat_vec_mvc(&op, glu)?;
+                        r.mat_vec_mvc(&narrow, glu)?;
+                        Ok(())
+                    })?;
+                    let want: Vec<u16> = y
+                        .read_f32()?
+                        .iter()
+                        .map(|&v| half::bf16::from_f32(v).to_bits())
+                        .collect();
+                    let got: Vec<u16> = y16
+                        .read()?
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&b| u16::from_le_bytes(b))
+                        .collect();
+                    assert_eq!(
+                        got,
+                        want,
+                        "{ty:?} {x_rows} rows glu {}: bf16 y",
+                        glu.is_some()
+                    );
+                }
             }
         }
         eprintln!("{total} verify matvec runs");

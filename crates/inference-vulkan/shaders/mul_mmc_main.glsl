@@ -25,6 +25,8 @@ void dequantize(uvec4 lo, uvec4 hi, vec4 c, uint at) {
     }
 }
 
+#include "mmc_store.glsl"
+
 void main() {
 #ifdef TYPE_SHARED_INIT
     // the block type's lookup tables into shared memory, before any thread can leave
@@ -93,7 +95,7 @@ void main() {
     for (uint i = t; i < BN * BM; i += THREADS) {
         uint n = i % BN, mm = i / BN;
         if (n0 + n < pc.rows && mm < tokens) {
-            y[pc.y_base + y_row(mm) * pc.rows + n0 + n] = c_tile[n * BM + mm];
+            store_y(y_row(mm) * pc.rows + n0 + n, c_tile[n * BM + mm]);
         }
     }
 }
