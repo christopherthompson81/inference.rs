@@ -36,6 +36,11 @@ layout(std430, binding = 2) readonly buffer VC { uint value_cache[]; };
 #else
 layout(std430, binding = 1) readonly buffer KC { f16vec4 key_cache[]; };
 layout(std430, binding = 2) readonly buffer VC { f16vec4 value_cache[]; };
+#ifdef CM2_WIDE_STAGING
+// the same caches 16 bytes a load
+layout(std430, binding = 1) readonly buffer KW { uvec4 key_wide[]; };
+layout(std430, binding = 2) readonly buffer VW { uvec4 value_wide[]; };
+#endif
 #endif
 layout(std430, binding = 3) readonly buffer BT { uint block_tables[]; };
 layout(std430, binding = 4) writeonly buffer P { float part[]; };
@@ -362,9 +367,15 @@ void stage_key_tile(uint end, uint kvh) {
         uint d8 = t / BC + j * (THREADS / BC);
         f16vec4 a = f16vec4(0.0), b = f16vec4(0.0);
         if (live) {
+#ifdef CM2_WIDE_STAGING
+            uvec4 w = key_wide[row + d8 * bs];
+            a = f16vec4(unpackFloat2x16(w.x), unpackFloat2x16(w.y));
+            b = f16vec4(unpackFloat2x16(w.z), unpackFloat2x16(w.w));
+#else
             uint at = row + d8 * bs;
             a = key_cache[at * 2];
             b = key_cache[at * 2 + 1];
+#endif
         }
         uint k = (p * K_STRIDE + d8 * 8) / 4;
         smem[k] = a;
@@ -372,6 +383,42 @@ void stage_key_tile(uint end, uint kvh) {
     }
 }
 
+#ifdef CM2_WIDE_STAGING
+// positions pos..pos+7 of a dimension a 16-byte load (one block: bs % 8 == 0)
+void stage_value_tile(uint end, uint kvh) {
+    uint t = gl_LocalInvocationID.x;
+    uint bs = pc.block_size;
+    uint p = (t % (BC / 8)) * 8;
+    uint pos = p0 + p;
+#ifdef PROBE_NO_V
+    bool live = false;
+#else
+    bool live = pos < end;
+#endif
+    uint row = live ? (cell_block(pos) * pc.kv_heads + kvh) * HS * bs + pos % bs : 0;
+    [[unroll]] for (uint j = 0; j < HS * (BC / 8) / THREADS; j++) {
+        uint d = t / (BC / 8) + j * (THREADS / (BC / 8));
+        f16vec4 a = f16vec4(0.0), b = f16vec4(0.0);
+        if (live) {
+            uvec4 w = value_wide[(row + d * bs) / 8];
+            a = f16vec4(unpackFloat2x16(w.x), unpackFloat2x16(w.y));
+            b = f16vec4(unpackFloat2x16(w.z), unpackFloat2x16(w.w));
+            for (uint c = 1; c < 8; c++) {
+                if (pos + c >= end) {
+                    if (c < 4) {
+                        a[c] = float16_t(0.0);
+                    } else {
+                        b[c - 4] = float16_t(0.0);
+                    }
+                }
+            }
+        }
+        uint at = (V_OFF + d * V_STRIDE + p) / 4;
+        smem[at] = a;
+        smem[at + 1] = b;
+    }
+}
+#else
 void stage_value_tile(uint end, uint kvh) {
     uint t = gl_LocalInvocationID.x;
     uint bs = pc.block_size;
@@ -400,6 +447,7 @@ void stage_value_tile(uint end, uint kvh) {
         smem[(V_OFF + d * V_STRIDE + p) / 4] = v;
     }
 }
+#endif
 #endif
 
 #ifndef QSA_ROWS

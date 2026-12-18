@@ -330,3 +330,65 @@ long submit?
   for the same timings on the 780M.
 
 Left in #1323: `attn_bidirectional_d512_g4` (eager on purpose until cm2_h512 is faster).
+
+## Run 11 - 2026-12-18 14:27
+
+**Question:** why does `paged_prefill_cm2_h512` hold at 22% of its compute bound, and what would close the bidirectional
+d512 rows (eager on purpose since Run 8)?
+
+**Speed column with Gemma 4's full head (512, 16 over 1) added, us, bf16 / f16 / f32:**
+
+| row | Vulkan | CUDA |
+|---|---|---|
+| prompt head512 q16 kv1 ctx2048 | 4,596 / 4,630 / 4,722 (cm2_h512 87%) | 7,856 / 7,568 / 7,742 |
+| bidirectional head512 q8 kv8 ctx2048 | 3,902 / 3,863 / 3,229 (eager) | 3,030 / 3,060 / 3,319 |
+| decode head512 q16 kv1 ctx32768 | 539 / 563 / 573 | 40,732 / 39,973 / 228 |
+| decode head512 q16 kv1 ctx4096 | 91.2 / 91.4 / 94.1 | 1,524 / 1,465 / 47.6 |
+
+At Gemma 4's grouping Vulkan already beats CUDA's prompt (CUDA's 16-bit head-512 decode through this path is 70-180x
+its f32: a CUDA gap). Only the group-1 bidirectional shape trails CUDA (cm2_h512 5,141 there, Run 8).
+
+**Pipeline statistics** (`VULKAN_KIT_STATISTICS=1`): cm2_h512 and cm2 (head 256) both sit at 255 registers and spill
+(local memory 656 and 304 bytes a thread), shared 48,272 and 48,400 bytes.
+
+**Experiments** (`attention_against_its_bounds`, Gemma 4 full, 512 rows over 4096 / 16384 / 32768, ms):
+- master: 3.81 / 15.49 / 31.51 (22%).
+- BR 16 for h512 (from 32): no spills (158 registers, 37 KB shared) but 6.70 / 27.08 / 53.63. Each staged tile serves
+  half the rows; staging, not the spills, dominates.
+- Staging probes (`PROBE_NO_K` / `PROBE_NO_V`, results wrong, time only): no K 3.23 / 13.10 / 26.34; no V 2.37 / 9.57 /
+  19.37; neither 1.77 / 6.90 / 13.63 (40 TFLOPS). Staging is over half the kernel, V's the larger part (~1.4 ms at 4K).
+- V loaded in place from the cache (a block's V is (dims, position), the column-major B of P V; whole tiles in one block,
+  the tail staged): every cm2 build slower, including builds whose tiles never took the direct path (16-position
+  blocks): Gemma 4 full 6.14 / 24.40 / 49.29, Qwen4 full 2.37 / 9.44 / 18.61 (was 1.24 / 4.58 / 9.12), head 128 1.33 /
+  4.81 / 8.99 (was 1.23 / 3.37 / 6.38). The global-memory `coopMatLoad` compiled in costs the whole kernel. Correct
+  (the prompt build test passed). Reverted; patch kept out of tree.
+
+**Implies:** the lever is staging cost, not spills; a global coopMatLoad is not the way on this driver. Left to try: wider
+staging loads (16-byte V loads, positions 8 a thread), overlapping the next tile's K staging with P V (shared memory
+caps at 48 KB on NVIDIA's Vulkan, so a second buffer does not fit beside V at 512 wide), and K/V staging split by dims
+as CUDA's nbatch_K2/nbatch_V2 do.
+
+## Run 12 - 2026-12-18 14:49
+
+**Question:** do wider staging loads cut cm2's staging cost (Run 11's lever)?
+
+**Change tried:** K staged with one 16-byte load a (position, eight dims) instead of two 8-byte ones, and V with 8
+positions a 16-byte load (was 4 a thread, 8 bytes) in every non-QSA cm2 build.
+
+**Raw findings** (`attention_against_its_bounds`, 512 rows over 4096 / 16384 / 32768, ms; master rerun in the same
+session):
+
+| shape | master | wide, every build | wide, h512 only |
+|---|---|---|---|
+| Gemma 4 full (h512) | 3.92 / 15.99 / 32.38 | 3.33 / 13.46 / 26.96 | 3.35 / 13.50 / 26.99 |
+| Gemma 4 sliding (cm2) | 0.50 / 0.53 / 0.56 | 0.47 / 0.52 / 0.52 | 0.50 / 0.53 / 0.53 |
+| Qwen4 full (cm2) | 1.24 / 4.60 / 9.23 | 1.33 / 4.98 / 9.90 | 1.27 / 4.74 / 9.17 |
+| GQA head 128 (cm2_h128) | 1.19 / 3.39 / 6.35 | 1.26 / 4.22 / 8.14 | 1.20 / 3.37 / 6.32 |
+
+The wide loads help 512 wide (15-17%) and cost 128 wide (up to 28%) and Qwen4's 256 (8%), so only the h512 build takes
+them (`CM2_WIDE_STAGING`). Gemma 4 full now 20 TFLOPS (26% of its bound). Probe: the wide V's two halves swapped failed
+16 cm2_h512 cases (plain and capped) in `every_prompt_attention_build_matches_its_reference`.
+
+**Implies:** keep for h512. The group-1 bidirectional shape (cm2_h512 5,141 us at 2048, Run 8) still loses to eager
+(3,902) after 15%, so `PROMPT_BIDIRECTIONAL_MAX_HEAD` stays 256. Left: overlap of staging with the matrix work, and K/V
+staged by dims halves as CUDA's MMA kernel does.
