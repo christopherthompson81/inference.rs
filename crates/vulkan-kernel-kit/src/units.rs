@@ -148,6 +148,19 @@ impl Element {
             _ => f64::NAN,
         }
     }
+
+    // the step one rounding of a value of this type may move it by, relative to the value; integers round nothing
+    #[cfg(feature = "bench")]
+    pub(crate) fn epsilon(self) -> f64 {
+        match self {
+            Self::F32 => f64::from(f32::EPSILON),
+            Self::F16 => 2f64.powi(-10),
+            Self::Bf16 => 2f64.powi(-7),
+            Self::E4m3 => 2f64.powi(-3),
+            Self::E5m2 => 2f64.powi(-2),
+            Self::I8 | Self::U8 | Self::I32 | Self::U32 => 0.0,
+        }
+    }
 }
 
 const COMPONENT_BFLOAT16: i32 = 1_000_141_000;

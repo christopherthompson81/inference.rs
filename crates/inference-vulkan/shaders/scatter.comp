@@ -39,7 +39,7 @@ float widen(uint h) {
 }
 
 uint narrow(float v) {
-    return TYPE == 1 ? f32_to_bf16_bits(v) : packHalf2x16(vec2(v, 0.0)) & 0xffffu;
+    return TYPE == 1 ? f32_to_bf16_bits(v) : f32_to_f16_bits(v);
 }
 
 void main() {

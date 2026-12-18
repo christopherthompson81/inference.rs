@@ -26,9 +26,9 @@ fn axis_overlaps(v: [[f32; 3]; 3], a: [f32; 3]) -> bool {
 fn overlaps(t: [[f32; 3]; 3], cell: [i32; 3]) -> bool {
     let c = cell.map(|v| v as f32 + 0.5);
     let v = t.map(|p| [p[0] - c[0], p[1] - c[1], p[2] - c[2]]);
-    for d in 0..3 {
-        let lo = v[0][d].min(v[1][d]).min(v[2][d]);
-        let hi = v[0][d].max(v[1][d]).max(v[2][d]);
+    for axis in (0..3).map(|d| v.map(|p| p[d])) {
+        let lo = axis[0].min(axis[1]).min(axis[2]);
+        let hi = axis[0].max(axis[1]).max(axis[2]);
         if lo > 0.5 || hi < -0.5 {
             return false;
         }

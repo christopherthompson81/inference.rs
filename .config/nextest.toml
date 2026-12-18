@@ -10,6 +10,10 @@ gpu-model = { max-threads = 6 }
 # engine sizes its KV budget from whatever is free when it loads. Admit a few at a time so that reading stays sane.
 metal-model = { max-threads = 4 }
 
+# The Vulkan suite's GPU processes: a shared iGPU (780M) times a compute ring out at 16 at once and runs the suite as fast
+# at 4.
+vulkan-gpu = { max-threads = 4 }
+
 # Real-checkpoint tests (parity goldens, end-to-end runs on real weights) are deep checks: `scripts/deep_checks.sh` runs
 # them on request, and neither the default nor the CUDA profile does. Restated per profile: filters do not carry over.
 # every run leaves target/nextest/<profile>/junit.xml, which names its failures (local_ci.sh lists them at the end)
@@ -37,10 +41,12 @@ threads-required = 'num-test-threads'
 filter = 'package(vulkan-kernel-kit) & test(/^diagnose::|^bench::tests::counters_/)'
 threads-required = 'num-test-threads'
 
-# The Vulkan crate's tests finish in seconds; one stuck on a fence that never signals fails the run instead of stalling it.
+# Vulkan tests finish in seconds; one stuck on a fence that never signals (a GPU reset after a ring timeout) fails the
+# run instead of stalling it. On an iGPU (780M) 16 at once timed a compute ring out, so they share the vulkan-gpu group.
 [[profile.default.overrides]]
-filter = 'package(inference-vulkan)'
+filter = 'package(inference-vulkan) | package(vulkan-kernel-kit) | test(vulkan)'
 slow-timeout = { period = "60s", terminate-after = 2 }
+test-group = 'vulkan-gpu'
 
 [profile.cuda]
 default-filter = """

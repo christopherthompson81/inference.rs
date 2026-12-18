@@ -664,7 +664,8 @@ impl Pipeline {
         crate::Footprint {
             threads: self.threads,
             registers: number("Register Count"),
-            shared: number("Shared Memory Size"),
+            // NVIDIA's name, then RADV's
+            shared: number("Shared Memory Size").or_else(|| number("LDS size")),
         }
     }
 

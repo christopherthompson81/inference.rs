@@ -846,8 +846,16 @@ impl Buffer {
     }
 
     /// Writes `bytes` at `offset`: in place when mapped, which the GPU must not be using, else as a copy recorded on
-    /// the stream, ordered after what is recorded before it.
+    /// the stream, ordered after what is recorded before it. While the stream captures it is always recorded, so each
+    /// replay writes it again.
     pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
+        // in place it would land once, and a buffer the capture reuses after would hand the next replay what that use
+        // left (an iGPU's buffers are all mapped)
+        self.write_as(offset, bytes, !self.context.capturing())
+    }
+
+    // `write`, in place only where `may_land` (a staging buffer's own bytes always may)
+    fn write_as(&mut self, offset: usize, bytes: &[u8], may_land: bool) -> Result<()> {
         self.context.check_upload(bytes.len())?;
         self.context.written(self.buffer);
         if offset + bytes.len() > self.len {
@@ -857,7 +865,7 @@ impl Buffer {
                 self.len
             )));
         }
-        if self.in_place() {
+        if may_land && self.in_place() {
             crate::stream::note_upload(bytes.len());
             // SAFETY: the range is in the mapping, which nothing else writes while `&mut self` is held
             unsafe {
@@ -892,7 +900,7 @@ impl Buffer {
         }
         for (i, chunk) in bytes.chunks(STAGING_BYTES).enumerate() {
             let mut staging = Self::host(&self.context, chunk.len())?;
-            staging.write(0, chunk)?;
+            staging.write_as(0, chunk, true)?;
             let at = (offset + i * STAGING_BYTES) as u64;
             let staging = Arc::new(staging);
             self.context.record(|recorder| {
@@ -928,7 +936,7 @@ impl Buffer {
             }
         }
         let mut staging = Self::host(context, bytes.len())?;
-        staging.write(0, bytes)?;
+        staging.write_as(0, bytes, true)?;
         let staging = Arc::new(staging);
         let copies: Vec<_> = regions
             .iter()
@@ -1018,10 +1026,7 @@ impl Buffer {
     /// Fills the buffer with copies of `word`, ordered as [`Self::write`] is.
     pub fn fill(&mut self, word: u32) -> Result<()> {
         self.context.written(self.buffer);
-        if self.in_place() {
-            self.context.check_upload(self.len)?;
-        }
-        if self.in_place() {
+        if !self.context.capturing() && self.in_place() {
             let words = self.len / 4;
             // SAFETY: the mapping is page aligned and `len` bytes long, unique while `&mut self` is held
             unsafe { std::slice::from_raw_parts_mut(self.ptr.cast::<u32>(), words) }.fill(word);
@@ -1838,6 +1843,40 @@ mod tests {
             next.buffer, captured,
             "a live capture's buffer was handed out again"
         );
+        drop(capture);
+        Ok(())
+    }
+
+    // a constant uploaded inside a capture lands again on every replay, mapped buffer or not: landed in place once, the
+    // second replay would read what the capture wrote over it after (an iGPU's reused buffers)
+    #[test]
+    fn a_captured_upload_lands_again_on_each_replay() -> Result<()> {
+        let context = match Device::new() {
+            Ok(context) => context,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        const BYTES: usize = 64;
+        const CONSTANT: u8 = 7;
+        let seen = Arc::new(Buffer::new(&context, BYTES)?);
+        context.begin_capture()?;
+        let mut constant = Buffer::host(&context, BYTES)?;
+        crate::constant_uploads(|| constant.write(0, &[CONSTANT; BYTES]))?;
+        let constant = Arc::new(constant);
+        context.record(|r| {
+            r.copy(constant.buffer, 0, seen.buffer, 0, BYTES as u64);
+            r.fill(constant.buffer, BYTES as u64, 0);
+            r.retain(constant.clone());
+            r.retain(seen.clone());
+            Ok(())
+        })?;
+        let capture = context.end_capture()?;
+        for _ in 0..2 {
+            context.replay(&capture)?;
+        }
+        assert_eq!(seen.read()?, vec![CONSTANT; BYTES]);
         drop(capture);
         Ok(())
     }

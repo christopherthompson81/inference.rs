@@ -3010,7 +3010,7 @@ impl Recorder<'_> {
     }
 
     // `mat_vec`, the verify matvec on matrix cores left out where `matrix_cores` is false (benches compare on it)
-    // an f32 build's output for a bf16 y, narrowed into it by `narrow_staged`
+    // an f32 build's output for a 16-bit y, narrowed into it by `narrow_staged`
     fn staged_y(&self, op: &MatVec<'_>) -> Result<Arc<Buffer>> {
         Ok(Arc::new(Buffer::new(
             op.y.device(),
@@ -3022,7 +3022,12 @@ impl Recorder<'_> {
         let count = op.x_rows * op.rows;
         let groups = count.div_ceil(CONVERT_THREADS);
         let groups_x = crate::ops::grid_x(groups);
-        self.context.kernels.convert_bf16.dispatch(
+        let kernels = &self.context.kernels;
+        let pipeline = match op.y_half {
+            Some(Half::F16) => &kernels.convert_half_f16,
+            _ => &kernels.convert_bf16,
+        };
+        pipeline.dispatch(
             self,
             &[staged.buffer, op.y.buffer],
             &push_words(&[count, 0, op.y_offset, 0, 0])?,
@@ -9170,7 +9175,7 @@ mod tests {
                 .collect();
             let q = Arc::new(Buffer::with_f32(device, &qv)?);
             for (len, window) in [
-                (37, None),
+                (37usize, None),
                 (64, None),
                 (300, None),
                 (640, None),
@@ -9179,7 +9184,9 @@ mod tests {
             ] {
                 let lens = Arc::new(Buffer::with_bytes(device, &(len as u32).to_le_bytes())?);
                 let mut outs = Vec::new();
-                let wide = head.is_multiple_of(ops::PAGED_STREAM_WIDE_HEAD);
+                // 16-position chunks only while they fit one wave, as the decode plan takes them
+                let wide = head.is_multiple_of(ops::PAGED_STREAM_WIDE_HEAD)
+                    && len.div_ceil(ops::PAGED_STREAM_WIDE_MIN_CHUNK) <= context.stream_wave;
                 let chunks: &[usize] = if wide {
                     &[128, 64, 32, ops::PAGED_STREAM_WIDE_MIN_CHUNK]
                 } else {
