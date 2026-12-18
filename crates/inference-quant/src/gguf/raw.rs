@@ -284,9 +284,7 @@ impl RawGgufTensor {
             }
             #[cfg(feature = "metal")]
             RawStorage::Metal(blocks) => blocks.to_vec1::<u8>(),
-            RawStorage::Vulkan { .. } => {
-                inference_tensor::bail!("{:?} blocks on Vulkan are not read back", self.ty)
-            }
+            RawStorage::Vulkan { weight, .. } => weight.file_bytes(),
         }
     }
 
@@ -1340,6 +1338,24 @@ impl QuantMethod for GgufRawMatMul {
 impl QuantizedSerde for GgufRawMatMul {
     fn name(&self) -> &'static str {
         "gguf-raw"
+    }
+    // MXFP4 (the layers a device without MXFP4Layer's kernels runs) writes MXFP4Layer's own UQFF
+    fn isq_serde_supported(&self) -> bool {
+        self.w.file_type() == GgufType::Mxfp4
+    }
+    fn uqff_type(&self) -> Option<IsqType> {
+        self.isq_serde_supported().then_some(IsqType::MXFP4)
+    }
+    fn serialize_uqff(&self, prefix: &str, ty: IsqType) -> Result<Vec<crate::UqffTensor>> {
+        if !self.isq_serde_supported() || self.scale.is_some() || self.expert_scales.is_some() {
+            inference_tensor::bail!("`gguf-raw` does not support UQFF serialization for {ty}.");
+        }
+        let layer = crate::MXFP4Layer::from_gguf_blocks(
+            &self.w.bytes()?,
+            self.w.shape().dims(),
+            self.b.clone(),
+        )?;
+        layer.serialize_uqff(prefix, ty)
     }
 }
 

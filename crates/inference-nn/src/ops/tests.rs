@@ -3369,6 +3369,89 @@ fn vulkan_fp8_checkpoint_linears_keep_e4m3() -> inference_tensor::Result<()> {
     Ok(())
 }
 
+// MXFP4 from ISQ on Vulkan runs as GGUF blocks on the device, matches the CPU's MXFP4 layer, writes the same UQFF
+// bytes, and that UQFF loads back on Vulkan to the same output
+#[test]
+fn vulkan_isq_mxfp4_runs_on_the_device_and_round_trips_uqff() -> inference_tensor::Result<()> {
+    use inference_quant::{IsqType, QuantizeOntoGuard, Shard, UqffReader};
+    use std::sync::atomic::AtomicUsize;
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    const ROWS: usize = 48;
+    const COLS: usize = 256;
+    const PREFIX: &str = "layer";
+    // the device's matvec takes its activations as q8_1 int8 blocks, the CPU layer's as they are
+    const TOLERANCE: f32 = 1e-2;
+    let cpu = Device::Cpu;
+    let values = (0..ROWS * COLS)
+        .map(|i| ((i * 2_654_435_761) % 1009) as f32 / 504.5 - 1.0)
+        .collect::<Vec<_>>();
+    let dense = Tensor::from_vec(values, (ROWS, COLS), &cpu)?;
+    let isq = |device: &Device| {
+        Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
+            Linear::new(dense.to_device(device)?, None),
+        ))?)
+        .apply_isq(
+            Some(IsqType::MXFP4),
+            device.clone(),
+            &AtomicUsize::new(0),
+            None,
+            QuantizeOntoGuard::new(),
+        )
+    };
+    let (on_cpu, on_vk) = (isq(&cpu)?, isq(&vk)?);
+    assert_eq!(on_vk.name(), "gguf-raw");
+    let x = Tensor::from_vec(
+        (0..3 * COLS)
+            .map(|i| ((i * 40_503) % 97) as f32 / 48.5 - 1.0)
+            .collect(),
+        (3, COLS),
+        &cpu,
+    )?;
+    let want = on_cpu.forward(&x)?;
+    let close = |label: &str, got: &Tensor| -> inference_tensor::Result<()> {
+        let got = got.to_device(&cpu)?;
+        let peak = want.abs()?.max_all()?.to_scalar::<f32>()?;
+        let error = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()? / peak;
+        assert!(error < TOLERANCE, "{label}: {error}");
+        Ok(())
+    };
+    #[cfg(feature = "vulkan")]
+    let count = inference_tensor::vulkan::count_dispatches();
+    close("isq on vulkan", &on_vk.forward(&x.to_device(&vk)?)?)?;
+    #[cfg(feature = "vulkan")]
+    assert!(
+        count
+            .counts()
+            .iter()
+            .any(|(name, _)| name.contains("mxfp4")),
+        "no MXFP4 kernel ran: {:?}",
+        count.counts()
+    );
+    let (cpu_uqff, vk_uqff) = (
+        on_cpu.serialize_uqff(PREFIX, IsqType::MXFP4)?,
+        on_vk.serialize_uqff(PREFIX, IsqType::MXFP4)?,
+    );
+    assert_eq!(cpu_uqff.len(), vk_uqff.len());
+    for (a, b) in cpu_uqff.iter().zip(&vk_uqff) {
+        use safetensors::View;
+        assert_eq!((a.name(), a.shape()), (b.name(), b.shape()));
+        assert_eq!(a.data(), b.data(), "{} differs", a.name());
+    }
+    let mut tensors = inference_quant::uqff_version_tensors();
+    tensors.extend(vk_uqff);
+    let file = tempfile::Builder::new().suffix(".uqff").tempfile()?;
+    safetensors::serialize_to_file(tensors.iter().map(|t| (t.name(), t)), None, file.path())
+        .map_err(inference_tensor::Error::wrap)?;
+    let reader = UqffReader::open(&[file.path().to_path_buf()])?;
+    let loaded = reader
+        .load_linear(PREFIX, &vk, Shard::default())?
+        .expect("the layer is in the file");
+    assert_eq!(loaded.name(), "gguf-raw");
+    close("uqff on vulkan", &loaded.forward(&x.to_device(&vk)?)?)
+}
+
 // AFQ checkpoint linears at every width dequantize on Vulkan to the CPU's exact values in each model dtype (the 3- and
 // 6-bit codes straddling words), and their forward matches the CPU's with the activations in that dtype
 #[test]
