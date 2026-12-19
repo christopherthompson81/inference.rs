@@ -566,13 +566,16 @@ const MIXED_PROMPT_LEN: usize = 8;
 const MIXED_LOGPROB_TOLERANCE: f32 = 0.06;
 
 // Greedy traces agree until they first pick different tokens, and only where those tokens were near-ties: a long BF16
-// trace on random weights meets ties, and one rounding apart then sends the rest elsewhere
+// trace on random weights meets ties, and one rounding apart then sends the rest elsewhere (to a stop token, maybe)
 fn agree_until_a_tie(a: &[(u32, f32)], b: &[(u32, f32)], tolerance: f32) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .find(|(x, y)| x.0 != y.0 || (x.1 - y.1).abs() >= tolerance)
-            .is_none_or(|(x, y)| (x.1 - y.1).abs() < tolerance)
+    match a
+        .iter()
+        .zip(b)
+        .find(|(x, y)| x.0 != y.0 || (x.1 - y.1).abs() >= tolerance)
+    {
+        Some((x, y)) => (x.1 - y.1).abs() < tolerance,
+        None => a.len() == b.len(),
+    }
 }
 
 fn long_prompt_request() -> RequestBuilder {
