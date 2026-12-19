@@ -5,15 +5,20 @@ use inference_nn::loaders::MultimodalLoaderType;
 
 use super::multimodal_binding_utils::{
     TensorInventory, bind_required, bind_required_linear, bind_required_linears,
-    bind_required_with, validate_architecture, validate_projector,
+    bind_required_with, projector_type, validate_architecture, validate_projector,
 };
 
 const FAMILY: &str = "Muse-Glimmer";
+pub const PROJECTOR: &str = "muse-glimmer";
+// 1.5's projector: 1.0's graph, its video pooled further
+pub const PROJECTOR_1_5: &str = "muse-glimmer-1.5";
 pub const COLLAPSED_TEMPORAL_CONFIG_KEY: &str = "_inference_muse_glimmer_gguf_collapsed_temporal";
 
 pub fn build_muse_glimmer_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
     validate_architecture(archive, "muse-glimmer")?;
-    validate_projector(archive, "muse-glimmer")?;
+    if projector_type(archive)? != Some(PROJECTOR_1_5) {
+        validate_projector(archive, PROJECTOR)?;
+    }
     build_muse_glimmer_bindings_from_inventory(&TensorInventory::from_archive(archive))
 }
 

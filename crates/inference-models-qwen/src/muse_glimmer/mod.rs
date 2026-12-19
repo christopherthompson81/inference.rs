@@ -24,6 +24,7 @@ use crate::{
 
 pub mod config;
 pub mod inputs_processor;
+mod speculative;
 pub mod text;
 pub mod vision;
 
@@ -307,7 +308,6 @@ pub struct MuseGlimmerSpecificArgs {
     pub packed_layout: Option<PackedMultimodalLayout>,
 }
 
-impl crate::speculative::SpeculativeTargetMixin for MuseGlimmerModel {}
 impl crate::model::BlockDiffusionMixin for MuseGlimmerModel {}
 
 impl MultimodalModel for MuseGlimmerModel {
