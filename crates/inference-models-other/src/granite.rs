@@ -47,6 +47,9 @@ use crate::{
 use inference_drafters::dflash::DFlashLoadTarget;
 use inference_drafters::host::{DrafterAttach, DrafterTarget, ExternalDrafter};
 
+// a plain KV cache's sequence dim, (batch, heads, seq, head_dim)
+const KV_SEQ_DIM: usize = 2;
+
 // the Mamba dt clamp without a configured one (transformers' `time_step_limit` default)
 const NO_DT_LIMIT: [f64; 2] = [0.0, f64::MAX];
 
@@ -3597,6 +3600,163 @@ impl PastKvLenCache for GraniteHybridCache {
     }
 }
 
+// block `load.layer_idx` as the layout names it; `paged` the device its attention pages on, if it pages
+fn load_block(
+    vb_m: &ShardedVarBuilder,
+    layout: &HybridLayout,
+    load: BlockLoad<'_>,
+    rotary_emb: Option<Arc<RotaryEmbedding>>,
+    paged: Option<&Device>,
+) -> Result<DecoderLayer> {
+    let mixer = layout.blocks[load.layer_idx].mixer.clone();
+    if mixer == GraniteLayerType::Mamba {
+        return Ok(DecoderLayer::Mamba(MambaBlock::load(vb_m, layout, load)?));
+    }
+    let paged_attn = paged
+        .map(|device| PagedAttention::new(load.cfg.head_dim(), device, None))
+        .transpose()?;
+    Ok(if mixer == GraniteLayerType::Parallel {
+        DecoderLayer::Parallel(ParallelBlock::load(
+            vb_m, layout, load, rotary_emb, paged_attn,
+        )?)
+    } else {
+        DecoderLayer::Attention(Block::load(vb_m, layout, load, rotary_emb, paged_attn)?)
+    })
+}
+
+// what rebuilds one block on a device of a converter's choosing, from the model's checkpoint or another of it
+struct BlockRebuild {
+    cfg: Config,
+    layout: HybridLayout,
+    vb_m: ShardedVarBuilder,
+    is_gptx: bool,
+    dtype: DType,
+    // the final norm on the device a streamed run's states are on
+    device_norm: Mutex<Option<RmsNorm>>,
+}
+
+impl BlockRebuild {
+    // block `layer_idx` on `device` from `vb_m`, with the modules it added to its tracker taken back out of it
+    fn block(
+        &self,
+        layer_idx: usize,
+        device: &Device,
+        vb_m: &ShardedVarBuilder,
+    ) -> Result<StreamedBlock> {
+        let mapper = crate::device_map::DummyDeviceMapper::new(device.clone());
+        let vb_m = vb_m.clone().set_device(device.clone());
+        let comm = mapper.get_comm_for(layer_idx)?;
+        let rotary_emb = self
+            .cfg
+            .layer_rope_theta(layer_idx)
+            .map(|theta| {
+                RotaryEmbedding::new(
+                    theta,
+                    self.cfg.head_dim(),
+                    self.cfg.max_position_embeddings,
+                    device,
+                    self.is_gptx,
+                    self.dtype,
+                )
+                .map(Arc::new)
+            })
+            .transpose()?;
+        let before = vb_m.tracker().get().len();
+        let block = load_block(
+            &vb_m,
+            &self.layout,
+            BlockLoad {
+                cfg: &self.cfg,
+                mapper: &mapper,
+                layer_idx,
+                loading_isq: false,
+                comm: &comm,
+            },
+            rotary_emb,
+            None,
+        )?;
+        let modules = vb_m.tracker().get().split_off(before);
+        Ok(StreamedBlock {
+            block,
+            cfg: self.cfg.clone(),
+            modules,
+        })
+    }
+
+    // the checkpoint layers (`layers.N`) block `block` reads its weights from
+    fn checkpoint_layers(&self, block: usize) -> Vec<usize> {
+        let Some(b) = self.layout.blocks.get(block) else {
+            return Vec::new();
+        };
+        let mut layers = [
+            Some(b.names.mixer.as_str()),
+            b.names.mamba.as_deref(),
+            b.names.ffn.as_ref().map(|ffn| ffn.module.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|name| {
+            name.strip_prefix("layers.")
+                .and_then(|rest| rest.split('.').next())
+                .and_then(|n| n.parse::<usize>().ok())
+        })
+        .collect::<Vec<_>>();
+        layers.dedup();
+        layers
+    }
+}
+
+// one block a streamed run built: run alone over whole sequences, from no state and no cache
+struct StreamedBlock {
+    block: DecoderLayer,
+    cfg: Config,
+    modules: Vec<inference_quant::TrackedModule>,
+}
+
+impl crate::model::StreamedLayer for StreamedBlock {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let (batch, tokens) = (xs.dim(0)?, xs.dim(1)?);
+        match &self.block {
+            DecoderLayer::Mamba(block) => {
+                let mut cache = create_mamba_cache(batch, &self.cfg, xs.dtype(), xs.device())?;
+                block.forward(
+                    block.input(xs)?,
+                    &mut cache,
+                    RecurrentBatchKind::Prefill,
+                    None,
+                )
+            }
+            DecoderLayer::Attention(block) => {
+                let ids = Tensor::zeros((batch, tokens), DType::U32, xs.device())?;
+                let mask = CausalMasker.make_causal_mask(
+                    &ids,
+                    &crate::layers::masker::NotACache,
+                    xs.dtype(),
+                    &CausalMaskConfig::default(),
+                )?;
+                let mask = DeviceMappedMask::from_single(mask).get(xs.device());
+                let (offsets, context_lens, position_ids) = (
+                    vec![0; batch],
+                    vec![(0, tokens); batch],
+                    vec![tokens; batch],
+                );
+                let flash = crate::attention::FlashParams::empty(true);
+                let mut ctx =
+                    ModelForwardContext::new(&offsets, &context_lens, &position_ids, None, &flash);
+                let mut kv_cache = KvCache::new_normal(KV_SEQ_DIM, tokens, tokens);
+                block.forward(xs, &mask, &mut kv_cache, &mut ctx, 0)
+            }
+            DecoderLayer::Parallel(_) => {
+                inference_tensor::bail!("a parallel attention and Mamba block does not stream")
+            }
+        }
+    }
+
+    fn modules(&self) -> &[inference_quant::TrackedModule] {
+        &self.modules
+    }
+}
+
 pub struct GraniteMoeHybrid {
     wte: Arc<dyn QuantMethod>,
     layout: HybridLayout,
@@ -3623,6 +3783,7 @@ pub struct GraniteMoeHybrid {
     // one sequence's conv and SSM state over the Mamba layers
     recurrent_state_bytes: usize,
     mtp: Option<MtpHead<GraniteMtpBlock>>,
+    rebuild: BlockRebuild,
     // the last verify step's Mamba layers, which a commit replays over the rows it keeps
     mamba_replay: Mutex<Vec<MambaReplay>>,
     // an external drafter (DFlash, DSpark), the layers whose outputs it reads, and the head it drafts with
@@ -3785,11 +3946,11 @@ impl GraniteMoeHybrid {
             num_mamba
         );
 
-        // Build layers based on layer_types
-        let num_blocks = layer_types.len();
-        let mut layers = Vec::with_capacity(num_blocks);
+        // a converter streaming the model rebuilds each block on its device, so the host load builds none
+        let streamed = crate::decoder::layers_streamed();
+        let mut layers = Vec::with_capacity(layer_types.len());
         for i in NiceProgressBar::<_, 'b'>(
-            0..layer_types.len(),
+            0..if streamed { 0 } else { layer_types.len() },
             "Loading repeating layers",
             &normal_loading_metadata.multi_progress,
         ) {
@@ -3797,46 +3958,35 @@ impl GraniteMoeHybrid {
                 .device_for(i, false)
                 .unwrap_or(&normal_loading_metadata.real_device);
             let comm = mapper.get_comm_for(i)?;
-            let load = BlockLoad {
-                cfg,
-                mapper: &*mapper,
-                layer_idx: i,
-                loading_isq: normal_loading_metadata.loading_isq,
-                comm: &comm,
-            };
-
-            let layer = match &layer_types[i] {
-                GraniteLayerType::Attention
-                | GraniteLayerType::SlidingAttention
-                | GraniteLayerType::Parallel => {
-                    let rotary_emb = cfg.layer_rope_theta(i).map(|theta| {
-                        ropes
-                            .get(&(device.location(), theta.to_bits()))
-                            .expect("No RoPE for device location!")
-                            .clone()
-                    });
-                    let paged_attn = match &attention_mechanism {
-                        AttentionImplementation::Eager => None,
-                        AttentionImplementation::PagedAttention => {
-                            Some(PagedAttention::new(head_dim, device, None)?)
-                        }
-                    };
-                    if layer_types[i] == GraniteLayerType::Parallel {
-                        DecoderLayer::Parallel(ParallelBlock::load(
-                            &vb_m, &layout, load, rotary_emb, paged_attn,
-                        )?)
-                    } else {
-                        DecoderLayer::Attention(Block::load(
-                            &vb_m, &layout, load, rotary_emb, paged_attn,
-                        )?)
-                    }
-                }
-                GraniteLayerType::Mamba => {
-                    DecoderLayer::Mamba(MambaBlock::load(&vb_m, &layout, load)?)
-                }
-            };
-            layers.push(layer);
+            let rotary_emb = cfg.layer_rope_theta(i).map(|theta| {
+                ropes
+                    .get(&(device.location(), theta.to_bits()))
+                    .expect("No RoPE for device location!")
+                    .clone()
+            });
+            let paged = matches!(attention_mechanism, AttentionImplementation::PagedAttention);
+            layers.push(load_block(
+                &vb_m,
+                &layout,
+                BlockLoad {
+                    cfg,
+                    mapper: &*mapper,
+                    layer_idx: i,
+                    loading_isq: normal_loading_metadata.loading_isq,
+                    comm: &comm,
+                },
+                rotary_emb,
+                paged.then_some(device),
+            )?);
         }
+        let rebuild = BlockRebuild {
+            cfg: cfg.clone(),
+            layout: layout.clone(),
+            vb_m: vb_m.clone(),
+            is_gptx,
+            dtype,
+            device_norm: Mutex::new(None),
+        };
 
         // a parallel block pages its attention at its own index; its recurrent state is a slot after the stack's
         let (slot_types, recurrent_slots) = cache_slots(&layer_types);
@@ -3909,6 +4059,7 @@ impl GraniteMoeHybrid {
 
         Ok(Self {
             layout,
+            rebuild,
             sliding_window: has_sliding.then_some(cfg.sliding_window).flatten(),
             has_sinks,
             recurrent_state_bytes,
@@ -3985,7 +4136,7 @@ impl GraniteMoeHybrid {
                 "an MTP head beside parallel attention and Mamba blocks is not supported"
             );
         }
-        let kv_layer_idx = self.layers.len();
+        let kv_layer_idx = self.layer_types.len();
         let mut layout = self.layout.clone();
         layout.blocks.push(mtp.block.clone());
         let comm = self.mapper.get_comm_for(kv_layer_idx)?;
@@ -4888,6 +5039,10 @@ impl NormalModel for GraniteMoeHybrid {
     fn device(&self) -> &Device {
         &self.device
     }
+    // the streamed runners read the head's logits as they are, so a model that scales them does not stream
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        (self.logits_scaling == 1.0).then_some(self as &dyn crate::model::LayerStream)
+    }
     fn max_seq_len(&self) -> usize {
         self.max_seq_len
     }
@@ -4938,6 +5093,72 @@ impl NormalModel for GraniteMoeHybrid {
                 self.device.location(),
                 self.cfg.k_head_dim,
             )
+    }
+}
+
+impl crate::model::LayerStream for GraniteMoeHybrid {
+    fn num_layers(&self) -> usize {
+        self.layer_types.len()
+    }
+
+    fn embed(&self, ids: &Tensor) -> Result<Tensor> {
+        GraniteMoeHybrid::embed(self, ids)
+    }
+
+    fn build_layer(
+        &self,
+        layer: usize,
+        device: &Device,
+    ) -> Result<Box<dyn crate::model::StreamedLayer>> {
+        Ok(Box::new(self.rebuild.block(
+            layer,
+            device,
+            &self.rebuild.vb_m,
+        )?))
+    }
+
+    fn build_layer_from(
+        &self,
+        layer: usize,
+        device: &Device,
+        weights: &ShardedVarBuilder,
+    ) -> Result<Box<dyn crate::model::StreamedLayer>> {
+        Ok(Box::new(self.rebuild.block(
+            layer,
+            device,
+            &weights.pp(self.rebuild.vb_m.prefix()),
+        )?))
+    }
+
+    fn checkpoint_layers(&self, layer: usize) -> Vec<usize> {
+        self.rebuild.checkpoint_layers(layer)
+    }
+
+    fn final_norm(&self, xs: &Tensor) -> Result<Tensor> {
+        if self.device.same_device(xs.device()) {
+            return self.ln_f.forward(xs);
+        }
+        // streamed states stay on their device rather than crossing to a host load's norm
+        let mut norm = self
+            .rebuild
+            .device_norm
+            .lock()
+            .expect("device norm poisoned");
+        if norm.is_none() {
+            *norm = Some(RmsNorm::new(
+                self.rebuild.cfg.hidden_size,
+                self.rebuild.cfg.rms_norm_eps,
+                self.rebuild
+                    .vb_m
+                    .pp(self.layout.final_norm)
+                    .set_device(xs.device().clone()),
+            )?);
+        }
+        norm.as_ref().expect("built above").forward(xs)
+    }
+
+    fn head(&self) -> Arc<dyn QuantMethod> {
+        self.lm_head.clone()
     }
 }
 

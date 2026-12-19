@@ -98,6 +98,24 @@ fn gguf_layer_of(name: &str) -> Option<usize> {
 }
 
 // each layer's tensor bytes in the source shards (safetensors or GGUF), as runs with near neighbours merged
+// the file runs streamed layer `layer` reads, taken out of `ranges`
+fn take_ranges(
+    ranges: &mut BTreeMap<usize, Vec<Run>>,
+    stream: &dyn inference_nn::model::LayerStream,
+    layer: usize,
+) -> Option<Vec<Run>> {
+    if layer >= stream.num_layers() {
+        return None;
+    }
+    let runs = stream
+        .checkpoint_layers(layer)
+        .iter()
+        .filter_map(|l| ranges.remove(l))
+        .flatten()
+        .collect::<Vec<_>>();
+    (!runs.is_empty()).then_some(runs)
+}
+
 fn layer_ranges(weights: &[PathBuf]) -> Result<BTreeMap<usize, Vec<Run>>> {
     use std::io::Read;
     let mut layers: BTreeMap<usize, Vec<Run>> = BTreeMap::new();
@@ -573,7 +591,7 @@ fn write_streamed(
             let _span = profile::span("stream.read_wait", None);
             let _ = reading.join();
         }
-        ahead = ranges.remove(&(layer_idx + 1)).map(prefetch);
+        ahead = take_ranges(&mut ranges, stream, layer_idx + 1).map(prefetch);
         let span = profile::span("stream.build", Some(&gpu));
         let layer = stream.build_layer(layer_idx, &gpu)?;
         drop(span);
@@ -1097,7 +1115,7 @@ fn run_streamed(
                 let _span = profile::span("stream.read_wait", None);
                 let _ = reading.join();
             }
-            ahead = ranges.remove(&(layer_idx + read_offset)).map(prefetch);
+            ahead = take_ranges(&mut ranges, stream, layer_idx + read_offset).map(prefetch);
             let span = profile::span("stream.build", Some(&gpu));
             let layer = match next.take() {
                 Some(building) => building

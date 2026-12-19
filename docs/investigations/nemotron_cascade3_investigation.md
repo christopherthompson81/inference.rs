@@ -42,3 +42,38 @@ then the same with `--pa-context-len 32768`.
 
 **Implies:** an engine-wide over-estimate for every ISQ load (~19% at 4-bit, ~88% at Q8_0), not a Cascade-3 issue.
 GGUF loads size from their files, so the recipe work does not hit it. No existing issue.
+
+## Run 3 - 2026-12-18 22:16
+
+**Question:** can we write the BF16 KL-divergence base (WikiText test, 512-token chunks, 40 of them) from the native
+GGUF (PR #1435's converter; llama.cpp's BF16 conversion deleted)?
+
+**Commands:** `inference quantize kld -m Cascade-3-BF16-native.gguf --kld-base bf16-wiki-c512-ch40.kld --text
+wiki.test.raw` from the GGUF's directory.
+
+**Findings:**
+- First try: "Could not find `` on Hugging Face". A bare GGUF filename's parent is `""`, which `quantize kld` passed on
+  as the model ID. Fixed as the run path already does it (an empty parent is `.`).
+- Second try ran on the CPU (~6 cores, 75 GB RSS, GPU idle) and logged "Collecting Hessians for 164 layers ... (29
+  tokens) in 46 pass(es)". The streamed base writer only fires when the model implements `LayerStream`; Nemotron-H
+  (the bespoke `granite` hybrid) did not, so the job file was read as 29 tokens of calibration text and the run wrote
+  100 GB of Hessians into a directory named like the base. Stopped and deleted.
+- The container was not the problem: a GGUF loads through the same normal loader with its tensors bound to HF names,
+  and the streamed runners read either container.
+
+**Changes:**
+- `LayerStream` for the granite hybrid model (Nemotron-H, Granite 4 hybrids): each block rebuilt on the GPU from the
+  checkpoint or another checkpoint of it, run alone over whole sequences (Mamba from zero state, attention over a fresh
+  cache); the host load builds no blocks while streaming. A model whose logits are scaled (Granite's
+  `logits_scaling`) does not stream, since the runners read the head's logits as they are. Parallel blocks (Falcon-H1)
+  bail.
+- `LayerStream::checkpoint_layers`: a granite block holds two checkpoint layers (a mixer and the MoE after it), so the
+  read-ahead takes the block's checkpoint layers, not its index.
+- A base job or base handed to a model that cannot stream now fails, naming `--resident`, instead of collecting
+  Hessians over the job file.
+- `GgufModelBuilder::with_hessians_out` (the SDK could not stream from a GGUF).
+- Tests (CUDA): the tiny Nemotron-H's F32 base streamed from the checkpoint and from its converted GGUF scores against
+  the host model at mean KLD ~7.6e-6 (tolerance 2e-5); with the streamed Mamba blocks' output scaled 1.01 it reads
+  8.2e-5, so the test sees a 1% error. A first tolerance of 1e-4 passed that break.
+
+**Implies:** rerun the base streamed.

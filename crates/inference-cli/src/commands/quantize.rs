@@ -452,6 +452,7 @@ fn bf16_model(model_id: String, streamed: Option<(PathBuf, PathBuf)>) -> ModelSe
             tok_model_id: None,
             quantized_model_id: gguf
                 .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
                 .map_or_else(|| ".".into(), |p| p.display().to_string()),
             quantized_filename: shards
                 .iter()
