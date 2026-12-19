@@ -58,15 +58,49 @@ const CUDA_FREE_FLOOR_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const CUDA_WARM_CACHE_DIVISOR: usize = 128;
 const CUDA_WARM_CACHE_MIN_BYTES: usize = 256 * 1024 * 1024;
 const CUDA_WARM_CACHE_MAX_BYTES: usize = 1024 * 1024 * 1024;
-// the memory a Vulkan iGPU's KV cache leaves for activations: its buffer pool holds a recorded step's temporaries
-// until the step's fence, more than CUDA's stream-ordered frees do (a discrete GPU's arena reuses any freed range)
+// cold-start fallback reserve for a Vulkan iGPU before any activations have been measured
 const VULKAN_ACTIVATION_RESERVE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const VULKAN_RESERVE_ALIGN_BYTES: usize = 64 * 1024 * 1024;
+const VULKAN_ARENA_BLOCK_BYTES: usize = 512 * 1024 * 1024;
 
-/// The device memory a cache leaves for later use on `device` when `reserved` is asked: at least a Vulkan iGPU's
-/// activation reserve there.
-pub fn device_reservation_bytes(device: &Device, reserved: usize) -> usize {
-    if device.is_vulkan() && !inference_tensor::vulkan::is_discrete(device) {
+fn vulkan_activation_reserve_bytes(
+    is_discrete: bool,
+    measured_hwm: usize,
+    reserved: usize,
+) -> usize {
+    if measured_hwm > 0 {
+        let with_headroom = measured_hwm
+            .saturating_add(measured_hwm / 8)
+            .next_multiple_of(VULKAN_RESERVE_ALIGN_BYTES);
+        reserved.max(with_headroom)
+    } else if !is_discrete {
         reserved.max(VULKAN_ACTIVATION_RESERVE_BYTES)
+    } else {
+        reserved
+    }
+}
+
+fn planned_vulkan_arena_cap(
+    available: usize,
+    total: usize,
+    kv_bytes: usize,
+    reserved_bytes: usize,
+) -> usize {
+    let headroom = cuda_free_floor_bytes(total);
+    let max_budget = available.saturating_sub(kv_bytes).saturating_sub(headroom);
+    let target = reserved_bytes
+        .max(VULKAN_ARENA_BLOCK_BYTES)
+        .next_multiple_of(VULKAN_ARENA_BLOCK_BYTES);
+    target.min(max_budget).max(VULKAN_ARENA_BLOCK_BYTES)
+}
+
+/// The device memory a cache leaves for later use on `device` when `reserved` is asked: uses the measured Vulkan
+/// activation high-water mark when available, falling back to [`VULKAN_ACTIVATION_RESERVE_BYTES`] on a cold-start iGPU.
+pub fn device_reservation_bytes(device: &Device, reserved: usize) -> usize {
+    if device.is_vulkan() {
+        let is_discrete = inference_tensor::vulkan::is_discrete(device);
+        let measured = inference_tensor::vulkan::activation_high_water_bytes(device);
+        vulkan_activation_reserve_bytes(is_discrete, measured, reserved)
     } else {
         reserved
     }
@@ -114,8 +148,33 @@ pub fn block_aligned_sliding_window_start(
 mod tests {
     use super::{
         MemoryGpuConfig, PagedAttentionConfig, PagedCacheType, block_aligned_sliding_window_start,
-        fit_post_load_cache_budget,
+        fit_post_load_cache_budget, planned_vulkan_arena_cap, vulkan_activation_reserve_bytes,
     };
+
+    #[test]
+    fn vulkan_measured_reserve_and_arena_cap_respect_headroom() {
+        const MIB: usize = 1024 * 1024;
+        // cold-start iGPU falls back to 2 GiB; discrete keeps requested reserve
+        assert_eq!(
+            vulkan_activation_reserve_bytes(false, 0, 512 * MIB),
+            2048 * MIB
+        );
+        assert_eq!(
+            vulkan_activation_reserve_bytes(true, 0, 512 * MIB),
+            512 * MIB
+        );
+        // measured high-water mark adds 12.5% headroom aligned to 64 MiB
+        assert_eq!(
+            vulkan_activation_reserve_bytes(false, 1024 * MIB, 512 * MIB),
+            1152 * MIB
+        );
+        // arena cap stays within planned activation budget and leaves CUDA-equivalent free floor
+        let cap = planned_vulkan_arena_cap(8192 * MIB, 24576 * MIB, 4096 * MIB, 2000 * MIB);
+        assert_eq!(cap, 2048 * MIB);
+        // when remaining headroom after KV + free floor is tighter, cap clamps to it (min 1 block)
+        let tight = planned_vulkan_arena_cap(4096 * MIB, 24576 * MIB, 3072 * MIB, 2000 * MIB);
+        assert_eq!(tight, 512 * MIB);
+    }
 
     #[test]
     fn sliding_window_retains_prior_window_and_whole_query() {
@@ -947,6 +1006,15 @@ pub fn calculate_cache_config(
                 .saturating_sub(future_reserved_bytes)
                 / SIZE_IN_MB;
             mem_gpu_mb = fit_post_load_cache_budget(mem_gpu, mem_gpu_mb, available_mb)?;
+            if device.is_vulkan() && inference_tensor::vulkan::is_discrete(device) {
+                let cap = planned_vulkan_arena_cap(
+                    memory.available(),
+                    memory.total(),
+                    mem_gpu_mb.saturating_mul(SIZE_IN_MB),
+                    future_reserved_bytes,
+                );
+                inference_tensor::vulkan::set_arena_cap(device, cap);
+            }
         }
         min_mem_gpu = min_mem_gpu.min(mem_gpu_mb);
     }

@@ -6,6 +6,189 @@ use ash::vk;
 
 use crate::{Device, Error, Result};
 
+/// Set to `"1"` (stderr) or a file path to print a Vulkan memory diagnostic report on device drop:
+/// live/idle bytes by class, phase high-water marks, room waits by stream/size, arena fragmentation, and largest
+/// buffer allocation sites.
+pub const MEMORY_ENV: &str = "VULKAN_KIT_MEMORY";
+/// Optional cap (in MiB) on total device memory blocks the arena opens.
+pub const ARENA_CAP_ENV: &str = "VULKAN_KIT_ARENA_CAP_MB";
+
+const LARGE_ALLOC_MIN_BYTES: u64 = 4 << 20;
+const LARGE_ALLOC_MAX_KEPT: usize = 12;
+const BACKTRACE_FRAMES: usize = 6;
+
+pub(crate) fn memory_report_target() -> Option<&'static std::ffi::OsStr> {
+    static TARGET: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    TARGET
+        .get_or_init(|| std::env::var_os(MEMORY_ENV))
+        .as_deref()
+}
+
+pub(crate) fn initial_arena_cap() -> u64 {
+    std::env::var(ARENA_CAP_ENV)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map_or(u64::MAX, |mb| mb.saturating_mul(1 << 20))
+}
+
+#[derive(Clone, Debug)]
+pub struct LargeAllocation {
+    pub bytes: u64,
+    pub pooled: bool,
+    pub phase: &'static str,
+    pub site: String,
+}
+
+#[derive(Default)]
+pub(crate) struct MemoryDiagnostics {
+    pub(crate) phase_high_water: std::collections::BTreeMap<&'static str, u64>,
+    pub(crate) room_waits: HashMap<(usize, u64), u64>,
+    pub(crate) large_allocs: Vec<LargeAllocation>,
+}
+
+impl MemoryDiagnostics {
+    pub(crate) fn note_phase_bytes(&mut self, phase: &'static str, bytes: u64) {
+        let entry = self.phase_high_water.entry(phase).or_insert(0);
+        if bytes > *entry {
+            *entry = bytes;
+        }
+    }
+
+    pub(crate) fn note_room_wait(&mut self, stream: usize, capacity: u64) {
+        *self.room_waits.entry((stream, capacity)).or_insert(0) += 1;
+    }
+
+    pub(crate) fn note_large_alloc(&mut self, bytes: u64, pooled: bool, phase: &'static str) {
+        if bytes < LARGE_ALLOC_MIN_BYTES {
+            return;
+        }
+        let min_kept = self.large_allocs.iter().map(|a| a.bytes).min().unwrap_or(0);
+        if self.large_allocs.len() >= LARGE_ALLOC_MAX_KEPT && bytes <= min_kept {
+            return;
+        }
+        let trace = std::backtrace::Backtrace::force_capture().to_string();
+        let site = compact_backtrace(&trace);
+        self.large_allocs.push(LargeAllocation {
+            bytes,
+            pooled,
+            phase,
+            site,
+        });
+        self.large_allocs
+            .sort_by_key(|a| std::cmp::Reverse(a.bytes));
+        self.large_allocs.truncate(LARGE_ALLOC_MAX_KEPT);
+    }
+}
+
+fn compact_backtrace(raw: &str) -> String {
+    let frames: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with("at ")
+                && !line.contains("vulkan_kernel_kit::memory::")
+                && !line.contains("std::backtrace::")
+        })
+        .take(BACKTRACE_FRAMES)
+        .collect();
+    if frames.is_empty() {
+        "<no frames>".to_string()
+    } else {
+        frames.join(" <- ")
+    }
+}
+
+/// Snapshot of Vulkan device memory, pool classes, arena fragmentation, room waits, and large allocation sites.
+#[derive(Clone, Debug)]
+pub struct MemoryReport {
+    pub device_held_bytes: u64,
+    pub device_free_bytes: u64,
+    pub pooled_live_bytes: u64,
+    pub pooled_high_water_bytes: u64,
+    pub arena_cap_bytes: u64,
+    pub arena: crate::arena::ArenaStats,
+    pub pool_device_idle_bytes: u64,
+    pub pool_host_idle_bytes: u64,
+    /// `(device_local, class_bytes, count, total_bytes)` sorted by `total_bytes` descending.
+    pub pool_classes: Vec<(bool, u64, usize, u64)>,
+    pub phase_high_water: Vec<(&'static str, u64)>,
+    /// `(stream, requested_capacity_bytes, waits)` sorted by waits descending.
+    pub room_waits: Vec<(usize, u64, u64)>,
+    pub large_allocs: Vec<LargeAllocation>,
+}
+
+impl std::fmt::Display for MemoryReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+        let cap = if self.arena_cap_bytes == u64::MAX {
+            "uncapped".to_string()
+        } else {
+            format!("{:.1} MiB", mib(self.arena_cap_bytes))
+        };
+        writeln!(
+            f,
+            "vulkan memory report: device held {:.1} MiB, free {:.1} MiB, pooled live {:.1} MiB, pooled HWM {:.1} MiB, arena cap {cap}",
+            mib(self.device_held_bytes),
+            mib(self.device_free_bytes),
+            mib(self.pooled_live_bytes),
+            mib(self.pooled_high_water_bytes),
+        )?;
+        writeln!(
+            f,
+            "  arena: {} blocks, {:.1} MiB total, {:.1} MiB free across {} ranges (largest {:.1} MiB, {:.1}% fragmented)",
+            self.arena.blocks,
+            mib(self.arena.total_bytes),
+            mib(self.arena.free_bytes),
+            self.arena.free_ranges,
+            mib(self.arena.largest_free),
+            100.0 * self.arena.fragmentation(),
+        )?;
+        writeln!(
+            f,
+            "  pool idle: device {:.1} MiB, host {:.1} MiB ({} classes)",
+            mib(self.pool_device_idle_bytes),
+            mib(self.pool_host_idle_bytes),
+            self.pool_classes.len(),
+        )?;
+        for &(local, class, count, total) in self.pool_classes.iter().take(10) {
+            let where_at = if local { "dev" } else { "host" };
+            writeln!(
+                f,
+                "    pool [{where_at}] class {:.2} MiB: {count}x ({:.1} MiB)",
+                mib(class),
+                mib(total)
+            )?;
+        }
+        if !self.phase_high_water.is_empty() {
+            writeln!(f, "  phase high-water marks (pooled live):")?;
+            for &(phase, bytes) in &self.phase_high_water {
+                writeln!(f, "    {phase:<20} {:.1} MiB", mib(bytes))?;
+            }
+        }
+        if !self.room_waits.is_empty() {
+            writeln!(f, "  waits for room:")?;
+            for &(stream, size, count) in self.room_waits.iter().take(10) {
+                writeln!(f, "    stream {stream}, {:.2} MiB: {count}x", mib(size))?;
+            }
+        }
+        if !self.large_allocs.is_empty() {
+            writeln!(f, "  largest allocations:")?;
+            for alloc in &self.large_allocs {
+                let kind = if alloc.pooled { "pooled" } else { "exact" };
+                writeln!(
+                    f,
+                    "    {:.1} MiB [{kind}, phase={}]: {}",
+                    mib(alloc.bytes),
+                    alloc.phase,
+                    alloc.site
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A storage binding past this reads zeros, so no buffer here is larger.
 pub const MAX_BINDING_BYTES: u64 = 4 << 30;
 // Buffers up to this size are pooled in classes from the smallest, powers of two up to FINE_CLASS_BYTES and eighths of
@@ -214,6 +397,21 @@ impl BufferPool {
 
     pub(crate) fn device_bytes(&self) -> u64 {
         self.device_bytes
+    }
+
+    pub(crate) fn host_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub(crate) fn class_summary(&self) -> Vec<(bool, u64, usize, u64)> {
+        let mut classes: Vec<(bool, u64, usize, u64)> = self
+            .free
+            .iter()
+            .filter(|(_, entries)| !entries.is_empty())
+            .map(|(&(local, cap), entries)| (local, cap, entries.len(), cap * entries.len() as u64))
+            .collect();
+        classes.sort_by(|a, b| b.3.cmp(&a.3).then(b.1.cmp(&a.1)));
+        classes
     }
 
     /// # Safety
@@ -439,8 +637,11 @@ impl Buffer {
         };
         let mut pooled = take();
         if pooled.is_none() && device_local && !context.unified && capacity <= MAX_POOLED_BYTES {
-            match Self::from_arena(context, len, capacity, &take)? {
-                Ok(made) => return Ok(made),
+            match Self::from_arena(context, len, capacity, stream, &take)? {
+                Ok(made) => {
+                    context.note_pooled_acquire(made.capacity);
+                    return Ok(made);
+                }
                 Err(taken) => pooled = taken,
             }
         }
@@ -456,6 +657,7 @@ impl Buffer {
             if device_local {
                 crate::stream::note_live(buffer, capacity);
             }
+            context.note_pooled_acquire(capacity);
             return Ok(Self {
                 context: context.clone(),
                 buffer,
@@ -471,6 +673,7 @@ impl Buffer {
         if device_local {
             crate::stream::note_live(made.buffer, capacity);
         }
+        context.note_pooled_acquire(made.capacity);
         Ok(made)
     }
 
@@ -482,6 +685,7 @@ impl Buffer {
         context: &Arc<Device>,
         len: usize,
         capacity: u64,
+        stream: usize,
         take: &dyn Fn() -> Option<Arc<Held>>,
     ) -> Result<std::result::Result<Self, Option<Arc<Held>>>> {
         let stale = context
@@ -513,6 +717,7 @@ impl Buffer {
             }
             drop(waiting);
             crate::stream::note_room_wait();
+            context.note_room_wait_detail(stream, capacity);
             if let Some(held) = take() {
                 return Ok(Err(Some(held)));
             }
@@ -556,7 +761,8 @@ impl Buffer {
         let mut place = usable.then(|| arena.carve(range)).flatten();
         if place.is_none() && usable && grow {
             let block = range.max(crate::arena::BLOCK_BYTES);
-            if context.device_free() >= block + ROOM_MARGIN_BYTES {
+            let under_cap = arena.total_bytes().saturating_add(block) <= context.arena_cap();
+            if under_cap && context.device_free() >= block + ROOM_MARGIN_BYTES {
                 let memory_type = memory_type.expect("a usable memory type");
                 let alloc = vk::MemoryAllocateInfo::default()
                     .allocation_size(block)
@@ -608,6 +814,7 @@ impl Buffer {
             usage: Usage::default(),
             captured: AtomicBool::new(false),
         });
+        context.note_large_alloc(capacity, true);
         #[cfg(feature = "bench")]
         crate::record::note_buffer(buffer, capacity);
         Ok(Some(Self {
@@ -744,6 +951,7 @@ impl Buffer {
             });
             #[cfg(feature = "bench")]
             crate::record::note_buffer(buffer, capacity);
+            context.note_large_alloc(capacity, pooled);
             Ok(Self {
                 context: context.clone(),
                 buffer,
@@ -1154,6 +1362,7 @@ impl Drop for Buffer {
             return;
         };
         if self.pooled {
+            self.context.note_pooled_release(self.capacity);
             let refused = self
                 .context
                 .pool
@@ -2040,6 +2249,36 @@ mod tests {
             base + crate::arena::BLOCK_BYTES
         );
         drop((joined, rest));
+        Ok(())
+    }
+
+    #[test]
+    fn memory_report_tracks_high_water_and_arena_cap() -> Result<()> {
+        let context = match Device::new() {
+            Ok(context) => context,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        if context.is_unified() {
+            return Ok(());
+        }
+        // cap the arena to one block so a second block cannot open
+        context.set_arena_cap(crate::arena::BLOCK_BYTES);
+        assert_eq!(context.arena_cap(), crate::arena::BLOCK_BYTES);
+        let a = Buffer::new(&context, 16 << 20)?;
+        let b = Buffer::new(&context, 16 << 20)?;
+        assert!(context.activation_high_water_bytes() >= 32 << 20);
+        assert!(context.arena_bytes() <= crate::arena::BLOCK_BYTES);
+        let report = context.memory_report();
+        assert!(report.pooled_live_bytes >= 32 << 20);
+        assert!(report.pooled_high_water_bytes >= 32 << 20);
+        let text = report.to_string();
+        assert!(text.contains("vulkan memory report:"), "{text}");
+        assert!(text.contains("arena:"), "{text}");
+        drop((a, b));
+        assert_eq!(context.memory_report().pooled_live_bytes, 0);
         Ok(())
     }
 

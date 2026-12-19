@@ -91,6 +91,29 @@ pub fn is_discrete(device: &crate::Device) -> bool {
     }
 }
 
+/// Peak live pooled (activation/scratch) bytes observed on `device` so far (`0` if none or non-Vulkan).
+pub fn activation_high_water_bytes(device: &crate::Device) -> usize {
+    #[cfg(feature = "vulkan")]
+    return device.as_vulkan_device().map_or(0, |d| {
+        d.context().device().activation_high_water_bytes() as usize
+    });
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = device;
+        0
+    }
+}
+
+/// Sets the upper bound (in bytes) on total arena blocks a discrete Vulkan device may open.
+pub fn set_arena_cap(device: &crate::Device, bytes: usize) {
+    #[cfg(feature = "vulkan")]
+    if let Ok(d) = device.as_vulkan_device() {
+        d.context().device().set_arena_cap(bytes as u64);
+    }
+    #[cfg(not(feature = "vulkan"))]
+    let _ = (device, bytes);
+}
+
 /// Whether `device` is a Vulkan GPU with matrix cores (cooperative matrices), which its f32 matmuls round to f16 on
 /// and which take f16 weights in place (an iGPU's prompt matmuls of quantized weights stay off them).
 pub fn has_matrix_cores(device: &crate::Device) -> bool {

@@ -713,7 +713,7 @@ impl Drop for PhaseScope {
     }
 }
 
-fn current_phase() -> Option<&'static str> {
+pub(crate) fn current_phase() -> Option<&'static str> {
     CURRENT_PHASE.with(std::cell::Cell::get)
 }
 

@@ -41,6 +41,27 @@ impl Block {
     }
 }
 
+/// Arena occupancy and fragmentation snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaStats {
+    pub blocks: usize,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub free_ranges: usize,
+    pub largest_free: u64,
+}
+
+impl ArenaStats {
+    /// Share of free bytes unavailable to a single contiguous allocation (`0.0` = unfragmented, `1.0` = fully split).
+    pub fn fragmentation(&self) -> f64 {
+        if self.free_bytes == 0 {
+            0.0
+        } else {
+            1.0 - self.largest_free as f64 / self.free_bytes as f64
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Arena {
     blocks: Vec<Block>,
@@ -96,6 +117,34 @@ impl Arena {
     /// The bytes free inside the blocks.
     pub(crate) fn free_bytes(&self) -> u64 {
         self.blocks.iter().map(Block::free_bytes).sum()
+    }
+
+    /// The total bytes held by all arena blocks.
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.blocks.iter().map(|block| block.size).sum()
+    }
+
+    /// Snapshot of arena blocks, free ranges, and largest contiguous free range.
+    pub(crate) fn stats(&self) -> ArenaStats {
+        let mut total_bytes = 0u64;
+        let mut free_bytes = 0u64;
+        let mut free_ranges = 0usize;
+        let mut largest_free = 0u64;
+        for block in &self.blocks {
+            total_bytes += block.size;
+            free_ranges += block.free.len();
+            for &len in block.free.values() {
+                free_bytes += len;
+                largest_free = largest_free.max(len);
+            }
+        }
+        ArenaStats {
+            blocks: self.blocks.len(),
+            total_bytes,
+            free_bytes,
+            free_ranges,
+            largest_free,
+        }
     }
 
     /// The blocks no range is carved from, out of the arena as `(memory, size)`, for the caller to free.
@@ -163,5 +212,23 @@ mod tests {
         let empty = arena.take_empty();
         assert_eq!(empty.len(), 1);
         assert_ne!(empty[0].0, big.0);
+    }
+
+    #[test]
+    fn arena_stats_report_fragmentation_and_largest_free() {
+        let mut arena = arena(&[512 * MIB]);
+        let a = arena.carve(128 * MIB).unwrap();
+        let _b = arena.carve(128 * MIB).unwrap();
+        let c = arena.carve(128 * MIB).unwrap();
+        let _d = arena.carve(128 * MIB).unwrap();
+        arena.give_back(a.0, a.1, 128 * MIB);
+        arena.give_back(c.0, c.1, 128 * MIB);
+        let stats = arena.stats();
+        assert_eq!(stats.blocks, 1);
+        assert_eq!(stats.total_bytes, 512 * MIB);
+        assert_eq!(stats.free_bytes, 256 * MIB);
+        assert_eq!(stats.free_ranges, 2);
+        assert_eq!(stats.largest_free, 128 * MIB);
+        assert!((stats.fragmentation() - 0.5).abs() < 1e-9);
     }
 }
