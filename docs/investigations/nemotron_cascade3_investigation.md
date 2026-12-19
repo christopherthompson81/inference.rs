@@ -170,3 +170,76 @@ experts? X1 = routed experts IQ4_NL (GPTQ), everything else as stored (BF16 matr
   little.
 
 **Implies:** refine from X1 (non-expert groups start at BF16 and may step down), cap raised to 21.5e9 B.
+
+## Run 9 - 2026-12-18 23:56
+
+**Question:** refine from X1 (spec: experts up/down in three layer bands, ladder iq4_nl/q5_0/q5_1/q8_0; shexp, ssm_in,
+ssm_out, attention, token_embd, output from BF16 down q8_0/q5_1/q5_0), cap 21.5e9 B.
+
+- First try: the embedding and head candidates failed ("this stack does not build its embedding from other
+  weights"): Nemotron-H's stream gained `embed_from` / `head_from`.
+- Second try, round 1: bands b and c of the experts scored dKLD exactly 0 +/- 0. Candidates name checkpoint layers
+  (`blk.N`, 0-51) and the scorer matched them against streamed layers (29 fused blocks), so a candidate was rebuilt
+  at the wrong blocks: late ones never, band a and the dense groups in part. Fixed through `checkpoint_layers`;
+  test `a_late_layer_candidate_scores_as_its_whole_file` (tiny, candidate vs the whole file within 1e-6; with the
+  old match the candidate reads ~1e-7 against ~2.5e-5). Also the pair sort crashed on tied deltas (compared dicts).
+- Round 1's single-group numbers before the fix are void; Run 6's per-group table (whole files) stands.
+
+**Implies:** rerun the refine.
+
+## Run 10 - 2026-12-19 00:04
+
+**Question:** the refine from X1 with the candidate fix (23:56 to 00:04, two rounds).
+
+- Round 1 (X1, 20.96e9 B, 0.04739): every expert band one step up helps (up_a -0.0119 +/- 0.0030, up_c -0.0025,
+  down_c -0.0018, down_b -0.0014, up_b -0.0012, down_a -0.0003 +/- 0.0028); none fits alone. Down a step: output
+  +0.00003 (free), shexp -0.0005 +/- 0.0009, embd +0.0009, ssm_in +0.0017, attn +0.0029, ssm_out +0.0117. Pair taken:
+  up_a=q5_0 + output=q8_0.
+- Round 2 (21.26e9 B, 0.03552, the recipe's own file): the upward moves still help (~0.001-0.003 each) but none
+  fits the remaining 0.24e9 B; downward moves all cost (ssm_out +0.019, embd +0.005, ssm_in +0.003, shexp +0.0017,
+  attn +0.0018). Done.
+- Result R3: experts IQ4_NL but layers 1-17's up at Q5_0, output Q8_0, every other matrix BF16: 21.26e9 B (19.80 GiB),
+  mean KLD 0.0355 (X1 0.0474, R1 0.0628).
+- Early layers' up projections carry most of the expert error (0.012 for 0.64e9 B); ssm_out is the most sensitive
+  dense matrix.
+
+**Implies:** the cap decides the rest; finer bands in the early layers may pay more per byte.
+
+## Run 11 - 2026-12-19 00:15
+
+**Question:** how much context R3 leaves, and what a quantized KV cache costs.
+
+- `serve` with R3 (21.26e9 B) on the 3090, cache fitted to free memory (22.6 GB in use with the desktop): BF16 KV
+  305,792 tokens, q8 575,648, q4 947,040 (model max 1,048,576). Only the 6 attention layers cache K/V (2 KV heads x
+  128): 6 KiB a token in BF16; the 23 Mamba layers hold ~50 MB of state whatever the length.
+- `quantize kld --resident --decode --pa-cache-type T` against the c512 base:
+
+| KV | mean KLD | median | p99 | same top | PPL |
+|---|---|---|---|---|---|
+| BF16 | 0.03593 | 0.01496 | 0.3349 | 91.77 % | 8.8460 |
+| q8 | 0.03791 | 0.01598 | 0.3429 | 91.54 % | 8.8527 |
+| f8e4m3 | 0.06769 | 0.03071 | 0.6134 | 88.76 % | 8.8838 |
+| q4 (layer 3 at q8) | 0.22069 | 0.10713 | 1.7713 | 80.12 % | 9.6411 |
+| q3 (layer 3 at q8) | 0.40964 | 0.22478 | 2.9097 | 73.34 % | 11.1591 |
+
+- (Resident BF16-KV decode 0.0359 vs the streamed 0.0355: the decode path's own cost is ~0.0004.)
+- q8 costs +0.002; q4 and q3 are far off what they cost Qwen. Monotonic, so likely this model (6 attention layers do
+  all the position lookups) rather than a broken kernel; not ruled out.
+
+**Implies:** q8 (576K). Check q8 at long context, where cache error compounds, before calling it.
+
+## Run 12 - 2026-12-19 00:26
+
+**Question:** does q8 KV's cost grow with context? A BF16 base of WikiText in 8 chunks of 8192 (16384 ran out of
+memory: a chunk's logits over the 131K vocab are 8.6 GB in f32), then R3 `--resident --decode` through each cache.
+
+| KV | mean KLD | median | p99 | same top | PPL (base 7.4222) |
+|---|---|---|---|---|---|
+| BF16 | 0.02260 | 0.01029 | 0.1966 | 93.40 % | 7.4715 |
+| q8 | 0.02387 | 0.01091 | 0.2003 | 93.10 % | 7.4898 |
+
+- q8 adds 0.0013 (6 %) at 8K, as it added 0.002 (5.5 %) at 512: no growth with context.
+- R3's own KLD is lower over long chunks (0.0226 vs 0.0359): the late positions of a long chunk lean on context more
+  than on the weights' rounding.
+
+**Implies:** R3 with a q8 KV cache: 575,648 tokens on the 3090 for ~0.024-0.038 KLD.
