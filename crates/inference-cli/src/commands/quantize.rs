@@ -521,6 +521,16 @@ async fn run_kld_resident(options: KldOptions, global: GlobalOptions) -> Result<
     if let ModelSelected::GGUF { dtype, .. } | ModelSelected::Run { dtype, .. } = &mut model {
         *dtype = options.dtype;
     }
+    // a multimodal-only architecture (Muse Glimmer) loads with the projector published beside its file
+    if let ModelSelected::GGUF {
+        mmproj_selection,
+        tok_model_id,
+        ..
+    } = &mut model
+    {
+        *mmproj_selection = inference_api::engine::MmprojSelection::Any;
+        *tok_model_id = options.tok_model_id.clone();
+    }
     let model = resolve_model_source(model, &global.token_source, false, QuantPolicy::GgufInput)
         .await?
         .model;

@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 use inference_quant::{
     ColumnParallelLayer, QuantMethod, ReplicatedLayer, RowParallelLayer, ShardedVarBuilder, softcap,
 };
-use inference_tensor::{D, DType, Device, Module, Result, Tensor};
+use inference_tensor::{DType, Device, Module, Result, Tensor};
 
 use super::config::{TextAttentionType, TextConfig};
 use super::speculative::SpecState;
@@ -16,17 +16,21 @@ use crate::{
     device_map::{DeviceMappedMask, DeviceMapper},
     kv_cache::{EitherCache, KvCache, NormalCache, NormalCacheType},
     layers::{
-        CausalMaskConfig, CausalMasker, Mlp, RotaryEmbedding, Sdpa, embedding_with_legacy_tied_uqff,
+        CausalMaskConfig, CausalMasker, GemmaRmsNorm, Mlp, RotaryEmbedding, Sdpa,
+        embedding_with_legacy_tied_uqff,
     },
     model::{IsqModel, ModelForwardContext, NormalLoadingMetadata},
+    ops::rms_norm,
     paged_attention::{AttentionImplementation, ModelConfigMetadata, PagedAttention},
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
 };
 
+// transformers' norms in f32; the fused kernel the model runs computes the same in f32 and rounds once
+#[cfg(test)]
 fn rms_norm_f32(xs: &Tensor, weight: Option<(&Tensor, bool)>, eps: f64) -> Result<Tensor> {
     let dtype = xs.dtype();
     let xs = xs.to_dtype(DType::F32)?;
-    let variance = xs.sqr()?.mean_keepdim(D::Minus1)?;
+    let variance = xs.sqr()?.mean_keepdim(inference_tensor::D::Minus1)?;
     let inv_rms = (&variance + eps)?.recip()?.sqrt()?;
     let mut xs = xs.broadcast_mul(&inv_rms)?;
     if let Some((weight, centered)) = weight {
@@ -40,8 +44,13 @@ fn rms_norm_f32(xs: &Tensor, weight: Option<(&Tensor, bool)>, eps: f64) -> Resul
     xs.to_dtype(dtype)
 }
 
-fn normalize_input_embeddings(xs: &Tensor, eps: f64) -> Result<Tensor> {
-    rms_norm_f32(xs, None, eps)
+// a weightless norm through the fused kernel: its weight is all ones
+fn unit_rms_norm(xs: &Tensor, unit: &Tensor, eps: f64) -> Result<Tensor> {
+    if unit.device().same_device(xs.device()) {
+        rms_norm(xs, unit, eps as f32)
+    } else {
+        rms_norm(xs, &unit.to_device(xs.device())?, eps as f32)
+    }
 }
 
 fn transform_output_logits(logits: &Tensor, multiplier: f64, softcap_value: f64) -> Result<Tensor> {
@@ -53,15 +62,13 @@ fn transform_output_logits(logits: &Tensor, multiplier: f64, softcap_value: f64)
 struct MuseRmsNorm {
     weight: Tensor,
     eps: f64,
-    centered: bool,
 }
 
 impl MuseRmsNorm {
-    fn new(size: usize, eps: f64, centered: bool, vb: ShardedVarBuilder) -> Result<Self> {
+    fn new(size: usize, eps: f64, vb: ShardedVarBuilder) -> Result<Self> {
         Ok(Self {
             weight: vb.get(size, "weight")?,
             eps,
-            centered,
         })
     }
 
@@ -72,7 +79,7 @@ impl MuseRmsNorm {
 
 impl Module for MuseRmsNorm {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        rms_norm_f32(xs, Some((&self.weight, self.centered)), self.eps)
+        rms_norm(xs, &self.weight, self.eps as f32)
     }
 }
 
@@ -119,6 +126,7 @@ struct Attention {
     head_dim: usize,
     qk_scale_factor: f64,
     qk_norm_eps: f64,
+    qk_unit: Tensor,
     rotary_emb: Option<Arc<RotaryEmbedding>>,
     paged_attn: Option<PagedAttention>,
     sdpa_params: SdpaParams,
@@ -140,6 +148,7 @@ impl Attention {
         vb: ShardedVarBuilder,
         paged_attn: Option<PagedAttention>,
         comm: &Arc<inference_quant::Comm>,
+        qk_unit: Tensor,
     ) -> Result<Self> {
         let hidden_size = cfg.hidden_size;
         let query_size = cfg.num_attention_heads * cfg.head_dim;
@@ -201,6 +210,7 @@ impl Attention {
             head_dim: cfg.head_dim,
             qk_scale_factor: cfg.qk_scale_factor,
             qk_norm_eps: cfg.rms_norm_eps,
+            qk_unit,
             rotary_emb,
             paged_attn,
             sdpa_params: SdpaParams {
@@ -251,8 +261,8 @@ impl Attention {
             )
         };
 
-        q = (rms_norm_f32(&q, None, self.qk_norm_eps)? * self.qk_scale_factor)?;
-        k = rms_norm_f32(&k, None, self.qk_norm_eps)?;
+        q = (unit_rms_norm(&q, &self.qk_unit, self.qk_norm_eps)? * self.qk_scale_factor)?;
+        k = unit_rms_norm(&k, &self.qk_unit, self.qk_norm_eps)?;
         if let Some(rotary_emb) = &self.rotary_emb {
             let positions = positions.as_ref().ok_or_else(|| {
                 inference_tensor::Error::msg("missing Muse-Glimmer RoPE positions")
@@ -325,10 +335,10 @@ impl Attention {
 struct DecoderLayer {
     self_attn: Attention,
     mlp: Box<dyn MlpLayer>,
-    input_layernorm: MuseRmsNorm,
-    post_attention_layernorm: MuseRmsNorm,
-    pre_feedforward_layernorm: MuseRmsNorm,
-    post_feedforward_layernorm: MuseRmsNorm,
+    input_layernorm: GemmaRmsNorm,
+    post_attention_layernorm: GemmaRmsNorm,
+    pre_feedforward_layernorm: GemmaRmsNorm,
+    post_feedforward_layernorm: GemmaRmsNorm,
 }
 
 struct DecoderLayerLoad<'a> {
@@ -356,6 +366,9 @@ impl DecoderLayer {
             layer_type,
             comm,
         } = args;
+        // the norms' builder sits on the layer's device even while ISQ loads the projections on the host
+        let norm_vb = mapper.set_device(layer_idx, vb.clone(), false);
+        let qk_unit = Tensor::ones(cfg.head_dim, norm_vb.dtype(), norm_vb.device())?;
         let self_attn = Attention::new(
             rotary_emb,
             cfg,
@@ -363,6 +376,7 @@ impl DecoderLayer {
             mapper.set_device(layer_idx, vb.pp("self_attn"), loading_isq),
             paged_attn,
             comm,
+            qk_unit,
         )?;
         let mlp = Mlp::new(
             mapper.set_device(layer_idx, vb.pp("mlp"), loading_isq),
@@ -373,10 +387,9 @@ impl DecoderLayer {
             comm,
         )?;
         let norm = |name: &str, eps| {
-            MuseRmsNorm::new(
+            GemmaRmsNorm::new(
                 cfg.hidden_size,
                 eps,
-                true,
                 mapper.set_device(layer_idx, vb.pp(name), false),
             )
         };
@@ -396,23 +409,22 @@ impl DecoderLayer {
         kv_cache: &mut KvCache,
         args: AttentionForward<'_>,
     ) -> Result<Tensor> {
-        let residual = xs;
-        let xs = self.input_layernorm.forward(xs)?;
-        let xs = self.self_attn.forward(&xs, kv_cache, args)?;
-        let xs = self.post_attention_layernorm.forward(&xs)?;
-        let xs = (residual + xs)?;
-
-        let residual = &xs;
-        let xs = self.pre_feedforward_layernorm.forward(&xs)?;
+        let attn = self
+            .self_attn
+            .forward(&self.input_layernorm.forward(xs)?, kv_cache, args)?;
+        let (residual, xs) = self
+            .post_attention_layernorm
+            .forward_residual_then_rms_norm(&attn, xs, &self.pre_feedforward_layernorm)?;
         let xs = self.mlp.forward(&xs)?;
-        let xs = self.post_feedforward_layernorm.forward(&xs)?;
-        residual + xs
+        self.post_feedforward_layernorm
+            .forward_residual(&xs, &residual)
     }
 }
 
 pub(super) struct TextModel {
     pub(super) embed_tokens: Arc<dyn QuantMethod>,
     norm: MuseRmsNorm,
+    embed_unit: Tensor,
     layers: Vec<DecoderLayer>,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
     pub(super) lm_head: Arc<dyn QuantMethod>,
@@ -515,9 +527,9 @@ impl TextModel {
         let norm = MuseRmsNorm::new(
             cfg.hidden_size,
             cfg.rms_norm_eps,
-            false,
             mapper.set_nm_device(vb_m.pp("norm"), false),
         )?;
+        let embed_unit = Tensor::ones(cfg.hidden_size, norm.weight.dtype(), norm.weight.device())?;
         let lm_head = if cfg.tie_word_embeddings {
             embed_tokens.clone()
         } else {
@@ -538,6 +550,7 @@ impl TextModel {
         Ok(Self {
             embed_tokens,
             norm,
+            embed_unit,
             layers,
             lm_head,
             cache: EitherCache::Normal(NormalCache::from_types(cache_types)),
@@ -555,8 +568,9 @@ impl TextModel {
     }
 
     pub(super) fn embed_tokens(&self, input_ids: &Tensor) -> Result<Tensor> {
-        normalize_input_embeddings(
+        unit_rms_norm(
             &self.embed_tokens.embedding_forward(input_ids, self.dtype)?,
+            &self.embed_unit,
             self.norm.eps,
         )
     }
@@ -719,6 +733,33 @@ impl AnyMoeBaseModelMixin for TextModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fused_norms_match_the_f32_reference() -> Result<()> {
+        let xs = Tensor::new(&[[1f32, -2., 3., -4.], [0.5, 0.25, -8., 2.]], &Device::Cpu)?;
+        let weight = Tensor::new(&[0.25f32, -0.5, 1., -0.75], &Device::Cpu)?;
+        let eps = 1e-5;
+        let unit = Tensor::ones(4, DType::F32, &Device::Cpu)?;
+        let centered = (&weight + 1.0)?;
+        for (fused, reference) in [
+            (
+                unit_rms_norm(&xs, &unit, eps)?,
+                rms_norm_f32(&xs, None, eps)?,
+            ),
+            (
+                rms_norm(&xs, &centered, eps as f32)?,
+                rms_norm_f32(&xs, Some((&weight, true)), eps)?,
+            ),
+            (
+                rms_norm(&xs, &weight, eps as f32)?,
+                rms_norm_f32(&xs, Some((&weight, false)), eps)?,
+            ),
+        ] {
+            let diff = (fused - reference)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(diff < 1e-6, "{diff}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn rms_norm_fixtures_match_transformers_ordering() -> Result<()> {
