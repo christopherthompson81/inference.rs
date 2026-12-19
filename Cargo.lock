@@ -2507,6 +2507,7 @@ dependencies = [
  "metrics-util",
  "rand 0.9.4",
  "rand_distr",
+ "regex",
  "schemars",
  "serde",
  "serde_json",

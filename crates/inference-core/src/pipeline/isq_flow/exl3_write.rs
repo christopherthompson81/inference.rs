@@ -1290,10 +1290,15 @@ fn run_streamed(
                     dir.join(format!("layer{layer_idx}.safetensors")),
                 )?;
             }
+            // a candidate names checkpoint layers (`blk.N`), which a streamed layer may fuse several of
+            let read = stream.checkpoint_layers(layer_idx);
+            let replaces = |candidate: &inference_nn::decoder::StreamCandidate| {
+                read.iter().any(|l| candidate.layers.contains(l))
+            };
             // each candidate replacing this layer builds on a thread while the one before it runs
             let mut builds = candidates
                 .iter()
-                .filter(|candidate| candidate.layers.contains(&layer_idx))
+                .filter(|candidate| replaces(candidate))
                 .map(|candidate| {
                     let gpu = &gpu;
                     let isq = inference_quant::get_immediate_isq();
@@ -1307,7 +1312,7 @@ fn run_streamed(
                 .collect::<std::collections::VecDeque<_>>();
             let mut building = builds.pop_front().map(|build| scope.spawn(build));
             for (candidate, own_states) in candidates.iter().zip(&mut candidate_states) {
-                let replaced = candidate.layers.contains(&layer_idx);
+                let replaced = replaces(candidate);
                 let input = match own_states.take() {
                     Some(own) => own,
                     None if replaced => before.clone().context("the states before the layer")?,

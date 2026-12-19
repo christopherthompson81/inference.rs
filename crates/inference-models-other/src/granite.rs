@@ -3629,6 +3629,7 @@ struct BlockRebuild {
     cfg: Config,
     layout: HybridLayout,
     vb_m: ShardedVarBuilder,
+    head_prefix: String,
     is_gptx: bool,
     dtype: DType,
     // the final norm on the device a streamed run's states are on
@@ -3854,6 +3855,7 @@ impl GraniteMoeHybrid {
         }
         let mapper = normal_loading_metadata.mapper;
         let dtype = vb_m.dtype();
+        let vb_lm_head_prefix = vb_lm_head.prefix();
 
         let wte = embedding_with_legacy_tied_uqff(
             cfg.vocab_size,
@@ -3983,6 +3985,7 @@ impl GraniteMoeHybrid {
             cfg: cfg.clone(),
             layout: layout.clone(),
             vb_m: vb_m.clone(),
+            head_prefix: vb_lm_head_prefix,
             is_gptx,
             dtype,
             device_norm: Mutex::new(None),
@@ -5132,6 +5135,48 @@ impl crate::model::LayerStream for GraniteMoeHybrid {
 
     fn checkpoint_layers(&self, layer: usize) -> Vec<usize> {
         self.rebuild.checkpoint_layers(layer)
+    }
+
+    fn embed_from(&self, ids: &[Tensor], weights: &ShardedVarBuilder) -> Result<Vec<Tensor>> {
+        let cfg = &self.rebuild.cfg;
+        let wte = embedding_with_legacy_tied_uqff(
+            cfg.vocab_size,
+            cfg.hidden_size,
+            weights
+                .pp(self.rebuild.vb_m.prefix())
+                .pp(self.layout.embeddings),
+            cfg.tie_word_embeddings
+                .then(|| weights.pp(&self.rebuild.head_prefix)),
+            &cfg.quantization_config,
+        )?;
+        ids.iter()
+            .map(|ids| self.scale_embeddings(wte.embedding_forward(ids, self.dtype)?))
+            .collect()
+    }
+
+    fn head_from(
+        &self,
+        device: &Device,
+        weights: &ShardedVarBuilder,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        let cfg = &self.rebuild.cfg;
+        let vb = weights.clone().set_device(device.clone());
+        if cfg.tie_word_embeddings {
+            return embedding_with_legacy_tied_uqff(
+                cfg.vocab_size,
+                cfg.hidden_size,
+                vb.pp(self.rebuild.vb_m.prefix()).pp(self.layout.embeddings),
+                Some(vb.pp(&self.rebuild.head_prefix)),
+                &cfg.quantization_config,
+            );
+        }
+        ReplicatedLayer::new(
+            cfg.hidden_size,
+            cfg.vocab_size,
+            &cfg.quantization_config,
+            false,
+            vb.pp(&self.rebuild.head_prefix),
+        )
     }
 
     fn final_norm(&self, xs: &Tensor) -> Result<Tensor> {

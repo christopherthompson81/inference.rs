@@ -64,6 +64,13 @@ const WEIGHT_STD: f32 = 0.2;
 const WEIGHT_SEED: u64 = 0x6e65_6d6f;
 const MAX_LEN: usize = 6;
 const CONVERTED_GGUF: &str = "converted.gguf";
+// the streamed scorer's candidate overlays and per-run score report (as quant_sweep.py sets them)
+const STREAM_CANDIDATES_ENV: &str = "INFERENCE_STREAM_CANDIDATES";
+const STREAM_SCORES_OUT_ENV: &str = "INFERENCE_STREAM_SCORES_OUT";
+// the second MoE layer's experts, which the streamed stack fuses into its third block
+const LATE_EXPERTS: &str = r"^blk\.4\.ffn_up_exps\.weight$";
+// a candidate scored over the model and the same tensors written into a file of their own agree to f32 noise
+const CANDIDATE_TOLERANCE: f64 = 1e-6;
 // llama.cpp's pre-tokenizer for a tokenizer it has no hash for
 const DEFAULT_PRE_TOKENIZER: &str = "default";
 // long enough to cross the Mamba blocks' convolution window a few times
@@ -1069,6 +1076,106 @@ async fn streamed_base_matches_the_host_model(from_gguf: bool) -> anyhow::Result
         mean < STREAMED_KLD_TOLERANCE,
         "the streamed base sits {mean} from the host model"
     );
+    Ok(())
+}
+
+// a candidate overlay replacing a late checkpoint layer scores as a whole file holding it: the streamed blocks fuse
+// several checkpoint layers, and a candidate names the checkpoint's
+#[tokio::test]
+async fn a_late_layer_candidate_scores_as_its_whole_file() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let checkpoint = checkpoint_with(Shape::BASE)?;
+    let dir = tempfile::tempdir()?;
+    let path = checkpoint.path().to_string_lossy().to_string();
+    let write =
+        |name: &str, plan: &inference_quant::requantize::RequantizePlan| -> anyhow::Result<()> {
+            let source = inference_gguf::hf_convert::HfGgufSource::open(
+                checkpoint.path(),
+                &inference_gguf::hf_convert::ConvertOptions {
+                    outtype: Some(inference_gguf::hf_convert::FloatType::F32),
+                    tokenizer_pre: Some(DEFAULT_PRE_TOKENIZER.to_string()),
+                },
+            )?;
+            inference_quant::requantize::requantize_source(
+                &source,
+                &dir.path().join(name),
+                plan,
+                |_, _, _| {},
+            )?;
+            Ok(())
+        };
+    let late = regex::Regex::new(LATE_EXPERTS)?;
+    let quantized = inference_quant::requantize::RequantizePlan {
+        rules: vec![(late.clone(), inference_quant::GgufType::Q8_0)],
+        ..float_plan()
+    };
+    write(CONVERTED_GGUF, &float_plan())?;
+    write("whole.gguf", &quantized)?;
+    write(
+        "overlay.gguf",
+        &inference_quant::requantize::RequantizePlan {
+            only: Some(late),
+            ..quantized
+        },
+    )?;
+    let text = dir.path().join("text.txt");
+    std::fs::write(&text, STREAM_TEXT.repeat(STREAM_TEXT_REPEATS))?;
+    let job = dir.path().join("job");
+    inference_nn::logits_reference::KldBaseJob {
+        text,
+        n_ctx: STREAM_CTX,
+        chunks: STREAM_CHUNKS,
+    }
+    .write(&job)?;
+    let base = dir.path().join("base.kld");
+    let stream = |gguf: &str, calibration: std::path::PathBuf, out: std::path::PathBuf| {
+        GgufModelBuilder::new(dir.path().to_string_lossy(), vec![gguf.to_string()])
+            .with_tok_model_id(&path)
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+            .with_calibration_file(calibration)
+            .with_hessians_out(out)
+            .build()
+    };
+    stream(CONVERTED_GGUF, job, base.clone()).await?;
+    let scores = |name: &str| -> anyhow::Result<Vec<Vec<f64>>> {
+        let report: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(name))?)?;
+        report
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("no runs in {name}"))?
+            .iter()
+            .map(|run| {
+                serde_json::from_value::<Vec<f64>>(run["chunk_klds"].clone()).map_err(Into::into)
+            })
+            .collect()
+    };
+    // SAFETY: this test's process reads them only in the loads below
+    unsafe {
+        std::env::set_var(STREAM_CANDIDATES_ENV, dir.path().join("overlay.gguf"));
+        std::env::set_var(STREAM_SCORES_OUT_ENV, dir.path().join("candidates.json"));
+    }
+    stream(CONVERTED_GGUF, base.clone(), dir.path().join("scratch-a")).await?;
+    // SAFETY: as above
+    unsafe {
+        std::env::remove_var(STREAM_CANDIDATES_ENV);
+        std::env::set_var(STREAM_SCORES_OUT_ENV, dir.path().join("whole.json"));
+    }
+    stream("whole.gguf", base, dir.path().join("scratch-b")).await?;
+    let (candidates, whole) = (scores("candidates.json")?, scores("whole.json")?);
+    let (candidate, whole) = (&candidates[1], &whole[0]);
+    anyhow::ensure!(
+        candidate.iter().sum::<f64>() > 0.0,
+        "the candidate scores as the model: {candidate:?}"
+    );
+    for (a, b) in candidate.iter().zip(whole) {
+        anyhow::ensure!(
+            (a - b).abs() < CANDIDATE_TOLERANCE,
+            "the candidate's chunks {candidate:?}, the whole file's {whole:?}"
+        );
+    }
     Ok(())
 }
 

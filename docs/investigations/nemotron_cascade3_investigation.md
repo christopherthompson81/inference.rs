@@ -99,3 +99,74 @@ mixed calibration, 480 chunks of 1025 tokens, ~492K tokens; not the scored text)
 - With it: 3:49, 163 Hessians (5.7 GB), peak 20.0 GB on the device (desktop included), 70 GB host RSS.
 
 **Implies:** recipes next. R1 = routed experts IQ4_XS, other matrices Q8_0 (norms, router, Mamba scalars F32), GPTQ.
+
+## Run 5 - 2026-12-18 22:55
+
+**Question:** R1 (experts IQ4_NL) and R2 (up Q5_0, down IQ4_NL), other matrices Q8_0, GPTQ over the Run 4 Hessians.
+
+- Width probe first: 2688 and 1856 are not multiples of 256, so only 32-value block types fit (Q4_0/1, Q5_0/1,
+  IQ4_NL, Q8_0). IQ4_XS, the K-quants and the ik row-scaled types all refuse the rows.
+- The first R1 ran at ~1400 % CPU, GPU idle: GPTQ's per-column-block encoder had no IQ4_NL kernel on the GPU, so each
+  block went to the CPU quantizer. Added `launch_iq4_nl_encode` (the existing IQ4_NL row kernel's block body, also
+  writing the decoded values GPTQ carries). The GPU/CPU GPTQ tests now include IQ4_NL alone and batched over experts,
+  byte-equal; a wrong decoded value fails them.
+- With it each recipe writes in ~1 min (1:35 including the score):
+
+| recipe | size | mean KLD | median | p99 | same top | PPL |
+|---|---|---|---|---|---|---|
+| R1 | 17.59 GiB | 0.06278 | 0.02514 | 0.6289 | 89.58 % | 8.8731 |
+| R2 | 19.30 GiB | 0.05884 | 0.02373 | 0.5743 | 89.89 % | 8.7879 |
+
+**Implies:** a Q8_0 control, to see the floor.
+
+## Run 6 - 2026-12-18 23:20
+
+**Question:** where is the floor? Everything Q8_0, then one group Q8_0 at a time (the rest BF16), no GPTQ.
+
+- (The machine rebooted during the first try; the all-Q8_0 quantize itself takes ~70 s, GPU-bound.)
+
+| Q8_0 group | mean KLD | median | p99 | same top | PPL |
+|---|---|---|---|---|---|
+| everything | 0.05697 | 0.01938 | 0.6272 | 90.39 % | 8.7570 |
+| routed experts | 0.01626 | 0.00610 | 0.1630 | 94.87 % | 8.7851 |
+| shared experts | 0.01649 | 0.00583 | 0.1930 | 94.70 % | 8.7710 |
+| ssm_in + ssm_out | 0.04516 | 0.01614 | 0.4754 | 91.23 % | 8.7781 |
+| attention q/k/v/o | 0.01430 | 0.00642 | 0.1293 | 94.88 % | 8.8099 |
+| token_embd + output | 0.01971 | 0.00649 | 0.2338 | 94.07 % | 8.7844 |
+
+- All-Q8_0 scores about as R1. Attention alone (0.2 % of the weights) costs 0.014: suspicious.
+- The attention Q8_0 tensors against BF16 (gguf-py dequantize): relative RMS 0.55 % each, max abs error at the block
+  scale. The weights are right.
+- Temporary probe: prompt batches through the dequantized weight in F32 instead of MMQ (q8_1 activations): attention
+  only 0.01346 vs 0.01430. Activation rounding is not it.
+
+**Implies:** either the model is this sensitive, or our BF16 path is. llama.cpp's own KLD of the same attention-only
+file against its own BF16 base on the same text decides it.
+
+## Run 7 - 2026-12-18 23:45
+
+**Question:** is ~0.014 for attention-only Q8_0 the model or our scorer? llama.cpp (4d5cff2d5) `llama-perplexity` on
+the same two GGUFs, WikiText-2 test, `-c 512 --chunks 40 -fa on -ot exps=CPU`, its own BF16 base.
+
+- llama.cpp BF16: PPL 8.7821 (base pass), 8.7747 (as the KLD base); ours 8.7949.
+- Attention-only Q8_0 in llama.cpp: mean KLD 0.01101 +/- 0.00028, median 0.00458, p99 0.0940, same top 95.68 %.
+  Ours on the same file: 0.01430 (MMQ), 0.01346 (F32 compute); median 0.00642, same top 94.88 %.
+
+**Implies:** the scorer is broadly right: Cascade-3 is this sensitive, Q8_0 on 0.2 % of the weights costs ~0.011
+in llama.cpp too. Ours reads ~25-30 % higher (median ~40 %); small enough to judge recipes by, worth a look later
+(BF16 path precision vs llama.cpp's, or which positions/text are scored).
+
+## Run 8 - 2026-12-19 00:05
+
+**Question:** does keeping every non-expert matrix in BF16 protect the model better than spending the bytes on the
+experts? X1 = routed experts IQ4_NL (GPTQ), everything else as stored (BF16 matrices, F32 vectors).
+
+- X1: 19.51 GiB, mean KLD 0.04739, median 0.01893, p99 0.4531, same top 91.11 %, PPL 8.8779.
+- Against R1 (same experts, the rest Q8_0) 0.06278 at 17.59 GiB, and R2 (up Q5_0) 0.05884 at 19.30 GiB: the ~2 GiB
+  on the non-expert matrices buys 0.015, where ~1.7 GiB on expert up buys 0.004.
+- Fits Run 6: Q8_0 on any single non-expert group costs 0.014-0.045 alone, out of proportion to its size (attention
+  0.2 % of the weights, 0.014), and the costs are subadditive (sum 0.111, all together 0.057). A greedy sweep that
+  moves one group at a time from all-Q8_0 undervalues this: restoring one group while the others stay rounded gains
+  little.
+
+**Implies:** refine from X1 (non-expert groups start at BF16 and may step down), cap raised to 21.5e9 B.

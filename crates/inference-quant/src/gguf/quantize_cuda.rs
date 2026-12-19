@@ -182,6 +182,10 @@ inference_tensor::kernel_library! {
         /// As `launch_q6_k_encode`, for Q8_0 (`cols` a multiple of 32; no importance).
         fn launch_q8_0_encode(x: *const f32, rows: i64, cols: i32, out: *mut u8, decoded: *mut f32,
             stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        /// As `launch_q6_k_encode`, for IQ4_NL (`cols` a multiple of 32).
+        fn launch_iq4_nl_encode(x: *const f32, importance: *const f32, rows: i64, rows_per_importance: i64,
+            cols: i32, out: *mut u8, decoded: *mut f32,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
     }
 }
 
@@ -452,7 +456,7 @@ pub fn super_block_fixed(
 
 /// Whether [`encode_blocks`] writes `ty` (with an importance where it takes one) on the GPU.
 pub fn blocks_supported(ty: GgufType) -> bool {
-    matches!(ty, GgufType::Q6K | GgufType::Q8_0) || row_block_type(ty).is_some()
+    matches!(ty, GgufType::Q6K | GgufType::Q8_0 | GgufType::Iq4Nl) || row_block_type(ty).is_some()
 }
 
 // a type whose row quantizer encodes each block alone (no row header), with the Candle type that decodes it
@@ -500,6 +504,7 @@ pub fn encode_blocks_on(
     let (block, block_bytes) = match ty {
         GgufType::Q6K => (QK_K, BLOCK_Q6K),
         GgufType::Q8_0 => (Q8_0_BLOCK, BLOCK_Q8_0),
+        GgufType::Iq4Nl => (BLOCK, BLOCK_IQ4_NL),
         _ => inference_tensor::bail!("{ty:?} has no GPU block encoder"),
     };
     if !cols.is_multiple_of(block)
@@ -543,6 +548,24 @@ pub fn encode_blocks_on(
                         cols as i32,
                         lp as *mut i8,
                         sp as *mut f32,
+                        op as *mut u8,
+                        dp as *mut f32,
+                        stream,
+                    )
+                }
+            }
+            GgufType::Iq4Nl => {
+                let w = importance.map(|w| dev.clone_htod(w)).transpose()?;
+                let w_ptr = w.as_ref().map(|w| slice_ptr(w, 0));
+                unsafe {
+                    launch_iq4_nl_encode(
+                        xp as *const f32,
+                        w_ptr
+                            .as_ref()
+                            .map_or(std::ptr::null(), |(p, _)| *p as *const f32),
+                        rows as i64,
+                        rows_per_importance as i64,
+                        cols as i32,
                         op as *mut u8,
                         dp as *mut f32,
                         stream,
