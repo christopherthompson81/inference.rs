@@ -1132,7 +1132,7 @@ const PREFILL_WIDTHS: usize = 3;
 // a build a width and cache type, and each one's softcap twin
 const PREFILL_CM_BUILDS: usize = 2 * PREFILL_WIDTHS * PREFILL_CACHE_TYPES;
 // six prompt builds (three head sizes, f16 and quantized), QSA's two rows builds, the prompt builds' capped twins
-const CM2_PREFILL_BUILDS: usize = 14;
+const CM2_PREFILL_BUILDS: usize = 18;
 // BlockType's variants
 const BLOCK_TYPES: usize = BlockType::IQ3KT as usize + 1;
 // the cm2 kernels' tile (weight rows, and tokens of the prompt matmul), and their K step: a row a whole number of them
@@ -1923,6 +1923,11 @@ impl CoopKernels {
                     shaders::PAGED_PREFILL_CM2_H128_QUANT,
                     "paged_prefill_cm2_h128_quant",
                 ),
+                (shaders::PAGED_PREFILL_CM2_H64, "paged_prefill_cm2_h64"),
+                (
+                    shaders::PAGED_PREFILL_CM2_H64_QUANT,
+                    "paged_prefill_cm2_h64_quant",
+                ),
             ] {
                 specs.push(PipelineSpec::new(
                     spirv,
@@ -1953,6 +1958,14 @@ impl CoopKernels {
                 (
                     shaders::PAGED_PREFILL_CM2_H128_QUANT,
                     "paged_prefill_cm2_h128_quant_capped",
+                ),
+                (
+                    shaders::PAGED_PREFILL_CM2_H64,
+                    "paged_prefill_cm2_h64_capped",
+                ),
+                (
+                    shaders::PAGED_PREFILL_CM2_H64_QUANT,
+                    "paged_prefill_cm2_h64_quant_capped",
                 ),
             ] {
                 specs.push(
@@ -2125,7 +2138,7 @@ impl CoopKernels {
         self.paged_prefill_cm2.is_some()
     }
 
-    /// The cm2 prompt attention for an f16 or quantized cache of `shape` (heads of 128, 256 or 512), its softcap twin
+    /// The cm2 prompt attention for an f16 or quantized cache of `shape` (heads of 64, 128, 256 or 512), its softcap twin
     /// where `capped`, and its (row, head) pairs a workgroup.
     pub(crate) fn paged_prefill_cm2(
         &self,
@@ -2141,14 +2154,27 @@ impl CoopKernels {
             quant_512,
             f16_128,
             quant_128,
+            f16_64,
+            quant_64,
             c_f16,
             c_quant,
             c_f16_512,
             c_quant_512,
             c_f16_128,
             c_quant_128,
+            c_f16_64,
+            c_quant_64,
         ] = self.paged_prefill_cm2.as_ref()?;
-        let [f16, quant, f16_512, quant_512, f16_128, quant_128] = if capped {
+        let [
+            f16,
+            quant,
+            f16_512,
+            quant_512,
+            f16_128,
+            quant_128,
+            f16_64,
+            quant_64,
+        ] = if capped {
             [
                 c_f16,
                 c_quant,
@@ -2156,11 +2182,16 @@ impl CoopKernels {
                 c_quant_512,
                 c_f16_128,
                 c_quant_128,
+                c_f16_64,
+                c_quant_64,
             ]
         } else {
-            [f16, quant, f16_512, quant_512, f16_128, quant_128]
+            [
+                f16, quant, f16_512, quant_512, f16_128, quant_128, f16_64, quant_64,
+            ]
         };
         let (f16, quant, rows) = match shape.head_size {
+            ops::PREFILL_CM2_NARROWEST_HEAD => (f16_64, quant_64, ops::PREFILL_CM2_ROWS),
             ops::PREFILL_CM2_NARROW_HEAD => (f16_128, quant_128, ops::PREFILL_CM2_ROWS),
             ops::PREFILL_CM2_HEAD => (f16, quant, ops::PREFILL_CM2_ROWS),
             ops::PREFILL_CM2_WIDE_HEAD => (f16_512, quant_512, ops::PREFILL_CM2_WIDE_ROWS),
@@ -9876,11 +9907,13 @@ mod tests {
         const REPS: usize = 10;
         // name, query heads, kv heads, head size, block, sliding window
         type Shape = (&'static str, usize, usize, usize, usize, Option<usize>);
-        const SHAPES: [Shape; 4] = [
+        const SHAPES: [Shape; 6] = [
             ("Gemma 4 full", 16, 1, 512, 32, None),
             ("Gemma 4 sliding", 16, 8, 256, 32, Some(1024)),
             ("Qwen4 full", 16, 2, 256, 16, None),
             ("GQA head 128", 32, 8, 128, 16, None),
+            ("gpt-oss full", 64, 8, 64, 32, None),
+            ("gpt-oss sliding", 64, 8, 64, 32, Some(128)),
         ];
         let bench = crate::kit::Bench::new(context.device())?;
         let roofline = bench.roofline()?;

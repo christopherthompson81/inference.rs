@@ -392,3 +392,29 @@ them (`CM2_WIDE_STAGING`). Gemma 4 full now 20 TFLOPS (26% of its bound). Probe:
 **Implies:** keep for h512. The group-1 bidirectional shape (cm2_h512 5,141 us at 2048, Run 8) still loses to eager
 (3,902) after 15%, so `PROMPT_BIDIRECTIONAL_MAX_HEAD` stays 256. Left: overlap of staging with the matrix work, and K/V
 staged by dims halves as CUDA's MMA kernel does.
+
+## Run 13 - 2026-12-18 18:08
+
+**Question (#1422):** gpt-oss's sinks prompt (head 64, 64 query heads over 8) trailed CUDA 4.2x on the KHR build
+`paged_prefill_cm_f16`, the one prompt shape with no cm2 build. Does a 64-wide cm2 build close it?
+
+**Change:** `paged_prefill_cm2_h64` and `_h64_quant` (`CM2_HS 64`, BR 64, softcap twins too): cm2's kernel is generic in
+head width, and sinks apply in `paged_decode_reduce`, which cm2 already ends in. The bounds bench gains gpt-oss's full
+and 128-key sliding attention.
+
+**Raw findings** (`attention_against_its_bounds`, 512 rows, ms):
+
+| shape | build | 4096 | 16384 | 32768 |
+|---|---|---|---|---|
+| gpt-oss full | cm_f16 (master) | 2.60 (12.4 TFLOPS) | 10.35 | 20.95 (13.0) |
+| gpt-oss full | cm2_h64 | 0.85 (37.8) | 3.21 | 6.50 (41.9) |
+| gpt-oss sliding 128 | cm_f16 (master) | 0.29 | 0.29 | 0.29 |
+| gpt-oss sliding 128 | cm2_h64 | 0.17 | 0.17 | 0.17 |
+
+Speed column, `attention_sinks_prompt_head64_q64_kv8_ctx2048`, us bf16 / f16 / f32: master 2,905 / 3,131 / 5,378;
+cm2_h64 1,430 / 1,441 / 1,463 (CUDA 689 / - / -). Other rows level. `every_prompt_attention_build_matches_its_reference`
+and the QSA cases pass (6/6).
+
+**Implies:** head 64 now trails CUDA 2.1x, like head 128 (2.2x). Every 2048-key prompt row spends 10-19% in
+`paged_decode_reduce` and 8-13% in the query copy beside the attention kernel; CUDA's fattn runs neither at that
+context. Next: a direct-output path for prompts whose context needs no KV split.
