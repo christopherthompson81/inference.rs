@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 
 use inference::{
-    ChatRequest, IsqType, ModelDType, PromptInput, PromptLogitsRequest, RequestBuilder,
-    TextMessageRole, TextMessages, TextModelBuilder,
+    ChatRequest, GgufModelBuilder, IsqType, ModelDType, PromptInput, PromptLogitsRequest,
+    RequestBuilder, TextMessageRole, TextMessages, TextModelBuilder,
 };
 use inference_tensor::{DType, Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
@@ -63,6 +63,11 @@ const WEIGHT_STD: f32 = 0.2;
 // (a near-tie in the experts' routing) can put one step past a tolerance
 const WEIGHT_SEED: u64 = 0x6e65_6d6f;
 const MAX_LEN: usize = 6;
+const CONVERTED_GGUF: &str = "converted.gguf";
+// llama.cpp's pre-tokenizer for a tokenizer it has no hash for
+const DEFAULT_PRE_TOKENIZER: &str = "default";
+// long enough to cross the Mamba blocks' convolution window a few times
+const PROMPT_TOKENS: usize = 24;
 const LOGPROB_TOLERANCE: f32 = 1e-4;
 // cuBLAS and the paged attention kernels add up in other orders than the CPU's, and a long prompt's chunked scan
 // multiplies in TF32 (0.0026 from the CPU over 128 states)
@@ -887,6 +892,75 @@ async fn a_long_prompt_scores_on_vulkan_as_on_the_cpu() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+// the checkpoint converted to an F32 GGUF as llama.cpp's converter would (its MTP head folded in, its dense MLP block
+// beside the MoE ones) loads and scores the prompt as the checkpoint does
+async fn converted_gguf_scores_as_its_checkpoint(shape: Shape) -> anyhow::Result<()> {
+    let dir = checkpoint_with(shape)?;
+    let source = inference_gguf::hf_convert::HfGgufSource::open(
+        dir.path(),
+        &inference_gguf::hf_convert::ConvertOptions {
+            outtype: Some(inference_gguf::hf_convert::FloatType::F32),
+            // a tokenizer llama.cpp's pre-tokenizer table does not know; the prompt goes in as tokens
+            tokenizer_pre: Some(DEFAULT_PRE_TOKENIZER.to_string()),
+        },
+    )?;
+    let out = tempfile::tempdir()?;
+    let plan = inference_quant::requantize::RequantizePlan {
+        rules: Vec::new(),
+        imatrix: None,
+        quantizer: inference_quant::requantize::Quantizer::LlamaCpp,
+        reuse: Vec::new(),
+        only: None,
+        gpu: None,
+        hessians: None,
+        hessian_weights_only: false,
+        gptq_damp: inference_quant::requantize::DEFAULT_GPTQ_DAMP,
+        report_hessians: None,
+        checkpoint: None,
+    };
+    inference_quant::requantize::requantize_source(
+        &source,
+        &out.path().join(CONVERTED_GGUF),
+        &plan,
+        |_, _, _| {},
+    )?;
+    let tokens = (0..PROMPT_TOKENS)
+        .map(|t| (t * 7 % VOCAB) as u32)
+        .collect::<Vec<_>>();
+    let checkpoint = TextModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .build()
+        .await?;
+    let expected = scores(&checkpoint, tokens.clone()).await?;
+    drop(checkpoint);
+    let gguf = GgufModelBuilder::new(out.path().to_string_lossy(), vec![CONVERTED_GGUF])
+        .with_tok_model_id(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .build()
+        .await?;
+    let converted = scores(&gguf, tokens).await?;
+    for (i, (a, b)) in expected.iter().zip(&converted).enumerate().skip(1) {
+        let (a, b) = (a.unwrap_or(f32::NAN), b.unwrap_or(f32::NAN));
+        anyhow::ensure!(
+            (a - b).abs() < LOGPROB_TOLERANCE,
+            "token {i}: checkpoint {a}, converted GGUF {b}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_converted_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    converted_gguf_scores_as_its_checkpoint(Shape::BASE).await
+}
+
+#[tokio::test]
+async fn a_converted_latent_moe_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    converted_gguf_scores_as_its_checkpoint(Target::CpuLatent.shape()).await
 }
 
 async fn scores(model: &inference::Model, tokens: Vec<u32>) -> anyhow::Result<Vec<Option<f32>>> {

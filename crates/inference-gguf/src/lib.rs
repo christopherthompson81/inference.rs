@@ -12,6 +12,7 @@ pub mod gemma3n_bindings;
 mod gguf_tokenizer;
 pub mod glm_asr_bindings;
 pub mod granite_multimodal_bindings;
+pub mod hf_convert;
 pub mod idefics3_bindings;
 mod inkling2_bindings;
 mod inkling2_checkpoint;

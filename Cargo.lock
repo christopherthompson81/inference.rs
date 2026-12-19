@@ -2871,6 +2871,7 @@ dependencies = [
  "inference-tensor",
  "rand 0.9.4",
  "serde_json",
+ "sha2",
  "strum 0.28.0",
  "tempfile",
  "tokenizers",

@@ -197,9 +197,10 @@ pub struct ImatrixConvertOptions {
 
 #[derive(Args, Clone)]
 pub struct GgufQuantizeOptions {
-    /// The source `.gguf` (F32, F16 or BF16 tensors). Without one, `--checkpoint` names Inkling 2's own checkpoint and
-    /// the output is recipe C written from it alone (the head and embedding Q6_K, the projections Q8_0, the NVFP4
-    /// experts as stored, the others' gate/up Q6_K and down Q8_0)
+    /// The source `.gguf` (F32, F16 or BF16 tensors). Without one, `--checkpoint` names a Hugging Face checkpoint,
+    /// converted as llama.cpp's `convert_hf_to_gguf.py` converts it (a float GGUF without `--tensor-type`), or Inkling
+    /// 2's own, written as recipe C (the head and embedding Q6_K, the projections Q8_0, the NVFP4 experts as stored, the
+    /// others' gate/up Q6_K and down Q8_0)
     #[arg(short = 'm', long, required_unless_present = "checkpoint")]
     pub model: Option<PathBuf>,
 
@@ -209,18 +210,24 @@ pub struct GgufQuantizeOptions {
 
     /// `<regex>=<type>`, repeatable: the first pattern a tensor's name matches sets its type (`q8_0`, `q6_k`,
     /// `iq4_ks`, ...); tensors none matches are copied as they are
-    #[arg(
-        long = "tensor-type",
-        required_unless_present = "checkpoint",
-        requires = "model"
-    )]
+    #[arg(long = "tensor-type", required_unless_present = "checkpoint")]
     pub tensor_types: Vec<String>,
 
-    /// The checkpoint the GGUF was made from (Inkling 2's own), read in place of its expert stacks: NVFP4 ones written
-    /// as stored, in llama.cpp's NVFP4 blocks with their per-expert `<weight>.scale`, unless a rule names another type;
-    /// those and MXFP8 ones quantized by the rules from their values (the source's own scales for them dropped)
+    /// Without `-m`, the Hugging Face checkpoint to convert. With it, the checkpoint the GGUF was made from (Inkling
+    /// 2's own), read in place of its expert stacks: NVFP4 ones written as stored, in llama.cpp's NVFP4 blocks with
+    /// their per-expert `<weight>.scale`, unless a rule names another type; those and MXFP8 ones quantized by the rules
+    /// from their values (the source's own scales for them dropped)
     #[arg(long)]
     pub checkpoint: Option<PathBuf>,
+
+    /// A converted checkpoint's float type for the tensors no rule quantizes (`f32`, `f16`, `bf16`); the checkpoint's
+    /// own by default, as llama.cpp's `--outtype auto` picks it
+    #[arg(long, value_enum, requires = "checkpoint", conflicts_with = "model")]
+    pub outtype: Option<OuttypeChoice>,
+
+    /// A converted checkpoint's `tokenizer.ggml.pre`, for a tokenizer llama.cpp's pre-tokenizer table does not know
+    #[arg(long, requires = "checkpoint", conflicts_with = "model")]
+    pub tokenizer_pre: Option<String>,
 
     /// llama.cpp's imatrix (`.dat` or `.gguf`), keyed by the source's tensor names
     #[arg(long)]
@@ -257,6 +264,13 @@ pub struct GgufQuantizeOptions {
     /// With `--hessians`, the share of each Hessian's mean diagonal added to it before the feedback (GPTQ's damping)
     #[arg(long, default_value_t = inference_api::gguf_requantize::DEFAULT_GPTQ_DAMP, requires = "hessians")]
     pub gptq_damp: f64,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum OuttypeChoice {
+    F32,
+    F16,
+    Bf16,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]

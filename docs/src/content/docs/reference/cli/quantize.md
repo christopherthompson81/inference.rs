@@ -231,10 +231,12 @@ inference quantize gguf [OPTIONS] --output <OUTPUT_PATH>
 
 | Option | Default | Description |
 |---|---|---|
-| `-m, --model <MODEL>` |  | The source `.gguf` (F32, F16 or BF16 tensors). Without one, `--checkpoint` names Inkling 2's own checkpoint and the output is recipe C written from it alone (the head and embedding Q6_K, the projections Q8_0, the NVFP4 experts as stored, the others' gate/up Q6_K and down Q8_0) |
+| `-m, --model <MODEL>` |  | The source `.gguf` (F32, F16 or BF16 tensors). Without one, `--checkpoint` names a Hugging Face checkpoint, converted as llama.cpp's `convert_hf_to_gguf.py` converts it (a float GGUF without `--tensor-type`), or Inkling 2's own, written as recipe C (the head and embedding Q6_K, the projections Q8_0, the NVFP4 experts as stored, the others' gate/up Q6_K and down Q8_0) |
 | `-o, --output <OUTPUT_PATH>` | required | Output `.gguf` path |
 | `--tensor-type <TENSOR_TYPES>` |  | `<regex>=<type>`, repeatable: the first pattern a tensor's name matches sets its type (`q8_0`, `q6_k`, `iq4_ks`, ...); tensors none matches are copied as they are |
-| `--checkpoint <CHECKPOINT>` |  | The checkpoint the GGUF was made from (Inkling 2's own), read in place of its expert stacks: NVFP4 ones written as stored, in llama.cpp's NVFP4 blocks with their per-expert `<weight>.scale`, unless a rule names another type; those and MXFP8 ones quantized by the rules from their values (the source's own scales for them dropped) |
+| `--checkpoint <CHECKPOINT>` |  | Without `-m`, the Hugging Face checkpoint to convert. With it, the checkpoint the GGUF was made from (Inkling 2's own), read in place of its expert stacks: NVFP4 ones written as stored, in llama.cpp's NVFP4 blocks with their per-expert `<weight>.scale`, unless a rule names another type; those and MXFP8 ones quantized by the rules from their values (the source's own scales for them dropped) |
+| `--outtype <OUTTYPE>` |  | A converted checkpoint's float type for the tensors no rule quantizes (`f32`, `f16`, `bf16`); the checkpoint's own by default, as llama.cpp's `--outtype auto` picks it. Possible values: `f32`, `f16`, `bf16`. |
+| `--tokenizer-pre <TOKENIZER_PRE>` |  | A converted checkpoint's `tokenizer.ggml.pre`, for a tokenizer llama.cpp's pre-tokenizer table does not know |
 | `--imatrix <IMATRIX>` |  | llama.cpp's imatrix (`.dat` or `.gguf`), keyed by the source's tensor names |
 | `--quantizer <QUANTIZER>` | `ik-llama` | Whose quantizer the bytes match: ik_llama.cpp's (the default) searches scales further for most types, for lower error at the same size; llama.cpp's writes its bytes exactly. Possible values: `llama-cpp`, `ik-llama`. |
 | `--reuse <REUSE>` |  | An earlier output from the same source, imatrix and quantizer, repeatable: tensors it holds at their planned type are copied from it rather than quantized again |
