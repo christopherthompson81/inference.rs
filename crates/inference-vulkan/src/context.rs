@@ -36,6 +36,8 @@ pub(crate) struct Quantized {
     pub(crate) s_off: usize,
     // the rows' residuals' blocks follow theirs
     residual: bool,
+    // 0 for row-order q8_1 blocks; column count for tc_layout fragment-order blocks
+    fragment_cols: usize,
 }
 
 /// The 32-value blocks a fused matvec's counters cover: a decode activation's at most.
@@ -240,8 +242,28 @@ impl Context {
                     && q.x_off == x_off
                     && q.values == values
                     && q.residual == residual
+                    && q.fragment_cols == 0
             })
             .map(|q| (q.blocks.clone(), q.s_off))
+    }
+
+    pub(crate) fn find_quantized_fragments(
+        &self,
+        x: &Arc<crate::Buffer>,
+        x_off: usize,
+        values: usize,
+        cols: usize,
+    ) -> Option<Arc<crate::Buffer>> {
+        let cache = self.quantized.lock().expect("quantized cache poisoned");
+        cache
+            .iter()
+            .find(|q| {
+                Arc::ptr_eq(&q.x, x)
+                    && q.x_off == x_off
+                    && q.values == values
+                    && q.fragment_cols == cols
+            })
+            .map(|q| q.blocks.clone())
     }
 
     pub(crate) fn remember_quantized(
@@ -264,6 +286,30 @@ impl Context {
             blocks: blocks.clone(),
             s_off,
             residual,
+            fragment_cols: 0,
+        });
+    }
+
+    pub(crate) fn remember_quantized_fragments(
+        &self,
+        x: &Arc<crate::Buffer>,
+        x_off: usize,
+        values: usize,
+        cols: usize,
+        blocks: &Arc<crate::Buffer>,
+    ) {
+        let mut cache = self.quantized.lock().expect("quantized cache poisoned");
+        if cache.len() >= QUANTIZED_KEPT {
+            cache.remove(0);
+        }
+        cache.push(Quantized {
+            x: x.clone(),
+            x_off,
+            values,
+            blocks: blocks.clone(),
+            s_off: 0,
+            residual: false,
+            fragment_cols: cols,
         });
     }
 }

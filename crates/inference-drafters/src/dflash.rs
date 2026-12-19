@@ -974,7 +974,6 @@ impl CandidateSelector {
     }
 
     // the corrected-score cap the sampling kernel applies (greedy picks keep their order without it)
-    #[cfg(feature = "cuda")]
     fn score_softcap(&self) -> Option<f32> {
         match self.softcap {
             Some(SelectorSoftcap::AfterCorrection(cap)) => Some(cap),
@@ -1277,6 +1276,106 @@ impl CandidateSelector {
         Ok((edges, candidates))
     }
 
+    fn host_sampling_capability(&self, vocab_size: usize) -> std::result::Result<(), String> {
+        if vocab_size != self.vocab_size {
+            return Err(format!(
+                "logits vocabulary {vocab_size} does not match configured vocabulary {}",
+                self.vocab_size
+            ));
+        }
+        if vocab_size == 0 {
+            return Err("the vocabulary is empty".to_string());
+        }
+        if self.top_k == 0 || self.top_k > vocab_size {
+            return Err(format!(
+                "selector top_k={} must be in [1, {vocab_size}] for vocabulary {vocab_size}",
+                self.top_k
+            ));
+        }
+        if let Some((predecessor, successor)) = self.codebooks.get() {
+            for (name, codebook) in [("predecessor", predecessor), ("successor", successor)] {
+                let codebook_vocab = codebook.dims().first().copied();
+                if codebook_vocab != Some(vocab_size) {
+                    return Err(format!(
+                        "{name} codebook vocabulary {codebook_vocab:?} does not match logits vocabulary {vocab_size}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sampling_capability(
+        &self,
+        device: &Device,
+        logits_dtype: DType,
+        vocab_size: usize,
+    ) -> std::result::Result<(), String> {
+        #[cfg(feature = "cuda")]
+        if device.is_cuda() {
+            return self.cuda_capability(true, logits_dtype, vocab_size);
+        }
+        let _ = (device, logits_dtype);
+        self.host_sampling_capability(vocab_size)
+    }
+
+    fn configured_sampling_capability(
+        &self,
+        device: &Device,
+        logits_dtype: DType,
+    ) -> std::result::Result<(), String> {
+        self.sampling_capability(device, logits_dtype, self.vocab_size)
+    }
+
+    /// Gathers each row's top-k logits and the projected hidden / codebook slices needed for host
+    /// candidate scoring in a single device-to-host readback.
+    fn host_candidates(
+        &self,
+        hidden: &Tensor,
+        logits: &Tensor,
+        anchors: &[u32],
+    ) -> Result<HostCandidates> {
+        let (batch, positions, vocab) = logits.dims3()?;
+        let k = self.top_k;
+        let rows = batch * positions;
+        let logits = logits
+            .reshape((rows, vocab))?
+            .to_dtype(DType::F32)?
+            .contiguous()?;
+
+        let (unary, candidates) = topk_rows(&logits, k)?;
+        let hproj = self.project(hidden, rows, positions, DType::F32)?;
+        let (predecessor, successor) = self.codebooks()?;
+        let cand_flat = candidates.iter().flatten().copied().collect::<Vec<u32>>();
+        let cand_ids = Tensor::from_vec(cand_flat.clone(), (rows * k,), logits.device())?;
+        // gather the few candidate rows before upcasting rather than converting the full vocab table
+        let succ = successor.index_select(&cand_ids, 0)?.to_dtype(DType::F32)?;
+        let mut pred_ids = anchors.to_vec();
+        pred_ids.extend_from_slice(&cand_flat);
+        let pred_ids_t = Tensor::from_vec(pred_ids, (batch + rows * k,), logits.device())?;
+        let pred = predecessor
+            .index_select(&pred_ids_t, 0)?
+            .to_dtype(DType::F32)?;
+        let rank = hproj.dim(1)?;
+        let packed = Tensor::cat(
+            &[
+                hproj.flatten_all()?,
+                succ.flatten_all()?,
+                pred.flatten_all()?,
+            ],
+            0,
+        )?
+        .to_vec1::<f32>()?;
+        Ok(HostCandidates {
+            unary,
+            candidates,
+            packed,
+            rank,
+            h_len: rows * rank,
+            s_len: rows * k * rank,
+        })
+    }
+
     /// Greedy path walk over the per-position top-k candidates for every sequence at once; scores
     /// couple each candidate to the chosen predecessor through the low-rank codebooks gated by the
     /// position's hidden state. `hidden` is `[batch, n, hidden]` and `logits` is
@@ -1289,7 +1388,6 @@ impl CandidateSelector {
     ) -> Result<Vec<Vec<u32>>> {
         let (batch, positions, vocab) = logits.dims3()?;
         let k = self.top_k;
-        let rows = batch * positions;
 
         #[cfg(feature = "cuda")]
         if self
@@ -1302,37 +1400,15 @@ impl CandidateSelector {
                 .to_vec2::<u32>();
         }
 
-        let logits = logits
-            .reshape((rows, vocab))?
-            .to_dtype(DType::F32)?
-            .contiguous()?;
-
-        let (unary, candidates) = topk_rows(&logits, k)?;
-        let hproj = self.project(hidden, rows, positions, DType::F32)?;
-        let (predecessor, successor) = self.codebooks()?;
-        let cand_flat = candidates.iter().flatten().copied().collect::<Vec<u32>>();
-        let cand_ids = Tensor::from_vec(cand_flat.clone(), (rows * k,), logits.device())?;
-        let succ = successor.to_dtype(DType::F32)?.index_select(&cand_ids, 0)?;
-        let mut pred_ids = anchors.to_vec();
-        pred_ids.extend_from_slice(&cand_flat);
-        let pred_ids_t = Tensor::from_vec(pred_ids.clone(), (pred_ids.len(),), logits.device())?;
-        let pred = predecessor
-            .to_dtype(DType::F32)?
-            .index_select(&pred_ids_t, 0)?;
-        let rank = hproj.dim(1)?;
-        let packed = Tensor::cat(
-            &[
-                hproj.flatten_all()?,
-                succ.flatten_all()?,
-                pred.flatten_all()?,
-            ],
-            0,
-        )?
-        .to_vec1::<f32>()?;
-        let (h_len, s_len) = (rows * rank, rows * k * rank);
-        let hproj: Vec<&[f32]> = packed[..h_len].chunks(rank).collect();
-        let succ: Vec<&[f32]> = packed[h_len..h_len + s_len].chunks(rank).collect();
-        let pred: Vec<&[f32]> = packed[h_len + s_len..].chunks(rank).collect();
+        let _ = vocab;
+        let host = self.host_candidates(hidden, logits, anchors)?;
+        let hproj: Vec<&[f32]> = host.packed[..host.h_len].chunks(host.rank).collect();
+        let succ: Vec<&[f32]> = host.packed[host.h_len..host.h_len + host.s_len]
+            .chunks(host.rank)
+            .collect();
+        let pred: Vec<&[f32]> = host.packed[host.h_len + host.s_len..]
+            .chunks(host.rank)
+            .collect();
 
         let mut paths = Vec::with_capacity(batch);
         for b in 0..batch {
@@ -1347,22 +1423,152 @@ impl CandidateSelector {
                     let sv = &succ[row * k + cand];
                     let pv = &pred[pred_row];
                     let hv = &hproj[row];
-                    for r in 0..rank {
+                    for r in 0..host.rank {
                         dot += pv[r] * hv[r] * sv[r];
                     }
-                    let score = unary[row][cand] + dot;
+                    let score = host.unary[row][cand] + dot;
                     if score > best {
                         best = score;
                         best_idx = cand;
                     }
                 }
-                path.push(candidates[row][best_idx]);
+                path.push(host.candidates[row][best_idx]);
                 pred_row = batch + row * k + best_idx;
             }
             paths.push(path);
         }
         Ok(paths)
     }
+
+    /// Probabilistic path walk over the per-position top-k candidates on the host, matching the
+    /// CUDA selector kernel's softcap, temperature scaling, and cumulative-sum draw.
+    fn select_sample_batch_host(
+        &self,
+        hidden: &Tensor,
+        logits: &Tensor,
+        anchors: &[u32],
+        sampling: DFlashSamplingInputs<'_>,
+    ) -> Result<DFlashProposalBatch> {
+        let (batch, positions, _) = logits.dims3()?;
+        let k = self.top_k;
+        let softcap = self.score_softcap();
+        let host = self.host_candidates(hidden, logits, anchors)?;
+        let hproj: Vec<&[f32]> = host.packed[..host.h_len].chunks(host.rank).collect();
+        let succ: Vec<&[f32]> = host.packed[host.h_len..host.h_len + host.s_len]
+            .chunks(host.rank)
+            .collect();
+        let pred: Vec<&[f32]> = host.packed[host.h_len + host.s_len..]
+            .chunks(host.rank)
+            .collect();
+
+        let mut tokens = Vec::with_capacity(batch);
+        let mut all_candidate_ids = Vec::with_capacity(batch * positions * k);
+        let mut all_candidate_probs = Vec::with_capacity(batch * positions * k);
+        let mut scores = vec![0.0f32; k];
+        let mut probs = vec![0.0f32; k];
+
+        for b in 0..batch {
+            let inv_temp = sampling.inverse_temperatures[b];
+            let mut path = Vec::with_capacity(positions);
+            let mut pred_row = b;
+            for pos in 0..positions {
+                let row = b * positions + pos;
+                let pv = &pred[pred_row];
+                let hv = &hproj[row];
+                for (cand, score_slot) in scores.iter_mut().enumerate() {
+                    let sv = &succ[row * k + cand];
+                    let mut dot = 0.0f32;
+                    for r in 0..host.rank {
+                        dot += pv[r] * hv[r] * sv[r];
+                    }
+                    let mut score = host.unary[row][cand] + dot;
+                    if let Some(cap) = softcap
+                        && cap > 0.0
+                    {
+                        score = cap * (score / cap).tanh();
+                    }
+                    *score_slot = score;
+                }
+
+                let mut selected_slot = None;
+                if inv_temp <= 0.0 {
+                    let mut best_score = f32::NEG_INFINITY;
+                    let mut best_slot = 0usize;
+                    for (cand, &score) in scores.iter().enumerate() {
+                        if score > best_score {
+                            best_score = score;
+                            best_slot = cand;
+                        }
+                    }
+                    probs.fill(0.0);
+                    probs[best_slot] = 1.0;
+                    selected_slot = Some(best_slot);
+                } else if inv_temp.is_finite() {
+                    let has_nan = scores.iter().any(|s| s.is_nan());
+                    let max_score = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut denominator = 0.0f32;
+                    if !has_nan && max_score.is_finite() {
+                        for (prob_slot, &score) in probs.iter_mut().zip(&scores) {
+                            let weight = ((score - max_score) * inv_temp).exp();
+                            *prob_slot = weight;
+                            denominator += weight;
+                        }
+                    }
+                    let uniform = sampling.uniforms[row];
+                    if !has_nan
+                        && max_score.is_finite()
+                        && denominator > 0.0
+                        && denominator.is_finite()
+                        && (0.0..1.0).contains(&uniform)
+                    {
+                        let target = (uniform * denominator).min(denominator.next_down());
+                        let mut cumulative = 0.0f32;
+                        for (cand, prob_slot) in probs.iter_mut().enumerate() {
+                            let weight = *prob_slot;
+                            *prob_slot = weight / denominator;
+                            cumulative += weight;
+                            if selected_slot.is_none() && target < cumulative {
+                                selected_slot = Some(cand);
+                            }
+                        }
+                        if selected_slot.is_none() {
+                            selected_slot = probs.iter().rposition(|&p| p > 0.0);
+                        }
+                    }
+                }
+
+                let Some(slot) = selected_slot else {
+                    inference_tensor::bail!(
+                        "DFlash candidate selector sampling produced an invalid distribution at batch {b} position {pos}"
+                    );
+                };
+                path.push(host.candidates[row][slot]);
+                all_candidate_ids.extend_from_slice(&host.candidates[row]);
+                all_candidate_probs.extend_from_slice(&probs);
+                pred_row = batch + row * k + slot;
+            }
+            tokens.push(path);
+        }
+
+        let candidate_ids =
+            Tensor::from_vec(all_candidate_ids, (batch, positions, k), &Device::Cpu)?;
+        let candidate_probs =
+            Tensor::from_vec(all_candidate_probs, (batch, positions, k), &Device::Cpu)?;
+        Ok(DFlashProposalBatch::Sparse {
+            tokens,
+            candidate_ids,
+            candidate_probs,
+        })
+    }
+}
+
+struct HostCandidates {
+    unary: Vec<Vec<f32>>,
+    candidates: Vec<Vec<u32>>,
+    packed: Vec<f32>,
+    rank: usize,
+    h_len: usize,
+    s_len: usize,
 }
 
 type TopkRows = (Vec<Vec<f32>>, Vec<Vec<u32>>);
@@ -1386,7 +1592,10 @@ fn topk_rows(logits: &Tensor, k: usize) -> Result<TopkRows> {
         return Ok((values, indices));
     }
     // the device's sorted top-K, read back as K-wide rows rather than whole vocabularies
-    if logits.device().is_vulkan() && k <= inference_tensor::vulkan::RANKED_TOP_K {
+    if logits.device().is_vulkan()
+        && k <= inference_tensor::vulkan::RANKED_TOP_K
+        && logits.dim(1)? >= inference_tensor::vulkan::RANKED_TOP_K
+    {
         const K: usize = inference_tensor::vulkan::RANKED_TOP_K;
         let packed = inference_tensor::vulkan::ranked_top_k(logits, 1.0)?.to_vec2::<f32>()?;
         let values = packed.iter().map(|row| row[..k].to_vec()).collect();
@@ -1402,8 +1611,10 @@ fn topk_rows(logits: &Tensor, k: usize) -> Result<TopkRows> {
     let mut indices = Vec::with_capacity(rows.len());
     for row in rows {
         let mut order = (0..row.len()).collect::<Vec<_>>();
-        order.select_nth_unstable_by(k - 1, |&a, &b| row[b].total_cmp(&row[a]));
-        let top = &order[..k];
+        let cmp = |&a: &usize, &b: &usize| row[b].total_cmp(&row[a]).then(a.cmp(&b));
+        order.select_nth_unstable_by(k - 1, cmp);
+        let top = &mut order[..k];
+        top.sort_unstable_by(cmp);
         values.push(top.iter().map(|&i| row[i]).collect());
         #[allow(clippy::cast_possible_truncation)]
         indices.push(top.iter().map(|&i| i as u32).collect());
@@ -1564,6 +1775,11 @@ pub struct DraftHidden {
 
 pub enum DFlashProposalBatch {
     Tokens(Vec<Vec<u32>>),
+    Sparse {
+        tokens: Vec<Vec<u32>>,
+        candidate_ids: Tensor,
+        candidate_probs: Tensor,
+    },
     #[cfg(all(feature = "cuda", target_family = "unix"))]
     DeviceTokens(Tensor),
     #[cfg(feature = "cuda")]
@@ -3373,10 +3589,7 @@ impl DFlashDraftModel {
                 }
             }
             None => Err("a DFlash2 checkpoint with a candidate selector is required".to_string()),
-            #[cfg(feature = "cuda")]
-            Some(selector) => selector.configured_cuda_capability(device.is_cuda(), dtype),
-            #[cfg(not(feature = "cuda"))]
-            Some(_) => Err("this build has no CUDA candidate selector support".to_string()),
+            Some(selector) => selector.configured_sampling_capability(device, dtype),
         };
         let draft_sampling_method =
             resolve_dflash_sampling_policy(config.draft_sampling_method, selector_capability)?;
@@ -5641,16 +5854,16 @@ impl DFlashDraftModel {
                     "probabilistic DFlash drafting requires a DFlash2 candidate selector",
                 )
             })?;
+            let vocab = logits.dim(D::Minus1)?;
+            selector
+                .sampling_capability(logits.device(), logits.dtype(), vocab)
+                .map_err(|reason| {
+                    inference_tensor::Error::msg(format!(
+                        "probabilistic DFlash drafting is unavailable: {reason}"
+                    ))
+                })?;
             #[cfg(feature = "cuda")]
-            {
-                let vocab = logits.dim(D::Minus1)?;
-                selector
-                    .cuda_capability(logits.device().is_cuda(), logits.dtype(), vocab)
-                    .map_err(|reason| {
-                        inference_tensor::Error::msg(format!(
-                            "probabilistic DFlash drafting is unavailable: {reason}"
-                        ))
-                    })?;
+            if logits.device().is_cuda() {
                 let anchors = Tensor::from_vec(anchors.to_vec(), (batch,), logits.device())?;
                 let inverse_temperatures = Tensor::from_vec(
                     sampling.inverse_temperatures.to_vec(),
@@ -5675,13 +5888,7 @@ impl DFlashDraftModel {
                     candidate_probs: selected.candidate_probs,
                 });
             }
-            #[cfg(not(feature = "cuda"))]
-            {
-                let _ = (selector, sampling);
-                inference_tensor::bail!(
-                    "probabilistic DFlash drafting is unavailable: this build has no CUDA candidate selector support"
-                );
-            }
+            return selector.select_sample_batch_host(hidden, &logits, anchors, sampling);
         }
 
         let tokens_per_seq = match &self.selector {
@@ -5895,8 +6102,8 @@ mod tests {
     use super::windowed_kv_fits_fattn;
     use super::{
         ADAPT_FULL_DEPTH_MAX_BATCH, CandidateSelector, DEFAULT_BLOCK_SIZE, DFlashConfig,
-        DFlashGraphHostInput, DFlashSamplingInputs, DFlashSequenceEviction, HyperTap, MarkovHead,
-        SelectorSoftcap, contiguous_row_range, copy_dflash_graph_output_rows,
+        DFlashGraphHostInput, DFlashProposalBatch, DFlashSamplingInputs, DFlashSequenceEviction,
+        HyperTap, MarkovHead, SelectorSoftcap, contiguous_row_range, copy_dflash_graph_output_rows,
         dflash_adaptive_env_value, dflash_adaptive_supported, dflash_graph_host_rows,
         dflash_graph_plans, dflash_graph_positions_fit, dflash_graph_precapture_shapes,
         dflash_prefix_replay, dflash_rope_from_positions, drain_dflash_lru_entries,
@@ -6974,6 +7181,147 @@ mod tests {
                     .capacity(),
             )
         );
+        Ok(())
+    }
+
+    #[test]
+    fn host_selector_sampling_matches_greedy_and_softcap_distribution() -> Result<()> {
+        let vocab = 300usize;
+        let rank = 4usize;
+        let hidden_dim = 6usize;
+        let top_k = 8usize;
+        let batch = 2usize;
+        let positions = 3usize;
+
+        let make_selector = |device: &Device, dtype: DType| -> Result<CandidateSelector> {
+            let pred_data: Vec<f32> = (0..vocab * rank)
+                .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.05)
+                .collect();
+            let succ_data: Vec<f32> = (0..vocab * rank)
+                .map(|i| (((i * 23 + 7) % 31) as f32 - 15.0) * 0.05)
+                .collect();
+            let proj_data: Vec<f32> = (0..rank * hidden_dim)
+                .map(|i| (((i * 13 + 5) % 19) as f32 - 9.0) * 0.1)
+                .collect();
+            Ok(CandidateSelector {
+                codebooks: std::sync::OnceLock::from((
+                    Tensor::from_vec(pred_data, (vocab, rank), device)?.to_dtype(dtype)?,
+                    Tensor::from_vec(succ_data, (vocab, rank), device)?.to_dtype(dtype)?,
+                )),
+                factorizer: None,
+                depth_scales: None,
+                hidden_projection: Tensor::from_vec(proj_data, (rank, hidden_dim), device)?
+                    .to_dtype(dtype)?,
+                top_k,
+                vocab_size: vocab,
+                softcap: Some(SelectorSoftcap::AfterCorrection(20.0)),
+            })
+        };
+
+        let hidden_data: Vec<f32> = (0..batch * positions * hidden_dim)
+            .map(|i| (((i * 11 + 1) % 23) as f32 - 11.0) * 0.15)
+            .collect();
+        let logits_data: Vec<f32> = (0..batch * positions * vocab)
+            .map(|i| (((i * 37 + 13) % 101) as f32 - 50.0) * 0.2)
+            .collect();
+        let anchors = [17u32, 42u32];
+        let inverse_temperatures = [1.25f32, 0.0f32];
+        let uniforms = [0.2f32, 0.75, 0.4, 0.5, 0.5, 0.5];
+
+        let cpu_selector = make_selector(&Device::Cpu, DType::F32)?;
+        assert!(
+            cpu_selector
+                .configured_sampling_capability(&Device::Cpu, DType::F32)
+                .is_ok()
+        );
+        let cpu_hidden = Tensor::from_vec(
+            hidden_data.clone(),
+            (batch, positions, hidden_dim),
+            &Device::Cpu,
+        )?;
+        let cpu_logits =
+            Tensor::from_vec(logits_data.clone(), (batch, positions, vocab), &Device::Cpu)?;
+        let greedy = cpu_selector.select_greedy_batch(&cpu_hidden, &cpu_logits, &anchors)?;
+        let DFlashProposalBatch::Sparse {
+            tokens,
+            candidate_ids,
+            candidate_probs,
+        } = cpu_selector.select_sample_batch_host(
+            &cpu_hidden,
+            &cpu_logits,
+            &anchors,
+            DFlashSamplingInputs {
+                inverse_temperatures: &inverse_temperatures,
+                uniforms: &uniforms,
+            },
+        )?
+        else {
+            panic!("host selector sampling must return host sparse proposals");
+        };
+
+        // sequence 1 has inv_temp == 0.0 and must match greedy selection with a one-hot distribution
+        assert_eq!(tokens[1], greedy[1]);
+        let ids_vec = candidate_ids.to_vec3::<u32>()?;
+        let probs_vec = candidate_probs.to_vec3::<f32>()?;
+        for b in 0..batch {
+            for pos in 0..positions {
+                let sum: f32 = probs_vec[b][pos].iter().sum();
+                assert!((sum - 1.0).abs() < 1e-5, "row ({b},{pos}) sum={sum}");
+                let chosen = tokens[b][pos];
+                let slot = ids_vec[b][pos]
+                    .iter()
+                    .position(|&id| id == chosen)
+                    .expect("chosen token must be in candidate ids");
+                assert!(probs_vec[b][pos][slot] > 0.0);
+                if b == 1 {
+                    assert_eq!(probs_vec[b][pos][slot], 1.0);
+                }
+            }
+        }
+
+        // on Vulkan, exercise ranked_top_k and BF16 codebooks with the same inputs
+        #[cfg(feature = "vulkan")]
+        if let Ok(vk) = Device::new_vulkan(0) {
+            let vk_selector = make_selector(&vk, DType::BF16)?;
+            assert!(
+                vk_selector
+                    .configured_sampling_capability(&vk, DType::BF16)
+                    .is_ok()
+            );
+            let vk_hidden = Tensor::from_vec(hidden_data, (batch, positions, hidden_dim), &vk)?
+                .to_dtype(DType::BF16)?;
+            let vk_logits = Tensor::from_vec(logits_data, (batch, positions, vocab), &vk)?
+                .to_dtype(DType::BF16)?;
+            let DFlashProposalBatch::Sparse {
+                tokens: vk_tokens,
+                candidate_ids: vk_ids,
+                candidate_probs: vk_probs,
+            } = vk_selector.select_sample_batch_host(
+                &vk_hidden,
+                &vk_logits,
+                &anchors,
+                DFlashSamplingInputs {
+                    inverse_temperatures: &inverse_temperatures,
+                    uniforms: &uniforms,
+                },
+            )?
+            else {
+                panic!("Vulkan selector sampling must return host sparse proposals");
+            };
+            assert_eq!(vk_tokens, tokens);
+            assert_eq!(vk_ids.to_vec3::<u32>()?, ids_vec);
+            let vk_probs = vk_probs.to_vec3::<f32>()?;
+            for b in 0..batch {
+                for pos in 0..positions {
+                    for k in 0..top_k {
+                        assert!(
+                            (vk_probs[b][pos][k] - probs_vec[b][pos][k]).abs() < 2e-2,
+                            "bf16 Vulkan prob mismatch at ({b},{pos},{k})"
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

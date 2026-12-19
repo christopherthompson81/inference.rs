@@ -17,9 +17,15 @@ pub struct Pipeline {
     // bit b: binding b's buffer may be written (its block not decorated NonWritable)
     writes: u64,
     unit: crate::Unit,
-    // its invocations a workgroup, where its SPIR-V says
-    threads: Option<u32>,
-    // the driver's statistics, under STATISTICS_ENV
+    // precomputed from SPIR-V workgroup size and driver statistics once at build time
+    pub(crate) footprint: crate::Footprint,
+    // whether the spec asked for statistics via `PipelineSpec::resident()` (so profiling cannot alter `workgroups_a_unit`)
+    #[cfg(feature = "residency")]
+    pub(crate) resident_requested: bool,
+    // cached `workgroups_a_unit` result so hot-path callers avoid per-dispatch lookups
+    #[cfg(feature = "residency")]
+    pub(crate) resident_groups: std::sync::OnceLock<Option<u32>>,
+    // the driver's statistics, under STATISTICS_ENV or `PipelineSpec::resident()`
     statistics: Option<std::sync::Arc<[crate::Executable]>>,
     // what it was built from, for a recording to rebuild it
     #[cfg(feature = "bench")]
@@ -530,9 +536,23 @@ impl Pipeline {
             device.destroy_shader_module(module, None);
             let pipeline = created.map_err(|(_, err)| err)?[0];
             // a driver that will not report them leaves the pipeline without
-            let statistics = props
+            let statistics: Option<std::sync::Arc<[crate::Executable]>> = props
                 .and_then(|props| crate::stats::executables(props, pipeline).ok())
                 .map(Into::into);
+            let footprint = {
+                let executable = statistics.as_deref().and_then(|e| e.first());
+                let number = |stat: &str| {
+                    executable
+                        .and_then(|e| e.number(stat))
+                        .and_then(|n| u32::try_from(n).ok())
+                };
+                crate::Footprint {
+                    threads,
+                    registers: number("Register Count"),
+                    // NVIDIA's name, then RADV's
+                    shared: number("Shared Memory Size").or_else(|| number("LDS size")),
+                }
+            };
             Ok(Self {
                 set_layout,
                 layout,
@@ -542,7 +562,11 @@ impl Pipeline {
                 name,
                 writes,
                 unit,
-                threads,
+                footprint,
+                #[cfg(feature = "residency")]
+                resident_requested: spec.resident,
+                #[cfg(feature = "residency")]
+                resident_groups: std::sync::OnceLock::new(),
                 statistics,
                 #[cfg(feature = "bench")]
                 spec: *spec,
@@ -717,20 +741,9 @@ impl Pipeline {
     }
 
     /// What its workgroup holds on a compute unit: registers and shared memory only where the driver's statistics
-    /// were captured ([`crate::STATISTICS_ENV`], or while profiling).
+    /// were captured ([`crate::STATISTICS_ENV`], [`PipelineSpec::resident`], or while profiling).
     pub fn footprint(&self) -> crate::Footprint {
-        let executable = self.statistics.as_deref().and_then(|e| e.first());
-        let number = |name: &str| {
-            executable
-                .and_then(|e| e.number(name))
-                .and_then(|n| u32::try_from(n).ok())
-        };
-        crate::Footprint {
-            threads: self.threads,
-            registers: number("Register Count"),
-            // NVIDIA's name, then RADV's
-            shared: number("Shared Memory Size").or_else(|| number("LDS size")),
-        }
+        self.footprint
     }
 
     /// The bindings its shader may write, bit `b` for binding `b`.

@@ -391,6 +391,11 @@ impl MultimodalModel for MuseGlimmerModel {
         true
     }
 
+    // measured and checked under `scripts/vulkan_replay_check.py` (0 nats across solo and batched decode)
+    fn replays_vulkan_decode(&self) -> bool {
+        true
+    }
+
     fn cache(&self) -> &EitherCache {
         &self.text.cache
     }
