@@ -2203,6 +2203,14 @@ impl CoopKernels {
         }
     }
 
+    /// Whether `pipeline` is one of the cm2 prompt builds (which write their output themselves over one split).
+    pub(crate) fn is_paged_prefill_cm2(&self, pipeline: &Pipeline) -> bool {
+        self.paged_prefill_cm2
+            .iter()
+            .flatten()
+            .any(|p| std::ptr::eq(p, pipeline))
+    }
+
     pub(crate) fn qsa_rows_cm2(&self, shape: ops::CacheShape) -> Option<&Pipeline> {
         let [_, _, f16, quant, ..] = self.paged_prefill_cm2.as_ref()?;
         if shape.head_size != ops::PREFILL_CM2_HEAD {

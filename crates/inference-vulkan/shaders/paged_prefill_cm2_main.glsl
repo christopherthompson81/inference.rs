@@ -24,6 +24,7 @@ layout(local_size_x = 128) in;
 layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
 #extension GL_GOOGLE_include_directive : require
 #include "half4.glsl"
+#include "y_half.glsl"
 #define SOFTCAP_SPECIALIZED
 #include "softcap.glsl"
 // Q as bf16 or f16, by q_off's type (half4.glsl)
@@ -44,6 +45,12 @@ layout(std430, binding = 2) readonly buffer VW { uvec4 value_wide[]; };
 #endif
 layout(std430, binding = 3) readonly buffer BT { uint block_tables[]; };
 layout(std430, binding = 4) writeonly buffer P { float part[]; };
+#ifndef QSA_ROWS
+// with one split (`direct`): the output in its own type, where the partials would go, and a sink score a head
+layout(std430, binding = 4) writeonly buffer O16 { uint16_t out16[]; };
+layout(std430, binding = 6) readonly buffer S { float sink[]; };
+layout(std430, binding = 6) readonly buffer S16 { uint16_t sink16[]; };
+#endif
 #ifdef QSA_ROWS
 // each row's kept positions, `width` a row, and how many of them it keeps
 layout(std430, binding = 5) readonly buffer CE { uint cells[]; };
@@ -105,6 +112,13 @@ layout(push_constant) uniform PushConstants {
     // the positions the first prompt row sees, a row more each row after: context - rows + 1 causally, the context
     // bidirectionally (each row's count past it is clamped by the tiles' end)
     uint diag;
+    // one split's output written normalized in place of the partials (paged_decode_reduce's arithmetic): its offset and
+    // type (f32, bf16, f16), and a sink score a head at `sink_off` (0 for none, else its type plus one)
+    uint direct;
+    uint o_off;
+    uint o_type;
+    uint sinks;
+    uint sink_off;
 } pc;
 
 // the positions prompt row `pos` sees, past the context bidirectionally
@@ -262,6 +276,59 @@ float store_o(const in uint r, const in uint c, const in float v) {
     }
     return v;
 }
+
+#ifndef QSA_ROWS
+const float SOFTMAX_EPS = 1e-6;
+const float NEG_INF = -1.0 / 0.0;
+// a pair's max and sum, then the factor its unnormalized output takes
+shared float row_m[BR];
+shared float row_l[BR];
+
+float keep_m(const in uint r, const in uint c, const in float v) {
+    if (c == 0u) {
+        row_m[r] = v;
+    }
+    return v;
+}
+
+float keep_l(const in uint r, const in uint c, const in float v) {
+    if (c == 0u) {
+        row_l[r] = v;
+    }
+    return v;
+}
+
+uint pair_head(uint r) {
+    return gl_WorkGroupID.y * group + (pair0 + r) % group;
+}
+
+// paged_decode_reduce over one chunk: the sink one more score with a zero value
+void scale_rows() {
+    for (uint r = gl_LocalInvocationID.x; r < BR; r += THREADS) {
+        uint at = pc.sink_off + pair_head(r);
+        float s = pc.sinks == 0u ? NEG_INF
+            : pc.sinks == 1u ? sink[at] : half_bits_to_f32(uint(sink16[at]), pc.sinks - 1u);
+        float m = max(row_m[r], s);
+        float w = exp(row_m[r] - m);
+        float l = w * row_l[r] + (s > NEG_INF ? exp(s - m) : 0.0);
+        row_l[r] = w / (l + SOFTMAX_EPS);
+    }
+}
+
+float write_o(const in uint r, const in uint c, const in float v) {
+    uint pos = row_pos(r);
+    if (pos < pc.rows) {
+        uint at = pc.o_off + (pos * pc.heads + pair_head(r)) * pc.head_size + c;
+        float y = v * row_l[r];
+        if (pc.o_type != 0u) {
+            out16[at] = y_half(y, pc.o_type == 2u);
+        } else {
+            part[at] = y;
+        }
+    }
+    return v;
+}
+#endif
 
 #ifdef CACHE_QUANT
 // NAME(row, g, bits, v): 32-value group g of the quantized row (kv_quant.glsl) at word `row` of BUF, still rotated:
@@ -627,6 +694,17 @@ void main() {
     }
 #endif
 
+#ifndef QSA_ROWS
+    if (pc.direct != 0u) {
+        coopMatPerElementNV(m, m, keep_m);
+        coopMatPerElementNV(l, l, keep_l);
+        barrier();
+        scale_rows();
+        barrier();
+        coopMatPerElementNV(o, o, write_o);
+        return;
+    }
+#endif
     coopMatPerElementNV(m, m, store_m);
     coopMatPerElementNV(l, l, store_l);
     coopMatPerElementNV(o, o, store_o);
