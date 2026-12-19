@@ -1,0 +1,166 @@
+# Muse Glimmer 1.5 30B and its DFlash 2 drafter
+
+Target: meta-models/Muse-Glimmer-1.5-30B (BF16, dense, text + image + video in, Apache 2.0) and
+meta-models/Muse-Glimmer-1.5-30B-assistant (DFlash 2 drafter, BF16, 5 layers). Goal: run both on the 3090 at
+Qwen3.8 27B + DFlash 2 speed (~146 tok/s).
+
+## Run 1 - 2026-12-19 02:22
+
+**Question:** what is new against the Muse Glimmer support already in the tree
+(`crates/inference-models-qwen/src/muse_glimmer/`, `inference-gguf/src/muse_glimmer_bindings.rs`)?
+
+- Model cards and configs (fetched): 1.5's `MuseGlimmerForConditionalGeneration` text config matches our 1.0
+  defaults exactly (vocab 202048, hidden 6656, SwiGLU 19968, 52 layers, 32 heads / 2 KV, head_dim 128, SWA 2048 with
+  RoPE 500000 on 3 of 4 layers and NoPE global layers, qk_scale_factor 3.87, output_multiplier 0.19611..., softcap 20,
+  post_norm_eps 1e-8); vision ViT-G/14 (50 layers, 1536) and projector (4096 -> 6144) also match. New:
+  max_position_embeddings 1048576 (ours defaults 131072). No modeling code in the repo (transformers 5.15 dev).
+- The drafter: `DFlash2DraftModel` (model_type qwen3), 5 sliding layers of the target's width, 8 KV heads, taps
+  target layers [1, 13, 25, 37, 49], block 16, mask 201818, single 5.54 GB file (shares the target's embedding/head).
+  Its `dflash_config` adds `conv_kernel_size` 2, `conv_group_size` 16, `selector_rank` 256, `selector_top_k` 16,
+  none of which `inference-drafters` reads.
+- No existing issue for Glimmer 1.5 (#577 is Muse Spark, the MoE sibling).
+
+**Implies:** load 1.5 as is first (it may already run); the drafter's conv and selector need their reference source
+before any code.
+
+## Run 2 - 2026-12-19 08:44
+
+**Question:** do the downloaded checkpoints' tensors match what our loaders read, and what does the drafter need?
+
+- Correction to Run 1: `inference-drafters/src/dflash.rs` does read `conv_kernel_size`, `conv_group_size`,
+  `selector_rank` and `selector_top_k` (the DFlash 2 dynamic convs and pairwise-codebook selector); the first search
+  was filtered wrong.
+- Target index: 1436 tensors; the text names (`model.language_model.layers.N.{self_attn.{q,k,v,o,gate}_proj,
+  input/post_attention/pre_feedforward/post_feedforward_layernorm, mlp.*}`), vision tower, adapter and projection
+  all match the `vb.pp` paths in `muse_glimmer/{text,vision}.rs`. Attention output gate `gate_proj` [4096, 6656].
+- Drafter tensors: `fc` [6656, 33280] (5 taps), `hidden_norm`, `layers.N.{attention_conv,mlp_conv}.{base_kernel
+  [2, 2, 6656], kernel_projection [1664, 6656]}`, `self_attn.{q,k}_norm`, 8 KV heads, `candidate_selector.
+  {hidden_projection [256, 6656], predecessor_codebook, successor_codebook [202048, 256]}`, `norm`. Every name is one
+  `dflash.rs` loads.
+- transformers 5.19 ships `muse_glimmer_assistant` (`MuseGlimmerAssistantModel`): the 1.0 drafter (plain DFlash: no
+  conv, no selector), so it is no reference for 1.5's.
+- Gap: only Nemotron-H (`granite.rs`), Qwen3.5/3.8 (`qwen3_5/speculative.rs`) and Inkling 2
+  (`inkling2_speculative.rs`) implement `DrafterTarget`; Glimmer's `SpeculativeTargetMixin` is empty. Glimmer is pure
+  attention, so its hookup is Inkling 2's without the convolution rollback: tap recording at the drafter's layers,
+  attach, and the mixin's delegation to `ExternalDrafter`.
+
+**Implies:** text parity on a truncated checkpoint first (4 text + 4 vision layers, 9.1 GB,
+`/mnt/data/models/glimmer15-trunc4`), with `scripts/causal_lm_parity.py --multimodal` (new flag: reference through
+`AutoModelForImageTextToText`, ours through `MultimodalPlain`); then the drafter hookup.
+
+## Run 3 - 2026-12-19 08:46
+
+**Question:** does our Glimmer text stack reproduce transformers 5.19 on 1.5's real weights?
+
+`PYTHONPATH=bindings/python INFERENCE_NATIVE_DIR=target/debug python3 scripts/causal_lm_parity.py
+/mnt/data/models/glimmer15-trunc4 --multimodal` (CPU, f32; the slice has layers 0-3: three sliding, one global NoPE)
+
+```
+181 tokens: mean KL 7.32e-08 (worst 1.89e-06), top-1 agreement 0.994, max logit diff 0.0067
+greedy 24 tokens: identical
+```
+
+The one top-1 disagreement is a near tie (max logit diff 0.0067). The prompt is shorter than the 2048 window, so the
+sliding mask itself is not exercised here.
+
+**Implies:** 1.5 runs on the existing text path; no model change needed beyond the drafter hookup.
+
+## Run 4 - 2026-12-19 08:49
+
+**Question:** what conventions does the drafter expect from the target (tap index, noise embeddings, logit scale), and
+which weights should the 3090 run?
+
+- GETTING_STARTED.md (in the BF16 repo): Meta ships quantization-aware-distilled INT4 (group 256, asymmetric, FP16
+  scales and zero points) and NVFP4 schemes, each with its own QAT drafter. `Muse-Glimmer-1.5-30B-GGUF` holds the INT4
+  codes losslessly as Q4_K (15.7 GB), the drafter as a llama.cpp `dflash` GGUF (1.9 GB) and the mmproj (1.7 GB). They
+  warn re-quantizing dequantized weights at smaller groups costs ~3% perplexity. So the target recipe is their Q4_K,
+  not one of ours; the BF16 checkpoint stays the KLD reference.
+- Tap index: llama.cpp's converter writes `target_layer_ids` + 1 as layer inputs (`conversion/qwen.py`), i.e. id i
+  is layer i's output, as in our Qwen hookup.
+- Noise embeddings: transformers' DFlash candidate generator (`_get_noise_embeds`) bypasses Glimmer's
+  `NormedEmbedding` RMS norm on purpose; llama.cpp's drafter reads the raw `tok_embd`. So `embed_tokens` for the
+  drafter is the raw table, not `TextModel::embed_tokens` (which norms).
+- Logit scale: llama.cpp's DFlash 2 (`src/models/dflash.cpp` `build_logits`) applies the drafter GGUF's
+  `logit_scale` and `final_logit_softcapping` to the draft logits before the selector, but its converter only reads
+  them from the drafter's `dflash_config`, which for Glimmer has neither. Meta's drafter GGUF metadata decides it.
+
+**Implies:** download the GGUF repo; read the drafter GGUF's metadata for `logit_scale`, softcap and target layers
+before wiring the selector's scale.
+
+## Run 5 - 2026-12-19 08:53
+
+**Question:** what does Meta's own drafter GGUF (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) say about the logit
+scale and the taps?
+
+GGUF keys (gguf-py reader): `general.architecture dflash`, `dflash.block_size 16`, `conv_kernel_size 2`,
+`conv_group_size 16`, `selector_rank 256`, `selector_top_k 16`, `dflash.target_layers [2, 14, 26, 38, 50]`,
+`attention.causal False`, sliding window 2048 on all 5 layers, mask token 201818. No `logit_scale`, no
+`final_logit_softcapping`. 81 tensors: Q4_K for fc / attention / MLP, BF16 for the conv projections and the selector,
+no token embedding or head (the target's).
+
+- llama.cpp's `build_logits` therefore gives the selector the raw head logits (no 0.196 multiplier, no softcap 20),
+  which is what our drafter does with no `output_multiplier` / softcap in its config: nothing to change.
+- `target_layers` are layer inputs, so outputs of [1, 13, 25, 37, 49]: the drafter config's ids as our tap
+  convention reads them.
+
+Hookup written (`muse_glimmer/speculative.rs`): taps after the drafter's layers in `forward_embeds`, raw embedding
+table for the drafter, windowed drafter context sized by the paged config's serving capacity (new
+`PagedKvLayout::serving_capacity`, since Glimmer has no recurrent pool to size it by). Lint clean.
+
+**Implies:** load the target GGUF + BF16 drafter on the 3090; check greedy output with and without the drafter matches,
+then acceptance.
+
+## Run 6 - 2026-12-19 09:07
+
+**Question:** do Meta's INT4 target and INT4 drafter GGUFs run here, and how fast?
+
+Changes: the mmproj names its projector `muse-glimmer-1.5` (llama.cpp: 1.0's graph, video pooled 2x, 256 tokens a
+frame, 600 frames), which our registry did not know; it now maps to the Glimmer family (video settings not checked).
+DFlash drafters load from llama.cpp `dflash` GGUFs (`inference-drafters/src/dflash/gguf.rs`): config from the
+`dflash.*` keys (taps = `target_layers` - 1), norms / convs / selector bound to our names, and the projections kept
+in their Q4_K blocks, stacked by rows where the drafter fuses them (qkv, gate_up, the context K/V of all layers), so
+the trained INT4 codes are never re-rounded. BF16 target and drafter deleted (user, 2026-12-19).
+
+`inference run --format gguf -m .../Muse-Glimmer-1.5-30B-GGUF -f Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --tok-model-id
+meta-models/Muse-Glimmer-1.5-30B --pa-context-len 16384 [--mtp-model .../dflash-...-Q4_K.gguf --mtp-n-predict N]`,
+palindrome prompt, default sampling (temp 1, top_k 64, top_p 0.95), one run each:
+
+| drafts | decode tok/s | tokens |
+|---|---|---|
+| none | 37.2 | 1272 |
+| 7 | 95.5 | 836 |
+| 11 | 84.3 | 793 |
+| 15 (Meta's default) | 75.8 | 1388 |
+
+Prefill 920-960 tok/s at 172 tokens. Output coherent in every run (code correct, explanation two sentences).
+
+**Implies:** the hookup and the GGUF drafter work; the depth needs seed-varied runs on a longer workload (one sampled
+run each is noise-prone). Past 7, a draft tree verified in one pass may pay (user idea); it needs tree masks,
+per-depth positions and accepted-path KV moves in Glimmer's attention.
+
+## Run 7 - 2026-12-19 09:19
+
+**Question:** do the tiny Glimmer drafter tests (DFlash, DFlash 2; graphs replay, greedy kept) pass?
+
+`scripts/local_ci.sh --tests --cuda --filter='test(/^muse_glimmer_tiny::/)'`
+
+1. Both CUDA tests failed with the client's generic model error. With a tracing subscriber added for the run, the
+   engine's error was `Muse-Glimmer packed prefill requires the complete prompt`: Glimmer's packed-prefill layout was
+   built from whole-prompt media spans before they were shifted to the query, and bailed on any prompt whose query is
+   shorter than its tokens (prefix-cache hit, chunked prefill). The tests' second and third rounds reuse prompts, so
+   every prefix hit failed. Fixed as Qwen's layout does: built after the shift, spans local to the query, the image /
+   video hashes and grid rows windowed to the step's current items.
+2. Next failure: `decode moved` (logprob past 0.06) at batch 3 and 5, token ids equal. Printing plain vs drafted: the
+   drafted run kept the batch-1 values, the plain run at batch 3 already differed on the prefill token (-1.7551 vs
+   -1.7735). Cause: with a drafter attached the pipeline turns packed prefill off unless the model opts in
+   (`supports_speculative_packed_prefill`, only Qwen3.5 did). Glimmer stores its prompt taps as Qwen3.5 does (whole
+   rows; `ExternalDrafter::prefill` splits them), so it now opts in. Batch 3 then matched exactly.
+3. Batch 5's fifth prompt still moved (0.0135 on the prefill token, 0.11 at step 1). Running the plain model's rounds
+   again gave the drafted values: the plain model alone differs run to run, since concurrent prompts join batches in
+   arrival order and this checkpoint's BF16 rows move with the batch. Widening the window to 1024 kept the drift
+   (0.01-0.07 everywhere), so it is not the sliding mask. A warm-up round did not fix it either (the order varies).
+   The test now compares solo traces (deterministic scheduling; drafted solo before its rounds so both start with an
+   empty prefix cache) and keeps the concurrent rounds for the graph-replay counters. 3 of 3 passes.
+
+**Implies:** the hookup is right on the tiny model; Glimmer's packed prefill was broken for every prefix-cache hit or
+chunked prompt on CUDA (not drafter-specific). Full `--lint --tests --cuda` next.

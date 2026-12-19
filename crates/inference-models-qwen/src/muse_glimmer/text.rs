@@ -8,6 +8,8 @@ use inference_quant::{
 use inference_tensor::{D, DType, Device, Module, Result, Tensor};
 
 use super::config::{TextAttentionType, TextConfig};
+use super::speculative::SpecState;
+use crate::gdn::RecurrentBatchKind;
 use crate::{
     amoe::{AnyMoeBaseModelMixin, AnyMoeLoraTarget, MlpLayer},
     attention::{AttentionMask, SdpaParams, flash_backend_supports},
@@ -409,15 +411,18 @@ impl DecoderLayer {
 }
 
 pub(super) struct TextModel {
-    embed_tokens: Arc<dyn QuantMethod>,
+    pub(super) embed_tokens: Arc<dyn QuantMethod>,
     norm: MuseRmsNorm,
     layers: Vec<DecoderLayer>,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
-    lm_head: Arc<dyn QuantMethod>,
+    pub(super) lm_head: Arc<dyn QuantMethod>,
     pub(super) cache: EitherCache,
     pub(super) cfg: ModelConfigMetadata,
     pub(super) device: Device,
-    dtype: DType,
+    pub(super) dtype: DType,
+    pub(super) spec: SpecState,
+    // the sequences the paged cache was planned for, which a drafter sizes its windows by
+    pub(super) serving_capacity: Option<usize>,
     pub(super) max_seq_len: usize,
     sliding_window: usize,
     output_multiplier: f64,
@@ -434,6 +439,9 @@ impl TextModel {
     ) -> Result<Self> {
         cfg.validate()?;
         let mapper = normal_loading_metadata.mapper;
+        let serving_capacity = normal_loading_metadata
+            .paged_kv
+            .and_then(|layout| layout.serving_capacity);
         let vb_m = vb.pp("model").pp("language_model");
         let embed_tokens = embedding_with_legacy_tied_uqff(
             cfg.vocab_size,
@@ -537,6 +545,8 @@ impl TextModel {
             device: normal_loading_metadata.real_device,
             dtype: vb.dtype(),
             mapper,
+            spec: SpecState::default(),
+            serving_capacity,
             max_seq_len: cfg.max_position_embeddings,
             sliding_window: cfg.sliding_window,
             output_multiplier: cfg.output_multiplier,
@@ -595,6 +605,8 @@ impl TextModel {
         let attention_mask = DeviceMappedMask::new(attention_mask, &*self.mapper)?;
         let sliding_attention_mask = DeviceMappedMask::new(sliding_attention_mask, &*self.mapper)?;
 
+        let tap_layers = self.spec.tap_layers();
+        let mut taps = Vec::with_capacity(tap_layers.len());
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             xs = self.mapper.map(xs, layer_idx)?;
             let positions = if layer.self_attn.rotary_emb.is_some() {
@@ -613,7 +625,15 @@ impl TextModel {
                     positions,
                 },
             )?;
+            if tap_layers.contains(&layer_idx) {
+                taps.push(xs.to_device(&self.device)?);
+            }
         }
+        self.spec.store(
+            taps,
+            ctx.recurrent_batch_kind() == Some(RecurrentBatchKind::Prefill),
+            |tap| ctx.logits(tap),
+        )?;
         let xs = xs.to_device(&self.device)?.apply(&self.norm)?;
         let xs = ctx.logits(&xs)?;
         transform_output_logits(

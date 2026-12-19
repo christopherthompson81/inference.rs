@@ -447,6 +447,7 @@ impl PagedAttentionConfig {
             block_size: self
                 .block_size
                 .unwrap_or(DEFAULT_PAGED_ATTENTION_BLOCK_SIZE),
+            serving_capacity: self.serving_capacity,
         }
     }
 
