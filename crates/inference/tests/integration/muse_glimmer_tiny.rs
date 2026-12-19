@@ -32,6 +32,9 @@ const DFLASH_N_PREDICT: usize = 2;
 // every drafter layer windowed, which its decode graphs need
 const DFLASH_WINDOW: usize = 32;
 const DFLASH_COMPONENT: &str = "dflash";
+// words of a prompt whose cached prefix reaches past the drafter's window, so its repeat hits the cache
+const CACHED_PROMPT_WORDS: usize = 24;
+const CACHED_PROMPT_DECODE: usize = 8;
 // a sliding layer's output and the full layer's
 const DRAFTER_TARGET: tiny_drafter::DrafterTarget = tiny_drafter::DrafterTarget {
     hidden: HIDDEN,
@@ -128,12 +131,8 @@ async fn check_drafts_keep_greedy_output(drafter: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn dflash_drafts_and_keeps_greedy_output() -> anyhow::Result<()> {
-    if !cfg!(feature = "cuda") {
-        return Ok(());
-    }
-    let drafter = tiny_drafter::tiny_drafter(
+fn tiny_dflash() -> anyhow::Result<tempfile::TempDir> {
+    tiny_drafter::tiny_drafter(
         &DRAFTER_TARGET,
         serde_json::json!({
             "architectures": ["DFlashDraftModel"],
@@ -142,8 +141,46 @@ async fn dflash_drafts_and_keeps_greedy_output() -> anyhow::Result<()> {
             "sliding_window": DFLASH_WINDOW,
         }),
         None,
-    )?;
+    )
+}
+
+#[tokio::test]
+async fn dflash_drafts_and_keeps_greedy_output() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    let drafter = tiny_dflash()?;
     check_drafts_keep_greedy_output(drafter.path()).await
+}
+
+// a prompt resumed from the prefix cache leaves the drafter the tokens it rebuilds its window from
+#[tokio::test]
+async fn a_cached_prompt_still_drafts() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    let checkpoint = tiny_muse_glimmer()?;
+    let drafter = tiny_dflash()?;
+    let model = paged_model(checkpoint.path(), Some(drafter.path())).await?;
+    let prompt = (0..CACHED_PROMPT_WORDS)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let drafts = |model: &Model| -> anyhow::Result<usize> {
+        Ok(model
+            .speculative_stats()?
+            .data
+            .iter()
+            .map(|m| m.drafts)
+            .sum())
+    };
+    decode_graphs::prompt_trace(&model, &prompt, CACHED_PROMPT_DECODE).await?;
+    let first = drafts(&model)?;
+    anyhow::ensure!(first > 0, "the first request never drafted");
+    decode_graphs::prompt_trace(&model, &prompt, CACHED_PROMPT_DECODE).await?;
+    let second = drafts(&model)? - first;
+    anyhow::ensure!(second > 0, "the repeated prompt never drafted");
+    Ok(())
 }
 
 // DFlash 2: dynamic convs around each drafter sublayer and the candidate selector picking each draft
