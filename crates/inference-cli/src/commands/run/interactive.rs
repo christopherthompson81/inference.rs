@@ -134,6 +134,7 @@ pub struct InteractiveConfig {
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub adapter: Option<String>,
+    pub seed: Option<u64>,
 }
 
 impl InteractiveConfig {
@@ -148,6 +149,7 @@ impl InteractiveConfig {
             enable_thinking: self.enable_thinking,
             reasoning_effort: self.reasoning_effort,
             adapter: self.adapter,
+            seed: self.seed,
             session_id,
         }
     }

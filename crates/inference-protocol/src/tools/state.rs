@@ -87,6 +87,11 @@ pub struct ToolCallState {
 }
 
 impl ToolCallState {
+    /// Starts the parse from what the prompt already opened of the reply.
+    pub fn seed_from_prompt(&mut self, prompt: &str) {
+        self.strategy.seed_from_prompt(prompt);
+    }
+
     pub fn new(
         tool_choice: ToolChoice,
         tools: Option<&[crate::Tool]>,
@@ -497,6 +502,18 @@ mod tests {
             parsed.tool_calls[0].function.arguments,
             r#"{"city":"Paris"}"#
         );
+    }
+
+    #[test]
+    fn atem_reply_opened_by_the_prompt_is_content() {
+        let mut state =
+            ToolCallState::new(ToolChoice::None, None, Some(ToolCallFormat::Atem)).unwrap();
+        state.seed_from_prompt("<|start|>assistant to=user<|message|>");
+        state.observe_token(0, b"Hello");
+        assert_eq!(state.content_delta().as_deref(), Some("Hello"));
+        state.observe_token(0, b" there<|eot|>");
+        assert_eq!(state.content().as_deref(), Some("Hello there"));
+        assert_eq!(state.reasoning_content(), None);
     }
 
     #[test]

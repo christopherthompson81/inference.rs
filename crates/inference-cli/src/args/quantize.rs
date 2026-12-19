@@ -72,6 +72,10 @@ pub struct KldOptions {
     #[arg(short = 'm', long)]
     pub model_id: String,
 
+    /// With `--resident` and a GGUF, the original model whose `config.json` and tokenizer a multimodal GGUF needs
+    #[arg(long, requires = "resident")]
+    pub tok_model_id: Option<String>,
+
     /// The llama-perplexity KL divergence base to score against, or with `--text` the base to write
     #[arg(long)]
     pub kld_base: PathBuf,

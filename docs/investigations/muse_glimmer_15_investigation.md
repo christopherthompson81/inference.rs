@@ -164,3 +164,81 @@ per-depth positions and accepted-path KV moves in Glimmer's attention.
 
 **Implies:** the hookup is right on the tiny model; Glimmer's packed prefill was broken for every prefix-cache hit or
 chunked prompt on CUDA (not drafter-specific). Full `--lint --tests --cuda` next.
+
+## Run 8 - 2026-12-19 09:40
+
+**Question:** do llama.cpp's reported Glimmer 1.5 bugs affect us?
+
+Read llama.cpp's Glimmer issues/PRs (#35211, #35168, PR #35191, PR #35195 and older ones).
+
+- Thinking with reasoning off (#35211): **affects us, worse.** The 1.5 template has no thinking switch; it reads
+  `reasoning_effort` (low/medium/high/xhigh, default xhigh) and raises on anything else. `enable_thinking: false`
+  left the effort undefined, so Glimmer thought at xhigh; `reasoning_effort: "off"` reached it as `"off"` and the
+  template raised. Fixed as llama.cpp's PR #35191 does: thinking off renders `low`, and with no tool to call the
+  generation prompt ends with ` to=user<|message|>` (the reply cannot open with a `to=self` message); with tools
+  only the level drops. The ATEM tool strategy is seeded from that prompt tail, so a headerless reply parses as
+  content. `tool_choice: "none"` already drops tools from our prompt, so it takes the same path.
+  Real model, `--thinking false` and `--reasoning-effort off`: "Canberra is the capital of Australia." (9 tokens,
+  no reasoning).
+- Last video frame (#35168): **not us.** Our indices are exact integer math, `i * (n - 1) / (count - 1)`; the last
+  index is n - 1. At exact-integer points we give the exact value (235 for 706 frames, sample 19), where PyTorch's
+  float32 linspace truncates to 234; same as libmtmd, harmless.
+- Vision NaNs from F16 accumulation (PR #35195): Vulkan on Intel Arc only; our CUDA vision matmuls accumulate in f32.
+  Glimmer vision on our Vulkan backend is unchecked.
+- Rest are llama.cpp-specific (converter, mmproj memory growth, tensor split, DFlash binding of an array
+  `sliding_window_pattern`, which we read).
+
+Side finding: `inference run --seed` seeded only the device RNG; token sampling used the engine's fixed-seed RNG, so
+every seed sampled the same text (the first depth sweep produced byte-identical 11766-token outputs for seeds 1-3).
+The CLI now sends the seed with each request. That sweep's numbers (one sample per depth, timing noise ~0.4%):
+5 drafts 82.6-82.9 tok/s (11766 tokens), 7 drafts 91.4 tok/s (11993 tokens). Rerunning with real seeds.
+
+## Run 9 - 2026-12-19 10:07
+
+**Question:** which draft depth is fastest, with the seed now reaching sampling?
+
+`scratchpad/glimmer/bench.sh` (INT4 target + INT4 DFlash 2 drafter, 16K context, LRU-cache module + pytest prompt,
+default sampling temp 1 / top_k 64 / top_p 0.95, seeds 1-3, `--mtp-n-predict` N). Seeds now give different
+texts (7377-16008 tokens).
+
+| drafts | seed 1 | seed 2 | seed 3 | mean tok/s |
+|---|---|---|---|---|
+| 5 | 81.5 | 88.4 | 84.4 | 84.8 |
+| 7 | 92.4 | 93.6 | 94.9 | 93.6 |
+| 9 | 91.2 | 84.6 | 85.6 | 87.1 |
+| 11 | 90.2 | 94.4 | 88.1 | 90.9 |
+
+**Implies:** 7 drafts is best (2.5x plain 37 tok/s) and deeper chains plateau. A draft tree could add the 5-18% it
+gave the 27B, ~105 tok/s at best. The larger gap to Qwen3.8 27B's ~146 is the target's own decode: 37 tok/s on a
+15.7 GB Q4_K file is ~60% of what the 3090's bandwidth allows. Next: llama.cpp plain decode on the same GGUF, then
+our per-token kernel time (6656-wide matvecs, the 202048-row head).
+
+## Run 10 - 2026-12-19 10:35
+
+**Question:** why is plain decode 37 tok/s on a 15.7 GB Q4_K file, and does llama.cpp do better?
+
+llama.cpp master (6e5718293), `llama-bench -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -ngl 99 -fa 1 -p 512 -n 128 -r 3`:
+pp512 1630 tok/s, tg128 46.9 tok/s. Ours, `inference bench` (512 prompt, 128 generated, 3 iterations): TTFT
+1233.5 tok/s, decode 36.2 tok/s.
+
+nsys (`-t cuda --cuda-graph-trace=node`, 64-token decode each, kernels from the sqlite export), per decoded token:
+quantized matvecs 18.9 ms ours vs 18.9 ms llama.cpp (equal); everything else ~11 ms ours vs ~2.3 ms. Ours ran ~320
+tiny F32 kernels a token (cast_bf16_f32, bmul, affine, fast_sum, usqr, usqrt, urecip, cast_f32_bf16): Glimmer's
+norms (4 centered sandwich norms, q/k norms, the embedding norm) were each a ~9-op F32 chain.
+
+Change: the layer norms are `GemmaRmsNorm` (`1 + w` stored once, fused kernel), with the post-attention norm,
+residual add and pre-FFN norm in one kernel and the post-FFN norm with its residual add in another; the final norm
+and the weightless q/k and embedding norms use the fused kernel (ones as the weight). The kernel computes in f32
+and rounds once, as the chain did; the difference is `1 + w` rounded to BF16 once.
+
+Cost, `inference quantize kld --resident` (wikitext-2 test, 40 chunks of 512; base written by the old path; the
+command gained `--tok-model-id` and picks up the projector beside a GGUF): mean KLD 0.00076, median 0.00030, p99
+0.0067, same top 98.73%, PPL 6.4980 vs 6.4882 (+0.15%).
+
+Speed: decode 36.2 -> 45.4 tok/s (llama.cpp 46.9), TTFT 1233.5 -> 1523.8 tok/s at 512. Drafted, 7 drafts, the Run 9
+prompt, seeds 1-3: 117.1, 114.2, 123.9 (mean 118.4, was 93.6).
+
+Note: INT4 vs BF16 KLD for this model is not measured here. Meta's card gives accuracy only: INT4 (QAD) 2.0% average
+loss vs BF16, NVFP4 1.3%.
+
+**Implies:** the target is now near llama.cpp's speed; the gap to Qwen3.8 27B (~146 drafted) is down to ~19%.
