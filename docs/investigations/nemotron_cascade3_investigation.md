@@ -77,3 +77,25 @@ wiki.test.raw` from the GGUF's directory.
   8.2e-5, so the test sees a 1% error. A first tolerance of 1e-4 passed that break.
 
 **Implies:** rerun the base streamed.
+
+## Run 4 - 2026-12-18 22:37
+
+**Question:** the BF16 base, then Hessians for GPTQ, streamed through the GPU.
+
+**Base:** `quantize kld --text wiki.test.raw` from the native GGUF: 47 s, 40 chunks of 512 (2.7 GB). The BF16 GGUF
+scored against it: mean KLD -0.00001, same top 100.00 %, PPL 8.8035 (base 8.7949).
+
+**Hessians:** `quantize hessians -m Cascade-3-BF16-native.gguf --calibration-file eval/exl3-cal/cal.txt` (exllamav3's
+mixed calibration, 480 chunks of 1025 tokens, ~492K tokens; not the scored text).
+- First two tries: CUDA out of memory in the MoE experts' forward, at layer 8 and then layer 5. nvidia-smi rose to
+  20.5 GB inside layer 1 and on to 23.4 GB.
+- A temporary probe of the pool's in-use bytes after each 8-chunk batch: an MoE layer grows ~216 MB a batch (44 MB of
+  output, ~180 MB of routed inputs pending until the 131K-row flush, then ~1.76 GB of per-expert down Hessians).
+  Peak in use ~12.2 GB, far below what the pool had reserved; and with the probe's sync after each batch the run got
+  past layer 15 at the same ~9 s a layer.
+- Cause: the next layer builds ahead on another thread's stream, and the pool lets one stream reuse another's frees
+  only once they have completed. Unsynced, the main thread queues batches far ahead of the GPU, its frees stay
+  pending, and the builder's allocations take new memory. Fix: synchronize after each batch in `forward_batched`.
+- With it: 3:49, 163 Hessians (5.7 GB), peak 20.0 GB on the device (desktop included), 70 GB host RSS.
+
+**Implies:** recipes next. R1 = routed experts IQ4_XS, other matrices Q8_0 (norms, router, Mamba scalars F32), GPTQ.

@@ -989,6 +989,9 @@ fn forward_batched(
         )?;
         let tokens = chunks[i..j].iter().map(Vec::as_slice).collect::<Vec<_>>();
         let ys = layer.forward_tokens(&xs, &tokens)?;
+        // the next layer builds on another thread's stream, which reuses only frees that have completed: unsynced,
+        // the batches queued ahead keep theirs pending and the pool grows past the device (Cascade-3's 480 chunks)
+        gpu.synchronize()?;
         for k in 0..j - i {
             let y = ys.narrow(0, k, 1)?;
             out.push(if resident {
