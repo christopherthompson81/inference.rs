@@ -69,19 +69,23 @@ pub struct TreeKvRows {
 }
 
 /// One device's tree inputs: `[batch, rows]` i32 parents, and per sequence its row 0's cell and the cells once its
-/// rows are written, `[batch]` u32 each.
+/// rows are written, `[batch]` u32 each (plus the sliding table's cell offsets when a sliding window slices it).
 #[derive(Clone)]
 pub struct TreeDeviceInputs {
     pub parents: Tensor,
     pub base: Tensor,
     pub seq_lens: Tensor,
+    pub sliding_base: Option<Tensor>,
+    pub sliding_seq_lens: Option<Tensor>,
 }
 
-/// The trees as the host built them: per sequence each verify row's parent (-1 at row 0) and row 0's position.
+/// The trees as the host built them: per sequence each verify row's parent (-1 at row 0), row 0's position, and
+/// optionally the `(window, block_size)` slicing the sliding block table.
 #[derive(Clone, Debug)]
 pub struct TreeHost {
     pub parents: Vec<Vec<i32>>,
     pub base_positions: Vec<usize>,
+    pub sliding_window: Option<(usize, usize)>,
 }
 
 impl TreeHost {
@@ -107,6 +111,38 @@ impl TreeHost {
             .iter()
             .map(|&base| u32::try_from(base + rows))
             .collect::<std::result::Result<_, _>>()
+            .map_err(inference_tensor::Error::wrap)
+    }
+
+    fn sliding_base_at(base: usize, window: usize, block_size: usize) -> usize {
+        let block_start = (base + 1).saturating_sub(window) / block_size;
+        base - block_start * block_size
+    }
+
+    /// Each sequence's row 0 cell inside its sliced sliding block table, when the step has one.
+    pub fn sliding_bases(&self) -> Result<Option<Vec<u32>>> {
+        let Some((window, block_size)) = self.sliding_window else {
+            return Ok(None);
+        };
+        self.base_positions
+            .iter()
+            .map(|&base| u32::try_from(Self::sliding_base_at(base, window, block_size)))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map(Some)
+            .map_err(inference_tensor::Error::wrap)
+    }
+
+    /// Each sequence's cells inside its sliced sliding block table once the tree rows are written.
+    pub fn sliding_seq_lens(&self) -> Result<Option<Vec<u32>>> {
+        let Some((window, block_size)) = self.sliding_window else {
+            return Ok(None);
+        };
+        let rows = self.rows();
+        self.base_positions
+            .iter()
+            .map(|&base| u32::try_from(Self::sliding_base_at(base, window, block_size) + rows))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map(Some)
             .map_err(inference_tensor::Error::wrap)
     }
 
@@ -145,27 +181,63 @@ impl TreeHost {
 
     fn inputs(&self, device: &Device) -> Result<TreeDeviceInputs> {
         let (batch, rows) = (self.parents.len(), self.rows());
+        let sliding_base = self
+            .sliding_bases()?
+            .map(|bases| Tensor::from_vec(bases, (batch,), device))
+            .transpose()?;
+        let sliding_seq_lens = self
+            .sliding_seq_lens()?
+            .map(|lens| Tensor::from_vec(lens, (batch,), device))
+            .transpose()?;
         Ok(TreeDeviceInputs {
             parents: Tensor::from_vec(self.flat_parents(), (batch, rows), device)?,
             base: Tensor::from_vec(self.bases()?, (batch,), device)?,
             seq_lens: Tensor::from_vec(self.seq_lens()?, (batch,), device)?,
+            sliding_base,
+            sliding_seq_lens,
         })
     }
 
     /// The `[batch, rows, n_kv]` mask [`speculative_tree_attention_mask`] builds, on the host.
-    fn attention_mask(&self, n_kv: usize, dtype: DType, device: &Device) -> Result<Tensor> {
+    fn attention_mask(
+        &self,
+        n_kv: usize,
+        window: Option<usize>,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Tensor> {
         let (batch, rows) = (self.parents.len(), self.rows());
+        let depths = self.depths();
         let mut mask = vec![f32::NEG_INFINITY; batch * rows * n_kv];
-        for (seq, (tree, &base)) in self.parents.iter().zip(&self.base_positions).enumerate() {
+        for (seq, ((tree, &base), seq_depths)) in self
+            .parents
+            .iter()
+            .zip(&self.base_positions)
+            .zip(&depths)
+            .enumerate()
+        {
+            let base = match (window, self.sliding_window) {
+                (Some(_), Some((table_window, block_size))) => {
+                    Self::sliding_base_at(base, table_window, block_size)
+                }
+                _ => base,
+            };
             for row in 0..rows {
                 let out = &mut mask[(seq * rows + row) * n_kv..(seq * rows + row + 1) * n_kv];
-                out[..base.min(n_kv)].fill(0.0);
+                let q_pos = base + seq_depths[row];
+                let prefix_start = window.map_or(0, |w| q_pos.saturating_add(1).saturating_sub(w));
+                let prefix_end = base.min(n_kv);
+                if prefix_start < prefix_end {
+                    out[prefix_start..prefix_end].fill(0.0);
+                }
                 let mut current = Some(row);
+                let mut dist = 0usize;
                 while let Some(node) = current {
-                    if base + node < n_kv {
+                    if base + node < n_kv && window.is_none_or(|w| dist < w) {
                         out[base + node] = 0.0;
                     }
                     current = usize::try_from(tree[node]).ok();
+                    dist += 1;
                 }
             }
         }
@@ -175,6 +247,7 @@ impl TreeHost {
 
 // one sequence-per-row block table, each sequence's cells and the mask
 type TreeAttentionInputs = (Tensor, Tensor, Tensor);
+type AttentionCacheKey = (DeviceLocation, usize, Option<usize>);
 
 /// A tree verify step: its trees on the host (none in a captured graph's step, whose buffers each replay refreshes)
 /// and on each device, the inputs its attention layers share, and the K/V rows they wrote for the commit.
@@ -183,8 +256,8 @@ pub struct SpeculativeTreeStep {
     batch: usize,
     rows: usize,
     device: HashMap<DeviceLocation, TreeDeviceInputs>,
-    // per (device, cells): each sequence's block table row, its cells and the mask, built once for every layer
-    attention: Mutex<HashMap<(DeviceLocation, usize), TreeAttentionInputs>>,
+    // per (device, cells, window): each sequence's block table row, its cells and the mask, built once for every layer
+    attention: Mutex<HashMap<AttentionCacheKey, TreeAttentionInputs>>,
     kv_rows: Mutex<Vec<TreeKvRows>>,
 }
 
@@ -202,6 +275,16 @@ impl SpeculativeTreeStep {
     pub fn new(
         parents: Vec<Vec<i32>>,
         base_positions: Vec<usize>,
+        devices: &[Device],
+    ) -> Result<Self> {
+        Self::new_with_sliding(parents, base_positions, None, devices)
+    }
+
+    /// Like [`Self::new`], with `(window, block_size)` for models whose sliding layers read a window-sliced block table.
+    pub fn new_with_sliding(
+        parents: Vec<Vec<i32>>,
+        base_positions: Vec<usize>,
+        sliding_window: Option<(usize, usize)>,
         devices: &[Device],
     ) -> Result<Self> {
         let rows = parents.first().map_or(0, Vec::len);
@@ -226,6 +309,7 @@ impl SpeculativeTreeStep {
             TreeHost {
                 parents,
                 base_positions,
+                sliding_window,
             },
             devices,
         )
@@ -334,9 +418,10 @@ impl SpeculativeTreeStep {
         &self,
         row_tables: &Tensor,
         n_kv: usize,
+        window: Option<usize>,
         device: &Device,
     ) -> Result<TreeAttentionInputs> {
-        let key = (device.location(), n_kv);
+        let key = (device.location(), n_kv, window);
         let mut cached = self
             .attention
             .lock()
@@ -351,8 +436,12 @@ impl SpeculativeTreeStep {
             .squeeze(1)?
             .contiguous()?;
         let inputs = self.inputs_on(device)?;
-        let mask = self.attention_mask(inputs, n_kv, device)?;
-        let shared = (table, inputs.seq_lens.clone(), mask);
+        let (base, seq_lens) = match (window, &inputs.sliding_base, &inputs.sliding_seq_lens) {
+            (Some(_), Some(base), Some(seq_lens)) => (base, seq_lens),
+            _ => (&inputs.base, &inputs.seq_lens),
+        };
+        let mask = self.attention_mask(&inputs.parents, base, n_kv, window, device)?;
+        let shared = (table, seq_lens.clone(), mask);
         cached.insert(key, shared.clone());
         Ok(shared)
     }
@@ -360,35 +449,40 @@ impl SpeculativeTreeStep {
     #[cfg(feature = "cuda")]
     fn attention_mask(
         &self,
-        inputs: &TreeDeviceInputs,
+        parents: &Tensor,
+        base: &Tensor,
         n_kv: usize,
+        window: Option<usize>,
         device: &Device,
     ) -> Result<Tensor> {
         if device.is_cuda() {
-            return crate::cuda::speculative_tree::tree_attention_mask(
-                &inputs.parents,
-                &inputs.base,
-                n_kv,
-            );
+            return crate::cuda::speculative_tree::tree_attention_mask(parents, base, n_kv, window);
         }
-        self.host_attention_mask(n_kv, device)
+        self.host_attention_mask(n_kv, window, device)
     }
 
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(all(feature = "cuda")))]
     fn attention_mask(
         &self,
-        _inputs: &TreeDeviceInputs,
+        _parents: &Tensor,
+        _base: &Tensor,
         n_kv: usize,
+        window: Option<usize>,
         device: &Device,
     ) -> Result<Tensor> {
-        self.host_attention_mask(n_kv, device)
+        self.host_attention_mask(n_kv, window, device)
     }
 
-    fn host_attention_mask(&self, n_kv: usize, device: &Device) -> Result<Tensor> {
+    fn host_attention_mask(
+        &self,
+        n_kv: usize,
+        window: Option<usize>,
+        device: &Device,
+    ) -> Result<Tensor> {
         self.host
             .as_ref()
             .ok_or_else(|| inference_tensor::Error::msg("a captured tree step masks on CUDA only"))?
-            .attention_mask(n_kv, DType::F16, device)
+            .attention_mask(n_kv, window, DType::F16, device)
     }
 }
 
@@ -408,7 +502,7 @@ mod tests {
         assert_eq!(host.depths(), vec![vec![0, 1, 1, 2]]);
         assert_eq!(step.positions(&device)?.to_vec1::<u32>()?, [2, 3, 3, 4]);
         let mask = host
-            .attention_mask(8, DType::F32, &device)?
+            .attention_mask(8, None, DType::F32, &device)?
             .to_vec3::<f32>()?;
         let open = |row: usize| {
             mask[0][row]
@@ -421,6 +515,21 @@ mod tests {
         assert_eq!(open(1), [o, o, o, o, x, x, x, x]);
         assert_eq!(open(2), [o, o, o, x, o, x, x, x]);
         assert_eq!(open(3), [o, o, o, o, x, o, x, x]);
+
+        // window 3 keeps each row's last 3 positions (including itself)
+        let win = host
+            .attention_mask(8, Some(3), DType::F32, &device)?
+            .to_vec3::<f32>()?;
+        let open_w = |row: usize| {
+            win[0][row]
+                .iter()
+                .map(|v| v.is_finite())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(open_w(0), [o, o, o, x, x, x, x, x]);
+        assert_eq!(open_w(1), [x, o, o, o, x, x, x, x]);
+        assert_eq!(open_w(2), [x, o, o, x, o, x, x, x]);
+        assert_eq!(open_w(3), [x, x, o, o, x, o, x, x]);
         Ok(())
     }
 
@@ -449,19 +558,57 @@ mod tests {
         )?;
         let inputs = &step.device_inputs()[&device.location()];
         let n_kv = 64;
-        let cuda = crate::cuda::speculative_tree::tree_attention_mask(
-            &inputs.parents,
-            &inputs.base,
-            n_kv,
+        for window in [None, Some(4), Some(16)] {
+            let cuda = crate::cuda::speculative_tree::tree_attention_mask(
+                &inputs.parents,
+                &inputs.base,
+                n_kv,
+                window,
+            )?;
+            let host = step.host().expect("a host-built step").attention_mask(
+                n_kv,
+                window,
+                DType::F16,
+                &device,
+            )?;
+            assert_eq!(
+                cuda.to_dtype(DType::F32)?.to_vec3::<f32>()?,
+                host.to_dtype(DType::F32)?.to_vec3::<f32>()?,
+                "window={window:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sliding_tree_offsets_follow_the_sliced_block_table() -> Result<()> {
+        let device = Device::Cpu;
+        // block_size=16, window=16: base=40 drops block 0 (cells 0..16), keeping local base=24
+        let step = SpeculativeTreeStep::new_with_sliding(
+            vec![vec![-1, 0, 0, 1, 2]],
+            vec![40],
+            Some((16, 16)),
+            std::slice::from_ref(&device),
         )?;
-        let host =
-            step.host()
-                .expect("a host-built step")
-                .attention_mask(n_kv, DType::F16, &device)?;
-        assert_eq!(
-            cuda.to_dtype(DType::F32)?.to_vec3::<f32>()?,
-            host.to_dtype(DType::F32)?.to_vec3::<f32>()?
-        );
+        let host = step.host().expect("a host-built step");
+        assert_eq!(host.sliding_bases()?, Some(vec![24]));
+        assert_eq!(host.sliding_seq_lens()?, Some(vec![29]));
+        let mask = host
+            .attention_mask(32, Some(16), DType::F32, &device)?
+            .to_vec3::<f32>()?;
+        let open = |row: usize| {
+            mask[0][row]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| v.is_finite().then_some(i))
+                .collect::<Vec<_>>()
+        };
+        // row 0 (q_pos=40) attends logical 25..=40 -> local 9..=24
+        assert_eq!(open(0), (9..=24).collect::<Vec<_>>());
+        // row 3 (parent=1, depth=2, q_pos=42) attends logical 27..40 plus ancestors 0, 1, 3
+        let mut expected = (11..24).collect::<Vec<_>>();
+        expected.extend([24, 25, 27]);
+        assert_eq!(open(3), expected);
         Ok(())
     }
 

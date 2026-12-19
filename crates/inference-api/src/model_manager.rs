@@ -127,7 +127,8 @@ pub struct ManagedLoadRequest {
     /// `auto_depth`, `draft_sampling`, `draft_isq`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtp: Option<MtpSpec>,
-    /// For a text GGUF, one of its entry's `projectors`; unset takes its only one, and none when there are several.
+    /// For a text GGUF, one of its entry's `projectors`, or `"none"` to skip auto-selecting a sibling projector; unset
+    /// takes its only one, and none when there are several.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mmproj: Option<String>,
     /// For a GGUF, the Hugging Face repository its config and tokenizer come from, when its metadata names no base model.
@@ -157,6 +158,9 @@ pub struct ManagedLoadRequest {
     #[schema(minimum = 1)]
     pub loop_passes: Option<u64>,
 }
+
+// explicit `mmproj` value opting out of sibling projector auto-selection
+const NO_MMPROJ: &str = "none";
 
 /// A load the manager keeps under its model id: the request its last successful load used, and whether the server
 /// loads it again when it starts.
@@ -521,6 +525,7 @@ impl ModelManager {
             Source::Repo(_) => None,
         };
         let projector = match (&source, &request.mmproj) {
+            (Source::Local(_), Some(mmproj)) if mmproj.eq_ignore_ascii_case(NO_MMPROJ) => None,
             (Source::Local(entry), Some(mmproj)) if entry.projectors.contains(mmproj) => {
                 Some(mmproj.clone())
             }

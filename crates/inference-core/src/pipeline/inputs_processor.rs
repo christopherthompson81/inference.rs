@@ -982,6 +982,10 @@ pub mod text_models_inputs_processor {
             });
             tables
         });
+        let tree = use_staged_speculative
+            && input_seqs
+                .iter()
+                .any(|seq| seq.staged_speculative_tree().is_some());
         let mut host_input_width = None;
         for (seq_idx, (seq, ctxt)) in input_seqs.iter().zip(toks).enumerate() {
             let staged_speculative = if use_staged_speculative && !use_device_staged {
@@ -1063,7 +1067,12 @@ pub mod text_models_inputs_processor {
                 slot_mappings.push(slot_mapping);
 
                 for row in 0..query_len {
-                    let full_context_len = start_pos + row + 1;
+                    // a tree step's sliding table covers row 0's window through the last row's write
+                    let full_context_len = if tree {
+                        start_pos + query_len
+                    } else {
+                        start_pos + row + 1
+                    };
 
                     full_paged_attn_context_lens.push(full_context_len);
                     if paged_attn_metadata.window_keeps_prompt {
@@ -1073,7 +1082,12 @@ pub mod text_models_inputs_processor {
                     let paged_attn_context_len = if let Some(sliding_window) =
                         paged_attn_metadata.sliding_window
                     {
-                        let window_start = full_context_len.saturating_sub(sliding_window);
+                        let window_pos = if tree {
+                            start_pos + 1
+                        } else {
+                            full_context_len
+                        };
+                        let window_start = window_pos.saturating_sub(sliding_window);
                         let block_aligned_start = (window_start / paged_attn_metadata.block_size)
                             * paged_attn_metadata.block_size;
                         full_context_len - block_aligned_start
@@ -1127,10 +1141,6 @@ pub mod text_models_inputs_processor {
                 }
                 .with_sliding_tables(sliding_tables),
             );
-            let tree = use_staged_speculative
-                && input_seqs
-                    .iter()
-                    .any(|seq| seq.staged_speculative_tree().is_some());
             if !tree {
                 Some(rows.build()?)
             } else {
@@ -1155,11 +1165,16 @@ pub mod text_models_inputs_processor {
                     })
                     .collect::<Vec<_>>();
                 let devices = mapper.unwrap().get_unique_devices();
-                let step = Arc::new(inference_nn::speculative::SpeculativeTreeStep::new(
-                    parents,
-                    seqlen_offsets.clone(),
-                    &devices,
-                )?);
+                let step = Arc::new(
+                    inference_nn::speculative::SpeculativeTreeStep::new_with_sliding(
+                        parents,
+                        seqlen_offsets.clone(),
+                        paged_attn_input
+                            .sliding_window
+                            .map(|window| (window, paged_attn_input.block_size)),
+                        &devices,
+                    )?,
+                );
                 let mut meta = rows.build()?;
                 meta.rope_positions = Some(
                     devices

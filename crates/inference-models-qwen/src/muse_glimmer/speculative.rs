@@ -11,6 +11,7 @@ use inference_tensor::{Result, Tensor};
 use crate::speculative::{
     MtpConfig, MtpRuntimeConfig, SpeculativeAttachInfo, SpeculativeBatchPlan, SpeculativeCommitRow,
     SpeculativeConfig, SpeculativeGraphPlan, SpeculativeGraphState, SpeculativeTargetMixin,
+    SpeculativeTreeStep,
 };
 
 use super::MuseGlimmerModel;
@@ -19,6 +20,7 @@ use super::text::TextModel;
 /// A verify step's taps over its logits rows, carried across a graph replay.
 struct GlimmerSpecGraphState {
     taps: Vec<Tensor>,
+    tree_step: Option<Arc<SpeculativeTreeStep>>,
 }
 
 impl SpeculativeGraphState for GlimmerSpecGraphState {
@@ -34,7 +36,10 @@ impl SpeculativeGraphState for GlimmerSpecGraphState {
                 tensors.len()
             );
         }
-        Ok(Box::new(Self { taps: tensors }))
+        Ok(Box::new(Self {
+            taps: tensors,
+            tree_step: self.tree_step.clone(),
+        }))
     }
 
     fn for_real_batch(&self, real_batch: usize) -> Result<Box<dyn SpeculativeGraphState>> {
@@ -49,7 +54,10 @@ impl SpeculativeGraphState for GlimmerSpecGraphState {
                 t.narrow(0, 0, real_batch)
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Box::new(Self { taps }))
+        Ok(Box::new(Self {
+            taps,
+            tree_step: self.tree_step.clone(),
+        }))
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -65,6 +73,8 @@ pub(super) struct SpecState {
     layers: Vec<usize>,
     spec_taps: Mutex<Option<Vec<Tensor>>>,
     prompt_taps: Mutex<Option<Vec<Tensor>>>,
+    last_tree_step: Mutex<Option<Arc<SpeculativeTreeStep>>>,
+    deferred_tree_moves: Mutex<Option<(Arc<SpeculativeTreeStep>, Tensor)>>,
 }
 
 impl SpecState {
@@ -74,6 +84,58 @@ impl SpecState {
 
     pub(super) fn tap_layers(&self) -> &[usize] {
         &self.layers
+    }
+
+    pub(super) fn set_tree_step(&self, step: Option<Arc<SpeculativeTreeStep>>) {
+        *self.last_tree_step.lock().expect("tree step poisoned") = step;
+    }
+
+    pub(super) fn take_tree_step(&self) -> Option<Arc<SpeculativeTreeStep>> {
+        self.last_tree_step
+            .lock()
+            .expect("tree step poisoned")
+            .take()
+    }
+
+    pub(super) fn tree_step(&self) -> Option<Arc<SpeculativeTreeStep>> {
+        self.last_tree_step
+            .lock()
+            .expect("tree step poisoned")
+            .clone()
+    }
+
+    pub(super) fn defer_tree_moves(&self, step: Arc<SpeculativeTreeStep>, flat: Tensor) {
+        *self
+            .deferred_tree_moves
+            .lock()
+            .expect("tree moves poisoned") = Some((step, flat));
+    }
+
+    pub(super) fn take_deferred_tree_moves(&self) -> Option<(Arc<SpeculativeTreeStep>, Tensor)> {
+        self.deferred_tree_moves
+            .lock()
+            .expect("tree moves poisoned")
+            .take()
+    }
+
+    pub(super) fn gather_spec_taps(&self, flat: &Tensor) -> Result<()> {
+        let mut guard = self.spec_taps.lock().expect("spec taps poisoned");
+        let Some(taps) = guard.as_mut() else {
+            return Ok(());
+        };
+        for tap in taps.iter_mut() {
+            let dims = tap.dims().to_vec();
+            let flat = flat
+                .narrow(0, 0, dims[0] * dims[1])?
+                .to_device(tap.device())?;
+            let merged = vec![dims[0] * dims[1], dims[2]];
+            *tap = tap
+                .contiguous()?
+                .reshape(merged)?
+                .index_select(&flat, 0)?
+                .reshape(dims)?;
+        }
+        Ok(())
     }
 
     /// A forward's taps (every row); `logits` selects the rows a verify's drafting reads.
@@ -98,6 +160,11 @@ impl SpecState {
         self.layers.clear();
         *self.spec_taps.lock().expect("spec taps poisoned") = None;
         *self.prompt_taps.lock().expect("prompt taps poisoned") = None;
+        *self.last_tree_step.lock().expect("tree step poisoned") = None;
+        *self
+            .deferred_tree_moves
+            .lock()
+            .expect("tree moves poisoned") = None;
     }
 }
 
@@ -198,6 +265,14 @@ impl DrafterTarget for MuseGlimmerModel {
             .draft_lm_head
             .clone()
             .unwrap_or_else(|| self.text.lm_head.clone())
+    }
+
+    fn verifies_trees(&self) -> bool {
+        SpeculativeTargetMixin::supports_tree_verify(self)
+    }
+
+    fn drafts_launched(&self) -> Result<()> {
+        self.text.flush_tree_moves()
     }
 }
 
@@ -323,10 +398,27 @@ impl SpeculativeTargetMixin for MuseGlimmerModel {
         }
     }
 
+    fn supports_tree_verify(&self) -> bool {
+        self.text.supports_tree_verify()
+    }
+
+    fn speculative_tree_commit(
+        &mut self,
+        paths: &[(usize, Vec<usize>)],
+        defer: bool,
+    ) -> Result<()> {
+        self.text.commit_tree_paths(paths, defer)
+    }
+
+    fn speculative_tree_flush(&mut self) -> Result<()> {
+        self.text.flush_tree_moves()
+    }
+
     fn take_speculative_graph_state(&self) -> Option<Box<dyn SpeculativeGraphState>> {
         self.text.spec.drafter()?;
         let taps = self.spec_taps()?;
-        Some(Box::new(GlimmerSpecGraphState { taps }))
+        let tree_step = self.text.spec.tree_step();
+        Some(Box::new(GlimmerSpecGraphState { taps, tree_step }))
     }
 
     fn install_speculative_graph_state(&self, state: &dyn SpeculativeGraphState) -> Result<()> {
@@ -340,6 +432,7 @@ impl SpeculativeTargetMixin for MuseGlimmerModel {
                 inference_tensor::Error::msg("foreign speculative graph state for Muse Glimmer")
             })?;
         *self.text.spec.spec_taps.lock().expect("spec taps poisoned") = Some(state.taps.clone());
+        self.text.spec.set_tree_step(state.tree_step.clone());
         Ok(())
     }
 

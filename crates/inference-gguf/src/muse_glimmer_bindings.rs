@@ -13,20 +13,30 @@ pub const PROJECTOR: &str = "muse-glimmer";
 // 1.5's projector: 1.0's graph, its video pooled further
 pub const PROJECTOR_1_5: &str = "muse-glimmer-1.5";
 pub const COLLAPSED_TEMPORAL_CONFIG_KEY: &str = "_inference_muse_glimmer_gguf_collapsed_temporal";
+pub const TEMPORAL_PATCH_EMBED_SECOND: &str = "v.patch_embd.weight.1";
 
 pub fn build_muse_glimmer_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
     validate_architecture(archive, "muse-glimmer")?;
-    if projector_type(archive)? != Some(PROJECTOR_1_5) {
-        validate_projector(archive, PROJECTOR)?;
-    }
-    build_muse_glimmer_bindings_from_inventory(&TensorInventory::from_archive(archive))
+    let has_projector = match projector_type(archive)? {
+        Some(PROJECTOR | PROJECTOR_1_5) => true,
+        Some(_) => {
+            validate_projector(archive, PROJECTOR)?;
+            true
+        }
+        None => false,
+    };
+    build_muse_glimmer_bindings_from_inventory(
+        &TensorInventory::from_archive(archive),
+        has_projector,
+    )
 }
 
 pub fn normalize_muse_glimmer_config(
     loader_type: &MultimodalLoaderType,
     config: &str,
+    collapsed_temporal: bool,
 ) -> Result<String> {
-    if !matches!(loader_type, MultimodalLoaderType::MuseGlimmer) {
+    if !matches!(loader_type, MultimodalLoaderType::MuseGlimmer) || !collapsed_temporal {
         return Ok(config.to_string());
     }
     let mut config: serde_json::Value =
@@ -43,11 +53,14 @@ pub fn normalize_muse_glimmer_config(
 
 fn build_muse_glimmer_bindings_from_inventory(
     inventory: &TensorInventory<'_>,
+    has_projector: bool,
 ) -> Result<GgufBindingMap> {
     let mut bindings = GgufBindingMap::new();
     bind_text(inventory, &mut bindings)?;
-    bind_vision(inventory, &mut bindings)?;
-    bind_projector(inventory, &mut bindings)?;
+    if has_projector {
+        bind_vision(inventory, &mut bindings)?;
+        bind_projector(inventory, &mut bindings)?;
+    }
     Ok(bindings)
 }
 
@@ -116,13 +129,25 @@ fn bind_text(inventory: &TensorInventory<'_>, bindings: &mut GgufBindingMap) -> 
 
 fn bind_vision(inventory: &TensorInventory<'_>, bindings: &mut GgufBindingMap) -> Result<()> {
     let root = "model.vision_tower";
-    bind_required_with(
-        inventory,
-        bindings,
-        format!("{root}.patch_embedder.patch_embedding.weight"),
-        "v.patch_embd.weight",
-        collapsed_patch_embedding,
-    )?;
+    let native_patch = format!("{root}.patch_embedder.patch_embedding.weight");
+    if inventory.contains(TEMPORAL_PATCH_EMBED_SECOND) {
+        let first_shape = inventory.shape("v.patch_embd.weight")?;
+        let second_shape = inventory.shape(TEMPORAL_PATCH_EMBED_SECOND)?;
+        if first_shape != second_shape {
+            bail!(
+                "{FAMILY} GGUF temporal patch tensors have different shapes: {first_shape:?} vs {second_shape:?}"
+            );
+        }
+        bindings.insert(native_patch, paired_patch_embedding(first_shape)?);
+    } else {
+        bind_required_with(
+            inventory,
+            bindings,
+            native_patch,
+            "v.patch_embd.weight",
+            collapsed_patch_embedding,
+        )?;
+    }
     bind_required(
         inventory,
         bindings,
@@ -184,6 +209,28 @@ fn collapsed_patch_embedding(source: String, shape: &[usize]) -> Result<GgufTens
     Ok(GgufTensorBinding::tensor(source).reshape(vec![shape[0], input_size]))
 }
 
+// 1.5 splits the pt=2 temporal slabs into `v.patch_embd.weight` and `.1`, each [out, 3, ps, ps]
+fn paired_patch_embedding(shape: &[usize]) -> Result<GgufTensorBinding> {
+    if shape.len() != 4 {
+        bail!("{FAMILY} GGUF temporal patch embedding must have rank 4, found {shape:?}");
+    }
+    let frame_size = shape[1..].iter().try_fold(1usize, |size, dimension| {
+        size.checked_mul(*dimension)
+            .context("Muse-Glimmer GGUF patch embedding size overflow")
+    })?;
+    let full_input = frame_size
+        .checked_mul(2)
+        .context("Muse-Glimmer GGUF temporal patch embedding size overflow")?;
+    Ok(GgufTensorBinding::stack(
+        vec![
+            GgufTensorBinding::tensor("v.patch_embd.weight"),
+            GgufTensorBinding::tensor(TEMPORAL_PATCH_EMBED_SECOND),
+        ],
+        1,
+    )
+    .reshape(vec![shape[0], full_input]))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -206,7 +253,7 @@ mod tests {
                 .iter()
                 .map(|(name, shape)| (name.as_str(), shape.as_slice())),
         );
-        let bindings = build_muse_glimmer_bindings_from_inventory(&inventory).unwrap();
+        let bindings = build_muse_glimmer_bindings_from_inventory(&inventory, true).unwrap();
         let ignored = BTreeSet::from([
             "blk.0.attn_q_norm.weight".to_string(),
             "blk.0.attn_k_norm.weight".to_string(),
@@ -254,7 +301,7 @@ mod tests {
                 .map(|(name, shape)| (name.as_str(), shape.as_slice())),
         );
 
-        let error = build_muse_glimmer_bindings_from_inventory(&inventory).unwrap_err();
+        let error = build_muse_glimmer_bindings_from_inventory(&inventory, true).unwrap_err();
         assert!(error.to_string().contains("must have rank 4"));
     }
 
@@ -263,11 +310,57 @@ mod tests {
         let normalized = normalize_muse_glimmer_config(
             &MultimodalLoaderType::MuseGlimmer,
             r#"{"text_config":{},"vision_config":{}}"#,
+            true,
         )
         .unwrap();
         let normalized: serde_json::Value = serde_json::from_str(&normalized).unwrap();
         assert_eq!(normalized[COLLAPSED_TEMPORAL_CONFIG_KEY], true);
         assert_eq!(normalized["vision_config"], serde_json::json!({}));
+
+        let paired = normalize_muse_glimmer_config(
+            &MultimodalLoaderType::MuseGlimmer,
+            r#"{"text_config":{},"vision_config":{}}"#,
+            false,
+        )
+        .unwrap();
+        let paired: serde_json::Value = serde_json::from_str(&paired).unwrap();
+        assert!(paired.get(COLLAPSED_TEMPORAL_CONFIG_KEY).is_none());
+    }
+
+    #[test]
+    fn paired_temporal_patch_embedding_stacks_both_slabs() {
+        let mut tensors = tensor_inventory();
+        tensors.push((TEMPORAL_PATCH_EMBED_SECOND.to_string(), vec![8, 3, 2, 2]));
+        let inventory = TensorInventory::new(
+            tensors
+                .iter()
+                .map(|(name, shape)| (name.as_str(), shape.as_slice())),
+        );
+        let bindings = build_muse_glimmer_bindings_from_inventory(&inventory, true).unwrap();
+        let sources = binding_sources(&bindings);
+        assert!(sources.contains("v.patch_embd.weight"));
+        assert!(sources.contains(TEMPORAL_PATCH_EMBED_SECOND));
+    }
+
+    #[test]
+    fn text_only_inventory_skips_vision_bindings() {
+        let tensors = tensor_inventory();
+        let inventory = TensorInventory::new(
+            tensors
+                .iter()
+                .map(|(name, shape)| (name.as_str(), shape.as_slice())),
+        );
+        let bindings = build_muse_glimmer_bindings_from_inventory(&inventory, false).unwrap();
+        assert!(
+            bindings
+                .get("model.language_model.embed_tokens.weight")
+                .is_some()
+        );
+        assert!(
+            bindings
+                .get("model.vision_tower.patch_embedder.patch_embedding.weight")
+                .is_none()
+        );
     }
 
     #[test]

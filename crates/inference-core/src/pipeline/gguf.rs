@@ -10,7 +10,7 @@ use crate::gguf::{
     convert_gguf_metadata_to_hf_tokenizer, get_gguf_chat_template_from_metadata,
     multimodal_bindings::build_gemma4_bindings,
     multimodal_vision_registry::{self, resolve_native_multimodal_gguf},
-    muse_glimmer_bindings::normalize_muse_glimmer_config,
+    muse_glimmer_bindings::{TEMPORAL_PATCH_EMBED_SECOND, normalize_muse_glimmer_config},
     normal_bindings::build_normal_bindings,
     normal_config::{
         normal_loader_hint_from_external_config, normalize_external_normal_config,
@@ -149,10 +149,16 @@ fn preferred_hf_config(files: &[String]) -> Option<&'static str> {
     }
 }
 
-// a multimodal architecture whose text GGUF also loads alone
-const TEXT_ONLY_MULTIMODAL_ARCHITECTURE: &str = "gemma4";
+// multimodal architectures whose text GGUF also loads alone without a projector
+const TEXT_ONLY_MULTIMODAL_ARCHITECTURES: &[&str] = &["gemma4", "muse-glimmer"];
 // the towers a text-only load leaves out of the base model's config
 const TOWER_CONFIGS: &[&str] = &["vision_config", "audio_config"];
+
+fn is_text_only_multimodal_architecture(architecture: &str) -> bool {
+    TEXT_ONLY_MULTIMODAL_ARCHITECTURES
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(architecture))
+}
 
 fn requires_multimodal_projector(architecture: &str) -> bool {
     PROJECTOR_REQUIRED_ARCHITECTURES
@@ -160,13 +166,13 @@ fn requires_multimodal_projector(architecture: &str) -> bool {
         .any(|candidate| candidate.eq_ignore_ascii_case(architecture))
 }
 
-// a text GGUF of a multimodal architecture that also loads alone (Gemma 4's), given without a projector
+// a text GGUF of a multimodal architecture that also loads alone, given without a projector
 fn is_text_only_multimodal(weights: &[PathBuf]) -> Result<bool> {
     let archive = inference_quant::GgufArchive::open(weights)?;
     Ok(matches!(
         archive.metadata_value("general.architecture"),
         Some(inference_tensor::quantized::gguf_file::Value::String(architecture))
-            if architecture == TEXT_ONLY_MULTIMODAL_ARCHITECTURE
+            if is_text_only_multimodal_architecture(architecture)
     ))
 }
 
@@ -263,10 +269,11 @@ fn template_file_has_chat_template(file: &std::path::Path) -> bool {
 fn prepare_native_multimodal_config(
     loader_type: &MultimodalLoaderType,
     config: &str,
+    collapsed_temporal: bool,
 ) -> Result<String> {
     let config = super::isq::sanitize_quantized_weight_source_config(config)?;
     let config = normalize_qwen_multimodal_config(loader_type, &config)?;
-    normalize_muse_glimmer_config(loader_type, &config)
+    normalize_muse_glimmer_config(loader_type, &config, collapsed_temporal)
 }
 
 struct NativeNormalLoadArgs<'a> {
@@ -1186,8 +1193,8 @@ impl GGUFLoader {
             }
             _ => None,
         };
-        // the text half of Gemma 4 runs on its multimodal model without the towers
-        if architecture == TEXT_ONLY_MULTIMODAL_ARCHITECTURE {
+        // the text half of Gemma 4 and Muse Glimmer runs on their multimodal models without the towers
+        if is_text_only_multimodal_architecture(architecture) {
             return self.load_native_multimodal(NativeMultimodalLoadArgs {
                 paths,
                 mmproj_paths: &[],
@@ -1634,13 +1641,15 @@ impl GGUFLoader {
                 "multimodal GGUF architecture `{architecture}` requires its original `config.json`; pass `--tok-model-id <original-model-id>`"
             );
         };
-        let config = if architecture == TEXT_ONLY_MULTIMODAL_ARCHITECTURE && mmproj_paths.is_empty()
-        {
-            without_tower_configs(&config)?
-        } else {
-            config
-        };
-        let config = prepare_native_multimodal_config(&loader_type, &config)?;
+        let config =
+            if is_text_only_multimodal_architecture(&architecture) && mmproj_paths.is_empty() {
+                without_tower_configs(&config)?
+            } else {
+                config
+            };
+        let collapsed_temporal =
+            !mmproj_paths.is_empty() && !archive.contains_tensor(TEMPORAL_PATCH_EMBED_SECOND);
+        let config = prepare_native_multimodal_config(&loader_type, &config, collapsed_temporal)?;
         let config = stamp_qk_rope_layout(&config, rope_pairing)?;
         #[cfg(feature = "models-gemma")]
         if architecture == "gemma3" {
@@ -2126,6 +2135,8 @@ mod tests {
         assert!(!requires_multimodal_projector("qwen35moe"));
         assert!(!requires_multimodal_projector("mistral3"));
         assert!(requires_multimodal_projector("muse-glimmer"));
+        assert!(super::is_text_only_multimodal_architecture("gemma4"));
+        assert!(super::is_text_only_multimodal_architecture("muse-glimmer"));
     }
 
     #[test]
@@ -2157,7 +2168,7 @@ mod tests {
             MultimodalLoaderType::Qwen3_5Moe,
             MultimodalLoaderType::Qwen4Exp,
         ] {
-            let config = prepare_native_multimodal_config(&loader_type, raw).unwrap();
+            let config = prepare_native_multimodal_config(&loader_type, raw, true).unwrap();
             let config: serde_json::Value = serde_json::from_str(&config).unwrap();
             assert!(config["quantization_config"].is_null(), "{loader_type:?}");
             assert!(

@@ -171,6 +171,8 @@ struct Floor {
 struct Profile {
     name: String,
     fingerprint: KvFingerprint,
+    #[serde(default)]
+    sliding: Option<Floor>,
     floors: std::collections::BTreeMap<usize, Floor>,
 }
 
@@ -238,6 +240,13 @@ pub fn plan(
             .find(|profile| profile.fingerprint == fingerprint)
         {
             Some(profile) => {
+                if let Some(sliding) = profile.sliding {
+                    for (layer, cache) in types.iter_mut().enumerate() {
+                        if model.layer_sliding_window(layer).is_some() {
+                            *cache = raised(*cache, sliding);
+                        }
+                    }
+                }
                 for (&layer, &floor) in &profile.floors {
                     if let Some(cache) = types.get_mut(layer) {
                         *cache = raised(*cache, floor);
@@ -400,6 +409,27 @@ mod tests {
         assert_eq!(plan.layers[10], PagedCacheType::Quant { k: 8, v: 8 });
         let uniform: PagedCacheLayers = "uniform".parse().unwrap();
         assert!(super::plan(Q4, &uniform, &unprofiled).is_uniform(Q4, &unprofiled));
+    }
+
+    #[test]
+    fn sliding_profile_raises_windowed_layers_only() {
+        let base = model(52, 6656, 32, 2, 128);
+        let layer_windows = (0..52)
+            .map(|idx| ((idx + 1) % 4 != 0).then_some(2048))
+            .collect();
+        let glimmer = crate::paged_attention::config::WindowedModelConfig {
+            base,
+            layer_windows,
+            prefix_features: None,
+        };
+        let plan = plan(Q4, &PagedCacheLayers::default(), &glimmer);
+        assert!(plan.source.contains("Muse Glimmer"), "{}", plan.source);
+        for (idx, cache) in plan.layers.iter().enumerate() {
+            let expected = if (idx + 1) % 4 != 0 { Q8 } else { Q4 };
+            assert_eq!(*cache, expected, "layer {idx}");
+        }
+        let uniform: PagedCacheLayers = "uniform".parse().unwrap();
+        assert!(super::plan(Q4, &uniform, &glimmer).is_uniform(Q4, &glimmer));
     }
 
     #[test]

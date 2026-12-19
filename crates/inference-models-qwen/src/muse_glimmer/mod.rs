@@ -45,10 +45,13 @@ fn split_model_builders(
     (vision, vb)
 }
 
+const VISION_WEIGHT_SENTINEL: &str = "model.vision_tower.patch_embedder.patch_embedding.weight";
+
 pub struct MuseGlimmerModel {
     text: TextModel,
-    vision: VisionModel,
+    vision: Option<VisionModel>,
     merge_size: usize,
+    video_pool_factor: usize,
     encoder_cache: Arc<Mutex<EncoderCacheManager>>,
 }
 
@@ -67,7 +70,11 @@ impl MuseGlimmerModel {
         cfg.validate()?;
         let comm = normal_loading_metadata.mapper.get_comm_for(0)?;
         let (vision_vb, text_vb) = split_model_builders(vb, &normal_loading_metadata.real_device);
-        let vision = VisionModel::new(&cfg, vision_vb, &comm, is_gptx)?;
+        let vision = if vision_vb.contains_tensor(VISION_WEIGHT_SENTINEL) {
+            Some(VisionModel::new(&cfg, vision_vb, &comm, is_gptx)?)
+        } else {
+            None
+        };
         let text = TextModel::new(
             &cfg.text_config,
             text_vb,
@@ -79,17 +86,23 @@ impl MuseGlimmerModel {
             text,
             vision,
             merge_size: cfg.vision_config.merge_size,
+            video_pool_factor: cfg.vision_config.video_pool_factor(),
             encoder_cache: Arc::new(Mutex::new(EncoderCacheManager::new(ENCODER_CACHE_CAPACITY))),
         })
     }
 
-    fn split_outputs(&self, encoded: &Tensor, grids: &[[u32; 3]]) -> Result<Vec<Tensor>> {
+    fn split_outputs(
+        &self,
+        encoded: &Tensor,
+        grids: &[[u32; 3]],
+        is_video: bool,
+    ) -> Result<Vec<Tensor>> {
+        let divisor = self.merge_size * if is_video { self.video_pool_factor } else { 1 };
         let mut offset = 0usize;
         let mut outputs = Vec::with_capacity(grids.len());
         for [frames, height, width] in grids {
-            let count = *frames as usize
-                * (*height as usize / self.merge_size)
-                * (*width as usize / self.merge_size);
+            let count =
+                *frames as usize * (*height as usize / divisor) * (*width as usize / divisor);
             outputs.push(encoded.narrow(0, offset, count)?);
             offset += count;
         }
@@ -109,14 +122,21 @@ impl MuseGlimmerModel {
         hashes: &[u64],
         modality: CacheModality,
     ) -> Result<Vec<Tensor>> {
+        let vision = self.vision.as_ref().ok_or_else(|| {
+            inference_tensor::Error::msg(
+                "Muse-Glimmer was loaded without a vision projector; pass an mmproj to process images or video",
+            )
+        })?;
+        let is_video = modality == CacheModality::Video;
+        let divisor = self.merge_size * if is_video { self.video_pool_factor } else { 1 };
         let grids = grid_thw
             .to_vec2::<u32>()?
             .into_iter()
             .map(|grid| [grid[0], grid[1], grid[2]])
             .collect::<Vec<_>>();
         if hashes.is_empty() {
-            let encoded = self.vision.forward(pixel_values, grid_thw)?;
-            return self.split_outputs(&encoded, &grids);
+            let encoded = vision.forward(pixel_values, grid_thw, is_video)?;
+            return self.split_outputs(&encoded, &grids, is_video);
         }
         if grids.len() != hashes.len() {
             inference_tensor::bail!(
@@ -158,20 +178,20 @@ impl MuseGlimmerModel {
                 }
                 pixel_offset += patch_count;
             }
-            let encoded = self.vision.forward(
+            let encoded = vision.forward(
                 &Tensor::cat(&miss_pixels, 0)?,
                 &Tensor::stack(&miss_grids, 0)?,
+                is_video,
             )?;
             let miss_grid_values = misses.iter().map(|&index| grids[index]).collect::<Vec<_>>();
-            let miss_outputs = self.split_outputs(&encoded, &miss_grid_values)?;
+            let miss_outputs = self.split_outputs(&encoded, &miss_grid_values, is_video)?;
             let mut cache = self
                 .encoder_cache
                 .lock()
                 .expect("Muse-Glimmer encoder cache poisoned");
             for ((&index, output), grid) in misses.iter().zip(miss_outputs).zip(miss_grid_values) {
-                let expected = grid[0] as usize
-                    * (grid[1] as usize / self.merge_size)
-                    * (grid[2] as usize / self.merge_size);
+                let expected =
+                    grid[0] as usize * (grid[1] as usize / divisor) * (grid[2] as usize / divisor);
                 debug_assert_eq!(output.dim(0)?, expected);
                 cache.insert(modality, hashes[index], vec![output.clone()]);
                 outputs[index] = Some(output);
@@ -262,7 +282,11 @@ impl MuseGlimmerModel {
         }
 
         if let Some(pixel_values_videos) = pixel_values_videos {
-            if self.vision.collapsed_temporal() {
+            if self
+                .vision
+                .as_ref()
+                .is_some_and(VisionModel::collapsed_temporal)
+            {
                 inference_tensor::bail!(
                     "this Muse-Glimmer GGUF projector collapsed temporal patch weights and cannot process video"
                 );
@@ -409,7 +433,9 @@ impl IsqModel for MuseGlimmerModel {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
         uvb.extend(self.text.residual_tensors());
-        uvb.extend(self.vision.residual_tensors());
+        if let Some(vision) = &self.vision {
+            uvb.extend(vision.residual_tensors());
+        }
         uvb.to_safetensors()
     }
 }

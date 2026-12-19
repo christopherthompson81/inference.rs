@@ -63,6 +63,13 @@ pub(super) fn parse_positive_usize(value: &str) -> Result<usize, String> {
     Ok(value)
 }
 
+/// Sentinel `--mmproj` value opting out of sibling projector auto-selection.
+pub const NO_MMPROJ: &str = "none";
+
+pub(crate) fn is_no_mmproj(value: &str) -> bool {
+    value.eq_ignore_ascii_case(NO_MMPROJ)
+}
+
 /// Format options for model loading
 #[derive(Args, Clone, inference_json::FromJson)]
 pub struct FormatOptions {
@@ -75,7 +82,7 @@ pub struct FormatOptions {
     #[arg(short = 'f', long)]
     pub quantized_file: Option<String>,
 
-    /// GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (semicolon-separated)
+    /// GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (`none` skips it)
     #[arg(long)]
     pub mmproj: Option<String>,
 
@@ -202,7 +209,9 @@ impl FormatOptions {
 
         let root = root.unwrap_or_else(|| PathBuf::from("."));
         self.quantized_file = Some(basenames.join(";"));
-        if let Some(mmproj) = self.mmproj.as_ref() {
+        if let Some(mmproj) = self.mmproj.as_ref()
+            && !is_no_mmproj(mmproj)
+        {
             let filenames = split_quantized_filenames(mmproj)?;
             let current_dir = std::env::current_dir()?;
             self.mmproj = Some(

@@ -681,6 +681,17 @@ fn require_projector(mut model: ModelSelected) -> ModelSelected {
     model
 }
 
+fn resolve_gguf_mmproj(format_opts: &FormatOptions) -> (Option<String>, MmprojSelection) {
+    match format_opts.mmproj.as_deref() {
+        Some(mmproj) if crate::args::is_no_mmproj(mmproj) => (None, MmprojSelection::Given),
+        Some(mmproj) => (
+            Some(mmproj.to_string()),
+            gguf_mmproj_selection(format_opts.direct_file_only),
+        ),
+        None => (None, gguf_mmproj_selection(format_opts.direct_file_only)),
+    }
+}
+
 fn gguf_mmproj_selection(direct_file_only: bool) -> MmprojSelection {
     // `-f` without `-m` points at a file: its directory is not a repository to judge
     if direct_file_only {
@@ -793,41 +804,44 @@ fn convert_text_model(
             matformer_slice_name: matformer.slice_name.clone(),
         }),
 
-        (ModelFormat::Gguf, dynamic_lora) => Ok(ModelSelected::GGUF {
-            quant: quantization.quant.clone(),
-            mmproj_selection: gguf_mmproj_selection(format_opts.direct_file_only),
-            tok_model_id: format_opts.tok_model_id.clone(),
-            quantized_model_id: model.model_id.clone(),
-            quantized_filename: gguf_filename(
-                format_opts.quantized_file.as_deref(),
-                quantization.quant.as_deref(),
-            )?,
-            tokenizer_json: model
-                .tokenizer
-                .as_ref()
-                .map(|path| path.to_string_lossy().to_string()),
-            mmproj_filename: format_opts.mmproj.clone(),
-            lora_adapters: adapter.lora.clone(),
-            lora_runtime_config: dynamic_lora.then(|| adapter.lora_runtime_config()),
-            dtype: model.dtype,
-            topology: device
-                .topology
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string()),
-            organization: quantization.isq_organization,
-            write_uqff: None,
-            imatrix: quantization.imatrix.clone(),
-            calibration_file: quantization.calibration_file.clone(),
-            hessians_out: None,
-            max_edge: multimodal.and_then(|options| options.max_edge),
-            max_seq_len: device.max_seq_len,
-            max_batch_size: device.max_batch_size,
-            max_num_images: multimodal.and_then(|options| options.max_num_images),
-            max_image_length: multimodal.and_then(|options| options.max_image_length),
-            hf_cache_path: device.hf_cache.clone(),
-            matformer_config_path: matformer.config_path.clone(),
-            matformer_slice_name: matformer.slice_name.clone(),
-        }),
+        (ModelFormat::Gguf, dynamic_lora) => {
+            let (mmproj_filename, mmproj_selection) = resolve_gguf_mmproj(format_opts);
+            Ok(ModelSelected::GGUF {
+                quant: quantization.quant.clone(),
+                mmproj_selection,
+                tok_model_id: format_opts.tok_model_id.clone(),
+                quantized_model_id: model.model_id.clone(),
+                quantized_filename: gguf_filename(
+                    format_opts.quantized_file.as_deref(),
+                    quantization.quant.as_deref(),
+                )?,
+                tokenizer_json: model
+                    .tokenizer
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().to_string()),
+                mmproj_filename,
+                lora_adapters: adapter.lora.clone(),
+                lora_runtime_config: dynamic_lora.then(|| adapter.lora_runtime_config()),
+                dtype: model.dtype,
+                topology: device
+                    .topology
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                organization: quantization.isq_organization,
+                write_uqff: None,
+                imatrix: quantization.imatrix.clone(),
+                calibration_file: quantization.calibration_file.clone(),
+                hessians_out: None,
+                max_edge: multimodal.and_then(|options| options.max_edge),
+                max_seq_len: device.max_seq_len,
+                max_batch_size: device.max_batch_size,
+                max_num_images: multimodal.and_then(|options| options.max_num_images),
+                max_image_length: multimodal.and_then(|options| options.max_image_length),
+                hf_cache_path: device.hf_cache.clone(),
+                matformer_config_path: matformer.config_path.clone(),
+                matformer_slice_name: matformer.slice_name.clone(),
+            })
+        }
 
         // GGML format
         (ModelFormat::Ggml, false) => Ok(ModelSelected::GGML {

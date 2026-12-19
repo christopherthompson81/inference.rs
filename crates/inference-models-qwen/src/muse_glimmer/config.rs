@@ -29,6 +29,7 @@ serde_default_fn!(usize, default_patch_temporal, 2);
 serde_default_fn!(usize, default_merge_size, 2);
 serde_default_fn!(usize, default_pos_emb_side, 32);
 serde_default_fn!(usize, default_vision_max_positions, 1024);
+serde_default_fn!(usize, default_video_compression_ratio, 1);
 serde_default_fn!(f64, default_layer_norm_eps, 1e-5);
 serde_default_fn!(f64, default_vision_rope_theta, 10_000.0);
 
@@ -253,9 +254,39 @@ pub struct VisionConfig {
     pub rope_parameters: VisionRopeParameters,
     #[serde(default)]
     pub layer_types: Option<Vec<VisionAttentionType>>,
+    #[serde(default)]
+    pub use_ij_pos_encoding: bool,
+    #[serde(default = "default_video_compression_ratio")]
+    pub video_compression_ratio: usize,
+}
+
+impl Default for VisionConfig {
+    fn default() -> Self {
+        Self {
+            hidden_size: default_vision_hidden_size(),
+            intermediate_size: default_vision_intermediate_size(),
+            num_attention_heads: default_vision_heads(),
+            num_hidden_layers: default_vision_layers(),
+            hidden_act: default_vision_activation(),
+            patch_size: default_patch_size(),
+            patch_temporal: default_patch_temporal(),
+            merge_size: default_merge_size(),
+            pos_emb_height: default_pos_emb_side(),
+            pos_emb_width: default_pos_emb_side(),
+            max_position_embeddings: default_vision_max_positions(),
+            layer_norm_eps: default_layer_norm_eps(),
+            rope_parameters: VisionRopeParameters::default(),
+            layer_types: None,
+            use_ij_pos_encoding: false,
+            video_compression_ratio: default_video_compression_ratio(),
+        }
+    }
 }
 
 impl VisionConfig {
+    pub fn video_pool_factor(&self) -> usize {
+        self.video_compression_ratio.isqrt()
+    }
     pub fn layer_types(&self) -> inference_tensor::Result<Vec<VisionAttentionType>> {
         let layer_types = self.layer_types.clone().unwrap_or_else(|| {
             (0..self.num_hidden_layers)
@@ -302,6 +333,15 @@ impl VisionConfig {
         if self.pos_emb_height != self.pos_emb_width {
             inference_tensor::bail!("Muse-Glimmer requires a square learned vision position grid");
         }
+        let pool_factor = self.video_pool_factor();
+        if self.video_compression_ratio == 0
+            || pool_factor.saturating_mul(pool_factor) != self.video_compression_ratio
+        {
+            inference_tensor::bail!(
+                "Muse-Glimmer video_compression_ratio must be a positive perfect square, got {}",
+                self.video_compression_ratio
+            );
+        }
         if !self.layer_norm_eps.is_finite()
             || self.layer_norm_eps <= 0.0
             || !self.rope_parameters.rope_theta.is_finite()
@@ -319,6 +359,7 @@ impl VisionConfig {
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct Config {
     pub text_config: TextConfig,
+    #[serde(default)]
     pub vision_config: VisionConfig,
     pub image_token_id: u32,
     pub video_token_id: u32,

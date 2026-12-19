@@ -2965,12 +2965,19 @@ impl PagedAttention {
                 value_cache: value_cache.clone(),
                 slots: slots.flatten_all()?,
             });
-            let n_kv = Self::selected_kv_len(input_metadata, device)?;
-            let (table, seq_lens, mask) = tree.attention_inputs(
-                &selected_block_table(input_metadata, device)?,
-                n_kv,
-                device,
-            )?;
+            let row_tables = if sdpa_params.sliding_window.is_none()
+                && let Some(full) = input_metadata.full_block_tables.as_ref()
+            {
+                resolve_tensor_for_device(full, device, "full_block_tables")?
+            } else {
+                selected_block_table(input_metadata, device)?
+            };
+            let block_size = input_metadata
+                .block_size
+                .ok_or_else(|| inference_tensor::Error::msg("paged metadata has no block size"))?;
+            let n_kv = inference_fattn::varlen_kv_len(row_tables.dim(1)? * block_size);
+            let (table, seq_lens, mask) =
+                tree.attention_inputs(&row_tables, n_kv, sdpa_params.sliding_window, device)?;
             self.attend_selected(crate::paged_attention::layers::SelectedAttention {
                 query,
                 mask: &mask,
