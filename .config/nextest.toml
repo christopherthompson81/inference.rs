@@ -41,6 +41,11 @@ threads-required = 'num-test-threads'
 filter = 'package(vulkan-kernel-kit) & test(/^diagnose::|^bench::tests::counters_/)'
 threads-required = 'num-test-threads'
 
+# The quantized op matrix sweeps every type and op in one process: 32 s alone on a 3090, past 2 min beside the CUDA suite
+[[profile.default.overrides]]
+filter = 'test(=op_matrix::vulkan_quantized_op_matrix_matches_its_gap_list)'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
 # Vulkan tests finish in seconds; one stuck on a fence that never signals (a GPU reset after a ring timeout) fails the
 # run instead of stalling it. Not the speed column, a benchmark of minutes.
 [[profile.default.overrides]]
