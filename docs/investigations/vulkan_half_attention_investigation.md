@@ -418,3 +418,33 @@ and the QSA cases pass (6/6).
 **Implies:** head 64 now trails CUDA 2.1x, like head 128 (2.2x). Every 2048-key prompt row spends 10-19% in
 `paged_decode_reduce` and 8-13% in the query copy beside the attention kernel; CUDA's fattn runs neither at that
 context. Next: a direct-output path for prompts whose context needs no KV split.
+
+## Run 14 - 2026-12-18 18:48
+
+**Question:** at 2048 keys the prompt runs as one split (2048 rows' partials pass the 32 MB budget), so
+`paged_decode_reduce` only normalizes and converts. Does writing the output from the cm2 kernel itself save that pass?
+
+**Check first:** `PREFILL_MIN_SPAN` raised to force one split changed no row (all within 1%): they were one split already.
+
+**Change:** a `direct` push word: with one split on a cm2 build, the kernel keeps each pair's max and sum in shared
+memory, computes the reduce's factor (the sink as one more score, `w / (w l + e^(s - M) + 1e-6)`), and writes the
+output in its type (f32/bf16/f16) where the partials would go; no reduce dispatch. Sinks bind at binding 6; the prompt
+builds' bindings 6 -> 7 and push words 18 -> 23 (the KHR builds ignore the new ones).
+
+**Raw findings** (speed column, us, bf16 / f16 / f32):
+
+| row | before | direct |
+|---|---|---|
+| sinks prompt h64 q64 kv8 | 1,430 / 1,441 / 1,463 | 1,150 / 1,157 / 1,191 |
+| prompt h128 q32 kv8 | 1,414 / 1,425 / 1,475 | 1,240 / 1,250 / 1,309 |
+| prompt h256 q16 kv2 | 1,473 / 1,498 / 1,509 | 1,285 / 1,308 / 1,343 |
+| softcap prompt h256 q16 kv8 | 2,213 / 2,223 / 2,319 | 2,057 / 2,058 / 2,146 |
+| bidirectional h256 q16 kv16 | 3,381 / 3,397 / 3,465 | 3,199 / 3,211 / 3,284 |
+| prompt h512 q16 kv1 | 3,919 / 3,944 / 4,050 | 3,592 / 3,609 / 3,728 |
+
+The attention kernel's own time is unchanged (h64: 944 vs 943 us); the reduce is gone. Tests: attention, QSA and
+prefill cases 21/21. Break probes: ignoring the sink fails `gpt_oss_decodes_alike_on_cpu_and_vulkan`; swapping the 16-bit
+output type fails it and `every_prompt_attention_build_matches_its_reference`.
+
+**Implies:** the query copy (`copy_b16`/`copy_b32`, 8-16%) is next: the prompt reads Q only once, so a strided read in
+the kernel could replace it.

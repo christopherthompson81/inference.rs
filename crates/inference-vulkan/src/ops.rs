@@ -3695,8 +3695,8 @@ pub(crate) const PAGED_DECODE_BINDINGS: usize = 6;
 pub(crate) const PAGED_DECODE_PUSH_BYTES: u32 = 16 * 4;
 pub(crate) const GATED_RMSNORM_BINDINGS: usize = 4;
 pub(crate) const GATED_RMSNORM_PUSH_BYTES: u32 = 8 * 4;
-pub(crate) const PAGED_PREFILL_BINDINGS: usize = 6;
-pub(crate) const PAGED_PREFILL_PUSH_BYTES: u32 = 18 * 4;
+pub(crate) const PAGED_PREFILL_BINDINGS: usize = 7;
+pub(crate) const PAGED_PREFILL_PUSH_BYTES: u32 = 23 * 4;
 pub(crate) const KV_DEQUANT_BINDINGS: usize = 5;
 pub(crate) const KV_DEQUANT_PUSH_BYTES: u32 = 7 * 4;
 pub(crate) const QSA_ROWS_BINDINGS: usize = 7;
@@ -4311,13 +4311,31 @@ impl Recorder<'_> {
             op.context - op.rows + 1
         };
         bytes.extend(words(&[diag])?);
+        let (pipeline, workgroup_rows) =
+            self.prefill_build(s, group, variant, op.softcap.is_some());
+        // one split on a cm2 build: the kernel normalizes and writes the output itself, with no reduce after it
+        let direct = splits == 1
+            && self
+                .context
+                .coop
+                .as_ref()
+                .is_some_and(|coop| coop.is_paged_prefill_cm2(pipeline));
+        let (sink_buffer, [sink_type, sink_off]) = sink_words(op.sinks, op.partials);
+        bytes.extend(words(&[
+            usize::from(direct),
+            op.out.1,
+            half_type(op.half),
+            sink_type,
+            sink_off,
+        ])?);
         let buffers = [
             op.q.0,
             op.key_cache,
             op.value_cache,
             op.block_table.0,
-            op.partials,
+            if direct { op.out.0 } else { op.partials },
             keep,
+            sink_buffer,
         ];
         let bound = buffers.map(|b| b.buffer);
         let read = op
@@ -4353,8 +4371,6 @@ impl Recorder<'_> {
                 });
             }
         }
-        let (pipeline, workgroup_rows) =
-            self.prefill_build(s, group, variant, op.softcap.is_some());
         self.profile_attention(
             s,
             (op.heads, op.window),
@@ -4380,8 +4396,14 @@ impl Recorder<'_> {
                 op.rows.div_ceil(workgroup_rows) as u32,
             ],
         );
+        if direct {
+            self.add_work((op.rows * op.context * op.heads * s.head_size) as u64);
+            for buffer in buffers {
+                self.retain(buffer.clone());
+            }
+            return Ok(());
+        }
         self.profile_reduce(op.rows * op.heads, splits, s.head_size);
-        let (sink_buffer, [sink_type, sink_off]) = sink_words(op.sinks, op.partials);
         self.context.kernels.paged_decode_reduce.dispatch(
             self,
             &[op.partials.buffer, op.out.0.buffer, sink_buffer.buffer],
