@@ -113,6 +113,13 @@ pub struct Device {
     heap_size: u64,
     // device-local bytes every live and pooled buffer holds
     pub(crate) device_bytes: std::sync::atomic::AtomicU64,
+    // live pooled (activation/scratch) bytes and their peak since Device::open
+    pooled_live_bytes: std::sync::atomic::AtomicU64,
+    pooled_high_water: std::sync::atomic::AtomicU64,
+    // cap on total arena block bytes (default u64::MAX, or set via ARENA_CAP_ENV / Device::set_arena_cap)
+    arena_cap: std::sync::atomic::AtomicU64,
+    // detailed memory diagnostics populated only when VULKAN_KIT_MEMORY is set
+    memory_diagnostics: Mutex<crate::memory::MemoryDiagnostics>,
     name: String,
     lanes: Vec<Lane>,
     // the lane on a transfer-only queue (the copy engines), last of `lanes`, where the device has one
@@ -628,6 +635,10 @@ impl Device {
             has_budget,
             heap_size,
             device_bytes: std::sync::atomic::AtomicU64::new(0),
+            pooled_live_bytes: std::sync::atomic::AtomicU64::new(0),
+            pooled_high_water: std::sync::atomic::AtomicU64::new(0),
+            arena_cap: std::sync::atomic::AtomicU64::new(crate::memory::initial_arena_cap()),
+            memory_diagnostics: Mutex::default(),
             name,
             lanes,
             transfer_lane,
@@ -852,6 +863,133 @@ impl Device {
             bus.pci_device,
             bus.pci_function,
         ])
+    }
+
+    /// Sets the upper bound (in bytes) on total arena blocks this device will open. An explicit
+    /// `VULKAN_KIT_ARENA_CAP_MB` environment override takes precedence over larger values.
+    pub fn set_arena_cap(&self, bytes: u64) {
+        let env_cap = crate::memory::initial_arena_cap();
+        let cap = bytes.min(env_cap);
+        self.arena_cap.store(cap, Ordering::Relaxed);
+    }
+
+    /// Current arena growth cap in bytes (`u64::MAX` when uncapped).
+    pub fn arena_cap(&self) -> u64 {
+        self.arena_cap.load(Ordering::Relaxed)
+    }
+
+    /// Total bytes currently held by arena blocks.
+    pub fn arena_bytes(&self) -> u64 {
+        self.arena
+            .lock()
+            .expect("vulkan arena poisoned")
+            .total_bytes()
+    }
+
+    /// Peak live pooled (activation and scratch) bytes observed on this device.
+    pub fn activation_high_water_bytes(&self) -> u64 {
+        self.pooled_high_water.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_pooled_acquire(&self, bytes: u64) {
+        let live = self.pooled_live_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.pooled_high_water.fetch_max(live, Ordering::Relaxed);
+        if crate::memory::memory_report_target().is_some() {
+            let phase = crate::stream::current_phase().unwrap_or("default");
+            self.memory_diagnostics
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .note_phase_bytes(phase, live);
+        }
+    }
+
+    pub(crate) fn note_pooled_release(&self, bytes: u64) {
+        let mut cur = self.pooled_live_bytes.load(Ordering::Relaxed);
+        while let Err(next) = self.pooled_live_bytes.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(bytes),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = next;
+        }
+    }
+
+    pub(crate) fn note_room_wait_detail(&self, stream: usize, capacity: u64) {
+        if crate::memory::memory_report_target().is_some() {
+            self.memory_diagnostics
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .note_room_wait(stream, capacity);
+        }
+    }
+
+    pub(crate) fn note_large_alloc(&self, bytes: u64, pooled: bool) {
+        if crate::memory::memory_report_target().is_some() {
+            let phase = crate::stream::current_phase().unwrap_or("default");
+            self.memory_diagnostics
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .note_large_alloc(bytes, pooled, phase);
+        }
+    }
+
+    /// Snapshot of device/pool/arena memory, fragmentation, waits for room, and largest allocation sites.
+    pub fn memory_report(&self) -> crate::memory::MemoryReport {
+        let arena = self.arena.lock().expect("vulkan arena poisoned").stats();
+        let (pool_device_idle_bytes, pool_host_idle_bytes, pool_classes) = {
+            let pool = self.pool.lock().expect("vulkan pool poisoned");
+            (pool.device_bytes(), pool.host_bytes(), pool.class_summary())
+        };
+        let (phase_high_water, mut room_waits, large_allocs) = {
+            let diag = self
+                .memory_diagnostics
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let phases = diag
+                .phase_high_water
+                .iter()
+                .map(|(&p, &b)| (p, b))
+                .collect();
+            let waits = diag
+                .room_waits
+                .iter()
+                .map(|(&(s, sz), &c)| (s, sz, c))
+                .collect::<Vec<_>>();
+            (phases, waits, diag.large_allocs.clone())
+        };
+        room_waits.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
+        crate::memory::MemoryReport {
+            device_held_bytes: self.device_bytes.load(Ordering::Relaxed),
+            device_free_bytes: self.device_free(),
+            pooled_live_bytes: self.pooled_live_bytes.load(Ordering::Relaxed),
+            pooled_high_water_bytes: self.pooled_high_water.load(Ordering::Relaxed),
+            arena_cap_bytes: self.arena_cap(),
+            arena,
+            pool_device_idle_bytes,
+            pool_host_idle_bytes,
+            pool_classes,
+            phase_high_water,
+            room_waits,
+            large_allocs,
+        }
+    }
+
+    fn flush_memory_report(&self) {
+        let Some(target) = crate::memory::memory_report_target() else {
+            return;
+        };
+        let report = self.memory_report().to_string();
+        if target == "1" {
+            eprint!("{report}");
+        } else if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(target)
+        {
+            use std::io::Write;
+            let _ = write!(file, "{report}");
+        }
     }
 
     /// The device's compute units (NVIDIA SMs, AMD CUs), where its driver says: a dispatch of fewer
@@ -1946,6 +2084,7 @@ impl Drop for Device {
             .pool
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.flush_memory_report();
         // SAFETY: the last reference is dropping, so nothing else records or uses the device
         unsafe { self.destroy(&mut streams, &mut pool) };
         crate::count::flush_dispatch_report();

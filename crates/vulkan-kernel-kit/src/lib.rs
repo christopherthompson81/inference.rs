@@ -12,6 +12,7 @@ mod counters;
 mod device;
 #[cfg(feature = "bench")]
 mod diagnose;
+mod dtype;
 #[cfg(feature = "bench")]
 mod harness;
 mod host_event;
@@ -27,6 +28,7 @@ mod telemetry;
 mod timer;
 mod units;
 
+pub use arena::ArenaStats;
 #[cfg(feature = "bench")]
 pub use bench::{
     Against, Bench, Candidate, Fill, GLSLC_ENV, HostPeaks, Link, MatrixLayout, MatrixOperands,
@@ -43,12 +45,16 @@ pub use device::{
 };
 #[cfg(feature = "bench")]
 pub use diagnose::{Compute, Diagnosis, PROBES, Subject};
+pub use dtype::{
+    ACT_DTYPE_CONSTANT, ActivationDType, check_narrow_equals_rounded_wide, every_build,
+    every_build_for_dtypes, f32_to_bf16_bits, f32_to_f16_bits,
+};
 #[cfg(feature = "bench")]
 pub use harness::{Check, Compare, Comparison, Outcome, Ratio, Rep, Variant, paired_ratio};
 pub use host_event::HostEvent;
 pub use memory::{
-    Batch, Bound, Buffer, EXACT_RESERVE_BYTES, ImportedMemory, MAX_BINDING_BYTES, PendingRead,
-    f32_bytes,
+    ARENA_CAP_ENV, Batch, Bound, Buffer, EXACT_RESERVE_BYTES, ImportedMemory, LargeAllocation,
+    MAX_BINDING_BYTES, MEMORY_ENV, MemoryReport, PendingRead, f32_bytes,
 };
 pub use pipeline::{
     BUILD_THREADS_ENV, PACK_HALF_RTE_CONSTANT, PRUNE_CACHE_ENV, Pipeline, PipelineCache,

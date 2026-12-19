@@ -6517,27 +6517,7 @@ mod tests {
         Ok(())
     }
 
-    // Each of `builds` through `run` (its worst error against its reference): the ones past `tolerance`, or failing to
-    // run, each named with its error, so one test reports every differing build of a family rather than the first
-    fn every_build<B>(
-        builds: impl IntoIterator<Item = (String, B)>,
-        tolerance: f64,
-        mut run: impl FnMut(&B) -> Result<f64>,
-    ) -> (usize, Vec<String>) {
-        let mut ran = 0;
-        let mut differing = Vec::new();
-        for (name, build) in builds {
-            ran += 1;
-            match run(&build) {
-                Ok(error) if error <= tolerance => {}
-                Ok(error) => {
-                    differing.push(format!("{name}: error {error:.3e} past {tolerance:.1e}"))
-                }
-                Err(err) => differing.push(format!("{name}: {err}")),
-            }
-        }
-        (ran, differing)
-    }
+    use crate::kit::every_build;
 
     // every block type, in declaration order
     const EVERY_BLOCK_TYPE: [BlockType; BLOCK_TYPES] = [
