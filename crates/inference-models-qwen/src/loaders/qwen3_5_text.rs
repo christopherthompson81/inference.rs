@@ -142,7 +142,7 @@ macro_rules! qwen3_5_text_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
                 _matformer_config: Option<&MatformerSliceConfig>,
             ) -> Result<usize> {
@@ -166,7 +166,7 @@ macro_rules! qwen3_5_text_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
             ) -> Result<Option<usize>> {
                 let cfg = parse_qwen35_text_config(config, $moe)?;
@@ -198,7 +198,7 @@ macro_rules! qwen3_5_text_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
             ) -> Result<Vec<usize>> {
                 if !mtp_requested(config)? {
                     return Ok(Vec::new());
@@ -211,7 +211,7 @@ macro_rules! qwen3_5_text_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 _matformer_config: Option<&MatformerSliceConfig>,
             ) -> Result<Vec<usize>> {
                 let cfg = parse_qwen35_text_config(config, $moe)?;

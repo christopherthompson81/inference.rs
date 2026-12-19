@@ -95,7 +95,7 @@ impl DeviceMappedModelLoader for Inkling2VlLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
         matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
@@ -112,7 +112,7 @@ impl DeviceMappedModelLoader for Inkling2VlLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         Inkling2Loader.layer_sizes_in_bytes(config, dtype, weight_pack_factor, matformer_config)

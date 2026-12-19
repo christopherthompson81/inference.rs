@@ -48,7 +48,7 @@ fn decoder_shape(cfg: &crate::ernie4_5::Config, intermediate_size: usize) -> Dec
 fn non_mapped_size(
     cfg: &crate::ernie4_5::Config,
     dtype: DType,
-    weight_pack_factor: usize,
+    weight_pack_factor: inference_quant::PackFactor,
     quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
 ) -> Result<usize> {
     let ends = standard_non_mapped_size_in_bytes(
@@ -117,7 +117,7 @@ impl DeviceMappedModelLoader for Ernie4_5Loader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
@@ -128,7 +128,7 @@ impl DeviceMappedModelLoader for Ernie4_5Loader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = crate::ernie4_5::Config::from_json(config)?;
@@ -209,7 +209,7 @@ impl DeviceMappedModelLoader for Ernie4_5MoeLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
@@ -220,7 +220,7 @@ impl DeviceMappedModelLoader for Ernie4_5MoeLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = crate::ernie4_5::MoeConfig::from_json(config)?;

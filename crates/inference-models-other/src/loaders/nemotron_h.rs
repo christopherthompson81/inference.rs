@@ -157,7 +157,7 @@ impl DeviceMappedModelLoader for NemotronHLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
@@ -185,7 +185,7 @@ impl DeviceMappedModelLoader for NemotronHLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
     ) -> Result<Vec<usize>> {
         let cfg = Config::from_json(config)?;
         if cfg.mtp_layout()?.is_none() {
@@ -239,7 +239,7 @@ impl DeviceMappedModelLoader for NemotronHLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = Config::from_json(config)?;
@@ -290,7 +290,12 @@ impl DeviceMappedModelLoader for NemotronHLoader {
 }
 
 // one layer's weights in elements: its mixer or feed-forward and its norm
-fn layer_elems(cfg: &Config, layer: usize, kind: LayerKind, weight_pack_factor: usize) -> usize {
+fn layer_elems(
+    cfg: &Config,
+    layer: usize,
+    kind: LayerKind,
+    weight_pack_factor: inference_quant::PackFactor,
+) -> usize {
     let h = cfg.hidden_size;
     let mixer = match kind {
         LayerKind::Attention => {

@@ -87,7 +87,7 @@ pub(super) fn qwen3_vision_non_mapped_act_elems(
 fn non_mapped_size_in_bytes(
     cfg: &Qwen3VLConfig,
     dtype: DType,
-    weight_pack_factor: usize,
+    weight_pack_factor: inference_quant::PackFactor,
     quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
 ) -> Result<usize> {
     let tie = cfg.tie_word_embeddings;
@@ -114,7 +114,11 @@ fn non_mapped_size_in_bytes(
     Ok(elems * dtype.size_in_bytes())
 }
 
-fn layer_sizes_in_bytes(cfg: &TextConfig, dtype: DType, weight_pack_factor: usize) -> Vec<usize> {
+fn layer_sizes_in_bytes(
+    cfg: &TextConfig,
+    dtype: DType,
+    weight_pack_factor: inference_quant::PackFactor,
+) -> Vec<usize> {
     let dense = decoder_shape(cfg, cfg.intermediate_size);
     // the attention and norms alone, beside a layer's experts
     let attention = decoder_shape(cfg, 0).elems(weight_pack_factor);
@@ -261,7 +265,7 @@ macro_rules! qwen3vl_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
                 _matformer_config: Option<&MatformerSliceConfig>,
             ) -> Result<usize> {
@@ -276,7 +280,7 @@ macro_rules! qwen3vl_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 _matformer_config: Option<&MatformerSliceConfig>,
             ) -> Result<Vec<usize>> {
                 Ok(layer_sizes_in_bytes(

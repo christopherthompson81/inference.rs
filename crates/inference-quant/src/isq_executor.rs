@@ -571,10 +571,7 @@ pub fn estimate_output_bytes(shape: &[usize], source_dtype: DType, ty: IsqType) 
         IsqType::F8Q8 => elem_count(shape).div_ceil(32).saturating_mul(33),
         IsqType::F8E4M3 => elem_count(shape)
             .saturating_add(FP8_PERSISTENT_SCALE_COUNT.saturating_mul(DType::F32.size_in_bytes())),
-        _ => source_bytes
-            .checked_div(ty.pack_factor(source_dtype).max(1))
-            .unwrap_or(source_bytes)
-            .max(source_dtype.size_in_bytes()),
+        _ => (source_bytes / ty.pack_factor(source_dtype)).max(source_dtype.size_in_bytes()),
     }
 }
 

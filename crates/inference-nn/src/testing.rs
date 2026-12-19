@@ -389,7 +389,7 @@ pub type LoaderSizing = (
 pub fn loader_sizing(
     loader: &dyn crate::loaders::DeviceMappedModelLoader,
     config: &Value,
-    pack: usize,
+    pack: inference_quant::PackFactor,
 ) -> LoaderSizing {
     let config = config.to_string();
     let meta = loader.model_config(&config).unwrap();
@@ -405,7 +405,7 @@ pub fn loader_sizing(
         sizes[0]
     };
     (
-        (sizes(1), sizes(pack)),
+        (sizes(inference_quant::PackFactor::ONE), sizes(pack)),
         (meta.num_kv_heads(), meta.k_head_dim(), meta.v_head_dim()),
         (
             meta.max_seq_len(),

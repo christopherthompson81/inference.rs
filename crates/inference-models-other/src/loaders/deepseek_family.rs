@@ -130,7 +130,7 @@ impl FamilyLoaderSpec {
     pub fn non_mapped_size_in_bytes(
         &self,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
     ) -> Result<usize> {
         standard_non_mapped_size_in_bytes(
@@ -145,7 +145,7 @@ impl FamilyLoaderSpec {
         )
     }
 
-    pub(super) fn attention_elems(&self, weight_pack_factor: usize) -> usize {
+    pub(super) fn attention_elems(&self, weight_pack_factor: inference_quant::PackFactor) -> usize {
         let h = self.hidden_size;
         let heads = self.num_attention_heads;
         match self.attention {
@@ -194,7 +194,11 @@ impl FamilyLoaderSpec {
         }
     }
 
-    pub(super) fn mlp_elems(&self, layer_idx: usize, weight_pack_factor: usize) -> usize {
+    pub(super) fn mlp_elems(
+        &self,
+        layer_idx: usize,
+        weight_pack_factor: inference_quant::PackFactor,
+    ) -> usize {
         let h = self.hidden_size;
         match self.moe_layer(layer_idx) {
             Some(moe) => {
@@ -224,7 +228,11 @@ impl FamilyLoaderSpec {
         }
     }
 
-    pub fn layer_sizes_in_bytes(&self, dtype: DType, weight_pack_factor: usize) -> Vec<usize> {
+    pub fn layer_sizes_in_bytes(
+        &self,
+        dtype: DType,
+        weight_pack_factor: inference_quant::PackFactor,
+    ) -> Vec<usize> {
         let layernorms = 2 * self.hidden_size;
         let attention = self.attention_elems(weight_pack_factor);
         (0..self.num_hidden_layers)
@@ -303,7 +311,7 @@ macro_rules! family_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
                 _matformer_config: Option<&MatformerSliceConfig>,
             ) -> Result<usize> {
@@ -317,7 +325,7 @@ macro_rules! family_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 _matformer_config: Option<&MatformerSliceConfig>,
             ) -> Result<Vec<usize>> {
                 Ok(Self::spec(config)?.layer_sizes_in_bytes(dtype, weight_pack_factor))
@@ -343,7 +351,7 @@ mod tests {
     const DS3_NOAUX_TC: [usize; 5] = [21376, 43936, 43936, 43936, 43936];
     const LITE: [usize; 5] = [21376, 43936, 43936, 43936, 43936];
     const GLM: [usize; 5] = [15936, 38496, 38496, 38496, 38496];
-    const PACK_FACTOR: usize = 2;
+    const PACK_FACTOR: inference_quant::PackFactor = inference_quant::PackFactor::new(2, 1);
 
     fn deepseek(q_lora_rank: Option<usize>) -> Value {
         json!({

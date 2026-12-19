@@ -99,7 +99,10 @@ fn parse_config(config: &str, moe: bool) -> Result<Qwen3_5Config> {
     Ok(cfg)
 }
 
-fn full_attention_elems(cfg: &TextConfig, weight_pack_factor: usize) -> usize {
+fn full_attention_elems(
+    cfg: &TextConfig,
+    weight_pack_factor: inference_quant::PackFactor,
+) -> usize {
     let q_dim = cfg.head_dim * cfg.num_attention_heads;
     let kv_dim = cfg.head_dim * cfg.num_key_value_heads;
     // q_proj carries the output gate, so it is twice q_dim wide
@@ -111,7 +114,10 @@ fn full_attention_elems(cfg: &TextConfig, weight_pack_factor: usize) -> usize {
     projections / weight_pack_factor + cfg.head_dim * 2 + indexer
 }
 
-fn linear_attention_elems(cfg: &TextConfig, weight_pack_factor: usize) -> usize {
+fn linear_attention_elems(
+    cfg: &TextConfig,
+    weight_pack_factor: inference_quant::PackFactor,
+) -> usize {
     let value_dim = cfg.linear_value_dim();
     let conv_dim = cfg.linear_conv_dim();
     let projections = cfg.hidden_size * (conv_dim + value_dim + cfg.linear_num_value_heads * 2)
@@ -123,7 +129,10 @@ fn linear_attention_elems(cfg: &TextConfig, weight_pack_factor: usize) -> usize 
     projections / weight_pack_factor + residual
 }
 
-fn feed_forward_elems(cfg: &TextConfig, weight_pack_factor: usize) -> Result<usize> {
+fn feed_forward_elems(
+    cfg: &TextConfig,
+    weight_pack_factor: inference_quant::PackFactor,
+) -> Result<usize> {
     if !cfg.is_moe() {
         return Ok(cfg.hidden_size * cfg.dense_intermediate_size()? * 3 / weight_pack_factor);
     }
@@ -138,7 +147,7 @@ fn feed_forward_elems(cfg: &TextConfig, weight_pack_factor: usize) -> Result<usi
 pub(super) fn decoder_layer_elems(
     cfg: &TextConfig,
     layer_type: LayerType,
-    weight_pack_factor: usize,
+    weight_pack_factor: inference_quant::PackFactor,
 ) -> Result<usize> {
     let attention = match layer_type {
         LayerType::FullAttention => full_attention_elems(cfg, weight_pack_factor),
@@ -193,7 +202,7 @@ pub(super) fn embedding_and_head_elems(
     embedding_names: &[&str],
     quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
     dtype: DType,
-    weight_pack_factor: usize,
+    weight_pack_factor: inference_quant::PackFactor,
 ) -> Result<(usize, usize)> {
     let (embed_tokens_pack_factor, lm_head_pack_factor) =
         super::language_model_pack_factors_with_aliases(
@@ -241,7 +250,10 @@ pub(super) fn mtp_head_expert_weights(moe_head: bool) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn mtp_head_elems(cfg: &TextConfig, weight_pack_factor: usize) -> Result<usize> {
+pub(super) fn mtp_head_elems(
+    cfg: &TextConfig,
+    weight_pack_factor: inference_quant::PackFactor,
+) -> Result<usize> {
     let fc = 2 * cfg.hidden_size * cfg.hidden_size / weight_pack_factor;
     let layer = decoder_layer_elems(cfg, LayerType::FullAttention, weight_pack_factor)?;
     Ok(fc + cfg.hidden_size * 3 + layer * cfg.mtp_num_hidden_layers)
@@ -373,7 +385,7 @@ macro_rules! qwen3_5_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 _quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
                 _matformer_config: Option<&MatformerSliceConfig>,
             ) -> Result<usize> {
@@ -405,7 +417,7 @@ macro_rules! qwen3_5_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
             ) -> Result<Option<usize>> {
                 let cfg = parse_config(config, $moe)?;
@@ -436,7 +448,7 @@ macro_rules! qwen3_5_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
             ) -> Result<Vec<usize>> {
                 let cfg = parse_config(config, $moe)?;
                 if !cfg.mtp {
@@ -449,7 +461,7 @@ macro_rules! qwen3_5_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 _matformer_config: Option<&MatformerSliceConfig>,
             ) -> Result<Vec<usize>> {
                 let cfg = parse_config(config, $moe)?.text_config;

@@ -938,7 +938,13 @@ fn muse_glimmer_estimator_keeps_vision_weights_dense() -> Result<()> {
         + 10usize.pow(2)
         + 10 * 12;
     assert_eq!(
-        loader.non_mapped_size_in_bytes(&config, dtype, 1, None, None)?,
+        loader.non_mapped_size_in_bytes(
+            &config,
+            dtype,
+            inference_quant::PackFactor::ONE,
+            None,
+            None
+        )?,
         (text_elements + vision_elements) * dtype.size_in_bytes()
     );
 
@@ -948,7 +954,8 @@ fn muse_glimmer_estimator_keeps_vision_weights_dense() -> Result<()> {
     let quantization = AutoDeviceMapQuantization::isq(Some(isq), None);
     let quantized =
         loader.non_mapped_size_in_bytes(&config, dtype, pack_factor, Some(&quantization), None)?;
-    let quantized_text = 32 * 12 * 2 / promoted_pack_factor + 12;
+    // the embedding and the head, each floored on its own
+    let quantized_text = 2 * (32 * 12 / promoted_pack_factor) + 12;
     assert_eq!(
         quantized,
         (quantized_text + vision_elements) * dtype.size_in_bytes()
@@ -1096,8 +1103,20 @@ fn gemma4_estimator_keeps_multimodal_weights_dense_for_isq() -> Result<()> {
         serde_json::to_string(&multimodal)?
     };
 
-    let dense_text = loader.non_mapped_size_in_bytes(&text_only, dtype, 1, None, None)?;
-    let dense_multimodal = loader.non_mapped_size_in_bytes(&multimodal, dtype, 1, None, None)?;
+    let dense_text = loader.non_mapped_size_in_bytes(
+        &text_only,
+        dtype,
+        inference_quant::PackFactor::ONE,
+        None,
+        None,
+    )?;
+    let dense_multimodal = loader.non_mapped_size_in_bytes(
+        &multimodal,
+        dtype,
+        inference_quant::PackFactor::ONE,
+        None,
+        None,
+    )?;
     let dense_multimodal_bytes = dense_multimodal - dense_text;
     assert!(dense_multimodal_bytes > 0);
 
@@ -1169,7 +1188,13 @@ fn llama4_estimator_keeps_vision_weights_dense_for_isq() -> Result<()> {
     .to_string();
     let loader = VLlama4Loader;
     let dtype = DType::BF16;
-    let dense = loader.non_mapped_size_in_bytes(&config, dtype, 1, None, None)?;
+    let dense = loader.non_mapped_size_in_bytes(
+        &config,
+        dtype,
+        inference_quant::PackFactor::ONE,
+        None,
+        None,
+    )?;
     let dense_text_elems = 12 * 24 + 12;
     let dense_vision = dense - dense_text_elems * dtype.size_in_bytes();
 
@@ -1213,7 +1238,13 @@ fn lfm2vl_estimator_only_packs_selected_non_mapped_weights() -> Result<()> {
     .to_string();
     let loader = Lfm2VlLoader;
     let dtype = DType::BF16;
-    let dense = loader.non_mapped_size_in_bytes(&config, dtype, 1, None, None)?;
+    let dense = loader.non_mapped_size_in_bytes(
+        &config,
+        dtype,
+        inference_quant::PackFactor::ONE,
+        None,
+        None,
+    )?;
 
     let isq = IsqType::Q4K;
     let pack_factor = isq.pack_factor(dtype);
@@ -1239,7 +1270,13 @@ fn diffusion_gemma_estimator_keeps_vision_weights_dense_for_isq() -> Result<()> 
     let config = serde_json::to_string(&config)?;
     let loader = DiffusionGemmaLoader;
     let dtype = DType::BF16;
-    let dense = loader.non_mapped_size_in_bytes(&config, dtype, 1, None, None)?;
+    let dense = loader.non_mapped_size_in_bytes(
+        &config,
+        dtype,
+        inference_quant::PackFactor::ONE,
+        None,
+        None,
+    )?;
 
     let isq = IsqType::Q4K;
     let pack_factor = isq.pack_factor(dtype);
@@ -1262,12 +1299,32 @@ fn gemma4_estimator_accounts_audio_as_f32() -> Result<()> {
         .insert("audio_config".to_string(), serde_json::json!({}));
     let with_audio = serde_json::to_string(&with_audio)?;
 
-    let bf16_audio_bytes =
-        loader.non_mapped_size_in_bytes(&with_audio, DType::BF16, 1, None, None)?
-            - loader.non_mapped_size_in_bytes(&without_audio, DType::BF16, 1, None, None)?;
-    let f32_audio_bytes =
-        loader.non_mapped_size_in_bytes(&with_audio, DType::F32, 1, None, None)?
-            - loader.non_mapped_size_in_bytes(&without_audio, DType::F32, 1, None, None)?;
+    let bf16_audio_bytes = loader.non_mapped_size_in_bytes(
+        &with_audio,
+        DType::BF16,
+        inference_quant::PackFactor::ONE,
+        None,
+        None,
+    )? - loader.non_mapped_size_in_bytes(
+        &without_audio,
+        DType::BF16,
+        inference_quant::PackFactor::ONE,
+        None,
+        None,
+    )?;
+    let f32_audio_bytes = loader.non_mapped_size_in_bytes(
+        &with_audio,
+        DType::F32,
+        inference_quant::PackFactor::ONE,
+        None,
+        None,
+    )? - loader.non_mapped_size_in_bytes(
+        &without_audio,
+        DType::F32,
+        inference_quant::PackFactor::ONE,
+        None,
+        None,
+    )?;
 
     assert_eq!(bf16_audio_bytes, f32_audio_bytes);
     Ok(())
@@ -1347,10 +1404,12 @@ fn gemma3n_estimator_packs_default_ple_and_keeps_matformer_ple_dense() -> Result
             Some(&quantization),
             None,
         )?;
-        assert_eq!(
-            expanded - base,
-            12 * 6 * dtype.size_in_bytes() / promoted_pack_factor,
-            "{default}"
+        // each load floors its own tensor, so the difference of two is within an element of the layer's bytes
+        let layer = 12 * 6 * dtype.size_in_bytes() / promoted_pack_factor;
+        assert!(
+            (expanded - base).abs_diff(layer) <= dtype.size_in_bytes(),
+            "{default}: {} against {layer}",
+            expanded - base
         );
 
         let matformer_base = loader.non_mapped_size_in_bytes(

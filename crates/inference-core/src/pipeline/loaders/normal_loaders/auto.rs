@@ -101,7 +101,7 @@ impl DeviceMappedModelLoader for AutoNormalLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
@@ -120,7 +120,7 @@ impl DeviceMappedModelLoader for AutoNormalLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
     ) -> Result<Option<usize>> {
         Self::get_loader(config)?.untied_embedding_size_in_bytes(
@@ -134,7 +134,7 @@ impl DeviceMappedModelLoader for AutoNormalLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
     ) -> Result<Vec<usize>> {
         Self::get_loader(config)?.non_mapped_layer_sizes_in_bytes(config, dtype, weight_pack_factor)
     }
@@ -148,7 +148,7 @@ impl DeviceMappedModelLoader for AutoNormalLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         Self::get_loader(config)?.layer_sizes_in_bytes(

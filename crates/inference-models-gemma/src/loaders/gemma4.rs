@@ -263,7 +263,7 @@ impl DeviceMappedModelLoader for Gemma4Loader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         _quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
@@ -281,7 +281,7 @@ impl DeviceMappedModelLoader for Gemma4Loader {
                 )?;
             let embed_tokens_pack_factor =
                 if tc.tie_word_embeddings && tc.keep_tied_lm_head_unquantized {
-                    1
+                    inference_quant::PackFactor::ONE
                 } else {
                     resolved_embed_tokens_pack_factor
                 };
@@ -429,7 +429,7 @@ impl DeviceMappedModelLoader for Gemma4Loader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = Gemma4Config::from_json(config)?;

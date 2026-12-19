@@ -11,7 +11,7 @@ const HEADS: usize = 4;
 const KV_HEADS: usize = 2;
 const INTERMEDIATE: usize = 96;
 const LAYERS: usize = 3;
-const PACK: usize = 2;
+const PACK: inference_quant::PackFactor = inference_quant::PackFactor::new(2, 1);
 
 fn sizing(loader: &dyn DeviceMappedModelLoader, config: &Value) -> LoaderSizing {
     loader_sizing(loader, config, PACK)
@@ -136,7 +136,13 @@ fn phi2_loads_and_sizes_its_head_and_final_norm_biases() {
     }
     let vocab = usize::try_from(config["vocab_size"].as_u64().unwrap()).unwrap();
     let non_mapped = Phi2Loader
-        .non_mapped_size_in_bytes(&config.to_string(), DType::F32, 1, None, None)
+        .non_mapped_size_in_bytes(
+            &config.to_string(),
+            DType::F32,
+            inference_quant::PackFactor::ONE,
+            None,
+            None,
+        )
         .unwrap();
     // embeddings, lm_head weight and bias, final norm weight and bias
     let expected = 2 * vocab * HIDDEN + vocab + 2 * HIDDEN;

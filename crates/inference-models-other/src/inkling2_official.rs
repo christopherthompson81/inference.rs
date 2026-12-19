@@ -245,11 +245,15 @@ impl QuantizedWeightSource for Experts {
         Ok(1)
     }
 
-    fn pack_factor(&self, _dtype: DType) -> Result<usize> {
-        Ok(1)
+    fn pack_factor(&self, _dtype: DType) -> Result<inference_quant::PackFactor> {
+        Ok(inference_quant::PackFactor::ONE)
     }
 
-    fn pack_factor_for(&self, _key: &str, _dtype: DType) -> Result<Option<usize>> {
+    fn pack_factor_for(
+        &self,
+        _key: &str,
+        _dtype: DType,
+    ) -> Result<Option<inference_quant::PackFactor>> {
         Ok(None)
     }
 }

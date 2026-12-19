@@ -52,7 +52,7 @@ fn spec(cfg: &Config) -> FamilyLoaderSpec {
 }
 
 // a KDA layer's q, k, v and o projections, the decay and gate LoRAs, beta's projection, its convs and vectors
-fn kda_elems(cfg: &Config, weight_pack_factor: usize) -> usize {
+fn kda_elems(cfg: &Config, weight_pack_factor: inference_quant::PackFactor) -> usize {
     let kda = cfg.kda();
     let (h, w, n) = (cfg.hidden_size, kda.width(), kda.head_dim);
     let projections = (4 * h * w + 2 * (h * n + n * w) + h * kda.heads) / weight_pack_factor;
@@ -105,7 +105,7 @@ impl DeviceMappedModelLoader for KimiLinearLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
@@ -120,7 +120,7 @@ impl DeviceMappedModelLoader for KimiLinearLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = Config::from_json(config)?;

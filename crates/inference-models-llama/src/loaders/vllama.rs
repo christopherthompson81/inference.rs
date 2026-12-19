@@ -174,7 +174,7 @@ impl DeviceMappedModelLoader for VLlamaLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         _quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
@@ -276,7 +276,7 @@ impl DeviceMappedModelLoader for VLlamaLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let config = MLlamaConfig::from_json(config)?;
@@ -287,7 +287,7 @@ impl DeviceMappedModelLoader for VLlamaLoader {
         for i in 0..cfg.num_hidden_layers {
             let weight_pack_factor = if cfg.cross_attention_layers.contains(&i) {
                 // No isq for cross attention
-                1
+                inference_quant::PackFactor::ONE
             } else {
                 weight_pack_factor
             };

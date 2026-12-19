@@ -656,7 +656,10 @@ pub struct QuantizationConfigShim {
 }
 
 impl QuantizationConfigShim {
-    pub fn get_quant_config_pack_factor(config: &str, dtype: DType) -> Result<usize> {
+    pub fn get_quant_config_pack_factor(
+        config: &str,
+        dtype: DType,
+    ) -> Result<inference_quant::PackFactor> {
         let QuantizationConfigShim {
             quantization_config,
         } = serde_json::from_str(config)?;
@@ -664,7 +667,7 @@ impl QuantizationConfigShim {
         if let Some(quantization_config) = quantization_config {
             Ok(quantization_config.pack_factor(dtype))
         } else {
-            Ok(1)
+            Ok(inference_quant::PackFactor::ONE)
         }
     }
 }
@@ -775,9 +778,10 @@ mod model_config_tests {
         assert_eq!(quantization["quant_method"], "modelopt");
         assert_eq!(quantization["quantization"]["quant_algo"], "FP8");
         assert_eq!(merged["model_type"], "llama");
+        // FP8 stays E4M3 only on some devices, so the checkpoint's own tensors size it rather than one factor
         assert_eq!(
             QuantizationConfigShim::get_quant_config_pack_factor(&merged.to_string(), DType::BF16)?,
-            IsqType::F8E4M3.pack_factor(DType::BF16)
+            inference_quant::PackFactor::ONE
         );
         Ok(())
     }
