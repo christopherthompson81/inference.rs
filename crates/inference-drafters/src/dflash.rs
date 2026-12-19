@@ -1357,6 +1357,7 @@ impl CandidateSelector {
             .index_select(&pred_ids_t, 0)?
             .to_dtype(DType::F32)?;
         let rank = hproj.dim(1)?;
+        let _rb = inference_tensor::vulkan::readback_span("dflash_candidates");
         let packed = Tensor::cat(
             &[
                 hproj.flatten_all()?,
@@ -1597,6 +1598,7 @@ fn topk_rows(logits: &Tensor, k: usize) -> Result<TopkRows> {
         && logits.dim(1)? >= inference_tensor::vulkan::RANKED_TOP_K
     {
         const K: usize = inference_tensor::vulkan::RANKED_TOP_K;
+        let _rb = inference_tensor::vulkan::readback_span("dflash_topk");
         let packed = inference_tensor::vulkan::ranked_top_k(logits, 1.0)?.to_vec2::<f32>()?;
         let values = packed.iter().map(|row| row[..k].to_vec()).collect();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

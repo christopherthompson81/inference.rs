@@ -1942,6 +1942,7 @@ impl Sampler {
         let temperature = self.temperature.unwrap_or(1.0);
         let logits =
             self.penalized_on_vulkan(&logits.reshape((rows, vocab))?, context, drafts, prompt_len)?;
+        let _rb = inference_tensor::vulkan::readback_span("verify_ranked_top_k");
         let packed =
             inference_tensor::vulkan::ranked_top_k(&logits, temperature)?.to_vec2::<f32>()?;
         let inv_temperature = (1.0 / temperature) as f32;

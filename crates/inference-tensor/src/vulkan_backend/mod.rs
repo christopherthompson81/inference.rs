@@ -4925,6 +4925,7 @@ pub(crate) fn quantized_embedding(
 macro_rules! on_cpu {
     ($self:ident, $op:expr, |$cpu:ident $(, $other:ident)*| $body:expr) => {{
         crate::vulkan::note_cpu_fallback($op, $self.dtype);
+        let _rb = inference_vulkan::kit::readback_span("cpu_fallback");
         let $cpu = $self.cpu()?;
         $(let $other = $other.cpu()?;)*
         let out: CpuStorage = $body?;

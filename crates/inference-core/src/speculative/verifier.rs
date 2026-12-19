@@ -1581,6 +1581,7 @@ async fn finish_verified_step_stochastic(
     rng: Arc<std::sync::Mutex<Isaac64Rng>>,
     fallback_uniforms: Option<&SparseRejectionFallbackUniforms>,
 ) -> Result<VerificationOutcome> {
+    let _phase = inference_tensor::vulkan::profile_phase("verify_sample");
     let sampler = seq.sampler();
     let proposal_distribution = match proposal_distribution {
         Some(distribution) => PreparedProposalDistribution::new_ranked(

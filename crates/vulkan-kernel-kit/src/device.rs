@@ -142,6 +142,9 @@ pub struct Device {
     pub(crate) pipeline_cache_dir: Option<std::path::PathBuf>,
     // set by `shut_down`: the device is gone, so what drops after leaks and what records fails
     pub(crate) shut: std::sync::atomic::AtomicBool,
+    // immutable physical-device unit counts cached on first query to avoid per-dispatch Vulkan property queries
+    compute_units: std::sync::OnceLock<Option<u32>>,
+    unit_threads: std::sync::OnceLock<Option<u32>>,
     // the compute unit's limits, probed on first ask (see `Device::unit_limits`)
     #[cfg(feature = "residency")]
     pub(crate) unit_limits: std::sync::OnceLock<Option<crate::UnitLimits>>,
@@ -639,6 +642,8 @@ impl Device {
             executable_properties,
             matrix_shared_reserve,
             shut: std::sync::atomic::AtomicBool::new(false),
+            compute_units: std::sync::OnceLock::new(),
+            unit_threads: std::sync::OnceLock::new(),
             #[cfg(feature = "residency")]
             unit_limits: std::sync::OnceLock::new(),
         }))
@@ -852,59 +857,63 @@ impl Device {
     /// The device's compute units (NVIDIA SMs, AMD CUs), where its driver says: a dispatch of fewer
     /// workgroups leaves some idle.
     pub fn compute_units(&self) -> Option<u32> {
-        // SAFETY: `physical` came from this instance
-        let extensions = unsafe {
-            self.instance
-                .enumerate_device_extension_properties(self.physical)
-        }
-        .unwrap_or_default();
-        let has = |name: &CStr| {
-            extensions
-                .iter()
-                .any(|ext| ext.extension_name_as_c_str() == Ok(name))
-        };
-        let mut nv = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
-        let mut amd = vk::PhysicalDeviceShaderCorePropertiesAMD::default();
-        let mut props = vk::PhysicalDeviceProperties2::default();
-        if has(SM_BUILTINS_NAME) {
-            props = props.push_next(&mut nv);
-        }
-        if has(AMD_CORE_NAME) {
-            props = props.push_next(&mut amd);
-        }
-        // SAFETY: as above, each chained struct's extension is supported, and they outlive the call
-        unsafe {
-            self.instance
-                .get_physical_device_properties2(self.physical, &mut props)
-        };
-        let amd_units = amd.shader_engine_count
-            * amd.shader_arrays_per_engine_count
-            * amd.compute_units_per_shader_array;
-        [nv.shader_sm_count, amd_units].into_iter().find(|&n| n > 0)
+        *self.compute_units.get_or_init(|| {
+            // SAFETY: `physical` came from this instance
+            let extensions = unsafe {
+                self.instance
+                    .enumerate_device_extension_properties(self.physical)
+            }
+            .unwrap_or_default();
+            let has = |name: &CStr| {
+                extensions
+                    .iter()
+                    .any(|ext| ext.extension_name_as_c_str() == Ok(name))
+            };
+            let mut nv = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
+            let mut amd = vk::PhysicalDeviceShaderCorePropertiesAMD::default();
+            let mut props = vk::PhysicalDeviceProperties2::default();
+            if has(SM_BUILTINS_NAME) {
+                props = props.push_next(&mut nv);
+            }
+            if has(AMD_CORE_NAME) {
+                props = props.push_next(&mut amd);
+            }
+            // SAFETY: as above, each chained struct's extension is supported, and they outlive the call
+            unsafe {
+                self.instance
+                    .get_physical_device_properties2(self.physical, &mut props)
+            };
+            let amd_units = amd.shader_engine_count
+                * amd.shader_arrays_per_engine_count
+                * amd.compute_units_per_shader_array;
+            [nv.shader_sm_count, amd_units].into_iter().find(|&n| n > 0)
+        })
     }
 
     /// A compute unit's invocations at once (NVIDIA's warps an SM), where its driver says.
     pub fn unit_threads(&self) -> Option<u32> {
-        // SAFETY: `physical` came from this instance
-        let extensions = unsafe {
-            self.instance
-                .enumerate_device_extension_properties(self.physical)
-        }
-        .unwrap_or_default();
-        if !extensions
-            .iter()
-            .any(|ext| ext.extension_name_as_c_str() == Ok(SM_BUILTINS_NAME))
-        {
-            return None;
-        }
-        let mut nv = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
-        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut nv);
-        // SAFETY: as above, and the chained struct outlives the call
-        unsafe {
-            self.instance
-                .get_physical_device_properties2(self.physical, &mut props)
-        };
-        Some(nv.shader_warps_per_sm * 32).filter(|&n| n > 0)
+        *self.unit_threads.get_or_init(|| {
+            // SAFETY: `physical` came from this instance
+            let extensions = unsafe {
+                self.instance
+                    .enumerate_device_extension_properties(self.physical)
+            }
+            .unwrap_or_default();
+            if !extensions
+                .iter()
+                .any(|ext| ext.extension_name_as_c_str() == Ok(SM_BUILTINS_NAME))
+            {
+                return None;
+            }
+            let mut nv = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
+            let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut nv);
+            // SAFETY: as above, and the chained struct outlives the call
+            unsafe {
+                self.instance
+                    .get_physical_device_properties2(self.physical, &mut props)
+            };
+            Some(nv.shader_warps_per_sm * 32).filter(|&n| n > 0)
+        })
     }
 
     /// The width of the device's compute subgroups as dispatched without pinning.
@@ -1548,11 +1557,13 @@ impl Recorder<'_> {
             return;
         }
         let waited = self.barriered.replace(false);
+        let decline = crate::stream::current_decline();
         profiled.push(crate::stream::Profiled {
             kernel,
             unit,
             shape,
             fallback,
+            decline,
             bytes,
             host_bytes,
             waited,
@@ -1937,6 +1948,7 @@ impl Drop for Device {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // SAFETY: the last reference is dropping, so nothing else records or uses the device
         unsafe { self.destroy(&mut streams, &mut pool) };
+        crate::count::flush_dispatch_report();
     }
 }
 

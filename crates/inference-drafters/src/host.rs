@@ -623,14 +623,26 @@ impl ExternalDrafter {
         let graph_event =
             CudaGraphEventGuard::new(CudaGraphComponent::DFlash, CudaGraphEvent::EagerFallback);
         let fallback_result = (|| {
-            let noise = self.noise_embedding(target, ctx.sampled_tokens, n_predict, device)?;
-            let hidden = drafter.draft_hidden_batch(
-                ctx.seq_ids,
-                &noise,
-                ctx.sampled_tokens,
-                ctx.base_lens,
-                dflash_paged_cache(drafter, &ctx.cache),
-            )?;
+            let _phase = inference_tensor::vulkan::profile_phase("draft");
+            let hidden = {
+                let _decline = if device.is_vulkan() && !drafter.uses_paged_kv() {
+                    Some(inference_tensor::vulkan::decline_scope(
+                        "dflash_context",
+                        || "eager context (windowed/paged KV is CUDA-only)".to_string(),
+                    ))
+                } else {
+                    None
+                };
+                let noise = self.noise_embedding(target, ctx.sampled_tokens, n_predict, device)?;
+                drafter.draft_hidden_batch(
+                    ctx.seq_ids,
+                    &noise,
+                    ctx.sampled_tokens,
+                    ctx.base_lens,
+                    dflash_paged_cache(drafter, &ctx.cache),
+                )?
+            };
+            let _sample_phase = inference_tensor::vulkan::profile_phase("draft_select");
             dflash_speculative_batch(drafter.finish_proposals(
                 &hidden,
                 ctx.sampled_tokens,
