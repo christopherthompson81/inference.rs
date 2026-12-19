@@ -242,3 +242,28 @@ Note: INT4 vs BF16 KLD for this model is not measured here. Meta's card gives ac
 loss vs BF16, NVFP4 1.3%.
 
 **Implies:** the target is now near llama.cpp's speed; the gap to Qwen3.8 27B (~146 drafted) is down to ~19%.
+
+## Run 11 - 2026-12-19 11:26
+
+**Question:** on the LAN server (`glimmer`, DFlash 2 at 7 drafts) a user request ran at ~46 tok/s. Was it drafting?
+
+Finding: only the server's first request drafted. Metrics after six requests: `inference_speculative_drafts_total` 30 (all
+from the first), `inference_prefix_cache_hits_total` 5. Every later request hit the prefix cache (the chat template's
+preamble is enough), and a sequence resumed from the cache never drafted: `usage.speculative` absent, 43-44 tok/s with
+thinking on or off.
+
+Cause: an attention-only target gets no prefix validator (the engine installs one for hybrid caches only), so its hits
+were never clamped by the drafter's replay policy (`Suffix(window)` for a windowed DFlash drafter). The drafter then had
+no window context for the resumed tokens and bypassed the sequence. Glimmer is the first attention-only target with a
+windowed drafter. A first attempt (a validator for attention-only caches) also turned off the scheduler's sliding-pool
+prefix lookups (`has_sliding() && prefix_validator.is_some()`); the fix clamps in the scheduler's own hit loop when no
+validator is installed. New tiny test `a_cached_prompt_still_drafts` fails without it ("the repeated prompt never
+drafted").
+
+Second bug, found when the fix made every tiny request draft: Glimmer's inputs processor labeled verify steps `Decode`;
+the multimodal decoder reclassified a multi-token decode as `Prefill`, so no verify step replayed the target's CUDA
+graphs (the existing graph test passed only because the cache-hit rounds fell back to plain decode). Now
+`recurrent_batch_kind_for_input(is_prompt, staged)`, as Gemma 4's processor does.
+
+Speed, 7 drafts, Run 9 prompt, seeds 1-3: 122.4, 119.4, 129.9 (mean 123.9, was 118.4; same token counts). LAN server,
+the same thinking-on prompt three times: 87.1, 93.7, 84.0 tok/s, all drafting (was 43.4 without drafting).

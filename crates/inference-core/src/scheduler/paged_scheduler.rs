@@ -27,7 +27,7 @@ use crate::{
     sequence::{
         SeqStepType, Sequence, SequenceState, StopReason, clamp_prefix_cache_len_for_mm_features,
     },
-    speculative::SpeculativePrefixCheckpointPolicy,
+    speculative::{SpeculativePrefixCheckpointPolicy, target::clamp_speculative_prefix_cache_hit},
 };
 
 use crate::paged_attention::CacheConfig;
@@ -1327,7 +1327,22 @@ impl PagedAttentionScheduler {
                         self.block_size,
                         seq_guard.mm_features(),
                     );
-                    clamp_prefix_cache_hit_len(clamped, self.block_size, seq_guard.mm_features())
+                    let clamped = clamp_prefix_cache_hit_len(
+                        clamped,
+                        self.block_size,
+                        seq_guard.mm_features(),
+                    );
+                    // a hybrid model's validator shortens its hits; an attention-only one leaves its drafter the
+                    // tokens it rebuilds its window from here
+                    if prefix_validator.is_some() {
+                        clamped
+                    } else {
+                        clamp_speculative_prefix_cache_hit(
+                            clamped,
+                            self.block_size,
+                            self.prefix_policy.replay_for(),
+                        )
+                    }
                 };
                 let clamped = (clamped / self.block_size).min(
                     get_mut_arcmutex!(self.kv_cache_manager)

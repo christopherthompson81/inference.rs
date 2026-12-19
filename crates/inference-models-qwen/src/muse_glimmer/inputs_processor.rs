@@ -1076,11 +1076,10 @@ impl MultimodalInputsProcessor for MuseGlimmerImageProcessor {
             }),
             paged_attn_meta,
             flash_meta,
-            recurrent_batch_kind: if is_prompt {
-                crate::gdn::RecurrentBatchKind::Prefill
-            } else {
-                crate::gdn::RecurrentBatchKind::Decode
-            },
+            recurrent_batch_kind: crate::model::recurrent_batch_kind_for_input(
+                is_prompt,
+                host.staged_batch_width(input_seqs).is_some(),
+            ),
         });
         Ok(InputProcessorOutput {
             inputs,
