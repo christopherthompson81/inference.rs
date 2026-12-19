@@ -1081,6 +1081,7 @@ impl NormalModel for Model {
         Arc::new(crate::paged_attention::WindowedModelConfig {
             base: self.cfg_metadata.clone(),
             layer_windows: self.cfg.layer_windows(),
+            prefix_features: None,
         })
     }
 

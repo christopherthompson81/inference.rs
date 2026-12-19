@@ -1211,11 +1211,41 @@ impl PagedAttentionScheduler {
         })
     }
 
+    // Register newly-full blocks of running prompts before the next chunk's `advance_sliding` releases blocks past the
+    // sliding window unhashed.
+    fn cache_running_prompt_blocks(&mut self) {
+        if !self.prefix_caching_enabled {
+            return;
+        }
+        let running = self.running.iter().cloned().collect::<Vec<_>>();
+        for seq in running {
+            let seq_guard = get_mut_arcmutex!(seq);
+            if !seq_guard.is_prompt() {
+                continue;
+            }
+            let seq_id = *seq_guard.id();
+            let num_computed_tokens = seq_guard.num_computed_tokens();
+            self.ensure_block_hashes(
+                seq_id,
+                seq_guard.get_toks(),
+                seq_guard.mm_features(),
+                seq_guard.block_hash_keys(),
+                seq_guard.block_hash_revision(),
+            );
+            drop(seq_guard);
+            if let Some(block_hashes) = self.seq_block_hashes.get(&seq_id) {
+                let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+                kv_mgr.cache_blocks(seq_id, block_hashes, num_computed_tokens);
+            }
+        }
+    }
+
     pub fn schedule(
         &mut self,
         logger: &IntervalLogger,
         mut prefix_validator: Option<&mut dyn PagedPrefixCacheValidator>,
     ) -> PagedAttentionSchedulerOutput {
+        self.cache_running_prompt_blocks();
         for seq in &self.running {
             let seq = get_mut_arcmutex!(seq);
             if seq.is_prompt() && seq.num_computed_tokens() == seq.len() {
@@ -1318,6 +1348,20 @@ impl PagedAttentionScheduler {
             };
             drop(kv_mgr);
 
+            // a hybrid model's validator shortens its hits; an attention-only one leaves its drafter the tokens it
+            // rebuilds its window from here, applied once since `Suffix(w)` subtracts `w` rather than converging
+            if prefix_validator.is_none() {
+                let clamped = clamp_speculative_prefix_cache_hit(
+                    computed.num_computed_tokens,
+                    self.block_size,
+                    self.prefix_policy.replay_for(),
+                );
+                if clamped < computed.num_computed_tokens {
+                    computed.block_ids.truncate(clamped / self.block_size);
+                    computed.num_computed_tokens = clamped;
+                }
+            }
+
             // the media clamps and the sliding window's each only shorten the hit: apply them until neither does
             loop {
                 let clamped = {
@@ -1327,22 +1371,7 @@ impl PagedAttentionScheduler {
                         self.block_size,
                         seq_guard.mm_features(),
                     );
-                    let clamped = clamp_prefix_cache_hit_len(
-                        clamped,
-                        self.block_size,
-                        seq_guard.mm_features(),
-                    );
-                    // a hybrid model's validator shortens its hits; an attention-only one leaves its drafter the
-                    // tokens it rebuilds its window from here
-                    if prefix_validator.is_some() {
-                        clamped
-                    } else {
-                        clamp_speculative_prefix_cache_hit(
-                            clamped,
-                            self.block_size,
-                            self.prefix_policy.replay_for(),
-                        )
-                    }
+                    clamp_prefix_cache_hit_len(clamped, self.block_size, seq_guard.mm_features())
                 };
                 let clamped = (clamped / self.block_size).min(
                     get_mut_arcmutex!(self.kv_cache_manager)

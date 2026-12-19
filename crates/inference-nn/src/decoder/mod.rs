@@ -2447,6 +2447,7 @@ impl<A: LayerAttention, F: LayerFfn> NormalModel for CausalLm<A, F> {
         Arc::new(crate::paged_attention::WindowedModelConfig {
             base: self.cfg.clone(),
             layer_windows: self.layer_windows.clone(),
+            prefix_features: None,
         })
     }
     fn supports_packed_prefill(&self) -> bool {

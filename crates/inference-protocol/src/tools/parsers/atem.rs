@@ -52,10 +52,10 @@ impl ToolFormatParser for AtemParser {
         let recipient = text
             .rfind(FUNCTION_CALLS_START)
             .and_then(|start| channel_recipient(text, start));
-        if let Some(tool) = recipient.and_then(|name| {
+        if let Some(tool) = recipient.and_then(|recipient| {
             tools
                 .iter()
-                .find(|tool| tool.function.name.as_str() == name)
+                .find(|tool| addresses(recipient, &tool.function.name))
         }) {
             build_atem_grammar(std::slice::from_ref(tool), false, "")
         } else {
@@ -164,7 +164,9 @@ pub(crate) fn parse_atem_tool_calls(message: &str) -> Result<Option<Vec<AtemTool
                 return Ok(None);
             };
             if let Some(recipient) = recipient
-                && block_calls.iter().any(|call| call.name != recipient)
+                && block_calls
+                    .iter()
+                    .any(|call| !addresses(recipient, &call.name))
             {
                 return Err(anyhow::Error::msg(format!(
                     "Muse Glimmer tool recipient `{recipient}` does not match its invocation"
@@ -311,6 +313,14 @@ fn parse_atem_invocations(body: &str) -> Result<Option<Vec<AtemToolCall>>> {
     }
 
     Ok((!calls.is_empty()).then_some(calls))
+}
+
+// the template's own example addresses a function as `tool.function`, so the model sometimes writes `glob.glob`
+fn addresses(recipient: &str, name: &str) -> bool {
+    recipient == name
+        || recipient
+            .strip_suffix(name)
+            .is_some_and(|namespace| namespace.ends_with('.'))
 }
 
 fn channel_recipient(message: &str, block_start: usize) -> Option<&str> {
@@ -798,6 +808,29 @@ mod tests {
         let message = " to=search<|message|><atem:function_calls><atem:invoke name=\"get_weather\"></atem:invoke></atem:function_calls>";
         let error = parse_atem_tool_calls(message).unwrap_err().to_string();
         assert!(error.contains("recipient `search`"));
+    }
+
+    #[test]
+    fn a_namespaced_recipient_addresses_its_function() {
+        let message = " to=get_weather.get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"></atem:invoke></atem:function_calls><|eom|><|start|>assistant to=search<|message|><atem:function_calls><atem:invoke name=\"search\"></atem:invoke></atem:function_calls><|eom|>";
+        let calls = parse_atem_tool_calls(message).unwrap().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call.name.as_str())
+                .collect::<Vec<_>>(),
+            ["get_weather", "search"]
+        );
+        assert!(!addresses("other_weather", "weather"));
+
+        let mut search = weather_tool(false);
+        search.function.name = "search".to_string();
+        let grammar = AtemParser.tool_call_grammar(
+            &[weather_tool(false), search],
+            " to=tools.search<|message|><atem:function_calls>",
+        );
+        let lark = grammar.grammars[0].lark_grammar.as_ref().unwrap();
+        assert!(!lark.contains("name=\\\"get_weather\\\""));
     }
 
     #[test]

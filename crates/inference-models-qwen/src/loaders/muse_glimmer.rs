@@ -244,22 +244,40 @@ impl DeviceMappedModelLoader for MuseGlimmerLoader {
             .num_hidden_layers)
     }
 
+    fn prompt_activation_bytes_per_token(&self, config: &str) -> Result<Option<usize>> {
+        let cfg = MuseGlimmerConfig::from_json(config)?;
+        Ok(Some(
+            inference_nn::loaders::dense_prompt_activation_bytes_per_token(
+                cfg.text_config.intermediate_size,
+            ),
+        ))
+    }
+
     fn non_mapped_sub_models(&self) -> Option<Vec<NonMappedSubModel>> {
         Some(vec![NonMappedSubModel::Vision])
     }
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         let cfg = MuseGlimmerConfig::from_json(config)?;
         let tc = cfg.text_config;
-        Ok(Box::new(ModelConfigMetadata {
+        let layer_windows = tc.layer_windows()?;
+        let base = ModelConfigMetadata {
             max_seq_len: tc.max_position_embeddings,
             num_layers: tc.num_hidden_layers,
             hidden_size: tc.hidden_size,
             num_kv_heads: tc.num_key_value_heads,
             num_attn_heads: tc.num_attention_heads,
-            sliding_window: None,
+            sliding_window: Some(tc.sliding_window),
             k_head_dim: tc.head_dim,
             v_head_dim: tc.head_dim,
             kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+        };
+        Ok(Box::new(crate::paged_attention::WindowedModelConfig {
+            base,
+            layer_windows,
+            // no softcap, sinks or ALiBi: every layer's prefix prefill runs on the fused paged kernel
+            prefix_features: Some(
+                crate::paged_attention::PrefixPrefillAttentionFeatures::default(),
+            ),
         }))
     }
 }

@@ -53,10 +53,6 @@ const MTP_HEAD_EXPERTS: [&str; 3] = [
     "mtp.layers.0.mlp.experts.up_proj.weight",
     "mtp.layers.0.mlp.experts.down_proj.weight",
 ];
-// A dense model's prefill bytes a token: the most peak memory a token took over 512-4096 token chunks of Qwen3.5 0.8B,
-// 9B and 27B (135, 266 and 397 KB against intermediate sizes 3584, 12288 and 17408), covered by base plus slope
-const PROMPT_DENSE_BASE_BYTES: usize = 66 * 1024;
-const PROMPT_DENSE_INTERMEDIATE_BYTES: usize = 19;
 
 // Every pattern under both the main stack's and the built-in MTP head's layer prefixes.
 fn layer_regexes(patterns: &[&[&str]]) -> Result<Vec<Regex>> {
@@ -229,8 +225,9 @@ const MULTIMODAL_EMBEDDING_NAMES: [&str; 2] = [
 
 pub(super) fn prompt_activation_bytes_per_token(cfg: &TextConfig) -> usize {
     if cfg.num_experts == 0 {
-        return PROMPT_DENSE_BASE_BYTES
-            + PROMPT_DENSE_INTERMEDIATE_BYTES * cfg.intermediate_size.unwrap_or_default();
+        return inference_nn::loaders::dense_prompt_activation_bytes_per_token(
+            cfg.intermediate_size.unwrap_or_default(),
+        );
     }
     inference_nn::loaders::moe_prompt_activation_bytes_per_token(
         cfg.num_experts_per_tok,

@@ -3263,3 +3263,51 @@ fn a_latency_target_moves_the_chunk_toward_its_gap() {
     assert_eq!(next(512, 20), 576);
     assert_eq!(next(4000, 5), 4096);
 }
+
+#[test]
+fn chunked_sliding_prompt_caches_blocks_for_windowed_drafter_reuse() {
+    const BLOCK: usize = 8;
+    const WINDOW: usize = 24;
+    const CHUNK: usize = 8;
+    const KEEP: usize = 4;
+    const SLIDING_POOL: usize = 16;
+    const PROMPT_TOKS: usize = 80;
+
+    let mut scheduler = test_scheduler();
+    scheduler.block_size = BLOCK;
+    scheduler.kv_cache_manager = Arc::new(tokio::sync::Mutex::new(
+        KVCacheManager::new(32, BLOCK, true, vec![0]).with_sliding(SLIDING_POOL, KEEP, WINDOW),
+    ));
+    scheduler.prefix_caching_enabled = true;
+    scheduler.scheduler_visible_prompt_chunks = true;
+    scheduler.config.max_num_batched_tokens = CHUNK;
+    scheduler.config.max_prefill_chunk_tokens = CHUNK;
+    scheduler.prefix_policy = SpeculativePrefixCheckpointPolicy::new(
+        crate::speculative::SpeculativePrefixReplay::Suffix(WINDOW),
+        false,
+    );
+    let logger = IntervalLogger::new(std::time::Duration::from_secs(3600), None);
+
+    let first = test_sequence(0, PROMPT_TOKS);
+    get_mut_arcmutex!(first).set_state(SequenceState::Waiting);
+    scheduler.waiting.push_back(first.clone());
+
+    loop {
+        let out = scheduler.schedule(&logger, None);
+        let Some(chunks) = out.scheduled_prompt_chunks else {
+            break;
+        };
+        let end = chunks[0].end;
+        get_mut_arcmutex!(scheduler.kv_cache_manager).advance_sliding(0, end);
+        get_mut_arcmutex!(first).set_num_computed_tokens(end);
+    }
+    get_mut_arcmutex!(first).set_state(SequenceState::Done(StopReason::Eos));
+    scheduler.free_finished_sequence_groups();
+
+    // second turn shares the prompt; even clamped back by the drafter window, earlier sliding blocks stayed cached
+    let second = test_sequence(1, PROMPT_TOKS + CHUNK);
+    get_mut_arcmutex!(second).set_state(SequenceState::Waiting);
+    scheduler.waiting.push_back(second);
+    let out = scheduler.schedule(&logger, None);
+    assert_eq!(out.num_cached_tokens, vec![PROMPT_TOKS - WINDOW]);
+}
