@@ -165,7 +165,7 @@ impl DeviceMappedModelLoader for Qwen3AsrLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
@@ -207,7 +207,7 @@ impl DeviceMappedModelLoader for Qwen3AsrLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = Qwen3AsrConfig::from_json(config)?;
@@ -264,7 +264,13 @@ mod tests {
         let tc = &cfg.thinker_config.text_config;
         let text = tc.vocab_size * tc.hidden_size + tc.hidden_size;
         let audio = names.values().sum::<usize>();
-        let bytes = Qwen3AsrLoader.non_mapped_size_in_bytes(&config, DType::F32, 1, None, None)?;
+        let bytes = Qwen3AsrLoader.non_mapped_size_in_bytes(
+            &config,
+            DType::F32,
+            inference_quant::PackFactor::ONE,
+            None,
+            None,
+        )?;
         assert_eq!(bytes, (text + audio) * DType::F32.size_in_bytes());
         Ok(())
     }

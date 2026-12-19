@@ -170,7 +170,7 @@ macro_rules! llava_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 _quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
                 _matformer_config: Option<&MatformerSliceConfig>,
             ) -> Result<usize> {
@@ -187,7 +187,7 @@ macro_rules! llava_loader {
                         _quantization,
                         "language_model.lm_head.weight",
                         dtype,
-                        1,
+                        inference_quant::PackFactor::ONE,
                     )?;
                     let embed_tokens = cfg.hidden_size * cfg.vocab_size / embed_tokens_pack_factor;
                     let lm_head = cfg.hidden_size * cfg.vocab_size / lm_head_pack_factor;
@@ -213,7 +213,7 @@ macro_rules! llava_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 _matformer_config: Option<&MatformerSliceConfig>,
             ) -> Result<Vec<usize>> {
                 let cfg = LLaVAConfig::from_json(config)?.text_config;

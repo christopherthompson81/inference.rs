@@ -13,7 +13,7 @@ const KV_HEADS: usize = 2;
 const HEAD_DIM: usize = 32;
 const INTERMEDIATE: usize = 96;
 const LAYERS: usize = 3;
-const PACK: usize = 2;
+const PACK: inference_quant::PackFactor = inference_quant::PackFactor::new(2, 1);
 
 fn sizing(loader: &dyn DeviceMappedModelLoader, config: &Value) -> LoaderSizing {
     loader_sizing(loader, config, PACK)
@@ -205,7 +205,13 @@ fn idefics2_sizes_every_vision_layer() {
             "text_config": mistral_text(),
         });
         Idefics2Loader
-            .non_mapped_size_in_bytes(&config.to_string(), DType::F32, 1, None, None)
+            .non_mapped_size_in_bytes(
+                &config.to_string(),
+                DType::F32,
+                inference_quant::PackFactor::ONE,
+                None,
+                None,
+            )
             .unwrap()
     };
     let (h, i) = (VISION_HIDDEN, VISION_INTERMEDIATE);

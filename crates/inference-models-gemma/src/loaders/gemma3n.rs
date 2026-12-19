@@ -294,7 +294,7 @@ impl DeviceMappedModelLoader for Gemma3nLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
         matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
@@ -335,7 +335,7 @@ impl DeviceMappedModelLoader for Gemma3nLoader {
             let embed_tokens =
                 text_cfg.hidden_size * text_cfg.vocab_size / embed_tokens_pack_factor;
             let ple_embedding_pack_factor = if matformer_config.is_some() {
-                1
+                inference_quant::PackFactor::ONE
             } else {
                 super::promoted_tensor_pack_factor(
                     quantization,
@@ -698,7 +698,7 @@ impl DeviceMappedModelLoader for Gemma3nLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = Gemma3nConfig::from_json(config)?;

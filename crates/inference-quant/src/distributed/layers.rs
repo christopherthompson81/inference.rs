@@ -3117,16 +3117,16 @@ mod tests {
             Ok(1)
         }
 
-        fn pack_factor(&self, _dtype: DType) -> inference_tensor::Result<usize> {
-            Ok(1)
+        fn pack_factor(&self, _dtype: DType) -> inference_tensor::Result<crate::PackFactor> {
+            Ok(crate::PackFactor::ONE)
         }
 
         fn pack_factor_for(
             &self,
             _key: &str,
             _dtype: DType,
-        ) -> inference_tensor::Result<Option<usize>> {
-            Ok(Some(1))
+        ) -> inference_tensor::Result<Option<crate::PackFactor>> {
+            Ok(Some(crate::PackFactor::ONE))
         }
     }
 
@@ -3173,16 +3173,16 @@ mod tests {
             Ok(1)
         }
 
-        fn pack_factor(&self, _dtype: DType) -> inference_tensor::Result<usize> {
-            Ok(1)
+        fn pack_factor(&self, _dtype: DType) -> inference_tensor::Result<crate::PackFactor> {
+            Ok(crate::PackFactor::ONE)
         }
 
         fn pack_factor_for(
             &self,
             _key: &str,
             _dtype: DType,
-        ) -> inference_tensor::Result<Option<usize>> {
-            Ok(Some(1))
+        ) -> inference_tensor::Result<Option<crate::PackFactor>> {
+            Ok(Some(crate::PackFactor::ONE))
         }
     }
 

@@ -56,7 +56,7 @@ impl DeviceMappedModelLoader for QwenLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
@@ -76,7 +76,7 @@ impl DeviceMappedModelLoader for QwenLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = crate::qwen1::Config::from_json(config)?;

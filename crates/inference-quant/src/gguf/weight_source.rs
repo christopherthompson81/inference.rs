@@ -1,3 +1,4 @@
+use crate::PackFactor;
 use std::{collections::HashMap, sync::Arc};
 
 use inference_tensor::nn::{Linear, var_builder::SimpleBackend};
@@ -865,7 +866,7 @@ impl GgufWeightSource {
         native_name: &str,
         binding: &GgufTensorBinding,
         dtype: DType,
-    ) -> Result<usize> {
+    ) -> Result<PackFactor> {
         let (logical_elements, resident_bytes) =
             self.binding_storage(native_name, binding, dtype)?;
         Ok(block_pack_factor(logical_elements, dtype, resident_bytes))
@@ -937,7 +938,7 @@ impl QuantizedWeightSource for GgufWeightSource {
         }
     }
 
-    fn pack_factor(&self, dtype: DType) -> Result<usize> {
+    fn pack_factor(&self, dtype: DType) -> Result<PackFactor> {
         let mut layers = HashMap::<usize, Vec<(usize, usize)>>::new();
         for (native_name, binding) in &self.bindings {
             if !native_name.ends_with(".weight")
@@ -957,8 +958,7 @@ impl QuantizedWeightSource for GgufWeightSource {
                 dtype,
             )?);
         }
-        let dtype_bytes = dtype.size_in_bytes();
-        let mut global_factor: Option<usize> = None;
+        let mut global_factor: Option<PackFactor> = None;
         for bindings in layers.into_values() {
             let logical_elements = bindings.iter().try_fold(0usize, |total, (logical, _)| {
                 total
@@ -970,24 +970,10 @@ impl QuantizedWeightSource for GgufWeightSource {
                     .checked_add(*resident)
                     .ok_or_else(|| Error::msg("GGUF resident byte estimate overflow"))
             })?;
-            let mut factor = block_pack_factor(logical_elements, dtype, resident_bytes);
-            while factor > 1 {
-                let estimated_bytes = bindings.iter().try_fold(0usize, |total, (logical, _)| {
-                    let bytes = (logical / factor)
-                        .checked_mul(dtype_bytes)
-                        .ok_or_else(|| Error::msg("GGUF packed byte estimate overflow"))?;
-                    total
-                        .checked_add(bytes)
-                        .ok_or_else(|| Error::msg("GGUF packed byte estimate overflow"))
-                })?;
-                if estimated_bytes >= resident_bytes {
-                    break;
-                }
-                factor -= 1;
-            }
+            let factor = block_pack_factor(logical_elements, dtype, resident_bytes);
             global_factor = Some(global_factor.map_or(factor, |global| global.min(factor)));
         }
-        Ok(global_factor.unwrap_or(1))
+        Ok(global_factor.unwrap_or(PackFactor::ONE))
     }
 
     fn layer_resident_bytes(&self, dtype: DType) -> Result<Option<Vec<usize>>> {
@@ -1145,7 +1131,7 @@ impl QuantizedWeightSource for GgufWeightSource {
         Ok((!layers.is_empty()).then_some((layers, experts)))
     }
 
-    fn pack_factor_for(&self, key: &str, dtype: DType) -> Result<Option<usize>> {
+    fn pack_factor_for(&self, key: &str, dtype: DType) -> Result<Option<PackFactor>> {
         let weight_name = self.weight_name(key);
         let Some(binding) = self.bindings.get(&weight_name) else {
             return Ok(None);
@@ -2161,7 +2147,7 @@ mod tests {
     }
 
     #[test]
-    fn language_model_ends_report_their_bytes_beside_the_rounded_estimate() -> Result<()> {
+    fn language_model_ends_report_their_bytes_beside_the_estimate() -> Result<()> {
         let weights = Tensor::randn(0f32, 1f32, (8, 64), &Device::Cpu)?;
         let wide = QTensor::quantize(&weights, GgmlDType::Q8_0)?;
         let mut file = NamedTempFile::new().map_err(Error::wrap)?;
@@ -2182,10 +2168,10 @@ mod tests {
             GgufWeightSource::new(archive.clone(), &bindings, DType::BF16)
         };
         let resident = wide.storage_size_in_bytes();
-        // Q8_0 packs 1.9 values per BF16 slot and 3.8 per F32 one, which whole-number factors floor to 1 and 3
-        for (dtype, pack_factor) in [(DType::BF16, 1), (DType::F32, 3)] {
+        // exact factors estimate the stored bytes themselves
+        for dtype in [DType::BF16, DType::F32] {
             let end = crate::EndBytes {
-                estimated: weights.elem_count() / pack_factor * dtype.size_in_bytes(),
+                estimated: resident,
                 resident,
             };
             let untied = open("output.weight")?.language_model_end_bytes(dtype)?;
@@ -2482,11 +2468,11 @@ mod tests {
         assert_eq!(source.shard_alignment("model.linear")?, 32);
         assert_eq!(
             source.pack_factor_for("model.linear.weight", DType::F32)?,
-            Some(7)
+            Some(crate::PackFactor::new(128, 18))
         );
         assert_eq!(
             source.pack_factor_for("model.single.weight", DType::F32)?,
-            Some(6)
+            Some(crate::PackFactor::new(128, 18))
         );
 
         let with_weight_suffix = source
@@ -2499,8 +2485,14 @@ mod tests {
             .unwrap();
         assert!(float.get_qtensor().is_none());
         assert_close(&float.dequantize_w()?, &expected)?;
-        assert_eq!(source.pack_factor_for("model.float", DType::F32)?, Some(1));
-        assert_eq!(source.pack_factor(DType::F32)?, 6);
+        assert_eq!(
+            source.pack_factor_for("model.float", DType::F32)?,
+            Some(crate::PackFactor::ONE)
+        );
+        assert_eq!(
+            source.pack_factor(DType::F32)?,
+            crate::PackFactor::new(128, 18)
+        );
 
         let uniform_bindings = GgufBindingMap::new().with_binding(
             "model.layers.0.linear.weight",
@@ -2508,7 +2500,10 @@ mod tests {
         );
         let uniform =
             GgufWeightSource::new(source.archive().clone(), &uniform_bindings, DType::F32)?;
-        assert_eq!(uniform.pack_factor(DType::F32)?, 7);
+        assert_eq!(
+            uniform.pack_factor(DType::F32)?,
+            crate::PackFactor::new(128, 18)
+        );
 
         let multimodal_bindings = GgufBindingMap::new()
             .with_binding(
@@ -2521,7 +2516,10 @@ mod tests {
             );
         let multimodal =
             GgufWeightSource::new(source.archive().clone(), &multimodal_bindings, DType::F32)?;
-        assert_eq!(multimodal.pack_factor(DType::F32)?, 7);
+        assert_eq!(
+            multimodal.pack_factor(DType::F32)?,
+            crate::PackFactor::new(128, 18)
+        );
         Ok(())
     }
 
@@ -2541,7 +2539,10 @@ mod tests {
         let expected_concat = Tensor::cat(&[expected.narrow(0, 0, 2)?, other.narrow(0, 2, 2)?], 0)?;
         assert!(concatenated.get_qtensor().is_some());
         assert_close(&concatenated.dequantize_w()?, &expected_concat)?;
-        assert_eq!(source.pack_factor_for("model.concat", DType::F32)?, Some(7));
+        assert_eq!(
+            source.pack_factor_for("model.concat", DType::F32)?,
+            Some(crate::PackFactor::new(128, 18))
+        );
 
         let stacked = source
             .load_linear("model.stack", &Device::Cpu, Shard::default())?

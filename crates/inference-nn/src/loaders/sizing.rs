@@ -60,8 +60,8 @@ impl<'a> AutoDeviceMapQuantization<'a> {
         &self,
         name: &str,
         dtype: DType,
-        fallback: usize,
-    ) -> Result<usize> {
+        fallback: inference_quant::PackFactor,
+    ) -> Result<inference_quant::PackFactor> {
         self.pack_factor_for_candidates(&[name], dtype, fallback, false)
     }
 
@@ -69,12 +69,16 @@ impl<'a> AutoDeviceMapQuantization<'a> {
         &self,
         name: &str,
         dtype: DType,
-        fallback: usize,
-    ) -> Result<usize> {
+        fallback: inference_quant::PackFactor,
+    ) -> Result<inference_quant::PackFactor> {
         self.pack_factor_for_candidates(&[name], dtype, fallback, true)
     }
 
-    pub fn conservative_pack_factor(&self, dtype: DType, fallback: usize) -> usize {
+    pub fn conservative_pack_factor(
+        &self,
+        dtype: DType,
+        fallback: inference_quant::PackFactor,
+    ) -> inference_quant::PackFactor {
         let topology_pack_factors = self.topology.into_iter().flat_map(|topology| {
             topology
                 .layers
@@ -88,9 +92,9 @@ impl<'a> AutoDeviceMapQuantization<'a> {
     pub fn conservative_moqe_pack_factor(
         &self,
         dtype: DType,
-        source_pack_factor: usize,
+        source_pack_factor: inference_quant::PackFactor,
         target: IsqType,
-    ) -> usize {
+    ) -> inference_quant::PackFactor {
         self.conservative_pack_factor(dtype, source_pack_factor.min(target.pack_factor(dtype)))
     }
 
@@ -98,9 +102,9 @@ impl<'a> AutoDeviceMapQuantization<'a> {
         &self,
         names: &[&str],
         dtype: DType,
-        fallback: usize,
+        fallback: inference_quant::PackFactor,
         promote_default: bool,
-    ) -> Result<usize> {
+    ) -> Result<inference_quant::PackFactor> {
         let topology_ty = names.iter().find_map(|name| {
             self.topology
                 .and_then(|topology| topology.match_for_name(name))
@@ -116,7 +120,7 @@ impl<'a> AutoDeviceMapQuantization<'a> {
                         return Ok(pack_factor);
                     }
                 }
-                Ok(1)
+                Ok(inference_quant::PackFactor::ONE)
             }
             AutoDeviceMapQuantizationSource::Isq(default) => {
                 let ty = topology_ty.or_else(|| {
@@ -138,8 +142,8 @@ pub fn promoted_tensor_pack_factor(
     quantization: Option<&AutoDeviceMapQuantization<'_>>,
     name: &str,
     dtype: DType,
-    fallback: usize,
-) -> Result<usize> {
+    fallback: inference_quant::PackFactor,
+) -> Result<inference_quant::PackFactor> {
     quantization.map_or(Ok(fallback), |quantization| {
         quantization.promoted_pack_factor_for(name, dtype, fallback)
     })
@@ -150,8 +154,8 @@ pub fn tied_promoted_tensor_pack_factor(
     embedding_name: &str,
     legacy_head_name: &str,
     dtype: DType,
-    fallback: usize,
-) -> Result<usize> {
+    fallback: inference_quant::PackFactor,
+) -> Result<inference_quant::PackFactor> {
     quantization.map_or(Ok(fallback), |quantization| match quantization.source {
         AutoDeviceMapQuantizationSource::WeightSource(_) => quantization
             .pack_factor_for_candidates(&[embedding_name, legacy_head_name], dtype, fallback, true),
@@ -172,7 +176,7 @@ pub fn standard_non_mapped_size_in_bytes(
     ends: LanguageModelEnds,
     quantization: Option<&AutoDeviceMapQuantization<'_>>,
     dtype: DType,
-    weight_pack_factor: usize,
+    weight_pack_factor: inference_quant::PackFactor,
 ) -> Result<usize> {
     let LanguageModelEnds {
         hidden_size,
@@ -202,8 +206,8 @@ pub fn language_model_pack_factors(
     head_name: &str,
     tied: bool,
     dtype: DType,
-    fallback: usize,
-) -> Result<(usize, usize)> {
+    fallback: inference_quant::PackFactor,
+) -> Result<(inference_quant::PackFactor, inference_quant::PackFactor)> {
     let embedding = if tied {
         tied_promoted_tensor_pack_factor(quantization, embedding_name, head_name, dtype, fallback)?
     } else {
@@ -219,8 +223,8 @@ pub fn language_model_pack_factors_with_aliases(
     head_names: &[&str],
     tied: bool,
     dtype: DType,
-    fallback: usize,
-) -> Result<(usize, usize)> {
+    fallback: inference_quant::PackFactor,
+) -> Result<(inference_quant::PackFactor, inference_quant::PackFactor)> {
     let embedding = quantization.map_or(Ok(fallback), |quantization| {
         if tied
             && matches!(
@@ -270,7 +274,7 @@ pub struct DecoderLayerShape {
 
 impl DecoderLayerShape {
     /// Elements of one layer; matrices shrink by `weight_pack_factor`, biases and norms do not.
-    pub fn elems(&self, weight_pack_factor: usize) -> usize {
+    pub fn elems(&self, weight_pack_factor: inference_quant::PackFactor) -> usize {
         let h = self.hidden_size;
         let q = self.num_attention_heads * self.head_dim;
         let kv = self.num_key_value_heads * self.head_dim;
@@ -296,7 +300,7 @@ impl DecoderLayerShape {
         &self,
         num_layers: usize,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
     ) -> Vec<usize> {
         vec![self.elems(weight_pack_factor) * dtype.size_in_bytes(); num_layers]
     }
@@ -356,7 +360,7 @@ mod tests {
 
     use super::*;
 
-    struct PackFactorWeightSource(usize);
+    struct PackFactorWeightSource(inference_quant::PackFactor);
 
     impl QuantizedWeightSource for PackFactorWeightSource {
         fn contains(&self, _name: &str) -> bool {
@@ -385,7 +389,10 @@ mod tests {
             Ok(1)
         }
 
-        fn pack_factor(&self, _dtype: DType) -> inference_tensor::Result<usize> {
+        fn pack_factor(
+            &self,
+            _dtype: DType,
+        ) -> inference_tensor::Result<inference_quant::PackFactor> {
             Ok(self.0)
         }
 
@@ -393,7 +400,7 @@ mod tests {
             &self,
             _key: &str,
             _dtype: DType,
-        ) -> inference_tensor::Result<Option<usize>> {
+        ) -> inference_tensor::Result<Option<inference_quant::PackFactor>> {
             Ok(Some(self.0))
         }
     }
@@ -412,12 +419,20 @@ mod tests {
         ] {
             let automatic = AutoDeviceMapQuantization::isq(Some(default), None);
             assert_eq!(
-                automatic.promoted_pack_factor_for(EMBEDDING, dtype, 1)?,
+                automatic.promoted_pack_factor_for(
+                    EMBEDDING,
+                    dtype,
+                    inference_quant::PackFactor::ONE
+                )?,
                 sensitive.pack_factor(dtype),
                 "{default}"
             );
             assert_eq!(
-                automatic.unpromoted_pack_factor_for(EMBEDDING, dtype, 1)?,
+                automatic.unpromoted_pack_factor_for(
+                    EMBEDDING,
+                    dtype,
+                    inference_quant::PackFactor::ONE
+                )?,
                 default.pack_factor(dtype),
                 "{default}"
             );
@@ -425,7 +440,7 @@ mod tests {
                 automatic.unpromoted_pack_factor_for(
                     "model.layers.0.mlp.down_proj.weight",
                     dtype,
-                    1,
+                    inference_quant::PackFactor::ONE,
                 )?,
                 default.pack_factor(dtype),
                 "{default}"
@@ -437,15 +452,25 @@ mod tests {
         )?;
         let overridden = AutoDeviceMapQuantization::isq(Some(IsqType::Q4K), Some(&topology));
         assert_eq!(
-            overridden.unpromoted_pack_factor_for(EMBEDDING, dtype, 1)?,
+            overridden.unpromoted_pack_factor_for(
+                EMBEDDING,
+                dtype,
+                inference_quant::PackFactor::ONE
+            )?,
             IsqType::Q2K.pack_factor(dtype)
         );
         assert_eq!(
-            overridden.unpromoted_pack_factor_for(HEAD, dtype, 1)?,
+            overridden.unpromoted_pack_factor_for(HEAD, dtype, inference_quant::PackFactor::ONE)?,
             IsqType::Q8_0.pack_factor(dtype)
         );
         assert_eq!(
-            tied_promoted_tensor_pack_factor(Some(&overridden), EMBEDDING, HEAD, dtype, 1,)?,
+            tied_promoted_tensor_pack_factor(
+                Some(&overridden),
+                EMBEDDING,
+                HEAD,
+                dtype,
+                inference_quant::PackFactor::ONE,
+            )?,
             IsqType::Q2K.pack_factor(dtype)
         );
         Ok(())
@@ -457,10 +482,21 @@ mod tests {
         let topology = Topology::from_str("'/^model\\.embed_tokens\\.weight$/':\n  isq: AFQ8\n")?;
         let quantization = AutoDeviceMapQuantization::isq(None, Some(&topology));
         assert_eq!(
-            quantization.unpromoted_pack_factor_for(EMBEDDING, dtype, 1)?,
+            quantization.unpromoted_pack_factor_for(
+                EMBEDDING,
+                dtype,
+                inference_quant::PackFactor::ONE
+            )?,
             IsqType::AFQ8.pack_factor(dtype)
         );
-        assert_eq!(quantization.unpromoted_pack_factor_for(HEAD, dtype, 3)?, 3);
+        assert_eq!(
+            quantization.unpromoted_pack_factor_for(
+                HEAD,
+                dtype,
+                inference_quant::PackFactor::from(3)
+            )?,
+            inference_quant::PackFactor::from(3)
+        );
         Ok(())
     }
 
@@ -512,8 +548,12 @@ mod tests {
 
         let checkpoint = AutoDeviceMapQuantization::isq(None, None);
         assert_eq!(
-            checkpoint.conservative_moqe_pack_factor(dtype, 1, IsqType::Q2K),
-            1
+            checkpoint.conservative_moqe_pack_factor(
+                dtype,
+                inference_quant::PackFactor::ONE,
+                IsqType::Q2K
+            ),
+            inference_quant::PackFactor::ONE
         );
         Ok(())
     }
@@ -544,8 +584,14 @@ mod tests {
     fn decoder_layer_elems_count_each_tensor_once() {
         let (q, kv) = (HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM);
         let matrices = HIDDEN * q * 2 + HIDDEN * kv * 2 + 3 * HIDDEN * INTERMEDIATE;
-        assert_eq!(llama_like().elems(1), 2 * HIDDEN + matrices);
-        assert_eq!(llama_like().elems(2), 2 * HIDDEN + matrices / 2);
+        assert_eq!(
+            llama_like().elems(inference_quant::PackFactor::ONE),
+            2 * HIDDEN + matrices
+        );
+        assert_eq!(
+            llama_like().elems(inference_quant::PackFactor::from(2)),
+            2 * HIDDEN + matrices / 2
+        );
         let biased = DecoderLayerShape {
             qkv_bias: true,
             o_bias: true,
@@ -559,7 +605,10 @@ mod tests {
         };
         let plain = HIDDEN * q * 2 + HIDDEN * kv * 2 + 2 * HIDDEN * INTERMEDIATE;
         let extras = (q + 2 * kv) + HIDDEN + 2 * HEAD_DIM + INTERMEDIATE + HIDDEN;
-        assert_eq!(biased.elems(1), 4 * HIDDEN + plain + extras);
+        assert_eq!(
+            biased.elems(inference_quant::PackFactor::ONE),
+            4 * HIDDEN + plain + extras
+        );
     }
 
     #[test]

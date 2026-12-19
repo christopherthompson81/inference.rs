@@ -126,7 +126,7 @@ pub trait DeviceMappedModelLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         quantization: Option<&AutoDeviceMapQuantization<'_>>,
         matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize>;
@@ -136,7 +136,7 @@ pub trait DeviceMappedModelLoader {
         &self,
         _config: &str,
         _dtype: DType,
-        _weight_pack_factor: usize,
+        _weight_pack_factor: inference_quant::PackFactor,
         _quantization: Option<&AutoDeviceMapQuantization<'_>>,
     ) -> Result<Option<usize>> {
         Ok(None)
@@ -147,7 +147,7 @@ pub trait DeviceMappedModelLoader {
         &self,
         _config: &str,
         _dtype: DType,
-        _weight_pack_factor: usize,
+        _weight_pack_factor: inference_quant::PackFactor,
     ) -> Result<Vec<usize>> {
         Ok(Vec::new())
     }
@@ -171,7 +171,7 @@ pub trait DeviceMappedModelLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>>;
     fn non_mapped_sub_models(&self) -> Option<Vec<NonMappedSubModel>> {

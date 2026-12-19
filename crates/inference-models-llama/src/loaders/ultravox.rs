@@ -143,7 +143,7 @@ impl DeviceMappedModelLoader for UltravoxLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
@@ -178,7 +178,7 @@ impl DeviceMappedModelLoader for UltravoxLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = UltravoxConfig::from_json(config)?;
@@ -245,7 +245,13 @@ mod tests {
         };
         let text = tc.vocab_size * tc.hidden_size + head + tc.hidden_size;
         let towers = names.values().sum::<usize>();
-        let bytes = UltravoxLoader.non_mapped_size_in_bytes(&config, DType::F32, 1, None, None)?;
+        let bytes = UltravoxLoader.non_mapped_size_in_bytes(
+            &config,
+            DType::F32,
+            inference_quant::PackFactor::ONE,
+            None,
+            None,
+        )?;
         assert_eq!(bytes, (text + towers) * DType::F32.size_in_bytes());
         Ok(())
     }

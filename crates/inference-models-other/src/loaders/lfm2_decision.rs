@@ -66,7 +66,11 @@ impl IsqModelLoader for Lfm2DecisionLoader {
 }
 
 /// One block's elements: its mixer (short convolution or attention), its two norms and its gated MLP.
-fn trunk_layer_elems(cfg: &D1OmniConfig, layer: usize, weight_pack_factor: usize) -> usize {
+fn trunk_layer_elems(
+    cfg: &D1OmniConfig,
+    layer: usize,
+    weight_pack_factor: inference_quant::PackFactor,
+) -> usize {
     let width = cfg.hidden_size;
     let head_dim = width / cfg.num_attention_heads;
     let mixer = match cfg.num_key_value_heads[layer] {
@@ -81,7 +85,7 @@ impl DeviceMappedModelLoader for Lfm2DecisionLoader {
         &self,
         config_json: &str,
         dtype: DType,
-        _weight_pack_factor: usize,
+        _weight_pack_factor: inference_quant::PackFactor,
         _quantization: Option<&AutoDeviceMapQuantization<'_>>,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
@@ -99,7 +103,7 @@ impl DeviceMappedModelLoader for Lfm2DecisionLoader {
         &self,
         config_json: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = config(config_json)?;

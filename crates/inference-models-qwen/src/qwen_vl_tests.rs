@@ -190,10 +190,17 @@ fn sizing_matches_the_loaded_weights(
             .sum()
     };
     let config = config.to_string();
-    let sizes = loader.layer_sizes_in_bytes(&config, DType::F32, 1, None)?;
+    let sizes =
+        loader.layer_sizes_in_bytes(&config, DType::F32, inference_quant::PackFactor::ONE, None)?;
     assert_eq!(sizes.iter().sum::<usize>(), loaded_bytes(true));
     assert_eq!(
-        loader.non_mapped_size_in_bytes(&config, DType::F32, 1, None, None)?,
+        loader.non_mapped_size_in_bytes(
+            &config,
+            DType::F32,
+            inference_quant::PackFactor::ONE,
+            None,
+            None
+        )?,
         loaded_bytes(false)
     );
     Ok(())

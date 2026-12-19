@@ -66,7 +66,11 @@ impl Olmo {
         }
     }
 
-    fn layer_sizes(&self, dtype: DType, weight_pack_factor: usize) -> Vec<usize> {
+    fn layer_sizes(
+        &self,
+        dtype: DType,
+        weight_pack_factor: inference_quant::PackFactor,
+    ) -> Vec<usize> {
         let c = &self.common;
         let experts = self.experts.map_or(0, |(n, intermediate)| {
             n * c.hidden_size + n * 3 * c.hidden_size * intermediate / weight_pack_factor
@@ -132,7 +136,7 @@ macro_rules! olmo_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
                 _matformer_config: Option<&MatformerSliceConfig>,
             ) -> Result<usize> {
@@ -152,7 +156,7 @@ macro_rules! olmo_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 _matformer_config: Option<&MatformerSliceConfig>,
             ) -> Result<Vec<usize>> {
                 Ok($read(config)?.layer_sizes(dtype, weight_pack_factor))

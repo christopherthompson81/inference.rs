@@ -62,6 +62,7 @@ mod lora;
 pub mod moe;
 mod mxfp4;
 pub mod nvfp4;
+mod pack_factor;
 mod pending_layer;
 mod pertensor_fp8;
 pub mod rotary;
@@ -89,6 +90,7 @@ pub(crate) fn fp8_tensor_cores(device: &inference_tensor::Device) -> bool {
     false
 }
 
+pub use pack_factor::PackFactor;
 pub use safetensors::{Shard, ShardedSafeTensors, TensorShapes};
 pub use uqff::{
     BiasShard, IsqCache, QuantizationIssue, QuantizationReport, QuantizedExpertKeys,
@@ -124,18 +126,17 @@ pub trait QuantizedWeightSource: Send + Sync {
 
     fn shard_alignment(&self, key: &str) -> Result<usize>;
 
-    fn pack_factor(&self, dtype: DType) -> Result<usize>;
+    fn pack_factor(&self, dtype: DType) -> Result<PackFactor>;
 
-    fn pack_factor_for(&self, key: &str, dtype: DType) -> Result<Option<usize>>;
+    fn pack_factor_for(&self, key: &str, dtype: DType) -> Result<Option<PackFactor>>;
 
     /// Bytes each text layer's weights occupy once loaded, indexed by layer; `None` when only a pack factor is known.
     fn layer_resident_bytes(&self, _dtype: DType) -> Result<Option<Vec<usize>>> {
         Ok(None)
     }
 
-    /// The token embedding's and the output head's bytes once loaded, each beside what its whole-number
-    /// [`Self::pack_factor_for`] estimates (which rounds down, so up to twice them); `None` for one the source does
-    /// not hold apart (a tied head is the embedding).
+    /// The token embedding's and the output head's bytes once loaded, each beside what its
+    /// [`Self::pack_factor_for`] estimates; `None` for one the source does not hold apart (a tied head is the embedding).
     fn language_model_end_bytes(&self, _dtype: DType) -> Result<[Option<EndBytes>; 2]> {
         Ok([None, None])
     }
@@ -185,11 +186,11 @@ impl<T: QuantizedWeightSource + ?Sized> QuantizedWeightSource for Arc<T> {
         (**self).shard_alignment(key)
     }
 
-    fn pack_factor(&self, dtype: DType) -> Result<usize> {
+    fn pack_factor(&self, dtype: DType) -> Result<PackFactor> {
         (**self).pack_factor(dtype)
     }
 
-    fn pack_factor_for(&self, key: &str, dtype: DType) -> Result<Option<usize>> {
+    fn pack_factor_for(&self, key: &str, dtype: DType) -> Result<Option<PackFactor>> {
         (**self).pack_factor_for(key, dtype)
     }
 
@@ -892,7 +893,7 @@ impl QuantizedConfig {
         }
     }
 
-    pub fn pack_factor(&self, dtype: DType) -> usize {
+    pub fn pack_factor(&self, dtype: DType) -> PackFactor {
         match self {
             Self::GptqAwq { bits, .. } => match bits {
                 2 => IsqType::Q2K.pack_factor(dtype),
@@ -905,17 +906,17 @@ impl QuantizedConfig {
                 other => panic!("Unexpected bits in `pack_factor` {other}"),
             },
             Self::Fp8 { .. } => IsqType::F8E4M3.pack_factor(dtype),
-            Self::CompressedTensors { .. } | Self::ModelOpt { .. } => 1,
+            Self::CompressedTensors { .. } | Self::ModelOpt { .. } => PackFactor::ONE,
             Self::Bitsandbytes {
                 bnb_4bit_quant_type: Some(_),
             } => IsqType::Q4K.pack_factor(dtype),
             Self::Bitsandbytes {
                 bnb_4bit_quant_type: None,
-            } => 1,
+            } => PackFactor::ONE,
             Self::Afq { bits, group_size } => afq_pack_factor(dtype, *bits, *group_size),
             Self::MXFP4 {} => IsqType::MXFP4.pack_factor(dtype),
             // reconstructed into dense layers at load
-            Self::Exl3 { .. } => 1,
+            Self::Exl3 { .. } => PackFactor::ONE,
         }
     }
 }
@@ -1312,24 +1313,19 @@ impl std::fmt::Display for IsqType {
 
 const AFFINE_METADATA_TENSOR_COUNT: usize = 2;
 
-fn integer_pack_factor(dense_bytes: usize, packed_bytes: usize) -> usize {
-    (dense_bytes / packed_bytes.max(1)).max(1)
+pub(crate) fn block_pack_factor(
+    block_elements: usize,
+    dtype: DType,
+    packed_bytes: usize,
+) -> PackFactor {
+    PackFactor::new(block_elements * dtype.size_in_bytes(), packed_bytes)
 }
 
-pub(crate) fn block_pack_factor(block_elements: usize, dtype: DType, packed_bytes: usize) -> usize {
-    let dtype_bytes = dtype.size_in_bytes();
-    let mut factor = integer_pack_factor(block_elements * dtype_bytes, packed_bytes);
-    while factor > 1 && block_elements / factor * dtype_bytes < packed_bytes {
-        factor -= 1;
-    }
-    factor
-}
-
-pub(crate) fn afq_pack_factor(dtype: DType, bits: usize, group_size: usize) -> usize {
+pub(crate) fn afq_pack_factor(dtype: DType, bits: usize, group_size: usize) -> PackFactor {
     affine_pack_factor(dtype, bits, group_size, dtype.size_in_bytes())
 }
 
-pub(crate) fn hqq_pack_factor(dtype: DType, bits: usize, group_size: usize) -> usize {
+pub(crate) fn hqq_pack_factor(dtype: DType, bits: usize, group_size: usize) -> PackFactor {
     affine_pack_factor(dtype, bits, group_size, DType::F32.size_in_bytes())
 }
 
@@ -1338,7 +1334,7 @@ fn affine_pack_factor(
     bits: usize,
     group_size: usize,
     metadata_element_bytes: usize,
-) -> usize {
+) -> PackFactor {
     let packed_bytes =
         (group_size * bits).div_ceil(8) + AFFINE_METADATA_TENSOR_COUNT * metadata_element_bytes;
     block_pack_factor(group_size, dtype, packed_bytes)
@@ -1361,8 +1357,8 @@ impl IsqType {
         }
     }
 
-    /// Integer factor used to estimate the weight-size reduction over the given dtype.
-    pub fn pack_factor(&self, dtype: DType) -> usize {
+    /// The weight-size reduction over the given dtype.
+    pub fn pack_factor(&self, dtype: DType) -> PackFactor {
         let ggml = |quantized_dtype: GgmlDType| {
             block_pack_factor(
                 quantized_dtype.block_size(),
@@ -1393,7 +1389,7 @@ impl IsqType {
             }
             Self::HQQ4 => hqq_pack_factor(dtype, 4, hqq::ISQ_HQQ_GROUP_SIZE),
             Self::HQQ8 => hqq_pack_factor(dtype, 8, hqq::ISQ_HQQ_GROUP_SIZE),
-            Self::F8E4M3 => 1,
+            Self::F8E4M3 => block_pack_factor(1, dtype, DType::F8E4M3.size_in_bytes()),
             Self::MXFP4 => block_pack_factor(
                 mxfp4::MXFP4_BLOCK_SIZE,
                 dtype,
@@ -3549,12 +3545,12 @@ mod tests {
             Ok(1)
         }
 
-        fn pack_factor(&self, _dtype: DType) -> Result<usize> {
-            Ok(1)
+        fn pack_factor(&self, _dtype: DType) -> Result<PackFactor> {
+            Ok(crate::PackFactor::ONE)
         }
 
-        fn pack_factor_for(&self, _key: &str, _dtype: DType) -> Result<Option<usize>> {
-            Ok(Some(1))
+        fn pack_factor_for(&self, _key: &str, _dtype: DType) -> Result<Option<PackFactor>> {
+            Ok(Some(crate::PackFactor::ONE))
         }
     }
 
@@ -3593,12 +3589,12 @@ mod tests {
             Ok(1)
         }
 
-        fn pack_factor(&self, _dtype: DType) -> Result<usize> {
-            Ok(1)
+        fn pack_factor(&self, _dtype: DType) -> Result<PackFactor> {
+            Ok(crate::PackFactor::ONE)
         }
 
-        fn pack_factor_for(&self, _key: &str, _dtype: DType) -> Result<Option<usize>> {
-            Ok(Some(1))
+        fn pack_factor_for(&self, _key: &str, _dtype: DType) -> Result<Option<PackFactor>> {
+            Ok(Some(crate::PackFactor::ONE))
         }
     }
 
@@ -3670,45 +3666,9 @@ mod tests {
         assert_eq!(IsqType::HQQ4.promote_for_sensitive_tensor(), IsqType::HQQ4);
     }
 
-    #[test]
-    fn ggml_pack_factor_uses_a_safe_integer_lower_bound() {
-        let dtype = DType::BF16;
-        let cases = [
-            (IsqType::Q4K, GgmlDType::Q4K, 512, 144, 4, 128, 3, 170),
-            (IsqType::Q6K, GgmlDType::Q6K, 512, 210, 3, 170, 2, 256),
-            (IsqType::Q8_0, GgmlDType::Q8_0, 64, 34, 2, 32, 1, 64),
-        ];
-
-        for (
-            ty,
-            quantized_dtype,
-            dense_bytes,
-            packed_bytes,
-            ceil_factor,
-            ceil_bytes,
-            factor,
-            bytes,
-        ) in cases
-        {
-            let actual_dense_bytes = dtype.size_in_bytes() * quantized_dtype.block_size();
-            let actual_packed_bytes = quantized_dtype.type_size();
-            assert_eq!(actual_dense_bytes, dense_bytes);
-            assert_eq!(actual_packed_bytes, packed_bytes);
-            assert_eq!(
-                actual_dense_bytes.div_ceil(actual_packed_bytes),
-                ceil_factor
-            );
-            assert_eq!(actual_dense_bytes / ceil_factor, ceil_bytes);
-            assert!(ceil_bytes < actual_packed_bytes);
-            assert_eq!(ty.pack_factor(dtype), factor);
-            assert_eq!(actual_dense_bytes / factor, bytes);
-            assert!(bytes >= actual_packed_bytes);
-        }
-    }
-
-    #[test]
-    fn ggml_and_f8q8_pack_factors_never_undercount_block_storage() {
-        let ggml_types = [
+    // (type, dense elements a block, stored bytes a block) for every block format ISQ writes
+    fn block_formats() -> Vec<(IsqType, usize, usize)> {
+        let ggml = [
             (IsqType::Q4_0, GgmlDType::Q4_0),
             (IsqType::Q4_1, GgmlDType::Q4_1),
             (IsqType::Q5_0, GgmlDType::Q5_0),
@@ -3721,58 +3681,75 @@ mod tests {
             (IsqType::Q5K, GgmlDType::Q5K),
             (IsqType::Q6K, GgmlDType::Q6K),
             (IsqType::Q8K, GgmlDType::Q8K),
-        ];
+        ]
+        .map(|(ty, q)| (ty, q.block_size(), q.type_size()));
+        let mut formats = ggml.to_vec();
+        formats.push((
+            IsqType::F8Q8,
+            f8q8::QK8_0,
+            std::mem::size_of::<f8q8::BlockF8Q8>(),
+        ));
+        formats.push((
+            IsqType::MXFP4,
+            mxfp4::MXFP4_BLOCK_SIZE,
+            mxfp4::MXFP4_BLOCK_SIZE * mxfp4::N_BITS / u8::BITS as usize + DType::U8.size_in_bytes(),
+        ));
+        formats.push((IsqType::F8E4M3, 1, DType::F8E4M3.size_in_bytes()));
+        formats
+    }
 
+    #[test]
+    fn block_pack_factors_are_their_exact_byte_ratios() {
         for dtype in [DType::F16, DType::BF16, DType::F32] {
-            for (ty, quantized_dtype) in ggml_types {
-                let estimated_bytes =
-                    quantized_dtype.block_size() / ty.pack_factor(dtype) * dtype.size_in_bytes();
-                assert!(estimated_bytes >= quantized_dtype.type_size());
+            for (ty, block, stored) in block_formats() {
+                let dense = block * dtype.size_in_bytes();
+                assert_eq!(
+                    ty.pack_factor(dtype),
+                    crate::PackFactor::new(dense, stored),
+                    "{ty} {dtype:?}"
+                );
+                assert_eq!(dense / ty.pack_factor(dtype), stored, "{ty} {dtype:?}");
             }
-
-            let f8q8_bytes = f8q8::QK8_0 / IsqType::F8Q8.pack_factor(dtype) * dtype.size_in_bytes();
-            assert!(f8q8_bytes >= std::mem::size_of::<f8q8::BlockF8Q8>());
-
-            let mxfp4_bytes =
-                mxfp4::MXFP4_BLOCK_SIZE / IsqType::MXFP4.pack_factor(dtype) * dtype.size_in_bytes();
-            let packed_mxfp4_bytes = mxfp4::MXFP4_BLOCK_SIZE * mxfp4::N_BITS / u8::BITS as usize
-                + DType::U8.size_in_bytes();
-            assert!(mxfp4_bytes >= packed_mxfp4_bytes);
         }
+        // Q4_0 over BF16 is 64 bytes to 18, not the whole number 3 under it
+        assert_eq!(
+            64 * 1024 / IsqType::Q4_0.pack_factor(DType::BF16),
+            18 * 1024
+        );
+        assert_eq!(
+            IsqType::Q8_0.pack_factor(DType::BF16),
+            crate::PackFactor::new(64, 34)
+        );
     }
 
     #[test]
     fn affine_pack_factors_include_group_metadata() {
-        let afq_types = [
-            (IsqType::AFQ2, 2),
-            (IsqType::AFQ3, 3),
-            (IsqType::AFQ4, 4),
-            (IsqType::AFQ6, 6),
-            (IsqType::AFQ8, 8),
-        ];
-        for (dtype, expected) in [
-            (DType::F16, [5, 4, 3, 2, 1]),
-            (DType::BF16, [5, 4, 3, 2, 1]),
-            (DType::F32, [8, 6, 5, 4, 3]),
-        ] {
-            for ((ty, bits), expected_factor) in afq_types.into_iter().zip(expected) {
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
+            for (ty, bits) in [
+                (IsqType::AFQ2, 2),
+                (IsqType::AFQ3, 3),
+                (IsqType::AFQ4, 4),
+                (IsqType::AFQ6, 6),
+                (IsqType::AFQ8, 8),
+            ] {
                 let group_size = AfqGroupSize::Low as usize;
                 let packed_bytes = (group_size * bits).div_ceil(u8::BITS as usize)
                     + AFFINE_METADATA_TENSOR_COUNT * dtype.size_in_bytes();
-                assert_eq!(ty.pack_factor(dtype), expected_factor);
-                assert!(group_size / ty.pack_factor(dtype) * dtype.size_in_bytes() >= packed_bytes);
+                let dense = group_size * dtype.size_in_bytes();
+                assert_eq!(
+                    dense / ty.pack_factor(dtype),
+                    packed_bytes,
+                    "{ty} {dtype:?}"
+                );
             }
-        }
-
-        for (dtype, hqq4, hqq8) in [(DType::F16, 3, 1), (DType::BF16, 3, 1), (DType::F32, 6, 3)] {
-            for (ty, bits, expected_factor) in [(IsqType::HQQ4, 4, hqq4), (IsqType::HQQ8, 8, hqq8)]
-            {
+            for (ty, bits) in [(IsqType::HQQ4, 4), (IsqType::HQQ8, 8)] {
                 let packed_bytes = (hqq::ISQ_HQQ_GROUP_SIZE * bits).div_ceil(u8::BITS as usize)
                     + AFFINE_METADATA_TENSOR_COUNT * DType::F32.size_in_bytes();
-                assert_eq!(ty.pack_factor(dtype), expected_factor);
-                assert!(
-                    hqq::ISQ_HQQ_GROUP_SIZE / ty.pack_factor(dtype) * dtype.size_in_bytes()
-                        >= packed_bytes
+                let dense = hqq::ISQ_HQQ_GROUP_SIZE * dtype.size_in_bytes();
+                assert_eq!(
+                    dense / ty.pack_factor(dtype),
+                    packed_bytes,
+                    "{ty} {dtype:?}"
                 );
             }
         }
@@ -3784,7 +3761,8 @@ mod tests {
             bits: 4,
             group_size: 64,
         };
-        assert_eq!(afq.pack_factor(DType::F32), 6);
+        // 64 f32 values (256 bytes) in 32 bytes of 4-bit codes and an f32 scale and bias
+        assert_eq!(afq.pack_factor(DType::F32), crate::PackFactor::new(256, 40));
 
         let legacy_mxfp4 = QuantizedConfig::GptqAwq {
             bits: 40,
@@ -3792,13 +3770,20 @@ mod tests {
             checkpoint_format: None,
             is_awq: false,
         };
-        assert_eq!(legacy_mxfp4.pack_factor(DType::BF16), 3);
-        assert_eq!(legacy_mxfp4.pack_factor(DType::F32), 6);
+        // a 32-value block in 16 bytes of codes and a scale byte
+        assert_eq!(
+            legacy_mxfp4.pack_factor(DType::BF16),
+            crate::PackFactor::new(64, 17)
+        );
+        assert_eq!(
+            legacy_mxfp4.pack_factor(DType::F32),
+            crate::PackFactor::new(128, 17)
+        );
 
         let bnb8 = QuantizedConfig::Bitsandbytes {
             bnb_4bit_quant_type: None,
         };
-        assert_eq!(bnb8.pack_factor(DType::BF16), 1);
+        assert_eq!(bnb8.pack_factor(DType::BF16), crate::PackFactor::ONE);
     }
 
     #[test]

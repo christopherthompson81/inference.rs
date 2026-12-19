@@ -13,7 +13,7 @@ const KV_HEADS: usize = 2;
 const HEAD_DIM: usize = 32;
 const INTERMEDIATE: usize = 96;
 const LAYERS: usize = 3;
-const PACK: usize = 2;
+const PACK: inference_quant::PackFactor = inference_quant::PackFactor::new(2, 1);
 
 fn sizing(loader: &dyn DeviceMappedModelLoader, config: &Value) -> LoaderSizing {
     loader_sizing(loader, config, PACK)

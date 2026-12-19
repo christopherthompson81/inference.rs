@@ -965,7 +965,12 @@ fn granite_estimates_attention_mamba_and_moe_storage() {
     });
 
     let sizes = GraniteMoeHybridLoader
-        .layer_sizes_in_bytes(&config.to_string(), DType::F32, 2, None)
+        .layer_sizes_in_bytes(
+            &config.to_string(),
+            DType::F32,
+            inference_quant::PackFactor::from(2),
+            None,
+        )
         .unwrap();
     assert_eq!(sizes, vec![2464, 4496]);
 
@@ -973,13 +978,23 @@ fn granite_estimates_attention_mamba_and_moe_storage() {
     config["num_hidden_layers"] = serde_json::json!(1);
     config["layer_types"] = serde_json::json!(["attention"]);
     let pure_moe = GraniteMoeHybridLoader
-        .layer_sizes_in_bytes(&config.to_string(), DType::F32, 2, None)
+        .layer_sizes_in_bytes(
+            &config.to_string(),
+            DType::F32,
+            inference_quant::PackFactor::from(2),
+            None,
+        )
         .unwrap();
     assert_eq!(pure_moe, vec![2272]);
 
     config["num_local_experts"] = serde_json::json!(0);
     let pure_dense = GraniteMoeHybridLoader
-        .layer_sizes_in_bytes(&config.to_string(), DType::F32, 2, None)
+        .layer_sizes_in_bytes(
+            &config.to_string(),
+            DType::F32,
+            inference_quant::PackFactor::from(2),
+            None,
+        )
         .unwrap();
     assert_eq!(pure_dense, vec![736]);
 }
@@ -1007,13 +1022,23 @@ fn gpt_oss_estimates_split_and_mxfp4_experts() {
     });
 
     let split = GptOssLoader
-        .layer_sizes_in_bytes(&config.to_string(), DType::F32, 2, None)
+        .layer_sizes_in_bytes(
+            &config.to_string(),
+            DType::F32,
+            inference_quant::PackFactor::from(2),
+            None,
+        )
         .unwrap();
     assert_eq!(split, vec![1764]);
 
     config["quantization_config"] = serde_json::json!({"quant_method": "mxfp4"});
     let mxfp4 = GptOssLoader
-        .layer_sizes_in_bytes(&config.to_string(), DType::F32, 2, None)
+        .layer_sizes_in_bytes(
+            &config.to_string(),
+            DType::F32,
+            inference_quant::PackFactor::from(2),
+            None,
+        )
         .unwrap();
     assert_eq!(mxfp4, vec![1816]);
 }

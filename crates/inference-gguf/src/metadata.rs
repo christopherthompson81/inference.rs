@@ -60,7 +60,7 @@ impl DeviceMappedModelLoader for GgufDeviceMapLoaderInner<'_, '_> {
         &self,
         _config: &str,
         _dtype: DType,
-        _weight_pack_factor: usize,
+        _weight_pack_factor: inference_quant::PackFactor,
         _quantization: Option<&inference_nn::loaders::AutoDeviceMapQuantization<'_>>,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
@@ -128,7 +128,7 @@ impl DeviceMappedModelLoader for GgufDeviceMapLoaderInner<'_, '_> {
         &self,
         config: &str,
         _dtype: DType,
-        _weight_pack_factor: usize,
+        _weight_pack_factor: inference_quant::PackFactor,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let size_in_bytes = match self.arch {

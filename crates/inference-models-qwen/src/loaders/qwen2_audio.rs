@@ -37,7 +37,7 @@ impl MultimodalPromptPrefixer for AudioFlamingo3Prefixer {}
 fn non_mapped_bytes(
     spec: &PooledAudioSpec,
     dtype: DType,
-    weight_pack_factor: usize,
+    weight_pack_factor: inference_quant::PackFactor,
     quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
 ) -> Result<usize> {
     let tc = &spec.text;
@@ -187,7 +187,7 @@ macro_rules! pooled_audio_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
                 _matformer_config: Option<&MatformerSliceConfig>,
             ) -> Result<usize> {
@@ -197,7 +197,7 @@ macro_rules! pooled_audio_loader {
                 &self,
                 config: &str,
                 dtype: DType,
-                weight_pack_factor: usize,
+                weight_pack_factor: inference_quant::PackFactor,
                 matformer_config: Option<&MatformerSliceConfig>,
             ) -> Result<Vec<usize>> {
                 Qwen2Loader.layer_sizes_in_bytes(
@@ -268,8 +268,13 @@ mod tests {
     #[test]
     fn non_mapped_size_counts_the_loaded_audio_tower_and_projector() -> anyhow::Result<()> {
         let config = std::fs::read_to_string(TINY)?;
-        let bytes =
-            Qwen2AudioLoader.non_mapped_size_in_bytes(&config, DType::F32, 1, None, None)?;
+        let bytes = Qwen2AudioLoader.non_mapped_size_in_bytes(
+            &config,
+            DType::F32,
+            inference_quant::PackFactor::ONE,
+            None,
+            None,
+        )?;
         let spec = Qwen2AudioLoader::spec(&config)?;
         assert_eq!(bytes, loaded(&spec)? * DType::F32.size_in_bytes());
         // Audio Flamingo 3's two-layer projector over the same tower
@@ -278,8 +283,13 @@ mod tests {
         af3["projector_hidden_act"] = "gelu".into();
         af3["projector_bias"] = true.into();
         let af3 = af3.to_string();
-        let bytes =
-            AudioFlamingo3Loader.non_mapped_size_in_bytes(&af3, DType::F32, 1, None, None)?;
+        let bytes = AudioFlamingo3Loader.non_mapped_size_in_bytes(
+            &af3,
+            DType::F32,
+            inference_quant::PackFactor::ONE,
+            None,
+            None,
+        )?;
         let spec = AudioFlamingo3Loader::spec(&af3)?;
         assert_eq!(bytes, loaded(&spec)? * DType::F32.size_in_bytes());
         Ok(())

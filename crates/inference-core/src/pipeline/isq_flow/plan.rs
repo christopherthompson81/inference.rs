@@ -126,8 +126,8 @@ pub(crate) struct AutoDeviceMapSizingInputs<'a> {
 }
 
 impl AutoDeviceMapSizes {
-    // A whole-number pack factor rounds down, so the embedding and head cost up to twice their bytes; the source knows
-    // them. Never below those bytes, should a loader have counted them with a larger pack factor.
+    // The loaders size the embedding and head at the model's pack factor, not their own types'; the source knows their
+    // bytes. Never below those bytes, should a loader have counted them with a larger pack factor.
     fn with_source_ends(mut self, ends: [Option<EndBytes>; 2], embedding_on_host: bool) -> Self {
         let (mut over, mut resident) = (0, 0);
         for end in ends
@@ -149,7 +149,7 @@ impl AutoDeviceMapSizes {
         mut self,
         inputs: &AutoDeviceMapSizingInputs<'_>,
         dtype: DType,
-        pack_factor: usize,
+        pack_factor: inference_quant::PackFactor,
         quantization: Option<&AutoDeviceMapQuantization<'_>>,
     ) -> Result<Self> {
         if !inputs.embeddings_on_host {
@@ -356,8 +356,8 @@ pub(crate) struct AutoDeviceMapSizes {
 fn packed_sizes(
     inputs: &AutoDeviceMapSizingInputs<'_>,
     dtype: DType,
-    weight_pack_factor: usize,
-    non_mapped_pack_factor: usize,
+    weight_pack_factor: inference_quant::PackFactor,
+    non_mapped_pack_factor: inference_quant::PackFactor,
     quantization: Option<&AutoDeviceMapQuantization<'_>>,
 ) -> Result<AutoDeviceMapSizes> {
     let layer_sizes_in_bytes = inputs.loader.layer_sizes_in_bytes(
@@ -423,7 +423,7 @@ pub(crate) fn auto_device_map_sizes(
                 quantization.conservative_pack_factor(dtype, source.pack_factor(dtype)?);
             let non_mapped_pack_factor =
                 if inputs.non_mapped_unpacked && !matches!(sizing, AutoDeviceMapSizing::Uqff) {
-                    1
+                    inference_quant::PackFactor::ONE
                 } else {
                     weight_pack_factor
                 };
@@ -434,7 +434,7 @@ pub(crate) fn auto_device_map_sizes(
                 non_mapped_pack_factor,
                 Some(&quantization),
             )?;
-            // One pack factor floors a mixed low-bit file to its least packed layer; the source knows each layer's bytes
+            // One pack factor sizes a mixed low-bit file at its least packed layer; the source knows each layer's bytes
             if matches!(sizing, AutoDeviceMapSizing::PreparedWeightSource)
                 && inputs.topology.is_none()
                 && let Some(resident) = source.layer_resident_bytes(dtype)?
@@ -485,7 +485,7 @@ pub(crate) fn auto_device_map_sizes(
                 (
                     quantization.conservative_moqe_pack_factor(dtype, source_pack_factor, isq),
                     if inputs.non_mapped_unpacked {
-                        1
+                        inference_quant::PackFactor::ONE
                     } else {
                         source_pack_factor
                     },

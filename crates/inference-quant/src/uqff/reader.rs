@@ -1,3 +1,4 @@
+use crate::PackFactor;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -34,7 +35,7 @@ fn repeating_layer_key(prefix: &str) -> Option<String> {
 fn aggregate_pack_factor(
     layouts: &[(usize, usize)],
     dtype: inference_tensor::DType,
-) -> Result<usize> {
+) -> Result<PackFactor> {
     let logical_elements = layouts.iter().try_fold(0usize, |total, (logical, _)| {
         total.checked_add(*logical).ok_or_else(|| {
             inference_tensor::Error::Msg("UQFF logical element estimate overflow".into())
@@ -45,23 +46,7 @@ fn aggregate_pack_factor(
             inference_tensor::Error::Msg("UQFF resident byte estimate overflow".into())
         })
     })?;
-    let dtype_bytes = dtype.size_in_bytes();
-    let mut factor = block_pack_factor(logical_elements, dtype, resident_bytes);
-    while factor > 1 {
-        let estimated_bytes = layouts.iter().try_fold(0usize, |total, (logical, _)| {
-            let bytes = (logical / factor).checked_mul(dtype_bytes).ok_or_else(|| {
-                inference_tensor::Error::Msg("UQFF packed byte estimate overflow".into())
-            })?;
-            total.checked_add(bytes).ok_or_else(|| {
-                inference_tensor::Error::Msg("UQFF packed byte estimate overflow".into())
-            })
-        })?;
-        if estimated_bytes >= resident_bytes {
-            break;
-        }
-        factor -= 1;
-    }
-    Ok(factor)
+    Ok(block_pack_factor(logical_elements, dtype, resident_bytes))
 }
 
 fn ensure_pack_factor_representable(
@@ -185,7 +170,7 @@ impl UqffReader {
         self.names.contains(name)
     }
 
-    pub fn pack_factor(&self, dtype: inference_tensor::DType) -> Result<usize> {
+    pub fn pack_factor(&self, dtype: inference_tensor::DType) -> Result<PackFactor> {
         let mut layers = HashMap::<String, Vec<(usize, usize)>>::new();
         let mut all_layouts = Vec::new();
         let mut non_repeating_layouts = Vec::new();
@@ -213,14 +198,14 @@ impl UqffReader {
             .iter()
             .map(|layouts| aggregate_pack_factor(layouts, dtype))
             .collect::<Result<Vec<_>>>()
-            .map(|factors| factors.into_iter().min().unwrap_or(1))
+            .map(|factors| factors.into_iter().min().unwrap_or(PackFactor::ONE))
     }
 
     pub fn pack_factor_for(
         &self,
         prefix: &str,
         dtype: inference_tensor::DType,
-    ) -> Result<Option<usize>> {
+    ) -> Result<Option<PackFactor>> {
         let prefix = prefix.strip_suffix(".weight").unwrap_or(prefix);
         if !self.contains(&format!("{prefix}.weight.format")) {
             return Ok(None);
@@ -521,11 +506,15 @@ impl QuantizedWeightSource for UqffReader {
         UqffReader::shard_alignment(self, key)
     }
 
-    fn pack_factor(&self, dtype: inference_tensor::DType) -> Result<usize> {
+    fn pack_factor(&self, dtype: inference_tensor::DType) -> Result<PackFactor> {
         UqffReader::pack_factor(self, dtype)
     }
 
-    fn pack_factor_for(&self, key: &str, dtype: inference_tensor::DType) -> Result<Option<usize>> {
+    fn pack_factor_for(
+        &self,
+        key: &str,
+        dtype: inference_tensor::DType,
+    ) -> Result<Option<PackFactor>> {
         UqffReader::pack_factor_for(self, key, dtype)
     }
 }
@@ -784,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn ggml_uqff_reports_safe_block_pack_factors() {
+    fn ggml_uqff_reports_exact_block_pack_factors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("block-overhead.uqff");
         let mut tensors = uqff_version_tensors();
@@ -799,10 +788,22 @@ mod tests {
         .unwrap();
 
         let reader = UqffReader::open(&[path]).unwrap();
-        assert_eq!(reader.pack_factor_for("q4", DType::BF16).unwrap(), Some(3));
-        assert_eq!(reader.pack_factor_for("q6", DType::BF16).unwrap(), Some(2));
-        assert_eq!(reader.pack_factor_for("q8", DType::BF16).unwrap(), Some(1));
-        assert_eq!(reader.pack_factor(DType::BF16).unwrap(), 2);
+        // one block each: 256 values in 144 and 210 bytes, 32 in 34
+        let q4 = crate::PackFactor::new(512, 144);
+        assert_eq!(reader.pack_factor_for("q4", DType::BF16).unwrap(), Some(q4));
+        assert_eq!(
+            reader.pack_factor_for("q6", DType::BF16).unwrap(),
+            Some(crate::PackFactor::new(512, 210))
+        );
+        assert_eq!(
+            reader.pack_factor_for("q8", DType::BF16).unwrap(),
+            Some(crate::PackFactor::new(64, 34))
+        );
+        // no repeating layers: the three are one group, 1088 dense bytes in 388
+        assert_eq!(
+            reader.pack_factor(DType::BF16).unwrap(),
+            crate::PackFactor::new(1088, 388)
+        );
     }
 
     #[test]
@@ -824,18 +825,21 @@ mod tests {
         .unwrap();
 
         let reader = UqffReader::open(&[path]).unwrap();
-        assert_eq!(reader.pack_factor(DType::BF16).unwrap(), 1);
+        assert_eq!(
+            reader.pack_factor(DType::BF16).unwrap(),
+            crate::PackFactor::ONE
+        );
         assert_eq!(
             reader
                 .pack_factor_for("model.layers.0.self_attn.q_proj", DType::BF16)
                 .unwrap(),
-            Some(3)
+            Some(crate::PackFactor::new(512, 144))
         );
         assert_eq!(
             reader
                 .pack_factor_for("model.vision_tower.projector", DType::BF16)
                 .unwrap(),
-            Some(1)
+            Some(crate::PackFactor::ONE)
         );
     }
 
@@ -890,23 +894,29 @@ mod tests {
         .unwrap();
         let reader = UqffReader::open(&[path]).unwrap();
 
-        for (prefix, bf16_factor, f32_factor, logical_elements, resident_bytes) in [
-            ("model.layers.0.afq", 2, 5, 32, 24),
-            ("model.layers.0.hqq", 2, 5, 32, 24),
-            ("model.layers.0.fp8", 1, 3, 64, 76),
-            ("model.layers.0.f8q8", 1, 3, 32, 33),
-            ("model.layers.0.mxfp4", 3, 6, 32, 17),
+        for (prefix, logical_elements, resident_bytes) in [
+            ("model.layers.0.afq", 32, 24),
+            ("model.layers.0.hqq", 32, 24),
+            ("model.layers.0.fp8", 64, 76),
+            ("model.layers.0.f8q8", 32, 33),
+            ("model.layers.0.mxfp4", 32, 17),
         ] {
-            for (dtype, expected_factor) in [(DType::BF16, bf16_factor), (DType::F32, f32_factor)] {
+            for dtype in [DType::BF16, DType::F32] {
+                let dense = logical_elements * dtype.size_in_bytes();
                 let factor = reader.pack_factor_for(prefix, dtype).unwrap().unwrap();
-                assert_eq!(factor, expected_factor, "{prefix} {dtype:?}");
-                assert!(
-                    logical_elements / factor * dtype.size_in_bytes() >= resident_bytes,
+                assert_eq!(
+                    factor,
+                    crate::PackFactor::new(dense, resident_bytes),
                     "{prefix} {dtype:?}"
                 );
+                assert_eq!(dense / factor, resident_bytes, "{prefix} {dtype:?}");
             }
         }
-        assert_eq!(reader.pack_factor(DType::BF16).unwrap(), 2);
+        // one layer: 384 dense bytes in 174
+        assert_eq!(
+            reader.pack_factor(DType::BF16).unwrap(),
+            crate::PackFactor::new(384, 174)
+        );
     }
 
     #[test]
@@ -925,16 +935,16 @@ mod tests {
         .unwrap();
 
         let reader = UqffReader::open(&[path]).unwrap();
-        assert_eq!(
-            reader.pack_factor(inference_tensor::DType::BF16).unwrap(),
-            IsqType::AFQ6.pack_factor(inference_tensor::DType::BF16)
-        );
-        assert_eq!(
-            reader
-                .pack_factor_for("model.embed_tokens.weight", inference_tensor::DType::BF16)
-                .unwrap(),
-            Some(IsqType::AFQ6.pack_factor(inference_tensor::DType::BF16))
-        );
+        let bf16 = inference_tensor::DType::BF16;
+        let embed = reader
+            .pack_factor_for("model.embed_tokens.weight", bf16)
+            .unwrap();
+        let q_proj = reader
+            .pack_factor_for("model.layers.0.self_attn.q_proj.weight", bf16)
+            .unwrap();
+        // the 6-bit embedding is the least packed group, so the default
+        assert!(embed < q_proj);
+        assert_eq!(Some(reader.pack_factor(bf16).unwrap()), embed);
         assert_eq!(
             reader
                 .pack_factor_for("missing", inference_tensor::DType::BF16)
@@ -954,8 +964,10 @@ mod tests {
         .unwrap();
         let reader = UqffReader::open(&[tied_path]).unwrap();
         assert_eq!(
-            reader.pack_factor(inference_tensor::DType::BF16).unwrap(),
-            IsqType::AFQ8.pack_factor(inference_tensor::DType::BF16)
+            Some(reader.pack_factor(bf16).unwrap()),
+            reader
+                .pack_factor_for("model.embed_tokens.weight", bf16)
+                .unwrap()
         );
     }
 
@@ -1046,7 +1058,11 @@ mod tests {
         .unwrap();
 
         let reader = UqffReader::open(&[path]).unwrap();
-        assert_eq!(reader.pack_factor(DType::BF16).unwrap(), 3);
+        // a Q2_K block (256 values, 84 bytes) and 64 BF16 values in one layer: 640 dense bytes in 212
+        assert_eq!(
+            reader.pack_factor(DType::BF16).unwrap(),
+            crate::PackFactor::new(640, 212)
+        );
         assert_eq!(
             reader
                 .pack_factor_for("model.layers.0.mlp.experts.gate_proj", DType::BF16)
@@ -1057,7 +1073,7 @@ mod tests {
             reader
                 .pack_factor_for("model.layers.0.self_attn.q_proj", DType::BF16)
                 .unwrap(),
-            Some(1)
+            Some(crate::PackFactor::ONE)
         );
     }
 
@@ -1111,7 +1127,7 @@ mod tests {
             reader
                 .pack_factor_for("model.embed_tokens.weight", inference_tensor::DType::BF16)
                 .unwrap(),
-            Some(1)
+            Some(crate::PackFactor::ONE)
         );
     }
 

@@ -571,12 +571,12 @@ mod tests {
             Ok(1)
         }
 
-        fn pack_factor(&self, _dtype: DType) -> Result<usize> {
-            Ok(1)
+        fn pack_factor(&self, _dtype: DType) -> Result<crate::PackFactor> {
+            Ok(crate::PackFactor::ONE)
         }
 
-        fn pack_factor_for(&self, _key: &str, _dtype: DType) -> Result<Option<usize>> {
-            Ok(Some(1))
+        fn pack_factor_for(&self, _key: &str, _dtype: DType) -> Result<Option<crate::PackFactor>> {
+            Ok(Some(crate::PackFactor::ONE))
         }
     }
 

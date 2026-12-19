@@ -128,7 +128,7 @@ pub fn external_weight_size_in_bytes(
     };
     #[cfg(not(feature = "drafters"))]
     let kept = 0;
-    Ok(kept + (bytes - kept) / isq.pack_factor(target_dtype).max(1))
+    Ok(kept + (bytes - kept) / isq.pack_factor(target_dtype))
 }
 
 /// Adds an external assistant's runtime weight footprint to a paged-cache memory reservation.

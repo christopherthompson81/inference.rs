@@ -67,7 +67,7 @@ impl DeviceMappedModelLoader for NeoBertLoader {
         &self,
         config: &str,
         dtype: DType,
-        _weight_pack_factor: usize,
+        _weight_pack_factor: inference_quant::PackFactor,
         _quantization: Option<&AutoDeviceMapQuantization<'_>>,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
@@ -84,7 +84,7 @@ impl DeviceMappedModelLoader for NeoBertLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        weight_pack_factor: inference_quant::PackFactor,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = NeoBertConfig::from_json(config)?;

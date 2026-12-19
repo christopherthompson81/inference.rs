@@ -479,7 +479,7 @@ fn map_for_candidate(
     isq: Option<IsqType>,
     topology: Option<&Topology>,
 ) -> Result<(DeviceMapMetadata, usize)> {
-    let pack_factor = isq.map(|i| i.pack_factor(dtype)).unwrap_or(1);
+    let pack_factor = isq.map_or(inference_quant::PackFactor::ONE, |i| i.pack_factor(dtype));
     let quantization = AutoDeviceMapQuantization::isq(isq, topology);
     let layer_sizes = loader.layer_sizes_in_bytes(config, dtype, pack_factor, None)?;
     let non_mapped =
@@ -615,7 +615,8 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
             }
             Err(_) => {
                 // Calculate estimated size even for non-fitting candidates
-                let pack_factor = isq.map(|i| i.pack_factor(dtype)).unwrap_or(1);
+                let pack_factor =
+                    isq.map_or(inference_quant::PackFactor::ONE, |i| i.pack_factor(dtype));
                 let quantization = AutoDeviceMapQuantization::isq(isq, topology.as_ref());
                 let layer_sizes = loader
                     .layer_sizes_in_bytes(&config, dtype, pack_factor, None)

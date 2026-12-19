@@ -223,13 +223,24 @@ fn sizing_matches_the_loaded_weights(
             .map(|(_, elems)| elems * DType::F32.size_in_bytes())
             .sum()
     };
-    let layers = loader.layer_sizes_in_bytes(&base.to_string(), DType::F32, 1, None)?;
+    let layers = loader.layer_sizes_in_bytes(
+        &base.to_string(),
+        DType::F32,
+        inference_quant::PackFactor::ONE,
+        None,
+    )?;
     assert_eq!(
         layers.iter().sum::<usize>(),
         loaded_bytes("model.language_model.layers.")
     );
     let non_mapped = |config: &Value| {
-        loader.non_mapped_size_in_bytes(&config.to_string(), DType::F32, 1, None, None)
+        loader.non_mapped_size_in_bytes(
+            &config.to_string(),
+            DType::F32,
+            inference_quant::PackFactor::ONE,
+            None,
+            None,
+        )
     };
     assert_eq!(
         non_mapped(&with_mtp)? - non_mapped(&base)?,
@@ -261,7 +272,13 @@ fn text_loader_reserves_the_mtp_layer_when_asked() -> Result<()> {
     assert_eq!(layers(&with_mtp)?, LAYERS + 1);
     let head = |loader: &dyn DeviceMappedModelLoader, base: &Value, mtp: &Value| -> Result<usize> {
         let size = |config: &Value| {
-            loader.non_mapped_size_in_bytes(&config.to_string(), DType::F32, 1, None, None)
+            loader.non_mapped_size_in_bytes(
+                &config.to_string(),
+                DType::F32,
+                inference_quant::PackFactor::ONE,
+                None,
+                None,
+            )
         };
         Ok(size(mtp)? - size(base)?)
     };

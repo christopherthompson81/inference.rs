@@ -2126,16 +2126,25 @@ mod tests {
             Ok(1)
         }
 
-        fn pack_factor(&self, _dtype: DType) -> inference_tensor::Result<usize> {
-            Ok(if self.available { 2 } else { 1 })
+        fn pack_factor(
+            &self,
+            _dtype: DType,
+        ) -> inference_tensor::Result<inference_quant::PackFactor> {
+            Ok(if self.available {
+                inference_quant::PackFactor::from(2)
+            } else {
+                inference_quant::PackFactor::ONE
+            })
         }
 
         fn pack_factor_for(
             &self,
             key: &str,
             _dtype: DType,
-        ) -> inference_tensor::Result<Option<usize>> {
-            Ok(self.contains(key).then_some(2))
+        ) -> inference_tensor::Result<Option<inference_quant::PackFactor>> {
+            Ok(self
+                .contains(key)
+                .then_some(inference_quant::PackFactor::from(2)))
         }
     }
 
