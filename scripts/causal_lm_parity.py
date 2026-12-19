@@ -8,7 +8,7 @@ it needs transformers with torch and our library (`scripts/local_ci.sh --binding
 checkout's bindings.
 
 Usage: PYTHONPATH=bindings/python INFERENCE_NATIVE_DIR=target/debug python3 scripts/causal_lm_parity.py <checkpoint>
-           [--max-kl X] [--device cpu|cuda:0] [--dtype f32|bf16]
+           [--max-kl X] [--device cpu|cuda:0] [--dtype f32|bf16] [--multimodal]
 """
 
 import argparse
@@ -34,13 +34,14 @@ PROMPT = (
 )
 
 
-def reference(checkpoint: Path):
+def reference(checkpoint: Path, multimodal: bool):
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
     ids = tokenizer(PROMPT)["input_ids"]
-    model = AutoModelForCausalLM.from_pretrained(checkpoint, dtype=torch.float32).eval()
+    auto = AutoModelForImageTextToText if multimodal else AutoModelForCausalLM
+    model = auto.from_pretrained(checkpoint, dtype=torch.float32).eval()
     with torch.no_grad():
         logits = model(input_ids=torch.tensor([ids])).logits[0].float().tolist()
         generated = model.generate(
@@ -49,11 +50,11 @@ def reference(checkpoint: Path):
     return ids, logits, generated.tolist()
 
 
-def ours(checkpoint: Path, ids: list[int], device: str, dtype: str):
+def ours(checkpoint: Path, ids: list[int], device: str, dtype: str, multimodal: bool):
     import inference_rs as ir
 
     spec = {
-        "model": {"Plain": {"model_id": str(checkpoint), "dtype": dtype}},
+        "model": {"MultimodalPlain" if multimodal else "Plain": {"model_id": str(checkpoint), "dtype": dtype}},
         "runtime": {"device": device, "paged_attn": device != "cpu"},
     }
     request = {
@@ -92,11 +93,12 @@ def main():
     parser.add_argument("--max-kl", type=float)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--dtype", choices=["f32", "bf16"])
+    parser.add_argument("--multimodal", action="store_true", help="a vision-language checkpoint, scored on text alone")
     args = parser.parse_args()
     dtype = args.dtype or ("f32" if args.device == "cpu" else "bf16")
     max_kl = args.max_kl or (DEFAULT_MAX_KL if dtype == "f32" else BF16_MAX_KL)
-    ids, expected, generated = reference(args.checkpoint)
-    actual, continuation = ours(args.checkpoint, ids, args.device, dtype)
+    ids, expected, generated = reference(args.checkpoint, args.multimodal)
+    actual, continuation = ours(args.checkpoint, ids, args.device, dtype, args.multimodal)
     kl, worst, agree, max_diff = compare(expected, actual)
     print(f"{len(ids)} tokens: mean KL {kl:.2e} (worst {worst:.2e}), top-1 agreement {agree:.3f}, "
           f"max logit diff {max_diff:.4f}")

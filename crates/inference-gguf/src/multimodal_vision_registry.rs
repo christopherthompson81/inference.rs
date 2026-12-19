@@ -14,7 +14,7 @@ use super::{
     llama4_bindings::build_llama4_bindings,
     mistral3_bindings::build_mistral3_bindings,
     multimodal_binding_utils::{metadata_string, projector_type},
-    muse_glimmer_bindings::build_muse_glimmer_bindings,
+    muse_glimmer_bindings::{self, build_muse_glimmer_bindings},
     nemotron_omni_bindings::{
         self, build_nemotron_omni_bindings, build_nemotron_omni_checkpoint_bindings,
         synthesize_nemotron_omni_config,
@@ -230,7 +230,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 24] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 25] = [
     (
         deepseek_ocr_bindings::PROJECTOR,
         deepseek_ocr_bindings::TEXT_ARCHITECTURE,
@@ -274,7 +274,12 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 24] = [
     ("lfm2", "lfm2", NativeMultimodalGgufFamily::Lfm2Vl),
     ("meralion", "gemma2", NativeMultimodalGgufFamily::MERaLiON2),
     (
+        muse_glimmer_bindings::PROJECTOR,
         "muse-glimmer",
+        NativeMultimodalGgufFamily::MuseGlimmer,
+    ),
+    (
+        muse_glimmer_bindings::PROJECTOR_1_5,
         "muse-glimmer",
         NativeMultimodalGgufFamily::MuseGlimmer,
     ),
@@ -409,6 +414,12 @@ mod tests {
             (
                 "muse-glimmer",
                 "muse-glimmer",
+                NativeMultimodalGgufFamily::MuseGlimmer,
+                RopePairing::Adjacent,
+            ),
+            (
+                "muse-glimmer",
+                "muse-glimmer-1.5",
                 NativeMultimodalGgufFamily::MuseGlimmer,
                 RopePairing::Adjacent,
             ),

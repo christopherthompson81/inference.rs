@@ -26,6 +26,7 @@ use inference_tensor::{
     cuda_backend::cudarc::driver::{CudaStream, sys},
 };
 
+mod gguf;
 use inference_nn::kv_cache::PagedAuxiliaryPrefixState;
 
 use crate::dspine::{BridgeStash, DSpineHead, DSpineKeys, DSpineSpec, SecondPass, TailInputs};
@@ -2818,7 +2819,9 @@ fn modelopt_nvfp4(
 fn drafter_config_text(config: &MtpConfig) -> Result<Option<String>> {
     let path = config.resolve_path()?;
     if path.is_file() {
-        return Ok(None);
+        return gguf::open(&path)?
+            .map(|archive| gguf::config(&archive).map(|cfg| cfg.to_string()))
+            .transpose();
     }
     let raw = fs::read_to_string(path.join("config.json")).map_err(|e| {
         inference_tensor::Error::Msg(format!("failed to read MTP model config: {e}"))
@@ -3025,43 +3028,59 @@ impl DFlashDraftModel {
             }
         };
 
-        let mut weight_paths = fs::read_dir(&path)
-            .map_err(|e| {
-                inference_tensor::Error::Msg(format!("failed to list {}: {e}", path.display()))
-            })?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|ext| ext == "safetensors"))
-            .filter(|p| cfg.reads_weight_file(p))
-            .collect::<Vec<_>>();
+        let gguf = gguf::open(&path)?;
+        let mut weight_paths = if gguf.is_some() {
+            Vec::new()
+        } else {
+            fs::read_dir(&path)
+                .map_err(|e| {
+                    inference_tensor::Error::Msg(format!("failed to list {}: {e}", path.display()))
+                })?
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|ext| ext == "safetensors"))
+                .filter(|p| cfg.reads_weight_file(p))
+                .collect::<Vec<_>>()
+        };
         weight_paths.sort();
-        if weight_paths.is_empty() {
+        if weight_paths.is_empty() && gguf.is_none() {
             inference_tensor::bail!(
                 "DFlash model directory {} has no safetensors",
                 path.display()
             );
         }
-        let vb = from_mmaped_safetensors(
-            weight_paths.clone(),
-            Some(dtype),
-            device,
-            Vec::new(),
-            silent,
-            None,
-            |_| true,
-            Arc::new(|_| DeviceForLoadTensor::Base),
-        )?;
+        let safetensors = |device: &Device| {
+            from_mmaped_safetensors(
+                weight_paths.clone(),
+                Some(dtype),
+                device,
+                Vec::new(),
+                silent,
+                None,
+                |_| true,
+                Arc::new(|_| DeviceForLoadTensor::Base),
+            )
+        };
         // the projections are read on the host and reach the device one at a time, already in their weight type,
         // so a quantized drafter never holds its whole BF16 checkpoint in VRAM
-        let vb_host = from_mmaped_safetensors(
-            weight_paths.clone(),
-            Some(dtype),
-            &Device::Cpu,
-            Vec::new(),
-            silent,
-            None,
-            |_| true,
-            Arc::new(|_| DeviceForLoadTensor::Base),
-        )?;
+        let (vb, vb_host) = match &gguf {
+            Some(archive) => (
+                gguf::var_builder(archive, cfg.num_hidden_layers, dtype, device)?,
+                gguf::var_builder(archive, cfg.num_hidden_layers, dtype, &Device::Cpu)?,
+            ),
+            None => (safetensors(device)?, safetensors(&Device::Cpu)?),
+        };
+        // a GGUF drafter's projections keep their blocks, stacked where the drafter fuses them
+        let stacked = |names: &[String]| {
+            gguf.as_ref()
+                .map(|archive| gguf::stacked_linear(archive, names, device))
+                .transpose()
+        };
+        let layer_tensors = |i: usize, names: &[&str]| {
+            names
+                .iter()
+                .map(|name| gguf::layer_tensor(i, name))
+                .collect::<Vec<_>>()
+        };
 
         // The drafter conditions on quantized target hiddens already; its own precision is a
         // tunable acceptance/speed trade (bf16 reads ~4 GB per draft block, q4k ~1.1 GB).
@@ -3081,21 +3100,30 @@ impl DFlashDraftModel {
             let q_size = cfg.num_attention_heads * head_dim;
             let kv_size = cfg.num_key_value_heads * head_dim;
             // a cached drafter reads none of these, its context projection included (Inkling 2's projects its own)
-            if !cached || cfg.is_inkling() {
+            if gguf.is_none() && (!cached || cfg.is_inkling()) {
                 context_kv_weights.push(host_attn.pp("k_proj").get((kv_size, hidden), "weight")?);
                 context_kv_weights.push(host_attn.pp("v_proj").get((kv_size, hidden), "weight")?);
             }
-            let qkv_proj = linears.linear(&format!("layers.{i}.qkv_proj"), || {
-                let q_weight = host_attn.pp("q_proj").get((q_size, hidden), "weight")?;
-                let (k_weight, v_weight) = (
-                    &context_kv_weights[context_kv_weights.len() - 2],
-                    &context_kv_weights[context_kv_weights.len() - 1],
-                );
-                Tensor::cat(&[&q_weight, k_weight, v_weight], 0)
-            })?;
-            let o_proj = linears.linear(&format!("layers.{i}.o_proj"), || {
-                host_attn.pp("o_proj").get((hidden, q_size), "weight")
-            })?;
+            let qkv_proj = match stacked(&layer_tensors(
+                i,
+                &["attn_q.weight", "attn_k.weight", "attn_v.weight"],
+            ))? {
+                Some(linear) => linear,
+                None => linears.linear(&format!("layers.{i}.qkv_proj"), || {
+                    let q_weight = host_attn.pp("q_proj").get((q_size, hidden), "weight")?;
+                    let (k_weight, v_weight) = (
+                        &context_kv_weights[context_kv_weights.len() - 2],
+                        &context_kv_weights[context_kv_weights.len() - 1],
+                    );
+                    Tensor::cat(&[&q_weight, k_weight, v_weight], 0)
+                })?,
+            };
+            let o_proj = match stacked(&layer_tensors(i, &["attn_output.weight"]))? {
+                Some(linear) => linear,
+                None => linears.linear(&format!("layers.{i}.o_proj"), || {
+                    host_attn.pp("o_proj").get((hidden, q_size), "weight")
+                })?,
+            };
             let nvfp4 = (
                 modelopt_nvfp4(&host_mlp.pp("gate_proj"), cfg.intermediate_size, hidden)?,
                 modelopt_nvfp4(&host_mlp.pp("up_proj"), cfg.intermediate_size, hidden)?,
@@ -3109,6 +3137,12 @@ impl DFlashDraftModel {
                     down.global_scale *= ratios[0];
                     (gate_up, gguf_nvfp4_linear(&[down], device)?.0)
                 }
+                (None, None, None) if gguf.is_some() => (
+                    stacked(&layer_tensors(i, &["ffn_gate.weight", "ffn_up.weight"]))?
+                        .expect("a GGUF drafter stacks its projections"),
+                    stacked(&layer_tensors(i, &["ffn_down.weight"]))?
+                        .expect("a GGUF drafter stacks its projections"),
+                ),
                 (None, None, None) => (
                     linears.linear(&format!("layers.{i}.gate_up_proj"), || {
                         let gate_weight = host_mlp
@@ -3177,15 +3211,23 @@ impl DFlashDraftModel {
                 &mut |name: &str, weight: Tensor| linears.linear(name, || Ok(weight)),
             )?)
         } else {
-            let kv_proj = linears.linear("context_kv_proj", || {
-                Tensor::cat(&context_kv_weights.iter().collect::<Vec<_>>(), 0)
-            })?;
+            let context_kv = (0..cfg.num_hidden_layers)
+                .flat_map(|i| layer_tensors(i, &["attn_k.weight", "attn_v.weight"]))
+                .collect::<Vec<_>>();
+            let kv_proj = match stacked(&context_kv)? {
+                Some(linear) => linear,
+                None => linears.linear("context_kv_proj", || {
+                    Tensor::cat(&context_kv_weights.iter().collect::<Vec<_>>(), 0)
+                })?,
+            };
             let fc_cols = target_layer_ids.len() * hidden;
             let fc = match modelopt_nvfp4(&vb_host.pp("fc"), hidden, fc_cols)? {
                 Some(weight) => gguf_nvfp4_linear(&[weight], device)?.0,
-                None => {
-                    linears.linear("fc", || vb_host.pp("fc").get((hidden, fc_cols), "weight"))?
-                }
+                None => match stacked(&["fc.weight".to_string()])? {
+                    Some(linear) => linear,
+                    None => linears
+                        .linear("fc", || vb_host.pp("fc").get((hidden, fc_cols), "weight"))?,
+                },
             };
             ContextProjection::Fused {
                 fc,

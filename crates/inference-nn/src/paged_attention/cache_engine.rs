@@ -47,6 +47,8 @@ pub enum PagedCacheType {
 pub struct PagedKvLayout {
     pub cache_type: PagedCacheType,
     pub block_size: usize,
+    /// The sequences served at once, where planned: a drafter sizes its per-sequence state by it.
+    pub serving_capacity: Option<usize>,
 }
 
 const QUANT_PREFIX: char = 'q';

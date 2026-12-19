@@ -18,6 +18,11 @@ const DSPINE_VERSIONS: [&str; 4] = [
     "selected_prefix_bridge.independent_write_version",
     "selected_prefix_bridge.terminal_disabled_version",
 ];
+// DFlash 2's dynamic convs (taps, channels per dynamic scalar) and candidate selector (rank, candidates per position)
+const DFLASH2_CONV_KERNEL: usize = 3;
+const DFLASH2_CONV_GROUP: usize = 16;
+const DFLASH2_SELECTOR_RANK: usize = 8;
+const DFLASH2_SELECTOR_TOP_K: usize = 4;
 
 /// What a drafter needs of its target: the hidden size, the vocabulary and the layers it taps.
 pub struct DrafterTarget {
@@ -176,6 +181,75 @@ pub fn tiny_ubtree(
         tensors.insert(
             format!("{selector}.depth_conditioner.{name}"),
             inference_tensor::Tensor::zeros(depths, inference_tensor::DType::F32, &device)?,
+        );
+    }
+    inference_tensor::safetensors::save(&tensors, &path)?;
+    Ok(dir)
+}
+
+/// A tiny DFlash 2 drafter: the DFlash backbone with a dynamic conv around each sublayer and the candidate selector
+/// over the head's top-k; `overrides` as for [`tiny_drafter`], beside the DFlash 2 keys.
+pub fn tiny_dflash2(
+    target: &DrafterTarget,
+    overrides: serde_json::Value,
+) -> anyhow::Result<tempfile::TempDir> {
+    let mut config = serde_json::json!({
+        "architectures": ["DFlash2DraftModel"],
+        "dflash_config": {
+            "target_layer_ids": target.taps,
+            "conv_kernel_size": DFLASH2_CONV_KERNEL,
+            "conv_group_size": DFLASH2_CONV_GROUP,
+            "selector_rank": DFLASH2_SELECTOR_RANK,
+            "selector_top_k": DFLASH2_SELECTOR_TOP_K
+        }
+    });
+    for (key, value) in overrides
+        .as_object()
+        .expect("drafter overrides are an object")
+    {
+        config[key] = value.clone();
+    }
+    let dir = tiny_drafter(target, config, None)?;
+    let layers = serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(
+        dir.path().join("config.json"),
+    )?)?["num_hidden_layers"]
+        .as_u64()
+        .and_then(|layers| usize::try_from(layers).ok())
+        .expect("drafter layer count");
+    let path = dir.path().join("model.safetensors");
+    let device = inference_tensor::Device::Cpu;
+    let mut tensors = inference_tensor::safetensors::load(&path, &device)?;
+    let ramp = |shape: &[usize], salt: f32| {
+        let len = shape.iter().product::<usize>();
+        let data = (0..len)
+            .map(|i| ((i as f32) * WEIGHT_STEP + salt).sin() * WEIGHT_SCALE)
+            .collect::<Vec<_>>();
+        inference_tensor::Tensor::from_vec(data, shape, &device)
+    };
+    let (hidden, kernel) = (target.hidden, DFLASH2_CONV_KERNEL);
+    let groups = hidden / DFLASH2_CONV_GROUP;
+    for layer in 0..layers {
+        for (conv, salt) in [("attention_conv", 1.0), ("mlp_conv", 2.0)] {
+            let prefix = format!("layers.{layer}.{conv}");
+            tensors.insert(
+                format!("{prefix}.base_kernel"),
+                ramp(&[2, kernel, hidden], salt)?,
+            );
+            tensors.insert(
+                format!("{prefix}.kernel_projection.weight"),
+                ramp(&[2 * kernel * groups, hidden], salt + 0.5)?,
+            );
+        }
+    }
+    let selector = "candidate_selector";
+    tensors.insert(
+        format!("{selector}.hidden_projection.weight"),
+        ramp(&[DFLASH2_SELECTOR_RANK, hidden], 3.0)?,
+    );
+    for (name, salt) in [("predecessor_codebook", 4.0), ("successor_codebook", 5.0)] {
+        tensors.insert(
+            format!("{selector}.{name}"),
+            ramp(&[target.vocab, DFLASH2_SELECTOR_RANK], salt)?,
         );
     }
     inference_tensor::safetensors::save(&tensors, &path)?;

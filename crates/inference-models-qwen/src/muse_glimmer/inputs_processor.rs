@@ -329,13 +329,23 @@ fn shift_video_spans(
     Ok((cached, current))
 }
 
+// Each sequence's media items this step reads: the first `cached_*` are behind its query, the next `current_*` in it
+struct MediaWindows<'a> {
+    image_grids: &'a [Option<Tensor>],
+    video_grids: &'a [Option<Tensor>],
+    cached_images: &'a [usize],
+    current_images: &'a [usize],
+    cached_videos: &'a [usize],
+    current_videos: &'a [usize],
+}
+
+// the spans are local to each query (shifted past its cached prefix or earlier chunks)
 fn packed_layout(
     input_seqs: &[&mut dyn MediaSequence],
     query_lens: &[usize],
     image_spans: &[Vec<(usize, usize)>],
     video_spans: &[Vec<(usize, usize)>],
-    image_grids: &[Option<Tensor>],
-    video_grids: &[Option<Tensor>],
+    windows: &MediaWindows<'_>,
     merge_length: usize,
 ) -> Result<PackedMultimodalLayout> {
     let count = input_seqs.len();
@@ -343,8 +353,8 @@ fn packed_layout(
         query_lens.len(),
         image_spans.len(),
         video_spans.len(),
-        image_grids.len(),
-        video_grids.len(),
+        windows.image_grids.len(),
+        windows.video_grids.len(),
     ]
     .into_iter()
     .any(|len| len != count)
@@ -353,19 +363,31 @@ fn packed_layout(
     }
 
     let mut requests = Vec::with_capacity(count);
-    for (((((seq, &query_len), image_spans), video_spans), image_grid), video_grid) in input_seqs
-        .iter()
-        .zip(query_lens)
-        .zip(image_spans)
-        .zip(video_spans)
-        .zip(image_grids)
-        .zip(video_grids)
+    for (seq_idx, (((((seq, &query_len), image_spans), video_spans), image_grid), video_grid)) in
+        input_seqs
+            .iter()
+            .zip(query_lens)
+            .zip(image_spans)
+            .zip(video_spans)
+            .zip(windows.image_grids)
+            .zip(windows.video_grids)
+            .enumerate()
     {
-        if query_len != seq.get_toks().len() {
-            anyhow::bail!("Muse-Glimmer packed prefill requires the complete prompt");
-        }
-        let image_rows = tensor_grid_rows(image_grid.as_ref())?;
-        let image_hashes = seq.image_hashes().unwrap_or_default();
+        let window = |cached: &[usize], current: &[usize]| {
+            cached[seq_idx]..cached[seq_idx] + current[seq_idx]
+        };
+        let image_window = window(windows.cached_images, windows.current_images);
+        let video_window = window(windows.cached_videos, windows.current_videos);
+        let image_rows = tensor_grid_rows(image_grid.as_ref())?
+            .get(image_window.clone())
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
+        let image_hashes = seq
+            .image_hashes()
+            .unwrap_or_default()
+            .get(image_window)
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
         if image_rows.len() != image_spans.len() || image_hashes.len() != image_spans.len() {
             anyhow::bail!("Muse-Glimmer packed image metadata does not align");
         }
@@ -392,8 +414,14 @@ fn packed_layout(
             )?);
         }
 
-        let video_rows = tensor_grid_rows(video_grid.as_ref())?;
-        let hashes = video_hashes(&**seq);
+        let video_rows = tensor_grid_rows(video_grid.as_ref())?
+            .get(video_window.clone())
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
+        let hashes = video_hashes(&**seq)
+            .get(video_window)
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
         if video_rows.len() != hashes.len() {
             anyhow::bail!("Muse-Glimmer packed video grids do not align with videos");
         }
@@ -935,32 +963,6 @@ impl MultimodalInputsProcessor for MuseGlimmerImageProcessor {
             .map(|seq| find_sequences(seq.get_toks(), video_token))
             .collect::<Vec<_>>();
 
-        let packed_layout = if is_prompt && flash_meta.packed {
-            let query_lens = paged_attn_meta
-                .as_ref()
-                .and_then(|metadata| metadata.query_lens.as_deref())
-                .context("packed Muse-Glimmer prefill requires query lengths")?;
-            let layout = packed_layout(
-                input_seqs,
-                query_lens,
-                &image_spans,
-                &video_spans,
-                &media.per_seq_image_grids,
-                &media.per_seq_video_grids,
-                self.settings.merge_length(),
-            )?;
-            if layout.token_count() != input.dim(1)? {
-                anyhow::bail!(
-                    "Muse-Glimmer packed layout has {} tokens but input has {}",
-                    layout.token_count(),
-                    input.dim(1)?
-                );
-            }
-            Some(layout)
-        } else {
-            None
-        };
-
         let mut cached_images = vec![0; input_seqs.len()];
         let mut current_images = vec![0; input_seqs.len()];
         let mut cached_videos = vec![0; input_seqs.len()];
@@ -1004,6 +1006,38 @@ impl MultimodalInputsProcessor for MuseGlimmerImageProcessor {
             image_spans.iter_mut().for_each(Vec::clear);
             video_spans.iter_mut().for_each(Vec::clear);
         }
+
+        let packed_layout = if is_prompt && flash_meta.packed {
+            let query_lens = paged_attn_meta
+                .as_ref()
+                .and_then(|metadata| metadata.query_lens.as_deref())
+                .context("packed Muse-Glimmer prefill requires query lengths")?;
+            let layout = packed_layout(
+                input_seqs,
+                query_lens,
+                &image_spans,
+                &video_spans,
+                &MediaWindows {
+                    image_grids: &media.per_seq_image_grids,
+                    video_grids: &media.per_seq_video_grids,
+                    cached_images: &cached_images,
+                    current_images: &current_images,
+                    cached_videos: &cached_videos,
+                    current_videos: &current_videos,
+                },
+                self.settings.merge_length(),
+            )?;
+            if layout.token_count() != input.dim(1)? {
+                anyhow::bail!(
+                    "Muse-Glimmer packed layout has {} tokens but input has {}",
+                    layout.token_count(),
+                    input.dim(1)?
+                );
+            }
+            Some(layout)
+        } else {
+            None
+        };
 
         let mut image_hashes = Vec::new();
         let mut selected_video_hashes = Vec::new();
