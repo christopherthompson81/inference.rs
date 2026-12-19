@@ -147,6 +147,17 @@ impl TextConfig {
         Ok(layer_types)
     }
 
+    /// Each layer's attention window: the sliding layers' `sliding_window`, none for the full-attention ones.
+    pub fn layer_windows(&self) -> inference_tensor::Result<Vec<Option<usize>>> {
+        Ok(self
+            .layer_types()?
+            .into_iter()
+            .map(|layer_type| {
+                (layer_type == TextAttentionType::SlidingAttention).then_some(self.sliding_window)
+            })
+            .collect())
+    }
+
     pub fn layer_rope_theta(&self) -> inference_tensor::Result<Vec<f64>> {
         let theta = self.layer_rope_theta.clone().unwrap_or_else(|| {
             (0..self.num_hidden_layers)

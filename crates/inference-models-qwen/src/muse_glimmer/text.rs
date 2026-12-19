@@ -21,7 +21,10 @@ use crate::{
     },
     model::{IsqModel, ModelForwardContext, NormalLoadingMetadata},
     ops::rms_norm,
-    paged_attention::{AttentionImplementation, ModelConfigMetadata, PagedAttention},
+    paged_attention::{
+        AttentionImplementation, ModelConfigLike, ModelConfigMetadata, PagedAttention,
+        PrefixPrefillAttentionFeatures, WindowedModelConfig,
+    },
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
 };
 
@@ -108,7 +111,8 @@ fn model_config_metadata(cfg: &TextConfig, world_size: usize) -> ModelConfigMeta
         hidden_size: cfg.hidden_size,
         num_attn_heads: cfg.num_attention_heads / world_size,
         num_kv_heads: (cfg.num_key_value_heads / world_size).max(1),
-        sliding_window: None,
+        // the windowed layers' tables; the full-attention layers read `full_block_tables`
+        sliding_window: Some(cfg.sliding_window),
         k_head_dim: cfg.head_dim,
         v_head_dim: cfg.head_dim,
         kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
@@ -430,6 +434,7 @@ pub(super) struct TextModel {
     pub(super) lm_head: Arc<dyn QuantMethod>,
     pub(super) cache: EitherCache,
     pub(super) cfg: ModelConfigMetadata,
+    layer_windows: Vec<Option<usize>>,
     pub(super) device: Device,
     pub(super) dtype: DType,
     pub(super) spec: SpecState,
@@ -555,6 +560,7 @@ impl TextModel {
             lm_head,
             cache: EitherCache::Normal(NormalCache::from_types(cache_types)),
             cfg: model_config_metadata(cfg, world_size),
+            layer_windows: cfg.layer_windows()?,
             device: normal_loading_metadata.real_device,
             dtype: vb.dtype(),
             mapper,
@@ -564,6 +570,15 @@ impl TextModel {
             sliding_window: cfg.sliding_window,
             output_multiplier: cfg.output_multiplier,
             final_logit_softcapping: cfg.final_logit_softcapping,
+        })
+    }
+
+    // the sliding layers keep only their window's K/V, in a pool apart from the full-attention layers'
+    pub(super) fn model_config_like(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
+        Arc::new(WindowedModelConfig {
+            base: self.cfg.clone(),
+            layer_windows: self.layer_windows.clone(),
+            prefix_features: Some(PrefixPrefillAttentionFeatures::default()),
         })
     }
 
@@ -809,10 +824,26 @@ mod tests {
     }
 
     #[test]
-    fn mixed_attention_metadata_preserves_full_layer_context() {
+    fn only_sliding_layers_are_windowed() {
         let config: TextConfig = serde_json::from_str("{}").unwrap();
-        let metadata = model_config_metadata(&config, 1);
-        assert_eq!(metadata.sliding_window, None);
-        assert_eq!(metadata.max_seq_len, 131_072);
+        let windowed = WindowedModelConfig {
+            base: model_config_metadata(&config, 1),
+            layer_windows: config.layer_windows().unwrap(),
+            prefix_features: Some(PrefixPrefillAttentionFeatures::default()),
+        };
+        assert_eq!(windowed.max_seq_len(), 131_072);
+        let layer_types = config.layer_types().unwrap();
+        for (idx, layer_type) in layer_types.iter().enumerate() {
+            let expected = (*layer_type == TextAttentionType::SlidingAttention)
+                .then_some(config.sliding_window);
+            assert_eq!(windowed.layer_sliding_window(idx), expected, "layer {idx}");
+            let features = windowed.prefix_prefill_attention_features(idx).unwrap();
+            assert_eq!(
+                features.has_sliding_window,
+                expected.is_some(),
+                "layer {idx}"
+            );
+        }
+        assert!(layer_types.contains(&TextAttentionType::FullAttention));
     }
 }

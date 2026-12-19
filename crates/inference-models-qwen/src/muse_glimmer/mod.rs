@@ -383,6 +383,10 @@ impl MultimodalModel for MuseGlimmerModel {
         &self.text.cfg
     }
 
+    fn model_config(&self) -> Arc<dyn crate::paged_attention::ModelConfigLike + Send + Sync> {
+        self.text.model_config_like()
+    }
+
     fn encoder_cache(&self) -> Option<&Mutex<EncoderCacheManager>> {
         Some(&self.encoder_cache)
     }

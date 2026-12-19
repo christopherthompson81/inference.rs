@@ -690,8 +690,9 @@ impl DecodePagedRows {
                 .slot_mappings
                 .iter()
                 .enumerate()
-                .map(|(row, slots)| {
-                    let table = self.block_tables.row_table_index(row);
+                .map(|(seq, slots)| {
+                    // a sequence's slots are its `query_len` rows, each a row of the tables
+                    let table = self.block_tables.row_table_index(seq * self.query_len);
                     let full = self.block_tables.table(table);
                     slots
                         .iter()
@@ -1456,5 +1457,42 @@ mod tests {
     #[test]
     fn a_sliding_row_leaving_its_block_does_not_advance() {
         assert!(rows(23, &[3, 5], &[NULL, 7]).advance_one_token(1).is_none());
+    }
+
+    #[test]
+    fn each_verify_sequence_translates_through_its_own_sliding_table() {
+        const ROWS: usize = 3;
+        let full: [&[usize]; 2] = [&[3, 5], &[6, 8]];
+        let sliding: [&[usize]; 2] = [&[NULL, 7], &[NULL, 9]];
+        let slots = |table: &[usize]| {
+            (0..ROWS)
+                .map(|row| (table[1] * BLOCK + row) as i64)
+                .collect()
+        };
+        let verify = DecodePagedRows {
+            slot_mappings: full.iter().map(|table| slots(table)).collect(),
+            block_tables: BlockTableSnapshot::from_sequence_tables(
+                full.iter().map(|&table| table.into()).collect(),
+                ROWS,
+            ),
+            context_lens: vec![BLOCK + ROWS; full.len() * ROWS],
+            full_context_lens: vec![BLOCK + ROWS; full.len() * ROWS],
+            query_len: ROWS,
+            block_size: BLOCK,
+            use_standard_metadata: false,
+            max_paged_context_len: 64,
+            sliding_window: Some(BLOCK),
+            decode_window: 1,
+            devices: vec![Device::Cpu],
+            num_kv_heads: 1,
+            keep_lens: Vec::new(),
+            sliding: None,
+        }
+        .with_sliding_tables(Some(SlidingTables {
+            tables: sliding.iter().map(|&table| table.into()).collect(),
+            null: NULL,
+        }));
+        let expected: Vec<Vec<i64>> = sliding.iter().map(|table| slots(table)).collect();
+        assert_eq!(verify.sliding.unwrap().slot_mappings, expected);
     }
 }

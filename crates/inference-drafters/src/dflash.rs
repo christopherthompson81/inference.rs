@@ -270,6 +270,9 @@ pub enum HyperTap {
     NextLayerRead,
 }
 
+// the tap concatenation and the projected context beside the tapped rows a prompt chunk keeps
+const PROMPT_ROW_COPIES: usize = 2;
+
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct DFlashConfig {
     pub architectures: Vec<String>,
@@ -377,6 +380,13 @@ impl DFlashConfig {
             }
             _ => 0,
         }
+    }
+
+    /// A prompt token's activations the drafter's prefill holds at once: the target's tapped rows, their concatenation
+    /// and the projected context, each as wide as the target's hidden state.
+    pub fn prompt_bytes_per_token(&self, dtype: DType) -> Result<usize> {
+        let taps = self.target_layer_ids()?.len();
+        Ok((taps + PROMPT_ROW_COPIES) * self.hidden_size * dtype.size_in_bytes())
     }
 
     /// What of the drafter's checkpoint stays in host memory once loaded (Inkling 2's `markov_w1` on CUDA), in bytes.

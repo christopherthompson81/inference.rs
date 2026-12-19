@@ -336,8 +336,19 @@ impl DecoderLayerShape {
         crate::paged_attention::WindowedModelConfig {
             base: self.model_config(num_layers, max_seq_len, sliding_window),
             layer_windows,
+            prefix_features: None,
         }
     }
+}
+
+// A dense model's prefill bytes a token: the most peak memory a token took over 512-4096 token chunks of Qwen3.5 0.8B,
+// 9B and 27B (135, 266 and 397 KB against intermediate sizes 3584, 12288 and 17408), covered by base plus slope
+const PROMPT_DENSE_BASE_BYTES: usize = 66 * 1024;
+const PROMPT_DENSE_INTERMEDIATE_BYTES: usize = 19;
+
+/// Activation bytes a prompt token adds to a dense model's prefill chunk, for an MLP of `intermediate` values.
+pub fn dense_prompt_activation_bytes_per_token(intermediate: usize) -> usize {
+    PROMPT_DENSE_BASE_BYTES + PROMPT_DENSE_INTERMEDIATE_BYTES * intermediate
 }
 
 /// Activation bytes a prompt token adds to an MoE prefill chunk, for `top_k` routed experts that take `expert_input`

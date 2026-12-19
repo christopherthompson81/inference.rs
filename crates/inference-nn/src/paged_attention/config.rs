@@ -374,6 +374,9 @@ impl ModelConfigLike for ModelConfigMetadata {
 pub struct WindowedModelConfig {
     pub base: ModelConfigMetadata,
     pub layer_windows: Vec<Option<usize>>,
+    /// The attention features every layer's prefix prefill runs with (the window filled in per layer), where the model
+    /// declares them; without, a prompt's workspace is planned for the gather fallback.
+    pub prefix_features: Option<PrefixPrefillAttentionFeatures>,
 }
 
 impl ModelConfigLike for WindowedModelConfig {
@@ -415,6 +418,16 @@ impl ModelConfigLike for WindowedModelConfig {
     }
     fn layer_sliding_window(&self, layer_idx: usize) -> Option<usize> {
         self.layer_windows.get(layer_idx).copied().flatten()
+    }
+    fn prefix_prefill_attention_features(
+        &self,
+        layer_idx: usize,
+    ) -> Option<PrefixPrefillAttentionFeatures> {
+        self.prefix_features
+            .map(|features| PrefixPrefillAttentionFeatures {
+                has_sliding_window: self.layer_sliding_window(layer_idx).is_some(),
+                ..features
+            })
     }
 }
 
@@ -821,6 +834,7 @@ mod tests {
                 kv_cache_layout: KvCacheLayout::Standard,
             },
             layer_windows: windows,
+            prefix_features: None,
         };
         let group = sliding_kv_group(&windowed(vec![Some(WINDOW), None, Some(WINDOW)], 4)).unwrap();
         assert_eq!(group.window, WINDOW);

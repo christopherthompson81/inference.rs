@@ -267,3 +267,98 @@ graphs (the existing graph test passed only because the cache-hit rounds fell ba
 
 Speed, 7 drafts, Run 9 prompt, seeds 1-3: 122.4, 119.4, 129.9 (mean 123.9, was 118.4; same token counts). LAN server,
 the same thinking-on prompt three times: 87.1, 93.7, 84.0 tok/s, all drafting (was 43.4 without drafting).
+
+## Run 12 - 2026-12-19 11:45
+
+**Question:** the web UI's Code demo with `glimmer` stopped after one turn. Why?
+
+Reproduced headless, 3 of 3: `inference agent --url http://localhost:1234 -m glimmer -p '<the demo prompt>'` on a copy of
+`crates/inference-webui/demo`. The session's only assistant message was a few words of reasoning ("Explore project.")
+with no content and no tool calls. The agent's request (captured through a logging proxy) streamed, offered six tools
+and set `max_tokens` 32768 and `thinking_budget` 4096. Replayed without streaming it returned two parallel calls
+(read, glob); streamed it returned only the reasoning and `finish_reason: stop`; one variant gave HTTP 500 with
+"Muse Glimmer tool recipient `glob.glob` does not match its invocation".
+
+Cause: the template's own instructions show namespaced recipients (`to=tool.function`), so the model sometimes
+addresses `glob` as `glob.glob`. The parser rejected the mismatch; the streaming strategy swallows parse errors
+(`unwrap_or_default`), so a streamed turn silently lost every call. Fix: a recipient addresses an invocation when it
+equals the name or ends with `.<name>`; the continuation grammar picks its tool the same way. Unit test
+`a_namespaced_recipient_addresses_its_function`.
+
+After the fix the demo got through several tool turns, then failed with CUDA out of memory (3 of 3 at 112K and at 96K
+context). Server memory per prompt size, with the drafter (96K load): 2.7K tokens 21.9 GB, 4.0K 22.4 GB, ~5K OOM.
+Without the drafter: flat at 19.9 GB through a 17.2K-token prompt. So something in the drafter-on prompt path grows
+with prompt length; not yet found (the drafter's prefill appends per 512-token chunk; packed prefill is on only with the
+drafter). Without the drafter the demo completes its turn (it found every bug and asked before editing).
+
+**Implies:** next, reproduce the growth bottom-up (tiny or CLI, drafter on, long prompt) before loading the drafter on
+the LAN server again.
+
+## Run 13 - 2026-12-19 12:40
+
+**Question:** what caused the drafter-on OOM and small context ceiling, and does the Code demo pass with the drafter?
+
+Three separate gaps, all fixed in the working tree:
+
+1. **Prompt activation and drafter tap reservations:** Glimmer's loader did not report `prompt_activation_bytes_per_token`
+   (dense MLP helper now shared with Qwen3.5 in `inference-nn/src/loaders/sizing.rs`), and `DFlashConfig` did not reserve
+   its prompt tap/concat/context bytes across `DEFAULT_MAX_NUM_BATCHED_TOKENS`.
+2. **Sliding-window KV pool:** Glimmer advertised `sliding_window: None`, so all 52 layers allocated full-context KV even
+   though 39 of them are SWA-2048. Switching the model and loader to `WindowedModelConfig` gave the 39 sliding layers a
+   fixed 2048-token pool (329 blocks for 4 sequences: 213 MB at q8, 115 MB at q4), cutting 112K q8 global KV from ~3 GB
+   to 774 MB. Multi-row verify batches hit NaNs on the new pool: `DecodePagedRows::with_sliding_tables` indexed
+   `row_table_index(row)` instead of `seq * self.query_len` (fixed, unit test added; 167 targeted CPU + CUDA tests pass).
+3. **Prefix-prefill workspace planner:** with the sliding pool active, prompts up to 17K ran at flat VRAM, but 34K+
+   returned HTTP 503 (`3.18 GB` transient workspace) because `WindowedModelConfig` left
+   `prefix_prefill_attention_features` unset and fell back to the `GatherSdpa` estimate. Opting Glimmer in selects the
+   fused paged kernel.
+
+Verification on the rebuilt LAN server (112K q8, DFlash 2 at 7 drafts, mmproj):
+
+- Prompt sweep: 11,368 tokens (8.1s, 20.92 GB), 42,169 tokens (33.0s, 20.97 GB), 84,169 tokens (76.6s, 21.00 GB). Flat
+  VRAM, zero OOMs, zero 503s.
+- Headless Code demo (`crates/inference-webui/demo`): read-only run completed 19 tool calls and found every bug (21.29 GB);
+  `--permission-mode auto` run completed in 51s (21.36 GB), fixed all three files and passed 19/19 unit tests, averaging
+  3.73 accepted draft tokens/step.
+- Larger context loads on the 3090 (with DFlash 2 + mmproj):
+  - 256K q8 (262,112 tokens): loaded, 1,768 MB global + 213 MB sliding, 21.81 GB total (left loaded on LAN server).
+  - 384K q8: failed (2,652 MB needed vs 2,228 MB safely available; ceiling ~320K q8).
+  - 512K q4 (524,256 tokens): loaded, 1,872 MB global + 115 MB sliding, 21.81 GB total.
+
+Release-card check (`Muse-Glimmer-1.5-30B-GGUF/README.md`, `GETTING_STARTED.md`): Glimmer 1.5 does not use sparse
+attention; its long-context footprint comes from the 3:1 SWA-2048/global ratio (only 13 global layers, 2 KV heads,
+head_dim 128) plus QAD-trained 4-bit global KV (`Q4_1` / NVFP4) paired with BF16/FP16 SWA KV. Two side observations for
+follow-up: (a) omitting `mmproj` in the load request still auto-picks the sibling mmproj file (~1.7 GB), and (b)
+multi-turn Code demo runs reported 0 prefix-cache tokens reused, likely from the interaction between `Suffix(2048)`
+drafter clamping and `sliding_prefix_blocks` eviction.
+
+**Implies:** run full `--lint --tests --cuda` (stopping the LAN server first), then commit/PR; separately check q4/hybrid
+KV KLD on Glimmer 1.5 and investigate the sliding-pool + windowed-drafter prefix-cache reuse interaction.
+
+## Run 14 - 2026-12-19 13:14
+
+**Question:** why did multi-turn runs report 0 prefix-cache reuse with the sliding pool + windowed drafter, and what is
+the KLD cost of `q4` / `nvfp4` KV on Glimmer 1.5?
+
+1. **Prefix-cache reuse fix (`paged_scheduler.rs`):** two bugs combined to zero every hit:
+   - `clamp_speculative_prefix_cache_hit` (`Suffix(2048)`) ran inside the fixed-point clamping `loop`, subtracting 2048
+     on every iteration until every hit reached 0. Moved outside the loop so it runs once.
+   - `cache_blocks` ran only in the decode branch, never for running prompts between chunks. On a sliding-pool model,
+     `advance_sliding` freed earlier sliding blocks as `null` before the prompt finished, so they were never hashed in
+     the sliding pool. Added `cache_running_prompt_blocks` at the top of `schedule`.
+   - Unit test `chunked_sliding_prompt_caches_blocks_for_windowed_drafter_reuse` passes (108/108 `paged_scheduler`
+     tests). Live LAN server verification (256K q8 + DFlash 2): 3,763-token prompt reused 1,696 tokens (was 0);
+     13,363-token prompt reused 11,296 tokens (was 0), both still drafting.
+
+2. **KV-cache KLD (`inference quantize kld --resident --decode`, wikitext-2 test, 4 chunks of 2048, 4092 positions,
+   BF16 KV prompt base PPL 6.9234; 4096-token base OOM'd on the 3.3 GB full-vocab f32 logits buffer):**
+
+| KV cache | mean KLD | median | p99 | same top | PPL |
+|---|---|---|---|---|---|
+| `q8` | 0.00065 | 0.00028 | 0.0057 | 98.73% | 6.9221 |
+| `f8e4m3` | 0.00196 | 0.00086 | 0.0163 | 97.92% | 6.9190 |
+| `q4` (layer 0 at q8) | 0.01020 | 0.00466 | 0.0872 | 95.63% | 6.9525 (+0.42%) |
+| `nvfp4` | 0.01280 | 0.00586 | 0.1075 | 95.23% | 6.9978 (+1.07%) |
+
+**Implies:** `q4` KV is genuinely viable on Glimmer 1.5 (mean KLD 0.0102, +0.42% PPL), unlocking 512K context in
+21.81 GB with both DFlash 2 and mmproj. Run full `--lint --tests --cuda` next, then restore the LAN server.

@@ -223,7 +223,12 @@ pub fn reserve_external_mtp_memory_with_runtime(
             .with_speculative_query_rows(drafts + 1)
             .with_speculative_auto_depth(mtp_config.auto_depth);
         cache_config.recurrent_checkpoint_lanes_auto = mtp_config.n_predict.is_none();
-        drafter_runtime = dflash_config.runtime_bytes(dtype, device);
+        // a prompt step's taps and the drafter's prefill over them: packed prefill fills the scheduler's batched tokens
+        // whatever the per-sequence chunk
+        drafter_runtime = dflash_config.runtime_bytes(dtype, device).saturating_add(
+            dflash_config.prompt_bytes_per_token(dtype)?
+                * crate::scheduler::DEFAULT_MAX_NUM_BATCHED_TOKENS,
+        );
         drafter_host = dflash_config.host_bytes(dtype, device);
         // a full-attention drafter keeps its context in the target's blocks, which only the CUDA kernels read
         #[cfg(all(feature = "cuda", target_family = "unix"))]
