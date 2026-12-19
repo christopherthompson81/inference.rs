@@ -105,6 +105,27 @@ fn dflash_speculative_batch(batch: DFlashProposalBatch) -> Result<SpeculativePro
         DFlashProposalBatch::Tokens(tokens) => {
             tokens.into_iter().map(SpeculativeProposal::new).collect()
         }
+        DFlashProposalBatch::Sparse {
+            tokens,
+            candidate_ids,
+            candidate_probs,
+        } => {
+            let batch = tokens.len();
+            if candidate_ids.dim(0)? != batch || candidate_probs.dim(0)? != batch {
+                inference_tensor::bail!("DFlash sparse proposal batch does not match token rows");
+            }
+            tokens
+                .into_iter()
+                .enumerate()
+                .map(|(row, row_tokens)| {
+                    SpeculativeProposal::with_sparse_probs(
+                        row_tokens,
+                        candidate_ids.get(row)?,
+                        candidate_probs.get(row)?,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         DFlashProposalBatch::DeviceTokens(tokens) => {
             let batch = tokens.dim(0)?;

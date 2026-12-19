@@ -97,6 +97,33 @@ pub(crate) const MMQ_CM_TILE: usize = 128;
 // its time is flat in the rows, the multi-row matvec's ties it at 4 (Q4_K 4096 x 4096, 23.6 us) and it quantizes its own
 const MVQ_TC_ROWS: usize = 16;
 const MVQ_TC_MIN_ROWS: usize = 6;
+const MVQ_TC_SUPERBLOCK: usize = 256;
+// split K across gl_WorkGroupID.y when row tiles underfill the GPU's resident wave
+const MVQ_TC_SPLIT_MIN_K: usize = 1024;
+const MVQ_TC_SPLIT_MAX: usize = 8;
+
+fn mvq_tc_splits(tiles: usize, cols: usize, slots: usize) -> usize {
+    if slots == 0 || tiles == 0 || tiles >= slots {
+        return 1;
+    }
+    let max_splits = (cols / MVQ_TC_SPLIT_MIN_K).min(MVQ_TC_SPLIT_MAX);
+    if max_splits <= 1 {
+        return 1;
+    }
+    // pick the split count minimizing waves * slowest-split superblocks plus split_k_sum overhead
+    let groups = cols.div_ceil(MVQ_TC_SUPERBLOCK);
+    let mut best_splits = 1;
+    let mut best_cost = groups;
+    for splits in 2..=max_splits {
+        let waves = (tiles * splits).div_ceil(slots);
+        let cost = waves * groups.div_ceil(splits) + 1 + splits / 4;
+        if cost < best_cost {
+            best_cost = cost;
+            best_splits = splits;
+        }
+    }
+    best_splits
+}
 // the int8 product depth whose fragment layouts kit_matrix_layout.glsl pins (NVIDIA's)
 const NV_INT8_DEPTH: u32 = 32;
 // the bit of a dense mul_mmq_cm's activation-row count that has it store bf16 (its Y_BF16_BIT)
@@ -1114,6 +1141,7 @@ pub(crate) struct CoopKernels {
     // by BlockType, where the device has int8 matrix cores (RDNA3's, or NVIDIA's for the types they win there): the
     // prompt matmul on them, and the many-route expert matmul
     mul_mmq_cm: Vec<Option<Pipeline>>,
+    // per-type register-fed int8 matrix-core verify matvec (NVIDIA only)
     mul_mvq_tc: Vec<Option<Pipeline>>,
     moe_mmq_cm: Vec<Option<Pipeline>>,
 }
@@ -1876,8 +1904,10 @@ impl CoopKernels {
         }
         if tc {
             specs.extend(mul_mvq_tc_types.iter().map(|&(_, spirv, name)| {
+                // its workgroups a compute unit decide its K splits
                 PipelineSpec::new(spirv, MATVECS_BINDINGS, MATMUL_Q_PUSH_BYTES, name)
                     .subgroup(subgroup)
+                    .resident()
             }));
         }
         if cm2 {
@@ -3137,55 +3167,188 @@ impl Recorder<'_> {
             .and_then(|coop| coop.mul_mvq_tc(op.ty))
     }
 
-    // a verify step's rows through mul_mvq_tc, from their own fragment-order blocks
-    fn narrow_mat_vec(&self, op: &MatVec, pipeline: &Pipeline) -> Result<()> {
-        // the rows' int8 blocks in fragment order, uncached: the blocks other matvecs share are in row order
-        let scratch = op.scratch;
-        let x_blocks = op.x_rows * op.cols / BLOCK_VALUES;
+    fn quantize_for_narrow(
+        &self,
+        x: &Arc<Buffer>,
+        x_offset: usize,
+        x_rows: usize,
+        cols: usize,
+        x_half: Option<Half>,
+        scratch: &Arc<Buffer>,
+    ) -> Result<Arc<Buffer>> {
+        let values = x_rows * cols;
+        if let Some(hit) = self
+            .context
+            .find_quantized_fragments(x, x_offset, values, cols)
+        {
+            self.retain(hit.clone());
+            return Ok(hit);
+        }
+        let x_blocks = values / BLOCK_VALUES;
         let groups = x_blocks.div_ceil(QUANTIZE_BLOCKS_A_GROUP);
         let groups_x = crate::ops::grid_x(groups);
         let kernels = &self.context.kernels;
-        let quantize = match op.x_half {
+        let quantize = match x_half {
             None => &kernels.quantize_fragments,
             Some(Half::Bf16) => &kernels.quantize_fragments_bf16,
             Some(Half::F16) => &kernels.quantize_fragments_f16,
         };
         quantize.dispatch(
             self,
-            &[op.x.buffer, scratch.buffer, scratch.buffer],
-            &push_words(&[x_blocks, op.x_offset, 0, op.cols / BLOCK_VALUES])?,
+            &[x.buffer, scratch.buffer, scratch.buffer],
+            &push_words(&[x_blocks, x_offset, 0, cols / BLOCK_VALUES])?,
             [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
         );
-        self.retain(op.x.clone());
-        let m = op.x_rows | half_bit(op.y_half, MMQ_Y_BF16, MMQ_Y_F16);
-        let bytes = push_words(&[
-            op.rows,
-            op.cols,
-            op.weights.offset() as usize / 2,
-            op.y_offset,
-            m,
-            0,
-        ])?;
+        self.retain(x.clone());
+        self.context
+            .remember_quantized_fragments(x, x_offset, values, cols, scratch);
+        Ok(scratch.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_narrow(
+        &self,
+        ty: BlockType,
+        weights: &Arc<dyn Bound>,
+        rows: usize,
+        cols: usize,
+        x_rows: usize,
+        y: &Arc<Buffer>,
+        y_offset: usize,
+        y_half: Option<Half>,
+        fragments: &Arc<Buffer>,
+        pipeline: &Pipeline,
+    ) -> Result<()> {
+        let tiles = rows.div_ceil(MVQ_TC_ROWS);
+        let device = self.context.device();
+        let slots = (device.compute_units().unwrap_or(0)
+            * pipeline.workgroups_a_unit(device).unwrap_or(0)) as usize;
+        let splits = mvq_tc_splits(tiles, cols, slots);
+        let count = rows * x_rows;
+        let parts = (splits > 1)
+            .then(|| Buffer::new(y.device(), splits * count * 4).map(Arc::new))
+            .transpose()?;
+        let (target, y_base, out_half) = match &parts {
+            Some(parts) => (parts, 0, None),
+            None => (y, y_offset, y_half),
+        };
+        let m = x_rows | half_bit(out_half, MMQ_Y_BF16, MMQ_Y_F16);
+        let bytes = push_words(&[rows, cols, weights.offset() as usize / 2, y_base, m, 0])?;
         self.profile_shape(
-            || format!("m={} n={} k={}", op.rows, op.x_rows, op.cols),
-            op.rows * op.cols * op.x_rows,
+            || format!("m={} n={} k={}", rows, x_rows, cols),
+            rows * cols * x_rows,
         );
-        self.profile_bytes(product_bytes(op.ty, 1, op.rows, op.cols, op.x_rows));
+        self.profile_bytes(product_bytes(ty, 1, rows, cols, x_rows));
         pipeline.dispatch(
             self,
             &[
-                op.weights.vk_buffer(),
-                scratch.buffer,
-                op.y.buffer,
-                scratch.buffer,
+                weights.vk_buffer(),
+                fragments.buffer,
+                target.buffer,
+                fragments.buffer,
             ],
             &bytes,
-            [op.rows.div_ceil(MVQ_TC_ROWS) as u32, 1, 1],
+            [tiles as u32, splits as u32, 1],
         );
-        self.add_work((op.rows * op.cols * op.x_rows) as u64);
-        self.retain(scratch.clone());
-        self.retain(op.weights.clone() as crate::Retained);
-        self.retain(op.y.clone());
+        if let Some(parts) = &parts {
+            self.profile_shape(|| format!("splits={splits} n={count}"), count * splits);
+            let groups = count.div_ceil(SPLIT_K_SUM_THREADS);
+            let groups_x = crate::ops::grid_x(groups);
+            let kernels = &self.context.kernels;
+            let sum = match y_half {
+                None => &kernels.split_k_sum,
+                Some(Half::Bf16) => &kernels.split_k_sum_bf16,
+                Some(Half::F16) => &kernels.split_k_sum_f16,
+            };
+            sum.dispatch(
+                self,
+                &[parts.buffer, y.buffer],
+                &push_words(&[count, splits, count, y_offset])?,
+                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+            );
+            self.retain(parts.clone());
+        }
+        self.add_work((rows * cols * x_rows) as u64);
+        self.retain(fragments.clone());
+        self.retain(weights.clone() as crate::Retained);
+        self.retain(y.clone());
+        Ok(())
+    }
+
+    // a verify step's rows through mul_mvq_tc, from their own fragment-order blocks
+    fn narrow_mat_vec(&self, op: &MatVec, pipeline: &Pipeline) -> Result<()> {
+        let fragments =
+            self.quantize_for_narrow(op.x, op.x_offset, op.x_rows, op.cols, op.x_half, op.scratch)?;
+        self.dispatch_narrow(
+            op.ty,
+            op.weights,
+            op.rows,
+            op.cols,
+            op.x_rows,
+            op.y,
+            op.y_offset,
+            op.y_half,
+            &fragments,
+            pipeline,
+        )
+    }
+
+    // a verify step's gate and up through mul_mvq_tc sharing one activation quantize, then the GLU map in f32
+    fn narrow_glu_mat_vec(&self, op: &GluMatVec<'_>, pipeline: &Pipeline) -> Result<()> {
+        let fragments =
+            self.quantize_for_narrow(op.x, op.x_offset, op.x_rows, op.cols, op.half, op.scratch)?;
+        let count = op.x_rows * op.rows;
+        let gate_buf = match op.half {
+            None => op.y.clone(),
+            Some(_) => Arc::new(Buffer::new(op.y.device(), count * 4)?),
+        };
+        let up_buf = Arc::new(Buffer::new(op.y.device(), count * 4)?);
+        self.dispatch_narrow(
+            op.ty, op.gate, op.rows, op.cols, op.x_rows, &gate_buf, 0, None, &fragments, pipeline,
+        )?;
+        self.dispatch_narrow(
+            op.ty, op.up, op.rows, op.cols, op.x_rows, &up_buf, 0, None, &fragments, pipeline,
+        )?;
+        let dims = [count];
+        let strides = [1];
+        let map = crate::Map {
+            op: op.act,
+            dims: &dims,
+            a: crate::Operand {
+                buffer: &gate_buf,
+                offset: 0,
+                strides: &strides,
+            },
+            b: Some(crate::Operand {
+                buffer: &up_buf,
+                offset: 0,
+                strides: &strides,
+            }),
+            out: crate::Operand {
+                buffer: &gate_buf,
+                offset: 0,
+                strides: &strides,
+            },
+            params: [0.0, 0.0],
+        };
+        self.map_f32(&map)?;
+        if let Some(half) = op.half {
+            let groups = count.div_ceil(CONVERT_THREADS);
+            let groups_x = crate::ops::grid_x(groups);
+            let kernels = &self.context.kernels;
+            let convert = match half {
+                Half::F16 => &kernels.convert_half_f16,
+                Half::Bf16 => &kernels.convert_bf16,
+            };
+            convert.dispatch(
+                self,
+                &[gate_buf.buffer, op.y.buffer],
+                &push_words(&[count, 0, 0, 0, 0])?,
+                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+            );
+            self.retain(gate_buf);
+            self.retain(op.y.clone());
+        }
         Ok(())
     }
 
@@ -3562,6 +3725,13 @@ impl Recorder<'_> {
         };
         if matrix_cores && self.mat_vec_mvc(&plain, Some((op.up, op.act, op.scales)))? {
             return Ok(());
+        }
+        if matrix_cores
+            && op.scales == GLU_UNSCALED
+            && mvq_tc_takes(op.ty, op.cols, op.up.offset())
+            && let Some(pipeline) = self.verify_mat_vec(&plain)
+        {
+            return self.narrow_glu_mat_vec(op, pipeline);
         }
         let (blocks, s_off) = self.quantized_as(
             (op.x, op.x_offset),
@@ -7284,6 +7454,103 @@ mod tests {
         assert!(
             differing.is_empty(),
             "builds off their reference: {differing:#?}"
+        );
+        Ok(())
+    }
+
+    // mul_mvq_tc (register-fed int8 matrix cores) across split-K (uneven superblocks), unsplit, GLU, and fragment cache
+    #[test]
+    fn narrow_tc_split_k_and_glu_match_reference() -> Result<()> {
+        assert_eq!(mvq_tc_splits(16, 6656, 656), 6);
+        assert_eq!(mvq_tc_splits(256, 6656, 656), 2);
+        assert_eq!(mvq_tc_splits(416, 19968, 656), 3);
+        assert_eq!(mvq_tc_splits(416, 4096, 656), 3);
+        assert_eq!(mvq_tc_splits(1248, 6656, 656), 1);
+
+        let Ok(context) = Context::new() else {
+            return Ok(());
+        };
+        let Some(coop) = context.coop.as_ref() else {
+            return Ok(());
+        };
+        const CHECK_STEP: usize = 7;
+        let mut differing = Vec::new();
+        for ty in EVERY_BLOCK_TYPE {
+            if coop.mul_mvq_tc(ty).is_none() {
+                continue;
+            }
+            // cols = 6656 (26 superblocks) exercises uneven superblock distribution across split-K subgroups
+            for (rows, cols) in [(256usize, 6656usize), (256, 1024)] {
+                let [(gate, gate_dense), (up, up_dense)] = test_matrices(&context, ty, rows, cols)?;
+                let (gate, up): (Arc<dyn Bound>, Arc<dyn Bound>) = (gate, up);
+                for x_rows in [MVQ_TC_MIN_ROWS, MATVEC_MAX_ROWS] {
+                    let x = test_rows(x_rows, cols);
+                    let xs = Arc::new(Buffer::with_f32(context.device(), &x)?);
+                    let scratch = Arc::new(Buffer::new(
+                        context.device(),
+                        MatVec::scratch_bytes(x_rows, cols, false),
+                    )?);
+                    let y_plain = Arc::new(Buffer::new(context.device(), x_rows * rows * 4)?);
+                    let y_glu = Arc::new(Buffer::new(context.device(), x_rows * rows * 4)?);
+                    context.submit(|r| {
+                        r.mat_vec(&MatVec {
+                            ty,
+                            weights: &gate,
+                            rows,
+                            cols,
+                            x: &xs,
+                            x_offset: 0,
+                            y: &y_plain,
+                            y_offset: 0,
+                            x_rows,
+                            scratch: &scratch,
+                            residual: false,
+                            x_half: None,
+                            y_half: None,
+                        })?;
+                        // second call reuses cached fragment-order quantized activations of `xs`
+                        r.glu_mat_vec(&GluMatVec {
+                            ty,
+                            gate: &gate,
+                            up: &up,
+                            act: crate::MapOp::SiluMul,
+                            scales: GLU_UNSCALED,
+                            rows,
+                            cols,
+                            x: &xs,
+                            x_offset: 0,
+                            y: &y_glu,
+                            x_rows,
+                            scratch: &scratch,
+                            residual: false,
+                            half: None,
+                        })
+                    })?;
+                    let got_plain = y_plain.read_f32()?;
+                    let err_plain =
+                        product_error(&gate_dense, &x, &got_plain, (rows, cols), CHECK_STEP);
+                    if err_plain > INT8_PROMPT_TOLERANCE {
+                        differing
+                            .push((format!("{ty:?} plain {rows}x{cols} n={x_rows}"), err_plain));
+                    }
+                    let got_glu = y_glu.read_f32()?;
+                    let err_glu = glu_error(
+                        &gate_dense,
+                        &up_dense,
+                        &x,
+                        &got_glu,
+                        (rows, cols),
+                        CHECK_STEP,
+                    );
+                    if err_glu > INT8_PROMPT_TOLERANCE {
+                        differing.push((format!("{ty:?} glu {rows}x{cols} n={x_rows}"), err_glu));
+                    }
+                }
+            }
+        }
+        assert!(
+            differing.is_empty(),
+            "narrow tc builds off their reference: {differing:#?}"
         );
         Ok(())
     }

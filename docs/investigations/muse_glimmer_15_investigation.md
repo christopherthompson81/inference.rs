@@ -432,3 +432,59 @@ including Vulkan, and decode speed / draft-tree verification).
 context text-only (`--mmproj none`), 512K multimodal with near-lossless hybrid `q4`/`q8` KV (+0.03% PPL), full 1.5 image
 and video vision on CUDA and Vulkan, and real sliding-window draft trees for greedy decoding. Next: run full local CI
 (`--lint --tests --cuda`).
+
+## Run 16 - 2026-12-19 22:25
+
+**Question:** close the Vulkan decode and DFlash 2 speed gap on Muse Glimmer 1.5 (RTX 3090, `--vulkan -n 0:52 --mmproj none --pa-context-len 16384`).
+
+1. **Vulkan decode replay enabled on `MuseGlimmerModel`:**
+   - Implemented `replays_vulkan_decode(&self) -> bool { true }` in `crates/inference-models-qwen/src/muse_glimmer/mod.rs`.
+   - Verified with `scripts/vulkan_replay_check.py --tokens 128`: 6 captures, 1,518 replayed steps across 24 completions x
+     128 tokens, **0 nats** maximum logprob difference.
+   - Plain Vulkan `inference bench` (512 prompt / 128 gen, 3 iters): TTFT 966.1 T/s (530.0 ms), decode **40.8-40.9 T/s**
+     (24.45-24.49 ms/tok, up from 40.4 T/s eager; vs CUDA 45.4 T/s decode, 1523.8 T/s prefill).
+
+2. **`mul_mvq_tc` register/occupancy, split-K wave fill, GLU routing, and fragment caching (`inference-vulkan`):**
+   - `mul_mvq_tc_main.glsl`: dropped the 4 unreachable accumulator columns (`cols 8..15` since `MATVEC_MAX_ROWS == 8`)
+     and precomputed `e_row`/`e_col` arrays, decoding one block `j` at a time (keeping the `j` loop non-unrolled;
+     re-adding `[[unroll]]` inflated the binary 7.6x and slowed `m=6656, k=19968` from 160.8 us to 198.7 us).
+     Driver stats (`mul_mvq_tc_q4_k`): **96 -> 56 registers** (5 -> 8-9 WGs/SM), **166 KB -> 21 KB** binary,
+     **5,632 B -> 1,536 B** shared memory.
+   - Added balanced `gl_WorkGroupID.y` K-splitting (`mvq_tc_splits` minimizing `waves * ceil(groups / splits) + 1 + splits / 4`)
+     with `.resident()` pipeline specs, and cached `Footprint` + `Pipeline::workgroups_a_unit` directly in
+     `vulkan-kernel-kit` (uncached `workgroups_a_unit` cost ~20 us/dispatch, +9 ms/step, and previously returned
+     `Some` on non-`.resident()` pipelines under `VULKAN_KIT_PROFILE=1` / `VULKAN_KIT_STATISTICS=1`).
+   - Routed `glu_mat_vec_fused` (`n >= 6`, unscaled) through `narrow_glu_mat_vec` (sharing one `quantize_fragments` pass
+     across `gate` and `up`, computing GLU in `f32`, narrowing once when `op.half.is_some()`), and added fragment-order
+     activation caching (`find_quantized_fragments` / `remember_quantized_fragments`, cutting `quantize_fragments`
+     dispatches by 58%).
+   - `VULKAN_KIT_PROFILE=1` per-step GPU time (`--mtp-n-predict 7`): dropped from **60.7 ms/step -> 40.8 ms/step**
+     (**-19.9 ms/step, 1.49x faster per step**, ~97% GPU busy):
+     - `gate`/`up` (`19968 x 6656`, 1248 WGs): 209 us -> **123.0 us** (`glu` 418.2 us -> 246 us)
+     - `down_proj` (`6656 x 19968`, 1248 WGs, 3-way split-K): 203.5 us -> **140.3 us** (15.2 TFLOPS)
+     - `q_proj` (`4096 x 6656`, 512 WGs, 2-way split-K): 40.0 us -> **30.4 us**
+     - `o_proj` (`6656 x 4096`, 1248 WGs, 3-way split-K): 35.6 us -> **33.7 us**
+     - `k_proj`/`v_proj` (`256 x 6656`, 96 WGs, 6-way split-K): 20.0 us -> **9.4 us**
+
+3. **Probabilistic DFlash 2 drafting on Vulkan and CPU (`inference-drafters`):**
+   - Previously `DFlashDraftModel::load` gated probabilistic drafting on CUDA (`configured_cuda_capability`), forcing
+     Vulkan DFlash 2 onto `greedy draft`.
+   - Implemented `CandidateSelector::select_sample_batch_host` matching `dflash_sample_select_kernel`'s exact softcap,
+     temperature scaling, greedy fallback (`inv_temp <= 0`), and cumulative-sum draw, reusing Vulkan's GPU `ranked_top_k`
+     and returning `DFlashProposalBatch::Sparse` (CPU tensors consumed directly by `finish_verified_step_stochastic` +
+     Vulkan's single-dispatch `ranked_speculative_rows`).
+   - Also moved `.index_select` before `.to_dtype(DType::F32)` in `host_candidates`, avoiding full-vocabulary codebook
+     upcasts (~78 MB/step saved on Vulkan).
+   - Benchmarks on RTX 3090 (Vulkan, `--mtp-n-predict 7`, `temp=1, top_k=64, top_p=0.95`):
+
+| Workload | Before (greedy, 60.7 ms/step) | Kernel opts only (greedy, 40.8 ms/step) | Kernel opts + probabilistic draft (40.8 ms/step) |
+|---|---|---|---|
+| Controlled 1024-tok LRU (3 seeds, `temp=1`) | ~47 T/s (est. from 60.7 ms/step) | 69.4 T/s (`[61.8, 74.6, 71.8]`) | **79.2 T/s** (`[83.8, 74.7, 79.3]`, +14.1% over greedy) |
+| Controlled 1024-tok LRU (`temp=0` greedy) | - | **87.6 T/s** | 84.6 T/s |
+| Full Run 9/11 LRU + pytest (thinking ON, 11.6K-14.4K tok) | - | 88.1 T/s (13,820 tok) | **96.4-101.8 T/s** (101.0 mean @ 11.6K tok; 95.8 mean @ 14.4K tok) |
+| Short 30-line LRU (`--thinking false`, pure code) | 95.6 T/s | 137.4-149.1 T/s | **126.3-153.9 T/s** (153.9 T/s @ 566 tok; 128.6 T/s @ 760 tok) |
+
+**Implies:** Vulkan Glimmer 1.5 with DFlash 2 is now ~1.5x faster per verify+draft step (60.7 -> 40.8 ms/step, 66-77% of
+3090 raw DRAM bandwidth across `mul_mvq_tc_q4_k`), runs full probabilistic DFlash 2 speculative decoding (+14% at `temp=1`
+over greedy draft), and replays plain Vulkan decode with 0-nat drift (40.9 T/s). Next: run full local CI and restore
+the LAN server.

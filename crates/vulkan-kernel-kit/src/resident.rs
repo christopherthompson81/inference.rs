@@ -35,8 +35,9 @@ const RESIDENCY_ROUNDS: usize = 3;
 const NEVER: u32 = u32::MAX;
 #[cfg(feature = "residency")]
 const PROBE_GROUP_THREADS: u32 = 32;
-// NVIDIA allocates a warp's registers in blocks of this many, out of this many an SM (every SM since Kepler)
+// NVIDIA allocates a warp's registers in blocks of this many, partitioned across 4 SM sub-partitions
 const NVIDIA_REGISTER_BLOCK: u32 = 256;
+const NVIDIA_SM_PARTITIONS: u32 = 4;
 #[cfg(feature = "residency")]
 pub(crate) const NVIDIA_SM_REGISTERS: u32 = 65536;
 #[cfg(feature = "residency")]
@@ -78,24 +79,33 @@ pub(crate) fn resident(
     let threads = footprint.threads?;
     let shared = footprint.shared?;
     let (smallest, most) = *residency.iter().min_by_key(|r| r.0)?;
-    let mut limits = vec![(most, "the unit's workgroup limit")];
+    let mut best = (most, "the unit's workgroup limit");
     if shared > smallest {
         // the probe's next size up: a conservative count
         let fit = residency
             .iter()
             .filter(|r| r.0 >= shared)
             .min_by_key(|r| r.0)?;
-        limits.push((fit.1, "shared memory"));
+        if fit.1 < best.0 {
+            best = (fit.1, "shared memory");
+        }
     }
     if unit_threads > 0 {
-        limits.push((unit_threads / threads, "invocations"));
+        let by_threads = unit_threads / threads;
+        if by_threads < best.0 {
+            best = (by_threads, "invocations");
+        }
     }
     if let (true, Some(registers)) = (unit_registers > 0, footprint.registers) {
         let warp = (registers * WARP).div_ceil(NVIDIA_REGISTER_BLOCK) * NVIDIA_REGISTER_BLOCK;
         let warps = threads.div_ceil(WARP);
-        limits.push(((unit_registers / warp.max(1)) / warps, "registers"));
+        let partition_warps = (unit_registers / NVIDIA_SM_PARTITIONS) / warp.max(1);
+        let by_registers = (partition_warps * NVIDIA_SM_PARTITIONS) / warps;
+        if by_registers < best.0 {
+            best = (by_registers, "registers");
+        }
     }
-    limits.into_iter().min_by_key(|l| l.0).filter(|l| l.0 > 0)
+    (best.0 > 0).then_some(best)
 }
 
 #[cfg(feature = "residency")]
@@ -170,13 +180,20 @@ impl Device {
 
 #[cfg(feature = "residency")]
 impl Pipeline {
-    /// Its workgroups a compute unit holds at once on `device`, where its spec asked for the driver's statistics
-    /// ([`PipelineSpec::resident`]) and the unit's limits are known.
+    /// Its workgroups a compute unit holds at once on `device`, cached per pipeline, where its spec asked for the
+    /// driver's statistics ([`PipelineSpec::resident`]) and the unit's limits are known. Returns `None` for specs
+    /// built without `.resident()` even when profiling or `VULKAN_KIT_STATISTICS` captured statistics, so profiling
+    /// cannot silently alter dispatch behavior.
     pub fn workgroups_a_unit(&self, device: &Arc<Device>) -> Option<u32> {
-        device
-            .unit_limits()?
-            .resident(&self.footprint())
-            .map(|(groups, _)| groups)
+        if !self.resident_requested {
+            return None;
+        }
+        *self.resident_groups.get_or_init(|| {
+            device
+                .unit_limits()?
+                .resident(&self.footprint)
+                .map(|(groups, _)| groups)
+        })
     }
 }
 
@@ -291,6 +308,19 @@ mod tests {
             Some(fit),
             "the largest probe size's count, by its shared memory"
         );
+        // a spec without `.resident()` must report None even if statistics were captured globally
+        let plain_spec =
+            PipelineSpec::new(shaders::RESIDENCY, 1, 8, "residency_plain").constants(constants);
+        let cache = crate::PipelineCache::open(&device)?;
+        let plain = cache
+            .build_all(&device, &[plain_spec])?
+            .pop()
+            .expect("a pipeline a spec");
+        cache.finish(&device);
+        let plain_groups = plain.workgroups_a_unit(&device);
+        // SAFETY: never dispatched
+        unsafe { plain.destroy(device.raw()) };
+        assert_eq!(plain_groups, None);
         Ok(())
     }
 }
