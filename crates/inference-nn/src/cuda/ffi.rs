@@ -44,6 +44,7 @@ inference_tensor::kernel_library! {
             batch: i32,
             rows: i32,
             n_kv: i32,
+            window: i32,
             stream: i64,
         );
         pub fn cuda_graph_copy_2d_bytes(

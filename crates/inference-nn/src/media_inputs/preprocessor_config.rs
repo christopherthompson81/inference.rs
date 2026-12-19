@@ -61,6 +61,9 @@ pub struct PreProcessorConfig {
     pub max_tiles: Option<usize>,
     pub min_image_tokens: Option<usize>,
     pub max_image_tokens: Option<usize>,
+    pub max_video_frame_tokens: Option<usize>,
+    pub num_frames: Option<usize>,
+    pub video_compression_ratio: Option<usize>,
     pub tile_size: Option<usize>,
     pub use_thumbnail: Option<bool>,
     pub max_num_tiles: Option<usize>,
@@ -95,11 +98,18 @@ impl PreProcessorConfig {
 
         if let Some(obj) = value.as_object() {
             for (key, value) in obj {
-                if key != "image_processor" && key != "feature_extractor" && !value.is_null() {
+                if key != "image_processor"
+                    && key != "video_processor"
+                    && key != "feature_extractor"
+                    && !value.is_null()
+                {
                     merged.insert(key.clone(), value.clone());
                 }
             }
 
+            if let Some(video_processor) = obj.get("video_processor").and_then(Value::as_object) {
+                Self::merge_processor_section(&mut merged, video_processor);
+            }
             if let Some(image_processor) = obj.get("image_processor").and_then(Value::as_object) {
                 Self::merge_processor_section(&mut merged, image_processor);
             }

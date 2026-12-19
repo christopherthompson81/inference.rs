@@ -5,8 +5,13 @@ use inference_tensor::cuda_backend::cudarc::driver::DevicePtr;
 use inference_tensor::{DType, Result, Tensor};
 
 /// The `[batch, rows, n_kv]` f16 mask: 0 at the cells before each sequence's row 0 and at a row's ancestors and
-/// itself, -inf elsewhere. `parents` is `[batch, rows]` i32, `base` `[batch]` u32.
-pub fn tree_attention_mask(parents: &Tensor, base: &Tensor, n_kv: usize) -> Result<Tensor> {
+/// itself (within `window` when set), -inf elsewhere. `parents` is `[batch, rows]` i32, `base` `[batch]` u32.
+pub fn tree_attention_mask(
+    parents: &Tensor,
+    base: &Tensor,
+    n_kv: usize,
+    window: Option<usize>,
+) -> Result<Tensor> {
     let (batch, rows) = parents.dims2()?;
     if parents.dtype() != DType::I32 || base.dtype() != DType::U32 || base.dims1()? != batch {
         inference_tensor::bail!(
@@ -46,6 +51,7 @@ pub fn tree_attention_mask(parents: &Tensor, base: &Tensor, n_kv: usize) -> Resu
                 int(batch)?,
                 int(rows)?,
                 int(n_kv)?,
+                int(window.unwrap_or(0))?,
                 stream.cu_stream() as i64,
             );
         }

@@ -128,7 +128,6 @@ struct Attention {
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
-    qk_scale_factor: f64,
     qk_norm_eps: f64,
     qk_unit: Tensor,
     rotary_emb: Option<Arc<RotaryEmbedding>>,
@@ -212,7 +211,6 @@ impl Attention {
             num_heads: cfg.num_attention_heads / comm.world_size(),
             num_kv_heads: (cfg.num_key_value_heads / comm.world_size()).max(1),
             head_dim: cfg.head_dim,
-            qk_scale_factor: cfg.qk_scale_factor,
             qk_norm_eps: cfg.rms_norm_eps,
             qk_unit,
             rotary_emb,
@@ -224,7 +222,8 @@ impl Attention {
                     comm,
                 )?,
                 softcap: None,
-                softmax_scale: 1.0 / (cfg.head_dim as f32).sqrt(),
+                // fold `qk_scale_factor` into softmax_scale (RoPE is linear and K is unscaled)
+                softmax_scale: (cfg.qk_scale_factor as f32) / (cfg.head_dim as f32).sqrt(),
                 sliding_window,
                 sinks: None,
                 chunk: None,
@@ -248,6 +247,17 @@ impl Attention {
         let (batch_size, query_len, _) = xs.dims3()?;
         let (q, k, v) =
             crate::ops::qkv_projections(xs, &*self.q_proj, &*self.k_proj, &*self.v_proj)?;
+        // norm on contiguous `(b, q_len, heads, head_dim)` before transposing to avoid per-layer copies
+        let q = unit_rms_norm(
+            &q.reshape((batch_size, query_len, self.num_heads, self.head_dim))?,
+            &self.qk_unit,
+            self.qk_norm_eps,
+        )?;
+        let k = unit_rms_norm(
+            &k.reshape((batch_size, query_len, self.num_kv_heads, self.head_dim))?,
+            &self.qk_unit,
+            self.qk_norm_eps,
+        )?;
         let (mut q, mut k, v) = if query_len == 1 {
             (
                 q.reshape((batch_size, self.num_heads, query_len, self.head_dim))?,
@@ -256,17 +266,12 @@ impl Attention {
             )
         } else {
             (
-                q.reshape((batch_size, query_len, self.num_heads, self.head_dim))?
-                    .transpose(1, 2)?,
-                k.reshape((batch_size, query_len, self.num_kv_heads, self.head_dim))?
-                    .transpose(1, 2)?,
+                q.transpose(1, 2)?,
+                k.transpose(1, 2)?,
                 v.reshape((batch_size, query_len, self.num_kv_heads, self.head_dim))?
                     .transpose(1, 2)?,
             )
         };
-
-        q = (unit_rms_norm(&q, &self.qk_unit, self.qk_norm_eps)? * self.qk_scale_factor)?;
-        k = unit_rms_norm(&k, &self.qk_unit, self.qk_norm_eps)?;
         if let Some(rotary_emb) = &self.rotary_emb {
             let positions = positions.as_ref().ok_or_else(|| {
                 inference_tensor::Error::msg("missing Muse-Glimmer RoPE positions")
@@ -284,6 +289,24 @@ impl Attention {
         let v = v.contiguous()?;
         let mut attention_output = match &self.paged_attn {
             Some(paged_attn) => match metadata {
+                Some(((key_cache, value_cache), input_metadata))
+                    if input_metadata.speculative_tree.is_some() =>
+                {
+                    let y = paged_attn.attend_tree(crate::paged_attention::TreeAttention {
+                        query: &q,
+                        key: &k,
+                        value: &v,
+                        key_cache: &key_cache,
+                        value_cache: &value_cache,
+                        input_metadata,
+                        sdpa_params: &self.sdpa_params,
+                    })?;
+                    if matches!(mask, AttentionMask::None) {
+                        y.transpose(1, 2)?
+                    } else {
+                        y
+                    }
+                }
                 Some(((key_cache, value_cache), input_metadata)) => paged_attn.forward(
                     &q,
                     &k,
@@ -634,6 +657,12 @@ impl TextModel {
         let attention_mask = DeviceMappedMask::new(attention_mask, &*self.mapper)?;
         let sliding_attention_mask = DeviceMappedMask::new(sliding_attention_mask, &*self.mapper)?;
 
+        let tree = ctx
+            .paged_input_metadata()
+            .and_then(|metadata| metadata.speculative_tree.clone());
+        if let Some(tree) = &tree {
+            tree.clear_kv();
+        }
         let tap_layers = self.spec.tap_layers();
         let mut taps = Vec::with_capacity(tap_layers.len());
         for (layer_idx, layer) in self.layers.iter().enumerate() {
@@ -663,6 +692,7 @@ impl TextModel {
             ctx.recurrent_batch_kind() == Some(RecurrentBatchKind::Prefill),
             |tap| ctx.logits(tap),
         )?;
+        self.spec.set_tree_step(tree);
         let xs = xs.to_device(&self.device)?.apply(&self.norm)?;
         let xs = ctx.logits(&xs)?;
         transform_output_logits(
@@ -670,6 +700,87 @@ impl TextModel {
             self.output_multiplier,
             self.final_logit_softcapping,
         )
+    }
+
+    pub(super) fn supports_tree_verify(&self) -> bool {
+        cfg!(feature = "cuda")
+            && self
+                .layers
+                .iter()
+                .all(|layer| layer.self_attn.paged_attn.is_some())
+    }
+
+    pub(super) fn commit_tree_paths(
+        &self,
+        paths: &[(usize, Vec<usize>)],
+        defer: bool,
+    ) -> Result<()> {
+        let step = self
+            .spec
+            .take_tree_step()
+            .ok_or_else(|| inference_tensor::Error::msg("no tree verify step to commit"))?;
+        let rows = step.rows();
+        let moved = paths
+            .iter()
+            .filter(|(_, path)| path.iter().enumerate().any(|(k, &row)| k != row))
+            .collect::<Vec<_>>();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let batch = step.batch();
+        let mut flat = (0..batch * rows).map(|row| row as u32).collect::<Vec<_>>();
+        for (seq, path) in &moved {
+            for (k, &row) in path.iter().enumerate() {
+                flat[seq * rows + k] = (seq * rows + row) as u32;
+            }
+        }
+        let flat = Tensor::new(flat.as_slice(), &self.device)?;
+        self.spec.gather_spec_taps(&flat)?;
+        if defer {
+            self.spec.defer_tree_moves(step, flat);
+            Ok(())
+        } else {
+            self.apply_tree_moves(step, flat)
+        }
+    }
+
+    pub(super) fn flush_tree_moves(&self) -> Result<()> {
+        match self.spec.take_deferred_tree_moves() {
+            Some((step, flat)) => self.apply_tree_moves(step, flat),
+            None => Ok(()),
+        }
+    }
+
+    fn apply_tree_moves(
+        &self,
+        step: Arc<crate::speculative::SpeculativeTreeStep>,
+        flat: Tensor,
+    ) -> Result<()> {
+        for (kv, layer) in step.kv().iter().zip(&self.layers) {
+            let paged_attn = layer
+                .self_attn
+                .paged_attn
+                .as_ref()
+                .ok_or_else(|| inference_tensor::Error::msg("tree commit requires paged KV"))?;
+            let rows_first = |t: &Tensor| -> Result<Tensor> {
+                let dims = t.dims().to_vec();
+                let transposed = t.transpose(1, 2)?.contiguous()?;
+                let merged = vec![dims[0] * dims[2], dims[1], dims[3]];
+                transposed
+                    .reshape(merged)?
+                    .index_select(&flat.to_device(t.device())?, 0)?
+                    .reshape((dims[0], dims[2], dims[1], dims[3]))?
+                    .transpose(1, 2)
+            };
+            paged_attn.write_rows(
+                &rows_first(&kv.key)?,
+                &rows_first(&kv.value)?,
+                &kv.key_cache,
+                &kv.value_cache,
+                &kv.slots,
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn residual_tensors(&self) -> Vec<(String, Tensor)> {

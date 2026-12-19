@@ -24,7 +24,7 @@ inference tune [OPTIONS] [COMMAND]
 | `--residual-activations <true\|false>` |  | Quantized matmuls also read each int8 activation block's residual [default: the model's choice, on for Gemma 4]. Possible values: `true`, `false`. |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
 | `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
-| `--mmproj <MMPROJ>` |  | GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (semicolon-separated) |
+| `--mmproj <MMPROJ>` |  | GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (`none` skips it) |
 | `--tok-model-id <TOK_MODEL_ID>` |  | Optional model ID overriding configuration, tokenizer, and processor assets for a quantized model |
 | `--gqa <GQA>` | `1` | GQA value for GGML models |
 | `--enable-lora` | `false` | Enable dynamic LoRA without preloading an adapter. Supports compatible text and multimodal language models, including GGUF. Vision, audio, and projector adapters are unsupported |
@@ -80,7 +80,7 @@ inference tune auto [OPTIONS] --model-id <MODEL_ID>
 | `--residual-activations <true\|false>` |  | Quantized matmuls also read each int8 activation block's residual [default: the model's choice, on for Gemma 4]. Possible values: `true`, `false`. |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
 | `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
-| `--mmproj <MMPROJ>` |  | GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (semicolon-separated) |
+| `--mmproj <MMPROJ>` |  | GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (`none` skips it) |
 | `--tok-model-id <TOK_MODEL_ID>` |  | Optional model ID overriding configuration, tokenizer, and processor assets for a quantized model |
 | `--gqa <GQA>` | `1` | GQA value for GGML models |
 | `--enable-lora` | `false` | Enable dynamic LoRA without preloading an adapter. Supports compatible text and multimodal language models, including GGUF. Vision, audio, and projector adapters are unsupported |
@@ -133,7 +133,7 @@ inference tune text [OPTIONS] --model-id <MODEL_ID>
 | `--residual-activations <true\|false>` |  | Quantized matmuls also read each int8 activation block's residual [default: the model's choice, on for Gemma 4]. Possible values: `true`, `false`. |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
 | `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
-| `--mmproj <MMPROJ>` |  | GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (semicolon-separated) |
+| `--mmproj <MMPROJ>` |  | GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (`none` skips it) |
 | `--tok-model-id <TOK_MODEL_ID>` |  | Optional model ID overriding configuration, tokenizer, and processor assets for a quantized model |
 | `--gqa <GQA>` | `1` | GQA value for GGML models |
 | `--enable-lora` | `false` | Enable dynamic LoRA without preloading an adapter. Supports compatible text and multimodal language models, including GGUF. Vision, audio, and projector adapters are unsupported |
@@ -182,7 +182,7 @@ inference tune multimodal [OPTIONS] --model-id <MODEL_ID>
 | `--residual-activations <true\|false>` |  | Quantized matmuls also read each int8 activation block's residual [default: the model's choice, on for Gemma 4]. Possible values: `true`, `false`. |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
 | `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
-| `--mmproj <MMPROJ>` |  | GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (semicolon-separated) |
+| `--mmproj <MMPROJ>` |  | GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (`none` skips it) |
 | `--tok-model-id <TOK_MODEL_ID>` |  | Optional model ID overriding configuration, tokenizer, and processor assets for a quantized model |
 | `--gqa <GQA>` | `1` | GQA value for GGML models |
 | `--enable-lora` | `false` | Enable dynamic LoRA for the language model without preloading an adapter. Vision, audio, and projector adapters are unsupported |
@@ -286,7 +286,7 @@ inference tune embedding [OPTIONS] --model-id <MODEL_ID>
 | `--residual-activations <true\|false>` |  | Quantized matmuls also read each int8 activation block's residual [default: the model's choice, on for Gemma 4]. Possible values: `true`, `false`. |
 | `--format <FORMAT>` |  | Model format: plain (safetensors), GGUF, or GGML. Auto-detected from `-f` when not specified. Possible values: `plain`, `gguf`, `ggml`. |
 | `-f, --quantized-file <QUANTIZED_FILE>` |  | GGUF/GGML filename(s); the suffix selects the format (semicolon-separated for multiple) |
-| `--mmproj <MMPROJ>` |  | GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (semicolon-separated) |
+| `--mmproj <MMPROJ>` |  | GGUF projector or a checkpoint's safetensors tower shard; auto-selected when unambiguous (`none` skips it) |
 | `--tok-model-id <TOK_MODEL_ID>` |  | Optional model ID overriding configuration, tokenizer, and processor assets for a quantized model |
 | `--gqa <GQA>` | `1` | GQA value for GGML models |
 | `--quant <QUANT>` |  | Quantization target. Inference commands select a matching GGUF or UQFF artifact when available. Source checkpoints without a matching UQFF use in-situ quantization. `tune` evaluates the requested level instead of selecting an artifact. Accepts numeric levels (`2`, `3`, `4`, `5`, `6`, `8`) or supported quantization names |

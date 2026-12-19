@@ -25,6 +25,14 @@ pub struct CudaDecodeGraphMetadataInput<'a> {
     pub activation_dtype: DType,
 }
 
+struct TreeGraphVars {
+    parents: Var,
+    base: Var,
+    seq_lens: Var,
+    sliding_base: Option<Var>,
+    sliding_seq_lens: Option<Var>,
+}
+
 pub struct CudaDecodeGraphMetadataBuffers {
     requirements: PagedDecodeMetadataRequirements,
     flashinfer_views_alias: bool,
@@ -54,7 +62,7 @@ pub struct CudaDecodeGraphMetadataBuffers {
     fa3_decode: Option<Fa3DecodeState>,
     rope_positions: CudaGraphVarMap,
     // a tree verify's parents, row 0 cells and sequence cells per device; its RoPE positions are `rope_positions`
-    tree: Option<HashMap<DeviceLocation, [Var; 3]>>,
+    tree: Option<HashMap<DeviceLocation, TreeGraphVars>>,
 }
 
 impl CudaDecodeGraphMetadataBuffers {
@@ -87,11 +95,21 @@ impl CudaDecodeGraphMetadataBuffers {
                     .map(|(location, inputs)| {
                         Ok((
                             *location,
-                            [
-                                Var::from_tensor(&inputs.parents)?,
-                                Var::from_tensor(&inputs.base)?,
-                                Var::from_tensor(&inputs.seq_lens)?,
-                            ],
+                            TreeGraphVars {
+                                parents: Var::from_tensor(&inputs.parents)?,
+                                base: Var::from_tensor(&inputs.base)?,
+                                seq_lens: Var::from_tensor(&inputs.seq_lens)?,
+                                sliding_base: inputs
+                                    .sliding_base
+                                    .as_ref()
+                                    .map(Var::from_tensor)
+                                    .transpose()?,
+                                sliding_seq_lens: inputs
+                                    .sliding_seq_lens
+                                    .as_ref()
+                                    .map(Var::from_tensor)
+                                    .transpose()?,
+                            },
                         ))
                     })
                     .collect::<inference_tensor::Result<HashMap<_, _>>>()
@@ -381,15 +399,31 @@ impl CudaDecodeGraphMetadataBuffers {
                         inference_tensor::Error::msg("a tree graph replays only a tree step")
                     })?;
                 let (batch, rows) = (host.parents.len(), host.parents[0].len());
-                let sources = [
-                    Tensor::from_vec(host.flat_parents(), (batch, rows), &Device::Cpu)?,
-                    Tensor::from_vec(host.bases()?, (batch,), &Device::Cpu)?,
-                    Tensor::from_vec(host.seq_lens()?, (batch,), &Device::Cpu)?,
-                ];
-                const NAMES: [&str; 3] = ["tree_parents", "tree_bases", "tree_seq_lens"];
+                let parents = Tensor::from_vec(host.flat_parents(), (batch, rows), &Device::Cpu)?;
+                let bases = Tensor::from_vec(host.bases()?, (batch,), &Device::Cpu)?;
+                let seq_lens = Tensor::from_vec(host.seq_lens()?, (batch,), &Device::Cpu)?;
+                let sliding_bases = host
+                    .sliding_bases()?
+                    .map(|v| Tensor::from_vec(v, (batch,), &Device::Cpu))
+                    .transpose()?;
+                let sliding_seq_lens = host
+                    .sliding_seq_lens()?
+                    .map(|v| Tensor::from_vec(v, (batch,), &Device::Cpu))
+                    .transpose()?;
                 for (location, vars) in tree {
-                    for ((name, src), dst) in NAMES.iter().zip(&sources).zip(vars) {
-                        host_staging.copy_from(name, *location, src, dst)?;
+                    host_staging.copy_from("tree_parents", *location, &parents, &vars.parents)?;
+                    host_staging.copy_from("tree_bases", *location, &bases, &vars.base)?;
+                    host_staging.copy_from(
+                        "tree_seq_lens",
+                        *location,
+                        &seq_lens,
+                        &vars.seq_lens,
+                    )?;
+                    if let (Some(src), Some(dst)) = (&sliding_bases, &vars.sliding_base) {
+                        host_staging.copy_from("tree_sliding_bases", *location, src, dst)?;
+                    }
+                    if let (Some(src), Some(dst)) = (&sliding_seq_lens, &vars.sliding_seq_lens) {
+                        host_staging.copy_from("tree_sliding_seq_lens", *location, src, dst)?;
                     }
                 }
                 let positions = host.positions()?;
@@ -495,13 +529,21 @@ impl CudaDecodeGraphMetadataBuffers {
             speculative_tree: self.tree.as_ref().and_then(|tree| {
                 crate::speculative::SpeculativeTreeStep::from_device(
                     tree.iter()
-                        .map(|(location, [parents, base, seq_lens])| {
+                        .map(|(location, vars)| {
                             (
                                 *location,
                                 crate::speculative::TreeDeviceInputs {
-                                    parents: parents.as_tensor().clone(),
-                                    base: base.as_tensor().clone(),
-                                    seq_lens: seq_lens.as_tensor().clone(),
+                                    parents: vars.parents.as_tensor().clone(),
+                                    base: vars.base.as_tensor().clone(),
+                                    seq_lens: vars.seq_lens.as_tensor().clone(),
+                                    sliding_base: vars
+                                        .sliding_base
+                                        .as_ref()
+                                        .map(|v| v.as_tensor().clone()),
+                                    sliding_seq_lens: vars
+                                        .sliding_seq_lens
+                                        .as_ref()
+                                        .map(|v| v.as_tensor().clone()),
                                 },
                             )
                         })

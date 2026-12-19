@@ -23,5 +23,11 @@
     "name": "Qwen3.8 27B",
     "fingerprint": {"layers": 64, "hidden": 5120, "heads": 24, "kv_heads": 4, "head_dim": 256},
     "floors": {}
+  },
+  {
+    "name": "Muse Glimmer",
+    "fingerprint": {"layers": 52, "hidden": 6656, "heads": 32, "kv_heads": 2, "head_dim": 128},
+    "sliding": {"k": 8, "v": 8},
+    "floors": {}
   }
 ]

@@ -9072,7 +9072,7 @@
               "string",
               "null"
             ],
-            "description": "For a text GGUF, one of its entry's `projectors`; unset takes its only one, and none when there are several."
+            "description": "For a text GGUF, one of its entry's `projectors`, or `\"none\"` to skip auto-selecting a sibling projector; unset\ntakes its only one, and none when there are several."
           },
           "model_id": {
             "type": "string",

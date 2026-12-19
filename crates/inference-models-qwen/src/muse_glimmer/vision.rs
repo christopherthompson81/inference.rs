@@ -41,15 +41,22 @@ fn interpolation_indices_and_weights(
     grids: &[[usize; 3]],
     pos_height: usize,
     pos_width: usize,
+    use_ij_pos_encoding: bool,
 ) -> (Vec<u32>, Vec<f32>) {
     let mut indices = Vec::new();
     let mut weights = Vec::new();
     for &[frames, height, width] in grids {
+        // 1.0 sampled the learned grid with `meshgrid(..., indexing="xy")`, swapping height and width; 1.5 uses `ij`
+        let (row_len, col_len) = if use_ij_pos_encoding {
+            (height, width)
+        } else {
+            (width, height)
+        };
         for _ in 0..frames {
-            for row in 0..height {
-                let row_taps = interpolation_taps(row, height, pos_height);
-                for col in 0..width {
-                    let col_taps = interpolation_taps(col, width, pos_width);
+            for row in 0..row_len {
+                let row_taps = interpolation_taps(row, row_len, pos_height);
+                for col in 0..col_len {
+                    let col_taps = interpolation_taps(col, col_len, pos_width);
                     for (row_index, row_weight) in row_taps {
                         for (col_index, col_weight) in col_taps {
                             indices.push((row_index * pos_width + col_index) as u32);
@@ -61,6 +68,36 @@ fn interpolation_indices_and_weights(
         }
     }
     (indices, weights)
+}
+
+// 1.5 video spatial compression: contiguous pool x pool average pool of each raster-order frame before pixel shuffle
+fn pool_video_grids(
+    hidden_states: &Tensor,
+    grids: &[[usize; 3]],
+    pool: usize,
+) -> Result<(Tensor, Vec<[usize; 3]>)> {
+    let dtype = hidden_states.dtype();
+    let hidden_dim = hidden_states.dim(1)?;
+    let mut offset = 0usize;
+    let mut pooled = Vec::with_capacity(grids.len());
+    let mut pooled_grids = Vec::with_capacity(grids.len());
+    for &[frames, height, width] in grids {
+        let count = frames * height * width;
+        let ph = height / pool;
+        let pw = width / pool;
+        let slice = hidden_states
+            .narrow(0, offset, count)?
+            .reshape((frames, ph, pool, pw, pool, hidden_dim))?
+            .to_dtype(DType::F32)?
+            .mean(4)?
+            .mean(2)?
+            .to_dtype(dtype)?
+            .reshape((frames * ph * pw, hidden_dim))?;
+        pooled.push(slice);
+        pooled_grids.push([frames, ph, pw]);
+        offset += count;
+    }
+    Ok((Tensor::cat(&pooled, 0)?, pooled_grids))
 }
 
 fn sequence_layout(
@@ -534,6 +571,8 @@ pub(super) struct VisionModel {
     head_dim: usize,
     window_side: usize,
     merge_size: usize,
+    video_pool_factor: usize,
+    use_ij_pos_encoding: bool,
     pos_emb_height: usize,
     pos_emb_width: usize,
     rope_theta: f64,
@@ -610,6 +649,8 @@ impl VisionModel {
             head_dim: cfg.vision_config.hidden_size / cfg.vision_config.num_attention_heads,
             window_side: cfg.vision_config.pos_emb_height,
             merge_size: cfg.vision_config.merge_size,
+            video_pool_factor: cfg.vision_config.video_pool_factor(),
+            use_ij_pos_encoding: cfg.vision_config.use_ij_pos_encoding,
             pos_emb_height: cfg.vision_config.pos_emb_height,
             pos_emb_width: cfg.vision_config.pos_emb_width,
             rope_theta: cfg.vision_config.rope_parameters.rope_theta,
@@ -623,17 +664,26 @@ impl VisionModel {
         self.collapsed_temporal
     }
 
-    pub(super) fn forward(&self, pixel_values: &Tensor, grid_thw: &Tensor) -> Result<Tensor> {
+    pub(super) fn forward(
+        &self,
+        pixel_values: &Tensor,
+        grid_thw: &Tensor,
+        is_video: bool,
+    ) -> Result<Tensor> {
         let grids = grid_thw
             .to_vec2::<u32>()?
             .into_iter()
             .map(|grid| [grid[0] as usize, grid[1] as usize, grid[2] as usize])
             .collect::<Vec<_>>();
+        let pool = if is_video { self.video_pool_factor } else { 1 };
+        let divisor = self.merge_size * pool;
         if grids
             .iter()
-            .any(|[_, height, width]| height % self.merge_size != 0 || width % self.merge_size != 0)
+            .any(|[_, height, width]| height % divisor != 0 || width % divisor != 0)
         {
-            inference_tensor::bail!("Muse-Glimmer vision grids must be divisible by merge_size");
+            inference_tensor::bail!(
+                "Muse-Glimmer vision grids must be divisible by merge_size * pool_factor ({divisor})"
+            );
         }
         let expected_patches = grids
             .iter()
@@ -650,8 +700,12 @@ impl VisionModel {
         let mut hidden_states = self
             .patch_embedder
             .forward(&pixel_values.to_dtype(dtype)?)?;
-        let (indices, weights) =
-            interpolation_indices_and_weights(&grids, self.pos_emb_height, self.pos_emb_width);
+        let (indices, weights) = interpolation_indices_and_weights(
+            &grids,
+            self.pos_emb_height,
+            self.pos_emb_width,
+            self.use_ij_pos_encoding,
+        );
         let indices = Tensor::from_vec(indices, (expected_patches, 4), hidden_states.device())?;
         let weights = Tensor::from_vec(weights, (expected_patches, 4, 1), hidden_states.device())?;
         let position_embeddings = self
@@ -693,10 +747,19 @@ impl VisionModel {
             .index_select(&inverse, 0)?
             .apply(&self.ln_post)?;
 
-        let shuffle = pixel_shuffle_indices(&grids, self.merge_size);
+        let (hidden_states, pooled_grids) = if pool > 1 {
+            pool_video_grids(&hidden_states, &grids, pool)?
+        } else {
+            (hidden_states, grids)
+        };
+        let pooled_patches = pooled_grids
+            .iter()
+            .map(|[frames, height, width]| frames * height * width)
+            .sum::<usize>();
+        let shuffle = pixel_shuffle_indices(&pooled_grids, self.merge_size);
         let output_tokens = shuffle.len() / self.merge_size.pow(2);
-        let shuffle = Tensor::from_vec(shuffle, expected_patches, hidden_states.device())?;
-        hidden_states = hidden_states
+        let shuffle = Tensor::from_vec(shuffle, pooled_patches, hidden_states.device())?;
+        let mut hidden_states = hidden_states
             .index_select(&shuffle, 0)?
             .reshape((output_tokens, self.merge_size.pow(2), ()))?
             .permute((0, 2, 1))?
@@ -829,7 +892,7 @@ mod tests {
 
     #[test]
     fn interpolation_uses_half_pixel_centers_and_zero_padding() {
-        let (indices, weights) = interpolation_indices_and_weights(&[[1, 3, 3]], 2, 2);
+        let (indices, weights) = interpolation_indices_and_weights(&[[1, 3, 3]], 2, 2, true);
         assert_eq!(&indices[..4], &[0, 0, 0, 0]);
         let corner_weight = weights[..4].iter().sum::<f32>();
         assert!((corner_weight - 25.0 / 36.0).abs() < 1e-6);
@@ -840,6 +903,25 @@ mod tests {
                 .iter()
                 .all(|weight| (*weight - 0.25).abs() < 1e-6)
         );
+
+        let (ij_idx, ij_w) = interpolation_indices_and_weights(&[[1, 2, 4]], 2, 2, true);
+        let (xy_idx, xy_w) = interpolation_indices_and_weights(&[[1, 2, 4]], 2, 2, false);
+        assert_eq!(ij_idx.len(), xy_idx.len());
+        assert_ne!((ij_idx, ij_w), (xy_idx, xy_w));
+    }
+
+    #[test]
+    fn video_pool_averages_each_spatial_block() -> Result<()> {
+        // [1 frame, 4x4 grid, 1 channel]: top-left 2x2 is 1..=4 (mean 2.5), bottom-right is 13..=16 (mean 14.5)
+        let data = vec![
+            1f32, 2., 5., 6., 3., 4., 7., 8., 9., 10., 13., 14., 11., 12., 15., 16.,
+        ];
+        let hidden = Tensor::from_vec(data, (16, 1), &Device::Cpu)?;
+        let (pooled, grids) = pool_video_grids(&hidden, &[[1, 4, 4]], 2)?;
+        assert_eq!(grids, vec![[1, 2, 2]]);
+        let values = pooled.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(values, vec![2.5, 6.5, 10.5, 14.5]);
+        Ok(())
     }
 
     #[test]

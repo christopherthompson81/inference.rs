@@ -967,6 +967,7 @@ impl DecodePagedRows {
             .sliding_window
             .map(|window| {
                 window
+                    .saturating_add(self.query_len.saturating_sub(1))
                     .saturating_add(self.block_size.saturating_sub(1))
                     .min(self.max_paged_context_len)
             })
@@ -1118,6 +1119,7 @@ impl DecodePagedRows {
             .sliding_window
             .map(|window| {
                 window
+                    .saturating_add(self.query_len.saturating_sub(1))
                     .saturating_add(block_size.saturating_sub(1))
                     .min(self.max_paged_context_len)
             })

@@ -47,7 +47,9 @@ const DEFAULT_TEMPORAL_PATCH_SIZE: usize = 2;
 const DEFAULT_MERGE_SIZE: usize = 2;
 const DEFAULT_MAX_IMAGE_TOKENS: usize = 4096;
 const DEFAULT_MAX_VIDEO_FRAME_TOKENS: usize = 144;
+const DEFAULT_MAX_VIDEO_FRAME_TOKENS_1_5: usize = 256;
 const DEFAULT_MAX_VIDEO_FRAMES: usize = 96;
+const DEFAULT_MAX_VIDEO_FRAMES_1_5: usize = 600;
 const DEFAULT_VIDEO_FPS: f64 = 2.0;
 const DEFAULT_IMAGE_MEAN: [f64; 3] = [0.5, 0.5, 0.5];
 const DEFAULT_IMAGE_STD: [f64; 3] = [0.5, 0.5, 0.5];
@@ -57,8 +59,10 @@ struct MuseGlimmerProcessorSettings {
     patch_size: usize,
     temporal_patch_size: usize,
     merge_size: usize,
+    video_pool_factor: usize,
     max_image_tokens: usize,
     max_video_frame_tokens: usize,
+    max_video_frames: usize,
     image_mean: [f64; 3],
     image_std: [f64; 3],
     rescale_factor: f64,
@@ -70,7 +74,11 @@ struct MuseGlimmerProcessorSettings {
 }
 
 impl MuseGlimmerProcessorSettings {
-    fn from_config(config: &PreProcessorConfig, gguf_collapsed_temporal: bool) -> Result<Self> {
+    fn from_config(
+        config: &PreProcessorConfig,
+        video_compression_ratio: usize,
+        gguf_collapsed_temporal: bool,
+    ) -> Result<Self> {
         let patch_size = config.patch_size.unwrap_or(DEFAULT_PATCH_SIZE);
         let temporal_patch_size = config
             .temporal_patch_size
@@ -79,12 +87,38 @@ impl MuseGlimmerProcessorSettings {
         if patch_size == 0 || temporal_patch_size == 0 || merge_size == 0 {
             anyhow::bail!("Muse-Glimmer patch and merge sizes must be nonzero");
         }
+        let ratio = if video_compression_ratio > 1 {
+            video_compression_ratio
+        } else {
+            config
+                .video_compression_ratio
+                .unwrap_or(video_compression_ratio)
+        };
+        let video_pool_factor = ratio.isqrt();
+        if ratio == 0 || video_pool_factor * video_pool_factor != ratio {
+            anyhow::bail!(
+                "Muse-Glimmer video_compression_ratio must be a positive perfect square, got {ratio}"
+            );
+        }
+        let is_1_5_video = video_pool_factor > 1;
+        let max_video_frame_tokens = config.max_video_frame_tokens.unwrap_or(if is_1_5_video {
+            DEFAULT_MAX_VIDEO_FRAME_TOKENS_1_5
+        } else {
+            DEFAULT_MAX_VIDEO_FRAME_TOKENS
+        });
+        let max_video_frames = config.num_frames.unwrap_or(if is_1_5_video {
+            DEFAULT_MAX_VIDEO_FRAMES_1_5
+        } else {
+            DEFAULT_MAX_VIDEO_FRAMES
+        });
         Ok(Self {
             patch_size,
             temporal_patch_size,
             merge_size,
+            video_pool_factor,
             max_image_tokens: config.max_image_tokens.unwrap_or(DEFAULT_MAX_IMAGE_TOKENS),
-            max_video_frame_tokens: DEFAULT_MAX_VIDEO_FRAME_TOKENS,
+            max_video_frame_tokens,
+            max_video_frames,
             image_mean: config.image_mean.unwrap_or(DEFAULT_IMAGE_MEAN),
             image_std: config.image_std.unwrap_or(DEFAULT_IMAGE_STD),
             rescale_factor: config.rescale_factor.unwrap_or(DEFAULT_RESCALE_FACTOR),
@@ -99,6 +133,10 @@ impl MuseGlimmerProcessorSettings {
     fn merge_length(&self) -> usize {
         self.merge_size.pow(2)
     }
+
+    fn video_merge_length(&self) -> usize {
+        (self.merge_size * self.video_pool_factor).pow(2)
+    }
 }
 
 pub struct MuseGlimmerImageProcessor {
@@ -110,13 +148,18 @@ impl MuseGlimmerImageProcessor {
     pub fn new(
         config: &PreProcessorConfig,
         max_edge: Option<u32>,
+        video_compression_ratio: usize,
         gguf_collapsed_temporal: bool,
     ) -> Result<Self> {
         if max_edge == Some(0) {
             anyhow::bail!("Muse-Glimmer maximum image edge must be nonzero");
         }
         Ok(Self {
-            settings: MuseGlimmerProcessorSettings::from_config(config, gguf_collapsed_temporal)?,
+            settings: MuseGlimmerProcessorSettings::from_config(
+                config,
+                video_compression_ratio,
+                gguf_collapsed_temporal,
+            )?,
             max_edge,
         })
     }
@@ -225,9 +268,13 @@ fn video_replacements(
     rows.into_iter()
         .zip(videos)
         .map(|(row, video)| {
-            let sampled = sample_video(video, settings.temporal_patch_size);
+            let sampled = sample_video(
+                video,
+                settings.temporal_patch_size,
+                settings.max_video_frames,
+            );
             let tokens_per_group =
-                validate_grid_tokens([1, row[1], row[2]], settings.merge_length())?;
+                validate_grid_tokens([1, row[1], row[2]], settings.video_merge_length())?;
             let mut timestamps = sampled
                 .timestamps
                 .iter()
@@ -253,7 +300,7 @@ fn video_replacements(
         .collect()
 }
 
-fn sample_video(video: &VideoInput, temporal_patch_size: usize) -> SampledVideo {
+fn sample_video(video: &VideoInput, temporal_patch_size: usize, max_frames: usize) -> SampledVideo {
     if video.frames.is_empty() {
         return SampledVideo {
             frames: Vec::new(),
@@ -267,7 +314,7 @@ fn sample_video(video: &VideoInput, temporal_patch_size: usize) -> SampledVideo 
     };
     let total_frames = video.total_num_frames.max(video.frames.len());
     let mut count = ((total_frames as f64 * DEFAULT_VIDEO_FPS / fps) as usize)
-        .min(DEFAULT_MAX_VIDEO_FRAMES)
+        .min(max_frames)
         .min(total_frames);
     count = count.max(temporal_patch_size);
     count = count / temporal_patch_size * temporal_patch_size;
@@ -296,8 +343,31 @@ fn shift_video_spans(
     spans: &mut Vec<(usize, usize)>,
     grid: Option<&Tensor>,
     prefix_len: usize,
+    chunked_view: bool,
 ) -> Result<(usize, usize)> {
     let rows = tensor_grid_rows(grid)?;
+    if chunked_view {
+        // `select_media_view` already restricted `grid` to the current chunk, while `spans` covers `0..chunk_end`
+        if spans
+            .iter()
+            .any(|&(start, end)| start < prefix_len && end > prefix_len)
+        {
+            anyhow::bail!("Muse-Glimmer prefix cache splits a video item");
+        }
+        spans.retain(|(_, end)| *end > prefix_len);
+        for (start, end) in spans.iter_mut() {
+            *start -= prefix_len;
+            *end -= prefix_len;
+        }
+        let expected = rows.iter().map(|row| row[0]).sum::<usize>();
+        if spans.len() != expected {
+            anyhow::bail!(
+                "Muse-Glimmer has {} video placeholder groups for {expected} temporal groups",
+                spans.len()
+            );
+        }
+        return Ok((0, rows.len()));
+    }
     let expected = rows.iter().map(|row| row[0]).sum::<usize>();
     if spans.len() != expected {
         anyhow::bail!(
@@ -346,7 +416,8 @@ fn packed_layout(
     image_spans: &[Vec<(usize, usize)>],
     video_spans: &[Vec<(usize, usize)>],
     windows: &MediaWindows<'_>,
-    merge_length: usize,
+    image_merge_length: usize,
+    video_merge_length: usize,
 ) -> Result<PackedMultimodalLayout> {
     let count = input_seqs.len();
     if [
@@ -398,7 +469,7 @@ fn packed_layout(
             .zip(image_rows)
             .enumerate()
         {
-            let expected = validate_grid_tokens(row, merge_length)?;
+            let expected = validate_grid_tokens(row, image_merge_length)?;
             if end - start != expected {
                 anyhow::bail!("Muse-Glimmer image placeholders do not match the image grid");
             }
@@ -431,7 +502,7 @@ fn packed_layout(
             let item_spans = video_spans
                 .get(span_cursor..span_cursor + groups)
                 .ok_or_else(|| anyhow::anyhow!("Muse-Glimmer video spans do not cover the grid"))?;
-            let tokens_per_group = validate_grid_tokens([1, row[1], row[2]], merge_length)?;
+            let tokens_per_group = validate_grid_tokens([1, row[1], row[2]], video_merge_length)?;
             let mut source_start = 0usize;
             let mut maps = Vec::with_capacity(groups);
             for &(start, end) in item_spans {
@@ -531,7 +602,12 @@ impl MuseGlimmerImageProcessor {
         }
     }
 
-    fn transform_image(&self, image: DynamicImage, max_tokens: usize) -> Result<Tensor> {
+    fn transform_image(
+        &self,
+        image: DynamicImage,
+        max_tokens: usize,
+        pool_factor: usize,
+    ) -> Result<Tensor> {
         let (width, height) = image.dimensions();
         if width == 0 || height == 0 {
             return Err(InputsProcessorValidationError(
@@ -545,7 +621,7 @@ impl MuseGlimmerImageProcessor {
         let image = self.maybe_limit_edge(DynamicImage::ImageRgb8(image.to_rgb8()));
         let (width, height) = image.dimensions();
         let image = if self.settings.do_resize {
-            let factor = self.settings.patch_size * self.settings.merge_size;
+            let factor = self.settings.patch_size * self.settings.merge_size * pool_factor;
             let (target_h, target_w) =
                 Self::smart_resize(height as usize, width as usize, factor, max_tokens)?;
             inference_vision::resize_exact(
@@ -618,7 +694,7 @@ impl MuseGlimmerImageProcessor {
         let mut pixels = Vec::with_capacity(images.len());
         let mut grids = Vec::with_capacity(images.len());
         for image in images {
-            let frame = self.transform_image(image, self.settings.max_image_tokens)?;
+            let frame = self.transform_image(image, self.settings.max_image_tokens, 1)?;
             let temporal = self.settings.temporal_patch_size;
             let frames = (0..temporal).map(|_| frame.clone()).collect();
             let (patches, grid) = self.patchify(frames, device)?;
@@ -649,10 +725,18 @@ impl MuseGlimmerImageProcessor {
         let mut pixels = Vec::with_capacity(videos.len());
         let mut grids = Vec::with_capacity(videos.len());
         for video in videos {
-            let sampled = sample_video(&video, self.settings.temporal_patch_size);
+            let sampled = sample_video(
+                &video,
+                self.settings.temporal_patch_size,
+                self.settings.max_video_frames,
+            );
             let mut frames = Vec::with_capacity(sampled.frames.len());
             for frame in sampled.frames {
-                frames.push(self.transform_image(frame, self.settings.max_video_frame_tokens)?);
+                frames.push(self.transform_image(
+                    frame,
+                    self.settings.max_video_frame_tokens,
+                    self.settings.video_pool_factor,
+                )?);
             }
             let (patches, grid) = self.patchify(frames, device)?;
             pixels.push(patches);
@@ -980,6 +1064,7 @@ impl MultimodalInputsProcessor for MuseGlimmerImageProcessor {
                     &mut video_spans[index],
                     media.per_seq_video_grids[index].as_ref(),
                     prefix,
+                    seq.is_chunked_prefill_view(),
                 )?;
                 cached_videos[index] = media_data_cached_offset(&**seq, cached);
                 current_videos[index] = current;
@@ -1026,6 +1111,7 @@ impl MultimodalInputsProcessor for MuseGlimmerImageProcessor {
                     current_videos: &current_videos,
                 },
                 self.settings.merge_length(),
+                self.settings.video_merge_length(),
             )?;
             if layout.token_count() != input.dim(1)? {
                 anyhow::bail!(
@@ -1128,8 +1214,10 @@ mod tests {
             patch_size: 1,
             temporal_patch_size: 2,
             merge_size: 1,
+            video_pool_factor: 1,
             max_image_tokens: 4096,
             max_video_frame_tokens: 144,
+            max_video_frames: 96,
             image_mean: [0.0; 3],
             image_std: [1.0; 3],
             rescale_factor: 1.0,
@@ -1299,16 +1387,17 @@ mod tests {
                 .is_none()
         );
         let error = processor
-            .transform_image(DynamicImage::new_rgb8(0, 640), 4096)
+            .transform_image(DynamicImage::new_rgb8(0, 640), 4096, 1)
             .unwrap_err();
         assert!(
             error
                 .downcast_ref::<InputsProcessorValidationError>()
                 .is_some()
         );
-        let error = MuseGlimmerImageProcessor::new(&PreProcessorConfig::default(), Some(0), false)
-            .err()
-            .unwrap();
+        let error =
+            MuseGlimmerImageProcessor::new(&PreProcessorConfig::default(), Some(0), 1, false)
+                .err()
+                .unwrap();
         assert!(
             error
                 .downcast_ref::<InputsProcessorValidationError>()
@@ -1324,7 +1413,7 @@ mod tests {
             total_num_frames: 12,
             sampled_indices: (0..12).collect(),
         };
-        let sampled = sample_video(&video, 2);
+        let sampled = sample_video(&video, 2, DEFAULT_MAX_VIDEO_FRAMES);
         assert_eq!(sampled.frames.len(), 6);
         assert_eq!(sampled.timestamps, vec![0.0, 0.5, 1.0, 1.5, 2.0, 2.75]);
     }
@@ -1333,11 +1422,19 @@ mod tests {
     fn video_prefix_selection_keeps_temporal_groups_together() -> Result<()> {
         let grid = Tensor::new(&[[2u32, 2, 2], [3, 2, 2]], &Device::Cpu)?;
         let mut spans = vec![(2, 3), (5, 6), (10, 11), (13, 14), (16, 17)];
-        assert_eq!(shift_video_spans(&mut spans, Some(&grid), 8)?, (1, 1));
+        assert_eq!(
+            shift_video_spans(&mut spans, Some(&grid), 8, false)?,
+            (1, 1)
+        );
         assert_eq!(spans, vec![(2, 3), (5, 6), (8, 9)]);
 
+        // chunked view after a video: `select_media_view` already dropped the video's grid row
+        let mut after_video = vec![(2, 3), (5, 6)];
+        assert_eq!(shift_video_spans(&mut after_video, None, 8, true)?, (0, 0));
+        assert!(after_video.is_empty());
+
         let mut split = vec![(2, 3), (5, 6), (10, 11), (13, 14), (16, 17)];
-        assert!(shift_video_spans(&mut split, Some(&grid), 12).is_err());
+        assert!(shift_video_spans(&mut split, Some(&grid), 12, false).is_err());
         Ok(())
     }
 

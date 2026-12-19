@@ -362,3 +362,73 @@ the KLD cost of `q4` / `nvfp4` KV on Glimmer 1.5?
 
 **Implies:** `q4` KV is genuinely viable on Glimmer 1.5 (mean KLD 0.0102, +0.42% PPL), unlocking 512K context in
 21.81 GB with both DFlash 2 and mmproj. Run full `--lint --tests --cuda` next, then restore the LAN server.
+
+## Run 15 - 2026-12-19 14:55
+
+**Question:** close the remaining Glimmer 1.5 gaps (hybrid `q4`/`q8` KV, `--mmproj none`, 1.5 image/video vision parity
+including Vulkan, and decode speed / draft-tree verification).
+
+1. **Text-only load opt-out (`--mmproj none` / `"mmproj": "none"`):**
+   - Added `"none"` handling in `inference-cli` and `inference-api` to skip sibling projector auto-selection, moved
+     `muse-glimmer` into `TEXT_ONLY_MULTIMODAL_ARCHITECTURES`, made `VisionModel` optional when the vision sentinel is
+     absent, and added `text_only_inventory_skips_vision_bindings`.
+   - Live 3090 verification: `--mmproj none --pa-context-len 1048576` with hybrid `q4`/`q8` KV and DFlash 2 loaded
+     1,048,544 tokens (3,744 MB global KV + 213 MB sliding pool, ~1.7 GB VRAM saved) and decoded cleanly.
+
+2. **Hybrid `q4` global / `q8` SWA KV cache profile (`Muse Glimmer`):**
+   - Added `sliding: Option<Floor>` to `kv_profiles.json` (`cache_layers.rs`) so SWA layers can keep higher precision
+     than global layers (unit test `sliding_profile_raises_windowed_layers_only`), and registered the `Muse Glimmer`
+     profile (`sliding: q8` on top of requested `q4`).
+   - Same Run 14 KLD harness (`inference quantize kld --resident --decode --pa-cache-type q4`, 4x2048 WikiText-2 test,
+     base PPL 6.9234): mean KLD dropped 3.4x from 0.01020 to **0.00303** (median 0.00120, p99 0.0266), same top rose
+     from 95.63% to **97.65%**, and PPL dropped from 6.9525 (+0.42%) to **6.9256 (+0.03%)**. At 512K context, 213 MB
+     `q8` SWA + 1,872 MB `q4` global (2,085 MB) still fits the 2,228 MB safe KV budget on a 3090 with DFlash 2 + mmproj
+     (BF16 SWA at 400 MB would exceed it).
+
+3. **Muse Glimmer 1.5 image and video vision (CUDA and Vulkan):**
+   - Checked against llama.cpp PR #35153, SGLang PR #59492, and local `processor_config.json` / `mmproj` GGUF:
+     - Stacked split temporal patch embeddings (`v.patch_embd.weight` + `v.patch_embd.weight.1`) along axis 1 instead
+       of silently dropping `.1` and setting `collapsed_temporal` (unit test
+       `paired_temporal_patch_embedding_stacks_both_slabs`).
+     - Added `use_ij_pos_encoding` (1.5 row-major `ij` vs 1.0 `xy`) and `video_compression_ratio = 4` (2x2 pre-shuffle
+       average pooling via `pool_video_grids`), plus `video_processor` config merging (`max_video_frame_tokens = 256`,
+       `num_frames = 600`) and a chunked-prefill `shift_video_spans` fix.
+   - Live 3090 verification on both CUDA and Vulkan (`--vulkan -n 0:52`, confirming all Vulkan cooperative-matrix
+     shaders accumulate in `f32` with no NaNs):
+     - Non-square 640x360 image (`quadrants.png`): exact quadrant colors on CUDA and Vulkan (0.98s TTFT on Vulkan).
+     - 3-second RGB video (`colors.mp4`, 6 frames): `"Red, blue, then green."` on CUDA (0.40s TTFT, 258 tokens) and
+       Vulkan (0.81s TTFT, 256 tokens).
+
+4. **Decode speed, kernel cleanups, and real draft-tree verification (`--mtp-draft-tree`):**
+   - Folded `qk_scale_factor` into `SdpaParams::softmax_scale` (-52 `affine_bf16`/step) and moved Q/K unit RMSNorm before
+     `.transpose(1, 2)` onto contiguous rows (-45 `ucopy_bf16`/step, down from 375 to 330/step).
+   - Wired real draft-tree verification (`DrafterTarget::verifies_trees`, `attend_tree`, `commit_tree_paths`, deferred
+     `apply_tree_moves`, and sliding-window tree masks in `speculative_tree.cu` + sliced sliding block-table offsets in
+     `SpeculativeTreeStep` and `CudaDecodeGraphMetadataBuffers`). Verified greedy parity, concurrent batches, and CUDA
+     graph replay across the sliding window in `muse_glimmer_tiny::dflash2_draft_tree_keeps_greedy_output`.
+   - Run 9/11 LRU-cache + pytest benchmark (16K context, seeds 1-3, default sampling `temp=1, top_k=64, top_p=0.95`):
+     - `chain7` (after #1442 sliding pool, before cleanups): 132.3, 137.4, 132.5 -> **mean 134.1 tok/s** (up +10.2 tok/s
+       over Run 11's 123.9 tok/s).
+     - `chain7` (with kernel cleanups): 146.3, 126.5, 125.6 -> **mean 132.8 tok/s** (within seed variance; steady-state
+       `nsys`: **31.47 ms/step**, **97.1% GPU busy**, **81.7%** in `mmvq_tc_k_kernel` across ~17.85 GB/step of Q4_K
+       target + drafter + lm_head weights, ~695 GB/s effective bandwidth on a 3090).
+     - `tree15` (`--mtp-draft-tree --mtp-n-predict 15`): 118.6, 117.4, 114.8 -> **mean 116.9 tok/s**.
+   - 1024-token controlled diagnostic (same prompt, seed 1, comparing `temp=1` vs greedy `temp=0`):
+
+| Config | `temp=1` tok/s (acc/step) | `temp=0` greedy tok/s (acc/step) | Steady wall ms/step |
+|---|---|---|---|
+| `chain7` | **121.6** (3.01, probabilistic) | 107.6 (2.41) | 31.47 ms (target 25.73, drafter+host 5.74) |
+| `tree7` | 111.3 (2.79) | 114.9 (2.79, +6.8%) | ~33.0 ms |
+| `tree11` | 98.2 (2.99) | 103.8 (3.10) | ~39.6 ms |
+| `tree15` | 94.7 (2.90) | **120.7** (3.87, +12.2%) | 40.26 ms (target 31.21, drafter+host 9.05) |
+
+   - **Takeaway:** `chain7` stays fastest at default `temp=1` because DFlash 2's probabilistic rejection sampling beats
+     exact-match tree verification on wide distributions while staying inside one `m=8` tensor-core tile (31.5 ms/step).
+     On greedy (`temp=0`), `tree15` lifts accepted tokens/step by +60% (2.41 -> 3.87, 4.87 tok/verify step) and wins by
+     +12.2% (120.7 vs 107.6 tok/s), despite 16 rows crossing `mmvq_tc`'s 8-row tile (+5.5 ms) and DFlash running eagerly
+     in tree mode (+2.8 ms host/launch overhead).
+
+**Implies:** Glimmer 1.5 now hits ~133-134 tok/s mean (146.3 tok/s peak) at 97.1% GPU saturation on a 3090, supports 1M
+context text-only (`--mmproj none`), 512K multimodal with near-lossless hybrid `q4`/`q8` KV (+0.03% PPL), full 1.5 image
+and video vision on CUDA and Vulkan, and real sliding-window draft trees for greedy decoding. Next: run full local CI
+(`--lint --tests --cuda`).

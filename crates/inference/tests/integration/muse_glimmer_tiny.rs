@@ -199,3 +199,49 @@ async fn dflash2_drafts_and_keeps_greedy_output() -> anyhow::Result<()> {
     )?;
     check_drafts_keep_greedy_output(drafter.path()).await
 }
+
+// DFlash 2 draft trees across sliding and full layers keep the target's greedy output and replay tree graphs
+#[tokio::test]
+async fn dflash2_draft_tree_keeps_greedy_output() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    let checkpoint = tiny_muse_glimmer()?;
+    let drafter = tiny_drafter::tiny_dflash2(
+        &DRAFTER_TARGET,
+        serde_json::json!({
+            "block_size": DFLASH_BLOCK,
+            "layer_types": ["sliding_attention"],
+            "sliding_window": DFLASH_WINDOW,
+        }),
+    )?;
+    let plain = paged_model(checkpoint.path(), None).await?;
+    let expected = decode_graphs::solo_traces(&plain, MAX_LEN).await?;
+    drop(plain);
+
+    let snapshotter = decode_graphs::recorder();
+    let model = MultimodalModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_dtype(ModelDType::BF16)
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .with_mtp_model(drafter.path().to_string_lossy(), Some(DFLASH_BLOCK))
+        .with_mtp_draft_tree()
+        .build()
+        .await?;
+    let traces = decode_graphs::solo_traces(&model, MAX_LEN).await?;
+    decode_graphs::rounds(&model, MAX_LEN).await?;
+    let counters = decode_graphs::Counters::take(&snapshotter);
+    anyhow::ensure!(
+        counters.total("inference_speculative_tree_steps_total", &[]) > 0,
+        "no step verified a tree: {counters:?}"
+    );
+    let target = ("component", "target");
+    let events = |labels: &[(&str, &str)]| counters.total(decode_graphs::EVENTS, labels);
+    anyhow::ensure!(
+        events(&[target, ("event", "replay"), ("outcome", "success")]) > 0
+            && events(&[target, ("outcome", "failure")]) == 0
+            && events(&[target, ("event", "eager_fallback")]) == 0,
+        "tree steps did not replay graphs: {counters:?}"
+    );
+    decode_graphs::assert_rounds_up_to_ties(&[traces], &[expected]);
+    Ok(())
+}

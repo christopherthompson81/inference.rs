@@ -21,8 +21,12 @@ const SPECIAL_TOKENS: &[&str] = &[
 processor_factory!(MuseGlimmerLoader => |model_config, _, preprocessor_config, max_edge| {
     let cfg =
         MuseGlimmerConfig::from_json(model_config).expect("Failed to parse Muse-Glimmer config");
-    let inputs =
-        MuseGlimmerImageProcessor::new(&preprocessor_config, max_edge, cfg.gguf_collapsed_temporal)
-            .expect("Failed to create Muse-Glimmer processor");
+    let inputs = MuseGlimmerImageProcessor::new(
+        &preprocessor_config,
+        max_edge,
+        cfg.vision_config.video_compression_ratio,
+        cfg.gguf_collapsed_temporal,
+    )
+    .expect("Failed to create Muse-Glimmer processor");
     media_processor(inputs, SPECIAL_TOKENS, MessagesAction::Keep)
 });
