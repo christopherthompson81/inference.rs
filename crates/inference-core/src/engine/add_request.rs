@@ -543,12 +543,14 @@ impl Engine {
                 .duration_since(UNIX_EPOCH)
                 .expect("Time travel has occurred!");
             let tool_call_state = if needs_tool_call_state {
-                Some(tool_call_state(
+                let mut state = tool_call_state(
                     has_tools,
                     request.tool_choice.clone(),
                     request.tools.as_deref(),
                     preferred_tool_call_format,
-                )?)
+                )?;
+                state.seed_from_prompt(&prompt_text);
+                Some(state)
             } else {
                 None
             };

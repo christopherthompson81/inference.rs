@@ -111,6 +111,8 @@ pub(super) struct ChatOptions {
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub adapter: Option<String>,
+    /// Seeds each turn's sampling, so a seed picks the text and not only the device's random state.
+    pub seed: Option<u64>,
     /// Shared by the session's turns so code execution and the shell keep their state.
     pub session_id: Option<String>,
 }
@@ -314,6 +316,7 @@ fn chat_request(
         "reasoning_effort": options.reasoning_effort.map(ReasoningEffort::as_str),
         "adapter": options.adapter,
         "session_id": options.session_id,
+        "seed": options.seed,
         "enable_shell": options.do_shell,
     });
     if options.do_search {
@@ -777,6 +780,7 @@ mod tests {
             reasoning_effort: Some(ReasoningEffort::High),
             adapter: Some("style".to_string()),
             session_id: Some("session".to_string()),
+            seed: Some(7),
         };
         let messages = [text_message("user", "hi")];
         let request = chat_request(&messages, &options, &Sampling::for_model(None)).unwrap();
@@ -784,6 +788,7 @@ mod tests {
         assert_eq!(request["agent_permission"], "ask");
         assert_eq!(request["reasoning_effort"], "high");
         assert_eq!(request["session_id"], "session");
+        assert_eq!(request["seed"], 7);
         assert_eq!(request["tools"][0]["type"], "code_interpreter");
         assert!(request["web_search_options"].is_object());
         assert_eq!(request["top_k"], FALLBACK_TOP_K);
@@ -811,6 +816,7 @@ mod tests {
             reasoning_effort: None,
             adapter: None,
             session_id: None,
+            seed: None,
         };
         let messages = [text_message("user", "Reply with the single word: ok")];
         let turn = stream_turn(
@@ -853,6 +859,7 @@ mod tests {
             reasoning_effort: None,
             adapter: None,
             session_id: None,
+            seed: None,
         };
         for name in ["first.png", "second.png"] {
             let path = images.path().join(name);

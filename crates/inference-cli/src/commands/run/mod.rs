@@ -80,6 +80,7 @@ pub async fn run_interactive(
                 enable_thinking: thinking,
                 reasoning_effort,
                 adapter: request_adapter,
+                seed: global.seed,
             },
         )
         .await;
@@ -104,6 +105,7 @@ pub async fn run_interactive(
                 enable_thinking: thinking,
                 reasoning_effort,
                 adapter: request_adapter,
+                seed: global.seed,
             },
         )
         .await;

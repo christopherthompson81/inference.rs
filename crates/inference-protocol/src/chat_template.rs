@@ -305,6 +305,12 @@ fn normalize_minijinja_compatibility(template: &str) -> String {
 
 const INKLING_NO_EFFORT: &str = "none";
 const INKLING_TEXT_REPLY: &str = "<|message_model|><|content_text|>";
+// Muse Glimmer's least effort (its template has no off and raises on unknown levels)
+const ATEM_LEAST_EFFORT: &str = "low";
+/// What a Muse Glimmer prompt ends with when the reply must open as the user's message, so it cannot think first.
+pub const ATEM_USER_REPLY: &str = " to=user<|message|>";
+const ATEM_GENERATION_PROMPT: &str = "<|start|>assistant";
+const ATEM_EFFORT_MARKER: &str = "Reasoning strength";
 
 fn template_tool_call_format(template: &str) -> Option<ToolCallFormat> {
     if is_atem_tool_template(template) {
@@ -679,8 +685,12 @@ pub fn apply_chat_template_to(
     let reasoning_controls = resolve_reasoning_controls(enable_thinking, reasoning_effort)?;
     let inkling = crate::reasoning_parsers::tag_based::is_inkling_template(&resolved_template);
     // Inkling reads only an effort, where off is `none`; unset it defaults to thinking
+    let atem_effort =
+        is_atem_tool_template(&resolved_template) && resolved_template.contains(ATEM_EFFORT_MARKER);
     let reasoning_effort_value = if inkling && !reasoning_controls.enable_thinking {
         Value::from(INKLING_NO_EFFORT)
+    } else if atem_effort && !reasoning_controls.enable_thinking {
+        Value::from(ATEM_LEAST_EFFORT)
     } else {
         reasoning_controls
             .reasoning_effort
@@ -761,6 +771,15 @@ pub fn apply_chat_template_to(
     if inkling && add_generation_prompt && !reasoning_controls.enable_thinking {
         rendered.push_str(INKLING_TEXT_REPLY);
     }
+    // with a tool to call only the level drops: forbidding its reasoning message makes Glimmer call tools needlessly
+    if atem_effort
+        && add_generation_prompt
+        && !reasoning_controls.enable_thinking
+        && tools.is_empty()
+        && rendered.ends_with(ATEM_GENERATION_PROMPT)
+    {
+        rendered.push_str(ATEM_USER_REPLY);
+    }
 
     Ok(rendered)
 }
@@ -782,6 +801,18 @@ mod tests {
         request::{DEFAULT_ENABLE_THINKING, MessageContent},
         tools::ToolCallFormat,
     };
+
+    fn tool(name: &str) -> Tool {
+        Tool {
+            tp: ToolType::Function,
+            function: Function {
+                name: name.to_string(),
+                description: None,
+                parameters: None,
+                strict: None,
+            },
+        }
+    }
 
     fn user_text_message(text: &str) -> IndexMap<String, MessageContent> {
         IndexMap::from([
@@ -1187,6 +1218,43 @@ mod tests {
         assert_eq!(
             render(None, Some(ReasoningEffort::Low)),
             "<|message_user|><|content_thinking|>low"
+        );
+    }
+
+    #[test]
+    fn glimmer_without_thinking_takes_the_least_effort_and_replies_to_the_user() {
+        // the shape of Muse Glimmer 1.5's template: efforts low..xhigh only, `<|start|>assistant` to generate
+        let template = ChatTemplateValue(Either::Left(
+            "{%- set effort = reasoning_effort | default('xhigh', true) -%}\
+             {%- if effort not in ['low', 'medium', 'high', 'xhigh'] -%}{{ raise_exception('effort') }}{%- endif -%}\
+             Reasoning strength: {{ effort }}{% if tools %} tools{% endif %}<|start|>assistant\
+             {#- <atem:function_calls><atem:invoke -#}"
+                .to_string(),
+        ));
+        let render = |enable_thinking, effort, tools: Vec<Tool>| {
+            apply_chat_template_to(
+                vec![user_text_message("hello")],
+                true,
+                enable_thinking,
+                effort,
+                &template,
+                None,
+                None,
+                None,
+                tools,
+            )
+            .unwrap()
+        };
+        let off = "Reasoning strength: low<|start|>assistant to=user<|message|>";
+        assert_eq!(render(Some(false), None, vec![]), off);
+        assert_eq!(render(None, Some(ReasoningEffort::Off), vec![]), off);
+        assert_eq!(
+            render(None, None, vec![]),
+            "Reasoning strength: xhigh<|start|>assistant"
+        );
+        assert_eq!(
+            render(Some(false), None, vec![tool("get_weather")]),
+            "Reasoning strength: low tools<|start|>assistant"
         );
     }
 

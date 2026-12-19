@@ -17,6 +17,8 @@ pub(crate) enum ToolCallBoundary {
 
 pub(crate) trait ToolCallStrategy: Send + Sync {
     fn observe_token(&mut self, token: u32, bytes: &[u8]);
+    /// Starts from what the prompt already opened of the reply.
+    fn seed_from_prompt(&mut self, _prompt: &str) {}
     fn continuation_grammar(
         &mut self,
         text: Option<&str>,
@@ -140,6 +142,13 @@ impl AtemToolCallStrategy {
 impl ToolCallStrategy for AtemToolCallStrategy {
     fn observe_token(&mut self, _token: u32, bytes: &[u8]) {
         self.bytes.extend_from_slice(bytes);
+    }
+
+    fn seed_from_prompt(&mut self, prompt: &str) {
+        if self.bytes.is_empty() && prompt.ends_with(crate::chat_template::ATEM_USER_REPLY) {
+            self.bytes
+                .extend_from_slice(crate::chat_template::ATEM_USER_REPLY.as_bytes());
+        }
     }
 
     fn continuation_grammar(
