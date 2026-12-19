@@ -56,6 +56,10 @@ pub trait LayerStream: Sync {
     ) -> inference_tensor::Result<Arc<dyn inference_quant::QuantMethod>> {
         inference_tensor::bail!("this stack does not build its head from other weights")
     }
+    /// The checkpoint layers (`layers.N`, `blk.N`) layer `layer` reads its weights from, for the read-ahead.
+    fn checkpoint_layers(&self, layer: usize) -> Vec<usize> {
+        vec![layer]
+    }
     /// The final norm of hidden states `(1, tokens, hidden)`.
     fn final_norm(&self, xs: &Tensor) -> inference_tensor::Result<Tensor>;
     /// The output head.

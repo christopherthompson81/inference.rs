@@ -25,6 +25,7 @@ pub struct GgufModelBuilder {
     pub(crate) write_uqff: Option<UqffWriteConfig>,
     pub(crate) imatrix: Option<PathBuf>,
     pub(crate) calibration_file: Option<PathBuf>,
+    pub(crate) hessians_out: Option<PathBuf>,
     pub(crate) max_edge: Option<u32>,
     pub(crate) hf_cache_path: Option<PathBuf>,
     pub(crate) matformer_config_path: Option<PathBuf>,
@@ -49,6 +50,7 @@ impl GgufModelBuilder {
             write_uqff: None,
             imatrix: None,
             calibration_file: None,
+            hessians_out: None,
             max_edge: None,
             hf_cache_path: None,
             matformer_config_path: None,
@@ -152,6 +154,13 @@ impl GgufModelBuilder {
         self
     }
 
+    /// Collect each layer's input Hessian from the calibration file into `dir` instead of quantizing, as
+    /// [`crate::TextModelBuilder::with_hessians_out`] does.
+    pub fn with_hessians_out(mut self, dir: PathBuf) -> Self {
+        self.hessians_out = Some(dir);
+        self
+    }
+
     pub fn with_max_edge(mut self, max_edge: u32) -> Self {
         self.max_edge = Some(max_edge);
         self
@@ -205,7 +214,7 @@ impl GgufModelBuilder {
             write_uqff: self.write_uqff.clone(),
             imatrix: self.imatrix.clone(),
             calibration_file: self.calibration_file.clone(),
-            hessians_out: None,
+            hessians_out: self.hessians_out.clone(),
             max_edge: self.max_edge,
             max_seq_len: self.options.auto_map.max_seq_len,
             max_batch_size: self.options.auto_map.max_batch_size,

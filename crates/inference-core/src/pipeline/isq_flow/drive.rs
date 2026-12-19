@@ -242,6 +242,14 @@ pub(crate) fn write_hessians(
     {
         return super::exl3_write::score_kld_streamed(stream, calibration_file, ctx, weights);
     }
+    if inference_nn::logits_reference::KldBaseJob::read(calibration_file)?.is_some()
+        || inference_nn::logits_reference::KldBase::is_base(calibration_file)
+    {
+        anyhow::bail!(
+            "this model does not stream its layers through a CUDA device from a host load, which a KL divergence \
+             base needs; score it with `--resident`"
+        );
+    }
     let tokens = calibration_tokens(calibration_file, ctx)?;
     #[cfg(not(feature = "cuda"))]
     let _ = weights;

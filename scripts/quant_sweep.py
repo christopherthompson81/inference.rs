@@ -334,10 +334,14 @@ def refine(args):
                 ups = [m for m in moves if m["delta_bytes"] > 0]
                 downs = [m for m in moves if m["delta_bytes"] < 0]
                 pairs = sorted(
-                    (u["delta"] + d["delta"], u, d)
-                    for u, d in itertools.product(ups, downs)
-                    if list(u["assign"]) != list(d["assign"]) and size + u["delta_bytes"] + d["delta_bytes"] <= args.max_bytes
-                    and u["delta"] + d["delta"] < 0
+                    (
+                        (u["delta"] + d["delta"], u, d)
+                        for u, d in itertools.product(ups, downs)
+                        if list(u["assign"]) != list(d["assign"])
+                        and size + u["delta_bytes"] + d["delta_bytes"] <= args.max_bytes
+                        and u["delta"] + d["delta"] < 0
+                    ),
+                    key=lambda p: p[0],
                 )[: args.pairs]
                 joint = []
                 for _, u, d in pairs:

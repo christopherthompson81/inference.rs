@@ -64,10 +64,25 @@ const WEIGHT_STD: f32 = 0.2;
 const WEIGHT_SEED: u64 = 0x6e65_6d6f;
 const MAX_LEN: usize = 6;
 const CONVERTED_GGUF: &str = "converted.gguf";
+// the streamed scorer's candidate overlays and per-run score report (as quant_sweep.py sets them)
+const STREAM_CANDIDATES_ENV: &str = "INFERENCE_STREAM_CANDIDATES";
+const STREAM_SCORES_OUT_ENV: &str = "INFERENCE_STREAM_SCORES_OUT";
+// the second MoE layer's experts, which the streamed stack fuses into its third block
+const LATE_EXPERTS: &str = r"^blk\.4\.ffn_up_exps\.weight$";
+// a candidate scored over the model and the same tensors written into a file of their own agree to f32 noise
+const CANDIDATE_TOLERANCE: f64 = 1e-6;
 // llama.cpp's pre-tokenizer for a tokenizer it has no hash for
 const DEFAULT_PRE_TOKENIZER: &str = "default";
 // long enough to cross the Mamba blocks' convolution window a few times
 const PROMPT_TOKENS: usize = 24;
+const STREAM_TEXT: &str =
+    "The quick brown fox jumps over the lazy dog while the river runs past the old mill. ";
+const STREAM_TEXT_REPEATS: usize = 16;
+const STREAM_CTX: usize = 48;
+const STREAM_CHUNKS: usize = 3;
+// mean KL divergence between an F32 base streamed through the GPU and the F32 model on the host: ~7.6e-6 measured,
+// 8.2e-5 with the Mamba blocks' output 1% off
+const STREAMED_KLD_TOLERANCE: f32 = 2e-5;
 const LOGPROB_TOLERANCE: f32 = 1e-4;
 // cuBLAS and the paged attention kernels add up in other orders than the CPU's, and a long prompt's chunked scan
 // multiplies in TF32 (0.0026 from the CPU over 128 states)
@@ -907,19 +922,7 @@ async fn converted_gguf_scores_as_its_checkpoint(shape: Shape) -> anyhow::Result
         },
     )?;
     let out = tempfile::tempdir()?;
-    let plan = inference_quant::requantize::RequantizePlan {
-        rules: Vec::new(),
-        imatrix: None,
-        quantizer: inference_quant::requantize::Quantizer::LlamaCpp,
-        reuse: Vec::new(),
-        only: None,
-        gpu: None,
-        hessians: None,
-        hessian_weights_only: false,
-        gptq_damp: inference_quant::requantize::DEFAULT_GPTQ_DAMP,
-        report_hessians: None,
-        checkpoint: None,
-    };
+    let plan = float_plan();
     inference_quant::requantize::requantize_source(
         &source,
         &out.path().join(CONVERTED_GGUF),
@@ -961,6 +964,246 @@ async fn a_converted_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
 #[tokio::test]
 async fn a_converted_latent_moe_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
     converted_gguf_scores_as_its_checkpoint(Target::CpuLatent.shape()).await
+}
+
+// a host load streams its blocks through the GPU a block at a time (each Mamba or attention mixer with the MoE or MLP
+// after it), from the checkpoint or its converted GGUF, writing a KL divergence base the host model scores alike
+async fn streamed_base_matches_the_host_model(from_gguf: bool) -> anyhow::Result<()> {
+    use inference_nn::logits_reference::{KldBase, KldBaseJob};
+    if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let checkpoint = checkpoint_with(Shape::BASE)?;
+    let dir = tempfile::tempdir()?;
+    let text = dir.path().join("text.txt");
+    std::fs::write(&text, STREAM_TEXT.repeat(STREAM_TEXT_REPEATS))?;
+    let job = dir.path().join("job");
+    KldBaseJob {
+        text,
+        n_ctx: STREAM_CTX,
+        chunks: STREAM_CHUNKS,
+    }
+    .write(&job)?;
+    let base_path = dir.path().join("base.kld");
+    let path = checkpoint.path().to_string_lossy().to_string();
+    if from_gguf {
+        let source = inference_gguf::hf_convert::HfGgufSource::open(
+            checkpoint.path(),
+            &inference_gguf::hf_convert::ConvertOptions {
+                outtype: Some(inference_gguf::hf_convert::FloatType::F32),
+                tokenizer_pre: Some(DEFAULT_PRE_TOKENIZER.to_string()),
+            },
+        )?;
+        inference_quant::requantize::requantize_source(
+            &source,
+            &dir.path().join(CONVERTED_GGUF),
+            &float_plan(),
+            |_, _, _| {},
+        )?;
+        GgufModelBuilder::new(dir.path().to_string_lossy(), vec![CONVERTED_GGUF])
+            .with_tok_model_id(&path)
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+            .with_calibration_file(job)
+            .with_hessians_out(base_path.clone())
+            .build()
+            .await?;
+    } else {
+        TextModelBuilder::new(&path)
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+            .with_calibration_file(job)
+            .with_hessians_out(base_path.clone())
+            .build()
+            .await?;
+    }
+    let mut base = KldBase::open(&base_path)?;
+    anyhow::ensure!(
+        base.n_chunk == STREAM_CHUNKS,
+        "{} chunks written",
+        base.n_chunk
+    );
+    let host = TextModelBuilder::new(&path)
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .build()
+        .await?;
+    // each chunk ran from the BOS where encoding adds one, as llama-perplexity's do
+    let bos = host
+        .tokenize(inference_api::operations::TokenizeRequest {
+            model: None,
+            text: String::new(),
+            add_special_tokens: true,
+        })
+        .await?
+        .tokens
+        .first()
+        .copied();
+    let chunks = base
+        .tokens
+        .chunks(base.n_ctx)
+        .map(|chunk| {
+            let mut chunk = chunk.to_vec();
+            if let Some(bos) = bos {
+                chunk[0] = bos;
+            }
+            chunk
+        })
+        .collect::<Vec<_>>();
+    let mut kld = Vec::new();
+    for chunk in &chunks {
+        let scored = host
+            .prompt_logits(PromptLogitsRequest {
+                output: inference::LogitsOutput::Logprobs,
+                reference: Some(base.next_chunk()?),
+                record_from: None,
+                decode_from: None,
+                model: None,
+                prompt: PromptInput::Tokens(chunk.clone()),
+                audio: Vec::new(),
+            })
+            .await?;
+        kld.extend(
+            scored
+                .divergence
+                .ok_or_else(|| anyhow::anyhow!("no divergence"))?
+                .kld,
+        );
+    }
+    anyhow::ensure!(!kld.is_empty(), "no rows scored");
+    let mean = kld.iter().sum::<f32>() / kld.len() as f32;
+    anyhow::ensure!(
+        mean < STREAMED_KLD_TOLERANCE,
+        "the streamed base sits {mean} from the host model"
+    );
+    Ok(())
+}
+
+// a candidate overlay replacing a late checkpoint layer scores as a whole file holding it: the streamed blocks fuse
+// several checkpoint layers, and a candidate names the checkpoint's
+#[tokio::test]
+async fn a_late_layer_candidate_scores_as_its_whole_file() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let checkpoint = checkpoint_with(Shape::BASE)?;
+    let dir = tempfile::tempdir()?;
+    let path = checkpoint.path().to_string_lossy().to_string();
+    let write =
+        |name: &str, plan: &inference_quant::requantize::RequantizePlan| -> anyhow::Result<()> {
+            let source = inference_gguf::hf_convert::HfGgufSource::open(
+                checkpoint.path(),
+                &inference_gguf::hf_convert::ConvertOptions {
+                    outtype: Some(inference_gguf::hf_convert::FloatType::F32),
+                    tokenizer_pre: Some(DEFAULT_PRE_TOKENIZER.to_string()),
+                },
+            )?;
+            inference_quant::requantize::requantize_source(
+                &source,
+                &dir.path().join(name),
+                plan,
+                |_, _, _| {},
+            )?;
+            Ok(())
+        };
+    let late = regex::Regex::new(LATE_EXPERTS)?;
+    let quantized = inference_quant::requantize::RequantizePlan {
+        rules: vec![(late.clone(), inference_quant::GgufType::Q8_0)],
+        ..float_plan()
+    };
+    write(CONVERTED_GGUF, &float_plan())?;
+    write("whole.gguf", &quantized)?;
+    write(
+        "overlay.gguf",
+        &inference_quant::requantize::RequantizePlan {
+            only: Some(late),
+            ..quantized
+        },
+    )?;
+    let text = dir.path().join("text.txt");
+    std::fs::write(&text, STREAM_TEXT.repeat(STREAM_TEXT_REPEATS))?;
+    let job = dir.path().join("job");
+    inference_nn::logits_reference::KldBaseJob {
+        text,
+        n_ctx: STREAM_CTX,
+        chunks: STREAM_CHUNKS,
+    }
+    .write(&job)?;
+    let base = dir.path().join("base.kld");
+    let stream = |gguf: &str, calibration: std::path::PathBuf, out: std::path::PathBuf| {
+        GgufModelBuilder::new(dir.path().to_string_lossy(), vec![gguf.to_string()])
+            .with_tok_model_id(&path)
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+            .with_calibration_file(calibration)
+            .with_hessians_out(out)
+            .build()
+    };
+    stream(CONVERTED_GGUF, job, base.clone()).await?;
+    let scores = |name: &str| -> anyhow::Result<Vec<Vec<f64>>> {
+        let report: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(name))?)?;
+        report
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("no runs in {name}"))?
+            .iter()
+            .map(|run| {
+                serde_json::from_value::<Vec<f64>>(run["chunk_klds"].clone()).map_err(Into::into)
+            })
+            .collect()
+    };
+    // SAFETY: this test's process reads them only in the loads below
+    unsafe {
+        std::env::set_var(STREAM_CANDIDATES_ENV, dir.path().join("overlay.gguf"));
+        std::env::set_var(STREAM_SCORES_OUT_ENV, dir.path().join("candidates.json"));
+    }
+    stream(CONVERTED_GGUF, base.clone(), dir.path().join("scratch-a")).await?;
+    // SAFETY: as above
+    unsafe {
+        std::env::remove_var(STREAM_CANDIDATES_ENV);
+        std::env::set_var(STREAM_SCORES_OUT_ENV, dir.path().join("whole.json"));
+    }
+    stream("whole.gguf", base, dir.path().join("scratch-b")).await?;
+    let (candidates, whole) = (scores("candidates.json")?, scores("whole.json")?);
+    let (candidate, whole) = (&candidates[1], &whole[0]);
+    anyhow::ensure!(
+        candidate.iter().sum::<f64>() > 0.0,
+        "the candidate scores as the model: {candidate:?}"
+    );
+    for (a, b) in candidate.iter().zip(whole) {
+        anyhow::ensure!(
+            (a - b).abs() < CANDIDATE_TOLERANCE,
+            "the candidate's chunks {candidate:?}, the whole file's {whole:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_streamed_base_matches_the_host_model() -> anyhow::Result<()> {
+    streamed_base_matches_the_host_model(false).await
+}
+
+#[tokio::test]
+async fn a_converted_gguf_streams_a_base_as_its_checkpoint() -> anyhow::Result<()> {
+    streamed_base_matches_the_host_model(true).await
+}
+
+// a requantize plan that writes every tensor at its source type
+fn float_plan() -> inference_quant::requantize::RequantizePlan {
+    inference_quant::requantize::RequantizePlan {
+        rules: Vec::new(),
+        imatrix: None,
+        quantizer: inference_quant::requantize::Quantizer::LlamaCpp,
+        reuse: Vec::new(),
+        only: None,
+        gpu: None,
+        hessians: None,
+        hessian_weights_only: false,
+        gptq_damp: inference_quant::requantize::DEFAULT_GPTQ_DAMP,
+        report_hessians: None,
+        checkpoint: None,
+    }
 }
 
 async fn scores(model: &inference::Model, tokens: Vec<u32>) -> anyhow::Result<Vec<Option<f32>>> {

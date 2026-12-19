@@ -790,6 +790,29 @@ mod tests {
             let differing = gpu.iter().zip(&cpu).filter(|(a, b)| a != b).count();
             assert_eq!((gpu.len(), differing), (cpu.len(), 0), "{ty:?}");
         }
+        // IQ4_NL, against the ik row quantizer and the raw decoder the CPU path takes for it
+        let encode = |ty: GgufType, cols: usize, v: &[f32], w: Option<&[f32]>, q: Quantizer| {
+            super::super::iq_quantize::quantize_rows(ty, cols, v, w, q)
+        };
+        let decode = |ty: GgufType, cols: usize, bytes: &[u8]| {
+            super::super::raw::dequantize_rows(ty, cols, bytes)
+        };
+        let run = |gpu| {
+            quantize_on(
+                GgufType::Iq4Nl,
+                cols,
+                &values,
+                &prepared,
+                Quantizer::IkLlama,
+                &device,
+                encode,
+                decode,
+                gpu,
+            )
+        };
+        let (gpu, cpu) = (run(true)?, run(false)?);
+        let differing = gpu.iter().zip(&cpu).filter(|(a, b)| a != b).count();
+        assert_eq!((gpu.len(), differing), (cpu.len(), 0), "Iq4Nl");
         Ok(())
     }
 
@@ -831,6 +854,7 @@ mod tests {
             GgufType::Q5K,
             GgufType::Q6K,
             GgufType::Q8_0,
+            GgufType::Iq4Nl,
         ] {
             let batched = quantize_experts(ty, cols, &values, &refs, Quantizer::IkLlama, &device)?
                 .expect("a GPU pass");

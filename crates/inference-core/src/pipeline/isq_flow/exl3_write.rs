@@ -98,6 +98,24 @@ fn gguf_layer_of(name: &str) -> Option<usize> {
 }
 
 // each layer's tensor bytes in the source shards (safetensors or GGUF), as runs with near neighbours merged
+// the file runs streamed layer `layer` reads, taken out of `ranges`
+fn take_ranges(
+    ranges: &mut BTreeMap<usize, Vec<Run>>,
+    stream: &dyn inference_nn::model::LayerStream,
+    layer: usize,
+) -> Option<Vec<Run>> {
+    if layer >= stream.num_layers() {
+        return None;
+    }
+    let runs = stream
+        .checkpoint_layers(layer)
+        .iter()
+        .filter_map(|l| ranges.remove(l))
+        .flatten()
+        .collect::<Vec<_>>();
+    (!runs.is_empty()).then_some(runs)
+}
+
 fn layer_ranges(weights: &[PathBuf]) -> Result<BTreeMap<usize, Vec<Run>>> {
     use std::io::Read;
     let mut layers: BTreeMap<usize, Vec<Run>> = BTreeMap::new();
@@ -573,7 +591,7 @@ fn write_streamed(
             let _span = profile::span("stream.read_wait", None);
             let _ = reading.join();
         }
-        ahead = ranges.remove(&(layer_idx + 1)).map(prefetch);
+        ahead = take_ranges(&mut ranges, stream, layer_idx + 1).map(prefetch);
         let span = profile::span("stream.build", Some(&gpu));
         let layer = stream.build_layer(layer_idx, &gpu)?;
         drop(span);
@@ -971,6 +989,9 @@ fn forward_batched(
         )?;
         let tokens = chunks[i..j].iter().map(Vec::as_slice).collect::<Vec<_>>();
         let ys = layer.forward_tokens(&xs, &tokens)?;
+        // the next layer builds on another thread's stream, which reuses only frees that have completed: unsynced,
+        // the batches queued ahead keep theirs pending and the pool grows past the device (Cascade-3's 480 chunks)
+        gpu.synchronize()?;
         for k in 0..j - i {
             let y = ys.narrow(0, k, 1)?;
             out.push(if resident {
@@ -1097,7 +1118,7 @@ fn run_streamed(
                 let _span = profile::span("stream.read_wait", None);
                 let _ = reading.join();
             }
-            ahead = ranges.remove(&(layer_idx + read_offset)).map(prefetch);
+            ahead = take_ranges(&mut ranges, stream, layer_idx + read_offset).map(prefetch);
             let span = profile::span("stream.build", Some(&gpu));
             let layer = match next.take() {
                 Some(building) => building
@@ -1269,10 +1290,15 @@ fn run_streamed(
                     dir.join(format!("layer{layer_idx}.safetensors")),
                 )?;
             }
+            // a candidate names checkpoint layers (`blk.N`), which a streamed layer may fuse several of
+            let read = stream.checkpoint_layers(layer_idx);
+            let replaces = |candidate: &inference_nn::decoder::StreamCandidate| {
+                read.iter().any(|l| candidate.layers.contains(l))
+            };
             // each candidate replacing this layer builds on a thread while the one before it runs
             let mut builds = candidates
                 .iter()
-                .filter(|candidate| candidate.layers.contains(&layer_idx))
+                .filter(|candidate| replaces(candidate))
                 .map(|candidate| {
                     let gpu = &gpu;
                     let isq = inference_quant::get_immediate_isq();
@@ -1286,7 +1312,7 @@ fn run_streamed(
                 .collect::<std::collections::VecDeque<_>>();
             let mut building = builds.pop_front().map(|build| scope.spawn(build));
             for (candidate, own_states) in candidates.iter().zip(&mut candidate_states) {
-                let replaced = candidate.layers.contains(&layer_idx);
+                let replaced = replaces(candidate);
                 let input = match own_states.take() {
                     Some(own) => own,
                     None if replaced => before.clone().context("the states before the layer")?,
