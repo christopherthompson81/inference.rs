@@ -22,8 +22,8 @@ use crate::args::{
     FormatOptions, GgufQuantizeOptions, GlobalOptions, HessiansOptions, HiDreamQuantizeOptions,
     ImatrixConvertOptions, KldOptions, MatformerSelection, MmprojOptions, ModelSourceOptions,
     ModelType, MultimodalAdapterOptions, MultimodalOptions, NemotronTranscribeAudioOptions,
-    QuantizationOptions, QuantizeDeviceOptions, QuantizeModelSourceOptions, QuantizeModelType,
-    QuantizeMultimodalOptions, QuantizeQuantizationOptions, QuantizerChoice,
+    OuttypeChoice, QuantizationOptions, QuantizeDeviceOptions, QuantizeModelSourceOptions,
+    QuantizeModelType, QuantizeMultimodalOptions, QuantizeQuantizationOptions, QuantizerChoice,
     WorldgenQuantizeOptions,
 };
 
@@ -132,26 +132,33 @@ pub fn run_gguf_quantize(options: GgufQuantizeOptions) -> Result<()> {
     let gpu = (!options.cpu || options.hessians.is_some())
         .then(|| inference_tensor::Device::new_cuda(0).ok())
         .flatten();
-    let Some(model) = options.model.clone() else {
-        let dir = options
-            .checkpoint
-            .as_deref()
-            .expect("clap requires a checkpoint without a model");
-        let write = || {
-            gguf_requantize::write_inkling2_recipe(
-                dir,
-                &options.output_path,
-                gguf_requantize::Inkling2Recipe::C,
-                gpu.clone(),
-                |i, n, name| info!("[{}/{n}] {name}", i + 1),
-            )
-        };
-        let summary = match inference_tensor::utils::smt_gemm_pool() {
-            Some(pool) => pool.install(write)?,
-            None => write()?,
-        };
-        report_requantize(&options.output_path, &summary);
-        return Ok(());
+    // a checkpoint converted here, when no float GGUF is given
+    let converted = match options.model.clone() {
+        Some(model) => Source::Gguf(model),
+        None => {
+            let dir = options
+                .checkpoint
+                .clone()
+                .expect("clap requires a checkpoint without a model");
+            if gguf_requantize::is_inkling2_checkpoint(&dir) && options.tensor_types.is_empty() {
+                return write_inkling2_recipe(&options, &dir, gpu);
+            }
+            anyhow::ensure!(
+                options.hessians.is_none(),
+                "`--hessians` binds to a GGUF's tensors: convert the checkpoint to a float GGUF first, then quantize that"
+            );
+            let convert = gguf_requantize::ConvertOptions {
+                outtype: options.outtype.map(|t| match t {
+                    OuttypeChoice::F32 => gguf_requantize::FloatType::F32,
+                    OuttypeChoice::F16 => gguf_requantize::FloatType::F16,
+                    OuttypeChoice::Bf16 => gguf_requantize::FloatType::Bf16,
+                }),
+                tokenizer_pre: options.tokenizer_pre.clone(),
+            };
+            Source::Checkpoint(Box::new(gguf_requantize::HfGgufSource::open(
+                &dir, &convert,
+            )?))
+        }
     };
     let rules = options
         .tensor_types
@@ -199,7 +206,7 @@ pub fn run_gguf_quantize(options: GgufQuantizeOptions) -> Result<()> {
             .as_deref()
             .map(|path| -> Result<Box<dyn gguf_requantize::HessianSource>> {
                 if path.is_dir() {
-                    let dir = gguf_requantize::hessians_for_gguf(path, &model)?;
+                    let dir = gguf_requantize::hessians_for_gguf(path, converted.gguf()?)?;
                     if !dir.unmatched.is_empty() {
                         warn!(
                             "{} Hessians bind to no tensor of the GGUF: {}",
@@ -225,13 +232,14 @@ pub fn run_gguf_quantize(options: GgufQuantizeOptions) -> Result<()> {
             .map(|dir| -> Result<Box<dyn gguf_requantize::HessianSource>> {
                 Ok(Box::new(gguf_requantize::hessians_for_gguf(
                     Path::new(&dir),
-                    &model,
+                    converted.gguf()?,
                 )?))
             })
             .transpose()?,
         checkpoint: options
             .checkpoint
             .as_deref()
+            .filter(|_| options.model.is_some())
             .map(
                 |dir| -> Result<Box<dyn gguf_requantize::CheckpointSource>> {
                     let experts =
@@ -246,15 +254,61 @@ pub fn run_gguf_quantize(options: GgufQuantizeOptions) -> Result<()> {
             )
             .transpose()?,
     };
-    let requantize = || {
-        gguf_requantize::requantize_gguf(&model, &options.output_path, &plan, |i, n, name| {
-            info!("[{}/{n}] {name}", i + 1)
-        })
+    let progress = |i: usize, n: usize, name: &str| info!("[{}/{n}] {name}", i + 1);
+    let requantize = || match &converted {
+        Source::Gguf(model) => {
+            gguf_requantize::requantize_gguf(model, &options.output_path, &plan, progress)
+        }
+        Source::Checkpoint(source) => gguf_requantize::requantize_source(
+            source.as_ref(),
+            &options.output_path,
+            &plan,
+            progress,
+        ),
     };
     // every logical CPU: the scale searches gain ~1.26x from the hyperthreads, the gemm pool's reason too
     let summary = match inference_tensor::utils::smt_gemm_pool() {
         Some(pool) => pool.install(requantize)?,
         None => requantize()?,
+    };
+    report_requantize(&options.output_path, &summary);
+    Ok(())
+}
+
+/// What `quantize gguf` rewrites: a float GGUF, or a checkpoint converted as it is read.
+enum Source {
+    Gguf(PathBuf),
+    Checkpoint(Box<gguf_requantize::HfGgufSource>),
+}
+
+impl Source {
+    fn gguf(&self) -> Result<&Path> {
+        match self {
+            Self::Gguf(path) => Ok(path),
+            Self::Checkpoint(_) => anyhow::bail!(
+                "Hessians bind to a GGUF's tensors: convert the checkpoint to a float GGUF first, then quantize that"
+            ),
+        }
+    }
+}
+
+fn write_inkling2_recipe(
+    options: &GgufQuantizeOptions,
+    dir: &Path,
+    gpu: Option<inference_tensor::Device>,
+) -> Result<()> {
+    let write = || {
+        gguf_requantize::write_inkling2_recipe(
+            dir,
+            &options.output_path,
+            gguf_requantize::Inkling2Recipe::C,
+            gpu.clone(),
+            |i, n, name| info!("[{}/{n}] {name}", i + 1),
+        )
+    };
+    let summary = match inference_tensor::utils::smt_gemm_pool() {
+        Some(pool) => pool.install(write)?,
+        None => write()?,
     };
     report_requantize(&options.output_path, &summary);
     Ok(())

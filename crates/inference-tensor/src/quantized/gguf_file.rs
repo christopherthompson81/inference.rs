@@ -21,6 +21,8 @@ const INLINE_ARRAY_ELEMENTS: u64 = 1 << 20;
 const SUMMARY_ARRAY_ELEMENTS: u64 = 64;
 // past GGML_MAX_DIMS (4): ComfyUI-GGUF keeps a 3D conv at its 5-dim shape
 const GGUF_MAX_TENSOR_DIMS: u32 = 8;
+// the version llama.cpp writes; 2 and 3 lay a little-endian file out alike
+const WRITTEN_VERSION: u32 = 3;
 const GGUF_MAX_VALUE_DEPTH: usize = 64;
 
 // `file_size` is the byte length captured once up front, so this avoids
@@ -840,7 +842,7 @@ pub fn write_header<W: std::io::Seek + std::io::Write>(
     tensors: &[TensorEntry<'_>],
 ) -> Result<()> {
     w.write_u32::<LittleEndian>(0x46554747)?;
-    w.write_u32::<LittleEndian>(2)?; // version 2.
+    w.write_u32::<LittleEndian>(WRITTEN_VERSION)?;
     w.write_u64::<LittleEndian>(tensors.len() as u64)?;
     w.write_u64::<LittleEndian>(kv_count as u64)?;
     w.write_all(kv_bytes)?;
