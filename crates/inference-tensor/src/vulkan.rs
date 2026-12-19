@@ -1047,6 +1047,70 @@ pub fn host_span(label: &'static str) -> inference_vulkan::kit::HostSpan {
     inference_vulkan::kit::host_span(label)
 }
 
+/// RAII guard for a Vulkan profiler decline scope (no-op unless built with `vulkan` and profiling).
+pub struct DeclineScope {
+    #[cfg(feature = "vulkan")]
+    _inner: inference_vulkan::kit::DeclineScope,
+}
+
+/// Attributes dispatches recorded on this thread until the guard drops to `(op, reason)` in the Vulkan profile's
+/// declines summary.
+pub fn decline_scope(op: &'static str, reason: impl FnOnce() -> String) -> DeclineScope {
+    #[cfg(feature = "vulkan")]
+    {
+        DeclineScope {
+            _inner: inference_vulkan::kit::decline_scope(op, reason),
+        }
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (op, reason);
+        DeclineScope {}
+    }
+}
+
+/// RAII guard tagging host readbacks on this thread for the Vulkan profile's post-readback idle breakdown.
+pub struct ReadbackSpan {
+    #[cfg(feature = "vulkan")]
+    _inner: inference_vulkan::kit::ReadbackSpan,
+}
+
+/// Names host readbacks executed on this thread until the guard drops (no-op unless built with `vulkan` and profiling).
+pub fn readback_span(label: &'static str) -> ReadbackSpan {
+    #[cfg(feature = "vulkan")]
+    {
+        ReadbackSpan {
+            _inner: inference_vulkan::kit::readback_span(label),
+        }
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = label;
+        ReadbackSpan {}
+    }
+}
+
+/// RAII guard marking a sub-phase (`"verify"`, `"draft"`, `"sample"`, etc.) within the active Vulkan profile step.
+pub struct PhaseScope {
+    #[cfg(feature = "vulkan")]
+    _inner: inference_vulkan::kit::PhaseScope,
+}
+
+/// Sets the active step sub-phase on this thread until the guard drops (no-op unless built with `vulkan` and profiling).
+pub fn profile_phase(phase: &'static str) -> PhaseScope {
+    #[cfg(feature = "vulkan")]
+    {
+        PhaseScope {
+            _inner: inference_vulkan::kit::profile_phase(phase),
+        }
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = phase;
+        PhaseScope {}
+    }
+}
+
 /// `0..n` as u32 on `device`, made once per device and length: identity slots a kernel indexes by, which a step
 /// would otherwise upload each time (and a captured step replay stale).
 pub fn identity_u32(device: &crate::Device, n: usize) -> Result<Tensor> {

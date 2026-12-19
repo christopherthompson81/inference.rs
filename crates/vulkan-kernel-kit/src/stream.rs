@@ -176,10 +176,12 @@ pub(crate) struct Batch {
     pub(crate) replayed: Vec<(vk::QueryPool, Vec<Profiled>)>,
     // the dispatch count at which the batch next asks whether the GPU is idle
     pub(crate) idle_check_at: usize,
-    // the host read back from the device between the previous submit and this one, while profiling
-    pub(crate) after_read_back: bool,
+    // the host read back from the device between the previous submit and this one, while profiling (with its span label)
+    pub(crate) after_read_back: Option<&'static str>,
     // the profile step it began recording in
     step: u64,
+    // the sub-phase within the step it began recording in (e.g. "verify", "draft", "sample")
+    phase: Option<&'static str>,
     // a replay's start and end timestamps, under the batch-only profile
     stamp: Option<ReplayStamp>,
     // a replay's copy of its captured batches' timestamps, under the per-dispatch profile
@@ -376,6 +378,8 @@ pub(crate) struct Profiled {
     pub(crate) shape: Option<(String, u64)>,
     // why its op turned down a faster kernel for it
     pub(crate) fallback: Option<String>,
+    // active higher-level decline scope `(op, reason)` when this dispatch was recorded
+    pub(crate) decline: Option<(&'static str, String)>,
     // the bytes it reads and writes, as its op estimated them (0: undeclared)
     pub(crate) bytes: u64,
     // of what it reads, the bytes in host memory, over the bus
@@ -582,6 +586,12 @@ pub(crate) fn take_transfers() -> [(u64, u64, u64); 2] {
 /// Counts bytes the host read from device-visible memory, while profiling.
 pub(crate) fn note_read(bytes: usize) {
     READ_BACK.note(bytes);
+    if profile_on() {
+        let label = active_readback_label().unwrap_or("unlabelled");
+        *LAST_READ_BACK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(label);
+    }
     READ_BACK_SINCE_SUBMIT.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -589,9 +599,122 @@ pub(crate) fn note_read(bytes: usize) {
 // turn with what it read (sampling a token, a size it needed), not a starved stream
 static READ_BACK_SINCE_SUBMIT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static LAST_READ_BACK: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
 
-fn take_read_back_since_submit() -> bool {
-    READ_BACK_SINCE_SUBMIT.swap(false, std::sync::atomic::Ordering::Relaxed)
+fn take_read_back_since_submit() -> Option<&'static str> {
+    if !READ_BACK_SINCE_SUBMIT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    if !profile_on() {
+        return Some("unlabelled");
+    }
+    Some(
+        LAST_READ_BACK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .unwrap_or("unlabelled"),
+    )
+}
+
+thread_local! {
+    static READBACK_STACK: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DECLINE_STACK: std::cell::RefCell<Vec<(&'static str, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CURRENT_PHASE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+fn active_readback_label() -> Option<&'static str> {
+    READBACK_STACK.with(|stack| stack.borrow().last().copied())
+}
+
+/// Attributes any GPU readback executed while this guard lives to `label` in the profile's post-readback idle summary.
+pub struct ReadbackSpan {
+    active: bool,
+}
+
+/// Names the host readback site for the profile's `after a read-back` breakdown (no-op unless profiling).
+pub fn readback_span(label: &'static str) -> ReadbackSpan {
+    if profile_on() {
+        READBACK_STACK.with(|stack| stack.borrow_mut().push(label));
+        ReadbackSpan { active: true }
+    } else {
+        ReadbackSpan { active: false }
+    }
+}
+
+impl Drop for ReadbackSpan {
+    fn drop(&mut self) {
+        if self.active {
+            READBACK_STACK.with(|stack| {
+                stack.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+/// Attributes every dispatch recorded on this thread while this guard lives to `(op, reason)` in the profile's
+/// declines summary, whether the declined path ran one fallback kernel or a composite of generic ops.
+pub struct DeclineScope {
+    active: bool,
+}
+
+/// Opens a decline scope on this thread when a backend or model op turns down a native path (no-op unless profiling).
+pub fn decline_scope(op: &'static str, reason: impl FnOnce() -> String) -> DeclineScope {
+    if profile_on() {
+        let reason = reason();
+        DECLINE_STACK.with(|stack| stack.borrow_mut().push((op, reason)));
+        DeclineScope { active: true }
+    } else {
+        DeclineScope { active: false }
+    }
+}
+
+impl Drop for DeclineScope {
+    fn drop(&mut self) {
+        if self.active {
+            DECLINE_STACK.with(|stack| {
+                stack.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+pub(crate) fn current_decline() -> Option<(&'static str, String)> {
+    DECLINE_STACK.with(|stack| stack.borrow().last().cloned())
+}
+
+/// Marks a sub-phase within the current [`profile_step`] (for example `"verify"`, `"draft"`, or `"sample"`).
+pub struct PhaseScope {
+    previous: Option<&'static str>,
+    active: bool,
+}
+
+/// Sets the active step sub-phase on this thread until the returned guard drops (no-op unless profiling).
+pub fn profile_phase(phase: &'static str) -> PhaseScope {
+    if profile_on() {
+        let previous = CURRENT_PHASE.with(|cell| cell.replace(Some(phase)));
+        PhaseScope {
+            previous,
+            active: true,
+        }
+    } else {
+        PhaseScope {
+            previous: None,
+            active: false,
+        }
+    }
+}
+
+impl Drop for PhaseScope {
+    fn drop(&mut self) {
+        if self.active {
+            CURRENT_PHASE.with(|cell| cell.set(self.previous));
+        }
+    }
+}
+
+fn current_phase() -> Option<&'static str> {
+    CURRENT_PHASE.with(std::cell::Cell::get)
 }
 
 /// Set (with [`PROFILE_ENV`]) to a file the profile writes each marked step's kernels to, a JSON line a stream a step:
@@ -862,9 +985,13 @@ pub(crate) struct KernelStats {
     pub(crate) bytes: u64,
     pub(crate) host_bytes: u64,
     pub(crate) waited: u64,
+    // dispatches overlapping an identical preceding `(kernel, shape)` dispatch without a barrier (e.g. gate + up)
+    pub(crate) paired_overlapped: u64,
+    // dispatches whose timings and work are included in `alone` (`waited + paired_overlapped`)
+    pub(crate) alone_count: u64,
     pub(crate) host: f64,
-    // the ns, multiply-adds, bytes, host bytes and traffic of the dispatches that waited: whole times, which rates
-    // read from
+    // the ns, multiply-adds, bytes, host bytes and traffic of the dispatches that waited (or ran in a same-kernel
+    // overlapped pair): whole times, which rates read from
     pub(crate) alone: (f64, u64, u64, u64, u64),
     // workgroups over all its dispatches
     pub(crate) groups: u64,
@@ -875,17 +1002,18 @@ pub(crate) struct KernelStats {
 }
 
 impl KernelStats {
-    // the dispatches that waited on a barrier, alone
+    // the dispatches that waited on a barrier (plus same-kernel overlapped pairs whose combined span is whole)
     fn waited_part(&self) -> KernelStats {
         let (ns, macs, bytes, host_bytes, traffic) = self.alone;
+        let alone_count = self.alone_count.max(self.waited);
         KernelStats {
-            count: self.waited,
+            count: alone_count,
             ns,
             macs,
             bytes,
             host_bytes,
             traffic,
-            waited: self.waited,
+            waited: alone_count,
             ..*self
         }
     }
@@ -996,6 +1124,66 @@ const PLAN_PAST_BOUND: f64 = 1.1;
 const PLAN_FASTER: f64 = 1.2;
 // fusion runs the planner lists, by time a fused dispatch would save
 const FUSION_ROWS: usize = 8;
+// conversion chains (`producer > convert > consumer`) and readback sites the profile prints
+const CONVERSION_ROWS: usize = 8;
+const READBACK_ROWS: usize = 6;
+
+fn is_conversion(kernel: &str) -> bool {
+    kernel.starts_with("convert_") || matches!(kernel, "widen_u8" | "to_u32")
+}
+
+/// Each conversion dispatch in a batch paired with its nearest non-conversion producer and consumer kernels.
+pub(crate) fn conversion_chains(
+    dispatches: &[(&'static str, f64)],
+) -> Vec<((&'static str, &'static str, &'static str), f64)> {
+    let mut chains = Vec::new();
+    for (i, &(kernel, ns)) in dispatches.iter().enumerate() {
+        if !is_conversion(kernel) {
+            continue;
+        }
+        let producer = dispatches[..i]
+            .iter()
+            .rev()
+            .find(|&&(k, _)| !is_conversion(k))
+            .map_or("<start>", |&(k, _)| k);
+        let consumer = dispatches[i + 1..]
+            .iter()
+            .find(|&&(k, _)| !is_conversion(k))
+            .map_or("<end>", |&(k, _)| k);
+        chains.push(((producer, kernel, consumer), ns));
+    }
+    chains
+}
+
+/// Marks which dispatches in a batch belong to a homogeneous self-overlapped unbarriered group (same `(kernel, shape)`
+/// starting at a `waited` dispatch): their combined timestamp span is exact for all members of the group.
+pub(crate) fn self_overlapped_flags(dispatches: &[(&'static str, &str, bool)]) -> Vec<bool> {
+    let mut flags = vec![false; dispatches.len()];
+    let mut i = 0;
+    while i < dispatches.len() {
+        if !dispatches[i].2 {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < dispatches.len() && !dispatches[end].2 {
+            end += 1;
+        }
+        if end - i >= 2 {
+            let (k0, s0, _) = dispatches[i];
+            if dispatches[i + 1..end]
+                .iter()
+                .all(|&(k, s, _)| k == k0 && s == s0)
+            {
+                for flag in &mut flags[i + 1..end] {
+                    *flag = true;
+                }
+            }
+        }
+        i = end;
+    }
+    flags
+}
 // an unlabelled kernel's rows split by its grid, to this prefix and the power of two at or above its workgroups
 const GRID_LABEL: &str = "grid <=";
 // an unlabelled kernel whose grids' times a dispatch differ past this ratio is asked for a shape label
@@ -1044,8 +1232,10 @@ pub(crate) struct PlanRow {
     pub(crate) past: bool,
     // where compute bound: a faster unit for its work, and that unit's rate
     pub(crate) faster: Option<(crate::Unit, f64)>,
-    // its dispatches that did not wait on a barrier, whose marginal times the share was not read from
+    // its dispatches that did not wait on a barrier and overlapped another kernel, excluded from the rate/bound
     pub(crate) overlapped: u64,
+    // its dispatches that overlapped an identical `(kernel, shape)` predecessor (included in the combined rate/bound)
+    pub(crate) paired_overlapped: u64,
     // where its dispatches average fewer workgroups than the device has compute units: that average, the units, and
     // the GPU ns a dispatch in floors (near the floor, launch cost; well past it, each workgroup's own chain)
     pub(crate) small_grid: Option<(f64, u32, f64)>,
@@ -1099,7 +1289,8 @@ pub(crate) fn plan(rows: &[((&'static str, String), KernelStats)], peaks: &Peaks
                 unit: k.unit,
                 ns: all.ns,
                 bound_ns: bound.min(k.ns) / k.ns * all.ns,
-                overlapped: all.count - all.waited,
+                overlapped: all.count.saturating_sub(all.alone_count.max(all.waited)),
+                paired_overlapped: all.paired_overlapped,
                 traffic: (k.traffic > 0 && k.bytes > 0).then(|| {
                     (
                         k.traffic as f64 / k.bytes as f64,
@@ -1135,11 +1326,12 @@ pub(crate) fn plan(rows: &[((&'static str, String), KernelStats)], peaks: &Peaks
     plan
 }
 
-// a step's batches (count, GPU ns start to end) and its kernels and shapes (dispatches, GPU ns), on one stream
+// a step's batches (count, GPU ns start to end), kernels and shapes (dispatches, GPU ns), and optional sub-phases
 #[derive(Default)]
 struct StepTotals {
     batches: (u64, f64),
     kernels: std::collections::HashMap<(&'static str, String), (u64, f64)>,
+    phases: std::collections::BTreeMap<&'static str, (u64, f64)>,
 }
 
 /// Each kernel and shape's dispatch count, GPU time and multiply-adds since the last print.
@@ -1153,6 +1345,12 @@ pub(crate) struct Profile {
     runs: std::collections::HashMap<Vec<&'static str>, (u64, f64, f64)>,
     // each fallback kernel and the reason its op gave: dispatches and GPU ns, since the last print
     fallbacks: std::collections::HashMap<(&'static str, String), (u64, f64)>,
+    // each higher-level decline scope `(op, reason)`: dispatches and GPU ns, since the last print
+    declines: std::collections::HashMap<(&'static str, String), (u64, f64)>,
+    // dtype conversions keyed by `(producer, convert_kernel, consumer)`: dispatches and GPU ns
+    conversions: std::collections::HashMap<(&'static str, &'static str, &'static str), (u64, f64)>,
+    // per-phase GPU ns and batch count when `profile_phase` was active
+    phases: std::collections::BTreeMap<&'static str, (u64, f64)>,
     pub(crate) ns_per_tick: f64,
     // whether a batch's query pool resets from the host
     host_reset: bool,
@@ -1161,8 +1359,9 @@ pub(crate) struct Profile {
     // the last batch's final timestamp, and the gaps from it to the next batch's start: a count and ns per bucket
     last_end: Option<u64>,
     idle: [(u64, f64); IDLE_BUCKETS_US.len() + 1],
-    // of those gaps, the ones before a batch submitted after a read-back: a count and ns
+    // of those gaps, the ones before a batch submitted after a read-back: a count and ns, plus per-label breakdown
     idle_after_read: (u64, f64),
+    idle_after_read_by_label: std::collections::HashMap<&'static str, (u64, f64)>,
     // under PROFILE_STEPS_ENV: this profile's id, and each unwritten step's kernels and shapes (dispatches, GPU ns)
     id: u64,
     steps: std::collections::BTreeMap<u64, StepTotals>,
@@ -1191,13 +1390,23 @@ impl Profile {
             .collect()
     }
 
-    fn add(&mut self, dispatches: &[Profiled], ticks: &[u64], after_read_back: bool, step: u64) {
+    fn add(
+        &mut self,
+        dispatches: &[Profiled],
+        ticks: &[u64],
+        after_read_back: Option<&'static str>,
+        step: u64,
+        phase: Option<&'static str>,
+    ) {
         self.window_step.get_or_insert(current_step());
         if let Some(end) = self.last_end {
             let ns = ticks[0].saturating_sub(end) as f64 * self.ns_per_tick;
-            if after_read_back {
+            if let Some(label) = after_read_back {
                 self.idle_after_read.0 += 1;
                 self.idle_after_read.1 += ns;
+                let entry = self.idle_after_read_by_label.entry(label).or_default();
+                entry.0 += 1;
+                entry.1 += ns;
             }
             let bucket = IDLE_BUCKETS_US
                 .iter()
@@ -1212,15 +1421,39 @@ impl Profile {
             .copied()
             .unwrap_or(ticks[0])
             .saturating_sub(ticks[0]);
-        self.busy.0 += span as f64 * self.ns_per_tick;
+        let span_ns = span as f64 * self.ns_per_tick;
+        self.busy.0 += span_ns;
         self.busy.1 += 1;
-        if steps_on() {
-            let batches = &mut self.steps.entry(step).or_default().batches;
-            batches.0 += 1;
-            batches.1 += span as f64 * self.ns_per_tick;
+        if let Some(phase) = phase {
+            let entry = self.phases.entry(phase).or_default();
+            entry.0 += 1;
+            entry.1 += span_ns;
         }
+        if steps_on() {
+            let step_entry = self.steps.entry(step).or_default();
+            step_entry.batches.0 += 1;
+            step_entry.batches.1 += span_ns;
+            if let Some(phase) = phase {
+                let p = step_entry.phases.entry(phase).or_default();
+                p.0 += dispatches.len() as u64;
+                p.1 += span_ns;
+            }
+        }
+        let resolved: Vec<(String, u64)> = dispatches
+            .iter()
+            .map(|d| d.shape.clone().unwrap_or_else(|| (grid_label(d.groups), 0)))
+            .collect();
+        let overlap_keys: Vec<(&'static str, &str, bool)> = dispatches
+            .iter()
+            .zip(&resolved)
+            .map(|(d, (shape, _))| (d.kernel, shape.as_str(), d.waited))
+            .collect();
+        let self_overlapped = self_overlapped_flags(&overlap_keys);
+        let mut timed_kernels = Vec::with_capacity(dispatches.len());
         for (i, d) in dispatches.iter().enumerate() {
-            let (shape, macs) = d.shape.clone().unwrap_or_else(|| (grid_label(d.groups), 0));
+            let (shape, macs) = resolved[i].clone();
+            let ns = ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
+            timed_kernels.push((d.kernel, ns));
             // a transfer's interval holds what the SMs ran around it (work the profile doesn't time), not the transfer
             #[cfg(feature = "bench")]
             if let Some(context) = &self.context
@@ -1235,10 +1468,14 @@ impl Profile {
                     .entry((d.kernel, reason.clone()))
                     .or_default();
                 fallen.0 += 1;
-                fallen.1 += ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
+                fallen.1 += ns;
+            }
+            if let Some((op, reason)) = &d.decline {
+                let declined = self.declines.entry((*op, reason.clone())).or_default();
+                declined.0 += 1;
+                declined.1 += ns;
             }
             if steps_on() {
-                let ns = ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
                 let stepped = self
                     .steps
                     .entry(step)
@@ -1249,14 +1486,16 @@ impl Profile {
                 stepped.0 += 1;
                 stepped.1 += ns;
             }
+            let paired = self_overlapped[i];
             let entry = self.kernels.entry((d.kernel, shape)).or_default();
             entry.unit = d.unit;
             entry.count += 1;
-            entry.ns += ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
+            entry.ns += ns;
             entry.macs += macs;
             entry.bytes += d.bytes;
             entry.host_bytes += d.host_bytes;
             entry.waited += u64::from(d.waited);
+            entry.paired_overlapped += u64::from(paired);
             entry.host += d.host;
             entry.groups += d.groups;
             entry.traffic += d.traffic;
@@ -1267,27 +1506,29 @@ impl Profile {
             {
                 let waves = d.groups as f64 / f64::from(resident * peaks.compute_units);
                 let whole = waves.ceil();
-                let ns = ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
                 entry.wave_idle += ns * (whole - waves) / whole;
                 entry.resident = Some((resident, limit));
             }
-            if d.waited {
+            if d.waited || paired {
+                entry.alone_count += 1;
                 let alone = &mut entry.alone;
-                alone.0 += ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
+                alone.0 += ns;
                 alone.1 += macs;
                 alone.2 += d.bytes;
                 alone.3 += d.host_bytes;
                 alone.4 += d.traffic;
             }
         }
+        for (chain, ns) in conversion_chains(&timed_kernels) {
+            let entry = self.conversions.entry(chain).or_default();
+            entry.0 += 1;
+            entry.1 += ns;
+        }
         if let Some(peaks) = &self.peaks {
             let timed: Vec<_> = dispatches
                 .iter()
                 .enumerate()
-                .map(|(i, d)| {
-                    let ns = ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.ns_per_tick;
-                    (d.kernel, ns, d.waited)
-                })
+                .map(|(i, d)| (d.kernel, timed_kernels[i].1, d.waited))
                 .collect();
             for (kernels, ns, saved) in fusion_runs(&timed, peaks.floor_ns) {
                 let entry = self.runs.entry(kernels).or_default();
@@ -1328,9 +1569,19 @@ impl Profile {
             .window_step
             .take()
             .map_or(0, |at| current_step().saturating_sub(at));
+        let phases = std::mem::take(&mut self.phases);
         if steps > 0 {
+            let phase_note = if phases.is_empty() {
+                String::new()
+            } else {
+                let parts: Vec<String> = phases
+                    .iter()
+                    .map(|(name, (_, ns))| format!("{name} {:.1} ms", ns / 1e6 / steps as f64))
+                    .collect();
+                format!(" ({})", parts.join(", "))
+            };
             eprintln!(
-                "vulkan profile steps: {steps} marked, {:.1} ms on the GPU and {:.0} dispatches a step",
+                "vulkan profile steps: {steps} marked, {:.1} ms on the GPU and {:.0} dispatches a step{phase_note}",
                 total / 1e6 / steps as f64,
                 dispatches as f64 / steps as f64
             );
@@ -1374,6 +1625,9 @@ impl Profile {
             idle / 1e6,
             buckets.join(", ")
         );
+        for line in readback_idle_lines(std::mem::take(&mut self.idle_after_read_by_label)) {
+            eprintln!("    {line}");
+        }
         let (download, upload) = self
             .peaks
             .as_ref()
@@ -1414,6 +1668,12 @@ impl Profile {
         for line in fallback_lines(std::mem::take(&mut self.fallbacks), total) {
             eprintln!("  {line}");
         }
+        for line in decline_lines(std::mem::take(&mut self.declines), total, steps) {
+            eprintln!("  {line}");
+        }
+        for line in conversion_lines(std::mem::take(&mut self.conversions), total, steps) {
+            eprintln!("  {line}");
+        }
         if let Some(peaks) = &self.peaks {
             print_plan(&plan(&rows, peaks), total, peaks);
             let mut runs: Vec<_> = self.runs.drain().collect();
@@ -1432,12 +1692,20 @@ impl Profile {
                 count,
                 ns,
                 waited,
+                paired_overlapped,
+                alone_count,
                 host,
                 alone,
                 groups,
                 ..
             } = k;
-            let rate = rate_note(count, waited, alone.0, alone.1);
+            let rate = rate_note(
+                count,
+                alone_count.max(waited),
+                paired_overlapped,
+                alone.0,
+                alone.1,
+            );
             eprintln!(
                 "  {name:<22} {shape:<36} {count:>8} dispatches {:>9.1} ms {:>8.1} us each, {waited} waited, \
                      {:.1} us of host time since the dispatch before, {:.0} workgroups each{rate}",
@@ -1463,9 +1731,19 @@ fn step_line(step: u64, stream: u64, totals: StepTotals) -> String {
             format!("[{},{},{n},{ns:.0}]", json_string(name), json_string(shape))
         })
         .collect();
+    let phase_field = if totals.phases.is_empty() {
+        String::new()
+    } else {
+        let parts: Vec<String> = totals
+            .phases
+            .into_iter()
+            .map(|(name, (n, ns))| format!("{}:[{n},{ns:.0}]", json_string(name)))
+            .collect();
+        format!(",\"phases\":{{{}}}", parts.join(","))
+    };
     format!(
         "{{\"step\":{step},\"stream\":{stream},\"batches\":{},\"busy_ns\":{:.0},\"gpu_ns\":{ns:.0},\
-         \"dispatches\":{count},\"kernels\":[{}]}}",
+         \"dispatches\":{count},\"kernels\":[{}]{phase_field}}}",
         totals.batches.0,
         totals.batches.1,
         kernels.join(",")
@@ -1536,6 +1814,90 @@ fn fallback_lines(
     lines
 }
 
+// dispatches recorded inside higher-level `decline_scope` regions, totalled by `(op, reason)`
+fn decline_lines(
+    declines: std::collections::HashMap<(&'static str, String), (u64, f64)>,
+    total_ns: f64,
+    steps: u64,
+) -> Vec<String> {
+    if declines.is_empty() {
+        return Vec::new();
+    }
+    let mut rows: Vec<_> = declines.into_iter().collect();
+    rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    let ns: f64 = rows.iter().map(|r| r.1.1).sum();
+    let count: u64 = rows.iter().map(|r| r.1.0).sum();
+    let per_step = if steps > 0 {
+        format!(", {:.1} dispatches/step", count as f64 / steps as f64)
+    } else {
+        String::new()
+    };
+    let mut lines = vec![format!(
+        "declines: {:.1} ms ({:.1}% of the GPU time, {count} dispatches{per_step})",
+        ns / 1e6,
+        100.0 * ns / total_ns.max(1.0)
+    )];
+    lines.extend(rows.into_iter().map(|((op, reason), (count, ns))| {
+        format!("  {op:<22} {count:>8}x {:>8.1} ms: {reason}", ns / 1e6)
+    }));
+    lines
+}
+
+// dtype conversion dispatches keyed by `producer > convert > consumer`
+fn conversion_lines(
+    conversions: std::collections::HashMap<(&'static str, &'static str, &'static str), (u64, f64)>,
+    total_ns: f64,
+    steps: u64,
+) -> Vec<String> {
+    if conversions.is_empty() {
+        return Vec::new();
+    }
+    let mut rows: Vec<_> = conversions.into_iter().collect();
+    rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    let ns: f64 = rows.iter().map(|r| r.1.1).sum();
+    let count: u64 = rows.iter().map(|r| r.1.0).sum();
+    let per_step = if steps > 0 {
+        format!(", {:.1} a step", count as f64 / steps as f64)
+    } else {
+        String::new()
+    };
+    let mut lines = vec![format!(
+        "conversions: {:.1} ms ({:.1}% of the GPU time, {count} dispatches{per_step})",
+        ns / 1e6,
+        100.0 * ns / total_ns.max(1.0)
+    )];
+    lines.extend(rows.into_iter().take(CONVERSION_ROWS).map(
+        |((producer, convert, consumer), (count, ns))| {
+            format!(
+                "  {count:>8}x {:>8.1} ms: {producer} > {convert} > {consumer}",
+                ns / 1e6
+            )
+        },
+    ));
+    lines
+}
+
+// per-site breakdown of post-readback host stalls when at least one `readback_span` label was active
+fn readback_idle_lines(
+    by_label: std::collections::HashMap<&'static str, (u64, f64)>,
+) -> Vec<String> {
+    if by_label.is_empty() || (by_label.len() == 1 && by_label.contains_key("unlabelled")) {
+        return Vec::new();
+    }
+    let mut rows: Vec<_> = by_label.into_iter().collect();
+    rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    rows.into_iter()
+        .take(READBACK_ROWS)
+        .map(|(label, (count, ns))| {
+            format!(
+                "readback {label:<24} {count:>6}x {:>7.1} ms ({:.0} us each)",
+                ns / 1e6,
+                ns / 1e3 / count as f64
+            )
+        })
+        .collect()
+}
+
 // the planner's rows: what each loses against its bound, and the share of the window's GPU time that is
 fn print_plan(plan: &[PlanRow], total_ns: f64, peaks: &Peaks) {
     let lost: f64 = plan.iter().map(|r| r.ns - r.bound_ns).sum();
@@ -1599,24 +1961,27 @@ fn plan_line(row: &PlanRow, total_ns: f64) -> String {
             "; read from the dispatches that waited ({} overlapped)",
             row.overlapped
         ));
+    } else if row.paired_overlapped > 0 {
+        line.push_str(&format!(" ({} paired overlapped)", row.paired_overlapped));
     }
     line
 }
 
-// a row's rate from the dispatches that waited on a barrier (`ns` and `macs` theirs): one that did not may run beside
-// its predecessor, and its time (the advance of the stream's end) is then only what it added, so a rate from it reads
-// past the device's peak
-fn rate_note(count: u64, waited: u64, ns: f64, macs: u64) -> String {
+// a row's rate from the dispatches whose times are whole (`alone`: waited dispatches plus same-kernel overlapped
+// pairs whose combined timestamp span matches their combined work)
+fn rate_note(count: u64, alone: u64, paired_overlapped: u64, ns: f64, macs: u64) -> String {
     if macs == 0 {
         return String::new();
     }
-    if waited == 0 {
+    if alone == 0 {
         return format!(" ({count} overlapped: marginal time, no rate)");
     }
     // two operations a multiply-add
     let rate = format!(" {:>6.1} TFLOPS", 2.0 * macs as f64 / ns / 1e3);
-    if waited < count {
-        format!("{rate} (of the {waited} that waited)")
+    if alone < count {
+        format!("{rate} (of the {alone} that waited)")
+    } else if paired_overlapped > 0 {
+        format!("{rate} ({paired_overlapped} paired overlapped)")
     } else {
         rate
     }
@@ -1726,8 +2091,9 @@ impl Stream {
                 replay: false,
                 replayed: Vec::new(),
                 idle_check_at: DISPATCHES_WHEN_IDLE,
-                after_read_back: false,
+                after_read_back: None,
                 step: current_step(),
+                phase: current_phase(),
                 stamp: None,
                 copy: None,
             });
@@ -1842,6 +2208,7 @@ impl Stream {
             idle_check_at: DISPATCHES_WHEN_IDLE,
             after_read_back: take_read_back_since_submit(),
             step: current_step(),
+            phase: current_phase(),
             stamp,
             copy,
         });
@@ -1989,7 +2356,7 @@ impl Stream {
                     )?;
                 }
                 if let Some(profile) = profile.as_deref_mut() {
-                    profile.add(&[], &ticks, batch.after_read_back, batch.step);
+                    profile.add(&[], &ticks, batch.after_read_back, batch.step, batch.phase);
                 }
                 self.stamps.push(stamp);
             }
@@ -2010,14 +2377,26 @@ impl Stream {
                     )?;
                     device.destroy_query_pool(pool, None);
                 }
-                profile.add(&batch.profiled, &ticks, batch.after_read_back, batch.step);
+                profile.add(
+                    &batch.profiled,
+                    &ticks,
+                    batch.after_read_back,
+                    batch.step,
+                    batch.phase,
+                );
             }
             if let Some(copy) = batch.copy.take() {
                 if let Some(profile) = profile.as_deref_mut() {
                     let mut at = 0;
                     for (i, (_, profiled)) in batch.replayed.iter().enumerate() {
                         let ticks = &copy.ticks(at + profiled.len() + 1)[at..];
-                        profile.add(profiled, ticks, i == 0 && batch.after_read_back, batch.step);
+                        profile.add(
+                            profiled,
+                            ticks,
+                            if i == 0 { batch.after_read_back } else { None },
+                            batch.step,
+                            batch.phase,
+                        );
                         at += profiled.len() + 1;
                     }
                 }
@@ -2396,16 +2775,20 @@ mod tests {
     fn a_rate_reads_from_the_dispatches_that_waited() {
         const MACS: u64 = 1_000_000_000;
         const NS: f64 = 1e6;
-        assert_eq!(rate_note(4, 4, NS, MACS), "    2.0 TFLOPS");
+        assert_eq!(rate_note(4, 4, 0, NS, MACS), "    2.0 TFLOPS");
         assert_eq!(
-            rate_note(4, 1, NS, MACS),
+            rate_note(4, 4, 2, NS, MACS),
+            "    2.0 TFLOPS (2 paired overlapped)"
+        );
+        assert_eq!(
+            rate_note(4, 1, 0, NS, MACS),
             "    2.0 TFLOPS (of the 1 that waited)"
         );
         assert_eq!(
-            rate_note(4, 0, 0.0, MACS),
+            rate_note(4, 0, 0, 0.0, MACS),
             " (4 overlapped: marginal time, no rate)"
         );
-        assert_eq!(rate_note(4, 0, NS, 0), "");
+        assert_eq!(rate_note(4, 0, 0, NS, 0), "");
     }
 
     // reads share, a read or write of what was written waits, a write of what was read waits, and a
@@ -2502,5 +2885,76 @@ mod tests {
             "{lines:?}"
         );
         assert!(super::fallback_lines(Default::default(), 1.0).is_empty());
+    }
+
+    #[test]
+    fn declines_and_conversions_and_readbacks_summarize_cleanly() {
+        let mut declines = std::collections::HashMap::new();
+        declines.insert(
+            ("gdn_recurrence", "bf16 declined".to_string()),
+            (10u64, 5e6),
+        );
+        declines.insert(("dflash", "eager context".to_string()), (2u64, 15e6));
+        let lines = super::decline_lines(declines, 100e6, 2);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0]
+                .contains("20.0 ms (20.0% of the GPU time, 12 dispatches, 6.0 dispatches/step)"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("dflash") && lines[1].ends_with("eager context"),
+            "{lines:?}"
+        );
+
+        let chains = super::conversion_chains(&[
+            ("rms_norm", 5.0),
+            ("convert_bf16", 2.0),
+            ("quantize_q8_1", 3.0),
+            ("convert_f16", 4.0),
+        ]);
+        assert_eq!(
+            chains,
+            vec![
+                (("rms_norm", "convert_bf16", "quantize_q8_1"), 2.0),
+                (("quantize_q8_1", "convert_f16", "<end>"), 4.0),
+            ]
+        );
+        let mut convs = std::collections::HashMap::new();
+        for (k, ns) in chains {
+            let e = convs.entry(k).or_insert((0u64, 0.0));
+            e.0 += 1;
+            e.1 += ns * 1e6;
+        }
+        let conv_lines = super::conversion_lines(convs, 60e6, 2);
+        assert!(
+            conv_lines[0].contains("6.0 ms (10.0% of the GPU time, 2 dispatches, 1.0 a step)"),
+            "{conv_lines:?}"
+        );
+        assert!(
+            conv_lines[1].contains("quantize_q8_1 > convert_f16 > <end>"),
+            "{conv_lines:?}"
+        );
+
+        let mut rb = std::collections::HashMap::new();
+        rb.insert("unlabelled", (1u64, 1e6));
+        assert!(super::readback_idle_lines(rb.clone()).is_empty());
+        rb.insert("dflash_topk", (4u64, 8e6));
+        let rb_lines = super::readback_idle_lines(rb);
+        assert_eq!(rb_lines.len(), 2);
+        assert!(rb_lines[0].contains("dflash_topk"), "{rb_lines:?}");
+    }
+
+    #[test]
+    fn self_overlapped_pairs_combine_into_whole_rate() {
+        // gate + up of the same kernel/shape without a barrier between them are paired overlapped;
+        // a heterogeneous unbarriered follower is NOT paired overlapped
+        let flags = super::self_overlapped_flags(&[
+            ("mul_mvq_tc_q4_k", "m=19968 n=8 k=6656", true),
+            ("mul_mvq_tc_q4_k", "m=19968 n=8 k=6656", false),
+            ("mul_mvq_tc_q4_k", "m=4096 n=8 k=6656", true),
+            ("copy_b32", "n=1024", false),
+        ]);
+        assert_eq!(flags, [false, true, false, false]);
     }
 }

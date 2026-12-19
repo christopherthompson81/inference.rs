@@ -33,7 +33,7 @@ pub use bench::{
     MatrixPeak, Replayed, Replaying, Roofline, SLANGC_ENV, Sample, ShapeCheck, Skipped, Target,
     WorkBound, compile, compile_for,
 };
-pub use count::{DispatchCount, count_dispatches};
+pub use count::{DISPATCH_REPORT_ENV, DispatchCount, count_dispatches, untouched_pipelines};
 #[cfg(feature = "bench")]
 pub use counters::{COUNTERS_ENV, Counters, NVPERF_CACHE_DIR, NVPERF_ENV, PROFILE_COUNTERS_ENV};
 pub use device::{
@@ -63,8 +63,9 @@ pub use record::{
 pub use resident::UnitLimits;
 pub use stats::{Executable, Statistic, StatisticsReport, pipeline_statistics};
 pub use stream::{
-    DISPATCHES_PER_SUBMIT, Footprint, HOST_PHASES_ENV, HostSpan, LABELS_ENV, PROFILE_ENV,
-    PROFILE_STEPS_ENV, Peaks, Retained, WORK_PER_SUBMIT, host_span, profile_step,
+    DISPATCHES_PER_SUBMIT, DeclineScope, Footprint, HOST_PHASES_ENV, HostSpan, LABELS_ENV,
+    PROFILE_ENV, PROFILE_STEPS_ENV, Peaks, PhaseScope, ReadbackSpan, Retained, WORK_PER_SUBMIT,
+    decline_scope, host_span, profile_phase, profile_step, readback_span,
 };
 #[cfg(feature = "bench")]
 pub use telemetry::{GpuState, Telemetry};

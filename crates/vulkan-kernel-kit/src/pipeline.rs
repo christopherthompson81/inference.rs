@@ -535,6 +535,7 @@ impl Pipeline {
             );
             device.destroy_shader_module(module, None);
             let pipeline = created.map_err(|(_, err)| err)?[0];
+            crate::count::note_built(name);
             // a driver that will not report them leaves the pipeline without
             let statistics: Option<std::sync::Arc<[crate::Executable]>> = props
                 .and_then(|props| crate::stats::executables(props, pipeline).ok())
