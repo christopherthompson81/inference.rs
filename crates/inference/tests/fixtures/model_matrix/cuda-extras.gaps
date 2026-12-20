@@ -11,4 +11,3 @@ gguf_llama_nvfp4 f32 off
 gguf_llama_nvfp4 bf16 off
 gguf_llama_nvfp4 f16 off
 inkling2 bf16 off
-inkling2 f16 error

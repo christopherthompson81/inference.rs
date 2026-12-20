@@ -1,6 +1,6 @@
 //! Inkling 2's per-slot elementwise chains, each one launch (see `kernels/cuda/inkling.cu`): the rows' L2 clip, unit
-//! RMS, the depth mix and the short causal convolution with its state. Each takes f32 or bf16 and returns f32, or
-//! `None` off CUDA or for a layout it does not take.
+//! RMS, the depth mix and the short causal convolution with its state. Each takes f32, bf16, or f16 and returns f32
+//! (or the requested dtype), or `None` off CUDA or for a layout it does not take.
 
 use inference_tensor::backend::BackendStorage;
 use inference_tensor::cuda_backend::CudaStorage;
@@ -12,6 +12,7 @@ use inference_tensor::{DType, Device, Layout, Result, Shape, Storage, Tensor};
 // the kernels' dtype codes
 const F32_CODE: i32 = 0;
 const BF16_CODE: i32 = 1;
+const F16_CODE: i32 = 2;
 // no kernel takes U8 as an element type
 const NO_DTYPE_CODE: i32 = -1;
 // the kernel's bounds: states and queries a mix takes
@@ -38,8 +39,17 @@ fn i64_of(v: usize) -> Result<i64> {
     i64::try_from(v).map_err(inference_tensor::Error::wrap)
 }
 
+fn dtype_code(dtype: DType) -> Option<i32> {
+    match dtype {
+        DType::F32 => Some(F32_CODE),
+        DType::BF16 => Some(BF16_CODE),
+        DType::F16 => Some(F16_CODE),
+        _ => None,
+    }
+}
+
 fn takes(x: &Tensor) -> bool {
-    x.device().is_cuda() && matches!(x.dtype(), DType::F32 | DType::BF16)
+    x.device().is_cuda() && dtype_code(x.dtype()).is_some()
 }
 
 // a tensor's first element on the device, its dtype code, and the guard to hold until the launch is queued
@@ -61,6 +71,10 @@ fn device_ptr<'a>(
             let (p, g) = s.as_cuda_slice::<half::bf16>()?.device_ptr(stream);
             (p + offset * 2, BF16_CODE, g)
         }
+        DType::F16 => {
+            let (p, g) = s.as_cuda_slice::<half::f16>()?.device_ptr(stream);
+            (p + offset * 2, F16_CODE, g)
+        }
         // indices and slots, which no kernel takes as an element type either
         DType::U32 => {
             let (p, g) = s.as_cuda_slice::<u32>()?.device_ptr(stream);
@@ -75,7 +89,7 @@ fn device_ptr<'a>(
             let (p, g) = s.as_cuda_slice::<u8>()?.device_ptr(stream);
             (p + offset, NO_DTYPE_CODE, g)
         }
-        dtype => inference_tensor::bail!("Inkling kernels take f32 or bf16, not {dtype:?}"),
+        dtype => inference_tensor::bail!("Inkling kernels take f32, bf16 or f16, not {dtype:?}"),
     })
 }
 
@@ -208,7 +222,7 @@ pub fn depth_mix(
         || queries.dim(1)? != hidden
         || n_states > MAX_STATES
         || q_count > MAX_QUERIES
-        || !matches!(out_dtype, DType::F32 | DType::BF16)
+        || dtype_code(out_dtype).is_none()
         || blocks.is_some_and(|blocks| {
             blocks.dtype() != current.dtype()
                 || blocks.dims() != [n_blocks, b, t, hidden]
@@ -278,10 +292,10 @@ pub fn depth_mix(
             ))
         }};
     }
-    Ok(Some(if out_dtype == DType::F32 {
-        run!(f32, F32_CODE)
-    } else {
-        run!(half::bf16, BF16_CODE)
+    Ok(Some(match out_dtype {
+        DType::F32 => run!(f32, F32_CODE),
+        DType::BF16 => run!(half::bf16, BF16_CODE),
+        _ => run!(half::f16, F16_CODE),
     }))
 }
 
@@ -379,10 +393,10 @@ pub fn short_conv(
             ))
         }};
     }
-    let out = if out_like_x && x_dtype == BF16_CODE {
-        run!(half::bf16)
-    } else {
-        run!(f32)
+    let out = match (out_like_x, x_dtype) {
+        (true, BF16_CODE) => run!(half::bf16),
+        (true, F16_CODE) => run!(half::f16),
+        _ => run!(f32),
     };
     Ok(Some((
         out,
@@ -441,10 +455,8 @@ pub fn attention_rows(op: &AttentionRows<'_>) -> Result<Option<[Tensor; 5]>> {
     let Device::Cuda(dev) = op.q.device() else {
         return Ok(None);
     };
-    let kv_code = match op.kv_dtype {
-        DType::F32 => F32_CODE,
-        DType::BF16 => BF16_CODE,
-        _ => return Ok(None),
+    let Some(kv_code) = dtype_code(op.kv_dtype) else {
+        return Ok(None);
     };
     let inputs = [op.q, op.r, op.k, op.v, op.sinks];
     if !inputs.iter().all(|x| takes(x))
@@ -463,10 +475,10 @@ pub fn attention_rows(op: &AttentionRows<'_>) -> Result<Option<[Tensor; 5]>> {
     }
     let stream = dev.cuda_stream();
     let alloc = |n: usize, code: i32| -> Result<Tensor> {
-        let dtype = if code == F32_CODE {
-            DType::F32
-        } else {
-            DType::BF16
+        let dtype = match code {
+            F32_CODE => DType::F32,
+            BF16_CODE => DType::BF16,
+            _ => DType::F16,
         };
         // SAFETY: the kernel writes every element
         unsafe { Tensor::empty(n, dtype, op.q.device()) }
@@ -959,10 +971,10 @@ pub fn short_conv_pool(op: &ShortConvPool<'_>) -> Result<Option<Tensor>> {
             ))
         }};
     }
-    Ok(Some(if op.out_like_x && x_dtype == BF16_CODE {
-        run!(half::bf16)
-    } else {
-        run!(f32)
+    Ok(Some(match (op.out_like_x, x_dtype) {
+        (true, BF16_CODE) => run!(half::bf16),
+        (true, F16_CODE) => run!(half::f16),
+        _ => run!(f32),
     }))
 }
 
@@ -1089,10 +1101,10 @@ pub fn controller(
             ))
         }};
     }
-    Ok(Some(if dtype == F32_CODE {
-        run!(f32)
-    } else {
-        run!(half::bf16)
+    Ok(Some(match dtype {
+        F32_CODE => run!(f32),
+        BF16_CODE => run!(half::bf16),
+        _ => run!(half::f16),
     }))
 }
 
@@ -1164,10 +1176,10 @@ pub fn controller_out(
             ))
         }};
     }
-    Ok(Some(if dtype == F32_CODE {
-        run!(f32)
-    } else {
-        run!(half::bf16)
+    Ok(Some(match dtype {
+        F32_CODE => run!(f32),
+        BF16_CODE => run!(half::bf16),
+        _ => run!(half::f16),
     }))
 }
 
@@ -1242,14 +1254,14 @@ pub fn softcap_silu_mul(a: &Tensor, b: &Tensor, gate: f32, up: f32) -> Result<Op
             ))
         }};
     }
-    Ok(Some(if dtype == F32_CODE {
-        run!(f32)
-    } else {
-        run!(half::bf16)
+    Ok(Some(match dtype {
+        F32_CODE => run!(f32),
+        BF16_CODE => run!(half::bf16),
+        _ => run!(half::f16),
     }))
 }
 
-/// `x` (f32) times `sigmoid(gate)` (f32 or bf16, `x`'s shape), in `out_dtype` (f32 or bf16).
+/// `x` (f32) times `sigmoid(gate)` (f32, bf16, or f16, `x`'s shape), in `out_dtype` (f32, bf16, or f16).
 pub fn sigmoid_gate(x: &Tensor, gate: &Tensor, out_dtype: DType) -> Result<Option<Tensor>> {
     let Device::Cuda(dev) = x.device() else {
         return Ok(None);
@@ -1257,7 +1269,7 @@ pub fn sigmoid_gate(x: &Tensor, gate: &Tensor, out_dtype: DType) -> Result<Optio
     if x.dtype() != DType::F32
         || !takes(gate)
         || gate.shape() != x.shape()
-        || !matches!(out_dtype, DType::F32 | DType::BF16)
+        || dtype_code(out_dtype).is_none()
     {
         return Ok(None);
     }
@@ -1297,10 +1309,10 @@ pub fn sigmoid_gate(x: &Tensor, gate: &Tensor, out_dtype: DType) -> Result<Optio
             ))
         }};
     }
-    Ok(Some(if out_dtype == DType::F32 {
-        run!(f32, F32_CODE)
-    } else {
-        run!(half::bf16, BF16_CODE)
+    Ok(Some(match out_dtype {
+        DType::F32 => run!(f32, F32_CODE),
+        DType::BF16 => run!(half::bf16, BF16_CODE),
+        _ => run!(half::f16, F16_CODE),
     }))
 }
 
@@ -1327,6 +1339,9 @@ pub fn conv_rollback(slots: &[ConvRollbackSlot<'_>], keep: &[i32]) -> Result<boo
     let (b, t, c) = first.inputs.dims3()?;
     let hist = first.state.dim(2)?;
     let inputs_dtype = first.inputs.dtype();
+    let Some(inputs_code) = dtype_code(inputs_dtype) else {
+        return Ok(false);
+    };
     let fits = |s: &ConvRollbackSlot<'_>| -> Result<bool> {
         Ok(s.pool.dtype() == DType::F32
             && s.pool.is_contiguous()
@@ -1338,7 +1353,6 @@ pub fn conv_rollback(slots: &[ConvRollbackSlot<'_>], keep: &[i32]) -> Result<boo
             && s.state.is_contiguous()
             && s.state.dims3()? == (b, c, hist)
             && s.inputs.dtype() == inputs_dtype
-            && matches!(inputs_dtype, DType::F32 | DType::BF16)
             && s.inputs.is_contiguous()
             && s.inputs.dims3()? == (b, t, c))
     };
@@ -1376,6 +1390,10 @@ pub fn conv_rollback(slots: &[ConvRollbackSlot<'_>], keep: &[i32]) -> Result<boo
                     let (p, g) = cuda.as_cuda_slice::<half::bf16>()?.device_ptr(&stream);
                     (p + layout.start_offset() as u64 * 2, g)
                 }
+                DType::F16 => {
+                    let (p, g) = cuda.as_cuda_slice::<half::f16>()?.device_ptr(&stream);
+                    (p + layout.start_offset() as u64 * 2, g)
+                }
                 _ => return Ok(false),
             };
             table.push(ptr);
@@ -1401,7 +1419,7 @@ pub fn conv_rollback(slots: &[ConvRollbackSlot<'_>], keep: &[i32]) -> Result<boo
                 i32_of(t)?,
                 i32_of(c)?,
                 i32_of(hist)?,
-                i32::from(inputs_dtype == DType::BF16),
+                inputs_code,
                 stream.cu_stream() as i64,
             )
         },
@@ -1617,84 +1635,86 @@ mod tests {
         };
         let host_slots = [3u32, PAD, 1];
         let b = host_slots.len();
-        for (t, with_taps) in [(1, false), (1, true), (4, true)] {
-            let pool = Tensor::randn(0f32, 1f32, (POOL_ROWS, POOL_C, HIST), &cuda)?;
-            let x = Tensor::randn(0f32, 1f32, (b, t, C), &cuda)?.to_dtype(DType::BF16)?;
-            let weight = Tensor::randn(0f32, 0.5f32, (C, WIDTH), &cuda)?;
-            let taps = Tensor::randn(0f32, 0.5f32, (b, t, HEADS, WIDTH), &cuda)?;
-            let taps = with_taps.then_some((&taps, HEADS));
-            let state = Tensor::stack(
-                &host_slots
-                    .iter()
-                    .map(|&s| match s {
-                        PAD => Tensor::zeros((C, HIST), DType::F32, &cuda),
-                        s => pool.get(s as usize)?.narrow(0, OFF, C),
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-                0,
-            )?;
-            let (expected, new_state) =
-                super::short_conv(&x, &state, &weight, taps, true)?.expect("the rows kernel");
-            let in_place = pool.copy()?;
-            let before = Tensor::zeros((b, POOL_C, HIST), DType::F32, &cuda)?;
-            let stash = Tensor::zeros((b, t, POOL_C), DType::BF16, &cuda)?;
-            let out = super::short_conv_pool(&super::ShortConvPool {
-                x: &x,
-                pool: &in_place,
-                slots: &Tensor::new(&host_slots, &cuda)?,
-                channel_off: OFF,
-                weight: &weight,
-                taps,
-                out_like_x: true,
-                before: Some(&before),
-                stash: Some(&stash),
-            })?
-            .expect("the pool kernel");
-            let max = |a: &Tensor, e: &Tensor| -> Result<f32> {
-                (a.to_dtype(DType::F32)? - e.to_dtype(DType::F32)?)?
-                    .abs()?
-                    .max_all()?
-                    .to_scalar::<f32>()
-            };
-            let label = format!("t {t} taps {with_taps}");
-            assert!(max(&out, &expected)? < TOLERANCE, "{label}: out");
-            assert_eq!(max(&stash.narrow(2, OFF, C)?, &x)?, 0.0, "{label}: stash");
-            for (bi, &s) in host_slots.iter().enumerate() {
-                if s == PAD {
-                    continue;
-                }
-                let row = in_place.get(s as usize)?;
-                assert!(
-                    max(&row.narrow(0, OFF, C)?, &new_state.get(bi)?)? < TOLERANCE,
-                    "{label}: state"
-                );
-                assert_eq!(
-                    max(&before.get(bi)?.narrow(0, OFF, C)?, &state.get(bi)?)?,
-                    0.0,
-                    "{label}: before"
-                );
-                let others = |p: &Tensor| -> Result<Tensor> {
-                    Tensor::cat(
-                        &[
-                            p.narrow(0, 0, OFF)?,
-                            p.narrow(0, OFF + C, POOL_C - OFF - C)?,
-                        ],
-                        0,
-                    )
+        for dtype in [DType::BF16, DType::F16] {
+            for (t, with_taps) in [(1, false), (1, true), (4, true)] {
+                let pool = Tensor::randn(0f32, 1f32, (POOL_ROWS, POOL_C, HIST), &cuda)?;
+                let x = Tensor::randn(0f32, 1f32, (b, t, C), &cuda)?.to_dtype(dtype)?;
+                let weight = Tensor::randn(0f32, 0.5f32, (C, WIDTH), &cuda)?;
+                let taps = Tensor::randn(0f32, 0.5f32, (b, t, HEADS, WIDTH), &cuda)?;
+                let taps = with_taps.then_some((&taps, HEADS));
+                let state = Tensor::stack(
+                    &host_slots
+                        .iter()
+                        .map(|&s| match s {
+                            PAD => Tensor::zeros((C, HIST), DType::F32, &cuda),
+                            s => pool.get(s as usize)?.narrow(0, OFF, C),
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    0,
+                )?;
+                let (expected, new_state) =
+                    super::short_conv(&x, &state, &weight, taps, true)?.expect("the rows kernel");
+                let in_place = pool.copy()?;
+                let before = Tensor::zeros((b, POOL_C, HIST), DType::F32, &cuda)?;
+                let stash = Tensor::zeros((b, t, POOL_C), dtype, &cuda)?;
+                let out = super::short_conv_pool(&super::ShortConvPool {
+                    x: &x,
+                    pool: &in_place,
+                    slots: &Tensor::new(&host_slots, &cuda)?,
+                    channel_off: OFF,
+                    weight: &weight,
+                    taps,
+                    out_like_x: true,
+                    before: Some(&before),
+                    stash: Some(&stash),
+                })?
+                .expect("the pool kernel");
+                let max = |a: &Tensor, e: &Tensor| -> Result<f32> {
+                    (a.to_dtype(DType::F32)? - e.to_dtype(DType::F32)?)?
+                        .abs()?
+                        .max_all()?
+                        .to_scalar::<f32>()
                 };
-                assert_eq!(
-                    max(&others(&row)?, &others(&pool.get(s as usize)?)?)?,
-                    0.0,
-                    "{label}: others"
-                );
-            }
-            let untouched = [0usize, 2, 4];
-            for r in untouched {
-                assert_eq!(
-                    max(&in_place.get(r)?, &pool.get(r)?)?,
-                    0.0,
-                    "{label}: row {r}"
-                );
+                let label = format!("{dtype:?} t {t} taps {with_taps}");
+                assert!(max(&out, &expected)? < TOLERANCE, "{label}: out");
+                assert_eq!(max(&stash.narrow(2, OFF, C)?, &x)?, 0.0, "{label}: stash");
+                for (bi, &s) in host_slots.iter().enumerate() {
+                    if s == PAD {
+                        continue;
+                    }
+                    let row = in_place.get(s as usize)?;
+                    assert!(
+                        max(&row.narrow(0, OFF, C)?, &new_state.get(bi)?)? < TOLERANCE,
+                        "{label}: state"
+                    );
+                    assert_eq!(
+                        max(&before.get(bi)?.narrow(0, OFF, C)?, &state.get(bi)?)?,
+                        0.0,
+                        "{label}: before"
+                    );
+                    let others = |p: &Tensor| -> Result<Tensor> {
+                        Tensor::cat(
+                            &[
+                                p.narrow(0, 0, OFF)?,
+                                p.narrow(0, OFF + C, POOL_C - OFF - C)?,
+                            ],
+                            0,
+                        )
+                    };
+                    assert_eq!(
+                        max(&others(&row)?, &others(&pool.get(s as usize)?)?)?,
+                        0.0,
+                        "{label}: others"
+                    );
+                }
+                let untouched = [0usize, 2, 4];
+                for r in untouched {
+                    assert_eq!(
+                        max(&in_place.get(r)?, &pool.get(r)?)?,
+                        0.0,
+                        "{label}: row {r}"
+                    );
+                }
             }
         }
         Ok(())
@@ -1711,39 +1731,41 @@ mod tests {
         let Ok(cuda) = Device::new_cuda(0) else {
             return Ok(());
         };
-        let state = Tensor::randn(0f32, 1f32, (B, C, HIST), &cuda)?;
-        let inputs = Tensor::randn(0f32, 1f32, (B, T, C), &cuda)?.to_dtype(DType::BF16)?;
-        let rows = Tensor::new(&[4u32, 0, 2], &cuda)?;
-        let keep = [1i32, -1, 3];
-        let window = Tensor::cat(&[&state.transpose(1, 2)?, &inputs.to_dtype(DType::F32)?], 1)?;
-        let mut pools = Vec::new();
-        for stash in [inputs.clone(), inputs.to_dtype(DType::F32)?] {
-            let pool = Tensor::zeros((POOL_ROWS, C, HIST), DType::F32, &cuda)?;
-            let slot = super::ConvRollbackSlot {
-                pool: &pool,
-                rows: &rows,
-                state: &state,
-                inputs: &stash,
-            };
-            assert!(super::conv_rollback(&[slot], &keep)?);
-            pools.push(pool.to_device(&Device::Cpu)?);
-        }
-        for (bi, (&row, &kept)) in [4usize, 0, 2].iter().zip(&keep).enumerate() {
-            let expected = if kept < 0 {
-                Tensor::zeros((C, HIST), DType::F32, &Device::Cpu)?
-            } else {
-                window
-                    .get(bi)?
-                    .narrow(0, kept as usize, HIST)?
-                    .t()?
-                    .to_device(&Device::Cpu)?
-            };
-            for pool in &pools {
-                let error = (pool.get(row)? - &expected)?
-                    .abs()?
-                    .max_all()?
-                    .to_scalar::<f32>()?;
-                assert!(error == 0.0, "row {bi}: error {error}");
+        for dtype in [DType::BF16, DType::F16] {
+            let state = Tensor::randn(0f32, 1f32, (B, C, HIST), &cuda)?;
+            let inputs = Tensor::randn(0f32, 1f32, (B, T, C), &cuda)?.to_dtype(dtype)?;
+            let rows = Tensor::new(&[4u32, 0, 2], &cuda)?;
+            let keep = [1i32, -1, 3];
+            let window = Tensor::cat(&[&state.transpose(1, 2)?, &inputs.to_dtype(DType::F32)?], 1)?;
+            let mut pools = Vec::new();
+            for stash in [inputs.clone(), inputs.to_dtype(DType::F32)?] {
+                let pool = Tensor::zeros((POOL_ROWS, C, HIST), DType::F32, &cuda)?;
+                let slot = super::ConvRollbackSlot {
+                    pool: &pool,
+                    rows: &rows,
+                    state: &state,
+                    inputs: &stash,
+                };
+                assert!(super::conv_rollback(&[slot], &keep)?);
+                pools.push(pool.to_device(&Device::Cpu)?);
+            }
+            for (bi, (&row, &kept)) in [4usize, 0, 2].iter().zip(&keep).enumerate() {
+                let expected = if kept < 0 {
+                    Tensor::zeros((C, HIST), DType::F32, &Device::Cpu)?
+                } else {
+                    window
+                        .get(bi)?
+                        .narrow(0, kept as usize, HIST)?
+                        .t()?
+                        .to_device(&Device::Cpu)?
+                };
+                for pool in &pools {
+                    let error = (pool.get(row)? - &expected)?
+                        .abs()?
+                        .max_all()?
+                        .to_scalar::<f32>()?;
+                    assert!(error == 0.0, "{dtype:?} row {bi}: error {error}");
+                }
             }
         }
         Ok(())
@@ -1764,6 +1786,7 @@ mod tests {
         for (rows, dtype, relative) in [
             (1, DType::F32, 0.0),
             (4, DType::BF16, BF16_ROUNDING),
+            (4, DType::F16, BF16_ROUNDING),
             (7, DType::F32, 0.0),
         ] {
             let x = Tensor::randn(0f32, 1f32, (1, rows, HIDDEN), &Device::Cpu)?.to_dtype(dtype)?;

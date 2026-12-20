@@ -1,7 +1,8 @@
 // Inkling 2's per-slot elementwise chains, each one launch: the rows' L2 clip, unit RMS, the depth mix (softmax
 // attention of learned queries over the unit-normed states) and the short causal convolution with its state. Inputs
-// in f32 or bf16, outputs f32.
+// in f32, bf16, or f16, outputs f32 (or the requested dtype).
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <limits.h>
@@ -41,8 +42,10 @@ constexpr int CONTROLLER_PARTIALS = 4;
 
 __device__ __forceinline__ float load(const float* p, int64_t i) { return p[i]; }
 __device__ __forceinline__ float load(const __nv_bfloat16* p, int64_t i) { return __bfloat162float(p[i]); }
+__device__ __forceinline__ float load(const __half* p, int64_t i) { return __half2float(p[i]); }
 __device__ __forceinline__ void store(float* p, int64_t i, float v) { p[i] = v; }
 __device__ __forceinline__ void store(__nv_bfloat16* p, int64_t i, float v) { p[i] = __float2bfloat16(v); }
+__device__ __forceinline__ void store(__half* p, int64_t i, float v) { p[i] = __float2half(v); }
 
 __device__ __forceinline__ float warp_sum(float x) {
   for (int o = WARP / 2; o > 0; o /= 2) x += __shfl_xor_sync(0xffffffffu, x, o);
@@ -106,8 +109,10 @@ struct RowsOps {
 __device__ __forceinline__ void rows_store(void* out, int dtype, int64_t i, float v) {
   if (dtype == 0) {
     static_cast<float*>(out)[i] = v;
-  } else {
+  } else if (dtype == 1) {
     static_cast<__nv_bfloat16*>(out)[i] = __float2bfloat16(v);
+  } else {
+    static_cast<__half*>(out)[i] = __float2half(v);
   }
 }
 
@@ -140,8 +145,10 @@ __global__ void attention_rows_kernel(RowsOps ops, float eps) {
     if (row < o.rows) {
       if (o.x_dtype == 0) {
         rows_op<float>(o, row, lane, eps);
-      } else {
+      } else if (o.x_dtype == 1) {
         rows_op<__nv_bfloat16>(o, row, lane, eps);
+      } else {
+        rows_op<__half>(o, row, lane, eps);
       }
       return;
     }
@@ -719,17 +726,23 @@ __global__ void ring_slots_kernel(const uint32_t* states, uint32_t capacity, con
 
 }  // namespace
 
-// dtype 0 f32, 1 bf16
-// two dtype codes (0 f32, 1 bf16) choosing a template pair
-#define PAIR(XC, MC, CALL)                                       \
-  if (XC == 0 && MC == 0) {                                      \
-    CALL(float, float);                                          \
-  } else if (XC == 0) {                                          \
-    CALL(float, __nv_bfloat16);                                  \
-  } else if (MC == 0) {                                          \
-    CALL(__nv_bfloat16, float);                                  \
-  } else {                                                       \
-    CALL(__nv_bfloat16, __nv_bfloat16);                          \
+// dtype 0 f32, 1 bf16, 2 f16
+// two dtype codes choosing a template pair
+#define PAIR_ONE(X, MC, CALL) \
+  if (MC == 0) {              \
+    CALL(X, float);           \
+  } else if (MC == 1) {       \
+    CALL(X, __nv_bfloat16);   \
+  } else {                    \
+    CALL(X, __half);          \
+  }
+#define PAIR(XC, MC, CALL)            \
+  if (XC == 0) {                      \
+    PAIR_ONE(float, MC, CALL);        \
+  } else if (XC == 1) {               \
+    PAIR_ONE(__nv_bfloat16, MC, CALL);\
+  } else {                            \
+    PAIR_ONE(__half, MC, CALL);       \
   }
 
 // the ops (`RowsOps`, up to ROWS_OPS) in one launch; `eps` the clips' norm epsilon
@@ -747,9 +760,11 @@ extern "C" int inkling_l2_clip(const void* x, int dtype, const float* scale, flo
   const int64_t grid = blocks_for(rows * WARP);
   if (dtype == 0) {
     l2_clip_kernel<<<grid, ROW_THREADS, 0, s>>>((const float*)x, scale, out, rows, n, scale_rows, threshold, eps);
-  } else {
+  } else if (dtype == 1) {
     l2_clip_kernel<<<grid, ROW_THREADS, 0, s>>>((const __nv_bfloat16*)x, scale, out, rows, n, scale_rows, threshold,
                                                 eps);
+  } else {
+    l2_clip_kernel<<<grid, ROW_THREADS, 0, s>>>((const __half*)x, scale, out, rows, n, scale_rows, threshold, eps);
   }
   return (int)cudaGetLastError();
 }
@@ -760,8 +775,10 @@ extern "C" int inkling_unit_rms(const void* x, int dtype, float* out, int64_t ro
   const int64_t grid = blocks_for(rows * WARP);
   if (dtype == 0) {
     unit_rms_kernel<<<grid, ROW_THREADS, 0, s>>>((const float*)x, out, rows, n, eps);
-  } else {
+  } else if (dtype == 1) {
     unit_rms_kernel<<<grid, ROW_THREADS, 0, s>>>((const __nv_bfloat16*)x, out, rows, n, eps);
+  } else {
+    unit_rms_kernel<<<grid, ROW_THREADS, 0, s>>>((const __half*)x, out, rows, n, eps);
   }
   return (int)cudaGetLastError();
 }
@@ -872,9 +889,12 @@ extern "C" int inkling_softcap_silu_mul(const void* a, int64_t a_row, const void
   if (dtype == 0) {
     softcap_silu_mul_kernel<<<grid, ROW_THREADS, 0, s>>>((const float*)a, a_row, (const float*)b, b_row, (float*)out,
                                                          rows, cols, gate_cap, up_cap);
-  } else {
+  } else if (dtype == 1) {
     softcap_silu_mul_kernel<<<grid, ROW_THREADS, 0, s>>>((const __nv_bfloat16*)a, a_row, (const __nv_bfloat16*)b,
                                                          b_row, (__nv_bfloat16*)out, rows, cols, gate_cap, up_cap);
+  } else {
+    softcap_silu_mul_kernel<<<grid, ROW_THREADS, 0, s>>>((const __half*)a, a_row, (const __half*)b, b_row,
+                                                         (__half*)out, rows, cols, gate_cap, up_cap);
   }
   return (int)cudaGetLastError();
 }
@@ -916,8 +936,10 @@ extern "C" int inkling_markov_pick(const void* logits, int logits_dtype, int64_t
                                                                    latent, rank, vocab, part_v, part_i)
   if (logits_dtype == 0) {
     PICK(float);
-  } else {
+  } else if (logits_dtype == 1) {
     PICK(__nv_bfloat16);
+  } else {
+    PICK(__half);
   }
 #undef PICK
   markov_pick_final_kernel<<<b, PICK_THREADS, 0, s>>>(part_v, part_i, PICK_BLOCKS, out);
@@ -940,24 +962,33 @@ extern "C" int inkling_short_conv_pool(const void* x, int x_dtype, float* pool, 
                                                       width)
   if (x_dtype == 0) {
     POOL_OUT(float, float);
+  } else if (x_dtype == 1) {
+    if (out_like_x) {
+      POOL_OUT(__nv_bfloat16, __nv_bfloat16);
+    } else {
+      POOL_OUT(__nv_bfloat16, float);
+    }
   } else if (out_like_x) {
-    POOL_OUT(__nv_bfloat16, __nv_bfloat16);
+    POOL_OUT(__half, __half);
   } else {
-    POOL_OUT(__nv_bfloat16, float);
+    POOL_OUT(__half, float);
   }
 #undef POOL_OUT
   return (int)cudaGetLastError();
 }
 
-// inputs_dtype 0 f32, 1 bf16
+// inputs_dtype 0 f32, 1 bf16, 2 f16
 extern "C" int inkling_conv_rollback(const void* slots, const int32_t* keep, int n_slots, int b, int t, int c,
                                      int hist, int inputs_dtype, int64_t stream) {
   const dim3 grid(blocks_for(int64_t(b) * c * hist), n_slots);
   const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
   if (inputs_dtype == 0) {
     conv_rollback_kernel<float><<<grid, ROW_THREADS, 0, s>>>((const ConvRollbackSlot*)slots, keep, b, t, c, hist);
-  } else {
+  } else if (inputs_dtype == 1) {
     conv_rollback_kernel<__nv_bfloat16>
+        <<<grid, ROW_THREADS, 0, s>>>((const ConvRollbackSlot*)slots, keep, b, t, c, hist);
+  } else {
+    conv_rollback_kernel<__half>
         <<<grid, ROW_THREADS, 0, s>>>((const ConvRollbackSlot*)slots, keep, b, t, c, hist);
   }
   return (int)cudaGetLastError();
