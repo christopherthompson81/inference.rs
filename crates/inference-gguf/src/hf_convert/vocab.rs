@@ -880,6 +880,339 @@ pub(super) fn write_jamba_vocab(
     Ok(())
 }
 
+const RWKV_VOCAB_FILE: &str = "rwkv_vocab_v20230424.txt";
+const RWKV_EOT_ID: u32 = 261;
+const RWKV_WORLD_DEFAULT_TEMPLATE: &str = concat!(
+    "{%- if not add_generation_prompt is defined -%}\n",
+    "    {%- set add_generation_prompt = true -%}\n",
+    "{%- endif -%}\n",
+    "{%- set ns = namespace(system_prompt='') -%}\n",
+    "{%- for message in messages -%}\n",
+    "    {%- if message['role'] == 'system' -%}\n",
+    "        {%- set ns.system_prompt = message['content'] -%}\n",
+    "    {%- endif -%}\n",
+    "{%- endfor -%}\n",
+    "{{bos_token}}\n",
+    "{%- if ns.system_prompt != '' -%}\n",
+    "{{- 'System: ' + ns.system_prompt + '\\n\\n' -}}\n",
+    "{%- endif -%}\n",
+    "{%- for message in messages -%}\n",
+    "    {%- if message['role'] == 'user' -%}\n",
+    "        {{- 'User: ' + message['content']|trim + '\\n\\n' -}}\n",
+    "    {%- endif -%}\n",
+    "    {%- if message['role'] == 'assistant' and message['content'] is  not none -%}\n",
+    "        {%- set content = message['content'] -%}\n",
+    "        {%- if '</think>' in content -%}\n",
+    "            {%- set content = content.split('</think>')[-1] -%}\n",
+    "        {%- endif -%}\n",
+    "        {{- 'Assistant: ' + content|trim + '\\n\\n' -}}\n",
+    "    {%- endif -%}\n",
+    "{%- endfor -%}\n",
+    "{%- if add_generation_prompt -%}\n",
+    "    {{- 'Assistant:' -}}\n",
+    "    {%- if enable_thinking is defined and enable_thinking is false %}\n",
+    "        {{- ' <think>\\n</think>' }}\n",
+    "    {%- endif %}\n",
+    "    {%- if enable_thinking is defined and enable_thinking is true %}\n",
+    "        {{- ' <think>' }}\n",
+    "    {%- endif %}\n",
+    "{%- endif -%}",
+);
+
+/// RWKV World vocabulary matching llama.cpp's `_set_vocab_rwkv_world`: parses `rwkv_vocab_v20230424.txt`
+/// (with `<s>` at index 0 and Python `repr(bytes)[2:-1]` escaping) and sets RWKV special tokens + template.
+pub(super) fn write_rwkv_vocab(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    let vocab_path = dir.join(RWKV_VOCAB_FILE);
+    let text = std::fs::read_to_string(&vocab_path)
+        .with_context(|| format!("reading {}", vocab_path.display()))?;
+    let vocab_size = vocab_size.unwrap_or(65_536);
+
+    let mut tokens = vec!["<s>".to_string()];
+    let mut types = vec![TOKEN_CONTROL];
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let first_space = line
+            .find(' ')
+            .with_context(|| format!("malformed RWKV vocab line `{line}`"))?;
+        let last_space = line
+            .rfind(' ')
+            .filter(|&pos| pos > first_space)
+            .with_context(|| format!("malformed RWKV vocab line `{line}`"))?;
+        let literal = &line[first_space + 1..last_space];
+        let expected_len: usize = line[last_space + 1..].trim().parse()?;
+        let bytes = parse_python_token_literal(literal)?;
+        anyhow::ensure!(
+            bytes.len() == expected_len,
+            "RWKV vocab token `{literal}` decoded to {} bytes, expected {expected_len}",
+            bytes.len()
+        );
+        tokens.push(python_bytes_repr_inner(&bytes));
+        types.push(TOKEN_NORMAL);
+    }
+    anyhow::ensure!(
+        tokens.len() <= vocab_size,
+        "RWKV vocab has {} tokens, exceeding vocab_size {vocab_size}",
+        tokens.len()
+    );
+    for i in tokens.len()..vocab_size {
+        tokens.push(format!("[PAD{i}]"));
+        types.push(TOKEN_UNUSED);
+    }
+
+    out.string("tokenizer.ggml.model", "rwkv");
+    out.set(
+        "tokenizer.ggml.tokens",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            tokens
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    out.set(
+        "tokenizer.ggml.token_type",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            types
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::I32)
+                .collect(),
+        ),
+    );
+    let tokenizer_json = read_json(dir, "tokenizer.json")?;
+    let mut special = SpecialVocab::load(dir, tokenizer_json.as_ref(), false, None)?;
+    if special.chat_template.is_none() {
+        special.chat_template = Some(ChatTemplate::One(RWKV_WORLD_DEFAULT_TEMPLATE.to_string()));
+    }
+    special.force_id("eot", RWKV_EOT_ID);
+    special.force_id("bos", 0);
+    special.force_id("eos", 0);
+    special.write(out)
+}
+
+fn parse_python_token_literal(lit: &str) -> Result<Vec<u8>> {
+    let (is_bytes, rest) = if let Some(r) = lit.strip_prefix('b') {
+        (true, r)
+    } else {
+        (false, lit)
+    };
+    let quote = rest
+        .chars()
+        .next()
+        .filter(|&c| c == '\'' || c == '"')
+        .with_context(|| format!("expected quoted Python literal, got `{lit}`"))?;
+    let inner = rest
+        .strip_prefix(quote)
+        .and_then(|s| s.strip_suffix(quote))
+        .with_context(|| format!("unterminated Python literal `{lit}`"))?;
+    let mut out = Vec::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            if is_bytes {
+                out.push(u8::try_from(u32::from(c)).context("non-ASCII char in bytes literal")?);
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+            continue;
+        }
+        let esc = chars
+            .next()
+            .context("dangling backslash in Python literal")?;
+        match esc {
+            '\\' => out.push(b'\\'),
+            '\'' => out.push(b'\''),
+            '"' => out.push(b'"'),
+            'a' => out.push(0x07),
+            'b' => out.push(0x08),
+            'f' => out.push(0x0c),
+            'n' => out.push(b'\n'),
+            'r' => out.push(b'\r'),
+            't' => out.push(b'\t'),
+            'v' => out.push(0x0b),
+            'x' => {
+                let h1 = chars.next().context("truncated \\x escape")?;
+                let h2 = chars.next().context("truncated \\x escape")?;
+                let byte = u8::from_str_radix(&format!("{h1}{h2}"), 16)?;
+                if is_bytes {
+                    out.push(byte);
+                } else {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(char::from(byte).encode_utf8(&mut buf).as_bytes());
+                }
+            }
+            'u' | 'U' => {
+                let digits = if esc == 'u' { 4 } else { 8 };
+                let mut hex = String::with_capacity(digits);
+                for _ in 0..digits {
+                    hex.push(chars.next().context("truncated unicode escape")?);
+                }
+                let cp = u32::from_str_radix(&hex, 16)?;
+                let ch = char::from_u32(cp).context("invalid unicode codepoint")?;
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            '0'..='7' => {
+                let mut oct = String::new();
+                oct.push(esc);
+                let mut peek = chars.clone();
+                for _ in 0..2 {
+                    if let Some(d @ '0'..='7') = peek.next() {
+                        oct.push(d);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let byte = u8::from_str_radix(&oct, 8)?;
+                if is_bytes {
+                    out.push(byte);
+                } else {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(char::from(byte).encode_utf8(&mut buf).as_bytes());
+                }
+            }
+            other => {
+                out.push(b'\\');
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
+// Formats `bytes` identically to Python's `repr(bytes)[2:-1]`.
+fn python_bytes_repr_inner(bytes: &[u8]) -> String {
+    let use_double_quote = bytes.contains(&b'\'') && !bytes.contains(&b'"');
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'\t' => out.push_str("\\t"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\'' if !use_double_quote => out.push_str("\\'"),
+            0x20..=0x7e => out.push(char::from(b)),
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\x{b:02x}");
+            }
+        }
+    }
+    out
+}
+
+/// Inkling 2 vocabulary: GPT-2 BPE truncated to `unpadded_vocab_size`, with `eos`/`eot` set
+/// from `eos_token_id` and `add_bos_token = false`.
+pub(super) fn write_inkling2_vocab(
+    dir: &Path,
+    unpadded_vocab_size: usize,
+    eos_token_id: u32,
+    pre_override: Option<&str>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    let tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))
+        .map_err(anyhow::Error::msg)
+        .context("reading tokenizer.json")?;
+    let mut reverse = tokenizer
+        .get_vocab(true)
+        .into_iter()
+        .map(|(token, id)| (id as usize, token))
+        .collect::<HashMap<_, _>>();
+    let json = read_json(dir, "tokenizer.json")?.context("no tokenizer.json")?;
+    let mut added_by_id: HashMap<usize, Json> = json
+        .get("added_tokens")
+        .and_then(Json::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|t| Some((usize::try_from(t.get("id")?.as_u64()?).ok()?, t)))
+        .collect();
+    if let Some(cfg) = read_json(dir, "tokenizer_config.json")?
+        && let Some(Json::Object(decoder)) = cfg.get("added_tokens_decoder")
+    {
+        for (id_str, entry) in decoder {
+            let Ok(id) = id_str.parse::<usize>() else {
+                continue;
+            };
+            if let Some(content) = entry.get("content").and_then(Json::as_str) {
+                reverse.entry(id).or_insert_with(|| content.to_string());
+            }
+            added_by_id.insert(id, entry.clone());
+        }
+    }
+    let mut tokens = Vec::with_capacity(unpadded_vocab_size);
+    let mut types = Vec::with_capacity(unpadded_vocab_size);
+    for id in 0..unpadded_vocab_size {
+        let Some(token) = reverse.get(&id) else {
+            tokens.push(format!("[PAD{id}]"));
+            types.push(TOKEN_UNUSED);
+            continue;
+        };
+        let Some(entry) = added_by_id.get(&id) else {
+            tokens.push(token.clone());
+            types.push(TOKEN_NORMAL);
+            continue;
+        };
+        let special = entry
+            .get("special")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let token_type = if special || looks_special(token) {
+            TOKEN_CONTROL
+        } else {
+            TOKEN_USER_DEFINED
+        };
+        tokens.push(token.clone());
+        types.push(token_type);
+    }
+    let pre = match pre_override {
+        Some(name) => name.to_string(),
+        None => pre_tokenizer(&tokenizer)?
+            .1
+            .unwrap_or("inkling2")
+            .to_string(),
+    };
+    out.string("tokenizer.ggml.model", "gpt2");
+    out.string("tokenizer.ggml.pre", pre);
+    out.set(
+        "tokenizer.ggml.tokens",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            tokens
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    out.set(
+        "tokenizer.ggml.token_type",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            types
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::I32)
+                .collect(),
+        ),
+    );
+    let mut special = SpecialVocab::load(dir, Some(&json), true, None)?;
+    if special.merges.is_empty() {
+        out.set(
+            "tokenizer.ggml.merges",
+            inference_tensor::quantized::gguf_file::Value::Array(Vec::new()),
+        );
+    }
+    special.force_id("eos", eos_token_id);
+    special.force_id("eot", eos_token_id);
+    special.set_add("bos", false);
+    special.write(out)
+}
+
 fn write_bpe_vocab_opt(
     dir: &Path,
     vocab_size: Option<usize>,
@@ -1089,6 +1422,13 @@ impl SpecialVocab {
     fn add_default(&mut self, typ: &str, value: bool) {
         if !self.add.iter().any(|(t, _)| t == typ) {
             self.add.push((typ.to_string(), value));
+        }
+    }
+
+    fn force_id(&mut self, typ: &str, id: u32) {
+        match self.ids.iter_mut().find(|(t, _)| t == typ) {
+            Some((_, held)) => *held = id,
+            None => self.ids.push((typ.to_string(), id)),
         }
     }
 
@@ -1782,5 +2122,21 @@ mod tests {
         };
         assert!(matches!(types[2], Value::I32(TOKEN_CONTROL)));
         assert!(matches!(types[3], Value::I32(TOKEN_UNUSED)));
+    }
+
+    #[test]
+    fn rwkv_literal_parser_and_repr_match_python() {
+        assert_eq!(parse_python_token_literal("b'\\x01'").unwrap(), vec![1]);
+        assert_eq!(parse_python_token_literal("'\\n\\n'").unwrap(), b"\n\n");
+        assert_eq!(
+            parse_python_token_literal("'\\u4e2d'").unwrap(),
+            "\u{4e2d}".as_bytes()
+        );
+        assert_eq!(python_bytes_repr_inner(&[0x01]), "\\x01");
+        assert_eq!(python_bytes_repr_inner(b"\n\n"), "\\n\\n");
+        // Single quote without double quote uses double quotes in Python repr (no backslash).
+        assert_eq!(python_bytes_repr_inner(b"'"), "'");
+        // Both quotes: uses single quotes and escapes '.
+        assert_eq!(python_bytes_repr_inner(b"'\""), "\\'\"");
     }
 }

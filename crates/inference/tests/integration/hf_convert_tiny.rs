@@ -2165,3 +2165,240 @@ async fn converted_jamba_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
     save_weights(dir.path(), weights)?;
     assert_converted_matches_checkpoint(dir.path(), None).await
 }
+
+fn write_synthetic_rwkv_vocab(dir: &Path, vocab: usize) -> anyhow::Result<()> {
+    let mut text = String::new();
+    for i in 1..vocab {
+        if i == 261 {
+            text.push_str("261 '\\n\\n' 2\n");
+        } else {
+            let s = format!("t{i}");
+            text.push_str(&format!("{i} '{s}' {}\n", s.len()));
+        }
+    }
+    std::fs::write(dir.join("rwkv_vocab_v20230424.txt"), text)?;
+    Ok(())
+}
+
+// Exercises RWKV-6 Finch (`rwkv.blocks.*`, 5-way fused lerp, transposed `time_maa_w1/w2`,
+// `time_decay_w1/w2`, and RWKV World tokenizer).
+#[tokio::test]
+async fn converted_rwkv6_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    write_synthetic_rwkv_vocab(dir.path(), VOCAB)?;
+    let (hs, ff, tm_d, td_d) = (16usize, 96usize, 32usize, 64usize);
+    let nh = HIDDEN / hs;
+    let config = serde_json::json!({
+        "architectures": ["Rwkv6ForCausalLM"],
+        "model_type": "rwkv6",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": ff,
+        "num_hidden_layers": LAYERS,
+        "head_size": hs,
+        "layer_norm_epsilon": 1e-5,
+        "rescale_every": 0,
+        "tie_word_embeddings": false,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 20);
+    let mut weights = HashMap::from([
+        (
+            "rwkv.embeddings.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        (
+            "rwkv.blocks.0.pre_ln.weight".to_string(),
+            near_one(rng, &[HIDDEN])?,
+        ),
+        (
+            "rwkv.blocks.0.pre_ln.bias".to_string(),
+            random(rng, &[HIDDEN])?,
+        ),
+        ("rwkv.ln_out.weight".to_string(), near_one(rng, &[HIDDEN])?),
+        ("rwkv.ln_out.bias".to_string(), random(rng, &[HIDDEN])?),
+        ("head.weight".to_string(), random(rng, &[VOCAB, HIDDEN])?),
+    ]);
+    for i in 0..LAYERS {
+        let p = format!("rwkv.blocks.{i}");
+        weights.insert(format!("{p}.ln1.weight"), near_one(rng, &[HIDDEN])?);
+        weights.insert(format!("{p}.ln1.bias"), random(rng, &[HIDDEN])?);
+        weights.insert(format!("{p}.ln2.weight"), near_one(rng, &[HIDDEN])?);
+        weights.insert(format!("{p}.ln2.bias"), random(rng, &[HIDDEN])?);
+        for tag in ["x", "w", "k", "v", "r", "g"] {
+            weights.insert(
+                format!("{p}.attention.time_maa_{tag}"),
+                random(rng, &[1, 1, HIDDEN])?,
+            );
+        }
+        weights.insert(
+            format!("{p}.attention.time_maa_w1"),
+            random(rng, &[HIDDEN, 5 * tm_d])?,
+        );
+        weights.insert(
+            format!("{p}.attention.time_maa_w2"),
+            random(rng, &[5, tm_d, HIDDEN])?,
+        );
+        weights.insert(format!("{p}.attention.time_faaaa"), random(rng, &[nh, hs])?);
+        weights.insert(
+            format!("{p}.attention.time_decay"),
+            random(rng, &[1, 1, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.attention.time_decay_w1"),
+            random(rng, &[HIDDEN, td_d])?,
+        );
+        weights.insert(
+            format!("{p}.attention.time_decay_w2"),
+            random(rng, &[td_d, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.attention.key.weight"),
+            random(rng, &[HIDDEN, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.attention.value.weight"),
+            random(rng, &[HIDDEN, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.attention.receptance.weight"),
+            random(rng, &[HIDDEN, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.attention.gate.weight"),
+            random(rng, &[HIDDEN, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.attention.ln_x.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(format!("{p}.attention.ln_x.bias"), random(rng, &[HIDDEN])?);
+        weights.insert(
+            format!("{p}.attention.output.weight"),
+            random(rng, &[HIDDEN, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.feed_forward.time_maa_k"),
+            random(rng, &[1, 1, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.feed_forward.time_maa_r"),
+            random(rng, &[1, 1, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.feed_forward.key.weight"),
+            random(rng, &[ff, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.feed_forward.receptance.weight"),
+            random(rng, &[HIDDEN, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.feed_forward.value.weight"),
+            random(rng, &[HIDDEN, ff])?,
+        );
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), None).await
+}
+
+// Exercises RWKV-7 Goose in fla-hub layout (`_lora.lora.*`, 6-way fused lerp, layer-0 dummy `v`
+// mirrored from `a`, flattened `r_k`, and RWKV World tokenizer).
+#[tokio::test]
+async fn converted_rwkv7_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    write_synthetic_rwkv_vocab(dir.path(), VOCAB)?;
+    let (hd, ff, rank) = (16usize, 128usize, 32usize);
+    let nh = HIDDEN / hd;
+    let config = serde_json::json!({
+        "architectures": ["RWKV7ForCausalLM"],
+        "model_type": "rwkv7",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": ff,
+        "num_hidden_layers": LAYERS,
+        "head_dim": hd,
+        "norm_eps": 1e-5,
+        "decay_low_rank_dim": rank,
+        "a_low_rank_dim": rank,
+        "v_low_rank_dim": rank,
+        "gate_low_rank_dim": rank,
+        "tie_word_embeddings": false,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 21);
+    let mut weights = HashMap::from([
+        (
+            "model.embeddings.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        (
+            "model.layers.0.pre_norm.weight".to_string(),
+            near_one(rng, &[HIDDEN])?,
+        ),
+        (
+            "model.layers.0.pre_norm.bias".to_string(),
+            random(rng, &[HIDDEN])?,
+        ),
+        ("model.norm.weight".to_string(), near_one(rng, &[HIDDEN])?),
+        ("model.norm.bias".to_string(), random(rng, &[HIDDEN])?),
+        ("lm_head.weight".to_string(), random(rng, &[VOCAB, HIDDEN])?),
+    ]);
+    for i in 0..LAYERS {
+        let p = format!("model.layers.{i}");
+        weights.insert(format!("{p}.attn_norm.weight"), near_one(rng, &[HIDDEN])?);
+        weights.insert(format!("{p}.attn_norm.bias"), random(rng, &[HIDDEN])?);
+        weights.insert(format!("{p}.ffn_norm.weight"), near_one(rng, &[HIDDEN])?);
+        weights.insert(format!("{p}.ffn_norm.bias"), random(rng, &[HIDDEN])?);
+        for tag in ["r", "w", "k", "v", "a", "g"] {
+            weights.insert(format!("{p}.attn.x_{tag}"), random(rng, &[1, 1, HIDDEN])?);
+        }
+        for (name, has_bias) in [("w", true), ("a", true), ("v", true), ("g", false)] {
+            if name == "v" && i == 0 {
+                continue;
+            }
+            weights.insert(
+                format!("{p}.attn.{name}_lora.lora.0.weight"),
+                random(rng, &[rank, HIDDEN])?,
+            );
+            weights.insert(
+                format!("{p}.attn.{name}_lora.lora.2.weight"),
+                random(rng, &[HIDDEN, rank])?,
+            );
+            if has_bias {
+                weights.insert(
+                    format!("{p}.attn.{name}_lora.lora.2.bias"),
+                    random(rng, &[HIDDEN])?,
+                );
+            }
+        }
+        weights.insert(format!("{p}.attn.k_k"), random(rng, &[HIDDEN])?);
+        weights.insert(format!("{p}.attn.k_a"), random(rng, &[HIDDEN])?);
+        weights.insert(format!("{p}.attn.r_k"), random(rng, &[nh, hd])?);
+        weights.insert(
+            format!("{p}.attn.r_proj.weight"),
+            random(rng, &[HIDDEN, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.attn.k_proj.weight"),
+            random(rng, &[HIDDEN, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.attn.v_proj.weight"),
+            random(rng, &[HIDDEN, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.attn.o_proj.weight"),
+            random(rng, &[HIDDEN, HIDDEN])?,
+        );
+        weights.insert(format!("{p}.attn.g_norm.weight"), near_one(rng, &[HIDDEN])?);
+        weights.insert(format!("{p}.attn.g_norm.bias"), random(rng, &[HIDDEN])?);
+        weights.insert(format!("{p}.ffn.x_k"), random(rng, &[HIDDEN])?);
+        weights.insert(format!("{p}.ffn.key.weight"), random(rng, &[ff, HIDDEN])?);
+        weights.insert(format!("{p}.ffn.value.weight"), random(rng, &[HIDDEN, ff])?);
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), None).await
+}

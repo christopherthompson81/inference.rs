@@ -3,15 +3,19 @@
 
 mod deepseek;
 mod granite;
+mod inkling2;
 mod metadata;
 mod moe_decoders;
 mod nemotron_h;
 mod phi;
 mod pre_hashes;
 mod qwen;
+mod rwkv;
 mod ssm;
 mod text;
 mod vocab;
+
+pub use inkling2::metadata as inkling2_checkpoint_metadata;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -331,6 +335,12 @@ pub(crate) enum PartOp {
         v_head_dim: usize,
         take_v: bool,
     },
+    // `RWKV6Qwen2Model`: transpose last 2 dims then permute 5 axis-0 bands [r, k, v, w, g] -> [w, k, v, r, g]
+    Rwkv6Qwen2PermuteW,
+    // `Inkling2Model` float `w13_weight`: [E, 2*FF, H] interleaved -> [E, 2*FF, H] (all even rows then all odd rows)
+    DeinterleaveAxis1,
+    // `Inkling2Model` `.static_weight` / `.static_w`: [W, C] -> flip(0).T -> [C, W]
+    FlipAxis0AndTranspose,
 }
 
 /// One checkpoint tensor part contributing to a GGUF tensor.
@@ -430,6 +440,8 @@ enum Architecture {
     Decoder(moe_decoders::DecoderFamily),
     Deepseek(deepseek::DeepseekFamily),
     Ssm(ssm::SsmFamily),
+    Rwkv(rwkv::RwkvFamily),
+    Inkling2 { looped: bool },
 }
 
 fn architecture(dir: &Path) -> Result<Option<Architecture>> {
@@ -540,7 +552,34 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         "Mamba2ForCausalLM" => Some(Architecture::Ssm(ssm::SsmFamily::Mamba2)),
         "FalconH1ForCausalLM" => Some(Architecture::Ssm(ssm::SsmFamily::FalconH1)),
         "JambaForCausalLM" => Some(Architecture::Ssm(ssm::SsmFamily::Jamba)),
-        _ => None,
+        "Rwkv6ForCausalLM" => Some(Architecture::Rwkv(rwkv::RwkvFamily::Rwkv6)),
+        "RWKV6Qwen2ForCausalLM" => Some(Architecture::Rwkv(rwkv::RwkvFamily::Rwkv6Qwen2)),
+        "Rwkv7ForCausalLM" | "RWKV7ForCausalLM" => {
+            Some(Architecture::Rwkv(rwkv::RwkvFamily::Rwkv7))
+        }
+        "RwkvHybridForCausalLM" => Some(Architecture::Rwkv(rwkv::RwkvFamily::Arwkv7)),
+        "Inkling2ForConditionalGeneration" | "Inkling2ForCausalLM" => {
+            Some(Architecture::Inkling2 { looped: false })
+        }
+        "Inkling2LoopForConditionalGeneration" | "Inkling2LoopForCausalLM" => {
+            Some(Architecture::Inkling2 { looped: true })
+        }
+        _ => {
+            let mt = config
+                .get("text_config")
+                .and_then(|t| t.get("model_type"))
+                .or_else(|| config.get("model_type"))
+                .and_then(Json::as_str);
+            match mt {
+                Some("inkling2_loop" | "inkling2_loop_text") => {
+                    Some(Architecture::Inkling2 { looped: true })
+                }
+                Some("inkling2" | "inkling2_text") => {
+                    Some(Architecture::Inkling2 { looped: false })
+                }
+                _ => None,
+            }
+        }
     }))
 }
 
@@ -571,6 +610,10 @@ impl HfGgufSource {
                 deepseek::convert(&checkpoint, family, outtype, options)?
             }
             Architecture::Ssm(family) => ssm::convert(&checkpoint, family, outtype, options)?,
+            Architecture::Rwkv(family) => rwkv::convert(&checkpoint, family, outtype, options)?,
+            Architecture::Inkling2 { looped } => {
+                inkling2::convert(&checkpoint, looped, outtype, options)?
+            }
         };
         let mut plans = HashMap::new();
         let mut tensor_order = Vec::new();
@@ -734,6 +777,20 @@ impl HfGgufSource {
                     take_v,
                 )
                 .with_context(|| format!("splitting kv_b_proj {} for {}", part.name, plan.name))?;
+            }
+            PartOp::Rwkv6Qwen2PermuteW => {
+                raw = rwkv6_qwen2_permute_w(&raw, &source.shape, source.dtype.size())
+                    .with_context(|| {
+                        format!("permuting rwkv6qwen2 {} for {}", part.name, plan.name)
+                    })?;
+            }
+            PartOp::DeinterleaveAxis1 => {
+                raw = deinterleave_axis1(&raw, &source.shape, source.dtype.size())
+                    .with_context(|| format!("deinterleaving {} for {}", part.name, plan.name))?;
+            }
+            PartOp::FlipAxis0AndTranspose => {
+                raw = flip_axis0_and_transpose(&raw, &source.shape, source.dtype.size())
+                    .with_context(|| format!("flip/transposing {} for {}", part.name, plan.name))?;
             }
         }
         if !matches!(
@@ -1109,6 +1166,62 @@ fn mla_split_kv_b(
     }
 }
 
+fn rwkv6_qwen2_permute_w(raw: &[u8], shape: &[usize], elem: usize) -> Result<Vec<u8>> {
+    // Transpose last 2 dims first, then reorder 5 outer bands [r, k, v, w, g] -> [w, k, v, r, g].
+    let transposed = transpose_last2(raw, shape, elem)?;
+    anyhow::ensure!(
+        transposed.len().is_multiple_of(5),
+        "rwkv6_qwen2_permute_w expects byte length divisible by 5, got {}",
+        transposed.len()
+    );
+    let band = transposed.len() / 5;
+    let mut out = Vec::with_capacity(transposed.len());
+    for idx in [3usize, 1, 2, 0, 4] {
+        out.extend_from_slice(&transposed[idx * band..(idx + 1) * band]);
+    }
+    Ok(out)
+}
+
+fn deinterleave_axis1(raw: &[u8], shape: &[usize], elem: usize) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        shape.len() == 3 && shape[1].is_multiple_of(2),
+        "deinterleave_axis1 expects 3D [E, 2*FF, H], got {shape:?}"
+    );
+    let (experts, rows2, cols) = (shape[0], shape[1], shape[2]);
+    let half = rows2 / 2;
+    let row_bytes = cols * elem;
+    let exp_bytes = rows2 * row_bytes;
+    let mut out = Vec::with_capacity(raw.len());
+    for e in 0..experts {
+        let base = e * exp_bytes;
+        for start in [0usize, 1] {
+            for r in 0..half {
+                let src = base + (r * 2 + start) * row_bytes;
+                out.extend_from_slice(&raw[src..src + row_bytes]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn flip_axis0_and_transpose(raw: &[u8], shape: &[usize], elem: usize) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        shape.len() == 2,
+        "flip_axis0_and_transpose expects 2D [W, C], got {shape:?}"
+    );
+    let (w, c) = (shape[0], shape[1]);
+    let mut out = vec![0u8; raw.len()];
+    for i in 0..w {
+        let src_row = w - 1 - i;
+        for j in 0..c {
+            let src = (src_row * c + j) * elem;
+            let dst = (j * w + i) * elem;
+            out[dst..dst + elem].copy_from_slice(&raw[src..src + elem]);
+        }
+    }
+    Ok(out)
+}
+
 // splits a 3D `[outer, 2*mid, inner]` tensor along axis 1 into its first (`second=false`) or second half
 fn split_axis1_half(raw: &[u8], shape: &[usize], elem: usize, second: bool) -> Result<Vec<u8>> {
     anyhow::ensure!(
@@ -1341,5 +1454,29 @@ mod tests {
         // k_b transposed per head: [0,2, 1,3] and [6,8, 7,9]
         assert_eq!(k_b, vec![0, 2, 1, 3, 6, 8, 7, 9]);
         assert_eq!(v_b, vec![4, 5, 10, 11]);
+    }
+
+    #[test]
+    fn rwkv6_qwen2_permute_w_transposes_and_reorders_five_bands() {
+        // [5, 1, 2] -> transpose last2 -> [5, 2, 1] -> reorder [3, 1, 2, 0, 4]
+        let raw = (0u8..10).collect::<Vec<_>>();
+        let out = rwkv6_qwen2_permute_w(&raw, &[5, 1, 2], 1).unwrap();
+        assert_eq!(out, vec![6, 7, 2, 3, 4, 5, 0, 1, 8, 9]);
+    }
+
+    #[test]
+    fn deinterleave_axis1_groups_even_then_odd_rows_per_expert() {
+        // [E=1, 2*FF=4, H=2]: rows [0,1], [2,3], [4,5], [6,7] -> even [0,1,4,5], odd [2,3,6,7]
+        let raw = (0u8..8).collect::<Vec<_>>();
+        let out = deinterleave_axis1(&raw, &[1, 4, 2], 1).unwrap();
+        assert_eq!(out, vec![0, 1, 4, 5, 2, 3, 6, 7]);
+    }
+
+    #[test]
+    fn flip_axis0_and_transpose_reverses_lags_and_transposes() {
+        // [W=3, C=2]: [[0,1],[2,3],[4,5]] -> flip [[4,5],[2,3],[0,1]] -> T [[4,2,0],[5,3,1]]
+        let raw = (0u8..6).collect::<Vec<_>>();
+        let out = flip_axis0_and_transpose(&raw, &[3, 2], 1).unwrap();
+        assert_eq!(out, vec![4, 2, 0, 5, 3, 1]);
     }
 }
