@@ -117,17 +117,19 @@ impl SingleCache {
         };
 
         // Expand kv cache
-        if self.current_seq_len + seq_len > self.capacity_seq_len {
-            let diff = self.current_seq_len + seq_len - self.capacity_seq_len;
+        let needed = self.current_seq_len + seq_len;
+        if needed > self.max_seq_len {
+            inference_tensor::bail!(
+                "kv-cache: requested length ({needed}) above max seq len ({})",
+                self.max_seq_len
+            )
+        }
+        if needed > self.capacity_seq_len {
+            let diff = needed - self.capacity_seq_len;
             let n_blocks_needed = diff.div_ceil(NormalCache::CACHE_GROW_SIZE);
-            self.capacity_seq_len += n_blocks_needed * NormalCache::CACHE_GROW_SIZE;
-            if self.capacity_seq_len > self.max_seq_len {
-                inference_tensor::bail!(
-                    "kv-cache: requested capacity ({}) above max seq len ({})",
-                    self.capacity_seq_len,
-                    self.max_seq_len
-                )
-            }
+            self.capacity_seq_len = (self.capacity_seq_len
+                + n_blocks_needed * NormalCache::CACHE_GROW_SIZE)
+                .min(self.max_seq_len);
             let mut shape = src.dims().to_vec();
             shape[self.dim] = self.capacity_seq_len;
             let ad = Tensor::zeros(shape, src.dtype(), src.device())?;

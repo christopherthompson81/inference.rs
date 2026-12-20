@@ -57,6 +57,9 @@ pub fn mul_and_act(a: &Tensor, b: &Tensor, act: Activation) -> Result<Tensor> {
     if let Activation::SoftcapSilu(gate, up) = act {
         return softcap_silu_mul(a, b, gate, up);
     }
+    if let Activation::ClampedSilu(limit) = act {
+        return clamped_silu_mul(a, b, limit);
+    }
     // Check if we can use the fused kernel (works on CUDA, Metal, and CPU)
     if matches!(a.dtype(), DType::F16 | DType::BF16 | DType::F32)
         && a.dtype() == b.dtype()
@@ -170,6 +173,18 @@ pub fn softcap_silu_mul(a: &Tensor, b: &Tensor, gate: f64, up: f64) -> Result<Te
     let capped = ((&a / gate)?.tanh()? * gate)?;
     let up = ((&b / up)?.tanh()? * up)?;
     ((capped * inference_tensor::nn::ops::sigmoid(&a)?)? * up)?.to_dtype(dtype)
+}
+
+/// `silu(min(a, limit)) * clamp(b, -limit, limit)`, matching DeepSeek-V4 and GLM-5.3-Flash.
+#[allow(clippy::cast_possible_truncation)]
+pub fn clamped_silu_mul(a: &Tensor, b: &Tensor, limit: f64) -> Result<Tensor> {
+    let dtype = a.dtype();
+    let limit_t = Tensor::new(limit as f32, a.device())?
+        .to_dtype(dtype)?
+        .broadcast_as(a.shape())?;
+    let gate = a.minimum(&limit_t)?;
+    let up = b.clamp(-limit, limit)?;
+    inference_tensor::nn::ops::silu(&gate)? * up
 }
 
 type QuantProjection = Arc<dyn inference_quant::QuantMethod>;

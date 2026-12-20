@@ -48,6 +48,9 @@ pub fn build_normal_bindings(
     if matches!(loader, NormalLoaderType::KimiLinear) {
         return kimi_linear_bindings(archive, architecture);
     }
+    if matches!(loader, NormalLoaderType::DeepSeekV4) {
+        return deepseek4_bindings(archive, architecture);
+    }
     // Nemotron-H's tensors with no attention or feed-forward, under transformers' `backbone`
     if matches!(loader, NormalLoaderType::Mamba2) {
         let bindings =
@@ -577,6 +580,126 @@ const KIMI_KDA_ROLES: [(&str, &str); 6] = [
     ("ssm_beta", "b_proj"),
     ("ssm_norm", "o_norm"),
 ];
+
+const DEEPSEEK4_ROOT: [(&str, &str); 6] = [
+    ("token_embd.weight", "model.embed_tokens.weight"),
+    ("output_norm.weight", "model.norm.weight"),
+    ("output.weight", "lm_head.weight"),
+    ("output_hc_fn.weight", "model.hc_head.hc_fn.weight"),
+    ("output_hc_base.weight", "model.hc_head.hc_base.weight"),
+    ("output_hc_scale.weight", "model.hc_head.hc_scale.weight"),
+];
+
+const DEEPSEEK4_BLOCK_ROLES: [(&str, &str); 35] = [
+    ("attn_norm.weight", "input_layernorm.weight"),
+    ("ffn_norm.weight", "post_attention_layernorm.weight"),
+    ("hc_attn_fn.weight", "attn_hc.fn.weight"),
+    ("hc_attn_base.weight", "attn_hc.base.weight"),
+    ("hc_attn_scale.weight", "attn_hc.scale.weight"),
+    ("hc_ffn_fn.weight", "ffn_hc.fn.weight"),
+    ("hc_ffn_base.weight", "ffn_hc.base.weight"),
+    ("hc_ffn_scale.weight", "ffn_hc.scale.weight"),
+    ("attn_q_a.weight", "self_attn.q_a_proj.weight"),
+    ("attn_q_a_norm.weight", "self_attn.q_a_norm.weight"),
+    ("attn_q_b.weight", "self_attn.q_b_proj.weight"),
+    ("attn_kv.weight", "self_attn.kv_proj.weight"),
+    ("attn_kv_a_norm.weight", "self_attn.kv_norm.weight"),
+    ("attn_output_a.weight", "self_attn.o_a_proj.weight"),
+    ("attn_output_b.weight", "self_attn.o_b_proj.weight"),
+    ("attn_sinks.weight", "self_attn.sinks.weight"),
+    (
+        "attn_compressor_kv.weight",
+        "self_attn.compressor.kv_proj.weight",
+    ),
+    (
+        "attn_compressor_gate.weight",
+        "self_attn.compressor.gate_proj.weight",
+    ),
+    (
+        "attn_compressor_ape.weight",
+        "self_attn.compressor.position_bias.weight",
+    ),
+    (
+        "attn_compressor_norm.weight",
+        "self_attn.compressor.kv_norm.weight",
+    ),
+    (
+        "indexer.attn_q_b.weight",
+        "self_attn.compressor.indexer.q_b_proj.weight",
+    ),
+    (
+        "indexer.proj.weight",
+        "self_attn.compressor.indexer.scorer.weights_proj.weight",
+    ),
+    (
+        "indexer_compressor_kv.weight",
+        "self_attn.compressor.indexer.kv_proj.weight",
+    ),
+    (
+        "indexer_compressor_gate.weight",
+        "self_attn.compressor.indexer.gate_proj.weight",
+    ),
+    (
+        "indexer_compressor_ape.weight",
+        "self_attn.compressor.indexer.position_bias.weight",
+    ),
+    (
+        "indexer_compressor_norm.weight",
+        "self_attn.compressor.indexer.kv_norm.weight",
+    ),
+    ("ffn_gate_inp.weight", "mlp.gate.weight"),
+    ("ffn_exp_probs_b.bias", "mlp.gate.e_score_correction_bias"),
+    ("ffn_gate_tid2eid.weight", "mlp.gate.tid2eid.weight"),
+    ("ffn_gate_exps.weight", "mlp.experts.gate_proj.weight"),
+    ("ffn_up_exps.weight", "mlp.experts.up_proj.weight"),
+    ("ffn_down_exps.weight", "mlp.experts.down_proj.weight"),
+    (
+        "ffn_gate_shexp.weight",
+        "mlp.shared_experts.gate_proj.weight",
+    ),
+    ("ffn_up_shexp.weight", "mlp.shared_experts.up_proj.weight"),
+    (
+        "ffn_down_shexp.weight",
+        "mlp.shared_experts.down_proj.weight",
+    ),
+];
+
+fn deepseek4_bindings(
+    archive: &GgufArchive,
+    architecture: CanonicalGgufArchitecture,
+) -> Result<GgufBindingMap> {
+    let block_count = native_block_count(archive, architecture)?;
+    let mut bindings = GgufBindingMap::new();
+    for (source, native) in DEEPSEEK4_ROOT {
+        if archive.tensors().contains_key(source) {
+            bindings.insert(native.to_string(), GgufTensorBinding::tensor(source));
+        }
+    }
+    for name in archive.tensors().keys() {
+        let Some(rest) = name.strip_prefix("blk.") else {
+            continue;
+        };
+        let Some((layer_str, suffix)) = rest.split_once('.') else {
+            continue;
+        };
+        let Ok(layer) = layer_str.parse::<usize>() else {
+            continue;
+        };
+        if layer >= block_count {
+            continue;
+        }
+        if let Some((_, target_suffix)) = DEEPSEEK4_BLOCK_ROLES
+            .iter()
+            .find(|(gguf_suffix, _)| *gguf_suffix == suffix)
+        {
+            bindings.insert(
+                format!("model.layers.{layer}.{target_suffix}"),
+                GgufTensorBinding::tensor(name),
+            );
+        }
+    }
+    Ok(bindings)
+}
 
 // llama.cpp's `kimi-linear` GGUF: DeepSeek's names for the MLA layers and the MoE under Kimi's, and the KDA layers'
 // own. The converter stored `-exp(A_log)` and named `dt_bias` `ssm_dt.bias`; the convs are `(1, width, 1, kernel)`.

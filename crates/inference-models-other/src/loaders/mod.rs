@@ -25,6 +25,7 @@ mod bert;
 mod deepseek;
 mod deepseek_family;
 mod deepseek_ocr;
+mod deepseek_v4;
 mod ernie4_5;
 mod exaone;
 mod exaone4;
@@ -70,6 +71,7 @@ mod sizing_tests;
 pub use bert::*;
 pub use deepseek::*;
 pub use deepseek_ocr::*;
+pub use deepseek_v4::*;
 pub use ernie4_5::*;
 pub use exaone::*;
 pub use exaone_moe::*;
@@ -114,6 +116,7 @@ inference_nn::boxed_loaders!(
     DeepSeekV2Loader,
     DeepSeekV3Loader,
     DeepSeekV32Loader,
+    DeepSeekV4Loader,
     Ernie4_5Loader,
     Ernie4_5MoeLoader,
     ExaoneLoader,

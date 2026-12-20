@@ -1186,6 +1186,8 @@ pub struct HybridCache {
     // the next forward's mid-chunk captures, each with its snapshot slot's physical index
     recurrent_captures: Vec<(RecurrentCapturePoint, u32)>,
     device_capture_indices: Vec<(Device, Vec<Tensor>)>,
+    // Optional per-slot DeepSeek-V4 HCA/CSA compressor states kept in lockstep with slot lifecycle.
+    dsv4_compressor: Option<super::Dsv4CompressorPool>,
 }
 
 impl HybridCache {
@@ -1266,9 +1268,37 @@ impl HybridCache {
             snapshot_clock: 0,
             recurrent_captures: Vec::new(),
             device_capture_indices: Vec::new(),
+            dsv4_compressor: None,
         };
         cache.publish_recurrent_slot_metrics();
         Ok(cache)
+    }
+
+    /// Attach a DeepSeek-V4 compressor state pool synchronized with this cache's slot lifecycle.
+    pub fn with_dsv4_compressor(mut self, layer_kinds: Vec<super::Dsv4LayerKind>) -> Self {
+        let capacity = self.slot_owners.len();
+        self.dsv4_compressor = Some(super::Dsv4CompressorPool::new(layer_kinds, capacity));
+        self
+    }
+
+    pub fn dsv4_compressor(&self) -> Option<&super::Dsv4CompressorPool> {
+        self.dsv4_compressor.as_ref()
+    }
+
+    pub fn dsv4_compressor_mut(&mut self) -> Option<&mut super::Dsv4CompressorPool> {
+        self.dsv4_compressor.as_mut()
+    }
+
+    /// Borrow a layer's attention KV cache alongside the DeepSeek-V4 compressor pool.
+    pub fn attention_and_dsv4_mut(
+        &mut self,
+        layer: usize,
+    ) -> (Option<&mut KvCache>, Option<&mut super::Dsv4CompressorPool>) {
+        let kv = match self.caches.get_mut(layer) {
+            Some(HybridLayerCache::Attention(kv)) => Some(kv),
+            _ => None,
+        };
+        (kv, self.dsv4_compressor.as_mut())
     }
 
     /// Slot reserved for CUDA graph pad rows; never handed to a sequence while it lives.
@@ -1729,6 +1759,9 @@ impl HybridCache {
         self.last_released_sequence_owners
             .resize(min_capacity, None);
         self.committed_lanes.resize(min_capacity, 0);
+        if let Some(dsv4) = &mut self.dsv4_compressor {
+            dsv4.resize(min_capacity);
+        }
         self.advance_recurrent_storage_generation();
         tracing::info!("Recurrent state pool grew to capacity {min_capacity}");
         Ok(true)
@@ -2027,6 +2060,10 @@ impl HybridCache {
             self.last_released_sequence_owners.fill(None);
             self.committed_lanes.resize(capacity, 0);
             self.committed_lanes.fill(0);
+            if let Some(dsv4) = &mut self.dsv4_compressor {
+                dsv4.resize(capacity);
+                dsv4.reset_all();
+            }
             self.graph_pad_slot = None;
             self.advance_recurrent_storage_generation();
             tracing::info!(
@@ -2136,6 +2173,9 @@ impl HybridCache {
         }
         self.last_released_sequence_owners[slot_idx] = None;
         self.committed_lanes[slot_idx] = 0;
+        if let Some(dsv4) = &mut self.dsv4_compressor {
+            dsv4.reset_slot(slot_idx);
+        }
         Ok(slot_idx)
     }
 
@@ -2173,6 +2213,9 @@ impl HybridCache {
         self.initialized_slots[slot_idx] = false;
         self.last_released_sequence_owners[slot_idx] = Some(sequence_id);
         self.committed_lanes[slot_idx] = 0;
+        if let Some(dsv4) = &mut self.dsv4_compressor {
+            dsv4.reset_slot(slot_idx);
+        }
         if self
             .logical_state_indices_host
             .as_ref()
@@ -2243,6 +2286,9 @@ impl HybridCache {
         self.slot_owners[slot_idx] = None;
         self.initialized_slots[slot_idx] = false;
         self.committed_lanes[slot_idx] = 0;
+        if let Some(dsv4) = &mut self.dsv4_compressor {
+            dsv4.reset_slot(slot_idx);
+        }
         self.publish_recurrent_slot_metrics();
         Ok(())
     }
@@ -2293,6 +2339,9 @@ impl HybridCache {
             self.physical_slot(snapshot.slot, 0)?,
         );
         self.copy_recurrent_row(from, to)?;
+        if let Some(dsv4) = &mut self.dsv4_compressor {
+            dsv4.copy_slot(slot_idx, snapshot.slot);
+        }
         Ok(Some(snapshot))
     }
 
@@ -2502,6 +2551,9 @@ impl HybridCache {
             }
         }
         self.committed_lanes[slot_idx] = 0;
+        if let Some(dsv4) = &mut self.dsv4_compressor {
+            dsv4.reset_slot(slot_idx);
+        }
         Ok(())
     }
 
@@ -2553,6 +2605,9 @@ impl HybridCache {
             self.physical_slot(slot_idx, 0)?,
         );
         self.copy_recurrent_row(from, to)?;
+        if let Some(dsv4) = &mut self.dsv4_compressor {
+            dsv4.copy_slot(snapshot.slot, slot_idx);
+        }
         self.initialized_slots[slot_idx] = true;
         self.refresh_current_batch_mapping()?;
         self.renew_snapshot(snapshot, true);
@@ -2586,6 +2641,9 @@ impl HybridCache {
                 "recurrent logical slot {slot_idx} exceeds capacity {capacity}"
             ))
         })? = 0;
+        if let Some(dsv4) = &mut self.dsv4_compressor {
+            dsv4.reset_slot(slot_idx);
+        }
         self.initialized_slots[slot_idx] = true;
         self.refresh_current_batch_mapping()
     }
@@ -2629,6 +2687,9 @@ impl HybridCache {
             }
         }
         self.committed_lanes.fill(0);
+        if let Some(dsv4) = &mut self.dsv4_compressor {
+            dsv4.reset_all();
+        }
         self.slot_owners.fill(None);
         self.initialized_slots.fill(false);
         self.pristine_zero_slots.fill(true);
@@ -2669,6 +2730,9 @@ impl HybridCache {
         }
         for &slot in slots {
             self.initialized_slots[slot] = true;
+            if let Some(dsv4) = &mut self.dsv4_compressor {
+                dsv4.reset_slot(slot);
+            }
         }
         self.clear_state_indices();
         Ok(())

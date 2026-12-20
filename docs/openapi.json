@@ -11551,6 +11551,7 @@
           "deepseekv2",
           "deepseekv3",
           "deepseekv32",
+          "deepseekv4",
           "qwen3",
           "glm4",
           "glm4moelite",

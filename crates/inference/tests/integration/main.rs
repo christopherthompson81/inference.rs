@@ -11,6 +11,7 @@ mod decision_label_tiny;
 mod decision_tiny;
 mod deepseek_ocr_tiny;
 mod deepseek_v32_tiny;
+mod deepseek_v4_tiny;
 mod eagle3_tiny;
 mod embedding_tiny;
 mod ernie4_5_tiny;

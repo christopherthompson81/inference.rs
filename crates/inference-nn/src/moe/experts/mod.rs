@@ -226,6 +226,9 @@ impl VulkanExperts {
                     inference_tensor::vulkan::GluAct::SoftcapSilu { gate, up } => {
                         crate::ops::softcap_silu_mul(&g, &u, gate, up)?
                     }
+                    inference_tensor::vulkan::GluAct::ClampedSilu { limit } => {
+                        crate::ops::clamped_silu_mul(&g, &u.contiguous()?, limit)?
+                    }
                     _ => (inference_tensor::nn::ops::silu(&g)? * u.contiguous()?)?,
                 }
             }
@@ -346,6 +349,9 @@ fn vulkan_glu_act(act: Activation) -> Option<inference_tensor::vulkan::GluAct> {
         }
         (Activation::SoftcapSilu(gate, up), _) => {
             inference_tensor::vulkan::GluAct::SoftcapSilu { gate, up }
+        }
+        (Activation::ClampedSilu(limit), _) => {
+            inference_tensor::vulkan::GluAct::ClampedSilu { limit }
         }
         _ => return None,
     })

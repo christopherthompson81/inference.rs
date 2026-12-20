@@ -358,6 +358,18 @@ fn native_gguf_adapter_isq_namespace_matrix() -> Result<()> {
             ],
         },
         NativeIsqNamespaceCase {
+            name: "DeepSeek V4",
+            loader: Box::new(DeepSeekV4Loader),
+            config: &deepseek_config,
+            paths: &[
+                "model.layers.0.self_attn.q_a_proj.weight",
+                "model.layers.0.self_attn.o_b_proj.weight",
+                "model.layers.0.self_attn.compressor.kv_proj.weight",
+                "model.layers.0.self_attn.compressor.indexer.q_b_proj.weight",
+                "model.layers.0.mlp.experts.gate_proj.weight",
+            ],
+        },
+        NativeIsqNamespaceCase {
             name: "Qwen3",
             loader: Box::new(Qwen3Loader),
             config: "",
@@ -617,6 +629,13 @@ fn normal_moe_loaders_match_canonical_expert_stacks() -> Result<()> {
             projections: FUSED_EXPERT_PROJECTIONS,
         },
         ExpertIsqCase {
+            name: "DeepSeekV4Loader",
+            loader: Box::new(DeepSeekV4Loader),
+            config: &deepseek_config,
+            prefix: "model.layers.0.mlp.experts",
+            projections: FUSED_EXPERT_PROJECTIONS,
+        },
+        ExpertIsqCase {
             name: "HunYuanMoEV1Loader",
             loader: Box::new(HunYuanMoEV1Loader),
             config: "",
@@ -789,6 +808,29 @@ fn native_gguf_isq_predicates_match_model_linear_sites() -> Result<()> {
     }
 
     assert_default_isq_paths(
+        "DeepSeekV4Loader",
+        &DeepSeekV4Loader,
+        "",
+        &[
+            "model.layers.0.self_attn.q_a_proj.weight",
+            "model.layers.0.self_attn.q_b_proj.weight",
+            "model.layers.0.self_attn.kv_proj.weight",
+            "model.layers.0.self_attn.o_a_proj.weight",
+            "model.layers.0.self_attn.o_b_proj.weight",
+            "model.layers.0.self_attn.compressor.kv_proj.weight",
+            "model.layers.0.self_attn.compressor.gate_proj.weight",
+            "model.layers.0.self_attn.compressor.indexer.q_b_proj.weight",
+            "model.layers.0.self_attn.compressor.indexer.scorer.weights_proj.weight",
+        ],
+        &[
+            "model.layers.0.self_attn.q_a_norm.weight",
+            "model.layers.0.self_attn.kv_norm.weight",
+            "model.layers.0.self_attn.compressor.position_bias",
+            "model.layers.0.mlp.gate.weight",
+        ],
+    )?;
+
+    assert_default_isq_paths(
         "GraniteMoeHybridLoader",
         &GraniteMoeHybridLoader,
         "",
@@ -860,6 +902,7 @@ fn native_gguf_moqe_predicates_exclude_the_shared_trunk() -> Result<()> {
             "DeepSeekV32Loader",
             &DeepSeekV32Loader as &dyn IsqModelLoader,
         ),
+        ("DeepSeekV4Loader", &DeepSeekV4Loader as &dyn IsqModelLoader),
         (
             "HunYuanMoEV1Loader",
             &HunYuanMoEV1Loader as &dyn IsqModelLoader,
@@ -947,7 +990,7 @@ fn native_gguf_moqe_predicates_exclude_the_shared_trunk() -> Result<()> {
 
 #[test]
 fn concrete_normal_loaders_scope_promoted_isq_tensors() {
-    let loaders: [(&str, &dyn IsqModelLoader); 31] = [
+    let loaders: [(&str, &dyn IsqModelLoader); 32] = [
         ("MistralLoader", &MistralLoader),
         ("GemmaLoader", &GemmaLoader),
         ("LlamaLoader", &LlamaLoader),
@@ -964,6 +1007,7 @@ fn concrete_normal_loaders_scope_promoted_isq_tensors() {
         ("DeepSeekV2Loader", &DeepSeekV2Loader),
         ("DeepSeekV3Loader", &DeepSeekV3Loader),
         ("DeepSeekV32Loader", &DeepSeekV32Loader),
+        ("DeepSeekV4Loader", &DeepSeekV4Loader),
         ("Qwen3Loader", &Qwen3Loader),
         ("HunYuanDenseV1Loader", &HunYuanDenseV1Loader),
         ("HunYuanMoEV1Loader", &HunYuanMoEV1Loader),

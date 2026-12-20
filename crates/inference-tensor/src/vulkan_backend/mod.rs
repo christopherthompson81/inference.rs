@@ -2908,23 +2908,26 @@ pub(crate) fn gated_rmsnorm(
 }
 
 // the op and its two parameters; None where only the elementwise kernel has it (not the matvecs ending in a GLU)
-fn glu_op(act: crate::vulkan::GluAct) -> (MapOp, [f32; 2]) {
+fn glu_op(act: crate::vulkan::GluAct) -> Option<(MapOp, [f32; 2])> {
     use crate::vulkan::GluAct as G;
-    match act {
+    Some(match act {
         G::Silu => (MapOp::SiluMul, [0.0; 2]),
         G::Gelu => (MapOp::GeluMul, [0.0; 2]),
         G::Relu => (MapOp::ReluMul, [0.0; 2]),
         G::GeluErf => (MapOp::GeluErfMul, [0.0; 2]),
         G::Sigmoid => (MapOp::SigmoidMul, [0.0; 2]),
         G::SoftcapSilu { gate, up } => (MapOp::SoftcapSiluMul, [gate as f32, up as f32]),
-    }
+        G::ClampedSilu { .. } => return None,
+    })
 }
 
 pub(crate) fn glu(a: &Tensor, b: &Tensor, act: crate::vulkan::GluAct) -> Result<Option<Tensor>> {
     if a.dims() != b.dims() || !computed(a.dtype()) || b.dtype() != a.dtype() {
         return Ok(None);
     }
-    let (op, params) = glu_op(act);
+    let Some((op, params)) = glu_op(act) else {
+        return Ok(None);
+    };
     let (a_storage, a_l) = a.storage_and_layout();
     let (b_storage, b_l) = b.storage_and_layout();
     let (crate::Storage::Vulkan(a_vk), crate::Storage::Vulkan(b_vk)) = (&*a_storage, &*b_storage)
@@ -5717,10 +5720,16 @@ pub(crate) fn glu_mat_vec(
         || !l.is_contiguous()
         || l.shape().dims().last() != Some(&k)
         || !(1..=inference_vulkan::MATVEC_MAX_ROWS).contains(&rows)
-        || matches!(act, crate::vulkan::GluAct::SoftcapSilu { .. })
+        || matches!(
+            act,
+            crate::vulkan::GluAct::SoftcapSilu { .. } | crate::vulkan::GluAct::ClampedSilu { .. }
+        )
     {
         return Ok(None);
     }
+    let Some((op, _)) = glu_op(act) else {
+        return Ok(None);
+    };
     let out = x.empty(rows * n, x.dtype)?;
     let residual = crate::residual::residual_activations();
     let scratch = Arc::new(x.device.buffer(MatVec::scratch_bytes(rows, k, residual))?);
@@ -5732,7 +5741,7 @@ pub(crate) fn glu_mat_vec(
                 ty,
                 gate: &gate,
                 up: &up,
-                act: glu_op(act).0,
+                act: op,
                 scales,
                 rows: n,
                 cols: k,

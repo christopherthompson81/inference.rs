@@ -272,6 +272,7 @@ class NormalLoaderType(str, Enum):
     DEEPSEEKV2 = "deepseekv2"
     DEEPSEEKV3 = "deepseekv3"
     DEEPSEEKV32 = "deepseekv32"
+    DEEPSEEKV4 = "deepseekv4"
     QWEN3 = "qwen3"
     GLM4 = "glm4"
     GLM4MOELITE = "glm4moelite"

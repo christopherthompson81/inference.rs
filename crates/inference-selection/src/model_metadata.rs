@@ -147,6 +147,14 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("deepseek-ai/DeepSeek-V3.2-Exp")],
             },
+            Self::DeepSeekV4 => ArchMetadata {
+                families: &["DeepSeek-V4"],
+                modalities: m,
+                examples: &[
+                    ex!("deepseek-ai/DeepSeek-V4-Flash", "DeepSeek-V4-Flash"),
+                    ex!("deepseek-ai/DeepSeek-V4-Pro", "DeepSeek-V4-Pro"),
+                ],
+            },
             Self::Qwen3 => ArchMetadata {
                 families: &["Qwen3"],
                 modalities: m,

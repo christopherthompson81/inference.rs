@@ -45,6 +45,7 @@ pub mod loss;
 pub mod matformer;
 pub mod media_inputs;
 pub mod metal;
+pub mod mhc;
 pub mod mla;
 pub mod model;
 pub mod moe;

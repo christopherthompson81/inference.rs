@@ -296,6 +296,8 @@ impl GgufBindingResolver for HashMap<String, GgufTensorBinding> {
     }
 }
 
+const GGML_TYPE_I32: u32 = 26;
+
 pub struct GgufWeightSource {
     archive: Arc<GgufArchive>,
     bindings: HashMap<String, GgufTensorBinding>,
@@ -444,6 +446,13 @@ impl GgufWeightSource {
 
     fn materialize_binding(&self, binding: &GgufTensorBinding, device: &Device) -> Result<Tensor> {
         match binding {
+            GgufTensorBinding::Tensor(name)
+                if self.archive.tensor_info(name)?.dtype().raw() == GGML_TYPE_I32 =>
+            {
+                let info = self.archive.tensor_info(name)?;
+                let bytes = self.archive.tensor_data(name)?.into_bytes();
+                Tensor::from_raw_buffer(&bytes, DType::I32, info.shape(), device)
+            }
             GgufTensorBinding::Tensor(name)
                 if self
                     .archive
@@ -1481,7 +1490,7 @@ fn validate_binding_storage(
     match binding {
         GgufTensorBinding::Tensor(name) => {
             let dtype = archive.tensor_info(name)?.dtype();
-            if dtype.gguf_type().is_none() {
+            if dtype.raw() != GGML_TYPE_I32 && dtype.gguf_type().is_none() {
                 inference_tensor::bail!(
                     "GGUF tensor `{name}` uses dtype {} ({}) for native binding `{native_name}`; \
                      direct GGUF loading currently supports {DIRECT_GGUF_DTYPES}",
@@ -1695,7 +1704,13 @@ fn infer_binding_dtype(
     source_dtype: DType,
 ) -> Result<DType> {
     match binding {
-        GgufTensorBinding::Tensor(_) => Ok(source_dtype),
+        GgufTensorBinding::Tensor(name) => {
+            if archive.tensor_info(name)?.dtype().raw() == GGML_TYPE_I32 {
+                Ok(DType::I32)
+            } else {
+                Ok(source_dtype)
+            }
+        }
         GgufTensorBinding::Mxfp4Blocks(name) | GgufTensorBinding::Mxfp4Scales(name) => {
             let info = archive.tensor_info(name)?;
             validate_mxfp4(info.dtype().raw(), info.shape(), name)?;
