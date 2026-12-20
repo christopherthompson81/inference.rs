@@ -4,6 +4,7 @@
 mod metadata;
 mod nemotron_h;
 mod pre_hashes;
+mod qwen;
 mod text;
 mod vocab;
 
@@ -69,6 +70,7 @@ enum SourceDType {
     F32,
     F16,
     Bf16,
+    I64,
 }
 
 impl SourceDType {
@@ -77,6 +79,7 @@ impl SourceDType {
             "F32" => Self::F32,
             "F16" => Self::F16,
             "BF16" => Self::Bf16,
+            "I64" => Self::I64,
             other => anyhow::bail!("checkpoint tensors of {other} are not converted yet"),
         })
     }
@@ -85,6 +88,7 @@ impl SourceDType {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::Bf16 => 2,
+            Self::I64 => 8,
         }
     }
 
@@ -93,6 +97,7 @@ impl SourceDType {
             Self::F32 => GGML_F32,
             Self::F16 => GGML_F16,
             Self::Bf16 => GGML_BF16,
+            Self::I64 => GGML_F32,
         }
     }
 }
@@ -233,6 +238,22 @@ impl Checkpoint {
         Ok(bytes)
     }
 
+    fn read_i64(&self, name: &str) -> Result<Vec<i64>> {
+        let tensor = self.tensor(name)?;
+        anyhow::ensure!(
+            tensor.dtype == SourceDType::I64,
+            "{name} has dtype {:?}, expected I64",
+            tensor.dtype
+        );
+        let raw = self.raw(name)?;
+        Ok(raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| i64::from_le_bytes(*b))
+            .collect())
+    }
+
     /// `--outtype auto`: the first tensor of two or more dimensions decides, BF16 staying BF16 and anything else
     /// becoming F16.
     fn guessed_outtype(&self) -> FloatType {
@@ -248,28 +269,83 @@ impl Checkpoint {
     }
 }
 
-/// What a converted tensor does to its source values beyond retyping them.
-#[derive(Clone, Debug, PartialEq)]
-enum ValueOp {
+/// Structural raw-byte transform applied to one source part before optional float value ops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PartOp {
     None,
-    // Mamba-2's A from its log: `-exp(A_log)` correctly rounded to f32; llama.cpp's is torch's, whose CPU exp (MKL's
-    // or SLEEF's, by build and machine) is off by an ulp in a few percent of values
-    NegExp,
     // `LlamaModel.permute`: each head's rotary halves interleaved, rows of `heads` heads
-    RotaryPermute { heads: usize },
+    RotaryPermute {
+        heads: usize,
+    },
+    // Splits a 3D `[n_expert, 2*n_ff, n_embd]` tensor along axis 1 into its first (`second=false`) or second half
+    SplitHalf {
+        second: bool,
+    },
+    // Slices `[start..start + len]` along axis 0
+    SliceAxis0 {
+        start: usize,
+        len: usize,
+    },
+    // `Qwen3NextModel._split_qkvz`: deinterleaves per-k-head `[q, k, v, z]` blocks along axis 0
+    SplitQkvz {
+        num_k_heads: usize,
+        q_dim: usize,
+        k_dim: usize,
+        v_dim: usize,
+        z_dim: usize,
+        take_z: bool,
+    },
+    // `_LinearAttentionVReorderBase._reorder_v_heads`: grouped `[k, v_per_k, head_dim]` -> tiled `[v_per_k, k, head_dim]`
+    ReorderVHeads {
+        dim: usize,
+        start_offset: usize,
+        num_k_heads: usize,
+        num_v_per_k: usize,
+        head_dim: usize,
+    },
+}
+
+/// One checkpoint tensor part contributing to a GGUF tensor.
+#[derive(Clone, Debug)]
+pub(crate) struct Part {
+    pub name: String,
+    pub op: PartOp,
+}
+
+impl Part {
+    pub fn plain(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            op: PartOp::None,
+        }
+    }
+
+    pub fn with_op(name: impl Into<String>, op: PartOp) -> Self {
+        Self {
+            name: name.into(),
+            op,
+        }
+    }
+}
+
+/// What a converted tensor does to its source float values beyond retyping them.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ValueOp {
+    None,
+    // Mamba-2 / GDN A from its log: `-exp(A_log)` correctly rounded to f32
+    NegExp,
     // Synthesized tensor (e.g. Llama 3 `rope_freqs.weight`) with no checkpoint source tensor
     Generated(Vec<f32>),
-    // Splits a 3D `[n_expert, 2*n_ff, n_embd]` tensor along axis 1 into its first (`second=false`) or second half
-    SplitHalf { second: bool },
-    // Gemma / Gemma 2 RMSNorm weights are stored centered at 0 in HF and shifted by +1.0 in GGUF
+    // Gemma / Qwen3.5 RMSNorm weights are stored centered at 0 in HF and shifted by +1.0 in GGUF
     AddOne,
 }
 
-/// One GGUF tensor: its checkpoint parts (stacked or concatenated along the outermost dimension), what is done to
+/// One GGUF tensor: its checkpoint parts (stacked or concatenated along axis 0 or axis 1), what is done to
 /// them, its shape (outermost first) and its GGUF type.
 struct TensorPlan {
     name: String,
-    parts: Vec<String>,
+    parts: Vec<Part>,
+    concat_axis1: bool,
     op: ValueOp,
     shape: Vec<usize>,
     ggml: u32,
@@ -277,12 +353,13 @@ struct TensorPlan {
 
 /// What an architecture's converter emits for one GGUF tensor, before the type rule picks its type.
 pub(crate) struct Emitted {
-    name: String,
-    parts: Vec<String>,
-    op: ValueOp,
-    shape: Vec<usize>,
+    pub name: String,
+    pub parts: Vec<Part>,
+    pub concat_axis1: bool,
+    pub op: ValueOp,
+    pub shape: Vec<usize>,
     // the architecture's `_tensor_requires_f32` match on the tensor's role
-    role_f32: bool,
+    pub role_f32: bool,
 }
 
 /// `ModelBase.prepare_tensors`' type rule for a float output: F32 for one-dimensional tensors, norms, the roles that
@@ -315,6 +392,7 @@ pub struct HfGgufSource {
 enum Architecture {
     NemotronH,
     Text(text::TextFamily),
+    Qwen(qwen::QwenFamily),
 }
 
 fn architecture(dir: &Path) -> Result<Option<Architecture>> {
@@ -335,6 +413,20 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         "Qwen3MoeForCausalLM" => Some(Architecture::Text(text::TextFamily::Qwen3Moe)),
         "GemmaForCausalLM" => Some(Architecture::Text(text::TextFamily::Gemma)),
         "Gemma2ForCausalLM" => Some(Architecture::Text(text::TextFamily::Gemma2)),
+        "QWenLMHeadModel" => Some(Architecture::Qwen(qwen::QwenFamily::Qwen)),
+        "Qwen3NextForCausalLM" => Some(Architecture::Qwen(qwen::QwenFamily::Qwen3Next)),
+        "Qwen3_5ForConditionalGeneration" | "Qwen3_5ForCausalLM" | "Qwen3_5TextModel" => {
+            Some(Architecture::Qwen(qwen::QwenFamily::Qwen35))
+        }
+        "Qwen3_5MoeForConditionalGeneration" | "Qwen3_5MoeForCausalLM" => {
+            Some(Architecture::Qwen(qwen::QwenFamily::Qwen35Moe))
+        }
+        "Qwen4ExpForConditionalGeneration"
+        | "Qwen4ExpForCausalLM"
+        | "Qwen4MoeForConditionalGeneration"
+        | "Qwen4MoeForCausalLM"
+        | "Qwen4ForConditionalGeneration"
+        | "Qwen4ForCausalLM" => Some(Architecture::Qwen(qwen::QwenFamily::Qwen4Exp)),
         _ => None,
     }))
 }
@@ -354,6 +446,7 @@ impl HfGgufSource {
         let converted = match arch {
             Architecture::NemotronH => nemotron_h::convert(&checkpoint, outtype, options)?,
             Architecture::Text(family) => text::convert(&checkpoint, family, outtype, options)?,
+            Architecture::Qwen(family) => qwen::convert(&checkpoint, family, outtype, options)?,
         };
         let mut plans = HashMap::new();
         let mut tensor_order = Vec::new();
@@ -374,6 +467,7 @@ impl HfGgufSource {
                 TensorPlan {
                     name: emitted.name,
                     parts: emitted.parts,
+                    concat_axis1: emitted.concat_axis1,
                     op: emitted.op,
                     shape: emitted.shape,
                     ggml,
@@ -415,48 +509,130 @@ impl HfGgufSource {
         Ok(bytes)
     }
 
+    fn build_part(&self, part: &Part, plan: &TensorPlan) -> Result<Vec<u8>> {
+        let source = self.checkpoint.tensor(&part.name)?;
+        let mut raw = self.checkpoint.raw(&part.name)?;
+        match part.op {
+            PartOp::None => {}
+            PartOp::RotaryPermute { heads } => {
+                raw = rotary_permute(&raw, &source.shape, source.dtype.size(), heads)
+                    .with_context(|| format!("permuting {} for {}", part.name, plan.name))?;
+            }
+            PartOp::SplitHalf { second } => {
+                raw = split_axis1_half(&raw, &source.shape, source.dtype.size(), second)
+                    .with_context(|| format!("splitting {} for {}", part.name, plan.name))?;
+            }
+            PartOp::SliceAxis0 { start, len } => {
+                raw = slice_axis0(&raw, &source.shape, source.dtype.size(), start, len)
+                    .with_context(|| format!("slicing {} for {}", part.name, plan.name))?;
+            }
+            PartOp::SplitQkvz {
+                num_k_heads,
+                q_dim,
+                k_dim,
+                v_dim,
+                z_dim,
+                take_z,
+            } => {
+                raw = split_qkvz(
+                    &raw,
+                    &source.shape,
+                    source.dtype.size(),
+                    num_k_heads,
+                    q_dim,
+                    k_dim,
+                    v_dim,
+                    z_dim,
+                    take_z,
+                )
+                .with_context(|| format!("splitting qkvz {} for {}", part.name, plan.name))?;
+            }
+            PartOp::ReorderVHeads {
+                dim,
+                start_offset,
+                num_k_heads,
+                num_v_per_k,
+                head_dim,
+            } => {
+                raw = reorder_v_heads(
+                    &raw,
+                    &source.shape,
+                    source.dtype.size(),
+                    dim,
+                    start_offset,
+                    num_k_heads,
+                    num_v_per_k,
+                    head_dim,
+                )
+                .with_context(|| format!("reordering V heads {} for {}", part.name, plan.name))?;
+            }
+        }
+        if !matches!(plan.op, ValueOp::NegExp | ValueOp::AddOne)
+            && source.dtype != SourceDType::I64
+            && source.dtype.ggml() == plan.ggml
+        {
+            return Ok(raw);
+        }
+        let mut values = decode(&raw, source.dtype);
+        match plan.op {
+            ValueOp::NegExp => {
+                for v in &mut values {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let exp = f64::from(*v).exp() as f32;
+                    *v = -exp;
+                }
+            }
+            ValueOp::AddOne => {
+                for v in &mut values {
+                    *v += 1.0;
+                }
+            }
+            ValueOp::None | ValueOp::Generated(_) => {}
+        }
+        let mut encoded = Vec::new();
+        encode(&values, plan.ggml, &mut encoded);
+        Ok(encoded)
+    }
+
     fn build(&self, plan: &TensorPlan) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         if let ValueOp::Generated(values) = &plan.op {
             encode(values, plan.ggml, &mut out);
+        } else if plan.concat_axis1 {
+            anyhow::ensure!(
+                plan.shape.len() == 2,
+                "{}: axis-1 concat requires a 2D shape, got {:?}",
+                plan.name,
+                plan.shape
+            );
+            let rows = plan.shape[0];
+            let built: Vec<Vec<u8>> = plan
+                .parts
+                .iter()
+                .map(|part| self.build_part(part, plan))
+                .collect::<Result<_>>()?;
+            let row_strides: Vec<usize> = built
+                .iter()
+                .map(|b| {
+                    anyhow::ensure!(
+                        rows > 0 && b.len().is_multiple_of(rows),
+                        "{}: part byte len {} not divisible by {rows} rows",
+                        plan.name,
+                        b.len()
+                    );
+                    Ok(b.len() / rows)
+                })
+                .collect::<Result<_>>()?;
+            out.reserve(built.iter().map(Vec::len).sum());
+            for r in 0..rows {
+                for (b, &stride) in built.iter().zip(&row_strides) {
+                    out.extend_from_slice(&b[r * stride..(r + 1) * stride]);
+                }
+            }
         } else {
             for part in &plan.parts {
-                let source = self.checkpoint.tensor(part)?;
-                let mut raw = self.checkpoint.raw(part)?;
-                match plan.op {
-                    ValueOp::RotaryPermute { heads } => {
-                        raw = rotary_permute(&raw, &source.shape, source.dtype.size(), heads)
-                            .with_context(|| format!("permuting {part} for {}", plan.name))?;
-                    }
-                    ValueOp::SplitHalf { second } => {
-                        raw = split_axis1_half(&raw, &source.shape, source.dtype.size(), second)
-                            .with_context(|| format!("splitting {part} for {}", plan.name))?;
-                    }
-                    ValueOp::None | ValueOp::NegExp | ValueOp::AddOne | ValueOp::Generated(_) => {}
-                }
-                if !matches!(plan.op, ValueOp::NegExp | ValueOp::AddOne)
-                    && source.dtype.ggml() == plan.ggml
-                {
-                    out.extend_from_slice(&raw);
-                    continue;
-                }
-                let mut values = decode(&raw, source.dtype);
-                match plan.op {
-                    ValueOp::NegExp => {
-                        for v in &mut values {
-                            #[allow(clippy::cast_possible_truncation)]
-                            let exp = f64::from(*v).exp() as f32;
-                            *v = -exp;
-                        }
-                    }
-                    ValueOp::AddOne => {
-                        for v in &mut values {
-                            *v += 1.0;
-                        }
-                    }
-                    _ => {}
-                }
-                encode(&values, plan.ggml, &mut out);
+                let encoded = self.build_part(part, plan)?;
+                out.extend_from_slice(&encoded);
             }
         }
         let elements = plan.shape.iter().product::<usize>();
@@ -471,6 +647,115 @@ impl HfGgufSource {
             out.len()
         );
         Ok(out)
+    }
+}
+
+fn slice_axis0(
+    raw: &[u8],
+    shape: &[usize],
+    elem: usize,
+    start: usize,
+    len: usize,
+) -> Result<Vec<u8>> {
+    let rows = shape.first().copied().unwrap_or(0);
+    anyhow::ensure!(
+        start + len <= rows,
+        "slice {start}..{} out of bounds for {rows} rows",
+        start + len
+    );
+    let row_bytes = shape[1..].iter().product::<usize>() * elem;
+    Ok(raw[start * row_bytes..(start + len) * row_bytes].to_vec())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_qkvz(
+    raw: &[u8],
+    shape: &[usize],
+    elem: usize,
+    num_k_heads: usize,
+    q_dim: usize,
+    k_dim: usize,
+    v_dim: usize,
+    z_dim: usize,
+    take_z: bool,
+) -> Result<Vec<u8>> {
+    let rows = shape.first().copied().unwrap_or(0);
+    let chunk = q_dim + k_dim + v_dim + z_dim;
+    anyhow::ensure!(
+        rows == num_k_heads * chunk,
+        "qkvz rows {rows} != {num_k_heads} * {chunk}"
+    );
+    let row_bytes = shape[1..].iter().product::<usize>() * elem;
+    let mut out = Vec::new();
+    let copy_band = |out: &mut Vec<u8>, band_start: usize, band_len: usize| {
+        for g in 0..num_k_heads {
+            let src_row = g * chunk + band_start;
+            out.extend_from_slice(&raw[src_row * row_bytes..(src_row + band_len) * row_bytes]);
+        }
+    };
+    if take_z {
+        out.reserve(num_k_heads * z_dim * row_bytes);
+        copy_band(&mut out, q_dim + k_dim + v_dim, z_dim);
+    } else {
+        out.reserve(num_k_heads * (q_dim + k_dim + v_dim) * row_bytes);
+        copy_band(&mut out, 0, q_dim);
+        copy_band(&mut out, q_dim, k_dim);
+        copy_band(&mut out, q_dim + k_dim, v_dim);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reorder_v_heads(
+    raw: &[u8],
+    shape: &[usize],
+    elem: usize,
+    dim: usize,
+    start_offset: usize,
+    num_k_heads: usize,
+    num_v_per_k: usize,
+    head_dim: usize,
+) -> Result<Vec<u8>> {
+    let v_total = num_k_heads * num_v_per_k * head_dim;
+    if dim == 0 {
+        let rows = shape.first().copied().unwrap_or(0);
+        anyhow::ensure!(
+            start_offset + v_total == rows,
+            "V-head axis-0 reorder expects {} + {} == {rows}",
+            start_offset,
+            v_total
+        );
+        let row_bytes = shape[1..].iter().product::<usize>() * elem;
+        let mut out = Vec::with_capacity(raw.len());
+        out.extend_from_slice(&raw[..start_offset * row_bytes]);
+        for vp in 0..num_v_per_k {
+            for k in 0..num_k_heads {
+                let src = start_offset + (k * num_v_per_k + vp) * head_dim;
+                out.extend_from_slice(&raw[src * row_bytes..(src + head_dim) * row_bytes]);
+            }
+        }
+        Ok(out)
+    } else if dim == 1 {
+        anyhow::ensure!(
+            shape.len() == 2 && start_offset == 0 && shape[1] == v_total,
+            "V-head axis-1 reorder expects 2D [rows, {v_total}], got {shape:?}"
+        );
+        let (rows, cols) = (shape[0], shape[1]);
+        let head_bytes = head_dim * elem;
+        let row_bytes = cols * elem;
+        let mut out = Vec::with_capacity(raw.len());
+        for r in 0..rows {
+            let row = &raw[r * row_bytes..(r + 1) * row_bytes];
+            for vp in 0..num_v_per_k {
+                for k in 0..num_k_heads {
+                    let src = (k * num_v_per_k + vp) * head_bytes;
+                    out.extend_from_slice(&row[src..src + head_bytes]);
+                }
+            }
+        }
+        Ok(out)
+    } else {
+        anyhow::bail!("unsupported V-head reorder dim {dim}");
     }
 }
 
@@ -533,6 +818,12 @@ fn decode(raw: &[u8], dtype: SourceDType) -> Vec<f32> {
             .0
             .iter()
             .map(|b| half::bf16::from_le_bytes(*b).to_f32())
+            .collect(),
+        SourceDType::I64 => raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| i64::from_le_bytes(*b) as f32)
             .collect(),
     }
 }
@@ -621,5 +912,37 @@ mod tests {
         let second = split_axis1_half(&raw, &[2, 4, 2], 1, true).unwrap();
         assert_eq!(first, vec![0, 1, 2, 3, 8, 9, 10, 11]);
         assert_eq!(second, vec![4, 5, 6, 7, 12, 13, 14, 15]);
+    }
+
+    #[test]
+    fn slice_axis0_extracts_row_range() {
+        let raw = (0u8..12).collect::<Vec<_>>();
+        assert_eq!(
+            slice_axis0(&raw, &[4, 3], 1, 1, 2).unwrap(),
+            vec![3, 4, 5, 6, 7, 8]
+        );
+    }
+
+    #[test]
+    fn split_qkvz_deinterleaves_per_head_blocks() {
+        // 2 k-heads, each block has q(1), k(1), v(2), z(2) rows of 1 byte
+        let raw = (0u8..12).collect::<Vec<_>>();
+        let qkv = split_qkvz(&raw, &[12, 1], 1, 2, 1, 1, 2, 2, false).unwrap();
+        let z = split_qkvz(&raw, &[12, 1], 1, 2, 1, 1, 2, 2, true).unwrap();
+        // q: [0, 6], k: [1, 7], v: [2, 3, 8, 9]; z: [4, 5, 10, 11]
+        assert_eq!(qkv, vec![0, 6, 1, 7, 2, 3, 8, 9]);
+        assert_eq!(z, vec![4, 5, 10, 11]);
+    }
+
+    #[test]
+    fn reorder_v_heads_reorders_axis0_with_prefix_and_axis1() {
+        // axis 0: 2 prefix rows [100, 101], then k=2, v_per_k=2, head_dim=1 -> [0, 1, 2, 3] becomes [0, 2, 1, 3]
+        let raw0 = vec![100u8, 101, 0, 1, 2, 3];
+        let out0 = reorder_v_heads(&raw0, &[6, 1], 1, 0, 2, 2, 2, 1).unwrap();
+        assert_eq!(out0, vec![100, 101, 0, 2, 1, 3]);
+        // axis 1: 2 rows of 4 cols, k=2, v_per_k=2, head_dim=1
+        let raw1 = vec![0u8, 1, 2, 3, 4, 5, 6, 7];
+        let out1 = reorder_v_heads(&raw1, &[2, 4], 1, 1, 0, 2, 2, 1).unwrap();
+        assert_eq!(out1, vec![0, 2, 1, 3, 4, 6, 5, 7]);
     }
 }

@@ -7,7 +7,9 @@ use anyhow::{Context, Result};
 use serde_json::{Map, Value as Json};
 
 use super::metadata::{DefaultValue, Hparams, MetadataWriter, count, write_sampling_metadata};
-use super::{Checkpoint, ConvertOptions, Converted, Emitted, FloatType, ValueOp, vocab};
+use super::{
+    Checkpoint, ConvertOptions, Converted, Emitted, FloatType, Part, PartOp, ValueOp, vocab,
+};
 
 const QUANTIZATION_VERSION: usize = 2;
 const CODELLAMA_VOCAB_SIZE: usize = 32_016;
@@ -243,7 +245,7 @@ impl TextFamily {
     }
 }
 
-fn flatten_text_config(raw: &Json) -> Json {
+pub(super) fn flatten_text_config(raw: &Json) -> Json {
     let mut config = raw.clone();
     if let Some(text) = config.get("text_config").cloned()
         && let (Json::Object(map), Json::Object(text)) = (&mut config, text)
@@ -253,7 +255,7 @@ fn flatten_text_config(raw: &Json) -> Json {
     config
 }
 
-fn hf_class(config: &Json) -> Option<&str> {
+pub(super) fn hf_class(config: &Json) -> Option<&str> {
     config
         .get("architectures")
         .and_then(Json::as_array)
@@ -318,7 +320,7 @@ fn build_hparams(checkpoint: &Checkpoint, family: TextFamily) -> Result<Hparams>
 }
 
 // Mirrors `TextModel.__init__`'s normalization of `rope_parameters` / `rope_scaling`.
-fn normalize_rope_parameters(hp: &Hparams) -> Map<String, Json> {
+pub(super) fn normalize_rope_parameters(hp: &Hparams) -> Map<String, Json> {
     let mut rope = hp
         .get("rope_parameters")
         .filter(|v| v.is_object())
@@ -375,7 +377,7 @@ fn normalize_rope_parameters(hp: &Hparams) -> Map<String, Json> {
     rope
 }
 
-fn full_rope_params(rope: &Map<String, Json>) -> &Map<String, Json> {
+pub(super) fn full_rope_params(rope: &Map<String, Json>) -> &Map<String, Json> {
     rope.get("full_attention")
         .and_then(Json::as_object)
         .unwrap_or(rope)
@@ -638,6 +640,7 @@ fn llama3_rope_freqs(hp: &Hparams) -> Result<Option<Emitted>> {
     Ok(Some(Emitted {
         name: "rope_freqs.weight".to_string(),
         parts: Vec::new(),
+        concat_axis1: false,
         op: ValueOp::Generated(factors),
         shape: vec![half],
         role_f32: true,
@@ -774,10 +777,47 @@ fn write_gemma_metadata(
     Ok(())
 }
 
-fn should_skip_tensor(name: &str) -> bool {
+pub(super) fn should_skip_tensor(name: &str) -> bool {
     name.ends_with(".attention.masked_bias")
         || name.ends_with(".attention.bias")
         || name.ends_with(".rotary_emb.inv_freq")
+}
+
+// Mirrors `TextModel.filter_tensors` multimodal tower exclusion.
+pub(super) fn is_multimodal_tensor(source: &str) -> bool {
+    let name = source.strip_prefix("model.").unwrap_or(source);
+    const PREFIXES: &[&str] = &[
+        "mlp",
+        "vit.",
+        "vpm.",
+        "siglip2.",
+        "conformer.",
+        "connector.",
+        "merger.",
+        "resampler.",
+        "sound_encoder.",
+        "sound_projection.",
+        "speech_embeddings.",
+    ];
+    const SUBSTRINGS: &[&str] = &[
+        "visual.",
+        "vision.",
+        "audio.",
+        "talker.",
+        "vision_",
+        "audio_",
+        "token2wav.",
+        "code2wav.",
+        "projector.",
+        "pre_mm_projector_norm",
+        "image_newline",
+        "view_seperator",
+        "patch_embed",
+        "patch_embedding",
+        "patch_merger.",
+        "patch_merge_mlp.",
+    ];
+    PREFIXES.iter().any(|p| name.starts_with(p)) || SUBSTRINGS.iter().any(|s| name.contains(s))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -822,7 +862,8 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
             };
             out.push(Emitted {
                 name: gguf.to_string(),
-                parts: vec![source.clone()],
+                parts: vec![Part::plain(source)],
+                concat_axis1: false,
                 op,
                 shape: checkpoint.shape(source)?.to_vec(),
                 role_f32: false,
@@ -849,15 +890,17 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
             let half_shape = vec![shape[0], shape[1] / 2, shape[2]];
             out.push(Emitted {
                 name: format!("blk.{bid}.ffn_gate_exps.weight"),
-                parts: vec![source.clone()],
-                op: ValueOp::SplitHalf { second: false },
+                parts: vec![Part::with_op(source, PartOp::SplitHalf { second: false })],
+                concat_axis1: false,
+                op: ValueOp::None,
                 shape: half_shape.clone(),
                 role_f32: false,
             });
             out.push(Emitted {
                 name: format!("blk.{bid}.ffn_up_exps.weight"),
-                parts: vec![source.clone()],
-                op: ValueOp::SplitHalf { second: true },
+                parts: vec![Part::with_op(source, PartOp::SplitHalf { second: true })],
+                concat_axis1: false,
+                op: ValueOp::None,
                 shape: half_shape,
                 role_f32: false,
             });
@@ -866,7 +909,8 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
         if family.is_qwen_moe() && suffix == "mlp.experts.down_proj" {
             out.push(Emitted {
                 name: format!("blk.{bid}.ffn_down_exps.weight"),
-                parts: vec![source.clone()],
+                parts: vec![Part::plain(source)],
+                concat_axis1: false,
                 op: ValueOp::None,
                 shape: checkpoint.shape(source)?.to_vec(),
                 role_f32: false,
@@ -905,7 +949,8 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
                 shape.extend_from_slice(checkpoint.shape(&parts[0])?);
                 out.push(Emitted {
                     name: format!("blk.{bid}.{gguf}.weight"),
-                    parts,
+                    parts: parts.into_iter().map(Part::plain).collect(),
+                    concat_axis1: false,
                     op: ValueOp::None,
                     shape,
                     role_f32: false,
@@ -932,24 +977,25 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
                 .map(|(_, to)| *to)
                 .with_context(|| format!("can not map tensor `{source}`"))?
         };
-        let op = if family.is_gemma() && suffix.ends_with("norm.weight") {
-            ValueOp::AddOne
+        let (part_op, op) = if family.is_gemma() && suffix.ends_with("norm.weight") {
+            (PartOp::None, ValueOp::AddOne)
         } else if undo_permute {
             if matches!(suffix, "self_attn.q_proj.weight" | "self_attn.q_proj.bias") {
-                ValueOp::RotaryPermute { heads }
+                (PartOp::RotaryPermute { heads }, ValueOp::None)
             } else if matches!(suffix, "self_attn.k_proj.weight" | "self_attn.k_proj.bias") {
-                ValueOp::RotaryPermute { heads: kv_heads }
+                (PartOp::RotaryPermute { heads: kv_heads }, ValueOp::None)
             } else {
-                ValueOp::None
+                (PartOp::None, ValueOp::None)
             }
         } else {
-            ValueOp::None
+            (PartOp::None, ValueOp::None)
         };
         let role = gguf.split('.').next().unwrap_or_default();
         let role_f32 = F32_ROLES.contains(&role) && gguf.ends_with(".weight");
         out.push(Emitted {
             name: format!("blk.{bid}.{gguf}"),
-            parts: vec![source.clone()],
+            parts: vec![Part::with_op(source, part_op)],
+            concat_axis1: false,
             op,
             shape: checkpoint.shape(source)?.to_vec(),
             role_f32,
