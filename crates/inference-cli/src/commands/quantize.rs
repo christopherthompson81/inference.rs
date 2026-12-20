@@ -140,7 +140,10 @@ pub fn run_gguf_quantize(options: GgufQuantizeOptions) -> Result<()> {
                 .checkpoint
                 .clone()
                 .expect("clap requires a checkpoint without a model");
-            if gguf_requantize::is_inkling2_checkpoint(&dir) && options.tensor_types.is_empty() {
+            if gguf_requantize::is_inkling2_checkpoint(&dir)
+                && options.tensor_types.is_empty()
+                && options.outtype.is_none()
+            {
                 return write_inkling2_recipe(&options, &dir, gpu);
             }
             anyhow::ensure!(

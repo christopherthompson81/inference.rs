@@ -443,8 +443,16 @@ pub(super) fn write_text_metadata(
     ])? {
         w.u32(key("feed_forward_length"), ff)?;
     }
-    if let Some(heads) = hp.find_count(&["num_attention_heads", "n_head", "n_heads"])? {
-        w.u32(key("attention.head_count"), heads)?;
+    if let Some(head_val) = hp.find(&["num_attention_heads", "n_head", "n_heads"]) {
+        if let Some(arr) = head_val.as_array() {
+            let vals: Vec<usize> = arr
+                .iter()
+                .map(|v| count(v).context("non-count entry in num_attention_heads"))
+                .collect::<Result<_>>()?;
+            w.i32_array(key("attention.head_count"), &vals)?;
+        } else if let Some(heads) = count(&head_val) {
+            w.u32(key("attention.head_count"), heads)?;
+        }
     }
     if let Some(kv_val) = hp.find(&["num_key_value_heads", "n_kv_heads"]) {
         if let Some(arr) = kv_val.as_array() {
