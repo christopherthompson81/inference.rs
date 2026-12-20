@@ -379,6 +379,212 @@ pub(super) fn write_gemma_vocab(
     Ok(())
 }
 
+/// Real vocabulary size for Gemma 3's OOV row trimming (`Gemma3Model.modify_tensors`).
+pub(super) fn gemma3_real_vocab_size(dir: &Path) -> Result<usize> {
+    if dir.join("tokenizer.model").is_file() {
+        let model_bytes =
+            std::fs::read(dir.join("tokenizer.model")).context("reading tokenizer.model")?;
+        let pieces = parse_sentencepiece_pieces(&model_bytes)?;
+        let mut count = pieces.len();
+        if let Some(added) = read_json(dir, "added_tokens.json")?
+            && let Some(obj) = added.as_object()
+        {
+            for v in obj.values() {
+                if let Some(id) = v.as_u64() {
+                    count = count.max(id as usize + 1);
+                }
+            }
+        }
+        return Ok(count);
+    }
+    let tok = read_json(dir, "tokenizer.json")?
+        .context("Gemma 3 requires `tokenizer.model` or `tokenizer.json`")?;
+    let base = tok
+        .get("model")
+        .and_then(|m| m.get("vocab"))
+        .and_then(Json::as_object)
+        .map_or(0, serde_json::Map::len);
+    let added = tok
+        .get("added_tokens")
+        .and_then(Json::as_array)
+        .map_or(0, Vec::len);
+    Ok(base + added)
+}
+
+/// Gemma 4 vocabulary (`Gemma4Model.set_vocab` + `LlamaHfVocab`): reads `tokenizer.json`, marks chat/tool markers as
+/// `USER_DEFINED`, byte fallbacks `<0x..>` as `BYTE`, and special tokens as `CONTROL`.
+pub(super) fn write_gemma4_vocab(dir: &Path, out: &mut MetadataWriter) -> Result<()> {
+    const VISIBLE_TOKENS: &[&str] = &[
+        "<|channel>",
+        "<channel|>",
+        "<|tool_call>",
+        "<tool_call|>",
+        "<|tool_response>",
+        "<tool_response|>",
+        "<|\"|>",
+    ];
+    let tok = read_json(dir, "tokenizer.json")?
+        .context("Gemma 4 vocabulary requires `tokenizer.json`")?;
+    let vocab_obj = tok
+        .get("model")
+        .and_then(|m| m.get("vocab"))
+        .and_then(Json::as_object)
+        .context("`tokenizer.json` has no `model.vocab` object")?;
+
+    let mut added_by_id: std::collections::BTreeMap<usize, String> =
+        std::collections::BTreeMap::new();
+    let mut name_to_id: HashMap<String, usize> = vocab_obj
+        .iter()
+        .filter_map(|(k, v)| Some((k.clone(), usize::try_from(v.as_u64()?).ok()?)))
+        .collect();
+    if let Some(added) = tok.get("added_tokens").and_then(Json::as_array) {
+        for entry in added {
+            let Some(id) = entry.get("id").and_then(Json::as_u64).map(|x| x as usize) else {
+                continue;
+            };
+            let Some(content) = entry.get("content").and_then(Json::as_str) else {
+                continue;
+            };
+            name_to_id.insert(content.to_string(), id);
+            added_by_id.insert(id, content.to_string());
+        }
+    }
+    // `LlamaHfVocab` derives `special_ids` from `tokenizer.all_special_ids`, which transformers
+    // populates from named special-token entries in `tokenizer_config.json` / `special_tokens_map.json`.
+    let mut special_ids = std::collections::HashSet::new();
+    let collect_special_val = |v: &Json, ids: &mut std::collections::HashSet<usize>| {
+        if let Some(s) = v.as_str() {
+            if let Some(&id) = name_to_id.get(s) {
+                ids.insert(id);
+            }
+        } else if let Some(s) = v.get("content").and_then(Json::as_str) {
+            if let Some(&id) = name_to_id.get(s) {
+                ids.insert(id);
+            }
+        } else if let Some(arr) = v.as_array() {
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .or_else(|| item.get("content").and_then(Json::as_str));
+                if let Some(s) = s
+                    && let Some(&id) = name_to_id.get(s)
+                {
+                    ids.insert(id);
+                }
+            }
+        }
+    };
+    const SPECIAL_KEYS: &[&str] = &[
+        "bos_token",
+        "eos_token",
+        "unk_token",
+        "pad_token",
+        "sep_token",
+        "cls_token",
+        "mask_token",
+        "additional_special_tokens",
+        "extra_special_tokens",
+    ];
+    for file in ["special_tokens_map.json", "tokenizer_config.json"] {
+        if let Some(cfg) = read_json(dir, file)? {
+            for k in SPECIAL_KEYS {
+                if let Some(v) = cfg.get(*k) {
+                    collect_special_val(v, &mut special_ids);
+                }
+            }
+            if matches!(
+                cfg.get("tokenizer_class").and_then(Json::as_str),
+                Some("GemmaTokenizer" | "GemmaTokenizerFast")
+            ) && cfg.get("mask_token").is_none()
+                && let Some(&id) = name_to_id.get("<mask>")
+            {
+                special_ids.insert(id);
+            }
+        }
+    }
+
+    let base_size = vocab_obj.len();
+    let mut base_by_id: Vec<Option<String>> = vec![None; base_size];
+    for (text, id_val) in vocab_obj {
+        let Some(id) = id_val.as_u64().map(|x| x as usize) else {
+            continue;
+        };
+        if id < base_size {
+            base_by_id[id] = Some(text.clone());
+        }
+    }
+
+    let extra_added: Vec<(usize, String)> = added_by_id
+        .into_iter()
+        .filter(|(id, _)| *id >= base_size)
+        .collect();
+
+    let total = base_size + extra_added.len();
+    let mut tokens = Vec::with_capacity(total);
+    let mut scores = Vec::with_capacity(total);
+    let mut types = Vec::with_capacity(total);
+
+    let is_byte = |s: &str| {
+        s.len() == 6
+            && s.starts_with("<0x")
+            && s.ends_with('>')
+            && s.as_bytes()[3..5].iter().all(u8::is_ascii_hexdigit)
+    };
+
+    for (id, entry) in base_by_id.into_iter().enumerate() {
+        let text = entry.with_context(|| format!("missing base vocab token id {id}"))?;
+        let toktype = if VISIBLE_TOKENS.contains(&text.as_str()) {
+            TOKEN_USER_DEFINED
+        } else if is_byte(&text) {
+            TOKEN_BYTE
+        } else if special_ids.contains(&id) {
+            TOKEN_CONTROL
+        } else {
+            TOKEN_NORMAL
+        };
+        tokens.push(text);
+        scores.push(-1000.0f32);
+        types.push(toktype);
+    }
+    for (id, text) in extra_added {
+        let toktype = if VISIBLE_TOKENS.contains(&text.as_str()) {
+            TOKEN_USER_DEFINED
+        } else if special_ids.contains(&id) {
+            TOKEN_CONTROL
+        } else {
+            TOKEN_USER_DEFINED
+        };
+        tokens.push(text);
+        scores.push(-1000.0f32);
+        types.push(toktype);
+    }
+
+    out.string("tokenizer.ggml.model", "gemma4");
+    out.set(
+        "tokenizer.ggml.tokens",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            tokens
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    out.f32_array("tokenizer.ggml.scores", &scores);
+    out.set(
+        "tokenizer.ggml.token_type",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            types
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::I32)
+                .collect(),
+        ),
+    );
+    SpecialVocab::load(dir, Some(&tok), true, Some(total))?.write(out)?;
+    out.bool("tokenizer.ggml.add_space_prefix", false);
+    out.bool("tokenizer.ggml.add_bos_token", true);
+    Ok(())
+}
+
 /// The SentencePiece vocabulary as `TextModel._set_vocab_sentencepiece` writes it from `tokenizer.model`
 /// plus optional `added_tokens.json` and `tokenizer_config.json` overlays.
 pub(super) fn write_sentencepiece_vocab(
@@ -1213,7 +1419,7 @@ pub(super) fn write_inkling2_vocab(
     special.write(out)
 }
 
-fn write_bpe_vocab_opt(
+pub(super) fn write_bpe_vocab_opt(
     dir: &Path,
     vocab_size: Option<usize>,
     pad_multiple: usize,

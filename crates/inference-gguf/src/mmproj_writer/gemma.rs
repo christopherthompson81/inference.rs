@@ -474,3 +474,439 @@ pub fn gemma3n_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
 
     Ok(spec)
 }
+
+const GEMMA4_FAMILY: &str = "Gemma 4";
+const GEMMA4_COMPAT_IMAGE_SIZE: usize = 224;
+const GEMMA4_DEFAULT_MEL_BINS: usize = 128;
+const CLIP_BOUNDS: [&str; 4] = ["input_min", "input_max", "output_min", "output_max"];
+
+fn push_clippable_linear(
+    checkpoint: &Checkpoint,
+    tensors: &mut Vec<MmprojTensor>,
+    gguf_base: &str,
+    src_base: &str,
+) {
+    let linear_w = format!("{src_base}.linear.weight");
+    let plain_w = format!("{src_base}.weight");
+    if checkpoint.contains(&linear_w) {
+        tensors.push(MmprojTensor::new(
+            format!("{gguf_base}.weight"),
+            Source::tensor(linear_w),
+            Role::Matrix,
+        ));
+    } else if checkpoint.contains(&plain_w) {
+        tensors.push(MmprojTensor::new(
+            format!("{gguf_base}.weight"),
+            Source::tensor(plain_w),
+            Role::Matrix,
+        ));
+    }
+    for suffix in CLIP_BOUNDS {
+        let name = format!("{src_base}.{suffix}");
+        if checkpoint.contains(&name) {
+            tensors.push(MmprojTensor::new(
+                format!("{gguf_base}.{suffix}"),
+                Source::tensor(name).unsqueeze_scalar(),
+                Role::Float,
+            ));
+        }
+    }
+}
+
+pub fn gemma4_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
+    let vision = checkpoint
+        .config
+        .get("vision_config")
+        .context("Gemma 4 config has no `vision_config`")?;
+    let audio = checkpoint
+        .config
+        .get("audio_config")
+        .filter(|v| v.is_object());
+    let text_hidden = text_hidden_size(&checkpoint.config, GEMMA4_FAMILY)?;
+
+    let v_layers = req_usize(vision, &["num_hidden_layers", "n_layers"], GEMMA4_FAMILY)?;
+    let hidden_act = vision
+        .get("hidden_activation")
+        .and_then(|v| v.as_str())
+        .unwrap_or("gelu_pytorch_tanh");
+    if hidden_act != "gelu_pytorch_tanh" {
+        bail!(
+            "{GEMMA4_FAMILY}: expected hidden_activation=gelu_pytorch_tanh, found `{hidden_act}`"
+        );
+    }
+
+    let mut spec = MmprojSpec::default();
+    push_vision_header(
+        &mut spec.metadata,
+        &VisionHeader {
+            projection_dim: text_hidden,
+            image_size: GEMMA4_COMPAT_IMAGE_SIZE,
+            patch_size: req_usize(vision, &["patch_size"], GEMMA4_FAMILY)?,
+            embedding_length: req_usize(vision, &["hidden_size"], GEMMA4_FAMILY)?,
+            feed_forward_length: req_usize(vision, &["intermediate_size"], GEMMA4_FAMILY)?,
+            block_count: v_layers,
+            head_count: req_usize(vision, &["num_attention_heads"], GEMMA4_FAMILY)?,
+            image_mean: preproc_f32_array(checkpoint, "image_mean", GEMMA4_FAMILY)?,
+            image_std: preproc_f32_array(checkpoint, "image_std", GEMMA4_FAMILY)?,
+        },
+    );
+
+    let audio_layers = if let Some(a) = audio {
+        let a_hidden = req_usize(a, &["hidden_size"], GEMMA4_FAMILY)?;
+        let a_layers = req_usize(a, &["num_hidden_layers", "n_layers"], GEMMA4_FAMILY)?;
+        let a_heads = req_usize(a, &["num_attention_heads"], GEMMA4_FAMILY)?;
+        push_audio_header(
+            &mut spec.metadata,
+            &AudioHeader {
+                projection_dim: text_hidden,
+                embedding_length: a_hidden,
+                feed_forward_length: a_hidden * 4,
+                block_count: a_layers,
+                head_count: a_heads,
+            },
+        );
+        Some(a_layers)
+    } else {
+        None
+    };
+
+    spec.metadata.extend([
+        (
+            "clip.vision.projector_type".into(),
+            Value::String("gemma4v".into()),
+        ),
+        (
+            "clip.vision.attention.layer_norm_epsilon".into(),
+            Value::F32(opt_f64(vision, &["layer_norm_eps"]).unwrap_or(DEFAULT_EPS) as f32),
+        ),
+        ("clip.use_gelu".into(), Value::Bool(true)),
+    ]);
+    if let Some(a) = audio {
+        let mel = opt_usize(a, &["input_feat_size"]).unwrap_or(GEMMA4_DEFAULT_MEL_BINS);
+        spec.metadata.extend([
+            (
+                "clip.audio.projector_type".into(),
+                Value::String("gemma4a".into()),
+            ),
+            ("clip.audio.num_mel_bins".into(), Value::U32(mel as u32)),
+            (
+                "clip.audio.attention.layer_norm_epsilon".into(),
+                Value::F32(opt_f64(a, &["layer_norm_eps"]).unwrap_or(DEFAULT_EPS) as f32),
+            ),
+        ]);
+    }
+
+    // Vision tensors
+    spec.tensors.push(MmprojTensor::new(
+        "mm.input_projection.weight",
+        Source::tensor("model.embed_vision.embedding_projection.weight"),
+        Role::Matrix,
+    ));
+    let patch_src = "model.vision_tower.patch_embedder.input_proj.weight";
+    let patch_shape = checkpoint.shape(patch_src)?;
+    if patch_shape.len() != 2 || !patch_shape[1].is_multiple_of(3) {
+        bail!("{GEMMA4_FAMILY}: unexpected patch embedding shape {patch_shape:?}");
+    }
+    let ps = (patch_shape[1] / 3).isqrt();
+    spec.tensors.push(MmprojTensor::new(
+        "v.patch_embd.weight",
+        Source::tensor(patch_src)
+            .reshape(vec![patch_shape[0], ps, ps, 3])
+            .permute(vec![0, 3, 1, 2]),
+        Role::PatchConv,
+    ));
+    spec.tensors.push(MmprojTensor::new(
+        "v.position_embd.weight",
+        Source::tensor("model.vision_tower.patch_embedder.position_embedding_table"),
+        Role::Float,
+    ));
+    for (src, dst) in [
+        ("model.vision_tower.std_bias", "v.std_bias"),
+        ("model.vision_tower.std_scale", "v.std_scale"),
+    ] {
+        if checkpoint.contains(src) {
+            spec.tensors
+                .push(MmprojTensor::new(dst, Source::tensor(src), Role::Float));
+        }
+    }
+
+    for layer in 0..v_layers {
+        let src = format!("model.vision_tower.encoder.layers.{layer}");
+        let dst = format!("v.blk.{layer}");
+        for (hf, gguf) in [
+            ("self_attn.q_proj", "attn_q"),
+            ("self_attn.k_proj", "attn_k"),
+            ("self_attn.v_proj", "attn_v"),
+            ("self_attn.o_proj", "attn_out"),
+            ("mlp.gate_proj", "ffn_gate"),
+            ("mlp.up_proj", "ffn_up"),
+            ("mlp.down_proj", "ffn_down"),
+        ] {
+            push_clippable_linear(
+                checkpoint,
+                &mut spec.tensors,
+                &format!("{dst}.{gguf}"),
+                &format!("{src}.{hf}"),
+            );
+        }
+        for (hf, gguf) in [
+            ("self_attn.q_norm.weight", "attn_q_norm.weight"),
+            ("self_attn.k_norm.weight", "attn_k_norm.weight"),
+            ("input_layernorm.weight", "ln1.weight"),
+            ("post_attention_layernorm.weight", "attn_post_norm.weight"),
+            ("pre_feedforward_layernorm.weight", "ln2.weight"),
+            ("post_feedforward_layernorm.weight", "ffn_post_norm.weight"),
+            ("layer_scalar", "out_scale.weight"),
+        ] {
+            let full = format!("{src}.{hf}");
+            if checkpoint.contains(&full) {
+                spec.tensors.push(MmprojTensor::new(
+                    format!("{dst}.{gguf}"),
+                    Source::tensor(full).unsqueeze_scalar(),
+                    Role::Float,
+                ));
+            }
+        }
+    }
+
+    // Audio tensors (optional)
+    if let Some(a_layers) = audio_layers {
+        spec.tensors.push(MmprojTensor::new(
+            "mm.a.input_projection.weight",
+            Source::tensor("model.embed_audio.embedding_projection.weight"),
+            Role::Matrix,
+        ));
+        let sub = "model.audio_tower.subsample_conv_projection";
+        for idx in 0..2 {
+            spec.tensors.push(MmprojTensor::new(
+                format!("a.conv1d.{idx}.weight"),
+                Source::tensor(format!("{sub}.layer{idx}.conv.weight")),
+                Role::Float,
+            ));
+            spec.tensors.push(MmprojTensor::new(
+                format!("a.conv1d.{idx}.norm.weight"),
+                Source::tensor(format!("{sub}.layer{idx}.norm.weight")),
+                Role::Float,
+            ));
+        }
+        spec.tensors.push(MmprojTensor::new(
+            "a.input_projection.weight",
+            Source::tensor(format!("{sub}.input_proj_linear.weight")),
+            Role::Float,
+        ));
+        push_linear(
+            checkpoint,
+            &mut spec.tensors,
+            "a.pre_encode.out",
+            "model.audio_tower.output_proj",
+            Role::Matrix,
+        );
+
+        for layer in 0..a_layers {
+            let src = format!("model.audio_tower.layers.{layer}");
+            let dst = format!("a.blk.{layer}");
+            for (hf, gguf) in [
+                ("self_attn.q_proj", "attn_q"),
+                ("self_attn.k_proj", "attn_k"),
+                ("self_attn.v_proj", "attn_v"),
+                ("self_attn.post", "attn_out"),
+                ("feed_forward1.ffw_layer_1", "ffn_up"),
+                ("feed_forward1.ffw_layer_2", "ffn_down"),
+                ("feed_forward2.ffw_layer_1", "ffn_up_1"),
+                ("feed_forward2.ffw_layer_2", "ffn_down_1"),
+                ("lconv1d.linear_start", "conv_pw1"),
+                ("lconv1d.linear_end", "conv_pw2"),
+            ] {
+                push_clippable_linear(
+                    checkpoint,
+                    &mut spec.tensors,
+                    &format!("{dst}.{gguf}"),
+                    &format!("{src}.{hf}"),
+                );
+            }
+            spec.tensors.push(MmprojTensor::new(
+                format!("{dst}.attn_k_rel.weight"),
+                Source::tensor(format!("{src}.self_attn.relative_k_proj.weight")),
+                Role::Matrix,
+            ));
+            for (hf, gguf) in [
+                ("norm_pre_attn.weight", "attn_pre_norm.weight"),
+                ("norm_post_attn.weight", "attn_post_norm.weight"),
+                ("norm_out.weight", "ln2.weight"),
+                ("feed_forward1.pre_layer_norm.weight", "ffn_norm.weight"),
+                (
+                    "feed_forward1.post_layer_norm.weight",
+                    "ffn_post_norm.weight",
+                ),
+                ("feed_forward2.pre_layer_norm.weight", "ffn_norm_1.weight"),
+                (
+                    "feed_forward2.post_layer_norm.weight",
+                    "ffn_post_norm_1.weight",
+                ),
+                ("lconv1d.pre_layer_norm.weight", "conv_norm.weight"),
+                ("lconv1d.conv_norm.weight", "norm_conv.weight"),
+            ] {
+                spec.tensors.push(MmprojTensor::new(
+                    format!("{dst}.{gguf}"),
+                    Source::tensor(format!("{src}.{hf}")),
+                    Role::Float,
+                ));
+            }
+            for (hf, gguf) in [
+                ("self_attn.per_dim_scale", "per_dim_scale.weight"),
+                ("self_attn.per_dim_key_scale", "per_dim_k_scale.weight"),
+            ] {
+                let full = format!("{src}.{hf}");
+                if checkpoint.contains(&full) {
+                    spec.tensors.push(MmprojTensor::new(
+                        format!("{dst}.{gguf}"),
+                        Source::tensor(full).softplus(),
+                        Role::Float,
+                    ));
+                }
+            }
+            let dw = format!("{src}.lconv1d.depthwise_conv1d.weight");
+            let dw_shape = checkpoint.shape(&dw)?;
+            let dw_src = if dw_shape.len() >= 3 && dw_shape[1] == 1 {
+                Source::tensor(dw).reshape(vec![dw_shape[0], dw_shape[2]])
+            } else {
+                Source::tensor(dw)
+            };
+            spec.tensors.push(MmprojTensor::new(
+                format!("{dst}.conv_dw.weight"),
+                dw_src,
+                Role::Float,
+            ));
+        }
+    }
+
+    Ok(spec)
+}
+
+pub fn gemma4_unified_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
+    let vision = checkpoint
+        .config
+        .get("vision_config")
+        .context("Gemma 4 Unified config has no `vision_config`")?;
+    let audio = checkpoint
+        .config
+        .get("audio_config")
+        .context("Gemma 4 Unified config has no `audio_config`")?;
+    let text_hidden = text_hidden_size(&checkpoint.config, GEMMA4_FAMILY)?;
+    let patch_size = req_usize(vision, &["patch_size"], GEMMA4_FAMILY)?;
+    let model_patch_size = opt_usize(vision, &["model_patch_size"])
+        .unwrap_or_else(|| patch_size * opt_usize(vision, &["pooling_kernel_size"]).unwrap_or(1));
+    let mel = opt_usize(audio, &["input_feat_size"]).unwrap_or(GEMMA4_DEFAULT_MEL_BINS);
+
+    let mut spec = MmprojSpec::default();
+    push_vision_header(
+        &mut spec.metadata,
+        &VisionHeader {
+            projection_dim: text_hidden,
+            image_size: GEMMA4_COMPAT_IMAGE_SIZE,
+            patch_size,
+            embedding_length: req_usize(vision, &["mm_embed_dim"], GEMMA4_FAMILY)?,
+            feed_forward_length: 0,
+            block_count: opt_usize(vision, &["num_hidden_layers"]).unwrap_or(0),
+            head_count: 0,
+            image_mean: preproc_f32_array(checkpoint, "image_mean", GEMMA4_FAMILY)?,
+            image_std: preproc_f32_array(checkpoint, "image_std", GEMMA4_FAMILY)?,
+        },
+    );
+    push_audio_header(
+        &mut spec.metadata,
+        &AudioHeader {
+            projection_dim: text_hidden,
+            embedding_length: req_usize(audio, &["audio_embed_dim"], GEMMA4_FAMILY)?,
+            feed_forward_length: 0,
+            block_count: opt_usize(audio, &["num_hidden_layers"]).unwrap_or(0),
+            head_count: 0,
+        },
+    );
+    spec.metadata.extend([
+        (
+            "clip.vision.projector_type".into(),
+            Value::String("gemma4uv".into()),
+        ),
+        (
+            "clip.vision.attention.layer_norm_epsilon".into(),
+            Value::F32(opt_f64(vision, &["layer_norm_eps"]).unwrap_or(DEFAULT_EPS) as f32),
+        ),
+        ("clip.use_gelu".into(), Value::Bool(true)),
+        (
+            "clip.audio.projector_type".into(),
+            Value::String("gemma4ua".into()),
+        ),
+        ("clip.audio.num_mel_bins".into(), Value::U32(mel as u32)),
+        (
+            "clip.audio.attention.layer_norm_epsilon".into(),
+            Value::F32(opt_f64(audio, &["layer_norm_eps"]).unwrap_or(DEFAULT_EPS) as f32),
+        ),
+    ]);
+
+    spec.tensors.push(MmprojTensor::new(
+        "mm.input_projection.weight",
+        Source::tensor("model.embed_vision.embedding_projection.weight"),
+        Role::Matrix,
+    ));
+    spec.tensors.push(MmprojTensor::new(
+        "mm.a.input_projection.weight",
+        Source::tensor("model.embed_audio.embedding_projection.weight"),
+        Role::Matrix,
+    ));
+
+    let p = model_patch_size;
+    let patch_w = "model.vision_embedder.patch_dense.weight";
+    let pw_shape = checkpoint.shape(patch_w)?;
+    spec.tensors.push(MmprojTensor::new(
+        "v.patch_embd.weight",
+        Source::tensor(patch_w)
+            .reshape(vec![pw_shape[0], p, p, 3])
+            .permute(vec![0, 3, 1, 2])
+            .reshape(pw_shape),
+        Role::PatchConv,
+    ));
+    let patch_b = "model.vision_embedder.patch_dense.bias";
+    if checkpoint.contains(patch_b) {
+        spec.tensors.push(MmprojTensor::new(
+            "v.patch_embd.bias",
+            Source::tensor(patch_b),
+            Role::Float,
+        ));
+    }
+    for suffix in ["weight", "bias"] {
+        let ln1 = format!("model.vision_embedder.patch_ln1.{suffix}");
+        if checkpoint.contains(&ln1) {
+            let s = checkpoint.shape(&ln1)?;
+            spec.tensors.push(MmprojTensor::new(
+                format!("v.patch_norm.1.{suffix}"),
+                Source::tensor(ln1)
+                    .reshape(vec![p, p, 3])
+                    .permute(vec![2, 0, 1])
+                    .reshape(s),
+                Role::Float,
+            ));
+        }
+    }
+    push_linear(
+        checkpoint,
+        &mut spec.tensors,
+        "v.patch_norm.2",
+        "model.vision_embedder.patch_ln2",
+        Role::Float,
+    );
+    push_linear(
+        checkpoint,
+        &mut spec.tensors,
+        "v.patch_norm.3",
+        "model.vision_embedder.pos_norm",
+        Role::Float,
+    );
+    spec.tensors.push(MmprojTensor::new(
+        "v.position_embd.weight",
+        Source::tensor("model.vision_embedder.pos_embedding").permute(vec![1, 0, 2]),
+        Role::Float,
+    ));
+
+    Ok(spec)
+}
