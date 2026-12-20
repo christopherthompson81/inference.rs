@@ -700,6 +700,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.DEEPSEEKV2` | `'deepseekv2'` |
 | `NormalLoaderType.DEEPSEEKV3` | `'deepseekv3'` |
 | `NormalLoaderType.DEEPSEEKV32` | `'deepseekv32'` |
+| `NormalLoaderType.DEEPSEEKV4` | `'deepseekv4'` |
 | `NormalLoaderType.QWEN3` | `'qwen3'` |
 | `NormalLoaderType.GLM4` | `'glm4'` |
 | `NormalLoaderType.GLM4MOELITE` | `'glm4moelite'` |

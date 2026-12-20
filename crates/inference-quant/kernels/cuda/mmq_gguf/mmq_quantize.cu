@@ -225,7 +225,7 @@ template <typename input_t>
 static __device__ __forceinline__ float
 mmq_glu_product(const float gate, const float up, const int activation,
                 const float gate_cap, const float up_cap) {
-  if (activation == GLU_SOFTCAP_SILU) {
+  if (activation == GLU_SOFTCAP_SILU || activation == GLU_CLAMPED_SILU) {
     return apply_glu(gate, up, activation, gate_cap, up_cap);
   }
   const input_t activated = (input_t)apply_glu_activation(gate, activation);

@@ -3,6 +3,7 @@
 
 mod bert;
 mod deepseek;
+mod deepseek_v4;
 mod gemma;
 mod granite;
 mod inkling2;
@@ -32,6 +33,7 @@ use serde_json::Value as Json;
 
 const GGML_F32: u32 = 0;
 const GGML_F16: u32 = 1;
+const GGML_I32: u32 = 26;
 const GGML_BF16: u32 = 30;
 // `general.file_type`: llama.cpp's `LlamaFileType`
 const FILE_TYPE_F32: u32 = 0;
@@ -81,6 +83,7 @@ enum SourceDType {
     F32,
     F16,
     Bf16,
+    I32,
     I64,
 }
 
@@ -90,6 +93,7 @@ impl SourceDType {
             "F32" => Self::F32,
             "F16" => Self::F16,
             "BF16" => Self::Bf16,
+            "I32" => Self::I32,
             "I64" => Self::I64,
             other => anyhow::bail!("checkpoint tensors of {other} are not converted yet"),
         })
@@ -97,7 +101,7 @@ impl SourceDType {
 
     fn size(self) -> usize {
         match self {
-            Self::F32 => 4,
+            Self::F32 | Self::I32 => 4,
             Self::F16 | Self::Bf16 => 2,
             Self::I64 => 8,
         }
@@ -108,6 +112,7 @@ impl SourceDType {
             Self::F32 => GGML_F32,
             Self::F16 => GGML_F16,
             Self::Bf16 => GGML_BF16,
+            Self::I32 => GGML_I32,
             Self::I64 => GGML_F32,
         }
     }
@@ -265,6 +270,26 @@ impl Checkpoint {
             .collect())
     }
 
+    fn read_i32_or_i64(&self, name: &str) -> Result<Vec<i32>> {
+        let tensor = self.tensor(name)?;
+        let raw = self.raw(name)?;
+        match tensor.dtype {
+            SourceDType::I32 => Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| i32::from_le_bytes(*b))
+                .collect()),
+            SourceDType::I64 => raw
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| i32::try_from(i64::from_le_bytes(*b)).context("i64 out of i32 range"))
+                .collect(),
+            other => anyhow::bail!("{name} has dtype {other:?}, expected I32 or I64"),
+        }
+    }
+
     /// `--outtype auto`: the first tensor of two or more dimensions decides, BF16 staying BF16 and anything else
     /// becoming F16.
     fn guessed_outtype(&self) -> FloatType {
@@ -388,6 +413,8 @@ pub(crate) enum ValueOp {
     NegExp,
     // Synthesized tensor (e.g. Llama 3 `rope_freqs.weight`) with no checkpoint source tensor
     Generated(Vec<f32>),
+    // Synthesized I32 tensor (e.g. DeepSeek-V4 `ffn_gate_tid2eid.weight`) stored as GGML_I32
+    GeneratedI32(Vec<i32>),
     // Gemma / Qwen3.5 RMSNorm weights are stored centered at 0 in HF and shifted by +1.0 in GGUF
     AddOne,
     // Uniform scalar multiplier (e.g. Falcon-H1 layer multipliers)
@@ -421,6 +448,9 @@ pub(crate) struct Emitted {
 /// `ModelBase.prepare_tensors`' type rule for a float output: F32 for one-dimensional tensors, norms, the roles that
 /// need it and anything not named `.weight`; the output type otherwise.
 fn output_type(emitted: &Emitted, outtype: FloatType) -> u32 {
+    if matches!(emitted.op, ValueOp::GeneratedI32(_)) {
+        return GGML_I32;
+    }
     let name = &emitted.name;
     let tail = &name[name.len().saturating_sub(7)..];
     if emitted.shape.len() <= 1
@@ -455,6 +485,7 @@ enum Architecture {
     Granite(granite::GraniteFamily),
     Decoder(moe_decoders::DecoderFamily),
     Deepseek(deepseek::DeepseekFamily),
+    DeepseekV4,
     Ssm(ssm::SsmFamily),
     Rwkv(rwkv::RwkvFamily),
     Inkling2 { looped: bool },
@@ -627,6 +658,7 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "DeepseekV32ForCausalLM" => {
             Some(Architecture::Deepseek(deepseek::DeepseekFamily::DeepSeek32))
         }
+        "DeepseekV4ForCausalLM" => Some(Architecture::DeepseekV4),
         "DeepseekOCRForCausalLM" | "DeepseekOCR2ForCausalLM" | "UnlimitedOCRForCausalLM" => Some(
             Architecture::Deepseek(deepseek::DeepseekFamily::DeepSeek2Ocr),
         ),
@@ -734,6 +766,7 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
             Some(Architecture::Inkling2 { looped: true })
         }
         Some("inkling2" | "inkling2_text") => Some(Architecture::Inkling2 { looped: false }),
+        Some("deepseek_v4") => Some(Architecture::DeepseekV4),
         _ => None,
     })
 }
@@ -766,6 +799,7 @@ impl HfGgufSource {
             Architecture::Deepseek(family) => {
                 deepseek::convert(&checkpoint, family, outtype, options)?
             }
+            Architecture::DeepseekV4 => deepseek_v4::convert(&checkpoint, outtype, options)?,
             Architecture::Ssm(family) => ssm::convert(&checkpoint, family, outtype, options)?,
             Architecture::Rwkv(family) => rwkv::convert(&checkpoint, family, outtype, options)?,
             Architecture::Inkling2 { looped } => {
@@ -1025,7 +1059,7 @@ impl HfGgufSource {
                     row_start += row_count;
                 }
             }
-            ValueOp::None | ValueOp::Generated(_) => {}
+            ValueOp::None | ValueOp::Generated(_) | ValueOp::GeneratedI32(_) => {}
         }
         let mut encoded = Vec::new();
         encode(&values, plan.ggml, &mut encoded);
@@ -1036,6 +1070,11 @@ impl HfGgufSource {
         let mut out = Vec::new();
         if let ValueOp::Generated(values) = &plan.op {
             encode(values, plan.ggml, &mut out);
+        } else if let ValueOp::GeneratedI32(values) = &plan.op {
+            out.reserve(values.len() * 4);
+            for &v in values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
         } else if plan.concat_axis1 {
             anyhow::ensure!(
                 plan.shape.len() == 2,
@@ -1075,7 +1114,7 @@ impl HfGgufSource {
         }
         let elements = plan.shape.iter().product::<usize>();
         let size = match plan.ggml {
-            GGML_F32 => 4,
+            GGML_F32 | GGML_I32 => 4,
             _ => 2,
         };
         anyhow::ensure!(
@@ -1506,6 +1545,12 @@ fn decode(raw: &[u8], dtype: SourceDType) -> Vec<f32> {
             .0
             .iter()
             .map(|b| half::bf16::from_le_bytes(*b).to_f32())
+            .collect(),
+        SourceDType::I32 => raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i32::from_le_bytes(*b) as f32)
             .collect(),
         SourceDType::I64 => raw
             .as_chunks::<8>()

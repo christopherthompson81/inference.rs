@@ -2,8 +2,8 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 60;
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 53;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 61;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 54;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -26,6 +26,7 @@ pub enum CanonicalGgufArchitecture {
     Starcoder2,
     DeepSeek2,
     DeepSeek32,
+    DeepSeek4,
     Glm4,
     Glm4Moe,
     GlmDsa,
@@ -84,6 +85,7 @@ impl CanonicalGgufArchitecture {
             Self::Starcoder2 => "starcoder2",
             Self::DeepSeek2 => "deepseek2",
             Self::DeepSeek32 => "deepseek32",
+            Self::DeepSeek4 => "deepseek4",
             Self::Glm4 => "glm4",
             Self::Glm4Moe => "glm4moe",
             Self::GlmDsa => "glm-dsa",
@@ -152,6 +154,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "starcoder2" => Ok(Self::Starcoder2),
             "deepseek2" => Ok(Self::DeepSeek2),
             "deepseek32" => Ok(Self::DeepSeek32),
+            "deepseek4" => Ok(Self::DeepSeek4),
             "glm4" => Ok(Self::Glm4),
             "glm4moe" => Ok(Self::Glm4Moe),
             "glm-dsa" => Ok(Self::GlmDsa),
@@ -509,6 +512,25 @@ const DSA_TENSORS: &[&str] = &[
     ".indexer_attn_k.",
     ".indexer_attn_q_b.",
 ];
+const DEEPSEEK4_METADATA: &[&str] = &[
+    "{arch}.attention.q_lora_rank",
+    "{arch}.attention.sliding_window",
+    "{arch}.attention.output_group_count",
+    "{arch}.attention.output_lora_rank",
+    "{arch}.attention.compress_ratios",
+    "{arch}.attention.compress_rope_freq_base",
+    "{arch}.hyper_connection.count",
+    "{arch}.hyper_connection.sinkhorn_iterations",
+    "{arch}.hyper_connection.epsilon",
+    "{arch}.expert_count",
+    "{arch}.expert_used_count",
+];
+const DEEPSEEK4_TENSORS: &[&str] = &[
+    ".hc_attn_fn.",
+    ".attn_output_a.",
+    ".attn_output_b.",
+    ".attn_sinks.",
+];
 const SSM_TENSORS: &[&str] = &[".ssm_a", ".ssm_conv1d."];
 // llama.cpp converts Qwen3.5 / Qwen3.5 MoE / Flash-Next beta and alpha as one `ssm_beta_alpha` weight, or as the two
 const QWEN35_MOE_TENSORS: &[&str] = &[
@@ -552,6 +574,7 @@ const DEEPSEEK2_LOADERS: &[NormalLoaderType] = &[
     NormalLoaderType::GLM4MoeLite,
 ];
 const DEEPSEEK32_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::DeepSeekV32];
+const DEEPSEEK4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::DeepSeekV4];
 const GLM4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GLM4];
 const GLM4_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GLM4Moe];
 const GLM_DSA_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GlmMoeDsa];
@@ -757,6 +780,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::Adjacent,
         required_metadata: DSA_METADATA,
         required_tensors: DSA_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::DeepSeek4,
+        compatible_loaders: DEEPSEEK4_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: DEEPSEEK4_METADATA,
+        required_tensors: DEEPSEEK4_TENSORS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -1144,6 +1175,11 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
             GgufLayout::SplitMlaKvB,
             GgufLayout::StackedExperts,
         ],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::DeepSeekV4,
+        architectures: &[CanonicalGgufArchitecture::DeepSeek4],
+        layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
     },
     NativeModelAdapter {
         loader: NormalLoaderType::Qwen3,
@@ -1909,6 +1945,7 @@ mod tests {
             CanonicalGgufArchitecture::Mistral3,
             CanonicalGgufArchitecture::DeepSeek2,
             CanonicalGgufArchitecture::DeepSeek32,
+            CanonicalGgufArchitecture::DeepSeek4,
             CanonicalGgufArchitecture::Glm4,
             CanonicalGgufArchitecture::GlmDsa,
             CanonicalGgufArchitecture::SmolLm3,

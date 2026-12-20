@@ -48,11 +48,15 @@ pub fn windowed_kv_slots(
     live.saturating_add(retained.saturating_add(usize::from(retained > 0)))
 }
 
+mod dsv4_cache;
 mod full_cache;
 mod hybrid_cache;
 mod rotating_cache;
 mod single_cache;
 
+pub use dsv4_cache::{
+    Dsv4CompressorPool, Dsv4CsaStream, Dsv4HcaStream, Dsv4LayerKind, Dsv4LayerState,
+};
 pub use full_cache::{EitherCache, LayerCaches};
 #[cfg(feature = "cuda")]
 pub use hybrid_cache::GDN_PENDING_KEY_BANK_COUNT;

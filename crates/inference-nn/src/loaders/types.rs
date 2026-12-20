@@ -169,6 +169,12 @@ macro_rules! normal_loader_table {
                 model_type: "deepseek_v32",
                 loader: DeepSeekV32Loader, feature: "models-other",
             },
+            DeepSeekV4 {
+                cli: "deepseekv4",
+                hf: "DeepseekV4ForCausalLM",
+                model_type: "deepseek_v4",
+                loader: DeepSeekV4Loader, feature: "models-other",
+            },
             Qwen3 { cli: "qwen3", hf: "Qwen3ForCausalLM", model_type: "qwen3", loader: Qwen3Loader, feature: "models-qwen" },
             GLM4 { cli: "glm4", hf: "Glm4ForCausalLM", model_type: "glm4", loader: GLM4Loader, feature: "models-other" },
             GLM4MoeLite {

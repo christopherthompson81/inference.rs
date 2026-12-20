@@ -15,6 +15,7 @@ pub mod deepseek_family;
 #[cfg(test)]
 mod deepseek_family_tests;
 pub mod deepseek_ocr;
+pub mod deepseek_v4;
 pub mod ernie4_5;
 #[cfg(test)]
 mod ernie4_5_tests;
@@ -87,6 +88,7 @@ inference_nn::json_config!(
     nomic_bert::Config,
     deepseek::DeepSeekConfig,
     deepseek_ocr::config::Config,
+    deepseek_v4::DeepseekV4Config,
     ernie4_5::Config,
     ernie4_5::MoeConfig,
     glm4::Config,

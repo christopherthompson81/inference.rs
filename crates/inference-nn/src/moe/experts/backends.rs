@@ -2438,6 +2438,9 @@ fn moe_glu(act: Activation) -> Option<inference_quant::MoeGlu> {
             gate_cap: gate as f32,
             up_cap: up as f32,
         }),
+        Activation::ClampedSilu(limit) => Some(inference_quant::MoeGlu::ClampedSilu {
+            limit: limit as f32,
+        }),
         act => glu_activation(act).map(inference_quant::MoeGlu::Act),
     }
 }

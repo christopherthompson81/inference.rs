@@ -1854,16 +1854,18 @@ pub enum GluActivationType {
     Sigmoid = 4,
 }
 
-/// The GLU an expert matvec or the grouped GLU quantize fuses: an activation of the gate times the up, or the
-/// softcapped SwiGLU, `gate_cap tanh(g / gate_cap) sigmoid(g)` times `up_cap tanh(u / up_cap)`.
+/// The GLU an expert matvec or the grouped GLU quantize fuses: an activation of the gate times the up, the
+/// softcapped SwiGLU, or the clamped SwiGLU `silu(min(g, limit)) * clamp(u, -limit, limit)`.
 #[derive(Clone, Copy, Debug)]
 pub enum MoeGlu {
     Act(GluActivationType),
     SoftcapSilu { gate_cap: f32, up_cap: f32 },
+    ClampedSilu { limit: f32 },
 }
 
-// the kernels' code of the softcapped SwiGLU (glu_activation.cuh), past GluActivationType's
+// the kernels' codes of the softcapped and clamped SwiGLUs (glu_activation.cuh), past GluActivationType's
 const GLU_SOFTCAP_SILU: i32 = 5;
+const GLU_CLAMPED_SILU: i32 = 6;
 
 impl MoeGlu {
     /// The kernels' activation code and the two caps they read beside it.
@@ -1871,6 +1873,7 @@ impl MoeGlu {
         match self {
             Self::Act(act) => (act as i32, 0.0, 0.0),
             Self::SoftcapSilu { gate_cap, up_cap } => (GLU_SOFTCAP_SILU, gate_cap, up_cap),
+            Self::ClampedSilu { limit } => (GLU_CLAMPED_SILU, limit, limit),
         }
     }
 }

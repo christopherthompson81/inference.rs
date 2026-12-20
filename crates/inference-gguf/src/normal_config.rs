@@ -112,6 +112,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_deepseek_v32,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::DeepSeekV4,
+        build: build_deepseek_v4,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Qwen3,
         build: build_qwen3,
     },
@@ -1649,6 +1653,189 @@ fn build_deepseek_v32(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue>
         "index_topk".into(),
         json!(metadata.required_usize("attention.indexer.top_k")?),
     );
+    Ok(JsonValue::Object(config))
+}
+
+fn build_deepseek_v4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let vocab_size = metadata.vocab_size()?;
+    let hidden_size = metadata.required_usize("embedding_length")?;
+    let num_hidden_layers = transformer_block_count(metadata)?;
+    let max_position_embeddings = metadata.required_usize("context_length")?;
+    let num_attention_heads = metadata.required_usize("attention.head_count")?;
+    let num_key_value_heads = metadata
+        .optional_usize("attention.head_count_kv")?
+        .unwrap_or(1);
+    let head_dim = metadata
+        .optional_usize("attention.key_length")?
+        .unwrap_or(hidden_size / num_attention_heads);
+    let rms_norm_eps = metadata
+        .optional_f64("attention.layer_norm_rms_epsilon")?
+        .unwrap_or(1e-6);
+    let rope_theta = metadata.optional_f64("rope.freq_base")?.unwrap_or(10_000.0);
+    let qk_rope_head_dim = metadata
+        .optional_usize("rope.dimension_count")?
+        .unwrap_or(head_dim / 8);
+
+    let q_lora_rank = metadata.required_usize("attention.q_lora_rank")?;
+    let sliding_window = metadata.required_usize("attention.sliding_window")?;
+    let o_groups = metadata.required_usize("attention.output_group_count")?;
+    let o_lora_rank = metadata.required_usize("attention.output_lora_rank")?;
+    let compress_rope_theta = metadata
+        .optional_f64("attention.compress_rope_freq_base")?
+        .unwrap_or(160_000.0);
+    let hc_mult = metadata.required_usize("hyper_connection.count")?;
+    let hc_sinkhorn_iters = metadata
+        .optional_usize("hyper_connection.sinkhorn_iterations")?
+        .unwrap_or(20);
+    let hc_eps = metadata
+        .optional_f64("hyper_connection.epsilon")?
+        .unwrap_or(1e-6);
+    let num_hash_layers = metadata.optional_usize("hash_layer_count")?.unwrap_or(3);
+
+    let n_routed_experts = metadata.required_usize("expert_count")?;
+    let num_experts_per_tok = metadata.required_usize("expert_used_count")?;
+    let n_shared_experts = metadata.optional_usize("expert_shared_count")?.unwrap_or(1);
+    let moe_intermediate_size = metadata.required_usize("expert_feed_forward_length")?;
+    let routed_scaling_factor = metadata
+        .optional_f64("expert_weights_scale")?
+        .unwrap_or(1.5);
+    let norm_topk_prob = metadata
+        .optional_bool("expert_weights_norm")?
+        .unwrap_or(true);
+    let swiglu_limit = match metadata.metadata.get(&metadata.key("swiglu_clamp_exp")) {
+        Some(GgufValue::F32(v)) => f64::from(*v),
+        Some(GgufValue::F64(v)) => *v,
+        Some(GgufValue::Array(items)) => items
+            .first()
+            .and_then(|v| match v {
+                GgufValue::F32(x) => Some(f64::from(*x)),
+                GgufValue::F64(x) => Some(*x),
+                _ => None,
+            })
+            .unwrap_or(10.0),
+        _ => 10.0,
+    };
+    let scoring_func = match metadata.optional_usize("expert_gating_func")? {
+        Some(1) => "softmax",
+        Some(2) => "sigmoid",
+        _ => "sqrtsoftplus",
+    };
+
+    let index_n_heads = metadata
+        .optional_usize("attention.indexer.head_count")?
+        .unwrap_or(64);
+    let index_head_dim = metadata
+        .optional_usize("attention.indexer.key_length")?
+        .unwrap_or(128);
+    let index_topk = metadata
+        .optional_usize("attention.indexer.top_k")?
+        .unwrap_or(512);
+
+    let compress_ratios: Vec<usize> = match metadata
+        .metadata
+        .get(&metadata.key("attention.compress_ratios"))
+    {
+        Some(GgufValue::Array(items)) => items
+            .iter()
+            .take(num_hidden_layers)
+            .map(|item| match item {
+                GgufValue::U32(n) => Ok(*n as usize),
+                GgufValue::I32(n) if *n >= 0 => Ok(*n as usize),
+                GgufValue::U64(n) => Ok(*n as usize),
+                GgufValue::I64(n) if *n >= 0 => Ok(*n as usize),
+                other => Err(NormalConfigSynthesisError::new(format!(
+                    "unsupported `{}` element: {other:?}",
+                    metadata.key("attention.compress_ratios")
+                ))),
+            })
+            .collect::<SynthesisResult<Vec<_>>>()?,
+        other => {
+            return Err(NormalConfigSynthesisError::new(format!(
+                "expected array for `{}`, got {other:?}",
+                metadata.key("attention.compress_ratios")
+            )));
+        }
+    };
+
+    let partial_rotary_factor = ratio_f64(
+        metadata,
+        "partial_rotary_factor",
+        qk_rope_head_dim,
+        head_dim,
+    )?;
+    let mut main_rope = JsonMap::new();
+    main_rope.insert("rope_type".into(), json!("default"));
+    main_rope.insert("rope_theta".into(), json!(rope_theta));
+    main_rope.insert("partial_rotary_factor".into(), json!(partial_rotary_factor));
+
+    let mut compress_rope = JsonMap::new();
+    compress_rope.insert("rope_theta".into(), json!(compress_rope_theta));
+    compress_rope.insert("partial_rotary_factor".into(), json!(partial_rotary_factor));
+    let scaling_type = metadata.optional_string("rope.scaling.type")?;
+    if scaling_type == Some("yarn") {
+        let factor = metadata.optional_f64("rope.scaling.factor")?.unwrap_or(1.0);
+        let orig_ctx = metadata
+            .optional_usize("rope.scaling.original_context_length")?
+            .unwrap_or(max_position_embeddings);
+        let beta_fast = metadata
+            .optional_f64("rope.scaling.yarn_beta_fast")?
+            .unwrap_or(32.0);
+        let beta_slow = metadata
+            .optional_f64("rope.scaling.yarn_beta_slow")?
+            .unwrap_or(1.0);
+        compress_rope.insert("rope_type".into(), json!("yarn"));
+        compress_rope.insert("factor".into(), json!(factor));
+        compress_rope.insert("original_max_position_embeddings".into(), json!(orig_ctx));
+        compress_rope.insert("beta_fast".into(), json!(beta_fast));
+        compress_rope.insert("beta_slow".into(), json!(beta_slow));
+        compress_rope.insert("attention_factor".into(), json!(1.0));
+    } else {
+        compress_rope.insert("rope_type".into(), json!("default"));
+    }
+
+    let mut rope_params = JsonMap::new();
+    rope_params.insert("main".into(), JsonValue::Object(main_rope));
+    rope_params.insert("compress".into(), JsonValue::Object(compress_rope));
+
+    let mut config = JsonMap::new();
+    config.insert("vocab_size".into(), json!(vocab_size));
+    config.insert("hidden_size".into(), json!(hidden_size));
+    config.insert("moe_intermediate_size".into(), json!(moe_intermediate_size));
+    config.insert("num_hidden_layers".into(), json!(num_hidden_layers));
+    config.insert("num_attention_heads".into(), json!(num_attention_heads));
+    config.insert("num_key_value_heads".into(), json!(num_key_value_heads));
+    config.insert("head_dim".into(), json!(head_dim));
+    config.insert("q_lora_rank".into(), json!(q_lora_rank));
+    config.insert("qk_rope_head_dim".into(), json!(qk_rope_head_dim));
+    config.insert("partial_rotary_factor".into(), json!(partial_rotary_factor));
+    config.insert("num_experts_per_tok".into(), json!(num_experts_per_tok));
+    config.insert("n_routed_experts".into(), json!(n_routed_experts));
+    config.insert("n_shared_experts".into(), json!(n_shared_experts));
+    config.insert("scoring_func".into(), json!(scoring_func));
+    config.insert("norm_topk_prob".into(), json!(norm_topk_prob));
+    config.insert("routed_scaling_factor".into(), json!(routed_scaling_factor));
+    config.insert(
+        "max_position_embeddings".into(),
+        json!(max_position_embeddings),
+    );
+    config.insert("rope_theta".into(), json!(rope_theta));
+    config.insert("compress_rope_theta".into(), json!(compress_rope_theta));
+    config.insert("rope_parameters".into(), JsonValue::Object(rope_params));
+    config.insert("compress_ratios".into(), json!(compress_ratios));
+    config.insert("hc_mult".into(), json!(hc_mult));
+    config.insert("hc_sinkhorn_iters".into(), json!(hc_sinkhorn_iters));
+    config.insert("hc_eps".into(), json!(hc_eps));
+    config.insert("num_hash_layers".into(), json!(num_hash_layers));
+    config.insert("swiglu_limit".into(), json!(swiglu_limit));
+    config.insert("sliding_window".into(), json!(sliding_window));
+    config.insert("o_groups".into(), json!(o_groups));
+    config.insert("o_lora_rank".into(), json!(o_lora_rank));
+    config.insert("index_n_heads".into(), json!(index_n_heads));
+    config.insert("index_head_dim".into(), json!(index_head_dim));
+    config.insert("index_topk".into(), json!(index_topk));
+    config.insert("rms_norm_eps".into(), json!(rms_norm_eps));
+    config.insert("hidden_act".into(), json!("silu"));
+    config.insert("tie_word_embeddings".into(), json!(false));
     Ok(JsonValue::Object(config))
 }
 
@@ -4093,10 +4280,10 @@ mod tests {
         pub use inference_models_gemma::{gemma, gemma2};
         pub use inference_models_llama::{llama, mistral, mixtral, smollm3};
         pub use inference_models_other::{
-            deepseek, ernie4_5, exaone, exaone_moe, exaone4, falcon_h1, glm_moe_dsa, glm4,
-            glm4_moe, glm4_moe_lite, gpt_oss, granite, hunyuan_v1_dense, hunyuan_v1_moe, inkling2,
-            jamba, kimi_linear, lfm2, mamba, mamba2, nemotron_h, olmo, rwkv_hybrid, rwkv6, rwkv7,
-            seed_oss, starcoder2,
+            deepseek, deepseek_v4, ernie4_5, exaone, exaone_moe, exaone4, falcon_h1, glm_moe_dsa,
+            glm4, glm4_moe, glm4_moe_lite, gpt_oss, granite, hunyuan_v1_dense, hunyuan_v1_moe,
+            inkling2, jamba, kimi_linear, lfm2, mamba, mamba2, nemotron_h, olmo, rwkv_hybrid,
+            rwkv6, rwkv7, seed_oss, starcoder2,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{qwen1, qwen2, qwen2_moe, qwen3, qwen3_moe, qwen3_next};
@@ -4174,6 +4361,7 @@ mod tests {
                 | NormalLoaderType::DeepSeekV2
                 | NormalLoaderType::DeepSeekV3
                 | NormalLoaderType::DeepSeekV32
+                | NormalLoaderType::DeepSeekV4
                 | NormalLoaderType::KimiLinear
                 | NormalLoaderType::GLM4MoeLite
                 | NormalLoaderType::GLM4Moe
@@ -4289,6 +4477,7 @@ mod tests {
             NormalLoaderType::DeepSeekV2
                 | NormalLoaderType::DeepSeekV3
                 | NormalLoaderType::DeepSeekV32
+                | NormalLoaderType::DeepSeekV4
                 | NormalLoaderType::GLM4MoeLite
                 | NormalLoaderType::GlmMoeDsa
                 | NormalLoaderType::KimiLinear
@@ -4477,6 +4666,78 @@ mod tests {
             tensors.push("blk.1.ffn_gate_shexp.weight".to_string());
         }
 
+        if matches!(loader, NormalLoaderType::DeepSeekV4) {
+            insert_u32(&mut metadata, architecture, "attention.head_count_kv", 1);
+            insert_u32(&mut metadata, architecture, "attention.key_length", 64);
+            insert_u32(&mut metadata, architecture, "rope.dimension_count", 16);
+            insert_u32(&mut metadata, architecture, "attention.q_lora_rank", 32);
+            insert_u32(&mut metadata, architecture, "attention.sliding_window", 16);
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "attention.output_group_count",
+                2,
+            );
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "attention.output_lora_rank",
+                32,
+            );
+            insert_f32(
+                &mut metadata,
+                architecture,
+                "attention.compress_rope_freq_base",
+                160_000.0,
+            );
+            insert_u32(&mut metadata, architecture, "hyper_connection.count", 4);
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "hyper_connection.sinkhorn_iterations",
+                20,
+            );
+            insert_f32(
+                &mut metadata,
+                architecture,
+                "hyper_connection.epsilon",
+                1e-6,
+            );
+            insert_u32(&mut metadata, architecture, "hash_layer_count", 1);
+            insert_u32(&mut metadata, architecture, "expert_shared_count", 1);
+            insert_f32(&mut metadata, architecture, "expert_weights_scale", 1.5);
+            insert_bool(&mut metadata, architecture, "expert_weights_norm", true);
+            insert_u32(&mut metadata, architecture, "expert_gating_func", 5);
+            insert_f32(&mut metadata, architecture, "swiglu_clamp_exp", 10.0);
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "attention.indexer.head_count",
+                4,
+            );
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "attention.indexer.key_length",
+                32,
+            );
+            insert_u32(&mut metadata, architecture, "attention.indexer.top_k", 16);
+            metadata.insert(
+                format!("{}.attention.compress_ratios", architecture.as_str()),
+                GgufValue::Array([0u32, 4, 128, 4].into_iter().map(GgufValue::U32).collect()),
+            );
+            tensors.extend(
+                [
+                    "blk.0.hc_attn_fn.weight",
+                    "blk.0.attn_output_a.weight",
+                    "blk.0.attn_output_b.weight",
+                    "blk.0.attn_sinks.weight",
+                ]
+                .into_iter()
+                .map(str::to_string),
+            );
+        }
+
         if matches!(loader, NormalLoaderType::Inkling2Loop) {
             for (suffix, value) in [
                 ("vocab_size_unpadded", 31_000),
@@ -4602,6 +4863,11 @@ mod tests {
             | NormalLoaderType::DeepSeekV32 => {
                 assert_deserializes(loader, config, models::deepseek::DeepSeekConfig::from_json)
             }
+            NormalLoaderType::DeepSeekV4 => assert_deserializes(
+                loader,
+                config,
+                models::deepseek_v4::DeepseekV4Config::from_json,
+            ),
             NormalLoaderType::Qwen3 => {
                 assert_deserializes(loader, config, models::qwen3::Config::from_json)
             }

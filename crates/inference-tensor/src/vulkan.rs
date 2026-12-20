@@ -1273,6 +1273,10 @@ pub enum GluAct {
         gate: f64,
         up: f64,
     },
+    /// `silu(min(a, limit)) * clamp(b, -limit, limit)`
+    ClampedSilu {
+        limit: f64,
+    },
 }
 
 /// `act(a) * b` in one pass, `a` and `b` f32 of one shape; `None` where the device has no kernel for the layout.

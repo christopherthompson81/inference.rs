@@ -8,7 +8,9 @@ enum GluActivation {
   GLU_GELU_ERF = 3,
   GLU_SIGMOID = 4,
   // gate_cap tanh(g / gate_cap) sigmoid(g) times up_cap tanh(u / up_cap), its caps beside the code
-  GLU_SOFTCAP_SILU = 5
+  GLU_SOFTCAP_SILU = 5,
+  // silu(min(gate, gate_cap)) * clamp(up, -up_cap, up_cap)
+  GLU_CLAMPED_SILU = 6
 };
 
 static __device__ __forceinline__ float glu_silu(float x) {
@@ -48,10 +50,15 @@ static __device__ __forceinline__ float apply_glu_activation(float x, int act) {
   }
 }
 
-// the GLU's product of a gate and an up value: act(gate) * up, or the softcapped SwiGLU over both
+// the GLU's product of a gate and an up value: act(gate) * up, or the softcapped/clamped SwiGLU over both
 static __device__ __forceinline__ float apply_glu(float gate, float up, int act, float gate_cap, float up_cap) {
   if (act == GLU_SOFTCAP_SILU) {
     return gate_cap * tanhf(gate / gate_cap) / (1.0f + expf(-gate)) * (up_cap * tanhf(up / up_cap));
+  }
+  if (act == GLU_CLAMPED_SILU) {
+    const float g = fminf(gate, gate_cap);
+    const float u = fminf(fmaxf(up, -up_cap), up_cap);
+    return glu_silu(g) * u;
   }
   return apply_glu_activation(gate, act) * up;
 }
