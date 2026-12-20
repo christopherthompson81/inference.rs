@@ -34,26 +34,31 @@ vec4 unpack(uint matrix, uint row, uint b, uint blocks, out uvec4 lo, out uvec4 
     return vec4(d, d, 0.0, 0.0);
 }
 
-// the register-fed matvec's loads (mul_mvq_tc_main.glsl): of row `row`'s blocks from b0, lane t's nibble word t (values
-// 4t..4t + 3 low, 16 + 4t.. high) and the row's scale byte, then the row's d
+// the register-fed matvec's block loop (mul_mvq_tc_main.glsl): row scales hoisted outside the loop, zero-array per block
 const uint LANE_BLOCKS = 8;
-const uint LANE_WORDS = 2 * LANE_BLOCKS + 1;
-void lane_load(uint matrix, uint row, uint b0, uint blocks, uint t, out uint lw[LANE_WORDS]) {
-    uint group = matrix + (row / IQ4_KS_GROUP) * (2 * IQ4_KS_GROUP + blocks * IQ4_KS_BLOCK_U16);
-    uint r = row % IQ4_KS_GROUP;
-    for (uint j = 0; j < LANE_BLOCKS; j++) {
-        uint at = group + 2 * IQ4_KS_GROUP + (b0 + j) * IQ4_KS_BLOCK_U16;
-        lw[j] = w32a[(at + IQ4_KS_GROUP / 2 + 8 * r) / 2 + t];
-        lw[LANE_BLOCKS + j] = (w32a[at / 2 + r / 4] >> (8 * (r % 4))) & 0xffu;
+#define TC_ACCUM_RANGE \
+    uint group = pc.w_base + gl_WorkGroupID.x * (2u * IQ4_KS_GROUP + blocks * IQ4_KS_BLOCK_U16); \
+    uint rr0 = r0 % IQ4_KS_GROUP; \
+    uint rr1 = r1 % IQ4_KS_GROUP; \
+    float d0 = uintBitsToFloat(w32a[group / 2u + rr0]); \
+    float d1 = uintBitsToFloat(w32a[group / 2u + rr1]); \
+    uint s0_w = rr0 / 4u, s0_sh = 8u * (rr0 & 3u); \
+    uint s1_w = rr1 / 4u, s1_sh = 8u * (rr1 & 3u); \
+    uint q0_off = (IQ4_KS_GROUP / 2u + 8u * rr0) / 2u + t; \
+    uint q1_off = (IQ4_KS_GROUP / 2u + 8u * rr1) / 2u + t; \
+    uint base_w = (group + 2u * IQ4_KS_GROUP) / 2u; \
+    for (uint b = k_begin; b < k_end; b++) { \
+        uint at_w = base_w + b * (IQ4_KS_BLOCK_U16 / 2u); \
+        uint q0 = w32a[at_w + q0_off]; \
+        uint q1 = w32a[at_w + q1_off]; \
+        uint s0 = (w32a[at_w + s0_w] >> s0_sh) & 0xffu; \
+        uint s1 = (w32a[at_w + s1_w] >> s1_sh) & 0xffu; \
+        uint l0, h0, l1, h1; \
+        iq4_nl_words(q0, l0, h0); \
+        iq4_nl_words(q1, l1, h1); \
+        uint sh0 = (s0 & 1u) * IQ4K_SHIFT; \
+        uint sh1 = (s1 & 1u) * IQ4K_SHIFT; \
+        TC_MMA(b, uvec2(l0 + sh0, h0 + sh0), uvec2(l1 + sh1, h1 + sh1), \
+            vec2(d0 * float(int(s0 & 254u) - 127), 0.0), \
+            vec2(d1 * float(int(s1 & 254u) - 127), 0.0)); \
     }
-    lw[2 * LANE_BLOCKS] = w32a[group / 2 + r];
-}
-
-vec2 lane_sub(uint lw[LANE_WORDS], uint sub, uint t, out uvec2 words) {
-    uint s = lw[LANE_BLOCKS + sub];
-    uint l, h;
-    iq4_nl_words(lw[sub], l, h);
-    uint shift = (s & 1u) * IQ4K_SHIFT;
-    words = uvec2(l + shift, h + shift);
-    return vec2(uintBitsToFloat(lw[2 * LANE_BLOCKS]) * float(int(s & 254u) - 127), 0.0);
-}

@@ -51,28 +51,35 @@ vec4 unpack_sub(uint base, uint sub, out uvec4 lo, out uvec4 hi) {
     return vec4(s, s, o, o);
 }
 
-// the register-fed matvec's loads (mul_mvq_tc_main.glsl): lane t's words of row `row`'s superblock from block b0, its
-// 16-byte header, fifth-bit words t and 4 + t, then words t and 4 + t of each 64-value chunk's nibbles
+// the register-fed matvec's superblock loop (mul_mvq_tc_main.glsl): zero-array loads per chunk, w128 header when aligned
 const uint LANE_BLOCKS = 8;
-const uint LANE_WORDS = 14;
-void lane_load(uint matrix, uint row, uint b0, uint blocks, uint t, out uint lw[LANE_WORDS]) {
-    uint at = (matrix + (row * (blocks / LANE_BLOCKS) + b0 / LANE_BLOCKS) * SUPER_U16) / 2;
-    for (uint i = 0; i < 4; i++) {
-        lw[i] = w32a[at + i];
+#define TC_ACCUM_RANGE \
+    bool aligned16 = (pc.w_base & 7u) == 0u; \
+    uint sb_stride = (blocks / LANE_BLOCKS) * (SUPER_U16 / 2u); \
+    uint row0_w = pc.w_base / 2u + r0 * sb_stride; \
+    uint row1_w = pc.w_base / 2u + r1 * sb_stride; \
+    for (uint b0 = k_begin; b0 < k_end; b0 += LANE_BLOCKS) { \
+        uint at0 = row0_w + (b0 / LANE_BLOCKS) * (SUPER_U16 / 2u); \
+        uint at1 = row1_w + (b0 / LANE_BLOCKS) * (SUPER_U16 / 2u); \
+        uvec4 h0 = aligned16 ? w128[at0 / 4u] : uvec4(w32a[at0], w32a[at0 + 1u], w32a[at0 + 2u], w32a[at0 + 3u]); \
+        uvec4 h1 = aligned16 ? w128[at1 / 4u] : uvec4(w32a[at1], w32a[at1 + 1u], w32a[at1 + 2u], w32a[at1 + 3u]); \
+        uvec2 qh0 = uvec2(w32a[at0 + 4u + t], w32a[at0 + 8u + t]); \
+        uvec2 qh1 = uvec2(w32a[at1 + 4u + t], w32a[at1 + 8u + t]); \
+        vec2 dm0 = unpackHalf2x16(h0.x); \
+        vec2 dm1 = unpackHalf2x16(h1.x); \
+        for (uint c = 0u; c < 4u; c++) { \
+            uvec2 q0 = uvec2(w32a[at0 + 12u + 8u * c + t], w32a[at0 + 16u + 8u * c + t]); \
+            uvec2 q1 = uvec2(w32a[at1 + 12u + 8u * c + t], w32a[at1 + 16u + 8u * c + t]); \
+            [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) { \
+                uint j = c * 2u + half_i; \
+                uint shift = half_i * 4u; \
+                uvec2 aw0 = ((q0 >> shift) & 0x0f0f0f0fu) | (((qh0 >> j) & 0x01010101u) << 4u); \
+                uvec2 aw1 = ((q1 >> shift) & 0x0f0f0f0fu) | (((qh1 >> j) & 0x01010101u) << 4u); \
+                uvec2 sm0 = scale_min_words(h0.yzw, j); \
+                uvec2 sm1 = scale_min_words(h1.yzw, j); \
+                TC_MMA(b0 + j, aw0, aw1, \
+                    vec2(dm0.x * float(sm0.x), -dm0.y * float(sm0.y)), \
+                    vec2(dm1.x * float(sm1.x), -dm1.y * float(sm1.y))); \
+            } \
+        } \
     }
-    lw[4] = w32a[at + 4 + t];
-    lw[5] = w32a[at + 8 + t];
-    for (uint c = 0; c < 4; c++) {
-        lw[6 + 2 * c] = w32a[at + 12 + 8 * c + t];
-        lw[7 + 2 * c] = w32a[at + 16 + 8 * c + t];
-    }
-}
-
-vec2 lane_sub(uint lw[LANE_WORDS], uint sub, uint t, out uvec2 words) {
-    uint shift = 4 * (sub % 2);
-    uvec2 q = (uvec2(lw[6 + 2 * (sub / 2)], lw[7 + 2 * (sub / 2)]) >> shift) & 0x0f0f0f0fu;
-    words = q | (((uvec2(lw[4], lw[5]) >> sub) & 0x01010101u) << 4);
-    uvec2 sm = scale_min_words(uvec3(lw[1], lw[2], lw[3]), sub);
-    vec2 d = unpackHalf2x16(lw[0]);
-    return vec2(d.x * float(sm.x), -d.y * float(sm.y));
-}

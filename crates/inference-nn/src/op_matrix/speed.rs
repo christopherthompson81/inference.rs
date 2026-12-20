@@ -10,7 +10,7 @@ use inference_quant::{
     BnbDType, BnbLinear, BnbQuantParams, BnbQuantType, GgufType, IsqType, QuantMethod,
     QuantMethodConfig, gguf_linear,
 };
-use inference_tensor::op_matrix::speed::{SpeedCase, peaks, report, speed_sweep};
+use inference_tensor::op_matrix::speed::{SpeedCase, matches_filter, peaks, report, speed_sweep};
 use inference_tensor::op_matrix::{FLOATS, spread};
 use inference_tensor::{DType, Device, Result, Tensor};
 
@@ -165,14 +165,23 @@ fn dense_cases() -> Vec<SpeedCase> {
 fn quantized_cases() -> Vec<SpeedCase> {
     let mut cases = Vec::new();
     for ty in LINEAR_TYPES {
+        let any_match = ROWS
+            .iter()
+            .any(|rows| matches_filter(&format!("{ty:?}_{rows}_rows").to_lowercase()));
+        if !any_match {
+            continue;
+        }
         let bytes = Arc::new(
             blocks(ty, OUT, COLS, WEIGHT_SEED).unwrap_or_else(|e| panic!("{ty:?} blocks: {e}")),
         );
         for &dtype in FLOATS {
             for rows in ROWS {
+                let name = format!("{ty:?}_{rows}_rows").to_lowercase();
+                if !matches_filter(&name) {
+                    continue;
+                }
                 let macs = count(rows * OUT * COLS);
                 let moved = count(bytes.len()) + count(rows * (OUT + COLS)) * bytes_of(dtype);
-                let name = format!("{ty:?}_{rows}_rows").to_lowercase();
                 let bytes = bytes.clone();
                 cases.push(SpeedCase::new(name, dtype, macs, moved, move |device| {
                     let layer =
@@ -276,6 +285,12 @@ fn expert_cases() -> Vec<SpeedCase> {
     let shape = QWEN4_EXPERTS;
     let mut cases = Vec::new();
     for ty in EXPERT_TYPES {
+        let any_match = TOKENS.iter().any(|tokens| {
+            matches_filter(&format!("experts_{ty:?}_{tokens}_tokens").to_lowercase())
+        });
+        if !any_match {
+            continue;
+        }
         let (stacks, expert_bytes) =
             repeated_stacks(ty, &shape).unwrap_or_else(|e| panic!("{ty:?} experts: {e}"));
         let file = Arc::new(
@@ -460,17 +475,13 @@ fn row_cases() -> Vec<SpeedCase> {
 }
 
 fn all() -> Vec<SpeedCase> {
-    if let Ok(filter) = std::env::var(inference_tensor::op_matrix::speed::FILTER_ENV)
-        && filter.starts_with("attention")
-    {
-        return attention_cases();
-    }
     let mut cases = dense_cases();
     cases.extend(quantized_cases());
     cases.extend(dequantized_cases());
     cases.extend(expert_cases());
     cases.extend(attention_cases());
     cases.extend(row_cases());
+    cases.retain(|case| matches_filter(&case.name));
     cases
 }
 
