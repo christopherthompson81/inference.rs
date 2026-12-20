@@ -4510,8 +4510,17 @@ pub(crate) fn penalize(
     repetition: f32,
 ) -> Result<Tensor> {
     let (_, vocab) = logits.dims2()?;
-    // a copy, so the model's logits stay as they were
-    let out = logits.contiguous()?.copy()?;
+    // a fresh f32 copy, so the model's logits stay as they were and penalties keep f32 precision
+    let out = if logits.dtype() == DType::F32 {
+        logits.contiguous()?.copy()?
+    } else if computed(logits.dtype()) {
+        widened(logits)?
+    } else {
+        crate::bail!(
+            "a Vulkan kernel takes F32, BF16 or F16, got {:?}",
+            logits.dtype()
+        );
+    };
     if entries.is_empty() {
         return Ok(out);
     }
@@ -4541,7 +4550,14 @@ pub(crate) fn ranked_top_k(logits: &Tensor, temperature: f64) -> Result<Tensor> 
     const _: () = assert!(crate::vulkan::RANKED_TOP_K == inference_vulkan::RankedTopK::K);
     let (rows, vocab) = logits.dims2()?;
     let logits = logits.contiguous()?;
-    let (x, x_off) = bound(&logits, DType::F32)?;
+    if !computed(logits.dtype()) {
+        crate::bail!(
+            "a Vulkan kernel takes F32, BF16 or F16, got {:?}",
+            logits.dtype()
+        );
+    }
+    let half = half_of(logits.dtype());
+    let (x, x_off) = bound(&logits, logits.dtype())?;
     let device = logits.device().as_vulkan_device()?.clone();
     let count = rows * inference_vulkan::RankedTopK::row_floats();
     let out = VulkanStorage {
@@ -4560,6 +4576,7 @@ pub(crate) fn ranked_top_k(logits: &Tensor, temperature: f64) -> Result<Tensor> 
                 vocab,
                 inv_temperature: (1.0 / temperature) as f32,
                 logits: (&x, x_off),
+                half,
                 scratch: &scratch,
                 out: &out.buffer,
             })
@@ -8391,31 +8408,37 @@ mod tests {
                 }
             }
             let flat: Vec<f32> = logits.iter().flatten().copied().collect();
-            let packed = crate::vulkan::ranked_top_k(
-                &Tensor::from_vec(flat, (rows, vocab), &vk)?,
-                temperature,
-            )?
-            .to_vec2::<f32>()?;
-            for (row, got) in logits.iter().zip(&packed) {
-                let mut order: Vec<usize> = (0..vocab).collect();
-                order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
-                let want_idx: Vec<f32> = order[..k].iter().map(|&i| i as f32).collect();
-                let want_val: Vec<f32> = order[..k].iter().map(|&i| row[i]).collect();
-                assert_eq!(&got[k..2 * k], &want_idx[..]);
-                assert_eq!(&got[..k], &want_val[..]);
-                let inv = (1.0 / temperature) as f32;
-                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) * inv;
-                let z = row
-                    .iter()
-                    .filter(|v| v.is_finite())
-                    .map(|v| f64::from((v * inv - max).exp()))
-                    .sum::<f64>() as f32;
-                assert!(
-                    (got[2 * k + 1] - max).abs() < 1e-5,
-                    "{} vs {max}",
-                    got[2 * k + 1]
-                );
-                assert!((got[2 * k] - z).abs() <= 1e-4 * z, "{} vs {z}", got[2 * k]);
+            let base = Tensor::from_vec(flat, (rows, vocab), &Device::Cpu)?;
+            for dtype in [DType::F32, DType::BF16, DType::F16] {
+                let typed = base.to_dtype(dtype)?;
+                let expected = typed.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+                let packed = crate::vulkan::ranked_top_k(&typed.to_device(&vk)?, temperature)?
+                    .to_vec2::<f32>()?;
+                for (row, got) in expected.iter().zip(&packed) {
+                    let mut order: Vec<usize> = (0..vocab).collect();
+                    order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
+                    let want_idx: Vec<f32> = order[..k].iter().map(|&i| i as f32).collect();
+                    let want_val: Vec<f32> = order[..k].iter().map(|&i| row[i]).collect();
+                    assert_eq!(&got[k..2 * k], &want_idx[..], "{dtype:?}");
+                    assert_eq!(&got[..k], &want_val[..], "{dtype:?}");
+                    let inv = (1.0 / temperature) as f32;
+                    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) * inv;
+                    let z = row
+                        .iter()
+                        .filter(|v| v.is_finite())
+                        .map(|v| f64::from((v * inv - max).exp()))
+                        .sum::<f64>() as f32;
+                    assert!(
+                        (got[2 * k + 1] - max).abs() < 1e-5,
+                        "{dtype:?}: {} vs {max}",
+                        got[2 * k + 1]
+                    );
+                    assert!(
+                        (got[2 * k] - z).abs() <= 1e-4 * z,
+                        "{dtype:?}: {} vs {z}",
+                        got[2 * k]
+                    );
+                }
             }
         }
         Ok(())

@@ -1,14 +1,14 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-eagle3_llama bf16 error widened:convert_bf16
-eagle3_llama f16 error widened:convert_f16,widen_f16
-eagle3_llama_gguf bf16 error widened:convert_bf16
-eagle3_llama_gguf f16 error widened:convert_f16,widen_f16
-qwen3_5_builtin_mtp bf16 error widened:convert_bf16
-qwen3_5_builtin_mtp f16 error widened:convert_f16,convert_half_f16,widen_f16
+eagle3_llama bf16 widened:convert_bf16
+eagle3_llama f16 widened:convert_f16,widen_f16
+eagle3_llama_gguf bf16 widened:convert_bf16
+eagle3_llama_gguf f16 widened:convert_f16,widen_f16
+qwen3_5_builtin_mtp bf16 widened:convert_bf16
+qwen3_5_builtin_mtp f16 widened:convert_f16,convert_half_f16,widen_f16
 dflash_qwen3_5 bf16 widened:convert_bf16
 dflash_qwen3_5 f16 widened:convert_f16,convert_half_f16,widen_f16
 dspine_qwen3_5 f32 cpu:to_dtype
 dspine_qwen3_5 bf16 cpu:to_dtype widened:convert_bf16
 dspine_qwen3_5 f16 cpu:to_dtype widened:convert_f16,convert_half_f16,widen_f16
-dflash2_glimmer bf16 error widened:convert_bf16
-dflash2_glimmer f16 error widened:convert_f16,convert_half_f16,widen_f16
+dflash2_glimmer bf16 widened:convert_bf16
+dflash2_glimmer f16 widened:convert_f16,convert_half_f16,widen_f16

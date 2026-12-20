@@ -1229,7 +1229,7 @@ impl CandidateSelector {
                 .collect();
             return Ok((packed.narrow(1, 0, k)?.contiguous()?, ids));
         }
-        let (unary, ids) = topk_rows(&flat.to_dtype(DType::F32)?, k)?;
+        let (unary, ids) = topk_rows(&flat, k)?;
         let unary = Tensor::from_vec(unary.concat(), (rows, k), logits.device())?;
         Ok((unary, ids.concat()))
     }
@@ -1338,10 +1338,7 @@ impl CandidateSelector {
         let (batch, positions, vocab) = logits.dims3()?;
         let k = self.top_k;
         let rows = batch * positions;
-        let logits = logits
-            .reshape((rows, vocab))?
-            .to_dtype(DType::F32)?
-            .contiguous()?;
+        let logits = logits.reshape((rows, vocab))?.contiguous()?;
 
         let (unary, candidates) = topk_rows(&logits, k)?;
         let hproj = self.project(hidden, rows, positions, DType::F32)?;
@@ -1579,9 +1576,10 @@ type MaskKey = (bool, Option<usize>, usize, usize);
 fn topk_rows(logits: &Tensor, k: usize) -> Result<TopkRows> {
     #[cfg(feature = "cuda")]
     if logits.device().is_cuda() {
+        let logits = logits.to_dtype(DType::F32)?;
         let (rows, _) = logits.dims2()?;
         let ones = Tensor::ones((rows,), DType::F32, logits.device())?;
-        let packed = inference_nn::ops::cuda_topk_logits_f32_packed_batched(logits, k, &ones)?;
+        let packed = inference_nn::ops::cuda_topk_logits_f32_packed_batched(&logits, k, &ones)?;
         let packed_rows = packed.packed.to_vec2::<f32>()?;
         let mut values = Vec::with_capacity(rows);
         let mut indices = Vec::with_capacity(rows);
@@ -1608,7 +1606,7 @@ fn topk_rows(logits: &Tensor, k: usize) -> Result<TopkRows> {
             .collect();
         return Ok((values, indices));
     }
-    let rows = logits.to_vec2::<f32>()?;
+    let rows = logits.to_dtype(DType::F32)?.to_vec2::<f32>()?;
     let mut values = Vec::with_capacity(rows.len());
     let mut indices = Vec::with_capacity(rows.len());
     for row in rows {

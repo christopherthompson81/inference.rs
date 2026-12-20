@@ -1774,9 +1774,9 @@ pub fn rel_pos_attn(op: &RelPosAttn<'_>) -> Result<Option<Tensor>> {
     }
 }
 
-/// The packed top-[`RANKED_TOP_K`] of each row of f32 `logits` `(rows, vocab)`: `(rows, 2 K + 2)`, the largest values
-/// sorted descending (ties to the lower index), their indices as floats, the softmax normalizer at `1 / temperature`
-/// and the max over the temperature (CUDA's packed top-k layout).
+/// The packed top-[`RANKED_TOP_K`] of each row of `logits` `(rows, vocab)` (f32, bf16, or f16): `(rows, 2 K + 2)`,
+/// the largest values sorted descending (ties to the lower index), their indices as floats, the softmax normalizer at
+/// `1 / temperature` and the max over the temperature (CUDA's packed top-k layout).
 pub fn ranked_top_k(logits: &Tensor, temperature: f64) -> Result<Tensor> {
     #[cfg(feature = "vulkan")]
     return crate::vulkan_backend::ranked_top_k(logits, temperature);
@@ -1787,8 +1787,8 @@ pub fn ranked_top_k(logits: &Tensor, temperature: f64) -> Result<Tensor> {
     }
 }
 
-/// A copy of f32 `logits` `(rows, vocab)` with the sampler's penalties applied through `entries`: one a distinct token of
-/// a row, `[row << 1 | seen, token, generated count, bias bits]` (see the Vulkan `Penalize` op).
+/// An f32 copy of `logits` `(rows, vocab)` (f32, bf16, or f16) with the sampler's penalties applied through `entries`:
+/// one a distinct token of a row, `[row << 1 | seen, token, generated count, bias bits]` (see the Vulkan `Penalize` op).
 pub fn penalize(
     logits: &Tensor,
     entries: &[[u32; 4]],

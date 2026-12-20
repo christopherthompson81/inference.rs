@@ -369,14 +369,13 @@ impl<B: MtpBlock> MtpHead<B> {
         let (mut tokens, mut ids, mut probs) = (Vec::new(), Vec::new(), Vec::new());
         let mut step_logits = first;
         for step in 0..ctx.n_predict {
-            let logits = step_logits.to_dtype(inference_tensor::DType::F32)?;
             let mut packed = Vec::with_capacity(batch);
             let mut params =
                 Vec::with_capacity(batch * inference_tensor::vulkan::RANKED_DRAW_PARAM_WORDS);
             for (row, seq) in ctx.sequences.iter().enumerate() {
                 let sampler = seq.sampler();
                 packed.push(inference_tensor::vulkan::ranked_top_k(
-                    &logits.narrow(0, row, 1)?,
+                    &step_logits.narrow(0, row, 1)?,
                     sampler.ranked_temperature(),
                 )?);
                 let uniform: f32 = seq

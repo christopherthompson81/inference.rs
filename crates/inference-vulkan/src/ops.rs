@@ -5486,14 +5486,15 @@ pub(crate) const RANKED_PART_PUSH_BYTES: u32 = 4 * 4;
 // logits a ranked_topk_part workgroup takes (the last of a row takes the remainder)
 const RANKED_CHUNK: usize = 4096;
 
-/// Each of `rows` f32 logits rows of `vocab` (from `logits`): its [`RankedTopK::K`] largest values sorted
-/// descending (ties to the lower index), their indices as floats, the softmax normalizer at `inv_temperature` and
-/// the scaled max, [`RankedTopK::row_floats`] a row into `out`.
+/// Each of `rows` logits rows of `vocab` (from `logits`, f32 or `half` 16-bit float): its [`RankedTopK::K`] largest
+/// values sorted descending (ties to the lower index), their indices as floats, the softmax normalizer at
+/// `inv_temperature` and the scaled max, [`RankedTopK::row_floats`] a row into `out`.
 pub struct RankedTopK<'a> {
     pub rows: usize,
     pub vocab: usize,
     pub inv_temperature: f32,
     pub logits: At<'a>,
+    pub half: Option<Half>,
     /// each row's chunks' candidates: [`RankedTopK::scratch_bytes`]
     pub scratch: &'a Arc<Buffer>,
     pub out: &'a Arc<Buffer>,
@@ -5540,7 +5541,12 @@ impl Recorder<'_> {
         let mut bytes = words(&[op.vocab, op.logits.1])?;
         bytes.extend_from_slice(&op.inv_temperature.to_bits().to_le_bytes());
         bytes.extend(words(&[chunks])?);
-        self.context.kernels.ranked_topk_part.dispatch(
+        let part = match op.half {
+            None => &self.context.kernels.ranked_topk_part,
+            Some(Half::Bf16) => &self.context.kernels.ranked_topk_part_bf16,
+            Some(Half::F16) => &self.context.kernels.ranked_topk_part_f16,
+        };
+        part.dispatch(
             self,
             &[op.logits.0.buffer, op.scratch.buffer],
             &bytes,
