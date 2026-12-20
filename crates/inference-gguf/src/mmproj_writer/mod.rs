@@ -1,0 +1,1567 @@
+//! Projector GGUFs in llama.cpp's mmproj layout, written from a checkpoint's own tensors: each family gives a spec (the
+//! file's keys and, per tensor, the checkpoint tensor it is, reshaped or cut), beside the binding that reads it back.
+
+mod gemma;
+mod idefics3;
+mod lfm2_vl;
+mod pixtral;
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::io::{BufWriter, Read};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use inference_quant::GgufType;
+use inference_tensor::quantized::gguf_file::{self, Value};
+use inference_tensor::safetensors::MmapedSafetensors;
+use inference_tensor::{DType, Device, Tensor};
+use serde_json::Value as Json;
+
+const CONFIG: &str = "config.json";
+const PREPROCESSOR_CONFIG: &str = "preprocessor_config.json";
+const PROCESSOR_CONFIG: &str = "processor_config.json";
+const INDEX: &str = "model.safetensors.index.json";
+const TEMPLATE: &str = "chat_template.jinja";
+const TOKENIZER_CONFIG: &str = "tokenizer_config.json";
+/// The checkpoint's chat template, which a published text GGUF may carry without its media parts.
+pub const CHAT_TEMPLATE_KEY: &str = "clip.chat_template";
+const SAFETENSORS_EXTENSION: &str = "safetensors";
+pub const MMPROJ_ARCHITECTURE: &str = "clip";
+pub const MMPROJ_TYPE: &str = "mmproj";
+const QUANTIZATION_VERSION: u32 = 2;
+
+/// A checkpoint tensor as the file stores it.
+#[derive(Clone, Debug)]
+pub enum Source {
+    Tensor(String),
+    /// The same elements under another (row-major) shape.
+    Reshape(Box<Source>, Vec<usize>),
+    /// The dims reordered (a linear patch embedding laid out as llama.cpp's conv).
+    Permute(Box<Source>, Vec<usize>),
+    /// `len` rows from `start` of the outermost dim (one of q, k, v from a fused qkv).
+    Rows {
+        input: Box<Source>,
+        start: usize,
+        len: usize,
+    },
+    /// A single row from the outermost dim (rank drops by 1, e.g. Pixtral's `[IMG_BREAK]` embedding).
+    Row {
+        input: Box<Source>,
+        index: usize,
+    },
+    /// A square grid of `width`-wide rows (a position table) resized bilinearly to `side x side`, without aligned
+    /// corners, as `(1, side * side, width)`.
+    Grid {
+        input: Box<Source>,
+        side: usize,
+    },
+    /// Adds a scalar in f32 (Gemma 3's `+1` RMSNorm convention).
+    AddScalar {
+        input: Box<Source>,
+        scalar: f64,
+    },
+    /// Permutes half-split rotary rows into llama.cpp's adjacent-pair order across `heads` heads.
+    RotaryPermute {
+        input: Box<Source>,
+        heads: usize,
+    },
+}
+
+impl Source {
+    pub fn tensor(name: impl Into<String>) -> Self {
+        Self::Tensor(name.into())
+    }
+
+    pub fn reshape(self, dims: Vec<usize>) -> Self {
+        Self::Reshape(Box::new(self), dims)
+    }
+
+    pub fn permute(self, dims: Vec<usize>) -> Self {
+        Self::Permute(Box::new(self), dims)
+    }
+
+    pub fn grid(self, side: usize) -> Self {
+        Self::Grid {
+            input: Box::new(self),
+            side,
+        }
+    }
+
+    pub fn rows(self, start: usize, len: usize) -> Self {
+        Self::Rows {
+            input: Box::new(self),
+            start,
+            len,
+        }
+    }
+
+    pub fn row(self, index: usize) -> Self {
+        Self::Row {
+            input: Box::new(self),
+            index,
+        }
+    }
+
+    pub fn add_scalar(self, scalar: f64) -> Self {
+        Self::AddScalar {
+            input: Box::new(self),
+            scalar,
+        }
+    }
+
+    pub fn rotary_permute(self, heads: usize) -> Self {
+        Self::RotaryPermute {
+            input: Box::new(self),
+            heads,
+        }
+    }
+
+    fn root_tensor(&self) -> &str {
+        match self {
+            Self::Tensor(name) => name,
+            Self::Reshape(input, _)
+            | Self::Permute(input, _)
+            | Self::Rows { input, .. }
+            | Self::Row { input, .. }
+            | Self::Grid { input, .. }
+            | Self::AddScalar { input, .. }
+            | Self::RotaryPermute { input, .. } => input.root_tensor(),
+        }
+    }
+
+    fn materialize(&self, weights: &MmapedSafetensors) -> Result<Tensor> {
+        Ok(match self {
+            Self::Tensor(name) => weights
+                .load(name, &Device::Cpu)
+                .with_context(|| format!("checkpoint tensor `{name}`"))?,
+            Self::Reshape(input, dims) => input.materialize(weights)?.reshape(dims.as_slice())?,
+            Self::Permute(input, dims) => input
+                .materialize(weights)?
+                .permute(dims.as_slice())?
+                .contiguous()?,
+            Self::Grid { input, side } => {
+                let table = input.materialize(weights)?.to_dtype(DType::F32)?;
+                let width = *table.dims().last().unwrap_or(&1);
+                let cells = table.elem_count() / width;
+                let from = (cells as f64).sqrt() as usize;
+                if from * from != cells {
+                    bail!("a {cells}-cell grid is not square");
+                }
+                table
+                    .reshape((from, from, width))?
+                    .permute((2, 0, 1))?
+                    .unsqueeze(0)?
+                    .upsample_bilinear2d(*side, *side, false)?
+                    .squeeze(0)?
+                    .permute((1, 2, 0))?
+                    .reshape((1, side * side, width))?
+            }
+            Self::Rows { input, start, len } => {
+                input.materialize(weights)?.narrow(0, *start, *len)?
+            }
+            Self::Row { input, index } => input
+                .materialize(weights)?
+                .narrow(0, *index, 1)?
+                .squeeze(0)?
+                .contiguous()?,
+            Self::AddScalar { input, scalar } => {
+                let tensor = input.materialize(weights)?.to_dtype(DType::F32)?;
+                (tensor + *scalar)?
+            }
+            Self::RotaryPermute { input, heads } => {
+                let tensor = input.materialize(weights)?;
+                let orig = tensor.dims().to_vec();
+                if orig.is_empty() || *heads == 0 || !orig[0].is_multiple_of(*heads * 2) {
+                    bail!("cannot rotary-permute shape {orig:?} across {heads} heads");
+                }
+                let mut reshaped = vec![*heads, 2, orig[0] / *heads / 2];
+                reshaped.extend_from_slice(&orig[1..]);
+                tensor
+                    .reshape(reshaped.as_slice())?
+                    .transpose(1, 2)?
+                    .contiguous()?
+                    .reshape(orig.as_slice())?
+            }
+        })
+    }
+}
+
+/// How a tensor is stored: matrices at the writer's matrix type, everything else (norms, biases, convolutions,
+/// embeddings, position tables) in f32, as llama.cpp's converter keeps them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Matrix,
+    Float,
+    /// Forced to f16 regardless of the writer's matrix type (llama.cpp's Gemma 3 / 3n input projections).
+    Float16,
+    /// Stored as f16 when the writer's matrix type is f16, otherwise f32 (llama.cpp's `.patch_embd.weight` /
+    /// `.patch_merger.weight`).
+    PatchConv,
+}
+
+#[derive(Clone, Debug)]
+pub struct MmprojTensor {
+    pub name: String,
+    pub source: Source,
+    pub role: Role,
+}
+
+impl MmprojTensor {
+    pub fn new(name: impl Into<String>, source: Source, role: Role) -> Self {
+        Self {
+            name: name.into(),
+            source,
+            role,
+        }
+    }
+}
+
+/// What a family writes: the file's keys past `general.architecture` / `general.type` / `general.file_type`, and its
+/// tensors.
+#[derive(Default)]
+pub struct MmprojSpec {
+    pub metadata: Vec<(String, Value)>,
+    pub tensors: Vec<MmprojTensor>,
+}
+
+/// The checkpoint a spec is built from: its configs and every tensor of the safetensors files present.
+pub struct Checkpoint {
+    dir: PathBuf,
+    pub config: Json,
+    pub preprocessor: Option<Json>,
+    pub chat_template: Option<String>,
+    pub weights: MmapedSafetensors,
+    tensor_names: Vec<String>,
+    tensor_order: HashMap<String, usize>,
+}
+
+impl Checkpoint {
+    /// A checkpoint directory; shards its index lists but that are not on disk are left out, so a family whose towers
+    /// sit in one shard needs only that one.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let config = read_json(dir, CONFIG)?
+            .with_context(|| format!("{} has no {CONFIG}", dir.display()))?;
+        let files = shard_files(dir, read_json(dir, INDEX)?)?;
+        if files.is_empty() {
+            bail!("{} has no safetensors files", dir.display());
+        }
+        let tensor_names = read_tensor_order(&files)?;
+        let tensor_order = tensor_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.clone(), i))
+            .collect();
+        // SAFETY: the files are only read, and not expected to change while they are mapped
+        let weights = unsafe { MmapedSafetensors::multi(&files)? };
+        let template = dir.join(TEMPLATE);
+        let chat_template = if template.is_file() {
+            Some(std::fs::read_to_string(&template)?)
+        } else {
+            read_json(dir, TOKENIZER_CONFIG)?
+                .and_then(|tokenizer| tokenizer["chat_template"].as_str().map(str::to_string))
+        };
+        let preprocessor = load_preprocessor(dir)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            config,
+            preprocessor,
+            chat_template,
+            weights,
+            tensor_names,
+            tensor_order,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn tensor_names(&self) -> &[String] {
+        &self.tensor_names
+    }
+
+    pub fn shape(&self, name: &str) -> Result<Vec<usize>> {
+        Ok(self
+            .weights
+            .get(name)
+            .with_context(|| format!("checkpoint tensor `{name}`"))?
+            .shape()
+            .to_vec())
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.weights.get(name).is_ok()
+    }
+
+    pub fn architecture(&self) -> Option<&str> {
+        self.config["architectures"][0].as_str()
+    }
+}
+
+pub(crate) fn read_json(dir: &Path, name: &str) -> Result<Option<Json>> {
+    let path = dir.join(name);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    // Python's `json` writes non-finite floats bare (Nano VL's `time_step_limit`)
+    let text = inference_nn::loaders::encode_non_finite_floats(&text);
+    Ok(Some(
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
+    ))
+}
+
+fn load_preprocessor(dir: &Path) -> Result<Option<Json>> {
+    let mut merged = serde_json::Map::new();
+    let mut found = false;
+    if let Some(Json::Object(cfg)) = read_json(dir, PREPROCESSOR_CONFIG)? {
+        found = true;
+        for (k, v) in &cfg {
+            merged.insert(k.clone(), v.clone());
+        }
+        if let Some(Json::Object(sub)) = cfg.get("media_proc_cfg") {
+            for (k, v) in sub {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if let Some(Json::Object(cfg)) = read_json(dir, PROCESSOR_CONFIG)? {
+        found = true;
+        for (k, v) in &cfg {
+            merged.insert(k.clone(), v.clone());
+        }
+        if let Some(Json::Object(sub)) = cfg.get("image_processor") {
+            for (k, v) in sub {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Ok(found.then_some(Json::Object(merged)))
+}
+
+fn read_tensor_order(files: &[PathBuf]) -> Result<Vec<String>> {
+    let mut order = Vec::new();
+    for path in files {
+        let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut len = [0u8; 8];
+        file.read_exact(&mut len)?;
+        let len = usize::try_from(u64::from_le_bytes(len))?;
+        let mut header = vec![0u8; len];
+        file.read_exact(&mut header)?;
+        let map: serde_json::Map<String, Json> = serde_json::from_slice(&header)
+            .with_context(|| format!("reading safetensors header of {}", path.display()))?;
+        let mut names = map
+            .into_iter()
+            .map(|(k, _)| k)
+            .filter(|k| k != "__metadata__")
+            .collect::<Vec<_>>();
+        names.sort();
+        order.extend(names);
+    }
+    Ok(order)
+}
+
+fn shard_files(dir: &Path, index: Option<Json>) -> Result<Vec<PathBuf>> {
+    let names = match index {
+        Some(index) => index["weight_map"]
+            .as_object()
+            .context("the safetensors index has no `weight_map`")?
+            .values()
+            .filter_map(|file| file.as_str().map(str::to_string))
+            .collect::<BTreeSet<_>>(),
+        None => std::fs::read_dir(dir)?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext == SAFETENSORS_EXTENSION)
+            })
+            .filter_map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .collect(),
+    };
+    Ok(names
+        .into_iter()
+        .map(|name| dir.join(name))
+        .filter(|path| path.is_file())
+        .collect())
+}
+
+// Shared metadata and SigLIP helpers for family specs.
+
+pub(crate) fn req_usize(obj: &Json, keys: &[&str], family: &str) -> Result<usize> {
+    for &key in keys {
+        if let Some(v) = obj.get(key).and_then(Json::as_u64) {
+            return Ok(v as usize);
+        }
+    }
+    bail!("{family}: missing integer key in {keys:?}")
+}
+
+pub(crate) fn opt_usize(obj: &Json, keys: &[&str]) -> Option<usize> {
+    keys.iter()
+        .find_map(|&key| obj.get(key).and_then(Json::as_u64).map(|v| v as usize))
+}
+
+pub(crate) fn opt_f64(obj: &Json, keys: &[&str]) -> Option<f64> {
+    keys.iter()
+        .find_map(|&key| obj.get(key).and_then(Json::as_f64))
+}
+
+pub(crate) fn text_hidden_size(config: &Json, family: &str) -> Result<usize> {
+    let text = config.get("text_config").filter(|v| v.is_object());
+    if let Some(v) = text.and_then(|t| opt_usize(t, &["hidden_size", "n_embd"])) {
+        return Ok(v);
+    }
+    req_usize(config, &["hidden_size", "n_embd"], family)
+}
+
+pub(crate) fn preproc_f32_array(
+    checkpoint: &Checkpoint,
+    key: &str,
+    family: &str,
+) -> Result<Vec<f32>> {
+    let pre = checkpoint.preprocessor.as_ref().with_context(|| {
+        format!("{family}: missing preprocessor_config.json / processor_config.json")
+    })?;
+    let arr = pre
+        .get(key)
+        .and_then(Json::as_array)
+        .with_context(|| format!("{family}: preprocessor config missing float list `{key}`"))?;
+    arr.iter()
+        .map(|v| {
+            v.as_f64()
+                .map(|f| f as f32)
+                .with_context(|| format!("{family}: `{key}` contains non-numeric entry"))
+        })
+        .collect()
+}
+
+pub(crate) fn f32_array(values: &[f32]) -> Value {
+    Value::Array(values.iter().copied().map(Value::F32).collect())
+}
+
+pub(crate) struct VisionHeader {
+    pub projection_dim: usize,
+    pub image_size: usize,
+    pub patch_size: usize,
+    pub embedding_length: usize,
+    pub feed_forward_length: usize,
+    pub block_count: usize,
+    pub head_count: usize,
+    pub image_mean: Vec<f32>,
+    pub image_std: Vec<f32>,
+}
+
+pub(crate) fn push_vision_header(metadata: &mut Vec<(String, Value)>, h: &VisionHeader) {
+    metadata.extend([
+        ("clip.has_vision_encoder".into(), Value::Bool(true)),
+        (
+            "clip.vision.projection_dim".into(),
+            Value::U32(h.projection_dim as u32),
+        ),
+        (
+            "clip.vision.image_size".into(),
+            Value::U32(h.image_size as u32),
+        ),
+        (
+            "clip.vision.patch_size".into(),
+            Value::U32(h.patch_size as u32),
+        ),
+        (
+            "clip.vision.embedding_length".into(),
+            Value::U32(h.embedding_length as u32),
+        ),
+        (
+            "clip.vision.feed_forward_length".into(),
+            Value::U32(h.feed_forward_length as u32),
+        ),
+        (
+            "clip.vision.block_count".into(),
+            Value::U32(h.block_count as u32),
+        ),
+        (
+            "clip.vision.attention.head_count".into(),
+            Value::U32(h.head_count as u32),
+        ),
+        ("clip.vision.image_mean".into(), f32_array(&h.image_mean)),
+        ("clip.vision.image_std".into(), f32_array(&h.image_std)),
+    ]);
+}
+
+pub(crate) struct AudioHeader {
+    pub projection_dim: usize,
+    pub embedding_length: usize,
+    pub feed_forward_length: usize,
+    pub block_count: usize,
+    pub head_count: usize,
+}
+
+pub(crate) fn push_audio_header(metadata: &mut Vec<(String, Value)>, h: &AudioHeader) {
+    metadata.extend([
+        ("clip.has_audio_encoder".into(), Value::Bool(true)),
+        (
+            "clip.audio.projection_dim".into(),
+            Value::U32(h.projection_dim as u32),
+        ),
+        (
+            "clip.audio.embedding_length".into(),
+            Value::U32(h.embedding_length as u32),
+        ),
+        (
+            "clip.audio.feed_forward_length".into(),
+            Value::U32(h.feed_forward_length as u32),
+        ),
+        (
+            "clip.audio.block_count".into(),
+            Value::U32(h.block_count as u32),
+        ),
+        (
+            "clip.audio.attention.head_count".into(),
+            Value::U32(h.head_count as u32),
+        ),
+    ]);
+}
+
+pub(crate) fn push_linear(
+    checkpoint: &Checkpoint,
+    tensors: &mut Vec<MmprojTensor>,
+    gguf_base: &str,
+    src_base: &str,
+    weight_role: Role,
+) {
+    tensors.push(MmprojTensor::new(
+        format!("{gguf_base}.weight"),
+        Source::tensor(format!("{src_base}.weight")),
+        weight_role,
+    ));
+    let bias = format!("{src_base}.bias");
+    if checkpoint.contains(&bias) {
+        tensors.push(MmprojTensor::new(
+            format!("{gguf_base}.bias"),
+            Source::tensor(bias),
+            Role::Float,
+        ));
+    }
+}
+
+pub(crate) fn push_siglip_encoder(
+    checkpoint: &Checkpoint,
+    tensors: &mut Vec<MmprojTensor>,
+    root: &str,
+    layers: usize,
+) {
+    let pos = format!("{root}.embeddings.position_embedding.weight");
+    if checkpoint.contains(&pos) {
+        tensors.push(MmprojTensor::new(
+            "v.position_embd.weight",
+            Source::tensor(pos),
+            Role::Float,
+        ));
+    }
+    let post = format!("{root}.post_layernorm");
+    if checkpoint.contains(&format!("{post}.weight")) {
+        push_linear(checkpoint, tensors, "v.post_ln", &post, Role::Float);
+    }
+    for layer in 0..layers {
+        let src = format!("{root}.encoder.layers.{layer}");
+        let dst = format!("v.blk.{layer}");
+        push_linear(
+            checkpoint,
+            tensors,
+            &format!("{dst}.ln1"),
+            &format!("{src}.layer_norm1"),
+            Role::Float,
+        );
+        push_linear(
+            checkpoint,
+            tensors,
+            &format!("{dst}.ln2"),
+            &format!("{src}.layer_norm2"),
+            Role::Float,
+        );
+        for (gguf, hf) in [
+            ("attn_q", "self_attn.q_proj"),
+            ("attn_k", "self_attn.k_proj"),
+            ("attn_v", "self_attn.v_proj"),
+            ("attn_out", "self_attn.out_proj"),
+            ("ffn_up", "mlp.fc1"),
+            ("ffn_down", "mlp.fc2"),
+        ] {
+            push_linear(
+                checkpoint,
+                tensors,
+                &format!("{dst}.{gguf}"),
+                &format!("{src}.{hf}"),
+                Role::Matrix,
+            );
+        }
+    }
+}
+
+// families by the checkpoint's `architectures[0]`
+type SpecBuilder = fn(&Checkpoint) -> Result<MmprojSpec>;
+const FAMILIES: [(&str, SpecBuilder); 10] = [
+    ("Gemma3ForConditionalGeneration", gemma::gemma3_mmproj_spec),
+    (
+        "Gemma3nForConditionalGeneration",
+        gemma::gemma3n_mmproj_spec,
+    ),
+    (
+        "Idefics3ForConditionalGeneration",
+        idefics3::idefics3_mmproj_spec,
+    ),
+    (
+        "Inkling2LoopForConditionalGeneration",
+        super::inkling2_vision_bindings::inkling2_mmproj_spec,
+    ),
+    (
+        "Lfm2VlForConditionalGeneration",
+        lfm2_vl::lfm2_vl_mmproj_spec,
+    ),
+    (
+        "LlavaForConditionalGeneration",
+        pixtral::pixtral_mmproj_spec,
+    ),
+    (
+        "Mistral3ForConditionalGeneration",
+        pixtral::pixtral_mmproj_spec,
+    ),
+    (
+        "NemotronH_Nano_Omni_Reasoning_V3",
+        super::nemotron_omni_bindings::nano_omni_mmproj_spec,
+    ),
+    (
+        "NemotronH_Nano_VL_V2",
+        super::nemotron_omni_bindings::nano_vl_mmproj_spec,
+    ),
+    (
+        "SmolVLMForConditionalGeneration",
+        idefics3::idefics3_mmproj_spec,
+    ),
+];
+
+/// The architectures `write_mmproj` writes a projector for.
+pub fn mmproj_architectures() -> impl Iterator<Item = &'static str> {
+    FAMILIES.iter().map(|(name, _)| *name)
+}
+
+pub struct MmprojSummary {
+    pub architecture: String,
+    pub tensors: usize,
+    pub bytes: usize,
+}
+
+/// The projector of the checkpoint in `dir`, its matrices as `matrix_type` (`bf16`, `f16`, `q8_0`, ...; the
+/// checkpoint's own float type when `None`).
+pub fn write_mmproj(dir: &Path, out: &Path, matrix_type: Option<&str>) -> Result<MmprojSummary> {
+    let checkpoint = Checkpoint::open(dir)?;
+    let architecture = checkpoint
+        .architecture()
+        .context("the checkpoint's config has no `architectures`")?
+        .to_string();
+    let Some((_, build)) = FAMILIES.iter().find(|(name, _)| *name == architecture) else {
+        bail!(
+            "no projector writer for `{architecture}`; written: {:?}",
+            mmproj_architectures().collect::<Vec<_>>()
+        );
+    };
+    let mut spec = build(&checkpoint)?;
+    // Preserve checkpoint safetensors reading order to match llama.cpp's converter.
+    spec.tensors.sort_by_key(|tensor| {
+        checkpoint
+            .tensor_order
+            .get(tensor.source.root_tensor())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    let matrix_type = matrix_type
+        .map(inference_quant::requantize::writable_type)
+        .transpose()?;
+    let (tensors, bytes) = write_spec(&spec, &checkpoint, out, matrix_type)?;
+    Ok(MmprojSummary {
+        architecture,
+        tensors,
+        bytes,
+    })
+}
+
+struct Encoded {
+    dims: Vec<usize>,
+    ggml_dtype: u32,
+    data: Vec<u8>,
+}
+
+fn float_bytes(tensor: &Tensor, dtype: DType) -> Result<(u32, Vec<u8>)> {
+    let flat = tensor.flatten_all()?;
+    Ok(match dtype {
+        DType::BF16 => (
+            GgufType::BF16.id(),
+            flat.to_dtype(DType::BF16)?
+                .to_vec1::<half::bf16>()?
+                .iter()
+                .flat_map(|v| v.to_bits().to_le_bytes())
+                .collect(),
+        ),
+        DType::F16 => (
+            GgufType::F16.id(),
+            flat.to_dtype(DType::F16)?
+                .to_vec1::<half::f16>()?
+                .iter()
+                .flat_map(|v| v.to_bits().to_le_bytes())
+                .collect(),
+        ),
+        _ => (
+            GgufType::F32.id(),
+            flat.to_dtype(DType::F32)?
+                .to_vec1::<f32>()?
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+        ),
+    })
+}
+
+fn encode(tensor: &Tensor, role: Role, matrix_type: Option<GgufType>) -> Result<(u32, Vec<u8>)> {
+    match role {
+        Role::Float => return float_bytes(tensor, DType::F32),
+        Role::Float16 => return float_bytes(tensor, DType::F16),
+        Role::PatchConv => {
+            let dtype = if matrix_type == Some(GgufType::F16) {
+                DType::F16
+            } else {
+                DType::F32
+            };
+            return float_bytes(tensor, dtype);
+        }
+        Role::Matrix => {
+            if tensor.rank() < 2 {
+                return float_bytes(tensor, DType::F32);
+            }
+        }
+    }
+    let Some(ty) = matrix_type else {
+        return float_bytes(tensor, tensor.dtype());
+    };
+    match ty.candle() {
+        Some(inference_tensor::quantized::GgmlDType::F32) => {
+            return float_bytes(tensor, DType::F32);
+        }
+        Some(inference_tensor::quantized::GgmlDType::F16) => {
+            return float_bytes(tensor, DType::F16);
+        }
+        Some(inference_tensor::quantized::GgmlDType::BF16) => {
+            return float_bytes(tensor, DType::BF16);
+        }
+        _ => {}
+    }
+    let cols = *tensor.dims().last().unwrap_or(&1);
+    // a row that is not whole blocks of the type stays at the checkpoint's float type
+    if !cols.is_multiple_of(ty.block_size()) {
+        return float_bytes(tensor, tensor.dtype());
+    }
+    let values = tensor
+        .flatten_all()?
+        .to_dtype(DType::F32)?
+        .to_vec1::<f32>()?;
+    let rows = values.len() / cols;
+    Ok((
+        ty.id(),
+        inference_quant::requantize::quantize_matrix(
+            ty,
+            cols,
+            &values,
+            None,
+            rows,
+            inference_quant::requantize::Quantizer::LlamaCpp,
+        )?,
+    ))
+}
+
+fn file_type_id(matrix_type: Option<GgufType>, encoded: &[(Role, &Encoded)]) -> u32 {
+    if let Some(ty) = matrix_type {
+        return match ty {
+            GgufType::F32 => 0,
+            GgufType::F16 => 1,
+            GgufType::Q4_0 => 2,
+            GgufType::Q4_1 => 3,
+            GgufType::Q8_0 => 7,
+            GgufType::Q5_0 => 8,
+            GgufType::Q5_1 => 9,
+            GgufType::Q2K => 10,
+            GgufType::Q3K => 12,
+            GgufType::Q4K => 15,
+            GgufType::Q5K => 17,
+            GgufType::Q6K => 18,
+            GgufType::BF16 => 32,
+            _ => 0,
+        };
+    }
+    let first_matrix = encoded
+        .iter()
+        .find(|(role, _)| *role == Role::Matrix)
+        .map(|(_, enc)| enc.ggml_dtype);
+    match first_matrix {
+        Some(id) if id == GgufType::F16.id() => 1,
+        Some(id) if id == GgufType::BF16.id() => 32,
+        _ => 0,
+    }
+}
+
+fn write_spec(
+    spec: &MmprojSpec,
+    checkpoint: &Checkpoint,
+    out: &Path,
+    matrix_type: Option<GgufType>,
+) -> Result<(usize, usize)> {
+    let encoded = spec
+        .tensors
+        .iter()
+        .map(|tensor| {
+            let value = tensor.source.materialize(&checkpoint.weights)?;
+            let (ggml_dtype, data) = encode(&value, tensor.role, matrix_type)
+                .with_context(|| format!("encoding `{}`", tensor.name))?;
+            Ok(Encoded {
+                dims: value.dims().to_vec(),
+                ggml_dtype,
+                data,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let pairs = spec
+        .tensors
+        .iter()
+        .zip(&encoded)
+        .map(|(t, e)| (t.role, e))
+        .collect::<Vec<_>>();
+    let mut metadata = vec![
+        (
+            "general.architecture".to_string(),
+            Value::String(MMPROJ_ARCHITECTURE.to_string()),
+        ),
+        (
+            "general.type".to_string(),
+            Value::String(MMPROJ_TYPE.to_string()),
+        ),
+        (
+            "general.file_type".to_string(),
+            Value::U32(file_type_id(matrix_type, &pairs)),
+        ),
+    ];
+    metadata.extend(spec.metadata.iter().cloned());
+    metadata.push((
+        "general.quantization_version".to_string(),
+        Value::U32(QUANTIZATION_VERSION),
+    ));
+    if let Some(template) = &checkpoint.chat_template {
+        metadata.push((
+            CHAT_TEMPLATE_KEY.to_string(),
+            Value::String(template.clone()),
+        ));
+    }
+    let metadata = metadata
+        .iter()
+        .map(|(key, value)| (key.as_str(), value))
+        .collect::<Vec<_>>();
+    let entries = spec
+        .tensors
+        .iter()
+        .zip(&encoded)
+        .map(|(tensor, encoded)| gguf_file::TensorEntry {
+            name: &tensor.name,
+            dims: &encoded.dims,
+            ggml_dtype: encoded.ggml_dtype,
+            size_in_bytes: encoded.data.len(),
+        })
+        .collect::<Vec<_>>();
+    let mut writer =
+        BufWriter::new(File::create(out).with_context(|| format!("creating {}", out.display()))?);
+    gguf_file::write_header(
+        &mut writer,
+        metadata.len(),
+        &gguf_file::metadata_bytes(&metadata)?,
+        &entries,
+    )?;
+    let mut bytes = 0;
+    for tensor in &encoded {
+        gguf_file::write_tensor_data(&mut writer, &tensor.data)?;
+        bytes += tensor.data.len();
+    }
+    std::io::Write::flush(&mut writer)?;
+    Ok((encoded.len(), bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use inference_quant::{GgufArchive, GgufBindingMap, GgufTensorBinding, GgufWeightSource};
+    use serde_json::json;
+
+    use super::*;
+
+    fn ramp(shape: &[usize], offset: f32) -> Tensor {
+        let n: usize = shape.iter().product();
+        let data: Vec<f32> = (0..n).map(|i| offset + (i as f32) * 0.01).collect();
+        Tensor::from_vec(data, shape, &Device::Cpu).unwrap()
+    }
+
+    fn write_checkpoint(
+        dir: &Path,
+        config: Json,
+        preproc: Option<(&str, Json)>,
+        tensors: HashMap<String, Tensor>,
+    ) {
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        if let Some((name, body)) = preproc {
+            std::fs::write(dir.join(name), body.to_string()).unwrap();
+        }
+        inference_tensor::safetensors::save(&tensors, dir.join("model.safetensors")).unwrap();
+    }
+
+    struct SiglipDims {
+        layers: usize,
+        h: usize,
+        ffn: usize,
+        patch: usize,
+        image: usize,
+        patch_2d: bool,
+    }
+
+    fn insert_siglip(tensors: &mut HashMap<String, Tensor>, root: &str, d: SiglipDims) {
+        let SiglipDims {
+            layers,
+            h,
+            ffn,
+            patch,
+            image,
+            patch_2d,
+        } = d;
+        let pos = (image / patch) * (image / patch);
+        if patch_2d {
+            tensors.insert(
+                format!("{root}.embeddings.patch_embedding.weight"),
+                ramp(&[h, patch * patch * 3], 0.1),
+            );
+        } else {
+            tensors.insert(
+                format!("{root}.embeddings.patch_embedding.weight"),
+                ramp(&[h, 3, patch, patch], 0.1),
+            );
+        }
+        tensors.insert(
+            format!("{root}.embeddings.patch_embedding.bias"),
+            ramp(&[h], 0.2),
+        );
+        tensors.insert(
+            format!("{root}.embeddings.position_embedding.weight"),
+            ramp(&[pos, h], 0.3),
+        );
+        tensors.insert(format!("{root}.post_layernorm.weight"), ramp(&[h], 0.4));
+        tensors.insert(format!("{root}.post_layernorm.bias"), ramp(&[h], 0.5));
+        for i in 0..layers {
+            let p = format!("{root}.encoder.layers.{i}");
+            tensors.insert(format!("{p}.layer_norm1.weight"), ramp(&[h], 0.1));
+            tensors.insert(format!("{p}.layer_norm1.bias"), ramp(&[h], 0.2));
+            tensors.insert(format!("{p}.layer_norm2.weight"), ramp(&[h], 0.3));
+            tensors.insert(format!("{p}.layer_norm2.bias"), ramp(&[h], 0.4));
+            for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                tensors.insert(format!("{p}.self_attn.{proj}.weight"), ramp(&[h, h], 0.1));
+                tensors.insert(format!("{p}.self_attn.{proj}.bias"), ramp(&[h], 0.2));
+            }
+            tensors.insert(format!("{p}.mlp.fc1.weight"), ramp(&[ffn, h], 0.1));
+            tensors.insert(format!("{p}.mlp.fc1.bias"), ramp(&[ffn], 0.2));
+            tensors.insert(format!("{p}.mlp.fc2.weight"), ramp(&[h, ffn], 0.3));
+            tensors.insert(format!("{p}.mlp.fc2.bias"), ramp(&[h], 0.4));
+        }
+    }
+
+    fn meta_str<'a>(archive: &'a GgufArchive, key: &str) -> Option<&'a str> {
+        match archive.metadata_value(key) {
+            Some(Value::String(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn meta_u32(archive: &GgufArchive, key: &str) -> Option<u32> {
+        match archive.metadata_value(key) {
+            Some(Value::U32(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    fn meta_bool(archive: &GgufArchive, key: &str) -> Option<bool> {
+        match archive.metadata_value(key) {
+            Some(Value::Bool(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
+        (a.to_dtype(DType::F32).unwrap() - b.to_dtype(DType::F32).unwrap())
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap()
+    }
+
+    #[test]
+    fn gemma3_mmproj_round_trips() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (h, ffn, layers, patch, image, text_h) = (8, 16, 1, 4, 16, 12);
+        let mut tensors = HashMap::new();
+        insert_siglip(
+            &mut tensors,
+            "vision_tower.vision_model",
+            SiglipDims {
+                layers,
+                h,
+                ffn,
+                patch,
+                image,
+                patch_2d: false,
+            },
+        );
+        tensors.insert(
+            "vision_tower.vision_model.head.probe".into(),
+            ramp(&[1, 1, h], 0.0),
+        );
+        let soft_norm = ramp(&[h], 0.5);
+        tensors.insert(
+            "multi_modal_projector.mm_input_projection_weight".into(),
+            ramp(&[h, text_h], 0.1),
+        );
+        tensors.insert(
+            "multi_modal_projector.mm_soft_emb_norm.weight".into(),
+            soft_norm.clone(),
+        );
+        write_checkpoint(
+            tmp.path(),
+            json!({
+                "architectures": ["Gemma3ForConditionalGeneration"],
+                "text_config": { "hidden_size": text_h },
+                "vision_config": {
+                    "hidden_size": h,
+                    "intermediate_size": ffn,
+                    "num_hidden_layers": layers,
+                    "num_attention_heads": 2,
+                    "image_size": image,
+                    "patch_size": patch,
+                    "layer_norm_eps": 1e-6
+                }
+            }),
+            Some((
+                "preprocessor_config.json",
+                json!({
+                    "image_mean": [0.5, 0.5, 0.5],
+                    "image_std": [0.5, 0.5, 0.5],
+                    "image_seq_length": 4
+                }),
+            )),
+            tensors,
+        );
+        let out = tmp.path().join("mmproj.gguf");
+        let summary = write_mmproj(tmp.path(), &out, Some("f32"))?;
+        assert_eq!(summary.architecture, "Gemma3ForConditionalGeneration");
+
+        let archive = Arc::new(GgufArchive::open([&out])?);
+        assert_eq!(meta_str(&archive, "clip.projector_type"), Some("gemma3"));
+        assert_eq!(
+            meta_u32(&archive, "clip.vision.projector.scale_factor"),
+            Some(2)
+        );
+        assert_eq!(
+            archive.tensors()["mm.input_projection.weight"]
+                .dtype()
+                .raw(),
+            GgufType::F16.id()
+        );
+        assert!(!archive.tensors().contains_key("v.head.probe"));
+
+        let mut bindings = GgufBindingMap::new();
+        bindings.insert(
+            "soft_norm",
+            GgufTensorBinding::tensor("mm.soft_emb_norm.weight"),
+        );
+        let src = Arc::new(GgufWeightSource::new(archive, &bindings, DType::F32)?);
+        let loaded = src
+            .sharded_var_builder(Device::Cpu)
+            .get_unchecked("soft_norm")?;
+        assert_eq!(max_abs_diff(&loaded, &(soft_norm + 1.0)?), 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn gemma3n_mmproj_round_trips() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (text_h, vis_h, aud_h, aud_ffn) = (12, 8, 8, 16);
+        let mut tensors = HashMap::new();
+        for (name, shape) in [
+            ("model.embed_vision.embedding.weight", vec![4, vis_h]),
+            ("model.embed_vision.hard_embedding_norm.weight", vec![vis_h]),
+            ("model.embed_vision.soft_embedding_norm.weight", vec![vis_h]),
+            (
+                "model.embed_vision.embedding_projection.weight",
+                vec![text_h, vis_h],
+            ),
+            ("model.embed_audio.embedding.weight", vec![4, aud_h]),
+            ("model.embed_audio.hard_embedding_norm.weight", vec![aud_h]),
+            ("model.embed_audio.soft_embedding_norm.weight", vec![aud_h]),
+            (
+                "model.embed_audio.embedding_projection.weight",
+                vec![text_h, aud_h],
+            ),
+            (
+                "model.vision_tower.timm_model.conv_stem.conv.weight",
+                vec![vis_h, 3, 3, 3],
+            ),
+            (
+                "model.vision_tower.timm_model.conv_stem.conv.bias",
+                vec![vis_h],
+            ),
+            (
+                "model.vision_tower.timm_model.conv_stem.bn.weight",
+                vec![vis_h],
+            ),
+            (
+                "model.vision_tower.timm_model.msfa.ffn.pw_exp.conv.weight",
+                vec![vis_h, vis_h, 1, 1],
+            ),
+            (
+                "model.vision_tower.timm_model.msfa.ffn.pw_exp.bn.weight",
+                vec![vis_h],
+            ),
+            (
+                "model.vision_tower.timm_model.msfa.ffn.pw_proj.conv.weight",
+                vec![vis_h, vis_h, 1, 1],
+            ),
+            (
+                "model.vision_tower.timm_model.msfa.ffn.pw_proj.bn.weight",
+                vec![vis_h],
+            ),
+            (
+                "model.vision_tower.timm_model.msfa.norm.weight",
+                vec![vis_h],
+            ),
+            (
+                "model.vision_tower.timm_model.blocks.0.0.conv_exp.weight",
+                vec![vis_h, vis_h, 3, 3],
+            ),
+            (
+                "model.vision_tower.timm_model.blocks.0.0.bn1.weight",
+                vec![vis_h],
+            ),
+            (
+                "model.vision_tower.timm_model.blocks.1.0.layer_scale.gamma",
+                vec![vis_h],
+            ),
+            (
+                "model.audio_tower.subsample_conv_projection.conv_0.conv.weight",
+                vec![aud_h, 1, 3, 3],
+            ),
+            (
+                "model.audio_tower.subsample_conv_projection.conv_0.norm.weight",
+                vec![aud_h],
+            ),
+            (
+                "model.audio_tower.subsample_conv_projection.conv_1.conv.weight",
+                vec![aud_h, aud_h, 3, 3],
+            ),
+            (
+                "model.audio_tower.subsample_conv_projection.conv_1.norm.weight",
+                vec![aud_h],
+            ),
+            (
+                "model.audio_tower.subsample_conv_projection.input_proj_linear.weight",
+                vec![aud_h, aud_h],
+            ),
+            ("model.audio_tower.conformer.0.norm.weight", vec![aud_h]),
+            (
+                "model.audio_tower.conformer.0.attention.pre_attn_norm.weight",
+                vec![aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.attention.attn.q_proj.weight",
+                vec![aud_h, aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.attention.attn.k_proj.weight",
+                vec![aud_h, aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.attention.attn.v_proj.weight",
+                vec![aud_h, aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.attention.attn.per_dim_scale",
+                vec![aud_h / 2],
+            ),
+            (
+                "model.audio_tower.conformer.0.attention.attn.relative_position_embedding.pos_proj.weight",
+                vec![aud_h, aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.attention.post.weight",
+                vec![aud_h, aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.attention.post_norm.weight",
+                vec![aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.ffw_layer_start.pre_layer_norm.weight",
+                vec![aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.ffw_layer_start.ffw_layer_1.weight",
+                vec![aud_ffn, aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.ffw_layer_start.ffw_layer_2.weight",
+                vec![aud_h, aud_ffn],
+            ),
+            (
+                "model.audio_tower.conformer.0.ffw_layer_start.post_layer_norm.weight",
+                vec![aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.lconv1d.pre_layer_norm.weight",
+                vec![aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.lconv1d.linear_start.weight",
+                vec![aud_h * 2, aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.lconv1d.depthwise_conv1d.weight",
+                vec![aud_h, 1, 5],
+            ),
+            (
+                "model.audio_tower.conformer.0.lconv1d.conv_norm.weight",
+                vec![aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.lconv1d.linear_end.weight",
+                vec![aud_h, aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.ffw_layer_end.pre_layer_norm.weight",
+                vec![aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.ffw_layer_end.ffw_layer_1.weight",
+                vec![aud_ffn, aud_h],
+            ),
+            (
+                "model.audio_tower.conformer.0.ffw_layer_end.ffw_layer_2.weight",
+                vec![aud_h, aud_ffn],
+            ),
+            (
+                "model.audio_tower.conformer.0.ffw_layer_end.post_layer_norm.weight",
+                vec![aud_h],
+            ),
+        ] {
+            tensors.insert(name.into(), ramp(&shape, 0.1));
+        }
+        write_checkpoint(
+            tmp.path(),
+            json!({
+                "architectures": ["Gemma3nForConditionalGeneration"],
+                "text_config": { "hidden_size": text_h },
+                "vision_config": { "hidden_size": vis_h, "intermediate_size": 16, "num_attention_heads": 2 },
+                "audio_config": {
+                    "hidden_size": aud_h,
+                    "intermediate_size": aud_ffn,
+                    "conf_num_hidden_layers": 1,
+                    "conf_num_attention_heads": 2,
+                    "input_feat_size": 128
+                }
+            }),
+            Some((
+                "preprocessor_config.json",
+                json!({ "size": { "height": 128, "width": 128 }, "image_seq_length": 32 }),
+            )),
+            tensors,
+        );
+        let out = tmp.path().join("mmproj.gguf");
+        write_mmproj(tmp.path(), &out, Some("f32"))?;
+        let archive = GgufArchive::open([&out])?;
+        assert_eq!(
+            meta_str(&archive, "clip.vision.projector_type"),
+            Some("gemma3nv")
+        );
+        assert_eq!(
+            meta_str(&archive, "clip.audio.projector_type"),
+            Some("gemma3na")
+        );
+        assert_eq!(
+            archive.tensors()["v.conv_stem.conv.bias"].shape(),
+            &[1, vis_h, 1, 1]
+        );
+        assert_eq!(
+            archive.tensors()["a.conv1d.0.norm.weight"].shape(),
+            &[aud_h]
+        );
+        assert_eq!(
+            archive.tensors()["a.pre_encode.out.weight"].dtype().raw(),
+            GgufType::F16.id()
+        );
+        assert_eq!(
+            archive.tensors()["v.blk.1.0.layer_scale.gamma"].shape(),
+            &[vis_h]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pixtral_rotary_permute_round_trips() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (h, ffn, heads, patch, image, text_h) = (8, 16, 2, 4, 16, 12);
+        let q_orig = ramp(&[h, h], 0.1);
+        let mut tensors = HashMap::from([
+            (
+                "vision_tower.patch_conv.weight".into(),
+                ramp(&[h, 3, patch, patch], 0.1),
+            ),
+            ("vision_tower.ln_pre.weight".into(), ramp(&[h], 0.2)),
+            (
+                "vision_tower.transformer.layers.0.attention_norm.weight".into(),
+                ramp(&[h], 0.1),
+            ),
+            (
+                "vision_tower.transformer.layers.0.ffn_norm.weight".into(),
+                ramp(&[h], 0.1),
+            ),
+            (
+                "vision_tower.transformer.layers.0.attention.q_proj.weight".into(),
+                q_orig.clone(),
+            ),
+            (
+                "vision_tower.transformer.layers.0.attention.k_proj.weight".into(),
+                ramp(&[h, h], 0.2),
+            ),
+            (
+                "vision_tower.transformer.layers.0.attention.v_proj.weight".into(),
+                ramp(&[h, h], 0.3),
+            ),
+            (
+                "vision_tower.transformer.layers.0.attention.o_proj.weight".into(),
+                ramp(&[h, h], 0.4),
+            ),
+            (
+                "vision_tower.transformer.layers.0.feed_forward.gate_proj.weight".into(),
+                ramp(&[ffn, h], 0.1),
+            ),
+            (
+                "vision_tower.transformer.layers.0.feed_forward.up_proj.weight".into(),
+                ramp(&[ffn, h], 0.2),
+            ),
+            (
+                "vision_tower.transformer.layers.0.feed_forward.down_proj.weight".into(),
+                ramp(&[h, ffn], 0.3),
+            ),
+            ("multi_modal_projector.norm.weight".into(), ramp(&[h], 0.1)),
+            (
+                "multi_modal_projector.patch_merger.merging_layer.weight".into(),
+                ramp(&[h, h * 4], 0.1),
+            ),
+            (
+                "multi_modal_projector.linear_1.weight".into(),
+                ramp(&[text_h, h], 0.1),
+            ),
+            (
+                "multi_modal_projector.linear_2.weight".into(),
+                ramp(&[text_h, text_h], 0.2),
+            ),
+        ]);
+        tensors.insert(
+            "multi_modal_projector.linear_1.bias".into(),
+            ramp(&[text_h], 0.3),
+        );
+        write_checkpoint(
+            tmp.path(),
+            json!({
+                "architectures": ["Mistral3ForConditionalGeneration"],
+                "spatial_merge_size": 2,
+                "text_config": { "hidden_size": text_h },
+                "vision_config": {
+                    "model_type": "pixtral",
+                    "hidden_size": h,
+                    "intermediate_size": ffn,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": heads,
+                    "image_size": image,
+                    "patch_size": patch,
+                    "hidden_act": "silu"
+                }
+            }),
+            Some((
+                "preprocessor_config.json",
+                json!({ "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5] }),
+            )),
+            tensors,
+        );
+        let out = tmp.path().join("mmproj.gguf");
+        write_mmproj(tmp.path(), &out, Some("f32"))?;
+
+        let archive = Arc::new(GgufArchive::open([&out])?);
+        assert_eq!(meta_str(&archive, "clip.projector_type"), Some("pixtral"));
+        assert_eq!(meta_bool(&archive, "clip.use_silu"), Some(true));
+        let binding = super::super::multimodal_binding_utils::inverse_llama_permute(
+            "v.blk.0.attn_q.weight".into(),
+            &[h, h],
+            heads,
+        )?;
+        let mut bindings = GgufBindingMap::new();
+        bindings.insert("q", binding);
+        let src = Arc::new(GgufWeightSource::new(archive, &bindings, DType::F32)?);
+        let recovered = src.sharded_var_builder(Device::Cpu).get_unchecked("q")?;
+        assert_eq!(max_abs_diff(&recovered, &q_orig), 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn lfm2_vl_and_idefics3_round_trip() -> Result<()> {
+        // LFM2-VL with processor_config.json + vision_feature_layer=-2 + 2D->4D patch conv
+        let tmp = tempfile::tempdir()?;
+        let (h, ffn, patch, image, text_h) = (8, 16, 4, 16, 12);
+        let mut tensors = HashMap::new();
+        insert_siglip(
+            &mut tensors,
+            "model.vision_tower.vision_model",
+            SiglipDims {
+                layers: 3,
+                h,
+                ffn,
+                patch,
+                image,
+                patch_2d: true,
+            },
+        );
+        let patch_orig =
+            tensors["model.vision_tower.vision_model.embeddings.patch_embedding.weight"].clone();
+        tensors.insert(
+            "model.multi_modal_projector.layer_norm.weight".into(),
+            ramp(&[h * 4], 0.1),
+        );
+        tensors.insert(
+            "model.multi_modal_projector.linear_1.weight".into(),
+            ramp(&[text_h, h * 4], 0.1),
+        );
+        tensors.insert(
+            "model.multi_modal_projector.linear_2.weight".into(),
+            ramp(&[text_h, text_h], 0.2),
+        );
+        write_checkpoint(
+            tmp.path(),
+            json!({
+                "architectures": ["Lfm2VlForConditionalGeneration"],
+                "downsample_factor": 2,
+                "vision_feature_layer": -2,
+                "text_config": { "hidden_size": text_h },
+                "vision_config": {
+                    "hidden_size": h,
+                    "intermediate_size": ffn,
+                    "num_hidden_layers": 3,
+                    "num_attention_heads": 2,
+                    "patch_size": patch,
+                    "layer_norm_eps": 1e-6
+                }
+            }),
+            Some((
+                "processor_config.json",
+                json!({
+                    "image_processor": {
+                        "image_mean": [0.5, 0.5, 0.5],
+                        "image_std": [0.5, 0.5, 0.5],
+                        "resample": 2,
+                        "max_tiles": 8
+                    }
+                }),
+            )),
+            tensors,
+        );
+        let out = tmp.path().join("lfm2.gguf");
+        write_mmproj(tmp.path(), &out, Some("f32"))?;
+        let archive = Arc::new(GgufArchive::open([&out])?);
+        assert_eq!(meta_str(&archive, "clip.projector_type"), Some("lfm2"));
+        assert_eq!(meta_u32(&archive, "clip.vision.block_count"), Some(2));
+        assert_eq!(
+            meta_str(&archive, "clip.vision.image_resize_algo"),
+            Some("bilinear")
+        );
+        assert_eq!(meta_u32(&archive, "clip.vision.preproc_max_tiles"), Some(8));
+        let mut bindings = GgufBindingMap::new();
+        super::super::lfm2_vl_bindings::bind_lfm2_vl_vision(&archive, &mut bindings)?;
+        let src = Arc::new(GgufWeightSource::new(archive, &bindings, DType::F32)?);
+        let recovered = src
+            .sharded_var_builder(Device::Cpu)
+            .get_unchecked("model.vision_tower.vision_model.embeddings.patch_embedding.weight")?;
+        assert_eq!(max_abs_diff(&recovered, &patch_orig), 0.0);
+
+        // Idefics3 / SmolVLM
+        let tmp2 = tempfile::tempdir()?;
+        let mut t2 = HashMap::new();
+        insert_siglip(
+            &mut t2,
+            "model.vision_model",
+            SiglipDims {
+                layers: 1,
+                h,
+                ffn,
+                patch,
+                image,
+                patch_2d: false,
+            },
+        );
+        t2.insert(
+            "model.connector.modality_projection.proj.weight".into(),
+            ramp(&[text_h, h * 4], 0.1),
+        );
+        write_checkpoint(
+            tmp2.path(),
+            json!({
+                "architectures": ["SmolVLMForConditionalGeneration"],
+                "scale_factor": 2,
+                "text_config": { "hidden_size": text_h },
+                "vision_config": {
+                    "model_type": "smolvlm_vision",
+                    "hidden_size": h,
+                    "intermediate_size": ffn,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 2,
+                    "image_size": image,
+                    "patch_size": patch
+                }
+            }),
+            Some((
+                "preprocessor_config.json",
+                json!({
+                    "image_mean": [0.5, 0.5, 0.5],
+                    "image_std": [0.5, 0.5, 0.5],
+                    "size": { "longest_edge": 384 }
+                }),
+            )),
+            t2,
+        );
+        let out2 = tmp2.path().join("smolvlm.gguf");
+        write_mmproj(tmp2.path(), &out2, Some("f32"))?;
+        let archive2 = GgufArchive::open([&out2])?;
+        assert_eq!(meta_str(&archive2, "clip.projector_type"), Some("idefics3"));
+        assert_eq!(
+            meta_u32(&archive2, "clip.vision.preproc_image_size"),
+            Some(384)
+        );
+        assert!(archive2.tensors().contains_key("mm.model.fc.weight"));
+        Ok(())
+    }
+}
