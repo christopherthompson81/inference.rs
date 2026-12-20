@@ -1,8 +1,10 @@
 //! A Hugging Face checkpoint as the GGUF llama.cpp's `convert_hf_to_gguf.py` writes from it, built a tensor at a time
 //! for the requantizer: the same metadata and tensors, less the model-card `general.*` keys no loader reads.
 
+mod granite;
 mod metadata;
 mod nemotron_h;
+mod phi;
 mod pre_hashes;
 mod qwen;
 mod text;
@@ -393,6 +395,8 @@ enum Architecture {
     NemotronH,
     Text(text::TextFamily),
     Qwen(qwen::QwenFamily),
+    Phi(phi::PhiFamily),
+    Granite(granite::GraniteFamily),
 }
 
 fn architecture(dir: &Path) -> Result<Option<Architecture>> {
@@ -406,6 +410,9 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         "NemotronHForCausalLM" => Some(Architecture::NemotronH),
         "LlamaForCausalLM" | "LLaMAForCausalLM" | "MistralForCausalLM" | "MixtralForCausalLM"
         | "LlamaModel" => Some(Architecture::Text(text::TextFamily::Llama)),
+        "Mistral3ForConditionalGeneration" | "Ministral3ForCausalLM" => {
+            Some(Architecture::Text(text::TextFamily::Mistral3))
+        }
         "SmolLM3ForCausalLM" => Some(Architecture::Text(text::TextFamily::SmolLm3)),
         "Qwen2ForCausalLM" | "Qwen2Model" => Some(Architecture::Text(text::TextFamily::Qwen2)),
         "Qwen2MoeForCausalLM" => Some(Architecture::Text(text::TextFamily::Qwen2Moe)),
@@ -413,6 +420,13 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         "Qwen3MoeForCausalLM" => Some(Architecture::Text(text::TextFamily::Qwen3Moe)),
         "GemmaForCausalLM" => Some(Architecture::Text(text::TextFamily::Gemma)),
         "Gemma2ForCausalLM" => Some(Architecture::Text(text::TextFamily::Gemma2)),
+        "Starcoder2ForCausalLM" => Some(Architecture::Text(text::TextFamily::Starcoder2)),
+        "OlmoForCausalLM" | "OLMoForCausalLM" => Some(Architecture::Text(text::TextFamily::Olmo)),
+        "Olmo2ForCausalLM" | "Olmo3ForCausalLM" => {
+            Some(Architecture::Text(text::TextFamily::Olmo2))
+        }
+        "OlmoeForCausalLM" => Some(Architecture::Text(text::TextFamily::Olmoe)),
+        "SeedOssForCausalLM" => Some(Architecture::Text(text::TextFamily::SeedOss)),
         "QWenLMHeadModel" => Some(Architecture::Qwen(qwen::QwenFamily::Qwen)),
         "Qwen3NextForCausalLM" => Some(Architecture::Qwen(qwen::QwenFamily::Qwen3Next)),
         "Qwen3_5ForConditionalGeneration" | "Qwen3_5ForCausalLM" | "Qwen3_5TextModel" => {
@@ -427,6 +441,22 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         | "Qwen4MoeForCausalLM"
         | "Qwen4ForConditionalGeneration"
         | "Qwen4ForCausalLM" => Some(Architecture::Qwen(qwen::QwenFamily::Qwen4Exp)),
+        "PhiForCausalLM" => Some(Architecture::Phi(phi::PhiFamily::Phi2)),
+        "Phi3ForCausalLM" | "Phi4ForCausalLMV" => Some(Architecture::Phi(phi::PhiFamily::Phi3)),
+        "PhiMoEForCausalLM" => Some(Architecture::Phi(phi::PhiFamily::PhiMoe)),
+        "GraniteForCausalLM" | "Granite4VisionForConditionalGeneration" => {
+            Some(Architecture::Granite(granite::GraniteFamily::Granite))
+        }
+        "GraniteMoeForCausalLM" | "GraniteMoeSharedForCausalLM" => {
+            Some(Architecture::Granite(granite::GraniteFamily::GraniteMoe))
+        }
+        "GraniteMoeHybridForCausalLM" | "BambaForCausalLM" => {
+            Some(Architecture::Granite(granite::GraniteFamily::GraniteHybrid))
+        }
+        "GraniteSWAForCausalLM" => Some(Architecture::Granite(granite::GraniteFamily::GraniteSwa)),
+        "GraniteMoeSWAForCausalLM" => {
+            Some(Architecture::Granite(granite::GraniteFamily::GraniteMoeSwa))
+        }
         _ => None,
     }))
 }
@@ -447,6 +477,10 @@ impl HfGgufSource {
             Architecture::NemotronH => nemotron_h::convert(&checkpoint, outtype, options)?,
             Architecture::Text(family) => text::convert(&checkpoint, family, outtype, options)?,
             Architecture::Qwen(family) => qwen::convert(&checkpoint, family, outtype, options)?,
+            Architecture::Phi(family) => phi::convert(&checkpoint, family, outtype, options)?,
+            Architecture::Granite(family) => {
+                granite::convert(&checkpoint, family, outtype, options)?
+            }
         };
         let mut plans = HashMap::new();
         let mut tensor_order = Vec::new();

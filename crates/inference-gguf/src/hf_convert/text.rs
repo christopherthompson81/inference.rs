@@ -152,15 +152,20 @@ const GEMMA2_DEFAULTS: &[(&str, DefaultValue)] = &[
     ("sliding_window", DefaultValue::Count(4096)),
 ];
 
-const ROOT_TENSORS: [(&str, &str); 3] = [
+const OLMOE_DEFAULTS: &[(&str, DefaultValue)] = &[("rms_norm_eps", DefaultValue::Float(1e-5))];
+
+const ROOT_TENSORS: [(&str, &str); 4] = [
     ("model.embed_tokens.weight", "token_embd.weight"),
     ("model.norm.weight", "output_norm.weight"),
+    ("model.norm.bias", "output_norm.bias"),
     ("lm_head.weight", "output.weight"),
 ];
 
-const BLOCK_TENSORS: [(&str, &str); 25] = [
+const BLOCK_TENSORS: [(&str, &str); 31] = [
     ("input_layernorm.weight", "attn_norm.weight"),
+    ("input_layernorm.bias", "attn_norm.bias"),
     ("post_attention_layernorm.weight", "ffn_norm.weight"),
+    ("post_attention_layernorm.bias", "ffn_norm.bias"),
     ("self_attn.q_proj.weight", "attn_q.weight"),
     ("self_attn.q_proj.bias", "attn_q.bias"),
     ("self_attn.k_proj.weight", "attn_k.weight"),
@@ -177,6 +182,10 @@ const BLOCK_TENSORS: [(&str, &str); 25] = [
     ("mlp.up_proj.bias", "ffn_up.bias"),
     ("mlp.down_proj.weight", "ffn_down.weight"),
     ("mlp.down_proj.bias", "ffn_down.bias"),
+    ("mlp.c_fc.weight", "ffn_up.weight"),
+    ("mlp.c_fc.bias", "ffn_up.bias"),
+    ("mlp.c_proj.weight", "ffn_down.weight"),
+    ("mlp.c_proj.bias", "ffn_down.bias"),
     ("mlp.gate.weight", "ffn_gate_inp.weight"),
     ("block_sparse_moe.gate.weight", "ffn_gate_inp.weight"),
     ("mlp.shared_expert_gate.weight", "ffn_gate_inp_shexp.weight"),
@@ -209,6 +218,7 @@ const QWEN_EXPERTS: [(&str, &str); 3] = [
 #[derive(Clone, Copy)]
 pub(super) enum TextFamily {
     Llama,
+    Mistral3,
     SmolLm3,
     Qwen2,
     Qwen2Moe,
@@ -216,12 +226,18 @@ pub(super) enum TextFamily {
     Qwen3Moe,
     Gemma,
     Gemma2,
+    Starcoder2,
+    Olmo,
+    Olmo2,
+    Olmoe,
+    SeedOss,
 }
 
 impl TextFamily {
     fn gguf_arch(self) -> &'static str {
         match self {
             Self::Llama => "llama",
+            Self::Mistral3 => "mistral3",
             Self::SmolLm3 => "smollm3",
             Self::Qwen2 => "qwen2",
             Self::Qwen2Moe => "qwen2moe",
@@ -229,15 +245,20 @@ impl TextFamily {
             Self::Qwen3Moe => "qwen3moe",
             Self::Gemma => "gemma",
             Self::Gemma2 => "gemma2",
+            Self::Starcoder2 => "starcoder2",
+            Self::Olmo => "olmo",
+            Self::Olmo2 => "olmo2",
+            Self::Olmoe => "olmoe",
+            Self::SeedOss => "seed_oss",
         }
     }
 
     fn is_llama_like(self) -> bool {
-        matches!(self, Self::Llama | Self::SmolLm3)
+        matches!(self, Self::Llama | Self::Mistral3 | Self::SmolLm3)
     }
 
     fn is_qwen_moe(self) -> bool {
-        matches!(self, Self::Qwen2Moe | Self::Qwen3Moe)
+        matches!(self, Self::Qwen2Moe | Self::Qwen3Moe | Self::Olmoe)
     }
 
     fn is_gemma(self) -> bool {
@@ -272,6 +293,7 @@ fn build_hparams(checkpoint: &Checkpoint, family: TextFamily) -> Result<Hparams>
             "MixtralForCausalLM" => MIXTRAL_DEFAULTS,
             _ => LLAMA_DEFAULTS,
         },
+        TextFamily::Mistral3 => MISTRAL_DEFAULTS,
         TextFamily::SmolLm3 => SMOLLM3_DEFAULTS,
         TextFamily::Qwen2 => QWEN2_DEFAULTS,
         TextFamily::Qwen2Moe => QWEN2_MOE_DEFAULTS,
@@ -279,6 +301,8 @@ fn build_hparams(checkpoint: &Checkpoint, family: TextFamily) -> Result<Hparams>
         TextFamily::Qwen3Moe => QWEN3_MOE_DEFAULTS,
         TextFamily::Gemma => GEMMA_DEFAULTS,
         TextFamily::Gemma2 => GEMMA2_DEFAULTS,
+        TextFamily::Olmoe => OLMOE_DEFAULTS,
+        TextFamily::Starcoder2 | TextFamily::Olmo | TextFamily::Olmo2 | TextFamily::SeedOss => &[],
     };
     let mut hp = Hparams::new(config, defaults);
     // transformers' config classes default num_key_value_heads to num_attention_heads when omitted.
@@ -289,10 +313,10 @@ fn build_hparams(checkpoint: &Checkpoint, family: TextFamily) -> Result<Hparams>
     {
         hp.set_if_missing("num_key_value_heads", Json::from(heads));
     }
-    // LlamaConfig, MistralConfig, and Qwen3Config fill head_dim = hidden_size // num_attention_heads in AutoConfig.
+    // LlamaConfig, MistralConfig, Ministral3Config, and Qwen3Config fill head_dim in AutoConfig.
     let sets_head_dim = match family {
         TextFamily::Llama => class != "MixtralForCausalLM",
-        TextFamily::Qwen3 => true,
+        TextFamily::Mistral3 | TextFamily::Qwen3 => true,
         _ => false,
     };
     if sets_head_dim
@@ -684,13 +708,58 @@ pub(super) fn convert(
         };
         w.u32(key("rope.dimension_count"), rope_dim)?;
     }
-    if family.is_qwen_moe() {
+    if matches!(family, TextFamily::Mistral3)
+        && hp
+            .get("model_type")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .as_deref()
+            == Some("ministral3")
+    {
+        let rope = normalize_rope_parameters(&hp);
+        let rope_params = full_rope_params(&rope);
+        if let Some(v) = rope_params.get("mscale_all_dim").and_then(Json::as_f64) {
+            w.f32(key("rope.scaling.yarn_log_multiplier"), v);
+        }
+        if let Some(v) = rope_params
+            .get("llama_4_scaling_beta")
+            .and_then(Json::as_f64)
+        {
+            w.f32(key("attention.temperature_scale"), v);
+        }
+    }
+    if matches!(family, TextFamily::Qwen2Moe | TextFamily::Qwen3Moe) {
         if let Some(moe_ff) = hp.find_count(&["moe_intermediate_size"])? {
             w.u32(key("expert_feed_forward_length"), moe_ff)?;
         }
         if let Some(shared_ff) = hp.find_count(&["shared_expert_intermediate_size"])? {
             w.u32(key("expert_shared_feed_forward_length"), shared_ff)?;
         }
+    }
+    if matches!(family, TextFamily::Olmo) {
+        w.f32(key("attention.layer_norm_epsilon"), 1e-5);
+        if let Some(clip) = hp.float(&["clip_qkv"]) {
+            w.f32(key("attention.clamp_kqv"), clip);
+        }
+    }
+    if matches!(family, TextFamily::Olmo2)
+        && let Some(sw) = hp.find_count(&["sliding_window"])?
+    {
+        w.u32(key("attention.sliding_window"), sw)?;
+        let pattern: Vec<bool> =
+            if let Some(types) = hp.get("layer_types").and_then(|v| v.as_array().cloned()) {
+                types
+                    .iter()
+                    .map(|t| t.as_str() == Some("sliding_attention"))
+                    .collect()
+            } else {
+                (0..block_count)
+                    .map(|i| !(i + 1).is_multiple_of(4))
+                    .collect()
+            };
+        w.bool_array(key("attention.sliding_window_pattern"), &pattern);
+    }
+    if matches!(family, TextFamily::Olmoe) {
+        w.f32(key("attention.layer_norm_rms_epsilon"), 1e-5);
     }
 
     w.u32("general.quantization_version", QUANTIZATION_VERSION)?;
@@ -831,7 +900,7 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
         .unwrap_or(heads);
     let n_experts = hp.find_count(&["num_local_experts", "num_experts"])?;
     let add_model_prefix = matches!(class, "LlamaModel" | "Qwen2Model" | "Qwen3Model");
-    let undo_permute = family.is_llama_like();
+    let undo_permute = family.is_llama_like() || matches!(family, TextFamily::Olmo);
 
     let mut out = Vec::new();
     if family.is_llama_like()
@@ -842,10 +911,23 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
 
     let mut pending: HashMap<usize, Vec<String>> = HashMap::new();
     for source in &checkpoint.order {
-        if should_skip_tensor(source) || (family.is_gemma() && source == "lm_head.weight") {
+        if should_skip_tensor(source)
+            || is_multimodal_tensor(source)
+            || (family.is_gemma() && source == "lm_head.weight")
+        {
             continue;
         }
-        let mut name = source.replace("text_model.", "");
+        let mut name = source
+            .replace("model.language_model.", "model.")
+            .replace("language_model.model.", "model.")
+            .replace("text_model.", "");
+        if let Some(rest) = name.strip_prefix("language_model.") {
+            name = if rest.starts_with("lm_head.") {
+                rest.to_string()
+            } else {
+                format!("model.{rest}")
+            };
+        }
         if add_model_prefix && !name.starts_with("model.") && !name.starts_with("lm_head.") {
             name = format!("model.{name}");
         }
@@ -959,7 +1041,10 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
             continue;
         }
 
-        let gguf = if matches!(family, TextFamily::Gemma2) {
+        let gguf = if matches!(
+            family,
+            TextFamily::Gemma2 | TextFamily::Olmo2 | TextFamily::SeedOss
+        ) {
             match suffix {
                 "post_attention_layernorm.weight" => "post_attention_norm.weight",
                 "pre_feedforward_layernorm.weight" => "ffn_norm.weight",
