@@ -1423,3 +1423,61 @@ Results:
   (`attn_qsa_select_cells` and `pth_f32_*_rows` 100% native even in 16-bit; the others widen 16-bit to F32).
   Standalone `msda` matches CPU accurately in F32 (0 off, confirming `pp_doclayout_v3` F32 `off` is query-order tie
   perturbation) while isolating `cpu:mul` (`U8`, #1473).
+
+## Run 55 - 2026-12-20 14:10
+
+#1338: breaking the ~23 us floor on Vulkan's 8-row verify matvecs (`mul_mvq_tc_*`, 4096 x 4096, RTX 3090).
+
+**Stage-isolation diagnosis (`diagnose_verify_mat_vecs`, Q4_K 4096 x 4096, 8 rows):**
+- Baseline (`mul_mvq_tc_q4_k`, `KSPLIT = 4`, `16x16x32`, element-by-element `bitfieldExtract` fill): `23.71 us`
+  (`one alone 9.73 us`, `warps active 26%`, `DRAM 42%`, `long scoreboard (l1tex) 5.7`).
+- Wiring `PROBE_NO_W` and `PROBE_NO_X` into `mul_mvq_tc_main.glsl` exposed the smoking gun:
+  - `no weights`: `15.92 us` (`-7.53 us`), `no activations`: `19.20 us` (`-4.25 us`), **`no weights + no activations`
+    (pure compute): `13.93 us`**!
+  - Bisecting pure compute showed scalar `coopmat` construction + `coopMatMulAdd` took `8.09 us`, while the
+    element-by-element `a[e] = int8_t(bitfieldExtract(...))` / `bm[e] = ...` fragment fill alone cost `5.5-7.0 us`!
+  - Replacing element fills with per-subgroup conflict-free shared staging (`SH_PITCH = 12` uints = 48 B, 16-byte
+    aligned for `coopMatLoad` and 0 bank conflicts across `(g, t)`) + native `16x8x32` `coopMatMulAdd` (half the B
+    elements and half the accumulator registers, guarded by `cooperative_matrix_shapes()` and pinned in
+    `vulkan-kernel-kit/src/bench.rs`) dropped `Q4_K` `23.71 -> 20.12 us` (`no weights 15.92 -> 10.29 us`,
+    `one alone 9.73 -> 7.42 us`).
+
+**Zero-array scalar batching, `KSPLIT = 8`, and single-slot `LANE_SPLIT`:**
+- Removing the dynamically-indexed `uint lw[2][LANE_WORDS]` array (which spilled into local memory in rolled loops)
+  in favor of per-type `TC_ACCUM_RANGE` scalar `uvec4`/`uvec2` loops dropped `Q4_K` `20.12 -> 18.64 us` (`KSPLIT = 4`)
+  and `18.43 us` (`KSPLIT = 8`, `no weights 9.37 us`, `DRAM 61%`, `warps active 50%`, 63 regs, 0 stack).
+- Updating `mvq_tc_splits` to account for `KSPLIT` (`8` for 6 types, `4` for `Q6_K`) stopped `4096 x 4096` from
+  launching bogus `splits = 3` + `split_k_sum` (`~1.8 us`), bringing `iq4ks_8_rows` straight to CUDA parity (`17.4 us`).
+- For `Q6_K` (`LANE_SPLIT`), laying out each 12-uint row of `sh_a` as `[aw.x (cols 0..3) | permanent 0 (cols 4..7) |
+  aw.y (cols 8..11)]` lets `coopMatLoad` read `[aw.x | 0]` at offset `0` and `[0 | aw.y]` at offset `+4` in the same
+  stride with one barrier and zero extra shared memory (`6.1 KB` at `KSPLIT = 4`); batching the whole superblock in
+  scalar `uvec4`s (`Q6K_LOAD_SB`, 32-bit `w32` loads on even superblocks) cut `Q6_K` from `43.4 -> 26.3-26.8 us`
+  (vs CUDA `25.9 us`).
+- Unrolling `iq4_nl_words` (4 parallel `IQ4_PAIRS` reads) and batching 4 blocks in scalar `uvec4`s with 32-bit `w32`
+  loads on `Q4_0` and `Q8_0` improved `Q4_0`, `Q5_K`, `IQ4_KS` 1-row, and kept `Q8_0` ahead of CUDA.
+
+**Tested and discarded:**
+- `SH_PITCH = 8` on `sh_a`/`sh_b`: 2-way bank conflicts slowed `Q4_K` `+1.90 us` (`20.12 -> 22.02 us`).
+- Direct `coopMatLoad(bm, xf32)` from global memory (no `sh_b`): `+1.08 us` slower (`20.12 -> 21.20 us`).
+- `[[unroll]]` on `j = 0..7` or `p = 0..3`: bloated code/registers and slowed `Q4_K` (`20.12 -> 22.32 us`) and `Q6_K`
+  (`34.00 -> 44.65 us`).
+- `6x LDG.E.128` (`w128`) superblock loads + 2-slot `sh_a4`/`sh_b` on `Q4_K`: `22 KB` smem + `mio/lg throttle` slowed
+  `Q4_K` (`18.28 -> 20.12-25.50 us`).
+- Aliasing `red` over `sh_a`: extra workgroup `barrier()` cost `+0.36 us` (`18.28 -> 18.64 us`).
+- Unrolling `iq3_s_int8.glsl` `words[8]` + word loads: flat on `iq3s_1_rows` (`23.3 -> 23.4 us`); reverted.
+
+**Same-session RTX 3090 op-matrix speed (4096 x 4096, 8 rows, us, bf16 / f16 / f32):**
+
+| Case | `#1338` start | Before Run 55 (bf16 / f16 / f32) | Vulkan now (bf16 / f16 / f32) | CUDA (bf16 / f16 / f32) | Vulkan / CUDA |
+|---|---:|---:|---:|---:|---:|
+| `iq4ks_8_rows` | 33.4 | 25.9 / 24.9 / 24.3 | **17.6 / 19.0 / 17.4** | 17.5 / 17.6 / 17.6 | **1.01x / 1.08x / 0.99x** |
+| `q4k_8_rows` | 33.0 | 23.3 / 24.0 / 22.3 | **18.7 / 19.2 / 18.1** | 16.5 / 16.5 / 16.6 | **1.13x / 1.16x / 1.09x** |
+| `q6k_8_rows` | 36.1 | 28.9 / 29.1 / 29.0 | **26.8 / 26.3 / 26.7** | 25.9 / 25.9 / 26.0 | **1.03x / 1.02x / 1.03x** |
+| `q5k_8_rows` | 33.9 | 24.9 / 24.9 / 25.1 | **23.8 / 23.8 / 24.1** | 30.0 / 29.7 / 29.7 | **0.79x / 0.80x / 0.81x** |
+| `q4_0_8_rows` | 28.3 | 22.9 / 22.8 / 22.8 | **21.8 / 22.0 / 22.0** | 32.9 / 32.6 / 32.7 | **0.66x / 0.67x / 0.67x** |
+| `q8_0_8_rows` | 39.4 | 34.1 / 33.7 / 35.1 | **35.4 / 35.4 / 34.6** | 37.6 / 37.7 / 37.9 | **0.94x / 0.94x / 0.91x** |
+| `iq4xs_8_rows` | 31.1 | 24.7 / 24.8 / 24.9 | **27.4 / 27.3 / 27.5** | 26.3 / 26.3 / 26.4 | **1.04x / 1.04x / 1.04x** |
+| `iq3s_1_rows` | 33-38 | 23.3 / 23.1 / 23.0 | **23.5 / 23.4 / 23.4** | 19.5 / 19.5 / 19.7 | **1.21x / 1.20x / 1.19x** |
+
+Remaining ~1.5-2.2 us on `Q4_K` (1.09-1.13x CUDA) is the residual cost of per-subgroup shared staging (`sh_a`/`sh_b` +
+`coopMatLoad`, since SPIR-V cannot pass packed `uint32`s directly to `mma.m16n8k32` without element-wise `bitfieldExtract`).

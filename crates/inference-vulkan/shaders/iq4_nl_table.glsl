@@ -28,12 +28,11 @@ void type_shared_init() {
 
 // a word of four index bytes as the four low nibbles' table values and the four high ones'
 void iq4_nl_words(uint q, out uint low, out uint high) {
-    low = 0u;
-    high = 0u;
-    for (uint k = 0; k < 4; k++) {
-        uint pair = IQ4_PAIRS[(q >> (8 * k)) & 0xffu];
-        low |= (pair & 0xffu) << (8 * k);
-        high |= (pair >> 16) << (8 * k);
-    }
+    uint p0 = IQ4_PAIRS[q & 0xffu];
+    uint p1 = IQ4_PAIRS[(q >> 8u) & 0xffu];
+    uint p2 = IQ4_PAIRS[(q >> 16u) & 0xffu];
+    uint p3 = IQ4_PAIRS[q >> 24u];
+    low = (p0 & 0xffu) | ((p1 & 0xffu) << 8u) | ((p2 & 0xffu) << 16u) | ((p3 & 0xffu) << 24u);
+    high = (p0 >> 16u) | ((p1 >> 16u) << 8u) | ((p2 >> 16u) << 16u) | ((p3 >> 16u) << 24u);
 }
 #endif

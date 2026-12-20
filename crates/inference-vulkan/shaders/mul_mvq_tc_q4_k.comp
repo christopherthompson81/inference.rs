@@ -1,8 +1,8 @@
 #version 450
 // The register-fed int8 matrix-core matvec over a Q4_K W for a verify step's few activation rows (mul_mvq_tc_main.glsl).
 #extension GL_GOOGLE_include_directive : require
-#define MMQ_THREADS 128
-#define KSPLIT 4
+#define MMQ_THREADS 256
+#define KSPLIT 8
 #include "mul_mmq_cm_head.glsl"
 
 layout(push_constant) uniform PushConstants {

@@ -207,12 +207,23 @@ fn time(device: &Device, f: &dyn Fn() -> Result<Tensor>) -> Result<Timed> {
     })
 }
 
+/// Returns whether `name` passes the optional comma-separated `INFERENCE_OP_MATRIX_SPEED_FILTER`.
+pub fn matches_filter(name: &str) -> bool {
+    let Ok(filter) = std::env::var(FILTER_ENV) else {
+        return true;
+    };
+    filter
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .any(|part| name.contains(part))
+}
+
 /// Times each case on `device` against `peaks`; a case that fails to build or run is a row with its error.
 pub fn speed_sweep(device: &Device, peaks: &Peaks, cases: &[SpeedCase]) -> Vec<SpeedRow> {
-    let filter = std::env::var(FILTER_ENV).ok();
     cases
         .iter()
-        .filter(|case| filter.as_deref().is_none_or(|f| case.name.contains(f)))
+        .filter(|case| matches_filter(&case.name))
         .map(|case| {
             let (bound_ns, memory_bound) = peaks.bound(case);
             let result = (case.prepare)(device)

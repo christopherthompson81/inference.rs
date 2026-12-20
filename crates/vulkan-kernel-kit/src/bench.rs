@@ -1815,6 +1815,17 @@ mod tests {
                 layout.a[0], layout.b[0], layout.accumulator[0]
             );
             if device.properties().vendor_id == NVIDIA
+                && (operand, accumulator, p.m, p.n) == (Element::I8, Element::I32, 16, 8)
+            {
+                for (lane, elements) in layout.accumulator.iter().enumerate() {
+                    let lane = lane as u32;
+                    let pinned: Vec<(u32, u32)> = (0..4)
+                        .map(|e| (lane / 4 + ((e >> 1) & 1) * 8, (lane % 4) * 2 + (e & 1)))
+                        .collect();
+                    assert_eq!(elements, &pinned, "{name} lane {lane}");
+                }
+            }
+            if device.properties().vendor_id == NVIDIA
                 && (operand, accumulator, p.m, p.n) == (Element::I8, Element::I32, 16, 16)
             {
                 for (lane, elements) in layout.accumulator.iter().enumerate() {

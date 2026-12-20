@@ -18,26 +18,44 @@ vec4 unpack_sub(uint base, uint sub, out uvec4 lo, out uvec4 hi) {
     return vec4(s, s, o, o);
 }
 
-// the register-fed matvec's loads (mul_mvq_tc_main.glsl): lane t's words of row `row`'s superblock from block b0, its
-// 16-byte header then words t and 4 + t of each 64-value chunk's 32 bytes (values 4t..4t + 3 and 16 + 4t.. of both its
-// sub-blocks, as mma fragments take them)
+// the register-fed matvec's superblock loop (mul_mvq_tc_main.glsl): batch whole superblock in scalar uvec4s
 const uint LANE_BLOCKS = 8;
-const uint LANE_WORDS = 12;
-void lane_load(uint matrix, uint row, uint b0, uint blocks, uint t, out uint lw[LANE_WORDS]) {
-    uint at = (matrix + (row * (blocks / LANE_BLOCKS) + b0 / LANE_BLOCKS) * SUPER_U16) / 2;
-    for (uint i = 0; i < 4; i++) {
-        lw[i] = w32a[at + i];
-    }
-    for (uint c = 0; c < 4; c++) {
-        lw[4 + 2 * c] = w32a[at + 4 + 8 * c + t];
-        lw[5 + 2 * c] = w32a[at + 8 + 8 * c + t];
-    }
+#ifdef PROBE_NO_W
+#define Q4K_LOAD_SB(at, salt, h, qa, qb) { \
+    (h) = uvec4(b0 + t + (salt), b0 + 1u, b0 + 2u, b0 + 3u); \
+    (qa) = uvec4((b0 + t + (salt)) * 2654435761u, b0 + 1u, b0 + 2u, b0 + 3u); \
+    (qb) = uvec4((b0 + t + 31u + (salt)) * 2654435761u, b0 + 4u, b0 + 5u, b0 + 6u); \
 }
-
-vec2 lane_sub(uint lw[LANE_WORDS], uint sub, uint t, out uvec2 words) {
-    uint shift = 4 * (sub % 2);
-    words = (uvec2(lw[4 + 2 * (sub / 2)], lw[5 + 2 * (sub / 2)]) >> shift) & 0x0f0f0f0fu;
-    uvec2 sm = scale_min_words(uvec3(lw[1], lw[2], lw[3]), sub);
-    vec2 d = unpackHalf2x16(lw[0]);
-    return vec2(d.x * float(sm.x), -d.y * float(sm.y));
+#else
+#define Q4K_LOAD_SB(at, salt, h, qa, qb) { \
+    (h) = aligned16 ? w128[(at) / 4u] : uvec4(w32a[(at)], w32a[(at) + 1u], w32a[(at) + 2u], w32a[(at) + 3u]); \
+    (qa) = uvec4(w32a[(at) + 4u + t], w32a[(at) + 8u + t], w32a[(at) + 12u + t], w32a[(at) + 16u + t]); \
+    (qb) = uvec4(w32a[(at) + 20u + t], w32a[(at) + 24u + t], w32a[(at) + 28u + t], w32a[(at) + 32u + t]); \
 }
+#endif
+#define TC_ACCUM_RANGE \
+    bool aligned16 = (pc.w_base & 7u) == 0u; \
+    uint sb_stride = (blocks / LANE_BLOCKS) * (SUPER_U16 / 2u); \
+    uint row0_w = pc.w_base / 2u + r0 * sb_stride; \
+    uint row1_w = pc.w_base / 2u + r1 * sb_stride; \
+    for (uint b0 = k_begin; b0 < k_end; b0 += LANE_BLOCKS) { \
+        uint at0 = row0_w + (b0 / LANE_BLOCKS) * (SUPER_U16 / 2u); \
+        uint at1 = row1_w + (b0 / LANE_BLOCKS) * (SUPER_U16 / 2u); \
+        uvec4 h0, q0a, q0b; \
+        uvec4 h1, q1a, q1b; \
+        Q4K_LOAD_SB(at0, 0u, h0, q0a, q0b) \
+        Q4K_LOAD_SB(at1, 7u, h1, q1a, q1b) \
+        vec2 dm0 = unpackHalf2x16(h0.x); \
+        vec2 dm1 = unpackHalf2x16(h1.x); \
+        for (uint j = 0u; j < LANE_BLOCKS; j++) { \
+            uint c = j >> 1u; \
+            uint shift = (j & 1u) * 4u; \
+            uvec2 q0 = c < 2u ? ((c & 1u) == 0u ? q0a.xy : q0a.zw) : ((c & 1u) == 0u ? q0b.xy : q0b.zw); \
+            uvec2 q1 = c < 2u ? ((c & 1u) == 0u ? q1a.xy : q1a.zw) : ((c & 1u) == 0u ? q1b.xy : q1b.zw); \
+            uvec2 sm0 = scale_min_words(h0.yzw, j); \
+            uvec2 sm1 = scale_min_words(h1.yzw, j); \
+            TC_MMA(b0 + j, (q0 >> shift) & 0x0f0f0f0fu, (q1 >> shift) & 0x0f0f0f0fu, \
+                vec2(dm0.x * float(sm0.x), -dm0.y * float(sm0.y)), \
+                vec2(dm1.x * float(sm1.x), -dm1.y * float(sm1.y))); \
+        } \
+    }

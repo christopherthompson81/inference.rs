@@ -97,27 +97,40 @@ pub(crate) const MMQ_CM_TILE: usize = 128;
 // mul_mvq_tc's weight rows a workgroup (a verify step's few tokens on int8 matrix cores), and the fewest rows it takes:
 // its time is flat in the rows, the multi-row matvec's ties it at 4 (Q4_K 4096 x 4096, 23.6 us) and it quantizes its own
 const MVQ_TC_ROWS: usize = 16;
+const MVQ_TC_KSPLIT: usize = 8;
+const MVQ_TC_KSPLIT_Q6K: usize = 4;
 const MVQ_TC_MIN_ROWS: usize = 6;
 const MVQ_TC_SUPERBLOCK: usize = 256;
 // split K across gl_WorkGroupID.y when row tiles underfill the GPU's resident wave
 const MVQ_TC_SPLIT_MIN_K: usize = 1024;
 const MVQ_TC_SPLIT_MAX: usize = 8;
 
-fn mvq_tc_splits(tiles: usize, cols: usize, slots: usize) -> usize {
+fn mvq_tc_ksplit(ty: BlockType) -> usize {
+    if ty == BlockType::Q6K {
+        MVQ_TC_KSPLIT_Q6K
+    } else {
+        MVQ_TC_KSPLIT
+    }
+}
+
+fn mvq_tc_splits(tiles: usize, cols: usize, slots: usize, ksplit: usize) -> usize {
     if slots == 0 || tiles == 0 || tiles >= slots {
         return 1;
     }
-    let max_splits = (cols / MVQ_TC_SPLIT_MIN_K).min(MVQ_TC_SPLIT_MAX);
+    let groups = cols.div_ceil(MVQ_TC_SUPERBLOCK);
+    // never split past one superblock per subgroup across all splits
+    let max_splits = (cols / MVQ_TC_SPLIT_MIN_K)
+        .min(MVQ_TC_SPLIT_MAX)
+        .min(groups.div_ceil(ksplit));
     if max_splits <= 1 {
         return 1;
     }
-    // pick the split count minimizing waves * slowest-split superblocks plus split_k_sum overhead
-    let groups = cols.div_ceil(MVQ_TC_SUPERBLOCK);
+    // pick the split count minimizing waves * slowest-subgroup superblocks plus split_k_sum overhead
     let mut best_splits = 1;
-    let mut best_cost = groups;
+    let mut best_cost = groups.div_ceil(ksplit);
     for splits in 2..=max_splits {
         let waves = (tiles * splits).div_ceil(slots);
-        let cost = waves * groups.div_ceil(splits) + 1 + splits / 4;
+        let cost = waves * groups.div_ceil(ksplit * splits) + 1 + splits / 4;
         if cost < best_cost {
             best_cost = cost;
             best_splits = splits;
@@ -1997,9 +2010,17 @@ impl CoopKernels {
                     || !mul_mm_cm2_types.iter().any(|&(t, ..)| t == ty)
             })
             .collect();
-        // the register-fed builds for a verify step's tokens, beside cm2 too (whose 128-token tiles waste them), where
-        // the fragment layouts they pin hold
-        let tc = int8 && int8_depth == NV_INT8_DEPTH;
+        // the 16x8x32 int8 builds for a verify step's tokens, beside cm2 too (whose 128-token tiles waste them), where
+        // the device lists 16x8x32 int8 and NVIDIA's accumulator layout holds
+        let has_16x8x32 = device.cooperative_matrix_shapes().iter().any(|p| {
+            (p.m, p.n, p.k) == (MVQ_TC_ROWS as u32, MATVEC_MAX_ROWS as u32, NV_INT8_DEPTH)
+                && p.a == crate::kit::vk::ComponentTypeKHR::SINT8
+                && p.b == crate::kit::vk::ComponentTypeKHR::SINT8
+                && p.c == crate::kit::vk::ComponentTypeKHR::SINT32
+                && p.result == crate::kit::vk::ComponentTypeKHR::SINT32
+                && p.scope == crate::kit::vk::ScopeKHR::SUBGROUP
+        });
+        let tc = int8 && int8_depth == NV_INT8_DEPTH && has_16x8x32;
         let mul_mvq_tc_types = [
             (BlockType::Q4K, shaders::MUL_MVQ_TC_Q4_K, "mul_mvq_tc_q4_k"),
             (
@@ -3504,7 +3525,7 @@ impl Recorder<'_> {
         let device = self.context.device();
         let slots = (device.compute_units().unwrap_or(0)
             * pipeline.workgroups_a_unit(device).unwrap_or(0)) as usize;
-        let splits = mvq_tc_splits(tiles, cols, slots);
+        let splits = mvq_tc_splits(tiles, cols, slots, mvq_tc_ksplit(ty));
         let count = rows * x_rows;
         let parts = (splits > 1)
             .then(|| Buffer::new(y.device(), splits * count * 4).map(Arc::new))
@@ -7742,11 +7763,12 @@ mod tests {
     // mul_mvq_tc (register-fed int8 matrix cores) across split-K (uneven superblocks), unsplit, GLU, and fragment cache
     #[test]
     fn narrow_tc_split_k_and_glu_match_reference() -> Result<()> {
-        assert_eq!(mvq_tc_splits(16, 6656, 656), 6);
-        assert_eq!(mvq_tc_splits(256, 6656, 656), 2);
-        assert_eq!(mvq_tc_splits(416, 19968, 656), 3);
-        assert_eq!(mvq_tc_splits(416, 4096, 656), 3);
-        assert_eq!(mvq_tc_splits(1248, 6656, 656), 1);
+        assert_eq!(mvq_tc_splits(16, 6656, 328, MVQ_TC_KSPLIT), 2);
+        assert_eq!(mvq_tc_splits(256, 4096, 492, MVQ_TC_KSPLIT), 1);
+        assert_eq!(mvq_tc_splits(256, 4096, 492, MVQ_TC_KSPLIT_Q6K), 1);
+        assert_eq!(mvq_tc_splits(16, 19968, 328, MVQ_TC_KSPLIT), 5);
+        assert_eq!(mvq_tc_splits(128, 19968, 328, MVQ_TC_KSPLIT), 2);
+        assert_eq!(mvq_tc_splits(328, 6656, 328, MVQ_TC_KSPLIT), 1);
 
         let Ok(context) = Context::new() else {
             return Ok(());
