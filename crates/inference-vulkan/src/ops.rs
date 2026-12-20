@@ -3844,7 +3844,7 @@ pub(crate) const PAGED_DECODE_PUSH_BYTES: u32 = 16 * 4;
 pub(crate) const GATED_RMSNORM_BINDINGS: usize = 4;
 pub(crate) const GATED_RMSNORM_PUSH_BYTES: u32 = 8 * 4;
 pub(crate) const PAGED_PREFILL_BINDINGS: usize = 7;
-pub(crate) const PAGED_PREFILL_PUSH_BYTES: u32 = 23 * 4;
+pub(crate) const PAGED_PREFILL_PUSH_BYTES: u32 = 24 * 4;
 pub(crate) const KV_DEQUANT_BINDINGS: usize = 5;
 pub(crate) const KV_DEQUANT_PUSH_BYTES: u32 = 7 * 4;
 pub(crate) const QSA_ROWS_BINDINGS: usize = 7;
@@ -3885,7 +3885,7 @@ const PREFILL_MIN_SPAN: usize = 1024;
 const MAX_PREFILL_SPLITS: usize = 32;
 const PREFILL_PARTIALS_BYTES: usize = 32 << 20;
 pub(crate) const PAGED_REDUCE_BINDINGS: usize = 3;
-pub(crate) const PAGED_REDUCE_PUSH_BYTES: u32 = 7 * 4;
+pub(crate) const PAGED_REDUCE_PUSH_BYTES: u32 = 8 * 4;
 // paged_decode_reduce.comp's workgroup: the dimensions a workgroup combines
 const PAGED_REDUCE_THREADS: usize = 128;
 // the decode shader's geometry: the positions a workgroup takes, a tile of whole blocks, its threads, the query heads
@@ -4088,6 +4088,37 @@ pub struct PagedPrefill<'a> {
     pub softcap: Option<f32>,
     /// Every row sees all `context` positions (an encoder's attention), not just those through its own.
     pub bidirectional: bool,
+    /// `q` and `out` are head-major `(heads, rows, head_size)` instead of `(rows, heads, head_size)` (cm2 builds).
+    pub head_major: bool,
+}
+
+/// Contiguous-KV prompt attention on NV_cooperative_matrix2 (`flash_prompt_cm2*.comp`): `q` is `(heads, rows,
+/// head_size)` (head stride `q_head_stride` elements), `k` and `v` are `(kv_heads, keys, head_size)` (head strides
+/// `k_head_stride` and `v_head_stride` elements, all 8-element aligned), and `out` is contiguous `(heads, rows,
+/// head_size)`. Single-split prompts write `out` directly without `partials`.
+pub struct FlashPromptCm2<'a> {
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_size: usize,
+    pub rows: usize,
+    pub keys: usize,
+    pub window: Option<usize>,
+    pub scale: f32,
+    pub q: At<'a>,
+    pub q_head_stride: usize,
+    pub q_half: Option<Half>,
+    pub k: At<'a>,
+    pub k_head_stride: usize,
+    pub k_half: Option<Half>,
+    pub v: At<'a>,
+    pub v_head_stride: usize,
+    pub v_half: Option<Half>,
+    pub partials: Option<&'a Arc<Buffer>>,
+    pub out: At<'a>,
+    pub out_half: Option<Half>,
+    pub sinks: Option<Sinks<'a>>,
+    pub softcap: Option<f32>,
+    pub bidirectional: bool,
 }
 
 /// A sink score a query head (f32, or this 16-bit float): one more score each head's softmax takes, with a zero value.
@@ -4151,6 +4182,19 @@ impl PagedPrefill<'_> {
     pub fn partials_bytes(rows: usize, heads: usize, head_size: usize, context: usize) -> usize {
         let (splits, _) = Self::splits(rows, heads, head_size, context);
         rows * heads * splits * (head_size + 2) * 4
+    }
+}
+
+impl FlashPromptCm2<'_> {
+    /// Bytes `partials` needs, or `None` when the prompt runs as one split and writes `out` directly.
+    pub fn partials_bytes(
+        rows: usize,
+        heads: usize,
+        head_size: usize,
+        keys: usize,
+    ) -> Option<usize> {
+        let (splits, _) = PagedPrefill::splits(rows, heads, head_size, keys);
+        (splits > 1).then(|| rows * heads * splits * (head_size + 2) * 4)
     }
 }
 
@@ -4475,6 +4519,7 @@ impl Recorder<'_> {
             half_type(op.half),
             sink_type,
             sink_off,
+            usize::from(op.head_major),
         ])?);
         let buffers = [
             op.q.0,
@@ -4563,6 +4608,7 @@ impl Recorder<'_> {
                 op.heads,
                 sink_type,
                 sink_off,
+                if op.head_major { op.rows } else { 0 },
             ])?,
             [
                 (op.rows * op.heads) as u32,
@@ -4572,6 +4618,158 @@ impl Recorder<'_> {
         );
         self.add_work((op.rows * op.context * op.heads * s.head_size) as u64);
         for buffer in buffers.iter().copied().chain([op.out.0, sink_buffer]) {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn flash_prompt_cm2(&self, op: &FlashPromptCm2<'_>) -> Result<()> {
+        if op.k_half != op.v_half {
+            return Err(Error::Invalid(
+                "flash_prompt_cm2 expects K and V in the same dtype".into(),
+            ));
+        }
+        let Some((pipeline, cm2_rows)) =
+            self.context.coop.as_ref().and_then(|coop| {
+                coop.flash_prompt_cm2(op.head_size, op.softcap.is_some(), op.k_half)
+            })
+        else {
+            return Err(Error::Invalid(format!(
+                "no contiguous-KV cm2 prompt build for head {}",
+                op.head_size
+            )));
+        };
+        if op.kv_heads == 0
+            || !op.heads.is_multiple_of(op.kv_heads)
+            || op.rows > op.keys
+            || !op.q.1.is_multiple_of(PAGED_X)
+            || !op.q_head_stride.is_multiple_of(PAGED_X)
+            || !op.k.1.is_multiple_of(PAGED_X_F16)
+            || !op.k_head_stride.is_multiple_of(PAGED_X_F16)
+            || !op.v.1.is_multiple_of(PAGED_X_F16)
+            || !op.v_head_stride.is_multiple_of(PAGED_X_F16)
+        {
+            return Err(Error::Invalid(format!(
+                "flash_prompt_cm2 invalid geometry: rows={} keys={} heads={}/{} head={}",
+                op.rows, op.keys, op.heads, op.kv_heads, op.head_size
+            )));
+        }
+        if op.rows == 0 {
+            return Ok(());
+        }
+        let (splits, span) = PagedPrefill::splits(op.rows, op.heads, op.head_size, op.keys);
+        let direct = splits == 1;
+        let partials = if direct {
+            op.out.0
+        } else {
+            let p = op.partials.ok_or_else(|| {
+                Error::Invalid("multi-split flash_prompt_cm2 needs a partials buffer".into())
+            })?;
+            if p.len() < PagedPrefill::partials_bytes(op.rows, op.heads, op.head_size, op.keys) {
+                return Err(Error::Invalid("flash_prompt_cm2 partials too small".into()));
+            }
+            p
+        };
+        let (sink_buffer, [sink_type, sink_off]) = sink_words(op.sinks, partials);
+        let diag = if op.bidirectional {
+            op.keys
+        } else {
+            op.keys - op.rows + 1
+        };
+        // Push fields reused by CM2_CONTIG_KV: table_off -> k_off, k_bits -> v_off, v_bits -> k_head_stride (vec4s),
+        // keep_words -> q_head_stride (vec4s), keep_off -> v_head_stride (vec4s).
+        let mut bytes = words(&[op.heads, op.kv_heads, op.head_size, 0])?;
+        bytes.extend_from_slice(&op.scale.to_bits().to_le_bytes());
+        bytes.extend(words(&[
+            typed_off(op.q.1 / PAGED_X, op.q_half)?,
+            typed_off(op.k.1 / PAGED_X, op.k_half)?,
+            op.keys,
+            op.rows,
+            splits,
+            span,
+            typed_off(op.v.1 / PAGED_X, op.v_half)?,
+            op.k_head_stride / PAGED_X,
+            op.window.unwrap_or(0),
+            op.q_head_stride / PAGED_X,
+            op.v_head_stride / PAGED_X,
+        ])?);
+        bytes.extend(cap_bytes(op.softcap));
+        bytes.extend(words(&[
+            diag,
+            usize::from(direct),
+            op.out.1,
+            half_type(op.out_half),
+            sink_type,
+            sink_off,
+            1,
+        ])?);
+        let buffers = [
+            op.q.0,
+            op.k.0,
+            op.v.0,
+            op.out.0,
+            if direct { op.out.0 } else { partials },
+            op.out.0,
+            sink_buffer,
+        ];
+        let group = op.heads / op.kv_heads;
+        let read = op
+            .window
+            .map_or(op.keys, |w| (w + op.rows - 1).min(op.keys));
+        let pairs = if op.bidirectional {
+            op.rows * op.keys
+        } else {
+            causal_pairs(op.rows, op.keys, op.window)
+        };
+        let elem_bytes = if op.k_half.is_some() { 2 } else { 4 };
+        let kv_bytes = read * op.kv_heads * 2 * op.head_size * elem_bytes;
+        let qo_bytes =
+            2 * op.rows * op.heads * op.head_size * if op.q_half.is_some() { 2 } else { 4 };
+        self.profile_shape(
+            || {
+                let window = op.window.map_or(String::new(), |w| format!(" window={w}"));
+                format!(
+                    "heads={}/{} head={}{window}",
+                    op.heads, op.kv_heads, op.head_size
+                )
+            },
+            pairs * op.heads * 2 * op.head_size,
+        );
+        self.profile_bytes(kv_bytes + qo_bytes);
+        pipeline.dispatch(
+            self,
+            &buffers.map(|b| b.buffer),
+            &bytes,
+            [
+                splits as u32,
+                op.kv_heads as u32,
+                (op.rows * group).div_ceil(cm2_rows) as u32,
+            ],
+        );
+        if !direct {
+            self.profile_reduce(op.rows * op.heads, splits, op.head_size);
+            self.context.kernels.paged_decode_reduce.dispatch(
+                self,
+                &[partials.buffer, op.out.0.buffer, sink_buffer.buffer],
+                &words(&[
+                    op.head_size,
+                    splits,
+                    op.out.1,
+                    half_type(op.out_half),
+                    op.heads,
+                    sink_type,
+                    sink_off,
+                    op.rows,
+                ])?,
+                [
+                    (op.rows * op.heads) as u32,
+                    op.head_size.div_ceil(PAGED_REDUCE_THREADS) as u32,
+                    1,
+                ],
+            );
+        }
+        self.add_work((op.rows * op.keys * op.heads * op.head_size) as u64);
+        for buffer in [op.q.0, op.k.0, op.v.0, op.out.0, partials, sink_buffer] {
             self.retain(buffer.clone());
         }
         Ok(())
@@ -4695,7 +4893,7 @@ impl Recorder<'_> {
         self.context.kernels.paged_decode_reduce.dispatch(
             self,
             &[op.partials.buffer, op.out.0.buffer, op.partials.buffer],
-            &words(&[s.head_size, splits, op.out.1, 0, op.heads, 0, 0])?,
+            &words(&[s.head_size, splits, op.out.1, 0, op.heads, 0, 0, 0])?,
             [
                 (op.rows * op.heads) as u32,
                 s.head_size.div_ceil(PAGED_REDUCE_THREADS) as u32,
@@ -5058,6 +5256,7 @@ impl Recorder<'_> {
                     op.heads,
                     sink_type,
                     sink_off,
+                    0,
                 ])?,
                 [
                     (seqs * op.heads) as u32,
@@ -5287,6 +5486,7 @@ impl Recorder<'_> {
                 op.heads,
                 sink_type,
                 sink_off,
+                0,
             ])?,
             [
                 rows as u32,

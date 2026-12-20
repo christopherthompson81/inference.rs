@@ -4745,6 +4745,25 @@ pub(crate) fn flash_attn(op: &crate::vulkan::FlashAttn<'_>) -> Result<Option<Ten
     ))
 }
 
+fn bhsd_bound(t: &Tensor, cols: usize, align: usize) -> Result<(Arc<Buffer>, usize, usize, usize)> {
+    let stride = t.stride();
+    let off = t.layout().start_offset();
+    if stride.len() == 4
+        && stride[3] == 1
+        && stride[2] == cols
+        && off.is_multiple_of(align)
+        && stride[1].is_multiple_of(align)
+        && stride[0].is_multiple_of(align)
+        && let crate::Storage::Vulkan(s) = &*t.storage()
+    {
+        return Ok((s.buffer.clone(), off, stride[1], stride[0]));
+    }
+    let c = t.contiguous()?;
+    let (buf, off) = bound(&c, c.dtype())?;
+    let stride = c.stride();
+    Ok((buf, off, stride[1], stride[0]))
+}
+
 pub(crate) fn paged_prompt_attn(op: &crate::vulkan::PagedPromptAttn<'_>) -> Result<Option<Tensor>> {
     let (batch, heads, positions, head_size) = op.q.dims4()?;
     let (k_batch, kv_heads, keys, k_head) = op.k.dims4()?;
@@ -4754,12 +4773,74 @@ pub(crate) fn paged_prompt_attn(op: &crate::vulkan::PagedPromptAttn<'_>) -> Resu
         || positions < 2
         || keys < positions
         || !head_size.is_multiple_of(PAGED_X_F32)
-        || (op.bidirectional && head_size > PROMPT_BIDIRECTIONAL_MAX_HEAD)
+        || kv_heads == 0
+        || !heads.is_multiple_of(kv_heads)
     {
         return Ok(None);
     }
     let device = op.q.device();
-    let context = &device.as_vulkan_device()?.context;
+    let vk_dev = device.as_vulkan_device()?;
+    let context = &vk_dev.context;
+    // Fast path on NV_cooperative_matrix2: read Q, K, V directly in (batch, heads, seq, head_size) layout without
+    // allocating/filling a paged cache or transposing Q, K, V, or O.
+    if context.takes_flash_prompt_cm2(head_size)
+        && computed(op.q.dtype())
+        && computed(op.k.dtype())
+        && op.k.dtype() == op.v.dtype()
+    {
+        let (qb, q_off, q_hs, q_bs) = bhsd_bound(op.q, head_size, PAGED_X_F32)?;
+        let (kb, k_off, k_hs, k_bs) = bhsd_bound(op.k, head_size, PAGED_X_F16)?;
+        let (vb, v_off, v_hs, v_bs) = bhsd_bound(op.v, head_size, PAGED_X_F16)?;
+        let sinks = sinks_bound(op.sinks, device)?;
+        let out_dtype = op.q.dtype();
+        let out_batch_elems = heads * positions * head_size;
+        let count = batch * out_batch_elems;
+        let out = VulkanStorage {
+            buffer: Arc::new(vk_dev.buffer(count * out_dtype.size_in_bytes())?),
+            device: vk_dev.clone(),
+            count,
+            dtype: out_dtype,
+        };
+        let partials =
+            inference_vulkan::FlashPromptCm2::partials_bytes(positions, heads, head_size, keys)
+                .map(|bytes| vk_dev.buffer(bytes).map(Arc::new))
+                .transpose()?;
+        context
+            .record(|r| {
+                for b in 0..batch {
+                    r.flash_prompt_cm2(&inference_vulkan::FlashPromptCm2 {
+                        heads,
+                        kv_heads,
+                        head_size,
+                        rows: positions,
+                        keys,
+                        window: op.window,
+                        scale: op.scale,
+                        q: (&qb, q_off + b * q_bs),
+                        q_head_stride: q_hs,
+                        q_half: half_of(op.q.dtype()),
+                        k: (&kb, k_off + b * k_bs),
+                        k_head_stride: k_hs,
+                        k_half: half_of(op.k.dtype()),
+                        v: (&vb, v_off + b * v_bs),
+                        v_head_stride: v_hs,
+                        v_half: half_of(op.v.dtype()),
+                        partials: partials.as_ref(),
+                        out: (&out.buffer, b * out_batch_elems),
+                        out_half: half_of(out_dtype),
+                        sinks: sinks.as_ref().map(sinks_op),
+                        softcap: op.softcap,
+                        bidirectional: op.bidirectional,
+                    })?;
+                }
+                Ok(())
+            })
+            .map_err(vk_err)?;
+        return Ok(Some(tensor_of(out, (batch, heads, positions, head_size))));
+    }
+    if op.bidirectional && head_size > PROMPT_BIDIRECTIONAL_MAX_HEAD {
+        return Ok(None);
+    }
     // the matrix-core kernels stage keys and values as f16 whatever the cache, and read an f16 one on cm2
     let f16 = context.has_matrix_cores();
     let (x, dtype) = if f16 {
@@ -5011,11 +5092,12 @@ fn paged_prefill_in_pieces(
     let rot = rotated_half(op.q, &shape);
     // an unrotated 16-bit query is read as it is, its output written in its dtype
     let half = half_of(op.q.dtype()).filter(|_| !shape.rotated());
-    let (q, kc, vc, tb) = (
-        match half {
-            Some(_) => bound(&op.q.contiguous()?, op.q.dtype())?,
-            None => query_for(op.q, rot)?,
-        },
+    let row_work = (op.context * heads * head_size).max(1);
+    let piece = (work_per_submit / row_work)
+        .max(1)
+        .next_multiple_of(PAGED_PREFILL_MIN_PIECE_ROWS)
+        .min(rows.max(1));
+    let (kc, vc, tb) = (
         bound(op.key_cache, op.key_cache.dtype())?,
         bound(op.value_cache, op.value_cache.dtype())?,
         bound(&table, DType::U32)?,
@@ -5031,7 +5113,6 @@ fn paged_prefill_in_pieces(
         })
         .transpose()?;
     let count = rows * heads * head_size;
-    let q = rotated_query(&device, &shape, q, count, rot)?;
     let out_dtype = if half.is_some() { op.q.dtype() } else { f32 };
     let out = VulkanStorage {
         buffer: Arc::new(device.buffer(count * out_dtype.size_in_bytes())?),
@@ -5077,13 +5158,30 @@ fn paged_prefill_in_pieces(
     } else {
         (shape, kc, vc, tb)
     };
+    // If `op.q` is already contiguous (heads, rows, head_size) transposed to (rows, heads, head_size) and cm2 runs
+    // the call in one piece without rotation, read Q and write O directly in head-major order (no Q/O transpose copies).
+    let head_major = rows > 1
+        && heads > 1
+        && !shape.rotated()
+        && piece >= rows
+        && computed(op.q.dtype())
+        && op.q.stride() == [head_size, rows * head_size, 1]
+        && op.q.layout().start_offset().is_multiple_of(PAGED_X_F32)
+        && device.context().prompt_attention_cm2(run_shape);
+    let q = if head_major {
+        match &*op.q.storage() {
+            crate::Storage::Vulkan(s) => (s.buffer.clone(), op.q.layout().start_offset()),
+            _ => crate::bail!("expected Vulkan storage for paged_prefill query"),
+        }
+    } else {
+        let q = match half {
+            Some(_) => bound(&op.q.contiguous()?, op.q.dtype())?,
+            None => query_for(op.q, rot)?,
+        };
+        rotated_query(&device, &shape, q, count, rot)?
+    };
     // rows [r0, r1) over the first `context - rows + r1` positions see the keys they would in one call (all of them
     // bidirectionally)
-    let row_work = (op.context * heads * head_size).max(1);
-    let piece = (work_per_submit / row_work)
-        .max(1)
-        .next_multiple_of(PAGED_PREFILL_MIN_PIECE_ROWS)
-        .min(rows.max(1));
     let row_len = heads * head_size;
     let sinks = sinks_bound(op.sinks, op.q.device())?;
     for r0 in (0..rows).step_by(piece) {
@@ -5124,6 +5222,7 @@ fn paged_prefill_in_pieces(
                     sinks: sinks.as_ref().map(sinks_op),
                     softcap: op.softcap,
                     bidirectional: op.bidirectional,
+                    head_major,
                 })
             })
             .map_err(vk_err)?;
@@ -5134,6 +5233,9 @@ fn paged_prefill_in_pieces(
         .map_err(vk_err)?;
     match narrow {
         Some(narrow) => Ok(tensor_of(narrow, (rows, heads, head_size))),
+        None if head_major => tensor_of(out, (heads, rows, head_size))
+            .transpose(0, 1)?
+            .to_dtype(op.q.dtype()),
         None => tensor_of(out, (rows, heads, head_size)).to_dtype(op.q.dtype()),
     }
 }
@@ -9196,6 +9298,150 @@ mod tests {
         let whole = super::paged_prefill_in_pieces(&op, usize::MAX)?;
         let pieces = super::paged_prefill_in_pieces(&op, PIECE_WORK)?;
         assert_same(&pieces, &whole)
+    }
+
+    // Head-major transposed queries (the layout paged_attention.rs passes) score identically to row-major queries,
+    // both on a single split (direct output) and across multiple splits (paged_decode_reduce with sinks).
+    #[test]
+    fn paged_prefill_head_major_matches_row_major() -> Result<()> {
+        let Some(vk) = device() else {
+            return Ok(());
+        };
+        const BLOCK: usize = 16;
+        const KV_HEADS: usize = 2;
+        const HEADS: usize = 8;
+        const HEAD: usize = 128;
+        const X: usize = 8;
+        const ROWS: usize = 70;
+        let sinks = Tensor::randn(0f32, 0.5, (HEADS,), &vk)?.to_dtype(DType::BF16)?;
+        for context in [200usize, 2100usize] {
+            let blocks = context.div_ceil(BLOCK);
+            let kc = Tensor::randn(0f32, 1., (blocks, KV_HEADS, HEAD / X, BLOCK, X), &vk)?
+                .to_dtype(DType::F16)?;
+            let vc = Tensor::randn(0f32, 1., (blocks, KV_HEADS, HEAD, BLOCK), &vk)?
+                .to_dtype(DType::F16)?;
+            let table: Vec<u32> = (0..blocks as u32).rev().collect();
+            let table_t = Tensor::new(table.as_slice(), &vk)?;
+            let q_hm = Tensor::randn(0f32, 1., (HEADS, ROWS, HEAD), &vk)?
+                .to_dtype(DType::BF16)?
+                .transpose(0, 1)?;
+            let q_rm = q_hm.contiguous()?;
+            let run = |q: &Tensor| {
+                super::paged_prefill(&crate::vulkan::PagedPrefill {
+                    window: None,
+                    q,
+                    key_cache: &kc,
+                    value_cache: &vc,
+                    block_table: &table_t,
+                    context,
+                    scale: 1.0 / (HEAD as f32).sqrt(),
+                    keep: None,
+                    sinks: Some(&sinks),
+                    softcap: None,
+                    bidirectional: false,
+                })
+            };
+            let got = run(&q_hm)?;
+            let want = run(&q_rm)?;
+            assert_eq!(got.dtype(), DType::BF16);
+            assert_same(&got.to_dtype(DType::F32)?, &want.to_dtype(DType::F32)?)?;
+        }
+        Ok(())
+    }
+
+    // Contiguous-KV cm2 prompt attention across all four head widths (64, 128, 256, 512), single- and multi-split,
+    // causal/bidirectional/window/softcap/sinks, in f32, bf16 and f16.
+    #[test]
+    fn flash_prompt_cm2_matches_cpu_across_heads_and_modes() -> Result<()> {
+        let Some(vk) = device() else {
+            return Ok(());
+        };
+        const SOFTCAP: f32 = 2.0;
+        let cases = [
+            // (batch, heads, kv_heads, rows, keys, head, window, softcap, sinks, bidirectional)
+            (
+                2usize, 8usize, 2usize, 37usize, 91usize, 64usize, None, None, true, false,
+            ),
+            (1, 8, 2, 70, 2080, 128, Some(128), None, true, false),
+            (1, 4, 2, 41, 73, 256, None, Some(SOFTCAP), false, false),
+            (1, 4, 4, 67, 67, 512, None, None, false, true),
+            (1, 8, 1, 35, 99, 512, None, Some(SOFTCAP), false, false),
+        ];
+        for (batch, heads, kv_heads, rows, keys, head, window, softcap, has_sinks, bidirectional) in
+            cases
+        {
+            let q_cpu = Tensor::randn(0f32, 0.5, (batch, heads, rows, head), &Device::Cpu)?;
+            let k_cpu = Tensor::randn(0f32, 0.5, (batch, kv_heads, keys, head), &Device::Cpu)?;
+            let v_cpu = Tensor::randn(0f32, 0.5, (batch, kv_heads, keys, head), &Device::Cpu)?;
+            let sinks_cpu = has_sinks
+                .then(|| Tensor::randn(0f32, 0.5, (heads,), &Device::Cpu))
+                .transpose()?;
+            let scale = 1.0 / (head as f32).sqrt();
+            let group = heads / kv_heads;
+            let expand = |t: &Tensor| -> Result<Tensor> {
+                t.unsqueeze(2)?
+                    .broadcast_as((batch, kv_heads, group, keys, head))?
+                    .reshape((batch, heads, keys, head))
+            };
+            let mut scores = (q_cpu.matmul(&expand(&k_cpu)?.t()?)? * f64::from(scale))?;
+            if let Some(cap) = softcap {
+                scores = ((scores / f64::from(cap))?.tanh()? * f64::from(cap))?;
+            }
+            let offset = keys - rows;
+            let mask_v: Vec<f32> = (0..rows * keys)
+                .map(|i| {
+                    let r = i / keys;
+                    let c = i % keys;
+                    let len = if bidirectional { keys } else { offset + r + 1 };
+                    let seen = c < len && window.is_none_or(|w| c + w >= len);
+                    if seen { 0.0 } else { f32::NEG_INFINITY }
+                })
+                .collect();
+            let mask = Tensor::from_vec(mask_v, (rows, keys), &Device::Cpu)?;
+            scores = scores.broadcast_add(&mask)?;
+            let probs = match &sinks_cpu {
+                Some(s) => {
+                    let s = s
+                        .reshape((1, heads, 1, 1))?
+                        .broadcast_as((batch, heads, rows, 1))?
+                        .contiguous()?;
+                    let cat = Tensor::cat(&[&scores, &s], 3)?;
+                    crate::nn::ops::softmax_last_dim(&cat)?
+                        .narrow(3, 0, keys)?
+                        .contiguous()?
+                }
+                None => crate::nn::ops::softmax_last_dim(&scores)?,
+            };
+            let want = probs.matmul(&expand(&v_cpu)?)?;
+            for dtype in [DType::F32, DType::BF16, DType::F16] {
+                let before = crate::vulkan::cpu_fallbacks();
+                let q = q_cpu.to_dtype(dtype)?.to_device(&vk)?;
+                let k = k_cpu.to_dtype(dtype)?.to_device(&vk)?;
+                let v = v_cpu.to_dtype(dtype)?.to_device(&vk)?;
+                let sinks = sinks_cpu
+                    .as_ref()
+                    .map(|s| s.to_dtype(dtype)?.to_device(&vk))
+                    .transpose()?;
+                let Some(got) = super::paged_prompt_attn(&crate::vulkan::PagedPromptAttn {
+                    q: &q,
+                    k: &k,
+                    v: &v,
+                    scale,
+                    window,
+                    sinks: sinks.as_ref(),
+                    softcap,
+                    bidirectional,
+                })?
+                else {
+                    continue;
+                };
+                assert_eq!(got.dtype(), dtype);
+                assert_eq!(crate::vulkan::cpu_fallbacks(), before);
+                let tol = if dtype == DType::BF16 { 2.5e-2 } else { 1.5e-2 };
+                assert_close(&got.to_dtype(DType::F32)?, &want, tol)?;
+            }
+        }
+        Ok(())
     }
 
     #[test]

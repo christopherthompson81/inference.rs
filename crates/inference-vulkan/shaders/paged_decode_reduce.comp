@@ -30,6 +30,8 @@ layout(push_constant) uniform PushConstants {
     uint heads;
     uint sinks;
     uint sink_off;
+    // non-zero: partials and output are head-major (heads, rows, head_size), so head = row / rows
+    uint rows;
 } pc;
 
 const uint THREADS = 128;
@@ -60,7 +62,7 @@ void main() {
     for (uint i = 1; i < gl_NumSubgroups; i++) {
         m = max(m, red[i]);
     }
-    uint at = pc.sink_off + row % pc.heads;
+    uint at = pc.sink_off + (pc.rows != 0u ? row / pc.rows : row % pc.heads);
     float s = pc.sinks == 0u ? NEG_INF : pc.sinks == 1u ? sink[at] : half_bits_to_f32(uint(sink16[at]), pc.sinks - 1u);
     m = max(m, s);
     barrier();

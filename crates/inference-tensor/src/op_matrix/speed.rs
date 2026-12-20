@@ -8,6 +8,8 @@ use crate::{DType, Device, Result, Tensor};
 
 /// Set (with a path) to write the table there as markdown as well as printing it.
 pub const TABLE_ENV: &str = "INFERENCE_OP_MATRIX_SPEED_TABLE";
+/// Set (with a substring) to time only cases whose name contains it.
+pub const FILTER_ENV: &str = "INFERENCE_OP_MATRIX_SPEED_FILTER";
 
 // calls before timing (pipelines built, pools filled), for at least WARMUP: the GPU drops its clocks while a case is
 // prepared on the host, and the 3090 takes ~370 ms of work to raise them (its first case read 30x slow), then samples
@@ -207,8 +209,10 @@ fn time(device: &Device, f: &dyn Fn() -> Result<Tensor>) -> Result<Timed> {
 
 /// Times each case on `device` against `peaks`; a case that fails to build or run is a row with its error.
 pub fn speed_sweep(device: &Device, peaks: &Peaks, cases: &[SpeedCase]) -> Vec<SpeedRow> {
+    let filter = std::env::var(FILTER_ENV).ok();
     cases
         .iter()
+        .filter(|case| filter.as_deref().is_none_or(|f| case.name.contains(f)))
         .map(|case| {
             let (bound_ns, memory_bound) = peaks.bound(case);
             let result = (case.prepare)(device)

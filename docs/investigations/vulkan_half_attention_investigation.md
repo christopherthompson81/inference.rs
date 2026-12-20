@@ -448,3 +448,70 @@ output type fails it and `every_prompt_attention_build_matches_its_reference`.
 
 **Implies:** the query copy (`copy_b16`/`copy_b32`, 8-16%) is next: the prompt reads Q only once, so a strided read in
 the kernel could replace it.
+
+## Run 15 - 2026-12-20 12:57
+
+**Question (#1422):** how close can cm2 prompt attention get to CUDA by removing (1) per-element masking/division and
+`exp` overhead inside the cm2 tile loop, (2) causal tail-wave imbalance, and (3) the Q/O transposes and temporary paged
+cache writes around non-paged prompts (`paged_prompt_attn`), plus testing register/shared-memory levers (>48 KB smem,
+`BC = 64`, `HS` slicing, double buffering)?
+
+**Core cm2 kernel experiments (`attention_against_its_bounds`, 512 rows over 4096 / 16384 / 32768, 3090, ms):**
+- Baseline (`master`): h64 `0.83 / 3.19 / 6.48` (54%), h128 `1.17 / 3.32 / 6.24` (56%), h256 Qwen4 `1.25 / 4.61 / 9.10`
+  (38%), h512 Gemma 4 `3.27 / 13.38 / 26.84` (26%). Pipeline stats (`VULKAN_KIT_STATISTICS=1`): h64 128 regs / 0 B spill
+  / 21.3 KB smem; h128 214 regs / 0 B / 23.8 KB; h256 255 regs / 288 B / 48.9 KB; h512 255 regs / 240 B / 48.5 KB.
+- **Kept -- interior-tile fast path + precomputed `row_len[BR]` + `exp2` + `inv_cap` + V-overlapped-with-softmax on
+  aliased builds + descending-`z` longest-job-first scheduling:**
+  - Precomputing `row_len[BR]` removes per-element `(pair0 + r) / group` integer division in `mask_score`, and skipping
+    `mask_score` + `zero_masked` on fully unmasked interior tiles (`p0 + BC <= first_seen` and inside window) plus
+    `exp2` (Q pre-scaled by `LOG2E`, `store_m` multiplied by `LN2`) and precomputed `inv_cap` gave large wins on h64
+    (`0.64 / 2.35 / 4.88`, 73% of 78.4 TFLOPS peak), h128 (`0.77 / 2.66 / 5.22`, 67%), and h256 (`0.98 / 3.63 / 7.40`,
+    47%).
+  - On h512 (already at 255 regs), compiling the `interior` branch increased spills from 240 to 416 B/thread (3.27 ->
+    3.73 ms); `CM2_NO_INTERIOR` kept spills at 240 B and, with `exp2` + staging V before softmax (overlapping V loads
+    with softmax under `CM2_ALIAS_KV`), improved h512 to `3.24 / 13.21 / 26.71` ms.
+  - Descending-`z` scheduling (`pair0 = (gl_NumWorkGroups.z - 1u - gl_WorkGroupID.z) * BR`) puts the longest causal
+    rows in the first wave so the final partial wave runs short rows instead of idling SMs (saved 10-19% on 2048-token
+    causal prompts: softcap h256 1,474 -> 1,190 us, prompt h256 1,122 -> 942 us, prompt h512 3,803 -> 3,431 us).
+- **Tested and discarded:**
+  - Replacing `coopMatReduceNV(em_wide, ...)` with shared `row_l` + `coopMatPerElementNV(o, scale_o)`: hurt h128 (2.67
+    -> 3.38 ms) and h256 (3.73 -> 4.08 ms); the driver's broadcast already avoids materializing `em_wide`.
+  - `BC = 64` on h64 and h128: blew up registers (h64 128 -> 225, halving occupancy from 4 -> 2 WG/SM; h128 208 -> 248)
+    and slowed both by ~35% (h64 2.29 -> 3.21 ms, h128 2.67 -> 3.65 ms).
+  - Slicing `HS` in half (`CM2_SPLIT_H` on h256/h512): barely moved spills (h256 256 -> 224 B, h512 416 -> 400 B) and
+    slightly slowed h256 (3.73 -> 4.02 ms); the cm2 compiler already tiles the inner MMA dimensions.
+  - `coopMatReduceNV(..., add_reduce)` in place of `coopMatMulAdd(pa, ones, rowsum)`: 3-6% slower across h64/h128/h256.
+  - Non-aliased >48 KB smem on `flash_prompt_cm2_h512` (68,992 B): NVIDIA's Vulkan driver does compile and run >48 KB
+    smem, but exceeding 49,152 B cuts Ampere's 100 KB SM residency from 2 -> 1 WG/SM, slowing h512 1.72x (3.87 -> 6.65
+    ms).
+  - Double-buffering K+V on `flash_prompt_cm2_h128` (37,632 B smem, 201 regs, 1 barrier/tile): flat (~1%, 874 vs 877 us
+    bf16), confirming h128 at 50% of peak is bounded by 2 WG/SM occupancy + cm2 issue rate, not staging latency.
+
+**Layout and contiguous-KV wins (`flash_prompt_cm2` + `head_major`):**
+- Added contiguous-KV cm2 prompt builds (`flash_prompt_cm2{,_h64,_h128,_h512}`, specialized on `(CAPPED, KV_TYPE)` via
+  specialization constants 0 and 1 so staging carries zero runtime type branches). `paged_prompt_attn` dispatches one
+  single kernel directly over `(batch, heads, seq, head_size)` Q, K, V, eliminating `Tensor::zeros` x2, K/V/Q/O
+  transposes (`copy_b16`/`copy_b32`), and `paged_cache_write` (14-18% of every 2048-token prompt). On h64/h128/h256,
+  V stages row-major and loads via `gl_CooperativeMatrixLayoutRowMajor`; on h512, a 4x8 in-register transpose into
+  column-major smem (`CM2_CONTIG_V_COLMAJOR`, `CM2_V_PAD 0`) saved 408 us on bidirectional h512 (4,279 -> 3,867 us),
+  matching eager while fully fused and closing both `attn_bidirectional_d512_g4` rows in `vulkan-nvidia.gaps`.
+- Added native `head_major` Q/O layout to `paged_prefill` (cm2) and `paged_decode_reduce` (`rows` push word), so real
+  paged LLM prefill (`paged_attention.rs`, `qsa.rs`) skips both Q and O `copy_b16` transposes automatically whenever
+  Q arrives transposed from `(heads, rows, head_size)`.
+
+**Same-session speed column (3090, 2048-position prompts, us, bf16 / f16 / f32):**
+
+| row | Vulkan (`#1422` start, bf16) | Vulkan (now, bf16 / f16 / f32) | CUDA (bf16 / f16 / f32) | ratio (bf16 / f16 / f32) |
+|---|---|---|---|---|
+| sinks prompt h64 q64 kv8 (gpt-oss) | 2,905 | 626 / 607 / 652 | 673 / 904 / 1,166 | 0.93x / 0.67x / 0.56x |
+| prompt h256 q16 kv2 (Qwen4 full) | 1,481 | 942 / 934 / 1,020 | 959 / 1,211 / 1,471 | 0.98x / 0.77x / 0.69x |
+| bidirectional h256 q16 kv16 | 3,393 | 2,276 / 2,267 / 2,451 | 2,479 / 2,682 / 3,042 | 0.92x / 0.85x / 0.81x |
+| softcap prompt h256 q16 kv8 (Gemma 2) | 2,243 | 1,190 / 1,170 / 1,373 | 1,048 / 1,258 / 1,574 | 1.14x / 0.93x / 0.87x |
+| prompt h128 q32 kv8 | 1,441 | 877 / 874 / 939 | 632 / 851 / 1,113 | 1.39x / 1.03x / 0.84x |
+| prompt h512 q16 kv1 (Gemma 4 full) | 4,596 | 3,431 / 3,464 / 3,826 | 2,819 / 3,282 / 3,750 | 1.22x / 1.06x / 1.02x |
+| bidirectional h512 q8 kv8 | 3,902 | 3,867 / 3,849 / 4,642 | 3,175 / 3,375 / 3,738 | 1.22x / 1.14x / 1.24x |
+
+**Assessment:** Vulkan now beats CUDA on 3 of 7 prompt shapes in bf16 (4 of 7 in f16, 5 of 7 in f32) and sits within
+1.14x-1.39x in bf16 (1.03x-1.14x in f16) on the remaining shapes. What remains on bf16 h128 (1.39x) and h512 (1.22x)
+is the structural floor of `NV_cooperative_matrix2` (205-255 registers -> 2 WG/SM, plus ~8-14 KB driver reduction
+scratch) versus CUDA's hand-tuned PTX FlashAttention-2 with 99 KB opt-in shared memory.
