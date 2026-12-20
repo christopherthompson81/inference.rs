@@ -1,5 +1,5 @@
 use inference_tensor::nn::{Activation, Conv2d, Conv2dConfig, VarBuilder};
-use inference_tensor::{Module, Result, Tensor};
+use inference_tensor::{DType, Module, Result, Tensor};
 
 const BN_EPS: f64 = 1e-5;
 /// Below this many input channels per-tap CPU GEMMs are too thin and im2col + one GEMM wins (stem conv).
@@ -46,7 +46,7 @@ impl Depthwise {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        if let Some(act) = cpu_fused(xs.device(), self.act) {
+        if let Some(act) = cpu_fused(xs.device(), xs.dtype(), self.act) {
             return crate::cpu_direct::depthwise(
                 xs,
                 &self.w,
@@ -56,7 +56,10 @@ impl Depthwise {
                 act,
             );
         }
-        let y = if crate::has_kernels(xs.device()) {
+        let y = if xs.device().is_cuda()
+            || xs.device().is_vulkan()
+            || (crate::has_kernels(xs.device()) && xs.dtype() == DType::F32)
+        {
             crate::depthwise::depthwise_conv2d(xs, &self.w, &self.b, self.stride, self.padding)?
         } else {
             self.forward_taps(xs)?
@@ -119,12 +122,13 @@ fn activate(xs: Tensor, act: Option<Activation>) -> Result<Tensor> {
     }
 }
 
-/// `Some(act)` when the AVX2 CPU kernels can fuse this activation on this device.
+/// `Some(act)` when the AVX2 CPU kernels can fuse this activation on this device (f32 only).
 fn cpu_fused(
     dev: &inference_tensor::Device,
+    dtype: DType,
     act: Option<Activation>,
 ) -> Option<crate::cpu_direct::Act> {
-    if dev.is_cpu() && crate::cpu_direct::available() {
+    if dev.is_cpu() && dtype == DType::F32 && crate::cpu_direct::available() {
         crate::cpu_direct::Act::from_candle(act)
     } else {
         None
@@ -146,8 +150,8 @@ struct Pointwise {
 impl Pointwise {
     fn new(w: &Tensor, b: &Tensor, act: Option<Activation>) -> Result<Self> {
         let (o, c, _, _) = w.dims4()?;
-        let fused =
-            cpu_fused(w.device(), act).is_some() && o.is_multiple_of(crate::cpu_direct::OC_T);
+        let fused = cpu_fused(w.device(), w.dtype(), act).is_some()
+            && o.is_multiple_of(crate::cpu_direct::OC_T);
         Ok(Self {
             w: (!fused).then(|| w.reshape((o, c))).transpose()?,
             cpu_packed: fused
@@ -159,7 +163,10 @@ impl Pointwise {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        if let (Some(packed), Some(act)) = (&self.cpu_packed, cpu_fused(xs.device(), self.act)) {
+        if let (Some(packed), Some(act)) = (
+            &self.cpu_packed,
+            cpu_fused(xs.device(), xs.dtype(), self.act),
+        ) {
             return crate::cpu_direct::pointwise(xs, packed, &self.b, act);
         }
         let w = self
@@ -201,12 +208,14 @@ impl Dense {
         let (kernel, stride, padding) = geom;
         let (o, i, _, _) = w.dims4()?;
         let dev = w.device().clone();
-        let fused = cpu_fused(&dev, act).is_some() && o.is_multiple_of(crate::cpu_direct::OC_T);
+        let f32 = w.dtype() == DType::F32;
+        let fused =
+            cpu_fused(&dev, w.dtype(), act).is_some() && o.is_multiple_of(crate::cpu_direct::OC_T);
         let cpu_packed = fused
             .then(|| crate::cpu_direct::pack_weights(&w))
             .transpose()?;
-        let cuda_kernels = dev.is_cuda() && crate::has_kernels(&dev);
-        let needs_w2d = !fused && (cuda_kernels || (dev.is_cpu() && i < IMPLICIT_MIN_IN_C));
+        let cuda_kernels = f32 && dev.is_cuda() && crate::has_kernels(&dev);
+        let needs_w2d = !fused && (cuda_kernels || (f32 && dev.is_cpu() && i < IMPLICIT_MIN_IN_C));
         let w2d = needs_w2d
             .then(|| {
                 Tensor::cat(
@@ -215,8 +224,7 @@ impl Dense {
                 )
             })
             .transpose()?;
-        let needs_conv =
-            !fused && (!crate::has_kernels(&dev) || (dev.is_cpu() && i >= IMPLICIT_MIN_IN_C));
+        let needs_conv = !fused && !needs_w2d;
         let cfg = Conv2dConfig {
             padding,
             stride,
@@ -236,11 +244,14 @@ impl Dense {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        if let (Some(packed), Some(act)) = (&self.cpu_packed, cpu_fused(xs.device(), self.act)) {
+        if let (Some(packed), Some(act)) = (
+            &self.cpu_packed,
+            cpu_fused(xs.device(), xs.dtype(), self.act),
+        ) {
             return crate::cpu_direct::conv2d(xs, packed, &self.b, self.stride, self.padding, act);
         }
         if let Some(conv) = &self.conv {
-            let y = if xs.device().is_cpu() {
+            let y = if xs.device().is_cpu() && xs.dtype() == DType::F32 {
                 crate::cpu_conv::conv2d(xs, conv.weight(), &self.b, self.stride, self.padding)?
             } else {
                 conv.forward(xs)?

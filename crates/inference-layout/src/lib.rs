@@ -180,10 +180,15 @@ fn is_doclayout_yolo(path: &Path) -> bool {
     !path.join("config.json").exists() && doclayout_yolo::checkpoint_file(path).is_ok()
 }
 
-/// Whether this crate's custom ops can run on `dev`; everything else takes the generic tensor-op fallbacks.
+/// Whether this crate's CPU/CUDA custom ops can run on `dev`; everything else takes the generic tensor-op fallbacks.
 /// CUDA needs this crate's own `cuda` feature (candle's alone can be enabled by workspace feature unification).
 fn has_kernels(dev: &inference_tensor::Device) -> bool {
     dev.is_cpu() || (dev.is_cuda() && cfg!(feature = "cuda"))
+}
+
+/// Whether deformable-attention sampling runs in a fused kernel on `dev` (CPU, CUDA, or Vulkan).
+fn has_msda_kernel(dev: &inference_tensor::Device) -> bool {
+    has_kernels(dev) || dev.is_vulkan()
 }
 
 #[cfg(test)]

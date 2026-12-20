@@ -166,7 +166,7 @@ impl PPDocLayoutV3 {
         )?;
 
         let geom = LevelGeom::new(shapes);
-        let fallback_sampler = !crate::has_kernels(&dev);
+        let fallback_sampler = !crate::has_msda_kernel(&dev);
         if geom.total < cfg.num_queries || (fallback_sampler && geom.total > MAX_EXACT_F32_INDEX) {
             inference_tensor::bail!(
                 "input {input_hw:?} gives {} memory tokens; need {}..={MAX_EXACT_F32_INDEX}",
@@ -303,7 +303,7 @@ impl PPDocLayoutV3 {
         let enc_masks = mask_embed.matmul(&mask_feat)?;
         let init_ref = inverse_sigmoid(&crate::mask_box::mask_to_box(&enc_masks, mh, mw)?)?;
 
-        let bh_offset = if crate::has_kernels(pixel_values.device()) {
+        let bh_offset = if crate::has_msda_kernel(pixel_values.device()) {
             None
         } else {
             let bh = b * self.cfg.decoder_attention_heads;

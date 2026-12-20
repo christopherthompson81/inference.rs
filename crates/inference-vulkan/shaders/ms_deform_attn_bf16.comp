@@ -1,0 +1,5 @@
+#version 450
+// Multi-scale deformable attention over bf16 tensors (f16 under HALF_F16).
+#extension GL_GOOGLE_include_directive : require
+#define BF16
+#include "ms_deform_attn_main.glsl"
