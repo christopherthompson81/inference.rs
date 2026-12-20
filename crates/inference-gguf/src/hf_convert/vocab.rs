@@ -102,6 +102,229 @@ pub(super) fn write_auto_vocab(
     }
 }
 
+/// Qwen4Exp vocabulary: falls back to `tokenizer-compat/` when root has no `tokenizer.json`,
+/// and maps `qwen35` -> `qwen4` when `model.ignore_merges` is set.
+pub(super) fn write_qwen4_vocab(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    pre_override: Option<&str>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    let compat = dir.join("tokenizer-compat");
+    let vocab_dir =
+        if !dir.join("tokenizer.json").is_file() && compat.join("tokenizer.json").is_file() {
+            compat.as_path()
+        } else {
+            dir
+        };
+    let resolved_pre = if pre_override.is_none() && vocab_dir.join("tokenizer.json").is_file() {
+        let json = read_json(vocab_dir, "tokenizer.json")?;
+        let ignore_merges = json
+            .as_ref()
+            .and_then(|j| j.get("model"))
+            .and_then(|m| m.get("ignore_merges"))
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        if ignore_merges {
+            let tokenizer = tokenizers::Tokenizer::from_file(vocab_dir.join("tokenizer.json"))
+                .map_err(anyhow::Error::msg)?;
+            match pre_tokenizer(&tokenizer)? {
+                (_, Some("qwen35")) => Some("qwen4"),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    write_auto_vocab(vocab_dir, vocab_size, pre_override.or(resolved_pre), out)
+}
+
+const QWEN1_EXTRA_COUNT: usize = 205;
+
+fn gpt2_bytes_to_unicode() -> [char; 256] {
+    let mut table = ['\0'; 256];
+    let mut assigned = [false; 256];
+    for b in (b'!'..=b'~').chain(0xa1..=0xac).chain(0xae..=0xff) {
+        table[usize::from(b)] = char::from(b);
+        assigned[usize::from(b)] = true;
+    }
+    let mut extra = 0u32;
+    for b in 0..256usize {
+        if !assigned[b] {
+            table[b] = char::from_u32(256 + extra).expect("valid unicode scalar");
+            extra += 1;
+        }
+    }
+    table
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b == b'=' || b.is_ascii_whitespace() {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            other => anyhow::bail!("invalid base64 byte {other:#x} in tiktoken file"),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn bpe_split_once(ranks: &HashMap<Vec<u8>, usize>, token: &[u8], max_rank: usize) -> Vec<Vec<u8>> {
+    let mut parts: Vec<Vec<u8>> = token.iter().map(|&b| vec![b]).collect();
+    loop {
+        let mut best: Option<(usize, usize)> = None;
+        for i in 0..parts.len().saturating_sub(1) {
+            let mut merged = Vec::with_capacity(parts[i].len() + parts[i + 1].len());
+            merged.extend_from_slice(&parts[i]);
+            merged.extend_from_slice(&parts[i + 1]);
+            if let Some(&rank) = ranks.get(&merged)
+                && rank < max_rank
+                && best.is_none_or(|(_, best_rank)| rank < best_rank)
+            {
+                best = Some((i, rank));
+            }
+        }
+        let Some((idx, _)) = best else {
+            break;
+        };
+        let next = parts.remove(idx + 1);
+        parts[idx].extend_from_slice(&next);
+    }
+    parts
+}
+
+/// Qwen v1 vocabulary: parses `qwen.tiktoken` and reconstructs BPE merges, falling back to `tokenizer.json`.
+pub(super) fn write_qwen1_vocab(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    pre_override: Option<&str>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    let tiktoken_path = dir.join("qwen.tiktoken");
+    if !tiktoken_path.is_file() {
+        return write_auto_vocab(dir, vocab_size, pre_override, out);
+    }
+    let text = std::fs::read_to_string(&tiktoken_path).context("reading qwen.tiktoken")?;
+    let mut ordered: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut ranks: HashMap<Vec<u8>, usize> = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let b64 = parts.next().context("missing token in qwen.tiktoken")?;
+        let rank: usize = parts
+            .next()
+            .context("missing rank in qwen.tiktoken")?
+            .parse()?;
+        let raw = decode_base64(b64)?;
+        ranks.insert(raw.clone(), rank);
+        ordered.push((raw, rank));
+    }
+    let byte_encoder = gpt2_bytes_to_unicode();
+    let encode_bytes = |bytes: &[u8]| -> String {
+        bytes
+            .iter()
+            .map(|&b| byte_encoder[usize::from(b)])
+            .collect()
+    };
+
+    let base_count = ordered.len();
+    let mut special_tokens: Vec<(String, usize)> = vec![
+        ("<|endoftext|>".to_string(), base_count),
+        ("<|im_start|>".to_string(), base_count + 1),
+        ("<|im_end|>".to_string(), base_count + 2),
+    ];
+    for i in 0..QWEN1_EXTRA_COUNT {
+        special_tokens.push((format!("<|extra_{i}|>"), base_count + 3 + i));
+    }
+    let eod_id = u32::try_from(base_count)?;
+    let vocab_size = vocab_size.unwrap_or(base_count + special_tokens.len());
+
+    let mut tokens = (0..vocab_size)
+        .map(|i| format!("[PAD{i}]"))
+        .collect::<Vec<_>>();
+    let mut types = vec![TOKEN_UNUSED; vocab_size];
+    let mut merges = Vec::new();
+    for (raw, rank) in &ordered {
+        anyhow::ensure!(
+            *rank < vocab_size,
+            "qwen.tiktoken rank {rank} exceeds vocab_size {vocab_size}"
+        );
+        tokens[*rank] = encode_bytes(raw);
+        types[*rank] = TOKEN_NORMAL;
+        if raw.len() > 1 {
+            let split = bpe_split_once(&ranks, raw, *rank);
+            anyhow::ensure!(
+                split.len() == 2,
+                "expected 2 BPE halves for qwen.tiktoken rank {rank}, got {}",
+                split.len()
+            );
+            merges.push(format!(
+                "{} {}",
+                encode_bytes(&split[0]),
+                encode_bytes(&split[1])
+            ));
+        }
+    }
+    for (name, id) in special_tokens {
+        if id < vocab_size {
+            tokens[id] = name;
+            types[id] = TOKEN_CONTROL;
+        }
+    }
+
+    out.string("tokenizer.ggml.model", "gpt2");
+    out.string("tokenizer.ggml.pre", pre_override.unwrap_or("qwen2"));
+    out.set(
+        "tokenizer.ggml.tokens",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            tokens
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    out.set(
+        "tokenizer.ggml.token_type",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            types
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::I32)
+                .collect(),
+        ),
+    );
+    let tokenizer_json = read_json(dir, "tokenizer.json")?;
+    let mut special_vocab = SpecialVocab::load(dir, tokenizer_json.as_ref(), false, None)?;
+    special_vocab.merges = merges;
+    if special_vocab.ids.is_empty() {
+        special_vocab.ids.push(("bos".to_string(), eod_id));
+        special_vocab.ids.push(("eos".to_string(), eod_id));
+    }
+    if !special_vocab.ids.iter().any(|(t, _)| t == "unk") {
+        special_vocab.ids.push(("unk".to_string(), eod_id));
+    }
+    special_vocab.write(out)
+}
+
 /// CodeLlama's extra special tokens (`LlamaModel.set_vocab` when `vocab_size == 32016`; GGUFWriter only writes eot).
 pub(super) fn write_codellama_fim_tokens(out: &mut MetadataWriter) {
     out.set(
@@ -354,23 +577,37 @@ fn write_bpe_vocab_opt(
     let tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))
         .map_err(anyhow::Error::msg)
         .context("reading tokenizer.json")?;
-    let reverse = tokenizer
+    let mut reverse = tokenizer
         .get_vocab(true)
         .into_iter()
         .map(|(token, id)| (id as usize, token))
         .collect::<HashMap<_, _>>();
-    let vocab_size = vocab_size.unwrap_or(reverse.len());
-    let vocab_size = vocab_size.div_ceil(pad_multiple) * pad_multiple;
     let json = read_json(dir, "tokenizer.json")?.context("no tokenizer.json")?;
     let added = json
         .get("added_tokens")
         .and_then(Json::as_array)
         .cloned()
         .unwrap_or_default();
-    let added_by_id = added
-        .iter()
+    let mut added_by_id: HashMap<usize, Json> = added
+        .into_iter()
         .filter_map(|t| Some((usize::try_from(t.get("id")?.as_u64()?).ok()?, t)))
-        .collect::<HashMap<_, _>>();
+        .collect();
+    // transformers' AutoTokenizer overlays tokenizer_config.json's added_tokens_decoder on top of tokenizer.json.
+    if let Some(cfg) = read_json(dir, "tokenizer_config.json")?
+        && let Some(Json::Object(decoder)) = cfg.get("added_tokens_decoder")
+    {
+        for (id_str, entry) in decoder {
+            let Ok(id) = id_str.parse::<usize>() else {
+                continue;
+            };
+            if let Some(content) = entry.get("content").and_then(Json::as_str) {
+                reverse.entry(id).or_insert_with(|| content.to_string());
+            }
+            added_by_id.insert(id, entry.clone());
+        }
+    }
+    let vocab_size = vocab_size.unwrap_or(reverse.len());
+    let vocab_size = vocab_size.div_ceil(pad_multiple) * pad_multiple;
     let largest = reverse.keys().copied().max().unwrap_or(0);
     anyhow::ensure!(
         largest < vocab_size,
@@ -391,7 +628,7 @@ fn write_bpe_vocab_opt(
             continue;
         };
         let flag = |key: &str| entry.get(key).and_then(Json::as_bool).unwrap_or(false);
-        if !flag("normalized") {
+        if !flag("normalized") && tokenizer.token_to_id(&token).is_some() {
             let ids = tokenizer
                 .encode(token.as_str(), false)
                 .map_err(anyhow::Error::msg)?
@@ -1138,5 +1375,82 @@ mod tests {
         };
         assert_eq!(tokens.len(), 9);
         assert!(matches!(&tokens[8], Value::String(s) if s == "[PAD8]"));
+    }
+
+    #[test]
+    fn qwen1_tiktoken_reconstructs_bpe_merges_and_specials() {
+        let dir = tempfile::tempdir().unwrap();
+        // 'a' (0), 'b' (1), 'c' (2), "ab" (3), "abc" (4)
+        std::fs::write(
+            dir.path().join("qwen.tiktoken"),
+            "YQ== 0\nYg== 1\nYw== 2\nYWI= 3\nYWJj 4\n",
+        )
+        .unwrap();
+        let mut w = MetadataWriter::default();
+        write_qwen1_vocab(dir.path(), Some(10), None, &mut w).unwrap();
+        let map: HashMap<String, Value> = w.into_entries().into_iter().collect();
+        assert!(matches!(
+            map.get("tokenizer.ggml.pre"),
+            Some(Value::String(s)) if s == "qwen2"
+        ));
+        assert!(matches!(
+            map.get("tokenizer.ggml.bos_token_id"),
+            Some(Value::U32(5))
+        ));
+        let Some(Value::Array(merges)) = map.get("tokenizer.ggml.merges") else {
+            panic!("missing merges");
+        };
+        let merges: Vec<&str> = merges
+            .iter()
+            .map(|v| match v {
+                Value::String(s) => s.as_str(),
+                other => panic!("unexpected merge: {other:?}"),
+            })
+            .collect();
+        assert_eq!(merges, vec!["a b", "ab c"]);
+        let Some(Value::Array(tokens)) = map.get("tokenizer.ggml.tokens") else {
+            panic!("missing tokens");
+        };
+        assert!(matches!(&tokens[5], Value::String(s) if s == "<|endoftext|>"));
+        assert!(matches!(&tokens[6], Value::String(s) if s == "<|im_start|>"));
+        assert!(matches!(&tokens[7], Value::String(s) if s == "<|im_end|>"));
+        assert!(matches!(&tokens[8], Value::String(s) if s == "<|extra_0|>"));
+    }
+
+    #[test]
+    fn bpe_vocab_overlays_added_tokens_decoder_from_tokenizer_config() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            serde_json::json!({
+                "model": { "type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": [] },
+                "added_tokens": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::json!({
+                "added_tokens_decoder": {
+                    "2": {"content": "<|audio_start|>", "special": true}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut w = MetadataWriter::default();
+        write_bpe_vocab_opt(dir.path(), Some(4), 1, Some("default"), &mut w).unwrap();
+        let map: HashMap<String, Value> = w.into_entries().into_iter().collect();
+        let Some(Value::Array(tokens)) = map.get("tokenizer.ggml.tokens") else {
+            panic!("missing tokens");
+        };
+        assert!(matches!(&tokens[2], Value::String(s) if s == "<|audio_start|>"));
+        assert!(matches!(&tokens[3], Value::String(s) if s == "[PAD3]"));
+        let Some(Value::Array(types)) = map.get("tokenizer.ggml.token_type") else {
+            panic!("missing token_type");
+        };
+        assert!(matches!(types[2], Value::I32(TOKEN_CONTROL)));
+        assert!(matches!(types[3], Value::I32(TOKEN_UNUSED)));
     }
 }

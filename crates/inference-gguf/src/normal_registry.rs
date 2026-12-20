@@ -488,6 +488,7 @@ const MOE_TENSORS: &[&str] = &[
 ];
 const MLA_TENSORS: &[&str] = &[".attn_k_b.", ".attn_v_b."];
 const SSM_TENSORS: &[&str] = &[".ssm_a", ".ssm_conv1d."];
+// llama.cpp converts Qwen3.5 / Qwen3.5 MoE / Flash-Next beta and alpha as one `ssm_beta_alpha` weight, or as the two
 const QWEN35_MOE_TENSORS: &[&str] = &[
     ".ffn_gate_inp.",
     ".ffn_gate_exps.",
@@ -495,19 +496,9 @@ const QWEN35_MOE_TENSORS: &[&str] = &[
     ".ffn_down_exps.",
     ".ssm_a",
     ".ssm_conv1d.",
-    ".ssm_alpha.",
-    ".ssm_beta.",
 ];
-const QWEN35_TENSORS: &[&str] = &[".ssm_a", ".ssm_conv1d.", ".ssm_alpha.", ".ssm_beta."];
-// llama.cpp converts Flash-Next's beta and alpha as one `ssm_beta_alpha` weight, or as the two
-const QWEN4EXP_TENSORS: &[&str] = &[
-    ".ffn_gate_inp.",
-    ".ffn_gate_exps.",
-    ".ffn_up_exps.",
-    ".ffn_down_exps.",
-    ".ssm_a",
-    ".ssm_conv1d.",
-];
+const QWEN35_TENSORS: &[&str] = &[".ssm_a", ".ssm_conv1d."];
+const QWEN4EXP_TENSORS: &[&str] = QWEN35_MOE_TENSORS;
 const SHORTCONV_TENSORS: &[&str] = &[".shortconv.conv.", ".shortconv.in_proj."];
 
 const GLM_MROPE_UNSUPPORTED: &[&str] = &["{arch}.rope.dimension_sections"];

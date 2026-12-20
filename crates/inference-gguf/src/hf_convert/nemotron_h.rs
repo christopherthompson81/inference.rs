@@ -8,7 +8,9 @@ use anyhow::{Context, Result};
 use serde_json::Value as Json;
 
 use super::metadata::{DefaultValue, Hparams, MetadataWriter, count, write_sampling_metadata};
-use super::{Checkpoint, ConvertOptions, Converted, Emitted, FloatType, ValueOp, vocab};
+use super::{
+    Checkpoint, ConvertOptions, Converted, Emitted, FloatType, Part, PartOp, ValueOp, vocab,
+};
 
 const ARCHITECTURE: &str = "nemotron_h_moe";
 const QUANTIZATION_VERSION: usize = 2;
@@ -501,6 +503,7 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, layout: &Layout) -> Result<Vec
                 checkpoint,
                 source,
                 gguf.to_string(),
+                PartOp::None,
                 ValueOp::None,
                 None,
                 false,
@@ -513,6 +516,7 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, layout: &Layout) -> Result<Vec
                     checkpoint,
                     source,
                     format!("blk.{bid}.{renamed}"),
+                    PartOp::None,
                     ValueOp::None,
                     None,
                     false,
@@ -549,7 +553,8 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, layout: &Layout) -> Result<Vec
                 shape.extend(one);
                 out.push(Emitted {
                     name: format!("blk.{bid}.{gguf}.weight"),
-                    parts,
+                    parts: parts.into_iter().map(Part::plain).collect(),
+                    concat_axis1: false,
                     op: ValueOp::None,
                     shape,
                     role_f32: false,
@@ -564,7 +569,7 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, layout: &Layout) -> Result<Vec
             .with_context(|| format!("can not map tensor `{source}`"))?;
         let name = format!("blk.{bid}.{gguf}");
         let numel = checkpoint.shape(source)?.iter().product::<usize>();
-        let (op, shape) = match suffix.as_str() {
+        let (part_op, op, shape) = match suffix.as_str() {
             "mixer.conv1d.weight" => {
                 let squeezed = checkpoint
                     .shape(source)?
@@ -572,25 +577,33 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, layout: &Layout) -> Result<Vec
                     .copied()
                     .filter(|d| *d != 1)
                     .collect::<Vec<_>>();
-                (ValueOp::None, Some(squeezed))
+                (PartOp::None, ValueOp::None, Some(squeezed))
             }
-            "mixer.A_log" => (ValueOp::NegExp, Some(vec![numel, 1])),
-            "mixer.D" => (ValueOp::None, Some(vec![numel, 1])),
-            "mixer.norm.weight" => (ValueOp::None, Some(vec![groups, numel / groups])),
+            "mixer.A_log" => (PartOp::None, ValueOp::NegExp, Some(vec![numel, 1])),
+            "mixer.D" => (PartOp::None, ValueOp::None, Some(vec![numel, 1])),
+            "mixer.norm.weight" => (
+                PartOp::None,
+                ValueOp::None,
+                Some(vec![groups, numel / groups]),
+            ),
             // GraniteHybridModel sends attention blocks through LlamaModel, which permutes Q and K for rotary
             // embedding; NoPE attention scores the same either way, as both get it
             "mixer.q_proj.weight" if layout.attention(bid) => {
-                (ValueOp::RotaryPermute { heads }, None)
+                (PartOp::RotaryPermute { heads }, ValueOp::None, None)
             }
-            "mixer.k_proj.weight" if layout.attention(bid) => {
-                (ValueOp::RotaryPermute { heads: kv_heads }, None)
-            }
-            _ => (ValueOp::None, None),
+            "mixer.k_proj.weight" if layout.attention(bid) => (
+                PartOp::RotaryPermute { heads: kv_heads },
+                ValueOp::None,
+                None,
+            ),
+            _ => (PartOp::None, ValueOp::None, None),
         };
         let role = gguf.split('.').next().unwrap_or_default();
         let role_f32 =
             F32_ROLES.contains(&role) && gguf.ends_with(".weight") && source_bid == Some(bid);
-        out.push(emit(checkpoint, source, name, op, shape, role_f32)?);
+        out.push(emit(
+            checkpoint, source, name, part_op, op, shape, role_f32,
+        )?);
     }
     if let Some((bid, held)) = pending.into_iter().next() {
         anyhow::bail!(
@@ -606,6 +619,7 @@ fn emit(
     checkpoint: &Checkpoint,
     source: &str,
     name: String,
+    part_op: PartOp,
     op: ValueOp,
     shape: Option<Vec<usize>>,
     role_f32: bool,
@@ -616,7 +630,8 @@ fn emit(
     };
     Ok(Emitted {
         name,
-        parts: vec![source.to_string()],
+        parts: vec![Part::with_op(source, part_op)],
+        concat_axis1: false,
         op,
         shape,
         role_f32,

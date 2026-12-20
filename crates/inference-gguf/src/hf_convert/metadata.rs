@@ -67,6 +67,13 @@ impl MetadataWriter {
         );
     }
 
+    pub fn u64_array(&mut self, key: impl Into<String>, values: &[u64]) {
+        self.set(
+            key,
+            Value::Array(values.iter().copied().map(Value::U64).collect()),
+        );
+    }
+
     pub fn into_entries(self) -> Vec<(String, Value)> {
         self.entries
     }

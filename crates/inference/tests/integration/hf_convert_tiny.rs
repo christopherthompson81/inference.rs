@@ -529,3 +529,210 @@ async fn converted_gemma2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> 
     save_weights(dir.path(), weights)?;
     assert_converted_matches_checkpoint(dir.path(), None).await
 }
+
+// Exercises Qwen v1 (`transformer.h.*`, fused QKV `c_attn` + bias, `w1`/`w2`/`c_proj`).
+#[tokio::test]
+async fn converted_qwen1_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    let config = serde_json::json!({
+        "architectures": ["QWenLMHeadModel"],
+        "model_type": "qwen",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "num_hidden_layers": LAYERS,
+        "num_attention_heads": HEADS,
+        "kv_channels": HEAD_DIM,
+        "layer_norm_epsilon": 1e-6,
+        "rotary_emb_base": 10_000,
+        "max_position_embeddings": 1024,
+        "seq_length": 1024,
+        "tie_word_embeddings": false,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 4);
+    let mut weights = HashMap::from([
+        (
+            "transformer.wte.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        (
+            "transformer.ln_f.weight".to_string(),
+            near_one(rng, &[HIDDEN])?,
+        ),
+        ("lm_head.weight".to_string(), random(rng, &[VOCAB, HIDDEN])?),
+    ]);
+    for i in 0..LAYERS {
+        let p = format!("transformer.h.{i}");
+        weights.insert(format!("{p}.ln_1.weight"), near_one(rng, &[HIDDEN])?);
+        weights.insert(format!("{p}.ln_2.weight"), near_one(rng, &[HIDDEN])?);
+        weights.insert(
+            format!("{p}.attn.c_attn.weight"),
+            random(rng, &[3 * HIDDEN, HIDDEN])?,
+        );
+        weights.insert(format!("{p}.attn.c_attn.bias"), random(rng, &[3 * HIDDEN])?);
+        weights.insert(
+            format!("{p}.attn.c_proj.weight"),
+            random(rng, &[HIDDEN, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.w1.weight"),
+            random(rng, &[INTERMEDIATE / 2, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.w2.weight"),
+            random(rng, &[INTERMEDIATE / 2, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.c_proj.weight"),
+            random(rng, &[HIDDEN, INTERMEDIATE / 2])?,
+        );
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+}
+
+// Exercises Qwen3.5 linear-attention GDN (V-head reorder with LK=2 != LV=4, shared-input merges,
+// `-exp(A_log)`, `+1.0` shifted norms, MRoPE sections) alongside a full-attention layer.
+#[tokio::test]
+async fn converted_qwen35_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    let (lk, lv, lkd, lvd, ck, hd) = (2usize, 4usize, 8usize, 8usize, 4usize, 16usize);
+    let conv_dim = 2 * lk * lkd + lv * lvd;
+    let config = serde_json::json!({
+        "architectures": ["Qwen3_5ForCausalLM"],
+        "model_type": "qwen3_5_text",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "num_hidden_layers": 2,
+        "layer_types": ["linear_attention", "full_attention"],
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "head_dim": hd,
+        "linear_num_key_heads": lk,
+        "linear_num_value_heads": lv,
+        "linear_key_head_dim": lkd,
+        "linear_value_head_dim": lvd,
+        "linear_conv_kernel_dim": ck,
+        "full_attention_interval": 2,
+        "hidden_act": "silu",
+        "max_position_embeddings": 1024,
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": {
+            "rope_type": "default",
+            "rope_theta": 10_000_000.0,
+            "partial_rotary_factor": 0.5,
+            "mrope_section": [2, 1, 1],
+            "mrope_interleaved": true
+        },
+        "tie_word_embeddings": false,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 5);
+    let mut weights = HashMap::from([
+        (
+            "model.embed_tokens.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        ("model.norm.weight".to_string(), random(rng, &[HIDDEN])?),
+        ("lm_head.weight".to_string(), random(rng, &[VOCAB, HIDDEN])?),
+        // Layer 0: linear_attention (GDN)
+        (
+            "model.layers.0.input_layernorm.weight".to_string(),
+            random(rng, &[HIDDEN])?,
+        ),
+        (
+            "model.layers.0.post_attention_layernorm.weight".to_string(),
+            random(rng, &[HIDDEN])?,
+        ),
+        (
+            "model.layers.0.linear_attn.A_log".to_string(),
+            random(rng, &[lv])?,
+        ),
+        (
+            "model.layers.0.linear_attn.conv1d.weight".to_string(),
+            random(rng, &[conv_dim, 1, ck])?,
+        ),
+        (
+            "model.layers.0.linear_attn.dt_bias".to_string(),
+            random(rng, &[lv])?,
+        ),
+        (
+            "model.layers.0.linear_attn.in_proj_qkv.weight".to_string(),
+            random(rng, &[conv_dim, HIDDEN])?,
+        ),
+        (
+            "model.layers.0.linear_attn.in_proj_z.weight".to_string(),
+            random(rng, &[lv * lvd, HIDDEN])?,
+        ),
+        (
+            "model.layers.0.linear_attn.in_proj_a.weight".to_string(),
+            random(rng, &[lv, HIDDEN])?,
+        ),
+        (
+            "model.layers.0.linear_attn.in_proj_b.weight".to_string(),
+            random(rng, &[lv, HIDDEN])?,
+        ),
+        (
+            "model.layers.0.linear_attn.norm.weight".to_string(),
+            near_one(rng, &[lvd])?,
+        ),
+        (
+            "model.layers.0.linear_attn.out_proj.weight".to_string(),
+            random(rng, &[HIDDEN, lv * lvd])?,
+        ),
+        // Layer 1: full_attention (gated Q + Q/K norms)
+        (
+            "model.layers.1.input_layernorm.weight".to_string(),
+            random(rng, &[HIDDEN])?,
+        ),
+        (
+            "model.layers.1.post_attention_layernorm.weight".to_string(),
+            random(rng, &[HIDDEN])?,
+        ),
+        (
+            "model.layers.1.self_attn.q_proj.weight".to_string(),
+            random(rng, &[HEADS * hd * 2, HIDDEN])?,
+        ),
+        (
+            "model.layers.1.self_attn.k_proj.weight".to_string(),
+            random(rng, &[KV_HEADS * hd, HIDDEN])?,
+        ),
+        (
+            "model.layers.1.self_attn.v_proj.weight".to_string(),
+            random(rng, &[KV_HEADS * hd, HIDDEN])?,
+        ),
+        (
+            "model.layers.1.self_attn.o_proj.weight".to_string(),
+            random(rng, &[HIDDEN, HEADS * hd])?,
+        ),
+        (
+            "model.layers.1.self_attn.q_norm.weight".to_string(),
+            random(rng, &[hd])?,
+        ),
+        (
+            "model.layers.1.self_attn.k_norm.weight".to_string(),
+            random(rng, &[hd])?,
+        ),
+    ]);
+    for i in 0..2 {
+        let p = format!("model.layers.{i}");
+        weights.insert(
+            format!("{p}.mlp.gate_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.up_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.down_proj.weight"),
+            random(rng, &[HIDDEN, INTERMEDIATE])?,
+        );
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+}
