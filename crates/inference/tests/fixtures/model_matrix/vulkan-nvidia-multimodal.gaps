@@ -23,7 +23,6 @@ exaone4_5_vl f16 cpu:const_set,copy2d,copy_strided_src,to_dtype widened:convert_
 paddleocr_vl f32 cpu:to_dtype
 paddleocr_vl bf16 cpu:to_dtype widened:convert_bf16
 paddleocr_vl f16 cpu:to_dtype widened:convert_f16,widen_f16
-deepseek_ocr f32 cpu:reduce_op
 deepseek_ocr bf16 widened:convert_bf16
 deepseek_ocr f16 widened:convert_f16,convert_half_f16,widen_f16
 granite4_vision f32 cpu:const_set,reduce_op,to_dtype
@@ -32,7 +31,7 @@ granite4_vision f16 cpu:const_set,reduce_op,to_dtype widened:convert_f16,convert
 llava15 f32 cpu:cmp,const_set,copy2d,index_select,maximum,minimum,nonzero,to_dtype
 llava15 bf16 cpu:cmp,const_set,copy2d,index_select,maximum,minimum,nonzero,to_dtype
 llava15 f16 cpu:cmp,const_set,copy2d,index_select,maximum,minimum,nonzero,to_dtype widened:convert_f16,convert_half_f16,widen_f16
-llava_next f32 cpu:cmp,const_set,copy2d,index_select,maximum,minimum,nonzero,reduce_op,to_dtype
+llava_next f32 cpu:cmp,const_set,copy2d,index_select,maximum,minimum,nonzero,to_dtype
 llava_next bf16 cpu:cmp,const_set,copy2d,index_select,maximum,minimum,nonzero,to_dtype
 llava_next f16 cpu:cmp,const_set,copy2d,index_select,maximum,minimum,nonzero,to_dtype widened:convert_f16,convert_half_f16,widen_f16
 muse_glimmer f32 cpu:const_set,copy2d,copy_strided_src
@@ -44,7 +43,6 @@ qwen2_audio bf16 widened:convert_bf16
 qwen2_audio f16 widened:convert_f16,widen_f16
 audio_flamingo3 bf16 widened:convert_bf16
 audio_flamingo3 f16 widened:convert_f16,widen_f16
-glm_asr f32 cpu:reduce_op
 glm_asr bf16 widened:convert_bf16
 glm_asr f16 widened:convert_f16,convert_half_f16,widen_f16
 ultravox bf16 widened:convert_bf16
