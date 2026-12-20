@@ -84,6 +84,8 @@ pub struct LayerCtx<'a, A> {
     pub layer_idx: usize,
     pub loading_isq: bool,
     pub comm: &'a Arc<inference_quant::Comm>,
+    /// Per-model shared DSA selection state connecting `"full"` and `"shared"` indexer layers.
+    pub dsa_shared: Option<&'a Arc<crate::dsa::DsaSharedState>>,
 }
 
 /// How a family's attention is built; it runs as the shared decoder's [`LayerAttention`].
@@ -256,6 +258,7 @@ impl Moe {
             layer_idx,
             loading_isq,
             comm,
+            ..
         } = *ctx;
         let spec = cfg.moe_spec();
         let n_routed_experts = spec.n_routed_experts;
@@ -361,6 +364,7 @@ struct FamilyLayers<'a, T: FamilyAttention> {
     cfg: &'a FamilyConfig<T::Config>,
     ropes: HashMap<DeviceLocation, Arc<T::Rope>>,
     real_device: Device,
+    dsa_shared: Arc<crate::dsa::DsaSharedState>,
 }
 
 impl<T: FamilyAttention> LayerBuilder for FamilyLayers<'_, T> {
@@ -375,6 +379,7 @@ impl<T: FamilyAttention> LayerBuilder for FamilyLayers<'_, T> {
             layer_idx: load.layer_idx,
             loading_isq: load.loading_isq,
             comm: load.comm,
+            dsa_shared: Some(&self.dsa_shared),
         };
         let rotary_emb = self
             .ropes
@@ -466,6 +471,7 @@ pub fn new_family_model<T: FamilyAttention>(
                 cfg,
                 ropes,
                 real_device: real_device.clone(),
+                dsa_shared: Arc::new(crate::dsa::DsaSharedState::default()),
             })
         },
     )?;

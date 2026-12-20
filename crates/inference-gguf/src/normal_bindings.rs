@@ -1045,7 +1045,8 @@ fn bind_composite_tensors(
             NormalLoaderType::DeepSeekV2
             | NormalLoaderType::DeepSeekV3
             | NormalLoaderType::DeepSeekV32
-            | NormalLoaderType::GLM4MoeLite => {
+            | NormalLoaderType::GLM4MoeLite
+            | NormalLoaderType::GlmMoeDsa => {
                 bind_deepseek_kv_b(archive, layer, bindings)?;
             }
             NormalLoaderType::Qwen3Next => bind_qwen3_next(archive, architecture, layer, bindings)?,

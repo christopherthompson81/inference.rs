@@ -173,7 +173,9 @@ impl Config {
                 softmax_scale: mla_softmax_scale(q_head_dim, None),
                 rope_theta: self.rope_theta,
                 rope_scaling: None,
+                qk_norm_eps: None,
                 dsa: None,
+                dsa_full_layers: Vec::new(),
                 label: "Kimi-Linear",
             },
         }
@@ -272,6 +274,7 @@ impl Model {
                 layer_idx,
                 loading_isq,
                 comm: &comm,
+                dsa_shared: None,
             };
             let norm = |name: &str| {
                 RmsNorm::new(

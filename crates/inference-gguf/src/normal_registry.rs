@@ -2,8 +2,8 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 59;
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 52;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 60;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 53;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -28,6 +28,7 @@ pub enum CanonicalGgufArchitecture {
     DeepSeek32,
     Glm4,
     Glm4Moe,
+    GlmDsa,
     SmolLm3,
     Granite,
     GraniteMoe,
@@ -85,6 +86,7 @@ impl CanonicalGgufArchitecture {
             Self::DeepSeek32 => "deepseek32",
             Self::Glm4 => "glm4",
             Self::Glm4Moe => "glm4moe",
+            Self::GlmDsa => "glm-dsa",
             Self::SmolLm3 => "smollm3",
             Self::Granite => "granite",
             Self::GraniteMoe => "granitemoe",
@@ -152,6 +154,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "deepseek32" => Ok(Self::DeepSeek32),
             "glm4" => Ok(Self::Glm4),
             "glm4moe" => Ok(Self::Glm4Moe),
+            "glm-dsa" => Ok(Self::GlmDsa),
             "smollm3" => Ok(Self::SmolLm3),
             "granite" => Ok(Self::Granite),
             "granitemoe" => Ok(Self::GraniteMoe),
@@ -551,6 +554,7 @@ const DEEPSEEK2_LOADERS: &[NormalLoaderType] = &[
 const DEEPSEEK32_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::DeepSeekV32];
 const GLM4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GLM4];
 const GLM4_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GLM4Moe];
+const GLM_DSA_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GlmMoeDsa];
 const SMOLLM3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::SmolLm3];
 const GRANITE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Granite];
 const GRANITE_MOE_LOADERS: &[NormalLoaderType] = &[
@@ -770,6 +774,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         required_metadata: MOE_METADATA,
         required_tensors: MOE_TENSORS,
         unsupported_metadata: GLM_MROPE_UNSUPPORTED,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::GlmDsa,
+        compatible_loaders: GLM_DSA_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: DSA_METADATA,
+        required_tensors: DSA_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
         architecture: CanonicalGgufArchitecture::SmolLm3,
@@ -1158,6 +1170,15 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
         layouts: &[
             GgufLayout::Direct,
             GgufLayout::FusedGateUp,
+            GgufLayout::StackedExperts,
+        ],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::GlmMoeDsa,
+        architectures: &[CanonicalGgufArchitecture::GlmDsa],
+        layouts: &[
+            GgufLayout::Direct,
+            GgufLayout::SplitMlaKvB,
             GgufLayout::StackedExperts,
         ],
     },
@@ -1889,6 +1910,7 @@ mod tests {
             CanonicalGgufArchitecture::DeepSeek2,
             CanonicalGgufArchitecture::DeepSeek32,
             CanonicalGgufArchitecture::Glm4,
+            CanonicalGgufArchitecture::GlmDsa,
             CanonicalGgufArchitecture::SmolLm3,
             CanonicalGgufArchitecture::Granite,
             CanonicalGgufArchitecture::GraniteMoe,
@@ -1917,6 +1939,7 @@ mod tests {
             (NormalLoaderType::DeepSeekV3, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::DeepSeekV32, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::GLM4MoeLite, GgufLayout::SplitMlaKvB),
+            (NormalLoaderType::GlmMoeDsa, GgufLayout::SplitMlaKvB),
             (
                 NormalLoaderType::GraniteMoeHybrid,
                 GgufLayout::GraniteSplitGateUp,

@@ -128,6 +128,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_glm4_moe,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::GlmMoeDsa,
+        build: build_glm_moe_dsa,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Qwen,
         build: build_qwen1,
     },
@@ -1645,6 +1649,89 @@ fn build_deepseek_v32(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue>
         "index_topk".into(),
         json!(metadata.required_usize("attention.indexer.top_k")?),
     );
+    Ok(JsonValue::Object(config))
+}
+
+fn build_glm_moe_dsa(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let mut config = deepseek_core_json(metadata, true)?;
+    let num_layers = transformer_block_count(metadata)?;
+    let ctx_len = metadata.required_usize("context_length")?;
+    config.insert(
+        "n_shared_experts".into(),
+        json!(metadata.required_usize("expert_shared_count")?),
+    );
+    config.insert(
+        "n_routed_experts".into(),
+        json!(metadata.required_usize("expert_count")?),
+    );
+    config.insert(
+        "num_experts_per_tok".into(),
+        json!(metadata.required_usize("expert_used_count")?),
+    );
+    config.insert(
+        "norm_topk_prob".into(),
+        json!(
+            metadata
+                .optional_bool("expert_weights_norm")?
+                .unwrap_or(true)
+        ),
+    );
+    config.insert(
+        "index_n_heads".into(),
+        json!(metadata.required_usize("attention.indexer.head_count")?),
+    );
+    config.insert(
+        "index_head_dim".into(),
+        json!(metadata.required_usize("attention.indexer.key_length")?),
+    );
+    config.insert(
+        "index_topk".into(),
+        json!(metadata.required_usize("attention.indexer.top_k")?),
+    );
+
+    let indexer_types: Vec<&str> = match metadata
+        .metadata
+        .get(&metadata.key("attention.indexer.types"))
+    {
+        Some(GgufValue::Array(items)) => items
+            .iter()
+            .take(num_layers)
+            .map(|item| match item {
+                GgufValue::Bool(b) => Ok(if *b { "full" } else { "shared" }),
+                GgufValue::U32(n) => Ok(if *n != 0 { "full" } else { "shared" }),
+                GgufValue::I32(n) => Ok(if *n != 0 { "full" } else { "shared" }),
+                GgufValue::U8(n) => Ok(if *n != 0 { "full" } else { "shared" }),
+                other => Err(NormalConfigSynthesisError::new(format!(
+                    "unsupported `{}` array element: {other:?}",
+                    metadata.key("attention.indexer.types")
+                ))),
+            })
+            .collect::<SynthesisResult<Vec<_>>>()?,
+        Some(other) => {
+            return Err(NormalConfigSynthesisError::new(format!(
+                "`{}` must be an array, got {other:?}",
+                metadata.key("attention.indexer.types")
+            )));
+        }
+        None => {
+            // Match llama.cpp glm-dsa.cpp: pre-5.2 (< 1M ctx) uses full indexers on every layer;
+            // GLM-5.2+ (>= 1M ctx) defaults to full on layers 0, 1, 2, 6, 10, ... and shared elsewhere.
+            if ctx_len < 1_048_576 {
+                vec!["full"; num_layers]
+            } else {
+                (0..num_layers)
+                    .map(|i| {
+                        if i < 3 || (i - 2).is_multiple_of(4) {
+                            "full"
+                        } else {
+                            "shared"
+                        }
+                    })
+                    .collect()
+            }
+        }
+    };
+    config.insert("indexer_types".into(), json!(indexer_types));
     Ok(JsonValue::Object(config))
 }
 
@@ -4006,9 +4093,9 @@ mod tests {
         pub use inference_models_gemma::{gemma, gemma2};
         pub use inference_models_llama::{llama, mistral, mixtral, smollm3};
         pub use inference_models_other::{
-            deepseek, ernie4_5, exaone, exaone_moe, exaone4, falcon_h1, glm4, glm4_moe,
-            glm4_moe_lite, gpt_oss, granite, hunyuan_v1_dense, hunyuan_v1_moe, inkling2, jamba,
-            kimi_linear, lfm2, mamba, mamba2, nemotron_h, olmo, rwkv_hybrid, rwkv6, rwkv7,
+            deepseek, ernie4_5, exaone, exaone_moe, exaone4, falcon_h1, glm_moe_dsa, glm4,
+            glm4_moe, glm4_moe_lite, gpt_oss, granite, hunyuan_v1_dense, hunyuan_v1_moe, inkling2,
+            jamba, kimi_linear, lfm2, mamba, mamba2, nemotron_h, olmo, rwkv_hybrid, rwkv6, rwkv7,
             seed_oss, starcoder2,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
@@ -4090,6 +4177,7 @@ mod tests {
                 | NormalLoaderType::KimiLinear
                 | NormalLoaderType::GLM4MoeLite
                 | NormalLoaderType::GLM4Moe
+                | NormalLoaderType::GlmMoeDsa
                 | NormalLoaderType::Qwen2Moe
                 | NormalLoaderType::Qwen3Moe
                 | NormalLoaderType::GptOss
@@ -4202,6 +4290,7 @@ mod tests {
                 | NormalLoaderType::DeepSeekV3
                 | NormalLoaderType::DeepSeekV32
                 | NormalLoaderType::GLM4MoeLite
+                | NormalLoaderType::GlmMoeDsa
                 | NormalLoaderType::KimiLinear
         ) {
             insert_u32(&mut metadata, architecture, "rope.dimension_count", 32);
@@ -4219,7 +4308,10 @@ mod tests {
                     .into_iter()
                     .map(str::to_string),
             );
-            if matches!(loader, NormalLoaderType::DeepSeekV32) {
+            if matches!(
+                loader,
+                NormalLoaderType::DeepSeekV32 | NormalLoaderType::GlmMoeDsa
+            ) {
                 insert_u32(
                     &mut metadata,
                     architecture,
@@ -4524,6 +4616,11 @@ mod tests {
             NormalLoaderType::GLM4Moe => {
                 assert_deserializes(loader, config, models::glm4_moe::Glm4MoeConfig::from_json)
             }
+            NormalLoaderType::GlmMoeDsa => assert_deserializes(
+                loader,
+                config,
+                models::glm_moe_dsa::GlmMoeDsaConfig::from_json,
+            ),
             NormalLoaderType::Qwen => {
                 assert_deserializes(loader, config, models::qwen1::Config::from_json)
             }

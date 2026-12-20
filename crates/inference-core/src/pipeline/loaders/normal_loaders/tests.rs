@@ -385,6 +385,18 @@ fn native_gguf_adapter_isq_namespace_matrix() -> Result<()> {
             ],
         },
         NativeIsqNamespaceCase {
+            name: "GLM-MoE-DSA",
+            loader: Box::new(GlmMoeDsaLoader),
+            config: &glm4_moe_config,
+            paths: &[
+                "model.layers.0.self_attn.v_b_proj.weight",
+                "model.layers.0.self_attn.indexer.wq_b.weight",
+                "model.layers.0.self_attn.indexer.wk.weight",
+                "model.layers.0.self_attn.indexer.weights_proj.weight",
+                "model.layers.0.mlp.experts.gate_proj.weight",
+            ],
+        },
+        NativeIsqNamespaceCase {
             name: "GLM4 MoE",
             loader: Box::new(GLM4MoeLoader),
             config: &glm4_moe_config,
@@ -619,6 +631,13 @@ fn normal_moe_loaders_match_canonical_expert_stacks() -> Result<()> {
             projections: FUSED_EXPERT_PROJECTIONS,
         },
         ExpertIsqCase {
+            name: "GlmMoeDsaLoader",
+            loader: Box::new(GlmMoeDsaLoader),
+            config: &glm4_config,
+            prefix: "model.layers.0.mlp.experts",
+            projections: FUSED_EXPERT_PROJECTIONS,
+        },
+        ExpertIsqCase {
             name: "GLM4MoeLoader",
             loader: Box::new(GLM4MoeLoader),
             config: &glm4_config,
@@ -747,6 +766,11 @@ fn native_gguf_isq_predicates_match_model_linear_sites() -> Result<()> {
             &GLM4MoeLiteLoader as &dyn IsqModelLoader,
             glm4_config.as_str(),
         ),
+        (
+            "GlmMoeDsaLoader",
+            &GlmMoeDsaLoader as &dyn IsqModelLoader,
+            glm4_config.as_str(),
+        ),
     ] {
         assert_default_isq_paths(
             name,
@@ -844,6 +868,7 @@ fn native_gguf_moqe_predicates_exclude_the_shared_trunk() -> Result<()> {
             "GLM4MoeLiteLoader",
             &GLM4MoeLiteLoader as &dyn IsqModelLoader,
         ),
+        ("GlmMoeDsaLoader", &GlmMoeDsaLoader as &dyn IsqModelLoader),
         ("GLM4MoeLoader", &GLM4MoeLoader as &dyn IsqModelLoader),
         (
             "Ernie4_5MoeLoader",
@@ -922,7 +947,7 @@ fn native_gguf_moqe_predicates_exclude_the_shared_trunk() -> Result<()> {
 
 #[test]
 fn concrete_normal_loaders_scope_promoted_isq_tensors() {
-    let loaders: [(&str, &dyn IsqModelLoader); 30] = [
+    let loaders: [(&str, &dyn IsqModelLoader); 31] = [
         ("MistralLoader", &MistralLoader),
         ("GemmaLoader", &GemmaLoader),
         ("LlamaLoader", &LlamaLoader),
@@ -945,6 +970,7 @@ fn concrete_normal_loaders_scope_promoted_isq_tensors() {
         ("GLM4Loader", &GLM4Loader),
         ("GLM4MoeLiteLoader", &GLM4MoeLiteLoader),
         ("GLM4MoeLoader", &GLM4MoeLoader),
+        ("GlmMoeDsaLoader", &GlmMoeDsaLoader),
         ("Qwen3MoELoader", &Qwen3MoELoader),
         ("SmolLm3Loader", &SmolLm3Loader),
         ("GraniteMoeHybridLoader", &GraniteMoeHybridLoader),

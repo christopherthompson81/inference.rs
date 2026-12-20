@@ -37,10 +37,10 @@ pub struct DsaConfig {
 }
 
 impl DsaConfig {
-    /// Geometry of the auxiliary paged KV layers holding each layer's rotated indexer keys.
-    pub fn auxiliary_paged_layers(&self, num_layers: usize) -> AuxiliaryPagedLayers {
+    /// Geometry of the auxiliary paged KV layers holding each full DSA layer's rotated indexer keys.
+    pub fn auxiliary_paged_layers(&self, num_full_layers: usize) -> AuxiliaryPagedLayers {
         AuxiliaryPagedLayers {
-            count: num_layers,
+            count: num_full_layers,
             num_attn_heads: 1,
             num_kv_heads: 1,
             head_dim: self.index_head_dim,
@@ -49,6 +49,45 @@ impl DsaConfig {
             gathers_kept_cells: false,
             pooled_ratio: 0,
         }
+    }
+}
+
+/// Top-k selection produced by a `"full"` DSA layer and reused by subsequent `"shared"` DSA layers.
+#[derive(Clone)]
+pub enum DsaSharedSelection {
+    /// Every sequence in the step fits inside `index_topk`; shared layers take the dense fast path.
+    Dense,
+    /// Non-paged or uncached additive sparse+causal mask `[bs, 1, seq_len, total_len]`.
+    AdditiveMask(Tensor),
+    /// Paged per-sequence logical top-k indices (`[cur_len, K]` `U32`), one entry per batch item.
+    PagedTopk(Vec<Option<Tensor>>),
+}
+
+/// Per-model slot passing the most recent `"full"` DSA layer's selection to `"shared"` layers.
+#[derive(Default)]
+pub struct DsaSharedState {
+    inner: Mutex<Option<DsaSharedSelection>>,
+}
+
+impl DsaSharedState {
+    pub fn set(&self, selection: DsaSharedSelection) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(selection);
+    }
+
+    pub fn get(&self) -> Result<DsaSharedSelection> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clone().ok_or_else(|| {
+            inference_tensor::Error::msg(
+                "shared DSA layer requires top-k indices from a preceding full indexer layer",
+            )
+        })
     }
 }
 
@@ -530,6 +569,39 @@ impl DsaIndexer {
         }
     }
 
+    /// Selects per-sequence logical top-k key indices (`[cur_len, K]` `U32`) for a paged DSA step,
+    /// gathering historical indexer keys from the auxiliary paged layer when `cached_len > 0`.
+    pub fn select_topk_paged(
+        &self,
+        step: &DsaStepInputs,
+        aux_key_cache: &Tensor,
+        aux_value_cache: &Tensor,
+        batch: &DsaPagedBatch,
+    ) -> Result<Vec<Option<Tensor>>> {
+        let bs = batch.cur_lens.len();
+        let mut topk_per_seq = Vec::with_capacity(bs);
+        for b in 0..bs {
+            let cur_len = batch.cur_lens[b];
+            let cached_len = batch.cached_lens[b];
+            let total_len = cached_len + cur_len;
+            if cur_len == 0 {
+                topk_per_seq.push(None);
+                continue;
+            }
+            let q_idx_b = step.q.i((b, 0..cur_len))?;
+            let w_idx_b = step.weights.i((b, 0..cur_len))?;
+            let k_idx_seq = if cached_len == 0 {
+                step.k.i((b, 0..cur_len))?
+            } else {
+                self.gather_paged_indexer_keys(aux_key_cache, aux_value_cache, batch, b, total_len)?
+            };
+            topk_per_seq.push(Some(
+                self.select_topk_seq(&q_idx_b, &k_idx_seq, &w_idx_b, cached_len)?,
+            ));
+        }
+        Ok(topk_per_seq)
+    }
+
     /// Runs sparse absorbed-MLA attention over the MLA paged cache (`[blocks, block_size, kv_lora_rank]`
     /// and `[blocks, block_size, qk_rope_head_dim]`), writing the current step's `(ckv, k_pe)` first.
     /// Returns `[bs, num_heads, seq_len, v_head_dim]`.
@@ -553,132 +625,23 @@ impl DsaIndexer {
         v_head_dim: usize,
         softmax_scale: f32,
     ) -> Result<Tensor> {
-        let (bs, num_heads, seq_len, _) = q_nope.dims4()?;
-        let kv_lora_rank = ckv.dim(2)?;
-        let kpe_dim = k_pe.dim(3)?;
-        let dtype = q_nope.dtype();
-        let device = q_nope.device();
-
-        #[cfg(all(feature = "cuda", target_family = "unix"))]
-        {
-            let slot_mapping = input_metadata
-                .slot_mappings
-                .get(&device.location())
-                .ok_or_else(|| {
-                    inference_tensor::Error::msg("DSA MLA write missing slot_mapping")
-                })?;
-            let slot_mapping = if slot_mapping.dims().len() > 1 {
-                slot_mapping.flatten(0, slot_mapping.dims().len())?
-            } else {
-                slot_mapping.clone()
-            };
-            let ckv_flat = ckv.contiguous()?.reshape((bs * seq_len, kv_lora_rank))?;
-            let k_pe_flat = k_pe
-                .squeeze(1)?
-                .contiguous()?
-                .reshape((bs * seq_len, kpe_dim))?;
-            inference_paged_attn::concat_and_cache_mla(
-                &ckv_flat,
-                &k_pe_flat,
-                key_cache,
-                value_cache,
-                &slot_mapping,
-            )?;
-        }
-        #[cfg(not(all(feature = "cuda", target_family = "unix")))]
-        let _ = input_metadata;
-
-        let (q_nope_abs, w_uv_t) = if kv_b_proj.is_split() {
-            (kv_b_proj.project_query(q_nope)?, None)
-        } else {
-            let fused = kv_b_proj
-                .fused_layer()
-                .ok_or_else(|| inference_tensor::Error::msg("MLA kv_b_proj layer missing"))?;
-            let (w_uk, w_uv_t) = mla_weights.get_or_compute(
-                fused.as_ref(),
-                device,
-                num_heads,
-                kv_lora_rank,
-                qk_nope_head_dim,
-                v_head_dim,
-            )?;
-            let q_abs = q_nope
-                .contiguous()?
-                .broadcast_matmul(&w_uk.to_dtype(dtype)?.unsqueeze(0)?)?;
-            (q_abs, Some(w_uv_t.to_dtype(dtype)?.unsqueeze(0)?))
-        };
-        let q_absorbed = Tensor::cat(&[&q_nope_abs, q_pe], D::Minus1)?;
-
-        let project_v = |latent: &Tensor| -> Result<Tensor> {
-            match &w_uv_t {
-                Some(w_uv_t) => latent.contiguous()?.broadcast_matmul(w_uv_t),
-                None => kv_b_proj.project_value(latent),
-            }
-        };
-
-        let (num_blocks, block_size, _) = key_cache.dims3()?;
-        let key_cache_flat = key_cache.reshape((num_blocks * block_size, kv_lora_rank))?;
-        let val_cache_flat = value_cache.reshape((num_blocks * block_size, kpe_dim))?;
-
-        let mut seq_outputs = Vec::with_capacity(bs);
-        for b in 0..bs {
-            let cur_len = batch.cur_lens[b];
-            let cached_len = batch.cached_lens[b];
-            let total_len = cached_len + cur_len;
-            if cur_len == 0 {
-                let z = Tensor::zeros((1, num_heads, seq_len, kv_lora_rank), dtype, device)?;
-                seq_outputs.push(project_v(&z)?);
-                continue;
-            }
-
-            let q_idx_b = step.q.i((b, 0..cur_len))?;
-            let w_idx_b = step.weights.i((b, 0..cur_len))?;
-            let (k_idx_seq, cells_t) = if cached_len == 0 {
-                (step.k.i((b, 0..cur_len))?, None)
-            } else {
-                let k_seq = self.gather_paged_indexer_keys(
-                    aux_key_cache,
-                    aux_value_cache,
-                    batch,
-                    b,
-                    total_len,
-                )?;
-                let cells = batch.seq_cells(b, total_len)?;
-                let cells_t =
-                    Tensor::from_vec(cells, (total_len,), &Device::Cpu)?.to_device(device)?;
-                (k_seq, Some(cells_t))
-            };
-
-            let topk_b = self.select_topk_seq(&q_idx_b, &k_idx_seq, &w_idx_b, cached_len)?;
-            let q_b = q_absorbed.i((b, .., 0..cur_len, ..))?;
-
-            let (ckv_src, kpe_src) = if cached_len == 0 {
-                (
-                    ckv.i((b, 0..cur_len))?.contiguous()?,
-                    k_pe.i((b, 0, 0..cur_len))?.contiguous()?,
-                )
-            } else {
-                (key_cache_flat.clone(), val_cache_flat.clone())
-            };
-
-            let out_latent = sparse_mla_attend_seq(
-                &q_b,
-                &ckv_src,
-                &kpe_src,
-                &topk_b,
-                cells_t.as_ref(),
-                cached_len,
-                softmax_scale,
-            )?;
-            let out_latent = pad_seq_output(out_latent, seq_len)?;
-            seq_outputs.push(project_v(&out_latent.unsqueeze(0)?)?);
-        }
-
-        if seq_outputs.len() == 1 {
-            Ok(seq_outputs.pop().unwrap())
-        } else {
-            Tensor::cat(&seq_outputs, 0)
-        }
+        let topk_per_seq = self.select_topk_paged(step, aux_key_cache, aux_value_cache, batch)?;
+        sparse_mla_paged_attend(
+            q_nope,
+            q_pe,
+            ckv,
+            k_pe,
+            &topk_per_seq,
+            key_cache,
+            value_cache,
+            input_metadata,
+            batch,
+            mla_weights,
+            kv_b_proj,
+            qk_nope_head_dim,
+            v_head_dim,
+            softmax_scale,
+        )
     }
 
     /// Runs sparse attention over a Standard/HND paged KV cache (Vulkan, CPU, Metal, or `INFERENCE_RS_NO_MLA=1`)
@@ -698,74 +661,237 @@ impl DsaIndexer {
         v_head_dim: usize,
         softmax_scale: f32,
     ) -> Result<Tensor> {
-        let (bs, num_heads, seq_len, _) = q.dims4()?;
-        let dtype = q.dtype();
-        let device = q.device();
+        let topk_per_seq = self.select_topk_paged(step, aux_key_cache, aux_value_cache, batch)?;
+        sparse_standard_paged_attend(
+            q,
+            k,
+            v,
+            &topk_per_seq,
+            key_cache,
+            value_cache,
+            batch,
+            v_head_dim,
+            softmax_scale,
+        )
+    }
+}
 
-        let mut seq_outputs = Vec::with_capacity(bs);
-        for b in 0..bs {
-            let cur_len = batch.cur_lens[b];
-            let cached_len = batch.cached_lens[b];
-            let total_len = cached_len + cur_len;
-            if cur_len == 0 {
-                seq_outputs.push(Tensor::zeros(
-                    (1, num_heads, seq_len, v_head_dim),
-                    dtype,
-                    device,
-                )?);
-                continue;
-            }
+/// Runs sparse absorbed-MLA attention over the MLA paged cache using pre-selected `topk_per_seq`
+/// (computed by this layer's indexer or reused from a preceding `"full"` DSA layer).
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_mla_paged_attend(
+    q_nope: &Tensor,
+    q_pe: &Tensor,
+    ckv: &Tensor,
+    k_pe: &Tensor,
+    topk_per_seq: &[Option<Tensor>],
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    input_metadata: &PagedAttentionInputMetadata,
+    batch: &DsaPagedBatch,
+    mla_weights: &MlaWeights,
+    kv_b_proj: &MlaKvBProjection,
+    qk_nope_head_dim: usize,
+    v_head_dim: usize,
+    softmax_scale: f32,
+) -> Result<Tensor> {
+    let (bs, num_heads, seq_len, _) = q_nope.dims4()?;
+    let kv_lora_rank = ckv.dim(2)?;
+    let kpe_dim = k_pe.dim(3)?;
+    let dtype = q_nope.dtype();
+    let device = q_nope.device();
 
-            let q_idx_b = step.q.i((b, 0..cur_len))?;
-            let w_idx_b = step.weights.i((b, 0..cur_len))?;
-            let (k_idx_seq, k_seq_thd, v_seq_thd) = if cached_len == 0 {
-                (
-                    step.k.i((b, 0..cur_len))?,
-                    k.i((b, .., 0..cur_len, ..))?
-                        .transpose(0, 1)?
-                        .contiguous()?,
-                    v.i((b, .., 0..cur_len, ..))?
-                        .transpose(0, 1)?
-                        .contiguous()?,
-                )
-            } else {
-                let k_idx = self.gather_paged_indexer_keys(
-                    aux_key_cache,
-                    aux_value_cache,
-                    batch,
-                    b,
-                    total_len,
-                )?;
-                let (k_thd, v_thd) = gather_standard_paged_kv(
-                    key_cache,
-                    value_cache,
-                    batch,
-                    b,
-                    total_len,
-                    v_head_dim,
-                )?;
-                (k_idx, k_thd, v_thd)
-            };
-
-            let topk_b = self.select_topk_seq(&q_idx_b, &k_idx_seq, &w_idx_b, cached_len)?;
-            let q_b = q.i((b, .., 0..cur_len, ..))?;
-            let out_b = sparse_standard_attend_seq(
-                &q_b,
-                &k_seq_thd,
-                &v_seq_thd,
-                &topk_b,
-                cached_len,
-                softmax_scale,
-            )?;
-            let out_b = pad_seq_output(out_b, seq_len)?;
-            seq_outputs.push(out_b.unsqueeze(0)?);
-        }
-
-        if seq_outputs.len() == 1 {
-            Ok(seq_outputs.pop().unwrap())
+    #[cfg(all(feature = "cuda", target_family = "unix"))]
+    {
+        let slot_mapping = input_metadata
+            .slot_mappings
+            .get(&device.location())
+            .ok_or_else(|| inference_tensor::Error::msg("DSA MLA write missing slot_mapping"))?;
+        let slot_mapping = if slot_mapping.dims().len() > 1 {
+            slot_mapping.flatten(0, slot_mapping.dims().len())?
         } else {
-            Tensor::cat(&seq_outputs, 0)
+            slot_mapping.clone()
+        };
+        let ckv_flat = ckv.contiguous()?.reshape((bs * seq_len, kv_lora_rank))?;
+        let k_pe_flat = k_pe
+            .squeeze(1)?
+            .contiguous()?
+            .reshape((bs * seq_len, kpe_dim))?;
+        inference_paged_attn::concat_and_cache_mla(
+            &ckv_flat,
+            &k_pe_flat,
+            key_cache,
+            value_cache,
+            &slot_mapping,
+        )?;
+    }
+    #[cfg(not(all(feature = "cuda", target_family = "unix")))]
+    let _ = input_metadata;
+
+    let (q_nope_abs, w_uv_t) = if kv_b_proj.is_split() {
+        (kv_b_proj.project_query(q_nope)?, None)
+    } else {
+        let fused = kv_b_proj
+            .fused_layer()
+            .ok_or_else(|| inference_tensor::Error::msg("MLA kv_b_proj layer missing"))?;
+        let (w_uk, w_uv_t) = mla_weights.get_or_compute(
+            fused.as_ref(),
+            device,
+            num_heads,
+            kv_lora_rank,
+            qk_nope_head_dim,
+            v_head_dim,
+        )?;
+        let q_abs = q_nope
+            .contiguous()?
+            .broadcast_matmul(&w_uk.to_dtype(dtype)?.unsqueeze(0)?)?;
+        (q_abs, Some(w_uv_t.to_dtype(dtype)?.unsqueeze(0)?))
+    };
+    let q_absorbed = Tensor::cat(&[&q_nope_abs, q_pe], D::Minus1)?;
+
+    let project_v = |latent: &Tensor| -> Result<Tensor> {
+        match &w_uv_t {
+            Some(w_uv_t) => latent.contiguous()?.broadcast_matmul(w_uv_t),
+            None => kv_b_proj.project_value(latent),
         }
+    };
+
+    let (num_blocks, block_size, _) = key_cache.dims3()?;
+    let key_cache_flat = key_cache.reshape((num_blocks * block_size, kv_lora_rank))?;
+    let val_cache_flat = value_cache.reshape((num_blocks * block_size, kpe_dim))?;
+
+    let mut seq_outputs = Vec::with_capacity(bs);
+    for b in 0..bs {
+        let cur_len = batch.cur_lens[b];
+        let cached_len = batch.cached_lens[b];
+        let total_len = cached_len + cur_len;
+        if cur_len == 0 {
+            let z = Tensor::zeros((1, num_heads, seq_len, kv_lora_rank), dtype, device)?;
+            seq_outputs.push(project_v(&z)?);
+            continue;
+        }
+
+        let topk_b = topk_per_seq
+            .get(b)
+            .and_then(|t| t.as_ref())
+            .ok_or_else(|| {
+                inference_tensor::Error::msg("DSA top-k indices missing for sequence")
+            })?;
+        let topk_b = if topk_b.device().same_device(device) {
+            topk_b.clone()
+        } else {
+            topk_b.to_device(device)?
+        };
+        let cells_t = if cached_len == 0 {
+            None
+        } else {
+            let cells = batch.seq_cells(b, total_len)?;
+            Some(Tensor::from_vec(cells, (total_len,), &Device::Cpu)?.to_device(device)?)
+        };
+
+        let q_b = q_absorbed.i((b, .., 0..cur_len, ..))?;
+        let (ckv_src, kpe_src) = if cached_len == 0 {
+            (
+                ckv.i((b, 0..cur_len))?.contiguous()?,
+                k_pe.i((b, 0, 0..cur_len))?.contiguous()?,
+            )
+        } else {
+            (key_cache_flat.clone(), val_cache_flat.clone())
+        };
+
+        let out_latent = sparse_mla_attend_seq(
+            &q_b,
+            &ckv_src,
+            &kpe_src,
+            &topk_b,
+            cells_t.as_ref(),
+            cached_len,
+            softmax_scale,
+        )?;
+        let out_latent = pad_seq_output(out_latent, seq_len)?;
+        seq_outputs.push(project_v(&out_latent.unsqueeze(0)?)?);
+    }
+
+    if seq_outputs.len() == 1 {
+        Ok(seq_outputs.pop().unwrap())
+    } else {
+        Tensor::cat(&seq_outputs, 0)
+    }
+}
+
+/// Runs sparse attention over a Standard/HND paged KV cache using pre-selected `topk_per_seq`
+/// (computed by this layer's indexer or reused from a preceding `"full"` DSA layer).
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_standard_paged_attend(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    topk_per_seq: &[Option<Tensor>],
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    batch: &DsaPagedBatch,
+    v_head_dim: usize,
+    softmax_scale: f32,
+) -> Result<Tensor> {
+    let (bs, num_heads, seq_len, _) = q.dims4()?;
+    let dtype = q.dtype();
+    let device = q.device();
+
+    let mut seq_outputs = Vec::with_capacity(bs);
+    for b in 0..bs {
+        let cur_len = batch.cur_lens[b];
+        let cached_len = batch.cached_lens[b];
+        let total_len = cached_len + cur_len;
+        if cur_len == 0 {
+            seq_outputs.push(Tensor::zeros(
+                (1, num_heads, seq_len, v_head_dim),
+                dtype,
+                device,
+            )?);
+            continue;
+        }
+
+        let topk_b = topk_per_seq
+            .get(b)
+            .and_then(|t| t.as_ref())
+            .ok_or_else(|| {
+                inference_tensor::Error::msg("DSA top-k indices missing for sequence")
+            })?;
+        let topk_b = if topk_b.device().same_device(device) {
+            topk_b.clone()
+        } else {
+            topk_b.to_device(device)?
+        };
+        let (k_seq_thd, v_seq_thd) = if cached_len == 0 {
+            (
+                k.i((b, .., 0..cur_len, ..))?
+                    .transpose(0, 1)?
+                    .contiguous()?,
+                v.i((b, .., 0..cur_len, ..))?
+                    .transpose(0, 1)?
+                    .contiguous()?,
+            )
+        } else {
+            gather_standard_paged_kv(key_cache, value_cache, batch, b, total_len, v_head_dim)?
+        };
+
+        let q_b = q.i((b, .., 0..cur_len, ..))?;
+        let out_b = sparse_standard_attend_seq(
+            &q_b,
+            &k_seq_thd,
+            &v_seq_thd,
+            &topk_b,
+            cached_len,
+            softmax_scale,
+        )?;
+        let out_b = pad_seq_output(out_b, seq_len)?;
+        seq_outputs.push(out_b.unsqueeze(0)?);
+    }
+
+    if seq_outputs.len() == 1 {
+        Ok(seq_outputs.pop().unwrap())
+    } else {
+        Tensor::cat(&seq_outputs, 0)
     }
 }
 

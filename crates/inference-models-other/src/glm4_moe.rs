@@ -339,6 +339,7 @@ impl FamilyAttention for Glm4MoeAttention {
             layer_idx,
             loading_isq,
             comm,
+            ..
         } = *ctx;
         let attn = &cfg.attn;
         let hidden_sz = cfg.hidden_size;

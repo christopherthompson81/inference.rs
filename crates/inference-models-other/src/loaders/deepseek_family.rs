@@ -39,6 +39,7 @@ pub(super) enum AttentionSizing {
         v_head_dim: usize,
         attention_bias: bool,
         dsa: Option<crate::dsa::DsaConfig>,
+        dsa_full_layers: Vec<bool>,
     },
     Gqa {
         num_kv_heads: usize,
@@ -151,10 +152,14 @@ impl FamilyLoaderSpec {
         )
     }
 
-    pub(super) fn attention_elems(&self, weight_pack_factor: inference_quant::PackFactor) -> usize {
+    pub(super) fn attention_elems(
+        &self,
+        layer_idx: usize,
+        weight_pack_factor: inference_quant::PackFactor,
+    ) -> usize {
         let h = self.hidden_size;
         let heads = self.num_attention_heads;
-        match self.attention {
+        match &self.attention {
             AttentionSizing::Mla {
                 q_lora_rank,
                 q_head_dim,
@@ -163,8 +168,9 @@ impl FamilyLoaderSpec {
                 v_head_dim,
                 attention_bias,
                 dsa,
+                dsa_full_layers,
             } => {
-                let q_proj = match q_lora_rank {
+                let q_proj = match *q_lora_rank {
                     Some(lora_rank) => {
                         let a = h * lora_rank / weight_pack_factor;
                         let norm = lora_rank;
@@ -174,13 +180,14 @@ impl FamilyLoaderSpec {
                     None => (heads * q_head_dim) * h / weight_pack_factor,
                 };
                 let kv_a_proj_with_mqa = h * (kv_lora_rank + qk_rope_head_dim) / weight_pack_factor
-                    + bias_if!(attention_bias, kv_lora_rank + qk_rope_head_dim);
-                let kv_a_layernorm = kv_lora_rank;
+                    + bias_if!(*attention_bias, kv_lora_rank + qk_rope_head_dim);
+                let kv_a_layernorm = *kv_lora_rank;
                 let kv_b_proj = kv_lora_rank * heads * (q_head_dim - qk_rope_head_dim + v_head_dim)
                     / weight_pack_factor;
                 let o_proj =
-                    heads * v_head_dim * h / weight_pack_factor + bias_if!(attention_bias, h);
-                let dsa_elems = dsa.map_or(0, |dsa| {
+                    heads * v_head_dim * h / weight_pack_factor + bias_if!(*attention_bias, h);
+                let layer_is_full = dsa_full_layers.get(layer_idx).copied().unwrap_or(true);
+                let dsa_elems = dsa.filter(|_| layer_is_full).map_or(0, |dsa| {
                     let wq_b = q_lora_rank.unwrap_or(0) * dsa.index_n_heads * dsa.index_head_dim
                         / weight_pack_factor;
                     let wk = h * dsa.index_head_dim / weight_pack_factor;
@@ -197,13 +204,13 @@ impl FamilyLoaderSpec {
                 qk_norm,
             } => {
                 let q_proj = h * heads * head_dim / weight_pack_factor
-                    + bias_if!(attention_bias, heads * head_dim);
+                    + bias_if!(*attention_bias, heads * head_dim);
                 let k_proj = h * num_kv_heads * head_dim / weight_pack_factor
-                    + bias_if!(attention_bias, num_kv_heads * head_dim);
+                    + bias_if!(*attention_bias, num_kv_heads * head_dim);
                 let v_proj = h * num_kv_heads * head_dim / weight_pack_factor
-                    + bias_if!(attention_bias, num_kv_heads * head_dim);
+                    + bias_if!(*attention_bias, num_kv_heads * head_dim);
                 let o_proj = heads * head_dim * h / weight_pack_factor;
-                let qk_norm = if qk_norm { head_dim * 2 } else { 0 };
+                let qk_norm = if *qk_norm { head_dim * 2 } else { 0 };
                 q_proj + k_proj + v_proj + o_proj + qk_norm
             }
         }
@@ -249,9 +256,9 @@ impl FamilyLoaderSpec {
         weight_pack_factor: inference_quant::PackFactor,
     ) -> Vec<usize> {
         let layernorms = 2 * self.hidden_size;
-        let attention = self.attention_elems(weight_pack_factor);
         (0..self.num_hidden_layers)
             .map(|layer_idx| {
+                let attention = self.attention_elems(layer_idx, weight_pack_factor);
                 (layernorms + attention + self.mlp_elems(layer_idx, weight_pack_factor))
                     * dtype.size_in_bytes()
             })
@@ -261,13 +268,27 @@ impl FamilyLoaderSpec {
     /// KV planning sizes a paged cache, so MLA reports what the model does under paged attention on CUDA.
     pub fn model_config(&self) -> Box<dyn ModelConfigLike> {
         let base = self.metadata();
-        if let AttentionSizing::Mla { dsa: Some(dsa), .. } = self.attention {
-            return Box::new(
-                inference_nn::paged_attention::AuxiliaryPagedKvCacheConfig::new(
-                    Arc::new(base),
-                    dsa.auxiliary_paged_layers(self.num_hidden_layers),
-                ),
-            );
+        if let AttentionSizing::Mla {
+            dsa: Some(dsa),
+            dsa_full_layers,
+            ..
+        } = &self.attention
+        {
+            let full_count = if dsa_full_layers.is_empty() {
+                self.num_hidden_layers
+            } else {
+                (0..self.num_hidden_layers)
+                    .filter(|&i| dsa_full_layers.get(i).copied().unwrap_or(true))
+                    .count()
+            };
+            if full_count > 0 {
+                return Box::new(
+                    inference_nn::paged_attention::AuxiliaryPagedKvCacheConfig::new(
+                        Arc::new(base),
+                        dsa.auxiliary_paged_layers(full_count),
+                    ),
+                );
+            }
         }
         Box::new(base)
     }

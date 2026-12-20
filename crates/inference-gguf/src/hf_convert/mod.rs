@@ -633,6 +633,7 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "Glm4MoeLiteForCausalLM" => Some(Architecture::Deepseek(
             deepseek::DeepseekFamily::Glm4MoeLite,
         )),
+        "GlmMoeDsaForCausalLM" => Some(Architecture::Deepseek(deepseek::DeepseekFamily::GlmDsa)),
         "KimiLinearModel" | "KimiLinearForCausalLM" => {
             Some(Architecture::Deepseek(deepseek::DeepseekFamily::KimiLinear))
         }
