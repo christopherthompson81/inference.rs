@@ -923,6 +923,9 @@ impl NonZeroOp for Tensor {
         if !self.is_contiguous() {
             return Err(inference_tensor::Error::RequiresContiguous { op: "nonzero" });
         }
+        if self.device().is_vulkan() {
+            return inference_tensor::vulkan::nonzero(self);
+        }
         let original_device = self.device();
         self.to_device(&inference_tensor::Device::Cpu)?
             .apply_op1_no_bwd(&NonZero)?
@@ -933,6 +936,9 @@ impl NonZeroOp for Tensor {
     fn nonzero(&self) -> Result<Tensor> {
         if !self.is_contiguous() {
             return Err(inference_tensor::Error::RequiresContiguous { op: "nonzero" });
+        }
+        if self.device().is_vulkan() {
+            return inference_tensor::vulkan::nonzero(self);
         }
         self.apply_op1_no_bwd(&NonZero)
     }

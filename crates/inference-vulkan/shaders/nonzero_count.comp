@@ -1,0 +1,65 @@
+#version 450
+// Pass 1 of nonzero: each workgroup counts nonzero elements in its contiguous chunk [start, end) and writes the count
+// to counts[gl_WorkGroupID.x]. Mode: 0 = U8, 1 = U32/I32, 2 = I64, 3 = I16, 4 = BF16/F16, 5 = F32, 6 = F64.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X { uint x[]; };
+layout(std430, binding = 1) writeonly buffer C { uint counts[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint x_off;
+    uint per_wg;
+    uint mode;
+} pc;
+
+shared uint wg_sum[64];
+
+bool is_nz(uint idx) {
+    uint at = pc.x_off + idx;
+    if (pc.mode == 0u) {
+        return ((x[at >> 2] >> ((at & 3u) * 8u)) & 0xffu) != 0u;
+    }
+    if (pc.mode == 1u) {
+        return x[at] != 0u;
+    }
+    if (pc.mode == 2u) {
+        return (x[2u * at] | x[2u * at + 1u]) != 0u;
+    }
+    if (pc.mode == 5u) {
+        return (x[at] & 0x7fffffffu) != 0u;
+    }
+    if (pc.mode == 6u) {
+        return (x[2u * at] | (x[2u * at + 1u] & 0x7fffffffu)) != 0u;
+    }
+    // 16-bit (bf16/f16/i16): +-0.0 in bf16/f16 is 0x0000 or 0x8000; mask sign only for floats (mode 4)
+    uint h = (x[at >> 1] >> ((at & 1u) * 16u)) & 0xffffu;
+    return pc.mode == 4u ? ((h & 0x7fffu) != 0u) : (h != 0u);
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint start = wg * pc.per_wg;
+    uint end = min(pc.n, start + pc.per_wg);
+    uint local_count = 0u;
+    for (uint i = start + t; i < end; i += 256u) {
+        if (is_nz(i)) {
+            local_count += 1u;
+        }
+    }
+    uint s = subgroupAdd(local_count);
+    if (gl_SubgroupInvocationID == 0u) {
+        wg_sum[gl_SubgroupID] = s;
+    }
+    barrier();
+    if (t == 0u) {
+        uint total = 0u;
+        for (uint g = 0u; g < gl_NumSubgroups; g++) {
+            total += wg_sum[g];
+        }
+        counts[wg] = total;
+    }
+}

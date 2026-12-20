@@ -8,6 +8,39 @@ use crate::{Error, Half, Recorder, Result};
 pub(crate) const BINDINGS: usize = 3;
 pub(crate) const ROWS_BINDINGS: usize = 4;
 pub(crate) const ROWS_PUSH_BYTES: u32 = 9 * 4;
+pub(crate) const ROWS_U32_BINDINGS: usize = 2;
+pub(crate) const ROWS_U32_PUSH_BYTES: u32 = 5 * 4;
+pub(crate) const NONZERO_COUNT_BINDINGS: usize = 2;
+pub(crate) const NONZERO_COUNT_PUSH_BYTES: u32 = 4 * 4;
+pub(crate) const NONZERO_WRITE_BINDINGS: usize = 3;
+pub(crate) const NONZERO_WRITE_PUSH_BYTES: u32 = ((5 + crate::MAX_DIMS) * 4) as u32;
+pub const NONZERO_THREADS: usize = 256;
+pub const NONZERO_MAX_GROUPS: usize = 4096;
+
+/// Element format for [`Recorder::nonzero_count`] and [`Recorder::nonzero_write`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum NonZeroMode {
+    U8 = 0,
+    U32 = 1,
+    I64 = 2,
+    I16 = 3,
+    F16 = 4,
+    F32 = 5,
+    F64 = 6,
+}
+
+/// `(groups, per_wg)` for the two-pass nonzero compaction of `n` elements.
+pub fn nonzero_dispatch_shape(n: usize) -> (usize, usize) {
+    if n == 0 {
+        return (0, NONZERO_THREADS);
+    }
+    let per_wg = n
+        .div_ceil(NONZERO_MAX_GROUPS)
+        .next_multiple_of(NONZERO_THREADS)
+        .max(NONZERO_THREADS);
+    (n.div_ceil(per_wg), per_wg)
+}
 pub(crate) const ROWS_SPLIT_BINDINGS: usize = 4;
 pub(crate) const ROWS_SPLIT_PUSH_BYTES: u32 = 8 * 4;
 pub(crate) const SOFTMAX_SPLIT_BINDINGS: usize = 3;
@@ -1514,6 +1547,110 @@ impl Recorder<'_> {
     /// [`Self::select_b32`] over 2-byte elements, `right` and the offsets counted in them.
     pub fn select_b16(&self, op: &Select<'_>) -> Result<()> {
         self.select(op, &self.context.kernels.index_b16)
+    }
+
+    /// [`Self::select_b32`] over 8-byte elements, `right` and the offsets counted in them.
+    pub fn select_b64(&self, op: &Select<'_>) -> Result<()> {
+        self.select(op, &self.context.kernels.index_b64)
+    }
+
+    /// Row reductions (`Sum`, `Max`, `Min`, `ArgMax`, `ArgMin`) over contiguous u32 rows.
+    pub fn rows_u32(
+        &self,
+        rows: usize,
+        cols: usize,
+        op: RowOp,
+        x: At<'_>,
+        out: (&Arc<Buffer>, usize),
+    ) -> Result<()> {
+        if !op.reduces() {
+            return Err(Error::Invalid(format!("rows_u32 does not run {op:?}")));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let bytes = words(&[rows, cols, op as usize, x.1, out.1])?;
+        let groups_x = grid_x(rows);
+        self.profile_shape(
+            || format!("{op:?} u32 rows={rows} cols={cols}"),
+            rows * cols,
+        );
+        self.context.kernels.rows_u32.dispatch(
+            self,
+            &[x.0.buffer, out.0.buffer],
+            &bytes,
+            [groups_x as u32, rows.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(x.0.clone());
+        self.retain(out.0.clone());
+        Ok(())
+    }
+
+    /// Pass 1 of nonzero compaction: writes per-workgroup counts into `counts[0..groups]`, returning `groups`.
+    pub fn nonzero_count(
+        &self,
+        n: usize,
+        x: At<'_>,
+        mode: NonZeroMode,
+        counts: &Arc<Buffer>,
+    ) -> Result<usize> {
+        let (groups, per_wg) = nonzero_dispatch_shape(n);
+        if groups == 0 {
+            return Ok(0);
+        }
+        if counts.len() / 4 < groups {
+            return Err(Error::Invalid(format!(
+                "nonzero_count needs {groups} count words"
+            )));
+        }
+        let bytes = words(&[n, x.1, per_wg, mode as usize])?;
+        self.context.kernels.nonzero_count.dispatch(
+            self,
+            &[x.0.buffer, counts.buffer],
+            &bytes,
+            [groups as u32, 1, 1],
+        );
+        self.retain(x.0.clone());
+        self.retain(counts.clone());
+        Ok(groups)
+    }
+
+    /// Pass 2 of nonzero compaction: writes `rank` coordinates per nonzero element into `out` starting at `offsets[wg]`.
+    pub fn nonzero_write(
+        &self,
+        dims: &[usize],
+        x: At<'_>,
+        mode: NonZeroMode,
+        offsets: &Arc<Buffer>,
+        out: &Arc<Buffer>,
+    ) -> Result<()> {
+        if dims.len() > crate::MAX_DIMS {
+            return Err(Error::Invalid(format!(
+                "nonzero_write rank {} past {}",
+                dims.len(),
+                crate::MAX_DIMS
+            )));
+        }
+        let n: usize = dims.iter().product();
+        let (groups, per_wg) = nonzero_dispatch_shape(n);
+        if groups == 0 {
+            return Ok(());
+        }
+        let mut push = vec![n, x.1, per_wg, mode as usize, dims.len()];
+        for i in 0..crate::MAX_DIMS {
+            push.push(dims.get(i).copied().unwrap_or(0));
+        }
+        let bytes = words(&push)?;
+        self.context.kernels.nonzero_write.dispatch(
+            self,
+            &[x.0.buffer, offsets.buffer, out.buffer],
+            &bytes,
+            [groups as u32, 1, 1],
+        );
+        self.retain(x.0.clone());
+        self.retain(offsets.clone());
+        self.retain(out.clone());
+        Ok(())
     }
 
     fn select(&self, op: &Select<'_>, pipeline: &crate::kit::Pipeline) -> Result<()> {

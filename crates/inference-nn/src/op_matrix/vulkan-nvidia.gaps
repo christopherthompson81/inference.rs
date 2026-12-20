@@ -140,7 +140,7 @@ experts_iq5ks_200_tokens f32 cpu:moe_experts_mapped_cpu
 experts_iq5ks_200_tokens bf16 cpu:moe_experts_mapped_cpu widened:convert_bf16
 experts_iq5ks_200_tokens f16 cpu:moe_experts_mapped_cpu widened:convert_f16,widen_f16
 attn_bidirectional_d512_g4 bf16 widened:convert_bf16
-attn_bidirectional_d512_g4 f16 widened:convert_f16,convert_half_f16,widen_f16
+attn_bidirectional_d512_g4 f16 widened:convert_f16,widen_f16
 attn_f32_values_d128_g1 bf16 widened:convert_bf16
 attn_f32_values_d128_g1 f16 widened:convert_f16,widen_f16
 attn_qsa_scores_d64 bf16 widened:convert_bf16

@@ -2203,3 +2203,14 @@ pub fn paged_decode(op: &PagedDecode<'_>) -> Result<Tensor> {
         Err(crate::Error::NotCompiledWithVulkanSupport)
     }
 }
+
+/// Indices of nonzero elements of a contiguous Vulkan tensor as a `(count, rank)` `U32` tensor.
+pub fn nonzero(t: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::nonzero(t);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = t;
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}

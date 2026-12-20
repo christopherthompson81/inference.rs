@@ -1,0 +1,84 @@
+#version 450
+// Pass 2 of nonzero: each workgroup scans its contiguous chunk [start, end) in 256-element strips, computing local
+// exclusive prefix sums and writing each nonzero element's `rank` coordinates starting at offsets[gl_WorkGroupID.x].
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X { uint x[]; };
+layout(std430, binding = 1) readonly buffer Off { uint offsets[]; };
+layout(std430, binding = 2) writeonly buffer O { uint o[]; };
+
+const uint MAX_DIMS = 6;
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint x_off;
+    uint per_wg;
+    uint mode;
+    uint rank;
+    uint dims[MAX_DIMS];
+} pc;
+
+shared uint sg_sum[64];
+shared uint sg_base[64];
+shared uint strip_total;
+
+bool is_nz(uint idx) {
+    uint at = pc.x_off + idx;
+    if (pc.mode == 0u) {
+        return ((x[at >> 2] >> ((at & 3u) * 8u)) & 0xffu) != 0u;
+    }
+    if (pc.mode == 1u) {
+        return x[at] != 0u;
+    }
+    if (pc.mode == 2u) {
+        return (x[2u * at] | x[2u * at + 1u]) != 0u;
+    }
+    if (pc.mode == 5u) {
+        return (x[at] & 0x7fffffffu) != 0u;
+    }
+    if (pc.mode == 6u) {
+        return (x[2u * at] | (x[2u * at + 1u] & 0x7fffffffu)) != 0u;
+    }
+    uint h = (x[at >> 1] >> ((at & 1u) * 16u)) & 0xffffu;
+    return pc.mode == 4u ? ((h & 0x7fffu) != 0u) : (h != 0u);
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint start = wg * pc.per_wg;
+    uint end = min(pc.n, start + pc.per_wg);
+    uint cursor = offsets[wg];
+    for (uint strip = start; strip < end; strip += 256u) {
+        uint idx = strip + t;
+        uint hit = (idx < end && is_nz(idx)) ? 1u : 0u;
+        uint within = subgroupExclusiveAdd(hit);
+        uint s = subgroupAdd(hit);
+        if (gl_SubgroupInvocationID == 0u) {
+            sg_sum[gl_SubgroupID] = s;
+        }
+        barrier();
+        if (t == 0u) {
+            uint acc = 0u;
+            for (uint g = 0u; g < gl_NumSubgroups; g++) {
+                sg_base[g] = acc;
+                acc += sg_sum[g];
+            }
+            strip_total = acc;
+        }
+        barrier();
+        if (hit != 0u) {
+            uint pos = cursor + sg_base[gl_SubgroupID] + within;
+            uint rest = idx;
+            for (uint d = pc.rank; d > 0u; d--) {
+                uint dim = pc.dims[d - 1u];
+                o[pos * pc.rank + (d - 1u)] = rest % dim;
+                rest /= dim;
+            }
+        }
+        cursor += strip_total;
+        barrier();
+    }
+}

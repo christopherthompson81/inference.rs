@@ -218,6 +218,7 @@ pub struct DSpineHead {
 fn version(vb: &ShardedVarBuilder, name: &str) -> Result<()> {
     let value = vb
         .get_unchecked_dtype(name, DType::I64)?
+        .to_device(&Device::Cpu)?
         .to_dtype(DType::F64)?
         .to_scalar::<f64>()?;
     #[allow(clippy::cast_possible_truncation)]

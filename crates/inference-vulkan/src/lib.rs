@@ -29,21 +29,22 @@ pub use context::{Context, MatrixCores, NO_CM2_ENV, NO_INT8_CM_ENV, Recorder};
 pub use dequant::{AfqDequant, BnbDequant, BnbKind, HqqDequant};
 pub use fp8::{FP8_COLS, FP8_MATVEC_MAX_ROWS, Fp8Dequant, Fp8MatVec, Fp8Weight};
 pub use kernels::{
-    BlockType, E4M3_WORD, Embed, GLU_UNSCALED, GluMatVec, IQ4_KS_GROUP_ROWS, MATVEC_MAX_ROWS,
-    MatVec, iq4_ks_groups,
+    BlockType, E4M3_WORD, Embed, GLU_UNSCALED, GluMatVec, I64Convert, IQ4_KS_GROUP_ROWS,
+    MATVEC_MAX_ROWS, MatVec, iq4_ks_groups,
 };
 pub use map::{CMP_WORD, CmpOperands, Half, MAX_DIMS, Map, MapOp, Operand, Where};
 pub use ops::{
     AddRmsNorm, At, BiasedDecode, CacheShape, Conv2d, ConvStep, CopyRows, DepthMix, ExactSecond,
     FlashAttn, GatedRmsNorm, GdnRecurrence, HYPER_INJECT_NORM_MAX_HIDDEN, HadamardHalves, Hyper,
     HyperInjectNorm, HyperOp, Kda, KvDequantF16, MOE_SKIP_ROUTE, MOE_TILED_MIN_SLOTS, MaskToBox,
-    MatMul, MatOperand, MatVecExact, MoeCombine, MoeHostStack, MoeMatVec, MsDeformAttn, NVFP4_BITS,
-    OFFLOAD_MAX_VICTIMS, OffloadRoute, PagedDecode, PagedPrefill, PagedRowsWrite, PagedWrite,
-    Penalize, QkvNormRope, QsaCacheInvalidate, QsaCachePhase, QsaCachePlan, QsaDecodePlan,
-    QsaGather, QsaGatherCached, QsaKeepBits, QsaRowsAttention, QsaScores, QsaSelectCells,
-    QsaSelectSegments, RankedDraw, RankedTopK, RelPosAttn, Rope, RopeRows, Router, RouterFn,
-    RowNorm, RowNormMode, RowOp, Rows, RwkvMix, RwkvTimeMix, SCAN_CHUNKED_STATE, SCAN_MAX_STATE,
-    ScanStep, Select, ShortConvStep, Sinks,
+    MatMul, MatOperand, MatVecExact, MoeCombine, MoeHostStack, MoeMatVec, MsDeformAttn,
+    NONZERO_MAX_GROUPS, NVFP4_BITS, NonZeroMode, OFFLOAD_MAX_VICTIMS, OffloadRoute, PagedDecode,
+    PagedPrefill, PagedRowsWrite, PagedWrite, Penalize, QkvNormRope, QsaCacheInvalidate,
+    QsaCachePhase, QsaCachePlan, QsaDecodePlan, QsaGather, QsaGatherCached, QsaKeepBits,
+    QsaRowsAttention, QsaScores, QsaSelectCells, QsaSelectSegments, RankedDraw, RankedTopK,
+    RelPosAttn, Rope, RopeRows, Router, RouterFn, RowNorm, RowNormMode, RowOp, Rows, RwkvMix,
+    RwkvTimeMix, SCAN_CHUNKED_STATE, SCAN_MAX_STATE, ScanStep, Select, ShortConvStep, Sinks,
+    nonzero_dispatch_shape,
 };
 pub use scatter::{Scatter, ScatterMode};
 pub use sort::{ArgSort, SORT_SHARED_MAX_COLS, SortValues};

@@ -90,7 +90,11 @@ void main() {
     if (pc.mode == TO_U8 || pc.mode == TO_NIBBLES) {
         uint word = 0;
         for (uint b = 0; b < 4; b++) {
-            uint at = pc.src_base + 4 * i + b;
+            uint elem = 4 * i + b;
+            if (pc.mode == TO_U8 && elem >= pc.aux) {
+                continue;
+            }
+            uint at = pc.src_base + elem;
             uint v = f32_to_u8(s32[at]);
             if (pc.mode == TO_NIBBLES) {
                 v = ((v << 4) | f32_to_u8(s32[at + pc.aux])) & 0xffu;

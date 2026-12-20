@@ -1,0 +1,89 @@
+#version 450
+// Row reductions over contiguous u32 rows: Sum (2), Max (3), Min (4), ArgMax (5), ArgMin (6).
+// One 256-thread workgroup per row; ties in ArgMax/ArgMin go to the lowest column index.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X { uint x[]; };
+layout(std430, binding = 1) writeonly buffer O { uint o[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint cols;
+    uint op;
+    uint x_off;
+    uint o_off;
+} pc;
+
+const uint THREADS = 256;
+const uint OP_SUM = 2;
+const uint OP_MAX = 3;
+const uint OP_MIN = 4;
+const uint OP_ARGMAX = 5;
+const uint OP_ARGMIN = 6;
+
+shared uint red_v[THREADS];
+shared uint red_i[THREADS];
+
+void main() {
+    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint t = gl_LocalInvocationID.x;
+    uint base = pc.x_off + row * pc.cols;
+
+    if (pc.op == OP_SUM) {
+        uint acc = 0u;
+        for (uint c = t; c < pc.cols; c += THREADS) {
+            acc += x[base + c];
+        }
+        red_v[t] = acc;
+        barrier();
+        for (uint h = THREADS / 2u; h > 0u; h >>= 1u) {
+            if (t < h) {
+                red_v[t] += red_v[t + h];
+            }
+            barrier();
+        }
+        if (t == 0u) {
+            o[pc.o_off + row] = red_v[0];
+        }
+        return;
+    }
+
+    bool is_max = (pc.op == OP_MAX || pc.op == OP_ARGMAX);
+    bool want_idx = (pc.op == OP_ARGMAX || pc.op == OP_ARGMIN);
+    uint best_v = is_max ? 0u : 0xffffffffu;
+    uint best_i = 0xffffffffu;
+    for (uint c = t; c < pc.cols; c += THREADS) {
+        uint v = x[base + c];
+        bool better = best_i == 0xffffffffu || (is_max ? (v > best_v) : (v < best_v));
+        if (better) {
+            best_v = v;
+            best_i = c;
+        }
+    }
+    red_v[t] = best_v;
+    red_i[t] = best_i;
+    barrier();
+    for (uint h = THREADS / 2u; h > 0u; h >>= 1u) {
+        if (t < h) {
+            uint ov = red_v[t + h];
+            uint oi = red_i[t + h];
+            if (oi != 0xffffffffu) {
+                bool take = red_i[t] == 0xffffffffu
+                    || (is_max ? (ov > red_v[t]) : (ov < red_v[t]))
+                    || (ov == red_v[t] && oi < red_i[t]);
+                if (take) {
+                    red_v[t] = ov;
+                    red_i[t] = oi;
+                }
+            }
+        }
+        barrier();
+    }
+    if (t == 0u) {
+        o[pc.o_off + row] = want_idx ? red_i[0] : red_v[0];
+    }
+}
