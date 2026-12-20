@@ -2033,7 +2033,7 @@ const DEPTH_MIX_MAX_QUERIES: usize = 4;
 // short_conv_step.comp's widest window
 const SHORT_CONV_MAX_WIDTH: usize = 8;
 pub(crate) const SCAN_STEP_BINDINGS: usize = 10;
-pub(crate) const SCAN_STEP_PUSH_BYTES: u32 = 14 * 4;
+pub(crate) const SCAN_STEP_PUSH_BYTES: u32 = 15 * 4;
 pub(crate) const ROPE_BINDINGS: usize = 5;
 pub(crate) const ROPE_PUSH_BYTES: u32 = 11 * 4;
 const ROPE_THREADS: usize = 256;
@@ -2192,8 +2192,9 @@ pub struct GatedRmsNorm<'a> {
     pub bf16: bool,
 }
 
-/// `seq` steps of Mamba-2's selective scan on a state pool (`(rows, heads, head_dim, state)` f32, in place); `a`, `d`
-/// and `dt_bias` are `(heads,)` from their buffers' first element; `out` is `(batch, seq, heads, head_dim)`.
+/// `seq` steps of Mamba's selective scan on a state pool (`(rows, heads, head_dim, state)` f32, in place); `d` and
+/// `dt_bias` are `(heads,)` and `a` is `(heads,)` (Mamba-2) or `(heads, state)` when `a_per_state` is set (Mamba-1)
+/// from their buffers' first element; `out` is `(batch, seq, heads, head_dim)`.
 pub struct ScanStep<'a> {
     pub batch: usize,
     pub seq: usize,
@@ -2201,6 +2202,7 @@ pub struct ScanStep<'a> {
     pub head_dim: usize,
     pub groups: usize,
     pub state: usize,
+    pub a_per_state: bool,
     pub dt_range: [f32; 2],
     pub x: At<'a>,
     pub dt: At<'a>,
@@ -3080,12 +3082,21 @@ impl Recorder<'_> {
             bytes.extend_from_slice(&v.to_bits().to_le_bytes());
         }
         bytes.extend(words(&[
-            op.pool.1, op.slots.1, op.x.1, op.dt.1, op.b.1, op.c.1, op.seq,
+            op.pool.1,
+            op.slots.1,
+            op.x.1,
+            op.dt.1,
+            op.b.1,
+            op.c.1,
+            op.seq,
+            usize::from(op.a_per_state),
         ])?);
         let buffers = [
             op.x.0, op.dt.0, op.a, op.b.0, op.c.0, op.d, op.dt_bias, op.pool.0, op.slots.0, op.out,
         ];
-        let chunked = ScanStep::chunked_scratch_bytes(op.batch, op.seq, op.heads, op.head_dim);
+        let chunked = (!op.a_per_state)
+            .then(|| ScanStep::chunked_scratch_bytes(op.batch, op.seq, op.heads, op.head_dim))
+            .flatten();
         if let (Some(scratch), Some(bytes_needed)) = (
             op.scratch.filter(|_| op.state == SCAN_CHUNKED_STATE),
             chunked,

@@ -133,9 +133,9 @@ pub const SCAN_STEP_MAX_STATE: usize = 256;
 /// The states a row holds for [`ssm_scan_step`]'s chunked prompt scan; other widths step through the prompt.
 pub const SCAN_CHUNKED_STATE: usize = 128;
 
-/// `seq` steps of Mamba-2's selective scan: `x` `(batch, seq, heads, head_dim)`, `dt` `(batch, seq, heads)`, `b` and
-/// `c` `(batch, seq, groups, state)`, `a`, `d` and `dt_bias` `(heads,)`, all f32; the pool `(rows, heads, head_dim,
-/// state)` advances in place at the u32 `slots` rows.
+/// `seq` steps of Mamba's selective scan: `x` `(batch, seq, heads, head_dim)`, `dt` `(batch, seq, heads)`, `b` and
+/// `c` `(batch, seq, groups, state)`, `d` and `dt_bias` `(heads,)`, and `a` `(heads,)` (Mamba-2) or `(heads, state)`
+/// (Mamba-1), all f32; the pool `(rows, heads, head_dim, state)` advances in place at the u32 `slots` rows.
 pub struct ScanStep<'a> {
     pub x: &'a Tensor,
     pub dt: &'a Tensor,

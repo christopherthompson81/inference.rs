@@ -1483,6 +1483,13 @@ fn scan_step(step: &crate::vulkan::ScanStep<'_>, chunked: bool) -> Result<Tensor
         bound(step.d, f32)?,
         bound(step.dt_bias, f32)?,
     );
+    let a_per_state = match step.a.dims() {
+        [h] if *h == heads => false,
+        [h, st] if *h == heads && *st == state => true,
+        dims => crate::bail!(
+            "the scan step takes a of shape ({heads},) or ({heads}, {state}), got {dims:?}"
+        ),
+    };
     let (pool, slots) = (bound(step.pool, f32)?, bound(step.slots, DType::U32)?);
     if [a.1, d.1, dt_bias.1] != [0; 3] {
         crate::bail!("the scan step reads a, d and dt_bias from their buffers' start");
@@ -1496,7 +1503,7 @@ fn scan_step(step: &crate::vulkan::ScanStep<'_>, chunked: bool) -> Result<Tensor
         dtype: f32,
     };
     let scratch = inference_vulkan::ScanStep::chunked_scratch_bytes(batch, seq, heads, head_dim)
-        .filter(|_| chunked && state == inference_vulkan::SCAN_CHUNKED_STATE)
+        .filter(|_| !a_per_state && chunked && state == inference_vulkan::SCAN_CHUNKED_STATE)
         .map(|bytes| device.buffer(bytes).map(Arc::new))
         .transpose()?;
     device
@@ -1509,6 +1516,7 @@ fn scan_step(step: &crate::vulkan::ScanStep<'_>, chunked: bool) -> Result<Tensor
                 head_dim,
                 groups,
                 state,
+                a_per_state,
                 dt_range: step.dt_range,
                 x: (&x.0, x.1),
                 dt: (&dt.0, dt.1),
@@ -8784,6 +8792,93 @@ mod tests {
                 "seq {seq} chunked {chunked}: {:.3} ms a scan",
                 start.elapsed().as_secs_f64() * 1e3 / f64::from(RUNS)
             );
+        }
+        Ok(())
+    }
+
+    // Mamba-1 per-state A `(heads, state)` over both single-step decode and multi-step prefill, with a padded slot
+    #[test]
+    fn vulkan_mamba1_scan_matches_cpu() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        const BATCH: usize = 2;
+        const HEADS: usize = 64;
+        const HEAD_DIM: usize = 1;
+        const GROUPS: usize = 1;
+        const STATE: usize = 16;
+        const POOL_ROWS: usize = 3;
+        let slots_vec = [2u32, u32::MAX];
+        for seq in [1usize, 13] {
+            let x = Tensor::randn(0f32, 0.5, (BATCH, seq, HEADS, HEAD_DIM), &Device::Cpu)?;
+            let dt = Tensor::randn(0f32, 0.5, (BATCH, seq, HEADS), &Device::Cpu)?;
+            let a = (Tensor::randn(0f32, 0.5, (HEADS, STATE), &Device::Cpu)?.abs()? * -1.0)?;
+            let b = Tensor::randn(0f32, 0.5, (BATCH, seq, GROUPS, STATE), &Device::Cpu)?;
+            let c = Tensor::randn(0f32, 0.5, (BATCH, seq, GROUPS, STATE), &Device::Cpu)?;
+            let d = Tensor::randn(0f32, 0.5, (HEADS,), &Device::Cpu)?;
+            let dt_bias = Tensor::randn(0f32, 0.5, (HEADS,), &Device::Cpu)?;
+            let pool_init =
+                Tensor::randn(0f32, 0.5, (POOL_ROWS, HEADS, HEAD_DIM, STATE), &Device::Cpu)?;
+            let pool_vk = pool_init.to_device(&vk)?;
+            let got = crate::vulkan::ssm_scan_step(&crate::vulkan::ScanStep {
+                x: &x.to_device(&vk)?,
+                dt: &dt.to_device(&vk)?,
+                a: &a.to_device(&vk)?,
+                b: &b.to_device(&vk)?,
+                c: &c.to_device(&vk)?,
+                d: &d.to_device(&vk)?,
+                dt_bias: &dt_bias.to_device(&vk)?,
+                dt_range: [1e-3, 1e2],
+                pool: &pool_vk,
+                slots: &Tensor::new(&slots_vec, &vk)?,
+            })?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+            let xv = x.flatten_all()?.to_vec1::<f32>()?;
+            let dtv = dt.flatten_all()?.to_vec1::<f32>()?;
+            let av = a.flatten_all()?.to_vec1::<f32>()?;
+            let bv = b.flatten_all()?.to_vec1::<f32>()?;
+            let cv = c.flatten_all()?.to_vec1::<f32>()?;
+            let dv = d.to_vec1::<f32>()?;
+            let biasv = dt_bias.to_vec1::<f32>()?;
+            let mut pool_cpu = pool_init.flatten_all()?.to_vec1::<f32>()?;
+            let mut want = vec![0f32; BATCH * seq * HEADS];
+            for (bi, &slot) in slots_vec.iter().enumerate() {
+                if slot > i32::MAX as u32 {
+                    continue;
+                }
+                let srow = slot as usize * HEADS * STATE;
+                for h in 0..HEADS {
+                    for t in 0..seq {
+                        let step = (bi * seq + t) * HEADS + h;
+                        let dt_t = (1.0 + (dtv[step] + biasv[h]).exp()).ln().clamp(1e-3, 1e2);
+                        let g = (bi * seq + t) * STATE;
+                        let mut acc = 0f32;
+                        for n in 0..STATE {
+                            let idx = srow + h * STATE + n;
+                            pool_cpu[idx] = pool_cpu[idx] * (dt_t * av[h * STATE + n]).exp()
+                                + dt_t * xv[step] * bv[g + n];
+                            acc += pool_cpu[idx] * cv[g + n];
+                        }
+                        want[step] = acc + dv[h] * xv[step];
+                    }
+                }
+            }
+            let max_y = got
+                .iter()
+                .zip(&want)
+                .map(|(g, w)| (g - w).abs())
+                .fold(0f32, f32::max);
+            assert!(max_y < 1e-4, "seq {seq}: max_y {max_y}");
+            let got_pool = pool_vk
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let max_p = got_pool
+                .iter()
+                .zip(&pool_cpu)
+                .map(|(g, w)| (g - w).abs())
+                .fold(0f32, f32::max);
+            assert!(max_p < 1e-4, "seq {seq}: max_pool {max_p}");
         }
         Ok(())
     }
