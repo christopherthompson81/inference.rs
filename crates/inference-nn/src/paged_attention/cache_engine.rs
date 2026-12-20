@@ -532,15 +532,16 @@ impl CacheEngine {
             };
             let requested_kv_cache_layout = model_config.kv_cache_layout_for_layer(layer_idx);
             // Vulkan's and the CPU's kernels read quantized caches as the HND rows CUDA's do, and float ones in vLLM's
-            // layout; Vulkan's auxiliary layers (QSA's indexer) a row a cell, as their owner reads them
-            let auxiliary =
-                layer_idx >= model_config.num_layers() - model_config.auxiliary_paged_layers();
+            // layout; Vulkan's unattended auxiliary layers (QSA's indexer) keep a row a cell, as their owner reads them
+            let unattended_auxiliary = layer_idx
+                >= model_config.num_layers() - model_config.auxiliary_paged_layers()
+                && !model_config.layer_is_attended(layer_idx);
             let quantized = matches!(
                 cache_config.layer_type(layer_idx),
                 PagedCacheType::Quant { .. } | PagedCacheType::Nvfp4
             );
-            let hnd =
-                device.is_vulkan() && (auxiliary || quantized) || device.is_cpu() && quantized;
+            let hnd = device.is_vulkan() && (unattended_auxiliary || quantized)
+                || device.is_cpu() && quantized;
             let kv_cache_layout = if hnd {
                 KvCacheLayout::FlashInferHnd
             } else if matches!(requested_kv_cache_layout, KvCacheLayout::FlashInferHnd)
