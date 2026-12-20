@@ -50,7 +50,6 @@ const RECONSTRUCT_NEED_BYTES: u64 = 10 << 30;
 const WAIT_POLL: Duration = Duration::from_secs(2);
 // a world job's subfolders
 const WORLD_DIR: &str = "world";
-#[cfg(feature = "cuda")]
 const SPLATS_DIR: &str = "splats";
 const RECONSTRUCTION_DIR: &str = "reconstruction";
 const VOXELS_DIR: &str = "voxels";
@@ -1422,11 +1421,6 @@ fn world_work(config: &JobsConfig, job: WorldJob) -> Result<(Prepare, Work), Api
     if splats {
         need(&config.lpips, "the LPIPS weights for splat training")?;
     }
-    if splats && !cfg!(feature = "cuda") {
-        return Err(ApiError::invalid_request(
-            "splat training needs a CUDA build",
-        ));
-    }
     let mut options = WorldGenOptions {
         prompt: job.prompt,
         outdoor: job.scene.map(|s| s == SceneKind::Outdoor),
@@ -1485,7 +1479,6 @@ fn world_work(config: &JobsConfig, job: WorldJob) -> Result<(Prepare, Work), Api
     Ok((prepare, work))
 }
 
-#[cfg(feature = "cuda")]
 fn train_world_splats(
     ctx: &JobContext,
     world: &Path,
@@ -1501,17 +1494,6 @@ fn train_world_splats(
     let out = ctx.dir().join(SPLATS_DIR);
     let report = train_splats_on(&world.join("gs_data"), &out, &options, ctx, device)?;
     Ok(serde_json::to_value(report)?)
-}
-
-#[cfg(not(feature = "cuda"))]
-fn train_world_splats(
-    _: &JobContext,
-    _: &Path,
-    _: PathBuf,
-    _: Option<usize>,
-    _: &Device,
-) -> anyhow::Result<serde_json::Value> {
-    anyhow::bail!("splat training needs a CUDA build")
 }
 
 fn reconstruct_work(config: &JobsConfig, job: ReconstructJob) -> Result<(Prepare, Work), ApiError> {

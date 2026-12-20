@@ -189,14 +189,23 @@ pub fn generate_world_on(
     )?)
 }
 
-#[cfg(feature = "cuda")]
 pub use inference_recon::splatting::train::{
     DEFAULT_STEPS as SPLAT_DEFAULT_STEPS, SplatReport, TrainOptions,
 };
 
+fn default_splat_device() -> anyhow::Result<Device> {
+    let dev = Device::cuda_if_available(0)?;
+    if dev.is_cuda() {
+        return Ok(dev);
+    }
+    if let Ok(vk) = Device::new_vulkan(0) {
+        return Ok(vk);
+    }
+    Ok(Device::Cpu)
+}
+
 /// Trains 3D Gaussian splats on a HY-World `gs_data` directory (images, depths, normals, cameras, the point clouds)
-/// and writes `splats.ply` and `splats.json` into `out_dir`. Runs on the first CUDA device.
-#[cfg(feature = "cuda")]
+/// and writes `splats.ply` and `splats.json` into `out_dir`. Prefers CUDA, then Vulkan, then CPU.
 pub fn train_splats(
     data_dir: &Path,
     out_dir: &Path,
@@ -208,12 +217,11 @@ pub fn train_splats(
         out_dir,
         options,
         progress,
-        &Device::cuda_if_available(0)?,
+        &default_splat_device()?,
     )
 }
 
 /// [`train_splats`] on `device`.
-#[cfg(feature = "cuda")]
 pub fn train_splats_on(
     data_dir: &Path,
     out_dir: &Path,
@@ -221,9 +229,6 @@ pub fn train_splats_on(
     progress: &dyn Progress,
     device: &Device,
 ) -> anyhow::Result<SplatReport> {
-    if !device.is_cuda() {
-        anyhow::bail!("splat training needs a CUDA device");
-    }
     Ok(inference_recon::splatting::train::train_splats(
         data_dir, out_dir, options, device, progress,
     )?)

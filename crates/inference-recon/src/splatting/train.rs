@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use inference_nn::cuda::gsplat::{self, Camera, Frame, Gaussians, RasterSettings};
+use inference_nn::gsplat::{self, Camera, Frame, Gaussians, RasterSettings};
 use inference_tensor::{D, DType, Device, Result, Tensor, Var};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;

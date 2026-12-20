@@ -34,6 +34,7 @@ pub mod embedding;
 pub mod flashinfer;
 pub mod gdn;
 pub mod gguf;
+pub mod gsplat;
 pub mod kv_cache;
 pub mod layers;
 pub mod loaders;

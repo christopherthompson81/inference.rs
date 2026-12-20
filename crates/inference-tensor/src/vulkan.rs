@@ -2218,3 +2218,103 @@ pub fn nonzero(t: &Tensor) -> Result<Tensor> {
         Err(crate::Error::NotCompiledWithVulkanSupport)
     }
 }
+
+/// Forward inputs for Vulkan 3D Gaussian splatting rasterization.
+pub struct GsplatFrame<'a> {
+    pub means: &'a Tensor,
+    pub quats: &'a Tensor,
+    pub log_scales: &'a Tensor,
+    pub logit_opacities: &'a Tensor,
+    pub sh0: &'a Tensor,
+    pub gate: Option<&'a Tensor>,
+    pub viewmat: [f32; 16],
+    pub k: [f32; 9],
+    pub width: usize,
+    pub height: usize,
+    pub eps2d: f32,
+    pub antialiased: bool,
+    pub near_plane: f32,
+    pub far_plane: f32,
+    pub radius_clip: f32,
+    pub tile_size: usize,
+}
+
+/// Forward outputs and saved intermediates of a Vulkan 3DGS render.
+pub struct GsplatRender {
+    pub image: Tensor,
+    pub alpha: Tensor,
+    pub radii: Tensor,
+    pub means2d: Tensor,
+    pub depths: Tensor,
+    pub conics: Tensor,
+    pub compensations: Tensor,
+    pub opacities: Tensor,
+    pub colors: Tensor,
+    pub offsets: Tensor,
+    pub flatten_ids: Tensor,
+    pub last_ids: Tensor,
+    pub n_isects: usize,
+}
+
+/// Gradients produced by [`gsplat_render_backward`].
+pub struct GsplatGrads {
+    pub means: Tensor,
+    pub quats: Tensor,
+    pub log_scales: Tensor,
+    pub logit_opacities: Tensor,
+    pub sh0: Tensor,
+    pub gate: Option<Tensor>,
+    pub means2d: Tensor,
+    pub means2d_abs: Option<Tensor>,
+}
+
+/// Forward 3D Gaussian splatting render on Vulkan.
+pub fn gsplat_render(frame: &GsplatFrame<'_>) -> Result<GsplatRender> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::gsplat_render(frame);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = frame;
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
+/// Backward 3D Gaussian splatting pass on Vulkan.
+pub fn gsplat_render_backward(
+    frame: &GsplatFrame<'_>,
+    render: &GsplatRender,
+    v_image: &Tensor,
+    v_alpha: &Tensor,
+    abs_grad: bool,
+) -> Result<GsplatGrads> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::gsplat_render_backward(
+        frame, render, v_image, v_alpha, abs_grad,
+    );
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (frame, render, v_image, v_alpha, abs_grad);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
+/// In-place DefaultStrategy densification statistics update on Vulkan.
+pub fn gsplat_densify_stats(
+    v_means2d: &Tensor,
+    radii: &Tensor,
+    width: usize,
+    height: usize,
+    grad2d: &Tensor,
+    count: &Tensor,
+    max_radii: &Tensor,
+) -> Result<()> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::gsplat_densify_stats(
+        v_means2d, radii, width, height, grad2d, count, max_radii,
+    );
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (v_means2d, radii, width, height, grad2d, count, max_radii);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}

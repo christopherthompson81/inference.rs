@@ -1,0 +1,34 @@
+#version 450
+// DefaultStrategy densification statistics update over visible Gaussians.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer VMeans2d { float v_means2d[]; };
+layout(std430, binding = 1) readonly buffer Radii { int radii[]; };
+layout(std430, binding = 2) buffer Grad2d { float grad2d[]; };
+layout(std430, binding = 3) buffer Count { float count[]; };
+layout(std430, binding = 4) buffer MaxRadii { float max_radii[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    float half_w;
+    float half_h;
+    float inv_max_side;
+} pc;
+
+void main() {
+    uint g = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u) + gl_GlobalInvocationID.x;
+    if (g >= pc.n) {
+        return;
+    }
+    int rx = radii[2u * g];
+    int ry = radii[2u * g + 1u];
+    if (rx <= 0 || ry <= 0) {
+        return;
+    }
+    float gx = v_means2d[2u * g] * pc.half_w;
+    float gy = v_means2d[2u * g + 1u] * pc.half_h;
+    grad2d[g] += sqrt(gx * gx + gy * gy);
+    count[g] += 1.0;
+    max_radii[g] = max(max_radii[g], float(max(rx, ry)) * pc.inv_max_side);
+}
