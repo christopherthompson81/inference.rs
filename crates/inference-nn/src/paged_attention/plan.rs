@@ -980,7 +980,7 @@ mod tests {
             attention_backend: AttentionBackendKind::FlashInfer,
         };
         assert_eq!(fattn_paged_prefill_supported(input), fattn_reads_cache(128));
-        // 512 runs only GQA-batched: query heads sharing a KV head (Gemma 4's full layers, 16 over 1), not one each
+        // 512 runs both GQA-batched (Gemma 4's full layers, 16 over 1) and MHA (one KV head each)
         let wide = PrefixPrefillPlanInput {
             head_size: 512,
             q_heads: 16,
@@ -988,10 +988,13 @@ mod tests {
             ..input
         };
         assert_eq!(fattn_paged_prefill_supported(wide), fattn_reads_cache(128));
-        assert!(!fattn_paged_prefill_supported(PrefixPrefillPlanInput {
-            kv_heads: 16,
-            ..wide
-        }));
+        assert_eq!(
+            fattn_paged_prefill_supported(PrefixPrefillPlanInput {
+                kv_heads: 16,
+                ..wide
+            }),
+            fattn_reads_cache(128)
+        );
         // padded rows put each sequence's queries at the wrong end of its keys
         assert!(!fattn_paged_prefill_supported(PrefixPrefillPlanInput {
             query_layout_is_dense: false,

@@ -3836,10 +3836,14 @@ mod tests {
             true,
             true,
             DType::F16,
-            512,
+            64,
             true,
             false
         ));
+        assert_eq!(
+            packed_varlen_flash_is_usable(true, true, DType::F16, 512, true, false),
+            cfg!(feature = "cuda")
+        );
         assert!(!packed_varlen_flash_is_usable(
             true,
             true,

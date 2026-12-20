@@ -23,7 +23,7 @@ const MAX_DEVICES: usize = 16;
 // The MLA head dim: fattn reads V out of K's tiles for it (`V_is_K_view = DKQ == 576`, fattn-mma-f16.cuh)
 const MLA_HEAD_DIM: usize = 576;
 // fattn.cu runs these head dims only with the GQA optimisation, which needs a mask (ggml_cuda_get_best_fattn_kernel)
-const GQA_ONLY_HEAD_DIMS: [usize; 4] = [192, 320, 512, 576];
+const GQA_ONLY_HEAD_DIMS: [usize; 3] = [192, 320, 576];
 // Head dims paged calls run at: the mma kernel's, less 40/72 (no mma instance), 192/320 (V narrower than K) and 576
 const PAGED_HEAD_DIMS: [usize; 7] = [64, 80, 96, 112, 128, 256, 512];
 // ggml_cuda_get_max_cpy_bytes: f32 Q rows load in 16-byte chunks, and gqa_opt_applies wants 16-byte Q strides
@@ -603,8 +603,10 @@ impl Fattn<'_> {
             (None, None) => (bhsd(a.k, k_dt, k_l)?, bhsd(a.v, v_dt, v_l)?),
         };
         let sequences = self.paged.is_some() || self.q_seqs.is_some() || self.kv_seqs.is_some();
-        // sequences of their own lengths need a mask; without a tensor the kernel builds it from the lengths
-        if self.opts.mask.is_none() && sequences {
+        // sequences of their own lengths need a mask; head 512 has no vec kernel, so maskless GQA calls also take
+        // an implicit mask to hit the ncols2 > 1 tensor-core path instead of ncols2 = 1
+        let gqa_512 = head_dim == 512 && h > k_t.ne[2] as usize;
+        if self.opts.mask.is_none() && (sequences || gqa_512) {
             lay.implicit_mask = 1;
         }
         let mask = match (&self.opts.mask, a.mask) {

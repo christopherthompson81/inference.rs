@@ -803,10 +803,14 @@ template<int stride_tile, bool swz, int nwarps, int nbatch_fa, bool use_cp_async
 static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
         const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices, const bool KV_convert,
-        const fattn_layout & lay, const int sequence, const bool V, const int col2) {
+        const fattn_layout & lay, const int sequence, const bool V, const int col2, const int kv_len) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-    // the layout is a kernel parameter, so reading the rows from it here costs no registers in the callers
-    const fattn_kv_rows rows = fattn_sequence_rows(lay, sequence, V);
+    // the layout is a kernel parameter, so reading the rows from it here costs no registers in the callers;
+    // a dense implicit-mask tail tile bounds rows.len so GQA-batched kernels need no separate oob_check instantiation
+    fattn_kv_rows rows = fattn_sequence_rows(lay, sequence, V);
+    if (!rows.table && rows.len == INT_MAX && lay.implicit_mask && k_VKQ_0 + nbatch_fa > kv_len) {
+        rows.len = kv_len;
+    }
     // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
     // The minimum granularity is 16 bytes.
     constexpr int h2_per_chunk = 16/sizeof(half2);
@@ -1096,7 +1100,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             __syncthreads();
         } else {
             flash_attn_ext_f16_load_tile<stride_tile_V, swz_V, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, ncols1*ncols2>
-                (V_h2, tile_V, nbatch_V2, stride_V, k_VKQ_0, k_VKQ_sup, nullptr, KV_convert, lay, sequence, true, 0);
+                (V_h2, tile_V, nbatch_V2, stride_V, k_VKQ_0, k_VKQ_sup, nullptr, KV_convert, lay, sequence, true, 0, qkv.y);
         }
     } else {
         // the sparse mask values are gathered per element, always load them synchronously
@@ -1121,7 +1125,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             const int k0_diff = k0_stop - k0_start;
             constexpr bool use_cp_async = nstages == 1;
             flash_attn_ext_f16_load_tile<stride_tile_K, swz_K, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, ncols1*ncols2>
-                (K_h2, tile_K, k0_diff, stride_K, k_VKQ_0, k_VKQ_sup, indices, KV_convert, lay, sequence, false, k0_start);
+                (K_h2, tile_K, k0_diff, stride_K, k_VKQ_0, k_VKQ_sup, indices, KV_convert, lay, sequence, false, k0_start, qkv.y);
             if (use_cp_async) {
                 cp_async_wait_all();
             }
@@ -1475,7 +1479,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     fattn_sequence_rows(lay, sequence, false), lay.quant_head_dim, stage_K, stride_K, k_VKQ_0 + nbatch_fa);
             } else {
                 flash_attn_ext_f16_load_tile<stride_tile_K, swz_K, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, ncols1*ncols2>
-                    (K_h2, tile_K, nbatch_K2, stride_K, k_VKQ_0 + nbatch_fa, k_VKQ_sup, nullptr, KV_convert, lay, sequence, false, 0);
+                    (K_h2, tile_K, nbatch_K2, stride_K, k_VKQ_0 + nbatch_fa, k_VKQ_sup, nullptr, KV_convert, lay, sequence, false, 0, qkv.y);
             }
         }
         if (quant_stage) {
@@ -1497,7 +1501,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
                 constexpr bool use_cp_async = nstages == 1;
                 flash_attn_ext_f16_load_tile<stride_tile_V, swz_V, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, ncols1*ncols2>
-                    (V_h2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices, KV_convert, lay, sequence, true, i0_start/2);
+                    (V_h2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices, KV_convert, lay, sequence, true, i0_start/2, qkv.y);
                 if (use_cp_async) {
                     cp_async_wait_all();
                 }
@@ -1832,7 +1836,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 lay.quant_head_dim, fattn_quant_stage_K<ncols1, nbatch_fa>(tile_mask), stride_K, kb0*nbatch_fa);
         } else {
             flash_attn_ext_f16_load_tile<stride_tile_K, swz_K, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, ncols1*ncols2>
-                (K_h2, tile_K, nbatch_K2, stride_K, kb0*nbatch_fa, k_VKQ_sup, nullptr, KV_convert, lay, sequence, false, 0);
+                (K_h2, tile_K, nbatch_K2, stride_K, kb0*nbatch_fa, k_VKQ_sup, nullptr, KV_convert, lay, sequence, false, 0, qkv.y);
         }
     }
 
@@ -2700,6 +2704,10 @@ DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(112, 112,  64)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(128, 128,  64)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(256, 256,  64)
 
+extern DECL_FATTN_MMA_F16_CASE(512, 512,  8,  1);
+extern DECL_FATTN_MMA_F16_CASE(512, 512, 16,  1);
+extern DECL_FATTN_MMA_F16_CASE(512, 512, 32,  1);
+extern DECL_FATTN_MMA_F16_CASE(512, 512, 64,  1);
 extern DECL_FATTN_MMA_F16_CASE(512, 512,  4,  2);
 extern DECL_FATTN_MMA_F16_CASE(512, 512,  8,  2);
 extern DECL_FATTN_MMA_F16_CASE(512, 512, 16,  2);

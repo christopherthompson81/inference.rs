@@ -6,10 +6,10 @@ use crate::attention::FlashKMeta;
 use crate::attention::sliding_window_left;
 use crate::attention::{FlashParams, SdpaParams};
 
-// Head dims fattn takes in every layout (dense, packed, any GQA ratio): 192/320/512/576 run only GQA-batched
-const FATTN_HEAD_DIMS: [usize; 6] = [64, 80, 96, 112, 128, 256];
-// fattn instantiates softcap only at these (and 512)
-const FATTN_SOFTCAP_HEAD_DIMS: [usize; 2] = [128, 256];
+// Head dims fattn takes in every layout (dense, packed, any GQA ratio): 192/320/576 run only GQA-batched
+const FATTN_HEAD_DIMS: [usize; 7] = [64, 80, 96, 112, 128, 256, 512];
+// fattn instantiates softcap only at these head dims
+const FATTN_SOFTCAP_HEAD_DIMS: [usize; 3] = [128, 256, 512];
 // Head dims only fattn's tile kernel takes (no mma, paged or packed instance): SigLIP-style vision towers (72)
 const FATTN_TILE_HEAD_DIMS: [usize; 2] = [40, 72];
 // f16 elements per 16-byte mask row chunk
@@ -26,8 +26,7 @@ pub fn fattn_supports(head_dim: usize, has_softcap: bool) -> bool {
         && (!has_softcap || FATTN_SOFTCAP_HEAD_DIMS.contains(&head_dim))
 }
 
-/// Whether fattn reads a paged cache at this head dim and GQA shape: the dense dims, and the GQA-only ones (512) when
-/// query heads share KV heads.
+/// Whether fattn reads a paged cache at this head dim and GQA shape.
 pub fn fattn_paged_supports(
     head_dim: usize,
     q_heads: usize,
@@ -251,6 +250,23 @@ fn flash_attn_v3(
     if !matches!(head_dim, 64 | 128 | 256 | 512) {
         inference_tensor::bail!("FlashAttention v3 does not support head_dim={head_dim}");
     }
+    let (k_exp, v_exp) =
+        if sdpa_params.n_kv_groups > crate::attention::FLASH_ATTN_NATIVE_MAX_GQA_GROUP {
+            (
+                Some(
+                    crate::attention::repeat_kv(k.transpose(1, 2)?, sdpa_params.n_kv_groups)?
+                        .transpose(1, 2)?,
+                ),
+                Some(
+                    crate::attention::repeat_kv(v.transpose(1, 2)?, sdpa_params.n_kv_groups)?
+                        .transpose(1, 2)?,
+                ),
+            )
+        } else {
+            (None, None)
+        };
+    let k = k_exp.as_ref().unwrap_or(k);
+    let v = v_exp.as_ref().unwrap_or(v);
     let (b_sz, seq_len, _n_attn_heads, _head_dim) = q.dims4()?;
     let default_causal = seq_len > 1;
     let use_varlen =
@@ -438,11 +454,14 @@ mod tests {
     fn backend_capabilities_reject_unsupported_softcap_and_head_dims() {
         assert!(!flash_backend_supports(640, false));
         assert_eq!(flash_backend_supports(128, true), fattn_supports(128, true));
+        assert_eq!(flash_backend_supports(512, true), fattn_supports(512, true));
+        assert_eq!(
+            flash_backend_supports_sdpa(512, false, true),
+            fattn_supports(512, false)
+        );
         assert!(!flash_backend_supports(64, true));
-        assert!(!flash_backend_supports(512, true));
         assert!(!flash_backend_supports(320, false));
         assert!(!flash_backend_supports_sdpa(320, false, true));
-        assert!(!flash_backend_supports_sdpa(512, false, true));
     }
 
     // vision towers hand over `(b, seq, heads, d)` views of heads-major storage; padding must keep rows fattn can read

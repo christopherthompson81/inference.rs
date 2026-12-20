@@ -82,14 +82,6 @@ fn masked_flash_attn(
     {
         return Ok(None);
     }
-    let (k, v) = if sdpa_params.n_kv_groups > FLASH_ATTN_NATIVE_MAX_GQA_GROUP {
-        (
-            repeat_kv(k.clone(), sdpa_params.n_kv_groups)?,
-            repeat_kv(v.clone(), sdpa_params.n_kv_groups)?,
-        )
-    } else {
-        (k.clone(), v.clone())
-    };
     let (q, k, v) = (q.transpose(1, 2)?, k.transpose(1, 2)?, v.transpose(1, 2)?);
     backends::fattn_masked(&q, &k, &v, mask, sdpa_params)?
         .map(|out| out.transpose(1, 2))
@@ -321,7 +313,7 @@ where
     Tensor::cat(&attn_chunks, 2)
 }
 
-fn repeat_kv(x: Tensor, n_rep: usize) -> Result<Tensor> {
+pub(crate) fn repeat_kv(x: Tensor, n_rep: usize) -> Result<Tensor> {
     if n_rep == 1 {
         Ok(x)
     } else {
@@ -513,31 +505,6 @@ impl Sdpa {
             || q.device().is_cuda() && crate::utils::using_flash_attn() && q.dtype() != DType::F32;
 
         if can_use_flash {
-            let expanded_kv = if q.device().is_cuda()
-                && crate::utils::using_flash_attn()
-                && q.dtype() != DType::F32
-                && sdpa_params.n_kv_groups > FLASH_ATTN_NATIVE_MAX_GQA_GROUP
-            {
-                Some((
-                    repeat_kv(k.clone(), sdpa_params.n_kv_groups)?,
-                    repeat_kv(v.clone(), sdpa_params.n_kv_groups)?,
-                    SdpaParams {
-                        n_kv_groups: 1,
-                        softcap: sdpa_params.softcap,
-                        softmax_scale: sdpa_params.softmax_scale,
-                        sliding_window: sdpa_params.sliding_window,
-                        sinks: sdpa_params.sinks.clone(),
-                        chunk: None,
-                    },
-                ))
-            } else {
-                None
-            };
-            let (k, v, sdpa_params) = match &expanded_kv {
-                Some((k, v, sdpa_params)) => (k, v, sdpa_params),
-                None => (k, v, sdpa_params),
-            };
-
             let head_dim = q.dim(3)?;
             let packed = flash_params.is_some_and(|params| params.packed);
             let has_softcap = sdpa_params.softcap.is_some();
@@ -1110,6 +1077,7 @@ mod tests {
             causal_flash_masks_f32_on_cuda,
             custom_masks_at_unaligned_key_lengths_match_the_cpu,
             custom_masks_on_cuda_run_fattn_and_match_the_cpu,
+            head_512_maskless_on_cuda_runs_fattn_and_matches_the_cpu,
             sinks_prefill_on_cuda_matches_the_cpu
         ]
     );
@@ -1492,6 +1460,82 @@ mod tests {
                 assert!(
                     diff < SINKS_BF16_TOLERANCE,
                     "{label} batch {b}: max abs diff {diff}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // Head-512 maskless GQA decode (q16/kv1, aligned and unaligned KV) and MHA bidirectional prompt (q8/kv8)
+    // must hit fattn directly in BF16 and F16 without expanding K/V or falling back to unfused SDPA.
+    #[cfg(feature = "cuda")]
+    fn head_512_maskless_on_cuda_runs_fattn_and_matches_the_cpu() -> CandleResult<()> {
+        crate::skip_without_cuda!();
+        let dev = Device::new_cuda(0)?;
+        let d = 512;
+        let cases = [
+            ("decode_aligned", 16, 1, 1, 512),
+            ("decode_unaligned", 16, 1, 1, 300),
+            ("bidirectional_aligned", 8, 8, 128, 128),
+            ("bidirectional_unaligned", 8, 8, 128, 300),
+        ];
+        for dtype in [DType::BF16, DType::F16] {
+            for (label, h, kv_h, q_len, k_len) in cases {
+                let rand = |heads, seq| {
+                    Tensor::randn(0f32, 0.5, (1, heads, seq, d), &Device::Cpu)?
+                        .to_dtype(dtype)?
+                        .to_dtype(DType::F32)
+                };
+                let (q, k, v) = (rand(h, q_len)?, rand(kv_h, k_len)?, rand(kv_h, k_len)?);
+                let sdpa_params = SdpaParams {
+                    n_kv_groups: h / kv_h,
+                    softcap: None,
+                    softmax_scale: 1. / (d as f32).sqrt(),
+                    sliding_window: None,
+                    sinks: None,
+                    chunk: None,
+                };
+                let flash = FlashParams::empty(false);
+                let expected = Sdpa.run_attention(
+                    &q,
+                    &k,
+                    &v,
+                    &AttentionMask::None,
+                    Some(&flash),
+                    &sdpa_params,
+                )?;
+                let on_gpu = |t: &Tensor| t.to_device(&dev)?.to_dtype(dtype);
+                let (gq, gk, gv) = (on_gpu(&q)?, on_gpu(&k)?, on_gpu(&v)?);
+                assert!(
+                    flash_attn(
+                        &gq.transpose(1, 2)?,
+                        &gk.transpose(1, 2)?,
+                        &gv.transpose(1, 2)?,
+                        Some(&flash),
+                        &sdpa_params,
+                    )?
+                    .is_some(),
+                    "{label} {dtype:?}: fattn declined"
+                );
+                let out = Sdpa
+                    .run_attention(
+                        &gq,
+                        &gk,
+                        &gv,
+                        &AttentionMask::None,
+                        Some(&flash),
+                        &sdpa_params,
+                    )?
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?;
+                let diff = (out - &expected)?
+                    .abs()?
+                    .flatten_all()?
+                    .max(0)?
+                    .to_scalar::<f32>()?;
+                assert!(
+                    diff < SINKS_BF16_TOLERANCE,
+                    "{label} {dtype:?}: max abs diff {diff}"
                 );
             }
         }
