@@ -4,7 +4,9 @@ use inference_tensor::nn::{
     Conv2d, Conv2dConfig, LayerNorm, Linear, Module, VarBuilder, conv2d, layer_norm, linear, ops,
 };
 use inference_tensor::vulkan::RelPosAttn;
-use inference_tensor::{CpuStorage, CustomOp2, D, DType, Device, Layout, Result, Shape, Tensor};
+use inference_tensor::{
+    CpuStorage, CustomOp2, D, DType, Device, FloatDType, Layout, Result, Shape, Tensor,
+};
 use rayon::prelude::*;
 
 use super::config::{ChunkedContext, EncoderConfig};
@@ -499,6 +501,48 @@ impl RelPositionAttention {
 // but for its exp: the sum and the shift's strided read had each taken a pass over every head's scores
 struct RelShiftSoftmax;
 
+fn rel_shift_softmax_row(dst: &mut [f32]) {
+    let keys = dst.len();
+    let mut max = f32::NEG_INFINITY;
+    // SAFETY: `dst` holds `keys` values
+    unsafe { f32::vec_reduce_max(dst.as_ptr(), &mut max, keys) };
+    // Cephes' exp (~1e-7 relative) vectorizes where libm's is a call an element: a tenth of the encoder
+    for d in dst.iter_mut() {
+        *d = fast_exp(*d - max);
+    }
+    let mut sum = 0f32;
+    // SAFETY: as above
+    unsafe { f32::vec_reduce_sum(dst.as_ptr(), &mut sum, keys) };
+    for d in dst.iter_mut() {
+        *d /= sum;
+    }
+}
+
+fn rel_shift_softmax_half<T: FloatDType>(
+    content: &[T],
+    position: &[T],
+    rows: usize,
+    keys: usize,
+    wide: usize,
+) -> Vec<T> {
+    let mut out = vec![T::from_f64(0.0); content.len()];
+    out.par_chunks_mut(keys).enumerate().for_each_init(
+        || vec![0f32; keys],
+        |buf, (row, dst)| {
+            let shift = rows - 1 - row % rows;
+            let pos = &position[row * wide + shift..][..keys];
+            for ((b, c), p) in buf.iter_mut().zip(&content[row * keys..]).zip(pos) {
+                *b = c.to_f64() as f32 + p.to_f64() as f32;
+            }
+            rel_shift_softmax_row(buf);
+            for (d, &b) in dst.iter_mut().zip(buf.iter()) {
+                *d = T::from_f64(f64::from(b));
+            }
+        },
+    );
+    out
+}
+
 impl CustomOp2 for RelShiftSoftmax {
     fn name(&self) -> &'static str {
         "rel-shift-softmax"
@@ -511,49 +555,48 @@ impl CustomOp2 for RelShiftSoftmax {
         position: &CpuStorage,
         position_l: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
-        let (CpuStorage::F32(content), CpuStorage::F32(position)) = (content, position) else {
-            inference_tensor::bail!("rel-shift-softmax takes f32 scores")
-        };
         let (Some((c0, c1)), Some((p0, p1))) = (
             content_l.contiguous_offsets(),
             position_l.contiguous_offsets(),
         ) else {
             inference_tensor::bail!("rel-shift-softmax takes contiguous scores")
         };
-        let (content, position) = (&content[c0..c1], &position[p0..p1]);
         let dims = content_l.dims();
         let (rows, keys) = (dims[dims.len() - 2], dims[dims.len() - 1]);
         let wide = position_l.dims()[dims.len() - 1];
         if wide + 1 < rows + keys {
             inference_tensor::bail!("{wide} position columns for {rows} rows over {keys} keys")
         }
-        let mut out = Vec::with_capacity(content.len());
-        // SAFETY: f32 takes any bit pattern, and every row is written below before it is read
-        #[allow(clippy::uninit_vec)]
-        unsafe {
-            out.set_len(content.len())
+        let storage = match (content, position) {
+            (CpuStorage::F32(content), CpuStorage::F32(position)) => {
+                let (content, position) = (&content[c0..c1], &position[p0..p1]);
+                let mut out = Vec::with_capacity(content.len());
+                // SAFETY: f32 takes any bit pattern, and every row is written below before it is read
+                #[allow(clippy::uninit_vec)]
+                unsafe {
+                    out.set_len(content.len())
+                };
+                out.par_chunks_mut(keys).enumerate().for_each(|(row, dst)| {
+                    let shift = rows - 1 - row % rows;
+                    let pos = &position[row * wide + shift..][..keys];
+                    for ((d, c), p) in dst.iter_mut().zip(&content[row * keys..]).zip(pos) {
+                        *d = c + p;
+                    }
+                    rel_shift_softmax_row(dst);
+                });
+                CpuStorage::F32(out)
+            }
+            (CpuStorage::BF16(content), CpuStorage::BF16(position)) => CpuStorage::BF16(
+                rel_shift_softmax_half(&content[c0..c1], &position[p0..p1], rows, keys, wide),
+            ),
+            (CpuStorage::F16(content), CpuStorage::F16(position)) => CpuStorage::F16(
+                rel_shift_softmax_half(&content[c0..c1], &position[p0..p1], rows, keys, wide),
+            ),
+            _ => {
+                inference_tensor::bail!("rel-shift-softmax takes matching f32, bf16 or f16 scores")
+            }
         };
-        out.par_chunks_mut(keys).enumerate().for_each(|(row, dst)| {
-            let shift = rows - 1 - row % rows;
-            let pos = &position[row * wide + shift..][..keys];
-            for ((d, c), p) in dst.iter_mut().zip(&content[row * keys..]).zip(pos) {
-                *d = c + p;
-            }
-            let mut max = f32::NEG_INFINITY;
-            // SAFETY: `dst` holds `keys` values
-            unsafe { f32::vec_reduce_max(dst.as_ptr(), &mut max, keys) };
-            // Cephes' exp (~1e-7 relative) vectorizes where libm's is a call an element: a tenth of the encoder
-            for d in dst.iter_mut() {
-                *d = fast_exp(*d - max);
-            }
-            let mut sum = 0f32;
-            // SAFETY: as above
-            unsafe { f32::vec_reduce_sum(dst.as_ptr(), &mut sum, keys) };
-            for d in dst.iter_mut() {
-                *d /= sum;
-            }
-        });
-        Ok((CpuStorage::F32(out), Shape::from_dims(dims)))
+        Ok((storage, Shape::from_dims(dims)))
     }
 }
 
@@ -1123,14 +1166,28 @@ mod tests {
     // the fused CPU softmax gives what the shift, the sum and the softmax give apart, to its exp's rounding
     #[test]
     fn the_fused_rel_shift_softmax_matches_its_composite() -> Result<()> {
-        const FAST_EXP_TOLERANCE: f32 = 1e-6;
         let (heads, rows, keys) = (2, 5, 9);
         let content = Tensor::randn(0f32, 2., (1, heads, rows, keys), &Device::Cpu)?;
         let position = Tensor::randn(0f32, 2., (1, heads, rows, rows + keys - 1), &Device::Cpu)?;
-        let fused = content.apply_op2_no_bwd(&position, &RelShiftSoftmax)?;
-        let apart = ops::softmax_last_dim(&(&content + rel_shift(&position, keys)?)?)?;
-        let off = (fused - apart)?.abs()?.max_all()?.to_scalar::<f32>()?;
-        assert!(off < FAST_EXP_TOLERANCE, "{off}");
+        for (dtype, tolerance) in [
+            (DType::F32, 1e-6f32),
+            (DType::BF16, 1e-2),
+            (DType::F16, 1e-3),
+        ] {
+            let c = content.to_dtype(dtype)?;
+            let p = position.to_dtype(dtype)?;
+            let fused = c.apply_op2_no_bwd(&p, &RelShiftSoftmax)?;
+            assert_eq!(fused.dtype(), dtype);
+            let apart = ops::softmax_last_dim(
+                &(c.to_dtype(DType::F32)? + rel_shift(&p.to_dtype(DType::F32)?, keys)?)?,
+            )?
+            .to_dtype(dtype)?;
+            let off = (fused.to_dtype(DType::F32)? - apart.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(off < tolerance, "{dtype:?}: {off}");
+        }
         Ok(())
     }
 
