@@ -1404,6 +1404,10 @@ mod vulkan_block_tests {
             (GgufType::Iq1Kt, BlockKind::Iq1Kt),
             (GgufType::Iq2Kt, BlockKind::Iq2Kt),
             (GgufType::Iq3Kt, BlockKind::Iq3Kt),
+            (GgufType::Iq4Kt, BlockKind::Iq4Kt),
+            (GgufType::Iq5K, BlockKind::Iq5K),
+            (GgufType::Iq6K, BlockKind::Iq6K),
+            (GgufType::Iq5Ks, BlockKind::Iq5Ks),
         ] {
             let bytes = blocks(ty, EXPERTS * ROWS, 7);
             let w = reference(ty, &bytes, (EXPERTS, ROWS, COLS))?;
@@ -1631,6 +1635,10 @@ mod vulkan_block_tests {
             GgufType::Iq1Kt,
             GgufType::Iq2Kt,
             GgufType::Iq3Kt,
+            GgufType::Iq4Kt,
+            GgufType::Iq5K,
+            GgufType::Iq6K,
+            GgufType::Iq5Ks,
         ] {
             let bytes = blocks(ty, ROWS, 11);
             let w = Tensor::from_vec(

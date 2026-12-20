@@ -7,9 +7,8 @@ gguf_llama_q6_k bf16 widened:convert_bf16,convert_f16_bf16
 gguf_llama_q6_k f16 widened:convert_f16_f16,convert_half_f16,widen_f16
 gguf_llama_iq4_xs bf16 widened:convert_bf16,convert_f16_bf16
 gguf_llama_iq4_xs f16 widened:convert_f16_f16,convert_half_f16,widen_f16
-gguf_llama_iq4_kt f32 error
-gguf_llama_iq4_kt bf16 error widened:convert_bf16
-gguf_llama_iq4_kt f16 error widened:convert_f16
+gguf_llama_iq4_kt bf16 widened:convert_bf16,convert_f16_bf16
+gguf_llama_iq4_kt f16 widened:convert_f16_f16,widen_f16
 gguf_llama_mxfp4 bf16 widened:convert_bf16,convert_f16_bf16
 gguf_llama_mxfp4 f16 widened:convert_f16_f16,widen_f16
 gguf_llama_nvfp4 bf16 widened:convert_bf16,convert_f16_bf16
