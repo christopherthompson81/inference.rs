@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use serde_json::Value as Json;
 
-use super::metadata::{DefaultValue, Hparams, MetadataWriter, count};
+use super::metadata::{DefaultValue, Hparams, MetadataWriter, count, write_sampling_metadata};
 use super::{Checkpoint, ConvertOptions, Converted, Emitted, FloatType, ValueOp, vocab};
 
 const ARCHITECTURE: &str = "nemotron_h_moe";
@@ -215,6 +215,7 @@ fn metadata(
     let mut w = MetadataWriter::default();
     w.string("general.architecture", ARCHITECTURE);
     w.string("general.type", "model");
+    write_sampling_metadata(&checkpoint.dir, &mut w);
     let layers = layout.count();
     // TextModel
     w.u32(key("block_count"), layers)?;

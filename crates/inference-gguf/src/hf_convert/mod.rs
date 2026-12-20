@@ -4,6 +4,7 @@
 mod metadata;
 mod nemotron_h;
 mod pre_hashes;
+mod text;
 mod vocab;
 
 use std::collections::HashMap;
@@ -256,6 +257,12 @@ enum ValueOp {
     NegExp,
     // `LlamaModel.permute`: each head's rotary halves interleaved, rows of `heads` heads
     RotaryPermute { heads: usize },
+    // Synthesized tensor (e.g. Llama 3 `rope_freqs.weight`) with no checkpoint source tensor
+    Generated(Vec<f32>),
+    // Splits a 3D `[n_expert, 2*n_ff, n_embd]` tensor along axis 1 into its first (`second=false`) or second half
+    SplitHalf { second: bool },
+    // Gemma / Gemma 2 RMSNorm weights are stored centered at 0 in HF and shifted by +1.0 in GGUF
+    AddOne,
 }
 
 /// One GGUF tensor: its checkpoint parts (stacked or concatenated along the outermost dimension), what is done to
@@ -307,6 +314,7 @@ pub struct HfGgufSource {
 #[derive(Clone, Copy)]
 enum Architecture {
     NemotronH,
+    Text(text::TextFamily),
 }
 
 fn architecture(dir: &Path) -> Result<Option<Architecture>> {
@@ -318,6 +326,15 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         .unwrap_or_default();
     Ok(classes.iter().find_map(|class| match *class {
         "NemotronHForCausalLM" => Some(Architecture::NemotronH),
+        "LlamaForCausalLM" | "LLaMAForCausalLM" | "MistralForCausalLM" | "MixtralForCausalLM"
+        | "LlamaModel" => Some(Architecture::Text(text::TextFamily::Llama)),
+        "SmolLM3ForCausalLM" => Some(Architecture::Text(text::TextFamily::SmolLm3)),
+        "Qwen2ForCausalLM" | "Qwen2Model" => Some(Architecture::Text(text::TextFamily::Qwen2)),
+        "Qwen2MoeForCausalLM" => Some(Architecture::Text(text::TextFamily::Qwen2Moe)),
+        "Qwen3ForCausalLM" | "Qwen3Model" => Some(Architecture::Text(text::TextFamily::Qwen3)),
+        "Qwen3MoeForCausalLM" => Some(Architecture::Text(text::TextFamily::Qwen3Moe)),
+        "GemmaForCausalLM" => Some(Architecture::Text(text::TextFamily::Gemma)),
+        "Gemma2ForCausalLM" => Some(Architecture::Text(text::TextFamily::Gemma2)),
         _ => None,
     }))
 }
@@ -336,6 +353,7 @@ impl HfGgufSource {
             .unwrap_or_else(|| checkpoint.guessed_outtype());
         let converted = match arch {
             Architecture::NemotronH => nemotron_h::convert(&checkpoint, outtype, options)?,
+            Architecture::Text(family) => text::convert(&checkpoint, family, outtype, options)?,
         };
         let mut plans = HashMap::new();
         let mut tensor_order = Vec::new();
@@ -399,26 +417,47 @@ impl HfGgufSource {
 
     fn build(&self, plan: &TensorPlan) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        for part in &plan.parts {
-            let source = self.checkpoint.tensor(part)?;
-            let mut raw = self.checkpoint.raw(part)?;
-            if let ValueOp::RotaryPermute { heads } = plan.op {
-                raw = rotary_permute(&raw, &source.shape, source.dtype.size(), heads)
-                    .with_context(|| format!("permuting {part} for {}", plan.name))?;
-            }
-            if plan.op != ValueOp::NegExp && source.dtype.ggml() == plan.ggml {
-                out.extend_from_slice(&raw);
-                continue;
-            }
-            let mut values = decode(&raw, source.dtype);
-            if plan.op == ValueOp::NegExp {
-                for v in &mut values {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let exp = f64::from(*v).exp() as f32;
-                    *v = -exp;
+        if let ValueOp::Generated(values) = &plan.op {
+            encode(values, plan.ggml, &mut out);
+        } else {
+            for part in &plan.parts {
+                let source = self.checkpoint.tensor(part)?;
+                let mut raw = self.checkpoint.raw(part)?;
+                match plan.op {
+                    ValueOp::RotaryPermute { heads } => {
+                        raw = rotary_permute(&raw, &source.shape, source.dtype.size(), heads)
+                            .with_context(|| format!("permuting {part} for {}", plan.name))?;
+                    }
+                    ValueOp::SplitHalf { second } => {
+                        raw = split_axis1_half(&raw, &source.shape, source.dtype.size(), second)
+                            .with_context(|| format!("splitting {part} for {}", plan.name))?;
+                    }
+                    ValueOp::None | ValueOp::NegExp | ValueOp::AddOne | ValueOp::Generated(_) => {}
                 }
+                if !matches!(plan.op, ValueOp::NegExp | ValueOp::AddOne)
+                    && source.dtype.ggml() == plan.ggml
+                {
+                    out.extend_from_slice(&raw);
+                    continue;
+                }
+                let mut values = decode(&raw, source.dtype);
+                match plan.op {
+                    ValueOp::NegExp => {
+                        for v in &mut values {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let exp = f64::from(*v).exp() as f32;
+                            *v = -exp;
+                        }
+                    }
+                    ValueOp::AddOne => {
+                        for v in &mut values {
+                            *v += 1.0;
+                        }
+                    }
+                    _ => {}
+                }
+                encode(&values, plan.ggml, &mut out);
             }
-            encode(&values, plan.ggml, &mut out);
         }
         let elements = plan.shape.iter().product::<usize>();
         let size = match plan.ggml {
@@ -435,12 +474,29 @@ impl HfGgufSource {
     }
 }
 
+// splits a 3D `[outer, 2*mid, inner]` tensor along axis 1 into its first (`second=false`) or second half
+fn split_axis1_half(raw: &[u8], shape: &[usize], elem: usize, second: bool) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        shape.len() == 3 && shape[1].is_multiple_of(2),
+        "cannot split shape {shape:?} in half along axis 1"
+    );
+    let (outer, mid, inner) = (shape[0], shape[1], shape[2]);
+    let half_bytes = (mid / 2) * inner * elem;
+    let slice_bytes = mid * inner * elem;
+    let mut out = Vec::with_capacity(outer * half_bytes);
+    for o in 0..outer {
+        let base = o * slice_bytes + if second { half_bytes } else { 0 };
+        out.extend_from_slice(&raw[base..base + half_bytes]);
+    }
+    Ok(out)
+}
+
 // rows of `heads` heads, each `[2, half]` rows reordered to `[half, 2]`
 fn rotary_permute(raw: &[u8], shape: &[usize], elem: usize, heads: usize) -> Result<Vec<u8>> {
     let rows = shape.first().copied().unwrap_or(0);
     let row_bytes = shape[1..].iter().product::<usize>() * elem;
     anyhow::ensure!(
-        heads > 0 && rows % (2 * heads) == 0,
+        heads > 0 && rows.is_multiple_of(2 * heads),
         "{rows} rows do not split into {heads} heads' rotary halves"
     );
     let half = rows / heads / 2;
@@ -555,5 +611,15 @@ mod tests {
         let raw = (0u8..8).collect::<Vec<_>>();
         let out = rotary_permute(&raw, &[8, 1], 1, 2).unwrap();
         assert_eq!(out, vec![0, 2, 1, 3, 4, 6, 5, 7]);
+    }
+
+    #[test]
+    fn split_axis1_half_splits_3d_tensor_into_gate_and_up_halves() {
+        // [outer=2, mid=4, inner=2], 1 byte per element
+        let raw = (0u8..16).collect::<Vec<_>>();
+        let first = split_axis1_half(&raw, &[2, 4, 2], 1, false).unwrap();
+        let second = split_axis1_half(&raw, &[2, 4, 2], 1, true).unwrap();
+        assert_eq!(first, vec![0, 1, 2, 3, 8, 9, 10, 11]);
+        assert_eq!(second, vec![4, 5, 6, 7, 12, 13, 14, 15]);
     }
 }
