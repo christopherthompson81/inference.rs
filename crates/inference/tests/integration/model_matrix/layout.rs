@@ -6,13 +6,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use inference_layout::doclayout_yolo::DocLayoutYolo;
-use inference_layout::pp_doclayout_v3::{PPDocLayoutV3, PPDocLayoutV3Config};
+use inference_layout::pp_doclayout_v3::{
+    PPDocLayoutV3, PPDocLayoutV3Config, ms_deform_attn_for_device,
+};
 use inference_layout::pp_doclayout_v4::{PPDocLayoutV4, PPDocLayoutV4Config};
 use inference_tensor::nn::VarBuilder;
 use inference_tensor::op_matrix::{Case, Entry, Inputs, check_gaps, sweep};
 use inference_tensor::{DType, Device, Result, Shape, Tensor};
 
-use super::{BASELINE_FACTOR, SeededWeights, gap_list, seeded_unit_input};
+use super::{BASELINE_FACTOR, SeededWeights, gap_list, seeded_input, seeded_unit_input};
 
 const YOLO_CLASSES: usize = 3;
 const YOLO_REG_MAX: usize = 16;
@@ -273,11 +275,30 @@ fn run_pp_doclayout_v4(i: &Inputs) -> Result<Tensor> {
     Tensor::cat(&[&logits, &quads], 1)
 }
 
+fn run_msda(i: &Inputs) -> Result<Tensor> {
+    let (dev, dtype) = if i.is_reference() {
+        (Device::Cpu, DType::F32)
+    } else {
+        (i.device().clone(), i.dtype())
+    };
+    let shapes = [(4, 4), (2, 2)];
+    let total = 4 * 4 + 2 * 2;
+    let value = seeded_input(&[1, total, 4, 16], 0xD104, dtype, &dev)?;
+    let loc = seeded_unit_input(&[1, 8, 4, 2, 4, 2], 0xD105, dtype, &dev)?;
+    let raw_attn = seeded_input(&[1, 8, 4, 8], 0xD106, dtype, &dev)?;
+    let attn = inference_tensor::nn::ops::softmax_last_dim(&raw_attn)?.reshape((1, 8, 4, 2, 4))?;
+    ms_deform_attn_for_device(&value, &loc, &attn, &shapes)?
+        .to_dtype(DType::F32)?
+        .to_device(&Device::Cpu)?
+        .squeeze(0)
+}
+
 fn cases() -> Vec<Case> {
     let yolo_ckpt = Arc::new(
         tiny_yolo_checkpoint().unwrap_or_else(|e| panic!("building tiny doclayout_yolo: {e:#}")),
     );
     vec![
+        Case::new("msda", run_msda),
         Case::new("doclayout_yolo", move |i| run_doclayout_yolo(&yolo_ckpt, i)),
         Case::new("pp_doclayout_v3", run_pp_doclayout_v3),
         Case::new("pp_doclayout_v4", run_pp_doclayout_v4),
