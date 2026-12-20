@@ -1,0 +1,5 @@
+#version 450
+// ranked_topk's first stage over bf16 logits (f16 under HALF_F16).
+#extension GL_GOOGLE_include_directive : require
+#define BF16
+#include "ranked_topk_part_main.glsl"

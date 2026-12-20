@@ -4351,17 +4351,32 @@ mod tests {
             vec![],
         )
         .unwrap();
-        let logits = Tensor::from_vec(rows.clone(), (1, 3, VOCAB), &vk).unwrap();
-        let ranked = sampler
-            .ranked_speculative_rows(&logits, &[0], &[], 1)
-            .unwrap()
-            .expect("the nuclei fit");
-        for (r, row) in ranked.iter().enumerate() {
-            let cpu = Tensor::new(&rows[r * VOCAB..(r + 1) * VOCAB], &Device::Cpu).unwrap();
-            let want = sampler.speculative_target_probs(cpu, &[0], 1).unwrap();
-            let got = row.dense(VOCAB);
-            for (g, w) in got.sampling.iter().zip(&want.sampling) {
-                assert!((g - w).abs() < 1e-5, "row {r}: {g} vs {w}");
+        let base = Tensor::from_vec(rows, (1, 3, VOCAB), &Device::Cpu).unwrap();
+        for dtype in [
+            inference_tensor::DType::F32,
+            inference_tensor::DType::BF16,
+            inference_tensor::DType::F16,
+        ] {
+            let typed = base.to_dtype(dtype).unwrap();
+            let cpu_f32 = typed
+                .to_dtype(inference_tensor::DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let logits = typed.to_device(&vk).unwrap();
+            let ranked = sampler
+                .ranked_speculative_rows(&logits, &[0], &[], 1)
+                .unwrap()
+                .expect("the nuclei fit");
+            for (r, row) in ranked.iter().enumerate() {
+                let cpu = Tensor::new(&cpu_f32[r * VOCAB..(r + 1) * VOCAB], &Device::Cpu).unwrap();
+                let want = sampler.speculative_target_probs(cpu, &[0], 1).unwrap();
+                let got = row.dense(VOCAB);
+                for (g, w) in got.sampling.iter().zip(&want.sampling) {
+                    assert!((g - w).abs() < 1e-5, "{dtype:?} row {r}: {g} vs {w}");
+                }
             }
         }
     }
@@ -4402,21 +4417,39 @@ mod tests {
             vec![],
         )
         .unwrap();
-        let logits = Tensor::from_vec(rows.clone(), (1, 3, VOCAB), &vk).unwrap();
-        let ranked = sampler
-            .ranked_speculative_rows(&logits, &context, &drafts, prompt_len)
-            .unwrap()
-            .expect("the nuclei fit");
-        for (r, row) in ranked.iter().enumerate() {
-            let mut row_context = context.clone();
-            row_context.extend_from_slice(&drafts[..r]);
-            let cpu = Tensor::new(&rows[r * VOCAB..(r + 1) * VOCAB], &Device::Cpu).unwrap();
-            let want = sampler
-                .speculative_target_probs(cpu, &row_context, prompt_len)
+        let base = Tensor::from_vec(rows, (1, 3, VOCAB), &Device::Cpu).unwrap();
+        for dtype in [
+            inference_tensor::DType::F32,
+            inference_tensor::DType::BF16,
+            inference_tensor::DType::F16,
+        ] {
+            let typed = base.to_dtype(dtype).unwrap();
+            let cpu_f32 = typed
+                .to_dtype(inference_tensor::DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
                 .unwrap();
-            let got = row.dense(VOCAB);
-            for (i, (g, w)) in got.sampling.iter().zip(&want.sampling).enumerate() {
-                assert!((g - w).abs() < 1e-5, "row {r} token {i}: {g} vs {w}");
+            let logits = typed.to_device(&vk).unwrap();
+            let ranked = sampler
+                .ranked_speculative_rows(&logits, &context, &drafts, prompt_len)
+                .unwrap()
+                .expect("the nuclei fit");
+            for (r, row) in ranked.iter().enumerate() {
+                let mut row_context = context.clone();
+                row_context.extend_from_slice(&drafts[..r]);
+                let cpu = Tensor::new(&cpu_f32[r * VOCAB..(r + 1) * VOCAB], &Device::Cpu).unwrap();
+                let want = sampler
+                    .speculative_target_probs(cpu, &row_context, prompt_len)
+                    .unwrap();
+                let got = row.dense(VOCAB);
+                for (i, (g, w)) in got.sampling.iter().zip(&want.sampling).enumerate() {
+                    assert!(
+                        (g - w).abs() < 1e-5,
+                        "{dtype:?} row {r} token {i}: {g} vs {w}"
+                    );
+                }
             }
         }
     }
