@@ -1,0 +1,14 @@
+# case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+gguf_llama_q4_k f32 off
+gguf_llama_q4_k f16 off
+gguf_llama_iq4_xs f32 off
+gguf_llama_iq4_xs f16 off
+gguf_llama_iq4_kt f32 off
+gguf_llama_iq4_kt f16 off
+gguf_llama_mxfp4 f32 off
+gguf_llama_mxfp4 f16 off
+gguf_llama_nvfp4 f32 off
+gguf_llama_nvfp4 bf16 off
+gguf_llama_nvfp4 f16 off
+inkling2 bf16 off
+inkling2 f16 error

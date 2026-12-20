@@ -38,7 +38,7 @@ const NOMIC_EXPERTS: usize = 4;
 const POOLING_LAST: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Arch {
+pub(crate) enum Arch {
     Bert,
     JinaBertV2,
     NomicBert,
@@ -283,7 +283,7 @@ fn nomic_experts(weights: &HashMap<String, Tensor>) -> anyhow::Result<Vec<(Strin
 }
 
 /// The checkpoint's weights as a GGUF, matrices in `matrix_dtype`, with the metadata llama.cpp writes.
-fn write_gguf(
+pub(crate) fn write_gguf(
     checkpoint: &Path,
     arch: Arch,
     matrix_dtype: GgmlDType,

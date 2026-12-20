@@ -1,0 +1,44 @@
+# case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+gguf_llama_q8_0 bf16 widened:convert_bf16,convert_f16_bf16
+gguf_llama_q8_0 f16 widened:convert_f16_f16,convert_half_f16,widen_f16
+gguf_llama_q4_k bf16 widened:convert_bf16,convert_f16_bf16
+gguf_llama_q4_k f16 widened:convert_f16_f16,convert_half_f16,widen_f16
+gguf_llama_q6_k bf16 widened:convert_bf16,convert_f16_bf16
+gguf_llama_q6_k f16 widened:convert_f16_f16,convert_half_f16,widen_f16
+gguf_llama_iq4_xs bf16 widened:convert_bf16,convert_f16_bf16
+gguf_llama_iq4_xs f16 widened:convert_f16_f16,convert_half_f16,widen_f16
+gguf_llama_iq4_kt f32 error
+gguf_llama_iq4_kt bf16 error widened:convert_bf16
+gguf_llama_iq4_kt f16 error widened:convert_f16
+gguf_llama_mxfp4 bf16 widened:convert_bf16,convert_f16_bf16
+gguf_llama_mxfp4 f16 widened:convert_f16_f16,widen_f16
+gguf_llama_nvfp4 bf16 widened:convert_bf16,convert_f16_bf16
+gguf_llama_nvfp4 f16 widened:convert_f16_f16,convert_half_f16,widen_f16
+isq_llama_q8_0 bf16 widened:convert_bf16,convert_f16_bf16
+isq_llama_q8_0 f16 widened:convert_f16_f16,convert_half_f16,widen_f16
+isq_llama_q4_k bf16 widened:convert_bf16,convert_f16_bf16
+isq_llama_q4_k f16 widened:convert_f16_f16,convert_half_f16,widen_f16
+lora_llama bf16 widened:convert_bf16
+lora_llama f16 widened:convert_f16,widen_f16
+lora_llama_gguf bf16 widened:convert_bf16
+lora_llama_gguf f16 widened:convert_f16,widen_f16
+control_vector_llama bf16 widened:convert_bf16
+control_vector_llama f16 widened:convert_f16,widen_f16
+mamba2 bf16 widened:convert_bf16
+mamba2 f16 widened:convert_f16,convert_half_f16,widen_f16
+falcon_mamba f32 cpu:selective-scan-cpu-slots
+falcon_mamba bf16 widened:convert_bf16
+falcon_mamba f16 widened:convert_f16,convert_half_f16,widen_f16
+jamba f32 cpu:selective-scan-cpu-slots
+jamba bf16 widened:convert_bf16
+jamba f16 widened:convert_f16,convert_half_f16,widen_f16
+granite_moe bf16 widened:convert_bf16
+granite_moe f16 widened:convert_f16,widen_f16
+olmoe bf16 widened:convert_bf16
+olmoe f16 widened:convert_f16,widen_f16
+inkling2 bf16 off widened:convert_bf16
+inkling2 f16 widened:convert_f16,convert_half_f16,widen_f16
+nemotron_omni bf16 widened:convert_bf16
+nemotron_omni f16 widened:convert_f16,convert_half_f16,widen_f16
+voxtral_realtime bf16 widened:convert_bf16
+voxtral_realtime f16 widened:convert_f16,widen_f16

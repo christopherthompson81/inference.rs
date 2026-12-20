@@ -61,7 +61,7 @@ const CUDA_LOGPROB_TOLERANCE: f32 = 5e-3;
 const LONG_PROMPT_REPEATS: usize = 12;
 
 #[derive(Clone, Copy, Debug)]
-enum Kind {
+pub(crate) enum Kind {
     Mamba2,
     FalconMamba,
     Jamba,
@@ -168,7 +168,7 @@ fn weight_shapes(kind: Kind) -> Vec<(String, Vec<usize>, bool)> {
     shapes
 }
 
-fn checkpoint(kind: Kind) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn checkpoint(kind: Kind) -> anyhow::Result<tempfile::TempDir> {
     let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED);
     let normal = Normal::new(0f32, WEIGHT_STD)?;
     let mut weights = HashMap::new();

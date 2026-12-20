@@ -1,0 +1,11 @@
+# case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+parakeet_ctc bf16 error
+parakeet_ctc f16 error
+parakeet_tdt_nemo bf16 error
+parakeet_tdt_nemo f16 error
+parakeet_gguf bf16 error
+parakeet_gguf f16 error
+cohere_asr bf16 error
+cohere_asr f16 error
+sortformer_nemo bf16 error
+sortformer_nemo f16 error

@@ -67,7 +67,7 @@ fn assert_same_trace(
 }
 
 // Touches both Q (two heads) and K (one KV head), in the half-split layout a Hugging Face adapter is trained in.
-fn write_qk_adapter(dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn write_qk_adapter(dir: &Path) -> anyhow::Result<()> {
     std::fs::write(
         dir.join("adapter_config.json"),
         format!(

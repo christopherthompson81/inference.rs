@@ -206,6 +206,43 @@ async fn a_dense_granite_mlp_scores_as_its_fused_shared_mlp() -> anyhow::Result<
     Ok(())
 }
 
+pub(crate) fn tiny_granite_moe_shared() -> anyhow::Result<tempfile::TempDir> {
+    let mut weights = common_weights()?;
+    for layer in 0..LAYERS {
+        let prefix = format!("model.layers.{layer}");
+        let moe = format!("{prefix}.block_sparse_moe");
+        weights.insert(
+            format!("{moe}.input_linear.weight"),
+            random(&[EXPERTS, 2 * INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{moe}.output_linear.weight"),
+            random(&[EXPERTS, HIDDEN, INTERMEDIATE])?,
+        );
+        weights.insert(
+            format!("{moe}.router.layer.weight"),
+            random(&[EXPERTS, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{prefix}.shared_mlp.input_linear.weight"),
+            random(&[2 * SHARED_INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{prefix}.shared_mlp.output_linear.weight"),
+            random(&[HIDDEN, SHARED_INTERMEDIATE])?,
+        );
+    }
+    checkpoint(
+        config(
+            "GraniteMoeSharedForCausalLM",
+            "granitemoeshared",
+            true,
+            true,
+        ),
+        &weights,
+    )
+}
+
 async fn granite_moe_checkpoints_with_and_without_a_shared_expert_generate() -> anyhow::Result<()> {
     for (architecture, model_type, shared) in [
         ("GraniteMoeForCausalLM", "granitemoe", false),

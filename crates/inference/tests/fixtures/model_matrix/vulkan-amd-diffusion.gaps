@@ -1,0 +1,16 @@
+# case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+hidream_o1_gen f32 cpu:copy_strided_src
+hidream_o1_gen bf16 cpu:copy_strided_src
+hidream_o1_gen f16 cpu:copy_strided_src widened:convert_f16,widen_f16
+hidream_o1_edit f32 cpu:copy_strided_src,index_select
+hidream_o1_edit bf16 cpu:copy_strided_src,index_select
+hidream_o1_edit f16 cpu:copy_strided_src,index_select widened:convert_f16,convert_half_f16,widen_f16
+hidream_o1_gguf f32 cpu:copy_strided_src
+hidream_o1_gguf bf16 cpu:copy_strided_src
+hidream_o1_gguf f16 cpu:copy_strided_src widened:convert_f16,widen_f16
+flux_autoencoder bf16 widened:convert_bf16
+flux_autoencoder f16 widened:convert_f16,widen_f16
+wan_image_encoder f32 cpu:index_select
+wan_image_encoder bf16 cpu:index_select widened:convert_bf16
+wan_image_encoder f16 cpu:index_select widened:convert_f16,widen_f16
+wan_transformer f32 off

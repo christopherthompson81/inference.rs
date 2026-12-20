@@ -1,0 +1,3 @@
+# case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+nemotron_omni bf16 error
+nemotron_omni f16 error

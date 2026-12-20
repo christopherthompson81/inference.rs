@@ -13,10 +13,18 @@ use inference::{
 use inference_tensor::op_matrix::{Case, Entry, Inputs, check_gaps, sweep};
 use inference_tensor::{DType, Device, Tensor};
 
-#[path = "../support/gemma3_tiny.rs"]
+#[path = "../../support/gemma3_tiny.rs"]
 mod gemma3_support;
-#[path = "../support/llama_tiny.rs"]
+#[path = "../../support/llama_tiny.rs"]
 mod llama_support;
+
+mod diffusion;
+mod embeddings;
+mod extras;
+mod layout;
+mod multimodal;
+mod recon;
+mod speech;
 
 const PROMPT_LEN: u32 = 40;
 // the rows from here on score through decode steps in row 1
@@ -246,6 +254,132 @@ fn gap_list(backend: &str) -> String {
         "{}/tests/fixtures/model_matrix/{backend}.gaps",
         env!("CARGO_MANIFEST_DIR")
     )
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+const WEIGHT_SEED: u64 = 0x1304_2026;
+
+fn fnv1a(name: &str) -> u64 {
+    name.bytes().fold(FNV_OFFSET, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
+    })
+}
+
+/// Deterministic fan-in scaled weights seeded by tensor name, so CPU, CUDA and Vulkan see identical weights.
+#[derive(Clone, Default)]
+pub(super) struct SeededWeights {
+    pub(super) unchecked: std::collections::HashMap<String, Vec<usize>>,
+}
+
+impl SeededWeights {
+    pub(super) fn with_unchecked(pairs: impl IntoIterator<Item = (String, Vec<usize>)>) -> Self {
+        Self {
+            unchecked: pairs.into_iter().collect(),
+        }
+    }
+
+    pub(super) fn tensor(
+        shape: &inference_tensor::Shape,
+        name: &str,
+        dtype: DType,
+        dev: &Device,
+    ) -> inference_tensor::Result<Tensor> {
+        use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+        use rand_distr::{Distribution as _, Normal};
+
+        let dims = shape.dims();
+        let n = shape.elem_count();
+        let mut rng = StdRng::seed_from_u64(WEIGHT_SEED ^ fnv1a(name));
+        let is_positive_scale = name.ends_with("running_var")
+            || (dims.len() == 1
+                && (name.ends_with(".weight")
+                    || name.ends_with(".gamma")
+                    || name.ends_with(".scale")));
+        let data: Vec<f32> = if is_positive_scale {
+            (0..n).map(|_| rng.random_range(0.8f32..1.2f32)).collect()
+        } else if dims.len() >= 2 {
+            let fan_in: usize = dims[1..].iter().product::<usize>().max(1);
+            let std = 1.0 / (fan_in as f32).sqrt();
+            let normal = Normal::new(0.0f32, std).map_err(inference_tensor::Error::wrap)?;
+            (0..n).map(|_| normal.sample(&mut rng)).collect()
+        } else {
+            let normal = Normal::new(0.0f32, 0.05f32).map_err(inference_tensor::Error::wrap)?;
+            (0..n).map(|_| normal.sample(&mut rng)).collect()
+        };
+        Tensor::from_vec(data, shape.clone(), &Device::Cpu)?
+            .to_dtype(dtype)?
+            .to_device(dev)
+    }
+}
+
+impl inference_tensor::nn::var_builder::SimpleBackend for SeededWeights {
+    fn get(
+        &self,
+        s: inference_tensor::Shape,
+        name: &str,
+        _: inference_tensor::nn::Init,
+        dtype: DType,
+        dev: &Device,
+    ) -> inference_tensor::Result<Tensor> {
+        Self::tensor(&s, name, dtype, dev)
+    }
+
+    fn get_unchecked(
+        &self,
+        name: &str,
+        dtype: DType,
+        dev: &Device,
+    ) -> inference_tensor::Result<Tensor> {
+        let Some(shape) = self.unchecked.get(name) else {
+            inference_tensor::bail!("no unchecked shape registered for {name}");
+        };
+        Self::tensor(&shape.as_slice().into(), name, dtype, dev)
+    }
+
+    fn contains_tensor(&self, _: &str) -> bool {
+        true
+    }
+}
+
+impl inference_quant::TensorShapes for SeededWeights {
+    fn tensor_shapes(&self) -> std::collections::HashMap<String, Vec<usize>> {
+        self.unchecked.clone()
+    }
+}
+
+pub(super) fn seeded_input(
+    shape: &[usize],
+    seed: u64,
+    dtype: DType,
+    dev: &Device,
+) -> inference_tensor::Result<Tensor> {
+    use rand::{SeedableRng as _, rngs::StdRng};
+    use rand_distr::{Distribution as _, Normal};
+
+    let n: usize = shape.iter().product();
+    let mut rng = StdRng::seed_from_u64(seed);
+    let normal = Normal::new(0.0f32, 0.5f32).map_err(inference_tensor::Error::wrap)?;
+    let data: Vec<f32> = (0..n).map(|_| normal.sample(&mut rng)).collect();
+    Tensor::from_vec(data, shape, &Device::Cpu)?
+        .to_dtype(dtype)?
+        .to_device(dev)
+}
+
+pub(super) fn seeded_unit_input(
+    shape: &[usize],
+    seed: u64,
+    dtype: DType,
+    dev: &Device,
+) -> inference_tensor::Result<Tensor> {
+    use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+
+    let n: usize = shape.iter().product();
+    let mut rng = StdRng::seed_from_u64(seed);
+    let data: Vec<f32> = (0..n).map(|_| rng.random_range(0.0f32..1.0f32)).collect();
+    Tensor::from_vec(data, shape, &Device::Cpu)?
+        .to_dtype(dtype)?
+        .to_device(dev)
 }
 
 // paged attention on its own list, where the build has a paged backend for the device (a GPU build has none on the
