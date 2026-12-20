@@ -74,6 +74,20 @@ impl MetadataWriter {
         );
     }
 
+    pub fn u8_array(&mut self, key: impl Into<String>, values: &[u8]) {
+        self.set(
+            key,
+            Value::Array(values.iter().copied().map(Value::U8).collect()),
+        );
+    }
+
+    pub fn string_array(&mut self, key: impl Into<String>, values: &[String]) {
+        self.set(
+            key,
+            Value::Array(values.iter().cloned().map(Value::String).collect()),
+        );
+    }
+
     pub fn into_entries(self) -> Vec<(String, Value)> {
         self.entries
     }
@@ -215,6 +229,110 @@ pub(super) fn write_sampling_metadata(dir: &Path, w: &mut MetadataWriter) {
     }
 }
 
+const POOLING_MEAN: usize = 1;
+const POOLING_CLS: usize = 2;
+const POOLING_LAST: usize = 3;
+
+// `TextModel._try_set_pooling_type`: reads sentence-transformers `modules.json` / `embedding_config.json`
+// plus optional `classifier_pooling` and `classifier_activation` hparams.
+pub(super) fn write_pooling_metadata(
+    dir: &Path,
+    arch: &str,
+    hp: &Hparams,
+    w: &mut MetadataWriter,
+) -> Result<()> {
+    let parse_mode = |name: &str| match name {
+        "mean" => Some(POOLING_MEAN),
+        "cls" => Some(POOLING_CLS),
+        "lasttoken" => Some(POOLING_LAST),
+        _ => None,
+    };
+
+    let mut pooling_path: Option<String> = None;
+    let modules_file = dir.join("modules.json");
+    if modules_file.is_file() {
+        let text = std::fs::read_to_string(&modules_file)
+            .with_context(|| format!("reading {}", modules_file.display()))?;
+        if let Json::Array(modules) = serde_json::from_str::<Json>(&text)? {
+            for module in modules {
+                if module
+                    .get("type")
+                    .and_then(Json::as_str)
+                    .is_some_and(|t| t.ends_with("Pooling"))
+                    && let Some(path) = module.get("path").and_then(Json::as_str)
+                {
+                    pooling_path = Some(path.to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(sub_path) = pooling_path {
+        let cfg_path = dir.join(&sub_path).join("config.json");
+        let text = std::fs::read_to_string(&cfg_path)
+            .with_context(|| format!("reading {}", cfg_path.display()))?;
+        let pooling: Json = serde_json::from_str(&text)?;
+        let truthy_flag = |k: &str| {
+            pooling
+                .get(k)
+                .is_some_and(|v| v.as_bool().unwrap_or(false) || v.as_i64().is_some_and(|n| n != 0))
+        };
+        let code = if truthy_flag("pooling_mode_mean_tokens") {
+            POOLING_MEAN
+        } else if truthy_flag("pooling_mode_cls_token") {
+            POOLING_CLS
+        } else if truthy_flag("pooling_mode_lasttoken") {
+            POOLING_LAST
+        } else if let Some(code) = pooling
+            .get("pooling_mode")
+            .and_then(Json::as_str)
+            .and_then(parse_mode)
+        {
+            code
+        } else {
+            anyhow::bail!("only MEAN, CLS, and LAST pooling types are supported");
+        };
+        w.u32(format!("{arch}.pooling_type"), code)?;
+    } else {
+        let emb_cfg_path = dir.join("embedding_config.json");
+        if emb_cfg_path.is_file() {
+            let text = std::fs::read_to_string(&emb_cfg_path)
+                .with_context(|| format!("reading {}", emb_cfg_path.display()))?;
+            let emb_cfg: Json = serde_json::from_str(&text)?;
+            if let Some(pooling) = emb_cfg.get("pooling").filter(|v| !v.is_null()) {
+                match pooling.as_str() {
+                    Some("last_token") => w.u32(format!("{arch}.pooling_type"), POOLING_LAST)?,
+                    other => anyhow::bail!("unsupported embedding_config.json pooling `{other:?}`"),
+                }
+            }
+        }
+    }
+
+    if let Some(cls_pool) = hp
+        .get("classifier_pooling")
+        .and_then(|v| v.as_str().map(str::to_string))
+    {
+        let code = match cls_pool.as_str() {
+            "cls" => POOLING_CLS,
+            "mean" => POOLING_MEAN,
+            other => anyhow::bail!("unsupported classifier_pooling `{other}`"),
+        };
+        w.u32(format!("{arch}.classifier.pooling_type"), code)?;
+    }
+    if let Some(cls_act) = hp
+        .get("classifier_activation")
+        .and_then(|v| v.as_str().map(str::to_string))
+    {
+        anyhow::ensure!(
+            matches!(cls_act.as_str(), "gelu" | "silu" | "tanh"),
+            "unsupported classifier_activation `{cls_act}`"
+        );
+        w.string(format!("{arch}.classifier.activation"), cls_act);
+    }
+    Ok(())
+}
+
 // a count, which configs sometimes write as a whole float
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(super) fn count(value: &Json) -> Option<usize> {
@@ -271,5 +389,62 @@ mod tests {
         assert!(matches!(entries[2].1, Value::F32(v) if (v - 0.6).abs() < 1e-6));
         assert_eq!(entries[3].0, "general.sampling.penalty_repeat");
         assert!(matches!(entries[3].1, Value::F32(v) if (v - 1.1).abs() < 1e-6));
+    }
+
+    #[test]
+    fn write_pooling_metadata_reads_modules_embedding_config_and_classifier() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("modules.json"),
+            serde_json::json!([
+                {"idx": 0, "path": "", "type": "sentence_transformers.models.Transformer"},
+                {"idx": 1, "path": "1_Pooling", "type": "sentence_transformers.models.Pooling"},
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("1_Pooling")).unwrap();
+        std::fs::write(
+            dir.path().join("1_Pooling/config.json"),
+            serde_json::json!({"pooling_mode_mean_tokens": true}).to_string(),
+        )
+        .unwrap();
+        let hp = Hparams::new(
+            serde_json::json!({"classifier_pooling": "cls", "classifier_activation": "tanh"}),
+            &[],
+        );
+        let mut w = MetadataWriter::default();
+        write_pooling_metadata(dir.path(), "bert", &hp, &mut w).unwrap();
+        let map: std::collections::HashMap<_, _> = w.into_entries().into_iter().collect();
+        assert!(matches!(map.get("bert.pooling_type"), Some(Value::U32(1))));
+        assert!(matches!(
+            map.get("bert.classifier.pooling_type"),
+            Some(Value::U32(2))
+        ));
+        assert!(matches!(
+            map.get("bert.classifier.activation"),
+            Some(Value::String(s)) if s == "tanh"
+        ));
+
+        // Fallback to embedding_config.json when modules.json is absent.
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir2.path().join("embedding_config.json"),
+            serde_json::json!({"pooling": "last_token"}).to_string(),
+        )
+        .unwrap();
+        let mut w2 = MetadataWriter::default();
+        write_pooling_metadata(
+            dir2.path(),
+            "qwen3",
+            &Hparams::new(serde_json::json!({}), &[]),
+            &mut w2,
+        )
+        .unwrap();
+        let map2: std::collections::HashMap<_, _> = w2.into_entries().into_iter().collect();
+        assert!(matches!(
+            map2.get("qwen3.pooling_type"),
+            Some(Value::U32(3))
+        ));
     }
 }

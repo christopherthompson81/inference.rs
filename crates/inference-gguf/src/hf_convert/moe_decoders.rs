@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use serde_json::Value as Json;
 
-use super::metadata::{DefaultValue, Hparams, MetadataWriter, count};
+use super::metadata::{DefaultValue, Hparams, MetadataWriter, count, write_pooling_metadata};
 use super::text::{
     flatten_text_config, full_rope_params, hf_class, is_multimodal_tensor,
     llama3_rope_freqs_with_default, normalize_rope_parameters, should_skip_tensor,
@@ -370,6 +370,7 @@ pub(super) fn convert(
                 w.f32(key("attention.layer_norm_rms_epsilon"), eps);
             }
             w.u32(key("feed_forward_length"), lfm2_feed_forward_length(&hp)?)?;
+            write_pooling_metadata(&checkpoint.dir, arch, &hp, &mut w)?;
         }
         DecoderFamily::Lfm2Moe => {
             w.u32(
