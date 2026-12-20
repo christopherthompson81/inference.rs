@@ -3,6 +3,7 @@
 
 mod granite;
 mod metadata;
+mod moe_decoders;
 mod nemotron_h;
 mod phi;
 mod pre_hashes;
@@ -305,6 +306,21 @@ pub(crate) enum PartOp {
         num_v_per_k: usize,
         head_dim: usize,
     },
+    // Transposes the last two dimensions `[..., M, N]` -> `[..., N, M]`
+    TransposeLast2,
+    // Transposes last 2 dims of `[outer, in, 2*ff]` -> `[outer, 2*ff, in]` then picks even (`odd=false`) or odd axis-1 rows
+    TransposeAndDeinterleaveAxis1 {
+        odd: bool,
+    },
+    // Picks even (`odd=false`) or odd (`odd=true`) elements along the last dimension `[..., 2*k]` -> `[..., k]`
+    DeinterleaveLastAxis {
+        odd: bool,
+    },
+    // `Glm4Model.normal_to_neox`: for each head of `head_dim` rows, reorders `rotary_dim` from interleaved to [even..., odd...]
+    NormalToNeox {
+        head_dim: usize,
+        rotary_dim: usize,
+    },
 }
 
 /// One checkpoint tensor part contributing to a GGUF tensor.
@@ -397,6 +413,7 @@ enum Architecture {
     Qwen(qwen::QwenFamily),
     Phi(phi::PhiFamily),
     Granite(granite::GraniteFamily),
+    Decoder(moe_decoders::DecoderFamily),
 }
 
 fn architecture(dir: &Path) -> Result<Option<Architecture>> {
@@ -457,6 +474,30 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         "GraniteMoeSWAForCausalLM" => {
             Some(Architecture::Granite(granite::GraniteFamily::GraniteMoeSwa))
         }
+        "Ernie4_5_ForCausalLM" | "Ernie4_5ForCausalLM" => {
+            Some(Architecture::Decoder(moe_decoders::DecoderFamily::Ernie45))
+        }
+        "Ernie4_5_MoeForCausalLM" => Some(Architecture::Decoder(
+            moe_decoders::DecoderFamily::Ernie45Moe,
+        )),
+        "Lfm2ForCausalLM" | "LFM2ForCausalLM" => {
+            Some(Architecture::Decoder(moe_decoders::DecoderFamily::Lfm2))
+        }
+        "Lfm2MoeForCausalLM" => Some(Architecture::Decoder(moe_decoders::DecoderFamily::Lfm2Moe)),
+        "ExaoneForCausalLM" => Some(Architecture::Decoder(moe_decoders::DecoderFamily::Exaone)),
+        "Exaone4ForCausalLM" | "Exaone4_5_ForConditionalGeneration" => {
+            Some(Architecture::Decoder(moe_decoders::DecoderFamily::Exaone4))
+        }
+        "ExaoneMoEForCausalLM" | "ExaoneMoeForCausalLM" => Some(Architecture::Decoder(
+            moe_decoders::DecoderFamily::ExaoneMoe,
+        )),
+        "GptOssForCausalLM" => Some(Architecture::Decoder(moe_decoders::DecoderFamily::GptOss)),
+        "Glm4ForCausalLM" | "Glm4vForConditionalGeneration" => {
+            Some(Architecture::Decoder(moe_decoders::DecoderFamily::Glm4))
+        }
+        "Glm4MoeForCausalLM" | "Glm4vMoeForConditionalGeneration" => {
+            Some(Architecture::Decoder(moe_decoders::DecoderFamily::Glm4Moe))
+        }
         _ => None,
     }))
 }
@@ -480,6 +521,9 @@ impl HfGgufSource {
             Architecture::Phi(family) => phi::convert(&checkpoint, family, outtype, options)?,
             Architecture::Granite(family) => {
                 granite::convert(&checkpoint, family, outtype, options)?
+            }
+            Architecture::Decoder(family) => {
+                moe_decoders::convert(&checkpoint, family, outtype, options)?
             }
         };
         let mut plans = HashMap::new();
@@ -599,6 +643,34 @@ impl HfGgufSource {
                     head_dim,
                 )
                 .with_context(|| format!("reordering V heads {} for {}", part.name, plan.name))?;
+            }
+            PartOp::TransposeLast2 => {
+                raw = transpose_last2(&raw, &source.shape, source.dtype.size())
+                    .with_context(|| format!("transposing {} for {}", part.name, plan.name))?;
+            }
+            PartOp::TransposeAndDeinterleaveAxis1 { odd } => {
+                raw =
+                    transpose_and_deinterleave_axis1(&raw, &source.shape, source.dtype.size(), odd)
+                        .with_context(|| {
+                            format!("transposing/deinterleaving {} for {}", part.name, plan.name)
+                        })?;
+            }
+            PartOp::DeinterleaveLastAxis { odd } => {
+                raw = deinterleave_last_axis(&raw, &source.shape, source.dtype.size(), odd)
+                    .with_context(|| format!("deinterleaving {} for {}", part.name, plan.name))?;
+            }
+            PartOp::NormalToNeox {
+                head_dim,
+                rotary_dim,
+            } => {
+                raw = normal_to_neox(
+                    &raw,
+                    &source.shape,
+                    source.dtype.size(),
+                    head_dim,
+                    rotary_dim,
+                )
+                .with_context(|| format!("normal_to_neox {} for {}", part.name, plan.name))?;
             }
         }
         if !matches!(plan.op, ValueOp::NegExp | ValueOp::AddOne)
@@ -793,6 +865,118 @@ fn reorder_v_heads(
     }
 }
 
+fn transpose_last2(raw: &[u8], shape: &[usize], elem: usize) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        shape.len() >= 2,
+        "transpose_last2 requires at least 2 dims, got {shape:?}"
+    );
+    let m = shape[shape.len() - 2];
+    let n = shape[shape.len() - 1];
+    let outer: usize = shape[..shape.len() - 2].iter().product();
+    let mat_bytes = m * n * elem;
+    let mut out = vec![0u8; raw.len()];
+    for o in 0..outer {
+        let base = o * mat_bytes;
+        for i in 0..m {
+            for j in 0..n {
+                let src = base + (i * n + j) * elem;
+                let dst = base + (j * m + i) * elem;
+                out[dst..dst + elem].copy_from_slice(&raw[src..src + elem]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn transpose_and_deinterleave_axis1(
+    raw: &[u8],
+    shape: &[usize],
+    elem: usize,
+    odd: bool,
+) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        shape.len() == 3 && shape[2].is_multiple_of(2),
+        "transpose_and_deinterleave_axis1 expects [outer, in, 2*ff], got {shape:?}"
+    );
+    let (outer, m, n2) = (shape[0], shape[1], shape[2]);
+    let half = n2 / 2;
+    let start = usize::from(odd);
+    let mut out = vec![0u8; outer * half * m * elem];
+    for o in 0..outer {
+        let src_mat = o * m * n2 * elem;
+        let dst_mat = o * half * m * elem;
+        for i in 0..m {
+            for j in 0..half {
+                let src = src_mat + (i * n2 + j * 2 + start) * elem;
+                let dst = dst_mat + (j * m + i) * elem;
+                out[dst..dst + elem].copy_from_slice(&raw[src..src + elem]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn deinterleave_last_axis(raw: &[u8], shape: &[usize], elem: usize, odd: bool) -> Result<Vec<u8>> {
+    let last = *shape.last().context("empty shape")?;
+    anyhow::ensure!(
+        last.is_multiple_of(2),
+        "deinterleave_last_axis requires even last dim, got {shape:?}"
+    );
+    let outer: usize = shape[..shape.len() - 1].iter().product();
+    let half = last / 2;
+    let start = usize::from(odd);
+    let mut out = Vec::with_capacity(outer * half * elem);
+    for o in 0..outer {
+        let base = o * last * elem;
+        for j in 0..half {
+            let src = base + (j * 2 + start) * elem;
+            out.extend_from_slice(&raw[src..src + elem]);
+        }
+    }
+    Ok(out)
+}
+
+fn normal_to_neox(
+    raw: &[u8],
+    shape: &[usize],
+    elem: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+) -> Result<Vec<u8>> {
+    let rows = shape.first().copied().unwrap_or(0);
+    anyhow::ensure!(
+        head_dim > 0
+            && rows.is_multiple_of(head_dim)
+            && rotary_dim <= head_dim
+            && rotary_dim.is_multiple_of(2),
+        "normal_to_neox invalid dims: shape={shape:?}, head_dim={head_dim}, rotary_dim={rotary_dim}"
+    );
+    let n_heads = rows / head_dim;
+    let half = rotary_dim / 2;
+    let row_bytes = shape[1..].iter().product::<usize>() * elem;
+    let mut out = vec![0u8; raw.len()];
+    for h in 0..n_heads {
+        let base = h * head_dim;
+        for j in 0..half {
+            let src_even = base + j * 2;
+            let src_odd = base + j * 2 + 1;
+            let dst_even = base + j;
+            let dst_odd = base + half + j;
+            out[dst_even * row_bytes..(dst_even + 1) * row_bytes]
+                .copy_from_slice(&raw[src_even * row_bytes..(src_even + 1) * row_bytes]);
+            out[dst_odd * row_bytes..(dst_odd + 1) * row_bytes]
+                .copy_from_slice(&raw[src_odd * row_bytes..(src_odd + 1) * row_bytes]);
+        }
+        if rotary_dim < head_dim {
+            let src_tail = (base + rotary_dim) * row_bytes;
+            let tail_bytes = (head_dim - rotary_dim) * row_bytes;
+            out[src_tail..src_tail + tail_bytes]
+                .copy_from_slice(&raw[src_tail..src_tail + tail_bytes]);
+        }
+    }
+    Ok(out)
+}
+
 // splits a 3D `[outer, 2*mid, inner]` tensor along axis 1 into its first (`second=false`) or second half
 fn split_axis1_half(raw: &[u8], shape: &[usize], elem: usize, second: bool) -> Result<Vec<u8>> {
     anyhow::ensure!(
@@ -978,5 +1162,40 @@ mod tests {
         let raw1 = vec![0u8, 1, 2, 3, 4, 5, 6, 7];
         let out1 = reorder_v_heads(&raw1, &[2, 4], 1, 1, 0, 2, 2, 1).unwrap();
         assert_eq!(out1, vec![0, 2, 1, 3, 4, 6, 5, 7]);
+    }
+
+    #[test]
+    fn transpose_last2_transposes_each_matrix_slice() {
+        // [outer=2, m=2, n=3], 1 byte per element
+        let raw = (0u8..12).collect::<Vec<_>>();
+        let out = transpose_last2(&raw, &[2, 2, 3], 1).unwrap();
+        assert_eq!(out, vec![0, 3, 1, 4, 2, 5, 6, 9, 7, 10, 8, 11]);
+    }
+
+    #[test]
+    fn transpose_and_deinterleave_axis1_splits_even_and_odd_columns() {
+        // [outer=1, in=2, 2*ff=4] -> two [1, 2, 2] matrices
+        let raw = vec![0u8, 1, 2, 3, 4, 5, 6, 7];
+        let even = transpose_and_deinterleave_axis1(&raw, &[1, 2, 4], 1, false).unwrap();
+        let odd = transpose_and_deinterleave_axis1(&raw, &[1, 2, 4], 1, true).unwrap();
+        assert_eq!(even, vec![0, 4, 2, 6]);
+        assert_eq!(odd, vec![1, 5, 3, 7]);
+    }
+
+    #[test]
+    fn deinterleave_last_axis_splits_even_and_odd_entries() {
+        let raw = (0u8..8).collect::<Vec<_>>();
+        let even = deinterleave_last_axis(&raw, &[2, 4], 1, false).unwrap();
+        let odd = deinterleave_last_axis(&raw, &[2, 4], 1, true).unwrap();
+        assert_eq!(even, vec![0, 2, 4, 6]);
+        assert_eq!(odd, vec![1, 3, 5, 7]);
+    }
+
+    #[test]
+    fn normal_to_neox_deinterleaves_rotary_prefix_and_keeps_tail() {
+        // 2 heads of head_dim=6, rotary_dim=4: [e0 o0 e1 o1 t0 t1] -> [e0 e1 o0 o1 t0 t1]
+        let raw = (0u8..12).collect::<Vec<_>>();
+        let out = normal_to_neox(&raw, &[12, 1], 1, 6, 4).unwrap();
+        assert_eq!(out, vec![0, 2, 1, 3, 4, 5, 6, 8, 7, 9, 10, 11]);
     }
 }
