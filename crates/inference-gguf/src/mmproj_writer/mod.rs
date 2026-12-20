@@ -9,6 +9,8 @@ mod llama4;
 mod muse_glimmer;
 mod ocr;
 mod pixtral;
+mod qwen;
+mod whisper;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
@@ -70,6 +72,12 @@ pub enum Source {
         input: Box<Source>,
         heads: usize,
     },
+    /// Permutes the first `rotary_dims` of each head from half-split into adjacent-pair order, leaving the tail intact.
+    PartialRotaryPermute {
+        input: Box<Source>,
+        heads: usize,
+        rotary_dims: usize,
+    },
     /// Selects a single index along `dim`, dropping that axis.
     Select {
         input: Box<Source>,
@@ -94,6 +102,12 @@ pub enum Source {
         running_mean: String,
         running_var: String,
         eps: f64,
+    },
+    /// Synthesizes Whisper/Qwen-Omni `SinusoidsPositionEmbedding` `[length, channels]` in f32.
+    SinusoidPositions {
+        length: usize,
+        channels: usize,
+        max_timescale: f64,
     },
 }
 
@@ -146,6 +160,14 @@ impl Source {
         }
     }
 
+    pub fn partial_rotary_permute(self, heads: usize, rotary_dims: usize) -> Self {
+        Self::PartialRotaryPermute {
+            input: Box::new(self),
+            heads,
+            rotary_dims,
+        }
+    }
+
     pub fn select(self, dim: usize, index: usize) -> Self {
         Self::Select {
             input: Box::new(self),
@@ -166,6 +188,7 @@ impl Source {
             Self::Tensor(name)
             | Self::BatchNormScale { weight: name, .. }
             | Self::BatchNormBias { weight: name, .. } => name,
+            Self::SinusoidPositions { .. } => "",
             Self::Reshape(input, _)
             | Self::Permute(input, _)
             | Self::Rows { input, .. }
@@ -173,6 +196,7 @@ impl Source {
             | Self::Grid { input, .. }
             | Self::AddScalar { input, .. }
             | Self::RotaryPermute { input, .. }
+            | Self::PartialRotaryPermute { input, .. }
             | Self::Select { input, .. }
             | Self::SumDim { input, .. } => input.root_tensor(),
         }
@@ -231,6 +255,48 @@ impl Source {
                     .contiguous()?
                     .reshape(orig.as_slice())?
             }
+            Self::PartialRotaryPermute {
+                input,
+                heads,
+                rotary_dims,
+            } => {
+                let tensor = input.materialize(weights)?;
+                let orig = tensor.dims().to_vec();
+                if orig.is_empty()
+                    || *heads == 0
+                    || !orig[0].is_multiple_of(*heads)
+                    || !rotary_dims.is_multiple_of(2)
+                {
+                    bail!(
+                        "cannot partial-rotary-permute shape {orig:?} across {heads} heads (dims {rotary_dims})"
+                    );
+                }
+                let head_dim = orig[0] / *heads;
+                if *rotary_dims > head_dim {
+                    bail!("rotary_dims {rotary_dims} exceeds head_dim {head_dim}");
+                }
+                let mut head_shape = vec![*heads, head_dim];
+                head_shape.extend_from_slice(&orig[1..]);
+                let by_head = tensor.reshape(head_shape.as_slice())?;
+                let rot = by_head.narrow(1, 0, *rotary_dims)?;
+                let mut rot_shape = vec![*heads, 2, *rotary_dims / 2];
+                rot_shape.extend_from_slice(&orig[1..]);
+                let mut permuted_shape = vec![*heads, *rotary_dims];
+                permuted_shape.extend_from_slice(&orig[1..]);
+                let rot = rot
+                    .reshape(rot_shape.as_slice())?
+                    .transpose(1, 2)?
+                    .contiguous()?
+                    .reshape(permuted_shape.as_slice())?;
+                if *rotary_dims == head_dim {
+                    rot.reshape(orig.as_slice())?
+                } else {
+                    let tail = by_head.narrow(1, *rotary_dims, head_dim - *rotary_dims)?;
+                    Tensor::cat(&[&rot, &tail], 1)?
+                        .contiguous()?
+                        .reshape(orig.as_slice())?
+                }
+            }
             Self::Select { input, dim, index } => input
                 .materialize(weights)?
                 .narrow(*dim, *index, 1)?
@@ -269,6 +335,29 @@ impl Source {
                     .to_dtype(DType::F32)?;
                 let scale = (w / (var + *eps)?.sqrt()?)?;
                 (b - (mean * scale)?)?
+            }
+            Self::SinusoidPositions {
+                length,
+                channels,
+                max_timescale,
+            } => {
+                if !channels.is_multiple_of(2) || *channels < 4 {
+                    bail!("sinusoid positions require an even channel count >= 4, got {channels}");
+                }
+                let half = *channels / 2;
+                let neg_log_inc = (-max_timescale.ln() / (half - 1) as f64) as f32;
+                let inv: Vec<f32> = (0..half).map(|i| (neg_log_inc * i as f32).exp()).collect();
+                let mut out = vec![0f32; length * channels];
+                for t in 0..*length {
+                    let tf = t as f32;
+                    let row = &mut out[t * channels..(t + 1) * channels];
+                    for c in 0..half {
+                        let angle = tf * inv[c];
+                        row[c] = angle.sin();
+                        row[half + c] = angle.cos();
+                    }
+                }
+                Tensor::from_vec(out, (*length, *channels), &Device::Cpu)?
             }
         })
     }
@@ -535,6 +624,10 @@ pub(crate) fn i32_array(values: &[i32]) -> Value {
     Value::Array(values.iter().copied().map(Value::I32).collect())
 }
 
+pub(crate) fn bool_array(values: &[bool]) -> Value {
+    Value::Array(values.iter().copied().map(Value::Bool).collect())
+}
+
 pub(crate) struct VisionHeader {
     pub projection_dim: usize,
     pub image_size: usize,
@@ -695,14 +788,27 @@ pub(crate) fn push_siglip_encoder(
 
 // families by the checkpoint's `architectures[0]`
 type SpecBuilder = fn(&Checkpoint) -> Result<MmprojSpec>;
-const FAMILIES: [(&str, SpecBuilder); 20] = [
+const FAMILIES: [(&str, SpecBuilder); 42] = [
+    (
+        "AudioFlamingo3ForConditionalGeneration",
+        whisper::audio_flamingo3_mmproj_spec,
+    ),
     ("DeepseekOCRForCausalLM", ocr::deepseek_ocr_mmproj_spec),
     ("DeepseekOCR2ForCausalLM", ocr::deepseek_ocr2_mmproj_spec),
+    (
+        "Exaone4_5_ForConditionalGeneration",
+        qwen::exaone45_mmproj_spec,
+    ),
     ("Gemma3ForConditionalGeneration", gemma::gemma3_mmproj_spec),
     (
         "Gemma3nForConditionalGeneration",
         gemma::gemma3n_mmproj_spec,
     ),
+    (
+        "GlmAsrForConditionalGeneration",
+        whisper::glm_asr_mmproj_spec,
+    ),
+    ("GlmasrModel", whisper::glm_asr_mmproj_spec),
     (
         "Granite4VisionForConditionalGeneration",
         granite::granite4_vision_mmproj_spec,
@@ -733,6 +839,10 @@ const FAMILIES: [(&str, SpecBuilder); 20] = [
         pixtral::pixtral_mmproj_spec,
     ),
     (
+        "MERaLiON2ForConditionalGeneration",
+        whisper::meralion2_mmproj_spec,
+    ),
+    (
         "Mistral3ForConditionalGeneration",
         pixtral::pixtral_mmproj_spec,
     ),
@@ -748,16 +858,69 @@ const FAMILIES: [(&str, SpecBuilder); 20] = [
         "NemotronH_Nano_VL_V2",
         super::nemotron_omni_bindings::nano_vl_mmproj_spec,
     ),
+    ("OpenJevModel", qwen::qwen3_vl_mmproj_spec),
     (
         "PaddleOCRVLForConditionalGeneration",
         ocr::paddleocr_vl_mmproj_spec,
     ),
     ("PaddleOCRVisionModel", ocr::paddleocr_vl_mmproj_spec),
     (
+        "Qwen2AudioForConditionalGeneration",
+        whisper::qwen2_audio_mmproj_spec,
+    ),
+    (
+        "Qwen2VLForConditionalGeneration",
+        qwen::qwen2_vl_mmproj_spec,
+    ),
+    ("Qwen2VLModel", qwen::qwen2_vl_mmproj_spec),
+    ("Qwen2_5OmniModel", qwen::qwen2_5_omni_mmproj_spec),
+    (
+        "Qwen2_5_VLForConditionalGeneration",
+        qwen::qwen2_vl_mmproj_spec,
+    ),
+    (
+        "Qwen3ASRForConditionalGeneration",
+        qwen::qwen3_asr_mmproj_spec,
+    ),
+    (
+        "Qwen3OmniMoeForConditionalGeneration",
+        qwen::qwen3_omni_mmproj_spec,
+    ),
+    (
+        "Qwen3VLForConditionalGeneration",
+        qwen::qwen3_vl_mmproj_spec,
+    ),
+    (
+        "Qwen3VLMoeForConditionalGeneration",
+        qwen::qwen3_vl_mmproj_spec,
+    ),
+    (
+        "Qwen3_5ForConditionalGeneration",
+        qwen::qwen3_vl_mmproj_spec,
+    ),
+    (
+        "Qwen3_5MoeForConditionalGeneration",
+        qwen::qwen3_vl_mmproj_spec,
+    ),
+    (
+        "Qwen4ExpForConditionalGeneration",
+        qwen::qwen3_vl_mmproj_spec,
+    ),
+    ("Qwen4ForConditionalGeneration", qwen::qwen3_vl_mmproj_spec),
+    (
+        "Qwen4MoeForConditionalGeneration",
+        qwen::qwen3_vl_mmproj_spec,
+    ),
+    (
         "SmolVLMForConditionalGeneration",
         idefics3::idefics3_mmproj_spec,
     ),
+    ("UltravoxModel", whisper::ultravox_mmproj_spec),
     ("UnlimitedOCRForCausalLM", ocr::unlimited_ocr_mmproj_spec),
+    (
+        "VoxtralForConditionalGeneration",
+        whisper::voxtral_mmproj_spec,
+    ),
 ];
 
 /// The architectures `write_mmproj` writes a projector for.
@@ -786,13 +949,21 @@ pub fn write_mmproj(dir: &Path, out: &Path, matrix_type: Option<&str>) -> Result
         );
     };
     let mut spec = build(&checkpoint)?;
-    // Preserve checkpoint safetensors reading order to match llama.cpp's converter.
+    // Preserve llama.cpp tensor order: generated extra tensors first, then checkpoint safetensors reading order.
     spec.tensors.sort_by_key(|tensor| {
-        checkpoint
-            .tensor_order
-            .get(tensor.source.root_tensor())
-            .copied()
-            .unwrap_or(usize::MAX)
+        let root = tensor.source.root_tensor();
+        if root.is_empty() {
+            (0usize, 0usize)
+        } else {
+            (
+                1usize,
+                checkpoint
+                    .tensor_order
+                    .get(root)
+                    .copied()
+                    .unwrap_or(usize::MAX),
+            )
+        }
     });
     let matrix_type = matrix_type
         .map(inference_quant::requantize::writable_type)
@@ -1974,6 +2145,181 @@ mod tests {
         let recombined = Tensor::stack(&[vb.get_unchecked("p0")?, vb.get_unchecked("p1")?], 1)?
             .reshape(patch_orig.dims())?;
         assert_eq!(max_abs_diff(&recombined, &patch_orig), 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn qwen3_vl_and_glm_asr_partial_rotary_round_trip() -> Result<()> {
+        // Qwen3-VL with deepstack absolute indexing + Conv3d split
+        let tmp = tempfile::tempdir()?;
+        let (h, ffn, patch, text_h) = (8, 16, 4, 12);
+        let patch_orig = ramp(&[h, 3, 2, patch, patch], 0.1);
+        let mut tensors = HashMap::from([
+            (
+                "model.visual.patch_embed.proj.weight".into(),
+                patch_orig.clone(),
+            ),
+            ("model.visual.patch_embed.proj.bias".into(), ramp(&[h], 0.1)),
+            ("model.visual.pos_embed.weight".into(), ramp(&[16, h], 0.1)),
+            ("model.visual.merger.norm.weight".into(), ramp(&[h], 0.1)),
+            (
+                "model.visual.merger.linear_fc1.weight".into(),
+                ramp(&[h * 4, h * 4], 0.1),
+            ),
+            (
+                "model.visual.merger.linear_fc2.weight".into(),
+                ramp(&[text_h, h * 4], 0.1),
+            ),
+            (
+                "model.visual.deepstack_merger_list.0.norm.weight".into(),
+                ramp(&[h * 4], 0.1),
+            ),
+            (
+                "model.visual.deepstack_merger_list.0.linear_fc1.weight".into(),
+                ramp(&[h * 4, h * 4], 0.1),
+            ),
+            (
+                "model.visual.deepstack_merger_list.0.linear_fc2.weight".into(),
+                ramp(&[text_h, h * 4], 0.1),
+            ),
+        ]);
+        for i in 0..2 {
+            let p = format!("model.visual.blocks.{i}");
+            tensors.insert(format!("{p}.norm1.weight"), ramp(&[h], 0.1));
+            tensors.insert(format!("{p}.norm2.weight"), ramp(&[h], 0.1));
+            tensors.insert(format!("{p}.attn.qkv.weight"), ramp(&[h * 3, h], 0.1));
+            tensors.insert(format!("{p}.attn.proj.weight"), ramp(&[h, h], 0.1));
+            tensors.insert(format!("{p}.mlp.linear_fc1.weight"), ramp(&[ffn, h], 0.1));
+            tensors.insert(format!("{p}.mlp.linear_fc2.weight"), ramp(&[h, ffn], 0.1));
+        }
+        write_checkpoint(
+            tmp.path(),
+            json!({
+                "architectures": ["Qwen3_5ForConditionalGeneration"],
+                "text_config": { "hidden_size": text_h, "rms_norm_eps": 1e-6 },
+                "vision_config": {
+                    "hidden_size": h,
+                    "intermediate_size": ffn,
+                    "depth": 2,
+                    "num_heads": 2,
+                    "patch_size": patch,
+                    "spatial_merge_size": 2,
+                    "num_position_embeddings": 16,
+                    "deepstack_visual_indexes": [1]
+                }
+            }),
+            Some((
+                "preprocessor_config.json",
+                json!({ "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5] }),
+            )),
+            tensors,
+        );
+        let out = tmp.path().join("qwen3vl.gguf");
+        write_mmproj(tmp.path(), &out, Some("f32"))?;
+        let archive = Arc::new(GgufArchive::open([&out])?);
+        assert_eq!(
+            meta_str(&archive, "clip.projector_type"),
+            Some("qwen3vl_merger")
+        );
+        assert!(archive.tensors().contains_key("v.deepstack.1.fc1.weight"));
+        assert_eq!(
+            archive.tensors()["v.patch_embd.weight"].shape(),
+            &[h, 3, patch, patch]
+        );
+        assert_eq!(
+            archive.tensors()["v.patch_embd.weight.1"].shape(),
+            &[h, 3, patch, patch]
+        );
+
+        // Transformers-layout GLM-ASR partial rotary round-trip
+        let tmp2 = tempfile::tempdir()?;
+        let (ah, affn, heads, rot_dims) = (16, 64, 2, 4);
+        let q_orig = ramp(&[ah, ah], 0.1);
+        let t2 = HashMap::from([
+            ("audio_tower.conv1.weight".into(), ramp(&[ah, 16, 3], 0.1)),
+            ("audio_tower.conv1.bias".into(), ramp(&[ah], 0.1)),
+            ("audio_tower.conv2.weight".into(), ramp(&[ah, ah, 3], 0.1)),
+            ("audio_tower.conv2.bias".into(), ramp(&[ah], 0.1)),
+            ("audio_tower.norm.weight".into(), ramp(&[ah], 0.1)),
+            (
+                "audio_tower.layers.0.input_layernorm.weight".into(),
+                ramp(&[ah], 0.1),
+            ),
+            (
+                "audio_tower.layers.0.post_attention_layernorm.weight".into(),
+                ramp(&[ah], 0.1),
+            ),
+            (
+                "audio_tower.layers.0.self_attn.q_proj.weight".into(),
+                q_orig.clone(),
+            ),
+            (
+                "audio_tower.layers.0.self_attn.k_proj.weight".into(),
+                ramp(&[ah, ah], 0.2),
+            ),
+            (
+                "audio_tower.layers.0.self_attn.v_proj.weight".into(),
+                ramp(&[ah, ah], 0.3),
+            ),
+            (
+                "audio_tower.layers.0.self_attn.o_proj.weight".into(),
+                ramp(&[ah, ah], 0.4),
+            ),
+            (
+                "audio_tower.layers.0.mlp.fc1.weight".into(),
+                ramp(&[affn, ah], 0.1),
+            ),
+            (
+                "audio_tower.layers.0.mlp.fc2.weight".into(),
+                ramp(&[ah, affn], 0.2),
+            ),
+            (
+                "multi_modal_projector.linear_1.weight".into(),
+                ramp(&[text_h, ah * 4], 0.1),
+            ),
+            (
+                "multi_modal_projector.linear_2.weight".into(),
+                ramp(&[text_h, text_h], 0.2),
+            ),
+        ]);
+        write_checkpoint(
+            tmp2.path(),
+            json!({
+                "architectures": ["GlmAsrForConditionalGeneration"],
+                "text_config": { "hidden_size": text_h },
+                "audio_config": {
+                    "hidden_size": ah,
+                    "intermediate_size": affn,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": heads,
+                    "num_mel_bins": 16,
+                    "rope_parameters": { "partial_rotary_factor": 0.5 }
+                }
+            }),
+            None,
+            t2,
+        );
+        let out2 = tmp2.path().join("glmasr.gguf");
+        write_mmproj(tmp2.path(), &out2, Some("f32"))?;
+        let archive2 = Arc::new(GgufArchive::open([&out2])?);
+        assert_eq!(meta_str(&archive2, "clip.projector_type"), Some("glma"));
+        assert_eq!(
+            archive2.tensors()["a.conv1d.1.weight"].dtype().raw(),
+            GgufType::F16.id()
+        );
+        let mut bindings = GgufBindingMap::new();
+        bindings.insert(
+            "q",
+            super::super::multimodal_binding_utils::inverse_partial_rotary_permute(
+                "a.blk.0.attn_q.weight".into(),
+                &[ah, ah],
+                heads,
+                rot_dims,
+            )?,
+        );
+        let src = Arc::new(GgufWeightSource::new(archive2, &bindings, DType::F32)?);
+        let recovered = src.sharded_var_builder(Device::Cpu).get_unchecked("q")?;
+        assert_eq!(max_abs_diff(&recovered, &q_orig), 0.0);
         Ok(())
     }
 }
