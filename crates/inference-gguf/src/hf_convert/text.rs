@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use serde_json::{Map, Value as Json};
 
-use super::metadata::{DefaultValue, Hparams, MetadataWriter, count, write_sampling_metadata};
+use super::metadata::{
+    DefaultValue, Hparams, MetadataWriter, count, write_pooling_metadata, write_sampling_metadata,
+};
 use super::{
     Checkpoint, ConvertOptions, Converted, Emitted, FloatType, Part, PartOp, ValueOp, vocab,
 };
@@ -261,6 +263,7 @@ const QWEN_EXPERTS: [(&str, &str); 3] = [
 #[derive(Clone, Copy)]
 pub(super) enum TextFamily {
     Llama,
+    LlamaEmbed,
     Llama4,
     MuseGlimmer,
     Mistral3,
@@ -287,6 +290,7 @@ impl TextFamily {
     fn gguf_arch(self) -> &'static str {
         match self {
             Self::Llama => "llama",
+            Self::LlamaEmbed => "llama-embed",
             Self::Llama4 => "llama4",
             Self::MuseGlimmer => "muse-glimmer",
             Self::Mistral3 => "mistral3",
@@ -309,7 +313,10 @@ impl TextFamily {
     }
 
     fn is_llama_like(self) -> bool {
-        matches!(self, Self::Llama | Self::Mistral3 | Self::SmolLm3)
+        matches!(
+            self,
+            Self::Llama | Self::LlamaEmbed | Self::Mistral3 | Self::SmolLm3
+        )
     }
 
     fn is_qwen_moe(self) -> bool {
@@ -385,6 +392,7 @@ fn build_hparams(checkpoint: &Checkpoint, family: TextFamily) -> Result<Hparams>
             "MixtralForCausalLM" => MIXTRAL_DEFAULTS,
             _ => LLAMA_DEFAULTS,
         },
+        TextFamily::LlamaEmbed => LLAMA_DEFAULTS,
         TextFamily::Llama4 => LLAMA4_DEFAULTS,
         TextFamily::MuseGlimmer => &[],
         TextFamily::Mistral3 => MISTRAL_DEFAULTS,
@@ -415,7 +423,8 @@ fn build_hparams(checkpoint: &Checkpoint, family: TextFamily) -> Result<Hparams>
     // LlamaConfig, MistralConfig, Ministral3Config, and Qwen3Config fill head_dim in AutoConfig.
     let sets_head_dim = match family {
         TextFamily::Llama => class != "MixtralForCausalLM",
-        TextFamily::Mistral3
+        TextFamily::LlamaEmbed
+        | TextFamily::Mistral3
         | TextFamily::Qwen3
         | TextFamily::Qwen3Vl
         | TextFamily::Qwen3Asr
@@ -947,6 +956,12 @@ pub(super) fn convert(
     }
     if matches!(family, TextFamily::Olmoe) {
         w.f32(key("attention.layer_norm_rms_epsilon"), 1e-5);
+    }
+    if matches!(
+        family,
+        TextFamily::Mistral3 | TextFamily::Qwen2 | TextFamily::Qwen3 | TextFamily::Gemma2
+    ) {
+        write_pooling_metadata(&checkpoint.dir, arch, &hp, &mut w)?;
     }
 
     w.u32("general.quantization_version", QUANTIZATION_VERSION)?;

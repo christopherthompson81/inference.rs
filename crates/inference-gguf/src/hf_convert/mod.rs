@@ -1,6 +1,7 @@
 //! A Hugging Face checkpoint as the GGUF llama.cpp's `convert_hf_to_gguf.py` writes from it, built a tensor at a time
 //! for the requantizer: the same metadata and tensors, less the model-card `general.*` keys no loader reads.
 
+mod bert;
 mod deepseek;
 mod gemma;
 mod granite;
@@ -319,6 +320,10 @@ pub(crate) enum PartOp {
     },
     // Transposes the last two dimensions `[..., M, N]` -> `[..., N, M]`
     TransposeLast2,
+    // Views `[E * M, N]` as `[E, M, N]` then transposes the last two dimensions -> `[E, N, M]`
+    ReshapeAndTransposeLast2 {
+        shape: [usize; 3],
+    },
     // Transposes last 2 dims of `[E, H, 2*FF]` -> `[E, 2*FF, H]` and splits axis 1 into first or second half
     TransposeLast2AndSplitHalf {
         second: bool,
@@ -442,6 +447,7 @@ pub struct HfGgufSource {
 #[derive(Clone, Copy)]
 enum Architecture {
     NemotronH,
+    Bert(bert::BertFamily),
     Gemma(gemma::GemmaFamily),
     Text(text::TextFamily),
     Qwen(qwen::QwenFamily),
@@ -462,6 +468,35 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         | "NemotronH_Nano_Omni_V1"
         | "NemotronH_Nano_Omni_Reasoning_V3"
         | "Nemotron3_5TranscribeForConditionalGeneration" => Some(Architecture::NemotronH),
+        "LlamaBidirectionalModel" => Some(Architecture::Text(text::TextFamily::LlamaEmbed)),
+        "BertModel" | "BertForMaskedLM" | "CamembertModel" => {
+            Some(Architecture::Bert(bert::BertFamily::Bert))
+        }
+        "BertForSequenceClassification" => {
+            Some(Architecture::Bert(bert::BertFamily::BertClassifier))
+        }
+        "DistilBertModel" | "DistilBertForMaskedLM" | "DistilBertForSequenceClassification" => {
+            Some(Architecture::Bert(bert::BertFamily::DistilBert))
+        }
+        "RobertaModel" | "RobertaForSequenceClassification" => {
+            Some(Architecture::Bert(bert::BertFamily::Roberta))
+        }
+        "XLMRobertaModel" | "XLMRobertaForSequenceClassification" => {
+            Some(Architecture::Bert(bert::BertFamily::XlmRoberta))
+        }
+        "NomicBertModel" => Some(Architecture::Bert(bert::BertFamily::NomicBert)),
+        "JinaBertModel" | "JinaBertForMaskedLM" => {
+            Some(Architecture::Bert(bert::BertFamily::JinaBertV2))
+        }
+        "ModernBertModel" | "ModernBertForMaskedLM" | "ModernBertForSequenceClassification" => {
+            Some(Architecture::Bert(bert::BertFamily::ModernBert))
+        }
+        "NeoBERT" | "NeoBERTLMHead" | "NeoBERTForSequenceClassification" => {
+            Some(Architecture::Bert(bert::BertFamily::NeoBert))
+        }
+        "EuroBertModel" | "JinaEmbeddingsV5Model" => {
+            Some(Architecture::Bert(bert::BertFamily::EuroBert))
+        }
         "LlamaForCausalLM"
         | "LLaMAForCausalLM"
         | "MistralForCausalLM"
@@ -658,6 +693,14 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         .map(|a| a.iter().filter_map(Json::as_str).collect::<Vec<_>>())
         .unwrap_or_default();
     if let Some(arch) = top_classes.iter().find_map(|c| match_hf_class(c)) {
+        if matches!(arch, Architecture::Bert(bert::BertFamily::XlmRoberta))
+            && config
+                .get("lora_adaptations")
+                .and_then(Json::as_array)
+                .is_some_and(|a| !a.is_empty())
+        {
+            return Ok(Some(Architecture::Bert(bert::BertFamily::JinaBertV3)));
+        }
         return Ok(Some(arch));
     }
     // Mirrors `get_model_architecture`: unwrap sub-config `architectures` for multimodal wrappers
@@ -705,6 +748,7 @@ impl HfGgufSource {
             .unwrap_or_else(|| checkpoint.guessed_outtype());
         let converted = match arch {
             Architecture::NemotronH => nemotron_h::convert(&checkpoint, outtype, options)?,
+            Architecture::Bert(family) => bert::convert(&checkpoint, family, outtype, options)?,
             Architecture::Gemma(family) => gemma::convert(&checkpoint, family, outtype, options)?,
             Architecture::Text(family) => text::convert(&checkpoint, family, outtype, options)?,
             Architecture::Qwen(family) => qwen::convert(&checkpoint, family, outtype, options)?,
@@ -849,6 +893,21 @@ impl HfGgufSource {
             PartOp::TransposeLast2 => {
                 raw = transpose_last2(&raw, &source.shape, source.dtype.size())
                     .with_context(|| format!("transposing {} for {}", part.name, plan.name))?;
+            }
+            PartOp::ReshapeAndTransposeLast2 { shape } => {
+                let expected: usize = shape.iter().product();
+                let actual: usize = source.shape.iter().product();
+                anyhow::ensure!(
+                    expected == actual,
+                    "reshaping {} ({:?}) to {:?} for {}",
+                    part.name,
+                    source.shape,
+                    shape,
+                    plan.name
+                );
+                raw = transpose_last2(&raw, &shape, source.dtype.size()).with_context(|| {
+                    format!("reshaping+transposing {} for {}", part.name, plan.name)
+                })?;
             }
             PartOp::TransposeLast2AndSplitHalf { second } => {
                 raw = transpose_last2_and_split_half(

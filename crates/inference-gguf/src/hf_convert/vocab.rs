@@ -725,8 +725,23 @@ struct SpmPiece {
     kind: i32,
 }
 
-// SentencePiece ModelProto: field 1 is repeated SentencePiece { 1: string piece, 2: float score, 3: varint type }.
+struct SpmModel {
+    pieces: Vec<SpmPiece>,
+    model_type: u64,
+    precompiled_charsmap: Vec<u8>,
+    add_dummy_prefix: bool,
+    remove_extra_whitespaces: bool,
+}
+
 fn parse_sentencepiece_pieces(bytes: &[u8]) -> Result<Vec<SpmPiece>> {
+    Ok(parse_sentencepiece_model(bytes)?.pieces)
+}
+
+// SentencePiece ModelProto:
+// - field 1: repeated SentencePiece { 1: string piece, 2: float score, 3: varint type }
+// - field 2: TrainerSpec { 3: varint model_type (default 1 = UNIGRAM) }
+// - field 3: NormalizerSpec { 2: bytes precompiled_charsmap, 3: bool add_dummy_prefix (true), 4: bool remove_extra_whitespaces (true) }
+fn parse_sentencepiece_model(bytes: &[u8]) -> Result<SpmModel> {
     fn read_varint(input: &[u8], pos: &mut usize) -> Result<u64> {
         let mut value = 0u64;
         let mut shift = 0u32;
@@ -809,22 +824,80 @@ fn parse_sentencepiece_pieces(bytes: &[u8]) -> Result<Vec<SpmPiece>> {
 
     let mut pos = 0;
     let mut pieces = Vec::new();
+    let mut model_type = 1u64;
+    let mut precompiled_charsmap = Vec::new();
+    let mut add_dummy_prefix = true;
+    let mut remove_extra_whitespaces = true;
+
     while pos < bytes.len() {
         let tag = read_varint(bytes, &mut pos)?;
         let field = tag >> 3;
         let wire = tag & 7;
-        if field == 1 && wire == 2 {
-            let len = usize::try_from(read_varint(bytes, &mut pos)?)?;
-            let slice = bytes
-                .get(pos..pos + len)
-                .context("truncated piece message in tokenizer.model")?;
-            pos += len;
-            pieces.push(parse_piece(slice)?);
-        } else {
-            skip_field(bytes, &mut pos, wire)?;
+        match (field, wire) {
+            (1, 2) => {
+                let len = usize::try_from(read_varint(bytes, &mut pos)?)?;
+                let slice = bytes
+                    .get(pos..pos + len)
+                    .context("truncated piece message in tokenizer.model")?;
+                pos += len;
+                pieces.push(parse_piece(slice)?);
+            }
+            (2, 2) => {
+                let len = usize::try_from(read_varint(bytes, &mut pos)?)?;
+                let slice = bytes
+                    .get(pos..pos + len)
+                    .context("truncated trainer_spec in tokenizer.model")?;
+                pos += len;
+                let mut trainer_pos = 0;
+                while trainer_pos < slice.len() {
+                    let ttag = read_varint(slice, &mut trainer_pos)?;
+                    let tfield = ttag >> 3;
+                    let twire = ttag & 7;
+                    if tfield == 3 && twire == 0 {
+                        model_type = read_varint(slice, &mut trainer_pos)?;
+                    } else {
+                        skip_field(slice, &mut trainer_pos, twire)?;
+                    }
+                }
+            }
+            (3, 2) => {
+                let len = usize::try_from(read_varint(bytes, &mut pos)?)?;
+                let slice = bytes
+                    .get(pos..pos + len)
+                    .context("truncated normalizer_spec in tokenizer.model")?;
+                pos += len;
+                let mut norm_pos = 0;
+                while norm_pos < slice.len() {
+                    let ntag = read_varint(slice, &mut norm_pos)?;
+                    let nfield = ntag >> 3;
+                    let nwire = ntag & 7;
+                    match (nfield, nwire) {
+                        (2, 2) => {
+                            let map_len = usize::try_from(read_varint(slice, &mut norm_pos)?)?;
+                            let map_slice = slice
+                                .get(norm_pos..norm_pos + map_len)
+                                .context("truncated precompiled_charsmap in tokenizer.model")?;
+                            norm_pos += map_len;
+                            precompiled_charsmap = map_slice.to_vec();
+                        }
+                        (3, 0) => add_dummy_prefix = read_varint(slice, &mut norm_pos)? != 0,
+                        (4, 0) => {
+                            remove_extra_whitespaces = read_varint(slice, &mut norm_pos)? != 0
+                        }
+                        _ => skip_field(slice, &mut norm_pos, nwire)?,
+                    }
+                }
+            }
+            _ => skip_field(bytes, &mut pos, wire)?,
         }
     }
-    Ok(pieces)
+    Ok(SpmModel {
+        pieces,
+        model_type,
+        precompiled_charsmap,
+        add_dummy_prefix,
+        remove_extra_whitespaces,
+    })
 }
 
 /// The BPE vocabulary as `NemotronHModel.set_vocab` lists it: `vocab_size` padded up to `pad_multiple`, ids the
@@ -1429,15 +1502,24 @@ pub(super) fn write_bpe_vocab_opt(
     write_bpe_vocab_with_extra_specials(dir, vocab_size, pad_multiple, pre_override, &[], out)
 }
 
-fn write_bpe_vocab_with_extra_specials(
+struct BaseVocab {
+    tokens: Vec<String>,
+    types: Vec<i32>,
+    pre: String,
+    json: Option<Json>,
+}
+
+fn collect_hf_vocab_base(
     dir: &Path,
     vocab_size: Option<usize>,
     pad_multiple: usize,
     pre_override: Option<&str>,
-    extra_specials: &[(&str, u32)],
-    out: &mut MetadataWriter,
-) -> Result<()> {
-    let tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))
+) -> Result<BaseVocab> {
+    let json_path = dir.join("tokenizer.json");
+    if !json_path.is_file() {
+        return collect_vocab_txt_base(dir, vocab_size, pad_multiple, pre_override);
+    }
+    let tokenizer = tokenizers::Tokenizer::from_file(&json_path)
         .map_err(anyhow::Error::msg)
         .context("reading tokenizer.json")?;
     let mut reverse = tokenizer
@@ -1517,8 +1599,166 @@ fn write_bpe_vocab_with_extra_specials(
             ),
         },
     };
+    Ok(BaseVocab {
+        tokens,
+        types,
+        pre,
+        json: Some(json),
+    })
+}
+
+fn collect_vocab_txt_base(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    pad_multiple: usize,
+    pre_override: Option<&str>,
+) -> Result<BaseVocab> {
+    let vocab_path = dir.join("vocab.txt");
+    let text = std::fs::read_to_string(&vocab_path)
+        .with_context(|| format!("reading {}", vocab_path.display()))?;
+    let mut reverse: HashMap<usize, String> = HashMap::new();
+    let mut name_to_id: HashMap<String, usize> = HashMap::new();
+    for (id, line) in text.lines().enumerate() {
+        let tok = line.trim_end_matches('\r').to_string();
+        name_to_id.insert(tok.clone(), id);
+        reverse.insert(id, tok);
+    }
+    let mut special_ids: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut added_by_id: HashMap<usize, Json> = HashMap::new();
+    for file in ["special_tokens_map.json", "tokenizer_config.json"] {
+        if let Some(cfg) = read_json(dir, file)? {
+            if let Some(Json::Object(decoder)) = cfg.get("added_tokens_decoder") {
+                for (id_str, entry) in decoder {
+                    let Ok(id) = id_str.parse::<usize>() else {
+                        continue;
+                    };
+                    if let Some(content) = entry.get("content").and_then(Json::as_str) {
+                        reverse.entry(id).or_insert_with(|| content.to_string());
+                        name_to_id.entry(content.to_string()).or_insert(id);
+                    }
+                    added_by_id.insert(id, entry.clone());
+                }
+            }
+            for key in [
+                "bos_token",
+                "eos_token",
+                "unk_token",
+                "sep_token",
+                "pad_token",
+                "cls_token",
+                "mask_token",
+            ] {
+                if let Some(tok) = cfg.get(key).and_then(token_text)
+                    && let Some(&id) = name_to_id.get(tok)
+                {
+                    special_ids.insert(id);
+                }
+            }
+        }
+    }
+    let vocab_size = vocab_size.unwrap_or(reverse.len());
+    let vocab_size = vocab_size.div_ceil(pad_multiple) * pad_multiple;
+    let mut tokens = Vec::with_capacity(vocab_size);
+    let mut types = Vec::with_capacity(vocab_size);
+    for id in 0..vocab_size {
+        let Some(token) = reverse.get(&id) else {
+            tokens.push(format!("[PAD{id}]"));
+            types.push(TOKEN_UNUSED);
+            continue;
+        };
+        let toktype = if let Some(entry) = added_by_id.get(&id) {
+            if entry
+                .get("special")
+                .and_then(Json::as_bool)
+                .unwrap_or(false)
+                || looks_special(token)
+            {
+                TOKEN_CONTROL
+            } else {
+                TOKEN_USER_DEFINED
+            }
+        } else if special_ids.contains(&id) {
+            TOKEN_CONTROL
+        } else {
+            TOKEN_NORMAL
+        };
+        tokens.push(token.clone());
+        types.push(toktype);
+    }
+    Ok(BaseVocab {
+        tokens,
+        types,
+        pre: pre_override.unwrap_or("default").to_string(),
+        json: None,
+    })
+}
+
+fn write_bpe_vocab_with_extra_specials(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    pad_multiple: usize,
+    pre_override: Option<&str>,
+    extra_specials: &[(&str, u32)],
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    let base = collect_hf_vocab_base(dir, vocab_size, pad_multiple, pre_override)?;
     out.string("tokenizer.ggml.model", "gpt2");
-    out.string("tokenizer.ggml.pre", pre);
+    out.string("tokenizer.ggml.pre", base.pre);
+    out.set(
+        "tokenizer.ggml.tokens",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            base.tokens
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    out.set(
+        "tokenizer.ggml.token_type",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            base.types
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::I32)
+                .collect(),
+        ),
+    );
+    let mut special_vocab = SpecialVocab::load(dir, base.json.as_ref(), true, None)?;
+    for &(typ, id) in extra_specials {
+        if !special_vocab.ids.iter().any(|(t, _)| t == typ) {
+            special_vocab.ids.push((typ.to_string(), id));
+        }
+    }
+    special_vocab.write(out)
+}
+
+/// WordPiece (`bert`) vocabulary as `BertModel.set_vocab` writes it: `token_type_count`, phantom-space
+/// transformation on non-control tokens, `model = "bert"`, and `SpecialVocab` without merges.
+pub(super) fn write_wordpiece_vocab(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    type_vocab_size: usize,
+    pre_override: Option<&str>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    let base = collect_hf_vocab_base(dir, vocab_size, 1, pre_override)?;
+    let n_vocab = base.tokens.len();
+    out.u32("tokenizer.ggml.token_type_count", type_vocab_size)?;
+    let tokens = base
+        .tokens
+        .into_iter()
+        .zip(base.types.iter().copied())
+        .map(|(tok, toktype)| {
+            if toktype == TOKEN_CONTROL {
+                tok
+            } else if let Some(rest) = tok.strip_prefix("##") {
+                rest.to_string()
+            } else {
+                format!("{WORD_MARKER}{tok}")
+            }
+        })
+        .collect::<Vec<_>>();
+    out.string("tokenizer.ggml.model", "bert");
+    out.string("tokenizer.ggml.pre", base.pre);
     out.set(
         "tokenizer.ggml.tokens",
         inference_tensor::quantized::gguf_file::Value::Array(
@@ -1531,19 +1771,343 @@ fn write_bpe_vocab_with_extra_specials(
     out.set(
         "tokenizer.ggml.token_type",
         inference_tensor::quantized::gguf_file::Value::Array(
+            base.types
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::I32)
+                .collect(),
+        ),
+    );
+    SpecialVocab::load(dir, base.json.as_ref(), false, Some(n_vocab))?.write(out)
+}
+
+/// Whitespace (`whitespace`) vocabulary as `TextModel._set_vocab_whitespace` writes it (used by Jina v2
+/// checkpoints whose `RobertaTokenizer` uses a `Whitespace` pre-tokenizer).
+pub(super) fn write_whitespace_vocab(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    // Pinned to "whitespace" rather than hash-detected because its probe hash collides with jina-v1-en.
+    let base = collect_hf_vocab_base(dir, vocab_size, 1, Some("whitespace"))?;
+    out.string("tokenizer.ggml.model", "whitespace");
+    out.string("tokenizer.ggml.pre", "whitespace");
+    out.set(
+        "tokenizer.ggml.tokens",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            base.tokens
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    out.set(
+        "tokenizer.ggml.token_type",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            base.types
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::I32)
+                .collect(),
+        ),
+    );
+    SpecialVocab::load(dir, base.json.as_ref(), true, None)?.write(out)
+}
+
+/// ModernBERT / mmBERT vocabulary (`ModernBertModel.set_vocab` + `get_vocab_base`): sets `add_bos/eos/sep = true`,
+/// normalizes pure-space `USER_DEFINED` tokens to `WORD_MARKER` runs on `mmbert`, then writes GPT-2 BPE.
+pub(super) fn write_modernbert_vocab(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    pre_override: Option<&str>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    out.bool("tokenizer.ggml.add_bos_token", true);
+    out.bool("tokenizer.ggml.add_eos_token", true);
+    out.bool("tokenizer.ggml.add_sep_token", true);
+    let mut base = collect_hf_vocab_base(dir, vocab_size, 1, pre_override)?;
+    if base.pre == "mmbert" {
+        for (tok, toktype) in base.tokens.iter_mut().zip(base.types.iter_mut()) {
+            if *toktype == TOKEN_USER_DEFINED && !tok.is_empty() && tok.bytes().all(|b| b == b' ') {
+                *tok = WORD_MARKER.repeat(tok.len());
+                *toktype = TOKEN_NORMAL;
+            }
+        }
+    }
+    out.string("tokenizer.ggml.model", "gpt2");
+    out.string("tokenizer.ggml.pre", base.pre);
+    out.set(
+        "tokenizer.ggml.tokens",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            base.tokens
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    out.set(
+        "tokenizer.ggml.token_type",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            base.types
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::I32)
+                .collect(),
+        ),
+    );
+    SpecialVocab::load(dir, base.json.as_ref(), true, None)?.write(out)
+}
+
+const NOMIC_MOE_MASK_ID: usize = 250_001;
+
+/// XLM-RoBERTa / Jina v3 / Nomic MoE SentencePiece Unigram (`t5`) vocabulary (`BertModel._xlmroberta_set_vocab`):
+/// parses `sentencepiece.bpe.model` (with XLM-R realignment and `NormalizerSpec`) or falls back to a Unigram
+/// `tokenizer.json` with base64-encoded `precompiled_charsmap`.
+pub(super) fn write_xlmroberta_vocab(
+    dir: &Path,
+    hparams_vocab_size: Option<usize>,
+    type_vocab_size: usize,
+    is_nomic_moe: bool,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    let spm_path = dir.join("sentencepiece.bpe.model");
+    let (tokens, scores, types, add_prefix, remove_whitespaces, precompiled_charsmap, tok_json) =
+        if spm_path.is_file() {
+            let model_bytes = std::fs::read(&spm_path)
+                .with_context(|| format!("reading {}", spm_path.display()))?;
+            let spm = parse_sentencepiece_model(&model_bytes)?;
+            anyhow::ensure!(
+                spm.model_type == 1,
+                "expected SentencePiece UNIGRAM model (type 1), got {}",
+                spm.model_type
+            );
+            let vocab_size = hparams_vocab_size.unwrap_or(0).max(spm.pieces.len());
+            let mut tokens: Vec<String> = (0..vocab_size).map(|i| format!("[PAD{i}]")).collect();
+            let mut scores = vec![SPM_PAD_SCORE; vocab_size];
+            let mut types = vec![TOKEN_UNUSED; vocab_size];
+            for (id, piece) in spm.pieces.into_iter().take(vocab_size).enumerate() {
+                let toktype = match piece.kind {
+                    TOKEN_UNKNOWN => TOKEN_UNKNOWN,
+                    TOKEN_CONTROL => TOKEN_CONTROL,
+                    TOKEN_UNUSED => TOKEN_UNUSED,
+                    TOKEN_BYTE => TOKEN_BYTE,
+                    _ => TOKEN_NORMAL,
+                };
+                tokens[id] = piece.text;
+                scores[id] = piece.score;
+                types[id] = toktype;
+            }
+            // XLM-R fairseq realignment: `["<s>", "<pad>", "</s>", "<unk>"] + pieces[3..-1]`.
+            let tail_end = vocab_size.saturating_sub(1);
+            let tail_start = 3.min(tail_end);
+            let mut realigned_tokens = Vec::with_capacity(vocab_size);
+            realigned_tokens.extend(["<s>", "<pad>", "</s>", "<unk>"].map(str::to_string));
+            realigned_tokens.extend_from_slice(&tokens[tail_start..tail_end]);
+            let mut realigned_scores = Vec::with_capacity(vocab_size);
+            realigned_scores.extend([0.0f32, 0.0, 0.0, 0.0]);
+            realigned_scores.extend_from_slice(&scores[tail_start..tail_end]);
+            let mut realigned_types = Vec::with_capacity(vocab_size);
+            realigned_types.extend([TOKEN_CONTROL, TOKEN_CONTROL, TOKEN_CONTROL, TOKEN_UNKNOWN]);
+            realigned_types.extend_from_slice(&types[tail_start..tail_end]);
+
+            if is_nomic_moe && realigned_tokens.len() > NOMIC_MOE_MASK_ID {
+                realigned_tokens[NOMIC_MOE_MASK_ID] = "<mask>".to_string();
+                realigned_scores[NOMIC_MOE_MASK_ID] = 0.0;
+                realigned_types[NOMIC_MOE_MASK_ID] = TOKEN_CONTROL;
+            }
+            let tok_json = read_json(dir, "tokenizer.json")?;
+            (
+                realigned_tokens,
+                realigned_scores,
+                realigned_types,
+                spm.add_dummy_prefix,
+                spm.remove_extra_whitespaces,
+                spm.precompiled_charsmap,
+                tok_json,
+            )
+        } else {
+            let json = read_json(dir, "tokenizer.json")?.context(
+                "XLM-R vocabulary requires `sentencepiece.bpe.model` or `tokenizer.json`",
+            )?;
+            let cfg = read_json(dir, "tokenizer_config.json")?;
+            let special_map = read_json(dir, "special_tokens_map.json")?;
+            let vocab_arr = json
+                .get("model")
+                .and_then(|m| m.get("vocab"))
+                .and_then(Json::as_array)
+                .context("Unigram `tokenizer.json` has no `model.vocab` array")?;
+            let base_size = vocab_arr.len();
+            let vocab_size = hparams_vocab_size.unwrap_or(0).max(base_size);
+
+            let mut added_by_text: HashMap<String, usize> = HashMap::new();
+            let mut added_ids: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            let mut special_ids: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
+            if let Some(arr) = json.get("added_tokens").and_then(Json::as_array) {
+                for entry in arr {
+                    if let (Some(content), Some(id)) = (
+                        entry.get("content").and_then(Json::as_str),
+                        entry
+                            .get("id")
+                            .and_then(Json::as_u64)
+                            .and_then(|v| usize::try_from(v).ok()),
+                    ) {
+                        added_by_text.insert(content.to_string(), id);
+                        added_ids.insert(id);
+                        if entry
+                            .get("special")
+                            .and_then(Json::as_bool)
+                            .unwrap_or(false)
+                        {
+                            special_ids.insert(id);
+                        }
+                    }
+                }
+            }
+            let mut name_to_id: HashMap<String, usize> = vocab_arr
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| Some((item.get(0)?.as_str()?.to_string(), i)))
+                .collect();
+            for (k, &v) in &added_by_text {
+                name_to_id.insert(k.clone(), v);
+            }
+            for src in [special_map.as_ref(), cfg.as_ref()].into_iter().flatten() {
+                for key in [
+                    "bos_token",
+                    "eos_token",
+                    "unk_token",
+                    "sep_token",
+                    "pad_token",
+                    "cls_token",
+                    "mask_token",
+                ] {
+                    if let Some(tok) = src.get(key).and_then(token_text)
+                        && let Some(&id) = name_to_id.get(tok)
+                    {
+                        special_ids.insert(id);
+                    }
+                }
+                if let Some(arr) = src
+                    .get("additional_special_tokens")
+                    .and_then(Json::as_array)
+                {
+                    for item in arr {
+                        if let Some(tok) = token_text(item)
+                            && let Some(&id) = name_to_id.get(tok)
+                        {
+                            special_ids.insert(id);
+                        }
+                    }
+                }
+            }
+
+            let unk_default = json
+                .get("model")
+                .and_then(|m| m.get("unk_id"))
+                .and_then(Json::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(3);
+            let unk_id = cfg
+                .as_ref()
+                .and_then(|c| c.get("unk_token"))
+                .and_then(token_text)
+                .and_then(|t| added_by_text.get(t).copied())
+                .unwrap_or(unk_default);
+
+            let mut tokens: Vec<String> = (0..vocab_size).map(|i| format!("[PAD{i}]")).collect();
+            let mut scores = vec![SPM_PAD_SCORE; vocab_size];
+            let mut types = vec![TOKEN_UNUSED; vocab_size];
+            for (id, entry) in vocab_arr.iter().enumerate() {
+                let Some(piece) = entry.get(0).and_then(Json::as_str) else {
+                    continue;
+                };
+                #[allow(clippy::cast_possible_truncation)]
+                let score = entry.get(1).and_then(Json::as_f64).unwrap_or(0.0) as f32;
+                let toktype = if id == unk_id {
+                    TOKEN_UNKNOWN
+                } else if special_ids.contains(&id) {
+                    TOKEN_CONTROL
+                } else if added_ids.contains(&id) {
+                    TOKEN_USER_DEFINED
+                } else {
+                    TOKEN_NORMAL
+                };
+                tokens[id] = piece.to_string();
+                scores[id] = score;
+                types[id] = toktype;
+            }
+
+            let add_prefix = cfg
+                .as_ref()
+                .and_then(|c| c.get("add_prefix_space"))
+                .and_then(Json::as_bool)
+                .unwrap_or(true);
+            let remove_whitespaces = cfg
+                .as_ref()
+                .and_then(|c| c.get("clean_up_tokenization_spaces"))
+                .and_then(Json::as_bool)
+                .unwrap_or(true);
+            let precompiled_b64 = json
+                .get("normalizer")
+                .and_then(|n| {
+                    n.get("precompiled_charsmap")
+                        .and_then(Json::as_str)
+                        .or_else(|| {
+                            n.get("normalizers")
+                                .and_then(Json::as_array)?
+                                .iter()
+                                .find_map(|sub| {
+                                    sub.get("precompiled_charsmap").and_then(Json::as_str)
+                                })
+                        })
+                })
+                .unwrap_or("");
+            let precompiled_charsmap = if precompiled_b64.is_empty() {
+                Vec::new()
+            } else {
+                decode_base64(precompiled_b64)?
+            };
+            (
+                tokens,
+                scores,
+                types,
+                add_prefix,
+                remove_whitespaces,
+                precompiled_charsmap,
+                Some(json),
+            )
+        };
+
+    let n_vocab = tokens.len();
+    out.string("tokenizer.ggml.model", "t5");
+    out.string("tokenizer.ggml.pre", "default");
+    out.set(
+        "tokenizer.ggml.tokens",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            tokens
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    out.f32_array("tokenizer.ggml.scores", &scores);
+    out.set(
+        "tokenizer.ggml.token_type",
+        inference_tensor::quantized::gguf_file::Value::Array(
             types
                 .into_iter()
                 .map(inference_tensor::quantized::gguf_file::Value::I32)
                 .collect(),
         ),
     );
-    let mut special_vocab = SpecialVocab::load(dir, Some(&json), true, None)?;
-    for &(typ, id) in extra_specials {
-        if !special_vocab.ids.iter().any(|(t, _)| t == typ) {
-            special_vocab.ids.push((typ.to_string(), id));
-        }
+    out.bool("tokenizer.ggml.add_space_prefix", add_prefix);
+    out.u32("tokenizer.ggml.token_type_count", type_vocab_size)?;
+    out.bool(
+        "tokenizer.ggml.remove_extra_whitespaces",
+        remove_whitespaces,
+    );
+    if !precompiled_charsmap.is_empty() {
+        out.u8_array("tokenizer.ggml.precompiled_charsmap", &precompiled_charsmap);
     }
-    special_vocab.write(out)
+    SpecialVocab::load(dir, tok_json.as_ref(), false, Some(n_vocab))?.write(out)
 }
 
 /// gguf-py's `SpecialVocab` with optional merges and vocab size bound.
@@ -2344,5 +2908,200 @@ mod tests {
         assert_eq!(python_bytes_repr_inner(b"'"), "'");
         // Both quotes: uses single quotes and escapes '.
         assert_eq!(python_bytes_repr_inner(b"'\""), "\\'\"");
+    }
+
+    #[test]
+    fn wordpiece_vocab_applies_phantom_space_and_supports_vocab_txt_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("vocab.txt"),
+            "[PAD]\n[UNK]\n[CLS]\n[SEP]\nhello\n##world\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::json!({
+                "pad_token": "[PAD]",
+                "unk_token": "[UNK]",
+                "cls_token": "[CLS]",
+                "sep_token": "[SEP]",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut w = MetadataWriter::default();
+        write_wordpiece_vocab(dir.path(), Some(6), 2, Some("bert-bge"), &mut w).unwrap();
+        let map: HashMap<String, Value> = w.into_entries().into_iter().collect();
+        assert!(matches!(
+            map.get("tokenizer.ggml.model"),
+            Some(Value::String(s)) if s == "bert"
+        ));
+        assert!(matches!(
+            map.get("tokenizer.ggml.token_type_count"),
+            Some(Value::U32(2))
+        ));
+        let Some(Value::Array(tokens)) = map.get("tokenizer.ggml.tokens") else {
+            panic!("missing tokens");
+        };
+        let toks: Vec<&str> = tokens
+            .iter()
+            .map(|v| match v {
+                Value::String(s) => s.as_str(),
+                other => panic!("unexpected token: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            toks,
+            vec!["[PAD]", "[UNK]", "[CLS]", "[SEP]", "\u{2581}hello", "world"]
+        );
+    }
+
+    #[test]
+    fn xlmroberta_spm_realigns_and_emits_normalizer_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = encode_spm_model(&[
+            ("<unk>", 0.0, TOKEN_UNKNOWN),
+            ("<s>", 0.0, TOKEN_CONTROL),
+            ("</s>", 0.0, TOKEN_CONTROL),
+            ("\u{2581}a", -1.0, TOKEN_NORMAL),
+            ("\u{2581}b", -2.0, TOKEN_NORMAL),
+        ]);
+        // Append field 3 (NormalizerSpec): field 2 bytes = [0xaa, 0xbb], field 3 = false, field 4 = false.
+        let mut norm = Vec::new();
+        norm.push((2 << 3) | 2);
+        encode_varint(2, &mut norm);
+        norm.extend_from_slice(&[0xaa, 0xbb]);
+        norm.push(3 << 3);
+        norm.push(0);
+        norm.push(4 << 3);
+        norm.push(0);
+        bytes.push((3 << 3) | 2);
+        encode_varint(norm.len() as u64, &mut bytes);
+        bytes.extend_from_slice(&norm);
+
+        std::fs::write(dir.path().join("sentencepiece.bpe.model"), &bytes).unwrap();
+        let mut w = MetadataWriter::default();
+        write_xlmroberta_vocab(dir.path(), Some(6), 1, false, &mut w).unwrap();
+        let map: HashMap<String, Value> = w.into_entries().into_iter().collect();
+        assert!(matches!(
+            map.get("tokenizer.ggml.model"),
+            Some(Value::String(s)) if s == "t5"
+        ));
+        assert!(matches!(
+            map.get("tokenizer.ggml.add_space_prefix"),
+            Some(Value::Bool(false))
+        ));
+        assert!(matches!(
+            map.get("tokenizer.ggml.remove_extra_whitespaces"),
+            Some(Value::Bool(false))
+        ));
+        let Some(Value::Array(charsmap)) = map.get("tokenizer.ggml.precompiled_charsmap") else {
+            panic!("missing precompiled_charsmap");
+        };
+        assert_eq!(charsmap.len(), 2);
+        let Some(Value::Array(tokens)) = map.get("tokenizer.ggml.tokens") else {
+            panic!("missing tokens");
+        };
+        let toks: Vec<&str> = tokens
+            .iter()
+            .map(|v| match v {
+                Value::String(s) => s.as_str(),
+                other => panic!("unexpected token: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            toks,
+            vec!["<s>", "<pad>", "</s>", "<unk>", "\u{2581}a", "\u{2581}b"]
+        );
+    }
+
+    #[test]
+    fn xlmroberta_json_decodes_base64_charsmap_and_scores() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            serde_json::json!({
+                "version": "1.0",
+                "normalizer": {"type": "Precompiled", "precompiled_charsmap": "qrs="},
+                "model": {
+                    "type": "Unigram",
+                    "unk_id": 3,
+                    "vocab": [
+                        ["<s>", 0.0],
+                        ["<pad>", 0.0],
+                        ["</s>", 0.0],
+                        ["<unk>", 0.0],
+                        ["\u{2581}hi", -1.25]
+                    ]
+                },
+                "added_tokens": [
+                    {"id": 0, "content": "<s>", "special": true},
+                    {"id": 1, "content": "<pad>", "special": true},
+                    {"id": 2, "content": "</s>", "special": true},
+                    {"id": 3, "content": "<unk>", "special": true}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut w = MetadataWriter::default();
+        write_xlmroberta_vocab(dir.path(), Some(5), 1, false, &mut w).unwrap();
+        let map: HashMap<String, Value> = w.into_entries().into_iter().collect();
+        let Some(Value::Array(charsmap)) = map.get("tokenizer.ggml.precompiled_charsmap") else {
+            panic!("missing precompiled_charsmap");
+        };
+        assert!(matches!(
+            charsmap.as_slice(),
+            [Value::U8(0xaa), Value::U8(0xbb)]
+        ));
+        let Some(Value::Array(types)) = map.get("tokenizer.ggml.token_type") else {
+            panic!("missing token_type");
+        };
+        assert!(matches!(types[3], Value::I32(TOKEN_UNKNOWN)));
+        assert!(matches!(types[4], Value::I32(TOKEN_NORMAL)));
+    }
+
+    #[test]
+    fn modernbert_mmbert_normalizes_space_runs_and_sets_special_add_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            serde_json::json!({
+                "version": "1.0",
+                "model": {
+                    "type": "BPE",
+                    "vocab": {"a": 0, "b": 1},
+                    "merges": []
+                },
+                "added_tokens": [
+                    {
+                        "id": 2,
+                        "content": "   ",
+                        "single_word": false,
+                        "lstrip": false,
+                        "rstrip": false,
+                        "normalized": true,
+                        "special": false
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut w = MetadataWriter::default();
+        write_modernbert_vocab(dir.path(), Some(3), Some("mmbert"), &mut w).unwrap();
+        let map: HashMap<String, Value> = w.into_entries().into_iter().collect();
+        assert!(matches!(
+            map.get("tokenizer.ggml.add_sep_token"),
+            Some(Value::Bool(true))
+        ));
+        let Some(Value::Array(tokens)) = map.get("tokenizer.ggml.tokens") else {
+            panic!("missing tokens");
+        };
+        assert!(matches!(&tokens[2], Value::String(s) if s == "\u{2581}\u{2581}\u{2581}"));
+        let Some(Value::Array(types)) = map.get("tokenizer.ggml.token_type") else {
+            panic!("missing token_type");
+        };
+        assert!(matches!(types[2], Value::I32(TOKEN_NORMAL)));
     }
 }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail};
 use serde_json::Value as Json;
 
-use super::metadata::{DefaultValue, Hparams, MetadataWriter, count};
+use super::metadata::{DefaultValue, Hparams, MetadataWriter, count, write_pooling_metadata};
 use super::text::{full_rope_params, normalize_rope_parameters, write_text_metadata};
 use super::vocab::{
     gemma3_real_vocab_size, write_bpe_vocab_opt, write_gemma4_vocab, write_sentencepiece_vocab,
@@ -250,7 +250,9 @@ pub(super) fn convert(
     )?;
 
     match family {
-        GemmaFamily::Gemma3 => {}
+        GemmaFamily::Gemma3 => {
+            write_pooling_metadata(&checkpoint.dir, arch, &hp, &mut w)?;
+        }
         GemmaFamily::Gemma3n => {
             // `Gemma3nTextConfig` expands scalar `intermediate_size` into a per-layer list.
             if let Some(ff_val) = hp.get("intermediate_size") {
