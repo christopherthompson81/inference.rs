@@ -209,6 +209,13 @@ impl Context {
             .is_some_and(|coop| coop.paged_prefill_cm2(shape, false).is_some())
     }
 
+    /// Whether contiguous-KV prompt attention runs on the cm2 matrix cores for `head_size`.
+    pub fn takes_flash_prompt_cm2(&self, head_size: usize) -> bool {
+        self.coop
+            .as_ref()
+            .is_some_and(|coop| coop.flash_prompt_cm2(head_size, false, None).is_some())
+    }
+
     /// Whether QSA's gathered rows run on the matrix cores ([`crate::QsaRowsAttention`]) over caches of `shape`.
     pub fn takes_qsa_rows(&self, shape: crate::CacheShape) -> bool {
         self.coop

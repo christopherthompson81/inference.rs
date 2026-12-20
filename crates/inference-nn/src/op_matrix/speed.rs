@@ -460,6 +460,11 @@ fn row_cases() -> Vec<SpeedCase> {
 }
 
 fn all() -> Vec<SpeedCase> {
+    if let Ok(filter) = std::env::var(inference_tensor::op_matrix::speed::FILTER_ENV)
+        && filter.starts_with("attention")
+    {
+        return attention_cases();
+    }
     let mut cases = dense_cases();
     cases.extend(quantized_cases());
     cases.extend(dequantized_cases());

@@ -1,0 +1,6 @@
+#version 450
+// Contiguous-KV cm2 prompt attention at head size 128 (paged_prefill_cm2_main.glsl under CM2_CONTIG_KV).
+#extension GL_GOOGLE_include_directive : require
+#define CM2_HS 128
+#define CM2_CONTIG_KV
+#include "paged_prefill_cm2_main.glsl"

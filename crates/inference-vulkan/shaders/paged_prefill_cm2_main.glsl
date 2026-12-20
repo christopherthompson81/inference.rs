@@ -34,6 +34,14 @@ layout(std430, binding = 0) readonly buffer Q16 { uvec2 q16[]; };
 #include "kv_quant.glsl"
 layout(std430, binding = 1) readonly buffer KC { uint key_cache[]; };
 layout(std430, binding = 2) readonly buffer VC { uint value_cache[]; };
+#elif defined(CM2_CONTIG_KV)
+// contiguous (kv_heads, keys, HS) K and V as f32 (0), bf16 (1) or f16 (2), specialized via constant_id 1 so the
+// unrolled staging loop carries zero runtime type branches
+layout(constant_id = 1) const uint KV_TYPE = 2u;
+layout(std430, binding = 1) readonly buffer KF32 { vec4 k_f32[]; };
+layout(std430, binding = 1) readonly buffer K16W { uvec4 k_16w[]; };
+layout(std430, binding = 2) readonly buffer VF32 { vec4 v_f32[]; };
+layout(std430, binding = 2) readonly buffer V16W { uvec4 v_16w[]; };
 #else
 layout(std430, binding = 1) readonly buffer KC { f16vec4 key_cache[]; };
 layout(std430, binding = 2) readonly buffer VC { f16vec4 value_cache[]; };
@@ -119,6 +127,8 @@ layout(push_constant) uniform PushConstants {
     uint o_type;
     uint sinks;
     uint sink_off;
+    // non-zero: Q and O are head-major (heads, rows, head_size) instead of (rows, heads, head_size)
+    uint head_major;
 } pc;
 
 // the positions prompt row `pos` sees, past the context bidirectionally
@@ -146,7 +156,12 @@ const uint BR = CM2_BR;
 #else
 const uint BR = 64;
 #endif
+#ifdef CM2_BC
+const uint BC = CM2_BC;
+#else
 const uint BC = 32;
+#endif
+const uint BC_WORDS = BC / 32;
 // tile row strides in halves, padded against bank conflicts: K as (position, dims), V as (dims, position); a kernel
 // may set V's pad (a multiple of 8: the matrix loads take 16-byte strides)
 const uint K_STRIDE = HS + 8;
@@ -157,10 +172,20 @@ const uint V_STRIDE = BC + CM2_V_PAD;
 // a masked score: finite, as NVIDIA's exp of -inf came out wrong (see paged_prefill_main.glsl)
 const float MASKED = -1e30;
 const float MASKED_HALF = -5e29;
+const float LOG2E = 1.4426950408889634;
+const float LN2 = 0.6931471805599453;
 
 // K's tile then V's (or V over K once the scores are in, CM2_ALIAS_KV: both at 512 wide pass 48 KB); Q stages through
-// the same memory before the tiles
+// the same memory before the tiles. Under CM2_CONTIG_KV both K and V stage row-major (BC, K_STRIDE).
+#if defined(CM2_CONTIG_KV) && !defined(CM2_CONTIG_V_COLMAJOR)
 #ifdef CM2_ALIAS_KV
+const uint V_OFF = 0;
+const uint TILES = BC * K_STRIDE;
+#else
+const uint V_OFF = BC * K_STRIDE;
+const uint TILES = 2 * BC * K_STRIDE;
+#endif
+#elif defined(CM2_ALIAS_KV)
 const uint V_OFF = 0;
 const uint TILES = BC * K_STRIDE > HS * V_STRIDE ? BC * K_STRIDE : HS * V_STRIDE;
 #else
@@ -209,28 +234,31 @@ uint cell_block(uint cell) {
     return block_tables[pc.table_off + cell / pc.block_size];
 }
 
-// the workgroup's rows' kept bits over the tile (one word a row: a tile is BC = 32 positions from a multiple of 32), and
+// each pair's seen length (0 past pc.rows), precomputed once per workgroup
+shared uint row_len[BR];
+#ifndef CM2_CONTIG_KV
+// the workgroup's rows' kept bits over the tile (BC/32 words a row), and
 // whether any row keeps a position in it; read once a tile, not once an element
-shared uint keep_tile[BR];
+shared uint keep_tile[BR * BC_WORDS];
+shared uint row_rel[BR];
 // a batch of the split's tiles some row keeps a position of, in order (all of them without kept bits): the tile loop
 // walks this list, so a tile no row keeps costs nothing (a skip inside the loop halved the kernel's rate)
-const uint TILE_BATCH = 256;
+const uint TILE_BATCH = 128;
 shared uint tile_flag[TILE_BATCH];
 shared uint tile_list[TILE_BATCH];
 shared uint tile_count;
+#endif
 
 // whether row r (a pair) sees tile column c: its causal length, its window, and the positions it keeps
 float mask_score(const in uint r, const in uint c, const in float s) {
-    uint pos = row_pos(r);
-    if (pos >= pc.rows) {
-        return MASKED;
-    }
-    uint len = min(seen_len(pos), pc.context);
+    uint len = row_len[r];
     uint p = p0 + c;
     bool seen = p < len && (pc.window == 0 || p + pc.window >= len);
+#ifndef CM2_CONTIG_KV
     if (seen && pc.keep_words != 0u) {
-        seen = ((keep_tile[pos - pair0 / group] >> c) & 1u) != 0u;
+        seen = ((keep_tile[row_rel[r] * BC_WORDS + c / 32u] >> (c & 31u)) & 1u) != 0u;
     }
+#endif
     return seen ? s : MASKED;
 }
 #endif
@@ -253,12 +281,19 @@ uint split_i;
 uint part_at(uint r) {
     uint pair = pair0 + r;
     uint head = gl_WorkGroupID.y * group + pair % group;
-    return ((row_pos(r) * pc.heads + head) * pc.splits + split_i) * (pc.head_size + 2);
+#ifdef QSA_ROWS
+    uint out_row = row_pos(r) * pc.heads + head;
+#elif defined(CM2_CONTIG_KV)
+    uint out_row = head * pc.rows + row_pos(r);
+#else
+    uint out_row = pc.head_major != 0u ? (head * pc.rows + row_pos(r)) : (row_pos(r) * pc.heads + head);
+#endif
+    return (out_row * pc.splits + split_i) * (pc.head_size + 2);
 }
 
 float store_m(const in uint r, const in uint c, const in float v) {
     if (c == 0u && row_pos(r) < pc.rows) {
-        part[part_at(r)] = v;
+        part[part_at(r)] = v > MASKED_HALF ? v * LN2 : v;
     }
     return v;
 }
@@ -308,9 +343,10 @@ void scale_rows() {
         uint at = pc.sink_off + pair_head(r);
         float s = pc.sinks == 0u ? NEG_INF
             : pc.sinks == 1u ? sink[at] : half_bits_to_f32(uint(sink16[at]), pc.sinks - 1u);
-        float m = max(row_m[r], s);
-        float w = exp(row_m[r] - m);
-        float l = w * row_l[r] + (s > NEG_INF ? exp(s - m) : 0.0);
+        float s2 = s > NEG_INF ? s * LOG2E : NEG_INF;
+        float m = max(row_m[r], s2);
+        float w = exp2(row_m[r] - m);
+        float l = w * row_l[r] + (s2 > NEG_INF ? exp2(s2 - m) : 0.0);
         row_l[r] = w / (l + SOFTMAX_EPS);
     }
 }
@@ -318,7 +354,12 @@ void scale_rows() {
 float write_o(const in uint r, const in uint c, const in float v) {
     uint pos = row_pos(r);
     if (pos < pc.rows) {
-        uint at = pc.o_off + (pos * pc.heads + pair_head(r)) * pc.head_size + c;
+#ifdef CM2_CONTIG_KV
+        uint out_row = pair_head(r) * pc.rows + pos;
+#else
+        uint out_row = pc.head_major != 0u ? (pair_head(r) * pc.rows + pos) : (pos * pc.heads + pair_head(r));
+#endif
+        uint at = pc.o_off + out_row * pc.head_size + c;
         float y = v * row_l[r];
         if (pc.o_type != 0u) {
             out16[at] = y_half(y, pc.o_type == 2u);
@@ -411,9 +452,95 @@ void stage_quant_tile(uint end, uint kvh, uint lo, uint hi) {
         }
     }
 }
-#endif
+#elif defined(CM2_CONTIG_KV)
+// contiguous (kv_heads, keys, HS) K (is_value=false) or V (is_value=true) staged row-major (BC, K_STRIDE):
+// 8 consecutive dims a thread, d8 fastest for 100% coalesced sequential loads.
+// Push fields reused from paged layout: table_off -> k_off, k_bits -> v_off, v_bits -> k_head_stride (vec4s),
+// keep_off -> v_head_stride (vec4s), keep_words -> q_head_stride (vec4s).
+void load_contig_8(bool is_value, uint at4, out f16vec4 a, out f16vec4 b) {
+    if (KV_TYPE == 0u) {
+        a = f16vec4(is_value ? v_f32[at4] : k_f32[at4]);
+        b = f16vec4(is_value ? v_f32[at4 + 1u] : k_f32[at4 + 1u]);
+    } else {
+        uvec4 w = is_value ? v_16w[at4 / 2u] : k_16w[at4 / 2u];
+        if (KV_TYPE == 2u) {
+            a = f16vec4(unpackFloat2x16(w.x), unpackFloat2x16(w.y));
+            b = f16vec4(unpackFloat2x16(w.z), unpackFloat2x16(w.w));
+        } else {
+            a = f16vec4(bf16_bits_to_f32(w.x & 0xffffu), bf16_bits_to_f32(w.x >> 16),
+                        bf16_bits_to_f32(w.y & 0xffffu), bf16_bits_to_f32(w.y >> 16));
+            b = f16vec4(bf16_bits_to_f32(w.z & 0xffffu), bf16_bits_to_f32(w.z >> 16),
+                        bf16_bits_to_f32(w.w & 0xffffu), bf16_bits_to_f32(w.w >> 16));
+        }
+    }
+}
 
-#ifndef CACHE_QUANT
+void stage_contig_tile(bool is_value, uint end, uint kvh) {
+    uint t = gl_LocalInvocationID.x;
+    const uint N_D8 = HS / 8;
+    const uint P_STEP = THREADS / N_D8;
+    uint d8 = t % N_D8;
+    uint p_init = t / N_D8;
+    uint off_word = is_value ? pc.k_bits : pc.table_off;
+    uint base_v4 = (off_word & OFF_MASK) + kvh * (is_value ? pc.keep_off : pc.v_bits) + d8 * 2u;
+#ifdef CM2_CONTIG_V_COLMAJOR
+    if (is_value) {
+        // Load 4 consecutive positions of the same 8 dims (coalesced across the warp), transpose 4x8 in registers,
+        // and store 8 f16vec4s into column-major (HS, V_STRIDE) so coopMatLoad(vb, ColumnMajor) avoids RowMajor B penalty.
+        const uint G_STEP = THREADS / N_D8;
+        [[unroll]] for (uint g = p_init; g < BC / 4; g += G_STEP) {
+            uint p4 = g * 4u;
+            f16vec4 a0 = f16vec4(0.0), b0 = f16vec4(0.0);
+            f16vec4 a1 = f16vec4(0.0), b1 = f16vec4(0.0);
+            f16vec4 a2 = f16vec4(0.0), b2 = f16vec4(0.0);
+            f16vec4 a3 = f16vec4(0.0), b3 = f16vec4(0.0);
+            if (p0 + p4 + 3u < end) {
+                load_contig_8(true, base_v4 + (p0 + p4) * (HS / 4), a0, b0);
+                load_contig_8(true, base_v4 + (p0 + p4 + 1u) * (HS / 4), a1, b1);
+                load_contig_8(true, base_v4 + (p0 + p4 + 2u) * (HS / 4), a2, b2);
+                load_contig_8(true, base_v4 + (p0 + p4 + 3u) * (HS / 4), a3, b3);
+            } else {
+                if (p0 + p4 < end) { load_contig_8(true, base_v4 + (p0 + p4) * (HS / 4), a0, b0); }
+                if (p0 + p4 + 1u < end) { load_contig_8(true, base_v4 + (p0 + p4 + 1u) * (HS / 4), a1, b1); }
+                if (p0 + p4 + 2u < end) { load_contig_8(true, base_v4 + (p0 + p4 + 2u) * (HS / 4), a2, b2); }
+                if (p0 + p4 + 3u < end) { load_contig_8(true, base_v4 + (p0 + p4 + 3u) * (HS / 4), a3, b3); }
+            }
+            uint d0 = d8 * 8u;
+            smem[(V_OFF + (d0 + 0u) * V_STRIDE + p4) / 4u] = f16vec4(a0.x, a1.x, a2.x, a3.x);
+            smem[(V_OFF + (d0 + 1u) * V_STRIDE + p4) / 4u] = f16vec4(a0.y, a1.y, a2.y, a3.y);
+            smem[(V_OFF + (d0 + 2u) * V_STRIDE + p4) / 4u] = f16vec4(a0.z, a1.z, a2.z, a3.z);
+            smem[(V_OFF + (d0 + 3u) * V_STRIDE + p4) / 4u] = f16vec4(a0.w, a1.w, a2.w, a3.w);
+            smem[(V_OFF + (d0 + 4u) * V_STRIDE + p4) / 4u] = f16vec4(b0.x, b1.x, b2.x, b3.x);
+            smem[(V_OFF + (d0 + 5u) * V_STRIDE + p4) / 4u] = f16vec4(b0.y, b1.y, b2.y, b3.y);
+            smem[(V_OFF + (d0 + 6u) * V_STRIDE + p4) / 4u] = f16vec4(b0.z, b1.z, b2.z, b3.z);
+            smem[(V_OFF + (d0 + 7u) * V_STRIDE + p4) / 4u] = f16vec4(b0.w, b1.w, b2.w, b3.w);
+        }
+        return;
+    }
+#endif
+    uint smem_base = (is_value ? V_OFF : 0u) + d8 * 8u;
+    if (p0 + BC <= end) {
+        [[unroll]] for (uint p = p_init; p < BC; p += P_STEP) {
+            f16vec4 a, b;
+            load_contig_8(is_value, base_v4 + (p0 + p) * (HS / 4), a, b);
+            uint s_at = (smem_base + p * K_STRIDE) / 4u;
+            smem[s_at] = a;
+            smem[s_at + 1u] = b;
+        }
+        return;
+    }
+    [[unroll]] for (uint p = p_init; p < BC; p += P_STEP) {
+        uint pos = p0 + p;
+        f16vec4 a = f16vec4(0.0), b = f16vec4(0.0);
+        if (pos < end) {
+            load_contig_8(is_value, base_v4 + pos * (HS / 4), a, b);
+        }
+        uint s_at = (smem_base + p * K_STRIDE) / 4u;
+        smem[s_at] = a;
+        smem[s_at + 1u] = b;
+    }
+}
+#else
 // positions fastest, so a subgroup's loads are one dims group's consecutive positions: contiguous in the cache;
 // a thread's position is the same each pass (THREADS a multiple of BC), so its block is looked up once and the
 // passes' loads unrolled, all in flight together
@@ -517,7 +644,7 @@ void stage_value_tile(uint end, uint kvh) {
 #endif
 #endif
 
-#ifndef QSA_ROWS
+#if !defined(QSA_ROWS) && !defined(CM2_CONTIG_KV)
 // the batch of tiles from `batch0` some of the workgroup's `rows` rows from `first` keep a position of, into tile_list
 // in order; how many
 uint list_tiles(uint batch0, uint end, uint first, uint rows) {
@@ -529,7 +656,11 @@ uint list_tiles(uint batch0, uint end, uint first, uint rows) {
             kept = 0u;
             uint word = (batch0 + j * BC) / 32u;
             for (uint r = 0; r < rows; r++) {
-                kept |= keep_bits[pc.keep_off + (first + r) * pc.keep_words + word];
+                [[unroll]] for (uint w = 0; w < BC_WORDS; w++) {
+                    if (word + w < pc.keep_words) {
+                        kept |= keep_bits[pc.keep_off + (first + r) * pc.keep_words + word + w];
+                    }
+                }
             }
         }
         tile_flag[j] = kept;
@@ -563,7 +694,8 @@ void main() {
     uint start = split * pc.span;
     uint end = min(start + pc.span, kept_n);
 #else
-    pair0 = gl_WorkGroupID.z * BR;
+    // Schedule longest causal rows first (descending z) so the final partial wave runs short rows instead of idling SMs.
+    pair0 = (gl_NumWorkGroups.z - 1u - gl_WorkGroupID.z) * BR;
 
     // the workgroup's last position sees the most
     uint last = min((pair0 + BR - 1) / group + 1, pc.rows);
@@ -576,7 +708,8 @@ void main() {
     }
 #endif
 
-    // Q's rows, scaled, as f16 through `keys`
+    // Q's rows, scaled (by LOG2E when uncapped so the inner loop uses exp2 directly), as f16 through `smem`
+    float q_scale = CAPPED ? pc.scale : pc.scale * LOG2E;
     for (uint i = t; i < BR * hs4; i += THREADS) {
         uint r = i / hs4;
         uint d = (i % hs4) * 4;
@@ -584,10 +717,28 @@ void main() {
         vec4 v = vec4(0.0);
         if (pos < pc.rows) {
             uint head = kvh * group + (pair0 + r) % group;
-            v = LOAD4(q, q16, (pc.q_off & OFF_MASK) + (pos * pc.heads + head) * hs4 + d / 4, pc.q_off >> OFF_TYPE_SHIFT) * pc.scale;
+#ifdef QSA_ROWS
+            uint q_at = (pos * pc.heads + head) * hs4 + d / 4;
+#elif defined(CM2_CONTIG_KV)
+            uint q_at = head * pc.keep_words + pos * hs4 + d / 4;
+#else
+            uint q_row = pc.head_major != 0u ? (head * pc.rows + pos) : (pos * pc.heads + head);
+            uint q_at = q_row * hs4 + d / 4;
+#endif
+            v = LOAD4(q, q16, (pc.q_off & OFF_MASK) + q_at, pc.q_off >> OFF_TYPE_SHIFT) * q_scale;
         }
         smem[(r * K_STRIDE + d) / 4] = f16vec4(v);
     }
+#ifndef QSA_ROWS
+    uint first = pair0 / group;
+    for (uint r = t; r < BR; r += THREADS) {
+        uint pos = row_pos(r);
+        row_len[r] = pos < pc.rows ? min(seen_len(pos), pc.context) : 0u;
+#ifndef CM2_CONTIG_KV
+        row_rel[r] = pos - first;
+#endif
+    }
+#endif
     barrier();
     coopmat<float16_t, gl_ScopeWorkgroup, BR, HS, gl_MatrixUseA> qa;
     coopMatLoad(qa, smem, 0, K_STRIDE / 4, gl_CooperativeMatrixLayoutRowMajor);
@@ -602,29 +753,46 @@ void main() {
     coopmat<float16_t, gl_ScopeWorkgroup, BC, BC, gl_MatrixUseB> ones =
         coopmat<float16_t, gl_ScopeWorkgroup, BC, BC, gl_MatrixUseB>(1.0);
 
+    float inv_cap = CAPPED && pc.softcap > 0.0 ? 1.0 / pc.softcap : 0.0;
+    float cap_log2e = CAPPED ? pc.softcap * LOG2E : 0.0;
     uint bs = pc.block_size;
 #ifdef QSA_ROWS
     for (p0 = start; p0 < end; p0 += BC) {
+#elif defined(CM2_CONTIG_KV)
+    uint first_seen = min(first_len, pc.context);
+    bool full_rows = pair0 + BR <= pc.rows * group;
+    for (p0 = start; p0 < end; p0 += BC) {
 #else
-    uint first = pair0 / group;
     uint wg_rows = min(BR / group, pc.rows - min(first, pc.rows));
+    uint first_seen = min(first_len, pc.context);
+    bool full_rows = pair0 + BR <= pc.rows * group;
     for (uint batch0 = start; batch0 < end; batch0 += TILE_BATCH * BC) {
     uint batch_count = list_tiles(batch0, end, first, wg_rows);
     for (uint ti = 0; ti < batch_count; ti++) {
         p0 = batch0 + tile_list[ti] * BC;
         if (pc.keep_words != 0u) {
             if (t < wg_rows) {
-                keep_tile[t] = keep_bits[pc.keep_off + (first + t) * pc.keep_words + p0 / 32u];
+                uint word = p0 / 32u;
+                [[unroll]] for (uint w = 0; w < BC_WORDS; w++) {
+                    keep_tile[t * BC_WORDS + w] = word + w < pc.keep_words
+                        ? keep_bits[pc.keep_off + (first + t) * pc.keep_words + word + w]
+                        : 0u;
+                }
             }
             barrier();
         }
 #endif
-        // the tile's keys as (position, dims) and values as (dims, position); past `end` zeros
+        // stage K (and V too when non-aliased so both global loads fly together; aliased stages V during softmax)
 #ifdef CACHE_QUANT
 #ifdef CM2_ALIAS_KV
         stage_quant_tile(end, kvh, 0, 1);
 #else
         stage_quant_tile(end, kvh, 0, 2);
+#endif
+#elif defined(CM2_CONTIG_KV)
+        stage_contig_tile(false, end, kvh);
+#ifndef CM2_ALIAS_KV
+        stage_contig_tile(true, end, kvh);
 #endif
 #else
         stage_key_tile(end, kvh);
@@ -640,21 +808,38 @@ void main() {
             coopmat<float, gl_ScopeWorkgroup, BR, BC, gl_MatrixUseAccumulator>(0.0);
         s = coopMatMulAdd(qa, kt, s);
 #ifdef CM2_ALIAS_KV
-        // every subgroup has its keys before the values replace them
+        // every subgroup has its keys before the values replace them; stage V before softmax so loads overlap with math
         barrier();
 #ifdef CACHE_QUANT
         stage_quant_tile(end, kvh, 1, 2);
+#elif defined(CM2_CONTIG_KV)
+        stage_contig_tile(true, end, kvh);
 #else
         stage_value_tile(end, kvh);
 #endif
-        barrier();
 #endif
         if (CAPPED) {
             [[unroll]] for (uint i = 0; i < s.length(); i++) {
-                s[i] = soft_cap(s[i], pc.softcap);
+                s[i] = pc.softcap > 0.0
+                    ? cap_log2e * tanh(clamp(s[i] * inv_cap, -SOFTCAP_TANH_LIMIT, SOFTCAP_TANH_LIMIT))
+                    : s[i] * LOG2E;
             }
         }
-        coopMatPerElementNV(s, s, mask_score);
+#if defined(QSA_ROWS) || defined(CM2_NO_INTERIOR)
+        const bool interior = false;
+#elif defined(CM2_CONTIG_KV)
+        bool interior = full_rows
+            && p0 + BC <= first_seen
+            && (pc.window == 0u || p0 + pc.window >= tile_len);
+#else
+        bool interior = full_rows
+            && pc.keep_words == 0u
+            && p0 + BC <= first_seen
+            && (pc.window == 0u || p0 + pc.window >= tile_len);
+#endif
+        if (!interior) {
+            coopMatPerElementNV(s, s, mask_score);
+        }
 
         coopmat<float, gl_ScopeWorkgroup, BR, BC, gl_MatrixUseAccumulator> rowmax, m_new, p, em;
         coopMatReduceNV(rowmax, s, gl_CooperativeMatrixReduceRowNV, max_reduce);
@@ -664,12 +849,14 @@ void main() {
         }
         p = s - m_new;
         [[unroll]] for (uint i = 0; i < p.length(); i++) {
-            p[i] = exp(p[i]);
+            p[i] = exp2(p[i]);
         }
-        coopMatPerElementNV(p, p, zero_masked, s);
+        if (!interior) {
+            coopMatPerElementNV(p, p, zero_masked, s);
+        }
         em = m - m_new;
         [[unroll]] for (uint i = 0; i < em.length(); i++) {
-            em[i] = exp(em[i]);
+            em[i] = exp2(em[i]);
         }
         m = m_new;
 
@@ -683,12 +870,19 @@ void main() {
         coopmat<float, gl_ScopeWorkgroup, BR, HS, gl_MatrixUseAccumulator> em_wide;
         coopMatReduceNV(em_wide, em, gl_CooperativeMatrixReduceRowNV, smear_reduce);
         o = o * em_wide;
+#ifdef CM2_ALIAS_KV
+        barrier();
+#endif
         coopmat<float16_t, gl_ScopeWorkgroup, BC, HS, gl_MatrixUseB> vb;
+#if defined(CM2_CONTIG_KV) && !defined(CM2_CONTIG_V_COLMAJOR)
+        coopMatLoad(vb, smem, V_OFF / 4, K_STRIDE / 4, gl_CooperativeMatrixLayoutRowMajor);
+#else
         coopMatLoad(vb, smem, V_OFF / 4, V_STRIDE / 4, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
         o = coopMatMulAdd(pa, vb, o);
         barrier();
     }
-#ifndef QSA_ROWS
+#if !defined(QSA_ROWS) && !defined(CM2_CONTIG_KV)
     // every thread read the batch's count before the next batch's list replaces it
     barrier();
     }

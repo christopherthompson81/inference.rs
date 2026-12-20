@@ -1224,8 +1224,10 @@ pub(crate) struct CoopKernels {
     // the f16-cache, 256-wide-head prompt attention on NV_cooperative_matrix2
     // f16 caches, then quantized ones
     // the f16 and quantized prompt attentions, then QSA's gathered rows over each
-    // f16 and quantized prompt builds at 256, QSA's two, then the prompt builds at 512
+    // f16 and quantized prompt builds at 256, QSA's two, then the prompt builds at 512, 128, 64, plus capped twins
     paged_prefill_cm2: Option<[Pipeline; CM2_PREFILL_BUILDS]>,
+    // contiguous-KV cm2 prompt builds at 64, 128, 256, 512 and their capped twins
+    flash_prompt_cm2: Option<[Pipeline; CM2_FLASH_PROMPT_BUILDS]>,
     // by BlockType, where the device has int8 matrix cores (RDNA3's, or NVIDIA's for the types they win there): the
     // prompt matmul on them, and the many-route expert matmul
     mul_mmq_cm: Vec<Option<Pipeline>>,
@@ -1249,6 +1251,8 @@ const PREFILL_WIDTHS: usize = 3;
 const PREFILL_CM_BUILDS: usize = 2 * PREFILL_WIDTHS * PREFILL_CACHE_TYPES;
 // six prompt builds (three head sizes, f16 and quantized), QSA's two rows builds, the prompt builds' capped twins
 const CM2_PREFILL_BUILDS: usize = 18;
+// four contiguous-KV prompt builds (64, 128, 256, 512) x 3 KV types (f32, bf16, f16) x 2 (plain, capped)
+const CM2_FLASH_PROMPT_BUILDS: usize = 24;
 // BlockType's variants
 const BLOCK_TYPES: usize = BlockType::IQ5KS as usize + 1;
 // the cm2 kernels' tile (weight rows, and tokens of the prompt matmul), and their K step: a row a whole number of them
@@ -2137,6 +2141,66 @@ impl CoopKernels {
                     .constant(1),
                 );
             }
+            const FLASH_PROMPT_CONSTS: [[u32; 2]; 6] =
+                [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2]];
+            for (spirv, names) in [
+                (
+                    shaders::FLASH_PROMPT_CM2_H64,
+                    [
+                        "flash_prompt_cm2_h64_f32",
+                        "flash_prompt_cm2_h64_bf16",
+                        "flash_prompt_cm2_h64_f16",
+                        "flash_prompt_cm2_h64_f32_capped",
+                        "flash_prompt_cm2_h64_bf16_capped",
+                        "flash_prompt_cm2_h64_f16_capped",
+                    ],
+                ),
+                (
+                    shaders::FLASH_PROMPT_CM2_H128,
+                    [
+                        "flash_prompt_cm2_h128_f32",
+                        "flash_prompt_cm2_h128_bf16",
+                        "flash_prompt_cm2_h128_f16",
+                        "flash_prompt_cm2_h128_f32_capped",
+                        "flash_prompt_cm2_h128_bf16_capped",
+                        "flash_prompt_cm2_h128_f16_capped",
+                    ],
+                ),
+                (
+                    shaders::FLASH_PROMPT_CM2,
+                    [
+                        "flash_prompt_cm2_f32",
+                        "flash_prompt_cm2_bf16",
+                        "flash_prompt_cm2_f16",
+                        "flash_prompt_cm2_f32_capped",
+                        "flash_prompt_cm2_bf16_capped",
+                        "flash_prompt_cm2_f16_capped",
+                    ],
+                ),
+                (
+                    shaders::FLASH_PROMPT_CM2_H512,
+                    [
+                        "flash_prompt_cm2_h512_f32",
+                        "flash_prompt_cm2_h512_bf16",
+                        "flash_prompt_cm2_h512_f16",
+                        "flash_prompt_cm2_h512_f32_capped",
+                        "flash_prompt_cm2_h512_bf16_capped",
+                        "flash_prompt_cm2_h512_f16_capped",
+                    ],
+                ),
+            ] {
+                for (name, consts) in names.into_iter().zip(&FLASH_PROMPT_CONSTS) {
+                    specs.push(
+                        PipelineSpec::new(
+                            spirv,
+                            ops::PAGED_PREFILL_BINDINGS,
+                            ops::PAGED_PREFILL_PUSH_BYTES,
+                            name,
+                        )
+                        .constants(consts),
+                    );
+                }
+            }
         }
         let mut built = cache.build_all(device, &specs)?.into_iter();
         let mut take = |n: usize| built.by_ref().take(n).collect::<Vec<_>>();
@@ -2210,6 +2274,12 @@ impl CoopKernels {
                 .ok()
                 .expect("the cm2 prefill pipelines, QSA's rows and the capped twins")
         });
+        let flash_prompt_cm2: Option<[Pipeline; CM2_FLASH_PROMPT_BUILDS]> = cm2.then(|| {
+            take(CM2_FLASH_PROMPT_BUILDS)
+                .try_into()
+                .ok()
+                .expect("the contiguous-KV cm2 prompt pipelines and their capped twins")
+        });
         Ok(Self {
             mul_mmc,
             mul_mmcl,
@@ -2232,6 +2302,7 @@ impl CoopKernels {
             moe_mm_cm2,
             mul_mm_cm2,
             paged_prefill_cm2,
+            flash_prompt_cm2,
             mul_mmq_cm,
             mul_mvq_tc,
             moe_mmq_cm,
@@ -2370,6 +2441,30 @@ impl CoopKernels {
             .any(|p| std::ptr::eq(p, pipeline))
     }
 
+    /// The contiguous-KV cm2 prompt attention for `head_size` (64, 128, 256 or 512), its softcap twin where `capped`,
+    /// specialized for `kv_half` (f32, bf16, f16), and its (row, head) pairs a workgroup.
+    pub(crate) fn flash_prompt_cm2(
+        &self,
+        head_size: usize,
+        capped: bool,
+        kv_half: Option<Half>,
+    ) -> Option<(&Pipeline, usize)> {
+        let builds = self.flash_prompt_cm2.as_ref()?;
+        let (head_i, rows) = match head_size {
+            ops::PREFILL_CM2_NARROWEST_HEAD => (0, ops::PREFILL_CM2_ROWS),
+            ops::PREFILL_CM2_NARROW_HEAD => (1, ops::PREFILL_CM2_ROWS),
+            ops::PREFILL_CM2_HEAD => (2, ops::PREFILL_CM2_ROWS),
+            ops::PREFILL_CM2_WIDE_HEAD => (3, ops::PREFILL_CM2_WIDE_ROWS),
+            _ => return None,
+        };
+        let ty = match kv_half {
+            None => 0,
+            Some(Half::Bf16) => 1,
+            Some(Half::F16) => 2,
+        };
+        Some((&builds[head_i * 6 + usize::from(capped) * 3 + ty], rows))
+    }
+
     pub(crate) fn qsa_rows_cm2(&self, shape: ops::CacheShape) -> Option<&Pipeline> {
         let [_, _, f16, quant, ..] = self.paged_prefill_cm2.as_ref()?;
         if shape.head_size != ops::PREFILL_CM2_HEAD {
@@ -2424,6 +2519,7 @@ impl CoopKernels {
             .chain(self.moe_mm_cm2.iter().flatten().flatten())
             .chain(self.mul_mm_cm2.iter().flatten())
             .chain(self.paged_prefill_cm2.iter().flatten())
+            .chain(self.flash_prompt_cm2.iter().flatten())
             .chain(self.mul_mmq_cm.iter().flatten())
             .chain(self.mul_mvq_tc.iter().flatten())
             .chain(self.moe_mmq_cm.iter().flatten())
@@ -8433,6 +8529,7 @@ mod tests {
                                 sinks: None,
                                 softcap,
                                 bidirectional,
+                                head_major: false,
                             };
                             // the op's build, then a KHR matrix-core one in place of a cm2 one (other GPUs take it)
                             let khr = context.submit(|r| {
@@ -10422,6 +10519,7 @@ mod tests {
                     sinks: None,
                     softcap: None,
                     bidirectional: false,
+                    head_major: false,
                 };
                 let sample = bench.sample(WARMUP, REPS, &mut |raw, _| {
                     context.wrap(raw).paged_prefill(&op)
@@ -10616,6 +10714,7 @@ mod tests {
                 sinks: None,
                 softcap: None,
                 bidirectional: false,
+                head_major: false,
             };
             context.record(|r| r.paged_prefill(&op))?;
             context.synchronize()?;
