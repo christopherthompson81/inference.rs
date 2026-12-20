@@ -203,6 +203,30 @@ pub(crate) fn offline_cache_repo(model_id: &Path, revision: &str) -> hf_hub::Cac
     resolve_hf_cache(None).repo(offline_repo(model_id, revision))
 }
 
+fn offline_cached_file_in_cache(
+    cache: &Cache,
+    model_id: &Path,
+    revision: &str,
+    file: &str,
+) -> Option<PathBuf> {
+    let repo = offline_repo(model_id, revision);
+    if let Some(path) = cache.repo(repo.clone()).get(file) {
+        return Some(path);
+    }
+    // Literal commit snapshots downloaded by Python huggingface_hub have no refs/<commit> file.
+    let path = cache
+        .path()
+        .join(repo.folder_name())
+        .join("snapshots")
+        .join(revision)
+        .join(file);
+    path.is_file().then_some(path)
+}
+
+fn offline_cached_file(model_id: &Path, revision: &str, file: &str) -> Option<PathBuf> {
+    offline_cached_file_in_cache(&resolve_hf_cache(None), model_id, revision, file)
+}
+
 pub(crate) fn offline_missing_file_error(
     model_id: &Path,
     file: &str,
@@ -225,21 +249,22 @@ fn offline_missing_snapshot_error(model_id: &Path, revision: &str) -> anyhow::Er
     )
 }
 
-fn offline_snapshot_files(model_id: &Path, revision: &str) -> Vec<String> {
+fn offline_snapshot_files_in_cache(cache: &Cache, model_id: &Path, revision: &str) -> Vec<String> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> std::io::Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
             if path.is_dir() {
                 walk(root, &path, out)?;
-            } else if let Ok(rel) = path.strip_prefix(root) {
+            } else if path.exists()
+                && let Ok(rel) = path.strip_prefix(root)
+            {
                 out.push(rel.to_string_lossy().replace('\\', "/"));
             }
         }
         Ok(())
     }
 
-    let cache = resolve_hf_cache(None);
     let cache_dir = cache.path();
     let repo = offline_repo(model_id, revision);
     let folder = repo.folder_name();
@@ -254,7 +279,12 @@ fn offline_snapshot_files(model_id: &Path, revision: &str) -> Vec<String> {
     }
     let mut files = Vec::new();
     let _ = walk(&snapshot_dir, &snapshot_dir, &mut files);
+    files.sort();
     files
+}
+
+fn offline_snapshot_files(model_id: &Path, revision: &str) -> Vec<String> {
+    offline_snapshot_files_in_cache(&resolve_hf_cache(None), model_id, revision)
 }
 
 fn looks_like_local_path(model_id: &Path) -> bool {
@@ -287,7 +317,7 @@ fn offline_cache_hint(model_id: &Path, revision: &str, file: Option<&str>) -> Op
     }
 
     if let Some(file) = file {
-        if offline_cache_repo(model_id, revision).get(file).is_some() {
+        if offline_cached_file(model_id, revision, file).is_some() {
             return Some(format!(
                 "`{file}` is present in the local Hugging Face cache. If you are offline, set `{HF_HUB_OFFLINE_ENV}=1` to use cached files only."
             ));
@@ -379,8 +409,9 @@ pub(crate) fn files_cached_locally(model_id: &str, revision: &str, files: &[&str
         return files.iter().all(|file| model_path.join(file).exists());
     }
     let cache = resolve_hf_cache(None);
-    let repo = cache.repo(offline_repo(model_path, revision));
-    files.iter().all(|file| repo.get(file).is_some())
+    files
+        .iter()
+        .all(|file| offline_cached_file_in_cache(&cache, model_path, revision, file).is_some())
 }
 
 pub(crate) fn build_api(
@@ -497,7 +528,7 @@ async fn read_model_file_range_inner(
         return read_local_file_range(&model_path.join(file), range).await;
     }
 
-    if let Some(path) = offline_cache_repo(model_path, revision).get(file) {
+    if let Some(path) = offline_cached_file(model_path, revision, file) {
         return read_local_file_range(&path, range).await;
     }
 
@@ -776,6 +807,22 @@ pub(crate) fn list_repo_files(
     should_error: bool,
     revision: &str,
 ) -> Result<Vec<String>> {
+    list_repo_files_with_cache(
+        api,
+        model_id,
+        should_error,
+        revision,
+        &resolve_hf_cache(None),
+    )
+}
+
+fn list_repo_files_with_cache(
+    api: &ApiRepo,
+    model_id: &Path,
+    should_error: bool,
+    revision: &str,
+    cache: &Cache,
+) -> Result<Vec<String>> {
     let model_id = &*local_root(model_id)?;
     if model_id.exists() {
         let listing = fs::read_dir(model_id).map_err(|err| {
@@ -798,7 +845,7 @@ pub(crate) fn list_repo_files(
     }
 
     if is_hf_hub_offline() {
-        let files = offline_snapshot_files(model_id, revision);
+        let files = offline_snapshot_files_in_cache(cache, model_id, revision);
         if !files.is_empty() {
             return Ok(files);
         }
@@ -822,6 +869,18 @@ pub(crate) fn list_repo_files(
             Ok(files)
         }
         Err(err) => {
+            if !should_propagate_api_error(&err) {
+                let cached = offline_snapshot_files_in_cache(cache, model_id, revision);
+                if !cached.is_empty() {
+                    warn!(
+                        "Could not get directory listing from Hugging Face for `{}`: {err}; \
+                         using {} cached file(s) from local snapshot",
+                        model_id.display(),
+                        cached.len()
+                    );
+                    return Ok(cached);
+                }
+            }
             if should_error || should_propagate_api_error(&err) {
                 Err(hf_api_error(model_id, None, revision, &err))
             } else {
@@ -840,6 +899,23 @@ pub(crate) async fn list_repo_files_async(
     model_id: &Path,
     should_error: bool,
     revision: &str,
+) -> Result<Vec<String>> {
+    list_repo_files_async_with_cache(
+        api,
+        model_id,
+        should_error,
+        revision,
+        &resolve_hf_cache(None),
+    )
+    .await
+}
+
+async fn list_repo_files_async_with_cache(
+    api: &AsyncApiRepo,
+    model_id: &Path,
+    should_error: bool,
+    revision: &str,
+    cache: &Cache,
 ) -> Result<Vec<String>> {
     if model_id.exists() {
         let listing = fs::read_dir(model_id).map_err(|err| {
@@ -862,7 +938,7 @@ pub(crate) async fn list_repo_files_async(
     }
 
     if is_hf_hub_offline() {
-        let files = offline_snapshot_files(model_id, revision);
+        let files = offline_snapshot_files_in_cache(cache, model_id, revision);
         if !files.is_empty() {
             return Ok(files);
         }
@@ -886,6 +962,18 @@ pub(crate) async fn list_repo_files_async(
             Ok(files)
         }
         Err(err) => {
+            if !should_propagate_async_api_error(&err) {
+                let cached = offline_snapshot_files_in_cache(cache, model_id, revision);
+                if !cached.is_empty() {
+                    warn!(
+                        "Could not get directory listing from Hugging Face for `{}`: {err}; \
+                         using {} cached file(s) from local snapshot",
+                        model_id.display(),
+                        cached.len()
+                    );
+                    return Ok(cached);
+                }
+            }
             if should_error || should_propagate_async_api_error(&err) {
                 Err(hf_async_api_error(model_id, None, revision, &err))
             } else {
@@ -915,14 +1003,15 @@ pub(crate) fn get_file(
         return Ok(path);
     }
 
+    if let Some(path) = offline_cached_file(model_id, revision, file) {
+        trace!(
+            "Loading `{file}` from local Hugging Face cache at `{}`",
+            path.display()
+        );
+        return Ok(path);
+    }
+
     if is_hf_hub_offline() {
-        if let Some(path) = offline_cache_repo(model_id, revision).get(file) {
-            trace!(
-                "Loading `{file}` from local Hugging Face cache at `{}` (offline mode)",
-                path.display()
-            );
-            return Ok(path);
-        }
         return Err(offline_missing_file_error(model_id, file, revision));
     }
 
@@ -948,8 +1037,12 @@ pub(crate) fn try_get_file(
         return Ok(None);
     }
 
+    if let Some(path) = offline_cached_file(model_id, revision, file) {
+        return Ok(Some(path));
+    }
+
     if is_hf_hub_offline() {
-        return Ok(offline_cache_repo(model_id, revision).get(file));
+        return Ok(None);
     }
 
     match fetch(api, model_id, file, revision) {
@@ -976,8 +1069,12 @@ pub(crate) async fn try_get_file_async(
         return Ok(None);
     }
 
+    if let Some(path) = offline_cached_file(model_id, revision, file) {
+        return Ok(Some(path));
+    }
+
     if is_hf_hub_offline() {
-        return Ok(offline_cache_repo(model_id, revision).get(file));
+        return Ok(None);
     }
 
     match api.get(file).await {
@@ -1024,13 +1121,231 @@ pub fn probe_hf_repo_files(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_hf_cache;
-    use hf_hub::Cache;
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::TcpListener,
+        path::Path,
+        thread,
+    };
+
+    use hf_hub::{
+        Cache, Repo, RepoType,
+        api::{sync::ApiBuilder, tokio::ApiBuilder as AsyncApiBuilder},
+    };
+    use tempfile::tempdir;
+
+    use super::{
+        list_repo_files_async_with_cache, list_repo_files_with_cache, offline_cached_file_in_cache,
+        offline_snapshot_files_in_cache, resolve_hf_cache,
+    };
+
+    fn populate_snapshot(
+        cache: &Cache,
+        model_id: &str,
+        revision: &str,
+        commit: Option<&str>,
+        files: &[&str],
+    ) {
+        let repo = Repo::with_revision(model_id.to_string(), RepoType::Model, revision.to_string());
+        let repo_dir = cache.path().join(repo.folder_name());
+        let snapshot_name = match commit {
+            Some(commit) => {
+                let ref_path = repo_dir.join("refs").join(revision);
+                fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
+                fs::write(ref_path, commit).unwrap();
+                commit
+            }
+            None => revision,
+        };
+        let snapshot_dir = repo_dir.join("snapshots").join(snapshot_name);
+        for file in files {
+            let path = snapshot_dir.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"{}").unwrap();
+        }
+    }
+
+    fn unreachable_endpoint() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{addr}")
+    }
+
+    fn status_endpoint(status_line: &'static str) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
 
     #[test]
     fn explicit_cache_path_is_preserved() {
         let path = std::env::temp_dir().join("inference-explicit-hf-cache");
         let cache = resolve_hf_cache(Some(Cache::new(path.clone())));
         assert_eq!(cache.path(), &path);
+    }
+
+    #[test]
+    fn sync_listing_falls_back_to_cached_snapshot_when_hub_unreachable() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::new(dir.path().to_path_buf());
+        let model_id = "org/cached-model";
+        let revision = "main";
+        populate_snapshot(
+            &cache,
+            model_id,
+            revision,
+            Some("deadbeef"),
+            &["config.json", "tokenizer.json", "nested/file.txt"],
+        );
+
+        let api = ApiBuilder::from_cache(cache.clone())
+            .with_endpoint(unreachable_endpoint())
+            .with_progress(false)
+            .build()
+            .unwrap();
+        let repo = api.repo(Repo::with_revision(
+            model_id.to_string(),
+            RepoType::Model,
+            revision.to_string(),
+        ));
+
+        for should_error in [false, true] {
+            let files = list_repo_files_with_cache(
+                &repo,
+                Path::new(model_id),
+                should_error,
+                revision,
+                &cache,
+            )
+            .unwrap();
+            assert_eq!(
+                files,
+                vec!["config.json", "nested/file.txt", "tokenizer.json"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn async_listing_falls_back_to_cached_snapshot_when_hub_unreachable() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::new(dir.path().to_path_buf());
+        let model_id = "org/cached-async-model";
+        let revision = "main";
+        populate_snapshot(
+            &cache,
+            model_id,
+            revision,
+            Some("deadbeef"),
+            &["config.json", "tokenizer.json"],
+        );
+
+        let api = AsyncApiBuilder::from_cache(cache.clone())
+            .with_endpoint(unreachable_endpoint())
+            .with_progress(false)
+            .build()
+            .unwrap();
+        let repo = api.repo(Repo::with_revision(
+            model_id.to_string(),
+            RepoType::Model,
+            revision.to_string(),
+        ));
+
+        for should_error in [false, true] {
+            let files = list_repo_files_async_with_cache(
+                &repo,
+                Path::new(model_id),
+                should_error,
+                revision,
+                &cache,
+            )
+            .await
+            .unwrap();
+            assert_eq!(files, vec!["config.json", "tokenizer.json"]);
+        }
+    }
+
+    #[test]
+    fn sync_listing_errors_when_hub_unreachable_and_cache_empty() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::new(dir.path().to_path_buf());
+        let model_id = "org/uncached-model";
+        let revision = "main";
+        let api = ApiBuilder::from_cache(cache.clone())
+            .with_endpoint(unreachable_endpoint())
+            .with_progress(false)
+            .build()
+            .unwrap();
+        let repo = api.repo(Repo::with_revision(
+            model_id.to_string(),
+            RepoType::Model,
+            revision.to_string(),
+        ));
+
+        assert!(
+            list_repo_files_with_cache(&repo, Path::new(model_id), true, revision, &cache).is_err()
+        );
+        assert!(
+            list_repo_files_with_cache(&repo, Path::new(model_id), false, revision, &cache)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn sync_listing_propagates_not_found_even_with_cached_snapshot() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::new(dir.path().to_path_buf());
+        let model_id = "org/missing-remote";
+        let revision = "main";
+        populate_snapshot(
+            &cache,
+            model_id,
+            revision,
+            Some("deadbeef"),
+            &["config.json"],
+        );
+
+        let (endpoint, server) = status_endpoint("404 Not Found");
+        let api = ApiBuilder::from_cache(cache.clone())
+            .with_endpoint(endpoint)
+            .with_progress(false)
+            .build()
+            .unwrap();
+        let repo = api.repo(Repo::with_revision(
+            model_id.to_string(),
+            RepoType::Model,
+            revision.to_string(),
+        ));
+
+        let err = list_repo_files_with_cache(&repo, Path::new(model_id), false, revision, &cache)
+            .unwrap_err();
+        assert!(err.to_string().contains("404"), "unexpected error: {err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn commit_snapshot_without_ref_is_listed_and_resolved() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::new(dir.path().to_path_buf());
+        let model_id = "org/commit-model";
+        let commit = "0123456789abcdef";
+        populate_snapshot(&cache, model_id, commit, None, &["config.json"]);
+
+        let files = offline_snapshot_files_in_cache(&cache, Path::new(model_id), commit);
+        assert_eq!(files, vec!["config.json"]);
+        let path = offline_cached_file_in_cache(&cache, Path::new(model_id), commit, "config.json");
+        assert!(path.is_some_and(|p| p.is_file()));
     }
 }
