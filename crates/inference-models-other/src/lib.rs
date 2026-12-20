@@ -3,7 +3,7 @@
 
 use inference_nn::serde_default_fn;
 use inference_nn::{
-    amoe, attention, cuda, decision, decoder, device_map, embedding, gdn, kv_cache, layers,
+    amoe, attention, cuda, decision, decoder, device_map, dsa, embedding, gdn, kv_cache, layers,
     media_inputs, metal, mla, model, moe, ops, paged_attention, speculative, utils,
 };
 

@@ -1635,11 +1635,11 @@ pub enum DeepSeekV2RopeScaling {
         mscale: f32,
         mscale_all_dim: f32,
         factor: f32,
-        #[serde(rename = "type")]
+        #[serde(rename = "type", alias = "rope_type")]
         scaling_type: ScaledRopeType,
     },
     LinearOrDynamic {
-        #[serde(rename = "type")]
+        #[serde(rename = "type", alias = "rope_type")]
         scaling_type: ScaledRopeType,
         factor: f64,
     },
@@ -1797,6 +1797,16 @@ impl DeepSeekV2RotaryEmbedding {
 
     pub fn forward(&self, q: &Tensor, k: &Tensor, positions: &Tensor) -> Result<(Tensor, Tensor)> {
         apply_rotary_qk(q, k, &self.cos, &self.sin, positions, false)
+    }
+
+    /// Half-split (NeoX) RoPE sharing the same frequency tables, used by DeepSeek V3.2's DSA indexer.
+    pub fn forward_neox(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        positions: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        apply_rotary_qk(q, k, &self.cos, &self.sin, positions, true)
     }
 }
 

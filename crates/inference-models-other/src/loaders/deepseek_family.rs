@@ -15,6 +15,11 @@ pub(super) const Q_LORA: [&str; 2] = [
     r"layers\.(\d+)\.self_attn\.q_a_proj\.(weight|bias)$",
     r"layers\.(\d+)\.self_attn\.q_b_proj\.(weight|bias)$",
 ];
+pub(super) const DSA_INDEXER: [&str; 3] = [
+    r"layers\.(\d+)\.self_attn\.indexer\.wq_b\.(weight|bias)$",
+    r"layers\.(\d+)\.self_attn\.indexer\.wk\.(weight|bias)$",
+    r"layers\.(\d+)\.self_attn\.indexer\.weights_proj\.(weight|bias)$",
+];
 pub(super) const Q_PROJ: &str = r"layers\.(\d+)\.self_attn\.q_proj\.(weight|bias)$";
 const PROMOTED: [&str; 2] = [
     r"^model\.embed_tokens\.weight$",
@@ -33,6 +38,7 @@ pub(super) enum AttentionSizing {
         qk_rope_head_dim: usize,
         v_head_dim: usize,
         attention_bias: bool,
+        dsa: Option<crate::dsa::DsaConfig>,
     },
     Gqa {
         num_kv_heads: usize,
@@ -156,6 +162,7 @@ impl FamilyLoaderSpec {
                 qk_rope_head_dim,
                 v_head_dim,
                 attention_bias,
+                dsa,
             } => {
                 let q_proj = match q_lora_rank {
                     Some(lora_rank) => {
@@ -173,7 +180,15 @@ impl FamilyLoaderSpec {
                     / weight_pack_factor;
                 let o_proj =
                     heads * v_head_dim * h / weight_pack_factor + bias_if!(attention_bias, h);
-                q_proj + kv_a_layernorm + kv_a_proj_with_mqa + kv_b_proj + o_proj
+                let dsa_elems = dsa.map_or(0, |dsa| {
+                    let wq_b = q_lora_rank.unwrap_or(0) * dsa.index_n_heads * dsa.index_head_dim
+                        / weight_pack_factor;
+                    let wk = h * dsa.index_head_dim / weight_pack_factor;
+                    let k_norm = 2 * dsa.index_head_dim;
+                    let weights_proj = h * dsa.index_n_heads / weight_pack_factor;
+                    wq_b + wk + k_norm + weights_proj
+                });
+                q_proj + kv_a_layernorm + kv_a_proj_with_mqa + kv_b_proj + o_proj + dsa_elems
             }
             AttentionSizing::Gqa {
                 num_kv_heads,
@@ -245,7 +260,16 @@ impl FamilyLoaderSpec {
 
     /// KV planning sizes a paged cache, so MLA reports what the model does under paged attention on CUDA.
     pub fn model_config(&self) -> Box<dyn ModelConfigLike> {
-        Box::new(self.metadata())
+        let base = self.metadata();
+        if let AttentionSizing::Mla { dsa: Some(dsa), .. } = self.attention {
+            return Box::new(
+                inference_nn::paged_attention::AuxiliaryPagedKvCacheConfig::new(
+                    Arc::new(base),
+                    dsa.auxiliary_paged_layers(self.num_hidden_layers),
+                ),
+            );
+        }
+        Box::new(base)
     }
 
     pub(super) fn metadata(&self) -> ModelConfigMetadata {

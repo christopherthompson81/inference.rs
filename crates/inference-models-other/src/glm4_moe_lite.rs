@@ -113,6 +113,7 @@ impl Glm4MoeLiteConfig {
                 softmax_scale: mla_softmax_scale(self.q_head_dim(), None),
                 rope_theta: self.rope_theta,
                 rope_scaling: None,
+                dsa: None,
                 label: "GLM4 MoE",
             },
         }

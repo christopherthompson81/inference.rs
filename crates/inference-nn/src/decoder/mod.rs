@@ -1930,6 +1930,7 @@ pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     cache: EitherCache,
     max_seq_len: usize,
     cfg: ModelConfigMetadata,
+    auxiliary_paged_layers: Option<crate::paged_attention::AuxiliaryPagedLayers>,
     // each stack layer's paged window (none where a prompt-keeping window spares the prompt), for the sliding pool
     layer_windows: Vec<Option<usize>>,
     mtp: Option<Box<MtpHead>>,
@@ -2110,6 +2111,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             cache: EitherCache::Normal(NormalCache::from_types(cache_types)),
             max_seq_len: max_position_embeddings,
             cfg,
+            auxiliary_paged_layers: None,
             layer_windows: windows,
             mtp: None,
             eagle3: None,
@@ -2119,6 +2121,15 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
 
     pub fn get_input_embeddings(&self, input_ids: &Tensor) -> Result<Tensor> {
         self.stack.embed(input_ids)
+    }
+
+    /// Appends auxiliary paged KV layers (for example DSA indexer key caches) after the model's own layers.
+    pub fn with_auxiliary_paged_layers(
+        mut self,
+        auxiliary: crate::paged_attention::AuxiliaryPagedLayers,
+    ) -> Self {
+        self.auxiliary_paged_layers = Some(auxiliary);
+        self
     }
 
     // the head drafting now: an attached EAGLE-3 drafter, else the built-in MTP head when it is on
@@ -2441,14 +2452,22 @@ impl<A: LayerAttention, F: LayerFfn> NormalModel for CausalLm<A, F> {
         &self.cfg
     }
     fn model_config(&self) -> Arc<dyn crate::paged_attention::ModelConfigLike + Send + Sync> {
-        if self.layer_windows.iter().all(Option::is_none) {
-            return Arc::new(self.cfg.clone());
+        let base: Arc<dyn crate::paged_attention::ModelConfigLike + Send + Sync> =
+            if self.layer_windows.iter().all(Option::is_none) {
+                Arc::new(self.cfg.clone())
+            } else {
+                Arc::new(crate::paged_attention::WindowedModelConfig {
+                    base: self.cfg.clone(),
+                    layer_windows: self.layer_windows.clone(),
+                    prefix_features: None,
+                })
+            };
+        match self.auxiliary_paged_layers {
+            Some(auxiliary) => Arc::new(crate::paged_attention::AuxiliaryPagedKvCacheConfig::new(
+                base, auxiliary,
+            )),
+            None => base,
         }
-        Arc::new(crate::paged_attention::WindowedModelConfig {
-            base: self.cfg.clone(),
-            layer_windows: self.layer_windows.clone(),
-            prefix_features: None,
-        })
     }
     fn supports_packed_prefill(&self) -> bool {
         self.stack

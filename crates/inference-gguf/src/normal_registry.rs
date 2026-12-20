@@ -2,8 +2,8 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 58;
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 51;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 59;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 52;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -25,6 +25,7 @@ pub enum CanonicalGgufArchitecture {
     Qwen4Exp,
     Starcoder2,
     DeepSeek2,
+    DeepSeek32,
     Glm4,
     Glm4Moe,
     SmolLm3,
@@ -81,6 +82,7 @@ impl CanonicalGgufArchitecture {
             Self::Qwen4Exp => "qwen4exp",
             Self::Starcoder2 => "starcoder2",
             Self::DeepSeek2 => "deepseek2",
+            Self::DeepSeek32 => "deepseek32",
             Self::Glm4 => "glm4",
             Self::Glm4Moe => "glm4moe",
             Self::SmolLm3 => "smollm3",
@@ -147,6 +149,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "qwen4exp" => Ok(Self::Qwen4Exp),
             "starcoder2" => Ok(Self::Starcoder2),
             "deepseek2" => Ok(Self::DeepSeek2),
+            "deepseek32" => Ok(Self::DeepSeek32),
             "glm4" => Ok(Self::Glm4),
             "glm4moe" => Ok(Self::Glm4Moe),
             "smollm3" => Ok(Self::SmolLm3),
@@ -487,6 +490,22 @@ const MOE_TENSORS: &[&str] = &[
     ".ffn_down_exps.",
 ];
 const MLA_TENSORS: &[&str] = &[".attn_k_b.", ".attn_v_b."];
+const DSA_METADATA: &[&str] = &[
+    "{arch}.attention.kv_lora_rank",
+    "{arch}.attention.key_length_mla",
+    "{arch}.attention.value_length_mla",
+    "{arch}.attention.indexer.head_count",
+    "{arch}.attention.indexer.key_length",
+    "{arch}.attention.indexer.top_k",
+];
+const DSA_TENSORS: &[&str] = &[
+    ".attn_k_b.",
+    ".attn_v_b.",
+    ".indexer_k_norm.",
+    ".indexer_proj.",
+    ".indexer_attn_k.",
+    ".indexer_attn_q_b.",
+];
 const SSM_TENSORS: &[&str] = &[".ssm_a", ".ssm_conv1d."];
 // llama.cpp converts Qwen3.5 / Qwen3.5 MoE / Flash-Next beta and alpha as one `ssm_beta_alpha` weight, or as the two
 const QWEN35_MOE_TENSORS: &[&str] = &[
@@ -529,6 +548,7 @@ const DEEPSEEK2_LOADERS: &[NormalLoaderType] = &[
     NormalLoaderType::DeepSeekV3,
     NormalLoaderType::GLM4MoeLite,
 ];
+const DEEPSEEK32_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::DeepSeekV32];
 const GLM4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GLM4];
 const GLM4_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GLM4Moe];
 const SMOLLM3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::SmolLm3];
@@ -725,6 +745,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::Adjacent,
         required_metadata: MLA_METADATA,
         required_tensors: MLA_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::DeepSeek32,
+        compatible_loaders: DEEPSEEK32_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: DSA_METADATA,
+        required_tensors: DSA_TENSORS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -1090,6 +1118,15 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
     NativeModelAdapter {
         loader: NormalLoaderType::DeepSeekV3,
         architectures: &[CanonicalGgufArchitecture::DeepSeek2],
+        layouts: &[
+            GgufLayout::Direct,
+            GgufLayout::SplitMlaKvB,
+            GgufLayout::StackedExperts,
+        ],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::DeepSeekV32,
+        architectures: &[CanonicalGgufArchitecture::DeepSeek32],
         layouts: &[
             GgufLayout::Direct,
             GgufLayout::SplitMlaKvB,
@@ -1850,6 +1887,7 @@ mod tests {
             CanonicalGgufArchitecture::Llama,
             CanonicalGgufArchitecture::Mistral3,
             CanonicalGgufArchitecture::DeepSeek2,
+            CanonicalGgufArchitecture::DeepSeek32,
             CanonicalGgufArchitecture::Glm4,
             CanonicalGgufArchitecture::SmolLm3,
             CanonicalGgufArchitecture::Granite,
@@ -1877,6 +1915,7 @@ mod tests {
             (NormalLoaderType::Gemma2, GgufLayout::ShiftedRmsNorm),
             (NormalLoaderType::DeepSeekV2, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::DeepSeekV3, GgufLayout::SplitMlaKvB),
+            (NormalLoaderType::DeepSeekV32, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::GLM4MoeLite, GgufLayout::SplitMlaKvB),
             (
                 NormalLoaderType::GraniteMoeHybrid,

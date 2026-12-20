@@ -11550,6 +11550,7 @@
           "phi3.5moe",
           "deepseekv2",
           "deepseekv3",
+          "deepseekv32",
           "qwen3",
           "glm4",
           "glm4moelite",

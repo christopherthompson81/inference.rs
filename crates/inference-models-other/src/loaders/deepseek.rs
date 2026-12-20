@@ -2,10 +2,14 @@ use super::deepseek_family::*;
 use super::*;
 use crate::deepseek::{DeepSeekConfig, DeepSeekVersion};
 
-fn spec(config: &str) -> Result<FamilyLoaderSpec> {
+fn spec(config: &str, version: DeepSeekVersion) -> Result<FamilyLoaderSpec> {
     let cfg = DeepSeekConfig::from_json(config)?;
+    let dsa = cfg.effective_dsa(version);
     let mut isq_head = vec![LM_HEAD];
     isq_head.extend(MLA_ATTENTION);
+    if dsa.is_some() {
+        isq_head.extend(DSA_INDEXER);
+    }
     isq_head.push(STACKED_EXPERTS);
     if cfg.q_lora_rank.is_some() {
         isq_head.extend(Q_LORA);
@@ -30,14 +34,18 @@ fn spec(config: &str) -> Result<FamilyLoaderSpec> {
             qk_rope_head_dim: cfg.qk_rope_head_dim,
             v_head_dim: cfg.v_head_dim,
             attention_bias: cfg.attention_bias,
+            dsa,
         },
         moe: cfg.n_routed_experts.map(|n_routed_experts| MoeSizing {
             n_routed_experts,
             moe_intermediate_size: cfg.moe_intermediate_size,
             first_k_dense_replace: cfg.first_k_dense_replace,
             moe_layer_freq: Some(cfg.moe_layer_freq),
-            shared_intermediate: cfg.n_shared_experts.map(|n| cfg.moe_intermediate_size * n),
-            correction_bias: cfg.uses_correction_bias(),
+            shared_intermediate: cfg
+                .n_shared_experts
+                .filter(|&n| n > 0)
+                .map(|n| cfg.moe_intermediate_size * n),
+            correction_bias: cfg.uses_correction_bias(version),
         }),
         isq_head,
     })
@@ -74,7 +82,7 @@ macro_rules! deepseek_loader {
 
         impl $loader {
             fn spec(config: &str) -> Result<FamilyLoaderSpec> {
-                spec(config)
+                spec(config, $version)
             }
         }
 
@@ -91,4 +99,9 @@ deepseek_loader!(
     DeepSeekV3Loader,
     DeepSeekVersion::V3,
     "`NormalLoader` for a DeepSeekV3 model."
+);
+deepseek_loader!(
+    DeepSeekV32Loader,
+    DeepSeekVersion::V32,
+    "`NormalLoader` for a DeepSeekV3.2 model with DeepSeek Sparse Attention."
 );

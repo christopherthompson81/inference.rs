@@ -946,6 +946,10 @@ fn bind_block_tensor(
         "attn_q_a_norm" => Some(format!("{p}.self_attn.q_a_layernorm.{suffix}")),
         "attn_kv_a_mqa" => Some(format!("{p}.self_attn.kv_a_proj_with_mqa.{suffix}")),
         "attn_kv_a_norm" => Some(format!("{p}.self_attn.kv_a_layernorm.{suffix}")),
+        "indexer_k_norm" => Some(format!("{p}.self_attn.indexer.k_norm.{suffix}")),
+        "indexer_proj" => Some(format!("{p}.self_attn.indexer.weights_proj.{suffix}")),
+        "indexer_attn_k" => Some(format!("{p}.self_attn.indexer.wk.{suffix}")),
+        "indexer_attn_q_b" => Some(format!("{p}.self_attn.indexer.wq_b.{suffix}")),
         "shortconv.in_proj" => Some(format!("{p}.conv.in_proj.{suffix}")),
         "shortconv.out_proj" => Some(format!("{p}.conv.out_proj.{suffix}")),
         "shortconv.conv" => Some(format!("{p}.conv.conv.{suffix}")),
@@ -1040,6 +1044,7 @@ fn bind_composite_tensors(
             }
             NormalLoaderType::DeepSeekV2
             | NormalLoaderType::DeepSeekV3
+            | NormalLoaderType::DeepSeekV32
             | NormalLoaderType::GLM4MoeLite => {
                 bind_deepseek_kv_b(archive, layer, bindings)?;
             }

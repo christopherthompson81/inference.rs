@@ -55,6 +55,7 @@ impl GLM4MoeLiteLoader {
                 qk_rope_head_dim: cfg.qk_rope_head_dim,
                 v_head_dim: cfg.v_head_dim,
                 attention_bias: false,
+                dsa: None,
             },
             moe: Some(MoeSizing {
                 n_routed_experts: cfg.n_routed_experts,

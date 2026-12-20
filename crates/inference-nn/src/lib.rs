@@ -30,6 +30,7 @@ pub mod cuda;
 pub mod decision;
 pub mod decoder;
 pub mod device_map;
+pub mod dsa;
 pub mod embedding;
 pub mod flashinfer;
 pub mod gdn;
