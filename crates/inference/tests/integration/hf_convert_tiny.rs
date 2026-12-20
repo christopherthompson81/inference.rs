@@ -1600,3 +1600,568 @@ async fn converted_glm4_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
     save_weights(dir.path(), weights)?;
     assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
+
+// Exercises DeepSeek-V3 MLA (`kv_b_proj` split into transposed `attn_k_b` + `attn_v_b`),
+// dense + MoE layers, shared experts, and `e_score_correction_bias`.
+#[tokio::test]
+async fn converted_deepseek2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    let (q_lora, kv_lora, qk_nope, qk_rope, v_hd) = (16usize, 16usize, 8usize, 4usize, 8usize);
+    let config = serde_json::json!({
+        "architectures": ["DeepseekV3ForCausalLM"],
+        "model_type": "deepseek_v3",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "moe_intermediate_size": MOE_INTERMEDIATE,
+        "num_hidden_layers": LAYERS,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": HEADS,
+        "q_lora_rank": q_lora,
+        "kv_lora_rank": kv_lora,
+        "qk_nope_head_dim": qk_nope,
+        "qk_rope_head_dim": qk_rope,
+        "v_head_dim": v_hd,
+        "n_routed_experts": EXPERTS,
+        "num_experts_per_tok": TOP_K,
+        "n_shared_experts": 1,
+        "first_k_dense_replace": 1,
+        "n_group": 2,
+        "topk_group": 1,
+        "routed_scaling_factor": 2.5,
+        "norm_topk_prob": true,
+        "topk_method": "noaux_tc",
+        "scoring_func": "sigmoid",
+        "hidden_act": "silu",
+        "attention_bias": false,
+        "max_position_embeddings": 1024,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10_000.0,
+        "tie_word_embeddings": false,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 15);
+    let mut weights = HashMap::from([
+        (
+            "model.embed_tokens.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        ("model.norm.weight".to_string(), near_one(rng, &[HIDDEN])?),
+        ("lm_head.weight".to_string(), random(rng, &[VOCAB, HIDDEN])?),
+    ]);
+    for i in 0..LAYERS {
+        let p = format!("model.layers.{i}");
+        weights.insert(
+            format!("{p}.input_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_a_proj.weight"),
+            random(rng, &[q_lora, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_a_layernorm.weight"),
+            near_one(rng, &[q_lora])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_b_proj.weight"),
+            random(rng, &[HEADS * (qk_nope + qk_rope), q_lora])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
+            random(rng, &[kv_lora + qk_rope, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.kv_a_layernorm.weight"),
+            near_one(rng, &[kv_lora])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.kv_b_proj.weight"),
+            random(rng, &[HEADS * (qk_nope + v_hd), kv_lora])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.o_proj.weight"),
+            random(rng, &[HIDDEN, HEADS * v_hd])?,
+        );
+        if i == 0 {
+            weights.insert(
+                format!("{p}.mlp.gate_proj.weight"),
+                random(rng, &[INTERMEDIATE, HIDDEN])?,
+            );
+            weights.insert(
+                format!("{p}.mlp.up_proj.weight"),
+                random(rng, &[INTERMEDIATE, HIDDEN])?,
+            );
+            weights.insert(
+                format!("{p}.mlp.down_proj.weight"),
+                random(rng, &[HIDDEN, INTERMEDIATE])?,
+            );
+        } else {
+            weights.insert(
+                format!("{p}.mlp.gate.weight"),
+                random(rng, &[EXPERTS, HIDDEN])?,
+            );
+            weights.insert(
+                format!("{p}.mlp.gate.e_score_correction_bias"),
+                random(rng, &[EXPERTS])?,
+            );
+            weights.insert(
+                format!("{p}.mlp.shared_experts.gate_proj.weight"),
+                random(rng, &[MOE_INTERMEDIATE, HIDDEN])?,
+            );
+            weights.insert(
+                format!("{p}.mlp.shared_experts.up_proj.weight"),
+                random(rng, &[MOE_INTERMEDIATE, HIDDEN])?,
+            );
+            weights.insert(
+                format!("{p}.mlp.shared_experts.down_proj.weight"),
+                random(rng, &[HIDDEN, MOE_INTERMEDIATE])?,
+            );
+            for e in 0..EXPERTS {
+                weights.insert(
+                    format!("{p}.mlp.experts.{e}.gate_proj.weight"),
+                    random(rng, &[MOE_INTERMEDIATE, HIDDEN])?,
+                );
+                weights.insert(
+                    format!("{p}.mlp.experts.{e}.up_proj.weight"),
+                    random(rng, &[MOE_INTERMEDIATE, HIDDEN])?,
+                );
+                weights.insert(
+                    format!("{p}.mlp.experts.{e}.down_proj.weight"),
+                    random(rng, &[HIDDEN, MOE_INTERMEDIATE])?,
+                );
+            }
+        }
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+}
+
+// Exercises HunYuan Dense post-RoPE Q/K norms (`query_layernorm`/`key_layernorm`),
+// dynamic NTK-alpha RoPE scaling, and tied embeddings.
+#[tokio::test]
+async fn converted_hunyuan_dense_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    let config = serde_json::json!({
+        "architectures": ["HunYuanDenseV1ForCausalLM"],
+        "model_type": "hunyuan_v1_dense",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "num_hidden_layers": LAYERS,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "head_dim": HEAD_DIM,
+        "hidden_act": "silu",
+        "max_position_embeddings": 32768,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10_000.0,
+        "rope_scaling": {"rope_type": "dynamic", "factor": 1.0, "alpha": 50.0},
+        "tie_word_embeddings": true,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 16);
+    let mut weights = HashMap::from([
+        (
+            "model.embed_tokens.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        ("model.norm.weight".to_string(), near_one(rng, &[HIDDEN])?),
+    ]);
+    for i in 0..LAYERS {
+        let p = format!("model.layers.{i}");
+        weights.insert(
+            format!("{p}.input_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_proj.weight"),
+            random(rng, &[HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.k_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.v_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.o_proj.weight"),
+            random(rng, &[HIDDEN, HEADS * HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.query_layernorm.weight"),
+            near_one(rng, &[HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.key_layernorm.weight"),
+            near_one(rng, &[HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.gate_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.up_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.down_proj.weight"),
+            random(rng, &[HIDDEN, INTERMEDIATE])?,
+        );
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+}
+
+// Exercises Mamba 1 (`backbone.*`, `A_log` -> `-exp`, `conv1d` squeeze, and tied `lm_head` deduplication).
+#[tokio::test]
+async fn converted_mamba_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    let (d_inner, d_state, d_conv, dt_rank) = (2 * HIDDEN, 16usize, 4usize, 2usize);
+    let config = serde_json::json!({
+        "architectures": ["MambaForCausalLM"],
+        "model_type": "mamba",
+        "vocab_size": VOCAB,
+        "pad_vocab_size_multiple": 2,
+        "hidden_size": HIDDEN,
+        "intermediate_size": d_inner,
+        "state_size": d_state,
+        "conv_kernel": d_conv,
+        "time_step_rank": dt_rank,
+        "num_hidden_layers": LAYERS,
+        "layer_norm_epsilon": 1e-5,
+        "tie_word_embeddings": true,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 17);
+    let emb = random(rng, &[VOCAB, HIDDEN])?;
+    let mut weights = HashMap::from([
+        ("backbone.embeddings.weight".to_string(), emb.clone()),
+        (
+            "backbone.norm_f.weight".to_string(),
+            near_one(rng, &[HIDDEN])?,
+        ),
+        ("lm_head.weight".to_string(), emb),
+    ]);
+    for i in 0..LAYERS {
+        let p = format!("backbone.layers.{i}");
+        weights.insert(format!("{p}.norm.weight"), near_one(rng, &[HIDDEN])?);
+        weights.insert(
+            format!("{p}.mixer.in_proj.weight"),
+            random(rng, &[2 * d_inner, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mixer.conv1d.weight"),
+            random(rng, &[d_inner, 1, d_conv])?,
+        );
+        weights.insert(format!("{p}.mixer.conv1d.bias"), random(rng, &[d_inner])?);
+        weights.insert(
+            format!("{p}.mixer.x_proj.weight"),
+            random(rng, &[dt_rank + 2 * d_state, d_inner])?,
+        );
+        weights.insert(
+            format!("{p}.mixer.dt_proj.weight"),
+            random(rng, &[d_inner, dt_rank])?,
+        );
+        weights.insert(format!("{p}.mixer.dt_proj.bias"), random(rng, &[d_inner])?);
+        weights.insert(
+            format!("{p}.mixer.A_log"),
+            random(rng, &[d_inner, d_state])?,
+        );
+        weights.insert(format!("{p}.mixer.D"), near_one(rng, &[d_inner])?);
+        weights.insert(
+            format!("{p}.mixer.out_proj.weight"),
+            random(rng, &[HIDDEN, d_inner])?,
+        );
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+}
+
+// Exercises Falcon-H1 parallel Attention + Mamba-2, bare `ffn_norm`, `ssm_norm` group reshape,
+// and folded muP multipliers (including 5-band `mamba.in_proj`).
+#[tokio::test]
+async fn converted_falcon_h1_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    let (d_ssm, d_head, d_state, d_conv, n_groups) = (32usize, 8usize, 16usize, 4usize, 2usize);
+    let n_mamba_heads = d_ssm / d_head;
+    let conv_dim = d_ssm + 2 * n_groups * d_state;
+    let config = serde_json::json!({
+        "architectures": ["FalconH1ForCausalLM"],
+        "model_type": "falcon_h1",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "num_hidden_layers": LAYERS,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "head_dim": HEAD_DIM,
+        "mamba_d_ssm": d_ssm,
+        "mamba_d_head": d_head,
+        "mamba_d_state": d_state,
+        "mamba_d_conv": d_conv,
+        "mamba_n_groups": n_groups,
+        "mamba_n_heads": n_mamba_heads,
+        "mamba_expand": 1,
+        "max_position_embeddings": 1024,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 100_000.0,
+        "hidden_act": "silu",
+        "attention_in_multiplier": 0.5,
+        "attention_out_multiplier": 1.25,
+        "key_multiplier": 2.0,
+        "ssm_in_multiplier": 0.5,
+        "ssm_out_multiplier": 1.5,
+        "mlp_multipliers": [0.75, 1.25],
+        "ssm_multipliers": [0.5, 1.5, 2.0, 0.25, 1.25],
+        "embedding_multiplier": 2.0,
+        "lm_head_multiplier": 0.5,
+        "tie_word_embeddings": false,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 18);
+    let mut weights = HashMap::from([
+        (
+            "model.embed_tokens.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        (
+            "model.final_layernorm.weight".to_string(),
+            near_one(rng, &[HIDDEN])?,
+        ),
+        ("lm_head.weight".to_string(), random(rng, &[VOCAB, HIDDEN])?),
+    ]);
+    for i in 0..LAYERS {
+        let p = format!("model.layers.{i}");
+        weights.insert(
+            format!("{p}.input_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.pre_ff_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_proj.weight"),
+            random(rng, &[HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.k_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.v_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.o_proj.weight"),
+            random(rng, &[HIDDEN, HEADS * HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.mamba.in_proj.weight"),
+            random(rng, &[d_ssm + conv_dim + n_mamba_heads, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mamba.conv1d.weight"),
+            random(rng, &[conv_dim, 1, d_conv])?,
+        );
+        weights.insert(format!("{p}.mamba.conv1d.bias"), random(rng, &[conv_dim])?);
+        weights.insert(format!("{p}.mamba.dt_bias"), random(rng, &[n_mamba_heads])?);
+        weights.insert(format!("{p}.mamba.A_log"), random(rng, &[n_mamba_heads])?);
+        weights.insert(format!("{p}.mamba.D"), near_one(rng, &[n_mamba_heads])?);
+        weights.insert(format!("{p}.mamba.norm.weight"), near_one(rng, &[d_ssm])?);
+        weights.insert(
+            format!("{p}.mamba.out_proj.weight"),
+            random(rng, &[HIDDEN, d_ssm])?,
+        );
+        weights.insert(
+            format!("{p}.feed_forward.gate_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.feed_forward.up_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.feed_forward.down_proj.weight"),
+            random(rng, &[HIDDEN, INTERMEDIATE])?,
+        );
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+}
+
+// Exercises Jamba hybrid Mamba 1 (with dt/B/C RMSNorms) + NoPE Attention + Dense/MoE layers
+// and SentencePiece vocabulary.
+#[tokio::test]
+async fn converted_jamba_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    write_synthetic_spm(dir.path(), VOCAB)?;
+    let (expand, d_state, d_conv, dt_rank) = (2usize, 16usize, 4usize, 2usize);
+    let d_inner = expand * HIDDEN;
+    let config = serde_json::json!({
+        "architectures": ["JambaForCausalLM"],
+        "model_type": "jamba",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "num_hidden_layers": 2,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "attn_layer_offset": 1,
+        "attn_layer_period": 2,
+        "expert_layer_offset": 1,
+        "expert_layer_period": 2,
+        "num_experts": EXPERTS,
+        "num_experts_per_tok": TOP_K,
+        "mamba_expand": expand,
+        "mamba_d_state": d_state,
+        "mamba_d_conv": d_conv,
+        "mamba_dt_rank": dt_rank,
+        "max_position_embeddings": 1024,
+        "rms_norm_eps": 1e-6,
+        "tie_word_embeddings": false,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 19);
+    let mut weights = HashMap::from([
+        (
+            "model.embed_tokens.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        (
+            "model.final_layernorm.weight".to_string(),
+            near_one(rng, &[HIDDEN])?,
+        ),
+        ("lm_head.weight".to_string(), random(rng, &[VOCAB, HIDDEN])?),
+        // Layer 0: Mamba 1 + dense
+        (
+            "model.layers.0.input_layernorm.weight".to_string(),
+            near_one(rng, &[HIDDEN])?,
+        ),
+        (
+            "model.layers.0.pre_ff_layernorm.weight".to_string(),
+            near_one(rng, &[HIDDEN])?,
+        ),
+        (
+            "model.layers.0.mamba.in_proj.weight".to_string(),
+            random(rng, &[2 * d_inner, HIDDEN])?,
+        ),
+        (
+            "model.layers.0.mamba.conv1d.weight".to_string(),
+            random(rng, &[d_inner, 1, d_conv])?,
+        ),
+        (
+            "model.layers.0.mamba.conv1d.bias".to_string(),
+            random(rng, &[d_inner])?,
+        ),
+        (
+            "model.layers.0.mamba.x_proj.weight".to_string(),
+            random(rng, &[dt_rank + 2 * d_state, d_inner])?,
+        ),
+        (
+            "model.layers.0.mamba.dt_proj.weight".to_string(),
+            random(rng, &[d_inner, dt_rank])?,
+        ),
+        (
+            "model.layers.0.mamba.dt_proj.bias".to_string(),
+            random(rng, &[d_inner])?,
+        ),
+        (
+            "model.layers.0.mamba.dt_layernorm.weight".to_string(),
+            near_one(rng, &[dt_rank])?,
+        ),
+        (
+            "model.layers.0.mamba.b_layernorm.weight".to_string(),
+            near_one(rng, &[d_state])?,
+        ),
+        (
+            "model.layers.0.mamba.c_layernorm.weight".to_string(),
+            near_one(rng, &[d_state])?,
+        ),
+        (
+            "model.layers.0.mamba.A_log".to_string(),
+            random(rng, &[d_inner, d_state])?,
+        ),
+        (
+            "model.layers.0.mamba.D".to_string(),
+            near_one(rng, &[d_inner])?,
+        ),
+        (
+            "model.layers.0.mamba.out_proj.weight".to_string(),
+            random(rng, &[HIDDEN, d_inner])?,
+        ),
+        (
+            "model.layers.0.feed_forward.gate_proj.weight".to_string(),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        ),
+        (
+            "model.layers.0.feed_forward.up_proj.weight".to_string(),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        ),
+        (
+            "model.layers.0.feed_forward.down_proj.weight".to_string(),
+            random(rng, &[HIDDEN, INTERMEDIATE])?,
+        ),
+        // Layer 1: Attention + MoE
+        (
+            "model.layers.1.input_layernorm.weight".to_string(),
+            near_one(rng, &[HIDDEN])?,
+        ),
+        (
+            "model.layers.1.pre_ff_layernorm.weight".to_string(),
+            near_one(rng, &[HIDDEN])?,
+        ),
+        (
+            "model.layers.1.self_attn.q_proj.weight".to_string(),
+            random(rng, &[HEADS * HEAD_DIM, HIDDEN])?,
+        ),
+        (
+            "model.layers.1.self_attn.k_proj.weight".to_string(),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        ),
+        (
+            "model.layers.1.self_attn.v_proj.weight".to_string(),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        ),
+        (
+            "model.layers.1.self_attn.o_proj.weight".to_string(),
+            random(rng, &[HIDDEN, HEADS * HEAD_DIM])?,
+        ),
+        (
+            "model.layers.1.feed_forward.router.weight".to_string(),
+            random(rng, &[EXPERTS, HIDDEN])?,
+        ),
+    ]);
+    for e in 0..EXPERTS {
+        weights.insert(
+            format!("model.layers.1.feed_forward.experts.{e}.gate_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("model.layers.1.feed_forward.experts.{e}.up_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("model.layers.1.feed_forward.experts.{e}.down_proj.weight"),
+            random(rng, &[HIDDEN, INTERMEDIATE])?,
+        );
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), None).await
+}
