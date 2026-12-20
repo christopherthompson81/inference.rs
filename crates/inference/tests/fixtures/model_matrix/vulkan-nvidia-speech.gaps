@@ -9,12 +9,5 @@ sortformer_nemo bf16 widened:convert_bf16
 sortformer_nemo f16 widened:convert_f16,widen_f16
 silero_vad f32 off
 silero_vad f16 off
-kokoro_tts f32 cpu:reduce_op
-kokoro_tts bf16 cpu:reduce_op
-kokoro_tts f16 cpu:reduce_op
-kokoro_gguf f32 cpu:reduce_op
-kokoro_gguf bf16 cpu:reduce_op
-kokoro_gguf f16 cpu:reduce_op
-qwen3_tts f32 cpu:reduce_op
-qwen3_tts bf16 cpu:reduce_op widened:convert_bf16
-qwen3_tts f16 cpu:reduce_op widened:convert_f16,widen_f16
+qwen3_tts bf16 widened:convert_bf16
+qwen3_tts f16 widened:convert_f16,widen_f16

@@ -5149,9 +5149,11 @@ impl BackendStorage for VulkanStorage {
         {
             return Ok(out);
         }
-        // one other dim: moved last and copied contiguous, the rows' results come out in the remaining dims' order
+        // a non-last dim or a non-contiguous last dim: move it last and copy contiguous, so the rows' results come
+        // out in the remaining dims' order
         if let [d] = *dims
-            && d + 1 < rank
+            && d < rank
+            && computed(self.dtype)
             && copyable(self.dtype)
             && rank <= copy_dims(self.dtype)
         {
@@ -5175,11 +5177,14 @@ impl BackendStorage for VulkanStorage {
             }
         }
         // several dims: one at a time from the last, each result's shape keeping the reduced dim as 1
-        if dims.len() > 1 && op != ReduceOp::ArgMax && dims.windows(2).all(|d| d[0] < d[1]) {
+        if dims.len() > 1 && op != ReduceOp::ArgMax {
+            let mut sorted = dims.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
             let mut shape = l.shape().dims().to_vec();
-            let mut out = self.reduce_op(op, l, &dims[dims.len() - 1..])?;
-            shape[dims[dims.len() - 1]] = 1;
-            for &d in dims[..dims.len() - 1].iter().rev() {
+            let mut out = self.reduce_op(op, l, &sorted[sorted.len() - 1..])?;
+            shape[sorted[sorted.len() - 1]] = 1;
+            for &d in sorted[..sorted.len() - 1].iter().rev() {
                 out = out.reduce_op(op, &Layout::contiguous(shape.clone()), &[d])?;
                 shape[d] = 1;
             }
@@ -8683,6 +8688,54 @@ mod tests {
                 .map(|(g, w)| (g - w).abs())
                 .fold(0f32, f32::max);
             assert!(max_err < tol, "{dtype:?}: max_err {max_err} >= {tol}");
+        }
+        Ok(())
+    }
+
+    // non-contiguous last-dim reductions (e.g. LayerNorm after permute/transpose) stay on Vulkan without host round trips
+    #[test]
+    fn non_contiguous_last_dim_reduce_stays_on_vulkan() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        let base = Tensor::randn(0f32, 1.0, (2, 8, 5, 7), &Device::Cpu)?;
+        for (dtype, tol) in [
+            (DType::F32, 1e-5f32),
+            (DType::BF16, 1e-1),
+            (DType::F16, 1e-2),
+        ] {
+            let typed = base.to_dtype(dtype)?;
+            let cpu_f32 = typed.to_dtype(DType::F32)?.permute((0, 2, 3, 1))?;
+            let gpu = typed.to_device(&vk)?.permute((0, 2, 3, 1))?;
+            let before = crate::vulkan::cpu_fallbacks();
+            let got_sum = gpu.sum_keepdim(crate::D::Minus1)?;
+            let got_max = gpu.max_keepdim(crate::D::Minus1)?;
+            let got_min = gpu.min_keepdim(crate::D::Minus1)?;
+            let got_arg = gpu.argmax(crate::D::Minus1)?;
+            let got_multi = gpu.sum((2, 1))?;
+            assert_eq!(crate::vulkan::cpu_fallbacks(), before, "{dtype:?}");
+            let check = |g: &Tensor, w: &Tensor, name: &str| -> Result<()> {
+                let want = w.to_dtype(dtype)?.to_dtype(DType::F32)?;
+                let err = (g.to_device(&Device::Cpu)?.to_dtype(DType::F32)? - want)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                assert!(err < tol, "{dtype:?} {name}: {err}");
+                Ok(())
+            };
+            check(&got_sum, &cpu_f32.sum_keepdim(crate::D::Minus1)?, "sum")?;
+            check(&got_max, &cpu_f32.max_keepdim(crate::D::Minus1)?, "max")?;
+            check(&got_min, &cpu_f32.min_keepdim(crate::D::Minus1)?, "min")?;
+            check(&got_multi, &cpu_f32.sum((2, 1))?, "multi")?;
+            assert_eq!(
+                got_arg
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<u32>()?,
+                cpu_f32
+                    .argmax(crate::D::Minus1)?
+                    .flatten_all()?
+                    .to_vec1::<u32>()?,
+                "{dtype:?} argmax"
+            );
         }
         Ok(())
     }
