@@ -181,8 +181,21 @@ impl LayerAttention for MlaAttention {
                 seq_len,
             )?
         } else {
+            let use_mla_cache =
+                should_use_mla_cache(self.paged_attn.is_some(), q_nope.device(), &self.kv_b_proj);
+            // Preallocated non-paged caches use (q_head_dim, v_head_dim); only use absorbed widths when compatible.
+            let absorbed_k_dim = self.dims.kv_lora_rank + self.dims.qk_rope_head_dim;
+            let cache_accepts_absorbed = match &*kv_cache {
+                KvCache::Normal { k, .. } => k
+                    .all_data()
+                    .is_none_or(|buf| buf.dim(3).ok() == Some(absorbed_k_dim)),
+                KvCache::Rotating { k, .. } => k
+                    .all_data()
+                    .is_none_or(|buf| buf.dim(3).ok() == Some(absorbed_k_dim)),
+                KvCache::Shared { .. } => false,
+            };
             let use_absorbed = self.kv_b_proj.is_split()
-                && (self.paged_attn.is_none() || q_nope.device().is_cuda());
+                && (use_mla_cache || (self.paged_attn.is_none() && cache_accepts_absorbed));
             let (k_nope, mut v, q_nope, value_head_dim) = if use_absorbed {
                 let q_nope = self.kv_b_proj.project_query(&q_nope)?;
                 let latent = ckv
@@ -205,9 +218,6 @@ impl LayerAttention for MlaAttention {
                 D::Minus1,
             )?
             .contiguous()?;
-
-            let use_mla_cache =
-                should_use_mla_cache(self.paged_attn.is_some(), q.device(), &self.kv_b_proj);
 
             if use_mla_cache {
                 mla_cache_forward(

@@ -1,6 +1,7 @@
 //! A Hugging Face checkpoint as the GGUF llama.cpp's `convert_hf_to_gguf.py` writes from it, built a tensor at a time
 //! for the requantizer: the same metadata and tensors, less the model-card `general.*` keys no loader reads.
 
+mod deepseek;
 mod granite;
 mod metadata;
 mod moe_decoders;
@@ -8,6 +9,7 @@ mod nemotron_h;
 mod phi;
 mod pre_hashes;
 mod qwen;
+mod ssm;
 mod text;
 mod vocab;
 
@@ -321,6 +323,14 @@ pub(crate) enum PartOp {
         head_dim: usize,
         rotary_dim: usize,
     },
+    // `DeepseekV2Model` / `KimiLinearModel` MLA `kv_b_proj`: view `[n_head_kv, qk_nope + v, kv_lora]`,
+    // split along axis 1 into `k_b` (transposed last 2 dims -> `[n_head_kv, kv_lora, qk_nope]`) or `v_b` (`[n_head_kv, v, kv_lora]`)
+    MlaSplitKvB {
+        n_head_kv: usize,
+        qk_nope_head_dim: usize,
+        v_head_dim: usize,
+        take_v: bool,
+    },
 }
 
 /// One checkpoint tensor part contributing to a GGUF tensor.
@@ -356,6 +366,10 @@ pub(crate) enum ValueOp {
     Generated(Vec<f32>),
     // Gemma / Qwen3.5 RMSNorm weights are stored centered at 0 in HF and shifted by +1.0 in GGUF
     AddOne,
+    // Uniform scalar multiplier (e.g. Falcon-H1 layer multipliers)
+    Scale(f32),
+    // Per-row-slice scalar multipliers `(row_count, scale)` in order along axis 0 (Falcon-H1 `mamba.in_proj`)
+    ScaleRows(Vec<(usize, f32)>),
 }
 
 /// One GGUF tensor: its checkpoint parts (stacked or concatenated along axis 0 or axis 1), what is done to
@@ -414,6 +428,8 @@ enum Architecture {
     Phi(phi::PhiFamily),
     Granite(granite::GraniteFamily),
     Decoder(moe_decoders::DecoderFamily),
+    Deepseek(deepseek::DeepseekFamily),
+    Ssm(ssm::SsmFamily),
 }
 
 fn architecture(dir: &Path) -> Result<Option<Architecture>> {
@@ -498,6 +514,32 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         "Glm4MoeForCausalLM" | "Glm4vMoeForConditionalGeneration" => {
             Some(Architecture::Decoder(moe_decoders::DecoderFamily::Glm4Moe))
         }
+        "DeepseekV2ForCausalLM"
+        | "DeepseekV3ForCausalLM"
+        | "KimiVLForConditionalGeneration"
+        | "KimiK25ForConditionalGeneration"
+        | "YoutuForCausalLM"
+        | "YoutuVLForConditionalGeneration" => {
+            Some(Architecture::Deepseek(deepseek::DeepseekFamily::DeepSeek2))
+        }
+        "Glm4MoeLiteForCausalLM" => Some(Architecture::Deepseek(
+            deepseek::DeepseekFamily::Glm4MoeLite,
+        )),
+        "KimiLinearModel" | "KimiLinearForCausalLM" => {
+            Some(Architecture::Deepseek(deepseek::DeepseekFamily::KimiLinear))
+        }
+        "HunYuanDenseV1ForCausalLM" => Some(Architecture::Deepseek(
+            deepseek::DeepseekFamily::HunYuanDense,
+        )),
+        "HunYuanMoEV1ForCausalLM" => {
+            Some(Architecture::Deepseek(deepseek::DeepseekFamily::HunYuanMoe))
+        }
+        "MambaForCausalLM" | "MambaLMHeadModel" | "FalconMambaForCausalLM" => {
+            Some(Architecture::Ssm(ssm::SsmFamily::Mamba))
+        }
+        "Mamba2ForCausalLM" => Some(Architecture::Ssm(ssm::SsmFamily::Mamba2)),
+        "FalconH1ForCausalLM" => Some(Architecture::Ssm(ssm::SsmFamily::FalconH1)),
+        "JambaForCausalLM" => Some(Architecture::Ssm(ssm::SsmFamily::Jamba)),
         _ => None,
     }))
 }
@@ -525,6 +567,10 @@ impl HfGgufSource {
             Architecture::Decoder(family) => {
                 moe_decoders::convert(&checkpoint, family, outtype, options)?
             }
+            Architecture::Deepseek(family) => {
+                deepseek::convert(&checkpoint, family, outtype, options)?
+            }
+            Architecture::Ssm(family) => ssm::convert(&checkpoint, family, outtype, options)?,
         };
         let mut plans = HashMap::new();
         let mut tensor_order = Vec::new();
@@ -672,15 +718,34 @@ impl HfGgufSource {
                 )
                 .with_context(|| format!("normal_to_neox {} for {}", part.name, plan.name))?;
             }
+            PartOp::MlaSplitKvB {
+                n_head_kv,
+                qk_nope_head_dim,
+                v_head_dim,
+                take_v,
+            } => {
+                raw = mla_split_kv_b(
+                    &raw,
+                    &source.shape,
+                    source.dtype.size(),
+                    n_head_kv,
+                    qk_nope_head_dim,
+                    v_head_dim,
+                    take_v,
+                )
+                .with_context(|| format!("splitting kv_b_proj {} for {}", part.name, plan.name))?;
+            }
         }
-        if !matches!(plan.op, ValueOp::NegExp | ValueOp::AddOne)
-            && source.dtype != SourceDType::I64
+        if !matches!(
+            plan.op,
+            ValueOp::NegExp | ValueOp::AddOne | ValueOp::Scale(_) | ValueOp::ScaleRows(_)
+        ) && source.dtype != SourceDType::I64
             && source.dtype.ggml() == plan.ggml
         {
             return Ok(raw);
         }
         let mut values = decode(&raw, source.dtype);
-        match plan.op {
+        match &plan.op {
             ValueOp::NegExp => {
                 for v in &mut values {
                     #[allow(clippy::cast_possible_truncation)]
@@ -691,6 +756,29 @@ impl HfGgufSource {
             ValueOp::AddOne => {
                 for v in &mut values {
                     *v += 1.0;
+                }
+            }
+            ValueOp::Scale(factor) => {
+                for v in &mut values {
+                    *v *= *factor;
+                }
+            }
+            ValueOp::ScaleRows(bands) => {
+                let cols = plan.shape[1..].iter().product::<usize>().max(1);
+                let mut row_start = 0usize;
+                for &(row_count, factor) in bands {
+                    let elem_start = row_start * cols;
+                    let elem_end = (row_start + row_count) * cols;
+                    anyhow::ensure!(
+                        elem_end <= values.len(),
+                        "{}: ScaleRows range {elem_start}..{elem_end} exceeds {} elements",
+                        plan.name,
+                        values.len()
+                    );
+                    for v in &mut values[elem_start..elem_end] {
+                        *v *= factor;
+                    }
+                    row_start += row_count;
                 }
             }
             ValueOp::None | ValueOp::Generated(_) => {}
@@ -977,6 +1065,50 @@ fn normal_to_neox(
     Ok(out)
 }
 
+fn mla_split_kv_b(
+    raw: &[u8],
+    shape: &[usize],
+    elem: usize,
+    n_head_kv: usize,
+    qk_nope_head_dim: usize,
+    v_head_dim: usize,
+    take_v: bool,
+) -> Result<Vec<u8>> {
+    let head_rows = qk_nope_head_dim + v_head_dim;
+    anyhow::ensure!(
+        shape.len() == 2 && shape[0] == n_head_kv * head_rows,
+        "mla_split_kv_b expects 2D [{n_head_kv} * ({qk_nope_head_dim} + {v_head_dim}), kv_lora], got {shape:?}"
+    );
+    let cols = shape[1];
+    let head_stride = head_rows * cols * elem;
+    if take_v {
+        let mut out = Vec::with_capacity(n_head_kv * v_head_dim * cols * elem);
+        let row_bytes = cols * elem;
+        for h in 0..n_head_kv {
+            let start = h * head_stride + qk_nope_head_dim * row_bytes;
+            let len = v_head_dim * row_bytes;
+            out.extend_from_slice(&raw[start..start + len]);
+        }
+        Ok(out)
+    } else {
+        // Take [0..qk_nope_head_dim] per head and transpose [qk_nope_head_dim, cols] -> [cols, qk_nope_head_dim].
+        let mut out = vec![0u8; n_head_kv * cols * qk_nope_head_dim * elem];
+        let out_head_stride = cols * qk_nope_head_dim * elem;
+        for h in 0..n_head_kv {
+            let src_head = h * head_stride;
+            let dst_head = h * out_head_stride;
+            for i in 0..qk_nope_head_dim {
+                for j in 0..cols {
+                    let src = src_head + (i * cols + j) * elem;
+                    let dst = dst_head + (j * qk_nope_head_dim + i) * elem;
+                    out[dst..dst + elem].copy_from_slice(&raw[src..src + elem]);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 // splits a 3D `[outer, 2*mid, inner]` tensor along axis 1 into its first (`second=false`) or second half
 fn split_axis1_half(raw: &[u8], shape: &[usize], elem: usize, second: bool) -> Result<Vec<u8>> {
     anyhow::ensure!(
@@ -1197,5 +1329,17 @@ mod tests {
         let raw = (0u8..12).collect::<Vec<_>>();
         let out = normal_to_neox(&raw, &[12, 1], 1, 6, 4).unwrap();
         assert_eq!(out, vec![0, 2, 1, 3, 4, 5, 6, 8, 7, 9, 10, 11]);
+    }
+
+    #[test]
+    fn mla_split_kv_b_splits_and_transposes_k_while_keeping_v() {
+        // 2 heads, qk_nope=2, v=1, kv_lora=2 -> input [6, 2]
+        // Head 0 rows: k=[0,1; 2,3], v=[4,5]; Head 1 rows: k=[6,7; 8,9], v=[10,11]
+        let raw = (0u8..12).collect::<Vec<_>>();
+        let k_b = mla_split_kv_b(&raw, &[6, 2], 1, 2, 2, 1, false).unwrap();
+        let v_b = mla_split_kv_b(&raw, &[6, 2], 1, 2, 2, 1, true).unwrap();
+        // k_b transposed per head: [0,2, 1,3] and [6,8, 7,9]
+        assert_eq!(k_b, vec![0, 2, 1, 3, 6, 8, 7, 9]);
+        assert_eq!(v_b, vec![4, 5, 10, 11]);
     }
 }

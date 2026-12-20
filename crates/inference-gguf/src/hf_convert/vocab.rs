@@ -692,6 +692,194 @@ pub(super) fn write_glm_vocab(
     write_bpe_vocab_with_extra_specials(dir, vocab_size, 1, pre_override, &extra_specials, out)
 }
 
+/// HunYuan Dense vocabulary: GPT-2 BPE from `tokenizer.json` with `eod_token_id` -> EOS
+/// and `generation_config.json`'s list `eos_token_id[0]` -> EOT overrides.
+pub(super) fn write_hunyuan_dense_vocab(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    eod_token_id: Option<u32>,
+    pre_override: Option<&str>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    write_bpe_vocab_opt(dir, vocab_size, 1, pre_override, out)?;
+    if let Some(eod) = eod_token_id {
+        out.u32("tokenizer.ggml.eos_token_id", eod as usize)?;
+    }
+    if let Some(gen_cfg) = read_json(dir, "generation_config.json")?
+        && let Some(eos) = gen_cfg.get("eos_token_id").and_then(Json::as_array)
+        && eos.len() >= 2
+        && let Some(first) = eos[0].as_u64()
+    {
+        out.u32("tokenizer.ggml.eot_token_id", usize::try_from(first)?)?;
+    }
+    Ok(())
+}
+
+/// Generic tiktoken vocabulary (HunYuan MoE `hy.tiktoken` / Kimi `tiktoken.model`), falling back to `tokenizer.json`.
+pub(super) fn write_tiktoken_or_bpe_vocab(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    tiktoken_files: &[&str],
+    default_pre: &str,
+    bos_override: Option<usize>,
+    pre_override: Option<&str>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    let tiktoken_path = tiktoken_files
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file());
+    let Some(tiktoken_path) = tiktoken_path else {
+        write_bpe_vocab_opt(dir, vocab_size, 1, pre_override, out)?;
+        if let Some(bos) = bos_override {
+            out.u32("tokenizer.ggml.bos_token_id", bos)?;
+        }
+        return Ok(());
+    };
+    let text = std::fs::read_to_string(&tiktoken_path)
+        .with_context(|| format!("reading {}", tiktoken_path.display()))?;
+    let mut ordered: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut ranks: HashMap<Vec<u8>, usize> = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let b64 = parts.next().context("missing token in tiktoken file")?;
+        let rank: usize = parts
+            .next()
+            .context("missing rank in tiktoken file")?
+            .parse()?;
+        let raw = decode_base64(b64)?;
+        ranks.insert(raw.clone(), rank);
+        ordered.push((raw, rank));
+    }
+    let byte_encoder = gpt2_bytes_to_unicode();
+    let encode_bytes = |bytes: &[u8]| -> String {
+        bytes
+            .iter()
+            .map(|&b| byte_encoder[usize::from(b)])
+            .collect()
+    };
+    let mut special_tokens: Vec<(String, usize)> = Vec::new();
+    if let Some(cfg) = read_json(dir, "tokenizer_config.json")?
+        && let Some(Json::Object(decoder)) = cfg.get("added_tokens_decoder")
+    {
+        for (id_str, entry) in decoder {
+            if let (Ok(id), Some(content)) = (
+                id_str.parse::<usize>(),
+                entry.get("content").and_then(Json::as_str),
+            ) {
+                special_tokens.push((content.to_string(), id));
+            }
+        }
+    }
+    let max_id = ordered
+        .iter()
+        .map(|(_, r)| *r)
+        .chain(special_tokens.iter().map(|(_, id)| *id))
+        .max()
+        .map_or(0, |m| m + 1);
+    let vocab_size = vocab_size.unwrap_or(max_id);
+    let mut tokens = (0..vocab_size)
+        .map(|i| format!("[PAD{i}]"))
+        .collect::<Vec<_>>();
+    let mut types = vec![TOKEN_UNUSED; vocab_size];
+    let mut merges = Vec::new();
+    for (raw, rank) in &ordered {
+        if *rank >= vocab_size {
+            continue;
+        }
+        tokens[*rank] = encode_bytes(raw);
+        types[*rank] = TOKEN_NORMAL;
+        if raw.len() > 1 {
+            let split = bpe_split_once(&ranks, raw, *rank);
+            if split.len() == 2 {
+                merges.push(format!(
+                    "{} {}",
+                    encode_bytes(&split[0]),
+                    encode_bytes(&split[1])
+                ));
+            }
+        }
+    }
+    for (name, id) in special_tokens {
+        if id < vocab_size {
+            tokens[id] = name;
+            types[id] = TOKEN_CONTROL;
+        }
+    }
+    out.string("tokenizer.ggml.model", "gpt2");
+    out.string("tokenizer.ggml.pre", pre_override.unwrap_or(default_pre));
+    out.set(
+        "tokenizer.ggml.tokens",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            tokens
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    out.set(
+        "tokenizer.ggml.token_type",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            types
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::I32)
+                .collect(),
+        ),
+    );
+    out.set(
+        "tokenizer.ggml.merges",
+        inference_tensor::quantized::gguf_file::Value::Array(
+            merges
+                .into_iter()
+                .map(inference_tensor::quantized::gguf_file::Value::String)
+                .collect(),
+        ),
+    );
+    let tokenizer_json = read_json(dir, "tokenizer.json")?;
+    SpecialVocab::load(dir, tokenizer_json.as_ref(), false, None)?.write(out)?;
+    if let Some(bos) = bos_override {
+        out.u32("tokenizer.ggml.bos_token_id", bos)?;
+    }
+    Ok(())
+}
+
+/// Mamba vocabulary: prefers `tokenizer.json` (GPT-2 BPE) before `tokenizer.model` (SentencePiece),
+/// rounding vocabulary size up to a multiple of `pad_multiple`.
+pub(super) fn write_mamba_vocab(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    pad_multiple: usize,
+    pre_override: Option<&str>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    let padded = vocab_size.map(|v| v.div_ceil(pad_multiple) * pad_multiple);
+    if dir.join("tokenizer.json").is_file() {
+        write_bpe_vocab_opt(dir, padded, 1, pre_override, out)
+    } else {
+        write_sentencepiece_vocab(dir, padded, out)
+    }
+}
+
+/// Jamba vocabulary: SentencePiece (`tokenizer.model`) if present, otherwise HuggingFace BPE
+/// formatted as `llama` with `add_space_prefix = false`.
+pub(super) fn write_jamba_vocab(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    pre_override: Option<&str>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    if dir.join("tokenizer.model").is_file() {
+        return write_sentencepiece_vocab(dir, vocab_size, out);
+    }
+    write_bpe_vocab_opt(dir, vocab_size, 1, pre_override, out)?;
+    out.bool("tokenizer.ggml.add_space_prefix", false);
+    Ok(())
+}
+
 fn write_bpe_vocab_opt(
     dir: &Path,
     vocab_size: Option<usize>,
