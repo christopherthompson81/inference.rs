@@ -107,6 +107,7 @@ enum Elements {
     Bits32,
     Bits16,
     U32,
+    I64,
 }
 
 /// A compare's operand type.
@@ -115,6 +116,7 @@ pub enum CmpOperands {
     F32,
     Half(Half),
     U32,
+    I64,
 }
 
 /// The 16-bit float format of a kernel's operands, computed in f32 either way.
@@ -171,8 +173,75 @@ impl Recorder<'_> {
             CmpOperands::F32 => Elements::F32,
             CmpOperands::Half(half) => Elements::Half(half),
             CmpOperands::U32 => Elements::Bits32,
+            CmpOperands::I64 => Elements::I64,
         };
         self.map(map, map.params.map(f32::to_bits), elements)
+    }
+
+    /// [`Self::map_f32`] over signed 64-bit integer operands for Add, Sub, Maximum and Minimum.
+    pub fn map_i64(&self, map: &Map<'_>) -> Result<()> {
+        if !matches!(
+            map.op,
+            MapOp::Add | MapOp::Sub | MapOp::Maximum | MapOp::Minimum
+        ) {
+            return Err(Error::Invalid(format!("map_i64 does not run {:?}", map.op)));
+        }
+        self.map(map, [0; 2], Elements::I64)
+    }
+
+    /// [`Self::copy_b32`] over 1-byte elements, `fill` the byte `Fill` writes; `contig` takes the word-packed path
+    /// when `map.out` is contiguous from a word-aligned offset.
+    pub fn copy_b8(&self, map: &Map<'_>, fill: u8, contig: bool) -> Result<()> {
+        let rank = map.dims.len();
+        let n: usize = map.dims.iter().product();
+        let aligned = map.a.buffer.len().is_multiple_of(CMP_WORD)
+            && map.out.buffer.len().is_multiple_of(CMP_WORD)
+            && (!contig || map.out.offset.is_multiple_of(CMP_WORD));
+        if !matches!(map.op, MapOp::Copy | MapOp::Fill)
+            || rank > MAX_DIMS
+            || [map.a, map.out].iter().any(|o| o.strides.len() != rank)
+            || !aligned
+        {
+            return Err(Error::Invalid(format!(
+                "copy_b8 {:?} over {:?}",
+                map.op, map.dims
+            )));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        // copy_b8.comp's op codes: COPY=0, CONTIG_COPY=1, FILL=22, CONTIG_FILL=23
+        let op_code = match (map.op, contig) {
+            (MapOp::Copy, false) => 0,
+            (MapOp::Copy, true) => 1,
+            (MapOp::Fill, false) => 22,
+            (MapOp::Fill, true) => 23,
+            _ => unreachable!("checked above"),
+        };
+        let bytes = push_bytes_op(
+            map,
+            map.a,
+            op_code,
+            n,
+            [u32::from(fill), 0],
+            map.out.strides,
+        )?;
+        let threads = if contig { n.div_ceil(CMP_WORD) } else { n };
+        let groups = threads.div_ceil(THREADS).min(MAX_GROUPS) as u32;
+        self.profile_shape(|| format!("{:?} b8 n={n}", map.op), 0);
+        self.context.kernels.copy_b8.dispatch(
+            self,
+            &[
+                map.a.buffer.buffer,
+                map.a.buffer.buffer,
+                map.out.buffer.buffer,
+            ],
+            &bytes,
+            [groups, 1, 1],
+        );
+        self.retain(map.a.buffer.clone());
+        self.retain(map.out.buffer.clone());
+        Ok(())
     }
 
     /// [`Self::map_f32`] over u32 operands as integers (wrapping), for Add, Sub, Mul, Maximum, Minimum, Copy, Fill and
@@ -245,6 +314,7 @@ impl Recorder<'_> {
                 return Err(Error::Invalid(format!("a {:?} over 16-bit words", map.op)));
             }
             Elements::Bits32 if map.op.is_cmp() => &kernels.cmp_u32,
+            Elements::I64 if map.op.is_cmp() => &kernels.cmp_i64,
             Elements::F32 if map.op.is_cmp() => &kernels.cmp_f32,
             Elements::Half(Half::Bf16) if map.op.is_cmp() => &kernels.cmp_bf16,
             Elements::Half(Half::F16) if map.op.is_cmp() => &kernels.cmp_f16,
@@ -254,6 +324,7 @@ impl Recorder<'_> {
             Elements::Bits32 => &kernels.copy_b32,
             Elements::Bits16 => &kernels.copy_b16,
             Elements::U32 => &kernels.map_u32,
+            Elements::I64 => &kernels.map_i64,
         };
         let threads = if map.op.is_cmp() {
             n.div_ceil(CMP_WORD)
@@ -283,12 +354,23 @@ fn push_bytes(
     params: [u32; 2],
     last: &[usize],
 ) -> Result<Vec<u8>> {
+    push_bytes_op(map, b, map.op as u32, n, params, last)
+}
+
+fn push_bytes_op(
+    map: &Map<'_>,
+    b: Operand<'_>,
+    op_code: u32,
+    n: usize,
+    params: [u32; 2],
+    last: &[usize],
+) -> Result<Vec<u8>> {
     let small =
         |v: usize| u32::try_from(v).map_err(|_| Error::Invalid(format!("map index {v} past u32")));
     let mut words = vec![
         small(n)?,
         small(map.dims.len())?,
-        map.op as u32,
+        op_code,
         params[0],
         params[1],
         small(map.a.offset)?,

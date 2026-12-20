@@ -1,0 +1,5 @@
+#version 450
+// Row selection over 64-bit elements (carried as uvec2, no shaderInt64 needed).
+#extension GL_GOOGLE_include_directive : require
+#define B64
+#include "index_main.glsl"

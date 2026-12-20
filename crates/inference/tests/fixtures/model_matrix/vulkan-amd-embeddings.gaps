@@ -10,7 +10,7 @@ modern_bert_embed f16 widened:convert_f16,widen_f16
 neo_bert_embed bf16 widened:convert_bf16
 neo_bert_embed f16 widened:convert_f16
 llama_embed bf16 widened:convert_bf16
-llama_embed f16 widened:convert_f16,convert_half_f16,widen_f16
+llama_embed f16 widened:convert_f16,widen_f16
 qwen3_embed bf16 widened:convert_bf16
 qwen3_embed f16 widened:convert_f16
 laya_decision bf16 widened:convert_bf16

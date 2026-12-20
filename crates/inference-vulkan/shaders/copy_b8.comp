@@ -1,0 +1,98 @@
+#version 450
+// Byte copy and fill over packed u32 storage buffers (no 8-bit storage extension needed):
+// - op 0 (COPY) / 22 (FILL): strided destination, one thread per byte, race-free via disjoint-byte atomicAnd/atomicOr.
+// - op 1 (CONTIG_COPY) / 23 (CONTIG_FILL): contiguous destination from o_off == 0, one thread per 4-byte word.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer A { uint a[]; };
+layout(std430, binding = 1) readonly buffer B { uint b[]; };
+layout(std430, binding = 2) buffer O { uint o[]; };
+
+const uint MAX_DIMS = 6;
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint rank;
+    uint op;
+    uint p0;
+    uint p1;
+    uint a_off;
+    uint b_off;
+    uint o_off;
+    uint dims[MAX_DIMS];
+    uint a_strides[MAX_DIMS];
+    uint b_strides[MAX_DIMS];
+    uint o_strides[MAX_DIMS];
+} pc;
+
+const uint COPY = 0;
+const uint CONTIG_COPY = 1;
+const uint FILL = 22;
+const uint CONTIG_FILL = 23;
+
+uint src_byte(uint idx) {
+    uint rest = idx;
+    uint ia = pc.a_off;
+    for (uint d = pc.rank; d > 0; d--) {
+        uint c = rest % pc.dims[d - 1];
+        rest /= pc.dims[d - 1];
+        ia += c * pc.a_strides[d - 1];
+    }
+    return (a[ia >> 2] >> ((ia & 3u) * 8u)) & 0xffu;
+}
+
+void main() {
+    uint total = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    if (pc.op == CONTIG_FILL) {
+        uint full_words = pc.n >> 2;
+        uint byte_val = pc.p0 & 0xffu;
+        uint packed = byte_val | (byte_val << 8) | (byte_val << 16) | (byte_val << 24);
+        uint base_w = pc.o_off >> 2;
+        for (uint w = gl_GlobalInvocationID.x; w < full_words; w += total) {
+            o[base_w + w] = packed;
+        }
+        uint tail = pc.n & 3u;
+        if (tail != 0u && gl_GlobalInvocationID.x == 0u) {
+            uint mask = (1u << (tail * 8u)) - 1u;
+            atomicAnd(o[base_w + full_words], ~mask);
+            atomicOr(o[base_w + full_words], packed & mask);
+        }
+        return;
+    }
+    if (pc.op == CONTIG_COPY) {
+        uint words = (pc.n + 3u) >> 2;
+        uint base_w = pc.o_off >> 2;
+        for (uint w = gl_GlobalInvocationID.x; w < words; w += total) {
+            uint base = w * 4u;
+            uint packed = 0u;
+            uint count = min(4u, pc.n - base);
+            for (uint k = 0u; k < count; k++) {
+                packed |= src_byte(base + k) << (k * 8u);
+            }
+            if (count == 4u) {
+                o[base_w + w] = packed;
+            } else {
+                uint mask = (1u << (count * 8u)) - 1u;
+                atomicAnd(o[base_w + w], ~mask);
+                atomicOr(o[base_w + w], packed);
+            }
+        }
+        return;
+    }
+    for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += total) {
+        uint rest = i;
+        uint ia = pc.a_off;
+        uint io = pc.o_off;
+        for (uint d = pc.rank; d > 0; d--) {
+            uint c = rest % pc.dims[d - 1];
+            rest /= pc.dims[d - 1];
+            ia += c * pc.a_strides[d - 1];
+            io += c * pc.o_strides[d - 1];
+        }
+        uint val = pc.op == FILL ? (pc.p0 & 0xffu) : ((a[ia >> 2] >> ((ia & 3u) * 8u)) & 0xffu);
+        uint shift = (io & 3u) * 8u;
+        atomicAnd(o[io >> 2], ~(0xffu << shift));
+        atomicOr(o[io >> 2], val << shift);
+    }
+}

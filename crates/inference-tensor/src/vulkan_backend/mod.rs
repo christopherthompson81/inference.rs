@@ -5,8 +5,9 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use inference_vulkan::{
-    BlockType, Bound, Buffer, CMP_WORD, CmpOperands, Context, E4M3_WORD, Half, MAX_DIMS, Map,
-    MapOp, MatMul, MatOperand, MatVec, MatrixCores, Operand, RowOp, Rows, Select, Where,
+    BlockType, Bound, Buffer, CMP_WORD, CmpOperands, Context, E4M3_WORD, Half, I64Convert,
+    MAX_DIMS, Map, MapOp, MatMul, MatOperand, MatVec, MatrixCores, NonZeroMode, Operand, RowOp,
+    Rows, Select, Where, nonzero_dispatch_shape,
 };
 
 use crate::backend::{BackendDevice, BackendStorage};
@@ -106,7 +107,7 @@ impl VulkanDevice {
     }
 
     fn buffer(&self, bytes: usize) -> Result<Buffer> {
-        Buffer::new(self.context.device(), bytes.max(MIN_BUFFER_BYTES)).map_err(vk_err)
+        Buffer::new(self.context.device(), word_bytes(bytes)).map_err(vk_err)
     }
 
     /// A buffer of `bytes` the device reads without an import's per-submit cost, allocated to size and never pooled,
@@ -286,18 +287,90 @@ fn word_sized(dtype: DType) -> bool {
     matches!(dtype, DType::F32 | DType::U32 | DType::I32)
 }
 
-// the dtypes whose elements the GPU copies bit for bit, as 32- or 16-bit words (an 8-byte one as two)
+// the dtypes whose elements the GPU copies bit for bit, as 32-, 16- or 8-bit units (an 8-byte one as two 32-bit words)
 fn copyable(dtype: DType) -> bool {
     word_sized(dtype)
         || matches!(
             dtype,
-            DType::BF16 | DType::F16 | DType::I16 | DType::I64 | DType::F64
+            DType::U8
+                | DType::F8E4M3
+                | DType::BF16
+                | DType::F16
+                | DType::I16
+                | DType::I64
+                | DType::F64
         )
 }
 
-// the most dims a copy of `dtype` takes: an 8-byte element's halves take one
+// the most dims a single copy dispatch of `dtype` takes: an 8-byte element's halves take one
 fn copy_dims(dtype: DType) -> usize {
     MAX_DIMS - usize::from(dtype.size_in_bytes() == 8)
+}
+
+// drops size-1 dims and merges adjacent dims contiguous in both src and dst
+fn coalesce_copy_dims(
+    dims: &[usize],
+    src_strides: &[usize],
+    dst_strides: &[usize],
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let mut out_d = Vec::with_capacity(dims.len());
+    let mut out_s = Vec::with_capacity(dims.len());
+    let mut out_o = Vec::with_capacity(dims.len());
+    for ((&d, &ss), &ds) in dims.iter().zip(src_strides).zip(dst_strides) {
+        if d == 1 {
+            continue;
+        }
+        if let (Some(pd), Some(ps), Some(po)) =
+            (out_d.last_mut(), out_s.last_mut(), out_o.last_mut())
+            && *ps == ss * d
+            && *po == ds * d
+        {
+            *pd *= d;
+            *ps = ss;
+            *po = ds;
+            continue;
+        }
+        out_d.push(d);
+        out_s.push(ss);
+        out_o.push(ds);
+    }
+    if out_d.is_empty() {
+        out_d.push(1);
+        out_s.push(0);
+        out_o.push(0);
+    }
+    (out_d, out_s, out_o)
+}
+
+fn is_contiguous_strides(dims: &[usize], strides: &[usize]) -> bool {
+    let mut expected = 1usize;
+    for (&d, &s) in dims.iter().zip(strides).rev() {
+        if d != 1 && s != expected {
+            return false;
+        }
+        expected *= d;
+    }
+    true
+}
+
+// whether a contiguous conversion of `count` elements from `src` to `dst` runs on the GPU
+fn can_convert_contiguous(src: DType, dst: DType, count: usize) -> bool {
+    if src == dst {
+        return copyable(src);
+    }
+    match (src, dst) {
+        (DType::U32, DType::F32 | DType::I64 | DType::BF16 | DType::F16)
+        | (DType::U8, DType::F32 | DType::U32 | DType::I64 | DType::BF16 | DType::F16)
+        | (DType::F32, DType::U32 | DType::U8 | DType::I64 | DType::BF16 | DType::F16)
+        | (DType::I64, DType::U32 | DType::F32 | DType::BF16 | DType::F16)
+        | (
+            DType::BF16 | DType::F16,
+            DType::BF16 | DType::F16 | DType::F32 | DType::U32 | DType::U8 | DType::I64,
+        ) => true,
+        (DType::F32 | DType::BF16 | DType::F16, DType::F8E4M3)
+        | (DType::F8E4M3, DType::F32 | DType::BF16 | DType::F16) => count.is_multiple_of(E4M3_WORD),
+        _ => false,
+    }
 }
 
 // the dtypes the elementwise and row kernels compute over (the 16-bit floats in f32)
@@ -404,7 +477,31 @@ impl VulkanStorage {
         Ok(out)
     }
 
-    // copies `src_l`'s elements of `self` into `dst` from `dst_offset`, at `dst_strides`, as 32- or 16-bit words
+    // `op` over signed 64-bit integer operands
+    fn map_i64(&self, op: MapOp, l: &Layout, rhs: &Self, rhs_l: &Layout) -> Result<Self> {
+        let dims = l.shape().dims();
+        let out = self.empty(l.shape().elem_count(), DType::I64)?;
+        let strides = contiguous_strides(dims);
+        let map = Map {
+            op,
+            dims,
+            a: self.operand(l),
+            b: Some(rhs.operand(rhs_l)),
+            out: Operand {
+                buffer: &out.buffer,
+                offset: 0,
+                strides: &strides,
+            },
+            params: [0.0; 2],
+        };
+        self.device
+            .context
+            .record(|r| r.map_i64(&map))
+            .map_err(vk_err)?;
+        Ok(out)
+    }
+
+    // copies `src_l`'s elements of `self` into `dst` from `dst_offset`, at `dst_strides`, for any copyable dtype/rank
     fn copy_words(
         &self,
         src_l: &Layout,
@@ -412,56 +509,105 @@ impl VulkanStorage {
         dst_offset: usize,
         dst_strides: &[usize],
     ) -> Result<()> {
-        // an 8-byte element copies as its two 32-bit halves, along one more innermost dim
-        if self.dtype.size_in_bytes() == 8 {
-            let dims: Vec<usize> = src_l.dims().iter().copied().chain([2]).collect();
-            let twice = |strides: &[usize]| -> Vec<usize> {
-                strides.iter().map(|s| s * 2).chain([1]).collect()
-            };
-            let (src_strides, dst_strides) = (twice(src_l.stride()), twice(dst_strides));
-            let map = Map {
-                op: MapOp::Copy,
-                dims: &dims,
-                a: Operand {
-                    buffer: &self.buffer,
-                    offset: src_l.start_offset() * 2,
-                    strides: &src_strides,
-                },
-                b: None,
-                out: Operand {
-                    buffer: &dst.buffer,
-                    offset: dst_offset * 2,
-                    strides: &dst_strides,
-                },
-                params: [0.0; 2],
-            };
-            return self
-                .device
-                .context
-                .record(|r| r.copy_b32(&map, 0))
-                .map_err(vk_err);
+        if src_l.shape().elem_count() == 0 {
+            return Ok(());
         }
-        let map = Map {
-            op: MapOp::Copy,
-            dims: src_l.shape().dims(),
-            a: self.operand(src_l),
-            b: None,
-            out: Operand {
-                buffer: &dst.buffer,
-                offset: dst_offset,
-                strides: dst_strides,
-            },
-            params: [0.0; 2],
-        };
-        let words = word_sized(self.dtype);
+        let (dims, src_strides, dst_strides) =
+            coalesce_copy_dims(src_l.shape().dims(), src_l.stride(), dst_strides);
+        let max_dims = copy_dims(self.dtype);
+        let split = dims.len().saturating_sub(max_dims);
+        let outer_dims = &dims[..split];
+        let inner_dims = &dims[split..];
+        let inner_src_strides = &src_strides[split..];
+        let inner_dst_strides = &dst_strides[split..];
+        let outer_count: usize = outer_dims.iter().product();
+        let elem_bytes = self.dtype.size_in_bytes();
+        let contig_dst = is_contiguous_strides(inner_dims, inner_dst_strides);
+
         self.device
             .context
             .record(|r| {
-                if words {
-                    r.copy_b32(&map, 0)
-                } else {
-                    r.copy_b16(&map, 0)
+                for outer_idx in 0..outer_count {
+                    let mut rest = outer_idx;
+                    let mut s_off = src_l.start_offset();
+                    let mut d_off = dst_offset;
+                    for d in (0..split).rev() {
+                        let c = rest % outer_dims[d];
+                        rest /= outer_dims[d];
+                        s_off += c * src_strides[d];
+                        d_off += c * dst_strides[d];
+                    }
+                    match elem_bytes {
+                        8 => {
+                            let d8: Vec<usize> = inner_dims.iter().copied().chain([2]).collect();
+                            let s8: Vec<usize> =
+                                inner_src_strides.iter().map(|s| s * 2).chain([1]).collect();
+                            let o8: Vec<usize> =
+                                inner_dst_strides.iter().map(|s| s * 2).chain([1]).collect();
+                            let map = Map {
+                                op: MapOp::Copy,
+                                dims: &d8,
+                                a: Operand {
+                                    buffer: &self.buffer,
+                                    offset: s_off * 2,
+                                    strides: &s8,
+                                },
+                                b: None,
+                                out: Operand {
+                                    buffer: &dst.buffer,
+                                    offset: d_off * 2,
+                                    strides: &o8,
+                                },
+                                params: [0.0; 2],
+                            };
+                            r.copy_b32(&map, 0)?;
+                        }
+                        4 | 2 => {
+                            let map = Map {
+                                op: MapOp::Copy,
+                                dims: inner_dims,
+                                a: Operand {
+                                    buffer: &self.buffer,
+                                    offset: s_off,
+                                    strides: inner_src_strides,
+                                },
+                                b: None,
+                                out: Operand {
+                                    buffer: &dst.buffer,
+                                    offset: d_off,
+                                    strides: inner_dst_strides,
+                                },
+                                params: [0.0; 2],
+                            };
+                            if elem_bytes == 4 {
+                                r.copy_b32(&map, 0)?;
+                            } else {
+                                r.copy_b16(&map, 0)?;
+                            }
+                        }
+                        1 => {
+                            let map = Map {
+                                op: MapOp::Copy,
+                                dims: inner_dims,
+                                a: Operand {
+                                    buffer: &self.buffer,
+                                    offset: s_off,
+                                    strides: inner_src_strides,
+                                },
+                                b: None,
+                                out: Operand {
+                                    buffer: &dst.buffer,
+                                    offset: d_off,
+                                    strides: inner_dst_strides,
+                                },
+                                params: [0.0; 2],
+                            };
+                            r.copy_b8(&map, 0, contig_dst && d_off.is_multiple_of(CMP_WORD))?;
+                        }
+                        _ => unreachable!("copyable covers 1, 2, 4, 8 byte dtypes"),
+                    }
                 }
+                Ok(())
             })
             .map_err(vk_err)
     }
@@ -492,7 +638,7 @@ impl VulkanStorage {
         self.convert_half(0, self.count, DType::F32)
     }
 
-    // index_select (`gather` false) or gather of contiguous 32-bit `self` by contiguous u32 `ids` along `dim`
+    // index_select (`gather` false) or gather of 2-, 4- or 8-byte `self` by u32/i64 `ids` along `dim`
     fn select(
         &self,
         l: &Layout,
@@ -501,24 +647,49 @@ impl VulkanStorage {
         dim: usize,
         gather: bool,
     ) -> Option<Result<Self>> {
-        // 16-bit rows of an even length select as words, half as many (an f16 KV cache's blocks); others as halves
-        let two_byte = self.dtype.size_in_bytes() == 2;
-        if !(word_sized(self.dtype) || two_byte)
-            || ids.dtype != DType::U32
-            || !l.is_contiguous()
-            || !ids_l.is_contiguous()
-        {
+        let elem_bytes = self.dtype.size_in_bytes();
+        if !matches!(elem_bytes, 2 | 4 | 8) || !matches!(ids.dtype, DType::U32 | DType::I64) {
             return None;
         }
+        let src_owned = if l.is_contiguous() {
+            None
+        } else {
+            match self.contiguous_copy(l) {
+                Ok(s) => Some(s),
+                Err(err) => return Some(Err(err)),
+            }
+        };
+        let (src_buf, src_base) = match &src_owned {
+            Some(s) => (&s.buffer, 0),
+            None => (&self.buffer, l.start_offset()),
+        };
+        let ids_owned = if ids.dtype == DType::I64 {
+            match ids.to_dtype(ids_l, DType::U32) {
+                Ok(i) => Some(i),
+                Err(err) => return Some(Err(err)),
+            }
+        } else if !ids_l.is_contiguous() {
+            match ids.contiguous_copy(ids_l) {
+                Ok(i) => Some(i),
+                Err(err) => return Some(Err(err)),
+            }
+        } else {
+            None
+        };
+        let (ids_buf, ids_base) = match &ids_owned {
+            Some(i) => (&i.buffer, 0),
+            None => (&ids.buffer, ids_l.start_offset()),
+        };
+        // 16-bit rows of an even length select as words, half as many (an f16 KV cache's blocks); others as halves
+        let two_byte = elem_bytes == 2;
         let dims = l.shape().dims();
         let left: usize = dims[..dim].iter().product();
         let right: usize = dims[dim + 1..].iter().product();
-        let paired =
-            two_byte && !gather && right.is_multiple_of(2) && l.start_offset().is_multiple_of(2);
+        let paired = two_byte && !gather && right.is_multiple_of(2) && src_base.is_multiple_of(2);
         let (words, src_offset) = if paired {
-            (right / 2, l.start_offset() / 2)
+            (right / 2, src_base / 2)
         } else {
-            (right, l.start_offset())
+            (right, src_base)
         };
         let n = if gather {
             ids_l.shape().dims()[dim]
@@ -530,7 +701,9 @@ impl VulkanStorage {
             Err(err) => return Some(Err(err)),
         };
         let recorded = self.device.context.record(|r| {
-            let select = if two_byte && !paired {
+            let select = if elem_bytes == 8 {
+                inference_vulkan::Recorder::select_b64
+            } else if two_byte && !paired {
                 inference_vulkan::Recorder::select_b16
             } else {
                 inference_vulkan::Recorder::select_b32
@@ -543,8 +716,8 @@ impl VulkanStorage {
                     right: words,
                     n,
                     gather,
-                    src: (&self.buffer, src_offset),
-                    ids: (&ids.buffer, ids_l.start_offset()),
+                    src: (src_buf, src_offset),
+                    ids: (ids_buf, ids_base),
                     out: &out.buffer,
                 },
             )
@@ -709,6 +882,28 @@ pub(crate) fn rows(
     op: RowOp,
     eps: f32,
 ) -> Result<Option<(VulkanStorage, Shape)>> {
+    if storage.dtype == DType::U32 && op.reduces() && l.is_contiguous() && l.shape().rank() > 0 {
+        let dims = l.shape().dims();
+        let cols = dims[dims.len() - 1];
+        let rows = l.shape().elem_count() / cols.max(1);
+        let mut out_dims = dims.to_vec();
+        *out_dims.last_mut().expect("rank checked") = 1;
+        let out = storage.empty(rows, DType::U32)?;
+        storage
+            .device
+            .context
+            .record(|r| {
+                r.rows_u32(
+                    rows,
+                    cols,
+                    op,
+                    (&storage.buffer, l.start_offset()),
+                    (&out.buffer, 0),
+                )
+            })
+            .map_err(vk_err)?;
+        return Ok(Some((out, Shape::from(out_dims))));
+    }
     let half = half_of(storage.dtype);
     let param_ok = |p: Option<(&VulkanStorage, &Layout)>| {
         p.is_none_or(|(a, al)| a.dtype == storage.dtype && al.is_contiguous())
@@ -792,6 +987,78 @@ pub(crate) fn sigmoid(
         storage.map_f32(MapOp::Sigmoid, l, None, [0.0; 2])?,
         l.shape().clone(),
     )))
+}
+
+pub(crate) fn nonzero(t: &Tensor) -> Result<Tensor> {
+    if !t.is_contiguous() {
+        return Err(crate::Error::RequiresContiguous { op: "nonzero" });
+    }
+    let mode = match t.dtype() {
+        DType::U8 => NonZeroMode::U8,
+        DType::U32 | DType::I32 => NonZeroMode::U32,
+        DType::I64 => NonZeroMode::I64,
+        DType::I16 => NonZeroMode::I16,
+        DType::BF16 | DType::F16 => NonZeroMode::F16,
+        DType::F32 => NonZeroMode::F32,
+        DType::F64 => NonZeroMode::F64,
+        dtype => crate::bail!("Vulkan nonzero does not support {dtype:?}"),
+    };
+    let dims = t.dims();
+    if dims.len() > MAX_DIMS {
+        crate::bail!(
+            "Vulkan nonzero supports rank up to {MAX_DIMS}, got {}",
+            dims.len()
+        );
+    }
+    let n = t.elem_count();
+    let rank = dims.len();
+    let device = t.device().as_vulkan_device()?.clone();
+    if n == 0 {
+        let out = VulkanStorage {
+            buffer: Arc::new(device.buffer(MIN_BUFFER_BYTES)?),
+            device,
+            count: 0,
+            dtype: DType::U32,
+        };
+        return Ok(tensor_of(out, (0usize, rank)));
+    }
+    let (buf, at) = bound(t, t.dtype())?;
+    let (groups, _) = nonzero_dispatch_shape(n);
+    let counts_buf = Arc::new(device.buffer(word_bytes(groups * 4))?);
+    device
+        .context
+        .record(|r| {
+            r.nonzero_count(n, (&buf, at), mode, &counts_buf)?;
+            Ok(())
+        })
+        .map_err(vk_err)?;
+    let counts: Vec<u32> = values_of(&counts_buf, groups)?;
+    let mut offsets = Vec::with_capacity(groups);
+    let mut total: u32 = 0;
+    for c in counts {
+        offsets.push(total);
+        total += c;
+    }
+    let total = total as usize;
+    let out_count = total * rank;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(out_count * 4))?),
+        device: device.clone(),
+        count: out_count,
+        dtype: DType::U32,
+    };
+    if total == 0 || rank == 0 {
+        return Ok(tensor_of(out, (total, rank)));
+    }
+    let mut offsets_buf =
+        Buffer::for_upload(device.context.device(), word_bytes(groups * 4)).map_err(vk_err)?;
+    offsets_buf.write(0, bytes_of(&offsets)).map_err(vk_err)?;
+    let offsets_buf = Arc::new(offsets_buf);
+    device
+        .context
+        .record(|r| r.nonzero_write(dims, (&buf, at), mode, &offsets_buf, &out.buffer))
+        .map_err(vk_err)?;
+    Ok(tensor_of(out, (total, rank)))
 }
 
 // a contiguous f32 or u32 Vulkan tensor's buffer and first element
@@ -5137,6 +5404,15 @@ impl BackendStorage for VulkanStorage {
     }
 
     fn reduce_op(&self, op: ReduceOp, l: &Layout, dims: &[usize]) -> Result<Self> {
+        if self.dtype == DType::U8 && self.buffer.len().is_multiple_of(CMP_WORD) {
+            let u32_src = self.to_dtype(l, DType::U32)?;
+            let out = u32_src.reduce_op(op, &Layout::contiguous(l.shape().clone()), dims)?;
+            if op == ReduceOp::ArgMax {
+                return Ok(out);
+            }
+            let flat = Layout::contiguous(out.count);
+            return out.to_dtype(&flat, DType::F32)?.to_dtype(&flat, DType::U8);
+        }
         let row_op = match op {
             ReduceOp::Sum => RowOp::Sum,
             ReduceOp::Max => RowOp::Max,
@@ -5153,9 +5429,8 @@ impl BackendStorage for VulkanStorage {
         // out in the remaining dims' order
         if let [d] = *dims
             && d < rank
-            && computed(self.dtype)
+            && (computed(self.dtype) || self.dtype == DType::U32)
             && copyable(self.dtype)
-            && rank <= copy_dims(self.dtype)
         {
             let order: Vec<usize> = (0..rank).filter(|&i| i != d).chain([d]).collect();
             let (shape, stride) = (l.shape().dims(), l.stride());
@@ -5204,6 +5479,7 @@ impl BackendStorage for VulkanStorage {
     fn cmp(&self, op: CmpOp, rhs: &Self, l: &Layout, rhs_l: &Layout) -> Result<Self> {
         let operands = match self.dtype {
             DType::U32 => Some(CmpOperands::U32),
+            DType::I64 => Some(CmpOperands::I64),
             DType::F32 => Some(CmpOperands::F32),
             dtype => half_of(dtype).map(CmpOperands::Half),
         };
@@ -5244,10 +5520,18 @@ impl BackendStorage for VulkanStorage {
     }
 
     fn to_dtype(&self, l: &Layout, dtype: DType) -> Result<Self> {
-        if dtype == self.dtype && copyable(dtype) && l.shape().rank() <= copy_dims(dtype) {
+        if dtype == self.dtype && copyable(dtype) {
             return self.contiguous_copy(l);
         }
         let count = l.shape().elem_count();
+        if !l.is_contiguous()
+            && copyable(self.dtype)
+            && can_convert_contiguous(self.dtype, dtype, count)
+        {
+            return self
+                .contiguous_copy(l)?
+                .to_dtype(&Layout::contiguous(count), dtype);
+        }
         // f16 and f32 convert on the device (a weight kept in f16, widened for a product the matrix cores do not take)
         if l.is_contiguous() {
             let at = (&self.buffer, l.start_offset());
@@ -5268,11 +5552,38 @@ impl BackendStorage for VulkanStorage {
                         .map_err(vk_err)?;
                     return Ok(out);
                 }
+                (DType::U8, DType::U32 | DType::I64)
+                    if self.buffer.len().is_multiple_of(CMP_WORD) =>
+                {
+                    let flat = Layout::contiguous(count);
+                    return self.to_dtype(l, DType::F32)?.to_dtype(&flat, dtype);
+                }
                 (DType::F32, DType::U32) => {
                     let out = self.empty(count, dtype)?;
                     self.device
                         .context
                         .record(|r| r.to_u32(at, count, &out.buffer))
+                        .map_err(vk_err)?;
+                    return Ok(out);
+                }
+                (DType::I64, DType::U32 | DType::F32) => {
+                    let out = self.empty(count, dtype)?;
+                    let op = if dtype == DType::U32 {
+                        I64Convert::ToU32
+                    } else {
+                        I64Convert::ToF32
+                    };
+                    self.device
+                        .context
+                        .record(|r| r.convert_i64(at, count, &out.buffer, op))
+                        .map_err(vk_err)?;
+                    return Ok(out);
+                }
+                (DType::F32, DType::I64) => {
+                    let out = self.empty(count, dtype)?;
+                    self.device
+                        .context
+                        .record(|r| r.convert_i64(at, count, &out.buffer, I64Convert::FromF32))
                         .map_err(vk_err)?;
                     return Ok(out);
                 }
@@ -5305,7 +5616,7 @@ impl BackendStorage for VulkanStorage {
                         return Ok(VulkanStorage { count, ..out });
                     }
                 }
-                (DType::F32, DType::U8) if count.is_multiple_of(E4M3_WORD) => {
+                (DType::F32, DType::U8) => {
                     let out = self.empty(count, dtype)?;
                     self.device
                         .context
@@ -5321,9 +5632,12 @@ impl BackendStorage for VulkanStorage {
                         .map_err(vk_err)?;
                     return Ok(out);
                 }
-                (DType::F8E4M3, DType::F32)
-                    if count.is_multiple_of(E4M3_WORD) && at.1.is_multiple_of(E4M3_WORD) =>
-                {
+                (DType::F8E4M3, DType::F32) if count.is_multiple_of(E4M3_WORD) => {
+                    if !at.1.is_multiple_of(E4M3_WORD) {
+                        return self
+                            .contiguous_copy(l)?
+                            .to_dtype(&Layout::contiguous(count), dtype);
+                    }
                     let out = self.empty(count, dtype)?;
                     self.device
                         .context
@@ -5333,7 +5647,7 @@ impl BackendStorage for VulkanStorage {
                 }
                 (DType::BF16 | DType::F16, DType::F8E4M3)
                 | (DType::F8E4M3, DType::BF16 | DType::F16)
-                    if count.is_multiple_of(E4M3_WORD) && at.1.is_multiple_of(E4M3_WORD) =>
+                    if count.is_multiple_of(E4M3_WORD) =>
                 {
                     let flat = Layout::contiguous(count);
                     return self.to_dtype(l, DType::F32)?.to_dtype(&flat, dtype);
@@ -5341,32 +5655,24 @@ impl BackendStorage for VulkanStorage {
                 _ => {}
             }
         }
-        // a 16-bit float converts on the device through f32: a strided source is copied contiguous first
+        // a 16-bit float converts on the device through f32
         let (from_half, to_half) = (half_of(self.dtype).is_some(), half_of(dtype).is_some());
-        if (from_half || to_half) && l.shape().rank() <= MAX_DIMS {
-            let src = if from_half || self.dtype == DType::F32 {
-                if l.is_contiguous() {
-                    None
-                } else {
-                    Some(self.contiguous_copy(l)?)
-                }
-            } else {
-                Some(self.to_dtype(l, DType::F32)?)
-            };
-            let (src, from) = match &src {
-                Some(src) => (src, 0),
-                None => (self, l.start_offset()),
-            };
+        if (from_half || to_half) && l.is_contiguous() {
             let flat = Layout::contiguous(count);
-            if half_of(src.dtype).is_some() {
-                let wide = src.convert_half(from, count, DType::F32)?;
+            if from_half {
+                let wide = self.convert_half(l.start_offset(), count, DType::F32)?;
                 return if dtype == DType::F32 {
                     Ok(wide)
                 } else {
                     wide.to_dtype(&flat, dtype)
                 };
             }
-            return src.convert_half(from, count, dtype);
+            if self.dtype == DType::F32 {
+                return self.convert_half(l.start_offset(), count, dtype);
+            }
+            if can_convert_contiguous(self.dtype, DType::F32, count) {
+                return self.to_dtype(l, DType::F32)?.convert_half(0, count, dtype);
+            }
         }
         on_cpu!(self, "to_dtype", |cpu| cpu.to_dtype(l, dtype))
     }
@@ -5389,6 +5695,16 @@ impl BackendStorage for VulkanStorage {
                 && l.shape().rank() <= MAX_DIMS
         }) {
             return self.map_u32(op, l, Some((rhs, rhs_l)), [0; 2]);
+        }
+        if let Some(op) = binary_op(B::NAME).filter(|&op| {
+            matches!(
+                op,
+                MapOp::Add | MapOp::Sub | MapOp::Maximum | MapOp::Minimum
+            ) && self.dtype == DType::I64
+                && rhs.dtype == DType::I64
+                && l.shape().rank() <= MAX_DIMS
+        }) {
+            return self.map_i64(op, l, rhs, rhs_l);
         }
         on_cpu!(self, B::NAME, |cpu, rhs| cpu
             .binary_impl::<B>(&rhs, l, rhs_l))
@@ -5866,10 +6182,7 @@ impl BackendStorage for VulkanStorage {
     }
 
     fn copy_strided_src(&self, dst: &mut Self, dst_offset: usize, src_l: &Layout) -> Result<()> {
-        if copyable(self.dtype)
-            && dst.dtype == self.dtype
-            && src_l.shape().rank() <= copy_dims(self.dtype)
-        {
+        if copyable(self.dtype) && dst.dtype == self.dtype {
             return self.copy_words(
                 src_l,
                 dst,
@@ -5913,38 +6226,107 @@ impl BackendStorage for VulkanStorage {
 
     fn const_set(&mut self, v: crate::scalar::Scalar, l: &Layout) -> Result<()> {
         use crate::scalar::Scalar;
-        let fill = match v {
-            Scalar::F32(v) => Some(v.to_bits()),
-            Scalar::U32(v) => Some(v),
-            Scalar::I32(v) => Some(v as u32),
-            Scalar::BF16(v) => Some(u32::from(v.to_bits())),
-            Scalar::F16(v) => Some(u32::from(v.to_bits())),
-            Scalar::I16(v) => Some(u32::from(v as u16)),
-            _ => None,
+        let fill_bits: Option<(usize, u64)> = match v {
+            Scalar::U8(v) => Some((1, u64::from(v))),
+            Scalar::F8E4M3(v) => Some((1, u64::from(v.to_bits()))),
+            Scalar::BF16(v) => Some((2, u64::from(v.to_bits()))),
+            Scalar::F16(v) => Some((2, u64::from(v.to_bits()))),
+            Scalar::I16(v) => Some((2, u64::from(v as u16))),
+            Scalar::F32(v) => Some((4, u64::from(v.to_bits()))),
+            Scalar::U32(v) => Some((4, u64::from(v))),
+            Scalar::I32(v) => Some((4, u64::from(v as u32))),
+            Scalar::I64(v) => Some((8, v as u64)),
+            Scalar::F64(v) => Some((8, v.to_bits())),
         };
-        if let Some(fill) = fill.filter(|_| copyable(self.dtype) && l.shape().rank() <= MAX_DIMS) {
-            let out = Operand {
-                buffer: &self.buffer,
-                offset: l.start_offset(),
-                strides: l.stride(),
-            };
-            let map = Map {
-                op: MapOp::Fill,
-                dims: l.shape().dims(),
-                a: out,
-                b: None,
-                out,
-                params: [0.0; 2],
-            };
+        if let Some((size, bits)) = fill_bits.filter(|&(sz, _)| sz == self.dtype.size_in_bytes()) {
+            if l.shape().elem_count() == 0 {
+                return Ok(());
+            }
+            let (dims, strides, _) = coalesce_copy_dims(l.shape().dims(), l.stride(), l.stride());
+            let split = dims.len().saturating_sub(MAX_DIMS);
+            let outer_dims = &dims[..split];
+            let inner_dims = &dims[split..];
+            let inner_strides = &strides[split..];
+            let outer_count: usize = outer_dims.iter().product();
+            let contig_dst = is_contiguous_strides(inner_dims, inner_strides);
             return self
                 .device
                 .context
                 .record(|r| {
-                    if word_sized(self.dtype) {
-                        r.copy_b32(&map, fill)
-                    } else {
-                        r.copy_b16(&map, fill as u16)
+                    for outer_idx in 0..outer_count {
+                        let mut rest = outer_idx;
+                        let mut off = l.start_offset();
+                        for d in (0..split).rev() {
+                            let c = rest % outer_dims[d];
+                            rest /= outer_dims[d];
+                            off += c * strides[d];
+                        }
+                        match size {
+                            1 => {
+                                let out = Operand {
+                                    buffer: &self.buffer,
+                                    offset: off,
+                                    strides: inner_strides,
+                                };
+                                let map = Map {
+                                    op: MapOp::Fill,
+                                    dims: inner_dims,
+                                    a: out,
+                                    b: None,
+                                    out,
+                                    params: [0.0; 2],
+                                };
+                                r.copy_b8(
+                                    &map,
+                                    bits as u8,
+                                    contig_dst && off.is_multiple_of(CMP_WORD),
+                                )?;
+                            }
+                            2 | 4 => {
+                                let out = Operand {
+                                    buffer: &self.buffer,
+                                    offset: off,
+                                    strides: inner_strides,
+                                };
+                                let map = Map {
+                                    op: MapOp::Fill,
+                                    dims: inner_dims,
+                                    a: out,
+                                    b: None,
+                                    out,
+                                    params: [0.0; 2],
+                                };
+                                if size == 4 {
+                                    r.copy_b32(&map, bits as u32)?;
+                                } else {
+                                    r.copy_b16(&map, bits as u16)?;
+                                }
+                            }
+                            8 => {
+                                let s2: Vec<usize> = inner_strides.iter().map(|s| s * 2).collect();
+                                for (word_off, word) in
+                                    [(off * 2, bits as u32), (off * 2 + 1, (bits >> 32) as u32)]
+                                {
+                                    let out = Operand {
+                                        buffer: &self.buffer,
+                                        offset: word_off,
+                                        strides: &s2,
+                                    };
+                                    let map = Map {
+                                        op: MapOp::Fill,
+                                        dims: inner_dims,
+                                        a: out,
+                                        b: None,
+                                        out,
+                                        params: [0.0; 2],
+                                    };
+                                    r.copy_b32(&map, word)?;
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
                     }
+                    Ok(())
                 })
                 .map_err(vk_err);
         }
@@ -9004,6 +9386,342 @@ mod tests {
             .expect("the kernel takes these shapes");
             assert_close(&got, &want.to_device(&device)?, DOT_TOLERANCE)?;
         }
+        Ok(())
+    }
+
+    // byte copy/fill (including partial unaligned slices), non-multiple-of-4 F32->U8 cast, and 9D strided permute
+    #[test]
+    fn byte_copy_fill_and_9d_permute_stay_on_vulkan() -> Result<()> {
+        let Some(device) = device() else {
+            return Ok(());
+        };
+        let before = crate::vulkan::cpu_fallbacks();
+
+        // U8 partial slice_set must preserve neighboring bytes in the same 32-bit word
+        let base_cpu = Tensor::from_vec((0u8..26).collect::<Vec<_>>(), (2, 13), &Device::Cpu)?;
+        let patch_cpu = Tensor::from_vec(vec![99u8; 10], (2, 5), &Device::Cpu)?;
+        let want_slice = base_cpu.copy()?;
+        want_slice.slice_set(&patch_cpu, 1, 1)?;
+        let got_slice = base_cpu.to_device(&device)?;
+        got_slice.slice_set(&patch_cpu.to_device(&device)?, 1, 1)?;
+        assert_eq!(
+            got_slice.to_device(&Device::Cpu)?.to_vec2::<u8>()?,
+            want_slice.to_vec2::<u8>()?
+        );
+        // U8 const_set (full and partial strided fill)
+        let ones_vk = Tensor::ones((3, 7), DType::U8, &device)?;
+        assert_eq!(
+            ones_vk
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<u8>()?,
+            vec![1u8; 21]
+        );
+
+        // U8 permute + contiguous + to_dtype(F32) and U8 cat (copy2d)
+        let img_cpu = Tensor::from_vec((0u8..45).collect::<Vec<_>>(), (3, 5, 3), &Device::Cpu)?;
+        let img_perm_cpu = img_cpu.permute((2, 0, 1))?.to_dtype(DType::F32)?;
+        let img_perm_vk = img_cpu
+            .to_device(&device)?
+            .permute((2, 0, 1))?
+            .to_dtype(DType::F32)?;
+        assert_eq!(
+            img_perm_vk
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+            img_perm_cpu.flatten_all()?.to_vec1::<f32>()?
+        );
+        let cat_cpu = Tensor::cat(&[&img_cpu, &img_cpu], 1)?;
+        let img_vk = img_cpu.to_device(&device)?;
+        let cat_vk = Tensor::cat(&[&img_vk, &img_vk], 1)?;
+        assert_eq!(
+            cat_vk
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<u8>()?,
+            cat_cpu.flatten_all()?.to_vec1::<u8>()?
+        );
+
+        // F32 -> U8 with non-multiple-of-4 element count
+        let f7_cpu = Tensor::from_vec(
+            vec![0.0f32, 1.0, 2.7, 255.0, 300.0, -5.0, 42.2],
+            (7,),
+            &Device::Cpu,
+        )?;
+        let u7_vk = f7_cpu.to_device(&device)?.to_dtype(DType::U8)?;
+        assert_eq!(
+            u7_vk.to_device(&Device::Cpu)?.to_vec1::<u8>()?,
+            f7_cpu.to_dtype(DType::U8)?.to_vec1::<u8>()?
+        );
+
+        // 9D permute exceeding MAX_DIMS=6 (coalescing + outer-slice loop)
+        let shape9 = [2usize; 9];
+        let perm9 = vec![0, 3, 6, 4, 7, 2, 1, 5, 8];
+        let n9: usize = 1 << 9;
+        let t9_cpu = Tensor::from_vec(
+            (0..n9).map(|i| i as f32).collect::<Vec<_>>(),
+            &shape9[..],
+            &Device::Cpu,
+        )?;
+        let p9_cpu = t9_cpu.permute(perm9.clone())?.contiguous()?;
+        let p9_vk = t9_cpu.to_device(&device)?.permute(perm9)?.contiguous()?;
+        assert_eq!(
+            p9_vk
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+            p9_cpu.flatten_all()?.to_vec1::<f32>()?
+        );
+
+        assert_eq!(crate::vulkan::cpu_fallbacks(), before);
+        Ok(())
+    }
+
+    // signed i64 compares, binary ops, casts, 64-bit gather, and non-contiguous / i64-indexed index_select
+    #[test]
+    fn i64_ops_casts_and_select_stay_on_vulkan() -> Result<()> {
+        let Some(device) = device() else {
+            return Ok(());
+        };
+        let before = crate::vulkan::cpu_fallbacks();
+
+        let a_vals = vec![
+            i64::MIN,
+            -(1i64 << 33),
+            -5,
+            -1,
+            0,
+            1,
+            (1i64 << 32) - 1,
+            i64::MAX,
+        ];
+        let b_vals = vec![i64::MIN, -100, -5, 0, -1, 2, 2, 10];
+        let a_cpu = Tensor::from_vec(a_vals.clone(), (2, 4), &Device::Cpu)?;
+        let b_cpu = Tensor::from_vec(b_vals.clone(), (2, 4), &Device::Cpu)?;
+        let a_vk = a_cpu.to_device(&device)?;
+        let b_vk = b_cpu.to_device(&device)?;
+
+        // comparisons
+        for (got, want) in [
+            (a_vk.eq(&b_vk)?, a_cpu.eq(&b_cpu)?),
+            (a_vk.ne(&b_vk)?, a_cpu.ne(&b_cpu)?),
+            (a_vk.lt(&b_vk)?, a_cpu.lt(&b_cpu)?),
+            (a_vk.le(&b_vk)?, a_cpu.le(&b_cpu)?),
+            (a_vk.gt(&b_vk)?, a_cpu.gt(&b_cpu)?),
+            (a_vk.ge(&b_vk)?, a_cpu.ge(&b_cpu)?),
+        ] {
+            assert_eq!(
+                got.to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<u8>()?,
+                want.flatten_all()?.to_vec1::<u8>()?
+            );
+        }
+
+        // binary ops (using non-overflowing inputs for add/sub, full range for min/max)
+        let s_a = Tensor::from_vec(
+            vec![-(1i64 << 33), -1, 0, (1i64 << 32) - 1],
+            (4,),
+            &Device::Cpu,
+        )?;
+        let s_b = Tensor::from_vec(vec![5i64, 1, -7, 3], (4,), &Device::Cpu)?;
+        let (s_a_vk, s_b_vk) = (s_a.to_device(&device)?, s_b.to_device(&device)?);
+        assert_eq!(
+            (&s_a_vk + &s_b_vk)?
+                .to_device(&Device::Cpu)?
+                .to_vec1::<i64>()?,
+            (&s_a + &s_b)?.to_vec1::<i64>()?
+        );
+        assert_eq!(
+            (&s_a_vk - &s_b_vk)?
+                .to_device(&Device::Cpu)?
+                .to_vec1::<i64>()?,
+            (&s_a - &s_b)?.to_vec1::<i64>()?
+        );
+        assert_eq!(
+            a_vk.maximum(&b_vk)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<i64>()?,
+            a_cpu.maximum(&b_cpu)?.flatten_all()?.to_vec1::<i64>()?
+        );
+        assert_eq!(
+            a_vk.minimum(&b_vk)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<i64>()?,
+            a_cpu.minimum(&b_cpu)?.flatten_all()?.to_vec1::<i64>()?
+        );
+
+        // i64 <-> f32 / u32 / bf16 casts
+        let c_cpu = Tensor::from_vec(vec![-1_000_000i64, -1, 0, 7, 123_456], (5,), &Device::Cpu)?;
+        let c_vk = c_cpu.to_device(&device)?;
+        assert_eq!(
+            c_vk.to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?
+                .to_vec1::<f32>()?,
+            c_cpu.to_dtype(DType::F32)?.to_vec1::<f32>()?
+        );
+        assert_eq!(
+            c_vk.to_dtype(DType::F32)?
+                .to_dtype(DType::I64)?
+                .to_device(&Device::Cpu)?
+                .to_vec1::<i64>()?,
+            c_cpu
+                .to_dtype(DType::F32)?
+                .to_dtype(DType::I64)?
+                .to_vec1::<i64>()?
+        );
+        let pos_cpu = Tensor::from_vec(vec![0i64, 3, 17, 1024], (4,), &Device::Cpu)?;
+        assert_eq!(
+            pos_cpu
+                .to_device(&device)?
+                .to_dtype(DType::U32)?
+                .to_device(&Device::Cpu)?
+                .to_vec1::<u32>()?,
+            pos_cpu.to_dtype(DType::U32)?.to_vec1::<u32>()?
+        );
+
+        // 64-bit gather + non-contiguous & i64-indexed index_select
+        let g_idx_cpu = Tensor::from_vec(vec![3u32, 0, 2, 1, 1, 2, 0, 3], (2, 4), &Device::Cpu)?;
+        let g_vk = a_vk.gather(&g_idx_cpu.to_device(&device)?, 1)?;
+        assert_eq!(
+            g_vk.to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<i64>()?,
+            a_cpu
+                .gather(&g_idx_cpu, 1)?
+                .flatten_all()?
+                .to_vec1::<i64>()?
+        );
+
+        let src_f32_cpu = Tensor::from_vec(
+            (0..24).map(|i| i as f32).collect::<Vec<_>>(),
+            (4, 6),
+            &Device::Cpu,
+        )?;
+        let idx_i64_cpu = Tensor::from_vec(vec![2i64, 0, 3, 1], (4,), &Device::Cpu)?;
+        let src_off_cpu = src_f32_cpu.narrow(0, 1, 3)?;
+        let got_sel = src_off_cpu
+            .to_device(&device)?
+            .index_select(&idx_i64_cpu.to_device(&device)?, 1)?;
+        let want_sel = src_off_cpu.index_select(&idx_i64_cpu, 1)?;
+        assert_eq!(
+            got_sel
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+            want_sel.flatten_all()?.to_vec1::<f32>()?
+        );
+        // non-contiguous u32 ids on Vulkan (strided column slice)
+        let ids_2d = Tensor::from_vec(vec![2u32, 9, 0, 9, 1, 9], (3, 2), &Device::Cpu)?;
+        let ids_nc = ids_2d.i((.., 0))?;
+        let got_nc = src_f32_cpu
+            .to_device(&device)?
+            .index_select(&ids_nc.to_device(&device)?, 0)?;
+        let want_nc = src_f32_cpu.index_select(&ids_nc.contiguous()?, 0)?;
+        assert_eq!(
+            got_nc
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+            want_nc.flatten_all()?.to_vec1::<f32>()?
+        );
+
+        assert_eq!(crate::vulkan::cpu_fallbacks(), before);
+        Ok(())
+    }
+
+    // u32/u8 reductions (including non-contiguous slices) and GPU two-pass nonzero across dtypes
+    #[test]
+    fn u32_u8_reduce_and_nonzero_stay_on_vulkan() -> Result<()> {
+        let Some(device) = device() else {
+            return Ok(());
+        };
+        let before = crate::vulkan::cpu_fallbacks();
+
+        // U32 reductions (sum, max, min, argmax, multi-dim)
+        let u_cpu = Tensor::from_vec(
+            vec![3u32, 9, 1, 9, 4, 2, 7, 7, 0, 5, 8, 6],
+            (3, 4),
+            &Device::Cpu,
+        )?;
+        let u_vk = u_cpu.to_device(&device)?;
+        assert_eq!(
+            u_vk.sum(1)?.to_device(&Device::Cpu)?.to_vec1::<u32>()?,
+            u_cpu.sum(1)?.to_vec1::<u32>()?
+        );
+        assert_eq!(
+            u_vk.sum(0)?.to_device(&Device::Cpu)?.to_vec1::<u32>()?,
+            u_cpu.sum(0)?.to_vec1::<u32>()?
+        );
+        assert_eq!(
+            u_vk.sum_all()?
+                .to_device(&Device::Cpu)?
+                .to_scalar::<u32>()?,
+            u_cpu.sum_all()?.to_scalar::<u32>()?
+        );
+        assert_eq!(
+            u_vk.max(1)?.to_device(&Device::Cpu)?.to_vec1::<u32>()?,
+            u_cpu.max(1)?.to_vec1::<u32>()?
+        );
+        assert_eq!(
+            u_vk.min(1)?.to_device(&Device::Cpu)?.to_vec1::<u32>()?,
+            u_cpu.min(1)?.to_vec1::<u32>()?
+        );
+        assert_eq!(
+            u_vk.argmax(1)?.to_device(&Device::Cpu)?.to_vec1::<u32>()?,
+            u_cpu.argmax(1)?.to_vec1::<u32>()?
+        );
+
+        // U8 reduction on non-contiguous column slice (as siglip's patch_attention_mask.i((.., 0)).sum_all())
+        let m_cpu = Tensor::from_vec(vec![1u8, 0, 1, 1, 1, 0, 0, 1, 1], (3, 3), &Device::Cpu)?;
+        let m_vk = m_cpu.to_device(&device)?;
+        assert_eq!(
+            m_vk.i((.., 0))?
+                .sum_all()?
+                .to_device(&Device::Cpu)?
+                .to_scalar::<u8>()?,
+            m_cpu.i((.., 0))?.sum_all()?.to_scalar::<u8>()?
+        );
+
+        // Two-pass nonzero across U8, U32, I64, F32 (including > 256 multi-workgroup & all-zero)
+        let nz_u8_vals: Vec<u8> = (0..1024)
+            .map(|i| u8::from(i % 7 == 0 || i == 1023))
+            .collect();
+        let nz_u8_vk = Tensor::from_vec(nz_u8_vals.clone(), (16, 64), &device)?;
+        let got_u8 = crate::vulkan::nonzero(&nz_u8_vk)?
+            .to_device(&Device::Cpu)?
+            .to_vec2::<u32>()?;
+        let want_u8: Vec<Vec<u32>> = nz_u8_vals
+            .iter()
+            .enumerate()
+            .filter(|&(_, &v)| v != 0)
+            .map(|(i, _)| vec![(i / 64) as u32, (i % 64) as u32])
+            .collect();
+        assert_eq!(got_u8, want_u8);
+
+        let zero_vk = Tensor::zeros((4, 8), DType::U8, &device)?;
+        assert_eq!(crate::vulkan::nonzero(&zero_vk)?.dims(), &[0, 2]);
+
+        let nz_i64_vk = Tensor::from_vec(vec![0i64, -1, 0, 1i64 << 40, 0, 5], (2, 3), &device)?;
+        assert_eq!(
+            crate::vulkan::nonzero(&nz_i64_vk)?
+                .to_device(&Device::Cpu)?
+                .to_vec2::<u32>()?,
+            vec![vec![0u32, 1], vec![1, 0], vec![1, 2]]
+        );
+
+        let nz_f32_vk = Tensor::from_vec(vec![0.0f32, -0.0, 1.5, -2.5], (4,), &device)?;
+        assert_eq!(
+            crate::vulkan::nonzero(&nz_f32_vk)?
+                .to_device(&Device::Cpu)?
+                .to_vec2::<u32>()?,
+            vec![vec![2u32], vec![3]]
+        );
+
+        assert_eq!(crate::vulkan::cpu_fallbacks(), before);
         Ok(())
     }
 }

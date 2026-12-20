@@ -1,0 +1,74 @@
+#version 450
+// Comparisons over signed 64-bit integers carried as uvec2 (lo, hi) into packed U8 bytes (4 per uint word).
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer A { uvec2 a[]; };
+layout(std430, binding = 1) readonly buffer B { uvec2 b[]; };
+layout(std430, binding = 2) writeonly buffer O { uint o[]; };
+
+const uint MAX_DIMS = 6;
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint rank;
+    uint op;
+    uint p0;
+    uint p1;
+    uint a_off;
+    uint b_off;
+    uint o_off;
+    uint dims[MAX_DIMS];
+    uint a_strides[MAX_DIMS];
+    uint b_strides[MAX_DIMS];
+    uint o_strides[MAX_DIMS];
+} pc;
+
+const uint EQ = 40;
+const uint NE = 41;
+const uint LT = 42;
+const uint LE = 43;
+const uint GT = 44;
+const uint GE = 45;
+
+bool i64_lt(uvec2 x, uvec2 y) {
+    int hx = int(x.y);
+    int hy = int(y.y);
+    return hx != hy ? (hx < hy) : (x.x < y.x);
+}
+
+bool cmp_one(uint idx) {
+    uint rest = idx;
+    uint ia = pc.a_off;
+    uint ib = pc.b_off;
+    for (uint d = pc.rank; d > 0; d--) {
+        uint c = rest % pc.dims[d - 1];
+        rest /= pc.dims[d - 1];
+        ia += c * pc.a_strides[d - 1];
+        ib += c * pc.b_strides[d - 1];
+    }
+    uvec2 va = a[ia];
+    uvec2 vb = b[ib];
+    if (pc.op == EQ) return va.x == vb.x && va.y == vb.y;
+    if (pc.op == NE) return va.x != vb.x || va.y != vb.y;
+    if (pc.op == LT) return i64_lt(va, vb);
+    if (pc.op == LE) return !i64_lt(vb, va);
+    if (pc.op == GT) return i64_lt(vb, va);
+    return !i64_lt(va, vb);
+}
+
+void main() {
+    uint total = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uint words = (pc.n + 3u) >> 2;
+    for (uint w = gl_GlobalInvocationID.x; w < words; w += total) {
+        uint base = w * 4u;
+        uint packed = 0u;
+        for (uint k = 0u; k < 4u; k++) {
+            uint idx = base + k;
+            if (idx < pc.n && cmp_one(idx)) {
+                packed |= 1u << (k * 8u);
+            }
+        }
+        o[(pc.o_off >> 2) + w] = packed;
+    }
+}

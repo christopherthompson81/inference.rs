@@ -3,7 +3,9 @@
 // gather:       out[l, i, r] = src[l, ids[(l * n + i) * right + r], r], ids laid out as out.
 // An id past src_dim reads row src_dim - 1.
 
-#ifdef B16
+#ifdef B64
+#define ELEM uvec2
+#elif defined(B16)
 #extension GL_EXT_shader_16bit_storage : require
 #define ELEM uint16_t
 #else

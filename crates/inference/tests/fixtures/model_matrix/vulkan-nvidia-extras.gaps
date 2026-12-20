@@ -25,18 +25,18 @@ lora_llama_gguf f16 widened:convert_f16,widen_f16
 control_vector_llama bf16 widened:convert_bf16
 control_vector_llama f16 widened:convert_f16,widen_f16
 mamba2 bf16 widened:convert_bf16
-mamba2 f16 widened:convert_f16,convert_half_f16,widen_f16
+mamba2 f16 widened:convert_f16,widen_f16
 falcon_mamba bf16 widened:convert_bf16
-falcon_mamba f16 widened:convert_f16,convert_half_f16,widen_f16
+falcon_mamba f16 widened:convert_f16,widen_f16
 jamba bf16 widened:convert_bf16
-jamba f16 widened:convert_f16,convert_half_f16,widen_f16
+jamba f16 widened:convert_f16,widen_f16
 granite_moe bf16 widened:convert_bf16
 granite_moe f16 widened:convert_f16,widen_f16
 olmoe bf16 widened:convert_bf16
 olmoe f16 widened:convert_f16,widen_f16
 inkling2 bf16 off widened:convert_bf16
-inkling2 f16 widened:convert_f16,convert_half_f16,widen_f16
+inkling2 f16 widened:convert_f16,widen_f16
 nemotron_omni bf16 widened:convert_bf16
-nemotron_omni f16 widened:convert_f16,convert_half_f16,widen_f16
+nemotron_omni f16 widened:convert_f16,widen_f16
 voxtral_realtime bf16 widened:convert_bf16
 voxtral_realtime f16 widened:convert_f16,widen_f16

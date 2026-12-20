@@ -4,13 +4,13 @@ trellis2_sparse_conv f16 widened:convert_f16,widen_f16
 trellis2_structure_dec bf16 widened:convert_bf16
 trellis2_structure_dec f16 widened:convert_f16,widen_f16
 trellis2_shape_flow bf16 widened:convert_bf16
-trellis2_shape_flow f16 widened:convert_f16,convert_half_f16,widen_f16
+trellis2_shape_flow f16 widened:convert_f16,widen_f16
 trellis2_shape_dec bf16 widened:convert_bf16
 trellis2_shape_dec f16 widened:convert_f16,widen_f16
 trellis2_shape_enc bf16 widened:convert_bf16
 trellis2_shape_enc f16 widened:convert_f16,widen_f16
 lato2_stack_full bf16 widened:convert_bf16
-lato2_stack_full f16 widened:convert_f16,convert_half_f16,widen_f16
+lato2_stack_full f16 widened:convert_f16,widen_f16
 lato2_stack_swin bf16 widened:convert_bf16
 lato2_stack_swin f16 widened:convert_f16,widen_f16
 splatting_ssim bf16 widened:convert_bf16

@@ -466,6 +466,7 @@ kernels! {
     to_u32: TO_U32, CONVERT_BINDINGS, CONVERT_PUSH_BYTES;
     convert_bf16: CONVERT_BF16, CONVERT_BINDINGS, CONVERT_BF16_PUSH_BYTES;
     convert_half_f16: CONVERT_BF16, CONVERT_BINDINGS, CONVERT_BF16_PUSH_BYTES, HALF_F16;
+    convert_i64: CONVERT_I64, CONVERT_BINDINGS, CONVERT_BF16_PUSH_BYTES;
     mul_mm_q8_0: MUL_MM_Q8_0, MATVECS_BINDINGS, MATMUL_Q_PUSH_BYTES;
     mul_mm_q5_0: MUL_MM_Q5_0, MATVECS_BINDINGS, MATMUL_Q_PUSH_BYTES;
     mul_mm_q4_0: MUL_MM_Q4_0, MATVECS_BINDINGS, MATMUL_Q_PUSH_BYTES;
@@ -504,21 +505,28 @@ kernels! {
     map_f16: MAP_BF16, MAP_BINDINGS, MAP_PUSH_BYTES, HALF_F16;
     copy_b32: COPY_B32, MAP_BINDINGS, MAP_PUSH_BYTES;
     copy_b16: COPY_B16, MAP_BINDINGS, MAP_PUSH_BYTES;
+    copy_b8: COPY_B8, MAP_BINDINGS, MAP_PUSH_BYTES;
     cmp_f32: CMP_F32, MAP_BINDINGS, MAP_PUSH_BYTES;
     cmp_bf16: CMP_BF16, MAP_BINDINGS, MAP_PUSH_BYTES;
     cmp_f16: CMP_BF16, MAP_BINDINGS, MAP_PUSH_BYTES, HALF_F16;
     cmp_u32: CMP_U32, MAP_BINDINGS, MAP_PUSH_BYTES;
+    cmp_i64: CMP_I64, MAP_BINDINGS, MAP_PUSH_BYTES;
     map_u32: MAP_U32, MAP_BINDINGS, MAP_PUSH_BYTES;
+    map_i64: MAP_I64, MAP_BINDINGS, MAP_PUSH_BYTES;
     where_b32: WHERE_B32, crate::map::WHERE_BINDINGS, crate::map::WHERE_PUSH_BYTES;
     where_b16: WHERE_B16, crate::map::WHERE_BINDINGS, crate::map::WHERE_PUSH_BYTES;
     rows_f32: ROWS_F32, ops::ROWS_BINDINGS, ops::ROWS_PUSH_BYTES;
     rows_bf16: ROWS_BF16, ops::ROWS_BINDINGS, ops::ROWS_PUSH_BYTES;
     rows_f16: ROWS_BF16, ops::ROWS_BINDINGS, ops::ROWS_PUSH_BYTES, HALF_F16;
+    rows_u32: ROWS_U32, ops::ROWS_U32_BINDINGS, ops::ROWS_U32_PUSH_BYTES;
+    nonzero_count: NONZERO_COUNT, ops::NONZERO_COUNT_BINDINGS, ops::NONZERO_COUNT_PUSH_BYTES;
+    nonzero_write: NONZERO_WRITE, ops::NONZERO_WRITE_BINDINGS, ops::NONZERO_WRITE_PUSH_BYTES;
     rms_norm_q8: RMS_NORM_Q8, ops::RMS_Q8_BINDINGS, ops::RMS_Q8_PUSH_BYTES;
     rms_norm_q8_bf16: RMS_NORM_Q8, ops::RMS_Q8_BINDINGS, ops::RMS_Q8_PUSH_BYTES, ACT_BF16;
     map_q8: MAP_Q8, crate::map::MAP_Q8_BINDINGS, MAP_PUSH_BYTES;
     index_b32: INDEX_B32, ops::BINDINGS, ops::INDEX_PUSH_BYTES;
     index_b16: INDEX_B16, ops::BINDINGS, ops::INDEX_PUSH_BYTES;
+    index_b64: INDEX_B64, ops::BINDINGS, ops::INDEX_PUSH_BYTES;
     asort_rows_f32: ASORT_ROWS, sort::SORT_ROWS_BINDINGS, sort::SORT_ROWS_PUSH_BYTES, 0;
     asort_rows_bf16: ASORT_ROWS, sort::SORT_ROWS_BINDINGS, sort::SORT_ROWS_PUSH_BYTES, 1;
     asort_rows_f16: ASORT_ROWS, sort::SORT_ROWS_BINDINGS, sort::SORT_ROWS_PUSH_BYTES, 2;
@@ -1221,6 +1229,15 @@ const CONVERT_TO_U8: usize = 5;
 const CONVERT_TO_NIBBLES: usize = 6;
 // E4M3 values a word, the unit the E4M3 conversions take
 pub const E4M3_WORD: usize = 4;
+
+/// A conversion involving signed 64-bit integers (`convert_i64.comp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum I64Convert {
+    ToU32 = 0,
+    ToF32 = 1,
+    FromF32 = 2,
+}
 
 impl CoopKernels {
     pub(crate) fn new(
@@ -2990,10 +3007,9 @@ impl Recorder<'_> {
     }
 
     /// `count` f32s at `src` cast to bytes as Rust's `as u8` casts (truncated, saturating) into `dst` from its start;
-    /// `count` a multiple of [`E4M3_WORD`].
+    /// `dst` holds at least `count.next_multiple_of(E4M3_WORD)` bytes.
     pub fn to_u8(&self, src: crate::At<'_>, count: usize, dst: &Arc<Buffer>) -> Result<()> {
-        if !count.is_multiple_of(E4M3_WORD) || src.0.len() / 4 < src.1 + count || dst.len() < count
-        {
+        if src.0.len() / 4 < src.1 + count || dst.len() < count.next_multiple_of(E4M3_WORD) {
             return Err(Error::Invalid(format!("a byte cast of {count} floats")));
         }
         if count == 0 {
@@ -3001,12 +3017,43 @@ impl Recorder<'_> {
         }
         self.convert_dispatch(
             src,
-            count / E4M3_WORD,
+            count.div_ceil(E4M3_WORD),
             dst,
             crate::Half::Bf16,
             CONVERT_TO_U8,
-            0,
+            count,
         )
+    }
+
+    /// `count` values at `src` converted according to `op` into `dst` from its start.
+    pub fn convert_i64(
+        &self,
+        src: crate::At<'_>,
+        count: usize,
+        dst: &Arc<Buffer>,
+        op: I64Convert,
+    ) -> Result<()> {
+        let (src_size, dst_size) = match op {
+            I64Convert::ToU32 | I64Convert::ToF32 => (8, 4),
+            I64Convert::FromF32 => (4, 8),
+        };
+        if src.0.len() / src_size < src.1 + count || dst.len() / dst_size < count {
+            return Err(Error::Invalid(format!("an i64 {op:?} of {count} values")));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let groups = count.div_ceil(CONVERT_THREADS);
+        let groups_x = crate::ops::grid_x(groups);
+        self.context.kernels.convert_i64.dispatch(
+            self,
+            &[src.0.buffer, dst.buffer],
+            &push_words(&[count, src.1, 0, op as usize, 0])?,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(src.0.clone());
+        self.retain(dst.clone());
+        Ok(())
     }
 
     /// `2 * count` f32s at `src` cast to bytes (as [`Self::to_u8`]) and packed a nibble each, byte i value i high and
