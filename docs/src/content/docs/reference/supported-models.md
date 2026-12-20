@@ -40,6 +40,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `PhiMoEForCausalLM` | Phi-3.5-MoE | <details><summary><code>microsoft/Phi-3.5-MoE-instruct</code></summary><code>inference run -m microsoft/Phi-3.5-MoE-instruct</code></details> |
 | `DeepseekV2ForCausalLM` | DeepSeek-V2 | <details><summary><code>deepseek-ai/DeepSeek-V2-Chat</code></summary><code>inference run -m deepseek-ai/DeepSeek-V2-Chat</code></details> |
 | `DeepseekV3ForCausalLM` | DeepSeek-V3, DeepSeek-R1 | <details><summary><code>deepseek-ai/DeepSeek-V3</code> (V3), <code>deepseek-ai/DeepSeek-R1</code> (R1)</summary><code>inference run -m deepseek-ai/DeepSeek-V3</code><br><code>inference run -m deepseek-ai/DeepSeek-R1</code></details> |
+| `DeepseekV32ForCausalLM` | DeepSeek-V3.2 | <details><summary><code>deepseek-ai/DeepSeek-V3.2-Exp</code></summary><code>inference run -m deepseek-ai/DeepSeek-V3.2-Exp</code></details> |
 | `Qwen3ForCausalLM` | Qwen3 | <details><summary><code>Qwen/Qwen3-4B</code></summary><code>inference run -m Qwen/Qwen3-4B</code></details> |
 | `Glm4ForCausalLM` | GLM-4 | <details><summary><code>zai-org/GLM-4-32B-0414</code></summary><code>inference run -m zai-org/GLM-4-32B-0414</code></details> |
 | `Glm4MoeLiteForCausalLM` | GLM-4.7-Flash | <details><summary><code>zai-org/GLM-4.7-Flash</code></summary><code>inference run -m zai-org/GLM-4.7-Flash</code></details> |

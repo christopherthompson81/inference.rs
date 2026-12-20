@@ -141,7 +141,13 @@ impl GroupedRouter {
                 // (n, topk_group)
                 let group_idx = group_scores.topk(cfg.topk_group)?.indices;
                 let score_mask = self.group_score_mask(&group_scores, &group_idx, n)?;
-                let tmp_scores = scores_for_choice.broadcast_mul(&score_mask)?;
+                // `e_score_correction_bias` can make `scores_for_choice` negative, so unselected
+                // groups must be masked with `-inf` rather than `0.0`.
+                let neg_inf = Tensor::new(f32::NEG_INFINITY, scores_for_choice.device())?
+                    .broadcast_as(scores_for_choice.shape())?;
+                let tmp_scores = score_mask
+                    .eq(0.0)?
+                    .where_cond(&neg_inf, &scores_for_choice)?;
                 let topk_idx = tmp_scores.topk(self.top_k)?.indices;
                 (scores.gather(&topk_idx, 1)?, topk_idx)
             }
@@ -188,5 +194,48 @@ impl GroupedRouter {
                 self.n_routed_experts / self.cfg.n_group,
             ))?
             .reshape((n, ()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use inference_quant::ShardedSafeTensors;
+    use inference_tensor::{DType, Device, Tensor};
+
+    use super::*;
+
+    #[test]
+    fn noaux_tc_negative_choice_scores_stay_in_selected_group() -> Result<()> {
+        // Group 0 has higher group sum (-0.2) than Group 1 (-1.8), but both experts in Group 0
+        // have negative choice scores (-0.1, -0.1). Masking unselected groups with `-inf` (not 0.0)
+        // ensures top-2 stays in Group 0 rather than picking masked-to-0 experts from Group 1.
+        let dev = Device::Cpu;
+        let bias = Tensor::from_vec(vec![-0.6f32, -0.6, -1.4, -1.4], (4,), &dev)?;
+        let tensors = HashMap::from([(CORRECTION_BIAS.to_string(), bias)]);
+        let vb = ShardedSafeTensors::wrap(tensors, DType::F32, dev.clone());
+        let router = GroupedRouter::load(
+            GroupedRouterConfig {
+                scoring: RouterScoring::Sigmoid,
+                method: RouterMethod::NoAuxTc,
+                n_group: 2,
+                topk_group: 1,
+                routed_scaling_factor: 1.0,
+                renorm: RouterRenorm::TopkProb {
+                    norm_topk_prob: true,
+                },
+            },
+            2,
+            &vb,
+            4,
+        )?;
+        // sigmoid(0) = 0.5 -> choice scores: [-0.1, -0.1, -0.9, -0.9]
+        let logits = Tensor::zeros((1, 4), DType::F32, &dev)?;
+        let (idx, _) = router.route(&logits)?;
+        let mut chosen = idx.to_vec2::<u32>()?[0].clone();
+        chosen.sort_unstable();
+        assert_eq!(chosen, vec![0, 1]);
+        Ok(())
     }
 }

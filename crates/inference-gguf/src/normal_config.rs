@@ -108,6 +108,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_deepseek_v3,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::DeepSeekV32,
+        build: build_deepseek_v32,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Qwen3,
         build: build_qwen3,
     },
@@ -1586,6 +1590,62 @@ fn build_deepseek_v2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> 
 
 fn build_deepseek_v3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     build_deepseek(metadata, true)
+}
+
+fn build_deepseek_v32(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let mut config = deepseek_core_json(metadata, true)?;
+    let gating = metadata.expert_gating()?.unwrap_or(ExpertGating::Sigmoid);
+    let group_count = metadata.optional_usize("expert_group_count")?.unwrap_or(1);
+    let has_router_bias = metadata.has_tensor_marker(".exp_probs_b");
+    let topk_method = if gating == ExpertGating::Sigmoid && has_router_bias {
+        "noaux_tc"
+    } else if group_count > 1 {
+        "group_limited_greedy"
+    } else {
+        "greedy"
+    };
+    config.insert(
+        "n_shared_experts".into(),
+        json!(metadata.required_usize("expert_shared_count")?),
+    );
+    config.insert(
+        "n_routed_experts".into(),
+        json!(metadata.required_usize("expert_count")?),
+    );
+    config.insert(
+        "num_experts_per_tok".into(),
+        json!(metadata.required_usize("expert_used_count")?),
+    );
+    config.insert("topk_method".into(), json!(topk_method));
+    config.insert(
+        "scoring_func".into(),
+        json!(if gating == ExpertGating::Sigmoid {
+            "sigmoid"
+        } else {
+            "softmax"
+        }),
+    );
+    config.insert(
+        "norm_topk_prob".into(),
+        json!(
+            metadata
+                .optional_bool("expert_weights_norm")?
+                .unwrap_or(true)
+        ),
+    );
+    config.insert(
+        "index_n_heads".into(),
+        json!(metadata.required_usize("attention.indexer.head_count")?),
+    );
+    config.insert(
+        "index_head_dim".into(),
+        json!(metadata.required_usize("attention.indexer.key_length")?),
+    );
+    config.insert(
+        "index_topk".into(),
+        json!(metadata.required_usize("attention.indexer.top_k")?),
+    );
+    Ok(JsonValue::Object(config))
 }
 
 fn build_qwen3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
@@ -4026,6 +4086,7 @@ mod tests {
                 | NormalLoaderType::Phi3_5MoE
                 | NormalLoaderType::DeepSeekV2
                 | NormalLoaderType::DeepSeekV3
+                | NormalLoaderType::DeepSeekV32
                 | NormalLoaderType::KimiLinear
                 | NormalLoaderType::GLM4MoeLite
                 | NormalLoaderType::GLM4Moe
@@ -4139,6 +4200,7 @@ mod tests {
             loader,
             NormalLoaderType::DeepSeekV2
                 | NormalLoaderType::DeepSeekV3
+                | NormalLoaderType::DeepSeekV32
                 | NormalLoaderType::GLM4MoeLite
                 | NormalLoaderType::KimiLinear
         ) {
@@ -4157,6 +4219,32 @@ mod tests {
                     .into_iter()
                     .map(str::to_string),
             );
+            if matches!(loader, NormalLoaderType::DeepSeekV32) {
+                insert_u32(
+                    &mut metadata,
+                    architecture,
+                    "attention.indexer.head_count",
+                    4,
+                );
+                insert_u32(
+                    &mut metadata,
+                    architecture,
+                    "attention.indexer.key_length",
+                    32,
+                );
+                insert_u32(&mut metadata, architecture, "attention.indexer.top_k", 16);
+                tensors.extend(
+                    [
+                        "blk.0.indexer_k_norm.weight",
+                        "blk.0.indexer_k_norm.bias",
+                        "blk.0.indexer_proj.weight",
+                        "blk.0.indexer_attn_k.weight",
+                        "blk.0.indexer_attn_q_b.weight",
+                    ]
+                    .into_iter()
+                    .map(str::to_string),
+                );
+            }
         }
 
         if matches!(
@@ -4417,7 +4505,9 @@ mod tests {
             NormalLoaderType::Phi3_5MoE => {
                 assert_deserializes(loader, config, models::phi3_5_moe::Config::from_json)
             }
-            NormalLoaderType::DeepSeekV2 | NormalLoaderType::DeepSeekV3 => {
+            NormalLoaderType::DeepSeekV2
+            | NormalLoaderType::DeepSeekV3
+            | NormalLoaderType::DeepSeekV32 => {
                 assert_deserializes(loader, config, models::deepseek::DeepSeekConfig::from_json)
             }
             NormalLoaderType::Qwen3 => {

@@ -111,6 +111,7 @@ inference_nn::boxed_loaders!(
     NormalModelLoader:
     DeepSeekV2Loader,
     DeepSeekV3Loader,
+    DeepSeekV32Loader,
     Ernie4_5Loader,
     Ernie4_5MoeLoader,
     ExaoneLoader,

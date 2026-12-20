@@ -540,7 +540,8 @@ impl CacheEngine {
                 cache_config.layer_type(layer_idx),
                 PagedCacheType::Quant { .. } | PagedCacheType::Nvfp4
             );
-            let hnd = device.is_vulkan() && (unattended_auxiliary || quantized)
+            let hnd = (device.is_vulkan() || device.is_cuda()) && unattended_auxiliary
+                || device.is_vulkan() && quantized
                 || device.is_cpu() && quantized;
             let kv_cache_layout = if hnd {
                 KvCacheLayout::FlashInferHnd

@@ -9,6 +9,7 @@ use inference_tensor::{D, DType, Device, Module, Result, Tensor};
 use super::{FamilyAttention, FamilyConfig, LayerCtx};
 use crate::attention::{AttentionMask, SdpaParams};
 use crate::decoder::LayerAttention;
+use crate::dsa::{DsaConfig, DsaIndexer};
 use crate::kv_cache::KvCache;
 use crate::layers::{
     DeepSeekV2RopeConfig, DeepSeekV2RopeScaling, DeepSeekV2RotaryEmbedding, RmsNorm, Sdpa,
@@ -38,6 +39,7 @@ pub struct MlaConfig {
     pub softmax_scale: f32,
     pub rope_theta: f32,
     pub rope_scaling: Option<DeepSeekV2RopeScaling>,
+    pub dsa: Option<DsaConfig>,
     // names the model in load errors
     pub label: &'static str,
 }
@@ -81,15 +83,19 @@ enum QProj {
 }
 
 impl QProj {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+    fn forward_with_latent(&self, xs: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
         match self {
-            Self::Lora { a, norm, b } => b.forward(&norm.forward(&a.forward(xs)?)?),
-            Self::Plain(lin) => lin.forward(xs),
+            Self::Lora { a, norm, b } => {
+                let q_resid = norm.forward(&a.forward(xs)?)?;
+                let q = b.forward(&q_resid)?;
+                Ok((q, Some(q_resid)))
+            }
+            Self::Plain(lin) => Ok((lin.forward(xs)?, None)),
         }
     }
 }
 
-/// Multi-head latent attention (DeepSeek-V2/V3, GLM4-MoE-Lite).
+/// Multi-head latent attention (DeepSeek-V2/V3/V3.2, GLM4-MoE-Lite).
 pub struct MlaAttention {
     q: QProj,
     kv_a_proj_with_mqa: Arc<dyn QuantMethod>,
@@ -98,6 +104,8 @@ pub struct MlaAttention {
     o_proj: Arc<dyn QuantMethod>,
     // none for Kimi's MLA, whose rope part of the key carries no positions
     rotary_emb: Option<Arc<DeepSeekV2RotaryEmbedding>>,
+    indexer: Option<DsaIndexer>,
+    num_layers: usize,
     dims: MlaDims,
     q_head_dim: usize,
     paged_attn: Option<PagedAttention>,
@@ -121,7 +129,7 @@ impl LayerAttention for MlaAttention {
         };
         let (bs, seq_len, _) = xs.dims3()?;
 
-        let mut q = self.q.forward(xs)?;
+        let (mut q, q_resid) = self.q.forward_with_latent(xs)?;
         q = q
             .reshape((bs, seq_len, self.num_attention_heads, self.q_head_dim))?
             .transpose(1, 2)?;
@@ -145,22 +153,143 @@ impl LayerAttention for MlaAttention {
 
         let ckv = self.kv_a_layernorm.forward(&compressed_kv)?;
 
-        if let Some(rotary_emb) = &self.rotary_emb {
-            let rope_positions = ctx
-                .text_positions(q_pe.device(), q_pe.dim(2)?)?
-                .ok_or_else(|| inference_tensor::Error::msg("missing RoPE positions"))?;
-            (q_pe, k_pe) = rotary_emb.forward(&q_pe, &k_pe, rope_positions)?;
+        let rope_positions = if self.rotary_emb.is_some() {
+            Some(
+                ctx.text_positions(q_pe.device(), q_pe.dim(2)?)?
+                    .ok_or_else(|| inference_tensor::Error::msg("missing RoPE positions"))?
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        if let (Some(rotary_emb), Some(positions)) = (&self.rotary_emb, &rope_positions) {
+            (q_pe, k_pe) = rotary_emb.forward(&q_pe, &k_pe, positions)?;
         }
-        let metadata = ctx.paged_layer(layer_idx);
 
-        let use_mla_decode = should_use_mla_decode(
-            attention_mask,
-            seq_len,
-            self.paged_attn.is_some(),
-            q_nope.device(),
+        let dsa_step = if let Some(indexer) = &self.indexer {
+            let q_resid = q_resid
+                .as_ref()
+                .ok_or_else(|| inference_tensor::Error::msg("DSA indexer requires q_lora_rank"))?;
+            Some(indexer.project_and_rotate(
+                xs,
+                q_resid,
+                self.rotary_emb.as_deref(),
+                rope_positions.as_ref(),
+            )?)
+        } else {
+            None
+        };
+
+        let metadata = ctx.paged_layer(layer_idx);
+        let aux_metadata = self
+            .indexer
+            .as_ref()
+            .and_then(|_| ctx.paged_layer(self.num_layers + layer_idx));
+
+        // Paged DSA: always persist the indexer keys in the auxiliary paged layer, then either
+        // fall through to the dense fast path (when every sequence fits inside index_topk) or
+        // run gathered sparse attention over only the top-k keys.
+        if let (
+            Some(indexer),
+            Some(step),
+            Some(paged_attn),
+            Some(((key_cache, value_cache), input_metadata)),
+            Some(((aux_key_cache, aux_value_cache), _)),
+        ) = (
+            &self.indexer,
+            &dsa_step,
+            &self.paged_attn,
             &metadata,
-            &self.kv_b_proj,
-        );
+            &aux_metadata,
+        ) {
+            indexer.write_paged_keys(
+                &step.k,
+                aux_key_cache,
+                aux_value_cache,
+                paged_attn,
+                input_metadata,
+            )?;
+            let batch = DsaIndexer::paged_batch_layout(
+                bs,
+                seq_len,
+                ctx.seqlen_offsets(),
+                xs.device(),
+                input_metadata,
+            )?;
+            if batch.max_total_len() > indexer.cfg().index_topk {
+                let use_mla_cache = should_use_mla_cache(true, q_nope.device(), &self.kv_b_proj);
+                let attn_out = if use_mla_cache {
+                    indexer.sparse_mla_paged_forward(
+                        &q_nope,
+                        &q_pe,
+                        &ckv,
+                        &k_pe,
+                        step,
+                        key_cache,
+                        value_cache,
+                        aux_key_cache,
+                        aux_value_cache,
+                        input_metadata,
+                        &batch,
+                        &self.mla_weights,
+                        &self.kv_b_proj,
+                        self.dims.qk_nope_head_dim,
+                        self.dims.v_head_dim,
+                        self.sdpa_params.softmax_scale,
+                    )?
+                } else {
+                    let (k_nope, v) = self.kv_b_proj.expanded_kv(
+                        &ckv,
+                        self.num_attention_heads,
+                        self.dims.qk_nope_head_dim,
+                        self.dims.v_head_dim,
+                    )?;
+                    let q = Tensor::cat(&[&q_nope, &q_pe], D::Minus1)?.contiguous()?;
+                    let k = Tensor::cat(
+                        &[&k_nope, &k_pe.repeat((1, self.num_attention_heads, 1, 1))?],
+                        D::Minus1,
+                    )?
+                    .contiguous()?;
+                    let v_padded = v
+                        .pad_with_zeros(D::Minus1, 0, self.q_head_dim - self.dims.v_head_dim)?
+                        .contiguous()?;
+                    let slots = input_metadata
+                        .slot_mappings
+                        .get(&q.device().location())
+                        .ok_or_else(|| {
+                            inference_tensor::Error::msg("DSA KV write missing slot_mapping")
+                        })?;
+                    paged_attn.write_rows(&k, &v_padded, key_cache, value_cache, slots)?;
+                    indexer.sparse_standard_paged_forward(
+                        &q,
+                        &k,
+                        &v,
+                        step,
+                        key_cache,
+                        value_cache,
+                        aux_key_cache,
+                        aux_value_cache,
+                        &batch,
+                        self.dims.v_head_dim,
+                        self.sdpa_params.softmax_scale,
+                    )?
+                };
+                let attn_out = attn_out.transpose(1, 2)?.reshape((bs, seq_len, ()))?;
+                return self.o_proj.forward(&attn_out);
+            }
+        }
+
+        // FlashInfer's MLA decode kernel is compiled specifically for (kv_lora_rank=512, kpe=64).
+        let use_mla_decode = self.dims.kv_lora_rank == 512
+            && self.dims.qk_rope_head_dim == 64
+            && should_use_mla_decode(
+                attention_mask,
+                seq_len,
+                self.paged_attn.is_some(),
+                q_nope.device(),
+                &metadata,
+                &self.kv_b_proj,
+            );
 
         let mut attn_out = if use_mla_decode {
             mla_decode_forward(
@@ -272,39 +401,68 @@ impl LayerAttention for MlaAttention {
                         None => {
                             // If we don't have metadata, we are most likely generating an imatrix so we don't want to populate that.
                             // Generating the dummy metadata with the assumption that we are not generating text (only processing prompts).
-                            let input_metadata = PagedAttentionInputMetadata::dummy(q.device())?;
-                            // Sanity check.
-                            assert!(!attention_mask.is_none());
-                            let v = v
-                                .pad_with_zeros(
-                                    D::Minus1,
-                                    0,
-                                    self.q_head_dim - self.dims.v_head_dim,
-                                )?
-                                .contiguous()?;
-                            paged_attn
-                                .forward(
+                            let sparse_mask = match (&self.indexer, &dsa_step) {
+                                (Some(indexer), Some(step)) => {
+                                    indexer.uncached_mask(step, q.dtype())?
+                                }
+                                _ => None,
+                            };
+                            if let Some(mask) = sparse_mask {
+                                Sdpa.run_attention(
                                     &q,
                                     &k,
                                     &v,
-                                    attention_mask,
-                                    None,
-                                    None,
-                                    &input_metadata,
-                                    &self.sdpa_params,
+                                    &AttentionMask::Custom(mask),
                                     Some(ctx.flash_params()),
+                                    &self.sdpa_params,
                                 )?
-                                .narrow(D::Minus1, 0, self.dims.v_head_dim)?
+                            } else {
+                                let input_metadata =
+                                    PagedAttentionInputMetadata::dummy(q.device())?;
+                                // Sanity check.
+                                assert!(!attention_mask.is_none());
+                                let v = v
+                                    .pad_with_zeros(
+                                        D::Minus1,
+                                        0,
+                                        self.q_head_dim - self.dims.v_head_dim,
+                                    )?
+                                    .contiguous()?;
+                                paged_attn
+                                    .forward(
+                                        &q,
+                                        &k,
+                                        &v,
+                                        attention_mask,
+                                        None,
+                                        None,
+                                        &input_metadata,
+                                        &self.sdpa_params,
+                                        Some(ctx.flash_params()),
+                                    )?
+                                    .narrow(D::Minus1, 0, self.dims.v_head_dim)?
+                            }
                         }
                     },
                     None => {
+                        let prev_len = kv_cache.current_seq_len();
+                        let sparse_mask = match (&self.indexer, &dsa_step) {
+                            (Some(indexer), Some(step)) => {
+                                indexer.update_non_paged_and_mask(step, prev_len, q.dtype())?
+                            }
+                            _ => None,
+                        };
                         (k, v) = kv_cache.append(&k, &v)?;
+                        let effective_mask = match sparse_mask {
+                            Some(mask) => AttentionMask::Custom(mask),
+                            None => attention_mask.clone(),
+                        };
 
                         Sdpa.run_attention(
                             &q,
                             &k,
                             &v,
-                            attention_mask,
+                            &effective_mask,
                             Some(ctx.flash_params()),
                             &self.sdpa_params,
                         )?
@@ -327,10 +485,17 @@ impl LayerAttention for MlaAttention {
         self.o_proj.forward(&attn_out)
     }
 
+    fn supports_packed_prefill(&self) -> bool {
+        self.indexer.is_none()
+    }
+
     fn add_residual(&self, uvb: &UnVarBuilder) {
         uvb.pp("kv_a_layernorm").add(&self.kv_a_layernorm);
         if let QProj::Lora { norm, .. } = &self.q {
             uvb.pp("q_a_layernorm").add(norm);
+        }
+        if let Some(indexer) = &self.indexer {
+            indexer.add_residual(&uvb.pp("indexer"));
         }
     }
 
@@ -351,6 +516,9 @@ impl LayerAttention for MlaAttention {
             uvb.pp("v_b_proj").add(value);
         }
         uvb.pp("o_proj").add(&self.o_proj);
+        if let Some(indexer) = &self.indexer {
+            indexer.add_projections(&uvb.pp("indexer"));
+        }
     }
 }
 
@@ -393,6 +561,14 @@ impl FamilyAttention for MlaAttention {
         world_size: usize,
     ) -> ModelConfigMetadata {
         Self::metadata(cfg, attention_mechanism, real_device, world_size)
+    }
+
+    fn auxiliary_paged_layers(
+        cfg: &FamilyConfig<MlaConfig>,
+    ) -> Option<crate::paged_attention::AuxiliaryPagedLayers> {
+        cfg.attn
+            .dsa
+            .map(|dsa| dsa.auxiliary_paged_layers(cfg.num_hidden_layers))
     }
 }
 
@@ -521,6 +697,28 @@ impl MlaAttention {
             mapper.set_device(layer_idx, vb.pp("o_proj"), loading_isq),
         )?;
 
+        let indexer = match mla.dsa {
+            Some(dsa) => {
+                let q_lora_rank = mla.q_lora_rank.ok_or_else(|| {
+                    inference_tensor::Error::msg(format!(
+                        "{}: DSA indexer requires q_lora_rank",
+                        mla.label
+                    ))
+                })?;
+                let vb_idx = vb.pp("indexer");
+                Some(DsaIndexer::load(
+                    cfg.hidden_size,
+                    q_lora_rank,
+                    cfg.max_position_embeddings,
+                    dsa,
+                    &cfg.quantization_config,
+                    mapper.set_device(layer_idx, vb_idx.clone(), loading_isq),
+                    mapper.set_device(layer_idx, vb_idx, false),
+                )?)
+            }
+            None => None,
+        };
+
         let mla_weights = MlaWeights::new(
             paged_attn.is_some(),
             mapper.device_for(layer_idx, loading_isq),
@@ -533,6 +731,8 @@ impl MlaAttention {
             kv_b_proj,
             o_proj,
             rotary_emb,
+            indexer,
+            num_layers: cfg.num_hidden_layers,
             dims: MlaDims {
                 kv_lora_rank: mla.kv_lora_rank,
                 qk_nope_head_dim: mla.qk_nope_head_dim,

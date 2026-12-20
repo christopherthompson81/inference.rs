@@ -624,6 +624,9 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         | "YoutuVLForConditionalGeneration" => {
             Some(Architecture::Deepseek(deepseek::DeepseekFamily::DeepSeek2))
         }
+        "DeepseekV32ForCausalLM" => {
+            Some(Architecture::Deepseek(deepseek::DeepseekFamily::DeepSeek32))
+        }
         "DeepseekOCRForCausalLM" | "DeepseekOCR2ForCausalLM" | "UnlimitedOCRForCausalLM" => Some(
             Architecture::Deepseek(deepseek::DeepseekFamily::DeepSeek2Ocr),
         ),

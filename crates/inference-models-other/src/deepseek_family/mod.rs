@@ -113,6 +113,12 @@ pub trait FamilyAttention: LayerAttention + Sized {
         real_device: &Device,
         world_size: usize,
     ) -> ModelConfigMetadata;
+
+    fn auxiliary_paged_layers(
+        _cfg: &FamilyConfig<Self::Config>,
+    ) -> Option<crate::paged_attention::AuxiliaryPagedLayers> {
+        None
+    }
 }
 
 struct Expert {
@@ -465,14 +471,18 @@ pub fn new_family_model<T: FamilyAttention>(
     )?;
     let world_size = stack.mapper.get_comm_for(0)?.world_size();
     let metadata = T::model_metadata(cfg, &attention_mechanism, &stack.device, world_size);
-    CausalLm::with_stack(
+    let mut model = CausalLm::with_stack(
         stack,
         shape,
         vb.pp("lm_head"),
         loading_isq,
         cfg.max_position_embeddings,
         metadata,
-    )
+    )?;
+    if let Some(aux) = T::auxiliary_paged_layers(cfg) {
+        model = model.with_auxiliary_paged_layers(aux);
+    }
+    Ok(model)
 }
 
 /// A `moe_layer_freq` of 0 would make no layer past the first a MoE layer and divide by zero in the sizing.

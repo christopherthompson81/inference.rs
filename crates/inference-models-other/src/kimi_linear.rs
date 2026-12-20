@@ -173,6 +173,7 @@ impl Config {
                 softmax_scale: mla_softmax_scale(q_head_dim, None),
                 rope_theta: self.rope_theta,
                 rope_scaling: None,
+                dsa: None,
                 label: "Kimi-Linear",
             },
         }

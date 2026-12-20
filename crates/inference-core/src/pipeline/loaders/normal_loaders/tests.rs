@@ -346,6 +346,18 @@ fn native_gguf_adapter_isq_namespace_matrix() -> Result<()> {
             ],
         },
         NativeIsqNamespaceCase {
+            name: "DeepSeek V3.2",
+            loader: Box::new(DeepSeekV32Loader),
+            config: &deepseek_config,
+            paths: &[
+                "model.layers.0.self_attn.v_b_proj.weight",
+                "model.layers.0.self_attn.indexer.wq_b.weight",
+                "model.layers.0.self_attn.indexer.wk.weight",
+                "model.layers.0.self_attn.indexer.weights_proj.weight",
+                "model.layers.0.mlp.experts.gate_proj.weight",
+            ],
+        },
+        NativeIsqNamespaceCase {
             name: "Qwen3",
             loader: Box::new(Qwen3Loader),
             config: "",
@@ -586,6 +598,13 @@ fn normal_moe_loaders_match_canonical_expert_stacks() -> Result<()> {
             projections: FUSED_EXPERT_PROJECTIONS,
         },
         ExpertIsqCase {
+            name: "DeepSeekV32Loader",
+            loader: Box::new(DeepSeekV32Loader),
+            config: &deepseek_config,
+            prefix: "model.layers.0.mlp.experts",
+            projections: FUSED_EXPERT_PROJECTIONS,
+        },
+        ExpertIsqCase {
             name: "HunYuanMoEV1Loader",
             loader: Box::new(HunYuanMoEV1Loader),
             config: "",
@@ -719,6 +738,11 @@ fn native_gguf_isq_predicates_match_model_linear_sites() -> Result<()> {
             deepseek_config.as_str(),
         ),
         (
+            "DeepSeekV32Loader",
+            &DeepSeekV32Loader as &dyn IsqModelLoader,
+            deepseek_config.as_str(),
+        ),
+        (
             "GLM4MoeLiteLoader",
             &GLM4MoeLiteLoader as &dyn IsqModelLoader,
             glm4_config.as_str(),
@@ -809,6 +833,10 @@ fn native_gguf_moqe_predicates_exclude_the_shared_trunk() -> Result<()> {
         ("DeepSeekV2Loader", &DeepSeekV2Loader as &dyn IsqModelLoader),
         ("DeepSeekV3Loader", &DeepSeekV3Loader as &dyn IsqModelLoader),
         (
+            "DeepSeekV32Loader",
+            &DeepSeekV32Loader as &dyn IsqModelLoader,
+        ),
+        (
             "HunYuanMoEV1Loader",
             &HunYuanMoEV1Loader as &dyn IsqModelLoader,
         ),
@@ -894,7 +922,7 @@ fn native_gguf_moqe_predicates_exclude_the_shared_trunk() -> Result<()> {
 
 #[test]
 fn concrete_normal_loaders_scope_promoted_isq_tensors() {
-    let loaders: [(&str, &dyn IsqModelLoader); 29] = [
+    let loaders: [(&str, &dyn IsqModelLoader); 30] = [
         ("MistralLoader", &MistralLoader),
         ("GemmaLoader", &GemmaLoader),
         ("LlamaLoader", &LlamaLoader),
@@ -910,6 +938,7 @@ fn concrete_normal_loaders_scope_promoted_isq_tensors() {
         ("Phi3_5MoELoader", &Phi3_5MoELoader),
         ("DeepSeekV2Loader", &DeepSeekV2Loader),
         ("DeepSeekV3Loader", &DeepSeekV3Loader),
+        ("DeepSeekV32Loader", &DeepSeekV32Loader),
         ("Qwen3Loader", &Qwen3Loader),
         ("HunYuanDenseV1Loader", &HunYuanDenseV1Loader),
         ("HunYuanMoEV1Loader", &HunYuanMoEV1Loader),
