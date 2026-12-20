@@ -154,6 +154,32 @@ const GEMMA2_DEFAULTS: &[(&str, DefaultValue)] = &[
 
 const OLMOE_DEFAULTS: &[(&str, DefaultValue)] = &[("rms_norm_eps", DefaultValue::Float(1e-5))];
 
+const LLAMA4_DEFAULTS: &[(&str, DefaultValue)] = &[
+    ("vocab_size", DefaultValue::Count(202_048)),
+    ("hidden_size", DefaultValue::Count(5120)),
+    ("intermediate_size", DefaultValue::Count(8192)),
+    ("intermediate_size_mlp", DefaultValue::Count(16_384)),
+    ("num_attention_heads", DefaultValue::Count(40)),
+    ("num_key_value_heads", DefaultValue::Count(8)),
+    ("head_dim", DefaultValue::Count(128)),
+    ("max_position_embeddings", DefaultValue::Count(131_072)),
+    ("rms_norm_eps", DefaultValue::Float(1e-5)),
+    ("rope_theta", DefaultValue::Float(500_000.0)),
+    ("num_local_experts", DefaultValue::Count(16)),
+    ("num_experts_per_tok", DefaultValue::Count(1)),
+    ("interleave_moe_layer_step", DefaultValue::Count(1)),
+];
+
+const QWEN3_ASR_CHAT_TEMPLATE: &str = "\
+{%- for message in messages -%}\n\
+{{- '<|im_start|>' + message.role + '\\n' -}}\n\
+{%- if message.role == 'assistant' and message.reasoning_content is defined and message.reasoning_content -%}\n\
+{{- message.reasoning_content + '<asr_text>' -}}\n\
+{%- endif -%}\n\
+{{- message.content + '<|im_end|>\\n' -}}\n\
+{%- endfor -%}\n\
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}\n";
+
 const ROOT_TENSORS: [(&str, &str); 4] = [
     ("model.embed_tokens.weight", "token_embd.weight"),
     ("model.norm.weight", "output_norm.weight"),
@@ -161,7 +187,7 @@ const ROOT_TENSORS: [(&str, &str); 4] = [
     ("lm_head.weight", "output.weight"),
 ];
 
-const BLOCK_TENSORS: [(&str, &str); 31] = [
+const BLOCK_TENSORS: [(&str, &str); 39] = [
     ("input_layernorm.weight", "attn_norm.weight"),
     ("input_layernorm.bias", "attn_norm.bias"),
     ("post_attention_layernorm.weight", "ffn_norm.weight"),
@@ -174,6 +200,7 @@ const BLOCK_TENSORS: [(&str, &str); 31] = [
     ("self_attn.v_proj.bias", "attn_v.bias"),
     ("self_attn.o_proj.weight", "attn_output.weight"),
     ("self_attn.o_proj.bias", "attn_output.bias"),
+    ("self_attn.gate_proj.weight", "attn_gate.weight"),
     ("self_attn.q_norm.weight", "attn_q_norm.weight"),
     ("self_attn.k_norm.weight", "attn_k_norm.weight"),
     ("mlp.gate_proj.weight", "ffn_gate.weight"),
@@ -182,6 +209,22 @@ const BLOCK_TENSORS: [(&str, &str); 31] = [
     ("mlp.up_proj.bias", "ffn_up.bias"),
     ("mlp.down_proj.weight", "ffn_down.weight"),
     ("mlp.down_proj.bias", "ffn_down.bias"),
+    ("feed_forward.gate_proj.weight", "ffn_gate.weight"),
+    ("feed_forward.up_proj.weight", "ffn_up.weight"),
+    ("feed_forward.down_proj.weight", "ffn_down.weight"),
+    ("feed_forward.router.weight", "ffn_gate_inp.weight"),
+    (
+        "feed_forward.shared_expert.gate_proj.weight",
+        "ffn_gate_shexp.weight",
+    ),
+    (
+        "feed_forward.shared_expert.up_proj.weight",
+        "ffn_up_shexp.weight",
+    ),
+    (
+        "feed_forward.shared_expert.down_proj.weight",
+        "ffn_down_shexp.weight",
+    ),
     ("mlp.c_fc.weight", "ffn_up.weight"),
     ("mlp.c_fc.bias", "ffn_up.bias"),
     ("mlp.c_proj.weight", "ffn_down.weight"),
@@ -218,12 +261,19 @@ const QWEN_EXPERTS: [(&str, &str); 3] = [
 #[derive(Clone, Copy)]
 pub(super) enum TextFamily {
     Llama,
+    Llama4,
+    MuseGlimmer,
     Mistral3,
     SmolLm3,
     Qwen2,
+    Qwen2Vl,
     Qwen2Moe,
     Qwen3,
+    Qwen3Vl,
+    Qwen3Asr,
     Qwen3Moe,
+    Qwen3VlMoe,
+    Qwen3OmniMoe,
     Gemma,
     Gemma2,
     Starcoder2,
@@ -237,12 +287,17 @@ impl TextFamily {
     fn gguf_arch(self) -> &'static str {
         match self {
             Self::Llama => "llama",
+            Self::Llama4 => "llama4",
+            Self::MuseGlimmer => "muse-glimmer",
             Self::Mistral3 => "mistral3",
             Self::SmolLm3 => "smollm3",
             Self::Qwen2 => "qwen2",
+            Self::Qwen2Vl => "qwen2vl",
             Self::Qwen2Moe => "qwen2moe",
             Self::Qwen3 => "qwen3",
+            Self::Qwen3Vl | Self::Qwen3Asr => "qwen3vl",
             Self::Qwen3Moe => "qwen3moe",
+            Self::Qwen3VlMoe | Self::Qwen3OmniMoe => "qwen3vlmoe",
             Self::Gemma => "gemma",
             Self::Gemma2 => "gemma2",
             Self::Starcoder2 => "starcoder2",
@@ -258,7 +313,14 @@ impl TextFamily {
     }
 
     fn is_qwen_moe(self) -> bool {
-        matches!(self, Self::Qwen2Moe | Self::Qwen3Moe | Self::Olmoe)
+        matches!(
+            self,
+            Self::Qwen2Moe | Self::Qwen3Moe | Self::Qwen3VlMoe | Self::Qwen3OmniMoe | Self::Olmoe
+        )
+    }
+
+    fn is_qwen3_vl_moe(self) -> bool {
+        matches!(self, Self::Qwen3VlMoe | Self::Qwen3OmniMoe)
     }
 
     fn is_gemma(self) -> bool {
@@ -266,9 +328,23 @@ impl TextFamily {
     }
 }
 
+pub(super) fn sub_text_config(raw: &Json) -> Option<&Json> {
+    raw.get("text_config")
+        .filter(|v| v.is_object())
+        .or_else(|| raw.get("llm_config").filter(|v| v.is_object()))
+        .or_else(|| raw.get("lm_config").filter(|v| v.is_object()))
+        .or_else(|| {
+            raw.get("thinker_config")
+                .and_then(|t| t.get("text_config"))
+                .filter(|v| v.is_object())
+        })
+        .or_else(|| raw.get("language_config").filter(|v| v.is_object()))
+        .or_else(|| raw.get("lfm").filter(|v| v.is_object()))
+}
+
 pub(super) fn flatten_text_config(raw: &Json) -> Json {
     let mut config = raw.clone();
-    if let Some(text) = config.get("text_config").cloned()
+    if let Some(text) = sub_text_config(raw).cloned()
         && let (Json::Object(map), Json::Object(text)) = (&mut config, text)
     {
         map.extend(text);
@@ -285,26 +361,49 @@ pub(super) fn hf_class(config: &Json) -> Option<&str> {
 }
 
 fn build_hparams(checkpoint: &Checkpoint, family: TextFamily) -> Result<Hparams> {
-    let config = flatten_text_config(&checkpoint.config);
+    let mut config = flatten_text_config(&checkpoint.config);
+    let orig_class = hf_class(&checkpoint.config).unwrap_or_default().to_string();
     let class = hf_class(&config).unwrap_or_default().to_string();
+    if matches!(family, TextFamily::Llama4)
+        && let Json::Object(map) = &mut config
+    {
+        // Llama4TextConfig stores expert FFN as `intermediate_size` and dense MLP as `intermediate_size_mlp`.
+        let moe = map
+            .get("intermediate_size")
+            .cloned()
+            .unwrap_or_else(|| Json::from(8192u64));
+        let mlp = map
+            .get("intermediate_size_mlp")
+            .cloned()
+            .unwrap_or_else(|| Json::from(16_384u64));
+        map.insert("intermediate_size_moe".to_string(), moe);
+        map.insert("intermediate_size".to_string(), mlp);
+    }
     let defaults = match family {
         TextFamily::Llama => match class.as_str() {
             "MistralForCausalLM" => MISTRAL_DEFAULTS,
             "MixtralForCausalLM" => MIXTRAL_DEFAULTS,
             _ => LLAMA_DEFAULTS,
         },
+        TextFamily::Llama4 => LLAMA4_DEFAULTS,
+        TextFamily::MuseGlimmer => &[],
         TextFamily::Mistral3 => MISTRAL_DEFAULTS,
         TextFamily::SmolLm3 => SMOLLM3_DEFAULTS,
-        TextFamily::Qwen2 => QWEN2_DEFAULTS,
+        TextFamily::Qwen2 | TextFamily::Qwen2Vl => QWEN2_DEFAULTS,
         TextFamily::Qwen2Moe => QWEN2_MOE_DEFAULTS,
-        TextFamily::Qwen3 => QWEN3_DEFAULTS,
-        TextFamily::Qwen3Moe => QWEN3_MOE_DEFAULTS,
+        TextFamily::Qwen3 | TextFamily::Qwen3Vl | TextFamily::Qwen3Asr => QWEN3_DEFAULTS,
+        TextFamily::Qwen3Moe | TextFamily::Qwen3VlMoe | TextFamily::Qwen3OmniMoe => {
+            QWEN3_MOE_DEFAULTS
+        }
         TextFamily::Gemma => GEMMA_DEFAULTS,
         TextFamily::Gemma2 => GEMMA2_DEFAULTS,
         TextFamily::Olmoe => OLMOE_DEFAULTS,
         TextFamily::Starcoder2 | TextFamily::Olmo | TextFamily::Olmo2 | TextFamily::SeedOss => &[],
     };
     let mut hp = Hparams::new(config, defaults);
+    if orig_class == "VLlama3ForCausalLM" || class == "VLlama3ForCausalLM" {
+        hp.set_if_missing("num_attention_heads", Json::from(32u64));
+    }
     // transformers' config classes default num_key_value_heads to num_attention_heads when omitted.
     if hp
         .find_count(&["num_key_value_heads", "n_kv_heads"])?
@@ -316,7 +415,12 @@ fn build_hparams(checkpoint: &Checkpoint, family: TextFamily) -> Result<Hparams>
     // LlamaConfig, MistralConfig, Ministral3Config, and Qwen3Config fill head_dim in AutoConfig.
     let sets_head_dim = match family {
         TextFamily::Llama => class != "MixtralForCausalLM",
-        TextFamily::Mistral3 | TextFamily::Qwen3 => true,
+        TextFamily::Mistral3
+        | TextFamily::Qwen3
+        | TextFamily::Qwen3Vl
+        | TextFamily::Qwen3Asr
+        | TextFamily::Qwen3VlMoe
+        | TextFamily::Qwen3OmniMoe => true,
         _ => false,
     };
     if sets_head_dim
@@ -329,14 +433,16 @@ fn build_hparams(checkpoint: &Checkpoint, family: TextFamily) -> Result<Hparams>
     {
         hp.set_if_missing("head_dim", Json::from(hidden / heads));
     }
-    // SmolLM3Config generates no_rope_layers from no_rope_layer_interval when omitted.
-    if matches!(family, TextFamily::SmolLm3) && hp.get("no_rope_layers").is_none() {
+    // SmolLM3Config and Llama4TextConfig generate no_rope_layers when omitted.
+    if matches!(family, TextFamily::SmolLm3 | TextFamily::Llama4)
+        && hp.get("no_rope_layers").is_none()
+    {
         let layers = hp.count("num_hidden_layers")?;
         let interval = hp
             .find_count(&["no_rope_layer_interval"])?
             .unwrap_or(DEFAULT_SMOLLM3_NO_ROPE_INTERVAL);
         let pattern = (0..layers)
-            .map(|i| Json::from(u64::from((i + 1) % interval != 0)))
+            .map(|i| Json::from(u64::from(!(i + 1).is_multiple_of(interval))))
             .collect::<Vec<_>>();
         hp.set_if_missing("no_rope_layers", Json::Array(pattern));
     }
@@ -722,7 +828,7 @@ pub(super) fn convert(
     }
 
     let key = |name: &str| format!("{arch}.{name}");
-    if family.is_llama_like() {
+    if family.is_llama_like() || matches!(family, TextFamily::Llama4) {
         let vocab_size = hp.count("vocab_size")?;
         w.u32(key("vocab_size"), vocab_size)?;
         let rope_dim = match hp.find_count(&["head_dim"])? {
@@ -730,6 +836,40 @@ pub(super) fn convert(
             None => hp.count("hidden_size")? / hp.count("num_attention_heads")?,
         };
         w.u32(key("rope.dimension_count"), rope_dim)?;
+    }
+    if matches!(family, TextFamily::Llama4) {
+        w.u32(
+            key("interleave_moe_layer_step"),
+            hp.count("interleave_moe_layer_step")?,
+        )?;
+        w.u32(
+            key("expert_feed_forward_length"),
+            hp.count("intermediate_size_moe")?,
+        )?;
+        if let Some(types) = hp.get("layer_types").and_then(|v| v.as_array().cloned())
+            && !types.is_empty()
+            && types.iter().all(|t| t.as_str() == Some("full_attention"))
+        {
+            w.u32(key("attention.sliding_window"), 0)?;
+        }
+    }
+    if matches!(family, TextFamily::MuseGlimmer) {
+        if let Some(cap) = hp.float(&["final_logit_softcapping"]) {
+            w.f32(key("final_logit_softcapping"), cap);
+        }
+        if let Some(mult) = hp.float(&["output_multiplier"]) {
+            w.f32(key("logit_scale"), mult);
+        }
+        if let Some(sw) = hp.find_count(&["sliding_window"])? {
+            w.u32(key("attention.sliding_window"), sw)?;
+        }
+        if let Some(types) = hp.get("layer_types").and_then(|v| v.as_array().cloned()) {
+            let pattern: Vec<bool> = types
+                .iter()
+                .map(|t| t.as_str() == Some("sliding_attention"))
+                .collect();
+            w.bool_array(key("attention.sliding_window_pattern"), &pattern);
+        }
     }
     if matches!(family, TextFamily::Mistral3)
         && hp
@@ -750,13 +890,37 @@ pub(super) fn convert(
             w.f32(key("attention.temperature_scale"), v);
         }
     }
-    if matches!(family, TextFamily::Qwen2Moe | TextFamily::Qwen3Moe) {
+    if matches!(
+        family,
+        TextFamily::Qwen2Moe
+            | TextFamily::Qwen3Moe
+            | TextFamily::Qwen3VlMoe
+            | TextFamily::Qwen3OmniMoe
+    ) {
         if let Some(moe_ff) = hp.find_count(&["moe_intermediate_size"])? {
             w.u32(key("expert_feed_forward_length"), moe_ff)?;
         }
         if let Some(shared_ff) = hp.find_count(&["shared_expert_intermediate_size"])? {
             w.u32(key("expert_shared_feed_forward_length"), shared_ff)?;
         }
+    }
+    if matches!(
+        family,
+        TextFamily::Qwen3Vl | TextFamily::Qwen3VlMoe | TextFamily::Qwen3OmniMoe
+    ) {
+        let vision = checkpoint
+            .config
+            .get("thinker_config")
+            .and_then(|t| t.get("vision_config"))
+            .or_else(|| checkpoint.config.get("vision_config"));
+        let deepstack_count = vision
+            .and_then(|v| v.get("deepstack_visual_indexes"))
+            .and_then(Json::as_array)
+            .map_or(0, Vec::len);
+        w.u32(key("n_deepstack_layers"), deepstack_count)?;
+    }
+    if matches!(family, TextFamily::Qwen3Asr) {
+        w.u32(key("n_deepstack_layers"), 0)?;
     }
     if matches!(family, TextFamily::Olmo) {
         w.f32(key("attention.layer_norm_epsilon"), 1e-5);
@@ -788,6 +952,7 @@ pub(super) fn convert(
     w.u32("general.quantization_version", QUANTIZATION_VERSION)?;
 
     let vocab_size = hp.find_count(&["vocab_size"])?;
+    let orig_class = hf_class(&checkpoint.config).unwrap_or_default();
     if family.is_gemma() {
         vocab::write_gemma_vocab(
             &checkpoint.dir,
@@ -795,6 +960,27 @@ pub(super) fn convert(
             matches!(family, TextFamily::Gemma),
             &mut w,
         )?;
+    } else if orig_class == "GlmasrModel" {
+        vocab::write_glm_vocab(
+            &checkpoint.dir,
+            vocab_size,
+            false,
+            options.tokenizer_pre.as_deref(),
+            &mut w,
+        )?;
+    } else if matches!(family, TextFamily::Llama4 | TextFamily::MuseGlimmer) {
+        vocab::write_bpe_vocab_opt(
+            &checkpoint.dir,
+            vocab_size,
+            1,
+            options.tokenizer_pre.as_deref(),
+            &mut w,
+        )?;
+        if matches!(family, TextFamily::MuseGlimmer)
+            && let Some(eot_id) = find_token_id(&checkpoint.dir, "<|eot|>")
+        {
+            w.u32("tokenizer.ggml.eot_token_id", eot_id)?;
+        }
     } else {
         if family.is_llama_like() {
             vocab::write_add_prefix_space(&checkpoint.dir, &mut w)?;
@@ -813,6 +999,15 @@ pub(super) fn convert(
             if vs == GRANITE_SMALL_VOCAB_SIZE {
                 w.bool("tokenizer.ggml.add_bos_token", false);
             }
+        }
+        if matches!(family, TextFamily::Qwen3Asr) {
+            w.string("tokenizer.chat_template", QWEN3_ASR_CHAT_TEMPLATE);
+        }
+        if matches!(family, TextFamily::Qwen3Asr | TextFamily::Qwen3OmniMoe)
+            && let Some(im_end) = find_added_token_id(&checkpoint.dir, "<|im_end|>")
+        {
+            w.u32("tokenizer.ggml.bos_token_id", im_end)?;
+            w.u32("tokenizer.ggml.eos_token_id", im_end)?;
         }
     }
 
@@ -890,6 +1085,9 @@ pub(super) fn is_multimodal_tensor(source: &str) -> bool {
         "sound_encoder.",
         "sound_projection.",
         "speech_embeddings.",
+        "speech_encoder.",
+        "ln_speech.",
+        "speech_audio_adapter.",
     ];
     const SUBSTRINGS: &[&str] = &[
         "visual.",
@@ -912,6 +1110,40 @@ pub(super) fn is_multimodal_tensor(source: &str) -> bool {
     PREFIXES.iter().any(|p| name.starts_with(p)) || SUBSTRINGS.iter().any(|s| name.contains(s))
 }
 
+fn find_token_id(dir: &std::path::Path, token: &str) -> Option<usize> {
+    let text = std::fs::read_to_string(dir.join("tokenizer.json")).ok()?;
+    let json: Json = serde_json::from_str(&text).ok()?;
+    if let Some(arr) = json.get("added_tokens").and_then(Json::as_array) {
+        for entry in arr {
+            if entry.get("content").and_then(Json::as_str) == Some(token)
+                && let Some(id) = entry.get("id").and_then(count)
+            {
+                return Some(id);
+            }
+        }
+    }
+    json.get("model")
+        .and_then(|m| m.get("vocab"))
+        .and_then(|v| v.get(token))
+        .and_then(count)
+}
+
+fn find_added_token_id(dir: &std::path::Path, token: &str) -> Option<usize> {
+    if let Ok(text) = std::fs::read_to_string(dir.join("tokenizer_config.json"))
+        && let Ok(json) = serde_json::from_str::<Json>(&text)
+        && let Some(decoder) = json.get("added_tokens_decoder").and_then(Json::as_object)
+    {
+        for (id_str, entry) in decoder {
+            if entry.get("content").and_then(Json::as_str) == Some(token)
+                && let Ok(id) = id_str.parse::<usize>()
+            {
+                return Some(id);
+            }
+        }
+    }
+    find_token_id(dir, token)
+}
+
 #[allow(clippy::too_many_lines)]
 fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<Vec<Emitted>> {
     let class = hf_class(hp.raw()).unwrap_or_default();
@@ -923,10 +1155,11 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
         .unwrap_or(heads);
     let n_experts = hp.find_count(&["num_local_experts", "num_experts"])?;
     let add_model_prefix = matches!(class, "LlamaModel" | "Qwen2Model" | "Qwen3Model");
-    let undo_permute = family.is_llama_like() || matches!(family, TextFamily::Olmo);
+    let undo_permute =
+        family.is_llama_like() || matches!(family, TextFamily::Olmo | TextFamily::MuseGlimmer);
 
     let mut out = Vec::new();
-    if family.is_llama_like()
+    if (family.is_llama_like() || matches!(family, TextFamily::Llama4))
         && let Some(freqs) = llama3_rope_freqs(hp)?
     {
         out.push(freqs);
@@ -934,22 +1167,27 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
 
     let mut pending: HashMap<usize, Vec<String>> = HashMap::new();
     for source in &checkpoint.order {
-        if should_skip_tensor(source)
-            || is_multimodal_tensor(source)
-            || (family.is_gemma() && source == "lm_head.weight")
-        {
+        if should_skip_tensor(source) || is_multimodal_tensor(source) {
             continue;
         }
         let mut name = source
+            .replace("thinker.", "")
             .replace("model.language_model.", "model.")
             .replace("language_model.model.", "model.")
+            .replace("text_decoder.model.", "model.")
             .replace("text_model.", "");
-        if let Some(rest) = name.strip_prefix("language_model.") {
+        if let Some(rest) = name
+            .strip_prefix("language_model.")
+            .or_else(|| name.strip_prefix("text_decoder."))
+        {
             name = if rest.starts_with("lm_head.") {
                 rest.to_string()
             } else {
                 format!("model.{rest}")
             };
+        }
+        if family.is_gemma() && name == "lm_head.weight" {
+            continue;
         }
         if add_model_prefix && !name.starts_with("model.") && !name.starts_with("lm_head.") {
             name = format!("model.{name}");
@@ -979,6 +1217,75 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
             .split_once('.')
             .context("a block tensor with no name")?;
         let bid = layer_str.parse::<usize>()?;
+
+        // Transposed fused 3D expert tensors (Llama 4 and Qwen3-VL-MoE / Qwen3-Omni-MoE).
+        if (matches!(family, TextFamily::Llama4)
+            && matches!(
+                suffix,
+                "feed_forward.experts.gate_up_proj" | "feed_forward.experts.gate_up_proj.weight"
+            ))
+            || (family.is_qwen3_vl_moe()
+                && matches!(
+                    suffix,
+                    "mlp.experts.gate_up_proj" | "mlp.experts.gate_up_proj.weight"
+                ))
+        {
+            let shape = checkpoint.shape(source)?;
+            anyhow::ensure!(
+                shape.len() == 3 && shape[2].is_multiple_of(2),
+                "unexpected transposed gate_up_proj shape for `{source}`: {shape:?}"
+            );
+            let out_shape = vec![shape[0], shape[2] / 2, shape[1]];
+            out.push(Emitted {
+                name: format!("blk.{bid}.ffn_gate_exps.weight"),
+                parts: vec![Part::with_op(
+                    source,
+                    PartOp::TransposeLast2AndSplitHalf { second: false },
+                )],
+                concat_axis1: false,
+                op: ValueOp::None,
+                shape: out_shape.clone(),
+                role_f32: false,
+            });
+            out.push(Emitted {
+                name: format!("blk.{bid}.ffn_up_exps.weight"),
+                parts: vec![Part::with_op(
+                    source,
+                    PartOp::TransposeLast2AndSplitHalf { second: true },
+                )],
+                concat_axis1: false,
+                op: ValueOp::None,
+                shape: out_shape,
+                role_f32: false,
+            });
+            continue;
+        }
+        if (matches!(family, TextFamily::Llama4)
+            && matches!(
+                suffix,
+                "feed_forward.experts.down_proj" | "feed_forward.experts.down_proj.weight"
+            ))
+            || (family.is_qwen3_vl_moe()
+                && matches!(
+                    suffix,
+                    "mlp.experts.down_proj" | "mlp.experts.down_proj.weight"
+                ))
+        {
+            let shape = checkpoint.shape(source)?;
+            anyhow::ensure!(
+                shape.len() == 3,
+                "unexpected transposed down_proj shape for `{source}`: {shape:?}"
+            );
+            out.push(Emitted {
+                name: format!("blk.{bid}.ffn_down_exps.weight"),
+                parts: vec![Part::with_op(source, PartOp::TransposeLast2)],
+                concat_axis1: false,
+                op: ValueOp::None,
+                shape: vec![shape[0], shape[2], shape[1]],
+                role_f32: false,
+            });
+            continue;
+        }
 
         // Fused 3D expert tensors (Qwen2MoE / Qwen3MoE).
         if family.is_qwen_moe()
@@ -1066,7 +1373,7 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
 
         let gguf = if matches!(
             family,
-            TextFamily::Gemma2 | TextFamily::Olmo2 | TextFamily::SeedOss
+            TextFamily::Gemma2 | TextFamily::Olmo2 | TextFamily::SeedOss | TextFamily::MuseGlimmer
         ) {
             match suffix {
                 "post_attention_layernorm.weight" => "post_attention_norm.weight",
@@ -1085,7 +1392,32 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
                 .map(|(_, to)| *to)
                 .with_context(|| format!("can not map tensor `{source}`"))?
         };
-        let (part_op, op) = if family.is_gemma() && suffix.ends_with("norm.weight") {
+        // Muse-Glimmer synthesizes QK-norm weights right before `attn_q.weight` to absorb `qk_scale_factor`.
+        if matches!(family, TextFamily::MuseGlimmer) && suffix == "self_attn.q_proj.weight" {
+            let head_dim = hp.count("head_dim")?;
+            let q_scale =
+                hp.float(&["qk_scale_factor"])
+                    .context("Muse-Glimmer config has no qk_scale_factor")? as f32;
+            out.push(Emitted {
+                name: format!("blk.{bid}.attn_q_norm.weight"),
+                parts: Vec::new(),
+                concat_axis1: false,
+                op: ValueOp::Generated(vec![q_scale; head_dim]),
+                shape: vec![head_dim],
+                role_f32: true,
+            });
+            out.push(Emitted {
+                name: format!("blk.{bid}.attn_k_norm.weight"),
+                parts: Vec::new(),
+                concat_axis1: false,
+                op: ValueOp::Generated(vec![1.0f32; head_dim]),
+                shape: vec![head_dim],
+                role_f32: true,
+            });
+        }
+        let (part_op, op) = if (family.is_gemma() && suffix.ends_with("norm.weight"))
+            || (matches!(family, TextFamily::MuseGlimmer) && suffix.ends_with("layernorm.weight"))
+        {
             (PartOp::None, ValueOp::AddOne)
         } else if undo_permute {
             if matches!(suffix, "self_attn.q_proj.weight" | "self_attn.q_proj.bias") {
@@ -1397,5 +1729,260 @@ mod tests {
                 .tensor_infos
                 .contains_key("blk.0.post_ffw_norm.weight")
         );
+    }
+
+    #[test]
+    fn llama4_swaps_intermediate_sizes_and_transposes_experts() {
+        let dir = tempfile::tempdir().unwrap();
+        write_minimal_bpe_tokenizer(dir.path(), 8);
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({
+                "architectures": ["Llama4ForConditionalGeneration"],
+                "text_config": {
+                    "vocab_size": 8,
+                    "hidden_size": 4,
+                    "intermediate_size": 6,
+                    "intermediate_size_mlp": 10,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 1,
+                    "head_dim": 2,
+                    "num_local_experts": 2,
+                    "num_experts_per_tok": 1,
+                    "interleave_moe_layer_step": 1,
+                    "layer_types": ["full_attention"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        save_f32_safetensors(
+            dir.path(),
+            &[
+                (
+                    "language_model.model.embed_tokens.weight",
+                    vec![8, 4],
+                    vec![0.1; 32],
+                ),
+                ("language_model.model.norm.weight", vec![4], vec![1.0; 4]),
+                ("vision_model.patch.weight", vec![4, 4], vec![0.1; 16]),
+                (
+                    "language_model.model.layers.0.feed_forward.router.weight",
+                    vec![2, 4],
+                    vec![0.1; 8],
+                ),
+                (
+                    "language_model.model.layers.0.feed_forward.experts.gate_up_proj",
+                    vec![2, 4, 12],
+                    vec![0.2; 96],
+                ),
+                (
+                    "language_model.model.layers.0.feed_forward.experts.down_proj",
+                    vec![2, 6, 4],
+                    vec![0.3; 48],
+                ),
+            ],
+        );
+        let source = HfGgufSource::open(
+            dir.path(),
+            &ConvertOptions {
+                outtype: Some(FloatType::F32),
+                tokenizer_pre: Some("default".into()),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            source.header().metadata.get("llama4.feed_forward_length"),
+            Some(Value::U32(10))
+        ));
+        assert!(matches!(
+            source
+                .header()
+                .metadata
+                .get("llama4.expert_feed_forward_length"),
+            Some(Value::U32(6))
+        ));
+        assert!(matches!(
+            source
+                .header()
+                .metadata
+                .get("llama4.attention.sliding_window"),
+            Some(Value::U32(0))
+        ));
+        assert_eq!(
+            source.header().tensor_infos["blk.0.ffn_gate_exps.weight"]
+                .shape
+                .dims(),
+            &[2, 6, 4]
+        );
+        assert_eq!(
+            source.header().tensor_infos["blk.0.ffn_up_exps.weight"]
+                .shape
+                .dims(),
+            &[2, 6, 4]
+        );
+        assert_eq!(
+            source.header().tensor_infos["blk.0.ffn_down_exps.weight"]
+                .shape
+                .dims(),
+            &[2, 4, 6]
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_synthesizes_qk_norms_and_shifts_block_norms_only() {
+        let dir = tempfile::tempdir().unwrap();
+        write_minimal_bpe_tokenizer(dir.path(), 8);
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({
+                "architectures": ["MuseGlimmerForConditionalGeneration"],
+                "text_config": {
+                    "vocab_size": 8,
+                    "hidden_size": 4,
+                    "intermediate_size": 8,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 1,
+                    "head_dim": 2,
+                    "final_logit_softcapping": 30.0,
+                    "output_multiplier": 0.5,
+                    "qk_scale_factor": 2.5,
+                    "sliding_window": 64,
+                    "layer_types": ["sliding_attention"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        save_f32_safetensors(
+            dir.path(),
+            &[
+                (
+                    "model.language_model.embed_tokens.weight",
+                    vec![8, 4],
+                    vec![0.1; 32],
+                ),
+                ("model.language_model.norm.weight", vec![4], vec![0.25; 4]),
+                (
+                    "model.language_model.layers.0.input_layernorm.weight",
+                    vec![4],
+                    vec![0.25; 4],
+                ),
+                (
+                    "model.language_model.layers.0.self_attn.q_proj.weight",
+                    vec![4, 4],
+                    vec![0.1; 16],
+                ),
+                (
+                    "model.language_model.layers.0.self_attn.gate_proj.weight",
+                    vec![4, 4],
+                    vec![0.1; 16],
+                ),
+            ],
+        );
+        let source = HfGgufSource::open(
+            dir.path(),
+            &ConvertOptions {
+                outtype: Some(FloatType::F32),
+                tokenizer_pre: Some("default".into()),
+            },
+        )
+        .unwrap();
+        let read_f32 = |name: &str, n: usize| -> Vec<f32> {
+            let mut buf = vec![0u8; n * 4];
+            source.read(name, 0, &mut buf).unwrap();
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect()
+        };
+        assert_eq!(read_f32("output_norm.weight", 4), vec![0.25; 4]);
+        assert_eq!(read_f32("blk.0.attn_norm.weight", 4), vec![1.25; 4]);
+        assert_eq!(read_f32("blk.0.attn_q_norm.weight", 2), vec![2.5; 2]);
+        assert_eq!(read_f32("blk.0.attn_k_norm.weight", 2), vec![1.0; 2]);
+        assert!(
+            source
+                .header()
+                .tensor_infos
+                .contains_key("blk.0.attn_gate.weight")
+        );
+    }
+
+    #[test]
+    fn meralion2_strips_text_decoder_and_skips_speech_tower() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spm = Vec::new();
+        for piece in ["<unk>", "<s>", "</s>", "a"] {
+            let mut msg = vec![(1 << 3) | 2, piece.len() as u8];
+            msg.extend_from_slice(piece.as_bytes());
+            spm.push((1 << 3) | 2);
+            spm.push(msg.len() as u8);
+            spm.extend_from_slice(&msg);
+        }
+        std::fs::write(dir.path().join("tokenizer.model"), spm).unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({
+                "architectures": ["MERaLiON2ForConditionalGeneration"],
+                "text_config": {
+                    "architectures": ["Gemma2ForCausalLM"],
+                    "vocab_size": 4,
+                    "hidden_size": 4,
+                    "intermediate_size": 8,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 1,
+                    "head_dim": 2,
+                    "max_position_embeddings": 64,
+                    "rms_norm_eps": 1e-6,
+                    "attn_logit_softcapping": 50.0,
+                    "final_logit_softcapping": 30.0,
+                    "sliding_window": 16
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        save_f32_safetensors(
+            dir.path(),
+            &[
+                (
+                    "text_decoder.model.embed_tokens.weight",
+                    vec![4, 4],
+                    vec![0.1; 16],
+                ),
+                ("text_decoder.lm_head.weight", vec![4, 4], vec![0.1; 16]),
+                ("text_decoder.model.norm.weight", vec![4], vec![0.5; 4]),
+                ("speech_encoder.conv1.weight", vec![4, 4, 3], vec![0.1; 48]),
+                ("ln_speech.weight", vec![4], vec![1.0; 4]),
+                (
+                    "speech_audio_adapter.mlp_adapter.0.weight",
+                    vec![4, 4],
+                    vec![0.1; 16],
+                ),
+            ],
+        );
+        let source = HfGgufSource::open(
+            dir.path(),
+            &ConvertOptions {
+                outtype: Some(FloatType::F32),
+                tokenizer_pre: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            source.header().metadata.get("general.architecture"),
+            Some(Value::String(s)) if s == "gemma2"
+        ));
+        assert!(
+            source
+                .header()
+                .tensor_infos
+                .contains_key("token_embd.weight")
+        );
+        assert!(!source.header().tensor_infos.contains_key("output.weight"));
     }
 }

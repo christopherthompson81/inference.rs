@@ -319,6 +319,10 @@ pub(crate) enum PartOp {
     },
     // Transposes the last two dimensions `[..., M, N]` -> `[..., N, M]`
     TransposeLast2,
+    // Transposes last 2 dims of `[E, H, 2*FF]` -> `[E, 2*FF, H]` and splits axis 1 into first or second half
+    TransposeLast2AndSplitHalf {
+        second: bool,
+    },
     // Transposes last 2 dims of `[outer, in, 2*ff]` -> `[outer, 2*ff, in]` then picks even (`odd=false`) or odd axis-1 rows
     TransposeAndDeinterleaveAxis1 {
         odd: bool,
@@ -450,25 +454,55 @@ enum Architecture {
     Inkling2 { looped: bool },
 }
 
-fn architecture(dir: &Path) -> Result<Option<Architecture>> {
-    let config: Json = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
-    let classes = config
-        .get("architectures")
-        .and_then(Json::as_array)
-        .map(|a| a.iter().filter_map(Json::as_str).collect::<Vec<_>>())
-        .unwrap_or_default();
-    Ok(classes.iter().find_map(|class| match *class {
-        "NemotronHForCausalLM" => Some(Architecture::NemotronH),
-        "LlamaForCausalLM" | "LLaMAForCausalLM" | "MistralForCausalLM" | "MixtralForCausalLM"
-        | "LlamaModel" => Some(Architecture::Text(text::TextFamily::Llama)),
+fn match_hf_class(class: &str) -> Option<Architecture> {
+    match class {
+        "NemotronHForCausalLM"
+        | "NemotronH_Nano_VL_V2"
+        | "NemotronH_Nano_VL_V3"
+        | "NemotronH_Nano_Omni_V1"
+        | "NemotronH_Nano_Omni_Reasoning_V3"
+        | "Nemotron3_5TranscribeForConditionalGeneration" => Some(Architecture::NemotronH),
+        "LlamaForCausalLM"
+        | "LLaMAForCausalLM"
+        | "MistralForCausalLM"
+        | "MixtralForCausalLM"
+        | "LlamaModel"
+        | "VLlama3ForCausalLM"
+        | "LlavaForConditionalGeneration"
+        | "VoxtralForConditionalGeneration"
+        | "GlmasrModel"
+        | "GlmAsrForConditionalGeneration" => Some(Architecture::Text(text::TextFamily::Llama)),
+        "Llama4ForCausalLM" | "Llama4ForConditionalGeneration" => {
+            Some(Architecture::Text(text::TextFamily::Llama4))
+        }
+        "MuseGlimmerForConditionalGeneration" => {
+            Some(Architecture::Text(text::TextFamily::MuseGlimmer))
+        }
         "Mistral3ForConditionalGeneration" | "Ministral3ForCausalLM" => {
             Some(Architecture::Text(text::TextFamily::Mistral3))
         }
         "SmolLM3ForCausalLM" => Some(Architecture::Text(text::TextFamily::SmolLm3)),
-        "Qwen2ForCausalLM" | "Qwen2Model" => Some(Architecture::Text(text::TextFamily::Qwen2)),
+        "Qwen2ForCausalLM"
+        | "Qwen2Model"
+        | "Qwen2AudioForConditionalGeneration"
+        | "AudioFlamingo3ForConditionalGeneration" => {
+            Some(Architecture::Text(text::TextFamily::Qwen2))
+        }
+        "Qwen2VLModel"
+        | "Qwen2VLForConditionalGeneration"
+        | "Qwen2_5_VLForConditionalGeneration"
+        | "Qwen2_5OmniModel" => Some(Architecture::Text(text::TextFamily::Qwen2Vl)),
         "Qwen2MoeForCausalLM" => Some(Architecture::Text(text::TextFamily::Qwen2Moe)),
         "Qwen3ForCausalLM" | "Qwen3Model" => Some(Architecture::Text(text::TextFamily::Qwen3)),
+        "Qwen3VLForConditionalGeneration" => Some(Architecture::Text(text::TextFamily::Qwen3Vl)),
+        "Qwen3ASRForConditionalGeneration" => Some(Architecture::Text(text::TextFamily::Qwen3Asr)),
         "Qwen3MoeForCausalLM" => Some(Architecture::Text(text::TextFamily::Qwen3Moe)),
+        "Qwen3VLMoeForConditionalGeneration" => {
+            Some(Architecture::Text(text::TextFamily::Qwen3VlMoe))
+        }
+        "Qwen3OmniMoeForConditionalGeneration" => {
+            Some(Architecture::Text(text::TextFamily::Qwen3OmniMoe))
+        }
         "GemmaForCausalLM" => Some(Architecture::Text(text::TextFamily::Gemma)),
         "Gemma2ForCausalLM" => Some(Architecture::Text(text::TextFamily::Gemma2)),
         "Gemma3ForCausalLM" | "Gemma3ForConditionalGeneration" => {
@@ -523,6 +557,9 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         "Ernie4_5_ForCausalLM" | "Ernie4_5ForCausalLM" => {
             Some(Architecture::Decoder(moe_decoders::DecoderFamily::Ernie45))
         }
+        "PaddleOCRVLForConditionalGeneration" => Some(Architecture::Decoder(
+            moe_decoders::DecoderFamily::PaddleOcr,
+        )),
         "Ernie4_5_MoeForCausalLM" => Some(Architecture::Decoder(
             moe_decoders::DecoderFamily::Ernie45Moe,
         )),
@@ -552,6 +589,9 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         | "YoutuVLForConditionalGeneration" => {
             Some(Architecture::Deepseek(deepseek::DeepseekFamily::DeepSeek2))
         }
+        "DeepseekOCRForCausalLM" | "DeepseekOCR2ForCausalLM" | "UnlimitedOCRForCausalLM" => Some(
+            Architecture::Deepseek(deepseek::DeepseekFamily::DeepSeek2Ocr),
+        ),
         "Glm4MoeLiteForCausalLM" => Some(Architecture::Deepseek(
             deepseek::DeepseekFamily::Glm4MoeLite,
         )),
@@ -582,23 +622,73 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         "Inkling2LoopForConditionalGeneration" | "Inkling2LoopForCausalLM" => {
             Some(Architecture::Inkling2 { looped: true })
         }
-        _ => {
-            let mt = config
-                .get("text_config")
-                .and_then(|t| t.get("model_type"))
-                .or_else(|| config.get("model_type"))
-                .and_then(Json::as_str);
-            match mt {
-                Some("inkling2_loop" | "inkling2_loop_text") => {
-                    Some(Architecture::Inkling2 { looped: true })
+        _ => None,
+    }
+}
+
+fn match_wrapper_fallback(top_class: &str, sub_model_type: Option<&str>) -> Option<Architecture> {
+    match top_class {
+        "Idefics3ForConditionalGeneration" | "SmolVLMForConditionalGeneration" => {
+            Some(Architecture::Text(text::TextFamily::Llama))
+        }
+        "Lfm2VlForConditionalGeneration" => {
+            Some(Architecture::Decoder(moe_decoders::DecoderFamily::Lfm2))
+        }
+        "GraniteSpeechForConditionalGeneration" | "GraniteSpeechPlusForConditionalGeneration" => {
+            match sub_model_type {
+                Some("granitemoehybrid" | "bamba") => {
+                    Some(Architecture::Granite(granite::GraniteFamily::GraniteHybrid))
                 }
-                Some("inkling2" | "inkling2_text") => {
-                    Some(Architecture::Inkling2 { looped: false })
+                Some("granitemoe" | "granitemoeshared") => {
+                    Some(Architecture::Granite(granite::GraniteFamily::GraniteMoe))
                 }
-                _ => None,
+                _ => Some(Architecture::Granite(granite::GraniteFamily::Granite)),
             }
         }
-    }))
+        "MERaLiON2ForConditionalGeneration" => Some(Architecture::Text(text::TextFamily::Gemma2)),
+        _ => None,
+    }
+}
+
+fn architecture(dir: &Path) -> Result<Option<Architecture>> {
+    let config: Json = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
+    let top_classes = config
+        .get("architectures")
+        .and_then(Json::as_array)
+        .map(|a| a.iter().filter_map(Json::as_str).collect::<Vec<_>>())
+        .unwrap_or_default();
+    if let Some(arch) = top_classes.iter().find_map(|c| match_hf_class(c)) {
+        return Ok(Some(arch));
+    }
+    // Mirrors `get_model_architecture`: unwrap sub-config `architectures` for multimodal wrappers
+    // (Idefics3, SmolVLM, Lfm2Vl, GraniteSpeech, MERaLiON-2, NemotronH-Nano-VL/Omni).
+    let sub = text::sub_text_config(&config);
+    if let Some(sub_cfg) = sub
+        && let Some(sub_classes) = sub_cfg.get("architectures").and_then(Json::as_array)
+        && let Some(arch) = sub_classes
+            .iter()
+            .filter_map(Json::as_str)
+            .find_map(match_hf_class)
+    {
+        return Ok(Some(arch));
+    }
+    let sub_mt = sub
+        .and_then(|t| t.get("model_type"))
+        .or_else(|| config.get("model_type"))
+        .and_then(Json::as_str);
+    if let Some(arch) = top_classes
+        .iter()
+        .find_map(|c| match_wrapper_fallback(c, sub_mt))
+    {
+        return Ok(Some(arch));
+    }
+    Ok(match sub_mt {
+        Some("inkling2_loop" | "inkling2_loop_text") => {
+            Some(Architecture::Inkling2 { looped: true })
+        }
+        Some("inkling2" | "inkling2_text") => Some(Architecture::Inkling2 { looped: false }),
+        _ => None,
+    })
 }
 
 impl HfGgufSource {
@@ -759,6 +849,17 @@ impl HfGgufSource {
             PartOp::TransposeLast2 => {
                 raw = transpose_last2(&raw, &source.shape, source.dtype.size())
                     .with_context(|| format!("transposing {} for {}", part.name, plan.name))?;
+            }
+            PartOp::TransposeLast2AndSplitHalf { second } => {
+                raw = transpose_last2_and_split_half(
+                    &raw,
+                    &source.shape,
+                    source.dtype.size(),
+                    second,
+                )
+                .with_context(|| {
+                    format!("transposing/splitting {} for {}", part.name, plan.name)
+                })?;
             }
             PartOp::TransposeAndDeinterleaveAxis1 { odd } => {
                 raw =
@@ -1061,6 +1162,32 @@ fn transpose_last2(raw: &[u8], shape: &[usize], elem: usize) -> Result<Vec<u8>> 
             for j in 0..n {
                 let src = base + (i * n + j) * elem;
                 let dst = base + (j * m + i) * elem;
+                out[dst..dst + elem].copy_from_slice(&raw[src..src + elem]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn transpose_last2_and_split_half(
+    raw: &[u8],
+    shape: &[usize],
+    elem: usize,
+    second: bool,
+) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        shape.len() == 3 && shape[2].is_multiple_of(2),
+        "transpose_last2_and_split_half expects [E, H, 2*FF], got {shape:?}"
+    );
+    let (e, h, two_ff) = (shape[0], shape[1], shape[2]);
+    let ff = two_ff / 2;
+    let col_off = if second { ff } else { 0 };
+    let mut out = vec![0u8; e * ff * h * elem];
+    for exp in 0..e {
+        for r in 0..h {
+            for c in 0..ff {
+                let src = ((exp * h + r) * two_ff + (col_off + c)) * elem;
+                let dst = ((exp * ff + c) * h + r) * elem;
                 out[dst..dst + elem].copy_from_slice(&raw[src..src + elem]);
             }
         }
@@ -1459,6 +1586,20 @@ mod tests {
         let raw = (0u8..12).collect::<Vec<_>>();
         let out = transpose_last2(&raw, &[2, 2, 3], 1).unwrap();
         assert_eq!(out, vec![0, 3, 1, 4, 2, 5, 6, 9, 7, 10, 8, 11]);
+    }
+
+    #[test]
+    fn transpose_last2_and_split_half_splits_packed_experts() {
+        // [E=1, H=2, 2*FF=4]: [[0,1,2,3], [4,5,6,7]] -> first [[0,4],[1,5]], second [[2,6],[3,7]]
+        let raw = (0u8..8).collect::<Vec<_>>();
+        assert_eq!(
+            transpose_last2_and_split_half(&raw, &[1, 2, 4], 1, false).unwrap(),
+            vec![0, 4, 1, 5]
+        );
+        assert_eq!(
+            transpose_last2_and_split_half(&raw, &[1, 2, 4], 1, true).unwrap(),
+            vec![2, 6, 3, 7]
+        );
     }
 
     #[test]
