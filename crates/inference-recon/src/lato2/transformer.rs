@@ -122,7 +122,8 @@ pub(crate) fn varlen(q: &Tensor, k: &Tensor, v: &Tensor, cu: &[u32]) -> Result<T
                 .transpose(0, 1)
         })
         .collect::<Result<Vec<_>>>()?;
-    Tensor::cat(&parts, 0)
+    // `Tensor::cat` returns the sole part as-is (still transposed) for a single window; callers index-select it
+    Tensor::cat(&parts, 0)?.contiguous()
 }
 
 struct Mlp {
@@ -298,5 +299,58 @@ impl Stack {
             h = block.forward(&h, rope.as_ref(), groups, context.as_ref())?;
         }
         Ok(h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // a single-window `varlen` off CUDA 16-bit flash attention still returns a contiguous tensor callers can index-select
+    #[test]
+    fn single_window_varlen_is_contiguous_and_indexable() -> Result<()> {
+        const N: usize = 6;
+        const HEADS: usize = 2;
+        const D_HEAD: usize = 8;
+        let q = Tensor::randn(0f32, 1.0, (N, HEADS, D_HEAD), &Device::Cpu)?;
+        let k = Tensor::randn(0f32, 1.0, (N, HEADS, D_HEAD), &Device::Cpu)?;
+        let v = Tensor::randn(0f32, 1.0, (N, HEADS, D_HEAD), &Device::Cpu)?;
+        let back = Tensor::new(&[5u32, 3, 1, 4, 2, 0], &Device::Cpu)?;
+        let cu = [0u32, N as u32];
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            let out = varlen(
+                &q.to_dtype(dtype)?,
+                &k.to_dtype(dtype)?,
+                &v.to_dtype(dtype)?,
+                &cu,
+            )?;
+            assert!(out.is_contiguous(), "{dtype:?}");
+            let reordered = out.index_select(&back, 0)?;
+            assert_eq!(reordered.dims(), &[N, HEADS, D_HEAD]);
+        }
+        Ok(())
+    }
+
+    // a Swin stack whose tokens all fall into one window succeeds on CPU without failing in `index_select`
+    #[test]
+    fn single_window_swin_stack_runs_on_cpu() -> Result<()> {
+        const IN: usize = 8;
+        const CH: usize = 16;
+        let coords: Vec<[i32; 3]> = (0..4).map(|i| [i / 2, i % 2, 0]).collect();
+        let spec = StackSpec {
+            input: IN,
+            channels: CH,
+            context: None,
+            blocks: 2,
+            heads: 2,
+            positions: Positions::Absolute,
+            attn: AttnMode::Swin { window: 8 },
+        };
+        let vb = VarBuilder::zeros(DType::F32, &Device::Cpu);
+        let stack = Stack::load(spec, DType::F32, vb)?;
+        let x = Tensor::randn(0f32, 1.0, (coords.len(), IN), &Device::Cpu)?;
+        let out = stack.forward(&x, &coords, None)?;
+        assert_eq!(out.dims(), &[coords.len(), CH]);
+        Ok(())
     }
 }
