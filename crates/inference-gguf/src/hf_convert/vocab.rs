@@ -95,11 +95,39 @@ pub(super) fn write_auto_vocab(
     pre_override: Option<&str>,
     out: &mut MetadataWriter,
 ) -> Result<()> {
+    write_auto_vocab_padded(dir, vocab_size, 1, pre_override, out)
+}
+
+/// As `write_auto_vocab`, rounding the vocabulary up to a multiple of `pad_multiple`.
+pub(super) fn write_auto_vocab_padded(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    pad_multiple: usize,
+    pre_override: Option<&str>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    let padded = vocab_size.map(|v| v.div_ceil(pad_multiple) * pad_multiple);
     if dir.join("tokenizer.model").is_file() {
-        write_sentencepiece_vocab(dir, vocab_size, out)
+        write_sentencepiece_vocab(dir, padded, out)
     } else {
-        write_bpe_vocab_opt(dir, vocab_size, 1, pre_override, out)
+        write_bpe_vocab_opt(dir, padded, 1, pre_override, out)
     }
+}
+
+/// Phi-3 / Phi-4 / PhiMoE vocabulary: GPT-2 BPE when `tokenizer_class == "GPT2Tokenizer"`,
+/// otherwise SentencePiece with `tokenizer.json`'s `added_tokens` overlaid on top.
+pub(super) fn write_phi3_vocab(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    pre_override: Option<&str>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    if let Some(cfg) = read_json(dir, "tokenizer_config.json")?
+        && cfg.get("tokenizer_class").and_then(Json::as_str) == Some("GPT2Tokenizer")
+    {
+        return write_bpe_vocab_opt(dir, vocab_size, 1, pre_override, out);
+    }
+    write_sentencepiece_vocab_ext(dir, vocab_size, true, out)
 }
 
 /// Qwen4Exp vocabulary: falls back to `tokenizer-compat/` when root has no `tokenizer.json`,
@@ -358,6 +386,15 @@ pub(super) fn write_sentencepiece_vocab(
     vocab_size: Option<usize>,
     out: &mut MetadataWriter,
 ) -> Result<()> {
+    write_sentencepiece_vocab_ext(dir, vocab_size, false, out)
+}
+
+fn write_sentencepiece_vocab_ext(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    overlay_tokenizer_json: bool,
+    out: &mut MetadataWriter,
+) -> Result<()> {
     let model_bytes =
         std::fs::read(dir.join("tokenizer.model")).context("reading tokenizer.model")?;
     let pieces = parse_sentencepiece_pieces(&model_bytes)?;
@@ -418,6 +455,35 @@ pub(super) fn write_sentencepiece_vocab(
             tokens[id] = text;
             scores[id] = SPM_ADDED_SCORE;
             types[id] = toktype;
+        }
+    }
+
+    if overlay_tokenizer_json
+        && let Some(json) = read_json(dir, "tokenizer.json")?
+        && let Some(Json::Array(added)) = json.get("added_tokens")
+    {
+        for data in added {
+            let Some(id) = data
+                .get("id")
+                .and_then(Json::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                continue;
+            };
+            if id >= vocab_size {
+                continue;
+            }
+            let Some(raw) = data.get("content").and_then(Json::as_str) else {
+                continue;
+            };
+            let special = data.get("special").and_then(Json::as_bool).unwrap_or(false);
+            tokens[id] = raw.to_string();
+            scores[id] = SPM_ADDED_SCORE;
+            types[id] = if special {
+                TOKEN_CONTROL
+            } else {
+                TOKEN_USER_DEFINED
+            };
         }
     }
 

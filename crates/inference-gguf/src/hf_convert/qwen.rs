@@ -225,7 +225,11 @@ fn normalize_name(source: &str, family: QwenFamily, orig_blocks: usize, mtp: boo
         .replace("language_model.model.", "model.")
         .replace("text_model.", "");
     if let Some(rest) = name.strip_prefix("language_model.") {
-        name = format!("model.{rest}");
+        name = if rest.starts_with("lm_head.") {
+            rest.to_string()
+        } else {
+            format!("model.{rest}")
+        };
     }
     if !mtp {
         return name;

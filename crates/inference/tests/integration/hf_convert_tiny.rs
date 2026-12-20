@@ -736,3 +736,326 @@ async fn converted_qwen35_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> 
     save_weights(dir.path(), weights)?;
     assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
+
+// Exercises Phi-3 / Phi-4 fused `qkv_proj` + `gate_up_proj`, GPT2Tokenizer path, and `sliding_window`.
+#[tokio::test]
+async fn converted_phi3_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    let mut tok_cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+        dir.path().join("tokenizer_config.json"),
+    )?)?;
+    tok_cfg["tokenizer_class"] = serde_json::json!("GPT2Tokenizer");
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        tok_cfg.to_string(),
+    )?;
+    let config = serde_json::json!({
+        "architectures": ["Phi3ForCausalLM"],
+        "model_type": "phi3",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "num_hidden_layers": LAYERS,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "hidden_act": "silu",
+        "max_position_embeddings": 1024,
+        "original_max_position_embeddings": 1024,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10_000.0,
+        "sliding_window": 256,
+        "tie_word_embeddings": false,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 6);
+    let mut weights = HashMap::from([
+        (
+            "model.embed_tokens.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        ("model.norm.weight".to_string(), near_one(rng, &[HIDDEN])?),
+        ("lm_head.weight".to_string(), random(rng, &[VOCAB, HIDDEN])?),
+    ]);
+    for i in 0..LAYERS {
+        let p = format!("model.layers.{i}");
+        weights.insert(
+            format!("{p}.input_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.qkv_proj.weight"),
+            random(rng, &[(HEADS + 2 * KV_HEADS) * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.o_proj.weight"),
+            random(rng, &[HIDDEN, HEADS * HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.gate_up_proj.weight"),
+            random(rng, &[2 * INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.down_proj.weight"),
+            random(rng, &[HIDDEN, INTERMEDIATE])?,
+        );
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+}
+
+// Exercises StarCoder2 LayerNorm biases, QKV/O biases, and `mlp.c_fc`/`mlp.c_proj`.
+#[tokio::test]
+async fn converted_starcoder2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    let config = serde_json::json!({
+        "architectures": ["Starcoder2ForCausalLM"],
+        "model_type": "starcoder2",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "num_hidden_layers": LAYERS,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "hidden_act": "gelu_pytorch_tanh",
+        "max_position_embeddings": 1024,
+        "norm_epsilon": 1e-5,
+        "rope_theta": 100_000.0,
+        "use_bias": true,
+        "tie_word_embeddings": false,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 7);
+    let mut weights = HashMap::from([
+        (
+            "model.embed_tokens.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        ("model.norm.weight".to_string(), near_one(rng, &[HIDDEN])?),
+        ("model.norm.bias".to_string(), random(rng, &[HIDDEN])?),
+        ("lm_head.weight".to_string(), random(rng, &[VOCAB, HIDDEN])?),
+    ]);
+    for i in 0..LAYERS {
+        let p = format!("model.layers.{i}");
+        weights.insert(
+            format!("{p}.input_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(format!("{p}.input_layernorm.bias"), random(rng, &[HIDDEN])?);
+        weights.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.post_attention_layernorm.bias"),
+            random(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_proj.weight"),
+            random(rng, &[HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_proj.bias"),
+            random(rng, &[HEADS * HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.k_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.k_proj.bias"),
+            random(rng, &[KV_HEADS * HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.v_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.v_proj.bias"),
+            random(rng, &[KV_HEADS * HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.o_proj.weight"),
+            random(rng, &[HIDDEN, HEADS * HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.o_proj.bias"),
+            random(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.c_fc.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(format!("{p}.mlp.c_fc.bias"), random(rng, &[INTERMEDIATE])?);
+        weights.insert(
+            format!("{p}.mlp.c_proj.weight"),
+            random(rng, &[HIDDEN, INTERMEDIATE])?,
+        );
+        weights.insert(format!("{p}.mlp.c_proj.bias"), random(rng, &[HIDDEN])?);
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+}
+
+// Exercises OLMo 2 post-attention/post-FFN norms and full-width Q/K RMSNorms.
+#[tokio::test]
+async fn converted_olmo2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    let config = serde_json::json!({
+        "architectures": ["Olmo2ForCausalLM"],
+        "model_type": "olmo2",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "num_hidden_layers": LAYERS,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "hidden_act": "silu",
+        "max_position_embeddings": 1024,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 500_000.0,
+        "tie_word_embeddings": false,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 8);
+    let mut weights = HashMap::from([
+        (
+            "model.embed_tokens.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        ("model.norm.weight".to_string(), near_one(rng, &[HIDDEN])?),
+        ("lm_head.weight".to_string(), random(rng, &[VOCAB, HIDDEN])?),
+    ]);
+    for i in 0..LAYERS {
+        let p = format!("model.layers.{i}");
+        weights.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.post_feedforward_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_proj.weight"),
+            random(rng, &[HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.k_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.v_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.o_proj.weight"),
+            random(rng, &[HIDDEN, HEADS * HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_norm.weight"),
+            near_one(rng, &[HEADS * HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.k_norm.weight"),
+            near_one(rng, &[KV_HEADS * HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.gate_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.up_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.down_proj.weight"),
+            random(rng, &[HIDDEN, INTERMEDIATE])?,
+        );
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+}
+
+// Exercises Granite multipliers (embedding/attention/residual/logits) and rotary Q/K permutation.
+#[tokio::test]
+async fn converted_granite_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    let config = serde_json::json!({
+        "architectures": ["GraniteForCausalLM"],
+        "model_type": "granite",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "num_hidden_layers": LAYERS,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "hidden_act": "silu",
+        "max_position_embeddings": 1024,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10_000.0,
+        "attention_multiplier": 0.25,
+        "embedding_multiplier": 2.0,
+        "residual_multiplier": 0.5,
+        "logits_scaling": 2.0,
+        "tie_word_embeddings": false,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 9);
+    let mut weights = HashMap::from([
+        (
+            "model.embed_tokens.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        ("model.norm.weight".to_string(), near_one(rng, &[HIDDEN])?),
+        ("lm_head.weight".to_string(), random(rng, &[VOCAB, HIDDEN])?),
+    ]);
+    for i in 0..LAYERS {
+        let p = format!("model.layers.{i}");
+        weights.insert(
+            format!("{p}.input_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_proj.weight"),
+            random(rng, &[HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.k_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.v_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.o_proj.weight"),
+            random(rng, &[HIDDEN, HEADS * HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.gate_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.up_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.down_proj.weight"),
+            random(rng, &[HIDDEN, INTERMEDIATE])?,
+        );
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+}
