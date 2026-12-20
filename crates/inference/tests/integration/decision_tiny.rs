@@ -73,7 +73,7 @@ fn head_weights() -> anyhow::Result<HashMap<String, Tensor>> {
 
 /// A laya-layout checkpoint: the tiny ModernBERT under `encoder.`, a random head, and `temperatures` as laya's
 /// `rl_agent_config.json` writes them.
-fn tiny_decision_checkpoint(
+pub(crate) fn tiny_decision_checkpoint(
     temperatures: serde_json::Value,
 ) -> anyhow::Result<(tempfile::TempDir, tempfile::TempDir)> {
     let encoder = rope::tiny_modern_bert_checkpoint(|_| {})?;

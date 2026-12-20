@@ -1,0 +1,20 @@
+# case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+whisper bf16 widened:convert_bf16
+whisper f16 widened:convert_f16,widen_f16
+cohere_asr bf16 widened:convert_bf16
+cohere_asr f16 widened:convert_f16,widen_f16
+vibevoice_streaming bf16 widened:convert_bf16
+vibevoice_streaming f16 widened:convert_f16,widen_f16
+sortformer_nemo bf16 widened:convert_bf16
+sortformer_nemo f16 widened:convert_f16,widen_f16
+silero_vad f32 off
+silero_vad f16 off
+kokoro_tts f32 cpu:reduce_op
+kokoro_tts bf16 cpu:reduce_op
+kokoro_tts f16 cpu:reduce_op
+kokoro_gguf f32 cpu:reduce_op
+kokoro_gguf bf16 cpu:reduce_op
+kokoro_gguf f16 cpu:reduce_op
+qwen3_tts f32 cpu:reduce_op
+qwen3_tts bf16 cpu:reduce_op widened:convert_bf16
+qwen3_tts f16 cpu:reduce_op widened:convert_f16,widen_f16

@@ -1,0 +1,59 @@
+# case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+gemma3_vl f32 cpu:const_set,nonzero,reduce_op,to_dtype
+gemma3_vl bf16 cpu:const_set,nonzero,reduce_op,to_dtype
+gemma3_vl f16 cpu:const_set,nonzero,reduce_op,to_dtype widened:convert_f16,widen_f16
+qwen2_vl f32 cpu:const_set,copy2d,copy_strided_src,to_dtype
+qwen2_vl bf16 cpu:const_set,copy2d,copy_strided_src,to_dtype widened:convert_bf16
+qwen2_vl f16 cpu:const_set,copy2d,copy_strided_src,to_dtype widened:convert_f16,widen_f16
+qwen2_5_vl f32 cpu:const_set,copy2d,copy_strided_src,to_dtype
+qwen2_5_vl bf16 off cpu:const_set,copy2d,copy_strided_src,to_dtype widened:convert_bf16
+qwen2_5_vl f16 cpu:const_set,copy2d,copy_strided_src,to_dtype widened:convert_f16,widen_f16
+qwen3_vl f32 off cpu:const_set,copy2d,copy_strided_src,gather,index_select,to_dtype
+qwen3_vl bf16 cpu:const_set,copy2d,copy_strided_src,gather,index_select,to_dtype
+qwen3_vl f16 cpu:const_set,copy2d,copy_strided_src,gather,index_select,to_dtype widened:convert_f16,convert_half_f16,widen_f16
+qwen3_vl_moe f32 off cpu:const_set,copy2d,copy_strided_src,gather,index_select,to_dtype
+qwen3_vl_moe bf16 cpu:const_set,copy2d,copy_strided_src,gather,index_select,to_dtype
+qwen3_vl_moe f16 cpu:const_set,copy2d,copy_strided_src,gather,index_select,to_dtype widened:convert_f16,convert_half_f16,widen_f16
+qwen3_5_moe_vl f32 cpu:const_set,copy2d,copy_strided_src,gather,index_select,to_dtype
+qwen3_5_moe_vl bf16 cpu:const_set,copy2d,copy_strided_src,gather,index_select,to_dtype
+qwen3_5_moe_vl f16 cpu:const_set,copy2d,copy_strided_src,gather,index_select,to_dtype widened:convert_f16,convert_half_f16,widen_f16
+exaone4_5_vl f32 cpu:const_set,copy2d,copy_strided_src,to_dtype
+exaone4_5_vl bf16 cpu:const_set,copy2d,copy_strided_src,to_dtype widened:convert_bf16
+exaone4_5_vl f16 cpu:const_set,copy2d,copy_strided_src,to_dtype widened:convert_f16,widen_f16
+paddleocr_vl f32 cpu:to_dtype
+paddleocr_vl bf16 cpu:to_dtype widened:convert_bf16
+paddleocr_vl f16 cpu:to_dtype widened:convert_f16,widen_f16
+deepseek_ocr f32 cpu:reduce_op
+deepseek_ocr bf16 widened:convert_bf16
+deepseek_ocr f16 widened:convert_f16,convert_half_f16,widen_f16
+granite4_vision f32 cpu:const_set,reduce_op,to_dtype
+granite4_vision bf16 cpu:const_set,reduce_op,to_dtype widened:convert_bf16
+granite4_vision f16 cpu:const_set,reduce_op,to_dtype widened:convert_f16,convert_half_f16,widen_f16
+llava15 f32 cpu:cmp,const_set,copy2d,index_select,maximum,minimum,nonzero,to_dtype
+llava15 bf16 cpu:cmp,const_set,copy2d,index_select,maximum,minimum,nonzero,to_dtype
+llava15 f16 cpu:cmp,const_set,copy2d,index_select,maximum,minimum,nonzero,to_dtype widened:convert_f16,convert_half_f16,widen_f16
+llava_next f32 cpu:cmp,const_set,copy2d,index_select,maximum,minimum,nonzero,reduce_op,to_dtype
+llava_next bf16 cpu:cmp,const_set,copy2d,index_select,maximum,minimum,nonzero,to_dtype
+llava_next f16 cpu:cmp,const_set,copy2d,index_select,maximum,minimum,nonzero,to_dtype widened:convert_f16,convert_half_f16,widen_f16
+muse_glimmer f32 cpu:const_set,copy2d,copy_strided_src
+muse_glimmer bf16 cpu:const_set,copy2d,copy_strided_src widened:convert_bf16
+muse_glimmer f16 cpu:const_set,copy2d,copy_strided_src widened:convert_f16,widen_f16
+voxtral bf16 widened:convert_bf16
+voxtral f16 widened:convert_f16,widen_f16
+qwen2_audio bf16 widened:convert_bf16
+qwen2_audio f16 widened:convert_f16,widen_f16
+audio_flamingo3 bf16 widened:convert_bf16
+audio_flamingo3 f16 widened:convert_f16,widen_f16
+glm_asr f32 cpu:reduce_op
+glm_asr bf16 widened:convert_bf16
+glm_asr f16 widened:convert_f16,convert_half_f16,widen_f16
+ultravox bf16 widened:convert_bf16
+ultravox f16 widened:convert_f16,widen_f16
+meralion2 bf16 widened:convert_bf16
+meralion2 f16 widened:convert_f16,widen_f16
+granite_speech bf16 widened:convert_bf16
+granite_speech f16 widened:convert_f16,widen_f16
+qwen3_asr bf16 widened:convert_bf16
+qwen3_asr f16 widened:convert_f16,widen_f16
+vibevoice_asr bf16 widened:convert_bf16
+vibevoice_asr f16 widened:convert_f16,widen_f16

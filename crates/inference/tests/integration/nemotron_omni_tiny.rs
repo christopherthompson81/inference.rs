@@ -374,7 +374,7 @@ fn tokenizer() -> anyhow::Result<String> {
     Ok(tokenizer.to_string())
 }
 
-fn checkpoint() -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn checkpoint() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for file in FIXTURE_FILES {
         std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;

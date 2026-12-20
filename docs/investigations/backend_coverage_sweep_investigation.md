@@ -1314,3 +1314,90 @@ Q4_K would have taken a 2-byte offset the word loads misread).
   bf16/f16 rows widen as llama's do (logits).
 - 780M, bf16, 32 heads of 64 (a 2048-wide layer), one time-mix with its output read back, kernel vs the host path:
   RWKV-7 decode 0.13 vs 0.76 ms, 512-token prompt 3.7 vs 50.1 ms; RWKV-6 0.11 vs 0.63 ms, 1.5 vs 30.8 ms.
+
+## Run 53 - 2026-12-20 05:00
+
+#1304 continued: non-text model categories, specialized ops, speculative drafters, LoRA, control vectors, quantized
+whole models, and remaining unswept text/omni architectures across CPU, CUDA, and Vulkan in F32, BF16, and F16
+(`crates/inference/tests/integration/model_matrix/{embeddings,multimodal,speech,diffusion,layout,recon,extras}.rs`;
+92 new cases across 8 new gap-list pairs, AMD lists synced from this machine's RTX 3090 NVIDIA lists).
+
+Coverage added:
+- Embeddings, rerankers, and decision (14): BERT embed/rerank, Jina v3, Nomic BERT dense/MoE, ModernBERT, NeoBERT,
+  Llama embed, Qwen3 embed, Laya decision, and GGUF BERT/ModernBERT/Nomic-MoE/Qwen3 embed.
+- Vision-language, OCR, and Audio LLMs (22): Gemma 3 VL, Qwen2/2.5/3/3-MoE/3.5-MoE VL, EXAONE 4.5 VL, PaddleOCR-VL,
+  DeepSeek-OCR, Granite 4 Vision, LLaVA 1.5/NeXT, Muse Glimmer; Voxtral, Qwen2-Audio, Audio Flamingo 3, GLM-ASR,
+  Ultravox, MERaLiON-2, Granite Speech, Qwen3-ASR, VibeVoice-ASR.
+- Speech (13): Parakeet CTC, Parakeet TDT `.nemo`, Parakeet GGUF, Whisper, Cohere ASR, VibeVoice Streaming,
+  Sortformer `.nemo`, Nemotron-3 Diarization, Silero VAD (GGUF/LSTM), VoxLingua16k LID (ECAPA-TDNN), Kokoro TTS
+  (safetensors + GGUF), Qwen3-TTS.
+- Diffusion (6): HiDream-O1 generation, edit, and F32 GGUF; FLUX AutoEncoder; Wan CLIP image encoder; WorldStereo
+  Wan transformer + ControlNet.
+- Document layout (3): DocLayout-YOLO, PP-DocLayoutV3 (MSDA + masks), PP-DocLayoutV4 (MSDA + quads + reading order).
+- 3D reconstruction / generation (8): TRELLIS.2 SparseConv, StructureDecoder, ShapeFlow DiT, ShapeDecoder,
+  ShapeEncoder; LATO.2 full 3D-RoPE+cross and shifted-window sparse transformers; Gaussian splatting SSIM.
+- Quantized whole models, LoRA, control vectors, and remaining architectures (20): GGUF Llama (Q8_0, Q4_K, Q6_K,
+  IQ4_XS, IQ4_KT, MXFP4, NVFP4), ISQ Llama (Q8_0, Q4_K), runtime LoRA (safetensors + adjacent-RoPE GGUF), control
+  vector steering, Mamba-2, Falcon-Mamba, Jamba, GraniteMoE-Shared, OLMoE, Inkling 2, Nemotron Omni, Voxtral Realtime.
+- Speculative drafters (6, paged-gated): EAGLE-3 (safetensors + GGUF), Qwen3.5 built-in MTP, DFlash, DSpine, DFlash 2
+  on Muse Glimmer.
+
+Clean categories (0 errors, 0 off, 0 Vulkan host round trips; only 16-bit widening on Vulkan):
+- All 14 embeddings/rerankers/decision models across CPU, CUDA, Vulkan (BERT embed/rerank 100% native even in 16-bit).
+- 8 of 9 audio LLMs (all except `glm_asr` `cpu:reduce_op` in F32).
+- All 8 TRELLIS.2 / LATO.2 / SSIM 3D recon cases across CPU, CUDA, Vulkan (once `lato2_stack_swin` spans 2 windows).
+- All 6 speculative drafter families on CUDA (`cuda-drafters.gaps` empty).
+- Runtime LoRA (safetensors + GGUF), control vectors, Mamba-2, GraniteMoE, OLMoE, Voxtral Realtime, ISQ Q8_0/Q4_K,
+  and GGUF Q8_0/Q4_K/Q6_K/IQ4_XS/MXFP4/NVFP4 on Vulkan (0 errors, 0 host round trips).
+
+Real gaps uncovered (diagnosed with `INFERENCE_VULKAN_TRACE_FALLBACKS=1` and per-entry error/RMS tables):
+1. EAGLE-3 panics out-of-bounds on Vulkan and CPU-paged builds (`index out of bounds: the len is 4 but the index is 4`
+   at `crates/inference-nn/src/model/forward.rs:63:57`): `crates/inference-core/src/speculative/config.rs:185` guards
+   `cache_config.with_auxiliary_layers(eagle3.auxiliary_layers())` behind `cfg(all(feature = "cuda", unix))` and
+   `device.is_cuda()`, so Vulkan and CPU-paged builds attach EAGLE-3 without allocating its KV cache layer.
+2. Vulkan speculative drafting/verification errors on BF16 and F16 logits (`a Vulkan kernel takes F32, got BF16/F16`):
+   `crates/inference-nn/src/sampler.rs` (`vulkan_ranked_support:1855`, `ranked_speculative_rows:1947`) and
+   `crates/inference-drafters/src/dflash.rs:1602` pass 16-bit logits straight to `vulkan::ranked_top_k`, which requires
+   `DType::F32`. Breaks `qwen3_5_builtin_mtp` and `dflash2_glimmer` in BF16/F16 on Vulkan.
+3. CUDA Inkling 2 errors in F16 (`Inkling 2: the pool convolution does not take this layout`):
+   `crates/inference-nn/src/cuda/inkling.rs:41` (`takes`) accepts only `F32 | BF16`, returning `None` for `F16`, which
+   bails at `crates/inference-models-other/src/inkling2.rs:654`. CPU and Vulkan succeed in F16.
+4. CPU 16-bit Conformer/NeMo errors (`rel-shift-softmax takes f32 scores`):
+   `crates/inference-models-speech/src/parakeet/encoder.rs:515` (`RelShiftSoftmax::cpu_fwd`) rejects non-F32 scores
+   without casting. Breaks 6 models in BF16 and F16 on CPU: `parakeet_ctc`, `parakeet_tdt_nemo`, `parakeet_gguf`,
+   `cohere_asr`, `sortformer_nemo`, and `nemotron_omni`.
+5. `inference-recon` `lato2::transformer::varlen` errors on single-window batches (`index-select only supports
+   contiguous tensors`) off CUDA 16-bit flash attention: when `cu.len() == 2`, `Tensor::cat(&parts, 0)` at
+   `crates/inference-recon/src/lato2/transformer.rs:124` returns the lone transposed slice non-contiguous, failing
+   `.index_select(back, 0)` at line 211 on CPU, Vulkan, and CUDA F32.
+6. Vulkan Mamba-1 (`falcon_mamba`, `jamba`) has no Vulkan selective-scan kernel:
+   `crates/inference-models-other/src/granite.rs:1862` gates `vulkan::ssm_scan_step` on `self.selection.is_none()`
+   (Mamba-2 only), routing all Mamba-1 decode steps through `selective_scan_cpu_slots` / `selective_scan_cpu`.
+7. Vulkan vision-language, HiDream-O1, Wan CLIP, and DSpine silent host round trips on integer/byte/strided/index ops:
+   `const_set U8` (`siglip.rs:521`), `copy2d U8` (`qwen2vl/mod.rs:466`), `copy_strided_src U8/F32`
+   (`pipeline/diffusion.rs:364`, `qwen_vl_inputs.rs:1306`), `cmp/maximum/minimum I64` (`llava/model.rs:52,412`),
+   `gather I64` (`mrope.rs:50`), `index_select F32/BF16/F16` (`qwen3_vl.rs:624,704`, `wan_image_encoder`),
+   `nonzero U8/U32` (`llava/model.rs:52`, `gemma3/mod.rs:152`), `reduce_op U8/U32` (`siglip.rs:180`,
+   `granite4_vision/mod.rs:286`), and `to_dtype U8/I64/U32/F32` (`inference-vision/src/utils.rs:16`,
+   `layers/mod.rs:1352`, `qwen3_vl/mod.rs:762`, `dspine.rs:221,571`).
+8. Vulkan non-last-dim / multi-dim `reduce_op F32` host round trips in `kokoro_tts`, `kokoro_gguf`
+   (`kokoro/prosody.rs:181`), `qwen3_tts`, `deepseek_ocr` (`vision/sam.rs:92` `layer_norm_2d`), `glm_asr`, and
+   `llava_next`.
+9. `inference-layout` has no Vulkan custom ops (`msda`, `im2col`, `mask_box`, `depthwise`; `has_kernels` is CPU/CUDA
+   only), and the generic MSDA fallback (`pp_doclayout_v3/decoder.rs:160`) triggers `cpu:mul U8` host round trips on
+   every level of every decoder layer in `pp_doclayout_v3` and `pp_doclayout_v4`. (`PPDocLayoutV3`/`V4` are F32-only
+   on all backends; `DocLayoutYolo` rejects 16-bit on CPU/CUDA while succeeding via generic ops on Vulkan.)
+10. Vulkan `gguf_llama_iq4_kt` errors on load (`Iq4Kt weights are not supported on Vulkan`, already tracked in #1463).
+
+Non-bug `off` rows verified by measurement:
+- CUDA `gguf_llama_{q4_k,iq4_xs,iq4_kt,mxfp4,nvfp4}` (5.6e-2 to 1.7e-1 vs CPU F32): expected MMQ `Q8_1` activation
+  quantization / NVFP4 pair-scale folding amplified through 2 random-weight layers (Vulkan `q4_k` shows 1.6e-1 for the
+  same reason, while Vulkan `mxfp4`/`nvfp4` dequantize to F32 and score 1.8e-3 / 3.5e-3).
+- Vulkan `silero_vad` F32/F16 (5.0e-3 vs CUDA 3.9e-5): `matmul_f32_cm64` f16 matrix-core rounding over ~60 sequential
+  LSTM steps (Silero ignores `with_dtype`, so its CPU F16 baseline is 0.0).
+- `wan_transformer` CUDA (7.1e-3) / Vulkan (4.1e-3): `WorldStereoTransformer` hardcodes `ACT_DTYPE = BF16`, so its CPU
+  F16 baseline is 0.0 while BF16 rounding passes the 2e-2 BF16 floor.
+- `qwen3_vl` (5.3e-3), `qwen3_vl_moe` (3.4e-3), `qwen2_5_vl` BF16 (6.1e-2), and `inkling2` BF16 (6.3e-1 CUDA, 6.1e-1
+  Vulkan vs 2.8e-1 CPU): 2.2-2.6x CPU baseline on random weights (just past the 2.0x factor).
+- `pp_doclayout_v3` Vulkan F32 (3.2e-2 vs CUDA 5.2e-7): `matmul_f32_cm64` f16 rounding perturbs near-tied random
+  encoder top-K query selection (`pp_doclayout_v4` dropped `off` once aligned by `query_sources`).

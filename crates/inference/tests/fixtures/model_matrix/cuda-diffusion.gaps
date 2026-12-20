@@ -1,0 +1,3 @@
+# case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+wan_transformer f32 off
+wan_transformer f16 off

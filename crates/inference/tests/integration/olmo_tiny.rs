@@ -101,6 +101,17 @@ async fn generates(dir: &tempfile::TempDir) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn tiny_olmoe() -> anyhow::Result<tempfile::TempDir> {
+    let mut olmoe = common("OlmoeForCausalLM", "olmoe");
+    olmoe["rms_norm_eps"] = 1e-5.into();
+    olmoe["num_experts"] = EXPERTS.into();
+    olmoe["num_experts_per_tok"] = 2.into();
+    let olmoe_spec =
+        serde_json::from_value::<inference_models_other::olmo::OlmoeConfig>(olmoe.clone())?
+            .decoder_spec();
+    checkpoint(olmoe, olmoe_spec, expert_shapes(EXPERTS))
+}
+
 #[tokio::test]
 async fn every_olmo_class_loads_and_generates() -> anyhow::Result<()> {
     let mut olmo = common("OlmoForCausalLM", "olmo");
