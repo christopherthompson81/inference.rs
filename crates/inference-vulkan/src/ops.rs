@@ -5611,6 +5611,129 @@ impl Recorder<'_> {
     }
 }
 
+pub(crate) const MS_DEFORM_ATTN_BINDINGS: usize = 4;
+pub(crate) const MS_DEFORM_ATTN_PUSH_BYTES: u32 = 22 * 4;
+const MS_DEFORM_ATTN_THREADS: usize = 256;
+
+/// Multi-scale deformable attention (bilinear, zero-padded) over up to 4 spatial levels: `v (b, s, h, d)`,
+/// `loc (b, q, h, l, p, 2)`, `attn (b, q, h, l, p)` -> `out (b, q, h * d)` in f32 or `half` 16-bit float.
+pub struct MsDeformAttn<'a> {
+    pub b: usize,
+    pub s: usize,
+    pub q: usize,
+    pub h: usize,
+    pub d: usize,
+    pub p: usize,
+    pub levels: &'a [(usize, usize)],
+    pub v: At<'a>,
+    pub loc: At<'a>,
+    pub attn: At<'a>,
+    pub half: Option<Half>,
+    pub out: &'a Arc<Buffer>,
+}
+
+impl MsDeformAttn<'_> {
+    pub const MAX_LEVELS: usize = 4;
+}
+
+impl Recorder<'_> {
+    pub fn ms_deform_attn(&self, op: &MsDeformAttn<'_>) -> Result<()> {
+        let l = op.levels.len();
+        if l == 0 || l > MsDeformAttn::MAX_LEVELS {
+            return Err(Error::Invalid(format!(
+                "ms_deform_attn takes 1..={} levels, got {l}",
+                MsDeformAttn::MAX_LEVELS
+            )));
+        }
+        let n = op.b * op.q * op.h * op.d;
+        let elem_bytes = if op.half.is_some() { 2 } else { 4 };
+        if op.out.len() < n * elem_bytes {
+            return Err(Error::Invalid(format!(
+                "ms_deform_attn output of {n} elems"
+            )));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let mut lh = [0usize; MsDeformAttn::MAX_LEVELS];
+        let mut lw = [0usize; MsDeformAttn::MAX_LEVELS];
+        let mut ls = [0usize; MsDeformAttn::MAX_LEVELS];
+        let mut acc = 0usize;
+        for (i, &(h, w)) in op.levels.iter().enumerate() {
+            lh[i] = h;
+            lw[i] = w;
+            ls[i] = acc;
+            acc += h * w;
+        }
+        if acc != op.s {
+            return Err(Error::Invalid(format!(
+                "ms_deform_attn level shapes cover {acc} tokens, expected {}",
+                op.s
+            )));
+        }
+        let mut all = Vec::with_capacity(22);
+        all.extend_from_slice(&[
+            n, op.s, op.q, op.h, op.d, l, op.p, op.v.1, op.loc.1, op.attn.1,
+        ]);
+        all.extend_from_slice(&lh);
+        all.extend_from_slice(&lw);
+        all.extend_from_slice(&ls);
+        let bytes = words(&all)?;
+        let kernel = match op.half {
+            None => &self.context.kernels.ms_deform_attn,
+            Some(Half::Bf16) => &self.context.kernels.ms_deform_attn_bf16,
+            Some(Half::F16) => &self.context.kernels.ms_deform_attn_f16,
+        };
+        let groups = n.div_ceil(MS_DEFORM_ATTN_THREADS).min(MAX_DISPATCH_GROUPS) as u32;
+        let buffers = [op.v.0, op.loc.0, op.attn.0, op.out];
+        kernel.dispatch(self, &buffers.map(|b| b.buffer), &bytes, [groups, 1, 1]);
+        for buffer in buffers {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) const MASK_TO_BOX_BINDINGS: usize = 2;
+pub(crate) const MASK_TO_BOX_PUSH_BYTES: u32 = 3 * 4;
+
+/// Normalized cxcywh bounding box of each `(rows, h * w)` f32 mask row's `> 0` pixels (zeros when empty),
+/// written as `(rows, 4)` f32 into `out`.
+pub struct MaskToBox<'a> {
+    pub rows: usize,
+    pub h: usize,
+    pub w: usize,
+    pub masks: At<'a>,
+    pub out: &'a Arc<Buffer>,
+}
+
+impl Recorder<'_> {
+    pub fn mask_to_box(&self, op: &MaskToBox<'_>) -> Result<()> {
+        if op.h == 0 || op.w == 0 || op.rows > MAX_DISPATCH_GROUPS || op.out.len() < op.rows * 4 * 4
+        {
+            return Err(Error::Invalid(format!(
+                "mask_to_box of {} rows of {}x{}",
+                op.rows, op.h, op.w
+            )));
+        }
+        if op.rows == 0 {
+            return Ok(());
+        }
+        let bytes = words(&[op.masks.1, op.h, op.w])?;
+        let buffers = [op.masks.0, op.out];
+        self.context.kernels.mask_to_box.dispatch(
+            self,
+            &buffers.map(|b| b.buffer),
+            &bytes,
+            [op.rows as u32, 1, 1],
+        );
+        for buffer in buffers {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

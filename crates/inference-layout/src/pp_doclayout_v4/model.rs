@@ -458,7 +458,7 @@ impl PPDocLayoutV4 {
             .index_select(&topk, 0)?
             .reshape((b, q, QUAD_COORDS))?;
 
-        let bh_offset = if crate::has_kernels(pixel_values.device()) {
+        let bh_offset = if crate::has_msda_kernel(pixel_values.device()) {
             None
         } else {
             let bh = b * base.decoder_attention_heads;

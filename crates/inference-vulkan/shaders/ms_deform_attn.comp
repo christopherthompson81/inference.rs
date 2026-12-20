@@ -1,0 +1,4 @@
+#version 450
+// Multi-scale deformable attention over f32 tensors.
+#extension GL_GOOGLE_include_directive : require
+#include "ms_deform_attn_main.glsl"

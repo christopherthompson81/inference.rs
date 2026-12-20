@@ -100,6 +100,8 @@ impl MsDeformAttn {
         let loc = ref_xy.broadcast_add(&offsets.broadcast_mul(&step)?)?;
         let out = if let Some(bh_offset) = &ctx.bh_offset {
             sample_ops(&value, &loc, &attn, ctx.geom, bh_offset)?
+        } else if value.device().is_vulkan() {
+            inference_tensor::vulkan::ms_deform_attn(&value, &loc, &attn, &ctx.geom.shapes)?
         } else {
             crate::msda::ms_deform_attn(&value, &loc, &attn, &ctx.geom.shapes)?
         };
@@ -107,8 +109,8 @@ impl MsDeformAttn {
     }
 }
 
-/// Multi-scale deformable attention across all backends: uses the fused CPU/CUDA kernel when available, otherwise the
-/// generic tensor-op sampler.
+/// Multi-scale deformable attention across all backends: uses the fused CPU/CUDA/Vulkan kernel when available,
+/// otherwise the generic tensor-op sampler.
 pub fn ms_deform_attn_for_device(
     value: &Tensor,
     loc: &Tensor,
@@ -116,8 +118,21 @@ pub fn ms_deform_attn_for_device(
     shapes: &[(usize, usize)],
 ) -> Result<Tensor> {
     let dev = value.device();
+    if dev.is_vulkan() {
+        return inference_tensor::vulkan::ms_deform_attn(value, loc, attn, shapes);
+    }
     if crate::has_kernels(dev) {
-        return crate::msda::ms_deform_attn(value, loc, attn, shapes);
+        let dtype = value.dtype();
+        if dtype == DType::F32 && loc.dtype() == DType::F32 && attn.dtype() == DType::F32 {
+            return crate::msda::ms_deform_attn(value, loc, attn, shapes);
+        }
+        return crate::msda::ms_deform_attn(
+            &value.to_dtype(DType::F32)?,
+            &loc.to_dtype(DType::F32)?,
+            &attn.to_dtype(DType::F32)?,
+            shapes,
+        )?
+        .to_dtype(dtype);
     }
     let (b, _, h, _) = value.dims4()?;
     let geom = LevelGeom::new(shapes.to_vec());
@@ -134,18 +149,20 @@ fn sample_ops(
     geom: &LevelGeom,
     bh_offset: &Tensor,
 ) -> Result<Tensor> {
+    let out_dtype = value.dtype();
     let (b, s, h, hd) = value.dims4()?;
     let &[_, q, _, l, p, _] = loc.dims() else {
         inference_tensor::bail!("sampling locations must be rank 6");
     };
     let d = h * hd;
     let value = value
+        .to_dtype(DType::F32)?
         .transpose(1, 2)?
         .contiguous()?
         .reshape((b * h * s, hd))?;
-    // (b, h, q, l, p, 2)
-    let loc = loc.permute((0, 2, 1, 3, 4, 5))?;
-    let attn = attn.permute((0, 2, 1, 3, 4))?;
+    // (b, h, q, l, p, 2); coordinates and weights in f32 so indices stay exact past 256
+    let loc = loc.to_dtype(DType::F32)?.permute((0, 2, 1, 3, 4, 5))?;
+    let attn = attn.to_dtype(DType::F32)?.permute((0, 2, 1, 3, 4))?;
 
     let mut idx_l = Vec::with_capacity(l);
     let mut w_l = Vec::with_capacity(l);
@@ -173,13 +190,14 @@ fn sample_ops(
             } else {
                 fy.clone()
             };
-            // zero padding: out-of-bounds taps get zero weight and a clamped (harmless) index
+            // zero padding: out-of-bounds taps get zero weight and a clamped (harmless) index;
+            // widen masks to f32 before multiplying so devices without a u8 mul kernel stay on-device
             let valid = xc
                 .ge(0.)?
-                .mul(&xc.le((lw - 1) as f64)?)?
-                .mul(&yc.ge(0.)?)?
-                .mul(&yc.le((lh - 1) as f64)?)?
-                .to_dtype(DType::F32)?;
+                .to_dtype(DType::F32)?
+                .mul(&xc.le((lw - 1) as f64)?.to_dtype(DType::F32)?)?
+                .mul(&yc.ge(0.)?.to_dtype(DType::F32)?)?
+                .mul(&yc.le((lh - 1) as f64)?.to_dtype(DType::F32)?)?;
             let xi = xc.clamp(0., (lw - 1) as f64)?;
             let yi = yc.clamp(0., (lh - 1) as f64)?;
             idx_c.push((yi.affine(lw as f64, geom.starts[lvl] as f64)? + xi)?);
@@ -204,7 +222,8 @@ fn sample_ops(
     w.matmul(&sampled)?
         .reshape((b, h, q, hd))?
         .transpose(1, 2)?
-        .reshape((b, q, d))
+        .reshape((b, q, d))?
+        .to_dtype(out_dtype)
 }
 
 pub struct DecoderLayer {

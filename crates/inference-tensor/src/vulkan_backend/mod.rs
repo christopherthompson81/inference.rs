@@ -4588,6 +4588,116 @@ pub(crate) fn ranked_top_k(logits: &Tensor, temperature: f64) -> Result<Tensor> 
     ))
 }
 
+pub(crate) fn ms_deform_attn(
+    value: &Tensor,
+    loc: &Tensor,
+    attn: &Tensor,
+    levels: &[(usize, usize)],
+) -> Result<Tensor> {
+    if levels.is_empty() || levels.len() > inference_vulkan::MsDeformAttn::MAX_LEVELS {
+        crate::bail!(
+            "ms_deform_attn supports 1..={} levels, got {}",
+            inference_vulkan::MsDeformAttn::MAX_LEVELS,
+            levels.len()
+        );
+    }
+    let (b, s, h, d) = value.dims4()?;
+    let ld = loc.dims();
+    let [lb, q, lh, l, p, two] = ld[..] else {
+        crate::bail!("ms_deform_attn: loc must be rank 6, got {ld:?}");
+    };
+    if lb != b || lh != h || l != levels.len() || two != 2 || attn.dims() != [b, q, h, l, p] {
+        crate::bail!(
+            "ms_deform_attn: shape mismatch {:?} {:?} {:?}",
+            value.dims(),
+            loc.dims(),
+            attn.dims()
+        );
+    }
+    let dtype = value.dtype();
+    if !computed(dtype) || loc.dtype() != dtype || attn.dtype() != dtype {
+        crate::bail!(
+            "ms_deform_attn takes matching F32, BF16 or F16 tensors, got {:?}, {:?}, {:?}",
+            dtype,
+            loc.dtype(),
+            attn.dtype()
+        );
+    }
+    let (value, loc, attn) = (value.contiguous()?, loc.contiguous()?, attn.contiguous()?);
+    let half = half_of(dtype);
+    let (v, v_off) = bound(&value, dtype)?;
+    let (l_buf, loc_off) = bound(&loc, dtype)?;
+    let (a_buf, attn_off) = bound(&attn, dtype)?;
+    let device = value.device().as_vulkan_device()?.clone();
+    let count = b * q * h * d;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(count * dtype.size_in_bytes()))?),
+        device: device.clone(),
+        count,
+        dtype,
+    };
+    device
+        .context
+        .record(|r| {
+            r.ms_deform_attn(&inference_vulkan::MsDeformAttn {
+                b,
+                s,
+                q,
+                h,
+                d,
+                p,
+                levels,
+                v: (&v, v_off),
+                loc: (&l_buf, loc_off),
+                attn: (&a_buf, attn_off),
+                half,
+                out: &out.buffer,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(tensor_of(out, (b, q, h * d)))
+}
+
+pub(crate) fn mask_to_box(masks: &Tensor, h: usize, w: usize) -> Result<Tensor> {
+    let (b, q, n) = masks.dims3()?;
+    if n != h * w {
+        crate::bail!("mask_to_box: {n} pixels for a {h}x{w} grid");
+    }
+    let masks = if masks.dtype() == DType::F32 {
+        masks.contiguous()?
+    } else if computed(masks.dtype()) {
+        widened(masks)?
+    } else {
+        crate::bail!(
+            "a Vulkan kernel takes F32, BF16 or F16, got {:?}",
+            masks.dtype()
+        );
+    };
+    let (m, m_off) = bound(&masks, DType::F32)?;
+    let device = masks.device().as_vulkan_device()?.clone();
+    let rows = b * q;
+    let count = rows * 4;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(count * 4))?),
+        device: device.clone(),
+        count,
+        dtype: DType::F32,
+    };
+    device
+        .context
+        .record(|r| {
+            r.mask_to_box(&inference_vulkan::MaskToBox {
+                rows,
+                h,
+                w,
+                masks: (&m, m_off),
+                out: &out.buffer,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(tensor_of(out, (b, q, 4)))
+}
+
 pub(crate) fn ranked_draw(packed: &Tensor, params: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
     let k = inference_vulkan::RankedTopK::K;
     let (rows, width) = packed.dims2()?;
@@ -8440,6 +8550,131 @@ mod tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    // Vulkan mask_to_box matches the exact CPU bbox reduction, including empty masks
+    #[test]
+    fn vulkan_mask_to_box_matches_cpu() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        const H: usize = 12;
+        const W: usize = 16;
+        let mut rows = vec![-1.0f32; 3 * H * W];
+        // row 0: empty (all <= 0); row 1: single pixel at (y=3, x=5); row 2: box x in 2..=11, y in 4..=9
+        rows[H * W + 3 * W + 5] = 0.5;
+        rows[2 * H * W + 4 * W + 2] = 1.0;
+        rows[2 * H * W + 9 * W + 11] = 2.0;
+        let masks = Tensor::from_vec(rows, (1, 3, H * W), &vk)?;
+        let got = crate::vulkan::mask_to_box(&masks, H, W)?
+            .squeeze(0)?
+            .to_vec2::<f32>()?;
+        let want = [
+            [0.0, 0.0, 0.0, 0.0],
+            [
+                (5.0 / 16.0 + 6.0 / 16.0) * 0.5,
+                (3.0 / 12.0 + 4.0 / 12.0) * 0.5,
+                1.0 / 16.0,
+                1.0 / 12.0,
+            ],
+            [
+                (2.0 / 16.0 + 12.0 / 16.0) * 0.5,
+                (4.0 / 12.0 + 10.0 / 12.0) * 0.5,
+                10.0 / 16.0,
+                6.0 / 12.0,
+            ],
+        ];
+        for (r, (g, w)) in got.iter().zip(&want).enumerate() {
+            for (c, (gv, wv)) in g.iter().zip(w).enumerate() {
+                assert!((gv - wv).abs() < 1e-6, "row {r} col {c}: {gv} vs {wv}");
+            }
+        }
+        Ok(())
+    }
+
+    // Vulkan ms_deform_attn matches CPU bilinear sampling across F32, BF16, and F16
+    #[test]
+    fn vulkan_ms_deform_attn_matches_cpu() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        const B: usize = 2;
+        const Q: usize = 5;
+        const H: usize = 3;
+        const D: usize = 8;
+        const P: usize = 4;
+        let levels = [(4usize, 5usize), (2, 3)];
+        let s: usize = levels.iter().map(|(h, w)| h * w).sum();
+        let l = levels.len();
+        let v_cpu = Tensor::randn(0f32, 1.0, (B, s, H, D), &Device::Cpu)?;
+        // include out-of-bounds locations to exercise zero-padding
+        let loc_cpu = Tensor::rand(-0.2f32, 1.2, (B, Q, H, l, P, 2), &Device::Cpu)?;
+        let attn_cpu = Tensor::rand(0f32, 1.0, (B, Q, H, l, P), &Device::Cpu)?;
+        for (dtype, tol) in [
+            (DType::F32, 1e-5f32),
+            (DType::BF16, 2e-2),
+            (DType::F16, 5e-3),
+        ] {
+            let v_t = v_cpu.to_dtype(dtype)?;
+            let loc_t = loc_cpu.to_dtype(dtype)?;
+            let attn_t = attn_cpu.to_dtype(dtype)?;
+            let got = crate::vulkan::ms_deform_attn(
+                &v_t.to_device(&vk)?,
+                &loc_t.to_device(&vk)?,
+                &attn_t.to_device(&vk)?,
+                &levels,
+            )?;
+            assert_eq!(got.dtype(), dtype);
+            let got_f = got.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let vf = v_t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let lf = loc_t
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let af = attn_t
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let mut starts = Vec::with_capacity(l);
+            let mut acc_s = 0;
+            for &(lh, lw) in &levels {
+                starts.push(acc_s);
+                acc_s += lh * lw;
+            }
+            let mut want = vec![0f32; B * Q * H * D];
+            for bqh in 0..B * Q * H {
+                let hh = bqh % H;
+                let bi = (bqh / H) / Q;
+                for (lvl, (&(lh, lw), &start)) in levels.iter().zip(&starts).enumerate() {
+                    for pt in 0..P {
+                        let sidx = (bqh * l + lvl) * P + pt;
+                        let a = af[sidx];
+                        let x = lf[sidx * 2] * lw as f32 - 0.5;
+                        let y = lf[sidx * 2 + 1] * lh as f32 - 0.5;
+                        let (x0, y0) = (x.floor(), y.floor());
+                        let (fx, fy) = (x - x0, y - y0);
+                        for (dx, dy, bw) in [
+                            (0., 0., (1. - fx) * (1. - fy)),
+                            (1., 0., fx * (1. - fy)),
+                            (0., 1., (1. - fx) * fy),
+                            (1., 1., fx * fy),
+                        ] {
+                            let (xc, yc) = (x0 + dx, y0 + dy);
+                            if xc >= 0. && yc >= 0. && xc < lw as f32 && yc < lh as f32 {
+                                let pix = yc as usize * lw + xc as usize;
+                                let row = ((bi * s + start + pix) * H + hh) * D;
+                                for dd in 0..D {
+                                    want[bqh * D + dd] += a * bw * vf[row + dd];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let max_err = got_f
+                .iter()
+                .zip(&want)
+                .map(|(g, w)| (g - w).abs())
+                .fold(0f32, f32::max);
+            assert!(max_err < tol, "{dtype:?}: max_err {max_err} >= {tol}");
         }
         Ok(())
     }

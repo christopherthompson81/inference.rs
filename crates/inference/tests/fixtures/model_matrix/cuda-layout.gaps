@@ -1,8 +1,4 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-msda bf16 error
-msda f16 error
-doclayout_yolo bf16 error
-doclayout_yolo f16 error
 pp_doclayout_v3 bf16 error
 pp_doclayout_v3 f16 error
 pp_doclayout_v4 bf16 error

@@ -1,0 +1,76 @@
+#version 450
+// One 256-thread workgroup per (batch, query) row: block-reduce the normalized cxcywh bounding box of pixels with
+// mask logit > 0 (zeros when empty).
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer M { float m[]; };
+layout(std430, binding = 1) writeonly buffer O { float o[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint m_off;
+    uint h;
+    uint w;
+} pc;
+
+const uint THREADS = 256;
+
+shared int red_x0[THREADS];
+shared int red_y0[THREADS];
+shared int red_x1[THREADS];
+shared int red_y1[THREADS];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint n = pc.h * pc.w;
+    uint base = pc.m_off + row * n;
+    int h = int(pc.h);
+    int w = int(pc.w);
+    int x0 = w;
+    int y0 = h;
+    int x1 = -1;
+    int y1 = -1;
+    for (uint i = t; i < n; i += THREADS) {
+        if (m[base + i] > 0.0) {
+            int y = int(i / pc.w);
+            int x = int(i - uint(y) * pc.w);
+            x0 = min(x0, x);
+            y0 = min(y0, y);
+            x1 = max(x1, x);
+            y1 = max(y1, y);
+        }
+    }
+    red_x0[t] = x0;
+    red_y0[t] = y0;
+    red_x1[t] = x1;
+    red_y1[t] = y1;
+    barrier();
+    for (uint s = THREADS / 2; s > 0; s >>= 1) {
+        if (t < s) {
+            red_x0[t] = min(red_x0[t], red_x0[t + s]);
+            red_y0[t] = min(red_y0[t], red_y0[t + s]);
+            red_x1[t] = max(red_x1[t], red_x1[t + s]);
+            red_y1[t] = max(red_y1[t], red_y1[t + s]);
+        }
+        barrier();
+    }
+    if (t == 0) {
+        uint out_base = row * 4;
+        if (red_x1[0] < 0) {
+            o[out_base] = 0.0;
+            o[out_base + 1] = 0.0;
+            o[out_base + 2] = 0.0;
+            o[out_base + 3] = 0.0;
+            return;
+        }
+        float fx0 = float(red_x0[0]) / float(w);
+        float fy0 = float(red_y0[0]) / float(h);
+        float fx1 = float(red_x1[0] + 1) / float(w);
+        float fy1 = float(red_y1[0] + 1) / float(h);
+        o[out_base] = (fx0 + fx1) * 0.5;
+        o[out_base + 1] = (fy0 + fy1) * 0.5;
+        o[out_base + 2] = fx1 - fx0;
+        o[out_base + 3] = fy1 - fy0;
+    }
+}

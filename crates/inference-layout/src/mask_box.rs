@@ -6,7 +6,10 @@ use rayon::prelude::*;
 
 /// `(b, q, h*w)` mask logits -> `(b, q, 4)` normalized cxcywh of each `> 0` region's pixel bbox (zeros if empty).
 pub fn mask_to_box(masks: &Tensor, h: usize, w: usize) -> Result<Tensor> {
-    if !crate::has_kernels(masks.device()) {
+    if masks.device().is_vulkan() {
+        return inference_tensor::vulkan::mask_to_box(masks, h, w);
+    }
+    if !crate::has_kernels(masks.device()) || masks.dtype() != DType::F32 {
         return mask_to_box_ops(masks, h, w);
     }
     masks.contiguous()?.apply_op1_no_bwd(&MaskToBox { h, w })

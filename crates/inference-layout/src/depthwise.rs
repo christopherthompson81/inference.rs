@@ -9,7 +9,7 @@ pub fn depthwise_conv2d(
     stride: usize,
     padding: usize,
 ) -> Result<Tensor> {
-    if xs.device().is_cuda() {
+    if xs.device().is_cuda() || xs.device().is_vulkan() {
         let c = w.dim(0)?;
         return xs
             .conv2d(w, padding, stride, 1, c)?

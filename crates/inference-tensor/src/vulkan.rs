@@ -1825,6 +1825,34 @@ pub fn ranked_draw(packed: &Tensor, params: &Tensor) -> Result<(Tensor, Tensor, 
 /// The values a row of [`ranked_top_k`] holds.
 pub const RANKED_TOP_K: usize = 128;
 
+/// Multi-scale deformable attention (bilinear, zero-padded) over up to 4 spatial levels: `value (b, s, h, d)`,
+/// `loc (b, q, h, l, p, 2)`, `attn (b, q, h, l, p)` -> `(b, q, h * d)` (f32, bf16, or f16).
+pub fn ms_deform_attn(
+    value: &Tensor,
+    loc: &Tensor,
+    attn: &Tensor,
+    levels: &[(usize, usize)],
+) -> Result<Tensor> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::ms_deform_attn(value, loc, attn, levels);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (value, loc, attn, levels);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
+/// `(b, q, h * w)` mask logits -> `(b, q, 4)` f32 normalized cxcywh bounding box of each `> 0` region (zeros if empty).
+pub fn mask_to_box(masks: &Tensor, h: usize, w: usize) -> Result<Tensor> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::mask_to_box(masks, h, w);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (masks, h, w);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 /// One query a sequence (`q` `(seqs, heads, head_size)`) against f32 vLLM-layout caches through u32 `block_tables`
 /// `(seqs, max_blocks)` over u32 `context_lens`, softmax-scaled by `scale`.
 /// One sequence's prompt rows `q` `(rows, heads, head_size)` over its `context` cached positions (the rows' own
