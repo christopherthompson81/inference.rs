@@ -1,0 +1,531 @@
+//! Native HF-to-GGUF conversion for text decoders: converting tiny Llama 3, Qwen3, Qwen3MoE, and Gemma 2 checkpoints
+//! through `HfGgufSource` + `requantize_source` produces GGUFs whose CPU prompt logprobs match the original safetensors
+//! checkpoints.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use inference::{
+    GgufModelBuilder, Model, ModelDType, PromptInput, PromptLogitsRequest, TextModelBuilder,
+};
+use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
+use inference_quant::requantize::{
+    DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source,
+};
+use inference_tensor::{DType, Device, Tensor};
+use rand::{SeedableRng, rngs::StdRng};
+use rand_distr::{Distribution, Normal};
+
+const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
+const TOKENIZER: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/paddleocr_vl/tiny/tokenizer.json"
+);
+const FIXTURE_FILES: [&str; 3] = [
+    "chat_template.jinja",
+    "generation_config.json",
+    "tokenizer_config.json",
+];
+const CONVERTED_GGUF: &str = "converted.gguf";
+const DEFAULT_PRE_TOKENIZER: &str = "default";
+const VOCAB: usize = 266;
+const HIDDEN: usize = 32;
+const INTERMEDIATE: usize = 48;
+const LAYERS: usize = 2;
+const HEADS: usize = 4;
+const KV_HEADS: usize = 2;
+const HEAD_DIM: usize = 8;
+const EXPERTS: usize = 4;
+const TOP_K: usize = 2;
+const MOE_INTERMEDIATE: usize = 32;
+const WEIGHT_STD: f32 = 0.15;
+const WEIGHT_SEED: u64 = 0x6866_636f;
+const PROMPT_TOKENS: usize = 16;
+const LOGPROB_TOLERANCE: f32 = 1e-4;
+
+fn float_plan() -> RequantizePlan {
+    RequantizePlan {
+        rules: Vec::new(),
+        imatrix: None,
+        quantizer: Quantizer::LlamaCpp,
+        reuse: Vec::new(),
+        only: None,
+        gpu: None,
+        hessians: None,
+        hessian_weights_only: false,
+        gptq_damp: DEFAULT_GPTQ_DAMP,
+        report_hessians: None,
+        checkpoint: None,
+    }
+}
+
+fn random(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
+    let normal = Normal::new(0f32, WEIGHT_STD)?;
+    let count = shape.iter().product::<usize>();
+    let data = (0..count).map(|_| normal.sample(rng)).collect::<Vec<_>>();
+    Ok(Tensor::from_vec(data, shape, &Device::Cpu)?)
+}
+
+fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
+    Ok((random(rng, shape)? + 1.0)?)
+}
+
+fn write_common_files(dir: &Path) -> anyhow::Result<()> {
+    for file in FIXTURE_FILES {
+        std::fs::copy(format!("{FIXTURE}/{file}"), dir.join(file))?;
+    }
+    std::fs::copy(TOKENIZER, dir.join("tokenizer.json"))?;
+    Ok(())
+}
+
+// Minimal SentencePiece ModelProto with `vocab` pieces so Gemma 2 exercises the SPM tokenizer writer.
+fn write_synthetic_spm(dir: &Path, vocab: usize) -> anyhow::Result<()> {
+    fn encode_varint(mut n: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    let mut model = Vec::new();
+    for i in 0..vocab {
+        let text = match i {
+            0 => "<unk>".to_string(),
+            1 => "<s>".to_string(),
+            2 => "</s>".to_string(),
+            _ => format!("p{i}"),
+        };
+        let mut msg = Vec::new();
+        msg.push((1 << 3) | 2);
+        encode_varint(text.len() as u64, &mut msg);
+        msg.extend_from_slice(text.as_bytes());
+        msg.push((2 << 3) | 5);
+        msg.extend_from_slice(&(0.0f32).to_le_bytes());
+        model.push((1 << 3) | 2);
+        encode_varint(msg.len() as u64, &mut model);
+        model.extend_from_slice(&msg);
+    }
+    std::fs::write(dir.join("tokenizer.model"), model)?;
+    Ok(())
+}
+
+fn save_weights(dir: &Path, weights: HashMap<String, Tensor>) -> anyhow::Result<()> {
+    let f32_weights = weights
+        .into_iter()
+        .map(|(name, tensor)| Ok((name, tensor.to_dtype(DType::F32)?)))
+        .collect::<anyhow::Result<HashMap<_, _>>>()?;
+    inference_tensor::safetensors::save(&f32_weights, dir.join("model.safetensors"))?;
+    Ok(())
+}
+
+async fn scores(model: &Model, tokens: Vec<u32>) -> anyhow::Result<Vec<Option<f32>>> {
+    let request = PromptLogitsRequest {
+        reference: None,
+        record_from: None,
+        decode_from: None,
+        model: None,
+        prompt: PromptInput::Tokens(tokens),
+        output: Default::default(),
+        audio: Vec::new(),
+    };
+    Ok(model.prompt_logits(request).await?.token_logprobs)
+}
+
+async fn assert_converted_matches_checkpoint(
+    dir: &Path,
+    tokenizer_pre: Option<&str>,
+) -> anyhow::Result<()> {
+    let source = HfGgufSource::open(
+        dir,
+        &ConvertOptions {
+            outtype: Some(FloatType::F32),
+            tokenizer_pre: tokenizer_pre.map(str::to_string),
+        },
+    )?;
+    let out = tempfile::tempdir()?;
+    requantize_source(
+        &source,
+        &out.path().join(CONVERTED_GGUF),
+        &float_plan(),
+        |_, _, _| {},
+    )?;
+    let tokens = (0..PROMPT_TOKENS)
+        .map(|t| (t * 7 % VOCAB) as u32)
+        .collect::<Vec<_>>();
+    let checkpoint = TextModelBuilder::new(dir.to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .build()
+        .await?;
+    let expected = scores(&checkpoint, tokens.clone()).await?;
+    drop(checkpoint);
+    let gguf = GgufModelBuilder::new(out.path().to_string_lossy(), vec![CONVERTED_GGUF])
+        .with_tok_model_id(dir.to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .build()
+        .await?;
+    let converted = scores(&gguf, tokens).await?;
+    for (i, (a, b)) in expected.iter().zip(&converted).enumerate().skip(1) {
+        let (a, b) = (a.unwrap_or(f32::NAN), b.unwrap_or(f32::NAN));
+        anyhow::ensure!(
+            (a - b).abs() < LOGPROB_TOLERANCE,
+            "token {i}: checkpoint {a}, converted GGUF {b}"
+        );
+    }
+    Ok(())
+}
+
+// Exercises rotary permute on Q/K projections, generated `rope_freqs.weight`, and `general.sampling.*`.
+#[tokio::test]
+async fn converted_llama3_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    let config = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "num_hidden_layers": LAYERS,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "head_dim": HEAD_DIM,
+        "hidden_act": "silu",
+        "max_position_embeddings": 1024,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 500_000.0,
+        "rope_scaling": {
+            "rope_type": "llama3",
+            "factor": 8.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 256
+        },
+        "tie_word_embeddings": false,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED);
+    let mut weights = HashMap::from([
+        (
+            "model.embed_tokens.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        ("model.norm.weight".to_string(), near_one(rng, &[HIDDEN])?),
+        ("lm_head.weight".to_string(), random(rng, &[VOCAB, HIDDEN])?),
+    ]);
+    for i in 0..LAYERS {
+        let p = format!("model.layers.{i}");
+        weights.insert(
+            format!("{p}.input_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_proj.weight"),
+            random(rng, &[HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.k_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.v_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.o_proj.weight"),
+            random(rng, &[HIDDEN, HEADS * HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.gate_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.up_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.down_proj.weight"),
+            random(rng, &[HIDDEN, INTERMEDIATE])?,
+        );
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+}
+
+// Exercises Qwen3 metadata and Q/K RMSNorms without rotary permutation.
+#[tokio::test]
+async fn converted_qwen3_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    let config = serde_json::json!({
+        "architectures": ["Qwen3ForCausalLM"],
+        "model_type": "qwen3",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "num_hidden_layers": LAYERS,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "head_dim": HEAD_DIM,
+        "hidden_act": "silu",
+        "max_position_embeddings": 1024,
+        "max_window_layers": LAYERS,
+        "use_sliding_window": false,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1_000_000.0,
+        "tie_word_embeddings": false,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 1);
+    let mut weights = HashMap::from([
+        (
+            "model.embed_tokens.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        ("model.norm.weight".to_string(), near_one(rng, &[HIDDEN])?),
+        ("lm_head.weight".to_string(), random(rng, &[VOCAB, HIDDEN])?),
+    ]);
+    for i in 0..LAYERS {
+        let p = format!("model.layers.{i}");
+        weights.insert(
+            format!("{p}.input_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_proj.weight"),
+            random(rng, &[HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.k_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.v_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.o_proj.weight"),
+            random(rng, &[HIDDEN, HEADS * HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_norm.weight"),
+            near_one(rng, &[HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.k_norm.weight"),
+            near_one(rng, &[HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.gate_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.up_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.down_proj.weight"),
+            random(rng, &[HIDDEN, INTERMEDIATE])?,
+        );
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+}
+
+// Exercises per-expert 3D stacking (`gate_proj`/`up_proj`/`down_proj`) and F32 router gate weights.
+#[tokio::test]
+async fn converted_qwen3moe_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    let config = serde_json::json!({
+        "architectures": ["Qwen3MoeForCausalLM"],
+        "model_type": "qwen3_moe",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "moe_intermediate_size": MOE_INTERMEDIATE,
+        "num_hidden_layers": LAYERS,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "head_dim": HEAD_DIM,
+        "num_experts": EXPERTS,
+        "num_experts_per_tok": TOP_K,
+        "decoder_sparse_step": 1,
+        "mlp_only_layers": [],
+        "norm_topk_prob": true,
+        "hidden_act": "silu",
+        "max_position_embeddings": 1024,
+        "max_window_layers": LAYERS,
+        "use_sliding_window": false,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1_000_000.0,
+        "tie_word_embeddings": false,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 2);
+    let mut weights = HashMap::from([
+        (
+            "model.embed_tokens.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        ("model.norm.weight".to_string(), near_one(rng, &[HIDDEN])?),
+        ("lm_head.weight".to_string(), random(rng, &[VOCAB, HIDDEN])?),
+    ]);
+    for i in 0..LAYERS {
+        let p = format!("model.layers.{i}");
+        weights.insert(
+            format!("{p}.input_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_proj.weight"),
+            random(rng, &[HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.k_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.v_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.o_proj.weight"),
+            random(rng, &[HIDDEN, HEADS * HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_norm.weight"),
+            near_one(rng, &[HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.k_norm.weight"),
+            near_one(rng, &[HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.gate.weight"),
+            random(rng, &[EXPERTS, HIDDEN])?,
+        );
+        for e in 0..EXPERTS {
+            weights.insert(
+                format!("{p}.mlp.experts.{e}.gate_proj.weight"),
+                random(rng, &[MOE_INTERMEDIATE, HIDDEN])?,
+            );
+            weights.insert(
+                format!("{p}.mlp.experts.{e}.up_proj.weight"),
+                random(rng, &[MOE_INTERMEDIATE, HIDDEN])?,
+            );
+            weights.insert(
+                format!("{p}.mlp.experts.{e}.down_proj.weight"),
+                random(rng, &[HIDDEN, MOE_INTERMEDIATE])?,
+            );
+        }
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+}
+
+// Exercises Gemma 2's 4 shifted (+1.0) RMSNorms, softcapping, sliding window, tied embeddings, and SPM vocab writer.
+#[tokio::test]
+async fn converted_gemma2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_common_files(dir.path())?;
+    write_synthetic_spm(dir.path(), VOCAB)?;
+    let config = serde_json::json!({
+        "architectures": ["Gemma2ForCausalLM"],
+        "model_type": "gemma2",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "num_hidden_layers": LAYERS,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "head_dim": HEAD_DIM,
+        "attention_bias": false,
+        "query_pre_attn_scalar": HEAD_DIM,
+        "hidden_activation": "gelu_pytorch_tanh",
+        "max_position_embeddings": 1024,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10_000.0,
+        "attn_logit_softcapping": 50.0,
+        "final_logit_softcapping": 30.0,
+        "sliding_window": 128,
+        "tie_word_embeddings": true,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 3);
+    let mut weights = HashMap::from([
+        (
+            "model.embed_tokens.weight".to_string(),
+            random(rng, &[VOCAB, HIDDEN])?,
+        ),
+        ("model.norm.weight".to_string(), random(rng, &[HIDDEN])?),
+    ]);
+    for i in 0..LAYERS {
+        let p = format!("model.layers.{i}");
+        weights.insert(
+            format!("{p}.input_layernorm.weight"),
+            random(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            random(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.pre_feedforward_layernorm.weight"),
+            random(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.post_feedforward_layernorm.weight"),
+            random(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_proj.weight"),
+            random(rng, &[HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.k_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.v_proj.weight"),
+            random(rng, &[KV_HEADS * HEAD_DIM, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.o_proj.weight"),
+            random(rng, &[HIDDEN, HEADS * HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.gate_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.up_proj.weight"),
+            random(rng, &[INTERMEDIATE, HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.mlp.down_proj.weight"),
+            random(rng, &[HIDDEN, INTERMEDIATE])?,
+        );
+    }
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), None).await
+}

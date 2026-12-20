@@ -1,6 +1,8 @@
 //! gguf-py's `GGUFWriter` key-value table and the converter's `find_hparam`: a key written again keeps its first
 //! position and takes the new value (and type), as a Python dict does.
 
+use std::path::Path;
+
 use anyhow::{Context, Result};
 use inference_tensor::quantized::gguf_file::Value;
 use serde_json::Value as Json;
@@ -24,6 +26,10 @@ impl MetadataWriter {
         Ok(())
     }
 
+    pub fn i32(&mut self, key: impl Into<String>, value: i32) {
+        self.set(key, Value::I32(value));
+    }
+
     #[allow(clippy::cast_possible_truncation)]
     pub fn f32(&mut self, key: impl Into<String>, value: f64) {
         self.set(key, Value::F32(value as f32));
@@ -45,6 +51,20 @@ impl MetadataWriter {
             .collect::<Result<Vec<_>>>()?;
         self.set(key, Value::Array(values));
         Ok(())
+    }
+
+    pub fn bool_array(&mut self, key: impl Into<String>, values: &[bool]) {
+        self.set(
+            key,
+            Value::Array(values.iter().copied().map(Value::Bool).collect()),
+        );
+    }
+
+    pub fn f32_array(&mut self, key: impl Into<String>, values: &[f32]) {
+        self.set(
+            key,
+            Value::Array(values.iter().copied().map(Value::F32).collect()),
+        );
     }
 
     pub fn into_entries(self) -> Vec<(String, Value)> {
@@ -81,6 +101,14 @@ impl Hparams {
         Self { config, defaults }
     }
 
+    /// Inserts `key = value` when `key` is absent from the raw config (for derived transformers defaults like
+    /// `LlamaConfig.head_dim` or `SmolLM3Config.no_rope_layers`).
+    pub fn set_if_missing(&mut self, key: impl Into<String>, value: Json) {
+        if let Json::Object(map) = &mut self.config {
+            map.entry(key.into()).or_insert(value);
+        }
+    }
+
     pub fn get(&self, key: &str) -> Option<Json> {
         match self.config.get(key) {
             Some(value) => Some(value.clone()),
@@ -92,9 +120,18 @@ impl Hparams {
         }
     }
 
-    // `find_hparam`: the first key present, `None` (null) counting as present
+    // `find_hparam`: raw config keys win over defaults so an explicit alias beats an earlier key's default.
     pub fn find(&self, keys: &[&str]) -> Option<Json> {
-        keys.iter().find_map(|key| self.get(key))
+        keys.iter()
+            .find_map(|key| self.config.get(*key).cloned())
+            .or_else(|| {
+                keys.iter().find_map(|key| {
+                    self.defaults
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.json())
+                })
+            })
     }
 
     pub fn find_count(&self, keys: &[&str]) -> Result<Option<usize>> {
@@ -118,6 +155,59 @@ impl Hparams {
     }
 }
 
+// `Metadata.load_generation_config` + `set_gguf_meta_model` sampling fields, written right after `general.type`.
+pub(super) fn write_sampling_metadata(dir: &Path, w: &mut MetadataWriter) {
+    let Ok(text) = std::fs::read_to_string(dir.join("generation_config.json")) else {
+        return;
+    };
+    let Ok(Json::Object(cfg)) = serde_json::from_str::<Json>(&text) else {
+        return;
+    };
+    let get_i32 = |k: &str| {
+        cfg.get(k)
+            .and_then(Json::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+    };
+    let get_f64 = |k: &str| cfg.get(k).and_then(Json::as_f64);
+
+    if let Some(seq) = cfg.get("sequence").and_then(Json::as_str) {
+        w.string("general.sampling.sequence", seq);
+    }
+    if let Some(v) = get_i32("top_k") {
+        w.i32("general.sampling.top_k", v);
+    }
+    if let Some(v) = get_f64("top_p") {
+        w.f32("general.sampling.top_p", v);
+    }
+    if let Some(v) = get_f64("min_p") {
+        w.f32("general.sampling.min_p", v);
+    }
+    if let Some(v) = get_f64("xtc_probability") {
+        w.f32("general.sampling.xtc_probability", v);
+    }
+    if let Some(v) = get_f64("xtc_threshold") {
+        w.f32("general.sampling.xtc_threshold", v);
+    }
+    if let Some(v) = get_f64("temperature") {
+        w.f32("general.sampling.temp", v);
+    }
+    if let Some(v) = get_i32("penalty_last_n") {
+        w.i32("general.sampling.penalty_last_n", v);
+    }
+    if let Some(v) = get_f64("penalty_repeat").or_else(|| get_f64("repetition_penalty")) {
+        w.f32("general.sampling.penalty_repeat", v);
+    }
+    if let Some(v) = get_i32("mirostat") {
+        w.i32("general.sampling.mirostat", v);
+    }
+    if let Some(v) = get_f64("mirostat_tau") {
+        w.f32("general.sampling.mirostat_tau", v);
+    }
+    if let Some(v) = get_f64("mirostat_eta") {
+        w.f32("general.sampling.mirostat_eta", v);
+    }
+}
+
 // a count, which configs sometimes write as a whole float
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(super) fn count(value: &Json) -> Option<usize> {
@@ -130,4 +220,49 @@ pub(super) fn count(value: &Json) -> Option<usize> {
                 .map(|v| v as u64)
         })
         .and_then(|v| usize::try_from(v).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hparams_find_prefers_explicit_alias_over_earlier_default() {
+        const DEFAULTS: &[(&str, DefaultValue)] =
+            &[("num_local_experts", DefaultValue::Count(128))];
+        let hp = Hparams::new(serde_json::json!({"num_experts": 4}), DEFAULTS);
+        assert_eq!(
+            hp.find_count(&["num_local_experts", "num_experts"])
+                .unwrap(),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn write_sampling_metadata_reads_generation_config() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("generation_config.json"),
+            serde_json::json!({
+                "top_k": 20,
+                "top_p": 0.95,
+                "temperature": 0.6,
+                "repetition_penalty": 1.1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut w = MetadataWriter::default();
+        write_sampling_metadata(dir.path(), &mut w);
+        let entries = w.into_entries();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].0, "general.sampling.top_k");
+        assert!(matches!(entries[0].1, Value::I32(20)));
+        assert_eq!(entries[1].0, "general.sampling.top_p");
+        assert!(matches!(entries[1].1, Value::F32(v) if (v - 0.95).abs() < 1e-6));
+        assert_eq!(entries[2].0, "general.sampling.temp");
+        assert!(matches!(entries[2].1, Value::F32(v) if (v - 0.6).abs() < 1e-6));
+        assert_eq!(entries[3].0, "general.sampling.penalty_repeat");
+        assert!(matches!(entries[3].1, Value::F32(v) if (v - 1.1).abs() < 1e-6));
+    }
 }
