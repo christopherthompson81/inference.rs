@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use inference_quant::requantize::{Quantizer, quantize_matrix, writable_types};
+use inference_quant::requantize::{Quantizer, quantize_matrix};
 use inference_quant::{
     BnbDType, BnbLinear, BnbQuantParams, BnbQuantType, GgufType, IsqType, QuantMethod,
     QuantMethodConfig, gguf_linear,
@@ -123,33 +123,17 @@ fn bytes_of(dtype: DType) -> f64 {
     count(dtype.size_in_bytes())
 }
 
-// a type's blocks for `rows` rows of `cols`: quantized where the quantizer writes the type, else bytes of a fixed
-// pattern (MXFP4, NVFP4), since a kernel's time does not depend on the values
 fn blocks(ty: GgufType, rows: usize, cols: usize, seed: u64) -> Result<Vec<u8>> {
-    if writable_types().any(|w| w == ty) {
-        let values = spread(rows * cols, seed);
-        let imatrix = vec![1.0f32; cols];
-        return quantize_matrix(
-            ty,
-            cols,
-            &values,
-            Some(&imatrix),
-            rows,
-            Quantizer::default(),
-        );
-    }
-    let Some(row_bytes) = ty.row_bytes(cols) else {
-        inference_tensor::bail!("{ty:?} has no blocks for rows of {cols}");
-    };
-    let mut state = seed | 1;
-    Ok((0..rows * row_bytes)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state.to_le_bytes()[0]
-        })
-        .collect())
+    let values = spread(rows * cols, seed);
+    let imatrix = vec![1.0f32; cols];
+    quantize_matrix(
+        ty,
+        cols,
+        &values,
+        Some(&imatrix),
+        rows,
+        Quantizer::default(),
+    )
 }
 
 fn activations(shape: &[usize], dtype: DType, device: &Device) -> Result<Tensor> {

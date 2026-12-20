@@ -864,7 +864,7 @@ fn dequantize_mxfp4(block: &[u8], values: &mut [f32]) {
 }
 
 // ggml_e8m0_to_fp32_half: 2^(e - 127), halved for the doubled E2M1 table
-fn e8m0_to_f32_half(e: u8) -> f32 {
+pub(super) fn e8m0_to_f32_half(e: u8) -> f32 {
     f32::from_bits(match e {
         0 | 1 => E8M0_HALF_DENORMAL << e,
         _ => u32::from(e - 1) << 23,
