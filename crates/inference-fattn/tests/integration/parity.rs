@@ -196,6 +196,7 @@ fn check(case: Case) -> Result<()> {
 inference_tensor::gpu_cases!(
     cuda_cases,
     [
+        broadcast_mask_kv_max_scan,
         decode_mma,
         decode_vec,
         encoder_without_a_mask,
@@ -215,6 +216,60 @@ inference_tensor::gpu_cases!(
         strided_misaligned_and_f32_queries
     ]
 );
+
+// Broadcast masks (mb < batch) with K->ne[1] a multiple of FATTN_KQ_STRIDE run flash_attn_mask_to_KV_max;
+// wrapping sequence % ne33 keeps both single-slice (mb = 1) and multi-slice (mb = 2 -> batch 4) masks in bounds.
+fn broadcast_mask_kv_max_scan() -> Result<()> {
+    let Some(dev) = cuda() else { return Ok(()) };
+    let (batch, seq_q, seq_kv, head_dim, n_head_kv) = (4, 8, 512, 128, 2);
+    let q =
+        Tensor::randn(0f32, 0.5, (batch, seq_q, N_HEAD, head_dim), &dev)?.to_dtype(DType::F16)?;
+    let k = Tensor::randn(0f32, 0.5, (batch, seq_kv, n_head_kv, head_dim), &dev)?
+        .to_dtype(DType::F16)?;
+    let v = Tensor::randn(0f32, 0.5, (batch, seq_kv, n_head_kv, head_dim), &dev)?
+        .to_dtype(DType::F16)?;
+    let scale = 1. / (head_dim as f32).sqrt();
+    let c = Case {
+        batch,
+        ..case(head_dim, n_head_kv, seq_q, seq_kv)
+    };
+    for mb in [1usize, 2] {
+        // distinct visible spans per mask slice (first slice masks the entire second 256-key tile)
+        let data: Vec<f32> = (0..mb)
+            .flat_map(|b| {
+                let visible = if b == 0 { 128 } else { 400 };
+                (0..seq_q).flat_map(move |_| {
+                    (0..seq_kv).map(move |j| if j < visible { 0. } else { f32::NEG_INFINITY })
+                })
+            })
+            .collect();
+        let mask = Tensor::from_vec(data, (mb, seq_q, seq_kv), &dev)?.to_dtype(DType::F16)?;
+        let opts = FattnOptions {
+            scale,
+            mask: Some(mask.clone()),
+            ..Default::default()
+        };
+        let got = flash_attn(&q, &k, &v, &opts)?.to_dtype(DType::F32)?;
+        // reference() expects batch-matched or 1-batch masks, so tile mb = 2 to batch = 4
+        let ref_mask = if mb == 1 {
+            mask
+        } else {
+            Tensor::cat(&[&mask, &mask], 0)?
+        };
+        let want = reference(&q, &k, &v, Some(&ref_mask), None, &c, scale)?;
+        let diff = (got - &want)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()?;
+        let peak = want.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+        assert!(
+            diff <= 4e-3 * peak,
+            "broadcast mask mb {mb}: max diff {diff}, peak {peak}"
+        );
+    }
+    Ok(())
+}
 
 fn decode_mma() -> Result<()> {
     for hd in [64, 128, 256] {

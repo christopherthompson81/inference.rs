@@ -343,7 +343,7 @@ fn mask_descriptor(ptr: u64, layout: &Layout) -> Result<ffi::Tensor> {
             es,
             st[1] as i64 * es,
             (st[1] * sq) as i64 * es,
-            st[0] as i64 * es,
+            if mb == 1 { 0 } else { st[0] as i64 * es },
         ],
     })
 }
