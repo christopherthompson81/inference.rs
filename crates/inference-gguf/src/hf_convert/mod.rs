@@ -2,6 +2,7 @@
 //! for the requantizer: the same metadata and tensors, less the model-card `general.*` keys no loader reads.
 
 mod deepseek;
+mod gemma;
 mod granite;
 mod inkling2;
 mod metadata;
@@ -295,6 +296,10 @@ pub(crate) enum PartOp {
         start: usize,
         len: usize,
     },
+    // Zero-pads axis 0 up to `rows` (no-op if already at least `rows`)
+    PadAxis0 {
+        rows: usize,
+    },
     // `Qwen3NextModel._split_qkvz`: deinterleaves per-k-head `[q, k, v, z]` blocks along axis 0
     SplitQkvz {
         num_k_heads: usize,
@@ -433,6 +438,7 @@ pub struct HfGgufSource {
 #[derive(Clone, Copy)]
 enum Architecture {
     NemotronH,
+    Gemma(gemma::GemmaFamily),
     Text(text::TextFamily),
     Qwen(qwen::QwenFamily),
     Phi(phi::PhiFamily),
@@ -465,6 +471,18 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         "Qwen3MoeForCausalLM" => Some(Architecture::Text(text::TextFamily::Qwen3Moe)),
         "GemmaForCausalLM" => Some(Architecture::Text(text::TextFamily::Gemma)),
         "Gemma2ForCausalLM" => Some(Architecture::Text(text::TextFamily::Gemma2)),
+        "Gemma3ForCausalLM" | "Gemma3ForConditionalGeneration" => {
+            Some(Architecture::Gemma(gemma::GemmaFamily::Gemma3))
+        }
+        "Gemma3nForCausalLM" | "Gemma3nForConditionalGeneration" => {
+            Some(Architecture::Gemma(gemma::GemmaFamily::Gemma3n))
+        }
+        "Gemma4ForCausalLM" | "Gemma4ForConditionalGeneration" => {
+            Some(Architecture::Gemma(gemma::GemmaFamily::Gemma4))
+        }
+        "Gemma4UnifiedForCausalLM" | "Gemma4UnifiedForConditionalGeneration" => {
+            Some(Architecture::Gemma(gemma::GemmaFamily::Gemma4Unified))
+        }
         "Starcoder2ForCausalLM" => Some(Architecture::Text(text::TextFamily::Starcoder2)),
         "OlmoForCausalLM" | "OLMoForCausalLM" => Some(Architecture::Text(text::TextFamily::Olmo)),
         "Olmo2ForCausalLM" | "Olmo3ForCausalLM" => {
@@ -597,6 +615,7 @@ impl HfGgufSource {
             .unwrap_or_else(|| checkpoint.guessed_outtype());
         let converted = match arch {
             Architecture::NemotronH => nemotron_h::convert(&checkpoint, outtype, options)?,
+            Architecture::Gemma(family) => gemma::convert(&checkpoint, family, outtype, options)?,
             Architecture::Text(family) => text::convert(&checkpoint, family, outtype, options)?,
             Architecture::Qwen(family) => qwen::convert(&checkpoint, family, outtype, options)?,
             Architecture::Phi(family) => phi::convert(&checkpoint, family, outtype, options)?,
@@ -692,6 +711,10 @@ impl HfGgufSource {
             PartOp::SliceAxis0 { start, len } => {
                 raw = slice_axis0(&raw, &source.shape, source.dtype.size(), start, len)
                     .with_context(|| format!("slicing {} for {}", part.name, plan.name))?;
+            }
+            PartOp::PadAxis0 { rows } => {
+                raw = pad_axis0(&raw, &source.shape, source.dtype.size(), rows)
+                    .with_context(|| format!("padding {} for {}", part.name, plan.name))?;
             }
             PartOp::SplitQkvz {
                 num_k_heads,
@@ -916,6 +939,18 @@ fn slice_axis0(
     );
     let row_bytes = shape[1..].iter().product::<usize>() * elem;
     Ok(raw[start * row_bytes..(start + len) * row_bytes].to_vec())
+}
+
+fn pad_axis0(raw: &[u8], shape: &[usize], elem: usize, target_rows: usize) -> Result<Vec<u8>> {
+    let rows = shape.first().copied().unwrap_or(0);
+    anyhow::ensure!(
+        target_rows >= rows,
+        "pad target {target_rows} smaller than {rows} rows"
+    );
+    let row_bytes = shape[1..].iter().product::<usize>() * elem;
+    let mut out = vec![0u8; target_rows * row_bytes];
+    out[..raw.len()].copy_from_slice(raw);
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1383,6 +1418,15 @@ mod tests {
         assert_eq!(
             slice_axis0(&raw, &[4, 3], 1, 1, 2).unwrap(),
             vec![3, 4, 5, 6, 7, 8]
+        );
+    }
+
+    #[test]
+    fn pad_axis0_zero_pads_rows() {
+        let raw = vec![1u8, 2, 3, 4];
+        assert_eq!(
+            pad_axis0(&raw, &[2, 2], 1, 4).unwrap(),
+            vec![1, 2, 3, 4, 0, 0, 0, 0]
         );
     }
 

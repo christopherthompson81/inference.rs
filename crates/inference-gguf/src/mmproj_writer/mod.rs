@@ -109,6 +109,10 @@ pub enum Source {
         channels: usize,
         max_timescale: f64,
     },
+    /// Elementwise `softplus(x) = ln(1 + exp(x))` in f32 (Gemma 4 audio `per_dim_scale`).
+    Softplus(Box<Source>),
+    /// Converts a 0D scalar tensor into a 1D `[1]` tensor, leaving higher-rank tensors unchanged.
+    UnsqueezeScalar(Box<Source>),
 }
 
 impl Source {
@@ -183,6 +187,14 @@ impl Source {
         }
     }
 
+    pub fn softplus(self) -> Self {
+        Self::Softplus(Box::new(self))
+    }
+
+    pub fn unsqueeze_scalar(self) -> Self {
+        Self::UnsqueezeScalar(Box::new(self))
+    }
+
     fn root_tensor(&self) -> &str {
         match self {
             Self::Tensor(name)
@@ -198,7 +210,9 @@ impl Source {
             | Self::RotaryPermute { input, .. }
             | Self::PartialRotaryPermute { input, .. }
             | Self::Select { input, .. }
-            | Self::SumDim { input, .. } => input.root_tensor(),
+            | Self::SumDim { input, .. }
+            | Self::Softplus(input)
+            | Self::UnsqueezeScalar(input) => input.root_tensor(),
         }
     }
 
@@ -358,6 +372,25 @@ impl Source {
                     }
                 }
                 Tensor::from_vec(out, (*length, *channels), &Device::Cpu)?
+            }
+            Self::Softplus(input) => {
+                let tensor = input.materialize(weights)?.to_dtype(DType::F32)?;
+                let shape = tensor.dims().to_vec();
+                let values: Vec<f32> = tensor
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
+                    .into_iter()
+                    .map(|x| if x > 20.0 { x } else { x.exp().ln_1p() })
+                    .collect();
+                Tensor::from_vec(values, shape.as_slice(), &Device::Cpu)?
+            }
+            Self::UnsqueezeScalar(input) => {
+                let tensor = input.materialize(weights)?;
+                if tensor.rank() == 0 {
+                    tensor.unsqueeze(0)?
+                } else {
+                    tensor
+                }
             }
         })
     }
@@ -788,7 +821,7 @@ pub(crate) fn push_siglip_encoder(
 
 // families by the checkpoint's `architectures[0]`
 type SpecBuilder = fn(&Checkpoint) -> Result<MmprojSpec>;
-const FAMILIES: [(&str, SpecBuilder); 42] = [
+const FAMILIES: [(&str, SpecBuilder); 44] = [
     (
         "AudioFlamingo3ForConditionalGeneration",
         whisper::audio_flamingo3_mmproj_spec,
@@ -803,6 +836,11 @@ const FAMILIES: [(&str, SpecBuilder); 42] = [
     (
         "Gemma3nForConditionalGeneration",
         gemma::gemma3n_mmproj_spec,
+    ),
+    ("Gemma4ForConditionalGeneration", gemma::gemma4_mmproj_spec),
+    (
+        "Gemma4UnifiedForConditionalGeneration",
+        gemma::gemma4_unified_mmproj_spec,
     ),
     (
         "GlmAsrForConditionalGeneration",
@@ -2320,6 +2358,314 @@ mod tests {
         let src = Arc::new(GgufWeightSource::new(archive2, &bindings, DType::F32)?);
         let recovered = src.sharded_var_builder(Device::Cpu).get_unchecked("q")?;
         assert_eq!(max_abs_diff(&recovered, &q_orig), 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn gemma4_and_gemma4_unified_mmproj_round_trip() -> Result<()> {
+        // Gemma 4 vision + audio with clip bounds, softplus per_dim_scale, and depthwise conv squeeze.
+        let tmp = tempfile::tempdir()?;
+        let (vh, vffn, ah, affn, th, patch) = (8, 16, 8, 16, 12, 4);
+        let mut tensors = HashMap::from([
+            (
+                "model.vision_tower.patch_embedder.input_proj.weight".into(),
+                ramp(&[vh, 3 * patch * patch], 0.1),
+            ),
+            (
+                "model.vision_tower.patch_embedder.position_embedding_table".into(),
+                ramp(&[2, 4, vh], 0.2),
+            ),
+            (
+                "model.embed_vision.embedding_projection.weight".into(),
+                ramp(&[th, vh], 0.1),
+            ),
+            (
+                "model.vision_tower.encoder.layers.0.input_layernorm.weight".into(),
+                ramp(&[vh], 0.1),
+            ),
+            (
+                "model.vision_tower.encoder.layers.0.post_attention_layernorm.weight".into(),
+                ramp(&[vh], 0.1),
+            ),
+            (
+                "model.vision_tower.encoder.layers.0.pre_feedforward_layernorm.weight".into(),
+                ramp(&[vh], 0.1),
+            ),
+            (
+                "model.vision_tower.encoder.layers.0.post_feedforward_layernorm.weight".into(),
+                ramp(&[vh], 0.1),
+            ),
+            (
+                "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight".into(),
+                ramp(&[vh, vh], 0.1),
+            ),
+            (
+                "model.vision_tower.encoder.layers.0.self_attn.q_proj.input_min".into(),
+                Tensor::new(-6.0f32, &Device::Cpu)?,
+            ),
+            (
+                "model.vision_tower.encoder.layers.0.self_attn.k_proj.linear.weight".into(),
+                ramp(&[vh, vh], 0.1),
+            ),
+            (
+                "model.vision_tower.encoder.layers.0.self_attn.v_proj.linear.weight".into(),
+                ramp(&[vh, vh], 0.1),
+            ),
+            (
+                "model.vision_tower.encoder.layers.0.self_attn.o_proj.linear.weight".into(),
+                ramp(&[vh, vh], 0.1),
+            ),
+            (
+                "model.vision_tower.encoder.layers.0.mlp.gate_proj.linear.weight".into(),
+                ramp(&[vffn, vh], 0.1),
+            ),
+            (
+                "model.vision_tower.encoder.layers.0.mlp.up_proj.linear.weight".into(),
+                ramp(&[vffn, vh], 0.1),
+            ),
+            (
+                "model.vision_tower.encoder.layers.0.mlp.down_proj.linear.weight".into(),
+                ramp(&[vh, vffn], 0.1),
+            ),
+            (
+                "model.embed_audio.embedding_projection.weight".into(),
+                ramp(&[th, ah], 0.1),
+            ),
+            (
+                "model.audio_tower.subsample_conv_projection.layer0.conv.weight".into(),
+                ramp(&[4, 1, 3, 3], 0.1),
+            ),
+            (
+                "model.audio_tower.subsample_conv_projection.layer0.norm.weight".into(),
+                ramp(&[4], 0.1),
+            ),
+            (
+                "model.audio_tower.subsample_conv_projection.layer1.conv.weight".into(),
+                ramp(&[4, 4, 3, 3], 0.1),
+            ),
+            (
+                "model.audio_tower.subsample_conv_projection.layer1.norm.weight".into(),
+                ramp(&[4], 0.1),
+            ),
+            (
+                "model.audio_tower.subsample_conv_projection.input_proj_linear.weight".into(),
+                ramp(&[ah, 16], 0.1),
+            ),
+            (
+                "model.audio_tower.output_proj.weight".into(),
+                ramp(&[th, ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.norm_pre_attn.weight".into(),
+                ramp(&[ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.norm_post_attn.weight".into(),
+                ramp(&[ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.norm_out.weight".into(),
+                ramp(&[ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.feed_forward1.pre_layer_norm.weight".into(),
+                ramp(&[ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.feed_forward1.post_layer_norm.weight".into(),
+                ramp(&[ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.feed_forward1.ffw_layer_1.linear.weight".into(),
+                ramp(&[affn, ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.feed_forward1.ffw_layer_2.linear.weight".into(),
+                ramp(&[ah, affn], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.feed_forward2.pre_layer_norm.weight".into(),
+                ramp(&[ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.feed_forward2.post_layer_norm.weight".into(),
+                ramp(&[ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.feed_forward2.ffw_layer_1.linear.weight".into(),
+                ramp(&[affn, ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.feed_forward2.ffw_layer_2.linear.weight".into(),
+                ramp(&[ah, affn], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.self_attn.q_proj.linear.weight".into(),
+                ramp(&[ah, ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.self_attn.k_proj.linear.weight".into(),
+                ramp(&[ah, ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.self_attn.v_proj.linear.weight".into(),
+                ramp(&[ah, ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.self_attn.post.linear.weight".into(),
+                ramp(&[ah, ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.self_attn.relative_k_proj.weight".into(),
+                ramp(&[ah, ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.self_attn.per_dim_scale".into(),
+                Tensor::from_vec(vec![0.0f32, 1.0, -1.0, 25.0], (4,), &Device::Cpu)?,
+            ),
+            (
+                "model.audio_tower.layers.0.lconv1d.pre_layer_norm.weight".into(),
+                ramp(&[ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.lconv1d.linear_start.linear.weight".into(),
+                ramp(&[ah * 2, ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.lconv1d.depthwise_conv1d.weight".into(),
+                ramp(&[ah, 1, 5], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.lconv1d.conv_norm.weight".into(),
+                ramp(&[ah], 0.1),
+            ),
+            (
+                "model.audio_tower.layers.0.lconv1d.linear_end.linear.weight".into(),
+                ramp(&[ah, ah], 0.1),
+            ),
+        ]);
+        write_checkpoint(
+            tmp.path(),
+            json!({
+                "architectures": ["Gemma4ForConditionalGeneration"],
+                "text_config": { "hidden_size": th },
+                "vision_config": {
+                    "hidden_size": vh,
+                    "intermediate_size": vffn,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 2,
+                    "patch_size": patch
+                },
+                "audio_config": {
+                    "hidden_size": ah,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 2,
+                    "input_feat_size": 128
+                }
+            }),
+            Some((
+                "processor_config.json",
+                json!({
+                    "image_processor": {
+                        "image_mean": [0.0, 0.0, 0.0],
+                        "image_std": [1.0, 1.0, 1.0]
+                    }
+                }),
+            )),
+            std::mem::take(&mut tensors),
+        );
+        let out = tmp.path().join("gemma4.mmproj.gguf");
+        write_mmproj(tmp.path(), &out, Some("f16"))?;
+        let archive = Arc::new(GgufArchive::open([&out])?);
+        assert_eq!(
+            meta_str(&archive, "clip.vision.projector_type"),
+            Some("gemma4v")
+        );
+        assert_eq!(
+            meta_str(&archive, "clip.audio.projector_type"),
+            Some("gemma4a")
+        );
+        assert_eq!(
+            archive.tensors()["v.patch_embd.weight"].shape(),
+            &[vh, 3, patch, patch]
+        );
+        assert_eq!(archive.tensors()["v.blk.0.attn_q.input_min"].shape(), &[1]);
+        assert_eq!(
+            archive.tensors()["a.blk.0.conv_dw.weight"].shape(),
+            &[ah, 5]
+        );
+        assert_eq!(
+            archive.tensors()["a.input_projection.weight"].dtype().raw(),
+            GgufType::F32.id()
+        );
+
+        // Gemma 4 Unified HWC->CHW patch permutation + pos_embedding transpose
+        let tmp2 = tempfile::tempdir()?;
+        let t2 = HashMap::from([
+            (
+                "model.vision_embedder.patch_dense.weight".into(),
+                ramp(&[vh, 3 * patch * patch], 0.1),
+            ),
+            (
+                "model.vision_embedder.patch_ln1.weight".into(),
+                ramp(&[3 * patch * patch], 0.1),
+            ),
+            (
+                "model.vision_embedder.patch_ln2.weight".into(),
+                ramp(&[vh], 0.1),
+            ),
+            (
+                "model.vision_embedder.pos_norm.weight".into(),
+                ramp(&[vh], 0.1),
+            ),
+            (
+                "model.vision_embedder.pos_embedding".into(),
+                ramp(&[2, 4, vh], 0.1),
+            ),
+            (
+                "model.embed_vision.embedding_projection.weight".into(),
+                ramp(&[th, vh], 0.1),
+            ),
+            (
+                "model.embed_audio.embedding_projection.weight".into(),
+                ramp(&[th, ah], 0.1),
+            ),
+        ]);
+        write_checkpoint(
+            tmp2.path(),
+            json!({
+                "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+                "text_config": { "hidden_size": th },
+                "vision_config": { "mm_embed_dim": vh, "patch_size": patch, "model_patch_size": patch },
+                "audio_config": { "audio_embed_dim": ah, "input_feat_size": 128 }
+            }),
+            Some((
+                "processor_config.json",
+                json!({
+                    "image_processor": {
+                        "image_mean": [0.0, 0.0, 0.0],
+                        "image_std": [1.0, 1.0, 1.0]
+                    }
+                }),
+            )),
+            t2,
+        );
+        let out2 = tmp2.path().join("gemma4u.mmproj.gguf");
+        write_mmproj(tmp2.path(), &out2, Some("f32"))?;
+        let archive2 = Arc::new(GgufArchive::open([&out2])?);
+        assert_eq!(
+            meta_str(&archive2, "clip.vision.projector_type"),
+            Some("gemma4uv")
+        );
+        assert_eq!(
+            meta_str(&archive2, "clip.audio.projector_type"),
+            Some("gemma4ua")
+        );
+        assert_eq!(
+            archive2.tensors()["v.position_embd.weight"].shape(),
+            &[4, 2, vh]
+        );
+        assert!(archive2.tensors().contains_key("v.patch_norm.3.weight"));
         Ok(())
     }
 }
