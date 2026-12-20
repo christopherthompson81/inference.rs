@@ -11,9 +11,19 @@ use super::iq_grid_quantize as grid;
 use super::iqk_quantize as iqk;
 use super::kernel::GgufType;
 use super::kt_quantize as kt;
-use super::raw::KVALUES_IQ4NL;
+use super::raw::{
+    KVALUES_FP4, KVALUES_IQ4NL, NVFP4_SCALES, NVFP4_SUB_BLOCK, e8m0_to_f32_half, ue4m3_to_f32,
+};
 
 const QK4_NL: usize = 32;
+const QK_MXFP4: usize = 32;
+const BLOCK_MXFP4: usize = 1 + QK_MXFP4 / 2;
+const QK_NVFP4: usize = NVFP4_SCALES * NVFP4_SUB_BLOCK;
+const BLOCK_NVFP4: usize = NVFP4_SCALES + QK_NVFP4 / 2;
+// max finite UE4M3 value and max E2M1 magnitude
+const UE4M3_MAX: f32 = 448.0;
+const UE4M3_MAX_CODE: u8 = 0x7E;
+const E2M1_MAX: f32 = 6.0;
 const QK_K: usize = 256;
 const BLOCK_IQ4_NL: usize = 2 + QK4_NL / 2;
 const BLOCK_IQ4_XS: usize = 2 + 2 + QK_K / 64 + QK_K / 2;
@@ -82,7 +92,7 @@ pub(super) fn nearest_int(x: f32) -> i32 {
 }
 
 // `nearest_int(a * b)` with the product fused into the rounding add, as gcc builds it for an FMA target
-fn nearest_int_fused(a: f32, b: f32) -> i32 {
+pub(super) fn nearest_int_fused(a: f32, b: f32) -> i32 {
     let v = a.mul_add(b, ROUNDING_MAGIC);
     (v.to_bits() & 0x007f_ffff) as i32 - 0x0040_0000
 }
@@ -1066,6 +1076,107 @@ pub(super) fn row_scaled_header(ty: GgufType, d: f32, sums: (f32, f32), header: 
     }
 }
 
+// ggml_fp32_to_ue4m3: unsigned E4M3 (4 exp bits bias 7, 3 mantissa bits), 0x7E max
+fn f32_to_ue4m3(mut x: f32) -> u8 {
+    if x <= 0.0 || x.is_nan() {
+        return 0;
+    }
+    if x > UE4M3_MAX {
+        x = UE4M3_MAX;
+    }
+    let bits = x.to_bits();
+    let fp32_exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let fp32_man = ((bits >> 20) & 0x7) as i32;
+    let mut ue4m3_exp = fp32_exp + 7;
+    if ue4m3_exp <= 0 {
+        let man = (x * 512.0 + 0.5) as i32;
+        return man.clamp(0, 7) as u8;
+    }
+    if ue4m3_exp >= 15 {
+        return UE4M3_MAX_CODE;
+    }
+    let round_bit = ((bits >> 19) & 1) as i32;
+    let mut ue4m3_man = fp32_man + round_bit;
+    if ue4m3_man > 7 {
+        ue4m3_man = 0;
+        ue4m3_exp += 1;
+        if ue4m3_exp >= 15 {
+            return UE4M3_MAX_CODE;
+        }
+    }
+    ((ue4m3_exp << 3) | ue4m3_man) as u8
+}
+
+// ggml's `best_index_mxfp4`: nearest of the 16 doubled E2M1 values at halved scale `d`
+fn best_index_mxfp4(x: f32, d: f32) -> u8 {
+    let mut best_index = 0u8;
+    let mut best_err = (f32::from(KVALUES_FP4[0]) * d - x).abs();
+    for (i, &v) in KVALUES_FP4.iter().enumerate().skip(1) {
+        let err = (f32::from(v) * d - x).abs();
+        if err < best_err {
+            best_index = i as u8;
+            best_err = err;
+        }
+    }
+    best_index
+}
+
+// `quantize_row_mxfp4_ref` (one 32-value block): E8M0 scale, then 16 nibble pairs (j and j + 16)
+fn quantize_mxfp4_block(
+    x: &[f32],
+    _quant_weights: Option<&[f32]>,
+    out: &mut [u8],
+    _quantizer: Quantizer,
+) {
+    let mut amax = 0.0f32;
+    for &v in x {
+        let av = v.abs();
+        if amax < av {
+            amax = av;
+        }
+    }
+    let e = if amax > 0.0 {
+        (amax.log2().floor() - 2.0 + 127.0) as u8
+    } else {
+        0
+    };
+    let d = e8m0_to_f32_half(e);
+    out[0] = e;
+    for j in 0..QK_MXFP4 / 2 {
+        let x0 = best_index_mxfp4(x[j], d);
+        let x1 = best_index_mxfp4(x[QK_MXFP4 / 2 + j], d);
+        out[1 + j] = x0 | (x1 << 4);
+    }
+}
+
+// `quantize_row_nvfp4_ref` (one 64-value block): 4 UE4M3 scales for 16-value sub-blocks, then 32 nibble pairs
+fn quantize_nvfp4_block(
+    x: &[f32],
+    _quant_weights: Option<&[f32]>,
+    out: &mut [u8],
+    _quantizer: Quantizer,
+) {
+    for s in 0..NVFP4_SCALES {
+        let xb = &x[s * NVFP4_SUB_BLOCK..(s + 1) * NVFP4_SUB_BLOCK];
+        let mut amax = 0.0f32;
+        for &v in xb {
+            let av = v.abs();
+            if amax < av {
+                amax = av;
+            }
+        }
+        let scale = f32_to_ue4m3(amax / E2M1_MAX);
+        out[s] = scale;
+        let d = ue4m3_to_f32(scale);
+        let half = NVFP4_SUB_BLOCK / 2;
+        for j in 0..half {
+            let x0 = best_index_mxfp4(xb[j], d);
+            let x1 = best_index_mxfp4(xb[half + j], d);
+            out[NVFP4_SCALES + s * half + j] = x0 | (x1 << 4);
+        }
+    }
+}
+
 type BlockEncoder = fn(&[f32], Option<&[f32]>, &mut [u8], Quantizer);
 
 /// Whether [`quantize_rows`] writes `ty`.
@@ -1088,10 +1199,16 @@ pub fn can_quantize(ty: GgufType) -> bool {
             | GgufType::Iq2Kl
             | GgufType::Iq3K
             | GgufType::Iq4K
+            | GgufType::Iq5K
+            | GgufType::Iq6K
             | GgufType::Iq3Ks
+            | GgufType::Iq5Ks
             | GgufType::Iq1Kt
             | GgufType::Iq2Kt
             | GgufType::Iq3Kt
+            | GgufType::Iq4Kt
+            | GgufType::Mxfp4
+            | GgufType::Nvfp4
     )
 }
 
@@ -1172,6 +1289,8 @@ pub fn quantize_rows(
         ),
         GgufType::Iq3K => (QK_K, cols / QK_K * iqk::BLOCK_IQ3_K, None),
         GgufType::Iq4K => (QK_K, cols / QK_K * iqk::BLOCK_IQ4_K, None),
+        GgufType::Iq5K => (QK_K, cols / QK_K * iqk::BLOCK_IQ5_K, None),
+        GgufType::Iq6K => (QK_K, cols / QK_K * iqk::BLOCK_IQ6_K, None),
         GgufType::Iq2Kt => (
             QK_K,
             kt::F32_ROW_SCALE + cols / QK_K * kt::BLOCK_IQ2_KT,
@@ -1187,15 +1306,31 @@ pub fn quantize_rows(
             kt::F32_ROW_SCALE + cols / QK_K * kt::BLOCK_IQ3_KT,
             None,
         ),
+        GgufType::Iq4Kt => (QK4_NL, ty.row_bytes(cols).unwrap_or(0), None),
         GgufType::Iq3Ks => (
             QK_K,
             iqk::F16_ROW_SCALE + cols / QK_K * iqk::BLOCK_IQ3_KS,
+            None,
+        ),
+        GgufType::Iq5Ks => (
+            QK_K,
+            iqk::F32_ROW_SCALE + cols / QK_K * iqk::BLOCK_IQ5_KS,
             None,
         ),
         GgufType::Iq2Kl => (
             QK_K,
             iqk::F16_ROW_SCALE + cols / QK_K * iqk::BLOCK_IQ2_KL,
             None,
+        ),
+        GgufType::Mxfp4 => (
+            QK_MXFP4,
+            cols / QK_MXFP4 * BLOCK_MXFP4,
+            Some(quantize_mxfp4_block),
+        ),
+        GgufType::Nvfp4 => (
+            QK_NVFP4,
+            cols / QK_NVFP4 * BLOCK_NVFP4,
+            Some(quantize_nvfp4_block),
         ),
         other => inference_tensor::bail!("{other:?} has no quantizer here"),
     };
@@ -1264,10 +1399,22 @@ mod tests {
     // a 4-bit codebook over uniform values keeps the error near a sixteenth of the range
     #[test]
     fn rows_round_trip_through_the_dequantizers() {
-        for ty in [GgufType::Iq4Nl, GgufType::Iq4Xs, GgufType::Iq4Ks] {
-            let x = values(4 * 512, 7);
-            let (err, _) = rms_error(ty, 512, &x, None);
-            assert!(err < 0.08, "{ty:?} round trip error {err}");
+        let cases = [
+            (GgufType::Iq4Nl, 512, 0.08),
+            (GgufType::Iq4Xs, 512, 0.08),
+            (GgufType::Iq4Ks, 512, 0.08),
+            (GgufType::Iq5K, 512, 0.04),
+            (GgufType::Iq6K, 512, 0.02),
+            (GgufType::Iq5Ks, 512, 0.04),
+            (GgufType::Iq4Kt, 512, 0.09),
+            (GgufType::Iq4Kt, 480, 0.09),
+            (GgufType::Mxfp4, 512, 0.12),
+            (GgufType::Nvfp4, 512, 0.10),
+        ];
+        for (ty, cols, bound) in cases {
+            let x = values(4 * cols, 7);
+            let (err, _) = rms_error(ty, cols, &x, None);
+            assert!(err < bound, "{ty:?} cols={cols} round trip error {err}");
         }
     }
 
@@ -1289,7 +1436,15 @@ mod tests {
                 })
                 .sum::<f32>()
         };
-        for ty in [GgufType::Iq4Nl, GgufType::Iq4Xs, GgufType::Iq4Ks] {
+        for ty in [
+            GgufType::Iq4Nl,
+            GgufType::Iq4Xs,
+            GgufType::Iq4Ks,
+            GgufType::Iq5K,
+            GgufType::Iq6K,
+            GgufType::Iq5Ks,
+            GgufType::Iq4Kt,
+        ] {
             let (_, plain) = rms_error(ty, cols, &x, None);
             let (_, weighted) = rms_error(ty, cols, &x, Some(&imatrix));
             assert!(
@@ -1380,12 +1535,29 @@ mod tests {
     fn a_zero_row_stays_zero() {
         let x = vec![0f32; 256];
         let imatrix = vec![1.0f32; 256];
-        for ty in [GgufType::Iq4Nl, GgufType::Iq4Xs, GgufType::Iq4Ks]
-            .into_iter()
-            .chain(LOW_BIT)
+        for ty in [
+            GgufType::Iq4Nl,
+            GgufType::Iq4Xs,
+            GgufType::Iq4Ks,
+            GgufType::Iq5K,
+            GgufType::Iq6K,
+            GgufType::Iq5Ks,
+            GgufType::Iq4Kt,
+            GgufType::Mxfp4,
+            GgufType::Nvfp4,
+        ]
+        .into_iter()
+        .chain(LOW_BIT)
         {
             let (_, back) = rms_error(ty, 256, &x, Some(&imatrix));
             assert!(back.iter().all(|v| *v == 0.0), "{ty:?}");
+        }
+    }
+
+    #[test]
+    fn every_raw_block_type_can_be_quantized() {
+        for ty in GgufType::RAW_BLOCKS {
+            assert!(can_quantize(ty), "{ty:?} cannot be quantized");
         }
     }
 }

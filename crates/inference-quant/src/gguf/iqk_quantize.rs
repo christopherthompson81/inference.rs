@@ -5,13 +5,15 @@
 // the loops index as ik's C++ does, so each line can be checked against it
 #![allow(clippy::needless_range_loop)]
 
-use super::iq_quantize::nearest_int;
+use super::iq_quantize::{nearest_int, nearest_int_fused};
+use super::iqk_dequant::{IQ5NL_VALUES, IQ6NL_VALUES};
 use super::kernel::GgufType;
 
 const QK_K: usize = 256;
 pub(super) const BLOCK_IQ2_K: usize = 76;
 pub(super) const BLOCK_IQ2_KS: usize = 70;
 pub(super) const F16_ROW_SCALE: usize = 2;
+pub(super) const F32_ROW_SCALE: usize = 4;
 const IQ2_KS_EPS: f32 = 1e-14;
 // the scale search's steps either side of each codebook's max-based scale, half a code apart
 const IQ2_KS_TRIES: i32 = 13;
@@ -21,6 +23,77 @@ pub(super) const BLOCK_IQ3_K: usize = 110;
 pub(super) const BLOCK_IQ3_KS: usize = 102;
 // f16 scale, the codebook bits, the scales' high 2 bits (QK_K / 64) and low 4 (QK_K / 32), then 4-bit indices
 pub(super) const BLOCK_IQ4_K: usize = 2 + 2 + QK_K / 64 + QK_K / 32 + QK_K / 2;
+// f16 scale, codebook bits, high 2 scale bits, low 4 scale bits, 4-bit low indices, 1-bit high indices
+pub(super) const BLOCK_IQ5_K: usize = 2 + 2 + QK_K / 64 + QK_K / 32 + QK_K / 2 + QK_K / 8;
+// f16 scale, codebook bits, 16 i8 scales, 4-bit low indices, 2-bit high indices
+pub(super) const BLOCK_IQ6_K: usize = 2 + 2 + QK_K / 16 + QK_K / 2 + QK_K / 4;
+// 8 scale bytes (low bit picks codebook), 4-bit low indices, 1-bit high indices (f32 row scale precedes blocks)
+pub(super) const BLOCK_IQ5_KS: usize = QK_K / 32 + QK_K / 2 + QK_K / 8;
+const IQ5_K_TRIES: i32 = 5;
+const IQ6_K_TRIES: i32 = 5;
+const IQ5_KS_TRIES: i32 = 5;
+const IQ5_K_BLOCK: usize = 16;
+const IQ6_K_BLOCK: usize = 16;
+const IQ5_KS_BLOCK: usize = 32;
+const IQ5_SCALE_OFFSET: i32 = 32;
+const IQ6_SCALE_MAX: i32 = 127;
+const IQ5_KS_SCALE_MAX: i32 = 127;
+const IQ5_SIMPLE_MAX: usize = 240;
+const IQ6_SIMPLE_MAX: usize = 248;
+// `iq5nl_index`: from `trunc(x) - values[0]`, the code (or 32 + the lower of two to compare)
+const IQ5NL_INDEX: [u8; 247] = [
+    0, 0, 0, 0, 0, 0, 32, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 33, 33, 2, 2, 2, 2, 2, 2, 2, 2, 2, 34, 34,
+    3, 3, 3, 3, 3, 3, 3, 3, 35, 35, 4, 4, 4, 4, 4, 4, 4, 36, 36, 5, 5, 5, 5, 5, 5, 5, 37, 37, 6, 6,
+    6, 6, 6, 6, 6, 38, 7, 7, 7, 7, 7, 7, 39, 39, 8, 8, 8, 8, 8, 40, 40, 9, 9, 9, 9, 9, 41, 41, 10,
+    10, 10, 10, 10, 42, 11, 11, 11, 11, 11, 43, 12, 12, 12, 12, 12, 44, 13, 13, 13, 13, 13, 45, 14,
+    14, 14, 14, 14, 46, 15, 15, 15, 15, 47, 47, 16, 16, 16, 16, 48, 17, 17, 17, 17, 17, 49, 18, 18,
+    18, 18, 18, 50, 19, 19, 19, 19, 19, 51, 20, 20, 20, 20, 20, 52, 21, 21, 21, 21, 21, 53, 53, 22,
+    22, 22, 22, 22, 54, 54, 23, 23, 23, 23, 23, 23, 55, 24, 24, 24, 24, 24, 24, 24, 56, 25, 25, 25,
+    25, 25, 25, 25, 57, 57, 26, 26, 26, 26, 26, 26, 26, 58, 58, 27, 27, 27, 27, 27, 27, 27, 27, 59,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 60, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 61, 30, 30, 30,
+    30, 30, 30, 30, 30, 30, 30, 30, 62, 31, 31, 31, 31, 31,
+];
+// `k_simple_index_iq5nl` (clamped to `IQ5_SIMPLE_MAX` in the AVX2 search)
+const SIMPLE_INDEX_IQ5NL: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6,
+    6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10,
+    10, 10, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14,
+    14, 14, 15, 15, 15, 15, 15, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18,
+    18, 19, 19, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22,
+    22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25,
+    25, 25, 25, 25, 26, 26, 26, 26, 26, 26, 26, 26, 26, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 30, 30, 30,
+    30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+];
+// `iq6nl_index`: from `trunc(x - values[0])`, the code (or 64 + the lower of two to compare)
+const IQ6NL_INDEX: [u8; 249] = [
+    0, 0, 0, 64, 1, 1, 1, 1, 1, 65, 2, 2, 2, 2, 2, 66, 3, 3, 3, 3, 67, 67, 4, 4, 4, 4, 68, 5, 5, 5,
+    5, 69, 69, 6, 6, 6, 70, 70, 7, 7, 7, 71, 8, 8, 8, 72, 72, 9, 9, 9, 73, 73, 10, 10, 10, 74, 11,
+    11, 11, 75, 12, 12, 12, 76, 13, 13, 13, 77, 14, 14, 14, 78, 15, 15, 79, 79, 16, 16, 80, 17, 17,
+    81, 81, 18, 18, 82, 19, 19, 83, 83, 20, 84, 84, 21, 85, 85, 22, 86, 86, 23, 87, 87, 24, 88, 88,
+    25, 89, 89, 26, 90, 90, 27, 91, 91, 28, 92, 29, 93, 93, 30, 94, 94, 31, 95, 95, 32, 96, 33, 97,
+    97, 34, 98, 98, 35, 99, 99, 36, 100, 100, 37, 101, 38, 102, 102, 39, 103, 103, 40, 104, 104,
+    41, 41, 105, 42, 42, 106, 106, 43, 107, 107, 44, 108, 108, 45, 45, 109, 46, 46, 46, 110, 47,
+    47, 111, 111, 48, 48, 112, 49, 49, 49, 113, 50, 50, 50, 114, 51, 51, 51, 115, 52, 52, 52, 116,
+    116, 53, 53, 53, 117, 54, 54, 54, 118, 118, 55, 55, 55, 119, 119, 56, 56, 56, 120, 120, 57, 57,
+    57, 121, 121, 58, 58, 58, 58, 122, 59, 59, 59, 59, 123, 123, 60, 60, 60, 60, 124, 61, 61, 61,
+    61, 61, 125, 62, 62, 62, 62, 62, 126, 63, 63, 63,
+];
+// `k_simple_index_iq6nl` (clamped to `IQ6_SIMPLE_MAX` in the AVX2 search)
+const SIMPLE_INDEX_IQ6NL: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 5, 5, 5,
+    5, 5, 6, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11,
+    12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 18, 18,
+    18, 18, 19, 19, 19, 20, 20, 20, 21, 21, 21, 22, 22, 22, 23, 23, 23, 24, 24, 24, 25, 25, 25, 26,
+    26, 26, 27, 27, 27, 28, 28, 29, 29, 29, 30, 30, 30, 31, 31, 31, 32, 32, 33, 33, 33, 34, 34, 34,
+    35, 35, 35, 36, 36, 36, 37, 37, 38, 38, 38, 39, 39, 39, 40, 40, 40, 41, 41, 41, 41, 42, 42, 42,
+    43, 43, 43, 44, 44, 44, 45, 45, 45, 45, 46, 46, 46, 46, 47, 47, 47, 48, 48, 48, 48, 49, 49, 49,
+    49, 50, 50, 50, 50, 51, 51, 51, 51, 52, 52, 52, 52, 52, 53, 53, 53, 53, 54, 54, 54, 54, 54, 55,
+    55, 55, 55, 55, 56, 56, 56, 56, 56, 57, 57, 57, 57, 57, 58, 58, 58, 58, 58, 58, 59, 59, 59, 59,
+    59, 60, 60, 60, 60, 60, 60, 61, 61, 61, 61, 61, 61, 62, 62, 62, 62, 62, 62, 63, 63, 63, 63, 63,
+    63, 63, 63,
+];
 const IQ4_K_BLOCK: usize = 16;
 // a block scale's 6-bit range around zero
 const IQ4_K_SCALE_OFFSET: i32 = 32;
@@ -126,6 +199,10 @@ pub(super) fn row_weights(x: &[f32], imatrix: &[f32], block: usize) -> Vec<f32> 
 
 fn sum_squares(x: &[f32]) -> f32 {
     x.iter().fold(0f32, |s, v| fma(*v, *v, s))
+}
+
+fn sum_squares_unfused(x: &[f32]) -> f32 {
+    x.iter().fold(0f32, |s, v| s + v * v)
 }
 
 /// ik's `make_qx_quants` (its own, not ggml's): the scale of `x` on signed levels `-nmax..nmax`, searched over 19
@@ -732,24 +809,24 @@ fn quantize_iq2_kl_row(x: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
 }
 
 // `best_index_avx2`: the value nearest `id * x` and nearest its negation, from the simple index table and the next
-// code up, as each lane picks them
-fn simple_values(id: f32, x: f32, values: &[i8], table: &[u8]) -> [f32; 2] {
+// code up, as each lane picks them; `values` carries an extra entry past the codebook when `table` can reach its end
+fn simple_values(id: f32, x: f32, values: &[f32], table: &[u8]) -> [f32; 2] {
     let pick = |v: f32| {
-        let ix = ((v as i32) - i32::from(values[0])).clamp(0, table.len() as i32 - 1) as usize;
+        let ix = ((v as i32) - values[0] as i32).clamp(0, table.len() as i32 - 1) as usize;
         let t0 = usize::from(table[ix]);
-        let (c0, c1) = (f32::from(values[t0]), f32::from(values[t0 + 1]));
+        let (c0, c1) = (values[t0], values[t0 + 1]);
         if v - c0 < c1 - v { c0 } else { c1 }
     };
     let v = id * x;
     [pick(v), pick(-v)]
 }
 
-// `evaluate_block_avx2` over 16 values: the fit at `id` and at `-id`, keeping the better of either over `best`
+// `evaluate_block_avx2` over 16 or 32 values: the fit at `id` and at `-id`, keeping the better over `best`
 fn evaluate_block(
     id: f32,
     xb: &[f32],
     w: &[f32],
-    values: &[i8],
+    values: &[f32],
     table: &[u8],
     d: &mut f32,
     best: &mut f32,
@@ -778,12 +855,19 @@ fn evaluate_block(
     updated
 }
 
-// `find_best_scale_avx2` over the 3-bit codebooks: the max-based scale, then `tries` steps of `step` either side for
-// each codebook; the block's scale and whether it took the shifted codebook
-fn find_best_scale(xb: &[f32], w: &[f32], max: f32, tries: i32, step: f32) -> (f32, bool) {
-    let (values, shifted) = IQ3NL_VALUES.split_at(8);
-    let table = &SIMPLE_INDEX_IQ3NL;
-    let v0 = f32::from(values[0]);
+// `find_best_scale_avx2` over a pair of codebooks (unshifted, shifted) and its simple index table
+#[allow(clippy::too_many_arguments)]
+fn find_best_scale_for(
+    codebooks: (&[f32], &[f32]),
+    table: &[u8],
+    xb: &[f32],
+    w: &[f32],
+    max: f32,
+    tries: i32,
+    step: f32,
+) -> (f32, bool) {
+    let (values, shifted) = codebooks;
+    let v0 = values[0];
     let mut d = -max / v0;
     let mut best = 0f32;
     let mut is_shifted = false;
@@ -793,12 +877,25 @@ fn find_best_scale(xb: &[f32], w: &[f32], max: f32, tries: i32, step: f32) -> (f
         if evaluate_block(id, xb, w, values, table, &mut d, &mut best) {
             is_shifted = false;
         }
-        let id = (step * itry as f32 + f32::from(shifted[0])) / max;
+        let id = (step * itry as f32 + shifted[0]) / max;
         if evaluate_block(id, xb, w, shifted, table, &mut d, &mut best) {
             is_shifted = true;
         }
     }
     (d, is_shifted)
+}
+
+fn find_best_scale(xb: &[f32], w: &[f32], max: f32, tries: i32, step: f32) -> (f32, bool) {
+    let fvals = IQ3NL_VALUES.map(f32::from);
+    find_best_scale_for(
+        fvals.split_at(8),
+        &SIMPLE_INDEX_IQ3NL,
+        xb,
+        w,
+        max,
+        tries,
+        step,
+    )
 }
 
 /// One IQ3_K super-block: per 16 values a signed 4-bit odd scale and a codebook pick (`find_best_scale_avx2`),
@@ -1167,6 +1264,332 @@ fn quantize_iq4_k(xbl: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
     }
 }
 
+fn best_index_iq5nl(values: &[i8], x: f32) -> usize {
+    let ix = (x as i32) - i32::from(values[0]);
+    if !(0..IQ5NL_INDEX.len() as i32).contains(&ix) {
+        return if ix < 0 { 0 } else { 31 };
+    }
+    let ix = usize::from(IQ5NL_INDEX[ix as usize]);
+    if ix < 32 {
+        return ix;
+    }
+    let (lo, hi) = (f32::from(values[ix - 32]), f32::from(values[ix - 31]));
+    if x - lo < hi - x { ix - 32 } else { ix - 31 }
+}
+
+fn best_index_iq6nl(values: &[i8], x: f32) -> usize {
+    let ix = (x - f32::from(values[0])) as i32;
+    if !(0..IQ6NL_INDEX.len() as i32).contains(&ix) {
+        return if ix < 0 { 0 } else { 63 };
+    }
+    let ix = usize::from(IQ6NL_INDEX[ix as usize]);
+    if ix < 64 {
+        return ix;
+    }
+    let (lo, hi) = (f32::from(values[ix - 64]), f32::from(values[ix - 63]));
+    if x - lo < hi - x { ix - 64 } else { ix - 63 }
+}
+
+// `find_best_scale_avx2(..., use_sigma2 = false)` weights: imatrix over sqrt(sigma2 + x^2), else x^2
+fn search_weights(xb: &[f32], qw: Option<&[f32]>, sigma2: f32, weight: &mut [f32]) {
+    for j in 0..xb.len() {
+        weight[j] = match qw {
+            Some(qw) => qw[j] * fma(xb[j], xb[j], sigma2).sqrt(),
+            None => xb[j] * xb[j],
+        };
+    }
+}
+
+/// One IQ5_K super-block (`quantize_row_iq5_k_impl`, AVX2 search): per 16 values a 6-bit signed scale and codebook
+/// pick, 5-bit indices, the super-block scale refit to the indices.
+fn quantize_iq5_k(xbl: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
+    out.fill(0);
+    let (values, shifted) = IQ5NL_VALUES.split_at(32);
+    let fvals = IQ5NL_VALUES.map(f32::from);
+    let (f_values, f_shifted) = fvals.split_at(32);
+    let table = &SIMPLE_INDEX_IQ5NL[..=IQ5_SIMPLE_MAX];
+    let sigma2 = 2.0 * sum_squares(xbl) / QK_K as f32;
+    let mut scales = [0f32; QK_K / IQ5_K_BLOCK];
+    let mut weight = [0f32; IQ5_K_BLOCK];
+    let mut extra = 0u16;
+    let (mut max_scale, mut max_abs_scale) = (0f32, 0f32);
+    for ib in 0..QK_K / IQ5_K_BLOCK {
+        let xb = &xbl[IQ5_K_BLOCK * ib..][..IQ5_K_BLOCK];
+        search_weights(
+            xb,
+            qw.map(|w| &w[IQ5_K_BLOCK * ib..][..IQ5_K_BLOCK]),
+            sigma2,
+            &mut weight,
+        );
+        let (mut amax, mut max) = (0f32, 0f32);
+        for &v in xb {
+            if v.abs() > amax {
+                (amax, max) = (v.abs(), v);
+            }
+        }
+        if amax < IQ2_K_EPS {
+            continue;
+        }
+        let (d, is_shifted) = find_best_scale_for(
+            (f_values, f_shifted),
+            table,
+            xb,
+            &weight,
+            max,
+            IQ5_K_TRIES,
+            1.0,
+        );
+        scales[ib] = d;
+        if is_shifted {
+            extra |= 1 << ib;
+        }
+        if d.abs() > max_abs_scale {
+            (max_abs_scale, max_scale) = (d.abs(), d);
+        }
+    }
+    if max_abs_scale == 0.0 {
+        return;
+    }
+    let d = -max_scale / IQ5_SCALE_OFFSET as f32;
+    out[..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+    out[2..4].copy_from_slice(&extra.to_le_bytes());
+    let id = 1.0 / d;
+    let (mut sumqx, mut sumq2) = (0f32, 0f32);
+    for ib in 0..QK_K / IQ5_K_BLOCK {
+        let ls = nearest_int(id * scales[ib]).clamp(-IQ5_SCALE_OFFSET, IQ5_SCALE_OFFSET - 1);
+        let uls = (ls + IQ5_SCALE_OFFSET) as u8;
+        out[8 + ib / 2] |= (uls & 0xf) << (4 * (ib % 2));
+        out[4 + ib / 4] |= (uls >> 4) << (2 * (ib % 4));
+        let dl = d * ls as f32;
+        if dl == 0.0 {
+            continue;
+        }
+        let codebook = if extra & (1 << ib) != 0 {
+            shifted
+        } else {
+            values
+        };
+        let xb = &xbl[IQ5_K_BLOCK * ib..][..IQ5_K_BLOCK];
+        iq2_k_weights(
+            xb,
+            qw.map(|w| &w[IQ5_K_BLOCK * ib..][..IQ5_K_BLOCK]),
+            sigma2,
+            &mut weight,
+        );
+        let idl = 1.0 / dl;
+        let ib32 = ib / 2;
+        let offset = 16 * (ib % 2);
+        let qs_base = 16 + 32 * (ib32 / 2) + offset;
+        let qh_base = 144 + offset;
+        for j in 0..IQ5_K_BLOCK {
+            let ibest = best_index_iq5nl(codebook, idl * xb[j]);
+            out[qs_base + j] |= ((ibest & 0xf) as u8) << (4 * (ib32 % 2));
+            out[qh_base + j] |= ((ibest >> 4) as u8) << (ib32 % 8);
+            let q = (i32::from(codebook[ibest]) * ls) as f32;
+            sumqx = fma(weight[j] * q, xb[j], sumqx);
+            sumq2 = fma(weight[j] * q, q, sumq2);
+        }
+    }
+    if sumq2 > 0.0 {
+        out[..2].copy_from_slice(&half::f16::from_f32(sumqx / sumq2).to_le_bytes());
+    }
+}
+
+/// One IQ6_K super-block (`quantize_row_iq6_k_impl`, AVX2 search): per 16 values an 8-bit signed scale and codebook
+/// pick, 6-bit indices, the super-block scale refit to the indices.
+fn quantize_iq6_k(xbl: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
+    out.fill(0);
+    let (values, shifted) = IQ6NL_VALUES.split_at(64);
+    // 129th slot mirrors ik's f_values[128] read when SIMPLE_INDEX_IQ6NL[248] == 63
+    let mut fvals = [0f32; 129];
+    for (dst, &src) in fvals[..128].iter_mut().zip(&IQ6NL_VALUES) {
+        *dst = f32::from(src);
+    }
+    let table = &SIMPLE_INDEX_IQ6NL[..=IQ6_SIMPLE_MAX];
+    let sigma2 = 2.0 * sum_squares_unfused(xbl) / QK_K as f32;
+    let mut scales = [0f32; QK_K / IQ6_K_BLOCK];
+    let mut weight = [0f32; IQ6_K_BLOCK];
+    let mut extra = 0u16;
+    let (mut max_scale, mut max_abs_scale) = (0f32, 0f32);
+    for ib in 0..QK_K / IQ6_K_BLOCK {
+        let xb = &xbl[IQ6_K_BLOCK * ib..][..IQ6_K_BLOCK];
+        search_weights(
+            xb,
+            qw.map(|w| &w[IQ6_K_BLOCK * ib..][..IQ6_K_BLOCK]),
+            sigma2,
+            &mut weight,
+        );
+        let (mut amax, mut max) = (0f32, 0f32);
+        for &v in xb {
+            if v.abs() > amax {
+                (amax, max) = (v.abs(), v);
+            }
+        }
+        if amax < IQ2_K_EPS {
+            continue;
+        }
+        let (d, is_shifted) = find_best_scale_for(
+            (&fvals[..65], &fvals[64..129]),
+            table,
+            xb,
+            &weight,
+            max,
+            IQ6_K_TRIES,
+            1.0,
+        );
+        scales[ib] = d;
+        if is_shifted {
+            extra |= 1 << ib;
+        }
+        if d.abs() > max_abs_scale {
+            (max_abs_scale, max_scale) = (d.abs(), d);
+        }
+    }
+    if max_abs_scale == 0.0 {
+        return;
+    }
+    let d = -max_scale / IQ6_SCALE_MAX as f32;
+    out[..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+    out[2..4].copy_from_slice(&extra.to_le_bytes());
+    let id = 1.0 / d;
+    let (mut sumqx, mut sumq2) = (0f32, 0f32);
+    for ib in 0..QK_K / IQ6_K_BLOCK {
+        let ls = nearest_int(id * scales[ib]).clamp(-IQ6_SCALE_MAX, IQ6_SCALE_MAX);
+        out[4 + ib] = ls as i8 as u8;
+        let dl = d * ls as f32;
+        if dl == 0.0 {
+            continue;
+        }
+        let codebook = if extra & (1 << ib) != 0 {
+            shifted
+        } else {
+            values
+        };
+        let xb = &xbl[IQ6_K_BLOCK * ib..][..IQ6_K_BLOCK];
+        iq2_k_weights(
+            xb,
+            qw.map(|w| &w[IQ6_K_BLOCK * ib..][..IQ6_K_BLOCK]),
+            sigma2,
+            &mut weight,
+        );
+        let idl = 1.0 / dl;
+        let ib32 = ib / 2;
+        let offset = 16 * (ib % 2);
+        let qs_base = 20 + 32 * (ib32 / 2) + offset;
+        let qh_base = 148 + 32 * (ib32 / 4) + offset;
+        for j in 0..IQ6_K_BLOCK {
+            let ibest = best_index_iq6nl(codebook, idl * xb[j]);
+            out[qs_base + j] |= ((ibest & 0xf) as u8) << (4 * (ib32 % 2));
+            out[qh_base + j] |= ((ibest >> 4) as u8) << (2 * (ib32 % 4));
+            let q = f32::from(codebook[ibest]) * ls as f32;
+            sumqx = fma(weight[j] * q, xb[j], sumqx);
+            sumq2 = fma(weight[j] * q, q, sumq2);
+        }
+    }
+    if sumq2 > 0.0 {
+        out[..2].copy_from_slice(&half::f16::from_f32(sumqx / sumq2).to_le_bytes());
+    }
+}
+
+/// One IQ5_KS row (`quantize_row_iq5_ks_impl`, AVX2 search): per 32 values a 7-bit odd scale and codebook pick
+/// against one f32 row scale, 5-bit indices, the row scale refit to the indices.
+fn quantize_iq5_ks_row(x: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
+    let (header, blocks) = out.split_at_mut(F32_ROW_SCALE);
+    header.fill(0);
+    blocks.fill(0);
+    let (values, shifted) = IQ5NL_VALUES.split_at(32);
+    let fvals = IQ5NL_VALUES.map(f32::from);
+    let (f_values, f_shifted) = fvals.split_at(32);
+    let table = &SIMPLE_INDEX_IQ5NL[..=IQ5_SIMPLE_MAX];
+    let nblock = x.len() / QK_K;
+    let mut all_scales = vec![0f32; nblock * (QK_K / IQ5_KS_BLOCK)];
+    let mut weight = [0f32; IQ5_KS_BLOCK];
+    let mut amax_scale = 0f32;
+    for ibl in 0..nblock {
+        let xbl = &x[ibl * QK_K..][..QK_K];
+        let sigma2 = sum_squares_unfused(xbl) * (2.0 / QK_K as f32);
+        let scales = &mut all_scales[ibl * 8..][..8];
+        let block = &mut blocks[ibl * BLOCK_IQ5_KS..][..BLOCK_IQ5_KS];
+        for ib in 0..QK_K / IQ5_KS_BLOCK {
+            let xb = &xbl[IQ5_KS_BLOCK * ib..][..IQ5_KS_BLOCK];
+            search_weights(
+                xb,
+                qw.map(|w| &w[ibl * QK_K + IQ5_KS_BLOCK * ib..][..IQ5_KS_BLOCK]),
+                sigma2,
+                &mut weight,
+            );
+            let (mut amax, mut max) = (0f32, 0f32);
+            for &v in xb {
+                if v.abs() > amax {
+                    (amax, max) = (v.abs(), v);
+                }
+            }
+            if amax < IQ2_K_EPS {
+                continue;
+            }
+            let (d, is_shifted) = find_best_scale_for(
+                (f_values, f_shifted),
+                table,
+                xb,
+                &weight,
+                max,
+                IQ5_KS_TRIES,
+                1.0,
+            );
+            if is_shifted {
+                block[ib] = 0x01;
+            }
+            scales[ib] = d;
+            amax_scale = amax_scale.max(d.abs());
+        }
+    }
+    let d = amax_scale / IQ5_KS_SCALE_MAX as f32;
+    header.copy_from_slice(&d.to_le_bytes());
+    if d == 0.0 {
+        return;
+    }
+    let id = 1.0 / d;
+    let (mut sumqx, mut sumq2) = (0f32, 0f32);
+    for ibl in 0..nblock {
+        let xbl = &x[ibl * QK_K..][..QK_K];
+        let sigma2 = sum_squares_unfused(xbl) * (2.0 / QK_K as f32);
+        let scales = &all_scales[ibl * 8..][..8];
+        let block = &mut blocks[ibl * BLOCK_IQ5_KS..][..BLOCK_IQ5_KS];
+        for ib in 0..QK_K / IQ5_KS_BLOCK {
+            let codebook = if block[ib] & 0x01 != 0 {
+                shifted
+            } else {
+                values
+            };
+            let l = nearest_int_fused(0.5, fma(id, scales[ib], IQ5_KS_SCALE_MAX as f32))
+                .clamp(0, IQ5_KS_SCALE_MAX)
+                << 1;
+            block[ib] |= l as u8;
+            let l = l - IQ5_KS_SCALE_MAX;
+            let dl = d * l as f32;
+            let idl = if dl != 0.0 { 1.0 / dl } else { 0.0 };
+            let xb = &xbl[IQ5_KS_BLOCK * ib..][..IQ5_KS_BLOCK];
+            search_weights(
+                xb,
+                qw.map(|w| &w[ibl * QK_K + IQ5_KS_BLOCK * ib..][..IQ5_KS_BLOCK]),
+                sigma2,
+                &mut weight,
+            );
+            for j in 0..IQ5_KS_BLOCK {
+                let idx = best_index_iq5nl(codebook, idl * xb[j]);
+                block[8 + IQ5_KS_BLOCK * (ib / 2) + j] |= ((idx & 0xf) as u8) << (4 * (ib % 2));
+                block[136 + j] |= ((idx >> 4) as u8) << ib;
+                let q = (i32::from(codebook[idx]) * l) as f32;
+                sumqx = fma(weight[j] * q, xb[j], sumqx);
+                sumq2 = fma(weight[j] * q, q, sumq2);
+            }
+        }
+    }
+    if sumq2 > 0.0 {
+        header.copy_from_slice(&(sumqx / sumq2).to_le_bytes());
+    }
+}
+
 pub(super) fn quantize_row(ty: GgufType, row: &[f32], imatrix: Option<&[f32]>, out: &mut [u8]) {
     match ty {
         GgufType::Iq2K => {
@@ -1201,6 +1624,24 @@ pub(super) fn quantize_row(ty: GgufType, row: &[f32], imatrix: Option<&[f32]>, o
             for (i, (xbl, o)) in row.as_chunks::<QK_K>().0.iter().zip(blocks).enumerate() {
                 quantize_iq4_k(xbl, weights.as_deref().map(|w| &w[i * QK_K..][..QK_K]), o);
             }
+        }
+        GgufType::Iq5K => {
+            let weights = imatrix.map(|w| row_weights(row, w, 16));
+            let blocks = out.as_chunks_mut::<BLOCK_IQ5_K>().0;
+            for (i, (xbl, o)) in row.as_chunks::<QK_K>().0.iter().zip(blocks).enumerate() {
+                quantize_iq5_k(xbl, weights.as_deref().map(|w| &w[i * QK_K..][..QK_K]), o);
+            }
+        }
+        GgufType::Iq6K => {
+            let weights = imatrix.map(|w| row_weights(row, w, 16));
+            let blocks = out.as_chunks_mut::<BLOCK_IQ6_K>().0;
+            for (i, (xbl, o)) in row.as_chunks::<QK_K>().0.iter().zip(blocks).enumerate() {
+                quantize_iq6_k(xbl, weights.as_deref().map(|w| &w[i * QK_K..][..QK_K]), o);
+            }
+        }
+        GgufType::Iq5Ks => {
+            let weights = imatrix.map(|w| row_weights(row, w, 32));
+            quantize_iq5_ks_row(row, weights.as_deref(), out);
         }
         other => unreachable!("{other:?} is not an ik table type"),
     }

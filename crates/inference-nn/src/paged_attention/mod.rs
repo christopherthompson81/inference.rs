@@ -95,7 +95,7 @@ fn planned_vulkan_arena_cap(
 }
 
 /// The device memory a cache leaves for later use on `device` when `reserved` is asked: uses the measured Vulkan
-/// activation high-water mark when available, falling back to [`VULKAN_ACTIVATION_RESERVE_BYTES`] on a cold-start iGPU.
+/// activation high-water mark when available, falling back to `VULKAN_ACTIVATION_RESERVE_BYTES` on a cold-start iGPU.
 pub fn device_reservation_bytes(device: &Device, reserved: usize) -> usize {
     if device.is_vulkan() {
         let is_discrete = inference_tensor::vulkan::is_discrete(device);
