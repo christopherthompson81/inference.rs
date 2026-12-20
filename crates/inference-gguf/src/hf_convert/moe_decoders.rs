@@ -1,0 +1,1018 @@
+//! ERNIE 4.5 / MoE, LFM2 / MoE, EXAONE / 4 / MoE, GPT-OSS, and GLM-4 / MoE HF-to-GGUF converters
+//! matching llama.cpp's `conversion/{ernie,lfm2,exaone,gpt_oss,glm}.py`.
+
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
+use serde_json::Value as Json;
+
+use super::metadata::{DefaultValue, Hparams, MetadataWriter, count};
+use super::text::{
+    flatten_text_config, full_rope_params, hf_class, is_multimodal_tensor,
+    llama3_rope_freqs_with_default, normalize_rope_parameters, should_skip_tensor,
+    write_text_metadata,
+};
+use super::{
+    Checkpoint, ConvertOptions, Converted, Emitted, FloatType, Part, PartOp, ValueOp, vocab,
+};
+
+const QUANTIZATION_VERSION: usize = 2;
+const EXPERT_GATING_SIGMOID: usize = 2;
+const F32_ROLES: [&str; 3] = ["ffn_gate_inp", "ffn_gate_inp_shexp", "shortconv.conv"];
+
+const MOE_GROUP_DEFAULTS: &[(&str, DefaultValue)] = &[
+    ("n_group", DefaultValue::Count(1)),
+    ("topk_group", DefaultValue::Count(1)),
+];
+
+const NO_DEFAULTS: &[(&str, DefaultValue)] = &[];
+
+const ROOT_TENSORS: [(&str, &str); 6] = [
+    ("model.embed_tokens.weight", "token_embd.weight"),
+    ("model.norm.weight", "output_norm.weight"),
+    ("model.embedding_norm.weight", "token_embd_norm.weight"),
+    ("transformer.wte.weight", "token_embd.weight"),
+    ("transformer.ln_f.weight", "output_norm.weight"),
+    ("lm_head.weight", "output.weight"),
+];
+
+const BLOCK_TENSORS: [(&str, &str); 56] = [
+    ("input_layernorm.weight", "attn_norm.weight"),
+    ("operator_norm.weight", "attn_norm.weight"),
+    ("ffn_norm.weight", "ffn_norm.weight"),
+    ("post_attention_layernorm.weight", "ffn_norm.weight"),
+    (
+        "post_self_attn_layernorm.weight",
+        "post_attention_norm.weight",
+    ),
+    ("pre_feedforward_layernorm.weight", "ffn_norm.weight"),
+    ("post_feedforward_layernorm.weight", "post_ffw_norm.weight"),
+    ("post_mlp_layernorm.weight", "post_ffw_norm.weight"),
+    ("self_attn.q_proj.weight", "attn_q.weight"),
+    ("self_attn.q_proj.bias", "attn_q.bias"),
+    ("self_attn.k_proj.weight", "attn_k.weight"),
+    ("self_attn.k_proj.bias", "attn_k.bias"),
+    ("self_attn.v_proj.weight", "attn_v.weight"),
+    ("self_attn.v_proj.bias", "attn_v.bias"),
+    ("self_attn.o_proj.weight", "attn_output.weight"),
+    ("self_attn.o_proj.bias", "attn_output.bias"),
+    ("self_attn.out_proj.weight", "attn_output.weight"),
+    ("self_attn.q_norm.weight", "attn_q_norm.weight"),
+    ("self_attn.k_norm.weight", "attn_k_norm.weight"),
+    ("self_attn.q_layernorm.weight", "attn_q_norm.weight"),
+    ("self_attn.k_layernorm.weight", "attn_k_norm.weight"),
+    ("self_attn.sinks", "attn_sinks.weight"),
+    ("self_attn.sinks.weight", "attn_sinks.weight"),
+    ("conv.in_proj.weight", "shortconv.in_proj.weight"),
+    ("conv.conv.weight", "shortconv.conv.weight"),
+    ("conv.out_proj.weight", "shortconv.out_proj.weight"),
+    ("mlp.gate_proj.weight", "ffn_gate.weight"),
+    ("mlp.up_proj.weight", "ffn_up.weight"),
+    ("mlp.down_proj.weight", "ffn_down.weight"),
+    ("mlp.gate_up_proj.weight", "ffn_up.weight"),
+    ("mlp.gate.weight", "ffn_gate_inp.weight"),
+    ("mlp.router.weight", "ffn_gate_inp.weight"),
+    ("mlp.router.bias", "ffn_gate_inp.bias"),
+    (
+        "mlp.shared_experts.gate_proj.weight",
+        "ffn_gate_shexp.weight",
+    ),
+    ("mlp.shared_experts.up_proj.weight", "ffn_up_shexp.weight"),
+    (
+        "mlp.shared_experts.down_proj.weight",
+        "ffn_down_shexp.weight",
+    ),
+    (
+        "mlp.shared_expert.gate_proj.weight",
+        "ffn_gate_shexp.weight",
+    ),
+    ("mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight"),
+    (
+        "mlp.shared_expert.down_proj.weight",
+        "ffn_down_shexp.weight",
+    ),
+    ("feed_forward.w1.weight", "ffn_gate.weight"),
+    ("feed_forward.w2.weight", "ffn_down.weight"),
+    ("feed_forward.w3.weight", "ffn_up.weight"),
+    ("feed_forward.gate.weight", "ffn_gate_inp.weight"),
+    ("feed_forward.expert_bias", "exp_probs_b.bias"),
+    (
+        "mlp.moe_statics.e_score_correction_bias",
+        "exp_probs_b.bias",
+    ),
+    ("mlp.gate.e_score_correction_bias", "exp_probs_b.bias"),
+    ("mlp.e_score_correction_bias", "exp_probs_b.bias"),
+    ("eh_proj.weight", "nextn.eh_proj.weight"),
+    ("embed_tokens.weight", "nextn.embed_tokens.weight"),
+    ("enorm.weight", "nextn.enorm.weight"),
+    ("hnorm.weight", "nextn.hnorm.weight"),
+    ("shared_head.head.weight", "nextn.shared_head_head.weight"),
+    ("shared_head.norm.weight", "nextn.shared_head_norm.weight"),
+    ("ln_1.weight", "attn_norm.weight"),
+    ("ln_2.weight", "ffn_norm.weight"),
+    ("mlp.c_proj.weight", "ffn_down.weight"),
+];
+
+const EXAONE1_BLOCK_TENSORS: [(&str, &str); 9] = [
+    ("ln_1.weight", "attn_norm.weight"),
+    ("ln_2.weight", "ffn_norm.weight"),
+    ("attn.attention.q_proj.weight", "attn_q.weight"),
+    ("attn.attention.k_proj.weight", "attn_k.weight"),
+    ("attn.attention.v_proj.weight", "attn_v.weight"),
+    ("attn.attention.out_proj.weight", "attn_output.weight"),
+    ("mlp.c_fc_0.weight", "ffn_gate.weight"),
+    ("mlp.c_fc_1.weight", "ffn_up.weight"),
+    ("mlp.c_proj.weight", "ffn_down.weight"),
+];
+
+const ERNIE_EXPERTS: [(&str, &str); 3] = [
+    ("gate_proj", "ffn_gate_exps"),
+    ("up_proj", "ffn_up_exps"),
+    ("down_proj", "ffn_down_exps"),
+];
+
+const LFM2_EXPERTS: [(&str, &str); 3] = [
+    ("w1", "ffn_gate_exps"),
+    ("w2", "ffn_down_exps"),
+    ("w3", "ffn_up_exps"),
+];
+
+const STANDARD_MOE_EXPERTS: [(&str, &str); 3] = [
+    ("down_proj", "ffn_down_exps"),
+    ("gate_proj", "ffn_gate_exps"),
+    ("up_proj", "ffn_up_exps"),
+];
+
+#[derive(Clone, Copy)]
+pub(super) enum DecoderFamily {
+    Ernie45,
+    Ernie45Moe,
+    Lfm2,
+    Lfm2Moe,
+    Exaone,
+    Exaone4,
+    ExaoneMoe,
+    GptOss,
+    Glm4,
+    Glm4Moe,
+}
+
+impl DecoderFamily {
+    fn gguf_arch(self) -> &'static str {
+        match self {
+            Self::Ernie45 => "ernie4_5",
+            Self::Ernie45Moe => "ernie4_5-moe",
+            Self::Lfm2 => "lfm2",
+            Self::Lfm2Moe => "lfm2moe",
+            Self::Exaone => "exaone",
+            Self::Exaone4 => "exaone4",
+            Self::ExaoneMoe => "exaone-moe",
+            Self::GptOss => "gpt-oss",
+            Self::Glm4 => "glm4",
+            Self::Glm4Moe => "glm4moe",
+        }
+    }
+
+    fn post_attn_is_post_norm(self) -> bool {
+        matches!(self, Self::Exaone4 | Self::GptOss | Self::Glm4Moe)
+    }
+}
+
+fn lfm2_feed_forward_length(hp: &Hparams) -> Result<usize> {
+    let mut ff = hp
+        .find_count(&["block_ff_dim", "intermediate_size"])?
+        .context("LFM2 config has no block_ff_dim / intermediate_size")?;
+    let auto_adjust = hp
+        .get("block_auto_adjust_ff_dim")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    if auto_adjust {
+        ff = (2 * ff) / 3;
+        if let Some(mult) = hp.float(&["block_ffn_dim_multiplier"]) {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )]
+            {
+                ff = (mult * ff as f64) as usize;
+            }
+        }
+        let mult_of = hp.find_count(&["block_multiple_of"])?.unwrap_or(256);
+        ff = ff.div_ceil(mult_of) * mult_of;
+    }
+    Ok(ff)
+}
+
+fn is_ernie_mtp_skip(name: &str) -> bool {
+    name.starts_with("model.mtp_block.")
+        || name.starts_with("model.mtp_emb_norm.")
+        || name.starts_with("model.mtp_hidden_norm.")
+        || name.starts_with("model.mtp_linear_proj.")
+}
+
+fn squeeze_dim1(shape: &[usize]) -> Vec<usize> {
+    if shape.len() >= 2 && shape[1] == 1 {
+        let mut out = Vec::with_capacity(shape.len() - 1);
+        out.push(shape[0]);
+        out.extend_from_slice(&shape[2..]);
+        out
+    } else {
+        shape.to_vec()
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn convert(
+    checkpoint: &Checkpoint,
+    family: DecoderFamily,
+    outtype: FloatType,
+    options: &ConvertOptions,
+) -> Result<Converted> {
+    let mut config = flatten_text_config(&checkpoint.config);
+    let class = hf_class(&config).unwrap_or_default().to_string();
+
+    // LFM2 / LFM2-MoE replace scalar num_key_value_heads with a per-layer array (0 on conv layers)
+    // before TextModel.set_gguf_parameters runs.
+    if matches!(family, DecoderFamily::Lfm2 | DecoderFamily::Lfm2Moe)
+        && let Json::Object(map) = &mut config
+        && let Some(types) = map.get("layer_types").and_then(Json::as_array).cloned()
+    {
+        let kv = map
+            .get("num_key_value_heads")
+            .and_then(count)
+            .or_else(|| map.get("num_attention_heads").and_then(count))
+            .context("LFM2 config has no num_key_value_heads")?;
+        let is_attn = |t: &str| {
+            if matches!(family, DecoderFamily::Lfm2Moe) {
+                t == "full_attention"
+            } else {
+                t != "conv"
+            }
+        };
+        let kv_arr = types
+            .iter()
+            .map(|t| {
+                Json::from(if t.as_str().is_some_and(is_attn) {
+                    kv
+                } else {
+                    0
+                })
+            })
+            .collect();
+        map.insert("num_key_value_heads".to_string(), Json::Array(kv_arr));
+    }
+
+    // Lfm2Config mirrors block_ff_dim into intermediate_size so TextModel writes feed_forward_length in place.
+    if matches!(family, DecoderFamily::Lfm2)
+        && let Json::Object(map) = &mut config
+        && !map.contains_key("intermediate_size")
+        && let Some(ff) = map.get("block_ff_dim").cloned()
+    {
+        map.insert("intermediate_size".to_string(), ff);
+    }
+
+    // GptOssConfig defaults rope_parameters to YaRN (factor 32, orig_ctx 4096, truncate false, beta 32/1).
+    if matches!(family, DecoderFamily::GptOss)
+        && let Json::Object(map) = &mut config
+        && !map.contains_key("rope_parameters")
+        && !map.contains_key("rope_scaling")
+    {
+        let theta = map
+            .get("rope_theta")
+            .and_then(Json::as_f64)
+            .unwrap_or(150_000.0);
+        map.insert(
+            "rope_parameters".to_string(),
+            serde_json::json!({
+                "rope_type": "yarn",
+                "rope_theta": theta,
+                "factor": 32.0,
+                "original_max_position_embeddings": 4096,
+                "truncate": false,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+            }),
+        );
+    }
+
+    let defaults = match family {
+        DecoderFamily::ExaoneMoe | DecoderFamily::Glm4Moe => MOE_GROUP_DEFAULTS,
+        _ => NO_DEFAULTS,
+    };
+    let mut hp = Hparams::new(config, defaults);
+    if !matches!(family, DecoderFamily::Lfm2 | DecoderFamily::Lfm2Moe)
+        && hp
+            .find_count(&["num_key_value_heads", "n_kv_heads"])?
+            .is_none()
+        && let Some(heads) = hp.find_count(&["num_attention_heads", "n_head", "n_heads"])?
+    {
+        hp.set_if_missing("num_key_value_heads", Json::from(heads));
+    }
+
+    let orig_blocks = hp
+        .find_count(&["n_layers", "num_hidden_layers", "n_layer", "num_layers"])?
+        .context("config has no layer count")?;
+    let n_nextn = match family {
+        DecoderFamily::ExaoneMoe | DecoderFamily::Glm4Moe => {
+            hp.find_count(&["num_nextn_predict_layers"])?.unwrap_or(0)
+        }
+        DecoderFamily::Exaone4 if class == "Exaone4_5_ForConditionalGeneration" => {
+            hp.find_count(&["num_nextn_predict_layers"])?.unwrap_or(0)
+        }
+        _ => 0,
+    };
+    let block_count = orig_blocks + n_nextn;
+    let arch = family.gguf_arch();
+    let key = |name: &str| format!("{arch}.{name}");
+
+    let mut w = MetadataWriter::default();
+    write_text_metadata(arch, &checkpoint.dir, &hp, block_count, outtype, &mut w)?;
+
+    match family {
+        DecoderFamily::Ernie45 => {}
+        DecoderFamily::Ernie45Moe => {
+            w.u32(key("expert_count"), hp.count("moe_num_experts")?)?;
+            w.u32(key("expert_used_count"), hp.count("moe_k")?)?;
+            w.u32(
+                key("interleave_moe_layer_step"),
+                hp.count("moe_layer_interval")?,
+            )?;
+            w.u32(
+                key("leading_dense_block_count"),
+                hp.count("moe_layer_start_index")?,
+            )?;
+            if let Some(moe_ff) = hp.find_count(&["moe_intermediate_size"])? {
+                w.u32(key("expert_feed_forward_length"), moe_ff)?;
+            }
+            if let Some(shared_cnt) = hp.find_count(&["moe_num_shared_experts"])? {
+                w.u32(key("expert_shared_count"), shared_cnt)?;
+                if shared_cnt > 0
+                    && let (Some(ff), Some(kv)) = (
+                        hp.find_count(&["intermediate_size"])?,
+                        hp.find_count(&["num_key_value_heads"])?,
+                    )
+                    && kv > 0
+                {
+                    w.u32(key("expert_shared_feed_forward_length"), ff / kv)?;
+                }
+            }
+        }
+        DecoderFamily::Lfm2 => {
+            w.u32(key("vocab_size"), hp.count("vocab_size")?)?;
+            w.u32(key("shortconv.l_cache"), hp.count("conv_L_cache")?)?;
+            if let Some(eps) = hp.float(&["norm_eps"]) {
+                w.f32(key("attention.layer_norm_rms_epsilon"), eps);
+            }
+            w.u32(key("feed_forward_length"), lfm2_feed_forward_length(&hp)?)?;
+        }
+        DecoderFamily::Lfm2Moe => {
+            w.u32(
+                key("expert_feed_forward_length"),
+                hp.count("moe_intermediate_size")?,
+            )?;
+            w.u32(
+                key("leading_dense_block_count"),
+                hp.count("num_dense_layers")?,
+            )?;
+            w.u32(key("expert_gating_func"), EXPERT_GATING_SIGMOID)?;
+            w.u32(key("vocab_size"), hp.count("vocab_size")?)?;
+            w.u32(key("shortconv.l_cache"), hp.count("conv_L_cache")?)?;
+        }
+        DecoderFamily::Exaone => {
+            let rope = normalize_rope_parameters(&hp);
+            let rot_factor = rope
+                .get("partial_rotary_factor")
+                .and_then(Json::as_f64)
+                .unwrap_or(1.0);
+            let head_dim = hp.count("hidden_size")? / hp.count("num_attention_heads")?;
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )]
+            let rope_dim = (rot_factor * head_dim as f64) as usize;
+            w.u32(key("rope.dimension_count"), rope_dim)?;
+        }
+        DecoderFamily::Exaone4 | DecoderFamily::ExaoneMoe => {
+            w.u32(key("vocab_size"), hp.count("vocab_size")?)?;
+            if let Some(sw) = hp.find_count(&["sliding_window"])? {
+                w.u32(key("attention.sliding_window"), sw)?;
+                if let Some(types) = hp.get("layer_types").and_then(|v| v.as_array().cloned()) {
+                    let pat: Vec<bool> = types
+                        .iter()
+                        .map(|t| t.as_str() == Some("sliding_attention"))
+                        .collect();
+                    w.bool_array(key("attention.sliding_window_pattern"), &pat);
+                } else if let Some(pat_val) = hp.get("sliding_window_pattern") {
+                    let pat: Vec<bool> = if let Some(s) = pat_val.as_str() {
+                        let chars: Vec<char> = s.chars().collect();
+                        (0..orig_blocks)
+                            .map(|i| chars[i % chars.len()] == 'L')
+                            .collect()
+                    } else if let Some(period) = count(&pat_val) {
+                        (0..orig_blocks)
+                            .map(|i| !(i + 1).is_multiple_of(period))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if pat.len() == orig_blocks {
+                        w.bool_array(key("attention.sliding_window_pattern"), &pat);
+                    }
+                }
+            }
+            if matches!(family, DecoderFamily::ExaoneMoe) {
+                let moe_ff = hp.count("moe_intermediate_size")?;
+                let shared_cnt = hp.count("num_shared_experts")?;
+                w.u32(key("expert_feed_forward_length"), moe_ff)?;
+                w.u32(key("expert_shared_count"), shared_cnt)?;
+                w.u32(
+                    key("expert_shared_feed_forward_length"),
+                    moe_ff * shared_cnt,
+                )?;
+                if let Some(scale) = hp.float(&["routed_scaling_factor"]) {
+                    w.f32(key("expert_weights_scale"), scale);
+                }
+                if let Some(norm) = hp.get("norm_topk_prob").and_then(|v| v.as_bool()) {
+                    w.bool(key("expert_weights_norm"), norm);
+                }
+                let dense = hp
+                    .find_count(&["first_k_dense_replace", "first_last_k_dense_replace"])?
+                    .unwrap_or(0);
+                w.u32(key("leading_dense_block_count"), dense)?;
+                w.u32(key("nextn_predict_layers"), n_nextn)?;
+                w.string(key("rope.scaling.type"), "none");
+            } else if n_nextn > 0 {
+                w.u32(key("nextn_predict_layers"), n_nextn)?;
+            }
+        }
+        DecoderFamily::GptOss => {
+            w.u32(key("attention.sliding_window"), hp.count("sliding_window")?)?;
+            w.u32(
+                key("expert_feed_forward_length"),
+                hp.count("intermediate_size")?,
+            )?;
+        }
+        DecoderFamily::Glm4 => {
+            let rope = normalize_rope_parameters(&hp);
+            let partial = full_rope_params(&rope)
+                .get("partial_rotary_factor")
+                .and_then(Json::as_f64)
+                .unwrap_or(0.5);
+            let head_dim = match hp.find_count(&["head_dim"])? {
+                Some(d) => d,
+                None => hp.count("hidden_size")? / hp.count("num_attention_heads")?,
+            };
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )]
+            let rope_dim = (head_dim as f64 * partial) as usize;
+            w.u32(key("rope.dimension_count"), rope_dim)?;
+        }
+        DecoderFamily::Glm4Moe => {
+            let rope = normalize_rope_parameters(&hp);
+            let partial = full_rope_params(&rope)
+                .get("partial_rotary_factor")
+                .and_then(Json::as_f64)
+                .unwrap_or(0.5);
+            let head_dim = match hp.find_count(&["head_dim"])? {
+                Some(d) => d,
+                None => hp.count("hidden_size")? / hp.count("num_attention_heads")?,
+            };
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )]
+            let rope_dim = (head_dim as f64 * partial) as usize;
+            w.u32(key("rope.dimension_count"), rope_dim)?;
+            if let Some(n) = hp.find_count(&["n_routed_experts"])? {
+                w.u32(key("expert_count"), n)?;
+            }
+            if let Some(n) = hp.find_count(&["moe_intermediate_size"])? {
+                w.u32(key("expert_feed_forward_length"), n)?;
+            }
+            if let Some(n) = hp.find_count(&["n_shared_experts"])? {
+                w.u32(key("expert_shared_count"), n)?;
+            }
+            if let Some(n) = hp.find_count(&["first_k_dense_replace"])? {
+                w.u32(key("leading_dense_block_count"), n)?;
+            }
+            w.u32(key("expert_gating_func"), EXPERT_GATING_SIGMOID)?;
+            if let Some(v) = hp.float(&["routed_scaling_factor"]) {
+                w.f32(key("expert_weights_scale"), v);
+            }
+            if let Some(v) = hp.get("norm_topk_prob").and_then(|v| v.as_bool()) {
+                w.bool(key("expert_weights_norm"), v);
+            }
+            if hp.raw().get("num_nextn_predict_layers").is_some() {
+                w.u32(key("nextn_predict_layers"), n_nextn)?;
+            }
+        }
+    }
+
+    w.u32("general.quantization_version", QUANTIZATION_VERSION)?;
+
+    let vocab_size = hp.find_count(&["vocab_size"])?;
+    match family {
+        DecoderFamily::Ernie45 | DecoderFamily::Ernie45Moe => {
+            vocab::write_sentencepiece_vocab(&checkpoint.dir, vocab_size, &mut w)?;
+            vocab::write_add_prefix_space(&checkpoint.dir, &mut w)?;
+        }
+        DecoderFamily::Glm4 => {
+            vocab::write_glm_vocab(
+                &checkpoint.dir,
+                vocab_size,
+                false,
+                options.tokenizer_pre.as_deref(),
+                &mut w,
+            )?;
+        }
+        DecoderFamily::Glm4Moe => {
+            vocab::write_glm_vocab(
+                &checkpoint.dir,
+                vocab_size,
+                true,
+                options.tokenizer_pre.as_deref(),
+                &mut w,
+            )?;
+        }
+        _ => {
+            vocab::write_auto_vocab(
+                &checkpoint.dir,
+                vocab_size,
+                options.tokenizer_pre.as_deref(),
+                &mut w,
+            )?;
+        }
+    }
+
+    let tensors = tensors(checkpoint, &hp, family, orig_blocks, block_count, n_nextn)?;
+    Ok(Converted {
+        metadata: w.into_entries(),
+        tensors,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn tensors(
+    checkpoint: &Checkpoint,
+    hp: &Hparams,
+    family: DecoderFamily,
+    orig_blocks: usize,
+    block_count: usize,
+    n_nextn: usize,
+) -> Result<Vec<Emitted>> {
+    let mut out = Vec::new();
+    if matches!(
+        family,
+        DecoderFamily::Exaone | DecoderFamily::Exaone4 | DecoderFamily::ExaoneMoe
+    ) {
+        let default_factor = if matches!(family, DecoderFamily::Exaone) {
+            8.0
+        } else {
+            16.0
+        };
+        if let Some(freqs) = llama3_rope_freqs_with_default(hp, default_factor)? {
+            out.push(freqs);
+        }
+    }
+
+    let rope = normalize_rope_parameters(hp);
+    let glm4_mrope = matches!(family, DecoderFamily::Glm4) && rope.contains_key("mrope_section");
+    let glm4_head_dim = if glm4_mrope {
+        match hp.find_count(&["head_dim"])? {
+            Some(d) => d,
+            None => hp.count("hidden_size")? / hp.count("num_attention_heads")?,
+        }
+    } else {
+        0
+    };
+    let glm4_rotary_dim = if glm4_mrope {
+        let partial = full_rope_params(&rope)
+            .get("partial_rotary_factor")
+            .and_then(Json::as_f64)
+            .unwrap_or(0.5);
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        {
+            (glm4_head_dim as f64 * partial) as usize
+        }
+    } else {
+        0
+    };
+
+    let n_experts = match family {
+        DecoderFamily::Ernie45Moe => Some(hp.count("moe_num_experts")?),
+        DecoderFamily::Lfm2Moe | DecoderFamily::ExaoneMoe => {
+            hp.find_count(&["num_local_experts", "num_experts"])?
+        }
+        DecoderFamily::Glm4Moe => hp.find_count(&["n_routed_experts"])?,
+        _ => None,
+    };
+
+    let mut pending: HashMap<usize, Vec<String>> = HashMap::new();
+    for source in &checkpoint.order {
+        if should_skip_tensor(source) || is_multimodal_tensor(source) {
+            continue;
+        }
+        let mut name = source
+            .replace("model.language_model.", "model.")
+            .replace("language_model.model.", "model.")
+            .replace("text_model.", "");
+        if let Some(rest) = name.strip_prefix("language_model.") {
+            name = if rest.starts_with("lm_head.") {
+                rest.to_string()
+            } else {
+                format!("model.{rest}")
+            };
+        }
+        if matches!(family, DecoderFamily::Ernie45 | DecoderFamily::Ernie45Moe) {
+            name = name.replace("ernie.", "model.");
+        }
+        if matches!(family, DecoderFamily::Lfm2) {
+            name = name.replace("lfm.", "model.");
+        }
+        if matches!(family, DecoderFamily::Ernie45Moe) && is_ernie_mtp_skip(&name) {
+            continue;
+        }
+
+        // EXAONE 4.5 / EXAONE MoE MTP tensor replication and layer offset remapping.
+        if matches!(family, DecoderFamily::Exaone4 | DecoderFamily::ExaoneMoe)
+            && name.starts_with("mtp.")
+        {
+            if n_nextn == 0 {
+                continue;
+            }
+            if let Some(layer_rest) = name.strip_prefix("mtp.layers.") {
+                let (idx_str, tail) = layer_rest
+                    .split_once('.')
+                    .context("an EXAONE MTP block tensor with no name")?;
+                let idx = idx_str.parse::<usize>()?;
+                let share = hp
+                    .get("mtp_share_layers")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if share {
+                    for k in 0..n_nextn {
+                        let mapped = format!("model.layers.{}.{tail}", orig_blocks + k);
+                        emit_block_tensor(
+                            checkpoint,
+                            hp,
+                            family,
+                            source,
+                            &mapped,
+                            n_experts,
+                            glm4_mrope,
+                            glm4_head_dim,
+                            glm4_rotary_dim,
+                            &mut pending,
+                            &mut out,
+                        )?;
+                    }
+                    continue;
+                }
+                name = format!("model.layers.{}.{tail}", orig_blocks + idx);
+            } else {
+                let (stem, suffix) = name
+                    .rsplit_once('.')
+                    .context("an EXAONE MTP root tensor with no suffix")?;
+                let mapped = match stem {
+                    "mtp.fc" => "nextn.eh_proj",
+                    "mtp.pre_fc_norm_embedding" => "nextn.enorm",
+                    "mtp.pre_fc_norm_hidden" => "nextn.hnorm",
+                    "mtp.norm" => "nextn.shared_head_norm",
+                    _ => continue,
+                };
+                for bid in orig_blocks..block_count {
+                    out.push(Emitted {
+                        name: format!("blk.{bid}.{mapped}.{suffix}"),
+                        parts: vec![Part::plain(source)],
+                        concat_axis1: false,
+                        op: ValueOp::None,
+                        shape: checkpoint.shape(source)?.to_vec(),
+                        role_f32: false,
+                    });
+                }
+                continue;
+            }
+        }
+
+        if name.starts_with("model.layers.") || name.starts_with("transformer.h.") {
+            emit_block_tensor(
+                checkpoint,
+                hp,
+                family,
+                source,
+                &name,
+                n_experts,
+                glm4_mrope,
+                glm4_head_dim,
+                glm4_rotary_dim,
+                &mut pending,
+                &mut out,
+            )?;
+            continue;
+        }
+
+        let gguf = ROOT_TENSORS
+            .iter()
+            .find(|(from, _)| *from == name)
+            .map(|(_, to)| *to)
+            .with_context(|| format!("can not map tensor `{source}` (normalized `{name}`)"))?;
+        out.push(Emitted {
+            name: gguf.to_string(),
+            parts: vec![Part::plain(source)],
+            concat_axis1: false,
+            op: ValueOp::None,
+            shape: checkpoint.shape(source)?.to_vec(),
+            role_f32: false,
+        });
+    }
+
+    if let Some((bid, held)) = pending.into_iter().next() {
+        anyhow::bail!(
+            "block {bid} holds {} unprocessed expert tensors",
+            held.len()
+        );
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn emit_block_tensor(
+    checkpoint: &Checkpoint,
+    hp: &Hparams,
+    family: DecoderFamily,
+    source: &str,
+    normalized: &str,
+    n_experts: Option<usize>,
+    glm4_mrope: bool,
+    glm4_head_dim: usize,
+    glm4_rotary_dim: usize,
+    pending: &mut HashMap<usize, Vec<String>>,
+    out: &mut Vec<Emitted>,
+) -> Result<()> {
+    let rest = normalized
+        .strip_prefix("model.layers.")
+        .or_else(|| normalized.strip_prefix("transformer.h."))
+        .with_context(|| format!("unexpected block tensor `{normalized}`"))?;
+    let (layer_str, suffix) = rest
+        .split_once('.')
+        .context("a block tensor with no name")?;
+    let bid = layer_str.parse::<usize>()?;
+
+    // ERNIE 4.5 dense: split fused qkv_proj and up_gate_proj.
+    if matches!(family, DecoderFamily::Ernie45) {
+        if suffix == "self_attn.qkv_proj.weight" {
+            let heads = hp.count("num_attention_heads")?;
+            let kv_heads = hp.find_count(&["num_key_value_heads"])?.unwrap_or(heads);
+            let head_dim = match hp.find_count(&["head_dim"])? {
+                Some(d) => d,
+                None => hp.count("hidden_size")? / heads,
+            };
+            let shape = checkpoint.shape(source)?;
+            let (q_len, k_len, v_len) =
+                (heads * head_dim, kv_heads * head_dim, kv_heads * head_dim);
+            for (gguf, start, len) in [
+                ("attn_q.weight", 0, q_len),
+                ("attn_k.weight", q_len, k_len),
+                ("attn_v.weight", q_len + k_len, v_len),
+            ] {
+                out.push(Emitted {
+                    name: format!("blk.{bid}.{gguf}"),
+                    parts: vec![Part::with_op(source, PartOp::SliceAxis0 { start, len })],
+                    concat_axis1: false,
+                    op: ValueOp::None,
+                    shape: vec![len, shape[1]],
+                    role_f32: false,
+                });
+            }
+            return Ok(());
+        }
+        if suffix == "mlp.up_gate_proj.weight" {
+            let shape = checkpoint.shape(source)?;
+            let half = shape[0] / 2;
+            for (gguf, start) in [("ffn_gate.weight", 0), ("ffn_up.weight", half)] {
+                out.push(Emitted {
+                    name: format!("blk.{bid}.{gguf}"),
+                    parts: vec![Part::with_op(
+                        source,
+                        PartOp::SliceAxis0 { start, len: half },
+                    )],
+                    concat_axis1: false,
+                    op: ValueOp::None,
+                    shape: vec![half, shape[1]],
+                    role_f32: false,
+                });
+            }
+            return Ok(());
+        }
+    }
+
+    // GPT-OSS float experts: transpose last 2 dims; gate_up_proj splits even/odd rows.
+    if matches!(family, DecoderFamily::GptOss) {
+        if suffix == "mlp.experts.down_proj" {
+            let shape = checkpoint.shape(source)?;
+            anyhow::ensure!(shape.len() == 3, "expected 3D down_proj, got {shape:?}");
+            out.push(Emitted {
+                name: format!("blk.{bid}.ffn_down_exps.weight"),
+                parts: vec![Part::with_op(source, PartOp::TransposeLast2)],
+                concat_axis1: false,
+                op: ValueOp::None,
+                shape: vec![shape[0], shape[2], shape[1]],
+                role_f32: false,
+            });
+            return Ok(());
+        }
+        if suffix == "mlp.experts.down_proj_bias" {
+            out.push(Emitted {
+                name: format!("blk.{bid}.ffn_down_exps.bias"),
+                parts: vec![Part::plain(source)],
+                concat_axis1: false,
+                op: ValueOp::None,
+                shape: checkpoint.shape(source)?.to_vec(),
+                role_f32: false,
+            });
+            return Ok(());
+        }
+        if suffix == "mlp.experts.gate_up_proj" {
+            let shape = checkpoint.shape(source)?;
+            anyhow::ensure!(
+                shape.len() == 3 && shape[2].is_multiple_of(2),
+                "expected 3D [exp, in, 2*ff] gate_up_proj, got {shape:?}"
+            );
+            let out_shape = vec![shape[0], shape[2] / 2, shape[1]];
+            for (gguf, odd) in [
+                ("ffn_gate_exps.weight", false),
+                ("ffn_up_exps.weight", true),
+            ] {
+                out.push(Emitted {
+                    name: format!("blk.{bid}.{gguf}"),
+                    parts: vec![Part::with_op(
+                        source,
+                        PartOp::TransposeAndDeinterleaveAxis1 { odd },
+                    )],
+                    concat_axis1: false,
+                    op: ValueOp::None,
+                    shape: out_shape.clone(),
+                    role_f32: false,
+                });
+            }
+            return Ok(());
+        }
+        if suffix == "mlp.experts.gate_up_proj_bias" {
+            let shape = checkpoint.shape(source)?;
+            let last = *shape.last().context("empty gate_up_proj_bias shape")?;
+            let mut out_shape = shape.to_vec();
+            *out_shape.last_mut().expect("non-empty") = last / 2;
+            for (gguf, odd) in [("ffn_gate_exps.bias", false), ("ffn_up_exps.bias", true)] {
+                out.push(Emitted {
+                    name: format!("blk.{bid}.{gguf}"),
+                    parts: vec![Part::with_op(source, PartOp::DeinterleaveLastAxis { odd })],
+                    concat_axis1: false,
+                    op: ValueOp::None,
+                    shape: out_shape.clone(),
+                    role_f32: false,
+                });
+            }
+            return Ok(());
+        }
+    }
+
+    // Per-expert stacking for ERNIE 4.5 MoE, LFM2-MoE, EXAONE-MoE, and GLM-4-MoE.
+    let expert_spec = match family {
+        DecoderFamily::Ernie45Moe if suffix.starts_with("mlp.experts.") => {
+            Some(("mlp.experts", &ERNIE_EXPERTS))
+        }
+        DecoderFamily::Lfm2Moe if suffix.starts_with("feed_forward.experts.") => {
+            Some(("feed_forward.experts", &LFM2_EXPERTS))
+        }
+        DecoderFamily::ExaoneMoe | DecoderFamily::Glm4Moe if suffix.starts_with("mlp.experts.") => {
+            Some(("mlp.experts", &STANDARD_MOE_EXPERTS))
+        }
+        _ => None,
+    };
+    if let Some((prefix, projs)) = expert_spec {
+        let experts = n_experts.context("MoE expert tensor without expert count")?;
+        let held = pending.entry(bid).or_default();
+        held.push(source.to_string());
+        if held.len() < experts * 3 {
+            return Ok(());
+        }
+        let held = pending.remove(&bid).unwrap_or_default();
+        for (proj, gguf) in projs {
+            let parts = (0..experts)
+                .map(|e| {
+                    let wanted = format!(".{prefix}.{e}.{proj}.weight");
+                    held.iter()
+                        .find(|n| n.ends_with(&wanted))
+                        .cloned()
+                        .with_context(|| format!("block {bid} has no expert {e} {proj}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut shape = vec![experts];
+            shape.extend_from_slice(checkpoint.shape(&parts[0])?);
+            out.push(Emitted {
+                name: format!("blk.{bid}.{gguf}.weight"),
+                parts: parts.into_iter().map(Part::plain).collect(),
+                concat_axis1: false,
+                op: ValueOp::None,
+                shape,
+                role_f32: false,
+            });
+        }
+        return Ok(());
+    }
+
+    let gguf = if matches!(family, DecoderFamily::Exaone) {
+        EXAONE1_BLOCK_TENSORS
+            .iter()
+            .find(|(from, _)| *from == suffix)
+            .map(|(_, to)| *to)
+            .with_context(|| format!("can not map EXAONE tensor `{source}`"))?
+    } else if family.post_attn_is_post_norm() && suffix == "post_attention_layernorm.weight" {
+        "post_attention_norm.weight"
+    } else {
+        BLOCK_TENSORS
+            .iter()
+            .find(|(from, _)| *from == suffix)
+            .map(|(_, to)| *to)
+            .with_context(|| format!("can not map tensor `{source}` (suffix `{suffix}`)"))?
+    };
+
+    let mut shape = checkpoint.shape(source)?.to_vec();
+    if suffix == "conv.conv.weight" {
+        shape = squeeze_dim1(&shape);
+    }
+
+    let part_op = if glm4_mrope
+        && matches!(
+            suffix,
+            "self_attn.q_proj.weight"
+                | "self_attn.q_proj.bias"
+                | "self_attn.k_proj.weight"
+                | "self_attn.k_proj.bias"
+        ) {
+        PartOp::NormalToNeox {
+            head_dim: glm4_head_dim,
+            rotary_dim: glm4_rotary_dim,
+        }
+    } else {
+        PartOp::None
+    };
+
+    let role = gguf.strip_suffix(".weight").unwrap_or_default();
+    let role_f32 = F32_ROLES.contains(&role);
+    out.push(Emitted {
+        name: format!("blk.{bid}.{gguf}"),
+        parts: vec![Part::with_op(source, part_op)],
+        concat_axis1: false,
+        op: ValueOp::None,
+        shape,
+        role_f32,
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn squeeze_dim1_removes_singleton_conv_axis() {
+        assert_eq!(squeeze_dim1(&[32, 1, 3]), vec![32, 3]);
+        assert_eq!(squeeze_dim1(&[32, 4, 3]), vec![32, 4, 3]);
+        assert_eq!(squeeze_dim1(&[32]), vec![32]);
+    }
+
+    #[test]
+    fn lfm2_feed_forward_length_handles_auto_adjust_and_raw_modes() {
+        let raw = Hparams::new(
+            serde_json::json!({
+                "block_ff_dim": 64,
+                "block_auto_adjust_ff_dim": false,
+            }),
+            NO_DEFAULTS,
+        );
+        assert_eq!(lfm2_feed_forward_length(&raw).unwrap(), 64);
+
+        let adjusted = Hparams::new(
+            serde_json::json!({
+                "block_ff_dim": 1000,
+                "block_auto_adjust_ff_dim": true,
+                "block_ffn_dim_multiplier": 1.5,
+                "block_multiple_of": 256,
+            }),
+            NO_DEFAULTS,
+        );
+        // (2 * 1000) / 3 = 666 -> * 1.5 = 999 -> ceil to multiple of 256 = 1024
+        assert_eq!(lfm2_feed_forward_length(&adjusted).unwrap(), 1024);
+    }
+}

@@ -446,8 +446,16 @@ pub(super) fn write_text_metadata(
     if let Some(heads) = hp.find_count(&["num_attention_heads", "n_head", "n_heads"])? {
         w.u32(key("attention.head_count"), heads)?;
     }
-    if let Some(kv) = hp.find_count(&["num_key_value_heads", "n_kv_heads"])? {
-        w.u32(key("attention.head_count_kv"), kv)?;
+    if let Some(kv_val) = hp.find(&["num_key_value_heads", "n_kv_heads"]) {
+        if let Some(arr) = kv_val.as_array() {
+            let vals: Vec<usize> = arr
+                .iter()
+                .map(|v| count(v).context("non-count entry in num_key_value_heads"))
+                .collect::<Result<_>>()?;
+            w.i32_array(key("attention.head_count_kv"), &vals)?;
+        } else if let Some(kv) = count(&kv_val) {
+            w.u32(key("attention.head_count_kv"), kv)?;
+        }
     }
     if hp.get("is_causal") == Some(Json::Bool(false))
         || hp.get("use_bidirectional_attention") == Some(Json::Bool(true))
@@ -601,8 +609,15 @@ pub(super) fn write_text_metadata(
 }
 
 // `LlamaModel.generate_extra_tensors`: Llama 3 smooth-scaled RoPE frequency factors, in f32 as PyTorch computes them.
+pub(super) fn llama3_rope_freqs(hp: &Hparams) -> Result<Option<Emitted>> {
+    llama3_rope_freqs_with_default(hp, 8.0)
+}
+
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-fn llama3_rope_freqs(hp: &Hparams) -> Result<Option<Emitted>> {
+pub(super) fn llama3_rope_freqs_with_default(
+    hp: &Hparams,
+    default_factor: f64,
+) -> Result<Option<Emitted>> {
     let rope = normalize_rope_parameters(hp);
     let rope_params = full_rope_params(&rope);
     let is_llama3 = rope_params
@@ -627,7 +642,7 @@ fn llama3_rope_freqs(hp: &Hparams) -> Result<Option<Emitted>> {
     let factor = rope_params
         .get("factor")
         .and_then(Json::as_f64)
-        .unwrap_or(8.0) as f32;
+        .unwrap_or(default_factor) as f32;
     let low_freq_factor = rope_params
         .get("low_freq_factor")
         .and_then(Json::as_f64)

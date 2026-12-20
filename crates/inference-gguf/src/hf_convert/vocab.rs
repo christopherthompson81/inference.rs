@@ -633,11 +633,81 @@ pub(super) fn write_bpe_vocab(
     write_bpe_vocab_opt(dir, Some(vocab_size), pad_multiple, pre_override, out)
 }
 
+/// GLM-4 (`is_moe=false`, `_set_vocab_glmedge`) and GLM-4-MoE (`is_moe=true`, `_set_vocab_glm`) BPE vocabulary.
+pub(super) fn write_glm_vocab(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    is_moe: bool,
+    pre_override: Option<&str>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    let json = read_json(dir, "tokenizer.json")?.context("no tokenizer.json")?;
+    let mut added_ids: HashMap<String, u32> = HashMap::new();
+    if let Some(arr) = json.get("added_tokens").and_then(Json::as_array) {
+        for entry in arr {
+            if let (Some(content), Some(id)) = (
+                entry.get("content").and_then(Json::as_str),
+                entry
+                    .get("id")
+                    .and_then(Json::as_u64)
+                    .and_then(|v| u32::try_from(v).ok()),
+            ) {
+                added_ids.insert(content.to_string(), id);
+            }
+        }
+    }
+    if let Some(cfg) = read_json(dir, "tokenizer_config.json")?
+        && let Some(Json::Object(decoder)) = cfg.get("added_tokens_decoder")
+    {
+        for (id_str, entry) in decoder {
+            if let (Ok(id), Some(content)) = (
+                id_str.parse::<u32>(),
+                entry.get("content").and_then(Json::as_str),
+            ) {
+                added_ids.insert(content.to_string(), id);
+            }
+        }
+    }
+    let extra_specials: Vec<(&str, u32)> = if is_moe {
+        [
+            ("bos", "[gMASK]"),
+            ("eot", "<|user|>"),
+            ("unk", "<|endoftext|>"),
+            ("eom", "<|observation|>"),
+        ]
+        .into_iter()
+        .filter_map(|(typ, tok)| added_ids.get(tok).map(|&id| (typ, id)))
+        .collect()
+    } else {
+        [
+            ("eos", "<|endoftext|>"),
+            ("eot", "<|user|>"),
+            ("unk", "<|endoftext|>"),
+            ("bos", "<|endoftext|>"),
+        ]
+        .into_iter()
+        .filter_map(|(typ, tok)| added_ids.get(tok).map(|&id| (typ, id)))
+        .collect()
+    };
+    write_bpe_vocab_with_extra_specials(dir, vocab_size, 1, pre_override, &extra_specials, out)
+}
+
 fn write_bpe_vocab_opt(
     dir: &Path,
     vocab_size: Option<usize>,
     pad_multiple: usize,
     pre_override: Option<&str>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    write_bpe_vocab_with_extra_specials(dir, vocab_size, pad_multiple, pre_override, &[], out)
+}
+
+fn write_bpe_vocab_with_extra_specials(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    pad_multiple: usize,
+    pre_override: Option<&str>,
+    extra_specials: &[(&str, u32)],
     out: &mut MetadataWriter,
 ) -> Result<()> {
     let tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))
@@ -740,7 +810,13 @@ fn write_bpe_vocab_opt(
                 .collect(),
         ),
     );
-    SpecialVocab::load(dir, Some(&json), true, None)?.write(out)
+    let mut special_vocab = SpecialVocab::load(dir, Some(&json), true, None)?;
+    for &(typ, id) in extra_specials {
+        if !special_vocab.ids.iter().any(|(t, _)| t == typ) {
+            special_vocab.ids.push((typ.to_string(), id));
+        }
+    }
+    special_vocab.write(out)
 }
 
 /// gguf-py's `SpecialVocab` with optional merges and vocab size bound.
