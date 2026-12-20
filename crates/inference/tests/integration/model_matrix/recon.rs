@@ -1,7 +1,8 @@
 //! The op matrix (`inference_tensor::op_matrix`) over tiny 3D reconstruction / generation modules (TRELLIS.2
 //! SparseConv, StructureDecoder, ShapeFlow DiT, ShapeDecoder, ShapeEncoder, LATO.2 full and shifted-window sparse
-//! transformers, and Gaussian splatting SSIM) on CPU, CUDA, and Vulkan in F32, BF16, and F16.
+//! transformers, and Gaussian splatting SSIM and gsplat) on CPU, CUDA, and Vulkan in F32, BF16, and F16.
 
+use inference_nn::gsplat::{self, CHANNELS, Camera, Frame, Gaussians, RasterSettings};
 use inference_recon::lato2::transformer::{AttnMode, Positions, Stack, StackSpec};
 use inference_recon::splatting::ssim::{ssim, window};
 use inference_recon::trellis2::decoder::{DecoderSpec, ShapeDecoder, Subdivision};
@@ -213,7 +214,93 @@ fn run_splatting_ssim(i: &Inputs) -> Result<Tensor> {
         .reshape((1, 1))
 }
 
+#[allow(clippy::cast_precision_loss)]
+fn run_splatting_gsplat(i: &Inputs) -> Result<Tensor> {
+    const N: usize = 24;
+    const W: usize = 64;
+    const H: usize = 48;
+    let dev = if i.is_reference() {
+        Device::Cpu
+    } else {
+        i.device().clone()
+    };
+    let mut state = 0xE10A_u64;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let means_v: Vec<f32> = (0..N)
+        .flat_map(|_| [next() * 2.0 - 1.0, next() * 1.4 - 0.7, 3.0 + next() * 2.0])
+        .collect();
+    let quats_v: Vec<f32> = (0..N * 4).map(|_| next() * 2.0 - 1.0).collect();
+    let scales_v: Vec<f32> = (0..N * 3).map(|_| -2.2 + next() * 0.8).collect();
+    let logits_v: Vec<f32> = (0..N).map(|_| next() * 2.0 - 0.5).collect();
+    let sh0_v: Vec<f32> = (0..N * 3).map(|_| next() * 2.0 - 1.0).collect();
+    let gate_v: Vec<f32> = (0..N).map(|_| 0.3 + next() * 0.7).collect();
+    let v_img_v: Vec<f32> = (0..H * W * CHANNELS).map(|_| next()).collect();
+    let v_alp_v: Vec<f32> = (0..H * W).map(|_| next()).collect();
+
+    let means = Tensor::from_vec(means_v, (N, 3), &dev)?;
+    let quats = Tensor::from_vec(quats_v, (N, 4), &dev)?;
+    let log_scales = Tensor::from_vec(scales_v, (N, 3), &dev)?;
+    let logit_opacities = Tensor::from_vec(logits_v, (N,), &dev)?;
+    let sh0 = Tensor::from_vec(sh0_v, (N, 3), &dev)?;
+    let gate = Tensor::from_vec(gate_v, (N,), &dev)?;
+    let v_image = Tensor::from_vec(v_img_v, (H, W, CHANNELS), &dev)?;
+    let v_alpha = Tensor::from_vec(v_alp_v, (H, W), &dev)?;
+
+    let camera = Camera {
+        viewmat: [
+            1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+        ],
+        k: [60., 0., W as f32 / 2.0, 0., 60., H as f32 / 2.0, 0., 0., 1.],
+        width: W,
+        height: H,
+    };
+    let frame = Frame {
+        gaussians: Gaussians {
+            means: &means,
+            quats: &quats,
+            log_scales: &log_scales,
+            logit_opacities: &logit_opacities,
+            sh0: &sh0,
+        },
+        gate: Some(&gate),
+        camera,
+        settings: RasterSettings::default(),
+    };
+    let r = gsplat::render(&frame)?;
+    let g = gsplat::render_backward(&frame, &r, &v_image, &v_alpha, true)?;
+    let grad2d = Tensor::zeros((N,), DType::F32, &dev)?;
+    let count = Tensor::zeros((N,), DType::F32, &dev)?;
+    let max_radii = Tensor::zeros((N,), DType::F32, &dev)?;
+    gsplat::densify_stats(&r, &g.means2d, &camera, &grad2d, &count, &max_radii)?;
+
+    let parts = [
+        r.image.flatten_all()?,
+        r.alpha.flatten_all()?,
+        g.means.flatten_all()?,
+        g.quats.flatten_all()?,
+        g.log_scales.flatten_all()?,
+        g.logit_opacities.flatten_all()?,
+        g.sh0.flatten_all()?,
+        g.gate.expect("gated").flatten_all()?,
+        g.means2d_abs.expect("abs_grad").flatten_all()?,
+        grad2d,
+        count,
+        max_radii,
+    ];
+    let refs: Vec<&Tensor> = parts.iter().collect();
+    let flat = Tensor::cat(&refs, 0)?.to_device(&Device::Cpu)?;
+    let len = flat.elem_count();
+    flat.reshape((1, len))
+}
+
 fn cases() -> Vec<Case> {
+    let mut gsplat_case = Case::new("splatting_gsplat", run_splatting_gsplat);
+    gsplat_case.dtypes = &[DType::F32];
     vec![
         Case::new("trellis2_sparse_conv", run_trellis2_sparse_conv),
         Case::new("trellis2_structure_dec", run_trellis2_structure_dec),
@@ -223,6 +310,7 @@ fn cases() -> Vec<Case> {
         Case::new("lato2_stack_full", |i| run_lato2_stack(false, i)),
         Case::new("lato2_stack_swin", |i| run_lato2_stack(true, i)),
         Case::new("splatting_ssim", run_splatting_ssim),
+        gsplat_case,
     ]
 }
 

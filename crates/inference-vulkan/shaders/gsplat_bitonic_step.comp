@@ -1,0 +1,33 @@
+#version 450
+// One global bitonic compare-swap pass over a power-of-two padded (depth_bits, gaussian_id) scratch buffer,
+// used only for tiles exceeding gsplat_tile_sort.comp's 2048 shared-memory limit.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Keys { uint keys[]; };
+layout(std430, binding = 1) buffer Vals { uint vals[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint p;
+    uint size;
+    uint stride;
+} pc;
+
+void main() {
+    uint pair = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u) + gl_GlobalInvocationID.x;
+    if (pair >= (pc.p >> 1u)) {
+        return;
+    }
+    uint lo = ((pair / pc.stride) * 2u * pc.stride) + (pair % pc.stride);
+    uint hi = lo + pc.stride;
+    bool asc = (lo & pc.size) == 0u;
+    uint ka = keys[lo], kb = keys[hi];
+    uint va = vals[lo], vb = vals[hi];
+    bool gt = (ka > kb) || (ka == kb && va > vb);
+    if (asc ? gt : !gt) {
+        keys[lo] = kb;
+        keys[hi] = ka;
+        vals[lo] = vb;
+        vals[hi] = va;
+    }
+}

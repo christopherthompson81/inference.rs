@@ -1,0 +1,69 @@
+#version 450
+// Per-tile shared-memory bitonic sort of (depth_bits, gaussian_id) for tiles with at most 2048 intersections.
+// Tiles with more than 2048 intersections are skipped here and sorted by gsplat_bitonic_step.comp.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Offsets { int offsets[]; };
+layout(std430, binding = 1) buffer DepthsFlat { uint depths_flat[]; };
+layout(std430, binding = 2) buffer FlattenIds { int flatten_ids[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_tiles;
+    uint n_isects;
+} pc;
+
+const uint MAX_SHARED = 2048u;
+shared uint sk[MAX_SHARED];
+shared uint sv[MAX_SHARED];
+
+void main() {
+    uint tile_id = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (tile_id >= pc.n_tiles) {
+        return;
+    }
+    uint start = uint(offsets[tile_id]);
+    uint end = (tile_id + 1u == pc.n_tiles) ? pc.n_isects : uint(offsets[tile_id + 1u]);
+    uint count = end - start;
+    if (count <= 1u || count > MAX_SHARED) {
+        return;
+    }
+    uint p = 1u;
+    while (p < count) {
+        p <<= 1u;
+    }
+    uint t = gl_LocalInvocationID.x;
+    for (uint i = t; i < p; i += 256u) {
+        if (i < count) {
+            sk[i] = depths_flat[start + i];
+            sv[i] = uint(flatten_ids[start + i]);
+        } else {
+            sk[i] = 0xffffffffu;
+            sv[i] = 0xffffffffu;
+        }
+    }
+    barrier();
+    for (uint size = 2u; size <= p; size <<= 1u) {
+        for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            for (uint pair = t; pair < (p >> 1u); pair += 256u) {
+                uint lo = ((pair / stride) * 2u * stride) + (pair % stride);
+                uint hi = lo + stride;
+                bool asc = (lo & size) == 0u;
+                uint ka = sk[lo], kb = sk[hi];
+                uint va = sv[lo], vb = sv[hi];
+                bool gt = (ka > kb) || (ka == kb && va > vb);
+                if (asc ? gt : !gt) {
+                    sk[lo] = kb;
+                    sk[hi] = ka;
+                    sv[lo] = vb;
+                    sv[hi] = va;
+                }
+            }
+            barrier();
+        }
+    }
+    for (uint i = t; i < count; i += 256u) {
+        depths_flat[start + i] = sk[i];
+        flatten_ids[start + i] = int(sv[i]);
+    }
+}

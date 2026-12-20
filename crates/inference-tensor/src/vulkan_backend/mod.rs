@@ -5,9 +5,10 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use inference_vulkan::{
-    BlockType, Bound, Buffer, CMP_WORD, CmpOperands, Context, E4M3_WORD, Half, I64Convert,
-    MAX_DIMS, Map, MapOp, MatMul, MatOperand, MatVec, MatrixCores, NonZeroMode, Operand, RowOp,
-    Rows, Select, Where, nonzero_dispatch_shape,
+    BlockType, Bound, Buffer, CMP_WORD, CmpOperands, Context, E4M3_WORD, GSPLAT_PACKED_STRIDE,
+    GSPLAT_TILE_SORT_SHARED_MAX, GsplatProjectBwd, GsplatProjectFwd, GsplatRasterBwd,
+    GsplatRasterFwd, Half, I64Convert, MAX_DIMS, Map, MapOp, MatMul, MatOperand, MatVec,
+    MatrixCores, NonZeroMode, Operand, RowOp, Rows, Select, Where, nonzero_dispatch_shape,
 };
 
 use crate::backend::{BackendDevice, BackendStorage};
@@ -1059,6 +1060,358 @@ pub(crate) fn nonzero(t: &Tensor) -> Result<Tensor> {
         .record(|r| r.nonzero_write(dims, (&buf, at), mode, &offsets_buf, &out.buffer))
         .map_err(vk_err)?;
     Ok(tensor_of(out, (total, rank)))
+}
+
+const GSPLAT_CHANNELS: usize = 4;
+
+fn bound_zero(t: &Tensor, dtype: DType) -> Result<Arc<Buffer>> {
+    let (buf, off) = bound(t, dtype)?;
+    if off != 0 {
+        crate::bail!("Vulkan gsplat requires zero-offset buffers, got offset {off}");
+    }
+    Ok(buf)
+}
+
+pub(crate) fn gsplat_render(
+    frame: &crate::vulkan::GsplatFrame<'_>,
+) -> Result<crate::vulkan::GsplatRender> {
+    let dev = frame.means.device().clone();
+    let vk_dev = dev.as_vulkan_device()?.clone();
+    let n = frame.means.dim(0)?;
+    let (w, h, ts) = (frame.width, frame.height, frame.tile_size);
+    let (tw, th) = (w.div_ceil(ts), h.div_ceil(ts));
+    let n_tiles = tw * th;
+
+    let zeros = |dims: &[usize], dtype: DType| Tensor::zeros(dims, dtype, &dev);
+    let radii = zeros(&[n, 2], DType::I32)?;
+    let means2d = zeros(&[n, 2], DType::F32)?;
+    let depths = zeros(&[n], DType::F32)?;
+    let conics = zeros(&[n, 3], DType::F32)?;
+    let compensations = zeros(&[n], DType::F32)?;
+    let opacities = zeros(&[n], DType::F32)?;
+    let colors = zeros(&[n, GSPLAT_CHANNELS], DType::F32)?;
+
+    let means_b = bound_zero(frame.means, DType::F32)?;
+    let quats_b = bound_zero(frame.quats, DType::F32)?;
+    let scales_b = bound_zero(frame.log_scales, DType::F32)?;
+    let logits_b = bound_zero(frame.logit_opacities, DType::F32)?;
+    let sh0_b = bound_zero(frame.sh0, DType::F32)?;
+    let gate_b = frame.gate.map(|g| bound_zero(g, DType::F32)).transpose()?;
+    let radii_b = bound_zero(&radii, DType::I32)?;
+    let means2d_b = bound_zero(&means2d, DType::F32)?;
+    let depths_b = bound_zero(&depths, DType::F32)?;
+    let conics_b = bound_zero(&conics, DType::F32)?;
+    let comp_b = bound_zero(&compensations, DType::F32)?;
+    let opac_b = bound_zero(&opacities, DType::F32)?;
+    let colors_b = bound_zero(&colors, DType::F32)?;
+
+    let tile_counts = zeros(&[n_tiles.max(1)], DType::U32)?;
+    let tile_counts_b = bound_zero(&tile_counts, DType::U32)?;
+    vk_dev
+        .context
+        .record(|r| {
+            r.gsplat_project_fwd(&GsplatProjectFwd {
+                means: &means_b,
+                quats: &quats_b,
+                log_scales: &scales_b,
+                logit_opacities: &logits_b,
+                sh0: &sh0_b,
+                viewmat: frame.viewmat,
+                k: frame.k,
+                n,
+                width: w,
+                height: h,
+                eps2d: frame.eps2d,
+                antialiased: frame.antialiased,
+                near_plane: frame.near_plane,
+                far_plane: frame.far_plane,
+                radius_clip: frame.radius_clip,
+                radii: &radii_b,
+                means2d: &means2d_b,
+                depths: &depths_b,
+                conics: &conics_b,
+                compensations: &comp_b,
+                opacities: &opac_b,
+                colors: &colors_b,
+            })?;
+            r.gsplat_tile_count(&radii_b, &means2d_b, &tile_counts_b, n, ts, tw, th)
+        })
+        .map_err(vk_err)?;
+
+    let counts: Vec<u32> = if n_tiles == 0 {
+        Vec::new()
+    } else {
+        values_of(&tile_counts_b, n_tiles)?
+    };
+    let mut offsets_host = Vec::with_capacity(n_tiles);
+    let mut overflow_tiles = Vec::new();
+    let mut total: u32 = 0;
+    for &c in &counts {
+        let start = total as usize;
+        let count = c as usize;
+        if count > GSPLAT_TILE_SORT_SHARED_MAX {
+            overflow_tiles.push((start, count));
+        }
+        offsets_host.push(total as i32);
+        total = total.checked_add(c).ok_or_else(|| {
+            crate::Error::Msg("gsplat tile intersection count overflowed u32".into())
+        })?;
+    }
+    let n_isects = total as usize;
+    let offsets = Tensor::from_vec(offsets_host.clone(), (th, tw), &dev)?;
+    let offsets_b = bound_zero(&offsets, DType::I32)?;
+    let isects = n_isects.max(1);
+    let flatten_ids = zeros(&[isects], DType::I32)?;
+    let flatten_ids_b = bound_zero(&flatten_ids, DType::I32)?;
+
+    if n_isects > 0 {
+        let cursors_u32: Vec<u32> = offsets_host.iter().map(|&v| v as u32).collect();
+        let mut cursors_buf =
+            Buffer::for_upload(vk_dev.context.device(), word_bytes(n_tiles * 4)).map_err(vk_err)?;
+        cursors_buf
+            .write(0, bytes_of(&cursors_u32))
+            .map_err(vk_err)?;
+        let cursors_b = Arc::new(cursors_buf);
+        let depths_flat_b = Arc::new(vk_dev.buffer(isects * 4)?);
+        vk_dev
+            .context
+            .record(|r| {
+                r.gsplat_tile_scatter(
+                    &radii_b,
+                    &means2d_b,
+                    &depths_b,
+                    &cursors_b,
+                    &depths_flat_b,
+                    &flatten_ids_b,
+                    n,
+                    ts,
+                    tw,
+                    th,
+                )?;
+                r.gsplat_tile_sort(
+                    &offsets_b,
+                    &depths_flat_b,
+                    &flatten_ids_b,
+                    n_tiles,
+                    n_isects,
+                )
+            })
+            .map_err(vk_err)?;
+        for (start, count) in overflow_tiles {
+            let p = count.next_power_of_two();
+            let keys_pad = Arc::new(vk_dev.buffer(p * 4)?);
+            let vals_pad = Arc::new(vk_dev.buffer(p * 4)?);
+            let byte_off = (start * 4) as u64;
+            let byte_len = (count * 4) as u64;
+            let pad_bytes = (p * 4) as u64;
+            vk_dev
+                .context
+                .record(|r| {
+                    r.fill(keys_pad.buffer, pad_bytes, u32::MAX);
+                    r.fill(vals_pad.buffer, pad_bytes, u32::MAX);
+                    r.copy(depths_flat_b.buffer, byte_off, keys_pad.buffer, 0, byte_len);
+                    r.copy(flatten_ids_b.buffer, byte_off, vals_pad.buffer, 0, byte_len);
+                    r.gsplat_bitonic_sort(&keys_pad, &vals_pad, p)?;
+                    r.copy(keys_pad.buffer, 0, depths_flat_b.buffer, byte_off, byte_len);
+                    r.copy(vals_pad.buffer, 0, flatten_ids_b.buffer, byte_off, byte_len);
+                    r.retain(depths_flat_b.clone());
+                    r.retain(flatten_ids_b.clone());
+                    r.retain(keys_pad.clone());
+                    r.retain(vals_pad.clone());
+                    Ok(())
+                })
+                .map_err(vk_err)?;
+        }
+    }
+
+    let image = zeros(&[h, w, GSPLAT_CHANNELS], DType::F32)?;
+    let alpha = zeros(&[h, w], DType::F32)?;
+    let last_ids = zeros(&[h, w], DType::I32)?;
+    let image_b = bound_zero(&image, DType::F32)?;
+    let alpha_b = bound_zero(&alpha, DType::F32)?;
+    let last_ids_b = bound_zero(&last_ids, DType::I32)?;
+    vk_dev
+        .context
+        .record(|r| {
+            r.gsplat_raster_fwd(&GsplatRasterFwd {
+                means2d: &means2d_b,
+                conics: &conics_b,
+                colors: &colors_b,
+                opacities: &opac_b,
+                gate: gate_b.as_ref(),
+                offsets: &offsets_b,
+                flatten_ids: &flatten_ids_b,
+                width: w,
+                height: h,
+                tile_size: ts,
+                n_isects,
+                image: &image_b,
+                alphas: &alpha_b,
+                last_ids: &last_ids_b,
+            })
+        })
+        .map_err(vk_err)?;
+
+    Ok(crate::vulkan::GsplatRender {
+        image,
+        alpha,
+        radii,
+        means2d,
+        depths,
+        conics,
+        compensations,
+        opacities,
+        colors,
+        offsets,
+        flatten_ids,
+        last_ids,
+        n_isects,
+    })
+}
+
+pub(crate) fn gsplat_render_backward(
+    frame: &crate::vulkan::GsplatFrame<'_>,
+    render: &crate::vulkan::GsplatRender,
+    v_image: &Tensor,
+    v_alpha: &Tensor,
+    abs_grad: bool,
+) -> Result<crate::vulkan::GsplatGrads> {
+    let dev = frame.means.device().clone();
+    let vk_dev = dev.as_vulkan_device()?.clone();
+    let n = frame.means.dim(0)?;
+    let zeros = |dims: &[usize]| Tensor::zeros(dims, DType::F32, &dev);
+    let packed = zeros(&[n, GSPLAT_PACKED_STRIDE])?;
+    let v_means = zeros(&[n, 3])?;
+    let v_quats = zeros(&[n, 4])?;
+    let v_log_scales = zeros(&[n, 3])?;
+    let v_logit_opacities = zeros(&[n])?;
+    let v_sh0 = zeros(&[n, 3])?;
+
+    let means_b = bound_zero(frame.means, DType::F32)?;
+    let quats_b = bound_zero(frame.quats, DType::F32)?;
+    let scales_b = bound_zero(frame.log_scales, DType::F32)?;
+    let logits_b = bound_zero(frame.logit_opacities, DType::F32)?;
+    let sh0_b = bound_zero(frame.sh0, DType::F32)?;
+    let gate_b = frame.gate.map(|g| bound_zero(g, DType::F32)).transpose()?;
+    let radii_b = bound_zero(&render.radii, DType::I32)?;
+    let means2d_b = bound_zero(&render.means2d, DType::F32)?;
+    let conics_b = bound_zero(&render.conics, DType::F32)?;
+    let comp_b = bound_zero(&render.compensations, DType::F32)?;
+    let colors_b = bound_zero(&render.colors, DType::F32)?;
+    let opac_b = bound_zero(&render.opacities, DType::F32)?;
+    let offsets_b = bound_zero(&render.offsets, DType::I32)?;
+    let flatten_b = bound_zero(&render.flatten_ids, DType::I32)?;
+    let alpha_b = bound_zero(&render.alpha, DType::F32)?;
+    let last_b = bound_zero(&render.last_ids, DType::I32)?;
+    let v_image_b = bound_zero(v_image, DType::F32)?;
+    let v_alpha_b = bound_zero(v_alpha, DType::F32)?;
+    let packed_b = bound_zero(&packed, DType::F32)?;
+    let v_means_b = bound_zero(&v_means, DType::F32)?;
+    let v_quats_b = bound_zero(&v_quats, DType::F32)?;
+    let v_scales_b = bound_zero(&v_log_scales, DType::F32)?;
+    let v_logits_b = bound_zero(&v_logit_opacities, DType::F32)?;
+    let v_sh0_b = bound_zero(&v_sh0, DType::F32)?;
+
+    vk_dev
+        .context
+        .record(|r| {
+            r.gsplat_raster_bwd(&GsplatRasterBwd {
+                means2d: &means2d_b,
+                conics: &conics_b,
+                colors: &colors_b,
+                opacities: &opac_b,
+                gate: gate_b.as_ref(),
+                offsets: &offsets_b,
+                flatten_ids: &flatten_b,
+                alphas: &alpha_b,
+                last_ids: &last_b,
+                v_image: &v_image_b,
+                v_alphas: &v_alpha_b,
+                packed_grads: &packed_b,
+                width: frame.width,
+                height: frame.height,
+                tile_size: frame.tile_size,
+                n_isects: render.n_isects,
+                abs_grad,
+            })?;
+            r.gsplat_project_bwd(&GsplatProjectBwd {
+                means: &means_b,
+                quats: &quats_b,
+                log_scales: &scales_b,
+                logit_opacities: &logits_b,
+                sh0: &sh0_b,
+                viewmat: frame.viewmat,
+                k: frame.k,
+                n,
+                width: frame.width,
+                height: frame.height,
+                eps2d: frame.eps2d,
+                antialiased: frame.antialiased,
+                radii: &radii_b,
+                conics: &conics_b,
+                compensations: &comp_b,
+                packed_grads: &packed_b,
+                v_means: &v_means_b,
+                v_quats: &v_quats_b,
+                v_log_scales: &v_scales_b,
+                v_logit_opacities: &v_logits_b,
+                v_sh0: &v_sh0_b,
+            })
+        })
+        .map_err(vk_err)?;
+
+    let means2d = packed.narrow(1, 0, 2)?.contiguous()?;
+    let means2d_abs = abs_grad
+        .then(|| packed.narrow(1, 2, 2)?.contiguous())
+        .transpose()?;
+    let gate = frame
+        .gate
+        .map(|_| packed.narrow(1, 12, 1)?.squeeze(1)?.contiguous())
+        .transpose()?;
+
+    Ok(crate::vulkan::GsplatGrads {
+        means: v_means,
+        quats: v_quats,
+        log_scales: v_log_scales,
+        logit_opacities: v_logit_opacities,
+        sh0: v_sh0,
+        gate,
+        means2d,
+        means2d_abs,
+    })
+}
+
+pub(crate) fn gsplat_densify_stats(
+    v_means2d: &Tensor,
+    radii: &Tensor,
+    width: usize,
+    height: usize,
+    grad2d: &Tensor,
+    count: &Tensor,
+    max_radii: &Tensor,
+) -> Result<()> {
+    let n = radii.dim(0)?;
+    let vk_dev = radii.device().as_vulkan_device()?;
+    let v_m2d_b = bound_zero(v_means2d, DType::F32)?;
+    let radii_b = bound_zero(radii, DType::I32)?;
+    let grad2d_b = bound_zero(grad2d, DType::F32)?;
+    let count_b = bound_zero(count, DType::F32)?;
+    let max_radii_b = bound_zero(max_radii, DType::F32)?;
+    vk_dev
+        .context
+        .record(|r| {
+            r.gsplat_densify_stats(
+                &v_m2d_b,
+                &radii_b,
+                &grad2d_b,
+                &count_b,
+                &max_radii_b,
+                n,
+                width,
+                height,
+            )
+        })
+        .map_err(vk_err)
 }
 
 // a contiguous f32 or u32 Vulkan tensor's buffer and first element

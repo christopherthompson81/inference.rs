@@ -1,0 +1,90 @@
+#version 450
+// Forward EWA projection of 3D Gaussians for one pinhole camera.
+#extension GL_GOOGLE_include_directive : require
+#include "gsplat_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Means { float means[]; };
+layout(std430, binding = 1) readonly buffer Quats { float quats[]; };
+layout(std430, binding = 2) readonly buffer LogScales { float log_scales[]; };
+layout(std430, binding = 3) readonly buffer LogitOpacities { float logit_opacities[]; };
+layout(std430, binding = 4) readonly buffer Sh0 { float sh0[]; };
+layout(std430, binding = 5) writeonly buffer Radii { int radii[]; };
+layout(std430, binding = 6) writeonly buffer Means2d { float means2d[]; };
+layout(std430, binding = 7) writeonly buffer Depths { float depths[]; };
+layout(std430, binding = 8) writeonly buffer Conics { float conics[]; };
+layout(std430, binding = 9) writeonly buffer Compensations { float compensations[]; };
+layout(std430, binding = 10) writeonly buffer Opacities { float opacities[]; };
+layout(std430, binding = 11) writeonly buffer Colors { float colors[]; };
+
+layout(push_constant) uniform PushConstants {
+    vec4 vm0;
+    vec4 vm1;
+    vec4 vm2;
+    float fx, fy, cx, cy;
+    uint n, width, height, antialiased;
+    float eps2d, near_plane, far_plane, radius_clip;
+} pc;
+
+void main() {
+    uint g = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u) + gl_GlobalInvocationID.x;
+    if (g >= pc.n) {
+        return;
+    }
+    radii[2u * g] = 0;
+    radii[2u * g + 1u] = 0;
+    mat3 R;
+    vec3 t;
+    gs_viewmat(pc.vm0, pc.vm1, pc.vm2, R, t);
+    vec3 mean = vec3(means[3u * g], means[3u * g + 1u], means[3u * g + 2u]);
+    vec3 mc = R * mean + t;
+    if (mc.z < pc.near_plane || mc.z > pc.far_plane) {
+        return;
+    }
+    vec4 q = vec4(quats[4u * g], quats[4u * g + 1u], quats[4u * g + 2u], quats[4u * g + 3u]);
+    vec3 s = exp(vec3(log_scales[3u * g], log_scales[3u * g + 1u], log_scales[3u * g + 2u]));
+    mat3 M = gs_quat_to_rotmat(q) * gs_diag(s);
+    mat3 covar = M * transpose(M);
+    mat3 covar_c = R * covar * transpose(R);
+    GsPersp pj = gs_persp(mc, pc.fx, pc.fy, pc.cx, pc.cy, pc.width, pc.height);
+    mat2 cov2d = pj.J * covar_c * transpose(pj.J);
+    vec2 mean2d = vec2(pc.fx * mc.x * pj.rz + pc.cx, pc.fy * mc.y * pj.rz + pc.cy);
+    float det_orig = cov2d[0][0] * cov2d[1][1] - cov2d[0][1] * cov2d[1][0];
+    cov2d[0][0] += pc.eps2d;
+    cov2d[1][1] += pc.eps2d;
+    float det = cov2d[0][0] * cov2d[1][1] - cov2d[0][1] * cov2d[1][0];
+    if (det <= 0.0) {
+        return;
+    }
+    float compensation = pc.antialiased != 0u ? sqrt(max(0.0, det_orig / det)) : 1.0;
+    mat2 conic = gs_inverse2(cov2d);
+    float opacity = compensation / (1.0 + exp(-logit_opacities[g]));
+    if (opacity < GS_ALPHA_THRESHOLD) {
+        return;
+    }
+    float extend = min(GS_EXTEND, sqrt(2.0 * log(opacity / GS_ALPHA_THRESHOLD)));
+    float rx = ceil(extend * sqrt(cov2d[0][0]));
+    float ry = ceil(extend * sqrt(cov2d[1][1]));
+    if (rx <= pc.radius_clip && ry <= pc.radius_clip) {
+        return;
+    }
+    if (mean2d.x + rx <= 0.0 || mean2d.x - rx >= float(pc.width)
+        || mean2d.y + ry <= 0.0 || mean2d.y - ry >= float(pc.height)) {
+        return;
+    }
+    radii[2u * g] = int(rx);
+    radii[2u * g + 1u] = int(ry);
+    means2d[2u * g] = mean2d.x;
+    means2d[2u * g + 1u] = mean2d.y;
+    depths[g] = mc.z;
+    conics[3u * g] = conic[0][0];
+    conics[3u * g + 1u] = conic[0][1];
+    conics[3u * g + 2u] = conic[1][1];
+    compensations[g] = compensation;
+    opacities[g] = opacity;
+    for (uint c = 0u; c < 3u; c++) {
+        colors[GS_CHANNELS * g + c] = max(GS_SH_C0 * sh0[3u * g + c] + 0.5, 0.0);
+    }
+    colors[GS_CHANNELS * g + 3u] = mc.z;
+}

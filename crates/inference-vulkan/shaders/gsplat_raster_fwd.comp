@@ -1,0 +1,111 @@
+#version 450
+// Forward tiled front-to-back 3D Gaussian rasterization (16x16 workgroup per tile, RGB + z-depth).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_vote : require
+#include "gsplat_common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer Means2d { float means2d[]; };
+layout(std430, binding = 1) readonly buffer Conics { float conics[]; };
+layout(std430, binding = 2) readonly buffer Colors { float colors[]; };
+layout(std430, binding = 3) readonly buffer Opacities { float opacities[]; };
+layout(std430, binding = 4) readonly buffer Gate { float gate[]; };
+layout(std430, binding = 5) readonly buffer Offsets { int offsets[]; };
+layout(std430, binding = 6) readonly buffer FlattenIds { int flatten_ids[]; };
+layout(std430, binding = 7) writeonly buffer Image { float image[]; };
+layout(std430, binding = 8) writeonly buffer Alphas { float alphas[]; };
+layout(std430, binding = 9) writeonly buffer LastIds { int last_ids[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+    uint tile_size;
+    uint tile_width;
+    uint tile_height;
+    uint n_isects;
+    uint has_gate;
+} pc;
+
+const uint BLOCK_SIZE = 256u;
+shared int id_batch[BLOCK_SIZE];
+shared vec3 xy_opacity[BLOCK_SIZE];
+shared vec3 conic_batch[BLOCK_SIZE];
+shared float gate_batch[BLOCK_SIZE];
+shared uint s_active;
+
+void main() {
+    uint tile_id = gl_WorkGroupID.y * pc.tile_width + gl_WorkGroupID.x;
+    uint i = gl_WorkGroupID.y * pc.tile_size + gl_LocalInvocationID.y;
+    uint j = gl_WorkGroupID.x * pc.tile_size + gl_LocalInvocationID.x;
+    float px = float(j) + 0.5;
+    float py = float(i) + 0.5;
+    uint pix = i * pc.width + j;
+    bool inside = i < pc.height && j < pc.width;
+    bool done = !inside;
+    uint range_start = uint(offsets[tile_id]);
+    uint range_end = (tile_id == pc.tile_width * pc.tile_height - 1u) ? pc.n_isects : uint(offsets[tile_id + 1u]);
+    uint num_batches = (range_end - range_start + BLOCK_SIZE - 1u) / BLOCK_SIZE;
+    float T = 1.0;
+    uint cur_idx = 0u;
+    uint tr = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    float out_c[GS_CHANNELS] = float[GS_CHANNELS](0.0, 0.0, 0.0, 0.0);
+
+    for (uint b = 0u; b < num_batches; b++) {
+        if (tr == 0u) {
+            s_active = 0u;
+        }
+        barrier();
+        bool any_active = subgroupAny(!done);
+        if (gl_SubgroupInvocationID == 0u && any_active) {
+            atomicOr(s_active, 1u);
+        }
+        barrier();
+        if (s_active == 0u) {
+            break;
+        }
+        uint batch_start = range_start + BLOCK_SIZE * b;
+        uint idx = batch_start + tr;
+        if (idx < range_end) {
+            int g = flatten_ids[idx];
+            uint ug = uint(g);
+            id_batch[tr] = g;
+            xy_opacity[tr] = vec3(means2d[2u * ug], means2d[2u * ug + 1u], opacities[ug]);
+            conic_batch[tr] = vec3(conics[3u * ug], conics[3u * ug + 1u], conics[3u * ug + 2u]);
+            gate_batch[tr] = pc.has_gate != 0u ? gate[ug] : 1.0;
+        }
+        barrier();
+        uint batch_size = min(BLOCK_SIZE, range_end - batch_start);
+        for (uint k = 0u; k < batch_size && !done; k++) {
+            vec3 conic = conic_batch[k];
+            vec3 xyo = xy_opacity[k];
+            float dx = xyo.x - px, dy = xyo.y - py;
+            float sigma = 0.5 * (conic.x * dx * dx + conic.z * dy * dy) + conic.y * dx * dy;
+            float alpha = min(GS_MAX_ALPHA, xyo.z * exp(-sigma));
+            if (sigma < 0.0 || alpha < GS_ALPHA_THRESHOLD) {
+                continue;
+            }
+            float gm = gate_batch[k];
+            float next_T = T * (1.0 - gm * alpha);
+            if (next_T <= GS_MIN_TRANSMITTANCE) {
+                done = true;
+                break;
+            }
+            float vis = gm * alpha * T;
+            uint c_base = GS_CHANNELS * uint(id_batch[k]);
+            for (uint ch = 0u; ch < GS_CHANNELS; ch++) {
+                out_c[ch] += colors[c_base + ch] * vis;
+            }
+            cur_idx = batch_start + k;
+            T = next_T;
+        }
+        barrier();
+    }
+    if (inside) {
+        alphas[pix] = 1.0 - T;
+        for (uint ch = 0u; ch < GS_CHANNELS; ch++) {
+            image[GS_CHANNELS * pix + ch] = out_c[ch];
+        }
+        last_ids[pix] = int(cur_idx);
+    }
+}

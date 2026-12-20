@@ -1,0 +1,36 @@
+#version 450
+// Pass 1 of tile binning: increments tile_counts[tile_id] for each tile touched by each visible Gaussian.
+#extension GL_GOOGLE_include_directive : require
+#include "gsplat_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Radii { int radii[]; };
+layout(std430, binding = 1) readonly buffer Means2d { float means2d[]; };
+layout(std430, binding = 2) buffer TileCounts { uint tile_counts[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint tile_size;
+    uint tile_width;
+    uint tile_height;
+} pc;
+
+void main() {
+    uint g = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u) + gl_GlobalInvocationID.x;
+    if (g >= pc.n) {
+        return;
+    }
+    ivec2 rad = ivec2(radii[2u * g], radii[2u * g + 1u]);
+    if (rad.x <= 0 || rad.y <= 0) {
+        return;
+    }
+    vec2 m2d = vec2(means2d[2u * g], means2d[2u * g + 1u]);
+    uvec2 lo, hi;
+    gs_tile_rect(rad, m2d, pc.tile_size, pc.tile_width, pc.tile_height, lo, hi);
+    for (uint ty = lo.y; ty < hi.y; ty++) {
+        for (uint tx = lo.x; tx < hi.x; tx++) {
+            atomicAdd(tile_counts[ty * pc.tile_width + tx], 1u);
+        }
+    }
+}

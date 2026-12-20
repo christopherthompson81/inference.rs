@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::dequant;
+use crate::gsplat;
 use crate::kit::{Pipeline, PipelineCache, PipelineSpec};
 use crate::map::{Half, MAP_BINDINGS, MAP_PUSH_BYTES};
 use crate::ops;
@@ -553,6 +554,15 @@ kernels! {
     rows_u32: ROWS_U32, ops::ROWS_U32_BINDINGS, ops::ROWS_U32_PUSH_BYTES;
     nonzero_count: NONZERO_COUNT, ops::NONZERO_COUNT_BINDINGS, ops::NONZERO_COUNT_PUSH_BYTES;
     nonzero_write: NONZERO_WRITE, ops::NONZERO_WRITE_BINDINGS, ops::NONZERO_WRITE_PUSH_BYTES;
+    gsplat_project_fwd: GSPLAT_PROJECT_FWD, gsplat::PROJECT_FWD_BINDINGS, gsplat::PROJECT_FWD_PUSH_BYTES;
+    gsplat_project_bwd: GSPLAT_PROJECT_BWD, gsplat::PROJECT_BWD_BINDINGS, gsplat::PROJECT_BWD_PUSH_BYTES;
+    gsplat_tile_count: GSPLAT_TILE_COUNT, gsplat::TILE_COUNT_BINDINGS, gsplat::TILE_COUNT_PUSH_BYTES;
+    gsplat_tile_scatter: GSPLAT_TILE_SCATTER, gsplat::TILE_SCATTER_BINDINGS, gsplat::TILE_SCATTER_PUSH_BYTES;
+    gsplat_tile_sort: GSPLAT_TILE_SORT, gsplat::TILE_SORT_BINDINGS, gsplat::TILE_SORT_PUSH_BYTES;
+    gsplat_bitonic_step: GSPLAT_BITONIC_STEP, gsplat::BITONIC_STEP_BINDINGS, gsplat::BITONIC_STEP_PUSH_BYTES;
+    gsplat_raster_fwd: GSPLAT_RASTER_FWD, gsplat::RASTER_FWD_BINDINGS, gsplat::RASTER_FWD_PUSH_BYTES;
+    gsplat_raster_bwd: GSPLAT_RASTER_BWD, gsplat::RASTER_BWD_BINDINGS, gsplat::RASTER_BWD_PUSH_BYTES;
+    gsplat_densify_stats: GSPLAT_DENSIFY_STATS, gsplat::DENSIFY_STATS_BINDINGS, gsplat::DENSIFY_STATS_PUSH_BYTES;
     rms_norm_q8: RMS_NORM_Q8, ops::RMS_Q8_BINDINGS, ops::RMS_Q8_PUSH_BYTES;
     rms_norm_q8_bf16: RMS_NORM_Q8, ops::RMS_Q8_BINDINGS, ops::RMS_Q8_PUSH_BYTES, ACT_BF16;
     map_q8: MAP_Q8, crate::map::MAP_Q8_BINDINGS, MAP_PUSH_BYTES;

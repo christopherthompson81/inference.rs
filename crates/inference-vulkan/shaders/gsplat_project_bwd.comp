@@ -1,0 +1,131 @@
+#version 450
+// Backward EWA projection: reads packed per-Gaussian raster gradients (stride 13) and writes raw parameter gradients.
+#extension GL_GOOGLE_include_directive : require
+#include "gsplat_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Means { float means[]; };
+layout(std430, binding = 1) readonly buffer Quats { float quats[]; };
+layout(std430, binding = 2) readonly buffer LogScales { float log_scales[]; };
+layout(std430, binding = 3) readonly buffer LogitOpacities { float logit_opacities[]; };
+layout(std430, binding = 4) readonly buffer Sh0 { float sh0[]; };
+layout(std430, binding = 5) readonly buffer Radii { int radii[]; };
+layout(std430, binding = 6) readonly buffer Conics { float conics[]; };
+layout(std430, binding = 7) readonly buffer Compensations { float compensations[]; };
+layout(std430, binding = 8) readonly buffer PackedGrads { float packed_grads[]; };
+layout(std430, binding = 9) writeonly buffer VMeans { float v_means[]; };
+layout(std430, binding = 10) writeonly buffer VQuats { float v_quats[]; };
+layout(std430, binding = 11) writeonly buffer VLogScales { float v_log_scales[]; };
+layout(std430, binding = 12) writeonly buffer VLogitOpacities { float v_logit_opacities[]; };
+layout(std430, binding = 13) writeonly buffer VSh0 { float v_sh0[]; };
+
+layout(push_constant) uniform PushConstants {
+    vec4 vm0;
+    vec4 vm1;
+    vec4 vm2;
+    float fx, fy, cx, cy;
+    uint n, width, height, antialiased;
+    float eps2d;
+} pc;
+
+void main() {
+    uint g = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u) + gl_GlobalInvocationID.x;
+    if (g >= pc.n) {
+        return;
+    }
+    for (uint i = 0u; i < 3u; i++) {
+        v_means[3u * g + i] = 0.0;
+        v_log_scales[3u * g + i] = 0.0;
+        v_sh0[3u * g + i] = 0.0;
+    }
+    for (uint i = 0u; i < 4u; i++) {
+        v_quats[4u * g + i] = 0.0;
+    }
+    v_logit_opacities[g] = 0.0;
+    if (radii[2u * g] <= 0 || radii[2u * g + 1u] <= 0) {
+        return;
+    }
+    uint pb = GS_PACKED_STRIDE * g;
+    for (uint c = 0u; c < 3u; c++) {
+        if (GS_SH_C0 * sh0[3u * g + c] + 0.5 >= 0.0) {
+            v_sh0[3u * g + c] = GS_SH_C0 * packed_grads[pb + 7u + c];
+        }
+    }
+    float sig = 1.0 / (1.0 + exp(-logit_opacities[g]));
+    float compensation = compensations[g];
+    float v_opac = packed_grads[pb + 11u];
+    v_logit_opacities[g] = v_opac * compensation * sig * (1.0 - sig);
+    float v_compensation = v_opac * sig;
+
+    mat2 conic = mat2(
+        vec2(conics[3u * g], conics[3u * g + 1u]),
+        vec2(conics[3u * g + 1u], conics[3u * g + 2u])
+    );
+    mat2 v_conic = mat2(
+        vec2(packed_grads[pb + 4u], packed_grads[pb + 5u] * 0.5),
+        vec2(packed_grads[pb + 5u] * 0.5, packed_grads[pb + 6u])
+    );
+    mat2 v_cov2d = -(conic * v_conic * conic);
+    if (pc.antialiased != 0u) {
+        float det_conic = conic[0][0] * conic[1][1] - conic[0][1] * conic[1][0];
+        float v_sqr = v_compensation * 0.5 / (compensation + 1e-6);
+        float one_minus = 1.0 - compensation * compensation;
+        v_cov2d[0][0] += v_sqr * (one_minus * conic[0][0] - pc.eps2d * det_conic);
+        v_cov2d[0][1] += v_sqr * (one_minus * conic[0][1]);
+        v_cov2d[1][0] += v_sqr * (one_minus * conic[1][0]);
+        v_cov2d[1][1] += v_sqr * (one_minus * conic[1][1] - pc.eps2d * det_conic);
+    }
+
+    mat3 R;
+    vec3 t;
+    gs_viewmat(pc.vm0, pc.vm1, pc.vm2, R, t);
+    vec3 mean = vec3(means[3u * g], means[3u * g + 1u], means[3u * g + 2u]);
+    vec4 q = vec4(quats[4u * g], quats[4u * g + 1u], quats[4u * g + 2u], quats[4u * g + 3u]);
+    vec3 s = exp(vec3(log_scales[3u * g], log_scales[3u * g + 1u], log_scales[3u * g + 2u]));
+    mat3 rot = gs_quat_to_rotmat(q);
+    mat3 M = rot * gs_diag(s);
+    mat3 covar = M * transpose(M);
+    vec3 mc = R * mean + t;
+    mat3 covar_c = R * covar * transpose(R);
+
+    GsPersp pj = gs_persp(mc, pc.fx, pc.fy, pc.cx, pc.cy, pc.width, pc.height);
+    vec2 v_m2d = vec2(packed_grads[pb], packed_grads[pb + 1u]);
+    mat3 v_covar_c = transpose(pj.J) * v_cov2d * pj.J;
+    vec3 v_mc = vec3(
+        pc.fx * pj.rz * v_m2d.x,
+        pc.fy * pj.rz * v_m2d.y,
+        -(pc.fx * mc.x * v_m2d.x + pc.fy * mc.y * v_m2d.y) * pj.rz2
+    );
+    float rz3 = pj.rz2 * pj.rz;
+    mat3x2 v_J = v_cov2d * pj.J * transpose(covar_c) + transpose(v_cov2d) * pj.J * covar_c;
+    if (mc.x * pj.rz <= pj.lim_x_pos && mc.x * pj.rz >= -pj.lim_x_neg) {
+        v_mc.x += -pc.fx * pj.rz2 * v_J[2][0];
+    } else {
+        v_mc.z += -pc.fx * rz3 * v_J[2][0] * pj.tx;
+    }
+    if (mc.y * pj.rz <= pj.lim_y_pos && mc.y * pj.rz >= -pj.lim_y_neg) {
+        v_mc.y += -pc.fy * pj.rz2 * v_J[2][1];
+    } else {
+        v_mc.z += -pc.fy * rz3 * v_J[2][1] * pj.ty;
+    }
+    v_mc.z += -pc.fx * pj.rz2 * v_J[0][0] - pc.fy * pj.rz2 * v_J[1][1]
+        + 2.0 * pc.fx * pj.tx * rz3 * v_J[2][0]
+        + 2.0 * pc.fy * pj.ty * rz3 * v_J[2][1];
+    v_mc.z += packed_grads[pb + 10u];
+
+    vec3 v_mean = transpose(R) * v_mc;
+    mat3 v_covar = transpose(R) * v_covar_c * R;
+    mat3 v_M = (v_covar + transpose(v_covar)) * M;
+    mat3 v_rot = v_M * gs_diag(s);
+    vec4 v_q = gs_quat_to_rotmat_vjp(q, v_rot);
+    for (uint i = 0u; i < 3u; i++) {
+        v_means[3u * g + i] = v_mean[i];
+        float v_s = dot(rot[i], v_M[i]);
+        v_log_scales[3u * g + i] = v_s * s[i];
+    }
+    v_quats[4u * g] = v_q.x;
+    v_quats[4u * g + 1u] = v_q.y;
+    v_quats[4u * g + 2u] = v_q.z;
+    v_quats[4u * g + 3u] = v_q.w;
+}

@@ -794,26 +794,18 @@ async fn main() -> Result<()> {
             steps,
             lpips,
         } => {
-            #[cfg(feature = "cuda")]
-            {
-                use inference_jobs::reconstruction::{NoProgress, TrainOptions, train_splats};
-                let options = TrainOptions { steps, lpips };
-                let report = train_splats(&data, &out, &options, &NoProgress)?;
-                println!(
-                    "{} gaussians ({} exported) after {} steps, validation PSNR {:.3}, {:.1} s; {}",
-                    report.gaussians,
-                    report.exported,
-                    report.steps,
-                    report.val_psnr,
-                    report.seconds,
-                    out.join("splats.ply").display()
-                );
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                let _ = (data, out, steps, lpips);
-                anyhow::bail!("splat training needs a CUDA build");
-            }
+            use inference_jobs::reconstruction::{NoProgress, TrainOptions, train_splats};
+            let options = TrainOptions { steps, lpips };
+            let report = train_splats(&data, &out, &options, &NoProgress)?;
+            println!(
+                "{} gaussians ({} exported) after {} steps, validation PSNR {:.3}, {:.1} s; {}",
+                report.gaussians,
+                report.exported,
+                report.steps,
+                report.val_psnr,
+                report.seconds,
+                out.join("splats.ply").display()
+            );
         }
 
         Command::Worldgen {

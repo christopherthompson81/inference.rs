@@ -1,5 +1,5 @@
-//! 3D Gaussian splatting for one pinhole camera (see `kernels/cuda/gsplat.cu`): render RGB plus accumulated z-depth
-//! from raw Gaussian parameters, and the gradients of those parameters from the render's.
+//! CUDA implementation of 3D Gaussian splatting (`kernels/cuda/gsplat.cu`); shared types and cross-backend
+//! entry points live in [`crate::gsplat`].
 
 use std::ffi::c_void;
 
@@ -7,96 +7,11 @@ use inference_tensor::cuda_backend::CudaStorageSlice;
 use inference_tensor::cuda_backend::cudarc::driver::DevicePtr;
 use inference_tensor::{DType, Device, Result, Storage, Tensor};
 
-/// Channels of a render: rgb, then z accumulated by weight.
-pub const CHANNELS: usize = 4;
-
-/// Gaussians as optimized: centres `[n, 3]`, quaternions (w, x, y, z) `[n, 4]` (normalized inside), log scales
-/// `[n, 3]`, opacity logits `[n]`, degree-0 SH `[n, 3]`; all contiguous f32 on one CUDA device.
-pub struct Gaussians<'a> {
-    pub means: &'a Tensor,
-    pub quats: &'a Tensor,
-    pub log_scales: &'a Tensor,
-    pub logit_opacities: &'a Tensor,
-    pub sh0: &'a Tensor,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Camera {
-    /// world-to-camera, row-major, OpenCV axes
-    pub viewmat: [f32; 16],
-    /// intrinsics, row-major
-    pub k: [f32; 9],
-    pub width: usize,
-    pub height: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct RasterSettings {
-    /// added to the projected covariance's diagonal
-    pub eps2d: f32,
-    /// opacity scaled by the blur's area change (gsplat's antialiased mode), else left as is (classic)
-    pub antialiased: bool,
-    pub near_plane: f32,
-    pub far_plane: f32,
-    pub radius_clip: f32,
-    pub tile_size: usize,
-}
-
-impl Default for RasterSettings {
-    fn default() -> Self {
-        Self {
-            eps2d: 0.3,
-            antialiased: true,
-            near_plane: 0.01,
-            far_plane: 1e10,
-            radius_clip: 0.0,
-            tile_size: 16,
-        }
-    }
-}
-
-/// One render's inputs: `gate` (`[n]`, MaskGaussian) multiplies each Gaussian's alpha in compositing.
-pub struct Frame<'a> {
-    pub gaussians: Gaussians<'a>,
-    pub gate: Option<&'a Tensor>,
-    pub camera: Camera,
-    pub settings: RasterSettings,
-}
-
-/// A render and what its backward pass reads.
-pub struct Render {
-    /// `[h, w, CHANNELS]`: rgb and z accumulated by weight (divide by alpha for the expected depth)
-    pub image: Tensor,
-    /// `[h, w]`
-    pub alpha: Tensor,
-    /// `[n, 2]` i32 pixel radii, 0 where culled
-    pub radii: Tensor,
-    /// `[n, 2]` projected centres
-    pub means2d: Tensor,
-    pub depths: Tensor,
-    conics: Tensor,
-    compensations: Tensor,
-    opacities: Tensor,
-    colors: Tensor,
-    offsets: Tensor,
-    flatten_ids: Tensor,
-    last_ids: Tensor,
-    n_isects: usize,
-}
-
-/// Gradients of the raw parameters, plus those of the projected centres the densification reads.
-pub struct Grads {
-    pub means: Tensor,
-    pub quats: Tensor,
-    pub log_scales: Tensor,
-    pub logit_opacities: Tensor,
-    pub sh0: Tensor,
-    /// set when the render had a gate
-    pub gate: Option<Tensor>,
-    pub means2d: Tensor,
-    /// summed absolute per-pixel gradients of the projected centres, when asked for
-    pub means2d_abs: Option<Tensor>,
-}
+use crate::gsplat::check;
+pub use crate::gsplat::{
+    CHANNELS, Camera, Frame, Gaussians, Grads, RasterSettings, Render, densify_stats, render,
+    render_backward,
+};
 
 fn status(code: i32, what: &str) -> Result<()> {
     if code != 0 {
@@ -163,33 +78,7 @@ fn with_ptrs(
     status(code, what)
 }
 
-fn check(t: &Tensor, dims: &[usize], what: &str) -> Result<()> {
-    if t.dtype() != DType::F32 || !t.is_contiguous() || t.dims() != dims {
-        inference_tensor::bail!(
-            "{what} must be contiguous f32 {dims:?}, got {:?} {:?}",
-            t.dtype(),
-            t.dims()
-        );
-    }
-    Ok(())
-}
-
-impl Gaussians<'_> {
-    fn validate(&self, gate: Option<&Tensor>) -> Result<usize> {
-        let n = self.means.dim(0)?;
-        check(self.means, &[n, 3], "means")?;
-        check(self.quats, &[n, 4], "quats")?;
-        check(self.log_scales, &[n, 3], "log scales")?;
-        check(self.logit_opacities, &[n], "opacity logits")?;
-        check(self.sh0, &[n, 3], "sh0")?;
-        if let Some(gate) = gate {
-            check(gate, &[n], "gate")?;
-        }
-        Ok(n)
-    }
-}
-
-pub fn render(frame: &Frame) -> Result<Render> {
+pub(crate) fn render_cuda(frame: &Frame<'_>) -> Result<Render> {
     let (gaussians, gate, camera, settings) =
         (&frame.gaussians, frame.gate, &frame.camera, &frame.settings);
     use super::ffi::{
@@ -385,9 +274,8 @@ pub fn render(frame: &Frame) -> Result<Render> {
     })
 }
 
-/// The parameter gradients given the gradients of `render.image` and `render.alpha`.
-pub fn render_backward(
-    frame: &Frame,
+pub(crate) fn render_backward_cuda(
+    frame: &Frame<'_>,
     render: &Render,
     v_image: &Tensor,
     v_alpha: &Tensor,
@@ -536,9 +424,7 @@ pub fn render_backward(
     })
 }
 
-/// Adds one render's DefaultStrategy statistics: `grad2d += |v_means2d * (w/2, h/2)|`, `count += 1` and
-/// `max_radii = max(max_radii, radius / max(w, h))` over the Gaussians the render saw (all three `[n]` f32).
-pub fn densify_stats(
+pub(crate) fn densify_stats_cuda(
     render: &Render,
     v_means2d: &Tensor,
     camera: &Camera,
