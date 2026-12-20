@@ -285,8 +285,31 @@ fn encoder_without_a_mask() -> Result<()> {
 }
 
 fn head_dim_512_with_gqa() -> Result<()> {
+    // GQA-batched causal prefill and decode: aligned and unaligned KV (ncols2 > 1 with tail oob_check)
     check(case(512, 2, 64, 512))?;
-    check(case(512, 2, 1, 512))
+    check(case(512, 2, 37, 300))?;
+    check(case(512, 2, 1, 512))?;
+    // maskless GQA decode: aligned, unaligned, and sub-tile KV (implicit mask -> ncols2 > 1)
+    for k_len in [1, 17, 300, 512] {
+        check(Case {
+            causal: false,
+            ..case(512, 1, 1, k_len)
+        })?;
+    }
+    // group-1 (MHA) bidirectional and causal prompts, plus decode (-> ncols2 = 1)
+    check(Case {
+        causal: false,
+        ..case(512, N_HEAD, 128, 128)
+    })?;
+    check(Case {
+        causal: false,
+        ..case(512, N_HEAD, 300, 300)
+    })?;
+    check(case(512, N_HEAD, 128, 128))?;
+    check(Case {
+        causal: false,
+        ..case(512, N_HEAD, 1, 300)
+    })
 }
 
 fn mla_shaped_head_dims() -> Result<()> {

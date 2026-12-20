@@ -190,13 +190,17 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
+    const fattn_layout lay = fattn_get_layout(KQV);
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
-    bool use_gqa_opt = mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
-    // quantized K/V rows are read in 4-byte words, not the 16-byte loads the alignment check below is for
-    const bool quant_kv = fattn_get_layout(KQV).k_bits != 0;
+    // head 512 with an implicit mask bounds tail KV rows via fattn_kv_row, so GQA packing works at any KV length.
+    bool use_gqa_opt = mask && max_bias == 0.0f
+        && (K->ne[1] % FATTN_KQ_STRIDE == 0 || (lay.implicit_mask && DKQ == 512 && DV == 512));
+    // quantized K/V rows are read in 4-byte words, not the 16-byte loads the alignment check below is for;
+    // an implicit mask is never read from global memory
+    const bool quant_kv = lay.k_bits != 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type) || (quant_kv && (t == K || t == V))) {
+        if (t == nullptr || ggml_is_quantized(t->type) || (quant_kv && (t == K || t == V)) || (lay.implicit_mask && t == mask)) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -222,7 +226,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
             return;
         }
 
-        if constexpr (DKQ <= 256) {
+        if constexpr (DKQ <= 256 || (DKQ == 512 && DV == 512)) {
             if (use_gqa_opt && gqa_ratio % 2 == 0) {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 2>(ctx, dst);
                 return;
@@ -268,7 +272,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
         return;
     }
 
-    if constexpr (DKQ <= 256) {
+    if constexpr (DKQ <= 256 || (DKQ == 512 && DV == 512)) {
         ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 1>(ctx, dst);
     } else {
         GGML_ABORT("fatal error");
@@ -546,13 +550,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
+    const fattn_layout lay = fattn_get_layout(dst);
     // The effective batch size for the kernel can be increased by gqa_ratio.
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, or if the KV cache is not padded,
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
-    // quantized K/V rows are read in 4-byte words, not the 16-byte loads the alignment check below is for
-    const bool quant_kv = fattn_get_layout(dst).k_bits != 0;
+    // head 512 with an implicit mask bounds tail KV rows via fattn_kv_row, so GQA packing works at any KV length.
+    bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f
+        && (K->ne[1] % FATTN_KQ_STRIDE == 0 || (lay.implicit_mask && K->ne[0] == 512 && V->ne[0] == 512));
+    // quantized K/V rows are read in 4-byte words, not the 16-byte loads the alignment check below is for;
+    // an implicit mask is never read from global memory
+    const bool quant_kv = lay.k_bits != 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type) || (quant_kv && (t == K || t == V))) {
+        if (t == nullptr || ggml_is_quantized(t->type) || (quant_kv && (t == K || t == V)) || (lay.implicit_mask && t == mask)) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -598,9 +606,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             if (V->ne[0] != K->ne[0]) {
                 return BEST_FATTN_KERNEL_NONE;
             }
-            if (!gqa_opt_applies) {
-                return BEST_FATTN_KERNEL_NONE;
-            }
             break;
         case 576:
             if (V->ne[0] != 512) {
@@ -621,7 +626,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
-    const fattn_layout lay = fattn_get_layout(dst);
     const bool narrow = fattn_narrow_kv(lay);
     // inference-fattn: f32 value sums run on the mma kernel's own instances (fattn_mma_f32_values_built), or not at all
     if (lay.f32_values) {
