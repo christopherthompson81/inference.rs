@@ -187,6 +187,7 @@ const KIMI_EXPERTS: [(&str, &str); 3] = [
 #[derive(Clone, Copy)]
 pub(super) enum DeepseekFamily {
     DeepSeek2,
+    DeepSeek2Ocr,
     Glm4MoeLite,
     KimiLinear,
     HunYuanDense,
@@ -197,6 +198,7 @@ impl DeepseekFamily {
     fn gguf_arch(self) -> &'static str {
         match self {
             Self::DeepSeek2 | Self::Glm4MoeLite => "deepseek2",
+            Self::DeepSeek2Ocr => "deepseek2-ocr",
             Self::KimiLinear => "kimi-linear",
             Self::HunYuanDense => "hunyuan-dense",
             Self::HunYuanMoe => "hunyuan-moe",
@@ -245,6 +247,14 @@ pub(super) fn convert(
                 .or_insert_with(|| Json::from(true));
         }
     }
+    if matches!(family, DeepseekFamily::DeepSeek2Ocr)
+        && let Json::Object(map) = &mut config
+    {
+        map.entry("rope_theta".to_string())
+            .or_insert_with(|| Json::from(10_000.0));
+        map.entry("rms_norm_eps".to_string())
+            .or_insert_with(|| Json::from(1e-6));
+    }
 
     if matches!(family, DeepseekFamily::KimiLinear)
         && let Json::Object(map) = &mut config
@@ -273,6 +283,7 @@ pub(super) fn convert(
             "deepseek_v2" => DEEPSEEK_V2_DEFAULTS,
             _ => NO_DEFAULTS,
         },
+        DeepseekFamily::DeepSeek2Ocr => NO_DEFAULTS,
         DeepseekFamily::HunYuanMoe => HUNYUAN_MOE_DEFAULTS,
         DeepseekFamily::KimiLinear => KIMI_LINEAR_DEFAULTS,
         DeepseekFamily::HunYuanDense => NO_DEFAULTS,
@@ -280,7 +291,10 @@ pub(super) fn convert(
     let mut hp = Hparams::new(config, defaults);
     if !matches!(
         family,
-        DeepseekFamily::DeepSeek2 | DeepseekFamily::Glm4MoeLite | DeepseekFamily::KimiLinear
+        DeepseekFamily::DeepSeek2
+            | DeepseekFamily::DeepSeek2Ocr
+            | DeepseekFamily::Glm4MoeLite
+            | DeepseekFamily::KimiLinear
     ) && hp
         .find_count(&["num_key_value_heads", "n_kv_heads"])?
         .is_none()
@@ -301,10 +315,17 @@ pub(super) fn convert(
     let key = |name: &str| format!("{arch}.{name}");
 
     let mut w = MetadataWriter::default();
+    if matches!(family, DeepseekFamily::DeepSeek2Ocr) {
+        w.string("general.architecture", arch);
+        w.string(
+            "tokenizer.chat_template",
+            "{% for m in messages %}{{m['content']}}{% endfor %}",
+        );
+    }
     write_text_metadata(arch, &checkpoint.dir, &hp, block_count, outtype, &mut w)?;
 
     match family {
-        DeepseekFamily::DeepSeek2 | DeepseekFamily::Glm4MoeLite => {
+        DeepseekFamily::DeepSeek2 | DeepseekFamily::DeepSeek2Ocr | DeepseekFamily::Glm4MoeLite => {
             let has_moe = hp.get("n_routed_experts").is_some_and(|v| !v.is_null());
             let first_k = match hp.find_count(&["first_k_dense_replace"])? {
                 Some(n) => n,
@@ -318,13 +339,15 @@ pub(super) fn convert(
                 w.u32(key("attention.q_lora_rank"), q_lora)?;
             }
             let qk_rope = hp.count("qk_rope_head_dim")?;
-            let qk_nope = hp.count("qk_nope_head_dim")?;
-            let v_head = hp.count("v_head_dim")?;
-            w.u32(key("attention.kv_lora_rank"), kv_lora_rank)?;
-            w.u32(key("attention.key_length"), kv_lora_rank + qk_rope)?;
-            w.u32(key("attention.value_length"), kv_lora_rank)?;
-            w.u32(key("attention.key_length_mla"), qk_nope + qk_rope)?;
-            w.u32(key("attention.value_length_mla"), v_head)?;
+            if !matches!(family, DeepseekFamily::DeepSeek2Ocr) {
+                let qk_nope = hp.count("qk_nope_head_dim")?;
+                let v_head = hp.count("v_head_dim")?;
+                w.u32(key("attention.kv_lora_rank"), kv_lora_rank)?;
+                w.u32(key("attention.key_length"), kv_lora_rank + qk_rope)?;
+                w.u32(key("attention.value_length"), kv_lora_rank)?;
+                w.u32(key("attention.key_length_mla"), qk_nope + qk_rope)?;
+                w.u32(key("attention.value_length_mla"), v_head)?;
+            }
 
             let moe_ff = hp
                 .find_count(&["moe_intermediate_size", "intermediate_size"])?
@@ -346,6 +369,13 @@ pub(super) fn convert(
                 w.bool(key("expert_weights_norm"), true);
             }
             w.u32(key("rope.dimension_count"), qk_rope)?;
+            if matches!(family, DeepseekFamily::DeepSeek2Ocr)
+                && let Some(sw) = hp
+                    .find_count(&["sliding_window_size", "sliding_window"])?
+                    .filter(|&v| v > 0)
+            {
+                w.u32(key("attention.sliding_window"), sw)?;
+            }
 
             let rope = normalize_rope_parameters(&hp);
             if let Some(mscale) = full_rope_params(&rope)
@@ -498,7 +528,7 @@ pub(super) fn convert(
                 &mut w,
             )?;
         }
-        DeepseekFamily::DeepSeek2 | DeepseekFamily::KimiLinear => {
+        DeepseekFamily::DeepSeek2 | DeepseekFamily::DeepSeek2Ocr | DeepseekFamily::KimiLinear => {
             vocab::write_tiktoken_or_bpe_vocab(
                 &checkpoint.dir,
                 vocab_size,
@@ -559,7 +589,7 @@ fn tensors(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let n_experts = match family {
-        DeepseekFamily::DeepSeek2 | DeepseekFamily::Glm4MoeLite => {
+        DeepseekFamily::DeepSeek2 | DeepseekFamily::DeepSeek2Ocr | DeepseekFamily::Glm4MoeLite => {
             hp.find_count(&["n_routed_experts"])?
         }
         DeepseekFamily::KimiLinear | DeepseekFamily::HunYuanMoe => {
@@ -575,8 +605,10 @@ fn tensors(
         if should_skip_tensor(source) || is_multimodal_tensor(source) {
             continue;
         }
-        if matches!(family, DeepseekFamily::DeepSeek2)
-            && (source.contains("sam_model") || source.contains("qwen2_model"))
+        if matches!(
+            family,
+            DeepseekFamily::DeepSeek2 | DeepseekFamily::DeepSeek2Ocr
+        ) && (source.contains("sam_model") || source.contains("qwen2_model"))
         {
             continue;
         }
@@ -600,7 +632,11 @@ fn tensors(
                 .split_once('.')
                 .context("a block tensor with no name")?;
             let bid = layer_str.parse::<usize>()?;
-            if matches!(family, DeepseekFamily::DeepSeek2) && bid >= orig_blocks {
+            if matches!(
+                family,
+                DeepseekFamily::DeepSeek2 | DeepseekFamily::DeepSeek2Ocr
+            ) && bid >= orig_blocks
+            {
                 continue;
             }
 
@@ -608,6 +644,7 @@ fn tensors(
             if matches!(
                 family,
                 DeepseekFamily::DeepSeek2
+                    | DeepseekFamily::DeepSeek2Ocr
                     | DeepseekFamily::Glm4MoeLite
                     | DeepseekFamily::KimiLinear
             ) && suffix.ends_with("kv_b_proj.weight")
@@ -658,6 +695,7 @@ fn tensors(
             // Per-expert stacking for DeepSeek2, Glm4MoeLite, KimiLinear, and HunYuanMoe.
             let expert_spec = match family {
                 DeepseekFamily::DeepSeek2
+                | DeepseekFamily::DeepSeek2Ocr
                 | DeepseekFamily::Glm4MoeLite
                 | DeepseekFamily::HunYuanMoe
                     if suffix.starts_with("mlp.experts.") =>

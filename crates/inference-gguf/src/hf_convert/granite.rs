@@ -339,10 +339,13 @@ fn tensors(
         if should_skip_tensor(source) || is_granite_multimodal(source) {
             continue;
         }
-        let name = source
+        let mut name = source
             .replace("model.language_model.", "model.")
             .replace("language_model.model.", "model.")
             .replace("text_model.", "");
+        if let Some(rest) = name.strip_prefix("language_model.") {
+            name = rest.to_string();
+        }
         let Some(rest) = name.strip_prefix("model.layers.") else {
             let gguf = ROOT_TENSORS
                 .iter()

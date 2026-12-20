@@ -8,11 +8,13 @@ use anyhow::{Context, Result};
 use serde_json::Value as Json;
 
 use super::metadata::{DefaultValue, Hparams, MetadataWriter, count, write_sampling_metadata};
+use super::text::{flatten_text_config, is_multimodal_tensor};
 use super::{
     Checkpoint, ConvertOptions, Converted, Emitted, FloatType, Part, PartOp, ValueOp, vocab,
 };
 
-const ARCHITECTURE: &str = "nemotron_h_moe";
+const ARCHITECTURE_DENSE: &str = "nemotron_h";
+const ARCHITECTURE_MOE: &str = "nemotron_h_moe";
 const QUANTIZATION_VERSION: usize = 2;
 // NemotronHModel.set_vocab pads the vocabulary to a multiple of this
 const VOCAB_PAD: usize = 8;
@@ -40,6 +42,24 @@ const DEFAULTS: &[(&str, DefaultValue)] = &[
     ("routed_scaling_factor", DefaultValue::Float(1.0)),
     ("n_group", DefaultValue::Count(1)),
     ("topk_group", DefaultValue::Count(1)),
+    ("num_nextn_predict_layers", DefaultValue::Count(0)),
+    ("conv_kernel", DefaultValue::Count(4)),
+    ("ssm_state_size", DefaultValue::Count(128)),
+    ("n_groups", DefaultValue::Count(8)),
+    ("mamba_num_heads", DefaultValue::Count(128)),
+    ("mamba_head_dim", DefaultValue::Count(64)),
+    ("expand", DefaultValue::Count(2)),
+];
+// Defaults for wrapped dense Nemotron-H checkpoints (where AutoConfig falls back to raw config.json).
+const DENSE_DEFAULTS: &[(&str, DefaultValue)] = &[
+    ("vocab_size", DefaultValue::Count(131_072)),
+    ("hidden_size", DefaultValue::Count(4096)),
+    ("max_position_embeddings", DefaultValue::Count(4096)),
+    ("num_attention_heads", DefaultValue::Count(32)),
+    ("num_key_value_heads", DefaultValue::Count(8)),
+    ("head_dim", DefaultValue::Count(128)),
+    ("layer_norm_epsilon", DefaultValue::Float(1e-5)),
+    ("intermediate_size", DefaultValue::Count(21_504)),
     ("num_nextn_predict_layers", DefaultValue::Count(0)),
     ("conv_kernel", DefaultValue::Count(4)),
     ("ssm_state_size", DefaultValue::Count(128)),
@@ -176,6 +196,10 @@ impl Layout {
     fn moe(&self, layer: usize) -> bool {
         self.blocks.get(layer) == Some(&Block::Moe) || self.mtp == Some(layer)
     }
+
+    fn mlp(&self, layer: usize) -> bool {
+        self.blocks.get(layer) == Some(&Block::Mlp)
+    }
 }
 
 pub(super) fn convert(
@@ -183,15 +207,22 @@ pub(super) fn convert(
     outtype: FloatType,
     options: &ConvertOptions,
 ) -> Result<Converted> {
-    let mut config = checkpoint.config.clone();
-    if let Some(text) = config.get("text_config").cloned()
-        && let (Json::Object(map), Json::Object(text)) = (&mut config, text)
-    {
-        map.extend(text);
-    }
-    let hp = Hparams::new(config, DEFAULTS);
+    let config = flatten_text_config(&checkpoint.config);
+    // Direct `nemotron_h` checkpoints load through transformers' `NemotronHConfig` (which populates
+    // `num_experts_per_tok`), whereas multimodal wrappers fall back to raw config.json.
+    let top_model_type = checkpoint
+        .config
+        .get("model_type")
+        .and_then(Json::as_str)
+        .unwrap_or_default();
+    let is_moe = top_model_type == "nemotron_h" || config.get("num_experts_per_tok").is_some();
+    let hp = Hparams::new(config, if is_moe { DEFAULTS } else { DENSE_DEFAULTS });
     let blocks = blocks(&hp)?;
-    let head_blocks = hp.count("num_nextn_predict_layers")?;
+    let head_blocks = if is_moe {
+        hp.count("num_nextn_predict_layers")?
+    } else {
+        0
+    };
     anyhow::ensure!(
         head_blocks <= 1,
         "Nemotron-H with {head_blocks} MTP blocks: llama.cpp converts one"
@@ -200,7 +231,7 @@ pub(super) fn convert(
         mtp: (head_blocks == 1).then_some(blocks.len()),
         blocks,
     };
-    let metadata = metadata(checkpoint, &hp, &layout, outtype, options)?;
+    let metadata = metadata(checkpoint, &hp, &layout, is_moe, outtype, options)?;
     let tensors = tensors(checkpoint, &hp, &layout)?;
     Ok(Converted { metadata, tensors })
 }
@@ -210,12 +241,18 @@ fn metadata(
     checkpoint: &Checkpoint,
     hp: &Hparams,
     layout: &Layout,
+    is_moe: bool,
     outtype: FloatType,
     options: &ConvertOptions,
 ) -> Result<Vec<(String, inference_tensor::quantized::gguf_file::Value)>> {
-    let key = |name: &str| format!("{ARCHITECTURE}.{name}");
+    let arch = if is_moe {
+        ARCHITECTURE_MOE
+    } else {
+        ARCHITECTURE_DENSE
+    };
+    let key = |name: &str| format!("{arch}.{name}");
     let mut w = MetadataWriter::default();
-    w.string("general.architecture", ARCHITECTURE);
+    w.string("general.architecture", arch);
     w.string("general.type", "model");
     write_sampling_metadata(&checkpoint.dir, &mut w);
     let layers = layout.count();
@@ -385,7 +422,7 @@ fn metadata(
         .get("architectures")
         .and_then(|a| a.as_array().cloned())
         .is_some_and(|a| a.iter().any(|c| c.as_str() == Some("BambaForCausalLM")));
-    let ssm_layers = layout.blocks.iter().any(|b| *b != Block::Attention);
+    let ssm_layers = layout.blocks.contains(&Block::Mamba);
     w.bool(key("rope.scaling.finetuned"), bamba || !ssm_layers);
     // NemotronHModel
     let head_dim = hp
@@ -393,37 +430,47 @@ fn metadata(
         .context("Nemotron-H config with no head_dim")?;
     w.u32(key("attention.key_length"), head_dim)?;
     w.u32(key("attention.value_length"), head_dim)?;
-    let width = hp.count("moe_intermediate_size")?;
-    w.i32_array(
-        key("feed_forward_length"),
-        &(0..layers)
-            .map(|l| if layout.moe(l) { width } else { 0 })
-            .collect::<Vec<_>>(),
-    )?;
-    let used = hp.count("num_experts_per_tok")?;
-    w.u32(key("expert_used_count"), used)?;
-    w.u32(key("expert_feed_forward_length"), width)?;
-    w.u32(
-        key("expert_shared_feed_forward_length"),
-        hp.count("moe_shared_expert_intermediate_size")?,
-    )?;
-    w.u32(key("expert_count"), hp.count("n_routed_experts")?)?;
-    w.u32(key("expert_shared_count"), hp.count("n_shared_experts")?)?;
-    w.bool(
-        key("expert_weights_norm"),
-        hp.get("norm_topk_prob")
-            .and_then(|v| v.as_bool())
-            .context("`norm_topk_prob` is not a flag")?,
-    );
-    w.f32(
-        key("expert_weights_scale"),
-        hp.float(&["routed_scaling_factor"])
-            .context("`routed_scaling_factor` is not a number")?,
-    );
-    w.u32(key("expert_group_count"), hp.count("n_group")?)?;
-    w.u32(key("expert_used_count"), used)?;
-    if let Some(latent) = hp.find_count(&["moe_latent_size"])? {
-        w.u32(key("moe_latent_size"), latent)?;
+    if !is_moe {
+        let width = require_count(hp, &["intermediate_size", "n_inner", "hidden_dim"])?;
+        w.i32_array(
+            key("feed_forward_length"),
+            &(0..layers)
+                .map(|l| if layout.mlp(l) { width } else { 0 })
+                .collect::<Vec<_>>(),
+        )?;
+    } else {
+        let width = hp.count("moe_intermediate_size")?;
+        w.i32_array(
+            key("feed_forward_length"),
+            &(0..layers)
+                .map(|l| if layout.moe(l) { width } else { 0 })
+                .collect::<Vec<_>>(),
+        )?;
+        let used = hp.count("num_experts_per_tok")?;
+        w.u32(key("expert_used_count"), used)?;
+        w.u32(key("expert_feed_forward_length"), width)?;
+        w.u32(
+            key("expert_shared_feed_forward_length"),
+            hp.count("moe_shared_expert_intermediate_size")?,
+        )?;
+        w.u32(key("expert_count"), hp.count("n_routed_experts")?)?;
+        w.u32(key("expert_shared_count"), hp.count("n_shared_experts")?)?;
+        w.bool(
+            key("expert_weights_norm"),
+            hp.get("norm_topk_prob")
+                .and_then(|v| v.as_bool())
+                .context("`norm_topk_prob` is not a flag")?,
+        );
+        w.f32(
+            key("expert_weights_scale"),
+            hp.float(&["routed_scaling_factor"])
+                .context("`routed_scaling_factor` is not a number")?,
+        );
+        w.u32(key("expert_group_count"), hp.count("n_group")?)?;
+        w.u32(key("expert_used_count"), used)?;
+        if let Some(latent) = hp.find_count(&["moe_latent_size"])? {
+            w.u32(key("moe_latent_size"), latent)?;
+        }
     }
     if layout.mtp.is_some() {
         w.u32(key("nextn_predict_layers"), 1)?;
@@ -458,11 +505,14 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, layout: &Layout) -> Result<Vec
     let heads = require_count(hp, &["num_attention_heads", "n_head", "n_heads"])?;
     let kv_heads = require_count(hp, &["num_key_value_heads", "n_kv_heads"])?;
     let groups = require_count(hp, &["n_groups", "num_groups"])?;
-    let experts = hp.count("n_routed_experts")?;
+    let experts = hp.find_count(&["n_routed_experts"])?.unwrap_or(0);
     let mut out = Vec::new();
     // each block's expert tensors read so far, stacked once all of them are
     let mut pending: HashMap<usize, Vec<String>> = HashMap::new();
     for source in &checkpoint.order {
+        if is_multimodal_tensor(source) {
+            continue;
+        }
         let mut name = source
             .strip_prefix("language_model.")
             .unwrap_or(source)

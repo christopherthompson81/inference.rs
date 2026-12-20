@@ -25,6 +25,8 @@ const MOE_GROUP_DEFAULTS: &[(&str, DefaultValue)] = &[
     ("topk_group", DefaultValue::Count(1)),
 ];
 
+const LFM2_DEFAULTS: &[(&str, DefaultValue)] = &[("conv_L_cache", DefaultValue::Count(3))];
+
 const NO_DEFAULTS: &[(&str, DefaultValue)] = &[];
 
 const ROOT_TENSORS: [(&str, &str); 6] = [
@@ -146,6 +148,7 @@ const STANDARD_MOE_EXPERTS: [(&str, &str); 3] = [
 #[derive(Clone, Copy)]
 pub(super) enum DecoderFamily {
     Ernie45,
+    PaddleOcr,
     Ernie45Moe,
     Lfm2,
     Lfm2Moe,
@@ -161,6 +164,7 @@ impl DecoderFamily {
     fn gguf_arch(self) -> &'static str {
         match self {
             Self::Ernie45 => "ernie4_5",
+            Self::PaddleOcr => "paddleocr",
             Self::Ernie45Moe => "ernie4_5-moe",
             Self::Lfm2 => "lfm2",
             Self::Lfm2Moe => "lfm2moe",
@@ -298,6 +302,7 @@ pub(super) fn convert(
 
     let defaults = match family {
         DecoderFamily::ExaoneMoe | DecoderFamily::Glm4Moe => MOE_GROUP_DEFAULTS,
+        DecoderFamily::Lfm2 | DecoderFamily::Lfm2Moe => LFM2_DEFAULTS,
         _ => NO_DEFAULTS,
     };
     let mut hp = Hparams::new(config, defaults);
@@ -330,7 +335,7 @@ pub(super) fn convert(
     write_text_metadata(arch, &checkpoint.dir, &hp, block_count, outtype, &mut w)?;
 
     match family {
-        DecoderFamily::Ernie45 => {}
+        DecoderFamily::Ernie45 | DecoderFamily::PaddleOcr => {}
         DecoderFamily::Ernie45Moe => {
             w.u32(key("expert_count"), hp.count("moe_num_experts")?)?;
             w.u32(key("expert_used_count"), hp.count("moe_k")?)?;
@@ -518,7 +523,7 @@ pub(super) fn convert(
 
     let vocab_size = hp.find_count(&["vocab_size"])?;
     match family {
-        DecoderFamily::Ernie45 | DecoderFamily::Ernie45Moe => {
+        DecoderFamily::Ernie45 | DecoderFamily::PaddleOcr | DecoderFamily::Ernie45Moe => {
             vocab::write_sentencepiece_vocab(&checkpoint.dir, vocab_size, &mut w)?;
             vocab::write_add_prefix_space(&checkpoint.dir, &mut w)?;
         }
@@ -633,7 +638,10 @@ fn tensors(
                 format!("model.{rest}")
             };
         }
-        if matches!(family, DecoderFamily::Ernie45 | DecoderFamily::Ernie45Moe) {
+        if matches!(
+            family,
+            DecoderFamily::Ernie45 | DecoderFamily::PaddleOcr | DecoderFamily::Ernie45Moe
+        ) {
             name = name.replace("ernie.", "model.");
         }
         if matches!(family, DecoderFamily::Lfm2) {
@@ -769,7 +777,7 @@ fn emit_block_tensor(
     let bid = layer_str.parse::<usize>()?;
 
     // ERNIE 4.5 dense: split fused qkv_proj and up_gate_proj.
-    if matches!(family, DecoderFamily::Ernie45) {
+    if matches!(family, DecoderFamily::Ernie45 | DecoderFamily::PaddleOcr) {
         if suffix == "self_attn.qkv_proj.weight" {
             let heads = hp.count("num_attention_heads")?;
             let kv_heads = hp.find_count(&["num_key_value_heads"])?.unwrap_or(heads);
