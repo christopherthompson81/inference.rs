@@ -56,6 +56,7 @@ impl GLM4MoeLiteLoader {
                 v_head_dim: cfg.v_head_dim,
                 attention_bias: false,
                 dsa: None,
+                dsa_full_layers: Vec::new(),
             },
             moe: Some(MoeSizing {
                 n_routed_experts: cfg.n_routed_experts,

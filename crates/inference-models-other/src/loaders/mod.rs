@@ -33,6 +33,7 @@ mod falcon_h1;
 mod glm4;
 mod glm4_moe;
 mod glm4_moe_lite;
+mod glm_moe_dsa;
 mod gpt_oss;
 mod granite;
 mod granite4_vision;
@@ -74,6 +75,7 @@ pub use exaone::*;
 pub use exaone_moe::*;
 pub use exaone4::*;
 pub use falcon_h1::*;
+pub use glm_moe_dsa::*;
 pub use glm4::*;
 pub use glm4_moe::*;
 pub use glm4_moe_lite::*;
@@ -129,6 +131,7 @@ inference_nn::boxed_loaders!(
     GLM4Loader,
     GLM4MoeLiteLoader,
     GLM4MoeLoader,
+    GlmMoeDsaLoader,
     GptOssLoader,
     GraniteMoeHybridLoader,
     HunYuanDenseV1Loader,

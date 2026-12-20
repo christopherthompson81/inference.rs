@@ -167,6 +167,14 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("zai-org/GLM-4.7")],
             },
+            Self::GlmMoeDsa => ArchMetadata {
+                families: &["GLM-5"],
+                modalities: m,
+                examples: &[
+                    ex!("zai-org/GLM-5", "GLM-5"),
+                    ex!("zai-org/GLM-5.3", "GLM-5.3"),
+                ],
+            },
             Self::Qwen3Moe => ArchMetadata {
                 families: &["Qwen3 MoE"],
                 modalities: m,

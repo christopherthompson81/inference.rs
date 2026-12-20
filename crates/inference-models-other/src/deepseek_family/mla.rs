@@ -9,7 +9,10 @@ use inference_tensor::{D, DType, Device, Module, Result, Tensor};
 use super::{FamilyAttention, FamilyConfig, LayerCtx};
 use crate::attention::{AttentionMask, SdpaParams};
 use crate::decoder::LayerAttention;
-use crate::dsa::{DsaConfig, DsaIndexer};
+use crate::dsa::{
+    DsaConfig, DsaIndexer, DsaSharedSelection, DsaSharedState, sparse_mla_paged_attend,
+    sparse_standard_paged_attend,
+};
 use crate::kv_cache::KvCache;
 use crate::layers::{
     DeepSeekV2RopeConfig, DeepSeekV2RopeScaling, DeepSeekV2RotaryEmbedding, RmsNorm, Sdpa,
@@ -39,7 +42,11 @@ pub struct MlaConfig {
     pub softmax_scale: f32,
     pub rope_theta: f32,
     pub rope_scaling: Option<DeepSeekV2RopeScaling>,
+    /// Override epsilon for `q_a_layernorm` / `kv_a_layernorm` when distinct from `rms_norm_eps`.
+    pub qk_norm_eps: Option<f64>,
     pub dsa: Option<DsaConfig>,
+    /// Per-layer `"full"` (`true`) vs `"shared"` (`false`) DSA schedule; empty means every layer is full.
+    pub dsa_full_layers: Vec<bool>,
     // names the model in load errors
     pub label: &'static str,
 }
@@ -47,6 +54,34 @@ pub struct MlaConfig {
 impl MlaConfig {
     fn q_head_dim(&self) -> usize {
         self.qk_rope_head_dim + self.qk_nope_head_dim
+    }
+
+    pub fn dsa_is_full_layer(&self, layer_idx: usize) -> bool {
+        self.dsa.is_some() && self.dsa_full_layers.get(layer_idx).copied().unwrap_or(true)
+    }
+
+    pub fn dsa_full_layer_count(&self, num_layers: usize) -> usize {
+        if self.dsa.is_none() {
+            return 0;
+        }
+        if self.dsa_full_layers.is_empty() {
+            num_layers
+        } else {
+            (0..num_layers)
+                .filter(|&i| self.dsa_is_full_layer(i))
+                .count()
+        }
+    }
+
+    pub fn dsa_aux_offset(&self, layer_idx: usize) -> Option<usize> {
+        if !self.dsa_is_full_layer(layer_idx) {
+            return None;
+        }
+        Some(
+            (0..layer_idx)
+                .filter(|&i| self.dsa_is_full_layer(i))
+                .count(),
+        )
     }
 }
 
@@ -95,7 +130,18 @@ impl QProj {
     }
 }
 
-/// Multi-head latent attention (DeepSeek-V2/V3/V3.2, GLM4-MoE-Lite).
+enum DsaLayer {
+    Full {
+        indexer: Box<DsaIndexer>,
+        aux_layer_idx: usize,
+        shared: Option<Arc<DsaSharedState>>,
+    },
+    Shared {
+        shared: Arc<DsaSharedState>,
+    },
+}
+
+/// Multi-head latent attention (DeepSeek-V2/V3/V3.2, GLM4-MoE-Lite, GLM-5).
 pub struct MlaAttention {
     q: QProj,
     kv_a_proj_with_mqa: Arc<dyn QuantMethod>,
@@ -104,8 +150,7 @@ pub struct MlaAttention {
     o_proj: Arc<dyn QuantMethod>,
     // none for Kimi's MLA, whose rope part of the key carries no positions
     rotary_emb: Option<Arc<DeepSeekV2RotaryEmbedding>>,
-    indexer: Option<DsaIndexer>,
-    num_layers: usize,
+    dsa: Option<DsaLayer>,
     dims: MlaDims,
     q_head_dim: usize,
     paged_attn: Option<PagedAttention>,
@@ -166,7 +211,7 @@ impl LayerAttention for MlaAttention {
             (q_pe, k_pe) = rotary_emb.forward(&q_pe, &k_pe, positions)?;
         }
 
-        let dsa_step = if let Some(indexer) = &self.indexer {
+        let dsa_step = if let Some(DsaLayer::Full { indexer, .. }) = &self.dsa {
             let q_resid = q_resid
                 .as_ref()
                 .ok_or_else(|| inference_tensor::Error::msg("DSA indexer requires q_lora_rank"))?;
@@ -181,34 +226,19 @@ impl LayerAttention for MlaAttention {
         };
 
         let metadata = ctx.paged_layer(layer_idx);
-        let aux_metadata = self
-            .indexer
-            .as_ref()
-            .and_then(|_| ctx.paged_layer(self.num_layers + layer_idx));
+        let aux_metadata = match &self.dsa {
+            Some(DsaLayer::Full { aux_layer_idx, .. }) => ctx.paged_layer(*aux_layer_idx),
+            _ => None,
+        };
 
-        // Paged DSA: always persist the indexer keys in the auxiliary paged layer, then either
-        // fall through to the dense fast path (when every sequence fits inside index_topk) or
-        // run gathered sparse attention over only the top-k keys.
+        // Paged DSA: full layers persist indexer keys and select top-k (sharing with subsequent
+        // shared layers); shared layers reuse the preceding full layer's selection.
         if let (
-            Some(indexer),
-            Some(step),
+            Some(dsa_layer),
             Some(paged_attn),
             Some(((key_cache, value_cache), input_metadata)),
-            Some(((aux_key_cache, aux_value_cache), _)),
-        ) = (
-            &self.indexer,
-            &dsa_step,
-            &self.paged_attn,
-            &metadata,
-            &aux_metadata,
-        ) {
-            indexer.write_paged_keys(
-                &step.k,
-                aux_key_cache,
-                aux_value_cache,
-                paged_attn,
-                input_metadata,
-            )?;
+        ) = (&self.dsa, &self.paged_attn, &metadata)
+        {
             let batch = DsaIndexer::paged_batch_layout(
                 bs,
                 seq_len,
@@ -216,19 +246,63 @@ impl LayerAttention for MlaAttention {
                 xs.device(),
                 input_metadata,
             )?;
-            if batch.max_total_len() > indexer.cfg().index_topk {
+            let selected_topk = match dsa_layer {
+                DsaLayer::Full {
+                    indexer, shared, ..
+                } => {
+                    if let (Some(step), Some(((aux_key_cache, aux_value_cache), _))) =
+                        (&dsa_step, &aux_metadata)
+                    {
+                        indexer.write_paged_keys(
+                            &step.k,
+                            aux_key_cache,
+                            aux_value_cache,
+                            paged_attn,
+                            input_metadata,
+                        )?;
+                        if batch.max_total_len() > indexer.cfg().index_topk {
+                            let topk = indexer.select_topk_paged(
+                                step,
+                                aux_key_cache,
+                                aux_value_cache,
+                                &batch,
+                            )?;
+                            if let Some(shared) = shared {
+                                shared.set(DsaSharedSelection::PagedTopk(topk.clone()));
+                            }
+                            Some(topk)
+                        } else {
+                            if let Some(shared) = shared {
+                                shared.set(DsaSharedSelection::Dense);
+                            }
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                DsaLayer::Shared { shared } => match shared.get()? {
+                    DsaSharedSelection::Dense => None,
+                    DsaSharedSelection::PagedTopk(topk) => Some(topk),
+                    DsaSharedSelection::AdditiveMask(_) => {
+                        inference_tensor::bail!(
+                            "shared DSA layer expected paged top-k indices, found additive mask"
+                        )
+                    }
+                },
+            };
+
+            if let Some(topk_per_seq) = selected_topk {
                 let use_mla_cache = should_use_mla_cache(true, q_nope.device(), &self.kv_b_proj);
                 let attn_out = if use_mla_cache {
-                    indexer.sparse_mla_paged_forward(
+                    sparse_mla_paged_attend(
                         &q_nope,
                         &q_pe,
                         &ckv,
                         &k_pe,
-                        step,
+                        &topk_per_seq,
                         key_cache,
                         value_cache,
-                        aux_key_cache,
-                        aux_value_cache,
                         input_metadata,
                         &batch,
                         &self.mla_weights,
@@ -260,15 +334,13 @@ impl LayerAttention for MlaAttention {
                             inference_tensor::Error::msg("DSA KV write missing slot_mapping")
                         })?;
                     paged_attn.write_rows(&k, &v_padded, key_cache, value_cache, slots)?;
-                    indexer.sparse_standard_paged_forward(
+                    sparse_standard_paged_attend(
                         &q,
                         &k,
                         &v,
-                        step,
+                        &topk_per_seq,
                         key_cache,
                         value_cache,
-                        aux_key_cache,
-                        aux_value_cache,
                         &batch,
                         self.dims.v_head_dim,
                         self.sdpa_params.softmax_scale,
@@ -401,10 +473,38 @@ impl LayerAttention for MlaAttention {
                         None => {
                             // If we don't have metadata, we are most likely generating an imatrix so we don't want to populate that.
                             // Generating the dummy metadata with the assumption that we are not generating text (only processing prompts).
-                            let sparse_mask = match (&self.indexer, &dsa_step) {
-                                (Some(indexer), Some(step)) => {
-                                    indexer.uncached_mask(step, q.dtype())?
+                            let sparse_mask = match (&self.dsa, &dsa_step) {
+                                (
+                                    Some(DsaLayer::Full {
+                                        indexer, shared, ..
+                                    }),
+                                    Some(step),
+                                ) => {
+                                    let mask = indexer.uncached_mask(step, q.dtype())?;
+                                    if let Some(shared) = shared {
+                                        shared.set(match &mask {
+                                            Some(m) => DsaSharedSelection::AdditiveMask(m.clone()),
+                                            None => DsaSharedSelection::Dense,
+                                        });
+                                    }
+                                    mask
                                 }
+                                (Some(DsaLayer::Shared { shared }), _) => match shared.get()? {
+                                    DsaSharedSelection::Dense => None,
+                                    DsaSharedSelection::AdditiveMask(m) => {
+                                        let m = if m.device().same_device(q.device()) {
+                                            m
+                                        } else {
+                                            m.to_device(q.device())?
+                                        };
+                                        Some(m.to_dtype(q.dtype())?)
+                                    }
+                                    DsaSharedSelection::PagedTopk(_) => {
+                                        inference_tensor::bail!(
+                                            "shared DSA layer expected additive mask, found paged top-k"
+                                        )
+                                    }
+                                },
                                 _ => None,
                             };
                             if let Some(mask) = sparse_mask {
@@ -446,10 +546,39 @@ impl LayerAttention for MlaAttention {
                     },
                     None => {
                         let prev_len = kv_cache.current_seq_len();
-                        let sparse_mask = match (&self.indexer, &dsa_step) {
-                            (Some(indexer), Some(step)) => {
-                                indexer.update_non_paged_and_mask(step, prev_len, q.dtype())?
+                        let sparse_mask = match (&self.dsa, &dsa_step) {
+                            (
+                                Some(DsaLayer::Full {
+                                    indexer, shared, ..
+                                }),
+                                Some(step),
+                            ) => {
+                                let mask =
+                                    indexer.update_non_paged_and_mask(step, prev_len, q.dtype())?;
+                                if let Some(shared) = shared {
+                                    shared.set(match &mask {
+                                        Some(m) => DsaSharedSelection::AdditiveMask(m.clone()),
+                                        None => DsaSharedSelection::Dense,
+                                    });
+                                }
+                                mask
                             }
+                            (Some(DsaLayer::Shared { shared }), _) => match shared.get()? {
+                                DsaSharedSelection::Dense => None,
+                                DsaSharedSelection::AdditiveMask(m) => {
+                                    let m = if m.device().same_device(q.device()) {
+                                        m
+                                    } else {
+                                        m.to_device(q.device())?
+                                    };
+                                    Some(m.to_dtype(q.dtype())?)
+                                }
+                                DsaSharedSelection::PagedTopk(_) => {
+                                    inference_tensor::bail!(
+                                        "shared DSA layer expected additive mask, found paged top-k"
+                                    )
+                                }
+                            },
                             _ => None,
                         };
                         (k, v) = kv_cache.append(&k, &v)?;
@@ -486,7 +615,7 @@ impl LayerAttention for MlaAttention {
     }
 
     fn supports_packed_prefill(&self) -> bool {
-        self.indexer.is_none()
+        self.dsa.is_none()
     }
 
     fn add_residual(&self, uvb: &UnVarBuilder) {
@@ -494,7 +623,7 @@ impl LayerAttention for MlaAttention {
         if let QProj::Lora { norm, .. } = &self.q {
             uvb.pp("q_a_layernorm").add(norm);
         }
-        if let Some(indexer) = &self.indexer {
+        if let Some(DsaLayer::Full { indexer, .. }) = &self.dsa {
             indexer.add_residual(&uvb.pp("indexer"));
         }
     }
@@ -516,7 +645,7 @@ impl LayerAttention for MlaAttention {
             uvb.pp("v_b_proj").add(value);
         }
         uvb.pp("o_proj").add(&self.o_proj);
-        if let Some(indexer) = &self.indexer {
+        if let Some(DsaLayer::Full { indexer, .. }) = &self.dsa {
             indexer.add_projections(&uvb.pp("indexer"));
         }
     }
@@ -566,9 +695,9 @@ impl FamilyAttention for MlaAttention {
     fn auxiliary_paged_layers(
         cfg: &FamilyConfig<MlaConfig>,
     ) -> Option<crate::paged_attention::AuxiliaryPagedLayers> {
-        cfg.attn
-            .dsa
-            .map(|dsa| dsa.auxiliary_paged_layers(cfg.num_hidden_layers))
+        let dsa = cfg.attn.dsa?;
+        let full_count = cfg.attn.dsa_full_layer_count(cfg.num_hidden_layers);
+        (full_count > 0).then(|| dsa.auxiliary_paged_layers(full_count))
     }
 }
 
@@ -586,8 +715,10 @@ impl MlaAttention {
             layer_idx,
             loading_isq,
             comm,
+            dsa_shared,
         } = *ctx;
         let mla = &cfg.attn;
+        let qk_norm_eps = mla.qk_norm_eps.unwrap_or(cfg.rms_norm_eps);
         let q_head_dim = mla.q_head_dim();
         let q = match mla.q_lora_rank {
             Some(lora_rank) => {
@@ -600,7 +731,7 @@ impl MlaAttention {
                 )?;
                 let norm = RmsNorm::new(
                     lora_rank,
-                    cfg.rms_norm_eps,
+                    qk_norm_eps,
                     mapper.set_device(layer_idx, vb.pp("q_a_layernorm"), false),
                 )?;
                 let b = ColumnParallelLayer::new(
@@ -632,7 +763,7 @@ impl MlaAttention {
         )?;
         let kv_a_layernorm = RmsNorm::new(
             mla.kv_lora_rank,
-            cfg.rms_norm_eps,
+            qk_norm_eps,
             mapper.set_device(layer_idx, vb.pp("kv_a_layernorm"), false),
         )?;
         let layer_device = mapper.device_for(layer_idx, false).unwrap_or(vb.device());
@@ -697,24 +828,39 @@ impl MlaAttention {
             mapper.set_device(layer_idx, vb.pp("o_proj"), loading_isq),
         )?;
 
-        let indexer = match mla.dsa {
+        let dsa = match mla.dsa {
             Some(dsa) => {
-                let q_lora_rank = mla.q_lora_rank.ok_or_else(|| {
-                    inference_tensor::Error::msg(format!(
-                        "{}: DSA indexer requires q_lora_rank",
-                        mla.label
-                    ))
-                })?;
-                let vb_idx = vb.pp("indexer");
-                Some(DsaIndexer::load(
-                    cfg.hidden_size,
-                    q_lora_rank,
-                    cfg.max_position_embeddings,
-                    dsa,
-                    &cfg.quantization_config,
-                    mapper.set_device(layer_idx, vb_idx.clone(), loading_isq),
-                    mapper.set_device(layer_idx, vb_idx, false),
-                )?)
+                if let Some(aux_offset) = mla.dsa_aux_offset(layer_idx) {
+                    let q_lora_rank = mla.q_lora_rank.ok_or_else(|| {
+                        inference_tensor::Error::msg(format!(
+                            "{}: DSA indexer requires q_lora_rank",
+                            mla.label
+                        ))
+                    })?;
+                    let vb_idx = vb.pp("indexer");
+                    let indexer = DsaIndexer::load(
+                        cfg.hidden_size,
+                        q_lora_rank,
+                        cfg.max_position_embeddings,
+                        dsa,
+                        &cfg.quantization_config,
+                        mapper.set_device(layer_idx, vb_idx.clone(), loading_isq),
+                        mapper.set_device(layer_idx, vb_idx, false),
+                    )?;
+                    Some(DsaLayer::Full {
+                        indexer: Box::new(indexer),
+                        aux_layer_idx: cfg.num_hidden_layers + aux_offset,
+                        shared: dsa_shared.cloned(),
+                    })
+                } else {
+                    let shared = dsa_shared.cloned().ok_or_else(|| {
+                        inference_tensor::Error::msg(format!(
+                            "{}: shared DSA layer {layer_idx} has no shared state",
+                            mla.label
+                        ))
+                    })?;
+                    Some(DsaLayer::Shared { shared })
+                }
             }
             None => None,
         };
@@ -731,8 +877,7 @@ impl MlaAttention {
             kv_b_proj,
             o_proj,
             rotary_emb,
-            indexer,
-            num_layers: cfg.num_hidden_layers,
+            dsa,
             dims: MlaDims {
                 kv_lora_rank: mla.kv_lora_rank,
                 qk_nope_head_dim: mla.qk_nope_head_dim,

@@ -83,6 +83,23 @@ const GLM4_MOE_LITE_DEFAULTS: &[(&str, DefaultValue)] = &[
     ("v_head_dim", DefaultValue::Count(256)),
 ];
 
+const GLM_DSA_DEFAULTS: &[(&str, DefaultValue)] = &[
+    ("n_group", DefaultValue::Count(1)),
+    ("topk_group", DefaultValue::Count(1)),
+    ("num_experts_per_tok", DefaultValue::Count(8)),
+    ("routed_scaling_factor", DefaultValue::Float(2.5)),
+    ("first_k_dense_replace", DefaultValue::Count(3)),
+    ("n_shared_experts", DefaultValue::Count(1)),
+    ("kv_lora_rank", DefaultValue::Count(512)),
+    ("qk_nope_head_dim", DefaultValue::Count(192)),
+    ("qk_rope_head_dim", DefaultValue::Count(64)),
+    ("v_head_dim", DefaultValue::Count(256)),
+    ("head_dim", DefaultValue::Count(64)),
+    ("index_n_heads", DefaultValue::Count(32)),
+    ("index_head_dim", DefaultValue::Count(128)),
+    ("index_topk", DefaultValue::Count(2048)),
+];
+
 const KIMI_LINEAR_DEFAULTS: &[(&str, DefaultValue)] = &[("topk_group", DefaultValue::Count(1))];
 
 const HUNYUAN_MOE_DEFAULTS: &[(&str, DefaultValue)] =
@@ -215,6 +232,7 @@ pub(super) enum DeepseekFamily {
     DeepSeek32,
     DeepSeek2Ocr,
     Glm4MoeLite,
+    GlmDsa,
     KimiLinear,
     HunYuanDense,
     HunYuanMoe,
@@ -226,6 +244,7 @@ impl DeepseekFamily {
             Self::DeepSeek2 | Self::Glm4MoeLite => "deepseek2",
             Self::DeepSeek32 => "deepseek32",
             Self::DeepSeek2Ocr => "deepseek2-ocr",
+            Self::GlmDsa => "glm-dsa",
             Self::KimiLinear => "kimi-linear",
             Self::HunYuanDense => "hunyuan-dense",
             Self::HunYuanMoe => "hunyuan-moe",
@@ -263,21 +282,29 @@ pub(super) fn convert(
 
     if matches!(
         family,
-        DeepseekFamily::DeepSeek2 | DeepseekFamily::DeepSeek32 | DeepseekFamily::Glm4MoeLite
+        DeepseekFamily::DeepSeek2
+            | DeepseekFamily::DeepSeek32
+            | DeepseekFamily::Glm4MoeLite
+            | DeepseekFamily::GlmDsa
     ) && let Json::Object(map) = &mut config
     {
         map.insert("num_key_value_heads".to_string(), Json::from(1));
+        let default_eps = if matches!(family, DeepseekFamily::GlmDsa) {
+            1e-5
+        } else {
+            1e-6
+        };
         map.entry("rms_norm_eps".to_string())
-            .or_insert_with(|| Json::from(1e-6));
+            .or_insert_with(|| Json::from(default_eps));
         if matches!(
             family,
-            DeepseekFamily::DeepSeek32 | DeepseekFamily::Glm4MoeLite
+            DeepseekFamily::DeepSeek32 | DeepseekFamily::Glm4MoeLite | DeepseekFamily::GlmDsa
         ) || model_type == "deepseek_v3"
         {
             map.entry("norm_topk_prob".to_string())
                 .or_insert_with(|| Json::from(true));
         }
-        if matches!(family, DeepseekFamily::DeepSeek32) {
+        if matches!(family, DeepseekFamily::DeepSeek32 | DeepseekFamily::GlmDsa) {
             map.entry("scoring_func".to_string())
                 .or_insert_with(|| Json::from("sigmoid"));
         }
@@ -313,6 +340,7 @@ pub(super) fn convert(
 
     let defaults = match family {
         DeepseekFamily::Glm4MoeLite => GLM4_MOE_LITE_DEFAULTS,
+        DeepseekFamily::GlmDsa => GLM_DSA_DEFAULTS,
         DeepseekFamily::DeepSeek32 => DEEPSEEK_V32_DEFAULTS,
         DeepseekFamily::DeepSeek2 => match model_type.as_str() {
             "deepseek_v3" => DEEPSEEK_V3_DEFAULTS,
@@ -331,6 +359,7 @@ pub(super) fn convert(
             | DeepseekFamily::DeepSeek32
             | DeepseekFamily::DeepSeek2Ocr
             | DeepseekFamily::Glm4MoeLite
+            | DeepseekFamily::GlmDsa
             | DeepseekFamily::KimiLinear
     ) && hp
         .find_count(&["num_key_value_heads", "n_kv_heads"])?
@@ -344,7 +373,9 @@ pub(super) fn convert(
         .find_count(&["n_layers", "num_hidden_layers", "n_layer", "num_layers"])?
         .context("config has no layer count")?;
     let n_nextn = match family {
-        DeepseekFamily::Glm4MoeLite => hp.find_count(&["num_nextn_predict_layers"])?.unwrap_or(0),
+        DeepseekFamily::Glm4MoeLite | DeepseekFamily::GlmDsa => {
+            hp.find_count(&["num_nextn_predict_layers"])?.unwrap_or(0)
+        }
         _ => 0,
     };
     let block_count = orig_blocks + n_nextn;
@@ -365,7 +396,8 @@ pub(super) fn convert(
         DeepseekFamily::DeepSeek2
         | DeepseekFamily::DeepSeek32
         | DeepseekFamily::DeepSeek2Ocr
-        | DeepseekFamily::Glm4MoeLite => {
+        | DeepseekFamily::Glm4MoeLite
+        | DeepseekFamily::GlmDsa => {
             let has_moe = hp.get("n_routed_experts").is_some_and(|v| !v.is_null());
             let first_k = match hp.find_count(&["first_k_dense_replace"])? {
                 Some(n) => n,
@@ -424,7 +456,7 @@ pub(super) fn convert(
             {
                 w.f32(key("rope.scaling.yarn_log_multiplier"), 0.1 * mscale);
             }
-            if matches!(family, DeepseekFamily::DeepSeek32) {
+            if matches!(family, DeepseekFamily::DeepSeek32 | DeepseekFamily::GlmDsa) {
                 w.u32(
                     key("attention.indexer.head_count"),
                     hp.count("index_n_heads")?,
@@ -435,7 +467,15 @@ pub(super) fn convert(
                 )?;
                 w.u32(key("attention.indexer.top_k"), hp.count("index_topk")?)?;
             }
-            if matches!(family, DeepseekFamily::Glm4MoeLite) && n_nextn > 0 {
+            if matches!(family, DeepseekFamily::GlmDsa)
+                && let Some(types) = hp.get("indexer_types").and_then(|v| v.as_array().cloned())
+            {
+                let full_flags: Vec<bool> =
+                    types.iter().map(|t| t.as_str() == Some("full")).collect();
+                w.bool_array(key("attention.indexer.types"), &full_flags);
+            }
+            if matches!(family, DeepseekFamily::Glm4MoeLite | DeepseekFamily::GlmDsa) && n_nextn > 0
+            {
                 w.u32(key("nextn_predict_layers"), n_nextn)?;
             }
         }
@@ -570,7 +610,7 @@ pub(super) fn convert(
 
     let vocab_size = hp.find_count(&["vocab_size"])?;
     match family {
-        DeepseekFamily::Glm4MoeLite => {
+        DeepseekFamily::Glm4MoeLite | DeepseekFamily::GlmDsa => {
             vocab::write_glm_vocab(
                 &checkpoint.dir,
                 vocab_size,
@@ -646,7 +686,8 @@ fn tensors(
         DeepseekFamily::DeepSeek2
         | DeepseekFamily::DeepSeek32
         | DeepseekFamily::DeepSeek2Ocr
-        | DeepseekFamily::Glm4MoeLite => hp.find_count(&["n_routed_experts"])?,
+        | DeepseekFamily::Glm4MoeLite
+        | DeepseekFamily::GlmDsa => hp.find_count(&["n_routed_experts"])?,
         DeepseekFamily::KimiLinear | DeepseekFamily::HunYuanMoe => {
             hp.find_count(&["num_local_experts", "num_experts"])?
         }
@@ -704,6 +745,7 @@ fn tensors(
                     | DeepseekFamily::DeepSeek32
                     | DeepseekFamily::DeepSeek2Ocr
                     | DeepseekFamily::Glm4MoeLite
+                    | DeepseekFamily::GlmDsa
                     | DeepseekFamily::KimiLinear
             ) && suffix.ends_with("kv_b_proj.weight")
             {
@@ -757,6 +799,7 @@ fn tensors(
                     | DeepseekFamily::DeepSeek32
                     | DeepseekFamily::DeepSeek2Ocr
                     | DeepseekFamily::Glm4MoeLite
+                    | DeepseekFamily::GlmDsa
             ) && matches!(
                 suffix,
                 "mlp.experts.gate_up_proj" | "mlp.experts.gate_up_proj.weight"
@@ -791,6 +834,7 @@ fn tensors(
                     | DeepseekFamily::DeepSeek32
                     | DeepseekFamily::DeepSeek2Ocr
                     | DeepseekFamily::Glm4MoeLite
+                    | DeepseekFamily::GlmDsa
             ) && matches!(
                 suffix,
                 "mlp.experts.down_proj" | "mlp.experts.down_proj.weight"
@@ -806,12 +850,13 @@ fn tensors(
                 continue;
             }
 
-            // Per-expert stacking for DeepSeek2, DeepSeek32, Glm4MoeLite, KimiLinear, and HunYuanMoe.
+            // Per-expert stacking for DeepSeek2, DeepSeek32, Glm4MoeLite, GlmDsa, KimiLinear, and HunYuanMoe.
             let expert_spec = match family {
                 DeepseekFamily::DeepSeek2
                 | DeepseekFamily::DeepSeek32
                 | DeepseekFamily::DeepSeek2Ocr
                 | DeepseekFamily::Glm4MoeLite
+                | DeepseekFamily::GlmDsa
                 | DeepseekFamily::HunYuanMoe
                     if suffix.starts_with("mlp.experts.") =>
                 {

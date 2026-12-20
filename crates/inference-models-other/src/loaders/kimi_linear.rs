@@ -38,6 +38,7 @@ fn spec(cfg: &Config) -> FamilyLoaderSpec {
             v_head_dim: cfg.v_head_dim,
             attention_bias: false,
             dsa: None,
+            dsa_full_layers: Vec::new(),
         },
         moe: Some(MoeSizing {
             n_routed_experts: cfg.num_experts,
@@ -127,7 +128,7 @@ impl DeviceMappedModelLoader for KimiLinearLoader {
         let cfg = Config::from_json(config)?;
         let spec = spec(&cfg);
         let (mla, kda) = (
-            spec.attention_elems(weight_pack_factor),
+            spec.attention_elems(0, weight_pack_factor),
             kda_elems(&cfg, weight_pack_factor),
         );
         Ok((0..cfg.num_hidden_layers)

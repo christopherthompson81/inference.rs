@@ -247,7 +247,9 @@ impl DeepSeekConfig {
                 softmax_scale: mla_softmax_scale(self.q_head_dim(), rope_scaling.as_ref()),
                 rope_theta: self.effective_rope_theta(),
                 rope_scaling,
+                qk_norm_eps: None,
                 dsa: self.effective_dsa(version),
+                dsa_full_layers: Vec::new(),
                 label: "DeepSeek",
             },
         }

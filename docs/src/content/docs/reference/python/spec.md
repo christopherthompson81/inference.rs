@@ -704,6 +704,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.GLM4` | `'glm4'` |
 | `NormalLoaderType.GLM4MOELITE` | `'glm4moelite'` |
 | `NormalLoaderType.GLM4MOE` | `'glm4moe'` |
+| `NormalLoaderType.GLM_MOE_DSA` | `'glm_moe_dsa'` |
 | `NormalLoaderType.QWEN3MOE` | `'qwen3moe'` |
 | `NormalLoaderType.SMOLLM3` | `'smollm3'` |
 | `NormalLoaderType.GRANITEMOEHYBRID` | `'granitemoehybrid'` |
