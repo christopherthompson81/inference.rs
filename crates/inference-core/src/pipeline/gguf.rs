@@ -33,7 +33,7 @@ use crate::gguf::{
 };
 use crate::pipeline::LoadOptions;
 use crate::pipeline::chat_template::GenerationConfig;
-use crate::pipeline::hf::{build_api, get_file, list_repo_files};
+use crate::pipeline::hf::{build_api, get_file, hf_api_error, list_repo_files, try_get_file};
 use crate::pipeline::loaders::{
     MultimodalLoaderTypeExt, NormalLoaderTypeExt, stamp_qk_rope_layout,
 };
@@ -252,7 +252,25 @@ impl GGUFSpecificConfig {
 struct NativeMultimodalLoadArgs<'a> {
     paths: &'a dyn ModelPaths,
     mmproj_paths: &'a [PathBuf],
+    token_source: Option<&'a TokenSource>,
+    revision: Option<&'a str>,
     options: LoadOptions<'a>,
+}
+
+fn missing_multimodal_config_error(
+    architecture: &str,
+    tok_model_id: Option<&str>,
+) -> anyhow::Error {
+    match tok_model_id {
+        Some(tok_model_id) => anyhow::anyhow!(
+            "multimodal GGUF architecture `{architecture}` requires its original `config.json`, \
+             but none was found in `{tok_model_id}`"
+        ),
+        None => anyhow::anyhow!(
+            "multimodal GGUF architecture `{architecture}` requires its original `config.json`; \
+             pass `--tok-model-id <original-model-id>`"
+        ),
+    }
 }
 
 // a `.jinja` file is a template; a `tokenizer_config.json` holds one only under `chat_template`
@@ -1198,6 +1216,8 @@ impl GGUFLoader {
             return self.load_native_multimodal(NativeMultimodalLoadArgs {
                 paths,
                 mmproj_paths: &[],
+                token_source: None,
+                revision: None,
                 options,
             });
         }
@@ -1574,6 +1594,8 @@ impl GGUFLoader {
         let NativeMultimodalLoadArgs {
             paths,
             mmproj_paths,
+            token_source,
+            revision,
             options,
         } = args;
         if !matches!(self.kind, ModelKind::GgufQuantized { .. }) && self.dynamic_lora.is_none() {
@@ -1636,10 +1658,39 @@ impl GGUFLoader {
             )?)
         } else if let Some(config) = synthesized_config {
             config
+        } else if let Some(tok_model_id) = self.model_id.as_deref() {
+            if let Some(token_source) = token_source {
+                // If listing fell back to a partial local cache without `config.json`, try fetching directly so
+                // any network/HF error surfaces instead of falsely reporting the file absent.
+                let revision = revision.unwrap_or("main");
+                let api = build_api(token_source, !options.silent)?.repo(Repo::with_revision(
+                    tok_model_id.to_string(),
+                    RepoType::Model,
+                    revision.to_string(),
+                ));
+                let tok_path = Path::new(tok_model_id);
+                match try_get_file(&api, tok_path, "config.json", revision) {
+                    Ok(Some(path)) => {
+                        inference_nn::loaders::encode_non_finite_floats(&fs::read_to_string(path)?)
+                    }
+                    Ok(None) => {
+                        return Err(missing_multimodal_config_error(
+                            &architecture,
+                            Some(tok_model_id),
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(hf_api_error(tok_path, Some("config.json"), revision, &err));
+                    }
+                }
+            } else {
+                return Err(missing_multimodal_config_error(
+                    &architecture,
+                    Some(tok_model_id),
+                ));
+            }
         } else {
-            bail!(
-                "multimodal GGUF architecture `{architecture}` requires its original `config.json`; pass `--tok-model-id <original-model-id>`"
-            );
+            return Err(missing_multimodal_config_error(&architecture, None));
         };
         let config =
             if is_text_only_multimodal_architecture(&architecture) && mmproj_paths.is_empty() {
@@ -1991,6 +2042,8 @@ impl Loader for GGUFLoader {
             return self.load_native_multimodal(NativeMultimodalLoadArgs {
                 paths,
                 mmproj_paths: &mmproj_paths,
+                token_source: Some(&token_source),
+                revision: Some(&revision),
                 options,
             });
         }
@@ -2092,9 +2145,10 @@ pub fn gguf_tensor_names(
 #[cfg(test)]
 mod tests {
     use super::{
-        GGUFSpecificConfig, GgufTokenizerConversion, TokenizerFallback, preferred_hf_config,
-        prepare_native_multimodal_config, requires_multimodal_projector,
-        resolve_tokenizer_candidate, template_file_has_chat_template,
+        GGUFSpecificConfig, GgufTokenizerConversion, TokenizerFallback,
+        missing_multimodal_config_error, preferred_hf_config, prepare_native_multimodal_config,
+        requires_multimodal_projector, resolve_tokenizer_candidate,
+        template_file_has_chat_template,
     };
     use crate::{MultimodalLoaderType, gdn::GDN_V_HEAD_LAYOUT_CONFIG_KEY};
     use std::path::{Path, PathBuf};
@@ -2297,5 +2351,19 @@ mod tests {
             Some(PathBuf::from("matformer.csv"))
         );
         assert_eq!(config.matformer_slice_name.as_deref(), Some("small"));
+    }
+
+    #[test]
+    fn missing_multimodal_config_error_does_not_suggest_tok_model_id_when_already_passed() {
+        let with_id = missing_multimodal_config_error(
+            "muse-glimmer",
+            Some("meta-models/Muse-Glimmer-1.5-30B"),
+        )
+        .to_string();
+        assert!(with_id.contains("meta-models/Muse-Glimmer-1.5-30B"));
+        assert!(!with_id.contains("--tok-model-id"));
+
+        let without_id = missing_multimodal_config_error("muse-glimmer", None).to_string();
+        assert!(without_id.contains("--tok-model-id"));
     }
 }

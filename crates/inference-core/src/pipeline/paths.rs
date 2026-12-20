@@ -549,6 +549,26 @@ impl<'a> RepoFiles<'a> {
         revision: Option<String>,
         silent: bool,
     ) -> Result<Self> {
+        Self::open_inner(model_id, token_source, revision, silent, false)
+    }
+
+    /// Opens a repository whose listing must succeed (or fall back to a local cache snapshot).
+    pub fn open_strict(
+        model_id: &'a str,
+        token_source: &TokenSource,
+        revision: Option<String>,
+        silent: bool,
+    ) -> Result<Self> {
+        Self::open_inner(model_id, token_source, revision, silent, true)
+    }
+
+    fn open_inner(
+        model_id: &'a str,
+        token_source: &TokenSource,
+        revision: Option<String>,
+        silent: bool,
+        should_error: bool,
+    ) -> Result<Self> {
         let revision = revision.unwrap_or_else(|| "main".to_string());
         let api = build_api(token_source, !silent)?.repo(Repo::with_revision(
             model_id.to_string(),
@@ -556,7 +576,7 @@ impl<'a> RepoFiles<'a> {
             revision.clone(),
         ));
         let model_id = Path::new(model_id);
-        let listed = super::hf::list_repo_files(&api, model_id, false, &revision)?;
+        let listed = super::hf::list_repo_files(&api, model_id, should_error, &revision)?;
         Ok(Self {
             api,
             model_id,
@@ -915,12 +935,22 @@ pub(crate) fn get_paths_gguf(
     lora_adapters: Option<&[LoraAdapterSpec]>,
 ) -> Result<crate::pipeline::LocalModelPaths<PathBuf>> {
     let this_model_id = request.model_id.unwrap_or(request.quantized_model_id);
-    let repo = RepoFiles::open(
-        this_model_id,
-        request.token_source,
-        request.revision,
-        request.silent,
-    )?;
+    // An explicit `--tok-model-id` must surface a failed HF listing when uncached rather than returning empty paths.
+    let repo = if request.model_id.is_some() {
+        RepoFiles::open_strict(
+            this_model_id,
+            request.token_source,
+            request.revision,
+            request.silent,
+        )?
+    } else {
+        RepoFiles::open(
+            this_model_id,
+            request.token_source,
+            request.revision,
+            request.silent,
+        )?
+    };
     let template_filename = match request.chat_template {
         Some(path) if path.ends_with(".json") || path.ends_with(".jinja") => {
             debug!("Using chat template file at `{path}`");
