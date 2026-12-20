@@ -1857,11 +1857,19 @@ impl MambaLayer {
         };
         let y = if x.device().is_cuda() {
             crate::cuda::ssm::selective_scan_cuda(scan, &mut ssm_state, pool_slots)?
-        } else if let Some(slots) = pool_slots.filter(|_| {
-            x.device().is_vulkan()
-                && self.ssm_state_size <= inference_tensor::vulkan::SCAN_STEP_MAX_STATE
-                && self.selection.is_none()
-        }) {
+        } else if x.device().is_vulkan()
+            && self.ssm_state_size <= inference_tensor::vulkan::SCAN_STEP_MAX_STATE
+        {
+            let slots = match pool_slots {
+                Some(slots) => slots
+                    .to_device(x.device())?
+                    .to_dtype(inference_tensor::DType::U32)?,
+                None => {
+                    // the kernel advances the state in place, and a gathered state may share a snapshot's storage
+                    ssm_state = ssm_state.force_contiguous()?;
+                    self.identity_slots(batch_size, x.device())?
+                }
+            };
             inference_tensor::vulkan::ssm_scan_step(&inference_tensor::vulkan::ScanStep {
                 x: &x.contiguous()?,
                 dt: &dt.contiguous()?,
@@ -1872,9 +1880,7 @@ impl MambaLayer {
                 dt_bias: scan.dt_bias,
                 dt_range: [scan.dt_min, scan.dt_max],
                 pool: &ssm_state,
-                slots: &slots
-                    .to_device(x.device())?
-                    .to_dtype(inference_tensor::DType::U32)?,
+                slots: &slots,
             })?
         } else if let Some(slots) = pool_slots {
             crate::ops::selective_scan_cpu_slots(scan, &ssm_state, &slots.to_vec1::<u32>()?)?
@@ -2156,7 +2162,6 @@ impl MambaLayer {
             y.reshape((batch_size, seq_len, self.intermediate_size))
         } else if hidden_states.device().is_vulkan()
             && self.ssm_state_size <= inference_tensor::vulkan::SCAN_STEP_MAX_STATE
-            && self.selection.is_none()
         {
             // the kernel advances the state in place, and a gathered state may share a snapshot's storage
             let ssm_state = cache

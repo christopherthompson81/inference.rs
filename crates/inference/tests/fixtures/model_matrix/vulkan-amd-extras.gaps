@@ -26,10 +26,8 @@ control_vector_llama bf16 widened:convert_bf16
 control_vector_llama f16 widened:convert_f16,widen_f16
 mamba2 bf16 widened:convert_bf16
 mamba2 f16 widened:convert_f16,convert_half_f16,widen_f16
-falcon_mamba f32 cpu:selective-scan-cpu-slots
 falcon_mamba bf16 widened:convert_bf16
 falcon_mamba f16 widened:convert_f16,convert_half_f16,widen_f16
-jamba f32 cpu:selective-scan-cpu-slots
 jamba bf16 widened:convert_bf16
 jamba f16 widened:convert_f16,convert_half_f16,widen_f16
 granite_moe bf16 widened:convert_bf16

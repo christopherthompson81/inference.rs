@@ -32,6 +32,7 @@ layout(push_constant) uniform PushConstants {
     uint b_off;
     uint c_off;
     uint seq;
+    uint a_per_state;
 } pc;
 
 const uint PAD_SLOT = 0x7fffffffu;
