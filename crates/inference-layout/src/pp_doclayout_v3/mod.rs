@@ -16,6 +16,7 @@ use inference_tensor::{DType, Device, Result, Tensor};
 use rayon::prelude::*;
 
 pub use config::{LABELS, PPDocLayoutV3Config, PPDocLayoutV3PreprocessorConfig};
+pub use decoder::ms_deform_attn_for_device;
 pub use model::{Intermediates, PPDocLayoutV3, RawOutputs};
 pub use postprocess::{LayoutDetection, PostprocessArgs};
 pub use preprocess::Preprocessor;

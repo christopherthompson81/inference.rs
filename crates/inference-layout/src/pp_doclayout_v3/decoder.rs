@@ -107,6 +107,25 @@ impl MsDeformAttn {
     }
 }
 
+/// Multi-scale deformable attention across all backends: uses the fused CPU/CUDA kernel when available, otherwise the
+/// generic tensor-op sampler.
+pub fn ms_deform_attn_for_device(
+    value: &Tensor,
+    loc: &Tensor,
+    attn: &Tensor,
+    shapes: &[(usize, usize)],
+) -> Result<Tensor> {
+    let dev = value.device();
+    if crate::has_kernels(dev) {
+        return crate::msda::ms_deform_attn(value, loc, attn, shapes);
+    }
+    let (b, _, h, _) = value.dims4()?;
+    let geom = LevelGeom::new(shapes.to_vec());
+    let bh: Vec<u32> = (0..(b * h) as u32).map(|k| k * geom.total as u32).collect();
+    let bh_offset = Tensor::from_vec(bh, (b * h, 1), dev)?;
+    sample_ops(value, loc, attn, &geom, &bh_offset)
+}
+
 /// Tensor-op sampler for backends without the fused kernel.
 fn sample_ops(
     value: &Tensor,

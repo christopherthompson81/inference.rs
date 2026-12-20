@@ -748,6 +748,40 @@ fn gptoss_expert_cases() -> Vec<Case> {
         .collect()
 }
 
+fn pth_cases() -> Vec<Case> {
+    let raw = host(spread(OUT * COLS, WEIGHT_SEED), &[OUT, COLS]).expect("pth weight");
+    let file = Arc::new(NamedTempFile::new().expect("temp pth file"));
+    {
+        let out = std::fs::File::create(file.path()).expect("create pth file");
+        inference_tensor::pickle::write_pth(out, &[("weight", &raw)]).expect("write pth");
+    }
+    ROWS.into_iter()
+        .map(|rows| {
+            let file = Arc::clone(&file);
+            let raw = raw.clone();
+            Case::new(format!("pth_f32_{rows}_rows"), move |i| {
+                let x = i.x(&[rows, COLS], ACTIVATION_SEED)?;
+                if i.is_reference() {
+                    return x.matmul(&raw.t()?);
+                }
+                let pth = inference_tensor::pickle::PthTensors::new(file.path(), None)?;
+                let w = pth
+                    .get("weight")?
+                    .ok_or_else(|| inference_tensor::Error::Msg("missing pth weight".into()))?
+                    .to_dtype(i.dtype())?
+                    .to_device(i.device())?;
+                x.matmul(&w.t()?)
+            })
+        })
+        .collect()
+}
+
 pub(super) fn loader_cases() -> Vec<Case> {
-    [checkpoint_cases(), isq_cases(), gptoss_expert_cases()].concat()
+    [
+        checkpoint_cases(),
+        isq_cases(),
+        gptoss_expert_cases(),
+        pth_cases(),
+    ]
+    .concat()
 }

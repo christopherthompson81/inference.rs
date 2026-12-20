@@ -1401,3 +1401,25 @@ Non-bug `off` rows verified by measurement:
   Vulkan vs 2.8e-1 CPU): 2.2-2.6x CPU baseline on random weights (just past the 2.0x factor).
 - `pp_doclayout_v3` Vulkan F32 (3.2e-2 vs CUDA 5.2e-7): `matmul_f32_cm64` f16 rounding perturbs near-tied random
   encoder top-K query selection (`pp_doclayout_v4` dropped `off` once aligned by `query_sources`).
+
+## Run 54 - 2026-12-20 05:25
+
+#1304 closing sweep: added the remaining standalone attention op cases, `.pth` loader cases, and standalone `msda`
+case, plus filed #1474 for CUDA-only 3D Gaussian splatting (`gsplat` / `splatting::train`).
+
+Cases added:
+- `inference-nn/src/op_matrix/attention.rs`: `attn_f32_values_d128_g1` (large-value `f32_values: true` flash attention
+  on CUDA 16-bit, F32 SDPA fallback off CUDA 16-bit), `attn_qsa_scores_d64` (split-key QSA indexer scores),
+  `attn_qsa_select_cells` (QSA cell selection over distinct F32 scores), and `attn_rel_pos_d64` (Parakeet relative-
+  position attention, `vulkan::rel_pos_attn` on Vulkan vs composite `rel_shift` + softmax on CPU/CUDA).
+- `inference-nn/src/op_matrix/loaders.rs`: `pth_f32_{1,8,70}_rows` (writes a `.pth` archive via `pickle::write_pth`
+  and loads via `PthTensors::new` onto each backend).
+- `inference/tests/integration/model_matrix/layout.rs`: standalone `msda` (via `pp_doclayout_v3::ms_deform_attn_for_device`).
+
+Results:
+- CPU and CUDA: 0 gaps on all 4 new attention cases and all 3 `.pth` loader cases; `msda` native in F32, errors in
+  BF16/F16 (F32-only custom op).
+- Vulkan: 0 errors, 0 off, 0 host round trips on all 4 new attention cases and all 3 `.pth` loader cases
+  (`attn_qsa_select_cells` and `pth_f32_*_rows` 100% native even in 16-bit; the others widen 16-bit to F32).
+  Standalone `msda` matches CPU accurately in F32 (0 off, confirming `pp_doclayout_v3` F32 `off` is query-order tie
+  perturbation) while isolating `cpu:mul` (`U8`, #1473).

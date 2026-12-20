@@ -242,8 +242,183 @@ pub(super) fn attention_cases() -> Vec<Case> {
             shape(64, 1, 2 * BLOCK, 2 * BLOCK, Mask::Blocks),
         ),
     ]);
-    shapes
+    let mut out: Vec<Case> = shapes
         .into_iter()
         .map(|(name, s)| Case::new(name, move |i| run(&s, i)).with_tolerance(ATTENTION_TOLERANCE))
-        .collect()
+        .collect();
+    out.push(f32_values_case());
+    out.push(qsa_scores_case());
+    out.push(qsa_select_cells_case());
+    out.push(rel_pos_case());
+    out
+}
+
+const F32_VALUES_HEAD_DIM: usize = 128;
+const F32_VALUES_SEQ: usize = 64;
+const F32_VALUES_SCALE_V: f64 = 64.0;
+
+fn f32_values_case() -> Case {
+    Case::new("attn_f32_values_d128_g1", |i| {
+        let s = shape(
+            F32_VALUES_HEAD_DIM,
+            1,
+            F32_VALUES_SEQ,
+            F32_VALUES_SEQ,
+            Mask::Bidirectional,
+        );
+        let q = (i.x(&[1, HEADS, F32_VALUES_SEQ, F32_VALUES_HEAD_DIM], Q_SEED)? * SHARPEN)?;
+        let k = (i.x(&[1, HEADS, F32_VALUES_SEQ, F32_VALUES_HEAD_DIM], K_SEED)? * SHARPEN)?;
+        let v =
+            (i.x(&[1, HEADS, F32_VALUES_SEQ, F32_VALUES_HEAD_DIM], V_SEED)? * F32_VALUES_SCALE_V)?;
+        if i.is_reference() {
+            return reference(&s, &q, &k, &v, None);
+        }
+        #[cfg(feature = "cuda")]
+        if q.device().is_cuda() && q.dtype() != DType::F32 {
+            // inference_fattn expects (b, seq, heads, head_dim)
+            let q_bshd = q.transpose(1, 2)?.contiguous()?;
+            let k_bshd = k.transpose(1, 2)?.contiguous()?;
+            let v_bshd = v.transpose(1, 2)?.contiguous()?;
+            let opts = inference_fattn::FattnOptions {
+                scale: s.scale(),
+                f32_values: true,
+                ..Default::default()
+            };
+            if inference_fattn::supported(&q_bshd, &k_bshd, &v_bshd, &opts)? {
+                return inference_fattn::flash_attn(&q_bshd, &k_bshd, &v_bshd, &opts)?
+                    .transpose(1, 2)?
+                    .contiguous();
+            }
+        }
+        // off CUDA 16-bit, callers promote inputs to F32 and run SDPA for exact value accumulation
+        let params = SdpaParams {
+            n_kv_groups: 1,
+            softcap: None,
+            softmax_scale: s.scale(),
+            sliding_window: None,
+            sinks: None,
+            chunk: None,
+        };
+        let flash = FlashParams::empty(false);
+        let out = Sdpa.run_attention(
+            &q.to_dtype(DType::F32)?,
+            &k.to_dtype(DType::F32)?,
+            &v.to_dtype(DType::F32)?,
+            &AttentionMask::None,
+            Some(&flash),
+            &params,
+        )?;
+        out.to_dtype(q.dtype())
+    })
+    .with_tolerance(ATTENTION_TOLERANCE)
+}
+
+const QSA_SEQS: usize = 2;
+const QSA_ROWS_PER_SEQ: usize = 4;
+const QSA_HEADS: usize = 4;
+const QSA_D: usize = 64;
+const QSA_SPLIT: usize = 32;
+const QSA_POOLS: usize = 64;
+const QSA_CELLS: usize = 128;
+const QSA_SELECT_ROWS: usize = 8;
+const QSA_SELECT_K: usize = 8;
+const QSA_SELECT_RATIO: usize = 4;
+
+fn qsa_scores_case() -> Case {
+    Case::new("attn_qsa_scores_d64", |i| {
+        let rows = QSA_SEQS * QSA_ROWS_PER_SEQ;
+        let q = i.x(&[rows, QSA_HEADS, QSA_D], Q_SEED)?;
+        let keys_lo = i.x(&[QSA_CELLS, QSA_SPLIT], K_SEED)?;
+        let keys_hi = i.x(&[QSA_CELLS, QSA_D - QSA_SPLIT], V_SEED)?;
+        let cell_ids: Vec<u32> = (0..QSA_SEQS * QSA_POOLS)
+            .map(|k| u32::try_from((k * 7 + 3) % QSA_CELLS).expect("cell index"))
+            .collect();
+        let cells = Tensor::from_vec(cell_ids, (QSA_SEQS, QSA_POOLS), i.device())?;
+        let scale = 1.0 / f32::from(u16::try_from(QSA_D).expect("QSA head dim")).sqrt();
+        crate::cuda::qsa::qsa_scores(
+            &q,
+            &keys_lo,
+            Some(&keys_hi),
+            &cells,
+            QSA_ROWS_PER_SEQ,
+            scale,
+        )
+    })
+    .with_tolerance(1.5e-2)
+}
+
+fn qsa_select_cells_case() -> Case {
+    Case::new("attn_qsa_select_cells", |i| {
+        let scores = i
+            .held_in(DType::F32)
+            .distinct(&[QSA_SELECT_ROWS, QSA_POOLS], Q_SEED)?;
+        let pos: Vec<u32> = (0..QSA_SELECT_ROWS)
+            .map(|r| {
+                u32::try_from((QSA_POOLS - 2) * QSA_SELECT_RATIO - r * 3).expect("pool position")
+            })
+            .collect();
+        let positions = Tensor::from_vec(pos, QSA_SELECT_ROWS, i.device())?;
+        crate::cuda::qsa::qsa_select_cells(&scores, &positions, QSA_SELECT_K, QSA_SELECT_RATIO)?
+            .to_dtype(DType::F32)
+    })
+    .with_tolerance(1e-5)
+}
+
+const REL_POS_HEADS: usize = 4;
+const REL_POS_HEAD_DIM: usize = 64;
+const REL_POS_LEN: usize = 32;
+
+fn rel_shift_composite(scores: &Tensor, keys: usize) -> Result<Tensor> {
+    let (b, h, q, p) = scores.dims4()?;
+    let padded = Tensor::cat(
+        &[
+            &Tensor::zeros((b, h, q, 1), scores.dtype(), scores.device())?,
+            scores,
+        ],
+        3,
+    )?
+    .reshape((b, h, p + 1, q))?
+    .narrow(2, 1, p)?
+    .reshape((b, h, q, p))?;
+    padded.narrow(3, 0, keys)
+}
+
+fn rel_pos_case() -> Case {
+    Case::new("attn_rel_pos_d64", |i| {
+        let scale =
+            f64::from(u16::try_from(REL_POS_HEAD_DIM).expect("rel_pos head dim")).powf(-0.5);
+        let q_content = (i.x(&[1, REL_POS_HEADS, REL_POS_LEN, REL_POS_HEAD_DIM], Q_SEED)? * scale)?;
+        let q_position = (i.x(
+            &[1, REL_POS_HEADS, REL_POS_LEN, REL_POS_HEAD_DIM],
+            SINK_SEED,
+        )? * scale)?;
+        let k = i.x(&[1, REL_POS_HEADS, REL_POS_LEN, REL_POS_HEAD_DIM], K_SEED)?;
+        let v = i.x(&[1, REL_POS_HEADS, REL_POS_LEN, REL_POS_HEAD_DIM], V_SEED)?;
+        let positions = i.x(
+            &[1, REL_POS_HEADS, 2 * REL_POS_LEN - 1, REL_POS_HEAD_DIM],
+            Q_SEED + 10,
+        )?;
+        if !i.is_reference() && q_content.device().is_vulkan() {
+            let wide = |t: &Tensor| t.to_dtype(DType::F32);
+            if let Some(out) =
+                inference_tensor::vulkan::rel_pos_attn(&inference_tensor::vulkan::RelPosAttn {
+                    q_content: &wide(&q_content)?,
+                    q_position: &wide(&q_position)?,
+                    k: &wide(&k)?,
+                    v: &wide(&v)?,
+                    positions: &wide(&positions)?,
+                    pos_base: 0,
+                })?
+            {
+                return out.to_dtype(q_content.dtype());
+            }
+        }
+        let content = q_content.matmul(&k.t()?)?;
+        let position = q_position.matmul(&positions.t()?)?;
+        let scores = (content + rel_shift_composite(&position, REL_POS_LEN)?)?;
+        let probs = inference_tensor::nn::ops::softmax_last_dim(&scores.to_dtype(DType::F32)?)?
+            .to_dtype(q_content.dtype())?;
+        probs.matmul(&v)
+    })
+    .with_tolerance(ATTENTION_TOLERANCE)
 }
