@@ -2,8 +2,12 @@
 //! file's keys and, per tensor, the checkpoint tensor it is, reshaped or cut), beside the binding that reads it back.
 
 mod gemma;
+mod granite;
 mod idefics3;
 mod lfm2_vl;
+mod llama4;
+mod muse_glimmer;
+mod ocr;
 mod pixtral;
 
 use std::collections::{BTreeSet, HashMap};
@@ -66,6 +70,31 @@ pub enum Source {
         input: Box<Source>,
         heads: usize,
     },
+    /// Selects a single index along `dim`, dropping that axis.
+    Select {
+        input: Box<Source>,
+        dim: usize,
+        index: usize,
+    },
+    /// Sums along `dim`, dropping that axis.
+    SumDim {
+        input: Box<Source>,
+        dim: usize,
+    },
+    /// BatchNorm folded scale `weight / sqrt(running_var + eps)` in f32.
+    BatchNormScale {
+        weight: String,
+        running_var: String,
+        eps: f64,
+    },
+    /// BatchNorm folded bias `bias - running_mean * (weight / sqrt(running_var + eps))` in f32.
+    BatchNormBias {
+        weight: String,
+        bias: String,
+        running_mean: String,
+        running_var: String,
+        eps: f64,
+    },
 }
 
 impl Source {
@@ -117,16 +146,35 @@ impl Source {
         }
     }
 
+    pub fn select(self, dim: usize, index: usize) -> Self {
+        Self::Select {
+            input: Box::new(self),
+            dim,
+            index,
+        }
+    }
+
+    pub fn sum_dim(self, dim: usize) -> Self {
+        Self::SumDim {
+            input: Box::new(self),
+            dim,
+        }
+    }
+
     fn root_tensor(&self) -> &str {
         match self {
-            Self::Tensor(name) => name,
+            Self::Tensor(name)
+            | Self::BatchNormScale { weight: name, .. }
+            | Self::BatchNormBias { weight: name, .. } => name,
             Self::Reshape(input, _)
             | Self::Permute(input, _)
             | Self::Rows { input, .. }
             | Self::Row { input, .. }
             | Self::Grid { input, .. }
             | Self::AddScalar { input, .. }
-            | Self::RotaryPermute { input, .. } => input.root_tensor(),
+            | Self::RotaryPermute { input, .. }
+            | Self::Select { input, .. }
+            | Self::SumDim { input, .. } => input.root_tensor(),
         }
     }
 
@@ -182,6 +230,45 @@ impl Source {
                     .transpose(1, 2)?
                     .contiguous()?
                     .reshape(orig.as_slice())?
+            }
+            Self::Select { input, dim, index } => input
+                .materialize(weights)?
+                .narrow(*dim, *index, 1)?
+                .squeeze(*dim)?
+                .contiguous()?,
+            Self::SumDim { input, dim } => input
+                .materialize(weights)?
+                .to_dtype(DType::F32)?
+                .sum(*dim)?
+                .contiguous()?,
+            Self::BatchNormScale {
+                weight,
+                running_var,
+                eps,
+            } => {
+                let w = weights.load(weight, &Device::Cpu)?.to_dtype(DType::F32)?;
+                let var = weights
+                    .load(running_var, &Device::Cpu)?
+                    .to_dtype(DType::F32)?;
+                (w / (var + *eps)?.sqrt()?)?
+            }
+            Self::BatchNormBias {
+                weight,
+                bias,
+                running_mean,
+                running_var,
+                eps,
+            } => {
+                let w = weights.load(weight, &Device::Cpu)?.to_dtype(DType::F32)?;
+                let b = weights.load(bias, &Device::Cpu)?.to_dtype(DType::F32)?;
+                let mean = weights
+                    .load(running_mean, &Device::Cpu)?
+                    .to_dtype(DType::F32)?;
+                let var = weights
+                    .load(running_var, &Device::Cpu)?
+                    .to_dtype(DType::F32)?;
+                let scale = (w / (var + *eps)?.sqrt()?)?;
+                (b - (mean * scale)?)?
             }
         })
     }
@@ -444,6 +531,10 @@ pub(crate) fn f32_array(values: &[f32]) -> Value {
     Value::Array(values.iter().copied().map(Value::F32).collect())
 }
 
+pub(crate) fn i32_array(values: &[i32]) -> Value {
+    Value::Array(values.iter().copied().map(Value::I32).collect())
+}
+
 pub(crate) struct VisionHeader {
     pub projection_dim: usize,
     pub image_size: usize,
@@ -604,11 +695,25 @@ pub(crate) fn push_siglip_encoder(
 
 // families by the checkpoint's `architectures[0]`
 type SpecBuilder = fn(&Checkpoint) -> Result<MmprojSpec>;
-const FAMILIES: [(&str, SpecBuilder); 10] = [
+const FAMILIES: [(&str, SpecBuilder); 20] = [
+    ("DeepseekOCRForCausalLM", ocr::deepseek_ocr_mmproj_spec),
+    ("DeepseekOCR2ForCausalLM", ocr::deepseek_ocr2_mmproj_spec),
     ("Gemma3ForConditionalGeneration", gemma::gemma3_mmproj_spec),
     (
         "Gemma3nForConditionalGeneration",
         gemma::gemma3n_mmproj_spec,
+    ),
+    (
+        "Granite4VisionForConditionalGeneration",
+        granite::granite4_vision_mmproj_spec,
+    ),
+    (
+        "GraniteSpeechForConditionalGeneration",
+        granite::granite_speech_mmproj_spec,
+    ),
+    (
+        "GraniteSpeechPlusForConditionalGeneration",
+        granite::granite_speech_plus_mmproj_spec,
     ),
     (
         "Idefics3ForConditionalGeneration",
@@ -622,6 +727,7 @@ const FAMILIES: [(&str, SpecBuilder); 10] = [
         "Lfm2VlForConditionalGeneration",
         lfm2_vl::lfm2_vl_mmproj_spec,
     ),
+    ("Llama4ForConditionalGeneration", llama4::llama4_mmproj_spec),
     (
         "LlavaForConditionalGeneration",
         pixtral::pixtral_mmproj_spec,
@@ -629,6 +735,10 @@ const FAMILIES: [(&str, SpecBuilder); 10] = [
     (
         "Mistral3ForConditionalGeneration",
         pixtral::pixtral_mmproj_spec,
+    ),
+    (
+        "MuseGlimmerForConditionalGeneration",
+        muse_glimmer::muse_glimmer_mmproj_spec,
     ),
     (
         "NemotronH_Nano_Omni_Reasoning_V3",
@@ -639,9 +749,15 @@ const FAMILIES: [(&str, SpecBuilder); 10] = [
         super::nemotron_omni_bindings::nano_vl_mmproj_spec,
     ),
     (
+        "PaddleOCRVLForConditionalGeneration",
+        ocr::paddleocr_vl_mmproj_spec,
+    ),
+    ("PaddleOCRVisionModel", ocr::paddleocr_vl_mmproj_spec),
+    (
         "SmolVLMForConditionalGeneration",
         idefics3::idefics3_mmproj_spec,
     ),
+    ("UnlimitedOCRForCausalLM", ocr::unlimited_ocr_mmproj_spec),
 ];
 
 /// The architectures `write_mmproj` writes a projector for.
@@ -1562,6 +1678,302 @@ mod tests {
             Some(384)
         );
         assert!(archive2.tensors().contains_key("mm.model.fc.weight"));
+        Ok(())
+    }
+
+    #[test]
+    fn granite_speech_batchnorm_and_kv_split_round_trip() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (h, ffn, text_h) = (8, 16, 12);
+        let kv_orig = ramp(&[h * 2, h], 0.1);
+        let bn_w = ramp(&[h], 1.0);
+        let bn_b = ramp(&[h], 0.2);
+        let bn_mean = ramp(&[h], 0.3);
+        let bn_var = ramp(&[h], 0.5);
+        let mut tensors = HashMap::from([
+            ("encoder.input_linear.weight".into(), ramp(&[h, 16], 0.1)),
+            ("encoder.input_linear.bias".into(), ramp(&[h], 0.1)),
+            (
+                "encoder.layers.0.attn.pre_norm.weight".into(),
+                ramp(&[h], 0.1),
+            ),
+            (
+                "encoder.layers.0.attn.to_q.weight".into(),
+                ramp(&[h, h], 0.1),
+            ),
+            ("encoder.layers.0.attn.to_kv.weight".into(), kv_orig.clone()),
+            (
+                "encoder.layers.0.attn.to_out.weight".into(),
+                ramp(&[h, h], 0.1),
+            ),
+            (
+                "encoder.layers.0.attn.rel_pos_emb.weight".into(),
+                ramp(&[15, 4], 0.1),
+            ),
+            (
+                "encoder.layers.0.ff1.pre_norm.weight".into(),
+                ramp(&[h], 0.1),
+            ),
+            (
+                "encoder.layers.0.ff1.up_proj.weight".into(),
+                ramp(&[ffn, h], 0.1),
+            ),
+            (
+                "encoder.layers.0.ff1.down_proj.weight".into(),
+                ramp(&[h, ffn], 0.1),
+            ),
+            (
+                "encoder.layers.0.ff2.pre_norm.weight".into(),
+                ramp(&[h], 0.1),
+            ),
+            (
+                "encoder.layers.0.ff2.up_proj.weight".into(),
+                ramp(&[ffn, h], 0.1),
+            ),
+            (
+                "encoder.layers.0.ff2.down_proj.weight".into(),
+                ramp(&[h, ffn], 0.1),
+            ),
+            ("encoder.layers.0.conv.norm.weight".into(), ramp(&[h], 0.1)),
+            ("encoder.layers.0.post_norm.weight".into(), ramp(&[h], 0.1)),
+            (
+                "encoder.layers.0.conv.batch_norm.weight".into(),
+                bn_w.clone(),
+            ),
+            ("encoder.layers.0.conv.batch_norm.bias".into(), bn_b.clone()),
+            (
+                "encoder.layers.0.conv.batch_norm.running_mean".into(),
+                bn_mean.clone(),
+            ),
+            (
+                "encoder.layers.0.conv.batch_norm.running_var".into(),
+                bn_var.clone(),
+            ),
+            (
+                "encoder.layers.0.conv.up_conv.weight".into(),
+                ramp(&[h * 2, h, 1], 0.1),
+            ),
+            (
+                "encoder.layers.0.conv.down_conv.weight".into(),
+                ramp(&[h, h, 1], 0.1),
+            ),
+            (
+                "encoder.layers.0.conv.depth_conv.conv.weight".into(),
+                ramp(&[h, 1, 5], 0.1),
+            ),
+            ("projector.linear.weight".into(), ramp(&[text_h, h], 0.1)),
+            ("projector.qformer.layernorm.weight".into(), ramp(&[h], 0.1)),
+            ("projector.query".into(), ramp(&[1, 2, h], 0.1)),
+        ]);
+        for (role, out_d, in_d) in [
+            ("attention.attention.query", h, h),
+            ("attention.attention.key", h, h),
+            ("attention.attention.value", h, h),
+            ("attention.output.dense", h, h),
+            ("crossattention.attention.query", h, h),
+            ("crossattention.attention.key", h, h),
+            ("crossattention.attention.value", h, h),
+            ("crossattention.output.dense", h, h),
+            ("intermediate_query.dense", ffn, h),
+            ("output_query.dense", h, ffn),
+        ] {
+            tensors.insert(
+                format!("projector.qformer.encoder.layer.0.{role}.weight"),
+                ramp(&[out_d, in_d], 0.1),
+            );
+        }
+        for norm in [
+            "attention.output.LayerNorm",
+            "crossattention.output.LayerNorm",
+            "output_query.LayerNorm",
+        ] {
+            tensors.insert(
+                format!("projector.qformer.encoder.layer.0.{norm}.weight"),
+                ramp(&[h], 0.1),
+            );
+        }
+        write_checkpoint(
+            tmp.path(),
+            json!({
+                "architectures": ["GraniteSpeechForConditionalGeneration"],
+                "window_size": 15,
+                "downsample_rate": 5,
+                "text_config": { "hidden_size": text_h },
+                "encoder_config": {
+                    "hidden_dim": h,
+                    "feedforward_mult": 2,
+                    "num_layers": 1,
+                    "num_heads": 2,
+                    "input_dim": 16,
+                    "context_size": 200,
+                    "conv_kernel_size": 5,
+                    "max_pos_emb": 64
+                },
+                "projector_config": {
+                    "num_attention_heads": 2,
+                    "num_hidden_layers": 1
+                }
+            }),
+            None,
+            tensors,
+        );
+        let out = tmp.path().join("granite_speech.gguf");
+        write_mmproj(tmp.path(), &out, Some("f32"))?;
+        let archive = Arc::new(GgufArchive::open([&out])?);
+        assert_eq!(
+            meta_str(&archive, "clip.projector_type"),
+            Some("granite_speech")
+        );
+        assert_eq!(
+            archive.tensors()["a.blk.0.conv_pw1.weight"].shape(),
+            &[h * 2, h]
+        );
+        assert_eq!(archive.tensors()["a.blk.0.conv_dw.weight"].shape(), &[h, 5]);
+        let mut bindings = GgufBindingMap::new();
+        bindings.insert(
+            "kv",
+            GgufTensorBinding::concat(
+                vec![
+                    GgufTensorBinding::tensor("a.blk.0.attn_k.weight"),
+                    GgufTensorBinding::tensor("a.blk.0.attn_v.weight"),
+                ],
+                0,
+            ),
+        );
+        bindings.insert(
+            "bn_a",
+            GgufTensorBinding::tensor("a.blk.0.conv_norm.weight"),
+        );
+        bindings.insert("bn_b", GgufTensorBinding::tensor("a.blk.0.conv_norm.bias"));
+        let src = Arc::new(GgufWeightSource::new(archive, &bindings, DType::F32)?);
+        let vb = src.sharded_var_builder(Device::Cpu);
+        assert_eq!(max_abs_diff(&vb.get_unchecked("kv")?, &kv_orig), 0.0);
+        let want_a = (&bn_w / (&bn_var + 1e-5)?.sqrt()?)?;
+        let want_b = (&bn_b - (&bn_mean * &want_a)?)?;
+        assert_eq!(max_abs_diff(&vb.get_unchecked("bn_a")?, &want_a), 0.0);
+        assert_eq!(max_abs_diff(&vb.get_unchecked("bn_b")?, &want_b), 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn muse_glimmer_temporal_split_and_llama4_round_trip() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (h, ffn, heads, patch, text_h) = (8, 16, 2, 4, 12);
+        let patch_orig = ramp(&[h, 2 * 3 * patch * patch], 0.1);
+        let q_orig = ramp(&[h, h], 0.2);
+        let tensors = HashMap::from([
+            (
+                "model.vision_tower.patch_embedder.patch_embedding.weight".into(),
+                patch_orig.clone(),
+            ),
+            (
+                "model.vision_tower.patch_embedder.position_embedding_table.weight".into(),
+                ramp(&[16, h], 0.1),
+            ),
+            ("model.vision_tower.ln_pre.weight".into(), ramp(&[h], 0.1)),
+            ("model.vision_tower.ln_post.weight".into(), ramp(&[h], 0.1)),
+            (
+                "model.vision_tower.layers.0.norm1.weight".into(),
+                ramp(&[h], 0.1),
+            ),
+            (
+                "model.vision_tower.layers.0.norm2.weight".into(),
+                ramp(&[h], 0.1),
+            ),
+            (
+                "model.vision_tower.layers.0.attn.q_proj.weight".into(),
+                q_orig.clone(),
+            ),
+            (
+                "model.vision_tower.layers.0.attn.k_proj.weight".into(),
+                ramp(&[h, h], 0.1),
+            ),
+            (
+                "model.vision_tower.layers.0.attn.v_proj.weight".into(),
+                ramp(&[h, h], 0.1),
+            ),
+            (
+                "model.vision_tower.layers.0.attn.proj.weight".into(),
+                ramp(&[h, h], 0.1),
+            ),
+            (
+                "model.vision_tower.layers.0.mlp.fc1.weight".into(),
+                ramp(&[ffn, h], 0.1),
+            ),
+            (
+                "model.vision_tower.layers.0.mlp.fc2.weight".into(),
+                ramp(&[h, ffn], 0.1),
+            ),
+            (
+                "model.vision_adapter.fc1.weight".into(),
+                ramp(&[ffn, h * 4], 0.1),
+            ),
+            (
+                "model.vision_adapter.fc2.weight".into(),
+                ramp(&[ffn, ffn], 0.1),
+            ),
+            (
+                "model.vision_projection.weight".into(),
+                ramp(&[text_h, ffn], 0.1),
+            ),
+        ]);
+        write_checkpoint(
+            tmp.path(),
+            json!({
+                "architectures": ["MuseGlimmerForConditionalGeneration"],
+                "text_config": { "hidden_size": text_h },
+                "vision_config": {
+                    "hidden_size": h,
+                    "intermediate_size": ffn,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": heads,
+                    "patch_size": patch,
+                    "patch_temporal": 2,
+                    "merge_size": 2,
+                    "pos_emb_height": 4,
+                    "layer_norm_eps": 1e-6,
+                    "use_ij_pos_encoding": true,
+                    "video_compression_ratio": 4
+                }
+            }),
+            Some((
+                "preprocessor_config.json",
+                json!({ "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5] }),
+            )),
+            tensors,
+        );
+        let out = tmp.path().join("muse.gguf");
+        write_mmproj(tmp.path(), &out, Some("f32"))?;
+        let archive = Arc::new(GgufArchive::open([&out])?);
+        assert_eq!(
+            meta_str(&archive, "clip.vision.projector_type"),
+            Some("muse-glimmer-1.5")
+        );
+        assert_eq!(
+            archive.tensors()["v.patch_embd.weight"].shape(),
+            &[h, 3, patch, patch]
+        );
+        assert_eq!(
+            archive.tensors()["v.patch_embd.weight.1"].shape(),
+            &[h, 3, patch, patch]
+        );
+        let mut bindings = GgufBindingMap::new();
+        bindings.insert(
+            "q",
+            super::super::multimodal_binding_utils::inverse_llama_permute(
+                "v.blk.0.attn_q.weight".into(),
+                &[h, h],
+                heads,
+            )?,
+        );
+        bindings.insert("p0", GgufTensorBinding::tensor("v.patch_embd.weight"));
+        bindings.insert("p1", GgufTensorBinding::tensor("v.patch_embd.weight.1"));
+        let src = Arc::new(GgufWeightSource::new(archive, &bindings, DType::F32)?);
+        let vb = src.sharded_var_builder(Device::Cpu);
+        assert_eq!(max_abs_diff(&vb.get_unchecked("q")?, &q_orig), 0.0);
+        let recombined = Tensor::stack(&[vb.get_unchecked("p0")?, vb.get_unchecked("p1")?], 1)?
+            .reshape(patch_orig.dims())?;
+        assert_eq!(max_abs_diff(&recombined, &patch_orig), 0.0);
         Ok(())
     }
 }
