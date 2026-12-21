@@ -214,6 +214,7 @@ class MultimodalLoaderType(str, Enum):
     NEMOTRON_OMNI = "nemotron_omni"
     GRANITE_SPEECH = "granite_speech"
     LFM2VL = "lfm2vl"
+    DEEPSEEK_V4_VL = "deepseek_v4_vl"
     INKLING2_VL = "inkling2_vl"
     VLLAMA = "vllama"
     QWEN2VL = "qwen2vl"

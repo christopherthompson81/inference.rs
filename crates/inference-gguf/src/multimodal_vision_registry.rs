@@ -5,6 +5,9 @@ use inference_nn::loaders::MultimodalLoaderType;
 
 use super::{
     deepseek_ocr_bindings::{self, build_deepseek_ocr_bindings, synthesize_deepseek_ocr_config},
+    deepseek_v4_vision_bindings::{
+        self, build_deepseek_v4_vision_bindings, synthesize_deepseek_v4_vision_config,
+    },
     glm_asr_bindings::{self, build_glm_asr_bindings, synthesize_glm_asr_config},
     granite_multimodal_bindings::{
         self, build_granite_speech_bindings, build_granite4_vision_bindings,
@@ -46,6 +49,7 @@ use super::{
 pub enum NativeMultimodalGgufFamily {
     AudioFlamingo3,
     DeepseekOcr,
+    DeepSeekV4Vl,
     Gemma3,
     Gemma3n,
     GlmAsr,
@@ -104,6 +108,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
         Ok(Some(
             NativeMultimodalGgufFamily::AudioFlamingo3
                 | NativeMultimodalGgufFamily::DeepseekOcr
+                | NativeMultimodalGgufFamily::DeepSeekV4Vl
                 | NativeMultimodalGgufFamily::GlmAsr
                 | NativeMultimodalGgufFamily::Inkling2
                 | NativeMultimodalGgufFamily::KimiK25
@@ -124,6 +129,7 @@ impl NativeMultimodalGgufFamily {
         match self {
             Self::AudioFlamingo3 => MultimodalLoaderType::AudioFlamingo3,
             Self::DeepseekOcr => MultimodalLoaderType::DeepseekOcr,
+            Self::DeepSeekV4Vl => MultimodalLoaderType::DeepSeekV4Vl,
             Self::Gemma3 => MultimodalLoaderType::Gemma3,
             Self::Gemma3n => MultimodalLoaderType::Gemma3n,
             Self::GlmAsr => MultimodalLoaderType::GlmAsr,
@@ -153,6 +159,7 @@ impl NativeMultimodalGgufFamily {
         match self {
             Self::AudioFlamingo3 => synthesize_audio_flamingo3_config(archive).map(Some),
             Self::DeepseekOcr => synthesize_deepseek_ocr_config(archive).map(Some),
+            Self::DeepSeekV4Vl => synthesize_deepseek_v4_vision_config(archive).map(Some),
             Self::GlmAsr => synthesize_glm_asr_config(archive).map(Some),
             Self::Inkling2 => {
                 super::inkling2_vision_bindings::synthesize_inkling2_vision_config(archive)
@@ -186,6 +193,7 @@ impl NativeMultimodalGgufFamily {
             | Self::PaddleOcrVl
             | Self::Qwen2Audio => RopePairing::HalfSplit,
             Self::GlmAsr
+            | Self::DeepSeekV4Vl
             | Self::Granite4Vision
             | Self::GraniteSpeech
             | Self::Idefics3
@@ -220,6 +228,7 @@ impl NativeMultimodalGgufFamily {
             }
             Self::AudioFlamingo3 => build_audio_flamingo3_bindings(archive),
             Self::DeepseekOcr => build_deepseek_ocr_bindings(archive),
+            Self::DeepSeekV4Vl => build_deepseek_v4_vision_bindings(archive),
             Self::GlmAsr => build_glm_asr_bindings(archive),
             Self::Granite4Vision => build_granite4_vision_bindings(archive),
             Self::GraniteSpeech => build_granite_speech_bindings(archive),
@@ -246,11 +255,16 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 27] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 28] = [
     (
         deepseek_ocr_bindings::PROJECTOR,
         deepseek_ocr_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::DeepseekOcr,
+    ),
+    (
+        deepseek_v4_vision_bindings::PROJECTOR,
+        deepseek_v4_vision_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::DeepSeekV4Vl,
     ),
     (
         deepseek_ocr_bindings::PROJECTOR_2,
@@ -523,6 +537,12 @@ mod tests {
                 "deepseek2",
                 "kimik25",
                 NativeMultimodalGgufFamily::KimiK25,
+                RopePairing::Adjacent,
+            ),
+            (
+                "deepseek4",
+                "deepseek4v",
+                NativeMultimodalGgufFamily::DeepSeekV4Vl,
                 RopePairing::Adjacent,
             ),
         ] {

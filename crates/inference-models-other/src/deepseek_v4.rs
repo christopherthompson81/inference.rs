@@ -4,12 +4,16 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use inference_nn::{
     amoe::AnyMoeBaseModelMixin,
     device_map::DeviceMapper,
+    gdn::RecurrentBatchKind,
     kv_cache::{
         AuxiliaryRecurrent, Dsv4CsaStream, Dsv4LayerKind, Dsv4LayerState, EitherCache, HybridCache,
         HybridCacheConfig, HybridLayerType, KvCache, RecurrentLayerConfig, RecurrentStateSpec,
@@ -178,10 +182,28 @@ pub struct DeepseekV4Config {
     pub hidden_act: Activation,
     #[serde(default = "default_tie_word_embeddings")]
     pub tie_word_embeddings: bool,
+    #[serde(default)]
+    pub num_nextn_predict_layers: usize,
+    #[serde(default, rename = "_inference_mtp")]
+    pub mtp: bool,
+    #[serde(default, rename = "_inference_mtp_checkpoint")]
+    pub mtp_checkpoint: Option<String>,
+    #[serde(default)]
+    pub vision_n_layers: usize,
     pub quantization_config: Option<QuantizedConfig>,
 }
 
+/// Inclusive absolute token range `[start, end]` covering one `[IMAGE_START, IMAGE_END]` span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dsv4ImageSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
 impl DeepseekV4Config {
+    pub fn has_vision(&self) -> bool {
+        self.vision_n_layers > 0
+    }
     pub fn qk_rope_head_dim(&self) -> usize {
         if let Some(dim) = self.qk_rope_head_dim {
             return dim;
@@ -322,12 +344,12 @@ impl DeepseekV4Config {
             .and_then(serde_json::Value::as_f64)
     }
 
-    fn main_rope_theta(&self) -> f64 {
+    pub(crate) fn main_rope_theta(&self) -> f64 {
         self.rope_sub_f64("main", "rope_theta")
             .unwrap_or(self.rope_theta)
     }
 
-    fn compress_rope_params(&self) -> Dsv4RopeSpec {
+    pub(crate) fn compress_rope_params(&self) -> Dsv4RopeSpec {
         let map = self
             .rope_sub("compress")
             .or_else(|| self.rope_scaling.as_ref().and_then(|v| v.as_object()))
@@ -393,7 +415,7 @@ impl DeepseekV4Config {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Dsv4RopeSpec {
+pub(crate) enum Dsv4RopeSpec {
     Default {
         theta: f64,
     },
@@ -456,14 +478,14 @@ fn build_inv_freq(rope_dim: usize, spec: Dsv4RopeSpec) -> (Vec<f32>, f64) {
     }
 }
 
-struct Dsv4Rotary {
+pub(crate) struct Dsv4Rotary {
     rope_dim: usize,
     inv_freq: Tensor,
     attn_factor: f64,
 }
 
 impl Dsv4Rotary {
-    fn new(rope_dim: usize, spec: Dsv4RopeSpec, device: &Device) -> Result<Self> {
+    pub(crate) fn new(rope_dim: usize, spec: Dsv4RopeSpec, device: &Device) -> Result<Self> {
         let (vals, attn_factor) = build_inv_freq(rope_dim, spec);
         let half = vals.len();
         let inv_freq = Tensor::from_vec(vals, (half,), device)?;
@@ -535,18 +557,18 @@ impl Dsv4Rotary {
 
 /// Checkpoint naming adapter covering `transformers` / GGUF-bound names and upstream `deepseek-ai` names.
 #[derive(Clone, Copy)]
-struct Naming {
-    upstream: bool,
+pub(crate) struct Naming {
+    pub(crate) upstream: bool,
 }
 
 impl Naming {
-    fn detect(vb: &ShardedVarBuilder) -> Self {
+    pub(crate) fn detect(vb: &ShardedVarBuilder) -> Self {
         let upstream =
             vb.contains_tensor("embed.weight") && !vb.contains_tensor("model.embed_tokens.weight");
         Self { upstream }
     }
 
-    fn root(&self, vb: &ShardedVarBuilder) -> ShardedVarBuilder {
+    pub(crate) fn root(&self, vb: &ShardedVarBuilder) -> ShardedVarBuilder {
         if self.upstream {
             vb.clone()
         } else {
@@ -554,7 +576,7 @@ impl Naming {
         }
     }
 
-    fn embed_name(&self) -> &'static str {
+    pub(crate) fn embed_name(&self) -> &'static str {
         if self.upstream {
             "embed"
         } else {
@@ -562,19 +584,19 @@ impl Naming {
         }
     }
 
-    fn lm_head_name(&self) -> &'static str {
+    pub(crate) fn lm_head_name(&self) -> &'static str {
         if self.upstream { "head" } else { "lm_head" }
     }
 
-    fn attn_name(&self) -> &'static str {
+    pub(crate) fn attn_name(&self) -> &'static str {
         if self.upstream { "attn" } else { "self_attn" }
     }
 
-    fn mlp_name(&self) -> &'static str {
+    pub(crate) fn mlp_name(&self) -> &'static str {
         if self.upstream { "ffn" } else { "mlp" }
     }
 
-    fn attn_norm_name(&self) -> &'static str {
+    pub(crate) fn attn_norm_name(&self) -> &'static str {
         if self.upstream {
             "attn_norm"
         } else {
@@ -582,7 +604,7 @@ impl Naming {
         }
     }
 
-    fn ffn_norm_name(&self) -> &'static str {
+    pub(crate) fn ffn_norm_name(&self) -> &'static str {
         if self.upstream {
             "ffn_norm"
         } else {
@@ -684,7 +706,7 @@ impl GroupedLinear {
     }
 }
 
-struct HcaCompressor {
+pub(crate) struct HcaCompressor {
     compress_rate: usize,
     head_dim: usize,
     kv_proj: Arc<dyn QuantMethod>,
@@ -729,7 +751,7 @@ impl HcaCompressor {
         })
     }
 
-    fn forward_seq(
+    pub(crate) fn forward_seq(
         &self,
         x_seq: &Tensor,
         stream: &mut inference_nn::kv_cache::Dsv4HcaStream,
@@ -759,7 +781,7 @@ impl HcaCompressor {
     }
 }
 
-struct OverlapStreamModule {
+pub(crate) struct OverlapStreamModule {
     compress_rate: usize,
     head_dim: usize,
     kv_proj: Arc<dyn QuantMethod>,
@@ -803,7 +825,7 @@ impl OverlapStreamModule {
         })
     }
 
-    fn forward_seq(
+    pub(crate) fn forward_seq(
         &self,
         x_seq: &Tensor,
         stream: &mut Dsv4CsaStream,
@@ -866,13 +888,13 @@ impl OverlapStreamModule {
     }
 }
 
-struct CsaCompressor {
+pub(crate) struct CsaCompressor {
     compress_rate: usize,
     index_n_heads: usize,
     index_head_dim: usize,
     index_topk: usize,
-    main_stream: OverlapStreamModule,
-    indexer_stream: OverlapStreamModule,
+    pub(crate) main_stream: OverlapStreamModule,
+    pub(crate) indexer_stream: OverlapStreamModule,
     indexer_q_b: Arc<dyn QuantMethod>,
     indexer_weights_proj: Arc<dyn QuantMethod>,
 }
@@ -1083,13 +1105,21 @@ impl CsaCompressor {
     }
 }
 
-enum LayerCompressor {
+pub(crate) enum LayerCompressor {
     Sliding,
     Hca(HcaCompressor),
     Csa(CsaCompressor),
 }
 
-struct DeepseekV4Attention {
+pub(crate) struct Dsv4LayerRollbackEntry {
+    pub(crate) batch_idx: usize,
+    pub(crate) layer_idx: usize,
+    pub(crate) slot: usize,
+    pub(crate) pre_state: Dsv4LayerState,
+    pub(crate) x_seq: Tensor,
+}
+
+pub(crate) struct DeepseekV4Attention {
     layer_idx: usize,
     num_heads: usize,
     head_dim: usize,
@@ -1098,20 +1128,20 @@ struct DeepseekV4Attention {
     scaling: f64,
     use_compress_rope: bool,
     q_a_proj: Arc<dyn QuantMethod>,
-    q_a_norm: RmsNorm,
+    pub(crate) q_a_norm: RmsNorm,
     q_b_proj: Arc<dyn QuantMethod>,
     kv_proj: Arc<dyn QuantMethod>,
-    kv_norm: RmsNorm,
+    pub(crate) kv_norm: RmsNorm,
     o_a_proj: GroupedLinear,
     o_b_proj: Arc<dyn QuantMethod>,
-    sinks: Tensor,
+    pub(crate) sinks: Tensor,
     rms_norm_eps: f64,
-    compressor: LayerCompressor,
+    pub(crate) compressor: LayerCompressor,
     paged_attn: Option<PagedAttention>,
 }
 
 impl DeepseekV4Attention {
-    fn load(
+    pub(crate) fn load(
         cfg: &DeepseekV4Config,
         layer_idx: usize,
         kind: Dsv4LayerKind,
@@ -1223,7 +1253,7 @@ impl DeepseekV4Attention {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward(
+    pub(crate) fn forward(
         &self,
         x: &Tensor,
         seqlen_offsets: &[usize],
@@ -1234,6 +1264,8 @@ impl DeepseekV4Attention {
         dsv4_pool: Option<&mut inference_nn::kv_cache::Dsv4CompressorPool>,
         paged_kv: Option<&(Tensor, Tensor)>,
         paged_meta: Option<&PagedAttentionInputMetadata>,
+        image_spans: Option<&[Vec<Dsv4ImageSpan>]>,
+        mut rollback: Option<&mut Vec<Dsv4LayerRollbackEntry>>,
     ) -> Result<Tensor> {
         let (b, s, _) = x.dims3()?;
         let device = x.device();
@@ -1290,11 +1322,19 @@ impl DeepseekV4Attention {
                     let seq_kv = kv.narrow(0, bi, 1)?.squeeze(0)?.squeeze(0)?;
                     out.push((seq_kv, 0));
                 } else {
-                    let win_start = past.saturating_sub(self.sliding_window.saturating_sub(1));
+                    let mut win_start = past.saturating_sub(self.sliding_window.saturating_sub(1));
+                    if let Some(spans) = image_spans.and_then(|all| all.get(bi)) {
+                        for span in spans {
+                            if span.end >= past && span.start < total {
+                                win_start = win_start.min(span.start);
+                            }
+                        }
+                    }
                     let gathered = gather_paged_window(
                         kc,
                         vc,
                         meta,
+                        b,
                         bi,
                         s,
                         win_start,
@@ -1319,7 +1359,14 @@ impl DeepseekV4Attention {
                 }
                 let total = past + s;
                 let base_pos = total.saturating_sub(full_len);
-                let win_start = past.saturating_sub(self.sliding_window.saturating_sub(1));
+                let mut win_start = past.saturating_sub(self.sliding_window.saturating_sub(1));
+                if let Some(spans) = image_spans.and_then(|all| all.get(bi)) {
+                    for span in spans {
+                        if span.end >= past && span.start < total {
+                            win_start = win_start.min(span.start);
+                        }
+                    }
+                }
                 let rel_start = win_start.saturating_sub(base_pos);
                 let take_len = full_len.saturating_sub(rel_start);
                 let mut seq_kv = full_k
@@ -1364,8 +1411,17 @@ impl DeepseekV4Attention {
                         )
                     })?;
                     let slot = slots[bi];
-                    let Dsv4LayerState::Hca(stream) = pool.layer_state_mut(slot, self.layer_idx)?
-                    else {
+                    let state = pool.layer_state_mut(slot, self.layer_idx)?;
+                    if let Some(entries) = rollback.as_deref_mut() {
+                        entries.push(Dsv4LayerRollbackEntry {
+                            batch_idx: bi,
+                            layer_idx: self.layer_idx,
+                            slot,
+                            pre_state: state.clone(),
+                            x_seq: x_seq.clone(),
+                        });
+                    }
+                    let Dsv4LayerState::Hca(stream) = state else {
                         inference_tensor::bail!("expected HCA state at layer {}", self.layer_idx);
                     };
                     let comp = hca.forward_seq(&x_seq, stream, compress_rotary)?;
@@ -1394,9 +1450,17 @@ impl DeepseekV4Attention {
                         )
                     })?;
                     let slot = slots[bi];
-                    let Dsv4LayerState::Csa { main, indexer } =
-                        pool.layer_state_mut(slot, self.layer_idx)?
-                    else {
+                    let state = pool.layer_state_mut(slot, self.layer_idx)?;
+                    if let Some(entries) = rollback.as_deref_mut() {
+                        entries.push(Dsv4LayerRollbackEntry {
+                            batch_idx: bi,
+                            layer_idx: self.layer_idx,
+                            slot,
+                            pre_state: state.clone(),
+                            x_seq: x_seq.clone(),
+                        });
+                    }
+                    let Dsv4LayerState::Csa { main, indexer } = state else {
                         inference_tensor::bail!("expected CSA state at layer {}", self.layer_idx);
                     };
                     csa.forward_seq(
@@ -1412,6 +1476,10 @@ impl DeepseekV4Attention {
                 }
             };
 
+            let spans_for_bi = image_spans
+                .and_then(|all| all.get(bi))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let raw_len = raw_kv.dim(0)?;
             let (all_kv, total_mask) = match comp_res {
                 Some((comp_kv, comp_bias)) => {
@@ -1422,6 +1490,7 @@ impl DeepseekV4Attention {
                         *raw_start,
                         raw_len,
                         self.sliding_window,
+                        spans_for_bi,
                         device,
                     )?;
                     let comp_mask = match comp_bias {
@@ -1433,13 +1502,15 @@ impl DeepseekV4Attention {
                     (all_kv, Some(all_mask))
                 }
                 None => {
-                    let mask = if s > 1 || raw_len > self.sliding_window {
+                    let mask = if s > 1 || raw_len > self.sliding_window || !spans_for_bi.is_empty()
+                    {
                         Some(build_sliding_mask(
                             s,
                             past,
                             *raw_start,
                             raw_len,
                             self.sliding_window,
+                            spans_for_bi,
                             device,
                         )?)
                     } else {
@@ -1510,15 +1581,24 @@ fn build_sliding_mask(
     raw_start: usize,
     raw_len: usize,
     sliding_window: usize,
+    image_spans: &[Dsv4ImageSpan],
     device: &Device,
 ) -> Result<Tensor> {
     let mut vals = vec![f32::NEG_INFINITY; q_len * raw_len];
     for qi in 0..q_len {
         let q_pos = past_len + qi;
-        let min_k = q_pos.saturating_sub(sliding_window.saturating_sub(1));
+        let base_min = q_pos.saturating_sub(sliding_window.saturating_sub(1));
+        let (min_k, max_k) = if let Some(sp) = image_spans
+            .iter()
+            .find(|sp| sp.start <= q_pos && q_pos <= sp.end)
+        {
+            (base_min.min(sp.start), sp.end)
+        } else {
+            (base_min, q_pos)
+        };
         for ki in 0..raw_len {
             let k_pos = raw_start + ki;
-            if k_pos <= q_pos && k_pos >= min_k {
+            if k_pos >= min_k && k_pos <= max_k {
                 vals[qi * raw_len + ki] = 0.0;
             }
         }
@@ -1550,6 +1630,7 @@ fn gather_paged_window(
     key_cache: &Tensor,
     value_cache: &Tensor,
     meta: &PagedAttentionInputMetadata,
+    batch_size: usize,
     batch_idx: usize,
     query_len: usize,
     win_start: usize,
@@ -1559,22 +1640,52 @@ fn gather_paged_window(
     target_dtype: DType,
 ) -> Result<Tensor> {
     let device = key_cache.device();
-    let block_tables = meta
-        .block_tables
-        .as_ref()
-        .and_then(|m| m.get(&device.location()))
-        .ok_or_else(|| {
-            inference_tensor::Error::msg("missing block_tables for DeepSeek-V4 paged gather")
-        })?;
+    let use_full = meta.sliding_slot_mappings.is_none()
+        && meta
+            .full_block_tables
+            .as_ref()
+            .and_then(|m| m.get(&device.location()))
+            .is_some();
+    let block_tables = if use_full {
+        meta.full_block_tables
+            .as_ref()
+            .and_then(|m| m.get(&device.location()))
+    } else {
+        meta.block_tables
+            .as_ref()
+            .and_then(|m| m.get(&device.location()))
+    }
+    .ok_or_else(|| {
+        inference_tensor::Error::msg("missing block_tables for DeepSeek-V4 paged gather")
+    })?;
     let blk_size = if key_cache.dims().len() == 4 {
         key_cache.dim(2)?
     } else {
         value_cache.dim(3)?
     };
+    let num_rows = block_tables.dim(0)?;
+    let row_idx = if query_len > 1 && num_rows == batch_size * query_len {
+        batch_idx * query_len + (query_len - 1)
+    } else {
+        batch_idx
+    };
     let table_blocks = block_tables.dim(1)?;
     let start_blk = win_start / blk_size;
     let end_blk = total_len.div_ceil(blk_size);
-    let table_start_blk = if end_blk <= table_blocks {
+    let table_start_blk = if use_full {
+        0
+    } else if let Some(ctx_len) = meta
+        .paged_context_lens_cpu
+        .as_deref()
+        .and_then(|v| v.get(row_idx).copied())
+    {
+        let full_len = meta
+            .full_paged_context_lens_cpu
+            .as_deref()
+            .and_then(|v| v.get(row_idx).copied())
+            .unwrap_or(total_len);
+        full_len.saturating_sub(ctx_len) / blk_size
+    } else if end_blk <= table_blocks {
         0
     } else {
         inference_nn::paged_attention::block_aligned_sliding_window_start(
@@ -1587,7 +1698,7 @@ fn gather_paged_window(
     let rel_start = start_blk.saturating_sub(table_start_blk);
     let n_blk = end_blk.saturating_sub(start_blk);
     let row = block_tables
-        .narrow(0, batch_idx, 1)?
+        .narrow(0, row_idx, 1)?
         .narrow(1, rel_start, n_blk)?
         .squeeze(0)?;
     let flat = if key_cache.dims().len() == 4 {
@@ -1706,6 +1817,7 @@ struct V4Router {
     norm_topk_prob: bool,
     routed_scaling_factor: f64,
     kind: V4RouterKind,
+    bias_vl: Option<Tensor>,
 }
 
 impl V4Router {
@@ -1760,6 +1872,16 @@ impl V4Router {
                 e_score_correction_bias: bias,
             }
         };
+        let bias_vl = if vb_gate.contains_tensor("bias_vl") {
+            Some(vb_gate.get_with_hints_dtype(
+                cfg.n_routed_experts,
+                "bias_vl",
+                Default::default(),
+                DType::F32,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             weight,
             top_k: cfg.num_experts_per_tok,
@@ -1767,24 +1889,70 @@ impl V4Router {
             norm_topk_prob: cfg.norm_topk_prob,
             routed_scaling_factor: cfg.routed_scaling_factor,
             kind,
+            bias_vl,
         })
     }
 
-    fn route(&self, x_flat: &Tensor, input_ids_flat: &Tensor) -> Result<(Tensor, Tensor)> {
+    fn route(
+        &self,
+        x_flat: &Tensor,
+        input_ids_flat: &Tensor,
+        image_mask_flat: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor)> {
         let logits = self.weight.forward(x_flat)?.to_dtype(DType::F32)?;
         let scores = self.scoring.apply(&logits)?;
-        let indices = match &self.kind {
-            V4RouterKind::Hash { tid2eid } => {
+        let indices = match (&self.kind, image_mask_flat.zip(self.bias_vl.as_ref())) {
+            (V4RouterKind::Hash { tid2eid }, None) => {
                 let ids = input_ids_flat
                     .to_device(tid2eid.device())?
                     .to_dtype(DType::U32)?;
                 tid2eid.index_select(&ids, 0)?
             }
-            V4RouterKind::TopK {
-                e_score_correction_bias,
-            } => {
+            (V4RouterKind::Hash { tid2eid }, Some((mask, bias_vl))) => {
+                let ids = input_ids_flat
+                    .to_device(tid2eid.device())?
+                    .to_dtype(DType::U32)?;
+                let mask_tid = mask.to_device(tid2eid.device())?.to_dtype(DType::U8)?;
+                let zeros = ids.zeros_like()?;
+                let safe_ids = mask_tid.where_cond(&zeros, &ids)?;
+                let hash_indices = tid2eid.index_select(&safe_ids, 0)?;
+                let vl_indices = scores
+                    .broadcast_add(&bias_vl.unsqueeze(0)?)?
+                    .topk(self.top_k)?
+                    .indices;
+                let mask_scores = mask
+                    .to_device(scores.device())?
+                    .to_dtype(DType::U8)?
+                    .unsqueeze(1)?
+                    .broadcast_as(hash_indices.shape())?;
+                mask_scores.where_cond(&vl_indices, &hash_indices)?
+            }
+            (
+                V4RouterKind::TopK {
+                    e_score_correction_bias,
+                },
+                None,
+            ) => {
                 let choice = scores.broadcast_add(&e_score_correction_bias.unsqueeze(0)?)?;
                 choice.topk(self.top_k)?.indices
+            }
+            (
+                V4RouterKind::TopK {
+                    e_score_correction_bias,
+                },
+                Some((mask, bias_vl)),
+            ) => {
+                let mask_scores = mask
+                    .to_device(scores.device())?
+                    .to_dtype(DType::U8)?
+                    .unsqueeze(1)?
+                    .broadcast_as(scores.shape())?;
+                let bias_vl_b = bias_vl.unsqueeze(0)?.broadcast_as(scores.shape())?;
+                let bias_b = e_score_correction_bias
+                    .unsqueeze(0)?
+                    .broadcast_as(scores.shape())?;
+                let eff_bias = mask_scores.where_cond(&bias_vl_b, &bias_b)?;
+                (scores.clone() + eff_bias)?.topk(self.top_k)?.indices
             }
         };
         let mut weights = scores.gather(&indices, 1)?;
@@ -1846,23 +2014,23 @@ impl ClampedSharedMlp {
     }
 }
 
-struct DeepseekV4SparseMoe {
+pub(crate) struct DeepseekV4SparseMoe {
     router: V4Router,
     experts: MoEExperts,
     shared_experts: Option<ClampedSharedMlp>,
 }
 
 impl DeepseekV4SparseMoe {
-    fn load(
+    pub(crate) fn load(
         cfg: &DeepseekV4Config,
-        layer_idx: usize,
+        is_hash: bool,
         vb_mlp: ShardedVarBuilder,
         layer_device: Device,
         comm: &Arc<inference_quant::Comm>,
         loading_isq: bool,
         naming: Naming,
     ) -> Result<Self> {
-        let router = V4Router::load(cfg, cfg.is_hash_layer(layer_idx), vb_mlp.pp("gate"), naming)?;
+        let router = V4Router::load(cfg, is_hash, vb_mlp.pp("gate"), naming)?;
         let expert_proj_names = if naming.upstream {
             ExpertProjNames::MIXTRAL
         } else {
@@ -1901,10 +2069,15 @@ impl DeepseekV4SparseMoe {
         })
     }
 
-    fn forward(&self, x: &Tensor, input_ids_flat: &Tensor) -> Result<Tensor> {
+    pub(crate) fn forward(
+        &self,
+        x: &Tensor,
+        input_ids_flat: &Tensor,
+        image_mask_flat: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let (b, s, h) = x.dims3()?;
         let flat = x.reshape((b * s, h))?;
-        let (topk_ids, topk_weights) = self.router.route(&flat, input_ids_flat)?;
+        let (topk_ids, topk_weights) = self.router.route(&flat, input_ids_flat, image_mask_flat)?;
         let routed = self.experts.forward(x, topk_weights, &topk_ids)?;
         if let Some(shared) = &self.shared_experts {
             routed + shared.forward(x)?
@@ -1914,28 +2087,47 @@ impl DeepseekV4SparseMoe {
     }
 }
 
-struct DeepseekV4Layer {
-    attn_hc: HyperConnection,
-    ffn_hc: HyperConnection,
-    input_layernorm: RmsNorm,
-    post_attention_layernorm: RmsNorm,
-    self_attn: DeepseekV4Attention,
-    mlp: DeepseekV4SparseMoe,
+pub(crate) struct DeepseekV4Layer {
+    pub(crate) attn_hc: HyperConnection,
+    pub(crate) ffn_hc: HyperConnection,
+    pub(crate) input_layernorm: RmsNorm,
+    pub(crate) post_attention_layernorm: RmsNorm,
+    pub(crate) self_attn: DeepseekV4Attention,
+    pub(crate) mlp: DeepseekV4SparseMoe,
+}
+
+pub(crate) struct Dsv4SpecCapture {
+    pub(crate) hidden: Tensor,
+    pub(crate) seqlen_offsets: Vec<usize>,
+}
+
+pub(crate) struct Dsv4PendingPromptTail {
+    pub(crate) position: usize,
+    pub(crate) hidden: Tensor,
 }
 
 pub struct DeepseekV4 {
     embed_tokens: Arc<dyn QuantMethod>,
-    layers: Vec<DeepseekV4Layer>,
-    hc_head: HyperHead,
-    norm: RmsNorm,
-    lm_head: Arc<dyn QuantMethod>,
+    pub(crate) layers: Vec<DeepseekV4Layer>,
+    pub(crate) hc_head: HyperHead,
+    pub(crate) norm: RmsNorm,
+    pub(crate) lm_head: Arc<dyn QuantMethod>,
     main_rotaries: Vec<Dsv4Rotary>,
-    compress_rotaries: Vec<Dsv4Rotary>,
+    pub(crate) compress_rotaries: Vec<Dsv4Rotary>,
+    pub(crate) mtp: Option<crate::deepseek_v4_mtp::DeepseekV4MtpHead>,
+    pub(crate) mtp_n_predict: AtomicUsize,
+    pub(crate) mtp_auto_depth: AtomicBool,
+    pub(crate) mtp_primary_depth: AtomicUsize,
+    pub(crate) store_spec_hidden: AtomicBool,
+    pub(crate) last_spec_capture: Mutex<Option<Dsv4SpecCapture>>,
+    pub(crate) pending_prompt_tails: Mutex<HashMap<usize, Dsv4PendingPromptTail>>,
+    pub(crate) draft_lm_head: Mutex<Option<Arc<dyn QuantMethod>>>,
+    pub(crate) verify_rollback: Mutex<Option<Vec<Dsv4LayerRollbackEntry>>>,
     hc_mult: usize,
     dtype: DType,
-    device: Device,
+    pub(crate) device: Device,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
-    cache: EitherCache,
+    pub(crate) cache: EitherCache,
     cfg: ModelConfigMetadata,
     max_seq_len: usize,
 }
@@ -1953,6 +2145,7 @@ impl DeepseekV4 {
         let dtype = vb.dtype();
         let naming = Naming::detect(&vb);
         let vb_root = naming.root(&vb);
+        let vb_for_mtp = cfg.mtp.then(|| vb.clone());
 
         let embed_tokens = embedding_with_legacy_tied_uqff(
             cfg.vocab_size,
@@ -2094,7 +2287,7 @@ impl DeepseekV4 {
             )?;
             let mlp = DeepseekV4SparseMoe::load(
                 cfg,
-                layer_idx,
+                cfg.is_hash_layer(layer_idx),
                 vb_l_q.pp(naming.mlp_name()),
                 device.clone(),
                 &comm,
@@ -2115,12 +2308,38 @@ impl DeepseekV4 {
             });
         }
 
+        let mtp = if cfg.mtp {
+            let head = match cfg.mtp_checkpoint.as_deref() {
+                Some(dir) => crate::deepseek_v4_mtp::DeepseekV4MtpHead::load_from_checkpoint(
+                    std::path::Path::new(dir),
+                    dtype,
+                    cfg,
+                    mapper.as_ref(),
+                    &real_device,
+                    attention_mechanism,
+                )?,
+                None => crate::deepseek_v4_mtp::DeepseekV4MtpHead::load(
+                    vb_for_mtp.expect("captured for MTP"),
+                    cfg,
+                    mapper.as_ref(),
+                    &real_device,
+                    loading_isq,
+                    attention_mechanism,
+                )?,
+            };
+            layer_devices.push(real_device.clone());
+            Some(head)
+        } else {
+            None
+        };
+        let total_kv_layers = cfg.num_hidden_layers + usize::from(mtp.is_some());
+
         // One minimal auxiliary recurrent sentinel keeps HybridCache's slot allocator active
         // while `Dsv4CompressorPool` owns the per-slot HCA/CSA buffers and compressed KV streams.
         let cache = HybridCache::new(
             HybridCacheConfig {
                 initial_capacity: None,
-                layer_types: vec![HybridLayerType::Attention; cfg.num_hidden_layers],
+                layer_types: vec![HybridLayerType::Attention; total_kv_layers],
                 max_seq_len: cfg.max_position_embeddings,
                 recurrent: RecurrentLayerConfig {
                     conv_dim: 0,
@@ -2145,7 +2364,7 @@ impl DeepseekV4 {
 
         let meta = ModelConfigMetadata {
             max_seq_len: cfg.max_position_embeddings,
-            num_layers: cfg.num_hidden_layers,
+            num_layers: total_kv_layers,
             hidden_size: cfg.hidden_size,
             num_kv_heads: cfg.num_key_value_heads,
             num_attn_heads: cfg.num_attention_heads,
@@ -2163,6 +2382,15 @@ impl DeepseekV4 {
             lm_head,
             main_rotaries,
             compress_rotaries,
+            mtp,
+            mtp_n_predict: AtomicUsize::new(0),
+            mtp_auto_depth: AtomicBool::new(false),
+            mtp_primary_depth: AtomicUsize::new(0),
+            store_spec_hidden: AtomicBool::new(false),
+            last_spec_capture: Mutex::new(None),
+            pending_prompt_tails: Mutex::new(HashMap::new()),
+            draft_lm_head: Mutex::new(None),
+            verify_rollback: Mutex::new(None),
             hc_mult: cfg.hc_mult,
             dtype,
             device: real_device,
@@ -2172,33 +2400,30 @@ impl DeepseekV4 {
             max_seq_len: cfg.max_position_embeddings,
         })
     }
-}
 
-impl IsqModel for DeepseekV4 {
-    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
-        let uvb = UnVarBuilder::new();
-        let uvb_m = uvb.pp("model");
-        uvb_m.pp("embed_tokens").add(&self.embed_tokens);
-        uvb_m.pp("norm").add(&self.norm);
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let uvb_l = uvb_m.pp("layers").pp(layer_idx);
-            uvb_l.pp("input_layernorm").add(&layer.input_layernorm);
-            uvb_l
-                .pp("post_attention_layernorm")
-                .add(&layer.post_attention_layernorm);
-            let attn = uvb_l.pp("self_attn");
-            attn.pp("q_a_norm").add(&layer.self_attn.q_a_norm);
-            attn.pp("kv_norm").add(&layer.self_attn.kv_norm);
-            attn.add_tensor("sinks", layer.self_attn.sinks.clone());
-        }
-        uvb.to_safetensors()
+    pub fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
+        self.embed_tokens.embedding_forward(input_ids, self.dtype)
     }
-}
 
-impl inference_nn::speculative::SpeculativeTargetMixin for DeepseekV4 {}
+    pub(crate) fn embed_for_mtp(&self, input_ids: &Tensor) -> Result<Tensor> {
+        match self
+            .mtp
+            .as_ref()
+            .and_then(|head| head.embed_tokens.as_ref())
+        {
+            Some(embed) => embed.embedding_forward(input_ids, self.dtype),
+            None => self.embed(input_ids),
+        }
+    }
 
-impl NormalModel for DeepseekV4 {
-    fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
+    pub fn forward_embeds(
+        &self,
+        embeds: Tensor,
+        input_ids: &Tensor,
+        image_mask: Option<&Tensor>,
+        image_spans: Option<&[Vec<Dsv4ImageSpan>]>,
+        ctx: &mut ModelForwardContext<'_>,
+    ) -> Result<Tensor> {
         let (b, s) = input_ids.dims2()?;
         let seqlen_offsets = ctx.seqlen_offsets().to_vec();
         let slots: Vec<usize> = if let Some(host_slots) = ctx
@@ -2209,6 +2434,16 @@ impl NormalModel for DeepseekV4 {
         } else {
             (0..b).collect()
         };
+
+        *self.verify_rollback.lock().expect("dsv4 rollback poisoned") = None;
+        let is_verify = self.store_spec_hidden.load(Ordering::Relaxed)
+            && s > 1
+            && ctx
+                .recurrent_metadata()
+                .map_or(seqlen_offsets.iter().any(|&o| o > 0), |m| {
+                    m.batch_kind() == RecurrentBatchKind::SpeculativeDecode
+                });
+        let mut rollback_entries = is_verify.then(Vec::new);
 
         let mut cache = self.cache.hybrid();
         // Direct non-pipeline calls start fresh when seqlen_offsets[bi] == 0.
@@ -2223,7 +2458,6 @@ impl NormalModel for DeepseekV4 {
         }
 
         let input_ids_flat = input_ids.reshape((b * s,))?;
-        let embeds = self.embed_tokens.embedding_forward(input_ids, self.dtype)?;
         let mut hidden_streams = embeds
             .unsqueeze(2)?
             .expand((b, s, self.hc_mult, embeds.dim(2)?))?
@@ -2251,6 +2485,8 @@ impl NormalModel for DeepseekV4 {
                 dsv4_pool,
                 layer_paged_kv,
                 layer_paged_meta,
+                image_spans,
+                rollback_entries.as_mut(),
             )?;
             hidden_streams = layer
                 .attn_hc
@@ -2258,17 +2494,61 @@ impl NormalModel for DeepseekV4 {
 
             let (collapsed, ffn_mix) = layer.ffn_hc.pre_collapse(&hidden_streams)?;
             let normed = layer.post_attention_layernorm.forward(&collapsed)?;
-            let mlp_out = layer.mlp.forward(&normed, &input_ids_flat)?;
+            let mlp_out = layer.mlp.forward(&normed, &input_ids_flat, image_mask)?;
             hidden_streams = layer
                 .ffn_hc
                 .post_merge(&mlp_out, &hidden_streams, &ffn_mix)?;
         }
 
+        if let Some(entries) = rollback_entries {
+            *self.verify_rollback.lock().expect("dsv4 rollback poisoned") = Some(entries);
+        }
+
         hidden_streams = hidden_streams.to_device(&self.device)?;
+        if self.store_spec_hidden.load(Ordering::Relaxed) {
+            *self
+                .last_spec_capture
+                .lock()
+                .expect("dsv4 spec capture poisoned") = Some(Dsv4SpecCapture {
+                hidden: hidden_streams.clone(),
+                seqlen_offsets,
+            });
+        }
         let collapsed = self.hc_head.forward(&hidden_streams)?;
         let x = self.norm.forward(&collapsed)?;
         let x = ctx.logits(&x)?;
         ctx.lm_head(&*self.lm_head, &x)
+    }
+}
+
+impl IsqModel for DeepseekV4 {
+    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+        let uvb = UnVarBuilder::new();
+        let uvb_m = uvb.pp("model");
+        uvb_m.pp("embed_tokens").add(&self.embed_tokens);
+        uvb_m.pp("norm").add(&self.norm);
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let uvb_l = uvb_m.pp("layers").pp(layer_idx);
+            uvb_l.pp("input_layernorm").add(&layer.input_layernorm);
+            uvb_l
+                .pp("post_attention_layernorm")
+                .add(&layer.post_attention_layernorm);
+            let attn = uvb_l.pp("self_attn");
+            attn.pp("q_a_norm").add(&layer.self_attn.q_a_norm);
+            attn.pp("kv_norm").add(&layer.self_attn.kv_norm);
+            attn.add_tensor("sinks", layer.self_attn.sinks.clone());
+        }
+        if let Some(mtp) = &self.mtp {
+            mtp.add_residual_tensors(&uvb);
+        }
+        uvb.to_safetensors()
+    }
+}
+
+impl NormalModel for DeepseekV4 {
+    fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
+        let embeds = self.embed(input_ids)?;
+        self.forward_embeds(embeds, input_ids, None, None, ctx)
     }
 
     fn cache(&self) -> &EitherCache {

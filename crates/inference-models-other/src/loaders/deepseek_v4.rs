@@ -4,7 +4,7 @@ use super::*;
 use crate::deepseek_v4::{DeepseekV4, DeepseekV4Config};
 use inference_nn::kv_cache::Dsv4LayerKind;
 
-const ISQ: [&str; 8] = [
+const ISQ: [&str; 12] = [
     LM_HEAD,
     r"layers\.(\d+)\.(self_attn|attn)\.(q_a_proj|q_b_proj|kv_proj|o_a_proj|o_b_proj|wq_a|wq_b|wkv|wo_a|wo_b)\.weight$",
     r"layers\.(\d+)\.(self_attn|attn)\.compressor\.(kv_proj|gate_proj|wkv|wgate)\.weight$",
@@ -13,11 +13,16 @@ const ISQ: [&str; 8] = [
     r"layers\.(\d+)\.(mlp|ffn)\.experts\.(\d+)\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$",
     r"layers\.(\d+)\.(mlp|ffn)\.experts\.(gate_proj|up_proj|down_proj|gate_up_proj|w1|w2|w3)\.weight$",
     r"layers\.(\d+)\.(mlp|ffn)\.shared_experts\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$",
+    r"^mtp\.(\d+)\.(eh_proj|e_proj|h_proj)\.weight$",
+    r"^mtp\.(\d+)\.(self_attn|attn)\.(q_a_proj|q_b_proj|kv_proj|o_a_proj|o_b_proj|wq_a|wq_b|wkv|wo_a|wo_b)\.weight$",
+    r"^mtp\.(\d+)\.(mlp|ffn)\.experts\.(\d+\.)?(gate_proj|up_proj|down_proj|gate_up_proj|w1|w2|w3)\.weight$",
+    r"^mtp\.(\d+)\.(mlp|ffn)\.shared_experts\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$",
 ];
 
-const MOQE: [&str; 2] = [
+const MOQE: [&str; 3] = [
     r"layers\.(\d+)\.(mlp|ffn)\.experts\.(\d+)\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$",
     r"layers\.(\d+)\.(mlp|ffn)\.experts\.(gate_proj|up_proj|down_proj|gate_up_proj|w1|w2|w3)\.weight$",
+    r"^mtp\.(\d+)\.(mlp|ffn)\.experts\.(\d+\.)?(gate_proj|up_proj|down_proj|gate_up_proj|w1|w2|w3)\.weight$",
 ];
 
 /// `NormalLoader` for DeepSeek-V4 (`DeepseekV4ForCausalLM`).
@@ -83,7 +88,28 @@ impl DeviceMappedModelLoader for DeepSeekV4Loader {
             weight_pack_factor,
         )?;
         let hc_head = (cfg.hc_mult * cfg.hc_mult * cfg.hidden_size + cfg.hc_mult + 1) * 4;
-        Ok(base + hc_head)
+        let mtp_bytes = if cfg.mtp {
+            let h = cfg.hidden_size;
+            let d = cfg.head_dim;
+            let nh = cfg.num_attention_heads;
+            let in_per_group = nh * d / cfg.o_groups;
+            let attn = (h * cfg.q_lora_rank
+                + cfg.q_lora_rank * nh * d
+                + h * d
+                + cfg.o_groups * cfg.o_lora_rank * in_per_group
+                + cfg.o_groups * cfg.o_lora_rank * h)
+                / weight_pack_factor;
+            let hc = 2 * ((2 + cfg.hc_mult) * cfg.hc_mult * cfg.hc_mult * h);
+            let moe = (3 * cfg.n_routed_experts * h * cfg.moe_intermediate_size
+                + 3 * cfg.n_shared_experts * h * cfg.moe_intermediate_size)
+                / weight_pack_factor
+                + h * cfg.n_routed_experts;
+            let fuse = 2 * h * h / weight_pack_factor + 2 * h;
+            (2 * h + attn + hc + moe + fuse) * dtype.size_in_bytes()
+        } else {
+            0
+        };
+        Ok(base + hc_head + mtp_bytes)
     }
 
     fn layer_sizes_in_bytes(
@@ -144,7 +170,7 @@ impl DeviceMappedModelLoader for DeepSeekV4Loader {
         let cfg = DeepseekV4Config::from_json(config)?;
         Ok(Box::new(ModelConfigMetadata {
             max_seq_len: cfg.max_position_embeddings,
-            num_layers: cfg.num_hidden_layers,
+            num_layers: cfg.num_hidden_layers + usize::from(cfg.mtp),
             hidden_size: cfg.hidden_size,
             num_kv_heads: cfg.num_key_value_heads,
             num_attn_heads: cfg.num_attention_heads,

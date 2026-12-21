@@ -707,12 +707,15 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
     }
     let name = &cfg.architectures[0];
     if let Ok(tp) = MultimodalLoaderType::from_causal_lm_name(name) {
-        // Inkling 2's class names its checkpoints with or without their tower
+        // Inkling 2 and DeepSeek-V4 share one class name across text-only and multimodal checkpoints
         if tp == MultimodalLoaderType::Inkling2Vl
             && !has_vision_config(config)
             && let Some(text) = text_loader_of_multimodal(config)
         {
             return Ok(Detected::Normal(text));
+        }
+        if tp == MultimodalLoaderType::DeepSeekV4Vl && !has_deepseek_v4_vision(config) {
+            return Ok(Detected::Normal(NormalLoaderType::DeepSeekV4));
         }
         return Ok(Detected::Multimodal(tp));
     }
@@ -728,6 +731,15 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
 fn has_vision_config(config: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(config)
         .is_ok_and(|config| config.get("vision_config").is_some())
+}
+
+fn has_deepseek_v4_vision(config: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(config).is_ok_and(|config| {
+        config
+            .get("vision_n_layers")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|n| n > 0)
+    })
 }
 
 // the text loader for a multimodal config's `text_config`, by its `model_type`
@@ -1093,6 +1105,18 @@ mod tests {
                     "text_config":{"model_type":"inkling2_loop_text"},"vision_config":{}}"#
             ),
             Detected::Multimodal(MultimodalLoaderType::Inkling2Vl)
+        ));
+        assert!(matches!(
+            detect_config(r#"{"architectures":["DeepseekV4ForCausalLM"]}"#),
+            Detected::Normal(NormalLoaderType::DeepSeekV4)
+        ));
+        assert!(matches!(
+            detect_config(r#"{"architectures":["DeepseekV4ForCausalLM"],"vision_n_layers":0}"#),
+            Detected::Normal(NormalLoaderType::DeepSeekV4)
+        ));
+        assert!(matches!(
+            detect_config(r#"{"architectures":["DeepseekV4ForCausalLM"],"vision_n_layers":32}"#),
+            Detected::Multimodal(MultimodalLoaderType::DeepSeekV4Vl)
         ));
     }
 

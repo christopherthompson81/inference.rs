@@ -2208,6 +2208,7 @@ mod tests {
             "vision_config":{"hidden_size":64}
         }"#;
         for loader_type in [
+            MultimodalLoaderType::DeepSeekV4Vl,
             MultimodalLoaderType::Gemma3,
             MultimodalLoaderType::Gemma3n,
             MultimodalLoaderType::Gemma4,

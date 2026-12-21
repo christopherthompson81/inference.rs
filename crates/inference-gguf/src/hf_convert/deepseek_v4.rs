@@ -203,11 +203,23 @@ pub(super) fn convert(
         _ => EXPERT_GATING_SQRTSOFTPLUS,
     };
 
+    let has_mtp = !checkpoint.tensors.contains_key("mtp.0.main_proj.weight")
+        && (checkpoint.tensors.contains_key("mtp.0.e_proj.weight")
+            || checkpoint.tensors.contains_key("mtp.0.eh_proj.weight"));
+    let total_blocks = num_layers + usize::from(has_mtp);
+    let mut all_compress_ratios = compress_ratios.clone();
+    if has_mtp {
+        all_compress_ratios.push(0);
+    }
+
     w.u32(key("vocab_size"), vocab_size)?;
     w.u32(key("context_length"), max_pos)?;
     w.u32(key("embedding_length"), hidden_size)?;
     w.u32(key("embedding_length_out"), hidden_size * hc_mult)?;
-    w.u32(key("block_count"), num_layers)?;
+    w.u32(key("block_count"), total_blocks)?;
+    if has_mtp {
+        w.u32(key("nextn_predict_layers"), 1)?;
+    }
     w.u32(key("feed_forward_length"), moe_intermediate)?;
     w.u32(key("attention.head_count"), num_heads)?;
     w.u32(key("attention.head_count_kv"), num_kv_heads)?;
@@ -218,7 +230,7 @@ pub(super) fn convert(
     w.u32(key("attention.sliding_window"), sliding_window)?;
     w.u32(key("attention.output_group_count"), o_groups)?;
     w.u32(key("attention.output_lora_rank"), o_lora_rank)?;
-    w.i32_array(key("attention.compress_ratios"), &compress_ratios)?;
+    w.i32_array(key("attention.compress_ratios"), &all_compress_ratios)?;
     w.f32(
         key("attention.compress_rope_freq_base"),
         compress_rope_theta,
@@ -267,7 +279,7 @@ pub(super) fn convert(
     w.bool(key("expert_weights_norm"), norm_topk_prob);
     w.u32(key("expert_gating_func"), gating_func as usize)?;
     #[allow(clippy::cast_possible_truncation)]
-    let clamp_arr = vec![swiglu_limit as f32; num_layers];
+    let clamp_arr = vec![swiglu_limit as f32; total_blocks];
     w.f32_array(key("swiglu_clamp_exp"), &clamp_arr);
     w.f32_array(key("swiglu_clamp_shexp"), &clamp_arr);
 
@@ -386,59 +398,172 @@ pub(super) fn convert(
             format!("model.layers.{i}")
         };
         let gp = format!("blk.{i}");
+        emit_layer(
+            &mut tensors,
+            checkpoint,
+            &lp,
+            &gp,
+            ratio,
+            i < num_hash_layers,
+            upstream,
+            csa_rate,
+            n_routed_experts,
+            n_shared_experts,
+        )?;
+    }
 
-        if upstream {
+    if has_mtp {
+        let lp = "mtp.0";
+        let gp = format!("blk.{num_layers}");
+        let mtp_upstream = checkpoint.tensors.contains_key("mtp.0.attn.wq_a.weight")
+            || checkpoint.tensors.contains_key("mtp.0.hc_attn_fn");
+        emit_layer(
+            &mut tensors,
+            checkpoint,
+            lp,
+            &gp,
+            0,
+            false,
+            mtp_upstream,
+            csa_rate,
+            n_routed_experts,
+            n_shared_experts,
+        )?;
+        plain(
+            &mut tensors,
+            checkpoint,
+            &format!("{lp}.enorm.weight"),
+            format!("{gp}.nextn.enorm.weight"),
+            true,
+        )?;
+        plain(
+            &mut tensors,
+            checkpoint,
+            &format!("{lp}.hnorm.weight"),
+            format!("{gp}.nextn.hnorm.weight"),
+            true,
+        )?;
+        let eh_src = format!("{lp}.eh_proj.weight");
+        if checkpoint.tensors.contains_key(&eh_src) {
             plain(
                 &mut tensors,
+                checkpoint,
+                &eh_src,
+                format!("{gp}.nextn.eh_proj.weight"),
+                false,
+            )?;
+        } else {
+            let e_src = format!("{lp}.e_proj.weight");
+            let h_src = format!("{lp}.h_proj.weight");
+            let e_shape = checkpoint.shape(&e_src)?;
+            let h_shape = checkpoint.shape(&h_src)?;
+            tensors.push(Emitted {
+                name: format!("{gp}.nextn.eh_proj.weight"),
+                parts: vec![Part::plain(e_src), Part::plain(h_src)],
+                concat_axis1: true,
+                op: ValueOp::None,
+                shape: vec![e_shape[0], e_shape[1] + h_shape[1]],
+                role_f32: false,
+            });
+        }
+        for (src, dst) in [
+            ("norm.weight", "nextn.shared_head_norm.weight"),
+            ("shared_head.norm.weight", "nextn.shared_head_norm.weight"),
+            ("shared_head.head.weight", "nextn.shared_head_head.weight"),
+            ("embed_tokens.weight", "nextn.embed_tokens.weight"),
+            ("hc_head_fn", "hc_head_fn.weight"),
+            ("hc_head_base", "hc_head_base.weight"),
+            ("hc_head_scale", "hc_head_scale.weight"),
+            ("hc_head.hc_fn", "hc_head_fn.weight"),
+            ("hc_head.hc_base", "hc_head_base.weight"),
+            ("hc_head.hc_scale", "hc_head_scale.weight"),
+        ] {
+            let full_src = format!("{lp}.{src}");
+            if checkpoint.tensors.contains_key(&full_src) {
+                let role_f32 = src.contains("norm") || src.contains("hc_head");
+                plain(
+                    &mut tensors,
+                    checkpoint,
+                    &full_src,
+                    format!("{gp}.{dst}"),
+                    role_f32,
+                )?;
+            }
+        }
+    }
+
+    Ok(Converted {
+        metadata: w.into_entries(),
+        tensors,
+    })
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn emit_layer(
+    tensors: &mut Vec<Emitted>,
+    checkpoint: &Checkpoint,
+    lp: &str,
+    gp: &str,
+    ratio: usize,
+    is_hash: bool,
+    upstream: bool,
+    csa_rate: usize,
+    n_routed_experts: usize,
+    n_shared_experts: usize,
+) -> Result<()> {
+    {
+        if upstream {
+            plain(
+                tensors,
                 checkpoint,
                 &format!("{lp}.attn_norm.weight"),
                 format!("{gp}.attn_norm.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.ffn_norm.weight"),
                 format!("{gp}.ffn_norm.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.hc_attn_fn"),
                 format!("{gp}.hc_attn_fn.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.hc_attn_base"),
                 format!("{gp}.hc_attn_base.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.hc_attn_scale"),
                 format!("{gp}.hc_attn_scale.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.hc_ffn_fn"),
                 format!("{gp}.hc_ffn_fn.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.hc_ffn_base"),
                 format!("{gp}.hc_ffn_base.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.hc_ffn_scale"),
                 format!("{gp}.hc_ffn_scale.weight"),
@@ -446,56 +571,56 @@ pub(super) fn convert(
             )?;
 
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.attn.attn_sink"),
                 format!("{gp}.attn_sinks.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.attn.wq_a.weight"),
                 format!("{gp}.attn_q_a.weight"),
                 false,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.attn.q_norm.weight"),
                 format!("{gp}.attn_q_a_norm.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.attn.wq_b.weight"),
                 format!("{gp}.attn_q_b.weight"),
                 false,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.attn.wkv.weight"),
                 format!("{gp}.attn_kv.weight"),
                 false,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.attn.kv_norm.weight"),
                 format!("{gp}.attn_kv_a_norm.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.attn.wo_a.weight"),
                 format!("{gp}.attn_output_a.weight"),
                 false,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.attn.wo_b.weight"),
                 format!("{gp}.attn_output_b.weight"),
@@ -504,28 +629,28 @@ pub(super) fn convert(
 
             if ratio != 0 {
                 plain(
-                    &mut tensors,
+                    tensors,
                     checkpoint,
                     &format!("{lp}.attn.compressor.wkv.weight"),
                     format!("{gp}.attn_compressor_kv.weight"),
                     false,
                 )?;
                 plain(
-                    &mut tensors,
+                    tensors,
                     checkpoint,
                     &format!("{lp}.attn.compressor.wgate.weight"),
                     format!("{gp}.attn_compressor_gate.weight"),
                     false,
                 )?;
                 plain(
-                    &mut tensors,
+                    tensors,
                     checkpoint,
                     &format!("{lp}.attn.compressor.ape"),
                     format!("{gp}.attn_compressor_ape.weight"),
                     true,
                 )?;
                 plain(
-                    &mut tensors,
+                    tensors,
                     checkpoint,
                     &format!("{lp}.attn.compressor.norm.weight"),
                     format!("{gp}.attn_compressor_norm.weight"),
@@ -533,42 +658,42 @@ pub(super) fn convert(
                 )?;
                 if ratio == csa_rate {
                     plain(
-                        &mut tensors,
+                        tensors,
                         checkpoint,
                         &format!("{lp}.attn.indexer.wq_b.weight"),
                         format!("{gp}.indexer.attn_q_b.weight"),
                         false,
                     )?;
                     plain(
-                        &mut tensors,
+                        tensors,
                         checkpoint,
                         &format!("{lp}.attn.indexer.weights_proj.weight"),
                         format!("{gp}.indexer.proj.weight"),
                         false,
                     )?;
                     plain(
-                        &mut tensors,
+                        tensors,
                         checkpoint,
                         &format!("{lp}.attn.indexer.compressor.wkv.weight"),
                         format!("{gp}.indexer_compressor_kv.weight"),
                         false,
                     )?;
                     plain(
-                        &mut tensors,
+                        tensors,
                         checkpoint,
                         &format!("{lp}.attn.indexer.compressor.wgate.weight"),
                         format!("{gp}.indexer_compressor_gate.weight"),
                         false,
                     )?;
                     plain(
-                        &mut tensors,
+                        tensors,
                         checkpoint,
                         &format!("{lp}.attn.indexer.compressor.ape"),
                         format!("{gp}.indexer_compressor_ape.weight"),
                         true,
                     )?;
                     plain(
-                        &mut tensors,
+                        tensors,
                         checkpoint,
                         &format!("{lp}.attn.indexer.compressor.norm.weight"),
                         format!("{gp}.indexer_compressor_norm.weight"),
@@ -578,56 +703,56 @@ pub(super) fn convert(
             }
         } else {
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.input_layernorm.weight"),
                 format!("{gp}.attn_norm.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.post_attention_layernorm.weight"),
                 format!("{gp}.ffn_norm.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.attn_hc.fn"),
                 format!("{gp}.hc_attn_fn.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.attn_hc.base"),
                 format!("{gp}.hc_attn_base.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.attn_hc.scale"),
                 format!("{gp}.hc_attn_scale.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.ffn_hc.fn"),
                 format!("{gp}.hc_ffn_fn.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.ffn_hc.base"),
                 format!("{gp}.hc_ffn_base.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.ffn_hc.scale"),
                 format!("{gp}.hc_ffn_scale.weight"),
@@ -635,56 +760,56 @@ pub(super) fn convert(
             )?;
 
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.self_attn.sinks"),
                 format!("{gp}.attn_sinks.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.self_attn.q_a_proj.weight"),
                 format!("{gp}.attn_q_a.weight"),
                 false,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.self_attn.q_a_norm.weight"),
                 format!("{gp}.attn_q_a_norm.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.self_attn.q_b_proj.weight"),
                 format!("{gp}.attn_q_b.weight"),
                 false,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.self_attn.kv_proj.weight"),
                 format!("{gp}.attn_kv.weight"),
                 false,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.self_attn.kv_norm.weight"),
                 format!("{gp}.attn_kv_a_norm.weight"),
                 true,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.self_attn.o_a_proj.weight"),
                 format!("{gp}.attn_output_a.weight"),
                 false,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{lp}.self_attn.o_b_proj.weight"),
                 format!("{gp}.attn_output_b.weight"),
@@ -693,28 +818,28 @@ pub(super) fn convert(
 
             if ratio != 0 {
                 plain(
-                    &mut tensors,
+                    tensors,
                     checkpoint,
                     &format!("{lp}.self_attn.compressor.kv_proj.weight"),
                     format!("{gp}.attn_compressor_kv.weight"),
                     false,
                 )?;
                 plain(
-                    &mut tensors,
+                    tensors,
                     checkpoint,
                     &format!("{lp}.self_attn.compressor.gate_proj.weight"),
                     format!("{gp}.attn_compressor_gate.weight"),
                     false,
                 )?;
                 plain(
-                    &mut tensors,
+                    tensors,
                     checkpoint,
                     &format!("{lp}.self_attn.compressor.position_bias"),
                     format!("{gp}.attn_compressor_ape.weight"),
                     true,
                 )?;
                 plain(
-                    &mut tensors,
+                    tensors,
                     checkpoint,
                     &format!("{lp}.self_attn.compressor.kv_norm.weight"),
                     format!("{gp}.attn_compressor_norm.weight"),
@@ -722,42 +847,42 @@ pub(super) fn convert(
                 )?;
                 if ratio == csa_rate {
                     plain(
-                        &mut tensors,
+                        tensors,
                         checkpoint,
                         &format!("{lp}.self_attn.compressor.indexer.q_b_proj.weight"),
                         format!("{gp}.indexer.attn_q_b.weight"),
                         false,
                     )?;
                     plain(
-                        &mut tensors,
+                        tensors,
                         checkpoint,
                         &format!("{lp}.self_attn.compressor.indexer.scorer.weights_proj.weight"),
                         format!("{gp}.indexer.proj.weight"),
                         false,
                     )?;
                     plain(
-                        &mut tensors,
+                        tensors,
                         checkpoint,
                         &format!("{lp}.self_attn.compressor.indexer.kv_proj.weight"),
                         format!("{gp}.indexer_compressor_kv.weight"),
                         false,
                     )?;
                     plain(
-                        &mut tensors,
+                        tensors,
                         checkpoint,
                         &format!("{lp}.self_attn.compressor.indexer.gate_proj.weight"),
                         format!("{gp}.indexer_compressor_gate.weight"),
                         false,
                     )?;
                     plain(
-                        &mut tensors,
+                        tensors,
                         checkpoint,
                         &format!("{lp}.self_attn.compressor.indexer.position_bias"),
                         format!("{gp}.indexer_compressor_ape.weight"),
                         true,
                     )?;
                     plain(
-                        &mut tensors,
+                        tensors,
                         checkpoint,
                         &format!("{lp}.self_attn.compressor.indexer.kv_norm.weight"),
                         format!("{gp}.indexer_compressor_norm.weight"),
@@ -773,14 +898,14 @@ pub(super) fn convert(
             format!("{lp}.mlp")
         };
         plain(
-            &mut tensors,
+            tensors,
             checkpoint,
             &format!("{mp}.gate.weight"),
             format!("{gp}.ffn_gate_inp.weight"),
             true,
         )?;
 
-        if i < num_hash_layers {
+        if is_hash {
             let tid_src = format!("{mp}.gate.tid2eid");
             let tid_shape = checkpoint.shape(&tid_src)?.to_vec();
             let tid_vals = checkpoint.read_i32_or_i64(&tid_src)?;
@@ -799,10 +924,20 @@ pub(super) fn convert(
                 format!("{mp}.gate.e_score_correction_bias")
             };
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &bias_src,
                 format!("{gp}.ffn_exp_probs_b.bias"),
+                true,
+            )?;
+        }
+        let bias_vl_src = format!("{mp}.gate.bias_vl");
+        if checkpoint.tensors.contains_key(&bias_vl_src) {
+            plain(
+                tensors,
+                checkpoint,
+                &bias_vl_src,
+                format!("{gp}.ffn_exp_probs_b_vl.bias"),
                 true,
             )?;
         }
@@ -876,21 +1011,21 @@ pub(super) fn convert(
                 ("gate_proj", "up_proj", "down_proj")
             };
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{mp}.shared_experts.{sg}.weight"),
                 format!("{gp}.ffn_gate_shexp.weight"),
                 false,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{mp}.shared_experts.{su}.weight"),
                 format!("{gp}.ffn_up_shexp.weight"),
                 false,
             )?;
             plain(
-                &mut tensors,
+                tensors,
                 checkpoint,
                 &format!("{mp}.shared_experts.{sd}.weight"),
                 format!("{gp}.ffn_down_shexp.weight"),
@@ -899,8 +1034,5 @@ pub(super) fn convert(
         }
     }
 
-    Ok(Converted {
-        metadata: w.into_entries(),
-        tensors,
-    })
+    Ok(())
 }

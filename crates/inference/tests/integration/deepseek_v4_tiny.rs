@@ -610,3 +610,389 @@ async fn deepseek_v4_tiny_vulkan_paged_matches_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+fn build_tiny_deepseek_v4_with_mtp(index_topk: usize) -> anyhow::Result<tempfile::TempDir> {
+    let dir = build_tiny_deepseek_v4(index_topk)?;
+    let cfg_path = dir.path().join("config.json");
+    let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
+    cfg["num_nextn_predict_layers"] = serde_json::json!(1);
+    std::fs::write(&cfg_path, cfg.to_string())?;
+
+    let mut weights =
+        inference_tensor::safetensors::load(dir.path().join("model.safetensors"), &Device::Cpu)?;
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED ^ 0xA5A5_5A5A);
+    let hc_dim = HC_MULT * HIDDEN;
+    let hc_mix = (2 + HC_MULT) * HC_MULT;
+    let in_per_group = HEADS * HEAD_DIM / O_GROUPS;
+
+    let p = "mtp.0";
+    weights.insert(format!("{p}.enorm.weight"), near_one(rng, &[HIDDEN])?);
+    weights.insert(format!("{p}.hnorm.weight"), near_one(rng, &[HIDDEN])?);
+    weights.insert(
+        format!("{p}.e_proj.weight"),
+        rand_tensor(rng, &[HIDDEN, HIDDEN], WEIGHT_STD)?,
+    );
+    weights.insert(
+        format!("{p}.h_proj.weight"),
+        rand_tensor(rng, &[HIDDEN, HIDDEN], WEIGHT_STD)?,
+    );
+    weights.insert(format!("{p}.attn_norm.weight"), near_one(rng, &[HIDDEN])?);
+    weights.insert(format!("{p}.ffn_norm.weight"), near_one(rng, &[HIDDEN])?);
+    for hn in ["hc_attn", "hc_ffn"] {
+        weights.insert(
+            format!("{p}.{hn}_fn"),
+            rand_tensor(rng, &[hc_mix, hc_dim], WEIGHT_STD)?,
+        );
+        weights.insert(format!("{p}.{hn}_base"), rand_tensor(rng, &[hc_mix], 0.2)?);
+        weights.insert(
+            format!("{p}.{hn}_scale"),
+            (rand_tensor(rng, &[3], 0.2)? + 0.5)?,
+        );
+    }
+    let a = format!("{p}.attn");
+    weights.insert(
+        format!("{a}.wq_a.weight"),
+        rand_tensor(rng, &[Q_LORA, HIDDEN], WEIGHT_STD)?,
+    );
+    weights.insert(format!("{a}.q_norm.weight"), near_one(rng, &[Q_LORA])?);
+    weights.insert(
+        format!("{a}.wq_b.weight"),
+        rand_tensor(rng, &[HEADS * HEAD_DIM, Q_LORA], WEIGHT_STD)?,
+    );
+    weights.insert(
+        format!("{a}.wkv.weight"),
+        rand_tensor(rng, &[HEAD_DIM, HIDDEN], WEIGHT_STD)?,
+    );
+    weights.insert(format!("{a}.kv_norm.weight"), near_one(rng, &[HEAD_DIM])?);
+    weights.insert(
+        format!("{a}.wo_a.weight"),
+        rand_tensor(rng, &[O_GROUPS * O_LORA, in_per_group], WEIGHT_STD)?,
+    );
+    weights.insert(
+        format!("{a}.wo_b.weight"),
+        rand_tensor(rng, &[HIDDEN, O_GROUPS * O_LORA], WEIGHT_STD)?,
+    );
+    weights.insert(format!("{a}.attn_sink"), rand_tensor(rng, &[HEADS], 0.2)?);
+
+    let m = format!("{p}.ffn");
+    weights.insert(
+        format!("{m}.gate.weight"),
+        rand_tensor(rng, &[EXPERTS, HIDDEN], WEIGHT_STD)?,
+    );
+    weights.insert(format!("{m}.gate.bias"), rand_tensor(rng, &[EXPERTS], 0.3)?);
+    for e in 0..EXPERTS {
+        weights.insert(
+            format!("{m}.experts.{e}.w1.weight"),
+            rand_tensor(rng, &[MOE_INTERMEDIATE, HIDDEN], WEIGHT_STD)?,
+        );
+        weights.insert(
+            format!("{m}.experts.{e}.w3.weight"),
+            rand_tensor(rng, &[MOE_INTERMEDIATE, HIDDEN], WEIGHT_STD)?,
+        );
+        weights.insert(
+            format!("{m}.experts.{e}.w2.weight"),
+            rand_tensor(rng, &[HIDDEN, MOE_INTERMEDIATE], WEIGHT_STD)?,
+        );
+    }
+    weights.insert(
+        format!("{m}.shared_experts.w1.weight"),
+        rand_tensor(
+            rng,
+            &[MOE_INTERMEDIATE * SHARED_EXPERTS, HIDDEN],
+            WEIGHT_STD,
+        )?,
+    );
+    weights.insert(
+        format!("{m}.shared_experts.w3.weight"),
+        rand_tensor(
+            rng,
+            &[MOE_INTERMEDIATE * SHARED_EXPERTS, HIDDEN],
+            WEIGHT_STD,
+        )?,
+    );
+    weights.insert(
+        format!("{m}.shared_experts.w2.weight"),
+        rand_tensor(
+            rng,
+            &[HIDDEN, MOE_INTERMEDIATE * SHARED_EXPERTS],
+            WEIGHT_STD,
+        )?,
+    );
+
+    inference_tensor::safetensors::save(&weights, dir.path().join("model.safetensors"))?;
+    Ok(dir)
+}
+
+#[cfg(not(any(feature = "cuda", feature = "metal", feature = "vulkan")))]
+#[tokio::test]
+async fn deepseek_v4_tiny_mtp_hf_and_gguf_match_non_mtp() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let hf_dir = build_tiny_deepseek_v4_with_mtp(SPARSE_TOPK)?;
+    let gguf_dir = tempfile::tempdir()?;
+    convert_to_gguf(hf_dir.path(), gguf_dir.path())?;
+
+    let non_mtp = TextModelBuilder::new(hf_dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let hf_mtp = TextModelBuilder::new(hf_dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .with_builtin_mtp(Some(2))
+        .build()
+        .await?;
+    let gguf_mtp = GgufModelBuilder::new(
+        gguf_dir.path().to_string_lossy(),
+        vec![CONVERTED_GGUF.to_string()],
+    )
+    .with_tok_model_id(hf_dir.path().to_string_lossy())
+    .with_dtype(ModelDType::F32)
+    .with_force_cpu()
+    .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+    .with_builtin_mtp(Some(2))
+    .build()
+    .await?;
+
+    // Prompt length 125 + 10 decoded tokens crosses both HCA(128) and CSA(4) boundaries.
+    let prompt = make_prompt(125, 7, 3);
+    let base = greedy_decode(&non_mtp, &prompt, 10).await?;
+    let hf_out = greedy_decode(&hf_mtp, &prompt, 10).await?;
+    let gguf_out = greedy_decode(&gguf_mtp, &prompt, 10).await?;
+
+    assert_decode_close("HF MTP vs non-MTP", &base, &hf_out, 1e-4)?;
+    assert_decode_close("GGUF MTP vs non-MTP", &base, &gguf_out, 1e-4)?;
+    Ok(())
+}
+
+#[test]
+fn deepseek_v4_verify_rollback_matches_clean_prefix() -> anyhow::Result<()> {
+    use inference_models_other::deepseek_v4::{DeepseekV4, DeepseekV4Config};
+    use inference_nn::{
+        attention::FlashParams,
+        device_map::DummyDeviceMapper,
+        model::{ModelForwardContext, NormalLoadingMetadata, NormalModel},
+        paged_attention::AttentionImplementation,
+        speculative::{SpeculativeCommitRow, SpeculativeConfig, SpeculativeTargetMixin},
+        utils::varbuilder_utils::from_mmaped_safetensors,
+    };
+    use std::sync::Arc;
+
+    let hf_dir = build_tiny_deepseek_v4_with_mtp(SPARSE_TOPK)?;
+    let cfg_str = std::fs::read_to_string(hf_dir.path().join("config.json"))?;
+    let mut cfg = DeepseekV4Config::from_json(&cfg_str)?;
+    cfg.mtp = true;
+
+    let load_model = || -> anyhow::Result<DeepseekV4> {
+        let vb = from_mmaped_safetensors(
+            vec![hf_dir.path().join("model.safetensors")],
+            Some(inference_tensor::DType::F32),
+            &Device::Cpu,
+            Vec::new(),
+            true,
+            None,
+            |_| true,
+            Arc::new(|_| inference_nn::utils::varbuilder_utils::DeviceForLoadTensor::Base),
+        )?;
+        let meta = NormalLoadingMetadata {
+            mapper: Box::new(DummyDeviceMapper {
+                nm_device: Device::Cpu,
+            }),
+            loading_isq: false,
+            real_device: Device::Cpu,
+            multi_progress: Arc::new(indicatif::MultiProgress::new()),
+            matformer_slicing_config: None,
+            rope_pairing: None,
+            paged_kv: None,
+        };
+        Ok(DeepseekV4::new(
+            &cfg,
+            vb,
+            meta,
+            AttentionImplementation::Eager,
+        )?)
+    };
+
+    let mut verify_model = load_model()?;
+    let clean_model = load_model()?;
+    verify_model.attach_speculative(SpeculativeConfig::Mtp(
+        inference_nn::speculative::MtpConfig::builtin(Some(2)),
+    ))?;
+
+    let prompt = make_prompt(126, 7, 3);
+    let flash = FlashParams::empty(false);
+    let run_step = |model: &DeepseekV4, toks: &[u32], offset: usize| -> anyhow::Result<Tensor> {
+        let ids = Tensor::from_vec(toks.to_vec(), (1, toks.len()), &Device::Cpu)?;
+        let offsets = [offset];
+        let ctx_lens = [(0usize, toks.len())];
+        let pos_ids: Vec<usize> = (offset..offset + toks.len()).collect();
+        let mut ctx = ModelForwardContext::new(&offsets, &ctx_lens, &pos_ids, None, &flash);
+        Ok(model.forward(&ids, &mut ctx)?)
+    };
+
+    // Prefill 126 tokens on both models.
+    run_step(&verify_model, &prompt, 0)?;
+    run_step(&clean_model, &prompt, 0)?;
+
+    // Feed 4 verify tokens (crossing HCA 128 and CSA 128), then roll back to keep_rows = 2.
+    let verify_toks = [10u32, 11, 12, 13];
+    run_step(&verify_model, &verify_toks, 126)?;
+    verify_model.speculative_commit(&[SpeculativeCommitRow {
+        seq_id: 0,
+        batch_idx: 0,
+        keep_rows: 2,
+        accepted_all: false,
+        terminal: false,
+    }])?;
+
+    // Clean model receives only the 2 accepted tokens.
+    run_step(&clean_model, &verify_toks[..2], 126)?;
+
+    // Compare compressor states across HCA (layer 1) and CSA (layers 2, 3).
+    let mut vc = verify_model.cache().hybrid();
+    let mut cc = clean_model.cache().hybrid();
+    let vp = vc.dsv4_compressor_mut().expect("dsv4 pool");
+    let cp = cc.dsv4_compressor_mut().expect("dsv4 pool");
+    let check_opt = |label: &str, a: &Option<Tensor>, b: &Option<Tensor>| -> anyhow::Result<()> {
+        match (a, b) {
+            (None, None) => Ok(()),
+            (Some(ta), Some(tb)) => {
+                let va = ta.flatten_all()?.to_vec1::<f32>()?;
+                let vb = tb.flatten_all()?.to_vec1::<f32>()?;
+                let d = max_abs_diff(&va, &vb);
+                anyhow::ensure!(d < 1e-6, "{label}: diff {d}");
+                Ok(())
+            }
+            _ => anyhow::bail!("{label}: presence mismatch"),
+        }
+    };
+    for layer in [1usize, 2, 3] {
+        match (vp.layer_state_mut(0, layer)?, cp.layer_state_mut(0, layer)?) {
+            (
+                inference_nn::kv_cache::Dsv4LayerState::Hca(sa),
+                inference_nn::kv_cache::Dsv4LayerState::Hca(sb),
+            ) => {
+                assert_eq!(sa.entry_count, sb.entry_count);
+                check_opt("hca buffer_kv", &sa.buffer_kv, &sb.buffer_kv)?;
+                check_opt("hca compressed_kv", &sa.compressed_kv, &sb.compressed_kv)?;
+            }
+            (
+                inference_nn::kv_cache::Dsv4LayerState::Csa {
+                    main: ma,
+                    indexer: ia,
+                },
+                inference_nn::kv_cache::Dsv4LayerState::Csa {
+                    main: mb,
+                    indexer: ib,
+                },
+            ) => {
+                assert_eq!(ma.base.entry_count, mb.base.entry_count);
+                assert_eq!(ia.base.entry_count, ib.base.entry_count);
+                check_opt("csa main buf", &ma.base.buffer_kv, &mb.base.buffer_kv)?;
+                check_opt(
+                    "csa main comp",
+                    &ma.base.compressed_kv,
+                    &mb.base.compressed_kv,
+                )?;
+                check_opt("csa main overlap", &ma.overlap_kv, &mb.overlap_kv)?;
+                check_opt(
+                    "csa idx comp",
+                    &ia.base.compressed_kv,
+                    &ib.base.compressed_kv,
+                )?;
+                check_opt("csa idx overlap", &ia.overlap_kv, &ib.overlap_kv)?;
+            }
+            _ => anyhow::bail!("layer {layer} state kind mismatch"),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn deepseek_v4_tiny_mtp_cuda_paged_matches_non_mtp() -> anyhow::Result<()> {
+    if Device::new_cuda(0).is_err() {
+        eprintln!("SKIP deepseek_v4_tiny_mtp_cuda_paged_matches_non_mtp: no CUDA device");
+        return Ok(());
+    }
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let hf_dir = build_tiny_deepseek_v4_with_mtp(SPARSE_TOPK)?;
+    let gguf_dir = tempfile::tempdir()?;
+    convert_to_gguf(hf_dir.path(), gguf_dir.path())?;
+    let base_model = TextModelBuilder::new(hf_dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let mtp_model = TextModelBuilder::new(hf_dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .with_builtin_mtp(Some(2))
+        .build()
+        .await?;
+    let gguf_mtp = GgufModelBuilder::new(
+        gguf_dir.path().to_string_lossy(),
+        vec![CONVERTED_GGUF.to_string()],
+    )
+    .with_tok_model_id(hf_dir.path().to_string_lossy())
+    .with_dtype(ModelDType::F32)
+    .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+    .with_builtin_mtp(Some(2))
+    .build()
+    .await?;
+    let prompt = make_prompt(125, 7, 3);
+    let base = greedy_decode(&base_model, &prompt, 10).await?;
+    let mtp = greedy_decode(&mtp_model, &prompt, 10).await?;
+    let gguf = greedy_decode(&gguf_mtp, &prompt, 10).await?;
+    assert_decode_close("CUDA HF MTP vs non-MTP", &base, &mtp, 5e-4)?;
+    assert_decode_close("CUDA GGUF MTP vs non-MTP", &base, &gguf, 5e-4)?;
+    Ok(())
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn deepseek_v4_tiny_mtp_vulkan_paged_matches_non_mtp() -> anyhow::Result<()> {
+    if Device::new_vulkan(0).is_err() {
+        eprintln!("SKIP deepseek_v4_tiny_mtp_vulkan_paged_matches_non_mtp: no Vulkan device");
+        return Ok(());
+    }
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let hf_dir = build_tiny_deepseek_v4_with_mtp(SPARSE_TOPK)?;
+    let gguf_dir = tempfile::tempdir()?;
+    convert_to_gguf(hf_dir.path(), gguf_dir.path())?;
+    let base_model = TextModelBuilder::new(hf_dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let mtp_model = TextModelBuilder::new(hf_dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .with_builtin_mtp(Some(2))
+        .build()
+        .await?;
+    let gguf_mtp = GgufModelBuilder::new(
+        gguf_dir.path().to_string_lossy(),
+        vec![CONVERTED_GGUF.to_string()],
+    )
+    .with_tok_model_id(hf_dir.path().to_string_lossy())
+    .with_dtype(ModelDType::F32)
+    .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+    .with_builtin_mtp(Some(2))
+    .build()
+    .await?;
+    let prompt = make_prompt(125, 7, 3);
+    let base = greedy_decode(&base_model, &prompt, 10).await?;
+    let mtp = greedy_decode(&mtp_model, &prompt, 10).await?;
+    let gguf = greedy_decode(&gguf_mtp, &prompt, 10).await?;
+    assert_decode_close("Vulkan MTP vs non-MTP", &base, &mtp, VULKAN_LOGPROB_TOL)?;
+    assert_decode_close(
+        "Vulkan GGUF MTP vs non-MTP",
+        &base,
+        &gguf,
+        VULKAN_LOGPROB_TOL,
+    )?;
+    Ok(())
+}

@@ -1695,6 +1695,9 @@ fn build_deepseek_v4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> 
         .optional_f64("hyper_connection.epsilon")?
         .unwrap_or(1e-6);
     let num_hash_layers = metadata.optional_usize("hash_layer_count")?.unwrap_or(3);
+    let num_nextn_predict_layers = metadata
+        .optional_usize("nextn_predict_layers")?
+        .unwrap_or(0);
 
     let n_routed_experts = metadata.required_usize("expert_count")?;
     let num_experts_per_tok = metadata.required_usize("expert_used_count")?;
@@ -1840,6 +1843,10 @@ fn build_deepseek_v4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> 
     config.insert("rms_norm_eps".into(), json!(rms_norm_eps));
     config.insert("hidden_act".into(), json!("silu"));
     config.insert("tie_word_embeddings".into(), json!(false));
+    config.insert(
+        "num_nextn_predict_layers".into(),
+        json!(num_nextn_predict_layers),
+    );
     Ok(JsonValue::Object(config))
 }
 

@@ -11476,6 +11476,7 @@
           "nemotron_omni",
           "granite_speech",
           "lfm2vl",
+          "deepseek_v4_vl",
           "inkling2_vl",
           "vllama",
           "qwen2vl",
