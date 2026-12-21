@@ -1,5 +1,5 @@
-use inference_models_other::inkling2_vl::inputs_processor::Inkling2VlInputsProcessor;
-use inference_models_other::loaders::{Inkling2VlLoader, MAX_IMAGE_CELLS};
+use inference_models_ssm::inkling2_vl::inputs_processor::Inkling2VlInputsProcessor;
+use inference_models_ssm::loaders::{Inkling2VlLoader, MAX_IMAGE_CELLS};
 
 use super::{Config, IMAGE_PAD_TOKEN};
 use crate::pipeline::MessagesAction;

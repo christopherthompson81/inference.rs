@@ -1,0 +1,45 @@
+//! DeepSeek, GLM, and Kimi model families (MLA/DSA/KDA text backbones and paired vision towers).
+#![deny(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+
+use inference_nn::serde_default_fn;
+use inference_nn::{
+    amoe, attention, decoder, device_map, dsa, gdn, kv_cache, layers, media_inputs, mla, model,
+    moe, ops, paged_attention, speculative, utils,
+};
+
+pub mod deepseek;
+pub mod deepseek_family;
+#[cfg(test)]
+mod deepseek_family_tests;
+pub mod deepseek_ocr;
+pub mod deepseek_v4;
+pub mod deepseek_v4_mtp;
+pub mod deepseek_v4_vl;
+pub mod glm4;
+pub mod glm4_moe;
+pub mod glm4_moe_lite;
+#[cfg(test)]
+mod glm4_tests;
+pub mod glm4v;
+pub mod glm5_next;
+pub mod glm5_next_vl;
+pub mod glm5v;
+pub mod glm_moe_dsa;
+pub mod kimi_k3;
+pub mod kimi_k3_vl;
+pub mod kimi_linear;
+pub mod kimi_vl;
+pub mod loaders;
+
+inference_nn::json_config!(
+    deepseek::DeepSeekConfig,
+    deepseek_ocr::config::Config,
+    deepseek_v4::DeepseekV4Config,
+    glm4::Config,
+    glm4_moe::Glm4MoeConfig,
+    glm4_moe_lite::Glm4MoeLiteConfig,
+    glm5v::config::Config,
+    glm_moe_dsa::GlmMoeDsaConfig,
+    kimi_linear::Config,
+    kimi_vl::config::Config,
+);

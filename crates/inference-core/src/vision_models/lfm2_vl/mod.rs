@@ -1,5 +1,5 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
-pub(crate) use inference_models_other::lfm2_vl::*;
+pub(crate) use inference_models_ssm::lfm2_vl::*;
 
 pub(crate) mod processor;

@@ -1,7 +1,7 @@
 //! Builds a tiny random-weight Granite 4 Vision checkpoint at test time.
 #![allow(dead_code)]
 
-use inference_models_other::granite4_vision::{Config, Granite4VisionModel};
+use inference_models_ssm::granite4_vision::{Config, Granite4VisionModel};
 use inference_nn::paged_attention::AttentionImplementation;
 
 #[path = "recording.rs"]

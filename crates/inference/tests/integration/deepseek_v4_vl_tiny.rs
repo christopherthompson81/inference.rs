@@ -15,8 +15,8 @@ use inference::{
     TextMessageRole,
 };
 use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
-use inference_models_other::deepseek_v4::{DeepseekV4, DeepseekV4Config, Dsv4ImageSpan};
-use inference_models_other::deepseek_v4_vl::{
+use inference_models_deepseek::deepseek_v4::{DeepseekV4, DeepseekV4Config, Dsv4ImageSpan};
+use inference_models_deepseek::deepseek_v4_vl::{
     Config as DeepSeekV4VlConfig, vision::DeepseekV4VisionTower,
 };
 use inference_nn::{

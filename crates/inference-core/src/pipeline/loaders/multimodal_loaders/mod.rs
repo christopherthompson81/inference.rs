@@ -79,11 +79,13 @@ macro_rules! multimodal_loader_dispatch {
 
             #[cfg_attr(
                 not(any(
+                    feature = "models-deepseek",
                     feature = "models-gemma",
                     feature = "models-llama",
                     feature = "models-other",
                     feature = "models-phi",
-                    feature = "models-qwen"
+                    feature = "models-qwen",
+                    feature = "models-ssm"
                 )),
                 allow(unused_variables)
             )]
@@ -122,6 +124,11 @@ inference_nn::multimodal_loader_table!(multimodal_loader_dispatch);
 
 mod auto;
 pub use auto::*;
+#[cfg(feature = "models-deepseek")]
+pub use inference_models_deepseek::loaders::{
+    DeepSeekV4VlLoader, DeepseekOcrLoader, Glm4vLoader, Glm4vMoeLoader, Glm5NextVlLoader,
+    Glm5vLoader, KimiK3VlLoader, KimiK25Loader, KimiVlLoader,
+};
 #[cfg(feature = "models-gemma")]
 pub use inference_models_gemma::loaders::{
     DiffusionGemmaLoader, Gemma3Loader, Gemma3nLoader, Gemma4Loader, MERaLiON2Loader,
@@ -132,12 +139,7 @@ pub use inference_models_llama::loaders::{
     UltravoxLoader, VLlama4Loader, VLlamaLoader, VoxtralChatLoader, VoxtralLoader,
 };
 #[cfg(feature = "models-other")]
-pub use inference_models_other::loaders::{
-    DeepSeekV4VlLoader, DeepseekOcrLoader, Glm4vLoader, Glm4vMoeLoader, Glm5NextVlLoader,
-    Glm5vLoader, Granite4VisionLoader, GraniteSpeechLoader, Inkling2VlLoader, KimiK3VlLoader,
-    KimiK25Loader, KimiVlLoader, Lfm2VlLoader, MinimaxM3VlLoader, NemotronOmniLoader,
-    NemotronTranscribeLoader, PaddleOcrVlLoader,
-};
+pub use inference_models_other::loaders::{MinimaxM3VlLoader, PaddleOcrVlLoader};
 #[cfg(feature = "models-phi")]
 pub use inference_models_phi::loaders::{Phi3VLoader, Phi4MMLoader};
 #[cfg(feature = "models-qwen")]
@@ -146,13 +148,20 @@ pub use inference_models_qwen::loaders::{
     Qwen2AudioLoader, Qwen2VLLoader, Qwen3_5Loader, Qwen3_5MoeLoader, Qwen3AsrLoader,
     Qwen3VLLoader, Qwen3VLMoELoader, VibeVoiceAsrLoader,
 };
+#[cfg(feature = "models-ssm")]
+pub use inference_models_ssm::loaders::{
+    Granite4VisionLoader, GraniteSpeechLoader, Inkling2VlLoader, Lfm2VlLoader, NemotronOmniLoader,
+    NemotronTranscribeLoader,
+};
 
 #[cfg(all(
     test,
+    feature = "models-deepseek",
     feature = "models-gemma",
     feature = "models-llama",
     feature = "models-other",
     feature = "models-phi",
-    feature = "models-qwen"
+    feature = "models-qwen",
+    feature = "models-ssm"
 ))]
 mod tests;

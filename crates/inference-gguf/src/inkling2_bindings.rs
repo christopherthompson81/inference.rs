@@ -1,4 +1,4 @@
-//! Inkling 2 from llama.cpp's `inkling2_loop` GGUFs, bound to the names `inference_models_other::inkling2` reads
+//! Inkling 2 from llama.cpp's `inkling2_loop` GGUFs, bound to the names `inference_models_ssm::inkling2` reads
 //! (transformers' module names where it has them, `loop.*` for the looped layers' message queries and controllers).
 
 use anyhow::Result;

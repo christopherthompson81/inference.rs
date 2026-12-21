@@ -46,7 +46,7 @@ Each model family is its own crate (`inference-models-{gemma,llama,other,phi,qwe
 | Feature | Crates | Purpose |
 |---|---|---|
 | `all-models` | `inference-cli`, `inference`, `inference-core`, `inference-server-core`, `inference-api`, `inference-ffi` | Every model family. On by default in each. |
-| `models-gemma`, `models-llama`, `models-other`, `models-phi`, `models-qwen` | as above | One family. With `--no-default-features`, list the families to build; a smaller set builds faster and, for `inference-ffi`, ships a smaller library. |
+| `models-deepseek`, `models-gemma`, `models-llama`, `models-other`, `models-phi`, `models-qwen`, `models-ssm` | as above | One family. With `--no-default-features`, list the families to build; a smaller set builds faster and, for `inference-ffi`, ships a smaller library. |
 
 ## Enabling features
 

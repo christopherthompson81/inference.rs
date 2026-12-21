@@ -1,3 +1,3 @@
 # `inference-models-other`
 
-Models from other families: DeepSeek 2/3, GLM-4 and its MoE variants, GPT-OSS, Granite, Hunyuan, LFM2 and StarCoder2 text models, and LFM2-VL and PaddleOCR-VL. Built on `inference-nn`; loaded through `inference-core`.
+Remaining model families: BERT-family, Jina v3, ModernBERT, NeoBERT and Nomic BERT encoders; MiniMax-Text-01/M1/M2/M3/M3-VL; ERNIE 4.5, EXAONE 3.x/4.0/K-EXAONE, GPT-OSS, Hunyuan, OLMo/OLMoE, PaddleOCR-VL, Seed-OSS, and StarCoder2. Built on `inference-nn`; loaded through `inference-core`.

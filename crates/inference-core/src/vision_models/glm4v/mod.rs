@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
-use inference_models_other::glm4v::inputs_processor::{Glm4vInputsProcessor, Glm4vProcessorMeta};
-use inference_models_other::glm4v::{Glm4vConfig, Glm4vMoeConfig};
-use inference_models_other::loaders::{Glm4vLoader, Glm4vMoeLoader};
+use inference_models_deepseek::glm4v::inputs_processor::{
+    Glm4vInputsProcessor, Glm4vProcessorMeta,
+};
+use inference_models_deepseek::glm4v::{Glm4vConfig, Glm4vMoeConfig};
+use inference_models_deepseek::loaders::{Glm4vLoader, Glm4vMoeLoader};
 use inference_nn::media_inputs::processor::MultimodalInputsProcessor;
 
 use crate::pipeline::{InputsProcessor, MessagesAction, Processor};

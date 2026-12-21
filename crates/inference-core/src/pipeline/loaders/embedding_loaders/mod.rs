@@ -190,15 +190,20 @@ impl EmbeddingLoaderType {
             Self::NeoBert => Ok(NeoBertLoader::boxed()),
             #[cfg(feature = "models-other")]
             Self::ModernBertDecision => Ok(ModernBertDecisionLoader::boxed()),
-            #[cfg(feature = "models-other")]
+            #[cfg(feature = "models-ssm")]
             Self::Lfm2Decision => Ok(Lfm2DecisionLoader::boxed()),
+            #[cfg(not(feature = "models-ssm"))]
+            Self::Lfm2Decision => {
+                anyhow::bail!(
+                    "architecture `{self}` is not built in; enable the `models-ssm` feature"
+                )
+            }
             #[cfg(not(feature = "models-other"))]
             Self::Bert
             | Self::NomicBert
             | Self::ModernBert
             | Self::NeoBert
-            | Self::ModernBertDecision
-            | Self::Lfm2Decision => {
+            | Self::ModernBertDecision => {
                 anyhow::bail!(
                     "architecture `{self}` is not built in; enable the `models-other` feature"
                 )
@@ -365,11 +370,12 @@ pub use inference_models_gemma::loaders::EmbeddingGemmaLoader;
 pub use inference_models_llama::loaders::LlamaEmbeddingLoader;
 #[cfg(feature = "models-other")]
 pub use inference_models_other::loaders::{
-    BertLoader, Lfm2DecisionLoader, ModernBertDecisionLoader, ModernBertLoader, NeoBertLoader,
-    NomicBertLoader,
+    BertLoader, ModernBertDecisionLoader, ModernBertLoader, NeoBertLoader, NomicBertLoader,
 };
 #[cfg(feature = "models-qwen")]
 pub use inference_models_qwen::loaders::Qwen3EmbeddingLoader;
+#[cfg(feature = "models-ssm")]
+pub use inference_models_ssm::loaders::Lfm2DecisionLoader;
 
 /// Load a model based on the Hugging Face Transformers -CausalLM model class
 pub struct AutoEmbeddingLoader;

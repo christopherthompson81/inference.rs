@@ -1,7 +1,7 @@
-use inference_models_other::deepseek_ocr::inputs_processor::{
+use inference_models_deepseek::deepseek_ocr::inputs_processor::{
     DeepseekOcrInputsProcessor, IMAGE_TOKEN,
 };
-use inference_models_other::loaders::DeepseekOcrLoader;
+use inference_models_deepseek::loaders::DeepseekOcrLoader;
 
 use super::config::Config;
 use crate::pipeline::MessagesAction;

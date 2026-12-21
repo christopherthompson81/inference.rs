@@ -1,8 +1,8 @@
-use inference_models_other::deepseek_v4_vl::{
+use inference_models_deepseek::deepseek_v4_vl::{
     Config,
     inputs_processor::{DeepSeekV4VlInputsProcessor, IMAGE_PLACEHOLDER},
 };
-use inference_models_other::loaders::DeepSeekV4VlLoader;
+use inference_models_deepseek::loaders::DeepSeekV4VlLoader;
 
 use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor_with_placeholder;

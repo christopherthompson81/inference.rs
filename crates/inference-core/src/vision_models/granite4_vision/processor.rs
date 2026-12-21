@@ -1,7 +1,7 @@
-use inference_models_other::granite4_vision::inputs_processor::{
+use inference_models_ssm::granite4_vision::inputs_processor::{
     Granite4VisionInputsProcessor, IMAGE_TOKEN,
 };
-use inference_models_other::loaders::Granite4VisionLoader;
+use inference_models_ssm::loaders::Granite4VisionLoader;
 
 use super::config::Config;
 use crate::pipeline::MessagesAction;

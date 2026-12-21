@@ -17,14 +17,13 @@ use serde::Serialize;
 use crate::{
     amoe::AnyMoeBaseModelMixin,
     attention::{AttentionMask, FlashParams, SdpaParams},
-    decision::{DecisionMedia, DecisionRows},
+    decision::{DecisionBlock, DecisionMedia, DecisionRows, select_markers},
     layers::{
         RmsNorm, RotaryEmbedding, Sdpa, apply_rotary_preselected_qk, dense_embedding, layer_norm,
     },
     lfm2_vl,
     media_inputs::{image_processor::ImagePreProcessor, preprocessor_config::PreProcessorConfig},
     model::{EmbeddingModel, IsqModel, NormalLoadingMetadata},
-    modern_bert_decision::{self, Block},
     utils::unvarbuilder::UnVarBuilder,
 };
 
@@ -370,7 +369,7 @@ pub struct Model {
     layers: Vec<TrunkLayer>,
     norm: RmsNorm,
     type_emb: Embedding,
-    blocks: Vec<Block>,
+    blocks: Vec<DecisionBlock>,
     scorer_norm: LayerNorm,
     scorer_hidden: Arc<dyn QuantMethod>,
     scorer_out: Arc<dyn QuantMethod>,
@@ -465,7 +464,7 @@ impl Model {
             .map(|i| {
                 let vb = head.pp(BLOCKS).pp(i);
                 let ff = cfg.intermediate_sizes[i];
-                Ok(Block::from_parts(
+                Ok(DecisionBlock::from_parts(
                     (norm(vb.pp("attn_norm"))?, norm(vb.pp("ffn_norm"))?),
                     (
                         linear(width, 3 * width, true, vb.pp("attn_qkv"))?,
@@ -712,7 +711,7 @@ impl EmbeddingModel for Model {
                         markers: vec![rows.markers[row].iter().map(|m| m + shift).collect()],
                         media: vec![None],
                     };
-                    picked.push(modern_bert_decision::Model::markers(&xs, &one)?);
+                    picked.push(select_markers(&xs, &one)?);
                 }
                 let most = picked
                     .iter()
@@ -747,7 +746,7 @@ impl EmbeddingModel for Model {
                     .to_dtype(DType::F32);
             }
         };
-        let picked = modern_bert_decision::Model::markers(&xs, rows)?;
+        let picked = select_markers(&xs, rows)?;
         let hidden = self
             .scorer_hidden
             .forward(&self.scorer_norm.forward(&picked)?)?

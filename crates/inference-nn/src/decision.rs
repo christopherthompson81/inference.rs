@@ -784,6 +784,167 @@ fn noul_description<'a>(question: &'a DecisionQuestion, key: &str) -> Option<&'a
         .filter(|description| !description.is_empty())
 }
 
+// torch's MultiheadAttention in decision heads splits the width into heads of 64
+const DECISION_HEAD_DIM: usize = 64;
+// torch's LayerNorm default
+const DECISION_NORM_EPS: f64 = 1e-5;
+
+/// torch's pre-norm `TransformerEncoderLayer`: `x + attn(norm1(x))`, then `x + linear2(relu(linear1(norm2(x))))`.
+pub struct DecisionBlock {
+    pub norm1: inference_tensor::nn::LayerNorm,
+    in_proj: std::sync::Arc<dyn inference_quant::QuantMethod>,
+    out_proj: std::sync::Arc<dyn inference_quant::QuantMethod>,
+    pub norm2: inference_tensor::nn::LayerNorm,
+    linear1: std::sync::Arc<dyn inference_quant::QuantMethod>,
+    linear2: std::sync::Arc<dyn inference_quant::QuantMethod>,
+    heads: usize,
+}
+
+impl DecisionBlock {
+    pub fn new(
+        width: usize,
+        vb: inference_quant::ShardedVarBuilder,
+    ) -> inference_tensor::Result<Self> {
+        use inference_quant::QuantMethod;
+        let norm = |size: usize, vb: inference_quant::ShardedVarBuilder| {
+            crate::layers::layer_norm(
+                size,
+                inference_tensor::nn::LayerNormConfig {
+                    eps: DECISION_NORM_EPS,
+                    remove_mean: true,
+                    affine: true,
+                },
+                vb,
+            )
+        };
+        let linear = |i: usize, o: usize, vb: inference_quant::ShardedVarBuilder| {
+            inference_quant::linear(i, o, &None, vb)
+        };
+        let attn = vb.pp("self_attn");
+        Ok(Self {
+            norm1: norm(width, vb.pp("norm1"))?,
+            // torch keeps q, k and v as one `in_proj_weight` / `in_proj_bias`, outside ISQ's names
+            in_proj: std::sync::Arc::new(inference_quant::UnquantLinear::new(
+                inference_quant::QuantMethodConfig::Unquantized(inference_tensor::nn::Linear::new(
+                    attn.get((3 * width, width), "in_proj_weight")?,
+                    Some(attn.get(3 * width, "in_proj_bias")?),
+                )),
+            )?),
+            out_proj: linear(width, width, attn.pp("out_proj"))?,
+            norm2: norm(width, vb.pp("norm2"))?,
+            linear1: linear(width, 4 * width, vb.pp("linear1"))?,
+            linear2: linear(4 * width, width, vb.pp("linear2"))?,
+            heads: (width / DECISION_HEAD_DIM).max(1),
+        })
+    }
+
+    /// A block from its parts, under whatever names a checkpoint gives them.
+    pub fn from_parts(
+        norms: (
+            inference_tensor::nn::LayerNorm,
+            inference_tensor::nn::LayerNorm,
+        ),
+        attention: (
+            std::sync::Arc<dyn inference_quant::QuantMethod>,
+            std::sync::Arc<dyn inference_quant::QuantMethod>,
+        ),
+        mlp: (
+            std::sync::Arc<dyn inference_quant::QuantMethod>,
+            std::sync::Arc<dyn inference_quant::QuantMethod>,
+        ),
+        width: usize,
+    ) -> Self {
+        Self {
+            norm1: norms.0,
+            in_proj: attention.0,
+            out_proj: attention.1,
+            norm2: norms.1,
+            linear1: mlp.0,
+            linear2: mlp.1,
+            heads: (width / DECISION_HEAD_DIM).max(1),
+        }
+    }
+
+    pub fn forward(
+        &self,
+        xs: &inference_tensor::Tensor,
+    ) -> inference_tensor::Result<inference_tensor::Tensor> {
+        self.forward_masked(xs, &crate::attention::AttentionMask::None)
+    }
+
+    /// As `forward`, under an attention mask (d1-omni's media and text read only their own kind).
+    #[allow(clippy::cast_precision_loss)]
+    pub fn forward_masked(
+        &self,
+        xs: &inference_tensor::Tensor,
+        mask: &crate::attention::AttentionMask,
+    ) -> inference_tensor::Result<inference_tensor::Tensor> {
+        use inference_tensor::nn::Module;
+        let (b_sz, seq_len, width) = xs.dims3()?;
+        let head_dim = width / self.heads;
+        let qkv = self.in_proj.forward(&self.norm1.forward(xs)?)?;
+        let heads = |i: usize| {
+            qkv.narrow(inference_tensor::D::Minus1, i * width, width)?
+                .reshape((b_sz, seq_len, self.heads, head_dim))?
+                .transpose(1, 2)?
+                .contiguous()
+        };
+        let params = crate::attention::SdpaParams {
+            n_kv_groups: 1,
+            sliding_window: None,
+            softcap: None,
+            softmax_scale: 1.0 / (head_dim as f32).sqrt(),
+            sinks: None,
+            chunk: None,
+        };
+        // batches hold equal-length prompts, so no padding is masked
+        let attn = crate::layers::Sdpa.run_attention(
+            &heads(0)?,
+            &heads(1)?,
+            &heads(2)?,
+            mask,
+            Some(&crate::attention::FlashParams::empty(false)),
+            &params,
+        )?;
+        let attn = attn.transpose(1, 2)?.reshape((b_sz, seq_len, width))?;
+        let xs = (xs + self.out_proj.forward(&attn)?)?;
+        let ff = self
+            .linear2
+            .forward(&self.linear1.forward(&self.norm2.forward(&xs)?)?.relu()?)?;
+        xs + ff
+    }
+}
+
+/// Gathers each row's option marker states and zero-pads shorter rows to the batch's max option count.
+pub fn select_markers(
+    xs: &inference_tensor::Tensor,
+    rows: &DecisionRows,
+) -> inference_tensor::Result<inference_tensor::Tensor> {
+    let width = xs.dim(inference_tensor::D::Minus1)?;
+    let most = rows.markers.iter().map(Vec::len).max().unwrap_or(0);
+    let picked = rows
+        .markers
+        .iter()
+        .enumerate()
+        .map(|(row, markers)| {
+            let index = inference_tensor::Tensor::new(markers.as_slice(), xs.device())?;
+            let states = xs.get(row)?.index_select(&index, 0)?;
+            // rows with fewer options pad to the batch's most; the caller reads only its own
+            match most - markers.len() {
+                0 => Ok(states),
+                pad => inference_tensor::Tensor::cat(
+                    &[
+                        states,
+                        inference_tensor::Tensor::zeros((pad, width), xs.dtype(), xs.device())?,
+                    ],
+                    0,
+                ),
+            }
+        })
+        .collect::<inference_tensor::Result<Vec<_>>>()?;
+    inference_tensor::Tensor::stack(&picked, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

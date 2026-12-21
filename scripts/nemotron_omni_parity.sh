@@ -129,5 +129,5 @@ if [[ ! " ${ours[*]} " =~ " --cpu " ]] && command -v nvcc >/dev/null 2>&1; then
 fi
 source_args=(--checkpoint "$checkpoint")
 [[ " ${ours[*]} " =~ " --gguf " ]] && source_args=()
-cargo run --manifest-path "$root/Cargo.toml" -q -p inference-models-other --example nemotron_omni_parity \
+cargo run --manifest-path "$root/Cargo.toml" -q -p inference-models-ssm --example nemotron_omni_parity \
     "${features[@]}" -- "${source_args[@]}" --dumps "$dumps" "${ours[@]}"

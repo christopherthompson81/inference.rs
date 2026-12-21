@@ -38,26 +38,6 @@ fn decoder_text() -> Value {
 }
 
 #[test]
-fn glm4_sizing() {
-    let mut config = decoder_text();
-    config["sliding_window"] = json!(null);
-    config["partial_rotary_factor"] = json!(0.5);
-    config["head_dim"] = json!(HEAD_DIM);
-    config["attention_bias"] = json!(true);
-    assert_eq!(
-        sizing(&GLM4Loader, &config),
-        // KV metadata reports the config head_dim the model builds with; master reported hidden_size / heads (16)
-        ((174080, 88064), (2, 32, 32), (256, 3, 64, 4))
-    );
-    config["attention_bias"] = json!(null);
-    assert_eq!(
-        sizing(&GLM4Loader, &config),
-        // q/k/v biases only when attention_bias is set, as the model loads them; master always counted them (174080)
-        ((173056, 87040), (2, 32, 32), (256, 3, 64, 4))
-    );
-}
-
-#[test]
 fn starcoder2_sizing() {
     let mut config = decoder_text();
     config["hidden_act"] = json!("gelu_pytorch_tanh");

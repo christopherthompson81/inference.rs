@@ -2496,12 +2496,14 @@ dependencies = [
  "inference-json",
  "inference-layout",
  "inference-macros",
+ "inference-models-deepseek",
  "inference-models-diffusion",
  "inference-models-gemma",
  "inference-models-llama",
  "inference-models-other",
  "inference-models-qwen",
  "inference-models-speech",
+ "inference-models-ssm",
  "inference-nn",
  "inference-quant",
  "inference-recon",
@@ -2730,6 +2732,7 @@ dependencies = [
  "inference-gguf",
  "inference-json",
  "inference-mcp",
+ "inference-models-deepseek",
  "inference-models-diffusion",
  "inference-models-gemma",
  "inference-models-llama",
@@ -2737,6 +2740,7 @@ dependencies = [
  "inference-models-phi",
  "inference-models-qwen",
  "inference-models-speech",
+ "inference-models-ssm",
  "inference-nn",
  "inference-paged-attn",
  "inference-protocol",
@@ -2864,11 +2868,13 @@ dependencies = [
  "anyhow",
  "half",
  "hf-hub",
+ "inference-models-deepseek",
  "inference-models-gemma",
  "inference-models-llama",
  "inference-models-other",
  "inference-models-phi",
  "inference-models-qwen",
+ "inference-models-ssm",
  "inference-nn",
  "inference-quant",
  "inference-tensor",
@@ -3042,6 +3048,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "inference-models-deepseek"
+version = "0.0.27"
+dependencies = [
+ "anyhow",
+ "image",
+ "inference-json",
+ "inference-nn",
+ "inference-quant",
+ "inference-tensor",
+ "inference-vision",
+ "regex",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tokenizers",
+]
+
+[[package]]
 name = "inference-models-diffusion"
 version = "0.0.27"
 dependencies = [
@@ -3121,21 +3145,13 @@ name = "inference-models-other"
 version = "0.0.27"
 dependencies = [
  "anyhow",
- "clap",
  "image",
  "indicatif 0.18.3",
- "inference-audio",
- "inference-drafters",
- "inference-gguf",
  "inference-json",
- "inference-models-speech",
  "inference-nn",
  "inference-quant",
  "inference-tensor",
  "inference-vision",
- "itertools 0.14.0",
- "rand 0.9.4",
- "rand_distr",
  "regex",
  "safetensors",
  "serde",
@@ -3143,8 +3159,6 @@ dependencies = [
  "tempfile",
  "tokenizers",
  "tracing",
- "unicode-normalization",
- "unicode_categories",
 ]
 
 [[package]]
@@ -3220,6 +3234,34 @@ dependencies = [
  "tracing",
  "unicode-normalization",
  "vernacula-phonemizer",
+]
+
+[[package]]
+name = "inference-models-ssm"
+version = "0.0.27"
+dependencies = [
+ "anyhow",
+ "clap",
+ "image",
+ "indicatif 0.18.3",
+ "inference-audio",
+ "inference-drafters",
+ "inference-gguf",
+ "inference-json",
+ "inference-models-speech",
+ "inference-nn",
+ "inference-quant",
+ "inference-tensor",
+ "inference-vision",
+ "itertools 0.14.0",
+ "regex",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tokenizers",
+ "tracing",
+ "unicode-normalization",
+ "unicode_categories",
 ]
 
 [[package]]

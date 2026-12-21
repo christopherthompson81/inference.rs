@@ -59,6 +59,12 @@ inference_nn::normal_loader_table!(normal_loader_dispatch);
 
 mod auto;
 pub use auto::*;
+#[cfg(feature = "models-deepseek")]
+pub use inference_models_deepseek::loaders::{
+    DeepSeekV2Loader, DeepSeekV3Loader, DeepSeekV4Loader, DeepSeekV32Loader, GLM4Loader,
+    GLM4MoeLiteLoader, GLM4MoeLoader, Glm5NextLoader, GlmMoeDsaLoader, KimiK3Loader,
+    KimiLinearLoader,
+};
 #[cfg(feature = "models-gemma")]
 pub use inference_models_gemma::loaders::{Gemma2Loader, GemmaLoader};
 #[cfg(feature = "models-llama")]
@@ -67,13 +73,9 @@ pub use inference_models_llama::loaders::{
 };
 #[cfg(feature = "models-other")]
 pub use inference_models_other::loaders::{
-    ArwkvLoader, DeepSeekV2Loader, DeepSeekV3Loader, DeepSeekV4Loader, DeepSeekV32Loader,
-    Ernie4_5Loader, Ernie4_5MoeLoader, Exaone4Loader, ExaoneLoader, ExaoneMoeLoader,
-    FalconH1Loader, GLM4Loader, GLM4MoeLiteLoader, GLM4MoeLoader, Glm5NextLoader, GlmMoeDsaLoader,
-    GptOssLoader, GraniteMoeHybridLoader, HunYuanDenseV1Loader, HunYuanMoEV1Loader, Inkling2Loader,
-    JambaLoader, KimiK3Loader, KimiLinearLoader, Lfm2Loader, Mamba2Loader, MambaLoader,
-    Minimax01Loader, MinimaxM2Loader, MinimaxM3Loader, NemotronHLoader, Olmo2Loader, OlmoLoader,
-    OlmoeLoader, Qrwkv6Loader, Rwkv6Loader, Rwkv7Loader, SeedOssLoader, Starcoder2Loader,
+    Ernie4_5Loader, Ernie4_5MoeLoader, Exaone4Loader, ExaoneLoader, ExaoneMoeLoader, GptOssLoader,
+    HunYuanDenseV1Loader, HunYuanMoEV1Loader, Minimax01Loader, MinimaxM2Loader, MinimaxM3Loader,
+    Olmo2Loader, OlmoLoader, OlmoeLoader, SeedOssLoader, Starcoder2Loader,
 };
 #[cfg(feature = "models-phi")]
 pub use inference_models_phi::loaders::{Phi2Loader, Phi3_5MoELoader, Phi3Loader};
@@ -82,13 +84,20 @@ pub use inference_models_qwen::loaders::{
     Qwen2Loader, Qwen2MoeLoader, Qwen3_5MoeTextLoader, Qwen3_5TextLoader, Qwen3Loader,
     Qwen3MoELoader, Qwen3NextLoader, QwenLoader,
 };
+#[cfg(feature = "models-ssm")]
+pub use inference_models_ssm::loaders::{
+    ArwkvLoader, FalconH1Loader, GraniteMoeHybridLoader, Inkling2Loader, JambaLoader, Lfm2Loader,
+    Mamba2Loader, MambaLoader, NemotronHLoader, Qrwkv6Loader, Rwkv6Loader, Rwkv7Loader,
+};
 
 #[cfg(all(
     test,
+    feature = "models-deepseek",
     feature = "models-gemma",
     feature = "models-llama",
     feature = "models-other",
     feature = "models-phi",
-    feature = "models-qwen"
+    feature = "models-qwen",
+    feature = "models-ssm"
 ))]
 mod tests;

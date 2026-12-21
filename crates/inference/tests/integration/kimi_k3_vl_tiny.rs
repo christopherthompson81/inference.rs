@@ -607,7 +607,7 @@ fn kimi_k3_vl_pytorch_vision_parity_when_fixture_present() -> anyhow::Result<()>
     };
     let dir = Path::new(&fixture);
     let cfg_str = std::fs::read_to_string(dir.join("config.json"))?;
-    let cfg = inference_models_other::kimi_k3_vl::Config::from_json(&cfg_str)?;
+    let cfg = inference_models_deepseek::kimi_k3_vl::Config::from_json(&cfg_str)?;
     let refs = inference_tensor::safetensors::load(dir.join("ref.safetensors"), &Device::Cpu)?;
     let thw = refs["grid_thw"].to_vec1::<i64>()?;
     let (t, h, w) = (thw[0] as usize, thw[1] as usize, thw[2] as usize);

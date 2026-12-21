@@ -1,0 +1,42 @@
+[package]
+name = "inference-models-ssm"
+readme = "README.md"
+authors = ["Chris Thompson", "Eric Buehler"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+license.workspace = true
+
+[dependencies]
+inference-json.workspace = true
+anyhow.workspace = true
+inference-tensor.workspace = true
+inference-drafters.workspace = true
+image.workspace = true
+inference-audio.workspace = true
+inference-models-speech.workspace = true
+inference-nn.workspace = true
+inference-quant.workspace = true
+inference-vision.workspace = true
+itertools.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokenizers.workspace = true
+tracing.workspace = true
+unicode-normalization.workspace = true
+unicode_categories.workspace = true
+
+[dev-dependencies]
+clap.workspace = true
+indicatif.workspace = true
+inference-gguf.workspace = true
+safetensors.workspace = true
+
+[features]
+cuda = ["inference-drafters/cuda", "inference-tensor/cuda", "inference-quant/cuda", "inference-nn/cuda", "inference-models-speech/cuda"]
+metal = ["inference-drafters/metal", "inference-tensor/metal", "inference-quant/metal", "inference-nn/metal", "inference-models-speech/metal"]

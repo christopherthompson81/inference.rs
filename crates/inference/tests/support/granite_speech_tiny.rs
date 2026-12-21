@@ -1,7 +1,7 @@
 //! Builds a tiny random-weight Granite Speech checkpoint at test time.
 #![allow(dead_code)]
 
-use inference_models_other::granite_speech::{Config, GraniteSpeechModel};
+use inference_models_ssm::granite_speech::{Config, GraniteSpeechModel};
 use inference_nn::paged_attention::AttentionImplementation;
 
 #[path = "recording.rs"]

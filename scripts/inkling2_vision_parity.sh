@@ -39,7 +39,7 @@ features=()
 if [[ ! " ${ours[*]} " =~ " --cpu " ]] && command -v nvcc >/dev/null 2>&1; then
     features=(--features cuda)
 fi
-cargo build --manifest-path "$root/Cargo.toml" -q -p inference-models-other --example inkling2_vision_parity \
+cargo build --manifest-path "$root/Cargo.toml" -q -p inference-models-ssm --example inkling2_vision_parity \
     "${features[@]}"
 example="$root/target/debug/examples/inkling2_vision_parity"
 rows_wide=$("$python" -P -c "import json, sys; print(json.load(open(sys.argv[1]))['vision_config']['text_hidden_size'])" \

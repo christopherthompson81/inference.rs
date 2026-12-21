@@ -51,11 +51,13 @@ rand_distr.workspace = true
 [features]
 default = ["all-models"]
 all-models = ["inference-core/all-models"]
+models-deepseek = ["inference-core/models-deepseek"]
 models-gemma = ["inference-core/models-gemma"]
 models-llama = ["inference-core/models-llama"]
 models-other = ["inference-core/models-other"]
 models-phi = ["inference-core/models-phi"]
 models-qwen = ["inference-core/models-qwen"]
+models-ssm = ["inference-core/models-ssm"]
 cuda = [
     "inference-core/cuda",
     "inference-selection/cuda",
