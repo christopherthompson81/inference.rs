@@ -953,6 +953,16 @@ pub fn gptoss_swiglu_fused(gate: &Tensor, up: &Tensor, alpha: f32, limit: f32) -
 
     let gate = gate.contiguous()?;
     let up = up.contiguous()?;
+    let gate = if !gate.layout().start_offset().is_multiple_of(4) {
+        gate.copy()?
+    } else {
+        gate
+    };
+    let up = if !up.layout().start_offset().is_multiple_of(4) {
+        up.copy()?
+    } else {
+        up
+    };
 
     if gate.shape() != up.shape() {
         inference_tensor::bail!(
@@ -970,8 +980,10 @@ pub fn gptoss_swiglu_fused(gate: &Tensor, up: &Tensor, alpha: f32, limit: f32) -
     let n_elements = gate.elem_count();
     let dtype = gate.dtype();
 
-    let gate_storage = gate.storage_and_layout().0;
-    let up_storage = up.storage_and_layout().0;
+    let (gate_storage, gate_layout) = gate.storage_and_layout();
+    let (up_storage, up_layout) = up.storage_and_layout();
+    let gate_offset = gate_layout.start_offset();
+    let up_offset = up_layout.start_offset();
 
     let gate_cuda = match &*gate_storage {
         inference_tensor::Storage::Cuda(s) => s,
@@ -990,8 +1002,8 @@ pub fn gptoss_swiglu_fused(gate: &Tensor, up: &Tensor, alpha: f32, limit: f32) -
             let gate_slice = gate_cuda.as_cuda_slice::<f16>()?;
             let up_slice = up_cuda.as_cuda_slice::<f16>()?;
 
-            let (gate_ptr, _g_guard) = slice_ptr(gate_slice, 0);
-            let (up_ptr, _u_guard) = slice_ptr(up_slice, 0);
+            let (gate_ptr, _g_guard) = slice_ptr(gate_slice, gate_offset);
+            let (up_ptr, _u_guard) = slice_ptr(up_slice, up_offset);
             let (out_ptr, _o_guard) = slice_ptr(&output, 0);
 
             unsafe {
@@ -1018,8 +1030,8 @@ pub fn gptoss_swiglu_fused(gate: &Tensor, up: &Tensor, alpha: f32, limit: f32) -
             let gate_slice = gate_cuda.as_cuda_slice::<bf16>()?;
             let up_slice = up_cuda.as_cuda_slice::<bf16>()?;
 
-            let (gate_ptr, _g_guard) = slice_ptr(gate_slice, 0);
-            let (up_ptr, _u_guard) = slice_ptr(up_slice, 0);
+            let (gate_ptr, _g_guard) = slice_ptr(gate_slice, gate_offset);
+            let (up_ptr, _u_guard) = slice_ptr(up_slice, up_offset);
             let (out_ptr, _o_guard) = slice_ptr(&output, 0);
 
             unsafe {
@@ -1046,8 +1058,8 @@ pub fn gptoss_swiglu_fused(gate: &Tensor, up: &Tensor, alpha: f32, limit: f32) -
             let gate_slice = gate_cuda.as_cuda_slice::<f32>()?;
             let up_slice = up_cuda.as_cuda_slice::<f32>()?;
 
-            let (gate_ptr, _g_guard) = slice_ptr(gate_slice, 0);
-            let (up_ptr, _u_guard) = slice_ptr(up_slice, 0);
+            let (gate_ptr, _g_guard) = slice_ptr(gate_slice, gate_offset);
+            let (up_ptr, _u_guard) = slice_ptr(up_slice, up_offset);
             let (out_ptr, _o_guard) = slice_ptr(&output, 0);
 
             unsafe {

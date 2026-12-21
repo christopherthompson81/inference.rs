@@ -329,6 +329,7 @@ class NormalLoaderType(str, Enum):
     EXAONE4 = "exaone4"
     MINIMAX_01 = "minimax_01"
     MINIMAX_M2 = "minimax_m2"
+    MINIMAX_M3 = "minimax_m3"
     SEED_OSS = "seed_oss"
 
 

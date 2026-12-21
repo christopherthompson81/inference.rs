@@ -425,6 +425,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("MiniMaxAI/MiniMax-M2.5")],
             },
+            Self::MinimaxM3 => ArchMetadata {
+                families: &["MiniMax-M3"],
+                modalities: m,
+                examples: &[ex!("MiniMaxAI/MiniMax-M3")],
+            },
             Self::SeedOss => ArchMetadata {
                 families: &["Seed-OSS"],
                 modalities: m,

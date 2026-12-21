@@ -60,6 +60,7 @@ mod mamba;
 mod mamba2;
 mod minimax_01;
 mod minimax_m2;
+mod minimax_m3;
 mod modern_bert;
 mod modern_bert_decision;
 mod nemotron_h;
@@ -116,6 +117,7 @@ pub use mamba::*;
 pub use mamba2::*;
 pub use minimax_01::*;
 pub use minimax_m2::*;
+pub use minimax_m3::*;
 pub use modern_bert::*;
 pub use modern_bert_decision::*;
 pub use nemotron_h::*;
@@ -154,6 +156,7 @@ inference_nn::boxed_loaders!(
     Mamba2Loader,
     Minimax01Loader,
     MinimaxM2Loader,
+    MinimaxM3Loader,
     GLM4Loader,
     GLM4MoeLiteLoader,
     GLM4MoeLoader,

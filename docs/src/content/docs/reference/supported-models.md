@@ -90,6 +90,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Exaone4ForCausalLM` | EXAONE 4.0 | <details><summary><code>LGAI-EXAONE/EXAONE-4.0-1.2B</code></summary><code>inference run -m LGAI-EXAONE/EXAONE-4.0-1.2B</code></details> |
 | `MiniMaxText01ForCausalLM` | MiniMax-Text-01, MiniMax-M1 | <details><summary><code>MiniMaxAI/MiniMax-M1-40k</code></summary><code>inference run -m MiniMaxAI/MiniMax-M1-40k</code></details> |
 | `MiniMaxM2ForCausalLM` | MiniMax-M2 | <details><summary><code>MiniMaxAI/MiniMax-M2.5</code></summary><code>inference run -m MiniMaxAI/MiniMax-M2.5</code></details> |
+| `MiniMaxM3SparseForCausalLM` | MiniMax-M3 | <details><summary><code>MiniMaxAI/MiniMax-M3</code></summary><code>inference run -m MiniMaxAI/MiniMax-M3</code></details> |
 | `SeedOssForCausalLM` | Seed-OSS | <details><summary><code>ByteDance-Seed/Seed-OSS-36B-Instruct</code></summary><code>inference run -m ByteDance-Seed/Seed-OSS-36B-Instruct</code></details> |
 
 ## Multimodal models

@@ -60,6 +60,9 @@ pub fn mul_and_act(a: &Tensor, b: &Tensor, act: Activation) -> Result<Tensor> {
     if let Activation::ClampedSilu(limit) = act {
         return clamped_silu_mul(a, b, limit);
     }
+    if let Activation::SwigluOai(alpha, limit) = act {
+        return swiglu_oai_mul(a, b, alpha, limit);
+    }
     // Check if we can use the fused kernel (works on CUDA, Metal, and CPU)
     if matches!(a.dtype(), DType::F16 | DType::BF16 | DType::F32)
         && a.dtype() == b.dtype()
@@ -185,6 +188,23 @@ pub fn clamped_silu_mul(a: &Tensor, b: &Tensor, limit: f64) -> Result<Tensor> {
     let gate = a.minimum(&limit_t)?;
     let up = b.clamp(-limit, limit)?;
     inference_tensor::nn::ops::silu(&gate)? * up
+}
+
+/// `(clamp(b, -limit, limit) + 1) * g * sigmoid(g * alpha)` with `g = min(a, limit)`.
+#[allow(clippy::cast_possible_truncation)]
+pub fn swiglu_oai_mul(a: &Tensor, b: &Tensor, alpha: f64, limit: f64) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if a.device().is_cuda() {
+        return inference_quant::gptoss_swiglu_fused(a, b, alpha as f32, limit as f32);
+    }
+    let dtype = a.dtype();
+    let limit_t = Tensor::new(limit as f32, a.device())?
+        .to_dtype(dtype)?
+        .broadcast_as(a.shape())?;
+    let gate = a.minimum(&limit_t)?;
+    let up = b.clamp(-limit, limit)?;
+    let glu = (&gate * &inference_tensor::nn::ops::sigmoid(&(&gate * alpha)?)?)?;
+    (&up + 1.0)?.mul(&glu)
 }
 
 type QuantProjection = Arc<dyn inference_quant::QuantMethod>;

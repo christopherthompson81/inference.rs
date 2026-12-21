@@ -1379,7 +1379,7 @@ fn bind_block_tensor(
             }
             NormalLoaderType::Ernie4_5Moe => format!("{p}.mlp.moe_statics.e_score_correction_bias"),
             NormalLoaderType::ExaoneMoe => format!("{p}.mlp.e_score_correction_bias"),
-            NormalLoaderType::MinimaxM2 => {
+            NormalLoaderType::MinimaxM2 | NormalLoaderType::MinimaxM3 => {
                 format!("{p}.block_sparse_moe.e_score_correction_bias")
             }
             _ => format!("{p}.mlp.gate.e_score_correction_bias"),
@@ -1394,6 +1394,10 @@ fn bind_block_tensor(
         "indexer_proj" => Some(format!("{p}.self_attn.indexer.weights_proj.{suffix}")),
         "indexer_attn_k" => Some(format!("{p}.self_attn.indexer.wk.{suffix}")),
         "indexer_attn_q_b" => Some(format!("{p}.self_attn.indexer.wq_b.{suffix}")),
+        "indexer.q_proj" => Some(format!("{p}.self_attn.index_q_proj.{suffix}")),
+        "indexer.k_proj" => Some(format!("{p}.self_attn.index_k_proj.{suffix}")),
+        "indexer.q_norm" => Some(format!("{p}.self_attn.index_q_norm.{suffix}")),
+        "indexer.k_norm" => Some(format!("{p}.self_attn.index_k_norm.{suffix}")),
         "shortconv.in_proj" => Some(format!("{p}.conv.in_proj.{suffix}")),
         "shortconv.out_proj" => Some(format!("{p}.conv.out_proj.{suffix}")),
         "shortconv.conv" => Some(format!("{p}.conv.conv.{suffix}")),
@@ -1996,7 +2000,8 @@ fn router_target(loader: &NormalLoaderType, p: &str, suffix: &str) -> String {
         NormalLoaderType::Phi3_5MoE
         | NormalLoaderType::Mixtral
         | NormalLoaderType::Minimax01
-        | NormalLoaderType::MinimaxM2 => {
+        | NormalLoaderType::MinimaxM2
+        | NormalLoaderType::MinimaxM3 => {
             format!("{p}.block_sparse_moe.gate.{suffix}")
         }
         loader if is_granite(loader) => format!("{p}.block_sparse_moe.router.layer.{suffix}"),
@@ -2014,7 +2019,8 @@ fn expert_target(loader: &NormalLoaderType, p: &str, projection: &str, suffix: &
         NormalLoaderType::Phi3_5MoE
         | NormalLoaderType::Mixtral
         | NormalLoaderType::Minimax01
-        | NormalLoaderType::MinimaxM2 => "block_sparse_moe",
+        | NormalLoaderType::MinimaxM2
+        | NormalLoaderType::MinimaxM3 => "block_sparse_moe",
         NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe => "feed_forward",
         _ => "mlp",
     };
@@ -2027,6 +2033,9 @@ fn shared_expert_target(
     projection: &str,
     suffix: &str,
 ) -> String {
+    if matches!(loader, NormalLoaderType::MinimaxM3) {
+        return format!("{p}.block_sparse_moe.shared_experts.{projection}_proj.{suffix}");
+    }
     let module = match loader {
         NormalLoaderType::GLM4Moe | NormalLoaderType::GLM4MoeLite => "shared_experts",
         NormalLoaderType::HunYuanMoEV1 => "shared_mlp",
@@ -2067,6 +2076,7 @@ fn norm_binding(
             CanonicalGgufArchitecture::Gemma
                 | CanonicalGgufArchitecture::Gemma2
                 | CanonicalGgufArchitecture::Qwen3Next
+                | CanonicalGgufArchitecture::MinimaxM3
         )
     {
         binding.affine(1.0, -1.0)
