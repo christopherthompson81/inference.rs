@@ -662,6 +662,8 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `MultimodalLoaderType.MUSE_GLIMMER` | `'muse_glimmer'` |
 | `MultimodalLoaderType.DIFFUSIONGEMMA` | `'diffusiongemma'` |
 | `MultimodalLoaderType.PADDLEOCR_VL` | `'paddleocr_vl'` |
+| `MultimodalLoaderType.KIMI_VL` | `'kimi_vl'` |
+| `MultimodalLoaderType.KIMI_K25` | `'kimi_k25'` |
 
 
 ## `NetworkMode`

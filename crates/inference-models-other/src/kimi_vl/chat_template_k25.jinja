@@ -1,0 +1,28 @@
+{%- for message in messages -%}
+  {%- if message['role'] == 'system' -%}
+    {{'<|im_system|>'}}
+  {%- elif message['role'] == 'user' -%}
+    {{'<|im_user|>'}}
+  {%- elif message['role'] == 'assistant' -%}
+    {{'<|im_assistant|>'}}
+  {%- endif -%}
+  {{- message['role'] -}}
+  {{'<|im_middle|>'}}
+  {%- if message['content'] is string -%}
+    {{- message['content'] -}}
+  {%- else -%}
+    {%- for content in message['content'] -%}
+      {%- if content['type'] == 'image' or content['type'] == 'image_url' or 'image' in content -%}
+        {{'<|media_begin|>image<|media_content|><|media_pad|><|media_end|>'}}
+      {%- elif content['type'] == 'video' or content['type'] == 'video_url' or 'video' in content -%}
+        {{'<|kimi_k25_video_placeholder|>'}}
+      {%- else -%}
+        {{content['text']}}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
+  {{'<|im_end|>'}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+  {{'<|im_assistant|>assistant<|im_middle|>'}}
+{%- endif -%}

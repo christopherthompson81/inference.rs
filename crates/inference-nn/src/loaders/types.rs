@@ -348,6 +348,13 @@ macro_rules! multimodal_loader_table {
             },
             DiffusionGemma { cli: "diffusiongemma", hf: "DiffusionGemmaForBlockDiffusion", loader: DiffusionGemmaLoader, feature: "models-gemma" },
             PaddleOcrVl { cli: "paddleocr_vl", hf: "PaddleOCRVLForConditionalGeneration", loader: PaddleOcrVlLoader, feature: "models-other" },
+            KimiVl { cli: "kimi_vl", hf: "KimiVLForConditionalGeneration", loader: KimiVlLoader, feature: "models-other" },
+            KimiK25 {
+                cli: "kimi_k25",
+                hf: "KimiK25ForConditionalGeneration" | "Kimi_K25ForConditionalGeneration",
+                loader: KimiK25Loader,
+                feature: "models-other",
+            },
         }
     };
 }

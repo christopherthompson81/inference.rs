@@ -1,5 +1,6 @@
 pub mod clip;
 pub mod llava_tiling;
+pub mod moonvit;
 pub mod mrope;
 pub mod multimodal_layout;
 pub mod qwen2_5_vl;

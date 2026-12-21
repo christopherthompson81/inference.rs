@@ -244,6 +244,8 @@ class MultimodalLoaderType(str, Enum):
     MUSE_GLIMMER = "muse_glimmer"
     DIFFUSIONGEMMA = "diffusiongemma"
     PADDLEOCR_VL = "paddleocr_vl"
+    KIMI_VL = "kimi_vl"
+    KIMI_K25 = "kimi_k25"
 
 
 class NetworkMode(str, Enum):
