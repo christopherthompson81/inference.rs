@@ -14,6 +14,16 @@ use crate::{
     serde_default_fn,
 };
 
+#[derive(Debug, Clone, Default, Serialize, inference_json::FromJson)]
+pub struct Glm4RopeParameters {
+    #[serde(default)]
+    pub rope_theta: Option<f64>,
+    #[serde(default)]
+    pub partial_rotary_factor: Option<f32>,
+    #[serde(default)]
+    pub mrope_section: Option<Vec<usize>>,
+}
+
 pub const SANDWICH_NORMS: NormNames = NormNames {
     input: Some("input_layernorm"),
     pre_ffn: Some("post_attention_layernorm"),
@@ -35,9 +45,16 @@ pub struct Config {
     pub num_key_value_heads: usize,
     pub hidden_act: Activation,
     pub rms_norm_eps: f64,
-    pub rope_theta: f64,
+    #[serde(default)]
+    pub rope_theta: Option<f64>,
     pub sliding_window: Option<usize>,
     pub partial_rotary_factor: Option<f32>,
+    #[serde(default)]
+    pub rope_parameters: Option<Glm4RopeParameters>,
+    #[serde(default)]
+    pub rope_scaling: Option<Glm4RopeParameters>,
+    #[serde(default)]
+    pub num_nextn_predict_layers: Option<usize>,
     #[serde(default = "max_position_embeddings")]
     pub max_position_embeddings: usize,
     pub attention_bias: Option<bool>,
@@ -53,11 +70,31 @@ impl Config {
             .unwrap_or(self.hidden_size / self.num_attention_heads)
     }
 
+    pub fn effective_rope_theta(&self) -> f64 {
+        self.rope_theta
+            .or_else(|| self.rope_parameters.as_ref().and_then(|r| r.rope_theta))
+            .or_else(|| self.rope_scaling.as_ref().and_then(|r| r.rope_theta))
+            .unwrap_or(10_000.0)
+    }
+
+    pub fn effective_partial_rotary_factor(&self) -> f32 {
+        self.partial_rotary_factor
+            .or_else(|| {
+                self.rope_parameters
+                    .as_ref()
+                    .and_then(|r| r.partial_rotary_factor)
+            })
+            .or_else(|| {
+                self.rope_scaling
+                    .as_ref()
+                    .and_then(|r| r.partial_rotary_factor)
+            })
+            .unwrap_or(1.0)
+    }
+
     pub fn decoder_spec(&self) -> DecoderSpec {
         let head_dim = self.head_dim();
-        let rotary_dim = self
-            .partial_rotary_factor
-            .map_or(head_dim, |factor| (factor * head_dim as f32) as usize);
+        let rotary_dim = (self.effective_partial_rotary_factor() * head_dim as f32) as usize;
         let bias = self.attention_bias.unwrap_or(false);
         DecoderSpec {
             vocab_size: self.vocab_size,
@@ -68,11 +105,11 @@ impl Config {
             head_dim,
             hidden_act: self.hidden_act,
             rms_norm_eps: self.rms_norm_eps,
-            // GLM pairs adjacent features within the rotated part, whatever the loader reports
+            // Follow the loader's pairing: HF and plain GGUF are adjacent; M-RoPE GGUF is permuted to half-split.
             rope: RopeKind::Partial {
-                theta: self.rope_theta as f32,
+                theta: self.effective_rope_theta() as f32,
                 rotary_dim,
-                is_gpt_neox: Some(false),
+                is_gpt_neox: None,
             },
             max_position_embeddings: self.max_position_embeddings,
             qkv_bias: bias,

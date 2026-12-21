@@ -551,7 +551,7 @@ const QWEN35_TENSORS: &[&str] = &[".ssm_a", ".ssm_conv1d."];
 const QWEN4EXP_TENSORS: &[&str] = QWEN35_MOE_TENSORS;
 const SHORTCONV_TENSORS: &[&str] = &[".shortconv.conv.", ".shortconv.in_proj."];
 
-const GLM_MROPE_UNSUPPORTED: &[&str] = &["{arch}.rope.dimension_sections"];
+const GLM_MROPE_UNSUPPORTED: &[&str] = &[];
 
 const LLAMA_LOADERS: &[NormalLoaderType] = &[
     NormalLoaderType::Llama,
@@ -2172,10 +2172,7 @@ mod tests {
             let (metadata, tensors) =
                 valid_fixture(schema, &["{arch}.rope.dimension_sections"], &[]);
             let descriptor = descriptor_from_fixture(schema, &metadata, &tensors);
-            assert!(matches!(
-                schema.validate(&descriptor),
-                Err(NormalGgufRegistryError::UnsupportedMetadata { .. })
-            ));
+            assert!(schema.validate(&descriptor).is_ok());
         }
 
         let schema = schema_for(CanonicalGgufArchitecture::Mistral3);

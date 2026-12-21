@@ -3108,6 +3108,35 @@ fn build_olmoe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(JsonValue::Object(config))
 }
 
+fn optional_glm_mrope_parameters(
+    metadata: &MetadataView<'_>,
+    family: &str,
+    partial_rotary_factor: f64,
+    rope_theta: f64,
+) -> SynthesisResult<Option<JsonValue>> {
+    let Some(mut mrope_section) = metadata.optional_usize_values("rope.dimension_sections")? else {
+        return Ok(None);
+    };
+    while mrope_section.last() == Some(&0) {
+        mrope_section.pop();
+    }
+    if mrope_section.is_empty() {
+        return Ok(None);
+    }
+    if mrope_section.len() != 3 || mrope_section.contains(&0) {
+        return Err(NormalConfigSynthesisError::new(format!(
+            "GGUF metadata `{}` for {family} must contain three non-zero MRoPE sections",
+            metadata.key("rope.dimension_sections")
+        )));
+    }
+    Ok(Some(json!({
+        "mrope_section": mrope_section,
+        "partial_rotary_factor": partial_rotary_factor,
+        "rope_theta": rope_theta,
+        "rope_type": "default",
+    })))
+}
+
 fn build_glm4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     reject_unsupported_rope_scaling(metadata, "GLM4")?;
     let fields = StandardFields::read(metadata, None)?;
@@ -3125,6 +3154,14 @@ fn build_glm4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         "attention_bias".into(),
         json!(metadata.has_tensor_marker(".attn_q.bias")),
     );
+    if let Some(params) =
+        optional_glm_mrope_parameters(metadata, "GLM4", partial_rotary_factor, fields.rope_theta)?
+    {
+        config.insert("rope_parameters".into(), params);
+    }
+    if let Some(nextn) = metadata.optional_usize("nextn_predict_layers")? {
+        config.insert("num_nextn_predict_layers".into(), json!(nextn));
+    }
     Ok(JsonValue::Object(config))
 }
 
@@ -3186,6 +3223,17 @@ fn build_glm4_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
                 .unwrap_or(true)
         ),
     );
+    if let Some(params) = optional_glm_mrope_parameters(
+        metadata,
+        "GLM4 MoE",
+        partial_rotary_factor,
+        fields.rope_theta,
+    )? {
+        config.insert("rope_parameters".into(), params);
+    }
+    if let Some(nextn) = metadata.optional_usize("nextn_predict_layers")? {
+        config.insert("num_nextn_predict_layers".into(), json!(nextn));
+    }
     Ok(JsonValue::Object(config))
 }
 

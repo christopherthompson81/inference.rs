@@ -26,6 +26,10 @@ impl NormalModelLoader for GLM4Loader {
 
         Ok(Box::new(cfg))
     }
+
+    fn is_gptx(&self, _config: &str) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 impl IsqModelLoader for GLM4Loader {

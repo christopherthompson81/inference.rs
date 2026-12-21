@@ -31,6 +31,8 @@ impl<V> QwenVlConfig<V> {
                 theta: self.rope_theta as f32,
                 sections: self.rope_scaling.mrope_section.clone(),
                 interleaved: false,
+                rotary_dim: None,
+                is_gpt_neox: Some(true),
             },
             max_position_embeddings: self.max_position_embeddings,
             qkv_bias: true,

@@ -129,6 +129,7 @@ impl Config {
             layer_norm_eps: Glm4vVisionConfig::default_layer_norm_eps(),
             swiglu_limit: v.swiglu_limit,
             attention_bias: v.attention_bias,
+            attn_proj_bias: v.attention_bias,
             mlp_bias: v.attention_bias,
             rope_theta,
             init_pos_emb_side: None,

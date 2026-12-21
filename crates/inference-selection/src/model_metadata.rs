@@ -703,6 +703,23 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision, Video],
                 examples: &[ex!("moonshotai/Kimi-K2.5")],
             },
+            Self::Glm4v => ArchMetadata {
+                families: &["GLM-4.1V", "GLM-4.6V-Flash", "GLM-OCR"],
+                modalities: &[Text, Vision, Video],
+                examples: &[
+                    ex!("zai-org/GLM-4.1V-9B-Thinking", "4.1V"),
+                    ex!("zai-org/GLM-4.6V-Flash", "4.6V-Flash"),
+                    ex!("zai-org/GLM-OCR", "OCR"),
+                ],
+            },
+            Self::Glm4vMoe => ArchMetadata {
+                families: &["GLM-4.5V", "GLM-4.6V"],
+                modalities: &[Text, Vision, Video],
+                examples: &[
+                    ex!("zai-org/GLM-4.5V", "4.5V"),
+                    ex!("zai-org/GLM-4.6V", "4.6V"),
+                ],
+            },
             Self::Glm5v => ArchMetadata {
                 families: &["GLM-5V"],
                 modalities: &[Text, Vision, Video],

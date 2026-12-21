@@ -1317,6 +1317,7 @@ impl Llama3RotaryEmbedding {
 pub struct Qwen2VLRotaryEmbedding {
     inv_freq: Tensor,
     mrope_section: Vec<usize>,
+    is_gpt_neox: bool,
 }
 
 impl Qwen2VLRotaryEmbedding {
@@ -1326,15 +1327,36 @@ impl Qwen2VLRotaryEmbedding {
         device: &Device,
         mrope_section: Vec<usize>,
     ) -> Result<Self> {
-        let inv_freq: Vec<_> = (0..head_dim)
+        Self::new_with_layout(base, head_dim, device, mrope_section, true)
+    }
+
+    pub fn new_with_layout(
+        base: f32,
+        rotary_dim: usize,
+        device: &Device,
+        mrope_section: Vec<usize>,
+        is_gpt_neox: bool,
+    ) -> Result<Self> {
+        if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) {
+            inference_tensor::bail!("M-RoPE rotary_dim ({rotary_dim}) must be positive and even");
+        }
+        let section_sum: usize = mrope_section.iter().sum();
+        if section_sum != rotary_dim / 2 {
+            inference_tensor::bail!(
+                "M-RoPE section sum ({section_sum}) must equal rotary_dim / 2 ({})",
+                rotary_dim / 2
+            );
+        }
+        let inv_freq: Vec<_> = (0..rotary_dim)
             .step_by(2)
-            .map(|i| 1f32 / base.powf(i as f32 / head_dim as f32))
+            .map(|i| 1f32 / base.powf(i as f32 / rotary_dim as f32))
             .collect();
         let inv_freq_len = inv_freq.len();
         let inv_freq = Tensor::from_vec(inv_freq, (inv_freq_len,), device)?.to_dtype(DType::F32)?;
         Ok(Self {
             inv_freq,
             mrope_section,
+            is_gpt_neox,
         })
     }
 
@@ -1390,7 +1412,7 @@ impl Qwen2VLRotaryEmbedding {
         // A batch keeps its (batch, seq, dim) caches after the squeeze; the fused kernels take one row per token.
         let (batch, _, seq_len, _) = q.dims4()?;
         let (cos, sin) = flattened_mrope_cache(cos, sin, batch, seq_len, q)?;
-        let (q_out, k_out) = apply_rotary_preselected_qk(q, k, &cos, &sin, true)?;
+        let (q_out, k_out) = apply_rotary_preselected_qk(q, k, &cos, &sin, self.is_gpt_neox)?;
         *q = q_out;
         *k = k_out;
         Ok(())

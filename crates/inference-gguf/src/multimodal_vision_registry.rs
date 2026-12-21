@@ -9,7 +9,10 @@ use super::{
         self, build_deepseek_v4_vision_bindings, synthesize_deepseek_v4_vision_config,
     },
     glm_asr_bindings::{self, build_glm_asr_bindings, synthesize_glm_asr_config},
-    glm4v_vision_bindings::{self, build_glm5_next_vl_bindings, synthesize_glm5_next_vl_config},
+    glm4v_vision_bindings::{
+        self, build_glm4v_bindings, build_glm4v_moe_bindings, build_glm5_next_vl_bindings,
+        synthesize_glm4v_config, synthesize_glm4v_moe_config, synthesize_glm5_next_vl_config,
+    },
     granite_multimodal_bindings::{
         self, build_granite_speech_bindings, build_granite4_vision_bindings,
     },
@@ -53,6 +56,8 @@ pub enum NativeMultimodalGgufFamily {
     DeepSeekV4Vl,
     Gemma3,
     Gemma3n,
+    Glm4v,
+    Glm4vMoe,
     Glm5NextVl,
     Glm5v,
     GlmAsr,
@@ -112,6 +117,8 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
             NativeMultimodalGgufFamily::AudioFlamingo3
                 | NativeMultimodalGgufFamily::DeepseekOcr
                 | NativeMultimodalGgufFamily::DeepSeekV4Vl
+                | NativeMultimodalGgufFamily::Glm4v
+                | NativeMultimodalGgufFamily::Glm4vMoe
                 | NativeMultimodalGgufFamily::Glm5NextVl
                 | NativeMultimodalGgufFamily::Glm5v
                 | NativeMultimodalGgufFamily::GlmAsr
@@ -137,6 +144,8 @@ impl NativeMultimodalGgufFamily {
             Self::DeepSeekV4Vl => MultimodalLoaderType::DeepSeekV4Vl,
             Self::Gemma3 => MultimodalLoaderType::Gemma3,
             Self::Gemma3n => MultimodalLoaderType::Gemma3n,
+            Self::Glm4v => MultimodalLoaderType::Glm4v,
+            Self::Glm4vMoe => MultimodalLoaderType::Glm4vMoe,
             Self::Glm5NextVl => MultimodalLoaderType::Glm5NextVl,
             Self::Glm5v => MultimodalLoaderType::Glm5v,
             Self::GlmAsr => MultimodalLoaderType::GlmAsr,
@@ -167,6 +176,8 @@ impl NativeMultimodalGgufFamily {
             Self::AudioFlamingo3 => synthesize_audio_flamingo3_config(archive).map(Some),
             Self::DeepseekOcr => synthesize_deepseek_ocr_config(archive).map(Some),
             Self::DeepSeekV4Vl => synthesize_deepseek_v4_vision_config(archive).map(Some),
+            Self::Glm4v => synthesize_glm4v_config(archive).map(Some),
+            Self::Glm4vMoe => synthesize_glm4v_moe_config(archive).map(Some),
             Self::Glm5NextVl => synthesize_glm5_next_vl_config(archive).map(Some),
             Self::Glm5v => synthesize_glm5v_config(archive).map(Some),
             Self::GlmAsr => synthesize_glm_asr_config(archive).map(Some),
@@ -197,6 +208,9 @@ impl NativeMultimodalGgufFamily {
             | Self::DeepseekOcr
             | Self::Gemma3
             | Self::Gemma3n
+            // llama.cpp permutes glm4 Q/K to half-split (NeoX) for M-RoPE; glm4moe is already half-split.
+            | Self::Glm4v
+            | Self::Glm4vMoe
             | Self::Lfm2Vl
             | Self::MERaLiON2
             | Self::PaddleOcrVl
@@ -240,6 +254,8 @@ impl NativeMultimodalGgufFamily {
             Self::AudioFlamingo3 => build_audio_flamingo3_bindings(archive),
             Self::DeepseekOcr => build_deepseek_ocr_bindings(archive),
             Self::DeepSeekV4Vl => build_deepseek_v4_vision_bindings(archive),
+            Self::Glm4v => build_glm4v_bindings(archive),
+            Self::Glm4vMoe => build_glm4v_moe_bindings(archive),
             Self::Glm5NextVl => build_glm5_next_vl_bindings(archive),
             Self::Glm5v => build_glm5v_bindings(archive),
             Self::GlmAsr => build_glm_asr_bindings(archive),
@@ -268,7 +284,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 30] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 32] = [
     (
         deepseek_ocr_bindings::PROJECTOR,
         deepseek_ocr_bindings::TEXT_ARCHITECTURE,
@@ -286,6 +302,16 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 30] = [
     ),
     ("gemma3", "gemma3", NativeMultimodalGgufFamily::Gemma3),
     ("gemma3nv", "gemma3n", NativeMultimodalGgufFamily::Gemma3n),
+    (
+        glm4v_vision_bindings::GLM4V_PROJECTOR,
+        glm4v_vision_bindings::GLM4_TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::Glm4v,
+    ),
+    (
+        glm4v_vision_bindings::GLM4V_PROJECTOR,
+        glm4v_vision_bindings::GLM4_MOE_TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::Glm4vMoe,
+    ),
     (
         glm4v_vision_bindings::GLM5V_PROJECTOR,
         glm4v_vision_bindings::GLM5_NEXT_TEXT_ARCHITECTURE,
@@ -567,6 +593,18 @@ mod tests {
                 "kimik25",
                 NativeMultimodalGgufFamily::Glm5v,
                 RopePairing::Adjacent,
+            ),
+            (
+                "glm4",
+                "glm4v",
+                NativeMultimodalGgufFamily::Glm4v,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "glm4moe",
+                "glm4v",
+                NativeMultimodalGgufFamily::Glm4vMoe,
+                RopePairing::HalfSplit,
             ),
             (
                 "glm5-next",

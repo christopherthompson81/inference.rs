@@ -28,6 +28,8 @@ const DEFAULT_VIDEO_START_ID: u32 = 154_832;
 const DEFAULT_VIDEO_END_ID: u32 = 154_833;
 
 pub const GLM5_NEXT_TEXT_ARCHITECTURE: &str = "glm5-next";
+pub const GLM4_TEXT_ARCHITECTURE: &str = "glm4";
+pub const GLM4_MOE_TEXT_ARCHITECTURE: &str = "glm4moe";
 pub const GLM5V_PROJECTOR: &str = "glm5v";
 pub const GLM4V_PROJECTOR: &str = "glm4v";
 
@@ -38,6 +40,32 @@ pub fn build_glm5_next_vl_bindings(archive: &GgufArchive) -> Result<GgufBindingM
         archive,
         &NormalLoaderType::Glm5Next,
         CanonicalGgufArchitecture::Glm5Next,
+    )?;
+    let inventory = TensorInventory::from_archive(archive);
+    bind_glm4v_vision(&inventory, &mut bindings, "model.visual")?;
+    Ok(bindings)
+}
+
+pub fn build_glm4v_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
+    validate_architecture(archive, GLM4_TEXT_ARCHITECTURE)?;
+    validate_projector(archive, GLM4V_PROJECTOR)?;
+    let mut bindings = build_normal_bindings(
+        archive,
+        &NormalLoaderType::GLM4,
+        CanonicalGgufArchitecture::Glm4,
+    )?;
+    let inventory = TensorInventory::from_archive(archive);
+    bind_glm4v_vision(&inventory, &mut bindings, "model.visual")?;
+    Ok(bindings)
+}
+
+pub fn build_glm4v_moe_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
+    validate_architecture(archive, GLM4_MOE_TEXT_ARCHITECTURE)?;
+    validate_projector(archive, GLM4V_PROJECTOR)?;
+    let mut bindings = build_normal_bindings(
+        archive,
+        &NormalLoaderType::GLM4Moe,
+        CanonicalGgufArchitecture::Glm4Moe,
     )?;
     let inventory = TensorInventory::from_archive(archive);
     bind_glm4v_vision(&inventory, &mut bindings, "model.visual")?;
@@ -243,12 +271,10 @@ fn resolve_token(meta: &HashMap<String, Value>, token: &str, default: u32) -> u3
         .unwrap_or(default)
 }
 
-pub fn synthesize_glm5_next_vl_config(archive: &GgufArchive) -> Result<String> {
+fn synthesize_glm4v_vision_json(
+    archive: &GgufArchive,
+) -> Result<(serde_json::Map<String, serde_json::Value>, bool)> {
     let meta = archive.metadata();
-    let tensor_names: Vec<String> = archive.tensors().keys().cloned().collect();
-    let text_config =
-        synthesize_normal_config_value(&NormalLoaderType::Glm5Next, meta, &tensor_names)?;
-
     let hidden_size = map_usize(meta, "clip.vision.embedding_length")?;
     let intermediate_size = map_usize(meta, "clip.vision.feed_forward_length")?;
     let depth = map_usize(meta, "clip.vision.block_count")?;
@@ -288,13 +314,24 @@ pub fn synthesize_glm5_next_vl_config(archive: &GgufArchive) -> Result<String> {
         [inter, out] => (*inter, *out),
         _ => bail!("unexpected `mm.gate.weight` shape {gate_shape:?}"),
     };
+    let mlp_intermediate_size = archive
+        .tensors()
+        .get("v.blk.0.ffn_gate.weight")
+        .and_then(|t| t.shape().first().copied())
+        .unwrap_or(intermediate_size);
     let attention_bias = archive.tensors().contains_key("v.blk.0.attn_qkv.bias")
         || archive.tensors().contains_key("v.blk.0.attn_q.bias");
+    let attn_proj_bias = archive.tensors().contains_key("v.blk.0.attn_out.bias");
+    let mlp_bias = archive.tensors().contains_key("v.blk.0.ffn_gate.bias");
+    let pos_emb = archive.tensors().get("v.position_embd.weight");
+    let has_pos_emb = pos_emb.is_some();
+    let is_glm_ocr = !has_pos_emb && archive.tensors().contains_key("v.blk.0.attn_q_norm.weight");
 
     let mut vision = serde_json::Map::new();
     vision.insert("depth".into(), json!(depth));
     vision.insert("hidden_size".into(), json!(hidden_size));
     vision.insert("intermediate_size".into(), json!(intermediate_size));
+    vision.insert("mlp_intermediate_size".into(), json!(mlp_intermediate_size));
     vision.insert("num_heads".into(), json!(num_heads));
     vision.insert("in_channels".into(), json!(in_channels));
     vision.insert("patch_size".into(), json!(patch_size));
@@ -307,10 +344,41 @@ pub fn synthesize_glm5_next_vl_config(archive: &GgufArchive) -> Result<String> {
     );
     vision.insert("rms_norm_eps".into(), json!(rms_norm_eps));
     vision.insert("attention_bias".into(), json!(attention_bias));
+    vision.insert("attn_proj_bias".into(), json!(attn_proj_bias));
+    vision.insert("mlp_bias".into(), json!(mlp_bias));
+    vision.insert("has_position_embedding".into(), json!(has_pos_emb));
     vision.insert("hidden_act".into(), json!("silu"));
+    if let Some(pos) = pos_emb {
+        let rows = *pos
+            .shape()
+            .first()
+            .context("`v.position_embd.weight` has scalar shape")?;
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_precision_loss,
+            clippy::cast_sign_loss
+        )]
+        let side = (rows as f64).sqrt().round() as usize;
+        vision.insert("image_size".into(), json!(side * patch_size));
+    }
     if let Some(limit) = swiglu_limit {
         vision.insert("swiglu_limit".into(), json!(limit));
     }
+    Ok((vision, is_glm_ocr))
+}
+
+pub fn synthesize_glm5_next_vl_config(archive: &GgufArchive) -> Result<String> {
+    let meta = archive.metadata();
+    let tensor_names: Vec<String> = archive.tensors().keys().cloned().collect();
+    let text_config =
+        synthesize_normal_config_value(&NormalLoaderType::Glm5Next, meta, &tensor_names)?;
+    let (mut vision, _) = synthesize_glm4v_vision_json(archive)?;
+    // GLM-5.3-Flash keeps vision MLP width in `intermediate_size`.
+    vision.remove("mlp_intermediate_size");
+    vision.remove("attn_proj_bias");
+    vision.remove("mlp_bias");
+    vision.remove("has_position_embedding");
+    vision.remove("image_size");
 
     let config = json!({
         "architectures": ["Glm5NextForConditionalGeneration"],
@@ -320,6 +388,73 @@ pub fn synthesize_glm5_next_vl_config(archive: &GgufArchive) -> Result<String> {
         "image_end_token_id": resolve_token(meta, "<|end_of_image|>", DEFAULT_IMAGE_END_ID),
         "video_start_token_id": resolve_token(meta, "<|begin_of_video|>", DEFAULT_VIDEO_START_ID),
         "video_end_token_id": resolve_token(meta, "<|end_of_video|>", DEFAULT_VIDEO_END_ID),
+        "vision_config": vision,
+        "text_config": text_config,
+    });
+    Ok(serde_json::to_string(&config)?)
+}
+
+fn glm4v_special_tokens(
+    meta: &HashMap<String, Value>,
+    is_glm_ocr: bool,
+) -> (u32, u32, u32, u32, u32, u32) {
+    let (d_img, d_vid, d_is, d_ie, d_vs, d_ve) = if is_glm_ocr {
+        (59_280, 59_281, 59_256, 59_257, 59_258, 59_259)
+    } else {
+        (151_343, 151_344, 151_339, 151_340, 151_341, 151_342)
+    };
+    (
+        resolve_token(meta, "<|image|>", d_img),
+        resolve_token(meta, "<|video|>", d_vid),
+        resolve_token(meta, "<|begin_of_image|>", d_is),
+        resolve_token(meta, "<|end_of_image|>", d_ie),
+        resolve_token(meta, "<|begin_of_video|>", d_vs),
+        resolve_token(meta, "<|end_of_video|>", d_ve),
+    )
+}
+
+pub fn synthesize_glm4v_config(archive: &GgufArchive) -> Result<String> {
+    let meta = archive.metadata();
+    let tensor_names: Vec<String> = archive.tensors().keys().cloned().collect();
+    let text_config = synthesize_normal_config_value(&NormalLoaderType::GLM4, meta, &tensor_names)?;
+    let (vision, is_glm_ocr) = synthesize_glm4v_vision_json(archive)?;
+    let (arch, model_type) = if is_glm_ocr {
+        ("GlmOcrForConditionalGeneration", "glm_ocr")
+    } else {
+        ("Glm4vForConditionalGeneration", "glm4v")
+    };
+    let (img, vid, is, ie, vs, ve) = glm4v_special_tokens(meta, is_glm_ocr);
+    let config = json!({
+        "architectures": [arch],
+        "model_type": model_type,
+        "image_token_id": img,
+        "video_token_id": vid,
+        "image_start_token_id": is,
+        "image_end_token_id": ie,
+        "video_start_token_id": vs,
+        "video_end_token_id": ve,
+        "vision_config": vision,
+        "text_config": text_config,
+    });
+    Ok(serde_json::to_string(&config)?)
+}
+
+pub fn synthesize_glm4v_moe_config(archive: &GgufArchive) -> Result<String> {
+    let meta = archive.metadata();
+    let tensor_names: Vec<String> = archive.tensors().keys().cloned().collect();
+    let text_config =
+        synthesize_normal_config_value(&NormalLoaderType::GLM4Moe, meta, &tensor_names)?;
+    let (vision, _) = synthesize_glm4v_vision_json(archive)?;
+    let (img, vid, is, ie, vs, ve) = glm4v_special_tokens(meta, false);
+    let config = json!({
+        "architectures": ["Glm4vMoeForConditionalGeneration"],
+        "model_type": "glm4v_moe",
+        "image_token_id": img,
+        "video_token_id": vid,
+        "image_start_token_id": is,
+        "image_end_token_id": ie,
+        "video_start_token_id": vs,
+        "video_end_token_id": ve,
         "vision_config": vision,
         "text_config": text_config,
     });
@@ -382,5 +517,160 @@ mod tests {
             b4.get("visual.embeddings.position_embedding.weight")
                 .is_some()
         );
+    }
+
+    fn write_test_archive(
+        meta: Vec<(String, Value)>,
+        tensors: Vec<(&str, Vec<usize>)>,
+    ) -> Result<(tempfile::TempDir, GgufArchive)> {
+        use inference_tensor::quantized::{GgmlDType, QTensor, gguf_file};
+        use inference_tensor::{Device, Tensor};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("model.gguf");
+        let qtensors: Vec<(String, QTensor)> = tensors
+            .into_iter()
+            .map(|(name, shape)| {
+                let t = Tensor::zeros(shape, inference_tensor::DType::F32, &Device::Cpu).unwrap();
+                (
+                    name.to_string(),
+                    QTensor::quantize(&t, GgmlDType::F32).unwrap(),
+                )
+            })
+            .collect();
+        let meta_refs: Vec<(&str, &Value)> = meta.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let t_refs: Vec<(&str, &QTensor)> = qtensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
+        let mut f = std::fs::File::create(&path)?;
+        gguf_file::write(&mut f, &meta_refs, &t_refs)?;
+        let archive = GgufArchive::open([path])?;
+        Ok((dir, archive))
+    }
+
+    #[test]
+    fn synthesizes_glm4v_glm_ocr_and_glm4v_moe_configs() -> Result<()> {
+        let base_meta = |arch: &str, extra: Vec<(&str, Value)>| -> Vec<(String, Value)> {
+            let mut m = vec![
+                (
+                    "general.architecture".to_string(),
+                    Value::String(arch.into()),
+                ),
+                (
+                    "clip.projector_type".to_string(),
+                    Value::String("glm4v".into()),
+                ),
+                ("clip.vision.embedding_length".to_string(), Value::U32(16)),
+                (
+                    "clip.vision.feed_forward_length".to_string(),
+                    Value::U32(64),
+                ),
+                ("clip.vision.block_count".to_string(), Value::U32(1)),
+                (
+                    "clip.vision.attention.head_count".to_string(),
+                    Value::U32(2),
+                ),
+                ("clip.vision.patch_size".to_string(), Value::U32(4)),
+                (format!("{arch}.block_count"), Value::U32(1)),
+                (format!("{arch}.context_length"), Value::U32(64)),
+                (format!("{arch}.embedding_length"), Value::U32(32)),
+                (format!("{arch}.vocab_size"), Value::U32(32)),
+                (format!("{arch}.feed_forward_length"), Value::U32(48)),
+                (format!("{arch}.attention.head_count"), Value::U32(2)),
+                (format!("{arch}.attention.head_count_kv"), Value::U32(1)),
+                (
+                    format!("{arch}.attention.layer_norm_rms_epsilon"),
+                    Value::F32(1e-5),
+                ),
+                (format!("{arch}.rope.freq_base"), Value::F32(10_000.0)),
+                (format!("{arch}.rope.dimension_count"), Value::U32(8)),
+                (
+                    format!("{arch}.rope.dimension_sections"),
+                    Value::Array(vec![
+                        Value::I32(1),
+                        Value::I32(1),
+                        Value::I32(2),
+                        Value::I32(0),
+                    ]),
+                ),
+            ];
+            m.extend(extra.into_iter().map(|(k, v)| (k.to_string(), v)));
+            m
+        };
+        let common_vis = vec![
+            ("token_embd.weight", vec![32, 32]),
+            ("output.weight", vec![32, 32]),
+            ("v.patch_embd.weight", vec![16, 3, 4, 4]),
+            ("v.patch_embd.weight.1", vec![16, 3, 4, 4]),
+            ("v.patch_embd.bias", vec![16]),
+            ("v.blk.0.ffn_gate.weight", vec![32, 16]),
+            ("mm.gate.weight", vec![64, 32]),
+        ];
+
+        // GLM-4V
+        let mut t4 = common_vis.clone();
+        t4.push(("v.position_embd.weight", vec![16, 16]));
+        t4.push(("blk.0.attn_q.bias", vec![32]));
+        let (_d4, a4) = write_test_archive(base_meta("glm4", vec![]), t4)?;
+        let c4: serde_json::Value = serde_json::from_str(&synthesize_glm4v_config(&a4)?)?;
+        assert_eq!(c4["architectures"][0], "Glm4vForConditionalGeneration");
+        assert_eq!(c4["vision_config"]["mlp_intermediate_size"], 32);
+        assert_eq!(c4["vision_config"]["projection_intermediate_size"], 64);
+        assert_eq!(c4["vision_config"]["has_position_embedding"], true);
+        assert_eq!(c4["vision_config"]["image_size"], 16);
+        assert_eq!(
+            c4["text_config"]["rope_parameters"]["mrope_section"],
+            json!([1, 1, 2])
+        );
+        assert_eq!(c4["text_config"]["attention_bias"], true);
+
+        // GLM-OCR (no pos emb, QK-norm, biases, nextn=1)
+        let mut t_ocr = common_vis.clone();
+        t_ocr.push(("v.blk.0.attn_q_norm.weight", vec![8]));
+        t_ocr.push(("v.blk.0.attn_qkv.bias", vec![48]));
+        t_ocr.push(("v.blk.0.attn_out.bias", vec![16]));
+        t_ocr.push(("v.blk.0.ffn_gate.bias", vec![32]));
+        let mut m_ocr = base_meta("glm4", vec![("glm4.nextn_predict_layers", Value::U32(1))]);
+        for (k, v) in &mut m_ocr {
+            if *k == "glm4.block_count" {
+                *v = Value::U32(2);
+            }
+        }
+        let (_do, ao) = write_test_archive(m_ocr, t_ocr)?;
+        let co: serde_json::Value = serde_json::from_str(&synthesize_glm4v_config(&ao)?)?;
+        assert_eq!(co["architectures"][0], "GlmOcrForConditionalGeneration");
+        assert_eq!(co["model_type"], "glm_ocr");
+        assert_eq!(co["vision_config"]["has_position_embedding"], false);
+        assert_eq!(co["vision_config"]["attention_bias"], true);
+        assert_eq!(co["vision_config"]["attn_proj_bias"], true);
+        assert_eq!(co["vision_config"]["mlp_bias"], true);
+        assert_eq!(co["text_config"]["num_hidden_layers"], 1);
+        assert_eq!(co["text_config"]["num_nextn_predict_layers"], 1);
+
+        // GLM-4.5V MoE
+        let mut t_moe = common_vis;
+        t_moe.push(("v.position_embd.weight", vec![16, 16]));
+        t_moe.push(("blk.0.attn_q.bias", vec![32]));
+        t_moe.push(("blk.0.ffn_gate_inp.weight", vec![4, 32]));
+        t_moe.push(("blk.0.ffn_gate_exps.weight", vec![4, 16, 32]));
+        t_moe.push(("blk.0.ffn_up_exps.weight", vec![4, 16, 32]));
+        t_moe.push(("blk.0.ffn_down_exps.weight", vec![4, 32, 16]));
+        let m_moe = base_meta(
+            "glm4moe",
+            vec![
+                ("glm4moe.expert_count", Value::U32(4)),
+                ("glm4moe.expert_used_count", Value::U32(2)),
+                ("glm4moe.expert_feed_forward_length", Value::U32(16)),
+                ("glm4moe.expert_shared_count", Value::U32(1)),
+                ("glm4moe.leading_dense_block_count", Value::U32(1)),
+            ],
+        );
+        let (_dm, am) = write_test_archive(m_moe, t_moe)?;
+        let cm: serde_json::Value = serde_json::from_str(&synthesize_glm4v_moe_config(&am)?)?;
+        assert_eq!(cm["architectures"][0], "Glm4vMoeForConditionalGeneration");
+        assert_eq!(cm["model_type"], "glm4v_moe");
+        assert_eq!(
+            cm["text_config"]["rope_parameters"]["mrope_section"],
+            json!([1, 1, 2])
+        );
+        Ok(())
     }
 }

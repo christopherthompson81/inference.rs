@@ -5,7 +5,7 @@ use std::sync::Arc;
 use inference_quant::{
     ColumnParallelLayer, QuantMethod, QuantizedConfig, RowParallelLayer, ShardedVarBuilder,
 };
-use inference_tensor::{DType, Device, Result, Tensor};
+use inference_tensor::{DType, Device, Module, Result, Tensor};
 
 use crate::decoder::LayerAttention;
 use crate::deepseek_family::{
@@ -41,7 +41,8 @@ pub struct Glm4MoeConfig {
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
-    pub partial_rotary_factor: f32,
+    #[serde(default)]
+    pub partial_rotary_factor: Option<f32>,
     #[serde(default = "use_qk_norm")]
     pub use_qk_norm: bool,
     #[serde(default = "attention_bias")]
@@ -60,7 +61,12 @@ pub struct Glm4MoeConfig {
     #[serde(default = "norm_topk_prob")]
     pub norm_topk_prob: bool,
     pub rms_norm_eps: f64,
-    pub rope_theta: f64,
+    #[serde(default)]
+    pub rope_theta: Option<f64>,
+    #[serde(default)]
+    pub rope_parameters: Option<crate::glm4::Glm4RopeParameters>,
+    #[serde(default)]
+    pub rope_scaling: Option<crate::glm4::Glm4RopeParameters>,
     pub max_position_embeddings: usize,
     #[serde(default = "hidden_act")]
     pub hidden_act: Activation,
@@ -90,7 +96,47 @@ impl Glm4MoeConfig {
             .unwrap_or(self.hidden_size / self.num_attention_heads)
     }
 
+    pub fn effective_rope_theta(&self) -> f64 {
+        self.rope_theta
+            .or_else(|| self.rope_parameters.as_ref().and_then(|r| r.rope_theta))
+            .or_else(|| self.rope_scaling.as_ref().and_then(|r| r.rope_theta))
+            .unwrap_or(10_000.0)
+    }
+
+    pub fn effective_partial_rotary_factor(&self) -> f32 {
+        self.partial_rotary_factor
+            .or_else(|| {
+                self.rope_parameters
+                    .as_ref()
+                    .and_then(|r| r.partial_rotary_factor)
+            })
+            .or_else(|| {
+                self.rope_scaling
+                    .as_ref()
+                    .and_then(|r| r.partial_rotary_factor)
+            })
+            .unwrap_or(0.5)
+    }
+
+    pub fn mrope_section(&self) -> Option<Vec<usize>> {
+        self.rope_parameters
+            .as_ref()
+            .and_then(|r| r.mrope_section.clone())
+            .or_else(|| {
+                self.rope_scaling
+                    .as_ref()
+                    .and_then(|r| r.mrope_section.clone())
+            })
+    }
+
     pub fn family(&self) -> FamilyConfig<Glm4MoeAttnConfig> {
+        self.family_with_mrope(None)
+    }
+
+    pub fn family_with_mrope(
+        &self,
+        mrope_section: Option<Vec<usize>>,
+    ) -> FamilyConfig<Glm4MoeAttnConfig> {
         FamilyConfig {
             vocab_size: self.vocab_size,
             hidden_size: self.hidden_size,
@@ -119,10 +165,11 @@ impl Glm4MoeConfig {
             attn: Glm4MoeAttnConfig {
                 num_key_value_heads: self.num_key_value_heads,
                 head_dim: self.head_dim(),
-                partial_rotary_factor: self.partial_rotary_factor,
+                partial_rotary_factor: self.effective_partial_rotary_factor(),
                 use_qk_norm: self.use_qk_norm,
                 attention_bias: self.attention_bias,
-                rope_theta: self.rope_theta,
+                rope_theta: self.effective_rope_theta(),
+                mrope_section,
             },
         }
     }
@@ -136,6 +183,12 @@ pub struct Glm4MoeAttnConfig {
     pub use_qk_norm: bool,
     pub attention_bias: bool,
     pub rope_theta: f64,
+    pub mrope_section: Option<Vec<usize>>,
+}
+
+pub enum Glm4MoeRope {
+    Standard(RotaryEmbedding),
+    MRope(crate::layers::Qwen2VLRotaryEmbedding),
 }
 
 pub struct RotaryEmbedding {
@@ -211,9 +264,22 @@ pub struct Glm4MoeAttention {
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
-    rotary_emb: Arc<RotaryEmbedding>,
+    rotary_emb: Arc<Glm4MoeRope>,
     paged_attn: Option<PagedAttention>,
     sdpa_params: SdpaParams,
+}
+
+impl Glm4MoeAttention {
+    pub fn mrope_cos_sin(
+        &self,
+        position_ids: &Tensor,
+        dtype: DType,
+    ) -> Option<Result<(Tensor, Tensor)>> {
+        match self.rotary_emb.as_ref() {
+            Glm4MoeRope::MRope(rope) => Some(rope.compute_cos_sin(position_ids, dtype)),
+            Glm4MoeRope::Standard(_) => None,
+        }
+    }
 }
 
 impl LayerAttention for Glm4MoeAttention {
@@ -253,17 +319,25 @@ impl LayerAttention for Glm4MoeAttention {
             (q, k, v)
         };
 
-        {
-            let positions = ctx
-                .text_positions(q.device(), q.dim(2)?)?
-                .ok_or_else(|| inference_tensor::Error::msg("missing RoPE positions"))?;
-            if let (Some(q_norm), Some(k_norm)) = (&self.q_norm, &self.k_norm) {
-                (q, k) = self
-                    .rotary_emb
-                    .forward_qk_norm(&q, &k, q_norm, k_norm, positions)?;
-            } else {
-                q = self.rotary_emb.apply_rotary_emb_positions(&q, positions)?;
-                k = self.rotary_emb.apply_rotary_emb_positions(&k, positions)?;
+        match self.rotary_emb.as_ref() {
+            Glm4MoeRope::MRope(mrope) => {
+                if let (Some(q_norm), Some(k_norm)) = (&self.q_norm, &self.k_norm) {
+                    q = q_norm.forward(&q)?;
+                    k = k_norm.forward(&k)?;
+                }
+                let tables = ctx.rope_tables(q.device())?;
+                mrope.forward(tables, &mut q, &mut k)?;
+            }
+            Glm4MoeRope::Standard(rope) => {
+                let positions = ctx
+                    .text_positions(q.device(), q.dim(2)?)?
+                    .ok_or_else(|| inference_tensor::Error::msg("missing RoPE positions"))?;
+                if let (Some(q_norm), Some(k_norm)) = (&self.q_norm, &self.k_norm) {
+                    (q, k) = rope.forward_qk_norm(&q, &k, q_norm, k_norm, positions)?;
+                } else {
+                    q = rope.apply_rotary_emb_positions(&q, positions)?;
+                    k = rope.apply_rotary_emb_positions(&k, positions)?;
+                }
             }
         }
 
@@ -306,15 +380,27 @@ impl LayerAttention for Glm4MoeAttention {
 
 impl FamilyAttention for Glm4MoeAttention {
     type Config = Glm4MoeAttnConfig;
-    type Rope = RotaryEmbedding;
+    type Rope = Glm4MoeRope;
 
     fn rope(
         cfg: &FamilyConfig<Glm4MoeAttnConfig>,
         dtype: DType,
         device: &Device,
         is_gptx: bool,
-    ) -> Result<RotaryEmbedding> {
-        RotaryEmbedding::new(
+    ) -> Result<Glm4MoeRope> {
+        if let Some(sections) = cfg.attn.mrope_section.clone() {
+            let rotary_dim = (cfg.attn.partial_rotary_factor * cfg.attn.head_dim as f32) as usize;
+            return Ok(Glm4MoeRope::MRope(
+                crate::layers::Qwen2VLRotaryEmbedding::new_with_layout(
+                    cfg.attn.rope_theta as f32,
+                    rotary_dim,
+                    device,
+                    sections,
+                    is_gptx,
+                )?,
+            ));
+        }
+        Ok(Glm4MoeRope::Standard(RotaryEmbedding::new(
             cfg.attn.rope_theta as f32,
             cfg.attn.partial_rotary_factor,
             cfg.attn.head_dim,
@@ -322,7 +408,7 @@ impl FamilyAttention for Glm4MoeAttention {
             device,
             dtype,
             is_gptx,
-        )
+        )?))
     }
 
     fn paged_head_dim(cfg: &FamilyConfig<Glm4MoeAttnConfig>) -> usize {
@@ -331,7 +417,7 @@ impl FamilyAttention for Glm4MoeAttention {
 
     fn new(
         ctx: &LayerCtx<'_, Glm4MoeAttnConfig>,
-        rotary_emb: Arc<RotaryEmbedding>,
+        rotary_emb: Arc<Glm4MoeRope>,
         vb: ShardedVarBuilder,
         paged_attn: Option<PagedAttention>,
     ) -> Result<Self> {

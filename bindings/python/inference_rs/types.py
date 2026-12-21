@@ -248,6 +248,8 @@ class MultimodalLoaderType(str, Enum):
     PADDLEOCR_VL = "paddleocr_vl"
     KIMI_VL = "kimi_vl"
     KIMI_K25 = "kimi_k25"
+    GLM4V = "glm4v"
+    GLM4V_MOE = "glm4v_moe"
     GLM5V = "glm5v"
     GLM5_NEXT_VL = "glm5_next_vl"
 
