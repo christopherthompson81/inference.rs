@@ -4,9 +4,8 @@
 //! encoder cache, pixel sensitivity, mixed-media batches, native GGUF round-trips without a base
 //! config JSON (including standalone text-only M-RoPE `glm4`), CUDA paged, and Vulkan paged.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 
 use inference::{
@@ -24,7 +23,8 @@ use rand::{SeedableRng, rngs::StdRng};
 
 use crate::tiny_harness::{
     GlmMmprojExportSpec, assert_max_diff, assert_trace_matches, chat_request, export_glm_vl_gguf,
-    near_one as near_one_std, patchify_rgb_frames, rand_tensor, trace, write_extended_tokenizer,
+    near_one as near_one_std, patchify_rgb_frames, rand_tensor, run_transformers_reference, trace,
+    transformers_golden, write_extended_tokenizer,
 };
 
 const BASE_TOKENIZER: &str = concat!(
@@ -704,147 +704,6 @@ fn export_glm4v_gguf(
     )
 }
 
-fn python_reference_logits(
-    dir: &Path,
-    family: &str,
-    prompt_ids: &[u32],
-    pixel_values: &[f32],
-    grid_thw: &[[usize; 3]],
-    is_video: bool,
-) -> anyhow::Result<Vec<f32>> {
-    let script = r#"
-import json, sys, torch
-from safetensors.torch import load_file
-
-ckpt_dir, family = sys.argv[1], sys.argv[2]
-payload = json.loads(sys.stdin.read())
-raw_cfg = json.load(open(f"{ckpt_dir}/config.json"))
-text_cfg = dict(raw_cfg["text_config"])
-text_cfg["_attn_implementation"] = "eager"
-vis_cfg = dict(raw_cfg["vision_config"])
-vis_cfg["_attn_implementation"] = "eager"
-
-if family == "glm4v":
-    from transformers.models.glm4v.configuration_glm4v import Glm4vConfig
-    from transformers.models.glm4v.modeling_glm4v import Glm4vForConditionalGeneration
-    cfg = Glm4vConfig(
-        text_config=text_cfg, vision_config=vis_cfg,
-        image_token_id=raw_cfg["image_token_id"],
-        video_token_id=raw_cfg["video_token_id"],
-        image_start_token_id=raw_cfg["image_start_token_id"],
-        image_end_token_id=raw_cfg["image_end_token_id"],
-        video_start_token_id=raw_cfg["video_start_token_id"],
-        video_end_token_id=raw_cfg["video_end_token_id"],
-        tie_word_embeddings=False,
-    )
-    model = Glm4vForConditionalGeneration(cfg).float().eval()
-elif family == "glm_ocr":
-    from transformers.models.glm_ocr.configuration_glm_ocr import GlmOcrConfig
-    from transformers.models.glm_ocr.modeling_glm_ocr import GlmOcrForConditionalGeneration
-    cfg = GlmOcrConfig(
-        text_config=text_cfg, vision_config=vis_cfg,
-        image_token_id=raw_cfg["image_token_id"],
-        video_token_id=raw_cfg["video_token_id"],
-        image_start_token_id=raw_cfg["image_start_token_id"],
-        image_end_token_id=raw_cfg["image_end_token_id"],
-        video_start_token_id=raw_cfg["video_start_token_id"],
-        video_end_token_id=raw_cfg["video_end_token_id"],
-        tie_word_embeddings=False,
-    )
-    model = GlmOcrForConditionalGeneration(cfg).float().eval()
-else:
-    from transformers.models.glm4v_moe.configuration_glm4v_moe import Glm4vMoeConfig
-    from transformers.models.glm4v_moe.modeling_glm4v_moe import Glm4vMoeForConditionalGeneration
-    cfg = Glm4vMoeConfig(
-        text_config=text_cfg, vision_config=vis_cfg,
-        image_token_id=raw_cfg["image_token_id"],
-        video_token_id=raw_cfg["video_token_id"],
-        image_start_token_id=raw_cfg["image_start_token_id"],
-        image_end_token_id=raw_cfg["image_end_token_id"],
-        video_start_token_id=raw_cfg["video_start_token_id"],
-        video_end_token_id=raw_cfg["video_end_token_id"],
-        tie_word_embeddings=False,
-    )
-    model = Glm4vMoeForConditionalGeneration(cfg).float().eval()
-
-raw = load_file(f"{ckpt_dir}/model.safetensors")
-num_layers = text_cfg["num_hidden_layers"]
-mapped = {}
-for k, v in raw.items():
-    if k.startswith("model.language_model.layers."):
-        lid = int(k.split(".")[3])
-        if lid >= num_layers:
-            continue
-        if family == "glm4v_moe" and ".mlp.experts." in k:
-            continue
-    mapped[k] = v.float()
-
-if family == "glm4v_moe":
-    n_exp = text_cfg["n_routed_experts"]
-    for lid in range(num_layers):
-        p = f"model.language_model.layers.{lid}.mlp.experts"
-        if f"{p}.0.gate_proj.weight" not in raw:
-            continue
-        gu = torch.stack([
-            torch.cat([raw[f"{p}.{e}.gate_proj.weight"], raw[f"{p}.{e}.up_proj.weight"]], dim=0)
-            for e in range(n_exp)
-        ], dim=0).float()
-        dn = torch.stack([raw[f"{p}.{e}.down_proj.weight"] for e in range(n_exp)], dim=0).float()
-        mapped[f"{p}.gate_up_proj"] = gu
-        mapped[f"{p}.down_proj"] = dn
-
-missing, unexpected = model.load_state_dict(mapped, strict=True)
-assert not missing and not unexpected, (missing, unexpected)
-
-ids = torch.tensor([payload["input_ids"]], dtype=torch.long)
-mm_type = torch.zeros_like(ids, dtype=torch.long)
-tok_val = raw_cfg["image_token_id"]
-mm_type[ids == tok_val] = 2 if payload["is_video"] else 1
-pv = torch.tensor(payload["pixel_values"], dtype=torch.float32).reshape(payload["pv_rows"], -1)
-grid = torch.tensor(payload["grid_thw"], dtype=torch.long)
-with torch.no_grad():
-    if payload["is_video"]:
-        out = model(
-            input_ids=ids, mm_token_type_ids=mm_type,
-            pixel_values_videos=pv, video_grid_thw=grid, use_cache=False,
-        )
-    else:
-        out = model(
-            input_ids=ids, mm_token_type_ids=mm_type,
-            pixel_values=pv, image_grid_thw=grid, use_cache=False,
-        )
-print(json.dumps(out.logits[0, -1].tolist()))
-"#;
-    let pv_rows: usize = grid_thw.iter().map(|g| g[0] * g[1] * g[2]).sum();
-    let payload = serde_json::json!({
-        "input_ids": prompt_ids,
-        "pixel_values": pixel_values,
-        "pv_rows": pv_rows,
-        "grid_thw": grid_thw,
-        "is_video": is_video,
-    })
-    .to_string();
-    use std::io::Write;
-    let mut child = Command::new("python3")
-        .args(["-c", script, &dir.to_string_lossy(), family])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(payload.as_bytes())?;
-    let output = child.wait_with_output()?;
-    anyhow::ensure!(
-        output.status.success(),
-        "python reference ({family}) failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(serde_json::from_slice(&output.stdout)?)
-}
-
 fn load_raw_dense(tensors: HashMap<String, Tensor>, config: &str) -> anyhow::Result<Glm4vModel> {
     let cfg = Glm4vConfig::from_json(config)?;
     let vb = inference_quant::ShardedSafeTensors::wrap(tensors, DType::F32, Device::Cpu);
@@ -972,68 +831,85 @@ fn glm4v_glm_ocr_and_glm4v_moe_match_transformers() -> anyhow::Result<()> {
         57,
     ];
 
-    // 1. Glm4vForConditionalGeneration (image + video)
     let (dir4, t4, cfg4) = build_tiny_glm4v(false, 0x4100_0001)?;
-    let py4_img = python_reference_logits(
-        dir4.path(),
-        "glm4v",
-        &img_prompt,
-        &img_pv.flatten_all()?.to_vec1::<f32>()?,
-        &[[1, 4, 4]],
-        false,
-    )?;
+    let (dir_ocr, t_ocr, cfg_ocr) = build_tiny_glm4v(true, 0x4200_0002)?;
+    let (dir_moe, t_moe, cfg_moe) = build_tiny_glm4v_moe(0x4500_0003)?;
+    let img_vals = img_pv.flatten_all()?.to_vec1::<f32>()?;
+    let vid_vals = vid_pv.flatten_all()?.to_vec1::<f32>()?;
+    let py: BTreeMap<String, Vec<f32>> = transformers_golden("glm4v", || {
+        let case = |key: &str,
+                    dir: &Path,
+                    family: &str,
+                    ids: &[u32],
+                    pv: &[f32],
+                    grid: &[[usize; 3]],
+                    is_video: bool| {
+            let pv_rows: usize = grid.iter().map(|g| g[0] * g[1] * g[2]).sum();
+            serde_json::json!({
+                "key": key,
+                "ckpt_dir": dir.to_string_lossy(),
+                "family": family,
+                "input_ids": ids,
+                "pixel_values": pv,
+                "pv_rows": pv_rows,
+                "grid_thw": grid,
+                "is_video": is_video,
+            })
+        };
+        let payload = serde_json::json!({
+            "cases": [
+                case("glm4v_image", dir4.path(), "glm4v", &img_prompt, &img_vals, &[[1, 4, 4]], false),
+                case("glm4v_video", dir4.path(), "glm4v", &vid_prompt, &vid_vals, &[[2, 4, 4]], true),
+                case("glm_ocr_image", dir_ocr.path(), "glm_ocr", &img_prompt, &img_vals, &[[1, 4, 4]], false),
+                case("glm4v_moe_image", dir_moe.path(), "glm4v_moe", &img_prompt, &img_vals, &[[1, 4, 4]], false),
+                case("glm4v_moe_video", dir_moe.path(), "glm4v_moe", &vid_prompt, &vid_vals, &[[2, 4, 4]], true),
+            ]
+        });
+        run_transformers_reference("glm4v", &payload)
+    })?;
+
+    // 1. Glm4vForConditionalGeneration (image + video)
     let rs4_img = run_raw_forward(
         &load_raw_dense(t4.clone(), &cfg4)?,
         &img_prompt,
         img_pv.clone(),
         vec![(1, 4, 4)],
     )?;
-    let d4i = assert_max_diff("glm4v image parity", &rs4_img, &py4_img, PARITY_TOL)?;
-
-    let py4_vid = python_reference_logits(
-        dir4.path(),
-        "glm4v",
-        &vid_prompt,
-        &vid_pv.flatten_all()?.to_vec1::<f32>()?,
-        &[[2, 4, 4]],
-        true,
+    let d4i = assert_max_diff(
+        "glm4v image parity",
+        &rs4_img,
+        &py["glm4v_image"],
+        PARITY_TOL,
     )?;
+
     let rs4_vid = run_raw_forward(
         &load_raw_dense(t4, &cfg4)?,
         &vid_prompt,
         vid_pv.clone(),
         vec![(1, 4, 4), (1, 4, 4)],
     )?;
-    let d4v = assert_max_diff("glm4v video parity", &rs4_vid, &py4_vid, PARITY_TOL)?;
+    let d4v = assert_max_diff(
+        "glm4v video parity",
+        &rs4_vid,
+        &py["glm4v_video"],
+        PARITY_TOL,
+    )?;
 
     // 2. GlmOcrForConditionalGeneration (image, with extra NextN layer in checkpoint)
-    let (dir_ocr, t_ocr, cfg_ocr) = build_tiny_glm4v(true, 0x4200_0002)?;
-    let py_ocr = python_reference_logits(
-        dir_ocr.path(),
-        "glm_ocr",
-        &img_prompt,
-        &img_pv.flatten_all()?.to_vec1::<f32>()?,
-        &[[1, 4, 4]],
-        false,
-    )?;
     let rs_ocr = run_raw_forward(
         &load_raw_dense(t_ocr, &cfg_ocr)?,
         &img_prompt,
         img_pv.clone(),
         vec![(1, 4, 4)],
     )?;
-    let d_ocr = assert_max_diff("glm_ocr image parity", &rs_ocr, &py_ocr, PARITY_TOL)?;
+    let d_ocr = assert_max_diff(
+        "glm_ocr image parity",
+        &rs_ocr,
+        &py["glm_ocr_image"],
+        PARITY_TOL,
+    )?;
 
     // 3. Glm4vMoeForConditionalGeneration (image + video)
-    let (dir_moe, t_moe, cfg_moe) = build_tiny_glm4v_moe(0x4500_0003)?;
-    let py_moe_img = python_reference_logits(
-        dir_moe.path(),
-        "glm4v_moe",
-        &img_prompt,
-        &img_pv.flatten_all()?.to_vec1::<f32>()?,
-        &[[1, 4, 4]],
-        false,
-    )?;
     let rs_moe_img = run_raw_forward(
         &load_raw_moe(t_moe.clone(), &cfg_moe)?,
         &img_prompt,
@@ -1043,18 +919,10 @@ fn glm4v_glm_ocr_and_glm4v_moe_match_transformers() -> anyhow::Result<()> {
     let dmi = assert_max_diff(
         "glm4v_moe image parity",
         &rs_moe_img,
-        &py_moe_img,
+        &py["glm4v_moe_image"],
         PARITY_TOL,
     )?;
 
-    let py_moe_vid = python_reference_logits(
-        dir_moe.path(),
-        "glm4v_moe",
-        &vid_prompt,
-        &vid_pv.flatten_all()?.to_vec1::<f32>()?,
-        &[[2, 4, 4]],
-        true,
-    )?;
     let rs_moe_vid = run_raw_forward(
         &load_raw_moe(t_moe, &cfg_moe)?,
         &vid_prompt,
@@ -1064,7 +932,7 @@ fn glm4v_glm_ocr_and_glm4v_moe_match_transformers() -> anyhow::Result<()> {
     let dmv = assert_max_diff(
         "glm4v_moe video parity",
         &rs_moe_vid,
-        &py_moe_vid,
+        &py["glm4v_moe_video"],
         PARITY_TOL,
     )?;
 

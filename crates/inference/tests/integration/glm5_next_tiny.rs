@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
 
 #[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 use inference::PagedAttentionMetaBuilder;
@@ -20,7 +19,7 @@ use crate::tiny_harness::{
     DsaIndexerDims, MlaDims, PackedMoeDims, assert_decode_close, assert_logprobs_close,
     convert_hf_to_gguf_tempdir, greedy_decode, insert_dense_swiglu_weights,
     insert_dsa_indexer_weights, insert_mla_weights, insert_packed_moe_weights, near_one,
-    prompt_logprobs, rand_tensor,
+    prompt_logprobs, rand_tensor, run_transformers_reference, transformers_golden,
 };
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
@@ -348,106 +347,19 @@ async fn convert_to_gguf(dir: &Path) -> anyhow::Result<tempfile::TempDir> {
     convert_hf_to_gguf_tempdir(dir, CONVERTED_GGUF, "default")
 }
 
-fn python_reference_logits(
-    dir: &Path,
-    prompt: &[u32],
-) -> anyhow::Result<(Vec<Vec<f32>>, Vec<f32>)> {
-    let script = r#"
-import json, sys, torch
-from safetensors.torch import load_file
-from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
-from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextModel
-
-ckpt_dir = sys.argv[1]
-prompt = json.loads(sys.argv[2])
-cfg_json = json.load(open(f"{ckpt_dir}/config.json"))["text_config"]
-cfg_json["layer_types"] = [
-    "indexed_attention" if t != "linear_attention" else t
-    for t in cfg_json["layer_types"]
-]
-cfg_json["_attn_implementation"] = "eager"
-cfg_json["pad_token_id"] = None
-cfg = Glm5NextTextConfig(**cfg_json)
-model = Glm5NextTextModel(cfg).float().eval()
-
-raw = load_file(f"{ckpt_dir}/model.safetensors")
-mapped = {}
-num_layers = cfg.num_hidden_layers
-for k, v in raw.items():
-    if k == "lm_head.weight":
-        continue
-    if k.startswith("model.language_model.layers."):
-        rest = k[len("model.language_model.layers."):]
-        lid_str, suffix = rest.split(".", 1)
-        if int(lid_str) >= num_layers:
-            continue
-        if suffix in ("self_attn.q_conv1d.weight", "self_attn.k_conv1d.weight", "self_attn.v_conv1d.weight"):
-            continue
-        if suffix.startswith("hc_attn_"):
-            suffix = "attn_hc." + suffix[len("hc_attn_"):]
-        elif suffix.startswith("hc_ffn_"):
-            suffix = "ffn_hc." + suffix[len("hc_ffn_"):]
-        elif suffix in ("self_attn.f_a_proj.weight", "self_attn.f_b_proj.weight", "self_attn.dt_bias", "self_attn.A_log"):
-            suffix = "self_attn.forget_gate." + suffix[len("self_attn."):]
-        mapped[f"layers.{lid_str}.{suffix}"] = v.float()
-    elif k.startswith("model.language_model."):
-        mapped[k[len("model.language_model."):]] = v.float()
-
-for l in range(num_layers):
-    q_key = f"model.language_model.layers.{l}.self_attn.q_conv1d.weight"
-    if q_key in raw:
-        conv = torch.cat([
-            raw[q_key],
-            raw[f"model.language_model.layers.{l}.self_attn.k_conv1d.weight"],
-            raw[f"model.language_model.layers.{l}.self_attn.v_conv1d.weight"],
-        ], dim=0).float()
-        mapped[f"layers.{l}.self_attn.conv1d.weight"] = conv
-
-missing, unexpected = model.load_state_dict(mapped, strict=True)
-assert not missing and not unexpected, (missing, unexpected)
-
-lm_head = raw["lm_head.weight"].float()
-ids = torch.tensor([prompt], dtype=torch.long)
-with torch.no_grad():
-    out = model(input_ids=ids, use_cache=True)
-    prefill_logits = (out.last_hidden_state @ lm_head.t())[0]
-    next_tok = int(prefill_logits[-1].argmax().item())
-    next_out = model(
-        input_ids=torch.tensor([[next_tok]], dtype=torch.long),
-        past_key_values=out.past_key_values,
-        use_cache=True,
-    )
-    decode_logits = (next_out.last_hidden_state @ lm_head.t())[0, 0]
-
-print(json.dumps({
-    "prefill": prefill_logits.tolist(),
-    "decode": decode_logits.tolist(),
-    "next_tok": next_tok,
-}))
-"#;
-    let output = Command::new("python3")
-        .args([
-            "-c",
-            script,
-            &dir.to_string_lossy(),
-            &serde_json::to_string(prompt)?,
-        ])
-        .output()?;
-    anyhow::ensure!(
-        output.status.success(),
-        "python reference failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    let prefill = serde_json::from_value(parsed["prefill"].clone())?;
-    let decode = serde_json::from_value(parsed["decode"].clone())?;
-    Ok((prefill, decode))
-}
-
 #[tokio::test]
 async fn glm5_next_tiny_matches_official_transformers_f32() -> anyhow::Result<()> {
     let dir = build_tiny_glm5_next(false)?;
-    let (py_prefill, py_decode) = python_reference_logits(dir.path(), &SPARSE_PROMPT)?;
+    let (py_prefill, py_decode): (Vec<Vec<f32>>, Vec<f32>) =
+        transformers_golden("glm5_next", || {
+            run_transformers_reference(
+                "glm5_next",
+                &serde_json::json!({
+                    "ckpt_dir": dir.path().to_string_lossy(),
+                    "prompt": SPARSE_PROMPT,
+                }),
+            )
+        })?;
 
     let model = TextModelBuilder::new(dir.path().to_string_lossy())
         .with_dtype(ModelDType::F32)

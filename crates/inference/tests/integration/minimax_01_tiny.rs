@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
 
 use inference::{
     GgufModelBuilder, ModelDType, PagedAttentionMetaBuilder, PromptInput, PromptLogitsRequest,
@@ -16,7 +15,8 @@ use inference_tensor::{Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
 
 use crate::tiny_harness::{
-    assert_max_diff, assert_trace_matches, convert_hf_to_gguf_tempdir, rand_tensor, trace,
+    assert_max_diff, assert_trace_matches, convert_hf_to_gguf_tempdir, rand_tensor,
+    run_transformers_reference, trace, transformers_golden,
 };
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
@@ -220,126 +220,6 @@ fn export_minimax_01_gguf(hf_dir: &Path) -> anyhow::Result<tempfile::TempDir> {
     convert_hf_to_gguf_tempdir(hf_dir, CONVERTED_GGUF, "default")
 }
 
-type ReferenceOutput = (Vec<f32>, Vec<(u32, f32)>);
-
-fn python_reference_prompt_and_decode(
-    dir: &Path,
-    prompt_ids: &[u32],
-    decode_steps: usize,
-) -> anyhow::Result<ReferenceOutput> {
-    let script = r#"
-import json, sys, torch
-import torch.nn.functional as F
-from safetensors.torch import load_file
-from transformers.models.minimax.configuration_minimax import MiniMaxConfig
-from transformers.models.minimax.modeling_minimax import MiniMaxForCausalLM
-
-ckpt_dir = sys.argv[1]
-payload = json.loads(sys.stdin.read())
-prompt_ids = payload["prompt_ids"]
-decode_steps = payload["decode_steps"]
-raw_cfg = json.load(open(f"{ckpt_dir}/config.json"))
-cfg = MiniMaxConfig(
-    vocab_size=raw_cfg["vocab_size"],
-    hidden_size=raw_cfg["hidden_size"],
-    intermediate_size=raw_cfg["intermediate_size"],
-    num_hidden_layers=raw_cfg["num_hidden_layers"],
-    num_attention_heads=raw_cfg["num_attention_heads"],
-    num_key_value_heads=raw_cfg["num_key_value_heads"],
-    head_dim=raw_cfg["head_dim"],
-    hidden_act=raw_cfg["hidden_act"],
-    max_position_embeddings=raw_cfg["max_position_embeddings"],
-    rms_norm_eps=raw_cfg["rms_norm_eps"],
-    num_local_experts=raw_cfg["num_local_experts"],
-    num_experts_per_tok=raw_cfg["num_experts_per_tok"],
-    tie_word_embeddings=raw_cfg["tie_word_embeddings"],
-    layer_types=raw_cfg["layer_types"],
-    block_size=raw_cfg["block_size"],
-    full_attn_alpha_factor=raw_cfg["full_attn_alpha_factor"],
-    full_attn_beta_factor=raw_cfg["full_attn_beta_factor"],
-    linear_attn_alpha_factor=raw_cfg["linear_attn_alpha_factor"],
-    linear_attn_beta_factor=raw_cfg["linear_attn_beta_factor"],
-    mlp_alpha_factor=raw_cfg["mlp_alpha_factor"],
-    mlp_beta_factor=raw_cfg["mlp_beta_factor"],
-    rope_parameters={"rope_type": "default", "rope_theta": raw_cfg["rope_theta"]},
-    _attn_implementation="eager",
-)
-model = MiniMaxForCausalLM(cfg).float().eval()
-
-raw = load_file(f"{ckpt_dir}/model.safetensors")
-mapped = {}
-for k, v in raw.items():
-    if ".block_sparse_moe.experts." in k:
-        continue
-    mk = k.replace(".block_sparse_moe.", ".mlp.")
-    mapped[mk] = v.float()
-
-n_exp = raw_cfg["num_local_experts"]
-for lid in range(raw_cfg["num_hidden_layers"]):
-    sp = f"model.layers.{lid}.block_sparse_moe.experts"
-    dp = f"model.layers.{lid}.mlp.experts"
-    gu = torch.stack([
-        torch.cat([raw[f"{sp}.{e}.w1.weight"], raw[f"{sp}.{e}.w3.weight"]], dim=0)
-        for e in range(n_exp)
-    ], dim=0).float()
-    dn = torch.stack([raw[f"{sp}.{e}.w2.weight"] for e in range(n_exp)], dim=0).float()
-    mapped[f"{dp}.gate_up_proj"] = gu
-    mapped[f"{dp}.down_proj"] = dn
-
-missing, unexpected = model.load_state_dict(mapped, strict=False)
-allowed_buffers = ("slope_rate", "query_decay", "key_decay", "diagonal_decay")
-missing_weights = [k for k in missing if not k.endswith(allowed_buffers)]
-assert not missing_weights and not unexpected, (missing_weights, unexpected)
-
-ids = torch.tensor([prompt_ids], dtype=torch.long)
-with torch.no_grad():
-    out = model(input_ids=ids, use_cache=True)
-    prompt_logits = out.logits[0, -1].tolist()
-    past = out.past_key_values
-    decode_trace = []
-    logits = out.logits[0, -1]
-    for step in range(decode_steps):
-        logprobs = F.log_softmax(logits.float(), dim=-1)
-        tok = int(torch.argmax(logprobs).item())
-        decode_trace.append([tok, float(logprobs[tok].item())])
-        if len(decode_trace) == decode_steps:
-            break
-        nxt = torch.tensor([[tok]], dtype=torch.long)
-        pos = torch.tensor([[len(prompt_ids) + step]], dtype=torch.long)
-        out = model(input_ids=nxt, position_ids=pos, past_key_values=past, use_cache=True)
-        past = out.past_key_values
-        logits = out.logits[0, -1]
-
-print(json.dumps({"prompt_logits": prompt_logits, "decode_trace": decode_trace}))
-"#;
-    use std::io::Write;
-    let payload = serde_json::json!({
-        "prompt_ids": prompt_ids,
-        "decode_steps": decode_steps,
-    });
-    let mut child = Command::new("python3")
-        .args(["-c", script, &dir.to_string_lossy()])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(serde_json::to_string(&payload)?.as_bytes())?;
-    let output = child.wait_with_output()?;
-    anyhow::ensure!(
-        output.status.success(),
-        "python reference (minimax_01) failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    let logits: Vec<f32> = serde_json::from_value(parsed["prompt_logits"].clone())?;
-    let trace_raw: Vec<(u32, f32)> = serde_json::from_value(parsed["decode_trace"].clone())?;
-    Ok((logits, trace_raw))
-}
-
 fn chat_request(prompt: &str) -> inference::RequestBuilder {
     crate::tiny_harness::chat_request(prompt, MAX_LEN)
 }
@@ -356,8 +236,17 @@ async fn minimax_01_matches_transformers() -> anyhow::Result<()> {
     let dir = build_tiny_minimax_01(WEIGHT_SEED, false, FULL_ROTARY_DIM, HF_ALPHA)?;
     // 8 tokens = 2 full lightning attention blocks (block_size = 4)
     let prompt_ids: Vec<u32> = vec![1, 11, 42, 57, 9, 101, 203, 4];
-    let (py_logits, py_trace) =
-        python_reference_prompt_and_decode(dir.path(), &prompt_ids, MAX_LEN)?;
+    let (py_logits, py_trace): (Vec<f32>, Vec<(u32, f32)>) =
+        transformers_golden("minimax_01", || {
+            run_transformers_reference(
+                "minimax_01",
+                &serde_json::json!({
+                    "ckpt_dir": dir.path().to_string_lossy(),
+                    "prompt_ids": prompt_ids,
+                    "decode_steps": MAX_LEN,
+                }),
+            )
+        })?;
 
     let cpu = TextModelBuilder::new(dir.path().to_string_lossy())
         .with_dtype(ModelDType::F32)

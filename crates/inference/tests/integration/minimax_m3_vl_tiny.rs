@@ -4,9 +4,8 @@
 //! video parity, media sensitivity, encoder cache hit, native `minimax-m3` + `minimax_m3` mmproj
 //! GGUF round-trip without a base config JSON, CUDA paged, and Vulkan paged.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 
 use inference::{
@@ -31,7 +30,8 @@ use rand::{SeedableRng, rngs::StdRng};
 use crate::minimax_m3_tiny::{insert_minimax_m3_text_weights, minimax_m3_text_config};
 use crate::tiny_harness::{
     assert_max_diff, assert_trace_matches, convert_hf_to_gguf, encoder_cache_stats,
-    near_one as near_one_std, patchify_rgb_frames, rand_tensor, synthetic_image, trace,
+    near_one as near_one_std, patchify_rgb_frames, rand_tensor, run_transformers_reference,
+    synthetic_image, trace, transformers_golden,
 };
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
@@ -290,174 +290,6 @@ fn patchify_frames(
     )
 }
 
-fn python_reference_logits(
-    dir: &Path,
-    prompt_ids: &[u32],
-    pv: &Tensor,
-    grid: (usize, usize, usize),
-    is_video: bool,
-) -> anyhow::Result<Vec<f32>> {
-    let script = r#"
-import json, sys, torch
-from safetensors.torch import load_file
-from transformers.models.minimax_m3_vl.configuration_minimax_m3_vl import MiniMaxM3VLConfig
-from transformers.models.minimax_m3_vl.modeling_minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
-
-ckpt_dir = sys.argv[1]
-payload = json.loads(sys.stdin.read())
-raw_cfg = json.load(open(f"{ckpt_dir}/config.json"))
-tc = raw_cfg["text_config"]
-vc = raw_cfg["vision_config"]
-cfg = MiniMaxM3VLConfig(
-    image_token_index=raw_cfg["image_token_index"],
-    video_token_index=raw_cfg["video_token_index"],
-    projector_hidden_size=raw_cfg["projector_hidden_size"],
-    tie_word_embeddings=raw_cfg["tie_word_embeddings"],
-    vision_config={
-        "hidden_size": vc["hidden_size"],
-        "intermediate_size": vc["intermediate_size"],
-        "num_hidden_layers": vc["num_hidden_layers"],
-        "num_attention_heads": vc["num_attention_heads"],
-        "num_channels": vc["num_channels"],
-        "image_size": vc["image_size"],
-        "patch_size": vc["patch_size"],
-        "temporal_patch_size": vc["temporal_patch_size"],
-        "spatial_merge_size": vc["spatial_merge_size"],
-        "hidden_act": vc["hidden_act"],
-        "layer_norm_eps": vc["layer_norm_eps"],
-        "rope_parameters": {"rope_type": "axial", "rope_theta": vc["rope_theta"]},
-        "_attn_implementation": "eager",
-    },
-    text_config={
-        "vocab_size": tc["vocab_size"],
-        "hidden_size": tc["hidden_size"],
-        "intermediate_size": tc["intermediate_size"],
-        "dense_intermediate_size": tc["dense_intermediate_size"],
-        "shared_intermediate_size": tc["shared_intermediate_size"],
-        "num_hidden_layers": tc["num_hidden_layers"],
-        "num_attention_heads": tc["num_attention_heads"],
-        "num_key_value_heads": tc["num_key_value_heads"],
-        "head_dim": tc["head_dim"],
-        "max_position_embeddings": tc["max_position_embeddings"],
-        "rms_norm_eps": tc["rms_norm_eps"],
-        "num_local_experts": tc["num_local_experts"],
-        "num_experts_per_tok": tc["num_experts_per_tok"],
-        "routed_scaling_factor": tc["routed_scaling_factor"],
-        "rotary_dim": tc["rotary_dim"],
-        "swiglu_alpha": tc["swiglu_alpha"],
-        "swiglu_limit": tc["swiglu_limit"],
-        "tie_word_embeddings": tc["tie_word_embeddings"],
-        "moe_layer_freq": tc["moe_layer_freq"],
-        "sparse_attention_config": tc["sparse_attention_config"],
-        "rope_parameters": {
-            "rope_type": "default",
-            "rope_theta": tc["rope_theta"],
-            "partial_rotary_factor": tc["rotary_dim"] / tc["head_dim"],
-        },
-        "_attn_implementation": "eager",
-    },
-)
-model = MiniMaxM3SparseForConditionalGeneration(cfg).float().eval()
-
-raw = load_file(f"{ckpt_dir}/model.safetensors")
-mapped = {}
-for k, v in raw.items():
-    if k.startswith("language_model."):
-        sk = k.removeprefix("language_model.")
-        if ".block_sparse_moe.experts." in sk:
-            continue
-        if ".mlp.gate_proj.weight" in sk or ".mlp.up_proj.weight" in sk:
-            continue
-        if ".block_sparse_moe.shared_experts.gate_proj.weight" in sk or ".block_sparse_moe.shared_experts.up_proj.weight" in sk:
-            continue
-        if sk == "lm_head.weight":
-            mapped["lm_head.weight"] = v.float()
-            continue
-        if ".self_attn.index_" in sk:
-            sk = sk.replace(".self_attn.index_", ".self_attn.indexer.")
-        elif ".block_sparse_moe.gate.weight" in sk:
-            sk = sk.replace(".block_sparse_moe.gate.weight", ".mlp.gate.weight")
-        elif ".block_sparse_moe.e_score_correction_bias" in sk:
-            sk = sk.replace(".block_sparse_moe.e_score_correction_bias", ".mlp.gate.e_score_correction_bias")
-        elif ".block_sparse_moe.shared_experts.down_proj.weight" in sk:
-            sk = sk.replace(".block_sparse_moe.shared_experts.", ".mlp.shared_experts.")
-        mapped["model.language_model." + sk.removeprefix("model.")] = v.float()
-    elif k.startswith("vision_tower.vision_model."):
-        sk = k.removeprefix("vision_tower.vision_model.")
-        sk = sk.replace("embeddings.patch_embedding.weight", "embeddings.proj.weight")
-        sk = sk.replace("encoder.layers.", "layers.")
-        mapped["model.vision_tower." + sk] = v.float()
-    elif k.startswith("multi_modal_projector."):
-        mapped["model." + k] = v.float()
-    elif k.startswith("patch_merge_mlp."):
-        mapped["model.multi_modal_projector.merge_" + k.removeprefix("patch_merge_mlp.")] = v.float()
-
-n_exp = tc["num_local_experts"]
-moe_freq = tc["moe_layer_freq"]
-for lid in range(tc["num_hidden_layers"]):
-    p = f"language_model.model.layers.{lid}"
-    dp = f"model.language_model.layers.{lid}"
-    if moe_freq[lid] == 0:
-        mapped[f"{dp}.mlp.gate_up_proj.weight"] = torch.cat([
-            raw[f"{p}.mlp.gate_proj.weight"],
-            raw[f"{p}.mlp.up_proj.weight"],
-        ], dim=0).float()
-    else:
-        sp = f"{p}.block_sparse_moe.experts"
-        mapped[f"{dp}.mlp.experts.gate_up_proj"] = torch.stack([
-            torch.cat([raw[f"{sp}.{e}.w1.weight"], raw[f"{sp}.{e}.w3.weight"]], dim=0)
-            for e in range(n_exp)
-        ], dim=0).float()
-        mapped[f"{dp}.mlp.experts.down_proj"] = torch.stack(
-            [raw[f"{sp}.{e}.w2.weight"] for e in range(n_exp)], dim=0
-        ).float()
-        shp = f"{p}.block_sparse_moe.shared_experts"
-        mapped[f"{dp}.mlp.shared_experts.gate_up_proj.weight"] = torch.cat([
-            raw[f"{shp}.gate_proj.weight"],
-            raw[f"{shp}.up_proj.weight"],
-        ], dim=0).float()
-
-missing, unexpected = model.load_state_dict(mapped, strict=True)
-assert not missing and not unexpected, (missing, unexpected)
-
-ids = torch.tensor([payload["ids"]], dtype=torch.long)
-pv = torch.tensor(payload["pv"], dtype=torch.float32).reshape(payload["pv_shape"])
-grid = torch.tensor([payload["grid"]], dtype=torch.long)
-with torch.no_grad():
-    if payload["is_video"]:
-        out = model(input_ids=ids, pixel_values_videos=pv, video_grid_thw=grid, use_cache=False)
-    else:
-        out = model(input_ids=ids, pixel_values=pv, image_grid_thw=grid, use_cache=False)
-print(json.dumps(out.logits[0, -1].float().tolist()))
-"#;
-    let payload = serde_json::json!({
-        "ids": prompt_ids,
-        "pv": pv.flatten_all()?.to_vec1::<f32>()?,
-        "pv_shape": pv.dims(),
-        "grid": [grid.0, grid.1, grid.2],
-        "is_video": is_video,
-    });
-    use std::io::Write;
-    let mut child = Command::new("python3")
-        .args(["-c", script, &dir.to_string_lossy()])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(payload.to_string().as_bytes())?;
-    let output = child.wait_with_output()?;
-    anyhow::ensure!(
-        output.status.success(),
-        "python reference (minimax_m3_vl) failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(serde_json::from_slice(&output.stdout)?)
-}
-
 fn load_raw_vl_model(
     tensors: HashMap<String, Tensor>,
     config: &str,
@@ -564,10 +396,6 @@ fn minimax_m3_vl_matches_transformers_image_and_video() -> anyhow::Result<()> {
         88,
         120,
     ];
-    let py_img = python_reference_logits(hf_dir.path(), &img_prompt, &img_pv, img_grid, false)?;
-    let rs_img = run_raw_forward(&img_model, &img_prompt, img_pv, img_grid, false)?;
-    let img_diff = assert_max_diff("minimax_m3_vl image parity", &rs_img, &py_img, PARITY_TOL)?;
-
     // 4-frame video: 56x56 -> (2, 4, 4) -> t=0,1 axial RoPE active, 8 merged tokens (22 tokens total).
     // Use a fresh model instance so the eager KV cache and indexer keys start empty.
     let vid_model = load_raw_vl_model(tensors, &config)?;
@@ -600,9 +428,47 @@ fn minimax_m3_vl_matches_transformers_image_and_video() -> anyhow::Result<()> {
         9,
         77,
     ];
-    let py_vid = python_reference_logits(hf_dir.path(), &vid_prompt, &vid_pv, vid_grid, true)?;
+    let py: BTreeMap<String, Vec<f32>> = transformers_golden("minimax_m3_vl", || {
+        let case = |key: &str,
+                    ids: &[u32],
+                    pv: &Tensor,
+                    grid: (usize, usize, usize),
+                    is_video: bool|
+         -> anyhow::Result<serde_json::Value> {
+            Ok(serde_json::json!({
+                "key": key,
+                "ids": ids,
+                "pv": pv.flatten_all()?.to_vec1::<f32>()?,
+                "pv_shape": pv.dims(),
+                "grid": [grid.0, grid.1, grid.2],
+                "is_video": is_video,
+            }))
+        };
+        let payload = serde_json::json!({
+            "ckpt_dir": hf_dir.path().to_string_lossy(),
+            "cases": [
+                case("image", &img_prompt, &img_pv, img_grid, false)?,
+                case("video", &vid_prompt, &vid_pv, vid_grid, true)?,
+            ]
+        });
+        run_transformers_reference("minimax_m3_vl", &payload)
+    })?;
+
+    let rs_img = run_raw_forward(&img_model, &img_prompt, img_pv, img_grid, false)?;
+    let img_diff = assert_max_diff(
+        "minimax_m3_vl image parity",
+        &rs_img,
+        &py["image"],
+        PARITY_TOL,
+    )?;
+
     let rs_vid = run_raw_forward(&vid_model, &vid_prompt, vid_pv, vid_grid, true)?;
-    let vid_diff = assert_max_diff("minimax_m3_vl video parity", &rs_vid, &py_vid, PARITY_TOL)?;
+    let vid_diff = assert_max_diff(
+        "minimax_m3_vl video parity",
+        &rs_vid,
+        &py["video"],
+        PARITY_TOL,
+    )?;
     eprintln!("minimax_m3_vl parity ok: image={img_diff:.3e}, video={vid_diff:.3e}");
     Ok(())
 }

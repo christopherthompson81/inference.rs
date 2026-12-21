@@ -2,7 +2,9 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use inference::{
     ChatRequest, Model, ModelDType, MultimodalMessages, PagedAttentionMetaBuilder, PromptInput,
@@ -29,6 +31,15 @@ mod traces;
 const TEXT_GGUF_NAME: &str = "text.gguf";
 const MMPROJ_GGUF_NAME: &str = "mmproj.gguf";
 const NORM_EPS: f32 = 1e-5;
+pub(crate) const UPDATE_TRANSFORMERS_GOLDENS_ENV: &str = "INFERENCE_UPDATE_TRANSFORMERS_GOLDENS";
+const TRANSFORMERS_GOLDENS_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/transformers_goldens"
+);
+const TRANSFORMERS_REF_SCRIPT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../scripts/transformers_tiny_reference.py"
+);
 
 pub(crate) fn float_plan() -> RequantizePlan {
     RequantizePlan {
@@ -1171,4 +1182,49 @@ pub(crate) async fn assert_long_prompt_scores_on_cuda_as_cpu(
         );
     }
     Ok(())
+}
+
+pub(crate) fn transformers_golden<T, F>(name: &str, generate: F) -> anyhow::Result<T>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+    F: FnOnce() -> anyhow::Result<T>,
+{
+    let path = Path::new(TRANSFORMERS_GOLDENS_DIR).join(format!("{name}.json"));
+    if std::env::var_os(UPDATE_TRANSFORMERS_GOLDENS_ENV).is_some() {
+        let value = generate()?;
+        std::fs::create_dir_all(TRANSFORMERS_GOLDENS_DIR)?;
+        std::fs::write(&path, format!("{}\n", serde_json::to_string(&value)?))?;
+        return Ok(value);
+    }
+    let contents = std::fs::read_to_string(&path).map_err(|e| {
+        anyhow::anyhow!(
+            "reading golden {} (set {UPDATE_TRANSFORMERS_GOLDENS_ENV}=1 to regenerate): {e}",
+            path.display()
+        )
+    })?;
+    Ok(serde_json::from_str(&contents)?)
+}
+
+pub(crate) fn run_transformers_reference<T: serde::de::DeserializeOwned>(
+    mode: &str,
+    payload: &serde_json::Value,
+) -> anyhow::Result<T> {
+    let mut child = Command::new("python3")
+        .args([TRANSFORMERS_REF_SCRIPT, mode])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(payload.to_string().as_bytes())?;
+    let output = child.wait_with_output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "python reference ({mode}) failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
 }
