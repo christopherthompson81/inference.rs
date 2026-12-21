@@ -568,7 +568,20 @@ impl Model {
     }
 
     fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
-        let mut x = self.embed_tokens.embedding_forward(input_ids, self.dtype)?;
+        let embeds = self.get_input_embeddings(input_ids)?;
+        self.forward_embeds(input_ids, embeds, ctx)
+    }
+
+    pub fn get_input_embeddings(&self, input_ids: &Tensor) -> Result<Tensor> {
+        self.embed_tokens.embedding_forward(input_ids, self.dtype)
+    }
+
+    pub fn forward_embeds(
+        &self,
+        input_ids: &Tensor,
+        mut x: Tensor,
+        ctx: &mut ModelForwardContext<'_>,
+    ) -> Result<Tensor> {
         let metadata = ctx.recurrent_metadata().cloned().ok_or_else(|| {
             inference_tensor::Error::msg("Kimi-K3 needs the hybrid cache's recurrent metadata")
         })?;

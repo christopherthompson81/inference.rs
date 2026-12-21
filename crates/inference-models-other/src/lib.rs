@@ -48,6 +48,7 @@ pub use inkling2_official::OfficialTensors as Inkling2OfficialTensors;
 pub mod jamba;
 pub mod jina_v3;
 pub mod kimi_k3;
+pub mod kimi_k3_vl;
 pub mod kimi_linear;
 pub mod kimi_vl;
 pub mod lfm2;

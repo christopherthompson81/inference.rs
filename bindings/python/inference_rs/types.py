@@ -215,6 +215,7 @@ class MultimodalLoaderType(str, Enum):
     GRANITE_SPEECH = "granite_speech"
     LFM2VL = "lfm2vl"
     DEEPSEEK_V4_VL = "deepseek_v4_vl"
+    KIMI_K3_VL = "kimi_k3_vl"
     INKLING2_VL = "inkling2_vl"
     VLLAMA = "vllama"
     QWEN2VL = "qwen2vl"

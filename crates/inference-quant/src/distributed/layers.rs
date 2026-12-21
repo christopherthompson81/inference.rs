@@ -2167,6 +2167,14 @@ impl CheckpointExpertLoad<'_> {
         let (builders, first) = self.resolve(name)?;
         let first = &first;
         match first {
+            Some(CheckpointLinearSpec::Mxfp4) => {
+                crate::mxfp4::MXFP4Layer::compressed_tensors_experts(
+                    in_dim,
+                    out_dim,
+                    &builders,
+                    self.experts_vb.device(),
+                )
+            }
             Some(CheckpointLinearSpec::Nvfp4(spec)) => {
                 if let Some(stack) = crate::nvfp4::Nvfp4Layer::gguf_block_experts(
                     in_dim,
@@ -2268,11 +2276,30 @@ impl PreQuantizedExperts {
         quantization_config: &Option<QuantizedConfig>,
         vb: ShardedVarBuilder,
     ) -> Result<Self> {
+        Self::new_with_names(
+            hidden_size,
+            moe_intermediate_size,
+            num_experts,
+            quantization_config,
+            ["gate_proj", "up_proj", "down_proj"],
+            vb,
+        )
+    }
+
+    pub fn new_with_names(
+        hidden_size: usize,
+        moe_intermediate_size: usize,
+        num_experts: usize,
+        quantization_config: &Option<QuantizedConfig>,
+        names: [&str; 3],
+        vb: ShardedVarBuilder,
+    ) -> Result<Self> {
+        let [gate_name, up_name, down_name] = names;
         // Detect if weights are in stacked format (e.g., Qwen3 VL MoE):
         // - experts.gate_up_proj: (num_experts, hidden_size, intermediate_size * 2)
         // - experts.down_proj: (num_experts, intermediate_size, hidden_size)
         // Or per-expert format (e.g., Qwen3 MoE):
-        // - experts.{i}.gate_proj.weight, experts.{i}.up_proj.weight, experts.{i}.down_proj.weight
+        // - experts.{i}.{gate_name,up_name,down_name}.weight
         let experts_vb = vb.pp("experts");
         let is_stacked_format = experts_vb.contains_tensor("gate_up_proj");
 
@@ -2311,9 +2338,9 @@ impl PreQuantizedExperts {
         } else if matches!(quantization_config, Some(QuantizedConfig::Exl3 { .. })) {
             let (h, i, e) = (hidden_size, moe_intermediate_size, num_experts);
             (
-                crate::exl3::experts_b(e, h, i, "gate_proj", &experts_vb)?,
-                crate::exl3::experts_b(e, h, i, "up_proj", &experts_vb)?,
-                crate::exl3::experts_b(e, i, h, "down_proj", &experts_vb)?,
+                crate::exl3::experts_b(e, h, i, gate_name, &experts_vb)?,
+                crate::exl3::experts_b(e, h, i, up_name, &experts_vb)?,
+                crate::exl3::experts_b(e, i, h, down_name, &experts_vb)?,
             )
         } else if matches!(
             quantization_config,
@@ -2325,9 +2352,9 @@ impl PreQuantizedExperts {
                 num_experts,
             };
             (
-                loader.projection(hidden_size, moe_intermediate_size, "gate_proj")?,
-                loader.projection(hidden_size, moe_intermediate_size, "up_proj")?,
-                loader.projection(moe_intermediate_size, hidden_size, "down_proj")?,
+                loader.projection(hidden_size, moe_intermediate_size, gate_name)?,
+                loader.projection(hidden_size, moe_intermediate_size, up_name)?,
+                loader.projection(moe_intermediate_size, hidden_size, down_name)?,
             )
         } else if is_stacked_format
             && matches!(&quantization_config, Some(QuantizedConfig::Fp8 { .. }))

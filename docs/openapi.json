@@ -11477,6 +11477,7 @@
           "granite_speech",
           "lfm2vl",
           "deepseek_v4_vl",
+          "kimi_k3_vl",
           "inkling2_vl",
           "vllama",
           "qwen2vl",

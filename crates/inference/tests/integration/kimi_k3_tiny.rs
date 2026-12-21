@@ -637,3 +637,220 @@ async fn kimi_k3_tiny_vulkan_paged_matches_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+const MXFP4_BLOCK: usize = 32;
+const FP4_LUT: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+const MXFP4_LOGPROB_TOL: f32 = 5e-2;
+
+fn random_mxfp4_pair(
+    rng: &mut StdRng,
+    out_dim: usize,
+    in_dim: usize,
+) -> anyhow::Result<(Tensor, Tensor, Tensor)> {
+    assert_eq!(in_dim % MXFP4_BLOCK, 0);
+    let mut packed = Vec::with_capacity(out_dim * in_dim / 2);
+    let mut scales = Vec::with_capacity(out_dim * in_dim / MXFP4_BLOCK);
+    let mut dequant = Vec::with_capacity(out_dim * in_dim);
+    let mut seed = rand::RngCore::next_u64(rng);
+    let mut next_u8 = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as u8
+    };
+    for _row in 0..out_dim {
+        for _blk in 0..(in_dim / MXFP4_BLOCK) {
+            let scale_byte = 119u8 + (next_u8() % 4);
+            let scale = f32::from_bits(u32::from(scale_byte) << 23);
+            scales.push(scale_byte);
+            for _ in 0..(MXFP4_BLOCK / 2) {
+                let lo = next_u8() & 0x0f;
+                let hi = next_u8() & 0x0f;
+                packed.push(lo | (hi << 4));
+                dequant.push(FP4_LUT[lo as usize] * scale);
+                dequant.push(FP4_LUT[hi as usize] * scale);
+            }
+        }
+    }
+    Ok((
+        Tensor::from_vec(packed, (out_dim, in_dim / 2), &Device::Cpu)?,
+        Tensor::from_vec(scales, (out_dim, in_dim / MXFP4_BLOCK), &Device::Cpu)?,
+        Tensor::from_vec(dequant, (out_dim, in_dim), &Device::Cpu)?,
+    ))
+}
+
+/// Builds a compressed-tensors `mxfp4-pack-quantized` Kimi-K3 HF checkpoint (matching the real
+/// checkpoint's `ignore` list and unquantized `gate`/`routed_expert_*_proj` fallback) plus a
+/// paired F32 reference checkpoint with the exact same experts manually dequantized.
+fn build_tiny_kimi_k3_mxfp4_pair() -> anyhow::Result<(tempfile::TempDir, tempfile::TempDir)> {
+    let base_dir = build_tiny_kimi_k3(ATTN_RES_BLOCK_SIZE, Some(GATE_LOWER_BOUND))?;
+    let mxfp4_dir = tempfile::tempdir()?;
+    let ref_dir = tempfile::tempdir()?;
+    for file in FIXTURE_FILES {
+        std::fs::copy(format!("{FIXTURE}/{file}"), mxfp4_dir.path().join(file))?;
+        std::fs::copy(format!("{FIXTURE}/{file}"), ref_dir.path().join(file))?;
+    }
+    std::fs::copy(TOKENIZER, mxfp4_dir.path().join("tokenizer.json"))?;
+    std::fs::copy(TOKENIZER, ref_dir.path().join("tokenizer.json"))?;
+
+    let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+        base_dir.path().join("config.json"),
+    )?)?;
+    std::fs::write(ref_dir.path().join("config.json"), cfg.to_string())?;
+    cfg["text_config"]["quantization_config"] = serde_json::json!({
+        "quant_method": "compressed-tensors",
+        "format": "mxfp4-pack-quantized",
+        "config_groups": {
+            "group_0": {
+                "format": "mxfp4-pack-quantized",
+                "targets": ["Linear"],
+                "input_activations": null,
+                "output_activations": null,
+                "weights": {
+                    "type": "float",
+                    "num_bits": 4,
+                    "strategy": "group",
+                    "group_size": 32,
+                    "symmetric": true,
+                    "dynamic": false,
+                    "scale_dtype": "torch.uint8",
+                    "actorder": null,
+                    "zp_dtype": null
+                }
+            }
+        },
+        "ignore": [
+            "re:.*self_attn.*",
+            "re:.*shared_experts.*",
+            "re:.*mlp\\.(gate|up|gate_up|down)_proj.*",
+            "re:.*lm_head.*",
+            "re:.*vision_tower.*",
+            "re:.*mm_projector.*"
+        ]
+    });
+    std::fs::write(mxfp4_dir.path().join("config.json"), cfg.to_string())?;
+
+    let base_weights = inference_tensor::safetensors::load(
+        base_dir.path().join("model.safetensors"),
+        &Device::Cpu,
+    )?;
+    let mut mxfp4_weights = HashMap::new();
+    let mut ref_weights = HashMap::new();
+    let rng = &mut StdRng::seed_from_u64(0x4B33_F4F4);
+
+    let mut entries: Vec<_> = base_weights.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, tensor) in entries {
+        let is_expert = name.contains(".block_sparse_moe.experts.") && name.ends_with(".weight");
+        if !is_expert {
+            ref_weights.insert(name.clone(), tensor.clone());
+            mxfp4_weights.insert(name, tensor);
+            continue;
+        }
+        let (out_dim, in_dim) = tensor.dims2()?;
+        let stem = name.strip_suffix(".weight").expect("checked suffix");
+        let (packed, scales, dequant) = random_mxfp4_pair(rng, out_dim, in_dim)?;
+        mxfp4_weights.insert(format!("{stem}.weight_packed"), packed);
+        mxfp4_weights.insert(format!("{stem}.weight_scale"), scales);
+        ref_weights.insert(name, dequant);
+    }
+
+    inference_tensor::safetensors::save(
+        &mxfp4_weights,
+        mxfp4_dir.path().join("model.safetensors"),
+    )?;
+    inference_tensor::safetensors::save(&ref_weights, ref_dir.path().join("model.safetensors"))?;
+    Ok((mxfp4_dir, ref_dir))
+}
+
+#[tokio::test]
+async fn kimi_k3_tiny_compressed_tensors_mxfp4_cpu() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let (mxfp4_dir, ref_dir) = build_tiny_kimi_k3_mxfp4_pair()?;
+    let reference = load_hf_cpu(ref_dir.path(), false).await?;
+    let mxfp4 = load_hf_cpu(mxfp4_dir.path(), false).await?;
+    let prompt = make_prompt(16, 7, 3);
+    let ref_lp = prompt_logprobs(&reference, &prompt).await?;
+    let mxfp4_lp = prompt_logprobs(&mxfp4, &prompt).await?;
+    eprintln!(
+        "kimi_k3 mxfp4 CPU max_abs_diff = {:.3e}",
+        max_abs_diff(&ref_lp, &mxfp4_lp)
+    );
+    assert_logprobs_close(
+        "MXFP4 CPU vs dequantized F32",
+        &ref_lp,
+        &mxfp4_lp,
+        MXFP4_LOGPROB_TOL,
+    )?;
+    let dec = greedy_decode(&mxfp4, &prompt, 4).await?;
+    assert_eq!(dec.len(), 4);
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn kimi_k3_tiny_compressed_tensors_mxfp4_cuda_paged() -> anyhow::Result<()> {
+    if Device::new_cuda(0).is_err() {
+        eprintln!("SKIP kimi_k3_tiny_compressed_tensors_mxfp4_cuda_paged: no CUDA device");
+        return Ok(());
+    }
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let (mxfp4_dir, ref_dir) = build_tiny_kimi_k3_mxfp4_pair()?;
+    let reference = load_hf_cpu(ref_dir.path(), false).await?;
+    let cuda_mxfp4 = TextModelBuilder::new(mxfp4_dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let prompt = make_prompt(16, 7, 3);
+    let ref_lp = prompt_logprobs(&reference, &prompt).await?;
+    let cuda_lp = prompt_logprobs(&cuda_mxfp4, &prompt).await?;
+    eprintln!(
+        "kimi_k3 mxfp4 CUDA max_abs_diff = {:.3e}",
+        max_abs_diff(&ref_lp, &cuda_lp)
+    );
+    assert_logprobs_close(
+        "MXFP4 CUDA paged vs dequantized F32",
+        &ref_lp,
+        &cuda_lp,
+        MXFP4_LOGPROB_TOL,
+    )?;
+    let dec = greedy_decode(&cuda_mxfp4, &prompt, 4).await?;
+    assert_eq!(dec.len(), 4);
+    Ok(())
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn kimi_k3_tiny_compressed_tensors_mxfp4_vulkan_paged() -> anyhow::Result<()> {
+    if Device::new_vulkan(0).is_err() {
+        eprintln!("SKIP kimi_k3_tiny_compressed_tensors_mxfp4_vulkan_paged: no Vulkan device");
+        return Ok(());
+    }
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let (mxfp4_dir, ref_dir) = build_tiny_kimi_k3_mxfp4_pair()?;
+    let reference = load_hf_cpu(ref_dir.path(), false).await?;
+    let vk_mxfp4 = TextModelBuilder::new(mxfp4_dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let prompt = make_prompt(16, 7, 3);
+    let ref_lp = prompt_logprobs(&reference, &prompt).await?;
+    let vk_lp = prompt_logprobs(&vk_mxfp4, &prompt).await?;
+    eprintln!(
+        "kimi_k3 mxfp4 Vulkan max_abs_diff = {:.3e}",
+        max_abs_diff(&ref_lp, &vk_lp)
+    );
+    assert_logprobs_close(
+        "MXFP4 Vulkan paged vs dequantized F32",
+        &ref_lp,
+        &vk_lp,
+        MXFP4_LOGPROB_TOL,
+    )?;
+    let dec = greedy_decode(&vk_mxfp4, &prompt, 4).await?;
+    assert_eq!(dec.len(), 4);
+    Ok(())
+}

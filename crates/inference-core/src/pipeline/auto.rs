@@ -707,7 +707,7 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
     }
     let name = &cfg.architectures[0];
     if let Ok(tp) = MultimodalLoaderType::from_causal_lm_name(name) {
-        // Inkling 2 and DeepSeek-V4 share one class name across text-only and multimodal checkpoints
+        // Inkling 2, DeepSeek-V4, and Kimi-K3 share one class name across text-only and multimodal checkpoints
         if tp == MultimodalLoaderType::Inkling2Vl
             && !has_vision_config(config)
             && let Some(text) = text_loader_of_multimodal(config)
@@ -716,6 +716,9 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         }
         if tp == MultimodalLoaderType::DeepSeekV4Vl && !has_deepseek_v4_vision(config) {
             return Ok(Detected::Normal(NormalLoaderType::DeepSeekV4));
+        }
+        if tp == MultimodalLoaderType::KimiK3Vl && !has_vision_config(config) {
+            return Ok(Detected::Normal(NormalLoaderType::KimiK3));
         }
         return Ok(Detected::Multimodal(tp));
     }
@@ -1117,6 +1120,18 @@ mod tests {
         assert!(matches!(
             detect_config(r#"{"architectures":["DeepseekV4ForCausalLM"],"vision_n_layers":32}"#),
             Detected::Multimodal(MultimodalLoaderType::DeepSeekV4Vl)
+        ));
+        assert!(matches!(
+            detect_config(
+                r#"{"architectures":["KimiK3ForConditionalGeneration"],"text_config":{"model_type":"kimi_linear"}}"#
+            ),
+            Detected::Normal(NormalLoaderType::KimiK3)
+        ));
+        assert!(matches!(
+            detect_config(
+                r#"{"architectures":["KimiK3ForConditionalGeneration"],"text_config":{"model_type":"kimi_linear"},"vision_config":{}}"#
+            ),
+            Detected::Multimodal(MultimodalLoaderType::KimiK3Vl)
         ));
     }
 

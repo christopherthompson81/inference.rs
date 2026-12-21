@@ -466,6 +466,11 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision],
                 examples: &[ex!("deepseek-ai/DeepSeek-V4-Flash-Vision-Exp")],
             },
+            Self::KimiK3Vl => ArchMetadata {
+                families: &["Kimi-K3"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("moonshotai/Kimi-K3")],
+            },
             Self::Inkling2Vl => ArchMetadata {
                 families: &["Inkling 2"],
                 modalities: &[Text, Vision],
