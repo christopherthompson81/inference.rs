@@ -1,4 +1,5 @@
 pub mod clip;
+pub mod glm4v;
 pub mod llava_tiling;
 pub mod moonvit;
 pub mod mrope;

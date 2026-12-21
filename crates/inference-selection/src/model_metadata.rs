@@ -708,6 +708,11 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision, Video],
                 examples: &[ex!("baseten/GLM-5.2-Vision-FP8")],
             },
+            Self::Glm5NextVl => ArchMetadata {
+                families: &["GLM-5.3-Flash"],
+                modalities: &[Text, Vision, Video],
+                examples: &[ex!("zai-org/GLM-5.3-Flash")],
+            },
         }
     }
 }

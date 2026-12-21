@@ -9,6 +9,7 @@ use super::{
         self, build_deepseek_v4_vision_bindings, synthesize_deepseek_v4_vision_config,
     },
     glm_asr_bindings::{self, build_glm_asr_bindings, synthesize_glm_asr_config},
+    glm4v_vision_bindings::{self, build_glm5_next_vl_bindings, synthesize_glm5_next_vl_config},
     granite_multimodal_bindings::{
         self, build_granite_speech_bindings, build_granite4_vision_bindings,
     },
@@ -52,6 +53,7 @@ pub enum NativeMultimodalGgufFamily {
     DeepSeekV4Vl,
     Gemma3,
     Gemma3n,
+    Glm5NextVl,
     Glm5v,
     GlmAsr,
     Granite4Vision,
@@ -110,6 +112,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
             NativeMultimodalGgufFamily::AudioFlamingo3
                 | NativeMultimodalGgufFamily::DeepseekOcr
                 | NativeMultimodalGgufFamily::DeepSeekV4Vl
+                | NativeMultimodalGgufFamily::Glm5NextVl
                 | NativeMultimodalGgufFamily::Glm5v
                 | NativeMultimodalGgufFamily::GlmAsr
                 | NativeMultimodalGgufFamily::Inkling2
@@ -134,6 +137,7 @@ impl NativeMultimodalGgufFamily {
             Self::DeepSeekV4Vl => MultimodalLoaderType::DeepSeekV4Vl,
             Self::Gemma3 => MultimodalLoaderType::Gemma3,
             Self::Gemma3n => MultimodalLoaderType::Gemma3n,
+            Self::Glm5NextVl => MultimodalLoaderType::Glm5NextVl,
             Self::Glm5v => MultimodalLoaderType::Glm5v,
             Self::GlmAsr => MultimodalLoaderType::GlmAsr,
             Self::Granite4Vision => MultimodalLoaderType::Granite4Vision,
@@ -163,6 +167,7 @@ impl NativeMultimodalGgufFamily {
             Self::AudioFlamingo3 => synthesize_audio_flamingo3_config(archive).map(Some),
             Self::DeepseekOcr => synthesize_deepseek_ocr_config(archive).map(Some),
             Self::DeepSeekV4Vl => synthesize_deepseek_v4_vision_config(archive).map(Some),
+            Self::Glm5NextVl => synthesize_glm5_next_vl_config(archive).map(Some),
             Self::Glm5v => synthesize_glm5v_config(archive).map(Some),
             Self::GlmAsr => synthesize_glm_asr_config(archive).map(Some),
             Self::Inkling2 => {
@@ -196,7 +201,8 @@ impl NativeMultimodalGgufFamily {
             | Self::MERaLiON2
             | Self::PaddleOcrVl
             | Self::Qwen2Audio => RopePairing::HalfSplit,
-            Self::Glm5v
+            Self::Glm5NextVl
+            | Self::Glm5v
             | Self::GlmAsr
             | Self::DeepSeekV4Vl
             | Self::Granite4Vision
@@ -234,6 +240,7 @@ impl NativeMultimodalGgufFamily {
             Self::AudioFlamingo3 => build_audio_flamingo3_bindings(archive),
             Self::DeepseekOcr => build_deepseek_ocr_bindings(archive),
             Self::DeepSeekV4Vl => build_deepseek_v4_vision_bindings(archive),
+            Self::Glm5NextVl => build_glm5_next_vl_bindings(archive),
             Self::Glm5v => build_glm5v_bindings(archive),
             Self::GlmAsr => build_glm_asr_bindings(archive),
             Self::Granite4Vision => build_granite4_vision_bindings(archive),
@@ -261,7 +268,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 29] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 30] = [
     (
         deepseek_ocr_bindings::PROJECTOR,
         deepseek_ocr_bindings::TEXT_ARCHITECTURE,
@@ -279,6 +286,11 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 29] = [
     ),
     ("gemma3", "gemma3", NativeMultimodalGgufFamily::Gemma3),
     ("gemma3nv", "gemma3n", NativeMultimodalGgufFamily::Gemma3n),
+    (
+        glm4v_vision_bindings::GLM5V_PROJECTOR,
+        glm4v_vision_bindings::GLM5_NEXT_TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::Glm5NextVl,
+    ),
     (
         glm_asr_bindings::PROJECTOR,
         glm_asr_bindings::TEXT_ARCHITECTURE,
@@ -554,6 +566,12 @@ mod tests {
                 "glm-dsa",
                 "kimik25",
                 NativeMultimodalGgufFamily::Glm5v,
+                RopePairing::Adjacent,
+            ),
+            (
+                "glm5-next",
+                "glm5v",
+                NativeMultimodalGgufFamily::Glm5NextVl,
                 RopePairing::Adjacent,
             ),
             (

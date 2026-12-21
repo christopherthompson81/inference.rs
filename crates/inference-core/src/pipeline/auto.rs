@@ -720,6 +720,9 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         if tp == MultimodalLoaderType::KimiK3Vl && !has_vision_config(config) {
             return Ok(Detected::Normal(NormalLoaderType::KimiK3));
         }
+        if tp == MultimodalLoaderType::Glm5NextVl && !has_vision_config(config) {
+            return Ok(Detected::Normal(NormalLoaderType::Glm5Next));
+        }
         return Ok(Detected::Multimodal(tp));
     }
     match NormalLoaderType::from_causal_lm_name(name) {
@@ -1077,6 +1080,12 @@ mod tests {
             );
         }
         assert_eq!(text_loader_of_multimodal(r#"{"model_type":"llama"}"#), None);
+        assert_eq!(
+            text_loader_of_multimodal(
+                r#"{"architectures":["Glm5NextForConditionalGeneration"],"text_config":{"model_type":"glm5_next_text"}}"#
+            ),
+            Some(NormalLoaderType::Glm5Next)
+        );
     }
 
     // Inkling 2's class with its tower runs the multimodal model, without one its text model
@@ -1132,6 +1141,18 @@ mod tests {
                 r#"{"architectures":["KimiK3ForConditionalGeneration"],"text_config":{"model_type":"kimi_linear"},"vision_config":{}}"#
             ),
             Detected::Multimodal(MultimodalLoaderType::KimiK3Vl)
+        ));
+        assert!(matches!(
+            detect_config(
+                r#"{"architectures":["Glm5NextForConditionalGeneration"],"text_config":{"model_type":"glm5_next_text"}}"#
+            ),
+            Detected::Normal(NormalLoaderType::Glm5Next)
+        ));
+        assert!(matches!(
+            detect_config(
+                r#"{"architectures":["Glm5NextForConditionalGeneration"],"text_config":{"model_type":"glm5_next_text"},"vision_config":{}}"#
+            ),
+            Detected::Multimodal(MultimodalLoaderType::Glm5NextVl)
         ));
     }
 
