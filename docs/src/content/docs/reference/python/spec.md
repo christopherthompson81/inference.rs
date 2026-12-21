@@ -670,6 +670,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `MultimodalLoaderType.GLM4V_MOE` | `'glm4v_moe'` |
 | `MultimodalLoaderType.GLM5V` | `'glm5v'` |
 | `MultimodalLoaderType.GLM5_NEXT_VL` | `'glm5_next_vl'` |
+| `MultimodalLoaderType.MINIMAX_M3_VL` | `'minimax_m3_vl'` |
 
 
 ## `NetworkMode`

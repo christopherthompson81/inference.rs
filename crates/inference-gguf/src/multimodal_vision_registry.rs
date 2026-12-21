@@ -23,6 +23,9 @@ use super::{
     },
     lfm2_vl_bindings::build_lfm2_vl_bindings,
     llama4_bindings::build_llama4_bindings,
+    minimax_m3_vision_bindings::{
+        self, build_minimax_m3_vl_bindings, synthesize_minimax_m3_vl_config,
+    },
     mistral3_bindings::build_mistral3_bindings,
     multimodal_binding_utils::{metadata_string, projector_type},
     muse_glimmer_bindings::{self, build_muse_glimmer_bindings},
@@ -70,6 +73,7 @@ pub enum NativeMultimodalGgufFamily {
     Mistral3,
     Llama4,
     Lfm2Vl,
+    MinimaxM3Vl,
     MERaLiON2,
     MuseGlimmer,
     NemotronOmni,
@@ -126,6 +130,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::KimiK25
                 | NativeMultimodalGgufFamily::KimiVl
                 | NativeMultimodalGgufFamily::MERaLiON2
+                | NativeMultimodalGgufFamily::MinimaxM3Vl
                 | NativeMultimodalGgufFamily::NemotronOmni
                 | NativeMultimodalGgufFamily::NemotronV2Vl
                 | NativeMultimodalGgufFamily::NemotronTranscribe
@@ -158,6 +163,7 @@ impl NativeMultimodalGgufFamily {
             Self::Mistral3 => MultimodalLoaderType::Mistral3,
             Self::Llama4 => MultimodalLoaderType::Llama4,
             Self::Lfm2Vl => MultimodalLoaderType::Lfm2Vl,
+            Self::MinimaxM3Vl => MultimodalLoaderType::MinimaxM3Vl,
             Self::MERaLiON2 => MultimodalLoaderType::MERaLiON2,
             Self::MuseGlimmer => MultimodalLoaderType::MuseGlimmer,
             Self::NemotronOmni | Self::NemotronOmniCheckpoint | Self::NemotronV2Vl => {
@@ -187,6 +193,7 @@ impl NativeMultimodalGgufFamily {
             }
             Self::KimiK25 => synthesize_kimi_k25_config(archive).map(Some),
             Self::KimiVl => synthesize_kimi_vl_config(archive).map(Some),
+            Self::MinimaxM3Vl => synthesize_minimax_m3_vl_config(archive).map(Some),
             #[cfg(any(test, feature = "models-gemma"))]
             Self::MERaLiON2 => synthesize_meralion2_config(archive).map(Some),
             Self::NemotronOmni | Self::NemotronV2Vl => {
@@ -213,6 +220,7 @@ impl NativeMultimodalGgufFamily {
             | Self::Glm4vMoe
             | Self::Lfm2Vl
             | Self::MERaLiON2
+            | Self::MinimaxM3Vl
             | Self::PaddleOcrVl
             | Self::Qwen2Audio => RopePairing::HalfSplit,
             Self::Glm5NextVl
@@ -270,6 +278,7 @@ impl NativeMultimodalGgufFamily {
             Self::Mistral3 => build_mistral3_bindings(archive),
             Self::Llama4 => build_llama4_bindings(archive),
             Self::Lfm2Vl => build_lfm2_vl_bindings(archive),
+            Self::MinimaxM3Vl => build_minimax_m3_vl_bindings(archive),
             Self::MuseGlimmer => build_muse_glimmer_bindings(archive),
             Self::NemotronOmni => build_nemotron_omni_bindings(archive),
             Self::NemotronOmniCheckpoint => build_nemotron_omni_checkpoint_bindings(archive),
@@ -284,7 +293,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 32] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 33] = [
     (
         deepseek_ocr_bindings::PROJECTOR,
         deepseek_ocr_bindings::TEXT_ARCHITECTURE,
@@ -361,6 +370,11 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 32] = [
     ),
     ("llama4", "llama4", NativeMultimodalGgufFamily::Llama4),
     ("lfm2", "lfm2", NativeMultimodalGgufFamily::Lfm2Vl),
+    (
+        minimax_m3_vision_bindings::MINIMAX_M3_PROJECTOR,
+        minimax_m3_vision_bindings::MINIMAX_M3_TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::MinimaxM3Vl,
+    ),
     ("meralion", "gemma2", NativeMultimodalGgufFamily::MERaLiON2),
     (
         muse_glimmer_bindings::PROJECTOR,
@@ -617,6 +631,12 @@ mod tests {
                 "deepseek4v",
                 NativeMultimodalGgufFamily::DeepSeekV4Vl,
                 RopePairing::Adjacent,
+            ),
+            (
+                "minimax-m3",
+                "minimax_m3",
+                NativeMultimodalGgufFamily::MinimaxM3Vl,
+                RopePairing::HalfSplit,
             ),
         ] {
             let detected = family_from_names(architecture, Some(projector))

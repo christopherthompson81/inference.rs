@@ -1,0 +1,17 @@
+{%- for message in messages -%}
+{{- message["role"] + ": " -}}
+{%- if message["content"] is string -%}
+{{- message["content"] -}}
+{%- else -%}
+{%- for part in message["content"] -%}
+{%- if part["type"] == "text" -%}{{- part["text"] -}}
+{%- elif part["type"] == "image" -%}{{- "]<]image[>[" -}}
+{%- elif part["type"] == "video" -%}{{- "]<]video[>[" -}}
+{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{{- "\n" -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{- "assistant: " -}}
+{%- endif -%}

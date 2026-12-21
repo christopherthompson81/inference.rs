@@ -151,12 +151,52 @@ pub struct TextConfig {
 }
 
 /// Top-level MiniMax-M3 config accepting either flat text JSON or a nested `text_config` wrapper.
-#[derive(Debug, Clone, Default, Serialize, inference_json::FromJson)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Config {
     pub text_config: Option<Box<TextConfig>>,
     #[serde(flatten)]
     pub flat: TextConfig,
 }
+
+impl<'de> serde::Deserialize<'de> for Config {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let Some(tc_val) = value.get("text_config").filter(|v| !v.is_null()) {
+            let mut tc: TextConfig =
+                inference_json::from_value(tc_val).map_err(serde::de::Error::custom)?;
+            if tc.quantization_config.is_none()
+                && let Some(q_val) = value.get("quantization_config").filter(|v| !v.is_null())
+            {
+                tc.quantization_config =
+                    Some(inference_json::from_value(q_val).map_err(serde::de::Error::custom)?);
+            }
+            if !tc.tie_word_embeddings
+                && value
+                    .get("tie_word_embeddings")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            {
+                tc.tie_word_embeddings = true;
+            }
+            Ok(Self {
+                text_config: Some(Box::new(tc)),
+                flat: TextConfig::default(),
+            })
+        } else {
+            let flat: TextConfig =
+                inference_json::from_value(&value).map_err(serde::de::Error::custom)?;
+            Ok(Self {
+                text_config: None,
+                flat,
+            })
+        }
+    }
+}
+
+inference_json::via_serde!(Config);
 
 impl Config {
     pub fn text(&self) -> &TextConfig {
@@ -1571,3 +1611,47 @@ impl NormalModel for Model {
 }
 
 impl crate::amoe::AnyMoeBaseModelMixin for Model {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_deserializes_flat_and_nested_text_config() {
+        let flat_json = r#"{
+            "vocab_size": 128,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_local_experts": 4,
+            "num_experts_per_tok": 2
+        }"#;
+        let flat = Config::from_json(flat_json).expect("flat config should parse");
+        assert!(flat.text_config.is_none());
+        assert_eq!(flat.text().vocab_size, 128);
+        assert_eq!(flat.text().hidden_size, 32);
+        assert!(!flat.text().tie_word_embeddings);
+
+        let nested_json = r#"{
+            "architectures": ["MiniMaxM3SparseForConditionalGeneration"],
+            "tie_word_embeddings": true,
+            "text_config": {
+                "vocab_size": 256,
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 2,
+                "num_local_experts": 8,
+                "num_experts_per_tok": 2
+            }
+        }"#;
+        let nested = Config::from_json(nested_json).expect("nested text_config should parse");
+        assert!(nested.text_config.is_some());
+        assert_eq!(nested.text().vocab_size, 256);
+        assert_eq!(nested.text().hidden_size, 64);
+        assert!(nested.text().tie_word_embeddings);
+    }
+}

@@ -4882,8 +4882,7 @@ mod tests {
             deepseek, deepseek_v4, ernie4_5, exaone, exaone_moe, exaone4, falcon_h1, glm_moe_dsa,
             glm4, glm4_moe, glm4_moe_lite, gpt_oss, granite, hunyuan_v1_dense, hunyuan_v1_moe,
             inkling2, jamba, kimi_k3, kimi_linear, lfm2, mamba, mamba2, minimax_01, minimax_m2,
-            minimax_m3,
-            nemotron_h, olmo, rwkv_hybrid, rwkv6, rwkv7, seed_oss, starcoder2,
+            minimax_m3, nemotron_h, olmo, rwkv_hybrid, rwkv6, rwkv7, seed_oss, starcoder2,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{qwen1, qwen2, qwen2_moe, qwen3, qwen3_moe, qwen3_next};
@@ -5109,7 +5108,6 @@ mod tests {
             );
             tensors.push("blk.1.indexer.q_proj.weight".to_string());
         }
->>>>>>> 06d98c15a (Add MiniMax-M3 text model, sparse attention indexer, SwiGLU-OAI, and minimax-m3 GGUF support)
         if matches!(
             loader,
             NormalLoaderType::KimiLinear | NormalLoaderType::KimiK3 | NormalLoaderType::Glm5Next

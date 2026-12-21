@@ -392,6 +392,13 @@ macro_rules! multimodal_loader_table {
                 loader: Glm5NextVlLoader,
                 feature: "models-other",
             },
+            MinimaxM3Vl {
+                cli: "minimax_m3_vl",
+                hf: "MiniMaxM3SparseForConditionalGeneration"
+                    | "MiniMaxM3VLForConditionalGeneration",
+                loader: MinimaxM3VlLoader,
+                feature: "models-other",
+            },
         }
     };
 }

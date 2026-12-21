@@ -11513,7 +11513,8 @@
           "glm4v",
           "glm4v_moe",
           "glm5v",
-          "glm5_next_vl"
+          "glm5_next_vl",
+          "minimax_m3_vl"
         ]
       },
       "NamedFunctionToolChoice": {

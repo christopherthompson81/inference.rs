@@ -745,6 +745,11 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision, Video],
                 examples: &[ex!("zai-org/GLM-5.3-Flash")],
             },
+            Self::MinimaxM3Vl => ArchMetadata {
+                families: &["MiniMax-M3"],
+                modalities: &[Text, Vision, Video],
+                examples: &[ex!("MiniMaxAI/MiniMax-M3")],
+            },
         }
     }
 }

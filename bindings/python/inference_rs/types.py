@@ -252,6 +252,7 @@ class MultimodalLoaderType(str, Enum):
     GLM4V_MOE = "glm4v_moe"
     GLM5V = "glm5v"
     GLM5_NEXT_VL = "glm5_next_vl"
+    MINIMAX_M3_VL = "minimax_m3_vl"
 
 
 class NetworkMode(str, Enum):

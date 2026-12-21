@@ -723,6 +723,9 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         if tp == MultimodalLoaderType::Glm5NextVl && !has_vision_config(config) {
             return Ok(Detected::Normal(NormalLoaderType::Glm5Next));
         }
+        if tp == MultimodalLoaderType::MinimaxM3Vl && !has_vision_config(config) {
+            return Ok(Detected::Normal(NormalLoaderType::MinimaxM3));
+        }
         return Ok(Detected::Multimodal(tp));
     }
     match NormalLoaderType::from_causal_lm_name(name) {
@@ -1153,6 +1156,18 @@ mod tests {
                 r#"{"architectures":["Glm5NextForConditionalGeneration"],"text_config":{"model_type":"glm5_next_text"},"vision_config":{}}"#
             ),
             Detected::Multimodal(MultimodalLoaderType::Glm5NextVl)
+        ));
+        assert!(matches!(
+            detect_config(
+                r#"{"architectures":["MiniMaxM3SparseForConditionalGeneration"],"text_config":{"model_type":"minimax_m3_vl_text"}}"#
+            ),
+            Detected::Normal(NormalLoaderType::MinimaxM3)
+        ));
+        assert!(matches!(
+            detect_config(
+                r#"{"architectures":["MiniMaxM3SparseForConditionalGeneration"],"text_config":{"model_type":"minimax_m3_vl_text"},"vision_config":{}}"#
+            ),
+            Detected::Multimodal(MultimodalLoaderType::MinimaxM3Vl)
         ));
     }
 

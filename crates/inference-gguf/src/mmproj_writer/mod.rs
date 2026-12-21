@@ -6,6 +6,7 @@ mod granite;
 mod idefics3;
 mod lfm2_vl;
 mod llama4;
+mod minimax_m3;
 mod muse_glimmer;
 mod ocr;
 mod pixtral;
@@ -77,6 +78,11 @@ pub enum Source {
         input: Box<Source>,
         heads: usize,
         rotary_dims: usize,
+    },
+    /// Permutes MiniMax-M3 ViT 3D axial RoPE rows from `[Ta Ha Wa | Tb Hb Wb | pad]` to `[Ta Tb | Ha Hb | Wa Wb | pad]`.
+    VitAxialRopePermute {
+        input: Box<Source>,
+        heads: usize,
     },
     /// Selects a single index along `dim`, dropping that axis.
     Select {
@@ -172,6 +178,13 @@ impl Source {
         }
     }
 
+    pub fn vit_axial_rope_permute(self, heads: usize) -> Self {
+        Self::VitAxialRopePermute {
+            input: Box::new(self),
+            heads,
+        }
+    }
+
     pub fn select(self, dim: usize, index: usize) -> Self {
         Self::Select {
             input: Box::new(self),
@@ -209,6 +222,7 @@ impl Source {
             | Self::AddScalar { input, .. }
             | Self::RotaryPermute { input, .. }
             | Self::PartialRotaryPermute { input, .. }
+            | Self::VitAxialRopePermute { input, .. }
             | Self::Select { input, .. }
             | Self::SumDim { input, .. }
             | Self::Softplus(input)
@@ -306,6 +320,40 @@ impl Source {
                     rot.reshape(orig.as_slice())?
                 } else {
                     let tail = by_head.narrow(1, *rotary_dims, head_dim - *rotary_dims)?;
+                    Tensor::cat(&[&rot, &tail], 1)?
+                        .contiguous()?
+                        .reshape(orig.as_slice())?
+                }
+            }
+            Self::VitAxialRopePermute { input, heads } => {
+                let tensor = input.materialize(weights)?;
+                let orig = tensor.dims().to_vec();
+                if orig.is_empty() || *heads == 0 || !orig[0].is_multiple_of(*heads) {
+                    bail!("cannot axial-rope-permute shape {orig:?} across {heads} heads");
+                }
+                let head_dim = orig[0] / *heads;
+                let ah = (head_dim / 3) / 2;
+                let rot_dims = 6 * ah;
+                if rot_dims == 0 {
+                    bail!("head_dim {head_dim} is too small for 3D axial RoPE permutation");
+                }
+                let mut head_shape = vec![*heads, head_dim];
+                head_shape.extend_from_slice(&orig[1..]);
+                let by_head = tensor.reshape(head_shape.as_slice())?;
+                let mut rot_shape = vec![*heads, 2, 3, ah];
+                rot_shape.extend_from_slice(&orig[1..]);
+                let mut permuted_shape = vec![*heads, rot_dims];
+                permuted_shape.extend_from_slice(&orig[1..]);
+                let rot = by_head
+                    .narrow(1, 0, rot_dims)?
+                    .reshape(rot_shape.as_slice())?
+                    .transpose(1, 2)?
+                    .contiguous()?
+                    .reshape(permuted_shape.as_slice())?;
+                if rot_dims == head_dim {
+                    rot.reshape(orig.as_slice())?
+                } else {
+                    let tail = by_head.narrow(1, rot_dims, head_dim - rot_dims)?;
                     Tensor::cat(&[&rot, &tail], 1)?
                         .contiguous()?
                         .reshape(orig.as_slice())?
@@ -821,7 +869,7 @@ pub(crate) fn push_siglip_encoder(
 
 // families by the checkpoint's `architectures[0]`
 type SpecBuilder = fn(&Checkpoint) -> Result<MmprojSpec>;
-const FAMILIES: [(&str, SpecBuilder); 44] = [
+const FAMILIES: [(&str, SpecBuilder); 46] = [
     (
         "AudioFlamingo3ForConditionalGeneration",
         whisper::audio_flamingo3_mmproj_spec,
@@ -879,6 +927,14 @@ const FAMILIES: [(&str, SpecBuilder); 44] = [
     (
         "MERaLiON2ForConditionalGeneration",
         whisper::meralion2_mmproj_spec,
+    ),
+    (
+        "MiniMaxM3SparseForConditionalGeneration",
+        minimax_m3::minimax_m3_mmproj_spec,
+    ),
+    (
+        "MiniMaxM3VLForConditionalGeneration",
+        minimax_m3::minimax_m3_mmproj_spec,
     ),
     (
         "Mistral3ForConditionalGeneration",
@@ -2666,6 +2722,179 @@ mod tests {
             &[4, 2, vh]
         );
         assert!(archive2.tensors().contains_key("v.patch_norm.3.weight"));
+        Ok(())
+    }
+
+    #[test]
+    fn minimax_m3_mmproj_roundtrips_axial_rope_and_patch_conv() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (h, inter, heads, p, kt, th, ph) = (48, 96, 3, 14, 2, 64, 64);
+        let q_orig = ramp(&[h, h], 0.01);
+        let qb_orig = ramp(&[h], 0.1);
+        let t = HashMap::from([
+            (
+                "vision_tower.vision_model.embeddings.patch_embedding.weight".into(),
+                ramp(&[h, 3, kt, p, p], 0.001),
+            ),
+            (
+                "vision_tower.vision_model.pre_layrnorm.weight".into(),
+                ramp(&[h], 0.1),
+            ),
+            (
+                "vision_tower.vision_model.pre_layrnorm.bias".into(),
+                ramp(&[h], 0.0),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.layer_norm1.weight".into(),
+                ramp(&[h], 0.1),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.layer_norm1.bias".into(),
+                ramp(&[h], 0.0),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.layer_norm2.weight".into(),
+                ramp(&[h], 0.1),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.layer_norm2.bias".into(),
+                ramp(&[h], 0.0),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.weight".into(),
+                q_orig.clone(),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.bias".into(),
+                qb_orig.clone(),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.self_attn.k_proj.weight".into(),
+                q_orig.clone(),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.self_attn.k_proj.bias".into(),
+                qb_orig.clone(),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.self_attn.v_proj.weight".into(),
+                q_orig.clone(),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.self_attn.v_proj.bias".into(),
+                qb_orig.clone(),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.self_attn.out_proj.weight".into(),
+                q_orig.clone(),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.self_attn.out_proj.bias".into(),
+                qb_orig.clone(),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.mlp.fc1.weight".into(),
+                ramp(&[inter, h], 0.01),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.mlp.fc1.bias".into(),
+                ramp(&[inter], 0.0),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.mlp.fc2.weight".into(),
+                ramp(&[h, inter], 0.01),
+            ),
+            (
+                "vision_tower.vision_model.encoder.layers.0.mlp.fc2.bias".into(),
+                ramp(&[h], 0.0),
+            ),
+            (
+                "multi_modal_projector.linear_1.weight".into(),
+                ramp(&[ph, h], 0.01),
+            ),
+            (
+                "multi_modal_projector.linear_1.bias".into(),
+                ramp(&[ph], 0.0),
+            ),
+            (
+                "multi_modal_projector.linear_2.weight".into(),
+                ramp(&[th, ph], 0.01),
+            ),
+            (
+                "multi_modal_projector.linear_2.bias".into(),
+                ramp(&[th], 0.0),
+            ),
+            (
+                "patch_merge_mlp.linear_1.weight".into(),
+                ramp(&[ph, th * 4], 0.01),
+            ),
+            ("patch_merge_mlp.linear_1.bias".into(), ramp(&[ph], 0.0)),
+            (
+                "patch_merge_mlp.linear_2.weight".into(),
+                ramp(&[th, ph], 0.01),
+            ),
+            ("patch_merge_mlp.linear_2.bias".into(), ramp(&[th], 0.0)),
+        ]);
+        write_checkpoint(
+            tmp.path(),
+            json!({
+                "architectures": ["MiniMaxM3SparseForConditionalGeneration"],
+                "projector_hidden_size": ph,
+                "text_config": { "hidden_size": th },
+                "vision_config": {
+                    "hidden_size": h,
+                    "intermediate_size": inter,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": heads,
+                    "patch_size": p,
+                    "image_size": 224,
+                    "layer_norm_eps": 1e-5,
+                    "img_token_compression_config": { "spatial_merge_size": 2, "temporal_patch_size": kt }
+                }
+            }),
+            None,
+            t,
+        );
+        let out = tmp.path().join("minimax_m3.mmproj.gguf");
+        write_mmproj(tmp.path(), &out, Some("f32"))?;
+        let archive = Arc::new(GgufArchive::open([&out])?);
+        assert_eq!(
+            meta_str(&archive, "clip.projector_type"),
+            Some("minimax_m3")
+        );
+        assert!(archive.tensors().contains_key("v.patch_embd.weight"));
+        assert!(archive.tensors().contains_key("v.patch_embd.weight.1"));
+        assert!(archive.tensors().contains_key("v.pre_ln.weight"));
+        assert!(archive.tensors().contains_key("mm.1.weight"));
+        assert!(archive.tensors().contains_key("mm.merger.fc2.bias"));
+        let mut combined_meta = archive.metadata().clone();
+        combined_meta.insert(
+            "general.architecture".into(),
+            Value::String("minimax-m3".into()),
+        );
+        // Verify unpermute_vit_qk is the exact inverse of VitAxialRopePermute.
+        let ckpt = Checkpoint::open(tmp.path())?;
+        let src_q =
+            Source::tensor("vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.weight")
+                .vit_axial_rope_permute(heads);
+        let permuted = src_q.materialize(&ckpt.weights)?;
+        assert_ne!(
+            permuted.flatten_all()?.to_vec1::<f32>()?,
+            q_orig.flatten_all()?.to_vec1::<f32>()?
+        );
+        let back = permuted
+            .reshape((heads, h / heads, h))?
+            .narrow(1, 0, 12)?
+            .reshape((heads, 3, 2, 2, h))?
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((heads, 12, h))?;
+        let tail = permuted.reshape((heads, h / heads, h))?.narrow(1, 12, 4)?;
+        let restored = Tensor::cat(&[&back, &tail], 1)?.reshape((h, h))?;
+        assert_eq!(
+            restored.flatten_all()?.to_vec1::<f32>()?,
+            q_orig.flatten_all()?.to_vec1::<f32>()?
+        );
         Ok(())
     }
 }
