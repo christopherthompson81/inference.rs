@@ -295,6 +295,7 @@ macro_rules! multimodal_loader_table {
             },
             Lfm2Vl { cli: "lfm2vl" | "lfm2_vl", hf: "Lfm2VlForConditionalGeneration", loader: Lfm2VlLoader, feature: "models-other" },
             DeepSeekV4Vl { cli: "deepseek_v4_vl", hf: "DeepseekV4ForCausalLM", loader: DeepSeekV4VlLoader, feature: "models-other" },
+            KimiK3Vl { cli: "kimi_k3_vl", hf: "KimiK3ForConditionalGeneration", loader: KimiK3VlLoader, feature: "models-other" },
             Inkling2Vl { cli: "inkling2_vl", hf: "Inkling2LoopForConditionalGeneration", loader: Inkling2VlLoader, feature: "models-other" },
             VLlama { cli: "vllama", hf: "MllamaForConditionalGeneration", loader: VLlamaLoader, feature: "models-llama" },
             Qwen2VL { cli: "qwen2vl", hf: "Qwen2VLForConditionalGeneration", loader: Qwen2VLLoader, feature: "models-qwen" },

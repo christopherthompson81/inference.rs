@@ -533,6 +533,143 @@ impl MXFP4Layer {
         )
     }
 
+    /// Loads a compressed-tensors `mxfp4-pack-quantized` linear (`weight_packed` + `weight_scale`),
+    /// falling back to unquantized `weight` when the checkpoint omits packing for an unignored linear.
+    pub fn compressed_tensors_linear_b(
+        in_dim: usize,
+        out_dim: usize,
+        bias: bool,
+        hints: Shard,
+        vb: ShardedVarBuilder,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        if !vb.contains_tensor("weight_packed") {
+            if vb.contains_tensor("weight") {
+                let weight = vb.get_with_hints((out_dim, in_dim), "weight", hints)?;
+                let bias = if bias {
+                    Some(vb.get((out_dim,), "bias")?)
+                } else {
+                    None
+                };
+                return Ok(Arc::new(crate::UnquantLinear::new(
+                    QuantMethodConfig::Unquantized(inference_tensor::nn::Linear::new(weight, bias)),
+                )?));
+            }
+            return crate::make_dummy_or_error("mxfp4_linear", &vb, &["weight_packed", "weight"]);
+        }
+        if !in_dim.is_multiple_of(MXFP4_BLOCK_SIZE) {
+            inference_tensor::bail!(
+                "MXFP4 input dimension {in_dim} must be divisible by {MXFP4_BLOCK_SIZE}"
+            );
+        }
+        let range = crate::shard_range(hints, &[out_dim, in_dim])?;
+        if let Some((1, offset, len)) = range
+            && (!offset.is_multiple_of(MXFP4_BLOCK_SIZE) || !len.is_multiple_of(MXFP4_BLOCK_SIZE))
+        {
+            inference_tensor::bail!("MXFP4 input shards must align to {MXFP4_BLOCK_SIZE} elements");
+        }
+        let packed_shard = |packing: usize| match range {
+            Some((axis, offset, len)) => {
+                let divisor = if axis == 1 { packing } else { 1 };
+                Shard::Offset {
+                    dim: axis,
+                    offset: offset / divisor,
+                    len: len / divisor,
+                }
+            }
+            None => Shard::default(),
+        };
+        let blocks = vb.get_with_hints_dtype(
+            (out_dim, in_dim / 2),
+            "weight_packed",
+            packed_shard(2),
+            DType::U8,
+        )?;
+        let scales = vb.get_with_hints_dtype(
+            (out_dim, in_dim / MXFP4_BLOCK_SIZE),
+            "weight_scale",
+            packed_shard(MXFP4_BLOCK_SIZE),
+            DType::U8,
+        )?;
+        let bias = if bias {
+            match crate::bias_shard(range, 2) {
+                crate::BiasShard::Skip => None,
+                crate::BiasShard::Full => Some(vb.get((out_dim,), "bias")?),
+                crate::BiasShard::Narrow { dim, start, len } => Some(vb.get_with_hints(
+                    (out_dim,),
+                    "bias",
+                    Shard::Offset {
+                        dim,
+                        offset: start,
+                        len,
+                    },
+                )?),
+            }
+        } else {
+            None
+        };
+        let (local_out, local_in_half) = blocks.dims2()?;
+        Self::on_device(
+            blocks,
+            scales,
+            bias,
+            &[local_out, local_in_half * 2],
+            vb.device(),
+        )
+    }
+
+    /// Loads per-expert compressed-tensors `mxfp4-pack-quantized` weights into a stacked `[E, out, in]` layer,
+    /// falling back to stacked unquantized weights when `weight_packed` is absent.
+    pub fn compressed_tensors_experts(
+        in_dim: usize,
+        out_dim: usize,
+        builders: &[ShardedVarBuilder],
+        device: &Device,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        if builders.is_empty() {
+            inference_tensor::bail!("MXFP4 expert loading requires at least one expert");
+        }
+        if !builders[0].contains_tensor("weight_packed") && builders[0].contains_tensor("weight") {
+            let weights = builders
+                .iter()
+                .map(|vb| vb.get((out_dim, in_dim), "weight"))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(Arc::new(crate::UnquantLinear::new(
+                QuantMethodConfig::Unquantized(inference_tensor::nn::Linear::new(
+                    Tensor::stack(&weights, 0)?,
+                    None,
+                )),
+            )?));
+        }
+        if !in_dim.is_multiple_of(MXFP4_BLOCK_SIZE) {
+            inference_tensor::bail!(
+                "MXFP4 input dimension {in_dim} must be divisible by {MXFP4_BLOCK_SIZE}"
+            );
+        }
+        let mut blocks = Vec::with_capacity(builders.len());
+        let mut scales = Vec::with_capacity(builders.len());
+        for vb in builders {
+            blocks.push(vb.get_with_hints_dtype(
+                (out_dim, in_dim / 2),
+                "weight_packed",
+                Shard::default(),
+                DType::U8,
+            )?);
+            scales.push(vb.get_with_hints_dtype(
+                (out_dim, in_dim / MXFP4_BLOCK_SIZE),
+                "weight_scale",
+                Shard::default(),
+                DType::U8,
+            )?);
+        }
+        Self::on_device(
+            Tensor::stack(&blocks, 0)?,
+            Tensor::stack(&scales, 0)?,
+            None,
+            &[builders.len(), out_dim, in_dim],
+            device,
+        )
+    }
+
     /// Load GPT-OSS style MXFP4 experts (combined gate_up_proj format).
     ///
     /// GPT-OSS stores tensors as:
@@ -1100,7 +1237,10 @@ mod tests {
     #[cfg(feature = "cuda")]
     inference_tensor::gpu_cases!(
         cuda_cases,
-        [cuda_expert_gather_matches_the_dequantized_experts]
+        [
+            cuda_expert_gather_matches_the_dequantized_experts,
+            cuda_expert_gather_small_shapes_and_3d_input_match_cpu,
+        ]
     );
 
     // gpt-oss's hidden width and top-k over fewer, narrower experts: decode, verify and prefill token counts, through
@@ -1165,6 +1305,71 @@ mod tests {
                     diff <= RELATIVE_TOLERANCE * scale,
                     "{tokens} tokens, {:?}: max abs diff {diff} against outputs up to {scale}",
                     input.dims()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_expert_gather_small_shapes_and_3d_input_match_cpu() -> Result<()> {
+        const EXPERTS: usize = 6;
+        const TOPK: usize = 2;
+        const TOKENS: usize = 16;
+        const SCALE_BASE: u8 = 119;
+        const SCALE_SPAN: u8 = 4;
+        const RELATIVE_TOLERANCE: f32 = 2e-2;
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let mut state = 0x4b33_f4f4_u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        let indices = (0..TOKENS)
+            .flat_map(|token| (0..TOPK).map(move |slot| ((token * 3 + slot * 5) % EXPERTS) as u32))
+            .collect::<Vec<_>>();
+        let indices = Tensor::from_vec(indices, (TOKENS, TOPK), &Device::Cpu)?;
+        let indices_gpu = indices.to_device(&device)?;
+
+        for (n, k, is_3d) in [(32usize, 64usize, false), (64usize, 32usize, true)] {
+            let blocks = (0..EXPERTS * n * k / 2)
+                .map(|_| (next() & 0xff) as u8)
+                .collect::<Vec<_>>();
+            let scales = (0..EXPERTS * n * k / MXFP4_BLOCK_SIZE)
+                .map(|_| SCALE_BASE + (next() % u32::from(SCALE_SPAN)) as u8)
+                .collect::<Vec<_>>();
+            let blocks = Tensor::from_vec(blocks, (EXPERTS, n, k / 2), &Device::Cpu)?;
+            let scales =
+                Tensor::from_vec(scales, (EXPERTS, n, k / MXFP4_BLOCK_SIZE), &Device::Cpu)?;
+            let cpu = MXFP4Layer::from_parts(blocks.clone(), scales.clone(), None);
+            let gpu = MXFP4Layer::from_parts(
+                blocks.to_device(&device)?,
+                scales.to_device(&device)?,
+                None,
+            );
+            let x_f32 = if is_3d {
+                Tensor::randn(0f32, 0.5, (TOKENS, TOPK, k), &Device::Cpu)?
+            } else {
+                Tensor::randn(0f32, 0.5, (TOKENS, k), &Device::Cpu)?
+            };
+            for dtype in [DType::BF16, DType::F32] {
+                let x = x_f32.to_dtype(dtype)?;
+                let expected = cpu.gather_forward_dequantize(&x.to_dtype(DType::F32)?, &indices)?;
+                let scale = expected.abs()?.max_all()?.to_scalar::<f32>()?;
+                let actual = gpu
+                    .gather_forward(&x.to_device(&device)?, &indices_gpu)?
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?;
+                assert_eq!(actual.dims(), expected.dims());
+                let diff = (actual - &expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                eprintln!(
+                    "mxfp4 small shape n={n} k={k} is_3d={is_3d} dtype={dtype:?}: diff={diff:.3e} scale={scale:.3e}"
+                );
+                assert!(
+                    diff <= RELATIVE_TOLERANCE * scale,
+                    "n={n} k={k} is_3d={is_3d} dtype={dtype:?}: max abs diff {diff} against outputs up to {scale}"
                 );
             }
         }
@@ -1398,6 +1603,121 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("packed MXFP4 expert weights"));
         assert!(message.contains("does not support stacked expert gather"));
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_tensors_mxfp4_linear_sharding_and_fallback() -> Result<()> {
+        const OUT: usize = 8;
+        const IN: usize = 64;
+        let cpu = Device::Cpu;
+        let packed_data: Vec<u8> = (0..OUT * IN / 2).map(|i| ((i * 37) % 256) as u8).collect();
+        let scale_data: Vec<u8> = (0..OUT * IN / MXFP4_BLOCK_SIZE)
+            .map(|i| 125 + (i % 4) as u8)
+            .collect();
+        let packed = Tensor::from_vec(packed_data, (OUT, IN / 2), &cpu)?;
+        let scales = Tensor::from_vec(scale_data, (OUT, IN / MXFP4_BLOCK_SIZE), &cpu)?;
+        let reference = MXFP4Layer::from_parts(packed.clone(), scales.clone(), None);
+        let full_ref = reference.dequantize_w()?.to_dtype(DType::F32)?;
+
+        let mut map = std::collections::HashMap::new();
+        map.insert("proj.weight_packed".to_string(), packed);
+        map.insert("proj.weight_scale".to_string(), scales);
+        let dense_w = Tensor::randn(0f32, 0.2, (OUT, IN), &cpu)?;
+        map.insert("fallback.weight".to_string(), dense_w.clone());
+        let vb = crate::ShardedSafeTensors::wrap(map, DType::F32, cpu.clone());
+
+        let full = MXFP4Layer::compressed_tensors_linear_b(
+            IN,
+            OUT,
+            false,
+            Shard::default(),
+            vb.pp("proj"),
+        )?;
+        assert_close(&full.dequantize_w()?.to_dtype(DType::F32)?, &full_ref, 1e-6)?;
+
+        let row_shard = MXFP4Layer::compressed_tensors_linear_b(
+            IN,
+            OUT,
+            false,
+            Shard::Simple {
+                dim: 0,
+                rank: 1,
+                world_size: 2,
+            },
+            vb.pp("proj"),
+        )?;
+        assert_close(
+            &row_shard.dequantize_w()?.to_dtype(DType::F32)?,
+            &full_ref.narrow(0, 4, 4)?,
+            1e-6,
+        )?;
+
+        let col_shard = MXFP4Layer::compressed_tensors_linear_b(
+            IN,
+            OUT,
+            false,
+            Shard::Simple {
+                dim: 1,
+                rank: 1,
+                world_size: 2,
+            },
+            vb.pp("proj"),
+        )?;
+        assert_close(
+            &col_shard.dequantize_w()?.to_dtype(DType::F32)?,
+            &full_ref.narrow(1, 32, 32)?,
+            1e-6,
+        )?;
+
+        let fallback = MXFP4Layer::compressed_tensors_linear_b(
+            IN,
+            OUT,
+            false,
+            Shard::default(),
+            vb.pp("fallback"),
+        )?;
+        assert_close(&fallback.dequantize_w()?, &dense_w, 1e-6)?;
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_tensors_mxfp4_experts_stack_matches_reference() -> Result<()> {
+        const EXPERTS: usize = 3;
+        const OUT: usize = 16;
+        const IN: usize = 64;
+        let cpu = Device::Cpu;
+        let mut map = std::collections::HashMap::new();
+        let mut all_p = Vec::new();
+        let mut all_s = Vec::new();
+        for e in 0..EXPERTS {
+            let p_data: Vec<u8> = (0..OUT * IN / 2)
+                .map(|i| ((i * 19 + e * 73) % 256) as u8)
+                .collect();
+            let s_data: Vec<u8> = (0..OUT * IN / MXFP4_BLOCK_SIZE)
+                .map(|i| 124 + ((i + e) % 5) as u8)
+                .collect();
+            let p = Tensor::from_vec(p_data, (OUT, IN / 2), &cpu)?;
+            let s = Tensor::from_vec(s_data, (OUT, IN / MXFP4_BLOCK_SIZE), &cpu)?;
+            map.insert(format!("experts.{e}.w1.weight_packed"), p.clone());
+            map.insert(format!("experts.{e}.w1.weight_scale"), s.clone());
+            all_p.push(p);
+            all_s.push(s);
+        }
+        let vb = crate::ShardedSafeTensors::wrap(map, DType::F32, cpu.clone());
+        let builders: Vec<_> = (0..EXPERTS)
+            .map(|e| vb.pp("experts").pp(e).pp("w1"))
+            .collect();
+        let layer = MXFP4Layer::compressed_tensors_experts(IN, OUT, &builders, &cpu)?;
+        let expected =
+            MXFP4Layer::from_parts(Tensor::stack(&all_p, 0)?, Tensor::stack(&all_s, 0)?, None)
+                .dequantize_w()?
+                .to_dtype(DType::F32)?;
+        assert_close(
+            &layer.dequantize_w()?.to_dtype(DType::F32)?,
+            &expected,
+            1e-6,
+        )?;
         Ok(())
     }
 }

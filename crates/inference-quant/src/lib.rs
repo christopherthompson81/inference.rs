@@ -853,6 +853,9 @@ impl QuantizedConfig {
             Some(CheckpointLinearSpec::Nvfp4(_)) => {
                 inference_tensor::bail!("NVFP4 layer `{prefix}` requires the NVFP4 loader")
             }
+            Some(CheckpointLinearSpec::Mxfp4) => {
+                inference_tensor::bail!("MXFP4 layer `{prefix}` requires the MXFP4 loader")
+            }
             None => Ok(None),
         }
     }
@@ -876,7 +879,9 @@ impl QuantizedConfig {
             Self::Fp8 { .. } => "8 bits".to_string(),
             Self::CompressedTensors { .. } | Self::ModelOpt { .. } => {
                 match self.resolve_checkpoint(&vb.prefix()) {
-                    Ok(Some(CheckpointLinearSpec::Nvfp4(_))) => "4 bits".to_string(),
+                    Ok(Some(CheckpointLinearSpec::Nvfp4(_) | CheckpointLinearSpec::Mxfp4)) => {
+                        "4 bits".to_string()
+                    }
                     Ok(Some(CheckpointLinearSpec::Fp8(_))) => "8 bits".to_string(),
                     _ => "unquantized".to_string(),
                 }

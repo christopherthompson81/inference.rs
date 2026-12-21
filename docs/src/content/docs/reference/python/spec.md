@@ -633,6 +633,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `MultimodalLoaderType.GRANITE_SPEECH` | `'granite_speech'` |
 | `MultimodalLoaderType.LFM2VL` | `'lfm2vl'` |
 | `MultimodalLoaderType.DEEPSEEK_V4_VL` | `'deepseek_v4_vl'` |
+| `MultimodalLoaderType.KIMI_K3_VL` | `'kimi_k3_vl'` |
 | `MultimodalLoaderType.INKLING2_VL` | `'inkling2_vl'` |
 | `MultimodalLoaderType.VLLAMA` | `'vllama'` |
 | `MultimodalLoaderType.QWEN2VL` | `'qwen2vl'` |

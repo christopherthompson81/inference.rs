@@ -58,8 +58,11 @@ pub(super) struct FastExpertsWeights {
     pub(super) sharded: bool,
 }
 
-fn should_stage_prequantized_on_cpu(experts_vb: &ShardedVarBuilder) -> bool {
-    ["gate_proj", "up_proj", "down_proj"]
+fn should_stage_prequantized_on_cpu(
+    experts_vb: &ShardedVarBuilder,
+    names: &super::config::ExpertProjNames,
+) -> bool {
+    [names.gate, names.up, names.down]
         .iter()
         .all(|name| should_apply_immediate_isq(&experts_vb.pp(name)))
 }
@@ -1057,20 +1060,23 @@ impl FastExpertsWeights {
             cfg.num_experts_per_tok,
         )?;
         let experts_vb = vb.pp("experts");
-        let read_vb = if should_stage_prequantized_on_cpu(&experts_vb) && !vb.device().is_cpu() {
-            vb.set_device(Device::Cpu)
-        } else {
-            vb
-        };
+        let names = &cfg.expert_proj_names;
+        let read_vb =
+            if should_stage_prequantized_on_cpu(&experts_vb, names) && !vb.device().is_cpu() {
+                vb.set_device(Device::Cpu)
+            } else {
+                vb
+            };
         let PreQuantizedExperts {
             fused_gate_proj,
             fused_up_proj,
             fused_down_proj,
-        } = PreQuantizedExperts::new(
+        } = PreQuantizedExperts::new_with_names(
             cfg.hidden_size,
             cfg.moe_intermediate_size,
             cfg.num_experts,
             quantization_config,
+            [names.gate, names.up, names.down],
             read_vb,
         )?;
         FastExpertsWeights {
@@ -2526,7 +2532,10 @@ mod immediate_isq_tests {
         );
         let _clear = ClearImmediateIsq;
 
-        assert!(!should_stage_prequantized_on_cpu(&experts_vb()));
+        assert!(!should_stage_prequantized_on_cpu(
+            &experts_vb(),
+            &crate::moe::ExpertProjNames::DEFAULT
+        ));
     }
 
     #[test]
@@ -2544,7 +2553,10 @@ mod immediate_isq_tests {
             inference_quant::IsqCaptureMode::CaptureMatches,
         );
         let _clear = ClearImmediateIsq;
-        assert!(should_stage_prequantized_on_cpu(&experts_vb));
+        assert!(should_stage_prequantized_on_cpu(
+            &experts_vb,
+            &crate::moe::ExpertProjNames::DEFAULT
+        ));
 
         FastExpertsWeights {
             fused_gate_proj: dummy()?,

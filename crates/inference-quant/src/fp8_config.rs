@@ -9,8 +9,10 @@ use inference_tensor::{DType, Result as CandleResult, Tensor};
 
 const FP8_BITS: u64 = 8;
 const NVFP4_BITS: u64 = 4;
+const MXFP4_BITS: u64 = 4;
 pub const NVFP4_BLOCK_SIZE: usize = 16;
 const NVFP4_COMPRESSED_FORMAT: &str = "nvfp4-pack-quantized";
+const MXFP4_COMPRESSED_FORMAT: &str = "mxfp4-pack-quantized";
 const MODEL_OPT_BLOCK_SIZE: usize = 128;
 const FP8_WEIGHT_SCALE_ALIASES: &[&str] = &["weight_scale", "weight_scale_inv"];
 const MODEL_OPT_LEGACY_VISION_EXCLUSIONS: &[&str] =
@@ -238,6 +240,7 @@ impl Nvfp4LinearSpec {
 pub enum CheckpointLinearSpec {
     Fp8(Fp8LinearSpec),
     Nvfp4(Nvfp4LinearSpec),
+    Mxfp4,
 }
 
 // a target's pattern compiled once at parse: matching runs for every tensor prefix of every sizing pass
@@ -359,6 +362,9 @@ impl CheckpointQuantConfig {
             Some(CheckpointLinearSpec::Fp8(spec)) => Ok(Some(spec)),
             Some(CheckpointLinearSpec::Nvfp4(_)) => Err(format!(
                 "module `{prefix}` uses NVFP4, but an FP8 specification was requested"
+            )),
+            Some(CheckpointLinearSpec::Mxfp4) => Err(format!(
+                "module `{prefix}` uses MXFP4, but an FP8 specification was requested"
             )),
             None => Ok(None),
         }
@@ -523,7 +529,8 @@ impl CheckpointQuantConfig {
         }
         if !has_quantized {
             return Err(
-                "compressed-tensors config contains no supported FP8 or NVFP4 groups".to_string(),
+                "compressed-tensors config contains no supported FP8, NVFP4, or MXFP4 groups"
+                    .to_string(),
             );
         }
         let ignore = optional_string_array(object.get("ignore"), "ignore")?
@@ -659,6 +666,11 @@ pub(crate) fn checkpoint_linear_b(
 ) -> CandleResult<Arc<dyn crate::QuantMethod>> {
     if let Some(CheckpointLinearSpec::Nvfp4(spec)) = config.resolve_checkpoint(&vb.prefix())? {
         return crate::nvfp4::Nvfp4Layer::linear_b(in_dim, out_dim, spec, bias, hints, vb);
+    }
+    if let Some(CheckpointLinearSpec::Mxfp4) = config.resolve_checkpoint(&vb.prefix())? {
+        return crate::mxfp4::MXFP4Layer::compressed_tensors_linear_b(
+            in_dim, out_dim, bias, hints, vb,
+        );
     }
     let Some(spec) = config.resolve_fp8(&vb.prefix())? else {
         if matches!(config, crate::QuantizedConfig::Fp8 { .. })
@@ -997,6 +1009,15 @@ fn compressed_tensors_spec(
             .map(CheckpointLinearSpec::Nvfp4)
             .map(CheckpointRuleResolution::Quantized);
     }
+    if weights.get("type").and_then(Value::as_str) == Some("float")
+        && weights.get("num_bits").and_then(Value::as_u64) == Some(MXFP4_BITS)
+        && format == Some(MXFP4_COMPRESSED_FORMAT)
+    {
+        compressed_tensors_mxfp4_spec(group, weights, name)?;
+        return Ok(CheckpointRuleResolution::Quantized(
+            CheckpointLinearSpec::Mxfp4,
+        ));
+    }
     if weights.get("type").and_then(Value::as_str) != Some("float")
         || weights.get("num_bits").and_then(Value::as_u64) != Some(FP8_BITS)
     {
@@ -1127,6 +1148,66 @@ fn compressed_tensors_spec(
             activation,
         )),
     ))
+}
+
+fn compressed_tensors_mxfp4_spec(
+    group: &serde_json::Map<String, Value>,
+    weights: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<(), String> {
+    let block_size = crate::mxfp4::MXFP4_BLOCK_SIZE as u64;
+    if weights.get("strategy").and_then(Value::as_str) != Some("group")
+        || weights.get("group_size").and_then(Value::as_u64) != Some(block_size)
+    {
+        return Err(format!(
+            "compressed-tensors MXFP4 group `{name}` requires group strategy and group_size={block_size}"
+        ));
+    }
+    if weights.get("symmetric").and_then(Value::as_bool) == Some(false) {
+        return Err(format!(
+            "compressed-tensors MXFP4 group `{name}` requires symmetric weights"
+        ));
+    }
+    if weights.get("dynamic").and_then(Value::as_bool) != Some(false) {
+        return Err(format!(
+            "compressed-tensors MXFP4 group `{name}` requires static weights"
+        ));
+    }
+    if weights
+        .get("actorder")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(format!(
+            "compressed-tensors MXFP4 group `{name}` does not support activation ordering"
+        ));
+    }
+    if let Some(dtype) = weights.get("scale_dtype").filter(|value| !value.is_null()) {
+        let dtype = dtype.as_str().ok_or_else(|| {
+            format!("MXFP4 weight scale_dtype in group `{name}` must be a string")
+        })?;
+        if !matches!(dtype.to_ascii_lowercase().as_str(), "torch.uint8" | "uint8") {
+            return Err(format!(
+                "compressed-tensors MXFP4 group `{name}` requires uint8 E8M0 weight scales, got `{dtype}`"
+            ));
+        }
+    }
+    if group
+        .get("input_activations")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(format!(
+            "compressed-tensors MXFP4 group `{name}` uses unsupported input activation quantization"
+        ));
+    }
+    if group
+        .get("output_activations")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(format!(
+            "compressed-tensors MXFP4 group `{name}` uses unsupported output activation quantization"
+        ));
+    }
+    Ok(())
 }
 
 fn compressed_tensors_nvfp4_spec(
@@ -1493,6 +1574,109 @@ mod tests {
             "type": "float",
             "scale_dtype": "torch.float8_e4m3fn"
         })
+    }
+
+    #[test]
+    fn compressed_tensors_mxfp4_matches_kimi_k3_contract() {
+        let config = CheckpointQuantConfig::compressed_tensors(&json!({
+            "quant_method": "compressed-tensors",
+            "format": "mxfp4-pack-quantized",
+            "config_groups": {
+                "group_0": {
+                    "format": "mxfp4-pack-quantized",
+                    "targets": ["Linear"],
+                    "input_activations": null,
+                    "output_activations": null,
+                    "weights": {
+                        "type": "float",
+                        "num_bits": 4,
+                        "strategy": "group",
+                        "group_size": 32,
+                        "symmetric": true,
+                        "dynamic": false,
+                        "scale_dtype": "torch.uint8",
+                        "actorder": null,
+                        "zp_dtype": null
+                    }
+                }
+            },
+            "ignore": [
+                "re:.*self_attn.*",
+                "re:.*shared_experts.*",
+                "re:.*mlp\\.(gate|up|gate_up|down)_proj.*",
+                "re:.*lm_head.*",
+                "re:.*vision_tower.*",
+                "re:.*mm_projector.*"
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            config
+                .resolve_checked("language_model.model.layers.1.block_sparse_moe.experts.0.w1")
+                .unwrap(),
+            Some(CheckpointLinearSpec::Mxfp4)
+        );
+        assert!(
+            config
+                .resolve_fp8("language_model.model.layers.1.block_sparse_moe.experts.0.w1")
+                .unwrap_err()
+                .contains("uses MXFP4")
+        );
+        for ignored in [
+            "language_model.model.layers.0.self_attn.q_proj",
+            "language_model.model.layers.1.block_sparse_moe.shared_experts.gate_proj",
+            "language_model.model.layers.0.mlp.gate_proj",
+            "language_model.lm_head",
+            "vision_tower.encoder.blocks.0.wqkv",
+            "mm_projector.proj.0",
+        ] {
+            assert_eq!(config.resolve_checked(ignored).unwrap(), None, "{ignored}");
+        }
+    }
+
+    #[test]
+    fn compressed_tensors_mxfp4_rejects_incompatible_contracts() {
+        let base = json!({
+            "format": "mxfp4-pack-quantized",
+            "config_groups": {
+                "group_0": {
+                    "format": "mxfp4-pack-quantized",
+                    "targets": ["Linear"],
+                    "input_activations": null,
+                    "output_activations": null,
+                    "weights": {
+                        "type": "float",
+                        "num_bits": 4,
+                        "strategy": "group",
+                        "group_size": 32,
+                        "symmetric": true,
+                        "dynamic": false,
+                        "scale_dtype": "torch.uint8"
+                    }
+                }
+            }
+        });
+        for (path, value, expected) in [
+            ("group_size", json!(16), "group_size=32"),
+            ("symmetric", json!(false), "symmetric weights"),
+            ("dynamic", json!(true), "static weights"),
+            ("scale_dtype", json!("torch.float8_e4m3fn"), "uint8 E8M0"),
+        ] {
+            let mut bad = base.clone();
+            bad["config_groups"]["group_0"]["weights"][path] = value;
+            assert!(
+                CheckpointQuantConfig::compressed_tensors(&bad)
+                    .unwrap_err()
+                    .contains(expected)
+            );
+        }
+        let mut with_act = base;
+        with_act["config_groups"]["group_0"]["input_activations"] = json!({"num_bits": 8});
+        assert!(
+            CheckpointQuantConfig::compressed_tensors(&with_act)
+                .unwrap_err()
+                .contains("input activation")
+        );
     }
 
     #[test]

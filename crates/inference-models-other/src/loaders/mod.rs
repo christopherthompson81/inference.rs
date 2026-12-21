@@ -46,6 +46,7 @@ mod inkling2;
 mod inkling2_vl;
 mod jamba;
 mod kimi_k3;
+mod kimi_k3_vl;
 mod kimi_linear;
 mod kimi_vl;
 mod lfm2;
@@ -95,6 +96,7 @@ pub use inkling2::*;
 pub use inkling2_vl::*;
 pub use jamba::*;
 pub use kimi_k3::*;
+pub use kimi_k3_vl::*;
 pub use kimi_linear::*;
 pub use kimi_vl::*;
 pub use lfm2::*;
@@ -162,6 +164,7 @@ inference_nn::boxed_loaders!(
     GraniteSpeechLoader,
     Inkling2VlLoader,
     KimiK25Loader,
+    KimiK3VlLoader,
     KimiVlLoader,
     Lfm2VlLoader,
     NemotronOmniLoader,

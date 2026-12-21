@@ -89,6 +89,31 @@ pub struct PreProcessorConfig {
     pub preemphasis: Option<f64>,
     pub preemphasis_htk_flavor: Option<bool>,
     pub sampling_rate: Option<usize>,
+
+    // Nested MoonViT media processor settings used by Kimi-K3.
+    pub media_proc_cfg: Option<MoonVitMediaProcConfig>,
+}
+
+#[derive(inference_json::FromJson, Debug, Clone, Default)]
+pub struct MoonVitMediaProcConfig {
+    pub in_patch_limit: Option<usize>,
+    pub patch_limit_on_one_side: Option<usize>,
+    pub patch_size: Option<usize>,
+    pub merge_kernel_size: Option<usize>,
+    pub image_mean: Option<[f64; 3]>,
+    pub image_std: Option<[f64; 3]>,
+    pub fixed_output_tokens: Option<usize>,
+    pub transparent_bg_config: Option<TransparentBgConfig>,
+    pub transparent_bg_fill_stage: Option<String>,
+}
+
+#[derive(inference_json::FromJson, Debug, Clone, Default)]
+pub struct TransparentBgConfig {
+    pub pattern: Option<String>,
+    pub chessboard_square_size: Option<usize>,
+    pub chessboard_square_on_top_left: Option<bool>,
+    pub chessboard_white_value: Option<u8>,
+    pub chessboard_gray_value: Option<u8>,
 }
 
 impl PreProcessorConfig {

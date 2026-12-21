@@ -9,7 +9,7 @@ use inference_tensor::{DType, Device, Result, Tensor};
 
 use crate::attention::{AttentionMask, FlashParams, SdpaParams};
 use crate::layers::{
-    Activation, Sdpa, contains_tensor_or_weight_source, layer_norm, linear, linear_no_bias,
+    Activation, RmsNorm, Sdpa, contains_tensor_or_weight_source, layer_norm, linear, linear_no_bias,
 };
 use crate::utils::unvarbuilder::UnVarBuilder;
 
@@ -39,6 +39,14 @@ pub enum PosInterpMode {
     Bilinear,
 }
 
+/// Normalization layer used inside the MoonViT encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MoonVitNormType {
+    #[default]
+    LayerNorm,
+    RmsNorm,
+}
+
 /// Configuration for [`MoonVitModel`].
 #[derive(Debug, Clone)]
 pub struct MoonVitConfig {
@@ -51,14 +59,17 @@ pub struct MoonVitConfig {
     pub num_channels: usize,
     pub init_pos_emb_height: usize,
     pub init_pos_emb_width: usize,
-    /// `None` for 2D MoonViT (Kimi-VL); `Some(T)` for MoonViT3d (Kimi-K2.5 / GLM-5V).
+    /// `None` for 2D MoonViT (Kimi-VL); `Some(T)` for MoonViT3d (Kimi-K2.5 / GLM-5V / Kimi-K3).
     pub init_pos_emb_time: Option<usize>,
     pub merge_kernel_size: (usize, usize),
     pub layer_norm_eps: f64,
     pub rope_theta: f64,
     pub rope_layout: MoonVitRopeLayout,
     pub pos_interp_mode: PosInterpMode,
+    pub norm_type: MoonVitNormType,
+    pub patch_embed_proj_bias: bool,
     pub attn_bias: bool,
+    pub linear_bias: bool,
 }
 
 impl MoonVitConfig {
@@ -66,17 +77,26 @@ impl MoonVitConfig {
     pub fn encoder_weight_elems(&self) -> usize {
         let h = self.hidden_size;
         let qkv_out = self.num_attention_heads * self.head_dim;
-        let patch = h * self.num_channels * self.patch_size * self.patch_size + h;
+        let norm_elems = match self.norm_type {
+            MoonVitNormType::LayerNorm => 2 * h,
+            MoonVitNormType::RmsNorm => h,
+        };
+        let patch = h * self.num_channels * self.patch_size * self.patch_size
+            + if self.patch_embed_proj_bias { h } else { 0 };
         let pos = self.init_pos_emb_height * self.init_pos_emb_width * h;
         let attn_bias = if self.attn_bias { 3 * qkv_out + h } else { 0 };
-        let layer = 4 * h
+        let mlp_bias = if self.linear_bias {
+            self.intermediate_size + h
+        } else {
+            0
+        };
+        let layer = 2 * norm_elems
             + 3 * qkv_out * h
             + h * qkv_out
             + attn_bias
             + 2 * h * self.intermediate_size
-            + self.intermediate_size
-            + h;
-        patch + pos + self.num_hidden_layers * layer + 2 * h
+            + mlp_bias;
+        patch + pos + self.num_hidden_layers * layer + norm_elems
     }
 
     /// Weight element count of [`MoonVitPatchMergerProjector`].
@@ -84,6 +104,13 @@ impl MoonVitConfig {
         let h = self.hidden_size;
         let merged = h * self.merge_kernel_size.0 * self.merge_kernel_size.1;
         2 * h + merged * merged + merged + merged * text_hidden_size + text_hidden_size
+    }
+
+    /// Weight element count of [`MoonVitPatchMergerV2Projector`].
+    pub fn projector_v2_weight_elems(&self, text_hidden_size: usize) -> usize {
+        let h = self.hidden_size;
+        let merged = h * self.merge_kernel_size.0 * self.merge_kernel_size.1;
+        merged * merged + merged * text_hidden_size + text_hidden_size
     }
 
     /// Number of merged visual tokens emitted for a `(t, h, w)` patch grid.
@@ -248,9 +275,42 @@ fn build_moonvit_rope(
     ))
 }
 
+enum MoonVitNorm {
+    LayerNorm(LayerNorm),
+    RmsNorm(RmsNorm),
+}
+
+impl MoonVitNorm {
+    fn load(
+        size: usize,
+        eps: f64,
+        norm_type: MoonVitNormType,
+        vb: ShardedVarBuilder,
+    ) -> Result<Self> {
+        match norm_type {
+            MoonVitNormType::LayerNorm => Ok(Self::LayerNorm(layer_norm(size, eps, vb)?)),
+            MoonVitNormType::RmsNorm => Ok(Self::RmsNorm(RmsNorm::new(size, eps, vb)?)),
+        }
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::LayerNorm(ln) => ln.forward(x),
+            Self::RmsNorm(rn) => rn.forward(x),
+        }
+    }
+
+    fn add_to(&self, uvb: &UnVarBuilder) {
+        match self {
+            Self::LayerNorm(ln) => uvb.add(ln),
+            Self::RmsNorm(rn) => uvb.add(rn),
+        }
+    }
+}
+
 struct MoonVisionPatchEmbed {
     weight: Tensor, // (hidden, C * patch * patch)
-    bias: Tensor,
+    bias: Option<Tensor>,
     pos_emb: Tensor, // (init_h, init_w, hidden)
     time_emb: Option<Tensor>,
     num_channels: usize,
@@ -271,7 +331,11 @@ impl MoonVisionPatchEmbed {
             ),
             "weight",
         )?;
-        let bias = proj.get(cfg.hidden_size, "bias")?;
+        let bias = if cfg.patch_embed_proj_bias {
+            Some(proj.get(cfg.hidden_size, "bias")?)
+        } else {
+            None
+        };
         let pos_vb = vb.pp("pos_emb");
         let pos_name = if transformers_layout {
             "position_embeddings"
@@ -323,7 +387,11 @@ impl MoonVisionPatchEmbed {
         let x = pixel_values
             .reshape((n, flat))?
             .to_dtype(self.weight.dtype())?;
-        let x = x.matmul(&self.weight.t()?)?.broadcast_add(&self.bias)?;
+        let x = x.matmul(&self.weight.t()?)?;
+        let x = match &self.bias {
+            Some(bias) => x.broadcast_add(bias)?,
+            None => x,
+        };
         let pos_2d = interpolate_2d_pos_emb(&self.pos_emb, h, w, self.pos_interp_mode)?;
         let pos = if t == 1 {
             pos_2d
@@ -356,8 +424,8 @@ enum QkvProj {
 }
 
 struct MoonVitEncoderLayer {
-    norm0: LayerNorm,
-    norm1: LayerNorm,
+    norm0: MoonVitNorm,
+    norm1: MoonVitNorm,
     qkv: QkvProj,
     wo: Linear,
     fc0: Linear,
@@ -389,16 +457,16 @@ impl MoonVitEncoderLayer {
             let attn = vb.pp("attn");
             let mlp = vb.pp("mlp");
             (
-                layer_norm(h, cfg.layer_norm_eps, vb.pp("norm1"))?,
-                layer_norm(h, cfg.layer_norm_eps, vb.pp("norm2"))?,
+                MoonVitNorm::load(h, cfg.layer_norm_eps, cfg.norm_type, vb.pp("norm1"))?,
+                MoonVitNorm::load(h, cfg.layer_norm_eps, cfg.norm_type, vb.pp("norm2"))?,
                 QkvProj::Split {
                     q: load_linear(h, qkv_dim, cfg.attn_bias, attn.pp("q_proj"))?,
                     k: load_linear(h, qkv_dim, cfg.attn_bias, attn.pp("k_proj"))?,
                     v: load_linear(h, qkv_dim, cfg.attn_bias, attn.pp("v_proj"))?,
                 },
                 load_linear(qkv_dim, h, cfg.attn_bias, attn.pp("proj"))?,
-                linear(h, cfg.intermediate_size, mlp.pp("fc1"))?,
-                linear(cfg.intermediate_size, h, mlp.pp("fc2"))?,
+                load_linear(h, cfg.intermediate_size, cfg.linear_bias, mlp.pp("fc1"))?,
+                load_linear(cfg.intermediate_size, h, cfg.linear_bias, mlp.pp("fc2"))?,
             )
         } else {
             let qkv = if contains_tensor_or_weight_source(&vb.pp("wqkv"), "weight") {
@@ -412,12 +480,12 @@ impl MoonVitEncoderLayer {
             };
             let mlp = vb.pp("mlp");
             (
-                layer_norm(h, cfg.layer_norm_eps, vb.pp("norm0"))?,
-                layer_norm(h, cfg.layer_norm_eps, vb.pp("norm1"))?,
+                MoonVitNorm::load(h, cfg.layer_norm_eps, cfg.norm_type, vb.pp("norm0"))?,
+                MoonVitNorm::load(h, cfg.layer_norm_eps, cfg.norm_type, vb.pp("norm1"))?,
                 qkv,
                 load_linear(qkv_dim, h, cfg.attn_bias, vb.pp("wo"))?,
-                linear(h, cfg.intermediate_size, mlp.pp("fc0"))?,
-                linear(cfg.intermediate_size, h, mlp.pp("fc1"))?,
+                load_linear(h, cfg.intermediate_size, cfg.linear_bias, mlp.pp("fc0"))?,
+                load_linear(cfg.intermediate_size, h, cfg.linear_bias, mlp.pp("fc1"))?,
             )
         };
         Ok(Self {
@@ -501,7 +569,7 @@ impl MoonVitEncoderLayer {
 pub struct MoonVitModel {
     patch_embed: MoonVisionPatchEmbed,
     blocks: Vec<MoonVitEncoderLayer>,
-    final_layernorm: LayerNorm,
+    final_layernorm: MoonVitNorm,
     cfg: MoonVitConfig,
     rope_layout: MoonVitRopeLayout,
     transformers_layout: bool,
@@ -538,7 +606,12 @@ impl MoonVitModel {
         } else {
             vb.pp("encoder").pp("final_layernorm")
         };
-        let final_layernorm = layer_norm(cfg.hidden_size, cfg.layer_norm_eps, final_ln_vb)?;
+        let final_layernorm = MoonVitNorm::load(
+            cfg.hidden_size,
+            cfg.layer_norm_eps,
+            cfg.norm_type,
+            final_ln_vb,
+        )?;
         Ok(Self {
             patch_embed,
             blocks,
@@ -597,8 +670,9 @@ impl MoonVitModel {
             ))
             .expect("MoonViT patch embed weight reshape");
         pe.pp("proj").add_tensor("weight", conv_w);
-        pe.pp("proj")
-            .add_tensor("bias", self.patch_embed.bias.clone());
+        if let Some(ref bias) = self.patch_embed.bias {
+            pe.pp("proj").add_tensor("bias", bias.clone());
+        }
         let pos_name = if self.transformers_layout {
             "position_embeddings"
         } else {
@@ -616,8 +690,8 @@ impl MoonVitModel {
         for (i, block) in self.blocks.iter().enumerate() {
             let b = blocks_uvb.pp(i);
             if self.transformers_layout {
-                b.pp("norm1").add(&block.norm0);
-                b.pp("norm2").add(&block.norm1);
+                block.norm0.add_to(&b.pp("norm1"));
+                block.norm1.add_to(&b.pp("norm2"));
                 let attn = b.pp("attn");
                 if let QkvProj::Split { q, k, v } = &block.qkv {
                     attn.pp("q_proj").add(q);
@@ -628,8 +702,8 @@ impl MoonVitModel {
                 b.pp("mlp").pp("fc1").add(&block.fc0);
                 b.pp("mlp").pp("fc2").add(&block.fc1);
             } else {
-                b.pp("norm0").add(&block.norm0);
-                b.pp("norm1").add(&block.norm1);
+                block.norm0.add_to(&b.pp("norm0"));
+                block.norm1.add_to(&b.pp("norm1"));
                 match &block.qkv {
                     QkvProj::Fused(qkv) => b.pp("wqkv").add(qkv),
                     QkvProj::Split { q, k, v } => {
@@ -643,7 +717,7 @@ impl MoonVitModel {
                 b.pp("mlp").pp("fc1").add(&block.fc1);
             }
         }
-        ln_uvb.add(&self.final_layernorm);
+        self.final_layernorm.add_to(&ln_uvb);
         uvb.to_safetensors()
     }
 }
@@ -757,6 +831,52 @@ impl MoonVitPatchMergerProjector {
                 p.pp("out_proj").add(&self.linear_2);
             }
         }
+        uvb.to_safetensors()
+    }
+}
+
+/// PatchMergerMLPV2 projector: `flatten(kh*kw*d) -> Linear(no bias) -> GELU -> Linear(no bias) -> RMSNorm`.
+pub struct MoonVitPatchMergerV2Projector {
+    linear_1: Linear,
+    linear_2: Linear,
+    post_norm: RmsNorm,
+    merged_dim: usize,
+}
+
+impl MoonVitPatchMergerV2Projector {
+    pub fn load(
+        vb: ShardedVarBuilder,
+        vision_hidden_size: usize,
+        merge_kernel_size: (usize, usize),
+        text_hidden_size: usize,
+        post_norm_eps: f64,
+    ) -> Result<Self> {
+        let merged_dim = vision_hidden_size * merge_kernel_size.0 * merge_kernel_size.1;
+        let linear_1 = linear_no_bias(merged_dim, merged_dim, vb.pp("proj").pp("0"))?;
+        let linear_2 = linear_no_bias(merged_dim, text_hidden_size, vb.pp("proj").pp("2"))?;
+        let post_norm = RmsNorm::new(text_hidden_size, post_norm_eps, vb.pp("post_norm"))?;
+        Ok(Self {
+            linear_1,
+            linear_2,
+            post_norm,
+            merged_dim,
+        })
+    }
+
+    pub fn forward(&self, merged: &Tensor) -> Result<Tensor> {
+        let n_merged = merged.dim(0)?;
+        let flat = merged.reshape((n_merged, self.merged_dim))?;
+        let hidden = self.linear_1.forward(&flat)?.gelu_erf()?;
+        let out = self.linear_2.forward(&hidden)?;
+        self.post_norm.forward(&out)
+    }
+
+    pub fn residual_tensors(&self, root: &str) -> Vec<(String, Tensor)> {
+        let uvb = UnVarBuilder::new();
+        let p = uvb.pp(root);
+        p.pp("proj").pp("0").add(&self.linear_1);
+        p.pp("proj").pp("2").add(&self.linear_2);
+        p.pp("post_norm").add(&self.post_norm);
         uvb.to_safetensors()
     }
 }
@@ -878,6 +998,110 @@ mod tests {
         assert_eq!(out.dims(), &[1, 4, 2]);
         let vals = out.flatten_all()?.to_vec1::<f32>()?;
         assert!(vals.iter().all(|&v| (v - 2.0).abs() < 1e-6));
+        Ok(())
+    }
+
+    #[test]
+    fn rmsnorm_bias_free_moonvit_and_patch_merger_v2() -> Result<()> {
+        let dev = &Device::Cpu;
+        let cfg = MoonVitConfig {
+            hidden_size: 16,
+            intermediate_size: 32,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            head_dim: 12,
+            patch_size: 2,
+            num_channels: 3,
+            init_pos_emb_height: 4,
+            init_pos_emb_width: 4,
+            init_pos_emb_time: Some(2),
+            merge_kernel_size: (2, 2),
+            layer_norm_eps: f64::from(f32::EPSILON),
+            rope_theta: DEFAULT_ROPE_THETA,
+            rope_layout: MoonVitRopeLayout::InterleavedAxisAdjacent,
+            pos_interp_mode: PosInterpMode::Bilinear,
+            norm_type: MoonVitNormType::RmsNorm,
+            patch_embed_proj_bias: false,
+            attn_bias: false,
+            linear_bias: false,
+        };
+        let qkv_dim = cfg.num_attention_heads * cfg.head_dim;
+        let text_hidden = 24;
+        let merged_dim = cfg.hidden_size * 4;
+        let mut tensors = std::collections::HashMap::new();
+        tensors.insert(
+            "vision_tower.patch_embed.proj.weight".to_string(),
+            Tensor::randn(0f32, 0.1, (cfg.hidden_size, 3, 2, 2), dev)?,
+        );
+        tensors.insert(
+            "vision_tower.patch_embed.pos_emb.weight".to_string(),
+            Tensor::randn(0f32, 0.1, (4, 4, cfg.hidden_size), dev)?,
+        );
+        tensors.insert(
+            "vision_tower.encoder.blocks.0.norm0.weight".to_string(),
+            Tensor::ones(cfg.hidden_size, DType::F32, dev)?,
+        );
+        tensors.insert(
+            "vision_tower.encoder.blocks.0.norm1.weight".to_string(),
+            Tensor::ones(cfg.hidden_size, DType::F32, dev)?,
+        );
+        tensors.insert(
+            "vision_tower.encoder.blocks.0.wqkv.weight".to_string(),
+            Tensor::randn(0f32, 0.1, (3 * qkv_dim, cfg.hidden_size), dev)?,
+        );
+        tensors.insert(
+            "vision_tower.encoder.blocks.0.wo.weight".to_string(),
+            Tensor::randn(0f32, 0.1, (cfg.hidden_size, qkv_dim), dev)?,
+        );
+        tensors.insert(
+            "vision_tower.encoder.blocks.0.mlp.fc0.weight".to_string(),
+            Tensor::randn(0f32, 0.1, (cfg.intermediate_size, cfg.hidden_size), dev)?,
+        );
+        tensors.insert(
+            "vision_tower.encoder.blocks.0.mlp.fc1.weight".to_string(),
+            Tensor::randn(0f32, 0.1, (cfg.hidden_size, cfg.intermediate_size), dev)?,
+        );
+        tensors.insert(
+            "vision_tower.encoder.final_layernorm.weight".to_string(),
+            Tensor::ones(cfg.hidden_size, DType::F32, dev)?,
+        );
+        tensors.insert(
+            "mm_projector.proj.0.weight".to_string(),
+            Tensor::randn(0f32, 0.1, (merged_dim, merged_dim), dev)?,
+        );
+        tensors.insert(
+            "mm_projector.proj.2.weight".to_string(),
+            Tensor::randn(0f32, 0.1, (text_hidden, merged_dim), dev)?,
+        );
+        tensors.insert(
+            "mm_projector.post_norm.weight".to_string(),
+            Tensor::ones(text_hidden, DType::F32, dev)?,
+        );
+        let vb = inference_quant::ShardedSafeTensors::wrap(tensors, DType::F32, dev.clone());
+        let vision = MoonVitModel::load(vb.pp("vision_tower"), &cfg)?;
+        let projector = MoonVitPatchMergerV2Projector::load(
+            vb.pp("mm_projector"),
+            cfg.hidden_size,
+            cfg.merge_kernel_size,
+            text_hidden,
+            1e-5,
+        )?;
+        let pv = Tensor::randn(0f32, 0.5, (2 * 6 * 4, 3, 2, 2), dev)?;
+        let merged = vision.forward_clip(&pv, (2, 6, 4))?;
+        assert_eq!(merged.dims(), &[6, 4, cfg.hidden_size]);
+        let projected = projector.forward(&merged)?;
+        assert_eq!(projected.dims(), &[6, text_hidden]);
+        let vr = vision.residual_tensors("vision_tower");
+        assert!(vr.iter().all(|(k, _)| !k.ends_with(".bias")));
+        assert_eq!(
+            vr.iter().map(|(_, t)| t.elem_count()).sum::<usize>(),
+            cfg.encoder_weight_elems()
+        );
+        let pr = projector.residual_tensors("mm_projector");
+        assert_eq!(
+            pr.iter().map(|(_, t)| t.elem_count()).sum::<usize>(),
+            cfg.projector_v2_weight_elems(text_hidden)
+        );
         Ok(())
     }
 }

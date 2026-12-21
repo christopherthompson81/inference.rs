@@ -1,6 +1,8 @@
 //! Configuration for Kimi-VL (`KimiVLForConditionalGeneration`) and Kimi-K2.5 (`KimiK25ForConditionalGeneration`).
 
-use inference_nn::vision::moonvit::{MoonVitConfig, MoonVitRopeLayout, PosInterpMode};
+use inference_nn::vision::moonvit::{
+    MoonVitConfig, MoonVitNormType, MoonVitRopeLayout, PosInterpMode,
+};
 use inference_quant::QuantizedConfig;
 
 use crate::deepseek::DeepSeekConfig;
@@ -151,7 +153,10 @@ impl Config {
                 .unwrap_or_else(MoonVitConfig::default_rope_theta),
             rope_layout,
             pos_interp_mode: PosInterpMode::Bicubic,
+            norm_type: MoonVitNormType::LayerNorm,
+            patch_embed_proj_bias: true,
             attn_bias: true,
+            linear_bias: true,
         }
     }
 

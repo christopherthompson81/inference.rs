@@ -45,6 +45,8 @@ pub(crate) mod idefics3;
 #[cfg(feature = "models-other")]
 pub(crate) mod inkling2;
 #[cfg(feature = "models-other")]
+pub(crate) mod kimi_k3;
+#[cfg(feature = "models-other")]
 pub(crate) mod kimi_vl;
 #[cfg(feature = "models-other")]
 pub(crate) mod lfm2_vl;
