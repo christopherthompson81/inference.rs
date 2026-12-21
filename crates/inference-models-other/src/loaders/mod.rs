@@ -58,6 +58,7 @@ mod lfm2_decision;
 mod lfm2vl;
 mod mamba;
 mod mamba2;
+mod minimax_m2;
 mod modern_bert;
 mod modern_bert_decision;
 mod nemotron_h;
@@ -112,6 +113,7 @@ pub use lfm2_decision::*;
 pub use lfm2vl::*;
 pub use mamba::*;
 pub use mamba2::*;
+pub use minimax_m2::*;
 pub use modern_bert::*;
 pub use modern_bert_decision::*;
 pub use nemotron_h::*;
@@ -148,6 +150,7 @@ inference_nn::boxed_loaders!(
     ArwkvLoader,
     Qrwkv6Loader,
     Mamba2Loader,
+    MinimaxM2Loader,
     GLM4Loader,
     GLM4MoeLiteLoader,
     GLM4MoeLoader,
