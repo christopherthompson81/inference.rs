@@ -311,6 +311,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         loader: NormalLoaderType::Exaone4,
         build: build_exaone4,
     },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::MinimaxM2,
+        build: build_minimax_m2,
+    },
 ];
 
 pub fn synthesize_normal_config(
@@ -1492,6 +1496,45 @@ fn build_exaone_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     ] {
         config.insert(key.into(), value);
     }
+    Ok(JsonValue::Object(config))
+}
+
+fn build_minimax_m2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    reject_unsupported_rope_scaling(metadata, "MiniMax-M2")?;
+    let intermediate_size = match metadata.optional_usize("expert_feed_forward_length")? {
+        Some(size) => size,
+        None => metadata.required_uniform_usize("feed_forward_length")?,
+    };
+    let fields = StandardFields::read_with_intermediate_size(metadata, None, intermediate_size)?;
+    let rotary_dim = metadata
+        .optional_usize("rope.dimension_count")?
+        .unwrap_or(fields.head_dim);
+    let scoring_func = match metadata.expert_gating()? {
+        Some(ExpertGating::Softmax) => "softmax",
+        Some(ExpertGating::Sigmoid) | None => "sigmoid",
+    };
+    let mut config = fields.rms_json();
+    config.insert("head_dim".into(), json!(fields.head_dim));
+    config.insert("hidden_act".into(), json!("silu"));
+    config.insert("rotary_dim".into(), json!(rotary_dim));
+    config.insert(
+        "num_local_experts".into(),
+        json!(metadata.required_usize("expert_count")?),
+    );
+    config.insert(
+        "num_experts_per_tok".into(),
+        json!(metadata.required_usize("expert_used_count")?),
+    );
+    config.insert("scoring_func".into(), json!(scoring_func));
+    config.insert(
+        "use_qk_norm".into(),
+        json!(metadata.has_tensor_marker(".attn_q_norm.")),
+    );
+    config.insert("qk_norm_type".into(), json!("per_layer"));
+    config.insert(
+        "use_routing_bias".into(),
+        json!(metadata.has_tensor_marker(".exp_probs_b.")),
+    );
     Ok(JsonValue::Object(config))
 }
 
@@ -4665,8 +4708,8 @@ mod tests {
         pub use inference_models_other::{
             deepseek, deepseek_v4, ernie4_5, exaone, exaone_moe, exaone4, falcon_h1, glm_moe_dsa,
             glm4, glm4_moe, glm4_moe_lite, gpt_oss, granite, hunyuan_v1_dense, hunyuan_v1_moe,
-            inkling2, jamba, kimi_k3, kimi_linear, lfm2, mamba, mamba2, nemotron_h, olmo,
-            rwkv_hybrid, rwkv6, rwkv7, seed_oss, starcoder2,
+            inkling2, jamba, kimi_k3, kimi_linear, lfm2, mamba, mamba2, minimax_m2, nemotron_h,
+            olmo, rwkv_hybrid, rwkv6, rwkv7, seed_oss, starcoder2,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{qwen1, qwen2, qwen2_moe, qwen3, qwen3_moe, qwen3_next};
@@ -4766,6 +4809,7 @@ mod tests {
                 | NormalLoaderType::Olmoe
                 | NormalLoaderType::Ernie4_5Moe
                 | NormalLoaderType::ExaoneMoe
+                | NormalLoaderType::MinimaxM2
                 | NormalLoaderType::NemotronH
                 | NormalLoaderType::NemotronHPuzzle
         )
@@ -4834,7 +4878,10 @@ mod tests {
                 &mut metadata,
                 architecture,
                 "expert_gating_func",
-                if matches!(loader, NormalLoaderType::Lfm2Moe) {
+                if matches!(
+                    loader,
+                    NormalLoaderType::Lfm2Moe | NormalLoaderType::MinimaxM2
+                ) {
                     2
                 } else {
                     1
@@ -5430,6 +5477,9 @@ mod tests {
             }
             NormalLoaderType::ExaoneMoe => {
                 assert_deserializes(loader, config, models::exaone_moe::Config::from_json)
+            }
+            NormalLoaderType::MinimaxM2 => {
+                assert_deserializes(loader, config, models::minimax_m2::Config::from_json)
             }
         }
     }

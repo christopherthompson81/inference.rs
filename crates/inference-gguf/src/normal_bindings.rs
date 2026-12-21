@@ -1360,6 +1360,9 @@ fn bind_block_tensor(
             }
             NormalLoaderType::Ernie4_5Moe => format!("{p}.mlp.moe_statics.e_score_correction_bias"),
             NormalLoaderType::ExaoneMoe => format!("{p}.mlp.e_score_correction_bias"),
+            NormalLoaderType::MinimaxM2 => {
+                format!("{p}.block_sparse_moe.e_score_correction_bias")
+            }
             _ => format!("{p}.mlp.gate.e_score_correction_bias"),
         }),
         "attn_q_a" => Some(format!("{p}.self_attn.q_a_proj.{suffix}")),
@@ -1971,7 +1974,7 @@ fn dense_mlp_target(
 
 fn router_target(loader: &NormalLoaderType, p: &str, suffix: &str) -> String {
     match loader {
-        NormalLoaderType::Phi3_5MoE | NormalLoaderType::Mixtral => {
+        NormalLoaderType::Phi3_5MoE | NormalLoaderType::Mixtral | NormalLoaderType::MinimaxM2 => {
             format!("{p}.block_sparse_moe.gate.{suffix}")
         }
         loader if is_granite(loader) => format!("{p}.block_sparse_moe.router.layer.{suffix}"),
@@ -1986,7 +1989,9 @@ fn router_target(loader: &NormalLoaderType, p: &str, suffix: &str) -> String {
 
 fn expert_target(loader: &NormalLoaderType, p: &str, projection: &str, suffix: &str) -> String {
     let module = match loader {
-        NormalLoaderType::Phi3_5MoE | NormalLoaderType::Mixtral => "block_sparse_moe",
+        NormalLoaderType::Phi3_5MoE | NormalLoaderType::Mixtral | NormalLoaderType::MinimaxM2 => {
+            "block_sparse_moe"
+        }
         NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe => "feed_forward",
         _ => "mlp",
     };

@@ -38,7 +38,7 @@ const ROOT_TENSORS: [(&str, &str); 6] = [
     ("lm_head.weight", "output.weight"),
 ];
 
-const BLOCK_TENSORS: [(&str, &str); 56] = [
+const BLOCK_TENSORS: [(&str, &str); 58] = [
     ("input_layernorm.weight", "attn_norm.weight"),
     ("operator_norm.weight", "attn_norm.weight"),
     ("ffn_norm.weight", "ffn_norm.weight"),
@@ -73,6 +73,7 @@ const BLOCK_TENSORS: [(&str, &str); 56] = [
     ("mlp.down_proj.weight", "ffn_down.weight"),
     ("mlp.gate_up_proj.weight", "ffn_up.weight"),
     ("mlp.gate.weight", "ffn_gate_inp.weight"),
+    ("block_sparse_moe.gate.weight", "ffn_gate_inp.weight"),
     ("mlp.router.weight", "ffn_gate_inp.weight"),
     ("mlp.router.bias", "ffn_gate_inp.bias"),
     (
@@ -104,6 +105,10 @@ const BLOCK_TENSORS: [(&str, &str); 56] = [
     ),
     ("mlp.gate.e_score_correction_bias", "exp_probs_b.bias"),
     ("mlp.e_score_correction_bias", "exp_probs_b.bias"),
+    (
+        "block_sparse_moe.e_score_correction_bias",
+        "exp_probs_b.bias",
+    ),
     ("eh_proj.weight", "nextn.eh_proj.weight"),
     ("embed_tokens.weight", "nextn.embed_tokens.weight"),
     ("enorm.weight", "nextn.enorm.weight"),
@@ -155,6 +160,7 @@ pub(super) enum DecoderFamily {
     Exaone,
     Exaone4,
     ExaoneMoe,
+    MinimaxM2,
     GptOss,
     Glm4,
     Glm4Moe,
@@ -171,6 +177,7 @@ impl DecoderFamily {
             Self::Exaone => "exaone",
             Self::Exaone4 => "exaone4",
             Self::ExaoneMoe => "exaone-moe",
+            Self::MinimaxM2 => "minimax-m2",
             Self::GptOss => "gpt-oss",
             Self::Glm4 => "glm4",
             Self::Glm4Moe => "glm4moe",
@@ -463,6 +470,50 @@ pub(super) fn convert(
                 hp.count("intermediate_size")?,
             )?;
         }
+        DecoderFamily::MinimaxM2 => {
+            w.u32(
+                key("expert_feed_forward_length"),
+                hp.count("intermediate_size")?,
+            )?;
+            let head_dim = match hp.find_count(&["head_dim"])? {
+                Some(d) => d,
+                None => hp.count("hidden_size")? / hp.count("num_attention_heads")?,
+            };
+            let rope = normalize_rope_parameters(&hp);
+            let rotary_dim = match hp.find_count(&["rotary_dim"])? {
+                Some(d) => d,
+                None => {
+                    let partial = full_rope_params(&rope)
+                        .get("partial_rotary_factor")
+                        .and_then(Json::as_f64)
+                        .unwrap_or(1.0);
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        clippy::cast_precision_loss
+                    )]
+                    {
+                        (head_dim as f64 * partial).round() as usize
+                    }
+                }
+            };
+            w.u32(key("rope.dimension_count"), rotary_dim)?;
+            if hp
+                .find(&[
+                    "score_function",
+                    "scoring_func",
+                    "score_func",
+                    "moe_router_activation",
+                    "moe_router_activation_func",
+                    "expert_selection_fn",
+                    "router_score_func",
+                    "router_score_function",
+                ])
+                .is_none()
+            {
+                w.u32(key("expert_gating_func"), EXPERT_GATING_SIGMOID)?;
+            }
+        }
         DecoderFamily::Glm4 => {
             let rope = normalize_rope_parameters(&hp);
             let partial = full_rope_params(&rope)
@@ -622,7 +673,7 @@ fn tensors(
 
     let n_experts = match family {
         DecoderFamily::Ernie45Moe => Some(hp.count("moe_num_experts")?),
-        DecoderFamily::Lfm2Moe | DecoderFamily::ExaoneMoe => {
+        DecoderFamily::Lfm2Moe | DecoderFamily::ExaoneMoe | DecoderFamily::MinimaxM2 => {
             hp.find_count(&["num_local_experts", "num_experts"])?
         }
         DecoderFamily::Glm4Moe => hp.find_count(&["n_routed_experts"])?,
@@ -909,6 +960,9 @@ fn emit_block_tensor(
         DecoderFamily::Lfm2Moe if suffix.starts_with("feed_forward.experts.") => {
             Some(("feed_forward.experts", &LFM2_EXPERTS))
         }
+        DecoderFamily::MinimaxM2 if suffix.starts_with("block_sparse_moe.experts.") => {
+            Some(("block_sparse_moe.experts", &LFM2_EXPERTS))
+        }
         DecoderFamily::ExaoneMoe | DecoderFamily::Glm4Moe if suffix.starts_with("mlp.experts.") => {
             Some(("mlp.experts", &STANDARD_MOE_EXPERTS))
         }
@@ -984,7 +1038,7 @@ fn emit_block_tensor(
     };
 
     let role = gguf.strip_suffix(".weight").unwrap_or_default();
-    let role_f32 = F32_ROLES.contains(&role);
+    let role_f32 = F32_ROLES.contains(&role) || gguf == "exp_probs_b.bias";
     out.push(Emitted {
         name: format!("blk.{bid}.{gguf}"),
         parts: vec![Part::with_op(source, part_op)],

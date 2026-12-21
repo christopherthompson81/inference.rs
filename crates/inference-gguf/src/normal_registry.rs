@@ -2,8 +2,8 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 63;
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 56;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 64;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 57;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -51,6 +51,7 @@ pub enum CanonicalGgufArchitecture {
     Exaone,
     Exaone4,
     ExaoneMoe,
+    MinimaxM2,
     NemotronH,
     NemotronHMoe,
     FalconH1,
@@ -112,6 +113,7 @@ impl CanonicalGgufArchitecture {
             Self::Exaone => "exaone",
             Self::Exaone4 => "exaone4",
             Self::ExaoneMoe => "exaone-moe",
+            Self::MinimaxM2 => "minimax-m2",
             Self::NemotronH => "nemotron_h",
             Self::NemotronHMoe => "nemotron_h_moe",
             Self::FalconH1 => "falcon-h1",
@@ -183,6 +185,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "exaone" => Ok(Self::Exaone),
             "exaone4" => Ok(Self::Exaone4),
             "exaone-moe" => Ok(Self::ExaoneMoe),
+            "minimax-m2" => Ok(Self::MinimaxM2),
             "nemotron_h" => Ok(Self::NemotronH),
             "nemotron_h_moe" => Ok(Self::NemotronHMoe),
             "falcon-h1" => Ok(Self::FalconH1),
@@ -636,6 +639,7 @@ const SEED_OSS_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::SeedOss];
 const EXAONE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone];
 const EXAONE4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone4];
 const EXAONE_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::ExaoneMoe];
+const MINIMAX_M2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MinimaxM2];
 
 pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
     GgufSchema {
@@ -1094,6 +1098,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: NO_REQUIREMENTS,
         required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::MinimaxM2,
+        compatible_loaders: MINIMAX_M2_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
 ];
@@ -1594,6 +1606,11 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
         loader: NormalLoaderType::Exaone4,
         architectures: &[CanonicalGgufArchitecture::Exaone4],
         layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::MinimaxM2,
+        architectures: &[CanonicalGgufArchitecture::MinimaxM2],
+        layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
     },
 ];
 

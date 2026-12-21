@@ -755,6 +755,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.EXAONE` | `'exaone'` |
 | `NormalLoaderType.EXAONE_MOE` | `'exaone_moe'` |
 | `NormalLoaderType.EXAONE4` | `'exaone4'` |
+| `NormalLoaderType.MINIMAX_M2` | `'minimax_m2'` |
 | `NormalLoaderType.SEED_OSS` | `'seed_oss'` |
 
 
