@@ -10,7 +10,7 @@ use inference::{
     Model, ModelDType, MultimodalModelBuilder, PagedCacheSpec, PromptInput, PromptLogitsRequest,
     TextModelBuilder,
 };
-use inference_tensor::op_matrix::{Case, Entry, Inputs, check_gaps, sweep};
+use inference_tensor::op_matrix::{Case, Entry, Inputs, apply_tolerances, check_gaps, sweep};
 use inference_tensor::{DType, Device, Tensor};
 
 #[path = "../../support/gemma3_tiny.rs"]
@@ -185,14 +185,19 @@ async fn scores(model: &Model, decode_from: Option<usize>) -> anyhow::Result<Vec
     Ok(row.iter().map(|l| l - mean).collect())
 }
 
-fn run(dir: &Path, multimodal: bool, paged: bool, i: &Inputs) -> inference_tensor::Result<Tensor> {
+fn run(
+    rt: &tokio::runtime::Runtime,
+    dir: &Path,
+    multimodal: bool,
+    paged: bool,
+    i: &Inputs,
+) -> inference_tensor::Result<Tensor> {
     // the reference: the CPU in F32, unpaged
     let (device, dtype, paged) = match i.is_reference() {
         true => ("cpu", ModelDType::F32, false),
         false => (device_name(i.device()), model_dtype(i.dtype()), paged),
     };
-    let runtime = tokio::runtime::Runtime::new()?;
-    let rows = runtime
+    let rows = rt
         .block_on(async {
             let model = load(dir, multimodal, device, dtype, paged).await?;
             anyhow::Ok([
@@ -208,18 +213,45 @@ fn run(dir: &Path, multimodal: bool, paged: bool, i: &Inputs) -> inference_tenso
     Tensor::from_vec(rows.concat(), (2, width), &Device::Cpu)
 }
 
-fn cases(paged: bool) -> Vec<Case> {
-    architectures()
-        .into_iter()
-        .map(|(name, build, multimodal)| {
-            let dir =
-                Arc::new(build().unwrap_or_else(|e| panic!("building the tiny {name}: {e:#}")));
-            let attention = if paged { "paged" } else { "eager" };
-            Case::new(format!("{name}_{attention}"), move |i| {
-                run(dir.path(), multimodal, paged, i)
-            })
+pub(super) fn runtime() -> Arc<tokio::runtime::Runtime> {
+    Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"))
+}
+
+pub(super) fn check_matrix(
+    device: &Device,
+    cases: Vec<Case>,
+    with_baseline: impl FnOnce(Vec<Case>, &[Entry]) -> Vec<Case>,
+    gap_name: &str,
+) {
+    let baseline = sweep(&Device::Cpu, &cases);
+    let held = with_baseline(cases, &baseline);
+    let entries = if device.is_cpu() {
+        apply_tolerances(baseline, &held)
+    } else {
+        sweep(device, &held)
+    };
+    check_gaps(&entries, &gap_list(gap_name));
+}
+
+fn case_pairs(rt: &Arc<tokio::runtime::Runtime>) -> (Vec<Case>, Vec<Case>) {
+    let mut eager_cases = Vec::new();
+    let mut paged_cases = Vec::new();
+    for (name, build, multimodal) in architectures() {
+        let dir = Arc::new(build().unwrap_or_else(|e| panic!("building the tiny {name}: {e:#}")));
+        let (rt_e, dir_e) = (Arc::clone(rt), Arc::clone(&dir));
+        let eager = Case::new(format!("{name}_eager"), move |i| {
+            run(&rt_e, dir_e.path(), multimodal, false, i)
         })
-        .collect()
+        .fixed_reference();
+        let rt_p = Arc::clone(rt);
+        let paged = Case::new(format!("{name}_paged"), move |i| {
+            run(&rt_p, dir.path(), multimodal, true, i)
+        })
+        .share_reference_from(&eager);
+        eager_cases.push(eager);
+        paged_cases.push(paged);
+    }
+    (eager_cases, paged_cases)
 }
 
 // each case held to BASELINE_FACTOR times the CPU's eager error for its model and dtype
@@ -385,11 +417,19 @@ pub(super) fn seeded_unit_input(
 // paged attention on its own list, where the build has a paged backend for the device (a GPU build has none on the
 // CPU, and the loader turns paging off there)
 fn check(device: &Device, backend: &str) {
-    let baseline = sweep(&Device::Cpu, &cases(false));
-    let eager = with_baseline(cases(false), &baseline);
-    check_gaps(&sweep(device, &eager), &gap_list(backend));
-    if inference_nn::utils::paged_attn_supported_on(device) {
-        let paged = with_baseline(cases(true), &baseline);
+    let rt = runtime();
+    let (eager_cases, paged_cases) = case_pairs(&rt);
+    let baseline = sweep(&Device::Cpu, &eager_cases);
+    let eager = with_baseline(eager_cases, &baseline);
+    let paged = inference_nn::utils::paged_attn_supported_on(device)
+        .then(|| with_baseline(paged_cases, &baseline));
+    let eager_entries = if device.is_cpu() {
+        apply_tolerances(baseline, &eager)
+    } else {
+        sweep(device, &eager)
+    };
+    check_gaps(&eager_entries, &gap_list(backend));
+    if let Some(paged) = paged {
         check_gaps(
             &sweep(device, &paged),
             &gap_list(&format!("{backend}-paged")),

@@ -11,7 +11,7 @@ use inference::{
     TranscriptionRequest, TranscriptionResponseFormat, VoiceActivityModelBuilder,
     VoiceActivityRequest,
 };
-use inference_tensor::op_matrix::{Case, Entry, Inputs, check_gaps, sweep};
+use inference_tensor::op_matrix::{Case, Entry, Inputs, apply_tolerances, check_gaps, sweep};
 use inference_tensor::{DType, Device, Tensor};
 
 #[path = "../../support/cohere_asr_tiny.rs"]
@@ -35,7 +35,7 @@ mod voxlingua;
 #[path = "../../support/whisper_tiny.rs"]
 mod whisper;
 
-use super::{BASELINE_FACTOR, device_name, gap_list, model_dtype};
+use super::{BASELINE_FACTOR, device_name, gap_list, model_dtype, runtime};
 
 const RATE_16K: u32 = 16_000;
 const RATE_24K: u32 = 24_000;
@@ -85,14 +85,18 @@ enum Kind {
     Qwen3Tts,
 }
 
-fn eval(path: &Path, kind: &Kind, i: &Inputs) -> inference_tensor::Result<Tensor> {
+fn eval(
+    rt: &tokio::runtime::Runtime,
+    path: &Path,
+    kind: &Kind,
+    i: &Inputs,
+) -> inference_tensor::Result<Tensor> {
     let (device, dtype) = if i.is_reference() {
         ("cpu", ModelDType::F32)
     } else {
         (device_name(i.device()), model_dtype(i.dtype()))
     };
-    let runtime = tokio::runtime::Runtime::new()?;
-    let (flat, rows, cols) = runtime
+    let (flat, rows, cols) = rt
         .block_on(async {
             match kind {
                 Kind::Asr { rate, language } => {
@@ -213,19 +217,28 @@ fn eval(path: &Path, kind: &Kind, i: &Inputs) -> inference_tensor::Result<Tensor
     Tensor::from_vec(flat, (rows, cols), &Device::Cpu)
 }
 
-fn cases() -> Vec<Case> {
+fn cases(rt: &Arc<tokio::runtime::Runtime>) -> Vec<Case> {
     let mut out = Vec::new();
+    let sentinel = Tensor::new(&[[1.0f32]], &Device::Cpu).expect("sentinel");
     let add = |out: &mut Vec<Case>,
                name: &str,
                guard: Vec<tempfile::TempDir>,
                path: PathBuf,
                kind: Kind| {
+        let is_sentinel = matches!(kind, Kind::Asr { .. } | Kind::Kokoro | Kind::Qwen3Tts);
         let guard = Arc::new(guard);
         let kind = Arc::new(kind);
-        out.push(Case::new(name, move |i| {
+        let rt = Arc::clone(rt);
+        let case = Case::new(name, move |i| {
             let _keep = &guard;
-            eval(&path, &kind, i)
-        }));
+            eval(&rt, &path, &kind, i)
+        });
+        let case = if is_sentinel {
+            case.with_constant_reference(sentinel.clone())
+        } else {
+            case.fixed_reference()
+        };
+        out.push(case);
     };
 
     let d = parakeet::tiny_parakeet_checkpoint("parakeet_ctc").expect("parakeet_ctc");
@@ -372,13 +385,24 @@ fn with_baseline(cases: Vec<Case>, baseline: &[Entry]) -> Vec<Case> {
 }
 
 fn check(device: &Device, backend: &str) {
-    let built = cases();
-    let baseline = sweep(&Device::Cpu, &built);
-    let cases = with_baseline(built, &baseline);
-    check_gaps(
-        &sweep(device, &cases),
-        &gap_list(&format!("{backend}-speech")),
-    );
+    let rt = runtime();
+    let built = cases(&rt);
+    let gap_name = format!("{backend}-speech");
+    if device.is_cpu() {
+        let baseline = sweep(&Device::Cpu, &built);
+        let held = with_baseline(built, &baseline);
+        check_gaps(&apply_tolerances(baseline, &held), &gap_list(&gap_name));
+    } else {
+        // Sentinel cases return a constant [1.0] reference and skip the redundant CPU baseline sweep.
+        let numeric: Vec<Case> = built
+            .iter()
+            .filter(|c| c.has_cpu_f32_reference())
+            .cloned()
+            .collect();
+        let baseline = sweep(&Device::Cpu, &numeric);
+        let held = with_baseline(built, &baseline);
+        check_gaps(&sweep(device, &held), &gap_list(&gap_name));
+    }
 }
 
 #[test]

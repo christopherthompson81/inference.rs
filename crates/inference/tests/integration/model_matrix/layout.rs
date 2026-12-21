@@ -11,10 +11,10 @@ use inference_layout::pp_doclayout_v3::{
 };
 use inference_layout::pp_doclayout_v4::{PPDocLayoutV4, PPDocLayoutV4Config};
 use inference_tensor::nn::VarBuilder;
-use inference_tensor::op_matrix::{Case, Entry, Inputs, check_gaps, sweep};
+use inference_tensor::op_matrix::{Case, Entry, Inputs};
 use inference_tensor::{DType, Device, Result, Shape, Tensor};
 
-use super::{BASELINE_FACTOR, SeededWeights, gap_list, seeded_input, seeded_unit_input};
+use super::{BASELINE_FACTOR, SeededWeights, check_matrix, seeded_input, seeded_unit_input};
 
 const YOLO_CLASSES: usize = 3;
 const YOLO_REG_MAX: usize = 16;
@@ -298,10 +298,10 @@ fn cases() -> Vec<Case> {
         tiny_yolo_checkpoint().unwrap_or_else(|e| panic!("building tiny doclayout_yolo: {e:#}")),
     );
     vec![
-        Case::new("msda", run_msda),
-        Case::new("doclayout_yolo", move |i| run_doclayout_yolo(&yolo_ckpt, i)),
-        Case::new("pp_doclayout_v3", run_pp_doclayout_v3),
-        Case::new("pp_doclayout_v4", run_pp_doclayout_v4),
+        Case::new("msda", run_msda).fixed_reference(),
+        Case::new("doclayout_yolo", move |i| run_doclayout_yolo(&yolo_ckpt, i)).fixed_reference(),
+        Case::new("pp_doclayout_v3", run_pp_doclayout_v3).fixed_reference(),
+        Case::new("pp_doclayout_v4", run_pp_doclayout_v4).fixed_reference(),
     ]
 }
 
@@ -335,12 +335,7 @@ fn with_baseline(cases: Vec<Case>, baseline: &[Entry]) -> Vec<Case> {
 }
 
 fn check(device: &Device, backend: &str) {
-    let baseline = sweep(&Device::Cpu, &cases());
-    let held = with_baseline(cases(), &baseline);
-    check_gaps(
-        &sweep(device, &held),
-        &gap_list(&format!("{backend}-layout")),
-    );
+    check_matrix(device, cases(), with_baseline, &format!("{backend}-layout"));
 }
 
 #[test]

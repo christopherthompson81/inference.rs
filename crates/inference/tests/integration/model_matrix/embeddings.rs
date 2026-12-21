@@ -8,7 +8,7 @@ use inference::{
     DecisionAnswer, DecisionRequest, EmbeddingModelBuilder, EmbeddingRequestBuilder,
     GgufModelBuilder, Model, ModelDType, RerankRequest,
 };
-use inference_tensor::op_matrix::{Case, Entry, Inputs, check_gaps, sweep};
+use inference_tensor::op_matrix::{Case, Entry, Inputs};
 use inference_tensor::quantized::GgmlDType;
 use inference_tensor::{DType, Device, Tensor};
 
@@ -19,7 +19,7 @@ mod qwen3;
 #[path = "../../support/rope_encoders_tiny.rs"]
 mod rope;
 
-use super::{BASELINE_FACTOR, device_name, gap_list, model_dtype};
+use super::{BASELINE_FACTOR, check_matrix, device_name, model_dtype, runtime};
 
 const PROMPTS: [&str; 2] = ["hello there, how are you", "goodbye for now"];
 const QUERY: &str = "hello";
@@ -125,14 +125,18 @@ async fn run_decision(model: &Model) -> anyhow::Result<(Vec<f32>, usize, usize)>
     Ok((vals, 1, n))
 }
 
-fn eval(dir: &Path, kind: &Kind, i: &Inputs) -> inference_tensor::Result<Tensor> {
+fn eval(
+    rt: &tokio::runtime::Runtime,
+    dir: &Path,
+    kind: &Kind,
+    i: &Inputs,
+) -> inference_tensor::Result<Tensor> {
     let (device, dtype) = if i.is_reference() {
         ("cpu", ModelDType::F32)
     } else {
         (device_name(i.device()), model_dtype(i.dtype()))
     };
-    let runtime = tokio::runtime::Runtime::new()?;
-    let (flat, rows, cols) = runtime
+    let (flat, rows, cols) = rt
         .block_on(async {
             let model = load_model(dir, kind, device, dtype).await?;
             match kind {
@@ -145,7 +149,12 @@ fn eval(dir: &Path, kind: &Kind, i: &Inputs) -> inference_tensor::Result<Tensor>
     Tensor::from_vec(flat, (rows, cols), &Device::Cpu)
 }
 
-fn gguf_case(name: &str, src: tempfile::TempDir, arch: crate::gguf_embedding_tiny::Arch) -> Case {
+fn gguf_case(
+    rt: &Arc<tokio::runtime::Runtime>,
+    name: &str,
+    src: tempfile::TempDir,
+    arch: crate::gguf_embedding_tiny::Arch,
+) -> Case {
     let out = Arc::new(tempfile::tempdir().expect("gguf tempdir"));
     crate::gguf_embedding_tiny::write_gguf(
         src.path(),
@@ -155,15 +164,17 @@ fn gguf_case(name: &str, src: tempfile::TempDir, arch: crate::gguf_embedding_tin
     )
     .unwrap_or_else(|e| panic!("writing gguf for {name}: {e:#}"));
     let kind = Arc::new(Kind::GgufEmbed { tok: Arc::new(src) });
-    Case::new(name, move |i| eval(out.path(), &kind, i))
+    let rt = Arc::clone(rt);
+    Case::new(name, move |i| eval(&rt, out.path(), &kind, i)).fixed_reference()
 }
 
-fn cases() -> Vec<Case> {
+fn cases(rt: &Arc<tokio::runtime::Runtime>) -> Vec<Case> {
     let mut out = Vec::new();
     let add = |out: &mut Vec<Case>, name: &str, dir: tempfile::TempDir, kind: Kind| {
         let dir = Arc::new(dir);
         let kind = Arc::new(kind);
-        out.push(Case::new(name, move |i| eval(dir.path(), &kind, i)));
+        let rt = Arc::clone(rt);
+        out.push(Case::new(name, move |i| eval(&rt, dir.path(), &kind, i)).fixed_reference());
     };
     add(
         &mut out,
@@ -227,16 +238,19 @@ fn cases() -> Vec<Case> {
         crate::decision_tiny::tiny_decision_checkpoint(serde_json::json!({})).expect("decision");
     add(&mut out, "laya_decision", decision_dir, Kind::Decision);
     out.push(gguf_case(
+        rt,
         "gguf_bert_embed",
         bert::tiny_bert_checkpoint(|_| {}).expect("gguf bert"),
         crate::gguf_embedding_tiny::Arch::Bert,
     ));
     out.push(gguf_case(
+        rt,
         "gguf_modern_bert_embed",
         rope::tiny_modern_bert_checkpoint(|_| {}).expect("gguf modern_bert"),
         crate::gguf_embedding_tiny::Arch::ModernBert,
     ));
     out.push(gguf_case(
+        rt,
         "gguf_nomic_moe_embed",
         rope::tiny_nomic_bert_checkpoint(|config| {
             rope::nomic_moe_config(config);
@@ -247,6 +261,7 @@ fn cases() -> Vec<Case> {
         crate::gguf_embedding_tiny::Arch::NomicBertMoe,
     ));
     out.push(gguf_case(
+        rt,
         "gguf_qwen3_embed",
         qwen3::tiny_embedding_checkpoint().expect("gguf qwen3"),
         crate::gguf_embedding_tiny::Arch::Qwen3,
@@ -278,12 +293,12 @@ fn with_baseline(cases: Vec<Case>, baseline: &[Entry]) -> Vec<Case> {
 }
 
 fn check(device: &Device, backend: &str) {
-    let built = cases();
-    let baseline = sweep(&Device::Cpu, &built);
-    let cases = with_baseline(built, &baseline);
-    check_gaps(
-        &sweep(device, &cases),
-        &gap_list(&format!("{backend}-embeddings")),
+    let rt = runtime();
+    check_matrix(
+        device,
+        cases(&rt),
+        with_baseline,
+        &format!("{backend}-embeddings"),
     );
 }
 

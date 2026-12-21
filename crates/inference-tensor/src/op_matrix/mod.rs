@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::{DType, Device, Result, Tensor};
 
@@ -165,6 +165,8 @@ pub struct Case {
     pub dtype_tolerances: Vec<(DType, f32)>,
     /// Whether the op is a conversion, so conversion kernels are its own and not a widening around it.
     pub converts: bool,
+    reference_cache: Option<Arc<OnceLock<Tensor>>>,
+    cpu_f32_is_reference: bool,
 }
 
 impl Case {
@@ -179,7 +181,37 @@ impl Case {
             tolerance: None,
             dtype_tolerances: Vec::new(),
             converts: false,
+            reference_cache: None,
+            cpu_f32_is_reference: false,
         }
+    }
+
+    /// Marks the CPU F32 reference as independent of input rounding and identical to running on CPU in F32.
+    pub fn fixed_reference(mut self) -> Self {
+        self.reference_cache = Some(Arc::new(OnceLock::new()));
+        self.cpu_f32_is_reference = true;
+        self
+    }
+
+    /// Uses a fixed reference tensor instead of invoking the case with `is_reference() == true`.
+    pub fn with_constant_reference(mut self, reference: Tensor) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(reference);
+        self.reference_cache = Some(Arc::new(cell));
+        self.cpu_f32_is_reference = false;
+        self
+    }
+
+    /// Reuses another case's cached reference while still running this case on CPU in F32.
+    pub fn share_reference_from(mut self, other: &Case) -> Self {
+        self.reference_cache = other.reference_cache.clone();
+        self.cpu_f32_is_reference = false;
+        self
+    }
+
+    /// Whether this case computes a reusable CPU F32 reference via [`Case::fixed_reference`].
+    pub fn has_cpu_f32_reference(&self) -> bool {
+        self.cpu_f32_is_reference
     }
 
     pub fn with_tolerance(self, tolerance: f32) -> Self {
@@ -355,13 +387,38 @@ fn run_one(
         dtype: Some(dtype),
         ..Entry::default()
     };
-    let reference = (case.run)(&Inputs {
-        device: &Device::Cpu,
-        dtype: DType::F32,
-        round: dtype,
-        reference: true,
-    })
-    .unwrap_or_else(|e| panic!("{}'s F32 reference failed: {e}", case.name));
+    let reference = if let Some(cell) = &case.reference_cache {
+        cell.get_or_init(|| {
+            (case.run)(&Inputs {
+                device: &Device::Cpu,
+                dtype: DType::F32,
+                round: DType::F32,
+                reference: true,
+            })
+            .unwrap_or_else(|e| panic!("{}'s F32 reference failed: {e}", case.name))
+        })
+        .clone()
+    } else {
+        (case.run)(&Inputs {
+            device: &Device::Cpu,
+            dtype: DType::F32,
+            round: dtype,
+            reference: true,
+        })
+        .unwrap_or_else(|e| panic!("{}'s F32 reference failed: {e}", case.name))
+    };
+    if device.is_cpu() && dtype == DType::F32 && case.cpu_f32_is_reference {
+        match error(&reference, &reference) {
+            Ok(err) => {
+                entry.measured = Some(err);
+                if err > case.tolerance_for(dtype) || err.is_nan() {
+                    entry.off = Some(err);
+                }
+            }
+            Err(e) => entry.error = Some(e.to_string()),
+        }
+        return entry;
+    }
     let before = fallback_counts();
     let count = count_dispatches(device);
     let inputs = Inputs {
@@ -444,6 +501,21 @@ pub fn table(entries: &[Entry]) -> String {
         ));
     }
     out
+}
+
+/// Recomputes each entry's `off` flag against updated per-case tolerances without re-running the sweep.
+pub fn apply_tolerances(mut entries: Vec<Entry>, cases: &[Case]) -> Vec<Entry> {
+    for entry in &mut entries {
+        if entry.error.is_some() {
+            continue;
+        }
+        if let (Some(dtype), Some(err)) = (entry.dtype, entry.measured)
+            && let Some(case) = cases.iter().find(|c| c.name == entry.case)
+        {
+            entry.off = (err > case.tolerance_for(dtype) || err.is_nan()).then_some(err);
+        }
+    }
+    entries
 }
 
 /// Prints the table, then compares the gaps with the list at `path` (or writes it there with [`UPDATE_ENV`] set),
