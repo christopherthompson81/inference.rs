@@ -143,6 +143,8 @@ impl GlmMoeDsaConfig {
             index_topk: self.index_topk,
             qk_rope_head_dim: self.qk_rope_head_dim,
             interleaved_rope: true,
+            index_kpool: 0,
+            index_kpool_always_select_tail: false,
         }
     }
 

@@ -16,7 +16,7 @@ pub use cache::GdnLayerCache;
 pub use config::{
     GDN_V_HEAD_LAYOUT_CONFIG_KEY, GdnConfig, GdnOutputGate, GdnStateDType, GdnVHeadLayout,
 };
-pub use kda::{KdaConfig, KimiDeltaAttention};
+pub use kda::{KdaConfig, KdaReplayInputs, KimiDeltaAttention};
 pub use layer::GdnForwardContext;
 pub use layer::{
     GatedDeltaNet, GdnForwardStash, GdnSpeculativeStash, GdnTransitionCommitConfig,

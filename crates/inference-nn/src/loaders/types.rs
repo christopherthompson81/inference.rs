@@ -190,6 +190,12 @@ macro_rules! normal_loader_table {
                 model_type: "glm_moe_dsa",
                 loader: GlmMoeDsaLoader, feature: "models-other",
             },
+            Glm5Next {
+                cli: "glm5_next",
+                hf: "Glm5NextForConditionalGeneration",
+                model_type: "glm5_next",
+                loader: Glm5NextLoader, feature: "models-other",
+            },
             Qwen3Moe { cli: "qwen3moe", hf: "Qwen3MoeForCausalLM", model_type: "qwen3_moe", loader: Qwen3MoELoader, feature: "models-qwen" },
             SmolLm3 { cli: "smollm3", hf: "SmolLM3ForCausalLM", model_type: "smollm3", loader: SmolLm3Loader, feature: "models-llama" },
             GraniteMoeHybrid {

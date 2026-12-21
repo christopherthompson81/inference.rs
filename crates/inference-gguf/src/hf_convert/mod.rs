@@ -674,6 +674,9 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "GlmMoeDsaForCausalLM" | "Glm5vForConditionalGeneration" => {
             Some(Architecture::Deepseek(deepseek::DeepseekFamily::GlmDsa))
         }
+        "Glm5NextForCausalLM" | "Glm5NextForConditionalGeneration" => {
+            Some(Architecture::Deepseek(deepseek::DeepseekFamily::Glm5Next))
+        }
         "KimiLinearModel" | "KimiLinearForCausalLM" => {
             Some(Architecture::Deepseek(deepseek::DeepseekFamily::KimiLinear))
         }
@@ -779,6 +782,9 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         Some("inkling2" | "inkling2_text") => Some(Architecture::Inkling2 { looped: false }),
         Some("deepseek_v4") => Some(Architecture::DeepseekV4),
         Some("kimi_k3") => Some(Architecture::Deepseek(deepseek::DeepseekFamily::KimiK3)),
+        Some("glm5_next" | "glm5_next_text") => {
+            Some(Architecture::Deepseek(deepseek::DeepseekFamily::Glm5Next))
+        }
         _ => None,
     })
 }

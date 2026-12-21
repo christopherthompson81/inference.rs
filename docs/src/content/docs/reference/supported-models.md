@@ -47,6 +47,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Glm4MoeLiteForCausalLM` | GLM-4.7-Flash | <details><summary><code>zai-org/GLM-4.7-Flash</code></summary><code>inference run -m zai-org/GLM-4.7-Flash</code></details> |
 | `Glm4MoeForCausalLM` | GLM-4.7 | <details><summary><code>zai-org/GLM-4.7</code></summary><code>inference run -m zai-org/GLM-4.7</code></details> |
 | `GlmMoeDsaForCausalLM` | GLM-5 | <details><summary><code>zai-org/GLM-5</code> (GLM-5), <code>zai-org/GLM-5.3</code> (GLM-5.3)</summary><code>inference run -m zai-org/GLM-5</code><br><code>inference run -m zai-org/GLM-5.3</code></details> |
+| `Glm5NextForConditionalGeneration` | GLM-5.3-Flash | <details><summary><code>zai-org/GLM-5.3-Flash</code></summary><code>inference run -m zai-org/GLM-5.3-Flash</code></details> |
 | `Qwen3MoeForCausalLM` | Qwen3 MoE | <details><summary><code>Qwen/Qwen3-30B-A3B</code></summary><code>inference run -m Qwen/Qwen3-30B-A3B</code></details> |
 | `SmolLM3ForCausalLM` | SmolLM3 | <details><summary><code>HuggingFaceTB/SmolLM3-3B</code></summary><code>inference run -m HuggingFaceTB/SmolLM3-3B</code></details> |
 | `GraniteMoeHybridForCausalLM` | Granite 4.0 | <details><summary><code>ibm-granite/granite-4.0-micro</code></summary><code>inference run -m ibm-granite/granite-4.0-micro</code></details> |

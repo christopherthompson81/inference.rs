@@ -169,6 +169,8 @@ impl DeepSeekConfig {
             index_topk: self.index_topk.unwrap_or(DEFAULT_V32_INDEX_TOPK),
             qk_rope_head_dim: self.qk_rope_head_dim,
             interleaved_rope: false,
+            index_kpool: 0,
+            index_kpool_always_select_tail: false,
         })
     }
 

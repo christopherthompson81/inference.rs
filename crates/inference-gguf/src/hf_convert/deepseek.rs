@@ -249,6 +249,7 @@ pub(super) enum DeepseekFamily {
     DeepSeek2Ocr,
     Glm4MoeLite,
     GlmDsa,
+    Glm5Next,
     KimiLinear,
     KimiK3,
     HunYuanDense,
@@ -262,6 +263,7 @@ impl DeepseekFamily {
             Self::DeepSeek32 => "deepseek32",
             Self::DeepSeek2Ocr => "deepseek2-ocr",
             Self::GlmDsa => "glm-dsa",
+            Self::Glm5Next => "glm5-next",
             Self::KimiLinear => "kimi-linear",
             Self::KimiK3 => "kimi-k3",
             Self::HunYuanDense => "hunyuan-dense",
@@ -304,10 +306,11 @@ pub(super) fn convert(
             | DeepseekFamily::DeepSeek32
             | DeepseekFamily::Glm4MoeLite
             | DeepseekFamily::GlmDsa
+            | DeepseekFamily::Glm5Next
     ) && let Json::Object(map) = &mut config
     {
         map.insert("num_key_value_heads".to_string(), Json::from(1));
-        let default_eps = if matches!(family, DeepseekFamily::GlmDsa) {
+        let default_eps = if matches!(family, DeepseekFamily::GlmDsa | DeepseekFamily::Glm5Next) {
             1e-5
         } else {
             1e-6
@@ -316,13 +319,19 @@ pub(super) fn convert(
             .or_insert_with(|| Json::from(default_eps));
         if matches!(
             family,
-            DeepseekFamily::DeepSeek32 | DeepseekFamily::Glm4MoeLite | DeepseekFamily::GlmDsa
+            DeepseekFamily::DeepSeek32
+                | DeepseekFamily::Glm4MoeLite
+                | DeepseekFamily::GlmDsa
+                | DeepseekFamily::Glm5Next
         ) || model_type == "deepseek_v3"
         {
             map.entry("norm_topk_prob".to_string())
                 .or_insert_with(|| Json::from(true));
         }
-        if matches!(family, DeepseekFamily::DeepSeek32 | DeepseekFamily::GlmDsa) {
+        if matches!(
+            family,
+            DeepseekFamily::DeepSeek32 | DeepseekFamily::GlmDsa | DeepseekFamily::Glm5Next
+        ) {
             map.entry("scoring_func".to_string())
                 .or_insert_with(|| Json::from("sigmoid"));
         }
@@ -359,6 +368,7 @@ pub(super) fn convert(
     let defaults = match family {
         DeepseekFamily::Glm4MoeLite => GLM4_MOE_LITE_DEFAULTS,
         DeepseekFamily::GlmDsa => GLM_DSA_DEFAULTS,
+        DeepseekFamily::Glm5Next => NO_DEFAULTS,
         DeepseekFamily::DeepSeek32 => DEEPSEEK_V32_DEFAULTS,
         DeepseekFamily::DeepSeek2 => match model_type.as_str() {
             "deepseek_v3" => DEEPSEEK_V3_DEFAULTS,
@@ -378,6 +388,7 @@ pub(super) fn convert(
             | DeepseekFamily::DeepSeek2Ocr
             | DeepseekFamily::Glm4MoeLite
             | DeepseekFamily::GlmDsa
+            | DeepseekFamily::Glm5Next
             | DeepseekFamily::KimiLinear
     ) && hp
         .find_count(&["num_key_value_heads", "n_kv_heads"])?
@@ -391,7 +402,7 @@ pub(super) fn convert(
         .find_count(&["n_layers", "num_hidden_layers", "n_layer", "num_layers"])?
         .context("config has no layer count")?;
     let n_nextn = match family {
-        DeepseekFamily::Glm4MoeLite | DeepseekFamily::GlmDsa => {
+        DeepseekFamily::Glm4MoeLite | DeepseekFamily::GlmDsa | DeepseekFamily::Glm5Next => {
             hp.find_count(&["num_nextn_predict_layers"])?.unwrap_or(0)
         }
         _ => 0,
@@ -495,6 +506,142 @@ pub(super) fn convert(
             if matches!(family, DeepseekFamily::Glm4MoeLite | DeepseekFamily::GlmDsa) && n_nextn > 0
             {
                 w.u32(key("nextn_predict_layers"), n_nextn)?;
+            }
+        }
+        DeepseekFamily::Glm5Next => {
+            let layer_types = hp.get("layer_types").and_then(|v| v.as_array().cloned());
+            let full_layers: Vec<usize> = hp
+                .get("linear_attn_config")
+                .and_then(|v| v.get("full_attn_layers").cloned())
+                .and_then(|v| v.as_array().cloned())
+                .map(|arr| arr.iter().filter_map(count).collect())
+                .unwrap_or_default();
+            let mut n_kv_heads = Vec::with_capacity(block_count);
+            for il in 0..orig_blocks {
+                let is_linear = match layer_types.as_ref().and_then(|v| v.get(il)) {
+                    Some(t) => t.as_str() == Some("linear_attention"),
+                    None => !full_layers.contains(&il),
+                };
+                n_kv_heads.push(usize::from(!is_linear));
+            }
+            n_kv_heads.resize(block_count, 1);
+            w.i32_array(key("attention.head_count_kv"), &n_kv_heads)?;
+            w.u32(key("vocab_size"), hp.count("vocab_size")?)?;
+            w.f32(key("attention.layer_norm_epsilon"), 1e-6);
+            if n_nextn > 0 {
+                w.u32(key("nextn_predict_layers"), n_nextn)?;
+            }
+
+            let lac = hp.get("linear_attn_config");
+            let conv_kernel = lac
+                .as_ref()
+                .and_then(|v| v.get("short_conv_kernel_size"))
+                .and_then(count)
+                .or_else(|| hp.get("linear_conv_kernel_dim").and_then(|v| count(&v)))
+                .context("glm5_next config missing short_conv_kernel_size")?;
+            let kda_hd = lac
+                .as_ref()
+                .and_then(|v| v.get("head_dim"))
+                .and_then(count)
+                .or_else(|| hp.get("linear_head_dim").and_then(|v| count(&v)))
+                .context("glm5_next config missing KDA head_dim")?;
+            w.u32(key("ssm.conv_kernel"), conv_kernel)?;
+            w.u32(key("kda.head_dim"), kda_hd)?;
+            if let Some(lb) = lac
+                .as_ref()
+                .and_then(|v| v.get("gate_lower_bound"))
+                .and_then(Json::as_f64)
+                .or_else(|| hp.float(&["linear_lower_bound"]))
+            {
+                w.f32(key("kda.gate_lower_bound"), lb);
+            }
+
+            let kv_lora = hp.count("kv_lora_rank")?;
+            let qk_nope = hp.count("qk_nope_head_dim")?;
+            let qk_rope = hp.find_count(&["qk_rope_head_dim"])?.unwrap_or(0);
+            let v_dim = hp.count("v_head_dim")?;
+            w.u32(key("attention.q_lora_rank"), hp.count("q_lora_rank")?)?;
+            w.u32(key("attention.kv_lora_rank"), kv_lora)?;
+            w.u32(key("rope.dimension_count"), qk_rope)?;
+            w.u32(key("attention.key_length"), kv_lora + qk_rope)?;
+            w.u32(key("attention.value_length"), kv_lora)?;
+            w.u32(key("attention.key_length_mla"), qk_nope + qk_rope)?;
+            w.u32(key("attention.value_length_mla"), v_dim)?;
+
+            w.u32(
+                key("attention.indexer.head_count"),
+                hp.count("index_n_heads")?,
+            )?;
+            w.u32(
+                key("attention.indexer.key_length"),
+                hp.count("index_head_dim")?,
+            )?;
+            w.u32(key("attention.indexer.top_k"), hp.count("index_topk")?)?;
+            w.u32(
+                key("attention.indexer.kpool"),
+                hp.find_count(&["index_kpool"])?.unwrap_or(4),
+            )?;
+            w.bool(
+                key("attention.indexer.kpool_select_tail"),
+                hp.get("index_kpool_always_select_tail")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            );
+            if let Some(types) = hp.get("indexer_types").and_then(|v| v.as_array().cloned()) {
+                let full_flags: Vec<bool> =
+                    types.iter().map(|t| t.as_str() == Some("full")).collect();
+                w.bool_array(key("attention.indexer.types"), &full_flags);
+            }
+
+            w.u32(
+                key("hyper_connection.count"),
+                hp.find_count(&["hc_mult"])?.unwrap_or(4),
+            )?;
+            w.u32(
+                key("hyper_connection.sinkhorn_iterations"),
+                hp.find_count(&["hc_sinkhorn_iters"])?.unwrap_or(20),
+            )?;
+            w.f32(
+                key("hyper_connection.epsilon"),
+                hp.float(&["hc_eps"]).unwrap_or(1e-6),
+            );
+
+            w.u32(
+                key("leading_dense_block_count"),
+                hp.find_count(&["first_k_dense_replace"])?.unwrap_or(0),
+            )?;
+            w.u32(
+                key("expert_feed_forward_length"),
+                hp.count("moe_intermediate_size")?,
+            )?;
+            w.u32(
+                key("expert_shared_count"),
+                hp.find_count(&["n_shared_experts"])?.unwrap_or(1),
+            )?;
+            w.f32(
+                key("expert_weights_scale"),
+                hp.float(&["routed_scaling_factor"]).unwrap_or(2.5),
+            );
+            w.bool(
+                key("expert_weights_norm"),
+                hp.get("norm_topk_prob")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            );
+            let gating: usize = match hp
+                .get("scoring_func")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .as_deref()
+            {
+                Some("softmax") => 1,
+                _ => 2,
+            };
+            w.u32(key("expert_gating_func"), gating)?;
+            if let Some(limit) = hp.float(&["swiglu_limit"]) {
+                #[allow(clippy::cast_possible_truncation)]
+                let limits = vec![limit as f32; block_count];
+                w.f32_array(key("swiglu_clamp_exp"), &limits);
+                w.f32_array(key("swiglu_clamp_shexp"), &limits);
             }
         }
         DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3 => {
@@ -664,7 +811,7 @@ pub(super) fn convert(
 
     let vocab_size = hp.find_count(&["vocab_size"])?;
     match family {
-        DeepseekFamily::Glm4MoeLite | DeepseekFamily::GlmDsa => {
+        DeepseekFamily::Glm4MoeLite | DeepseekFamily::GlmDsa | DeepseekFamily::Glm5Next => {
             vocab::write_glm_vocab(
                 &checkpoint.dir,
                 vocab_size,
@@ -742,7 +889,8 @@ fn tensors(
         | DeepseekFamily::DeepSeek32
         | DeepseekFamily::DeepSeek2Ocr
         | DeepseekFamily::Glm4MoeLite
-        | DeepseekFamily::GlmDsa => hp.find_count(&["n_routed_experts"])?,
+        | DeepseekFamily::GlmDsa
+        | DeepseekFamily::Glm5Next => hp.find_count(&["n_routed_experts"])?,
         DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3 | DeepseekFamily::HunYuanMoe => {
             hp.find_count(&["num_local_experts", "num_experts"])?
         }
@@ -872,6 +1020,7 @@ fn tensors(
                     | DeepseekFamily::DeepSeek2Ocr
                     | DeepseekFamily::Glm4MoeLite
                     | DeepseekFamily::GlmDsa
+                    | DeepseekFamily::Glm5Next
                     | DeepseekFamily::KimiLinear
                     | DeepseekFamily::KimiK3
             ) && suffix.ends_with("kv_b_proj.weight")
@@ -927,6 +1076,7 @@ fn tensors(
                     | DeepseekFamily::DeepSeek2Ocr
                     | DeepseekFamily::Glm4MoeLite
                     | DeepseekFamily::GlmDsa
+                    | DeepseekFamily::Glm5Next
             ) && matches!(
                 suffix,
                 "mlp.experts.gate_up_proj" | "mlp.experts.gate_up_proj.weight"
@@ -962,6 +1112,7 @@ fn tensors(
                     | DeepseekFamily::DeepSeek2Ocr
                     | DeepseekFamily::Glm4MoeLite
                     | DeepseekFamily::GlmDsa
+                    | DeepseekFamily::Glm5Next
             ) && matches!(
                 suffix,
                 "mlp.experts.down_proj" | "mlp.experts.down_proj.weight"
@@ -984,6 +1135,7 @@ fn tensors(
                 | DeepseekFamily::DeepSeek2Ocr
                 | DeepseekFamily::Glm4MoeLite
                 | DeepseekFamily::GlmDsa
+                | DeepseekFamily::Glm5Next
                 | DeepseekFamily::HunYuanMoe
                     if suffix.starts_with("mlp.experts.") =>
                 {
@@ -1046,9 +1198,49 @@ fn tensors(
                 continue;
             }
 
+            if matches!(family, DeepseekFamily::Glm5Next) {
+                let mapped = match suffix {
+                    "hc_attn_fn" | "hc_attn_fn.weight" => Some(("hc_attn_fn.weight", true)),
+                    "hc_attn_base" | "hc_attn_base.weight" => Some(("hc_attn_base.weight", true)),
+                    "hc_attn_scale" | "hc_attn_scale.weight" => {
+                        Some(("hc_attn_scale.weight", true))
+                    }
+                    "hc_ffn_fn" | "hc_ffn_fn.weight" => Some(("hc_ffn_fn.weight", true)),
+                    "hc_ffn_base" | "hc_ffn_base.weight" => Some(("hc_ffn_base.weight", true)),
+                    "hc_ffn_scale" | "hc_ffn_scale.weight" => Some(("hc_ffn_scale.weight", true)),
+                    "self_attn.indexer.k_norm.weight" => Some(("indexer.k_norm.weight", false)),
+                    "self_attn.indexer.k_norm.bias" => Some(("indexer.k_norm.bias", false)),
+                    "self_attn.indexer.weights_proj.weight" => Some(("indexer.proj.weight", false)),
+                    "self_attn.indexer.wk.weight" => Some(("indexer.attn_k.weight", false)),
+                    "self_attn.indexer.wq_b.weight" => Some(("indexer.attn_q_b.weight", false)),
+                    "self_attn.indexer.index_kpool_compress_gate"
+                    | "self_attn.indexer.index_kpool_compress_gate.weight" => {
+                        Some(("indexer_compressor_gate.weight", true))
+                    }
+                    "self_attn.indexer.index_kpool_compress_ape"
+                    | "self_attn.indexer.index_kpool_compress_ape.weight" => {
+                        Some(("indexer_compressor_ape.weight", true))
+                    }
+                    _ => None,
+                };
+                if let Some((gguf, role_f32)) = mapped {
+                    out.push(Emitted {
+                        name: format!("blk.{bid}.{gguf}"),
+                        parts: vec![Part::plain(source)],
+                        concat_axis1: false,
+                        op: ValueOp::None,
+                        shape: checkpoint.shape(source)?.to_vec(),
+                        role_f32,
+                    });
+                    continue;
+                }
+            }
+
             let mut eff_suffix = suffix.to_string();
-            if matches!(family, DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3)
-                && eff_suffix.ends_with(".dt_bias")
+            if matches!(
+                family,
+                DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3 | DeepseekFamily::Glm5Next
+            ) && eff_suffix.ends_with(".dt_bias")
             {
                 eff_suffix = eff_suffix.replace(".dt_bias", ".dt_proj.bias");
             }
@@ -1062,17 +1254,18 @@ fn tensors(
                 })?;
 
             let mut shape = checkpoint.shape(source)?.to_vec();
-            if matches!(family, DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3)
-                && matches!(
-                    suffix,
-                    "self_attn.q_conv1d.weight"
-                        | "self_attn.k_conv1d.weight"
-                        | "self_attn.v_conv1d.weight"
-                        | "attention.q_conv1d.weight"
-                        | "attention.k_conv1d.weight"
-                        | "attention.v_conv1d.weight"
-                )
-            {
+            if matches!(
+                family,
+                DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3 | DeepseekFamily::Glm5Next
+            ) && matches!(
+                suffix,
+                "self_attn.q_conv1d.weight"
+                    | "self_attn.k_conv1d.weight"
+                    | "self_attn.v_conv1d.weight"
+                    | "attention.q_conv1d.weight"
+                    | "attention.k_conv1d.weight"
+                    | "attention.v_conv1d.weight"
+            ) {
                 if shape.len() == 2 {
                     shape = vec![1, shape[0], 1, shape[1]];
                 } else if shape.len() == 3 {
@@ -1084,8 +1277,10 @@ fn tensors(
             } else {
                 ValueOp::None
             };
-            let role = gguf.strip_suffix(".weight").unwrap_or_default();
-            let role_f32 = F32_ROLES.contains(&role);
+            let role = gguf.strip_suffix(".weight").unwrap_or(gguf);
+            let role_f32 = F32_ROLES.contains(&role)
+                || (matches!(family, DeepseekFamily::Glm5Next)
+                    && matches!(role, "ssm_a" | "ssm_dt.bias" | "exp_probs_b.bias"));
             out.push(Emitted {
                 name: format!("blk.{bid}.{gguf}"),
                 parts: vec![Part::plain(source)],

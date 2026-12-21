@@ -51,6 +51,9 @@ pub fn build_normal_bindings(
     if matches!(loader, NormalLoaderType::KimiK3) {
         return kimi_k3_bindings(archive, architecture);
     }
+    if matches!(loader, NormalLoaderType::Glm5Next) {
+        return glm5_next_bindings(archive, architecture);
+    }
     if matches!(loader, NormalLoaderType::DeepSeekV4) {
         return deepseek4_bindings(archive, architecture);
     }
@@ -822,6 +825,173 @@ fn kimi_k3_bindings(
             _ => continue,
         };
         bindings.insert(target, GgufTensorBinding::tensor(name));
+    }
+    Ok(bindings)
+}
+
+const GLM5_NEXT_ROOT: [(&str, &str); 3] = [
+    ("token_embd.weight", "model.embed_tokens.weight"),
+    ("output_norm.weight", "model.norm.weight"),
+    ("output.weight", "lm_head.weight"),
+];
+
+const GLM5_NEXT_BLOCK_ROLES: [(&str, &str); 37] = [
+    ("attn_norm.weight", "input_layernorm.weight"),
+    ("ffn_norm.weight", "post_attention_layernorm.weight"),
+    ("attn_q.weight", "self_attn.q_proj.weight"),
+    ("attn_k.weight", "self_attn.k_proj.weight"),
+    ("attn_v.weight", "self_attn.v_proj.weight"),
+    ("attn_output.weight", "self_attn.o_proj.weight"),
+    ("attn_q_a.weight", "self_attn.q_a_proj.weight"),
+    ("attn_q_a_norm.weight", "self_attn.q_a_layernorm.weight"),
+    ("attn_q_b.weight", "self_attn.q_b_proj.weight"),
+    (
+        "attn_kv_a_mqa.weight",
+        "self_attn.kv_a_proj_with_mqa.weight",
+    ),
+    ("attn_kv_a_norm.weight", "self_attn.kv_a_layernorm.weight"),
+    ("indexer.k_norm.weight", "self_attn.indexer.k_norm.weight"),
+    ("indexer.k_norm.bias", "self_attn.indexer.k_norm.bias"),
+    (
+        "indexer.proj.weight",
+        "self_attn.indexer.weights_proj.weight",
+    ),
+    ("indexer.attn_k.weight", "self_attn.indexer.wk.weight"),
+    ("indexer.attn_q_b.weight", "self_attn.indexer.wq_b.weight"),
+    ("indexer_k_norm.weight", "self_attn.indexer.k_norm.weight"),
+    ("indexer_k_norm.bias", "self_attn.indexer.k_norm.bias"),
+    (
+        "indexer_proj.weight",
+        "self_attn.indexer.weights_proj.weight",
+    ),
+    ("indexer_attn_k.weight", "self_attn.indexer.wk.weight"),
+    ("indexer_attn_q_b.weight", "self_attn.indexer.wq_b.weight"),
+    (
+        "indexer_compressor_gate.weight",
+        "self_attn.indexer.index_kpool_compress_gate.weight",
+    ),
+    (
+        "indexer_compressor_ape.weight",
+        "self_attn.indexer.index_kpool_compress_ape.weight",
+    ),
+    ("ffn_gate.weight", "mlp.gate_proj.weight"),
+    ("ffn_up.weight", "mlp.up_proj.weight"),
+    ("ffn_down.weight", "mlp.down_proj.weight"),
+    ("ffn_gate_inp.weight", "mlp.gate.weight"),
+    ("exp_probs_b.bias", "mlp.gate.e_score_correction_bias"),
+    ("ffn_exp_probs_b.bias", "mlp.gate.e_score_correction_bias"),
+    ("ffn_gate_exps.weight", "mlp.experts.gate_proj.weight"),
+    ("ffn_up_exps.weight", "mlp.experts.up_proj.weight"),
+    ("ffn_down_exps.weight", "mlp.experts.down_proj.weight"),
+    (
+        "ffn_gate_shexp.weight",
+        "mlp.shared_experts.gate_proj.weight",
+    ),
+    ("ffn_up_shexp.weight", "mlp.shared_experts.up_proj.weight"),
+    (
+        "ffn_down_shexp.weight",
+        "mlp.shared_experts.down_proj.weight",
+    ),
+    ("ssm_dt.bias", "self_attn.dt_bias"),
+    ("ssm_norm.weight", "self_attn.o_norm.weight"),
+];
+
+const GLM5_NEXT_HC_ROLES: [&str; 6] = [
+    "hc_attn_fn.weight",
+    "hc_attn_base.weight",
+    "hc_attn_scale.weight",
+    "hc_ffn_fn.weight",
+    "hc_ffn_base.weight",
+    "hc_ffn_scale.weight",
+];
+
+fn glm5_next_bindings(
+    archive: &GgufArchive,
+    architecture: CanonicalGgufArchitecture,
+) -> Result<GgufBindingMap> {
+    let block_count = native_block_count(archive, architecture)?;
+    let kernel_key = format!("{}.ssm.conv_kernel", architecture.as_str());
+    let kernel = metadata_usize(archive, &kernel_key)?;
+    let mut bindings = GgufBindingMap::new();
+    for (source, target) in GLM5_NEXT_ROOT {
+        if archive.tensors().contains_key(source) {
+            bindings.insert(target.to_string(), GgufTensorBinding::tensor(source));
+        }
+    }
+    let mut split_layers = std::collections::BTreeSet::new();
+    for name in archive.tensors().keys() {
+        let Some(rest) = name.strip_prefix("blk.") else {
+            continue;
+        };
+        let Some((layer_str, suffix)) = rest.split_once('.') else {
+            continue;
+        };
+        let Ok(layer) = layer_str.parse::<usize>() else {
+            continue;
+        };
+        if layer > block_count {
+            continue;
+        }
+        if suffix == "attn_k_b.weight" || suffix == "attn_v_b.weight" {
+            split_layers.insert(layer);
+            continue;
+        }
+        if layer == block_count
+            && let Some((_, target)) = GLM_DSA_NEXTN_TENSORS
+                .iter()
+                .find(|(source, _)| *source == suffix)
+        {
+            bindings.insert(
+                format!("model.layers.{layer}.{target}"),
+                GgufTensorBinding::tensor(name),
+            );
+            continue;
+        }
+        if layer < block_count && GLM5_NEXT_HC_ROLES.contains(&suffix) {
+            bindings.insert(
+                format!("model.layers.{layer}.{suffix}"),
+                GgufTensorBinding::tensor(name),
+            );
+            continue;
+        }
+        if let Some((_, target)) = GLM5_NEXT_BLOCK_ROLES
+            .iter()
+            .find(|(source, _)| *source == suffix)
+        {
+            bindings.insert(
+                format!("model.layers.{layer}.{target}"),
+                GgufTensorBinding::tensor(name),
+            );
+            continue;
+        }
+        if layer < block_count
+            && let Some((_, role, role_suffix)) = parse_block_tensor(name)
+        {
+            let a = format!("model.layers.{layer}.self_attn");
+            let tensor = || GgufTensorBinding::tensor(name);
+            let (target, binding) = match role {
+                "ssm_conv1d_q" | "ssm_conv1d_k" | "ssm_conv1d_v" => {
+                    let width =
+                        archive.tensor_info(name)?.shape().iter().product::<usize>() / kernel;
+                    let which = &role[role.len() - 1..];
+                    (
+                        format!("{a}.{which}_conv1d.weight"),
+                        tensor().reshape(vec![width, 1, kernel]),
+                    )
+                }
+                "ssm_a" => (format!("{a}.A_log"), tensor().affine(-1.0, 0.0).log()),
+                role => {
+                    let Some((_, module)) = KIMI_KDA_ROLES.iter().find(|(r, _)| *r == role) else {
+                        continue;
+                    };
+                    (format!("{a}.{module}.{role_suffix}"), tensor())
+                }
+            };
+            bindings.insert(target, binding);
+        }
+    }
+    for layer in split_layers {
+        bind_deepseek_kv_b(archive, layer, &mut bindings)?;
     }
     Ok(bindings)
 }
@@ -2093,5 +2263,102 @@ mod tests {
             bindings.get("model.layers.2.mlp.gate.e_score_correction_bias"),
             Some(&GgufTensorBinding::tensor("blk.2.exp_probs_b.bias"))
         );
+    }
+
+    #[test]
+    fn glm5_next_bindings_cover_kda_mhc_kpool_and_nextn() {
+        use inference_tensor::quantized::{GgmlDType, QTensor, gguf_file};
+        use std::io::Write;
+
+        let make_tensor = |shape: Vec<usize>| -> QTensor {
+            let t =
+                inference_tensor::Tensor::zeros(shape, DType::F32, &inference_tensor::Device::Cpu)
+                    .unwrap();
+            QTensor::quantize(&t, GgmlDType::F32).unwrap()
+        };
+        let specs: Vec<(&str, Vec<usize>)> = vec![
+            ("token_embd.weight", vec![16, 8]),
+            ("output_norm.weight", vec![8]),
+            ("output.weight", vec![16, 8]),
+            ("blk.0.attn_norm.weight", vec![8]),
+            ("blk.0.ffn_norm.weight", vec![8]),
+            ("blk.0.hc_attn_fn.weight", vec![32, 24]),
+            ("blk.0.hc_attn_base.weight", vec![24]),
+            ("blk.0.hc_attn_scale.weight", vec![3]),
+            ("blk.0.hc_ffn_fn.weight", vec![32, 24]),
+            ("blk.0.hc_ffn_base.weight", vec![24]),
+            ("blk.0.hc_ffn_scale.weight", vec![3]),
+            ("blk.0.ssm_conv1d_q.weight", vec![1, 8, 1, 2]),
+            ("blk.0.ssm_conv1d_k.weight", vec![1, 8, 1, 2]),
+            ("blk.0.ssm_conv1d_v.weight", vec![1, 8, 1, 2]),
+            ("blk.0.ssm_f_a.weight", vec![8, 4]),
+            ("blk.0.ssm_f_b.weight", vec![4, 8]),
+            ("blk.0.ssm_g_a.weight", vec![8, 4]),
+            ("blk.0.ssm_g_b.weight", vec![4, 8]),
+            ("blk.0.ssm_beta.weight", vec![8, 2]),
+            ("blk.0.ssm_norm.weight", vec![4]),
+            ("blk.0.ssm_dt.bias", vec![8]),
+            ("blk.0.ssm_a", vec![2]),
+            ("blk.1.attn_q_a.weight", vec![8, 4]),
+            ("blk.1.attn_k_b.weight", vec![2, 4, 4]),
+            ("blk.1.attn_v_b.weight", vec![2, 4, 4]),
+            ("blk.1.indexer.k_norm.weight", vec![4]),
+            ("blk.1.indexer.k_norm.bias", vec![4]),
+            ("blk.1.indexer.proj.weight", vec![8, 2]),
+            ("blk.1.indexer.attn_k.weight", vec![8, 4]),
+            ("blk.1.indexer.attn_q_b.weight", vec![4, 8]),
+            ("blk.1.indexer_compressor_gate.weight", vec![8, 4]),
+            ("blk.1.indexer_compressor_ape.weight", vec![4, 2]),
+            ("blk.2.nextn.eh_proj.weight", vec![16, 8]),
+            ("blk.2.nextn.enorm.weight", vec![8]),
+            ("blk.2.nextn.hnorm.weight", vec![8]),
+            ("blk.2.nextn.shared_head_norm.weight", vec![8]),
+            ("blk.2.attn_k_b.weight", vec![2, 4, 4]),
+            ("blk.2.attn_v_b.weight", vec![2, 4, 4]),
+        ];
+        let owned: Vec<(&str, QTensor)> = specs
+            .iter()
+            .map(|(name, shape)| (*name, make_tensor(shape.clone())))
+            .collect();
+        let tensor_refs: Vec<(&str, &QTensor)> =
+            owned.iter().map(|(name, qt)| (*name, qt)).collect();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let arch = Value::String("glm5-next".to_string());
+        let block_count = Value::U32(3);
+        let nextn = Value::U32(1);
+        let kernel = Value::U32(2);
+        gguf_file::write(
+            file.as_file_mut(),
+            &[
+                ("general.architecture", &arch),
+                ("glm5-next.block_count", &block_count),
+                ("glm5-next.nextn_predict_layers", &nextn),
+                ("glm5-next.ssm.conv_kernel", &kernel),
+            ],
+            &tensor_refs,
+        )
+        .unwrap();
+        file.as_file_mut().flush().unwrap();
+        let archive = GgufArchive::open_file(file.path()).unwrap();
+        let bindings = glm5_next_bindings(&archive, CanonicalGgufArchitecture::Glm5Next).unwrap();
+        for expected in [
+            "model.embed_tokens.weight",
+            "model.layers.0.hc_attn_fn.weight",
+            "model.layers.0.self_attn.q_conv1d.weight",
+            "model.layers.0.self_attn.A_log",
+            "model.layers.0.self_attn.dt_bias",
+            "model.layers.0.self_attn.g_a_proj.weight",
+            "model.layers.1.self_attn.k_b_proj.weight",
+            "model.layers.1.self_attn.v_b_proj.weight",
+            "model.layers.1.self_attn.indexer.k_norm.weight",
+            "model.layers.1.self_attn.indexer.weights_proj.weight",
+            "model.layers.1.self_attn.indexer.index_kpool_compress_gate.weight",
+            "model.layers.1.self_attn.indexer.index_kpool_compress_ape.weight",
+            "model.layers.2.eh_proj.weight",
+            "model.layers.2.self_attn.k_b_proj.weight",
+            "model.layers.2.self_attn.v_b_proj.weight",
+        ] {
+            assert!(bindings.get(expected).is_some(), "missing {expected}");
+        }
     }
 }

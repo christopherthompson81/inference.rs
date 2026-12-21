@@ -203,6 +203,24 @@ impl HyperConnection {
         let mixed = comb_t.matmul(&res_flat)?.reshape((b, s, hc, d))?;
         expanded + mixed
     }
+
+    /// Exports the mHC parameters as ISQ residuals under `flat_prefix` (or nested `fn`/`base`/`scale`).
+    pub fn add_residual(
+        &self,
+        uvb: &crate::utils::unvarbuilder::UnVarBuilder,
+        flat_prefix: Option<&str>,
+    ) {
+        let (fn_name, base_name, scale_name) = match flat_prefix {
+            Some(p) => (format!("{p}_fn"), format!("{p}_base"), format!("{p}_scale")),
+            None => ("fn".to_string(), "base".to_string(), "scale".to_string()),
+        };
+        match &self.fn_proj {
+            HcLinear::DenseF32(w) => uvb.add_tensor(fn_name, w.clone()),
+            HcLinear::Quant { proj, .. } => uvb.pp(fn_name).add(proj),
+        }
+        uvb.add_tensor(base_name, self.base.clone());
+        uvb.add_tensor(scale_name, self.scale.clone());
+    }
 }
 
 /// Final mHC collapse head before the output RMSNorm and LM head.
