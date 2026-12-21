@@ -2676,6 +2676,8 @@ pub enum Activation {
     SoftcapSilu(f64, f64),
     /// A GLU's `silu(min(a, limit)) * clamp(b, -limit, limit)` over its gate `a` and up `b`: needs both halves.
     ClampedSilu(f64),
+    /// OpenAI-style SwiGLU `(clamp(b, -limit, limit) + 1) * g * sigmoid(g * alpha)` with `g = min(a, limit)`.
+    SwigluOai(f64, f64),
 }
 
 impl Module for Activation {
@@ -2699,7 +2701,7 @@ impl Module for Activation {
             }
             Self::GeluPytorchTanh => xs.gelu(),
             Self::QuickGelu => xs * inference_tensor::nn::ops::sigmoid(&(xs * 1.702f64)?),
-            Self::SoftcapSilu(..) | Self::ClampedSilu(..) => {
+            Self::SoftcapSilu(..) | Self::ClampedSilu(..) | Self::SwigluOai(..) => {
                 inference_tensor::bail!("this GLU activation needs its up half")
             }
         }
@@ -2725,7 +2727,10 @@ impl TryInto<inference_tensor::nn::Activation> for Activation {
             Self::Elu(x) => Ok(inference_tensor::nn::Activation::Elu(x)),
             Self::LeakyRelu(x) => Ok(inference_tensor::nn::Activation::LeakyRelu(x)),
             Self::GeluPytorchTanh => Ok(inference_tensor::nn::Activation::GeluPytorchTanh),
-            Self::QuickGelu | Self::SoftcapSilu(..) | Self::ClampedSilu(..) => {
+            Self::QuickGelu
+            | Self::SoftcapSilu(..)
+            | Self::ClampedSilu(..)
+            | Self::SwigluOai(..) => {
                 inference_tensor::bail!("No mapping to inference_tensor::nn for {self:?}")
             }
         }

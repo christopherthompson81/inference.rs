@@ -43,7 +43,7 @@ const ROOT_TENSORS: [(&str, &str); 6] = [
     ("lm_head.weight", "output.weight"),
 ];
 
-const BLOCK_TENSORS: [(&str, &str); 61] = [
+const BLOCK_TENSORS: [(&str, &str); 68] = [
     ("input_layernorm.weight", "attn_norm.weight"),
     ("operator_norm.weight", "attn_norm.weight"),
     ("ffn_norm.weight", "ffn_norm.weight"),
@@ -71,6 +71,10 @@ const BLOCK_TENSORS: [(&str, &str); 61] = [
     ("self_attn.k_norm.weight", "attn_k_norm.weight"),
     ("self_attn.q_layernorm.weight", "attn_q_norm.weight"),
     ("self_attn.k_layernorm.weight", "attn_k_norm.weight"),
+    ("self_attn.index_q_proj.weight", "indexer.q_proj.weight"),
+    ("self_attn.index_k_proj.weight", "indexer.k_proj.weight"),
+    ("self_attn.index_q_norm.weight", "indexer.q_norm.weight"),
+    ("self_attn.index_k_norm.weight", "indexer.k_norm.weight"),
     ("self_attn.sinks", "attn_sinks.weight"),
     ("self_attn.sinks.weight", "attn_sinks.weight"),
     ("conv.in_proj.weight", "shortconv.in_proj.weight"),
@@ -116,6 +120,18 @@ const BLOCK_TENSORS: [(&str, &str); 61] = [
     (
         "block_sparse_moe.e_score_correction_bias",
         "exp_probs_b.bias",
+    ),
+    (
+        "block_sparse_moe.shared_experts.gate_proj.weight",
+        "ffn_gate_shexp.weight",
+    ),
+    (
+        "block_sparse_moe.shared_experts.up_proj.weight",
+        "ffn_up_shexp.weight",
+    ),
+    (
+        "block_sparse_moe.shared_experts.down_proj.weight",
+        "ffn_down_shexp.weight",
     ),
     ("eh_proj.weight", "nextn.eh_proj.weight"),
     ("embed_tokens.weight", "nextn.embed_tokens.weight"),
@@ -170,6 +186,7 @@ pub(super) enum DecoderFamily {
     ExaoneMoe,
     Minimax01,
     MinimaxM2,
+    MinimaxM3,
     GptOss,
     Glm4,
     Glm4Moe,
@@ -188,6 +205,7 @@ impl DecoderFamily {
             Self::ExaoneMoe => "exaone-moe",
             Self::Minimax01 => "minimax-01",
             Self::MinimaxM2 => "minimax-m2",
+            Self::MinimaxM3 => "minimax-m3",
             Self::GptOss => "gpt-oss",
             Self::Glm4 => "glm4",
             Self::Glm4Moe => "glm4moe",
@@ -574,6 +592,73 @@ pub(super) fn convert(
                 w.u32(key("expert_gating_func"), EXPERT_GATING_SIGMOID)?;
             }
         }
+        DecoderFamily::MinimaxM3 => {
+            w.u32(
+                key("expert_feed_forward_length"),
+                hp.count("intermediate_size")?,
+            )?;
+            let shared_cnt = hp.find_count(&["n_shared_experts"])?.unwrap_or(1);
+            w.u32(key("expert_shared_count"), shared_cnt)?;
+            let scale = hp.float(&["routed_scaling_factor"]).unwrap_or(2.0);
+            w.f32(key("expert_weights_scale"), scale);
+            w.bool(key("expert_weights_norm"), true);
+            w.u32(key("expert_gating_func"), EXPERT_GATING_SIGMOID)?;
+            let n_dense =
+                if let Some(freq) = hp.get("moe_layer_freq").and_then(|v| v.as_array().cloned()) {
+                    freq.iter().take_while(|v| count(v) == Some(0)).count()
+                } else {
+                    hp.find_count(&["leading_dense_block_count"])?.unwrap_or(0)
+                };
+            w.u32(key("leading_dense_block_count"), n_dense)?;
+            let head_dim = match hp.find_count(&["head_dim"])? {
+                Some(d) => d,
+                None => hp.count("hidden_size")? / hp.count("num_attention_heads")?,
+            };
+            let rope = normalize_rope_parameters(&hp);
+            let rotary_dim = match hp.find_count(&["rotary_dim"])? {
+                Some(d) => d,
+                None => {
+                    let partial = full_rope_params(&rope)
+                        .get("partial_rotary_factor")
+                        .and_then(Json::as_f64)
+                        .unwrap_or(1.0);
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        clippy::cast_precision_loss
+                    )]
+                    {
+                        (head_dim as f64 * partial).round() as usize
+                    }
+                }
+            };
+            w.u32(key("rope.dimension_count"), rotary_dim)?;
+            let (idx_heads, idx_dim, idx_topk, idx_blk, idx_local) =
+                if let Some(sac) = hp.get("sparse_attention_config") {
+                    (
+                        sac.get("sparse_num_index_heads")
+                            .and_then(count)
+                            .unwrap_or(4),
+                        sac.get("sparse_index_dim").and_then(count).unwrap_or(128),
+                        sac.get("sparse_topk_blocks").and_then(count).unwrap_or(16),
+                        sac.get("sparse_block_size").and_then(count).unwrap_or(128),
+                        sac.get("sparse_local_block").and_then(count).unwrap_or(1),
+                    )
+                } else {
+                    (
+                        hp.find_count(&["index_n_heads"])?.unwrap_or(4),
+                        hp.find_count(&["index_head_dim"])?.unwrap_or(128),
+                        hp.find_count(&["index_topk_blocks"])?.unwrap_or(16),
+                        hp.find_count(&["index_block_size"])?.unwrap_or(128),
+                        hp.find_count(&["index_local_blocks"])?.unwrap_or(1),
+                    )
+                };
+            w.u32(key("attention.indexer.head_count"), idx_heads)?;
+            w.u32(key("attention.indexer.key_length"), idx_dim)?;
+            w.u32(key("attention.indexer.top_k"), idx_topk)?;
+            w.u32(key("attention.indexer.block_size"), idx_blk)?;
+            w.u32(key("attention.indexer.local_blocks"), idx_local)?;
+        }
         DecoderFamily::Glm4 => {
             let rope = normalize_rope_parameters(&hp);
             let partial = full_rope_params(&rope)
@@ -736,7 +821,8 @@ fn tensors(
         DecoderFamily::Lfm2Moe
         | DecoderFamily::ExaoneMoe
         | DecoderFamily::Minimax01
-        | DecoderFamily::MinimaxM2 => hp.find_count(&["num_local_experts", "num_experts"])?,
+        | DecoderFamily::MinimaxM2
+        | DecoderFamily::MinimaxM3 => hp.find_count(&["num_local_experts", "num_experts"])?,
         DecoderFamily::Glm4Moe => hp.find_count(&["n_routed_experts"])?,
         _ => None,
     };
@@ -767,6 +853,9 @@ fn tensors(
             name = name.replace("lfm.", "model.");
         }
         if matches!(family, DecoderFamily::Ernie45Moe) && is_ernie_mtp_skip(&name) {
+            continue;
+        }
+        if matches!(family, DecoderFamily::MinimaxM3) && name.starts_with("mtp.") {
             continue;
         }
 
@@ -857,7 +946,11 @@ fn tensors(
             name: gguf.to_string(),
             parts: vec![Part::plain(source)],
             concat_axis1: false,
-            op: ValueOp::None,
+            op: if matches!(family, DecoderFamily::MinimaxM3) && name.ends_with("norm.weight") {
+                ValueOp::AddOne
+            } else {
+                ValueOp::None
+            },
             shape: checkpoint.shape(source)?.to_vec(),
             role_f32: false,
         });
@@ -1021,7 +1114,7 @@ fn emit_block_tensor(
         DecoderFamily::Lfm2Moe if suffix.starts_with("feed_forward.experts.") => {
             Some(("feed_forward.experts", &LFM2_EXPERTS))
         }
-        DecoderFamily::Minimax01 | DecoderFamily::MinimaxM2
+        DecoderFamily::Minimax01 | DecoderFamily::MinimaxM2 | DecoderFamily::MinimaxM3
             if suffix.starts_with("block_sparse_moe.experts.") =>
         {
             Some(("block_sparse_moe.experts", &LFM2_EXPERTS))
@@ -1101,12 +1194,19 @@ fn emit_block_tensor(
     };
 
     let role = gguf.strip_suffix(".weight").unwrap_or_default();
-    let role_f32 = F32_ROLES.contains(&role) || gguf == "exp_probs_b.bias";
+    let role_f32 = F32_ROLES.contains(&role)
+        || gguf == "exp_probs_b.bias"
+        || (matches!(family, DecoderFamily::MinimaxM3) && gguf.starts_with("indexer."));
+    let op = if matches!(family, DecoderFamily::MinimaxM3) && source.ends_with("norm.weight") {
+        ValueOp::AddOne
+    } else {
+        ValueOp::None
+    };
     out.push(Emitted {
         name: format!("blk.{bid}.{gguf}"),
         parts: vec![Part::with_op(source, part_op)],
         concat_axis1: false,
-        op: ValueOp::None,
+        op,
         shape,
         role_f32,
     });

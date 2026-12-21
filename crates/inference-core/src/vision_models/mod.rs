@@ -64,6 +64,8 @@ pub(crate) mod llava;
 pub(crate) mod meralion2;
 #[cfg(feature = "models-qwen")]
 pub(crate) mod minicpmo;
+#[cfg(feature = "models-other")]
+pub(crate) mod minimax_m3_vl;
 #[cfg(feature = "models-llama")]
 pub(crate) mod mistral3;
 #[cfg(feature = "models-llama")]

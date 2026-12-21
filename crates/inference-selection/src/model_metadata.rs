@@ -425,6 +425,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("MiniMaxAI/MiniMax-M2.5")],
             },
+            Self::MinimaxM3 => ArchMetadata {
+                families: &["MiniMax-M3"],
+                modalities: m,
+                examples: &[ex!("MiniMaxAI/MiniMax-M3")],
+            },
             Self::SeedOss => ArchMetadata {
                 families: &["Seed-OSS"],
                 modalities: m,
@@ -739,6 +744,11 @@ impl SupportedArch for MultimodalLoaderType {
                 families: &["GLM-5.3-Flash"],
                 modalities: &[Text, Vision, Video],
                 examples: &[ex!("zai-org/GLM-5.3-Flash")],
+            },
+            Self::MinimaxM3Vl => ArchMetadata {
+                families: &["MiniMax-M3"],
+                modalities: &[Text, Vision, Video],
+                examples: &[ex!("MiniMaxAI/MiniMax-M3")],
             },
         }
     }

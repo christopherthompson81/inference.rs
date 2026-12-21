@@ -652,6 +652,12 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "MiniMaxM2ForCausalLM" => Some(Architecture::Decoder(
             moe_decoders::DecoderFamily::MinimaxM2,
         )),
+        "MiniMaxM3SparseForCausalLM"
+        | "MiniMaxM3VLForCausalLM"
+        | "MiniMaxM3SparseForConditionalGeneration"
+        | "MiniMaxM3VLForConditionalGeneration" => Some(Architecture::Decoder(
+            moe_decoders::DecoderFamily::MinimaxM3,
+        )),
         "GptOssForCausalLM" => Some(Architecture::Decoder(moe_decoders::DecoderFamily::GptOss)),
         "Glm4ForCausalLM"
         | "Glm4vForConditionalGeneration"

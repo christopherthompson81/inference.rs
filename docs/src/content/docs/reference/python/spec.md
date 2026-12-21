@@ -670,6 +670,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `MultimodalLoaderType.GLM4V_MOE` | `'glm4v_moe'` |
 | `MultimodalLoaderType.GLM5V` | `'glm5v'` |
 | `MultimodalLoaderType.GLM5_NEXT_VL` | `'glm5_next_vl'` |
+| `MultimodalLoaderType.MINIMAX_M3_VL` | `'minimax_m3_vl'` |
 
 
 ## `NetworkMode`
@@ -757,6 +758,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.EXAONE4` | `'exaone4'` |
 | `NormalLoaderType.MINIMAX_01` | `'minimax_01'` |
 | `NormalLoaderType.MINIMAX_M2` | `'minimax_m2'` |
+| `NormalLoaderType.MINIMAX_M3` | `'minimax_m3'` |
 | `NormalLoaderType.SEED_OSS` | `'seed_oss'` |
 
 

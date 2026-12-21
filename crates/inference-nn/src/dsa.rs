@@ -632,39 +632,14 @@ impl DsaIndexer {
         batch_idx: usize,
         total_len: usize,
     ) -> Result<Tensor> {
-        let blocks = batch.seq_blocks(batch_idx, total_len)?;
-        let n_blk = blocks.len();
-        let block_ids =
-            Tensor::from_vec(blocks, (n_blk,), &Device::Cpu)?.to_device(aux_key_cache.device())?;
-        let d = self.cfg.index_head_dim;
-        let flat = if aux_key_cache.dims().len() == 4 {
-            // HND layout: [num_blocks, 1, block_size, index_head_dim]
-            let (_, _, blk_size, _) = aux_key_cache.dims4()?;
-            aux_key_cache
-                .index_select(&block_ids, 0)?
-                .squeeze(1)?
-                .contiguous()?
-                .reshape((n_blk * blk_size, d))?
-        } else if aux_key_cache.dims().len() == 5 {
-            // Standard 5D key cache: [num_blocks, 1, head_dim / x, block_size, x]
-            let (_, _, d_div_x, blk_size, x) = aux_key_cache.dims5()?;
-            aux_key_cache
-                .index_select(&block_ids, 0)?
-                .reshape((n_blk, d_div_x, blk_size, x))?
-                .transpose(1, 2)?
-                .contiguous()?
-                .reshape((n_blk * blk_size, d))?
-        } else {
-            // Fallback 4D value cache: [num_blocks, 1, index_head_dim, block_size]
-            let (_, _, _, blk_size) = aux_value_cache.dims4()?;
-            aux_value_cache
-                .index_select(&block_ids, 0)?
-                .squeeze(1)?
-                .transpose(1, 2)?
-                .contiguous()?
-                .reshape((n_blk * blk_size, d))?
-        };
-        flat.narrow(0, 0, total_len)
+        gather_paged_indexer_keys_raw(
+            aux_key_cache,
+            aux_value_cache,
+            batch,
+            batch_idx,
+            total_len,
+            self.cfg.index_head_dim,
+        )
     }
 
     /// Gathers one sequence's `[total_len, index_head_dim]` k-pool gates from `aux_value_cache`.
@@ -1418,7 +1393,47 @@ fn pad_seq_output(out: Tensor, seq_len: usize) -> Result<Tensor> {
     }
 }
 
-fn gather_standard_paged_kv(
+/// Gathers one sequence's `[total_len, index_head_dim]` indexer keys from an auxiliary paged cache.
+pub fn gather_paged_indexer_keys_raw(
+    aux_key_cache: &Tensor,
+    aux_value_cache: &Tensor,
+    batch: &DsaPagedBatch,
+    batch_idx: usize,
+    total_len: usize,
+    index_head_dim: usize,
+) -> Result<Tensor> {
+    let blocks = batch.seq_blocks(batch_idx, total_len)?;
+    let n_blk = blocks.len();
+    let block_ids =
+        Tensor::from_vec(blocks, (n_blk,), &Device::Cpu)?.to_device(aux_key_cache.device())?;
+    let flat = if aux_key_cache.dims().len() == 4 {
+        let (_, _, blk_size, _) = aux_key_cache.dims4()?;
+        aux_key_cache
+            .index_select(&block_ids, 0)?
+            .squeeze(1)?
+            .contiguous()?
+            .reshape((n_blk * blk_size, index_head_dim))?
+    } else if aux_key_cache.dims().len() == 5 {
+        let (_, _, d_div_x, blk_size, x) = aux_key_cache.dims5()?;
+        aux_key_cache
+            .index_select(&block_ids, 0)?
+            .reshape((n_blk, d_div_x, blk_size, x))?
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((n_blk * blk_size, index_head_dim))?
+    } else {
+        let (_, _, _, blk_size) = aux_value_cache.dims4()?;
+        aux_value_cache
+            .index_select(&block_ids, 0)?
+            .squeeze(1)?
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((n_blk * blk_size, index_head_dim))?
+    };
+    flat.narrow(0, 0, total_len)
+}
+
+pub fn gather_standard_paged_kv(
     key_cache: &Tensor,
     value_cache: &Tensor,
     batch: &DsaPagedBatch,

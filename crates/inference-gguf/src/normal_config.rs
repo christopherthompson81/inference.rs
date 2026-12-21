@@ -319,6 +319,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         loader: NormalLoaderType::MinimaxM2,
         build: build_minimax_m2,
     },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::MinimaxM3,
+        build: build_minimax_m3,
+    },
 ];
 
 pub fn synthesize_normal_config(
@@ -1611,6 +1615,99 @@ fn build_minimax_m2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         "use_routing_bias".into(),
         json!(metadata.has_tensor_marker(".exp_probs_b.")),
     );
+    Ok(JsonValue::Object(config))
+}
+
+fn build_minimax_m3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    reject_unsupported_rope_scaling(metadata, "MiniMax-M3")?;
+    let dense_intermediate_size = metadata.required_uniform_usize("feed_forward_length")?;
+    let intermediate_size = metadata
+        .optional_usize("expert_feed_forward_length")?
+        .unwrap_or(dense_intermediate_size);
+    let fields = StandardFields::read_with_intermediate_size(metadata, None, intermediate_size)?;
+    let rotary_dim = metadata
+        .optional_usize("rope.dimension_count")?
+        .unwrap_or(fields.head_dim);
+    let n_shared_experts = metadata.optional_usize("expert_shared_count")?.unwrap_or(1);
+    let shared_intermediate_size = metadata
+        .optional_usize("expert_shared_feed_forward_length")?
+        .unwrap_or(intermediate_size * n_shared_experts);
+    let leading_dense_block_count = metadata
+        .optional_usize("leading_dense_block_count")?
+        .unwrap_or(0);
+    let routed_scaling_factor = metadata
+        .optional_f64("expert_weights_scale")?
+        .unwrap_or(2.0);
+    let moe_layer_freq: Vec<u8> = (0..fields.num_hidden_layers)
+        .map(|i| u8::from(i >= leading_dense_block_count))
+        .collect();
+
+    let mut config = fields.rms_json();
+    config.insert("head_dim".into(), json!(fields.head_dim));
+    config.insert(
+        "dense_intermediate_size".into(),
+        json!(dense_intermediate_size),
+    );
+    config.insert(
+        "shared_intermediate_size".into(),
+        json!(shared_intermediate_size),
+    );
+    config.insert("rotary_dim".into(), json!(rotary_dim));
+    config.insert("use_gemma_norm".into(), json!(true));
+    config.insert("swiglu_alpha".into(), json!(GPT_OSS_ALPHA));
+    config.insert("swiglu_limit".into(), json!(GPT_OSS_SWIGLU_LIMIT));
+    config.insert(
+        "num_local_experts".into(),
+        json!(metadata.required_usize("expert_count")?),
+    );
+    config.insert(
+        "num_experts_per_tok".into(),
+        json!(metadata.required_usize("expert_used_count")?),
+    );
+    config.insert("n_shared_experts".into(), json!(n_shared_experts));
+    config.insert("routed_scaling_factor".into(), json!(routed_scaling_factor));
+    config.insert(
+        "leading_dense_block_count".into(),
+        json!(leading_dense_block_count),
+    );
+    config.insert("moe_layer_freq".into(), json!(moe_layer_freq));
+    if let Some(index_heads) = metadata.optional_usize("attention.indexer.head_count")? {
+        let index_dim = metadata
+            .optional_usize("attention.indexer.key_length")?
+            .unwrap_or(128);
+        let topk_blocks = metadata
+            .optional_usize("attention.indexer.top_k")?
+            .unwrap_or(16);
+        let block_size = metadata
+            .optional_usize("attention.indexer.block_size")?
+            .unwrap_or(128);
+        let local_blocks = metadata
+            .optional_usize("attention.indexer.local_blocks")?
+            .unwrap_or(1);
+        let has_indexer_tensors = metadata.has_tensor_marker(".indexer.q_proj.");
+        let sparse_attention_freq: Vec<u8> = (0..fields.num_hidden_layers)
+            .map(|i| {
+                if has_indexer_tensors {
+                    u8::from(metadata.has_tensor(&format!("blk.{i}.indexer.q_proj.weight")))
+                } else {
+                    u8::from(i >= leading_dense_block_count)
+                }
+            })
+            .collect();
+        config.insert(
+            "sparse_attention_config".into(),
+            json!({
+                "use_sparse_attention": true,
+                "sparse_num_index_heads": index_heads,
+                "sparse_index_dim": index_dim,
+                "sparse_block_size": block_size,
+                "sparse_topk_blocks": topk_blocks,
+                "sparse_local_block": local_blocks,
+                "sparse_init_block": 0,
+                "sparse_attention_freq": sparse_attention_freq,
+            }),
+        );
+    }
     Ok(JsonValue::Object(config))
 }
 
@@ -4785,7 +4882,7 @@ mod tests {
             deepseek, deepseek_v4, ernie4_5, exaone, exaone_moe, exaone4, falcon_h1, glm_moe_dsa,
             glm4, glm4_moe, glm4_moe_lite, gpt_oss, granite, hunyuan_v1_dense, hunyuan_v1_moe,
             inkling2, jamba, kimi_k3, kimi_linear, lfm2, mamba, mamba2, minimax_01, minimax_m2,
-            nemotron_h, olmo, rwkv_hybrid, rwkv6, rwkv7, seed_oss, starcoder2,
+            minimax_m3, nemotron_h, olmo, rwkv_hybrid, rwkv6, rwkv7, seed_oss, starcoder2,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{qwen1, qwen2, qwen2_moe, qwen3, qwen3_moe, qwen3_next};
@@ -4887,6 +4984,7 @@ mod tests {
                 | NormalLoaderType::ExaoneMoe
                 | NormalLoaderType::Minimax01
                 | NormalLoaderType::MinimaxM2
+                | NormalLoaderType::MinimaxM3
                 | NormalLoaderType::NemotronH
                 | NormalLoaderType::NemotronHPuzzle
         )
@@ -4957,7 +5055,9 @@ mod tests {
                 "expert_gating_func",
                 if matches!(
                     loader,
-                    NormalLoaderType::Lfm2Moe | NormalLoaderType::MinimaxM2
+                    NormalLoaderType::Lfm2Moe
+                        | NormalLoaderType::MinimaxM2
+                        | NormalLoaderType::MinimaxM3
                 ) {
                     2
                 } else {
@@ -4980,6 +5080,34 @@ mod tests {
             insert_f32(&mut metadata, architecture, "residual_scale", 3.5565588);
         }
 
+        if matches!(loader, NormalLoaderType::MinimaxM3) {
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "attention.indexer.head_count",
+                4,
+            );
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "attention.indexer.key_length",
+                128,
+            );
+            insert_u32(&mut metadata, architecture, "attention.indexer.top_k", 16);
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "attention.indexer.block_size",
+                128,
+            );
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "attention.indexer.local_blocks",
+                1,
+            );
+            tensors.push("blk.1.indexer.q_proj.weight".to_string());
+        }
         if matches!(
             loader,
             NormalLoaderType::KimiLinear | NormalLoaderType::KimiK3 | NormalLoaderType::Glm5Next
@@ -5564,6 +5692,9 @@ mod tests {
             }
             NormalLoaderType::MinimaxM2 => {
                 assert_deserializes(loader, config, models::minimax_m2::Config::from_json)
+            }
+            NormalLoaderType::MinimaxM3 => {
+                assert_deserializes(loader, config, models::minimax_m3::Config::from_json)
             }
         }
     }

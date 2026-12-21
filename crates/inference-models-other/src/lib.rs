@@ -63,6 +63,8 @@ pub mod mamba;
 pub mod mamba2;
 pub mod minimax_01;
 pub mod minimax_m2;
+pub mod minimax_m3;
+pub mod minimax_m3_vl;
 pub mod modern_bert;
 pub mod modern_bert_decision;
 pub mod nemotron_h;
@@ -119,6 +121,8 @@ inference_nn::json_config!(
     mamba2::Config,
     minimax_01::Config,
     minimax_m2::Config,
+    minimax_m3::Config,
+    minimax_m3_vl::Config,
     olmo::OlmoConfig,
     olmo::Olmo2Config,
     olmo::OlmoeConfig,
