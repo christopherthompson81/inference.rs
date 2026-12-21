@@ -675,6 +675,19 @@ impl SupportedArch for MultimodalLoaderType {
                     ex!("PaddlePaddle/PaddleOCR-VL-1.5", "1.5"),
                 ],
             },
+            Self::KimiVl => ArchMetadata {
+                families: &["Kimi-VL"],
+                modalities: &[Text, Vision],
+                examples: &[
+                    ex!("moonshotai/Kimi-VL-A3B-Instruct", "Instruct"),
+                    ex!("moonshotai/Kimi-VL-A3B-Thinking-2506", "Thinking"),
+                ],
+            },
+            Self::KimiK25 => ArchMetadata {
+                families: &["Kimi K2.5"],
+                modalities: &[Text, Vision, Video],
+                examples: &[ex!("moonshotai/Kimi-K2.5")],
+            },
         }
     }
 }

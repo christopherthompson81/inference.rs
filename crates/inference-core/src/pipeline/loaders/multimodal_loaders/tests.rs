@@ -1600,6 +1600,18 @@ fn every_multimodal_architecture_round_trips_and_aliases_resolve() {
         ("Gemma3ForCausalLM", MultimodalLoaderType::Gemma3),
         ("Gemma4UnifiedForCausalLM", MultimodalLoaderType::Gemma4),
         (
+            "KimiVLForConditionalGeneration",
+            MultimodalLoaderType::KimiVl,
+        ),
+        (
+            "KimiK25ForConditionalGeneration",
+            MultimodalLoaderType::KimiK25,
+        ),
+        (
+            "Kimi_K25ForConditionalGeneration",
+            MultimodalLoaderType::KimiK25,
+        ),
+        (
             "Qwen3_5MoeForConditionalGeneration",
             MultimodalLoaderType::Qwen3_5Moe,
         ),

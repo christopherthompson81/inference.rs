@@ -47,6 +47,7 @@ pub mod jamba;
 pub mod jina_v3;
 pub mod kimi_k3;
 pub mod kimi_linear;
+pub mod kimi_vl;
 pub mod lfm2;
 pub mod lfm2_decision;
 pub mod lfm2_vl;
@@ -78,6 +79,7 @@ inference_nn::json_config!(
     bert::Config,
     jamba::Config,
     kimi_linear::Config,
+    kimi_vl::config::Config,
     inkling2::Config,
     jina_v3::Config,
     modern_bert::Config,

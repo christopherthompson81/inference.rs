@@ -10,6 +10,10 @@ use super::{
         self, build_granite_speech_bindings, build_granite4_vision_bindings,
     },
     idefics3_bindings::build_idefics3_bindings,
+    kimi_vl_bindings::{
+        self, build_kimi_k25_bindings, build_kimi_vl_bindings, synthesize_kimi_k25_config,
+        synthesize_kimi_vl_config,
+    },
     lfm2_vl_bindings::build_lfm2_vl_bindings,
     llama4_bindings::build_llama4_bindings,
     mistral3_bindings::build_mistral3_bindings,
@@ -49,6 +53,8 @@ pub enum NativeMultimodalGgufFamily {
     GraniteSpeech,
     Idefics3,
     Inkling2,
+    KimiK25,
+    KimiVl,
     Mistral3,
     Llama4,
     Lfm2Vl,
@@ -100,6 +106,8 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::DeepseekOcr
                 | NativeMultimodalGgufFamily::GlmAsr
                 | NativeMultimodalGgufFamily::Inkling2
+                | NativeMultimodalGgufFamily::KimiK25
+                | NativeMultimodalGgufFamily::KimiVl
                 | NativeMultimodalGgufFamily::MERaLiON2
                 | NativeMultimodalGgufFamily::NemotronOmni
                 | NativeMultimodalGgufFamily::NemotronV2Vl
@@ -123,6 +131,8 @@ impl NativeMultimodalGgufFamily {
             Self::GraniteSpeech => MultimodalLoaderType::GraniteSpeech,
             Self::Idefics3 => MultimodalLoaderType::Idefics3,
             Self::Inkling2 => MultimodalLoaderType::Inkling2Vl,
+            Self::KimiK25 => MultimodalLoaderType::KimiK25,
+            Self::KimiVl => MultimodalLoaderType::KimiVl,
             Self::Mistral3 => MultimodalLoaderType::Mistral3,
             Self::Llama4 => MultimodalLoaderType::Llama4,
             Self::Lfm2Vl => MultimodalLoaderType::Lfm2Vl,
@@ -148,6 +158,8 @@ impl NativeMultimodalGgufFamily {
                 super::inkling2_vision_bindings::synthesize_inkling2_vision_config(archive)
                     .map(Some)
             }
+            Self::KimiK25 => synthesize_kimi_k25_config(archive).map(Some),
+            Self::KimiVl => synthesize_kimi_vl_config(archive).map(Some),
             #[cfg(any(test, feature = "models-gemma"))]
             Self::MERaLiON2 => synthesize_meralion2_config(archive).map(Some),
             Self::NemotronOmni | Self::NemotronV2Vl => {
@@ -179,6 +191,8 @@ impl NativeMultimodalGgufFamily {
             | Self::Idefics3
             // no rotary positions in the text model
             | Self::Inkling2
+            | Self::KimiK25
+            | Self::KimiVl
             | Self::Mistral3
             | Self::Llama4
             | Self::MuseGlimmer
@@ -213,6 +227,8 @@ impl NativeMultimodalGgufFamily {
             Self::Inkling2 => {
                 super::inkling2_vision_bindings::build_inkling2_vision_bindings(archive)
             }
+            Self::KimiK25 => build_kimi_k25_bindings(archive),
+            Self::KimiVl => build_kimi_vl_bindings(archive),
             Self::Mistral3 => build_mistral3_bindings(archive),
             Self::Llama4 => build_llama4_bindings(archive),
             Self::Lfm2Vl => build_lfm2_vl_bindings(archive),
@@ -230,7 +246,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 25] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 27] = [
     (
         deepseek_ocr_bindings::PROJECTOR,
         deepseek_ocr_bindings::TEXT_ARCHITECTURE,
@@ -263,6 +279,16 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 25] = [
         super::inkling2_vision_bindings::PROJECTOR,
         super::inkling2_vision_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::Inkling2,
+    ),
+    (
+        kimi_vl_bindings::KIMI_VL_PROJECTOR,
+        kimi_vl_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::KimiVl,
+    ),
+    (
+        kimi_vl_bindings::KIMI_K25_PROJECTOR,
+        kimi_vl_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::KimiK25,
     ),
     ("pixtral", "mistral3", NativeMultimodalGgufFamily::Mistral3),
     (
@@ -485,6 +511,18 @@ mod tests {
                 "nemotron_h",
                 inference_quant::CHECKPOINT_PROJECTOR,
                 NativeMultimodalGgufFamily::NemotronOmniCheckpoint,
+                RopePairing::Adjacent,
+            ),
+            (
+                "deepseek2",
+                "kimivl",
+                NativeMultimodalGgufFamily::KimiVl,
+                RopePairing::Adjacent,
+            ),
+            (
+                "deepseek2",
+                "kimik25",
+                NativeMultimodalGgufFamily::KimiK25,
                 RopePairing::Adjacent,
             ),
         ] {

@@ -11505,7 +11505,9 @@
           "gemma4",
           "muse_glimmer",
           "diffusiongemma",
-          "paddleocr_vl"
+          "paddleocr_vl",
+          "kimi_vl",
+          "kimi_k25"
         ]
       },
       "NamedFunctionToolChoice": {

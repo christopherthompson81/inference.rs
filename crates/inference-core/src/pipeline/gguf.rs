@@ -8,6 +8,7 @@ use crate::gguf::{
     GgufTokenizerConversion,
     base_model::infer_hf_base_model_id,
     convert_gguf_metadata_to_hf_tokenizer, get_gguf_chat_template_from_metadata,
+    kimi_vl_bindings::normalize_kimi_k25_config,
     multimodal_bindings::build_gemma4_bindings,
     multimodal_vision_registry::{self, resolve_native_multimodal_gguf},
     muse_glimmer_bindings::{TEMPORAL_PATCH_EMBED_SECOND, normalize_muse_glimmer_config},
@@ -291,7 +292,8 @@ fn prepare_native_multimodal_config(
 ) -> Result<String> {
     let config = super::isq::sanitize_quantized_weight_source_config(config)?;
     let config = normalize_qwen_multimodal_config(loader_type, &config)?;
-    normalize_muse_glimmer_config(loader_type, &config, collapsed_temporal)
+    let config = normalize_muse_glimmer_config(loader_type, &config, collapsed_temporal)?;
+    normalize_kimi_k25_config(loader_type, &config)
 }
 
 struct NativeNormalLoadArgs<'a> {
@@ -2210,6 +2212,8 @@ mod tests {
             MultimodalLoaderType::Gemma3n,
             MultimodalLoaderType::Gemma4,
             MultimodalLoaderType::Idefics3,
+            MultimodalLoaderType::KimiVl,
+            MultimodalLoaderType::KimiK25,
             MultimodalLoaderType::Llama4,
             MultimodalLoaderType::Lfm2Vl,
             MultimodalLoaderType::Mistral3,
@@ -2252,6 +2256,12 @@ mod tests {
                 assert_eq!(
                     config["_inference_muse_glimmer_gguf_collapsed_temporal"],
                     true
+                );
+            }
+            if matches!(loader_type, MultimodalLoaderType::KimiK25) {
+                assert_eq!(
+                    config["vision_config"]["vision_rope_layout"],
+                    "split_axis_adjacent"
                 );
             }
         }

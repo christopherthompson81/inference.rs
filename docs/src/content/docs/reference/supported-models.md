@@ -133,6 +133,8 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `MuseGlimmerForConditionalGeneration` | Muse Glimmer | <details><summary><code>meta-models/Muse-Glimmer-30B</code></summary><code>inference run -m meta-models/Muse-Glimmer-30B</code></details> |
 | `DiffusionGemmaForBlockDiffusion` | DiffusionGemma | <details><summary><code>google/diffusiongemma-26B-A4B-it</code></summary><code>inference run -m google/diffusiongemma-26B-A4B-it</code></details> |
 | `PaddleOCRVLForConditionalGeneration` | PaddleOCR-VL 1.5, PaddleOCR-VL 1.6, PaddleOCR-VL 1.8 | <details><summary><code>PaddlePaddle/PaddleOCR-VL-1.8</code> (1.8), <code>PaddlePaddle/PaddleOCR-VL-1.6</code> (1.6), <code>PaddlePaddle/PaddleOCR-VL-1.5</code> (1.5)</summary><code>inference run -m PaddlePaddle/PaddleOCR-VL-1.8</code><br><code>inference run -m PaddlePaddle/PaddleOCR-VL-1.6</code><br><code>inference run -m PaddlePaddle/PaddleOCR-VL-1.5</code></details> |
+| `KimiVLForConditionalGeneration` | Kimi-VL | <details><summary><code>moonshotai/Kimi-VL-A3B-Instruct</code> (Instruct), <code>moonshotai/Kimi-VL-A3B-Thinking-2506</code> (Thinking)</summary><code>inference run -m moonshotai/Kimi-VL-A3B-Instruct</code><br><code>inference run -m moonshotai/Kimi-VL-A3B-Thinking-2506</code></details> |
+| `KimiK25ForConditionalGeneration` | Kimi K2.5 | <details><summary><code>moonshotai/Kimi-K2.5</code></summary><code>inference run -m moonshotai/Kimi-K2.5</code></details> |
 
 ## Image generation
 
