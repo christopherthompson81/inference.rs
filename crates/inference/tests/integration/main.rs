@@ -32,6 +32,7 @@ mod hidream_o1_tiny;
 mod inkling2_dflash2;
 mod inkling2_tiny;
 mod jina_v5_tiny;
+mod kimi_k3_tiny;
 mod kimi_linear_tiny;
 mod kokoro_tiny;
 mod llama_head_dim_tiny;

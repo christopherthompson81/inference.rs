@@ -288,6 +288,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_kimi_linear,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::KimiK3,
+        build: build_kimi_k3,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::SeedOss,
         build: build_seed_oss,
     },
@@ -2747,6 +2751,58 @@ fn build_kimi_linear(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> 
     Ok(JsonValue::Object(config))
 }
 
+fn build_kimi_k3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let mut obj = match build_kimi_linear(metadata)? {
+        JsonValue::Object(map) => map,
+        _ => unreachable!("build_kimi_linear always returns an object"),
+    };
+    obj.insert(
+        "moe_renormalize".into(),
+        json!(
+            metadata
+                .optional_bool("expert_weights_norm")?
+                .unwrap_or(true)
+        ),
+    );
+    let router_act = match metadata.expert_gating()? {
+        Some(ExpertGating::Softmax) => "softmax",
+        Some(ExpertGating::Sigmoid) | None => "sigmoid",
+    };
+    obj.insert("moe_router_activation_func".into(), json!(router_act));
+    if let Some(latent) = metadata.optional_usize("expert_latent_length")?
+        && latent > 0
+    {
+        obj.insert("routed_expert_hidden_size".into(), json!(latent));
+    }
+    obj.insert(
+        "attn_res_block_size".into(),
+        json!(metadata.optional_usize("attn_res.block_size")?.unwrap_or(0)),
+    );
+    obj.insert("hidden_act".into(), json!("situ"));
+    obj.insert(
+        "activation_situ_beta".into(),
+        json!(
+            metadata
+                .optional_f64("activation.situ_beta")?
+                .unwrap_or(4.0)
+        ),
+    );
+    obj.insert(
+        "activation_situ_linear_beta".into(),
+        json!(
+            metadata
+                .optional_f64("activation.situ_linear_beta")?
+                .unwrap_or(25.0)
+        ),
+    );
+    if let Some(lb) = metadata.optional_f64("kda.gate_lower_bound")?
+        && let Some(JsonValue::Object(lac)) = obj.get_mut("linear_attn_config")
+    {
+        lac.insert("gate_lower_bound".into(), json!(lb));
+    }
+    Ok(JsonValue::Object(obj))
+}
+
 fn build_olmoe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     reject_unsupported_rope_scaling(metadata, "OLMoE")?;
     let intermediate_size = match metadata.optional_usize("expert_feed_forward_length")? {
@@ -4282,8 +4338,8 @@ mod tests {
         pub use inference_models_other::{
             deepseek, deepseek_v4, ernie4_5, exaone, exaone_moe, exaone4, falcon_h1, glm_moe_dsa,
             glm4, glm4_moe, glm4_moe_lite, gpt_oss, granite, hunyuan_v1_dense, hunyuan_v1_moe,
-            inkling2, jamba, kimi_linear, lfm2, mamba, mamba2, nemotron_h, olmo, rwkv_hybrid,
-            rwkv6, rwkv7, seed_oss, starcoder2,
+            inkling2, jamba, kimi_k3, kimi_linear, lfm2, mamba, mamba2, nemotron_h, olmo,
+            rwkv_hybrid, rwkv6, rwkv7, seed_oss, starcoder2,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{qwen1, qwen2, qwen2_moe, qwen3, qwen3_moe, qwen3_next};
@@ -4363,6 +4419,7 @@ mod tests {
                 | NormalLoaderType::DeepSeekV32
                 | NormalLoaderType::DeepSeekV4
                 | NormalLoaderType::KimiLinear
+                | NormalLoaderType::KimiK3
                 | NormalLoaderType::GLM4MoeLite
                 | NormalLoaderType::GLM4Moe
                 | NormalLoaderType::GlmMoeDsa
@@ -4467,10 +4524,26 @@ mod tests {
             );
         }
 
-        if matches!(loader, NormalLoaderType::KimiLinear) {
+        if matches!(
+            loader,
+            NormalLoaderType::KimiLinear | NormalLoaderType::KimiK3
+        ) {
             insert_u32(&mut metadata, architecture, "kda.head_dim", 64);
             insert_u32(&mut metadata, architecture, "ssm.conv_kernel", 4);
             tensors.push("blk.0.ssm_f_a.weight".to_string());
+        }
+        if matches!(loader, NormalLoaderType::KimiK3) {
+            insert_f32(&mut metadata, architecture, "kda.gate_lower_bound", -5.0);
+            insert_u32(&mut metadata, architecture, "attn_res.block_size", 2);
+            insert_f32(&mut metadata, architecture, "activation.situ_beta", 4.0);
+            insert_f32(
+                &mut metadata,
+                architecture,
+                "activation.situ_linear_beta",
+                25.0,
+            );
+            insert_u32(&mut metadata, architecture, "expert_latent_length", 256);
+            insert_u32(&mut metadata, architecture, "expert_gating_func", 2);
         }
         if matches!(
             loader,
@@ -4481,6 +4554,7 @@ mod tests {
                 | NormalLoaderType::GLM4MoeLite
                 | NormalLoaderType::GlmMoeDsa
                 | NormalLoaderType::KimiLinear
+                | NormalLoaderType::KimiK3
         ) {
             insert_u32(&mut metadata, architecture, "rope.dimension_count", 32);
             insert_u32(&mut metadata, architecture, "attention.q_lora_rank", 128);
@@ -4936,6 +5010,9 @@ mod tests {
             }
             NormalLoaderType::KimiLinear => {
                 assert_deserializes(loader, config, models::kimi_linear::Config::from_json)
+            }
+            NormalLoaderType::KimiK3 => {
+                assert_deserializes(loader, config, models::kimi_k3::Config::from_json)
             }
             NormalLoaderType::GptOss => {
                 assert_deserializes(loader, config, models::gpt_oss::Config::from_json)

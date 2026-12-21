@@ -102,6 +102,7 @@ impl Glm4MoeLiteConfig {
                 )),
                 router: self.router_config(),
                 expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
+                latent_hidden_size: None,
             }),
             attn: MlaConfig {
                 q_lora_rank: Some(self.q_lora_rank),
@@ -116,6 +117,7 @@ impl Glm4MoeLiteConfig {
                 qk_norm_eps: None,
                 dsa: None,
                 dsa_full_layers: Vec::new(),
+                output_gate: false,
                 label: "GLM4 MoE",
             },
         }

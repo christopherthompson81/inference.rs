@@ -370,6 +370,18 @@ fn native_gguf_adapter_isq_namespace_matrix() -> Result<()> {
             ],
         },
         NativeIsqNamespaceCase {
+            name: "Kimi K3",
+            loader: Box::new(KimiK3Loader),
+            config: &deepseek_config,
+            paths: &[
+                "model.layers.0.self_attn.g_proj.weight",
+                "model.layers.0.self_attn.k_b_proj.weight",
+                "model.layers.0.block_sparse_moe.routed_expert_down_proj.weight",
+                "model.layers.0.block_sparse_moe.routed_expert_up_proj.weight",
+                "model.layers.0.block_sparse_moe.experts.gate_proj.weight",
+            ],
+        },
+        NativeIsqNamespaceCase {
             name: "Qwen3",
             loader: Box::new(Qwen3Loader),
             config: "",
@@ -636,6 +648,13 @@ fn normal_moe_loaders_match_canonical_expert_stacks() -> Result<()> {
             projections: FUSED_EXPERT_PROJECTIONS,
         },
         ExpertIsqCase {
+            name: "KimiK3Loader",
+            loader: Box::new(KimiK3Loader),
+            config: &deepseek_config,
+            prefix: "model.layers.0.block_sparse_moe.experts",
+            projections: FUSED_EXPERT_PROJECTIONS,
+        },
+        ExpertIsqCase {
             name: "HunYuanMoEV1Loader",
             loader: Box::new(HunYuanMoEV1Loader),
             config: "",
@@ -831,6 +850,27 @@ fn native_gguf_isq_predicates_match_model_linear_sites() -> Result<()> {
     )?;
 
     assert_default_isq_paths(
+        "KimiK3Loader",
+        &KimiK3Loader,
+        "",
+        &[
+            "model.layers.0.self_attn.q_a_proj.weight",
+            "model.layers.0.self_attn.k_b_proj.weight",
+            "model.layers.0.self_attn.g_proj.weight",
+            "model.layers.0.self_attn.f_a_proj.weight",
+            "model.layers.0.block_sparse_moe.routed_expert_down_proj.weight",
+            "model.layers.0.block_sparse_moe.routed_expert_up_proj.weight",
+            "model.layers.0.block_sparse_moe.experts.0.w1.weight",
+            "model.layers.0.block_sparse_moe.experts.gate_proj.weight",
+        ],
+        &[
+            "model.layers.0.self_attention_res_score.weight",
+            "model.layers.0.block_sparse_moe.routed_expert_norm.weight",
+            "model.layers.0.block_sparse_moe.gate.weight",
+        ],
+    )?;
+
+    assert_default_isq_paths(
         "GraniteMoeHybridLoader",
         &GraniteMoeHybridLoader,
         "",
@@ -972,6 +1012,22 @@ fn native_gguf_moqe_predicates_exclude_the_shared_trunk() -> Result<()> {
         ],
     )?;
     assert_moqe_isq_paths(
+        "KimiK3Loader",
+        &KimiK3Loader,
+        &[
+            "model.layers.0.block_sparse_moe.experts.0.w1.weight",
+            "model.layers.0.block_sparse_moe.experts.gate_proj.weight",
+        ],
+        &[
+            "lm_head.weight",
+            "model.layers.0.self_attn.g_proj.weight",
+            "model.layers.0.block_sparse_moe.gate.weight",
+            "model.layers.0.block_sparse_moe.routed_expert_down_proj.weight",
+            "model.layers.0.block_sparse_moe.routed_expert_up_proj.weight",
+            "model.layers.0.block_sparse_moe.shared_experts.gate_proj.weight",
+        ],
+    )?;
+    assert_moqe_isq_paths(
         "Lfm2Loader",
         &Lfm2Loader,
         &[
@@ -990,7 +1046,7 @@ fn native_gguf_moqe_predicates_exclude_the_shared_trunk() -> Result<()> {
 
 #[test]
 fn concrete_normal_loaders_scope_promoted_isq_tensors() {
-    let loaders: [(&str, &dyn IsqModelLoader); 32] = [
+    let loaders: [(&str, &dyn IsqModelLoader); 33] = [
         ("MistralLoader", &MistralLoader),
         ("GemmaLoader", &GemmaLoader),
         ("LlamaLoader", &LlamaLoader),
@@ -1008,6 +1064,7 @@ fn concrete_normal_loaders_scope_promoted_isq_tensors() {
         ("DeepSeekV3Loader", &DeepSeekV3Loader),
         ("DeepSeekV32Loader", &DeepSeekV32Loader),
         ("DeepSeekV4Loader", &DeepSeekV4Loader),
+        ("KimiK3Loader", &KimiK3Loader),
         ("Qwen3Loader", &Qwen3Loader),
         ("HunYuanDenseV1Loader", &HunYuanDenseV1Loader),
         ("HunYuanMoEV1Loader", &HunYuanMoEV1Loader),

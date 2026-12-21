@@ -55,6 +55,8 @@ pub fn kda_cuda(
         seq_len: seq_len as i32,
         heads: kda.heads as i32,
         norm_eps: kda.norm_eps as f32,
+        gate_lower_bound: kda.gate_lower_bound.unwrap_or(0.0),
+        use_gate_lower_bound: i32::from(kda.gate_lower_bound.is_some()),
     };
     let stream = q.device().as_cuda_device()?.cuda_stream().cu_stream() as i64;
     let ran = unsafe {
@@ -83,4 +85,6 @@ struct KdaParams {
     seq_len: i32,
     heads: i32,
     norm_eps: f32,
+    gate_lower_bound: f32,
+    use_gate_lower_bound: i32,
 }

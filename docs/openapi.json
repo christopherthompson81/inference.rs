@@ -11572,6 +11572,7 @@
           "rwkv7",
           "arwkv",
           "kimi_linear",
+          "kimi_k3",
           "qrwkv6",
           "mamba",
           "falcon_mamba",

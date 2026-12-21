@@ -2179,7 +2179,7 @@ pub(crate) const QKV_NORM_ROPE_PUSH_BYTES: u32 = 20 * 4;
 const QKV_NORM_ROPE_MAX_HEAD: usize = 512;
 pub(crate) const GDN_BINDINGS: usize = 8;
 pub(crate) const KDA_BINDINGS: usize = 12;
-pub(crate) const KDA_PUSH_BYTES: u32 = 13 * 4;
+pub(crate) const KDA_PUSH_BYTES: u32 = 15 * 4;
 // kda.comp's threads, a value column each
 const KDA_MAX_HEAD: usize = 128;
 pub(crate) const RWKV_BINDINGS: usize = 15;
@@ -2404,6 +2404,8 @@ pub struct Kda<'a> {
     /// the activations' 16-bit float type, f32 without one
     pub half: Option<Half>,
     pub norm_eps: f32,
+    /// When set, swaps decay to `lb * sigmoid(exp(a_log) * (f + dt_bias))`.
+    pub gate_lower_bound: Option<f32>,
 }
 
 impl Kda<'_> {
@@ -3101,6 +3103,8 @@ impl Recorder<'_> {
             usize::from(op.slots.is_some()),
         ])?;
         bytes.extend_from_slice(&op.norm_eps.to_bits().to_le_bytes());
+        bytes.extend_from_slice(&op.gate_lower_bound.unwrap_or(0.0).to_bits().to_le_bytes());
+        bytes.extend_from_slice(&u32::from(op.gate_lower_bound.is_some()).to_le_bytes());
         let buffers = [
             q.0, k.0, v.0, f.0, gate.0, b.0, op.dt_bias, op.a_log, op.norm_w, slots.0, op.state.0,
             op.out,

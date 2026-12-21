@@ -1944,6 +1944,7 @@ pub(crate) fn kda(op: &crate::vulkan::Kda<'_>) -> Result<Option<Tensor>> {
                 out: &out.buffer,
                 half,
                 norm_eps: op.norm_eps,
+                gate_lower_bound: op.gate_lower_bound,
             })
         })
         .map_err(vk_err)?;

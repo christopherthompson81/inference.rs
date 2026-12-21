@@ -236,6 +236,7 @@ impl DeepSeekConfig {
                     .map(|n| SharedExpert::Sharded(self.moe_intermediate_size * n)),
                 router: self.router_config(version),
                 expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
+                latent_hidden_size: None,
             }),
             attn: MlaConfig {
                 q_lora_rank: self.q_lora_rank,
@@ -250,6 +251,7 @@ impl DeepSeekConfig {
                 qk_norm_eps: None,
                 dsa: self.effective_dsa(version),
                 dsa_full_layers: Vec::new(),
+                output_gate: false,
                 label: "DeepSeek",
             },
         }

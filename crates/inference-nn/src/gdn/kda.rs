@@ -21,6 +21,8 @@ pub struct KdaConfig {
     pub head_dim: usize,
     pub conv_kernel: usize,
     pub norm_eps: f64,
+    pub full_rank_gate: bool,
+    pub gate_lower_bound: Option<f32>,
     pub quantization_config: Option<QuantizedConfig>,
 }
 
@@ -84,6 +86,20 @@ impl LowRank {
     }
 }
 
+enum KdaGate {
+    LowRank(LowRank),
+    Full(Arc<dyn QuantMethod>),
+}
+
+impl KdaGate {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::LowRank(lr) => lr.forward(x),
+            Self::Full(proj) => proj.forward(x),
+        }
+    }
+}
+
 pub struct KimiDeltaAttention {
     q_proj: Arc<dyn QuantMethod>,
     k_proj: Arc<dyn QuantMethod>,
@@ -91,7 +107,7 @@ pub struct KimiDeltaAttention {
     // `(3 width, 1, kernel)`: q's, k's and v's
     conv_weight: Tensor,
     forget: LowRank,
-    gate: LowRank,
+    gate: KdaGate,
     b_proj: Arc<dyn QuantMethod>,
     dt_bias: Tensor,
     a_log: Tensor,
@@ -113,6 +129,11 @@ impl KimiDeltaAttention {
                     .reshape((width, 1, cfg.conv_kernel))
             })
             .collect::<Result<Vec<_>>>()?;
+        let gate = if cfg.full_rank_gate {
+            KdaGate::Full(ReplicatedLayer::new(h, width, q, false, vb.pp("g_proj"))?)
+        } else {
+            KdaGate::LowRank(LowRank::load(cfg, 'g', &vb)?)
+        };
         let f32 = |t: Tensor| t.to_dtype(DType::F32);
         Ok(Self {
             q_proj: proj("q_proj")?,
@@ -120,7 +141,7 @@ impl KimiDeltaAttention {
             v_proj: proj("v_proj")?,
             conv_weight: Tensor::cat(&convs, 0)?,
             forget: LowRank::load(cfg, 'f', &vb)?,
-            gate: LowRank::load(cfg, 'g', &vb)?,
+            gate,
             b_proj: ReplicatedLayer::new(h, cfg.heads, q, false, vb.pp("b_proj"))?,
             dt_bias: f32(vb.get(width, "dt_bias")?)?,
             a_log: f32(vb.get_unchecked("A_log")?.flatten_all()?)?,
@@ -169,6 +190,7 @@ impl KimiDeltaAttention {
                 heads: self.cfg.heads,
                 head_dim: self.cfg.head_dim,
                 slots: cache.slots.as_ref(),
+                gate_lower_bound: self.cfg.gate_lower_bound,
             },
             &cache.recurrent_state,
         )?;

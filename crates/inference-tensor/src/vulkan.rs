@@ -779,6 +779,7 @@ pub struct Kda<'a> {
     pub heads: usize,
     pub head: usize,
     pub norm_eps: f32,
+    pub gate_lower_bound: Option<f32>,
 }
 
 /// [`Kda`]'s output `(batch, seq, heads * head)` in the activations' dtype; `None` where the device has no kernel.

@@ -293,6 +293,7 @@ class NormalLoaderType(str, Enum):
     RWKV7 = "rwkv7"
     ARWKV = "arwkv"
     KIMI_LINEAR = "kimi_linear"
+    KIMI_K3 = "kimi_k3"
     QRWKV6 = "qrwkv6"
     MAMBA = "mamba"
     FALCON_MAMBA = "falcon_mamba"

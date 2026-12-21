@@ -1,0 +1,639 @@
+//! Tiny random-weight Kimi-K3 (`KimiK3ForConditionalGeneration` text model) end-to-end tests:
+//! hybrid KDA (`gate_lower_bound = -5.0`, full-rank `g_proj`) + nope-MLA (sigmoid output gate
+//! `g_proj`), cross-layer residual attention (`attn_res_block_size = 2`), latent MoE
+//! (`routed_expert_hidden_size < hidden_size` with `routed_expert_norm`), `situ` activation,
+//! nested `text_config` + `language_model.` prefix (ignoring `vision_tower.*` / `mm_projector.*`),
+//! HF-to-`kimi-k3` GGUF round-trip, CUDA paged, and Vulkan paged.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use inference::{
+    GgufModelBuilder, Model, ModelDType, PagedAttentionMetaBuilder, PromptInput,
+    PromptLogitsRequest, TextModelBuilder,
+};
+use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
+use inference_quant::requantize::{
+    DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source,
+};
+use inference_tensor::{Device, Tensor};
+use rand::{SeedableRng, rngs::StdRng};
+use rand_distr::{Distribution, Normal};
+
+const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
+const TOKENIZER: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/paddleocr_vl/tiny/tokenizer.json"
+);
+const FIXTURE_FILES: [&str; 3] = [
+    "chat_template.jinja",
+    "generation_config.json",
+    "tokenizer_config.json",
+];
+const CONVERTED_GGUF: &str = "kimi_k3_tiny.gguf";
+
+const VOCAB: usize = 266;
+const HIDDEN: usize = 128;
+const LATENT_HIDDEN: usize = 64;
+const FFN: usize = 96;
+const LAYERS: usize = 5;
+// One-based MLA layer indices (layers 0, 1, 3 are KDA; layers 2, 4 are MLA).
+const FULL_ATTN_LAYERS: [usize; 2] = [3, 5];
+// Head width 64 exercises the CUDA and Vulkan KDA kernels.
+const KDA_HEADS: usize = 2;
+const KDA_HEAD_DIM: usize = 64;
+const KDA_WIDTH: usize = KDA_HEADS * KDA_HEAD_DIM;
+const CONV: usize = 4;
+const MLA_HEADS: usize = 2;
+const Q_LORA: usize = 64;
+// Latent 512 + rope 64 exercises the CUDA MLA paged-latent decode kernel.
+const KV_LORA: usize = 512;
+const NOPE: usize = 16;
+const ROPE: usize = 64;
+const V_HEAD: usize = 16;
+const EXPERTS: usize = 6;
+const TOP_K_EXPERTS: usize = 2;
+const MOE_FFN: usize = 32;
+const ATTN_RES_BLOCK_SIZE: usize = 2;
+const SITU_BETA: f64 = 4.0;
+const SITU_LINEAR_BETA: f64 = 25.0;
+const GATE_LOWER_BOUND: f64 = -5.0;
+
+const WEIGHT_STD: f32 = 0.1;
+const WEIGHT_SEED: u64 = 0x4B33_71A1;
+const LOGPROB_TOL: f32 = 5e-3;
+#[cfg(feature = "cuda")]
+const CUDA_LOGPROB_TOL: f32 = 5e-3;
+#[cfg(feature = "vulkan")]
+const VULKAN_LOGPROB_TOL: f32 = 2e-2;
+
+fn float_plan() -> RequantizePlan {
+    RequantizePlan {
+        rules: Vec::new(),
+        imatrix: None,
+        quantizer: Quantizer::LlamaCpp,
+        reuse: Vec::new(),
+        only: None,
+        gpu: None,
+        hessians: None,
+        hessian_weights_only: false,
+        gptq_damp: DEFAULT_GPTQ_DAMP,
+        report_hessians: None,
+        checkpoint: None,
+    }
+}
+
+fn rand_tensor(rng: &mut StdRng, shape: &[usize], std_dev: f32) -> anyhow::Result<Tensor> {
+    let normal = Normal::new(0f32, std_dev)?;
+    let count = shape.iter().product::<usize>();
+    let data = (0..count).map(|_| normal.sample(rng)).collect::<Vec<_>>();
+    Ok(Tensor::from_vec(data, shape, &Device::Cpu)?)
+}
+
+fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
+    Ok((rand_tensor(rng, shape, 0.1)? + 1.0)?)
+}
+
+fn make_prompt(len: usize, stride: usize, bias: usize) -> Vec<u32> {
+    (0..len)
+        .map(|i| (((i * stride + bias) % (VOCAB - 2)) + 2) as u32)
+        .collect()
+}
+
+fn build_tiny_kimi_k3(
+    attn_res_block_size: usize,
+    gate_lower_bound: Option<f64>,
+) -> anyhow::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    for file in FIXTURE_FILES {
+        std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;
+    }
+    std::fs::copy(TOKENIZER, dir.path().join("tokenizer.json"))?;
+
+    let mut linear_attn = serde_json::json!({
+        "full_attn_layers": FULL_ATTN_LAYERS,
+        "head_dim": KDA_HEAD_DIM,
+        "num_heads": KDA_HEADS,
+        "short_conv_kernel_size": CONV,
+    });
+    if let Some(lb) = gate_lower_bound {
+        linear_attn["gate_lower_bound"] = serde_json::json!(lb);
+    }
+
+    let config = serde_json::json!({
+        "architectures": ["KimiK3ForConditionalGeneration"],
+        "model_type": "kimi_k3",
+        "text_config": {
+            "model_type": "kimi_linear",
+            "vocab_size": VOCAB,
+            "hidden_size": HIDDEN,
+            "intermediate_size": FFN,
+            "num_hidden_layers": LAYERS,
+            "num_attention_heads": MLA_HEADS,
+            "num_key_value_heads": MLA_HEADS,
+            "rms_norm_eps": 1e-5,
+            "tie_word_embeddings": false,
+            "q_lora_rank": Q_LORA,
+            "kv_lora_rank": KV_LORA,
+            "qk_nope_head_dim": NOPE,
+            "qk_rope_head_dim": ROPE,
+            "v_head_dim": V_HEAD,
+            "mla_use_nope": true,
+            "num_experts": EXPERTS,
+            "num_experts_per_token": TOP_K_EXPERTS,
+            "moe_intermediate_size": MOE_FFN,
+            "num_shared_experts": 1,
+            "first_k_dense_replace": 1,
+            "moe_layer_freq": 1,
+            "moe_renormalize": true,
+            "moe_router_activation_func": "sigmoid",
+            "routed_scaling_factor": 1.5,
+            "num_expert_group": 1,
+            "topk_group": 1,
+            "routed_expert_hidden_size": LATENT_HIDDEN,
+            "attn_res_block_size": attn_res_block_size,
+            "hidden_act": "situ",
+            "activation_situ_beta": SITU_BETA,
+            "activation_situ_linear_beta": SITU_LINEAR_BETA,
+            "model_max_length": 512,
+            "linear_attn_config": linear_attn,
+        }
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED);
+    let mut weights = HashMap::from([
+        (
+            "language_model.model.embed_tokens.weight".to_string(),
+            rand_tensor(rng, &[VOCAB, HIDDEN], WEIGHT_STD)?,
+        ),
+        (
+            "language_model.model.norm.weight".to_string(),
+            near_one(rng, &[HIDDEN])?,
+        ),
+        (
+            "language_model.lm_head.weight".to_string(),
+            rand_tensor(rng, &[VOCAB, HIDDEN], WEIGHT_STD)?,
+        ),
+        // Dummy vision tensors to verify both the text loader and GGUF converter ignore them.
+        (
+            "vision_tower.patch_embed.proj.weight".to_string(),
+            rand_tensor(rng, &[4, 3, 2, 2], WEIGHT_STD)?,
+        ),
+        (
+            "mm_projector.linear.weight".to_string(),
+            rand_tensor(rng, &[HIDDEN, 4], WEIGHT_STD)?,
+        ),
+    ]);
+
+    if attn_res_block_size > 0 {
+        weights.insert(
+            "language_model.model.output_attn_res_norm.weight".to_string(),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            "language_model.model.output_attn_res_proj.weight".to_string(),
+            rand_tensor(rng, &[1, HIDDEN], 0.25)?,
+        );
+    }
+
+    for layer in 0..LAYERS {
+        let l = format!("language_model.model.layers.{layer}");
+        weights.insert(
+            format!("{l}.input_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{l}.post_attention_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        if attn_res_block_size > 0 {
+            for res_prefix in ["self_attention_res", "mlp_res"] {
+                weights.insert(
+                    format!("{l}.{res_prefix}_norm.weight"),
+                    near_one(rng, &[HIDDEN])?,
+                );
+                weights.insert(
+                    format!("{l}.{res_prefix}_proj.weight"),
+                    rand_tensor(rng, &[1, HIDDEN], 0.25)?,
+                );
+            }
+        }
+
+        let a = format!("{l}.self_attn");
+        if FULL_ATTN_LAYERS.contains(&(layer + 1)) {
+            weights.insert(
+                format!("{a}.q_a_proj.weight"),
+                rand_tensor(rng, &[Q_LORA, HIDDEN], WEIGHT_STD)?,
+            );
+            weights.insert(
+                format!("{a}.q_a_layernorm.weight"),
+                near_one(rng, &[Q_LORA])?,
+            );
+            weights.insert(
+                format!("{a}.q_b_proj.weight"),
+                rand_tensor(rng, &[MLA_HEADS * (NOPE + ROPE), Q_LORA], WEIGHT_STD)?,
+            );
+            weights.insert(
+                format!("{a}.kv_a_proj_with_mqa.weight"),
+                rand_tensor(rng, &[KV_LORA + ROPE, HIDDEN], WEIGHT_STD)?,
+            );
+            weights.insert(
+                format!("{a}.kv_a_layernorm.weight"),
+                near_one(rng, &[KV_LORA])?,
+            );
+            weights.insert(
+                format!("{a}.kv_b_proj.weight"),
+                rand_tensor(rng, &[MLA_HEADS * (NOPE + V_HEAD), KV_LORA], WEIGHT_STD)?,
+            );
+            weights.insert(
+                format!("{a}.g_proj.weight"),
+                rand_tensor(rng, &[MLA_HEADS * V_HEAD, HIDDEN], WEIGHT_STD)?,
+            );
+            weights.insert(
+                format!("{a}.o_proj.weight"),
+                rand_tensor(rng, &[HIDDEN, MLA_HEADS * V_HEAD], WEIGHT_STD)?,
+            );
+        } else {
+            for proj in ["q_proj", "k_proj", "v_proj", "g_proj"] {
+                weights.insert(
+                    format!("{a}.{proj}.weight"),
+                    rand_tensor(rng, &[KDA_WIDTH, HIDDEN], WEIGHT_STD)?,
+                );
+            }
+            for conv in ["q_conv1d", "k_conv1d", "v_conv1d"] {
+                weights.insert(
+                    format!("{a}.{conv}.weight"),
+                    rand_tensor(rng, &[KDA_WIDTH, 1, CONV], WEIGHT_STD)?,
+                );
+            }
+            weights.insert(
+                format!("{a}.f_a_proj.weight"),
+                rand_tensor(rng, &[KDA_HEAD_DIM, HIDDEN], WEIGHT_STD)?,
+            );
+            weights.insert(
+                format!("{a}.f_b_proj.weight"),
+                rand_tensor(rng, &[KDA_WIDTH, KDA_HEAD_DIM], WEIGHT_STD)?,
+            );
+            weights.insert(
+                format!("{a}.b_proj.weight"),
+                rand_tensor(rng, &[KDA_HEADS, HIDDEN], WEIGHT_STD)?,
+            );
+            weights.insert(
+                format!("{a}.dt_bias"),
+                rand_tensor(rng, &[KDA_WIDTH], WEIGHT_STD)?,
+            );
+            weights.insert(format!("{a}.A_log"), rand_tensor(rng, &[KDA_HEADS], 0.3)?);
+            weights.insert(
+                format!("{a}.o_norm.weight"),
+                near_one(rng, &[KDA_HEAD_DIM])?,
+            );
+            weights.insert(
+                format!("{a}.o_proj.weight"),
+                rand_tensor(rng, &[HIDDEN, KDA_WIDTH], WEIGHT_STD)?,
+            );
+        }
+
+        if layer == 0 {
+            weights.insert(
+                format!("{l}.mlp.gate_proj.weight"),
+                rand_tensor(rng, &[FFN, HIDDEN], WEIGHT_STD)?,
+            );
+            weights.insert(
+                format!("{l}.mlp.up_proj.weight"),
+                rand_tensor(rng, &[FFN, HIDDEN], WEIGHT_STD)?,
+            );
+            weights.insert(
+                format!("{l}.mlp.down_proj.weight"),
+                rand_tensor(rng, &[HIDDEN, FFN], WEIGHT_STD)?,
+            );
+            continue;
+        }
+
+        let m = format!("{l}.block_sparse_moe");
+        weights.insert(
+            format!("{m}.gate.weight"),
+            rand_tensor(rng, &[EXPERTS, HIDDEN], 0.5)?,
+        );
+        weights.insert(
+            format!("{m}.gate.e_score_correction_bias"),
+            rand_tensor(rng, &[EXPERTS], 0.2)?,
+        );
+        weights.insert(
+            format!("{m}.routed_expert_down_proj.weight"),
+            rand_tensor(rng, &[LATENT_HIDDEN, HIDDEN], WEIGHT_STD)?,
+        );
+        weights.insert(
+            format!("{m}.routed_expert_norm.weight"),
+            near_one(rng, &[LATENT_HIDDEN])?,
+        );
+        weights.insert(
+            format!("{m}.routed_expert_up_proj.weight"),
+            rand_tensor(rng, &[HIDDEN, LATENT_HIDDEN], WEIGHT_STD)?,
+        );
+        for e in 0..EXPERTS {
+            let ep = format!("{m}.experts.{e}");
+            weights.insert(
+                format!("{ep}.w1.weight"),
+                rand_tensor(rng, &[MOE_FFN, LATENT_HIDDEN], WEIGHT_STD)?,
+            );
+            weights.insert(
+                format!("{ep}.w3.weight"),
+                rand_tensor(rng, &[MOE_FFN, LATENT_HIDDEN], WEIGHT_STD)?,
+            );
+            weights.insert(
+                format!("{ep}.w2.weight"),
+                rand_tensor(rng, &[LATENT_HIDDEN, MOE_FFN], WEIGHT_STD)?,
+            );
+        }
+        weights.insert(
+            format!("{m}.shared_experts.gate_proj.weight"),
+            rand_tensor(rng, &[MOE_FFN, HIDDEN], WEIGHT_STD)?,
+        );
+        weights.insert(
+            format!("{m}.shared_experts.up_proj.weight"),
+            rand_tensor(rng, &[MOE_FFN, HIDDEN], WEIGHT_STD)?,
+        );
+        weights.insert(
+            format!("{m}.shared_experts.down_proj.weight"),
+            rand_tensor(rng, &[HIDDEN, MOE_FFN], WEIGHT_STD)?,
+        );
+    }
+
+    inference_tensor::safetensors::save(&weights, dir.path().join("model.safetensors"))?;
+    Ok(dir)
+}
+
+fn convert_to_gguf(hf_dir: &Path, gguf_dir: &Path) -> anyhow::Result<()> {
+    let source = HfGgufSource::open(
+        hf_dir,
+        &ConvertOptions {
+            outtype: Some(FloatType::F32),
+            tokenizer_pre: Some("kimi-k2".to_string()),
+        },
+    )?;
+    requantize_source(
+        &source,
+        &gguf_dir.join(CONVERTED_GGUF),
+        &float_plan(),
+        |_, _, _| {},
+    )?;
+    Ok(())
+}
+
+async fn load_hf_cpu(dir: &Path, paged: bool) -> anyhow::Result<Model> {
+    let mut b = TextModelBuilder::new(dir.to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu();
+    if paged {
+        b = b.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+    }
+    Ok(b.build().await?)
+}
+
+async fn load_gguf_cpu(gguf_dir: &Path, tok_dir: &Path, paged: bool) -> anyhow::Result<Model> {
+    let mut b = GgufModelBuilder::new(gguf_dir.to_string_lossy(), vec![CONVERTED_GGUF.to_string()])
+        .with_tok_model_id(tok_dir.to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu();
+    if paged {
+        b = b.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+    }
+    Ok(b.build().await?)
+}
+
+async fn prompt_logprobs(model: &Model, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+    let request = PromptLogitsRequest {
+        reference: None,
+        record_from: None,
+        decode_from: None,
+        model: None,
+        prompt: PromptInput::Tokens(tokens.to_vec()),
+        output: Default::default(),
+        audio: Vec::new(),
+    };
+    Ok(model
+        .prompt_logits(request)
+        .await?
+        .token_logprobs
+        .into_iter()
+        .skip(1)
+        .map(|v| v.unwrap_or(f32::NAN))
+        .collect())
+}
+
+async fn greedy_decode(
+    model: &Model,
+    prompt: &[u32],
+    max_tokens: usize,
+) -> anyhow::Result<Vec<(u32, f32)>> {
+    let request = serde_json::json!({
+        "model": "default",
+        "prompt": prompt,
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "logprobs": 1,
+        "ignore_eos": true,
+    });
+    let response: serde_json::Value = serde_json::from_str(
+        &model
+            .completion_json(request.to_string().as_bytes())
+            .await?,
+    )?;
+    let steps = response["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing logprobs in {response}"))?;
+    Ok(steps
+        .iter()
+        .map(|step| {
+            let top = &step["top_logprobs"][0];
+            (
+                top["token"].as_u64().unwrap_or_default() as u32,
+                top["logprob"].as_f64().unwrap_or_default() as f32,
+            )
+        })
+        .collect())
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+fn assert_logprobs_close(label: &str, a: &[f32], b: &[f32], tol: f32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        a.len() == b.len(),
+        "{label}: len {} != {}",
+        a.len(),
+        b.len()
+    );
+    let d = max_abs_diff(a, b);
+    anyhow::ensure!(d < tol, "{label}: max diff {d} >= tol {tol}");
+    Ok(())
+}
+
+fn assert_decode_close(
+    label: &str,
+    a: &[(u32, f32)],
+    b: &[(u32, f32)],
+    tol: f32,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        a.len() == b.len(),
+        "{label}: len {} != {}",
+        a.len(),
+        b.len()
+    );
+    for (i, (&(ta, la), &(tb, lb))) in a.iter().zip(b).enumerate() {
+        anyhow::ensure!(ta == tb, "{label} step {i}: token {ta} != {tb}");
+        anyhow::ensure!(
+            (la - lb).abs() < tol,
+            "{label} step {i}: logprob {la} vs {lb} (diff {}, tol {tol})",
+            (la - lb).abs()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn kimi_k3_tiny_cpu_and_gguf_roundtrip() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let full_dir = build_tiny_kimi_k3(ATTN_RES_BLOCK_SIZE, Some(GATE_LOWER_BOUND))?;
+    let no_res_dir = build_tiny_kimi_k3(0, Some(GATE_LOWER_BOUND))?;
+    let no_lb_dir = build_tiny_kimi_k3(ATTN_RES_BLOCK_SIZE, None)?;
+    let gguf_dir = tempfile::tempdir()?;
+    convert_to_gguf(full_dir.path(), gguf_dir.path())?;
+
+    let cpu_non_paged = load_hf_cpu(full_dir.path(), false).await?;
+    let cpu_paged = load_hf_cpu(full_dir.path(), true).await?;
+    let cpu_no_res = load_hf_cpu(no_res_dir.path(), false).await?;
+    let cpu_no_lb = load_hf_cpu(no_lb_dir.path(), false).await?;
+    let gguf_non_paged = load_gguf_cpu(gguf_dir.path(), full_dir.path(), false).await?;
+    let gguf_paged = load_gguf_cpu(gguf_dir.path(), full_dir.path(), true).await?;
+
+    let prompt = make_prompt(24, 7, 3);
+    let np_lp = prompt_logprobs(&cpu_non_paged, &prompt).await?;
+    let pg_lp = prompt_logprobs(&cpu_paged, &prompt).await?;
+    let no_res_lp = prompt_logprobs(&cpu_no_res, &prompt).await?;
+    let no_lb_lp = prompt_logprobs(&cpu_no_lb, &prompt).await?;
+    let gn_lp = prompt_logprobs(&gguf_non_paged, &prompt).await?;
+    let gp_lp = prompt_logprobs(&gguf_paged, &prompt).await?;
+
+    assert!(
+        max_abs_diff(&np_lp, &no_res_lp) > 1e-2,
+        "cross-layer residual attention did not affect logprobs"
+    );
+    assert!(
+        max_abs_diff(&np_lp, &no_lb_lp) > 1e-3,
+        "KDA gate_lower_bound did not affect logprobs"
+    );
+    assert_logprobs_close("CPU paged vs non-paged", &np_lp, &pg_lp, LOGPROB_TOL)?;
+    assert_logprobs_close("GGUF non-paged vs HF", &np_lp, &gn_lp, LOGPROB_TOL)?;
+    assert_logprobs_close("GGUF paged vs HF paged", &pg_lp, &gp_lp, LOGPROB_TOL)?;
+
+    let np_dec = greedy_decode(&cpu_non_paged, &prompt, 6).await?;
+    let pg_dec = greedy_decode(&cpu_paged, &prompt, 6).await?;
+    let gn_dec = greedy_decode(&gguf_non_paged, &prompt, 6).await?;
+    let gp_dec = greedy_decode(&gguf_paged, &prompt, 6).await?;
+
+    assert_decode_close("CPU paged decode", &np_dec, &pg_dec, LOGPROB_TOL)?;
+    assert_decode_close("GGUF non-paged decode", &np_dec, &gn_dec, LOGPROB_TOL)?;
+    assert_decode_close("GGUF paged decode", &pg_dec, &gp_dec, LOGPROB_TOL)?;
+
+    // Self-consistency: prefill scoring over prompt + decoded tokens must match decode logprobs.
+    let mut extended = prompt.clone();
+    extended.extend(np_dec.iter().map(|&(tok, _)| tok));
+    let full_lp = prompt_logprobs(&cpu_non_paged, &extended).await?;
+    let decode_tail = &full_lp[prompt.len() - 1..prompt.len() - 1 + np_dec.len()];
+    let dec_only: Vec<f32> = np_dec.iter().map(|&(_, lp)| lp).collect();
+    assert_logprobs_close(
+        "decode vs prefill self-consistency",
+        decode_tail,
+        &dec_only,
+        1e-3,
+    )?;
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn kimi_k3_tiny_cuda_paged_matches_cpu() -> anyhow::Result<()> {
+    if Device::new_cuda(0).is_err() {
+        eprintln!("SKIP kimi_k3_tiny_cuda_paged_matches_cpu: no CUDA device");
+        return Ok(());
+    }
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let dir = build_tiny_kimi_k3(ATTN_RES_BLOCK_SIZE, Some(GATE_LOWER_BOUND))?;
+    let gguf_dir = tempfile::tempdir()?;
+    convert_to_gguf(dir.path(), gguf_dir.path())?;
+
+    let cpu = load_hf_cpu(dir.path(), false).await?;
+    let cuda_hf = TextModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let cuda_gguf = GgufModelBuilder::new(
+        gguf_dir.path().to_string_lossy(),
+        vec![CONVERTED_GGUF.to_string()],
+    )
+    .with_tok_model_id(dir.path().to_string_lossy())
+    .with_dtype(ModelDType::F32)
+    .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+    .build()
+    .await?;
+
+    let prompt = make_prompt(24, 7, 3);
+    let c_lp = prompt_logprobs(&cpu, &prompt).await?;
+    let c_dec = greedy_decode(&cpu, &prompt, 6).await?;
+    for (label, model) in [("CUDA HF", &cuda_hf), ("CUDA GGUF", &cuda_gguf)] {
+        let g_lp = prompt_logprobs(model, &prompt).await?;
+        let g_dec = greedy_decode(model, &prompt, 6).await?;
+        assert_logprobs_close(label, &c_lp, &g_lp, CUDA_LOGPROB_TOL)?;
+        assert_decode_close(label, &c_dec, &g_dec, CUDA_LOGPROB_TOL)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn kimi_k3_tiny_vulkan_paged_matches_cpu() -> anyhow::Result<()> {
+    if Device::new_vulkan(0).is_err() {
+        eprintln!("SKIP kimi_k3_tiny_vulkan_paged_matches_cpu: no Vulkan device");
+        return Ok(());
+    }
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let dir = build_tiny_kimi_k3(ATTN_RES_BLOCK_SIZE, Some(GATE_LOWER_BOUND))?;
+    let gguf_dir = tempfile::tempdir()?;
+    convert_to_gguf(dir.path(), gguf_dir.path())?;
+
+    let cpu = load_hf_cpu(dir.path(), false).await?;
+    let vk_hf = TextModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let vk_gguf = GgufModelBuilder::new(
+        gguf_dir.path().to_string_lossy(),
+        vec![CONVERTED_GGUF.to_string()],
+    )
+    .with_tok_model_id(dir.path().to_string_lossy())
+    .with_dtype(ModelDType::F32)
+    .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+    .build()
+    .await?;
+
+    let prompt = make_prompt(24, 7, 3);
+    let c_lp = prompt_logprobs(&cpu, &prompt).await?;
+    let c_dec = greedy_decode(&cpu, &prompt, 6).await?;
+    for (label, model) in [("Vulkan HF", &vk_hf), ("Vulkan GGUF", &vk_gguf)] {
+        let v_lp = prompt_logprobs(model, &prompt).await?;
+        let v_dec = greedy_decode(model, &prompt, 6).await?;
+        assert_logprobs_close(label, &c_lp, &v_lp, VULKAN_LOGPROB_TOL)?;
+        assert_decode_close(label, &c_dec, &v_dec, VULKAN_LOGPROB_TOL)?;
+    }
+    Ok(())
+}

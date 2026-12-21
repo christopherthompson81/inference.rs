@@ -112,6 +112,8 @@ impl Config {
             head_dim: self.linear_attn_config.head_dim,
             conv_kernel: self.linear_attn_config.short_conv_kernel_size,
             norm_eps: self.rms_norm_eps,
+            full_rank_gate: false,
+            gate_lower_bound: None,
             quantization_config: self.quantization_config.clone(),
         }
     }
@@ -162,6 +164,7 @@ impl Config {
                     },
                 },
                 expert_proj_names: crate::moe::ExpertProjNames::MIXTRAL,
+                latent_hidden_size: None,
             }),
             attn: MlaConfig {
                 q_lora_rank: self.q_lora_rank,
@@ -176,6 +179,7 @@ impl Config {
                 qk_norm_eps: None,
                 dsa: None,
                 dsa_full_layers: Vec::new(),
+                output_gate: false,
                 label: "Kimi-Linear",
             },
         }
