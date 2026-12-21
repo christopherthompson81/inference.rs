@@ -10,10 +10,9 @@ use std::process::Command;
 use std::sync::Arc;
 
 use inference::{
-    GgufModelBuilder, Model, ModelDType, MultimodalMessages, MultimodalModelBuilder,
-    PagedAttentionMetaBuilder, RequestBuilder, TextMessageRole, VideoInput,
+    GgufModelBuilder, ModelDType, MultimodalModelBuilder, PagedAttentionMetaBuilder,
+    RequestBuilder, VideoInput,
 };
-use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
 use inference_gguf::mmproj_writer::write_mmproj;
 use inference_models_other::minimax_m3_vl::{
     Config, MinimaxM3ClipSpec, MinimaxM3VlModel, MinimaxM3VlSpecificArgs,
@@ -26,12 +25,14 @@ use inference_nn::attention::FlashParams;
 use inference_nn::device_map::DummyDeviceMapper;
 use inference_nn::model::{ModelForwardContext, MultimodalModel, NormalLoadingMetadata};
 use inference_nn::paged_attention::AttentionImplementation;
-use inference_quant::requantize::{
-    DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source,
-};
 use inference_tensor::{DType, Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
-use rand_distr::{Distribution, Normal};
+
+use crate::minimax_m3_tiny::{insert_minimax_m3_text_weights, minimax_m3_text_config};
+use crate::tiny_harness::{
+    assert_max_diff, assert_trace_matches, convert_hf_to_gguf, encoder_cache_stats,
+    near_one as near_one_std, patchify_rgb_frames, rand_tensor, synthetic_image, trace,
+};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
 const TOKENIZER: &str = concat!(
@@ -52,30 +53,6 @@ const VIDEO_TOKEN_ID: u32 = 269;
 const VOCAB: usize = 270;
 
 const HIDDEN: usize = 64;
-const DENSE_INTER: usize = 96;
-const MOE_INTER: usize = 48;
-const SHARED_INTER: usize = 48;
-const LAYERS: usize = 4;
-const MOE_LAYER_FREQ: [u8; LAYERS] = [0, 1, 1, 1];
-const SPARSE_ATTENTION_FREQ: [u8; LAYERS] = [0, 1, 1, 1];
-const HEADS: usize = 4;
-const KV_HEADS: usize = 2;
-const HEAD_DIM: usize = 32;
-const ROTARY_DIM: usize = 16;
-const INDEX_HEADS: usize = 2;
-const INDEX_DIM: usize = 32;
-const BLOCK_SIZE: usize = 4;
-const TOPK_BLOCKS: usize = 2;
-const LOCAL_BLOCKS: usize = 1;
-const EXPERTS: usize = 4;
-const TOP_K: usize = 2;
-const N_SHARED_EXPERTS: usize = 1;
-const ROUTED_SCALING: f64 = 2.0;
-const SWIGLU_ALPHA: f64 = 1.702;
-const SWIGLU_LIMIT: f64 = 7.0;
-const MAX_POS: usize = 512;
-const RMS_EPS: f64 = 1e-6;
-const ROPE_THETA: f64 = 5_000_000.0;
 
 // V_HEADS=3, V_HIDDEN=48 => V_HEAD_DIM=16 => ah=2, rot_dim=12, unrotated tail pad=4.
 const V_HIDDEN: usize = 48;
@@ -101,35 +78,12 @@ const CUDA_LOGPROB_TOL: f32 = 1e-2;
 #[cfg(feature = "vulkan")]
 const VULKAN_LOGPROB_TOL: f32 = 2e-2;
 
-fn float_plan() -> RequantizePlan {
-    RequantizePlan {
-        rules: Vec::new(),
-        imatrix: None,
-        quantizer: Quantizer::LlamaCpp,
-        reuse: Vec::new(),
-        only: None,
-        gpu: None,
-        hessians: None,
-        hessian_weights_only: false,
-        gptq_damp: DEFAULT_GPTQ_DAMP,
-        report_hessians: None,
-        checkpoint: None,
-    }
-}
-
-fn rand_tensor(rng: &mut StdRng, shape: &[usize], std_dev: f32) -> anyhow::Result<Tensor> {
-    let normal = Normal::new(0f32, std_dev)?;
-    let n: usize = shape.iter().product();
-    let data: Vec<f32> = (0..n).map(|_| normal.sample(rng)).collect();
-    Ok(Tensor::from_vec(data, shape, &Device::Cpu)?)
-}
-
 fn near_zero(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
     rand_tensor(rng, shape, 0.05)
 }
 
 fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
-    Ok((rand_tensor(rng, shape, 0.05)? + 1.0)?)
+    near_one_std(rng, shape, 0.05)
 }
 
 fn write_extended_tokenizer(dest: &Path) -> anyhow::Result<()> {
@@ -219,168 +173,14 @@ fn build_tiny_minimax_m3_vl(
                 "temporal_patch_size": V_TEMPORAL,
             }
         },
-        "text_config": {
-            "model_type": "minimax_m3_vl_text",
-            "vocab_size": VOCAB,
-            "hidden_size": HIDDEN,
-            "intermediate_size": MOE_INTER,
-            "dense_intermediate_size": DENSE_INTER,
-            "shared_intermediate_size": SHARED_INTER,
-            "num_hidden_layers": LAYERS,
-            "num_attention_heads": HEADS,
-            "num_key_value_heads": KV_HEADS,
-            "head_dim": HEAD_DIM,
-            "hidden_act": "swigluoai",
-            "swiglu_alpha": SWIGLU_ALPHA,
-            "swiglu_limit": SWIGLU_LIMIT,
-            "max_position_embeddings": MAX_POS,
-            "rms_norm_eps": RMS_EPS,
-            "use_gemma_norm": true,
-            "rope_theta": ROPE_THETA,
-            "rotary_dim": ROTARY_DIM,
-            "num_local_experts": EXPERTS,
-            "num_experts_per_tok": TOP_K,
-            "n_shared_experts": N_SHARED_EXPERTS,
-            "routed_scaling_factor": ROUTED_SCALING,
-            "moe_layer_freq": MOE_LAYER_FREQ,
-            "sparse_attention_config": {
-                "use_sparse_attention": true,
-                "sparse_num_index_heads": INDEX_HEADS,
-                "sparse_index_dim": INDEX_DIM,
-                "sparse_block_size": BLOCK_SIZE,
-                "sparse_topk_blocks": TOPK_BLOCKS,
-                "sparse_local_block": LOCAL_BLOCKS,
-                "sparse_init_block": 0,
-                "sparse_attention_freq": SPARSE_ATTENTION_FREQ,
-            },
-            "tie_word_embeddings": false
-        }
+        "text_config": minimax_m3_text_config(VOCAB),
     });
     let config_str = serde_json::to_string_pretty(&config)?;
     std::fs::write(dir.path().join("config.json"), &config_str)?;
 
     let mut rng = StdRng::seed_from_u64(seed);
     let mut weights: HashMap<String, Tensor> = HashMap::new();
-    let q_width = HEADS * HEAD_DIM;
-    let kv_width = KV_HEADS * HEAD_DIM;
-
-    weights.insert(
-        "language_model.model.embed_tokens.weight".into(),
-        rand_tensor(&mut rng, &[VOCAB, HIDDEN], WEIGHT_STD)?,
-    );
-    weights.insert(
-        "language_model.model.norm.weight".into(),
-        near_zero(&mut rng, &[HIDDEN])?,
-    );
-    weights.insert(
-        "language_model.lm_head.weight".into(),
-        rand_tensor(&mut rng, &[VOCAB, HIDDEN], WEIGHT_STD)?,
-    );
-
-    for layer in 0..LAYERS {
-        let p = format!("language_model.model.layers.{layer}");
-        weights.insert(
-            format!("{p}.input_layernorm.weight"),
-            near_zero(&mut rng, &[HIDDEN])?,
-        );
-        weights.insert(
-            format!("{p}.post_attention_layernorm.weight"),
-            near_zero(&mut rng, &[HIDDEN])?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.q_proj.weight"),
-            rand_tensor(&mut rng, &[q_width, HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.k_proj.weight"),
-            rand_tensor(&mut rng, &[kv_width, HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.v_proj.weight"),
-            rand_tensor(&mut rng, &[kv_width, HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.o_proj.weight"),
-            rand_tensor(&mut rng, &[HIDDEN, q_width], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.q_norm.weight"),
-            near_zero(&mut rng, &[HEAD_DIM])?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.k_norm.weight"),
-            near_zero(&mut rng, &[HEAD_DIM])?,
-        );
-        if SPARSE_ATTENTION_FREQ[layer] != 0 {
-            weights.insert(
-                format!("{p}.self_attn.index_q_proj.weight"),
-                rand_tensor(&mut rng, &[INDEX_HEADS * INDEX_DIM, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.self_attn.index_k_proj.weight"),
-                rand_tensor(&mut rng, &[INDEX_DIM, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.self_attn.index_q_norm.weight"),
-                near_zero(&mut rng, &[INDEX_DIM])?,
-            );
-            weights.insert(
-                format!("{p}.self_attn.index_k_norm.weight"),
-                near_zero(&mut rng, &[INDEX_DIM])?,
-            );
-        }
-        if MOE_LAYER_FREQ[layer] == 0 {
-            weights.insert(
-                format!("{p}.mlp.gate_proj.weight"),
-                rand_tensor(&mut rng, &[DENSE_INTER, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.mlp.up_proj.weight"),
-                rand_tensor(&mut rng, &[DENSE_INTER, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.mlp.down_proj.weight"),
-                rand_tensor(&mut rng, &[HIDDEN, DENSE_INTER], WEIGHT_STD)?,
-            );
-        } else {
-            weights.insert(
-                format!("{p}.block_sparse_moe.gate.weight"),
-                rand_tensor(&mut rng, &[EXPERTS, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.block_sparse_moe.e_score_correction_bias"),
-                rand_tensor(&mut rng, &[EXPERTS], 0.2)?,
-            );
-            for e in 0..EXPERTS {
-                let ep = format!("{p}.block_sparse_moe.experts.{e}");
-                weights.insert(
-                    format!("{ep}.w1.weight"),
-                    rand_tensor(&mut rng, &[MOE_INTER, HIDDEN], WEIGHT_STD)?,
-                );
-                weights.insert(
-                    format!("{ep}.w2.weight"),
-                    rand_tensor(&mut rng, &[HIDDEN, MOE_INTER], WEIGHT_STD)?,
-                );
-                weights.insert(
-                    format!("{ep}.w3.weight"),
-                    rand_tensor(&mut rng, &[MOE_INTER, HIDDEN], WEIGHT_STD)?,
-                );
-            }
-            let sp = format!("{p}.block_sparse_moe.shared_experts");
-            weights.insert(
-                format!("{sp}.gate_proj.weight"),
-                rand_tensor(&mut rng, &[SHARED_INTER, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{sp}.up_proj.weight"),
-                rand_tensor(&mut rng, &[SHARED_INTER, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{sp}.down_proj.weight"),
-                rand_tensor(&mut rng, &[HIDDEN, SHARED_INTER], WEIGHT_STD)?,
-            );
-        }
-    }
+    insert_minimax_m3_text_weights(&mut rng, &mut weights, VOCAB, WEIGHT_STD)?;
 
     // Native MiniMax-M3 vision tower + dual-stage GELU projector weights.
     let vt = "vision_tower.vision_model";
@@ -477,74 +277,17 @@ fn build_tiny_minimax_m3_vl(
     Ok((dir, weights, config_str))
 }
 
-fn synthetic_image(width: u32, height: u32, offset: u32) -> image::DynamicImage {
-    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(width, height, |x, y| {
-        image::Rgb([
-            ((x * 13 + y * 7 + offset * 29) % 251) as u8,
-            ((x * 5 + y * 19 + offset * 43) % 241) as u8,
-            ((x * 11 + y * 3 + offset * 61) % 239) as u8,
-        ])
-    }))
-}
-
 fn patchify_frames(
     frames: &[&image::DynamicImage],
 ) -> anyhow::Result<(Tensor, (usize, usize, usize))> {
-    let h = IMG_SIZE as usize;
-    let w = IMG_SIZE as usize;
-    let hw = h * w;
-    let gh = h / V_PATCH;
-    let gw = w / V_PATCH;
-    let mut frames_chw = Vec::with_capacity(frames.len());
-    for img in frames {
-        let rgb = img.to_rgb8();
-        let mut chw = vec![0f32; 3 * hw];
-        for y in 0..h {
-            for x in 0..w {
-                let px = rgb.get_pixel(x as u32, y as u32).0;
-                let idx = y * w + x;
-                for c in 0..3 {
-                    let v = f64::from(px[c]) / 255.0;
-                    chw[c * hw + idx] = ((v - OPENAI_CLIP_MEAN[c]) / OPENAI_CLIP_STD[c]) as f32;
-                }
-            }
-        }
-        frames_chw.push(chw);
-    }
-    let pad = (V_TEMPORAL - (frames_chw.len() % V_TEMPORAL)) % V_TEMPORAL;
-    if let Some(last) = frames_chw.last().cloned() {
-        for _ in 0..pad {
-            frames_chw.push(last.clone());
-        }
-    }
-    let grid_t = frames_chw.len() / V_TEMPORAL;
-    let patch_dim = 3 * V_TEMPORAL * V_PATCH * V_PATCH;
-    let mut out = Vec::with_capacity(grid_t * gh * gw * patch_dim);
-    for chunk in frames_chw.chunks(V_TEMPORAL) {
-        for hb in 0..(gh / V_MERGE) {
-            for wb in 0..(gw / V_MERGE) {
-                for mh in 0..V_MERGE {
-                    for mw in 0..V_MERGE {
-                        let pr = hb * V_MERGE + mh;
-                        let pc = wb * V_MERGE + mw;
-                        for c in 0..3 {
-                            for frame in chunk {
-                                for py in 0..V_PATCH {
-                                    let y = pr * V_PATCH + py;
-                                    let row = c * hw + y * w + pc * V_PATCH;
-                                    out.extend_from_slice(&frame[row..row + V_PATCH]);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok((
-        Tensor::from_vec(out, (grid_t * gh * gw, patch_dim), &Device::Cpu)?,
-        (grid_t, gh, gw),
-    ))
+    patchify_rgb_frames(
+        frames,
+        OPENAI_CLIP_MEAN,
+        OPENAI_CLIP_STD,
+        V_TEMPORAL,
+        V_PATCH,
+        V_MERGE,
+    )
 }
 
 fn python_reference_logits(
@@ -776,110 +519,21 @@ fn export_minimax_m3_vl_gguf(hf_dir: &Path) -> anyhow::Result<(tempfile::TempDir
     let gguf_dir = tempfile::tempdir()?;
     let text_file = "text.gguf".to_string();
     let mmproj_file = "mmproj.gguf".to_string();
-    let source = HfGgufSource::open(
-        hf_dir,
-        &ConvertOptions {
-            outtype: Some(FloatType::F32),
-            tokenizer_pre: Some("default".to_string()),
-        },
-    )?;
-    requantize_source(
-        &source,
-        &gguf_dir.path().join(&text_file),
-        &float_plan(),
-        |_, _, _| {},
-    )?;
+    convert_hf_to_gguf(hf_dir, &gguf_dir.path().join(&text_file), "default")?;
     write_mmproj(hf_dir, &gguf_dir.path().join(&mmproj_file), Some("f32"))?;
     Ok((gguf_dir, text_file, mmproj_file))
 }
 
 fn image_request(images: Vec<image::DynamicImage>) -> RequestBuilder {
-    RequestBuilder::from(MultimodalMessages::new().add_image_message(
-        TextMessageRole::User,
-        "Describe this image briefly.",
-        images,
-    ))
-    .set_sampler_max_len(MAX_LEN)
-    .set_sampler_topk(1)
-    .return_logprobs(true)
-    .set_sampler_topn_logprobs(1)
+    crate::tiny_harness::image_request("Describe this image briefly.", images, MAX_LEN)
 }
 
 fn video_request(videos: Vec<VideoInput>) -> RequestBuilder {
-    RequestBuilder::from(MultimodalMessages::new().add_video_message(
-        TextMessageRole::User,
-        "Watch this clip briefly.",
-        videos,
-    ))
-    .set_sampler_max_len(MAX_LEN)
-    .set_sampler_topk(1)
-    .return_logprobs(true)
-    .set_sampler_topn_logprobs(1)
+    crate::tiny_harness::video_request("Watch this clip briefly.", videos, MAX_LEN)
 }
 
 fn mixed_request(images: Vec<image::DynamicImage>, videos: Vec<VideoInput>) -> RequestBuilder {
-    RequestBuilder::from(
-        MultimodalMessages::new()
-            .add_image_message(TextMessageRole::User, "Image first.", images)
-            .add_video_message(TextMessageRole::User, "Then video.", videos),
-    )
-    .set_sampler_max_len(MAX_LEN)
-    .set_sampler_topk(1)
-    .return_logprobs(true)
-    .set_sampler_topn_logprobs(1)
-}
-
-fn trace(resp: &inference::ChatCompletionResponse) -> Vec<(u32, f32)> {
-    resp.choices[0]
-        .logprobs
-        .as_ref()
-        .and_then(|lp| lp.content.as_ref())
-        .map(|toks| {
-            toks.iter()
-                .map(|t| (t.top_logprobs[0].token, t.top_logprobs[0].logprob))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn assert_trace_matches(label: &str, a: &[(u32, f32)], b: &[(u32, f32)], tol: f32) {
-    assert_eq!(a.len(), b.len(), "{label}: trace len mismatch");
-    for (i, ((ta, la), (tb, lb))) in a.iter().zip(b.iter()).enumerate() {
-        assert_eq!(ta, tb, "{label} step {i}: token {ta} != {tb}");
-        assert!(
-            (la - lb).abs() < tol,
-            "{label} step {i}: logprob {la} vs {lb} (diff {}, tol {tol})",
-            (la - lb).abs()
-        );
-    }
-}
-
-fn assert_max_diff(label: &str, a: &[f32], b: &[f32], tol: f32) -> anyhow::Result<f32> {
-    anyhow::ensure!(
-        a.len() == b.len(),
-        "{label}: len {} != {}",
-        a.len(),
-        b.len()
-    );
-    let max_diff = a
-        .iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max);
-    anyhow::ensure!(
-        max_diff < tol,
-        "{label}: max_diff {max_diff} exceeds tol {tol}"
-    );
-    Ok(max_diff)
-}
-
-fn encoder_cache_stats(model: &Model) -> anyhow::Result<(usize, usize)> {
-    let stats = model.cache_stats()?;
-    let cache = stats.data[0]
-        .encoder_cache
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("no encoder cache"))?;
-    Ok((cache.hits, cache.misses))
+    crate::tiny_harness::mixed_media_request(images, videos, MAX_LEN)
 }
 
 #[test]

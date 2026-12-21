@@ -10,19 +10,13 @@ use inference::{
     GgufModelBuilder, ModelDType, MultimodalMessages, MultimodalModelBuilder,
     PagedAttentionMetaBuilder, RequestBuilder, TextMessageRole, VideoInput,
 };
-use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
-use inference_quant::requantize::{
-    DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source,
-};
-use inference_tensor::{
-    Device, Tensor,
-    quantized::{
-        QTensor,
-        gguf_file::{self, Value as GgufValue},
-    },
-};
+use inference_tensor::Tensor;
 use rand::{SeedableRng, rngs::StdRng};
-use rand_distr::{Distribution, Normal};
+
+use crate::tiny_harness::{
+    MoonVitMmprojExportSpec, assert_trace_matches, convert_hf_to_gguf, near_one as near_one_std,
+    rand_tensor, synthetic_image, trace, write_extended_tokenizer, write_moonvit_mmproj_gguf,
+};
 
 const BASE_TOKENIZER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -76,89 +70,12 @@ const CUDA_LOGPROB_TOL: f32 = 1e-2;
 #[cfg(feature = "vulkan")]
 const VULKAN_LOGPROB_TOL: f32 = 2e-2;
 
-fn float_plan() -> RequantizePlan {
-    RequantizePlan {
-        rules: Vec::new(),
-        imatrix: None,
-        quantizer: Quantizer::LlamaCpp,
-        reuse: Vec::new(),
-        only: None,
-        gpu: None,
-        hessians: None,
-        hessian_weights_only: false,
-        gptq_damp: DEFAULT_GPTQ_DAMP,
-        report_hessians: None,
-        checkpoint: None,
-    }
-}
-
-fn rand_tensor(rng: &mut StdRng, shape: &[usize], std_dev: f32) -> anyhow::Result<Tensor> {
-    let normal = Normal::new(0f32, std_dev)?;
-    let count: usize = shape.iter().product();
-    let data: Vec<f32> = (0..count).map(|_| normal.sample(rng)).collect();
-    Ok(Tensor::from_vec(data, shape, &Device::Cpu)?)
-}
-
 fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
-    Ok((rand_tensor(rng, shape, 0.05)? + 1.0)?)
+    near_one_std(rng, shape, 0.05)
 }
 
 fn write_glm5v_tokenizer(dir: &Path) -> anyhow::Result<()> {
-    let mut tok: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(BASE_TOKENIZER)?)?;
-    let existing_added: Vec<(String, usize)> = tok["added_tokens"]
-        .as_array()
-        .expect("added_tokens array")
-        .iter()
-        .filter_map(|t| {
-            Some((
-                t.get("content")?.as_str()?.to_string(),
-                t.get("id")?.as_u64()? as usize,
-            ))
-        })
-        .collect();
-    {
-        let added = tok["added_tokens"]
-            .as_array_mut()
-            .expect("added_tokens array");
-        for (offset, content) in GLM5V_SPECIAL_TOKENS.iter().enumerate() {
-            added.push(serde_json::json!({
-                "id": FIRST_SPECIAL_ID + offset,
-                "content": content,
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": true
-            }));
-        }
-    }
-    {
-        let vocab = tok["model"]["vocab"]
-            .as_object_mut()
-            .expect("model.vocab object");
-        for (content, id) in existing_added {
-            vocab
-                .entry(content)
-                .or_insert_with(|| serde_json::json!(id));
-        }
-        for (offset, content) in GLM5V_SPECIAL_TOKENS.iter().enumerate() {
-            vocab.insert(
-                (*content).to_string(),
-                serde_json::json!(FIRST_SPECIAL_ID + offset),
-            );
-        }
-    }
-    std::fs::write(dir.join("tokenizer.json"), serde_json::to_string(&tok)?)?;
-    std::fs::write(
-        dir.join("tokenizer_config.json"),
-        serde_json::json!({
-            "bos_token": "<s>",
-            "eos_token": "</s>",
-            "unk_token": "<unk>"
-        })
-        .to_string(),
-    )?;
+    write_extended_tokenizer(dir, BASE_TOKENIZER, FIRST_SPECIAL_ID, &GLM5V_SPECIAL_TOKENS)?;
     std::fs::write(
         dir.join("preprocessor_config.json"),
         serde_json::json!({
@@ -509,214 +426,32 @@ fn export_glm5v_gguf(
     let gguf_dir = tempfile::tempdir()?;
     let text_file = "text.gguf".to_string();
     let mmproj_file = "mmproj.gguf".to_string();
-    let source = HfGgufSource::open(
-        hf_dir,
-        &ConvertOptions {
-            outtype: Some(FloatType::F32),
-            tokenizer_pre: Some("default".to_string()),
+    convert_hf_to_gguf(hf_dir, &gguf_dir.path().join(&text_file), "default")?;
+    write_moonvit_mmproj_gguf(
+        &gguf_dir.path().join(&mmproj_file),
+        tensors,
+        &MoonVitMmprojExportSpec {
+            projector_type: "kimik25",
+            v_hidden: V_HIDDEN,
+            v_inter: V_INTER,
+            v_layers: V_LAYERS,
+            v_heads: V_HEADS,
+            v_patch: V_PATCH,
+            v_merge: V_MERGE,
+            t_hidden: T_HIDDEN,
+            pos_emb_dims: Some((V_POS_SIDE, V_POS_SIDE, V_POS_TIME)),
+            flatten_pos_emb_side: None,
+            fused_qkv_permuted: true,
+            proj_root: "mm_projector",
+            proj_l1: "mm_projector.linear_1",
+            proj_l2: "mm_projector.linear_2",
         },
     )?;
-    requantize_source(
-        &source,
-        &gguf_dir.path().join(&text_file),
-        &float_plan(),
-        |_, _, _| {},
-    )?;
-
-    let meta: Vec<(&str, GgufValue)> = vec![
-        ("general.architecture", GgufValue::String("clip".into())),
-        ("clip.has_vision_encoder", GgufValue::Bool(true)),
-        ("clip.projector_type", GgufValue::String("kimik25".into())),
-        (
-            "clip.vision.embedding_length",
-            GgufValue::U32(V_HIDDEN as u32),
-        ),
-        (
-            "clip.vision.feed_forward_length",
-            GgufValue::U32(V_INTER as u32),
-        ),
-        ("clip.vision.block_count", GgufValue::U32(V_LAYERS as u32)),
-        (
-            "clip.vision.attention.head_count",
-            GgufValue::U32(V_HEADS as u32),
-        ),
-        ("clip.vision.patch_size", GgufValue::U32(V_PATCH as u32)),
-        (
-            "clip.vision.projector.scale_factor",
-            GgufValue::U32(V_MERGE as u32),
-        ),
-        (
-            "clip.vision.attention.layer_norm_epsilon",
-            GgufValue::F32(1e-5),
-        ),
-        (
-            "clip.vision.projection_dim",
-            GgufValue::U32(T_HIDDEN as u32),
-        ),
-        ("vision.pos_emb_height", GgufValue::U32(V_POS_SIDE as u32)),
-        ("vision.pos_emb_width", GgufValue::U32(V_POS_SIDE as u32)),
-        ("vision.pos_emb_time", GgufValue::U32(V_POS_TIME as u32)),
-    ];
-
-    let mut q_tensors: Vec<(String, QTensor)> = Vec::new();
-    let push_t =
-        |list: &mut Vec<(String, QTensor)>, name: String, t: &Tensor| -> anyhow::Result<()> {
-            list.push((
-                name,
-                QTensor::quantize(
-                    &t.contiguous()?,
-                    inference_tensor::quantized::GgmlDType::F32,
-                )?,
-            ));
-            Ok(())
-        };
-
-    push_t(
-        &mut q_tensors,
-        "v.patch_embd.weight".into(),
-        &tensors["vision_tower.patch_embed.proj.weight"],
-    )?;
-    push_t(
-        &mut q_tensors,
-        "v.patch_embd.bias".into(),
-        &tensors["vision_tower.patch_embed.proj.bias"],
-    )?;
-    push_t(
-        &mut q_tensors,
-        "v.position_embd.weight".into(),
-        &tensors["vision_tower.patch_embed.pos_emb.weight"],
-    )?;
-    push_t(
-        &mut q_tensors,
-        "v.post_ln.weight".into(),
-        &tensors["vision_tower.encoder.final_layernorm.weight"],
-    )?;
-    push_t(
-        &mut q_tensors,
-        "v.post_ln.bias".into(),
-        &tensors["vision_tower.encoder.final_layernorm.bias"],
-    )?;
-
-    let head_dim = V_HIDDEN / V_HEADS;
-    let permute_qk_weight = |w: &Tensor| -> anyhow::Result<Tensor> {
-        Ok(w.reshape((V_HEADS, head_dim / 4, 2, 2, V_HIDDEN))?
-            .permute((0, 2, 1, 3, 4))?
-            .contiguous()?
-            .reshape((V_HIDDEN, V_HIDDEN))?)
-    };
-    let permute_qk_bias = |b: &Tensor| -> anyhow::Result<Tensor> {
-        Ok(b.reshape((V_HEADS, head_dim / 4, 2, 2))?
-            .permute((0, 2, 1, 3))?
-            .contiguous()?
-            .reshape((V_HIDDEN,))?)
-    };
-
-    for i in 0..V_LAYERS {
-        let p = format!("vision_tower.encoder.blocks.{i}");
-        let g = format!("v.blk.{i}");
-        for (dst, src) in [
-            ("ln1.weight", "norm0.weight"),
-            ("ln1.bias", "norm0.bias"),
-            ("ln2.weight", "norm1.weight"),
-            ("ln2.bias", "norm1.bias"),
-            ("attn_out.weight", "wo.weight"),
-            ("attn_out.bias", "wo.bias"),
-            ("ffn_up.weight", "mlp.fc0.weight"),
-            ("ffn_up.bias", "mlp.fc0.bias"),
-            ("ffn_down.weight", "mlp.fc1.weight"),
-            ("ffn_down.bias", "mlp.fc1.bias"),
-        ] {
-            push_t(
-                &mut q_tensors,
-                format!("{g}.{dst}"),
-                &tensors[&format!("{p}.{src}")],
-            )?;
-        }
-        let wqkv = &tensors[&format!("{p}.wqkv.weight")];
-        let bqkv = &tensors[&format!("{p}.wqkv.bias")];
-        let perm_w = Tensor::cat(
-            &[
-                &permute_qk_weight(&wqkv.narrow(0, 0, V_HIDDEN)?)?,
-                &permute_qk_weight(&wqkv.narrow(0, V_HIDDEN, V_HIDDEN)?)?,
-                &wqkv.narrow(0, 2 * V_HIDDEN, V_HIDDEN)?,
-            ],
-            0,
-        )?;
-        let perm_b = Tensor::cat(
-            &[
-                &permute_qk_bias(&bqkv.narrow(0, 0, V_HIDDEN)?)?,
-                &permute_qk_bias(&bqkv.narrow(0, V_HIDDEN, V_HIDDEN)?)?,
-                &bqkv.narrow(0, 2 * V_HIDDEN, V_HIDDEN)?,
-            ],
-            0,
-        )?;
-        push_t(&mut q_tensors, format!("{g}.attn_qkv.weight"), &perm_w)?;
-        push_t(&mut q_tensors, format!("{g}.attn_qkv.bias"), &perm_b)?;
-    }
-
-    for (dst, src) in [
-        ("mm.input_norm.weight", "mm_projector.pre_norm.weight"),
-        ("mm.input_norm.bias", "mm_projector.pre_norm.bias"),
-        ("mm.1.weight", "mm_projector.linear_1.weight"),
-        ("mm.1.bias", "mm_projector.linear_1.bias"),
-        ("mm.2.weight", "mm_projector.linear_2.weight"),
-        ("mm.2.bias", "mm_projector.linear_2.bias"),
-    ] {
-        push_t(&mut q_tensors, dst.into(), &tensors[src])?;
-    }
-
-    let mut file = std::fs::File::create(gguf_dir.path().join(&mmproj_file))?;
-    let meta_refs: Vec<(&str, &GgufValue)> = meta.iter().map(|(k, v)| (*k, v)).collect();
-    let refs: Vec<(&str, &QTensor)> = q_tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
-    gguf_file::write(&mut file, &meta_refs, &refs)?;
     Ok((gguf_dir, text_file, mmproj_file))
 }
 
-fn synthetic_image(width: u32, height: u32, offset: u32) -> image::DynamicImage {
-    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(width, height, |x, y| {
-        image::Rgb([
-            ((x * 13 + y * 7 + offset * 29) % 251) as u8,
-            ((x * 5 + y * 19 + offset * 43) % 241) as u8,
-            ((x * 11 + y * 3 + offset * 61) % 239) as u8,
-        ])
-    }))
-}
-
 fn image_request(images: Vec<image::DynamicImage>) -> RequestBuilder {
-    RequestBuilder::from(MultimodalMessages::new().add_image_message(
-        TextMessageRole::User,
-        "Describe.",
-        images,
-    ))
-    .set_sampler_max_len(MAX_LEN)
-    .set_sampler_topk(1)
-    .return_logprobs(true)
-    .set_sampler_topn_logprobs(1)
-}
-
-fn trace(resp: &inference::ChatCompletionResponse) -> Vec<(u32, f32)> {
-    resp.choices[0]
-        .logprobs
-        .as_ref()
-        .and_then(|lp| lp.content.as_ref())
-        .map(|toks| {
-            toks.iter()
-                .map(|t| (t.top_logprobs[0].token, t.top_logprobs[0].logprob))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn assert_trace_matches(label: &str, a: &[(u32, f32)], b: &[(u32, f32)], tol: f32) {
-    assert_eq!(a.len(), b.len(), "{label}: trace len mismatch");
-    for (i, ((ta, la), (tb, lb))) in a.iter().zip(b.iter()).enumerate() {
-        assert_eq!(ta, tb, "{label} step {i}: token {ta} != {tb}");
-        assert!(
-            (la - lb).abs() < tol,
-            "{label} step {i}: logprob {la} vs {lb} (diff {}, tol {tol})",
-            (la - lb).abs()
-        );
-    }
+    crate::tiny_harness::image_request("Describe.", images, MAX_LEN)
 }
 
 #[tokio::test]

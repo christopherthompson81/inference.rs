@@ -10,10 +10,7 @@ use std::sync::Arc;
 
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 use inference::PagedAttentionMetaBuilder;
-use inference::{
-    GgufModelBuilder, ModelDType, MultimodalMessages, MultimodalModelBuilder, RequestBuilder,
-    TextMessageRole,
-};
+use inference::{GgufModelBuilder, ModelDType, MultimodalModelBuilder, RequestBuilder};
 use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
 use inference_models_deepseek::deepseek_v4::{DeepseekV4, DeepseekV4Config, Dsv4ImageSpan};
 use inference_models_deepseek::deepseek_v4_vl::{
@@ -26,9 +23,7 @@ use inference_nn::{
     paged_attention::AttentionImplementation,
     utils::varbuilder_utils::from_mmaped_safetensors,
 };
-use inference_quant::requantize::{
-    DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source,
-};
+use inference_quant::requantize::requantize_source;
 use inference_tensor::{
     DType, Device, Tensor,
     quantized::{
@@ -37,7 +32,10 @@ use inference_tensor::{
     },
 };
 use rand::{SeedableRng, rngs::StdRng};
-use rand_distr::{Distribution, Normal};
+
+use crate::tiny_harness::{
+    float_plan, near_one as near_one_std, rand_tensor, synthetic_image, trace,
+};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
 const TOKENIZER: &str = concat!(
@@ -84,31 +82,8 @@ const CUDA_LOGPROB_TOL: f32 = 5e-3;
 #[cfg(feature = "vulkan")]
 const VULKAN_LOGPROB_TOL: f32 = 2e-2;
 
-fn float_plan() -> RequantizePlan {
-    RequantizePlan {
-        rules: Vec::new(),
-        imatrix: None,
-        quantizer: Quantizer::LlamaCpp,
-        reuse: Vec::new(),
-        only: None,
-        gpu: None,
-        hessians: None,
-        hessian_weights_only: false,
-        gptq_damp: DEFAULT_GPTQ_DAMP,
-        report_hessians: None,
-        checkpoint: None,
-    }
-}
-
-fn rand_tensor(rng: &mut StdRng, shape: &[usize], std_dev: f32) -> anyhow::Result<Tensor> {
-    let normal = Normal::new(0f32, std_dev)?;
-    let count = shape.iter().product::<usize>();
-    let data = (0..count).map(|_| normal.sample(rng)).collect::<Vec<_>>();
-    Ok(Tensor::from_vec(data, shape, &Device::Cpu)?)
-}
-
 fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
-    Ok((rand_tensor(rng, shape, 0.1)? + 1.0)?)
+    near_one_std(rng, shape, 0.1)
 }
 
 fn build_tiny_dsv4_vl(
@@ -634,52 +609,13 @@ fn export_gguf_and_mmproj(
     Ok((gguf_dir, TEXT_GGUF.to_string(), MMPROJ_GGUF.to_string()))
 }
 
-fn synthetic_image(width: u32, height: u32, offset: u32) -> image::DynamicImage {
-    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(width, height, |x, y| {
-        image::Rgb([
-            ((x * 13 + y * 7 + offset * 29) % 251) as u8,
-            ((x * 5 + y * 19 + offset * 43) % 241) as u8,
-            ((x * 11 + y * 3 + offset * 61) % 239) as u8,
-        ])
-    }))
-}
-
 fn image_request(images: Vec<image::DynamicImage>) -> RequestBuilder {
-    RequestBuilder::from(MultimodalMessages::new().add_image_message(
-        TextMessageRole::User,
-        "Describe.",
-        images,
-    ))
-    .set_sampler_max_len(MAX_LEN)
-    .set_sampler_topk(1)
-    .return_logprobs(true)
-    .set_sampler_topn_logprobs(1)
-}
-
-fn trace(resp: &inference::ChatCompletionResponse) -> Vec<(u32, f32)> {
-    resp.choices[0]
-        .logprobs
-        .as_ref()
-        .and_then(|lp| lp.content.as_ref())
-        .map(|toks| {
-            toks.iter()
-                .map(|t| (t.top_logprobs[0].token, t.top_logprobs[0].logprob))
-                .collect()
-        })
-        .unwrap_or_default()
+    crate::tiny_harness::image_request("Describe.", images, MAX_LEN)
 }
 
 fn assert_trace_matches(label: &str, a: &[(u32, f32)], b: &[(u32, f32)], tol: f32) {
-    assert_eq!(a.len(), b.len(), "{label}: length mismatch");
     assert!(!a.is_empty(), "{label}: empty output");
-    for (step, ((ta, la), (tb, lb))) in a.iter().zip(b).enumerate() {
-        assert_eq!(ta, tb, "{label} step {step}: token {ta} != {tb}");
-        let diff = (la - lb).abs();
-        assert!(
-            diff < tol,
-            "{label} step {step}: logprob {la} vs {lb} (diff {diff}, tol {tol})"
-        );
-    }
+    crate::tiny_harness::assert_trace_matches(label, a, b, tol);
 }
 
 fn max_diff_tensor(a: &Tensor, b: &Tensor) -> anyhow::Result<f32> {
