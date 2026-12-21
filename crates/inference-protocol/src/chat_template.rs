@@ -47,6 +47,17 @@ pub fn is_chat_template_request_error(error: &anyhow::Error) -> bool {
 }
 
 // minijinja's `default` turns an explicit `none` fallback into "" (Jinja2 returns None); Qwen4 checks `is not none`
+fn capitalize_filter(value: String) -> String {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return value;
+    };
+    first
+        .to_uppercase()
+        .chain(chars.flat_map(char::to_lowercase))
+        .collect()
+}
+
 fn default_filter(value: Value, args: Rest<Value>) -> Value {
     let lax = args.get(1).is_some_and(Value::is_true);
     if value.is_undefined() || (lax && !value.is_true()) {
@@ -297,10 +308,12 @@ fn iterates_tool_call_arguments(template: &str) -> bool {
 }
 
 fn normalize_minijinja_compatibility(template: &str) -> String {
-    template.replace(
-        "namespace(name=tcid if tcid else '')",
-        "namespace(name=(tcid if tcid else ''))",
-    )
+    template
+        .replace(
+            "namespace(name=tcid if tcid else '')",
+            "namespace(name=(tcid if tcid else ''))",
+        )
+        .replace(".content.0", ".content[0]")
 }
 
 const INKLING_NO_EFFORT: &str = "none";
@@ -677,6 +690,7 @@ pub fn apply_chat_template_to(
     env.add_template("chat_template", &template)?;
     env.add_function("raise_exception", raise_exception);
     env.add_filter("tojson", tojson);
+    env.add_filter("capitalize", capitalize_filter);
     env.add_filter("default", default_filter);
     env.add_filter("d", default_filter);
     env.add_function("strftime_now", strftime_now);
@@ -1111,6 +1125,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rendered, "\"h\u{e9}llo\"|next");
+    }
+
+    #[test]
+    fn templates_support_capitalize_and_zero_content_index() {
+        let template = ChatTemplateValue(Either::Left(
+            "{%- for m in messages %}{{ 'hELLO' | capitalize }}:{{ m.content.0.text }}{%- endfor %}"
+                .to_string(),
+        ));
+        let mut msg = IndexMap::new();
+        msg.insert("role".to_string(), Either::Left("user".to_string()));
+        let mut part = IndexMap::new();
+        part.insert("type".to_string(), Value::from("text"));
+        part.insert("text".to_string(), Value::from("ok"));
+        msg.insert("content".to_string(), Either::Right(vec![part]));
+        let rendered = apply_chat_template_to(
+            vec![msg],
+            false,
+            None,
+            None,
+            &template,
+            None,
+            None,
+            None,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(rendered, "Hello:ok");
     }
 
     #[test]

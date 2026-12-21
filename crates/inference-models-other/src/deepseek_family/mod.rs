@@ -10,13 +10,14 @@ use inference_tensor::{DType, Device, DeviceLocation, Module, Result, Tensor};
 
 pub use mla::{MlaAttention, MlaConfig, mla_softmax_scale};
 
-use crate::model::NormalLoadingMetadata;
+use crate::model::{NormalLoadingMetadata, NormalModel};
 use crate::{
     decoder::{
-        CausalLm, DecoderStack, LayerAttention, LayerBuilder, LayerFfn, LayerLoad, MlpKind,
-        NormKind, NormNames, StackShape,
+        CausalLm, DecoderLayer, DecoderStack, LayerAttention, LayerBuilder, LayerFfn, LayerLoad,
+        LayerNorms, MlpKind, MtpHead, MtpHeadParts, MtpSpec, Norm, NormKind, NormNames, StackShape,
+        StandardMtpBlock,
     },
-    device_map::DeviceMapper,
+    device_map::{DeviceMapper, DummyDeviceMapper},
     layers::{Activation, Mlp, RmsNorm},
     moe::{GroupedRouter, GroupedRouterConfig, MoEExperts, MoEExpertsConfig},
     paged_attention::{AttentionImplementation, ModelConfigMetadata, PagedAttention},
@@ -30,6 +31,7 @@ pub struct FamilyConfig<A> {
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
+    pub mtp_layers: usize,
     pub num_attention_heads: usize,
     pub max_position_embeddings: usize,
     pub rms_norm_eps: f64,
@@ -66,6 +68,10 @@ pub enum SharedExpert {
 }
 
 impl<A> FamilyConfig<A> {
+    pub fn kv_layer_count(&self) -> usize {
+        self.num_hidden_layers + self.mtp_layers
+    }
+
     fn moe_spec(&self) -> &MoeSpec {
         self.moe.as_ref().expect("MoE layer without a MoE spec")
     }
@@ -92,7 +98,7 @@ pub struct LayerCtx<'a, A> {
 }
 
 /// How a family's attention is built; it runs as the shared decoder's [`LayerAttention`].
-pub trait FamilyAttention: LayerAttention + Sized {
+pub trait FamilyAttention: LayerAttention + Sized + 'static {
     type Config: Send + Sync;
     type Rope: Send + Sync;
 
@@ -111,6 +117,15 @@ pub trait FamilyAttention: LayerAttention + Sized {
         vb: ShardedVarBuilder,
         paged_attn: Option<PagedAttention>,
     ) -> Result<Self>;
+
+    fn new_mtp(
+        ctx: &LayerCtx<'_, Self::Config>,
+        rotary_emb: Arc<Self::Rope>,
+        vb: ShardedVarBuilder,
+        paged_attn: Option<PagedAttention>,
+    ) -> Result<Self> {
+        Self::new(ctx, rotary_emb, vb, paged_attn)
+    }
 
     fn model_metadata(
         cfg: &FamilyConfig<Self::Config>,
@@ -543,7 +558,127 @@ pub fn new_family_model<T: FamilyAttention>(
     if let Some(aux) = T::auxiliary_paged_layers(cfg) {
         model = model.with_auxiliary_paged_layers(aux);
     }
+    if cfg.mtp_layers > 0 {
+        let mtp = build_nextn_mtp_head::<T>(
+            cfg,
+            &vb,
+            model.device(),
+            dtype,
+            is_gptx,
+            loading_isq,
+            &attention_mechanism,
+            model.stack_mapper(),
+        )?;
+        model = model.with_mtp(mtp);
+    }
     Ok(model)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_nextn_mtp_head<T: FamilyAttention>(
+    cfg: &FamilyConfig<T::Config>,
+    vb: &ShardedVarBuilder,
+    device: &Device,
+    dtype: DType,
+    is_gptx: bool,
+    loading_isq: bool,
+    attention_mechanism: &AttentionImplementation,
+    stack_mapper: &dyn DeviceMapper,
+) -> Result<MtpHead<StandardMtpBlock<T, MoeOrMlp>>> {
+    let mtp_idx = cfg.num_hidden_layers;
+    let vb_model = vb.pp("model");
+    let vb_mtp = vb_model.pp("layers").pp(mtp_idx);
+    if !crate::layers::contains_tensor_or_weight_source(&vb_mtp.pp("eh_proj"), "weight") {
+        inference_tensor::bail!(
+            "MTP enabled but NextN layer model.layers.{mtp_idx}.eh_proj.weight is missing"
+        );
+    }
+    let mtp_mapper = DummyDeviceMapper::new(device.clone());
+    let comm = stack_mapper.get_comm_for(0)?;
+    let ctx = LayerCtx {
+        cfg,
+        mapper: &mtp_mapper,
+        layer_idx: mtp_idx,
+        loading_isq,
+        comm: &comm,
+        dsa_shared: None,
+    };
+    let rope_dtype = stack_mapper.activation_dtype_on(device).unwrap_or(dtype);
+    let rotary_emb = Arc::new(T::rope(cfg, rope_dtype, device, is_gptx)?);
+    let paged_attn = match attention_mechanism {
+        AttentionImplementation::Eager => None,
+        AttentionImplementation::PagedAttention => {
+            Some(PagedAttention::new(T::paged_head_dim(cfg), device, None)?)
+        }
+    };
+    let self_attn = T::new_mtp(&ctx, rotary_emb, vb_mtp.pp("self_attn"), paged_attn)?;
+    let mlp = if cfg.is_moe_layer(mtp_idx) {
+        MoeOrMlp::Moe(Box::new(Moe::new(&ctx, vb_mtp.pp("mlp"), device.clone())?))
+    } else {
+        MoeOrMlp::Mlp(Mlp::new(
+            mtp_mapper.set_device(mtp_idx, vb_mtp.pp("mlp"), loading_isq),
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            &cfg.quantization_config,
+            cfg.hidden_act,
+            &comm,
+        )?)
+    };
+    let norm = |vb: ShardedVarBuilder| {
+        Norm::new(
+            NormKind::Rms,
+            cfg.hidden_size,
+            cfg.rms_norm_eps,
+            mtp_mapper.set_nm_device(vb, false),
+        )
+    };
+    let layer = DecoderLayer {
+        self_attn,
+        mlp,
+        norms: LayerNorms {
+            input: Some(norm(vb_mtp.pp("input_layernorm"))?),
+            pre_ffn: Some(norm(vb_mtp.pp("post_attention_layernorm"))?),
+            post: None,
+        },
+    };
+    let shared_norm_vb = vb_mtp.pp("shared_head").pp("norm");
+    let has_shared_norm =
+        crate::layers::contains_tensor_or_weight_source(&shared_norm_vb, "weight");
+    let final_norm = if has_shared_norm {
+        norm(shared_norm_vb)?
+    } else {
+        norm(vb_model.pp("norm"))?
+    };
+    let eh_proj = ReplicatedLayer::new(
+        2 * cfg.hidden_size,
+        cfg.hidden_size,
+        &cfg.quantization_config,
+        false,
+        mtp_mapper.set_nm_device(vb_mtp.pp("eh_proj"), loading_isq),
+    )?;
+    let names = MtpSpec {
+        embedding_norm: "enorm",
+        hidden_norm: "hnorm",
+        projection: "eh_proj",
+        block: "",
+        final_norm: has_shared_norm.then_some("shared_head.norm"),
+        dense_block: false,
+        mask_first_position: false,
+        at_root: false,
+    };
+    Ok(MtpHead::from_parts(MtpHeadParts {
+        embedding_norm: norm(vb_mtp.pp("enorm"))?,
+        hidden_norm: norm(vb_mtp.pp("hnorm"))?,
+        projection: eh_proj,
+        block: StandardMtpBlock::new(layer, "", NormNames::PRE, "self_attn", false),
+        final_norm: Some(final_norm),
+        names,
+        chain_normed: true,
+        kv_layer_idx: mtp_idx,
+        device: device.clone(),
+        dtype,
+    })
+    .with_prefix(format!("layers.{mtp_idx}")))
 }
 
 /// A `moe_layer_freq` of 0 would make no layer past the first a MoE layer and divide by zero in the sizing.

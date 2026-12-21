@@ -30,6 +30,7 @@ pub mod glm4_moe;
 pub mod glm4_moe_lite;
 #[cfg(test)]
 mod glm4_tests;
+pub mod glm5v;
 pub mod glm_moe_dsa;
 pub mod gpt_oss;
 pub mod granite;
@@ -100,6 +101,7 @@ inference_nn::json_config!(
     glm4::Config,
     glm4_moe::Glm4MoeConfig,
     glm4_moe_lite::Glm4MoeLiteConfig,
+    glm5v::config::Config,
     glm_moe_dsa::GlmMoeDsaConfig,
     gpt_oss::Config,
     granite::Config,

@@ -14,8 +14,8 @@ use super::{
     },
     idefics3_bindings::build_idefics3_bindings,
     kimi_vl_bindings::{
-        self, build_kimi_k25_bindings, build_kimi_vl_bindings, synthesize_kimi_k25_config,
-        synthesize_kimi_vl_config,
+        self, build_glm5v_bindings, build_kimi_k25_bindings, build_kimi_vl_bindings,
+        synthesize_glm5v_config, synthesize_kimi_k25_config, synthesize_kimi_vl_config,
     },
     lfm2_vl_bindings::build_lfm2_vl_bindings,
     llama4_bindings::build_llama4_bindings,
@@ -52,6 +52,7 @@ pub enum NativeMultimodalGgufFamily {
     DeepSeekV4Vl,
     Gemma3,
     Gemma3n,
+    Glm5v,
     GlmAsr,
     Granite4Vision,
     GraniteSpeech,
@@ -109,6 +110,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
             NativeMultimodalGgufFamily::AudioFlamingo3
                 | NativeMultimodalGgufFamily::DeepseekOcr
                 | NativeMultimodalGgufFamily::DeepSeekV4Vl
+                | NativeMultimodalGgufFamily::Glm5v
                 | NativeMultimodalGgufFamily::GlmAsr
                 | NativeMultimodalGgufFamily::Inkling2
                 | NativeMultimodalGgufFamily::KimiK25
@@ -132,6 +134,7 @@ impl NativeMultimodalGgufFamily {
             Self::DeepSeekV4Vl => MultimodalLoaderType::DeepSeekV4Vl,
             Self::Gemma3 => MultimodalLoaderType::Gemma3,
             Self::Gemma3n => MultimodalLoaderType::Gemma3n,
+            Self::Glm5v => MultimodalLoaderType::Glm5v,
             Self::GlmAsr => MultimodalLoaderType::GlmAsr,
             Self::Granite4Vision => MultimodalLoaderType::Granite4Vision,
             Self::GraniteSpeech => MultimodalLoaderType::GraniteSpeech,
@@ -160,6 +163,7 @@ impl NativeMultimodalGgufFamily {
             Self::AudioFlamingo3 => synthesize_audio_flamingo3_config(archive).map(Some),
             Self::DeepseekOcr => synthesize_deepseek_ocr_config(archive).map(Some),
             Self::DeepSeekV4Vl => synthesize_deepseek_v4_vision_config(archive).map(Some),
+            Self::Glm5v => synthesize_glm5v_config(archive).map(Some),
             Self::GlmAsr => synthesize_glm_asr_config(archive).map(Some),
             Self::Inkling2 => {
                 super::inkling2_vision_bindings::synthesize_inkling2_vision_config(archive)
@@ -192,7 +196,8 @@ impl NativeMultimodalGgufFamily {
             | Self::MERaLiON2
             | Self::PaddleOcrVl
             | Self::Qwen2Audio => RopePairing::HalfSplit,
-            Self::GlmAsr
+            Self::Glm5v
+            | Self::GlmAsr
             | Self::DeepSeekV4Vl
             | Self::Granite4Vision
             | Self::GraniteSpeech
@@ -229,6 +234,7 @@ impl NativeMultimodalGgufFamily {
             Self::AudioFlamingo3 => build_audio_flamingo3_bindings(archive),
             Self::DeepseekOcr => build_deepseek_ocr_bindings(archive),
             Self::DeepSeekV4Vl => build_deepseek_v4_vision_bindings(archive),
+            Self::Glm5v => build_glm5v_bindings(archive),
             Self::GlmAsr => build_glm_asr_bindings(archive),
             Self::Granite4Vision => build_granite4_vision_bindings(archive),
             Self::GraniteSpeech => build_granite_speech_bindings(archive),
@@ -255,7 +261,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 28] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 29] = [
     (
         deepseek_ocr_bindings::PROJECTOR,
         deepseek_ocr_bindings::TEXT_ARCHITECTURE,
@@ -303,6 +309,11 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 28] = [
         kimi_vl_bindings::KIMI_K25_PROJECTOR,
         kimi_vl_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::KimiK25,
+    ),
+    (
+        kimi_vl_bindings::KIMI_K25_PROJECTOR,
+        kimi_vl_bindings::GLM5V_TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::Glm5v,
     ),
     ("pixtral", "mistral3", NativeMultimodalGgufFamily::Mistral3),
     (
@@ -537,6 +548,12 @@ mod tests {
                 "deepseek2",
                 "kimik25",
                 NativeMultimodalGgufFamily::KimiK25,
+                RopePairing::Adjacent,
+            ),
+            (
+                "glm-dsa",
+                "kimik25",
+                NativeMultimodalGgufFamily::Glm5v,
                 RopePairing::Adjacent,
             ),
             (

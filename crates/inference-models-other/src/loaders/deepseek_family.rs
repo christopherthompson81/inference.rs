@@ -64,6 +64,7 @@ pub(super) struct FamilyLoaderSpec {
     pub vocab_size: usize,
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
+    pub mtp_layers: usize,
     pub num_attention_heads: usize,
     pub max_position_embeddings: usize,
     pub tie_word_embeddings: bool,
@@ -97,7 +98,7 @@ impl FamilyLoaderSpec {
 
     pub fn isq_layer_regexes(&self) -> Result<Vec<Regex>> {
         let mut data = isq_regexes(&self.isq_head)?;
-        for layer_idx in 0..self.num_hidden_layers {
+        for layer_idx in 0..(self.num_hidden_layers + self.mtp_layers) {
             if let Some(moe) = self.moe_layer(layer_idx) {
                 for i in 0..moe.n_routed_experts {
                     data.extend(isq_regexes(&[
@@ -140,7 +141,7 @@ impl FamilyLoaderSpec {
         weight_pack_factor: inference_quant::PackFactor,
         quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
     ) -> Result<usize> {
-        standard_non_mapped_size_in_bytes(
+        let ends = standard_non_mapped_size_in_bytes(
             LanguageModelEnds {
                 hidden_size: self.hidden_size,
                 vocab_size: self.vocab_size,
@@ -149,12 +150,31 @@ impl FamilyLoaderSpec {
             quantization,
             dtype,
             weight_pack_factor,
-        )
+        )?;
+        if self.mtp_layers == 0 {
+            return Ok(ends);
+        }
+        let h = self.hidden_size;
+        let mtp_idx = self.num_hidden_layers;
+        let mtp_elems = self.attention_elems_with_dsa(mtp_idx, false, weight_pack_factor)
+            + self.mlp_elems(mtp_idx, weight_pack_factor)
+            + 2 * h * h / weight_pack_factor
+            + 5 * h;
+        Ok(ends + self.mtp_layers * mtp_elems * dtype.size_in_bytes())
     }
 
     pub(super) fn attention_elems(
         &self,
         layer_idx: usize,
+        weight_pack_factor: inference_quant::PackFactor,
+    ) -> usize {
+        self.attention_elems_with_dsa(layer_idx, true, weight_pack_factor)
+    }
+
+    fn attention_elems_with_dsa(
+        &self,
+        layer_idx: usize,
+        include_dsa: bool,
         weight_pack_factor: inference_quant::PackFactor,
     ) -> usize {
         let h = self.hidden_size;
@@ -186,7 +206,8 @@ impl FamilyLoaderSpec {
                     / weight_pack_factor;
                 let o_proj =
                     heads * v_head_dim * h / weight_pack_factor + bias_if!(*attention_bias, h);
-                let layer_is_full = dsa_full_layers.get(layer_idx).copied().unwrap_or(true);
+                let layer_is_full =
+                    include_dsa && dsa_full_layers.get(layer_idx).copied().unwrap_or(true);
                 let dsa_elems = dsa.filter(|_| layer_is_full).map_or(0, |dsa| {
                     let wq_b = q_lora_rank.unwrap_or(0) * dsa.index_n_heads * dsa.index_head_dim
                         / weight_pack_factor;
@@ -318,7 +339,7 @@ impl FamilyLoaderSpec {
         };
         ModelConfigMetadata {
             max_seq_len: self.max_position_embeddings,
-            num_layers: self.num_hidden_layers,
+            num_layers: self.num_hidden_layers + self.mtp_layers,
             hidden_size: self.hidden_size,
             num_kv_heads: self.num_kv_heads,
             num_attn_heads: self.num_attention_heads,

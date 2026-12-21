@@ -137,6 +137,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `PaddleOCRVLForConditionalGeneration` | PaddleOCR-VL 1.5, PaddleOCR-VL 1.6, PaddleOCR-VL 1.8 | <details><summary><code>PaddlePaddle/PaddleOCR-VL-1.8</code> (1.8), <code>PaddlePaddle/PaddleOCR-VL-1.6</code> (1.6), <code>PaddlePaddle/PaddleOCR-VL-1.5</code> (1.5)</summary><code>inference run -m PaddlePaddle/PaddleOCR-VL-1.8</code><br><code>inference run -m PaddlePaddle/PaddleOCR-VL-1.6</code><br><code>inference run -m PaddlePaddle/PaddleOCR-VL-1.5</code></details> |
 | `KimiVLForConditionalGeneration` | Kimi-VL | <details><summary><code>moonshotai/Kimi-VL-A3B-Instruct</code> (Instruct), <code>moonshotai/Kimi-VL-A3B-Thinking-2506</code> (Thinking)</summary><code>inference run -m moonshotai/Kimi-VL-A3B-Instruct</code><br><code>inference run -m moonshotai/Kimi-VL-A3B-Thinking-2506</code></details> |
 | `KimiK25ForConditionalGeneration` | Kimi K2.5 | <details><summary><code>moonshotai/Kimi-K2.5</code></summary><code>inference run -m moonshotai/Kimi-K2.5</code></details> |
+| `Glm5vForConditionalGeneration` | GLM-5V | <details><summary><code>baseten/GLM-5.2-Vision-FP8</code></summary><code>inference run -m baseten/GLM-5.2-Vision-FP8</code></details> |
 
 ## Image generation
 

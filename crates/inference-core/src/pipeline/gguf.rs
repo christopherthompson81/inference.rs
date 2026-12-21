@@ -2212,6 +2212,7 @@ mod tests {
             MultimodalLoaderType::Gemma3,
             MultimodalLoaderType::Gemma3n,
             MultimodalLoaderType::Gemma4,
+            MultimodalLoaderType::Glm5v,
             MultimodalLoaderType::Idefics3,
             MultimodalLoaderType::KimiVl,
             MultimodalLoaderType::KimiK25,
@@ -2259,7 +2260,10 @@ mod tests {
                     true
                 );
             }
-            if matches!(loader_type, MultimodalLoaderType::KimiK25) {
+            if matches!(
+                loader_type,
+                MultimodalLoaderType::KimiK25 | MultimodalLoaderType::Glm5v
+            ) {
                 assert_eq!(
                     config["vision_config"]["vision_rope_layout"],
                     "split_axis_adjacent"

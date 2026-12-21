@@ -1930,6 +1930,9 @@ fn build_glm_moe_dsa(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> 
         }
     };
     config.insert("indexer_types".into(), json!(indexer_types));
+    if let Some(nextn) = metadata.optional_usize("nextn_predict_layers")? {
+        config.insert("num_nextn_predict_layers".into(), json!(nextn));
+    }
     Ok(JsonValue::Object(config))
 }
 

@@ -218,6 +218,7 @@ impl DeepSeekConfig {
             hidden_size: self.hidden_size,
             intermediate_size: self.intermediate_size,
             num_hidden_layers: self.num_hidden_layers,
+            mtp_layers: 0,
             num_attention_heads: self.num_attention_heads,
             max_position_embeddings: self.max_position_embeddings,
             rms_norm_eps: self.rms_norm_eps,

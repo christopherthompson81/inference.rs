@@ -621,6 +621,10 @@ impl LayerAttention for MlaAttention {
         self.dsa.is_none()
     }
 
+    fn cuda_decode_graphs(&self) -> bool {
+        self.dsa.is_none() && self.dims.kv_lora_rank == 512 && self.dims.qk_rope_head_dim == 64
+    }
+
     fn add_residual(&self, uvb: &UnVarBuilder) {
         uvb.pp("kv_a_layernorm").add(&self.kv_a_layernorm);
         if let QProj::Lora { norm, .. } = &self.q {
@@ -687,6 +691,27 @@ impl FamilyAttention for MlaAttention {
         paged_attn: Option<PagedAttention>,
     ) -> Result<Self> {
         Self::load(ctx, Some(rotary_emb), vb, paged_attn)
+    }
+
+    fn new_mtp(
+        ctx: &LayerCtx<'_, MlaConfig>,
+        rotary_emb: Arc<DeepSeekV2RotaryEmbedding>,
+        vb: ShardedVarBuilder,
+        paged_attn: Option<PagedAttention>,
+    ) -> Result<Self> {
+        // NextN/MTP layers run dense MLA without a DSA indexer.
+        let mut mtp_cfg = ctx.cfg.clone();
+        mtp_cfg.attn.dsa = None;
+        mtp_cfg.attn.dsa_full_layers.clear();
+        let mtp_ctx = LayerCtx {
+            cfg: &mtp_cfg,
+            mapper: ctx.mapper,
+            layer_idx: ctx.layer_idx,
+            loading_isq: ctx.loading_isq,
+            comm: ctx.comm,
+            dsa_shared: None,
+        };
+        Self::load(&mtp_ctx, Some(rotary_emb), vb, paged_attn)
     }
 
     fn model_metadata(
@@ -878,7 +903,7 @@ impl MlaAttention {
                     )?;
                     Some(DsaLayer::Full {
                         indexer: Box::new(indexer),
-                        aux_layer_idx: cfg.num_hidden_layers + aux_offset,
+                        aux_layer_idx: cfg.kv_layer_count() + aux_offset,
                         shared: dsa_shared.cloned(),
                     })
                 } else {
@@ -941,7 +966,7 @@ impl MlaAttention {
         let mla_layout = crate::mla::uses_mla_paged_cache(paged, real_device.is_cuda());
         ModelConfigMetadata {
             max_seq_len: cfg.max_position_embeddings,
-            num_layers: cfg.num_hidden_layers,
+            num_layers: cfg.kv_layer_count(),
             hidden_size: cfg.hidden_size,
             num_kv_heads: (cfg.num_attention_heads / world_size).max(1),
             num_attn_heads: (cfg.num_attention_heads / world_size).max(1),
