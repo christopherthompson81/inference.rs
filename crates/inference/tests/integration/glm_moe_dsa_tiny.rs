@@ -718,8 +718,10 @@ async fn glm_moe_dsa_tiny_vulkan_paged_matches_cpu() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 const MTP_N_PREDICT: usize = 2;
 
+#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 fn total_drafts(model: &Model) -> anyhow::Result<usize> {
     Ok(model
         .speculative_stats()?
