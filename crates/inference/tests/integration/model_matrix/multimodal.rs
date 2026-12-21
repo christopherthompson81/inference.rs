@@ -9,7 +9,7 @@ use inference::{
     AudioInput, Model, ModelDType, MultimodalMessages, MultimodalModelBuilder, RequestBuilder,
     TextMessageRole,
 };
-use inference_tensor::op_matrix::{Case, Entry, Inputs, check_gaps, sweep};
+use inference_tensor::op_matrix::{Case, Entry, Inputs};
 use inference_tensor::{DType, Device, Tensor};
 
 #[path = "../../support/audio_flamingo3_tiny.rs"]
@@ -45,7 +45,7 @@ mod vibevoice_asr;
 #[path = "../../support/voxtral_tiny.rs"]
 mod voxtral;
 
-use super::{BASELINE_FACTOR, device_name, gap_list, model_dtype};
+use super::{BASELINE_FACTOR, check_matrix, device_name, model_dtype, runtime};
 
 const PROMPT: &str = "describe";
 // Larger than every tiny checkpoint's vocabulary so top_logprobs returns the full distribution
@@ -137,14 +137,18 @@ async fn step0_logprobs(model: &Model, media: Media) -> anyhow::Result<Vec<f32>>
     Ok(pairs.into_iter().map(|(_, lp)| lp - mean).collect())
 }
 
-fn eval(dir: &Path, media: Media, i: &Inputs) -> inference_tensor::Result<Tensor> {
+fn eval(
+    rt: &tokio::runtime::Runtime,
+    dir: &Path,
+    media: Media,
+    i: &Inputs,
+) -> inference_tensor::Result<Tensor> {
     let (device, dtype) = if i.is_reference() {
         ("cpu", ModelDType::F32)
     } else {
         (device_name(i.device()), model_dtype(i.dtype()))
     };
-    let runtime = tokio::runtime::Runtime::new()?;
-    let row = runtime
+    let row = rt
         .block_on(async {
             let model = load(dir, device, dtype).await?;
             step0_logprobs(&model, media).await
@@ -216,12 +220,13 @@ fn specs() -> Vec<(&'static str, Build, Media)> {
     ]
 }
 
-fn cases() -> Vec<Case> {
+fn cases(rt: &Arc<tokio::runtime::Runtime>) -> Vec<Case> {
     specs()
         .into_iter()
         .map(|(name, build, media)| {
             let dir = Arc::new(build().unwrap_or_else(|e| panic!("building {name}: {e:#}")));
-            Case::new(name, move |i| eval(dir.path(), media, i))
+            let rt = Arc::clone(rt);
+            Case::new(name, move |i| eval(&rt, dir.path(), media, i)).fixed_reference()
         })
         .collect()
 }
@@ -250,12 +255,12 @@ fn with_baseline(cases: Vec<Case>, baseline: &[Entry]) -> Vec<Case> {
 }
 
 fn check(device: &Device, backend: &str) {
-    let built = cases();
-    let baseline = sweep(&Device::Cpu, &built);
-    let cases = with_baseline(built, &baseline);
-    check_gaps(
-        &sweep(device, &cases),
-        &gap_list(&format!("{backend}-multimodal")),
+    let rt = runtime();
+    check_matrix(
+        device,
+        cases(&rt),
+        with_baseline,
+        &format!("{backend}-multimodal"),
     );
 }
 

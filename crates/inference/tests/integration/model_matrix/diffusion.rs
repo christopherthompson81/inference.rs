@@ -17,13 +17,15 @@ use inference_models_diffusion::wan::transformer::{
 };
 use inference_nn::vision::clip::{Activation as ClipActivation, ClipConfig};
 use inference_quant::ShardedSafeTensors;
-use inference_tensor::op_matrix::{Case, Entry, Inputs, check_gaps, sweep};
+use inference_tensor::op_matrix::{Case, Entry, Inputs};
 use inference_tensor::{DType, Device, Module as _, Tensor};
 
 #[path = "../../support/hidream_o1_tiny.rs"]
 mod hidream;
 
-use super::{BASELINE_FACTOR, SeededWeights, device_name, gap_list, model_dtype, seeded_input};
+use super::{
+    BASELINE_FACTOR, SeededWeights, check_matrix, device_name, model_dtype, runtime, seeded_input,
+};
 
 const PROMPT: &str = "a small red cube on a table";
 const SEED: u64 = 7;
@@ -59,47 +61,50 @@ fn reference_image() -> image::DynamicImage {
     image::DynamicImage::ImageRgb8(img)
 }
 
-fn run_hidream(path: &Path, edit: bool, i: &Inputs) -> inference_tensor::Result<Tensor> {
+fn run_hidream(
+    rt: &tokio::runtime::Runtime,
+    path: &Path,
+    edit: bool,
+    i: &Inputs,
+) -> inference_tensor::Result<Tensor> {
     let (device, dtype) = if i.is_reference() {
         ("cpu", ModelDType::F32)
     } else {
         (device_name(i.device()), model_dtype(i.dtype()))
     };
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime
-        .block_on(async {
-            let model = ModelBuilder::new(path.to_string_lossy().to_string())
-                .with_dtype(dtype)
-                .with_device(device)
-                .with_logging()
-                .build()
-                .await?;
-            let choice = if edit {
-                let req = ImageEditRequest {
-                    response_format: ImageGenerationResponseFormat::B64Json,
-                    steps: Some(1),
-                    seed: Some(SEED),
-                    ..ImageEditRequest::new("make it blue", [])
-                };
-                model
-                    .edit_image(req, vec![reference_image()])
-                    .await?
-                    .data
-                    .remove(0)
-            } else {
-                let req = ImageGenerationRequest {
-                    response_format: ImageGenerationResponseFormat::B64Json,
-                    width: 256,
-                    height: 192,
-                    steps: Some(2),
-                    seed: Some(SEED),
-                    ..ImageGenerationRequest::new(PROMPT)
-                };
-                model.generate_image(req).await?.data.remove(0)
+    rt.block_on(async {
+        let model = ModelBuilder::new(path.to_string_lossy().to_string())
+            .with_dtype(dtype)
+            .with_device(device)
+            .with_logging()
+            .build()
+            .await?;
+        let choice = if edit {
+            let req = ImageEditRequest {
+                response_format: ImageGenerationResponseFormat::B64Json,
+                steps: Some(1),
+                seed: Some(SEED),
+                ..ImageEditRequest::new("make it blue", [])
             };
-            decode_rgb_tensor(&choice)
-        })
-        .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
+            model
+                .edit_image(req, vec![reference_image()])
+                .await?
+                .data
+                .remove(0)
+        } else {
+            let req = ImageGenerationRequest {
+                response_format: ImageGenerationResponseFormat::B64Json,
+                width: 256,
+                height: 192,
+                steps: Some(2),
+                seed: Some(SEED),
+                ..ImageGenerationRequest::new(PROMPT)
+            };
+            model.generate_image(req).await?.data.remove(0)
+        };
+        decode_rgb_tensor(&choice)
+    })
+    .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
 }
 
 fn run_flux_autoencoder(i: &Inputs) -> inference_tensor::Result<Tensor> {
@@ -246,7 +251,7 @@ fn run_wan_transformer(i: &Inputs) -> inference_tensor::Result<Tensor> {
         .reshape((16, f * h * w))
 }
 
-fn cases() -> Vec<Case> {
+fn cases(rt: &Arc<tokio::runtime::Runtime>) -> Vec<Case> {
     let hidream_ckpt = Arc::new(
         hidream::tiny_hidream_o1("tiny-hidream-o1")
             .unwrap_or_else(|e| panic!("building tiny hidream_o1: {e:#}")),
@@ -256,20 +261,30 @@ fn cases() -> Vec<Case> {
     hidream::tiny_hidream_o1_f32_gguf(&hidream_ckpt.1, &gguf_path)
         .unwrap_or_else(|e| panic!("writing tiny hidream gguf: {e:#}"));
 
-    let h1 = Arc::clone(&hidream_ckpt);
-    let h2 = Arc::clone(&hidream_ckpt);
-    let g_dir = Arc::clone(&gguf_dir);
-    let g_path = Arc::clone(&gguf_path);
+    let (rt1, h1) = (Arc::clone(rt), Arc::clone(&hidream_ckpt));
+    let (rt2, h2) = (Arc::clone(rt), Arc::clone(&hidream_ckpt));
+    let (rt3, g_dir, g_path) = (
+        Arc::clone(rt),
+        Arc::clone(&gguf_dir),
+        Arc::clone(&gguf_path),
+    );
     vec![
-        Case::new("hidream_o1_gen", move |i| run_hidream(&h1.1, false, i)),
-        Case::new("hidream_o1_edit", move |i| run_hidream(&h2.1, true, i)),
+        Case::new("hidream_o1_gen", move |i| {
+            run_hidream(&rt1, &h1.1, false, i)
+        })
+        .fixed_reference(),
+        Case::new("hidream_o1_edit", move |i| {
+            run_hidream(&rt2, &h2.1, true, i)
+        })
+        .fixed_reference(),
         Case::new("hidream_o1_gguf", move |i| {
             let _keep = &g_dir;
-            run_hidream(&g_path, false, i)
-        }),
-        Case::new("flux_autoencoder", run_flux_autoencoder),
-        Case::new("wan_image_encoder", run_wan_image_encoder),
-        Case::new("wan_transformer", run_wan_transformer),
+            run_hidream(&rt3, &g_path, false, i)
+        })
+        .fixed_reference(),
+        Case::new("flux_autoencoder", run_flux_autoencoder).fixed_reference(),
+        Case::new("wan_image_encoder", run_wan_image_encoder).fixed_reference(),
+        Case::new("wan_transformer", run_wan_transformer).fixed_reference(),
     ]
 }
 
@@ -313,11 +328,12 @@ fn with_baseline(cases: Vec<Case>, baseline: &[Entry]) -> Vec<Case> {
 }
 
 fn check(device: &Device, backend: &str) {
-    let baseline = sweep(&Device::Cpu, &cases());
-    let held = with_baseline(cases(), &baseline);
-    check_gaps(
-        &sweep(device, &held),
-        &gap_list(&format!("{backend}-diffusion")),
+    let rt = runtime();
+    check_matrix(
+        device,
+        cases(&rt),
+        with_baseline,
+        &format!("{backend}-diffusion"),
     );
 }
 

@@ -13,10 +13,10 @@ use inference_recon::trellis2::sparse::{Neighbors, SparseConv};
 use inference_recon::trellis2::structure::{StructureDecoder, StructureDecoderSpec, grid_cells};
 use inference_recon::trellis2::voxelize::DualGrid;
 use inference_tensor::nn::VarBuilder;
-use inference_tensor::op_matrix::{Case, Entry, Inputs, check_gaps, sweep};
+use inference_tensor::op_matrix::{Case, Entry, Inputs};
 use inference_tensor::{DType, Device, Result, Tensor};
 
-use super::{BASELINE_FACTOR, SeededWeights, gap_list, seeded_input, seeded_unit_input};
+use super::{BASELINE_FACTOR, SeededWeights, check_matrix, seeded_input, seeded_unit_input};
 
 const MIN_F32_TOL: f32 = 2e-3;
 const MIN_F16_TOL: f32 = 5e-3;
@@ -302,15 +302,15 @@ fn cases() -> Vec<Case> {
     let mut gsplat_case = Case::new("splatting_gsplat", run_splatting_gsplat);
     gsplat_case.dtypes = &[DType::F32];
     vec![
-        Case::new("trellis2_sparse_conv", run_trellis2_sparse_conv),
-        Case::new("trellis2_structure_dec", run_trellis2_structure_dec),
-        Case::new("trellis2_shape_flow", run_trellis2_shape_flow),
-        Case::new("trellis2_shape_dec", run_trellis2_shape_dec),
-        Case::new("trellis2_shape_enc", run_trellis2_shape_enc),
-        Case::new("lato2_stack_full", |i| run_lato2_stack(false, i)),
-        Case::new("lato2_stack_swin", |i| run_lato2_stack(true, i)),
-        Case::new("splatting_ssim", run_splatting_ssim),
-        gsplat_case,
+        Case::new("trellis2_sparse_conv", run_trellis2_sparse_conv).fixed_reference(),
+        Case::new("trellis2_structure_dec", run_trellis2_structure_dec).fixed_reference(),
+        Case::new("trellis2_shape_flow", run_trellis2_shape_flow).fixed_reference(),
+        Case::new("trellis2_shape_dec", run_trellis2_shape_dec).fixed_reference(),
+        Case::new("trellis2_shape_enc", run_trellis2_shape_enc).fixed_reference(),
+        Case::new("lato2_stack_full", |i| run_lato2_stack(false, i)).fixed_reference(),
+        Case::new("lato2_stack_swin", |i| run_lato2_stack(true, i)).fixed_reference(),
+        Case::new("splatting_ssim", run_splatting_ssim).fixed_reference(),
+        gsplat_case.fixed_reference(),
     ]
 }
 
@@ -344,12 +344,7 @@ fn with_baseline(cases: Vec<Case>, baseline: &[Entry]) -> Vec<Case> {
 }
 
 fn check(device: &Device, backend: &str) {
-    let baseline = sweep(&Device::Cpu, &cases());
-    let held = with_baseline(cases(), &baseline);
-    check_gaps(
-        &sweep(device, &held),
-        &gap_list(&format!("{backend}-recon")),
-    );
+    check_matrix(device, cases(), with_baseline, &format!("{backend}-recon"));
 }
 
 #[test]

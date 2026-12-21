@@ -9,6 +9,7 @@ use inference::{
     TextMessageRole, TextMessages, TextModelBuilder,
 };
 use inference_tensor::{DType, Device, Tensor};
+use rand::{SeedableRng, rngs::StdRng};
 #[macro_use]
 #[path = "../support/concurrent_cases.rs"]
 mod concurrent_cases;
@@ -33,6 +34,10 @@ const KV_HEADS: usize = 1;
 const EXPERTS: usize = 4;
 const TOP_K: usize = 2;
 const WEIGHT_STD: f32 = 0.2;
+const DENSE_VS_FUSED_SEED: u64 = 0x64A1_7E00;
+const MOE_SHARED_SEED: u64 = 0x64A1_7E01;
+const MOE_GEN_SEED: u64 = 0x64A1_7E02;
+const SWA_V5_SEED: u64 = 0x64A1_7E03;
 const PROMPT: [u32; 5] = [40, 41, 42, 43, 44];
 const MAX_LEN: usize = 4;
 const LOGIT_TOLERANCE: f32 = 1e-4;
@@ -69,17 +74,17 @@ fn config(architecture: &str, model_type: &str, moe: bool, shared: bool) -> serd
     config
 }
 
-fn random(shape: &[usize]) -> anyhow::Result<Tensor> {
-    Ok(Tensor::randn(0f32, WEIGHT_STD, shape, &Device::Cpu)?)
+fn random(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
+    crate::tiny_harness::rand_tensor(rng, shape, WEIGHT_STD)
 }
 
 // Everything but the feed-forward weights, which each test lays out its own way.
-fn common_weights() -> anyhow::Result<HashMap<String, Tensor>> {
+fn common_weights(rng: &mut StdRng) -> anyhow::Result<HashMap<String, Tensor>> {
     let head_dim = HIDDEN / HEADS;
     let mut weights = HashMap::from([
         (
             "model.embed_tokens.weight".to_string(),
-            random(&[VOCAB, HIDDEN])?,
+            random(rng, &[VOCAB, HIDDEN])?,
         ),
         (
             "model.norm.weight".to_string(),
@@ -102,7 +107,7 @@ fn common_weights() -> anyhow::Result<HashMap<String, Tensor>> {
         ] {
             weights.insert(
                 format!("{prefix}.self_attn.{name}.weight"),
-                random(&[rows, cols])?,
+                random(rng, &[rows, cols])?,
             );
         }
     }
@@ -161,13 +166,14 @@ async fn generates(dir: &tempfile::TempDir) -> anyhow::Result<()> {
 }
 
 async fn a_dense_granite_mlp_scores_as_its_fused_shared_mlp() -> anyhow::Result<()> {
-    let common = common_weights()?;
+    let mut rng = StdRng::seed_from_u64(DENSE_VS_FUSED_SEED);
+    let common = common_weights(&mut rng)?;
     let (mut split, mut fused) = (common.clone(), common);
     for layer in 0..LAYERS {
         let prefix = format!("model.layers.{layer}");
-        let gate = random(&[INTERMEDIATE, HIDDEN])?;
-        let up = random(&[INTERMEDIATE, HIDDEN])?;
-        let down = random(&[HIDDEN, INTERMEDIATE])?;
+        let gate = random(&mut rng, &[INTERMEDIATE, HIDDEN])?;
+        let up = random(&mut rng, &[INTERMEDIATE, HIDDEN])?;
+        let down = random(&mut rng, &[HIDDEN, INTERMEDIATE])?;
         fused.insert(
             format!("{prefix}.shared_mlp.input_linear.weight"),
             Tensor::cat(&[&gate, &up], 0)?,
@@ -207,29 +213,30 @@ async fn a_dense_granite_mlp_scores_as_its_fused_shared_mlp() -> anyhow::Result<
 }
 
 pub(crate) fn tiny_granite_moe_shared() -> anyhow::Result<tempfile::TempDir> {
-    let mut weights = common_weights()?;
+    let mut rng = StdRng::seed_from_u64(MOE_SHARED_SEED);
+    let mut weights = common_weights(&mut rng)?;
     for layer in 0..LAYERS {
         let prefix = format!("model.layers.{layer}");
         let moe = format!("{prefix}.block_sparse_moe");
         weights.insert(
             format!("{moe}.input_linear.weight"),
-            random(&[EXPERTS, 2 * INTERMEDIATE, HIDDEN])?,
+            random(&mut rng, &[EXPERTS, 2 * INTERMEDIATE, HIDDEN])?,
         );
         weights.insert(
             format!("{moe}.output_linear.weight"),
-            random(&[EXPERTS, HIDDEN, INTERMEDIATE])?,
+            random(&mut rng, &[EXPERTS, HIDDEN, INTERMEDIATE])?,
         );
         weights.insert(
             format!("{moe}.router.layer.weight"),
-            random(&[EXPERTS, HIDDEN])?,
+            random(&mut rng, &[EXPERTS, HIDDEN])?,
         );
         weights.insert(
             format!("{prefix}.shared_mlp.input_linear.weight"),
-            random(&[2 * SHARED_INTERMEDIATE, HIDDEN])?,
+            random(&mut rng, &[2 * SHARED_INTERMEDIATE, HIDDEN])?,
         );
         weights.insert(
             format!("{prefix}.shared_mlp.output_linear.weight"),
-            random(&[HIDDEN, SHARED_INTERMEDIATE])?,
+            random(&mut rng, &[HIDDEN, SHARED_INTERMEDIATE])?,
         );
     }
     checkpoint(
@@ -244,34 +251,35 @@ pub(crate) fn tiny_granite_moe_shared() -> anyhow::Result<tempfile::TempDir> {
 }
 
 async fn granite_moe_checkpoints_with_and_without_a_shared_expert_generate() -> anyhow::Result<()> {
+    let mut rng = StdRng::seed_from_u64(MOE_GEN_SEED);
     for (architecture, model_type, shared) in [
         ("GraniteMoeForCausalLM", "granitemoe", false),
         ("GraniteMoeSharedForCausalLM", "granitemoeshared", true),
     ] {
-        let mut weights = common_weights()?;
+        let mut weights = common_weights(&mut rng)?;
         for layer in 0..LAYERS {
             let prefix = format!("model.layers.{layer}");
             let moe = format!("{prefix}.block_sparse_moe");
             weights.insert(
                 format!("{moe}.input_linear.weight"),
-                random(&[EXPERTS, 2 * INTERMEDIATE, HIDDEN])?,
+                random(&mut rng, &[EXPERTS, 2 * INTERMEDIATE, HIDDEN])?,
             );
             weights.insert(
                 format!("{moe}.output_linear.weight"),
-                random(&[EXPERTS, HIDDEN, INTERMEDIATE])?,
+                random(&mut rng, &[EXPERTS, HIDDEN, INTERMEDIATE])?,
             );
             weights.insert(
                 format!("{moe}.router.layer.weight"),
-                random(&[EXPERTS, HIDDEN])?,
+                random(&mut rng, &[EXPERTS, HIDDEN])?,
             );
             if shared {
                 weights.insert(
                     format!("{prefix}.shared_mlp.input_linear.weight"),
-                    random(&[2 * SHARED_INTERMEDIATE, HIDDEN])?,
+                    random(&mut rng, &[2 * SHARED_INTERMEDIATE, HIDDEN])?,
                 );
                 weights.insert(
                     format!("{prefix}.shared_mlp.output_linear.weight"),
-                    random(&[HIDDEN, SHARED_INTERMEDIATE])?,
+                    random(&mut rng, &[HIDDEN, SHARED_INTERMEDIATE])?,
                 );
             }
         }
@@ -282,16 +290,17 @@ async fn granite_moe_checkpoints_with_and_without_a_shared_expert_generate() -> 
 }
 
 async fn granite_swa_v5_expert_names_score_as_granite_4_names() -> anyhow::Result<()> {
-    let mut v5 = common_weights()?;
+    let mut rng = StdRng::seed_from_u64(SWA_V5_SEED);
+    let mut v5 = common_weights(&mut rng)?;
     let mut granite4 = v5.clone();
     for layer in 0..LAYERS {
         let prefix = format!("model.layers.{layer}");
-        let sinks = random(&[HEADS])?;
+        let sinks = random(&mut rng, &[HEADS])?;
         v5.insert(format!("{prefix}.self_attn.sinks"), sinks.clone());
         granite4.insert(format!("{prefix}.self_attn.sinks"), sinks);
-        let gate_up = random(&[EXPERTS, 2 * INTERMEDIATE, HIDDEN])?;
-        let down = random(&[EXPERTS, HIDDEN, INTERMEDIATE])?;
-        let router = random(&[EXPERTS, HIDDEN])?;
+        let gate_up = random(&mut rng, &[EXPERTS, 2 * INTERMEDIATE, HIDDEN])?;
+        let down = random(&mut rng, &[EXPERTS, HIDDEN, INTERMEDIATE])?;
+        let router = random(&mut rng, &[EXPERTS, HIDDEN])?;
         let moe = format!("{prefix}.block_sparse_moe");
         v5.insert(format!("{moe}.experts.gate_up_proj"), gate_up.clone());
         v5.insert(format!("{moe}.experts.down_proj"), down.clone());

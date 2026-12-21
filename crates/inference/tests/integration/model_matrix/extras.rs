@@ -32,7 +32,9 @@ mod tiny_eagle3;
 #[path = "../../support/voxtral_tiny.rs"]
 mod voxtral;
 
-use super::{BASELINE_FACTOR, DECODE_FROM, device_name, gap_list, model_dtype, scores};
+use super::{
+    BASELINE_FACTOR, DECODE_FROM, check_matrix, device_name, gap_list, model_dtype, runtime, scores,
+};
 
 const QUANT_HIDDEN: usize = 256;
 const QUANT_INTERMEDIATE: usize = 256;
@@ -127,50 +129,56 @@ fn step0_centered_logprobs(resp: &ChatCompletionResponse) -> anyhow::Result<Vec<
     Ok(entries.into_iter().map(|(_, lp)| lp - mean).collect())
 }
 
-fn run_gguf(gguf_dir: &Path, tok_dir: &Path, i: &Inputs) -> inference_tensor::Result<Tensor> {
+fn run_gguf(
+    rt: &tokio::runtime::Runtime,
+    gguf_dir: &Path,
+    tok_dir: &Path,
+    i: &Inputs,
+) -> inference_tensor::Result<Tensor> {
     let (device, dtype) = if i.is_reference() {
         ("cpu", ModelDType::F32)
     } else {
         (device_name(i.device()), model_dtype(i.dtype()))
     };
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime
-        .block_on(async {
-            let model =
-                GgufModelBuilder::new(gguf_dir.to_string_lossy().to_string(), vec![GGUF_FILE])
-                    .with_tok_model_id(tok_dir.to_string_lossy().to_string())
-                    .with_dtype(dtype)
-                    .with_device(device)
-                    .with_logging()
-                    .build()
-                    .await?;
-            score_prefill_and_decode(&model).await
-        })
-        .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
+    rt.block_on(async {
+        let model = GgufModelBuilder::new(gguf_dir.to_string_lossy().to_string(), vec![GGUF_FILE])
+            .with_tok_model_id(tok_dir.to_string_lossy().to_string())
+            .with_dtype(dtype)
+            .with_device(device)
+            .with_logging()
+            .build()
+            .await?;
+        score_prefill_and_decode(&model).await
+    })
+    .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
 }
 
-fn run_isq(ckpt_dir: &Path, isq: IsqType, i: &Inputs) -> inference_tensor::Result<Tensor> {
+fn run_isq(
+    rt: &tokio::runtime::Runtime,
+    ckpt_dir: &Path,
+    isq: IsqType,
+    i: &Inputs,
+) -> inference_tensor::Result<Tensor> {
     let (device, dtype) = if i.is_reference() {
         ("cpu", ModelDType::F32)
     } else {
         (device_name(i.device()), model_dtype(i.dtype()))
     };
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime
-        .block_on(async {
-            let model = TextModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
-                .with_dtype(dtype)
-                .with_device(device)
-                .with_isq(isq)
-                .with_logging()
-                .build()
-                .await?;
-            score_prefill_and_decode(&model).await
-        })
-        .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
+    rt.block_on(async {
+        let model = TextModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
+            .with_dtype(dtype)
+            .with_device(device)
+            .with_isq(isq)
+            .with_logging()
+            .build()
+            .await?;
+        score_prefill_and_decode(&model).await
+    })
+    .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
 }
 
 fn run_lora(
+    rt: &tokio::runtime::Runtime,
     ckpt_dir: &Path,
     gguf_dir: Option<&Path>,
     adapter_dir: &Path,
@@ -181,46 +189,44 @@ fn run_lora(
     } else {
         (device_name(i.device()), model_dtype(i.dtype()))
     };
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime
-        .block_on(async {
-            let model = if let Some(gdir) = gguf_dir {
-                GgufModelBuilder::new(gdir.to_string_lossy().to_string(), vec![GGUF_FILE])
-                    .with_tok_model_id(ckpt_dir.to_string_lossy().to_string())
-                    .with_dtype(dtype)
-                    .with_device(device)
-                    .with_lora_adapter(ADAPTER_NAME, adapter_dir.to_string_lossy().to_string())
-                    .with_logging()
-                    .build()
-                    .await?
-            } else {
-                LoraModelBuilder::from_text_model_builder(
-                    TextModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
-                        .with_dtype(dtype)
-                        .with_device(device)
-                        .with_logging(),
-                )
-                .with_adapter(ADAPTER_NAME, adapter_dir.to_string_lossy().to_string())
+    rt.block_on(async {
+        let model = if let Some(gdir) = gguf_dir {
+            GgufModelBuilder::new(gdir.to_string_lossy().to_string(), vec![GGUF_FILE])
+                .with_tok_model_id(ckpt_dir.to_string_lossy().to_string())
+                .with_dtype(dtype)
+                .with_device(device)
+                .with_lora_adapter(ADAPTER_NAME, adapter_dir.to_string_lossy().to_string())
+                .with_logging()
                 .build()
                 .await?
-            };
-            let req = RequestBuilder::from(
-                TextMessages::new().add_message(TextMessageRole::User, "hello"),
+        } else {
+            LoraModelBuilder::from_text_model_builder(
+                TextModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
+                    .with_dtype(dtype)
+                    .with_device(device)
+                    .with_logging(),
             )
-            .set_adapter(ADAPTER_NAME)
-            .set_sampler_max_len(4)
-            .set_sampler_topk(1)
-            .return_logprobs(true)
-            .set_sampler_topn_logprobs(TOPN_LOGPROBS);
-            let resp = model.send_chat_request(req).await?;
-            let row = step0_centered_logprobs(&resp)?;
-            let n = row.len();
-            anyhow::Ok(Tensor::from_vec(row, (1, n), &Device::Cpu)?)
-        })
-        .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
+            .with_adapter(ADAPTER_NAME, adapter_dir.to_string_lossy().to_string())
+            .build()
+            .await?
+        };
+        let req =
+            RequestBuilder::from(TextMessages::new().add_message(TextMessageRole::User, "hello"))
+                .set_adapter(ADAPTER_NAME)
+                .set_sampler_max_len(4)
+                .set_sampler_topk(1)
+                .return_logprobs(true)
+                .set_sampler_topn_logprobs(TOPN_LOGPROBS);
+        let resp = model.send_chat_request(req).await?;
+        let row = step0_centered_logprobs(&resp)?;
+        let n = row.len();
+        anyhow::Ok(Tensor::from_vec(row, (1, n), &Device::Cpu)?)
+    })
+    .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
 }
 
 fn run_control_vector(
+    rt: &tokio::runtime::Runtime,
     ckpt_dir: &Path,
     vector_path: &Path,
     i: &Inputs,
@@ -230,19 +236,17 @@ fn run_control_vector(
     } else {
         (device_name(i.device()), model_dtype(i.dtype()))
     };
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime
-        .block_on(async {
-            let model = TextModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
-                .with_dtype(dtype)
-                .with_device(device)
-                .with_control_vector(vector_path.to_string_lossy().to_string(), 1.0)
-                .with_logging()
-                .build()
-                .await?;
-            score_prefill_and_decode(&model).await
-        })
-        .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
+    rt.block_on(async {
+        let model = TextModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
+            .with_dtype(dtype)
+            .with_device(device)
+            .with_control_vector(vector_path.to_string_lossy().to_string(), 1.0)
+            .with_logging()
+            .build()
+            .await?;
+        score_prefill_and_decode(&model).await
+    })
+    .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
 }
 
 enum DrafterKind {
@@ -262,6 +266,7 @@ enum DrafterKind {
 }
 
 fn run_drafter(
+    rt: &tokio::runtime::Runtime,
     ckpt_dir: &Path,
     kind: &DrafterKind,
     plain_only: bool,
@@ -274,204 +279,201 @@ fn run_drafter(
     } else {
         (device_name(i.device()), model_dtype(i.dtype()))
     };
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime
-        .block_on(async {
-            let multimodal = matches!(
-                kind,
-                DrafterKind::External {
-                    multimodal: true,
-                    ..
+    rt.block_on(async {
+        let multimodal = matches!(
+            kind,
+            DrafterKind::External {
+                multimodal: true,
+                ..
+            }
+        );
+        let model = if multimodal {
+            let mut b = MultimodalModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
+                .with_dtype(dtype)
+                .with_device(device)
+                .with_logging();
+            if use_drafter {
+                b = b.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+                if let DrafterKind::External {
+                    drafter, n_predict, ..
+                } = kind
+                {
+                    b = b.with_mtp_model(
+                        drafter.path().to_string_lossy().to_string(),
+                        Some(*n_predict),
+                    );
                 }
-            );
-            let model = if multimodal {
-                let mut b = MultimodalModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
-                    .with_dtype(dtype)
-                    .with_device(device)
-                    .with_logging();
-                if use_drafter {
-                    b = b.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
-                    if let DrafterKind::External {
+            }
+            b.build().await?
+        } else {
+            let mut b = TextModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
+                .with_dtype(dtype)
+                .with_device(device)
+                .with_logging();
+            if use_drafter {
+                b = b.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+                match kind {
+                    DrafterKind::External {
                         drafter, n_predict, ..
-                    } = kind
-                    {
+                    } => {
                         b = b.with_mtp_model(
                             drafter.path().to_string_lossy().to_string(),
                             Some(*n_predict),
                         );
                     }
-                }
-                b.build().await?
-            } else {
-                let mut b = TextModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
-                    .with_dtype(dtype)
-                    .with_device(device)
-                    .with_logging();
-                if use_drafter {
-                    b = b.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
-                    match kind {
-                        DrafterKind::External {
-                            drafter, n_predict, ..
-                        } => {
-                            b = b.with_mtp_model(
-                                drafter.path().to_string_lossy().to_string(),
-                                Some(*n_predict),
-                            );
-                        }
-                        DrafterKind::ExternalFile {
-                            path, n_predict, ..
-                        } => {
-                            b = b.with_mtp_model(
-                                path.to_string_lossy().to_string(),
-                                Some(*n_predict),
-                            );
-                        }
-                        DrafterKind::BuiltinMtp { n_predict } => {
-                            b = b.with_builtin_mtp(Some(*n_predict));
-                        }
+                    DrafterKind::ExternalFile {
+                        path, n_predict, ..
+                    } => {
+                        b = b.with_mtp_model(path.to_string_lossy().to_string(), Some(*n_predict));
+                    }
+                    DrafterKind::BuiltinMtp { n_predict } => {
+                        b = b.with_builtin_mtp(Some(*n_predict));
                     }
                 }
-                b.build().await?
-            };
-            let req = RequestBuilder::from(
-                TextMessages::new().add_message(TextMessageRole::User, PROMPT_TEXT),
-            )
-            .set_sampler_max_len(DRAFT_MAX_LEN)
-            .set_sampler_topk(1)
-            .return_logprobs(true)
-            .set_sampler_topn_logprobs(TOPN_LOGPROBS);
-            let resp = model.send_chat_request(req).await?;
-            if use_drafter {
-                let drafts: usize = model
-                    .speculative_stats()?
-                    .data
-                    .iter()
-                    .map(|m| m.drafts)
-                    .sum();
-                anyhow::ensure!(drafts > 0, "drafter never drafted on {device}");
             }
-            let row = step0_centered_logprobs(&resp)?;
-            let n = row.len();
-            Ok(Tensor::from_vec(row, (1, n), &Device::Cpu)?)
-        })
-        .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
+            b.build().await?
+        };
+        let req = RequestBuilder::from(
+            TextMessages::new().add_message(TextMessageRole::User, PROMPT_TEXT),
+        )
+        .set_sampler_max_len(DRAFT_MAX_LEN)
+        .set_sampler_topk(1)
+        .return_logprobs(true)
+        .set_sampler_topn_logprobs(TOPN_LOGPROBS);
+        let resp = model.send_chat_request(req).await?;
+        if use_drafter {
+            let drafts: usize = model
+                .speculative_stats()?
+                .data
+                .iter()
+                .map(|m| m.drafts)
+                .sum();
+            anyhow::ensure!(drafts > 0, "drafter never drafted on {device}");
+        }
+        let row = step0_centered_logprobs(&resp)?;
+        let n = row.len();
+        Ok(Tensor::from_vec(row, (1, n), &Device::Cpu)?)
+    })
+    .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
 }
 
-fn run_text_arch(ckpt_dir: &Path, i: &Inputs) -> inference_tensor::Result<Tensor> {
+fn run_text_arch(
+    rt: &tokio::runtime::Runtime,
+    ckpt_dir: &Path,
+    i: &Inputs,
+) -> inference_tensor::Result<Tensor> {
     let (device, dtype) = if i.is_reference() {
         ("cpu", ModelDType::F32)
     } else {
         (device_name(i.device()), model_dtype(i.dtype()))
     };
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime
-        .block_on(async {
-            let model = TextModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
-                .with_dtype(dtype)
-                .with_device(device)
-                .with_prefix_cache_n(None)
-                .with_load_recipes(false)
-                .with_logging()
-                .build()
-                .await?;
-            score_prefill_and_decode(&model).await
-        })
-        .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
+    rt.block_on(async {
+        let model = TextModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
+            .with_dtype(dtype)
+            .with_device(device)
+            .with_prefix_cache_n(None)
+            .with_load_recipes(false)
+            .with_logging()
+            .build()
+            .await?;
+        score_prefill_and_decode(&model).await
+    })
+    .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
 }
 
-fn run_nemotron_omni(ckpt_dir: &Path, i: &Inputs) -> inference_tensor::Result<Tensor> {
+fn run_nemotron_omni(
+    rt: &tokio::runtime::Runtime,
+    ckpt_dir: &Path,
+    i: &Inputs,
+) -> inference_tensor::Result<Tensor> {
     let (device, dtype) = if i.is_reference() {
         ("cpu", ModelDType::F32)
     } else {
         (device_name(i.device()), model_dtype(i.dtype()))
     };
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime
-        .block_on(async {
-            let model = MultimodalModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
-                .with_dtype(dtype)
-                .with_device(device)
-                .with_logging()
-                .build()
-                .await?;
-            let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 40, |x, y| {
-                image::Rgb([(x * 5) as u8, (y * 8) as u8, ((x + y) * 3) as u8])
-            }));
-            let pcm: Vec<f32> = (0..8_000)
-                .map(|k| {
-                    (2.0 * std::f32::consts::PI * 440.0 * k as f32 / RATE_16K as f32).sin() * 0.3
-                })
-                .collect();
-            let audio = AudioInput {
-                samples: pcm,
-                sample_rate: RATE_16K,
-                channels: 1,
-            };
-            let messages = MultimodalMessages::new().add_multimodal_message(
-                TextMessageRole::User,
-                "Describe it.",
-                MessageMedia {
-                    images: vec![img],
-                    audios: vec![audio],
-                    videos: Vec::new(),
-                },
-            );
-            let req = RequestBuilder::from(messages)
-                .set_sampler_max_len(2)
-                .set_sampler_topk(1)
-                .return_logprobs(true)
-                .set_sampler_topn_logprobs(TOPN_LOGPROBS);
-            let resp = model.send_chat_request(req).await?;
-            let row = step0_centered_logprobs(&resp)?;
-            let n = row.len();
-            anyhow::Ok(Tensor::from_vec(row, (1, n), &Device::Cpu)?)
-        })
-        .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
-}
-
-fn run_voxtral_realtime(ckpt_dir: &Path, i: &Inputs) -> inference_tensor::Result<Tensor> {
-    let (device, dtype) = if i.is_reference() {
-        ("cpu", ModelDType::F32)
-    } else {
-        (device_name(i.device()), model_dtype(i.dtype()))
-    };
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime
-        .block_on(async {
-            let model = MultimodalModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
-                .with_dtype(dtype)
-                .with_device(device)
-                .with_logging()
-                .build()
-                .await?;
-            let pcm: Vec<f32> = (0..(2 * RATE_16K as usize))
-                .map(|k| {
-                    0.3 * (2.0 * std::f32::consts::PI * 440.0 * k as f32 / RATE_16K as f32).sin()
-                })
-                .collect();
-            let clip = AudioInput {
-                samples: pcm,
-                sample_rate: RATE_16K,
-                channels: 1,
-            };
-            let req = RequestBuilder::from(MultimodalMessages::new().add_audio_message(
-                TextMessageRole::User,
-                "Hi",
-                vec![clip],
-            ))
+    rt.block_on(async {
+        let model = MultimodalModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
+            .with_dtype(dtype)
+            .with_device(device)
+            .with_logging()
+            .build()
+            .await?;
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 40, |x, y| {
+            image::Rgb([(x * 5) as u8, (y * 8) as u8, ((x + y) * 3) as u8])
+        }));
+        let pcm: Vec<f32> = (0..8_000)
+            .map(|k| (2.0 * std::f32::consts::PI * 440.0 * k as f32 / RATE_16K as f32).sin() * 0.3)
+            .collect();
+        let audio = AudioInput {
+            samples: pcm,
+            sample_rate: RATE_16K,
+            channels: 1,
+        };
+        let messages = MultimodalMessages::new().add_multimodal_message(
+            TextMessageRole::User,
+            "Describe it.",
+            MessageMedia {
+                images: vec![img],
+                audios: vec![audio],
+                videos: Vec::new(),
+            },
+        );
+        let req = RequestBuilder::from(messages)
             .set_sampler_max_len(2)
             .set_sampler_topk(1)
             .return_logprobs(true)
             .set_sampler_topn_logprobs(TOPN_LOGPROBS);
-            let resp = model.send_chat_request(req).await?;
-            let row = step0_centered_logprobs(&resp)?;
-            let n = row.len();
-            anyhow::Ok(Tensor::from_vec(row, (1, n), &Device::Cpu)?)
-        })
-        .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
+        let resp = model.send_chat_request(req).await?;
+        let row = step0_centered_logprobs(&resp)?;
+        let n = row.len();
+        anyhow::Ok(Tensor::from_vec(row, (1, n), &Device::Cpu)?)
+    })
+    .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
 }
 
-fn cases() -> Vec<Case> {
+fn run_voxtral_realtime(
+    rt: &tokio::runtime::Runtime,
+    ckpt_dir: &Path,
+    i: &Inputs,
+) -> inference_tensor::Result<Tensor> {
+    let (device, dtype) = if i.is_reference() {
+        ("cpu", ModelDType::F32)
+    } else {
+        (device_name(i.device()), model_dtype(i.dtype()))
+    };
+    rt.block_on(async {
+        let model = MultimodalModelBuilder::new(ckpt_dir.to_string_lossy().to_string())
+            .with_dtype(dtype)
+            .with_device(device)
+            .with_logging()
+            .build()
+            .await?;
+        let pcm: Vec<f32> = (0..(2 * RATE_16K as usize))
+            .map(|k| 0.3 * (2.0 * std::f32::consts::PI * 440.0 * k as f32 / RATE_16K as f32).sin())
+            .collect();
+        let clip = AudioInput {
+            samples: pcm,
+            sample_rate: RATE_16K,
+            channels: 1,
+        };
+        let req = RequestBuilder::from(MultimodalMessages::new().add_audio_message(
+            TextMessageRole::User,
+            "Hi",
+            vec![clip],
+        ))
+        .set_sampler_max_len(2)
+        .set_sampler_topk(1)
+        .return_logprobs(true)
+        .set_sampler_topn_logprobs(TOPN_LOGPROBS);
+        let resp = model.send_chat_request(req).await?;
+        let row = step0_centered_logprobs(&resp)?;
+        let n = row.len();
+        anyhow::Ok(Tensor::from_vec(row, (1, n), &Device::Cpu)?)
+    })
+    .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
+}
+
+fn cases(rt: &Arc<tokio::runtime::Runtime>) -> Vec<Case> {
     let mut out = Vec::new();
 
     // 1. Quantized GGUF & ISQ whole models (256-wide Llama so 256-element quant blocks work)
@@ -490,16 +492,18 @@ fn cases() -> Vec<Case> {
                 .unwrap_or_else(|e| panic!("converting {name}: {e:#}")),
         );
         let tdir = Arc::clone(&quant_ckpt);
-        out.push(Case::new(name, move |i| {
-            run_gguf(gdir.path(), tdir.path(), i)
-        }));
+        let rt = Arc::clone(rt);
+        out.push(
+            Case::new(name, move |i| run_gguf(&rt, gdir.path(), tdir.path(), i)).fixed_reference(),
+        );
     }
     for (name, isq) in [
         ("isq_llama_q8_0", IsqType::Q8_0),
         ("isq_llama_q4_k", IsqType::Q4K),
     ] {
         let dir = Arc::clone(&quant_ckpt);
-        out.push(Case::new(name, move |i| run_isq(dir.path(), isq, i)));
+        let rt = Arc::clone(rt);
+        out.push(Case::new(name, move |i| run_isq(&rt, dir.path(), isq, i)).fixed_reference());
     }
 
     // 2. LoRA & Control Vectors
@@ -512,17 +516,25 @@ fn cases() -> Vec<Case> {
     {
         let ckpt = Arc::clone(&tiny_llama);
         let ad = Arc::clone(&lora_adapter);
-        out.push(Case::new("lora_llama", move |i| {
-            run_lora(ckpt.path(), None, ad.path(), i)
-        }));
+        let rt = Arc::clone(rt);
+        out.push(
+            Case::new("lora_llama", move |i| {
+                run_lora(&rt, ckpt.path(), None, ad.path(), i)
+            })
+            .fixed_reference(),
+        );
     }
     {
         let ckpt = Arc::clone(&tiny_llama);
         let gdir = Arc::clone(&lora_gguf);
         let ad = Arc::clone(&lora_adapter);
-        out.push(Case::new("lora_llama_gguf", move |i| {
-            run_lora(ckpt.path(), Some(gdir.path()), ad.path(), i)
-        }));
+        let rt = Arc::clone(rt);
+        out.push(
+            Case::new("lora_llama_gguf", move |i| {
+                run_lora(&rt, ckpt.path(), Some(gdir.path()), ad.path(), i)
+            })
+            .fixed_reference(),
+        );
     }
     let cv_dir = Arc::new(tempfile::tempdir().expect("cv tempdir"));
     let cv_path = Arc::new(write_control_vector(cv_dir.path(), 32).expect("control vector"));
@@ -530,10 +542,14 @@ fn cases() -> Vec<Case> {
         let ckpt = Arc::clone(&tiny_llama);
         let _keep = Arc::clone(&cv_dir);
         let path = Arc::clone(&cv_path);
-        out.push(Case::new("control_vector_llama", move |i| {
-            let _ = &_keep;
-            run_control_vector(ckpt.path(), &path, i)
-        }));
+        let rt = Arc::clone(rt);
+        out.push(
+            Case::new("control_vector_llama", move |i| {
+                let _ = &_keep;
+                run_control_vector(&rt, ckpt.path(), &path, i)
+            })
+            .fixed_reference(),
+        );
     }
 
     // 3. Remaining unswept architectures
@@ -559,22 +575,52 @@ fn cases() -> Vec<Case> {
     ];
     for (name, dir) in text_archs {
         let dir = Arc::new(dir.unwrap_or_else(|e| panic!("building {name}: {e:#}")));
-        out.push(Case::new(name, move |i| run_text_arch(dir.path(), i)));
+        let rt = Arc::clone(rt);
+        out.push(Case::new(name, move |i| run_text_arch(&rt, dir.path(), i)).fixed_reference());
     }
     let omni_dir = Arc::new(crate::nemotron_omni_tiny::checkpoint().expect("tiny nemotron omni"));
-    out.push(Case::new("nemotron_omni", move |i| {
-        run_nemotron_omni(omni_dir.path(), i)
-    }));
+    {
+        let rt = Arc::clone(rt);
+        out.push(
+            Case::new("nemotron_omni", move |i| {
+                run_nemotron_omni(&rt, omni_dir.path(), i)
+            })
+            .fixed_reference(),
+        );
+    }
     let voxtral_dir = Arc::new(voxtral::consolidated_checkpoint().expect("tiny voxtral realtime"));
-    out.push(Case::new("voxtral_realtime", move |i| {
-        run_voxtral_realtime(voxtral_dir.path(), i)
-    }));
+    {
+        let rt = Arc::clone(rt);
+        out.push(
+            Case::new("voxtral_realtime", move |i| {
+                run_voxtral_realtime(&rt, voxtral_dir.path(), i)
+            })
+            .fixed_reference(),
+        );
+    }
 
     out
 }
 
-fn drafter_cases(plain_only: bool) -> Vec<Case> {
-    let mut out = Vec::new();
+fn drafter_case_pairs(rt: &Arc<tokio::runtime::Runtime>) -> (Vec<Case>, Vec<Case>) {
+    let mut plain_out = Vec::new();
+    let mut drafter_out = Vec::new();
+    let mut push = |name: &'static str, ckpt: Arc<tempfile::TempDir>, kind: DrafterKind| {
+        let kind = Arc::new(kind);
+        let (rt_p, ckpt_p, kind_p) = (Arc::clone(rt), Arc::clone(&ckpt), Arc::clone(&kind));
+        let plain = Case::new(name, move |i| {
+            run_drafter(&rt_p, ckpt_p.path(), &kind_p, true, i)
+        })
+        .fixed_reference();
+        let rt_d = Arc::clone(rt);
+        let drafter = Case::new(name, move |i| {
+            run_drafter(&rt_d, ckpt.path(), &kind, false, i)
+        })
+        .share_reference_from(&plain);
+        plain_out.push(plain);
+        drafter_out.push(drafter);
+    };
+
     let eagle_target = Arc::new(
         llama_support::tiny_llama_checkpoint_with(serde_json::json!({ "num_hidden_layers": 4 }))
             .expect("4-layer tiny llama"),
@@ -594,40 +640,36 @@ fn drafter_cases(plain_only: bool) -> Vec<Case> {
     let eagle_gguf_file = Arc::new(
         tiny_eagle3::tiny_eagle3_gguf(&eagle_shape, eagle_drafter.path()).expect("eagle3 gguf"),
     );
-    {
-        let ckpt = Arc::clone(&eagle_target);
-        let kind = DrafterKind::External {
+    push(
+        "eagle3_llama",
+        Arc::clone(&eagle_target),
+        DrafterKind::External {
             drafter: Arc::clone(&eagle_drafter),
             multimodal: false,
             n_predict: 2,
-        };
-        out.push(Case::new("eagle3_llama", move |i| {
-            run_drafter(ckpt.path(), &kind, plain_only, i)
-        }));
-    }
+        },
+    );
     {
-        let ckpt = Arc::clone(&eagle_target);
         let dir = Arc::new(tempfile::tempdir().expect("eagle3 gguf holder"));
         let dst = Arc::new(dir.path().join("eagle3.gguf"));
         std::fs::copy(eagle_gguf_file.path(), &*dst).expect("copy eagle3 gguf");
-        let kind = DrafterKind::ExternalFile {
-            _dir: dir,
-            path: dst,
-            n_predict: 2,
-        };
-        out.push(Case::new("eagle3_llama_gguf", move |i| {
-            run_drafter(ckpt.path(), &kind, plain_only, i)
-        }));
+        push(
+            "eagle3_llama_gguf",
+            eagle_target,
+            DrafterKind::ExternalFile {
+                _dir: dir,
+                path: dst,
+                n_predict: 2,
+            },
+        );
     }
     let qwen_mtp_ckpt =
         Arc::new(crate::qwen3_5_text_tiny::tiny_qwen3_5_text(64, true).expect("tiny qwen3_5 mtp"));
-    {
-        let ckpt = Arc::clone(&qwen_mtp_ckpt);
-        let kind = DrafterKind::BuiltinMtp { n_predict: 2 };
-        out.push(Case::new("qwen3_5_builtin_mtp", move |i| {
-            run_drafter(ckpt.path(), &kind, plain_only, i)
-        }));
-    }
+    push(
+        "qwen3_5_builtin_mtp",
+        qwen_mtp_ckpt,
+        DrafterKind::BuiltinMtp { n_predict: 2 },
+    );
     let qwen_ckpt =
         Arc::new(crate::qwen3_5_text_tiny::tiny_qwen3_5_text(64, false).expect("tiny qwen3_5"));
     let qwen_target = tiny_drafter::DrafterTarget {
@@ -648,17 +690,15 @@ fn drafter_cases(plain_only: bool) -> Vec<Case> {
         )
         .expect("tiny dflash"),
     );
-    {
-        let ckpt = Arc::clone(&qwen_ckpt);
-        let kind = DrafterKind::External {
+    push(
+        "dflash_qwen3_5",
+        Arc::clone(&qwen_ckpt),
+        DrafterKind::External {
             drafter: dflash_drafter,
             multimodal: false,
             n_predict: 2,
-        };
-        out.push(Case::new("dflash_qwen3_5", move |i| {
-            run_drafter(ckpt.path(), &kind, plain_only, i)
-        }));
-    }
+        },
+    );
     let dspine_drafter = Arc::new(
         tiny_drafter::tiny_dspine(
             &qwen_target,
@@ -670,17 +710,15 @@ fn drafter_cases(plain_only: bool) -> Vec<Case> {
         )
         .expect("tiny dspine"),
     );
-    {
-        let ckpt = Arc::clone(&qwen_ckpt);
-        let kind = DrafterKind::External {
+    push(
+        "dspine_qwen3_5",
+        qwen_ckpt,
+        DrafterKind::External {
             drafter: dspine_drafter,
             multimodal: false,
             n_predict: 3,
-        };
-        out.push(Case::new("dspine_qwen3_5", move |i| {
-            run_drafter(ckpt.path(), &kind, plain_only, i)
-        }));
-    }
+        },
+    );
     let glimmer_ckpt = Arc::new(muse_glimmer::tiny_muse_glimmer().expect("tiny muse glimmer"));
     let glimmer_target = tiny_drafter::DrafterTarget {
         hidden: muse_glimmer::HIDDEN,
@@ -698,18 +736,16 @@ fn drafter_cases(plain_only: bool) -> Vec<Case> {
         )
         .expect("tiny dflash2"),
     );
-    {
-        let ckpt = Arc::clone(&glimmer_ckpt);
-        let kind = DrafterKind::External {
+    push(
+        "dflash2_glimmer",
+        glimmer_ckpt,
+        DrafterKind::External {
             drafter: dflash2_drafter,
             multimodal: true,
             n_predict: 3,
-        };
-        out.push(Case::new("dflash2_glimmer", move |i| {
-            run_drafter(ckpt.path(), &kind, plain_only, i)
-        }));
-    }
-    out
+        },
+    );
+    (plain_out, drafter_out)
 }
 
 fn with_baseline(cases: Vec<Case>, baseline: &[Entry]) -> Vec<Case> {
@@ -742,15 +778,17 @@ fn with_baseline(cases: Vec<Case>, baseline: &[Entry]) -> Vec<Case> {
 }
 
 fn check(device: &Device, backend: &str) {
-    let baseline = sweep(&Device::Cpu, &cases());
-    let held = with_baseline(cases(), &baseline);
-    check_gaps(
-        &sweep(device, &held),
-        &gap_list(&format!("{backend}-extras")),
+    let rt = runtime();
+    check_matrix(
+        device,
+        cases(&rt),
+        with_baseline,
+        &format!("{backend}-extras"),
     );
     if inference_nn::utils::paged_attn_supported_on(device) {
-        let drafter_baseline = sweep(&Device::Cpu, &drafter_cases(true));
-        let drafters = with_baseline(drafter_cases(false), &drafter_baseline);
+        let (plain_cases, drafter_cases) = drafter_case_pairs(&rt);
+        let drafter_baseline = sweep(&Device::Cpu, &plain_cases);
+        let drafters = with_baseline(drafter_cases, &drafter_baseline);
         check_gaps(
             &sweep(device, &drafters),
             &gap_list(&format!("{backend}-drafters")),
