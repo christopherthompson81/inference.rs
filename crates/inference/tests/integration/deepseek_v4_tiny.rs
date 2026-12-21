@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+#[cfg(any(feature = "cuda", feature = "vulkan", not(feature = "metal")))]
 use inference::{GgufModelBuilder, ModelDType, PagedAttentionMetaBuilder, TextModelBuilder};
 use inference_tensor::{Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
