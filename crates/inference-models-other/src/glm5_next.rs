@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use inference_nn::mhc::HyperConnection;
 use inference_quant::{QuantMethod, QuantizedConfig, ReplicatedLayer, ShardedVarBuilder};
 use inference_tensor::{DType, Device, Module, Result, Tensor};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::attention::AttentionMask;
 use crate::decoder::{
@@ -62,7 +62,7 @@ serde_default_fn!(usize, default_max_positions, 1_048_576);
 serde_default_fn!(String, default_hidden_act, "silu".to_string());
 serde_default_fn!(String, default_scoring_func, "sigmoid".to_string());
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, inference_json::FromJson, Serialize)]
 pub struct LinearAttnConfig {
     /// Zero-based indices of full-attention (DSA nope-MLA) layers.
     #[serde(default)]
@@ -74,7 +74,7 @@ pub struct LinearAttnConfig {
     pub gate_lower_bound: Option<f32>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, inference_json::FromJson, Serialize)]
 pub struct Config {
     pub vocab_size: usize,
     pub hidden_size: usize,
@@ -180,7 +180,7 @@ impl Config {
         } else {
             root.take()
         };
-        serde_json::from_value(target)
+        inference_json::from_value(&target).map_err(serde::de::Error::custom)
     }
 
     pub fn mtp_layers(&self) -> usize {

@@ -2,7 +2,6 @@
 
 use inference_nn::vision::glm4v::Glm4vVisionConfig;
 use inference_quant::QuantizedConfig;
-use serde::Deserialize;
 
 use crate::serde_default_fn;
 
@@ -25,13 +24,13 @@ serde_default_fn!(u32, default_image_end_token_id, 154_831);
 serde_default_fn!(u32, default_video_start_token_id, 154_832);
 serde_default_fn!(u32, default_video_end_token_id, 154_833);
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, inference_json::FromJson)]
 pub struct RopeParameters {
     #[serde(default)]
     pub rope_theta: Option<f64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, inference_json::FromJson)]
 pub struct Glm5NextVisionConfig {
     #[serde(default = "default_depth")]
     pub depth: usize,
@@ -69,7 +68,7 @@ pub struct Glm5NextVisionConfig {
     pub image_size: Option<usize>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, inference_json::FromJson)]
 pub struct Config {
     pub vision_config: Glm5NextVisionConfig,
     pub text_config: crate::glm5_next::Config,
@@ -93,7 +92,7 @@ pub struct Config {
 
 impl Config {
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
-        serde_json::from_str(json)
+        inference_json::from_str(json).map_err(serde::de::Error::custom)
     }
 
     pub fn effective_text_config(&self) -> crate::glm5_next::Config {

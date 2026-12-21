@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use inference_quant::{QuantMethod, QuantizedConfig, ReplicatedLayer, ShardedVarBuilder};
 use inference_tensor::{D, DType, Device, Module, Result, Tensor};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::attention::AttentionMask;
 use crate::decoder::{LayerAttention, LayerFfn};
@@ -54,7 +54,7 @@ serde_default_fn!(f64, default_situ_linear_beta, DEFAULT_SITU_LINEAR_BETA);
 serde_default_fn!(String, default_hidden_act, "situ".to_string());
 serde_default_fn!(String, default_router_act, "sigmoid".to_string());
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, inference_json::FromJson, Serialize)]
 pub struct LinearAttnConfig {
     /// One-based, as the checkpoint's config numbers them.
     pub full_attn_layers: Vec<usize>,
@@ -65,7 +65,7 @@ pub struct LinearAttnConfig {
     pub gate_lower_bound: Option<f32>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, inference_json::FromJson, Serialize)]
 pub struct Config {
     pub vocab_size: usize,
     pub hidden_size: usize,
@@ -140,7 +140,7 @@ impl Config {
         } else {
             root.take()
         };
-        serde_json::from_value(target)
+        inference_json::from_value(&target).map_err(serde::de::Error::custom)
     }
 
     pub fn is_full_attention(&self, layer: usize) -> bool {
