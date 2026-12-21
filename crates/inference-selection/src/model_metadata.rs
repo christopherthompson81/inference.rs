@@ -461,6 +461,11 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision],
                 examples: &[ex!("ibm-granite/granite-vision-4.1-4b")],
             },
+            Self::DeepSeekV4Vl => ArchMetadata {
+                families: &["DeepSeek-V4 Vision"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("deepseek-ai/DeepSeek-V4-Flash-Vision-Exp")],
+            },
             Self::Inkling2Vl => ArchMetadata {
                 families: &["Inkling 2"],
                 modalities: &[Text, Vision],

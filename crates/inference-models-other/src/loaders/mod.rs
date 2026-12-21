@@ -26,6 +26,7 @@ mod deepseek;
 mod deepseek_family;
 mod deepseek_ocr;
 mod deepseek_v4;
+mod deepseek_v4_vl;
 mod ernie4_5;
 mod exaone;
 mod exaone4;
@@ -74,6 +75,7 @@ pub use bert::*;
 pub use deepseek::*;
 pub use deepseek_ocr::*;
 pub use deepseek_v4::*;
+pub use deepseek_v4_vl::*;
 pub use ernie4_5::*;
 pub use exaone::*;
 pub use exaone_moe::*;
@@ -154,7 +156,8 @@ inference_nn::boxed_loaders!(
     Starcoder2Loader,
 );
 inference_nn::boxed_loaders!(
-    MultimodalModelLoader: DeepseekOcrLoader,
+    MultimodalModelLoader: DeepSeekV4VlLoader,
+    DeepseekOcrLoader,
     Granite4VisionLoader,
     GraniteSpeechLoader,
     Inkling2VlLoader,

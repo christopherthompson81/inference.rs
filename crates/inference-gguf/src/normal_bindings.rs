@@ -593,7 +593,7 @@ const DEEPSEEK4_ROOT: [(&str, &str); 6] = [
     ("output_hc_scale.weight", "model.hc_head.hc_scale.weight"),
 ];
 
-const DEEPSEEK4_BLOCK_ROLES: [(&str, &str); 35] = [
+const DEEPSEEK4_BLOCK_ROLES: [(&str, &str); 36] = [
     ("attn_norm.weight", "input_layernorm.weight"),
     ("ffn_norm.weight", "post_attention_layernorm.weight"),
     ("hc_attn_fn.weight", "attn_hc.fn.weight"),
@@ -652,6 +652,7 @@ const DEEPSEEK4_BLOCK_ROLES: [(&str, &str); 35] = [
     ),
     ("ffn_gate_inp.weight", "mlp.gate.weight"),
     ("ffn_exp_probs_b.bias", "mlp.gate.e_score_correction_bias"),
+    ("ffn_exp_probs_b_vl.bias", "mlp.gate.bias_vl"),
     ("ffn_gate_tid2eid.weight", "mlp.gate.tid2eid.weight"),
     ("ffn_gate_exps.weight", "mlp.experts.gate_proj.weight"),
     ("ffn_up_exps.weight", "mlp.experts.up_proj.weight"),
@@ -667,11 +668,28 @@ const DEEPSEEK4_BLOCK_ROLES: [(&str, &str); 35] = [
     ),
 ];
 
+const DEEPSEEK4_NEXTN_ROLES: [(&str, &str); 9] = [
+    ("nextn.eh_proj.weight", "eh_proj.weight"),
+    ("nextn.enorm.weight", "enorm.weight"),
+    ("nextn.hnorm.weight", "hnorm.weight"),
+    ("nextn.shared_head_norm.weight", "shared_head.norm.weight"),
+    ("nextn.shared_head_head.weight", "shared_head.head.weight"),
+    ("nextn.embed_tokens.weight", "embed_tokens.weight"),
+    ("hc_head_fn.weight", "hc_head.hc_fn.weight"),
+    ("hc_head_base.weight", "hc_head.hc_base.weight"),
+    ("hc_head_scale.weight", "hc_head.hc_scale.weight"),
+];
+
 fn deepseek4_bindings(
     archive: &GgufArchive,
     architecture: CanonicalGgufArchitecture,
 ) -> Result<GgufBindingMap> {
     let block_count = native_block_count(archive, architecture)?;
+    let nextn = metadata_optional_usize(
+        archive,
+        &format!("{}.nextn_predict_layers", architecture.as_str()),
+    )?
+    .unwrap_or(0);
     let mut bindings = GgufBindingMap::new();
     for (source, native) in DEEPSEEK4_ROOT {
         if archive.tensors().contains_key(source) {
@@ -688,15 +706,29 @@ fn deepseek4_bindings(
         let Ok(layer) = layer_str.parse::<usize>() else {
             continue;
         };
-        if layer >= block_count {
-            continue;
-        }
-        if let Some((_, target_suffix)) = DEEPSEEK4_BLOCK_ROLES
-            .iter()
-            .find(|(gguf_suffix, _)| *gguf_suffix == suffix)
+        if layer < block_count {
+            if let Some((_, target_suffix)) = DEEPSEEK4_BLOCK_ROLES
+                .iter()
+                .find(|(gguf_suffix, _)| *gguf_suffix == suffix)
+            {
+                bindings.insert(
+                    format!("model.layers.{layer}.{target_suffix}"),
+                    GgufTensorBinding::tensor(name),
+                );
+            }
+        } else if nextn > 0
+            && layer == block_count
+            && let Some((_, target_suffix)) = DEEPSEEK4_NEXTN_ROLES
+                .iter()
+                .find(|(gguf_suffix, _)| *gguf_suffix == suffix)
+                .or_else(|| {
+                    DEEPSEEK4_BLOCK_ROLES
+                        .iter()
+                        .find(|(gguf_suffix, _)| *gguf_suffix == suffix)
+                })
         {
             bindings.insert(
-                format!("model.layers.{layer}.{target_suffix}"),
+                format!("mtp.0.{target_suffix}"),
                 GgufTensorBinding::tensor(name),
             );
         }
