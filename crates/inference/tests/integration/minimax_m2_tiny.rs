@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
 
 use inference::{GgufModelBuilder, ModelDType, PagedAttentionMetaBuilder, TextModelBuilder};
 use inference_tensor::Tensor;
@@ -13,7 +12,7 @@ use rand::{SeedableRng, rngs::StdRng};
 
 use crate::tiny_harness::{
     assert_max_diff, assert_trace_matches, convert_hf_to_gguf_tempdir, near_one as near_one_std,
-    rand_tensor, trace,
+    rand_tensor, run_transformers_reference, trace, transformers_golden,
 };
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
@@ -173,88 +172,6 @@ fn export_minimax_m2_gguf(hf_dir: &Path) -> anyhow::Result<tempfile::TempDir> {
     convert_hf_to_gguf_tempdir(hf_dir, CONVERTED_GGUF, "default")
 }
 
-fn python_reference_logits(dir: &Path, prompt_ids: &[u32]) -> anyhow::Result<Vec<f32>> {
-    let script = r#"
-import json, sys, torch
-from safetensors.torch import load_file
-from transformers.models.minimax_m2.configuration_minimax_m2 import MiniMaxM2Config
-from transformers.models.minimax_m2.modeling_minimax_m2 import MiniMaxM2ForCausalLM
-
-ckpt_dir = sys.argv[1]
-prompt_ids = json.loads(sys.stdin.read())
-raw_cfg = json.load(open(f"{ckpt_dir}/config.json"))
-cfg = MiniMaxM2Config(
-    vocab_size=raw_cfg["vocab_size"],
-    hidden_size=raw_cfg["hidden_size"],
-    intermediate_size=raw_cfg["intermediate_size"],
-    num_hidden_layers=raw_cfg["num_hidden_layers"],
-    num_attention_heads=raw_cfg["num_attention_heads"],
-    num_key_value_heads=raw_cfg["num_key_value_heads"],
-    head_dim=raw_cfg["head_dim"],
-    hidden_act=raw_cfg["hidden_act"],
-    max_position_embeddings=raw_cfg["max_position_embeddings"],
-    rms_norm_eps=raw_cfg["rms_norm_eps"],
-    num_local_experts=raw_cfg["num_local_experts"],
-    num_experts_per_tok=raw_cfg["num_experts_per_tok"],
-    tie_word_embeddings=raw_cfg["tie_word_embeddings"],
-    rope_parameters={
-        "rope_type": "default",
-        "rope_theta": raw_cfg["rope_theta"],
-        "partial_rotary_factor": raw_cfg["rotary_dim"] / raw_cfg["head_dim"],
-    },
-    _attn_implementation="eager",
-)
-model = MiniMaxM2ForCausalLM(cfg).float().eval()
-
-raw = load_file(f"{ckpt_dir}/model.safetensors")
-mapped = {}
-for k, v in raw.items():
-    if ".block_sparse_moe.experts." in k:
-        continue
-    mk = k.replace(".block_sparse_moe.", ".mlp.")
-    mapped[mk] = v.float()
-
-n_exp = raw_cfg["num_local_experts"]
-for lid in range(raw_cfg["num_hidden_layers"]):
-    sp = f"model.layers.{lid}.block_sparse_moe.experts"
-    dp = f"model.layers.{lid}.mlp.experts"
-    gu = torch.stack([
-        torch.cat([raw[f"{sp}.{e}.w1.weight"], raw[f"{sp}.{e}.w3.weight"]], dim=0)
-        for e in range(n_exp)
-    ], dim=0).float()
-    dn = torch.stack([raw[f"{sp}.{e}.w2.weight"] for e in range(n_exp)], dim=0).float()
-    mapped[f"{dp}.gate_up_proj"] = gu
-    mapped[f"{dp}.down_proj"] = dn
-
-missing, unexpected = model.load_state_dict(mapped, strict=True)
-assert not missing and not unexpected, (missing, unexpected)
-
-ids = torch.tensor([prompt_ids], dtype=torch.long)
-with torch.no_grad():
-    out = model(input_ids=ids, use_cache=False)
-print(json.dumps(out.logits[0, -1].tolist()))
-"#;
-    use std::io::Write;
-    let mut child = Command::new("python3")
-        .args(["-c", script, &dir.to_string_lossy()])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(serde_json::to_string(prompt_ids)?.as_bytes())?;
-    let output = child.wait_with_output()?;
-    anyhow::ensure!(
-        output.status.success(),
-        "python reference (minimax_m2) failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(serde_json::from_slice(&output.stdout)?)
-}
-
 fn chat_request(prompt: &str) -> inference::RequestBuilder {
     crate::tiny_harness::chat_request(prompt, MAX_LEN)
 }
@@ -270,7 +187,15 @@ async fn last_token_logits(
 async fn minimax_m2_matches_transformers() -> anyhow::Result<()> {
     let dir = build_tiny_minimax_m2(WEIGHT_SEED)?;
     let prompt_ids: Vec<u32> = vec![1, 11, 42, 57, 9, 101, 203, 4, 15, 77];
-    let py_logits = python_reference_logits(dir.path(), &prompt_ids)?;
+    let py_logits: Vec<f32> = transformers_golden("minimax_m2", || {
+        run_transformers_reference(
+            "minimax_m2",
+            &serde_json::json!({
+                "ckpt_dir": dir.path().to_string_lossy(),
+                "prompt_ids": prompt_ids,
+            }),
+        )
+    })?;
 
     let cpu = TextModelBuilder::new(dir.path().to_string_lossy())
         .with_dtype(ModelDType::F32)

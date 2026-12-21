@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""Generate reference logits and traces from transformers for tiny integration tests.
+
+Not invoked during normal test runs. Integration tests load committed JSON fixtures under
+crates/inference/tests/fixtures/transformers_goldens/ and only invoke this script when
+INFERENCE_UPDATE_TRANSFORMERS_GOLDENS=1 is set (requires torch, transformers, and safetensors).
+"""
+
+import json
+import sys
+
+import torch
+import torch.nn.functional as F
+from safetensors.torch import load_file
+
+
+def _load_glm4v_model(ckpt_dir: str, family: str):
+    raw_cfg = json.load(open(f"{ckpt_dir}/config.json"))
+    text_cfg = dict(raw_cfg["text_config"])
+    text_cfg["_attn_implementation"] = "eager"
+    vis_cfg = dict(raw_cfg["vision_config"])
+    vis_cfg["_attn_implementation"] = "eager"
+    common = {
+        "text_config": text_cfg,
+        "vision_config": vis_cfg,
+        "image_token_id": raw_cfg["image_token_id"],
+        "video_token_id": raw_cfg["video_token_id"],
+        "image_start_token_id": raw_cfg["image_start_token_id"],
+        "image_end_token_id": raw_cfg["image_end_token_id"],
+        "video_start_token_id": raw_cfg["video_start_token_id"],
+        "video_end_token_id": raw_cfg["video_end_token_id"],
+        "tie_word_embeddings": False,
+    }
+    if family == "glm4v":
+        from transformers.models.glm4v.configuration_glm4v import Glm4vConfig
+        from transformers.models.glm4v.modeling_glm4v import Glm4vForConditionalGeneration
+
+        model = Glm4vForConditionalGeneration(Glm4vConfig(**common)).float().eval()
+    elif family == "glm_ocr":
+        from transformers.models.glm_ocr.configuration_glm_ocr import GlmOcrConfig
+        from transformers.models.glm_ocr.modeling_glm_ocr import GlmOcrForConditionalGeneration
+
+        model = GlmOcrForConditionalGeneration(GlmOcrConfig(**common)).float().eval()
+    else:
+        from transformers.models.glm4v_moe.configuration_glm4v_moe import Glm4vMoeConfig
+        from transformers.models.glm4v_moe.modeling_glm4v_moe import Glm4vMoeForConditionalGeneration
+
+        model = Glm4vMoeForConditionalGeneration(Glm4vMoeConfig(**common)).float().eval()
+
+    raw = load_file(f"{ckpt_dir}/model.safetensors")
+    num_layers = text_cfg["num_hidden_layers"]
+    mapped = {}
+    for k, v in raw.items():
+        if k.startswith("model.language_model.layers."):
+            lid = int(k.split(".")[3])
+            if lid >= num_layers:
+                continue
+            if family == "glm4v_moe" and ".mlp.experts." in k:
+                continue
+        mapped[k] = v.float()
+
+    if family == "glm4v_moe":
+        n_exp = text_cfg["n_routed_experts"]
+        for lid in range(num_layers):
+            p = f"model.language_model.layers.{lid}.mlp.experts"
+            if f"{p}.0.gate_proj.weight" not in raw:
+                continue
+            gu = torch.stack(
+                [
+                    torch.cat(
+                        [raw[f"{p}.{e}.gate_proj.weight"], raw[f"{p}.{e}.up_proj.weight"]],
+                        dim=0,
+                    )
+                    for e in range(n_exp)
+                ],
+                dim=0,
+            ).float()
+            dn = torch.stack([raw[f"{p}.{e}.down_proj.weight"] for e in range(n_exp)], dim=0).float()
+            mapped[f"{p}.gate_up_proj"] = gu
+            mapped[f"{p}.down_proj"] = dn
+
+    missing, unexpected = model.load_state_dict(mapped, strict=True)
+    assert not missing and not unexpected, (missing, unexpected)
+    return raw_cfg, model
+
+
+def run_glm4v(payload: dict) -> dict:
+    loaded = {}
+    results = {}
+    for case in payload["cases"]:
+        cache_key = (case["ckpt_dir"], case["family"])
+        if cache_key not in loaded:
+            loaded[cache_key] = _load_glm4v_model(case["ckpt_dir"], case["family"])
+        raw_cfg, model = loaded[cache_key]
+        ids = torch.tensor([case["input_ids"]], dtype=torch.long)
+        mm_type = torch.zeros_like(ids, dtype=torch.long)
+        mm_type[ids == raw_cfg["image_token_id"]] = 2 if case["is_video"] else 1
+        pv = torch.tensor(case["pixel_values"], dtype=torch.float32).reshape(case["pv_rows"], -1)
+        grid = torch.tensor(case["grid_thw"], dtype=torch.long)
+        with torch.no_grad():
+            if case["is_video"]:
+                out = model(
+                    input_ids=ids,
+                    mm_token_type_ids=mm_type,
+                    pixel_values_videos=pv,
+                    video_grid_thw=grid,
+                    use_cache=False,
+                )
+            else:
+                out = model(
+                    input_ids=ids,
+                    mm_token_type_ids=mm_type,
+                    pixel_values=pv,
+                    image_grid_thw=grid,
+                    use_cache=False,
+                )
+        results[case["key"]] = out.logits[0, -1].tolist()
+    return results
+
+
+def _map_glm5_next_layers(raw: dict, num_layers: int, layer_prefix: str) -> dict:
+    mapped = {}
+    for k, v in raw.items():
+        if layer_prefix == "" and k == "lm_head.weight":
+            continue
+        if k.startswith("model.language_model.layers."):
+            rest = k[len("model.language_model.layers.") :]
+            lid_str, suffix = rest.split(".", 1)
+            if int(lid_str) >= num_layers:
+                continue
+            if suffix in (
+                "self_attn.q_conv1d.weight",
+                "self_attn.k_conv1d.weight",
+                "self_attn.v_conv1d.weight",
+            ):
+                continue
+            if suffix.startswith("hc_attn_"):
+                suffix = "attn_hc." + suffix[len("hc_attn_") :]
+            elif suffix.startswith("hc_ffn_"):
+                suffix = "ffn_hc." + suffix[len("hc_ffn_") :]
+            elif suffix in (
+                "self_attn.f_a_proj.weight",
+                "self_attn.f_b_proj.weight",
+                "self_attn.dt_bias",
+                "self_attn.A_log",
+            ):
+                suffix = "self_attn.forget_gate." + suffix[len("self_attn.") :]
+            mapped[f"{layer_prefix}layers.{lid_str}.{suffix}"] = v.float()
+        elif layer_prefix == "" and k.startswith("model.language_model."):
+            mapped[k[len("model.language_model.") :]] = v.float()
+        elif layer_prefix != "":
+            mapped[k] = v.float()
+
+    for lid in range(num_layers):
+        q_key = f"model.language_model.layers.{lid}.self_attn.q_conv1d.weight"
+        if q_key in raw:
+            conv = torch.cat(
+                [
+                    raw[q_key],
+                    raw[f"model.language_model.layers.{lid}.self_attn.k_conv1d.weight"],
+                    raw[f"model.language_model.layers.{lid}.self_attn.v_conv1d.weight"],
+                ],
+                dim=0,
+            ).float()
+            mapped[f"{layer_prefix}layers.{lid}.self_attn.conv1d.weight"] = conv
+    return mapped
+
+
+def run_glm5_next(payload: dict) -> list:
+    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
+    from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextModel
+
+    ckpt_dir = payload["ckpt_dir"]
+    prompt = payload["prompt"]
+    cfg_json = json.load(open(f"{ckpt_dir}/config.json"))["text_config"]
+    cfg_json["layer_types"] = [
+        "indexed_attention" if t != "linear_attention" else t for t in cfg_json["layer_types"]
+    ]
+    cfg_json["_attn_implementation"] = "eager"
+    cfg_json["pad_token_id"] = None
+    cfg = Glm5NextTextConfig(**cfg_json)
+    model = Glm5NextTextModel(cfg).float().eval()
+
+    raw = load_file(f"{ckpt_dir}/model.safetensors")
+    mapped = _map_glm5_next_layers(raw, cfg.num_hidden_layers, "")
+    missing, unexpected = model.load_state_dict(mapped, strict=True)
+    assert not missing and not unexpected, (missing, unexpected)
+
+    lm_head = raw["lm_head.weight"].float()
+    ids = torch.tensor([prompt], dtype=torch.long)
+    with torch.no_grad():
+        out = model(input_ids=ids, use_cache=True)
+        prefill_logits = (out.last_hidden_state @ lm_head.t())[0]
+        next_tok = int(prefill_logits[-1].argmax().item())
+        next_out = model(
+            input_ids=torch.tensor([[next_tok]], dtype=torch.long),
+            past_key_values=out.past_key_values,
+            use_cache=True,
+        )
+        decode_logits = (next_out.last_hidden_state @ lm_head.t())[0, 0]
+
+    return [prefill_logits.tolist(), decode_logits.tolist()]
+
+
+def run_glm5_next_vl(payload: dict) -> dict:
+    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextConfig
+    from transformers.models.glm5_next.modeling_glm5_next import Glm5NextForConditionalGeneration
+
+    ckpt_dir = payload["ckpt_dir"]
+    raw_cfg = json.load(open(f"{ckpt_dir}/config.json"))
+    text_cfg = dict(raw_cfg["text_config"])
+    text_cfg["layer_types"] = [
+        "indexed_attention" if t != "linear_attention" else t for t in text_cfg["layer_types"]
+    ]
+    text_cfg["_attn_implementation"] = "eager"
+    text_cfg["pad_token_id"] = None
+    vis_cfg = dict(raw_cfg["vision_config"])
+    vis_cfg["_attn_implementation"] = "eager"
+    cfg = Glm5NextConfig(
+        text_config=text_cfg,
+        vision_config=vis_cfg,
+        image_token_id=raw_cfg["image_token_id"],
+        image_start_token_id=raw_cfg["image_start_token_id"],
+        image_end_token_id=raw_cfg["image_end_token_id"],
+        video_start_token_id=raw_cfg["video_start_token_id"],
+        video_end_token_id=raw_cfg["video_end_token_id"],
+        tie_word_embeddings=False,
+    )
+    model = Glm5NextForConditionalGeneration(cfg).float().eval()
+
+    raw = load_file(f"{ckpt_dir}/model.safetensors")
+    mapped = _map_glm5_next_layers(
+        raw, cfg.text_config.num_hidden_layers, "model.language_model."
+    )
+    missing, unexpected = model.load_state_dict(mapped, strict=True)
+    assert not missing and not unexpected, (missing, unexpected)
+
+    results = {}
+    for case in payload["cases"]:
+        ids = torch.tensor([case["input_ids"]], dtype=torch.long)
+        pv = torch.tensor(case["pixel_values"], dtype=torch.float32).reshape(case["pv_rows"], -1)
+        grid = torch.tensor(case["grid_thw"], dtype=torch.long)
+        with torch.no_grad():
+            if case["is_video"]:
+                out = model(
+                    input_ids=ids, pixel_values_videos=pv, video_grid_thw=grid, use_cache=False
+                )
+            else:
+                out = model(input_ids=ids, pixel_values=pv, image_grid_thw=grid, use_cache=False)
+        results[case["key"]] = out.logits[0, -1].tolist()
+    return results
+
+
+def _stack_minimax_experts(raw: dict, mapped: dict, num_layers: int, n_exp: int) -> None:
+    for lid in range(num_layers):
+        sp = f"model.layers.{lid}.block_sparse_moe.experts"
+        dp = f"model.layers.{lid}.mlp.experts"
+        gu = torch.stack(
+            [
+                torch.cat([raw[f"{sp}.{e}.w1.weight"], raw[f"{sp}.{e}.w3.weight"]], dim=0)
+                for e in range(n_exp)
+            ],
+            dim=0,
+        ).float()
+        dn = torch.stack([raw[f"{sp}.{e}.w2.weight"] for e in range(n_exp)], dim=0).float()
+        mapped[f"{dp}.gate_up_proj"] = gu
+        mapped[f"{dp}.down_proj"] = dn
+
+
+def run_minimax_01(payload: dict) -> list:
+    from transformers.models.minimax.configuration_minimax import MiniMaxConfig
+    from transformers.models.minimax.modeling_minimax import MiniMaxForCausalLM
+
+    ckpt_dir = payload["ckpt_dir"]
+    prompt_ids = payload["prompt_ids"]
+    decode_steps = payload["decode_steps"]
+    raw_cfg = json.load(open(f"{ckpt_dir}/config.json"))
+    cfg = MiniMaxConfig(
+        vocab_size=raw_cfg["vocab_size"],
+        hidden_size=raw_cfg["hidden_size"],
+        intermediate_size=raw_cfg["intermediate_size"],
+        num_hidden_layers=raw_cfg["num_hidden_layers"],
+        num_attention_heads=raw_cfg["num_attention_heads"],
+        num_key_value_heads=raw_cfg["num_key_value_heads"],
+        head_dim=raw_cfg["head_dim"],
+        hidden_act=raw_cfg["hidden_act"],
+        max_position_embeddings=raw_cfg["max_position_embeddings"],
+        rms_norm_eps=raw_cfg["rms_norm_eps"],
+        num_local_experts=raw_cfg["num_local_experts"],
+        num_experts_per_tok=raw_cfg["num_experts_per_tok"],
+        tie_word_embeddings=raw_cfg["tie_word_embeddings"],
+        layer_types=raw_cfg["layer_types"],
+        block_size=raw_cfg["block_size"],
+        full_attn_alpha_factor=raw_cfg["full_attn_alpha_factor"],
+        full_attn_beta_factor=raw_cfg["full_attn_beta_factor"],
+        linear_attn_alpha_factor=raw_cfg["linear_attn_alpha_factor"],
+        linear_attn_beta_factor=raw_cfg["linear_attn_beta_factor"],
+        mlp_alpha_factor=raw_cfg["mlp_alpha_factor"],
+        mlp_beta_factor=raw_cfg["mlp_beta_factor"],
+        rope_parameters={"rope_type": "default", "rope_theta": raw_cfg["rope_theta"]},
+        _attn_implementation="eager",
+    )
+    model = MiniMaxForCausalLM(cfg).float().eval()
+
+    raw = load_file(f"{ckpt_dir}/model.safetensors")
+    mapped = {}
+    for k, v in raw.items():
+        if ".block_sparse_moe.experts." in k:
+            continue
+        mapped[k.replace(".block_sparse_moe.", ".mlp.")] = v.float()
+    _stack_minimax_experts(raw, mapped, raw_cfg["num_hidden_layers"], raw_cfg["num_local_experts"])
+
+    missing, unexpected = model.load_state_dict(mapped, strict=False)
+    allowed_buffers = ("slope_rate", "query_decay", "key_decay", "diagonal_decay")
+    missing_weights = [k for k in missing if not k.endswith(allowed_buffers)]
+    assert not missing_weights and not unexpected, (missing_weights, unexpected)
+
+    ids = torch.tensor([prompt_ids], dtype=torch.long)
+    with torch.no_grad():
+        out = model(input_ids=ids, use_cache=True)
+        prompt_logits = out.logits[0, -1].tolist()
+        past = out.past_key_values
+        decode_trace = []
+        logits = out.logits[0, -1]
+        for step in range(decode_steps):
+            logprobs = F.log_softmax(logits.float(), dim=-1)
+            tok = int(torch.argmax(logprobs).item())
+            decode_trace.append([tok, float(logprobs[tok].item())])
+            if len(decode_trace) == decode_steps:
+                break
+            nxt = torch.tensor([[tok]], dtype=torch.long)
+            pos = torch.tensor([[len(prompt_ids) + step]], dtype=torch.long)
+            out = model(input_ids=nxt, position_ids=pos, past_key_values=past, use_cache=True)
+            past = out.past_key_values
+            logits = out.logits[0, -1]
+
+    return [prompt_logits, decode_trace]
+
+
+def run_minimax_m2(payload: dict) -> list:
+    from transformers.models.minimax_m2.configuration_minimax_m2 import MiniMaxM2Config
+    from transformers.models.minimax_m2.modeling_minimax_m2 import MiniMaxM2ForCausalLM
+
+    ckpt_dir = payload["ckpt_dir"]
+    prompt_ids = payload["prompt_ids"]
+    raw_cfg = json.load(open(f"{ckpt_dir}/config.json"))
+    cfg = MiniMaxM2Config(
+        vocab_size=raw_cfg["vocab_size"],
+        hidden_size=raw_cfg["hidden_size"],
+        intermediate_size=raw_cfg["intermediate_size"],
+        num_hidden_layers=raw_cfg["num_hidden_layers"],
+        num_attention_heads=raw_cfg["num_attention_heads"],
+        num_key_value_heads=raw_cfg["num_key_value_heads"],
+        head_dim=raw_cfg["head_dim"],
+        hidden_act=raw_cfg["hidden_act"],
+        max_position_embeddings=raw_cfg["max_position_embeddings"],
+        rms_norm_eps=raw_cfg["rms_norm_eps"],
+        num_local_experts=raw_cfg["num_local_experts"],
+        num_experts_per_tok=raw_cfg["num_experts_per_tok"],
+        tie_word_embeddings=raw_cfg["tie_word_embeddings"],
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": raw_cfg["rope_theta"],
+            "partial_rotary_factor": raw_cfg["rotary_dim"] / raw_cfg["head_dim"],
+        },
+        _attn_implementation="eager",
+    )
+    model = MiniMaxM2ForCausalLM(cfg).float().eval()
+
+    raw = load_file(f"{ckpt_dir}/model.safetensors")
+    mapped = {}
+    for k, v in raw.items():
+        if ".block_sparse_moe.experts." in k:
+            continue
+        mapped[k.replace(".block_sparse_moe.", ".mlp.")] = v.float()
+    _stack_minimax_experts(raw, mapped, raw_cfg["num_hidden_layers"], raw_cfg["num_local_experts"])
+
+    missing, unexpected = model.load_state_dict(mapped, strict=True)
+    assert not missing and not unexpected, (missing, unexpected)
+
+    ids = torch.tensor([prompt_ids], dtype=torch.long)
+    with torch.no_grad():
+        out = model(input_ids=ids, use_cache=False)
+    return out.logits[0, -1].tolist()
+
+
+def _minimax_m3_text_cfg(tc: dict) -> dict:
+    return {
+        "vocab_size": tc["vocab_size"],
+        "hidden_size": tc["hidden_size"],
+        "intermediate_size": tc["intermediate_size"],
+        "dense_intermediate_size": tc["dense_intermediate_size"],
+        "shared_intermediate_size": tc["shared_intermediate_size"],
+        "num_hidden_layers": tc["num_hidden_layers"],
+        "num_attention_heads": tc["num_attention_heads"],
+        "num_key_value_heads": tc["num_key_value_heads"],
+        "head_dim": tc["head_dim"],
+        "max_position_embeddings": tc["max_position_embeddings"],
+        "rms_norm_eps": tc["rms_norm_eps"],
+        "num_local_experts": tc["num_local_experts"],
+        "num_experts_per_tok": tc["num_experts_per_tok"],
+        "routed_scaling_factor": tc["routed_scaling_factor"],
+        "rotary_dim": tc["rotary_dim"],
+        "swiglu_alpha": tc["swiglu_alpha"],
+        "swiglu_limit": tc["swiglu_limit"],
+        "tie_word_embeddings": tc["tie_word_embeddings"],
+        "moe_layer_freq": tc["moe_layer_freq"],
+        "sparse_attention_config": tc["sparse_attention_config"],
+        "rope_parameters": {
+            "rope_type": "default",
+            "rope_theta": tc["rope_theta"],
+            "partial_rotary_factor": tc["rotary_dim"] / tc["head_dim"],
+        },
+        "_attn_implementation": "eager",
+    }
+
+
+def _map_minimax_m3_text_weights(raw: dict, tc: dict, dst_prefix: str) -> dict:
+    mapped = {}
+    for k, v in raw.items():
+        if dst_prefix and not k.startswith("language_model."):
+            continue
+        sk = k.removeprefix("language_model.")
+        if ".block_sparse_moe.experts." in sk:
+            continue
+        if ".mlp.gate_proj.weight" in sk or ".mlp.up_proj.weight" in sk:
+            continue
+        if (
+            ".block_sparse_moe.shared_experts.gate_proj.weight" in sk
+            or ".block_sparse_moe.shared_experts.up_proj.weight" in sk
+        ):
+            continue
+        if dst_prefix and sk == "lm_head.weight":
+            mapped["lm_head.weight"] = v.float()
+            continue
+        if ".self_attn.index_" in sk:
+            sk = sk.replace(".self_attn.index_", ".self_attn.indexer.")
+        elif ".block_sparse_moe.gate.weight" in sk:
+            sk = sk.replace(".block_sparse_moe.gate.weight", ".mlp.gate.weight")
+        elif ".block_sparse_moe.e_score_correction_bias" in sk:
+            sk = sk.replace(
+                ".block_sparse_moe.e_score_correction_bias",
+                ".mlp.gate.e_score_correction_bias",
+            )
+        elif ".block_sparse_moe.shared_experts.down_proj.weight" in sk:
+            sk = sk.replace(".block_sparse_moe.shared_experts.", ".mlp.shared_experts.")
+        if dst_prefix:
+            mapped[dst_prefix + sk.removeprefix("model.")] = v.float()
+        else:
+            mapped[sk] = v.float()
+
+    n_exp = tc["num_local_experts"]
+    moe_freq = tc["moe_layer_freq"]
+    for lid in range(tc["num_hidden_layers"]):
+        p = f"language_model.model.layers.{lid}"
+        dp = f"{dst_prefix}layers.{lid}" if dst_prefix else f"model.layers.{lid}"
+        if moe_freq[lid] == 0:
+            mapped[f"{dp}.mlp.gate_up_proj.weight"] = torch.cat(
+                [raw[f"{p}.mlp.gate_proj.weight"], raw[f"{p}.mlp.up_proj.weight"]],
+                dim=0,
+            ).float()
+        else:
+            sp = f"{p}.block_sparse_moe.experts"
+            mapped[f"{dp}.mlp.experts.gate_up_proj"] = torch.stack(
+                [
+                    torch.cat([raw[f"{sp}.{e}.w1.weight"], raw[f"{sp}.{e}.w3.weight"]], dim=0)
+                    for e in range(n_exp)
+                ],
+                dim=0,
+            ).float()
+            mapped[f"{dp}.mlp.experts.down_proj"] = torch.stack(
+                [raw[f"{sp}.{e}.w2.weight"] for e in range(n_exp)], dim=0
+            ).float()
+            shp = f"{p}.block_sparse_moe.shared_experts"
+            mapped[f"{dp}.mlp.shared_experts.gate_up_proj.weight"] = torch.cat(
+                [raw[f"{shp}.gate_proj.weight"], raw[f"{shp}.up_proj.weight"]],
+                dim=0,
+            ).float()
+    return mapped
+
+
+def run_minimax_m3(payload: dict) -> list:
+    from transformers.models.minimax_m3_vl.configuration_minimax_m3_vl import MiniMaxM3VLTextConfig
+    from transformers.models.minimax_m3_vl.modeling_minimax_m3_vl import MiniMaxM3VLForCausalLM
+
+    ckpt_dir = payload["ckpt_dir"]
+    prompt_ids = payload["prompt_ids"]
+    decode_steps = payload["decode_steps"]
+    raw_cfg = json.load(open(f"{ckpt_dir}/config.json"))
+    cfg = MiniMaxM3VLTextConfig(**_minimax_m3_text_cfg(raw_cfg))
+    model = MiniMaxM3VLForCausalLM(cfg).float().eval()
+
+    raw = load_file(f"{ckpt_dir}/model.safetensors")
+    mapped = _map_minimax_m3_text_weights(raw, raw_cfg, "")
+    missing, unexpected = model.load_state_dict(mapped, strict=True)
+    assert not missing and not unexpected, (missing, unexpected)
+
+    ids = torch.tensor([prompt_ids], dtype=torch.long)
+    with torch.no_grad():
+        out = model(input_ids=ids, use_cache=True)
+        logits = out.logits[0, -1].float()
+        prefill_logits = logits.tolist()
+        past = out.past_key_values
+        trace = []
+        cur_logits = logits
+        for step in range(decode_steps):
+            lp = torch.log_softmax(cur_logits, dim=-1)
+            tok = int(cur_logits.argmax().item())
+            trace.append([tok, float(lp[tok].item())])
+            if step + 1 < decode_steps:
+                nxt = torch.tensor([[tok]], dtype=torch.long)
+                pos = torch.tensor([[len(prompt_ids) + step]], dtype=torch.long)
+                out = model(input_ids=nxt, position_ids=pos, past_key_values=past, use_cache=True)
+                past = out.past_key_values
+                cur_logits = out.logits[0, -1].float()
+    return [prefill_logits, trace]
+
+
+def run_minimax_m3_vl(payload: dict) -> dict:
+    from transformers.models.minimax_m3_vl.configuration_minimax_m3_vl import MiniMaxM3VLConfig
+    from transformers.models.minimax_m3_vl.modeling_minimax_m3_vl import (
+        MiniMaxM3SparseForConditionalGeneration,
+    )
+
+    ckpt_dir = payload["ckpt_dir"]
+    raw_cfg = json.load(open(f"{ckpt_dir}/config.json"))
+    tc = raw_cfg["text_config"]
+    vc = raw_cfg["vision_config"]
+    cfg = MiniMaxM3VLConfig(
+        image_token_index=raw_cfg["image_token_index"],
+        video_token_index=raw_cfg["video_token_index"],
+        projector_hidden_size=raw_cfg["projector_hidden_size"],
+        tie_word_embeddings=raw_cfg["tie_word_embeddings"],
+        vision_config={
+            "hidden_size": vc["hidden_size"],
+            "intermediate_size": vc["intermediate_size"],
+            "num_hidden_layers": vc["num_hidden_layers"],
+            "num_attention_heads": vc["num_attention_heads"],
+            "num_channels": vc["num_channels"],
+            "image_size": vc["image_size"],
+            "patch_size": vc["patch_size"],
+            "temporal_patch_size": vc["temporal_patch_size"],
+            "spatial_merge_size": vc["spatial_merge_size"],
+            "hidden_act": vc["hidden_act"],
+            "layer_norm_eps": vc["layer_norm_eps"],
+            "rope_parameters": {"rope_type": "axial", "rope_theta": vc["rope_theta"]},
+            "_attn_implementation": "eager",
+        },
+        text_config=_minimax_m3_text_cfg(tc),
+    )
+    model = MiniMaxM3SparseForConditionalGeneration(cfg).float().eval()
+
+    raw = load_file(f"{ckpt_dir}/model.safetensors")
+    mapped = _map_minimax_m3_text_weights(raw, tc, "model.language_model.")
+    for k, v in raw.items():
+        if k.startswith("vision_tower.vision_model."):
+            sk = k.removeprefix("vision_tower.vision_model.")
+            sk = sk.replace("embeddings.patch_embedding.weight", "embeddings.proj.weight")
+            sk = sk.replace("encoder.layers.", "layers.")
+            mapped["model.vision_tower." + sk] = v.float()
+        elif k.startswith("multi_modal_projector."):
+            mapped["model." + k] = v.float()
+        elif k.startswith("patch_merge_mlp."):
+            mapped["model.multi_modal_projector.merge_" + k.removeprefix("patch_merge_mlp.")] = (
+                v.float()
+            )
+
+    missing, unexpected = model.load_state_dict(mapped, strict=True)
+    assert not missing and not unexpected, (missing, unexpected)
+
+    results = {}
+    for case in payload["cases"]:
+        ids = torch.tensor([case["ids"]], dtype=torch.long)
+        pv = torch.tensor(case["pv"], dtype=torch.float32).reshape(case["pv_shape"])
+        grid = torch.tensor([case["grid"]], dtype=torch.long)
+        with torch.no_grad():
+            if case["is_video"]:
+                out = model(
+                    input_ids=ids, pixel_values_videos=pv, video_grid_thw=grid, use_cache=False
+                )
+            else:
+                out = model(input_ids=ids, pixel_values=pv, image_grid_thw=grid, use_cache=False)
+        results[case["key"]] = out.logits[0, -1].float().tolist()
+    return results
+
+
+HANDLERS = {
+    "glm4v": run_glm4v,
+    "glm5_next": run_glm5_next,
+    "glm5_next_vl": run_glm5_next_vl,
+    "minimax_01": run_minimax_01,
+    "minimax_m2": run_minimax_m2,
+    "minimax_m3": run_minimax_m3,
+    "minimax_m3_vl": run_minimax_m3_vl,
+}
+
+
+def main() -> None:
+    if len(sys.argv) != 2 or sys.argv[1] not in HANDLERS:
+        sys.exit(f"usage: {sys.argv[0]} {{{'|'.join(HANDLERS)}}}")
+    payload = json.loads(sys.stdin.read())
+    print(json.dumps(HANDLERS[sys.argv[1]](payload)))
+
+
+if __name__ == "__main__":
+    main()

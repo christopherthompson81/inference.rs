@@ -4,9 +4,8 @@
 //! sensitivity, encoder cache hits, native GGUF `glm5-next` + `glm5v` mmproj round-trip,
 //! built-in NextN/MTP with KDA replay rollback, CUDA paged, and Vulkan paged.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 
 use inference::{
@@ -27,8 +26,8 @@ use crate::glm5_next_tiny::{glm5_next_text_config, insert_glm5_next_text_weights
 use crate::tiny_harness::total_drafts;
 use crate::tiny_harness::{
     GlmMmprojExportSpec, assert_max_diff, assert_trace_matches, export_glm_vl_gguf,
-    near_one as near_one_std, patchify_rgb_frames, rand_tensor, synthetic_image, trace,
-    write_extended_tokenizer,
+    near_one as near_one_std, patchify_rgb_frames, rand_tensor, run_transformers_reference,
+    synthetic_image, trace, transformers_golden, write_extended_tokenizer,
 };
 
 const BASE_TOKENIZER: &str = concat!(
@@ -298,123 +297,6 @@ fn export_glm5_next_vl_gguf(
     )
 }
 
-fn python_reference_vl_logits(
-    dir: &Path,
-    prompt_ids: &[u32],
-    pixel_values: &[f32],
-    grid_thw: &[[usize; 3]],
-    is_video: bool,
-) -> anyhow::Result<Vec<f32>> {
-    let script = r#"
-import json, sys, torch
-from safetensors.torch import load_file
-from transformers.models.glm5_next.configuration_glm5_next import Glm5NextConfig
-from transformers.models.glm5_next.modeling_glm5_next import Glm5NextForConditionalGeneration
-
-ckpt_dir = sys.argv[1]
-payload = json.loads(sys.stdin.read())
-raw_cfg = json.load(open(f"{ckpt_dir}/config.json"))
-text_cfg = dict(raw_cfg["text_config"])
-text_cfg["layer_types"] = [
-    "indexed_attention" if t != "linear_attention" else t
-    for t in text_cfg["layer_types"]
-]
-text_cfg["_attn_implementation"] = "eager"
-text_cfg["pad_token_id"] = None
-vis_cfg = dict(raw_cfg["vision_config"])
-vis_cfg["_attn_implementation"] = "eager"
-cfg = Glm5NextConfig(
-    text_config=text_cfg,
-    vision_config=vis_cfg,
-    image_token_id=raw_cfg["image_token_id"],
-    image_start_token_id=raw_cfg["image_start_token_id"],
-    image_end_token_id=raw_cfg["image_end_token_id"],
-    video_start_token_id=raw_cfg["video_start_token_id"],
-    video_end_token_id=raw_cfg["video_end_token_id"],
-    tie_word_embeddings=False,
-)
-model = Glm5NextForConditionalGeneration(cfg).float().eval()
-
-raw = load_file(f"{ckpt_dir}/model.safetensors")
-mapped = {}
-num_layers = cfg.text_config.num_hidden_layers
-for k, v in raw.items():
-    if k.startswith("model.language_model.layers."):
-        rest = k[len("model.language_model.layers."):]
-        lid_str, suffix = rest.split(".", 1)
-        if int(lid_str) >= num_layers:
-            continue
-        if suffix in ("self_attn.q_conv1d.weight", "self_attn.k_conv1d.weight", "self_attn.v_conv1d.weight"):
-            continue
-        if suffix.startswith("hc_attn_"):
-            suffix = "attn_hc." + suffix[len("hc_attn_"):]
-        elif suffix.startswith("hc_ffn_"):
-            suffix = "ffn_hc." + suffix[len("hc_ffn_"):]
-        elif suffix in ("self_attn.f_a_proj.weight", "self_attn.f_b_proj.weight", "self_attn.dt_bias", "self_attn.A_log"):
-            suffix = "self_attn.forget_gate." + suffix[len("self_attn."):]
-        mapped[f"model.language_model.layers.{lid_str}.{suffix}"] = v.float()
-    else:
-        mapped[k] = v.float()
-
-for l in range(num_layers):
-    q_key = f"model.language_model.layers.{l}.self_attn.q_conv1d.weight"
-    if q_key in raw:
-        conv = torch.cat([
-            raw[q_key],
-            raw[f"model.language_model.layers.{l}.self_attn.k_conv1d.weight"],
-            raw[f"model.language_model.layers.{l}.self_attn.v_conv1d.weight"],
-        ], dim=0).float()
-        mapped[f"model.language_model.layers.{l}.self_attn.conv1d.weight"] = conv
-
-missing, unexpected = model.load_state_dict(mapped, strict=True)
-assert not missing and not unexpected, (missing, unexpected)
-
-ids = torch.tensor([payload["input_ids"]], dtype=torch.long)
-pv = torch.tensor(payload["pixel_values"], dtype=torch.float32).reshape(payload["pv_rows"], -1)
-grid = torch.tensor(payload["grid_thw"], dtype=torch.long)
-with torch.no_grad():
-    if payload["is_video"]:
-        out = model(input_ids=ids, pixel_values_videos=pv, video_grid_thw=grid, use_cache=False)
-    else:
-        out = model(input_ids=ids, pixel_values=pv, image_grid_thw=grid, use_cache=False)
-print(json.dumps(out.logits[0, -1].tolist()))
-"#;
-    let gh = (PARITY_IMG_SIZE as usize) / V_PATCH;
-    let gw = (PARITY_IMG_SIZE as usize) / V_PATCH;
-    let pv_rows: usize = grid_thw.iter().map(|g| g[0] * g[1] * g[2]).sum();
-    assert_eq!(
-        gh * gw * grid_thw.iter().map(|g| g[0]).sum::<usize>(),
-        pv_rows
-    );
-    let payload = serde_json::json!({
-        "input_ids": prompt_ids,
-        "pixel_values": pixel_values,
-        "pv_rows": pv_rows,
-        "grid_thw": grid_thw,
-        "is_video": is_video,
-    })
-    .to_string();
-    use std::io::Write;
-    let mut child = Command::new("python3")
-        .args(["-c", script, &dir.to_string_lossy()])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(payload.as_bytes())?;
-    let output = child.wait_with_output()?;
-    anyhow::ensure!(
-        output.status.success(),
-        "python reference failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(serde_json::from_slice(&output.stdout)?)
-}
-
 fn load_raw_vl_model(
     tensors: HashMap<String, Tensor>,
     config: &str,
@@ -505,17 +387,6 @@ fn glm5_next_vl_tiny_matches_transformers_image_and_video() -> anyhow::Result<()
         203,
         4,
     ];
-    let py_img = python_reference_vl_logits(
-        hf_dir.path(),
-        &img_prompt,
-        &img_pv.flatten_all()?.to_vec1::<f32>()?,
-        &[[1, 4, 4]],
-        false,
-    )?;
-    let rs_model_img = load_raw_vl_model(tensors.clone(), &config)?;
-    let rs_img = run_raw_forward(&rs_model_img, &img_prompt, img_pv, vec![(1, 4, 4)])?;
-    let img_diff = assert_max_diff("glm5_next_vl image parity", &rs_img, &py_img, PARITY_TOL)?;
-
     // Video prompt: 4 frames -> [2, 4, 4] -> 2 per-frame slices of 4 merged tokens each
     let f0 = synthetic_image(PARITY_IMG_SIZE, PARITY_IMG_SIZE, 11);
     let f1 = synthetic_image(PARITY_IMG_SIZE, PARITY_IMG_SIZE, 22);
@@ -542,13 +413,42 @@ fn glm5_next_vl_tiny_matches_transformers_image_and_video() -> anyhow::Result<()
         VIDEO_END_ID as u32,
         57,
     ];
-    let py_vid = python_reference_vl_logits(
-        hf_dir.path(),
-        &vid_prompt,
-        &vid_pv.flatten_all()?.to_vec1::<f32>()?,
-        &[[2, 4, 4]],
-        true,
+    let img_vals = img_pv.flatten_all()?.to_vec1::<f32>()?;
+    let vid_vals = vid_pv.flatten_all()?.to_vec1::<f32>()?;
+    let py: BTreeMap<String, Vec<f32>> = transformers_golden("glm5_next_vl", || {
+        let gh = (PARITY_IMG_SIZE as usize) / V_PATCH;
+        let gw = (PARITY_IMG_SIZE as usize) / V_PATCH;
+        let case = |key: &str, ids: &[u32], pv: &[f32], grid: &[[usize; 3]], is_video: bool| {
+            let pv_rows: usize = grid.iter().map(|g| g[0] * g[1] * g[2]).sum();
+            assert_eq!(gh * gw * grid.iter().map(|g| g[0]).sum::<usize>(), pv_rows);
+            serde_json::json!({
+                "key": key,
+                "input_ids": ids,
+                "pixel_values": pv,
+                "pv_rows": pv_rows,
+                "grid_thw": grid,
+                "is_video": is_video,
+            })
+        };
+        let payload = serde_json::json!({
+            "ckpt_dir": hf_dir.path().to_string_lossy(),
+            "cases": [
+                case("image", &img_prompt, &img_vals, &[[1, 4, 4]], false),
+                case("video", &vid_prompt, &vid_vals, &[[2, 4, 4]], true),
+            ]
+        });
+        run_transformers_reference("glm5_next_vl", &payload)
+    })?;
+
+    let rs_model_img = load_raw_vl_model(tensors.clone(), &config)?;
+    let rs_img = run_raw_forward(&rs_model_img, &img_prompt, img_pv, vec![(1, 4, 4)])?;
+    let img_diff = assert_max_diff(
+        "glm5_next_vl image parity",
+        &rs_img,
+        &py["image"],
+        PARITY_TOL,
     )?;
+
     let rs_model_vid = load_raw_vl_model(tensors, &config)?;
     let rs_vid = run_raw_forward(
         &rs_model_vid,
@@ -556,7 +456,12 @@ fn glm5_next_vl_tiny_matches_transformers_image_and_video() -> anyhow::Result<()
         vid_pv,
         vec![(1, 4, 4), (1, 4, 4)],
     )?;
-    let vid_diff = assert_max_diff("glm5_next_vl video parity", &rs_vid, &py_vid, PARITY_TOL)?;
+    let vid_diff = assert_max_diff(
+        "glm5_next_vl video parity",
+        &rs_vid,
+        &py["video"],
+        PARITY_TOL,
+    )?;
 
     // Ensure placeholders in tokenizer/config match constants.
     assert_eq!(VIDEO_TOKEN_ID, 270);
