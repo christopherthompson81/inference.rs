@@ -23,8 +23,8 @@ use crate::{
 };
 
 use super::{
-    AttentionBlock, DecoderLayer, DecoderSpec, DecoderStack, Ffn, LayerBuilder, LayerLoad,
-    LayerNorms, Norm, StandardLayers,
+    AttentionBlock, DecoderLayer, DecoderSpec, DecoderStack, Ffn, LayerAttention, LayerBuilder,
+    LayerFfn, LayerLoad, LayerNorms, Norm, StandardLayers,
 };
 
 // the placeholder cache a paged layer is handed but never appends to
@@ -131,19 +131,42 @@ pub trait MtpBlock: Send + Sync {
         ctx: &mut ModelForwardContext<'_>,
         kv_layer_idx: usize,
     ) -> Result<Tensor>;
+    /// Whether this block can replay inside a CUDA decode graph.
+    fn cuda_decode_graphs(&self) -> bool {
+        true
+    }
     /// The block's tensors ISQ leaves alone, under the head's prefix.
     fn add_residual(&self, uvb_m: &UnVarBuilder);
 }
 
 /// A stack's own decoder layer as the head's block, named as the stack's layers are inside.
-pub struct StandardMtpBlock {
-    layer: DecoderLayer<AttentionBlock, Ffn>,
+pub struct StandardMtpBlock<A = AttentionBlock, F = Ffn> {
+    layer: DecoderLayer<A, F>,
     block: &'static str,
     norm_names: super::NormNames,
     self_attn_name: &'static str,
+    cuda_decode_graphs: bool,
 }
 
-impl MtpBlock for StandardMtpBlock {
+impl<A, F> StandardMtpBlock<A, F> {
+    pub fn new(
+        layer: DecoderLayer<A, F>,
+        block: &'static str,
+        norm_names: super::NormNames,
+        self_attn_name: &'static str,
+        cuda_decode_graphs: bool,
+    ) -> Self {
+        Self {
+            layer,
+            block,
+            norm_names,
+            self_attn_name,
+            cuda_decode_graphs,
+        }
+    }
+}
+
+impl<A: LayerAttention, F: LayerFfn> MtpBlock for StandardMtpBlock<A, F> {
     fn forward(
         &self,
         xs: &Tensor,
@@ -161,8 +184,18 @@ impl MtpBlock for StandardMtpBlock {
         )
     }
 
+    fn cuda_decode_graphs(&self) -> bool {
+        self.cuda_decode_graphs
+    }
+
     fn add_residual(&self, uvb_m: &UnVarBuilder) {
-        let uvb_b = uvb_m.pp(self.block);
+        let owned_b;
+        let uvb_b = if self.block.is_empty() {
+            uvb_m
+        } else {
+            owned_b = uvb_m.pp(self.block);
+            &owned_b
+        };
         if let (Some(norm), Some(name)) = (&self.layer.norms.input, self.norm_names.input) {
             norm.add_residual(&uvb_b.pp(name));
         }
@@ -177,7 +210,12 @@ impl MtpBlock for StandardMtpBlock {
             post_attn.add_residual(&uvb_b.pp(attn_name));
             post_ffn.add_residual(&uvb_b.pp(ffn_name));
         }
-        super::LayerAttention::add_residual(&self.layer.self_attn, &uvb_b.pp(self.self_attn_name));
+        self.layer
+            .self_attn
+            .add_residual(&uvb_b.pp(self.self_attn_name));
+        self.layer
+            .mlp
+            .add_residual(&uvb_b.pp(self.layer.mlp.name()));
     }
 }
 
@@ -238,6 +276,7 @@ pub struct MtpHead<B: MtpBlock = StandardMtpBlock> {
     block: B,
     final_norm: Option<Norm>,
     names: MtpSpec,
+    prefix: Option<String>,
     chain_normed: bool,
     mask_first_position: bool,
     kv_layer_idx: usize,
@@ -338,12 +377,13 @@ impl MtpHead<StandardMtpBlock> {
                 false,
                 mapper.set_nm_device(vb_m.pp(mtp.projection), loading_isq),
             )?,
-            block: StandardMtpBlock {
+            block: StandardMtpBlock::new(
                 layer,
-                block: mtp.block,
-                norm_names: names,
-                self_attn_name: spec.module_names.self_attn,
-            },
+                mtp.block,
+                names,
+                spec.module_names.self_attn,
+                true,
+            ),
             final_norm: mtp.final_norm.map(|name| norm(vb_m.pp(name))).transpose()?,
             names: *mtp,
             chain_normed: false,
@@ -454,6 +494,7 @@ impl<B: MtpBlock> MtpHead<B> {
             final_norm: parts.final_norm,
             mask_first_position: parts.names.mask_first_position,
             names: parts.names,
+            prefix: None,
             chain_normed: parts.chain_normed,
             kv_layer_idx: parts.kv_layer_idx,
             device: parts.device,
@@ -488,6 +529,7 @@ impl<B: MtpBlock> MtpHead<B> {
             final_norm: Some(final_norm),
             mask_first_position: false,
             names,
+            prefix: None,
             chain_normed,
             kv_layer_idx,
             device,
@@ -501,6 +543,12 @@ impl<B: MtpBlock> MtpHead<B> {
             #[cfg(all(feature = "cuda", target_family = "unix"))]
             graphs: Default::default(),
         }
+    }
+
+    /// Places this head's ISQ residual tensors under `prefix` inside the stack's prefix.
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = Some(prefix.into());
+        self
     }
 
     pub fn block(&self) -> &B {
@@ -635,7 +683,9 @@ impl<B: MtpBlock> MtpHead<B> {
         let forward = |inputs: MtpForwardInputs<'_>| self.forward_inputs(embed, inputs, kv_cache);
         // a position-0 row's zeroed embedding is masked on the host, which a graph would bake in
         #[cfg(all(feature = "cuda", target_family = "unix"))]
-        if paged_meta.sliding_window.is_none() && !(self.mask_first_position && starts.contains(&0))
+        if self.block.cuda_decode_graphs()
+            && paged_meta.sliding_window.is_none()
+            && !(self.mask_first_position && starts.contains(&0))
         {
             let (k, v) = &kv_cache[self.kv_layer_idx];
             let run = crate::speculative::mtp_graph::MtpGraphRun {
@@ -1189,19 +1239,66 @@ impl<B: MtpBlock> MtpHead<B> {
 
     /// The tensors ISQ leaves alone, under the stack's prefix.
     pub fn add_residual(&self, uvb_m: &UnVarBuilder) {
+        let owned_head;
+        let uvb_head = match &self.prefix {
+            Some(prefix) => {
+                owned_head = uvb_m.pp(prefix);
+                &owned_head
+            }
+            None => uvb_m,
+        };
         if let MtpInput::Projected {
             embedding_norm,
             hidden_norm,
             ..
         } = &self.input
         {
-            embedding_norm.add_residual(&uvb_m.pp(self.names.embedding_norm));
-            hidden_norm.add_residual(&uvb_m.pp(self.names.hidden_norm));
+            embedding_norm.add_residual(&uvb_head.pp(self.names.embedding_norm));
+            hidden_norm.add_residual(&uvb_head.pp(self.names.hidden_norm));
         }
         if let (Some(norm), Some(name)) = (&self.final_norm, self.names.final_norm) {
-            norm.add_residual(&uvb_m.pp(name));
+            norm.add_residual(&uvb_head.pp(name));
         }
-        self.block.add_residual(uvb_m);
+        self.block.add_residual(uvb_head);
+    }
+}
+
+/// Built-in MTP head erased over its block type for storage inside [`super::CausalLm`].
+pub(super) trait BuiltinMtpHead: ChainHead {
+    fn at_root(&self) -> bool;
+    fn set_n_predict(&mut self, n_predict: usize);
+    fn set_draft_lm_head(
+        &mut self,
+        lm_head: &Arc<dyn QuantMethod>,
+        isq: Option<IsqType>,
+    ) -> Result<()>;
+    fn record(&self, full: &Tensor, selected: &Tensor);
+    fn add_residual(&self, uvb_m: &UnVarBuilder);
+    fn as_chain(&self) -> &dyn ChainHead;
+}
+
+impl<B: MtpBlock + 'static> BuiltinMtpHead for MtpHead<B> {
+    fn at_root(&self) -> bool {
+        MtpHead::at_root(self)
+    }
+    fn set_n_predict(&mut self, n_predict: usize) {
+        MtpHead::set_n_predict(self, n_predict);
+    }
+    fn set_draft_lm_head(
+        &mut self,
+        lm_head: &Arc<dyn QuantMethod>,
+        isq: Option<IsqType>,
+    ) -> Result<()> {
+        MtpHead::set_draft_lm_head(self, lm_head, isq)
+    }
+    fn record(&self, full: &Tensor, selected: &Tensor) {
+        MtpHead::record(self, full, selected);
+    }
+    fn add_residual(&self, uvb_m: &UnVarBuilder) {
+        MtpHead::add_residual(self, uvb_m);
+    }
+    fn as_chain(&self) -> &dyn ChainHead {
+        self
     }
 }
 

@@ -11509,7 +11509,8 @@
           "diffusiongemma",
           "paddleocr_vl",
           "kimi_vl",
-          "kimi_k25"
+          "kimi_k25",
+          "glm5v"
         ]
       },
       "NamedFunctionToolChoice": {

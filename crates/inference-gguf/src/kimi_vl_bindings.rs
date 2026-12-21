@@ -25,7 +25,13 @@ const DEFAULT_LAYER_NORM_EPS: f64 = 1e-5;
 const DEFAULT_MERGE_SCALE: usize = 2;
 const DEFAULT_POS_EMB_TIME: usize = 4;
 
+const GLM5V_FAMILY: &str = "GLM-5V";
+const GLM5V_IMAGE_TOKEN: &str = "<|image|>";
+const DEFAULT_GLM5V_IMAGE_ID: u32 = 154_854;
+const DEFAULT_GLM5V_VIDEO_PLACEHOLDER: &str = "<|glm5v_video_placeholder|>";
+
 pub const TEXT_ARCHITECTURE: &str = "deepseek2";
+pub const GLM5V_TEXT_ARCHITECTURE: &str = "glm-dsa";
 pub const KIMI_VL_PROJECTOR: &str = "kimivl";
 pub const KIMI_K25_PROJECTOR: &str = "kimik25";
 
@@ -39,6 +45,20 @@ pub fn build_kimi_k25_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> 
     validate_architecture(archive, TEXT_ARCHITECTURE)?;
     validate_projector(archive, KIMI_K25_PROJECTOR)?;
     build_bindings(archive, true)
+}
+
+pub fn build_glm5v_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
+    validate_architecture(archive, GLM5V_TEXT_ARCHITECTURE)?;
+    validate_projector(archive, KIMI_K25_PROJECTOR)?;
+    let mut bindings = build_normal_bindings(
+        archive,
+        &NormalLoaderType::GlmMoeDsa,
+        CanonicalGgufArchitecture::GlmDsa,
+    )?;
+    let inventory = TensorInventory::from_archive(archive);
+    bind_moonvit_vision(&inventory, &mut bindings, "vision_tower", true)?;
+    bind_patch_merger_projector(&inventory, &mut bindings, "mm_projector", false)?;
+    Ok(bindings)
 }
 
 fn build_bindings(archive: &GgufArchive, is_k25: bool) -> Result<GgufBindingMap> {
@@ -200,12 +220,32 @@ pub fn synthesize_kimi_k25_config(archive: &GgufArchive) -> Result<String> {
     synthesize_config(archive, true)
 }
 
-fn synthesize_config(archive: &GgufArchive, is_k25: bool) -> Result<String> {
+pub fn synthesize_glm5v_config(archive: &GgufArchive) -> Result<String> {
     let meta = archive.metadata();
     let tensor_names: Vec<String> = archive.tensors().keys().cloned().collect();
     let text_config =
-        synthesize_normal_config_value(&NormalLoaderType::DeepSeekV3, meta, &tensor_names)?;
+        synthesize_normal_config_value(&NormalLoaderType::GlmMoeDsa, meta, &tensor_names)?;
+    let vision = synthesize_moonvit_vision_config(archive, true)?;
+    let media_pad_id = token_id(meta, GLM5V_IMAGE_TOKEN, GLM5V_FAMILY)
+        .ok()
+        .and_then(|id| u32::try_from(id).ok())
+        .unwrap_or(DEFAULT_GLM5V_IMAGE_ID);
+    let config = json!({
+        "architectures": ["Glm5vForConditionalGeneration"],
+        "model_type": "glm5v",
+        "media_placeholder_token_id": media_pad_id,
+        "video_placeholder": DEFAULT_GLM5V_VIDEO_PLACEHOLDER,
+        "vision_config": vision,
+        "text_config": text_config,
+    });
+    Ok(serde_json::to_string(&config)?)
+}
 
+fn synthesize_moonvit_vision_config(
+    archive: &GgufArchive,
+    is_k25: bool,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let meta = archive.metadata();
     let hidden_size = map_usize(meta, "clip.vision.embedding_length")?;
     let intermediate_size = map_usize(meta, "clip.vision.feed_forward_length")?;
     let num_hidden_layers = map_usize(meta, "clip.vision.block_count")?;
@@ -216,10 +256,6 @@ fn synthesize_config(archive: &GgufArchive, is_k25: bool) -> Result<String> {
     let ln_eps = optional_f64(meta, "clip.vision.attention.layer_norm_epsilon")?
         .unwrap_or(DEFAULT_LAYER_NORM_EPS);
     let (pos_h, pos_w) = infer_pos_grid(archive)?;
-    let media_pad_id = token_id(meta, MEDIA_PAD_TOKEN, FAMILY)
-        .ok()
-        .and_then(|id| u32::try_from(id).ok())
-        .unwrap_or(DEFAULT_MEDIA_PAD_ID);
 
     let mut vision = serde_json::Map::new();
     vision.insert("patch_size".into(), json!(patch_size));
@@ -239,6 +275,19 @@ fn synthesize_config(archive: &GgufArchive, is_k25: bool) -> Result<String> {
         // llama.cpp's KimiK25 converter permutes Q/K in `attn_qkv` to split-axis adjacent RoPE.
         vision.insert("vision_rope_layout".into(), json!("split_axis_adjacent"));
     }
+    Ok(vision)
+}
+
+fn synthesize_config(archive: &GgufArchive, is_k25: bool) -> Result<String> {
+    let meta = archive.metadata();
+    let tensor_names: Vec<String> = archive.tensors().keys().cloned().collect();
+    let text_config =
+        synthesize_normal_config_value(&NormalLoaderType::DeepSeekV3, meta, &tensor_names)?;
+    let vision = synthesize_moonvit_vision_config(archive, is_k25)?;
+    let media_pad_id = token_id(meta, MEDIA_PAD_TOKEN, FAMILY)
+        .ok()
+        .and_then(|id| u32::try_from(id).ok())
+        .unwrap_or(DEFAULT_MEDIA_PAD_ID);
 
     let (arch, model_type) = if is_k25 {
         ("KimiK25ForConditionalGeneration", "kimi_k25")
@@ -261,7 +310,10 @@ pub fn normalize_kimi_k25_config(
     loader_type: &MultimodalLoaderType,
     config: &str,
 ) -> Result<String> {
-    if !matches!(loader_type, MultimodalLoaderType::KimiK25) {
+    if !matches!(
+        loader_type,
+        MultimodalLoaderType::KimiK25 | MultimodalLoaderType::Glm5v
+    ) {
         return Ok(config.to_string());
     }
     let mut value: serde_json::Value = serde_json::from_str(config)?;

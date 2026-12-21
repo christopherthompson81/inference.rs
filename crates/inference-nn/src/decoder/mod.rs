@@ -1230,7 +1230,7 @@ pub enum Norm {
 }
 
 impl Norm {
-    fn new(kind: NormKind, size: usize, eps: f64, vb: ShardedVarBuilder) -> Result<Self> {
+    pub fn new(kind: NormKind, size: usize, eps: f64, vb: ShardedVarBuilder) -> Result<Self> {
         Ok(match kind {
             NormKind::Rms => Self::Rms(RmsNorm::new(size, eps, vb)?),
             NormKind::Gemma => Self::Gemma(GemmaRmsNorm::new(size, eps, vb)?),
@@ -1323,10 +1323,10 @@ impl Norm {
 }
 
 /// A layer's norms under [`NormNames`]: pre-norm, or the sandwich with norms after attention and feed-forward too.
-struct LayerNorms {
-    input: Option<Norm>,
-    pre_ffn: Option<Norm>,
-    post: Option<(Norm, Norm)>,
+pub struct LayerNorms {
+    pub input: Option<Norm>,
+    pub pre_ffn: Option<Norm>,
+    pub post: Option<(Norm, Norm)>,
 }
 
 thread_local! {
@@ -1426,7 +1426,7 @@ pub fn stop_after_layer(layer: usize) -> CalibrationStop {
 pub struct DecoderLayer<A, F> {
     pub self_attn: A,
     pub mlp: F,
-    norms: LayerNorms,
+    pub norms: LayerNorms,
 }
 
 impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
@@ -1933,7 +1933,7 @@ pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     auxiliary_paged_layers: Option<crate::paged_attention::AuxiliaryPagedLayers>,
     // each stack layer's paged window (none where a prompt-keeping window spares the prompt), for the sliding pool
     layer_windows: Vec<Option<usize>>,
-    mtp: Option<Box<MtpHead>>,
+    mtp: Option<Box<dyn mtp::BuiltinMtpHead>>,
     eagle3: Option<Box<eagle3::Eagle3Drafter>>,
     vocab_size: usize,
 }
@@ -2024,7 +2024,7 @@ impl CausalLm {
             spec.max_position_embeddings,
             cfg,
         )?;
-        model.mtp = mtp.map(Box::new);
+        model.mtp = mtp.map(|head| Box::new(head) as Box<dyn mtp::BuiltinMtpHead>);
         Ok(model)
     }
 }
@@ -2132,6 +2132,12 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         self
     }
 
+    /// Attaches a built-in MTP head (placed in the paged KV layer immediately after the stack).
+    pub fn with_mtp<B: MtpBlock + 'static>(mut self, mtp: MtpHead<B>) -> Self {
+        self.mtp = Some(Box::new(mtp));
+        self
+    }
+
     // the head drafting now: an attached EAGLE-3 drafter, else the built-in MTP head when it is on
     fn drafting(&self) -> Option<&dyn mtp::ChainHead> {
         if let Some(eagle3) = self.eagle3.as_deref().filter(|e| e.head.n_predict() > 0) {
@@ -2140,7 +2146,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         self.mtp
             .as_deref()
             .filter(|mtp| mtp.n_predict() > 0)
-            .map(|mtp| mtp as &dyn mtp::ChainHead)
+            .map(mtp::BuiltinMtpHead::as_chain)
     }
 
     // an external `--mtp-model`, which on this stack is an EAGLE-3 drafter in the paged layer after the target's

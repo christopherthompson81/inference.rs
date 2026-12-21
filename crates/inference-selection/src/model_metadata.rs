@@ -698,6 +698,11 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision, Video],
                 examples: &[ex!("moonshotai/Kimi-K2.5")],
             },
+            Self::Glm5v => ArchMetadata {
+                families: &["GLM-5V"],
+                modalities: &[Text, Vision, Video],
+                examples: &[ex!("baseten/GLM-5.2-Vision-FP8")],
+            },
         }
     }
 }

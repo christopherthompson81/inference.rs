@@ -133,7 +133,7 @@ pub use inference_models_llama::loaders::{
 };
 #[cfg(feature = "models-other")]
 pub use inference_models_other::loaders::{
-    DeepSeekV4VlLoader, DeepseekOcrLoader, Granite4VisionLoader, GraniteSpeechLoader,
+    DeepSeekV4VlLoader, DeepseekOcrLoader, Glm5vLoader, Granite4VisionLoader, GraniteSpeechLoader,
     Inkling2VlLoader, KimiK3VlLoader, KimiK25Loader, KimiVlLoader, Lfm2VlLoader,
     NemotronOmniLoader, NemotronTranscribeLoader, PaddleOcrVlLoader,
 };

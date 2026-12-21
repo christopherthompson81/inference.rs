@@ -1611,6 +1611,7 @@ fn every_multimodal_architecture_round_trips_and_aliases_resolve() {
             "Kimi_K25ForConditionalGeneration",
             MultimodalLoaderType::KimiK25,
         ),
+        ("Glm5vForConditionalGeneration", MultimodalLoaderType::Glm5v),
         (
             "Qwen3_5MoeForConditionalGeneration",
             MultimodalLoaderType::Qwen3_5Moe,

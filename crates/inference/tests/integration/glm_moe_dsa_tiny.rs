@@ -87,6 +87,14 @@ fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
 }
 
 fn build_tiny_glm_dsa(index_topk: usize, shared: bool) -> anyhow::Result<tempfile::TempDir> {
+    build_tiny_glm_dsa_with_mtp(index_topk, shared, false)
+}
+
+fn build_tiny_glm_dsa_with_mtp(
+    index_topk: usize,
+    shared: bool,
+    with_mtp: bool,
+) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for file in FIXTURE_FILES {
         std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;
@@ -116,7 +124,7 @@ fn build_tiny_glm_dsa(index_topk: usize, shared: bool) -> anyhow::Result<tempfil
         })
     };
 
-    let config = serde_json::json!({
+    let mut config = serde_json::json!({
         "architectures": ["GlmMoeDsaForCausalLM"],
         "model_type": "glm_moe_dsa",
         "vocab_size": VOCAB,
@@ -150,6 +158,9 @@ fn build_tiny_glm_dsa(index_topk: usize, shared: bool) -> anyhow::Result<tempfil
         "first_k_dense_replace": 1,
         "indexer_types": indexer_types
     });
+    if with_mtp {
+        config["num_nextn_predict_layers"] = serde_json::json!(1);
+    }
     std::fs::write(dir.path().join("config.json"), config.to_string())?;
 
     let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED);
@@ -281,6 +292,96 @@ fn build_tiny_glm_dsa(index_topk: usize, shared: bool) -> anyhow::Result<tempfil
                 rand_tensor(rng, &[EXPERTS, HIDDEN, MOE_INTERMEDIATE], WEIGHT_STD)?,
             );
         }
+    }
+
+    if with_mtp {
+        let p = format!("model.layers.{LAYERS}");
+        weights.insert(format!("{p}.enorm.weight"), near_one(rng, &[HIDDEN])?);
+        weights.insert(format!("{p}.hnorm.weight"), near_one(rng, &[HIDDEN])?);
+        weights.insert(
+            format!("{p}.eh_proj.weight"),
+            rand_tensor(rng, &[HIDDEN, 2 * HIDDEN], WEIGHT_STD)?,
+        );
+        weights.insert(
+            format!("{p}.shared_head.norm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.input_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            near_one(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_a_proj.weight"),
+            rand_tensor(rng, &[Q_LORA, HIDDEN], WEIGHT_STD)?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_a_layernorm.weight"),
+            near_one(rng, &[Q_LORA])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_b_proj.weight"),
+            rand_tensor(rng, &[HEADS * (QK_NOPE + QK_ROPE), Q_LORA], WEIGHT_STD)?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
+            rand_tensor(rng, &[KV_LORA + QK_ROPE, HIDDEN], WEIGHT_STD)?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.kv_a_layernorm.weight"),
+            near_one(rng, &[KV_LORA])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.kv_b_proj.weight"),
+            rand_tensor(rng, &[HEADS * (QK_NOPE + V_HEAD), KV_LORA], WEIGHT_STD)?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.o_proj.weight"),
+            rand_tensor(rng, &[HIDDEN, HEADS * V_HEAD], WEIGHT_STD)?,
+        );
+        weights.insert(
+            format!("{p}.mlp.gate.weight"),
+            rand_tensor(rng, &[EXPERTS, HIDDEN], WEIGHT_STD)?,
+        );
+        weights.insert(
+            format!("{p}.mlp.gate.e_score_correction_bias"),
+            rand_tensor(rng, &[EXPERTS], 0.2)?,
+        );
+        weights.insert(
+            format!("{p}.mlp.shared_experts.gate_proj.weight"),
+            rand_tensor(
+                rng,
+                &[MOE_INTERMEDIATE * SHARED_EXPERTS, HIDDEN],
+                WEIGHT_STD,
+            )?,
+        );
+        weights.insert(
+            format!("{p}.mlp.shared_experts.up_proj.weight"),
+            rand_tensor(
+                rng,
+                &[MOE_INTERMEDIATE * SHARED_EXPERTS, HIDDEN],
+                WEIGHT_STD,
+            )?,
+        );
+        weights.insert(
+            format!("{p}.mlp.shared_experts.down_proj.weight"),
+            rand_tensor(
+                rng,
+                &[HIDDEN, MOE_INTERMEDIATE * SHARED_EXPERTS],
+                WEIGHT_STD,
+            )?,
+        );
+        weights.insert(
+            format!("{p}.mlp.experts.gate_up_proj"),
+            rand_tensor(rng, &[EXPERTS, 2 * MOE_INTERMEDIATE, HIDDEN], WEIGHT_STD)?,
+        );
+        weights.insert(
+            format!("{p}.mlp.experts.down_proj"),
+            rand_tensor(rng, &[EXPERTS, HIDDEN, MOE_INTERMEDIATE], WEIGHT_STD)?,
+        );
     }
 
     let f32_weights = weights
@@ -612,6 +713,156 @@ async fn glm_moe_dsa_tiny_vulkan_paged_matches_cpu() -> anyhow::Result<()> {
         "vulkan paged shared DSA crossing decode",
         &cpu_cross,
         &vk_cross,
+        VULKAN_LOGPROB_TOL,
+    )?;
+    Ok(())
+}
+
+#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
+const MTP_N_PREDICT: usize = 2;
+
+#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
+fn total_drafts(model: &Model) -> anyhow::Result<usize> {
+    Ok(model
+        .speculative_stats()?
+        .data
+        .iter()
+        .map(|m| m.drafts)
+        .sum())
+}
+
+// GPU builds disable CPU PagedAttention, which MTP requires.
+#[cfg(not(any(all(feature = "cuda", target_family = "unix"), feature = "metal")))]
+#[tokio::test]
+async fn glm_moe_dsa_tiny_mtp_cpu_hf_and_gguf() -> anyhow::Result<()> {
+    let dir = build_tiny_glm_dsa_with_mtp(SPARSE_TOPK, true, true)?;
+    let gguf_dir = convert_to_gguf(dir.path()).await?;
+
+    let hf_plain = TextModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let hf_mtp = TextModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .with_builtin_mtp(Some(MTP_N_PREDICT))
+        .build()
+        .await?;
+    let plain_dec = greedy_decode(&hf_plain, &CROSSING_PROMPT, 6).await?;
+    let mtp_dec = greedy_decode(&hf_mtp, &CROSSING_PROMPT, 6).await?;
+    anyhow::ensure!(total_drafts(&hf_mtp)? > 0, "HF MTP head never drafted");
+    assert_decode_close("cpu hf mtp vs target", &plain_dec, &mtp_dec, F16_KV_TOL)?;
+
+    let gguf_plain = GgufModelBuilder::new(gguf_dir.path().to_string_lossy(), vec![CONVERTED_GGUF])
+        .with_tok_model_id(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let gguf_mtp = GgufModelBuilder::new(gguf_dir.path().to_string_lossy(), vec![CONVERTED_GGUF])
+        .with_tok_model_id(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .with_builtin_mtp(Some(MTP_N_PREDICT))
+        .build()
+        .await?;
+    let gguf_plain_dec = greedy_decode(&gguf_plain, &CROSSING_PROMPT, 6).await?;
+    let gguf_mtp_dec = greedy_decode(&gguf_mtp, &CROSSING_PROMPT, 6).await?;
+    anyhow::ensure!(total_drafts(&gguf_mtp)? > 0, "GGUF MTP head never drafted");
+    assert_decode_close(
+        "cpu gguf mtp vs target",
+        &gguf_plain_dec,
+        &gguf_mtp_dec,
+        F16_KV_TOL,
+    )?;
+    assert_decode_close("cpu gguf mtp vs hf", &plain_dec, &gguf_mtp_dec, F16_KV_TOL)?;
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn glm_moe_dsa_tiny_mtp_cuda_paged_matches_target() -> anyhow::Result<()> {
+    if inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let dir = build_tiny_glm_dsa_with_mtp(SPARSE_TOPK, true, true)?;
+    let gguf_dir = convert_to_gguf(dir.path()).await?;
+
+    let hf_plain = TextModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_device("cuda:0")
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let hf_mtp = TextModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_device("cuda:0")
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .with_builtin_mtp(Some(MTP_N_PREDICT))
+        .build()
+        .await?;
+    let plain_dec = greedy_decode(&hf_plain, &CROSSING_PROMPT, 6).await?;
+    let mtp_dec = greedy_decode(&hf_mtp, &CROSSING_PROMPT, 6).await?;
+    anyhow::ensure!(total_drafts(&hf_mtp)? > 0, "CUDA HF MTP head never drafted");
+    assert_decode_close("cuda hf mtp vs target", &plain_dec, &mtp_dec, F16_KV_TOL)?;
+
+    let gguf_mtp = GgufModelBuilder::new(gguf_dir.path().to_string_lossy(), vec![CONVERTED_GGUF])
+        .with_tok_model_id(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_device("cuda:0")
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .with_builtin_mtp(Some(MTP_N_PREDICT))
+        .build()
+        .await?;
+    let gguf_mtp_dec = greedy_decode(&gguf_mtp, &CROSSING_PROMPT, 6).await?;
+    anyhow::ensure!(
+        total_drafts(&gguf_mtp)? > 0,
+        "CUDA GGUF MTP head never drafted"
+    );
+    assert_decode_close(
+        "cuda gguf mtp vs target",
+        &plain_dec,
+        &gguf_mtp_dec,
+        F16_KV_TOL,
+    )?;
+    Ok(())
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn glm_moe_dsa_tiny_mtp_vulkan_paged_matches_target() -> anyhow::Result<()> {
+    if inference_tensor::Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    let dir = build_tiny_glm_dsa_with_mtp(SPARSE_TOPK, true, true)?;
+    let vk_plain = TextModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_device("vulkan:0")
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let vk_mtp = TextModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_device("vulkan:0")
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .with_builtin_mtp(Some(MTP_N_PREDICT))
+        .build()
+        .await?;
+    let plain_dec = greedy_decode(&vk_plain, &CROSSING_PROMPT, 6).await?;
+    let mtp_dec = greedy_decode(&vk_mtp, &CROSSING_PROMPT, 6).await?;
+    anyhow::ensure!(
+        total_drafts(&vk_mtp)? > 0,
+        "Vulkan HF MTP head never drafted"
+    );
+    assert_decode_close(
+        "vulkan hf mtp vs target",
+        &plain_dec,
+        &mtp_dec,
         VULKAN_LOGPROB_TOL,
     )?;
     Ok(())

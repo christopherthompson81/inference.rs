@@ -86,9 +86,17 @@ pub struct GlmMoeDsaConfig {
     pub index_topk_pattern: Option<String>,
     pub index_topk_freq: Option<usize>,
     pub index_skip_topk_offset: Option<usize>,
+    #[serde(default)]
+    pub num_nextn_predict_layers: usize,
+    #[serde(default, rename = "_inference_mtp")]
+    pub mtp: bool,
 }
 
 impl GlmMoeDsaConfig {
+    pub fn mtp_layers(&self) -> usize {
+        usize::from(self.mtp && self.num_nextn_predict_layers > 0)
+    }
+
     pub fn q_head_dim(&self) -> usize {
         self.qk_rope_head_dim + self.qk_nope_head_dim
     }
@@ -181,6 +189,7 @@ impl GlmMoeDsaConfig {
             hidden_size: self.hidden_size,
             intermediate_size: self.intermediate_size,
             num_hidden_layers: self.num_hidden_layers,
+            mtp_layers: self.mtp_layers(),
             num_attention_heads: self.num_attention_heads,
             max_position_embeddings: self.max_position_embeddings,
             rms_norm_eps: self.rms_norm_eps,

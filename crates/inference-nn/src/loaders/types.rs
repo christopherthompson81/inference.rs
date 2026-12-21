@@ -357,6 +357,12 @@ macro_rules! multimodal_loader_table {
                 loader: KimiK25Loader,
                 feature: "models-other",
             },
+            Glm5v {
+                cli: "glm5v",
+                hf: "Glm5vForConditionalGeneration",
+                loader: Glm5vLoader,
+                feature: "models-other",
+            },
         }
     };
 }

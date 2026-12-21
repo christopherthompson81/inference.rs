@@ -93,6 +93,9 @@ pub fn build_normal_bindings(
     if matches!(loader, NormalLoaderType::ExaoneMoe) {
         bind_root_mtp(archive, loader, architecture, block_count, &mut bindings)?;
     }
+    if matches!(loader, NormalLoaderType::GlmMoeDsa) {
+        bind_glm_dsa_mtp(archive, loader, architecture, block_count, &mut bindings)?;
+    }
     let checkpoint_names = match loader {
         NormalLoaderType::Qwen => Some(QWEN1_RENAMES),
         NormalLoaderType::Exaone => Some(EXAONE_RENAMES),
@@ -893,6 +896,59 @@ fn bind_root_mtp(
         if let Some(rest) = name.strip_prefix(&stack_layer) {
             bindings.insert(format!("mtp.layers.0.{rest}"), binding.clone());
         }
+    }
+    Ok(())
+}
+
+// llama.cpp's `nextn` block after the GLM-DSA trunk, kept under `model.layers.{block_count}.*`
+const GLM_DSA_NEXTN_TENSORS: &[(&str, &str)] = &[
+    ("nextn.eh_proj.weight", "eh_proj.weight"),
+    ("nextn.enorm.weight", "enorm.weight"),
+    ("nextn.hnorm.weight", "hnorm.weight"),
+    ("nextn.shared_head_norm.weight", "shared_head.norm.weight"),
+    ("nextn.shared_head_head.weight", "shared_head.head.weight"),
+    ("nextn.embed_tokens.weight", "embed_tokens.weight"),
+];
+
+fn bind_glm_dsa_mtp(
+    archive: &GgufArchive,
+    loader: &NormalLoaderType,
+    architecture: CanonicalGgufArchitecture,
+    block_count: usize,
+    bindings: &mut GgufBindingMap,
+) -> Result<()> {
+    let block = format!("blk.{block_count}.");
+    let mut found = false;
+    for name in archive.tensors().keys() {
+        let Some(rest) = name.strip_prefix(&block) else {
+            continue;
+        };
+        found = true;
+        if let Some((_, target)) = GLM_DSA_NEXTN_TENSORS
+            .iter()
+            .find(|(source, _)| *source == rest)
+        {
+            bindings.insert(
+                format!("model.layers.{block_count}.{target}"),
+                GgufTensorBinding::tensor(name),
+            );
+            continue;
+        }
+        if let Some((index, role, suffix)) = parse_block_tensor(name) {
+            bind_block_tensor(
+                archive,
+                loader,
+                architecture,
+                index,
+                role,
+                suffix,
+                name,
+                bindings,
+            )?;
+        }
+    }
+    if found {
+        bind_deepseek_kv_b(archive, block_count, bindings)?;
     }
     Ok(())
 }
@@ -1964,5 +2020,78 @@ mod tests {
         assert_eq!(fused_qkv_default_head_dim(4096, 32).unwrap(), 128);
         assert!(fused_qkv_default_head_dim(4096, 0).is_err());
         assert!(fused_qkv_default_head_dim(4097, 32).is_err());
+    }
+
+    #[test]
+    fn glm_dsa_mtp_block_binds_nextn_and_split_kv_b() {
+        use inference_tensor::quantized::{GgmlDType, QTensor, gguf_file};
+        use std::io::Write;
+
+        let make_tensor = |shape: Vec<usize>| -> QTensor {
+            let count: usize = shape.iter().product();
+            let t =
+                inference_tensor::Tensor::zeros(shape, DType::F32, &inference_tensor::Device::Cpu)
+                    .unwrap();
+            assert_eq!(t.elem_count(), count);
+            QTensor::quantize(&t, GgmlDType::F32).unwrap()
+        };
+        let specs: [(&str, Vec<usize>); 8] = [
+            ("blk.2.nextn.eh_proj.weight", vec![16, 32]),
+            ("blk.2.nextn.enorm.weight", vec![16]),
+            ("blk.2.nextn.hnorm.weight", vec![16]),
+            ("blk.2.nextn.shared_head_norm.weight", vec![16]),
+            ("blk.2.attn_k_b.weight", vec![2, 8, 4]),
+            ("blk.2.attn_v_b.weight", vec![2, 4, 8]),
+            ("blk.2.ffn_gate_inp.weight", vec![4, 16]),
+            ("blk.2.exp_probs_b.bias", vec![4]),
+        ];
+        let owned: Vec<(&str, QTensor)> = specs
+            .iter()
+            .map(|(name, shape)| (*name, make_tensor(shape.clone())))
+            .collect();
+        let tensor_refs: Vec<(&str, &QTensor)> =
+            owned.iter().map(|(name, qt)| (*name, qt)).collect();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let arch = Value::String("glm-dsa".to_string());
+        gguf_file::write(
+            file.as_file_mut(),
+            &[("general.architecture", &arch)],
+            &tensor_refs,
+        )
+        .unwrap();
+        file.as_file_mut().flush().unwrap();
+        let archive = GgufArchive::open_file(file.path()).unwrap();
+
+        let mut bindings = GgufBindingMap::new();
+        bind_glm_dsa_mtp(
+            &archive,
+            &NormalLoaderType::GlmMoeDsa,
+            CanonicalGgufArchitecture::GlmDsa,
+            2,
+            &mut bindings,
+        )
+        .unwrap();
+        assert_eq!(
+            bindings.get("model.layers.2.eh_proj.weight"),
+            Some(&GgufTensorBinding::tensor("blk.2.nextn.eh_proj.weight"))
+        );
+        assert_eq!(
+            bindings.get("model.layers.2.shared_head.norm.weight"),
+            Some(&GgufTensorBinding::tensor(
+                "blk.2.nextn.shared_head_norm.weight"
+            ))
+        );
+        assert_eq!(
+            bindings.get("model.layers.2.self_attn.k_b_proj.weight"),
+            Some(&GgufTensorBinding::tensor("blk.2.attn_k_b.weight"))
+        );
+        assert_eq!(
+            bindings.get("model.layers.2.self_attn.v_b_proj.weight"),
+            Some(&GgufTensorBinding::tensor("blk.2.attn_v_b.weight"))
+        );
+        assert_eq!(
+            bindings.get("model.layers.2.mlp.gate.e_score_correction_bias"),
+            Some(&GgufTensorBinding::tensor("blk.2.exp_probs_b.bias"))
+        );
     }
 }

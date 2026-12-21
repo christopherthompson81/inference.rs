@@ -248,6 +248,7 @@ class MultimodalLoaderType(str, Enum):
     PADDLEOCR_VL = "paddleocr_vl"
     KIMI_VL = "kimi_vl"
     KIMI_K25 = "kimi_k25"
+    GLM5V = "glm5v"
 
 
 class NetworkMode(str, Enum):

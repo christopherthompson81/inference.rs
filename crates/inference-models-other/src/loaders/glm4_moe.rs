@@ -42,6 +42,7 @@ impl GLM4MoeLoader {
             vocab_size: cfg.vocab_size,
             intermediate_size: cfg.intermediate_size,
             num_hidden_layers: cfg.num_hidden_layers,
+            mtp_layers: 0,
             num_attention_heads: cfg.num_attention_heads,
             max_position_embeddings: cfg.max_position_embeddings,
             tie_word_embeddings: cfg.tie_word_embeddings,
