@@ -3,24 +3,22 @@
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
-use std::{
-    any::Any,
-    hash::{DefaultHasher, Hash, Hasher},
-    ops::Range,
-    sync::Arc,
-};
+use std::{any::Any, sync::Arc};
 
-use image::DynamicImage;
 use image::imageops::FilterType;
+pub use inference_nn::media_inputs::vision_common::{OPENAI_CLIP_MEAN, OPENAI_CLIP_STD};
 use inference_nn::{
     device_map::DeviceMapper,
     media_inputs::{
         media::{MultimodalPromptLayout, find_image_placeholder_ranges},
         preprocessor_config::PreProcessorConfig,
         processor::{
-            InnerInputProcessorOutput, InputMetadata, InputProcessorOutput, InputsHost,
-            InputsProcessorValidationError, MediaSequence, ModelInputs, MultimodalInputsProcessor,
-            TextInputs,
+            InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence,
+            MultimodalInputsProcessor,
+        },
+        vision_common::{
+            active_mm_item_range, cached_or_preprocess, finalize_vision_inputs, normalize_rgb_chw,
+            patchify_spatial_merge_group, prepare_media_sequences, video_clip_hash,
         },
     },
     model::recurrent_batch_kind_for_input,
@@ -39,20 +37,12 @@ pub const IMAGE_TOKEN: &str = "]<]image[>[";
 pub const VIDEO_TOKEN: &str = "]<]video[>[";
 pub const VISION_START_TOKEN: &str = "]<]start of image[>[";
 pub const VISION_END_TOKEN: &str = "]<]end of image[>[";
-pub const OPENAI_CLIP_MEAN: [f64; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
-pub const OPENAI_CLIP_STD: [f64; 3] = [0.268_629_54, 0.261_302_58, 0.275_777_11];
 pub const DEFAULT_MIN_PIXELS: usize = 4 * 28 * 28;
 pub const DEFAULT_IMAGE_MAX_PIXELS: usize = 451_584;
 pub const DEFAULT_VIDEO_MAX_PIXELS: usize = 768 * 28 * 28;
 const MAX_ASPECT_RATIO: f64 = 200.0;
 const VIDEO_CLIP_HASH_TAG: u64 = 0x4d33_5649_4445_4f5f;
-
-fn video_clip_hash(frame_hashes: &[u64]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    VIDEO_CLIP_HASH_TAG.hash(&mut hasher);
-    frame_hashes.hash(&mut hasher);
-    hasher.finish()
-}
+const LABEL: &str = "MiniMax-M3";
 
 struct PreprocessedClip {
     patches: Tensor,
@@ -104,61 +94,6 @@ pub fn smart_resize(
     Ok((h_bar, w_bar))
 }
 
-fn normalize_frame_chw(img: &DynamicImage, mean: [f64; 3], std: [f64; 3]) -> Vec<f32> {
-    let rgb = img.to_rgb8();
-    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-    let hw = h * w;
-    let mut out = vec![0f32; 3 * hw];
-    for y in 0..h {
-        for x in 0..w {
-            let px = rgb.get_pixel(x as u32, y as u32).0;
-            let idx = y * w + x;
-            for c in 0..3 {
-                let v = f64::from(px[c]) / 255.0;
-                out[c * hw + idx] = ((v - mean[c]) / std[c]) as f32;
-            }
-        }
-    }
-    out
-}
-
-/// Packs `t_size` normalized CHW frames into `[gh * gw, 3 * t_size * p * p]` in
-/// `(gh/m, gw/m, m, m, c, t, p, p)` spatial-merge block order.
-fn patchify_group(
-    frames_chw: &[&[f32]],
-    h: usize,
-    w: usize,
-    patch_size: usize,
-    merge: usize,
-) -> Vec<f32> {
-    let gh = h / patch_size;
-    let gw = w / patch_size;
-    let t_size = frames_chw.len();
-    let hw = h * w;
-    let patch_dim = 3 * t_size * patch_size * patch_size;
-    let mut out = Vec::with_capacity(gh * gw * patch_dim);
-    for hb in 0..(gh / merge) {
-        for wb in 0..(gw / merge) {
-            for mh in 0..merge {
-                for mw in 0..merge {
-                    let pr = hb * merge + mh;
-                    let pc = wb * merge + mw;
-                    for c in 0..3 {
-                        for frame in frames_chw {
-                            for py in 0..patch_size {
-                                let y = pr * patch_size + py;
-                                let row = c * hw + y * w + pc * patch_size;
-                                out.extend_from_slice(&frame[row..row + patch_size]);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 fn pixel_bounds(pre_cfg: &PreProcessorConfig, factor: usize, default_max: usize) -> (usize, usize) {
     let area = factor * factor;
     let min_px = pre_cfg
@@ -207,12 +142,12 @@ impl MinimaxM3VlInputsProcessor {
                 } else {
                     img.clone()
                 };
-                let chw = normalize_frame_chw(&resized, mean, std);
+                let chw = normalize_rgb_chw(&resized.to_rgb8(), mean, std);
                 let group: Vec<&[f32]> = vec![chw.as_slice(); temporal];
                 let gh = th / patch_size;
                 let gw = tw / patch_size;
                 let patch_dim = 3 * temporal * patch_size * patch_size;
-                let data = patchify_group(&group, th, tw, patch_size, merge);
+                let data = patchify_spatial_merge_group(&group, th, tw, patch_size, merge);
                 let patches = Tensor::from_vec(data, (gh * gw, patch_dim), device)?;
                 let frame_seqlen = (gh / merge) * (gw / merge);
                 img_clips.push(PreprocessedClip {
@@ -258,7 +193,7 @@ impl MinimaxM3VlInputsProcessor {
                         } else {
                             f.clone()
                         };
-                        normalize_frame_chw(&resized, v_mean, v_std)
+                        normalize_rgb_chw(&resized.to_rgb8(), v_mean, v_std)
                     })
                     .collect();
                 let pad = (temporal - (frames_chw.len() % temporal)) % temporal;
@@ -274,7 +209,9 @@ impl MinimaxM3VlInputsProcessor {
                 let mut all_data = Vec::with_capacity(grid_t * gh * gw * patch_dim);
                 for chunk in frames_chw.chunks(temporal) {
                     let refs: Vec<&[f32]> = chunk.iter().map(Vec::as_slice).collect();
-                    all_data.extend(patchify_group(&refs, th, tw, patch_size, merge));
+                    all_data.extend(patchify_spatial_merge_group(
+                        &refs, th, tw, patch_size, merge,
+                    ));
                 }
                 let patches = Tensor::from_vec(all_data, (grid_t * gh * gw, patch_dim), device)?;
                 let frame_seqlen = (gh / merge) * (gw / merge);
@@ -287,7 +224,9 @@ impl MinimaxM3VlInputsProcessor {
                         })
                         .collect()
                 });
-                let hash = vid_frame_hashes.as_deref().map(video_clip_hash);
+                let hash = vid_frame_hashes
+                    .as_deref()
+                    .map(|hashes| video_clip_hash(VIDEO_CLIP_HASH_TAG, hashes));
                 vid_clips.push(PreprocessedClip {
                     patches,
                     grid_thw: (grid_t, gh, gw),
@@ -358,25 +297,6 @@ impl MinimaxM3VlInputsProcessor {
             image_clip_count,
             video_clip_count,
         })
-    }
-
-    fn cached_or_preprocess(
-        &self,
-        seq: &mut dyn MediaSequence,
-        pre_cfg: &PreProcessorConfig,
-        device: &Device,
-    ) -> anyhow::Result<Arc<Preprocessed>> {
-        if let Some(cached) = seq
-            .multimodal()
-            .cached_media
-            .clone()
-            .and_then(|cached| cached.downcast::<Preprocessed>().ok())
-        {
-            return Ok(cached);
-        }
-        let processed = Arc::new(self.preprocess_sequence(seq, pre_cfg, device)?);
-        seq.multimodal_mut().cached_media = Some(processed.clone());
-        Ok(processed)
     }
 
     fn maybe_expand_prompt(
@@ -531,32 +451,21 @@ impl MultimodalInputsProcessor for MinimaxM3VlInputsProcessor {
         input_seqs: &mut [&mut dyn MediaSequence],
         device: &Device,
         other_config: Option<Arc<dyn Any>>,
-        mut paged_attn_metadata: Option<&mut PagedAttentionMeta>,
+        paged_attn_metadata: Option<&mut PagedAttentionMeta>,
     ) -> anyhow::Result<()> {
-        let Some(tokenizer) = tokenizer else {
-            anyhow::bail!("MiniMax-M3 image processor requires a tokenizer");
-        };
-        if !input_seqs
-            .iter()
-            .any(|seq| seq.has_images() || seq.has_videos())
-        {
-            return Ok(());
-        }
-        let config = other_config.expect("Need a PreProcessorConfig config.");
-        let config: &PreProcessorConfig = config.downcast_ref().expect("Downcast failed.");
-        for seq in input_seqs {
-            if (!seq.has_images() && !seq.has_videos()) || seq.multimodal().has_changed_prompt {
-                continue;
-            }
-            let processed = self.cached_or_preprocess(&mut **seq, config, device)?;
-            self.maybe_expand_prompt(
-                &tokenizer,
-                &mut **seq,
-                &processed,
-                paged_attn_metadata.as_deref_mut(),
-            )?;
-        }
-        Ok(())
+        prepare_media_sequences(
+            input_seqs,
+            tokenizer,
+            other_config,
+            LABEL,
+            true,
+            |tok, seq, config, paged| {
+                let processed =
+                    cached_or_preprocess(seq, |s| self.preprocess_sequence(s, config, device))?;
+                self.maybe_expand_prompt(tok, seq, &processed, paged)
+            },
+            paged_attn_metadata,
+        )
     }
 
     fn process_inputs(
@@ -578,7 +487,7 @@ impl MultimodalInputsProcessor for MinimaxM3VlInputsProcessor {
             anyhow::bail!("Vision model must have kv cache.");
         }
         let Some(tokenizer) = tokenizer else {
-            anyhow::bail!("MiniMax-M3 image processor requires a tokenizer");
+            anyhow::bail!("{LABEL} image processor requires a tokenizer");
         };
         let config = other_config.expect("Need a PreProcessorConfig config.");
         let config: &PreProcessorConfig = config.downcast_ref().expect("Downcast failed.");
@@ -590,25 +499,19 @@ impl MultimodalInputsProcessor for MinimaxM3VlInputsProcessor {
                 .iter_mut()
                 .filter(|seq| seq.has_images() || seq.has_videos())
             {
-                let processed = self.cached_or_preprocess(&mut **seq, config, device)?;
+                let processed = cached_or_preprocess(&mut **seq, |s| {
+                    self.preprocess_sequence(s, config, device)
+                })?;
                 self.maybe_expand_prompt(
                     &tokenizer,
                     &mut **seq,
                     &processed,
                     paged_attn_metadata.as_mut(),
                 )?;
-                let active_range = |kind: MultimodalKind, count: usize| -> Range<usize> {
-                    if count == 0 {
-                        0..0
-                    } else if seq.is_chunked_prefill_view() {
-                        seq.active_local_multimodal_item_range(kind, count)
-                            .unwrap_or(0..0)
-                    } else {
-                        seq.count_prefix_cached_mm_items_by_kind(kind)..count
-                    }
-                };
-                let image_range = active_range(MultimodalKind::Image, processed.image_clip_count);
-                let video_range = active_range(MultimodalKind::Video, processed.video_clip_count);
+                let image_range =
+                    active_mm_item_range(&**seq, MultimodalKind::Image, processed.image_clip_count);
+                let video_range =
+                    active_mm_item_range(&**seq, MultimodalKind::Video, processed.video_clip_count);
                 let active_clips: Vec<&PreprocessedClip> = processed
                     .clips
                     .iter()
@@ -629,49 +532,21 @@ impl MultimodalInputsProcessor for MinimaxM3VlInputsProcessor {
             is_prompt,
             host.staged_batch_width(input_seqs).is_some(),
         );
-        let toks = input_seqs
-            .iter()
-            .map(|seq| seq.get_toks())
-            .collect::<Vec<_>>()
-            .into();
-        let text = TextInputs {
+        finalize_vision_inputs(
+            host,
+            input_seqs,
+            is_prompt,
             device,
+            no_kv_cache,
             last_n_context_len,
             return_raw_logits,
-            paged_attn_metadata: paged_attn_metadata.as_mut(),
-            mapper,
             sliding_window,
-        };
-        let InnerInputProcessorOutput {
-            inputs:
-                InputMetadata {
-                    input,
-                    positions,
-                    context_lens,
-                    position_ids,
-                    paged_attn_meta,
-                    flash_meta,
-                },
-            seq_indices,
-        } = host.step_inputs(toks, input_seqs, text, is_prompt, no_kv_cache)?;
-
-        Ok(InputProcessorOutput {
-            inputs: Box::new(ModelInputs {
-                input_ids: input,
-                seqlen_offsets: positions,
-                context_lens,
-                position_ids,
-                pixel_values: if pixel_chunks.is_empty() {
-                    None
-                } else {
-                    Some(Tensor::cat(&pixel_chunks, 0)?)
-                },
-                model_specific_args: Box::new(args),
-                paged_attn_meta,
-                flash_meta,
-                recurrent_batch_kind,
-            }),
-            seq_indices,
-        })
+            paged_attn_metadata.as_mut(),
+            mapper,
+            &pixel_chunks,
+            args,
+            recurrent_batch_kind,
+            None,
+        )
     }
 }

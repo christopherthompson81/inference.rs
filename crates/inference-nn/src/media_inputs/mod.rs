@@ -7,3 +7,4 @@ pub mod preprocessor_config;
 pub mod processor;
 pub mod processor_config;
 pub mod video;
+pub mod vision_common;

@@ -25,7 +25,7 @@ use crate::{
     dsa::{DsaIndexer, gather_paged_indexer_keys_raw, gather_standard_paged_kv},
     kv_cache::{EitherCache, KvCache, NormalCache},
     layers::{
-        self, Activation, CausalMasker, GemmaRmsNorm, Mlp, RmsNorm, RotaryEmbedding, Sdpa,
+        self, Activation, CausalMasker, GemmaRmsNorm, Mlp, RmsNorm, Sdpa,
         embedding_with_legacy_tied_uqff,
         masker::{CausalMaskConfig, PastKvLenCache},
     },
@@ -34,7 +34,7 @@ use crate::{
     ops::{MoeRouterScoreFunction, MoeRouterSelectedWeight, MoeRouterTopKConfig},
     paged_attention::{
         AttentionImplementation, AuxiliaryPagedKvCacheConfig, AuxiliaryPagedLayers, KvCacheLayout,
-        ModelConfigLike, ModelConfigMetadata, PagedAttention, PagedAttentionInputMetadata,
+        ModelConfigLike, ModelConfigMetadata, PagedAttention,
     },
     serde_default_fn,
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
@@ -51,7 +51,6 @@ const DEFAULT_INDEX_DIM: usize = 128;
 const DEFAULT_INDEX_BLOCK_SIZE: usize = 128;
 const DEFAULT_INDEX_TOPK_BLOCKS: usize = 16;
 const DEFAULT_INDEX_LOCAL_BLOCKS: usize = 1;
-const MAX_ROPE_TABLE_POSITIONS: usize = 131_072;
 const SIGMOID_NORM_MIN: f32 = 1e-20;
 const MOE_MODULE: &str = "block_sparse_moe";
 const MLP_MODULE: &str = "mlp";
@@ -402,56 +401,7 @@ impl NormLayer {
     }
 }
 
-struct MiniMaxM3Rotary {
-    table: RotaryEmbedding,
-    table_len: usize,
-    inv_freq: Tensor,
-    is_gpt_neox: bool,
-}
-
-impl MiniMaxM3Rotary {
-    fn new(
-        theta: f32,
-        rotary_dim: usize,
-        max_position_embeddings: usize,
-        device: &Device,
-        is_gpt_neox: bool,
-        dtype: DType,
-    ) -> Result<Self> {
-        let table_len = max_position_embeddings.clamp(1, MAX_ROPE_TABLE_POSITIONS);
-        let table =
-            RotaryEmbedding::new_partial(theta, rotary_dim, table_len, device, is_gpt_neox, dtype)?;
-        let inv_freq_vals: Vec<f32> = (0..rotary_dim)
-            .step_by(2)
-            .map(|i| 1.0_f32 / theta.powf(i as f32 / rotary_dim as f32))
-            .collect();
-        let half = inv_freq_vals.len();
-        let inv_freq = Tensor::from_vec(inv_freq_vals, (1, half), device)?;
-        Ok(Self {
-            table,
-            table_len,
-            inv_freq,
-            is_gpt_neox,
-        })
-    }
-
-    fn forward(
-        &self,
-        q: &Tensor,
-        k: &Tensor,
-        positions: &Tensor,
-        max_pos: usize,
-    ) -> Result<(Tensor, Tensor)> {
-        if max_pos <= self.table_len {
-            return self.table.forward(q, k, positions);
-        }
-        let pos_f = positions.to_dtype(DType::F32)?.reshape(((), 1))?;
-        let freqs = pos_f.matmul(&self.inv_freq)?;
-        let cos = freqs.cos()?.to_dtype(q.dtype())?;
-        let sin = freqs.sin()?.to_dtype(q.dtype())?;
-        layers::apply_rotary_preselected_qk(q, k, &cos, &sin, self.is_gpt_neox)
-    }
-}
+use crate::minimax_common::{CappedPartialRotary, run_paged_or_eager_sdpa};
 
 struct MiniMaxM3Indexer {
     q_proj: Arc<dyn QuantMethod>,
@@ -460,7 +410,7 @@ struct MiniMaxM3Indexer {
     k_norm: NormLayer,
     params: IndexerParams,
     aux_layer_idx: usize,
-    rotary_emb: Arc<MiniMaxM3Rotary>,
+    rotary_emb: Arc<CappedPartialRotary>,
     eager_keys: Mutex<Option<Tensor>>,
 }
 
@@ -470,7 +420,7 @@ impl MiniMaxM3Indexer {
         aux_layer_idx: usize,
         vb_attn: ShardedVarBuilder,
         vb_norm: ShardedVarBuilder,
-        rotary_emb: Arc<MiniMaxM3Rotary>,
+        rotary_emb: Arc<CappedPartialRotary>,
     ) -> Result<Self> {
         let params = cfg.indexer_params();
         let q = &cfg.quantization_config;
@@ -638,7 +588,7 @@ struct Attention {
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
-    rotary_emb: Arc<MiniMaxM3Rotary>,
+    rotary_emb: Arc<CappedPartialRotary>,
     paged_attn: Option<PagedAttention>,
     sdpa_params: SdpaParams,
     indexer: Option<MiniMaxM3Indexer>,
@@ -651,7 +601,7 @@ impl Attention {
         aux_layer_idx: Option<usize>,
         vb_attn: ShardedVarBuilder,
         vb_norm: ShardedVarBuilder,
-        rotary_emb: Arc<MiniMaxM3Rotary>,
+        rotary_emb: Arc<CappedPartialRotary>,
         paged_attn: Option<PagedAttention>,
         comm: &Arc<inference_quant::Comm>,
     ) -> Result<Self> {
@@ -1091,54 +1041,20 @@ impl Attention {
         }
 
         // Dense attention layer.
-        let y = match &self.paged_attn {
-            Some(paged_attn) => match ctx.paged_layer(layer_idx) {
-                Some(((key_cache, value_cache), input_metadata)) => paged_attn.forward(
-                    &q,
-                    &k,
-                    &v,
-                    attention_mask,
-                    Some(key_cache),
-                    Some(value_cache),
-                    input_metadata,
-                    &self.sdpa_params,
-                    Some(ctx.flash_params()),
-                )?,
-                None => {
-                    let input_metadata = PagedAttentionInputMetadata::dummy(q.device())?;
-                    paged_attn.forward(
-                        &q,
-                        &k,
-                        &v,
-                        attention_mask,
-                        None,
-                        None,
-                        &input_metadata,
-                        &self.sdpa_params,
-                        Some(ctx.flash_params()),
-                    )?
-                }
-            },
-            None => {
-                let (k, v) = kv_cache.append(&k, &v)?;
-                Sdpa.run_attention(
-                    &q,
-                    &k,
-                    &v,
-                    attention_mask,
-                    Some(ctx.flash_params()),
-                    &self.sdpa_params,
-                )?
-            }
-        };
-        let y = if !matches!(attention_mask, AttentionMask::None) {
-            y.transpose(1, 2)?
-                .contiguous()?
-                .reshape((b_sz, seq_len, ()))?
-        } else {
-            y.reshape((b_sz, seq_len, ()))?
-        };
-        self.o_proj.forward(&y)
+        run_paged_or_eager_sdpa(
+            &q,
+            &k,
+            &v,
+            attention_mask,
+            kv_cache,
+            ctx,
+            layer_idx,
+            self.paged_attn.as_ref(),
+            &self.sdpa_params,
+            &*self.o_proj,
+            b_sz,
+            seq_len,
+        )
     }
 
     fn add_residual(&self, uvb: &UnVarBuilder) {
@@ -1366,7 +1282,7 @@ impl Model {
             let device = mapper.device_for(layer_idx, false).unwrap_or(&real_device);
             if let std::collections::hash_map::Entry::Vacant(entry) = ropes.entry(device.location())
             {
-                entry.insert(Arc::new(MiniMaxM3Rotary::new(
+                entry.insert(Arc::new(CappedPartialRotary::new(
                     theta,
                     rotary_dim,
                     text.max_position_embeddings,

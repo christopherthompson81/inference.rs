@@ -3,12 +3,7 @@
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
-use std::{
-    any::Any,
-    hash::{DefaultHasher, Hash, Hasher},
-    ops::Range,
-    sync::Arc,
-};
+use std::{any::Any, sync::Arc};
 
 use image::imageops::FilterType;
 use image::{DynamicImage, Rgb, RgbImage};
@@ -16,61 +11,31 @@ use inference_tensor::{Device, Result, Tensor};
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
+use crate::glm_vision_common::{
+    GlmPreprocessed, GlmPreprocessedClip, active_glm_clips, expand_glm_vision_prompt,
+    interleave_prompt_clips, pack_temporal_video_clips,
+};
+pub use crate::glm_vision_common::{IMAGE_TOKEN, VIDEO_TOKEN};
+pub use crate::media_inputs::vision_common::{OPENAI_CLIP_MEAN, OPENAI_CLIP_STD};
 use crate::media_inputs::{
-    media::{MultimodalPromptLayout, find_image_placeholder_ranges},
     preprocessor_config::PreProcessorConfig,
-    processor::{
-        InnerInputProcessorOutput, InputMetadata, InputProcessorOutput, InputsHost,
-        InputsProcessorValidationError, MediaSequence, ModelInputs, MultimodalInputsProcessor,
-        TextInputs,
+    processor::{InputProcessorOutput, InputsHost, MediaSequence, MultimodalInputsProcessor},
+    vision_common::{
+        cached_or_preprocess, finalize_vision_inputs, normalize_rgb_chw,
+        patchify_spatial_merge_tensor, prepare_media_sequences,
     },
 };
 use crate::model::recurrent_batch_kind_for_input;
-use crate::paged_attention::{
-    PagedAttentionMeta,
-    block_hash::{MultimodalAttentionPolicy, MultimodalKind},
-};
+use crate::paged_attention::{PagedAttentionMeta, block_hash::MultimodalKind};
 
 use super::Glm5NextVlSpecificArgs;
 use super::config::Config;
 
-pub const IMAGE_TOKEN: &str = "<|image|>";
-pub const VIDEO_TOKEN: &str = "<|video|>";
-pub const OPENAI_CLIP_MEAN: [f64; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
-pub const OPENAI_CLIP_STD: [f64; 3] = [0.268_629_54, 0.261_302_58, 0.275_777_11];
 pub const DEFAULT_MIN_IMAGE_TOKENS: usize = 16;
 pub const DEFAULT_MAX_IMAGE_TOKENS: usize = 14_745;
 pub const DEFAULT_MAX_VIDEO_TOKENS: usize = 240_000;
 const VIDEO_CLIP_HASH_TAG: u64 = 0x5649_4445_4f5f_434c;
-
-fn video_clip_hash(frame_hashes: &[u64]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    VIDEO_CLIP_HASH_TAG.hash(&mut hasher);
-    frame_hashes.hash(&mut hasher);
-    hasher.finish()
-}
-
-struct PreprocessedClip {
-    patches: Tensor,
-    grid_thw: (usize, usize, usize),
-    merged_tokens: usize,
-    timestamp_secs: Option<f64>,
-    hash: Option<u64>,
-    kind: MultimodalKind,
-    kind_index: usize,
-}
-
-enum PromptMediaEntry {
-    Image(usize),
-    Video(Range<usize>),
-}
-
-struct Preprocessed {
-    clips: Vec<PreprocessedClip>,
-    entries: Vec<PromptMediaEntry>,
-    image_clip_count: usize,
-    video_clip_count: usize,
-}
+const LABEL: &str = "GLM-5.3-Flash";
 
 pub struct Glm5NextVlInputsProcessor {
     config: Config,
@@ -180,61 +145,6 @@ fn resize_and_pad_frame(
     canvas
 }
 
-fn normalize_frame_chw(frame: &RgbImage, mean: [f64; 3], std: [f64; 3]) -> Vec<f32> {
-    let (w, h) = (frame.width() as usize, frame.height() as usize);
-    let hw = h * w;
-    let mut out = vec![0f32; 3 * hw];
-    for y in 0..h {
-        for x in 0..w {
-            let px = frame.get_pixel(x as u32, y as u32).0;
-            let idx = y * w + x;
-            for c in 0..3 {
-                let v = f64::from(px[c]) / 255.0;
-                out[c * hw + idx] = ((v - mean[c]) / std[c]) as f32;
-            }
-        }
-    }
-    out
-}
-
-/// Packs `t_size` normalized CHW frames of size `(h, w)` into `(gh * gw, 3 * t_size * p * p)`
-/// in `(gh/m, gw/m, m, m, c, t, p, p)` spatial-merge block order.
-fn patchify_temporal_group(
-    frames_chw: &[&[f32]],
-    h: usize,
-    w: usize,
-    patch_size: usize,
-    merge: usize,
-    device: &Device,
-) -> Result<(Tensor, usize, usize)> {
-    let gh = h / patch_size;
-    let gw = w / patch_size;
-    let t_size = frames_chw.len();
-    let hw = h * w;
-    let patch_dim = 3 * t_size * patch_size * patch_size;
-    let mut out = Vec::with_capacity(gh * gw * patch_dim);
-    for hb in 0..(gh / merge) {
-        for wb in 0..(gw / merge) {
-            for mh in 0..merge {
-                for mw in 0..merge {
-                    let pr = hb * merge + mh;
-                    let pc = wb * merge + mw;
-                    for c in 0..3 {
-                        for frame in frames_chw {
-                            for py in 0..patch_size {
-                                let y = pr * patch_size + py;
-                                let row = c * hw + y * w + pc * patch_size;
-                                out.extend_from_slice(&frame[row..row + patch_size]);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok((Tensor::from_vec(out, (gh * gw, patch_dim), device)?, gh, gw))
-}
-
 impl Glm5NextVlInputsProcessor {
     pub fn new(config: Config) -> Self {
         Self { config }
@@ -245,7 +155,7 @@ impl Glm5NextVlInputsProcessor {
         seq: &mut dyn MediaSequence,
         pre_cfg: &PreProcessorConfig,
         device: &Device,
-    ) -> anyhow::Result<Preprocessed> {
+    ) -> anyhow::Result<GlmPreprocessed> {
         let v = &self.config.vision_config;
         let patch_size = pre_cfg.patch_size.unwrap_or(v.patch_size);
         let merge = pre_cfg.merge_size.unwrap_or(v.spatial_merge_size);
@@ -272,12 +182,13 @@ impl Glm5NextVlInputsProcessor {
                     factor,
                     min_img_toks,
                 );
-                let chw = normalize_frame_chw(&canvas, mean, std);
+                let chw = normalize_rgb_chw(&canvas, mean, std);
                 let group: Vec<&[f32]> = vec![chw.as_slice(); temporal];
-                let (patches, gh, gw) =
-                    patchify_temporal_group(&group, target_h, target_w, patch_size, merge, device)?;
+                let (patches, gh, gw) = patchify_spatial_merge_tensor(
+                    &group, target_h, target_w, patch_size, merge, device,
+                )?;
                 let merged_tokens = (gh / merge) * (gw / merge);
-                img_clips.push(PreprocessedClip {
+                img_clips.push(GlmPreprocessedClip {
                     patches,
                     grid_thw: (1, gh, gw),
                     merged_tokens,
@@ -303,7 +214,7 @@ impl Glm5NextVlInputsProcessor {
                     continue;
                 }
                 let num_frames = video.frames.len();
-                let mut vid_frame_hashes = video_hashes
+                let vid_frame_hashes = video_hashes
                     .get(video_hash_cursor..video_hash_cursor + num_frames)
                     .map(<[u64]>::to_vec);
                 video_hash_cursor = video_hash_cursor.saturating_add(num_frames);
@@ -320,7 +231,7 @@ impl Glm5NextVlInputsProcessor {
                     min_vid_toks,
                     max_vid_toks,
                 )?;
-                let mut frames_chw: Vec<Vec<f32>> = video
+                let frames_chw: Vec<Vec<f32>> = video
                     .frames
                     .iter()
                     .map(|f| {
@@ -333,233 +244,30 @@ impl Glm5NextVlInputsProcessor {
                             factor,
                             min_vid_toks,
                         );
-                        normalize_frame_chw(&canvas, v_mean, v_std)
+                        normalize_rgb_chw(&canvas, v_mean, v_std)
                     })
                     .collect();
-                let pad = (temporal - (frames_chw.len() % temporal)) % temporal;
-                if let Some(last) = frames_chw.last().cloned() {
-                    for _ in 0..pad {
-                        frames_chw.push(last.clone());
-                    }
-                }
-                if let Some(hashes) = vid_frame_hashes.as_mut()
-                    && let Some(&last_hash) = hashes.last()
-                {
-                    for _ in 0..pad {
-                        hashes.push(last_hash);
-                    }
-                }
                 let timestamps = video.timestamps_secs();
-                let mut clips = Vec::with_capacity(frames_chw.len() / temporal);
-                for (c_idx, chunk) in frames_chw.chunks(temporal).enumerate() {
-                    let refs: Vec<&[f32]> = chunk.iter().map(Vec::as_slice).collect();
-                    let (patches, gh, gw) = patchify_temporal_group(
-                        &refs, target_h, target_w, patch_size, merge, device,
-                    )?;
-                    let merged_tokens = (gh / merge) * (gw / merge);
-                    let ts = timestamps
-                        .get(c_idx * temporal)
-                        .copied()
-                        .unwrap_or(c_idx as f64);
-                    let hash = vid_frame_hashes
-                        .as_deref()
-                        .and_then(|hashes| hashes.get(c_idx * temporal..(c_idx + 1) * temporal))
-                        .map(video_clip_hash);
-                    clips.push(PreprocessedClip {
-                        patches,
-                        grid_thw: (1, gh, gw),
-                        merged_tokens,
-                        timestamp_secs: Some(ts),
-                        hash,
-                        kind: MultimodalKind::Video,
-                        kind_index: 0,
-                    });
-                }
-                vid_clips.push(clips);
+                vid_clips.push(pack_temporal_video_clips(
+                    frames_chw,
+                    vid_frame_hashes,
+                    &timestamps,
+                    target_h,
+                    target_w,
+                    patch_size,
+                    merge,
+                    temporal,
+                    VIDEO_CLIP_HASH_TAG,
+                    device,
+                )?);
             }
         }
 
-        let prompt = seq.get_initial_prompt();
-        let img_placeholders = prompt.matches(IMAGE_TOKEN).count();
-        let vid_placeholders = prompt.matches(VIDEO_TOKEN).count();
-        if img_placeholders != img_clips.len() {
-            return Err(InputsProcessorValidationError(format!(
-                "The number of `{IMAGE_TOKEN}` tokens ({img_placeholders}) must match the number of images ({})",
-                img_clips.len()
-            ))
-            .into());
-        }
-        if vid_placeholders != vid_clips.len() {
-            return Err(InputsProcessorValidationError(format!(
-                "The number of `{VIDEO_TOKEN}` tokens ({vid_placeholders}) must match the number of videos ({})",
-                vid_clips.len()
-            ))
-            .into());
-        }
-
-        let mut img_iter = img_clips.into_iter();
-        let mut vid_iter = vid_clips.into_iter();
-        let mut clips = Vec::new();
-        let mut entries = Vec::with_capacity(img_placeholders + vid_placeholders);
-        let mut image_clip_count = 0usize;
-        let mut video_clip_count = 0usize;
-        let mut cursor = 0usize;
-        while cursor < prompt.len() {
-            let next_img = prompt[cursor..].find(IMAGE_TOKEN).map(|o| cursor + o);
-            let next_vid = prompt[cursor..].find(VIDEO_TOKEN).map(|o| cursor + o);
-            match (next_img, next_vid) {
-                (Some(ip), Some(vp)) if ip <= vp => {
-                    let idx = clips.len();
-                    let mut clip = img_iter.next().expect("validated image count");
-                    clip.kind_index = image_clip_count;
-                    image_clip_count += 1;
-                    clips.push(clip);
-                    entries.push(PromptMediaEntry::Image(idx));
-                    cursor = ip + IMAGE_TOKEN.len();
-                }
-                (Some(ip), None) => {
-                    let idx = clips.len();
-                    let mut clip = img_iter.next().expect("validated image count");
-                    clip.kind_index = image_clip_count;
-                    image_clip_count += 1;
-                    clips.push(clip);
-                    entries.push(PromptMediaEntry::Image(idx));
-                    cursor = ip + IMAGE_TOKEN.len();
-                }
-                (_, Some(vp)) => {
-                    let start = clips.len();
-                    for mut clip in vid_iter.next().expect("validated video count") {
-                        clip.kind_index = video_clip_count;
-                        video_clip_count += 1;
-                        clips.push(clip);
-                    }
-                    let end = clips.len();
-                    entries.push(PromptMediaEntry::Video(start..end));
-                    cursor = vp + VIDEO_TOKEN.len();
-                }
-                (None, None) => break,
-            }
-        }
-
-        Ok(Preprocessed {
-            clips,
-            entries,
-            image_clip_count,
-            video_clip_count,
-        })
-    }
-
-    fn cached_or_preprocess(
-        &self,
-        seq: &mut dyn MediaSequence,
-        pre_cfg: &PreProcessorConfig,
-        device: &Device,
-    ) -> anyhow::Result<Arc<Preprocessed>> {
-        if let Some(cached) = seq
-            .multimodal()
-            .cached_media
-            .clone()
-            .and_then(|cached| cached.downcast::<Preprocessed>().ok())
-        {
-            return Ok(cached);
-        }
-        let processed = Arc::new(self.preprocess_sequence(seq, pre_cfg, device)?);
-        seq.multimodal_mut().cached_media = Some(processed.clone());
-        Ok(processed)
-    }
-
-    fn maybe_expand_prompt(
-        &self,
-        tokenizer: &Tokenizer,
-        seq: &mut dyn MediaSequence,
-        processed: &Preprocessed,
-        paged_attn_metadata: Option<&mut PagedAttentionMeta>,
-    ) -> anyhow::Result<()> {
-        if seq.multimodal().has_changed_prompt {
-            return Ok(());
-        }
-        let prompt = seq.get_initial_prompt();
-        let mut expanded = String::with_capacity(prompt.len());
-        let mut cursor = 0usize;
-        for entry in &processed.entries {
-            match entry {
-                PromptMediaEntry::Image(idx) => {
-                    let pos = prompt[cursor..]
-                        .find(IMAGE_TOKEN)
-                        .map(|o| cursor + o)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("GLM-5.3-Flash prompt is missing `{IMAGE_TOKEN}`")
-                        })?;
-                    expanded.push_str(&prompt[cursor..pos]);
-                    expanded.push_str(&IMAGE_TOKEN.repeat(processed.clips[*idx].merged_tokens));
-                    cursor = pos + IMAGE_TOKEN.len();
-                }
-                PromptMediaEntry::Video(range) => {
-                    let pos = prompt[cursor..]
-                        .find(VIDEO_TOKEN)
-                        .map(|o| cursor + o)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("GLM-5.3-Flash prompt is missing `{VIDEO_TOKEN}`")
-                        })?;
-                    expanded.push_str(&prompt[cursor..pos]);
-                    for clip in &processed.clips[range.clone()] {
-                        let ts = clip.timestamp_secs.unwrap_or(0.0);
-                        expanded.push_str(&format!(
-                            "<|begin_of_image|>{}<|end_of_image|>{ts:.1} seconds",
-                            IMAGE_TOKEN.repeat(clip.merged_tokens)
-                        ));
-                    }
-                    cursor = pos + VIDEO_TOKEN.len();
-                }
-            }
-        }
-        expanded.push_str(&prompt[cursor..]);
-
-        let ids = tokenizer
-            .encode_fast(expanded.clone(), false)
-            .map_err(|err| anyhow::anyhow!(err.to_string()))?
-            .get_ids()
-            .to_vec();
-
-        if seq.mm_features().is_empty() && !processed.clips.is_empty() {
-            let mut layout = MultimodalPromptLayout::default();
-            let mut runs =
-                find_image_placeholder_ranges(&ids, self.config.image_token_id).into_iter();
-            let mut run = runs.next();
-            for clip in &processed.clips {
-                let count = clip.merged_tokens;
-                let Some((start, len)) = run else {
-                    anyhow::bail!(
-                        "GLM-5.3-Flash prompt has fewer media tokens than preprocessed clips"
-                    );
-                };
-                if len < count {
-                    anyhow::bail!("GLM-5.3-Flash prompt cuts a clip's {count} media tokens short");
-                }
-                let hash = clip.hash.unwrap_or(clip.kind_index as u64);
-                layout.extend_ranges(
-                    &[(start, count)],
-                    &[hash],
-                    clip.kind,
-                    MultimodalAttentionPolicy::Causal,
-                );
-                run = if len == count {
-                    runs.next()
-                } else {
-                    Some((start + count, len - count))
-                };
-            }
-            seq.set_mm_features(layout.into_features());
-        }
-
-        seq.set_initial_prompt(expanded);
-        seq.set_toks_and_reallocate(ids, paged_attn_metadata);
-        seq.multimodal_mut().has_changed_prompt = true;
-        Ok(())
+        interleave_prompt_clips(seq.get_initial_prompt(), img_clips, vid_clips)
     }
 
     fn select_clips(
-        clips: &[&PreprocessedClip],
+        clips: &[&GlmPreprocessedClip],
     ) -> Result<Option<(Tensor, Glm5NextVlSpecificArgs)>> {
         if clips.is_empty() {
             return Ok(None);
@@ -589,32 +297,29 @@ impl MultimodalInputsProcessor for Glm5NextVlInputsProcessor {
         input_seqs: &mut [&mut dyn MediaSequence],
         device: &Device,
         other_config: Option<Arc<dyn Any>>,
-        mut paged_attn_metadata: Option<&mut PagedAttentionMeta>,
+        paged_attn_metadata: Option<&mut PagedAttentionMeta>,
     ) -> anyhow::Result<()> {
-        let Some(tokenizer) = tokenizer else {
-            anyhow::bail!("GLM-5.3-Flash image processor requires a tokenizer");
-        };
-        if !input_seqs
-            .iter()
-            .any(|seq| seq.has_images() || seq.has_videos())
-        {
-            return Ok(());
-        }
-        let config = other_config.expect("Need a PreProcessorConfig config.");
-        let config: &PreProcessorConfig = config.downcast_ref().expect("Downcast failed.");
-        for seq in input_seqs {
-            if (!seq.has_images() && !seq.has_videos()) || seq.multimodal().has_changed_prompt {
-                continue;
-            }
-            let processed = self.cached_or_preprocess(&mut **seq, config, device)?;
-            self.maybe_expand_prompt(
-                &tokenizer,
-                &mut **seq,
-                &processed,
-                paged_attn_metadata.as_deref_mut(),
-            )?;
-        }
-        Ok(())
+        prepare_media_sequences(
+            input_seqs,
+            tokenizer,
+            other_config,
+            LABEL,
+            true,
+            |tok, seq, config, paged| {
+                let processed =
+                    cached_or_preprocess(seq, |s| self.preprocess_sequence(s, config, device))?;
+                expand_glm_vision_prompt(
+                    tok,
+                    seq,
+                    &processed,
+                    self.config.image_token_id,
+                    LABEL,
+                    |ts| format!("{ts:.1} seconds"),
+                    paged,
+                )
+            },
+            paged_attn_metadata,
+        )
     }
 
     fn process_inputs(
@@ -636,7 +341,7 @@ impl MultimodalInputsProcessor for Glm5NextVlInputsProcessor {
             anyhow::bail!("Vision model must have kv cache.");
         }
         let Some(tokenizer) = tokenizer else {
-            anyhow::bail!("GLM-5.3-Flash image processor requires a tokenizer");
+            anyhow::bail!("{LABEL} image processor requires a tokenizer");
         };
         let config = other_config.expect("Need a PreProcessorConfig config.");
         let config: &PreProcessorConfig = config.downcast_ref().expect("Downcast failed.");
@@ -648,34 +353,19 @@ impl MultimodalInputsProcessor for Glm5NextVlInputsProcessor {
                 .iter_mut()
                 .filter(|seq| seq.has_images() || seq.has_videos())
             {
-                let processed = self.cached_or_preprocess(&mut **seq, config, device)?;
-                self.maybe_expand_prompt(
+                let processed = cached_or_preprocess(&mut **seq, |s| {
+                    self.preprocess_sequence(s, config, device)
+                })?;
+                expand_glm_vision_prompt(
                     &tokenizer,
                     &mut **seq,
                     &processed,
+                    self.config.image_token_id,
+                    LABEL,
+                    |ts| format!("{ts:.1} seconds"),
                     paged_attn_metadata.as_mut(),
                 )?;
-                let active_range = |kind: MultimodalKind, count: usize| -> Range<usize> {
-                    if count == 0 {
-                        0..0
-                    } else if seq.is_chunked_prefill_view() {
-                        seq.active_local_multimodal_item_range(kind, count)
-                            .unwrap_or(0..0)
-                    } else {
-                        seq.count_prefix_cached_mm_items_by_kind(kind)..count
-                    }
-                };
-                let image_range = active_range(MultimodalKind::Image, processed.image_clip_count);
-                let video_range = active_range(MultimodalKind::Video, processed.video_clip_count);
-                let active_clips: Vec<&PreprocessedClip> = processed
-                    .clips
-                    .iter()
-                    .filter(|clip| match clip.kind {
-                        MultimodalKind::Image => image_range.contains(&clip.kind_index),
-                        MultimodalKind::Video => video_range.contains(&clip.kind_index),
-                        _ => false,
-                    })
-                    .collect();
+                let active_clips = active_glm_clips(&**seq, &processed);
                 if let Some((pv, selected)) = Self::select_clips(&active_clips)? {
                     pixel_chunks.push(pv);
                     args.grids.extend(selected.grids);
@@ -684,57 +374,28 @@ impl MultimodalInputsProcessor for Glm5NextVlInputsProcessor {
             }
         }
 
+        if args.clip_hashes.len() != args.grids.len() {
+            args.clip_hashes.clear();
+        }
         let recurrent_batch_kind = recurrent_batch_kind_for_input(
             is_prompt,
             host.staged_batch_width(input_seqs).is_some(),
         );
-        let toks = input_seqs
-            .iter()
-            .map(|seq| seq.get_toks())
-            .collect::<Vec<_>>()
-            .into();
-        let text = TextInputs {
+        finalize_vision_inputs(
+            host,
+            input_seqs,
+            is_prompt,
             device,
+            no_kv_cache,
             last_n_context_len,
             return_raw_logits,
-            paged_attn_metadata: paged_attn_metadata.as_mut(),
-            mapper,
             sliding_window,
-        };
-        let InnerInputProcessorOutput {
-            inputs:
-                InputMetadata {
-                    input,
-                    positions,
-                    context_lens,
-                    position_ids,
-                    paged_attn_meta,
-                    flash_meta,
-                },
-            seq_indices,
-        } = host.step_inputs(toks, input_seqs, text, is_prompt, no_kv_cache)?;
-
-        if args.clip_hashes.len() != args.grids.len() {
-            args.clip_hashes.clear();
-        }
-
-        Ok(InputProcessorOutput {
-            inputs: Box::new(ModelInputs {
-                input_ids: input,
-                seqlen_offsets: positions,
-                context_lens,
-                position_ids,
-                pixel_values: if pixel_chunks.is_empty() {
-                    None
-                } else {
-                    Some(Tensor::cat(&pixel_chunks, 0)?)
-                },
-                model_specific_args: Box::new(args),
-                paged_attn_meta,
-                flash_meta,
-                recurrent_batch_kind,
-            }),
-            seq_indices,
-        })
+            paged_attn_metadata.as_mut(),
+            mapper,
+            &pixel_chunks,
+            args,
+            recurrent_batch_kind,
+            None,
+        )
     }
 }

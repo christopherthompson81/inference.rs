@@ -24,6 +24,7 @@ pub mod hunyuan_v1_moe;
 pub mod jina_v3;
 pub mod loaders;
 pub mod minimax_01;
+mod minimax_common;
 pub mod minimax_m2;
 pub mod minimax_m3;
 pub mod minimax_m3_vl;

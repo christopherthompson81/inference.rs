@@ -2,7 +2,7 @@
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
-use std::{any::Any, ops::Range, sync::Arc};
+use std::{any::Any, sync::Arc};
 
 use image::{DynamicImage, GenericImageView, Rgb, RgbImage, imageops::FilterType};
 use inference_tensor::{Device, Result, Tensor};
@@ -10,15 +10,15 @@ use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
-    media::{build_mm_features_from_ranges, find_image_placeholder_ranges},
     preprocessor_config::{PreProcessorConfig, TransparentBgConfig},
-    processor::{
-        InnerInputProcessorOutput, InputMetadata, InputProcessorOutput, InputsHost,
-        InputsProcessorValidationError, MediaSequence, ModelInputs, MultimodalInputsProcessor,
-        TextInputs,
-    },
+    processor::{InputProcessorOutput, InputsHost, MediaSequence, MultimodalInputsProcessor},
+    vision_common::{cached_or_preprocess, prepare_media_sequences},
 };
-use crate::paged_attention::{PagedAttentionMeta, block_hash::MultimodalKind};
+use crate::moonvit_inputs::{
+    MoonVitClip, MoonVitMediaKind, MoonVitPreprocessed, MoonVitPromptSpec, expand_moonvit_prompt,
+    process_moonvit_inputs,
+};
+use crate::paged_attention::PagedAttentionMeta;
 
 use super::KimiK3VlSpecificArgs;
 use super::config::Config;
@@ -30,18 +30,7 @@ pub const KIMI_K3_SIDE_LIMIT: usize = 512;
 const DEFAULT_MEAN: [f64; 3] = [0.5, 0.5, 0.5];
 const DEFAULT_STD: [f64; 3] = [0.5, 0.5, 0.5];
 const PIXEL_SCALE: f64 = 255.0;
-
-struct PreprocessedClip {
-    patches: Tensor,
-    grid_thw: (usize, usize, usize),
-    merged_tokens: usize,
-    orig_size: (u32, u32),
-    hash: Option<u64>,
-}
-
-struct Preprocessed {
-    clips: Vec<PreprocessedClip>,
-}
+const LABEL: &str = "Kimi-K3";
 
 pub struct KimiK3VlInputsProcessor {
     config: Config,
@@ -203,7 +192,7 @@ impl KimiK3VlInputsProcessor {
         seq: &mut dyn MediaSequence,
         pre_cfg: &PreProcessorConfig,
         device: &Device,
-    ) -> Result<Preprocessed> {
+    ) -> Result<MoonVitPreprocessed> {
         let media_cfg = pre_cfg.media_proc_cfg.as_ref();
         let mean = media_cfg
             .and_then(|c| c.image_mean)
@@ -242,166 +231,37 @@ impl KimiK3VlInputsProcessor {
                 let canvas = resize_and_pad(image, new_hw, pad_hw, bg_cfg, fill_after_resize);
                 let (patches, grid_h, grid_w) = patchify_rgb(&canvas, ps, mean, std, device)?;
                 let merged_tokens = self.config.merged_token_count(grid_h, grid_w);
-                clips.push(PreprocessedClip {
+                clips.push(MoonVitClip {
                     patches,
                     grid_thw: (1, grid_h, grid_w),
                     merged_tokens,
+                    kind: MoonVitMediaKind::Image,
+                    timestamp_secs: None,
                     orig_size: (orig_w, orig_h),
                     hash: image_hashes.get(idx).copied(),
                 });
             }
         }
-        Ok(Preprocessed { clips })
+        Ok(MoonVitPreprocessed { clips })
     }
 
-    fn cached_or_preprocess(
-        &self,
-        seq: &mut dyn MediaSequence,
-        pre_cfg: &PreProcessorConfig,
-        device: &Device,
-    ) -> Result<Arc<Preprocessed>> {
-        if let Some(cached) = seq
-            .multimodal()
-            .cached_media
-            .clone()
-            .and_then(|cached| cached.downcast::<Preprocessed>().ok())
-        {
-            return Ok(cached);
-        }
-        let processed = Arc::new(self.preprocess_sequence(seq, pre_cfg, device)?);
-        seq.multimodal_mut().cached_media = Some(processed.clone());
-        Ok(processed)
-    }
-
-    fn maybe_expand_prompt(
-        &self,
-        tokenizer: &Tokenizer,
-        seq: &mut dyn MediaSequence,
-        processed: &Preprocessed,
-        paged_attn_metadata: Option<&mut PagedAttentionMeta>,
-    ) -> anyhow::Result<()> {
-        if seq.multimodal().has_changed_prompt {
-            return Ok(());
-        }
-        let prompt = seq.get_initial_prompt();
+    fn prompt_spec(&self) -> MoonVitPromptSpec<'_> {
         let placeholder = if self.config.image_placeholder.is_empty() {
             DEFAULT_IMAGE_PLACEHOLDER
         } else {
             self.config.image_placeholder.as_str()
         };
-        let expanded = if prompt.contains(placeholder) {
-            let count = prompt.matches(placeholder).count();
-            if count != processed.clips.len() {
-                return Err(InputsProcessorValidationError(format!(
-                    "The number of `{placeholder}` tokens ({count}) must match the number of images ({})",
-                    processed.clips.len()
-                ))
-                .into());
-            }
-            let mut parts = prompt.split(placeholder);
-            let mut out = parts.next().unwrap_or_default().to_string();
-            for (clip, part) in processed.clips.iter().zip(parts) {
-                let (w, h) = clip.orig_size;
-                out.push_str(&format!(
-                    "<|media_begin|>image {w}x{h}<|media_content|>{}<|media_end|>",
-                    MEDIA_PAD_TOKEN.repeat(clip.merged_tokens)
-                ));
-                out.push_str(part);
-            }
-            out
-        } else {
-            let count = prompt.matches(MEDIA_PAD_TOKEN).count();
-            if count != processed.clips.len() {
-                return Err(InputsProcessorValidationError(format!(
-                    "The number of `{MEDIA_PAD_TOKEN}` tokens ({count}) must match the number of images ({})",
-                    processed.clips.len()
-                ))
-                .into());
-            }
-            let mut parts = prompt.split(MEDIA_PAD_TOKEN);
-            let mut out = parts.next().unwrap_or_default().to_string();
-            for (clip, part) in processed.clips.iter().zip(parts) {
-                out.push_str(&MEDIA_PAD_TOKEN.repeat(clip.merged_tokens));
-                out.push_str(part);
-            }
-            out
-        };
-
-        seq.set_initial_prompt(expanded.clone());
-        let ids = tokenizer
-            .encode_fast(expanded, false)
-            .map_err(|err| anyhow::anyhow!(err.to_string()))?
-            .get_ids()
-            .to_vec();
-
-        if seq.mm_features().is_empty() && !processed.clips.is_empty() {
-            let counts: Vec<usize> = processed.clips.iter().map(|c| c.merged_tokens).collect();
-            let hashes: Vec<u64> = processed
-                .clips
-                .iter()
-                .enumerate()
-                .map(|(i, c)| c.hash.unwrap_or(i as u64))
-                .collect();
-            let mut ranges = Vec::with_capacity(counts.len());
-            let mut runs =
-                find_image_placeholder_ranges(&ids, self.config.media_placeholder_token_id)
-                    .into_iter();
-            let mut run = runs.next();
-            for &count in &counts {
-                let Some((start, len)) = run else {
-                    anyhow::bail!("Kimi-K3 prompt has fewer media tokens than preprocessed clips");
-                };
-                if len < count {
-                    anyhow::bail!("Kimi-K3 prompt cuts a clip's {count} media tokens short");
-                }
-                ranges.push((start, count));
-                run = if len == count {
-                    runs.next()
-                } else {
-                    Some((start + count, len - count))
-                };
-            }
-            seq.set_mm_features(build_mm_features_from_ranges(
-                &ranges,
-                &hashes,
-                MultimodalKind::Image,
-            ));
+        MoonVitPromptSpec {
+            label: LABEL,
+            image_token: MEDIA_PAD_TOKEN,
+            image_placeholder_token_id: self.config.media_placeholder_token_id,
+            video_placeholder: "",
+            fallback_video_placeholder: None,
+            video_wrap_open: "",
+            video_wrap_close: "",
+            enforce_images_before_videos: false,
+            labeled_image_placeholder: Some(placeholder),
         }
-
-        seq.set_toks_and_reallocate(ids, paged_attn_metadata);
-        seq.multimodal_mut().has_changed_prompt = true;
-        Ok(())
-    }
-
-    fn select(
-        processed: &Preprocessed,
-        range: Range<usize>,
-    ) -> Result<Option<(Tensor, KimiK3VlSpecificArgs)>> {
-        if range.start > range.end || range.end > processed.clips.len() {
-            inference_tensor::bail!(
-                "Kimi-K3 media range {range:?} exceeds {} preprocessed clips",
-                processed.clips.len()
-            );
-        }
-        if range.is_empty() {
-            return Ok(None);
-        }
-        let slice = &processed.clips[range];
-        let patch_tensors: Vec<&Tensor> = slice.iter().map(|c| &c.patches).collect();
-        let pixel_values = Tensor::cat(&patch_tensors, 0)?;
-        let grids = slice.iter().map(|c| c.grid_thw).collect();
-        let clip_hashes: Vec<u64> = slice.iter().filter_map(|c| c.hash).collect();
-        Ok(Some((
-            pixel_values,
-            KimiK3VlSpecificArgs {
-                grids,
-                clip_hashes: if clip_hashes.len() == slice.len() {
-                    clip_hashes
-                } else {
-                    Vec::new()
-                },
-            },
-        )))
     }
 }
 
@@ -412,29 +272,25 @@ impl MultimodalInputsProcessor for KimiK3VlInputsProcessor {
         input_seqs: &mut [&mut dyn MediaSequence],
         device: &Device,
         other_config: Option<Arc<dyn Any>>,
-        mut paged_attn_metadata: Option<&mut PagedAttentionMeta>,
+        paged_attn_metadata: Option<&mut PagedAttentionMeta>,
     ) -> anyhow::Result<()> {
-        let Some(tokenizer) = tokenizer else {
-            anyhow::bail!("Kimi-K3 image processor requires a tokenizer");
-        };
-        if !input_seqs.iter().any(|seq| seq.has_images()) {
-            return Ok(());
-        }
-        let config = other_config.expect("Need a PreProcessorConfig config.");
-        let config: &PreProcessorConfig = config.downcast_ref().expect("Downcast failed.");
-        for seq in input_seqs {
-            if !seq.has_images() || seq.multimodal().has_changed_prompt {
-                continue;
-            }
-            let processed = self.cached_or_preprocess(&mut **seq, config, device)?;
-            self.maybe_expand_prompt(
-                &tokenizer,
-                &mut **seq,
-                &processed,
-                paged_attn_metadata.as_deref_mut(),
-            )?;
-        }
-        Ok(())
+        prepare_media_sequences(
+            input_seqs,
+            tokenizer,
+            other_config,
+            LABEL,
+            false,
+            |tok, seq, config, paged| {
+                let processed =
+                    cached_or_preprocess(
+                        seq,
+                        |s| Ok(self.preprocess_sequence(s, config, device)?),
+                    )?;
+                let spec = self.prompt_spec();
+                expand_moonvit_prompt(tok, seq, &processed, &spec, paged)
+            },
+            paged_attn_metadata,
+        )
     }
 
     fn process_inputs(
@@ -449,99 +305,28 @@ impl MultimodalInputsProcessor for KimiK3VlInputsProcessor {
         return_raw_logits: bool,
         sliding_window: Option<usize>,
         other_config: Option<Arc<dyn Any>>,
-        mut paged_attn_metadata: Option<PagedAttentionMeta>,
+        paged_attn_metadata: Option<PagedAttentionMeta>,
         mapper: Option<&dyn DeviceMapper>,
     ) -> anyhow::Result<InputProcessorOutput> {
-        if no_kv_cache {
-            anyhow::bail!("Vision model must have kv cache.");
-        }
-        let Some(tokenizer) = tokenizer else {
-            anyhow::bail!("Kimi-K3 image processor requires a tokenizer");
-        };
-        let config = other_config.expect("Need a PreProcessorConfig config.");
-        let config: &PreProcessorConfig = config.downcast_ref().expect("Downcast failed.");
-
-        let mut pixel_chunks = Vec::new();
-        let mut args = KimiK3VlSpecificArgs::default();
-        if is_prompt {
-            for seq in input_seqs.iter_mut().filter(|seq| seq.has_images()) {
-                let processed = self.cached_or_preprocess(&mut **seq, config, device)?;
-                self.maybe_expand_prompt(
-                    &tokenizer,
-                    &mut **seq,
-                    &processed,
-                    paged_attn_metadata.as_mut(),
-                )?;
-                let clip_count = processed.clips.len();
-                let range = if seq.is_chunked_prefill_view() {
-                    seq.active_local_multimodal_item_range(MultimodalKind::Image, clip_count)
-                        .ok_or_else(|| {
-                            inference_tensor::Error::msg(
-                                "Kimi-K3 media chunk is missing its active clip range",
-                            )
-                        })?
-                } else {
-                    seq.count_prefix_cached_mm_items_by_kind(MultimodalKind::Image)..clip_count
-                };
-                if let Some((pv, selected)) = Self::select(&processed, range)? {
-                    pixel_chunks.push(pv);
-                    args.grids.extend(selected.grids);
-                    args.clip_hashes.extend(selected.clip_hashes);
-                }
-            }
-        }
-
-        let toks = input_seqs
-            .iter()
-            .map(|seq| seq.get_toks())
-            .collect::<Vec<_>>()
-            .into();
-        let text = TextInputs {
+        let spec = self.prompt_spec();
+        process_moonvit_inputs(
+            host,
+            tokenizer,
+            input_seqs,
+            is_prompt,
             device,
+            no_kv_cache,
             last_n_context_len,
             return_raw_logits,
-            paged_attn_metadata: paged_attn_metadata.as_mut(),
-            mapper,
             sliding_window,
-        };
-        let InnerInputProcessorOutput {
-            inputs:
-                InputMetadata {
-                    input,
-                    positions,
-                    context_lens,
-                    position_ids,
-                    paged_attn_meta,
-                    flash_meta,
-                },
-            seq_indices,
-        } = host.step_inputs(toks, input_seqs, text, is_prompt, no_kv_cache)?;
-
-        if args.clip_hashes.len() != args.grids.len() {
-            args.clip_hashes.clear();
-        }
-
-        Ok(InputProcessorOutput {
-            inputs: Box::new(ModelInputs {
-                input_ids: input,
-                seqlen_offsets: positions,
-                context_lens,
-                position_ids,
-                pixel_values: if pixel_chunks.is_empty() {
-                    None
-                } else {
-                    Some(Tensor::cat(&pixel_chunks, 0)?)
-                },
-                model_specific_args: Box::new(args),
-                paged_attn_meta,
-                flash_meta,
-                recurrent_batch_kind: if is_prompt {
-                    crate::gdn::RecurrentBatchKind::Prefill
-                } else {
-                    crate::gdn::RecurrentBatchKind::Decode
-                },
-            }),
-            seq_indices,
-        })
+            other_config,
+            paged_attn_metadata,
+            mapper,
+            LABEL,
+            false,
+            |s, cfg, dev| self.preprocess_sequence(s, cfg, dev),
+            &spec,
+            |grids, clip_hashes| KimiK3VlSpecificArgs { grids, clip_hashes },
+        )
     }
 }
