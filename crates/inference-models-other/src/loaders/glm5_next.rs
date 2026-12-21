@@ -90,9 +90,15 @@ impl NormalModelLoader for Glm5NextLoader {
     }
 }
 
+const PROMOTED: [&str; 3] = [
+    r"^model\.embed_tokens\.weight$",
+    r"^model\.language_model\.embed_tokens\.weight$",
+    r"^lm_head\.(weight|bias)$",
+];
+
 impl IsqModelLoader for Glm5NextLoader {
     fn promoted_isq_predicates(&self, _config: &str) -> Result<Vec<Regex>> {
-        FamilyLoaderSpec::promoted_isq_predicates()
+        isq_regexes(&PROMOTED)
     }
     fn isq_layer_regexes(&self, config: &str) -> Result<Vec<Regex>> {
         let cfg = Config::from_json(config)?;

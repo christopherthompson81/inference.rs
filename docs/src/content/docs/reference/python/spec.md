@@ -667,6 +667,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `MultimodalLoaderType.KIMI_VL` | `'kimi_vl'` |
 | `MultimodalLoaderType.KIMI_K25` | `'kimi_k25'` |
 | `MultimodalLoaderType.GLM5V` | `'glm5v'` |
+| `MultimodalLoaderType.GLM5_NEXT_VL` | `'glm5_next_vl'` |
 
 
 ## `NetworkMode`

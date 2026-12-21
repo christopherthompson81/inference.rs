@@ -36,6 +36,7 @@ mod glm4;
 mod glm4_moe;
 mod glm4_moe_lite;
 mod glm5_next;
+mod glm5_next_vl;
 mod glm5v;
 mod glm_moe_dsa;
 mod gpt_oss;
@@ -89,6 +90,7 @@ pub use glm4::*;
 pub use glm4_moe::*;
 pub use glm4_moe_lite::*;
 pub use glm5_next::*;
+pub use glm5_next_vl::*;
 pub use glm5v::*;
 pub use gpt_oss::*;
 pub use granite::*;
@@ -165,6 +167,7 @@ inference_nn::boxed_loaders!(
 inference_nn::boxed_loaders!(
     MultimodalModelLoader: DeepSeekV4VlLoader,
     DeepseekOcrLoader,
+    Glm5NextVlLoader,
     Glm5vLoader,
     Granite4VisionLoader,
     GraniteSpeechLoader,

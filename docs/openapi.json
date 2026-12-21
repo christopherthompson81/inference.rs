@@ -11510,7 +11510,8 @@
           "paddleocr_vl",
           "kimi_vl",
           "kimi_k25",
-          "glm5v"
+          "glm5v",
+          "glm5_next_vl"
         ]
       },
       "NamedFunctionToolChoice": {

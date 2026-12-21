@@ -1942,9 +1942,17 @@ fn build_glm_moe_dsa(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> 
 
 fn build_glm5_next(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let num_layers = transformer_block_count(metadata)?;
+    let total_blocks = metadata.required_usize("block_count")?;
     let heads = metadata.required_usize("attention.head_count")?;
     let kv_heads = metadata
-        .per_layer_usize("attention.head_count_kv", num_layers)?
+        .per_layer_usize("attention.head_count_kv", total_blocks)
+        .or_else(|err| {
+            if total_blocks != num_layers {
+                metadata.per_layer_usize("attention.head_count_kv", num_layers)
+            } else {
+                Err(err)
+            }
+        })?
         .ok_or_else(|| {
             NormalConfigSynthesisError::new(format!(
                 "GLM-5.3-Flash config requires `{}`",

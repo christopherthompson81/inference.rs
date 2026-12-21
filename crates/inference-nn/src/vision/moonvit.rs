@@ -163,7 +163,7 @@ fn interp_axis_matrix(src_size: usize, dst_size: usize, mode: PosInterpMode) -> 
 }
 
 /// Resamples a `(src_h, src_w, c)` position table to `(dst_h * dst_w, c)` via separable 2D matmuls.
-fn interpolate_2d_pos_emb(
+pub(crate) fn interpolate_2d_pos_emb(
     table: &Tensor,
     dst_h: usize,
     dst_w: usize,

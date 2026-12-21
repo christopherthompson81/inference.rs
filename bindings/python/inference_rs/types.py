@@ -249,6 +249,7 @@ class MultimodalLoaderType(str, Enum):
     KIMI_VL = "kimi_vl"
     KIMI_K25 = "kimi_k25"
     GLM5V = "glm5v"
+    GLM5_NEXT_VL = "glm5_next_vl"
 
 
 class NetworkMode(str, Enum):

@@ -139,6 +139,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `KimiVLForConditionalGeneration` | Kimi-VL | <details><summary><code>moonshotai/Kimi-VL-A3B-Instruct</code> (Instruct), <code>moonshotai/Kimi-VL-A3B-Thinking-2506</code> (Thinking)</summary><code>inference run -m moonshotai/Kimi-VL-A3B-Instruct</code><br><code>inference run -m moonshotai/Kimi-VL-A3B-Thinking-2506</code></details> |
 | `KimiK25ForConditionalGeneration` | Kimi K2.5 | <details><summary><code>moonshotai/Kimi-K2.5</code></summary><code>inference run -m moonshotai/Kimi-K2.5</code></details> |
 | `Glm5vForConditionalGeneration` | GLM-5V | <details><summary><code>baseten/GLM-5.2-Vision-FP8</code></summary><code>inference run -m baseten/GLM-5.2-Vision-FP8</code></details> |
+| `Glm5NextForConditionalGeneration` | GLM-5.3-Flash | <details><summary><code>zai-org/GLM-5.3-Flash</code></summary><code>inference run -m zai-org/GLM-5.3-Flash</code></details> |
 
 ## Image generation
 

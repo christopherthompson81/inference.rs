@@ -11,6 +11,7 @@ pub mod gemma3_config;
 #[cfg(any(test, feature = "models-gemma"))]
 pub mod gemma3n_bindings;
 mod gguf_tokenizer;
+pub mod glm4v_vision_bindings;
 pub mod glm_asr_bindings;
 pub mod granite_multimodal_bindings;
 pub mod hf_convert;

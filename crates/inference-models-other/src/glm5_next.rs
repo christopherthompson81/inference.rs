@@ -439,6 +439,7 @@ pub struct Model {
     hc_mult: usize,
     mtp: Option<MtpHead<StandardMtpBlock<MlaAttention, MoeOrMlp>>>,
     kda_replay: Mutex<Vec<KdaReplay>>,
+    text_prefix: &'static str,
     cache: EitherCache,
     mapper: Box<dyn crate::device_map::DeviceMapper + Send + Sync>,
     device: Device,
@@ -474,11 +475,11 @@ impl Model {
         }
         let family = cfg.family()?;
         let vb_lm = vb.pp("model").pp("language_model");
-        let (vb_m, vb_head) =
+        let (vb_m, vb_head, text_prefix) =
             if contains_tensor_or_weight_source(&vb_lm.pp("embed_tokens"), "weight") {
-                (vb_lm, vb.pp("lm_head"))
+                (vb_lm, vb.pp("lm_head"), "model.language_model")
             } else {
-                (vb.pp("model"), vb.pp("lm_head"))
+                (vb.pp("model"), vb.pp("lm_head"), "model")
             };
         let mapper = normal_loading_metadata.mapper;
         let loading_isq = normal_loading_metadata.loading_isq;
@@ -668,6 +669,7 @@ impl Model {
             hc_mult: cfg.hc_mult,
             mtp,
             kda_replay: Mutex::new(Vec::new()),
+            text_prefix,
             cache: EitherCache::Hybrid(Arc::new(Mutex::new(cache))),
             mapper,
             device: real_device,
@@ -1003,7 +1005,11 @@ fn build_mtp_head(
 impl IsqModel for Model {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
-        let uvb_m = uvb.pp("model");
+        let uvb_m = if self.text_prefix == "model.language_model" {
+            uvb.pp("model").pp("language_model")
+        } else {
+            uvb.pp("model")
+        };
         uvb_m.pp("embed_tokens").add(&self.embed_tokens);
         uvb_m.pp("norm").add(&self.norm);
         if let Some(mtp) = &self.mtp {

@@ -193,7 +193,7 @@ macro_rules! normal_loader_table {
             Glm5Next {
                 cli: "glm5_next",
                 hf: "Glm5NextForConditionalGeneration",
-                model_type: "glm5_next",
+                model_type: "glm5_next" | "glm5_next_text",
                 loader: Glm5NextLoader, feature: "models-other",
             },
             Qwen3Moe { cli: "qwen3moe", hf: "Qwen3MoeForCausalLM", model_type: "qwen3_moe", loader: Qwen3MoELoader, feature: "models-qwen" },
@@ -367,6 +367,12 @@ macro_rules! multimodal_loader_table {
                 cli: "glm5v",
                 hf: "Glm5vForConditionalGeneration",
                 loader: Glm5vLoader,
+                feature: "models-other",
+            },
+            Glm5NextVl {
+                cli: "glm5_next_vl",
+                hf: "Glm5NextForConditionalGeneration",
+                loader: Glm5NextVlLoader,
                 feature: "models-other",
             },
         }

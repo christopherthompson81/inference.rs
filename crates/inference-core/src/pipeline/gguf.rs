@@ -2212,6 +2212,7 @@ mod tests {
             MultimodalLoaderType::Gemma3,
             MultimodalLoaderType::Gemma3n,
             MultimodalLoaderType::Gemma4,
+            MultimodalLoaderType::Glm5NextVl,
             MultimodalLoaderType::Glm5v,
             MultimodalLoaderType::Idefics3,
             MultimodalLoaderType::KimiVl,

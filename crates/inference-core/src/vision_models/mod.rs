@@ -33,6 +33,8 @@ pub(crate) mod gemma3n;
 #[cfg(feature = "models-gemma")]
 pub(crate) mod gemma4;
 #[cfg(feature = "models-other")]
+pub(crate) mod glm5_next_vl;
+#[cfg(feature = "models-other")]
 pub(crate) mod glm5v;
 #[cfg(feature = "models-llama")]
 pub(crate) mod glm_asr;
