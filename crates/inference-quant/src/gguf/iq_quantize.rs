@@ -1397,7 +1397,6 @@ mod tests {
     }
 
     // a 4-bit codebook over uniform values keeps the error near a sixteenth of the range
-    #[test]
     fn rows_round_trip_through_the_dequantizers() {
         let cases = [
             (GgufType::Iq4Nl, 512, 0.08),
@@ -1418,7 +1417,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn an_imatrix_lowers_the_error_where_it_weighs() {
         let cols = 256;
         let x = values(64 * cols, 11);
@@ -1474,7 +1472,6 @@ mod tests {
 
     // uniform values have an rms of 0.58; each type's bound sits a little above what it reaches, fewer bits higher
     // (the trellis types, built for bell-shaped weights, sit above the grid types of their size here)
-    #[test]
     fn low_bit_rows_round_trip_through_the_dequantizers() {
         let bounds = [
             0.27, 0.26, 0.21, 0.18, 0.15, 0.11, 0.08, 0.15, 0.16, 0.15, 0.075, 0.08, 0.28, 0.23,
@@ -1490,7 +1487,6 @@ mod tests {
     }
 
     // a skewed imatrix against an even one: the error it weighs falls
-    #[test]
     fn a_low_bit_imatrix_lowers_the_error_where_it_weighs() {
         let cols = 256;
         let x = values(64 * cols, 11);
@@ -1519,7 +1515,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn the_imatrix_types_refuse_to_quantize_without_one() {
         let x = values(256, 5);
         for ty in LOW_BIT {
@@ -1531,7 +1526,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn a_zero_row_stays_zero() {
         let x = vec![0f32; 256];
         let imatrix = vec![1.0f32; 256];
@@ -1554,10 +1548,57 @@ mod tests {
         }
     }
 
-    #[test]
     fn every_raw_block_type_can_be_quantized() {
         for ty in GgufType::RAW_BLOCKS {
             assert!(can_quantize(ty), "{ty:?} cannot be quantized");
         }
+    }
+
+    // One test process so every check shares the OnceLock lattice and trellis tables.
+    #[test]
+    fn iq_quantize_checks() {
+        let cases: [(&str, fn()); 7] = [
+            (
+                "rows_round_trip_through_the_dequantizers",
+                rows_round_trip_through_the_dequantizers,
+            ),
+            (
+                "an_imatrix_lowers_the_error_where_it_weighs",
+                an_imatrix_lowers_the_error_where_it_weighs,
+            ),
+            (
+                "low_bit_rows_round_trip_through_the_dequantizers",
+                low_bit_rows_round_trip_through_the_dequantizers,
+            ),
+            (
+                "a_low_bit_imatrix_lowers_the_error_where_it_weighs",
+                a_low_bit_imatrix_lowers_the_error_where_it_weighs,
+            ),
+            (
+                "the_imatrix_types_refuse_to_quantize_without_one",
+                the_imatrix_types_refuse_to_quantize_without_one,
+            ),
+            ("a_zero_row_stays_zero", a_zero_row_stays_zero),
+            (
+                "every_raw_block_type_can_be_quantized",
+                every_raw_block_type_can_be_quantized,
+            ),
+        ];
+        let mut failed = Vec::new();
+        for (name, run) in cases {
+            if let Err(payload) = std::panic::catch_unwind(run) {
+                let msg = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("panicked");
+                failed.push(format!("{name}: {msg}"));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "iq_quantize failures:\n{}",
+            failed.join("\n")
+        );
     }
 }

@@ -4,8 +4,8 @@
 //! the methods the CPU does not load, a decode written here).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex};
 
 use float8::F8E4M3;
 use inference_quant::{
@@ -549,8 +549,28 @@ fn checkpoints() -> Result<Vec<(String, Checkpoint, f32)>> {
     ])
 }
 
-fn product(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
-    x.broadcast_matmul(&weight.to_dtype(DType::F32)?.t()?)
+use super::{Cache, DeviceKey, cached, new_cache};
+
+type OutcomeCache<K, V> = Cache<K, std::result::Result<V, String>>;
+type LayerOutcomeCache = OutcomeCache<DeviceKey, Arc<dyn QuantMethod>>;
+type DecodedExperts = Arc<Vec<(Tensor, Vec<f32>)>>;
+
+fn cached_outcome<K: Eq + std::hash::Hash, V: Clone>(
+    cache: &Mutex<HashMap<K, std::result::Result<V, String>>>,
+    key: K,
+    build: impl FnOnce() -> Result<V>,
+) -> Result<V> {
+    if let Some(res) = cache.lock().expect("cache lock").get(&key) {
+        return res.clone().map_err(inference_tensor::Error::Msg);
+    }
+    let outcome = build().map_err(|e| e.to_string());
+    let stored = cache
+        .lock()
+        .expect("cache lock")
+        .entry(key)
+        .or_insert(outcome)
+        .clone();
+    stored.map_err(inference_tensor::Error::Msg)
 }
 
 fn checkpoint_cases() -> Vec<Case> {
@@ -559,22 +579,41 @@ fn checkpoint_cases() -> Vec<Case> {
         checkpoints().unwrap_or_else(|e| panic!("writing checkpoints: {e}"))
     {
         let checkpoint = Arc::new(checkpoint);
+        let ref_dense_t: Cache<(), Tensor> = new_cache();
+        let ref_layer: Cache<(), Arc<dyn QuantMethod>> = new_cache();
+        let dev_layers: Cache<DeviceKey, Arc<dyn QuantMethod>> = new_cache();
         for rows in ROWS {
-            let checkpoint = checkpoint.clone();
+            let (checkpoint, ref_dense_t, ref_layer, dev_layers) = (
+                checkpoint.clone(),
+                ref_dense_t.clone(),
+                ref_layer.clone(),
+                dev_layers.clone(),
+            );
             cases.push(
                 Case::new(format!("{name}_{rows}_rows"), move |i| {
                     let x = i.x(&[1, rows, COLS], ACTIVATION_SEED)?;
                     if i.is_reference() && checkpoint.rounds_activations {
-                        return load(&checkpoint, &Device::Cpu, DType::F32)?.forward(&x);
+                        let q = cached(&ref_layer, (), || {
+                            load(&checkpoint, &Device::Cpu, DType::F32)
+                        })?;
+                        return q.forward(&x);
                     }
                     if i.is_reference() {
-                        let dense = match &checkpoint.reference {
-                            Some(reference) => reference()?,
-                            None => load(&checkpoint, &Device::Cpu, DType::F32)?.dequantize_w()?,
-                        };
-                        return product(&x, &dense);
+                        let weight_t = cached(&ref_dense_t, (), || {
+                            let dense = match &checkpoint.reference {
+                                Some(reference) => reference()?,
+                                None => {
+                                    load(&checkpoint, &Device::Cpu, DType::F32)?.dequantize_w()?
+                                }
+                            };
+                            dense.to_dtype(DType::F32)?.t()
+                        })?;
+                        return x.broadcast_matmul(&weight_t);
                     }
-                    load(&checkpoint, i.device(), i.dtype())?.forward(&x)
+                    let q = cached(&dev_layers, (i.device().location(), i.dtype()), || {
+                        load(&checkpoint, i.device(), i.dtype())
+                    })?;
+                    q.forward(&x)
                 })
                 .with_tolerance(tolerance),
             );
@@ -586,11 +625,6 @@ fn checkpoint_cases() -> Vec<Case> {
 fn isq_layer(i: &Inputs, ty: IsqType) -> Result<Arc<dyn QuantMethod>> {
     let weight = i.tensor(dense_weight(), &[OUT, COLS])?;
     isq(unquantized(weight)?, ty, i.device())
-}
-
-// the weight rounded to the dtype under test, as the device quantizes it
-fn isq_reference(i: &Inputs, x: &Tensor, ty: IsqType) -> Result<Tensor> {
-    product(x, &isq_layer(i, ty)?.dequantize_w()?)
 }
 
 fn uqff_round_trip(
@@ -613,25 +647,55 @@ fn isq_cases() -> Vec<Case> {
     let mut cases = Vec::new();
     for ty in ISQ_TYPES {
         let name = format!("{ty:?}").to_lowercase();
+        let ref_weight_t: Cache<DType, Tensor> = new_cache();
+        let dev_isq: LayerOutcomeCache = new_cache();
+        let dev_uqff: LayerOutcomeCache = new_cache();
+        let hqq = matches!(ty, IsqType::HQQ4 | IsqType::HQQ8);
         for rows in ROWS {
+            let (ref_isq, dev_isq_c) = (ref_weight_t.clone(), dev_isq.clone());
             cases.push(
                 Case::new(format!("isq_{name}_{rows}_rows"), move |i| {
                     let x = i.x(&[1, rows, COLS], ACTIVATION_SEED)?;
                     if i.is_reference() {
-                        return isq_reference(i, &x, ty);
+                        let weight_t = cached(&ref_isq, i.round_dtype(), || {
+                            isq_layer(i, ty)?.dequantize_w()?.to_dtype(DType::F32)?.t()
+                        })?;
+                        return x.broadcast_matmul(&weight_t);
                     }
-                    isq_layer(i, ty)?.forward(&x)
+                    // HQQ quantizes on device, so Vulkan's dispatch trace includes apply_isq per case.
+                    let q = if hqq && i.device().is_vulkan() {
+                        isq_layer(i, ty)?
+                    } else {
+                        cached_outcome(&dev_isq_c, (i.device().location(), i.dtype()), || {
+                            isq_layer(i, ty)
+                        })?
+                    };
+                    q.forward(&x)
                 })
                 .with_tolerance(QUANTIZED_TOLERANCE),
             );
+            let (ref_uqff, dev_isq_u, dev_uqff_c) =
+                (ref_weight_t.clone(), dev_isq.clone(), dev_uqff.clone());
             cases.push(
                 Case::new(format!("uqff_{name}_{rows}_rows"), move |i| {
                     let x = i.x(&[1, rows, COLS], ACTIVATION_SEED)?;
                     if i.is_reference() {
-                        return isq_reference(i, &x, ty);
+                        let weight_t = cached(&ref_uqff, i.round_dtype(), || {
+                            isq_layer(i, ty)?.dequantize_w()?.to_dtype(DType::F32)?.t()
+                        })?;
+                        return x.broadcast_matmul(&weight_t);
                     }
-                    let layer = isq_layer(i, ty)?;
-                    uqff_round_trip(&layer, ty, i.device())?.forward(&x)
+                    let key = (i.device().location(), i.dtype());
+                    let q = if hqq && i.device().is_vulkan() {
+                        let layer = isq_layer(i, ty)?;
+                        uqff_round_trip(&layer, ty, i.device())?
+                    } else {
+                        cached_outcome(&dev_uqff_c, key, || {
+                            let layer = cached_outcome(&dev_isq_u, key, || isq_layer(i, ty))?;
+                            uqff_round_trip(&layer, ty, i.device())
+                        })?
+                    };
+                    q.forward(&x)
                 })
                 .with_tolerance(QUANTIZED_TOLERANCE),
             );
@@ -699,47 +763,78 @@ fn gptoss_expert_cases() -> Vec<Case> {
         ]))
         .unwrap_or_else(|e| panic!("writing the expert stack: {e}")),
     );
+    let decoded: Cache<(), DecodedExperts> = new_cache();
+    let loaded: Cache<DeviceKey, Arc<dyn QuantMethod>> = new_cache();
     ROWS.into_iter()
         .map(|rows| {
-            let (blocks, scale_bytes, bias, file) = (
+            let (blocks, scale_bytes, bias, file, decoded, loaded) = (
                 blocks.clone(),
                 scale_bytes.clone(),
                 bias.clone(),
                 file.clone(),
+                decoded.clone(),
+                loaded.clone(),
             );
             Case::new(format!("gptoss_mxfp4_experts_{rows}_rows"), move |i| {
                 let x = i.x(&[rows, COLS], ACTIVATION_SEED)?;
                 let routes = gptoss_expert_routes(rows);
                 if i.is_reference() {
-                    let mut out = Vec::with_capacity(rows * GPTOSS_TOP_K * OUT);
-                    for (slot, &expert) in routes.iter().enumerate() {
-                        let expert = expert as usize;
-                        let weight =
-                            host(decode_mxfp4(&blocks, &scale_bytes, expert), &[OUT, COLS])?;
-                        let b = host(bias[expert * OUT..(expert + 1) * OUT].to_vec(), &[OUT])?;
-                        let row = x.narrow(0, slot / GPTOSS_TOP_K, 1)?;
-                        out.push(product(&row, &weight)?.squeeze(0)?.add(&b)?);
+                    let experts = cached(&decoded, (), || {
+                        let mut list = Vec::with_capacity(GPTOSS_EXPERTS);
+                        for expert in 0..GPTOSS_EXPERTS {
+                            let w_t =
+                                host(decode_mxfp4(&blocks, &scale_bytes, expert), &[OUT, COLS])?
+                                    .t()?;
+                            let b = bias[expert * OUT..(expert + 1) * OUT].to_vec();
+                            list.push((w_t, b));
+                        }
+                        Ok(Arc::new(list))
+                    })?;
+                    let mut out = vec![0f32; rows * GPTOSS_TOP_K * OUT];
+                    for (expert, (w_t, b)) in experts.iter().enumerate() {
+                        let slots: Vec<usize> = routes
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(slot, &e)| (e as usize == expert).then_some(slot))
+                            .collect();
+                        if slots.is_empty() {
+                            continue;
+                        }
+                        let row_ids: Vec<u32> = slots
+                            .iter()
+                            .map(|&slot| u32::try_from(slot / GPTOSS_TOP_K).expect("a row"))
+                            .collect();
+                        let idx = Tensor::from_vec(row_ids, slots.len(), &Device::Cpu)?;
+                        let y = x.index_select(&idx, 0)?.matmul(w_t)?.to_vec2::<f32>()?;
+                        for (slot, row) in slots.into_iter().zip(y) {
+                            let dst = &mut out[slot * OUT..(slot + 1) * OUT];
+                            for ((d, v), &bv) in dst.iter_mut().zip(row).zip(b) {
+                                *d = v + bv;
+                            }
+                        }
                     }
-                    return Tensor::stack(&out, 0)?.reshape((rows, GPTOSS_TOP_K, OUT));
+                    return Tensor::from_vec(out, (rows, GPTOSS_TOP_K, OUT), &Device::Cpu);
                 }
-                // SAFETY: the file is ours and stays unchanged while mapped
-                let vb = unsafe {
-                    ShardedSafeTensors::sharded(
-                        &[file.path()],
-                        i.dtype(),
-                        i.device(),
-                        None,
-                        Arc::new(|_| true),
-                    )?
-                };
-                let layer = MXFP4Layer::packed_gptoss_linear(
-                    GPTOSS_EXPERTS,
-                    COLS,
-                    OUT,
-                    true,
-                    "proj",
-                    vb.pp(PREFIX),
-                )?;
+                let layer = cached(&loaded, (i.device().location(), i.dtype()), || {
+                    // SAFETY: the file is ours and stays unchanged while mapped
+                    let vb = unsafe {
+                        ShardedSafeTensors::sharded(
+                            &[file.path()],
+                            i.dtype(),
+                            i.device(),
+                            None,
+                            Arc::new(|_| true),
+                        )?
+                    };
+                    MXFP4Layer::packed_gptoss_linear(
+                        GPTOSS_EXPERTS,
+                        COLS,
+                        OUT,
+                        true,
+                        "proj",
+                        vb.pp(PREFIX),
+                    )
+                })?;
                 let ids = Tensor::from_vec(routes, (rows, GPTOSS_TOP_K), i.device())?;
                 layer.gather_forward(&x.unsqueeze(1)?, &ids)
             })
@@ -750,27 +845,30 @@ fn gptoss_expert_cases() -> Vec<Case> {
 
 fn pth_cases() -> Vec<Case> {
     let raw = host(spread(OUT * COLS, WEIGHT_SEED), &[OUT, COLS]).expect("pth weight");
+    let raw_t = raw.t().expect("pth weight transpose");
     let file = Arc::new(NamedTempFile::new().expect("temp pth file"));
     {
         let out = std::fs::File::create(file.path()).expect("create pth file");
         inference_tensor::pickle::write_pth(out, &[("weight", &raw)]).expect("write pth");
     }
+    let loaded: Cache<DeviceKey, Tensor> = new_cache();
     ROWS.into_iter()
         .map(|rows| {
-            let file = Arc::clone(&file);
-            let raw = raw.clone();
+            let (file, raw_t, loaded) = (Arc::clone(&file), raw_t.clone(), loaded.clone());
             Case::new(format!("pth_f32_{rows}_rows"), move |i| {
                 let x = i.x(&[rows, COLS], ACTIVATION_SEED)?;
                 if i.is_reference() {
-                    return x.matmul(&raw.t()?);
+                    return x.matmul(&raw_t);
                 }
-                let pth = inference_tensor::pickle::PthTensors::new(file.path(), None)?;
-                let w = pth
-                    .get("weight")?
-                    .ok_or_else(|| inference_tensor::Error::Msg("missing pth weight".into()))?
-                    .to_dtype(i.dtype())?
-                    .to_device(i.device())?;
-                x.matmul(&w.t()?)
+                let w_t = cached(&loaded, (i.device().location(), i.dtype()), || {
+                    let pth = inference_tensor::pickle::PthTensors::new(file.path(), None)?;
+                    pth.get("weight")?
+                        .ok_or_else(|| inference_tensor::Error::Msg("missing pth weight".into()))?
+                        .to_dtype(i.dtype())?
+                        .to_device(i.device())?
+                        .t()
+                })?;
+                x.matmul(&w_t)
             })
         })
         .collect()

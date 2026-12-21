@@ -115,6 +115,8 @@ fn build(
     kmap_size: usize,
     nwant: usize,
 ) -> GridTables {
+    const MAX_NWANT: usize = 3;
+    assert!((1..=MAX_NWANT).contains(&nwant));
     let grid = levels(points, dims)
         .into_iter()
         .map(|l| l.map(|l| 2 * l as i8 + 1))
@@ -127,65 +129,82 @@ fn build(
             .sum::<usize>();
         map[key] = k as i32;
     }
-    // each off-grid point's grid points at its `nwant` smallest distances, nearest first, ties by index
-    let list = |i: usize| {
-        if map[i] >= 0 {
-            return Vec::new();
-        }
-        let pos: [i32; 8] = std::array::from_fn(|k| 2 * ((i >> (bits * k)) & mask) as i32 + 1);
-        let mut dist = grid
-            .iter()
-            .enumerate()
-            .map(|(j, pg)| {
-                let d2 = (0..dims)
-                    .map(|k| (i32::from(pg[k]) - pos[k]).pow(2))
-                    .sum::<i32>();
-                (d2, j as u16)
-            })
-            .collect::<Vec<_>>();
-        dist.sort_unstable();
-        let (mut d2, mut nhave, mut out) = (dist[0].0, 1, Vec::new());
-        for &(dj, j) in &dist {
-            if dj > d2 {
-                if nhave == nwant {
-                    break;
-                }
-                d2 = dj;
-                nhave += 1;
-            }
-            out.push(j);
-        }
-        out
-    };
-    // on threads of its own: the first quantizer to need the tables builds them while the others wait on it, so
-    // they would starve a build on their rayon pool
+    // each off-grid point's grid points at its `nwant` smallest distances, nearest first, ties by index; run on
+    // threads of its own so waiting rayon workers cannot starve the OnceLock build
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let chunk = kmap_size.div_ceil(threads);
-    let lists = std::thread::scope(|scope| {
+    let map_ref = &map;
+    let grid_ref = &grid;
+    let chunks = std::thread::scope(|scope| {
         let handles = (0..kmap_size)
             .step_by(chunk)
             .map(|start| {
                 scope.spawn(move || {
-                    (start..kmap_size.min(start + chunk))
-                        .map(list)
-                        .collect::<Vec<_>>()
+                    let end = kmap_size.min(start + chunk);
+                    let mut packed = Vec::new();
+                    let mut buckets: [Vec<u16>; MAX_NWANT] = std::array::from_fn(|_| Vec::new());
+                    for i in start..end {
+                        if map_ref[i] >= 0 {
+                            continue;
+                        }
+                        let pos: [i32; 8] =
+                            std::array::from_fn(|k| 2 * ((i >> (bits * k)) & mask) as i32 + 1);
+                        let mut best_d = [i32::MAX; MAX_NWANT];
+                        for b in &mut buckets[..nwant] {
+                            b.clear();
+                        }
+                        for (j, pg) in grid_ref.iter().enumerate() {
+                            let mut d2 = 0i32;
+                            for k in 0..dims {
+                                let diff = i32::from(pg[k]) - pos[k];
+                                d2 += diff * diff;
+                            }
+                            if d2 > best_d[nwant - 1] {
+                                continue;
+                            }
+                            let mut slot = 0;
+                            while slot < nwant && d2 > best_d[slot] {
+                                slot += 1;
+                            }
+                            if d2 == best_d[slot] {
+                                buckets[slot].push(j as u16);
+                            } else {
+                                best_d.copy_within(slot..nwant - 1, slot + 1);
+                                best_d[slot] = d2;
+                                buckets[nwant - 1].clear();
+                                buckets[slot..nwant].rotate_right(1);
+                                buckets[slot].push(j as u16);
+                            }
+                        }
+                        let count: usize = buckets[..nwant].iter().map(Vec::len).sum();
+                        packed.push(count as u16);
+                        for b in &buckets[..nwant] {
+                            packed.extend_from_slice(b);
+                        }
+                    }
+                    packed
                 })
             })
             .collect::<Vec<_>>();
         handles
             .into_iter()
-            .flat_map(|h| h.join().expect("a neighbour thread"))
+            .map(|h| h.join().expect("a neighbour thread"))
             .collect::<Vec<_>>()
     });
-    let mut neighbours = Vec::new();
-    for (i, list) in lists.into_iter().enumerate() {
-        if map[i] >= 0 {
+    let total_len: usize = chunks.iter().map(Vec::len).sum();
+    let mut neighbours = Vec::with_capacity(total_len);
+    for c in chunks {
+        neighbours.extend_from_slice(&c);
+    }
+    let mut at = 0usize;
+    for entry in &mut map {
+        if *entry >= 0 {
             continue;
         }
-        map[i] = -(neighbours.len() as i32 + 1);
-        neighbours.push(list.len() as u16);
-        neighbours.extend(list);
+        *entry = -(at as i32 + 1);
+        at += 1 + usize::from(neighbours[at]);
     }
+    debug_assert_eq!(at, neighbours.len());
     GridTables {
         dims,
         bits,

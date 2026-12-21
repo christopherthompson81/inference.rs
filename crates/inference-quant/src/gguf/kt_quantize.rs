@@ -263,29 +263,32 @@ fn finalize_clusters(
     values: &[f32],
     clusters: &[f32],
 ) -> Vec<Vec<u32>> {
+    const MAX_NEIGHBOURS: usize = 32;
+    const PAD_ALIGN: usize = 8;
+    assert!(num_neighbours <= MAX_NEIGHBOURS);
+    assert!(nclusters <= usize::from(u16::MAX));
     let ncodes = values.len() / group;
-    let dist2 = |ip: usize, ic: usize| {
-        let (vp, vc) = (
-            &values[ip * group..][..group],
-            &clusters[ic * group..][..group],
-        );
+    let dist2_slice = |vp: &[f32], vc: &[f32]| {
         (0..group).fold(0f32, |s, k| {
             let d = vp[k] - vc[k];
             fma(d, d, s)
         })
     };
     let nearest = |ip: usize| {
-        let (mut best, mut ibest) = (
-            vec![f32::INFINITY; num_neighbours],
-            vec![usize::MAX; num_neighbours],
-        );
+        let vp = &values[ip * group..][..group];
+        let mut best = [f32::INFINITY; MAX_NEIGHBOURS];
+        let mut ibest = [u16::MAX; MAX_NEIGHBOURS];
+        let last = num_neighbours - 1;
         for ic in 0..nclusters {
-            let d2 = dist2(ip, ic);
-            if let Some(j) = (0..num_neighbours).find(|&j| d2 < best[j]) {
-                best.insert(j, d2);
-                ibest.insert(j, ic);
-                best.pop();
-                ibest.pop();
+            let d2 = dist2_slice(vp, &clusters[ic * group..][..group]);
+            if d2 < best[last] {
+                let j = (0..num_neighbours)
+                    .find(|&j| d2 < best[j])
+                    .expect("d2 < best[last]");
+                best.copy_within(j..last, j + 1);
+                ibest.copy_within(j..last, j + 1);
+                best[j] = d2;
+                ibest[j] = ic as u16;
             }
         }
         ibest
@@ -293,21 +296,37 @@ fn finalize_clusters(
     let which = split_map(ncodes, nearest);
     let mut in_cluster = vec![Vec::new(); nclusters];
     for (ip, near) in which.iter().enumerate() {
-        for &ic in near {
-            in_cluster[ic].push(ip as u32);
+        for &ic in &near[..num_neighbours] {
+            in_cluster[usize::from(ic)].push(ip as u32);
         }
     }
-    for (ic, points) in in_cluster.iter_mut().enumerate() {
-        if !points.is_empty() && points.len().is_multiple_of(8) {
-            continue;
+    let extras = split_map(nclusters, |ic| {
+        let points = &in_cluster[ic];
+        let nadd = PAD_ALIGN * points.len().div_ceil(PAD_ALIGN) - points.len();
+        if nadd == 0 {
+            return Vec::new();
         }
-        let mut extra = (0..ncodes)
-            .filter(|&ip| !which[ip].contains(&ic))
-            .map(|ip| (dist2(ip, ic), ip))
-            .collect::<Vec<_>>();
-        extra.sort_by(|a, b| a.partial_cmp(b).expect("finite distances"));
-        let nadd = 8 * points.len().div_ceil(8) - points.len();
-        points.extend(extra[..nadd].iter().map(|&(_, ip)| ip as u32));
+        let vc = &clusters[ic * group..][..group];
+        let mut top = [(f32::INFINITY, usize::MAX); PAD_ALIGN - 1];
+        let last = nadd - 1;
+        let mut pos = 0;
+        for ip in 0..ncodes {
+            // `points` is strictly ascending because `ip` was pushed in order
+            if pos < points.len() && points[pos] as usize == ip {
+                pos += 1;
+                continue;
+            }
+            let d2 = dist2_slice(&values[ip * group..][..group], vc);
+            if d2 < top[last].0 {
+                let j = (0..nadd).find(|&j| d2 < top[j].0).expect("d2 < top[last]");
+                top.copy_within(j..last, j + 1);
+                top[j] = (d2, ip);
+            }
+        }
+        top[..nadd].iter().map(|&(_, ip)| ip as u32).collect()
+    });
+    for (points, extra) in in_cluster.iter_mut().zip(extras) {
+        points.extend(extra);
     }
     in_cluster
 }

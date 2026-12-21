@@ -57,6 +57,11 @@ impl Inputs<'_> {
         self.dtype
     }
 
+    /// The activation dtype inputs are rounded to (matches `dtype()` off the reference).
+    pub fn round_dtype(&self) -> DType {
+        self.round
+    }
+
     /// These inputs held in `dtype` (still rounded to the dtype under test), for an operand a model keeps in its own
     /// dtype whatever the activations' (a router's F32 weights).
     pub fn held_in(&self, dtype: DType) -> Inputs<'_> {

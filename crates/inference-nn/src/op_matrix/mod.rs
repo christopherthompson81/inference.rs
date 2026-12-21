@@ -3,14 +3,15 @@
 //! its dequantized weight; and each type's gated expert stacks, read from a GGUF as a MoE layer reads them, and
 //! unquantized ones from a checkpoint in the dtype under test, against the routed products of the dequantized stacks.
 
+use std::collections::HashMap;
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use inference_quant::requantize::{Quantizer, quantize_matrix, writable_types};
 use inference_quant::{GgufType, QuantMethod, gguf_linear};
 use inference_tensor::op_matrix::{Case, check_gaps, spread, sweep};
 use inference_tensor::quantized::gguf_file;
-use inference_tensor::{DType, Device, Result, Tensor};
+use inference_tensor::{DType, Device, DeviceLocation, Result, Tensor};
 
 mod attention;
 mod loaders;
@@ -83,6 +84,30 @@ fn type_blocks(ty: GgufType, values: &[f32], rows: usize, cols: usize) -> Result
     quantize_matrix(ty, cols, values, Some(&imatrix), rows, Quantizer::default())
 }
 
+pub(super) type Cache<K, V> = Arc<Mutex<HashMap<K, V>>>;
+pub(super) type DeviceKey = (DeviceLocation, DType);
+
+pub(super) fn new_cache<K, V>() -> Cache<K, V> {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
+pub(super) fn cached<K: Eq + std::hash::Hash, V: Clone>(
+    cache: &Mutex<HashMap<K, V>>,
+    key: K,
+    build: impl FnOnce() -> Result<V>,
+) -> Result<V> {
+    if let Some(v) = cache.lock().expect("cache lock").get(&key) {
+        return Ok(v.clone());
+    }
+    let built = build()?;
+    Ok(cache
+        .lock()
+        .expect("cache lock")
+        .entry(key)
+        .or_insert(built)
+        .clone())
+}
+
 fn quantized_cases() -> Vec<Case> {
     let values = spread(OUT * COLS, WEIGHT_SEED);
     let mut cases = Vec::new();
@@ -91,16 +116,23 @@ fn quantized_cases() -> Vec<Case> {
             Ok(bytes) => Arc::new(bytes),
             Err(e) => panic!("{ty:?} does not quantize: {e}"),
         };
+        let dense_t: Cache<(), Tensor> = new_cache();
+        let layers: Cache<DeviceLocation, Arc<dyn QuantMethod>> = new_cache();
         for rows in ROWS {
-            let bytes = bytes.clone();
+            let (bytes, dense_t, layers) = (bytes.clone(), dense_t.clone(), layers.clone());
             cases.push(
                 Case::new(format!("{ty:?}_{rows}_rows").to_lowercase(), move |i| {
                     let x = i.x(&[1, rows, COLS], ACTIVATION_SEED)?;
                     if i.is_reference() {
-                        let dense = layer(ty, &bytes, &Device::Cpu)?.dequantize_w()?;
-                        return x.broadcast_matmul(&dense.t()?);
+                        let weight_t = cached(&dense_t, (), || {
+                            layer(ty, &bytes, &Device::Cpu)?.dequantize_w()?.t()
+                        })?;
+                        return x.broadcast_matmul(&weight_t);
                     }
-                    layer(ty, &bytes, i.device())?.forward(&x)
+                    let q = cached(&layers, i.device().location(), || {
+                        layer(ty, &bytes, i.device())
+                    })?;
+                    q.forward(&x)
                 })
                 .with_tolerance(QUANTIZED_TOLERANCE),
             );
@@ -235,7 +267,7 @@ fn routes(tokens: usize, i: &inference_tensor::op_matrix::Inputs) -> Result<(Ten
     Ok((ids, weights))
 }
 
-// the routed SwiGLU over the dequantized stacks, in F32
+// the routed SwiGLU over the dequantized stacks, batched per expert in F32
 fn routed_reference(
     dense: &[Tensor],
     x: &Tensor,
@@ -249,28 +281,47 @@ fn routed_reference(
         weights.to_dtype(DType::F32)?.to_vec2::<f32>()?,
     );
     let x = x.reshape((tokens, HIDDEN))?;
-    let mut rows = Vec::with_capacity(tokens);
-    for t in 0..tokens {
-        let xt = x.narrow(0, t, 1)?;
-        let mut sum = Tensor::zeros((1, HIDDEN), DType::F32, &Device::Cpu)?;
-        for k in 0..TOP_K {
-            let e = ids[t][k] as usize;
-            let g = xt.matmul(&gate.get(e)?.t()?)?;
-            let u = xt.matmul(&up.get(e)?.t()?)?;
-            let h = (g.silu()? * u)?;
-            sum = (sum + (h.matmul(&down.get(e)?.t()?)? * f64::from(weights[t][k]))?)?;
+    let mut out = vec![0f32; tokens * HIDDEN];
+    for e in 0..EXPERTS {
+        let mut routed = Vec::new();
+        for (t, (row_ids, row_w)) in ids.iter().zip(&weights).enumerate() {
+            for k in 0..TOP_K {
+                if row_ids[k] as usize == e {
+                    routed.push((t, row_w[k]));
+                }
+            }
         }
-        rows.push(sum);
+        if routed.is_empty() {
+            continue;
+        }
+        let tok_ids: Vec<u32> = routed
+            .iter()
+            .map(|&(t, _)| u32::try_from(t).expect("a token index"))
+            .collect();
+        let idx = Tensor::from_vec(tok_ids, routed.len(), &Device::Cpu)?;
+        let xe = x.index_select(&idx, 0)?;
+        let g = xe.matmul(&gate.get(e)?.t()?)?;
+        let u = xe.matmul(&up.get(e)?.t()?)?;
+        let y = (g.silu()? * u)?
+            .matmul(&down.get(e)?.t()?)?
+            .to_vec2::<f32>()?;
+        for ((t, w), row) in routed.into_iter().zip(y) {
+            let dst = &mut out[t * HIDDEN..(t + 1) * HIDDEN];
+            for (d, v) in dst.iter_mut().zip(row) {
+                *d += v * w;
+            }
+        }
     }
-    Tensor::cat(&rows, 0)?.reshape((1, tokens, HIDDEN))
+    Tensor::from_vec(out, (1, tokens, HIDDEN), &Device::Cpu)
 }
 
 fn expert_cases() -> Vec<Case> {
     let mut cases = Vec::new();
     for ty in writable_types() {
         let file = Arc::new(expert_file(ty).unwrap_or_else(|e| panic!("{ty:?} experts: {e}")));
+        let loaded: Cache<DeviceKey, Arc<MoEExperts>> = new_cache();
         for tokens in TOKENS {
-            let file = file.clone();
+            let (file, loaded) = (file.clone(), loaded.clone());
             cases.push(
                 Case::new(
                     format!("experts_{ty:?}_{tokens}_tokens").to_lowercase(),
@@ -280,8 +331,10 @@ fn expert_cases() -> Vec<Case> {
                         if i.is_reference() {
                             return routed_reference(&file.dense, &x, &ids, &weights);
                         }
-                        experts(file.file.path(), &SHAPE, i.device(), i.dtype())?
-                            .forward(&x, weights, &ids)
+                        let moe = cached(&loaded, (i.device().location(), i.dtype()), || {
+                            experts(file.file.path(), &SHAPE, i.device(), i.dtype()).map(Arc::new)
+                        })?;
+                        moe.forward(&x, weights, &ids)
                     },
                 )
                 .with_tolerance(EXPERT_TOLERANCE),
@@ -353,16 +406,25 @@ fn dense_experts(i: &inference_tensor::op_matrix::Inputs) -> Result<MoEExperts> 
 
 // unquantized experts, as a checkpoint in the model's dtype loads them (each device's grouped kernels for F16 and BF16)
 fn dense_expert_cases() -> Vec<Case> {
+    let ref_stacks: Cache<DType, Arc<Vec<Tensor>>> = new_cache();
+    let loaded: Cache<DeviceKey, Arc<MoEExperts>> = new_cache();
     TOKENS
         .into_iter()
         .map(|tokens| {
+            let (ref_stacks, loaded) = (ref_stacks.clone(), loaded.clone());
             Case::new(format!("experts_dense_{tokens}_tokens"), move |i| {
                 let x = i.x(&[1, tokens, HIDDEN], ACTIVATION_SEED)?;
                 let (ids, weights) = routes(tokens, i)?;
                 if i.is_reference() {
-                    return routed_reference(&dense_stacks(i)?, &x, &ids, &weights);
+                    let stacks = cached(&ref_stacks, i.round_dtype(), || {
+                        dense_stacks(i).map(Arc::new)
+                    })?;
+                    return routed_reference(&stacks, &x, &ids, &weights);
                 }
-                dense_experts(i)?.forward(&x, weights, &ids)
+                let moe = cached(&loaded, (i.device().location(), i.dtype()), || {
+                    dense_experts(i).map(Arc::new)
+                })?;
+                moe.forward(&x, weights, &ids)
             })
         })
         .collect()
