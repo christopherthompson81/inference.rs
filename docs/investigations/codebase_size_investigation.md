@@ -3288,3 +3288,75 @@ fp8 copy (deliberate dtype arms), tiny recurrent-model tests, and six audio inpu
   trait methods' signatures and the `TextInputs` literal).
 - **Quant headers** (Run 52: `gguf_iq_tables.cuh` reaches 56 files, the MMQ headers 35): commits touching them since
   2026-09-18 are 1 and 1-6, against 14-18 for the fattn headers, so no restructuring.
+
+## Run 109 - 2026-12-21 15:19
+
+**Round** (PRs #1517, #1518, #1519, #1520). Baseline taken at `c6cd0c9ed` (`inference-models-other` had grown to
+65,599 LOC and 1,481,197 IR lines, roughly 2x `inference-models-qwen`), post-round measured at `8c830a7d6`.
+
+Commands: `scripts/housekeeping.sh`, `scripts/housekeeping.sh --ir --incremental --crate-time`, and `wc -l` over
+`crates/inference-models-{deepseek,ssm,other}/src/**/*.rs`.
+
+Changes:
+- **#1517** — migrated remaining `#[derive(serde::Deserialize)]` configs (`glm5_next`, `glm5_next_vl`, `glm4v`,
+  `kimi_k3`) to `inference_json::FromJson`. `inference-models-other` IR: `1,481,197 -> 1,437,353` (`-43,844`,
+  `-3.0%`), copies `28,379 -> 27,786` (`-593`), zero `serde_core::de` visitor entries left.
+- **#1518** — split `inference-models-other` into `inference-models-deepseek`, `inference-models-ssm`, and
+  `inference-models-other`, moving shared `DecisionBlock` + `select_markers` to `inference-nn::decision` and
+  dropping 6 unused deps from `models-other` (`drafters`, `inference-audio`, `inference-models-speech`, `itertools`,
+  `unicode-normalization`, `unicode_categories`).
+- **#1519** — extracted shared vision preprocessing and prompt helpers (`vision_common`, `glm_vision_common`,
+  `moonvit_inputs`) and Kimi/MiniMax sibling helpers (`kda_mla_common`, `minimax_common`). Net `-659` LOC (`+1,709 /
+  -2,368` across 18 files); duplication dropped `-952` lines.
+- **#1520** — extracted `crates/inference/tests/integration/tiny_harness.rs` (1,174 lines) across 19 `*_tiny.rs`
+  integration tests (plus `glm5_next_tiny` / `minimax_m3_tiny` text builders shared with their VL siblings) and
+  seeded `decision_tiny.rs` deterministically (`0xD3C1_5101`). Net `-2,398` LOC (`+1,830 / -4,228` across 21 files).
+
+Duplication (`scripts/dup_scan.py`) and unused dependencies (`cargo machete`, clean before and after):
+
+| metric | before (`c6cd0c9ed`) | after (`8c830a7d6`) | delta |
+|---|---:|---:|---:|
+| files / normalized lines | 1,941 / 724,618 | 1,952 / 722,408 | +11 / -2,210 |
+| total duplicated lines | 41,402 | 37,187 | -4,215 (-10.2%) |
+| `inference` | 6,711 | 3,448 | -3,263 (-48.6%) |
+| `inference-models-other` (combined split) | 6,307 | 5,342 (`2,761 + 1,304 + 1,277`) | -965 (-15.3%) |
+| `inference-nn` | 3,997 | 4,010 | +13 |
+
+Split model crate LOC: `inference-models-other` `65,599` -> `inference-models-deepseek` `21,395` (69 files),
+`inference-models-ssm` `27,350` (61 files), `inference-models-other` `15,894` (63 files); combined `64,639`
+(`-960` LOC, largest crate `-58.3%`).
+
+LLVM IR lines (`cargo llvm-lines -p <crate> --lib`):
+
+| crate | before (`c6cd0c9ed`) | after (`8c830a7d6`) |
+|---|---:|---:|
+| `inference-core` | 2,050,009 | 2,050,009 |
+| `inference-nn` | 1,353,536 | 1,358,359 |
+| `inference-quant` | 1,154,891 | 1,154,891 |
+| `inference-api` | 935,217 | 935,217 |
+| `inference-server-core` | 984,397 | 984,397 |
+| `inference-models-llama` | 529,676 | 529,676 |
+| `inference-models-qwen` | 753,653 | 753,653 |
+| `inference-models-gemma` | 512,236 | 512,236 |
+| `inference-models-phi` | 279,451 | 279,451 |
+| `inference-models-deepseek` | (in `other`) | 529,439 |
+| `inference-models-ssm` | (in `other`) | 710,563 |
+| `inference-models-other` | 1,481,197 | 401,971 |
+| `inference-drafters` | 189,881 | 189,881 |
+
+The largest model crate in the serial tail dropped `1,481,197 -> 710,563` (`-52.0%`; `-50.6%` vs post-#1517
+`1,437,353`).
+
+Incremental rebuilds (`check --tests` / nextest `--no-run`, s) and whole-crate compile (`--crate-time`, s):
+- `crates/inference-nn/src/lib.rs`: `7 / 15` -> `7 / 14`
+- `crates/inference-core/src/lib.rs`: `8 / 12` -> `8 / 11`
+- `crates/inference-models-other/src/lib.rs`: `6 / 11` -> `6 / 11`
+- whole-crate compile: `inference-core` `20 -> 21`, `inference-api` `9 -> 9` (the remaining crates in `TIMED_CRATES`
+  do not emit output from `housekeeping.sh`).
+
+Implication: top remaining non-deliberate duplication pairs are `inference-core/src/pipeline/{multimodal,normal}.rs`
+(73 windows), `glm5v`/`kimi_vl` `inputs_processor.rs` (72), `kimi_k3`/`kimi_linear` (63),
+`qwen3_asr`/`vibevoice_asr` `inputs_processor.rs` (48), `inference-quant`/`inference-tensor` `safetensors.rs` (48),
+`deepseek_v32_tiny`/`glm_moe_dsa_tiny` (47), `qwen2vl`/`qwen3_vl` `mod.rs` (46), `responses.rs`/`events.rs` (45),
+and `gpt_oss`/`hunyuan_v1_moe` (38). `cutile/fused_moe{,_fp8}` (111) and `accelerate`/`mkl` (53) remain deliberate
+per-dtype/per-backend arms. `inference-core` (2.05M IR lines) stays the largest IR crate.

@@ -538,3 +538,50 @@ Finding:
 - The merged tests: 27 pass, 236 cases ok. CUDA suite alone: 3177 -> 3128 tests, 44.5 -> 36.5 / 36.2 s.
 
 Implication: since Run 15 (75.9 s), 36 s. The rest of the queue is spread thin (families of 1-3).
+
+## Run 22 - 2026-12-21 15:19
+
+Question: where do full local CI wall time and the slowest tests stand after the December housekeeping round
+(PRs #1517, #1518, #1519, #1520)?
+
+Command: `/usr/bin/time -f "wall %e s" scripts/local_ci.sh --lint --tests --cuda --bindings --size --sweep 2>&1 |
+tee LOG`, then `scripts/housekeeping.sh --slow-tests LOG`, at baseline `c6cd0c9ed` and combined post-round
+`8c830a7d6`. Note: `target/debug/incremental` (72 GiB) was cleared before the `8c830a7d6` run to reclaim disk space
+(139G -> 78G `target/debug`, 61 GiB free on `/`), so its Rust build portion ran with cold incremental caches while
+CUDA/Vulkan fatbins stayed warm.
+
+Finding:
+- Wall time: `557.10 s` (`c6cd0c9ed`, warm incremental) -> `664.82 s` (`8c830a7d6`, cold incremental; default
+  `test --no-run` alone took `3m 36s` vs `2m 02s`, `+94 s`).
+- `default` suite: `3,765` tests, wall `118.400 s` / test time `958.1 s` -> `3,765` tests, wall `298.451 s` / test
+  time `1,987.6 s` (all 3,765 passed; overlapped with cold CUDA test and bundle rebuilds).
+- `cuda` suite: `4,035` tests, wall `283.915 s` / test time `2,938.1 s` -> `4,035` tests, wall `310.059 s` / test
+  time `3,886.3 s` (4,034 passed, 10 slow, 147 skipped; `cpu_extras_matrix_matches_its_gap_list` flaked on
+  `granite_moe f16 off` at `2.7e-3` under load and passed standalone in `13.245 s`; `slow_tests.py` lists `4036`
+  because that failed test appears twice in the log).
+- `alone` suite: `4` tests, wall `3.953 s` / test time `4.0 s` -> `4` tests, wall `4.072 s` / test time `4.1 s`
+  (all 4 passed).
+- Slowest tests (baseline `c6cd0c9ed` -> `8c830a7d6`, s):
+  - default: `model_matrix::speech::cpu_speech_matrix` `84.76 -> 270.28`, `op_matrix::cpu_quantized_op_matrix`
+    `79.12 -> 209.22`, `whisper_tiny::decoding_options_decode_and_repeat` `52.43 -> 173.86`,
+    `model_matrix::extras::cpu_extras_matrix` `54.41 -> 103.55`, `glm4v_tiny::..._match_transformers`
+    `54.42 -> 87.27`, `model_matrix::multimodal::cpu_multimodal_matrix` `42.96 -> 76.93`.
+  - cuda: `model_matrix::speech::cpu_speech_matrix` `206.69 -> 230.71`, `cuda_speech_matrix` `199.21 -> 229.19`,
+    `op_matrix::cpu_quantized_op_matrix` `168.40 -> 156.10`, `cuda_quantized_op_matrix` `124.84 -> 134.96`,
+    `whisper_tiny::decoding_options_decode_and_repeat` `97.90 -> 129.88`, `model_matrix::extras::cuda_extras_matrix`
+    `102.85 -> 92.22`, `glm4v_tiny::..._match_transformers` `59.37 -> 89.97`,
+    `model_matrix::multimodal::cuda_multimodal_matrix` `66.67 -> 74.56`,
+    `glm5_next_vl_tiny::..._image_and_video` `< 25.17 -> 43.22` (outside baseline top 15),
+    `minimax_m3_vl_tiny::..._image_and_video` `25.17 -> 37.08`.
+- Slowest CUDA modules (sum, tests, `8c830a7d6`): `model_matrix::speech` `459.90` (2), `op_matrix` `291.06` (2),
+  `model_matrix::extras` `247.66` (3, includes failure retry line), `whisper_tiny` `194.20` (5), `inkling2_tiny`
+  `193.05` (28), `model_matrix::multimodal` `146.67` (2), `gguf::iq_quantize` `112.12` (7), `glm4v_tiny` `102.58`
+  (3), `kokoro_tiny` `102.37` (6), `model_matrix` `100.10` (2).
+- Flake fix: #1520 seeded `decision_tiny.rs` (`0xD3C1_5101`), removing the intermittent `laya_decision bf16 off`
+  failure in `cuda_embedding_matrix_matches_its_gap_list` (passed 2/2 targeted reruns and in the full CUDA suite).
+
+Implication: since Run 21 (36 s CUDA suite alone), growth in the full CI suite is dominated by the matrix sweeps
+(`model_matrix::speech`, `op_matrix`, `model_matrix::extras`, `model_matrix::multimodal`), `whisper_tiny`, and
+Python `transformers` parity tests (`glm4v_tiny`, `glm5_next_vl_tiny`, `minimax_m3_vl_tiny`). Seeding `granite_moe`
+in `cpu_extras_matrix` and splitting or batching the matrix sweeps and Python reference calls are the next
+test-time levers.
