@@ -56,6 +56,9 @@ layout(push_constant) uniform PushConstants {
     // 1: slots name each sequence's state row, else row = sequence
     uint use_slots;
     float norm_eps;
+    float gate_lower_bound;
+    // 1: gate_lower_bound * sigmoid(exp(a_log) * (f + dt_bias)), else -exp(a_log) * softplus(f + dt_bias)
+    uint use_gate_lower_bound;
 } pc;
 
 const uint MAX_HEAD = 128;
@@ -120,11 +123,17 @@ void main() {
         float q_norm = sqrt(head_sum(qj * qj) + L2_EPS);
         float k_norm = sqrt(head_sum(kj * kj) + L2_EPS);
         float fj = live ? LD(f, f16, pc.f_off + at) + dt_bias : 0.0;
-        float softplus = fj > SOFTPLUS_THRESHOLD ? fj : log(1.0 + exp(fj));
+        float g_decay;
+        if (pc.use_gate_lower_bound != 0u) {
+            g_decay = pc.gate_lower_bound / (1.0 + exp(-rate * fj));
+        } else {
+            float softplus = fj > SOFTPLUS_THRESHOLD ? fj : log(1.0 + exp(fj));
+            g_decay = -rate * softplus;
+        }
         if (live) {
             s_q[j] = qj / q_norm * scale;
             s_k[j] = kj / k_norm;
-            s_w[j] = exp(-rate * softplus);
+            s_w[j] = exp(g_decay);
         }
         barrier();
         float beta = 1.0 / (1.0 + exp(-LD(b, b16, pc.b_off + token * pc.heads + h)));

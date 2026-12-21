@@ -6,7 +6,7 @@ mod mla;
 use std::{collections::HashMap, sync::Arc};
 
 use inference_quant::{QuantMethod, QuantizedConfig, ReplicatedLayer, ShardedVarBuilder};
-use inference_tensor::{DType, Device, DeviceLocation, Result, Tensor};
+use inference_tensor::{DType, Device, DeviceLocation, Module, Result, Tensor};
 
 pub use mla::{MlaAttention, MlaConfig, mla_softmax_scale};
 
@@ -17,7 +17,7 @@ use crate::{
         NormKind, NormNames, StackShape,
     },
     device_map::DeviceMapper,
-    layers::{Activation, Mlp},
+    layers::{Activation, Mlp, RmsNorm},
     moe::{GroupedRouter, GroupedRouterConfig, MoEExperts, MoEExpertsConfig},
     paged_attention::{AttentionImplementation, ModelConfigMetadata, PagedAttention},
     utils::unvarbuilder::UnVarBuilder,
@@ -51,6 +51,9 @@ pub struct MoeSpec {
     pub shared_expert: Option<SharedExpert>,
     pub router: GroupedRouterConfig,
     pub expert_proj_names: crate::moe::ExpertProjNames,
+    /// When set (Kimi-K3 latent MoE), routed experts run in a down-projected latent space while the
+    /// router and shared experts remain at `hidden_size`.
+    pub latent_hidden_size: Option<usize>,
 }
 
 /// The shared expert of a MoE layer and its intermediate size.
@@ -244,6 +247,10 @@ pub struct Moe {
     experts: MoEExperts,
     shared_experts: Option<SharedMlp>,
     gate: MoeGate,
+    routed_down: Option<Arc<dyn QuantMethod>>,
+    routed_norm: Option<RmsNorm>,
+    routed_up: Option<Arc<dyn QuantMethod>>,
+    routed_hidden_size: usize,
 }
 
 impl Moe {
@@ -266,11 +273,12 @@ impl Moe {
             .device_for(layer_idx, false)
             .cloned()
             .unwrap_or(real_device);
+        let routed_hidden_size = spec.latent_hidden_size.unwrap_or(cfg.hidden_size);
 
         let moe_cfg = MoEExpertsConfig {
             num_experts: n_routed_experts,
             num_experts_per_tok: spec.num_experts_per_tok.unwrap(),
-            hidden_size: cfg.hidden_size,
+            hidden_size: routed_hidden_size,
             moe_intermediate_size: spec.moe_intermediate_size,
             expert_proj_names: spec.expert_proj_names,
             gated: true,
@@ -285,6 +293,36 @@ impl Moe {
             &cfg.quantization_config,
             cfg.hidden_act,
         )?;
+
+        let (routed_down, routed_norm, routed_up) = if let Some(latent) = spec.latent_hidden_size {
+            let down = ReplicatedLayer::new(
+                cfg.hidden_size,
+                latent,
+                &cfg.quantization_config,
+                false,
+                mapper.set_device(layer_idx, vb.pp("routed_expert_down_proj"), loading_isq),
+            )?;
+            let norm_vb = vb.pp("routed_expert_norm");
+            let norm = if crate::layers::contains_tensor_or_weight_source(&norm_vb, "weight") {
+                Some(RmsNorm::new(
+                    latent,
+                    cfg.rms_norm_eps,
+                    mapper.set_device(layer_idx, norm_vb, false),
+                )?)
+            } else {
+                None
+            };
+            let up = ReplicatedLayer::new(
+                latent,
+                cfg.hidden_size,
+                &cfg.quantization_config,
+                false,
+                mapper.set_device(layer_idx, vb.pp("routed_expert_up_proj"), loading_isq),
+            )?;
+            (Some(down), norm, Some(up))
+        } else {
+            (None, None, None)
+        };
 
         let shared_vb = || mapper.set_device(layer_idx, vb.pp("shared_experts"), loading_isq);
         let shared_experts = match spec.shared_expert {
@@ -310,17 +348,31 @@ impl Moe {
             experts,
             shared_experts,
             gate,
+            routed_down,
+            routed_norm,
+            routed_up,
+            routed_hidden_size,
         })
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let identity = xs.clone();
-        let (b_size, seq_len, hidden_dim) = xs.dims3()?;
+        let (b_size, seq_len, _hidden_dim) = xs.dims3()?;
 
-        let (topk_idx, topk_weight) = self.gate.forward(xs)?;
+        let (topk_idx, topk_weight) = self.gate.forward(&identity)?;
+        let routed_in = match &self.routed_down {
+            Some(down) => down.forward(&identity)?,
+            None => identity.clone(),
+        };
 
-        let mut y = self.experts.forward(xs, topk_weight, &topk_idx)?;
-        y = y.reshape((b_size, seq_len, hidden_dim))?;
+        let mut y = self.experts.forward(&routed_in, topk_weight, &topk_idx)?;
+        y = y.reshape((b_size, seq_len, self.routed_hidden_size))?;
+        if let Some(norm) = &self.routed_norm {
+            y = norm.forward(&y)?;
+        }
+        if let Some(up) = &self.routed_up {
+            y = up.forward(&y)?;
+        }
 
         if let Some(ref shared_experts) = self.shared_experts {
             y = (y + shared_experts.forward(&identity)?)?;
@@ -355,6 +407,9 @@ impl LayerFfn for MoeOrMlp {
                 &moe.gate.weight,
                 moe.gate.router.e_score_correction_bias(),
             );
+            if let Some(norm) = &moe.routed_norm {
+                uvb.pp("routed_expert_norm").add(norm);
+            }
         }
     }
 }

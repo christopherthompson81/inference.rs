@@ -47,6 +47,8 @@ pub struct MlaConfig {
     pub dsa: Option<DsaConfig>,
     /// Per-layer `"full"` (`true`) vs `"shared"` (`false`) DSA schedule; empty means every layer is full.
     pub dsa_full_layers: Vec<bool>,
+    /// Kimi-K3 sigmoid output gate applied to attention output before `o_proj` (`self_attn.g_proj`).
+    pub output_gate: bool,
     // names the model in load errors
     pub label: &'static str,
 }
@@ -147,6 +149,7 @@ pub struct MlaAttention {
     kv_a_proj_with_mqa: Arc<dyn QuantMethod>,
     kv_a_layernorm: RmsNorm,
     kv_b_proj: MlaKvBProjection,
+    output_gate: Option<Arc<dyn QuantMethod>>,
     o_proj: Arc<dyn QuantMethod>,
     // none for Kimi's MLA, whose rope part of the key carries no positions
     rotary_emb: Option<Arc<DeepSeekV2RotaryEmbedding>>,
@@ -347,7 +350,7 @@ impl LayerAttention for MlaAttention {
                     )?
                 };
                 let attn_out = attn_out.transpose(1, 2)?.reshape((bs, seq_len, ()))?;
-                return self.o_proj.forward(&attn_out);
+                return self.apply_output_gate_and_proj(xs, attn_out);
             }
         }
 
@@ -611,7 +614,7 @@ impl LayerAttention for MlaAttention {
             attn_out.reshape((bs, seq_len, ()))?
         };
 
-        self.o_proj.forward(&attn_out)
+        self.apply_output_gate_and_proj(xs, attn_out)
     }
 
     fn supports_packed_prefill(&self) -> bool {
@@ -645,6 +648,9 @@ impl LayerAttention for MlaAttention {
             uvb.pp("v_b_proj").add(value);
         }
         uvb.pp("o_proj").add(&self.o_proj);
+        if let Some(gate) = &self.output_gate {
+            uvb.pp("g_proj").add(gate);
+        }
         if let Some(DsaLayer::Full { indexer, .. }) = &self.dsa {
             indexer.add_projections(&uvb.pp("indexer"));
         }
@@ -702,6 +708,14 @@ impl FamilyAttention for MlaAttention {
 }
 
 impl MlaAttention {
+    fn apply_output_gate_and_proj(&self, xs: &Tensor, mut attn_out: Tensor) -> Result<Tensor> {
+        if let Some(gate) = &self.output_gate {
+            let g = inference_tensor::nn::ops::sigmoid(&gate.forward(xs)?)?;
+            attn_out = (attn_out * g)?;
+        }
+        self.o_proj.forward(&attn_out)
+    }
+
     /// The layer under `vb`; `rotary_emb` none for an MLA without positions (Kimi's).
     pub fn load(
         ctx: &LayerCtx<'_, MlaConfig>,
@@ -819,6 +833,21 @@ impl MlaAttention {
             ),
         };
 
+        let output_gate = if mla.output_gate
+            && crate::layers::contains_tensor_or_weight_source(&vb.pp("g_proj"), "weight")
+        {
+            Some(ColumnParallelLayer::new(
+                cfg.hidden_size,
+                cfg.num_attention_heads * mla.v_head_dim,
+                &cfg.quantization_config,
+                false,
+                comm,
+                mapper.set_device(layer_idx, vb.pp("g_proj"), loading_isq),
+            )?)
+        } else {
+            None
+        };
+
         let o_proj = RowParallelLayer::new(
             cfg.num_attention_heads * mla.v_head_dim,
             cfg.hidden_size,
@@ -875,6 +904,7 @@ impl MlaAttention {
             kv_a_proj_with_mqa,
             kv_a_layernorm,
             kv_b_proj,
+            output_gate,
             o_proj,
             rotary_emb,
             dsa,

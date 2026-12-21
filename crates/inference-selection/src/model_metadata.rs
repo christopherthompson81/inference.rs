@@ -300,6 +300,14 @@ impl SupportedArch for NormalLoaderType {
                     ),
                 ],
             },
+            Self::KimiK3 => ArchMetadata {
+                families: &["Kimi-K3"],
+                modalities: m,
+                examples: &[
+                    ex!("moonshotai/Kimi-K3"),
+                    ex!("unsloth/Kimi-K3-GGUF", "GGUF"),
+                ],
+            },
             Self::Qrwkv6 => ArchMetadata {
                 families: &["QRWKV6"],
                 modalities: m,

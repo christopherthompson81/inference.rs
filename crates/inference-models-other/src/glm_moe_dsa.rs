@@ -199,6 +199,7 @@ impl GlmMoeDsaConfig {
                     .map(|n| SharedExpert::Sharded(self.moe_intermediate_size * n)),
                 router: self.router_config(),
                 expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
+                latent_hidden_size: None,
             }),
             attn: MlaConfig {
                 q_lora_rank: Some(self.q_lora_rank),
@@ -213,6 +214,7 @@ impl GlmMoeDsaConfig {
                 qk_norm_eps: Some(MLA_QK_NORM_EPS),
                 dsa: Some(self.dsa_config()),
                 dsa_full_layers: self.dsa_full_layers(),
+                output_gate: false,
                 label: "GLM-MoE-DSA",
             },
         }

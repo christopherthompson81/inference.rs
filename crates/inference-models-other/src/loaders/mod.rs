@@ -44,6 +44,7 @@ mod hunyuan_v1_moe;
 mod inkling2;
 mod inkling2_vl;
 mod jamba;
+mod kimi_k3;
 mod kimi_linear;
 mod lfm2;
 mod lfm2_decision;
@@ -90,6 +91,7 @@ pub use hunyuan_v1_moe::*;
 pub use inkling2::*;
 pub use inkling2_vl::*;
 pub use jamba::*;
+pub use kimi_k3::*;
 pub use kimi_linear::*;
 pub use lfm2::*;
 pub use lfm2_decision::*;
@@ -124,6 +126,7 @@ inference_nn::boxed_loaders!(
     ExaoneMoeLoader,
     FalconH1Loader,
     JambaLoader,
+    KimiK3Loader,
     KimiLinearLoader,
     MambaLoader,
     Rwkv6Loader,

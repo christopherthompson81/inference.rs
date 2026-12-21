@@ -254,6 +254,12 @@ impl Checkpoint {
         Ok(bytes)
     }
 
+    fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
+        let tensor = self.tensor(name)?;
+        let raw = self.raw(name)?;
+        Ok(decode(&raw, tensor.dtype))
+    }
+
     fn read_i64(&self, name: &str) -> Result<Vec<i64>> {
         let tensor = self.tensor(name)?;
         anyhow::ensure!(
@@ -669,6 +675,9 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "KimiLinearModel" | "KimiLinearForCausalLM" => {
             Some(Architecture::Deepseek(deepseek::DeepseekFamily::KimiLinear))
         }
+        "KimiK3ForConditionalGeneration" => {
+            Some(Architecture::Deepseek(deepseek::DeepseekFamily::KimiK3))
+        }
         "HunYuanDenseV1ForCausalLM" => Some(Architecture::Deepseek(
             deepseek::DeepseekFamily::HunYuanDense,
         )),
@@ -767,6 +776,7 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         }
         Some("inkling2" | "inkling2_text") => Some(Architecture::Inkling2 { looped: false }),
         Some("deepseek_v4") => Some(Architecture::DeepseekV4),
+        Some("kimi_k3") => Some(Architecture::Deepseek(deepseek::DeepseekFamily::KimiK3)),
         _ => None,
     })
 }

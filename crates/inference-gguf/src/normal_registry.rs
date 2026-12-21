@@ -2,8 +2,8 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 61;
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 54;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 62;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 55;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -61,6 +61,7 @@ pub enum CanonicalGgufArchitecture {
     Arwkv7,
     Rwkv6Qwen2,
     KimiLinear,
+    KimiK3,
 }
 
 impl CanonicalGgufArchitecture {
@@ -120,6 +121,7 @@ impl CanonicalGgufArchitecture {
             Self::Arwkv7 => "arwkv7",
             Self::Rwkv6Qwen2 => "rwkv6qwen2",
             Self::KimiLinear => "kimi-linear",
+            Self::KimiK3 => "kimi-k3",
         }
     }
 }
@@ -189,6 +191,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "arwkv7" => Ok(Self::Arwkv7),
             "rwkv6qwen2" => Ok(Self::Rwkv6Qwen2),
             "kimi-linear" => Ok(Self::KimiLinear),
+            "kimi-k3" => Ok(Self::KimiK3),
             _ => Err(NormalGgufRegistryError::UnknownArchitecture(
                 value.to_string(),
             )),
@@ -600,6 +603,7 @@ const RWKV6_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Rwkv6];
 const ARWKV7_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Arwkv];
 const RWKV6_QWEN2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Qrwkv6];
 const KIMI_LINEAR_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::KimiLinear];
+const KIMI_K3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::KimiK3];
 // the KDA layers' decay LoRA
 const KIMI_LINEAR_TENSORS: &[&str] = &[".ssm_f_a."];
 // both RWKV versions fuse their token-shift mixes into one tensor
@@ -1017,6 +1021,15 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
     GgufSchema {
         architecture: CanonicalGgufArchitecture::KimiLinear,
         compatible_loaders: KIMI_LINEAR_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: KIMI_LINEAR_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    // its MLA layers carry no positions: the pairing is never used
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::KimiK3,
+        compatible_loaders: KIMI_K3_LOADERS,
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: NO_REQUIREMENTS,
         required_tensors: KIMI_LINEAR_TENSORS,
@@ -1472,6 +1485,15 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
     NativeModelAdapter {
         loader: NormalLoaderType::KimiLinear,
         architectures: &[CanonicalGgufArchitecture::KimiLinear],
+        layouts: &[
+            GgufLayout::Direct,
+            GgufLayout::StackedExperts,
+            GgufLayout::PerLayerInventory,
+        ],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::KimiK3,
+        architectures: &[CanonicalGgufArchitecture::KimiK3],
         layouts: &[
             GgufLayout::Direct,
             GgufLayout::StackedExperts,

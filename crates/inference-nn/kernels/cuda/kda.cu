@@ -66,6 +66,8 @@ struct KdaParams {
   void *out;
   int seq_len, heads;
   float norm_eps;
+  float gate_lower_bound;
+  int use_gate_lower_bound;
 };
 
 template <typename T, int N>
@@ -94,10 +96,13 @@ __global__ void __launch_bounds__(N) kda_kernel(const KdaParams p) {
     const float q_norm = sqrtf(kda_head_sum<N>(qj * qj, scratch) + KDA_L2_EPS);
     const float k_norm = sqrtf(kda_head_sum<N>(kj * kj, scratch) + KDA_L2_EPS);
     const float fj = kda_to_float(f[at]) + dt_bias;
-    const float softplus = fj > KDA_SOFTPLUS_THRESHOLD ? fj : log1pf(expf(fj));
+    const float g_decay =
+        p.use_gate_lower_bound
+            ? p.gate_lower_bound / (1.0f + expf(-rate * fj))
+            : -rate * (fj > KDA_SOFTPLUS_THRESHOLD ? fj : log1pf(expf(fj)));
     s_q[j] = qj / q_norm * scale;
     s_k[j] = kj / k_norm;
-    s_w[j] = expf(-rate * softplus);
+    s_w[j] = expf(g_decay);
     __syncthreads();
     const float beta =
         1.0f / (1.0f + expf(-kda_to_float(b[token * p.heads + head])));

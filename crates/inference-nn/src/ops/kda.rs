@@ -29,6 +29,8 @@ pub struct Kda<'a> {
     pub heads: usize,
     pub head_dim: usize,
     pub slots: Option<&'a Tensor>,
+    /// When set, swaps decay to `lb * sigmoid(exp(a_log) * (f + dt_bias))`.
+    pub gate_lower_bound: Option<f32>,
 }
 
 /// KDA over `state` (f32 `(rows, heads, key, value)`, advanced in place): per head q and k L2-normed, q scaled by
@@ -57,6 +59,7 @@ pub fn kda(kda: Kda<'_>, state: &Tensor) -> Result<Tensor> {
             heads: kda.heads,
             head: kda.head_dim,
             norm_eps: kda.norm_eps as f32,
+            gate_lower_bound: kda.gate_lower_bound,
         })?
     {
         return Ok(out);
@@ -92,6 +95,7 @@ pub fn kda(kda: Kda<'_>, state: &Tensor) -> Result<Tensor> {
     let (states, out) = (SharedMut(s.as_mut_ptr()), SharedMut(y.as_mut_ptr()));
     let scale = (n as f32).powf(-0.5);
     let eps = kda.norm_eps as f32;
+    let gate_lower_bound = kda.gate_lower_bound;
     inference_tensor::utils::barrier_pool().execute_chunked(batch * heads, |items| {
         for item in items {
             let (bi, head) = (item / heads, item % heads);
@@ -111,12 +115,17 @@ pub fn kda(kda: Kda<'_>, state: &Tensor) -> Result<Tensor> {
                 let mut kv = vec![0f32; n];
                 for i in 0..n {
                     let x = f[at + i] + dt_bias[c0 + i];
-                    let softplus = if x > SOFTPLUS_THRESHOLD {
-                        x
+                    let g_decay = if let Some(lb) = gate_lower_bound {
+                        lb / (1.0 + (-rate * x).exp())
                     } else {
-                        x.exp().ln_1p()
+                        let softplus = if x > SOFTPLUS_THRESHOLD {
+                            x
+                        } else {
+                            x.exp().ln_1p()
+                        };
+                        -rate * softplus
                     };
-                    let w = (-rate * softplus).exp();
+                    let w = g_decay.exp();
                     let ki = k[at + i] / kn;
                     let row = &mut s[i * n..(i + 1) * n];
                     for (j, sij) in row.iter_mut().enumerate() {

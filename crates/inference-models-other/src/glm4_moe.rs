@@ -113,6 +113,7 @@ impl Glm4MoeConfig {
                 )),
                 router: self.router_config(),
                 expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
+                latent_hidden_size: None,
             }),
             attn: Glm4MoeAttnConfig {
                 num_key_value_heads: self.num_key_value_heads,

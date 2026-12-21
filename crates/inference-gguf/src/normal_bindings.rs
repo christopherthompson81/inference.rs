@@ -48,6 +48,9 @@ pub fn build_normal_bindings(
     if matches!(loader, NormalLoaderType::KimiLinear) {
         return kimi_linear_bindings(archive, architecture);
     }
+    if matches!(loader, NormalLoaderType::KimiK3) {
+        return kimi_k3_bindings(archive, architecture);
+    }
     if matches!(loader, NormalLoaderType::DeepSeekV4) {
         return deepseek4_bindings(archive, architecture);
     }
@@ -707,7 +710,8 @@ fn kimi_linear_bindings(
     archive: &GgufArchive,
     architecture: CanonicalGgufArchitecture,
 ) -> Result<GgufBindingMap> {
-    let kernel = metadata_usize(archive, "kimi-linear.ssm.conv_kernel")?;
+    let kernel_key = format!("{}.ssm.conv_kernel", architecture.as_str());
+    let kernel = metadata_usize(archive, &kernel_key)?;
     let deepseek = build_normal_bindings(archive, &NormalLoaderType::DeepSeekV3, architecture)?;
     let mut bindings: GgufBindingMap = deepseek
         .iter()
@@ -746,6 +750,43 @@ fn kimi_linear_bindings(
             }
         };
         bindings.insert(target, binding);
+    }
+    Ok(bindings)
+}
+
+// Kimi-K3 extends Kimi-Linear with pre-fused cross-layer residual attention scores, a single
+// full-rank KDA gate (`ssm_g`) / MLA output gate (`attn_gate`), and latent MoE projections.
+fn kimi_k3_bindings(
+    archive: &GgufArchive,
+    architecture: CanonicalGgufArchitecture,
+) -> Result<GgufBindingMap> {
+    let mut bindings = kimi_linear_bindings(archive, architecture)?;
+    if archive.tensors().contains_key("output_res_score.weight") {
+        bindings.insert(
+            "model.output_attn_res_score.weight".to_string(),
+            GgufTensorBinding::tensor("output_res_score.weight"),
+        );
+    }
+    for name in archive.tensors().keys() {
+        let Some((layer, role, suffix)) = parse_block_tensor(name) else {
+            continue;
+        };
+        let target = match role {
+            "attn_res_score" => format!("model.layers.{layer}.self_attention_res_score.{suffix}"),
+            "ffn_res_score" => format!("model.layers.{layer}.mlp_res_score.{suffix}"),
+            "ssm_g" | "attn_gate" => format!("model.layers.{layer}.self_attn.g_proj.{suffix}"),
+            "ffn_routed_down" => {
+                format!("model.layers.{layer}.block_sparse_moe.routed_expert_down_proj.{suffix}")
+            }
+            "ffn_routed_up" => {
+                format!("model.layers.{layer}.block_sparse_moe.routed_expert_up_proj.{suffix}")
+            }
+            "ffn_routed_norm" => {
+                format!("model.layers.{layer}.block_sparse_moe.routed_expert_norm.{suffix}")
+            }
+            _ => continue,
+        };
+        bindings.insert(target, GgufTensorBinding::tensor(name));
     }
     Ok(bindings)
 }
