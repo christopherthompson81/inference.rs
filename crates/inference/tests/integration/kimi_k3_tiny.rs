@@ -8,17 +8,15 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use inference::{
-    GgufModelBuilder, Model, ModelDType, PagedAttentionMetaBuilder, PromptInput,
-    PromptLogitsRequest, TextModelBuilder,
-};
-use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
-use inference_quant::requantize::{
-    DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source,
-};
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+use inference::{GgufModelBuilder, ModelDType, PagedAttentionMetaBuilder, TextModelBuilder};
 use inference_tensor::{Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
-use rand_distr::{Distribution, Normal};
+
+use crate::tiny_harness::{
+    assert_decode_close, assert_logprobs_close, convert_hf_to_gguf, greedy_decode, load_hf_cpu,
+    max_abs_diff, near_one as near_one_std, prompt_logprobs, rand_tensor,
+};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
 const TOKENIZER: &str = concat!(
@@ -67,31 +65,8 @@ const CUDA_LOGPROB_TOL: f32 = 5e-3;
 #[cfg(feature = "vulkan")]
 const VULKAN_LOGPROB_TOL: f32 = 2e-2;
 
-fn float_plan() -> RequantizePlan {
-    RequantizePlan {
-        rules: Vec::new(),
-        imatrix: None,
-        quantizer: Quantizer::LlamaCpp,
-        reuse: Vec::new(),
-        only: None,
-        gpu: None,
-        hessians: None,
-        hessian_weights_only: false,
-        gptq_damp: DEFAULT_GPTQ_DAMP,
-        report_hessians: None,
-        checkpoint: None,
-    }
-}
-
-fn rand_tensor(rng: &mut StdRng, shape: &[usize], std_dev: f32) -> anyhow::Result<Tensor> {
-    let normal = Normal::new(0f32, std_dev)?;
-    let count = shape.iter().product::<usize>();
-    let data = (0..count).map(|_| normal.sample(rng)).collect::<Vec<_>>();
-    Ok(Tensor::from_vec(data, shape, &Device::Cpu)?)
-}
-
 fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
-    Ok((rand_tensor(rng, shape, 0.1)? + 1.0)?)
+    near_one_std(rng, shape, 0.1)
 }
 
 fn make_prompt(len: usize, stride: usize, bias: usize) -> Vec<u32> {
@@ -365,137 +340,15 @@ fn build_tiny_kimi_k3(
 }
 
 fn convert_to_gguf(hf_dir: &Path, gguf_dir: &Path) -> anyhow::Result<()> {
-    let source = HfGgufSource::open(
-        hf_dir,
-        &ConvertOptions {
-            outtype: Some(FloatType::F32),
-            tokenizer_pre: Some("kimi-k2".to_string()),
-        },
-    )?;
-    requantize_source(
-        &source,
-        &gguf_dir.join(CONVERTED_GGUF),
-        &float_plan(),
-        |_, _, _| {},
-    )?;
-    Ok(())
+    convert_hf_to_gguf(hf_dir, &gguf_dir.join(CONVERTED_GGUF), "kimi-k2")
 }
 
-async fn load_hf_cpu(dir: &Path, paged: bool) -> anyhow::Result<Model> {
-    let mut b = TextModelBuilder::new(dir.to_string_lossy())
-        .with_dtype(ModelDType::F32)
-        .with_force_cpu();
-    if paged {
-        b = b.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
-    }
-    Ok(b.build().await?)
-}
-
-async fn load_gguf_cpu(gguf_dir: &Path, tok_dir: &Path, paged: bool) -> anyhow::Result<Model> {
-    let mut b = GgufModelBuilder::new(gguf_dir.to_string_lossy(), vec![CONVERTED_GGUF.to_string()])
-        .with_tok_model_id(tok_dir.to_string_lossy())
-        .with_dtype(ModelDType::F32)
-        .with_force_cpu();
-    if paged {
-        b = b.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
-    }
-    Ok(b.build().await?)
-}
-
-async fn prompt_logprobs(model: &Model, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
-    let request = PromptLogitsRequest {
-        reference: None,
-        record_from: None,
-        decode_from: None,
-        model: None,
-        prompt: PromptInput::Tokens(tokens.to_vec()),
-        output: Default::default(),
-        audio: Vec::new(),
-    };
-    Ok(model
-        .prompt_logits(request)
-        .await?
-        .token_logprobs
-        .into_iter()
-        .skip(1)
-        .map(|v| v.unwrap_or(f32::NAN))
-        .collect())
-}
-
-async fn greedy_decode(
-    model: &Model,
-    prompt: &[u32],
-    max_tokens: usize,
-) -> anyhow::Result<Vec<(u32, f32)>> {
-    let request = serde_json::json!({
-        "model": "default",
-        "prompt": prompt,
-        "max_tokens": max_tokens,
-        "temperature": 0.0,
-        "logprobs": 1,
-        "ignore_eos": true,
-    });
-    let response: serde_json::Value = serde_json::from_str(
-        &model
-            .completion_json(request.to_string().as_bytes())
-            .await?,
-    )?;
-    let steps = response["choices"][0]["logprobs"]["content"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("missing logprobs in {response}"))?;
-    Ok(steps
-        .iter()
-        .map(|step| {
-            let top = &step["top_logprobs"][0];
-            (
-                top["token"].as_u64().unwrap_or_default() as u32,
-                top["logprob"].as_f64().unwrap_or_default() as f32,
-            )
-        })
-        .collect())
-}
-
-fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max)
-}
-
-fn assert_logprobs_close(label: &str, a: &[f32], b: &[f32], tol: f32) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        a.len() == b.len(),
-        "{label}: len {} != {}",
-        a.len(),
-        b.len()
-    );
-    let d = max_abs_diff(a, b);
-    anyhow::ensure!(d < tol, "{label}: max diff {d} >= tol {tol}");
-    Ok(())
-}
-
-fn assert_decode_close(
-    label: &str,
-    a: &[(u32, f32)],
-    b: &[(u32, f32)],
-    tol: f32,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        a.len() == b.len(),
-        "{label}: len {} != {}",
-        a.len(),
-        b.len()
-    );
-    for (i, (&(ta, la), &(tb, lb))) in a.iter().zip(b).enumerate() {
-        anyhow::ensure!(ta == tb, "{label} step {i}: token {ta} != {tb}");
-        anyhow::ensure!(
-            (la - lb).abs() < tol,
-            "{label} step {i}: logprob {la} vs {lb} (diff {}, tol {tol})",
-            (la - lb).abs()
-        );
-    }
-    Ok(())
+async fn load_gguf_cpu(
+    gguf_dir: &Path,
+    tok_dir: &Path,
+    paged: bool,
+) -> anyhow::Result<inference::Model> {
+    crate::tiny_harness::load_gguf_cpu(gguf_dir, CONVERTED_GGUF, tok_dir, paged).await
 }
 
 #[tokio::test]

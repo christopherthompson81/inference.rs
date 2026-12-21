@@ -10,16 +10,18 @@ use std::process::Command;
 
 #[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 use inference::PagedAttentionMetaBuilder;
-use inference::{
-    GgufModelBuilder, Model, ModelDType, PromptInput, PromptLogitsRequest, TextModelBuilder,
-};
-use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
-use inference_quant::requantize::{
-    DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source,
-};
-use inference_tensor::{Device, Tensor};
+use inference::{GgufModelBuilder, ModelDType, PromptInput, PromptLogitsRequest, TextModelBuilder};
+use inference_tensor::Tensor;
 use rand::{SeedableRng, rngs::StdRng};
-use rand_distr::{Distribution, Normal};
+
+#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
+use crate::tiny_harness::total_drafts;
+use crate::tiny_harness::{
+    DsaIndexerDims, MlaDims, PackedMoeDims, assert_decode_close, assert_logprobs_close,
+    convert_hf_to_gguf_tempdir, greedy_decode, insert_dense_swiglu_weights,
+    insert_dsa_indexer_weights, insert_mla_weights, insert_packed_moe_weights, near_one,
+    prompt_logprobs, rand_tensor,
+};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
 const TOKENIZER: &str = concat!(
@@ -80,43 +82,17 @@ const MTP_N_PREDICT: usize = 2;
 const SPARSE_PROMPT: [u32; 15] = [11, 57, 203, 4, 98, 140, 33, 77, 19, 64, 222, 5, 180, 91, 42];
 const CROSSING_PROMPT: [u32; 6] = [11, 57, 203, 4, 98, 140];
 
-fn float_plan() -> RequantizePlan {
-    RequantizePlan {
-        rules: Vec::new(),
-        imatrix: None,
-        quantizer: Quantizer::LlamaCpp,
-        reuse: Vec::new(),
-        only: None,
-        gpu: None,
-        hessians: None,
-        hessian_weights_only: false,
-        gptq_damp: DEFAULT_GPTQ_DAMP,
-        report_hessians: None,
-        checkpoint: None,
-    }
-}
-
-fn rand_tensor(rng: &mut StdRng, shape: &[usize], std_dev: f32) -> anyhow::Result<Tensor> {
-    let normal = Normal::new(0f32, std_dev)?;
-    let count = shape.iter().product::<usize>();
-    let data = (0..count).map(|_| normal.sample(rng)).collect::<Vec<_>>();
-    Ok(Tensor::from_vec(data, shape, &Device::Cpu)?)
-}
-
-fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
-    Ok((rand_tensor(rng, shape, 0.1)? + 1.0)?)
-}
-
 fn insert_hc(
     rng: &mut StdRng,
     weights: &mut HashMap<String, Tensor>,
     p: &str,
     kind: &str,
+    weight_std: f32,
 ) -> anyhow::Result<()> {
     let mix_dim = (2 + HC_MULT) * HC_MULT;
     weights.insert(
         format!("{p}.hc_{kind}_fn"),
-        rand_tensor(rng, &[mix_dim, HC_MULT * HIDDEN], WEIGHT_STD)?,
+        rand_tensor(rng, &[mix_dim, HC_MULT * HIDDEN], weight_std)?,
     );
     weights.insert(
         format!("{p}.hc_{kind}_base"),
@@ -126,132 +102,14 @@ fn insert_hc(
     Ok(())
 }
 
-fn insert_mla(
-    rng: &mut StdRng,
-    weights: &mut HashMap<String, Tensor>,
-    p: &str,
-    with_kpool_indexer: bool,
-) -> anyhow::Result<()> {
-    weights.insert(
-        format!("{p}.self_attn.q_a_proj.weight"),
-        rand_tensor(rng, &[Q_LORA, HIDDEN], WEIGHT_STD)?,
-    );
-    weights.insert(
-        format!("{p}.self_attn.q_a_layernorm.weight"),
-        near_one(rng, &[Q_LORA])?,
-    );
-    weights.insert(
-        format!("{p}.self_attn.q_b_proj.weight"),
-        rand_tensor(rng, &[HEADS * (QK_NOPE + QK_ROPE), Q_LORA], WEIGHT_STD)?,
-    );
-    weights.insert(
-        format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
-        rand_tensor(rng, &[KV_LORA + QK_ROPE, HIDDEN], WEIGHT_STD)?,
-    );
-    weights.insert(
-        format!("{p}.self_attn.kv_a_layernorm.weight"),
-        near_one(rng, &[KV_LORA])?,
-    );
-    weights.insert(
-        format!("{p}.self_attn.kv_b_proj.weight"),
-        rand_tensor(rng, &[HEADS * (QK_NOPE + V_HEAD), KV_LORA], WEIGHT_STD)?,
-    );
-    weights.insert(
-        format!("{p}.self_attn.o_proj.weight"),
-        rand_tensor(rng, &[HIDDEN, HEADS * V_HEAD], WEIGHT_STD)?,
-    );
-    if with_kpool_indexer {
-        let idx = format!("{p}.self_attn.indexer");
-        weights.insert(
-            format!("{idx}.wq_b.weight"),
-            rand_tensor(rng, &[INDEX_HEADS * INDEX_HEAD_DIM, Q_LORA], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{idx}.wk.weight"),
-            rand_tensor(rng, &[INDEX_HEAD_DIM, HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{idx}.k_norm.weight"),
-            near_one(rng, &[INDEX_HEAD_DIM])?,
-        );
-        weights.insert(
-            format!("{idx}.k_norm.bias"),
-            rand_tensor(rng, &[INDEX_HEAD_DIM], 0.05)?,
-        );
-        weights.insert(
-            format!("{idx}.weights_proj.weight"),
-            rand_tensor(rng, &[INDEX_HEADS, HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{idx}.index_kpool_compress_gate"),
-            rand_tensor(rng, &[INDEX_HEAD_DIM, HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{idx}.index_kpool_compress_ape"),
-            rand_tensor(rng, &[INDEX_KPOOL, INDEX_HEAD_DIM], 0.2)?,
-        );
-    }
-    Ok(())
-}
-
-fn insert_moe(
-    rng: &mut StdRng,
-    weights: &mut HashMap<String, Tensor>,
-    p: &str,
-) -> anyhow::Result<()> {
-    weights.insert(
-        format!("{p}.mlp.gate.weight"),
-        rand_tensor(rng, &[EXPERTS, HIDDEN], WEIGHT_STD)?,
-    );
-    weights.insert(
-        format!("{p}.mlp.gate.e_score_correction_bias"),
-        rand_tensor(rng, &[EXPERTS], 0.2)?,
-    );
-    weights.insert(
-        format!("{p}.mlp.shared_experts.gate_proj.weight"),
-        rand_tensor(
-            rng,
-            &[MOE_INTERMEDIATE * SHARED_EXPERTS, HIDDEN],
-            WEIGHT_STD,
-        )?,
-    );
-    weights.insert(
-        format!("{p}.mlp.shared_experts.up_proj.weight"),
-        rand_tensor(
-            rng,
-            &[MOE_INTERMEDIATE * SHARED_EXPERTS, HIDDEN],
-            WEIGHT_STD,
-        )?,
-    );
-    weights.insert(
-        format!("{p}.mlp.shared_experts.down_proj.weight"),
-        rand_tensor(
-            rng,
-            &[HIDDEN, MOE_INTERMEDIATE * SHARED_EXPERTS],
-            WEIGHT_STD,
-        )?,
-    );
-    weights.insert(
-        format!("{p}.mlp.experts.gate_up_proj"),
-        rand_tensor(rng, &[EXPERTS, 2 * MOE_INTERMEDIATE, HIDDEN], WEIGHT_STD)?,
-    );
-    weights.insert(
-        format!("{p}.mlp.experts.down_proj"),
-        rand_tensor(rng, &[EXPERTS, HIDDEN, MOE_INTERMEDIATE], WEIGHT_STD)?,
-    );
-    Ok(())
-}
-
-fn build_tiny_glm5_next(with_mtp: bool) -> anyhow::Result<tempfile::TempDir> {
-    let dir = tempfile::tempdir()?;
-    for file in FIXTURE_FILES {
-        std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;
-    }
-    std::fs::copy(TOKENIZER, dir.path().join("tokenizer.json"))?;
-
+pub(crate) fn glm5_next_text_config(
+    vocab: usize,
+    max_pos: usize,
+    with_mtp: bool,
+) -> serde_json::Value {
     let mut text_config = serde_json::json!({
         "model_type": "glm5_next_text",
-        "vocab_size": VOCAB,
+        "vocab_size": vocab,
         "hidden_size": HIDDEN,
         "intermediate_size": INTERMEDIATE,
         "moe_intermediate_size": MOE_INTERMEDIATE,
@@ -270,7 +128,7 @@ fn build_tiny_glm5_next(with_mtp: bool) -> anyhow::Result<tempfile::TempDir> {
         "first_k_dense_replace": FIRST_K_DENSE,
         "swiglu_limit": SWIGLU_LIMIT,
         "hidden_act": "silu",
-        "max_position_embeddings": MAX_POS,
+        "max_position_embeddings": max_pos,
         "rms_norm_eps": 1e-5,
         "attention_bias": false,
     });
@@ -313,6 +171,164 @@ fn build_tiny_glm5_next(with_mtp: bool) -> anyhow::Result<tempfile::TempDir> {
     if with_mtp {
         text_config["num_nextn_predict_layers"] = serde_json::json!(1);
     }
+    text_config
+}
+
+pub(crate) fn insert_glm5_next_text_weights(
+    rng: &mut StdRng,
+    weights: &mut HashMap<String, Tensor>,
+    vocab: usize,
+    weight_std: f32,
+    norm_std: f32,
+    with_mtp: bool,
+) -> anyhow::Result<()> {
+    let mla = MlaDims {
+        hidden: HIDDEN,
+        heads: HEADS,
+        q_lora: Q_LORA,
+        kv_lora: KV_LORA,
+        qk_nope: QK_NOPE,
+        qk_rope: QK_ROPE,
+        v_head: V_HEAD,
+        weight_std,
+        norm_std,
+    };
+    let moe = PackedMoeDims {
+        hidden: HIDDEN,
+        moe_intermediate: MOE_INTERMEDIATE,
+        experts: EXPERTS,
+        shared_experts: SHARED_EXPERTS,
+        weight_std,
+    };
+    let indexer = DsaIndexerDims {
+        hidden: HIDDEN,
+        q_lora: Q_LORA,
+        index_heads: INDEX_HEADS,
+        index_head_dim: INDEX_HEAD_DIM,
+        weight_std,
+        norm_std,
+        bias_std: 0.05,
+        kpool: Some(INDEX_KPOOL),
+    };
+
+    weights.insert(
+        "model.language_model.embed_tokens.weight".to_string(),
+        rand_tensor(rng, &[vocab, HIDDEN], weight_std)?,
+    );
+    weights.insert(
+        "model.language_model.norm.weight".to_string(),
+        near_one(rng, &[HIDDEN], norm_std)?,
+    );
+    weights.insert(
+        "lm_head.weight".to_string(),
+        rand_tensor(rng, &[vocab, HIDDEN], weight_std)?,
+    );
+
+    for l in 0..LAYERS {
+        let p = format!("model.language_model.layers.{l}");
+        weights.insert(
+            format!("{p}.input_layernorm.weight"),
+            near_one(rng, &[HIDDEN], norm_std)?,
+        );
+        weights.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            near_one(rng, &[HIDDEN], norm_std)?,
+        );
+        insert_hc(rng, weights, &p, "attn", weight_std)?;
+        insert_hc(rng, weights, &p, "ffn", weight_std)?;
+
+        if l == DSA_LAYER {
+            insert_mla_weights(rng, weights, &p, mla)?;
+            insert_dsa_indexer_weights(rng, weights, &p, indexer)?;
+        } else {
+            let a = format!("{p}.self_attn");
+            for name in ["q_proj", "k_proj", "v_proj"] {
+                weights.insert(
+                    format!("{a}.{name}.weight"),
+                    rand_tensor(rng, &[KDA_WIDTH, HIDDEN], weight_std)?,
+                );
+            }
+            for name in ["q_conv1d", "k_conv1d", "v_conv1d"] {
+                weights.insert(
+                    format!("{a}.{name}.weight"),
+                    rand_tensor(rng, &[KDA_WIDTH, 1, CONV], weight_std)?,
+                );
+            }
+            for name in ["f_a_proj", "g_a_proj"] {
+                weights.insert(
+                    format!("{a}.{name}.weight"),
+                    rand_tensor(rng, &[KDA_HEAD_DIM, HIDDEN], weight_std)?,
+                );
+            }
+            for name in ["f_b_proj", "g_b_proj"] {
+                weights.insert(
+                    format!("{a}.{name}.weight"),
+                    rand_tensor(rng, &[KDA_WIDTH, KDA_HEAD_DIM], weight_std)?,
+                );
+            }
+            weights.insert(
+                format!("{a}.b_proj.weight"),
+                rand_tensor(rng, &[KDA_HEADS, HIDDEN], weight_std)?,
+            );
+            weights.insert(format!("{a}.dt_bias"), rand_tensor(rng, &[KDA_WIDTH], 0.2)?);
+            weights.insert(format!("{a}.A_log"), rand_tensor(rng, &[KDA_HEADS], 0.3)?);
+            weights.insert(
+                format!("{a}.o_norm.weight"),
+                near_one(rng, &[KDA_HEAD_DIM], norm_std)?,
+            );
+            weights.insert(
+                format!("{a}.o_proj.weight"),
+                rand_tensor(rng, &[HIDDEN, KDA_WIDTH], weight_std)?,
+            );
+        }
+
+        if l < FIRST_K_DENSE {
+            insert_dense_swiglu_weights(rng, weights, &p, HIDDEN, INTERMEDIATE, weight_std)?;
+        } else {
+            insert_packed_moe_weights(rng, weights, &p, moe)?;
+        }
+    }
+
+    if with_mtp {
+        let p = format!("model.language_model.layers.{LAYERS}");
+        weights.insert(
+            format!("{p}.enorm.weight"),
+            near_one(rng, &[HIDDEN], norm_std)?,
+        );
+        weights.insert(
+            format!("{p}.hnorm.weight"),
+            near_one(rng, &[HIDDEN], norm_std)?,
+        );
+        weights.insert(
+            format!("{p}.eh_proj.weight"),
+            rand_tensor(rng, &[HIDDEN, 2 * HIDDEN], weight_std)?,
+        );
+        weights.insert(
+            format!("{p}.shared_head.norm.weight"),
+            near_one(rng, &[HIDDEN], norm_std)?,
+        );
+        weights.insert(
+            format!("{p}.input_layernorm.weight"),
+            near_one(rng, &[HIDDEN], norm_std)?,
+        );
+        weights.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            near_one(rng, &[HIDDEN], norm_std)?,
+        );
+        insert_mla_weights(rng, weights, &p, mla)?;
+        insert_packed_moe_weights(rng, weights, &p, moe)?;
+    }
+    Ok(())
+}
+
+fn build_tiny_glm5_next(with_mtp: bool) -> anyhow::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    for file in FIXTURE_FILES {
+        std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;
+    }
+    std::fs::copy(TOKENIZER, dir.path().join("tokenizer.json"))?;
+
+    let text_config = glm5_next_text_config(VOCAB, MAX_POS, with_mtp);
     let config = serde_json::json!({
         "architectures": ["Glm5NextForConditionalGeneration"],
         "model_type": "glm5_next",
@@ -322,241 +338,14 @@ fn build_tiny_glm5_next(with_mtp: bool) -> anyhow::Result<tempfile::TempDir> {
     std::fs::write(dir.path().join("config.json"), config.to_string())?;
 
     let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED);
-    let mut weights = HashMap::from([
-        (
-            "model.language_model.embed_tokens.weight".to_string(),
-            rand_tensor(rng, &[VOCAB, HIDDEN], WEIGHT_STD)?,
-        ),
-        (
-            "model.language_model.norm.weight".to_string(),
-            near_one(rng, &[HIDDEN])?,
-        ),
-        (
-            "lm_head.weight".to_string(),
-            rand_tensor(rng, &[VOCAB, HIDDEN], WEIGHT_STD)?,
-        ),
-    ]);
-
-    for l in 0..LAYERS {
-        let p = format!("model.language_model.layers.{l}");
-        weights.insert(
-            format!("{p}.input_layernorm.weight"),
-            near_one(rng, &[HIDDEN])?,
-        );
-        weights.insert(
-            format!("{p}.post_attention_layernorm.weight"),
-            near_one(rng, &[HIDDEN])?,
-        );
-        insert_hc(rng, &mut weights, &p, "attn")?;
-        insert_hc(rng, &mut weights, &p, "ffn")?;
-
-        if l == DSA_LAYER {
-            insert_mla(rng, &mut weights, &p, true)?;
-        } else {
-            let a = format!("{p}.self_attn");
-            for name in ["q_proj", "k_proj", "v_proj"] {
-                weights.insert(
-                    format!("{a}.{name}.weight"),
-                    rand_tensor(rng, &[KDA_WIDTH, HIDDEN], WEIGHT_STD)?,
-                );
-            }
-            for name in ["q_conv1d", "k_conv1d", "v_conv1d"] {
-                weights.insert(
-                    format!("{a}.{name}.weight"),
-                    rand_tensor(rng, &[KDA_WIDTH, 1, CONV], WEIGHT_STD)?,
-                );
-            }
-            for name in ["f_a_proj", "g_a_proj"] {
-                weights.insert(
-                    format!("{a}.{name}.weight"),
-                    rand_tensor(rng, &[KDA_HEAD_DIM, HIDDEN], WEIGHT_STD)?,
-                );
-            }
-            for name in ["f_b_proj", "g_b_proj"] {
-                weights.insert(
-                    format!("{a}.{name}.weight"),
-                    rand_tensor(rng, &[KDA_WIDTH, KDA_HEAD_DIM], WEIGHT_STD)?,
-                );
-            }
-            weights.insert(
-                format!("{a}.b_proj.weight"),
-                rand_tensor(rng, &[KDA_HEADS, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(format!("{a}.dt_bias"), rand_tensor(rng, &[KDA_WIDTH], 0.2)?);
-            weights.insert(format!("{a}.A_log"), rand_tensor(rng, &[KDA_HEADS], 0.3)?);
-            weights.insert(
-                format!("{a}.o_norm.weight"),
-                near_one(rng, &[KDA_HEAD_DIM])?,
-            );
-            weights.insert(
-                format!("{a}.o_proj.weight"),
-                rand_tensor(rng, &[HIDDEN, KDA_WIDTH], WEIGHT_STD)?,
-            );
-        }
-
-        if l < FIRST_K_DENSE {
-            for (name, shape) in [
-                ("gate_proj", [INTERMEDIATE, HIDDEN]),
-                ("up_proj", [INTERMEDIATE, HIDDEN]),
-                ("down_proj", [HIDDEN, INTERMEDIATE]),
-            ] {
-                weights.insert(
-                    format!("{p}.mlp.{name}.weight"),
-                    rand_tensor(rng, &shape, WEIGHT_STD)?,
-                );
-            }
-        } else {
-            insert_moe(rng, &mut weights, &p)?;
-        }
-    }
-
-    if with_mtp {
-        let p = format!("model.language_model.layers.{LAYERS}");
-        weights.insert(format!("{p}.enorm.weight"), near_one(rng, &[HIDDEN])?);
-        weights.insert(format!("{p}.hnorm.weight"), near_one(rng, &[HIDDEN])?);
-        weights.insert(
-            format!("{p}.eh_proj.weight"),
-            rand_tensor(rng, &[HIDDEN, 2 * HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.shared_head.norm.weight"),
-            near_one(rng, &[HIDDEN])?,
-        );
-        weights.insert(
-            format!("{p}.input_layernorm.weight"),
-            near_one(rng, &[HIDDEN])?,
-        );
-        weights.insert(
-            format!("{p}.post_attention_layernorm.weight"),
-            near_one(rng, &[HIDDEN])?,
-        );
-        insert_mla(rng, &mut weights, &p, false)?;
-        insert_moe(rng, &mut weights, &p)?;
-    }
-
+    let mut weights = HashMap::new();
+    insert_glm5_next_text_weights(rng, &mut weights, VOCAB, WEIGHT_STD, 0.1, with_mtp)?;
     inference_tensor::safetensors::save(&weights, dir.path().join("model.safetensors"))?;
     Ok(dir)
 }
 
-async fn prompt_logprobs(model: &Model, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
-    let request = PromptLogitsRequest {
-        reference: None,
-        record_from: None,
-        decode_from: None,
-        model: None,
-        prompt: PromptInput::Tokens(tokens.to_vec()),
-        output: Default::default(),
-        audio: Vec::new(),
-    };
-    Ok(model
-        .prompt_logits(request)
-        .await?
-        .token_logprobs
-        .into_iter()
-        .skip(1)
-        .map(|v| v.unwrap_or(f32::NAN))
-        .collect())
-}
-
-async fn greedy_decode(
-    model: &Model,
-    prompt: &[u32],
-    max_tokens: usize,
-) -> anyhow::Result<Vec<(u32, f32)>> {
-    let request = serde_json::json!({
-        "model": "default",
-        "prompt": prompt,
-        "max_tokens": max_tokens,
-        "temperature": 0.0,
-        "logprobs": 1,
-        "ignore_eos": true,
-    });
-    let response: serde_json::Value = serde_json::from_str(
-        &model
-            .completion_json(request.to_string().as_bytes())
-            .await?,
-    )?;
-    let steps = response["choices"][0]["logprobs"]["content"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("missing logprobs in {response}"))?;
-    Ok(steps
-        .iter()
-        .map(|step| {
-            let top = &step["top_logprobs"][0];
-            (
-                top["token"].as_u64().unwrap_or_default() as u32,
-                top["logprob"].as_f64().unwrap_or_default() as f32,
-            )
-        })
-        .collect())
-}
-
-fn assert_logprobs_close(label: &str, a: &[f32], b: &[f32], tol: f32) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        a.len() == b.len(),
-        "{label}: len {} != {}",
-        a.len(),
-        b.len()
-    );
-    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
-        anyhow::ensure!(
-            (x - y).abs() < tol,
-            "{label}[{i}]: {x} vs {y} (diff {}, tol {tol})",
-            (x - y).abs()
-        );
-    }
-    Ok(())
-}
-
-fn assert_decode_close(
-    label: &str,
-    a: &[(u32, f32)],
-    b: &[(u32, f32)],
-    tol: f32,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        a.len() == b.len(),
-        "{label}: len {} != {}",
-        a.len(),
-        b.len()
-    );
-    for (i, (&(ta, la), &(tb, lb))) in a.iter().zip(b).enumerate() {
-        anyhow::ensure!(ta == tb, "{label} step {i}: token {ta} != {tb}");
-        anyhow::ensure!(
-            (la - lb).abs() < tol,
-            "{label} step {i}: logprob {la} vs {lb} (diff {}, tol {tol})",
-            (la - lb).abs()
-        );
-    }
-    Ok(())
-}
-
-#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
-fn total_drafts(model: &Model) -> anyhow::Result<usize> {
-    Ok(model
-        .speculative_stats()?
-        .data
-        .iter()
-        .map(|m| m.drafts)
-        .sum())
-}
-
 async fn convert_to_gguf(dir: &Path) -> anyhow::Result<tempfile::TempDir> {
-    let source = HfGgufSource::open(
-        dir,
-        &ConvertOptions {
-            outtype: Some(FloatType::F32),
-            tokenizer_pre: Some("default".to_string()),
-        },
-    )?;
-    let out = tempfile::tempdir()?;
-    requantize_source(
-        &source,
-        &out.path().join(CONVERTED_GGUF),
-        &float_plan(),
-        |_, _, _| {},
-    )?;
-    Ok(out)
+    convert_hf_to_gguf_tempdir(dir, CONVERTED_GGUF, "default")
 }
 
 fn python_reference_logits(

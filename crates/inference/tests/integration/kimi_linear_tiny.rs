@@ -7,10 +7,8 @@
 
 use std::collections::HashMap;
 
-use inference::{
-    ChatRequest, ModelDType, PromptInput, PromptLogitsRequest, RequestBuilder, TextMessageRole,
-    TextMessages, TextModelBuilder,
-};
+use crate::tiny_harness::{plain_chat, prompt_logprobs_raw};
+use inference::{ChatRequest, ModelDType, TextModelBuilder};
 use inference_tensor::{DType, Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
 use rand_distr::{Distribution, Normal};
@@ -289,93 +287,36 @@ fn split_kv_b(weights: &mut HashMap<String, Tensor>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn chat(prompt: &str) -> RequestBuilder {
-    RequestBuilder::from(TextMessages::new().add_message(TextMessageRole::User, prompt))
-}
-
-async fn scores(model: &inference::Model, tokens: Vec<u32>) -> anyhow::Result<Vec<Option<f32>>> {
-    let request = PromptLogitsRequest {
-        reference: None,
-        record_from: None,
-        decode_from: None,
-        model: None,
-        prompt: PromptInput::Tokens(tokens),
-        output: Default::default(),
-        audio: Vec::new(),
-    };
-    Ok(model.prompt_logits(request).await?.token_logprobs)
-}
-
 async fn a_step_by_step_decode_scores_as_one_prefill() -> anyhow::Result<()> {
-    step_by_step_decode_scores_as_one_prefill(KIND).await
-}
-
-async fn step_by_step_decode_scores_as_one_prefill(kind: Kind) -> anyhow::Result<()> {
-    let dir = checkpoint(kind)?;
-    // no prefix cache, so the scoring request is one prefill rather than a suffix over the decode steps' state
-    let model = TextModelBuilder::new(dir.path().to_string_lossy())
-        .with_dtype(ModelDType::F32)
-        .with_force_cpu()
-        .with_prefix_cache_n(None)
-        .build()
-        .await?;
-    let (decoded, _) = traces::greedy(&model, chat("say something"), MAX_LEN).await?;
-    let mut tokens = model
-        .tokenize_chat(ChatRequest::from(chat("say something")).request)
-        .await?
-        .tokens;
-    tokens.extend(decoded.iter().map(|(token, _)| *token));
-    let scored = scores(&model, tokens).await?;
-    let prefilled = scored[scored.len() - decoded.len()..]
-        .iter()
-        .map(|logprob| logprob.unwrap_or(f32::NAN));
-    for (step, ((_, decoded), prefilled)) in decoded.iter().zip(prefilled).enumerate() {
-        anyhow::ensure!(
-            (decoded - prefilled).abs() < LOGPROB_TOLERANCE,
-            "{kind:?} step {step}: decoded {decoded}, one prefill {prefilled}"
-        );
-    }
-    Ok(())
+    let dir = checkpoint(KIND)?;
+    crate::tiny_harness::assert_step_by_step_decode_scores_as_one_prefill(
+        dir.path(),
+        &format!("{KIND:?}"),
+        MAX_LEN,
+        LOGPROB_TOLERANCE,
+    )
+    .await
 }
 
 async fn a_repeated_prompt_resumes_from_the_prefix_cache_to_the_same_text() -> anyhow::Result<()> {
-    repeated_prompt_resumes_to_the_same_text(KIND).await
-}
-
-async fn repeated_prompt_resumes_to_the_same_text(kind: Kind) -> anyhow::Result<()> {
-    let dir = checkpoint(kind)?;
-    let model = TextModelBuilder::new(dir.path().to_string_lossy())
-        .with_dtype(ModelDType::F32)
-        .with_force_cpu()
-        .build()
-        .await?;
-    let request = || {
-        chat("hello there")
-            .set_sampler_max_len(MAX_LEN)
-            .set_sampler_topk(1)
-    };
-    let first = model.send_chat_request(request()).await?;
-    let second = model.send_chat_request(request()).await?;
-    let text = |r: &inference::ChatCompletionResponse| {
-        r.choices[0].message.content.clone().unwrap_or_default()
-    };
-    anyhow::ensure!(
-        first.usage.completion_tokens > 0,
-        "the model generated nothing"
-    );
-    assert_eq!(text(&first), text(&second), "{kind:?}");
-    Ok(())
+    let dir = checkpoint(KIND)?;
+    crate::tiny_harness::assert_repeated_prompt_resumes_to_same_text(
+        dir.path(),
+        &format!("{KIND:?}"),
+        MAX_LEN,
+    )
+    .await
 }
 
 async fn split_kv_b_scores_as_fused() -> anyhow::Result<()> {
     let (fused_dir, split_dir) = (checkpoint(Kind::FusedKvB)?, checkpoint(Kind::SplitKvB)?);
     let (fused, split) = (cpu_model(&fused_dir).await?, cpu_model(&split_dir).await?);
     let tokens = fused
-        .tokenize_chat(ChatRequest::from(chat("say something long")).request)
+        .tokenize_chat(ChatRequest::from(plain_chat("say something long")).request)
         .await?
         .tokens;
-    let expected = scores(&fused, tokens.clone()).await?;
-    let actual = scores(&split, tokens).await?;
+    let expected = prompt_logprobs_raw(&fused, tokens.clone()).await?;
+    let actual = prompt_logprobs_raw(&split, tokens).await?;
     for (position, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
         if let (Some(expected), Some(actual)) = (expected, actual) {
             anyhow::ensure!(
@@ -409,7 +350,15 @@ async fn a_long_prompt_scores_on_cuda_as_on_the_cpu() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
         return Ok(());
     }
-    long_prompt_scores_on_cuda_as_on_the_cpu(KIND).await
+    let dir = checkpoint(KIND)?;
+    crate::tiny_harness::assert_long_prompt_scores_on_cuda_as_cpu(
+        dir.path(),
+        &format!("{KIND:?}"),
+        LONG_PROMPT_REPEATS,
+        MAX_LEN,
+        CUDA_LOGPROB_TOLERANCE,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -439,64 +388,12 @@ async fn bf16_prompt_chunks_over_a_cached_prefix_score_as_one_chunk_on_cuda() ->
         );
         // bf16 near-ties flip later greedy steps either way; the first token reads every chunk's cache
         let prompt = "say something long ".repeat(LONG_PROMPT_REPEATS);
-        let (expected, _) = traces::greedy(&whole, chat(&prompt), 1).await?;
-        let (actual, _) = traces::greedy(&chunked, chat(&prompt), 1).await?;
+        let (expected, _) = traces::greedy(&whole, plain_chat(&prompt), 1).await?;
+        let (actual, _) = traces::greedy(&chunked, plain_chat(&prompt), 1).await?;
         let ((expected_token, expected), (actual_token, actual)) = (expected[0], actual[0]);
         anyhow::ensure!(
             expected_token == actual_token && (expected - actual).abs() < BF16_LOGPROB_TOLERANCE,
             "{kind:?}: one chunk {expected_token} {expected}, chunked {actual_token} {actual}"
-        );
-    }
-    Ok(())
-}
-
-async fn long_prompt_scores_on_cuda_as_on_the_cpu(kind: Kind) -> anyhow::Result<()> {
-    let dir = checkpoint(kind)?;
-    let build = |cpu: bool| {
-        let builder =
-            TextModelBuilder::new(dir.path().to_string_lossy()).with_dtype(ModelDType::F32);
-        if cpu {
-            builder.with_force_cpu()
-        } else {
-            builder
-        }
-        .build()
-    };
-    let (cpu, gpu) = (build(true).await?, build(false).await?);
-    let tokens = cpu
-        .tokenize_chat(
-            ChatRequest::from(chat(&"say something long ".repeat(LONG_PROMPT_REPEATS))).request,
-        )
-        .await?
-        .tokens;
-    let (expected, actual) = (
-        scores(&cpu, tokens.clone()).await?,
-        scores(&gpu, tokens).await?,
-    );
-    for (position, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
-        if let (Some(expected), Some(actual)) = (expected, actual) {
-            anyhow::ensure!(
-                (expected - actual).abs() < CUDA_LOGPROB_TOLERANCE,
-                "{kind:?} position {position}: CPU {expected}, CUDA {actual}"
-            );
-        }
-    }
-    // the CUDA decode (replaying its captured step) scores each token as the CPU scores the whole sequence
-    let (decoded, _) = traces::greedy(&gpu, chat("say something"), MAX_LEN).await?;
-    anyhow::ensure!(!decoded.is_empty(), "{kind:?}: CUDA decoded nothing");
-    let mut tokens = cpu
-        .tokenize_chat(ChatRequest::from(chat("say something")).request)
-        .await?
-        .tokens;
-    tokens.extend(decoded.iter().map(|(token, _)| *token));
-    let scored = scores(&cpu, tokens).await?;
-    let prefilled = scored[scored.len() - decoded.len()..]
-        .iter()
-        .map(|logprob| logprob.unwrap_or(f32::NAN));
-    for (step, ((_, decoded), prefilled)) in decoded.iter().zip(prefilled).enumerate() {
-        anyhow::ensure!(
-            (decoded - prefilled).abs() < CUDA_LOGPROB_TOLERANCE,
-            "{kind:?} step {step}: CUDA decoded {decoded}, CPU prefill {prefilled}"
         );
     }
     Ok(())

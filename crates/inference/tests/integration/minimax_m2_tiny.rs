@@ -7,17 +7,14 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
-use inference::{
-    GgufModelBuilder, ModelDType, PagedAttentionMetaBuilder, PromptInput, PromptLogitsRequest,
-    RequestBuilder, TextMessageRole, TextMessages, TextModelBuilder,
-};
-use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
-use inference_quant::requantize::{
-    DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source,
-};
-use inference_tensor::{Device, Tensor};
+use inference::{GgufModelBuilder, ModelDType, PagedAttentionMetaBuilder, TextModelBuilder};
+use inference_tensor::Tensor;
 use rand::{SeedableRng, rngs::StdRng};
-use rand_distr::{Distribution, Normal};
+
+use crate::tiny_harness::{
+    assert_max_diff, assert_trace_matches, convert_hf_to_gguf_tempdir, near_one as near_one_std,
+    rand_tensor, trace,
+};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
 const TOKENIZER: &str = concat!(
@@ -56,31 +53,8 @@ const CUDA_LOGPROB_TOL: f32 = 1e-2;
 #[cfg(feature = "vulkan")]
 const VULKAN_LOGPROB_TOL: f32 = 2e-2;
 
-fn float_plan() -> RequantizePlan {
-    RequantizePlan {
-        rules: Vec::new(),
-        imatrix: None,
-        quantizer: Quantizer::LlamaCpp,
-        reuse: Vec::new(),
-        only: None,
-        gpu: None,
-        hessians: None,
-        hessian_weights_only: false,
-        gptq_damp: DEFAULT_GPTQ_DAMP,
-        report_hessians: None,
-        checkpoint: None,
-    }
-}
-
-fn rand_tensor(rng: &mut StdRng, shape: &[usize], std_dev: f32) -> anyhow::Result<Tensor> {
-    let normal = Normal::new(0f32, std_dev)?;
-    let n: usize = shape.iter().product();
-    let data: Vec<f32> = (0..n).map(|_| normal.sample(rng)).collect();
-    Ok(Tensor::from_vec(data, shape, &Device::Cpu)?)
-}
-
 fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
-    Ok((rand_tensor(rng, shape, 0.05)? + 1.0)?)
+    near_one_std(rng, shape, 0.05)
 }
 
 fn build_tiny_minimax_m2(seed: u64) -> anyhow::Result<tempfile::TempDir> {
@@ -196,21 +170,7 @@ fn build_tiny_minimax_m2(seed: u64) -> anyhow::Result<tempfile::TempDir> {
 }
 
 fn export_minimax_m2_gguf(hf_dir: &Path) -> anyhow::Result<tempfile::TempDir> {
-    let gguf_dir = tempfile::tempdir()?;
-    let source = HfGgufSource::open(
-        hf_dir,
-        &ConvertOptions {
-            outtype: Some(FloatType::F32),
-            tokenizer_pre: Some("default".to_string()),
-        },
-    )?;
-    requantize_source(
-        &source,
-        &gguf_dir.path().join(CONVERTED_GGUF),
-        &float_plan(),
-        |_, _, _| {},
-    )?;
-    Ok(gguf_dir)
+    convert_hf_to_gguf_tempdir(hf_dir, CONVERTED_GGUF, "default")
 }
 
 fn python_reference_logits(dir: &Path, prompt_ids: &[u32]) -> anyhow::Result<Vec<f32>> {
@@ -295,81 +255,15 @@ print(json.dumps(out.logits[0, -1].tolist()))
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-fn chat_request(prompt: &str) -> RequestBuilder {
-    let msgs = TextMessages::new().add_message(TextMessageRole::User, prompt);
-    RequestBuilder::from(msgs)
-        .set_sampler_max_len(MAX_LEN)
-        .set_sampler_topk(1)
-        .return_logprobs(true)
-        .set_sampler_topn_logprobs(1)
-}
-
-fn trace(resp: &inference::ChatCompletionResponse) -> Vec<(u32, f32)> {
-    resp.choices[0]
-        .logprobs
-        .as_ref()
-        .and_then(|lp| lp.content.as_ref())
-        .map(|toks| {
-            toks.iter()
-                .map(|t| (t.top_logprobs[0].token, t.top_logprobs[0].logprob))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn assert_trace_matches(label: &str, a: &[(u32, f32)], b: &[(u32, f32)], tol: f32) {
-    assert_eq!(a.len(), b.len(), "{label}: trace len mismatch");
-    for (i, ((ta, la), (tb, lb))) in a.iter().zip(b.iter()).enumerate() {
-        assert_eq!(ta, tb, "{label} step {i}: token {ta} != {tb}");
-        assert!(
-            (la - lb).abs() < tol,
-            "{label} step {i}: logprob {la} vs {lb} (diff {}, tol {tol})",
-            (la - lb).abs()
-        );
-    }
-}
-
-fn assert_max_diff(label: &str, a: &[f32], b: &[f32], tol: f32) -> anyhow::Result<f32> {
-    anyhow::ensure!(
-        a.len() == b.len(),
-        "{label}: len {} != {}",
-        a.len(),
-        b.len()
-    );
-    let max_diff = a
-        .iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max);
-    anyhow::ensure!(
-        max_diff < tol,
-        "{label}: max_diff {max_diff} exceeds tol {tol}"
-    );
-    Ok(max_diff)
+fn chat_request(prompt: &str) -> inference::RequestBuilder {
+    crate::tiny_harness::chat_request(prompt, MAX_LEN)
 }
 
 async fn last_token_logits(
     model: &inference::Model,
     prompt_ids: &[u32],
 ) -> anyhow::Result<Vec<f32>> {
-    let out = model
-        .prompt_logits(PromptLogitsRequest {
-            reference: None,
-            record_from: None,
-            decode_from: None,
-            model: None,
-            prompt: PromptInput::Tokens(prompt_ids.to_vec()),
-            output: inference::LogitsOutput::Logits,
-            audio: Vec::new(),
-        })
-        .await?;
-    let flat = out.logits.expect("the request asked for logits");
-    anyhow::ensure!(
-        flat.len() >= VOCAB && flat.len() % VOCAB == 0,
-        "unexpected logits len {}",
-        flat.len()
-    );
-    Ok(flat[flat.len() - VOCAB..].to_vec())
+    crate::tiny_harness::last_token_logits(model, prompt_ids, VOCAB).await
 }
 
 #[tokio::test]

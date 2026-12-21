@@ -18,7 +18,10 @@ use inference_nn::vision::moonvit::{MoonVitModel, MoonVitPatchMergerV2Projector}
 use inference_quant::ShardedSafeTensors;
 use inference_tensor::{DType, Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
-use rand_distr::{Distribution, Normal};
+
+use crate::tiny_harness::{
+    assert_trace_matches, near_one as near_one_std, rand_tensor, trace, write_extended_tokenizer,
+};
 
 const BASE_TOKENIZER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -81,72 +84,16 @@ const CUDA_LOGPROB_TOL: f32 = 1e-2;
 #[cfg(feature = "vulkan")]
 const VULKAN_LOGPROB_TOL: f32 = 2e-2;
 
-fn rand_tensor(rng: &mut StdRng, shape: &[usize], std_dev: f32) -> anyhow::Result<Tensor> {
-    let normal = Normal::new(0f32, std_dev)?;
-    let count: usize = shape.iter().product();
-    let data: Vec<f32> = (0..count).map(|_| normal.sample(rng)).collect();
-    Ok(Tensor::from_vec(data, shape, &Device::Cpu)?)
-}
-
 fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
-    Ok((rand_tensor(rng, shape, 0.05)? + 1.0)?)
+    near_one_std(rng, shape, 0.05)
 }
 
 fn write_tokenizer(dir: &Path) -> anyhow::Result<()> {
-    let mut tok: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(BASE_TOKENIZER)?)?;
-    let existing_added: Vec<(String, usize)> = tok["added_tokens"]
-        .as_array()
-        .expect("added_tokens array")
-        .iter()
-        .filter_map(|t| {
-            Some((
-                t.get("content")?.as_str()?.to_string(),
-                t.get("id")?.as_u64()? as usize,
-            ))
-        })
-        .collect();
-    {
-        let added = tok["added_tokens"]
-            .as_array_mut()
-            .expect("added_tokens array");
-        for (offset, content) in KIMI_K3_SPECIAL_TOKENS.iter().enumerate() {
-            added.push(serde_json::json!({
-                "id": FIRST_SPECIAL_ID + offset,
-                "content": content,
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": true
-            }));
-        }
-    }
-    {
-        let vocab = tok["model"]["vocab"]
-            .as_object_mut()
-            .expect("model.vocab object");
-        for (content, id) in existing_added {
-            vocab
-                .entry(content)
-                .or_insert_with(|| serde_json::json!(id));
-        }
-        for (offset, content) in KIMI_K3_SPECIAL_TOKENS.iter().enumerate() {
-            vocab.insert(
-                (*content).to_string(),
-                serde_json::json!(FIRST_SPECIAL_ID + offset),
-            );
-        }
-    }
-    std::fs::write(dir.join("tokenizer.json"), serde_json::to_string(&tok)?)?;
-    std::fs::write(
-        dir.join("tokenizer_config.json"),
-        serde_json::json!({
-            "bos_token": "<s>",
-            "eos_token": "</s>",
-            "unk_token": "<unk>"
-        })
-        .to_string(),
+    write_extended_tokenizer(
+        dir,
+        BASE_TOKENIZER,
+        FIRST_SPECIAL_ID,
+        &KIMI_K3_SPECIAL_TOKENS,
     )?;
     std::fs::write(
         dir.join("generation_config.json"),
@@ -515,13 +462,7 @@ fn synthetic_image(w: u32, h: u32, seed: u8) -> DynamicImage {
 }
 
 fn image_request(image: DynamicImage) -> RequestBuilder {
-    let messages =
-        MultimodalMessages::new().add_image_message(TextMessageRole::User, "describe", vec![image]);
-    RequestBuilder::from(messages)
-        .set_sampler_max_len(MAX_LEN)
-        .set_sampler_topk(1)
-        .return_logprobs(true)
-        .set_sampler_topn_logprobs(1)
+    crate::tiny_harness::image_request("describe", vec![image], MAX_LEN)
 }
 
 fn text_request() -> RequestBuilder {
@@ -533,36 +474,11 @@ fn text_request() -> RequestBuilder {
         .set_sampler_topn_logprobs(1)
 }
 
-fn trace(resp: &inference::ChatCompletionResponse) -> Vec<(u32, f32)> {
-    resp.choices[0]
-        .logprobs
-        .as_ref()
-        .and_then(|lp| lp.content.as_ref())
-        .map(|toks| {
-            toks.iter()
-                .map(|t| (t.top_logprobs[0].token, t.top_logprobs[0].logprob))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn max_trace_diff(a: &[(u32, f32)], b: &[(u32, f32)]) -> f32 {
     a.iter()
         .zip(b)
         .map(|((_, la), (_, lb))| (la - lb).abs())
         .fold(0.0f32, f32::max)
-}
-
-fn assert_trace_matches(label: &str, expected: &[(u32, f32)], actual: &[(u32, f32)], tol: f32) {
-    assert_eq!(expected.len(), actual.len(), "{label}: length mismatch");
-    for (i, ((et, el), (at, al))) in expected.iter().zip(actual).enumerate() {
-        assert_eq!(et, at, "{label}: token mismatch at step {i}");
-        assert!(
-            (el - al).abs() < tol,
-            "{label}: logprob diff {} >= tol {tol} at step {i} ({el} vs {al})",
-            (el - al).abs()
-        );
-    }
 }
 
 #[tokio::test]

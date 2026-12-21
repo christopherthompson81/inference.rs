@@ -5,17 +5,18 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use inference::{
-    GgufModelBuilder, Model, ModelDType, PagedAttentionMetaBuilder, PromptInput,
-    PromptLogitsRequest, TextModelBuilder,
-};
-use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
-use inference_quant::requantize::{
-    DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source,
-};
-use inference_tensor::{DType, Device, Tensor};
+use inference::{GgufModelBuilder, ModelDType, PagedAttentionMetaBuilder, TextModelBuilder};
+use inference_tensor::{DType, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
-use rand_distr::{Distribution, Normal};
+
+#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
+use crate::tiny_harness::total_drafts;
+use crate::tiny_harness::{
+    DsaIndexerDims, MlaDims, PackedMoeDims, assert_decode_close, assert_logprobs_close,
+    convert_hf_to_gguf_tempdir, greedy_decode, insert_dense_swiglu_weights,
+    insert_dsa_indexer_weights, insert_mla_weights, insert_packed_moe_weights,
+    near_one as near_one_std, prompt_logprobs, rand_tensor,
+};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
 const TOKENIZER: &str = concat!(
@@ -59,31 +60,8 @@ const VULKAN_LOGPROB_TOL: f32 = 2e-2;
 const SPARSE_PROMPT: [u32; 14] = [11, 57, 203, 4, 98, 140, 33, 77, 19, 64, 222, 5, 180, 91];
 const CROSSING_PROMPT: [u32; 4] = [11, 57, 203, 4];
 
-fn float_plan() -> RequantizePlan {
-    RequantizePlan {
-        rules: Vec::new(),
-        imatrix: None,
-        quantizer: Quantizer::LlamaCpp,
-        reuse: Vec::new(),
-        only: None,
-        gpu: None,
-        hessians: None,
-        hessian_weights_only: false,
-        gptq_damp: DEFAULT_GPTQ_DAMP,
-        report_hessians: None,
-        checkpoint: None,
-    }
-}
-
-fn rand_tensor(rng: &mut StdRng, shape: &[usize], std_dev: f32) -> anyhow::Result<Tensor> {
-    let normal = Normal::new(0f32, std_dev)?;
-    let count = shape.iter().product::<usize>();
-    let data = (0..count).map(|_| normal.sample(rng)).collect::<Vec<_>>();
-    Ok(Tensor::from_vec(data, shape, &Device::Cpu)?)
-}
-
 fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
-    Ok((rand_tensor(rng, shape, 0.1)? + 1.0)?)
+    near_one_std(rng, shape, 0.1)
 }
 
 fn build_tiny_glm_dsa(index_topk: usize, shared: bool) -> anyhow::Result<tempfile::TempDir> {
@@ -186,111 +164,55 @@ fn build_tiny_glm_dsa_with_mtp(
             format!("{p}.post_attention_layernorm.weight"),
             near_one(rng, &[HIDDEN])?,
         );
-        weights.insert(
-            format!("{p}.self_attn.q_a_proj.weight"),
-            rand_tensor(rng, &[Q_LORA, HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.q_a_layernorm.weight"),
-            near_one(rng, &[Q_LORA])?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.q_b_proj.weight"),
-            rand_tensor(rng, &[HEADS * (QK_NOPE + QK_ROPE), Q_LORA], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
-            rand_tensor(rng, &[KV_LORA + QK_ROPE, HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.kv_a_layernorm.weight"),
-            near_one(rng, &[KV_LORA])?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.kv_b_proj.weight"),
-            rand_tensor(rng, &[HEADS * (QK_NOPE + V_HEAD), KV_LORA], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.o_proj.weight"),
-            rand_tensor(rng, &[HIDDEN, HEADS * V_HEAD], WEIGHT_STD)?,
-        );
+        insert_mla_weights(
+            rng,
+            &mut weights,
+            &p,
+            MlaDims {
+                hidden: HIDDEN,
+                heads: HEADS,
+                q_lora: Q_LORA,
+                kv_lora: KV_LORA,
+                qk_nope: QK_NOPE,
+                qk_rope: QK_ROPE,
+                v_head: V_HEAD,
+                weight_std: WEIGHT_STD,
+                norm_std: 0.1,
+            },
+        )?;
         if idx_type == "full" {
-            weights.insert(
-                format!("{p}.self_attn.indexer.wq_b.weight"),
-                rand_tensor(rng, &[INDEX_HEADS * INDEX_HEAD_DIM, Q_LORA], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.self_attn.indexer.wk.weight"),
-                rand_tensor(rng, &[INDEX_HEAD_DIM, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.self_attn.indexer.k_norm.weight"),
-                near_one(rng, &[INDEX_HEAD_DIM])?,
-            );
-            weights.insert(
-                format!("{p}.self_attn.indexer.k_norm.bias"),
-                rand_tensor(rng, &[INDEX_HEAD_DIM], 0.1)?,
-            );
-            weights.insert(
-                format!("{p}.self_attn.indexer.weights_proj.weight"),
-                rand_tensor(rng, &[INDEX_HEADS, HIDDEN], WEIGHT_STD)?,
-            );
+            insert_dsa_indexer_weights(
+                rng,
+                &mut weights,
+                &p,
+                DsaIndexerDims {
+                    hidden: HIDDEN,
+                    q_lora: Q_LORA,
+                    index_heads: INDEX_HEADS,
+                    index_head_dim: INDEX_HEAD_DIM,
+                    weight_std: WEIGHT_STD,
+                    norm_std: 0.1,
+                    bias_std: 0.1,
+                    kpool: None,
+                },
+            )?;
         }
 
         if l == 0 {
-            weights.insert(
-                format!("{p}.mlp.gate_proj.weight"),
-                rand_tensor(rng, &[INTERMEDIATE, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.mlp.up_proj.weight"),
-                rand_tensor(rng, &[INTERMEDIATE, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.mlp.down_proj.weight"),
-                rand_tensor(rng, &[HIDDEN, INTERMEDIATE], WEIGHT_STD)?,
-            );
+            insert_dense_swiglu_weights(rng, &mut weights, &p, HIDDEN, INTERMEDIATE, WEIGHT_STD)?;
         } else {
-            weights.insert(
-                format!("{p}.mlp.gate.weight"),
-                rand_tensor(rng, &[EXPERTS, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.mlp.gate.e_score_correction_bias"),
-                rand_tensor(rng, &[EXPERTS], 0.2)?,
-            );
-            weights.insert(
-                format!("{p}.mlp.shared_experts.gate_proj.weight"),
-                rand_tensor(
-                    rng,
-                    &[MOE_INTERMEDIATE * SHARED_EXPERTS, HIDDEN],
-                    WEIGHT_STD,
-                )?,
-            );
-            weights.insert(
-                format!("{p}.mlp.shared_experts.up_proj.weight"),
-                rand_tensor(
-                    rng,
-                    &[MOE_INTERMEDIATE * SHARED_EXPERTS, HIDDEN],
-                    WEIGHT_STD,
-                )?,
-            );
-            weights.insert(
-                format!("{p}.mlp.shared_experts.down_proj.weight"),
-                rand_tensor(
-                    rng,
-                    &[HIDDEN, MOE_INTERMEDIATE * SHARED_EXPERTS],
-                    WEIGHT_STD,
-                )?,
-            );
-            weights.insert(
-                format!("{p}.mlp.experts.gate_up_proj"),
-                rand_tensor(rng, &[EXPERTS, 2 * MOE_INTERMEDIATE, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.mlp.experts.down_proj"),
-                rand_tensor(rng, &[EXPERTS, HIDDEN, MOE_INTERMEDIATE], WEIGHT_STD)?,
-            );
+            insert_packed_moe_weights(
+                rng,
+                &mut weights,
+                &p,
+                PackedMoeDims {
+                    hidden: HIDDEN,
+                    moe_intermediate: MOE_INTERMEDIATE,
+                    experts: EXPERTS,
+                    shared_experts: SHARED_EXPERTS,
+                    weight_std: WEIGHT_STD,
+                },
+            )?;
         }
     }
 
@@ -314,74 +236,34 @@ fn build_tiny_glm_dsa_with_mtp(
             format!("{p}.post_attention_layernorm.weight"),
             near_one(rng, &[HIDDEN])?,
         );
-        weights.insert(
-            format!("{p}.self_attn.q_a_proj.weight"),
-            rand_tensor(rng, &[Q_LORA, HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.q_a_layernorm.weight"),
-            near_one(rng, &[Q_LORA])?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.q_b_proj.weight"),
-            rand_tensor(rng, &[HEADS * (QK_NOPE + QK_ROPE), Q_LORA], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
-            rand_tensor(rng, &[KV_LORA + QK_ROPE, HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.kv_a_layernorm.weight"),
-            near_one(rng, &[KV_LORA])?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.kv_b_proj.weight"),
-            rand_tensor(rng, &[HEADS * (QK_NOPE + V_HEAD), KV_LORA], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.o_proj.weight"),
-            rand_tensor(rng, &[HIDDEN, HEADS * V_HEAD], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.mlp.gate.weight"),
-            rand_tensor(rng, &[EXPERTS, HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.mlp.gate.e_score_correction_bias"),
-            rand_tensor(rng, &[EXPERTS], 0.2)?,
-        );
-        weights.insert(
-            format!("{p}.mlp.shared_experts.gate_proj.weight"),
-            rand_tensor(
-                rng,
-                &[MOE_INTERMEDIATE * SHARED_EXPERTS, HIDDEN],
-                WEIGHT_STD,
-            )?,
-        );
-        weights.insert(
-            format!("{p}.mlp.shared_experts.up_proj.weight"),
-            rand_tensor(
-                rng,
-                &[MOE_INTERMEDIATE * SHARED_EXPERTS, HIDDEN],
-                WEIGHT_STD,
-            )?,
-        );
-        weights.insert(
-            format!("{p}.mlp.shared_experts.down_proj.weight"),
-            rand_tensor(
-                rng,
-                &[HIDDEN, MOE_INTERMEDIATE * SHARED_EXPERTS],
-                WEIGHT_STD,
-            )?,
-        );
-        weights.insert(
-            format!("{p}.mlp.experts.gate_up_proj"),
-            rand_tensor(rng, &[EXPERTS, 2 * MOE_INTERMEDIATE, HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.mlp.experts.down_proj"),
-            rand_tensor(rng, &[EXPERTS, HIDDEN, MOE_INTERMEDIATE], WEIGHT_STD)?,
-        );
+        insert_mla_weights(
+            rng,
+            &mut weights,
+            &p,
+            MlaDims {
+                hidden: HIDDEN,
+                heads: HEADS,
+                q_lora: Q_LORA,
+                kv_lora: KV_LORA,
+                qk_nope: QK_NOPE,
+                qk_rope: QK_ROPE,
+                v_head: V_HEAD,
+                weight_std: WEIGHT_STD,
+                norm_std: 0.1,
+            },
+        )?;
+        insert_packed_moe_weights(
+            rng,
+            &mut weights,
+            &p,
+            PackedMoeDims {
+                hidden: HIDDEN,
+                moe_intermediate: MOE_INTERMEDIATE,
+                experts: EXPERTS,
+                shared_experts: SHARED_EXPERTS,
+                weight_std: WEIGHT_STD,
+            },
+        )?;
     }
 
     let f32_weights = weights
@@ -392,115 +274,8 @@ fn build_tiny_glm_dsa_with_mtp(
     Ok(dir)
 }
 
-async fn prompt_logprobs(model: &Model, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
-    let request = PromptLogitsRequest {
-        reference: None,
-        record_from: None,
-        decode_from: None,
-        model: None,
-        prompt: PromptInput::Tokens(tokens.to_vec()),
-        output: Default::default(),
-        audio: Vec::new(),
-    };
-    Ok(model
-        .prompt_logits(request)
-        .await?
-        .token_logprobs
-        .into_iter()
-        .skip(1)
-        .map(|v| v.unwrap_or(f32::NAN))
-        .collect())
-}
-
-async fn greedy_decode(
-    model: &Model,
-    prompt: &[u32],
-    max_tokens: usize,
-) -> anyhow::Result<Vec<(u32, f32)>> {
-    let request = serde_json::json!({
-        "model": "default",
-        "prompt": prompt,
-        "max_tokens": max_tokens,
-        "temperature": 0.0,
-        "logprobs": 1,
-        "ignore_eos": true,
-    });
-    let response: serde_json::Value = serde_json::from_str(
-        &model
-            .completion_json(request.to_string().as_bytes())
-            .await?,
-    )?;
-    let steps = response["choices"][0]["logprobs"]["content"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("missing logprobs in {response}"))?;
-    Ok(steps
-        .iter()
-        .map(|step| {
-            let top = &step["top_logprobs"][0];
-            (
-                top["token"].as_u64().unwrap_or_default() as u32,
-                top["logprob"].as_f64().unwrap_or_default() as f32,
-            )
-        })
-        .collect())
-}
-
-fn assert_logprobs_close(label: &str, a: &[f32], b: &[f32], tol: f32) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        a.len() == b.len(),
-        "{label}: len {} != {}",
-        a.len(),
-        b.len()
-    );
-    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
-        anyhow::ensure!(
-            (x - y).abs() < tol,
-            "{label}[{i}]: {x} vs {y} (diff {}, tol {tol})",
-            (x - y).abs()
-        );
-    }
-    Ok(())
-}
-
-fn assert_decode_close(
-    label: &str,
-    a: &[(u32, f32)],
-    b: &[(u32, f32)],
-    tol: f32,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        a.len() == b.len(),
-        "{label}: len {} != {}",
-        a.len(),
-        b.len()
-    );
-    for (i, (&(ta, la), &(tb, lb))) in a.iter().zip(b).enumerate() {
-        anyhow::ensure!(ta == tb, "{label} step {i}: token {ta} != {tb}");
-        anyhow::ensure!(
-            (la - lb).abs() < tol,
-            "{label} step {i}: logprob {la} vs {lb} (diff {}, tol {tol})",
-            (la - lb).abs()
-        );
-    }
-    Ok(())
-}
-
 async fn convert_to_gguf(dir: &Path) -> anyhow::Result<tempfile::TempDir> {
-    let source = HfGgufSource::open(
-        dir,
-        &ConvertOptions {
-            outtype: Some(FloatType::F32),
-            tokenizer_pre: Some("default".to_string()),
-        },
-    )?;
-    let out = tempfile::tempdir()?;
-    requantize_source(
-        &source,
-        &out.path().join(CONVERTED_GGUF),
-        &float_plan(),
-        |_, _, _| {},
-    )?;
-    Ok(out)
+    convert_hf_to_gguf_tempdir(dir, CONVERTED_GGUF, "default")
 }
 
 #[tokio::test]
@@ -720,16 +495,6 @@ async fn glm_moe_dsa_tiny_vulkan_paged_matches_cpu() -> anyhow::Result<()> {
 
 #[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 const MTP_N_PREDICT: usize = 2;
-
-#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
-fn total_drafts(model: &Model) -> anyhow::Result<usize> {
-    Ok(model
-        .speculative_stats()?
-        .data
-        .iter()
-        .map(|m| m.drafts)
-        .sum())
-}
 
 // GPU builds disable CPU PagedAttention, which MTP requires.
 #[cfg(not(any(all(feature = "cuda", target_family = "unix"), feature = "metal")))]

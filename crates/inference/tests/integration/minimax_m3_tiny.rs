@@ -10,15 +10,16 @@ use std::process::Command;
 
 use inference::{
     GgufModelBuilder, ModelDType, PagedAttentionMetaBuilder, PromptInput, PromptLogitsRequest,
-    RequestBuilder, TextMessageRole, TextMessages, TextModelBuilder,
+    TextModelBuilder,
 };
-use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
-use inference_quant::requantize::{
-    DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source,
-};
-use inference_tensor::{Device, Tensor};
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+use inference_tensor::Device;
+use inference_tensor::Tensor;
 use rand::{SeedableRng, rngs::StdRng};
-use rand_distr::{Distribution, Normal};
+
+use crate::tiny_harness::{
+    assert_max_diff, assert_trace_matches, convert_hf_to_gguf_tempdir, rand_tensor, trace,
+};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
 const TOKENIZER: &str = concat!(
@@ -75,44 +76,10 @@ const VULKAN_LOGPROB_TOL: f32 = 2e-2;
 
 type ReferenceOutput = (Vec<f32>, Vec<(u32, f32)>);
 
-fn float_plan() -> RequantizePlan {
-    RequantizePlan {
-        rules: Vec::new(),
-        imatrix: None,
-        quantizer: Quantizer::LlamaCpp,
-        reuse: Vec::new(),
-        only: None,
-        gpu: None,
-        hessians: None,
-        hessian_weights_only: false,
-        gptq_damp: DEFAULT_GPTQ_DAMP,
-        report_hessians: None,
-        checkpoint: None,
-    }
-}
-
-fn rand_tensor(rng: &mut StdRng, shape: &[usize], std_dev: f32) -> anyhow::Result<Tensor> {
-    let normal = Normal::new(0f32, std_dev)?;
-    let n: usize = shape.iter().product();
-    let data: Vec<f32> = (0..n).map(|_| normal.sample(rng)).collect();
-    Ok(Tensor::from_vec(data, shape, &Device::Cpu)?)
-}
-
-fn near_zero(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
-    rand_tensor(rng, shape, 0.05)
-}
-
-fn build_tiny_minimax_m3(seed: u64) -> anyhow::Result<tempfile::TempDir> {
-    let dir = tempfile::tempdir()?;
-    for file in FIXTURE_FILES {
-        std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;
-    }
-    std::fs::copy(TOKENIZER, dir.path().join("tokenizer.json"))?;
-
-    let config = serde_json::json!({
-        "architectures": ["MiniMaxM3VLForCausalLM"],
+pub(crate) fn minimax_m3_text_config(vocab: usize) -> serde_json::Value {
+    serde_json::json!({
         "model_type": "minimax_m3_vl_text",
-        "vocab_size": VOCAB,
+        "vocab_size": vocab,
         "hidden_size": HIDDEN,
         "intermediate_size": MOE_INTER,
         "dense_intermediate_size": DENSE_INTER,
@@ -145,7 +112,150 @@ fn build_tiny_minimax_m3(seed: u64) -> anyhow::Result<tempfile::TempDir> {
             "sparse_attention_freq": SPARSE_ATTENTION_FREQ,
         },
         "tie_word_embeddings": false
-    });
+    })
+}
+
+pub(crate) fn insert_minimax_m3_text_weights(
+    rng: &mut StdRng,
+    weights: &mut HashMap<String, Tensor>,
+    vocab: usize,
+    weight_std: f32,
+) -> anyhow::Result<()> {
+    let near_zero = |rng: &mut StdRng, shape: &[usize]| rand_tensor(rng, shape, 0.05);
+    let q_width = HEADS * HEAD_DIM;
+    let kv_width = KV_HEADS * HEAD_DIM;
+
+    weights.insert(
+        "language_model.model.embed_tokens.weight".into(),
+        rand_tensor(rng, &[vocab, HIDDEN], weight_std)?,
+    );
+    weights.insert(
+        "language_model.model.norm.weight".into(),
+        near_zero(rng, &[HIDDEN])?,
+    );
+    weights.insert(
+        "language_model.lm_head.weight".into(),
+        rand_tensor(rng, &[vocab, HIDDEN], weight_std)?,
+    );
+
+    for layer in 0..LAYERS {
+        let p = format!("language_model.model.layers.{layer}");
+        weights.insert(
+            format!("{p}.input_layernorm.weight"),
+            near_zero(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            near_zero(rng, &[HIDDEN])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_proj.weight"),
+            rand_tensor(rng, &[q_width, HIDDEN], weight_std)?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.k_proj.weight"),
+            rand_tensor(rng, &[kv_width, HIDDEN], weight_std)?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.v_proj.weight"),
+            rand_tensor(rng, &[kv_width, HIDDEN], weight_std)?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.o_proj.weight"),
+            rand_tensor(rng, &[HIDDEN, q_width], weight_std)?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.q_norm.weight"),
+            near_zero(rng, &[HEAD_DIM])?,
+        );
+        weights.insert(
+            format!("{p}.self_attn.k_norm.weight"),
+            near_zero(rng, &[HEAD_DIM])?,
+        );
+
+        if SPARSE_ATTENTION_FREQ[layer] != 0 {
+            weights.insert(
+                format!("{p}.self_attn.index_q_proj.weight"),
+                rand_tensor(rng, &[INDEX_HEADS * INDEX_DIM, HIDDEN], weight_std)?,
+            );
+            weights.insert(
+                format!("{p}.self_attn.index_k_proj.weight"),
+                rand_tensor(rng, &[INDEX_DIM, HIDDEN], weight_std)?,
+            );
+            weights.insert(
+                format!("{p}.self_attn.index_q_norm.weight"),
+                near_zero(rng, &[INDEX_DIM])?,
+            );
+            weights.insert(
+                format!("{p}.self_attn.index_k_norm.weight"),
+                near_zero(rng, &[INDEX_DIM])?,
+            );
+        }
+
+        if MOE_LAYER_FREQ[layer] == 0 {
+            weights.insert(
+                format!("{p}.mlp.gate_proj.weight"),
+                rand_tensor(rng, &[DENSE_INTER, HIDDEN], weight_std)?,
+            );
+            weights.insert(
+                format!("{p}.mlp.up_proj.weight"),
+                rand_tensor(rng, &[DENSE_INTER, HIDDEN], weight_std)?,
+            );
+            weights.insert(
+                format!("{p}.mlp.down_proj.weight"),
+                rand_tensor(rng, &[HIDDEN, DENSE_INTER], weight_std)?,
+            );
+        } else {
+            weights.insert(
+                format!("{p}.block_sparse_moe.gate.weight"),
+                rand_tensor(rng, &[EXPERTS, HIDDEN], weight_std)?,
+            );
+            weights.insert(
+                format!("{p}.block_sparse_moe.e_score_correction_bias"),
+                rand_tensor(rng, &[EXPERTS], 0.2)?,
+            );
+            for e in 0..EXPERTS {
+                let ep = format!("{p}.block_sparse_moe.experts.{e}");
+                weights.insert(
+                    format!("{ep}.w1.weight"),
+                    rand_tensor(rng, &[MOE_INTER, HIDDEN], weight_std)?,
+                );
+                weights.insert(
+                    format!("{ep}.w2.weight"),
+                    rand_tensor(rng, &[HIDDEN, MOE_INTER], weight_std)?,
+                );
+                weights.insert(
+                    format!("{ep}.w3.weight"),
+                    rand_tensor(rng, &[MOE_INTER, HIDDEN], weight_std)?,
+                );
+            }
+            let sp = format!("{p}.block_sparse_moe.shared_experts");
+            weights.insert(
+                format!("{sp}.gate_proj.weight"),
+                rand_tensor(rng, &[SHARED_INTER, HIDDEN], weight_std)?,
+            );
+            weights.insert(
+                format!("{sp}.up_proj.weight"),
+                rand_tensor(rng, &[SHARED_INTER, HIDDEN], weight_std)?,
+            );
+            weights.insert(
+                format!("{sp}.down_proj.weight"),
+                rand_tensor(rng, &[HIDDEN, SHARED_INTER], weight_std)?,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn build_tiny_minimax_m3(seed: u64) -> anyhow::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    for file in FIXTURE_FILES {
+        std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;
+    }
+    std::fs::copy(TOKENIZER, dir.path().join("tokenizer.json"))?;
+
+    let mut config = minimax_m3_text_config(VOCAB);
+    config["architectures"] = serde_json::json!(["MiniMaxM3VLForCausalLM"]);
     std::fs::write(
         dir.path().join("config.json"),
         serde_json::to_string_pretty(&config)?,
@@ -153,148 +263,13 @@ fn build_tiny_minimax_m3(seed: u64) -> anyhow::Result<tempfile::TempDir> {
 
     let mut rng = StdRng::seed_from_u64(seed);
     let mut weights: HashMap<String, Tensor> = HashMap::new();
-    let q_width = HEADS * HEAD_DIM;
-    let kv_width = KV_HEADS * HEAD_DIM;
-
-    weights.insert(
-        "language_model.model.embed_tokens.weight".into(),
-        rand_tensor(&mut rng, &[VOCAB, HIDDEN], WEIGHT_STD)?,
-    );
-    weights.insert(
-        "language_model.model.norm.weight".into(),
-        near_zero(&mut rng, &[HIDDEN])?,
-    );
-    weights.insert(
-        "language_model.lm_head.weight".into(),
-        rand_tensor(&mut rng, &[VOCAB, HIDDEN], WEIGHT_STD)?,
-    );
-
-    for layer in 0..LAYERS {
-        let p = format!("language_model.model.layers.{layer}");
-        weights.insert(
-            format!("{p}.input_layernorm.weight"),
-            near_zero(&mut rng, &[HIDDEN])?,
-        );
-        weights.insert(
-            format!("{p}.post_attention_layernorm.weight"),
-            near_zero(&mut rng, &[HIDDEN])?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.q_proj.weight"),
-            rand_tensor(&mut rng, &[q_width, HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.k_proj.weight"),
-            rand_tensor(&mut rng, &[kv_width, HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.v_proj.weight"),
-            rand_tensor(&mut rng, &[kv_width, HIDDEN], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.o_proj.weight"),
-            rand_tensor(&mut rng, &[HIDDEN, q_width], WEIGHT_STD)?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.q_norm.weight"),
-            near_zero(&mut rng, &[HEAD_DIM])?,
-        );
-        weights.insert(
-            format!("{p}.self_attn.k_norm.weight"),
-            near_zero(&mut rng, &[HEAD_DIM])?,
-        );
-
-        if SPARSE_ATTENTION_FREQ[layer] != 0 {
-            weights.insert(
-                format!("{p}.self_attn.index_q_proj.weight"),
-                rand_tensor(&mut rng, &[INDEX_HEADS * INDEX_DIM, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.self_attn.index_k_proj.weight"),
-                rand_tensor(&mut rng, &[INDEX_DIM, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.self_attn.index_q_norm.weight"),
-                near_zero(&mut rng, &[INDEX_DIM])?,
-            );
-            weights.insert(
-                format!("{p}.self_attn.index_k_norm.weight"),
-                near_zero(&mut rng, &[INDEX_DIM])?,
-            );
-        }
-
-        if MOE_LAYER_FREQ[layer] == 0 {
-            weights.insert(
-                format!("{p}.mlp.gate_proj.weight"),
-                rand_tensor(&mut rng, &[DENSE_INTER, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.mlp.up_proj.weight"),
-                rand_tensor(&mut rng, &[DENSE_INTER, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.mlp.down_proj.weight"),
-                rand_tensor(&mut rng, &[HIDDEN, DENSE_INTER], WEIGHT_STD)?,
-            );
-        } else {
-            weights.insert(
-                format!("{p}.block_sparse_moe.gate.weight"),
-                rand_tensor(&mut rng, &[EXPERTS, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{p}.block_sparse_moe.e_score_correction_bias"),
-                rand_tensor(&mut rng, &[EXPERTS], 0.2)?,
-            );
-            for e in 0..EXPERTS {
-                let ep = format!("{p}.block_sparse_moe.experts.{e}");
-                weights.insert(
-                    format!("{ep}.w1.weight"),
-                    rand_tensor(&mut rng, &[MOE_INTER, HIDDEN], WEIGHT_STD)?,
-                );
-                weights.insert(
-                    format!("{ep}.w2.weight"),
-                    rand_tensor(&mut rng, &[HIDDEN, MOE_INTER], WEIGHT_STD)?,
-                );
-                weights.insert(
-                    format!("{ep}.w3.weight"),
-                    rand_tensor(&mut rng, &[MOE_INTER, HIDDEN], WEIGHT_STD)?,
-                );
-            }
-            let sp = format!("{p}.block_sparse_moe.shared_experts");
-            weights.insert(
-                format!("{sp}.gate_proj.weight"),
-                rand_tensor(&mut rng, &[SHARED_INTER, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{sp}.up_proj.weight"),
-                rand_tensor(&mut rng, &[SHARED_INTER, HIDDEN], WEIGHT_STD)?,
-            );
-            weights.insert(
-                format!("{sp}.down_proj.weight"),
-                rand_tensor(&mut rng, &[HIDDEN, SHARED_INTER], WEIGHT_STD)?,
-            );
-        }
-    }
+    insert_minimax_m3_text_weights(&mut rng, &mut weights, VOCAB, WEIGHT_STD)?;
     inference_tensor::safetensors::save(&weights, dir.path().join("model.safetensors"))?;
     Ok(dir)
 }
 
 fn export_minimax_m3_gguf(hf_dir: &Path) -> anyhow::Result<tempfile::TempDir> {
-    let gguf_dir = tempfile::tempdir()?;
-    let source = HfGgufSource::open(
-        hf_dir,
-        &ConvertOptions {
-            outtype: Some(FloatType::F32),
-            tokenizer_pre: Some("default".to_string()),
-        },
-    )?;
-    requantize_source(
-        &source,
-        &gguf_dir.path().join(CONVERTED_GGUF),
-        &float_plan(),
-        |_, _, _| {},
-    )?;
-    Ok(gguf_dir)
+    convert_hf_to_gguf_tempdir(hf_dir, CONVERTED_GGUF, "default")
 }
 
 fn python_reference(
@@ -436,81 +411,15 @@ print(json.dumps([prefill_logits, trace]))
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-fn chat_request(prompt: &str) -> RequestBuilder {
-    let msgs = TextMessages::new().add_message(TextMessageRole::User, prompt);
-    RequestBuilder::from(msgs)
-        .set_sampler_max_len(MAX_LEN)
-        .set_sampler_topk(1)
-        .return_logprobs(true)
-        .set_sampler_topn_logprobs(1)
-}
-
-fn trace(resp: &inference::ChatCompletionResponse) -> Vec<(u32, f32)> {
-    resp.choices[0]
-        .logprobs
-        .as_ref()
-        .and_then(|lp| lp.content.as_ref())
-        .map(|toks| {
-            toks.iter()
-                .map(|t| (t.top_logprobs[0].token, t.top_logprobs[0].logprob))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn assert_trace_matches(label: &str, a: &[(u32, f32)], b: &[(u32, f32)], tol: f32) {
-    assert_eq!(a.len(), b.len(), "{label}: trace len mismatch");
-    for (i, ((ta, la), (tb, lb))) in a.iter().zip(b.iter()).enumerate() {
-        assert_eq!(ta, tb, "{label} step {i}: token {ta} != {tb}");
-        assert!(
-            (la - lb).abs() < tol,
-            "{label} step {i}: logprob {la} vs {lb} (diff {}, tol {tol})",
-            (la - lb).abs()
-        );
-    }
-}
-
-fn assert_max_diff(label: &str, a: &[f32], b: &[f32], tol: f32) -> anyhow::Result<f32> {
-    anyhow::ensure!(
-        a.len() == b.len(),
-        "{label}: len {} != {}",
-        a.len(),
-        b.len()
-    );
-    let max_diff = a
-        .iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max);
-    anyhow::ensure!(
-        max_diff < tol,
-        "{label}: max_diff {max_diff} exceeds tol {tol}"
-    );
-    Ok(max_diff)
+fn chat_request(prompt: &str) -> inference::RequestBuilder {
+    crate::tiny_harness::chat_request(prompt, MAX_LEN)
 }
 
 async fn last_token_logits(
     model: &inference::Model,
     prompt_ids: &[u32],
 ) -> anyhow::Result<Vec<f32>> {
-    let out = model
-        .prompt_logits(PromptLogitsRequest {
-            reference: None,
-            record_from: None,
-            decode_from: None,
-            model: None,
-            prompt: PromptInput::Tokens(prompt_ids.to_vec()),
-            output: inference::LogitsOutput::Logits,
-            audio: Vec::new(),
-        })
-        .await?;
-    let flat = out.logits.expect("the request asked for logits");
-    anyhow::ensure!(
-        flat.len() >= VOCAB && flat.len() % VOCAB == 0,
-        "unexpected logits len {}",
-        flat.len()
-    );
-    Ok(flat[flat.len() - VOCAB..].to_vec())
+    crate::tiny_harness::last_token_logits(model, prompt_ids, VOCAB).await
 }
 
 #[tokio::test]

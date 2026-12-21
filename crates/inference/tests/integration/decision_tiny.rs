@@ -6,6 +6,7 @@ use std::path::Path;
 
 use inference::{DecisionAnswer, DecisionRequest, EmbeddingModelBuilder, Model, ModelDType};
 use inference_tensor::{Device, Tensor};
+use rand::{SeedableRng, rngs::StdRng};
 
 #[macro_use]
 #[path = "../support/concurrent_cases.rs"]
@@ -23,21 +24,23 @@ const CLS: &str = "<s>";
 const SEP: &str = "</s>";
 const MASK: &str = "<|IMAGE_PLACEHOLDER|>";
 const WEIGHT_STD: f32 = 0.5;
+// Seeded so model_matrix BF16 tolerances do not fluctuate across runs.
+const WEIGHT_SEED: u64 = 0xD3C1_5101;
 const PROBABILITY_SUM_TOLERANCE: f64 = 1e-6;
 // a batched pass sums in another order than a lone one; on a GPU that moves an answer by about 1e-6
 const BATCH_TOLERANCE: f64 = 1e-5;
 // a choice of three falls in laya's `choice:3-5` bucket, which takes precedence over the per-type temperature
 const CHOICE_3_5_TEMPERATURE: f64 = 2.5;
 
-fn random(shape: &[usize]) -> anyhow::Result<Tensor> {
-    Ok(Tensor::randn(0f32, WEIGHT_STD, shape, &Device::Cpu)?)
-}
-
 /// The decision head's weights under torch's names: one pre-norm block, the type embedding and the scorer.
 fn head_weights() -> anyhow::Result<HashMap<String, Tensor>> {
+    let mut rng = StdRng::seed_from_u64(WEIGHT_SEED);
     let mut weights = HashMap::new();
     let mut put = |name: &str, shape: &[usize]| -> anyhow::Result<()> {
-        weights.insert(name.to_string(), random(shape)?);
+        weights.insert(
+            name.to_string(),
+            crate::tiny_harness::rand_tensor(&mut rng, shape, WEIGHT_STD)?,
+        );
         Ok(())
     };
     for i in 0..HEAD_LAYERS {

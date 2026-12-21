@@ -13,25 +13,19 @@ use inference::{
     GgufModelBuilder, ModelDType, MultimodalMessages, MultimodalModelBuilder,
     PagedAttentionMetaBuilder, RequestBuilder, TextMessageRole, VideoInput,
 };
-use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
 use inference_models_deepseek::glm4v::Glm4vSpecificArgs;
 use inference_models_deepseek::glm4v::{Glm4vConfig, Glm4vModel, Glm4vMoeConfig, Glm4vMoeModel};
 use inference_nn::attention::FlashParams;
 use inference_nn::device_map::DummyDeviceMapper;
 use inference_nn::model::{ModelForwardContext, MultimodalModel, NormalLoadingMetadata};
 use inference_nn::paged_attention::AttentionImplementation;
-use inference_quant::requantize::{
-    DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source,
-};
-use inference_tensor::{
-    DType, Device, Tensor,
-    quantized::{
-        GgmlDType, QTensor,
-        gguf_file::{self, Value as GgufValue},
-    },
-};
+use inference_tensor::{DType, Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
-use rand_distr::{Distribution, Normal};
+
+use crate::tiny_harness::{
+    GlmMmprojExportSpec, assert_max_diff, assert_trace_matches, chat_request, export_glm_vl_gguf,
+    near_one as near_one_std, patchify_rgb_frames, rand_tensor, trace, write_extended_tokenizer,
+};
 
 const BASE_TOKENIZER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -97,31 +91,8 @@ const CUDA_LOGPROB_TOL: f32 = 1e-2;
 #[cfg(feature = "vulkan")]
 const VULKAN_LOGPROB_TOL: f32 = 2e-2;
 
-fn float_plan() -> RequantizePlan {
-    RequantizePlan {
-        rules: Vec::new(),
-        imatrix: None,
-        quantizer: Quantizer::LlamaCpp,
-        reuse: Vec::new(),
-        only: None,
-        gpu: None,
-        hessians: None,
-        hessian_weights_only: false,
-        gptq_damp: DEFAULT_GPTQ_DAMP,
-        report_hessians: None,
-        checkpoint: None,
-    }
-}
-
-fn rand_tensor(rng: &mut StdRng, shape: &[usize], std_dev: f32) -> anyhow::Result<Tensor> {
-    let normal = Normal::new(0f32, std_dev)?;
-    let count = shape.iter().product::<usize>();
-    let data = (0..count).map(|_| normal.sample(rng)).collect::<Vec<_>>();
-    Ok(Tensor::from_vec(data, shape, &Device::Cpu)?)
-}
-
 fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
-    Ok((rand_tensor(rng, shape, 0.08)? + 1.0)?)
+    near_one_std(rng, shape, 0.08)
 }
 
 fn synthetic_image(w: u32, h: u32, seed: u8) -> image::DynamicImage {
@@ -140,116 +111,19 @@ fn synthetic_image(w: u32, h: u32, seed: u8) -> image::DynamicImage {
 }
 
 fn normalize_and_patchify(frames: &[&image::DynamicImage]) -> anyhow::Result<Tensor> {
-    let w = frames[0].width() as usize;
-    let h = frames[0].height() as usize;
-    let hw = h * w;
-    let mut frames_chw = Vec::with_capacity(frames.len());
-    for img in frames {
-        let rgb = img.to_rgb8();
-        let mut chw = vec![0f32; 3 * hw];
-        for y in 0..h {
-            for x in 0..w {
-                let px = rgb.get_pixel(x as u32, y as u32).0;
-                let idx = y * w + x;
-                for c in 0..3 {
-                    let v = f64::from(px[c]) / 255.0;
-                    chw[c * hw + idx] = ((v - OPENAI_CLIP_MEAN[c]) / OPENAI_CLIP_STD[c]) as f32;
-                }
-            }
-        }
-        frames_chw.push(chw);
-    }
-    let grid_t = frames_chw.len() / V_TEMPORAL;
-    let gh = h / V_PATCH;
-    let gw = w / V_PATCH;
-    let patch_dim = 3 * V_TEMPORAL * V_PATCH * V_PATCH;
-    let mut out = Vec::with_capacity(grid_t * gh * gw * patch_dim);
-    for t in 0..grid_t {
-        for hb in 0..(gh / V_MERGE) {
-            for wb in 0..(gw / V_MERGE) {
-                for mh in 0..V_MERGE {
-                    for mw in 0..V_MERGE {
-                        let pr = hb * V_MERGE + mh;
-                        let pc = wb * V_MERGE + mw;
-                        for c in 0..3 {
-                            for dt in 0..V_TEMPORAL {
-                                for py in 0..V_PATCH {
-                                    let y = pr * V_PATCH + py;
-                                    let row = c * hw + y * w + pc * V_PATCH;
-                                    out.extend_from_slice(
-                                        &frames_chw[t * V_TEMPORAL + dt][row..row + V_PATCH],
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(Tensor::from_vec(
-        out,
-        (grid_t * gh * gw, patch_dim),
-        &Device::Cpu,
-    )?)
+    Ok(patchify_rgb_frames(
+        frames,
+        OPENAI_CLIP_MEAN,
+        OPENAI_CLIP_STD,
+        V_TEMPORAL,
+        V_PATCH,
+        V_MERGE,
+    )?
+    .0)
 }
 
 fn write_tokenizer(dir: &Path, processor_class: &str) -> anyhow::Result<()> {
-    let mut tok: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(BASE_TOKENIZER)?)?;
-    let existing_added: Vec<(String, usize)> = tok["added_tokens"]
-        .as_array()
-        .expect("added_tokens array")
-        .iter()
-        .filter_map(|t| {
-            Some((
-                t.get("content")?.as_str()?.to_string(),
-                t.get("id")?.as_u64()? as usize,
-            ))
-        })
-        .collect();
-    {
-        let added = tok["added_tokens"]
-            .as_array_mut()
-            .expect("added_tokens array");
-        for (offset, content) in SPECIAL_TOKENS.iter().enumerate() {
-            added.push(serde_json::json!({
-                "id": FIRST_SPECIAL_ID + offset,
-                "content": content,
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": true
-            }));
-        }
-    }
-    {
-        let vocab = tok["model"]["vocab"]
-            .as_object_mut()
-            .expect("model.vocab object");
-        for (content, id) in existing_added {
-            vocab
-                .entry(content)
-                .or_insert_with(|| serde_json::json!(id));
-        }
-        for (offset, content) in SPECIAL_TOKENS.iter().enumerate() {
-            vocab.insert(
-                (*content).to_string(),
-                serde_json::json!(FIRST_SPECIAL_ID + offset),
-            );
-        }
-    }
-    std::fs::write(dir.join("tokenizer.json"), serde_json::to_string(&tok)?)?;
-    std::fs::write(
-        dir.join("tokenizer_config.json"),
-        serde_json::json!({
-            "bos_token": "<s>",
-            "eos_token": "</s>",
-            "unk_token": "<unk>"
-        })
-        .to_string(),
-    )?;
+    write_extended_tokenizer(dir, BASE_TOKENIZER, FIRST_SPECIAL_ID, &SPECIAL_TOKENS)?;
     let pre = serde_json::json!({
         "patch_size": V_PATCH,
         "merge_size": V_MERGE,
@@ -813,136 +687,21 @@ fn export_glm4v_gguf(
     tensors: &HashMap<String, Tensor>,
     is_glm_ocr: bool,
 ) -> anyhow::Result<(tempfile::TempDir, String, String)> {
-    let gguf_dir = tempfile::tempdir()?;
-    let text_file = "text.gguf".to_string();
-    let mmproj_file = "mmproj.gguf".to_string();
-    let source = HfGgufSource::open(
+    export_glm_vl_gguf(
         hf_dir,
-        &ConvertOptions {
-            outtype: Some(FloatType::F32),
-            tokenizer_pre: Some("default".to_string()),
+        tensors,
+        &GlmMmprojExportSpec {
+            projector_type: "glm4v",
+            v_hidden: V_HIDDEN,
+            v_ffn: MERGER_INTER,
+            v_depth: V_DEPTH,
+            v_heads: V_HEADS,
+            v_patch: V_PATCH,
+            v_merge: V_MERGE,
+            swiglu_clamp: None,
+            include_post_conv_and_pos_emb: !is_glm_ocr,
         },
-    )?;
-    requantize_source(
-        &source,
-        &gguf_dir.path().join(&text_file),
-        &float_plan(),
-        |_, _, _| {},
-    )?;
-
-    let meta: Vec<(&str, GgufValue)> = vec![
-        ("general.architecture", GgufValue::String("clip".into())),
-        ("clip.has_vision_encoder", GgufValue::Bool(true)),
-        ("clip.projector_type", GgufValue::String("glm4v".into())),
-        (
-            "clip.vision.embedding_length",
-            GgufValue::U32(V_HIDDEN as u32),
-        ),
-        (
-            "clip.vision.feed_forward_length",
-            GgufValue::U32(MERGER_INTER as u32),
-        ),
-        ("clip.vision.block_count", GgufValue::U32(V_DEPTH as u32)),
-        (
-            "clip.vision.attention.head_count",
-            GgufValue::U32(V_HEADS as u32),
-        ),
-        ("clip.vision.patch_size", GgufValue::U32(V_PATCH as u32)),
-        (
-            "clip.vision.spatial_merge_size",
-            GgufValue::U32(V_MERGE as u32),
-        ),
-        (
-            "clip.vision.attention.layer_norm_epsilon",
-            GgufValue::F32(1e-5),
-        ),
-    ];
-
-    let mut q_tensors: Vec<(String, QTensor)> = Vec::new();
-    let push_t =
-        |list: &mut Vec<(String, QTensor)>, name: String, t: &Tensor| -> anyhow::Result<()> {
-            list.push((name, QTensor::quantize(&t.contiguous()?, GgmlDType::F32)?));
-            Ok(())
-        };
-
-    let patch_w = &tensors["model.visual.patch_embed.proj.weight"];
-    push_t(
-        &mut q_tensors,
-        "v.patch_embd.weight".into(),
-        &patch_w.narrow(2, 0, 1)?.squeeze(2)?,
-    )?;
-    push_t(
-        &mut q_tensors,
-        "v.patch_embd.weight.1".into(),
-        &patch_w.narrow(2, 1, 1)?.squeeze(2)?,
-    )?;
-    push_t(
-        &mut q_tensors,
-        "v.patch_embd.bias".into(),
-        &tensors["model.visual.patch_embed.proj.bias"],
-    )?;
-    if !is_glm_ocr {
-        push_t(
-            &mut q_tensors,
-            "v.norm_embd.weight".into(),
-            &tensors["model.visual.post_conv_layernorm.weight"],
-        )?;
-        push_t(
-            &mut q_tensors,
-            "v.position_embd.weight".into(),
-            &tensors["model.visual.embeddings.position_embedding.weight"],
-        )?;
-    }
-    for i in 0..V_DEPTH {
-        let s = format!("model.visual.blocks.{i}");
-        let g = format!("v.blk.{i}");
-        for (dst, src) in [
-            ("ln1.weight", "norm1.weight"),
-            ("ln2.weight", "norm2.weight"),
-            ("attn_qkv.weight", "attn.qkv.weight"),
-            ("attn_qkv.bias", "attn.qkv.bias"),
-            ("attn_q_norm.weight", "attn.q_norm.weight"),
-            ("attn_k_norm.weight", "attn.k_norm.weight"),
-            ("attn_out.weight", "attn.proj.weight"),
-            ("attn_out.bias", "attn.proj.bias"),
-            ("ffn_gate.weight", "mlp.gate_proj.weight"),
-            ("ffn_gate.bias", "mlp.gate_proj.bias"),
-            ("ffn_up.weight", "mlp.up_proj.weight"),
-            ("ffn_up.bias", "mlp.up_proj.bias"),
-            ("ffn_down.weight", "mlp.down_proj.weight"),
-            ("ffn_down.bias", "mlp.down_proj.bias"),
-        ] {
-            let full = format!("{s}.{src}");
-            if let Some(t) = tensors.get(&full) {
-                push_t(&mut q_tensors, format!("{g}.{dst}"), t)?;
-            }
-        }
-    }
-    for (dst, src) in [
-        ("v.post_ln.weight", "model.visual.post_layernorm.weight"),
-        ("mm.patch_merger.weight", "model.visual.downsample.weight"),
-        ("mm.patch_merger.bias", "model.visual.downsample.bias"),
-        ("mm.model.fc.weight", "model.visual.merger.proj.weight"),
-        (
-            "mm.post_norm.weight",
-            "model.visual.merger.post_projection_norm.weight",
-        ),
-        (
-            "mm.post_norm.bias",
-            "model.visual.merger.post_projection_norm.bias",
-        ),
-        ("mm.gate.weight", "model.visual.merger.gate_proj.weight"),
-        ("mm.up.weight", "model.visual.merger.up_proj.weight"),
-        ("mm.down.weight", "model.visual.merger.down_proj.weight"),
-    ] {
-        push_t(&mut q_tensors, dst.into(), &tensors[src])?;
-    }
-
-    let mut file = std::fs::File::create(gguf_dir.path().join(&mmproj_file))?;
-    let meta_refs: Vec<(&str, &GgufValue)> = meta.iter().map(|(k, v)| (*k, v)).collect();
-    let refs: Vec<(&str, &QTensor)> = q_tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
-    gguf_file::write(&mut file, &meta_refs, &refs)?;
-    Ok((gguf_dir, text_file, mmproj_file))
+    )
 }
 
 fn python_reference_logits(
@@ -1159,82 +918,16 @@ fn run_raw_forward(
     Ok(logits.squeeze(0)?.squeeze(0)?.to_vec1::<f32>()?)
 }
 
-fn assert_max_diff(label: &str, a: &[f32], b: &[f32], tol: f32) -> anyhow::Result<f32> {
-    anyhow::ensure!(
-        a.len() == b.len(),
-        "{label}: len {} != {}",
-        a.len(),
-        b.len()
-    );
-    let max_diff = a
-        .iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max);
-    anyhow::ensure!(
-        max_diff < tol,
-        "{label}: max_diff {max_diff} exceeds tol {tol}"
-    );
-    Ok(max_diff)
-}
-
 fn image_request(images: Vec<image::DynamicImage>) -> RequestBuilder {
-    RequestBuilder::from(MultimodalMessages::new().add_image_message(
-        TextMessageRole::User,
-        "Describe.",
-        images,
-    ))
-    .set_sampler_max_len(MAX_LEN)
-    .set_sampler_topk(1)
-    .return_logprobs(true)
-    .set_sampler_topn_logprobs(1)
+    crate::tiny_harness::image_request("Describe.", images, MAX_LEN)
 }
 
 fn video_request(videos: Vec<VideoInput>) -> RequestBuilder {
-    RequestBuilder::from(MultimodalMessages::new().add_video_message(
-        TextMessageRole::User,
-        "Watch.",
-        videos,
-    ))
-    .set_sampler_max_len(MAX_LEN)
-    .set_sampler_topk(1)
-    .return_logprobs(true)
-    .set_sampler_topn_logprobs(1)
+    crate::tiny_harness::video_request("Watch.", videos, MAX_LEN)
 }
 
 fn text_request(prompt: &str) -> RequestBuilder {
-    let mut msgs = inference::TextMessages::new();
-    msgs = msgs.add_message(TextMessageRole::User, prompt);
-    RequestBuilder::from(msgs)
-        .set_sampler_max_len(MAX_LEN)
-        .set_sampler_topk(1)
-        .return_logprobs(true)
-        .set_sampler_topn_logprobs(1)
-}
-
-fn trace(resp: &inference::ChatCompletionResponse) -> Vec<(u32, f32)> {
-    resp.choices[0]
-        .logprobs
-        .as_ref()
-        .and_then(|lp| lp.content.as_ref())
-        .map(|toks| {
-            toks.iter()
-                .map(|t| (t.top_logprobs[0].token, t.top_logprobs[0].logprob))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn assert_trace_matches(label: &str, a: &[(u32, f32)], b: &[(u32, f32)], tol: f32) {
-    assert_eq!(a.len(), b.len(), "{label}: trace len mismatch");
-    for (i, ((ta, la), (tb, lb))) in a.iter().zip(b.iter()).enumerate() {
-        assert_eq!(ta, tb, "{label} step {i}: token {ta} != {tb}");
-        assert!(
-            (la - lb).abs() < tol,
-            "{label} step {i}: logprob {la} vs {lb} (diff {}, tol {tol})",
-            (la - lb).abs()
-        );
-    }
+    chat_request(prompt, MAX_LEN)
 }
 
 #[test]
