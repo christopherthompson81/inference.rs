@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Parser;
 use inference_json::FromJson;
-use inference_models_other::inkling2_vision::{VisionConfig, VisionTower};
+use inference_models_ssm::inkling2_vision::{VisionConfig, VisionTower};
 use inference_quant::ShardedSafeTensors;
 use inference_tensor::{DType, Device, Tensor};
 

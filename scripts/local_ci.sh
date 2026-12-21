@@ -62,7 +62,7 @@ done
 CLIPPY=(clippy --workspace --bins --tests --examples)
 TEST_TARGETS=(--workspace --lib --bins --tests)
 # examples/rust links only on request (`-p inference-examples --example <name>`); clippy type-checks every example.
-SLIM_FAMILIES=("" models-gemma models-llama models-other models-phi models-qwen)
+SLIM_FAMILIES=("" models-deepseek models-gemma models-llama models-other models-phi models-qwen models-ssm)
 # --workspace keeps the tests' feature unification, so the cdylib reuses their artifacts instead of rebuilding deps.
 BINDINGS=(build --workspace --lib --example tiny_checkpoint)
 CSHARP=bindings/csharp

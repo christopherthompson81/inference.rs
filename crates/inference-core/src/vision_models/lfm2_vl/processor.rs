@@ -1,7 +1,7 @@
-use inference_models_other::lfm2_vl::inputs_processor::{
+use inference_models_ssm::lfm2_vl::inputs_processor::{
     IMAGE_END, IMAGE_START, IMAGE_THUMBNAIL, IMAGE_TOKEN, Lfm2VlImageProcessor,
 };
-use inference_models_other::loaders::Lfm2VlLoader;
+use inference_models_ssm::loaders::Lfm2VlLoader;
 
 use super::config::Config;
 use crate::pipeline::MessagesAction;

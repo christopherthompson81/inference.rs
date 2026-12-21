@@ -43,11 +43,13 @@ tokenizers.workspace = true
 default = ["all-models", "code-execution"]
 # Model families; an integrator shipping one family builds with --no-default-features and just that one.
 all-models = ["inference-api/all-models"]
+models-deepseek = ["inference-api/models-deepseek"]
 models-gemma = ["inference-api/models-gemma"]
 models-llama = ["inference-api/models-llama"]
 models-other = ["inference-api/models-other"]
 models-phi = ["inference-api/models-phi"]
 models-qwen = ["inference-api/models-qwen"]
+models-ssm = ["inference-api/models-ssm"]
 cuda = ["inference-tensor/cuda", "inference-api/cuda", "inference-layout/cuda"]
 metal = ["inference-tensor/metal", "inference-api/metal", "inference-layout/metal"]
 vulkan = ["inference-tensor/vulkan", "inference-api/vulkan"]

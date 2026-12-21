@@ -2,11 +2,13 @@
 // Shared helpers go unused when a family is off; the all-families lint still catches real dead code.
 #![cfg_attr(
     not(all(
+        feature = "models-deepseek",
         feature = "models-gemma",
         feature = "models-llama",
         feature = "models-other",
         feature = "models-phi",
-        feature = "models-qwen"
+        feature = "models-qwen",
+        feature = "models-ssm"
     )),
     allow(dead_code, unused_imports, unused_macros)
 )]
@@ -113,7 +115,7 @@ pub use inkling2_recipe::{
     INKLING2_RECIPE_C, Inkling2Recipe, ensure_inkling2_recipe, inkling2_checkpoint_dir,
     inkling2_recipe_bytes, inkling2_recipe_path, is_inkling2_checkpoint,
 };
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-ssm")]
 pub use inkling2_recipe::{Inkling2CheckpointSource, write_inkling2_recipe};
 pub use qwen4_recipe::{
     QWEN4_LIGHT_RECIPE, Qwen4FloatGguf, ensure_qwen4_recipe, is_qwen4_float_gguf, qwen4_float_gguf,

@@ -22,9 +22,9 @@ macro_rules! processor_factory {
     };
 }
 
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-deepseek")]
 pub(crate) mod deepseek_ocr;
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-deepseek")]
 pub(crate) mod deepseek_v4;
 #[cfg(feature = "models-gemma")]
 pub(crate) mod gemma3;
@@ -32,29 +32,29 @@ pub(crate) mod gemma3;
 pub(crate) mod gemma3n;
 #[cfg(feature = "models-gemma")]
 pub(crate) mod gemma4;
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-deepseek")]
 pub(crate) mod glm4v;
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-deepseek")]
 pub(crate) mod glm5_next_vl;
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-deepseek")]
 pub(crate) mod glm5v;
 #[cfg(feature = "models-llama")]
 pub(crate) mod glm_asr;
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-ssm")]
 pub(crate) mod granite4_vision;
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-ssm")]
 pub(crate) mod granite_speech;
 #[cfg(feature = "models-llama")]
 pub(crate) mod idefics2;
 #[cfg(feature = "models-llama")]
 pub(crate) mod idefics3;
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-ssm")]
 pub(crate) mod inkling2;
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-deepseek")]
 pub(crate) mod kimi_k3;
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-deepseek")]
 pub(crate) mod kimi_vl;
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-ssm")]
 pub(crate) mod lfm2_vl;
 #[cfg(feature = "models-llama")]
 pub(crate) mod llama4;
@@ -72,9 +72,9 @@ pub(crate) mod mistral3;
 pub(crate) mod mllama;
 #[cfg(feature = "models-qwen")]
 pub(crate) mod muse_glimmer;
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-ssm")]
 pub(crate) mod nemotron_omni;
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-ssm")]
 pub(crate) mod nemotron_transcribe;
 #[cfg(feature = "models-other")]
 pub(crate) mod paddleocr_vl;

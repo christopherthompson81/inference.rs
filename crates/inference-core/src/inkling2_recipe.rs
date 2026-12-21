@@ -48,24 +48,24 @@ pub const INKLING2_RECIPE_C_EXPERTS: &[(&str, &str)] =
 
 /// Whether `dir` holds one of Inkling 2's own checkpoints (thinkingmachines' releases).
 pub fn is_inkling2_checkpoint(dir: &Path) -> bool {
-    cfg!(feature = "models-other")
+    cfg!(feature = "models-ssm")
         && inference_gguf::official_checkpoint_experts(dir).is_ok_and(|experts| experts.is_some())
 }
 
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-ssm")]
 // a dense tensor: the model's name it reads from the checkpoint by, and whether the GGUF stores its transpose
 struct Dense {
     native: String,
     transposed: bool,
 }
 
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-ssm")]
 /// One of Inkling 2's own checkpoints laid out as llama.cpp's `inkling2_loop` GGUF: its dense tensors at F32 (the
 /// checkpoint's BF16 exactly), its expert stacks listed for the plan's checkpoint to read.
 pub struct Inkling2CheckpointSource {
     header: Header,
     metadata: Vec<(String, Value)>,
-    official: inference_models_other::Inkling2OfficialTensors,
+    official: inference_models_ssm::Inkling2OfficialTensors,
     dense: HashMap<String, Dense>,
     // the last tensor read, as the requantizer reads one at a time
     last: Mutex<Option<(String, Arc<Vec<u8>>)>>,
@@ -81,7 +81,7 @@ fn safetensors(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-ssm")]
 impl Inkling2CheckpointSource {
     pub fn open(dir: &Path) -> Result<Self> {
         let config: serde_json::Value = serde_json::from_str(
@@ -90,7 +90,7 @@ impl Inkling2CheckpointSource {
         let text = config
             .get("text_config")
             .context("Inkling 2's config has no `text_config`")?;
-        let cfg = inference_models_other::inkling2::Config::from_json(&text.to_string())?;
+        let cfg = inference_models_ssm::inkling2::Config::from_json(&text.to_string())?;
         let vb = from_mmaped_safetensors(
             safetensors(dir)?,
             Some(DType::F32),
@@ -101,7 +101,7 @@ impl Inkling2CheckpointSource {
             |_| true,
             Arc::new(|_| DeviceForLoadTensor::Base),
         )?;
-        let official = inference_models_other::Inkling2OfficialTensors::open(&cfg, vb)?
+        let official = inference_models_ssm::Inkling2OfficialTensors::open(&cfg, vb)?
             .with_context(|| format!("`{}` is no Inkling 2 checkpoint", dir.display()))?;
         let mut tensor_order = Vec::new();
         let mut tensor_infos = HashMap::new();
@@ -194,7 +194,7 @@ impl Inkling2CheckpointSource {
     }
 }
 
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-ssm")]
 // llama.cpp's order: the embedding first, then each block's tensors, then the output's
 fn gguf_order(name: &str) -> (usize, usize, String) {
     match name
@@ -207,7 +207,7 @@ fn gguf_order(name: &str) -> (usize, usize, String) {
     }
 }
 
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-ssm")]
 impl RequantizeSource for Inkling2CheckpointSource {
     fn header(&self) -> &Header {
         &self.header
@@ -233,7 +233,7 @@ impl RequantizeSource for Inkling2CheckpointSource {
     }
 }
 
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-ssm")]
 /// The plan writing `recipe_kind` from the checkpoint in `dir`, quantizing on `gpu` where its quantizers cover a type.
 pub fn inkling2_recipe_plan(
     dir: &Path,
@@ -295,7 +295,7 @@ pub fn inkling2_recipe_plan(
     })
 }
 
-#[cfg(feature = "models-other")]
+#[cfg(feature = "models-ssm")]
 /// `recipe` written from the Inkling 2 checkpoint in `dir` to `dst`; `progress` hears each tensor as it starts.
 pub fn write_inkling2_recipe(
     dir: &Path,
@@ -430,12 +430,12 @@ pub fn ensure_inkling2_recipe(dir: &Path, path: &Path, gpu: Option<Device>) -> R
         path.display()
     );
     let start = std::time::Instant::now();
-    #[cfg(not(feature = "models-other"))]
+    #[cfg(not(feature = "models-ssm"))]
     let summary: Result<RequantizeSummary> = {
         let _ = gpu;
         Err(anyhow::anyhow!("this build has no Inkling 2 model"))
     };
-    #[cfg(feature = "models-other")]
+    #[cfg(feature = "models-ssm")]
     let summary = write_inkling2_recipe(dir, &partial, Inkling2Recipe::C, gpu, |i, n, name| {
         tracing::debug!("[{}/{n}] {name}", i + 1);
     });

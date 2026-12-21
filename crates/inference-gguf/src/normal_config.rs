@@ -4876,16 +4876,21 @@ fn ratio_f64(
 mod tests {
     use super::*;
     mod models {
+        pub use inference_models_deepseek::{
+            deepseek, deepseek_v4, glm_moe_dsa, glm4, glm4_moe, glm4_moe_lite, kimi_k3, kimi_linear,
+        };
         pub use inference_models_gemma::{gemma, gemma2};
         pub use inference_models_llama::{llama, mistral, mixtral, smollm3};
         pub use inference_models_other::{
-            deepseek, deepseek_v4, ernie4_5, exaone, exaone_moe, exaone4, falcon_h1, glm_moe_dsa,
-            glm4, glm4_moe, glm4_moe_lite, gpt_oss, granite, hunyuan_v1_dense, hunyuan_v1_moe,
-            inkling2, jamba, kimi_k3, kimi_linear, lfm2, mamba, mamba2, minimax_01, minimax_m2,
-            minimax_m3, nemotron_h, olmo, rwkv_hybrid, rwkv6, rwkv7, seed_oss, starcoder2,
+            ernie4_5, exaone, exaone_moe, exaone4, gpt_oss, hunyuan_v1_dense, hunyuan_v1_moe,
+            minimax_01, minimax_m2, minimax_m3, olmo, seed_oss, starcoder2,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{qwen1, qwen2, qwen2_moe, qwen3, qwen3_moe, qwen3_next};
+        pub use inference_models_ssm::{
+            falcon_h1, granite, inkling2, jamba, lfm2, mamba, mamba2, nemotron_h, rwkv_hybrid,
+            rwkv6, rwkv7,
+        };
     }
     use std::collections::HashSet;
     use strum::IntoEnumIterator;
@@ -5633,7 +5638,7 @@ mod tests {
             NormalLoaderType::Glm5Next => assert_deserializes(
                 loader,
                 config,
-                inference_models_other::glm5_next::Config::from_json,
+                inference_models_deepseek::glm5_next::Config::from_json,
             ),
             NormalLoaderType::GptOss => {
                 assert_deserializes(loader, config, models::gpt_oss::Config::from_json)

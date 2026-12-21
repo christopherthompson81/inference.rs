@@ -769,7 +769,7 @@ async fn deepseek_v4_tiny_mtp_hf_and_gguf_match_non_mtp() -> anyhow::Result<()> 
 
 #[test]
 fn deepseek_v4_verify_rollback_matches_clean_prefix() -> anyhow::Result<()> {
-    use inference_models_other::deepseek_v4::{DeepseekV4, DeepseekV4Config};
+    use inference_models_deepseek::deepseek_v4::{DeepseekV4, DeepseekV4Config};
     use inference_nn::{
         attention::FlashParams,
         device_map::DummyDeviceMapper,

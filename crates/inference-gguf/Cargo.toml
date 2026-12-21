@@ -27,11 +27,13 @@ tracing.workspace = true
 
 [dev-dependencies]
 hf-hub.workspace = true
+inference-models-deepseek.workspace = true
 inference-models-gemma.workspace = true
 inference-models-llama.workspace = true
 inference-models-other.workspace = true
 inference-models-phi.workspace = true
 inference-models-qwen.workspace = true
+inference-models-ssm.workspace = true
 rand.workspace = true
 strum.workspace = true
 tempfile.workspace = true

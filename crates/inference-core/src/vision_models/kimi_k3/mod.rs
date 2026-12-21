@@ -1,5 +1,5 @@
-use inference_models_other::kimi_k3_vl::{Config, inputs_processor::KimiK3VlInputsProcessor};
-use inference_models_other::loaders::KimiK3VlLoader;
+use inference_models_deepseek::kimi_k3_vl::{Config, inputs_processor::KimiK3VlInputsProcessor};
+use inference_models_deepseek::loaders::KimiK3VlLoader;
 
 use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor_with_placeholder;

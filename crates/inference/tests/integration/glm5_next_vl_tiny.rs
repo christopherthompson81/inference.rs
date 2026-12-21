@@ -14,7 +14,7 @@ use inference::{
     PagedAttentionMetaBuilder, RequestBuilder, TextMessageRole, VideoInput,
 };
 use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
-use inference_models_other::glm5_next_vl::{Config, Glm5NextVlModel, Glm5NextVlSpecificArgs};
+use inference_models_deepseek::glm5_next_vl::{Config, Glm5NextVlModel, Glm5NextVlSpecificArgs};
 use inference_nn::attention::FlashParams;
 use inference_nn::device_map::DummyDeviceMapper;
 use inference_nn::gdn::RecurrentBatchKind;

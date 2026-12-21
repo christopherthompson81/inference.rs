@@ -12,6 +12,7 @@ members = [
     "crates/inference-core",
     "crates/inference-nn",
     "crates/inference-models-decision",
+    "crates/inference-models-deepseek",
     "crates/inference-models-diffusion",
     "crates/inference-models-gemma",
     "crates/inference-models-llama",
@@ -20,6 +21,7 @@ members = [
     "crates/inference-drafters",
     "crates/inference-models-qwen",
     "crates/inference-models-speech",
+    "crates/inference-models-ssm",
     "crates/inference",
     "crates/inference-vision",
     "crates/inference-layout",
@@ -62,6 +64,7 @@ default-members = [
     "crates/inference-core",
     "crates/inference-nn",
     "crates/inference-models-decision",
+    "crates/inference-models-deepseek",
     "crates/inference-models-diffusion",
     "crates/inference-models-gemma",
     "crates/inference-models-llama",
@@ -70,6 +73,7 @@ default-members = [
     "crates/inference-drafters",
     "crates/inference-models-qwen",
     "crates/inference-models-speech",
+    "crates/inference-models-ssm",
     "crates/inference",
     "crates/inference-vision",
     "crates/inference-layout",
@@ -267,9 +271,11 @@ cutile = "=0.3.1"
 inference-core = { path = "crates/inference-core", version = "0.0.27", default-features = false }
 inference-nn = { path = "crates/inference-nn", version = "0.0.27" }
 inference-models-diffusion = { path = "crates/inference-models-diffusion", version = "0.0.27" }
+inference-models-deepseek = { path = "crates/inference-models-deepseek", version = "0.0.27" }
 inference-models-gemma = { path = "crates/inference-models-gemma", version = "0.0.27" }
 inference-models-llama = { path = "crates/inference-models-llama", version = "0.0.27" }
 inference-models-other = { path = "crates/inference-models-other", version = "0.0.27" }
+inference-models-ssm = { path = "crates/inference-models-ssm", version = "0.0.27" }
 inference-models-phi = { path = "crates/inference-models-phi", version = "0.0.27" }
 inference-drafters = { path = "crates/inference-drafters", version = "0.0.27" }
 inference-models-qwen = { path = "crates/inference-models-qwen", version = "0.0.27" }

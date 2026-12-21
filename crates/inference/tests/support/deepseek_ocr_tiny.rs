@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use inference_models_other::deepseek_ocr::{Config, DeepseekOcrModel};
+use inference_models_deepseek::deepseek_ocr::{Config, DeepseekOcrModel};
 use inference_nn::paged_attention::AttentionImplementation;
 
 #[path = "recording.rs"]

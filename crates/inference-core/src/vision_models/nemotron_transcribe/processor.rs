@@ -1,5 +1,5 @@
-use inference_models_other::loaders::NemotronTranscribeLoader;
-use inference_models_other::nemotron_transcribe::inputs_processor::{
+use inference_models_ssm::loaders::NemotronTranscribeLoader;
+use inference_models_ssm::nemotron_transcribe::inputs_processor::{
     AUDIO_TOKEN, NemotronTranscribeInputsProcessor,
 };
 

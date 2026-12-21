@@ -1,7 +1,7 @@
-use inference_models_other::granite_speech::inputs_processor::{
+use inference_models_ssm::granite_speech::inputs_processor::{
     AUDIO_TOKEN, GraniteSpeechInputsProcessor,
 };
-use inference_models_other::loaders::GraniteSpeechLoader;
+use inference_models_ssm::loaders::GraniteSpeechLoader;
 
 use super::config::Config;
 use crate::pipeline::MessagesAction;

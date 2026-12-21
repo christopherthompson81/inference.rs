@@ -1,7 +1,7 @@
-use inference_models_other::kimi_vl::{
+use inference_models_deepseek::kimi_vl::{
     Config, KimiVlVariant, inputs_processor::KimiVlInputsProcessor,
 };
-use inference_models_other::loaders::{KimiK25Loader, KimiVlLoader};
+use inference_models_deepseek::loaders::{KimiK25Loader, KimiVlLoader};
 
 use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor_with_placeholder;

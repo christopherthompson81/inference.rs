@@ -1,0 +1,84 @@
+//! Loaders for the DeepSeek, GLM, and Kimi families: config parsing, weight sizing, ISQ patterns and prompt prefixes.
+
+use std::fmt::Debug;
+use std::sync::Arc;
+
+use anyhow::Result;
+use inference_nn::attention::ATTENTION_CHUNK_SIZE;
+use inference_nn::bias_if;
+use inference_nn::device_map::{AutoDeviceMapParams, DeviceMapper};
+use inference_nn::loaders::*;
+use inference_nn::matformer::MatformerSliceConfig;
+use inference_nn::model::{MultimodalModel, NormalLoadingMetadata, NormalModel};
+use inference_nn::paged_attention::{
+    AttentionImplementation, ModelConfigLike, ModelConfigMetadata,
+};
+use inference_nn::utils::varbuilder_utils::DeviceForLoadTensor;
+use inference_quant::ShardedVarBuilder;
+use inference_tensor::DType;
+use regex::Regex;
+
+mod deepseek;
+mod deepseek_family;
+mod deepseek_ocr;
+mod deepseek_v4;
+mod deepseek_v4_vl;
+mod glm4;
+mod glm4_moe;
+mod glm4_moe_lite;
+mod glm4v;
+mod glm5_next;
+mod glm5_next_vl;
+mod glm5v;
+mod glm_moe_dsa;
+mod kimi_k3;
+mod kimi_k3_vl;
+mod kimi_linear;
+mod kimi_vl;
+
+#[cfg(test)]
+mod sizing_tests;
+
+pub use deepseek::*;
+pub use deepseek_ocr::*;
+pub use deepseek_v4::*;
+pub use deepseek_v4_vl::*;
+pub use glm_moe_dsa::*;
+pub use glm4::*;
+pub use glm4_moe::*;
+pub use glm4_moe_lite::*;
+pub use glm4v::*;
+pub use glm5_next::*;
+pub use glm5_next_vl::*;
+pub use glm5v::*;
+pub use kimi_k3::*;
+pub use kimi_k3_vl::*;
+pub use kimi_linear::*;
+pub use kimi_vl::*;
+
+inference_nn::boxed_loaders!(
+    NormalModelLoader:
+    DeepSeekV2Loader,
+    DeepSeekV3Loader,
+    DeepSeekV32Loader,
+    DeepSeekV4Loader,
+    GLM4Loader,
+    GLM4MoeLiteLoader,
+    GLM4MoeLoader,
+    Glm5NextLoader,
+    GlmMoeDsaLoader,
+    KimiK3Loader,
+    KimiLinearLoader,
+);
+inference_nn::boxed_loaders!(
+    MultimodalModelLoader:
+    DeepSeekV4VlLoader,
+    DeepseekOcrLoader,
+    Glm4vLoader,
+    Glm4vMoeLoader,
+    Glm5NextVlLoader,
+    Glm5vLoader,
+    KimiK25Loader,
+    KimiK3VlLoader,
+    KimiVlLoader,
+);

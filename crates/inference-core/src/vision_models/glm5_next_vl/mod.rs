@@ -1,5 +1,7 @@
-use inference_models_other::glm5_next_vl::{Config, inputs_processor::Glm5NextVlInputsProcessor};
-use inference_models_other::loaders::Glm5NextVlLoader;
+use inference_models_deepseek::glm5_next_vl::{
+    Config, inputs_processor::Glm5NextVlInputsProcessor,
+};
+use inference_models_deepseek::loaders::Glm5NextVlLoader;
 
 use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor_with_placeholder;

@@ -36,10 +36,12 @@ inference-audio.workspace = true
 inference-gguf.workspace = true
 inference-layout.workspace = true
 inference-models-diffusion.workspace = true
+inference-models-deepseek.workspace = true
 inference-models-gemma.workspace = true
 inference-models-llama.workspace = true
 inference-models-other.workspace = true
 inference-models-speech.workspace = true
+inference-models-ssm.workspace = true
 inference-models-qwen.workspace = true
 inference-nn.workspace = true
 inference-quant.workspace = true
@@ -56,11 +58,13 @@ no-default-features = true
 [features]
 default = ["all-models"]
 all-models = ["inference-api/all-models"]
+models-deepseek = ["inference-api/models-deepseek"]
 models-gemma = ["inference-api/models-gemma"]
 models-llama = ["inference-api/models-llama"]
 models-other = ["inference-api/models-other"]
 models-phi = ["inference-api/models-phi"]
 models-qwen = ["inference-api/models-qwen"]
+models-ssm = ["inference-api/models-ssm"]
 # NVIDIA CUDA GPU support
 cuda = ["inference-api/cuda"]
 cutile = ["cuda", "inference-api/cutile"]

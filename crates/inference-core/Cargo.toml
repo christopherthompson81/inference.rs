@@ -50,12 +50,14 @@ inference-nn.workspace = true
 inference-gguf.workspace = true
 inference-models-diffusion.workspace = true
 inference-drafters = { workspace = true, optional = true }
+inference-models-deepseek = { workspace = true, optional = true }
 inference-models-gemma = { workspace = true, optional = true }
 inference-models-llama = { workspace = true, optional = true }
 inference-models-other = { workspace = true, optional = true }
 inference-models-phi = { workspace = true, optional = true }
 inference-models-qwen = { workspace = true, optional = true }
 inference-models-speech.workspace = true
+inference-models-ssm = { workspace = true, optional = true }
 utoipa = { workspace = true, optional = true }
 regex.workspace = true
 as-any.workspace = true
@@ -75,12 +77,14 @@ objc = { workspace = true, optional = true }
 
 [features]
 default = ["all-models"]
-all-models = ["models-gemma", "models-llama", "models-other", "models-phi", "models-qwen"]
+all-models = ["models-deepseek", "models-gemma", "models-llama", "models-other", "models-phi", "models-qwen", "models-ssm"]
+models-deepseek = ["dep:inference-models-deepseek"]
 models-gemma = ["dep:inference-models-gemma", "inference-gguf/models-gemma"]
 models-llama = ["dep:inference-models-llama"]
-models-other = ["dep:inference-models-other", "drafters"]
+models-other = ["dep:inference-models-other"]
 models-phi = ["dep:inference-models-phi"]
 models-qwen = ["dep:inference-models-qwen", "drafters"]
+models-ssm = ["dep:inference-models-ssm", "drafters"]
 # external drafters (DFlash, DSpark), for the families whose targets draft with them
 drafters = ["dep:inference-drafters"]
 cuda = [
@@ -90,11 +94,13 @@ cuda = [
     "inference-paged-attn/cuda",
     "inference-nn/cuda",
     "inference-models-diffusion/cuda",
+    "inference-models-deepseek?/cuda",
     "inference-models-gemma?/cuda",
     "inference-models-llama?/cuda",
     "inference-models-other?/cuda",
     "inference-models-phi?/cuda",
     "inference-models-qwen?/cuda",
+    "inference-models-ssm?/cuda",
     "inference-drafters?/cuda",
     "inference-models-speech/cuda",
 ]
@@ -108,11 +114,13 @@ metal = [
     "inference-paged-attn/metal",
     "inference-nn/metal",
     "inference-models-diffusion/metal",
+    "inference-models-deepseek?/metal",
     "inference-models-gemma?/metal",
     "inference-models-llama?/metal",
     "inference-models-other?/metal",
     "inference-models-phi?/metal",
     "inference-models-qwen?/metal",
+    "inference-models-ssm?/metal",
     "inference-drafters?/metal",
     "inference-models-speech/metal",
 ]

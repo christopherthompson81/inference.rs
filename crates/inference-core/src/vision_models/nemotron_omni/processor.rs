@@ -1,5 +1,5 @@
-use inference_models_other::loaders::NemotronOmniLoader;
-use inference_models_other::nemotron_omni::inputs_processor::{
+use inference_models_ssm::loaders::NemotronOmniLoader;
+use inference_models_ssm::nemotron_omni::inputs_processor::{
     IMAGE_END, IMAGE_START, IMAGE_TOKEN, NemotronOmniInputsProcessor,
 };
 

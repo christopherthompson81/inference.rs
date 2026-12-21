@@ -14,8 +14,8 @@ use inference::{
     PagedAttentionMetaBuilder, RequestBuilder, TextMessageRole, VideoInput,
 };
 use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
-use inference_models_other::glm4v::Glm4vSpecificArgs;
-use inference_models_other::glm4v::{Glm4vConfig, Glm4vModel, Glm4vMoeConfig, Glm4vMoeModel};
+use inference_models_deepseek::glm4v::Glm4vSpecificArgs;
+use inference_models_deepseek::glm4v::{Glm4vConfig, Glm4vModel, Glm4vMoeConfig, Glm4vMoeModel};
 use inference_nn::attention::FlashParams;
 use inference_nn::device_map::DummyDeviceMapper;
 use inference_nn::model::{ModelForwardContext, MultimodalModel, NormalLoadingMetadata};
@@ -1507,7 +1507,7 @@ async fn glm4v_cpu_eager_paged_cache_sensitivity_and_gguf() -> anyhow::Result<()
         .with_tokenizer_json(dir4.path().join("tokenizer.json").to_string_lossy())
         .with_jinja_explicit(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../inference-models-other/src/glm4v/chat_template.jinja"
+            "/../inference-models-deepseek/src/glm4v/chat_template.jinja"
         ))
         .with_dtype(ModelDType::F32)
         .with_force_cpu()

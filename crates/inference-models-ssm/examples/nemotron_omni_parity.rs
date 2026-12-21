@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use inference_models_other::nemotron_omni::{
+use inference_models_ssm::nemotron_omni::{
     Config, ImagePatches, evs,
     inputs_processor::{NemotronOmniInputsProcessor, tubelet_labels, video_replacement},
     radio::RadioTower,
