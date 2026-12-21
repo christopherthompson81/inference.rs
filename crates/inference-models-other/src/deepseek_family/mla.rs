@@ -223,9 +223,9 @@ impl LayerAttention for MlaAttention {
             None
         };
         if let (Some(rotary_emb), Some(positions), Some(qp), Some(kp)) =
-            (&self.rotary_emb, &rope_positions, q_pe.take(), k_pe.take())
+            (&self.rotary_emb, &rope_positions, &q_pe, &k_pe)
         {
-            let (qp, kp) = rotary_emb.forward(&qp, &kp, positions)?;
+            let (qp, kp) = rotary_emb.forward(qp, kp, positions)?;
             q_pe = Some(qp);
             k_pe = Some(kp);
         }
