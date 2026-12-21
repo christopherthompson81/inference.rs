@@ -18,7 +18,12 @@ use super::{
 
 const QUANTIZATION_VERSION: usize = 2;
 const EXPERT_GATING_SIGMOID: usize = 2;
-const F32_ROLES: [&str; 3] = ["ffn_gate_inp", "ffn_gate_inp_shexp", "shortconv.conv"];
+const F32_ROLES: [&str; 4] = [
+    "ffn_gate_inp",
+    "ffn_gate_inp_shexp",
+    "shortconv.conv",
+    "attn_norm_2",
+];
 
 const MOE_GROUP_DEFAULTS: &[(&str, DefaultValue)] = &[
     ("n_group", DefaultValue::Count(1)),
@@ -38,7 +43,7 @@ const ROOT_TENSORS: [(&str, &str); 6] = [
     ("lm_head.weight", "output.weight"),
 ];
 
-const BLOCK_TENSORS: [(&str, &str); 58] = [
+const BLOCK_TENSORS: [(&str, &str); 61] = [
     ("input_layernorm.weight", "attn_norm.weight"),
     ("operator_norm.weight", "attn_norm.weight"),
     ("ffn_norm.weight", "ffn_norm.weight"),
@@ -59,6 +64,9 @@ const BLOCK_TENSORS: [(&str, &str); 58] = [
     ("self_attn.o_proj.weight", "attn_output.weight"),
     ("self_attn.o_proj.bias", "attn_output.bias"),
     ("self_attn.out_proj.weight", "attn_output.weight"),
+    ("self_attn.norm.weight", "attn_norm_2.weight"),
+    ("self_attn.qkv_proj.weight", "attn_qkv.weight"),
+    ("self_attn.output_gate.weight", "attn_gate.weight"),
     ("self_attn.q_norm.weight", "attn_q_norm.weight"),
     ("self_attn.k_norm.weight", "attn_k_norm.weight"),
     ("self_attn.q_layernorm.weight", "attn_q_norm.weight"),
@@ -160,6 +168,7 @@ pub(super) enum DecoderFamily {
     Exaone,
     Exaone4,
     ExaoneMoe,
+    Minimax01,
     MinimaxM2,
     GptOss,
     Glm4,
@@ -177,6 +186,7 @@ impl DecoderFamily {
             Self::Exaone => "exaone",
             Self::Exaone4 => "exaone4",
             Self::ExaoneMoe => "exaone-moe",
+            Self::Minimax01 => "minimax-01",
             Self::MinimaxM2 => "minimax-m2",
             Self::GptOss => "gpt-oss",
             Self::Glm4 => "glm4",
@@ -470,6 +480,56 @@ pub(super) fn convert(
                 hp.count("intermediate_size")?,
             )?;
         }
+        DecoderFamily::Minimax01 => {
+            w.u32(
+                key("expert_feed_forward_length"),
+                hp.count("intermediate_size")?,
+            )?;
+            let alpha = hp
+                .float(&["layernorm_full_attention_alpha", "full_attn_alpha_factor"])
+                .unwrap_or(1.0);
+            w.f32(key("residual_scale"), alpha);
+            let head_dim = match hp.find_count(&["head_dim"])? {
+                Some(d) => d,
+                None => hp.count("hidden_size")? / hp.count("num_attention_heads")?,
+            };
+            let rope = normalize_rope_parameters(&hp);
+            let rotary_dim = match hp.find_count(&["rotary_dim"])? {
+                Some(d) => d,
+                None => {
+                    let partial = full_rope_params(&rope)
+                        .get("partial_rotary_factor")
+                        .and_then(Json::as_f64)
+                        .unwrap_or(1.0);
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        clippy::cast_precision_loss
+                    )]
+                    {
+                        (head_dim as f64 * partial).round() as usize
+                    }
+                }
+            };
+            w.u32(key("rope.dimension_count"), rotary_dim)?;
+            let recurrent: Option<Vec<bool>> =
+                if let Some(types) = hp.get("layer_types").and_then(|v| v.as_array().cloned()) {
+                    Some(
+                        types
+                            .iter()
+                            .map(|t| t.as_str() == Some("linear_attention"))
+                            .collect(),
+                    )
+                } else {
+                    hp.get("attn_type_list")
+                        .and_then(|v| v.as_array().cloned())
+                        .map(|list| list.iter().map(|v| count(v) == Some(0)).collect())
+                };
+            if let Some(mut flags) = recurrent {
+                flags.resize(block_count, false);
+                w.bool_array(key("attention.recurrent_layers"), &flags);
+            }
+        }
         DecoderFamily::MinimaxM2 => {
             w.u32(
                 key("expert_feed_forward_length"),
@@ -673,9 +733,10 @@ fn tensors(
 
     let n_experts = match family {
         DecoderFamily::Ernie45Moe => Some(hp.count("moe_num_experts")?),
-        DecoderFamily::Lfm2Moe | DecoderFamily::ExaoneMoe | DecoderFamily::MinimaxM2 => {
-            hp.find_count(&["num_local_experts", "num_experts"])?
-        }
+        DecoderFamily::Lfm2Moe
+        | DecoderFamily::ExaoneMoe
+        | DecoderFamily::Minimax01
+        | DecoderFamily::MinimaxM2 => hp.find_count(&["num_local_experts", "num_experts"])?,
         DecoderFamily::Glm4Moe => hp.find_count(&["n_routed_experts"])?,
         _ => None,
     };
@@ -960,7 +1021,9 @@ fn emit_block_tensor(
         DecoderFamily::Lfm2Moe if suffix.starts_with("feed_forward.experts.") => {
             Some(("feed_forward.experts", &LFM2_EXPERTS))
         }
-        DecoderFamily::MinimaxM2 if suffix.starts_with("block_sparse_moe.experts.") => {
+        DecoderFamily::Minimax01 | DecoderFamily::MinimaxM2
+            if suffix.starts_with("block_sparse_moe.experts.") =>
+        {
             Some(("block_sparse_moe.experts", &LFM2_EXPERTS))
         }
         DecoderFamily::ExaoneMoe | DecoderFamily::Glm4Moe if suffix.starts_with("mlp.experts.") => {

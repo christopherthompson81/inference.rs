@@ -415,6 +415,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("LGAI-EXAONE/EXAONE-4.0-1.2B")],
             },
+            Self::Minimax01 => ArchMetadata {
+                families: &["MiniMax-Text-01", "MiniMax-M1"],
+                modalities: m,
+                examples: &[ex!("MiniMaxAI/MiniMax-M1-40k")],
+            },
             Self::MinimaxM2 => ArchMetadata {
                 families: &["MiniMax-M2"],
                 modalities: m,

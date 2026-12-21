@@ -1315,14 +1315,33 @@ fn bind_block_tensor(
         "attn_v" if !matches!(loader, NormalLoaderType::Phi3) => {
             Some(format!("{p}.self_attn.v_proj.{suffix}"))
         }
-        "attn_qkv" if matches!(loader, NormalLoaderType::Phi3 | NormalLoaderType::Qwen) => {
+        "attn_qkv"
+            if matches!(
+                loader,
+                NormalLoaderType::Phi3 | NormalLoaderType::Qwen | NormalLoaderType::Minimax01
+            ) =>
+        {
             Some(format!("{p}.self_attn.qkv_proj.{suffix}"))
+        }
+        "attn_norm_2" if matches!(loader, NormalLoaderType::Minimax01) => {
+            Some(format!("{p}.self_attn.norm.{suffix}"))
+        }
+        "attn_gate" if matches!(loader, NormalLoaderType::Minimax01) => {
+            Some(format!("{p}.self_attn.output_gate.{suffix}"))
         }
         "attn_output" => Some(format!(
             "{p}.self_attn.{}.{suffix}",
             if matches!(loader, NormalLoaderType::Phi2) {
                 "dense"
-            } else if matches!(loader, NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe) {
+            } else if matches!(loader, NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe)
+                || (matches!(loader, NormalLoaderType::Minimax01)
+                    && (archive
+                        .tensors()
+                        .contains_key(&format!("blk.{layer}.attn_qkv.weight"))
+                        || archive
+                            .tensors()
+                            .contains_key(&format!("blk.{layer}.attn_gate.weight"))))
+            {
                 "out_proj"
             } else {
                 "o_proj"
@@ -1974,7 +1993,10 @@ fn dense_mlp_target(
 
 fn router_target(loader: &NormalLoaderType, p: &str, suffix: &str) -> String {
     match loader {
-        NormalLoaderType::Phi3_5MoE | NormalLoaderType::Mixtral | NormalLoaderType::MinimaxM2 => {
+        NormalLoaderType::Phi3_5MoE
+        | NormalLoaderType::Mixtral
+        | NormalLoaderType::Minimax01
+        | NormalLoaderType::MinimaxM2 => {
             format!("{p}.block_sparse_moe.gate.{suffix}")
         }
         loader if is_granite(loader) => format!("{p}.block_sparse_moe.router.layer.{suffix}"),
@@ -1989,9 +2011,10 @@ fn router_target(loader: &NormalLoaderType, p: &str, suffix: &str) -> String {
 
 fn expert_target(loader: &NormalLoaderType, p: &str, projection: &str, suffix: &str) -> String {
     let module = match loader {
-        NormalLoaderType::Phi3_5MoE | NormalLoaderType::Mixtral | NormalLoaderType::MinimaxM2 => {
-            "block_sparse_moe"
-        }
+        NormalLoaderType::Phi3_5MoE
+        | NormalLoaderType::Mixtral
+        | NormalLoaderType::Minimax01
+        | NormalLoaderType::MinimaxM2 => "block_sparse_moe",
         NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe => "feed_forward",
         _ => "mlp",
     };
