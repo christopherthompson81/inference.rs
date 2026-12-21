@@ -30,6 +30,7 @@ pub mod glm4_moe;
 pub mod glm4_moe_lite;
 #[cfg(test)]
 mod glm4_tests;
+pub mod glm5_next;
 pub mod glm5v;
 pub mod glm_moe_dsa;
 pub mod gpt_oss;

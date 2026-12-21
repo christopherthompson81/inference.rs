@@ -214,7 +214,13 @@ impl FamilyLoaderSpec {
                     let wk = h * dsa.index_head_dim / weight_pack_factor;
                     let k_norm = 2 * dsa.index_head_dim;
                     let weights_proj = h * dsa.index_n_heads / weight_pack_factor;
-                    wq_b + wk + k_norm + weights_proj
+                    let kpool = if dsa.uses_kpool() {
+                        h * dsa.index_head_dim / weight_pack_factor
+                            + dsa.index_kpool * dsa.index_head_dim
+                    } else {
+                        0
+                    };
+                    wq_b + wk + k_norm + weights_proj + kpool
                 });
                 q_proj + kv_a_layernorm + kv_a_proj_with_mqa + kv_b_proj + o_proj + dsa_elems
             }
@@ -323,7 +329,7 @@ impl FamilyLoaderSpec {
                 ..
             } => (
                 q_head_dim,
-                if crate::mla::uses_mla_paged_cache(true, true) {
+                if qk_rope_head_dim > 0 && crate::mla::uses_mla_paged_cache(true, true) {
                     crate::paged_attention::KvCacheLayout::Mla {
                         kv_lora_rank,
                         kpe_head_dim: qk_rope_head_dim,

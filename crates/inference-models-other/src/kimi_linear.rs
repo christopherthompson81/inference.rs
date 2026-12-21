@@ -280,6 +280,7 @@ impl Model {
                 loading_isq,
                 comm: &comm,
                 dsa_shared: None,
+                dsa_aux_layer_idx: None,
             };
             let norm = |name: &str| {
                 RmsNorm::new(

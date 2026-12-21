@@ -283,6 +283,7 @@ class NormalLoaderType(str, Enum):
     GLM4MOELITE = "glm4moelite"
     GLM4MOE = "glm4moe"
     GLM_MOE_DSA = "glm_moe_dsa"
+    GLM5_NEXT = "glm5_next"
     QWEN3MOE = "qwen3moe"
     SMOLLM3 = "smollm3"
     GRANITEMOEHYBRID = "granitemoehybrid"

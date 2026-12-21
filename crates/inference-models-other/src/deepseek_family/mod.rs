@@ -95,6 +95,8 @@ pub struct LayerCtx<'a, A> {
     pub comm: &'a Arc<inference_quant::Comm>,
     /// Per-model shared DSA selection state connecting `"full"` and `"shared"` indexer layers.
     pub dsa_shared: Option<&'a Arc<crate::dsa::DsaSharedState>>,
+    /// Explicit auxiliary paged layer index for hybrid stacks where not every layer holds a KV cache.
+    pub dsa_aux_layer_idx: Option<usize>,
 }
 
 /// How a family's attention is built; it runs as the shared decoder's [`LayerAttention`].
@@ -450,6 +452,7 @@ impl<T: FamilyAttention> LayerBuilder for FamilyLayers<'_, T> {
             loading_isq: load.loading_isq,
             comm: load.comm,
             dsa_shared: Some(&self.dsa_shared),
+            dsa_aux_layer_idx: None,
         };
         let rotary_emb = self
             .ropes
@@ -575,7 +578,7 @@ pub fn new_family_model<T: FamilyAttention>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_nextn_mtp_head<T: FamilyAttention>(
+pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
     cfg: &FamilyConfig<T::Config>,
     vb: &ShardedVarBuilder,
     device: &Device,
@@ -602,6 +605,7 @@ fn build_nextn_mtp_head<T: FamilyAttention>(
         loading_isq,
         comm: &comm,
         dsa_shared: None,
+        dsa_aux_layer_idx: None,
     };
     let rope_dtype = stack_mapper.activation_dtype_on(device).unwrap_or(dtype);
     let rotary_emb = Arc::new(T::rope(cfg, rope_dtype, device, is_gptx)?);

@@ -181,37 +181,53 @@ impl LayerAttention for MlaAttention {
         q = q
             .reshape((bs, seq_len, self.num_attention_heads, self.q_head_dim))?
             .transpose(1, 2)?;
-        let q_split = q.split(
-            &[self.dims.qk_nope_head_dim, self.dims.qk_rope_head_dim],
-            D::Minus1,
-        )?;
-        let q_nope = q_split[0].clone();
-        let mut q_pe = q_split[1].clone();
+        let (q_nope, mut q_pe) = if self.dims.qk_rope_head_dim > 0 {
+            let q_split = q.split(
+                &[self.dims.qk_nope_head_dim, self.dims.qk_rope_head_dim],
+                D::Minus1,
+            )?;
+            (q_split[0].clone(), Some(q_split[1].clone()))
+        } else {
+            (q, None)
+        };
 
         let mut compressed_kv = self.kv_a_proj_with_mqa.forward(xs)?;
-        let ckv_split = compressed_kv.split(
-            &[self.dims.kv_lora_rank, self.dims.qk_rope_head_dim],
-            D::Minus1,
-        )?;
-        compressed_kv = ckv_split[0].clone();
-        let mut k_pe = ckv_split[1].clone();
-        k_pe = k_pe
-            .reshape((bs, seq_len, 1, self.dims.qk_rope_head_dim))?
-            .transpose(1, 2)?;
+        let mut k_pe = if self.dims.qk_rope_head_dim > 0 {
+            let ckv_split = compressed_kv.split(
+                &[self.dims.kv_lora_rank, self.dims.qk_rope_head_dim],
+                D::Minus1,
+            )?;
+            compressed_kv = ckv_split[0].clone();
+            Some(
+                ckv_split[1]
+                    .clone()
+                    .reshape((bs, seq_len, 1, self.dims.qk_rope_head_dim))?
+                    .transpose(1, 2)?,
+            )
+        } else {
+            None
+        };
 
         let ckv = self.kv_a_layernorm.forward(&compressed_kv)?;
 
-        let rope_positions = if self.rotary_emb.is_some() {
+        let rope_positions = if self.rotary_emb.is_some()
+            && self.dims.qk_rope_head_dim > 0
+            && let Some(qp) = &q_pe
+        {
             Some(
-                ctx.text_positions(q_pe.device(), q_pe.dim(2)?)?
+                ctx.text_positions(qp.device(), qp.dim(2)?)?
                     .ok_or_else(|| inference_tensor::Error::msg("missing RoPE positions"))?
                     .clone(),
             )
         } else {
             None
         };
-        if let (Some(rotary_emb), Some(positions)) = (&self.rotary_emb, &rope_positions) {
-            (q_pe, k_pe) = rotary_emb.forward(&q_pe, &k_pe, positions)?;
+        if let (Some(rotary_emb), Some(positions), Some(qp), Some(kp)) =
+            (&self.rotary_emb, &rope_positions, q_pe.take(), k_pe.take())
+        {
+            let (qp, kp) = rotary_emb.forward(&qp, &kp, positions)?;
+            q_pe = Some(qp);
+            k_pe = Some(kp);
         }
 
         let dsa_step = if let Some(DsaLayer::Full { indexer, .. }) = &self.dsa {
@@ -234,8 +250,7 @@ impl LayerAttention for MlaAttention {
             _ => None,
         };
 
-        // Paged DSA: full layers persist indexer keys and select top-k (sharing with subsequent
-        // shared layers); shared layers reuse the preceding full layer's selection.
+        // Paged DSA: full layers persist indexer keys (and pool gates) and select top-k.
         if let (
             Some(dsa_layer),
             Some(paged_attn),
@@ -258,12 +273,13 @@ impl LayerAttention for MlaAttention {
                     {
                         indexer.write_paged_keys(
                             &step.k,
+                            step.gate.as_ref(),
                             aux_key_cache,
                             aux_value_cache,
                             paged_attn,
                             input_metadata,
                         )?;
-                        if batch.max_total_len() > indexer.cfg().index_topk {
+                        if batch.max_total_len() > indexer.cfg().sparse_threshold() {
                             let topk = indexer.select_topk_paged(
                                 step,
                                 aux_key_cache,
@@ -296,13 +312,18 @@ impl LayerAttention for MlaAttention {
             };
 
             if let Some(topk_per_seq) = selected_topk {
-                let use_mla_cache = should_use_mla_cache(true, q_nope.device(), &self.kv_b_proj);
+                let use_mla_cache = self.dims.qk_rope_head_dim > 0
+                    && should_use_mla_cache(true, q_nope.device(), &self.kv_b_proj);
                 let attn_out = if use_mla_cache {
+                    let (qp, kp) = (
+                        q_pe.as_ref().expect("MLA cache needs q_pe"),
+                        k_pe.as_ref().expect("MLA cache needs k_pe"),
+                    );
                     sparse_mla_paged_attend(
                         &q_nope,
-                        &q_pe,
+                        qp,
                         &ckv,
-                        &k_pe,
+                        kp,
                         &topk_per_seq,
                         key_cache,
                         value_cache,
@@ -321,15 +342,24 @@ impl LayerAttention for MlaAttention {
                         self.dims.qk_nope_head_dim,
                         self.dims.v_head_dim,
                     )?;
-                    let q = Tensor::cat(&[&q_nope, &q_pe], D::Minus1)?.contiguous()?;
-                    let k = Tensor::cat(
-                        &[&k_nope, &k_pe.repeat((1, self.num_attention_heads, 1, 1))?],
-                        D::Minus1,
-                    )?
-                    .contiguous()?;
-                    let v_padded = v
-                        .pad_with_zeros(D::Minus1, 0, self.q_head_dim - self.dims.v_head_dim)?
-                        .contiguous()?;
+                    let (q, k) = if let (Some(qp), Some(kp)) = (&q_pe, &k_pe) {
+                        (
+                            Tensor::cat(&[&q_nope, qp], D::Minus1)?.contiguous()?,
+                            Tensor::cat(
+                                &[&k_nope, &kp.repeat((1, self.num_attention_heads, 1, 1))?],
+                                D::Minus1,
+                            )?
+                            .contiguous()?,
+                        )
+                    } else {
+                        (q_nope.contiguous()?, k_nope.contiguous()?)
+                    };
+                    let v_padded = if self.q_head_dim > self.dims.v_head_dim {
+                        v.pad_with_zeros(D::Minus1, 0, self.q_head_dim - self.dims.v_head_dim)?
+                            .contiguous()?
+                    } else {
+                        v.contiguous()?
+                    };
                     let slots = input_metadata
                         .slot_mappings
                         .get(&q.device().location())
@@ -369,9 +399,9 @@ impl LayerAttention for MlaAttention {
         let mut attn_out = if use_mla_decode {
             mla_decode_forward(
                 &q_nope,
-                &q_pe,
+                q_pe.as_ref().expect("MLA decode needs q_pe"),
                 &ckv,
-                &k_pe,
+                k_pe.as_ref().expect("MLA decode needs k_pe"),
                 &metadata,
                 &self.mla_weights,
                 &self.kv_b_proj,
@@ -385,8 +415,12 @@ impl LayerAttention for MlaAttention {
                 seq_len,
             )?
         } else {
-            let use_mla_cache =
-                should_use_mla_cache(self.paged_attn.is_some(), q_nope.device(), &self.kv_b_proj);
+            let use_mla_cache = self.dims.qk_rope_head_dim > 0
+                && should_use_mla_cache(
+                    self.paged_attn.is_some(),
+                    q_nope.device(),
+                    &self.kv_b_proj,
+                );
             // Preallocated non-paged caches use (q_head_dim, v_head_dim); only use absorbed widths when compatible.
             let absorbed_k_dim = self.dims.kv_lora_rank + self.dims.qk_rope_head_dim;
             let cache_accepts_absorbed = match &*kv_cache {
@@ -416,12 +450,18 @@ impl LayerAttention for MlaAttention {
                 (k_nope, v, q_nope, self.dims.v_head_dim)
             };
 
-            let q = Tensor::cat(&[&q_nope, &q_pe], D::Minus1)?.contiguous()?;
-            let mut k = Tensor::cat(
-                &[&k_nope, &k_pe.repeat((1, self.num_attention_heads, 1, 1))?],
-                D::Minus1,
-            )?
-            .contiguous()?;
+            let (q, mut k) = if let (Some(qp), Some(kp)) = (&q_pe, &k_pe) {
+                (
+                    Tensor::cat(&[&q_nope, qp], D::Minus1)?.contiguous()?,
+                    Tensor::cat(
+                        &[&k_nope, &kp.repeat((1, self.num_attention_heads, 1, 1))?],
+                        D::Minus1,
+                    )?
+                    .contiguous()?,
+                )
+            } else {
+                (q_nope.contiguous()?, k_nope.contiguous()?)
+            };
 
             if use_mla_cache {
                 mla_cache_forward(
@@ -429,7 +469,7 @@ impl LayerAttention for MlaAttention {
                     &k,
                     &v,
                     &ckv,
-                    &k_pe,
+                    k_pe.as_ref().expect("MLA cache needs k_pe"),
                     attention_mask,
                     ctx.seqlen_offsets(),
                     &metadata,
@@ -452,26 +492,32 @@ impl LayerAttention for MlaAttention {
                 let output = match &self.paged_attn {
                     Some(paged_attn) => match metadata {
                         Some(((key_cache, value_cache), input_metadata)) => {
-                            let v = v
-                                .pad_with_zeros(
+                            let v = if self.q_head_dim > self.dims.v_head_dim {
+                                v.pad_with_zeros(
                                     D::Minus1,
                                     0,
                                     self.q_head_dim - self.dims.v_head_dim,
                                 )?
-                                .contiguous()?;
-                            paged_attn
-                                .forward(
-                                    &q,
-                                    &k,
-                                    &v,
-                                    attention_mask,
-                                    Some(key_cache),
-                                    Some(value_cache),
-                                    input_metadata,
-                                    &self.sdpa_params,
-                                    Some(ctx.flash_params()),
-                                )?
-                                .narrow(D::Minus1, 0, self.dims.v_head_dim)?
+                                .contiguous()?
+                            } else {
+                                v.contiguous()?
+                            };
+                            let out = paged_attn.forward(
+                                &q,
+                                &k,
+                                &v,
+                                attention_mask,
+                                Some(key_cache),
+                                Some(value_cache),
+                                input_metadata,
+                                &self.sdpa_params,
+                                Some(ctx.flash_params()),
+                            )?;
+                            if self.q_head_dim > self.dims.v_head_dim {
+                                out.narrow(D::Minus1, 0, self.dims.v_head_dim)?
+                            } else {
+                                out
+                            }
                         }
                         None => {
                             // If we don't have metadata, we are most likely generating an imatrix so we don't want to populate that.
@@ -524,26 +570,32 @@ impl LayerAttention for MlaAttention {
                                     PagedAttentionInputMetadata::dummy(q.device())?;
                                 // Sanity check.
                                 assert!(!attention_mask.is_none());
-                                let v = v
-                                    .pad_with_zeros(
+                                let v = if self.q_head_dim > self.dims.v_head_dim {
+                                    v.pad_with_zeros(
                                         D::Minus1,
                                         0,
                                         self.q_head_dim - self.dims.v_head_dim,
                                     )?
-                                    .contiguous()?;
-                                paged_attn
-                                    .forward(
-                                        &q,
-                                        &k,
-                                        &v,
-                                        attention_mask,
-                                        None,
-                                        None,
-                                        &input_metadata,
-                                        &self.sdpa_params,
-                                        Some(ctx.flash_params()),
-                                    )?
-                                    .narrow(D::Minus1, 0, self.dims.v_head_dim)?
+                                    .contiguous()?
+                                } else {
+                                    v.contiguous()?
+                                };
+                                let out = paged_attn.forward(
+                                    &q,
+                                    &k,
+                                    &v,
+                                    attention_mask,
+                                    None,
+                                    None,
+                                    &input_metadata,
+                                    &self.sdpa_params,
+                                    Some(ctx.flash_params()),
+                                )?;
+                                if self.q_head_dim > self.dims.v_head_dim {
+                                    out.narrow(D::Minus1, 0, self.dims.v_head_dim)?
+                                } else {
+                                    out
+                                }
                             }
                         }
                     },
@@ -710,8 +762,10 @@ impl FamilyAttention for MlaAttention {
             loading_isq: ctx.loading_isq,
             comm: ctx.comm,
             dsa_shared: None,
+            dsa_aux_layer_idx: None,
         };
-        Self::load(&mtp_ctx, Some(rotary_emb), vb, paged_attn)
+        let rope = (mtp_cfg.attn.qk_rope_head_dim > 0).then_some(rotary_emb);
+        Self::load(&mtp_ctx, rope, vb, paged_attn)
     }
 
     fn model_metadata(
@@ -755,6 +809,7 @@ impl MlaAttention {
             loading_isq,
             comm,
             dsa_shared,
+            dsa_aux_layer_idx,
         } = *ctx;
         let mla = &cfg.attn;
         let qk_norm_eps = mla.qk_norm_eps.unwrap_or(cfg.rms_norm_eps);
@@ -806,20 +861,19 @@ impl MlaAttention {
             mapper.set_device(layer_idx, vb.pp("kv_a_layernorm"), false),
         )?;
         let layer_device = mapper.device_for(layer_idx, false).unwrap_or(vb.device());
-        let kv_b_vb =
-            if crate::mla::uses_mla_paged_cache(paged_attn.is_some(), layer_device.is_cuda()) {
-                if let Some(registry) = vb.lora_registry() {
-                    for name in ["kv_b_proj", "k_b_proj", "v_b_proj"] {
-                        registry.exclude_site(
-                            LoraSiteKey::new(vb.pp(name).prefix()),
-                            KV_B_LORA_EXCLUDED,
-                        );
-                    }
+        let kv_b_vb = if mla.qk_rope_head_dim > 0
+            && crate::mla::uses_mla_paged_cache(paged_attn.is_some(), layer_device.is_cuda())
+        {
+            if let Some(registry) = vb.lora_registry() {
+                for name in ["kv_b_proj", "k_b_proj", "v_b_proj"] {
+                    registry
+                        .exclude_site(LoraSiteKey::new(vb.pp(name).prefix()), KV_B_LORA_EXCLUDED);
                 }
-                vb.clone().without_lora_registry()
-            } else {
-                vb.clone()
-            };
+            }
+            vb.clone().without_lora_registry()
+        } else {
+            vb.clone()
+        };
         let k_b_vb = kv_b_vb.pp("k_b_proj");
         let v_b_vb = kv_b_vb.pp("v_b_proj");
         let kv_b_proj = match (
@@ -903,7 +957,8 @@ impl MlaAttention {
                     )?;
                     Some(DsaLayer::Full {
                         indexer: Box::new(indexer),
-                        aux_layer_idx: cfg.kv_layer_count() + aux_offset,
+                        aux_layer_idx: dsa_aux_layer_idx
+                            .unwrap_or_else(|| cfg.kv_layer_count() + aux_offset),
                         shared: dsa_shared.cloned(),
                     })
                 } else {
@@ -963,7 +1018,8 @@ impl MlaAttention {
     ) -> ModelConfigMetadata {
         let mla = &cfg.attn;
         let paged = matches!(attention_mechanism, AttentionImplementation::PagedAttention);
-        let mla_layout = crate::mla::uses_mla_paged_cache(paged, real_device.is_cuda());
+        let mla_layout = mla.qk_rope_head_dim > 0
+            && crate::mla::uses_mla_paged_cache(paged, real_device.is_cuda());
         ModelConfigMetadata {
             max_seq_len: cfg.max_position_embeddings,
             num_layers: cfg.kv_layer_count(),

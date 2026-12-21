@@ -34,10 +34,30 @@ pub struct DsaConfig {
     pub qk_rope_head_dim: usize,
     /// `false` for DeepSeek-V3.2 (half-split / NeoX RoPE on the indexer), `true` for interleaved RoPE.
     pub interleaved_rope: bool,
+    /// Group size for k-pool indexer compression (GLM-5.3-Flash uses 4); 0 or 1 disables pooling.
+    pub index_kpool: usize,
+    /// When pooling, always append the incomplete trailing pool as raw tokens.
+    pub index_kpool_always_select_tail: bool,
 }
 
 impl DsaConfig {
-    /// Geometry of the auxiliary paged KV layers holding each full DSA layer's rotated indexer keys.
+    pub fn uses_kpool(&self) -> bool {
+        self.index_kpool > 1
+    }
+
+    pub fn sparse_threshold(&self) -> usize {
+        if self.uses_kpool() {
+            if self.index_kpool_always_select_tail {
+                self.index_topk + self.index_kpool - 1
+            } else {
+                0
+            }
+        } else {
+            self.index_topk
+        }
+    }
+
+    /// Geometry of the auxiliary paged KV layers holding each full DSA layer's indexer keys (and pool gates).
     pub fn auxiliary_paged_layers(&self, num_full_layers: usize) -> AuxiliaryPagedLayers {
         AuxiliaryPagedLayers {
             count: num_full_layers,
@@ -99,6 +119,8 @@ pub struct DsaStepInputs {
     pub k: Tensor,
     /// Per-head scaling weights `[bs, seq_len, index_n_heads]` in F32 (already divided by `sqrt(index_n_heads)`).
     pub weights: Tensor,
+    /// K-pool compression gate logits `[bs, seq_len, index_head_dim]` when pooling is enabled.
+    pub gate: Option<Tensor>,
 }
 
 /// Per-sequence lengths and block table rows resolved for a paged DSA step.
@@ -150,16 +172,44 @@ impl DsaPagedBatch {
     }
 }
 
+enum KpoolGate {
+    Linear(Arc<dyn QuantMethod>),
+    Param(Tensor),
+}
+
+impl KpoolGate {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Linear(proj) => proj.forward(x),
+            Self::Param(w) => {
+                let (bs, seq_len, h) = x.dims3()?;
+                let out_dim = w.dim(0)?;
+                let w = if w.dtype() == x.dtype() {
+                    w.clone()
+                } else {
+                    w.to_dtype(x.dtype())?
+                };
+                x.reshape((bs * seq_len, h))?
+                    .matmul(&w.t()?.contiguous()?)?
+                    .reshape((bs, seq_len, out_dim))
+            }
+        }
+    }
+}
+
 /// Lightweight top-k token selector for DeepSeek Sparse Attention.
 pub struct DsaIndexer {
     wq_b: Arc<dyn QuantMethod>,
     wk: Arc<dyn QuantMethod>,
     k_norm: LayerNorm,
     weights_proj: Arc<dyn QuantMethod>,
+    kpool_gate: Option<KpoolGate>,
+    kpool_ape: Option<Tensor>,
     cfg: DsaConfig,
     max_seq_len: usize,
-    // Non-paged indexer key cache (`[bs, seq_len, index_head_dim]`), synced with the layer's main KvCache.
+    // Non-paged indexer key and pool-gate caches (`[bs, seq_len, index_head_dim]`).
     k_cache: Mutex<Option<SingleCache>>,
+    gate_cache: Mutex<Option<SingleCache>>,
 }
 
 impl DsaIndexer {
@@ -205,14 +255,46 @@ impl DsaIndexer {
             false,
             vb.pp("weights_proj"),
         )?;
+        let (kpool_gate, kpool_ape) = if cfg.uses_kpool() {
+            let gate_sub = vb.pp("index_kpool_compress_gate");
+            let gate = if gate_sub.contains_tensor("weight") {
+                KpoolGate::Linear(ReplicatedLayer::new(
+                    hidden_size,
+                    cfg.index_head_dim,
+                    quantization_config,
+                    false,
+                    gate_sub,
+                )?)
+            } else {
+                KpoolGate::Param(vb_norms.get(
+                    (cfg.index_head_dim, hidden_size),
+                    "index_kpool_compress_gate",
+                )?)
+            };
+            let ape_sub = vb_norms.pp("index_kpool_compress_ape");
+            let ape = if ape_sub.contains_tensor("weight") {
+                ape_sub.get((cfg.index_kpool, cfg.index_head_dim), "weight")?
+            } else {
+                vb_norms.get(
+                    (cfg.index_kpool, cfg.index_head_dim),
+                    "index_kpool_compress_ape",
+                )?
+            };
+            (Some(gate), Some(ape.to_dtype(DType::F32)?))
+        } else {
+            (None, None)
+        };
         Ok(Self {
             wq_b,
             wk,
             k_norm,
             weights_proj,
+            kpool_gate,
+            kpool_ape,
             cfg,
             max_seq_len,
             k_cache: Mutex::new(None),
+            gate_cache: Mutex::new(None),
         })
     }
 
@@ -226,15 +308,24 @@ impl DsaIndexer {
         if let Some(bias) = self.k_norm.bias() {
             uvb_kn.add_tensor("bias", bias.clone());
         }
+        if let Some(KpoolGate::Param(w)) = &self.kpool_gate {
+            uvb.add_tensor("index_kpool_compress_gate", w.clone());
+        }
+        if let Some(ape) = &self.kpool_ape {
+            uvb.add_tensor("index_kpool_compress_ape", ape.clone());
+        }
     }
 
     pub fn add_projections(&self, uvb: &UnVarBuilder) {
         uvb.pp("wq_b").add(&self.wq_b);
         uvb.pp("wk").add(&self.wk);
         uvb.pp("weights_proj").add(&self.weights_proj);
+        if let Some(KpoolGate::Linear(proj)) = &self.kpool_gate {
+            uvb.pp("index_kpool_compress_gate").add(proj);
+        }
     }
 
-    /// Computes rotated indexer queries, normed+rotated keys, and per-head F32 score weights.
+    /// Computes rotated indexer queries, normed+rotated keys, per-head F32 weights, and optional k-pool gates.
     pub fn project_and_rotate(
         &self,
         hidden_states: &Tensor,
@@ -256,7 +347,9 @@ impl DsaIndexer {
             .forward(&self.wk.forward(hidden_states)?)?
             .unsqueeze(2)?;
 
-        let (q, k) = if let (Some(rotary_emb), Some(positions)) = (rotary_emb, rope_positions) {
+        let (q, k) = if rope_dim > 0
+            && let (Some(rotary_emb), Some(positions)) = (rotary_emb, rope_positions)
+        {
             let apply_rope = |q_rot: &Tensor, k_rot: &Tensor| -> Result<(Tensor, Tensor)> {
                 let q_rot = q_rot.transpose(1, 2)?.contiguous()?;
                 let k_rot = k_rot.transpose(1, 2)?.contiguous()?;
@@ -290,13 +383,53 @@ impl DsaIndexer {
             .forward(hidden_states)?
             .to_dtype(DType::F32)?
             * weight_scale)?;
+        let gate = match &self.kpool_gate {
+            Some(proj) => Some(proj.forward(hidden_states)?.contiguous()?),
+            None => None,
+        };
 
-        Ok(DsaStepInputs { q, k, weights })
+        Ok(DsaStepInputs {
+            q,
+            k,
+            weights,
+            gate,
+        })
     }
 
-    /// Updates the non-paged indexer key cache (synced to `prev_len`) and returns an additive
-    /// `[bs, 1, seq_len, total_len]` sparse+causal mask when `total_len > index_topk`, or `None`
-    /// when every causal key fits inside the top-k budget.
+    fn append_non_paged_cache(
+        slot: &Mutex<Option<SingleCache>>,
+        max_seq_len: usize,
+        tensor: &Tensor,
+        prev_len: usize,
+        label: &str,
+    ) -> Result<Tensor> {
+        let bs = tensor.dim(0)?;
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = guard.get_or_insert_with(|| {
+            SingleCache::new(
+                1,
+                max_seq_len,
+                NormalCache::CACHE_GROW_SIZE.min(max_seq_len).max(1),
+            )
+        });
+        let batch_changed = cache
+            .all_data()
+            .is_some_and(|buf| buf.dim(0).ok() != Some(bs));
+        if prev_len == 0 || batch_changed {
+            cache.reset();
+        } else if cache.current_seq_len() > prev_len {
+            cache.set_len(prev_len)?;
+        }
+        cache.append(tensor)?;
+        cache
+            .current_data()?
+            .ok_or_else(|| inference_tensor::Error::msg(format!("{label} empty after append")))
+    }
+
+    /// Updates the non-paged indexer key (and gate) caches (synced to `prev_len`) and returns an
+    /// additive `[bs, 1, seq_len, total_len]` sparse+causal mask past `sparse_threshold()`.
     pub fn update_non_paged_and_mask(
         &self,
         step: &DsaStepInputs,
@@ -304,34 +437,26 @@ impl DsaIndexer {
         mask_dtype: DType,
     ) -> Result<Option<Tensor>> {
         let (bs, seq_len, _) = step.k.dims3()?;
-        let k_all = {
-            let mut guard = self
-                .k_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let cache = guard.get_or_insert_with(|| {
-                SingleCache::new(
-                    1,
-                    self.max_seq_len,
-                    NormalCache::CACHE_GROW_SIZE.min(self.max_seq_len).max(1),
-                )
-            });
-            let batch_changed = cache
-                .all_data()
-                .is_some_and(|buf| buf.dim(0).ok() != Some(bs));
-            if prev_len == 0 || batch_changed {
-                cache.reset();
-            } else if cache.current_seq_len() > prev_len {
-                cache.set_len(prev_len)?;
-            }
-            cache.append(&step.k)?;
-            cache.current_data()?.ok_or_else(|| {
-                inference_tensor::Error::msg("DSA indexer cache empty after append")
-            })?
+        let k_all = Self::append_non_paged_cache(
+            &self.k_cache,
+            self.max_seq_len,
+            &step.k,
+            prev_len,
+            "DSA indexer cache",
+        )?;
+        let gate_all = match &step.gate {
+            Some(gate) => Some(Self::append_non_paged_cache(
+                &self.gate_cache,
+                self.max_seq_len,
+                gate,
+                prev_len,
+                "DSA k-pool gate cache",
+            )?),
+            None => None,
         };
 
         let total_len = k_all.dim(1)?;
-        if total_len <= self.cfg.index_topk {
+        if total_len <= self.cfg.sparse_threshold() {
             return Ok(None);
         }
 
@@ -340,7 +465,17 @@ impl DsaIndexer {
             let q_b = step.q.i(b)?;
             let k_b = k_all.i(b)?;
             let w_b = step.weights.i(b)?;
-            let topk_b = self.select_topk_seq(&q_b, &k_b, &w_b, prev_len)?;
+            let topk_b = if self.cfg.uses_kpool() {
+                let g_b = gate_all
+                    .as_ref()
+                    .ok_or_else(|| {
+                        inference_tensor::Error::msg("DSA k-pool gate missing for selection")
+                    })?
+                    .i(b)?;
+                self.select_topk_seq_kpool(&q_b, &k_b, &g_b, &w_b, prev_len)?
+            } else {
+                self.select_topk_seq(&q_b, &k_b, &w_b, prev_len)?
+            };
             let mask_b =
                 build_sparse_causal_mask(&topk_b, seq_len, total_len, prev_len, mask_dtype)?;
             masks.push(mask_b.unsqueeze(0)?.unsqueeze(1)?);
@@ -357,7 +492,7 @@ impl DsaIndexer {
     /// (used when paged metadata is absent, e.g. imatrix calibration prompts).
     pub fn uncached_mask(&self, step: &DsaStepInputs, mask_dtype: DType) -> Result<Option<Tensor>> {
         let (bs, seq_len, _) = step.k.dims3()?;
-        if seq_len <= self.cfg.index_topk {
+        if seq_len <= self.cfg.sparse_threshold() {
             return Ok(None);
         }
         let mut masks = Vec::with_capacity(bs);
@@ -365,7 +500,18 @@ impl DsaIndexer {
             let q_b = step.q.i(b)?;
             let k_b = step.k.i(b)?;
             let w_b = step.weights.i(b)?;
-            let topk_b = self.select_topk_seq(&q_b, &k_b, &w_b, 0)?;
+            let topk_b = if self.cfg.uses_kpool() {
+                let g_b = step
+                    .gate
+                    .as_ref()
+                    .ok_or_else(|| {
+                        inference_tensor::Error::msg("DSA k-pool gate missing for selection")
+                    })?
+                    .i(b)?;
+                self.select_topk_seq_kpool(&q_b, &k_b, &g_b, &w_b, 0)?
+            } else {
+                self.select_topk_seq(&q_b, &k_b, &w_b, 0)?
+            };
             let mask_b = build_sparse_causal_mask(&topk_b, seq_len, seq_len, 0, mask_dtype)?;
             masks.push(mask_b.unsqueeze(0)?.unsqueeze(1)?);
         }
@@ -377,10 +523,11 @@ impl DsaIndexer {
         Ok(Some(mask))
     }
 
-    /// Writes the current step's indexer keys into the layer's auxiliary paged cache.
+    /// Writes the current step's indexer keys (and optional k-pool gates) into the auxiliary paged cache.
     pub fn write_paged_keys(
         &self,
         k: &Tensor,
+        gate: Option<&Tensor>,
         aux_key_cache: &Tensor,
         aux_value_cache: &Tensor,
         paged_attn: &PagedAttention,
@@ -393,7 +540,8 @@ impl DsaIndexer {
                 inference_tensor::Error::msg("DSA auxiliary write missing slot_mapping")
             })?;
         let k_4d = k.unsqueeze(1)?;
-        paged_attn.write_rows(&k_4d, &k_4d, aux_key_cache, aux_value_cache, slots)
+        let v_4d = gate.unwrap_or(k).unsqueeze(1)?;
+        paged_attn.write_rows(&k_4d, &v_4d, aux_key_cache, aux_value_cache, slots)
     }
 
     /// Resolves per-sequence cached/current lengths and block tables for a paged DSA forward.
@@ -497,8 +645,17 @@ impl DsaIndexer {
                 .squeeze(1)?
                 .contiguous()?
                 .reshape((n_blk * blk_size, d))?
+        } else if aux_key_cache.dims().len() == 5 {
+            // Standard 5D key cache: [num_blocks, 1, head_dim / x, block_size, x]
+            let (_, _, d_div_x, blk_size, x) = aux_key_cache.dims5()?;
+            aux_key_cache
+                .index_select(&block_ids, 0)?
+                .reshape((n_blk, d_div_x, blk_size, x))?
+                .transpose(1, 2)?
+                .contiguous()?
+                .reshape((n_blk * blk_size, d))?
         } else {
-            // Standard layout (CPU/Metal): aux_value_cache is [num_blocks, 1, index_head_dim, block_size]
+            // Fallback 4D value cache: [num_blocks, 1, index_head_dim, block_size]
             let (_, _, _, blk_size) = aux_value_cache.dims4()?;
             aux_value_cache
                 .index_select(&block_ids, 0)?
@@ -508,6 +665,158 @@ impl DsaIndexer {
                 .reshape((n_blk * blk_size, d))?
         };
         flat.narrow(0, 0, total_len)
+    }
+
+    /// Gathers one sequence's `[total_len, index_head_dim]` k-pool gates from `aux_value_cache`.
+    fn gather_paged_indexer_gates(
+        &self,
+        aux_key_cache: &Tensor,
+        aux_value_cache: &Tensor,
+        batch: &DsaPagedBatch,
+        batch_idx: usize,
+        total_len: usize,
+    ) -> Result<Tensor> {
+        let blocks = batch.seq_blocks(batch_idx, total_len)?;
+        let n_blk = blocks.len();
+        let block_ids = Tensor::from_vec(blocks, (n_blk,), &Device::Cpu)?
+            .to_device(aux_value_cache.device())?;
+        let d = self.cfg.index_head_dim;
+        let flat = if aux_key_cache.dims().len() == 4 {
+            let (_, _, blk_size, _) = aux_value_cache.dims4()?;
+            aux_value_cache
+                .index_select(&block_ids, 0)?
+                .squeeze(1)?
+                .contiguous()?
+                .reshape((n_blk * blk_size, d))?
+        } else {
+            let (_, _, _, blk_size) = aux_value_cache.dims4()?;
+            aux_value_cache
+                .index_select(&block_ids, 0)?
+                .squeeze(1)?
+                .transpose(1, 2)?
+                .contiguous()?
+                .reshape((n_blk * blk_size, d))?
+        };
+        flat.narrow(0, 0, total_len)
+    }
+
+    /// Scores compressed k-pool keys and expands selected pools (plus optional tail) to token indices.
+    /// Unused slots carry sentinel `total_len as u32` so scatter and causal masking discard them cleanly.
+    pub fn select_topk_seq_kpool(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        gate: &Tensor,
+        weights: &Tensor,
+        offset: usize,
+    ) -> Result<Tensor> {
+        let (cur_len, _, d) = q.dims3()?;
+        let total_len = k.dim(0)?;
+        let kpool = self.cfg.index_kpool;
+        let n_pools = total_len / kpool;
+        let select_k = (self.cfg.index_topk / kpool).min(n_pools);
+        let tail_width = if self.cfg.index_kpool_always_select_tail {
+            kpool - 1
+        } else {
+            0
+        };
+        let pool_out_w = select_k * kpool;
+        let out_w = pool_out_w + tail_width;
+        let device = q.device();
+        let sentinel = total_len as u32;
+
+        if out_w == 0 {
+            return Tensor::from_vec(vec![sentinel; cur_len], (cur_len, 1), &Device::Cpu)?
+                .to_device(device);
+        }
+
+        let top_pools = if select_k > 0 {
+            let ape = self
+                .kpool_ape
+                .as_ref()
+                .ok_or_else(|| inference_tensor::Error::msg("DSA k-pool APE missing"))?;
+            let k_full = k
+                .narrow(0, 0, n_pools * kpool)?
+                .to_dtype(DType::F32)?
+                .reshape((n_pools, kpool, d))?;
+            let g_full = gate
+                .narrow(0, 0, n_pools * kpool)?
+                .to_dtype(DType::F32)?
+                .reshape((n_pools, kpool, d))?;
+            let logits = g_full.broadcast_add(&ape.unsqueeze(0)?)?;
+            let probs = inference_tensor::nn::ops::softmax_last_dim(
+                &logits.transpose(1, 2)?.contiguous()?,
+            )?
+            .transpose(1, 2)?;
+            let pool_keys = (probs * k_full)?.sum(1)?;
+            let pk_t = pool_keys.t()?.contiguous()?.unsqueeze(0)?;
+            let softmax_scale = (self.cfg.index_head_dim as f64).powf(-0.5);
+
+            let mut rows = Vec::with_capacity(cur_len);
+            let mut r0 = 0usize;
+            while r0 < cur_len {
+                let m = (cur_len - r0).min(DSA_QUERY_SLICE);
+                let q_slice = q.narrow(0, r0, m)?.to_dtype(DType::F32)?;
+                let w_slice = weights.narrow(0, r0, m)?.unsqueeze(1)?;
+                let scores = (q_slice.broadcast_matmul(&pk_t)? * softmax_scale)?.relu()?;
+                let mut index_scores = w_slice.matmul(&scores)?.squeeze(1)?;
+
+                let mut mask_data = vec![0f32; m * n_pools];
+                let mut any_masked = false;
+                for r in 0..m {
+                    let valid_pools = (offset + r0 + r + 1) / kpool;
+                    if valid_pools < n_pools {
+                        any_masked = true;
+                        for p in valid_pools..n_pools {
+                            mask_data[r * n_pools + p] = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+                if any_masked {
+                    let pool_mask = Tensor::from_vec(mask_data, (m, n_pools), &Device::Cpu)?
+                        .to_device(device)?;
+                    index_scores = index_scores.broadcast_add(&pool_mask)?;
+                }
+
+                let topk_chunk = index_scores
+                    .arg_sort_last_dim(false)?
+                    .narrow(D::Minus1, 0, select_k)?
+                    .contiguous()?
+                    .to_device(&Device::Cpu)?
+                    .to_vec2::<u32>()?;
+                rows.extend(topk_chunk);
+                r0 += m;
+            }
+            Some(rows)
+        } else {
+            None
+        };
+
+        let mut expanded = vec![sentinel; cur_len * out_w];
+        for r in 0..cur_len {
+            let visible = offset + r + 1;
+            let valid_pools = visible / kpool;
+            let row = &mut expanded[r * out_w..(r + 1) * out_w];
+            if let Some(pool_rows) = &top_pools {
+                for (slot, &pool) in pool_rows[r].iter().enumerate() {
+                    let p = pool as usize;
+                    if p < valid_pools {
+                        let base = p * kpool;
+                        for j in 0..kpool {
+                            row[slot * kpool + j] = (base + j) as u32;
+                        }
+                    }
+                }
+            }
+            if tail_width > 0 {
+                let tail_count = visible % kpool;
+                let tail_start = visible - tail_count;
+                for t in 0..tail_count {
+                    row[pool_out_w + t] = (tail_start + t) as u32;
+                }
+            }
+        }
+        Tensor::from_vec(expanded, (cur_len, out_w), &Device::Cpu)?.to_device(device)
     }
 
     /// Scores one sequence's indexer queries `q` (`[cur_len, index_n_heads, index_head_dim]`)
@@ -595,9 +904,26 @@ impl DsaIndexer {
             } else {
                 self.gather_paged_indexer_keys(aux_key_cache, aux_value_cache, batch, b, total_len)?
             };
-            topk_per_seq.push(Some(
-                self.select_topk_seq(&q_idx_b, &k_idx_seq, &w_idx_b, cached_len)?,
-            ));
+            let topk_b = if self.cfg.uses_kpool() {
+                let g_idx_seq = if cached_len == 0 {
+                    step.gate
+                        .as_ref()
+                        .ok_or_else(|| inference_tensor::Error::msg("DSA k-pool gate missing"))?
+                        .i((b, 0..cur_len))?
+                } else {
+                    self.gather_paged_indexer_gates(
+                        aux_key_cache,
+                        aux_value_cache,
+                        batch,
+                        b,
+                        total_len,
+                    )?
+                };
+                self.select_topk_seq_kpool(&q_idx_b, &k_idx_seq, &g_idx_seq, &w_idx_b, cached_len)?
+            } else {
+                self.select_topk_seq(&q_idx_b, &k_idx_seq, &w_idx_b, cached_len)?
+            };
+            topk_per_seq.push(Some(topk_b));
         }
         Ok(topk_per_seq)
     }
@@ -920,11 +1246,15 @@ fn build_sparse_causal_mask(
 ) -> Result<Tensor> {
     let device = topk_indices.device();
     let k = topk_indices.dim(1)?;
+    // One trailing dump column absorbs k-pool sentinel index `total_len`.
     let base = Tensor::new(f32::NEG_INFINITY, device)?
-        .broadcast_as((query_len, total_len))?
+        .broadcast_as((query_len, total_len + 1))?
         .contiguous()?;
     let zeros = Tensor::zeros((query_len, k), DType::F32, device)?;
-    let mut mask = base.scatter(topk_indices, &zeros, D::Minus1)?;
+    let mut mask = base
+        .scatter(topk_indices, &zeros, D::Minus1)?
+        .narrow(D::Minus1, 0, total_len)?
+        .contiguous()?;
     if query_len > 1 && offset + 1 < k {
         let causal = causal_additive_mask(query_len, total_len, offset, device)?;
         mask = mask.broadcast_add(&causal)?;
@@ -943,6 +1273,7 @@ fn sparse_mla_attend_seq(
 ) -> Result<Tensor> {
     let (num_heads, cur_len, q_dim) = q_b.dims3()?;
     let k = topk_b.dim(1)?;
+    let total_len = cells_t.map_or_else(|| ckv_src.dim(0), |c| c.dim(0))?;
     let kv_lora_rank = ckv_src.dim(1)?;
     let kpe_dim = kpe_src.dim(1)?;
     let dtype = q_b.dtype();
@@ -953,7 +1284,9 @@ fn sparse_mla_attend_seq(
     while r0 < cur_len {
         let m = (cur_len - r0).min(DSA_ATTN_SLICE);
         let topk_slice = topk_b.narrow(0, r0, m)?.contiguous()?;
-        let logical_flat = topk_slice.reshape((m * k,))?;
+        let logical_flat = topk_slice
+            .reshape((m * k,))?
+            .clamp(0u32, total_len.saturating_sub(1) as u32)?;
         let gather_idx = match cells_t {
             Some(cells) => cells.index_select(&logical_flat, 0)?,
             None => logical_flat,
@@ -976,11 +1309,8 @@ fn sparse_mla_attend_seq(
             .reshape((m, num_heads, 1, q_dim))?
             .to_dtype(DType::F32)?;
 
-        let mut scores =
-            (q_slice.broadcast_matmul(&sel_k.transpose(2, 3)?)? * softmax_scale as f64)?; // [m, H, 1, K]
-        if offset + r0 + 1 < k {
-            scores = apply_selected_causal_mask(&scores, &topk_slice, offset + r0)?;
-        }
+        let scores = (q_slice.broadcast_matmul(&sel_k.transpose(2, 3)?)? * softmax_scale as f64)?; // [m, H, 1, K]
+        let scores = apply_selected_causal_mask(&scores, &topk_slice, offset + r0)?;
         let probs = inference_tensor::nn::ops::softmax_last_dim(&scores)?;
         let sel_v = sel_ckv.to_dtype(DType::F32)?.unsqueeze(1)?; // [m, 1, K, kv_lora_rank]
         let out_slice = probs
@@ -1010,6 +1340,7 @@ fn sparse_standard_attend_seq(
 ) -> Result<Tensor> {
     let (num_heads, cur_len, q_dim) = q_b.dims3()?;
     let k = topk_b.dim(1)?;
+    let total_len = k_seq_thd.dim(0)?;
     let v_dim = v_seq_thd.dim(2)?;
     let dtype = q_b.dtype();
 
@@ -1018,7 +1349,9 @@ fn sparse_standard_attend_seq(
     while r0 < cur_len {
         let m = (cur_len - r0).min(DSA_ATTN_SLICE);
         let topk_slice = topk_b.narrow(0, r0, m)?.contiguous()?;
-        let idx_flat = topk_slice.reshape((m * k,))?;
+        let idx_flat = topk_slice
+            .reshape((m * k,))?
+            .clamp(0u32, total_len.saturating_sub(1) as u32)?;
 
         let sel_k = k_seq_thd
             .index_select(&idx_flat, 0)?
@@ -1040,10 +1373,8 @@ fn sparse_standard_attend_seq(
             .reshape((m, num_heads, 1, q_dim))?
             .to_dtype(DType::F32)?;
 
-        let mut scores = (q_slice.matmul(&sel_k.transpose(2, 3)?)? * softmax_scale as f64)?;
-        if offset + r0 + 1 < k {
-            scores = apply_selected_causal_mask(&scores, &topk_slice, offset + r0)?;
-        }
+        let scores = (q_slice.matmul(&sel_k.transpose(2, 3)?)? * softmax_scale as f64)?;
+        let scores = apply_selected_causal_mask(&scores, &topk_slice, offset + r0)?;
         let probs = inference_tensor::nn::ops::softmax_last_dim(&scores)?;
         let out_slice = probs
             .matmul(&sel_v)?
@@ -1214,6 +1545,8 @@ mod tests {
             index_topk: 3,
             qk_rope_head_dim: 2,
             interleaved_rope: false,
+            index_kpool: 0,
+            index_kpool_always_select_tail: false,
         };
         let indexer = make_test_indexer(cfg)?;
         let dev = Device::Cpu;
@@ -1271,6 +1604,8 @@ mod tests {
             index_topk: 4,
             qk_rope_head_dim: 4,
             interleaved_rope: false,
+            index_kpool: 0,
+            index_kpool_always_select_tail: false,
         };
         let indexer = make_test_indexer(cfg)?;
         let dev = Device::Cpu;

@@ -116,19 +116,53 @@ pub struct KimiDeltaAttention {
     cfg: KdaConfig,
 }
 
+/// Saved inputs of a speculative KDA forward pass so rejected draft rows can be rolled back.
+#[derive(Clone)]
+pub struct KdaReplayInputs {
+    mixed: Tensor,
+    f: Tensor,
+    gate: Tensor,
+    b: Tensor,
+}
+
+impl KdaReplayInputs {
+    pub fn select_rows(&self, rows: &Tensor) -> Result<Self> {
+        Ok(Self {
+            mixed: self.mixed.contiguous()?.index_select(rows, 0)?,
+            f: self.f.contiguous()?.index_select(rows, 0)?,
+            gate: self.gate.contiguous()?.index_select(rows, 0)?,
+            b: self.b.contiguous()?.index_select(rows, 0)?,
+        })
+    }
+}
+
 impl KimiDeltaAttention {
     pub fn load(cfg: &KdaConfig, vb: ShardedVarBuilder) -> Result<Self> {
         let (h, width) = (cfg.hidden_size, cfg.width());
         let q = &cfg.quantization_config;
         let proj = |name: &str| ReplicatedLayer::new(h, width, q, false, vb.pp(name));
-        let convs = CONVS
-            .iter()
-            .map(|name| {
-                vb.pp(name)
-                    .get_unchecked("weight")?
-                    .reshape((width, 1, cfg.conv_kernel))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let packed_conv_vb = vb.pp("conv1d");
+        let conv_weight = if packed_conv_vb.contains_tensor("weight") {
+            packed_conv_vb
+                .get_unchecked("weight")?
+                .reshape((cfg.conv_dim(), 1, cfg.conv_kernel))?
+        } else {
+            let convs = CONVS
+                .iter()
+                .map(|name| {
+                    vb.pp(name)
+                        .get_unchecked("weight")?
+                        .reshape((width, 1, cfg.conv_kernel))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Tensor::cat(&convs, 0)?
+        };
+        let fg_vb = vb.pp("forget_gate");
+        let forget_vb = if fg_vb.contains_tensor("dt_bias") || fg_vb.contains_tensor("A_log") {
+            fg_vb
+        } else {
+            vb.clone()
+        };
         let gate = if cfg.full_rank_gate {
             KdaGate::Full(ReplicatedLayer::new(h, width, q, false, vb.pp("g_proj"))?)
         } else {
@@ -139,50 +173,44 @@ impl KimiDeltaAttention {
             q_proj: proj("q_proj")?,
             k_proj: proj("k_proj")?,
             v_proj: proj("v_proj")?,
-            conv_weight: Tensor::cat(&convs, 0)?,
-            forget: LowRank::load(cfg, 'f', &vb)?,
+            conv_weight,
+            forget: LowRank::load(cfg, 'f', &forget_vb)?,
             gate,
             b_proj: ReplicatedLayer::new(h, cfg.heads, q, false, vb.pp("b_proj"))?,
-            dt_bias: f32(vb.get(width, "dt_bias")?)?,
-            a_log: f32(vb.get_unchecked("A_log")?.flatten_all()?)?,
+            dt_bias: f32(forget_vb.get(width, "dt_bias")?)?,
+            a_log: f32(forget_vb.get_unchecked("A_log")?.flatten_all()?)?,
             o_norm: f32(vb.pp("o_norm").get(cfg.head_dim, "weight")?)?,
             o_proj: ReplicatedLayer::new(width, h, q, false, vb.pp("o_proj"))?,
             cfg: cfg.clone(),
         })
     }
 
-    /// `x` normed `(b, s, hidden)` through the layer, `cache` the sequences' conv and recurrent state (advanced).
-    pub fn forward(
+    fn run_core(
         &self,
-        x: &Tensor,
+        mixed: &Tensor,
+        f: &Tensor,
+        gate: &Tensor,
+        b: &Tensor,
         cache: &mut GdnLayerCache,
         batch_kind: RecurrentBatchKind,
     ) -> Result<Tensor> {
         let width = self.cfg.width();
-        let mixed = Tensor::cat(
-            &[
-                self.q_proj.forward(x)?,
-                self.k_proj.forward(x)?,
-                self.v_proj.forward(x)?,
-            ],
-            D::Minus1,
-        )?;
         let convolved = super::backend::causal_conv1d(
-            &mixed,
+            mixed,
             &self.conv_weight,
             &self.cfg.dims(),
             cache,
             batch_kind,
         )?;
         let part = |i: usize| convolved.narrow(D::Minus1, i * width, width);
-        let y = crate::ops::kda(
+        crate::ops::kda(
             crate::ops::Kda {
                 q: &part(0)?,
                 k: &part(1)?,
                 v: &part(2)?,
-                f: &self.forget.forward(x)?,
-                gate: &self.gate.forward(x)?,
-                b: &self.b_proj.forward(x)?,
+                f,
+                gate,
+                b,
                 dt_bias: &self.dt_bias,
                 a_log: &self.a_log,
                 norm_w: &self.o_norm,
@@ -193,8 +221,81 @@ impl KimiDeltaAttention {
                 gate_lower_bound: self.cfg.gate_lower_bound,
             },
             &cache.recurrent_state,
+        )
+    }
+
+    /// `x` normed `(b, s, hidden)` through the layer, `cache` the sequences' conv and recurrent state (advanced).
+    pub fn forward(
+        &self,
+        x: &Tensor,
+        cache: &mut GdnLayerCache,
+        batch_kind: RecurrentBatchKind,
+    ) -> Result<Tensor> {
+        let mixed = Tensor::cat(
+            &[
+                self.q_proj.forward(x)?,
+                self.k_proj.forward(x)?,
+                self.v_proj.forward(x)?,
+            ],
+            D::Minus1,
+        )?;
+        let y = self.run_core(
+            &mixed,
+            &self.forget.forward(x)?,
+            &self.gate.forward(x)?,
+            &self.b_proj.forward(x)?,
+            cache,
+            batch_kind,
         )?;
         self.o_proj.forward(&y)
+    }
+
+    /// Runs the layer and returns the projected inputs so [`Self::replay`] can restore a prefix of the step.
+    pub fn forward_replayable(
+        &self,
+        x: &Tensor,
+        cache: &mut GdnLayerCache,
+        batch_kind: RecurrentBatchKind,
+    ) -> Result<(Tensor, KdaReplayInputs)> {
+        let mixed = Tensor::cat(
+            &[
+                self.q_proj.forward(x)?,
+                self.k_proj.forward(x)?,
+                self.v_proj.forward(x)?,
+            ],
+            D::Minus1,
+        )?;
+        let f = self.forget.forward(x)?;
+        let gate = self.gate.forward(x)?;
+        let b = self.b_proj.forward(x)?;
+        let y = self.run_core(&mixed, &f, &gate, &b, cache, batch_kind)?;
+        let out = self.o_proj.forward(&y)?;
+        Ok((out, KdaReplayInputs { mixed, f, gate, b }))
+    }
+
+    /// Re-advances `cache` across the first `keep_rows` tokens of a prior [`Self::forward_replayable`] call.
+    pub fn replay(
+        &self,
+        inputs: &KdaReplayInputs,
+        cache: &mut GdnLayerCache,
+        keep_rows: usize,
+    ) -> Result<()> {
+        if keep_rows == 0 {
+            return Ok(());
+        }
+        let mixed = inputs.mixed.narrow(1, 0, keep_rows)?;
+        let f = inputs.f.narrow(1, 0, keep_rows)?;
+        let gate = inputs.gate.narrow(1, 0, keep_rows)?;
+        let b = inputs.b.narrow(1, 0, keep_rows)?;
+        let _ = self.run_core(
+            &mixed,
+            &f,
+            &gate,
+            &b,
+            cache,
+            RecurrentBatchKind::SpeculativeDecode,
+        )?;
+        Ok(())
     }
 
     /// The tensors ISQ leaves alone, under the layer's prefix.

@@ -188,6 +188,44 @@ fn deepseek_moe_config() -> String {
     .to_string()
 }
 
+fn glm5_next_config() -> String {
+    serde_json::json!({
+        "vocab_size": 32,
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "moe_intermediate_size": 4,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "q_lora_rank": 4,
+        "kv_lora_rank": 4,
+        "qk_nope_head_dim": 4,
+        "qk_rope_head_dim": 0,
+        "v_head_dim": 4,
+        "mla_use_nope": true,
+        "index_n_heads": 2,
+        "index_head_dim": 4,
+        "index_topk": 4,
+        "index_kpool": 2,
+        "index_kpool_always_select_tail": true,
+        "n_routed_experts": 2,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 1,
+        "first_k_dense_replace": 0,
+        "moe_layer_freq": 1,
+        "max_position_embeddings": 128,
+        "rms_norm_eps": 0.00001,
+        "linear_attn_config": {
+            "full_attn_layers": [1],
+            "head_dim": 4,
+            "num_heads": 2,
+            "short_conv_kernel_size": 4,
+            "gate_lower_bound": -5.0
+        },
+        "quantization_config": null
+    })
+    .to_string()
+}
+
 fn glm4_moe_config() -> String {
     serde_json::json!({
         "vocab_size": 32,
@@ -235,6 +273,7 @@ struct NativeIsqNamespaceCase<'a> {
 #[test]
 fn native_gguf_adapter_isq_namespace_matrix() -> Result<()> {
     let deepseek_config = deepseek_moe_config();
+    let glm5_next_config = glm5_next_config();
     let glm4_moe_config = glm4_moe_config();
     let cases = vec![
         NativeIsqNamespaceCase {
@@ -421,6 +460,18 @@ fn native_gguf_adapter_isq_namespace_matrix() -> Result<()> {
             ],
         },
         NativeIsqNamespaceCase {
+            name: "GLM-5.3-Flash",
+            loader: Box::new(Glm5NextLoader),
+            config: &glm5_next_config,
+            paths: &[
+                "model.layers.0.self_attn.f_a_proj.weight",
+                "model.layers.0.self_attn.g_b_proj.weight",
+                "model.layers.1.self_attn.v_b_proj.weight",
+                "model.layers.1.self_attn.indexer.index_kpool_compress_gate.weight",
+                "model.layers.1.mlp.experts.gate_proj.weight",
+            ],
+        },
+        NativeIsqNamespaceCase {
             name: "GLM4 MoE",
             loader: Box::new(GLM4MoeLoader),
             config: &glm4_moe_config,
@@ -603,6 +654,7 @@ fn native_gguf_adapter_isq_namespace_matrix() -> Result<()> {
 #[test]
 fn normal_moe_loaders_match_canonical_expert_stacks() -> Result<()> {
     let deepseek_config = deepseek_moe_config();
+    let glm5_next_config = glm5_next_config();
     let glm4_config = glm4_moe_config();
     let cases = [
         ExpertIsqCase {
@@ -672,6 +724,13 @@ fn normal_moe_loaders_match_canonical_expert_stacks() -> Result<()> {
             name: "GlmMoeDsaLoader",
             loader: Box::new(GlmMoeDsaLoader),
             config: &glm4_config,
+            prefix: "model.layers.0.mlp.experts",
+            projections: FUSED_EXPERT_PROJECTIONS,
+        },
+        ExpertIsqCase {
+            name: "Glm5NextLoader",
+            loader: Box::new(Glm5NextLoader),
+            config: &glm5_next_config,
             prefix: "model.layers.0.mlp.experts",
             projections: FUSED_EXPERT_PROJECTIONS,
         },
@@ -782,6 +841,24 @@ fn native_gguf_isq_predicates_match_model_linear_sites() -> Result<()> {
     }
 
     let deepseek_config = deepseek_moe_config();
+    let glm5_next_config = glm5_next_config();
+    assert_default_isq_paths(
+        "Glm5NextLoader",
+        &Glm5NextLoader,
+        &glm5_next_config,
+        &[
+            "model.layers.0.self_attn.f_a_proj.weight",
+            "model.layers.0.self_attn.g_b_proj.weight",
+            "model.layers.1.self_attn.q_a_proj.weight",
+            "model.layers.1.self_attn.k_b_proj.weight",
+            "model.layers.1.self_attn.indexer.index_kpool_compress_gate.weight",
+            "model.layers.1.mlp.experts.gate_proj.weight",
+        ],
+        &[
+            "model.layers.0.hc_attn_fn",
+            "model.layers.1.mlp.gate.weight",
+        ],
+    )?;
     let glm4_config = glm4_moe_config();
     for (name, loader, config) in [
         (
@@ -1046,7 +1123,7 @@ fn native_gguf_moqe_predicates_exclude_the_shared_trunk() -> Result<()> {
 
 #[test]
 fn concrete_normal_loaders_scope_promoted_isq_tensors() {
-    let loaders: [(&str, &dyn IsqModelLoader); 33] = [
+    let loaders: [(&str, &dyn IsqModelLoader); 34] = [
         ("MistralLoader", &MistralLoader),
         ("GemmaLoader", &GemmaLoader),
         ("LlamaLoader", &LlamaLoader),
@@ -1072,6 +1149,7 @@ fn concrete_normal_loaders_scope_promoted_isq_tensors() {
         ("GLM4MoeLiteLoader", &GLM4MoeLiteLoader),
         ("GLM4MoeLoader", &GLM4MoeLoader),
         ("GlmMoeDsaLoader", &GlmMoeDsaLoader),
+        ("Glm5NextLoader", &Glm5NextLoader),
         ("Qwen3MoELoader", &Qwen3MoELoader),
         ("SmolLm3Loader", &SmolLm3Loader),
         ("GraniteMoeHybridLoader", &GraniteMoeHybridLoader),

@@ -292,6 +292,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_kimi_k3,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Glm5Next,
+        build: build_glm5_next,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::SeedOss,
         build: build_seed_oss,
     },
@@ -1933,6 +1937,263 @@ fn build_glm_moe_dsa(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> 
     if let Some(nextn) = metadata.optional_usize("nextn_predict_layers")? {
         config.insert("num_nextn_predict_layers".into(), json!(nextn));
     }
+    Ok(JsonValue::Object(config))
+}
+
+fn build_glm5_next(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let num_layers = transformer_block_count(metadata)?;
+    let heads = metadata.required_usize("attention.head_count")?;
+    let kv_heads = metadata
+        .per_layer_usize("attention.head_count_kv", num_layers)?
+        .ok_or_else(|| {
+            NormalConfigSynthesisError::new(format!(
+                "GLM-5.3-Flash config requires `{}`",
+                metadata.key("attention.head_count_kv")
+            ))
+        })?;
+    let layer_types: Vec<&str> = kv_heads
+        .iter()
+        .take(num_layers)
+        .map(|&n| {
+            if n == 0 {
+                "linear_attention"
+            } else {
+                "deepseek_sparse_attention"
+            }
+        })
+        .collect();
+    let full_attn_layers: Vec<usize> = kv_heads
+        .iter()
+        .take(num_layers)
+        .enumerate()
+        .filter_map(|(i, &n)| (n > 0).then_some(i))
+        .collect();
+    let rope = metadata
+        .optional_usize("rope.dimension_count")?
+        .unwrap_or(0);
+    let key_length_mla = metadata.required_usize("attention.key_length_mla")?;
+    let qk_nope_head_dim = key_length_mla.checked_sub(rope).ok_or_else(|| {
+        NormalConfigSynthesisError::new(format!(
+            "`{}` ({rope}) exceeds `{}` ({key_length_mla})",
+            metadata.key("rope.dimension_count"),
+            metadata.key("attention.key_length_mla")
+        ))
+    })?;
+    let swiglu_limit = match metadata.metadata.get(&metadata.key("swiglu_clamp_exp")) {
+        Some(GgufValue::F32(v)) => Some(f64::from(*v)),
+        Some(GgufValue::F64(v)) => Some(*v),
+        Some(GgufValue::Array(items)) => items.first().and_then(|v| match v {
+            GgufValue::F32(x) => Some(f64::from(*x)),
+            GgufValue::F64(x) => Some(*x),
+            _ => None,
+        }),
+        _ => None,
+    };
+    let scoring_func = match metadata.expert_gating()? {
+        Some(ExpertGating::Softmax) => "softmax",
+        Some(ExpertGating::Sigmoid) | None => "sigmoid",
+    };
+    let indexer_types: Vec<&str> = match metadata
+        .metadata
+        .get(&metadata.key("attention.indexer.types"))
+    {
+        Some(GgufValue::Array(items)) => items
+            .iter()
+            .take(num_layers)
+            .map(|item| match item {
+                GgufValue::Bool(b) => Ok(if *b { "full" } else { "shared" }),
+                GgufValue::U32(n) => Ok(if *n != 0 { "full" } else { "shared" }),
+                GgufValue::I32(n) => Ok(if *n != 0 { "full" } else { "shared" }),
+                GgufValue::U8(n) => Ok(if *n != 0 { "full" } else { "shared" }),
+                other => Err(NormalConfigSynthesisError::new(format!(
+                    "unsupported `{}` array element: {other:?}",
+                    metadata.key("attention.indexer.types")
+                ))),
+            })
+            .collect::<SynthesisResult<Vec<_>>>()?,
+        Some(other) => {
+            return Err(NormalConfigSynthesisError::new(format!(
+                "`{}` must be an array, got {other:?}",
+                metadata.key("attention.indexer.types")
+            )));
+        }
+        None => vec!["full"; num_layers],
+    };
+
+    let mut config = JsonMap::new();
+    config.insert("vocab_size".into(), json!(metadata.vocab_size()?));
+    config.insert(
+        "hidden_size".into(),
+        json!(metadata.required_uniform_usize("embedding_length")?),
+    );
+    config.insert(
+        "intermediate_size".into(),
+        json!(metadata.required_uniform_usize("feed_forward_length")?),
+    );
+    config.insert("num_hidden_layers".into(), json!(num_layers));
+    config.insert(
+        "num_nextn_predict_layers".into(),
+        json!(
+            metadata
+                .optional_usize("nextn_predict_layers")?
+                .unwrap_or(0)
+        ),
+    );
+    config.insert("num_attention_heads".into(), json!(heads));
+    config.insert(
+        "rms_norm_eps".into(),
+        json!(
+            metadata
+                .optional_f64("attention.layer_norm_rms_epsilon")?
+                .unwrap_or(1e-5)
+        ),
+    );
+    config.insert(
+        "tie_word_embeddings".into(),
+        json!(metadata.tie_word_embeddings()),
+    );
+    config.insert(
+        "max_position_embeddings".into(),
+        json!(metadata.required_usize("context_length")?),
+    );
+    config.insert(
+        "q_lora_rank".into(),
+        json!(metadata.required_usize("attention.q_lora_rank")?),
+    );
+    config.insert(
+        "kv_lora_rank".into(),
+        json!(metadata.required_usize("attention.kv_lora_rank")?),
+    );
+    config.insert("qk_nope_head_dim".into(), json!(qk_nope_head_dim));
+    config.insert("qk_rope_head_dim".into(), json!(rope));
+    config.insert(
+        "v_head_dim".into(),
+        json!(metadata.required_usize("attention.value_length_mla")?),
+    );
+    config.insert("mla_use_nope".into(), json!(true));
+    config.insert(
+        "index_n_heads".into(),
+        json!(metadata.required_usize("attention.indexer.head_count")?),
+    );
+    config.insert(
+        "index_head_dim".into(),
+        json!(metadata.required_usize("attention.indexer.key_length")?),
+    );
+    config.insert(
+        "index_topk".into(),
+        json!(metadata.required_usize("attention.indexer.top_k")?),
+    );
+    config.insert(
+        "index_kpool".into(),
+        json!(
+            metadata
+                .optional_usize("attention.indexer.kpool")?
+                .unwrap_or(4)
+        ),
+    );
+    config.insert(
+        "index_kpool_always_select_tail".into(),
+        json!(
+            metadata
+                .optional_bool("attention.indexer.kpool_select_tail")?
+                .unwrap_or(true)
+        ),
+    );
+    config.insert("indexer_types".into(), json!(indexer_types));
+    config.insert("layer_types".into(), json!(layer_types));
+    config.insert(
+        "hc_mult".into(),
+        json!(
+            metadata
+                .optional_usize("hyper_connection.count")?
+                .unwrap_or(4)
+        ),
+    );
+    config.insert(
+        "hc_sinkhorn_iters".into(),
+        json!(
+            metadata
+                .optional_usize("hyper_connection.sinkhorn_iterations")?
+                .unwrap_or(20)
+        ),
+    );
+    config.insert(
+        "hc_eps".into(),
+        json!(
+            metadata
+                .optional_f64("hyper_connection.epsilon")?
+                .unwrap_or(1e-6)
+        ),
+    );
+    config.insert(
+        "n_routed_experts".into(),
+        json!(metadata.required_usize("expert_count")?),
+    );
+    config.insert(
+        "num_experts_per_tok".into(),
+        json!(metadata.required_usize("expert_used_count")?),
+    );
+    config.insert(
+        "moe_intermediate_size".into(),
+        json!(metadata.required_uniform_usize("expert_feed_forward_length")?),
+    );
+    config.insert(
+        "n_shared_experts".into(),
+        json!(metadata.optional_usize("expert_shared_count")?.unwrap_or(1)),
+    );
+    config.insert(
+        "first_k_dense_replace".into(),
+        json!(
+            metadata
+                .optional_usize("leading_dense_block_count")?
+                .unwrap_or(0)
+        ),
+    );
+    config.insert(
+        "n_group".into(),
+        json!(metadata.optional_usize("expert_group_count")?.unwrap_or(1)),
+    );
+    config.insert(
+        "topk_group".into(),
+        json!(
+            metadata
+                .optional_usize("expert_group_used_count")?
+                .unwrap_or(1)
+        ),
+    );
+    config.insert(
+        "norm_topk_prob".into(),
+        json!(
+            metadata
+                .optional_bool("expert_weights_norm")?
+                .unwrap_or(true)
+        ),
+    );
+    config.insert(
+        "routed_scaling_factor".into(),
+        json!(
+            metadata
+                .optional_f64("expert_weights_scale")?
+                .unwrap_or(2.5)
+        ),
+    );
+    config.insert("scoring_func".into(), json!(scoring_func));
+    if let Some(limit) = swiglu_limit {
+        config.insert("swiglu_limit".into(), json!(limit));
+    }
+    let mut lac = json!({
+        "full_attn_layers": full_attn_layers,
+        "head_dim": metadata.required_usize("kda.head_dim")?,
+        "num_heads": heads,
+        "short_conv_kernel_size": metadata.required_usize("ssm.conv_kernel")?,
+    });
+    if let Some(lb) = metadata.optional_f64("kda.gate_lower_bound")?
+        && let Some(obj) = lac.as_object_mut()
+    {
+        obj.insert("gate_lower_bound".into(), json!(lb));
+    }
+    config.insert("linear_attn_config".into(), lac);
+    config.insert("quantization_config".into(), JsonValue::Null);
     Ok(JsonValue::Object(config))
 }
 
@@ -4433,6 +4694,7 @@ mod tests {
                 | NormalLoaderType::GLM4MoeLite
                 | NormalLoaderType::GLM4Moe
                 | NormalLoaderType::GlmMoeDsa
+                | NormalLoaderType::Glm5Next
                 | NormalLoaderType::Qwen2Moe
                 | NormalLoaderType::Qwen3Moe
                 | NormalLoaderType::GptOss
@@ -4536,11 +4798,40 @@ mod tests {
 
         if matches!(
             loader,
-            NormalLoaderType::KimiLinear | NormalLoaderType::KimiK3
+            NormalLoaderType::KimiLinear | NormalLoaderType::KimiK3 | NormalLoaderType::Glm5Next
         ) {
             insert_u32(&mut metadata, architecture, "kda.head_dim", 64);
             insert_u32(&mut metadata, architecture, "ssm.conv_kernel", 4);
             tensors.push("blk.0.ssm_f_a.weight".to_string());
+        }
+        if matches!(loader, NormalLoaderType::Glm5Next) {
+            insert_f32(&mut metadata, architecture, "kda.gate_lower_bound", -5.0);
+            insert_u32(&mut metadata, architecture, "hyper_connection.count", 4);
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "hyper_connection.sinkhorn_iterations",
+                20,
+            );
+            insert_f32(
+                &mut metadata,
+                architecture,
+                "hyper_connection.epsilon",
+                1e-6,
+            );
+            insert_f32(&mut metadata, architecture, "swiglu_clamp_exp", 10.0);
+            insert_u32(&mut metadata, architecture, "expert_gating_func", 2);
+            insert_u32(&mut metadata, architecture, "attention.indexer.kpool", 4);
+            insert_bool(
+                &mut metadata,
+                architecture,
+                "attention.indexer.kpool_select_tail",
+                true,
+            );
+            metadata.insert(
+                format!("{}.attention.head_count_kv", architecture.as_str()),
+                GgufValue::Array(vec![GgufValue::I32(0); LAYER_COUNT]),
+            );
         }
         if matches!(loader, NormalLoaderType::KimiK3) {
             insert_f32(&mut metadata, architecture, "kda.gate_lower_bound", -5.0);
@@ -4563,6 +4854,7 @@ mod tests {
                 | NormalLoaderType::DeepSeekV4
                 | NormalLoaderType::GLM4MoeLite
                 | NormalLoaderType::GlmMoeDsa
+                | NormalLoaderType::Glm5Next
                 | NormalLoaderType::KimiLinear
                 | NormalLoaderType::KimiK3
         ) {
@@ -4583,7 +4875,9 @@ mod tests {
             );
             if matches!(
                 loader,
-                NormalLoaderType::DeepSeekV32 | NormalLoaderType::GlmMoeDsa
+                NormalLoaderType::DeepSeekV32
+                    | NormalLoaderType::GlmMoeDsa
+                    | NormalLoaderType::Glm5Next
             ) {
                 insert_u32(
                     &mut metadata,
@@ -5024,6 +5318,11 @@ mod tests {
             NormalLoaderType::KimiK3 => {
                 assert_deserializes(loader, config, models::kimi_k3::Config::from_json)
             }
+            NormalLoaderType::Glm5Next => assert_deserializes(
+                loader,
+                config,
+                inference_models_other::glm5_next::Config::from_json,
+            ),
             NormalLoaderType::GptOss => {
                 assert_deserializes(loader, config, models::gpt_oss::Config::from_json)
             }
