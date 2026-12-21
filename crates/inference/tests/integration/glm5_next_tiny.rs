@@ -8,9 +8,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
+use inference::PagedAttentionMetaBuilder;
 use inference::{
-    GgufModelBuilder, Model, ModelDType, PagedAttentionMetaBuilder, PromptInput,
-    PromptLogitsRequest, TextModelBuilder,
+    GgufModelBuilder, Model, ModelDType, PromptInput, PromptLogitsRequest, TextModelBuilder,
 };
 use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
 use inference_quant::requantize::{
@@ -68,6 +69,7 @@ const WEIGHT_SEED: u64 = 0x6153_F1A5;
 // Default CPU KV cache is f16; INFERENCE_RS_CPU_KV_F32=1 achieves ~3.4e-6.
 const PARITY_TOL: f32 = 5e-4;
 const LOGPROB_TOL: f32 = 5e-3;
+#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 const F16_KV_TOL: f32 = 5e-3;
 #[cfg(feature = "vulkan")]
 const VULKAN_LOGPROB_TOL: f32 = 2e-2;
