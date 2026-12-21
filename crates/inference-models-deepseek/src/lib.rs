@@ -25,11 +25,14 @@ pub mod glm5_next;
 pub mod glm5_next_vl;
 pub mod glm5v;
 pub mod glm_moe_dsa;
+mod glm_vision_common;
+mod kda_mla_common;
 pub mod kimi_k3;
 pub mod kimi_k3_vl;
 pub mod kimi_linear;
 pub mod kimi_vl;
 pub mod loaders;
+mod moonvit_inputs;
 
 inference_nn::json_config!(
     deepseek::DeepSeekConfig,

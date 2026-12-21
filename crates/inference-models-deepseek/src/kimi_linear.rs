@@ -14,24 +14,23 @@ use serde::Serialize;
 use crate::attention::AttentionMask;
 use crate::decoder::{LayerAttention, LayerFfn};
 use crate::deepseek_family::{
-    FamilyConfig, LayerCtx, MlaAttention, MlaConfig, Moe, MoeOrMlp, MoeSpec, SharedExpert,
+    FamilyConfig, LayerCtx, MlaAttention, MlaConfig, MoeOrMlp, MoeSpec, SharedExpert,
     mla_softmax_scale,
 };
 use crate::device_map::DeviceMappedMask;
-use crate::gdn::{GdnLayerCache, KdaConfig, KimiDeltaAttention};
-use crate::kv_cache::{
-    EitherCache, HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType,
-    RecurrentLayerConfig, RecurrentStateSpec,
+use crate::gdn::{GdnLayerCache, KdaConfig};
+use crate::kda_mla_common::{
+    KdaMlaMixer, build_kda_hybrid_cache, load_kda_mla_mixer, load_kda_moe_or_mlp,
 };
+use crate::kv_cache::{EitherCache, HybridLayerCache};
 use crate::layers::masker::{CausalMaskConfig, PastKvLenCache};
-use crate::layers::{Activation, CausalMasker, Mlp, RmsNorm, embedding_with_legacy_tied_uqff};
+use crate::layers::{Activation, CausalMasker, RmsNorm, embedding_with_legacy_tied_uqff};
 use crate::model::{
     ForwardMaskCache, IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel,
 };
 use crate::moe::{GroupedRouterConfig, RouterMethod, RouterRenorm, RouterScoring};
 use crate::paged_attention::{
     AttentionImplementation, HybridPagedKvCacheConfig, ModelConfigLike, ModelConfigMetadata,
-    PagedAttention,
 };
 use crate::serde_default_fn;
 use crate::utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder};
@@ -191,15 +190,10 @@ impl Config {
     }
 }
 
-enum Mixer {
-    Kda(KimiDeltaAttention),
-    Mla(MlaAttention),
-}
-
 struct Layer {
     input_layernorm: RmsNorm,
     post_attention_layernorm: RmsNorm,
-    mixer: Mixer,
+    mixer: KdaMlaMixer,
     ffn: MoeOrMlp,
     ffn_name: &'static str,
 }
@@ -289,43 +283,27 @@ impl Model {
                     mapper.set_device(layer_idx, vb.pp(name), false),
                 )
             };
-            let mixer = if cfg.is_full_attention(layer_idx) {
-                let paged_attn = match attention_mechanism {
-                    AttentionImplementation::Eager => None,
-                    AttentionImplementation::PagedAttention => {
-                        Some(PagedAttention::new(cfg.v_head_dim, &device, None)?)
-                    }
-                };
-                Mixer::Mla(MlaAttention::load(
-                    &ctx,
-                    None,
-                    vb.pp("self_attn"),
-                    paged_attn,
-                )?)
-            } else {
-                Mixer::Kda(KimiDeltaAttention::load(
-                    &kda,
-                    mapper.set_device(layer_idx, vb.pp("self_attn"), loading_isq),
-                )?)
-            };
-            let (ffn, ffn_name) = if cfg.is_moe_layer(layer_idx) {
-                (
-                    MoeOrMlp::Moe(Box::new(Moe::new(&ctx, vb.pp(MOE), real_device.clone())?)),
-                    MOE,
-                )
-            } else {
-                (
-                    MoeOrMlp::Mlp(Mlp::new(
-                        mapper.set_device(layer_idx, vb.pp(MLP), loading_isq),
-                        cfg.hidden_size,
-                        cfg.intermediate_size,
-                        &cfg.quantization_config,
-                        Activation::Silu,
-                        &comm,
-                    )?),
-                    MLP,
-                )
-            };
+            let mixer = load_kda_mla_mixer(
+                cfg.is_full_attention(layer_idx),
+                cfg.v_head_dim,
+                attention_mechanism,
+                &device,
+                &ctx,
+                &kda,
+                vb.pp("self_attn"),
+                loading_isq,
+            )?;
+            let (ffn, ffn_name) = load_kda_moe_or_mlp(
+                cfg.is_moe_layer(layer_idx),
+                &ctx,
+                &family,
+                &vb,
+                MOE,
+                MLP,
+                Activation::Silu,
+                real_device.clone(),
+                loading_isq,
+            )?;
             Ok(Layer {
                 input_layernorm: norm("input_layernorm")?,
                 post_attention_layernorm: norm("post_attention_layernorm")?,
@@ -337,40 +315,14 @@ impl Model {
         let paged_layers = (0..cfg.num_hidden_layers)
             .map(|layer| cfg.is_full_attention(layer))
             .collect::<Vec<_>>();
-        let layer_devices = (0..cfg.num_hidden_layers)
-            .map(|layer| {
-                mapper
-                    .device_for(layer, false)
-                    .unwrap_or(&real_device)
-                    .clone()
-            })
-            .collect::<Vec<_>>();
-        let cache = HybridCache::new(
-            HybridCacheConfig {
-                initial_capacity: None,
-                layer_types: paged_layers
-                    .iter()
-                    .map(|&full| {
-                        if full {
-                            HybridLayerType::Attention
-                        } else {
-                            HybridLayerType::Recurrent
-                        }
-                    })
-                    .collect(),
-                max_seq_len: cfg.model_max_length,
-                recurrent: RecurrentLayerConfig {
-                    conv_dim: kda.conv_dim(),
-                    conv_width: kda.conv_kernel,
-                    state: RecurrentStateSpec::Opaque {
-                        dims: vec![kda.heads, kda.head_dim, kda.head_dim],
-                    },
-                    recurrent_dtype: Some(STATE_DTYPE),
-                },
-                auxiliary: Vec::new(),
-            },
+        let cache = build_kda_hybrid_cache(
+            &paged_layers,
+            &*mapper,
+            &real_device,
+            cfg.model_max_length,
+            &kda,
+            STATE_DTYPE,
             dtype,
-            &layer_devices,
         )?;
         let world_size = mapper.get_comm_for(0)?.world_size();
         let metadata =
@@ -422,7 +374,7 @@ impl Model {
             x = self.mapper.map(x, layer_idx)?;
             let xn = layer.input_layernorm.forward(&x)?;
             let out = match &layer.mixer {
-                Mixer::Mla(attn) => {
+                KdaMlaMixer::Mla(attn) => {
                     let Some(HybridLayerCache::Attention(kv_cache)) = cache.get_mut(layer_idx)
                     else {
                         inference_tensor::bail!("Kimi-Linear layer {layer_idx} has no KV cache");
@@ -436,7 +388,7 @@ impl Model {
                         None,
                     )?
                 }
-                Mixer::Kda(kda) => {
+                KdaMlaMixer::Kda(kda) => {
                     let indices = cache.state_indices_for_layer(layer_idx)?.ok_or_else(|| {
                         inference_tensor::Error::msg(format!(
                             "Kimi-Linear layer {layer_idx} has no recurrent state indices"
@@ -478,10 +430,7 @@ impl IsqModel for Model {
                 .pp("post_attention_layernorm")
                 .add(&layer.post_attention_layernorm);
             let attn = uvb_l.pp("self_attn");
-            match &layer.mixer {
-                Mixer::Mla(mla) => mla.add_residual(&attn),
-                Mixer::Kda(kda) => kda.add_residual(&attn),
-            }
+            layer.mixer.add_residual(&attn);
             layer.ffn.add_residual(&uvb_l.pp(layer.ffn_name));
         }
         uvb.to_safetensors()
