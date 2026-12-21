@@ -363,6 +363,20 @@ macro_rules! multimodal_loader_table {
                 loader: KimiK25Loader,
                 feature: "models-other",
             },
+            Glm4v {
+                cli: "glm4v" | "glm46v" | "glm_ocr" | "glm-ocr",
+                hf: "Glm4vForConditionalGeneration"
+                    | "Glm46VForConditionalGeneration"
+                    | "GlmOcrForConditionalGeneration",
+                loader: Glm4vLoader,
+                feature: "models-other",
+            },
+            Glm4vMoe {
+                cli: "glm4v_moe" | "glm4v-moe",
+                hf: "Glm4vMoeForConditionalGeneration",
+                loader: Glm4vMoeLoader,
+                feature: "models-other",
+            },
             Glm5v {
                 cli: "glm5v",
                 hf: "Glm5vForConditionalGeneration",

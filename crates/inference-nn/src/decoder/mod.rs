@@ -100,11 +100,15 @@ pub enum RopeKind {
     },
     /// Phi's LongRoPE, switching to its long factors once a sequence outgrows the original context.
     Phi(PhiRopeConfig),
-    /// M-RoPE over (t, h, w) `sections`, chunked (Qwen2-VL) or interleaved (Qwen3-VL); the model sets the tables.
+    /// M-RoPE over (t, h, w) `sections`, chunked (Qwen2-VL/GLM-4V) or interleaved (Qwen3-VL); the model sets the tables.
     MRope {
         theta: f32,
         sections: Vec<usize>,
         interleaved: bool,
+        /// Optional partial rotary width; defaults to `head_dim`.
+        rotary_dim: Option<usize>,
+        /// Optional pairing override for chunked M-RoPE; defaults to `is_gptx`.
+        is_gpt_neox: Option<bool>,
     },
 }
 
@@ -357,22 +361,23 @@ impl DecoderSpec {
             theta,
             sections,
             interleaved,
+            rotary_dim,
+            is_gpt_neox,
         } = kind
         {
             let (theta, sections) = (*theta, sections.clone());
+            let rotary_dim = rotary_dim.unwrap_or(self.head_dim);
             return Ok(if *interleaved {
                 LayerRope::InterleavedMRope(Qwen3VLRotaryEmbedding::new(
-                    theta,
-                    self.head_dim,
-                    device,
-                    sections,
+                    theta, rotary_dim, device, sections,
                 )?)
             } else {
-                LayerRope::MRope(Qwen2VLRotaryEmbedding::new(
+                LayerRope::MRope(Qwen2VLRotaryEmbedding::new_with_layout(
                     theta,
-                    self.head_dim,
+                    rotary_dim,
                     device,
                     sections,
+                    is_gpt_neox.unwrap_or(is_gptx),
                 )?)
             });
         }
@@ -2178,6 +2183,22 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         }
         self.eagle3 = Some(Box::new(drafter));
         Ok(Some(info))
+    }
+
+    /// This forward's M-RoPE (cos, sin) for `position_ids` from a custom attention type.
+    pub fn mrope_tables_with(
+        &self,
+        f: impl Fn(&A) -> Option<Result<(Tensor, Tensor)>>,
+    ) -> Result<(Tensor, Tensor)> {
+        let tables = self
+            .stack
+            .layers
+            .iter()
+            .find_map(|layer| f(&layer.self_attn));
+        match tables {
+            Some(tables) => tables,
+            None => inference_tensor::bail!("the stack has no M-RoPE layer"),
+        }
     }
 
     /// The token embedding, for a multimodal model that embeds its text tokens beside its media.

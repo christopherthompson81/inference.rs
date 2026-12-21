@@ -64,6 +64,7 @@ pub struct PreProcessorConfig {
     pub max_video_frame_tokens: Option<usize>,
     pub num_frames: Option<usize>,
     pub video_compression_ratio: Option<usize>,
+    pub processor_class: Option<String>,
     pub tile_size: Option<usize>,
     pub use_thumbnail: Option<bool>,
     pub max_num_tiles: Option<usize>,

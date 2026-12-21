@@ -322,6 +322,9 @@ pub(super) fn convert(
         DecoderFamily::ExaoneMoe | DecoderFamily::Glm4Moe => {
             hp.find_count(&["num_nextn_predict_layers"])?.unwrap_or(0)
         }
+        DecoderFamily::Glm4 if class == "GlmOcrForConditionalGeneration" => {
+            hp.find_count(&["num_nextn_predict_layers"])?.unwrap_or(0)
+        }
         DecoderFamily::Exaone4 if class == "Exaone4_5_ForConditionalGeneration" => {
             hp.find_count(&["num_nextn_predict_layers"])?.unwrap_or(0)
         }
@@ -477,6 +480,9 @@ pub(super) fn convert(
             )]
             let rope_dim = (head_dim as f64 * partial) as usize;
             w.u32(key("rope.dimension_count"), rope_dim)?;
+            if n_nextn > 0 || hp.raw().get("num_nextn_predict_layers").is_some() {
+                w.u32(key("nextn_predict_layers"), n_nextn)?;
+            }
         }
         DecoderFamily::Glm4Moe => {
             let rope = normalize_rope_parameters(&hp);

@@ -499,7 +499,31 @@ pub fn new_family_model<T: FamilyAttention>(
     normal_loading_metadata: NormalLoadingMetadata,
     attention_mechanism: AttentionImplementation,
 ) -> Result<FamilyModel<T>> {
+    new_family_model_with_prefix(
+        cfg,
+        vb,
+        is_gptx,
+        normal_loading_metadata,
+        attention_mechanism,
+        "model",
+    )
+}
+
+/// As [`new_family_model`], loading and reporting residual tensors under a dotted `model_prefix` (for example
+/// `"model.language_model"` inside a multimodal checkpoint).
+pub fn new_family_model_with_prefix<T: FamilyAttention>(
+    cfg: &FamilyConfig<T::Config>,
+    vb: ShardedVarBuilder,
+    is_gptx: bool,
+    normal_loading_metadata: NormalLoadingMetadata,
+    attention_mechanism: AttentionImplementation,
+    model_prefix: &'static str,
+) -> Result<FamilyModel<T>> {
     let layer_windows = vec![None; cfg.num_hidden_layers];
+    let module_names = crate::decoder::ModuleNames {
+        model: model_prefix,
+        ..crate::decoder::ModuleNames::HF
+    };
     let shape = StackShape {
         vocab_size: cfg.vocab_size,
         hidden_size: cfg.hidden_size,
@@ -511,7 +535,7 @@ pub fn new_family_model<T: FamilyAttention>(
         quantization_config: &cfg.quantization_config,
         norm: NormKind::Rms,
         norm_names: NormNames::PRE,
-        module_names: crate::decoder::ModuleNames::HF,
+        module_names,
         embed_scale: None,
         final_logit_softcap: None,
         mlp: MlpKind::Gated,
@@ -520,9 +544,12 @@ pub fn new_family_model<T: FamilyAttention>(
     };
     let loading_isq = normal_loading_metadata.loading_isq;
     let dtype = vb.dtype();
+    let vb_model = model_prefix
+        .split('.')
+        .fold(vb.clone(), |builder, part| builder.pp(part));
     let stack = DecoderStack::new_with(
         shape,
-        vb.pp("model"),
+        vb_model,
         Some(vb.pp("lm_head")),
         normal_loading_metadata,
         &attention_mechanism,

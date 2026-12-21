@@ -647,7 +647,10 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
             moe_decoders::DecoderFamily::ExaoneMoe,
         )),
         "GptOssForCausalLM" => Some(Architecture::Decoder(moe_decoders::DecoderFamily::GptOss)),
-        "Glm4ForCausalLM" | "Glm4vForConditionalGeneration" => {
+        "Glm4ForCausalLM"
+        | "Glm4vForConditionalGeneration"
+        | "Glm46VForConditionalGeneration"
+        | "GlmOcrForConditionalGeneration" => {
             Some(Architecture::Decoder(moe_decoders::DecoderFamily::Glm4))
         }
         "Glm4MoeForCausalLM" | "Glm4vMoeForConditionalGeneration" => {

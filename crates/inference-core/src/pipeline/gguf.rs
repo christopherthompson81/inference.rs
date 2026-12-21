@@ -1251,11 +1251,30 @@ impl GGUFLoader {
             .transpose()?;
         let explicit_loader = explicit_loader.flatten();
         let resolved = resolve_native_adapter(&descriptor, explicit_loader)?;
-        let rope_pairing = decoder_embedding
+        let mut rope_pairing = decoder_embedding
             .and_then(DecoderEmbeddingGguf::rope_pairing)
             .unwrap_or(
                 crate::gguf::normal_registry::schema_for(descriptor.architecture).rope_pairing,
             );
+        // llama.cpp permutes glm4 Q/K weights to half-split whenever M-RoPE dimension sections are present.
+        if descriptor.architecture == crate::gguf::normal_registry::CanonicalGgufArchitecture::Glm4
+            && archive
+                .metadata()
+                .get("glm4.rope.dimension_sections")
+                .is_some_and(|v| {
+                    matches!(
+                        v,
+                        inference_tensor::quantized::gguf_file::Value::Array(items)
+                            if items.iter().any(|item| match item {
+                                inference_tensor::quantized::gguf_file::Value::I32(n) => *n > 0,
+                                inference_tensor::quantized::gguf_file::Value::U32(n) => *n > 0,
+                                _ => false,
+                            })
+                    )
+                })
+        {
+            rope_pairing = RopePairing::HalfSplit;
+        }
         debug!(
             "Loading GGUF architecture `{}` through native {:?} ({:?}, layouts {:?})",
             descriptor.architecture,
@@ -2212,6 +2231,8 @@ mod tests {
             MultimodalLoaderType::Gemma3,
             MultimodalLoaderType::Gemma3n,
             MultimodalLoaderType::Gemma4,
+            MultimodalLoaderType::Glm4v,
+            MultimodalLoaderType::Glm4vMoe,
             MultimodalLoaderType::Glm5NextVl,
             MultimodalLoaderType::Glm5v,
             MultimodalLoaderType::Idefics3,

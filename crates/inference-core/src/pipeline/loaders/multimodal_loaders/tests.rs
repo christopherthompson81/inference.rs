@@ -1612,6 +1612,19 @@ fn every_multimodal_architecture_round_trips_and_aliases_resolve() {
             "Kimi_K25ForConditionalGeneration",
             MultimodalLoaderType::KimiK25,
         ),
+        ("Glm4vForConditionalGeneration", MultimodalLoaderType::Glm4v),
+        (
+            "Glm46VForConditionalGeneration",
+            MultimodalLoaderType::Glm4v,
+        ),
+        (
+            "GlmOcrForConditionalGeneration",
+            MultimodalLoaderType::Glm4v,
+        ),
+        (
+            "Glm4vMoeForConditionalGeneration",
+            MultimodalLoaderType::Glm4vMoe,
+        ),
         ("Glm5vForConditionalGeneration", MultimodalLoaderType::Glm5v),
         (
             "Glm5NextForConditionalGeneration",

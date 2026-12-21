@@ -107,6 +107,8 @@ impl TextConfig {
                 theta: self.rope_theta as f32,
                 sections: self.rope_scaling.mrope_section.clone(),
                 interleaved: true,
+                rotary_dim: None,
+                is_gpt_neox: Some(true),
             },
             max_position_embeddings: self.max_position_embeddings,
             qk_norm: Some(QkNorm::BEFORE_ROPE),

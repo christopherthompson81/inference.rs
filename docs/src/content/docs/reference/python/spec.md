@@ -666,6 +666,8 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `MultimodalLoaderType.PADDLEOCR_VL` | `'paddleocr_vl'` |
 | `MultimodalLoaderType.KIMI_VL` | `'kimi_vl'` |
 | `MultimodalLoaderType.KIMI_K25` | `'kimi_k25'` |
+| `MultimodalLoaderType.GLM4V` | `'glm4v'` |
+| `MultimodalLoaderType.GLM4V_MOE` | `'glm4v_moe'` |
 | `MultimodalLoaderType.GLM5V` | `'glm5v'` |
 | `MultimodalLoaderType.GLM5_NEXT_VL` | `'glm5_next_vl'` |
 

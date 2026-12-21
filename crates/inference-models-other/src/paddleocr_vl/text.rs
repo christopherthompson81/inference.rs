@@ -23,6 +23,8 @@ impl TextConfig {
                 theta: self.rope_theta as f32,
                 sections: self.mrope_section.to_vec(),
                 interleaved: false,
+                rotary_dim: None,
+                is_gpt_neox: Some(true),
             },
             max_position_embeddings,
             layer_windows: vec![None; self.num_hidden_layers],

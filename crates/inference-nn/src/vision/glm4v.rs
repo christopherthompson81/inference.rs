@@ -34,6 +34,7 @@ pub struct Glm4vVisionConfig {
     pub layer_norm_eps: f64,
     pub swiglu_limit: Option<f64>,
     pub attention_bias: bool,
+    pub attn_proj_bias: bool,
     pub mlp_bias: bool,
     pub rope_theta: f64,
     pub init_pos_emb_side: Option<usize>,
@@ -60,7 +61,8 @@ impl Glm4vVisionConfig {
         let patch = h * patch_dim + h;
         let pos = self.init_pos_emb_side.map_or(0, |s| s * s * h);
         let head_dim = h / self.num_heads.max(1);
-        let attn_bias = if self.attention_bias { 4 * h } else { 0 };
+        let attn_bias =
+            if self.attention_bias { 3 * h } else { 0 } + if self.attn_proj_bias { h } else { 0 };
         let mlp_bias = if self.mlp_bias { 2 * inter + h } else { 0 };
         let block = 2 * h + 4 * h * h + attn_bias + 2 * head_dim + 3 * h * inter + mlp_bias;
         let downsample = out_h * h * m * m + out_h;
@@ -174,7 +176,7 @@ impl Glm4vVisionAttention {
             qkv: load_linear(h, 3 * h, cfg.attention_bias, vb.pp("qkv"))?,
             q_norm,
             k_norm,
-            proj: load_linear(h, h, cfg.attention_bias, vb.pp("proj"))?,
+            proj: load_linear(h, h, cfg.attn_proj_bias, vb.pp("proj"))?,
             num_heads: cfg.num_heads,
             head_dim,
             scale: (head_dim as f32).powf(-0.5),
@@ -669,7 +671,7 @@ mod tests {
                 add(format!("{p}.attn.k_norm.weight"), vec![head_dim])?;
             }
             add(format!("{p}.attn.proj.weight"), vec![h, h])?;
-            if cfg.attention_bias {
+            if cfg.attn_proj_bias {
                 add(format!("{p}.attn.proj.bias"), vec![h])?;
             }
             add(format!("{p}.mlp.gate_proj.weight"), vec![inter, h])?;
@@ -726,6 +728,7 @@ mod tests {
             layer_norm_eps: 1e-5,
             swiglu_limit: Some(10.0),
             attention_bias: true,
+            attn_proj_bias: true,
             mlp_bias: true,
             rope_theta: DEFAULT_ROPE_THETA,
             init_pos_emb_side: None,
@@ -770,6 +773,7 @@ mod tests {
             layer_norm_eps: 1e-5,
             swiglu_limit: None,
             attention_bias: true,
+            attn_proj_bias: true,
             mlp_bias: true,
             rope_theta: DEFAULT_ROPE_THETA,
             init_pos_emb_side: Some(4),
