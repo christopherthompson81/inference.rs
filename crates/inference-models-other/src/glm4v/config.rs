@@ -5,7 +5,6 @@
 
 use inference_nn::vision::glm4v::Glm4vVisionConfig;
 use inference_quant::QuantizedConfig;
-use serde::Deserialize;
 
 use crate::decoder::{DecoderSpec, MlpKind, ModuleNames, RopeKind};
 use crate::glm4::{Glm4RopeParameters, SANDWICH_NORMS};
@@ -33,7 +32,7 @@ serde_default_fn!(u32, default_image_end_token_id, 151_340);
 serde_default_fn!(u32, default_video_start_token_id, 151_341);
 serde_default_fn!(u32, default_video_end_token_id, 151_342);
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, inference_json::FromJson)]
 pub struct Glm4vVisionJsonConfig {
     #[serde(default = "default_depth")]
     pub depth: usize,
@@ -152,7 +151,7 @@ pub(crate) fn default_mrope_section(rotary_dim: usize) -> Vec<usize> {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, inference_json::FromJson)]
 pub struct Glm4vTextConfig {
     pub vocab_size: usize,
     pub hidden_size: usize,
@@ -277,7 +276,7 @@ impl Glm4vTextConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, inference_json::FromJson)]
 pub struct Glm4vConfig {
     #[serde(default)]
     pub architectures: Vec<String>,
@@ -305,7 +304,7 @@ pub struct Glm4vConfig {
 
 impl Glm4vConfig {
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
-        serde_json::from_str(json)
+        inference_json::from_str(json).map_err(serde::de::Error::custom)
     }
 
     pub fn is_glm_ocr(&self) -> bool {
@@ -331,7 +330,7 @@ impl Glm4vConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, inference_json::FromJson)]
 pub struct Glm4vMoeConfig {
     #[serde(default)]
     pub architectures: Vec<String>,
@@ -359,7 +358,7 @@ pub struct Glm4vMoeConfig {
 
 impl Glm4vMoeConfig {
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
-        serde_json::from_str(json)
+        inference_json::from_str(json).map_err(serde::de::Error::custom)
     }
 
     pub fn glm4v_vision_config(&self) -> Glm4vVisionConfig {
