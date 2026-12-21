@@ -272,6 +272,7 @@ macro_rules! normal_loader_table {
             Exaone { cli: "exaone", hf: "ExaoneForCausalLM", model_type: "exaone", loader: ExaoneLoader, feature: "models-other" },
             ExaoneMoe { cli: "exaone_moe", hf: "ExaoneMoeForCausalLM", model_type: "exaone_moe", loader: ExaoneMoeLoader, feature: "models-other" },
             Exaone4 { cli: "exaone4", hf: "Exaone4ForCausalLM", model_type: "exaone4", loader: Exaone4Loader, feature: "models-other" },
+            Minimax01 { cli: "minimax_01", hf: "MiniMaxText01ForCausalLM" | "MiniMaxM1ForCausalLM" | "MiniMaxForCausalLM", model_type: "minimax_text_01" | "minimax_m1" | "minimax", loader: Minimax01Loader, feature: "models-other" },
             MinimaxM2 { cli: "minimax_m2", hf: "MiniMaxM2ForCausalLM", model_type: "minimax_m2", loader: MinimaxM2Loader, feature: "models-other" },
             SeedOss { cli: "seed_oss", hf: "SeedOssForCausalLM", model_type: "seed_oss", loader: SeedOssLoader, feature: "models-other" },
         }

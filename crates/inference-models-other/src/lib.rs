@@ -61,6 +61,7 @@ pub mod lfm2_vl;
 pub mod loaders;
 pub mod mamba;
 pub mod mamba2;
+pub mod minimax_01;
 pub mod minimax_m2;
 pub mod modern_bert;
 pub mod modern_bert_decision;
@@ -116,6 +117,7 @@ inference_nn::json_config!(
     lfm2::Config,
     mamba::Config,
     mamba2::Config,
+    minimax_01::Config,
     minimax_m2::Config,
     olmo::OlmoConfig,
     olmo::Olmo2Config,

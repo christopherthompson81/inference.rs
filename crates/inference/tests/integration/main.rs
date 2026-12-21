@@ -48,6 +48,7 @@ mod llava_tiny;
 mod local_attention_tiny;
 mod mamba_tiny;
 mod meralion2_tiny;
+mod minimax_01_tiny;
 mod minimax_m2_tiny;
 mod model_matrix;
 mod muse_glimmer_tiny;

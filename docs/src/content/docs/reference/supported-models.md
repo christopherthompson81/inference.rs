@@ -88,6 +88,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `ExaoneForCausalLM` | EXAONE 3.0, EXAONE 3.5 | <details><summary><code>LGAI-EXAONE/EXAONE-3.5-2.4B-Instruct</code></summary><code>inference run -m LGAI-EXAONE/EXAONE-3.5-2.4B-Instruct</code></details> |
 | `ExaoneMoeForCausalLM` | K-EXAONE | <details><summary><code>LGAI-EXAONE/K-EXAONE-236B-A23B</code></summary><code>inference run -m LGAI-EXAONE/K-EXAONE-236B-A23B</code></details> |
 | `Exaone4ForCausalLM` | EXAONE 4.0 | <details><summary><code>LGAI-EXAONE/EXAONE-4.0-1.2B</code></summary><code>inference run -m LGAI-EXAONE/EXAONE-4.0-1.2B</code></details> |
+| `MiniMaxText01ForCausalLM` | MiniMax-Text-01, MiniMax-M1 | <details><summary><code>MiniMaxAI/MiniMax-M1-40k</code></summary><code>inference run -m MiniMaxAI/MiniMax-M1-40k</code></details> |
 | `MiniMaxM2ForCausalLM` | MiniMax-M2 | <details><summary><code>MiniMaxAI/MiniMax-M2.5</code></summary><code>inference run -m MiniMaxAI/MiniMax-M2.5</code></details> |
 | `SeedOssForCausalLM` | Seed-OSS | <details><summary><code>ByteDance-Seed/Seed-OSS-36B-Instruct</code></summary><code>inference run -m ByteDance-Seed/Seed-OSS-36B-Instruct</code></details> |
 
