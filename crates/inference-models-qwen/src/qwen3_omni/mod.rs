@@ -52,6 +52,7 @@ pub struct Qwen3OmniMoeModel {
     audio: AudioEncoder,
     tokens: VisionTokens,
     audio_token_id: u32,
+    tmrope: crate::vision::mrope::TmRopeConfig,
     encoder_cache: Arc<Mutex<EncoderCacheManager>>,
 }
 
@@ -105,6 +106,14 @@ impl Qwen3OmniMoeModel {
                 vision_end_token_id: thinker.vision_end_token_id,
             },
             audio_token_id: thinker.audio_token_id,
+            tmrope: crate::vision::mrope::TmRopeConfig {
+                spatial_merge_size: thinker.vision_config.spatial_merge_size,
+                image_token_id: thinker.image_token_id,
+                video_token_id: thinker.video_token_id,
+                audio_token_id: thinker.audio_token_id,
+                position_id_per_seconds: thinker.position_id_per_seconds,
+                seconds_per_chunk: thinker.seconds_per_chunk,
+            },
             encoder_cache: Arc::new(Mutex::new(EncoderCacheManager::new(32))),
         })
     }
@@ -283,6 +292,30 @@ impl Qwen3OmniMoeModel {
             position_ids
         } else if let Some(position_ids) = &prompt_position_ids {
             position_ids.clone()
+        } else if rope_vid_grid_thw.is_some() && !audio.is_empty() {
+            let max_seqlen = *seqlens.iter().max().unwrap_or(&input_ids_full.dim(1)?);
+            let rows = seqlens
+                .iter()
+                .map(|&len| {
+                    Tensor::new(
+                        [vec![1f32; len], vec![0f32; max_seqlen - len]].concat(),
+                        input_ids.device(),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let (positions, deltas) = crate::vision::mrope::tmrope_position_ids(
+                &input_ids_full,
+                rope_img_grid_thw.as_ref(),
+                rope_vid_grid_thw.as_ref(),
+                &AttentionMask::Custom(Tensor::stack(&rows, 0)?),
+                &self.tmrope,
+            )?;
+            crate::vision::mrope::mrope_position_ids_for_input(
+                &positions,
+                &deltas,
+                input_ids,
+                seqlen_offsets,
+            )?
         } else {
             self.tokens.prompt_position_ids(
                 input_ids,
