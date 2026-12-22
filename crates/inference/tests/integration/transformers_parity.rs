@@ -2,8 +2,10 @@ use crate::tiny_harness::loading_meta;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use inference_models_llama::loaders::{ApertusLoader, ArceeLoader};
-use inference_models_other::loaders::{AfmoeLoader, BitNetLoader, Jais2Loader};
+use inference_models_llama::loaders::{ApertusLoader, ArceeLoader, ChameleonLoader};
+use inference_models_other::loaders::{
+    AfmoeLoader, BitNetLoader, CohereLoader, Exaone4Loader, Jais2Loader,
+};
 use inference_nn::attention::FlashParams;
 use inference_nn::loaders::NormalModelLoader;
 use inference_nn::model::ModelForwardContext;
@@ -198,4 +200,22 @@ fn parity_vs_transformers_bitnet() {
 #[ignore]
 fn parity_vs_transformers_afmoe() {
     check_model("afmoe", &AfmoeLoader, 1e-4);
+}
+
+#[test]
+#[ignore]
+fn parity_vs_transformers_chameleon() {
+    check_model("chameleon", &ChameleonLoader, 1e-4);
+}
+
+#[test]
+#[ignore]
+fn parity_vs_transformers_cohere() {
+    check_model("cohere", &CohereLoader, 1e-4);
+}
+
+#[test]
+#[ignore]
+fn parity_vs_transformers_exaone4() {
+    check_model("exaone4", &Exaone4Loader, 1e-4);
 }
