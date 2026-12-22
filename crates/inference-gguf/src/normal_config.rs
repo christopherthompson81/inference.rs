@@ -428,6 +428,14 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_beam,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Maple,
+        build: build_beam,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::BitNet,
+        build: build_dense_rms,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::MiniCpm,
         build: build_seed_oss,
     },
@@ -5205,10 +5213,10 @@ mod tests {
             smollm3,
         };
         pub use inference_models_other::{
-            afmoe, bailing_moe, beam, cohere, ernie4_5, exaone, exaone_moe, exaone4, gpt_oss,
-            hunyuan_v1_dense, hunyuan_v1_moe, jais, jais2, k2_horizon, mimo_v2, minimax_01,
-            minimax_m2, minimax_m3, olmo, plamo, plamo2, plamo3, seed_oss, smallthinker, spark2_5,
-            starcoder2, step3p5, t5,
+            afmoe, bailing_moe, beam, bitnet, cohere, ernie4_5, exaone, exaone_moe, exaone4,
+            gpt_oss, hunyuan_v1_dense, hunyuan_v1_moe, jais, jais2, k2_horizon, maple, mimo_v2,
+            minimax_01, minimax_m2, minimax_m3, olmo, plamo, plamo2, plamo3, seed_oss,
+            smallthinker, spark2_5, starcoder2, step3p5, t5,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -6121,6 +6129,12 @@ mod tests {
             }
             NormalLoaderType::Beam => {
                 assert_deserializes(loader, config, models::beam::BeamConfig::from_json)
+            }
+            NormalLoaderType::Maple => {
+                assert_deserializes(loader, config, models::maple::MapleConfig::from_json)
+            }
+            NormalLoaderType::BitNet => {
+                assert_deserializes(loader, config, models::bitnet::BitNetConfig::from_json)
             }
             NormalLoaderType::MiniCpm | NormalLoaderType::MiniCpm3 => {
                 assert_deserializes(loader, config, models::minicpm::MiniCpmConfig::from_json)

@@ -61,6 +61,10 @@ pub enum GgufType {
     Nvfp4,
     /// OCP's MX FP4: 32-value blocks of E2M1 with an E8M0 (power of two) scale byte ahead of them.
     Mxfp4,
+    /// Ternary quantization (ggml type 34): 256 values packed in base-3 (54 bytes / block).
+    Tq1_0,
+    /// Ternary quantization (ggml type 35): 256 values packed in 2 bits (66 bytes / block).
+    Tq2_0,
     /// IQ4_KS regrouped into 16-row tiles for the multi-row matvec (`fast_mmvq::iq4_ks_to_tiled`): the same bytes
     /// in another order, held only on the GPU and never written to a file.
     Iq4KsTiled,
@@ -97,7 +101,7 @@ impl From<GgmlDType> for GgufType {
 
 impl GgufType {
     /// The types only our own kernels read; Candle cannot hold them in a `QTensor`.
-    pub const RAW_BLOCKS: [Self; 26] = [
+    pub const RAW_BLOCKS: [Self; 28] = [
         Self::Iq4Nl,
         Self::Iq4Xs,
         Self::Iq2Xxs,
@@ -124,6 +128,8 @@ impl GgufType {
         Self::Iq2Kl,
         Self::Nvfp4,
         Self::Mxfp4,
+        Self::Tq1_0,
+        Self::Tq2_0,
     ];
 
     /// The ggml type id, as stored in a GGUF tensor header.
@@ -154,6 +160,8 @@ impl GgufType {
             Self::Iq1M => 29,
             Self::Nvfp4 => 40,
             Self::Mxfp4 => 39,
+            Self::Tq1_0 => 34,
+            Self::Tq2_0 => 35,
             Self::BF16 => 30,
             Self::Iq2Kt => 153,
             Self::Iq3Kt => 154,

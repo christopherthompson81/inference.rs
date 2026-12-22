@@ -17,6 +17,7 @@ pub mod metal;
 pub mod repack;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod repack_x86;
+pub mod tq;
 #[cfg(not(feature = "metal"))]
 mod metal {
     pub use super::dummy_metal::*;

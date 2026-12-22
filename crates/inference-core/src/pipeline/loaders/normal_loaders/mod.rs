@@ -75,12 +75,12 @@ pub use inference_models_llama::loaders::{
 };
 #[cfg(feature = "models-other")]
 pub use inference_models_other::loaders::{
-    AfmoeLoader, BailingMoeLoader, BailingMoeV2Loader, BeamLoader, Cohere2Loader, CohereLoader,
-    Ernie4_5Loader, Ernie4_5MoeLoader, Exaone4Loader, ExaoneLoader, ExaoneMoeLoader, GptOssLoader,
-    HunYuanDenseV1Loader, HunYuanMoEV1Loader, Jais2Loader, JaisLoader, K2HorizonLoader,
-    MimoV2Loader, Minimax01Loader, MinimaxM2Loader, MinimaxM3Loader, Olmo2Loader, OlmoLoader,
-    OlmoeLoader, Plamo2Loader, Plamo3Loader, PlamoLoader, SarvamMoeLoader, SeedOssLoader,
-    SmallThinkerLoader, Spark2_5Loader, Starcoder2Loader, Step3p5Loader, T5Loader,
+    AfmoeLoader, BailingMoeLoader, BailingMoeV2Loader, BeamLoader, BitNetLoader, Cohere2Loader,
+    CohereLoader, Ernie4_5Loader, Ernie4_5MoeLoader, Exaone4Loader, ExaoneLoader, ExaoneMoeLoader,
+    GptOssLoader, HunYuanDenseV1Loader, HunYuanMoEV1Loader, Jais2Loader, JaisLoader,
+    K2HorizonLoader, MapleLoader, MimoV2Loader, Minimax01Loader, MinimaxM2Loader, MinimaxM3Loader,
+    Olmo2Loader, OlmoLoader, OlmoeLoader, Plamo2Loader, Plamo3Loader, PlamoLoader, SarvamMoeLoader,
+    SeedOssLoader, SmallThinkerLoader, Spark2_5Loader, Starcoder2Loader, Step3p5Loader, T5Loader,
 };
 #[cfg(feature = "models-phi")]
 pub use inference_models_phi::loaders::{Phi2Loader, Phi3_5MoELoader, Phi3Loader};

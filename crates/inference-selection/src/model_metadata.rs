@@ -626,6 +626,16 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("reflection/Beam-1.0-501B-A23B")],
             },
+            Self::Maple => ArchMetadata {
+                families: &["Maple"],
+                modalities: m,
+                examples: &[ex!("deepgrove/maple-preview")],
+            },
+            Self::BitNet => ArchMetadata {
+                families: &["BitNet b1.58"],
+                modalities: m,
+                examples: &[ex!("microsoft/bitnet-b1.58-2B-4T")],
+            },
             Self::MiniCpm => ArchMetadata {
                 families: &["MiniCPM 1", "MiniCPM 4"],
                 modalities: m,
