@@ -1268,6 +1268,11 @@ impl SupportedArch for SpeechLoaderType {
                 modalities: &[Text, Audio],
                 examples: &[ex!("kyutai/pocket-tts")],
             },
+            Self::OmniVoice => ArchMetadata {
+                families: &["OmniVoice"],
+                modalities: &[Text, Audio],
+                examples: &[ex!("k2-fsa/OmniVoice")],
+            },
         }
     }
 }

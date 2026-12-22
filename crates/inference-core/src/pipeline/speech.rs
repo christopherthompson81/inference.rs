@@ -21,6 +21,9 @@ use hf_hub::{Repo, RepoType};
 use indexmap::IndexMap;
 use inference_gguf::audiocpp::AudioCppGguf;
 use inference_models_speech::kokoro::{GGUF_EXTENSION, KokoroConfig, KokoroTts, is_kokoro_gguf};
+use inference_models_speech::omnivoice::{
+    OmniVoiceConfig, OmniVoiceModel, OmniVoiceRequest, rms as omnivoice_rms,
+};
 use inference_models_speech::pocket_tts::{PocketTtsConfig, PocketTtsModel};
 use inference_models_speech::qwen3_tts::{self, Qwen3Tts, Qwen3TtsConfig};
 use inference_models_speech::{DiaConfig, DiaPipeline, SpeechOptions};
@@ -61,6 +64,8 @@ pub enum SpeechLoaderType {
     Qwen3Tts,
     #[serde(rename = "pocket_tts")]
     PocketTts,
+    #[serde(rename = "omnivoice")]
+    OmniVoice,
 }
 
 impl FromStr for SpeechLoaderType {
@@ -71,8 +76,9 @@ impl FromStr for SpeechLoaderType {
             "kokoro" => Ok(Self::Kokoro),
             "qwen3_tts" => Ok(Self::Qwen3Tts),
             "pocket_tts" | "pockettts" => Ok(Self::PocketTts),
+            "omnivoice" => Ok(Self::OmniVoice),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`."
+                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`."
             )),
         }
     }
@@ -212,6 +218,7 @@ enum SpeechModel {
     Kokoro(Box<KokoroTts>),
     Qwen3Tts(Box<Qwen3Tts>),
     PocketTts(Box<PocketTtsModel>),
+    OmniVoice(Box<OmniVoiceModel>),
 }
 
 pub struct SpeechPipeline {
@@ -553,6 +560,32 @@ impl Loader for SpeechLoader {
             ))));
         }
 
+        if arch == SpeechLoaderType::OmniVoice {
+            let config_str = std::fs::read_to_string(&paths.config)?;
+            let cfg: OmniVoiceConfig = serde_json::from_str(&config_str)?;
+            let vb = from_mmaped_safetensors(
+                paths.get_weight_filenames().to_vec(),
+                Some(inference_tensor::DType::F32),
+                device,
+                Vec::new(),
+                false,
+                None,
+                |_| false,
+                Arc::new(|_| DeviceForLoadTensor::Base),
+            )?;
+            let model = OmniVoiceModel::load(&cfg, vb, device)?;
+            return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
+                self.model_id.clone(),
+                SpeechModel::OmniVoice(Box::new(model)),
+                inference_tensor::DType::F32,
+                match self.cfg {
+                    None => SpeechGenerationConfig::omnivoice_default(),
+                    Some(cfg @ SpeechGenerationConfig::OmniVoice { .. }) => cfg,
+                    Some(cfg) => anyhow::bail!("an OmniVoice model was given {cfg:?}"),
+                },
+            ))));
+        }
+
         inference_quant::set_immediate_isq(
             in_situ_quant,
             vec![Regex::new(".*")?],
@@ -790,6 +823,7 @@ impl MetadataMixin for SpeechPipeline {
             SpeechModel::Kokoro(model) => model.device().clone(),
             SpeechModel::Qwen3Tts(model) => model.device().clone(),
             SpeechModel::PocketTts(model) => model.device().clone(),
+            SpeechModel::OmniVoice(model) => model.device().clone(),
         }
     }
     fn get_metadata(&self) -> Arc<GeneralMetadata> {
@@ -860,6 +894,37 @@ impl Pipeline for SpeechPipeline {
                 (SpeechModel::PocketTts(_), _) => {
                     inference_tensor::bail!("Pocket TTS was given another model's speech config")
                 }
+                (SpeechModel::OmniVoice(model), SpeechGenerationConfig::OmniVoice { sampling }) => {
+                    let ref_codes = if let Some(ref_audio) = &options.reference {
+                        Some(model.codec().encode_pcm(&ref_audio.pcm, None)?)
+                    } else {
+                        None
+                    };
+                    let ref_rms = options.reference.as_ref().map(|r| omnivoice_rms(&r.pcm));
+                    let req = OmniVoiceRequest {
+                        text: prompt,
+                        language: options.language.as_deref(),
+                        instructions: options.instructions.as_deref(),
+                        ref_text: options.reference.as_ref().and_then(|r| r.text.as_deref()),
+                        ref_codes: ref_codes.as_deref(),
+                        target_frames: 0,
+                    };
+                    let pcm = model.synthesize(
+                        &req,
+                        &sampling,
+                        options.seed.unwrap_or_else(rand::random),
+                        ref_rms,
+                    )?;
+                    inference_models_speech::SpeechGenerationOutput {
+                        pcm: Arc::new(pcm),
+                        rate: model.config().audio_tokenizer.sample_rate,
+                        channels: 1,
+                        words: None,
+                    }
+                }
+                (SpeechModel::OmniVoice(_), _) => {
+                    inference_tensor::bail!("OmniVoice was given another model's speech config")
+                }
             });
         }
 
@@ -894,6 +959,7 @@ impl Pipeline for SpeechPipeline {
             SpeechModel::Kokoro(model) => model.validate(options).map_err(|err| err.to_string()),
             SpeechModel::Qwen3Tts(model) => model.validate(options).map_err(|err| err.to_string()),
             SpeechModel::PocketTts(_) => Ok(()),
+            SpeechModel::OmniVoice(_) => Ok(()),
         }
     }
 
