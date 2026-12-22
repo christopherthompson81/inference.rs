@@ -263,8 +263,8 @@ impl Hy4GatedMla {
     fn forward(
         &self,
         xs: &Tensor,
-        base_mask: &AttentionMask,
         dsa_shared: &DsaSharedState,
+        kv_cache: &mut crate::kv_cache::KvCache,
     ) -> Result<Tensor> {
         let (b, s, _) = xs.dims3()?;
         let q = self
@@ -305,20 +305,29 @@ impl Hy4GatedMla {
             .narrow(D::Minus1, self.qk_nope_head_dim, self.v_head_dim)?
             .contiguous()?;
         let k = Tensor::cat(&[k_nope, k_rope], D::Minus1)?.contiguous()?;
+        let (k, v) = kv_cache.append(&k, &v)?;
+        let k_len = k.dim(2)?;
 
-        if let Some(indexer) = &self.indexer {
-            indexer.select(xs, s, dsa_shared)?;
-        }
-        let dsa_mask = if self.indexer.is_some() || self.use_shared_dsa {
-            match dsa_shared.get()? {
-                DsaSharedSelection::AdditiveMask(m) => Some(m),
-                _ => None,
+        let dsa_mask = if s == k_len {
+            if let Some(indexer) = &self.indexer {
+                indexer.select(xs, s, dsa_shared)?;
+            }
+            if self.indexer.is_some() || self.use_shared_dsa {
+                match dsa_shared.get()? {
+                    DsaSharedSelection::AdditiveMask(m) => Some(m),
+                    _ => None,
+                }
+            } else {
+                None
             }
         } else {
             None
         };
-        let owned_mask = dsa_mask.map(AttentionMask::Custom);
-        let mask = owned_mask.as_ref().unwrap_or(base_mask);
+        let mask_tensor = match dsa_mask {
+            Some(m) => m,
+            None => causal_additive_mask(s, k_len, q.dtype(), q.device())?,
+        };
+        let mask = AttentionMask::Custom(mask_tensor);
 
         let sdpa_params = SdpaParams {
             n_kv_groups: 1,
@@ -329,7 +338,7 @@ impl Hy4GatedMla {
             chunk: None,
         };
         let attn = Sdpa
-            .run_attention(&q, &k, &v, mask, None, &sdpa_params)?
+            .run_attention(&q, &k, &v, &mask, None, &sdpa_params)?
             .transpose(1, 2)?
             .contiguous()?
             .reshape((b, s, self.num_heads * self.v_head_dim))?;
@@ -550,19 +559,21 @@ impl Hy4Layer {
     fn forward(
         &self,
         streams: Tensor,
-        mask: &AttentionMask,
         dsa_shared: &DsaSharedState,
+        kv_cache: &mut crate::kv_cache::KvCache,
     ) -> Result<Tensor> {
         let streams = if let Some(ihc) = &self.ihc_attn {
             let h = ihc.collapse(&streams)?;
-            let delta = self
-                .attn
-                .forward(&self.input_layernorm.forward(&h)?, mask, dsa_shared)?;
-            ihc.scatter_add(&streams, &delta)?
-        } else {
             let delta =
                 self.attn
-                    .forward(&self.input_layernorm.forward(&streams)?, mask, dsa_shared)?;
+                    .forward(&self.input_layernorm.forward(&h)?, dsa_shared, kv_cache)?;
+            ihc.scatter_add(&streams, &delta)?
+        } else {
+            let delta = self.attn.forward(
+                &self.input_layernorm.forward(&streams)?,
+                dsa_shared,
+                kv_cache,
+            )?;
             (&streams + delta)?
         };
         if let Some(ihc) = &self.ihc_mlp {
@@ -673,11 +684,10 @@ impl Hy4Model {
                 .expand((b, s, self.hc_mult, h))?
                 .contiguous()?;
         }
-        let mask = causal_additive_mask(s, xs.dtype(), xs.device())?;
-        let attn_mask = AttentionMask::Custom(mask);
         self.dsa_shared.set(DsaSharedSelection::Dense);
-        for layer in &self.layers {
-            xs = layer.forward(xs, &attn_mask, &self.dsa_shared)?;
+        let cache = &mut self.cache.normal().0;
+        for (i, layer) in self.layers.iter().enumerate() {
+            xs = layer.forward(xs, &self.dsa_shared, &mut cache[i])?;
         }
         if self.hc_mult > 1 {
             xs = xs.mean(2)?;
@@ -688,14 +698,21 @@ impl Hy4Model {
     }
 }
 
-fn causal_additive_mask(seq_len: usize, dtype: DType, device: &Device) -> Result<Tensor> {
-    let mut data = vec![f32::NEG_INFINITY; seq_len * seq_len];
-    for r in 0..seq_len {
-        for c in 0..=r {
-            data[r * seq_len + c] = 0.0;
+fn causal_additive_mask(
+    q_len: usize,
+    k_len: usize,
+    dtype: DType,
+    device: &Device,
+) -> Result<Tensor> {
+    let offset = k_len.saturating_sub(q_len);
+    let mut data = vec![f32::NEG_INFINITY; q_len * k_len];
+    for r in 0..q_len {
+        let q_pos = offset + r;
+        for c in 0..=q_pos.min(k_len.saturating_sub(1)) {
+            data[r * k_len + c] = 0.0;
         }
     }
-    Tensor::from_vec(data, (1, 1, seq_len, seq_len), device)?.to_dtype(dtype)
+    Tensor::from_vec(data, (1, 1, q_len, k_len), device)?.to_dtype(dtype)
 }
 
 impl crate::speculative::SpeculativeTargetMixin for Hy4Model {}
