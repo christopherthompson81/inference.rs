@@ -300,11 +300,15 @@ impl K2Layer {
             &q,
             &k,
             &v,
-            &AttentionMask::None,
+            &AttentionMask::CausalFlash,
             Some(ctx.flash_params()),
             &self.sdpa_params,
         )?;
-        let mut attn_out = attn.reshape((bs, seq_len, self.num_heads * self.head_dim))?;
+        let mut attn_out = attn.transpose(1, 2)?.contiguous()?.reshape((
+            bs,
+            seq_len,
+            self.num_heads * self.head_dim,
+        ))?;
         if let Some(gp) = &self.gate_proj {
             // Softplus with beta = ln(2): log(1 + exp(ln(2) * x)) / ln(2).
             let ln2 = std::f64::consts::LN_2;

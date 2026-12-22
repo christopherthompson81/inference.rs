@@ -15,6 +15,7 @@ use inference_tensor::{
 pub mod metal_kernels;
 
 mod afq;
+pub mod bitnet;
 mod bitsandbytes;
 
 mod blockwise_fp8;
@@ -3196,16 +3197,7 @@ pub(crate) fn checkpoint_linear(
             MXFP4Layer::linear_b(in_dim, out_dim, quant_conf, bias, vb.clone())
         }
         QuantizedConfig::Exl3 { .. } => exl3::linear_b(in_dim, out_dim, bias, vb),
-        QuantizedConfig::Bitnet {
-            linear_class,
-            quantization_mode,
-        } => {
-            inference_tensor::bail!(
-                "BitNet safetensors quantization (linear_class={linear_class:?}, \
-                 quantization_mode={quantization_mode:?}) is not yet supported; \
-                 use a TQ2_0/TQ1_0 GGUF checkpoint instead"
-            )
-        }
+        QuantizedConfig::Bitnet { .. } => bitnet::linear_b(in_dim, out_dim, bias, vb),
     }
 }
 

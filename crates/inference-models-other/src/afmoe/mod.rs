@@ -83,7 +83,7 @@ pub struct AfmoeConfig {
     pub num_experts_per_tok: usize,
     #[serde(default)]
     pub moe_intermediate_size: Option<usize>,
-    #[serde(default)]
+    #[serde(default, alias = "num_shared_experts")]
     pub n_shared_experts: usize,
     #[serde(default)]
     pub shared_intermediate_size: Option<usize>,
@@ -190,16 +190,54 @@ impl AfmoeMoe {
             &None,
             vb.pp("router").pp("gate"),
         )?;
-        let bias = vb.pp("router").get(cfg.num_experts, "expert_bias").ok();
+        let bias = vb
+            .get(cfg.num_experts, "expert_bias")
+            .or_else(|_| vb.pp("router").get(cfg.num_experts, "expert_bias"))
+            .ok();
+        let inter = cfg.moe_inter();
+        let experts_vb = vb.pp("experts");
         let mut experts = Vec::with_capacity(cfg.num_experts);
-        for e in 0..cfg.num_experts {
-            experts.push(SwiGluMlp::load(
-                cfg.hidden_size,
-                cfg.moe_inter(),
-                cfg.hidden_act,
-                qcfg,
-                vb.pp("experts").pp(e),
-            )?);
+        if let (Ok(gu), Ok(dn)) = (
+            experts_vb.get(
+                (cfg.num_experts, 2 * inter, cfg.hidden_size),
+                "gate_up_proj",
+            ),
+            experts_vb.get((cfg.num_experts, cfg.hidden_size, inter), "down_proj"),
+        ) {
+            for e in 0..cfg.num_experts {
+                let gu_e = gu.narrow(0, e, 1)?.squeeze(0)?;
+                let g_w = gu_e.narrow(0, 0, inter)?.contiguous()?;
+                let u_w = gu_e.narrow(0, inter, inter)?.contiguous()?;
+                let d_w = dn.narrow(0, e, 1)?.squeeze(0)?.contiguous()?;
+                experts.push(SwiGluMlp {
+                    gate: Arc::new(inference_quant::UnquantLinear::new(
+                        inference_quant::QuantMethodConfig::Unquantized(
+                            inference_tensor::nn::Linear::new(g_w, None),
+                        ),
+                    )?),
+                    up: Arc::new(inference_quant::UnquantLinear::new(
+                        inference_quant::QuantMethodConfig::Unquantized(
+                            inference_tensor::nn::Linear::new(u_w, None),
+                        ),
+                    )?),
+                    down: Arc::new(inference_quant::UnquantLinear::new(
+                        inference_quant::QuantMethodConfig::Unquantized(
+                            inference_tensor::nn::Linear::new(d_w, None),
+                        ),
+                    )?),
+                    act: cfg.hidden_act,
+                });
+            }
+        } else {
+            for e in 0..cfg.num_experts {
+                experts.push(SwiGluMlp::load(
+                    cfg.hidden_size,
+                    inter,
+                    cfg.hidden_act,
+                    qcfg,
+                    experts_vb.pp(e),
+                )?);
+            }
         }
         let shared = if cfg.n_shared_experts > 0 {
             let shared_inter = cfg
@@ -345,16 +383,14 @@ impl AfmoeLayer {
                 cfg.rms_norm_eps,
                 vb.pp("post_attention_layernorm"),
             )?,
-            pre_mlp_layernorm: RmsNorm::new(
-                h,
-                cfg.rms_norm_eps,
-                vb.pp("pre_feedforward_layernorm"),
-            )?,
-            post_mlp_layernorm: RmsNorm::new(
-                h,
-                cfg.rms_norm_eps,
-                vb.pp("post_feedforward_layernorm"),
-            )?,
+            pre_mlp_layernorm: RmsNorm::new(h, cfg.rms_norm_eps, vb.pp("pre_mlp_layernorm"))
+                .or_else(|_| {
+                    RmsNorm::new(h, cfg.rms_norm_eps, vb.pp("pre_feedforward_layernorm"))
+                })?,
+            post_mlp_layernorm: RmsNorm::new(h, cfg.rms_norm_eps, vb.pp("post_mlp_layernorm"))
+                .or_else(|_| {
+                    RmsNorm::new(h, cfg.rms_norm_eps, vb.pp("post_feedforward_layernorm"))
+                })?,
             q_proj: linear_no_bias(h, q_dim, qcfg, attn.pp("q_proj"))?,
             k_proj: linear_no_bias(h, kv_dim, qcfg, attn.pp("k_proj"))?,
             v_proj: linear_no_bias(h, kv_dim, qcfg, attn.pp("v_proj"))?,
@@ -419,11 +455,15 @@ impl AfmoeLayer {
             &q,
             &k,
             &v,
-            &AttentionMask::None,
+            &AttentionMask::CausalFlash,
             Some(ctx.flash_params()),
             &self.sdpa_params,
         )?;
-        let mut attn_out = attn.reshape((bs, seq_len, self.num_heads * self.head_dim))?;
+        let mut attn_out = attn.transpose(1, 2)?.contiguous()?.reshape((
+            bs,
+            seq_len,
+            self.num_heads * self.head_dim,
+        ))?;
         if let Some(gp) = &self.gate_proj {
             let g = gp.forward(&h)?;
             let g = match self.gate_kind {

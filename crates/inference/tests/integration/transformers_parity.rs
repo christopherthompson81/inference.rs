@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use inference_models_llama::loaders::{ApertusLoader, ArceeLoader};
-use inference_models_other::loaders::{BitNetLoader, Jais2Loader};
+use inference_models_other::loaders::{AfmoeLoader, BitNetLoader, Jais2Loader};
 use inference_nn::attention::FlashParams;
 use inference_nn::device_map::DummyDeviceMapper;
 use inference_nn::loaders::NormalModelLoader;
@@ -78,7 +78,8 @@ fn check_model(name: &str, loader: &dyn NormalModelLoader, tol: f32) {
         )
         .unwrap_or_else(|e| panic!("load {name}: {e}"));
 
-    let input_ids = Tensor::from_vec(ids, (1, seq_len), &device).unwrap();
+    // Step 1: full prefill (seq_len=4, offset=0)
+    let input_ids = Tensor::from_vec(ids.clone(), (1, seq_len), &device).unwrap();
     let offsets = [0usize];
     let context_lens = [(0usize, seq_len)];
     let position_ids = [seq_len];
@@ -109,11 +110,72 @@ fn check_model(name: &str, loader: &dyn NormalModelLoader, tol: f32) {
         sum_err += f64::from(d);
     }
     let mean_err = sum_err / ref_logits.len() as f64;
-    eprintln!("{name}: max_abs_err={max_err:.6e}, mean_abs_err={mean_err:.6e}");
+    eprintln!("{name} (prefill): max_abs_err={max_err:.6e}, mean_abs_err={mean_err:.6e}");
     assert!(
         max_err <= tol,
-        "{name}: max_abs_err={max_err:.6e} exceeded tolerance {tol:.6e}"
+        "{name} (prefill): max_abs_err={max_err:.6e} exceeded tolerance {tol:.6e}"
     );
+
+    // Step 2: 2-step prefill (3 tokens) + decode (1 token at offset=3)
+    if seq_len >= 2 {
+        let vocab = ref_logits.len() / seq_len;
+        let model2 = loader
+            .load(
+                &config,
+                unsafe {
+                    ShardedSafeTensors::sharded(
+                        &[dir.join("model.safetensors")],
+                        DType::F32,
+                        &device,
+                        None,
+                        Arc::new(|_| true),
+                    )
+                }
+                .expect("reload safetensors"),
+                loading_meta(&device),
+                AttentionImplementation::Eager,
+            )
+            .unwrap_or_else(|e| panic!("reload {name}: {e}"));
+        let prefix = seq_len - 1;
+        let p_ids = Tensor::from_vec(ids[..prefix].to_vec(), (1, prefix), &device).unwrap();
+        let p_offsets = [0usize];
+        let p_ctx_lens = [(0usize, prefix)];
+        let p_pos = [prefix];
+        let p_flash = FlashParams::empty(true);
+        let mut p_ctx = ModelForwardContext::new(&p_offsets, &p_ctx_lens, &p_pos, None, &p_flash);
+        let _ = model2
+            .forward(&p_ids, &mut p_ctx)
+            .unwrap_or_else(|e| panic!("prefill2 {name}: {e}"));
+
+        let d_ids = Tensor::from_vec(vec![ids[prefix]], (1, 1), &device).unwrap();
+        let d_offsets = [prefix];
+        let d_ctx_lens = [(0usize, 1usize)];
+        let d_pos = [seq_len];
+        let d_flash = FlashParams::empty(false);
+        let mut d_ctx = ModelForwardContext::new(&d_offsets, &d_ctx_lens, &d_pos, None, &d_flash);
+        let d_logits = model2
+            .forward(&d_ids, &mut d_ctx)
+            .unwrap_or_else(|e| panic!("decode {name}: {e}"))
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let ref_last = &ref_logits[prefix * vocab..];
+        let mut d_max = 0.0f32;
+        for (a, b) in d_logits.iter().zip(ref_last.iter()) {
+            let d = (a - b).abs();
+            if d > d_max {
+                d_max = d;
+            }
+        }
+        eprintln!("{name} (decode offset={prefix}): max_abs_err={d_max:.6e}");
+        assert!(
+            d_max <= tol,
+            "{name} (decode offset={prefix}): max_abs_err={d_max:.6e} exceeded tolerance {tol:.6e}"
+        );
+    }
 }
 
 #[test]
@@ -138,4 +200,10 @@ fn parity_vs_transformers_jais2() {
 #[ignore]
 fn parity_vs_transformers_bitnet() {
     check_model("bitnet", &BitNetLoader, 1e-4);
+}
+
+#[test]
+#[ignore]
+fn parity_vs_transformers_afmoe() {
+    check_model("afmoe", &AfmoeLoader, 1e-4);
 }
