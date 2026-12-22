@@ -353,19 +353,19 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Llada,
-        build: build_seed_oss,
+        build: build_llada,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Dream,
-        build: build_qwen2,
+        build: build_dream,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::LladaMoe,
-        build: build_qwen3_moe,
+        build: build_llada_moe,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Rnd1,
-        build: build_qwen3_moe,
+        build: build_rnd1,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::MiniCpm,
@@ -907,6 +907,19 @@ impl<'a> MetadataView<'a> {
     fn optional_bool(&self, suffix: &str) -> SynthesisResult<Option<bool>> {
         let key = self.key(suffix);
         self.value(suffix)
+            .map(|value| {
+                value_bool(value).ok_or_else(|| {
+                    NormalConfigSynthesisError::new(format!(
+                        "GGUF metadata `{key}` must be a boolean"
+                    ))
+                })
+            })
+            .transpose()
+    }
+
+    fn optional_raw_bool(&self, key: &str) -> SynthesisResult<Option<bool>> {
+        self.metadata
+            .get(key)
             .map(|value| {
                 value_bool(value).ok_or_else(|| {
                     NormalConfigSynthesisError::new(format!(
@@ -1465,6 +1478,75 @@ fn build_qwen2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     config.insert("max_window_layers".into(), json!(fields.num_hidden_layers));
     config.insert("layer_types".into(), json!(pattern));
     Ok(JsonValue::Object(config))
+}
+
+fn insert_diffusion_fields(
+    config: &mut JsonMap<String, JsonValue>,
+    metadata: &MetadataView<'_>,
+    default_mask_token_id: u32,
+    default_shift_logits: bool,
+) -> SynthesisResult<()> {
+    let mask_token_id = metadata
+        .optional_token_id("tokenizer.ggml.mask_token_id")?
+        .unwrap_or(default_mask_token_id);
+    let shift_logits = match metadata.optional_bool("diffusion.shift_logits")? {
+        Some(v) => v,
+        None => metadata
+            .optional_raw_bool("diffusion.shift_logits")?
+            .unwrap_or(default_shift_logits),
+    };
+    config.insert("mask_token_id".into(), json!(mask_token_id));
+    config.insert("shift_logits".into(), json!(shift_logits));
+    Ok(())
+}
+
+fn build_llada(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(500_000.0))?;
+    let mut config = JsonMap::new();
+    config.insert("d_model".into(), json!(fields.hidden_size));
+    config.insert("n_heads".into(), json!(fields.num_attention_heads));
+    config.insert("n_kv_heads".into(), json!(fields.num_key_value_heads));
+    config.insert("n_layers".into(), json!(fields.num_hidden_layers));
+    config.insert("mlp_hidden_size".into(), json!(fields.intermediate_size));
+    config.insert("vocab_size".into(), json!(fields.vocab_size));
+    config.insert(
+        "max_sequence_length".into(),
+        json!(fields.max_position_embeddings),
+    );
+    let rms = fields.rms_json();
+    config.insert("rms_norm_eps".into(), rms["rms_norm_eps"].clone());
+    config.insert("rope_theta".into(), json!(fields.rope_theta));
+    config.insert("weight_tying".into(), json!(fields.tie_word_embeddings));
+    config.insert(
+        "include_qkv_bias".into(),
+        json!(metadata.has_tensor_marker(".attn_q.bias")),
+    );
+    insert_diffusion_fields(&mut config, metadata, 126_336, false)?;
+    Ok(JsonValue::Object(config))
+}
+
+fn build_dream(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let mut value = build_qwen2(metadata)?;
+    if let Some(config) = value.as_object_mut() {
+        insert_diffusion_fields(config, metadata, 151_666, true)?;
+    }
+    Ok(value)
+}
+
+fn build_llada_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let mut value = build_qwen3_moe(metadata)?;
+    if let Some(config) = value.as_object_mut() {
+        insert_diffusion_fields(config, metadata, 156_895, false)?;
+    }
+    Ok(value)
+}
+
+fn build_rnd1(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let mut value = build_qwen3_moe(metadata)?;
+    if let Some(config) = value.as_object_mut() {
+        insert_diffusion_fields(config, metadata, 151_669, false)?;
+    }
+    Ok(value)
 }
 
 // llama.cpp's converter writes no bias flags; the tensors say which projections carry one
@@ -4973,7 +5055,9 @@ mod tests {
             glm4_moe_lite, hy4, kimi_k3, kimi_linear, mistral4,
         };
         pub use inference_models_gemma::{gemma, gemma2};
-        pub use inference_models_llama::{internlm, llama, minicpm, mistral, mixtral, smollm3};
+        pub use inference_models_llama::{
+            internlm, llada, llama, minicpm, mistral, mixtral, smollm3,
+        };
         pub use inference_models_other::{
             bailing_moe, cohere, ernie4_5, exaone, exaone_moe, exaone4, gpt_oss, hunyuan_v1_dense,
             hunyuan_v1_moe, mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo, seed_oss,
@@ -5827,7 +5911,7 @@ mod tests {
                 assert_deserializes(loader, config, models::internlm::InternLmConfig::from_json)
             }
             NormalLoaderType::Llada => {
-                assert_deserializes(loader, config, models::seed_oss::Config::from_json)
+                assert_deserializes(loader, config, models::llada::LladaConfig::from_json)
             }
             NormalLoaderType::Dream => {
                 assert_deserializes(loader, config, models::dream::DreamConfig::from_json)

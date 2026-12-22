@@ -58,6 +58,8 @@ pub struct LladaConfig {
     pub rope_theta: f32,
     #[serde(default = "default_mask_token_id")]
     pub mask_token_id: u32,
+    #[serde(default)]
+    pub shift_logits: Option<bool>,
     #[serde(default = "default_false")]
     pub weight_tying: bool,
     #[serde(default = "default_false")]
@@ -274,7 +276,7 @@ impl LladaModel {
             meta,
             spec: MaskedDiffusionSpec {
                 mask_token_id: cfg.mask_token_id,
-                shift_logits: false,
+                shift_logits: cfg.shift_logits.unwrap_or(false),
             },
             params: RwLock::new(MaskedDiffusionParams::default()),
             last_denoise_time: Mutex::new(None),

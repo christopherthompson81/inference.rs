@@ -57,6 +57,8 @@ pub struct LladaMoeConfig {
     #[serde(default = "default_mask_token_id")]
     pub mask_token_id: u32,
     #[serde(default)]
+    pub shift_logits: Option<bool>,
+    #[serde(default)]
     pub quantization_config: Option<QuantizedConfig>,
 }
 
@@ -126,7 +128,7 @@ impl LladaMoeModel {
             lm,
             MaskedDiffusionSpec {
                 mask_token_id: cfg.mask_token_id,
-                shift_logits: false,
+                shift_logits: cfg.shift_logits.unwrap_or(false),
             },
         )))
     }

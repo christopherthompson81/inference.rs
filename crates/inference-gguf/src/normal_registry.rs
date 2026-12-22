@@ -3,7 +3,7 @@ pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
 pub const NORMAL_LOADER_TYPE_COUNT: usize = 89;
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 59;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 63;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -66,6 +66,10 @@ pub enum CanonicalGgufArchitecture {
     Rwkv6Qwen2,
     KimiLinear,
     KimiK3,
+    Llada,
+    LladaMoe,
+    Dream,
+    Rnd1,
 }
 
 impl CanonicalGgufArchitecture {
@@ -130,6 +134,10 @@ impl CanonicalGgufArchitecture {
             Self::Rwkv6Qwen2 => "rwkv6qwen2",
             Self::KimiLinear => "kimi-linear",
             Self::KimiK3 => "kimi-k3",
+            Self::Llada => "llada",
+            Self::LladaMoe => "llada-moe",
+            Self::Dream => "dream",
+            Self::Rnd1 => "rnd1",
         }
     }
 }
@@ -204,6 +212,10 @@ impl FromStr for CanonicalGgufArchitecture {
             "rwkv6qwen2" => Ok(Self::Rwkv6Qwen2),
             "kimi-linear" => Ok(Self::KimiLinear),
             "kimi-k3" => Ok(Self::KimiK3),
+            "llada" => Ok(Self::Llada),
+            "llada-moe" => Ok(Self::LladaMoe),
+            "dream" => Ok(Self::Dream),
+            "rnd1" => Ok(Self::Rnd1),
             _ => Err(NormalGgufRegistryError::UnknownArchitecture(
                 value.to_string(),
             )),
@@ -656,10 +668,6 @@ const SEED_OSS_LOADERS: &[NormalLoaderType] = &[
     NormalLoaderType::MimoV2,
     NormalLoaderType::InternLm2,
     NormalLoaderType::InternLm3,
-    NormalLoaderType::Llada,
-    NormalLoaderType::Dream,
-    NormalLoaderType::LladaMoe,
-    NormalLoaderType::Rnd1,
     NormalLoaderType::MiniCpm,
     NormalLoaderType::MiniCpm3,
     NormalLoaderType::T5,
@@ -667,6 +675,10 @@ const SEED_OSS_LOADERS: &[NormalLoaderType] = &[
     NormalLoaderType::BailingMoeV2,
     NormalLoaderType::SarvamMoe,
 ];
+const LLADA_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Llada];
+const LLADA_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::LladaMoe];
+const DREAM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Dream];
+const RND1_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Rnd1];
 const EXAONE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone];
 const EXAONE4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone4];
 const EXAONE_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::ExaoneMoe];
@@ -1107,6 +1119,38 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: NO_REQUIREMENTS,
         required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Llada,
+        compatible_loaders: LLADA_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::LladaMoe,
+        compatible_loaders: LLADA_MOE_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Dream,
+        compatible_loaders: DREAM_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Rnd1,
+        compatible_loaders: RND1_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -1708,22 +1752,22 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
     },
     NativeModelAdapter {
         loader: NormalLoaderType::Llada,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
+        architectures: &[CanonicalGgufArchitecture::Llada],
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {
         loader: NormalLoaderType::Dream,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
+        architectures: &[CanonicalGgufArchitecture::Dream],
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {
         loader: NormalLoaderType::LladaMoe,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
+        architectures: &[CanonicalGgufArchitecture::LladaMoe],
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {
         loader: NormalLoaderType::Rnd1,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
+        architectures: &[CanonicalGgufArchitecture::Rnd1],
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {
