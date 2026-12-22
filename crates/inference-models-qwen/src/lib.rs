@@ -11,6 +11,7 @@ use inference_nn::{get_mut_arcmutex, serde_default_fn};
 pub mod dots;
 pub mod dream;
 pub mod exaone4_5;
+pub mod llada_moe;
 pub mod loaders;
 pub mod minicpm_v;
 pub mod minicpmo;
@@ -48,12 +49,14 @@ pub mod qwen3_vl_moe;
 mod qwen_vl_inputs;
 #[cfg(test)]
 mod qwen_vl_tests;
+pub mod rnd1;
 pub mod vibevoice_asr;
 
 inference_nn::json_config!(
     dots::Dots1Config,
     dots::ocr::DotsOcrConfig,
     dream::DreamConfig,
+    llada_moe::LladaMoeConfig,
     minicpmo::config::MiniCpmOConfig,
     minicpm_v::config::MiniCpmVConfig,
     muse_glimmer::config::Config,
@@ -75,4 +78,5 @@ inference_nn::json_config!(
     qwen3_next::Config,
     qwen3_omni::config::Config,
     qwen3_vl::config::Config,
+    rnd1::Rnd1Config,
 );

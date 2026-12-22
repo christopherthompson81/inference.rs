@@ -110,6 +110,8 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `InternLM3ForCausalLM` | InternLM 3 | <details><summary><code>internlm/internlm3-8b-instruct</code></summary><code>inference run -m internlm/internlm3-8b-instruct</code></details> |
 | `LLaDAModelLM` | LLaDA | <details><summary><code>GSAI-ML/LLaDA-8B-Instruct</code></summary><code>inference run -m GSAI-ML/LLaDA-8B-Instruct</code></details> |
 | `DreamModel` | Dream | <details><summary><code>Dream-org/Dream-v0-Instruct-7B</code></summary><code>inference run -m Dream-org/Dream-v0-Instruct-7B</code></details> |
+| `LLaDAMoEModel` | LLaDA-MoE | <details><summary><code>inclusionAI/LLaDA-MoE-7B-A1B-Instruct</code></summary><code>inference run -m inclusionAI/LLaDA-MoE-7B-A1B-Instruct</code></details> |
+| `RND1` | RND1 | <details><summary><code>radicalnumerics/RND1-Base-0910</code></summary><code>inference run -m radicalnumerics/RND1-Base-0910</code></details> |
 | `MiniCPMForCausalLM` | MiniCPM 1, MiniCPM 4 | <details><summary><code>openbmb/MiniCPM4.1-8B</code></summary><code>inference run -m openbmb/MiniCPM4.1-8B</code></details> |
 | `MiniCPM3ForCausalLM` | MiniCPM 3 | <details><summary><code>openbmb/MiniCPM3-4B</code></summary><code>inference run -m openbmb/MiniCPM3-4B</code></details> |
 | `T5ForConditionalGeneration` | T5, FLAN-T5, mT5, UMT5 | <details><summary><code>google/flan-t5-xl</code> (FLAN-T5), <code>google/mt5-base</code> (mT5), <code>google/umt5-xxl</code> (UMT5)</summary><code>inference run -m google/flan-t5-xl</code><br><code>inference run -m google/mt5-base</code><br><code>inference run -m google/umt5-xxl</code></details> |

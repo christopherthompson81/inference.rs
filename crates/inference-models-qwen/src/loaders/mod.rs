@@ -39,6 +39,7 @@ const QWEN3_VIDEO_SAMPLING: VideoFrameSampling = VideoFrameSampling::Fps {
 mod dots;
 mod dream;
 mod exaone4_5;
+mod llada_moe;
 mod minicpm_o;
 mod minicpm_v;
 mod muse_glimmer;
@@ -59,6 +60,7 @@ mod qwen3_moe;
 mod qwen3_next;
 mod qwen3_omni;
 mod qwen3vl;
+mod rnd1;
 #[cfg(test)]
 mod sizing_tests;
 mod vibevoice_asr;
@@ -66,6 +68,7 @@ mod vibevoice_asr;
 pub use dots::*;
 pub use dream::*;
 pub use exaone4_5::*;
+pub use llada_moe::*;
 pub use minicpm_o::*;
 pub use minicpm_v::*;
 pub use muse_glimmer::*;
@@ -86,12 +89,14 @@ pub use qwen3_moe::*;
 pub use qwen3_next::*;
 pub use qwen3_omni::*;
 pub use qwen3vl::*;
+pub use rnd1::*;
 pub use vibevoice_asr::*;
 
 inference_nn::boxed_loaders!(
     NormalModelLoader:
     Dots1Loader,
     DreamLoader,
+    LladaMoeLoader,
     QwenLoader,
     Qwen2Loader,
     Qwen2MoeLoader,
@@ -100,6 +105,7 @@ inference_nn::boxed_loaders!(
     Qwen3NextLoader,
     Qwen3_5TextLoader,
     Qwen3_5MoeTextLoader,
+    Rnd1Loader,
 );
 inference_nn::boxed_loaders!(
     MultimodalModelLoader:
