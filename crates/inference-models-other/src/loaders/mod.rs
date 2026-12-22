@@ -44,6 +44,7 @@ mod paddleocr_vl;
 mod seed_oss;
 mod starcoder2;
 mod step3p5;
+mod step3p7;
 
 #[cfg(test)]
 mod sizing_tests;
@@ -72,6 +73,7 @@ pub use paddleocr_vl::*;
 pub use seed_oss::*;
 pub use starcoder2::*;
 pub use step3p5::*;
+pub use step3p7::*;
 
 inference_nn::boxed_loaders!(
     NormalModelLoader:
@@ -101,6 +103,7 @@ inference_nn::boxed_loaders!(
     HunYuanVLLoader,
     MinimaxM3VlLoader,
     PaddleOcrVlLoader,
+    Step3p7Loader,
 );
 inference_nn::boxed_loaders!(
     EmbeddingModelLoader:

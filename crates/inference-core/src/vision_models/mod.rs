@@ -98,6 +98,8 @@ pub(crate) mod qwen3_asr;
 pub(crate) mod qwen3_omni;
 #[cfg(feature = "models-qwen")]
 pub(crate) mod qwen3_vl;
+#[cfg(feature = "models-other")]
+pub(crate) mod step3p7;
 #[cfg(feature = "models-llama")]
 pub(crate) mod ultravox;
 #[cfg(feature = "models-qwen")]

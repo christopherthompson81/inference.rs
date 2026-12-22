@@ -72,4 +72,5 @@ inference_nn::json_config!(
     seed_oss::Config,
     starcoder2::Config,
     step3p5::Step3p5Config,
+    step3p5::vision::Step3p7Config,
 );
